@@ -396,3 +396,26 @@ def test_actual_openssh_poll_pins_route_and_honors_configured_trust(existing_key
   assert fields['hostname'] == ssh.COMMA and fields['user'] == 'comma' and fields['port'] == '2222'
   assert fields['bindaddress'] == ssh.JETSON and fields.get('proxyjump', 'none') == fields.get('proxycommand', 'none') == 'none'
   assert fields['stricthostkeychecking'] in ('true', 'yes') and fields['userknownhostsfile'] == str(known)
+
+
+@pytest.mark.parametrize('text,expected', [
+  ('debug1: Reading configuration data /secret', 'reading_client_config'),
+  ('debug1: Connecting to secret', 'connecting'), ('debug1: Offering public key: secret', 'key_offered')])
+def test_timeout_milestones_expose_only_fixed_labels(text, expected):
+  assert ssh.ssh_milestone(text) == expected
+  assert ssh.ssh_step('NEXO_GUARD python_start') == 'remote_python_start'
+
+
+def test_guard_preserves_live_timeout_if_data_cannot_save_failure(existing_keys, tmp_path, monkeypatch):
+  private, _, _, _, _ = existing_keys
+  guard = ssh.CommaGuard('comma@' + ssh.COMMA, str(private), tmp_path)
+  assert guard()
+  def timeout(*args, **kwargs):
+    raise subprocess.TimeoutExpired('ssh', 7)
+  def storage_error(*args):
+    raise OSError('DATA write failed')
+  monkeypatch.setattr(ssh.subprocess, 'run', timeout)
+  monkeypatch.setattr(ssh, 'save_result', storage_error)
+  with pytest.raises(ssh.SSHFailure, match='SSH_TIMEOUT'):
+    guard.live_state()
+  assert guard.last['code'] == 'SSH_TIMEOUT' and guard.last['timeout_s'] == 7

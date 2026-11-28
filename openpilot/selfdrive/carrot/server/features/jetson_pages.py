@@ -678,9 +678,10 @@ async function engineExperiment(start){
     if(['n16_precision_pair','n16_precision_off'].includes(selected)){
       for(const [build,label] of [['build_left','켬'],['build_left_no_fp16','끔']]){
         if(selected==='n16_precision_off' && label==='켬')continue;
-        const ms=r.first_frame_left_ms?.[build]?.total, bytes=r.engines?.[build]?.bytes;
+        const ms=r.first_frame_left_ms?.[build]?.total, bytes=r.engines?.[build]?.bytes, writeMs=r.engines?.[build]?.plan_write_elapsed_ms;
         const metrics=Object.values(r.precision_boundary_errors?.[build]||{});
         rows.push('FP16 '+label+' · '+(bytes?'엔진 '+bytes+' B':'빌드 결과 없음')+' · '+
+          (Number.isFinite(writeMs)?'저장 '+writeMs+' ms · ':'')+
           (Number.isFinite(ms)?'첫 프레임 '+ms.toFixed(2)+' ms':'추론 결과 없음')+
           (metrics.length?' · 기준 충족 '+metrics.filter(m=>m.passed===true).length+'/'+metrics.length:''));
       }
@@ -689,7 +690,7 @@ async function engineExperiment(start){
         ' · 전체 '+(g.elapsed_ms??'?')+' ms / SSH 명령 '+(g.ssh_command_ms??'?')+' ms');
       if(w)rows.push('안전 확인 중 시험 단계 '+w.phase_before+' → '+w.phase_after+
         ' · 시스템 대기(ms) CPU '+(w.system_stall_ms?.cpu??'?')+' / I/O '+(w.system_stall_ms?.io??'?')+
-        ' · DATA 장치 작업 '+(w.data_disk_delta?.busy_ms??'?')+' ms · GPU 사용률(전/후) '+(w.gpu_pct_before??'?')+' / '+(w.gpu_pct_after??'?')+'%');
+        ' · DATA 장치 작업 '+(w.data_disk_delta?.busy_ms??'?')+' ms / 기록 '+(w.data_disk_delta?.written_bytes??'?')+' B · GPU 사용률(전/후) '+(w.gpu_pct_before??'?')+' / '+(w.gpu_pct_after??'?')+'%');
     }
     $('experimentResult').textContent=[r.available===false?'시험 기록 없음':r.state,r.current_trial,r.phase,r.error,
       r.earliest_sampled_mismatch?'첫 관측 오차: '+JSON.stringify(r.earliest_sampled_mismatch):'',

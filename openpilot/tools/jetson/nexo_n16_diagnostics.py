@@ -19,19 +19,20 @@ MEMORY_FIELDS = frozenset(('MemAvailable', 'MemFree', 'MemTotal', 'SwapFree', 'S
                            'CmaFree', 'CmaTotal'))
 
 
-def meminfo_bytes(path: Path = Path('/proc/meminfo')) -> dict[str, int]:
+def meminfo_bytes(path: Path = Path('/proc/meminfo'), fields=MEMORY_FIELDS) -> dict[str, int]:
   result = {}
   try:
     for line in path.read_text().splitlines():
       key, sep, value = line.partition(':')
-      if sep and key in MEMORY_FIELDS:
+      if sep and key in fields:
         result[key + '_bytes'] = int(value.split()[0]) * 1024
   except (OSError, ValueError, IndexError):
     pass
   return result
 
 
-def guard_load_sample(data_dir: Path, pressure: Path = Path('/proc/pressure'), devices: Path = Path('/sys/dev/block')) -> dict:
+def guard_load_sample(data_dir: Path, pressure: Path = Path('/proc/pressure'), devices: Path = Path('/sys/dev/block'),
+                      meminfo: Path = Path('/proc/meminfo')) -> dict:
   """PSI totals count microseconds with at least one stalled task on this host."""
   from openpilot.tools.jetson.manage import _gpu_evidence
   totals = {}
@@ -53,7 +54,8 @@ def guard_load_sample(data_dir: Path, pressure: Path = Path('/proc/pressure'), d
     disk = {'read_bytes': int(counters[2]) * 512, 'written_bytes': int(counters[6]) * 512, 'busy_ms': int(counters[9])}
   except (OSError, ValueError, IndexError):
     pass
-  return {'pressure_us': totals, 'gpu_pct': max(loads, default=None), 'data_disk': disk}
+  pending = meminfo_bytes(meminfo, ('Dirty', 'Writeback'))
+  return {'pressure_us': totals, 'gpu_pct': max(loads, default=None), 'data_disk': disk, 'system_writeback': pending}
 
 
 def guard_load_window(before, after):
@@ -62,6 +64,7 @@ def guard_load_window(before, after):
                               if key in before['pressure_us'] and value >= before['pressure_us'][key]},
           'data_disk_delta': {key: value - before['data_disk'][key] for key, value in after['data_disk'].items()
                               if key in before['data_disk'] and value >= before['data_disk'][key]},
+          'system_writeback_before': before['system_writeback'], 'system_writeback_after': after['system_writeback'],
           'gpu_pct_before': before['gpu_pct'], 'gpu_pct_after': after['gpu_pct']}
 
 
