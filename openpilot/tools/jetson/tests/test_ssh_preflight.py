@@ -320,7 +320,8 @@ def test_n16_poll_refuses_changed_trust_or_unknown_state(existing_keys, tmp_path
 
 
 @pytest.mark.parametrize('partial,step', [(None, 'ssh_before_remote_marker'), (b'Connection timed out during banner exchange', 'ssh_banner_exchange'),
-                                          (b'NEXO_GUARD IsOffroad\nNEXO_GUARD IsOnroad\nsecret', 'remote_IsOnroad')])
+                                          (b'NEXO_GUARD IsOffroad\nNEXO_GUARD IsOnroad\nsecret', 'remote_IsOnroad'),
+                                          (b'debug1: Connection established.\ndebug1: Sending command: secret', 'ssh_before_remote_marker')])
 def test_n16_poll_timeout_records_last_marker_without_raw_stderr(existing_keys, tmp_path, monkeypatch, partial, step):
   private, _, _, _, _ = existing_keys
   guard = ssh.CommaGuard('comma@' + ssh.COMMA, str(private), tmp_path)
@@ -336,6 +337,9 @@ def test_n16_poll_timeout_records_last_marker_without_raw_stderr(existing_keys, 
   result = json.loads((tmp_path / 'cache/nexo-comma-ssh-preflight.json').read_text())
   assert result['stage'] == 'ssh_command' and result['remote_step'] == step
   assert result['elapsed_ms'] >= result['stage_started_ms'] >= 0 and result['timeout_s'] == 7
+  assert 0 <= result['ssh_command_ms'] <= result['elapsed_ms'] + 1
+  if partial and b'Sending command:' in partial:
+    assert result['last_ssh_milestone'] == 'remote_exec_requested'
   assert 'secret' not in json.dumps(result)
 
 

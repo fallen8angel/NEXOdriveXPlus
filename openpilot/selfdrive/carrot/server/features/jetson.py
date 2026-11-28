@@ -680,6 +680,7 @@ async def api_jetson_bundle(request):
       *isolated_conv_summary(cpu_n16.get('offline_isolated_conv') or {}),
       '분할 단계별 시간(ms, 140프레임): ' + str(carrot_gpu.get('split_stage_ms') or '기존 기록에 없음'),
       '첫 프레임 왼쪽 엔진 시간(ms, FP16 플래그별): ' + str(precision_pair.get('first_frame_left_ms') or '미측정'),
+      'FP16 끔 단독 시험 단계: ' + str((cpu_n16.get('offline_carrot_precision_off') or {}).get('phase') or '기록 없음'),
       '당근 설정 첫 프레임 FP16 플래그 비교: ' + str(precision_pair.get('phase') or '기록 없음'),
       'FP16 켬/끔 각각의 기준 초과 경계: ' + str(precision_pair.get('failing_boundaries') if precision_pair.get('failing_boundaries') is not None else '미측정'),
       '첫 프레임 왼쪽 시간(ms, 원래/관측용 엔진): ' + str(carrot_trace.get('first_frame_left_ms') or '미측정'),
@@ -1312,7 +1313,8 @@ async def api_engine_experiment(request):
       raise web.HTTPBadRequest(text='알 수 없는 시험 이름')
     if selected in N16_SHORT_TRIALS:
       status = await ssh_action(ssh_target, 'n16_partition_parity_status')
-      key = 'offline_carrot_precision_pair' if selected == 'n16_precision_pair' else 'offline_carrot_left_trace'
+      key = {'n16_precision_pair': 'offline_carrot_precision_pair', 'n16_precision_off': 'offline_carrot_precision_off',
+             'n16_boundary_trace': 'offline_carrot_left_trace'}[selected]
       receipt = status.get(key) or {}
       result = ({'ok': True, 'experiment': {**receipt, 'state': receipt.get('state') or 'not_run'}}
                 if status.get('ok') else status)

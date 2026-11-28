@@ -341,7 +341,8 @@ def test_carrot_full_replay_keeps_both_engines(tmp_path, monkeypatch):
 @pytest.mark.parametrize('targets,key,stem', [
   (None, 'offline_carrot_builder_validation', 'carrot-builder'),
   ([], 'offline_carrot_left_trace', 'carrot-left-trace'),
-  (['precision-pair'], 'offline_carrot_precision_pair', 'carrot-precision-pair')])
+  (['precision-pair'], 'offline_carrot_precision_pair', 'carrot-precision-pair'),
+  (['precision-off'], 'offline_carrot_precision_off', 'carrot-precision-off')])
 def test_carrot_profile_keeps_baseline_and_cpu_receipt_separate(tmp_path, monkeypatch, targets, key, stem):
   from openpilot.tools.jetson import nexo_n16_trt_trial as parent
   from openpilot.tools.jetson.manage import n16_partition_parity_status
@@ -357,6 +358,8 @@ def test_carrot_profile_keeps_baseline_and_cpu_receipt_separate(tmp_path, monkey
            cache / 'nexo-n16-stateful-cpu-parity-result.json']
   if targets is not None:
     files += [cache / ('nexo-n16-carrot-builder-' + suffix + '.json') for suffix in ('result', 'memory')]
+  if targets == ['precision-off']:
+    files.append(cache / 'nexo-n16-carrot-precision-pair-result.json')
   for p in files:
     p.write_bytes(b'{"state":"prior_evidence"}')
   class Process:
@@ -380,8 +383,9 @@ def test_carrot_profile_keeps_baseline_and_cpu_receipt_separate(tmp_path, monkey
   assert all((cache / ('nexo-n16-' + stem + '-' + suffix + '.json')).is_file() for suffix in ('result', 'memory'))
 
 
-@pytest.mark.parametrize('damage', [None, 'graph', 'boundary'])
-def test_precision_pair_uses_same_one_frame_graph_and_all_boundaries(tmp_path, monkeypatch, damage):
+@pytest.mark.parametrize('mode,damage', [('precision-pair', None), ('precision-pair', 'graph'), ('precision-pair', 'boundary'),
+                                          ('precision-off', None), ('precision-off', 'boundary')])
+def test_precision_pair_uses_same_one_frame_graph_and_all_boundaries(tmp_path, monkeypatch, mode, damage):
   receipt = accepted()
   monkeypatch.setattr(gpu, 'load_registry', lambda: (SPEC, None))
   calls = []
@@ -389,7 +393,7 @@ def test_precision_pair_uses_same_one_frame_graph_and_all_boundaries(tmp_path, m
     calls.append(role)
     result = {'ort_version': 'test', 'frames': 1, 'controller_and_cpu_worker_rss_bytes_sampled': 100}
     if role == 'reference':
-      assert args[-1] == ('precision-pair',)
+      assert args[-1] == (mode,)
     elif role == 'probe':
       result['plan'] = receipt['boundary_transport']
     elif role.startswith('build_'):
@@ -399,17 +403,22 @@ def test_precision_pair_uses_same_one_frame_graph_and_all_boundaries(tmp_path, m
       result['parsed_onnx_sha256'] = 'changed' if damage == 'graph' and role == 'build_left_no_fp16' else 'same'
     else:
       result['first_frame_left_ms'] = {'total': 1}
-      if role == 'gpu_no_fp16':
+      if role == 'gpu_no_fp16' and mode == 'precision-pair':
         result['fp16_on_vs_off'] = {str(n): {'passed': True} for n in range(9)}
       result['boundary_errors'] = {str(n): {'passed': False} for n in range(8 if damage == 'boundary' else 9)}
     return result
   monkeypatch.setattr(gpu, 'isolated_phase', isolated)
   def run():
-    return gpu.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, ('precision-pair',), carrot_profile=True)
+    return gpu.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, (mode,), carrot_profile=True)
   if damage:
     with pytest.raises(ValueError, match='ONNX changed|every approved'):
       run()
-    assert 'gpu_no_fp16' not in calls
+    if mode == 'precision-pair':
+      assert 'gpu_no_fp16' not in calls
+  elif mode == 'precision-off':
+    result = run()
+    assert calls == ['reference', 'probe', 'build_left_no_fp16', 'gpu_no_fp16']
+    assert 'fp16_on_vs_off' not in result and result['gpu_parity_verified'] is False
   else:
     result = run()
     assert calls == ['reference', 'probe', 'build_left', 'gpu_plain', 'build_left_no_fp16', 'gpu_no_fp16']
@@ -481,7 +490,7 @@ if __name__ == '__main__':
   assert report['artifacts_deleted'] and not report['production_engine_published']
 
 
-@pytest.mark.parametrize('name,expected', [('n16_precision_pair', ['precision-pair']), ('n16_boundary_trace', [])])
+@pytest.mark.parametrize('name,expected', [('n16_precision_pair', ['precision-pair']), ('n16_precision_off', ['precision-off']), ('n16_boundary_trace', [])])
 def test_management_short_command_uses_installed_cli_and_only_fixed_arguments(monkeypatch, name, expected):
   from pathlib import Path
   from openpilot.tools.jetson import manage
@@ -499,3 +508,81 @@ def test_management_short_command_uses_installed_cli_and_only_fixed_arguments(mo
   sys.argv[2] = '--confirmed-parked'
   with pytest.raises(ValueError):
     manage.handle('start_engine_experiment')
+
+
+def test_interrupted_precision_receipts_expose_measured_side_and_unreplayed_build(tmp_path):
+  from openpilot.tools.jetson.nexo_n16_trt_trial import precision_receipts
+  for role, data in [('build_left', {'bytes': 411874052}), ('build_left_no_fp16', {'bytes': 823856068}),
+                     ('gpu_plain', {'first_frame_left_ms': {'total': 63.58},
+                                    'boundary_errors': {'add_27': {'passed': False}, 'other': {'passed': True}}})]:
+    (tmp_path / (role + '-result.json')).write_text(json.dumps(data))
+  result = precision_receipts(tmp_path)
+  assert set(result['engines']) == {'build_left', 'build_left_no_fp16'}
+  assert result['first_frame_left_ms'] == {'build_left': {'total': 63.58}}
+  assert result['failing_boundaries'] == {'build_left': ['add_27']}
+  assert 'fp16_on_vs_off' not in result
+
+
+def test_guard_pressure_window_missing_reset_and_gpu_samples(tmp_path, monkeypatch):
+  from openpilot.tools.jetson import manage
+  from openpilot.tools.jetson.nexo_n16_diagnostics import guard_load_sample, guard_load_window
+  monkeypatch.setattr(manage, '_gpu_evidence', lambda: {'gpu': [{'load_pct': 99.9}]})
+  (tmp_path / 'cpu').write_text('some avg10=1.00 total=1000\nfull avg10=1.00 total=0')
+  (tmp_path / 'io').write_text('some total=80')
+  import os
+  dev = tmp_path.stat().st_dev
+  device = tmp_path / f'{os.major(dev)}:{os.minor(dev)}'
+  device.mkdir()
+  (device / 'stat').write_text('0 0 80 0 0 0 200 0 0 60')
+  before = guard_load_sample(tmp_path, tmp_path, tmp_path)
+  (device / 'stat').write_text('0 0 82 0 0 0 203 0 0 80')
+  (tmp_path / 'cpu').write_text('some total=2150')
+  (tmp_path / 'io').write_text('some total=20')
+  monkeypatch.setattr(manage, '_gpu_evidence', lambda: {'gpu': []})
+  assert guard_load_window(before, guard_load_sample(tmp_path, tmp_path, tmp_path)) == {
+    'system_stall_ms': {'cpu': 1.15}, 'data_disk_delta': {'read_bytes': 1024, 'written_bytes': 1536, 'busy_ms': 20},
+    'gpu_pct_before': 99.9, 'gpu_pct_after': None}
+
+
+def test_ssh_timeout_during_second_build_keeps_partial_pair_and_stops_worker(tmp_path, monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_trt_trial as parent
+  from openpilot.tools.jetson.manage import n16_partition_parity_status
+  from openpilot.tools.jetson.ssh_preflight import SSHFailure
+  cache = tmp_path / 'cache'
+  cache.mkdir()
+  class Worker:
+    pid = 12345
+    def __init__(self, target, args):
+      self.stage = args[1]
+      self.alive = False
+    def start(self):
+      self.alive = True
+      for name, record in [('result', {'phase': 'build_left_no_fp16'}),
+                           ('build_left-result', {'bytes': 100}), ('gpu_plain-result', {
+                             'boundary_errors': {'add_27': {'passed': False}}, 'first_frame_left_ms': {'total': 63.58}})]:
+        parent.save_json(self.stage / (name + '.json'), record)
+    def is_alive(self): return self.alive
+    def join(self, timeout=None): pass
+    def terminate(self): self.alive = False
+  class Guard:
+    def live_state(self):
+      stage, = cache.glob('nexo-n16-trial-*')
+      parent.save_json(stage / 'result.json', {'phase': 'built_left'})
+      parent.save_json(stage / 'build_left_no_fp16-result.json', {'bytes': 200})
+      self.last = {'code': 'SSH_TIMEOUT', 'recommendation': 'test', 'timeout_s': 7, 'remote_step': 'ssh_before_remote_marker',
+                   'ssh_command_ms': 7010, 'elapsed_ms': 9158, 'stderr': 'private'}
+      raise SSHFailure(self.last)
+  monkeypatch.setattr(parent, 'ROOT', tmp_path)
+  monkeypatch.setattr(parent, 'readiness', lambda *a, **kw: (tmp_path, b'config', 6 << 30, 6 << 30))
+  monkeypatch.setattr(parent.multiprocessing, 'get_context', lambda _: SimpleNamespace(Process=Worker))
+  monkeypatch.setattr(parent.os, 'getpgid', lambda pid: 1)
+  report = parent.trial(Guard(), partition_gpu_parity=True, partition_cut=360, carrot_builder_profile=True,
+                        trace_targets=['precision-pair'])
+  assert report['state'] == 'failed' and report['diagnosis']['diagnosis_code'] == 'offline_gpu_ssh_guard_failed'
+  assert report['guard_window']['phase_before'] == 'build_left_no_fp16' and report['guard_window']['phase_after'] == 'built_left'
+  assert report['phase'] == 'built_left' and report['artifacts_deleted'] and not list(cache.glob('nexo-n16-trial-*'))
+  assert not report['gpu_parity_verified'] and not report['production_engine_published']
+  status = n16_partition_parity_status(tmp_path)['offline_carrot_precision_pair']
+  assert status['engines']['build_left_no_fp16']['bytes'] == 200 and status['first_frame_left_ms'] == {'build_left': {'total': 63.58}}
+  assert status['ssh_guard']['ssh_command_ms'] == 7010 and status['ssh_guard']['elapsed_ms'] == 9158
+  assert 'private' not in json.dumps(status)

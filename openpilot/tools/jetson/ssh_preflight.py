@@ -401,6 +401,19 @@ def ssh_step(stderr):
   return 'ssh_before_remote_marker'
 
 
+def ssh_milestone(stderr):
+  if isinstance(stderr, bytes):
+    stderr = stderr.decode(errors='replace')
+  markers = (('debug1: Sending command:', 'remote_exec_requested'), ('Authenticated to ', 'authenticated'),
+             ('debug1: SSH2_MSG_NEWKEYS received', 'key_exchange_complete'),
+             ('debug1: Remote protocol version', 'server_banner_received'), ('debug1: Connection established.', 'tcp_connected'))
+  for line in reversed((stderr or '').splitlines()):
+    for prefix, milestone in markers:
+      if line.startswith(prefix):
+        return milestone
+  return None
+
+
 def probe(target, identity_file=None, *, live_port=None):
   if not isinstance(target, str) or not TARGET.fullmatch(target) or not target.endswith('@' + COMMA):
     raise ValueError('Reverse preflight requires the existing Comma USB user@192.168.100.127')
@@ -435,17 +448,21 @@ def probe(target, identity_file=None, *, live_port=None):
     if live:
       # OpenSSH reads current keys, known_hosts and revocations on the real
       # connection. Pin the validated peer and route on that same invocation.
-      args[1:1] = ['-4', '-b', JETSON, '-p', str(live_port), '-o', 'Hostname=' + COMMA,
+      args[1:1] = ['-v', '-4', '-b', JETSON, '-p', str(live_port), '-o', 'Hostname=' + COMMA,
                    '-o', 'CanonicalizeHostname=no', '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none',
                    '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no']
     # Fresh, strictly authenticated connection. Avoid Python site startup and
     # expensive public-key inventory on the periodic safety read.
     args += ['python3', '-S', '-'] if live else ['python3', '-']
+    command_start = time.monotonic()
     result = subprocess.run(args,
                             input=STATE_SCRIPT + STATE_RESPONSE if live else OFFROAD_SCRIPT,
                             capture_output=True, text=True, timeout=7, check=False)
+    evidence['ssh_command_ms'] = round((time.monotonic() - command_start) * 1000)
     if result.returncode:
-      failure = classify_failure(result.stderr, result.returncode, direction=direction)
+      # OpenSSH debug messages may contain paths or words such as "timeout".
+      diagnostics = '\n'.join(line for line in result.stderr.splitlines() if not line.startswith('debug1:'))
+      failure = classify_failure(diagnostics, result.returncode, direction=direction)
       evidence['remote_step'] = ssh_step(result.stderr)
       if (not live and failure['code'] == 'SSH_AUTH_DENIED' and not client.get('agent_available')
           and not any(k.get('exists') and k.get('readable') for k in client.get('identity_files', []))):
@@ -465,6 +482,9 @@ def probe(target, identity_file=None, *, live_port=None):
   except subprocess.TimeoutExpired as error:
     evidence['remote_step'] = ssh_step(error.stderr)
     evidence['timeout_s'] = error.timeout
+    if evidence['stage'] == 'ssh_command':
+      evidence['ssh_command_ms'] = round((time.monotonic() - command_start) * 1000)
+      evidence['last_ssh_milestone'] = ssh_milestone(error.stderr)
     return {**evidence, **classify_failure(direction=direction, timed_out=True)}
   except OSError:
     return {**evidence, 'ok': False, 'code': 'SSH_UNAVAILABLE', 'recommendation': GUIDANCE['SSH_UNAVAILABLE']}

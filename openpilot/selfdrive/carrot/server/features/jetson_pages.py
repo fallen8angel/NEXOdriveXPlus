@@ -207,7 +207,7 @@ SSH 신뢰 등록과 인증이 미완료면 시험을 시작하지 않습니다.
 <input id="experimentHostFingerprint" placeholder="SHA256:..." maxlength="80" autocomplete="off"></label>
 <div class="actions"><button class="danger" id="experimentHostEnroll">일치하는 호스트키만 등록 (Offroad)</button></div>
 <pre id="experimentHostResult" aria-live="polite">기존 키·known_hosts는 자동 삭제하지 않습니다.</pre>
-<label>시험 선택 <select id="experimentTrial"><option value="">전체 비교</option><!-- engine-trials --><option value="n16_precision_pair">N16 첫 프레임 · FP16 켬/끔 비교</option><option value="n16_boundary_trace">N16 첫 프레임 · Add/MatMul 입력 추적</option></select></label>
+<label>시험 선택 <select id="experimentTrial"><option value="">전체 비교</option><!-- engine-trials --><option value="n16_precision_pair">N16 첫 프레임 · FP16 켬/끔 비교</option><option value="n16_precision_off">N16 첫 프레임 · FP16 끔만 측정</option><option value="n16_boundary_trace">N16 첫 프레임 · Add/MatMul 입력 추적</option></select></label>
 <div class="actions"><button id="experimentStart" disabled>Offroad 엔진 시험 시작</button>
 <button id="experimentStatus">진행 상태·결과 확인</button></div>
 <pre id="experimentResult"></pre>
@@ -674,6 +674,23 @@ async function engineExperiment(start){
         v.verbose_log_path?'VERBOSE 로그 기록 있음':'',v.error,v.synthetic_fps?'합성 FPS '+v.synthetic_fps.toFixed(1):'',
         v.measured_runs?'평균/p95/최대 ms '+[t.mean,t.p95,t.max].join('/'):''].filter(Boolean).join(' · ');
     });
+    const selected=$('experimentTrial').value;
+    if(['n16_precision_pair','n16_precision_off'].includes(selected)){
+      for(const [build,label] of [['build_left','켬'],['build_left_no_fp16','끔']]){
+        if(selected==='n16_precision_off' && label==='켬')continue;
+        const ms=r.first_frame_left_ms?.[build]?.total, bytes=r.engines?.[build]?.bytes;
+        const metrics=Object.values(r.precision_boundary_errors?.[build]||{});
+        rows.push('FP16 '+label+' · '+(bytes?'엔진 '+bytes+' B':'빌드 결과 없음')+' · '+
+          (Number.isFinite(ms)?'첫 프레임 '+ms.toFixed(2)+' ms':'추론 결과 없음')+
+          (metrics.length?' · 기준 충족 '+metrics.filter(m=>m.passed===true).length+'/'+metrics.length:''));
+      }
+      const g=r.ssh_guard, w=r.guard_window;
+      if(g?.code)rows.push('SSH '+[g.code,g.remote_step,g.last_ssh_milestone].filter(Boolean).join(' · ')+
+        ' · 전체 '+(g.elapsed_ms??'?')+' ms / SSH 명령 '+(g.ssh_command_ms??'?')+' ms');
+      if(w)rows.push('안전 확인 중 시험 단계 '+w.phase_before+' → '+w.phase_after+
+        ' · 시스템 대기(ms) CPU '+(w.system_stall_ms?.cpu??'?')+' / I/O '+(w.system_stall_ms?.io??'?')+
+        ' · DATA 장치 작업 '+(w.data_disk_delta?.busy_ms??'?')+' ms · GPU 사용률(전/후) '+(w.gpu_pct_before??'?')+' / '+(w.gpu_pct_after??'?')+'%');
+    }
     $('experimentResult').textContent=[r.available===false?'시험 기록 없음':r.state,r.current_trial,r.phase,r.error,
       r.earliest_sampled_mismatch?'첫 관측 오차: '+JSON.stringify(r.earliest_sampled_mismatch):'',
       r.failing_boundaries?'허용 오차 초과 경계: '+JSON.stringify(r.failing_boundaries):'',...rows].filter(Boolean).join('\\n');

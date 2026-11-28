@@ -25,7 +25,7 @@ ACTIONS = ('status', 'logs', 'settings', 'model', 'check_update', 'restart', 're
 
 
 # Only fixed one-frame commands are exposed to the management page.
-N16_SHORT_TRIALS = {'n16_precision_pair': ('precision-pair',), 'n16_boundary_trace': ()}
+N16_SHORT_TRIALS = {'n16_precision_pair': ('precision-pair',), 'n16_precision_off': ('precision-off',), 'n16_boundary_trace': ()}
 
 
 def candidate_logs(root):
@@ -124,7 +124,13 @@ def n16_partition_parity_status(root):
   gpu = record(root / 'cache/nexo-n16-split-gpu-parity-result.json', 192 * 1024)
   trace = record(root / 'cache/nexo-n16-left-gpu-trace-result.json', 128 * 1024)
   carrot_trace = record(root / 'cache/nexo-n16-carrot-left-trace-result.json', 128 * 1024)
-  precision_pair = record(root / 'cache/nexo-n16-carrot-precision-pair-result.json', 128 * 1024)
+  precision_trials = {}
+  for mode in ('pair', 'off'):
+    receipt = record(root / f'cache/nexo-n16-carrot-precision-{mode}-result.json', 128 * 1024)
+    precision_trials['offline_carrot_precision_' + mode] = {key: receipt.get(key) for key in (
+      'state', 'phase', 'elapsed_s', 'frame_progress', 'builder_profile', 'policy_scope', 'precision_boundary_errors',
+      'failing_boundaries', 'engines', 'first_frame_left_ms', 'fp16_on_vs_off', 'gpu_memory_summary',
+      'maximum_device_gpu_load_pct_sampled', 'gpu_parity_verified', 'ssh_guard', 'guard_window', 'diagnosis', 'error')}
   isolated = record(root / 'cache/nexo-n16-isolated-conv-result.json', 128 * 1024)
   carrot = record(root / 'cache/nexo-n16-carrot-builder-result.json', 192 * 1024)
   partial = stateful.get('worker_result')
@@ -160,9 +166,7 @@ def n16_partition_parity_status(root):
           'offline_isolated_conv': {k: isolated.get(k) for k in (
             'state', 'phase', 'model_sha256', 'policy_scope', 'isolated_conv_cpu', 'isolated_conv_gpu',
             'elapsed_s', 'gpu_parity_verified', 'production_activation_allowed', 'diagnosis', 'error')},
-          'offline_carrot_precision_pair': {k: precision_pair.get(k) for k in (
-            'state', 'phase', 'frame_progress', 'builder_profile', 'policy_scope', 'precision_boundary_errors', 'failing_boundaries',
-            'engines', 'first_frame_left_ms', 'fp16_on_vs_off', 'gpu_memory_summary', 'maximum_device_gpu_load_pct_sampled', 'gpu_parity_verified', 'diagnosis', 'error')},
+          **precision_trials,
           'offline_carrot_left_trace': {k: carrot_trace.get(k) for k in (
             'state', 'phase', 'frame_progress', 'builder_profile', 'earliest_sampled_mismatch', 'producers',
             'plain_gpu_to_cpu_boundary_errors', 'plain_to_instrumented_gpu_boundary_errors', 'patched_cpu_to_gpu_errors',

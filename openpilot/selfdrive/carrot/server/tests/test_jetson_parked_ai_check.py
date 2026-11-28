@@ -114,7 +114,7 @@ async def test_csrf_token_required(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('selected', ['n16_precision_pair', 'n16_boundary_trace'])
+@pytest.mark.parametrize('selected', ['n16_precision_pair', 'n16_precision_off', 'n16_boundary_trace'])
 async def test_n16_short_trial_start_needs_live_offroad_and_inactive_ai(monkeypatch, tmp_path, selected):
   req = request()
   async def read(_):

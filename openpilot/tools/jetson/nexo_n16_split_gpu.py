@@ -205,7 +205,7 @@ def replay_gpu(stage, spec, mark):
             'cpu_oracle_ms': result['performance_cpu_only_ms']['reference_ms']}
 
 
-def gpu_child(role, release, stage, carrot_profile=False):
+def gpu_child(role, release, stage, carrot_profile=False, off_only=False):
   sys.path.insert(0, str(release / 'carrot-server/third_party/jetlink'))
   os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
   phase = role
@@ -217,17 +217,15 @@ def gpu_child(role, release, stage, carrot_profile=False):
     nonlocal phase
     phase = name
     snapshot = memory_snapshot()
+    snapshot['worker_nice'] = worker_nice
     if role.startswith('build_'):
-      snapshot.update(worker_cpu_s=round(time.process_time(), 3), elapsed_s=round(time.monotonic() - started, 3),
-                      worker_nice=builder_nice)
+      snapshot.update(worker_cpu_s=round(time.process_time(), 3), elapsed_s=round(time.monotonic() - started, 3))
     metrics[name] = snapshot
     save_json(stage / 'phase.json', {'phase': name})
     save_json(path, {'phase': name, 'samples': metrics, 'warnings': list(warnings)})
   try:
-    if role.startswith('build_'):
-      # Apply before TensorRT imports/creates any native builder threads.
-      # Keep the parent SSH/Offroad and memory monitor at its existing priority.
-      builder_nice = os.nice(5)
+    # Give the SSH supervisor scheduling priority throughout build and replay.
+    worker_nice = os.nice(5 if role.startswith('build_') or role in ('gpu_plain', 'gpu_no_fp16') else 0)
     import tensorrt as trt
     if trt.__version__ != '10.3.0':
       raise ValueError('Requires TensorRT 10.3.0')
@@ -236,15 +234,17 @@ def gpu_child(role, release, stage, carrot_profile=False):
       side = 'left' if role in ('build_left_trace', 'build_left_no_fp16') else role.removeprefix('build_')
       options = {'carrot_profile': True} if carrot_profile else {}
       if role == 'build_left_no_fp16':
+        if off_only:
+          prepare_half(stage, side)
         options['disable_fp16'] = True
       result = build_half(stage, side, trt, mark, warnings, trace=role == 'build_left_trace', **options)
-      result['worker_nice'] = builder_nice
+      result['worker_nice'] = worker_nice
     elif role in ('gpu_conv16', 'gpu_conv32'):
       from openpilot.tools.jetson.nexo_n16_conv_isolated import replay_isolated_conv
       result = replay_isolated_conv(stage, role.removeprefix('gpu_'))
     elif role == 'gpu_no_fp16':
       from openpilot.tools.jetson.nexo_n16_gpu_trace import replay_trace
-      result = replay_trace(stage, baseline=True, build_role='build_left_no_fp16')
+      result = replay_trace(stage, baseline=True, build_role='build_left_no_fp16', compare_control=not off_only)
     elif role in ('gpu_plain', 'gpu_trace'):
       from openpilot.tools.jetson.nexo_n16_gpu_trace import replay_trace
       result = replay_trace(stage, baseline=role == 'gpu_plain')
@@ -259,8 +259,9 @@ def gpu_child(role, release, stage, carrot_profile=False):
 
 
 def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), carrot_profile=False):
+  off_only = tuple(trace_targets or ()) == ('precision-off',)
   precision_pair = tuple(trace_targets or ()) == ('precision-pair',)
-  if (type(carrot_profile) is not bool or (precision_pair and not carrot_profile)
+  if (type(carrot_profile) is not bool or ((precision_pair or off_only) and not carrot_profile)
       or (carrot_profile and 'conv-isolated' in (trace_targets or ()))):
     raise ValueError('Invalid original-graph Carrot precision trial')
   spec, _ = load_registry()
@@ -297,22 +298,27 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
             'gpu_inference_verified': False, 'gpu_parity_verified': False,
             'production_activation_allowed': False}
   builder_args = (True,) if carrot_profile else ()
-  if precision_pair:
+  if precision_pair or off_only:
     builds, errors, timings = {}, {}, {}
-    for build, replay in (('build_left', 'gpu_plain'), ('build_left_no_fp16', 'gpu_no_fp16')):
-      builds[build] = run(gpu_child, (build, release, stage, True), build)
-      if builds[build]['parsed_onnx_sha256'] != builds['build_left']['parsed_onnx_sha256']:
+    roles = [('build_left_no_fp16', 'gpu_no_fp16')]
+    if precision_pair:
+      roles.insert(0, ('build_left', 'gpu_plain'))
+    for build, replay in roles:
+      build_args = (build, release, stage, True, True) if off_only else (build, release, stage, True)
+      builds[build] = run(gpu_child, build_args, build)
+      if precision_pair and builds[build]['parsed_onnx_sha256'] != builds['build_left']['parsed_onnx_sha256']:
         raise ValueError('Left ONNX changed between precision builds')
-      measurement = run(gpu_child, (replay, release, stage), replay)
+      replay_args = (replay, release, stage, True, True) if off_only else (replay, release, stage)
+      measurement = run(gpu_child, replay_args, replay)
       errors[build] = measurement['boundary_errors']
       timings[build] = measurement['first_frame_left_ms']
       if set(errors[build]) != {edge['tensor'] for edge in approved['boundary']}:
         raise ValueError('Precision trial requires every approved first-frame boundary')
       (stage / 'left.plan').unlink()
-    return {'state': 'gpu_left_trace_complete', 'phase': 'offline_gpu_precision_pair_complete',
+    return {'state': 'gpu_left_trace_complete', 'phase': 'offline_gpu_precision_off_complete' if off_only else 'offline_gpu_precision_pair_complete',
             'trace_frame': 0, 'policy': dict(POLICY), 'policy_scope': 'left_boundary_first_frame_only',
             'engines': builds, 'precision_boundary_errors': errors, 'first_frame_left_ms': timings,
-            'fp16_on_vs_off': measurement['fp16_on_vs_off'],
+            **({'fp16_on_vs_off': measurement['fp16_on_vs_off']} if precision_pair else {}),
             'failing_boundaries': {build: [name for name, metric in metrics.items() if not metric['passed']]
                                    for build, metrics in errors.items()}, 'engine_build_attempted': True,
             'stage_controller_and_worker_rss_bytes_sampled': rss, 'gpu_parity_verified': False,

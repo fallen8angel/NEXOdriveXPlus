@@ -376,7 +376,7 @@ def trace_cpu(stage, targets, patched, *, original_ops_only=False):
           'boundary_reference_samples': boundary_reference_samples(trace, values) if original_ops_only else {}}
 
 
-def replay_trace(stage, *, baseline, build_role=None):
+def replay_trace(stage, *, baseline, build_role=None, compare_control=True):
   import time
   from jetlink.server.backends.trt.engine import TrtEngine
   from openpilot.tools.jetson.nexo_n16_cpu_precision import image_adapter
@@ -408,7 +408,7 @@ def replay_trace(stage, *, baseline, build_role=None):
       save_arrays(stage / 'plain-gpu.npz', outputs)
     result = {'boundary_errors': {n: compare_array(v, outputs[n], n) for n, v in boundary.items()},
               'first_frame_left_ms': timing}
-    if build_role == 'build_left_no_fp16':
+    if build_role == 'build_left_no_fp16' and compare_control:
       enabled = load_arrays(stage / 'plain-gpu.npz')
       if set(enabled) != set(boundary):
         raise ValueError('FP16-on control does not cover the same boundaries')

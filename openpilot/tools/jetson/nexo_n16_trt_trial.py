@@ -26,7 +26,7 @@ import time
 
 from openpilot.tools.jetson.nexo_n16_diagnostics import (
   TIMELINE, Timeline, assess_feasibility, classify_trial, hud_observer_contract, read_report,
-  save_json, system_sample,
+  guard_load_sample, guard_load_window, save_json, system_sample,
 )
 
 ROOT = Path('/opt/carrot-jetlink')
@@ -426,6 +426,26 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
     _store(stage / 'result.json', status)
 
 
+def precision_receipts(stage):
+  """Atomic child receipts distinguish a finished build from a measured first frame."""
+  engines, errors, times, failed = {}, {}, {}, {}
+  evidence = {'engines': engines, 'precision_boundary_errors': errors, 'first_frame_left_ms': times,
+              'failing_boundaries': failed}
+  for build, replay in (('build_left', 'gpu_plain'), ('build_left_no_fp16', 'gpu_no_fp16')):
+    receipt = read_report(stage / (build + '-result.json'))
+    if receipt:
+      engines[build] = receipt
+    measured = read_report(stage / (replay + '-result.json'))
+    if measured.get('boundary_errors'):
+      errors[build] = measured['boundary_errors']
+      failed[build] = [name for name, metric in errors[build].items() if metric.get('passed') is not True]
+    if measured.get('first_frame_left_ms'):
+      times[build] = measured['first_frame_left_ms']
+    if 'fp16_on_vs_off' in measured:
+      evidence['fp16_on_vs_off'] = measured['fp16_on_vs_off']
+  return evidence
+
+
 def readiness(guard, root: Path = ROOT, *, disk_min: int = DISK_MIN):
   if not Path('/etc/nv_tegra_release').is_file():
     raise RuntimeError('Requires a real Jetson')
@@ -463,15 +483,15 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     from openpilot.tools.jetson.nexo_n16_gpu_trace import DEFAULT_TARGETS
     if (not partition_gpu_parity or not isinstance(trace_targets, (list, tuple)) or len(trace_targets) > 2
         or any(not isinstance(t, str) or not 0 < len(t) <= 256 for t in trace_targets)
-        or len(set(trace_targets)) != len(trace_targets) or (any(t in ('encoder-stages', 'conv-isolated', 'precision-pair') for t in trace_targets) and len(trace_targets) != 1)):
+        or len(set(trace_targets)) != len(trace_targets) or (any(t in ('encoder-stages', 'conv-isolated', 'precision-pair', 'precision-off') for t in trace_targets) and len(trace_targets) != 1)):
       raise ValueError('Left GPU trace requires split GPU mode and at most two distinct tensor names')
     trace_targets = tuple(trace_targets or DEFAULT_TARGETS)
-    if trace_targets == ('precision-pair',) and not carrot_builder_profile:
+    if trace_targets in (('precision-pair',), ('precision-off',)) and not carrot_builder_profile:
       raise ValueError('Precision pair requires Carrot builder profile')
     if carrot_builder_profile and trace_targets == ('conv-isolated',):
       raise ValueError('Carrot builder profile requires original graph operations')
-  if detach_short and not (carrot_builder_profile and trace_targets and trace_targets in (DEFAULT_TARGETS, ('precision-pair',))):
-    raise ValueError('Only the two first-frame Carrot diagnostics can detach')
+  if detach_short and not (carrot_builder_profile and trace_targets and trace_targets in (DEFAULT_TARGETS, ('precision-pair',), ('precision-off',))):
+    raise ValueError('Only the first-frame Carrot diagnostics can detach')
   sequence_trial = partition_stateful_cpu_only or partition_gpu_parity
   timeout_s = trial_time_limit(timeout_s, sequence_trial)
   if partition_gpu_parity and partition_cut != 360:
@@ -531,12 +551,13 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       from openpilot.tools.jetson.nexo_n16_split_gpu import CARROT_BUILDER_SOURCE, CARROT_BUILDER_BLOB
       report.update(builder_profile='carrot_trt10_bounded', optimization_level=3,
                     upstream_commit=CARROT_BUILDER_SOURCE, upstream_builder_blob=CARROT_BUILDER_BLOB,
-                    strongly_typed=False, fp16_builder_flag=True, tf32=False)
+                    strongly_typed=False, fp16_builder_flag=trace_targets != ('precision-off',), tf32=False)
     if trace_targets:
       report['trace_targets'] = trace_targets
     isolated_conv = trace_targets == ('conv-isolated',)
     precision_pair = trace_targets == ('precision-pair',)
-    carrot_stem = ('nexo-n16-carrot-precision-pair' if precision_pair else
+    precision_off = trace_targets == ('precision-off',)
+    carrot_stem = ('nexo-n16-carrot-precision-off' if precision_off else 'nexo-n16-carrot-precision-pair' if precision_pair else
                    'nexo-n16-carrot-left-trace' if trace_targets else 'nexo-n16-carrot-builder')
     target = cache / (carrot_stem + '-result.json' if carrot_builder_profile else
                       'nexo-n16-isolated-conv-result.json' if isolated_conv else
@@ -560,6 +581,24 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     # Preflight inventories existing credentials. Periodic and final GPU checks
     # still require a fresh authenticated response over the verified NCM route.
     state_check = getattr(guard, 'live_state', guard) if partition_gpu_parity else guard
+    def guard_evidence():
+      fields = ('check_kind', 'stage', 'remote_step', 'elapsed_ms', 'stage_started_ms', 'ssh_command_ms',
+                'last_ssh_milestone', 'code', 'offroad_allowed', 'ncm_reason', 'timeout_s')
+      last = getattr(guard, 'last', {})
+      return {key: last[key] for key in fields if key in last}
+
+    def checked_state():
+      if not partition_gpu_parity:
+        return state_check()
+      phase = read_report(stage / 'result.json').get('phase', report['phase'])
+      before = guard_load_sample(cache)
+      try:
+        return state_check()
+      finally:
+        after = guard_load_sample(cache)
+        report['guard_window'] = {**guard_load_window(before, after), 'phase_before': phase,
+                                  'phase_after': read_report(stage / 'result.json').get('phase', phase)}
+        report['ssh_guard'] = guard_evidence()
     started = time.monotonic()
     report['time_limit_s'] = timeout_s
     if detach_short:
@@ -585,7 +624,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         with open(os.devnull, 'r+b', buffering=0) as sink:
           for fd in (0, 1, 2):
             os.dup2(sink.fileno(), fd)
-        if state_check() is not True:
+        if checked_state() is not True:
           raise RuntimeError('Offroad state lost before first-frame trial')
         if (ROOT / 'current').resolve() != release or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config:
           raise RuntimeError('Selected Jetson installation changed before first-frame trial')
@@ -629,6 +668,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           report['frame_progress'] = cpu_frame_progress(phase, first_frame_only=bool(trace_targets))
         if previous_phase != phase or timeline.total_samples % 10 == 0:
           if sequence_trial:
+            if precision_pair or precision_off:
+              report.update(precision_receipts(stage))
             save_json(target, report)
           save_json(timeline_target, timeline.export())
           if on_progress:
@@ -638,7 +679,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
             on_progress(f"N16 {report['elapsed_s']:.1f}s {phase}{frame}{available}")
         previous_phase = phase
         if (time.monotonic() - last_guard >= 3.0):
-          if (state_check() is not True or (ROOT / 'current').resolve() != release
+          if (checked_state() is not True or (ROOT / 'current').resolve() != release
               or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config):
             raise RuntimeError('Offroad or installed release changed; stopping N16 trial')
           last_guard = time.monotonic()
@@ -650,7 +691,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           raise RuntimeError('N16 trial memory reserve below 2 GiB; stopping')
       if child.exitcode != 0:
         raise RuntimeError('N16 worker terminated; see transient logs and kernel journal')
-      if state_check() is not True:
+      if checked_state() is not True:
         raise RuntimeError('Offroad state lost at completion')
       report.update(json.loads((stage / 'result.json').read_text()))
       if sequence_trial:
@@ -676,6 +717,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     except BaseException as error:
       report.update(state='timed_out' if sequence_trial and isinstance(error, TrialTimeLimit) else 'failed',
                     error=f'{type(error).__name__}: {error}'[:800])
+      if report.get('ssh_guard', {}).get('code') not in (None, 'SSH_VERIFIED'):
+        report['phase'] = report['guard_window']['phase_after']
       if (stage / 'result.json').is_file():
         report['worker_result'] = json.loads((stage / 'result.json').read_text())
     finally:
@@ -703,24 +746,15 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report.get('maximum_controller_and_cpu_worker_rss_bytes_sampled', 0))
       if partition_gpu_parity:
         from openpilot.tools.jetson.nexo_n16_split_gpu import memory_summary
-        last_check = getattr(guard, 'last', {})
-        report['ssh_guard'] = {k: last_check[k] for k in ('check_kind', 'stage', 'remote_step', 'elapsed_ms', 'stage_started_ms',
-                               'code', 'offroad_allowed', 'ncm_reason', 'timeout_s') if k in last_check}
+        report['ssh_guard'] = guard_evidence()
         report['cpu_runtime'] = read_report(stage / 'cpu-runtime.json')
         roles = (('build_left', 'gpu_plain', 'build_left_no_fp16', 'gpu_no_fp16') if precision_pair else
+                 ('build_left_no_fp16', 'gpu_no_fp16') if precision_off else
                  ('build_conv16', 'gpu_conv16', 'build_conv32', 'gpu_conv32') if isolated_conv else
                  ('build_left', 'gpu_plain', 'build_left_trace', 'gpu_trace') if trace_targets else
                  ('build_left', 'build_right', 'gpu_replay'))
-        if precision_pair:
-          # Keep the first measurement even when the second build or replay was interrupted.
-          report['engines'] = {role: built for role in ('build_left', 'build_left_no_fp16')
-                               if (built := read_report(stage / (role + '-result.json')))}
-          replays = {build: read_report(stage / (replay + '-result.json')) for build, replay in (
-            ('build_left', 'gpu_plain'), ('build_left_no_fp16', 'gpu_no_fp16'))}
-          report['precision_boundary_errors'] = {k: v['boundary_errors'] for k, v in replays.items() if v.get('boundary_errors')}
-          report['first_frame_left_ms'] = {k: v['first_frame_left_ms'] for k, v in replays.items() if v.get('first_frame_left_ms')}
-          if 'fp16_on_vs_off' in replays['build_left_no_fp16']:
-            report['fp16_on_vs_off'] = replays['build_left_no_fp16']['fp16_on_vs_off']
+        if precision_pair or precision_off:
+          report.update(precision_receipts(stage))
         report['gpu_telemetry'] = {role: read_report(stage / (role + '-telemetry.json')) for role in roles}
         report['gpu_memory_summary'] = memory_summary(report['gpu_telemetry'])
         report['engine_build_attempted'] |= any(role in data.get('samples', {}) for role, data in report['gpu_telemetry'].items()
@@ -760,7 +794,7 @@ def main():
                       help='Guarded CPU-only N16 numerical comparison; requires existing verified halves')
   parser.add_argument('--detach-short', action='store_true', help='Acknowledge a guarded first-frame management request under the shared lock')
   parser.add_argument('--gpu-trace-left', metavar='TENSOR', nargs='*', default=None,
-                      help='Trace frame zero: up to two producer outputs, precision-pair for the Carrot FP16 flag A/B, encoder-stages for four upstream checkpoints, or conv-isolated for separate FP16/FP32 stem engines.')
+                      help='Trace frame zero: up to two producer outputs, precision-pair for the Carrot FP16 flag A/B, precision-off for the disabled flag alone, encoder-stages for four upstream checkpoints, or conv-isolated for separate FP16/FP32 stem engines.')
   parser.add_argument('--carrot-builder-profile', action='store_true',
                       help='Use upstream TRT10 weak FP16/opt3 with NEXO memory guards; existing N16 only, no publication')
   parser.add_argument('--partition-gpu-parity', action='store_true',

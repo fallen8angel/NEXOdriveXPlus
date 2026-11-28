@@ -31,6 +31,40 @@ def meminfo_bytes(path: Path = Path('/proc/meminfo')) -> dict[str, int]:
   return result
 
 
+def guard_load_sample(data_dir: Path, pressure: Path = Path('/proc/pressure'), devices: Path = Path('/sys/dev/block')) -> dict:
+  """PSI totals count microseconds with at least one stalled task on this host."""
+  from openpilot.tools.jetson.manage import _gpu_evidence
+  totals = {}
+  for resource in ('cpu', 'io', 'memory'):
+    try:
+      for line in (pressure / resource).read_text().splitlines():
+        if line.startswith('some '):
+          total = dict(field.split('=', 1) for field in line.split()[1:])['total']
+          totals[resource] = int(total)
+          break
+    except (OSError, ValueError, KeyError):
+      pass
+  loads = [g['load_pct'] for g in _gpu_evidence()['gpu'] if g['load_pct'] is not None]
+  disk = {}
+  try:
+    dev = data_dir.stat().st_dev
+    # Linux block statistics count sectors in 512-byte units even on 4K media.
+    counters = (devices / f'{os.major(dev)}:{os.minor(dev)}' / 'stat').read_text().split()
+    disk = {'read_bytes': int(counters[2]) * 512, 'written_bytes': int(counters[6]) * 512, 'busy_ms': int(counters[9])}
+  except (OSError, ValueError, IndexError):
+    pass
+  return {'pressure_us': totals, 'gpu_pct': max(loads, default=None), 'data_disk': disk}
+
+
+def guard_load_window(before, after):
+  return {'system_stall_ms': {key: round((value - before['pressure_us'][key]) / 1000, 3)
+                              for key, value in after['pressure_us'].items()
+                              if key in before['pressure_us'] and value >= before['pressure_us'][key]},
+          'data_disk_delta': {key: value - before['data_disk'][key] for key, value in after['data_disk'].items()
+                              if key in before['data_disk'] and value >= before['data_disk'][key]},
+          'gpu_pct_before': before['gpu_pct'], 'gpu_pct_after': after['gpu_pct']}
+
+
 def _proc_tree(root_pid: int, proc: Path = Path('/proc'), maximum: int = 12) -> list[int]:
   """Bounded same-user worker tree; missing or vanished PIDs are harmless."""
   if type(root_pid) is not int or root_pid <= 0:
@@ -127,6 +161,8 @@ def classify_trial(result: dict | None) -> dict:
     code = 'synthetic_only'
   elif value.get('phase') == 'offline_gpu_precision_pair_complete' and state == 'gpu_left_trace_complete':
     code = 'offline_gpu_first_frame_precision_comparison'
+  elif value.get('phase') == 'offline_gpu_precision_off_complete' and state == 'gpu_left_trace_complete':
+    code = 'offline_gpu_first_frame_fp16_off_only'
   elif value.get('trace_targets') in (['conv-isolated'], ('conv-isolated',)) and state == 'gpu_left_trace_complete':
     code = 'offline_gpu_isolated_conv_only'
   elif value.get('trace_targets') and state == 'gpu_left_trace_complete':

@@ -67,13 +67,15 @@ def test_trace_keeps_plain_engine_as_control_and_identifies_mismatching_operands
         outputs[names.index('pixels')] += 1
       return outputs
   monkeypatch.setattr(split, 'GpuSession', EmulatedSession)
-  trace.replay_trace(tmp_path, baseline=True)
   (tmp_path / 'build_left_no_fp16-result.json').write_bytes((tmp_path / 'build_left-result.json').read_bytes())
+  off = trace.replay_trace(tmp_path, baseline=True, build_role='build_left_no_fp16', compare_control=False)
+  assert off['boundary_errors'] and 'fp16_on_vs_off' not in off and not (tmp_path / 'plain-gpu.npz').exists()
+  trace.replay_trace(tmp_path, baseline=True)
   pair = trace.replay_trace(tmp_path, baseline=True, build_role='build_left_no_fp16')
   assert all(m['max_abs_error'] == 0.0 for m in pair['fp16_on_vs_off'].values())
   assert pair['first_frame_left_ms']['total'] > 0
   report = trace.replay_trace(tmp_path, baseline=False)
-  assert len(closed) == 3 and source.read_bytes() == before
+  assert len(closed) == 4 and source.read_bytes() == before
   point = report['earliest_sampled_mismatch']
   assert (point and point['tensor']) == {'none': None, 'tap': None, 'operand': 'pixels', 'output': 'boundary'}[damage]
   assert report['producers']['boundary']['finding'] == expected
