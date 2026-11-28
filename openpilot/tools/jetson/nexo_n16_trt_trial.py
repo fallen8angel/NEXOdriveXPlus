@@ -666,18 +666,12 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report['elapsed_s'] = round(time.monotonic() - started, 1)
         if sequence_trial:
           report['frame_progress'] = cpu_frame_progress(phase, first_frame_only=bool(trace_targets))
-        if previous_phase != phase or timeline.total_samples % 10 == 0:
-          if sequence_trial:
-            if precision_pair or precision_off:
-              report.update(precision_receipts(stage))
-            save_json(target, report)
-          save_json(timeline_target, timeline.export())
-          if on_progress:
-            progress = report.get('frame_progress', {})
-            frame = f" {progress['current_frame']}/{progress['frames_per_stage']}" if progress.get('current_frame') else ''
-            available = f" min_free={available_now / (1 << 30):.2f} GiB" if available_now is not None else ''
-            on_progress(f"N16 {report['elapsed_s']:.1f}s {phase}{frame}{available}")
-        previous_phase = phase
+        refresh_progress = previous_phase != phase or timeline.total_samples % 10 == 0
+        if refresh_progress and on_progress:
+          progress = report.get('frame_progress', {})
+          frame = f" {progress['current_frame']}/{progress['frames_per_stage']}" if progress.get('current_frame') else ''
+          available = f" min_free={available_now / (1 << 30):.2f} GiB" if available_now is not None else ''
+          on_progress(f"N16 {report['elapsed_s']:.1f}s {phase}{frame}{available}")
         if (time.monotonic() - last_guard >= 3.0):
           if (checked_state() is not True or (ROOT / 'current').resolve() != release
               or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config):
@@ -689,6 +683,16 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           raise RuntimeError('N16 trial storage reserve below 1.5 GiB; stopping')
         if available_now is not None and available_now < MEMORY_FLOOR:
           raise RuntimeError('N16 trial memory reserve below 2 GiB; stopping')
+        if refresh_progress:
+          if sequence_trial:
+            if precision_pair or precision_off:
+              report.update(precision_receipts(stage))
+            save_json(target, report)
+          # The live receipt already carries progress and memory minima. Avoid
+          # rewriting the whole timeline during a long, unchanged off-only build.
+          if not precision_off or previous_phase != phase:
+            save_json(timeline_target, timeline.export())
+        previous_phase = phase
       if child.exitcode != 0:
         raise RuntimeError('N16 worker terminated; see transient logs and kernel journal')
       if checked_state() is not True:

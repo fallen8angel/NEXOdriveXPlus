@@ -244,8 +244,9 @@ def test_builder_lowers_only_worker_priority_and_records_cpu_observations(tmp_pa
   assert sample['worker_nice'] == 5 and sample['elapsed_s'] >= 0 and sample['worker_cpu_s'] >= 0
 
 
-@pytest.mark.parametrize('carrot_profile,disable_fp16', [(False, False), (True, False), (True, True)])
-def test_carrot_builder_uses_upstream_flags_without_relaxing_resource_guards(tmp_path, monkeypatch, carrot_profile, disable_fp16):
+@pytest.mark.parametrize('carrot_profile,disable_fp16,paced', [(False, False, False), (True, False, False),
+                                                              (True, True, False), (True, True, True)])
+def test_carrot_builder_uses_upstream_flags_without_relaxing_resource_guards(tmp_path, monkeypatch, carrot_profile, disable_fp16, paced):
   from collections import deque
   from pathlib import Path
 
@@ -298,7 +299,11 @@ def test_carrot_builder_uses_upstream_flags_without_relaxing_resource_guards(tmp
                         NetworkDefinitionCreationFlag=SimpleNamespace(STRONGLY_TYPED=2),
                         MemoryPoolType=SimpleNamespace(WORKSPACE='workspace', TACTIC_DRAM='dram'))
   monkeypatch.setattr(gpu.shutil, 'disk_usage', lambda _: SimpleNamespace(free=4 << 30))
-  result = gpu.build_half(tmp_path, side, trt, lambda _: None, deque(), carrot_profile=carrot_profile, disable_fp16=disable_fp16)
+  phases = []
+  result = gpu.build_half(tmp_path, side, trt, phases.append, deque(), carrot_profile=carrot_profile,
+                          disable_fp16=disable_fp16, pace_plan_write=paced)
+  assert ('write_left_no_fp16_plan' in phases) == paced
+  assert ('plan_write_elapsed_ms' in result) == paced
   assert result['strongly_typed'] is not carrot_profile and not result['tf32']
   assert original.read_bytes() == b'original-graph'
   assert result['sha256'] == gpu.digest(tmp_path / (side + '.plan'))
@@ -534,13 +539,17 @@ def test_guard_pressure_window_missing_reset_and_gpu_samples(tmp_path, monkeypat
   device = tmp_path / f'{os.major(dev)}:{os.minor(dev)}'
   device.mkdir()
   (device / 'stat').write_text('0 0 80 0 0 0 200 0 0 60')
-  before = guard_load_sample(tmp_path, tmp_path, tmp_path)
+  meminfo = tmp_path / 'meminfo'
+  meminfo.write_text('Dirty: 11 kB\nWriteback: 3 kB\n')
+  before = guard_load_sample(tmp_path, tmp_path, tmp_path, meminfo)
+  meminfo.unlink()
   (device / 'stat').write_text('0 0 82 0 0 0 203 0 0 80')
   (tmp_path / 'cpu').write_text('some total=2150')
   (tmp_path / 'io').write_text('some total=20')
   monkeypatch.setattr(manage, '_gpu_evidence', lambda: {'gpu': []})
-  assert guard_load_window(before, guard_load_sample(tmp_path, tmp_path, tmp_path)) == {
+  assert guard_load_window(before, guard_load_sample(tmp_path, tmp_path, tmp_path, meminfo)) == {
     'system_stall_ms': {'cpu': 1.15}, 'data_disk_delta': {'read_bytes': 1024, 'written_bytes': 1536, 'busy_ms': 20},
+    'system_writeback_before': {'Dirty_bytes': 11264, 'Writeback_bytes': 3072}, 'system_writeback_after': {},
     'gpu_pct_before': 99.9, 'gpu_pct_after': None}
 
 
@@ -576,8 +585,16 @@ def test_ssh_timeout_during_second_build_keeps_partial_pair_and_stops_worker(tmp
   monkeypatch.setattr(parent, 'readiness', lambda *a, **kw: (tmp_path, b'config', 6 << 30, 6 << 30))
   monkeypatch.setattr(parent.multiprocessing, 'get_context', lambda _: SimpleNamespace(Process=Worker))
   monkeypatch.setattr(parent.os, 'getpgid', lambda pid: 1)
+  saved_phases = []
+  save = parent.save_json
+  def observe(path, value):
+    if path.name == 'nexo-n16-carrot-precision-pair-result.json':
+      saved_phases.append(value.get('phase'))
+    save(path, value)
+  monkeypatch.setattr(parent, 'save_json', observe)
   report = parent.trial(Guard(), partition_gpu_parity=True, partition_cut=360, carrot_builder_profile=True,
                         trace_targets=['precision-pair'])
+  assert 'preflight' in saved_phases and 'build_left_no_fp16' not in saved_phases
   assert report['state'] == 'failed' and report['diagnosis']['diagnosis_code'] == 'offline_gpu_ssh_guard_failed'
   assert report['guard_window']['phase_before'] == 'build_left_no_fp16' and report['guard_window']['phase_after'] == 'built_left'
   assert report['phase'] == 'built_left' and report['artifacts_deleted'] and not list(cache.glob('nexo-n16-trial-*'))
@@ -586,3 +603,37 @@ def test_ssh_timeout_during_second_build_keeps_partial_pair_and_stops_worker(tmp
   assert status['engines']['build_left_no_fp16']['bytes'] == 200 and status['first_frame_left_ms'] == {'build_left': {'total': 63.58}}
   assert status['ssh_guard']['ssh_command_ms'] == 7010 and status['ssh_guard']['elapsed_ms'] == 9158
   assert 'private' not in json.dumps(status)
+
+
+def test_off_plan_paces_dirty_bytes_and_hashes_serialized_source(tmp_path, monkeypatch):
+  block = 256
+  data = bytes(range(256)) * 2 + b'last'
+  path = tmp_path / 'left.plan'
+  sync_offsets, pauses = [], []
+  monkeypatch.setattr(gpu, 'PLAN_WRITE_BLOCK', block)
+  monkeypatch.setattr(gpu, 'PLAN_WRITE_BYTES_PER_S', block * 2)
+  monkeypatch.setattr(gpu.shutil, 'disk_usage', lambda _: SimpleNamespace(free=4 << 30))
+  monkeypatch.setattr(gpu.os, 'fdatasync', lambda fd: sync_offsets.append(gpu.os.fstat(fd).st_size))
+  monkeypatch.setattr(gpu.time, 'monotonic', lambda: 10.0)
+  monkeypatch.setattr(gpu.time, 'sleep', pauses.append)
+  receipt = gpu.write_offline_plan(path, memoryview(data))
+  assert sync_offsets == [256, 512, 516] and pauses == [0.5, 0.5]
+  assert data == path.read_bytes() and receipt['sha256'] == gpu.digest(path)
+  with pytest.raises(FileExistsError):
+    gpu.write_offline_plan(path, memoryview(b'different'))
+  assert data == path.read_bytes()
+
+
+@pytest.mark.parametrize('problem', ['reserve', 'sync'])
+def test_off_plan_stops_without_receipt_on_write_failure(tmp_path, monkeypatch, problem):
+  monkeypatch.setattr(gpu, 'PLAN_WRITE_BLOCK', 5)
+  monkeypatch.setattr(gpu.time, 'sleep', lambda _: None)
+  space = iter([4 << 30, gpu.DISK_FLOOR])
+  monkeypatch.setattr(gpu.shutil, 'disk_usage', lambda _: SimpleNamespace(free=next(space)))
+  if problem == 'sync':
+    def fail(_):
+      raise OSError('device error')
+    monkeypatch.setattr(gpu.os, 'fdatasync', fail)
+  with pytest.raises((RuntimeError, OSError), match='reserve|device error'):
+    gpu.write_offline_plan(tmp_path / 'left.plan', memoryview(b'1234567890'))
+  assert (tmp_path / 'left.plan').read_bytes() == b'12345'

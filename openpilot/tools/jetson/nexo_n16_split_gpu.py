@@ -1,6 +1,7 @@
 """Offroad trial internals. Build cut 360 in scratch and compare against raw CPU replay."""
 from collections import deque
 from contextlib import ExitStack
+import hashlib
 import os
 import shutil
 import sys
@@ -65,7 +66,33 @@ CARROT_BUILDER_SOURCE = '2e8908ef8d1686d176b86c2770abd5b1b051a6a1'
 CARROT_BUILDER_BLOB = 'cd750be7aa5fa4639451d03346f1797950458270'
 
 
-def build_half(stage, side, trt, mark, warnings, *, trace=False, carrot_profile=False, disable_fp16=False):
+# Only the standalone FP16-off trial uses paced writes. Its plan was ~786 MiB
+# on Orin. Limit this worker's dirty data without changing the system IO policy.
+PLAN_WRITE_BLOCK = 8 << 20
+PLAN_WRITE_BYTES_PER_S = 16 << 20
+
+
+def write_offline_plan(path, data):
+  data = data.cast('B')
+  checksum = hashlib.sha256()
+  started = time.monotonic()
+  with path.open('xb', buffering=0) as stream:
+    for offset in range(0, len(data), PLAN_WRITE_BLOCK):
+      block = data[offset:offset + PLAN_WRITE_BLOCK]
+      if shutil.disk_usage(path.parent).free < DISK_FLOOR + len(block):
+        raise RuntimeError('N16 trial storage reserve below safe floor during plan write')
+      block_started = time.monotonic()
+      if stream.write(block) != len(block):
+        raise OSError('Incomplete scratch plan write')
+      os.fdatasync(stream.fileno())
+      checksum.update(block)
+      if offset + len(block) < len(data):
+        time.sleep(max(0.0, len(block) / PLAN_WRITE_BYTES_PER_S - (time.monotonic() - block_started)))
+  return {'sha256': checksum.hexdigest(), 'plan_write_elapsed_ms': round((time.monotonic() - started) * 1000),
+          'plan_write_block_bytes': PLAN_WRITE_BLOCK, 'plan_write_target_bytes_per_s': PLAN_WRITE_BYTES_PER_S}
+
+
+def build_half(stage, side, trt, mark, warnings, *, trace=False, carrot_profile=False, disable_fp16=False, pace_plan_write=False):
   from openpilot.tools.jetson.nexo_n16_trt_memory import _BoundedBuilder, MIB
   if disable_fp16 and (not carrot_profile or trace or side != 'left'):
     raise ValueError('FP16 tactic comparison requires the uninstrumented Carrot left graph')
@@ -112,10 +139,15 @@ def build_half(stage, side, trt, mark, warnings, *, trace=False, carrot_profile=
   if not data.nbytes or shutil.disk_usage(stage).free < DISK_FLOOR + data.nbytes:
     raise RuntimeError('Insufficient scratch plan or disk reserve')
   plan = stage / ('left-trace.plan' if trace else side + '.plan')
-  with plan.open('xb') as stream:
-    stream.write(data)
+  if pace_plan_write:
+    mark('write_left_no_fp16_plan')
+    identity = write_offline_plan(plan, data)
+  else:
+    with plan.open('xb') as stream:
+      stream.write(data)
+    identity = {'sha256': digest(plan)}
   mark('built_' + side)
-  receipt = {'bytes': data.nbytes, 'sha256': digest(plan), 'strongly_typed': not carrot_profile, 'tf32': False,
+  receipt = {'bytes': data.nbytes, **identity, 'strongly_typed': not carrot_profile, 'tf32': False,
              'workspace_mib': 256, 'tactic_dram_mib': 512, 'aux_streams': 0}
   if carrot_profile:
     receipt.update(builder_profile='carrot_trt10_bounded', upstream_commit=CARROT_BUILDER_SOURCE,
@@ -235,7 +267,9 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False):
       options = {'carrot_profile': True} if carrot_profile else {}
       if role == 'build_left_no_fp16':
         if off_only:
+          mark('prepare_left_no_fp16_onnx')
           prepare_half(stage, side)
+          options['pace_plan_write'] = True
         options['disable_fp16'] = True
       result = build_half(stage, side, trt, mark, warnings, trace=role == 'build_left_trace', **options)
       result['worker_nice'] = worker_nice

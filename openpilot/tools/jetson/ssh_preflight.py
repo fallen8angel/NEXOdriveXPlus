@@ -347,9 +347,10 @@ def enroll_comma_host_key(target, expected_fingerprint):
 
 # Stderr markers report the last observed remote step even if OpenSSH times out.
 # They are diagnostic only. A complete, valid JSON response is always required.
-STATE_SCRIPT = """import os, sys, json
+STATE_SCRIPT = """import os, sys
 def mark(step):
   print('NEXO_GUARD ' + step, file=sys.stderr, flush=True)
+mark('python_start')
 v = {}
 for k in ('IsOffroad', 'IsOnroad'):
   mark(k)
@@ -363,6 +364,7 @@ except FileNotFoundError:
   v['JetlinkEnabled'] = False
 """
 STATE_RESPONSE = """mark('response')
+import json
 print(json.dumps(v))
 """
 OFFROAD_SCRIPT = STATE_SCRIPT + """mark('authorized_keys')
@@ -390,7 +392,7 @@ def ssh_step(stderr):
     stderr = stderr.decode('utf-8', errors='replace')
   lines = (stderr or '').splitlines()
   for line in reversed(lines):
-    if line in ('NEXO_GUARD IsOffroad', 'NEXO_GUARD IsOnroad', 'NEXO_GUARD JetlinkEnabled',
+    if line in ('NEXO_GUARD python_start', 'NEXO_GUARD IsOffroad', 'NEXO_GUARD IsOnroad', 'NEXO_GUARD JetlinkEnabled',
                 'NEXO_GUARD authorized_keys', 'NEXO_GUARD response'):
       return 'remote_' + line.split()[1]
   lower = (stderr or '').lower()
@@ -406,7 +408,9 @@ def ssh_milestone(stderr):
     stderr = stderr.decode(errors='replace')
   markers = (('debug1: Sending command:', 'remote_exec_requested'), ('Authenticated to ', 'authenticated'),
              ('debug1: SSH2_MSG_NEWKEYS received', 'key_exchange_complete'),
-             ('debug1: Remote protocol version', 'server_banner_received'), ('debug1: Connection established.', 'tcp_connected'))
+             ('debug1: Offering public key:', 'key_offered'), ('debug1: Remote protocol version', 'server_banner_received'),
+             ('debug1: Connection established.', 'tcp_connected'), ('debug1: Connecting to ', 'connecting'),
+             ('debug1: Reading configuration data ', 'reading_client_config'))
   for line in reversed((stderr or '').splitlines()):
     for prefix, milestone in markers:
       if line.startswith(prefix):
@@ -524,14 +528,22 @@ class CommaGuard:
     port = self._port
     self._port = None
     value = (probe(self.target, self.identity_file, live_port=port) if live else probe(self.target, self.identity_file))
-    if value.get('ok') is True and value.get('offroad_allowed') is True:
-      self._port = port if live else value['client']['port']
     value['elapsed_ms'] = round((time.monotonic() - started) * 1000)
-    if not self.last or value.get('ok') is not True or value.get('offroad_allowed') is not True:
-      save_result(self.root, value)
+    persist = not self.last or value.get('ok') is not True or value.get('offroad_allowed') is not True
+    if persist:
+      try:
+        save_result(self.root, value)
+      except OSError as error:
+        # Keep the actual guard failure if DATA cannot persist its diagnostic.
+        if value.get('ok') is not True:
+          self.last = value
+          raise SSHFailure(value) from error
+        raise
     self.last = value
     if value.get('ok') is not True:
       raise SSHFailure(value)
+    if value.get('offroad_allowed') is True:
+      self._port = port if live else value['client']['port']
     return value.get('offroad_allowed') is True
 
 
