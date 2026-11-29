@@ -187,6 +187,178 @@ def full_replay_evidence(cache):
     return {**base, 'reason': str(error)[:300]}
 
 
+# The N16 owner-device integration was published on carrot-nav, not carrot-wip.
+# This retained document is readable at the reviewed carrot-wip commit; it is
+# external evidence, not an independently reproduced NEXO result.
+N16_INTEGRATION_REFERENCE = {
+  'repository': 'ajouatom/openpilot',
+  'reviewed_commit': '2c380c9bec3a05a547e259f0717d3f0e029b3fe1',
+  'document': 'docs/jetson_n16_integration_20261020.md',
+  'runtime_branch_documented': 'carrot-nav',
+  'model_sha256': MODEL_SHA,
+  'model_bytes': 814591107,
+  'documented_cpu_transform_frames': 140,
+  'documented_cpu_reset_frames': 8,
+  'documented_gpu_probe_frames': 3,
+  'documented_parked_model_frames': 6000,
+  'documented_parked_model_hz': 19.99946879,
+  'independently_reproduced_here': False,
+  'road_acceptance_established': False,
+}
+DIRECT_RECEIPT = 'nexo-n16-trial-result.json'
+ACCUMULATION_RECEIPT = 'nexo-n16-carrot-precision-accumulation-result.json'
+DIRECT_FLAGS = ('partition_plan_only', 'partition_extract_only', 'partition_parity_only',
+                'partition_boundary_diagnose_only', 'partition_stateful_cpu_only', 'partition_gpu_parity')
+
+
+def direct_path_evidence(cache):
+  """Read a saved whole-model trial; distinguish build success from parity.
+
+  Missing or incomplete evidence never authorizes another build. A historical
+  allocation failure remains a blocker; idle RAM cannot prove build fit.
+  """
+  base = {'receipt_present': False, 'receipt_consistent': False,
+          'whole_engine_synthetic_verified': False, 'whole_engine_parity_verified': False,
+          'production_activation_allowed': False, 'repeat_identical_build_recommended': False}
+  try:
+    data = json.loads(read_bounded(cache / DIRECT_RECEIPT, limit=1024 * 1024))
+    if not isinstance(data, dict):
+      raise ValueError('Not a whole-model receipt')
+    base['receipt_present'] = True
+    if (data.get('model_sha256') != MODEL_SHA
+        or any(data.get(k) is not False for k in DIRECT_FLAGS)
+        or data.get('trace_targets') not in (None, [])
+        or data.get('vehicle_control_enabled') is not False
+        or data.get('production_engine_published') is not False
+        or data.get('production_activation_allowed', False) is not False
+        or data.get('artifacts_deleted') is not True
+        or data.get('state') not in ('passed', 'failed', 'timed_out')
+        or type(data.get('gpu_inference_verified')) is not bool):
+      raise ValueError('Direct model, mode, guard or completion identity mismatch')
+    initial, minimum = data.get('available_memory'), data.get('minimum_memory_available_bytes')
+    if (type(initial) is not int or type(minimum) is not int or not 0 < minimum <= initial):
+      raise ValueError('Invalid direct-build memory evidence')
+    workspace, opt, tactic = (data.get(k) for k in ('workspace_mib', 'optimization_level', 'tactic_dram_mib'))
+    if ((workspace != 'vendor_default' and (type(workspace) is not int or not 256 <= workspace <= 1024))
+        or type(opt) is not int or not 0 <= opt <= 3
+        or (tactic is not None and (type(tactic) is not int or tactic <= 0))
+        or type(data.get('split_builder')) is not bool):
+      raise ValueError('Invalid direct builder profile')
+    phase = data.get('phase')
+    error = str(data.get('error') or '')[:1000]
+    passed = data['state'] == 'passed'
+    if passed != data['gpu_inference_verified']:
+      raise ValueError('Direct trial verdict disagrees with inference evidence')
+    outcome = 'build_or_validation_failed'
+    latency = None
+    if passed:
+      times = data.get('inference_ms')
+      if (phase != 'synthetic_inference' or data.get('input_count') != 11 or data.get('output_count') != 6
+          or not isinstance(times, list) or not 1 <= len(times) <= 100
+          or data.get('samples') != len(times) or not all(finite_nonnegative(t) for t in times)
+          or not isinstance(data.get('engine_sha256'), str)
+          or len(data['engine_sha256']) != 64
+          or any(ch not in '0123456789abcdef' for ch in data['engine_sha256'])):
+        raise ValueError('Incomplete synthetic direct inference evidence')
+      outcome = 'synthetic_constant_input_only'
+      latency = {'samples': len(times), 'mean': sum(times) / len(times), 'max': max(times)}
+    elif 'memory reserve' in error.lower():
+      outcome = 'host_memory_guard'
+    elif any(s in error.lower() for s in ('out of memory', 'cudaerrormemoryallocation', 'error 12')):
+      outcome = 'cuda_allocation_failed'
+    elif data['state'] == 'timed_out':
+      outcome = 'time_limit'
+    return {**base, 'receipt_consistent': True, 'outcome': outcome, 'phase': phase,
+            'error': error, 'whole_engine_synthetic_verified': passed,
+            'constant_input_inference_ms': latency,
+            'initial_memavailable_bytes': initial, 'minimum_memavailable_bytes': minimum,
+            'builder_profile': {'workspace_mib': workspace, 'optimization_level': opt,
+                                'tactic_dram_mib': tactic, 'separate_patch_worker': data['split_builder']}}
+  except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as error:
+    return {**base, 'reason': str(error)[:300]}
+
+
+def accumulation_evidence(cache):
+  """Summarize the last CPU-only storage sensitivity result, not GPU precision."""
+  base = {'receipt_present': False, 'receipt_consistent': False,
+          'gpu_precision_verified': False, 'production_activation_allowed': False}
+  try:
+    data = json.loads(read_bounded(cache / ACCUMULATION_RECEIPT, limit=1024 * 1024))
+    if not isinstance(data, dict):
+      raise ValueError('Not an accumulation receipt')
+    base['receipt_present'] = True
+    if (data.get('model_sha256') != MODEL_SHA or data.get('partition_cut') != 360
+        or data.get('trace_targets') != ['precision-accumulation']
+        or data.get('state') != 'cpu_precision_accumulation_complete'
+        or data.get('phase') != 'offline_cpu_precision_accumulation_complete'
+        or data.get('artifacts_deleted') is not True
+        or any(data.get(k) is not False for k in ('engine_build_attempted', 'gpu_inference_verified',
+               'gpu_parity_verified', 'vehicle_control_enabled', 'production_activation_allowed',
+               'production_engine_published'))):
+      raise ValueError('Accumulation trial identity or guard mismatch')
+    evidence = data['precision_accumulation']
+    bounds = evidence['trace_boundary_errors']
+    if (evidence.get('baseline_exact') is not True or evidence.get('source_sha256') != MODEL_SHA
+        or set(bounds) != BOUNDARIES or any(type(v) not in (int, float) or v != 0 for v in bounds.values())
+        or evidence.get('actual_kernel_precision_measured') is not False
+        or evidence.get('native_fp16_execution_verified') is not False):
+      raise ValueError('Missing exact CPU anchor or unsupported GPU claim')
+    nodes = {'InsertedPrecisionFreeCast_' + name for name in ('add_26', 'mul_27', 'add_27')}
+    baseline = evidence['baseline_vs_observed']
+    metrics = evidence['cases']['all_half_storage']['vs_observed_cpu']
+    if set(baseline) != nodes or set(metrics) != nodes:
+      raise ValueError('Incomplete residual observations')
+    for m in baseline.values():
+      if (m.get('elements') != 131072 or type(m.get('outside_tolerance')) is not int
+          or m['outside_tolerance'] != 0 or type(m.get('max_abs_error')) not in (int, float)
+          or m['max_abs_error'] != 0 or m.get('passed') is not True):
+        raise ValueError('Residual CPU anchor changed')
+    for m in metrics.values():
+      if (m.get('elements') != 131072 or type(m.get('outside_tolerance')) is not int
+          or not 0 <= m['outside_tolerance'] <= 131072 or not finite_nonnegative(m.get('max_abs_error'))
+          or m.get('passed') is not (m['outside_tolerance'] == 0)
+          or (m['max_abs_error'] > FULL_POLICY['atol']) != (m['outside_tolerance'] > 0)):
+        raise ValueError('Inconsistent residual sensitivity metric')
+    return {**base, 'receipt_consistent': True, 'baseline_exact': True,
+            'all_half_storage_cpu_only': {n: {k: m[k] for k in ('max_abs_error', 'outside_tolerance')}
+                                          for n, m in metrics.items()},
+            'earlier_encoder_accumulation_measured': False}
+  except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as error:
+    return {**base, 'reason': str(error)[:300]}
+
+
+def native_route_benchmark(cache, vendor_verified, split):
+  """Route comparison from real saved evidence; never builds or changes settings."""
+  direct = direct_path_evidence(cache)
+  accumulation = accumulation_evidence(cache)
+  # The upstream document's producer rate, direct constant-input latency and
+  # split recurrent frame latency measure different things. Do not ratio them.
+  if not vendor_verified:
+    next_step = 'verify_installed_carrot_vendor_identity'
+  elif direct['whole_engine_synthetic_verified']:
+    next_step = 'design_guarded_whole_model_recurrent_parity_without_activation'
+  elif direct['receipt_consistent']:
+    next_step = 'review_whole_engine_build_failure_and_memory_budget_before_new_experiment'
+  else:
+    next_step = 'recover_direct_build_receipt_and_memory_timeline_before_new_experiment'
+  return {
+    'upstream_documented_evidence': dict(N16_INTEGRATION_REFERENCE),
+    'upstream_direct_builder': {'network': 'weak_typed_trt10', 'fp16': True, 'optimization_level': 3,
+                                'workspace_fraction': 0.4, 'workspace_min_mib': 256,
+                                'workspace_max_mib': 4096, 'timing_cache': True},
+    'nexo_direct': direct, 'nexo_split': split, 'nexo_cpu_storage_sensitivity': accumulation,
+    'stateful_image_patch': {'deployment_vendor_has_native_n16_patch': False,
+                             'reviewed_openpilot_has_native_n16_patch': True,
+                             'nexo_isolated_port_exists': True,
+                             'runtime_port_equivalence_measured_by_this_audit': False},
+    'latency_comparable': False,
+    'timing_reason': 'constant inputs vs recurrent frame vs published stream; no matched workload',
+    'preferred_research_route': 'native_whole_model_with_existing_offroad_memory_guards',
+    'next_step': next_step, 'automatic_build_allowed': False,
+    'repeat_identical_build_recommended': False, 'production_activation_allowed': False,
+  }
+
+
 def audit(root=ROOT):
   release = root / 'current'
   vendor = release / VENDOR
@@ -214,6 +386,7 @@ def audit(root=ROOT):
   norm = receipt(cache, 'nexo-n16-isolated-layernorm', 'layernorm-isolated', 'offline_gpu_isolated_norm_complete')
   exact_vendor = all(v['matches'] is True for v in files.values())
   manifest_matches = installed_commit == PINNED_CARROT_COMMIT
+  split = full_replay_evidence(cache)
   return {
     'scope': 'read_only_offline_evidence_not_vehicle_approval',
     'upstream_commit': UPSTREAM, 'model_sha256': MODEL_SHA,
@@ -232,7 +405,8 @@ def audit(root=ROOT):
     'mixed_norm_gpu_handoff_exact': mixed_norm_exact(norm),
     'upstream_trt10_profile': 'weak typing, FP16 flag, opt3; no automatic LayerNorm FP32 rewrite in patch_file',
     'upstream_layernorm_fp32_scope': 'CoreML-oriented optional helper, not default TensorRT patch',
-    'whole_replay_evidence': full_replay_evidence(cache),
+    'whole_replay_evidence': split,
+    'native_route_benchmark': native_route_benchmark(cache, exact_vendor and manifest_matches, split),
     'whole_model_parity_verified_by_this_audit': False,
     'production_activation_allowed': False,
   }
