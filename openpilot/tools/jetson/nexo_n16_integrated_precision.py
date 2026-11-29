@@ -1,7 +1,9 @@
 """Offline Carrot left-engine precision A/B. Never publish an engine or alter ONNX."""
 PRESET = ('precision-integrated',)
 TAIL_PRESET = ('precision-tail',)
-PRESETS = (PRESET, TAIL_PRESET)
+from openpilot.tools.jetson.nexo_n16_engine_inspector import PRESET as INSPECT_PRESET
+
+PRESETS = (PRESET, TAIL_PRESET, INSPECT_PRESET)
 # Original graph node names, not generated model weights.
 SELECTED = (('node_conv2d', 'Conv'), ('node_layer_norm', 'LayerNormalization'),
             ('node_add_26', 'Add'), ('node_mul_27', 'Mul'), ('node_add_27', 'Add'),
