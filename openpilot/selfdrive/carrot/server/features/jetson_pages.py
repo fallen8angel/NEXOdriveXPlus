@@ -601,7 +601,7 @@ async function hudUpdateCheck(manual=false){
     $('hudSummaryAvailable').textContent='확인 필요';$('hudSummarySafety').textContent='확인 필요';
     $('hudUpdateMessage').textContent='조회 오류가 발생했습니다. 상세 내역을 확인해 주세요.';
     $('hudUpdateState').textContent='확인 실패: '+String(e);}
-  finally{hudUpdateChecking=false;}
+  finally{hudUpdateLastCheckAt=Date.now();hudUpdateChecking=false;}
 }
 async function hudUpdatePoll(){
   try{
@@ -650,11 +650,20 @@ $('hudUpdateInstall').onclick=async()=>{
 setInterval(hudUpdatePoll,5000);hudUpdatePoll();
 // Only pending/fallback release discovery gets a faster cadence. The backend
 // shares its cache and preserves REST quota cooldown; this never starts an install.
-setInterval(()=>{if(hudUpdateRecheck&&token&&!hudUpdateChecking&&document.visibilityState!=='hidden'&&
-  Date.now()-hudUpdateLastCheckAt>=hudUpdateRetryMs)hudUpdateCheck();},5000);
+function hudUpdatePageVisible(){
+  return document.body?.dataset?.jetsonView==='update'&&document.visibilityState!=='hidden';
+}
+setInterval(()=>{if(token&&!hudUpdateChecking&&hudUpdatePageVisible()&&
+  (!hudUpdateLastCheckAt||(hudUpdateRecheck&&Date.now()-hudUpdateLastCheckAt>=hudUpdateRetryMs)))hudUpdateCheck();},5000);
+document.querySelectorAll('[data-jetson-tab="update"]').forEach(button=>{
+  button.addEventListener('click',()=>{
+    if(token&&!hudUpdateChecking&&hudUpdatePageVisible()&&
+       Date.now()-hudUpdateLastCheckAt>=15000)hudUpdateCheck(true);
+  });
+});
 // A returning tab uses the same bounded discovery interval.
 function hudUpdateCheckOnResume(){
-  if(hudUpdateOnResume&&token&&!hudUpdateChecking&&document.visibilityState!=='hidden'&&
+  if(hudUpdateOnResume&&token&&!hudUpdateChecking&&hudUpdatePageVisible()&&
     Date.now()-hudUpdateLastCheckAt>=hudUpdateRetryMs)hudUpdateCheck();
 }
 document.addEventListener('visibilitychange',hudUpdateCheckOnResume);
