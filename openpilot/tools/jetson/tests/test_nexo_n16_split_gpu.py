@@ -107,6 +107,12 @@ def test_gpu_replay_with_real_cpu_oracle_and_reused_device_output_buffers(tmp_pa
   result = gpu.replay_gpu(tmp_path, spec, phases.append)
   assert result['frames_completed'] == len(result['left_ms']) == len(result['right_ms']) == 140
   assert result['gpu_parity_verified'] is not damage
+  feedback = result['state_feedback_contract']
+  assert feedback['state'] == 'bindings_inspected'
+  assert feedback['states']['state_feat_q']['mode'] == 'cross_engine'
+  assert feedback['all_state_bindings_match']
+  assert not feedback['device_feedback_enabled']
+  assert not feedback['gpu_speedup_measured']
   assert result['max_ms'] >= result['p95_ms'] >= result['p50_ms'] > 0
   assert result['paired_engine_fps'] == pytest.approx(1000 / result['mean_ms'])
   stages = result['split_stage_ms']
