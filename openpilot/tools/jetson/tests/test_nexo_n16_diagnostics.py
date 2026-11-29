@@ -155,3 +155,64 @@ def test_7000_n16_management_status_cannot_activate_hud(tmp_path):
   assert status['hud_observer']['renderable_objects'] == []
   assert status['diagnosis']['production_activation_allowed'] is False
   assert len(status['memory']['recent_samples']) == 1
+
+
+def _fake_proc(proc, pid, ppid, group, session, rss, children=''):
+  entry = proc / str(pid)
+  task = entry / 'task' / str(pid)
+  task.mkdir(parents=True)
+  (task / 'children').write_text(children)
+  (entry / 'stat').write_text(f'{pid} (test name ) with parens) S {ppid} {group} {session} 0 0 0')
+  (entry / 'status').write_text(f'VmRSS: {rss} kB\nVmHWM: {rss + 1} kB\nVmSwap: 0 kB\n')
+
+
+def test_isolated_group_sampling_recovers_missing_builder_and_excludes_other_session(tmp_path):
+  proc = tmp_path / 'proc'
+  _fake_proc(proc, 123, 10, 123, 123, 20)  # task/children omitted builder
+  _fake_proc(proc, 124, 123, 123, 123, 4096)
+  _fake_proc(proc, 125, 1, 123, 123, 100)  # reparented child
+  _fake_proc(proc, 456, 10, 456, 456, 8192)
+  result = proc_memory_bytes(123, proc, isolated_group=True, expected_builder_pid=124)
+  assert result['worker_group_scan_complete'] is True
+  assert result['worker_processes_observed'] == 3
+  assert result['worker_rss_bytes'] == (20 + 4096 + 100) * 1024
+  assert result['builder_rss_bytes'] == 4096 * 1024
+  assert result['builder_rss_observed'] is True
+  other = proc_memory_bytes(123, proc, isolated_group=True, expected_builder_pid=456)
+  assert other['builder_rss_bytes'] is None
+  assert other['builder_rss_observed'] is False
+
+
+def test_unverified_session_does_not_attribute_external_builder_memory(tmp_path):
+  proc = tmp_path / 'proc'
+  _fake_proc(proc, 123, 10, 10, 10, 20, '124')
+  _fake_proc(proc, 124, 123, 10, 10, 4096)
+  result = proc_memory_bytes(123, proc, isolated_group=True, expected_builder_pid=124)
+  assert result['worker_group_scan_complete'] is False
+  assert result['builder_rss_observed'] is False
+  assert result['builder_rss_bytes'] is None
+
+
+def test_whole_phase_summary_preserves_early_samples_and_unknowns():
+  trace = Timeline(limit=2)
+  for phase, available, rss, complete in (
+      ('onnx_save', 500, None, True),
+      ('tensorrt_engine_build', 300, 200, True),
+      ('tensorrt_engine_build', 100, 400, True),
+      ('tensorrt_engine_build', 150, None, False),
+      ('finished', 600, None, False)):
+    trace.record({'MemAvailable_bytes': available, 'CmaFree_bytes': available // 2,
+                  'worker_rss_bytes': 450, 'worker_group_scan_complete': complete,
+                  'builder_rss_observed': rss is not None, 'builder_rss_bytes': rss}, phase)
+  result = trace.export()
+  assert len(result['samples']) == 2
+  assert result['whole_builder_rss_samples'] == 2
+  assert result['maximum_whole_builder_rss_bytes_sampled'] == 400
+  assert result['group_scan_incomplete_samples'] == 2
+  stage = result['whole_phase_memory']['tensorrt_engine_build']
+  assert stage['samples'] == 3
+  assert stage['minimum_memavailable_bytes'] == 100
+  assert stage['minimum_cmafree_bytes'] == 50
+  assert stage['maximum_builder_rss_bytes'] == 400
+  assert result['whole_phase_memory']['onnx_save']['maximum_builder_rss_bytes'] is None
+  assert result['cuda_memory_peak_verified'] is False
