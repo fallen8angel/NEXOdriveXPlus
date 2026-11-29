@@ -299,3 +299,43 @@ def test_native_whole_probe_requires_verified_builder_exit_and_guard(tmp_path):
     report = audit.native_route_benchmark(tmp_path, True, {})
     assert not report['nexo_direct']['receipt_consistent']
     assert not report['automatic_build_allowed']
+
+
+def test_whole_memory_history_recovers_legacy_and_native_failure_without_builder_rss_claim(tmp_path):
+  gib = 1024**3
+  for native, opt, minimum, progress in ((False, 0, 2099941376, 0.5), (True, 3, 1508909056, 0.667)):
+    stem = 'nexo-n16-whole-carrot-probe' if native else 'nexo-n16-trial'
+    record = {**direct_receipt(), 'available_memory': 7 * gib,
+              'minimum_memory_available_bytes': minimum,
+              'optimization_level': opt, 'error': 'RuntimeError: N16 trial memory reserve below 2 GiB; stopping',
+              'memory_timeline_samples': 381, 'maximum_worker_rss_bytes_observed': 27316224,
+              'worker_result': {'gpu_inference_verified': False, 'progress': progress}}
+    if native:
+      record['whole_carrot_probe'] = True
+    else:
+      for key in (*audit.DIRECT_FLAGS, 'gpu_inference_verified'):
+        record.pop(key)
+    result_path = tmp_path / (stem + '-result.json')
+    result_path.write_text(json.dumps(record))
+    timeline_path = tmp_path / (stem + '-memory.json')
+    timeline = {'schema_version': 1, 'scope': 'read_only_shared_RAM_samples_not_cuda_peak',
+                'samples_taken': 381, 'minimum_memavailable_bytes': minimum,
+                'samples': [{'phase': 'tensorrt_engine_build', 'MemAvailable_bytes': minimum, 'CmaFree_bytes': 0}]}
+    timeline_path.write_text(json.dumps(timeline))
+    before = result_path.read_bytes(), timeline_path.read_bytes()
+    out = audit.whole_memory_history(tmp_path, native_probe=native)
+    assert out['memory_evidence_consistent']
+    assert out['observed_floor_shortfall_bytes'] == 2 * gib - minimum
+    assert out['history_truncated']
+    assert not out['builder_rss_coverage_verified']
+    assert out['maximum_builder_rss_bytes_sampled'] is None
+    assert not out['required_ram_bytes_proven']
+    assert not out['cuda_peak_measured']
+    assert (result_path.read_bytes(), timeline_path.read_bytes()) == before
+  decision = audit.native_route_benchmark(tmp_path, True, {})
+  assert decision['next_step'] == 'compare_compatible_higher_memory_build_environment_or_new_bounded_strategy_no_identical_retry'
+  assert not decision['automatic_build_allowed']
+  assert not decision['production_activation_allowed']
+  timeline['minimum_memavailable_bytes'] += 1
+  timeline_path.write_text(json.dumps(timeline))
+  assert not audit.whole_memory_history(tmp_path, native_probe=True)['memory_evidence_consistent']
