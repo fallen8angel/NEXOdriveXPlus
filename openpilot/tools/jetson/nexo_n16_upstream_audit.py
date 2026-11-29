@@ -340,18 +340,102 @@ def accumulation_evidence(cache):
     return {**base, 'reason': str(error)[:300]}
 
 
+def whole_memory_history(cache, *, native_probe=False):
+  """Read retained samples from a completed failure, never rerun the builder.
+
+  The old receipt omitted mode flags and top-level GPU status on failures.
+  Accept it only as historical RAM evidence, not as direct-path acceptance.
+  """
+  stem = 'nexo-n16-whole-carrot-probe' if native_probe else 'nexo-n16-trial'
+  result = {'receipt_present': False, 'memory_evidence_consistent': False,
+            'builder_rss_coverage_verified': False, 'cuda_peak_measured': False,
+            'required_ram_bytes_proven': False, 'production_activation_allowed': False}
+  try:
+    record = json.loads(read_bounded(cache / (stem + '-result.json'), limit=1024 * 1024))
+    result['receipt_present'] = True
+    worker = record.get('worker_result', {})
+    if (record.get('model_sha256') != MODEL_SHA or record.get('state') != 'failed'
+        or record.get('phase') != 'tensorrt_engine_build'
+        or record.get('vehicle_control_enabled') is not False
+        or record.get('production_engine_published') is not False
+        or record.get('artifacts_deleted') is not True
+        or record.get('production_activation_allowed', False) is not False
+        or record.get('gpu_inference_verified', worker.get('gpu_inference_verified')) is not False
+        or any(record.get(k, False) is not False for k in DIRECT_FLAGS)
+        or record.get('whole_carrot_probe', False) is not native_probe
+        or 'memory reserve below 2 GiB' not in str(record.get('error'))):
+      raise ValueError('No completed whole-build host-memory-guard record')
+    timeline = json.loads(read_bounded(cache / (stem + '-memory.json'), limit=1024 * 1024))
+    rows = timeline['samples']
+    count = timeline['samples_taken']
+    initial, minimum = record['available_memory'], record['minimum_memory_available_bytes']
+    if (type(initial) is not int or type(minimum) is not int or not 0 < minimum < 2 * 1024**3 <= initial
+        or timeline.get('schema_version') != 1
+        or timeline.get('scope') != 'read_only_shared_RAM_samples_not_cuda_peak'
+        or timeline.get('minimum_memavailable_bytes') != minimum
+        or type(count) is not int or count != record.get('memory_timeline_samples')
+        or not isinstance(rows, list) or not 1 <= len(rows) <= min(256, count)):
+      raise ValueError('Whole-build memory timeline identity mismatch')
+    kept = [r for r in rows if type(r.get('MemAvailable_bytes')) is int and r['MemAvailable_bytes'] >= 0]
+    if not kept or any(r['MemAvailable_bytes'] < minimum for r in kept):
+      raise ValueError('Retained samples disagree with reported low-water mark')
+    stages = {}
+    for r in kept:
+      phase = r.get('phase', 'unknown')
+      if not isinstance(phase, str) or len(phase) > 80:
+        phase = 'unknown'
+      s = stages.setdefault(phase, {'samples': 0, 'minimum_memavailable_bytes': None,
+                                    'minimum_cmafree_bytes': None})
+      s['samples'] += 1
+      for k, field in (('minimum_memavailable_bytes', 'MemAvailable_bytes'),
+                       ('minimum_cmafree_bytes', 'CmaFree_bytes')):
+        val = r.get(field)
+        if type(val) is int and val >= 0:
+          s[k] = val if s[k] is None else min(s[k], val)
+    builder_count = timeline.get('whole_builder_rss_samples', 0)
+    builder_peak = timeline.get('maximum_whole_builder_rss_bytes_sampled')
+    observed = (native_probe and type(builder_count) is int and 0 < builder_count <= count
+                and type(builder_peak) is int and builder_peak > 0)
+    build_stage = timeline.get('whole_phase_memory', {}).get('tensorrt_engine_build', {})
+    coverage = (observed and type(build_stage.get('samples')) is int and build_stage['samples'] > 0
+                and build_stage.get('builder_rss_samples') == build_stage['samples']
+                and timeline.get('group_scan_incomplete_samples') == 0)
+    progress = worker.get('progress')
+    if not finite_nonnegative(progress) or progress > 1:
+      progress = None
+    return {**result, 'memory_evidence_consistent': True, 'initial_memavailable_bytes': initial,
+            'minimum_memavailable_bytes': minimum, 'observed_shared_memory_drop_bytes': initial - minimum,
+            'guard_floor_bytes': 2 * 1024**3, 'observed_floor_shortfall_bytes': 2 * 1024**3 - minimum,
+            'elapsed_s': record.get('elapsed_s'), 'builder_root_progress_fraction_not_completion': progress,
+            'samples_taken': count, 'samples_retained': len(rows), 'history_truncated': len(rows) < count,
+            'retained_phase_memory': stages,
+            'all_phase_memory': timeline.get('whole_phase_memory', {}),
+            'builder_rss_coverage_verified': coverage, 'builder_rss_observed': observed,
+            'builder_rss_samples': builder_count if type(builder_count) is int else 0,
+            'maximum_builder_rss_bytes_sampled': builder_peak if observed else None,
+            'legacy_reported_group_rss_bytes_not_verified_builder_peak': record.get('maximum_worker_rss_bytes_observed'),
+            'timing_cache_reuse_verified': False,
+            'repeat_identical_build_recommended': False}
+  except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as error:
+    return {**result, 'reason': str(error)[:300]}
+
+
 def native_route_benchmark(cache, vendor_verified, split):
   """Route comparison from real saved evidence; never builds or changes settings."""
   legacy_direct = direct_path_evidence(cache)
   native_direct = direct_path_evidence(cache, native_probe=True)
   direct = native_direct if native_direct['receipt_present'] else legacy_direct
   accumulation = accumulation_evidence(cache)
+  legacy_memory = whole_memory_history(cache)
+  native_memory = whole_memory_history(cache, native_probe=True)
   # The upstream document's producer rate, direct constant-input latency and
   # split recurrent frame latency measure different things. Do not ratio them.
   if not vendor_verified:
     next_step = 'verify_installed_carrot_vendor_identity'
   elif direct['whole_engine_synthetic_verified']:
     next_step = 'design_guarded_whole_model_recurrent_parity_without_activation'
+  elif native_memory['memory_evidence_consistent']:
+    next_step = 'compare_compatible_higher_memory_build_environment_or_new_bounded_strategy_no_identical_retry'
   elif direct['receipt_consistent']:
     next_step = 'review_whole_engine_build_failure_and_memory_budget_before_new_experiment'
   else:
@@ -363,6 +447,7 @@ def native_route_benchmark(cache, vendor_verified, split):
                                 'workspace_max_mib': 4096, 'timing_cache': True},
     'nexo_direct': direct, 'nexo_legacy_direct': legacy_direct, 'nexo_native_probe': native_direct,
     'nexo_split': split, 'nexo_cpu_storage_sensitivity': accumulation,
+    'whole_model_memory_history': {'legacy': legacy_memory, 'native_probe': native_memory},
     'stateful_image_patch': {'deployment_vendor_has_native_n16_patch': False,
                              'reviewed_openpilot_has_native_n16_patch': True,
                              'nexo_isolated_port_exists': True,

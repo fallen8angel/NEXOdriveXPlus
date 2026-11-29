@@ -89,36 +89,100 @@ def _proc_tree(root_pid: int, proc: Path = Path('/proc'), maximum: int = 12) -> 
   return sorted(seen)
 
 
-def proc_memory_bytes(root_pid: int, proc: Path = Path('/proc')) -> dict:
+def _proc_identity(pid: int, proc: Path) -> tuple[int, int, int] | None:
+  """Read PPID, process group and session; comm may contain spaces and ')'."""
+  try:
+    raw = (proc / str(pid) / 'stat').read_text()
+    fields = raw[raw.rindex(')') + 1:].split()
+    return int(fields[1]), int(fields[2]), int(fields[3])
+  except (OSError, ValueError, IndexError):
+    return None
+
+
+def _isolated_group_members(root_pid: int, proc: Path, maximum=64):
+  """Only the worker's own setsid() group, never the SSH or controller group.
+
+  Linux task/children snapshots can omit a child during concurrent exits.
+  Include same-session/group processes even when that snapshot misses them.
+  """
+  if type(root_pid) is not int or root_pid <= 0:
+    return [], False
+  root = _proc_identity(root_pid, proc)
+  if root is None or root[1:] != (root_pid, root_pid):
+    return [], False
+  members = []
+  scanned = 0
+  try:
+    for entry in proc.iterdir():
+      if not entry.name.isdecimal():
+        continue
+      scanned += 1
+      if scanned > 4096:
+        return members, False
+      pid = int(entry.name)
+      identity = _proc_identity(pid, proc)
+      if identity is not None and identity[1:] == (root_pid, root_pid):
+        members.append(pid)
+        if len(members) > maximum:
+          return members[:maximum], False
+  except OSError:
+    return members, False
+  return sorted(members), True
+
+
+def proc_memory_bytes(root_pid: int, proc: Path = Path('/proc'), *, isolated_group=False,
+                      expected_builder_pid=None) -> dict:
   rss, high, swap, active = 0, 0, 0, 0
-  for pid in _proc_tree(root_pid, proc):
+  pids = _proc_tree(root_pid, proc)
+  group_complete = False
+  if isolated_group:
+    members, group_complete = _isolated_group_members(root_pid, proc)
+    pids = sorted(set(pids) | set(members))
+  measured = {}
+  for pid in pids:
     try:
       data = (proc / str(pid) / 'status').read_text()
     except OSError:
       continue
-    active += 1
+    fields = {}
     for line in data.splitlines():
       key, _, value = line.partition(':')
       if key in ('VmRSS', 'VmHWM', 'VmSwap'):
         try:
-          n = int(value.split()[0]) * 1024
-          if key == 'VmRSS':
-            rss += n
-          elif key == 'VmHWM':
-            high += n
-          else:
-            swap += n
+          fields[key] = int(value.split()[0]) * 1024
         except (IndexError, ValueError):
           pass
-  return {'worker_processes_observed': active, 'worker_rss_bytes': rss,
-          'worker_rss_highwater_sum_bytes': high, 'worker_swap_bytes': swap}
+    active += 1
+    rss += fields.get('VmRSS', 0)
+    high += fields.get('VmHWM', 0)
+    swap += fields.get('VmSwap', 0)
+    if 'VmRSS' in fields:
+      measured[pid] = fields
+  out = {'worker_processes_observed': active, 'worker_rss_bytes': rss,
+         'worker_rss_highwater_sum_bytes': high, 'worker_swap_bytes': swap}
+  if isolated_group:
+    # A reported PID is not evidence unless it belongs to this trial's own
+    # group and has a readable RSS sample. Missing measurements stay unknown.
+    builder = measured.get(expected_builder_pid) if type(expected_builder_pid) is int else None
+    identity = _proc_identity(expected_builder_pid, proc) if builder is not None else None
+    if identity is None or identity[1:] != (root_pid, root_pid):
+      builder = None
+    out.update(worker_group_scan_complete=group_complete,
+               worker_rss_processes_sampled=len(measured),
+               builder_rss_bytes=builder.get('VmRSS') if builder is not None else None,
+               builder_rss_highwater_bytes=builder.get('VmHWM') if builder is not None else None,
+               builder_swap_bytes=builder.get('VmSwap') if builder is not None else None,
+               builder_rss_observed=builder is not None)
+  return out
 
 
-def system_sample(pid: int | None = None, *, now: float | None = None) -> dict:
+def system_sample(pid: int | None = None, *, now: float | None = None,
+                  isolated_group=False, expected_builder_pid=None) -> dict:
   value = {'elapsed_wall_unix': round(time.time() if now is None else now, 3)}
   value.update(meminfo_bytes())
   if pid is not None:
-    value.update(proc_memory_bytes(pid))
+    value.update(proc_memory_bytes(pid, isolated_group=isolated_group,
+                                   expected_builder_pid=expected_builder_pid))
   return value
 
 
@@ -131,6 +195,10 @@ class Timeline:
     self.total_samples = 0
     self.minimum_available_bytes = None
     self.maximum_worker_rss_bytes = 0
+    self.maximum_builder_rss_bytes = None
+    self.builder_samples = 0
+    self.group_scan_incomplete_samples = 0
+    self.phase_memory = {}
 
   def record(self, sample: dict, phase: str) -> None:
     entry = dict(sample)
@@ -142,6 +210,30 @@ class Timeline:
                                      else min(self.minimum_available_bytes, available))
     if type(rss) is int:
       self.maximum_worker_rss_bytes = max(self.maximum_worker_rss_bytes, rss)
+    if 'worker_group_scan_complete' in entry:
+      if entry['worker_group_scan_complete'] is not True:
+        self.group_scan_incomplete_samples += 1
+      phase_key = entry['phase']
+      if phase_key not in self.phase_memory and len(self.phase_memory) >= 32:
+        phase_key = 'other'
+      stage = self.phase_memory.setdefault(phase_key, {'samples': 0, 'builder_rss_samples': 0,
+        'minimum_memavailable_bytes': None, 'maximum_builder_rss_bytes': None,
+        'maximum_group_rss_bytes': None, 'minimum_cmafree_bytes': None})
+      stage['samples'] += 1
+      for field, key, choose in (('MemAvailable_bytes', 'minimum_memavailable_bytes', min),
+                                 ('CmaFree_bytes', 'minimum_cmafree_bytes', min),
+                                 ('worker_rss_bytes', 'maximum_group_rss_bytes', max),
+                                 ('builder_rss_bytes', 'maximum_builder_rss_bytes', max)):
+        amount = entry.get(field)
+        if type(amount) is int and amount >= 0:
+          previous = stage[key]
+          stage[key] = amount if previous is None else choose(previous, amount)
+      builder_rss = entry.get('builder_rss_bytes')
+      if entry.get('builder_rss_observed') is True and type(builder_rss) is int:
+        self.builder_samples += 1
+        stage['builder_rss_samples'] += 1
+        previous = self.maximum_builder_rss_bytes
+        self.maximum_builder_rss_bytes = builder_rss if previous is None else max(previous, builder_rss)
     self.samples.append(entry)
     if len(self.samples) > self.limit:
       self.samples.pop(0)
@@ -152,6 +244,10 @@ class Timeline:
             'samples': list(self.samples), 'samples_taken': self.total_samples,
             'minimum_memavailable_bytes': self.minimum_available_bytes,
             'maximum_worker_rss_bytes': self.maximum_worker_rss_bytes,
+            'whole_builder_rss_samples': self.builder_samples,
+            'maximum_whole_builder_rss_bytes_sampled': self.maximum_builder_rss_bytes,
+            'group_scan_incomplete_samples': self.group_scan_incomplete_samples,
+            'whole_phase_memory': dict(self.phase_memory),
             'cuda_memory_peak_verified': False, 'gpu_memory_shared_with_cpu': True}
 
 
