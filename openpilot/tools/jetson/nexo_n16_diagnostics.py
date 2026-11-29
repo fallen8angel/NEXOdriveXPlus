@@ -162,6 +162,8 @@ def classify_trial(result: dict | None) -> dict:
   reason = str(value.get('error') or '')[:320].lower()
   if state == 'passed' and value.get('gpu_inference_verified') is True:
     code = 'synthetic_only'
+  elif value.get('phase') == 'offline_gpu_integrated_precision_complete' and state == 'gpu_left_trace_complete':
+    code = 'offline_gpu_integrated_first_frame_only'
   elif value.get('phase') == 'offline_gpu_precision_pair_complete' and state == 'gpu_left_trace_complete':
     code = 'offline_gpu_first_frame_precision_comparison'
   elif value.get('phase') == 'offline_gpu_precision_off_complete' and state == 'gpu_left_trace_complete':

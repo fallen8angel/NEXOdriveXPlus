@@ -12,6 +12,7 @@ from openpilot.tools.jetson.engine_experiments import memory_snapshot
 from openpilot.tools.jetson.nexo_n16_conv_isolated import NORM_PRESET, NORM_SIDES, REPLAYS
 from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET, SIDES as MATMUL_SIDES
 from openpilot.tools.jetson.nexo_n16_residual import PRESET as RESIDUAL_PRESET, SIDES as RESIDUAL_SIDES
+from openpilot.tools.jetson.nexo_n16_integrated_precision import PRESET as INTEGRATED_PRESET
 from openpilot.tools.jetson.nexo_n16_cpu_precision import FRAMES, compare_sequence
 from openpilot.tools.jetson.nexo_n16_cpu_workers import ReferenceReplay, _cpu_child, isolated_phase
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
@@ -95,14 +96,16 @@ def write_offline_plan(path, data):
           'plan_write_block_bytes': PLAN_WRITE_BLOCK, 'plan_write_target_bytes_per_s': PLAN_WRITE_BYTES_PER_S}
 
 
-def build_half(stage, side, trt, mark, warnings, *, trace=False, carrot_profile=False, disable_fp16=False, pace_plan_write=False):
+def build_half(stage, side, trt, mark, warnings, *, trace=False, carrot_profile=False, disable_fp16=False, pace_plan_write=False, integrated_precision=False):
   from openpilot.tools.jetson.nexo_n16_trt_memory import _BoundedBuilder, MIB
+  if integrated_precision and (not carrot_profile or trace or disable_fp16 or side != 'left'):
+    raise ValueError('Integrated precision requires original Carrot FP16 left graph')
   if disable_fp16 and (not carrot_profile or trace or side != 'left'):
     raise ValueError('FP16 tactic comparison requires the uninstrumented Carrot left graph')
   if carrot_profile and (side not in ('left', 'right') or (trace and side != 'left') or trt.__version__ != '10.3.0'):
     raise ValueError('Carrot builder profile requires original cut-360 halves on TensorRT 10.3')
   mark('prepare_' + side)
-  if disable_fp16:
+  if disable_fp16 or integrated_precision:
     path = stage / 'left-trt.onnx'  # Replay exactly the file parsed by the first builder.
   else:
     path = stage / 'left-trace-trt.onnx' if trace else prepare_half(stage, side)
@@ -134,7 +137,12 @@ def build_half(stage, side, trt, mark, warnings, *, trace=False, carrot_profile=
   if config.get_memory_pool_limit(trt.MemoryPoolType.WORKSPACE) != 256 * MIB:
     raise RuntimeError('TensorRT rejected workspace bound')
   config.clear_flag(trt.BuilderFlag.TF32)
-  mark('build_left_no_fp16' if disable_fp16 else 'build_' + side)
+  constraints = None
+  if integrated_precision:
+    from openpilot.tools.jetson.nexo_n16_integrated_precision import apply_constraints
+    mark('constrain_left_precision')
+    constraints = apply_constraints(path, network, config, trt)
+  mark('build_left_precision' if integrated_precision else 'build_left_no_fp16' if disable_fp16 else 'build_' + side)
   serialized = builder.build_serialized_network(network, config)
   if serialized is None:
     raise RuntimeError('TensorRT builder returned no plan: ' + ' | '.join(list(warnings)[-3:]))
@@ -156,6 +164,8 @@ def build_half(stage, side, trt, mark, warnings, *, trace=False, carrot_profile=
     receipt.update(builder_profile='carrot_trt10_bounded', upstream_commit=CARROT_BUILDER_SOURCE,
                    upstream_builder_blob=CARROT_BUILDER_BLOB, fp16_builder_flag=not disable_fp16, optimization_level=3,
                    parsed_onnx_sha256=digest(path))
+  if constraints is not None:
+    receipt['integrated_precision'] = constraints
   return receipt
 
 
@@ -271,10 +281,12 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_p
       raise ValueError('Requires TensorRT 10.3.0')
     mark(role + '_start')
     if role.startswith('build_'):
-      side = 'left' if role in ('build_left_trace', 'build_left_no_fp16') else role.removeprefix('build_')
+      side = 'left' if role in ('build_left_trace', 'build_left_no_fp16', 'build_left_precision') else role.removeprefix('build_')
       options = {'carrot_profile': True} if carrot_profile else {}
       if pace_plan_write or side in ('conv16', 'conv32', 'convmixed', *NORM_SIDES, *MATMUL_SIDES, *RESIDUAL_SIDES):
         options['pace_plan_write'] = True
+      if role == 'build_left_precision':
+        options.update(integrated_precision=True, pace_plan_write=True)
       if role == 'build_left_no_fp16':
         if off_only:
           mark('prepare_left_no_fp16_onnx')
@@ -299,6 +311,9 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_p
       from openpilot.tools.jetson.nexo_n16_conv_isolated import replay_isolated_conv
       result = (replay_isolated_conv(stage, 'conv32', save_control=True) if role == 'gpu_control32' else
                 replay_isolated_conv(stage, role.removeprefix('gpu_')))
+    elif role == 'gpu_precision':
+      from openpilot.tools.jetson.nexo_n16_gpu_trace import replay_trace
+      result = replay_trace(stage, baseline=True, build_role='build_left_precision', compare_control=False)
     elif role == 'gpu_no_fp16':
       from openpilot.tools.jetson.nexo_n16_gpu_trace import replay_trace
       result = replay_trace(stage, baseline=True, build_role='build_left_no_fp16', compare_control=not off_only)
@@ -321,7 +336,8 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
   off_only = tuple(trace_targets or ()) == ('precision-off',)
   precision_pair = tuple(trace_targets or ()) == ('precision-pair',)
   encoder_trace = tuple(trace_targets or ()) == ('encoder-upstream',)
-  if (type(carrot_profile) is not bool or ((precision_pair or off_only or encoder_trace) and not carrot_profile)
+  integrated = tuple(trace_targets or ()) == INTEGRATED_PRESET
+  if (type(carrot_profile) is not bool or ((precision_pair or off_only or encoder_trace or integrated) and not carrot_profile)
       or (carrot_profile and tuple(trace_targets or ()) in REPLAYS)):
     raise ValueError('Invalid original-graph Carrot precision trial')
   spec, _ = load_registry()
@@ -360,6 +376,25 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
             'gpu_inference_verified': False, 'gpu_parity_verified': False,
             'production_activation_allowed': False}
   builder_args = (True,) if carrot_profile else ()
+  if integrated:
+    from openpilot.tools.jetson.nexo_n16_integrated_precision import summarize_comparison
+    builds, errors, timings = {}, {}, {}
+    for build, replay in (('build_left', 'gpu_plain'), ('build_left_precision', 'gpu_precision')):
+      builds[build] = run(gpu_child, (build, release, stage, True, False, True), build)
+      if builds[build]['parsed_onnx_sha256'] != builds['build_left']['parsed_onnx_sha256']:
+        raise ValueError('Integrated comparison must use identical staged ONNX')
+      measured = run(gpu_child, (replay, release, stage), replay)
+      errors[build] = measured['boundary_errors']
+      timings[build] = measured['first_frame_left_ms']
+      if set(errors[build]) != {edge['tensor'] for edge in approved['boundary']}:
+        raise ValueError('Integrated comparison requires every approved first-frame boundary')
+      (stage / 'left.plan').unlink()
+    return {'state': 'gpu_left_trace_complete', 'phase': 'offline_gpu_integrated_precision_complete',
+            'trace_frame': 0, 'policy': dict(POLICY), 'policy_scope': 'left_boundary_first_frame_only',
+            'engines': builds, 'integrated_boundary_errors': errors, 'first_frame_left_ms': timings,
+            'integrated_comparison': summarize_comparison(errors['build_left'], errors['build_left_precision']),
+            'engine_build_attempted': True, 'stage_controller_and_worker_rss_bytes_sampled': rss,
+            'gpu_inference_verified': False, 'gpu_parity_verified': False, 'production_activation_allowed': False}
   if precision_pair or off_only:
     builds, errors, timings = {}, {}, {}
     roles = [('build_left_no_fp16', 'gpu_no_fp16')]

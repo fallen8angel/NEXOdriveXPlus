@@ -815,3 +815,127 @@ def test_prepare_residual_archives_original_operands_and_three_oracles(tmp_path)
   np.testing.assert_array_equal(arrays['input_1'], bias)
   np.testing.assert_array_equal(arrays['input_2'], scale)
   np.testing.assert_array_equal(arrays['residual32_cpu_2'], arrays['original_2'])
+
+
+def integrated_fixture():
+  from openpilot.tools.jetson import nexo_n16_integrated_precision as policy
+  a = policy.PINNED_OUTPUTS
+  fp32 = ('image', 'weight', 'conv', 'mul26', 'add25', 'permute61', 'view32',
+          'InsertedPrecisionFreeCast_gelu_28', 'InsertedPrecisionFreeCast_val_470', *a.values())
+  fp16 = ('norm_input', 'scale', 'bias', 'norm')
+  nodes = [
+    h.make_node('Conv', ['image', 'weight'], ['conv'], name='node_conv2d'),
+    h.make_node('LayerNormalization', ['norm_input', 'scale', 'bias'], ['norm'], name='node_layer_norm'),
+    h.make_node('Add', ['mul26', 'add25'], [a['node_add_26']], name='node_add_26'),
+    h.make_node('Mul', ['permute61', 'view32'], [a['node_mul_27']], name='node_mul_27'),
+    h.make_node('Add', [a['node_add_26'], a['node_mul_27']], [a['node_add_27']], name='node_add_27'),
+    h.make_node('MatMul', ['InsertedPrecisionFreeCast_gelu_28', 'InsertedPrecisionFreeCast_val_470'],
+                [a['node_MatMul_407']], name='node_MatMul_407'),
+  ]
+  graph = h.make_graph(nodes, 'precision_contract_fixture', [], [],
+                       value_info=[h.make_tensor_value_info(n, T.FLOAT, [1, 4]) for n in fp32]
+                       + [h.make_tensor_value_info(n, T.FLOAT16, [1, 4]) for n in fp16])
+  return graph
+
+
+def test_integrated_precision_constraints_match_ports_and_keep_native_output_types():
+  from openpilot.tools.jetson import nexo_n16_integrated_precision as policy
+  graph = integrated_fixture()
+  before = graph.SerializeToString()
+  contract = policy.graph_contract(graph)
+  assert len(contract) == 6 and contract[1]['output_dtype'] == 'float16'
+  class FakeLayer:
+    num_outputs = 1
+    precision = None
+    output_type = None
+    def __init__(self, row):
+      self.name, self.type = row['name'], row['op']
+      self.op = row['op']
+      self.tensor = SimpleNamespace(name=row['output'], dtype=row['output_dtype'])
+    def get_output(self, index):
+      return self.tensor
+    @property
+    def precision_is_set(self):
+      return self.precision is not None
+    def set_output_type(self, index, dtype):
+      self.output_type = dtype
+    def output_type_is_set(self, index):
+      return self.output_type is not None
+    def get_output_type(self, index):
+      return self.output_type
+  layers = [FakeLayer(row) for row in contract]
+  for layer in layers:
+    if layer.type in ('Add', 'Mul'):
+      layer.type = 'elementwise'
+  network = SimpleNamespace(num_layers=len(layers), get_layer=layers.__getitem__)
+  flags = set()
+  config = SimpleNamespace(set_flag=flags.add, get_flag=lambda f: f in flags)
+  trt = SimpleNamespace(float32='float32', float16='float16',
+                        LayerType=SimpleNamespace(CONVOLUTION='Conv', NORMALIZATION='LayerNormalization',
+                                                  ELEMENTWISE='elementwise', MATRIX_MULTIPLY='MatMul'),
+                        ElementWiseOperation=SimpleNamespace(SUM='Add', PROD='Mul'),
+                        BuilderFlag=SimpleNamespace(OBEY_PRECISION_CONSTRAINTS='obey'))
+  receipt = policy.constrain_network(network, config, trt, contract)
+  assert flags == {'obey'}
+  assert all(layer.precision == 'float32' for layer in layers)
+  assert layers[1].output_type == 'float16'
+  assert all(layer.output_type == 'float32' for i, layer in enumerate(layers) if i != 1)
+  assert receipt['mandatory_constraints'] and not receipt['upstream_input_precision_verified']
+  assert not receipt['actual_kernel_precision_measured'] and not receipt['production_activation_allowed']
+  assert before == graph.SerializeToString()
+  layers[-1].tensor.name = 'changed'
+  with pytest.raises(ValueError, match='unique TensorRT'):
+    policy.constrain_network(network, config, trt, contract)
+  graph.node[-1].input[0] = 'conv'
+  with pytest.raises(ValueError, match='MatMul operands'):
+    policy.graph_contract(graph)
+
+
+def test_integrated_comparison_serial_same_graph_and_all_boundaries(tmp_path, monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_integrated_precision as policy
+  from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
+  receipt = accepted()
+  monkeypatch.setattr(split, 'load_registry', lambda: (SPEC, None))
+  calls = []
+  def metric(value):
+    return {'shape': [1], 'dtype': 'float32', 'elements': 1, 'max_abs_error': value,
+            'outside_tolerance': int(value > .005), 'passed': value <= .005}
+  def isolated(target, args, role, *a, **kw):
+    calls.append(role)
+    result = {'controller_and_cpu_worker_rss_bytes_sampled': 1024, 'ort_version': 'test'}
+    if role == 'reference':
+      assert args[-1] == policy.PRESET
+      result['frames'] = 1
+    elif role == 'probe':
+      result['plan'] = receipt['boundary_transport']
+    elif role.startswith('build_'):
+      assert args[3:] == (True, False, True)
+      assert not (tmp_path / 'left.plan').exists()
+      (tmp_path / 'left.plan').write_bytes(b'trial')
+      result['parsed_onnx_sha256'] = 'same'
+    elif role.startswith('gpu_'):
+      result['boundary_errors'] = {e['tensor']: metric(.1 if role == 'gpu_plain' else 0.0)
+                                   for e in receipt['boundary_transport']['boundary']}
+      result['first_frame_left_ms'] = {'total': 1}
+    return result
+  monkeypatch.setattr(split, 'isolated_phase', isolated)
+  result = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, policy.PRESET, carrot_profile=True)
+  assert calls == ['reference', 'probe', 'build_left', 'gpu_plain', 'build_left_precision', 'gpu_precision']
+  assert result['integrated_comparison']['all_candidate_boundaries_passed']
+  assert not result['gpu_parity_verified'] and not result['production_activation_allowed']
+  assert not result['integrated_comparison']['full_model_verified']
+  assert not (tmp_path / 'left.plan').exists()
+  assert classify_trial(result)['diagnosis_code'] == 'offline_gpu_integrated_first_frame_only'
+  with pytest.raises(ValueError, match='identical full boundary'):
+    policy.summarize_comparison({'a': metric(0)}, {'b': metric(0)})
+  regression = policy.summarize_comparison({'a': metric(0)}, {'a': metric(1)})
+  assert regression['regressed_boundaries'] == ['a']
+
+
+def test_integrated_precision_requires_carrot_profile_before_device_access():
+  with pytest.raises(ValueError, match='requires Carrot builder profile'):
+    trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
+          trace_targets=['precision-integrated'])
+  with pytest.raises(ValueError, match='trace requires'):
+    trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
+          trace_targets=['precision-integrated', 'other'], carrot_builder_profile=True)
