@@ -346,6 +346,7 @@ def test_carrot_full_replay_keeps_both_engines(tmp_path, monkeypatch):
 @pytest.mark.parametrize('targets,key,stem', [
   (None, 'offline_carrot_builder_validation', 'carrot-builder'),
   ([], 'offline_carrot_left_trace', 'carrot-left-trace'),
+  (['encoder-upstream'], 'offline_carrot_encoder_trace', 'carrot-encoder-upstream'),
   (['precision-pair'], 'offline_carrot_precision_pair', 'carrot-precision-pair'),
   (['precision-off'], 'offline_carrot_precision_off', 'carrot-precision-off')])
 def test_carrot_profile_keeps_baseline_and_cpu_receipt_separate(tmp_path, monkeypatch, targets, key, stem):
@@ -365,6 +366,10 @@ def test_carrot_profile_keeps_baseline_and_cpu_receipt_separate(tmp_path, monkey
     files += [cache / ('nexo-n16-carrot-builder-' + suffix + '.json') for suffix in ('result', 'memory')]
   if targets == ['precision-off']:
     files.append(cache / 'nexo-n16-carrot-precision-pair-result.json')
+  if targets == ['encoder-upstream']:
+    files += [cache / f'nexo-n16-{prior}-{suffix}.json' for prior in
+              ('carrot-left-trace', 'carrot-precision-pair', 'carrot-precision-off', 'isolated-conv')
+              for suffix in ('result', 'memory')]
   for p in files:
     p.write_bytes(b'{"state":"prior_evidence"}')
   class Process:
@@ -495,7 +500,8 @@ if __name__ == '__main__':
   assert report['artifacts_deleted'] and not report['production_engine_published']
 
 
-@pytest.mark.parametrize('name,expected', [('n16_precision_pair', ['precision-pair']), ('n16_precision_off', ['precision-off']), ('n16_boundary_trace', [])])
+@pytest.mark.parametrize('name,expected', [('n16_precision_pair', ['precision-pair']), ('n16_precision_off', ['precision-off']), ('n16_boundary_trace', []),
+                                           ('n16_encoder_trace', ['encoder-upstream'])])
 def test_management_short_command_uses_installed_cli_and_only_fixed_arguments(monkeypatch, name, expected):
   from pathlib import Path
   from openpilot.tools.jetson import manage

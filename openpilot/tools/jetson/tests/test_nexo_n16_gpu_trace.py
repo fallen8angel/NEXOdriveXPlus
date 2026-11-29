@@ -76,6 +76,8 @@ def test_trace_keeps_plain_engine_as_control_and_identifies_mismatching_operands
   assert pair['first_frame_left_ms']['total'] > 0
   report = trace.replay_trace(tmp_path, baseline=False)
   assert len(closed) == 4 and source.read_bytes() == before
+  assert report['boundary_anchor_exact'] == (damage != 'tap')
+  assert report['cpu_patch_within_tolerance']
   point = report['earliest_sampled_mismatch']
   assert (point and point['tensor']) == {'none': None, 'tap': None, 'operand': 'pixels', 'output': 'boundary'}[damage]
   assert report['producers']['boundary']['finding'] == expected
@@ -104,8 +106,9 @@ def test_invalid_trace_options_stop_before_device_access(gpu, targets):
     trial(lambda: pytest.fail('device access'), partition_gpu_parity=gpu, partition_cut=360, trace_targets=targets)
 
 
-@pytest.mark.parametrize('carrot_profile', [True, False])
-def test_trace_runs_one_reference_and_serial_left_builds_with_existing_cpu_receipt(tmp_path, monkeypatch, carrot_profile):
+@pytest.mark.parametrize('carrot_profile,targets', [(True, trace.DEFAULT_TARGETS), (False, trace.DEFAULT_TARGETS),
+                                                   (True, ('encoder-upstream',))])
+def test_trace_runs_one_reference_and_serial_left_builds_with_existing_cpu_receipt(tmp_path, monkeypatch, carrot_profile, targets):
   from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
   receipt = accepted()
   monkeypatch.setattr(split, 'load_registry', lambda: (SPEC, None))
@@ -115,8 +118,10 @@ def test_trace_runs_one_reference_and_serial_left_builds_with_existing_cpu_recei
     result = {'controller_and_cpu_worker_rss_bytes_sampled': 1024, 'ort_version': 'test'}
     if role.startswith('build_') or role in ('trace_original', 'trace_patched'):
       assert (args[-1] is True) == carrot_profile
+    if role.startswith('build_') and targets == ('encoder-upstream',):
+      assert args[3:] == (True, False, True)  # Carrot FP16, paced SD write
     if role == 'reference':
-      assert args[-1] == trace.DEFAULT_TARGETS
+      assert args[-1] == targets
       result['frames'] = 1
     elif role == 'probe':
       result['plan'] = receipt['boundary_transport']
@@ -133,7 +138,7 @@ def test_trace_runs_one_reference_and_serial_left_builds_with_existing_cpu_recei
       result['first_frame_left_ms'] = {'total': 2}
     return result
   monkeypatch.setattr(split, 'isolated_phase', isolated)
-  result = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, trace.DEFAULT_TARGETS, carrot_profile=carrot_profile)
+  result = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, targets, carrot_profile=carrot_profile)
   assert calls == ['reference', 'probe', 'trace_original', 'trace_patched', 'build_left', 'gpu_plain', 'build_left_trace', 'gpu_trace']
   assert result['state'] == 'gpu_left_trace_complete'
 
@@ -477,3 +482,43 @@ def test_first_frame_reference_detects_rounding_and_operator_error():
   assert results[mul]['fp32_vs_fp64']['passed']
   with pytest.raises(ValueError, match='contract'):
     trace.boundary_reference_samples(nodes, {**tensors, 'w': w.T})
+
+
+@pytest.mark.parametrize('inlined', [True, False])
+def test_upstream_encoder_uses_connected_activation_ports_only(inlined):
+  nodes = []
+  def add(name, op, inputs, output):
+    nodes.append(h.make_node(op, inputs, [output], name=name))
+    return output
+
+  queue = add('node_cat_2', 'Concat', ['image', 'image'], 'cat')
+  pixels = add('cast_in', 'Cast', [queue], 'pixels')
+  stem = add('node_conv2d', 'Conv', [pixels, 'w'], 'stem')
+  norm = add('node_layer_norm', 'LayerNormalization', [stem, 'w'], 'norm')
+  residual = norm
+  for i in (6, 16, 25):
+    residual = add(f'node_add_{i}', 'Add', [residual, stem], f'skip{i}')
+  conv = add('node_conv2d_29', 'Conv', [residual, 'w'], 'conv')
+  cast = add('cast29', 'Cast', [conv], 'half')
+  norm29 = add('node_layer_norm_29', 'LayerNormalization', [cast, 'w'], 'norm29')
+  linear = add('node_linear_52', 'Add', [norm29, 'w'], 'linear')
+  gelu = add('', 'Mul' if inlined else 'Gelu', [linear, linear] if inlined else [linear],
+             'InsertedPrecisionFreeCast_gelu_26' if inlined else 'gelu_26')
+  act = add('after_gelu', 'Cast', [gelu], 'activation') if inlined else gelu
+  product = add('node_MatMul_387', 'MatMul', [act, 'w'], 'projected')
+  add('node_add_26', 'Add', [residual, product], 'end')
+  add('unused', 'Cast', [conv], 'unused_output')
+  def info(name):
+    return h.make_tensor_value_info(name, T.FLOAT, [1, 4])
+  graph = h.make_graph(nodes, 'encoder', [info('image')], [info('end')],
+                       initializer=[h.make_tensor('w', T.FLOAT, [1], [1.])],
+                       value_info=[info(n.output[0]) for n in nodes if n.output[0] != 'end'])
+  model = h.make_model(graph)
+  before = [n.SerializeToString() for n in graph.node]
+  _, names = trace.instrument(model, ['encoder-upstream'])
+  assert set(names) == {queue, pixels, stem, norm, 'skip6', 'skip16', residual, conv, cast, norm29, linear, gelu, act}
+  assert [n.SerializeToString() for n in model.graph.node] == before
+  assert model.graph.initializer == graph.initializer
+  next(n for n in graph.node if n.name == 'node_add_26').input[1] = stem
+  with pytest.raises(ValueError, match='disconnected'):
+    trace.encoder_checkpoints(graph, True)

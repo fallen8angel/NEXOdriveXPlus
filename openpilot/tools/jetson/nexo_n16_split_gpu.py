@@ -66,7 +66,7 @@ CARROT_BUILDER_SOURCE = '2e8908ef8d1686d176b86c2770abd5b1b051a6a1'
 CARROT_BUILDER_BLOB = 'cd750be7aa5fa4639451d03346f1797950458270'
 
 
-# Only the standalone FP16-off trial uses paced writes. Its plan was ~786 MiB
+# Short offline diagnostics can request paced writes. The FP16-off plan was ~786 MiB
 # on Orin. Limit this worker's dirty data without changing the system IO policy.
 PLAN_WRITE_BLOCK = 8 << 20
 PLAN_WRITE_BYTES_PER_S = 16 << 20
@@ -140,7 +140,7 @@ def build_half(stage, side, trt, mark, warnings, *, trace=False, carrot_profile=
     raise RuntimeError('Insufficient scratch plan or disk reserve')
   plan = stage / ('left-trace.plan' if trace else side + '.plan')
   if pace_plan_write:
-    mark('write_left_no_fp16_plan')
+    mark('write_left_no_fp16_plan' if disable_fp16 else ('write_left_trace_plan' if trace else 'write_left_plan'))
     identity = write_offline_plan(plan, data)
   else:
     with plan.open('xb') as stream:
@@ -237,7 +237,7 @@ def replay_gpu(stage, spec, mark):
             'cpu_oracle_ms': result['performance_cpu_only_ms']['reference_ms']}
 
 
-def gpu_child(role, release, stage, carrot_profile=False, off_only=False):
+def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_plan_write=False):
   sys.path.insert(0, str(release / 'carrot-server/third_party/jetlink'))
   os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
   phase = role
@@ -265,6 +265,8 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False):
     if role.startswith('build_'):
       side = 'left' if role in ('build_left_trace', 'build_left_no_fp16') else role.removeprefix('build_')
       options = {'carrot_profile': True} if carrot_profile else {}
+      if pace_plan_write:
+        options['pace_plan_write'] = True
       if role == 'build_left_no_fp16':
         if off_only:
           mark('prepare_left_no_fp16_onnx')
@@ -295,7 +297,8 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False):
 def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), carrot_profile=False):
   off_only = tuple(trace_targets or ()) == ('precision-off',)
   precision_pair = tuple(trace_targets or ()) == ('precision-pair',)
-  if (type(carrot_profile) is not bool or ((precision_pair or off_only) and not carrot_profile)
+  encoder_trace = tuple(trace_targets or ()) == ('encoder-upstream',)
+  if (type(carrot_profile) is not bool or ((precision_pair or off_only or encoder_trace) and not carrot_profile)
       or (carrot_profile and 'conv-isolated' in (trace_targets or ()))):
     raise ValueError('Invalid original-graph Carrot precision trial')
   spec, _ = load_registry()
@@ -360,10 +363,11 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
   if trace_targets:
     for role in ('trace_original', 'trace_patched'):
       run(_cpu_child, (role, source, release, 360, stage, True, trace_targets, *builder_args), role)
-    plain = run(gpu_child, ('build_left', release, stage, *builder_args), 'build_left')
+    trace_build_args = (True, False, True) if encoder_trace else builder_args
+    plain = run(gpu_child, ('build_left', release, stage, *trace_build_args), 'build_left')
     baseline = run(gpu_child, ('gpu_plain', release, stage), 'gpu_plain')
     (stage / 'left.plan').unlink()  # Only this trial's scratch plan. Keep one engine on DATA at a time.
-    traced = run(gpu_child, ('build_left_trace', release, stage, *builder_args), 'build_left_trace')
+    traced = run(gpu_child, ('build_left_trace', release, stage, *trace_build_args), 'build_left_trace')
     result = run(gpu_child, ('gpu_trace', release, stage), 'gpu_trace')
     return {**result, 'first_frame_left_ms': {'plain': baseline['first_frame_left_ms'], 'instrumented': result['first_frame_left_ms']},
             'engines': {'left': plain, 'left_instrumented': traced},

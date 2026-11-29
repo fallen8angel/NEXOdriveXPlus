@@ -663,6 +663,7 @@ async def api_jetson_bundle(request):
   carrot_gpu = cpu_n16.get('offline_carrot_builder_validation') or {}
   left_trace = cpu_n16.get('offline_left_gpu_trace') or {}
   precision_pair = cpu_n16.get('offline_carrot_precision_pair') or {}
+  encoder_trace = cpu_n16.get('offline_carrot_encoder_trace') or {}
   carrot_trace = cpu_n16.get('offline_carrot_left_trace') or {}
   from openpilot.tools.jetson.nexo_ai_hud_six_stage import n16_execution_verified
   if isinstance(cpu_n16, dict) and cpu_n16.get('ok') is True:
@@ -684,6 +685,8 @@ async def api_jetson_bundle(request):
       '당근 설정 첫 프레임 FP16 플래그 비교: ' + str(precision_pair.get('phase') or '기록 없음'),
       'FP16 켬/끔 각각의 기준 초과 경계: ' + str(precision_pair.get('failing_boundaries') if precision_pair.get('failing_boundaries') is not None else '미측정'),
       '첫 프레임 왼쪽 시간(ms, 원래/관측용 엔진): ' + str(carrot_trace.get('first_frame_left_ms') or '미측정'),
+      'Add_26 이전 영상 특징 추적 단계: ' + str(encoder_trace.get('phase') or '기록 없음'),
+      '영상 특징 중 첫 관측 오차: ' + str(encoder_trace.get('earliest_sampled_mismatch') or '미확인'),
       '당근 설정 첫 불일치 관측 지점: ' + str(carrot_trace.get('earliest_sampled_mismatch') or '미확인'),
       '아래는 별도 단기 CPU 시험 기록입니다.',
       'CPU state: ' + str(cpu_n16.get('state') or 'not_run'),
@@ -1314,8 +1317,12 @@ async def api_engine_experiment(request):
     if selected in N16_SHORT_TRIALS:
       status = await ssh_action(ssh_target, 'n16_partition_parity_status')
       key = {'n16_precision_pair': 'offline_carrot_precision_pair', 'n16_precision_off': 'offline_carrot_precision_off',
-             'n16_boundary_trace': 'offline_carrot_left_trace'}[selected]
+             'n16_boundary_trace': 'offline_carrot_left_trace', 'n16_encoder_trace': 'offline_carrot_encoder_trace'}[selected]
       receipt = status.get(key) or {}
+      if selected == 'n16_encoder_trace':
+        isolated = status.get('offline_isolated_conv') or {}
+        if receipt.get('model_sha256') and receipt['model_sha256'] == isolated.get('model_sha256'):
+          receipt = {**receipt, 'prior_isolated_conv': isolated_conv_summary(isolated)}
       result = ({'ok': True, 'experiment': {**receipt, 'state': receipt.get('state') or 'not_run'}}
                 if status.get('ok') else status)
     else:
