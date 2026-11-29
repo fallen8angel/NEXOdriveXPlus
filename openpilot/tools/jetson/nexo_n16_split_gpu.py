@@ -140,7 +140,7 @@ def build_half(stage, side, trt, mark, warnings, *, trace=False, carrot_profile=
     raise RuntimeError('Insufficient scratch plan or disk reserve')
   plan = stage / ('left-trace.plan' if trace else side + '.plan')
   if pace_plan_write:
-    mark('write_left_no_fp16_plan' if disable_fp16 else ('write_left_trace_plan' if trace else 'write_left_plan'))
+    mark('write_left_no_fp16_plan' if disable_fp16 else ('write_left_trace_plan' if trace else 'write_' + side + '_plan'))
     identity = write_offline_plan(plan, data)
   else:
     with plan.open('xb') as stream:
@@ -265,7 +265,7 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_p
     if role.startswith('build_'):
       side = 'left' if role in ('build_left_trace', 'build_left_no_fp16') else role.removeprefix('build_')
       options = {'carrot_profile': True} if carrot_profile else {}
-      if pace_plan_write:
+      if pace_plan_write or side in ('conv16', 'conv32'):
         options['pace_plan_write'] = True
       if role == 'build_left_no_fp16':
         if off_only:

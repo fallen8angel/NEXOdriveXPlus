@@ -490,7 +490,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       raise ValueError('Selected first-frame trial requires Carrot builder profile')
     if carrot_builder_profile and trace_targets == ('conv-isolated',):
       raise ValueError('Carrot builder profile requires original graph operations')
-  if detach_short and not (carrot_builder_profile and trace_targets and trace_targets in (DEFAULT_TARGETS, ('precision-pair',), ('precision-off',), ('encoder-upstream',))):
+  isolated_conv = trace_targets == ('conv-isolated',)
+  if detach_short and not (isolated_conv or (carrot_builder_profile and trace_targets and
+      trace_targets in (DEFAULT_TARGETS, ('precision-pair',), ('precision-off',), ('encoder-upstream',)))):
     raise ValueError('Only the first-frame Carrot diagnostics can detach')
   sequence_trial = partition_stateful_cpu_only or partition_gpu_parity
   timeout_s = trial_time_limit(timeout_s, sequence_trial)
@@ -554,7 +556,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                     strongly_typed=False, fp16_builder_flag=trace_targets != ('precision-off',), tf32=False)
     if trace_targets:
       report['trace_targets'] = trace_targets
-    isolated_conv = trace_targets == ('conv-isolated',)
+    conv_stem = 'nexo-n16-managed-isolated-conv' if detach_short else 'nexo-n16-isolated-conv'
     precision_pair = trace_targets == ('precision-pair',)
     precision_off = trace_targets == ('precision-off',)
     carrot_stem = ('nexo-n16-carrot-precision-off' if precision_off else 'nexo-n16-carrot-precision-pair' if precision_pair else
@@ -563,7 +565,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     if encoder_trace:
       carrot_stem = 'nexo-n16-carrot-encoder-upstream'
     target = cache / (carrot_stem + '-result.json' if carrot_builder_profile else
-                      'nexo-n16-isolated-conv-result.json' if isolated_conv else
+                      conv_stem + '-result.json' if isolated_conv else
                       'nexo-n16-left-gpu-trace-result.json' if trace_targets else
                       'nexo-n16-split-gpu-parity-result.json' if partition_gpu_parity else
                       'nexo-n16-stateful-cpu-parity-result.json' if partition_stateful_cpu_only else
@@ -573,7 +575,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                       'nexo-n16-partition-boundary-diagnosis-result.json' if partition_boundary_diagnose_only else
                       'nexo-n16-trial-result.json')
     timeline_target = (cache / (carrot_stem + '-memory.json') if carrot_builder_profile else
-                       cache / 'nexo-n16-isolated-conv-memory.json' if isolated_conv else
+                       cache / (conv_stem + '-memory.json') if isolated_conv else
                        cache / 'nexo-n16-left-gpu-trace-memory.json' if trace_targets else
                        cache / 'nexo-n16-split-gpu-parity-memory.json' if partition_gpu_parity else
                        cache / 'nexo-n16-stateful-cpu-parity-memory.json' if partition_stateful_cpu_only else
@@ -693,7 +695,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
             save_json(target, report)
           # The live receipt already carries progress and memory minima. Avoid
           # rewriting the whole timeline during a long, unchanged off-only build.
-          if previous_phase != phase or not (precision_off or encoder_trace):
+          if previous_phase != phase or not (precision_off or encoder_trace or isolated_conv):
             save_json(timeline_target, timeline.export())
         previous_phase = phase
       if child.exitcode != 0:
@@ -762,6 +764,15 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                  ('build_left', 'build_right', 'gpu_replay'))
         if precision_pair or precision_off:
           report.update(precision_receipts(stage))
+        if isolated_conv:
+          # The other precision may have timed out. Only keep completed worker measurements.
+          cpu = read_report(stage / 'trace_original-result.json').get('isolated_conv_cpu')
+          if cpu:
+            report['isolated_conv_cpu'] = cpu
+          for side in ('conv16', 'conv32'):
+            measured = read_report(stage / ('gpu_' + side + '-result.json'))
+            if measured:
+              report.setdefault('isolated_conv_gpu', {})[side] = measured
         report['gpu_telemetry'] = {role: read_report(stage / (role + '-telemetry.json')) for role in roles}
         report['gpu_memory_summary'] = memory_summary(report['gpu_telemetry'])
         report['engine_build_attempted'] |= any(role in data.get('samples', {}) for role, data in report['gpu_telemetry'].items()

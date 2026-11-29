@@ -228,19 +228,21 @@ def test_cpu_receipt_preserved_and_gpu_failure_visible_to_diagnostics(tmp_path, 
   assert n16_partition_parity_status(root)['offline_split_gpu_validation']['phase'] == 'parse_right'
 
 
-def test_builder_lowers_only_worker_priority_and_records_cpu_observations(tmp_path, monkeypatch):
+@pytest.mark.parametrize('half', ['left', 'conv16', 'conv32'])
+def test_builder_lowers_only_worker_priority_and_records_cpu_observations(tmp_path, monkeypatch, half):
   monkeypatch.setattr(sys, 'path', sys.path.copy())
   monkeypatch.setattr(gpu.os, 'nice', lambda delta: 5 if delta == 5 else pytest.fail('unexpected priority'))
   monkeypatch.setitem(sys.modules, 'tensorrt', SimpleNamespace(__version__='10.3.0'))
   monkeypatch.setattr(gpu, 'memory_snapshot', lambda: {'cuda_memory_available': False})
-  def build(stage, side, trt, mark, warnings, *, trace):
-    assert not trace
-    mark('build_left')
+  def build(stage, side, trt, mark, warnings, *, trace, pace_plan_write=False):
+    assert not trace and side == half and pace_plan_write == (side != 'left')
+    mark(role)
     raise RuntimeError('synthetic build failure')
   monkeypatch.setattr(gpu, 'build_half', build)
+  role = 'build_' + half
   with pytest.raises(RuntimeError, match='synthetic build failure'):
-    gpu.gpu_child('build_left', tmp_path, tmp_path)
-  sample = json.loads((tmp_path / 'build_left-telemetry.json').read_text())['samples']['build_left']
+    gpu.gpu_child(role, tmp_path, tmp_path)
+  sample = json.loads((tmp_path / (role + '-telemetry.json')).read_text())['samples'][role]
   assert sample['worker_nice'] == 5 and sample['elapsed_s'] >= 0 and sample['worker_cpu_s'] >= 0
 
 
@@ -454,7 +456,8 @@ def test_management_detach_rejects_anything_except_short_probes(options):
     trial(lambda: pytest.fail('access'), detach_short=True, **options)
 
 
-def test_detached_probe_keeps_lock_and_stops_before_worker_on_lost_offroad(tmp_path):
+@pytest.mark.parametrize('preset,stem', [('precision-pair', 'carrot-precision-pair'), ('conv-isolated', 'managed-isolated-conv')])
+def test_detached_probe_keeps_lock_and_stops_before_worker_on_lost_offroad(tmp_path, preset, stem):
   import os
   from pathlib import Path
   import subprocess
@@ -476,15 +479,17 @@ class Guard:
 if __name__ == '__main__':
   n.ROOT = root
   n.readiness = lambda guard, **kw: (root, b'config', 6<<30, 6<<30)
-  print(n.trial(Guard(), partition_gpu_parity=True, partition_cut=360, carrot_builder_profile=True,
-                trace_targets=['precision-pair'], detach_short=True)['state'])
+  print(n.trial(Guard(), partition_gpu_parity=True, partition_cut=360, carrot_builder_profile=sys.argv[1]!='conv-isolated',
+                trace_targets=[sys.argv[1]], detach_short=True)['state'])
 """)
   cache = tmp_path / 'cache'
   cache.mkdir()
   env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[4]))
-  proc = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, timeout=10, check=True)
+  prior = cache / 'nexo-n16-isolated-conv-result.json'
+  prior.write_bytes(b'prior CLI measurement')
+  proc = subprocess.run([sys.executable, str(script), preset], env=env, capture_output=True, timeout=10, check=True)
   assert proc.stdout.strip() == b'accepted'
-  receipt = cache / 'nexo-n16-carrot-precision-pair-result.json'
+  receipt = cache / f'nexo-n16-{stem}-result.json'
   try:
     assert json.loads(receipt.read_text())['state'] == 'running'
     with (cache / 'nexo-engine-preparation.lock').open('a') as lock, pytest.raises(BlockingIOError):
@@ -498,10 +503,11 @@ if __name__ == '__main__':
     time.sleep(0.05)
   assert report['state'] == 'failed' and 'Offroad state lost' in report['error']
   assert report['artifacts_deleted'] and not report['production_engine_published']
+  assert prior.read_bytes() == b'prior CLI measurement'
 
 
 @pytest.mark.parametrize('name,expected', [('n16_precision_pair', ['precision-pair']), ('n16_precision_off', ['precision-off']), ('n16_boundary_trace', []),
-                                           ('n16_encoder_trace', ['encoder-upstream'])])
+                                           ('n16_encoder_trace', ['encoder-upstream']), ('n16_conv_isolated', ['conv-isolated'])])
 def test_management_short_command_uses_installed_cli_and_only_fixed_arguments(monkeypatch, name, expected):
   from pathlib import Path
   from openpilot.tools.jetson import manage
@@ -511,7 +517,7 @@ def test_management_short_command_uses_installed_cli_and_only_fixed_arguments(mo
   def launch(cmd, **kw):
     assert cmd == ['/opt/carrot-jetlink/venv/bin/python', '-m', 'openpilot.tools.jetson.nexo_n16_trt_trial',
                    '--comma-ssh', 'comma@192.168.100.127', '--partition-gpu-parity', '--partition-cut', '360',
-                   '--carrot-builder-profile', '--detach-short', '--gpu-trace-left', *expected, '--identity-file', key]
+                   *([] if name == 'n16_conv_isolated' else ['--carrot-builder-profile']), '--detach-short', '--gpu-trace-left', *expected, '--identity-file', key]
     assert kw['cwd'] == Path('/opt/carrot-jetlink/current')
     return SimpleNamespace(returncode=0, stdout='{"state":"accepted"}')
   monkeypatch.setattr(manage.subprocess, 'run', launch)
