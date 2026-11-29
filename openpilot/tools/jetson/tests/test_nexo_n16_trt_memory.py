@@ -86,3 +86,18 @@ def test_unexpected_vendor_or_trt_version_rejected():
     with bounded_vendor_builder(vendor, 512):
       pass
   assert vendor.trt is original
+
+
+def test_low_memory_pool_is_explicit_and_read_back():
+  assert validate_tactic_dram_mib(256, allow_low_memory=True) == 256*MIB
+  with pytest.raises(ValueError):
+    validate_tactic_dram_mib(256)
+  vendor, original = fake_vendor()
+  with bounded_vendor_builder(vendor, 256, allow_low_memory=True):
+    assert vendor.build_engine() == {'threads': 1, 'pools': {99: 256*MIB}, 'aux': 0}
+  assert vendor.trt is original
+  vendor, original = fake_vendor(reject=True)
+  with pytest.raises(RuntimeError, match='rejected'):
+    with bounded_vendor_builder(vendor, 256, allow_low_memory=True):
+      vendor.build_engine()
+  assert vendor.trt is original

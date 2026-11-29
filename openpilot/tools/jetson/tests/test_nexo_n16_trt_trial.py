@@ -168,3 +168,32 @@ def test_whole_carrot_probe_requires_exact_vendor_sources(tmp_path, monkeypatch)
   manifest.write_text(json.dumps({'carrot_commit': 'other'}))
   with pytest.raises(ValueError, match='vendor manifest mismatch'):
     verify_whole_vendor(tmp_path)
+
+
+def test_whole_low_memory_profile_isolated_and_rejects_other_combinations():
+  from openpilot.tools.jetson.nexo_n16_trt_trial import validate_whole_carrot_mode, whole_low_memory_profile, trial
+  profile = dict(split_builder=True, workspace_mib=256, optimization_level=0,
+                 tactic_dram_mib=256, other_mode=False)
+  validate_whole_carrot_mode(True, **profile)
+  assert whole_low_memory_profile(True, 0, 256)
+  assert not whole_low_memory_profile(False, 0, 256)
+  assert not whole_low_memory_profile(True, 3, 512)
+  for invalid in (dict(optimization_level=3), dict(tactic_dram_mib=512),
+                  dict(workspace_mib=128), dict(other_mode=True)):
+    with pytest.raises(ValueError, match='Whole Carrot probe requires'):
+      validate_whole_carrot_mode(True, **{**profile, **invalid})
+  def guard():
+    pytest.fail('invalid profile must not touch device')
+  with pytest.raises(ValueError):
+    trial(guard, split_builder=True, workspace_mib=256, optimization_level=0, tactic_dram_mib=256)
+
+
+def test_low_memory_child_forwards_actual_profile(monkeypatch, tmp_path):
+  from openpilot.tools.jetson import nexo_n16_trt_trial as mod
+  calls = []
+  monkeypatch.setattr(mod, 'verify_whole_vendor', lambda release: None)
+  monkeypatch.setattr(mod, '_build_whole_plan', lambda *args, **kwargs: calls.append((args, kwargs)))
+  mod._whole_builder_child(tmp_path, tmp_path, tmp_path / 'plan', tmp_path / 'model', {}, 0, 256)
+  args, kwargs = calls[0]
+  assert args[4:8] == (256 * 1024**2, 0, True, 256)
+  assert kwargs == {'isolated': True}
