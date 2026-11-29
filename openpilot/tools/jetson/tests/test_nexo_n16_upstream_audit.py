@@ -186,3 +186,88 @@ def test_full_replay_fails_closed_for_inconsistent_or_partial_evidence(tmp_path)
     assert not report['production_activation_allowed']
   path.unlink()
   assert not audit.full_replay_evidence(tmp_path)['receipt_present']
+
+
+def direct_receipt():
+  return {**dict.fromkeys(audit.DIRECT_FLAGS, False),
+          'model_sha256': audit.MODEL_SHA, 'state': 'failed', 'phase': 'tensorrt_engine_build',
+          'gpu_inference_verified': False, 'artifacts_deleted': True,
+          'vehicle_control_enabled': False, 'production_engine_published': False,
+          'available_memory': 7 * 1024**3, 'minimum_memory_available_bytes': 3 * 1024**3,
+          'workspace_mib': 256, 'optimization_level': 0, 'split_builder': True,
+          'tactic_dram_mib': 512, 'error': 'CUDA out of memory'}
+
+
+def test_native_route_keeps_direct_allocation_failure_separate(tmp_path):
+  path = tmp_path / audit.DIRECT_RECEIPT
+  path.write_text(json.dumps(direct_receipt()))
+  original = path.read_bytes()
+  split = {'receipt_consistent': True, 'split_mean_ms': 157.79}
+  result = audit.native_route_benchmark(tmp_path, True, split)
+  assert result['nexo_direct']['receipt_consistent']
+  assert result['nexo_direct']['outcome'] == 'cuda_allocation_failed'
+  assert not result['nexo_direct']['whole_engine_synthetic_verified']
+  assert result['nexo_split'] == split
+  assert result['upstream_documented_evidence']['runtime_branch_documented'] == 'carrot-nav'
+  assert not result['upstream_documented_evidence']['independently_reproduced_here']
+  assert not result['latency_comparable']
+  assert not result['automatic_build_allowed']
+  assert not result['production_activation_allowed']
+  assert result['next_step'] == 'review_whole_engine_build_failure_and_memory_budget_before_new_experiment'
+  assert path.read_bytes() == original
+
+
+def test_direct_constant_input_pass_does_not_prove_recurrent_parity(tmp_path):
+  path = tmp_path / audit.DIRECT_RECEIPT
+  record = {**direct_receipt(), 'state': 'passed', 'phase': 'synthetic_inference',
+            'gpu_inference_verified': True, 'samples': 3, 'inference_ms': [30.0, 31.0, 32.0],
+            'input_count': 11, 'output_count': 6, 'engine_sha256': 'a' * 64, 'error': ''}
+  path.write_text(json.dumps(record))
+  result = audit.native_route_benchmark(tmp_path, True, {})
+  direct = result['nexo_direct']
+  assert direct['whole_engine_synthetic_verified']
+  assert direct['constant_input_inference_ms'] == {'samples': 3, 'mean': 31.0, 'max': 32.0}
+  assert not direct['whole_engine_parity_verified']
+  assert not result['latency_comparable']
+  assert result['next_step'] == 'design_guarded_whole_model_recurrent_parity_without_activation'
+  assert audit.native_route_benchmark(tmp_path, False, {})['next_step'] == 'verify_installed_carrot_vendor_identity'
+  for change in ({'partition_gpu_parity': True}, {'gpu_inference_verified': False},
+                 {'model_sha256': 'other'}, {'artifacts_deleted': False},
+                 {'minimum_memory_available_bytes': 8 * 1024**3},
+                 {'inference_ms': [30.0, float('nan'), 32.0]}, {'production_activation_allowed': True}):
+    path.write_text(json.dumps({**record, **change}))
+    assert not audit.direct_path_evidence(tmp_path)['receipt_consistent']
+
+
+def accumulation_receipt():
+  baseline = {k: {**metric(), 'elements': 131072}
+              for k in ('InsertedPrecisionFreeCast_add_26', 'InsertedPrecisionFreeCast_mul_27',
+                        'InsertedPrecisionFreeCast_add_27')}
+  metrics = {k: {**v, 'outside_tolerance': 1, 'max_abs_error': 0.125, 'passed': False}
+             for k, v in baseline.items()}
+  return {'model_sha256': audit.MODEL_SHA, 'partition_cut': 360,
+          'trace_targets': ['precision-accumulation'], 'state': 'cpu_precision_accumulation_complete',
+          'phase': 'offline_cpu_precision_accumulation_complete', 'artifacts_deleted': True,
+          **dict.fromkeys(('engine_build_attempted', 'gpu_inference_verified', 'gpu_parity_verified',
+                           'vehicle_control_enabled', 'production_activation_allowed',
+                           'production_engine_published'), False),
+          'precision_accumulation': {'baseline_exact': True, 'source_sha256': audit.MODEL_SHA,
+                                     'trace_boundary_errors': dict.fromkeys(audit.BOUNDARIES, 0.0),
+                                     'actual_kernel_precision_measured': False,
+                                     'native_fp16_execution_verified': False,
+                                     'baseline_vs_observed': baseline,
+                                     'cases': {'all_half_storage': {'vs_observed_cpu': metrics}}}}
+
+
+def test_accumulation_is_cpu_only_and_requires_exact_anchor(tmp_path):
+  path = tmp_path / audit.ACCUMULATION_RECEIPT
+  record = accumulation_receipt()
+  path.write_text(json.dumps(record))
+  result = audit.accumulation_evidence(tmp_path)
+  assert result['receipt_consistent']
+  assert result['baseline_exact']
+  assert len(result['all_half_storage_cpu_only']) == 3
+  assert not result['gpu_precision_verified']
+  record['precision_accumulation']['trace_boundary_errors']['_to_copy'] = 0.001
+  path.write_text(json.dumps(record))
+  assert not audit.accumulation_evidence(tmp_path)['receipt_consistent']
