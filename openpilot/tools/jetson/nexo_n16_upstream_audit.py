@@ -425,6 +425,45 @@ def whole_memory_history(cache, *, native_probe=False, low_memory=False):
     return {**result, 'reason': str(error)[:300]}
 
 
+def parser_memory_evidence(cache):
+  """A completed heap-trim probe is not a successful engine or portability test."""
+  base = {'receipt_present': False, 'receipt_consistent': False,
+          'full_build_memory_savings_proven': False, 'engine_transfer_approved': False,
+          'production_activation_allowed': False}
+  try:
+    data = json.loads(read_bounded(cache / 'nexo-n16-whole-parser-memory-probe-result.json',
+                                   limit=1024 * 1024))
+    base['receipt_present'] = True
+    if (data.get('model_sha256') != MODEL_SHA
+        or data.get('state') != 'parser_memory_probe_complete' or data.get('phase') != data['state']
+        or data.get('parser_memory_probe') is not True or data.get('whole_carrot_probe') is not True
+        or data.get('workspace_mib') != 256 or data.get('optimization_level') != 0 or data.get('tactic_dram_mib') != 256
+        or data.get('artifacts_deleted') is not True or data.get('ssh_guard', {}).get('offroad_allowed') is not True
+        or any(data.get(k) is not False for k in ('engine_build_attempted', 'gpu_inference_verified',
+               'gpu_parity_verified', 'vehicle_control_enabled', 'production_engine_published',
+               'production_activation_allowed'))):
+      raise ValueError('Parser-only receipt identity or safety mismatch')
+    evidence = data['parser_memory_trim']
+    before, after = evidence['before'], evidence['after']
+    for snapshot in (before, after):
+      if any(type(snapshot.get(k)) is not int or snapshot[k] < 0 for k in ('VmRSS_bytes', 'MemAvailable_bytes')):
+        raise ValueError('Parser memory sample missing')
+    rss = before['VmRSS_bytes'] - after['VmRSS_bytes']
+    available = after['MemAvailable_bytes'] - before['MemAvailable_bytes']
+    if (type(evidence.get('malloc_trim_return')) is not int or evidence['malloc_trim_return'] not in (0, 1)
+        or evidence.get('rss_reduction_bytes') != rss or evidence.get('memavailable_change_bytes') != available
+        or evidence.get('live_weights_modified') is not False or evidence.get('cuda_peak_measured') is not False
+        or evidence.get('full_build_memory_savings_proven') is not False
+        or data.get('host_fingerprint', {}).get('engine_transfer_approved') is not False):
+      raise ValueError('Inconsistent parser heap-trim measurement')
+    return {**base, 'receipt_consistent': True, 'rss_reduction_bytes': rss,
+            'memavailable_change_bytes': available, 'malloc_trim_return': evidence['malloc_trim_return'],
+            'heap_reclaim_observed': rss > 0 and available > 0 and evidence['malloc_trim_return'] == 1,
+            'host_fingerprint': data['host_fingerprint']}
+  except (OSError, ValueError, TypeError, AttributeError, KeyError):
+    return base
+
+
 def native_route_benchmark(cache, vendor_verified, split):
   """Route comparison from real saved evidence; never builds or changes settings."""
   legacy_direct = direct_path_evidence(cache)
@@ -436,12 +475,17 @@ def native_route_benchmark(cache, vendor_verified, split):
   legacy_memory = whole_memory_history(cache)
   native_memory = whole_memory_history(cache, native_probe=True)
   low_memory = whole_memory_history(cache, low_memory=True)
+  parser_memory = parser_memory_evidence(cache)
   # The upstream document's producer rate, direct constant-input latency and
   # split recurrent frame latency measure different things. Do not ratio them.
   if not vendor_verified:
     next_step = 'verify_installed_carrot_vendor_identity'
   elif direct['whole_engine_synthetic_verified']:
     next_step = 'design_guarded_whole_model_recurrent_parity_without_activation'
+  elif parser_memory['receipt_consistent']:
+    next_step = ('review_measured_heap_reclaim_before_designing_distinct_guarded_build'
+                 if parser_memory['heap_reclaim_observed'] else
+                 'evaluate_compatible_higher_memory_build_host_no_identical_retry')
   elif low_direct['receipt_present']:
     next_step = 'review_low_memory_probe_and_compatible_higher_memory_build_environment_no_automatic_retry'
   elif native_memory['memory_evidence_consistent']:
@@ -456,7 +500,7 @@ def native_route_benchmark(cache, vendor_verified, split):
                                 'workspace_fraction': 0.4, 'workspace_min_mib': 256,
                                 'workspace_max_mib': 4096, 'timing_cache': True},
     'nexo_direct': direct, 'nexo_legacy_direct': legacy_direct, 'nexo_native_probe': native_direct,
-    'nexo_low_memory_probe': low_direct,
+    'nexo_low_memory_probe': low_direct, 'parser_memory_probe': parser_memory,
     'nexo_split': split, 'nexo_cpu_storage_sensitivity': accumulation,
     'whole_model_memory_history': {'legacy': legacy_memory, 'native_probe': native_memory, 'low_memory_probe': low_memory},
     'low_memory_experiment': {'profile': 'whole_carrot_opt0_tactic256', 'minimum_initial_ram_bytes': 6979321856,
