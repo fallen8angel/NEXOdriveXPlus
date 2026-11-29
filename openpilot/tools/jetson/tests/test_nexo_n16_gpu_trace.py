@@ -375,8 +375,8 @@ def test_independent_conv_matches_explicit_double_precision_sum():
     independent_conv(x[:, :, :3, :], w, b)
 
 
-@pytest.mark.parametrize('widened', [False, True])
-def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeypatch, widened):
+@pytest.mark.parametrize('widened,mixed', [(False, False), (True, False), (False, True), (True, True)])
+def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeypatch, widened, mixed):
   from openpilot.tools.jetson import nexo_n16_conv_isolated as isolated
   from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import synthetic_feeds, load_arrays
   stage = tmp_path / 'stage'
@@ -403,10 +403,11 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
   expected = session.run(['stem'], synthetic_feeds(session.get_inputs(), 0))[0]
   del session
   save_arrays(stage / 'first-boundary.npz', {'stem': expected})
-  meta = trace.trace_cpu(stage, isolated.PRESET, patched=False)
+  preset = isolated.MIXED_PRESET if mixed else isolated.PRESET
+  meta = trace.trace_cpu(stage, preset, patched=False)
   assert meta['names'] == (['div', 'weight32', 'bias32', 'stem'] if widened else ['div', 'stem'])
   assert meta['fp32_conv_reference'] is None
-  result = isolated.prepare_isolated_conv(stage)
+  result = isolated.prepare_isolated_conv(stage, mixed=mixed)
   assert len(result['cases']) == 2
   assert result['production_activation_allowed'] is False
   arrays = load_arrays(stage / 'conv-isolated-inputs.npz')
@@ -431,17 +432,36 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
     plan.write_bytes(side.encode())
     (stage / ('build_' + side + '-result.json')).write_text(
       json.dumps({'bytes': plan.stat().st_size, 'sha256': split.digest(plan)}))
+  if mixed:
+    model = onnx.load(stage / 'convmixed.onnx')
+    assert [n.op_type for n in model.graph.node] == ['Conv', 'Cast']
+    assert model.graph.output[0].type.tensor_type.elem_type == T.FLOAT16
+    assert model.graph.input[0].type.tensor_type.elem_type == T.FLOAT
+    assert all(v.data_type == T.FLOAT for v in model.graph.initializer)
+    plan = stage / 'convmixed.plan'
+    plan.write_bytes(b'mixed')
+    (stage / 'build_convmixed-result.json').write_text(json.dumps({'bytes': 5, 'sha256': split.digest(plan)}))
   closed = []
   monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt.engine',
                       SimpleNamespace(TrtEngine=lambda p: SimpleNamespace(close=lambda: closed.append(p))))
+  damage = False
   class EmulatedSession:
     def __init__(self, engine, path):
       self.session = cpu_session(path)
     def run(self, names, feeds):
-      return self.session.run(names, feeds)
+      out = self.session.run(names, feeds)
+      if damage:
+        out[0].flat[0] += 1
+      return out
   monkeypatch.setattr(split, 'GpuSession', EmulatedSession)
-  for side in isolated.SIDES:
-    gpu = isolated.replay_isolated_conv(stage, side)
+  for side, role in isolated.REPLAYS[preset]:
+    gpu = isolated.replay_isolated_conv(stage, side, save_control=role == 'gpu_control32')
+    if role == 'gpu_control32':
+      (stage / 'gpu_control32-result.json').write_text(json.dumps(gpu))
+    if side == 'convmixed':
+      assert all(row['gpu_vs_rounded_fp32_gpu']['passed'] for row in gpu['cases'])
+      assert all(row['gpu_vs_cpu']['passed'] for row in gpu['cases'])
+      continue
     assert all(row['gpu_vs_cpu']['passed'] for row in gpu['cases'])
     assert ('gpu_rounded_fp16_vs_original_graph_cpu' in gpu['cases'][0]) == (not widened)
     assert ('gpu_vs_original_graph_cpu' in gpu['cases'][0]) == (side == ('conv32' if widened else 'conv16'))
@@ -452,6 +472,14 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
     assert 'gpu_rounded_fp16_vs_original_graph_cpu' not in gpu['cases'][1]
     assert gpu['production_activation_allowed'] is False
   assert len(closed) == 2
+  if mixed:
+    damage = True
+    mismatch = isolated.replay_isolated_conv(stage, 'convmixed')
+    assert all(not row['gpu_vs_rounded_fp32_gpu']['passed'] for row in mismatch['cases'])
+    assert not mismatch['production_activation_allowed']
+    (stage / 'rounded-fp32-control.npz').write_bytes(b'changed')
+    with pytest.raises(ValueError, match='control identity'):
+      isolated.replay_isolated_conv(stage, 'convmixed')
   assert (source.read_bytes(), (stage / 'weights.bin').read_bytes()) == before
   if widened:
     invalid = onnx.load(source, load_external_data=False)
@@ -461,7 +489,9 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
       isolated.prepare_isolated_conv(stage)
 
 
-def test_isolated_conv_serial_work_does_not_build_whole_gpu_graph(tmp_path, monkeypatch):
+@pytest.mark.parametrize('preset,phases', [('conv-isolated', ['build_conv16', 'gpu_conv16', 'build_conv32', 'gpu_conv32']),
+                                          ('conv-mixed', ['build_conv32', 'gpu_control32', 'build_convmixed', 'gpu_convmixed'])])
+def test_isolated_conv_serial_work_does_not_build_whole_gpu_graph(tmp_path, monkeypatch, preset, phases):
   from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
   receipt = accepted()
   monkeypatch.setattr(split, 'load_registry', lambda: (SPEC, None))
@@ -480,12 +510,12 @@ def test_isolated_conv_serial_work_does_not_build_whole_gpu_graph(tmp_path, monk
       (tmp_path / (role.removeprefix('build_') + '.plan')).write_bytes(b'trial')
     return result
   monkeypatch.setattr(split, 'isolated_phase', fake)
-  report = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, ('conv-isolated',))
-  assert calls == ['reference', 'probe', 'trace_original', 'build_conv16', 'gpu_conv16', 'build_conv32', 'gpu_conv32']
+  report = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, (preset,))
+  assert calls == ['reference', 'probe', 'trace_original', *phases]
   assert not list(tmp_path.glob('*.plan'))
   assert report['phase'] == 'offline_gpu_isolated_conv_complete'
   assert not report['gpu_inference_verified'] and not report['gpu_parity_verified'] and not report['production_activation_allowed']
-  assert classify_trial({**report, 'trace_targets': ['conv-isolated']})['diagnosis_code'] == 'offline_gpu_isolated_conv_only'
+  assert classify_trial({**report, 'trace_targets': [preset]})['diagnosis_code'] == 'offline_gpu_isolated_conv_only'
 
 
 def test_isolated_preset_cannot_mix_with_other_trace_targets():

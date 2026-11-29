@@ -499,6 +499,12 @@ def isolated_conv_summary(receipt):
   cpu = receipt.get('isolated_conv_cpu') if isinstance(receipt, dict) else None
   cases = cpu.get('cases') if isinstance(cpu, dict) else None
   lines = []
+  original = cpu.get('original_graph_cpu_vs_fp64_oracle') if isinstance(cpu, dict) else None
+  if isinstance(original, dict):
+    dtype = ((cpu.get('conv_precision_evidence') or {}).get('output') or {}).get('dtype')
+    port = f" ({dtype})" if dtype else ''
+    lines.append(f"원본 그래프 CPU{port} 입력 0 · 동일 입력 FP64 기준 대비 최대 오차 {original.get('max_abs_error')}"
+                 f" · 허용 초과 {original.get('outside_tolerance')}/{original.get('elements')}")
   for row in cases[:2] if isinstance(cases, list) else ():
     if not isinstance(row, dict) or type(row.get('case')) is not int:
       continue
@@ -509,8 +515,15 @@ def isolated_conv_summary(receipt):
       rounding_text = f" · FP16 반올림만의 오차 {rounding.get('max_abs_error')}" if isinstance(rounding, dict) else ''
       lines.append(f"첫 Conv 입력 {row['case']} 최대 오차 · FP16 CPU 대 FP16 반올림 기준 {rounded.get('max_abs_error')}"
                    f" · FP32 CPU 대 FP64 기준 {fp32.get('max_abs_error')}" + rounding_text)
+    mixed_rounding = row.get('mixed_output_rounding_only_vs_fp64')
+    if isinstance(mixed_rounding, dict):
+      lines.append(f"입력 {row['case']} 혼합 시험 · 동일 FP32 입력의 FP16 출력 반올림만의 오차 {mixed_rounding.get('max_abs_error')}")
+    total = row.get('conv16_cpu_vs_oracle')
+    if isinstance(total, dict) and isinstance(rounded, dict):
+      lines.append(f"입력 {row['case']} 독립 FP16 CPU · FP64 대비 {total.get('max_abs_error')}"
+                   f" · FP16 반올림 기준 대비 허용 초과 {rounded.get('outside_tolerance')}/{rounded.get('elements')}")
   gpu = receipt.get('isolated_conv_gpu') if isinstance(receipt, dict) else None
-  for side in ('conv16', 'conv32'):
+  for side, label in (('conv16', 'FP16'), ('conv32', 'FP32'), ('convmixed', 'FP32 Conv → FP16 출력')):
     measured = gpu.get(side) if isinstance(gpu, dict) else None
     rows = measured.get('cases') if isinstance(measured, dict) else None
     for row in rows[:2] if isinstance(rows, list) else ():
@@ -520,9 +533,19 @@ def isolated_conv_summary(receipt):
       if isinstance(cpu_error, dict) and isinstance(oracle, dict):
         rounded = row.get('gpu_vs_rounded_oracle')
         rounded_text = f" · 출력 자료형 반올림 기준 대비 {rounded.get('max_abs_error')}" if isinstance(rounded, dict) else ''
-        lines.append(f"FP{side[4:]} GPU 입력 {row.get('case')} · CPU 대비 최대 오차 {cpu_error.get('max_abs_error')}"
+        lines.append(f"{label} GPU 입력 {row.get('case')} · CPU 대비 최대 오차 {cpu_error.get('max_abs_error')}"
                      f" · 허용 초과 {cpu_error.get('outside_tolerance')}/{cpu_error.get('elements')}"
                      f" · 같은 입력 FP64 기준 대비 최대 오차 {oracle.get('max_abs_error')}" + rounded_text)
+      for key, source in (('gpu_vs_rounded_fp32_gpu', '동일 입력 FP32 GPU를 FP16으로 반올림한 값'),
+                          ('gpu_vs_rounded_original_graph_cpu', '원본 그래프 CPU를 FP16으로 반올림한 값'),
+                          ('gpu_rounded_fp16_vs_isolated_cpu_fp16', '독립 FP16 CPU 값'),
+                          ('gpu_rounded_fp16_vs_original_graph_cpu', '원본 그래프 FP16 CPU 값')):
+        if key == 'gpu_rounded_fp16_vs_isolated_cpu_fp16' and side == 'conv16':
+          continue
+        metric = row.get(key)
+        if isinstance(metric, dict):
+          lines.append(f"{label} GPU FP16 출력 비교 · 입력 {row.get('case')} · {source} 대비 {metric.get('max_abs_error')}"
+                       f" · 허용 초과 {metric.get('outside_tolerance')}/{metric.get('elements')}")
   return lines
 
 
@@ -697,6 +720,8 @@ async def api_jetson_bundle(request):
       *isolated_conv_summary(cpu_n16.get('offline_isolated_conv') or {}),
       '7000 첫 Conv 독립 시험 단계: ' + str((cpu_n16.get('offline_managed_isolated_conv') or {}).get('phase') or '기록 없음'),
       *isolated_conv_summary(cpu_n16.get('offline_managed_isolated_conv') or {}),
+      'FP32 및 혼합 Conv 비교 단계: ' + str((cpu_n16.get('offline_mixed_conv') or {}).get('phase') or '기록 없음'),
+      *isolated_conv_summary(cpu_n16.get('offline_mixed_conv') or {}),
       '분할 단계별 시간(ms, 140프레임): ' + str(carrot_gpu.get('split_stage_ms') or '기존 기록에 없음'),
       '첫 프레임 왼쪽 엔진 시간(ms, FP16 플래그별): ' + str(precision_pair.get('first_frame_left_ms') or '미측정'),
       'FP16 끔 단독 시험 단계: ' + str((cpu_n16.get('offline_carrot_precision_off') or {}).get('phase') or '기록 없음'),
@@ -1336,10 +1361,11 @@ async def api_engine_experiment(request):
       status = await ssh_action(ssh_target, 'n16_partition_parity_status')
       key = {'n16_precision_pair': 'offline_carrot_precision_pair', 'n16_precision_off': 'offline_carrot_precision_off',
              'n16_boundary_trace': 'offline_carrot_left_trace', 'n16_encoder_trace': 'offline_carrot_encoder_trace',
-             'n16_conv_isolated': 'offline_managed_isolated_conv'}[selected]
+             'n16_conv_isolated': 'offline_managed_isolated_conv', 'n16_conv_mixed': 'offline_mixed_conv'}[selected]
       receipt = status.get(key) or {}
-      if selected == 'n16_conv_isolated':
+      if selected in ('n16_conv_isolated', 'n16_conv_mixed'):
         receipt = {**receipt, 'comparison': isolated_conv_summary(receipt)}
+      if selected == 'n16_conv_isolated':
         encoder = status.get('offline_carrot_encoder_trace') or {}
         if (receipt.get('model_sha256') and receipt['model_sha256'] == encoder.get('model_sha256')
             and encoder.get('boundary_anchor_exact') is False):

@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 
+from openpilot.tools.jetson.nexo_n16_conv_isolated import MIXED_PRESET, REPLAYS
 from openpilot.tools.jetson.nexo_n16_diagnostics import (
   TIMELINE, Timeline, assess_feasibility, classify_trial, hud_observer_contract, read_report,
   guard_load_sample, guard_load_window, save_json, system_sample,
@@ -483,14 +484,15 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     from openpilot.tools.jetson.nexo_n16_gpu_trace import DEFAULT_TARGETS
     if (not partition_gpu_parity or not isinstance(trace_targets, (list, tuple)) or len(trace_targets) > 2
         or any(not isinstance(t, str) or not 0 < len(t) <= 256 for t in trace_targets)
-        or len(set(trace_targets)) != len(trace_targets) or (any(t in ('encoder-stages', 'encoder-upstream', 'conv-isolated', 'precision-pair', 'precision-off') for t in trace_targets) and len(trace_targets) != 1)):
+        or len(set(trace_targets)) != len(trace_targets) or (any(t in ('encoder-stages', 'encoder-upstream', 'conv-isolated', 'conv-mixed', 'precision-pair', 'precision-off') for t in trace_targets) and len(trace_targets) != 1)):
       raise ValueError('Left GPU trace requires split GPU mode and at most two distinct tensor names')
     trace_targets = tuple(trace_targets or DEFAULT_TARGETS)
     if trace_targets in (('precision-pair',), ('precision-off',), ('encoder-upstream',)) and not carrot_builder_profile:
       raise ValueError('Selected first-frame trial requires Carrot builder profile')
-    if carrot_builder_profile and trace_targets == ('conv-isolated',):
+    if carrot_builder_profile and trace_targets in REPLAYS:
       raise ValueError('Carrot builder profile requires original graph operations')
-  isolated_conv = trace_targets == ('conv-isolated',)
+  conv_replays = REPLAYS.get(trace_targets or ())
+  isolated_conv = bool(conv_replays)
   if detach_short and not (isolated_conv or (carrot_builder_profile and trace_targets and
       trace_targets in (DEFAULT_TARGETS, ('precision-pair',), ('precision-off',), ('encoder-upstream',)))):
     raise ValueError('Only the first-frame Carrot diagnostics can detach')
@@ -557,6 +559,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     if trace_targets:
       report['trace_targets'] = trace_targets
     conv_stem = 'nexo-n16-managed-isolated-conv' if detach_short else 'nexo-n16-isolated-conv'
+    if trace_targets == MIXED_PRESET:
+      conv_stem = 'nexo-n16-mixed-conv'
     precision_pair = trace_targets == ('precision-pair',)
     precision_off = trace_targets == ('precision-off',)
     carrot_stem = ('nexo-n16-carrot-precision-off' if precision_off else 'nexo-n16-carrot-precision-pair' if precision_pair else
@@ -759,7 +763,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report['cpu_runtime'] = read_report(stage / 'cpu-runtime.json')
         roles = (('build_left', 'gpu_plain', 'build_left_no_fp16', 'gpu_no_fp16') if precision_pair else
                  ('build_left_no_fp16', 'gpu_no_fp16') if precision_off else
-                 ('build_conv16', 'gpu_conv16', 'build_conv32', 'gpu_conv32') if isolated_conv else
+                 tuple(role for side, replay in conv_replays for role in ('build_' + side, replay)) if isolated_conv else
                  ('build_left', 'gpu_plain', 'build_left_trace', 'gpu_trace') if trace_targets else
                  ('build_left', 'build_right', 'gpu_replay'))
         if precision_pair or precision_off:
@@ -769,8 +773,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           cpu = read_report(stage / 'trace_original-result.json').get('isolated_conv_cpu')
           if cpu:
             report['isolated_conv_cpu'] = cpu
-          for side in ('conv16', 'conv32'):
-            measured = read_report(stage / ('gpu_' + side + '-result.json'))
+          for side, replay in conv_replays:
+            measured = read_report(stage / (replay + '-result.json'))
             if measured:
               report.setdefault('isolated_conv_gpu', {})[side] = measured
         report['gpu_telemetry'] = {role: read_report(stage / (role + '-telemetry.json')) for role in roles}
@@ -812,7 +816,7 @@ def main():
                       help='Guarded CPU-only N16 numerical comparison; requires existing verified halves')
   parser.add_argument('--detach-short', action='store_true', help='Acknowledge a guarded first-frame management request under the shared lock')
   parser.add_argument('--gpu-trace-left', metavar='TENSOR', nargs='*', default=None,
-                      help='Trace frame zero: up to two producer outputs, precision-pair for the Carrot FP16 flag A/B, precision-off for the disabled flag alone, encoder-upstream for image features before Add_26, encoder-stages for four upstream checkpoints, or conv-isolated for separate FP16/FP32 stem engines.')
+                      help='Trace frame zero: up to two producer outputs, precision-pair for the Carrot FP16 flag A/B, precision-off for the disabled flag alone, encoder-upstream for image features before Add_26, encoder-stages for four upstream checkpoints, conv-isolated for FP16/FP32 stem engines, or conv-mixed for paired FP32 and FP32-to-FP16 engines.')
   parser.add_argument('--carrot-builder-profile', action='store_true',
                       help='Use upstream TRT10 weak FP16/opt3 with NEXO memory guards; existing N16 only, no publication')
   parser.add_argument('--partition-gpu-parity', action='store_true',

@@ -114,7 +114,7 @@ async def test_csrf_token_required(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('selected', ['n16_precision_pair', 'n16_precision_off', 'n16_boundary_trace', 'n16_encoder_trace', 'n16_conv_isolated'])
+@pytest.mark.parametrize('selected', ['n16_precision_pair', 'n16_precision_off', 'n16_boundary_trace', 'n16_encoder_trace', 'n16_conv_isolated', 'n16_conv_mixed'])
 async def test_n16_short_trial_start_needs_live_offroad_and_inactive_ai(monkeypatch, tmp_path, selected):
   req = request()
   async def read(_):
@@ -195,3 +195,23 @@ async def test_managed_conv_partial_status_is_read_only_and_scopes_the_trace(mon
   receipt = json.loads((await api.api_engine_experiment(req)).body)['experiment']
   assert receipt['state'] == 'failed' and receipt['prior_trace_boundary_delta'] == {'Add27': 1.0}
   assert len(receipt['comparison']) == 1 and '5/10' in receipt['comparison'][0]
+
+@pytest.mark.asyncio
+async def test_mixed_status_reports_only_measured_control_and_original_reference(monkeypatch):
+  req = request()
+  async def read(_):
+    return b'{"action":"status","trial":"n16_conv_mixed"}'
+  req.content.read = read
+  monkeypatch.setattr(api, 'target', lambda: 'jetlink@jetson')
+  async def ssh(_, action):
+    assert action == 'n16_partition_parity_status'
+    return {'ok': True, 'offline_managed_isolated_conv': {'state': 'unrelated'},
+            'offline_mixed_conv': {'state': 'partial', 'isolated_conv_cpu': {
+                'original_graph_cpu_vs_fp64_oracle': {'max_abs_error': .22, 'outside_tolerance': 3, 'elements': 10}},
+              'isolated_conv_gpu': {'convmixed': {'cases': [{'case': 0,
+                'gpu_vs_rounded_fp32_gpu': {'max_abs_error': .01, 'outside_tolerance': 1, 'elements': 10}}]}}}}
+  monkeypatch.setattr(api, 'ssh_action', ssh)
+  result = json.loads((await api.api_engine_experiment(req)).body)['experiment']
+  assert result['state'] == 'partial'
+  assert '원본 그래프 CPU' in result['comparison'][0] and '3/10' in result['comparison'][0]
+  assert 'FP32 GPU를 FP16' in result['comparison'][1] and '1/10' in result['comparison'][1]
