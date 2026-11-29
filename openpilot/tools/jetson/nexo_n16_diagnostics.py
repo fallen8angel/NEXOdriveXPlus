@@ -162,6 +162,8 @@ def classify_trial(result: dict | None) -> dict:
   reason = str(value.get('error') or '')[:320].lower()
   if state == 'passed' and value.get('gpu_inference_verified') is True:
     code = 'synthetic_only'
+  elif value.get('phase') == 'offline_cpu_precision_rounding_complete' and state == 'cpu_precision_rounding_complete':
+    code = 'cpu_precision_rounding_only'
   elif value.get('phase') == 'offline_cpu_precision_origin_complete' and state == 'cpu_precision_origin_complete':
     code = 'cpu_precision_origin_only'
   elif value.get('phase') == 'offline_gpu_integrated_precision_complete' and state == 'gpu_left_trace_complete':
@@ -217,6 +219,8 @@ def classify_trial(result: dict | None) -> dict:
                              if code == 'stateful_cpu_time_limit' else
                              'compare native and resolved declared types with measured boundary rounding; no GPU acceptance'
                              if code == 'cpu_precision_origin_only' else
+                             'review local operand/output rounding attribution; upstream and GPU acceptance remain unverified'
+                             if code == 'cpu_precision_rounding_only' else
                              'compare all nine boundary errors with FP16 tactics enabled and disabled; trace divergent operands before full replay'
                              if code == 'offline_gpu_first_frame_precision_comparison' else
                              'inspect offline stage, CUDA samples and per-output errors; keep Display Only'
