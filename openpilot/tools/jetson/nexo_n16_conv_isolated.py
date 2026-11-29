@@ -1,6 +1,8 @@
 """Scratch-only first Conv: independent FP64 oracle and separate typed engines."""
 from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import compare_array, load_arrays, save_arrays
 
+from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET, SIDES as MATMUL_SIDES
+
 PRESET = ('conv-isolated',)
 SIDES = ('conv16', 'conv32')
 MIXED_PRESET = ('conv-mixed',)
@@ -9,7 +11,8 @@ NORM_SIDES = ('norm16', 'norm32', 'normmixed')
 # (scratch ONNX/plan stem, replay phase); one plan is resident at a time.
 REPLAYS = {PRESET: (('conv16', 'gpu_conv16'), ('conv32', 'gpu_conv32')),
            MIXED_PRESET: (('conv32', 'gpu_control32'), ('convmixed', 'gpu_convmixed')),
-           NORM_PRESET: (('convmixed', 'gpu_norm_handoff'), *((side, 'gpu_' + side) for side in NORM_SIDES))}
+           NORM_PRESET: (('convmixed', 'gpu_norm_handoff'), *((side, 'gpu_' + side) for side in NORM_SIDES)),
+           MATMUL_PRESET: tuple((side, 'gpu_' + side) for side in MATMUL_SIDES)}
 
 
 def independent_conv(x, weight, bias):
