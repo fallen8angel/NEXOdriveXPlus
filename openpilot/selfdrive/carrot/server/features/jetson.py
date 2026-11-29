@@ -505,8 +505,24 @@ def isolated_conv_summary(receipt):
     rounded = row.get('conv16_cpu_vs_rounded_oracle')
     fp32 = row.get('conv32_cpu_vs_oracle')
     if isinstance(rounded, dict) and isinstance(fp32, dict):
+      rounding = row.get('fp16_rounding_only_vs_fp64_oracle')
+      rounding_text = f" · FP16 반올림만의 오차 {rounding.get('max_abs_error')}" if isinstance(rounding, dict) else ''
       lines.append(f"첫 Conv 입력 {row['case']} 최대 오차 · FP16 CPU 대 FP16 반올림 기준 {rounded.get('max_abs_error')}"
-                   f" · FP32 CPU 대 FP64 기준 {fp32.get('max_abs_error')}")
+                   f" · FP32 CPU 대 FP64 기준 {fp32.get('max_abs_error')}" + rounding_text)
+  gpu = receipt.get('isolated_conv_gpu') if isinstance(receipt, dict) else None
+  for side in ('conv16', 'conv32'):
+    measured = gpu.get(side) if isinstance(gpu, dict) else None
+    rows = measured.get('cases') if isinstance(measured, dict) else None
+    for row in rows[:2] if isinstance(rows, list) else ():
+      if not isinstance(row, dict):
+        continue
+      cpu_error, oracle = row.get('gpu_vs_cpu'), row.get('gpu_vs_fp64_oracle')
+      if isinstance(cpu_error, dict) and isinstance(oracle, dict):
+        rounded = row.get('gpu_vs_rounded_oracle')
+        rounded_text = f" · 출력 자료형 반올림 기준 대비 {rounded.get('max_abs_error')}" if isinstance(rounded, dict) else ''
+        lines.append(f"FP{side[4:]} GPU 입력 {row.get('case')} · CPU 대비 최대 오차 {cpu_error.get('max_abs_error')}"
+                     f" · 허용 초과 {cpu_error.get('outside_tolerance')}/{cpu_error.get('elements')}"
+                     f" · 같은 입력 FP64 기준 대비 최대 오차 {oracle.get('max_abs_error')}" + rounded_text)
   return lines
 
 
@@ -679,6 +695,8 @@ async def api_jetson_bundle(request):
       '당근 설정 두 엔진 호출 평균(ms): ' + str(carrot_gpu.get('mean_ms')),
       '입출력 및 상태 변환 포함 분할 평균(ms): ' + str((carrot_gpu.get('split_frame_ms') or {}).get('mean')),
       *isolated_conv_summary(cpu_n16.get('offline_isolated_conv') or {}),
+      '7000 첫 Conv 독립 시험 단계: ' + str((cpu_n16.get('offline_managed_isolated_conv') or {}).get('phase') or '기록 없음'),
+      *isolated_conv_summary(cpu_n16.get('offline_managed_isolated_conv') or {}),
       '분할 단계별 시간(ms, 140프레임): ' + str(carrot_gpu.get('split_stage_ms') or '기존 기록에 없음'),
       '첫 프레임 왼쪽 엔진 시간(ms, FP16 플래그별): ' + str(precision_pair.get('first_frame_left_ms') or '미측정'),
       'FP16 끔 단독 시험 단계: ' + str((cpu_n16.get('offline_carrot_precision_off') or {}).get('phase') or '기록 없음'),
@@ -1317,8 +1335,17 @@ async def api_engine_experiment(request):
     if selected in N16_SHORT_TRIALS:
       status = await ssh_action(ssh_target, 'n16_partition_parity_status')
       key = {'n16_precision_pair': 'offline_carrot_precision_pair', 'n16_precision_off': 'offline_carrot_precision_off',
-             'n16_boundary_trace': 'offline_carrot_left_trace', 'n16_encoder_trace': 'offline_carrot_encoder_trace'}[selected]
+             'n16_boundary_trace': 'offline_carrot_left_trace', 'n16_encoder_trace': 'offline_carrot_encoder_trace',
+             'n16_conv_isolated': 'offline_managed_isolated_conv'}[selected]
       receipt = status.get(key) or {}
+      if selected == 'n16_conv_isolated':
+        receipt = {**receipt, 'comparison': isolated_conv_summary(receipt)}
+        encoder = status.get('offline_carrot_encoder_trace') or {}
+        if (receipt.get('model_sha256') and receipt['model_sha256'] == encoder.get('model_sha256')
+            and encoder.get('boundary_anchor_exact') is False):
+          receipt['prior_trace_boundary_delta'] = encoder.get('plain_to_instrumented_gpu_boundary_errors')
+        if not receipt.get('state'):
+          receipt['prior_comparison'] = isolated_conv_summary(status.get('offline_isolated_conv') or {})
       if selected == 'n16_encoder_trace':
         isolated = status.get('offline_isolated_conv') or {}
         if receipt.get('model_sha256') and receipt['model_sha256'] == isolated.get('model_sha256'):

@@ -114,7 +114,7 @@ async def test_csrf_token_required(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('selected', ['n16_precision_pair', 'n16_precision_off', 'n16_boundary_trace', 'n16_encoder_trace'])
+@pytest.mark.parametrize('selected', ['n16_precision_pair', 'n16_precision_off', 'n16_boundary_trace', 'n16_encoder_trace', 'n16_conv_isolated'])
 async def test_n16_short_trial_start_needs_live_offroad_and_inactive_ai(monkeypatch, tmp_path, selected):
   req = request()
   async def read(_):
@@ -175,3 +175,23 @@ async def test_encoder_status_uses_separate_receipt_and_scopes_prior_conv(monkey
   receipt = json.loads((await api.api_engine_experiment(req)).body)['experiment']
   assert receipt['state'] == 'running'
   assert bool(receipt.get('prior_isolated_conv')) is same_sha
+
+@pytest.mark.asyncio
+async def test_managed_conv_partial_status_is_read_only_and_scopes_the_trace(monkeypatch):
+  req = request()
+  async def read(_):
+    return b'{"action":"status","trial":"n16_conv_isolated"}'
+  req.content.read = read
+  monkeypatch.setattr(api, 'target', lambda: 'jetlink@jetson')
+  async def ssh(_, action):
+    assert action == 'n16_partition_parity_status'
+    gpu = {'conv16': {'cases': [{'case': 0, 'gpu_vs_cpu': {'max_abs_error': .125, 'outside_tolerance': 5, 'elements': 10},
+                                 'gpu_vs_fp64_oracle': {'max_abs_error': .25}}]}}
+    return {'ok': True, 'offline_isolated_conv': {'state': 'previous'},
+            'offline_managed_isolated_conv': {'state': 'failed', 'model_sha256': 'a'*64, 'isolated_conv_gpu': gpu},
+            'offline_carrot_encoder_trace': {'model_sha256': 'a'*64, 'boundary_anchor_exact': False,
+                                            'plain_to_instrumented_gpu_boundary_errors': {'Add27': 1.0}}}
+  monkeypatch.setattr(api, 'ssh_action', ssh)
+  receipt = json.loads((await api.api_engine_experiment(req)).body)['experiment']
+  assert receipt['state'] == 'failed' and receipt['prior_trace_boundary_delta'] == {'Add27': 1.0}
+  assert len(receipt['comparison']) == 1 and '5/10' in receipt['comparison'][0]

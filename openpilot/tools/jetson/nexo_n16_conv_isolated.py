@@ -47,11 +47,28 @@ def prepare_isolated_conv(stage):
   attrs = evidence['attributes']
   if set(attrs) - {'auto_pad', 'dilations', 'group', 'kernel_shape', 'pads', 'strides'}:
     raise ValueError('Unexpected isolated Conv attributes')
-  if any(evidence[k].get('dtype') != 'FLOAT16' for k in ('input', 'output', 'weight')):
-    raise ValueError('Expected pinned FP16 Conv contract')
+  port_type = evidence['input'].get('dtype')
+  if port_type not in ('FLOAT16', 'FLOAT') or evidence['output'].get('dtype') != port_type:
+    raise ValueError('Unsupported resolved first Conv port type')
+  port_dtype = np.float16 if port_type == 'FLOAT16' else np.float32
   constants = {v.name: v for v in model.graph.initializer}
-  weight = read_fp16_initializer(constants[node.input[1]], external_dir=stage)
-  bias = (read_fp16_initializer(constants[node.input[2]], external_dir=stage)
+
+  def original_constant(name):
+    # ORT can widen the stem to FP32. Accept only a single exact widening
+    # Cast from its original FP16 initializer, never a computed weight.
+    if port_type == 'FLOAT':
+      casts = [n for n in model.graph.node if name in n.output]
+      if (len(casts) != 1 or casts[0].op_type != 'Cast' or casts[0].domain or len(casts[0].input) != 1
+          or {a.name: h.get_attribute_value(a) for a in casts[0].attribute} not in
+             ({'to': T.FLOAT}, {'to': T.FLOAT, 'saturate': 1})):
+        raise ValueError('Unverified FP32 Conv constant origin: ' + name)
+      name = casts[0].input[0]
+    if name not in constants:
+      raise ValueError('Missing original FP16 Conv constant: ' + name)
+    return read_fp16_initializer(constants[name], external_dir=stage)
+
+  weight = original_constant(node.input[1])
+  bias = (original_constant(node.input[2])
           if len(node.input) == 3 and node.input[2] else np.zeros(weight.shape[0], np.float16))
   kernel = list(weight.shape[2:])
   if (len(kernel) != 2 or attrs.get('auto_pad', 'NOTSET') != 'NOTSET'
@@ -62,7 +79,7 @@ def prepare_isolated_conv(stage):
     raise ValueError('Unsupported isolated Conv geometry')
   original = load_arrays(stage / 'trace-original.npz')
   x, original_output = original[node.input[0]], original[node.output[0]]
-  if (x.dtype != np.float16 or original_output.dtype != np.float16
+  if (x.dtype != port_dtype or original_output.dtype != port_dtype
       or list(x.shape) != evidence['input']['shape']
       or list(original_output.shape) != evidence['output']['shape']):
     raise ValueError('Isolated Conv source input/output mismatch')
@@ -70,7 +87,9 @@ def prepare_isolated_conv(stage):
   # deterministic nonuniform artificial tensor. Neither uses live cameras.
   probe = ((np.arange(x.size, dtype=np.int32) % 31 - 15).reshape(x.shape) / 16).astype(np.float16)
   cases = (x, probe)
-  oracle = [independent_conv(a, weight, bias) for a in cases]
+  if any(not np.isfinite(a).all() or np.max(np.abs(a)) > np.finfo(np.float16).max for a in cases):
+    raise ValueError('Invalid isolated Conv FP16 input')
+  oracle = [independent_conv(a.astype(np.float16), weight, bias) for a in cases]
   if any(v.shape != original_output.shape for v in oracle):
     raise ValueError('Isolated Conv output geometry mismatch')
   if any(np.max(np.abs(v)) > np.finfo(np.float16).max for v in oracle):
@@ -85,6 +104,13 @@ def prepare_isolated_conv(stage):
     archive[f'oracle{index}'] = ref
     report['cases'].append({'case': index, 'input_kind': 'verified_frame_zero_conv_operand' if index == 0 else 'nonuniform_synthetic_operand',
       'fp16_rounding_only_vs_fp64_oracle': compare_array(ref, ref.astype(np.float16).astype(np.float64), 'fp16_rounding_only')})
+  # Keep the exact FP32 operand when ORT widened the graph. Never compare a
+  # GPU fed a rounded operand against an oracle computed on a different input.
+  for index, a in enumerate(cases):
+    narrowed = a.astype(np.float16).astype(a.dtype)
+    report['cases'][index]['input_fp16_rounding'] = compare_array(a, narrowed, 'input_rounding')
+    if not np.array_equal(a, narrowed):
+      archive[f'oracle32_{index}'] = independent_conv(a, weight, bias)
   for side, dtype, tensor_type in (('conv16', np.float16, T.FLOAT16), ('conv32', np.float32, T.FLOAT)):
     graph = h.make_graph([
       h.make_node('Conv', ['conv_input', 'weight', 'bias'], ['conv_output'],
@@ -101,13 +127,15 @@ def prepare_isolated_conv(stage):
     onnx.save_model(small, path)
     session = cpu_session(path)
     for index, a in enumerate(cases):
+      ref = archive.get(f'oracle32_{index}', oracle[index]) if side == 'conv32' else oracle[index]
       out = session.run(['conv_output'], {'conv_input': a.astype(dtype)})[0]
       archive[f'{side}_cpu{index}'] = out
-      report['cases'][index][side + '_cpu_vs_oracle'] = compare_array(oracle[index], out.astype(np.float64), side)
-      report['cases'][index][side + '_cpu_vs_rounded_oracle'] = compare_array(oracle[index].astype(dtype), out, side)
+      report['cases'][index][side + '_cpu_vs_oracle'] = compare_array(ref, out.astype(np.float64), side)
+      report['cases'][index][side + '_cpu_vs_rounded_oracle'] = compare_array(ref.astype(dtype), out, side)
     del session
-  report['original_graph_cpu_vs_isolated_fp16_cpu'] = compare_array(original_output, archive['conv16_cpu0'], 'original_vs_isolated')
-  report['original_graph_cpu_vs_fp64_oracle'] = compare_array(oracle[0], original_output.astype(np.float64), 'original_vs_oracle')
+  native = '16' if port_type == 'FLOAT16' else '32'
+  report[f'original_graph_cpu_vs_isolated_fp{native}_cpu'] = compare_array(original_output, archive[f'conv{native}_cpu0'], 'original_vs_isolated')
+  report['original_graph_cpu_vs_fp64_oracle'] = compare_array(archive.get('oracle32_0', oracle[0]), original_output.astype(np.float64), 'original_vs_oracle')
   save_arrays(stage / 'conv-isolated-inputs.npz', archive)
   return report
 
@@ -135,6 +163,8 @@ def replay_isolated_conv(stage, side):
       x = arrays[f'input{index}'].astype(dtype)
       cpu = arrays[f'{side}_cpu{index}']
       ref = arrays[f'oracle{index}']
+      if side == 'conv32':
+        ref = arrays.get(f'oracle32_{index}', ref)
       gpu = session.run(['conv_output'], {'conv_input': x})[0]
       metrics = {'case': index,
                  'gpu_vs_cpu': compare_array(cpu, gpu, side),
@@ -144,11 +174,14 @@ def replay_isolated_conv(stage, side):
       # changing the original model, downstream tensors or acceptance policy.
       if np.max(np.abs(gpu.astype(np.float64))) <= np.finfo(np.float16).max:
         rounded = gpu.astype(np.float16)
-        metrics['gpu_rounded_fp16_vs_isolated_cpu_fp16'] = compare_array(arrays[f'conv16_cpu{index}'], rounded, side)
-        if index == 0:
+        if side == 'conv16' or f'oracle32_{index}' not in arrays:
+          metrics['gpu_rounded_fp16_vs_isolated_cpu_fp16'] = compare_array(arrays[f'conv16_cpu{index}'], rounded, side)
+        if index == 0 and arrays['original_graph_cpu0'].dtype == np.float16:
           metrics['gpu_rounded_fp16_vs_original_graph_cpu'] = compare_array(arrays['original_graph_cpu0'], rounded, side)
       else:
         metrics['fp16_interface_overflow'] = True
+      if index == 0 and gpu.dtype == arrays['original_graph_cpu0'].dtype:
+        metrics['gpu_vs_original_graph_cpu'] = compare_array(arrays['original_graph_cpu0'], gpu, side)
       cases.append(metrics)
   finally:
     engine.close()

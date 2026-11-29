@@ -375,7 +375,8 @@ def test_independent_conv_matches_explicit_double_precision_sum():
     independent_conv(x[:, :, :3, :], w, b)
 
 
-def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeypatch):
+@pytest.mark.parametrize('widened', [False, True])
+def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeypatch, widened):
   from openpilot.tools.jetson import nexo_n16_conv_isolated as isolated
   from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import synthetic_feeds, load_arrays
   stage = tmp_path / 'stage'
@@ -383,13 +384,27 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
   external_conv_model(stage)
   monkeypatch.chdir(tmp_path)
   source = stage / 'left.onnx'
+  if widened:
+    model = onnx.load(source, load_external_data=False)
+    graph = model.graph
+    graph.node[1].attribute[0].i = T.FLOAT
+    graph.node[1].output[0] = 'pixels'
+    graph.initializer.append(onnx.numpy_helper.from_array(np.array([0.12345], np.float32), name='offset'))
+    graph.node.insert(2, h.make_node('Add', ['pixels', 'offset'], ['div']))
+    for i, name in enumerate(('weight', 'bias')):
+      graph.node.insert(3+i, h.make_node('Cast', [name], [name+'32'], to=T.FLOAT))
+      graph.value_info.append(h.make_tensor_value_info(name+'32', T.FLOAT, graph.initializer[i].dims))
+      graph.node[-1].input[i+1] = name+'32'
+    graph.value_info[0].type.tensor_type.elem_type = T.FLOAT
+    graph.output[0].type.tensor_type.elem_type = T.FLOAT
+    onnx.save(model, source)
   before = source.read_bytes(), (stage / 'weights.bin').read_bytes()
   session = cpu_session(source)
   expected = session.run(['stem'], synthetic_feeds(session.get_inputs(), 0))[0]
   del session
   save_arrays(stage / 'first-boundary.npz', {'stem': expected})
   meta = trace.trace_cpu(stage, isolated.PRESET, patched=False)
-  assert meta['names'] == ['div', 'stem']
+  assert meta['names'] == (['div', 'weight32', 'bias32', 'stem'] if widened else ['div', 'stem'])
   assert meta['fp32_conv_reference'] is None
   result = isolated.prepare_isolated_conv(stage)
   assert len(result['cases']) == 2
@@ -399,6 +414,10 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
     oracle = arrays[f'oracle{index}']
     assert row['fp16_rounding_only_vs_fp64_oracle']['max_abs_error'] == np.max(np.abs(oracle - oracle.astype(np.float16)))
   assert arrays['oracle0'].dtype == np.float64
+  if widened:
+    assert result['cases'][0]['input_fp16_rounding']['max_abs_error'] > 0
+    assert not np.array_equal(arrays['oracle32_0'], arrays['oracle0'])
+    assert result['original_graph_cpu_vs_isolated_fp32_cpu']['passed']
   np.testing.assert_array_equal(arrays['original_graph_cpu0'], expected)
   assert len(result['fp16_weight_payload_sha256']) == len(result['fp16_bias_payload_sha256']) == 64
   assert not np.array_equal(arrays['input0'], arrays['input1'])
@@ -424,12 +443,22 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
   for side in isolated.SIDES:
     gpu = isolated.replay_isolated_conv(stage, side)
     assert all(row['gpu_vs_cpu']['passed'] for row in gpu['cases'])
-    assert 'gpu_rounded_fp16_vs_original_graph_cpu' in gpu['cases'][0]
-    assert all('gpu_rounded_fp16_vs_isolated_cpu_fp16' in row for row in gpu['cases'])
+    assert ('gpu_rounded_fp16_vs_original_graph_cpu' in gpu['cases'][0]) == (not widened)
+    assert ('gpu_vs_original_graph_cpu' in gpu['cases'][0]) == (side == ('conv32' if widened else 'conv16'))
+    assert ('gpu_rounded_fp16_vs_isolated_cpu_fp16' in gpu['cases'][0]) == (side == 'conv16' or not widened)
+    assert 'gpu_rounded_fp16_vs_isolated_cpu_fp16' in gpu['cases'][1]
+    if side == 'conv32' and widened:
+      assert gpu['cases'][0]['gpu_vs_fp64_oracle']['passed']
     assert 'gpu_rounded_fp16_vs_original_graph_cpu' not in gpu['cases'][1]
     assert gpu['production_activation_allowed'] is False
   assert len(closed) == 2
   assert (source.read_bytes(), (stage / 'weights.bin').read_bytes()) == before
+  if widened:
+    invalid = onnx.load(source, load_external_data=False)
+    next(n for n in invalid.graph.node if 'weight32' in n.output).op_type = 'Identity'
+    onnx.save(invalid, source)
+    with pytest.raises(ValueError, match='constant origin'):
+      isolated.prepare_isolated_conv(stage)
 
 
 def test_isolated_conv_serial_work_does_not_build_whole_gpu_graph(tmp_path, monkeypatch):
