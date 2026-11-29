@@ -38,6 +38,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: .github/workflows/tests.yaml
       - run: python -m pip install pytest numpy onnx onnxruntime==1.23.2
       - name: Exercise native CPU graph splitting, recurrence and mismatch detection
         run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_nexo_n16_cpu_plan.py
@@ -55,6 +57,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: .github/workflows/tests.yaml
       - run: python -m pip install numpy onnx onnxruntime==1.23.2
       - name: Fetch pinned public model and Jetlink preprocessing
         run: |
@@ -86,6 +90,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: .github/workflows/tests.yaml
       - name: Install standalone test dependency
         run: python -m pip install pytest
       - name: Check cruise/card syntax and observational timing rollups
@@ -103,6 +109,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: .github/workflows/tests.yaml
       - name: Install isolated test dependencies
         run: python -m pip install pytest pytest-asyncio aiohttp numpy pillow pycapnp cffi psutil pyzmq zstandard opencv-python-headless
       - name: Verify read-only Jetson AI, SSH and LTE diagnosis
@@ -199,6 +207,8 @@ jobs:
         if: steps.scope.outputs.fast == 'true'
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: .github/workflows/tests.yaml
       - name: Test standalone read-only N16 audit
         if: steps.scope.outputs.fast == 'true'
         env:
@@ -211,6 +221,17 @@ jobs:
         if: steps.scope.outputs.fast != 'true'
         with:
           submodules: true
+      # Cache downloads and content-addressed compiler outputs only, never
+      # virtualenvs, test receipts, model files, or deployment packages.
+      - uses: actions/cache@v4
+        if: steps.scope.outputs.fast != 'true'
+        with:
+          path: |
+            ~/.cache/uv
+            /tmp/scons_cache
+          key: nexo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}-${{ hashFiles('uv.lock', 'pyproject.toml', 'SConstruct', 'tools/setup_dependencies.sh', '.gitmodules') }}-${{ github.sha }}
+          restore-keys: |
+            nexo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}-${{ hashFiles('uv.lock', 'pyproject.toml', 'SConstruct', 'tools/setup_dependencies.sh', '.gitmodules') }}-
       - run: ./tools/op.sh setup
         if: steps.scope.outputs.fast != 'true'
       - name: Install optional Jetson test dependency
