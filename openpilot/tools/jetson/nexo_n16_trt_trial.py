@@ -281,6 +281,8 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
     if mapped != previous_progress['phase'] or fraction - previous_progress['fraction'] >= 0.1:
       previous_progress.update(phase=mapped, fraction=fraction)
       status.update(phase=mapped, progress=round(fraction, 3))
+      if isolated:
+        status['builder_progress_detail'] = str(detail)[:200]
       _store(stage / 'result.json', status)
 
   # Preserve pinned Carrot builder and only constrain this isolated trial.
@@ -314,6 +316,8 @@ def _whole_builder_child(release, stage, plan, prepatched, status):
   # Inherit the enclosing trial's process group and watchdog; never create a
   # separate session. Exit before the engine loader imports TensorRT.
   try:
+    status.update(builder_pid=os.getpid(), phase='whole_carrot_builder_verify')
+    _store(stage / 'result.json', status)
     verify_whole_vendor(release)
     _build_whole_plan(release, stage, plan, prepatched, 256 * 1024**2, 3, True, 512,
                       status, isolated=True)
@@ -774,7 +778,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         phase = worker_status.get('phase', 'preflight')
         if phase == 'onnx_patch_separate_process':
           phase = read_report(stage / 'prepatch-phase.json').get('phase', phase)
-        sample = system_sample(child.pid)
+        sample = (system_sample(child.pid, isolated_group=True,
+                                expected_builder_pid=worker_status.get('builder_pid'))
+                  if whole_carrot_probe else system_sample(child.pid))
         if partition_gpu_parity and timeline.total_samples % 10 == 0:
           from openpilot.tools.jetson.manage import _gpu_evidence
           loads = [gpu['load_pct'] for gpu in _gpu_evidence()['gpu'] if gpu['load_pct'] is not None]
@@ -786,6 +792,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
             sample['system_loadavg_1m'] = os.getloadavg()[0]
           except OSError:
             pass
+        if whole_carrot_probe:
+          sample['builder_progress'] = worker_status.get('progress')
+          sample['builder_progress_detail'] = worker_status.get('builder_progress_detail')
         timeline.record(sample, phase)
         if whole_carrot_probe and type(sample.get('MemAvailable_bytes')) is not int:
           raise RuntimeError('Whole Carrot memory sample unavailable; stopping')
@@ -803,6 +812,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           frame = f" {progress['current_frame']}/{progress['frames_per_stage']}" if progress.get('current_frame') else ''
           available = f" min_free={available_now / (1 << 30):.2f} GiB" if available_now is not None else ''
           on_progress(f"N16 {report['elapsed_s']:.1f}s {phase}{frame}{available}")
+        # Stop on a sampled low-water mark before a potentially blocking SSH check.
+        if whole_carrot_probe and available_now is not None and available_now < MEMORY_FLOOR:
+          raise RuntimeError('N16 trial memory reserve below 2 GiB; stopping')
         if (time.monotonic() - last_guard >= 3.0):
           if (checked_state() is not True or (ROOT / 'current').resolve() != release
               or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config):
@@ -935,6 +947,13 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           report.update(gpu_inference_verified=False, gpu_parity_verified=False)
       if whole_carrot_probe:
         report['ssh_guard'] = guard_evidence()
+        report['whole_memory_observations'] = {
+          'builder_rss_samples': timeline.builder_samples,
+          'maximum_builder_rss_bytes_sampled': timeline.maximum_builder_rss_bytes,
+          'group_scan_incomplete_samples': timeline.group_scan_incomplete_samples,
+          'phase_memory': dict(timeline.phase_memory),
+          'cuda_peak_measured': False,
+        }
         worker_result = report.get('worker_result', {})
         report['engine_build_attempted'] = bool(report.get('engine_build_attempted') or worker_result.get('engine_build_attempted'))
         if report['state'] != 'passed':
