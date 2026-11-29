@@ -271,3 +271,31 @@ def test_accumulation_is_cpu_only_and_requires_exact_anchor(tmp_path):
   record['precision_accumulation']['trace_boundary_errors']['_to_copy'] = 0.001
   path.write_text(json.dumps(record))
   assert not audit.accumulation_evidence(tmp_path)['receipt_consistent']
+
+
+def test_native_whole_probe_requires_verified_builder_exit_and_guard(tmp_path):
+  legacy = tmp_path / audit.DIRECT_RECEIPT
+  legacy.write_text(json.dumps(direct_receipt()))
+  native = tmp_path / 'nexo-n16-whole-carrot-probe-result.json'
+  record = {**direct_receipt(), 'whole_carrot_probe': True,
+            'builder_profile': 'whole_carrot_opt3_bounded', 'optimization_level': 3,
+            'gpu_parity_verified': False, 'production_activation_allowed': False,
+            'state': 'passed', 'phase': 'synthetic_inference', 'gpu_inference_verified': True,
+            'samples': 3, 'inference_ms': [30.0, 31.0, 32.0], 'input_count': 11,
+            'output_count': 6, 'engine_sha256': 'a' * 64, 'error': '',
+            'whole_plan_built': True, 'whole_builder_exited_before_load': True,
+            'whole_plan_receipt': {'engine_sha256': 'a' * 64},
+            'ssh_guard': {'offroad_allowed': True}}
+  native.write_text(json.dumps(record))
+  result = audit.native_route_benchmark(tmp_path, True, {})
+  assert result['nexo_legacy_direct']['outcome'] == 'cuda_allocation_failed'
+  assert result['nexo_native_probe']['whole_engine_synthetic_verified']
+  assert result['nexo_direct'] == result['nexo_native_probe']
+  assert not result['nexo_direct']['whole_engine_parity_verified']
+  for change in ({'whole_builder_exited_before_load': False}, {'ssh_guard': {}},
+                 {'whole_plan_receipt': {'engine_sha256': 'b' * 64}},
+                 {'gpu_parity_verified': True}, {'optimization_level': 0}):
+    native.write_text(json.dumps({**record, **change}))
+    report = audit.native_route_benchmark(tmp_path, True, {})
+    assert not report['nexo_direct']['receipt_consistent']
+    assert not report['automatic_build_allowed']
