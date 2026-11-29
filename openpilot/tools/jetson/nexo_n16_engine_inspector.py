@@ -9,6 +9,7 @@ CHECKPOINTS = ('node_conv2d', 'node_layer_norm', 'node_add_6', 'node_add_16',
                'node_conv2d_29', 'node_layer_norm_29', 'node_add_25',
                'node_add_26', 'node_mul_27', 'node_add_27', 'node_MatMul_407')
 MAX_JSON_BYTES = 8 << 20
+MAX_RECEIPT_BYTES = 80 << 10
 MAX_MATCHES = 3
 MAX_TARGETS = 20
 
@@ -83,18 +84,21 @@ def summarize(raw, targets):
     found.sort(key=lambda x: x['match'] != 'exact_output_port')
     results[name] = {'op': target['op'], 'match_count': len(found), 'matches': found[:MAX_MATCHES],
                      'unresolved': not found}
-  return {'status': 'captured', 'layer_count': len(layers),
+  receipt = {'status': 'captured', 'layer_count': len(layers),
           'raw_json_sha256': hashlib.sha256(raw.encode('utf-8')).hexdigest(),
           'checkpoints': results, 'actual_kernel_precision_measured': False,
           'production_activation_allowed': False}
+  if len(json.dumps(receipt).encode('utf-8')) > MAX_RECEIPT_BYTES:
+    raise ValueError('Inspector summary exceeds bounded receipt limit')
+  return receipt
 
 
 def inspect_engine(engine, path):
   import onnx
   import tensorrt as trt
-  model = onnx.load(path, load_external_data=False)
-  targets = graph_targets(model.graph)
   try:
+    model = onnx.load(path, load_external_data=False)
+    targets = graph_targets(model.graph)
     inspector = engine.engine.create_engine_inspector()
     raw = inspector.get_engine_information(trt.LayerInformationFormat.JSON)
     return summarize(raw, targets)
