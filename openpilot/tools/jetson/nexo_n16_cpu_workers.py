@@ -179,7 +179,11 @@ def _cpu_child(role, source, release, cut, stage, gpu_trial=False, trace_targets
       result = trace_cpu(stage, trace_targets, patched=role == 'trace_patched', original_ops_only=original_ops_only)
       from openpilot.tools.jetson.nexo_n16_conv_isolated import MIXED_PRESET, NORM_PRESET, REPLAYS, prepare_isolated_conv
       from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET, prepare_matmul
-      if role == 'trace_original' and tuple(trace_targets) == MATMUL_PRESET:
+      from openpilot.tools.jetson.nexo_n16_residual import PRESET as RESIDUAL_PRESET, prepare_residual
+      if role == 'trace_original' and tuple(trace_targets) == RESIDUAL_PRESET:
+        phase('isolated_residual_cpu_oracle')
+        result['isolated_residual_cpu'] = prepare_residual(stage)
+      elif role == 'trace_original' and tuple(trace_targets) == MATMUL_PRESET:
         phase('isolated_matmul_cpu_oracle')
         result['isolated_matmul_cpu'] = prepare_matmul(stage)
       elif role == 'trace_original' and tuple(trace_targets) == NORM_PRESET:
