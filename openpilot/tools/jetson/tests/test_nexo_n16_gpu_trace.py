@@ -850,7 +850,7 @@ def test_integrated_precision_constraints_match_ports_and_keep_native_output_typ
     output_type = None
     def __init__(self, row):
       self.name, self.type = row['name'], row['op']
-      self.op = row['op']
+      self.operation = row['op']
       self.tensor = SimpleNamespace(name=row['output'], dtype=row['output_dtype'])
     def get_output(self, index):
       return self.tensor
@@ -863,6 +863,10 @@ def test_integrated_precision_constraints_match_ports_and_keep_native_output_typ
       return self.output_type is not None
     def get_output_type(self, index):
       return self.output_type
+  class FakeElementwiseLayer(FakeLayer):
+    @property
+    def op(self):
+      return self.operation
   layers = [FakeLayer(row) for row in contract]
   for layer in layers:
     if layer.type in ('Add', 'Mul'):
@@ -870,12 +874,14 @@ def test_integrated_precision_constraints_match_ports_and_keep_native_output_typ
   network = SimpleNamespace(num_layers=len(layers), get_layer=layers.__getitem__)
   flags = set()
   config = SimpleNamespace(set_flag=flags.add, get_flag=lambda f: f in flags)
-  trt = SimpleNamespace(float32='float32', float16='float16',
+  trt = SimpleNamespace(float32='float32', float16='float16', IElementWiseLayer=FakeElementwiseLayer,
                         LayerType=SimpleNamespace(CONVOLUTION='Conv', NORMALIZATION='LayerNormalization',
                                                   ELEMENTWISE='elementwise', MATRIX_MULTIPLY='MatMul'),
                         ElementWiseOperation=SimpleNamespace(SUM='Add', PROD='Mul'),
                         BuilderFlag=SimpleNamespace(OBEY_PRECISION_CONSTRAINTS='obey'))
+  assert not hasattr(layers[2], 'op')
   receipt = policy.constrain_network(network, config, trt, contract)
+  assert all(isinstance(layers[i], FakeElementwiseLayer) for i in (2, 3, 4))
   assert flags == {'obey'}
   assert all(layer.precision == 'float32' for layer in layers)
   assert layers[1].output_type == 'float16'
@@ -883,6 +889,15 @@ def test_integrated_precision_constraints_match_ports_and_keep_native_output_typ
   assert receipt['mandatory_constraints'] and not receipt['upstream_input_precision_verified']
   assert not receipt['actual_kernel_precision_measured'] and not receipt['production_activation_allowed']
   assert before == graph.SerializeToString()
+  layers[2].operation = 'Mul'
+  with pytest.raises(ValueError, match='elementwise operation changed'):
+    policy.constrain_network(network, config, trt, contract)
+  layers[2].operation = 'Add'
+  layers[2].__class__ = FakeLayer
+  del trt.IElementWiseLayer
+  with pytest.raises(ValueError, match='Cannot inspect TensorRT elementwise operation'):
+    policy.constrain_network(network, config, trt, contract)
+  trt.IElementWiseLayer = FakeElementwiseLayer
   layers[-1].tensor.name = 'changed'
   with pytest.raises(ValueError, match='unique TensorRT'):
     policy.constrain_network(network, config, trt, contract)
