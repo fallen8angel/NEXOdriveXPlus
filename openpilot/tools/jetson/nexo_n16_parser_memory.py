@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import subprocess
 import platform
 from pathlib import Path
 from importlib.metadata import version, PackageNotFoundError
@@ -27,13 +28,23 @@ def host_fingerprint():
       packages[name] = version(name)
     except PackageNotFoundError:
       packages[name] = None
+  system_packages = {}
+  for name in ('nvidia-l4t-core', 'nvidia-jetpack', 'libnvinfer10', 'libnvonnxparsers10',
+               'cuda-cudart-12-6', 'cuda-cudart-12-2'):
+    try:
+      query = subprocess.run(['dpkg-query', '-W', '-f=${db:Status-Status} ${Version}', name],
+                             capture_output=True, text=True, timeout=2, check=False)
+      status, _, value = query.stdout.strip().partition(' ')
+      system_packages[name] = value if query.returncode == 0 and status == 'installed' and value else None
+    except (OSError, subprocess.TimeoutExpired):
+      system_packages[name] = None
   return {'machine': platform.machine(), 'kernel': platform.release(),
           'libc': list(platform.libc_ver()),
           'device_model': _text('/proc/device-tree/model'),
           'device_compatible': _text('/proc/device-tree/compatible'),
           'l4t': _text('/etc/nv_tegra_release'),
           'cuda_version': _text('/usr/local/cuda/version.json'),
-          'python_packages': packages,
+          'python_packages': packages, 'system_packages': system_packages,
           'memory': meminfo_bytes(),
           'engine_transfer_approved': False}
 
@@ -46,7 +57,7 @@ def process_snapshot():
 
 def trim_glibc_heap():
   """Release free libc heap pages, never live TensorRT weights."""
-  if platform.libc_ver()[0] != 'glibc':
+  if not (os.confstr('CS_GNU_LIBC_VERSION') or '').startswith('glibc '):
     raise RuntimeError('glibc allocator not confirmed')
   trim = ctypes.CDLL('libc.so.6').malloc_trim
   trim.argtypes = [ctypes.c_size_t]
