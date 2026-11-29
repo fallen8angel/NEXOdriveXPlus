@@ -25,7 +25,8 @@ ACTIONS = ('status', 'logs', 'settings', 'model', 'check_update', 'restart', 're
 
 
 # Only fixed one-frame commands are exposed to the management page.
-N16_SHORT_TRIALS = {'n16_precision_pair': ('precision-pair',), 'n16_precision_off': ('precision-off',), 'n16_boundary_trace': ()}
+N16_SHORT_TRIALS = {'n16_precision_pair': ('precision-pair',), 'n16_precision_off': ('precision-off',), 'n16_boundary_trace': (),
+                    'n16_encoder_trace': ('encoder-upstream',)}
 
 
 def candidate_logs(root):
@@ -124,6 +125,7 @@ def n16_partition_parity_status(root):
   gpu = record(root / 'cache/nexo-n16-split-gpu-parity-result.json', 192 * 1024)
   trace = record(root / 'cache/nexo-n16-left-gpu-trace-result.json', 128 * 1024)
   carrot_trace = record(root / 'cache/nexo-n16-carrot-left-trace-result.json', 128 * 1024)
+  encoder = record(root / 'cache/nexo-n16-carrot-encoder-upstream-result.json', 128 * 1024)
   precision_trials = {}
   for mode in ('pair', 'off'):
     receipt = record(root / f'cache/nexo-n16-carrot-precision-{mode}-result.json', 128 * 1024)
@@ -167,6 +169,11 @@ def n16_partition_parity_status(root):
             'state', 'phase', 'model_sha256', 'policy_scope', 'isolated_conv_cpu', 'isolated_conv_gpu',
             'elapsed_s', 'gpu_parity_verified', 'production_activation_allowed', 'diagnosis', 'error')},
           **precision_trials,
+          'offline_carrot_encoder_trace': {k: encoder.get(k) for k in (
+            'state', 'phase', 'frame_progress', 'elapsed_s', 'model_sha256', 'builder_profile', 'trace_targets',
+            'earliest_sampled_mismatch', 'sampled_order', 'producers', 'patched_cpu_to_gpu_errors', 'cpu_image_patch_errors',
+            'plain_to_instrumented_gpu_boundary_errors', 'boundary_anchor_exact', 'cpu_patch_within_tolerance',
+            'first_frame_left_ms', 'ssh_guard', 'guard_window', 'gpu_parity_verified', 'diagnosis', 'error')},
           'offline_carrot_left_trace': {k: carrot_trace.get(k) for k in (
             'state', 'phase', 'frame_progress', 'builder_profile', 'earliest_sampled_mismatch', 'producers',
             'plain_gpu_to_cpu_boundary_errors', 'plain_to_instrumented_gpu_boundary_errors', 'patched_cpu_to_gpu_errors',

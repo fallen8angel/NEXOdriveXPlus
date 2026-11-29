@@ -240,6 +240,52 @@ def add_fp32_conv_reference(model, producer_name='node_conv2d', *, external_dir=
 
 
 
+def encoder_checkpoints(graph, upstream):
+  """Resolve original producer ports across ORT's platform-specific Cast placement."""
+  def named(name, op):
+    matches = [n for n in graph.node if n.name == name and n.op_type == op and not n.domain]
+    if len(matches) != 1 or not matches[0].output or not matches[0].output[0]:
+      raise ValueError('Cannot identify N16 encoder checkpoint: ' + name)
+    return matches[0]
+
+  stem = named('node_conv2d', 'Conv')
+  selected = [n.output[0] for n in (stem, named('node_layer_norm', 'LayerNormalization'),
+                                    named('node_add_6', 'Add'), named('node_add_16', 'Add'))]
+  if not upstream:
+    return selected
+  residual = named('node_add_26', 'Add')
+  ancestors = set(residual.input)
+  for node in reversed(graph.node):
+    if ancestors.intersection(node.output):
+      ancestors.update(node.input)
+
+  image_queue = named('node_cat_2', 'Concat').output[0]
+  selected.append(stem.input[0])
+  conv = named('node_conv2d_29', 'Conv')
+  norm = named('node_layer_norm_29', 'LayerNormalization')
+  gelu_input = named('node_linear_52', 'Add').output[0]
+  gelu_consumer = named('node_MatMul_387', 'MatMul')
+  producers = {out: n for n in graph.node for out in n.output if out}
+  activation = gelu_consumer.input[0]
+  # ORT may inline Gelu into primitive ops and insert a Cast at its consumer.
+  while activation in producers and producers[activation].op_type == 'Cast':
+    selected.append(activation)
+    activation = producers[activation].input[0]
+  gelu = producers.get(activation)
+  if (activation.removeprefix('InsertedPrecisionFreeCast_') != 'gelu_26' or gelu is None
+      or gelu.domain or gelu.op_type not in ('Gelu', 'Mul')):
+    raise ValueError('Cannot identify N16 GELU activation before Add_26')
+  selected.extend([named('node_add_25', 'Add').output[0], conv.output[0], norm.output[0], gelu_input, activation])
+  # Observe actual activation Casts only, never materialize cast weight matrices.
+  for node in graph.node:
+    if (node.op_type == 'Cast' and not node.domain and node.output[0] in ancestors
+        and (node.output[0] == stem.input[0] or node.input[0] in (image_queue, conv.output[0], norm.output[0]))):
+      selected.extend([node.input[0], node.output[0]])
+  if not set(selected).issubset(ancestors) or gelu_consumer.output[0] not in ancestors:
+    raise ValueError('Encoder checkpoints are disconnected from Add_26')
+  return list(dict.fromkeys(selected))
+
+
 def instrument(model, targets):
   """Expose each selected producer's runtime operands and result in a scratch graph."""
   from onnx import helper
@@ -251,16 +297,9 @@ def instrument(model, targets):
     if len(matches) != 1 or not matches[0].output[0]:
       raise ValueError('Cannot identify N16 isolated Conv checkpoint')
     targets = [matches[0].output[0]]
-  if tuple(targets) == ('encoder-stages',):
-    # Resolve producer ports in ORT's accepted graph; ORT may rename FP32 edges.
-    selected = []
-    for producer, op in (('node_conv2d', 'Conv'), ('node_layer_norm', 'LayerNormalization'),
-                         ('node_add_6', 'Add'), ('node_add_16', 'Add')):
-      matches = [node for node in graph.node if node.name == producer and node.op_type == op and not node.domain]
-      if len(matches) != 1 or not matches[0].output[0]:
-        raise ValueError('Cannot identify N16 encoder checkpoint: ' + producer)
-      selected.append(matches[0].output[0])
-    targets = selected
+  upstream = tuple(targets) == ('encoder-upstream',)
+  if upstream or tuple(targets) == ('encoder-stages',):
+    targets = encoder_checkpoints(graph, upstream)
   constants = {v.name for v in graph.initializer}
   inputs = {v.name for v in graph.input}
   public = {v.name for v in graph.output}
@@ -273,7 +312,8 @@ def instrument(model, targets):
     operands = [s for s in node.input if s and s not in constants]
     trace[target] = {'producer': node.name, 'op': node.op_type, 'operands': operands,
                      'graph_inputs': [s for s in operands if s in inputs]}
-    names.extend(s for s in operands if s not in inputs)
+    if not upstream:
+      names.extend(s for s in operands if s not in inputs)
     names.append(target)
   names = list(dict.fromkeys(names))
   total = 0
@@ -444,7 +484,9 @@ def replay_trace(stage, *, baseline, build_role=None, compare_control=True):
     elif upstream:
       finding = 'trace_upstream_operands'
     elif not gpu_errors[name]['passed']:
-      finding = 'output_exceeds_tolerance_with_operands_in_tolerance'
+      missing = [n for n in node['operands'] if n not in gpu_errors and n not in node['graph_inputs']]
+      finding = ('output_exceeds_tolerance_operands_not_fully_sampled' if missing else
+                 'output_exceeds_tolerance_with_operands_in_tolerance')
     else:
       finding = 'within_tolerance_at_checkpoint'
     observations[name] = {**node, 'finding': finding, 'divergent_operands': upstream}
@@ -492,7 +534,8 @@ def replay_trace(stage, *, baseline, build_role=None, compare_control=True):
   if meta.get('boundary_reference_samples'):
     references = {'cpu_operands': meta['boundary_reference_samples'],
                   'instrumented_gpu_operands': boundary_reference_samples(meta['producers'], outputs)}
-  return {'boundary_reference_samples': references, 'earliest_sampled_mismatch': earliest, 'first_frame_left_ms': timing, 'sampled_order': meta['sampled_order'],
+  return {'boundary_anchor_exact': not anchor_changed, 'cpu_patch_within_tolerance': not patch_changed,
+          'boundary_reference_samples': references, 'earliest_sampled_mismatch': earliest, 'first_frame_left_ms': timing, 'sampled_order': meta['sampled_order'],
           'state': 'gpu_left_trace_complete', 'phase': 'offline_gpu_left_trace_complete',
           'trace_frame': 0, 'policy_scope': 'instrumented_left_engine_only', 'producers': observations,
           'cpu_image_patch_errors': patch_errors, 'patched_cpu_to_gpu_errors': gpu_errors,

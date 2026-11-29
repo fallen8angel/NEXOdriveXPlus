@@ -114,7 +114,7 @@ async def test_csrf_token_required(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('selected', ['n16_precision_pair', 'n16_precision_off', 'n16_boundary_trace'])
+@pytest.mark.parametrize('selected', ['n16_precision_pair', 'n16_precision_off', 'n16_boundary_trace', 'n16_encoder_trace'])
 async def test_n16_short_trial_start_needs_live_offroad_and_inactive_ai(monkeypatch, tmp_path, selected):
   req = request()
   async def read(_):
@@ -153,3 +153,25 @@ async def test_short_status_read_never_launches_trial(monkeypatch):
   monkeypatch.setattr(api, 'ssh_action', ssh)
   data = json.loads((await api.api_engine_experiment(req)).body)
   assert data['experiment'] == {'state': 'running', 'phase': 'gpu_plain'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('same_sha', [True, False])
+async def test_encoder_status_uses_separate_receipt_and_scopes_prior_conv(monkeypatch, same_sha):
+  req = request()
+  async def read(_):
+    return b'{"action":"status","trial":"n16_encoder_trace"}'
+  req.content.read = read
+  monkeypatch.setattr(api, 'target', lambda: 'jetlink@jetson')
+  async def ssh(_, action):
+    assert action == 'n16_partition_parity_status'
+    return {'ok': True, 'offline_carrot_encoder_trace': {'state': 'running', 'model_sha256': 'a'*64},
+            'offline_carrot_left_trace': {'state': 'previous'},
+            'offline_isolated_conv': {'model_sha256': ('a' if same_sha else 'b')*64,
+                                      'isolated_conv_cpu': {'cases': [{'case': 0,
+                                        'conv16_cpu_vs_rounded_oracle': {'max_abs_error': .1},
+                                        'conv32_cpu_vs_oracle': {'max_abs_error': .001}}]}}}
+  monkeypatch.setattr(api, 'ssh_action', ssh)
+  receipt = json.loads((await api.api_engine_experiment(req)).body)['experiment']
+  assert receipt['state'] == 'running'
+  assert bool(receipt.get('prior_isolated_conv')) is same_sha

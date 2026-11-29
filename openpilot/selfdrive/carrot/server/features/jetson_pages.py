@@ -207,7 +207,7 @@ SSH 신뢰 등록과 인증이 미완료면 시험을 시작하지 않습니다.
 <input id="experimentHostFingerprint" placeholder="SHA256:..." maxlength="80" autocomplete="off"></label>
 <div class="actions"><button class="danger" id="experimentHostEnroll">일치하는 호스트키만 등록 (Offroad)</button></div>
 <pre id="experimentHostResult" aria-live="polite">기존 키·known_hosts는 자동 삭제하지 않습니다.</pre>
-<label>시험 선택 <select id="experimentTrial"><option value="">전체 비교</option><!-- engine-trials --><option value="n16_precision_pair">N16 첫 프레임 · FP16 켬/끔 비교</option><option value="n16_precision_off">N16 첫 프레임 · FP16 끔만 측정</option><option value="n16_boundary_trace">N16 첫 프레임 · Add/MatMul 입력 추적</option></select></label>
+<label>시험 선택 <select id="experimentTrial"><option value="">전체 비교</option><!-- engine-trials --><option value="n16_precision_pair">N16 첫 프레임 · FP16 켬/끔 비교</option><option value="n16_precision_off">N16 첫 프레임 · FP16 끔만 측정</option><option value="n16_boundary_trace">N16 첫 프레임 · Add/MatMul 입력 추적</option><option value="n16_encoder_trace">N16 첫 프레임 · Add_26 이전 영상 특징 추적</option></select></label>
 <div class="actions"><button id="experimentStart" disabled>Offroad 엔진 시험 시작</button>
 <button id="experimentStatus">진행 상태·결과 확인</button></div>
 <pre id="experimentResult"></pre>
@@ -675,6 +675,16 @@ async function engineExperiment(start){
         v.measured_runs?'평균/p95/최대 ms '+[t.mean,t.p95,t.max].join('/'):''].filter(Boolean).join(' · ');
     });
     const selected=$('experimentTrial').value;
+    if(selected==='n16_encoder_trace'){
+      if(r.boundary_anchor_exact===false)rows.push('추적용 엔진이 경계 출력을 바꿔 최초 오차 위치 판정을 보류했습니다.');
+      if(r.cpu_patch_within_tolerance===false)rows.push('CPU 원본과 수정 그래프의 차이가 허용 범위를 넘어 위치 판정을 보류했습니다.');
+      for(const line of r.prior_isolated_conv||[])rows.push('이전 독립 시험 · '+line);
+      for(const point of r.sampled_order||[]){
+        const metric=r.patched_cpu_to_gpu_errors?.[point.tensor];
+        if(metric)rows.push(['#'+point.resolved_node_index,point.producer||point.op,point.tensor,point.dtype+' ['+point.shape.join('×')+']',
+          '초과 '+metric.outside_tolerance+'/'+metric.elements,'최대 오차 '+metric.max_abs_error].join(' · '));
+      }
+    }
     if(['n16_precision_pair','n16_precision_off'].includes(selected)){
       for(const [build,label] of [['build_left','켬'],['build_left_no_fp16','끔']]){
         if(selected==='n16_precision_off' && label==='켬')continue;

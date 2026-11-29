@@ -483,14 +483,14 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     from openpilot.tools.jetson.nexo_n16_gpu_trace import DEFAULT_TARGETS
     if (not partition_gpu_parity or not isinstance(trace_targets, (list, tuple)) or len(trace_targets) > 2
         or any(not isinstance(t, str) or not 0 < len(t) <= 256 for t in trace_targets)
-        or len(set(trace_targets)) != len(trace_targets) or (any(t in ('encoder-stages', 'conv-isolated', 'precision-pair', 'precision-off') for t in trace_targets) and len(trace_targets) != 1)):
+        or len(set(trace_targets)) != len(trace_targets) or (any(t in ('encoder-stages', 'encoder-upstream', 'conv-isolated', 'precision-pair', 'precision-off') for t in trace_targets) and len(trace_targets) != 1)):
       raise ValueError('Left GPU trace requires split GPU mode and at most two distinct tensor names')
     trace_targets = tuple(trace_targets or DEFAULT_TARGETS)
-    if trace_targets in (('precision-pair',), ('precision-off',)) and not carrot_builder_profile:
-      raise ValueError('Precision pair requires Carrot builder profile')
+    if trace_targets in (('precision-pair',), ('precision-off',), ('encoder-upstream',)) and not carrot_builder_profile:
+      raise ValueError('Selected first-frame trial requires Carrot builder profile')
     if carrot_builder_profile and trace_targets == ('conv-isolated',):
       raise ValueError('Carrot builder profile requires original graph operations')
-  if detach_short and not (carrot_builder_profile and trace_targets and trace_targets in (DEFAULT_TARGETS, ('precision-pair',), ('precision-off',))):
+  if detach_short and not (carrot_builder_profile and trace_targets and trace_targets in (DEFAULT_TARGETS, ('precision-pair',), ('precision-off',), ('encoder-upstream',))):
     raise ValueError('Only the first-frame Carrot diagnostics can detach')
   sequence_trial = partition_stateful_cpu_only or partition_gpu_parity
   timeout_s = trial_time_limit(timeout_s, sequence_trial)
@@ -559,6 +559,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     precision_off = trace_targets == ('precision-off',)
     carrot_stem = ('nexo-n16-carrot-precision-off' if precision_off else 'nexo-n16-carrot-precision-pair' if precision_pair else
                    'nexo-n16-carrot-left-trace' if trace_targets else 'nexo-n16-carrot-builder')
+    encoder_trace = trace_targets == ('encoder-upstream',)
+    if encoder_trace:
+      carrot_stem = 'nexo-n16-carrot-encoder-upstream'
     target = cache / (carrot_stem + '-result.json' if carrot_builder_profile else
                       'nexo-n16-isolated-conv-result.json' if isolated_conv else
                       'nexo-n16-left-gpu-trace-result.json' if trace_targets else
@@ -690,7 +693,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
             save_json(target, report)
           # The live receipt already carries progress and memory minima. Avoid
           # rewriting the whole timeline during a long, unchanged off-only build.
-          if not precision_off or previous_phase != phase:
+          if previous_phase != phase or not (precision_off or encoder_trace):
             save_json(timeline_target, timeline.export())
         previous_phase = phase
       if child.exitcode != 0:
@@ -798,7 +801,7 @@ def main():
                       help='Guarded CPU-only N16 numerical comparison; requires existing verified halves')
   parser.add_argument('--detach-short', action='store_true', help='Acknowledge a guarded first-frame management request under the shared lock')
   parser.add_argument('--gpu-trace-left', metavar='TENSOR', nargs='*', default=None,
-                      help='Trace frame zero: up to two producer outputs, precision-pair for the Carrot FP16 flag A/B, precision-off for the disabled flag alone, encoder-stages for four upstream checkpoints, or conv-isolated for separate FP16/FP32 stem engines.')
+                      help='Trace frame zero: up to two producer outputs, precision-pair for the Carrot FP16 flag A/B, precision-off for the disabled flag alone, encoder-upstream for image features before Add_26, encoder-stages for four upstream checkpoints, or conv-isolated for separate FP16/FP32 stem engines.')
   parser.add_argument('--carrot-builder-profile', action='store_true',
                       help='Use upstream TRT10 weak FP16/opt3 with NEXO memory guards; existing N16 only, no publication')
   parser.add_argument('--partition-gpu-parity', action='store_true',
