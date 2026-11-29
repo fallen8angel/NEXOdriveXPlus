@@ -339,3 +339,25 @@ def test_whole_memory_history_recovers_legacy_and_native_failure_without_builder
   timeline['minimum_memavailable_bytes'] += 1
   timeline_path.write_text(json.dumps(timeline))
   assert not audit.whole_memory_history(tmp_path, native_probe=True)['memory_evidence_consistent']
+
+
+def test_low_memory_receipt_does_not_replace_native_receipt_on_disk(tmp_path):
+  old = tmp_path / 'nexo-n16-whole-carrot-probe-result.json'
+  old.write_text(json.dumps({**direct_receipt(), 'whole_carrot_probe': True,
+    'builder_profile': 'whole_carrot_opt3_bounded', 'optimization_level': 3,
+    'gpu_parity_verified': False, 'production_activation_allowed': False}))
+  before = old.read_bytes()
+  low = tmp_path / 'nexo-n16-whole-low-memory-probe-result.json'
+  record = {**direct_receipt(), 'whole_carrot_probe': True,
+    'builder_profile': 'whole_carrot_opt0_tactic256', 'optimization_level': 0,
+    'tactic_dram_mib': 256, 'gpu_parity_verified': False,
+    'production_activation_allowed': False}
+  low.write_text(json.dumps(record))
+  report = audit.native_route_benchmark(tmp_path, True, {})
+  assert report['nexo_low_memory_probe']['receipt_consistent']
+  assert report['nexo_direct']['builder_profile']['tactic_dram_mib'] == 256
+  assert report['nexo_native_probe']['builder_profile']['tactic_dram_mib'] == 512
+  assert not report['automatic_build_allowed']
+  assert old.read_bytes() == before
+  low.write_text(json.dumps({**record, 'tactic_dram_mib': 512}))
+  assert not audit.direct_path_evidence(tmp_path, low_memory=True)['receipt_consistent']
