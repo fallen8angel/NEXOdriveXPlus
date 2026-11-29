@@ -46,7 +46,8 @@ def attribute(a, b, observed, op):
       index = np.unravel_index(flat, observed.shape)
       if op == 'Add':
         x, y = np.asarray(a[index], dtype=np.float64), np.asarray(b[index], dtype=np.float64)
-        exact = lambda u, v: math.fsum((float(u), float(v)))
+        def exact(u, v):
+          return math.fsum((float(u), float(v)))
       else:
         x, y = a[index[:-1]].astype(np.float64), b[:, index[-1]].astype(np.float64)
         def exact(u, v):
