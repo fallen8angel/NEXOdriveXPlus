@@ -700,3 +700,27 @@ def test_matmul_preset_rejects_mixed_targets_and_carrot_profile():
   with pytest.raises(ValueError, match='original graph'):
     trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
           trace_targets=['matmul-isolated'], carrot_builder_profile=True)
+
+
+def test_matmul_worst_coordinates_distinguish_literal_fp16_rounding():
+  from openpilot.tools.jetson import nexo_n16_matmul as mm
+  x = np.ones((1, 2), dtype=np.float32)
+  w = np.ones((2, 128), dtype=np.float32)
+  w[:, 97] = 31.009
+  original = x @ w
+  gpu = (x.astype(np.float16).astype(np.float32) @ w.astype(np.float16).astype(np.float32)).astype(np.float16).astype(np.float32)
+  result = mm.worst_reference(x, w, original, original, gpu, 'matmul16')
+  assert result['indices'][0] == 97
+  assert result['gpu_vs_explicit_rounded_reference']['passed']
+  assert not result['cpu_vs_explicit_rounded_reference']['passed']
+  assert not result['gpu_vs_original_operand_reference']['passed']
+  assert not result['whole_model_verified']
+
+
+def test_matmul_reference_refuses_invalid_coordinate_selection():
+  from openpilot.tools.jetson import nexo_n16_matmul as mm
+  x = np.ones((1, 2), np.float32)
+  w = np.ones((2, 2), np.float32)
+  for indices in (np.array([-1]), np.array([2]), np.array([0, 0]), np.array([], dtype=np.int64)):
+    with pytest.raises(ValueError, match='coordinates'):
+      mm.sample_reference(x, w, indices)
