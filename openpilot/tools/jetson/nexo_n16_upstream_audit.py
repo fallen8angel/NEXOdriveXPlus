@@ -13,8 +13,15 @@ ROOT = Path('/opt/carrot-jetlink')
 MODEL_SHA = '01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a'
 UPSTREAM = 'befd9965645cd86682f801e350a85a1c74e2d3e9'
 VENDOR = Path('carrot-server/third_party/jetlink/jetlink')
-# Git blob identities from ajouatom/openpilot, carrot-wip.
+# Deployment vendor: ajouatom/carrot-jetson, not ajouatom/openpilot.
+PINNED_CARROT_COMMIT = 'd0dc96fa32410403dfb2fefff3e2909c11ec109b'
 BLOBS = {
+  'server/backends/trt/build.py': '94bdb94b1a5d01ba2d3076618d15049d5f6c44ef',
+  'onnx_patch.py': 'd6afc28fa9cef377e2c5349082a48fa5622f2be3',
+  'server/backends/trt/engine.py': '1734bca964c72ba70cd6e4a7f839cd893baca106',
+}
+# Separate development reference: ajouatom/openpilot, carrot-wip.
+OPENPILOT_BLOBS = {
   'server/backends/trt/build.py': 'cd750be7aa5fa4639451d03346f1797950458270',
   'onnx_patch.py': '9fdd469b27b4dc4595d3cccb79aa817c8c07a156',
   'server/backends/trt/engine.py': 'fae6aebb3c527837797a7ab10c3b5eeb659dfe42',
@@ -82,21 +89,42 @@ def mixed_norm_exact(report):
 def audit(root=ROOT):
   release = root / 'current'
   vendor = release / VENDOR
+  try:
+    manifest = json.loads(read_bounded(release / 'NEXO_RUNTIME.json'))
+    if not isinstance(manifest, dict):
+      manifest = {}
+  except (OSError, ValueError, TypeError):
+    manifest = {}
+  installed_commit = manifest.get('carrot_commit')
+  package_model = manifest.get('model')
+  package_sha = package_model.get('sha256') if isinstance(package_model, dict) else None
   files = {}
   for name, expected in BLOBS.items():
     try:
       actual = blob_id(read_bounded(vendor / name))
       files[name] = {'expected_blob': expected, 'installed_blob': actual,
-                     'matches': actual == expected}
+                     'matches': actual == expected,
+                     'openpilot_reference_blob': OPENPILOT_BLOBS.get(name),
+                     'matches_openpilot_reference': actual == OPENPILOT_BLOBS.get(name)}
     except (OSError, ValueError) as error:
-      files[name] = {'expected_blob': expected, 'matches': None, 'error': str(error)}
+      files[name] = {'expected_blob': expected, 'matches': None, 'matches_openpilot_reference': None, 'error': str(error)}
   cache = root / 'cache'
   conv = receipt(cache, 'nexo-n16-mixed-conv', 'conv-mixed', 'offline_gpu_isolated_conv_complete')
   norm = receipt(cache, 'nexo-n16-isolated-layernorm', 'layernorm-isolated', 'offline_gpu_isolated_norm_complete')
+  exact_vendor = all(v['matches'] is True for v in files.values())
+  manifest_matches = installed_commit == PINNED_CARROT_COMMIT
   return {
     'scope': 'read_only_offline_evidence_not_vehicle_approval',
-    'upstream_commit': UPSTREAM, 'model_sha256': MODEL_SHA, 'vendor_files': files,
-    'vendor_sources_exact': all(v['matches'] is True for v in files.values()),
+    'upstream_commit': UPSTREAM, 'model_sha256': MODEL_SHA,
+    'experiment_model_sha256': MODEL_SHA, 'installed_package_model_sha256': package_sha,
+    'vendor_reference_repository': 'ajouatom/carrot-jetson',
+    'vendor_reference_commit': PINNED_CARROT_COMMIT,
+    'installed_carrot_commit': installed_commit,
+    'vendor_manifest_matches_reference': manifest_matches,
+    'vendor_files': files, 'vendor_sources_exact': exact_vendor,
+    'vendor_reference_verified': exact_vendor and manifest_matches,
+    'openpilot_reference_repository': 'ajouatom/openpilot',
+    'openpilot_reference_sources_exact': all(v['matches_openpilot_reference'] is True for v in files.values()),
     'mixed_conv_receipt_present': conv is not None,
     'mixed_conv_two_case_rounding_exact': mixed_conv_exact(conv),
     'mixed_norm_receipt_present': norm is not None,
