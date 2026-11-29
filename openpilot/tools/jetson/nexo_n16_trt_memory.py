@@ -6,11 +6,12 @@ import inspect
 MIB = 1048576
 
 
-def validate_tactic_dram_mib(value):
+def validate_tactic_dram_mib(value, *, allow_low_memory=False):
   if value is None:
     return None
-  if type(value) is not int or value not in (512, 1024):
-    raise ValueError('tactic_dram_mib must be 512 or 1024 MiB')
+  allowed = (256, 512, 1024) if allow_low_memory is True else (512, 1024)
+  if type(value) is not int or value not in allowed:
+    raise ValueError('tactic_dram_mib must be an explicitly permitted pool limit')
   return value * MIB
 
 
@@ -58,8 +59,8 @@ class _TrtView:
 
 
 @contextmanager
-def bounded_vendor_builder(vendor, tactic_dram_mib):
-  limit = validate_tactic_dram_mib(tactic_dram_mib)
+def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False):
+  limit = validate_tactic_dram_mib(tactic_dram_mib, allow_low_memory=allow_low_memory)
   if limit is None:
     raise ValueError('Explicit tactic DRAM limit required')
   try:
