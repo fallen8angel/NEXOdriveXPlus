@@ -197,3 +197,69 @@ def test_low_memory_child_forwards_actual_profile(monkeypatch, tmp_path):
   args, kwargs = calls[0]
   assert args[4:8] == (256 * 1024**2, 0, True, 256)
   assert kwargs == {'isolated': True}
+
+
+def test_parser_heap_trim_reports_measured_delta_not_build_success():
+  from openpilot.tools.jetson.nexo_n16_parser_memory import measure_heap_trim
+  samples = iter([{'VmRSS_bytes': 200, 'MemAvailable_bytes': 300},
+                  {'VmRSS_bytes': 170, 'MemAvailable_bytes': 325}])
+  result = measure_heap_trim(snapshot=lambda: next(samples), trim=lambda: 1)
+  assert result['rss_reduction_bytes'] == 30
+  assert result['memavailable_change_bytes'] == 25
+  assert result['full_build_memory_savings_proven'] is False
+  assert result['live_weights_modified'] is False
+  with pytest.raises(RuntimeError, match='baseline missing'):
+    measure_heap_trim(snapshot=lambda: {}, trim=lambda: pytest.fail('no baseline'))
+
+
+def test_parser_probe_never_builds_or_loads(tmp_path, monkeypatch):
+  from types import SimpleNamespace
+  from openpilot.tools.jetson import nexo_n16_parser_memory as mod
+  patched = tmp_path / 'prepatched.onnx'
+  patched.write_bytes(b'fixture')
+  phases = []
+  calls = []
+  class Logger:
+    WARNING = 1
+    def __init__(self, severity):
+      pass
+  class Builder:
+    def __init__(self, logger):
+      pass
+    def create_network(self, flags):
+      assert flags == 0
+      return SimpleNamespace(num_layers=42)
+    def build_serialized_network(self, *args):
+      pytest.fail('parser-only probe must not build')
+    def create_builder_config(self):
+      pytest.fail('parser-only probe must not configure tactics')
+  class Parser:
+    def __init__(self, network, logger):
+      pass
+    def parse_from_file(self, path):
+      calls.append(path)
+      return True
+  vendor = SimpleNamespace(network_flags=lambda: 0,
+    trt=SimpleNamespace(__version__='10.3.0', Logger=Logger, Builder=Builder, OnnxParser=Parser))
+  monkeypatch.setattr(mod, 'host_fingerprint', lambda: {'engine_transfer_approved': False})
+  out = mod.run_parser_probe(vendor, patched, phases.append, measure=lambda: {'rss_reduction_bytes': 30})
+  assert calls == [str(patched)]
+  assert phases == ['tensorrt_parser_memory_parse', 'tensorrt_parser_memory_trim']
+  assert out['state'] == 'parser_memory_probe_complete'
+  assert out['parser_layers'] == 42
+  assert out['engine_build_attempted'] is False
+  assert out['gpu_inference_verified'] is False
+  assert out['production_activation_allowed'] is False
+  vendor.trt.__version__ = '11.0.0'
+  with pytest.raises(RuntimeError, match='pinned TRT10.3'):
+    mod.run_parser_probe(vendor, patched, phases.append)
+
+
+def test_parser_probe_rejects_wrong_profile_before_device_access():
+  from openpilot.tools.jetson.nexo_n16_trt_trial import trial
+  def guard():
+    pytest.fail('invalid parser-only profile must not touch device')
+  for opts in ({}, {'whole_carrot_probe': True, 'split_builder': True,
+                    'workspace_mib': 256, 'optimization_level': 3, 'tactic_dram_mib': 512}):
+    with pytest.raises(ValueError, match='Parser memory probe requires'):
+      trial(guard, parser_memory_probe=True, **opts)
