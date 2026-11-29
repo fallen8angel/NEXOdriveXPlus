@@ -454,9 +454,10 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
       build_child.start()
       build_child.join()
       status.update(read_report(stage / 'result.json'))
-      if build_child.exitcode != 0:
-        raise RuntimeError('Isolated whole Carrot builder failed: ' + str(status.get('error', build_child.exitcode))[:500])
+      exitcode = build_child.exitcode
       build_child.close()
+      if exitcode != 0:
+        raise RuntimeError('Isolated whole Carrot builder failed: ' + str(status.get('error', exitcode))[:500])
       receipt = read_report(stage / 'whole-plan-result.json')
       verify_whole_plan_receipt(plan, receipt)
       status.update(phase='whole_carrot_engine_load', whole_plan_built=True,
@@ -492,6 +493,9 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
       started = time.perf_counter()
       output = engine.run()
       durations.append(round((time.perf_counter() - started) * 1000, 2))
+      if whole_carrot_probe and (set(output) != set(spec['output_shapes']) or any(
+          list(output[name].shape) != shape for name, shape in spec['output_shapes'].items())):
+        raise ValueError('Whole Carrot actual output contract mismatch')
       if any(not np.isfinite(item).all() for item in output.values()):
         raise ValueError('N16 synthetic inference produced nonfinite outputs')
     from openpilot.tools.jetson.nexo_n16_hud_observer import summarize_raw_model_output
@@ -783,6 +787,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           except OSError:
             pass
         timeline.record(sample, phase)
+        if whole_carrot_probe and type(sample.get('MemAvailable_bytes')) is not int:
+          raise RuntimeError('Whole Carrot memory sample unavailable; stopping')
         available_now = timeline.minimum_available_bytes
         if available_now is not None:
           report['minimum_memory_available_bytes'] = min(
@@ -822,6 +828,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         raise RuntimeError('N16 worker terminated; see transient logs and kernel journal')
       if checked_state() is not True:
         raise RuntimeError('Offroad state lost at completion')
+      if whole_carrot_probe and ((ROOT / 'current').resolve() != release
+          or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config):
+        raise RuntimeError('Selected Jetson installation changed at completion')
       report.update(json.loads((stage / 'result.json').read_text()))
       if sequence_trial:
         report['frame_progress'] = cpu_frame_progress(report['phase'], first_frame_only=bool(trace_targets))
@@ -852,14 +861,23 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report['worker_result'] = json.loads((stage / 'result.json').read_text())
     finally:
       if child.is_alive():
+        group = None
         try:
           if os.getpgid(child.pid) == child.pid:
-            os.killpg(child.pid, signal.SIGTERM)
+            group = child.pid
+            os.killpg(group, signal.SIGTERM)
           else:
             child.terminate()
         except ProcessLookupError:
           pass
         child.join(timeout=8)
+        if whole_carrot_probe and group is not None:
+          # The session leader can exit before its builder child. Kill the
+          # remaining isolated group before deleting the scratch directory.
+          try:
+            os.killpg(group, signal.SIGKILL)
+          except ProcessLookupError:
+            pass
         if child.is_alive():
           child.kill()
           child.join()
