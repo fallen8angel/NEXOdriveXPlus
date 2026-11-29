@@ -293,7 +293,10 @@ def instrument(model, targets):
   info = {v.name: v for v in [*graph.input, *graph.value_info, *graph.output]}
   producers = {name: node for node in graph.node for name in node.output if name}
   from openpilot.tools.jetson.nexo_n16_conv_isolated import NORM_PRESET, REPLAYS
-  if tuple(targets) == NORM_PRESET:
+  from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET, TARGET as MATMUL_TARGET
+  if tuple(targets) == MATMUL_PRESET:
+    targets = [MATMUL_TARGET]
+  elif tuple(targets) == NORM_PRESET:
     from openpilot.tools.jetson.nexo_n16_layernorm import norm_path
     targets = [node.output[0] for node in norm_path(graph)]
   elif tuple(targets) in REPLAYS:
