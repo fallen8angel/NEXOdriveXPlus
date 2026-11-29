@@ -921,12 +921,14 @@ def test_integrated_precision_constraints_match_ports_and_keep_native_output_typ
     policy.graph_contract(graph)
 
 
-@pytest.mark.parametrize('tail_only', [False, True])
-def test_integrated_comparison_serial_same_graph_and_all_boundaries(tmp_path, monkeypatch, tail_only):
+@pytest.mark.parametrize('mode', ['six', 'tail', 'inspect'])
+def test_integrated_comparison_serial_same_graph_and_all_boundaries(tmp_path, monkeypatch, mode):
+  tail_only = mode != 'six'
+  inspect_layers = mode == 'inspect'
   from openpilot.tools.jetson import nexo_n16_integrated_precision as policy
   from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
   receipt = accepted()
-  preset = policy.TAIL_PRESET if tail_only else policy.PRESET
+  preset = policy.INSPECT_PRESET if inspect_layers else policy.TAIL_PRESET if tail_only else policy.PRESET
   monkeypatch.setattr(split, 'load_registry', lambda: (SPEC, None))
   calls = []
   def metric(value):
@@ -941,7 +943,10 @@ def test_integrated_comparison_serial_same_graph_and_all_boundaries(tmp_path, mo
     elif role == 'probe':
       result['plan'] = receipt['boundary_transport']
     elif role.startswith('build_'):
-      assert args[3:] == ((True, False, True, True) if tail_only and role == 'build_left_precision' else (True, False, True))
+      if inspect_layers:
+        assert args[3:] == (True, False, True, role == 'build_left_precision', True)
+      else:
+        assert args[3:] == ((True, False, True, True) if tail_only and role == 'build_left_precision' else (True, False, True))
       assert not (tmp_path / 'left.plan').exists()
       (tmp_path / 'left.plan').write_bytes(b'trial')
       result['parsed_onnx_sha256'] = 'same'
@@ -949,9 +954,15 @@ def test_integrated_comparison_serial_same_graph_and_all_boundaries(tmp_path, mo
       result['boundary_errors'] = {e['tensor']: metric(.1 if role == 'gpu_plain' else 0.0)
                                    for e in receipt['boundary_transport']['boundary']}
       result['first_frame_left_ms'] = {'total': 1}
+      if inspect_layers:
+        assert args[3:] == (False, False, False, False, True)
+        result['engine_inspector'] = {'status': 'captured', 'actual_kernel_precision_measured': False}
     return result
   monkeypatch.setattr(split, 'isolated_phase', isolated)
   result = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, preset, carrot_profile=True)
+  if inspect_layers:
+    assert set(result['engine_inspector']) == {'build_left', 'build_left_precision'}
+    assert not any(x['actual_kernel_precision_measured'] for x in result['engine_inspector'].values())
   assert result['precision_subset'] == ('four_tail_layers' if tail_only else 'six_layers')
   assert calls == ['reference', 'probe', 'build_left', 'gpu_plain', 'build_left_precision', 'gpu_precision']
   assert result['integrated_comparison']['all_candidate_boundaries_passed']
@@ -965,7 +976,7 @@ def test_integrated_comparison_serial_same_graph_and_all_boundaries(tmp_path, mo
   assert regression['regressed_boundaries'] == ['a']
 
 
-@pytest.mark.parametrize('preset', ['precision-integrated', 'precision-tail'])
+@pytest.mark.parametrize('preset', ['precision-integrated', 'precision-tail', 'precision-inspect'])
 def test_integrated_precision_requires_carrot_profile_before_device_access(preset):
   with pytest.raises(ValueError, match='requires Carrot builder profile'):
     trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
@@ -973,3 +984,31 @@ def test_integrated_precision_requires_carrot_profile_before_device_access(prese
   with pytest.raises(ValueError, match='trace requires'):
     trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
           trace_targets=[preset, 'other'], carrot_builder_profile=True)
+
+
+def test_engine_inspector_distinguishes_exact_ports_and_fused_name_hints():
+  from openpilot.tools.jetson import nexo_n16_engine_inspector as audit
+  targets = [{'node': 'node_conv2d', 'op': 'Conv', 'outputs': ['stem']},
+             {'node': 'node_conv2d_29', 'op': 'Conv', 'outputs': ['later']},
+             {'node': 'node_add_27', 'op': 'Add', 'outputs': ['residual']}]
+  raw = json.dumps({'Layers': [
+    {'Name': 'node_conv2d_29 + another', 'LayerType': 'CaskConvolution',
+     'Inputs': [{'Name': 'x', 'Format/Datatype': 'Half'}],
+     'Outputs': [{'Name': 'later', 'Format/Datatype': 'Half'}], 'TacticName': 'example'},
+    {'Name': 'node_conv2d + node_norm', 'Outputs': [{'Name': 'fused', 'Format/Datatype': 'Half'}]},
+    {'Name': 'reformat', 'Outputs': [{'Name': 'stem', 'Format/Datatype': 'Float'}]},
+  ]})
+  receipt = audit.summarize(raw, targets)
+  assert receipt['status'] == 'captured'
+  assert not receipt['actual_kernel_precision_measured'] and not receipt['production_activation_allowed']
+  stem = receipt['checkpoints']['node_conv2d']
+  assert stem['match_count'] == 2
+  assert stem['matches'][0]['match'] == 'exact_output_port'
+  assert stem['matches'][0]['outputs'][0]['Format/Datatype'] == 'Float'
+  assert stem['matches'][1]['match'] == 'name_hint'
+  assert receipt['checkpoints']['node_conv2d_29']['match_count'] == 1
+  assert receipt['checkpoints']['node_add_27']['unresolved']
+  with pytest.raises(ValueError, match='names-only'):
+    audit.summarize(json.dumps({'Layers': ['node_conv2d']}), targets)
+  with pytest.raises(ValueError, match='bounded'):
+    audit.summarize(' ' * (audit.MAX_JSON_BYTES + 1), targets)
