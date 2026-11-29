@@ -166,6 +166,8 @@ def classify_trial(result: dict | None) -> dict:
     code = 'offline_gpu_first_frame_precision_comparison'
   elif value.get('phase') == 'offline_gpu_precision_off_complete' and state == 'gpu_left_trace_complete':
     code = 'offline_gpu_first_frame_fp16_off_only'
+  elif value.get('phase') == 'offline_gpu_isolated_matmul_complete' and state == 'gpu_left_trace_complete':
+    code = 'offline_gpu_isolated_matmul_only'
   elif value.get('phase') == 'offline_gpu_isolated_norm_complete' and state == 'gpu_left_trace_complete':
     code = 'offline_gpu_isolated_norm_only'
   elif value.get('trace_targets') in (['conv-isolated'], ('conv-isolated',), ['conv-mixed'], ('conv-mixed',)) and state == 'gpu_left_trace_complete':
