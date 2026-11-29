@@ -783,3 +783,35 @@ def test_residual_preset_rejects_mixed_targets_and_carrot_profile():
   with pytest.raises(ValueError, match='original graph'):
     trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
           trace_targets=['residual-isolated'], carrot_builder_profile=True)
+
+
+def test_prepare_residual_archives_original_operands_and_three_oracles(tmp_path):
+  from openpilot.tools.jetson import nexo_n16_residual as residual
+  from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import load_arrays
+  a, m, y = residual.TARGETS
+  shape = (1, 1024, 8, 16)
+  x = np.full(shape, 1.0003, np.float32)
+  bias = np.array([0.0002], np.float32)
+  scale = np.array([1.001], np.float32)
+  info = [h.make_tensor_value_info(n, T.FLOAT, list(shape)) for n in (a, m, y)]
+  nodes = [h.make_node('Add', ['x', 'bias'], [a]), h.make_node('Mul', [a, 'scale'], [m]),
+           h.make_node('Add', [m, a], [y])]
+  graph = h.make_graph(nodes, 'fixture', [h.make_tensor_value_info('x', T.FLOAT, list(shape))], [info[-1]],
+                       initializer=[onnx.numpy_helper.from_array(bias, name='bias'),
+                                    onnx.numpy_helper.from_array(scale, name='scale')], value_info=info[:-1])
+  model = h.make_model(graph, ir_version=10, opset_imports=[h.make_opsetid('', 17)])
+  onnx.save_model(model, tmp_path / 'left.onnx')
+  before = (tmp_path / 'left.onnx').read_bytes()
+  # Include the observed x in the fixture archive; real block leaves are
+  # intermediate tensors or immutable initializers, not new camera inputs.
+  save_arrays(tmp_path / 'trace-original.npz', {'x': x, a: x+bias, m: (x+bias)*scale, y: (x+bias)*scale+(x+bias)})
+  report = residual.prepare_residual(tmp_path)
+  assert (tmp_path / 'left.onnx').read_bytes() == before
+  assert set(report['cases']) == set(residual.SIDES)
+  assert all(row['passed'] for row in report['original_vs_fp64'].values())
+  assert not report['production_activation_allowed']
+  arrays = load_arrays(tmp_path / 'residual-inputs.npz')
+  np.testing.assert_array_equal(arrays['input_0'], x)
+  np.testing.assert_array_equal(arrays['input_1'], bias)
+  np.testing.assert_array_equal(arrays['input_2'], scale)
+  np.testing.assert_array_equal(arrays['residual32_cpu_2'], arrays['original_2'])
