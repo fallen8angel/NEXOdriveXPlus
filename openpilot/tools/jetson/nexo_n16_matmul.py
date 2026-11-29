@@ -10,7 +10,7 @@ TARGET = 'InsertedPrecisionFreeCast_val_471'
 OPERANDS = ('InsertedPrecisionFreeCast_gelu_28', 'InsertedPrecisionFreeCast_val_470')
 
 
-def sample_reference(x, w):
+def sample_reference(x, w, indices=None):
   """Bounded independent binary64 dot products at fixed shared coordinates."""
   import numpy as np
   if (x.dtype != np.float32 or w.dtype != np.float32 or x.ndim < 2 or w.ndim != 2
@@ -20,7 +20,11 @@ def sample_reference(x, w):
       or not np.isfinite(x).all() or not np.isfinite(w).all()):
     raise ValueError('Unsupported isolated MatMul contract')
   shape = x.shape[:-1] + (w.shape[1],)
-  indices = np.linspace(0, math.prod(shape) - 1, min(math.prod(shape), 64), dtype=np.int64)
+  if indices is None:
+    indices = np.linspace(0, math.prod(shape) - 1, min(math.prod(shape), 64), dtype=np.int64)
+  elif (indices.dtype != np.int64 or indices.ndim != 1 or not 0 < len(indices) <= 64
+        or np.any(indices < 0) or np.any(indices >= math.prod(shape)) or len(np.unique(indices)) != len(indices)):
+    raise ValueError('Invalid isolated MatMul sample coordinates')
   values = []
   for flat in indices:
     index = np.unravel_index(flat, shape)
@@ -91,7 +95,7 @@ def prepare_matmul(stage):
   _, narrowed_ref = sample_reference(x16, w16)
   if np.max(np.abs(narrowed_ref)) > limit:
     raise ValueError('MatMul sampled FP16 output range exceeded')
-  data = {'x': x, 'indices': indices, 'ref': ref, 'narrowed_ref': narrowed_ref, 'original': original}
+  data = {'x': x, 'w': w, 'indices': indices, 'ref': ref, 'narrowed_ref': narrowed_ref, 'original': original}
   report = {'scope': 'isolated_pinned_matmul_on_cpu_observed_synthetic_frame_zero',
             'reference': 'sampled_binary64_fsum', 'sampled_elements': len(indices),
             'weight_sha256': hashlib.sha256(w.tobytes()).hexdigest(),
@@ -132,7 +136,8 @@ def replay_matmul(stage, side):
       or built['bytes'] != plan.stat().st_size or built['sha256'] != digest(plan)):
     raise ValueError('Isolated MatMul artifact identity changed')
   data = load_arrays(archive)
-  if hashlib.sha256(data['x'].tobytes()).hexdigest() != cpu['input_sha256']:
+  if (hashlib.sha256(data['x'].tobytes()).hexdigest() != cpu['input_sha256']
+      or hashlib.sha256(data['w'].tobytes()).hexdigest() != cpu['weight_sha256']):
     raise ValueError('Isolated MatMul input identity changed')
   engine = TrtEngine(str(plan))
   try:
@@ -146,4 +151,40 @@ def replay_matmul(stage, side):
   return {'precision': side, **sample_metrics(data['ref'], local_ref, y, data['indices']),
           'gpu_vs_same_precision_cpu': compare_array(data[side + '_cpu'], y, side),
           'gpu_vs_original_cpu': compare_array(data['original'], y, side),
+          'largest_cpu_gpu_disagreements': worst_reference(data['x'], data['w'], data['original'], data[side + '_cpu'], y, side),
           'production_activation_allowed': False}
+
+
+def worst_reference(x, w, original, isolated_cpu, gpu, side):
+  """Do not let uniform samples hide sparse errors or assume ORT FP16 is literal.
+
+  Select at most 64 largest GPU vs original CPU discrepancies; use original
+  and explicitly rounded operands independently, including output rounding.
+  No change to the acceptance tolerance or to production.
+  """
+  import numpy as np
+  if side not in SIDES or any(a.dtype != np.float32 or a.shape != original.shape
+                            or not np.isfinite(a).all() for a in (original, isolated_cpu, gpu)):
+    raise ValueError('Invalid MatMul worst-coordinate operands')
+  delta = np.abs(gpu.astype(np.float64) - original.astype(np.float64)).ravel()
+  if not 0 < delta.size <= 131072:
+    raise ValueError('Invalid MatMul worst-coordinate size')
+  indices = np.argsort(-delta, kind='stable')[:64].astype(np.int64)
+  _, ref = sample_reference(x, w, indices)
+  if side == 'matmul16':
+    _, executed = sample_reference(x.astype(np.float16).astype(np.float32),
+                                  w.astype(np.float16).astype(np.float32), indices)
+    if np.max(np.abs(executed)) > np.finfo(np.float16).max:
+      raise ValueError('MatMul FP16 worst-coordinate output overflow')
+    rounded = executed.astype(np.float16).astype(np.float64)
+  else:
+    executed = ref
+    rounded = ref.astype(np.float32).astype(np.float64)
+  observed, cpu = (a.flat[indices].astype(np.float64) for a in (gpu, isolated_cpu))
+  return {'selection': 'largest_gpu_vs_original_cpu_error_stable', 'indices': indices.tolist(),
+          'operand_rounding_only': compare_array(ref, executed, 'operands'),
+          'output_rounding_only': compare_array(executed, rounded, 'output'),
+          'gpu_vs_explicit_rounded_reference': compare_array(rounded, observed, 'gpu'),
+          'cpu_vs_explicit_rounded_reference': compare_array(rounded, cpu, 'cpu'),
+          'gpu_vs_original_operand_reference': compare_array(ref, observed, 'original'),
+          'whole_model_verified': False}

@@ -126,3 +126,51 @@ def test_updater_activate_restores_key_before_boot_services(tmp_path, monkeypatc
   monkeypatch.setattr(protected, 'restore_boot_ssh_key', lambda: called.append('restore') or False)
   protected.updater('activate')
   assert called == ['restore']
+
+
+def host_seed(root):
+  seed = root / 'updater/nexo-comma-host-key.pub'
+  seed.write_bytes(b'192.168.100.127 ' + b' '.join(key().split()[:2]) + b'\n')
+  seed.chmod(0o644)
+  return seed
+
+
+def test_restore_host_key_after_volatile_home_loss(fixture):
+  root, home, _ = fixture
+  seed = host_seed(root)
+  restore = lambda: protected.restore_comma_host_key(root, home, expected_seed_owner=os.getuid())
+  assert restore()
+  known = home / '.ssh/known_hosts'
+  assert known.read_bytes() == seed.read_bytes()
+  assert known.stat().st_mode & 0o777 == 0o600
+  assert not restore()
+  known.unlink()
+  assert restore()
+  assert known.read_bytes() == seed.read_bytes()
+
+
+@pytest.mark.parametrize('marker', [b'', b'@revoked '])
+def test_host_key_restore_refuses_existing_conflicts(fixture, marker):
+  root, home, _ = fixture
+  seed = host_seed(root)
+  folder = home / '.ssh'
+  folder.mkdir(mode=0o700)
+  known = folder / 'known_hosts'
+  other = seed.read_bytes() if marker else seed.read_bytes().replace(base64.b64encode(b'x'*30), b'other')
+  if not marker:
+    blob = b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20' + b'y'*32
+    other = b'192.168.100.127 ssh-ed25519 ' + base64.b64encode(blob) + b'\n'
+  known.write_bytes(marker + other)
+  before = known.read_bytes()
+  with pytest.raises(ValueError, match='conflicts'):
+    protected.restore_comma_host_key(root, home, expected_seed_owner=os.getuid())
+  assert known.read_bytes() == before
+
+
+def test_host_key_restore_rejects_unsafe_seed(fixture):
+  root, home, _ = fixture
+  seed = host_seed(root)
+  seed.chmod(0o666)
+  with pytest.raises(ValueError, match='Unsafe persistent'):
+    protected.restore_comma_host_key(root, home, expected_seed_owner=os.getuid())
+  assert not (home / '.ssh').exists()
