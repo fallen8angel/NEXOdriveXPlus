@@ -901,15 +901,32 @@ def test_integrated_precision_constraints_match_ports_and_keep_native_output_typ
   layers[-1].tensor.name = 'changed'
   with pytest.raises(ValueError, match='unique TensorRT'):
     policy.constrain_network(network, config, trt, contract)
+  layers[-1].tensor.name = contract[-1]['output']
+  for layer in layers:
+    layer.precision = None
+    layer.output_type = None
+  tail = policy.graph_contract(graph, tail_only=True)
+  assert [row['name'] for row in tail] == [name for name, _ in policy.SELECTED[2:]]
+  with pytest.raises(ValueError, match='layer subset'):
+    policy.constrain_network(network, config, trt, tail)
+  result = policy.constrain_network(network, config, trt, tail, tail_only=True)
+  assert result['scope'] == 'four_original_tail_layers_only'
+  assert not result['stem_constraints_requested']
+  assert all(layer.precision is None and layer.output_type is None for layer in layers[:2])
+  assert all(layer.precision == 'float32' for layer in layers[2:])
+  assert not result['production_activation_allowed']
+  assert before == graph.SerializeToString()
   graph.node[-1].input[0] = 'conv'
   with pytest.raises(ValueError, match='MatMul operands'):
     policy.graph_contract(graph)
 
 
-def test_integrated_comparison_serial_same_graph_and_all_boundaries(tmp_path, monkeypatch):
+@pytest.mark.parametrize('tail_only', [False, True])
+def test_integrated_comparison_serial_same_graph_and_all_boundaries(tmp_path, monkeypatch, tail_only):
   from openpilot.tools.jetson import nexo_n16_integrated_precision as policy
   from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
   receipt = accepted()
+  preset = policy.TAIL_PRESET if tail_only else policy.PRESET
   monkeypatch.setattr(split, 'load_registry', lambda: (SPEC, None))
   calls = []
   def metric(value):
@@ -919,12 +936,12 @@ def test_integrated_comparison_serial_same_graph_and_all_boundaries(tmp_path, mo
     calls.append(role)
     result = {'controller_and_cpu_worker_rss_bytes_sampled': 1024, 'ort_version': 'test'}
     if role == 'reference':
-      assert args[-1] == policy.PRESET
+      assert args[-1] == preset
       result['frames'] = 1
     elif role == 'probe':
       result['plan'] = receipt['boundary_transport']
     elif role.startswith('build_'):
-      assert args[3:] == (True, False, True)
+      assert args[3:] == ((True, False, True, True) if tail_only and role == 'build_left_precision' else (True, False, True))
       assert not (tmp_path / 'left.plan').exists()
       (tmp_path / 'left.plan').write_bytes(b'trial')
       result['parsed_onnx_sha256'] = 'same'
@@ -934,7 +951,8 @@ def test_integrated_comparison_serial_same_graph_and_all_boundaries(tmp_path, mo
       result['first_frame_left_ms'] = {'total': 1}
     return result
   monkeypatch.setattr(split, 'isolated_phase', isolated)
-  result = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, policy.PRESET, carrot_profile=True)
+  result = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, preset, carrot_profile=True)
+  assert result['precision_subset'] == ('four_tail_layers' if tail_only else 'six_layers')
   assert calls == ['reference', 'probe', 'build_left', 'gpu_plain', 'build_left_precision', 'gpu_precision']
   assert result['integrated_comparison']['all_candidate_boundaries_passed']
   assert not result['gpu_parity_verified'] and not result['production_activation_allowed']
@@ -947,10 +965,11 @@ def test_integrated_comparison_serial_same_graph_and_all_boundaries(tmp_path, mo
   assert regression['regressed_boundaries'] == ['a']
 
 
-def test_integrated_precision_requires_carrot_profile_before_device_access():
+@pytest.mark.parametrize('preset', ['precision-integrated', 'precision-tail'])
+def test_integrated_precision_requires_carrot_profile_before_device_access(preset):
   with pytest.raises(ValueError, match='requires Carrot builder profile'):
     trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
-          trace_targets=['precision-integrated'])
+          trace_targets=[preset])
   with pytest.raises(ValueError, match='trace requires'):
     trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
-          trace_targets=['precision-integrated', 'other'], carrot_builder_profile=True)
+          trace_targets=[preset, 'other'], carrot_builder_profile=True)

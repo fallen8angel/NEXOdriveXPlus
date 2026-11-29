@@ -1,5 +1,7 @@
 """Offline Carrot left-engine precision A/B. Never publish an engine or alter ONNX."""
 PRESET = ('precision-integrated',)
+TAIL_PRESET = ('precision-tail',)
+PRESETS = (PRESET, TAIL_PRESET)
 # Original graph node names, not generated model weights.
 SELECTED = (('node_conv2d', 'Conv'), ('node_layer_norm', 'LayerNormalization'),
             ('node_add_26', 'Add'), ('node_mul_27', 'Mul'), ('node_add_27', 'Add'),
@@ -13,12 +15,20 @@ PINNED_OUTPUTS = {
 }
 
 
-def graph_contract(graph):
+def selected_layers(tail_only=False):
+  if type(tail_only) is not bool:
+    raise ValueError('Invalid precision subset flag')
+  # Real TRT10.3 build rejected the forced first Conv format. Leave both
+  # stem operations at Carrot defaults in this separate diagnostic.
+  return SELECTED[2:] if tail_only else SELECTED
+
+
+def graph_contract(graph, *, tail_only=False):
   from onnx import TensorProto as T
   info = {v.name: v.type.tensor_type.elem_type for v in [*graph.input, *graph.value_info, *graph.output]}
   info.update({v.name: v.data_type for v in graph.initializer})
   result = []
-  for name, op in SELECTED:
+  for name, op in selected_layers(tail_only):
     matches = [n for n in graph.node if n.name == name]
     if len(matches) != 1 or matches[0].op_type != op or matches[0].domain:
       raise ValueError('Pinned precision node missing: ' + name)
@@ -63,13 +73,16 @@ def elementwise_operation(layer, trt):
       raise ValueError('Cannot inspect TensorRT elementwise operation: ' + layer.name) from error
 
 
-def constrain_network(network, config, trt, contract):
+def constrain_network(network, config, trt, contract, *, tail_only=False):
   """Fail closed if parser does not expose the precise arithmetic layer.
 
   The FP32 compute request retains each original output dtype. In particular
   the native half LayerNorm handoff stays half. This does not promise that
   unselected upstream producers preserve FP32 activation values.
   """
+  expected = selected_layers(tail_only)
+  if tuple((r['name'], r['op']) for r in contract) != expected:
+    raise ValueError('Unexpected integrated precision layer subset')
   expected_types = {'Conv': trt.LayerType.CONVOLUTION, 'LayerNormalization': trt.LayerType.NORMALIZATION,
                     'Add': trt.LayerType.ELEMENTWISE, 'Mul': trt.LayerType.ELEMENTWISE,
                     'MatMul': trt.LayerType.MATRIX_MULTIPLY}
@@ -89,7 +102,7 @@ def constrain_network(network, config, trt, contract):
     if layer.get_output(port).dtype != dtype:
       raise ValueError('TensorRT parsed output dtype differs: ' + row['name'])
     chosen.append((row, layer, port, dtype))
-  if len(chosen) != len(SELECTED) or len({layer.name for _, layer, _, _ in chosen}) != len(SELECTED):
+  if len(chosen) != len(expected) or len({layer.name for _, layer, _, _ in chosen}) != len(expected):
     raise ValueError('Incomplete or ambiguous integrated precision layer set')
   config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
   if not config.get_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS):
@@ -103,15 +116,16 @@ def constrain_network(network, config, trt, contract):
       raise RuntimeError('TensorRT rejected pinned layer precision: ' + row['name'])
     result.append({**row, 'parsed_layer': layer.name, 'requested_compute': 'float32',
                    'requested_output': row['output_dtype']})
-  return {'scope': 'six_original_layers_only', 'mandatory_constraints': True,
+  return {'scope': 'four_original_tail_layers_only' if tail_only else 'six_original_layers_only',
+          'stem_constraints_requested': not tail_only, 'mandatory_constraints': True,
           'constraints': result, 'upstream_input_precision_verified': False,
           'actual_kernel_precision_measured': False, 'production_activation_allowed': False}
 
 
-def apply_constraints(path, network, config, trt):
+def apply_constraints(path, network, config, trt, *, tail_only=False):
   import onnx
   model = onnx.load(path, load_external_data=False)
-  return constrain_network(network, config, trt, graph_contract(model.graph))
+  return constrain_network(network, config, trt, graph_contract(model.graph, tail_only=tail_only), tail_only=tail_only)
 
 
 def summarize_comparison(control, candidate):
