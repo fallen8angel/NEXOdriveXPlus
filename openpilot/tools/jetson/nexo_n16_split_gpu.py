@@ -210,6 +210,10 @@ def replay_gpu(stage, spec, mark):
       engine = TrtEngine(str(plan))
       stack.callback(engine.close)
       sessions.append(GpuSession(engine, stage / ('left-trt.onnx' if side == 'left' else 'right.onnx')))
+    # Inspect actual binding ownership with the original Carrot host-feedback
+    # helper. This never configures feedback or changes the strict replay.
+    from openpilot.tools.jetson.nexo_n16_feedback_contract import binding_contract
+    feedback = binding_contract(spec, dict(zip(('left', 'right'), (s.engine for s in sessions), strict=True)))
     reference = ReferenceReplay(stage / 'reference.xz', spec)
     stack.callback(reference.close)
     boundary = load_arrays(stage / 'first-boundary.npz')
@@ -228,7 +232,8 @@ def replay_gpu(stage, spec, mark):
              'policy', 'distinct_image_frames', 'first_frame_output_max_abs_error', 'later_frames_output_max_abs_error',
              'failure_counts_by_output', 'max_abs_error_by_output', 'first_frame_boundary_max_abs_error')},
             'state': 'gpu_parity_passed' if passed else 'gpu_parity_failed', 'gpu_parity_verified': passed,
-            'gpu_inference_verified': True, 'left_ms': left, 'right_ms': right,
+            'gpu_inference_verified': True, 'state_feedback_contract': feedback,
+            'left_ms': left, 'right_ms': right,
             'timing_scope': 'host_copy_enqueue_transfers_and_stream_sync_both_engines',
             'mean_ms': float(np.mean(durations)), 'p50_ms': float(np.median(durations)),
             'p95_ms': float(np.percentile(durations, 95)), 'max_ms': float(max(durations)),
