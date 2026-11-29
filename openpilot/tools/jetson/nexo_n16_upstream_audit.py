@@ -211,7 +211,7 @@ DIRECT_FLAGS = ('partition_plan_only', 'partition_extract_only', 'partition_pari
                 'partition_boundary_diagnose_only', 'partition_stateful_cpu_only', 'partition_gpu_parity')
 
 
-def direct_path_evidence(cache):
+def direct_path_evidence(cache, *, native_probe=False):
   """Read a saved whole-model trial; distinguish build success from parity.
 
   Missing or incomplete evidence never authorizes another build. A historical
@@ -221,7 +221,8 @@ def direct_path_evidence(cache):
           'whole_engine_synthetic_verified': False, 'whole_engine_parity_verified': False,
           'production_activation_allowed': False, 'repeat_identical_build_recommended': False}
   try:
-    data = json.loads(read_bounded(cache / DIRECT_RECEIPT, limit=1024 * 1024))
+    name = 'nexo-n16-whole-carrot-probe-result.json' if native_probe else DIRECT_RECEIPT
+    data = json.loads(read_bounded(cache / name, limit=1024 * 1024))
     if not isinstance(data, dict):
       raise ValueError('Not a whole-model receipt')
     base['receipt_present'] = True
@@ -235,6 +236,18 @@ def direct_path_evidence(cache):
         or data.get('state') not in ('passed', 'failed', 'timed_out')
         or type(data.get('gpu_inference_verified')) is not bool):
       raise ValueError('Direct model, mode, guard or completion identity mismatch')
+    if native_probe and (data.get('whole_carrot_probe') is not True
+        or data.get('builder_profile') != 'whole_carrot_opt3_bounded'
+        or data.get('gpu_parity_verified') is not False
+        or data.get('production_activation_allowed') is not False
+        or data.get('workspace_mib') != 256 or data.get('optimization_level') != 3
+        or data.get('tactic_dram_mib') != 512 or data.get('split_builder') is not True
+        or (data['state'] == 'passed' and (
+            data.get('whole_builder_exited_before_load') is not True
+            or data.get('whole_plan_built') is not True
+            or data.get('whole_plan_receipt', {}).get('engine_sha256') != data.get('engine_sha256')
+            or data.get('ssh_guard', {}).get('offroad_allowed') is not True))):
+      raise ValueError('Native whole-model probe evidence incomplete')
     initial, minimum = data.get('available_memory'), data.get('minimum_memory_available_bytes')
     if (type(initial) is not int or type(minimum) is not int or not 0 < minimum <= initial):
       raise ValueError('Invalid direct-build memory evidence')
@@ -329,7 +342,9 @@ def accumulation_evidence(cache):
 
 def native_route_benchmark(cache, vendor_verified, split):
   """Route comparison from real saved evidence; never builds or changes settings."""
-  direct = direct_path_evidence(cache)
+  legacy_direct = direct_path_evidence(cache)
+  native_direct = direct_path_evidence(cache, native_probe=True)
+  direct = native_direct if native_direct['receipt_present'] else legacy_direct
   accumulation = accumulation_evidence(cache)
   # The upstream document's producer rate, direct constant-input latency and
   # split recurrent frame latency measure different things. Do not ratio them.
@@ -346,7 +361,8 @@ def native_route_benchmark(cache, vendor_verified, split):
     'upstream_direct_builder': {'network': 'weak_typed_trt10', 'fp16': True, 'optimization_level': 3,
                                 'workspace_fraction': 0.4, 'workspace_min_mib': 256,
                                 'workspace_max_mib': 4096, 'timing_cache': True},
-    'nexo_direct': direct, 'nexo_split': split, 'nexo_cpu_storage_sensitivity': accumulation,
+    'nexo_direct': direct, 'nexo_legacy_direct': legacy_direct, 'nexo_native_probe': native_direct,
+    'nexo_split': split, 'nexo_cpu_storage_sensitivity': accumulation,
     'stateful_image_patch': {'deployment_vendor_has_native_n16_patch': False,
                              'reviewed_openpilot_has_native_n16_patch': True,
                              'nexo_isolated_port_exists': True,
