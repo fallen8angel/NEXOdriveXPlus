@@ -394,8 +394,11 @@ def whole_memory_history(cache, *, native_probe=False):
           s[k] = val if s[k] is None else min(s[k], val)
     builder_count = timeline.get('whole_builder_rss_samples', 0)
     builder_peak = timeline.get('maximum_whole_builder_rss_bytes_sampled')
-    coverage = (native_probe and type(builder_count) is int and 0 < builder_count <= count
-                and type(builder_peak) is int and builder_peak > 0
+    observed = (native_probe and type(builder_count) is int and 0 < builder_count <= count
+                and type(builder_peak) is int and builder_peak > 0)
+    build_stage = timeline.get('whole_phase_memory', {}).get('tensorrt_engine_build', {})
+    coverage = (observed and type(build_stage.get('samples')) is int and build_stage['samples'] > 0
+                and build_stage.get('builder_rss_samples') == build_stage['samples']
                 and timeline.get('group_scan_incomplete_samples') == 0)
     progress = worker.get('progress')
     if not finite_nonnegative(progress) or progress > 1:
@@ -407,9 +410,9 @@ def whole_memory_history(cache, *, native_probe=False):
             'samples_taken': count, 'samples_retained': len(rows), 'history_truncated': len(rows) < count,
             'retained_phase_memory': stages,
             'all_phase_memory': timeline.get('whole_phase_memory', {}),
-            'builder_rss_coverage_verified': coverage,
+            'builder_rss_coverage_verified': coverage, 'builder_rss_observed': observed,
             'builder_rss_samples': builder_count if type(builder_count) is int else 0,
-            'maximum_builder_rss_bytes_sampled': builder_peak if coverage else None,
+            'maximum_builder_rss_bytes_sampled': builder_peak if observed else None,
             'legacy_reported_group_rss_bytes_not_verified_builder_peak': record.get('maximum_worker_rss_bytes_observed'),
             'timing_cache_reuse_verified': False,
             'repeat_identical_build_recommended': False}
