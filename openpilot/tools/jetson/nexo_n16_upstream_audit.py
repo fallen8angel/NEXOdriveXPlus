@@ -211,7 +211,7 @@ DIRECT_FLAGS = ('partition_plan_only', 'partition_extract_only', 'partition_pari
                 'partition_boundary_diagnose_only', 'partition_stateful_cpu_only', 'partition_gpu_parity')
 
 
-def direct_path_evidence(cache, *, native_probe=False):
+def direct_path_evidence(cache, *, native_probe=False, low_memory=False):
   """Read a saved whole-model trial; distinguish build success from parity.
 
   Missing or incomplete evidence never authorizes another build. A historical
@@ -221,7 +221,8 @@ def direct_path_evidence(cache, *, native_probe=False):
           'whole_engine_synthetic_verified': False, 'whole_engine_parity_verified': False,
           'production_activation_allowed': False, 'repeat_identical_build_recommended': False}
   try:
-    name = 'nexo-n16-whole-carrot-probe-result.json' if native_probe else DIRECT_RECEIPT
+    name = ('nexo-n16-whole-low-memory-probe-result.json' if low_memory else
+            'nexo-n16-whole-carrot-probe-result.json' if native_probe else DIRECT_RECEIPT)
     data = json.loads(read_bounded(cache / name, limit=1024 * 1024))
     if not isinstance(data, dict):
       raise ValueError('Not a whole-model receipt')
@@ -236,12 +237,12 @@ def direct_path_evidence(cache, *, native_probe=False):
         or data.get('state') not in ('passed', 'failed', 'timed_out')
         or type(data.get('gpu_inference_verified')) is not bool):
       raise ValueError('Direct model, mode, guard or completion identity mismatch')
-    if native_probe and (data.get('whole_carrot_probe') is not True
-        or data.get('builder_profile') != 'whole_carrot_opt3_bounded'
+    if (native_probe or low_memory) and (data.get('whole_carrot_probe') is not True
+        or data.get('builder_profile') != ('whole_carrot_opt0_tactic256' if low_memory else 'whole_carrot_opt3_bounded')
         or data.get('gpu_parity_verified') is not False
         or data.get('production_activation_allowed') is not False
-        or data.get('workspace_mib') != 256 or data.get('optimization_level') != 3
-        or data.get('tactic_dram_mib') != 512 or data.get('split_builder') is not True
+        or data.get('workspace_mib') != 256 or data.get('optimization_level') != (0 if low_memory else 3)
+        or data.get('tactic_dram_mib') != (256 if low_memory else 512) or data.get('split_builder') is not True
         or (data['state'] == 'passed' and (
             data.get('whole_builder_exited_before_load') is not True
             or data.get('whole_plan_built') is not True
@@ -340,13 +341,14 @@ def accumulation_evidence(cache):
     return {**base, 'reason': str(error)[:300]}
 
 
-def whole_memory_history(cache, *, native_probe=False):
+def whole_memory_history(cache, *, native_probe=False, low_memory=False):
   """Read retained samples from a completed failure, never rerun the builder.
 
   The old receipt omitted mode flags and top-level GPU status on failures.
   Accept it only as historical RAM evidence, not as direct-path acceptance.
   """
-  stem = 'nexo-n16-whole-carrot-probe' if native_probe else 'nexo-n16-trial'
+  stem = ('nexo-n16-whole-low-memory-probe' if low_memory else
+          'nexo-n16-whole-carrot-probe' if native_probe else 'nexo-n16-trial')
   result = {'receipt_present': False, 'memory_evidence_consistent': False,
             'builder_rss_coverage_verified': False, 'cuda_peak_measured': False,
             'required_ram_bytes_proven': False, 'production_activation_allowed': False}
@@ -362,7 +364,10 @@ def whole_memory_history(cache, *, native_probe=False):
         or record.get('production_activation_allowed', False) is not False
         or record.get('gpu_inference_verified', worker.get('gpu_inference_verified')) is not False
         or any(record.get(k, False) is not False for k in DIRECT_FLAGS)
-        or record.get('whole_carrot_probe', False) is not native_probe
+        or record.get('whole_carrot_probe', False) is not (native_probe or low_memory)
+        or (low_memory and (record.get('builder_profile') != 'whole_carrot_opt0_tactic256'
+            or record.get('optimization_level') != 0 or record.get('tactic_dram_mib') != 256
+            or record.get('workspace_mib') != 256))
         or 'memory reserve below 2 GiB' not in str(record.get('error'))):
       raise ValueError('No completed whole-build host-memory-guard record')
     timeline = json.loads(read_bounded(cache / (stem + '-memory.json'), limit=1024 * 1024))
@@ -394,7 +399,7 @@ def whole_memory_history(cache, *, native_probe=False):
           s[k] = val if s[k] is None else min(s[k], val)
     builder_count = timeline.get('whole_builder_rss_samples', 0)
     builder_peak = timeline.get('maximum_whole_builder_rss_bytes_sampled')
-    observed = (native_probe and type(builder_count) is int and 0 < builder_count <= count
+    observed = ((native_probe or low_memory) and type(builder_count) is int and 0 < builder_count <= count
                 and type(builder_peak) is int and builder_peak > 0)
     build_stage = timeline.get('whole_phase_memory', {}).get('tensorrt_engine_build', {})
     coverage = (observed and type(build_stage.get('samples')) is int and build_stage['samples'] > 0
@@ -424,16 +429,21 @@ def native_route_benchmark(cache, vendor_verified, split):
   """Route comparison from real saved evidence; never builds or changes settings."""
   legacy_direct = direct_path_evidence(cache)
   native_direct = direct_path_evidence(cache, native_probe=True)
-  direct = native_direct if native_direct['receipt_present'] else legacy_direct
+  low_direct = direct_path_evidence(cache, low_memory=True)
+  direct = (low_direct if low_direct['receipt_present'] else
+            native_direct if native_direct['receipt_present'] else legacy_direct)
   accumulation = accumulation_evidence(cache)
   legacy_memory = whole_memory_history(cache)
   native_memory = whole_memory_history(cache, native_probe=True)
+  low_memory = whole_memory_history(cache, low_memory=True)
   # The upstream document's producer rate, direct constant-input latency and
   # split recurrent frame latency measure different things. Do not ratio them.
   if not vendor_verified:
     next_step = 'verify_installed_carrot_vendor_identity'
   elif direct['whole_engine_synthetic_verified']:
     next_step = 'design_guarded_whole_model_recurrent_parity_without_activation'
+  elif low_direct['receipt_present']:
+    next_step = 'review_low_memory_probe_and_compatible_higher_memory_build_environment_no_automatic_retry'
   elif native_memory['memory_evidence_consistent']:
     next_step = 'compare_compatible_higher_memory_build_environment_or_new_bounded_strategy_no_identical_retry'
   elif direct['receipt_consistent']:
@@ -446,8 +456,12 @@ def native_route_benchmark(cache, vendor_verified, split):
                                 'workspace_fraction': 0.4, 'workspace_min_mib': 256,
                                 'workspace_max_mib': 4096, 'timing_cache': True},
     'nexo_direct': direct, 'nexo_legacy_direct': legacy_direct, 'nexo_native_probe': native_direct,
+    'nexo_low_memory_probe': low_direct,
     'nexo_split': split, 'nexo_cpu_storage_sensitivity': accumulation,
-    'whole_model_memory_history': {'legacy': legacy_memory, 'native_probe': native_memory},
+    'whole_model_memory_history': {'legacy': legacy_memory, 'native_probe': native_memory, 'low_memory_probe': low_memory},
+    'low_memory_experiment': {'profile': 'whole_carrot_opt0_tactic256', 'minimum_initial_ram_bytes': 6979321856,
+                              'guard_floor_bytes': 2147483648, 'automatic_retry': False,
+                              'timing_cache_reuse_verified': False, 'hardware_fit_proven': False},
     'stateful_image_patch': {'deployment_vendor_has_native_n16_patch': False,
                              'reviewed_openpilot_has_native_n16_patch': True,
                              'nexo_isolated_port_exists': True,
