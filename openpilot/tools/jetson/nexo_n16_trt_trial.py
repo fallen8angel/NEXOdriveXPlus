@@ -226,12 +226,109 @@ def _store(path: Path, value: dict):
   os.replace(temporary, path)
 
 
+def validate_whole_carrot_mode(enabled, *, split_builder, workspace_mib, optimization_level,
+                               tactic_dram_mib, other_mode):
+  """One explicit native whole-model profile, without raising memory limits."""
+  if type(enabled) is not bool:
+    raise ValueError('Whole Carrot probe flag must be boolean')
+  if enabled and (not split_builder or workspace_mib != 256 or optimization_level != 3
+                  or tactic_dram_mib != 512 or other_mode):
+    raise ValueError('Whole Carrot probe requires split builder, workspace 256, opt3, tactic DRAM 512, and no partition/detach mode')
+
+
+def verify_whole_vendor(release):
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import BLOBS, VENDOR, blob_id, read_bounded, PINNED_CARROT_COMMIT
+  manifest = json.loads(read_bounded(release / 'NEXO_RUNTIME.json'))
+  if not isinstance(manifest, dict) or manifest.get('carrot_commit') != PINNED_CARROT_COMMIT:
+    raise ValueError('Whole Carrot probe vendor manifest mismatch')
+  if not all(blob_id(read_bounded(release / VENDOR / name)) == expected for name, expected in BLOBS.items()):
+    raise ValueError('Whole Carrot probe vendor source mismatch')
+  return PINNED_CARROT_COMMIT
+
+
+def verify_whole_plan_receipt(plan, receipt):
+  if (not isinstance(receipt, dict) or receipt.get('state') != 'whole_plan_built'
+      or receipt.get('model_sha256') != MODEL_SHA
+      or receipt.get('production_engine_published') is not False
+      or plan.is_symlink() or not plan.is_file() or not 0 < plan.stat().st_size <= 2 * 1024**3
+      or receipt.get('engine_bytes') != plan.stat().st_size
+      or receipt.get('engine_sha256') != digest(plan)):
+    raise ValueError('Whole Carrot plan identity or build completion mismatch')
+
+
+def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_level,
+                      split_builder, tactic_dram_mib, status, *, isolated=False):
+  # Import GPU/TensorRT only after the large ONNX model object is released.
+  import tensorrt as trt
+  if trt.__version__ != '10.3.0':
+    raise ValueError('Unverified TensorRT version')
+  build = _vendor(release, prepatched=prepatched)
+  status.update(phase='tensorrt_build', optimization_level=optimization_level,
+                split_builder=split_builder,
+                tactic_dram_mib=tactic_dram_mib,
+                cuda_module_loading=os.environ.get('CUDA_MODULE_LOADING', 'unset'),
+                workspace_mib=(workspace // (1024 ** 2) if workspace is not None else 'vendor_default'))
+  _store(stage / 'result.json', status)
+  previous_progress = {'phase': None, 'fraction': -1.0}
+
+  def build_progress(phase, fraction, detail):
+    if phase not in ('patch', 'parse', 'build'):
+      return
+    mapped = {'patch': 'tensorrt_patch', 'parse': 'tensorrt_parse',
+              'build': 'tensorrt_engine_build'}[phase]
+    # Avoid frequent disk writes from the TensorRT progress callback.
+    fraction = max(0.0, min(float(fraction), 1.0))
+    if mapped != previous_progress['phase'] or fraction - previous_progress['fraction'] >= 0.1:
+      previous_progress.update(phase=mapped, fraction=fraction)
+      status.update(phase=mapped, progress=round(fraction, 3))
+      _store(stage / 'result.json', status)
+
+  # Preserve pinned Carrot builder and only constrain this isolated trial.
+  from openpilot.tools.jetson.nexo_n16_trt_memory import bounded_vendor_builder
+  bounds = (bounded_vendor_builder(build, tactic_dram_mib)
+            if tactic_dram_mib is not None else nullcontext())
+  options = {'timing_cache': str(stage / 'whole-carrot-timing.cache')} if isolated else {}
+  if isolated:
+    status.update(engine_build_attempted=True, whole_carrot_builder_process_isolated=True)
+    _store(stage / 'result.json', status)
+  with bounds:
+    build.build_engine(N16_SOURCE, plan, report=build_progress,
+                       fp16=True, optimization_level=optimization_level,
+                       workspace=workspace,
+                       meta_extra={'experimental': True, 'vehicle_control_enabled': False,
+                                   'bounded_memory_trial': workspace is not None,
+                                   'tactic_dram_mib': tactic_dram_mib,
+                                   'single_builder_thread': tactic_dram_mib is not None,
+                                   'single_aux_stream': tactic_dram_mib is not None}, **options)
+  if isolated:
+    receipt = {'state': 'whole_plan_built', 'model_sha256': MODEL_SHA,
+               'engine_bytes': plan.stat().st_size, 'engine_sha256': digest(plan),
+               'production_engine_published': False,
+               'timing_cache_written': (stage / 'whole-carrot-timing.cache').is_file()}
+    save_json(stage / 'whole-plan-result.json', receipt)
+    status.update(phase='whole_carrot_builder_exit', whole_plan_built=True)
+    _store(stage / 'result.json', status)
+
+
+def _whole_builder_child(release, stage, plan, prepatched, status):
+  # Inherit the enclosing trial's process group and watchdog; never create a
+  # separate session. Exit before the engine loader imports TensorRT.
+  try:
+    verify_whole_vendor(release)
+    _build_whole_plan(release, stage, plan, prepatched, 256 * 1024**2, 3, True, 512,
+                      status, isolated=True)
+  except BaseException as error:
+    status.update(state='failed', error=f'{type(error).__name__}: {error}'[:1000])
+    _store(stage / 'result.json', status)
+    raise
+
+
 def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
             optimization_level: int, split_builder: bool, tactic_dram_mib: int | None,
             partition_plan_only: bool = False, partition_extract_only: bool = False,
             partition_parity_only: bool = False, partition_boundary_diagnose_only: bool = False,
             partition_cut: int = 364, partition_stateful_cpu_only: bool = False, partition_gpu_parity: bool = False, trace_targets=(),
-             carrot_builder_profile: bool = False):
+             carrot_builder_profile: bool = False, whole_carrot_probe: bool = False):
   os.setsid()
   if tactic_dram_mib is not None:
     os.environ.setdefault('CUDA_MODULE_LOADING', 'LAZY')
@@ -346,46 +443,32 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
       prepatched = stage / 'n16-prepatched.onnx'
       if not read_report(stage / 'prepatch-status.json').get('ok'):
         raise RuntimeError('N16 isolated ONNX patch did not confirm completion')
-    # Import GPU/TensorRT only after the large ONNX model object is released.
-    import numpy as np
-    import tensorrt as trt
-    if trt.__version__ != '10.3.0':
-      raise ValueError('Unverified TensorRT version')
-    build = _vendor(release, prepatched=prepatched)
     plan = stage / 'n16-trial.plan'
-    status.update(phase='tensorrt_build', optimization_level=optimization_level,
-                  split_builder=split_builder,
-                  tactic_dram_mib=tactic_dram_mib,
-                  cuda_module_loading=os.environ.get('CUDA_MODULE_LOADING', 'unset'),
-                  workspace_mib=(workspace // (1024 ** 2) if workspace is not None else 'vendor_default'))
-    _store(stage / 'result.json', status)
-    previous_progress = {'phase': None, 'fraction': -1.0}
-
-    def build_progress(phase, fraction, detail):
-      if phase not in ('patch', 'parse', 'build'):
-        return
-      mapped = {'patch': 'tensorrt_patch', 'parse': 'tensorrt_parse',
-                'build': 'tensorrt_engine_build'}[phase]
-      # Avoid frequent disk writes from the TensorRT progress callback.
-      fraction = max(0.0, min(float(fraction), 1.0))
-      if mapped != previous_progress['phase'] or fraction - previous_progress['fraction'] >= 0.1:
-        previous_progress.update(phase=mapped, fraction=fraction)
-        status.update(phase=mapped, progress=round(fraction, 3))
-        _store(stage / 'result.json', status)
-
-    # Preserve pinned Carrot builder and only constrain this isolated trial.
-    from openpilot.tools.jetson.nexo_n16_trt_memory import bounded_vendor_builder
-    bounds = (bounded_vendor_builder(build, tactic_dram_mib)
-              if tactic_dram_mib is not None else nullcontext())
-    with bounds:
-      build.build_engine(N16_SOURCE, plan, report=build_progress,
-                         fp16=True, optimization_level=optimization_level,
-                         workspace=workspace,
-                         meta_extra={'experimental': True, 'vehicle_control_enabled': False,
-                                     'bounded_memory_trial': workspace is not None,
-                                     'tactic_dram_mib': tactic_dram_mib,
-                                     'single_builder_thread': tactic_dram_mib is not None,
-                                     'single_aux_stream': tactic_dram_mib is not None})
+    if whole_carrot_probe:
+      status.update(phase='whole_carrot_builder_start', engine_build_attempted=False,
+                    whole_carrot_builder_process_isolated=True,
+                    production_activation_allowed=False, gpu_parity_verified=False)
+      _store(stage / 'result.json', status)
+      build_child = multiprocessing.get_context('spawn').Process(
+        target=_whole_builder_child, args=(release, stage, plan, prepatched, status))
+      build_child.start()
+      build_child.join()
+      status.update(read_report(stage / 'result.json'))
+      exitcode = build_child.exitcode
+      build_child.close()
+      if exitcode != 0:
+        raise RuntimeError('Isolated whole Carrot builder failed: ' + str(status.get('error', exitcode))[:500])
+      receipt = read_report(stage / 'whole-plan-result.json')
+      verify_whole_plan_receipt(plan, receipt)
+      status.update(phase='whole_carrot_engine_load', whole_plan_built=True,
+                    whole_builder_exited_before_load=True, whole_plan_receipt=receipt)
+      _store(stage / 'result.json', status)
+      # The build process has exited: its parser/network/tactic memory is gone.
+      sys.path[:0] = [str(release), str(release / 'carrot-server/third_party/jetlink')]
+    else:
+      _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_level,
+                        split_builder, tactic_dram_mib, status)
+    import numpy as np
     from jetlink.server.backends.trt.engine import TrtEngine
     engine = TrtEngine(str(plan))
     input_shapes = engine.input_shapes
@@ -410,6 +493,9 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
       started = time.perf_counter()
       output = engine.run()
       durations.append(round((time.perf_counter() - started) * 1000, 2))
+      if whole_carrot_probe and (set(output) != set(spec['output_shapes']) or any(
+          list(output[name].shape) != shape for name, shape in spec['output_shapes'].items())):
+        raise ValueError('Whole Carrot actual output contract mismatch')
       if any(not np.isfinite(item).all() for item in output.values()):
         raise ValueError('N16 synthetic inference produced nonfinite outputs')
     from openpilot.tools.jetson.nexo_n16_hud_observer import summarize_raw_model_output
@@ -483,7 +569,13 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           partition_plan_only: bool = False, partition_extract_only: bool = False,
           partition_parity_only: bool = False, partition_boundary_diagnose_only: bool = False,
           partition_cut: int = 364, partition_stateful_cpu_only: bool = False, partition_gpu_parity: bool = False,
-          on_progress=None, trace_targets=None, carrot_builder_profile: bool = False, detach_short=False):
+          on_progress=None, trace_targets=None, carrot_builder_profile: bool = False, detach_short=False,
+          whole_carrot_probe: bool = False):
+  validate_whole_carrot_mode(whole_carrot_probe, split_builder=split_builder, workspace_mib=workspace_mib,
+                            optimization_level=optimization_level, tactic_dram_mib=tactic_dram_mib,
+                            other_mode=any((partition_plan_only, partition_extract_only, partition_parity_only,
+                              partition_boundary_diagnose_only, partition_stateful_cpu_only, partition_gpu_parity,
+                              carrot_builder_profile, detach_short, trace_targets is not None)))
   if type(carrot_builder_profile) is not bool or (carrot_builder_profile and not partition_gpu_parity):
     raise ValueError('Carrot builder profile requires split GPU parity')
   if trace_targets is not None:
@@ -609,9 +701,15 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                        cache / 'nexo-n16-partition-extract-memory.json' if partition_extract_only else
                        cache / 'nexo-n16-partition-cpu-parity-memory.json' if partition_parity_only else
                        cache / 'nexo-n16-partition-boundary-diagnosis-memory.json' if partition_boundary_diagnose_only else TIMELINE)
+    if whole_carrot_probe:
+      target = cache / 'nexo-n16-whole-carrot-probe-result.json'
+      timeline_target = cache / 'nexo-n16-whole-carrot-probe-memory.json'
+      report.update(builder_profile='whole_carrot_opt3_bounded', whole_carrot_probe=True,
+                    engine_build_attempted=False, gpu_inference_verified=False, gpu_parity_verified=False,
+                    production_activation_allowed=False, timing_cache_scope='private_scratch_no_reuse')
     # Preflight inventories existing credentials. Periodic and final GPU checks
     # still require a fresh authenticated response over the verified NCM route.
-    state_check = getattr(guard, 'live_state', guard) if partition_gpu_parity else guard
+    state_check = getattr(guard, 'live_state', guard) if (partition_gpu_parity or whole_carrot_probe) else guard
     def guard_evidence():
       fields = ('check_kind', 'stage', 'remote_step', 'elapsed_ms', 'stage_started_ms', 'ssh_command_ms',
                 'last_ssh_milestone', 'code', 'offroad_allowed', 'ncm_reason', 'timeout_s')
@@ -619,7 +717,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       return {key: last[key] for key in fields if key in last}
 
     def checked_state():
-      if not partition_gpu_parity:
+      if not (partition_gpu_parity or whole_carrot_probe):
         return state_check()
       phase = read_report(stage / 'result.json').get('phase', report['phase'])
       before = guard_load_sample(cache)
@@ -648,7 +746,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                             tactic_dram_mib, partition_plan_only, partition_extract_only,
                             partition_parity_only, partition_boundary_diagnose_only,
                             partition_cut, partition_stateful_cpu_only, partition_gpu_parity, trace_targets)
-                            + ((True,) if carrot_builder_profile else ()))
+                            + ((carrot_builder_profile, whole_carrot_probe) if whole_carrot_probe else (True,) if carrot_builder_profile else ()))
     try:
       if detach_short:
         os.setsid()
@@ -659,7 +757,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           raise RuntimeError('Offroad state lost before first-frame trial')
         if (ROOT / 'current').resolve() != release or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config:
           raise RuntimeError('Selected Jetson installation changed before first-frame trial')
-      elif sequence_trial:
+      elif sequence_trial or whole_carrot_probe:
         save_json(target, {**report, 'elapsed_s': 0, 'frame_progress': cpu_frame_progress('preflight', first_frame_only=bool(trace_targets))})
       child.start()
       until = started + timeout_s
@@ -689,6 +787,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           except OSError:
             pass
         timeline.record(sample, phase)
+        if whole_carrot_probe and type(sample.get('MemAvailable_bytes')) is not int:
+          raise RuntimeError('Whole Carrot memory sample unavailable; stopping')
         available_now = timeline.minimum_available_bytes
         if available_now is not None:
           report['minimum_memory_available_bytes'] = min(
@@ -715,7 +815,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if available_now is not None and available_now < MEMORY_FLOOR:
           raise RuntimeError('N16 trial memory reserve below 2 GiB; stopping')
         if refresh_progress:
-          if sequence_trial:
+          if sequence_trial or whole_carrot_probe:
             if precision_pair or precision_off:
               report.update(precision_receipts(stage))
             save_json(target, report)
@@ -728,6 +828,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         raise RuntimeError('N16 worker terminated; see transient logs and kernel journal')
       if checked_state() is not True:
         raise RuntimeError('Offroad state lost at completion')
+      if whole_carrot_probe and ((ROOT / 'current').resolve() != release
+          or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config):
+        raise RuntimeError('Selected Jetson installation changed at completion')
       report.update(json.loads((stage / 'result.json').read_text()))
       if sequence_trial:
         report['frame_progress'] = cpu_frame_progress(report['phase'], first_frame_only=bool(trace_targets))
@@ -758,14 +861,23 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report['worker_result'] = json.loads((stage / 'result.json').read_text())
     finally:
       if child.is_alive():
+        group = None
         try:
           if os.getpgid(child.pid) == child.pid:
-            os.killpg(child.pid, signal.SIGTERM)
+            group = child.pid
+            os.killpg(group, signal.SIGTERM)
           else:
             child.terminate()
         except ProcessLookupError:
           pass
         child.join(timeout=8)
+        if whole_carrot_probe and group is not None:
+          # The session leader can exit before its builder child. Kill the
+          # remaining isolated group before deleting the scratch directory.
+          try:
+            os.killpg(group, signal.SIGKILL)
+          except ProcessLookupError:
+            pass
         if child.is_alive():
           child.kill()
           child.join()
@@ -821,6 +933,13 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                                                 if role.startswith('build_'))
         if report['state'] not in ('gpu_parity_passed', 'gpu_parity_failed'):
           report.update(gpu_inference_verified=False, gpu_parity_verified=False)
+      if whole_carrot_probe:
+        report['ssh_guard'] = guard_evidence()
+        worker_result = report.get('worker_result', {})
+        report['engine_build_attempted'] = bool(report.get('engine_build_attempted') or worker_result.get('engine_build_attempted'))
+        if report['state'] != 'passed':
+          report['gpu_inference_verified'] = False
+        report.update(gpu_parity_verified=False, production_activation_allowed=False)
       shutil.rmtree(stage)
       report.update(artifacts_deleted=True, production_engine_published=False)
       report['diagnosis'] = classify_trial(report)
@@ -857,6 +976,8 @@ def main():
                       help='Trace frame zero: up to two producer outputs, precision-pair for the Carrot FP16 flag A/B, precision-off for the disabled flag alone, encoder-upstream for image features before Add_26, encoder-stages for four upstream checkpoints, conv-isolated for FP16/FP32 stem engines, conv-mixed for paired FP32 and FP32-to-FP16 engines, layernorm-isolated for the first stem LayerNorm, matmul-isolated for the pinned MatMul_407, residual-isolated for the original Add_26/Mul_27/Add_27 block, precision-integrated for the previous six-layer Carrot A/B, or precision-tail for the guarded four-layer A/B without stem constraints or precision-inspect for the four-layer A/B with detailed engine metadata, precision-origin for native vs resolved ONNX metadata and final FP16 rounding without a GPU build, precision-rounding for CPU-only local operand and output rounding attribution, precision-accumulation for CPU-only three-node residual storage sensitivity (precision modes require --carrot-builder-profile).')
   parser.add_argument('--carrot-builder-profile', action='store_true',
                       help='Use upstream TRT10 weak FP16/opt3 with NEXO memory guards; existing N16 only, no publication')
+  parser.add_argument('--whole-carrot-probe', action='store_true',
+                      help='Explicit whole-model opt3 build and separate loader, scratch only; requires --split-builder --workspace-mib 256 --tactic-dram-mib 512')
   parser.add_argument('--partition-gpu-parity', action='store_true',
                       help='Offroad synthetic GPU trial using the accepted CPU cut 360; scratch engines only')
   parser.add_argument('--partition-stateful-cpu-only', action='store_true',
@@ -869,7 +990,7 @@ def main():
   from openpilot.tools.jetson.ssh_preflight import CommaGuard
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   from openpilot.tools.jetson.terminal_progress import terminal_progress
-  with terminal_progress() if args.partition_gpu_parity and not args.detach_short else nullcontext() as progress:
+  with terminal_progress() if (args.partition_gpu_parity or args.whole_carrot_probe) and not args.detach_short else nullcontext() as progress:
     result = trial(guard, samples=args.samples, timeout_s=args.timeout_s, workspace_mib=args.workspace_mib,
                    optimization_level=args.optimization_level, split_builder=args.split_builder,
                    tactic_dram_mib=args.tactic_dram_mib, partition_plan_only=args.partition_plan_only,
@@ -877,7 +998,8 @@ def main():
                    partition_boundary_diagnose_only=args.partition_boundary_diagnose_only, partition_cut=args.partition_cut,
                    partition_stateful_cpu_only=args.partition_stateful_cpu_only,
                    partition_gpu_parity=args.partition_gpu_parity, on_progress=progress, trace_targets=args.gpu_trace_left,
-                   carrot_builder_profile=args.carrot_builder_profile, detach_short=args.detach_short)
+                   carrot_builder_profile=args.carrot_builder_profile, detach_short=args.detach_short,
+                   whole_carrot_probe=args.whole_carrot_probe)
   print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

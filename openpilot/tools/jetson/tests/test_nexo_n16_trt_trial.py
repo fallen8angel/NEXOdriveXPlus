@@ -105,3 +105,66 @@ def test_separate_onnx_preprocessor_rejects_symlink(tmp_path):
   with pytest.raises(ValueError, match='symlink'):
     prepare_onnx_separately(source, target, lambda model: None)
   assert not target.exists()
+
+
+def test_whole_carrot_probe_requires_bounded_native_profile():
+  from openpilot.tools.jetson.nexo_n16_trt_trial import validate_whole_carrot_mode
+  profile = dict(split_builder=True, workspace_mib=256, optimization_level=3,
+                 tactic_dram_mib=512, other_mode=False)
+  validate_whole_carrot_mode(True, **profile)
+  for invalid in (dict(split_builder=False), dict(workspace_mib=None), dict(workspace_mib=1024),
+                  dict(optimization_level=0), dict(tactic_dram_mib=1024), dict(other_mode=True)):
+    with pytest.raises(ValueError, match='Whole Carrot probe requires'):
+      validate_whole_carrot_mode(True, **{**profile, **invalid})
+  with pytest.raises(ValueError, match='boolean'):
+    validate_whole_carrot_mode(1, **profile)
+
+
+def test_whole_carrot_probe_invalid_profile_fails_before_device_access():
+  from openpilot.tools.jetson.nexo_n16_trt_trial import trial
+  def guard():
+    pytest.fail('invalid profile must not touch the device')
+  with pytest.raises(ValueError, match='Whole Carrot probe requires'):
+    trial(guard, whole_carrot_probe=True, split_builder=True, workspace_mib=256,
+          tactic_dram_mib=512, partition_gpu_parity=True)
+
+
+def test_whole_carrot_plan_handoff_rejects_partial_or_replaced_plan(tmp_path):
+  from openpilot.tools.jetson.nexo_n16_trt_trial import MODEL_SHA, digest, verify_whole_plan_receipt
+  plan = tmp_path / 'trial.plan'
+  plan.write_bytes(b'synthetic plan fixture')
+  receipt = {'state': 'whole_plan_built', 'model_sha256': MODEL_SHA,
+             'production_engine_published': False, 'engine_bytes': plan.stat().st_size,
+             'engine_sha256': digest(plan)}
+  verify_whole_plan_receipt(plan, receipt)
+  for change in ({'state': 'running'}, {'model_sha256': 'unknown'},
+                 {'engine_bytes': 0}, {'production_engine_published': True}):
+    with pytest.raises(ValueError, match='plan identity'):
+      verify_whole_plan_receipt(plan, {**receipt, **change})
+  plan.write_bytes(b'changed engine content')
+  with pytest.raises(ValueError, match='plan identity'):
+    verify_whole_plan_receipt(plan, receipt)
+  plan.unlink()
+  plan.symlink_to(tmp_path / 'missing')
+  with pytest.raises(ValueError, match='plan identity'):
+    verify_whole_plan_receipt(plan, receipt)
+
+
+def test_whole_carrot_probe_requires_exact_vendor_sources(tmp_path, monkeypatch):
+  import json
+  from openpilot.tools.jetson import nexo_n16_upstream_audit as audit
+  from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
+  vendor = tmp_path / audit.VENDOR
+  vendor.mkdir(parents=True)
+  source = vendor / 'onnx_patch.py'
+  source.write_bytes(b'pinned code')
+  monkeypatch.setattr(audit, 'BLOBS', {'onnx_patch.py': audit.blob_id(b'pinned code')})
+  manifest = tmp_path / 'NEXO_RUNTIME.json'
+  manifest.write_text(json.dumps({'carrot_commit': audit.PINNED_CARROT_COMMIT}))
+  assert verify_whole_vendor(tmp_path) == audit.PINNED_CARROT_COMMIT
+  source.write_bytes(b'changed code')
+  with pytest.raises(ValueError, match='vendor source mismatch'):
+    verify_whole_vendor(tmp_path)
+  manifest.write_text(json.dumps({'carrot_commit': 'other'}))
+  with pytest.raises(ValueError, match='vendor manifest mismatch'):
+    verify_whole_vendor(tmp_path)
