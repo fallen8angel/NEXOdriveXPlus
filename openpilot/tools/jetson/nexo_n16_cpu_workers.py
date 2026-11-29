@@ -177,8 +177,12 @@ def _cpu_child(role, source, release, cut, stage, gpu_trial=False, trace_targets
     if role in ('trace_original', 'trace_patched'):
       from openpilot.tools.jetson.nexo_n16_gpu_trace import trace_cpu
       result = trace_cpu(stage, trace_targets, patched=role == 'trace_patched', original_ops_only=original_ops_only)
-      from openpilot.tools.jetson.nexo_n16_conv_isolated import MIXED_PRESET, REPLAYS, prepare_isolated_conv
-      if role == 'trace_original' and tuple(trace_targets) in REPLAYS:
+      from openpilot.tools.jetson.nexo_n16_conv_isolated import MIXED_PRESET, NORM_PRESET, REPLAYS, prepare_isolated_conv
+      if role == 'trace_original' and tuple(trace_targets) == NORM_PRESET:
+        from openpilot.tools.jetson.nexo_n16_layernorm import prepare_layernorm
+        phase('isolated_norm_cpu_oracle')
+        result['isolated_norm_cpu'] = prepare_layernorm(stage)
+      elif role == 'trace_original' and tuple(trace_targets) in REPLAYS:
         phase('isolated_conv_cpu_oracle')
         result['isolated_conv_cpu'] = prepare_isolated_conv(stage, mixed=tuple(trace_targets) == MIXED_PRESET)
     elif role == 'probe':

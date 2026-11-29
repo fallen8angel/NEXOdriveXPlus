@@ -114,7 +114,7 @@ async def test_csrf_token_required(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('selected', ['n16_precision_pair', 'n16_precision_off', 'n16_boundary_trace', 'n16_encoder_trace', 'n16_conv_isolated', 'n16_conv_mixed'])
+@pytest.mark.parametrize('selected', ['n16_precision_pair', 'n16_precision_off', 'n16_boundary_trace', 'n16_encoder_trace', 'n16_conv_isolated', 'n16_conv_mixed', 'n16_layernorm'])
 async def test_n16_short_trial_start_needs_live_offroad_and_inactive_ai(monkeypatch, tmp_path, selected):
   req = request()
   async def read(_):
@@ -215,3 +215,23 @@ async def test_mixed_status_reports_only_measured_control_and_original_reference
   assert result['state'] == 'partial'
   assert '원본 그래프 CPU' in result['comparison'][0] and '3/10' in result['comparison'][0]
   assert 'FP32 GPU를 FP16' in result['comparison'][1] and '1/10' in result['comparison'][1]
+
+
+@pytest.mark.asyncio
+async def test_layernorm_status_separates_partial_receipt_from_old_conv(monkeypatch):
+  req = request()
+  async def read(_):
+    return b'{"action":"status","trial":"n16_layernorm"}'
+  req.content.read = read
+  monkeypatch.setattr(api, 'target', lambda: 'jetlink@jetson')
+  async def ssh(_, action):
+    assert action == 'n16_partition_parity_status'
+    metric = {'max_abs_error': .1, 'outside_tolerance': 2, 'elements': 256}
+    return {'ok': True, 'offline_mixed_conv': {'state': 'complete'},
+            'offline_layernorm': {'state': 'failed', 'isolated_norm_gpu': {'convmixed': {'propagated_delta_fp64': metric},
+                                  'norm16': {'cases': {'gpu_conv': {'gpu_vs_cpu': metric}}}}}}
+  monkeypatch.setattr(api, 'ssh_action', ssh)
+  result = json.loads((await api.api_engine_experiment(req)).body)['experiment']
+  assert result['state'] == 'failed'
+  assert len(result['comparison']) == 2 and all('2/256' in line for line in result['comparison'])
+  assert '전파' in result['comparison'][0] and 'GPU/CPU' in result['comparison'][1]
