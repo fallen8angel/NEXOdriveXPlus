@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from openpilot.tools.jetson.engine_experiments import memory_snapshot
 from openpilot.tools.jetson.nexo_n16_conv_isolated import NORM_PRESET, NORM_SIDES, REPLAYS
+from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET, SIDES as MATMUL_SIDES
 from openpilot.tools.jetson.nexo_n16_cpu_precision import FRAMES, compare_sequence
 from openpilot.tools.jetson.nexo_n16_cpu_workers import ReferenceReplay, _cpu_child, isolated_phase
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
@@ -271,7 +272,7 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_p
     if role.startswith('build_'):
       side = 'left' if role in ('build_left_trace', 'build_left_no_fp16') else role.removeprefix('build_')
       options = {'carrot_profile': True} if carrot_profile else {}
-      if pace_plan_write or side in ('conv16', 'conv32', 'convmixed', *NORM_SIDES):
+      if pace_plan_write or side in ('conv16', 'conv32', 'convmixed', *NORM_SIDES, *MATMUL_SIDES):
         options['pace_plan_write'] = True
       if role == 'build_left_no_fp16':
         if off_only:
@@ -281,6 +282,9 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_p
         options['disable_fp16'] = True
       result = build_half(stage, side, trt, mark, warnings, trace=role == 'build_left_trace', **options)
       result['worker_nice'] = worker_nice
+    elif role.startswith('gpu_') and role.removeprefix('gpu_') in MATMUL_SIDES:
+      from openpilot.tools.jetson.nexo_n16_matmul import replay_matmul
+      result = replay_matmul(stage, role.removeprefix('gpu_'))
     elif role == 'gpu_norm_handoff':
       from openpilot.tools.jetson.nexo_n16_layernorm import measure_gpu_handoff
       result = measure_gpu_handoff(stage)
@@ -336,7 +340,7 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
   conv_replays = REPLAYS.get(tuple(trace_targets or ()))
   if conv_replays:
     prepared = run(_cpu_child, ('trace_original', source, release, 360, stage, True, trace_targets), 'trace_original')
-    kind = 'norm' if tuple(trace_targets) == NORM_PRESET else 'conv'
+    kind = 'matmul' if tuple(trace_targets) == MATMUL_PRESET else 'norm' if tuple(trace_targets) == NORM_PRESET else 'conv'
     comparisons, builds = {}, {}
     for side, role in conv_replays:
       build = 'build_' + side
