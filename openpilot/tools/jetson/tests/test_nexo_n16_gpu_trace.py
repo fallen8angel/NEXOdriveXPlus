@@ -491,13 +491,14 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
 
 @pytest.mark.parametrize('preset,phases', [('conv-isolated', ['build_conv16', 'gpu_conv16', 'build_conv32', 'gpu_conv32']),
                                           ('conv-mixed', ['build_conv32', 'gpu_control32', 'build_convmixed', 'gpu_convmixed']),
+                                          ('matmul-isolated', ['build_matmul32', 'gpu_matmul32', 'build_matmul16', 'gpu_matmul16']),
                                           ('layernorm-isolated', ['build_convmixed', 'gpu_norm_handoff', 'build_norm16', 'gpu_norm16',
                                                                   'build_norm32', 'gpu_norm32', 'build_normmixed', 'gpu_normmixed'])])
 def test_isolated_conv_serial_work_does_not_build_whole_gpu_graph(tmp_path, monkeypatch, preset, phases):
   from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
   receipt = accepted()
   monkeypatch.setattr(split, 'load_registry', lambda: (SPEC, None))
-  kind = 'norm' if preset == 'layernorm-isolated' else 'conv'
+  kind = 'matmul' if preset == 'matmul-isolated' else 'norm' if preset == 'layernorm-isolated' else 'conv'
   calls = []
   def fake(target, args, role, *a, **kw):
     calls.append(role)
@@ -648,3 +649,54 @@ def test_paired_boundary_reference_rejects_invalid_observations(damage):
   with pytest.raises(ValueError):
     trace.paired_boundary_reference(nodes, cpu, gpu, boundary_anchor_exact=True,
                                     cpu_patch_within_tolerance=True)
+
+
+def test_isolated_matmul_precision_and_independent_reference(tmp_path):
+  from openpilot.tools.jetson import nexo_n16_matmul as mm
+  x = np.array([[1.0002, -2.0003], [3.0, 4.0]], dtype=np.float32)
+  w = np.array([[2.0002, 1.0], [1.0, -2.0]], dtype=np.float32)
+  indices, ref = mm.sample_reference(x, w)
+  np.testing.assert_array_equal(indices, np.arange(4))
+  np.testing.assert_allclose(ref, (x.astype(np.float64) @ w.astype(np.float64)).ravel(), rtol=0, atol=1e-12)
+  _, narrow = mm.sample_reference(x.astype(np.float16).astype(np.float32),
+                                   w.astype(np.float16).astype(np.float32))
+  assert np.max(np.abs(narrow - ref)) > 0
+  for side in mm.SIDES:
+    path = mm.write_graph(tmp_path, side, x, w)
+    graph = onnx.load(path).graph
+    np.testing.assert_array_equal(onnx.numpy_helper.to_array(graph.initializer[0]), w)
+    assert [node.op_type for node in graph.node] == (['MatMul'] if side == 'matmul32' else ['Cast', 'Cast', 'MatMul', 'Cast'])
+    session = cpu_session(path)
+    out = session.run(['y'], {'x': x})[0]
+    local_ref = ref if side == 'matmul32' else narrow
+    assert mm.sample_metrics(ref, local_ref, out, indices)['vs_execution_operand_fp64']['passed']
+    assert out.dtype == np.float32
+    with pytest.raises(FileExistsError):
+      mm.write_graph(tmp_path, side, x, w)
+
+
+@pytest.mark.parametrize('damage', ['shape', 'dtype', 'nonfinite', 'oversize'])
+def test_isolated_matmul_reference_rejects_invalid_operands(damage):
+  from openpilot.tools.jetson import nexo_n16_matmul as mm
+  x = np.ones((1, 2), np.float32)
+  w = np.ones((2, 2), np.float32)
+  if damage == 'shape':
+    w = np.ones((3, 2), np.float32)
+  elif damage == 'dtype':
+    x = x.astype(np.float16)
+  elif damage == 'nonfinite':
+    x[0, 0] = np.nan
+  else:
+    x = np.ones((1, 4097), np.float32)
+    w = np.ones((4097, 1), np.float32)
+  with pytest.raises(ValueError, match='contract'):
+    mm.sample_reference(x, w)
+
+
+def test_matmul_preset_rejects_mixed_targets_and_carrot_profile():
+  with pytest.raises(ValueError, match='trace requires'):
+    trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
+          trace_targets=['matmul-isolated', 'other'])
+  with pytest.raises(ValueError, match='original graph'):
+    trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
+          trace_targets=['matmul-isolated'], carrot_builder_profile=True)

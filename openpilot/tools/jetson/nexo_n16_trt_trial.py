@@ -25,6 +25,7 @@ import tempfile
 import time
 
 from openpilot.tools.jetson.nexo_n16_conv_isolated import MIXED_PRESET, NORM_PRESET, REPLAYS
+from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET
 from openpilot.tools.jetson.nexo_n16_diagnostics import (
   TIMELINE, Timeline, assess_feasibility, classify_trial, hud_observer_contract, read_report,
   guard_load_sample, guard_load_window, save_json, system_sample,
@@ -484,7 +485,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     from openpilot.tools.jetson.nexo_n16_gpu_trace import DEFAULT_TARGETS
     if (not partition_gpu_parity or not isinstance(trace_targets, (list, tuple)) or len(trace_targets) > 2
         or any(not isinstance(t, str) or not 0 < len(t) <= 256 for t in trace_targets)
-        or len(set(trace_targets)) != len(trace_targets) or (any(t in ('encoder-stages', 'encoder-upstream', 'conv-isolated', 'conv-mixed', 'layernorm-isolated', 'precision-pair', 'precision-off') for t in trace_targets) and len(trace_targets) != 1)):
+        or len(set(trace_targets)) != len(trace_targets) or (any(t in ('encoder-stages', 'encoder-upstream', 'conv-isolated', 'conv-mixed', 'layernorm-isolated', 'matmul-isolated', 'precision-pair', 'precision-off') for t in trace_targets) and len(trace_targets) != 1)):
       raise ValueError('Left GPU trace requires split GPU mode and at most two distinct tensor names')
     trace_targets = tuple(trace_targets or DEFAULT_TARGETS)
     if trace_targets in (('precision-pair',), ('precision-off',), ('encoder-upstream',)) and not carrot_builder_profile:
@@ -563,6 +564,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       conv_stem = 'nexo-n16-mixed-conv'
     if trace_targets == NORM_PRESET:
       conv_stem = 'nexo-n16-isolated-layernorm'
+    if trace_targets == MATMUL_PRESET:
+      conv_stem = 'nexo-n16-isolated-matmul'
     precision_pair = trace_targets == ('precision-pair',)
     precision_off = trace_targets == ('precision-off',)
     carrot_stem = ('nexo-n16-carrot-precision-off' if precision_off else 'nexo-n16-carrot-precision-pair' if precision_pair else
@@ -772,7 +775,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           report.update(precision_receipts(stage))
         if isolated_conv:
           # The other precision may have timed out. Only keep completed worker measurements.
-          kind = 'norm' if trace_targets == NORM_PRESET else 'conv'
+          kind = 'matmul' if trace_targets == MATMUL_PRESET else 'norm' if trace_targets == NORM_PRESET else 'conv'
           cpu = read_report(stage / 'trace_original-result.json').get(f'isolated_{kind}_cpu')
           if cpu:
             report[f'isolated_{kind}_cpu'] = cpu
@@ -819,7 +822,7 @@ def main():
                       help='Guarded CPU-only N16 numerical comparison; requires existing verified halves')
   parser.add_argument('--detach-short', action='store_true', help='Acknowledge a guarded first-frame management request under the shared lock')
   parser.add_argument('--gpu-trace-left', metavar='TENSOR', nargs='*', default=None,
-                      help='Trace frame zero: up to two producer outputs, precision-pair for the Carrot FP16 flag A/B, precision-off for the disabled flag alone, encoder-upstream for image features before Add_26, encoder-stages for four upstream checkpoints, conv-isolated for FP16/FP32 stem engines, conv-mixed for paired FP32 and FP32-to-FP16 engines, or layernorm-isolated for the first stem LayerNorm.')
+                      help='Trace frame zero: up to two producer outputs, precision-pair for the Carrot FP16 flag A/B, precision-off for the disabled flag alone, encoder-upstream for image features before Add_26, encoder-stages for four upstream checkpoints, conv-isolated for FP16/FP32 stem engines, conv-mixed for paired FP32 and FP32-to-FP16 engines, layernorm-isolated for the first stem LayerNorm, or matmul-isolated for the pinned MatMul_407.')
   parser.add_argument('--carrot-builder-profile', action='store_true',
                       help='Use upstream TRT10 weak FP16/opt3 with NEXO memory guards; existing N16 only, no publication')
   parser.add_argument('--partition-gpu-parity', action='store_true',
