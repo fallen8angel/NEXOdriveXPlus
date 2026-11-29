@@ -9,6 +9,7 @@ import time
 from types import SimpleNamespace
 
 from openpilot.tools.jetson.engine_experiments import memory_snapshot
+from openpilot.tools.jetson.nexo_n16_conv_isolated import REPLAYS
 from openpilot.tools.jetson.nexo_n16_cpu_precision import FRAMES, compare_sequence
 from openpilot.tools.jetson.nexo_n16_cpu_workers import ReferenceReplay, _cpu_child, isolated_phase
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
@@ -265,7 +266,7 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_p
     if role.startswith('build_'):
       side = 'left' if role in ('build_left_trace', 'build_left_no_fp16') else role.removeprefix('build_')
       options = {'carrot_profile': True} if carrot_profile else {}
-      if pace_plan_write or side in ('conv16', 'conv32'):
+      if pace_plan_write or side in ('conv16', 'conv32', 'convmixed'):
         options['pace_plan_write'] = True
       if role == 'build_left_no_fp16':
         if off_only:
@@ -275,17 +276,20 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_p
         options['disable_fp16'] = True
       result = build_half(stage, side, trt, mark, warnings, trace=role == 'build_left_trace', **options)
       result['worker_nice'] = worker_nice
-    elif role in ('gpu_conv16', 'gpu_conv32'):
+    elif role in ('gpu_conv16', 'gpu_conv32', 'gpu_control32', 'gpu_convmixed'):
       from openpilot.tools.jetson.nexo_n16_conv_isolated import replay_isolated_conv
-      result = replay_isolated_conv(stage, role.removeprefix('gpu_'))
+      result = (replay_isolated_conv(stage, 'conv32', save_control=True) if role == 'gpu_control32' else
+                replay_isolated_conv(stage, role.removeprefix('gpu_')))
     elif role == 'gpu_no_fp16':
       from openpilot.tools.jetson.nexo_n16_gpu_trace import replay_trace
       result = replay_trace(stage, baseline=True, build_role='build_left_no_fp16', compare_control=not off_only)
     elif role in ('gpu_plain', 'gpu_trace'):
       from openpilot.tools.jetson.nexo_n16_gpu_trace import replay_trace
       result = replay_trace(stage, baseline=role == 'gpu_plain')
-    else:
+    elif role == 'gpu_replay':
       result = replay_gpu(stage, load_registry()[0], mark)
+    else:
+      raise ValueError('Unknown offline GPU replay phase: ' + role)
     mark(role + '_complete')
     save_json(stage / (role + '-result.json'), result)
   except Exception as error:
@@ -299,7 +303,7 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
   precision_pair = tuple(trace_targets or ()) == ('precision-pair',)
   encoder_trace = tuple(trace_targets or ()) == ('encoder-upstream',)
   if (type(carrot_profile) is not bool or ((precision_pair or off_only or encoder_trace) and not carrot_profile)
-      or (carrot_profile and 'conv-isolated' in (trace_targets or ()))):
+      or (carrot_profile and tuple(trace_targets or ()) in REPLAYS)):
     raise ValueError('Invalid original-graph Carrot precision trial')
   spec, _ = load_registry()
   approved = accepted_cpu_plan(cpu_report, spec)
@@ -318,13 +322,13 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
       raise ValueError('Incomplete CPU oracle')
   if result['plan'] != approved:
     raise ValueError('Regenerated cut-360 boundary or first-frame identity differs from accepted CPU receipt')
-  if tuple(trace_targets or ()) == ('conv-isolated',):
+  conv_replays = REPLAYS.get(tuple(trace_targets or ()))
+  if conv_replays:
     prepared = run(_cpu_child, ('trace_original', source, release, 360, stage, True, trace_targets), 'trace_original')
     comparisons, builds = {}, {}
-    for side in ('conv16', 'conv32'):
+    for side, role in conv_replays:
       build = 'build_' + side
       builds[side] = run(gpu_child, (build, release, stage), build)
-      role = 'gpu_' + side
       comparisons[side] = run(gpu_child, (role, release, stage), role)
       (stage / (side + '.plan')).unlink()
     return {'state': 'gpu_left_trace_complete', 'phase': 'offline_gpu_isolated_conv_complete',

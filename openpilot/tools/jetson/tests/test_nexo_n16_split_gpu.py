@@ -228,7 +228,7 @@ def test_cpu_receipt_preserved_and_gpu_failure_visible_to_diagnostics(tmp_path, 
   assert n16_partition_parity_status(root)['offline_split_gpu_validation']['phase'] == 'parse_right'
 
 
-@pytest.mark.parametrize('half', ['left', 'conv16', 'conv32'])
+@pytest.mark.parametrize('half', ['left', 'conv16', 'conv32', 'convmixed'])
 def test_builder_lowers_only_worker_priority_and_records_cpu_observations(tmp_path, monkeypatch, half):
   monkeypatch.setattr(sys, 'path', sys.path.copy())
   monkeypatch.setattr(gpu.os, 'nice', lambda delta: 5 if delta == 5 else pytest.fail('unexpected priority'))
@@ -456,7 +456,7 @@ def test_management_detach_rejects_anything_except_short_probes(options):
     trial(lambda: pytest.fail('access'), detach_short=True, **options)
 
 
-@pytest.mark.parametrize('preset,stem', [('precision-pair', 'carrot-precision-pair'), ('conv-isolated', 'managed-isolated-conv')])
+@pytest.mark.parametrize('preset,stem', [('precision-pair', 'carrot-precision-pair'), ('conv-isolated', 'managed-isolated-conv'), ('conv-mixed', 'mixed-conv')])
 def test_detached_probe_keeps_lock_and_stops_before_worker_on_lost_offroad(tmp_path, preset, stem):
   import os
   from pathlib import Path
@@ -479,7 +479,7 @@ class Guard:
 if __name__ == '__main__':
   n.ROOT = root
   n.readiness = lambda guard, **kw: (root, b'config', 6<<30, 6<<30)
-  print(n.trial(Guard(), partition_gpu_parity=True, partition_cut=360, carrot_builder_profile=sys.argv[1]!='conv-isolated',
+  print(n.trial(Guard(), partition_gpu_parity=True, partition_cut=360, carrot_builder_profile=sys.argv[1]=='precision-pair',
                 trace_targets=[sys.argv[1]], detach_short=True)['state'])
 """)
   cache = tmp_path / 'cache'
@@ -487,6 +487,9 @@ if __name__ == '__main__':
   env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[4]))
   prior = cache / 'nexo-n16-isolated-conv-result.json'
   prior.write_bytes(b'prior CLI measurement')
+  managed = cache / 'nexo-n16-managed-isolated-conv-result.json'
+  if preset == 'conv-mixed':
+    managed.write_bytes(b'previous managed measurement')
   proc = subprocess.run([sys.executable, str(script), preset], env=env, capture_output=True, timeout=10, check=True)
   assert proc.stdout.strip() == b'accepted'
   receipt = cache / f'nexo-n16-{stem}-result.json'
@@ -504,10 +507,12 @@ if __name__ == '__main__':
   assert report['state'] == 'failed' and 'Offroad state lost' in report['error']
   assert report['artifacts_deleted'] and not report['production_engine_published']
   assert prior.read_bytes() == b'prior CLI measurement'
+  if preset == 'conv-mixed':
+    assert managed.read_bytes() == b'previous managed measurement'
 
 
 @pytest.mark.parametrize('name,expected', [('n16_precision_pair', ['precision-pair']), ('n16_precision_off', ['precision-off']), ('n16_boundary_trace', []),
-                                           ('n16_encoder_trace', ['encoder-upstream']), ('n16_conv_isolated', ['conv-isolated'])])
+                                           ('n16_encoder_trace', ['encoder-upstream']), ('n16_conv_isolated', ['conv-isolated']), ('n16_conv_mixed', ['conv-mixed'])])
 def test_management_short_command_uses_installed_cli_and_only_fixed_arguments(monkeypatch, name, expected):
   from pathlib import Path
   from openpilot.tools.jetson import manage
@@ -517,7 +522,7 @@ def test_management_short_command_uses_installed_cli_and_only_fixed_arguments(mo
   def launch(cmd, **kw):
     assert cmd == ['/opt/carrot-jetlink/venv/bin/python', '-m', 'openpilot.tools.jetson.nexo_n16_trt_trial',
                    '--comma-ssh', 'comma@192.168.100.127', '--partition-gpu-parity', '--partition-cut', '360',
-                   *([] if name == 'n16_conv_isolated' else ['--carrot-builder-profile']), '--detach-short', '--gpu-trace-left', *expected, '--identity-file', key]
+                   *([] if name in ('n16_conv_isolated', 'n16_conv_mixed') else ['--carrot-builder-profile']), '--detach-short', '--gpu-trace-left', *expected, '--identity-file', key]
     assert kw['cwd'] == Path('/opt/carrot-jetlink/current')
     return SimpleNamespace(returncode=0, stdout='{"state":"accepted"}')
   monkeypatch.setattr(manage.subprocess, 'run', launch)

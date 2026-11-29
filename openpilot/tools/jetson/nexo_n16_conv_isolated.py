@@ -3,6 +3,10 @@ from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import compare_array, 
 
 PRESET = ('conv-isolated',)
 SIDES = ('conv16', 'conv32')
+MIXED_PRESET = ('conv-mixed',)
+# (scratch ONNX/plan stem, replay phase); one plan is resident at a time.
+REPLAYS = {PRESET: (('conv16', 'gpu_conv16'), ('conv32', 'gpu_conv32')),
+           MIXED_PRESET: (('conv32', 'gpu_control32'), ('convmixed', 'gpu_convmixed'))}
 
 
 def independent_conv(x, weight, bias):
@@ -32,7 +36,7 @@ def independent_conv(x, weight, bias):
   return result.reshape(n, oh, ow, out).transpose(0, 3, 1, 2).copy()
 
 
-def prepare_isolated_conv(stage):
+def prepare_isolated_conv(stage, *, mixed=False):
   """Use the verified CPU trace's actual input; no modification of the left graph."""
   import hashlib
   import numpy as np
@@ -111,12 +115,16 @@ def prepare_isolated_conv(stage):
     report['cases'][index]['input_fp16_rounding'] = compare_array(a, narrowed, 'input_rounding')
     if not np.array_equal(a, narrowed):
       archive[f'oracle32_{index}'] = independent_conv(a, weight, bias)
-  for side, dtype, tensor_type in (('conv16', np.float16, T.FLOAT16), ('conv32', np.float32, T.FLOAT)):
-    graph = h.make_graph([
-      h.make_node('Conv', ['conv_input', 'weight', 'bias'], ['conv_output'],
-                  name='isolated_first_conv', kernel_shape=kernel, strides=kernel),
-    ], side, [h.make_tensor_value_info('conv_input', tensor_type, list(x.shape))],
-       [h.make_tensor_value_info('conv_output', tensor_type, list(original_output.shape))],
+  for side in (*SIDES, 'convmixed') if mixed else SIDES:
+    dtype, tensor_type = (np.float16, T.FLOAT16) if side == 'conv16' else (np.float32, T.FLOAT)
+    output_type = T.FLOAT16 if side == 'convmixed' else tensor_type
+    nodes = [h.make_node('Conv', ['conv_input', 'weight', 'bias'],
+                         ['sum_fp32' if side == 'convmixed' else 'conv_output'],
+                         name='isolated_first_conv', kernel_shape=kernel, strides=kernel)]
+    if side == 'convmixed':
+      nodes.append(h.make_node('Cast', ['sum_fp32'], ['conv_output'], to=T.FLOAT16))
+    graph = h.make_graph(nodes, side, [h.make_tensor_value_info('conv_input', tensor_type, list(x.shape))],
+       [h.make_tensor_value_info('conv_output', output_type, list(original_output.shape))],
        initializer=[numpy_helper.from_array(weight.astype(dtype), name='weight'),
                     numpy_helper.from_array(bias.astype(dtype), name='bias')])
     small = h.make_model(graph, ir_version=10, opset_imports=[h.make_opsetid('', 17)])
@@ -127,11 +135,16 @@ def prepare_isolated_conv(stage):
     onnx.save_model(small, path)
     session = cpu_session(path)
     for index, a in enumerate(cases):
-      ref = archive.get(f'oracle32_{index}', oracle[index]) if side == 'conv32' else oracle[index]
+      ref = archive.get(f'oracle32_{index}', oracle[index]) if side != 'conv16' else oracle[index]
       out = session.run(['conv_output'], {'conv_input': a.astype(dtype)})[0]
+      if side == 'convmixed':
+        report['cases'][index]['mixed_output_rounding_only_vs_fp64'] = compare_array(
+          ref, ref.astype(np.float16).astype(np.float64), side)
+        report['cases'][index]['mixed_cpu_vs_rounded_fp32_cpu'] = compare_array(
+          archive[f'conv32_cpu{index}'].astype(np.float16), out, side)
       archive[f'{side}_cpu{index}'] = out
       report['cases'][index][side + '_cpu_vs_oracle'] = compare_array(ref, out.astype(np.float64), side)
-      report['cases'][index][side + '_cpu_vs_rounded_oracle'] = compare_array(ref.astype(dtype), out, side)
+      report['cases'][index][side + '_cpu_vs_rounded_oracle'] = compare_array(ref.astype(out.dtype), out, side)
     del session
   native = '16' if port_type == 'FLOAT16' else '32'
   report[f'original_graph_cpu_vs_isolated_fp{native}_cpu'] = compare_array(original_output, archive[f'conv{native}_cpu0'], 'original_vs_isolated')
@@ -140,14 +153,14 @@ def prepare_isolated_conv(stage):
   return report
 
 
-def replay_isolated_conv(stage, side):
+def replay_isolated_conv(stage, side, *, save_control=False):
   import numpy as np
   from jetlink.server.backends.trt.engine import TrtEngine
   from openpilot.tools.jetson.nexo_n16_split_gpu import GpuSession
   from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
   from openpilot.tools.jetson.nexo_n16_trt_trial import digest
 
-  if side not in SIDES:
+  if side not in (*SIDES, 'convmixed') or (save_control and side != 'conv32'):
     raise ValueError('Unknown isolated Conv precision')
   plan = stage / (side + '.plan')
   receipt = read_report(stage / ('build_' + side + '-result.json'))
@@ -155,6 +168,15 @@ def replay_isolated_conv(stage, side):
     raise ValueError('Isolated Conv plan identity changed')
   arrays = load_arrays(stage / 'conv-isolated-inputs.npz')
   dtype = np.float16 if side == 'conv16' else np.float32
+  control_path = stage / 'rounded-fp32-control.npz'
+  control = {}
+  if side == 'convmixed':
+    control_receipt = read_report(stage / 'gpu_control32-result.json')
+    if control_path.is_symlink() or not control_path.is_file() or control_receipt.get('control_sha256') != digest(control_path):
+      raise ValueError('Paired FP32 GPU control identity changed')
+    control = load_arrays(control_path)
+    if set(control) != {'0', '1'}:
+      raise ValueError('Incomplete paired FP32 GPU control')
   engine = TrtEngine(str(plan))
   cases = []
   try:
@@ -163,26 +185,39 @@ def replay_isolated_conv(stage, side):
       x = arrays[f'input{index}'].astype(dtype)
       cpu = arrays[f'{side}_cpu{index}']
       ref = arrays[f'oracle{index}']
-      if side == 'conv32':
+      if side != 'conv16':
         ref = arrays.get(f'oracle32_{index}', ref)
       gpu = session.run(['conv_output'], {'conv_input': x})[0]
       metrics = {'case': index,
                  'gpu_vs_cpu': compare_array(cpu, gpu, side),
                  'gpu_vs_fp64_oracle': compare_array(ref, gpu.astype(np.float64), side),
-                 'gpu_vs_rounded_oracle': compare_array(ref.astype(dtype), gpu, side)}
+                 'gpu_vs_rounded_oracle': compare_array(ref.astype(gpu.dtype), gpu, side)}
       # Simulate the FP16 interface of a possible future FP32 stem without
       # changing the original model, downstream tensors or acceptance policy.
       if np.max(np.abs(gpu.astype(np.float64))) <= np.finfo(np.float16).max:
         rounded = gpu.astype(np.float16)
+        if save_control:
+          control[str(index)] = rounded
+        if side == 'convmixed':
+          metrics['gpu_vs_rounded_fp32_gpu'] = compare_array(control[str(index)], gpu, side)
+          if index == 0:
+            metrics['gpu_vs_rounded_original_graph_cpu'] = compare_array(
+              arrays['original_graph_cpu0'].astype(np.float16), gpu, side)
         if side == 'conv16' or f'oracle32_{index}' not in arrays:
           metrics['gpu_rounded_fp16_vs_isolated_cpu_fp16'] = compare_array(arrays[f'conv16_cpu{index}'], rounded, side)
-        if index == 0 and arrays['original_graph_cpu0'].dtype == np.float16:
+        if side != 'convmixed' and index == 0 and arrays['original_graph_cpu0'].dtype == np.float16:
           metrics['gpu_rounded_fp16_vs_original_graph_cpu'] = compare_array(arrays['original_graph_cpu0'], rounded, side)
       else:
+        if save_control or side == 'convmixed':
+          raise ValueError('Mixed comparison exceeds the FP16 output range')
         metrics['fp16_interface_overflow'] = True
       if index == 0 and gpu.dtype == arrays['original_graph_cpu0'].dtype:
         metrics['gpu_vs_original_graph_cpu'] = compare_array(arrays['original_graph_cpu0'], gpu, side)
       cases.append(metrics)
   finally:
     engine.close()
-  return {'precision': side, 'cases': cases, 'production_activation_allowed': False}
+  result = {'precision': side, 'cases': cases, 'production_activation_allowed': False}
+  if save_control:
+    save_arrays(control_path, control)
+    result['control_sha256'] = digest(control_path)
+  return result

@@ -26,7 +26,8 @@ ACTIONS = ('status', 'logs', 'settings', 'model', 'check_update', 'restart', 're
 
 # Only fixed one-frame commands are exposed to the management page.
 N16_SHORT_TRIALS = {'n16_precision_pair': ('precision-pair',), 'n16_precision_off': ('precision-off',), 'n16_boundary_trace': (),
-                    'n16_encoder_trace': ('encoder-upstream',), 'n16_conv_isolated': ('conv-isolated',)}
+                    'n16_encoder_trace': ('encoder-upstream',), 'n16_conv_isolated': ('conv-isolated',),
+                    'n16_conv_mixed': ('conv-mixed',)}
 
 
 def candidate_logs(root):
@@ -134,7 +135,8 @@ def n16_partition_parity_status(root):
       'failing_boundaries', 'engines', 'first_frame_left_ms', 'fp16_on_vs_off', 'gpu_memory_summary',
       'maximum_device_gpu_load_pct_sampled', 'gpu_parity_verified', 'ssh_guard', 'guard_window', 'diagnosis', 'error')}
   conv_trials = {}
-  for key, stem in (('offline_isolated_conv', 'isolated-conv'), ('offline_managed_isolated_conv', 'managed-isolated-conv')):
+  for key, stem in (('offline_isolated_conv', 'isolated-conv'), ('offline_managed_isolated_conv', 'managed-isolated-conv'),
+                    ('offline_mixed_conv', 'mixed-conv')):
     receipt = record(root / f'cache/nexo-n16-{stem}-result.json', 128 * 1024)
     conv_trials[key] = {k: receipt.get(k) for k in (
       'state', 'phase', 'model_sha256', 'policy_scope', 'isolated_conv_cpu', 'isolated_conv_gpu', 'ssh_guard',
@@ -1166,7 +1168,7 @@ def handle(action):
         short_n16 = True
         command = [str(root / 'venv/bin/python'), '-m', 'openpilot.tools.jetson.nexo_n16_trt_trial',
                    '--comma-ssh', sys.argv[3] + '@192.168.100.127', '--partition-gpu-parity', '--partition-cut', '360',
-                   *([] if name == 'n16_conv_isolated' else ['--carrot-builder-profile']), '--detach-short', '--gpu-trace-left', *N16_SHORT_TRIALS[name]]
+                   *([] if name in ('n16_conv_isolated', 'n16_conv_mixed') else ['--carrot-builder-profile']), '--detach-short', '--gpu-trace-left', *N16_SHORT_TRIALS[name]]
       else:
         command += ['--trial', name]
     if extras:
