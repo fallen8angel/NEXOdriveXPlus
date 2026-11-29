@@ -76,3 +76,42 @@ def test_metric_requires_exact_zero_not_just_tolerance():
   assert audit.exact(metric())
   assert not audit.exact({**metric(), 'max_abs_error': 0.001})
   assert not audit.exact({**metric(), 'outside_tolerance': False})
+
+
+def test_deployment_reference_is_not_openpilot_reference(tmp_path, monkeypatch):
+  release = tmp_path / 'current'
+  vendor = release / audit.VENDOR
+  vendor.mkdir(parents=True)
+  (vendor / 'onnx_patch.py').write_bytes(b'pinned-jetson')
+  monkeypatch.setattr(audit, 'BLOBS', {'onnx_patch.py': audit.blob_id(b'pinned-jetson')})
+  monkeypatch.setattr(audit, 'OPENPILOT_BLOBS', {'onnx_patch.py': audit.blob_id(b'openpilot')})
+  manifest = release / 'NEXO_RUNTIME.json'
+  manifest.write_text(json.dumps({'carrot_commit': audit.PINNED_CARROT_COMMIT,
+                                 'model': {'sha256': 'legacy-package-model'}}))
+  report = audit.audit(tmp_path)
+  assert report['vendor_sources_exact']
+  assert report['vendor_reference_verified']
+  assert not report['openpilot_reference_sources_exact']
+  assert report['installed_package_model_sha256'] == 'legacy-package-model'
+  assert report['experiment_model_sha256'] == audit.MODEL_SHA
+  assert report['production_activation_allowed'] is False
+  manifest.write_text(json.dumps({'carrot_commit': 'other-commit'}))
+  report = audit.audit(tmp_path)
+  assert report['vendor_sources_exact']
+  assert not report['vendor_reference_verified']
+  (vendor / 'onnx_patch.py').write_bytes(b'openpilot')
+  report = audit.audit(tmp_path)
+  assert not report['vendor_sources_exact']
+  assert report['openpilot_reference_sources_exact']
+  assert not report['vendor_reference_verified']
+
+
+def test_malformed_manifest_does_not_confirm_provenance(tmp_path):
+  release = tmp_path / 'current'
+  release.mkdir()
+  path = release / 'NEXO_RUNTIME.json'
+  for invalid in ('not JSON', '[]', '{"model": []}'):
+    path.write_text(invalid)
+    report = audit.audit(tmp_path)
+    assert not report['vendor_reference_verified']
+    assert report['installed_package_model_sha256'] is None
