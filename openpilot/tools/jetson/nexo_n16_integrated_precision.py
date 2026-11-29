@@ -44,6 +44,25 @@ def graph_contract(graph):
   return result
 
 
+def elementwise_operation(layer, trt):
+  """Inspect the typed Python wrapper, not the generic network.get_layer ILayer.
+
+  TensorRT 10.3 returns a base wrapper after ONNX parsing. NVIDIA Polygraphy
+  uses layer.__class__ = IElementWiseLayer for this exact layer-type mapping.
+  Do not relax the SUM/PROD validation if the typed accessor is unavailable.
+  """
+  if layer.type != trt.LayerType.ELEMENTWISE:
+    raise ValueError('Expected TensorRT elementwise layer')
+  try:
+    return layer.op
+  except AttributeError:
+    try:
+      layer.__class__ = trt.IElementWiseLayer
+      return layer.op
+    except (AttributeError, TypeError, RuntimeError) as error:
+      raise ValueError('Cannot inspect TensorRT elementwise operation: ' + layer.name) from error
+
+
 def constrain_network(network, config, trt, contract):
   """Fail closed if parser does not expose the precise arithmetic layer.
 
@@ -64,7 +83,7 @@ def constrain_network(network, config, trt, contract):
     layer, port = matches[0]
     if layer.type != expected_types[row['op']] or layer.num_outputs != 1 or port != 0:
       raise ValueError('TensorRT parser did not expose original arithmetic layer: ' + row['name'])
-    if row['op'] in ('Add', 'Mul') and layer.op != (trt.ElementWiseOperation.SUM if row['op'] == 'Add' else trt.ElementWiseOperation.PROD):
+    if row['op'] in ('Add', 'Mul') and elementwise_operation(layer, trt) != (trt.ElementWiseOperation.SUM if row['op'] == 'Add' else trt.ElementWiseOperation.PROD):
       raise ValueError('TensorRT elementwise operation changed: ' + row['name'])
     dtype = trt.float32 if row['output_dtype'] == 'float32' else trt.float16
     if layer.get_output(port).dtype != dtype:
