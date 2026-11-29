@@ -492,13 +492,16 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
 @pytest.mark.parametrize('preset,phases', [('conv-isolated', ['build_conv16', 'gpu_conv16', 'build_conv32', 'gpu_conv32']),
                                           ('conv-mixed', ['build_conv32', 'gpu_control32', 'build_convmixed', 'gpu_convmixed']),
                                           ('matmul-isolated', ['build_matmul32', 'gpu_matmul32', 'build_matmul16', 'gpu_matmul16']),
+                                          ('residual-isolated', ['build_residual32', 'gpu_residual32', 'build_residual16', 'gpu_residual16',
+                                                                 'build_residualmixed', 'gpu_residualmixed']),
                                           ('layernorm-isolated', ['build_convmixed', 'gpu_norm_handoff', 'build_norm16', 'gpu_norm16',
                                                                   'build_norm32', 'gpu_norm32', 'build_normmixed', 'gpu_normmixed'])])
 def test_isolated_conv_serial_work_does_not_build_whole_gpu_graph(tmp_path, monkeypatch, preset, phases):
   from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
   receipt = accepted()
   monkeypatch.setattr(split, 'load_registry', lambda: (SPEC, None))
-  kind = 'matmul' if preset == 'matmul-isolated' else 'norm' if preset == 'layernorm-isolated' else 'conv'
+  kind = ('residual' if preset == 'residual-isolated' else 'matmul' if preset == 'matmul-isolated'
+          else 'norm' if preset == 'layernorm-isolated' else 'conv')
   calls = []
   def fake(target, args, role, *a, **kw):
     calls.append(role)
@@ -724,3 +727,59 @@ def test_matmul_reference_refuses_invalid_coordinate_selection():
   for indices in (np.array([-1]), np.array([2]), np.array([0, 0]), np.array([], dtype=np.int64)):
     with pytest.raises(ValueError, match='coordinates'):
       mm.sample_reference(x, w, indices)
+
+
+def test_residual_original_topology_and_precision_graphs(tmp_path):
+  from openpilot.tools.jetson import nexo_n16_residual as residual
+  a, m, y = residual.TARGETS
+  graph = h.make_graph([h.make_node('Add', ['x', 'bias'], [a]),
+                        h.make_node('Mul', [a, 'scale'], [m]),
+                        h.make_node('Add', [m, a], [y])], 'fixture', [], [])
+  ops, leaves = residual.residual_contract(graph)
+  assert leaves == ('x', 'bias', 'scale')
+  feeds = {'x': np.array([[16.007, -8.003]], np.float32),
+           'bias': np.array([[0.002, 0.003]], np.float32),
+           'scale': np.array([1.0001], np.float32)}
+  ref = residual.evaluate(ops, feeds)
+  original = residual.evaluate(ops, feeds, 'residual32')
+  original = {name: value.astype(np.float32) for name, value in original.items()}
+  np.testing.assert_allclose(ref[y], (feeds['x'].astype(np.float64) + feeds['bias']) * (1.0 + feeds['scale'].astype(np.float64)), rtol=0, atol=1e-12)
+  mixed = residual.evaluate(ops, feeds, 'residualmixed')
+  narrow = residual.evaluate(ops, feeds, 'residual16')
+  assert np.max(np.abs(ref[y] - mixed[y])) > 0
+  assert np.max(np.abs(mixed[y] - narrow[y])) > 0
+  for side in residual.SIDES:
+    path = residual.write_graph(tmp_path, ops, feeds, original, side)
+    model = onnx.load(path)
+    assert [node.op_type for node in model.graph.node if node.op_type != 'Cast'] == ['Add', 'Mul', 'Add']
+    sess = cpu_session(path)
+    outputs = sess.run(['output_0', 'output_1', 'output_2'],
+                       {f'input_{i}': value for i, value in enumerate(feeds.values())})
+    for value, target in zip(outputs, (a, m, y), strict=True):
+      assert value.dtype == np.float32 and value.shape == original[target].shape
+    if side == 'residual32':
+      np.testing.assert_array_equal(outputs[-1], original[y])
+    with pytest.raises(FileExistsError):
+      residual.write_graph(tmp_path, ops, feeds, original, side)
+  graph.node[-1].input[0] = 'x'
+  with pytest.raises(ValueError, match='topology'):
+    residual.residual_contract(graph)
+
+
+def test_residual_reference_rejects_unbounded_broadcast_and_overflow():
+  from openpilot.tools.jetson import nexo_n16_residual as residual
+  with pytest.raises(ValueError, match='broadcast'):
+    residual.evaluate((('out', 'Add', ('a', 'b')),),
+                      {'a': np.ones((512, 1), np.float32), 'b': np.ones((1, 512), np.float32)})
+  with pytest.raises(ValueError, match='overflow'):
+    residual.evaluate((('out', 'Mul', ('a', 'b')),),
+                      {'a': np.array([300.0], np.float32), 'b': np.array([300.0], np.float32)}, 'residual16')
+
+
+def test_residual_preset_rejects_mixed_targets_and_carrot_profile():
+  with pytest.raises(ValueError, match='trace requires'):
+    trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
+          trace_targets=['residual-isolated', 'other'])
+  with pytest.raises(ValueError, match='original graph'):
+    trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
+          trace_targets=['residual-isolated'], carrot_builder_profile=True)
