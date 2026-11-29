@@ -1012,3 +1012,71 @@ def test_engine_inspector_distinguishes_exact_ports_and_fused_name_hints():
     audit.summarize(json.dumps({'Layers': ['node_conv2d']}), targets)
   with pytest.raises(ValueError, match='bounded'):
     audit.summarize(' ' * (audit.MAX_JSON_BYTES + 1), targets)
+
+
+def test_precision_origin_native_and_resolved_ports_and_unknown_metadata():
+  from openpilot.tools.jetson import nexo_n16_precision_origin as origin
+  def graph(dtype, with_metadata=True):
+    inputs = [h.make_tensor_value_info('x', T.FLOAT16, [1, 4])]
+    output = h.make_tensor_value_info('out', dtype, [1, 4])
+    return h.make_graph([
+      h.make_node('Cast', ['x'], ['cast'], name='promote', to=dtype),
+      h.make_node('Add', ['cast', 'cast'], ['out'], name='node_add_26'),
+    ], 'audit', inputs, [output],
+      value_info=[h.make_tensor_value_info('cast', dtype, [1, 4])] if with_metadata else [])
+  native = origin.graph_evidence(graph(T.FLOAT16))
+  resolved = origin.graph_evidence(graph(T.FLOAT))
+  evidence = origin.compare_graphs(native, resolved)
+  port = evidence['node_add_26']['outputs'][0]
+  assert port['declared_half_to_float'] and port['status'] == 'changed'
+  assert resolved['node_add_26']['inputs'][0]['cast_source_dtype'] == 'FLOAT16'
+  assert resolved['node_add_26']['inputs'][0]['cast_to'] == 'FLOAT'
+  assert evidence['node_conv2d']['status'] == 'unresolved'
+  assert origin.graph_evidence(graph(T.FLOAT, False))['node_add_26']['inputs'][0]['dtype'] == 'UNKNOWN'
+
+
+def test_precision_origin_rounding_only():
+  from openpilot.tools.jetson import nexo_n16_precision_origin as origin
+  values = {str(i): np.zeros(1, np.float16) for i in range(7)}
+  a, b = origin.BOUNDARY_TARGETS
+  values[a] = np.full((1, 1024, 8, 16), 32.015625, np.float32)
+  values[b] = np.full((1, 8, 16, 1024), 1.0, np.float32)
+  result = origin.output_rounding(values)
+  assert result[a]['max_abs_error'] == .015625
+  assert result[a]['outside_tolerance'] == 131072
+  assert result[b]['passed']
+  values[a].fill(100000.)
+  assert origin.output_rounding(values)[a]['status'] == 'half_overflow'
+  del values['0']
+  with pytest.raises(ValueError, match='nine verified'):
+    origin.output_rounding(values)
+
+
+def test_precision_origin_serial_cpu_only_no_engine(tmp_path, monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_precision_origin as origin
+  from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
+  receipt = accepted()
+  receipt['boundary_transport']['first_frame_input_sha256'] = 'a' * 64
+  monkeypatch.setattr(split, 'load_registry', lambda: (SPEC, None))
+  calls = []
+  def isolated(target, args, role, *a, **kw):
+    calls.append(role)
+    assert role in ('reference', 'probe', 'origin')
+    if role == 'origin':
+      assert target is origin.origin_worker
+      assert args == (tmp_path, tmp_path)
+    return {'controller_and_cpu_worker_rss_bytes_sampled': 1024, 'ort_version': 'test',
+            'frames': 1, 'plan': receipt['boundary_transport'],
+            'native_fp16_execution_verified': False}
+  monkeypatch.setattr(split, 'isolated_phase', isolated)
+  result = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None,
+                             origin.PRESET, carrot_profile=True)
+  assert calls == ['reference', 'probe', 'origin']
+  assert result['state'] == 'cpu_precision_origin_complete'
+  assert result['first_frame_input_sha256'] == 'a' * 64
+  assert not result['engine_build_attempted'] and not result['gpu_inference_verified']
+  assert not result['production_activation_allowed'] and not result['gpu_parity_verified']
+  assert classify_trial(result)['diagnosis_code'] == 'cpu_precision_origin_only'
+  with pytest.raises(ValueError, match='requires Carrot builder profile'):
+    trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
+          trace_targets=list(origin.PRESET))
