@@ -505,7 +505,7 @@ def trace_cpu(stage, targets, patched, *, original_ops_only=False):
           'boundary_reference_samples': boundary_reference_samples(trace, values) if original_ops_only else {}}
 
 
-def replay_trace(stage, *, baseline, build_role=None, compare_control=True):
+def replay_trace(stage, *, baseline, build_role=None, compare_control=True, inspect_layers=False):
   import time
   from jetlink.server.backends.trt.engine import TrtEngine
   from openpilot.tools.jetson.nexo_n16_cpu_precision import image_adapter
@@ -516,6 +516,8 @@ def replay_trace(stage, *, baseline, build_role=None, compare_control=True):
   plan = stage / (stem + '.plan')
   receipt_role = build_role or ('build_' + stem.replace('-', '_'))
   receipt = read_report(stage / (receipt_role + '-result.json'))
+  if inspect_layers and (not baseline or receipt.get('profiling_verbosity') != 'DETAILED'):
+    raise ValueError('Inspector requires detailed original engine receipt')
   if receipt['bytes'] != plan.stat().st_size or receipt['sha256'] != digest(plan):
     raise ValueError('Left trace plan identity changed')
   boundary = load_arrays(stage / 'first-boundary.npz')
@@ -530,6 +532,9 @@ def replay_trace(stage, *, baseline, build_role=None, compare_control=True):
     outputs = dict(zip(names, session.run(names, feeds), strict=True))
     timing = {'synthetic_inputs': (prepared - start) * 1000, **session.last_call_ms,
               'total': (time.perf_counter() - start) * 1000}
+    if inspect_layers:
+      from openpilot.tools.jetson.nexo_n16_engine_inspector import inspect_engine
+      metadata = inspect_engine(engine, stage / (stem + '-trt.onnx'))
   finally:
     engine.close()
   if baseline:
@@ -537,6 +542,8 @@ def replay_trace(stage, *, baseline, build_role=None, compare_control=True):
       save_arrays(stage / 'plain-gpu.npz', outputs)
     result = {'boundary_errors': {n: compare_array(v, outputs[n], n) for n, v in boundary.items()},
               'first_frame_left_ms': timing}
+    if inspect_layers:
+      result['engine_inspector'] = metadata
     if build_role == 'build_left_no_fp16' and compare_control:
       enabled = load_arrays(stage / 'plain-gpu.npz')
       if set(enabled) != set(boundary):
