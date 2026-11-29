@@ -92,6 +92,90 @@ def restore_boot_ssh_key(root=ROOT, home=Path('/home/jetlink'), *, expected_seed
   return True
 
 
+def restore_comma_host_key(root=ROOT, home=Path('/home/jetlink'), *, expected_seed_owner=0):
+  """Restore a separately operator-approved, fixed peer public host key.
+
+  Run as jetlink, never as root on files in the user's volatile home.
+  The DATA seed is public, root-owned and not writable by the SSH user.
+  Do not scan the network, replace existing trust, or change SSH options.
+  """
+  seed = root / 'updater/nexo-comma-host-key.pub'
+  if not seed.exists() and not seed.is_symlink():
+    return False
+  fd = os.open(seed, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+  with os.fdopen(fd, 'rb') as stream:
+    metadata = os.fstat(stream.fileno())
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != expected_seed_owner
+        or metadata.st_mode & 0o022 or not 0 < metadata.st_size <= 1024):
+      raise ValueError('Unsafe persistent Comma host key seed')
+    raw = stream.read(1025)
+  parts = raw.decode('ascii').strip().split()
+  if len(parts) != 3 or parts[:2] != ['192.168.100.127', 'ssh-ed25519'] or len(raw.splitlines()) != 1:
+    raise ValueError('Expected one fixed Comma ED25519 host key')
+  blob = base64.b64decode(parts[2], validate=True)
+  if len(blob) != 51 or not blob.startswith(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20'):
+    raise ValueError('Invalid ED25519 host key structure')
+  account = pwd.getpwnam('jetlink')
+  if os.geteuid() != account.pw_uid or home.is_symlink() or not home.is_dir() or home.stat().st_uid != account.pw_uid:
+    raise ValueError('Host key restore requires the jetlink-owned home and unprivileged account')
+  directory = home / '.ssh'
+  if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+    raise ValueError('Unsafe SSH directory')
+  directory.mkdir(mode=0o700, exist_ok=True)
+  if directory.stat().st_uid != account.pw_uid or directory.stat().st_mode & 0o077:
+    raise ValueError('Unsafe SSH directory ownership or mode')
+  known = directory / 'known_hosts'
+  already = False
+  for path in (known, directory / 'known_hosts2'):
+    if path.is_symlink():
+      raise ValueError('Unsafe known_hosts symlink')
+    if not path.exists():
+      continue
+    meta = path.lstat()
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != account.pw_uid
+        or meta.st_mode & 0o022 or meta.st_size > 131072):
+      raise ValueError('Unsafe known_hosts metadata')
+    found = subprocess.run(['ssh-keygen', '-F', parts[0], '-f', str(path)],
+                           capture_output=True, text=True, timeout=3, check=False)
+    if found.returncode not in (0, 1):
+      raise ValueError('Cannot inspect existing host records')
+    matches = [line.split() for line in found.stdout.splitlines() if line and not line.startswith('#')]
+    if found.returncode == 0 and not matches:
+      raise ValueError('Unrecognized existing host records')
+    for match in matches:
+      # Refuse revoked keys, CA markers, and any conflicting key. Hashed
+      # host names are resolved by ssh-keygen; never rewrite those records.
+      if len(match) < 3 or match[0].startswith('@') or match[1:3] != parts[1:]:
+        raise ValueError('Existing Comma host trust conflicts; refusing restore')
+      already = True
+  if already:
+    return False
+  old = known.read_bytes() if known.exists() else b''
+  value = old.rstrip(b'\n') + (b'\n' if old else b'') + (' '.join(parts) + '\n').encode('ascii')
+  if len(value) > 131072:
+    raise ValueError('Host key file would exceed bound')
+  durable(known, value, mode=0o600)
+  return True
+
+
+def restore_boot_comma_host_key(root=ROOT):
+  """Drop privileges before reading/writing the volatile user's SSH files."""
+  seed = root / 'updater/nexo-comma-host-key.pub'
+  if not seed.exists() and not seed.is_symlink():
+    return False
+  account = pwd.getpwnam('jetlink')
+  if os.geteuid() == account.pw_uid:
+    return restore_comma_host_key(root)
+  if os.geteuid() != 0:
+    raise ValueError('Unexpected updater account')
+  script = "import runpy,sys; m=runpy.run_path(sys.argv[1]); print(int(m['restore_comma_host_key'](m['Path'](sys.argv[2]))))"
+  completed = subprocess.run([sys.executable, '-I', '-c', script, str(Path(__file__).resolve()), str(root)],
+                             cwd='/', env={'PATH': '/usr/bin:/bin', 'HOME': '/home/jetlink'},
+                             user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+                             capture_output=True, text=True, timeout=15, check=True)
+  return completed.stdout.strip() == '1'
+
+
 def ncm_helper():
   # The boot guard is copied outside current, so interrupted selection can be
   # recovered before importing either release's server or GPU modules.
@@ -566,6 +650,11 @@ def updater(action):
         print('NEXO: restored persisted Comma SSH public key', flush=True)
     except Exception as error:
       print(f'NEXO: optional SSH public-key restore skipped: {type(error).__name__}', flush=True)
+    try:
+      if restore_boot_comma_host_key():
+        print('NEXO: restored persisted Comma SSH host key', flush=True)
+    except Exception as error:
+      print(f'NEXO: optional SSH host-key restore skipped: {type(error).__name__}', flush=True)
   if (ROOT / 'updates/nexo-install-transaction.json').exists():
     if action != 'activate' or any(subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode == 0 for unit in UNITS):
       raise RuntimeError('Interrupted installation requires boot recovery before USB services start')
