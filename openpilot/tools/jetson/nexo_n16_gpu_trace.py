@@ -294,7 +294,11 @@ def instrument(model, targets):
   producers = {name: node for node in graph.node for name in node.output if name}
   from openpilot.tools.jetson.nexo_n16_conv_isolated import NORM_PRESET, REPLAYS
   from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET, TARGET as MATMUL_TARGET
-  if tuple(targets) == MATMUL_PRESET:
+  from openpilot.tools.jetson.nexo_n16_residual import PRESET as RESIDUAL_PRESET, TARGETS as RESIDUAL_TARGETS, residual_contract
+  if tuple(targets) == RESIDUAL_PRESET:
+    residual_contract(graph)
+    targets = list(RESIDUAL_TARGETS)
+  elif tuple(targets) == MATMUL_PRESET:
     targets = [MATMUL_TARGET]
   elif tuple(targets) == NORM_PRESET:
     from openpilot.tools.jetson.nexo_n16_layernorm import norm_path
