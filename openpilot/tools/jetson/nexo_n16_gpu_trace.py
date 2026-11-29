@@ -371,6 +371,84 @@ def boundary_reference_samples(trace, tensors):
   return reports
 
 
+def paired_boundary_reference(trace, cpu, gpu, *, boundary_anchor_exact, cpu_patch_within_tolerance):
+  """Independent sampled arithmetic on identical CPU/GPU operand coordinates.
+
+  Separate operand changes from local arithmetic/rounding residuals without
+  using either runtime as the truth. This is an offline instrumented-graph
+  observation, not an end-to-end accuracy or production acceptance test.
+  """
+  import numpy as np
+  reports = {}
+  for target, op in zip(DEFAULT_TARGETS, ('Add', 'MatMul'), strict=True):
+    if target not in trace:
+      continue
+    node = trace[target]
+    if node['op'] != op or len(node['operands']) != 2:
+      raise ValueError('Unexpected paired boundary producer: ' + target)
+    names = (*node['operands'], target)
+    ca, cb, cy = (cpu[name] for name in names)
+    ga, gb, gy = (gpu[name] for name in names)
+    if (cy.size == 0 or any(a.dtype != np.float32 or b.dtype != np.float32 or a.shape != b.shape
+                           for a, b in zip((ca, cb, cy), (ga, gb, gy), strict=True))
+        or (op == 'Add' and not ca.shape == cb.shape == cy.shape)
+        or (op == 'MatMul' and (cb.ndim != 2 or ca.ndim < 2 or ca.shape[-1] != cb.shape[0]
+                               or ca.shape[:-1] + (cb.shape[1],) != cy.shape
+                               or not 0 < cb.shape[0] <= 4096))):
+      raise ValueError('Unexpected paired boundary contract: ' + target)
+    indices = np.linspace(0, cy.size - 1, num=min(cy.size, 64), dtype=np.int64)
+
+    def exact_sample(a, b, index):
+      if op == 'Add':
+        return math.fsum((float(a[index]), float(b[index])))
+      # Products of two binary32 operands fit in binary64. fsum avoids
+      # depending on ORT, TensorRT, NumPy dot or a device accumulation order.
+      return math.fsum(float(x) * float(y)
+                       for x, y in zip(a[index[:-1]], b[:, index[-1]], strict=True))
+
+    refs = {key: [] for key in ('cc', 'gc', 'cg', 'gg')}
+    for flat in indices:
+      index = np.unravel_index(flat, cy.shape)
+      for key, a, b in (('cc', ca, cb), ('gc', ga, cb), ('cg', ca, gb), ('gg', ga, gb)):
+        refs[key].append(exact_sample(a, b, index))
+    cc, gc, cg, gg = (np.asarray(refs[key], dtype=np.float64) for key in ('cc', 'gc', 'cg', 'gg'))
+    observed_cpu = cy.flat[indices].astype(np.float64)
+    observed_gpu = gy.flat[indices].astype(np.float64)
+    if not all(np.isfinite(v).all() for v in (cc, gc, cg, gg, observed_cpu, observed_gpu)):
+      raise ValueError('Nonfinite paired reference sample: ' + target)
+    first = gc - cc
+    second = cg - cc
+    interaction = gg - gc - cg + cc
+    cpu_residual = observed_cpu - cc
+    gpu_residual = observed_gpu - gg
+    delta = observed_gpu - observed_cpu
+
+    def metric(values):
+      return {'max_abs': float(np.max(np.abs(values))),
+              'outside_existing_atol': int(np.count_nonzero(np.abs(values) > POLICY['atol']))}
+
+    # These signed components sum to the observed CPU/GPU delta, up to
+    # binary64 arithmetic. Their maxima must NOT be added together.
+    reports[target] = {'op': op, 'sampled_elements': len(indices), 'output_elements': cy.size,
+                       'observed_delta': metric(delta),
+                       'operand_delta_first': metric(first),
+                       'operand_delta_second': metric(second),
+                       'operand_interaction': metric(interaction),
+                       'combined_operand_delta': metric(gg - cc),
+                       'cpu_local_residual_includes_rounding': metric(cpu_residual),
+                       'gpu_local_residual_includes_rounding': metric(gpu_residual),
+                       'local_residual_difference': metric(gpu_residual - cpu_residual),
+                       'decomposition_closure_max_abs': float(np.max(np.abs(
+                         delta - (first + second + interaction + gpu_residual - cpu_residual))))}
+  return {'scope': 'sampled_instrumented_boundary_arithmetic_only',
+          'reference': 'binary64_math_fsum_on_observed_fp32_operands',
+          'boundary_anchor_exact': bool(boundary_anchor_exact),
+          'cpu_patch_within_tolerance': bool(cpu_patch_within_tolerance),
+          'anchored_to_plain_gpu': bool(boundary_anchor_exact and cpu_patch_within_tolerance),
+          'precision_root_cause_confirmed': False,
+          'production_activation_allowed': False, 'producers': reports}
+
+
 def trace_cpu(stage, targets, patched, *, original_ops_only=False):
   import onnx
   from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
@@ -537,7 +615,10 @@ def replay_trace(stage, *, baseline, build_role=None, compare_control=True):
   references = {}
   if meta.get('boundary_reference_samples'):
     references = {'cpu_operands': meta['boundary_reference_samples'],
-                  'instrumented_gpu_operands': boundary_reference_samples(meta['producers'], outputs)}
+                  'instrumented_gpu_operands': boundary_reference_samples(meta['producers'], outputs),
+                  'paired_operand_attribution': paired_boundary_reference(
+                    meta['producers'], patched, outputs, boundary_anchor_exact=not anchor_changed,
+                    cpu_patch_within_tolerance=not patch_changed)}
   return {'boundary_anchor_exact': not anchor_changed, 'cpu_patch_within_tolerance': not patch_changed,
           'boundary_reference_samples': references, 'earliest_sampled_mismatch': earliest, 'first_frame_left_ms': timing, 'sampled_order': meta['sampled_order'],
           'state': 'gpu_left_trace_complete', 'phase': 'offline_gpu_left_trace_complete',

@@ -584,3 +584,67 @@ def test_upstream_encoder_uses_connected_activation_ports_only(inlined):
   next(n for n in graph.node if n.name == 'node_add_26').input[1] = stem
   with pytest.raises(ValueError, match='disconnected'):
     trace.encoder_checkpoints(graph, True)
+
+
+def test_paired_boundary_reference_separates_operand_and_local_residuals():
+  add, mul = trace.DEFAULT_TARGETS
+  nodes = {add: {'op': 'Add', 'operands': ['a', 'b']},
+           mul: {'op': 'MatMul', 'operands': ['x', 'w']}}
+  a = np.array([2., 5.], dtype=np.float32)
+  b = np.array([3., 6.], dtype=np.float32)
+  x = np.array([[2., 3.]], dtype=np.float32)
+  w = np.array([[4.], [5.]], dtype=np.float32)
+  ga = a + 1
+  gx = x + 2
+  gw = w + 1
+  cpu = {'a': a, 'b': b, 'x': x, 'w': w, add: a+b, mul: x@w}
+  gpu = {'a': ga, 'b': b.copy(), 'x': gx, 'w': gw,
+         add: ga+b+np.float32(0.25), mul: gx@gw}
+  result = trace.paired_boundary_reference(nodes, cpu, gpu, boundary_anchor_exact=True,
+                                           cpu_patch_within_tolerance=True)
+  assert result['anchored_to_plain_gpu']
+  assert not result['production_activation_allowed']
+  assert not result['precision_root_cause_confirmed']
+  ar = result['producers'][add]
+  assert ar['operand_delta_first']['max_abs'] == 1.0
+  assert ar['operand_delta_second']['max_abs'] == 0.0
+  assert ar['gpu_local_residual_includes_rounding']['max_abs'] == 0.25
+  assert ar['observed_delta']['max_abs'] == 1.25
+  assert ar['decomposition_closure_max_abs'] == 0.0
+  mr = result['producers'][mul]
+  assert mr['operand_delta_first']['max_abs'] == 18.0
+  assert mr['operand_delta_second']['max_abs'] == 5.0
+  assert mr['operand_interaction']['max_abs'] == 4.0
+  assert mr['combined_operand_delta']['max_abs'] == 27.0
+  assert mr['local_residual_difference']['max_abs'] == 0.0
+  assert mr['decomposition_closure_max_abs'] == 0.0
+
+
+def test_paired_boundary_reference_exposes_cpu_rounding_without_blame():
+  add = trace.DEFAULT_TARGETS[0]
+  nodes = {add: {'op': 'Add', 'operands': ['a', 'b']}}
+  a = np.array([2**24], np.float32)
+  b = np.ones(1, np.float32)
+  cpu = {'a': a, 'b': b, add: a+b}
+  report = trace.paired_boundary_reference(nodes, cpu, cpu, boundary_anchor_exact=False,
+                                           cpu_patch_within_tolerance=True)
+  result = report['producers'][add]
+  assert result['cpu_local_residual_includes_rounding']['max_abs'] == 1.0
+  assert result['gpu_local_residual_includes_rounding']['max_abs'] == 1.0
+  assert result['observed_delta']['max_abs'] == 0.0
+  assert not report['anchored_to_plain_gpu']
+  assert not report['precision_root_cause_confirmed']
+
+
+@pytest.mark.parametrize('damage', ['shape', 'dtype', 'nonfinite'])
+def test_paired_boundary_reference_rejects_invalid_observations(damage):
+  add = trace.DEFAULT_TARGETS[0]
+  nodes = {add: {'op': 'Add', 'operands': ['a', 'b']}}
+  a = np.ones(2, np.float32)
+  cpu = {'a': a, 'b': a, add: a+a}
+  gpu = dict(cpu)
+  gpu['a'] = {'shape': np.ones(3, np.float32), 'dtype': np.ones(2, np.float16),
+              'nonfinite': np.array([np.nan, 1], np.float32)}[damage]
+  with pytest.raises(ValueError):
+    trace.paired_boundary_reference(nodes, cpu, gpu, boundary_anchor_exact=True,
+                                    cpu_patch_within_tolerance=True)
