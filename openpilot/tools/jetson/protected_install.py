@@ -651,7 +651,7 @@ def updater(action):
     except Exception as error:
       print(f'NEXO: optional SSH public-key restore skipped: {type(error).__name__}', flush=True)
     try:
-      if restore_boot_comma_host_key():
+      if restore_boot_comma_host_key(ROOT):
         print('NEXO: restored persisted Comma SSH host key', flush=True)
     except Exception as error:
       print(f'NEXO: optional SSH host-key restore skipped: {type(error).__name__}', flush=True)
