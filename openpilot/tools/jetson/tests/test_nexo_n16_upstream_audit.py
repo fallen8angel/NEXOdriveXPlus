@@ -115,3 +115,74 @@ def test_malformed_manifest_does_not_confirm_provenance(tmp_path):
     report = audit.audit(tmp_path)
     assert not report['vendor_reference_verified']
     assert report['installed_package_model_sha256'] is None
+
+
+def full_receipt():
+  bounds = dict.fromkeys(audit.BOUNDARIES, 0.0)
+  bounds['InsertedPrecisionFreeCast_add_27'] = 0.9305477142333984
+  bounds['InsertedPrecisionFreeCast_val_471'] = 0.19930505752563477
+  maxima = dict.fromkeys(audit.OUTPUTS, 0.0)
+  maxima['outputs'] = 2.875
+  maxima['next_state_feat_q'] = 0.5625
+  counts = {'boundary:InsertedPrecisionFreeCast_add_27': 1,
+            'boundary:InsertedPrecisionFreeCast_val_471': 1,
+            'outputs': 140, 'next_state_feat_q': 140}
+  means = {'left_input_ms': 18.92057348556721, 'left_call_ms': 101.63315200027553,
+           'boundary_and_right_input_ms': 2.507145828323181,
+           'right_call_ms': 78.23383840012477, 'output_and_state_adapter_ms': 22.521269714317377}
+  return {'model_sha256': audit.MODEL_SHA, 'partition_cut': 360, 'partition_gpu_parity': True,
+          'phase': 'offline_gpu_replay_complete', 'state': 'gpu_parity_failed',
+          'frames_completed': 140, 'distinct_image_frames': 140, 'gpu_inference_verified': True,
+          'gpu_parity_verified': False, 'artifacts_deleted': True, 'policy': audit.FULL_POLICY,
+          'ssh_guard': {'offroad_allowed': True}, 'vehicle_control_enabled': False,
+          'production_activation_allowed': False, 'production_engine_published': False,
+          'first_frame_boundary_max_abs_error': bounds, 'max_abs_error_by_output': maxima,
+          'failure_counts_by_output': counts, 'failed_output_count': sum(counts.values()),
+          'split_stage_ms': {name: {'mean': value} for name, value in means.items()},
+          'split_frame_ms': {'mean': 223.81597942860805},
+          'engines': {side: {'strongly_typed': True, 'tf32': False, 'workspace_mib': 256,
+                             'tactic_dram_mib': 512} for side in ('left', 'right')},
+          'state_feedback_contract': {'state': 'bindings_inspected', 'all_state_bindings_match': True,
+                                      'device_feedback_enabled': False, 'gpu_speedup_measured': False,
+                                      'production_activation_allowed': False,
+                                      'same_engine_compatible_pairs': 2,
+                                      'compatible_state_host_transfer_bytes_per_frame': 33235200}}
+
+
+def test_full_replay_evidence_keeps_failed_parity_and_estimated_transfer_distinct(tmp_path):
+  cache = tmp_path / 'cache'
+  cache.mkdir()
+  path = cache / audit.FULL_RECEIPT
+  value = full_receipt()
+  path.write_text(json.dumps(value))
+  before = path.read_bytes()
+  report = audit.audit(tmp_path)
+  replay = report['whole_replay_evidence']
+  assert replay['receipt_consistent']
+  assert replay['frames_completed'] == 140
+  assert replay['failed_comparisons'] == 282
+  assert not replay['saved_comparator_passed']
+  assert replay['state_host_transfer_bytes_estimate'] == 33235200
+  assert not replay['device_feedback_enabled']
+  assert not replay['gpu_speedup_measured']
+  assert not replay['independent_reference_validated_for_whole_model']
+  assert not replay['repeat_identical_trial_recommended']
+  assert not report['whole_model_parity_verified_by_this_audit']
+  assert not report['production_activation_allowed']
+  assert path.read_bytes() == before
+
+
+def test_full_replay_fails_closed_for_inconsistent_or_partial_evidence(tmp_path):
+  path = tmp_path / audit.FULL_RECEIPT
+  for change in ({'frames_completed': 139}, {'failed_output_count': 0},
+                 {'gpu_parity_verified': True}, {'first_frame_boundary_max_abs_error': {}},
+                 {'split_frame_ms': {'mean': float('nan')}},
+                 {'production_activation_allowed': True},
+                 {'ssh_guard': {'offroad_allowed': False}},
+                 {'state_feedback_contract': {'device_feedback_enabled': True}}):
+    path.write_text(json.dumps({**full_receipt(), **change}))
+    report = audit.full_replay_evidence(tmp_path)
+    assert not report['receipt_consistent']
+    assert not report['production_activation_allowed']
+  path.unlink()
+  assert not audit.full_replay_evidence(tmp_path)['receipt_present']
