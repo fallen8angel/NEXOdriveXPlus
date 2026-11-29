@@ -223,15 +223,23 @@ jobs:
           submodules: true
       # Cache downloads and content-addressed compiler outputs only, never
       # virtualenvs, test receipts, model files, or deployment packages.
+      - name: Identify hosted runner image for compiler cache
+        if: steps.scope.outputs.fast != 'true'
+        id: cache_platform
+        run: |
+          set -euo pipefail
+          image="${ImageOS:-unknown}-${ImageVersion:-unknown}"
+          [[ "$image" =~ ^[a-zA-Z0-9._-]+$ ]]
+          echo "image=$image" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         if: steps.scope.outputs.fast != 'true'
         with:
           path: |
             ~/.cache/uv
             /tmp/scons_cache
-          key: nexo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}-${{ hashFiles('uv.lock', 'pyproject.toml', 'SConstruct', 'tools/setup_dependencies.sh', '.gitmodules') }}-${{ github.sha }}
+          key: nexo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_platform.outputs.image }}-${{ hashFiles('uv.lock', 'pyproject.toml', 'SConstruct', 'tools/setup_dependencies.sh', '.gitmodules') }}-${{ github.sha }}
           restore-keys: |
-            nexo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}-${{ hashFiles('uv.lock', 'pyproject.toml', 'SConstruct', 'tools/setup_dependencies.sh', '.gitmodules') }}-
+            nexo-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_platform.outputs.image }}-${{ hashFiles('uv.lock', 'pyproject.toml', 'SConstruct', 'tools/setup_dependencies.sh', '.gitmodules') }}-
       - run: ./tools/op.sh setup
         if: steps.scope.outputs.fast != 'true'
       - name: Install optional Jetson test dependency
