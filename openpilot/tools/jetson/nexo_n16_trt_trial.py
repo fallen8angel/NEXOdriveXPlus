@@ -228,12 +228,16 @@ def _store(path: Path, value: dict):
 
 def validate_whole_carrot_mode(enabled, *, split_builder, workspace_mib, optimization_level,
                                tactic_dram_mib, other_mode):
-  """One explicit native whole-model profile, without raising memory limits."""
+  """Two explicit native whole-model profiles, without raising memory limits."""
   if type(enabled) is not bool:
     raise ValueError('Whole Carrot probe flag must be boolean')
-  if enabled and (not split_builder or workspace_mib != 256 or optimization_level != 3
-                  or tactic_dram_mib != 512 or other_mode):
-    raise ValueError('Whole Carrot probe requires split builder, workspace 256, opt3, tactic DRAM 512, and no partition/detach mode')
+  if enabled and (not split_builder or workspace_mib != 256 or other_mode
+                  or (optimization_level, tactic_dram_mib) not in ((3, 512), (0, 256))):
+    raise ValueError('Whole Carrot probe requires split builder, workspace 256, opt3/tactic 512 or opt0/tactic 256, and no partition/detach mode')
+
+
+def whole_low_memory_profile(enabled, optimization_level, tactic_dram_mib):
+  return enabled is True and (optimization_level, tactic_dram_mib) == (0, 256)
 
 
 def verify_whole_vendor(release):
@@ -287,7 +291,9 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
 
   # Preserve pinned Carrot builder and only constrain this isolated trial.
   from openpilot.tools.jetson.nexo_n16_trt_memory import bounded_vendor_builder
-  bounds = (bounded_vendor_builder(build, tactic_dram_mib)
+  low_memory = whole_low_memory_profile(isolated, optimization_level, tactic_dram_mib)
+  bounds = (bounded_vendor_builder(build, tactic_dram_mib, allow_low_memory=True) if low_memory else
+            bounded_vendor_builder(build, tactic_dram_mib)
             if tactic_dram_mib is not None else nullcontext())
   options = {'timing_cache': str(stage / 'whole-carrot-timing.cache')} if isolated else {}
   if isolated:
@@ -312,15 +318,17 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
     _store(stage / 'result.json', status)
 
 
-def _whole_builder_child(release, stage, plan, prepatched, status):
+def _whole_builder_child(release, stage, plan, prepatched, status, optimization_level=3, tactic_dram_mib=512):
   # Inherit the enclosing trial's process group and watchdog; never create a
   # separate session. Exit before the engine loader imports TensorRT.
   try:
     status.update(builder_pid=os.getpid(), phase='whole_carrot_builder_verify')
     _store(stage / 'result.json', status)
     verify_whole_vendor(release)
-    _build_whole_plan(release, stage, plan, prepatched, 256 * 1024**2, 3, True, 512,
-                      status, isolated=True)
+    validate_whole_carrot_mode(True, split_builder=True, workspace_mib=256,
+                              optimization_level=optimization_level, tactic_dram_mib=tactic_dram_mib, other_mode=False)
+    _build_whole_plan(release, stage, plan, prepatched, 256 * 1024**2, optimization_level, True,
+                      tactic_dram_mib, status, isolated=True)
   except BaseException as error:
     status.update(state='failed', error=f'{type(error).__name__}: {error}'[:1000])
     _store(stage / 'result.json', status)
@@ -454,7 +462,8 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
                     production_activation_allowed=False, gpu_parity_verified=False)
       _store(stage / 'result.json', status)
       build_child = multiprocessing.get_context('spawn').Process(
-        target=_whole_builder_child, args=(release, stage, plan, prepatched, status))
+        target=_whole_builder_child, args=(release, stage, plan, prepatched, status,
+                                          optimization_level, tactic_dram_mib))
       build_child.start()
       build_child.join()
       status.update(read_report(stage / 'result.json'))
@@ -614,7 +623,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       partition_extract_only or partition_parity_only or partition_boundary_diagnose_only or sequence_trial):
     raise ValueError('Alternate N16 cuts are restricted to CPU extraction/parity/diagnosis modes')
   from openpilot.tools.jetson.nexo_n16_trt_memory import validate_tactic_dram_mib
-  validate_tactic_dram_mib(tactic_dram_mib)
+  low_memory = whole_low_memory_profile(whole_carrot_probe, optimization_level, tactic_dram_mib)
+  validate_tactic_dram_mib(tactic_dram_mib, allow_low_memory=low_memory)
   if any(type(x) is not bool for x in (split_builder, partition_plan_only,
                                       partition_extract_only, partition_parity_only,
                                       partition_boundary_diagnose_only, partition_stateful_cpu_only, partition_gpu_parity)):
@@ -630,6 +640,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     on_progress('N16 preflight: checking Offroad, SSH, model and resource reserves')
   release, config, free, memory = readiness(
     guard, disk_min=CPU_PARITY_DISK_MIN if (partition_parity_only or partition_boundary_diagnose_only or partition_stateful_cpu_only) else DISK_MIN)
+  if low_memory and memory < 6 * 1024**3 + 512 * 1024**2:
+    raise RuntimeError('Low-memory whole probe requires 6.5 GiB initial MemAvailable; do not stop protected services')
   cache = ROOT / 'cache'
   lockpath = cache / 'nexo-engine-preparation.lock'
   if lockpath.is_symlink():
@@ -706,9 +718,11 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                        cache / 'nexo-n16-partition-cpu-parity-memory.json' if partition_parity_only else
                        cache / 'nexo-n16-partition-boundary-diagnosis-memory.json' if partition_boundary_diagnose_only else TIMELINE)
     if whole_carrot_probe:
-      target = cache / 'nexo-n16-whole-carrot-probe-result.json'
-      timeline_target = cache / 'nexo-n16-whole-carrot-probe-memory.json'
-      report.update(builder_profile='whole_carrot_opt3_bounded', whole_carrot_probe=True,
+      stem = 'nexo-n16-whole-low-memory-probe' if low_memory else 'nexo-n16-whole-carrot-probe'
+      target = cache / (stem + '-result.json')
+      timeline_target = cache / (stem + '-memory.json')
+      report.update(builder_profile='whole_carrot_opt0_tactic256' if low_memory else 'whole_carrot_opt3_bounded',
+                    whole_carrot_probe=True,
                     engine_build_attempted=False, gpu_inference_verified=False, gpu_parity_verified=False,
                     production_activation_allowed=False, timing_cache_scope='private_scratch_no_reuse')
     # Preflight inventories existing credentials. Periodic and final GPU checks
@@ -982,8 +996,8 @@ def main():
                       help='TensorRT builder tactic exploration level; 0 is minimum')
   parser.add_argument('--split-builder', action='store_true',
                       help='Patch ONNX in a separate CPU-only process before importing TensorRT')
-  parser.add_argument('--tactic-dram-mib', type=int, choices=(512, 1024), default=None,
-                      help='Opt-in TensorRT tactic DRAM budget; not total CUDA memory')
+  parser.add_argument('--tactic-dram-mib', type=int, choices=(256, 512, 1024), default=None,
+                      help='Opt-in TensorRT tactic DRAM budget; 256 only for whole opt0 probe, not total CUDA memory')
   parser.add_argument('--partition-plan-only', action='store_true',
                       help='CPU-only graph cut candidates; never build a TensorRT engine')
   parser.add_argument('--partition-extract-only', action='store_true',
@@ -996,7 +1010,7 @@ def main():
   parser.add_argument('--carrot-builder-profile', action='store_true',
                       help='Use upstream TRT10 weak FP16/opt3 with NEXO memory guards; existing N16 only, no publication')
   parser.add_argument('--whole-carrot-probe', action='store_true',
-                      help='Explicit whole-model opt3 build and separate loader, scratch only; requires --split-builder --workspace-mib 256 --tactic-dram-mib 512')
+                      help='Scratch whole model and separate loader; requires --split-builder --workspace-mib 256 and opt3/tactic512 or opt0/tactic256')
   parser.add_argument('--partition-gpu-parity', action='store_true',
                       help='Offroad synthetic GPU trial using the accepted CPU cut 360; scratch engines only')
   parser.add_argument('--partition-stateful-cpu-only', action='store_true',
