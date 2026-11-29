@@ -27,7 +27,7 @@ ACTIONS = ('status', 'logs', 'settings', 'model', 'check_update', 'restart', 're
 # Only fixed one-frame commands are exposed to the management page.
 N16_SHORT_TRIALS = {'n16_precision_pair': ('precision-pair',), 'n16_precision_off': ('precision-off',), 'n16_boundary_trace': (),
                     'n16_encoder_trace': ('encoder-upstream',), 'n16_conv_isolated': ('conv-isolated',),
-                    'n16_conv_mixed': ('conv-mixed',)}
+                    'n16_conv_mixed': ('conv-mixed',), 'n16_layernorm': ('layernorm-isolated',)}
 
 
 def candidate_logs(root):
@@ -136,10 +136,11 @@ def n16_partition_parity_status(root):
       'maximum_device_gpu_load_pct_sampled', 'gpu_parity_verified', 'ssh_guard', 'guard_window', 'diagnosis', 'error')}
   conv_trials = {}
   for key, stem in (('offline_isolated_conv', 'isolated-conv'), ('offline_managed_isolated_conv', 'managed-isolated-conv'),
-                    ('offline_mixed_conv', 'mixed-conv')):
+                    ('offline_mixed_conv', 'mixed-conv'), ('offline_layernorm', 'isolated-layernorm')):
     receipt = record(root / f'cache/nexo-n16-{stem}-result.json', 128 * 1024)
+    kind = 'norm' if key == 'offline_layernorm' else 'conv'
     conv_trials[key] = {k: receipt.get(k) for k in (
-      'state', 'phase', 'model_sha256', 'policy_scope', 'isolated_conv_cpu', 'isolated_conv_gpu', 'ssh_guard',
+      'state', 'phase', 'model_sha256', 'policy_scope', f'isolated_{kind}_cpu', f'isolated_{kind}_gpu', 'ssh_guard',
       'elapsed_s', 'gpu_parity_verified', 'production_activation_allowed', 'diagnosis', 'error')}
   carrot = record(root / 'cache/nexo-n16-carrot-builder-result.json', 192 * 1024)
   partial = stateful.get('worker_result')
@@ -1168,7 +1169,7 @@ def handle(action):
         short_n16 = True
         command = [str(root / 'venv/bin/python'), '-m', 'openpilot.tools.jetson.nexo_n16_trt_trial',
                    '--comma-ssh', sys.argv[3] + '@192.168.100.127', '--partition-gpu-parity', '--partition-cut', '360',
-                   *([] if name in ('n16_conv_isolated', 'n16_conv_mixed') else ['--carrot-builder-profile']), '--detach-short', '--gpu-trace-left', *N16_SHORT_TRIALS[name]]
+                   *([] if name in ('n16_conv_isolated', 'n16_conv_mixed', 'n16_layernorm') else ['--carrot-builder-profile']), '--detach-short', '--gpu-trace-left', *N16_SHORT_TRIALS[name]]
       else:
         command += ['--trial', name]
     if extras:

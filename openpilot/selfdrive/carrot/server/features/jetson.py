@@ -549,6 +549,34 @@ def isolated_conv_summary(receipt):
   return lines
 
 
+def layernorm_summary(receipt):
+  lines = []
+  def metric(label, value):
+    if isinstance(value, dict) and value.get('max_abs_error') is not None:
+      lines.append(f"{label} · 최대 차이 {value['max_abs_error']} · 허용 초과 {value.get('outside_tolerance')}/{value.get('elements')}")
+  cpu = receipt.get('isolated_norm_cpu') or {}
+  metric('Conv 출력 교체에 따른 입력 차이', cpu.get('conv_handoff_delta'))
+  metric('Conv 출력만 교체한 FP64 LayerNorm 출력 차이', cpu.get('propagated_delta_fp64'))
+  metric('원본 그래프와 독립 FP16 CPU 출력 차이', cpu.get('isolated_cpu_vs_original'))
+  metric('원본 그래프 CPU와 같은 입력 FP64 LayerNorm 차이', cpu.get('original_cpu_vs_fp64'))
+  gpu = receipt.get('isolated_norm_gpu') or {}
+  handoff = gpu.get('convmixed') or {}
+  metric('혼합 GPU Conv와 CPU Conv 입력 차이', handoff.get('gpu_conv_vs_observed_cpu'))
+  metric('혼합 GPU Conv와 반올림한 FP64 Conv 입력 차이', handoff.get('gpu_conv_vs_rounded_conv64'))
+  metric('혼합 GPU Conv 오차만 전파한 FP64 LayerNorm 출력 차이', handoff.get('propagated_delta_fp64'))
+  for case, label in (('gpu_conv', '실측 혼합 GPU Conv 출력'), ('observed_conv', '원본 CPU Conv 출력'), ('fp64_conv_rounded', 'FP64 Conv를 FP16으로 반올림한 출력')):
+    cpu_case = handoff if case == 'gpu_conv' else (cpu.get('cases') or {}).get(case) or {}
+    metric(label + ' · 출력 반올림만의 오차', cpu_case.get('output_rounding_only'))
+    for side, precision in (('norm16', 'FP16'), ('norm32', 'FP32'), ('normmixed', 'FP32 계산·FP16 입출력')):
+      name = label + ' · ' + precision
+      metric(name + ' CPU/FP64', cpu_case.get(side))
+      row = ((gpu.get(side) or {}).get('cases') or {}).get(case) or {}
+      metric(name + ' GPU/CPU', row.get('gpu_vs_cpu'))
+      metric(name + ' GPU/FP64', row.get('gpu_vs_fp64'))
+      metric(name + ' GPU/출력형 반올림 기준', row.get('gpu_vs_rounded_ref'))
+  return lines
+
+
 async def api_jetson_bundle(request):
   """One authenticated click: local snapshots and read-only SSH results in one ZIP."""
   check_request(request)
@@ -722,6 +750,7 @@ async def api_jetson_bundle(request):
       *isolated_conv_summary(cpu_n16.get('offline_managed_isolated_conv') or {}),
       'FP32 및 혼합 Conv 비교 단계: ' + str((cpu_n16.get('offline_mixed_conv') or {}).get('phase') or '기록 없음'),
       *isolated_conv_summary(cpu_n16.get('offline_mixed_conv') or {}),
+      *layernorm_summary(cpu_n16.get('offline_layernorm') or {}),
       '분할 단계별 시간(ms, 140프레임): ' + str(carrot_gpu.get('split_stage_ms') or '기존 기록에 없음'),
       '첫 프레임 왼쪽 엔진 시간(ms, FP16 플래그별): ' + str(precision_pair.get('first_frame_left_ms') or '미측정'),
       'FP16 끔 단독 시험 단계: ' + str((cpu_n16.get('offline_carrot_precision_off') or {}).get('phase') or '기록 없음'),
@@ -1361,8 +1390,11 @@ async def api_engine_experiment(request):
       status = await ssh_action(ssh_target, 'n16_partition_parity_status')
       key = {'n16_precision_pair': 'offline_carrot_precision_pair', 'n16_precision_off': 'offline_carrot_precision_off',
              'n16_boundary_trace': 'offline_carrot_left_trace', 'n16_encoder_trace': 'offline_carrot_encoder_trace',
-             'n16_conv_isolated': 'offline_managed_isolated_conv', 'n16_conv_mixed': 'offline_mixed_conv'}[selected]
+             'n16_conv_isolated': 'offline_managed_isolated_conv', 'n16_conv_mixed': 'offline_mixed_conv',
+             'n16_layernorm': 'offline_layernorm'}[selected]
       receipt = status.get(key) or {}
+      if selected == 'n16_layernorm':
+        receipt = {**receipt, 'comparison': layernorm_summary(receipt)}
       if selected in ('n16_conv_isolated', 'n16_conv_mixed'):
         receipt = {**receipt, 'comparison': isolated_conv_summary(receipt)}
       if selected == 'n16_conv_isolated':

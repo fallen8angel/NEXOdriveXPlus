@@ -490,11 +490,14 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize('preset,phases', [('conv-isolated', ['build_conv16', 'gpu_conv16', 'build_conv32', 'gpu_conv32']),
-                                          ('conv-mixed', ['build_conv32', 'gpu_control32', 'build_convmixed', 'gpu_convmixed'])])
+                                          ('conv-mixed', ['build_conv32', 'gpu_control32', 'build_convmixed', 'gpu_convmixed']),
+                                          ('layernorm-isolated', ['build_convmixed', 'gpu_norm_handoff', 'build_norm16', 'gpu_norm16',
+                                                                  'build_norm32', 'gpu_norm32', 'build_normmixed', 'gpu_normmixed'])])
 def test_isolated_conv_serial_work_does_not_build_whole_gpu_graph(tmp_path, monkeypatch, preset, phases):
   from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
   receipt = accepted()
   monkeypatch.setattr(split, 'load_registry', lambda: (SPEC, None))
+  kind = 'norm' if preset == 'layernorm-isolated' else 'conv'
   calls = []
   def fake(target, args, role, *a, **kw):
     calls.append(role)
@@ -504,7 +507,7 @@ def test_isolated_conv_serial_work_does_not_build_whole_gpu_graph(tmp_path, monk
     elif role == 'probe':
       result['plan'] = receipt['boundary_transport']
     elif role == 'trace_original':
-      result['isolated_conv_cpu'] = {'cases': []}
+      result[f'isolated_{kind}_cpu'] = {'cases': []}
     elif role.startswith('build_'):
       assert not list(tmp_path.glob('*.plan'))
       (tmp_path / (role.removeprefix('build_') + '.plan')).write_bytes(b'trial')
@@ -513,9 +516,9 @@ def test_isolated_conv_serial_work_does_not_build_whole_gpu_graph(tmp_path, monk
   report = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, (preset,))
   assert calls == ['reference', 'probe', 'trace_original', *phases]
   assert not list(tmp_path.glob('*.plan'))
-  assert report['phase'] == 'offline_gpu_isolated_conv_complete'
+  assert report['phase'] == f'offline_gpu_isolated_{kind}_complete'
   assert not report['gpu_inference_verified'] and not report['gpu_parity_verified'] and not report['production_activation_allowed']
-  assert classify_trial({**report, 'trace_targets': [preset]})['diagnosis_code'] == 'offline_gpu_isolated_conv_only'
+  assert classify_trial({**report, 'trace_targets': [preset]})['diagnosis_code'] == f'offline_gpu_isolated_{kind}_only'
 
 
 def test_isolated_preset_cannot_mix_with_other_trace_targets():

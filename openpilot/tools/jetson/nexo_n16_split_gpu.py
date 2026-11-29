@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 
 from openpilot.tools.jetson.engine_experiments import memory_snapshot
-from openpilot.tools.jetson.nexo_n16_conv_isolated import REPLAYS
+from openpilot.tools.jetson.nexo_n16_conv_isolated import NORM_PRESET, NORM_SIDES, REPLAYS
 from openpilot.tools.jetson.nexo_n16_cpu_precision import FRAMES, compare_sequence
 from openpilot.tools.jetson.nexo_n16_cpu_workers import ReferenceReplay, _cpu_child, isolated_phase
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
@@ -266,7 +266,7 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_p
     if role.startswith('build_'):
       side = 'left' if role in ('build_left_trace', 'build_left_no_fp16') else role.removeprefix('build_')
       options = {'carrot_profile': True} if carrot_profile else {}
-      if pace_plan_write or side in ('conv16', 'conv32', 'convmixed'):
+      if pace_plan_write or side in ('conv16', 'conv32', 'convmixed', *NORM_SIDES):
         options['pace_plan_write'] = True
       if role == 'build_left_no_fp16':
         if off_only:
@@ -276,6 +276,12 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_p
         options['disable_fp16'] = True
       result = build_half(stage, side, trt, mark, warnings, trace=role == 'build_left_trace', **options)
       result['worker_nice'] = worker_nice
+    elif role == 'gpu_norm_handoff':
+      from openpilot.tools.jetson.nexo_n16_layernorm import measure_gpu_handoff
+      result = measure_gpu_handoff(stage)
+    elif role.startswith('gpu_') and role.removeprefix('gpu_') in NORM_SIDES:
+      from openpilot.tools.jetson.nexo_n16_layernorm import replay_layernorm
+      result = replay_layernorm(stage, role.removeprefix('gpu_'))
     elif role in ('gpu_conv16', 'gpu_conv32', 'gpu_control32', 'gpu_convmixed'):
       from openpilot.tools.jetson.nexo_n16_conv_isolated import replay_isolated_conv
       result = (replay_isolated_conv(stage, 'conv32', save_control=True) if role == 'gpu_control32' else
@@ -325,15 +331,16 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
   conv_replays = REPLAYS.get(tuple(trace_targets or ()))
   if conv_replays:
     prepared = run(_cpu_child, ('trace_original', source, release, 360, stage, True, trace_targets), 'trace_original')
+    kind = 'norm' if tuple(trace_targets) == NORM_PRESET else 'conv'
     comparisons, builds = {}, {}
     for side, role in conv_replays:
       build = 'build_' + side
       builds[side] = run(gpu_child, (build, release, stage), build)
       comparisons[side] = run(gpu_child, (role, release, stage), role)
       (stage / (side + '.plan')).unlink()
-    return {'state': 'gpu_left_trace_complete', 'phase': 'offline_gpu_isolated_conv_complete',
-            'policy_scope': 'isolated_first_conv_only', 'trace_frame': 0,
-            'isolated_conv_cpu': prepared['isolated_conv_cpu'], 'isolated_conv_gpu': comparisons,
+    return {'state': 'gpu_left_trace_complete', 'phase': f'offline_gpu_isolated_{kind}_complete',
+            'policy_scope': f'isolated_first_{kind}_only', 'trace_frame': 0,
+            f'isolated_{kind}_cpu': prepared[f'isolated_{kind}_cpu'], f'isolated_{kind}_gpu': comparisons,
             'engines': builds, 'engine_build_attempted': True,
             'stage_controller_and_worker_rss_bytes_sampled': rss,
             'gpu_inference_verified': False, 'gpu_parity_verified': False,

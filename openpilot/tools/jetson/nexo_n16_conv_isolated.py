@@ -4,9 +4,12 @@ from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import compare_array, 
 PRESET = ('conv-isolated',)
 SIDES = ('conv16', 'conv32')
 MIXED_PRESET = ('conv-mixed',)
+NORM_PRESET = ('layernorm-isolated',)
+NORM_SIDES = ('norm16', 'norm32', 'normmixed')
 # (scratch ONNX/plan stem, replay phase); one plan is resident at a time.
 REPLAYS = {PRESET: (('conv16', 'gpu_conv16'), ('conv32', 'gpu_conv32')),
-           MIXED_PRESET: (('conv32', 'gpu_control32'), ('convmixed', 'gpu_convmixed'))}
+           MIXED_PRESET: (('conv32', 'gpu_control32'), ('convmixed', 'gpu_convmixed')),
+           NORM_PRESET: (('convmixed', 'gpu_norm_handoff'), *((side, 'gpu_' + side) for side in NORM_SIDES))}
 
 
 def independent_conv(x, weight, bias):
@@ -36,16 +39,12 @@ def independent_conv(x, weight, bias):
   return result.reshape(n, oh, ow, out).transpose(0, 3, 1, 2).copy()
 
 
-def prepare_isolated_conv(stage, *, mixed=False):
-  """Use the verified CPU trace's actual input; no modification of the left graph."""
-  import hashlib
+def stem_operands(model, stage, original):
+  """Validate the first Conv contract and read its observed ports and pinned constants."""
   import numpy as np
-  import onnx
-  from onnx import TensorProto as T, helper as h, numpy_helper
+  from onnx import TensorProto as T, helper as h
   from openpilot.tools.jetson.nexo_n16_gpu_trace import conv_precision_evidence, read_fp16_initializer
-  from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
 
-  model = onnx.load(stage / 'left.onnx', load_external_data=False)
   evidence = conv_precision_evidence(model)
   node = next(v for v in model.graph.node if v.name == evidence['producer'])
   attrs = evidence['attributes']
@@ -81,12 +80,49 @@ def prepare_isolated_conv(stage, *, mixed=False):
       or list(attrs.get('strides', [1, 1])) != kernel
       or list(attrs.get('kernel_shape', kernel)) != kernel):
     raise ValueError('Unsupported isolated Conv geometry')
-  original = load_arrays(stage / 'trace-original.npz')
   x, original_output = original[node.input[0]], original[node.output[0]]
   if (x.dtype != port_dtype or original_output.dtype != port_dtype
       or list(x.shape) != evidence['input']['shape']
       or list(original_output.shape) != evidence['output']['shape']):
     raise ValueError('Isolated Conv source input/output mismatch')
+  return evidence, x, original_output, weight, bias
+
+
+def write_scratch_conv(stage, side, x_shape, output_shape, weight, bias):
+  import numpy as np
+  import onnx
+  from onnx import TensorProto as T, helper as h, numpy_helper
+  kernel = list(weight.shape[2:])
+  dtype, tensor_type = (np.float16, T.FLOAT16) if side == 'conv16' else (np.float32, T.FLOAT)
+  output_type = T.FLOAT16 if side == 'convmixed' else tensor_type
+  nodes = [h.make_node('Conv', ['conv_input', 'weight', 'bias'],
+                       ['sum_fp32' if side == 'convmixed' else 'conv_output'],
+                       name='isolated_first_conv', kernel_shape=kernel, strides=kernel)]
+  if side == 'convmixed':
+    nodes.append(h.make_node('Cast', ['sum_fp32'], ['conv_output'], to=T.FLOAT16))
+  graph = h.make_graph(nodes, side, [h.make_tensor_value_info('conv_input', tensor_type, list(x_shape))],
+     [h.make_tensor_value_info('conv_output', output_type, list(output_shape))],
+     initializer=[numpy_helper.from_array(weight.astype(dtype), name='weight'),
+                  numpy_helper.from_array(bias.astype(dtype), name='bias')])
+  small = h.make_model(graph, ir_version=10, opset_imports=[h.make_opsetid('', 17)])
+  onnx.checker.check_model(small)
+  path = stage / (side + '.onnx')
+  if path.exists() or path.is_symlink():
+    raise ValueError('Refusing overwrite of isolated Conv graph')
+  onnx.save_model(small, path)
+  return path
+
+
+def prepare_isolated_conv(stage, *, mixed=False):
+  """Use the verified CPU trace's actual input; no modification of the left graph."""
+  import hashlib
+  import numpy as np
+  import onnx
+  from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
+
+  model = onnx.load(stage / 'left.onnx', load_external_data=False)
+  evidence, x, original_output, weight, bias = stem_operands(model, stage, load_arrays(stage / 'trace-original.npz'))
+  port_type = evidence['input']['dtype']
   # One real intermediate from the verified synthetic frame, plus one
   # deterministic nonuniform artificial tensor. Neither uses live cameras.
   probe = ((np.arange(x.size, dtype=np.int32) % 31 - 15).reshape(x.shape) / 16).astype(np.float16)
@@ -116,23 +152,8 @@ def prepare_isolated_conv(stage, *, mixed=False):
     if not np.array_equal(a, narrowed):
       archive[f'oracle32_{index}'] = independent_conv(a, weight, bias)
   for side in (*SIDES, 'convmixed') if mixed else SIDES:
-    dtype, tensor_type = (np.float16, T.FLOAT16) if side == 'conv16' else (np.float32, T.FLOAT)
-    output_type = T.FLOAT16 if side == 'convmixed' else tensor_type
-    nodes = [h.make_node('Conv', ['conv_input', 'weight', 'bias'],
-                         ['sum_fp32' if side == 'convmixed' else 'conv_output'],
-                         name='isolated_first_conv', kernel_shape=kernel, strides=kernel)]
-    if side == 'convmixed':
-      nodes.append(h.make_node('Cast', ['sum_fp32'], ['conv_output'], to=T.FLOAT16))
-    graph = h.make_graph(nodes, side, [h.make_tensor_value_info('conv_input', tensor_type, list(x.shape))],
-       [h.make_tensor_value_info('conv_output', output_type, list(original_output.shape))],
-       initializer=[numpy_helper.from_array(weight.astype(dtype), name='weight'),
-                    numpy_helper.from_array(bias.astype(dtype), name='bias')])
-    small = h.make_model(graph, ir_version=10, opset_imports=[h.make_opsetid('', 17)])
-    onnx.checker.check_model(small)
-    path = stage / (side + '.onnx')
-    if path.exists() or path.is_symlink():
-      raise ValueError('Refusing overwrite of isolated Conv graph')
-    onnx.save_model(small, path)
+    dtype = np.float16 if side == 'conv16' else np.float32
+    path = write_scratch_conv(stage, side, x.shape, original_output.shape, weight, bias)
     session = cpu_session(path)
     for index, a in enumerate(cases):
       ref = archive.get(f'oracle32_{index}', oracle[index]) if side != 'conv16' else oracle[index]

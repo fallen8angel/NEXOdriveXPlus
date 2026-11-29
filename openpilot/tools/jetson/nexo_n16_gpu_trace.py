@@ -292,8 +292,11 @@ def instrument(model, targets):
   graph = model.graph
   info = {v.name: v for v in [*graph.input, *graph.value_info, *graph.output]}
   producers = {name: node for node in graph.node for name in node.output if name}
-  from openpilot.tools.jetson.nexo_n16_conv_isolated import REPLAYS
-  if tuple(targets) in REPLAYS:
+  from openpilot.tools.jetson.nexo_n16_conv_isolated import NORM_PRESET, REPLAYS
+  if tuple(targets) == NORM_PRESET:
+    from openpilot.tools.jetson.nexo_n16_layernorm import norm_path
+    targets = [node.output[0] for node in norm_path(graph)]
+  elif tuple(targets) in REPLAYS:
     matches = [node for node in graph.node if node.name == 'node_conv2d' and node.op_type == 'Conv' and not node.domain]
     if len(matches) != 1 or not matches[0].output[0]:
       raise ValueError('Cannot identify N16 isolated Conv checkpoint')
