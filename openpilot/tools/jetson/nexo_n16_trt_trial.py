@@ -614,7 +614,11 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           partition_cut: int = 364, partition_stateful_cpu_only: bool = False, partition_gpu_parity: bool = False,
           on_progress=None, trace_targets=None, carrot_builder_profile: bool = False, detach_short=False,
           whole_carrot_probe: bool = False, parser_memory_probe: bool = False,
-          no_compilation_cache: bool = False):
+          no_compilation_cache: bool = False, memory_wait_s: int = 0):
+  from openpilot.tools.jetson.nexo_n16_memory_admission import (
+    START_MIN, RUNTIME_FLOOR, validate_wait, wait_for_reserve, blocked_report,
+  )
+  validate_wait(memory_wait_s, no_compilation_cache)
   if type(no_compilation_cache) is not bool or (no_compilation_cache and (
       parser_memory_probe or not whole_low_memory_profile(whole_carrot_probe, optimization_level, tactic_dram_mib))):
     raise ValueError('Compilation-cache experiment requires whole opt0/tactic256 without parser-only mode')
@@ -677,7 +681,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     on_progress('N16 preflight: checking Offroad, SSH, model and resource reserves')
   release, config, free, memory = readiness(
     guard, disk_min=CPU_PARITY_DISK_MIN if (partition_parity_only or partition_boundary_diagnose_only or partition_stateful_cpu_only) else DISK_MIN)
-  if low_memory and memory < 6 * 1024**3 + 512 * 1024**2:
+  if low_memory and not no_compilation_cache and memory < START_MIN:
     raise RuntimeError('Low-memory whole probe requires 6.5 GiB initial MemAvailable; do not stop protected services')
   cache = ROOT / 'cache'
   lockpath = cache / 'nexo-engine-preparation.lock'
@@ -685,6 +689,30 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     raise RuntimeError('Unsafe engine lock')
   with lockpath.open('a+b') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    admission = None
+    if no_compilation_cache:
+      if MEMORY_FLOOR != RUNTIME_FLOOR:
+        raise RuntimeError('N16 memory reserve contract changed')
+      if on_progress:
+        on_progress('N16 memory admission: observing natural headroom; no services or caches changed')
+      admission = wait_for_reserve(getattr(guard, 'live_state', guard), memory_wait_s)
+      if admission['status'] != 'start_reserve_observed':
+        return blocked_report(admission)
+      if ((ROOT / 'current').resolve() != release
+          or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config):
+        admission['status'] = 'blocked_installation_changed'
+        return blocked_report(admission)
+      if getattr(guard, 'live_state', guard)() is not True:
+        admission['status'] = 'blocked_offroad_guard'
+        return blocked_report(admission)
+      memory = mem_available()
+      free = shutil.disk_usage(cache).free
+      if memory < START_MIN or free < DISK_MIN:
+        admission.update(status='blocked_reserve_changed_before_launch',
+                         final_available_bytes=memory, final_free_disk_bytes=free,
+                         shortfall_bytes=max(0, START_MIN - memory))
+        return blocked_report(admission)
+      admission.update(final_available_bytes=memory, final_free_disk_bytes=free)
     stage = Path(tempfile.mkdtemp(prefix='nexo-n16-trial-', dir=cache))
     timeline = Timeline()
     report = {'state': 'running', 'phase': 'preflight', 'model_sha256': MODEL_SHA,
@@ -699,6 +727,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
               'partition_cut': partition_cut,
               'minimum_memory_available_bytes': memory,
               'vehicle_control_enabled': False, 'production_engine_published': False}
+    if admission is not None:
+      report['memory_admission'] = admission
     if partition_gpu_parity:
       report.update(workspace_mib=256, tactic_dram_mib=512, optimization_level=0, gpu_inference_verified=False,
                     gpu_parity_verified=False, engine_build_attempted=False, engine_build_timeout_s=TRIAL_TIMEOUT_S)
@@ -1060,6 +1090,8 @@ def main():
                       help='Scratch whole model and separate loader; requires --split-builder --workspace-mib 256 and opt3/tactic512 or opt0/tactic256')
   parser.add_argument('--whole-parser-memory-probe', action='store_true',
                       help='Parse and trim free libc heap pages, then stop without engine build; whole opt0/tactic256 only')
+  parser.add_argument('--whole-memory-wait-s', type=int, default=0,
+                      help='Observe naturally available RAM for up to 120 seconds before isolated compilation-cache build; no guard changes')
   parser.add_argument('--whole-no-compilation-cache', action='store_true',
                       help='Opt-in whole opt0/tactic256 experiment disabling only JIT compilation caching; existing guards remain')
   parser.add_argument('--partition-gpu-parity', action='store_true',
@@ -1084,7 +1116,7 @@ def main():
                    partition_gpu_parity=args.partition_gpu_parity, on_progress=progress, trace_targets=args.gpu_trace_left,
                    carrot_builder_profile=args.carrot_builder_profile, detach_short=args.detach_short,
                    whole_carrot_probe=args.whole_carrot_probe, parser_memory_probe=args.whole_parser_memory_probe,
-                   no_compilation_cache=args.whole_no_compilation_cache)
+                   no_compilation_cache=args.whole_no_compilation_cache, memory_wait_s=args.whole_memory_wait_s)
   print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
