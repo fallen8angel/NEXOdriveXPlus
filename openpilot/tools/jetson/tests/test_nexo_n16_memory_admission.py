@@ -72,3 +72,19 @@ def test_wait_does_not_change_other_profiles():
   validate_wait(0, False)
   with pytest.raises(ValueError, match='restricted'):
     validate_wait(5, False)
+
+
+def test_memory_admission_reports_progress_with_unchanged_safety():
+  messages = []
+  now = [0]
+  def sleep(seconds):
+    now[0] += seconds
+  out = wait_for_reserve(lambda: True, 5, read=lambda: sample(6791892992),
+                         clock=lambda: now[0], sleep=sleep, on_progress=messages.append)
+  assert out['status'] == 'blocked_memory_start_reserve'
+  assert out['samples'] == len(messages) == 2
+  assert 'remaining=5.0s' in messages[0]
+  assert 'remaining=0.0s' in messages[1]
+  assert 'shortfall=178.7 MiB' in messages[1]
+  assert out['start_reserve_bytes'] == START_MIN
+  assert out['runtime_floor_bytes'] == RUNTIME_FLOOR
