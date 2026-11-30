@@ -90,9 +90,13 @@ def validate_build_profile(workspace_mib: int | None, optimization_level: int) -
 
 def digest(path: Path) -> str:
   value = hashlib.sha256()
-  with path.open('rb') as source:
-    for block in iter(lambda: source.read(4 * 1024 * 1024), b''):
-      value.update(block)
+  # One reusable buffer, rather than allocating a fresh multi-MiB bytes
+  # object on every read of the 815 MB model.
+  buffer = bytearray(1024 * 1024)
+  view = memoryview(buffer)
+  with path.open('rb', buffering=0) as source:
+    while (count := source.readinto(buffer)):
+      value.update(view[:count])
   return value.hexdigest()
 
 
@@ -193,10 +197,16 @@ def prepare_onnx_separately(source: Path, output: Path, strip_tinygrad_ops, on_p
   mark('onnx_retype')
   strip_tinygrad_ops(model)
   patch_stateful_images(model)
-  mark('onnx_check')
-  onnx.checker.check_model(model, full_check=False)
+  # The object-form ONNX checker serializes the entire protobuf to bytes.
+  # Save once, release Python's large graph, then validate the actual file.
+  # The subprocess still exits before the TensorRT builder starts.
+  import gc
   mark('onnx_save')
   onnx.save(model, str(output))
+  del model
+  gc.collect()
+  mark('onnx_check_file')
+  onnx.checker.check_model(str(output), full_check=False)
   mark('onnx_prepatch_complete')
 
 
@@ -695,7 +705,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         raise RuntimeError('N16 memory reserve contract changed')
       if on_progress:
         on_progress('N16 memory admission: observing natural headroom; no services or caches changed')
-      admission = wait_for_reserve(getattr(guard, 'live_state', guard), memory_wait_s)
+      admission = wait_for_reserve(getattr(guard, 'live_state', guard), memory_wait_s,
+                                   on_progress=on_progress)
       if admission['status'] != 'start_reserve_observed':
         return blocked_report(admission)
       if ((ROOT / 'current').resolve() != release

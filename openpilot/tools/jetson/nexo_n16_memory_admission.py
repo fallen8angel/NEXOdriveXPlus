@@ -24,7 +24,8 @@ def snapshot():
   return meminfo_bytes(fields=FIELDS)
 
 
-def wait_for_reserve(guard, seconds=0, *, read=snapshot, clock=time.monotonic, sleep=time.sleep):
+def wait_for_reserve(guard, seconds=0, *, read=snapshot, clock=time.monotonic, sleep=time.sleep,
+                     on_progress=None):
   """Wait for naturally available RAM, checking the remote guard before each sample.
 
   The sampled reserve is not a guarantee of the next allocation or build success.
@@ -49,6 +50,13 @@ def wait_for_reserve(guard, seconds=0, *, read=snapshot, clock=time.monotonic, s
       status = 'blocked_memory_sample_invalid'
       break
     values.append(available)
+    if on_progress is not None:
+      elapsed = max(0.0, clock() - started)
+      remaining = max(0.0, deadline - clock())
+      shortfall = max(0, START_MIN - available)
+      on_progress(f'N16 memory admission: {elapsed:.1f}s/{seconds}s, remaining={remaining:.1f}s, '
+                  f'available={available / 1024**3:.3f} GiB, shortfall={shortfall / 1024**2:.1f} MiB, '
+                  f'sample={len(values)}')
     if available >= START_MIN:
       status = 'start_reserve_observed'
       break

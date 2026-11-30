@@ -89,7 +89,7 @@ def test_separate_onnx_preprocessor_keeps_graph_operations(tmp_path):
   onnx.save(original, str(source))
   phases = []
   prepare_onnx_separately(source, target, lambda model: None, on_phase=phases.append)
-  assert phases == ['onnx_load', 'onnx_retype', 'onnx_check', 'onnx_save', 'onnx_prepatch_complete']
+  assert phases == ['onnx_load', 'onnx_retype', 'onnx_save', 'onnx_check_file', 'onnx_prepatch_complete']
   patched = onnx.load(str(target))
   onnx.checker.check_model(patched)
   assert [n.op_type for n in patched.graph.node] == [n.op_type for n in original.graph.node]
@@ -275,3 +275,41 @@ def test_no_compilation_cache_rejects_nonisolated_or_parser_mode():
                 'optimization_level': 0, 'tactic_dram_mib': 256, 'parser_memory_probe': True}):
     with pytest.raises(ValueError, match='Compilation-cache experiment requires'):
       trial(guard, no_compilation_cache=True, **opts)
+
+
+def test_prepatch_checker_receives_saved_file_not_serialized_model(tmp_path, monkeypatch):
+  source, target = tmp_path / 'source.onnx', tmp_path / 'patched.onnx'
+  onnx.save(_sample_model(), str(source))
+  real_check = onnx.checker.check_model
+  calls = []
+  def check(path, **kwargs):
+    assert isinstance(path, str) and Path(path) == target
+    assert target.is_file()
+    calls.append(path)
+    return real_check(path, **kwargs)
+  monkeypatch.setattr(onnx.checker, 'check_model', check)
+  prepare_onnx_separately(source, target, lambda model: None)
+  assert calls == [str(target)]
+
+
+def test_prepatch_file_validation_failure_propagates(tmp_path, monkeypatch):
+  source, target = tmp_path / 'source.onnx', tmp_path / 'patched.onnx'
+  onnx.save(_sample_model(), str(source))
+  phases = []
+  def fail(path, **kwargs):
+    raise ValueError('invalid saved graph')
+  monkeypatch.setattr(onnx.checker, 'check_model', fail)
+  with pytest.raises(ValueError, match='invalid saved graph'):
+    prepare_onnx_separately(source, target, lambda model: None, on_phase=phases.append)
+  assert 'onnx_prepatch_complete' not in phases
+
+
+def test_digest_reusable_buffer_covers_partial_last_block(tmp_path):
+  import hashlib
+  from openpilot.tools.jetson.nexo_n16_trt_trial import digest
+  data = b'abc' * 400000 + b'end'
+  path = tmp_path / 'data'
+  path.write_bytes(data)
+  assert digest(path) == hashlib.sha256(data).hexdigest()
+  path.write_bytes(b'')
+  assert digest(path) == hashlib.sha256(b'').hexdigest()
