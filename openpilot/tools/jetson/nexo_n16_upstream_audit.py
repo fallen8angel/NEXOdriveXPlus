@@ -211,7 +211,7 @@ DIRECT_FLAGS = ('partition_plan_only', 'partition_extract_only', 'partition_pari
                 'partition_boundary_diagnose_only', 'partition_stateful_cpu_only', 'partition_gpu_parity')
 
 
-def direct_path_evidence(cache, *, native_probe=False, low_memory=False):
+def direct_path_evidence(cache, *, native_probe=False, low_memory=False, compilation_cache_probe=False):
   """Read a saved whole-model trial; distinguish build success from parity.
 
   Missing or incomplete evidence never authorizes another build. A historical
@@ -221,7 +221,8 @@ def direct_path_evidence(cache, *, native_probe=False, low_memory=False):
           'whole_engine_synthetic_verified': False, 'whole_engine_parity_verified': False,
           'production_activation_allowed': False, 'repeat_identical_build_recommended': False}
   try:
-    name = ('nexo-n16-whole-low-memory-probe-result.json' if low_memory else
+    name = ('nexo-n16-whole-no-compilation-cache-result.json' if compilation_cache_probe else
+            'nexo-n16-whole-low-memory-probe-result.json' if low_memory else
             'nexo-n16-whole-carrot-probe-result.json' if native_probe else DIRECT_RECEIPT)
     data = json.loads(read_bounded(cache / name, limit=1024 * 1024))
     if not isinstance(data, dict):
@@ -237,8 +238,14 @@ def direct_path_evidence(cache, *, native_probe=False, low_memory=False):
         or data.get('state') not in ('passed', 'failed', 'timed_out')
         or type(data.get('gpu_inference_verified')) is not bool):
       raise ValueError('Direct model, mode, guard or completion identity mismatch')
+    if compilation_cache_probe:
+      low_memory = True
+      if (data.get('no_compilation_cache') is not True or data.get('parser_memory_probe') is not False
+          or data.get('compilation_cache_disabled_verified') is not True):
+        raise ValueError('Compilation-cache effective flag not verified')
     if (native_probe or low_memory) and (data.get('whole_carrot_probe') is not True
-        or data.get('builder_profile') != ('whole_carrot_opt0_tactic256' if low_memory else 'whole_carrot_opt3_bounded')
+        or data.get('builder_profile') != ('whole_carrot_opt0_tactic256_no_compilation_cache' if compilation_cache_probe else
+                                           'whole_carrot_opt0_tactic256' if low_memory else 'whole_carrot_opt3_bounded')
         or data.get('gpu_parity_verified') is not False
         or data.get('production_activation_allowed') is not False
         or data.get('workspace_mib') != 256 or data.get('optimization_level') != (0 if low_memory else 3)
@@ -469,7 +476,9 @@ def native_route_benchmark(cache, vendor_verified, split):
   legacy_direct = direct_path_evidence(cache)
   native_direct = direct_path_evidence(cache, native_probe=True)
   low_direct = direct_path_evidence(cache, low_memory=True)
-  direct = (low_direct if low_direct['receipt_present'] else
+  cache_direct = direct_path_evidence(cache, compilation_cache_probe=True)
+  direct = (cache_direct if cache_direct['receipt_consistent'] else
+            low_direct if low_direct['receipt_present'] else
             native_direct if native_direct['receipt_present'] else legacy_direct)
   accumulation = accumulation_evidence(cache)
   legacy_memory = whole_memory_history(cache)
@@ -482,6 +491,8 @@ def native_route_benchmark(cache, vendor_verified, split):
     next_step = 'verify_installed_carrot_vendor_identity'
   elif direct['whole_engine_synthetic_verified']:
     next_step = 'design_guarded_whole_model_recurrent_parity_without_activation'
+  elif cache_direct['receipt_present']:
+    next_step = 'review_compilation_cache_experiment_no_identical_retry'
   elif parser_memory['receipt_consistent']:
     next_step = ('review_measured_heap_reclaim_before_designing_distinct_guarded_build'
                  if parser_memory['heap_reclaim_observed'] else
@@ -501,6 +512,7 @@ def native_route_benchmark(cache, vendor_verified, split):
                                 'workspace_max_mib': 4096, 'timing_cache': True},
     'nexo_direct': direct, 'nexo_legacy_direct': legacy_direct, 'nexo_native_probe': native_direct,
     'nexo_low_memory_probe': low_direct, 'parser_memory_probe': parser_memory,
+    'nexo_no_compilation_cache': cache_direct,
     'nexo_split': split, 'nexo_cpu_storage_sensitivity': accumulation,
     'whole_model_memory_history': {'legacy': legacy_memory, 'native_probe': native_memory, 'low_memory_probe': low_memory},
     'low_memory_experiment': {'profile': 'whole_carrot_opt0_tactic256', 'minimum_initial_ram_bytes': 6979321856,

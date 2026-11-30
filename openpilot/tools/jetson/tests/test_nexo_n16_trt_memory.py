@@ -15,11 +15,17 @@ def test_profile_bounds():
       validate_tactic_dram_mib(item)
 
 
-def fake_vendor(missing_pool=False, reject=False, version='10.3.0'):
+def fake_vendor(missing_pool=False, reject=False, version='10.3.0', reject_flag=False, lose_flag=False):
   class Config:
     max_aux_streams = 4
     def __init__(self):
       self.pools = {}
+      self.flags = set()
+    def set_flag(self, flag):
+      if not reject_flag:
+        self.flags.add(flag)
+    def get_flag(self, flag):
+      return flag in self.flags
     def set_memory_pool_limit(self, pool, size):
       if not reject:
         self.pools[pool] = size
@@ -37,13 +43,16 @@ def fake_vendor(missing_pool=False, reject=False, version='10.3.0'):
     def build_serialized_network(self, net, cfg):
       return {'threads': self.max_threads, 'pools': cfg.pools, 'aux': cfg.max_aux_streams}
   trt = SimpleNamespace(__version__=version, Builder=Builder,
-                        MemoryPoolType=SimpleNamespace(TACTIC_DRAM=None if missing_pool else 99))
+                        MemoryPoolType=SimpleNamespace(TACTIC_DRAM=None if missing_pool else 99),
+                        BuilderFlag=SimpleNamespace(DISABLE_COMPILATION_CACHE=17, DISABLE_TIMING_CACHE=18))
   vendor = SimpleNamespace(trt=trt)
   def build_engine():
     trt = vendor.trt
     builder = trt.Builder(None)
     network = builder.create_network(0)
     config = builder.create_builder_config()
+    if lose_flag:
+      config.flags.clear()
     return builder.build_serialized_network(network, config)
   vendor.build_engine = build_engine
   return vendor, trt
@@ -100,4 +109,33 @@ def test_low_memory_pool_is_explicit_and_read_back():
   with pytest.raises(RuntimeError, match='rejected'):
     with bounded_vendor_builder(vendor, 256, allow_low_memory=True):
       vendor.build_engine()
+  assert vendor.trt is original
+
+
+def test_compilation_cache_profile_verified_at_build_and_restored():
+  vendor, original = fake_vendor()
+  verified = []
+  with bounded_vendor_builder(vendor, 256, allow_low_memory=True, no_compilation_cache=True,
+                              on_verified=lambda: verified.append(True)):
+    assert vendor.build_engine()['threads'] == 1
+  assert verified == [True]
+  assert vendor.trt is original
+  assert vendor.build_engine()['threads'] == 8
+
+
+@pytest.mark.parametrize('options, reason', [({'reject_flag': True}, 'rejected DISABLE'),
+                                              ({'lose_flag': True}, 'flag lost')])
+def test_compilation_cache_flag_fail_closed(options, reason):
+  vendor, original = fake_vendor(**options)
+  with pytest.raises(RuntimeError, match=reason):
+    with bounded_vendor_builder(vendor, 256, allow_low_memory=True, no_compilation_cache=True):
+      vendor.build_engine()
+  assert vendor.trt is original
+
+
+def test_compilation_cache_not_available_in_ordinary_builder():
+  vendor, original = fake_vendor()
+  with pytest.raises(ValueError, match='explicit low-memory'):
+    with bounded_vendor_builder(vendor, 512, no_compilation_cache=True):
+      pass
   assert vendor.trt is original

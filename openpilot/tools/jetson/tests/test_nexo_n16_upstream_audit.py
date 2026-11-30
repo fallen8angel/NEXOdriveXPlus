@@ -390,3 +390,25 @@ def test_parser_heap_trim_receipt_is_not_engine_acceptance(tmp_path):
   record['parser_memory_trim']['rss_reduction_bytes'] = 31
   path.write_text(json.dumps(record))
   assert not audit.parser_memory_evidence(tmp_path)['receipt_consistent']
+
+
+def test_compilation_cache_receipt_is_separate_and_requires_verified_flag(tmp_path):
+  old = tmp_path / 'nexo-n16-whole-low-memory-probe-result.json'
+  old.write_text(json.dumps({**direct_receipt(), 'whole_carrot_probe': True,
+    'builder_profile': 'whole_carrot_opt0_tactic256', 'tactic_dram_mib': 256,
+    'gpu_parity_verified': False, 'production_activation_allowed': False}))
+  before = old.read_bytes()
+  path = tmp_path / 'nexo-n16-whole-no-compilation-cache-result.json'
+  record = {**direct_receipt(), 'whole_carrot_probe': True, 'no_compilation_cache': True,
+            'parser_memory_probe': False, 'compilation_cache_disabled_verified': True,
+            'builder_profile': 'whole_carrot_opt0_tactic256_no_compilation_cache',
+            'tactic_dram_mib': 256, 'gpu_parity_verified': False, 'production_activation_allowed': False}
+  path.write_text(json.dumps(record))
+  out = audit.native_route_benchmark(tmp_path, True, {})
+  assert out['nexo_no_compilation_cache']['receipt_consistent']
+  assert out['next_step'] == 'review_compilation_cache_experiment_no_identical_retry'
+  assert not out['automatic_build_allowed']
+  assert not out['production_activation_allowed']
+  path.write_text(json.dumps({**record, 'compilation_cache_disabled_verified': False}))
+  assert not audit.direct_path_evidence(tmp_path, compilation_cache_probe=True)['receipt_consistent']
+  assert old.read_bytes() == before
