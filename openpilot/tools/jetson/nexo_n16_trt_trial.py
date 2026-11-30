@@ -411,7 +411,8 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
             partition_parity_only: bool = False, partition_boundary_diagnose_only: bool = False,
             partition_cut: int = 364, partition_stateful_cpu_only: bool = False, partition_gpu_parity: bool = False, trace_targets=(),
              carrot_builder_profile: bool = False, whole_carrot_probe: bool = False,
-             parser_memory_probe: bool = False, no_compilation_cache: bool = False):
+             parser_memory_probe: bool = False, no_compilation_cache: bool = False,
+             reuse_checked_prepatch: bool = False):
   os.setsid()
   if tactic_dram_mib is not None:
     os.environ.setdefault('CUDA_MODULE_LOADING', 'LAZY')
@@ -512,7 +513,15 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
       status.update(run_boundary_diagnosis(
         release, stage, boundary_phase, cut=partition_cut))
       return
-    if split_builder:
+    if reuse_checked_prepatch:
+      from openpilot.tools.jetson.nexo_n16_prepatch_cache import stage_checked
+      verify_whole_vendor(release)
+      status.update(phase='verify_reused_prepatch', split_builder=True, checked_prepatch_reused=False)
+      _store(stage / 'result.json', status)
+      prepatched = stage_checked(ROOT / 'cache', stage, digest)
+      status.update(checked_prepatch_reused=True, cpu_prepatch_skipped=True)
+      _store(stage / 'result.json', status)
+    elif split_builder:
       status.update(phase='onnx_patch_separate_process', split_builder=True)
       _store(stage / 'result.json', status)
       subprocess_worker = multiprocessing.get_context('spawn').Process(
@@ -666,7 +675,11 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           on_progress=None, trace_targets=None, carrot_builder_profile: bool = False, detach_short=False,
           whole_carrot_probe: bool = False, parser_memory_probe: bool = False,
           no_compilation_cache: bool = False, memory_wait_s: int = 0,
-          prepatch_only: bool = False):
+          prepatch_only: bool = False, retain_checked_prepatch: bool = False,
+          reuse_checked_prepatch: bool = False):
+  from openpilot.tools.jetson.nexo_n16_prepatch_cache import validate_options
+  validate_options(retain_checked_prepatch, reuse_checked_prepatch, prepatch_only=prepatch_only,
+                   no_compilation_cache=no_compilation_cache)
   validate_prepatch_only(prepatch_only, incompatible=any((whole_carrot_probe, parser_memory_probe,
     no_compilation_cache, memory_wait_s, split_builder, workspace_mib is not None, optimization_level != 3,
     tactic_dram_mib is not None, partition_plan_only, partition_extract_only, partition_parity_only,
@@ -748,6 +761,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
   with lockpath.open('a+b') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     admission = None
+    if retain_checked_prepatch:
+      from openpilot.tools.jetson.nexo_n16_prepatch_cache import SLOT
+      if (cache / SLOT).exists() or (cache / SLOT).is_symlink():
+        raise ValueError('Checked N16 ONNX slot already exists; refusing overwrite')
     if no_compilation_cache:
       if MEMORY_FLOOR != RUNTIME_FLOOR:
         raise RuntimeError('N16 memory reserve contract changed')
@@ -845,6 +862,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                        cache / 'nexo-n16-partition-boundary-diagnosis-memory.json' if partition_boundary_diagnose_only else TIMELINE)
     if whole_carrot_probe:
       stem = ('nexo-n16-whole-parser-memory-probe' if parser_memory_probe else
+              'nexo-n16-whole-reused-prepatch' if reuse_checked_prepatch else
               'nexo-n16-whole-no-compilation-cache' if no_compilation_cache else
               'nexo-n16-whole-low-memory-probe' if low_memory else 'nexo-n16-whole-carrot-probe')
       target = cache / (stem + '-result.json')
@@ -856,9 +874,12 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       if no_compilation_cache:
         report.update(builder_profile='whole_carrot_opt0_tactic256_no_compilation_cache',
                       no_compilation_cache=True, compilation_cache_disabled_verified=False)
+    if reuse_checked_prepatch:
+      report.update(checked_prepatch_reuse_requested=True, checked_prepatch_reused=False)
     if prepatch_only:
-      target = cache / 'nexo-n16-cpu-prepatch-result.json'
-      timeline_target = cache / 'nexo-n16-cpu-prepatch-memory.json'
+      stem = 'nexo-n16-cpu-retain-prepatch' if retain_checked_prepatch else 'nexo-n16-cpu-prepatch'
+      target = cache / (stem + '-result.json')
+      timeline_target = cache / (stem + '-memory.json')
       report.update(prepatch_only=True, engine_build_attempted=False,
                     gpu_inference_verified=False, gpu_parity_verified=False,
                     production_activation_allowed=False, cpu_entry_reserve_bytes=MEMORY_MIN,
@@ -904,7 +925,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                             partition_parity_only, partition_boundary_diagnose_only,
                             partition_cut, partition_stateful_cpu_only, partition_gpu_parity, trace_targets)
                             + ((carrot_builder_profile, whole_carrot_probe, parser_memory_probe)
-                               + ((True,) if no_compilation_cache else ()) if whole_carrot_probe
+                               + ((True, True) if reuse_checked_prepatch else (True,) if no_compilation_cache else ()) if whole_carrot_probe
                                else (True,) if carrot_builder_profile else ()))
     try:
       if detach_short:
@@ -1003,6 +1024,16 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config):
         raise RuntimeError('Selected Jetson installation changed at completion')
       report.update(json.loads((stage / 'result.json').read_text()))
+      if retain_checked_prepatch:
+        if report.get('state') != 'cpu_prepatch_complete':
+          raise RuntimeError('No successful CPU prepatch to retain')
+        from openpilot.tools.jetson.nexo_n16_prepatch_cache import retain_checked
+        def retention_guard():
+          return (checked_state() is True and (ROOT / 'current').resolve() == release
+                  and (ROOT / 'updates/nexo-ncm.json').read_bytes() == config
+                  and mem_available() >= MEMORY_FLOOR and shutil.disk_usage(cache).free >= DISK_FLOOR
+                  and time.monotonic() <= until)
+        report['checked_prepatch'] = retain_checked(cache, stage, report['prepatch_receipt'], digest, retention_guard)
       if sequence_trial:
         report['frame_progress'] = cpu_frame_progress(report['phase'], first_frame_only=bool(trace_targets))
       if partition_extract_only:
@@ -1127,6 +1158,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report.update(gpu_parity_verified=False, production_activation_allowed=False)
       shutil.rmtree(stage)
       report.update(artifacts_deleted=True, production_engine_published=False)
+      if retain_checked_prepatch:
+        report['artifacts_deleted'] = not bool(report.get('checked_prepatch', {}).get('retained'))
+        report['scratch_artifacts_deleted'] = True
       report['diagnosis'] = classify_trial(report)
       report['feasibility'] = assess_feasibility(report, timeline.export())
       report['hud_observer'] = hud_observer_contract(report)
@@ -1165,6 +1199,10 @@ def main():
                       help='Scratch whole model and separate loader; requires --split-builder --workspace-mib 256 and opt3/tactic512 or opt0/tactic256')
   parser.add_argument('--whole-prepatch-only', action='store_true',
                       help='Isolated CPU-only ONNX preprocessing measurement; no engine or GPU options')
+  parser.add_argument('--retain-checked-prepatch', action='store_true',
+                      help='Retain the exact checked CPU-only ONNX in a single private offline slot')
+  parser.add_argument('--reuse-checked-prepatch', action='store_true',
+                      help='Use verified offline ONNX instead of patch subprocess in isolated no-compilation-cache trial')
   parser.add_argument('--whole-parser-memory-probe', action='store_true',
                       help='Parse and trim free libc heap pages, then stop without engine build; whole opt0/tactic256 only')
   parser.add_argument('--whole-memory-wait-s', type=int, default=0,
@@ -1194,7 +1232,8 @@ def main():
                    carrot_builder_profile=args.carrot_builder_profile, detach_short=args.detach_short,
                    whole_carrot_probe=args.whole_carrot_probe, parser_memory_probe=args.whole_parser_memory_probe,
                    no_compilation_cache=args.whole_no_compilation_cache, memory_wait_s=args.whole_memory_wait_s,
-                   prepatch_only=args.whole_prepatch_only)
+                   prepatch_only=args.whole_prepatch_only, retain_checked_prepatch=args.retain_checked_prepatch,
+                   reuse_checked_prepatch=args.reuse_checked_prepatch)
   print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
