@@ -258,6 +258,10 @@ def classify_trial(result: dict | None) -> dict:
   reason = str(value.get('error') or '')[:320].lower()
   if state == 'passed' and value.get('gpu_inference_verified') is True:
     code = 'synthetic_only'
+  elif (state == 'parser_memory_probe_complete' and value.get('phase') == state
+        and value.get('parser_memory_probe') is True and value.get('engine_build_attempted') is False
+        and value.get('gpu_inference_verified') is False):
+    code = 'parser_heap_trim_measured_no_build'
   elif value.get('phase') == 'offline_cpu_precision_accumulation_complete' and state == 'cpu_precision_accumulation_complete':
     code = 'cpu_precision_accumulation_only'
   elif value.get('phase') == 'offline_cpu_precision_rounding_complete' and state == 'cpu_precision_rounding_complete':

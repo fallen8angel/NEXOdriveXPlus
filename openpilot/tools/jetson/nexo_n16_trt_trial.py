@@ -318,7 +318,8 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
     _store(stage / 'result.json', status)
 
 
-def _whole_builder_child(release, stage, plan, prepatched, status, optimization_level=3, tactic_dram_mib=512):
+def _whole_builder_child(release, stage, plan, prepatched, status, optimization_level=3, tactic_dram_mib=512,
+                         parser_memory_probe=False):
   # Inherit the enclosing trial's process group and watchdog; never create a
   # separate session. Exit before the engine loader imports TensorRT.
   try:
@@ -327,6 +328,16 @@ def _whole_builder_child(release, stage, plan, prepatched, status, optimization_
     verify_whole_vendor(release)
     validate_whole_carrot_mode(True, split_builder=True, workspace_mib=256,
                               optimization_level=optimization_level, tactic_dram_mib=tactic_dram_mib, other_mode=False)
+    if parser_memory_probe:
+      from openpilot.tools.jetson.nexo_n16_parser_memory import run_parser_probe
+      if not whole_low_memory_profile(True, optimization_level, tactic_dram_mib):
+        raise ValueError('Parser memory probe requires whole opt0/tactic256')
+      def parser_phase(phase):
+        status.update(phase=phase, engine_build_attempted=False)
+        _store(stage / 'result.json', status)
+      status.update(run_parser_probe(_vendor(release, prepatched=prepatched), prepatched, parser_phase))
+      _store(stage / 'result.json', status)
+      return
     _build_whole_plan(release, stage, plan, prepatched, 256 * 1024**2, optimization_level, True,
                       tactic_dram_mib, status, isolated=True)
   except BaseException as error:
@@ -340,7 +351,8 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
             partition_plan_only: bool = False, partition_extract_only: bool = False,
             partition_parity_only: bool = False, partition_boundary_diagnose_only: bool = False,
             partition_cut: int = 364, partition_stateful_cpu_only: bool = False, partition_gpu_parity: bool = False, trace_targets=(),
-             carrot_builder_profile: bool = False, whole_carrot_probe: bool = False):
+             carrot_builder_profile: bool = False, whole_carrot_probe: bool = False,
+             parser_memory_probe: bool = False):
   os.setsid()
   if tactic_dram_mib is not None:
     os.environ.setdefault('CUDA_MODULE_LOADING', 'LAZY')
@@ -463,7 +475,7 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
       _store(stage / 'result.json', status)
       build_child = multiprocessing.get_context('spawn').Process(
         target=_whole_builder_child, args=(release, stage, plan, prepatched, status,
-                                          optimization_level, tactic_dram_mib))
+                                          optimization_level, tactic_dram_mib, parser_memory_probe))
       build_child.start()
       build_child.join()
       status.update(read_report(stage / 'result.json'))
@@ -471,6 +483,13 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
       build_child.close()
       if exitcode != 0:
         raise RuntimeError('Isolated whole Carrot builder failed: ' + str(status.get('error', exitcode))[:500])
+      if parser_memory_probe:
+        if (status.get('state') != 'parser_memory_probe_complete'
+            or status.get('engine_build_attempted') is not False or plan.exists()
+            or status.get('gpu_inference_verified') is not False):
+          raise RuntimeError('Parser-only experiment did not prove no-build completion')
+        _store(stage / 'result.json', status)
+        return
       receipt = read_report(stage / 'whole-plan-result.json')
       verify_whole_plan_receipt(plan, receipt)
       status.update(phase='whole_carrot_engine_load', whole_plan_built=True,
@@ -583,7 +602,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           partition_parity_only: bool = False, partition_boundary_diagnose_only: bool = False,
           partition_cut: int = 364, partition_stateful_cpu_only: bool = False, partition_gpu_parity: bool = False,
           on_progress=None, trace_targets=None, carrot_builder_profile: bool = False, detach_short=False,
-          whole_carrot_probe: bool = False):
+          whole_carrot_probe: bool = False, parser_memory_probe: bool = False):
+  if type(parser_memory_probe) is not bool or (parser_memory_probe and not whole_low_memory_profile(
+      whole_carrot_probe, optimization_level, tactic_dram_mib)):
+    raise ValueError('Parser memory probe requires whole opt0/tactic256')
   validate_whole_carrot_mode(whole_carrot_probe, split_builder=split_builder, workspace_mib=workspace_mib,
                             optimization_level=optimization_level, tactic_dram_mib=tactic_dram_mib,
                             other_mode=any((partition_plan_only, partition_extract_only, partition_parity_only,
@@ -718,11 +740,12 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                        cache / 'nexo-n16-partition-cpu-parity-memory.json' if partition_parity_only else
                        cache / 'nexo-n16-partition-boundary-diagnosis-memory.json' if partition_boundary_diagnose_only else TIMELINE)
     if whole_carrot_probe:
-      stem = 'nexo-n16-whole-low-memory-probe' if low_memory else 'nexo-n16-whole-carrot-probe'
+      stem = ('nexo-n16-whole-parser-memory-probe' if parser_memory_probe else
+              'nexo-n16-whole-low-memory-probe' if low_memory else 'nexo-n16-whole-carrot-probe')
       target = cache / (stem + '-result.json')
       timeline_target = cache / (stem + '-memory.json')
       report.update(builder_profile='whole_carrot_opt0_tactic256' if low_memory else 'whole_carrot_opt3_bounded',
-                    whole_carrot_probe=True,
+                    whole_carrot_probe=True, parser_memory_probe=parser_memory_probe,
                     engine_build_attempted=False, gpu_inference_verified=False, gpu_parity_verified=False,
                     production_activation_allowed=False, timing_cache_scope='private_scratch_no_reuse')
     # Preflight inventories existing credentials. Periodic and final GPU checks
@@ -764,7 +787,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                             tactic_dram_mib, partition_plan_only, partition_extract_only,
                             partition_parity_only, partition_boundary_diagnose_only,
                             partition_cut, partition_stateful_cpu_only, partition_gpu_parity, trace_targets)
-                            + ((carrot_builder_profile, whole_carrot_probe) if whole_carrot_probe else (True,) if carrot_builder_profile else ()))
+                            + ((carrot_builder_profile, whole_carrot_probe, parser_memory_probe) if whole_carrot_probe
+                               else (True,) if carrot_builder_profile else ()))
     try:
       if detach_short:
         os.setsid()
@@ -1011,6 +1035,8 @@ def main():
                       help='Use upstream TRT10 weak FP16/opt3 with NEXO memory guards; existing N16 only, no publication')
   parser.add_argument('--whole-carrot-probe', action='store_true',
                       help='Scratch whole model and separate loader; requires --split-builder --workspace-mib 256 and opt3/tactic512 or opt0/tactic256')
+  parser.add_argument('--whole-parser-memory-probe', action='store_true',
+                      help='Parse and trim free libc heap pages, then stop without engine build; whole opt0/tactic256 only')
   parser.add_argument('--partition-gpu-parity', action='store_true',
                       help='Offroad synthetic GPU trial using the accepted CPU cut 360; scratch engines only')
   parser.add_argument('--partition-stateful-cpu-only', action='store_true',
@@ -1032,7 +1058,7 @@ def main():
                    partition_stateful_cpu_only=args.partition_stateful_cpu_only,
                    partition_gpu_parity=args.partition_gpu_parity, on_progress=progress, trace_targets=args.gpu_trace_left,
                    carrot_builder_profile=args.carrot_builder_profile, detach_short=args.detach_short,
-                   whole_carrot_probe=args.whole_carrot_probe)
+                   whole_carrot_probe=args.whole_carrot_probe, parser_memory_probe=args.whole_parser_memory_probe)
   print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

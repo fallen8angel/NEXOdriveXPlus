@@ -361,3 +361,32 @@ def test_low_memory_receipt_does_not_replace_native_receipt_on_disk(tmp_path):
   assert old.read_bytes() == before
   low.write_text(json.dumps({**record, 'tactic_dram_mib': 512}))
   assert not audit.direct_path_evidence(tmp_path, low_memory=True)['receipt_consistent']
+
+
+def test_parser_heap_trim_receipt_is_not_engine_acceptance(tmp_path):
+  path = tmp_path / 'nexo-n16-whole-parser-memory-probe-result.json'
+  record = {**direct_receipt(), 'state': 'parser_memory_probe_complete',
+    'phase': 'parser_memory_probe_complete', 'parser_memory_probe': True,
+    'whole_carrot_probe': True, 'tactic_dram_mib': 256, 'optimization_level': 0,
+    'engine_build_attempted': False, 'gpu_parity_verified': False,
+    'production_activation_allowed': False, 'ssh_guard': {'offroad_allowed': True},
+    'host_fingerprint': {'engine_transfer_approved': False},
+    'parser_memory_trim': {'before': {'VmRSS_bytes': 200, 'MemAvailable_bytes': 300},
+      'after': {'VmRSS_bytes': 170, 'MemAvailable_bytes': 325},
+      'rss_reduction_bytes': 30, 'memavailable_change_bytes': 25, 'malloc_trim_return': 1,
+      'live_weights_modified': False, 'cuda_peak_measured': False,
+      'full_build_memory_savings_proven': False}}
+  path.write_text(json.dumps(record))
+  result = audit.native_route_benchmark(tmp_path, True, {})
+  assert result['parser_memory_probe']['receipt_consistent']
+  assert result['parser_memory_probe']['heap_reclaim_observed']
+  assert result['next_step'] == 'review_measured_heap_reclaim_before_designing_distinct_guarded_build'
+  assert not result['automatic_build_allowed']
+  assert not result['production_activation_allowed']
+  for change in ({'engine_build_attempted': True}, {'gpu_inference_verified': True},
+                 {'ssh_guard': {}}, {'production_activation_allowed': True}):
+    path.write_text(json.dumps({**record, **change}))
+    assert not audit.parser_memory_evidence(tmp_path)['receipt_consistent']
+  record['parser_memory_trim']['rss_reduction_bytes'] = 31
+  path.write_text(json.dumps(record))
+  assert not audit.parser_memory_evidence(tmp_path)['receipt_consistent']
