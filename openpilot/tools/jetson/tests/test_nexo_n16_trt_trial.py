@@ -263,3 +263,15 @@ def test_parser_probe_rejects_wrong_profile_before_device_access():
                     'workspace_mib': 256, 'optimization_level': 3, 'tactic_dram_mib': 512}):
     with pytest.raises(ValueError, match='Parser memory probe requires'):
       trial(guard, parser_memory_probe=True, **opts)
+
+
+def test_no_compilation_cache_rejects_nonisolated_or_parser_mode():
+  from openpilot.tools.jetson.nexo_n16_trt_trial import trial
+  def guard():
+    pytest.fail('invalid compilation-cache profile must not touch device')
+  for opts in ({}, {'whole_carrot_probe': True, 'split_builder': True,
+                    'workspace_mib': 256, 'optimization_level': 3, 'tactic_dram_mib': 512},
+               {'whole_carrot_probe': True, 'split_builder': True, 'workspace_mib': 256,
+                'optimization_level': 0, 'tactic_dram_mib': 256, 'parser_memory_probe': True}):
+    with pytest.raises(ValueError, match='Compilation-cache experiment requires'):
+      trial(guard, no_compilation_cache=True, **opts)

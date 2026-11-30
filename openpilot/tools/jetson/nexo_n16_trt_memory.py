@@ -16,8 +16,9 @@ def validate_tactic_dram_mib(value, *, allow_low_memory=False):
 
 
 class _BoundedBuilder:
-  def __init__(self, native, trt, limit):
+  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None):
     self._native, self._trt, self._limit = native, trt, limit
+    self._no_compilation_cache, self._on_verified = no_compilation_cache, on_verified
     if not hasattr(native, 'max_threads'):
       raise RuntimeError('TensorRT Builder.max_threads unavailable')
     native.max_threads = 1
@@ -39,7 +40,26 @@ class _BoundedBuilder:
     config.max_aux_streams = 0
     if config.max_aux_streams != 0:
       raise RuntimeError('TensorRT rejected max_aux_streams=0')
+    if self._no_compilation_cache:
+      flag = getattr(getattr(self._trt, 'BuilderFlag', None), 'DISABLE_COMPILATION_CACHE', None)
+      if flag is None or not callable(getattr(config, 'set_flag', None)) or not callable(getattr(config, 'get_flag', None)):
+        raise RuntimeError('TensorRT compilation-cache flag API unavailable')
+      config.set_flag(flag)
+      if not config.get_flag(flag):
+        raise RuntimeError('TensorRT rejected DISABLE_COMPILATION_CACHE')
     return config
+
+  def build_serialized_network(self, network, config):
+    if self._no_compilation_cache:
+      flag = self._trt.BuilderFlag.DISABLE_COMPILATION_CACHE
+      if not config.get_flag(flag):
+        raise RuntimeError('Compilation-cache flag lost before build')
+      timing_off = getattr(self._trt.BuilderFlag, 'DISABLE_TIMING_CACHE', None)
+      if timing_off is None or config.get_flag(timing_off):
+        raise RuntimeError('Timing-cache state unavailable or disabled; experiment must isolate compilation cache')
+      if self._on_verified is not None:
+        self._on_verified()
+    return self._native.build_serialized_network(network, config)
 
   def __getattr__(self, name):
     return getattr(self._native, name)
@@ -48,18 +68,23 @@ class _BoundedBuilder:
 class _TrtView:
   """Override only the pinned vendor module's TRT reference in this worker."""
 
-  def __init__(self, module, limit):
+  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None):
     self._module, self._limit = module, limit
+    self._no_compilation_cache, self._on_verified = no_compilation_cache, on_verified
 
   def Builder(self, *args, **kwargs):
-    return _BoundedBuilder(self._module.Builder(*args, **kwargs), self._module, self._limit)
+    return _BoundedBuilder(self._module.Builder(*args, **kwargs), self._module, self._limit,
+                           self._no_compilation_cache, self._on_verified)
 
   def __getattr__(self, name):
     return getattr(self._module, name)
 
 
 @contextmanager
-def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False):
+def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
+                           no_compilation_cache=False, on_verified=None):
+  if type(no_compilation_cache) is not bool or (no_compilation_cache and (allow_low_memory is not True or tactic_dram_mib != 256)):
+    raise ValueError('Compilation-cache experiment requires explicit low-memory tactic256')
   limit = validate_tactic_dram_mib(tactic_dram_mib, allow_low_memory=allow_low_memory)
   if limit is None:
     raise ValueError('Explicit tactic DRAM limit required')
@@ -72,7 +97,7 @@ def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False):
   original = vendor.trt
   if getattr(original, '__version__', None) != '10.3.0':
     raise RuntimeError('Requires pinned TensorRT 10.3.0')
-  vendor.trt = _TrtView(original, limit)
+  vendor.trt = _TrtView(original, limit, no_compilation_cache, on_verified)
   try:
     yield
   finally:
