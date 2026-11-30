@@ -313,3 +313,38 @@ def test_digest_reusable_buffer_covers_partial_last_block(tmp_path):
   assert digest(path) == hashlib.sha256(data).hexdigest()
   path.write_bytes(b'')
   assert digest(path) == hashlib.sha256(b'').hexdigest()
+
+
+def test_prepatch_only_rejects_all_builder_modes_before_device_access():
+  from openpilot.tools.jetson.nexo_n16_trt_trial import trial
+  def guard():
+    pytest.fail('invalid prepatch-only options must not access device')
+  for opts in ({'whole_carrot_probe': True}, {'split_builder': True}, {'workspace_mib': 256},
+               {'optimization_level': 0}, {'tactic_dram_mib': 512},
+               {'partition_gpu_parity': True}, {'no_compilation_cache': True},
+               {'parser_memory_probe': True}, {'memory_wait_s': 120}):
+    with pytest.raises(ValueError, match='CPU prepatch-only'):
+      trial(guard, prepatch_only=True, **opts)
+
+
+def test_prepatch_only_worker_never_enters_builder(tmp_path, monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_trt_trial as m
+  from openpilot.tools.jetson.nexo_n16_diagnostics import classify_trial
+  monkeypatch.setattr(m.os, 'setsid', lambda: None)
+  monkeypatch.setattr(m, 'verify_whole_vendor', lambda _: None)
+  monkeypatch.setattr(m, 'digest', lambda _: m.MODEL_SHA)
+  def unexpected(*args, **kwargs):
+    pytest.fail('CPU-only prepatch must never build')
+  monkeypatch.setattr(m, '_build_whole_plan', unexpected)
+  monkeypatch.setattr(m, '_whole_builder_child', unexpected)
+  def patch(release, stage, measure_memory=False):
+    assert measure_memory is True
+    m.save_json(stage / 'prepatch-status.json', {
+      'ok': True, 'onnx_file_checked': True, 'engine_build_attempted': False})
+  monkeypatch.setattr(m, '_prepatch_worker', patch)
+  m._prepatch_only_worker(tmp_path, tmp_path)
+  out = m.read_report(tmp_path / 'result.json')
+  assert out['state'] == 'cpu_prepatch_complete'
+  assert out['gpu_inference_verified'] is out['engine_build_attempted'] is False
+  assert out['production_activation_allowed'] is False
+  assert classify_trial(out)['diagnosis_code'] == 'cpu_prepatch_only_checked_no_build'

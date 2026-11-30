@@ -210,24 +210,65 @@ def prepare_onnx_separately(source: Path, output: Path, strip_tinygrad_ops, on_p
   mark('onnx_prepatch_complete')
 
 
-def _prepatch_worker(release: Path, stage: Path):
+def _prepatch_worker(release: Path, stage: Path, measure_memory=False):
   """CPU-only ONNX rewrite. Exits before TensorRT is imported in build worker."""
   output = stage / 'n16-prepatched.onnx'
   try:
     sys.path.insert(0, str(release / 'carrot-server/third_party/jetlink'))
     from jetlink.onnx_patch import strip_tinygrad_ops
-    prepare_onnx_separately(
-      N16_SOURCE, output, strip_tinygrad_ops,
-      on_phase=lambda phase: save_json(stage / 'prepatch-phase.json', {'phase': phase}))
+    observations = []
+    def phase_sample(phase):
+      save_json(stage / 'prepatch-phase.json', {'phase': phase})
+      if measure_memory:
+        import resource
+        from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+        observations.append({'phase': phase, 'monotonic_s': time.monotonic(),
+                             'process_peak_rss_bytes': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+                             **meminfo_bytes(fields=('MemAvailable',))})
+    prepare_onnx_separately(N16_SOURCE, output, strip_tinygrad_ops, on_phase=phase_sample)
     if output.is_symlink() or not 100_000_000 <= output.stat().st_size <= 2_000_000_000:
       raise ValueError('Prepatched ONNX file size outside bounded trial profile')
-    save_json(stage / 'prepatch-status.json', {'ok': True, 'bytes': output.stat().st_size,
-                                               'source_model_sha256': MODEL_SHA})
+    receipt = {'ok': True, 'bytes': output.stat().st_size, 'source_model_sha256': MODEL_SHA}
+    if measure_memory:
+      receipt.update(phase_memory=observations, patched_sha256=digest(output),
+                     onnx_file_checked=True, engine_build_attempted=False)
+    save_json(stage / 'prepatch-status.json', receipt)
   except BaseException as error:
     save_json(stage / 'prepatch-status.json', {'ok': False,
                                                'error': f'{type(error).__name__}: {error}'[:500]})
     raise
 
+
+
+def validate_prepatch_only(enabled, *, incompatible):
+  if type(enabled) is not bool or (enabled and incompatible):
+    raise ValueError('CPU prepatch-only cannot combine with engine or partition options')
+
+
+def _prepatch_only_worker(release, stage):
+  """No TensorRT import or builder path; output is deleted by guarded parent."""
+  os.setsid()
+  status = {'state': 'running', 'phase': 'onnx_patch_separate_process',
+            'prepatch_only': True, 'engine_build_attempted': False,
+            'gpu_inference_verified': False, 'gpu_parity_verified': False,
+            'production_engine_published': False, 'production_activation_allowed': False,
+            'vehicle_control_enabled': False, 'hud_prediction_enabled': False}
+  _store(stage / 'result.json', status)
+  try:
+    verify_whole_vendor(release)
+    if digest(N16_SOURCE) != MODEL_SHA:
+      raise ValueError('N16 source SHA mismatch before CPU prepatch')
+    _prepatch_worker(release, stage, measure_memory=True)
+    receipt = read_report(stage / 'prepatch-status.json')
+    if (receipt.get('ok') is not True or receipt.get('onnx_file_checked') is not True
+        or receipt.get('engine_build_attempted') is not False
+        or (stage / 'n16-trial.plan').exists()):
+      raise RuntimeError('CPU-only prepatch did not produce a checked no-build receipt')
+    status.update(state='cpu_prepatch_complete', phase='cpu_prepatch_complete',
+                  prepatch_receipt=receipt)
+  except BaseException as error:
+    status.update(state='failed', error=f'{type(error).__name__}: {error}'[:800])
+  _store(stage / 'result.json', status)
 
 
 def _store(path: Path, value: dict):
@@ -624,7 +665,14 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           partition_cut: int = 364, partition_stateful_cpu_only: bool = False, partition_gpu_parity: bool = False,
           on_progress=None, trace_targets=None, carrot_builder_profile: bool = False, detach_short=False,
           whole_carrot_probe: bool = False, parser_memory_probe: bool = False,
-          no_compilation_cache: bool = False, memory_wait_s: int = 0):
+          no_compilation_cache: bool = False, memory_wait_s: int = 0,
+          prepatch_only: bool = False):
+  validate_prepatch_only(prepatch_only, incompatible=any((whole_carrot_probe, parser_memory_probe,
+    no_compilation_cache, memory_wait_s, split_builder, workspace_mib is not None, optimization_level != 3,
+    tactic_dram_mib is not None, partition_plan_only, partition_extract_only, partition_parity_only,
+    partition_boundary_diagnose_only, partition_stateful_cpu_only, partition_gpu_parity,
+    carrot_builder_profile, detach_short, trace_targets is not None)))
+  guarded_whole = whole_carrot_probe or prepatch_only
   from openpilot.tools.jetson.nexo_n16_memory_admission import (
     START_MIN, RUNTIME_FLOOR, validate_wait, wait_for_reserve, blocked_report,
   )
@@ -808,9 +856,16 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       if no_compilation_cache:
         report.update(builder_profile='whole_carrot_opt0_tactic256_no_compilation_cache',
                       no_compilation_cache=True, compilation_cache_disabled_verified=False)
+    if prepatch_only:
+      target = cache / 'nexo-n16-cpu-prepatch-result.json'
+      timeline_target = cache / 'nexo-n16-cpu-prepatch-memory.json'
+      report.update(prepatch_only=True, engine_build_attempted=False,
+                    gpu_inference_verified=False, gpu_parity_verified=False,
+                    production_activation_allowed=False, cpu_entry_reserve_bytes=MEMORY_MIN,
+                    runtime_floor_bytes=MEMORY_FLOOR)
     # Preflight inventories existing credentials. Periodic and final GPU checks
     # still require a fresh authenticated response over the verified NCM route.
-    state_check = getattr(guard, 'live_state', guard) if (partition_gpu_parity or whole_carrot_probe) else guard
+    state_check = getattr(guard, 'live_state', guard) if (partition_gpu_parity or guarded_whole) else guard
     def guard_evidence():
       fields = ('check_kind', 'stage', 'remote_step', 'elapsed_ms', 'stage_started_ms', 'ssh_command_ms',
                 'last_ssh_milestone', 'code', 'offroad_allowed', 'ncm_reason', 'timeout_s')
@@ -818,7 +873,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       return {key: last[key] for key in fields if key in last}
 
     def checked_state():
-      if not (partition_gpu_parity or whole_carrot_probe):
+      if not (partition_gpu_parity or guarded_whole):
         return state_check()
       phase = read_report(stage / 'result.json').get('phase', report['phase'])
       before = guard_load_sample(cache)
@@ -843,6 +898,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         save_json(target, {**report, 'state': 'failed', 'error': str(error)})
         raise
     child = multiprocessing.get_context('spawn').Process(
+      target=_prepatch_only_worker, args=(release, stage)) if prepatch_only else multiprocessing.get_context('spawn').Process(
       target=_worker, args=(release, stage, samples, workspace, optimization_level, split_builder,
                             tactic_dram_mib, partition_plan_only, partition_extract_only,
                             partition_parity_only, partition_boundary_diagnose_only,
@@ -860,8 +916,12 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           raise RuntimeError('Offroad state lost before first-frame trial')
         if (ROOT / 'current').resolve() != release or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config:
           raise RuntimeError('Selected Jetson installation changed before first-frame trial')
-      elif sequence_trial or whole_carrot_probe:
+      elif sequence_trial or guarded_whole:
         save_json(target, {**report, 'elapsed_s': 0, 'frame_progress': cpu_frame_progress('preflight', first_frame_only=bool(trace_targets))})
+      if prepatch_only and (checked_state() is not True or (ROOT / 'current').resolve() != release
+          or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config or mem_available() < MEMORY_MIN
+          or shutil.disk_usage(cache).free < DISK_MIN):
+        raise RuntimeError('CPU prepatch entry conditions changed before launch')
       child.start()
       until = started + timeout_s
       last_guard = 0.0
@@ -879,7 +939,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           phase = read_report(stage / 'prepatch-phase.json').get('phase', phase)
         sample = (system_sample(child.pid, isolated_group=True,
                                 expected_builder_pid=worker_status.get('builder_pid'))
-                  if whole_carrot_probe else system_sample(child.pid))
+                  if guarded_whole else system_sample(child.pid))
         if partition_gpu_parity and timeline.total_samples % 10 == 0:
           from openpilot.tools.jetson.manage import _gpu_evidence
           loads = [gpu['load_pct'] for gpu in _gpu_evidence()['gpu'] if gpu['load_pct'] is not None]
@@ -895,7 +955,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           sample['builder_progress'] = worker_status.get('progress')
           sample['builder_progress_detail'] = worker_status.get('builder_progress_detail')
         timeline.record(sample, phase)
-        if whole_carrot_probe and type(sample.get('MemAvailable_bytes')) is not int:
+        if guarded_whole and type(sample.get('MemAvailable_bytes')) is not int:
           raise RuntimeError('Whole Carrot memory sample unavailable; stopping')
         available_now = timeline.minimum_available_bytes
         if available_now is not None:
@@ -912,7 +972,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           available = f" min_free={available_now / (1 << 30):.2f} GiB" if available_now is not None else ''
           on_progress(f"N16 {report['elapsed_s']:.1f}s {phase}{frame}{available}")
         # Stop on a sampled low-water mark before a potentially blocking SSH check.
-        if whole_carrot_probe and available_now is not None and available_now < MEMORY_FLOOR:
+        if guarded_whole and available_now is not None and available_now < MEMORY_FLOOR:
           raise RuntimeError('N16 trial memory reserve below 2 GiB; stopping')
         if (time.monotonic() - last_guard >= 3.0):
           if (checked_state() is not True or (ROOT / 'current').resolve() != release
@@ -926,7 +986,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if available_now is not None and available_now < MEMORY_FLOOR:
           raise RuntimeError('N16 trial memory reserve below 2 GiB; stopping')
         if refresh_progress:
-          if sequence_trial or whole_carrot_probe:
+          if sequence_trial or guarded_whole:
             if precision_pair or precision_off:
               report.update(precision_receipts(stage))
             save_json(target, report)
@@ -939,7 +999,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         raise RuntimeError('N16 worker terminated; see transient logs and kernel journal')
       if checked_state() is not True:
         raise RuntimeError('Offroad state lost at completion')
-      if whole_carrot_probe and ((ROOT / 'current').resolve() != release
+      if guarded_whole and ((ROOT / 'current').resolve() != release
           or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config):
         raise RuntimeError('Selected Jetson installation changed at completion')
       report.update(json.loads((stage / 'result.json').read_text()))
@@ -982,7 +1042,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         except ProcessLookupError:
           pass
         child.join(timeout=8)
-        if whole_carrot_probe and group is not None:
+        if guarded_whole and group is not None:
           # The session leader can exit before its builder child. Kill the
           # remaining isolated group before deleting the scratch directory.
           try:
@@ -1044,6 +1104,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                                                 if role.startswith('build_'))
         if report['state'] not in ('gpu_parity_passed', 'gpu_parity_failed'):
           report.update(gpu_inference_verified=False, gpu_parity_verified=False)
+      if prepatch_only:
+        report['ssh_guard'] = guard_evidence()
+        report.update(engine_build_attempted=False, gpu_inference_verified=False,
+                      gpu_parity_verified=False, production_activation_allowed=False)
       if whole_carrot_probe:
         report['ssh_guard'] = guard_evidence()
         report['whole_memory_observations'] = {
@@ -1099,6 +1163,8 @@ def main():
                       help='Use upstream TRT10 weak FP16/opt3 with NEXO memory guards; existing N16 only, no publication')
   parser.add_argument('--whole-carrot-probe', action='store_true',
                       help='Scratch whole model and separate loader; requires --split-builder --workspace-mib 256 and opt3/tactic512 or opt0/tactic256')
+  parser.add_argument('--whole-prepatch-only', action='store_true',
+                      help='Isolated CPU-only ONNX preprocessing measurement; no engine or GPU options')
   parser.add_argument('--whole-parser-memory-probe', action='store_true',
                       help='Parse and trim free libc heap pages, then stop without engine build; whole opt0/tactic256 only')
   parser.add_argument('--whole-memory-wait-s', type=int, default=0,
@@ -1117,7 +1183,7 @@ def main():
   from openpilot.tools.jetson.ssh_preflight import CommaGuard
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   from openpilot.tools.jetson.terminal_progress import terminal_progress
-  with terminal_progress() if (args.partition_gpu_parity or args.whole_carrot_probe) and not args.detach_short else nullcontext() as progress:
+  with terminal_progress() if (args.partition_gpu_parity or args.whole_carrot_probe or args.whole_prepatch_only) and not args.detach_short else nullcontext() as progress:
     result = trial(guard, samples=args.samples, timeout_s=args.timeout_s, workspace_mib=args.workspace_mib,
                    optimization_level=args.optimization_level, split_builder=args.split_builder,
                    tactic_dram_mib=args.tactic_dram_mib, partition_plan_only=args.partition_plan_only,
@@ -1127,7 +1193,8 @@ def main():
                    partition_gpu_parity=args.partition_gpu_parity, on_progress=progress, trace_targets=args.gpu_trace_left,
                    carrot_builder_profile=args.carrot_builder_profile, detach_short=args.detach_short,
                    whole_carrot_probe=args.whole_carrot_probe, parser_memory_probe=args.whole_parser_memory_probe,
-                   no_compilation_cache=args.whole_no_compilation_cache, memory_wait_s=args.whole_memory_wait_s)
+                   no_compilation_cache=args.whole_no_compilation_cache, memory_wait_s=args.whole_memory_wait_s,
+                   prepatch_only=args.whole_prepatch_only)
   print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
