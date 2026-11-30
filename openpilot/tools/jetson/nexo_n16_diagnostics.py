@@ -258,6 +258,11 @@ def classify_trial(result: dict | None) -> dict:
   reason = str(value.get('error') or '')[:320].lower()
   if state == 'passed' and value.get('gpu_inference_verified') is True:
     code = 'synthetic_only'
+  elif (state == 'cpu_prepatch_complete' and value.get('phase') == state
+        and value.get('prepatch_only') is True and value.get('engine_build_attempted') is False
+        and value.get('gpu_inference_verified') is False
+        and value.get('prepatch_receipt', {}).get('onnx_file_checked') is True):
+    code = 'cpu_prepatch_only_checked_no_build'
   elif (state == 'parser_memory_probe_complete' and value.get('phase') == state
         and value.get('parser_memory_probe') is True and value.get('engine_build_attempted') is False
         and value.get('gpu_inference_verified') is False):
