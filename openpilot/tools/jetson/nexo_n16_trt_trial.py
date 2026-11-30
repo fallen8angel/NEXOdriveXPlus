@@ -377,13 +377,21 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
 
 
 def _whole_builder_child(release, stage, plan, prepatched, status, optimization_level=3, tactic_dram_mib=512,
-                         parser_memory_probe=False, no_compilation_cache=False):
+                         parser_memory_probe=False, no_compilation_cache=False, host_arena_bound=False):
   # Inherit the enclosing trial's process group and watchdog; never create a
   # separate session. Exit before the engine loader imports TensorRT.
   try:
     status.update(builder_pid=os.getpid(), phase='whole_carrot_builder_verify')
     _store(stage / 'result.json', status)
     verify_whole_vendor(release)
+    if host_arena_bound:
+      from openpilot.tools.jetson.nexo_n16_host_allocator import apply_arena_bound
+      if not (no_compilation_cache and not parser_memory_probe
+              and status.get('checked_prepatch_reused') is True
+              and whole_low_memory_profile(True, optimization_level, tactic_dram_mib)):
+        raise ValueError('Host arena bound requires verified reused ONNX and isolated opt0/tactic256')
+      status['host_allocator'] = apply_arena_bound()
+      _store(stage / 'result.json', status)
     validate_whole_carrot_mode(True, split_builder=True, workspace_mib=256,
                               optimization_level=optimization_level, tactic_dram_mib=tactic_dram_mib, other_mode=False)
     if parser_memory_probe:
@@ -412,7 +420,7 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
             partition_cut: int = 364, partition_stateful_cpu_only: bool = False, partition_gpu_parity: bool = False, trace_targets=(),
              carrot_builder_profile: bool = False, whole_carrot_probe: bool = False,
              parser_memory_probe: bool = False, no_compilation_cache: bool = False,
-             reuse_checked_prepatch: bool = False):
+             reuse_checked_prepatch: bool = False, host_arena_bound: bool = False):
   os.setsid()
   if tactic_dram_mib is not None:
     os.environ.setdefault('CUDA_MODULE_LOADING', 'LAZY')
@@ -544,7 +552,7 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
       build_child = multiprocessing.get_context('spawn').Process(
         target=_whole_builder_child, args=(release, stage, plan, prepatched, status,
                                           optimization_level, tactic_dram_mib, parser_memory_probe)
-                                         + ((True,) if no_compilation_cache else ()))
+                                         + ((True, True) if host_arena_bound else (True,) if no_compilation_cache else ()))
       build_child.start()
       build_child.join()
       status.update(read_report(stage / 'result.json'))
@@ -561,6 +569,8 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
         return
       if no_compilation_cache and status.get('compilation_cache_disabled_verified') is not True:
         raise RuntimeError('Compilation-cache experiment missing effective flag receipt')
+      if host_arena_bound and status.get('host_allocator', {}).get('mallopt_accepted') is not True:
+        raise RuntimeError('Host allocator experiment missing accepted configuration receipt')
       receipt = read_report(stage / 'whole-plan-result.json')
       verify_whole_plan_receipt(plan, receipt)
       status.update(phase='whole_carrot_engine_load', whole_plan_built=True,
@@ -676,10 +686,14 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           whole_carrot_probe: bool = False, parser_memory_probe: bool = False,
           no_compilation_cache: bool = False, memory_wait_s: int = 0,
           prepatch_only: bool = False, retain_checked_prepatch: bool = False,
-          reuse_checked_prepatch: bool = False):
+          reuse_checked_prepatch: bool = False, host_arena_bound: bool = False):
   from openpilot.tools.jetson.nexo_n16_prepatch_cache import validate_options
   validate_options(retain_checked_prepatch, reuse_checked_prepatch, prepatch_only=prepatch_only,
                    no_compilation_cache=no_compilation_cache)
+  from openpilot.tools.jetson.nexo_n16_host_allocator import validate_host_arena_mode, reconcile_worker_receipt
+  validate_host_arena_mode(host_arena_bound, reuse_checked_prepatch=reuse_checked_prepatch,
+                           no_compilation_cache=no_compilation_cache, whole_carrot_probe=whole_carrot_probe,
+                           parser_memory_probe=parser_memory_probe, prepatch_only=prepatch_only)
   validate_prepatch_only(prepatch_only, incompatible=any((whole_carrot_probe, parser_memory_probe,
     no_compilation_cache, memory_wait_s, split_builder, workspace_mib is not None, optimization_level != 3,
     tactic_dram_mib is not None, partition_plan_only, partition_extract_only, partition_parity_only,
@@ -862,6 +876,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                        cache / 'nexo-n16-partition-boundary-diagnosis-memory.json' if partition_boundary_diagnose_only else TIMELINE)
     if whole_carrot_probe:
       stem = ('nexo-n16-whole-parser-memory-probe' if parser_memory_probe else
+              'nexo-n16-whole-host-arena-bound' if host_arena_bound else
               'nexo-n16-whole-reused-prepatch' if reuse_checked_prepatch else
               'nexo-n16-whole-no-compilation-cache' if no_compilation_cache else
               'nexo-n16-whole-low-memory-probe' if low_memory else 'nexo-n16-whole-carrot-probe')
@@ -875,7 +890,11 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report.update(builder_profile='whole_carrot_opt0_tactic256_no_compilation_cache',
                       no_compilation_cache=True, compilation_cache_disabled_verified=False)
     if reuse_checked_prepatch:
-      report.update(checked_prepatch_reuse_requested=True, checked_prepatch_reused=False)
+      report.update(checked_prepatch_reuse_requested=True, checked_prepatch_reused=False,
+                    cpu_prepatch_skipped=False)
+    if host_arena_bound:
+      report.update(builder_profile='whole_carrot_opt0_tactic256_host_arena_bound',
+                    host_arena_bound_requested=True)
     if prepatch_only:
       stem = 'nexo-n16-cpu-retain-prepatch' if retain_checked_prepatch else 'nexo-n16-cpu-prepatch'
       target = cache / (stem + '-result.json')
@@ -925,7 +944,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                             partition_parity_only, partition_boundary_diagnose_only,
                             partition_cut, partition_stateful_cpu_only, partition_gpu_parity, trace_targets)
                             + ((carrot_builder_profile, whole_carrot_probe, parser_memory_probe)
-                               + ((True, True) if reuse_checked_prepatch else (True,) if no_compilation_cache else ()) if whole_carrot_probe
+                               + ((True, True, True) if host_arena_bound else (True, True) if reuse_checked_prepatch else (True,) if no_compilation_cache else ()) if whole_carrot_probe
                                else (True,) if carrot_builder_profile else ()))
     try:
       if detach_short:
@@ -1149,6 +1168,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           'cuda_peak_measured': False,
         }
         worker_result = report.get('worker_result', {})
+        reconcile_worker_receipt(report, worker_result, reuse_requested=reuse_checked_prepatch,
+                                 arena_requested=host_arena_bound)
         if no_compilation_cache:
           report['compilation_cache_disabled_verified'] = bool(
             report.get('compilation_cache_disabled_verified') or worker_result.get('compilation_cache_disabled_verified'))
@@ -1203,6 +1224,8 @@ def main():
                       help='Retain the exact checked CPU-only ONNX in a single private offline slot')
   parser.add_argument('--reuse-checked-prepatch', action='store_true',
                       help='Use verified offline ONNX instead of patch subprocess in isolated no-compilation-cache trial')
+  parser.add_argument('--whole-host-arena-bound', action='store_true',
+                      help='Experimental glibc arena cap in isolated builder only; requires checked ONNX reuse and no-compilation-cache')
   parser.add_argument('--whole-parser-memory-probe', action='store_true',
                       help='Parse and trim free libc heap pages, then stop without engine build; whole opt0/tactic256 only')
   parser.add_argument('--whole-memory-wait-s', type=int, default=0,
@@ -1233,7 +1256,8 @@ def main():
                    whole_carrot_probe=args.whole_carrot_probe, parser_memory_probe=args.whole_parser_memory_probe,
                    no_compilation_cache=args.whole_no_compilation_cache, memory_wait_s=args.whole_memory_wait_s,
                    prepatch_only=args.whole_prepatch_only, retain_checked_prepatch=args.retain_checked_prepatch,
-                   reuse_checked_prepatch=args.reuse_checked_prepatch)
+                   reuse_checked_prepatch=args.reuse_checked_prepatch,
+                   host_arena_bound=args.whole_host_arena_bound)
   print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
