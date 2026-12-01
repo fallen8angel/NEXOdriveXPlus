@@ -110,6 +110,10 @@ def report(candidate=None, *, target=None, diagnostic=None):
             'upstream_documented_evidence': route.get('upstream_documented_evidence'),
             'upstream_success_host_identity_verified': False,
             'memory_evidence': memory_evidence(route.get('whole_model_memory_history', {})),
+            'latest_route_decision': route.get('next_step'),
+            'host_allocator_comparison': route.get('host_allocator_comparison'),
+            'whole_model_memory_history': route.get('whole_model_memory_history', {}),
+            'jetpack_hardware_compatibility_mode_supported': False,
             'candidate': None, 'engine_transfer_approved': False,
             'automatic_build_allowed': False, 'production_activation_allowed': False}
   if candidate is not None:

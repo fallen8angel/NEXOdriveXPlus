@@ -412,3 +412,58 @@ def test_compilation_cache_receipt_is_separate_and_requires_verified_flag(tmp_pa
   path.write_text(json.dumps({**record, 'compilation_cache_disabled_verified': False}))
   assert not audit.direct_path_evidence(tmp_path, compilation_cache_probe=True)['receipt_consistent']
   assert old.read_bytes() == before
+
+
+
+def test_reuse_and_arena_actual_guard_receipts_are_distinct(tmp_path):
+  # Measured 2026-11-30 NEXO 8 GiB runs; reduced fixtures retain the observed
+  # minima/peaks, not a fabricated successful build.
+  allocator = {'allocator': 'glibc', 'version': '2.35', 'arena_limit_requested': 1,
+               'mallopt_accepted': True, 'actual_arena_count_measured': False,
+               'memory_savings_proven': False, 'scope': 'isolated_native_builder_only'}
+  for name, initial, minimum, peak, count in (
+      ('reuse_prepatch', 7287844864, 2046328832, 5303373824, 243),
+      ('host_arena', 7276392448, 2087477248, 5280624640, 259)):
+    stem, profile = audit.EXTRA_PROFILES[name]
+    worker = {'checked_prepatch_reused': True, 'cpu_prepatch_skipped': True,
+              'gpu_inference_verified': False, 'progress': 0.5}
+    record = {**direct_receipt(), 'whole_carrot_probe': True, 'parser_memory_probe': False,
+              'no_compilation_cache': True, 'compilation_cache_disabled_verified': True,
+              'builder_profile': profile, 'optimization_level': 0, 'tactic_dram_mib': 256,
+              'gpu_parity_verified': False, 'production_activation_allowed': False,
+              'engine_build_attempted': True, 'checked_prepatch_reuse_requested': True,
+              'checked_prepatch_reused': name == 'host_arena', 'cpu_prepatch_skipped': name == 'host_arena',
+              'available_memory': initial, 'minimum_memory_available_bytes': minimum,
+              'error': 'RuntimeError: N16 trial memory reserve below 2 GiB; stopping',
+              'ssh_guard': {'offroad_allowed': True}, 'memory_timeline_samples': count,
+              'worker_result': worker}
+    if name == 'host_arena':
+      record.update(host_arena_bound_requested=True, host_allocator=allocator)
+      worker['host_allocator'] = allocator
+    (tmp_path / (stem + '-result.json')).write_text(json.dumps(record))
+    timeline = {'schema_version': 1, 'scope': 'read_only_shared_RAM_samples_not_cuda_peak',
+                'samples_taken': count, 'minimum_memavailable_bytes': minimum,
+                'whole_builder_rss_samples': 1, 'maximum_whole_builder_rss_bytes_sampled': peak,
+                'whole_phase_memory': {'tensorrt_engine_build': {'samples': 1, 'builder_rss_samples': 1}},
+                'group_scan_incomplete_samples': 0,
+                'samples': [{'phase': 'tensorrt_engine_build', 'MemAvailable_bytes': minimum, 'CmaFree_bytes': 0}]}
+    (tmp_path / (stem + '-memory.json')).write_text(json.dumps(timeline))
+  report = audit.native_route_benchmark(tmp_path, True, {})
+  assert report['nexo_host_arena_bound']['receipt_consistent']
+  assert report['nexo_reuse_checked_prepatch']['receipt_consistent']
+  assert report['next_step'] == 'qualify_higher_memory_host_or_distinct_build_strategy_no_identical_retry'
+  comparison = report['host_allocator_comparison']
+  assert comparison['comparison_available']
+  assert comparison['arena_minus_reuse_sampled_builder_rss_bytes'] == -22749184
+  assert comparison['arena_minus_reuse_minimum_available_bytes'] == 41148416
+  assert not comparison['memory_savings_proven']
+  assert not report['automatic_build_allowed']
+  assert not report['production_activation_allowed']
+  path = tmp_path / (audit.EXTRA_PROFILES['host_arena'][0] + '-result.json')
+  record = json.loads(path.read_text())
+  record['host_allocator']['mallopt_accepted'] = False
+  path.write_text(json.dumps(record))
+  report = audit.native_route_benchmark(tmp_path, True, {})
+  assert not report['nexo_host_arena_bound']['receipt_consistent']
+  assert not report['host_allocator_comparison']['comparison_available']
+  assert not report['automatic_build_allowed']
