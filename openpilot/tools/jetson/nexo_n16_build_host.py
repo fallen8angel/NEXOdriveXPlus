@@ -169,7 +169,13 @@ def main():
                     help='Print only this host identity and RAM snapshot; no build or audit')
   mode.add_argument('--summary', action='store_true',
                     help='Print a compact local RAM and next-route evidence report')
+  mode.add_argument('--environment', action='store_true',
+                    help='Read-only Carrot boot vs NEXO trial source and service comparison')
   args = parser.parse_args()
+  if args.environment:
+    from openpilot.tools.jetson.nexo_n16_build_environment import compare_environment
+    print(json.dumps(compare_environment(), ensure_ascii=False, indent=2))
+    return
   if args.fingerprint:
     print(json.dumps(host_fingerprint(), ensure_ascii=False, indent=2))
     return
