@@ -77,3 +77,17 @@ def sync_once(target: str, *, now=time.time, run=subprocess.run, ready=None):
             'drift_s': final_drift_s}
   except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
     return {'ok': False, 'status': 'sync_failed', 'reason': str(error)[-180:]}
+
+
+def retry_interval(result):
+  """Retry boot-time/transient failures earlier, never weaken the P guard."""
+  if not isinstance(result, dict):
+    return 30
+  status = result.get('status')
+  if status in ('not_parked', 'park_changed', 'update_busy'):
+    return 10
+  if status in ('sync_failed', 'verify_failed', 'loop_error'):
+    return 15
+  if status == 'comma_time_untrusted':
+    return 30
+  return 90

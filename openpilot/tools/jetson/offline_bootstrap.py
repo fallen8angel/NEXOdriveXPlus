@@ -113,6 +113,7 @@ def worker(bundle, sha256, source):
       return value
     time.sleep(1)
   module.store(expected / 'started.json', {'source_commit': source})
+  failure_phase = 'factory_services_wait'
   try:
     # After= ordering is installed by the APP hook, and this bounded wait also
     # handles a slow factory service. No new USB owner is started alongside it.
@@ -123,19 +124,25 @@ def worker(bundle, sha256, source):
       raise RuntimeError('Factory server/HUD did not start')
     # Invoke the same CLI, lock, signal handlers, real TRT probe and recovery
     # transaction as SSH installation. A systemd job owns the process tree.
+    failure_phase = 'protected_installer'
     value['installation_started'] = True
     result = subprocess.run(['/usr/bin/python3', str(expected / 'protected_install.py'), 'install',
                              '--bundle', str(bundle), '--sha256', sha256], check=False)
+    value['installer_exit_code'] = result.returncode
+    if result.returncode != 0:
+      raise RuntimeError('Protected installer exited unsuccessfully')
+    failure_phase = 'activation_confirmation'
     status_file = ROOT / 'updates/nexo-install-status.json'
     status = json.loads(status_file.read_text()) if status_file.exists() else {}
     current = module.selected_release()
-    if (result.returncode != 0 or current.name != 'nexo-' + source or not module.active() or
+    if (current.name != 'nexo-' + source or not module.active() or
         status.get('state') != 'installed' or status.get('source_commit') != source):
       raise RuntimeError('Protected installer did not confirm activation')
     value.update(state='installed', synthetic_inference=status.get('synthetic_inference') is True)
   except Exception as error:
     # Never export raw exceptions, logs, SSIDs or key locations to SETUP.
     value['error_type'] = type(error).__name__
+    value['failure_phase'] = failure_phase
   module.store(terminal, value)
   export_result(value)
   return value

@@ -109,3 +109,13 @@ def test_corrected_boot_clock_audit_survives_later_polls_without_another_write()
   assert second['last_correction'] == {'old_drift_s': 38_521_692, 'drift_s': 0, 'checked_mono': 100.}
   failed = clock.audit_result({'ok': False, 'status': 'sync_failed'}, second, checked_mono=280.)
   assert failed['last_correction'] == first['last_correction']
+
+
+@pytest.mark.parametrize('status,delay', [
+  ('not_parked', 10), ('park_changed', 10), ('update_busy', 10),
+  ('sync_failed', 15), ('verify_failed', 15), ('loop_error', 15),
+  ('comma_time_untrusted', 30), ('in_sync', 90), ('updated', 90),
+  ('ssh_not_configured', 90),
+])
+def test_clock_retry_interval_keeps_guard_and_bounded_polling(status, delay):
+  assert clock.retry_interval({'status': status}) == delay

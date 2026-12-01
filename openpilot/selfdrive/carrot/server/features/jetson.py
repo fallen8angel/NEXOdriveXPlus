@@ -20,6 +20,11 @@ from aiohttp import ClientSession, ClientTimeout, web
 from openpilot.selfdrive.carrot.server.services.jetson import address, read_record, snapshot, apply_hud_operating_context
 from openpilot.selfdrive.carrot.server.services import jetson_hud_updater as hud_updater
 from openpilot.selfdrive.carrot.server.services.jetson_clock_sync import sync_once as sync_jetson_clock, audit_result as clock_audit_result
+from openpilot.selfdrive.carrot.server.services.jetson_connection_health import (
+  classify as connection_health, next_attempt as post_update_attempt,
+  verify_remote as verify_post_update_remote, public_verification as post_update_public,
+  job_identity as post_update_identity)
+from openpilot.selfdrive.carrot.server.services.jetson_clock_sync import retry_interval as clock_retry_interval
 from openpilot.selfdrive.carrot.server.services.jetson_link_diagnostics import collect as collect_link_diagnostics
 from openpilot.selfdrive.carrot.server.services.jetson_diagnostics import build_report, report_text, connection_evidence
 from openpilot.selfdrive.carrot.server.services.jetson_observer import LinkHistory, history_text
@@ -454,6 +459,11 @@ async def api_jetson_status(request):
                 observer_error=state.get('observer_error', ''),
                 remote_service_check=remote_service_observation(state),
                 clock_sync=state.get('clock_sync', {'ok': None, 'status': 'not_checked'}))
+  job = _hud_update_status()
+  result['connection_health'] = connection_health(result['connection_evidence'], job,
+                                                   result['clock_sync'], now=time.monotonic())
+  result['post_update_verification'] = post_update_public(job, result['ssh_target'],
+    state.get('post_update_verification'), time.monotonic())
   return web.json_response(result, headers={'Cache-Control': 'no-store'})
 
 
@@ -594,6 +604,8 @@ async def api_jetson_bundle(request):
     current['receiver_error'] = state.get('error', '')
     current['beacons'] = beacon_observation(state)
     current['clock_sync'] = state.get('clock_sync', {'status': 'not_checked'})
+    current['post_update_verification'] = post_update_public(_hud_update_status(), target(),
+      state.get('post_update_verification'), time.monotonic())
     files['01_comma_status.json'] = current
   except Exception as error:
     failures['01_comma_status.json'] = f'{type(error).__name__}: {str(error)[:160]}'
@@ -1514,6 +1526,31 @@ async def api_jetson_lte_share(request):
                              headers={'Cache-Control': 'no-store'})
 
 
+async def _recheck_completed_update(state, ssh_target):
+  # Only called after the existing safe clock poll succeeds. No service
+  # restart, installation or inference activation; reuse the strict SSH helper.
+  job = _hud_update_status()
+  attempt = post_update_attempt(job, ssh_target, state.get('post_update_verification'), time.monotonic())
+  if attempt is None or state['action_lock'].locked():
+    return
+  async with state['action_lock']:
+    key = post_update_identity(job, ssh_target)
+    if key != post_update_identity(_hud_update_status(), target()):
+      return
+    safe, _ = await asyncio.to_thread(hud_updater.installation_ready)
+    if not safe or key != post_update_identity(_hud_update_status(), target()):
+      return
+    try:
+      response = await ssh_action(ssh_target, 'status')
+    except asyncio.CancelledError:
+      raise
+    except Exception:
+      response = {'ok': False}
+    if key == post_update_identity(_hud_update_status(), target()):
+      state['post_update_verification'] = verify_post_update_remote(
+        job, ssh_target, response, attempt=attempt, now=time.monotonic())
+
+
 async def _jetson_clock_loop(app):
   """Correct a battery-less Jetson clock only while actual vehicle P/offroad holds.
 
@@ -1534,12 +1571,20 @@ async def _jetson_clock_loop(app):
         else:
           result = {'ok': False, 'status': 'update_busy', 'reason': 'HUD 업데이트 상태 확인 대기'}
       state['clock_sync'] = clock_audit_result(result, state.get('clock_sync'), checked_mono=time.monotonic())
+      if result.get('ok') is True:
+        try:
+          await _recheck_completed_update(state, ssh_target)
+        except asyncio.CancelledError:
+          raise
+        except Exception:
+          # Do not conflate a post-install read failure with clock correction.
+          pass
     except asyncio.CancelledError:
       raise
     except Exception as error:
       state['clock_sync'] = clock_audit_result({'ok': False, 'status': 'loop_error', 'reason': type(error).__name__},
                                               state.get('clock_sync'), checked_mono=time.monotonic())
-    await asyncio.sleep(10 if (state.get('clock_sync') or {}).get('status') in ('not_parked', 'park_changed') else 90)
+    await asyncio.sleep(clock_retry_interval(state.get('clock_sync')))
 
 
 async def _start_clock_sync(app):
