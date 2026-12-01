@@ -287,7 +287,7 @@ async function refresh(){
     const waiting=local.waiting_modeld===true,enabledWaiting=local.enabled===true&&!live;
     const display=d.display_observation||{},detected=d.auto_detection||{},recovery=d.network_recovery||{},
           assessment=d.observer_summary||{},remote=d.remote_boot_and_services||{},ssh=d.remote_service_check||{};
-    const linkDiag=d.link_diagnostics||{},health=d.connection_health||{};
+    const linkDiag=d.link_diagnostics||{},connectionHealth=d.connection_health||{};
     $('linkSummary').textContent=linkDiag.summary||'상세 진단 결과 없음';
     $('linkChecks').textContent=(linkDiag.checks||[]).map(c=>
       '['+(c.state||'UNKNOWN')+'] '+(c.label||'')+'\\n'+(c.detail||'')+
@@ -295,8 +295,8 @@ async function refresh(){
     ).join('\\n\\n')+'\\n\\n'+(linkDiag.notes||[]).join('\\n');
     const fmt=v=>v===true?'예':v===false?'아니요':v==null?'확인 불가':String(v);
     $('autoObserver').textContent=[
-      '연결 단계: '+(health.label||'관측 대기'),
-      '최근 SSH 시각 확인: '+fmt(health.recent_ssh_clock_check),
+      '연결 단계: '+(connectionHealth.label||'관측 대기'),
+      '최근 SSH 시각 확인: '+fmt(connectionHealth.recent_ssh_clock_check),
       '설치 후 SSH 버전·서비스 검사: '+(d.post_update_verification?.status||'not_checked')+
         ' · 시도 '+fmt(d.post_update_verification?.attempts),
       '자동 진단: '+(assessment.code||'관측 대기'),
@@ -319,7 +319,7 @@ async function refresh(){
     $('bundleTrialStart').disabled=!(token && local.offroad===true && local.onroad===false && local.enabled===false) || bundleTrialBusy;
     $('parkedAiCheck').disabled=!token || parkedAiBusy;
     $('hero').className='hero '+(d.state==='오류'?'error':live?'online':enabledWaiting?'waiting':'');
-    $('stateText').textContent=health.label||(live?d.state+' · Jetson 연결됨':waiting?'대기 · Jetlink 활성화됨':enabledWaiting?d.state+' · Jetlink 연결 대기':d.state+' · Jetson 연결 확인');
+    $('stateText').textContent=connectionHealth.label||(live?d.state+' · Jetson 연결됨':waiting?'대기 · Jetlink 활성화됨':enabledWaiting?d.state+' · Jetlink 연결 대기':d.state+' · Jetson 연결 확인');
     $('diagnosis').textContent=d.diagnosis+(d.native_link?.wait_reason?' · '+d.native_link.wait_reason:'')
       +(d.receiver_error?' · '+d.receiver_error:'');
     $('stages').replaceChildren();
