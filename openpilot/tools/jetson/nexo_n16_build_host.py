@@ -171,7 +171,13 @@ def main():
                     help='Print a compact local RAM and next-route evidence report')
   mode.add_argument('--environment', action='store_true',
                     help='Read-only Carrot boot vs NEXO trial source and service comparison')
+  mode.add_argument('--boot-plan', action='store_true',
+                    help='Non-executing Carrot-style boot probe preparation contract')
   args = parser.parse_args()
+  if args.boot_plan:
+    from openpilot.tools.jetson.nexo_n16_boot_plan import report as boot_report
+    print(json.dumps(boot_report(), ensure_ascii=False, indent=2))
+    return
   if args.environment:
     from openpilot.tools.jetson.nexo_n16_build_environment import compare_environment
     print(json.dumps(compare_environment(), ensure_ascii=False, indent=2))
