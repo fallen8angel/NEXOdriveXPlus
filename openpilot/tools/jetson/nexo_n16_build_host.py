@@ -72,6 +72,44 @@ def memory_evidence(history):
           'note': 'Historical sampled system-wide drop plus reserve is a comparison threshold, not a build-memory requirement or success prediction.'}
 
 
+def target_headroom(target, history):
+  """Compare current RAM with observed guarded failures, never predict build fit."""
+  total = positive_int(field(target, ('memory', 'MemTotal_bytes')))
+  available = positive_int(field(target, ('memory', 'MemAvailable_bytes')))
+  if total is None or available is None or available > total:
+    available = None
+  profiles = {}
+  for name, record in sorted(history.items()) if isinstance(history, dict) else ():
+    evidence = memory_evidence({'profile': record})
+    threshold = evidence['observed_drop_plus_existing_guard_bytes']
+    if threshold is None:
+      continue
+    profiles[name] = {
+      'observed_drop_bytes': evidence['largest_observed_available_memory_drop_bytes'],
+      'observed_drop_plus_guard_bytes': threshold,
+      'current_margin_bytes': available - threshold if available is not None else None,
+      'total_ram_margin_bytes': total - threshold if total is not None else None,
+      'current_shortfall_bytes': max(0, threshold - available) if available is not None else None,
+      'current_above_observed_threshold': available > threshold if available is not None else None,
+    }
+  if available is None:
+    status = 'invalid_target_memory_sample'
+  elif not profiles:
+    status = 'no_verified_memory_history'
+  elif not any(p['current_above_observed_threshold'] for p in profiles.values()):
+    status = 'below_or_equal_all_observed_thresholds'
+  elif all(p['current_above_observed_threshold'] for p in profiles.values()):
+    status = 'above_all_observed_thresholds_not_build_fit'
+  else:
+    status = 'mixed_historical_thresholds_not_build_fit'
+  return {'status': status, 'total_ram_bytes': total, 'available_ram_bytes': available,
+          'verified_profile_count': len(profiles), 'profiles': profiles,
+          'cache_or_swap_counted_as_extra_ram': False,
+          'repeat_identical_build_recommended': False,
+          'required_ram_bytes_proven': False, 'build_memory_fit_proven': False,
+          'automatic_build_allowed': False, 'production_activation_allowed': False}
+
+
 def compare(target, candidate, history):
   evidence = memory_evidence(history)
   target_ram = positive_int(field(target, ('memory', 'MemTotal_bytes')))
@@ -81,7 +119,7 @@ def compare(target, candidate, history):
   identity = identity_comparison(target, candidate)
   more_ram = candidate_ram > target_ram if candidate_ram and target_ram else None
   above = available > threshold if available and threshold else None
-  if candidate_ram and available and available > candidate_ram:
+  if candidate_ram is None or (available is not None and available > candidate_ram):
     above = None
     available = None
   if identity['different']:
@@ -110,6 +148,7 @@ def report(candidate=None, *, target=None, diagnostic=None):
             'upstream_documented_evidence': route.get('upstream_documented_evidence'),
             'upstream_success_host_identity_verified': False,
             'memory_evidence': memory_evidence(route.get('whole_model_memory_history', {})),
+            'target_headroom': target_headroom(target, route.get('whole_model_memory_history', {})),
             'latest_route_decision': route.get('next_step'),
             'host_allocator_comparison': route.get('host_allocator_comparison'),
             'whole_model_memory_history': route.get('whole_model_memory_history', {}),
@@ -123,15 +162,29 @@ def report(candidate=None, *, target=None, diagnostic=None):
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument('--candidate', type=Path,
-                      help='Local JSON from nexo_n16_parser_memory on a candidate host; no network access')
+  mode = parser.add_mutually_exclusive_group()
+  mode.add_argument('--candidate', type=Path,
+                    help='Local JSON produced by --fingerprint on a candidate host; no network access')
+  mode.add_argument('--fingerprint', action='store_true',
+                    help='Print only this host identity and RAM snapshot; no build or audit')
+  mode.add_argument('--summary', action='store_true',
+                    help='Print a compact local RAM and next-route evidence report')
   args = parser.parse_args()
+  if args.fingerprint:
+    print(json.dumps(host_fingerprint(), ensure_ascii=False, indent=2))
+    return
   candidate = None
   if args.candidate is not None:
     candidate = json.loads(read_bounded(args.candidate, limit=256 * 1024))
     if not isinstance(candidate, dict):
       parser.error('candidate must be a fingerprint JSON object')
-  print(json.dumps(report(candidate), ensure_ascii=False, indent=2))
+  result = report(candidate)
+  if args.summary:
+    keys = ('scope', 'vendor_reference_verified', 'memory_evidence', 'target_headroom',
+            'latest_route_decision', 'host_allocator_comparison', 'engine_transfer_approved',
+            'automatic_build_allowed', 'production_activation_allowed')
+    result = {key: result[key] for key in keys}
+  print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':
