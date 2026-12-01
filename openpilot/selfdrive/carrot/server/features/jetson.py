@@ -20,6 +20,8 @@ from aiohttp import ClientSession, ClientTimeout, web
 from openpilot.selfdrive.carrot.server.services.jetson import address, read_record, snapshot, apply_hud_operating_context
 from openpilot.selfdrive.carrot.server.services import jetson_hud_updater as hud_updater
 from openpilot.selfdrive.carrot.server.services.jetson_clock_sync import sync_once as sync_jetson_clock, audit_result as clock_audit_result
+from openpilot.selfdrive.carrot.server.services.jetson_connection_health import classify as connection_health
+from openpilot.selfdrive.carrot.server.services.jetson_clock_sync import retry_interval as clock_retry_interval
 from openpilot.selfdrive.carrot.server.services.jetson_link_diagnostics import collect as collect_link_diagnostics
 from openpilot.selfdrive.carrot.server.services.jetson_diagnostics import build_report, report_text, connection_evidence
 from openpilot.selfdrive.carrot.server.services.jetson_observer import LinkHistory, history_text
@@ -454,6 +456,8 @@ async def api_jetson_status(request):
                 observer_error=state.get('observer_error', ''),
                 remote_service_check=remote_service_observation(state),
                 clock_sync=state.get('clock_sync', {'ok': None, 'status': 'not_checked'}))
+  result['connection_health'] = connection_health(result['connection_evidence'], _hud_update_status(),
+                                                   result['clock_sync'], now=time.monotonic())
   return web.json_response(result, headers={'Cache-Control': 'no-store'})
 
 
@@ -1539,7 +1543,7 @@ async def _jetson_clock_loop(app):
     except Exception as error:
       state['clock_sync'] = clock_audit_result({'ok': False, 'status': 'loop_error', 'reason': type(error).__name__},
                                               state.get('clock_sync'), checked_mono=time.monotonic())
-    await asyncio.sleep(10 if (state.get('clock_sync') or {}).get('status') in ('not_parked', 'park_changed') else 90)
+    await asyncio.sleep(clock_retry_interval(state.get('clock_sync')))
 
 
 async def _start_clock_sync(app):

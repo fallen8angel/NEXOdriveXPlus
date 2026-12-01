@@ -1,6 +1,8 @@
 """Template bound to a specific compact bundle by the offline publisher."""
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 import subprocess
 import tarfile
@@ -8,6 +10,33 @@ import tarfile
 NEXO_SHA = 'NEXO_SHA_PLACEHOLDER'
 NEXO_BYTES = 0  # NEXO_BYTES_PLACEHOLDER
 NEXO_SOURCE = 'NEXO_SOURCE_PLACEHOLDER'
+
+
+def terminal_result(folder, source):
+  """A valid terminal receipt is historical evidence, not a new install job.
+
+  Do not delete or rewrite the receipt. Invalid data fails closed, so the
+  boot hook cannot turn corruption into an automatic install retry.
+  """
+  path = folder / 'result.json'
+  try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+  except FileNotFoundError:
+    return False
+  with os.fdopen(fd, 'rb') as stream:
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 16384:
+      raise ValueError('Invalid offline terminal receipt')
+    raw = stream.read(16385)
+  if len(raw) != info.st_size or len(raw) > 16384:
+    raise ValueError('Offline terminal receipt changed')
+  value = json.loads(raw)
+  if (not isinstance(value, dict) or type(value.get('format')) is not int
+      or value['format'] != 1 or value.get('source_commit') != source
+      or value.get('state') not in ('failed', 'installed')
+      or type(value.get('installation_started')) is not bool):
+    raise ValueError('Offline terminal receipt identity mismatch')
+  return True
 
 
 def nexo_offline_boot(system_root=Path('/')):
@@ -19,6 +48,10 @@ def nexo_offline_boot(system_root=Path('/')):
   if (root / 'offline-nexo').is_symlink() or folder.is_symlink():
     raise ValueError('Unexpected offline cache link')
   folder.mkdir(parents=True, exist_ok=True)
+  # This hook is tied to the immutable image's original bundle. A later
+  # HUD update must not cause a terminal first-install job to run each boot.
+  if terminal_result(folder, NEXO_SOURCE):
+    return
   archive = folder / 'runtime.tar.gz'
 
   def verified(path):
@@ -49,7 +82,6 @@ def nexo_offline_boot(system_root=Path('/')):
         for block in iter(lambda: reader.read(4 << 20), b''):
           writer.write(block)
         writer.flush()
-        import os
         os.fsync(writer.fileno())
       if not verified(temporary):
         raise ValueError('Offline runtime copy differs')

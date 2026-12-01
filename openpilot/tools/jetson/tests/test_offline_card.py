@@ -267,3 +267,33 @@ def test_boot_hook_preserves_original_services_and_requires_complete_payload(tmp
     assert '--property=KillMode=control-group' in commands[0]
     assert '--property=RuntimeMaxSec=1200' in commands[0]
     assert (tmp_path / 'opt/carrot-jetlink/offline-nexo' / hook.NEXO_SHA / 'runtime.tar.gz').read_bytes() == raw
+
+
+@pytest.mark.parametrize('state', ['failed', 'installed'])
+def test_boot_hook_does_not_requeue_terminal_original_install(tmp_path, monkeypatch, state):
+  from openpilot.tools.jetson import offline_boot_hook as hook
+  import sys
+  (tmp_path / 'run').mkdir()
+  (tmp_path / 'run/carrot-storage.json').write_text('{"state":"protected"}')
+  source, sha = 'a' * 40, 'b' * 64
+  monkeypatch.setattr(hook, 'NEXO_SOURCE', source)
+  monkeypatch.setattr(hook, 'NEXO_SHA', sha)
+  folder = tmp_path / 'opt/carrot-jetlink/offline-nexo' / sha
+  folder.mkdir(parents=True)
+  receipt = folder / 'result.json'
+  value = json.dumps({'format': 1, 'state': state, 'source_commit': source,
+                      'installation_started': True})
+  receipt.write_text(value)
+  def forbidden(*args, **kwargs):
+    pytest.fail('terminal result must not mount SETUP or launch installer')
+  monkeypatch.setitem(sys.modules, 'protected_storage', SimpleNamespace(setup_mount=forbidden))
+  monkeypatch.setattr(hook.subprocess, 'run', forbidden)
+  hook.nexo_offline_boot(tmp_path)
+  assert receipt.read_text() == value
+  receipt.write_text('{}')
+  with pytest.raises(ValueError, match='identity mismatch'):
+    hook.nexo_offline_boot(tmp_path)
+  receipt.unlink()
+  receipt.symlink_to('/dev/null')
+  with pytest.raises(OSError):
+    hook.nexo_offline_boot(tmp_path)
