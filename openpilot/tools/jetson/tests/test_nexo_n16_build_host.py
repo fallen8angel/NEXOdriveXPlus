@@ -136,3 +136,18 @@ def test_summary_and_fingerprint_cli(monkeypatch, capsys):
   assert out['latest_route_decision'] == 'offline_review_only'
   assert out['target_headroom']['verified_profile_count'] == 1
   assert out['production_activation_allowed'] is False
+
+
+def test_environment_cli_is_separate_from_existing_audit(monkeypatch, capsys):
+  import json
+  import sys
+  from openpilot.tools.jetson import nexo_n16_build_host as module
+  from openpilot.tools.jetson import nexo_n16_build_environment as environment
+
+  monkeypatch.setattr(environment, 'compare_environment', lambda: {'automatic_build_allowed': False})
+  def forbidden():
+    raise AssertionError('ordinary report must not run in environment CLI mode')
+  monkeypatch.setattr(module, 'audit', forbidden)
+  monkeypatch.setattr(sys, 'argv', ['build_host', '--environment'])
+  module.main()
+  assert json.loads(capsys.readouterr().out) == {'automatic_build_allowed': False}
