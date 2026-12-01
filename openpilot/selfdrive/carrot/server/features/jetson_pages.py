@@ -297,6 +297,8 @@ async function refresh(){
     $('autoObserver').textContent=[
       '연결 단계: '+(health.label||'관측 대기'),
       '최근 SSH 시각 확인: '+fmt(health.recent_ssh_clock_check),
+      '설치 후 SSH 버전·서비스 검사: '+(d.post_update_verification?.status||'not_checked')+
+        ' · 시도 '+fmt(d.post_update_verification?.attempts),
       '자동 진단: '+(assessment.code||'관측 대기'),
       '원인: '+(assessment.reason||d.observer_error||'관측 대기'),
       'g1 NCM: '+(detected.ncm_interface||'확인 불가')+' · 소유자 '+(detected.gadget_owners||[]).join(', '),

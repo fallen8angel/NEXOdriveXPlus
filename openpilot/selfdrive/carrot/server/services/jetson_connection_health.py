@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 ACTIVE = frozenset(('checking', 'downloading', 'checking_jetson_ssh',
                     'transferring', 'preflight', 'installing', 'verifying'))
@@ -46,6 +47,70 @@ def classify(evidence, job, clock, *, now):
           'peer_recent': peer, 'ncm_path_ready': route,
           'display_session_verified': display, 'native_session_verified': native,
           'clock_check_age_s': clock_age, 'recent_ssh_clock_check': ssh_recent,
-          'post_update_link_observed': stage == 'completed' and (display or native),
+          'live_link_observed_while_job_completed': stage == 'completed' and (display or native),
           'post_update_version_verified_by_this_check': False,
           'physical_hud_verified': False, 'automatic_restart_performed': False}
+
+
+MAX_POST_UPDATE_ATTEMPTS = 3
+POST_UPDATE_RETRY_S = 30
+OWNERS = ('carrot-jetlink.service', 'carrot-jetlink-hud.service')
+
+
+def job_identity(job, target):
+  commit = job.get('commit')
+  if (job.get('stage') != 'completed' or not isinstance(commit, str)
+      or re.fullmatch(r'[0-9a-f]{40}', commit) is None or not target
+      or type(job.get('updated')) is not int or type(job.get('pid')) is not int):
+    return None
+  return (target, commit, job['updated'], job['pid'])
+
+
+def next_attempt(job, target, previous, now):
+  key = job_identity(job, target)
+  if key is None:
+    return None
+  if not isinstance(previous, dict) or previous.get('key') != key:
+    return 1
+  count = previous.get('attempts', MAX_POST_UPDATE_ATTEMPTS)
+  elapsed = age(previous.get('checked_mono'), now)
+  if (previous.get('status') == 'verified' or type(count) is not int
+      or count < 1 or count >= MAX_POST_UPDATE_ATTEMPTS
+      or elapsed is None or elapsed < POST_UPDATE_RETRY_S):
+    return None
+  return count + 1
+
+
+def verify_remote(job, target, response, *, attempt, now):
+  key = job_identity(job, target)
+  remote = response.get('status') if response.get('ok') is True else None
+  remote = remote if isinstance(remote, dict) else {}
+  summary = remote.get('summary') or {}
+  units = remote.get('services') or {}
+  sha = summary.get('jetson_version') if isinstance(summary, dict) else None
+  if not isinstance(sha, str) or re.fullmatch(r'[0-9a-f]{40}', sha) is None:
+    sha = None
+  service_states = {}
+  for name in OWNERS:
+    unit = units.get(name) if isinstance(units, dict) else None
+    state = unit.get('ActiveState') if isinstance(unit, dict) else None
+    service_states[name] = state if state in ('active', 'inactive', 'failed', 'activating', 'deactivating') else None
+  if key is None or response.get('ok') is not True:
+    status = 'ssh_unverified'
+  elif sha != key[1]:
+    status = 'version_mismatch_or_unknown'
+  elif not all(s == 'active' for s in service_states.values()):
+    status = 'service_unverified'
+  else:
+    status = 'verified'
+  return {'key': key, 'status': status, 'checked_mono': now, 'attempts': attempt,
+          'installed_commit': sha, 'services': service_states}
+
+
+def public_verification(job, target, previous, now):
+  key = job_identity(job, target)
+  if key is None or not isinstance(previous, dict) or previous.get('key') != key:
+    return {'status': 'not_checked', 'attempts': 0, 'historical_observation': True}
+  return {**{k: v for k, v in previous.items() if k != 'key'},
+          'age_s': age(previous.get('checked_mono'), now), 'historical_observation': True,
+          'expected_commit': key[1], 'physical_hud_verified': False}
