@@ -34,6 +34,17 @@ NEXO_FILES = {
   'openpilot/tools/jetson/nexo_n16_trt_trial.py': '20e59a555aabd0b54850410bcf1594fccf393781',
   'openpilot/tools/jetson/offline_boot_hook.py': '8813813b0435789fcb6581e9af15782ae997c19c',
 }
+# Preserve the historical reference. Separately recognize the reviewed integrated
+# sources so an expected HUD/boot update is not mislabeled as an unexplained edit.
+INTEGRATED_REFERENCES = {
+  'connection_stability': '973be7d62da90a5bdaace227b9e6716ac8be3e21',
+  'offline_preparation': '36d22431195a1b7bbf7f01c8fcd491a59c173e1c',
+}
+INTEGRATED_FILES = {
+  **NEXO_FILES,
+  'openpilot/tools/jetson/nexo_n16_trt_trial.py': '139850198154acc6c0f5ec9d02e29e74b3413f45',
+  'openpilot/tools/jetson/offline_boot_hook.py': '0126256188edab2f598fff80ce662f9aa7165aa0',
+}
 SERVICES = ('carrot-jetlink.service', 'carrot-jetlink-hud.service',
             'carrot-jetlink-boot-display.service', 'carrot-jetlink-xorg.service',
             'carrot-jetlink-wifi.service', 'nexo-jetson-ncm.service')
@@ -130,6 +141,9 @@ def compare_environment(root=ROOT, *, memory=None, services=None, diagnostic=Non
                       'carrot_wip_blob': REFERENCE_FILES.get('third_party/jetlink/jetlink/' + name)}
                for name, expected in vendor.items()}
   local = {name: source_identity(release / name, expected) for name, expected in NEXO_FILES.items()}
+  integrated = {name: {**source_identity(release / name, expected),
+                       'historical_blob': NEXO_FILES[name]}
+                for name, expected in INTEGRATED_FILES.items()}
   route = diagnostic.get('native_route_benchmark', {})
   histories = route.get('whole_model_memory_history', {})
   profiles = {}
@@ -145,6 +159,12 @@ def compare_environment(root=ROOT, *, memory=None, services=None, diagnostic=Non
                          'files': REFERENCE_FILES},
     'nexo_reference': {'commit': NEXO_REVIEWED, 'installed_source_identity': local,
                        'all_reviewed_local_sources_match': all(v['matches'] is True for v in local.values())},
+    'integrated_source_review': {
+      'reference_commits': INTEGRATED_REFERENCES,
+      'installed_source_identity': integrated,
+      'all_reviewed_integrated_sources_match': all(v['matches'] is True for v in integrated.values()),
+      'immutable_boot_partition_inspected': False,
+    },
     'installed_vendor_identity': installed,
     'vendor_reference_verified': diagnostic.get('vendor_reference_verified') is True,
     'model': {'experiment_sha256': diagnostic.get('experiment_model_sha256'),

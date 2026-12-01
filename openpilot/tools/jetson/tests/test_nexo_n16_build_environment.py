@@ -68,3 +68,17 @@ def test_report_separates_static_evidence_from_current_observation(tmp_path):
               'services_changed', 'engine_build_attempted', 'automatic_build_allowed',
               'engine_transfer_approved', 'production_activation_allowed'):
     assert out[key] is False
+
+
+def test_integrated_review_distinguishes_historical_boot_hook_from_new_expected_source(tmp_path, monkeypatch):
+  # Simulate exact hashes without requiring a packaged Jetson filesystem.
+  def observe(path, expected):
+    actual = next((blob for name, blob in env.INTEGRATED_FILES.items()
+                   if str(path).endswith('/' + name)), None)
+    return {'expected_blob': expected, 'installed_blob': actual,
+            'matches': actual == expected if actual else None}
+  monkeypatch.setattr(env, 'source_identity', observe)
+  out = env.compare_environment(tmp_path, memory={}, services={}, diagnostic={})
+  assert out['nexo_reference']['all_reviewed_local_sources_match'] is False
+  assert out['integrated_source_review']['all_reviewed_integrated_sources_match'] is True
+  assert out['integrated_source_review']['immutable_boot_partition_inspected'] is False
