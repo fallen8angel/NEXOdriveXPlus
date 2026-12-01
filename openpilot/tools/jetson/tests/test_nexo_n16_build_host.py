@@ -151,3 +151,14 @@ def test_environment_cli_is_separate_from_existing_audit(monkeypatch, capsys):
   monkeypatch.setattr(sys, 'argv', ['build_host', '--environment'])
   module.main()
   assert json.loads(capsys.readouterr().out) == {'automatic_build_allowed': False}
+
+
+def test_boot_plan_cli_is_non_executing(monkeypatch, capsys):
+  import json
+  import sys
+  from openpilot.tools.jetson import nexo_n16_build_host as module
+  from openpilot.tools.jetson import nexo_n16_boot_plan as boot
+  monkeypatch.setattr(boot, 'report', lambda: {'automatic_build_allowed': False})
+  monkeypatch.setattr(sys, 'argv', ['build_host', '--boot-plan'])
+  module.main()
+  assert json.loads(capsys.readouterr().out) == {'automatic_build_allowed': False}

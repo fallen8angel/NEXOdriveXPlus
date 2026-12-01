@@ -365,3 +365,12 @@ def test_tactic128_requires_checked_prepatch_and_offline_profile():
   with pytest.raises(ValueError):
     validate_whole_carrot_mode(True, **base)
   validate_whole_carrot_mode(True, **base, allow_tighter_tactic=True)
+
+
+def test_retention_without_tactic128_never_checks_vehicle_or_runs(monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_trt_trial as module
+  def forbidden(*args, **kwargs):
+    raise AssertionError('invalid profile must fail before readiness')
+  monkeypatch.setattr(module, 'readiness', forbidden)
+  with pytest.raises(ValueError, match='Timing-cache retention requires'):
+    module.trial(forbidden, retain_offline_timing_cache=True)

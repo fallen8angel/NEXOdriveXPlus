@@ -713,7 +713,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           whole_carrot_probe: bool = False, parser_memory_probe: bool = False,
           no_compilation_cache: bool = False, memory_wait_s: int = 0,
           prepatch_only: bool = False, retain_checked_prepatch: bool = False,
-          reuse_checked_prepatch: bool = False, host_arena_bound: bool = False):
+          reuse_checked_prepatch: bool = False, host_arena_bound: bool = False,
+          retain_offline_timing_cache: bool = False):
   from openpilot.tools.jetson.nexo_n16_prepatch_cache import validate_options
   validate_options(retain_checked_prepatch, reuse_checked_prepatch, prepatch_only=prepatch_only,
                    no_compilation_cache=no_compilation_cache)
@@ -735,6 +736,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     split_builder=split_builder, workspace_mib=workspace_mib, optimization_level=optimization_level,
     no_compilation_cache=no_compilation_cache, reuse_checked_prepatch=reuse_checked_prepatch,
     host_arena_bound=host_arena_bound, parser_memory_probe=parser_memory_probe, prepatch_only=prepatch_only)
+  from openpilot.tools.jetson.nexo_n16_timing_cache import validate_retention_mode
+  validate_retention_mode(retain_offline_timing_cache, tighter=tighter)
   if type(no_compilation_cache) is not bool or (no_compilation_cache and (
       parser_memory_probe or not (tighter or whole_low_memory_profile(whole_carrot_probe, optimization_level, tactic_dram_mib)))):
     raise ValueError('Compilation-cache experiment requires whole opt0/tactic256 without parser-only mode')
@@ -807,6 +810,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
   with lockpath.open('a+b') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     admission = None
+    if retain_offline_timing_cache:
+      from openpilot.tools.jetson.nexo_n16_timing_cache import SLOT as TIMING_SLOT
+      if (cache / TIMING_SLOT).exists() or (cache / TIMING_SLOT).is_symlink():
+        raise ValueError('Offline timing-cache slot already exists; refusing overwrite')
     if retain_checked_prepatch:
       from openpilot.tools.jetson.nexo_n16_prepatch_cache import SLOT
       if (cache / SLOT).exists() or (cache / SLOT).is_symlink():
@@ -924,7 +931,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                       no_compilation_cache=True, compilation_cache_disabled_verified=False)
     if tighter:
       report.update(builder_profile='whole_carrot_opt0_tactic128_reused_prepatch',
-                    tactic128_effective_verified=False)
+                    tactic128_effective_verified=False,
+                    offline_timing_cache_retention_requested=retain_offline_timing_cache)
     if reuse_checked_prepatch:
       report.update(checked_prepatch_reuse_requested=True, checked_prepatch_reused=False,
                     cpu_prepatch_skipped=False)
@@ -1079,6 +1087,15 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config):
         raise RuntimeError('Selected Jetson installation changed at completion')
       report.update(json.loads((stage / 'result.json').read_text()))
+      if retain_offline_timing_cache and report.get('state') == 'passed':
+        from openpilot.tools.jetson.nexo_n16_timing_cache import retain as retain_timing
+        from openpilot.tools.jetson.nexo_n16_parser_memory import host_fingerprint
+        def timing_guard():
+          return (checked_state() is True and (ROOT / 'current').resolve() == release
+                  and (ROOT / 'updates/nexo-ncm.json').read_bytes() == config
+                  and mem_available() >= MEMORY_FLOOR and shutil.disk_usage(cache).free >= DISK_FLOOR
+                  and time.monotonic() <= until)
+        report['offline_timing_cache'] = retain_timing(cache, stage, report, host_fingerprint(), timing_guard)
       if retain_checked_prepatch:
         if report.get('state') != 'cpu_prepatch_complete':
           raise RuntimeError('No successful CPU prepatch to retain')
@@ -1210,7 +1227,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           report['compilation_cache_disabled_verified'] = bool(
             report.get('compilation_cache_disabled_verified') or worker_result.get('compilation_cache_disabled_verified'))
         if tighter:
-          report['tactic128_effective_verified'] = worker_result.get('tactic128_effective_verified') is True
+          report['tactic128_effective_verified'] = (
+            report.get('tactic128_effective_verified') is True or worker_result.get('tactic128_effective_verified') is True)
         report['engine_build_attempted'] = bool(report.get('engine_build_attempted') or worker_result.get('engine_build_attempted'))
         if report['state'] != 'passed':
           report['gpu_inference_verified'] = False
@@ -1264,6 +1282,8 @@ def main():
                       help='Use verified offline ONNX instead of patch subprocess in isolated no-compilation-cache trial')
   parser.add_argument('--whole-host-arena-bound', action='store_true',
                       help='Experimental glibc arena cap in isolated builder only; requires checked ONNX reuse and no-compilation-cache')
+  parser.add_argument('--retain-offline-timing-cache', action='store_true',
+                      help='Retain only a successful isolated tactic128 timing cache in a private slot; never reuse automatically')
   parser.add_argument('--whole-parser-memory-probe', action='store_true',
                       help='Parse and trim free libc heap pages, then stop without engine build; whole opt0/tactic256 only')
   parser.add_argument('--whole-memory-wait-s', type=int, default=0,
@@ -1295,7 +1315,8 @@ def main():
                    no_compilation_cache=args.whole_no_compilation_cache, memory_wait_s=args.whole_memory_wait_s,
                    prepatch_only=args.whole_prepatch_only, retain_checked_prepatch=args.retain_checked_prepatch,
                    reuse_checked_prepatch=args.reuse_checked_prepatch,
-                   host_arena_bound=args.whole_host_arena_bound)
+                   host_arena_bound=args.whole_host_arena_bound,
+                    retain_offline_timing_cache=args.retain_offline_timing_cache)
   print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
