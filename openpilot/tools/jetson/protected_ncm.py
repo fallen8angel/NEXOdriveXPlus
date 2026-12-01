@@ -198,6 +198,7 @@ def network_once(value):
     raise ValueError('NCM peer does not have a direct USB route')
   carrier = (NET / interface / 'carrier').read_text().strip()
   return {'state': 'ready' if carrier == '1' else 'waiting_usb', 'interface': interface,
+          'configured_interface': value['interface'], 'interface_renamed': interface != value['interface'],
           'updated': time.monotonic(), 'configuration': signature(value), 'error': ''}
 
 

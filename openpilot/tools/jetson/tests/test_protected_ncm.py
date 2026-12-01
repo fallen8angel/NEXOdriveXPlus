@@ -124,7 +124,9 @@ def test_detach_renamed_reenumeration_and_ambiguous_devices(linux):
   with pytest.raises(ValueError, match='Expected one'):
     ncm.network_once(config)
   linux['add']('enxRecreated', 8)
-  assert ncm.network_once(config)['interface'] == 'enxRecreated'
+  renamed = ncm.network_once(config)
+  assert renamed['interface'] == 'enxRecreated'
+  assert renamed['configured_interface'] == IFACE and renamed['interface_renamed'] is True
   linux['add']('enxAmbiguous', 9)
   with pytest.raises(ValueError, match='Expected one'):
     ncm.network_once(config)
