@@ -1540,7 +1540,12 @@ async def _recheck_completed_update(state, ssh_target):
     safe, _ = await asyncio.to_thread(hud_updater.installation_ready)
     if not safe or key != post_update_identity(_hud_update_status(), target()):
       return
-    response = await ssh_action(ssh_target, 'status')
+    try:
+      response = await ssh_action(ssh_target, 'status')
+    except asyncio.CancelledError:
+      raise
+    except Exception:
+      response = {'ok': False}
     if key == post_update_identity(_hud_update_status(), target()):
       state['post_update_verification'] = verify_post_update_remote(
         job, ssh_target, response, attempt=attempt, now=time.monotonic())

@@ -170,6 +170,9 @@ def test_worker_reports_only_after_installer_exits_and_checks_activation(tmp_pat
   monkeypatch.setattr(boot.subprocess, 'run', run)
   result = boot.worker(bundle, sha, source)
   assert result['state'] == ('installed' if good else 'failed')
+  assert result['installer_exit_code'] == (0 if good else 1)
+  if not good:
+    assert result['failure_phase'] == 'protected_installer'
   assert result['vehicle_inference_verified'] is False and result['physical_hud_verified'] is False
   assert results == [result] and json.loads((folder / 'result.json').read_text()) == result
   # Completed success/failure never reruns its installer at the next boot.

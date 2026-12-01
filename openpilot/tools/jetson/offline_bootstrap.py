@@ -129,11 +129,13 @@ def worker(bundle, sha256, source):
     result = subprocess.run(['/usr/bin/python3', str(expected / 'protected_install.py'), 'install',
                              '--bundle', str(bundle), '--sha256', sha256], check=False)
     value['installer_exit_code'] = result.returncode
+    if result.returncode != 0:
+      raise RuntimeError('Protected installer exited unsuccessfully')
     failure_phase = 'activation_confirmation'
     status_file = ROOT / 'updates/nexo-install-status.json'
     status = json.loads(status_file.read_text()) if status_file.exists() else {}
     current = module.selected_release()
-    if (result.returncode != 0 or current.name != 'nexo-' + source or not module.active() or
+    if (current.name != 'nexo-' + source or not module.active() or
         status.get('state') != 'installed' or status.get('source_commit') != source):
       raise RuntimeError('Protected installer did not confirm activation')
     value.update(state='installed', synthetic_inference=status.get('synthetic_inference') is True)
