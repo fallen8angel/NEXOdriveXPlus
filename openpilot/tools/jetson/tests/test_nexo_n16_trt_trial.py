@@ -348,3 +348,20 @@ def test_prepatch_only_worker_never_enters_builder(tmp_path, monkeypatch):
   assert out['gpu_inference_verified'] is out['engine_build_attempted'] is False
   assert out['production_activation_allowed'] is False
   assert classify_trial(out)['diagnosis_code'] == 'cpu_prepatch_only_checked_no_build'
+
+
+def test_tactic128_requires_checked_prepatch_and_offline_profile():
+  from openpilot.tools.jetson.nexo_n16_trt_trial import validate_tighter_tactic_mode, validate_whole_carrot_mode
+  profile = dict(whole_carrot_probe=True, split_builder=True, workspace_mib=256, optimization_level=0,
+                 no_compilation_cache=True, reuse_checked_prepatch=True, host_arena_bound=False,
+                 parser_memory_probe=False, prepatch_only=False)
+  assert validate_tighter_tactic_mode(128, **profile)
+  assert not validate_tighter_tactic_mode(256, **profile)
+  for key, value in profile.items():
+    invalid = not value if type(value) is bool else value + 1
+    with pytest.raises(ValueError):
+      validate_tighter_tactic_mode(128, **{**profile, key: invalid})
+  base = dict(split_builder=True, workspace_mib=256, optimization_level=0, tactic_dram_mib=128, other_mode=False)
+  with pytest.raises(ValueError):
+    validate_whole_carrot_mode(True, **base)
+  validate_whole_carrot_mode(True, **base, allow_tighter_tactic=True)

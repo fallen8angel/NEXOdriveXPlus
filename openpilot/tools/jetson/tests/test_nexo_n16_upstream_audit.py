@@ -467,3 +467,19 @@ def test_reuse_and_arena_actual_guard_receipts_are_distinct(tmp_path):
   assert not report['nexo_host_arena_bound']['receipt_consistent']
   assert not report['host_allocator_comparison']['comparison_available']
   assert not report['automatic_build_allowed']
+
+
+def test_tactic128_receipt_requires_effective_worker_profile():
+  record = {'builder_profile': audit.EXTRA_PROFILES['tactic128'][1], 'whole_carrot_probe': True,
+            'parser_memory_probe': False, 'no_compilation_cache': True,
+            'compilation_cache_disabled_verified': True, 'optimization_level': 0,
+            'workspace_mib': 256, 'tactic_dram_mib': 128, 'split_builder': True,
+            'state': 'failed', 'checked_prepatch_reuse_requested': True,
+            'engine_build_attempted': True, 'ssh_guard': {'offroad_allowed': True},
+            'tactic128_effective_verified': True,
+            'worker_result': {'checked_prepatch_reused': True, 'cpu_prepatch_skipped': True,
+                              'tactic128_effective_verified': True}}
+  assert audit.extra_profile_verified(record, 'tactic128')
+  record['worker_result']['tactic128_effective_verified'] = False
+  assert not audit.extra_profile_verified(record, 'tactic128')
+  assert not audit.extra_profile_verified(record, 'reuse_prepatch')

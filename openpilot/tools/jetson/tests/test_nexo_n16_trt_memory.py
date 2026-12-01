@@ -15,9 +15,11 @@ def test_profile_bounds():
       validate_tactic_dram_mib(item)
 
 
-def fake_vendor(missing_pool=False, reject=False, version='10.3.0', reject_flag=False, lose_flag=False):
+def fake_vendor(missing_pool=False, reject=False, version='10.3.0', reject_flag=False, lose_flag=False,
+                lose_pool=False):
   class Config:
     max_aux_streams = 4
+    builder_optimization_level = 0
     def __init__(self):
       self.pools = {}
       self.flags = set()
@@ -43,7 +45,7 @@ def fake_vendor(missing_pool=False, reject=False, version='10.3.0', reject_flag=
     def build_serialized_network(self, net, cfg):
       return {'threads': self.max_threads, 'pools': cfg.pools, 'aux': cfg.max_aux_streams}
   trt = SimpleNamespace(__version__=version, Builder=Builder,
-                        MemoryPoolType=SimpleNamespace(TACTIC_DRAM=None if missing_pool else 99),
+                        MemoryPoolType=SimpleNamespace(TACTIC_DRAM=None if missing_pool else 99, WORKSPACE=98),
                         BuilderFlag=SimpleNamespace(DISABLE_COMPILATION_CACHE=17, DISABLE_TIMING_CACHE=18))
   vendor = SimpleNamespace(trt=trt)
   def build_engine():
@@ -53,6 +55,10 @@ def fake_vendor(missing_pool=False, reject=False, version='10.3.0', reject_flag=
     config = builder.create_builder_config()
     if lose_flag:
       config.flags.clear()
+    if config.pools.get(99) == 128 * MIB:
+      config.pools[98] = 256 * MIB
+      if lose_pool:
+        config.pools[99] = 256 * MIB
     return builder.build_serialized_network(network, config)
   vendor.build_engine = build_engine
   return vendor, trt
@@ -138,4 +144,25 @@ def test_compilation_cache_not_available_in_ordinary_builder():
   with pytest.raises(ValueError, match='explicit low-memory'):
     with bounded_vendor_builder(vendor, 512, no_compilation_cache=True):
       pass
+  assert vendor.trt is original
+
+
+def test_tactic128_requires_explicit_mode_and_effective_readback():
+  vendor, original = fake_vendor()
+  with pytest.raises(ValueError):
+    validate_tactic_dram_mib(128, allow_low_memory=True)
+  with pytest.raises(ValueError):
+    with bounded_vendor_builder(vendor, 128, allow_low_memory=True, allow_tighter_tactic=True):
+      pass
+  observed = []
+  with bounded_vendor_builder(vendor, 128, allow_low_memory=True, no_compilation_cache=True,
+                              allow_tighter_tactic=True, on_verified=lambda: observed.append(True)):
+    assert vendor.build_engine()['pools'][99] == 128 * MIB
+  assert observed == [True]
+  assert vendor.trt is original
+  vendor, original = fake_vendor(lose_pool=True)
+  with pytest.raises(RuntimeError, match='effective profile changed'):
+    with bounded_vendor_builder(vendor, 128, allow_low_memory=True, no_compilation_cache=True,
+                                allow_tighter_tactic=True):
+      vendor.build_engine()
   assert vendor.trt is original
