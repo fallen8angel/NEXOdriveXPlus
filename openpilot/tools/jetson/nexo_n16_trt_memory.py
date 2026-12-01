@@ -6,10 +6,12 @@ import inspect
 MIB = 1048576
 
 
-def validate_tactic_dram_mib(value, *, allow_low_memory=False):
+def validate_tactic_dram_mib(value, *, allow_low_memory=False, allow_tighter_tactic=False):
   if value is None:
     return None
   allowed = (256, 512, 1024) if allow_low_memory is True else (512, 1024)
+  if allow_low_memory is True and allow_tighter_tactic is True:
+    allowed = (128, *allowed)
   if type(value) is not int or value not in allowed:
     raise ValueError('tactic_dram_mib must be an explicitly permitted pool limit')
   return value * MIB
@@ -57,6 +59,12 @@ class _BoundedBuilder:
       timing_off = getattr(self._trt.BuilderFlag, 'DISABLE_TIMING_CACHE', None)
       if timing_off is None or config.get_flag(timing_off):
         raise RuntimeError('Timing-cache state unavailable or disabled; experiment must isolate compilation cache')
+      if self._limit == 128 * MIB:
+        if (config.get_memory_pool_limit(self._trt.MemoryPoolType.TACTIC_DRAM) != self._limit
+            or config.get_memory_pool_limit(self._trt.MemoryPoolType.WORKSPACE) != 256 * MIB
+            or config.builder_optimization_level != 0 or self._native.max_threads != 1
+            or config.max_aux_streams != 0):
+          raise RuntimeError('Tighter tactic experiment effective profile changed before build')
       if self._on_verified is not None:
         self._on_verified()
     return self._native.build_serialized_network(network, config)
@@ -82,10 +90,14 @@ class _TrtView:
 
 @contextmanager
 def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
-                           no_compilation_cache=False, on_verified=None):
-  if type(no_compilation_cache) is not bool or (no_compilation_cache and (allow_low_memory is not True or tactic_dram_mib != 256)):
+                           no_compilation_cache=False, on_verified=None, allow_tighter_tactic=False):
+  if type(allow_tighter_tactic) is not bool or (allow_tighter_tactic and not (
+      allow_low_memory is True and no_compilation_cache is True and tactic_dram_mib == 128)):
+    raise ValueError('Tighter tactic experiment requires explicit isolated tactic128 and no compilation cache')
+  if type(no_compilation_cache) is not bool or (no_compilation_cache and (allow_low_memory is not True or tactic_dram_mib != (128 if allow_tighter_tactic else 256))):
     raise ValueError('Compilation-cache experiment requires explicit low-memory tactic256')
-  limit = validate_tactic_dram_mib(tactic_dram_mib, allow_low_memory=allow_low_memory)
+  limit = validate_tactic_dram_mib(tactic_dram_mib, allow_low_memory=allow_low_memory,
+                                   allow_tighter_tactic=allow_tighter_tactic)
   if limit is None:
     raise ValueError('Explicit tactic DRAM limit required')
   try:

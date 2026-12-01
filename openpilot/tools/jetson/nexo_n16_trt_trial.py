@@ -278,17 +278,32 @@ def _store(path: Path, value: dict):
 
 
 def validate_whole_carrot_mode(enabled, *, split_builder, workspace_mib, optimization_level,
-                               tactic_dram_mib, other_mode):
+                               tactic_dram_mib, other_mode, allow_tighter_tactic=False):
   """Two explicit native whole-model profiles, without raising memory limits."""
   if type(enabled) is not bool:
     raise ValueError('Whole Carrot probe flag must be boolean')
   if enabled and (not split_builder or workspace_mib != 256 or other_mode
-                  or (optimization_level, tactic_dram_mib) not in ((3, 512), (0, 256))):
+                  or (optimization_level, tactic_dram_mib) not in (((3, 512), (0, 256), (0, 128))
+                      if allow_tighter_tactic is True else ((3, 512), (0, 256)))):
     raise ValueError('Whole Carrot probe requires split builder, workspace 256, opt3/tactic 512 or opt0/tactic 256, and no partition/detach mode')
 
 
 def whole_low_memory_profile(enabled, optimization_level, tactic_dram_mib):
   return enabled is True and (optimization_level, tactic_dram_mib) == (0, 256)
+
+
+def validate_tighter_tactic_mode(tactic_dram_mib, *, whole_carrot_probe, split_builder,
+                                workspace_mib, optimization_level, no_compilation_cache,
+                                reuse_checked_prepatch, host_arena_bound, parser_memory_probe, prepatch_only):
+  if tactic_dram_mib != 128:
+    return False
+  if not (type(tactic_dram_mib) is int and whole_carrot_probe is True and split_builder is True
+          and type(workspace_mib) is int and workspace_mib == 256
+          and type(optimization_level) is int and optimization_level == 0
+          and no_compilation_cache is True and reuse_checked_prepatch is True
+          and host_arena_bound is False and parser_memory_probe is False and prepatch_only is False):
+    raise ValueError('Tactic128 requires isolated whole opt0, checked ONNX reuse and no compilation cache')
+  return True
 
 
 def verify_whole_vendor(release):
@@ -342,14 +357,22 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
 
   # Preserve pinned Carrot builder and only constrain this isolated trial.
   from openpilot.tools.jetson.nexo_n16_trt_memory import bounded_vendor_builder
-  low_memory = whole_low_memory_profile(isolated, optimization_level, tactic_dram_mib)
+  tighter = tactic_dram_mib == 128
+  if tighter and not (isolated and no_compilation_cache and status.get('checked_prepatch_reused') is True
+                      and optimization_level == 0 and workspace == 256 * 1024**2):
+    raise ValueError('Tactic128 requires verified isolated prepatch and unchanged workspace')
+  low_memory = tighter or whole_low_memory_profile(isolated, optimization_level, tactic_dram_mib)
   if no_compilation_cache and not low_memory:
     raise ValueError('Compilation-cache experiment requires isolated whole opt0/tactic256')
   def cache_verified():
     status['compilation_cache_disabled_verified'] = True
+    if tighter:
+      status['tactic128_effective_verified'] = True
     _store(stage / 'result.json', status)
   cache_options = ({'no_compilation_cache': True, 'on_verified': cache_verified}
                    if no_compilation_cache else {})
+  if tighter:
+    cache_options['allow_tighter_tactic'] = True
   bounds = (bounded_vendor_builder(build, tactic_dram_mib, allow_low_memory=True, **cache_options) if low_memory else
             bounded_vendor_builder(build, tactic_dram_mib)
             if tactic_dram_mib is not None else nullcontext())
@@ -393,7 +416,9 @@ def _whole_builder_child(release, stage, plan, prepatched, status, optimization_
       status['host_allocator'] = apply_arena_bound()
       _store(stage / 'result.json', status)
     validate_whole_carrot_mode(True, split_builder=True, workspace_mib=256,
-                              optimization_level=optimization_level, tactic_dram_mib=tactic_dram_mib, other_mode=False)
+                              optimization_level=optimization_level, tactic_dram_mib=tactic_dram_mib, other_mode=False,
+                              allow_tighter_tactic=tactic_dram_mib == 128 and no_compilation_cache
+                              and status.get('checked_prepatch_reused') is True)
     if parser_memory_probe:
       from openpilot.tools.jetson.nexo_n16_parser_memory import run_parser_probe
       if not whole_low_memory_profile(True, optimization_level, tactic_dram_mib):
@@ -569,6 +594,8 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
         return
       if no_compilation_cache and status.get('compilation_cache_disabled_verified') is not True:
         raise RuntimeError('Compilation-cache experiment missing effective flag receipt')
+      if tactic_dram_mib == 128 and status.get('tactic128_effective_verified') is not True:
+        raise RuntimeError('Tactic128 effective profile missing')
       if host_arena_bound and status.get('host_allocator', {}).get('mallopt_accepted') is not True:
         raise RuntimeError('Host allocator experiment missing accepted configuration receipt')
       receipt = read_report(stage / 'whole-plan-result.json')
@@ -704,15 +731,20 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     START_MIN, RUNTIME_FLOOR, validate_wait, wait_for_reserve, blocked_report,
   )
   validate_wait(memory_wait_s, no_compilation_cache)
+  tighter = validate_tighter_tactic_mode(tactic_dram_mib, whole_carrot_probe=whole_carrot_probe,
+    split_builder=split_builder, workspace_mib=workspace_mib, optimization_level=optimization_level,
+    no_compilation_cache=no_compilation_cache, reuse_checked_prepatch=reuse_checked_prepatch,
+    host_arena_bound=host_arena_bound, parser_memory_probe=parser_memory_probe, prepatch_only=prepatch_only)
   if type(no_compilation_cache) is not bool or (no_compilation_cache and (
-      parser_memory_probe or not whole_low_memory_profile(whole_carrot_probe, optimization_level, tactic_dram_mib))):
+      parser_memory_probe or not (tighter or whole_low_memory_profile(whole_carrot_probe, optimization_level, tactic_dram_mib)))):
     raise ValueError('Compilation-cache experiment requires whole opt0/tactic256 without parser-only mode')
   if type(parser_memory_probe) is not bool or (parser_memory_probe and not whole_low_memory_profile(
       whole_carrot_probe, optimization_level, tactic_dram_mib)):
     raise ValueError('Parser memory probe requires whole opt0/tactic256')
   validate_whole_carrot_mode(whole_carrot_probe, split_builder=split_builder, workspace_mib=workspace_mib,
                             optimization_level=optimization_level, tactic_dram_mib=tactic_dram_mib,
-                            other_mode=any((partition_plan_only, partition_extract_only, partition_parity_only,
+                            allow_tighter_tactic=tighter,
+                             other_mode=any((partition_plan_only, partition_extract_only, partition_parity_only,
                               partition_boundary_diagnose_only, partition_stateful_cpu_only, partition_gpu_parity,
                               carrot_builder_profile, detach_short, trace_targets is not None)))
   if type(carrot_builder_profile) is not bool or (carrot_builder_profile and not partition_gpu_parity):
@@ -749,8 +781,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       partition_extract_only or partition_parity_only or partition_boundary_diagnose_only or sequence_trial):
     raise ValueError('Alternate N16 cuts are restricted to CPU extraction/parity/diagnosis modes')
   from openpilot.tools.jetson.nexo_n16_trt_memory import validate_tactic_dram_mib
-  low_memory = whole_low_memory_profile(whole_carrot_probe, optimization_level, tactic_dram_mib)
-  validate_tactic_dram_mib(tactic_dram_mib, allow_low_memory=low_memory)
+  low_memory = tighter or whole_low_memory_profile(whole_carrot_probe, optimization_level, tactic_dram_mib)
+  validate_tactic_dram_mib(tactic_dram_mib, allow_low_memory=low_memory, allow_tighter_tactic=tighter)
   if any(type(x) is not bool for x in (split_builder, partition_plan_only,
                                       partition_extract_only, partition_parity_only,
                                       partition_boundary_diagnose_only, partition_stateful_cpu_only, partition_gpu_parity)):
@@ -876,7 +908,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                        cache / 'nexo-n16-partition-boundary-diagnosis-memory.json' if partition_boundary_diagnose_only else TIMELINE)
     if whole_carrot_probe:
       stem = ('nexo-n16-whole-parser-memory-probe' if parser_memory_probe else
-              'nexo-n16-whole-host-arena-bound' if host_arena_bound else
+              'nexo-n16-whole-tactic128' if tighter else
+               'nexo-n16-whole-host-arena-bound' if host_arena_bound else
               'nexo-n16-whole-reused-prepatch' if reuse_checked_prepatch else
               'nexo-n16-whole-no-compilation-cache' if no_compilation_cache else
               'nexo-n16-whole-low-memory-probe' if low_memory else 'nexo-n16-whole-carrot-probe')
@@ -889,6 +922,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       if no_compilation_cache:
         report.update(builder_profile='whole_carrot_opt0_tactic256_no_compilation_cache',
                       no_compilation_cache=True, compilation_cache_disabled_verified=False)
+    if tighter:
+      report.update(builder_profile='whole_carrot_opt0_tactic128_reused_prepatch',
+                    tactic128_effective_verified=False)
     if reuse_checked_prepatch:
       report.update(checked_prepatch_reuse_requested=True, checked_prepatch_reused=False,
                     cpu_prepatch_skipped=False)
@@ -1173,6 +1209,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if no_compilation_cache:
           report['compilation_cache_disabled_verified'] = bool(
             report.get('compilation_cache_disabled_verified') or worker_result.get('compilation_cache_disabled_verified'))
+        if tighter:
+          report['tactic128_effective_verified'] = worker_result.get('tactic128_effective_verified') is True
         report['engine_build_attempted'] = bool(report.get('engine_build_attempted') or worker_result.get('engine_build_attempted'))
         if report['state'] != 'passed':
           report['gpu_inference_verified'] = False
@@ -1203,8 +1241,8 @@ def main():
                       help='TensorRT builder tactic exploration level; 0 is minimum')
   parser.add_argument('--split-builder', action='store_true',
                       help='Patch ONNX in a separate CPU-only process before importing TensorRT')
-  parser.add_argument('--tactic-dram-mib', type=int, choices=(256, 512, 1024), default=None,
-                      help='Opt-in TensorRT tactic DRAM budget; 256 only for whole opt0 probe, not total CUDA memory')
+  parser.add_argument('--tactic-dram-mib', type=int, choices=(128, 256, 512, 1024), default=None,
+                      help='Opt-in TensorRT tactic DRAM budget; 128 requires checked prepatch reuse and isolated no-compilation-cache; not total CUDA memory')
   parser.add_argument('--partition-plan-only', action='store_true',
                       help='CPU-only graph cut candidates; never build a TensorRT engine')
   parser.add_argument('--partition-extract-only', action='store_true',

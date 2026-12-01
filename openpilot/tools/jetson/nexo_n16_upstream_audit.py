@@ -211,11 +211,12 @@ DIRECT_FLAGS = ('partition_plan_only', 'partition_extract_only', 'partition_pari
                 'partition_boundary_diagnose_only', 'partition_stateful_cpu_only', 'partition_gpu_parity')
 
 
-# All three isolated profiles retain distinct receipts; none is a live engine.
+# Isolated profiles retain distinct receipts; none is a live engine.
 EXTRA_PROFILES = {
   'compilation_cache': ('nexo-n16-whole-no-compilation-cache', 'whole_carrot_opt0_tactic256_no_compilation_cache'),
   'reuse_prepatch': ('nexo-n16-whole-reused-prepatch', 'whole_carrot_opt0_tactic256_no_compilation_cache'),
   'host_arena': ('nexo-n16-whole-host-arena-bound', 'whole_carrot_opt0_tactic256_host_arena_bound'),
+  'tactic128': ('nexo-n16-whole-tactic128', 'whole_carrot_opt0_tactic128_reused_prepatch'),
 }
 
 
@@ -227,7 +228,8 @@ def extra_profile_verified(record, profile):
       or record.get('no_compilation_cache') is not True
       or record.get('compilation_cache_disabled_verified') is not True
       or record.get('optimization_level') != 0 or record.get('workspace_mib') != 256
-      or record.get('tactic_dram_mib') != 256 or record.get('split_builder') is not True):
+      or record.get('tactic_dram_mib') != (128 if profile == 'tactic128' else 256)
+      or record.get('split_builder') is not True):
     return False
   if profile == 'compilation_cache':
     return record.get('checked_prepatch_reuse_requested') is not True and record.get('host_arena_bound_requested') is not True
@@ -243,6 +245,10 @@ def extra_profile_verified(record, profile):
       or record.get('engine_build_attempted') is not True
       or record.get('ssh_guard', {}).get('offroad_allowed') is not True):
     return False
+  if profile == 'tactic128':
+    return (record.get('host_arena_bound_requested') is not True
+            and record.get('tactic128_effective_verified') is True
+            and evidence.get('tactic128_effective_verified') is True)
   if profile == 'reuse_prepatch':
     return record.get('host_arena_bound_requested') is not True
   receipt = record.get('host_allocator')
@@ -302,7 +308,7 @@ def direct_path_evidence(cache, *, native_probe=False, low_memory=False, compila
         or data.get('gpu_parity_verified') is not False
         or data.get('production_activation_allowed') is not False
         or data.get('workspace_mib') != 256 or data.get('optimization_level') != (0 if low_memory else 3)
-        or data.get('tactic_dram_mib') != (256 if low_memory else 512) or data.get('split_builder') is not True
+        or data.get('tactic_dram_mib') != (128 if experiment == 'tactic128' else 256 if low_memory else 512) or data.get('split_builder') is not True
         or (data['state'] == 'passed' and (
             data.get('whole_builder_exited_before_load') is not True
             or data.get('whole_plan_built') is not True
@@ -430,7 +436,7 @@ def whole_memory_history(cache, *, native_probe=False, low_memory=False, experim
         or record.get('whole_carrot_probe', False) is not (native_probe or low_memory)
         or (experiment is not None and not extra_profile_verified(record, experiment))
         or (low_memory and (record.get('builder_profile') != (EXTRA_PROFILES[experiment][1] if experiment is not None else 'whole_carrot_opt0_tactic256')
-            or record.get('optimization_level') != 0 or record.get('tactic_dram_mib') != 256
+            or record.get('optimization_level') != 0 or record.get('tactic_dram_mib') != (128 if experiment == 'tactic128' else 256)
             or record.get('workspace_mib') != 256))
         or 'memory reserve below 2 GiB' not in str(record.get('error'))):
       raise ValueError('No completed whole-build host-memory-guard record')
@@ -554,7 +560,9 @@ def native_route_benchmark(cache, vendor_verified, split):
   cache_direct = direct_path_evidence(cache, compilation_cache_probe=True)
   reuse_direct = direct_path_evidence(cache, experiment='reuse_prepatch')
   arena_direct = direct_path_evidence(cache, experiment='host_arena')
-  direct = (arena_direct if arena_direct['receipt_consistent'] else
+  tighter_direct = direct_path_evidence(cache, experiment='tactic128')
+  direct = (tighter_direct if tighter_direct['receipt_consistent'] else
+            arena_direct if arena_direct['receipt_consistent'] else
             reuse_direct if reuse_direct['receipt_consistent'] else
             cache_direct if cache_direct['receipt_consistent'] else
             low_direct if low_direct['receipt_present'] else
@@ -572,6 +580,9 @@ def native_route_benchmark(cache, vendor_verified, split):
     next_step = 'verify_installed_carrot_vendor_identity'
   elif direct['whole_engine_synthetic_verified']:
     next_step = 'design_guarded_whole_model_recurrent_parity_without_activation'
+  elif tighter_direct['receipt_present']:
+    next_step = ('review_tactic128_result_no_identical_retry' if tighter_direct['receipt_consistent'] else
+                 'review_tactic128_effective_profile_failure_no_identical_retry')
   elif arena_direct['receipt_present']:
     next_step = ('qualify_higher_memory_host_or_distinct_build_strategy_no_identical_retry'
                  if extra_memory['host_arena']['memory_evidence_consistent'] else
@@ -602,6 +613,7 @@ def native_route_benchmark(cache, vendor_verified, split):
     'nexo_no_compilation_cache': cache_direct,
     'nexo_reuse_checked_prepatch': reuse_direct, 'nexo_host_arena_bound': arena_direct,
     'host_allocator_comparison': comparison,
+    'nexo_tactic128': tighter_direct,
     'nexo_split': split, 'nexo_cpu_storage_sensitivity': accumulation,
     'whole_model_memory_history': {'legacy': legacy_memory, 'native_probe': native_memory,
                                    'low_memory_probe': low_memory, **extra_memory},
