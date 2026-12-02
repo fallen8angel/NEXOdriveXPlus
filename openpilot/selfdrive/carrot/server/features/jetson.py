@@ -1228,7 +1228,12 @@ async def api_hud_update_status(_request):
   return web.json_response({'ok': True, 'job': _hud_update_status()}, headers={'Cache-Control': 'no-store'})
 
 
-async def _cached_hud_release_check(request, installed):
+HUD_RELEASE_PENDING_TTL_S = 30
+HUD_RELEASE_MANUAL_MIN_S = 15
+HUD_RELEASE_READY_TTL_S = 300
+
+
+async def _cached_hud_release_check(request, installed, *, refresh=False):
   """Deduplicate public release discovery across all port-7000 browser tabs.
 
   Cache only unprivileged display metadata, never SSH/vehicle safety. The
@@ -1241,16 +1246,24 @@ async def _cached_hud_release_check(request, installed):
   lookup_lock = state.setdefault('hud_release_lookup_lock', asyncio.Lock())
   async with lookup_lock:
     cached = state.get('hud_release_lookup_cache')
+    now = time.monotonic()
     if (isinstance(cached, dict) and cached.get('installed') == installed
-        and time.monotonic() < cached.get('expires_at', 0)):
-      return cached['result']
+        and now < cached.get('expires_at', 0)):
+      # Explicit checks may refresh stale display metadata, but rapid clicks,
+      # multiple browser tabs and REST quota cooldowns remain bounded.
+      cached_status = cached['result'][2]
+      can_refresh = (refresh and cached_status in ('ready', 'not_published', 'compatible_fallback')
+                     and now - cached.get('checked_at', now) >= HUD_RELEASE_MANUAL_MIN_S)
+      if not can_refresh:
+        return cached['result']
     info, release_error, release_status, latest_commit, rate_limit_reset = None, '', 'ready', None, None
-    ttl = 300
+    ttl = HUD_RELEASE_READY_TTL_S
     try:
       info = await asyncio.to_thread(hud_updater.select_release_info, installed)
       latest_commit = info.get('latest_commit', info['commit'])
       if info.get('selection') == 'compatible_fallback':
         release_status = 'compatible_fallback'
+        ttl = HUD_RELEASE_PENDING_TTL_S
       elif info.get('selection') == 'git_fallback':
         release_status = 'git_fallback'
     except hud_updater.GitHubRateLimited as error:
@@ -1258,12 +1271,13 @@ async def _cached_hud_release_check(request, installed):
       ttl = 300
     except hud_updater.PackageNotPublished as error:
       release_status, latest_commit, release_error = 'not_published', error.commit, str(error)[:350]
-      ttl = 180
+      ttl = HUD_RELEASE_PENDING_TTL_S
     except Exception as error:
       release_status, release_error, ttl = 'error', str(error)[:350], 60
     result = (info, release_error, release_status, latest_commit, rate_limit_reset)
+    checked_at = time.monotonic()
     state['hud_release_lookup_cache'] = {
-      'installed': installed, 'expires_at': time.monotonic() + ttl, 'result': result,
+      'installed': installed, 'checked_at': checked_at, 'expires_at': checked_at + ttl, 'result': result,
     }
     return result
 
@@ -1281,7 +1295,7 @@ async def api_hud_update_check(request):
     else:
       remote_error = str(remote.get('error') or '')[:300]
   info, release_error, release_status, latest_commit, rate_limit_reset = (
-    await _cached_hud_release_check(request, installed))
+    await _cached_hud_release_check(request, installed, refresh=getattr(request, 'query', {}).get('refresh') == '1'))
   safe, safety_reason = await hud_install_ready(request.app)
   return web.json_response({'ok': True, 'available': installed != info['commit'] if info and installed else None,
                             'installed': installed, 'release': ({

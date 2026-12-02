@@ -522,7 +522,7 @@ const hudUpdateStageLabels={
 };
 const hudUpdateStageName=code=>hudUpdateStageLabels[code]||'상태 확인 필요';
 let hudUpdateCommit='',hudUpdateInstalled='',hudUpdateRecheck=false,hudUpdateChecking=false;
-let hudUpdateLastCheckAt=0,hudUpdateOnResume=false;
+let hudUpdateLastCheckAt=0,hudUpdateOnResume=false,hudUpdateRetryMs=300000;
 async function hudUpdateCall(path, payload){
   const response=await fetch(path,{method:'POST',cache:'no-store',
     headers:{'Content-Type':'application/json','X-Jetson-Token':token},
@@ -541,7 +541,7 @@ function hudFailureIsHistory(job){
   return job.stage==='failed'&&Boolean(hudUpdateCommit)&&
     (hudUpdateInstalled===hudUpdateCommit||Boolean(job.commit&&job.commit!==hudUpdateCommit));
 }
-async function hudUpdateCheck(){
+async function hudUpdateCheck(manual=false){
   if(hudUpdateChecking)return;
   hudUpdateChecking=true;
   hudUpdateLastCheckAt=Date.now();
@@ -550,7 +550,7 @@ async function hudUpdateCheck(){
   $('hudUpdateMessage').textContent='검증 패키지와 젯슨 설치 상태를 확인하고 있습니다.';
   $('hudUpdateState').textContent='GitHub 릴리스 및 젯슨 버전을 확인하고 있습니다…';
   try{
-    const d=await hudUpdateCall('/api/jetson/hud-update/check',{});
+    const d=await hudUpdateCall('/api/jetson/hud-update/check'+(manual===true?'?refresh=1':''),{});
     const r=d.release||{};
     hudUpdateCommit=r.commit||'';
     hudUpdateInstalled=d.installed||'';
@@ -560,6 +560,7 @@ async function hudUpdateCheck(){
     const rateLimited=d.release_status==='rate_limited';
     hudUpdateRecheck=unpublished||compatibleFallback||gitFallback||d.release_status==='error'||rateLimited;
     hudUpdateOnResume=unpublished||compatibleFallback||rateLimited;
+    hudUpdateRetryMs=unpublished||compatibleFallback?30000:d.release_status==='error'?60000:300000;
     const previous=d.job||{};
     const oldInstall=previous.stage==='completed'&&(!hudUpdateCommit||previous.commit!==hudUpdateCommit);
     const priorFailure=hudFailureIsHistory(previous);
@@ -570,12 +571,12 @@ async function hudUpdateCheck(){
                              '선택한 패키지: 기존 설치보다 최신이며 메인까지 HUD/통신 경로 변경이 없는 검증본',
                              '최신 메인 패키지는 배포되면 다시 확인합니다.']
         :unpublished?['패키지 상태: 메인 코드의 검증/배포가 완료되지 않았거나 안전한 대체 패키지가 없습니다.',
-                      '자동 재확인: 이 페이지가 열려 있으면 5분 간격으로 검증 패키지를 다시 확인합니다.']
+                      '자동 재확인: 배포 대기 중에는 30초 간격으로 검증 패키지를 확인합니다.']
                      :d.release_error?['패키지 확인: '+d.release_error]:[]),
       ...(gitFallback?['API 요청 한도 초과 · 공식 Git 브랜치와 HUD 릴리스 태그 일치 확인',
                        '설치 전 릴리스 ZIP·내부 파일 SHA256 검증과 차량 안전 검사를 다시 수행합니다.']:[]),
       ...(rateLimited?['자동 재확인: REST 요청 제한 중에도 공식 Git 경로를 5분 간격으로 확인합니다. 제한된 REST 요청은 서버가 차단합니다.']:[]),
-      ...(hudUpdateOnResume?['화면 복귀 시: 마지막 확인에서 2분 이상 지났다면 다시 확인합니다.']:[]),
+      ...(hudUpdateOnResume?['화면 복귀 시: 재확인 간격이 지났다면 다시 확인합니다.']:[]),
       '젯슨 현재 버전: '+(d.installed||'확인 불가'),
       '업데이트 필요: '+(d.available===true?'예':d.available===false?'아니요':'확인 불가'),
       'SSH 연결: '+(d.ssh_configured?'설정됨':'미설정'),
@@ -592,16 +593,19 @@ async function hudUpdateCheck(){
       d.available===false?'설치 불필요':'확인 필요';
     $('hudSummarySafety').textContent=!d.ssh_configured?'SSH 미설정':
       d.remote_error?'SSH 연결 오류':d.can_install_safely===true?'조건 충족':'차량 안전 확인 필요';
-    $('hudUpdateMessage').textContent=priorFailure?'이전 설치 실패가 기록되어 있습니다. 상세 내역을 확인해 주세요.':
-      oldInstall?'이전 버전 설치 기록이 있습니다.':'설치 전 차량의 안전 조건을 실시간으로 확인합니다.';
     const activeJob=previous.stage&&!['idle','completed','failed'].includes(previous.stage);
-    $('hudUpdateInstall').disabled=!(hudUpdateCommit&&d.release_ready===true&&d.available===true&&d.ssh_configured&&!d.remote_error&&d.can_install_safely===true&&!activeJob);
-  }catch(e){hudUpdateCommit='';hudUpdateInstalled='';hudUpdateRecheck=true;hudUpdateOnResume=false;
+    const installReady=Boolean(hudUpdateCommit&&d.release_ready===true&&d.available===true&&d.ssh_configured&&!d.remote_error&&d.can_install_safely===true&&!activeJob);
+    $('hudUpdateInstall').disabled=!installReady;
+    $('hudUpdateMessage').textContent=installReady?'검증된 업데이트가 준비되었습니다. 설치 버튼을 누르세요.':
+      unpublished?'검증 패키지 공개 대기 중 · 30초마다 자동 확인합니다.':
+      priorFailure?'이전 설치 실패가 기록되어 있습니다. 상세 내역을 확인해 주세요.':
+      oldInstall?'이전 버전 설치 기록이 있습니다.':'설치 전 차량의 안전 조건을 실시간으로 확인합니다.';
+  }catch(e){hudUpdateCommit='';hudUpdateInstalled='';hudUpdateRecheck=true;hudUpdateOnResume=false;hudUpdateRetryMs=60000;
     $('hudSummaryRelease').textContent='확인 실패';$('hudSummaryInstalled').textContent='확인 불가';
     $('hudSummaryAvailable').textContent='확인 필요';$('hudSummarySafety').textContent='확인 필요';
     $('hudUpdateMessage').textContent='조회 오류가 발생했습니다. 상세 내역을 확인해 주세요.';
     $('hudUpdateState').textContent='확인 실패: '+String(e);}
-  finally{hudUpdateChecking=false;}
+  finally{hudUpdateLastCheckAt=Date.now();hudUpdateChecking=false;}
 }
 async function hudUpdatePoll(){
   try{
@@ -620,9 +624,7 @@ async function hudUpdatePoll(){
         $('hudUpdateInstall').disabled=true;
         $('hudSummaryAvailable').textContent='설치 진행 중';
         $('hudUpdateMessage').textContent='설치 단계: '+hudUpdateStageName(j.stage);
-      }else if(pastInstall){
-        $('hudUpdateMessage').textContent='이전 설치 기록이 있습니다. 상세 내역을 확인해 주세요.';
-      }else{
+      }else if(!pastInstall){
         $('hudUpdateMessage').textContent=j.stage==='failed'?'설치 실패 · 상세 내역을 확인해 주세요.':
           '설치 완료 기록 · 실제 HUD 출력은 별도 확인이 필요합니다.';
       }
@@ -634,7 +636,7 @@ async function hudUpdatePoll(){
     }
   }catch(_){}
 }
-$('hudUpdateCheck').onclick=hudUpdateCheck;
+$('hudUpdateCheck').onclick=()=>hudUpdateCheck(true);
 $('hudUpdateInstall').onclick=async()=>{
   if(!hudUpdateCommit)return;
   if(!confirm('차량이 P단에 완전 정지해 있고 주행 제어가 꺼져 있으며 업데이트가 완료될 때까지 P단과 젯슨 전원이 유지됩니까? (Offroad도 가능)\\n'+
@@ -650,13 +652,23 @@ $('hudUpdateInstall').onclick=async()=>{
   await hudUpdatePoll();
 };
 setInterval(hudUpdatePoll,5000);hudUpdatePoll();
-// The backend enforces REST cooldown; keep bounded Git-only discovery available.
-setInterval(()=>{if(hudUpdateRecheck&&token&&!hudUpdateChecking&&document.visibilityState!=='hidden')hudUpdateCheck();},300000);
-// A tab returning to the foreground can discover a just-published release.
-// Bound foreground checks to once every two minutes; never trigger installation.
+// Only pending/fallback release discovery gets a faster cadence. The backend
+// shares its cache and preserves REST quota cooldown; this never starts an install.
+function hudUpdatePageVisible(){
+  return document.body?.dataset?.jetsonView==='update'&&document.visibilityState!=='hidden';
+}
+setInterval(()=>{if(token&&!hudUpdateChecking&&hudUpdatePageVisible()&&
+  (!hudUpdateLastCheckAt||(hudUpdateRecheck&&Date.now()-hudUpdateLastCheckAt>=hudUpdateRetryMs)))hudUpdateCheck();},5000);
+document.querySelectorAll('[data-jetson-tab="update"]').forEach(button=>{
+  button.addEventListener('click',()=>{
+    if(token&&!hudUpdateChecking&&hudUpdatePageVisible()&&
+       Date.now()-hudUpdateLastCheckAt>=15000)hudUpdateCheck(true);
+  });
+});
+// A returning tab uses the same bounded discovery interval.
 function hudUpdateCheckOnResume(){
-  if(hudUpdateOnResume&&token&&!hudUpdateChecking&&document.visibilityState!=='hidden'&&
-    Date.now()-hudUpdateLastCheckAt>=120000)hudUpdateCheck();
+  if(hudUpdateOnResume&&token&&!hudUpdateChecking&&hudUpdatePageVisible()&&
+    Date.now()-hudUpdateLastCheckAt>=hudUpdateRetryMs)hudUpdateCheck();
 }
 document.addEventListener('visibilitychange',hudUpdateCheckOnResume);
 if(typeof window!=='undefined')window.addEventListener('focus',hudUpdateCheckOnResume);
