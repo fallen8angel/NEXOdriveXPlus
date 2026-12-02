@@ -13,7 +13,7 @@ def rightmost_evidence(md, cs, left_prob, right_prob):
     lanes, edges = md.laneLines, md.roadEdges
     left, right = lanes[1].y[0], lanes[2].y[0]
     edge_l, edge_r = edges[0].y[0], edges[1].y[0]
-    std_l, std_r = md.roadEdgeStds[:2]
+    std_l, std_r = md.roadEdgeStds[0], md.roadEdgeStds[1]
     outer_l, outer_r = md.laneLineProbs[0], md.laneLineProbs[3]
     width_l, width_r = md.meta.laneWidthLeft, md.meta.laneWidthRight
     vals = (left, right, edge_l, edge_r, std_l, std_r, outer_l, outer_r,

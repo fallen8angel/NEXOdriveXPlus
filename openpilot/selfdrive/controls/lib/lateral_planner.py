@@ -161,7 +161,8 @@ class LateralPlanner:
       
     # Observational only: do not feed the result to the planner or controller.
     evidence = "unknown"
-    if model_active and self.LP.lane_change_multiplier > .5 and sm.all_checks(service_list=['modelV2', 'carState']):
+    if (model_active and len(md.laneLines) >= 4 and len(md.laneLines[0].t) == TRAJECTORY_SIZE
+        and self.LP.lane_change_multiplier > .5 and sm.all_checks(service_list=['modelV2', 'carState'])):
       evidence = rightmost_evidence(md, sm['carState'], self.LP.l_prob, self.LP.r_prob)
     self.rightmost_shadow.update(evidence, sm.logMonoTime['modelV2'] * 1e-9, time.monotonic())
     self.latDebugText = self.LP.debugText
