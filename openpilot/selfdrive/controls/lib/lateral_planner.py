@@ -12,6 +12,7 @@ from openpilot.cereal import log
 from openpilot.common.params import Params
 #from openpilot.selfdrive.controls.lib.lane_planner import LanePlanner
 from openpilot.selfdrive.controls.lib.lane_planner_2 import LanePlanner
+from openpilot.selfdrive.controls.lib.rightmost_lane_shadow import RightmostLaneShadow, rightmost_evidence
 from collections import deque
 
 TRAJECTORY_SIZE = 33
@@ -54,6 +55,7 @@ class LateralPlanner:
     self.latDebugText = ""
     # lane_mode
     self.LP = LanePlanner()
+    self.rightmost_shadow = RightmostLaneShadow()
     self.readParams = 0
     self.lanelines_active = False
     self.lanelines_active_tmp = False
@@ -157,6 +159,11 @@ class LateralPlanner:
         align_first_yaw=None #md.orientation.z[0]  # 초기 정렬
       )
       
+    # Observational only: do not feed the result to the planner or controller.
+    evidence = "unknown"
+    if model_active and self.LP.lane_change_multiplier > .5 and sm.all_checks(service_list=['modelV2', 'carState']):
+      evidence = rightmost_evidence(md, sm['carState'], self.LP.l_prob, self.LP.r_prob)
+    self.rightmost_shadow.update(evidence, sm.logMonoTime['modelV2'] * 1e-9, time.monotonic())
     self.latDebugText = self.LP.debugText
     #self.lanelines_active = True if self.LP.d_prob > 0.3 and self.LP.lanefull_mode else False
 
@@ -267,7 +274,7 @@ class LateralPlanner:
       f"{f'offset={self.LP.offset_total * 100.0:.1f}cm turn={np.clip(self.curve_speed, -200, 200):.0f}km/h' if self.lanelines_active else ''}"
     )
 
-    lateralPlan.latDebugText = debugText
+    lateralPlan.latDebugText = debugText + f' | RML(shadow)={self.rightmost_shadow.status}'
     #lateralPlan.latDebugText = self.latDebugText
     #lateralPlan.laneWidthLeft = float(self.DH.lane_width_left)
     #lateralPlan.laneWidthRight = float(self.DH.lane_width_right)

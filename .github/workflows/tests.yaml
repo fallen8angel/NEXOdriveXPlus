@@ -94,6 +94,8 @@ jobs:
         run: |
           python -m py_compile openpilot/selfdrive/car/cruise_timing.py openpilot/selfdrive/car/cruise.py openpilot/selfdrive/car/card.py
           python -m pytest -q -c /dev/null --noconftest -o addopts='' openpilot/selfdrive/car/tests/test_cruise_timing.py
+          python -m py_compile openpilot/selfdrive/controls/lib/rightmost_lane_shadow.py openpilot/selfdrive/controls/lib/lateral_planner.py
+          python -m unittest openpilot.selfdrive.controls.tests.test_rightmost_lane_shadow
   hud_fault_regression:
     name: HUD fault and resource regression
     runs-on: ubuntu-24.04
