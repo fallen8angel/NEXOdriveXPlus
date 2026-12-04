@@ -22,7 +22,8 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  recovery:
+  package_checks:
+    name: Package checks and build
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
@@ -59,6 +60,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: .github/workflows/hud-recovery.yaml
       - name: Install Python test dependencies
         timeout-minutes: 10
         run: |
@@ -139,8 +142,6 @@ jobs:
           openpilot/selfdrive/carrot/tests/test_cluster_nexo_ego.py
           openpilot/selfdrive/carrot/tests/test_jetson_gear_frames.py
           openpilot/selfdrive/carrot/server/tests/test_settings_schema.py
-      - name: Local TCP soak and software H264 encoder (not physical USB)
-        run: python -m openpilot.tools.jetson.bench_hud_local --seconds 120 --output hud-recovery-soak.json
       - name: Build protected DATA update from tested commit
         run: |
           mkdir -p package
@@ -169,8 +170,96 @@ jobs:
           name: hud-recovery-results-and-package
           path: |
             hud-recovery-results.xml
-            hud-recovery-soak.json
             package/
+  # The full 120-second soak stays mandatory but runs on its own host,
+  # so compression and other tests cannot interfere with its measurements.
+  soak:
+    name: Local TCP soak and encoder
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      source_commit: ${{ steps.source.outputs.commit }}
+    env:
+      PYTHONPATH: '${{ github.workspace }}:${{ github.workspace }}/opendbc_repo'
+      CARROT_JETSON: /tmp/carrot-jetson
+      NEXO_TEST_FFMPEG: /usr/bin/ffmpeg
+    steps:
+      - name: Validate source selector
+        env:
+          REQUESTED_SOURCE: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$REQUESTED_SOURCE" && ! "$REQUESTED_SOURCE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'source_commit must be a full lowercase commit SHA' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.source_commit || github.sha }}
+      - name: Resolve tested source commit
+        id: source
+        run: |
+          set -euo pipefail
+          source_sha=$(git rev-parse HEAD)
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            git fetch --no-tags origin NEXO
+            git merge-base --is-ancestor "$source_sha" origin/NEXO
+          fi
+          echo "commit=$source_sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: .github/workflows/hud-recovery.yaml
+      - name: Install Python test dependencies
+        timeout-minutes: 10
+        run: |
+          python -m pip install --retries 3 --timeout 30 pytest pytest-asyncio aiohttp numpy pillow pycapnp cffi psutil pyzmq zstandard opencv-python-headless onnx onnxruntime==1.23.2 pyusb raylib pyserial pycryptodome av
+      - name: Ensure FFmpeg is available
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          if ! test -x /usr/bin/ffmpeg; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+      - name: Prepare pinned Jetson vendor
+        timeout-minutes: 5
+        run: |
+          git clone --filter=blob:none https://github.com/ajouatom/carrot-jetson.git "$CARROT_JETSON"
+          git -C "$CARROT_JETSON" checkout d0dc96fa32410403dfb2fefff3e2909c11ec109b
+      - name: Local TCP soak and software H264 encoder (not physical USB)
+        run: python -m openpilot.tools.jetson.bench_hud_local --seconds 120 --output hud-recovery-soak.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hud-recovery-soak
+          path: hud-recovery-soak.json
+
+  # Preserve the original recovery check name as the fail-closed gate.
+  recovery:
+    needs: [package_checks, soak]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      source_commit: ${{ steps.gate.outputs.commit }}
+    steps:
+      - name: Require both checks on identical source
+        id: gate
+        env:
+          PACKAGE_RESULT: ${{ needs.package_checks.result }}
+          SOAK_RESULT: ${{ needs.soak.result }}
+          PACKAGE_SHA: ${{ needs.package_checks.outputs.source_commit }}
+          SOAK_SHA: ${{ needs.soak.outputs.source_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$PACKAGE_RESULT" == success && "$SOAK_RESULT" == success ]]
+          [[ "$PACKAGE_SHA" =~ ^[0-9a-f]{40}$ && "$PACKAGE_SHA" == "$SOAK_SHA" ]]
+          echo "commit=$PACKAGE_SHA" >> "$GITHUB_OUTPUT"
+
   publish:
     name: Publish checked HUD package
     needs: recovery
