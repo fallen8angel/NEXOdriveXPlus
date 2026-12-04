@@ -28,6 +28,7 @@ DATA = Path('/run/carrot-data')
 STORAGE_CONFIG = Path('/etc/carrot-jetlink-protected.json')
 STORAGE_STATE = Path('/run/carrot-storage.json')
 UPDATE_LOCK = Path('/run/carrot-jetlink-update.lock')
+AUTO_DEFERRED = Path('/run/nexo-automatic-deferred.json')
 BUSY_RECEIPT = Path('/run/nexo-hud-install-lock-busy')
 UNITS = ('carrot-jetlink.service', 'carrot-jetlink-hud.service')
 WRAPPER = "# NEXO protected updater bridge v1\nimport runpy\nrunpy.run_path('/opt/carrot-jetlink/updater/nexo_protected.py', run_name='__main__')\n"
@@ -325,7 +326,8 @@ def checked_storage():
                            'KNAME,PKNAME,MAJ:MIN,TYPE,SIZE,RO,PARTUUID,LABEL,FSTYPE'))['blockdevices']
   layout = protected_layout(config, mounts, devices)
   efi = Path('/boot/efi')
-  if efi.is_mount():
+  efi_mounted = efi.is_mount()
+  if efi_mounted:
     mount = mounted_at(efi)
     if (mount['maj:min'] != block_number(Path(layout['partitions']['efi'])) or mount['fsroot'] != '/'
         or mount['fstype'] != 'vfat' or 'ro' not in mount['options'].split(',')):
@@ -341,8 +343,45 @@ def checked_storage():
   if not run('dpkg-query', '-W', '-f=${Version}', 'nvidia-l4t-core').startswith('36.4.7-'):
     raise ValueError('This installer requires L4T 36.4.7')
   usage = shutil.disk_usage(DATA)
-  return {**layout, 'verified': True, 'data_total_bytes': usage.total, 'data_used_bytes': usage.used,
+  return {**layout, 'verified': True, 'efi_mounted_read_only': True if efi_mounted else None, 'data_total_bytes': usage.total, 'data_used_bytes': usage.used,
           'data_free_bytes': usage.free, 'data_used_pct': round(100 * usage.used / usage.total, 1)}
+
+
+def storage_health(layout):
+  """Optional read-only evidence on the boot namespace identified by storage_guard."""
+  data_part = Path(layout['partitions']['data']).name
+  try:
+    errors = int((Path('/sys/fs/ext4') / data_part / 'errors_count').read_text())
+  except (OSError, ValueError):
+    errors = None
+  result = {'filesystem': 'ext4', 'mounted_rw': True, 'ext4_errors_count': errors}
+  if layout['medium'] != 'NVMe SSD':
+    return {**result, 'smart_status': 'not_nvme'}
+  device = '/dev/' + layout['disk']
+  for binary, args in (('nvme', ['smart-log', device, '-o', 'json']), ('smartctl', ['-A', '-j', device])):
+    if not shutil.which(binary):
+      continue
+    try:
+      proc = subprocess.run([binary, *args], capture_output=True, text=True, timeout=2)
+      if proc.returncode < 0 or (proc.returncode & 7 if binary == 'smartctl' else proc.returncode):
+        continue
+      raw = json.loads(proc.stdout)
+      if binary == 'smartctl':
+        raw = raw.get('nvme_smart_health_information_log')
+      if not isinstance(raw, dict):
+        continue
+      fields = {}
+      for key in ('unsafe_shutdowns', 'critical_warning', 'media_errors', 'percentage_used'):
+        value = raw.get(key)
+        if type(value) is int and value >= 0:
+          fields[key] = value
+        elif isinstance(value, str) and re.fullmatch(r'(?:[0-9]+|0x[0-9a-fA-F]+)', value):
+          fields[key] = int(value, 16 if value.startswith('0x') else 10)
+      if fields:
+        return {**result, 'smart_status': 'observed', 'smart_source': binary, **fields}
+    except (ValueError, AttributeError, OSError, subprocess.SubprocessError):
+      continue
+  return {**result, 'smart_status': 'unavailable'}
 
 
 def storage_status():
@@ -350,6 +389,7 @@ def storage_status():
     report = storage_guard()
   except ValueError as error:
     return {'verified': False, 'error': str(error)[:400]}
+  report['health'] = storage_health(report)
   receipt = ROOT / 'updates/nexo-install-status.json'
   try:
     if not receipt.is_symlink() and receipt.stat().st_size <= 16384:
@@ -424,9 +464,22 @@ def validate_marker(marker):
     raise ValueError('Invalid NEXO model identity')
 
 
+def recovery_digest(saved):
+  return hashlib.sha256(json.dumps(saved, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def read_transaction(path):
+  saved = json.loads(path.read_text())
+  if 'recovery_sha256' in saved:
+    checksum = saved.pop('recovery_sha256')
+    if checksum != recovery_digest(saved):
+      raise ValueError('Recovery transaction checksum differs; journal retained')
+  return saved
+
+
 def finish_recovery():
   transaction = ROOT / 'updates/nexo-install-transaction.json'
-  saved = json.loads(transaction.read_text())
+  saved = read_transaction(transaction)
   if selected_release().name != saved['release'] or not active():
     store(ROOT / 'updates/nexo-install-status.json', {'state': 'rollback_failed', 'release': saved['release'],
                                                     'services_verified': False})
@@ -449,7 +502,7 @@ def recover(restart=False):
   transaction = ROOT / 'updates/nexo-install-transaction.json'
   if not transaction.exists():
     return False
-  saved = json.loads(transaction.read_text())
+  saved = read_transaction(transaction)
   checked_release(saved['release'])
   raw = base64.b64decode(saved['last_loaded'], validate=True)
   if len(raw) > 65536:
@@ -679,7 +732,8 @@ def install(bundle, sha256, ncm=None, check_only=False):
   # Recovery at the next boot must already understand the active medium
   # before a durable transaction can require it.
   install_bridge()
-  store(updates / 'nexo-install-transaction.json', saved)
+  journal = {**saved, 'recovery_sha256': recovery_digest(saved)}
+  store(updates / 'nexo-install-transaction.json', journal)
   try:
     os.sync()
     run('systemctl', 'stop', *UNITS, timeout=60)
@@ -716,7 +770,7 @@ def install(bundle, sha256, ncm=None, check_only=False):
       raise RuntimeError('NEXO server/HUD service failed to remain active')
     if helper is not None:
       helper.check_listener()
-    store(updates / 'nexo-install-previous.json', saved)
+    store(updates / 'nexo-install-previous.json', journal)
     store(updates / 'nexo-install-status.json', {'state': 'display_only_installed' if display_only else 'installed',
                                                'source_commit': marker['source_commit'], 'display_only': display_only,
                                                'model_sha256': marker['model']['sha256'], 'synthetic_inference': not display_only,
@@ -744,9 +798,9 @@ def rollback():
   storage_guard()
   if (ROOT / 'updates/nexo-install-transaction.json').exists():
     raise RuntimeError('Interrupted transaction requires recovery before a manual rollback')
-  previous = json.loads((ROOT / 'updates/nexo-install-previous.json').read_text())
+  previous = read_transaction(ROOT / 'updates/nexo-install-previous.json')
   checked_release(previous['release'])
-  store(ROOT / 'updates/nexo-install-transaction.json', previous)
+  store(ROOT / 'updates/nexo-install-transaction.json', {**previous, 'recovery_sha256': recovery_digest(previous)})
   run('systemctl', 'stop', *UNITS, timeout=60)
   if any(subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode == 0 for unit in UNITS):
     raise RuntimeError('Rollback deferred: existing USB owners did not stop; transaction retained')
@@ -842,6 +896,16 @@ def main():
       fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
       print(f'NEXO_UPDATE_LOCK_BUSY action={args.action}', file=sys.stderr, flush=True)
+      if args.action == 'automatic':
+        try:
+          properties = run('systemctl', 'show', 'carrot-jetlink-update-stage.timer', '-p', 'ActiveState,Unit', timeout=2)
+          timer_active = {'ActiveState=active', 'Unit=carrot-jetlink-update-stage.service'} <= set(properties.splitlines())
+        except (OSError, subprocess.SubprocessError):
+          timer_active = False
+        store(AUTO_DEFERRED, {'at_monotonic': time.monotonic(), 'reason': 'update_lock_busy'})
+        if timer_active:
+          print('NEXO_AUTOMATIC_DEFERRED retry=stage.timer', flush=True)
+          return
       # A detached worker cannot return stderr to the Comma observer. Correlate
       # this refusal without touching the active installer's transaction.
       attempt = os.environ.get('NEXO_HUD_ATTEMPT', '')
@@ -879,6 +943,8 @@ def main():
       time.sleep(10)
       finish_recovery()
     else:
+      if args.action == 'automatic':
+        AUTO_DEFERRED.unlink(missing_ok=True)
       updater(args.action)
 
 

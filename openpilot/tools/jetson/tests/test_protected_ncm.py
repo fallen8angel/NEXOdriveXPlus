@@ -121,7 +121,7 @@ def test_detach_renamed_reenumeration_and_ambiguous_devices(linux):
   (ncm.NET / IFACE).rmdir()
   del linux['names'][IFACE]
   linux['routes'] = []  # Kernel drops routes when ifindex disappears.
-  with pytest.raises(ValueError, match='Expected one'):
+  with pytest.raises(ncm.NcmDeviceUnavailable, match='04d8:1234 cdc_ncm'):
     ncm.network_once(config)
   linux['add']('enxRecreated', 8)
   renamed = ncm.network_once(config)
@@ -258,7 +258,7 @@ def test_late_device_and_repeated_boot_config_restore_without_host_restart(linux
       path.unlink()  # Explicit disable terminates the worker and restores NM.
   monkeypatch.setattr(ncm.time, 'sleep', tick)
   ncm.network_loop(root)
-  assert states == ['error', 'ready']
+  assert states == ['waiting_interface', 'ready']
   assert linux['names'][IFACE]['managed'] == 'yes'
   assert not any('systemctl' in c for c in linux['commands'])
 

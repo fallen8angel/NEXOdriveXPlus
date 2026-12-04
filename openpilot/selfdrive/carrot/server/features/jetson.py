@@ -661,6 +661,7 @@ async def api_jetson_bundle(request):
                       'ssh_diagnostics': 'remote/14_ssh_diagnostics.json',
                       'engine_candidates': 'remote/15_engine_candidate_validation.json',
                       'n16_trial_status': 'remote/16_n16_trial_status.json',
+                      'offroad_system_status': 'remote/20_offroad_system.json',
                       'carrot_catalog_status': 'remote/19_carrot_external_models.json',
                       'n16_partition_parity_status': 'remote/17_n16_cpu_parity_status.json',
                       'n16_boundary_diagnosis_status': 'remote/18_n16_boundary_diagnosis_status.json'}

@@ -102,6 +102,10 @@ def usb_device(interface):
   raise ValueError(f'{interface} is not the verified 04d8:1234 comma USB device')
 
 
+class NcmDeviceUnavailable(ValueError):
+  """No verified Comma interface has enumerated yet."""
+
+
 def discover(preferred):
   if (NET / preferred).exists():
     usb_device(preferred)  # A reused name must not admit Ethernet/Wi-Fi/TURZX.
@@ -113,6 +117,8 @@ def discover(preferred):
       candidates.append(path.name)
     except (OSError, ValueError):
       continue
+  if not candidates:
+    raise NcmDeviceUnavailable('Waiting for verified 04d8:1234 cdc_ncm interface')
   if len(candidates) != 1:
     raise ValueError(f'Expected one comma cdc_ncm device; found {candidates}')
   return candidates[0]
@@ -454,6 +460,10 @@ def check_listener(timeout=30):
 
 
 def network_loop(root=ROOT):
+  started = time.monotonic()
+  first_ready = None
+  last_state = None
+  recoveries = 0
   running = [True]
   def stop(*args):
     running[0] = False
@@ -466,8 +476,17 @@ def network_loop(root=ROOT):
         if value is None:
           break
         status = network_once(value)
+      except NcmDeviceUnavailable as error:
+        status = {'state': 'waiting_interface', 'updated': time.monotonic(), 'error': str(error)}
       except (OSError, ValueError, subprocess.SubprocessError) as error:
         status = {'state': 'error', 'updated': time.monotonic(), 'error': f'{type(error).__name__}: {error}'[:400]}
+      if status['state'] == 'ready':
+        if first_ready is None:
+          first_ready = time.monotonic() - started
+        elif last_state != 'ready':
+          recoveries += 1
+      last_state = status['state']
+      status.update(first_ready_delay_s=first_ready, ready_recoveries=recoveries)
       write(RUN / 'nexo-ncm-status.json', json.dumps(status))
       time.sleep(2)
   finally:

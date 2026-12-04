@@ -21,7 +21,8 @@ MANIFEST_URL = 'https://upload.shind0.synology.me/models/jetlink-host-stable/man
 SERVICES = ('carrot-jetlink.service', 'carrot-jetlink-hud.service', 'nexo-jetson-host.service', 'nexo-jetson-hud.service',
             'nexo-jetlink-server.service', 'nexo-yolo.service', 'jetlink-server.service')
 ACTIONS = ('status', 'logs', 'settings', 'model', 'check_update', 'restart', 'reconnect', 'video_test',
-           'hud_trace', 'performance', 'performance_history', 'inference_readiness', 'engine_experiments', 'ssh_diagnostics', 'engine_candidates', 'n16_trial_status', 'carrot_catalog_status', 'n16_partition_parity_status', 'n16_boundary_diagnosis_status')
+           'hud_trace', 'performance', 'performance_history', 'inference_readiness', 'engine_experiments', 'ssh_diagnostics', 'engine_candidates',
+           'n16_trial_status', 'carrot_catalog_status', 'offroad_system_status', 'n16_partition_parity_status', 'n16_boundary_diagnosis_status')
 
 
 # Only fixed one-frame commands are exposed to the management page.
@@ -126,8 +127,109 @@ def carrot_catalog_status(root):
     if result:
       rows[str(frames)] = {k: result[k] for k in ('candidate', 'upstream_commit', 'model_sha256', 'requested_frames',
         'state', 'phase', 'elapsed_s', 'candidate_progress', 'cpu_reference', 'trt_build', 'gpu_replay', 'error', 'minimum_memory_available_bytes',
-        'maximum_device_gpu_load_pct_sampled', 'gpu_inference_verified', 'gpu_parity_verified') if k in result}
+        'maximum_device_gpu_load_pct_sampled', 'phase_memory', 'gpu_inference_verified', 'gpu_parity_verified') if k in result}
   return {**status, 'ok': True, 'recorded_trials': rows, 'production_activation_allowed': False}
+
+
+def system_properties(command):
+  try:
+    result = run(command, timeout=2)
+    if result['code'] == 0:
+      return dict(line.split('=', 1) for line in result['output'].splitlines() if '=' in line)
+  except (OSError, subprocess.SubprocessError):
+    pass
+  return {}
+
+
+def automatic_update_state(service, timer, deferred):
+  scheduled = (timer.get('ActiveState') == 'active' and timer.get('Unit') == 'carrot-jetlink-update-stage.service')
+  result = service.get('Result')
+  if service.get('ActiveState') in ('active', 'activating'):
+    state = 'running'
+  elif service.get('LoadState') != 'loaded':
+    state = 'unknown'
+  elif deferred.get('reason') == 'update_lock_busy' and (result == 'success' or service.get('ExecMainStatus') == '75'):
+    state = 'waiting_timer' if scheduled else 'retry_unconfirmed'
+  elif service.get('ExecMainStatus') == '75':
+    state = 'temporary_exit_unconfirmed'
+  elif service.get('ActiveState') == 'failed' or result not in ('success', None):
+    state = 'failed'
+  elif service.get('ExecMainCode') == '1' and service.get('ExecMainStatus') == '0':
+    state = 'completed'
+  else:
+    state = 'idle'
+  return {'state': state, 'service': service, 'timer': timer, 'timer_active_for_stage': scheduled}
+
+
+def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nexo-jetson')):
+  """A bounded snapshot; no authentication material, GPU loads or service changes."""
+  service = system_properties(['systemctl', 'show', 'carrot-jetlink-update-stage.service',
+                               '-p', 'LoadState,ActiveState,Result,ExecMainCode,ExecMainStatus'])
+  timer = system_properties(['systemctl', 'show', 'carrot-jetlink-update-stage.timer',
+                             '-p', 'ActiveState,Unit,NextElapseUSecMonotonic'])
+  clock = system_properties(['timedatectl', 'show', '-p', 'NTP', '-p', 'NTPSynchronized'])
+  clock['system_utc'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+  clock['rtc_date'] = _safe_text(Path('/sys/class/rtc/rtc0/date')).strip() or None
+  cfg = record(root / 'updates/nexo-ncm.json')
+  network = record(run_dir / 'nexo-ncm-status.json')
+  display = record(hud_dir / 'ncm-display.json')
+  supervisor = record(hud_dir / 'hud-recovery.json')
+  boot = record(hud_dir / 'boot-panel-write.json')
+  now = time.monotonic()
+
+  def age(row):
+    stamp = row.get('updated')
+    return round(now - stamp, 3) if type(stamp) in (float, int) and 0 <= stamp <= now else None
+
+  boot_age, hud_age, network_age = age(boot), age(supervisor), age(network)
+  display_age = age(display)
+  inference_off = (display_age is not None and display_age < 5 and display.get('transport') == 'ncm-tcp'
+                   and display.get('inference_enabled') is False)
+  live = hud_age is not None and hud_age < 2
+  standby = (live and supervisor.get('state') == 'waiting_data' and supervisor.get('renderer_stage') == 'stopped'
+             and supervisor.get('input_requested') is False and supervisor.get('blocked') is False)
+  display_only = cfg.get('display_only') is True and cfg.get('transport') == 'ncm-tcp'
+  n16 = n16_partition_parity_status(root)
+  cpu = n16['stateful_cpu_validation']
+  gpu_records = {}
+  for key in ('offline_split_gpu_validation', 'offline_carrot_builder_validation'):
+    gpu = n16[key]
+    engines = gpu.get('engines') or {}
+    gpu_records[key] = {k: gpu.get(k) for k in ('state', 'model_sha256', 'cut_node_index', 'frames_completed',
+                                                 'gpu_inference_verified', 'gpu_parity_verified', 'failed_output_count')}
+    gpu_records[key]['engine_builds_recorded'] = {side: bool(isinstance(engines.get(side), dict)
+      and type(engines[side].get('bytes')) is int and engines[side]['bytes'] > 0
+      and re.fullmatch('[a-f0-9]{64}', str(engines[side].get('sha256')))) for side in ('left', 'right')}
+  catalog = carrot_catalog_status(root)
+  light = {}
+  expected_sha = next((row['onnx_sha256'] for row in catalog.get('candidates', []) if row['id'] == 'light-speed-2'), None)
+  for n, receipt in catalog.get('recorded_trials', {}).items():
+    if (not expected_sha or receipt.get('model_sha256') != expected_sha or receipt.get('candidate') != 'light-speed-2'
+        or receipt.get('requested_frames') != int(n)):
+      light[n] = {'state': 'receipt_identity_unverified'}
+      continue
+    replay = receipt.get('gpu_replay') or {}
+    build = receipt.get('trt_build') or {}
+    light[n] = {**{k: receipt.get(k) for k in ('state', 'phase', 'gpu_inference_verified', 'gpu_parity_verified',
+                  'minimum_memory_available_bytes', 'maximum_device_gpu_load_pct_sampled', 'elapsed_s', 'error')},
+                'engine_build_recorded': bool(type(build.get('bytes')) is int and build['bytes'] > 0
+                                              and re.fullmatch('[a-f0-9]{64}', str(build.get('sha256')))),
+                'frames_completed': replay.get('frames'), 'session_ms': replay.get('session_run_ms')}
+  return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
+          'automatic_update': automatic_update_state(service, timer, record(run_dir / 'nexo-automatic-deferred.json')),
+          'clock': clock,
+          'ncm': {**{k: network.get(k) for k in ('interface', 'configured_interface', 'first_ready_delay_s', 'ready_recoveries', 'error')},
+                  'state': network.get('state') if network_age is not None and network_age < 8 else 'unconfirmed',
+                  'age_s': network_age},
+          'hud': {'boot_panel_write_age_s': boot_age, 'boot_panel_recent_write': boot_age is not None and boot_age < 12,
+                  'renderer': ('waiting_for_input' if standby else supervisor.get('state')) if live else 'unconfirmed',
+                  'renderer_stage': supervisor.get('renderer_stage') if live else None,
+                  'input_requested': supervisor.get('input_requested') if live else None,
+                  'display_only_configured': display_only, 'display_path_inference_off_observed': inference_off,
+                  'physical_hud_verified': False},
+          'n16': {'cpu': {k: cpu.get(k) for k in ('state', 'model_sha256', 'cut_node_index', 'frames_completed', 'verified')},
+                  **gpu_records},
+          'light_speed_2': {'catalog_available': catalog['ok'], 'offline_records': light}}
 
 
 def n16_trial_status(root):
@@ -237,7 +339,7 @@ def n16_partition_parity_status(root):
             'frames_completed', 'distinct_image_frames', 'frame_progress', 'gpu_inference_verified', 'gpu_parity_verified', 'failed_output_count',
             'first_frame_output_max_abs_error', 'later_frames_output_max_abs_error',
             'policy', 'max_abs_error_by_output', 'first_frame_boundary_max_abs_error', 'failure_counts_by_output',
-            'mean_ms', 'p95_ms', 'paired_engine_fps', 'split_frame_ms', 'split_stage_ms',
+            'mean_ms', 'p95_ms', 'paired_engine_fps', 'split_frame_ms', 'split_stage_ms', 'cut_node_index',
             'gpu_memory_summary', 'maximum_device_gpu_load_pct_sampled', 'engines', 'elapsed_s',
             'production_activation_allowed', 'diagnosis', 'error')},
           'offline_split_gpu_validation': {k: gpu.get(k) for k in (
@@ -245,7 +347,7 @@ def n16_partition_parity_status(root):
             'model_sha256', 'cut_node_index', 'gpu_inference_verified', 'distinct_image_frames', 'policy', 'first_frame_boundary_max_abs_error',
             'max_abs_error_by_output', 'failure_counts_by_output', 'mean_ms', 'p50_ms', 'p95_ms', 'max_ms', 'paired_engine_fps',
             'split_frame_ms', 'split_stage_ms', 'diagnosis', 'error',
-            'gpu_memory_summary', 'ssh_guard', 'cpu_runtime')},
+            'gpu_memory_summary', 'ssh_guard', 'cpu_runtime', 'engines')},
           'stateful_cpu_validation': {
             'state': str(stateful.get('state') or 'not_run'), 'phase': stateful.get('phase'),
             'elapsed_s': stateful.get('elapsed_s'), 'time_limit_s': stateful.get('time_limit_s'),
@@ -1241,6 +1343,8 @@ def handle(action):
               'ssh_preflight': detail, 'code': detail.get('code')}
     return ({'ok': True, 'ssh_preflight': value} if action == 'comma_ssh_preflight' else
             {'ok': True, 'host_key': value} if preflight else {'ok': True, 'experiment': value})
+  if action == 'offroad_system_status':
+    return offroad_system_status(Path('/opt/carrot-jetlink'))
   if action == 'carrot_catalog_status':
     return carrot_catalog_status(Path('/opt/carrot-jetlink'))
   if action == 'n16_trial_status':
