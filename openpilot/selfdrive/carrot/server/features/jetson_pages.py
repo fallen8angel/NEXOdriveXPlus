@@ -166,6 +166,9 @@ SSH 신뢰 등록과 인증이 미완료면 시험을 시작하지 않습니다.
 <a href="/api/jetson/diagnostics?format=txt" download>진단 TXT 저장</a>
 <a href="/api/jetson/diagnostics?format=json" download>진단 JSON 저장</a></div>
 <pre id="localDiag" aria-live="polite">버튼을 눌러 연결 원인을 확인하십시오.</pre></section>
+<section class="card section" data-jetson-section="ai"><h2>당근 외장 AI 후보</h2>
+<button id="externalModels">후보 모델·오프라인 시험 기록 확인</button>
+<pre id="externalModelResult" aria-live="polite">젯슨에 설치된 카탈로그와 저장된 시험 결과를 조회합니다.</pre></section>
 <section class="card section" data-jetson-section="ai"><h2>주변 차량 등화 · 전방 영상 실험 기능</h2>
 <div id="lampOptions"><label><input type="checkbox" value="enabled"> 주변 차량 등화</label>
 <label><input type="checkbox" value="brake"> 브레이크등</label>
@@ -899,6 +902,32 @@ $('lteEnable').onclick=()=>lteShare('enable');
 $('lteDisable').onclick=()=>lteShare('disable');
 $('lteProbe').onclick=()=>lteShare('probe');
 $('refresh').onclick=refresh;
+$('externalModels').onclick=async()=>{
+  const button=$('externalModels'), output=$('externalModelResult');
+  button.disabled=true;
+  try{
+    const data=await hudUpdateCall('/api/jetson/action',{action:'carrot_catalog_status'});
+    const lines=['당근 기준 커밋 '+data.upstream_commit,'당근 외장 기본 모델 '+data.external_default];
+    for(const row of data.candidates){
+      lines.push(row.name+' · '+(row.retired?'상류 선택 종료':'연구 후보')+' · ONNX '+row.onnx_sha256.slice(0,12)
+        +' · 입력 '+row.inputs+' / 출력 '+row.outputs+' · '+({size_matches_unhashed:'파일 크기 일치 (해시 미검사)',
+          size_mismatch:'파일 크기 불일치',not_observed:'지정 경로에 파일 없음',unavailable:'파일 조회 불가'}[row.file_status]||'미확인'));
+    }
+    for(const frames of [3,140]){
+      const r=data.recorded_trials[String(frames)];
+      lines.push('Light speed 2 '+frames+'프레임 · '+(r?(r.state+' / '+r.phase):'시험 기록 없음'));
+      if(r){
+        lines.push('시험 SHA '+r.model_sha256, '시험 기준 커밋 '+r.upstream_commit);
+        if(r.candidate_progress)lines.push('완료 프레임 '+r.candidate_progress.frames_completed+' / '+r.candidate_progress.total);
+        if(r.gpu_replay)lines.push('GPU 평균·P95·최대 (ms) '+JSON.stringify(r.gpu_replay.session_run_ms),
+          '허용 오차 초과 원소 '+r.gpu_replay.outside_tolerance);
+        if(r.error)lines.push(r.error);
+      }
+    }
+    output.textContent=lines.join('\\n');
+  }catch(error){output.textContent='카탈로그 조회 실패 · '+String(error);}
+  finally{button.disabled=false;}
+};
 document.querySelectorAll('button[data-action]').forEach(button=>button.onclick=()=>action(button.dataset.action));
 $('saveTarget').onclick=()=>action('configure',{ssh_target:$('sshTarget').value.trim()});
 

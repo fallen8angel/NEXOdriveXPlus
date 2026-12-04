@@ -154,7 +154,7 @@ def patch_stateful_images(model):
   return model
 
 
-def _vendor(release: Path, prepatched: Path | None = None):
+def _vendor(release: Path, prepatched: Path | None = None, *, source_model: Path | None = None):
   sys.path[:0] = [str(release), str(release / 'carrot-server/third_party/jetlink')]
   from jetlink import onnx_patch
   from jetlink.server.backends.trt import build
@@ -176,7 +176,7 @@ def _vendor(release: Path, prepatched: Path | None = None):
       raise RuntimeError('N16 staged ONNX patch missing or invalid')
     original_patch_file = onnx_patch.patch_file
     def link_prepatched(src, dst, check=True):
-      if Path(src).resolve() != N16_SOURCE.resolve():
+      if Path(src).resolve() != (source_model or N16_SOURCE).resolve():
         raise RuntimeError('N16 patch source changed during split builder')
       if Path(dst).exists() or Path(dst).is_symlink():
         raise RuntimeError('N16 patch destination already exists')
@@ -679,7 +679,7 @@ def precision_receipts(stage):
   return evidence
 
 
-def readiness(guard, root: Path = ROOT, *, disk_min: int = DISK_MIN):
+def readiness(guard, root: Path = ROOT, *, disk_min: int = DISK_MIN, external_spec=None):
   if not Path('/etc/nv_tegra_release').is_file():
     raise RuntimeError('Requires a real Jetson')
   if guard() is not True:
@@ -689,11 +689,17 @@ def readiness(guard, root: Path = ROOT, *, disk_min: int = DISK_MIN):
   installed = json.loads(configuration)
   if installed.get('display_only') is not True or installed.get('transport') != 'ncm-tcp':
     raise RuntimeError('Display-only USB-NCM installation required')
-  source = root / 'cache/nexo-n16-download/carrot-n16.onnx'
-  if source.is_symlink() or not source.is_file() or source.stat().st_size != MODEL_BYTES:
-    raise RuntimeError('Verified N16 original is missing')
-  if digest(source) != MODEL_SHA:
-    raise RuntimeError('N16 source SHA does not match official Carrot model')
+  if external_spec is not None:
+    from openpilot.tools.jetson.carrot_external_trial import source_path
+    from openpilot.tools.jetson.carrot_external_stage import protected_data
+    protected_data(root)
+    source_path(root, external_spec)
+  else:
+    source = root / 'cache/nexo-n16-download/carrot-n16.onnx'
+    if source.is_symlink() or not source.is_file() or source.stat().st_size != MODEL_BYTES:
+      raise RuntimeError('Verified N16 original is missing')
+    if digest(source) != MODEL_SHA:
+      raise RuntimeError('N16 source SHA does not match official Carrot model')
   cache = root / 'cache'
   free = shutil.disk_usage(cache).free
   memory = mem_available()
@@ -713,7 +719,18 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           whole_carrot_probe: bool = False, parser_memory_probe: bool = False,
           no_compilation_cache: bool = False, memory_wait_s: int = 0,
           prepatch_only: bool = False, retain_checked_prepatch: bool = False,
-          reuse_checked_prepatch: bool = False, host_arena_bound: bool = False):
+          reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, external_frames=None):
+  external = external_frames is not None
+  if external:
+    from openpilot.tools.jetson.carrot_external_trial import MODEL_ID, trial_spec, worker as external_worker
+    if type(external_frames) is not int or external_frames not in (3, 140) or any((
+        samples != 3, workspace_mib is not None, optimization_level != 3, split_builder, tactic_dram_mib is not None,
+        partition_plan_only, partition_extract_only, partition_parity_only, partition_boundary_diagnose_only,
+        partition_cut != 364, partition_stateful_cpu_only, partition_gpu_parity, trace_targets is not None,
+        carrot_builder_profile, detach_short, whole_carrot_probe, parser_memory_probe, no_compilation_cache,
+        memory_wait_s, prepatch_only, retain_checked_prepatch, reuse_checked_prepatch, host_arena_bound)):
+      raise ValueError('External candidate requires its isolated replay profile')
+    catalog, external_spec = trial_spec()
   from openpilot.tools.jetson.nexo_n16_prepatch_cache import validate_options
   validate_options(retain_checked_prepatch, reuse_checked_prepatch, prepatch_only=prepatch_only,
                    no_compilation_cache=no_compilation_cache)
@@ -726,7 +743,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     tactic_dram_mib is not None, partition_plan_only, partition_extract_only, partition_parity_only,
     partition_boundary_diagnose_only, partition_stateful_cpu_only, partition_gpu_parity,
     carrot_builder_profile, detach_short, trace_targets is not None)))
-  guarded_whole = whole_carrot_probe or prepatch_only
+  guarded_whole = whole_carrot_probe or prepatch_only or external
   from openpilot.tools.jetson.nexo_n16_memory_admission import (
     START_MIN, RUNTIME_FLOOR, validate_wait, wait_for_reserve, blocked_report,
   )
@@ -766,7 +783,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       trace_targets in (DEFAULT_TARGETS, ('precision-pair',), ('precision-off',), ('encoder-upstream',)))):
     raise ValueError('Only the first-frame Carrot diagnostics can detach')
   sequence_trial = partition_stateful_cpu_only or partition_gpu_parity
-  timeout_s = trial_time_limit(timeout_s, sequence_trial)
+  timeout_s = trial_time_limit(timeout_s, sequence_trial or (external and external_frames == 140))
   if partition_gpu_parity and partition_cut != 360:
     raise ValueError('Offline split GPU parity requires verified cut 360')
   if not 2 <= samples <= SAMPLES_MAX:
@@ -797,8 +814,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
   if on_progress:
     on_progress('N16 preflight: checking Offroad, SSH, model and resource reserves')
   release, config, free, memory = readiness(
-    guard, disk_min=CPU_PARITY_DISK_MIN if (partition_parity_only or partition_boundary_diagnose_only or partition_stateful_cpu_only) else DISK_MIN)
-  if low_memory and not no_compilation_cache and memory < START_MIN:
+    guard, disk_min=CPU_PARITY_DISK_MIN if (partition_parity_only or partition_boundary_diagnose_only or partition_stateful_cpu_only) else DISK_MIN,
+    **({'external_spec': external_spec} if external else {}))
+  if (external or (low_memory and not no_compilation_cache)) and memory < START_MIN:
     raise RuntimeError('Low-memory whole probe requires 6.5 GiB initial MemAvailable; do not stop protected services')
   cache = ROOT / 'cache'
   lockpath = cache / 'nexo-engine-preparation.lock'
@@ -939,6 +957,13 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                     gpu_inference_verified=False, gpu_parity_verified=False,
                     production_activation_allowed=False, cpu_entry_reserve_bytes=MEMORY_MIN,
                     runtime_floor_bytes=MEMORY_FLOOR)
+    if external:
+      stem = f'nexo-carrot-{MODEL_ID}-{external_frames}'
+      target, timeline_target = cache / (stem + '-result.json'), cache / (stem + '-memory.json')
+      report.update(candidate=MODEL_ID, upstream_commit=catalog['commit'], model_sha256=external_spec['sha256'],
+                    requested_frames=external_frames, partition_cut=None, workspace_mib=256, tactic_dram_mib=256,
+                    optimization_level=0, split_builder=True, gpu_inference_verified=False, gpu_parity_verified=False,
+                    production_activation_allowed=False)
     # Preflight inventories existing credentials. Periodic and final GPU checks
     # still require a fresh authenticated response over the verified NCM route.
     state_check = getattr(guard, 'live_state', guard) if (partition_gpu_parity or guarded_whole) else guard
@@ -973,15 +998,18 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         shutil.rmtree(stage)
         save_json(target, {**report, 'state': 'failed', 'error': str(error)})
         raise
-    child = multiprocessing.get_context('spawn').Process(
-      target=_prepatch_only_worker, args=(release, stage)) if prepatch_only else multiprocessing.get_context('spawn').Process(
-      target=_worker, args=(release, stage, samples, workspace, optimization_level, split_builder,
-                            tactic_dram_mib, partition_plan_only, partition_extract_only,
-                            partition_parity_only, partition_boundary_diagnose_only,
-                            partition_cut, partition_stateful_cpu_only, partition_gpu_parity, trace_targets)
-                            + ((carrot_builder_profile, whole_carrot_probe, parser_memory_probe)
-                               + ((True, True, True) if host_arena_bound else (True, True) if reuse_checked_prepatch else (True,) if no_compilation_cache else ()) if whole_carrot_probe
-                               else (True,) if carrot_builder_profile else ()))
+    if external:
+      child = multiprocessing.get_context('spawn').Process(target=external_worker, args=(ROOT, release, stage, external_frames))
+    else:
+      child = multiprocessing.get_context('spawn').Process(
+        target=_prepatch_only_worker, args=(release, stage)) if prepatch_only else multiprocessing.get_context('spawn').Process(
+        target=_worker, args=(release, stage, samples, workspace, optimization_level, split_builder,
+                              tactic_dram_mib, partition_plan_only, partition_extract_only,
+                              partition_parity_only, partition_boundary_diagnose_only,
+                              partition_cut, partition_stateful_cpu_only, partition_gpu_parity, trace_targets)
+                              + ((carrot_builder_profile, whole_carrot_probe, parser_memory_probe)
+                                 + ((True, True, True) if host_arena_bound else (True, True) if reuse_checked_prepatch else (True,) if no_compilation_cache else ()) if whole_carrot_probe
+                                 else (True,) if carrot_builder_profile else ()))
     try:
       if detach_short:
         os.setsid()
@@ -998,6 +1026,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config or mem_available() < MEMORY_MIN
           or shutil.disk_usage(cache).free < DISK_MIN):
         raise RuntimeError('CPU prepatch entry conditions changed before launch')
+      if external and (checked_state() is not True or (ROOT / 'current').resolve() != release
+          or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config or mem_available() < START_MIN
+          or shutil.disk_usage(cache).free < DISK_MIN):
+        raise RuntimeError('External candidate entry safety or resource reserves changed')
       child.start()
       until = started + timeout_s
       last_guard = 0.0
@@ -1011,12 +1043,15 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           report['maximum_controller_and_cpu_worker_rss_bytes_sampled'] = max(
             report.get('maximum_controller_and_cpu_worker_rss_bytes_sampled', 0), sampled)
         phase = worker_status.get('phase', 'preflight')
+        if external:
+          progress_record = read_report(stage / 'candidate-progress.json')
+          report['candidate_progress'] = progress_record if progress_record.get('stage') == phase else None
         if phase == 'onnx_patch_separate_process':
           phase = read_report(stage / 'prepatch-phase.json').get('phase', phase)
         sample = (system_sample(child.pid, isolated_group=True,
                                 expected_builder_pid=worker_status.get('builder_pid'))
                   if guarded_whole else system_sample(child.pid))
-        if partition_gpu_parity and timeline.total_samples % 10 == 0:
+        if (partition_gpu_parity or external) and timeline.total_samples % 10 == 0:
           from openpilot.tools.jetson.manage import _gpu_evidence
           loads = [gpu['load_pct'] for gpu in _gpu_evidence()['gpu'] if gpu['load_pct'] is not None]
           if loads:
@@ -1078,6 +1113,11 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       if guarded_whole and ((ROOT / 'current').resolve() != release
           or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config):
         raise RuntimeError('Selected Jetson installation changed at completion')
+      if external:
+        if time.monotonic() > until:
+          raise TrialTimeLimit('External candidate trial time limit reached')
+        if mem_available() < MEMORY_FLOOR or shutil.disk_usage(cache).free < DISK_FLOOR:
+          raise RuntimeError('External candidate completion reserve lost')
       report.update(json.loads((stage / 'result.json').read_text()))
       if retain_checked_prepatch:
         if report.get('state') != 'cpu_prepatch_complete':
@@ -1110,7 +1150,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report['right_model_path'] = str(destination / 'right.onnx')
         report['production_engine_published'] = False
     except BaseException as error:
-      report.update(state='timed_out' if sequence_trial and isinstance(error, TrialTimeLimit) else 'failed',
+      report.update(state='timed_out' if (sequence_trial or external) and isinstance(error, TrialTimeLimit) else 'failed',
                     error=f'{type(error).__name__}: {error}'[:800])
       if report.get('ssh_guard', {}).get('code') not in (None, 'SSH_VERIFIED'):
         report['phase'] = report['guard_window']['phase_after']
@@ -1215,15 +1255,28 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if report['state'] != 'passed':
           report['gpu_inference_verified'] = False
         report.update(gpu_parity_verified=False, production_activation_allowed=False)
+      if external:
+        for completed in ('cpu_reference', 'onnx_prepatch', 'trt_build'):
+          proof = read_report(stage / (completed + '.json'))
+          if proof:
+            report[completed] = proof
+        report['candidate_progress'] = read_report(stage / 'candidate-progress.json') or None
       shutil.rmtree(stage)
       report.update(artifacts_deleted=True, production_engine_published=False)
       if retain_checked_prepatch:
         report['artifacts_deleted'] = not bool(report.get('checked_prepatch', {}).get('retained'))
         report['scratch_artifacts_deleted'] = True
-      report['diagnosis'] = classify_trial(report)
-      report['feasibility'] = assess_feasibility(report, timeline.export())
-      report['hud_observer'] = hud_observer_contract(report)
-      _store(target, report)
+      if external:
+        report['ssh_guard'] = guard_evidence()
+        # A final guard failure must never inherit a child-only success receipt.
+        if report['state'] in ('failed', 'timed_out'):
+          report.update(gpu_inference_verified=False, gpu_parity_verified=False)
+        save_json(target, report)
+      else:
+        report['diagnosis'] = classify_trial(report)
+        report['feasibility'] = assess_feasibility(report, timeline.export())
+        report['hud_observer'] = hud_observer_contract(report)
+        _store(target, report)
     return report
 
 

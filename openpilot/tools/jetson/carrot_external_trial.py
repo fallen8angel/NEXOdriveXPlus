@@ -1,0 +1,224 @@
+"""Explicit, protected, scratch-only Light speed 2 trial. Never selects an operational model."""
+import argparse
+import json
+import multiprocessing
+import os
+import sys
+
+from openpilot.tools.jetson.carrot_external_catalog import candidate
+from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
+from openpilot.tools.jetson.nexo_n16_registry import hash_matches
+
+MODEL_ID = 'light-speed-2'
+GPU_TRIAL_SHA = '909a140019050a9d7f00db22dd4f4085928d2af9474a82244672ddab964f95a8'
+PHASES = ('cpu_reference', 'onnx_prepatch', 'trt_build', 'gpu_replay')
+
+
+def trial_spec():
+  catalog, spec = candidate(MODEL_ID)
+  if spec['sha256'] != GPU_TRIAL_SHA:
+    raise ValueError('Updated candidate requires an independent compatibility review')
+  return catalog, spec
+
+
+def source_path(root, spec, *, allow_missing=False):
+  cache = root / 'cache'
+  paths = (cache / 'models' / (spec['sha256'][:16] + '.onnx'),
+           cache / 'nexo-carrot-research' / (spec['sha256'] + '.onnx'))
+  if cache.is_symlink() or cache.stat().st_dev != root.stat().st_dev:
+    raise ValueError('Candidate cache is outside DATA')
+  for path in paths:
+    if path.parent.is_symlink() or path.is_symlink():
+      raise ValueError('Unsafe candidate cache symlink')
+    if path.exists():
+      if path.stat().st_dev != root.stat().st_dev or not hash_matches(path, sha256=spec['sha256'], nbytes=spec['nbytes']):
+        raise ValueError('Candidate ONNX differs from the reviewed DATA artifact')
+      return path
+  if allow_missing:
+    return None
+  raise ValueError(f'Missing reviewed ONNX in DATA research cache: {paths[-1]}')
+
+
+class ReplayEngine:
+  """Expose the original CPU interface, adapting only exact image bytes at TRT bindings."""
+  def __init__(self, engine, ports):
+    from types import SimpleNamespace
+    from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import ort_dtype
+    self.engine = engine
+    self.inputs, self.outputs = [[SimpleNamespace(**row) for row in ports[key]] for key in ('inputs', 'outputs')]
+    for original, bindings in ((self.inputs, engine.inputs), (self.outputs, engine.outputs)):
+      if {p.name for p in original} != set(bindings):
+        raise ValueError('Unexpected TensorRT binding names')
+      for p in original:
+        b = bindings[p.name]
+        image_bridge = (p.name in ('new_img', 'state_img_q', 'next_state_img_q')
+                        and str(ort_dtype(p.type)) == 'uint8' and str(b.dtype) == 'float16')
+        if list(b.shape) != p.shape or (b.dtype != ort_dtype(p.type) and not image_bridge):
+          raise ValueError('TensorRT binding type or shape mismatch: ' + p.name)
+
+  def get_inputs(self):
+    return self.inputs
+
+  def get_outputs(self):
+    return self.outputs
+
+  def run(self, names, feeds):
+    from openpilot.tools.jetson.nexo_n16_cpu_precision import image_adapter
+    from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import ort_dtype
+    for name, value in feeds.items():
+      dest = self.engine.host_input(name)
+      dest[...] = image_adapter(value, dest.dtype) if value.dtype != dest.dtype else value
+    observed = self.engine.run()
+    # Validate byte conversion before narrowing. Outputs are pinned until the next call.
+    return [image_adapter(observed[p.name], ort_dtype(p.type)) if observed[p.name].dtype != ort_dtype(p.type)
+            else observed[p.name] for p in self.outputs]
+
+
+def check_cuda_graph(engine):
+  """Upstream fixed-buffer warm/capture, with an independent replay anchor."""
+  import numpy as np
+  for name in engine.inputs:
+    engine.host_input(name).fill(0)
+  expected = {k: v.copy() for k, v in engine.run().items()}
+  if not all(np.isfinite(v).all() for v in expected.values()):
+    raise ValueError('Nonfinite plain GPU warmup')
+  if not engine.capture_graph():
+    return 'plain_enqueue'
+  actual = engine.run()
+  if (expected.keys() != actual.keys() or any(v.dtype != actual[k].dtype
+      or not np.array_equal(v, actual[k]) for k, v in expected.items())):
+    raise ValueError('CUDA graph warmup differs from plain enqueue')
+  return 'cuda_graph_anchor_matched'
+
+
+def _phase(role, release, source, spec, stage, frames):
+  from openpilot.tools.jetson.nexo_n16_trt_trial import _vendor, prepare_onnx_separately, digest
+  from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import save_arrays, load_arrays, compare_array, POLICY
+  from openpilot.tools.jetson.carrot_external_replay import replay
+  sys.path.insert(0, str(release / 'carrot-server/third_party/jetlink'))
+  plan = stage / 'research.plan'
+  try:
+    def progress(frame):
+      if frame == 0 or (frame + 1) % 10 == 0 or frame + 1 == frames:
+        save_json(stage / 'candidate-progress.json', {'stage': role, 'frames_completed': frame + 1, 'total': frames})
+
+    if role == 'cpu_reference':
+      from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
+      session = cpu_session(source)
+      ports = {k: [{'name': p.name, 'type': p.type, 'shape': p.shape} for p in items]
+               for k, items in (('inputs', session.get_inputs()), ('outputs', session.get_outputs()))}
+      save_json(stage / 'ports.json', ports)
+      def record(frame, values):
+        save_arrays(stage / f'ref-{frame}.npz', values)
+        progress(frame)
+      result = replay(session, spec, frames, record)
+    elif role == 'onnx_prepatch':
+      from jetlink.onnx_patch import strip_tinygrad_ops
+      patched = stage / 'patched.onnx'
+      prepare_onnx_separately(source, patched, strip_tinygrad_ops)
+      result = {'sha256': digest(patched)}
+    elif role == 'trt_build':
+      from openpilot.tools.jetson.nexo_n16_trt_memory import bounded_vendor_builder
+      patched = stage / 'patched.onnx'
+      if digest(patched) != read_report(stage / 'onnx_prepatch.json')['sha256']:
+        raise ValueError('Checked parser input changed')
+      vendor = _vendor(release, prepatched=patched, source_model=source)
+      with bounded_vendor_builder(vendor, 256, allow_low_memory=True, no_compilation_cache=True):
+        vendor.build_engine(source, plan, fp16=True, optimization_level=0, workspace=256 << 20)
+      result = {'sha256': digest(plan), 'bytes': plan.stat().st_size}
+    elif role == 'gpu_replay':
+      from jetlink.server.backends.trt.engine import TrtEngine
+      build = read_report(stage / 'trt_build.json')
+      if plan.stat().st_size != build['bytes'] or digest(plan) != build['sha256']:
+        raise ValueError('Private plan changed before GPU execution')
+      failed, maxima = 0, {}
+      def compare(frame, values):
+        nonlocal failed
+        expected = load_arrays(stage / f'ref-{frame}.npz')
+        if expected.keys() != values.keys():
+          raise ValueError('CPU and GPU output sets differ')
+        for name, observed in values.items():
+          metric = compare_array(expected[name], observed, name)
+          maxima[name] = max(maxima.get(name, 0.), metric['max_abs_error'])
+          failed += metric['outside_tolerance']
+        progress(frame)
+      engine = TrtEngine(str(plan))
+      try:
+        from openpilot.tools.jetson.engine_experiments import memory_snapshot
+        adapter = ReplayEngine(engine, read_report(stage / 'ports.json'))
+        mode = check_cuda_graph(engine)
+        before = memory_snapshot()
+        result = replay(adapter, spec, frames, compare)
+        result.update(execution_mode=mode, before_replay_memory=before, after_replay_memory=memory_snapshot())
+      finally:
+        engine.close()
+      reference = read_report(stage / 'cpu_reference.json')
+      if result['input_sequence_sha256'] != reference['input_sequence_sha256']:
+        raise ValueError('CPU and GPU external inputs differ')
+      result.update(outside_tolerance=failed, maximum_error=maxima, policy=POLICY,
+                    numerical_parity_verified=frames == 140 and failed == 0)
+    else:
+      raise ValueError('Unknown candidate trial phase')
+    save_json(stage / (role + '.json'), result)
+  except Exception as error:
+    save_json(stage / 'phase-error.json', {'error': f'{type(error).__name__}: {error}'[:500]})
+    raise
+
+
+def worker(root, release, stage, frames):
+  os.setsid()
+  os.nice(5)
+  os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
+  from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
+  status = {'state': 'running', 'phase': 'candidate_identity', 'production_engine_published': False,
+            'gpu_inference_verified': False, 'gpu_parity_verified': False}
+  try:
+    catalog, spec = trial_spec()
+    source = source_path(root, spec)
+    status.update(upstream_commit=catalog['commit'], model_sha256=spec['sha256'], candidate=MODEL_ID,
+                  vendor_commit=verify_whole_vendor(release))
+    for role in PHASES:
+      status['phase'] = role
+      save_json(stage / 'result.json', status)
+      job = multiprocessing.get_context('spawn').Process(target=_phase, args=(role, release, source, spec, stage, frames))
+      job.start()
+      job.join()
+      if job.exitcode != 0:
+        raise RuntimeError(read_report(stage / 'phase-error.json').get('error') or f'{role} exited {job.exitcode}')
+      status[role] = read_report(stage / (role + '.json'))
+    if source_path(root, spec) != source:
+      raise ValueError('Source changed during candidate trial')
+    gpu = status['gpu_replay']
+    status.update(state='candidate_accuracy_failed' if gpu['outside_tolerance'] else
+                  'candidate_parity_passed' if gpu['numerical_parity_verified'] else 'candidate_short_match',
+                  phase='offline_replay_complete', gpu_inference_verified=True,
+                  gpu_parity_verified=gpu['numerical_parity_verified'])
+  except Exception as error:
+    status.update(state='failed', error=f'{type(error).__name__}: {error}'[:700])
+  save_json(stage / 'result.json', status)
+
+
+def main():
+  from openpilot.tools.jetson.nexo_n16_trt_trial import ROOT, trial
+  from openpilot.tools.jetson.ssh_preflight import CommaGuard
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument('--comma-ssh', required=True)
+  parser.add_argument('--identity-file')
+  mode = parser.add_mutually_exclusive_group()
+  mode.add_argument('--frames', type=int, choices=(3, 140), default=3)
+  mode.add_argument('--stage-model', action='store_true', help='Fetch the signed-manifest ONNX to protected DATA only')
+
+  args = parser.parse_args()
+  guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
+  if args.stage_model:
+    from openpilot.tools.jetson.carrot_external_stage import stage_model
+    print(json.dumps(stage_model(ROOT, guard), indent=2))
+    return 0
+  result = trial(guard, external_frames=args.frames,
+                 on_progress=lambda message: print(message, flush=True))
+  print(json.dumps(result, ensure_ascii=False, indent=2))
+  return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed') else 1
+
+
+if __name__ == '__main__':
+  raise SystemExit(main())
