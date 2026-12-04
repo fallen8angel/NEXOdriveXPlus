@@ -97,7 +97,7 @@ jobs:
   hud_fault_regression:
     name: HUD fault and resource regression
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -144,14 +144,25 @@ jobs:
           openpilot/selfdrive/ui/tests/test_egl_shutdown.py
           openpilot/system/manager/test/test_python_process_spawn.py
           --junitxml=hud-fault-results.xml
+      - name: Prepare Ubuntu software encoder
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          if [[ ! -x /usr/bin/ffmpeg ]]; then
+            apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+            sudo apt-get "${apt_options[@]}" update
+            sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg
+          fi
+          /usr/bin/ffmpeg -hide_banner -encoders > "$RUNNER_TEMP/nexo-ffmpeg-encoders"
+          grep -Eq '[[:space:]]libx264[[:space:]]' "$RUNNER_TEMP/nexo-ffmpeg-encoders"
       - name: Localhost soak and software encoder benchmark
+        timeout-minutes: 6
         env:
           PYTHONPATH: '${{ github.workspace }}:${{ github.workspace }}/opendbc_repo'
           CARROT_JETSON: /tmp/carrot-jetson
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg
-          python -m openpilot.tools.jetson.bench_hud_local --seconds 120 --output hud-local-benchmark.json
+          export PATH="/usr/bin:$PATH"
+          "${pythonLocation}/bin/python" -m openpilot.tools.jetson.bench_hud_local --seconds 120 --output hud-local-benchmark.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
