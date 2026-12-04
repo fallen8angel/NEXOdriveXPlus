@@ -1081,7 +1081,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           progress = report.get('frame_progress', {})
           frame = f" {progress['current_frame']}/{progress['frames_per_stage']}" if progress.get('current_frame') else ''
           available = f" min_free={available_now / (1 << 30):.2f} GiB" if available_now is not None else ''
-          on_progress(f"N16 {report['elapsed_s']:.1f}s {phase}{frame}{available}")
+          if external:
+            progress = report.get('candidate_progress') or {}
+            frame = f" {progress['frames_completed']}/{external_frames}" if 'frames_completed' in progress else ''
+          on_progress(f"{MODEL_ID if external else 'N16'} {report['elapsed_s']:.1f}s {phase}{frame}{available}")
         # Stop on a sampled low-water mark before a potentially blocking SSH check.
         if guarded_whole and available_now is not None and available_now < MEMORY_FLOOR:
           raise RuntimeError('N16 trial memory reserve below 2 GiB; stopping')
@@ -1103,7 +1106,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
             save_json(target, report)
           # The live receipt already carries progress and memory minima. Avoid
           # rewriting the whole timeline during a long, unchanged off-only build.
-          if previous_phase != phase or not (precision_off or encoder_trace or isolated_conv):
+          if previous_phase != phase or not (precision_off or encoder_trace or isolated_conv or external):
             save_json(timeline_target, timeline.export())
         previous_phase = phase
       if child.exitcode != 0:
@@ -1256,6 +1259,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           report['gpu_inference_verified'] = False
         report.update(gpu_parity_verified=False, production_activation_allowed=False)
       if external:
+        report['phase_memory'] = dict(timeline.phase_memory)
         for completed in ('cpu_reference', 'onnx_prepatch', 'trt_build'):
           proof = read_report(stage / (completed + '.json'))
           if proof:

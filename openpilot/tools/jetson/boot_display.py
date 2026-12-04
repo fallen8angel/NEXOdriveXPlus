@@ -3,6 +3,7 @@ import base64
 from pathlib import Path
 import signal
 import sys
+import time
 
 from openpilot.tools.jetson.display_owner import hud_requested, panel_owner
 from openpilot.tools.jetson.snapshot import read_snapshot
@@ -35,6 +36,18 @@ def panel_frame(frame, mode=None):
 def diagnostic_panel(original):
   from openpilot.tools.jetson.panel_events import observed_panel
   class Panel(observed_panel(original, 'boot')):
+    last_receipt = None
+
+    def send_jpeg(self, frame):
+      super().send_jpeg(frame)
+      now = time.monotonic()
+      if self.last_receipt is None or now - self.last_receipt >= 5:
+        self.last_receipt = now
+        try:
+          atomic_json(RUNTIME / 'boot-panel-write.json', {'updated': now})
+        except OSError:
+          pass  # Telemetry is optional; it must never interrupt the boot screen.
+
     # NEXO's USB class predates the vendor _usbgpu_reset_protected hook.
     # Enforce the boot screen's no-reset policy at the actual methods too.
     def _reset_and_reconnect(self):

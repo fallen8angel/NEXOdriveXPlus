@@ -160,6 +160,9 @@ SSH 신뢰 등록과 인증이 미완료면 시험을 시작하지 않습니다.
 <a href="/api/jetson/history?format=txt" download>이력 TXT 다운로드</a>
 <a href="/api/jetson/history?format=json" download>이력 JSON 다운로드</a></div>
 <pre id="linkHistory">연결 이력 확인 중…</pre></section>
+<section class="card section" data-jetson-section="diagnostics"><h2>부팅·업데이트·오프라인 AI</h2>
+<button id="offroadSystem">젯슨 상태 조회</button>
+<pre id="offroadSystemResult" aria-live="polite">최근 부팅 화면 전송, HUD 입력 대기 및 모델별 시험 결과를 확인합니다.</pre></section>
 <section class="card section" data-jetson-section="diagnostics"><h2>USB NCM · 연결 원인 상세 진단</h2>
 <p class="sub">차 안에서 SSH 명령어를 입력하지 않아도 콤마4의 USB Gadget, UDC, NCM IP와 전용 경로를 읽기 전용으로 확인합니다. 젯슨에 응답이 없을 때 전원·케이블 고장을 단정하지 않습니다.</p>
 <div class="actions"><button id="localDiagBtn">USB·젯슨 진단 실행</button>
@@ -585,6 +588,9 @@ async function hudUpdateCheck(){
       ...(layout.verified===true?['저장장치: '+layout.medium+' · '+layout.disk+' · '+gib(layout.disk_bytes),
         '보호형 Format '+layout.format+' · APP 마운트 및 블록 읽기 전용 확인',
         'DATA 전체 '+gib(layout.data_total_bytes)+' · 사용 '+gib(layout.data_used_bytes)+' ('+layout.data_used_pct+'%) · 사용 가능 '+gib(layout.data_free_bytes),
+        'EFI 읽기 전용 마운트 '+(layout.efi_mounted_read_only===true?'확인':'미확인 또는 미마운트'),
+        'DATA ext4 오류 카운터 '+(layout.health?.ext4_errors_count??'미확인')+' · SMART '+(layout.health?.smart_status??'미확인'),
+        'NVMe 비정상 종료 '+(layout.health?.unsafe_shutdowns??'미확인')+' · 매체 오류 '+(layout.health?.media_errors??'미확인')+' · 경고 비트 '+(layout.health?.critical_warning??'미확인'),
         ...(layout.rollback?['복구 기록: '+layout.rollback]:[])]:['저장장치 검증: '+(layout.error||'미확인')]),
       '젯슨 현재 버전: '+(d.installed||'확인 불가'),
       '업데이트 필요: '+(d.available===true?'예':d.available===false?'아니요':'확인 불가'),
@@ -902,6 +908,37 @@ $('lteEnable').onclick=()=>lteShare('enable');
 $('lteDisable').onclick=()=>lteShare('disable');
 $('lteProbe').onclick=()=>lteShare('probe');
 $('refresh').onclick=refresh;
+$('offroadSystem').onclick=async()=>{
+  const button=$('offroadSystem'), output=$('offroadSystemResult');
+  button.disabled=true;
+  try{
+    const d=await hudUpdateCall('/api/jetson/action',{action:'offroad_system_status'});
+    const u=d.automatic_update,h=d.hud,c=d.clock,n=d.ncm, cpu=d.n16.cpu;
+    const yes=v=>v===true?'확인':v===false?'미확인':'기록 없음';
+    const lines=['자동 점검 '+({waiting_timer:'잠금 사용 중 · 타이머 재시도 대기',retry_unconfirmed:'잠금 충돌 · 재시도 예약 미확인',
+      temporary_exit_unconfirmed:'이전 임시 종료 75 · 잠금 근거 미확인',running:'실행 중',failed:'실패',completed:'완료',idle:'대기'}[u.state]||'미확인')+' · 타이머 '+(u.timer.ActiveState||'미확인')+' · 서비스 결과 '+(u.service.Result||'미확인')+' / '+(u.service.ExecMainStatus??'미확인'),
+      '부팅 화면 USB 쓰기 '+(h.boot_panel_recent_write?'최근 성공':'최근 성공 미확인')+' · 마지막 쓰기 '+(h.boot_panel_write_age_s??'미확인')+'초 전',
+      '주행 HUD '+(h.renderer==='waiting_for_input'?'입력 대기':(h.renderer||'미확인'))+' · 렌더러 '+(h.renderer_stage||'미확인'),
+      'HUD 전용 설정 '+yes(h.display_only_configured)+(h.display_only_configured?' · AI 없이 HUD 사용 가능':'')+' · HUD 경로 추론 비활성 관측 '+yes(h.display_path_inference_off_observed),
+      '젯슨 UTC '+c.system_utc+' · RTC '+(c.rtc_date||'미확인')+' · NTP 설정 '+(c.NTP||'미확인')+' · 동기화 '+(c.NTPSynchronized||'미확인'),
+      'USB-NCM '+(n.state==='waiting_interface'?'검증된 USB 인터페이스 인식 대기':(n.state||'미확인'))+' · 첫 연결 '+(n.first_ready_delay_s??'미확인')+'초 · 워커 시작 후 복구 '+(n.ready_recoveries??'미확인')+'회',
+      'N16 CPU · '+cpu.state+' · '+(cpu.frames_completed??'미확인')+'/140 · 정확도 통과 '+yes(cpu.verified)];
+    for(const [key,label] of [['offline_split_gpu_validation','분할'],['offline_carrot_builder_validation','당근 빌더']]){
+      const r=d.n16[key];
+      lines.push('N16 GPU '+label+' · 엔진 생성 기록 좌 '+yes(r.engine_builds_recorded.left)+' / 우 '+yes(r.engine_builds_recorded.right)
+        +' · 실행 '+yes(r.gpu_inference_verified)+' · '+(r.frames_completed??'미확인')+'/140 · 정확도 '
+        +(r.state==='gpu_parity_failed'?'불합격':r.state==='gpu_parity_passed'&&r.gpu_parity_verified===true?'통과':'미검증'));
+    }
+    for(const f of [3,140]){
+      const r=d.light_speed_2.offline_records[String(f)];
+      lines.push('Light speed 2 '+f+'프레임 · '+(r?r.state:'시험 기록 없음'));
+      if(r&&r.state!=='receipt_identity_unverified')lines.push('엔진 생성 기록 '+yes(r.engine_build_recorded)+' · GPU 실행 '+yes(r.gpu_inference_verified)
+        +' · 완료 '+(r.frames_completed??'미확인')+'프레임 · 평균 '+(r.session_ms?.mean??'미확인')+'ms');
+    }
+    output.textContent=lines.join('\\n');
+  }catch(error){output.textContent='젯슨 조회 실패 · '+String(error);}
+  finally{button.disabled=false;}
+};
 $('externalModels').onclick=async()=>{
   const button=$('externalModels'), output=$('externalModelResult');
   button.disabled=true;
