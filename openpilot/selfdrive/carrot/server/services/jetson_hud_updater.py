@@ -25,7 +25,7 @@ import uuid
 import zipfile
 
 from .hud_update_safety import installation_ready
-from openpilot.tools.jetson import hud_storage
+from openpilot.tools.jetson import hud_storage, protected_install
 
 REPO = 'fallen8angel/NEXOdriveXPlus'
 API = 'https://api.github.com/repos/' + REPO
@@ -520,12 +520,14 @@ def remote_check(target, remote):
     'test -f /run/carrot-storage.json && '
     'mountpoint -q /opt/carrot-jetlink && '
     'test -f /opt/carrot-jetlink/updates/nexo-ncm.json && '
-    'sudo -n install -d -o jetlink -g jetlink -m 0750 ' + remote
+    'test ! -L /opt/carrot-jetlink/updates/nexo-ncm.json && test ! -L ' + remote
   )
   ssh(target, script, timeout=30)
 
 
 def scp_files(target, folder, remote):
+  # Only create the destination after the live DATA guard has passed.
+  ssh(target, 'test ! -L ' + remote + ' && sudo -n install -d -o jetlink -g jetlink -m 0750 ' + remote, timeout=30)
   cmd = ['scp', '-q', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
          '-o', 'ConnectTimeout=8', '--']
   cmd.extend(str(folder / name) for name in FILES)
@@ -533,13 +535,32 @@ def scp_files(target, folder, remote):
   run(cmd, timeout=300)
 
 
+def guard_program():
+  # The on-device bridge may predate Format 2. Run this Comma release's
+  # standalone guard in memory before creating or cleaning an upload directory.
+  source = Path(protected_install.__file__).read_text(encoding='utf-8')
+  return "guard = {'__name__': 'nexo_storage_check'}\nexec(" + repr(source) + ", guard)\n"
+
+
+def remote_storage_status(target):
+  script = guard_program() + "print(guard['json'].dumps(guard['storage_status']()))"
+  try:
+    result = json.loads(ssh(target, "sudo -n python3 -I - <<'NEXO_LAYOUT'\n" + script + "\nNEXO_LAYOUT", timeout=20))
+    if not isinstance(result, dict) or type(result.get('verified')) is not bool:
+      raise ValueError('Invalid storage report')
+    return result
+  except (ValueError, OSError, UpdateError, subprocess.SubprocessError):
+    return {'verified': False, 'error': 'SSH 저장장치 조회 미완료. sudo 권한과 연결을 확인하세요.'}
+
+
 def remote_storage(target, folder, commit):
   # Send the small verified-source helper through stdin before uploading the bundle.
   # This also works when DATA cannot hold another copy of the update package.
   size = sum((folder / name).stat().st_size for name in FILES)
   source = Path(hud_storage.__file__).read_text(encoding='utf-8')
-  command = (f"sudo -n python3 - {commit} {size} --apply <<'NEXO_HUD_STORAGE'\n"
-             + source + '\nNEXO_HUD_STORAGE')
+  command = (f"sudo -n python3 -I - {commit} {size} --apply <<'NEXO_HUD_STORAGE'\n"
+             + guard_program() + "storage = {'__name__': 'nexo_hud_storage'}\nexec(" + repr(source)
+             + ", storage)\nstorage['main'](guard)\nNEXO_HUD_STORAGE")
   result = json.loads(ssh(target, command, timeout=120))
   if result.get('ready') is not True:
     raise UpdateError('DATA_SPACE: 저장 공간 정리 후에도 여유 공간이 부족합니다.')
@@ -697,6 +718,8 @@ def classify_failure(stage, error):
     return 'UPDATE_LOCK_BUSY', *UPDATE_FAILURE_GUIDANCE['UPDATE_LOCK_BUSY']
   if isinstance(error, GitHubRateLimited) or 'rate limit' in message or 'github api 요청 제한' in message:
     return 'GITHUB_RATE_LIMIT', 'GitHub API 요청 한도 초과입니다. 제한 해제 후 수동으로 다시 확인해 주세요.', True
+  if 'protected_storage:' in message or 'unsupported protected sd layout' in message:
+    return 'PROTECTED_STORAGE', *UPDATE_FAILURE_GUIDANCE['PROTECTED_STORAGE']
   if any(s in message for s in ('data_space', 'free data space', 'no space left on device')):
     return 'DATA_SPACE', 'DATA 여유 공간이 부족합니다. 보호된 모델·엔진·롤백 파일은 보존됩니다.', True
   if any(s in message for s in ('offroad', 'p단', '완전 정지')):
@@ -726,6 +749,7 @@ ACTIVE_STAGES = ('checking', 'downloading', 'checking_jetson_ssh', 'transferring
 BLOCKING_STAGES = (*ACTIVE_STAGES, 'unknown')
 UPDATE_DIAGNOSTIC_STAGES = frozenset((*BLOCKING_STAGES, 'idle', 'completed', 'failed'))
 UPDATE_FAILURE_GUIDANCE = {
+  'PROTECTED_STORAGE': ('APP 읽기 전용, DATA 바인드, 복제 디스크 중복 여부를 확인하세요.', False),
   'UPDATE_LOCK_BUSY': ('다른 업데이트 작업과 겹쳤습니다. 해당 작업 종료 후 설치 버전과 차량 안전 상태를 다시 확인하고 필요할 때 수동으로 재시도하세요.', True),
   'DATA_SPACE': ('DATA 여유 공간과 안전 정리 결과를 확인하세요. 모델·엔진·롤백 파일은 수동 삭제하지 마세요.', True),
   'PARKING_SAFETY': ('차량이 완전히 정지하고 P단이 확인되는지 점검해 주세요.', False),

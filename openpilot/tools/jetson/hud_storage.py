@@ -317,18 +317,42 @@ def reclaim_old_releases(root, incoming, required, *, apply=False, candidates=No
 
 
 
-def main():
+def check_upload_target(root, incoming):
+  if not re.fullmatch('[0-9a-f]{40}', incoming):
+    raise ValueError('Invalid incoming commit')
+  folder = root / 'updates' / ('hud-' + incoming[:12])
+  if folder.is_symlink():
+    raise ValueError('PROTECTED_STORAGE: HUD upload directory is a symlink')
+  if not folder.exists():
+    return
+  device = root.stat().st_dev
+  if not folder.is_dir() or folder.stat().st_dev != device or os.path.ismount(folder):
+    raise ValueError('PROTECTED_STORAGE: HUD upload directory is outside DATA')
+  for name in FILES:
+    path = folder / name
+    try:
+      meta = path.lstat()
+    except FileNotFoundError:
+      continue
+    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_dev != device:
+      raise ValueError('PROTECTED_STORAGE: unsafe HUD upload file: ' + name)
+
+
+def main(guard=None):
   # Called over authenticated SSH by the existing parked-only Comma updater.
   root = Path('/opt/carrot-jetlink')
-  guard = runpy.run_path(str(root / 'updater/nexo_protected.py'))
-  guard['storage_guard']()
+  if guard is None:
+    guard = runpy.run_path(str(root / 'updater/nexo_protected.py'))
+  layout = guard['storage_guard']()
   with Path('/run/carrot-jetlink-update.lock').open('a') as lock:
     try:
       fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
       print('NEXO_UPDATE_LOCK_BUSY action=storage', file=sys.stderr)
       raise SystemExit(os.EX_TEMPFAIL) from None
+    check_upload_target(root, sys.argv[1])
     result = reclaim(root, sys.argv[1], int(sys.argv[2]), apply=sys.argv[3:] == ['--apply'])
+    result['layout'] = layout
     print(json.dumps(result), flush=True)
     if not result['ready']:
       raise RuntimeError('DATA_SPACE: insufficient free DATA; protected files retained')

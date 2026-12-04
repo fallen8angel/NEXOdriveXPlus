@@ -565,6 +565,8 @@ async function hudUpdateCheck(){
     const priorFailure=hudFailureIsHistory(previous);
     const releaseLabel=hudUpdateCommit||(unpublished
       ? '배포 대기 · 메인 '+(d.latest_commit||'확인 중') : '조회 오류 · 설치 불가');
+    const layout=d.protected_storage||{};
+    const gib=n=>(n/1073741824).toFixed(1)+' GiB';
     const lines=['최신 검증 패키지: '+releaseLabel,
       ...(compatibleFallback?['현재 메인 버전: '+(d.latest_commit||'확인 불가')+' (배포 대기)',
                              '선택한 패키지: 기존 설치보다 최신이며 메인까지 HUD/통신 경로 변경이 없는 검증본',
@@ -576,6 +578,11 @@ async function hudUpdateCheck(){
                        '설치 전 릴리스 ZIP·내부 파일 SHA256 검증과 차량 안전 검사를 다시 수행합니다.']:[]),
       ...(rateLimited?['자동 재확인: REST 요청 제한 중에도 공식 Git 경로를 5분 간격으로 확인합니다. 제한된 REST 요청은 서버가 차단합니다.']:[]),
       ...(hudUpdateOnResume?['화면 복귀 시: 마지막 확인에서 2분 이상 지났다면 다시 확인합니다.']:[]),
+      '콤마4 현재 버전: '+(d.comma_commit||'확인 불가'),
+      ...(layout.verified===true?['저장장치: '+layout.medium+' · '+layout.disk+' · '+gib(layout.disk_bytes),
+        '보호형 Format '+layout.format+' · APP 마운트 및 블록 읽기 전용 확인',
+        'DATA 전체 '+gib(layout.data_total_bytes)+' · 사용 '+gib(layout.data_used_bytes)+' ('+layout.data_used_pct+'%) · 사용 가능 '+gib(layout.data_free_bytes),
+        ...(layout.rollback?['복구 기록: '+layout.rollback]:[])]:['저장장치 검증: '+(layout.error||'미확인')]),
       '젯슨 현재 버전: '+(d.installed||'확인 불가'),
       '업데이트 필요: '+(d.available===true?'예':d.available===false?'아니요':'확인 불가'),
       'SSH 연결: '+(d.ssh_configured?'설정됨':'미설정'),
@@ -595,7 +602,7 @@ async function hudUpdateCheck(){
     $('hudUpdateMessage').textContent=priorFailure?'이전 설치 실패가 기록되어 있습니다. 상세 내역을 확인해 주세요.':
       oldInstall?'이전 버전 설치 기록이 있습니다.':'설치 전 차량의 안전 조건을 실시간으로 확인합니다.';
     const activeJob=previous.stage&&!['idle','completed','failed'].includes(previous.stage);
-    $('hudUpdateInstall').disabled=!(hudUpdateCommit&&d.release_ready===true&&d.available===true&&d.ssh_configured&&!d.remote_error&&d.can_install_safely===true&&!activeJob);
+    $('hudUpdateInstall').disabled=!(hudUpdateCommit&&d.release_ready===true&&d.available===true&&d.ssh_configured&&!d.remote_error&&layout.verified===true&&d.can_install_safely===true&&!activeJob);
   }catch(e){hudUpdateCommit='';hudUpdateInstalled='';hudUpdateRecheck=true;hudUpdateOnResume=false;
     $('hudSummaryRelease').textContent='확인 실패';$('hudSummaryInstalled').textContent='확인 불가';
     $('hudSummaryAvailable').textContent='확인 필요';$('hudSummarySafety').textContent='확인 필요';

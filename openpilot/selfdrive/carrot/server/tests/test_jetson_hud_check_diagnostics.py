@@ -17,10 +17,12 @@ def test_check_missing_release_still_shows_remote_and_park_safety(monkeypatch):
   async def safety_check(app):
     return False, '차량 데이터 미수신'
   monkeypatch.setattr(jetson, 'ssh_action', remote_check)
+  monkeypatch.setattr(jetson.hud_updater, 'remote_storage_status', lambda _: {'verified': True, 'medium': 'NVMe SSD'})
   monkeypatch.setattr(jetson, 'hud_install_ready', safety_check)
   monkeypatch.setattr(jetson, '_hud_update_status', lambda: {'stage': 'completed', 'commit': 'old-commit'})
   response = asyncio.run(jetson.api_hud_update_check(NS(app={})))
   value = json.loads(response.text)
+  assert value['protected_storage'] == {'verified': True, 'medium': 'NVMe SSD'}
   assert response.status == 200 and value['ok']
   assert value['release_ready'] is False and value['release'] is None
   assert value['release_status'] == 'not_published' and value['latest_commit'] == 'b'*40

@@ -177,12 +177,15 @@ jobs:
             python3 - <<'PY'
             import hashlib, io, json, os, tarfile, zipfile
             with zipfile.ZipFile('package/NEXO-Jetson-HUD-repair.zip') as archive:
+              installer = archive.read('protected_install.py')
               metadata = json.loads(archive.read('nexo-hud-repair.json'))
               payload = archive.read('nexo-hud-repair.tar.gz')
             if (metadata['source_commit'] != os.environ['SOURCE_COMMIT']
                 or hashlib.sha256(payload).hexdigest() != metadata['bundle_sha256']):
               raise SystemExit('Tested source/package identity mismatch; release blocked')
             with tarfile.open(fileobj=io.BytesIO(payload), mode='r:gz') as bundle:
+              if installer != bundle.extractfile('openpilot/tools/jetson/protected_install.py').read():
+                raise SystemExit('Transfer installer differs from protected runtime installer')
               if bundle.extractfile('SOURCE_COMMIT').read().decode().strip() != os.environ['SOURCE_COMMIT']:
                 raise SystemExit('Archived source identity mismatch; release blocked')
             PY

@@ -21,7 +21,10 @@ Bundle SHA256: `{checksum}`
 
 차량을 주차하고 콤마가 offroad인 상태에서 진행하세요. 젯슨 전원을 유지하세요.
 기존 보호형 NCM Display Only 설정에서만 설치됩니다. APP/SETUP 및 차량 설정을 변경하지 않습니다.
-실제 젯슨, Xorg, USB 패널 및 냉간 부팅 검증은 완료되지 않았습니다.
+microSD Format 1, R2 V2 microSD 및 NVMe를 지원합니다. 부팅 복제본은 하나만 연결하세요.
+보호형 저장소 확인은 7000의 최신 HUD 버전 확인 또는 체크섬을 확인한 설치기로
+`sudo python3 protected_install.py storage-status`를 실행하세요.
+실제 젯슨, Xorg, USB 패널 및 냉간 부팅 검증은 장치별로 필요합니다.
 
 ## 넥쏘 시동 시작 애니메이션
 

@@ -19,10 +19,18 @@ NEW = 'b' * 40
 MODEL = b'exact NEXO test model'
 
 
-def test_display_only_install_keeps_carrot_model_and_rollback(device, ncm_device, tmp_path, monkeypatch):
+@pytest.mark.parametrize('disk,format_number', [('mmcblk0', 1), ('mmcblk1', 2), ('nvme1n2', 2)])
+def test_display_only_install_keeps_carrot_model_and_rollback(device, ncm_device, tmp_path, monkeypatch, disk, format_number):
+  from openpilot.tools.jetson.tests.test_protected_storage_layout import V1, V2, kernel_number, topology
+  monkeypatch.setattr(installer, 'block_number', kernel_number)
+  monkeypatch.setattr(installer, 'storage_guard', lambda: installer.protected_layout(V1 if format_number == 1 else V2, *topology(disk)))
   root, previous, selected, services, old_metadata = device
   helper, actions, config = ncm_device
   config['display_only'] = True
+  protected = [root / 'cache/nexo-ai-ssh/id_ed25519', root / 'cache/engines/research.plan', root / 'cache/models/n16.onnx']
+  for path in protected:
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b'preserve')
   def probe(release, display_only=False):
     assert display_only and not services[0]
     assert (root / 'cache/last-loaded.json').read_bytes() == old_metadata
@@ -33,8 +41,10 @@ def test_display_only_install_keeps_carrot_model_and_rollback(device, ncm_device
   assert status['state'] == 'display_only_installed' and not status['synthetic_inference']
   assert not status['physical_hud_verified'] and not status['vehicle_inference_verified']
   assert helper.load(root)['display_only'] and (root / 'cache/last-loaded.json').read_bytes() == old_metadata
+  assert (root / 'updater/nexo_protected.py').read_bytes() == Path(installer.__file__).read_bytes()
   installer.updater('activate')
   installer.rollback()
+  assert all(path.read_bytes() == b'preserve' for path in protected)
   assert selected[0] == previous and services[0] and helper.load(root) is None
   assert (root / 'cache/last-loaded.json').read_bytes() == old_metadata
 
@@ -491,3 +501,17 @@ def test_busy_installer_leaves_owner_and_rollback_untouched(tmp_path, monkeypatc
     assert not calls and (not busy.exists() if check_only else busy.read_text() == attempt)
   installer.main()
   assert calls == [check_only]
+
+
+def test_bridge_resumes_interrupted_identical_backup_only(device):
+  root = device[0]
+  original = root / 'updater/update_host.carrot-original.py'
+  target = root / 'updater/update_host.py'
+  original.write_bytes(b'unrelated')
+  with pytest.raises(ValueError, match='backup'):
+    installer.install_bridge()
+  assert original.read_bytes() == b'unrelated'
+  original.write_bytes(target.read_bytes())
+  installer.install_bridge()
+  assert target.read_text() == installer.WRAPPER
+  assert json.loads((root / 'updater/nexo-carrot-updater.json').read_text())['sha256'] == installer.digest(original)

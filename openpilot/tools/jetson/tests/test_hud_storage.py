@@ -143,8 +143,9 @@ def test_small_helper_runs_before_large_upload_without_changing_ssh_verification
     return '{"ready":true,"reclaimed_bytes":4096}'
   monkeypatch.setattr(updater, 'ssh', ssh)
   assert updater.remote_storage('jetlink@192.168.100.250', tmp_path, INCOMING)['reclaimed_bytes'] == 4096
-  assert commands[0].startswith(f'sudo -n python3 - {INCOMING} 56 --apply')
-  assert 'flock' in commands[0] and "guard['storage_guard']()" in commands[0]
+  assert commands[0].startswith(f'sudo -n python3 -I - {INCOMING} 56 --apply')
+  assert 'carrot-r2-sd-nvme' in commands[0] and "storage['main'](guard)" in commands[0]
+  assert 'flock' in commands[0] and 'storage_guard' in commands[0]
 
 def test_old_hud_upload_with_python_bytecode_cache_is_reclaimable(device, monkeypatch):
   folder = device / 'updates' / ('hud-' + '1' * 12)
@@ -252,3 +253,41 @@ def test_release_prune_does_not_erase_when_rollback_transaction_exists(device):
   (device / 'updates/nexo-install-transaction.json').write_text('{}')
   with pytest.raises(RuntimeError, match='Pending'):
     storage.release_inventory(device, INCOMING)
+
+
+def test_transferred_guard_runs_before_cleanup_on_old_install(tmp_path, monkeypatch):
+  # Execute the actual stdin program; both stand-ins are read from the Comma
+  # side. There is deliberately no persistent updater on this simulated Jetson.
+  import subprocess
+  import sys
+  for name in updater.FILES:
+    (tmp_path / name).write_bytes(b'package')
+  guard = tmp_path / 'guard.py'
+  guard.write_text("def storage_guard(): return {'format': 2}")
+  cleanup = tmp_path / 'cleanup.py'
+  cleanup.write_text("import json\ndef main(guard): print(json.dumps({'ready': guard['storage_guard']()['format'] == 2}))")
+  monkeypatch.setattr(updater.protected_install, '__file__', str(guard))
+  monkeypatch.setattr(updater.hud_storage, '__file__', str(cleanup))
+  def ssh(target, command, timeout):
+    program, delimiter = command.split('\n', 1)[1].rsplit('\n', 1)
+    assert delimiter == 'NEXO_HUD_STORAGE'
+    return subprocess.check_output([sys.executable, '-I', '-'], input=program, text=True)
+  monkeypatch.setattr(updater, 'ssh', ssh)
+  assert updater.remote_storage('jetlink@jetson', tmp_path, INCOMING)['ready']
+
+
+@pytest.mark.parametrize('link', ['symbolic', 'hard'])
+def test_existing_upload_cannot_redirect_transfer_to_cache(device, link):
+  folder = device / 'updates' / ('hud-' + INCOMING[:12])
+  folder.mkdir()
+  target = device / 'cache' / 'saved-engine'
+  target.parent.mkdir(exist_ok=True)
+  target.write_bytes(b'preserve')
+  entry = folder / 'protected_install.py'
+  if link == 'hard':
+    os.link(target, entry)
+  else:
+    entry.symlink_to(target)
+  with pytest.raises(ValueError, match='unsafe HUD upload file'):
+    storage.check_upload_target(device, INCOMING)
+  assert target.read_bytes() == b'preserve'

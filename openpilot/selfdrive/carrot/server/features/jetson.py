@@ -682,6 +682,7 @@ async def api_jetson_bundle(request):
           failures[filename] = f'{type(error).__name__}: {str(error)[:160]}'
 
     async with state['action_lock']:
+      files['remote/19_protected_storage.json'] = await asyncio.to_thread(hud_updater.remote_storage_status, ssh_target)
       await asyncio.gather(*(collect_remote(action, filename) for action, filename in remote_actions.items()))
       # A single overloaded journalctl SSH call must not make the ZIP lose
       # its log section if other Jetson calls succeed. Retry timeout once.
@@ -1280,11 +1281,16 @@ async def api_hud_update_check(request):
       installed = (remote.get('status') or {}).get('summary', {}).get('jetson_version')
     else:
       remote_error = str(remote.get('error') or '')[:300]
+  layout = await asyncio.to_thread(hud_updater.remote_storage_status, ssh_target) if ssh_target else {}
+  try:
+    comma_commit = Path('/data/params/d/GitCommit').read_text().strip()
+  except OSError:
+    comma_commit = ''
   info, release_error, release_status, latest_commit, rate_limit_reset = (
     await _cached_hud_release_check(request, installed))
   safe, safety_reason = await hud_install_ready(request.app)
   return web.json_response({'ok': True, 'available': installed != info['commit'] if info and installed else None,
-                            'installed': installed, 'release': ({
+                            'installed': installed, 'protected_storage': layout, 'comma_commit': comma_commit if hud_updater.SHA.fullmatch(comma_commit) else None, 'release': ({
                               'commit': info['commit'], 'size': info['size'], 'url': info['release_url'],
                               'selection': info.get('selection', 'head')} if info else None),
                             'release_ready': info is not None, 'release_error': release_error,

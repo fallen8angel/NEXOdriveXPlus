@@ -24,6 +24,9 @@ import tempfile
 import time
 
 ROOT = Path('/opt/carrot-jetlink')
+DATA = Path('/run/carrot-data')
+STORAGE_CONFIG = Path('/etc/carrot-jetlink-protected.json')
+STORAGE_STATE = Path('/run/carrot-storage.json')
 UPDATE_LOCK = Path('/run/carrot-jetlink-update.lock')
 BUSY_RECEIPT = Path('/run/nexo-hud-install-lock-busy')
 UNITS = ('carrot-jetlink.service', 'carrot-jetlink-hud.service')
@@ -232,29 +235,130 @@ def run(*args, timeout=30, cwd=None):
   return subprocess.check_output(args, text=True, timeout=timeout, cwd=cwd, stderr=subprocess.STDOUT).strip()
 
 
+def block_number(path):
+  info = path.lstat()
+  if not stat.S_ISBLK(info.st_mode):
+    raise ValueError(f'Expected a direct block device: {path}')
+  number = f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}'
+  kernel = (Path('/sys/dev/block') / number).resolve(strict=True)
+  if kernel.name != path.name or kernel.name != kernel.parent.name + 'p' + (kernel / 'partition').read_text().strip():
+    raise ValueError(f'Kernel partition identity mismatch: {path}')
+  return number
+
+
+def mounted_at(path):
+  if path.resolve(strict=True) != path:
+    raise ValueError(f'Mount path contains a symlink: {path}')
+  rows = json.loads(run('findmnt', '-J', '-M', str(path), '-o', 'TARGET,MAJ:MIN,FSTYPE,OPTIONS,FSROOT'))['filesystems']
+  if len(rows) != 1 or rows[0]['target'] != str(path):
+    raise ValueError(f'Expected an exact mount at {path}')
+  return rows[0]
+
+
+def protected_layout(marker, mounts, devices):
+  # lsblk MAJ:MIN is the kernel identity. SOURCE may legitimately read /dev/root
+  # or UUID=... and an unrelated disk may have the same filesystem labels.
+  legacy = {'format': 1, 'root': '/dev/mmcblk0p1', 'data': '/dev/mmcblk0p17', 'setup': '/dev/mmcblk0p16'}
+  if not isinstance(marker, dict) or type(marker.get('format')) is not int or marker not in (legacy, {'format': 2, 'layout': 'carrot-r2-sd-nvme'}):
+    raise ValueError('Unsupported protected storage format')
+  app, data, runtime = mounts
+  roots = [v for v in devices if v['maj:min'] == app['maj:min'] and v['type'] == 'part']
+  if len(roots) != 1:
+    raise ValueError('Root mount has no unique kernel partition identity')
+  disk = roots[0]['pkname'] or ''
+  if not re.fullmatch(r'mmcblk[0-9]+|nvme[0-9]+n[0-9]+', disk) or (marker == legacy and disk != 'mmcblk0'):
+    raise ValueError('Unexpected protected boot disk')
+  disks = [v for v in devices if v['type'] == 'disk' and v['kname'] == disk]
+  if len(disks) != 1 or int(disks[0]['size']) <= 0:
+    raise ValueError('Missing physical boot disk')
+  parts = {}
+  for role, number in (('app', 1), ('efi', 10), ('setup', 16), ('data', 17)):
+    name = f'{disk}p{number}'
+    rows = [v for v in devices if v['kname'] == name and v['pkname'] == disk and v['type'] == 'part']
+    if len(rows) != 1 or rows[0]['maj:min'] != block_number(Path('/dev') / name):
+      raise ValueError(f'Invalid {role} device on boot disk')
+    part = rows[0]
+    uuid = (part['partuuid'] or '').lower()
+    if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', uuid):
+      raise ValueError(f'Missing or invalid {role} PARTUUID')
+    if any(v['maj:min'] != part['maj:min'] and (v['partuuid'] or '').lower() == uuid for v in devices):
+      raise ValueError(f'Duplicate {role} PARTUUID; disconnect the cloned boot medium')
+    parts[role] = part
+  if (app['maj:min'] != parts['app']['maj:min'] or app['fsroot'] != '/' or app['fstype'] != 'ext4'
+      or 'ro' not in app['options'].split(',') or parts['app']['ro'] not in (True, 1, '1')):
+    raise ValueError('APP must be partition 1, mounted read-only and block read-only')
+  if marker['format'] == 2 and parts['app']['partuuid'].lower() != 'd3fb8cf2-60ea-44b1-bec1-63a7417719cf':
+    raise ValueError('Incorrect Carrot R2 APP PARTUUID')
+  if parts['setup']['label'] != 'CARROTSETUP' or parts['setup']['fstype'] != 'vfat' or parts['efi']['fstype'] != 'vfat':
+    raise ValueError('Invalid EFI or SETUP partition')
+  if parts['data']['label'] != 'CARROTDATA' or parts['data']['ro'] not in (False, 0, '0'):
+    raise ValueError('Expected writable CARROTDATA partition 17')
+  for mount, fsroot in ((data, '/'), (runtime, '/runtime')):
+    if (mount['maj:min'] != parts['data']['maj:min'] or mount['fsroot'] != fsroot
+        or mount['fstype'] != 'ext4' or 'rw' not in mount['options'].split(',')):
+      raise ValueError(f'Unexpected DATA mount, device, or runtime bind: {mount["target"]}')
+  return {'format': marker['format'], 'medium': 'NVMe SSD' if disk.startswith('nvme') else 'microSD',
+          'disk': disk, 'disk_bytes': int(disks[0]['size']), 'app_read_only': True,
+          'partitions': {role: '/dev/' + v['kname'] for role, v in parts.items()}}
+
+
 def storage_guard():
+  try:
+    return checked_storage()
+  except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+    raise ValueError(f'PROTECTED_STORAGE: {error}') from error
+
+
+def checked_storage():
   if os.geteuid() != 0 or os.uname().machine != 'aarch64':
     raise RuntimeError('Root on the supported Jetson is required')
-  expected = {'format': 1, 'root': '/dev/mmcblk0p1', 'data': '/dev/mmcblk0p17', 'setup': '/dev/mmcblk0p16'}
-  if json.loads(Path('/etc/carrot-jetlink-protected.json').read_text()) != expected:
-    raise ValueError('Unsupported protected SD layout')
-  state = json.loads(Path('/run/carrot-storage.json').read_text())
-  if state.get('state') != 'protected' or state.get('system_read_only') is not True:
+  def marker(path):
+    if path.is_symlink():
+      raise ValueError(f'Unexpected storage marker symlink: {path}')
+    return json.loads(path.read_text())
+  config = marker(STORAGE_CONFIG)
+  state = marker(STORAGE_STATE)
+  if not isinstance(state, dict) or state.get('state') != 'protected' or state.get('system_read_only') is not True:
     raise ValueError('Protected storage is not ready')
-  if ROOT.is_symlink() or not os.path.ismount(ROOT):
-    raise ValueError('Persistent runtime bind mount is required')
-  mount = json.loads(run('findmnt', '-J', '-T', str(ROOT), '-o', 'TARGET,SOURCE,FSTYPE,OPTIONS'))['filesystems'][0]
-  if (mount['target'] != str(ROOT) or mount['source'] != '/dev/mmcblk0p17[/runtime]'
-      or mount['fstype'] != 'ext4' or 'rw' not in mount['options'].split(',')):
-    raise ValueError('Runtime is not the expected writable DATA bind mount')
-  if json.loads((ROOT / 'protected-runtime.json').read_text()) != {'format': 1}:
+  mounts = [mounted_at(p) for p in (Path('/'), DATA, ROOT)]
+  devices = json.loads(run('lsblk', '--bytes', '--json', '--list', '-o',
+                           'KNAME,PKNAME,MAJ:MIN,TYPE,SIZE,RO,PARTUUID,LABEL,FSTYPE'))['blockdevices']
+  layout = protected_layout(config, mounts, devices)
+  efi = Path('/boot/efi')
+  if efi.is_mount():
+    mount = mounted_at(efi)
+    if (mount['maj:min'] != block_number(Path(layout['partitions']['efi'])) or mount['fsroot'] != '/'
+        or mount['fstype'] != 'vfat' or 'ro' not in mount['options'].split(',')):
+      raise ValueError('EFI mount must be read-only partition 10 on the boot disk')
+  if (DATA / 'runtime').is_symlink() or not ROOT.samefile(DATA / 'runtime'):
+    raise ValueError('Runtime bind does not identify DATA/runtime')
+  if marker(ROOT / 'protected-runtime.json') != {'format': 1}:
     raise ValueError('Persistent runtime marker is missing')
   for path in ('releases', 'cache', 'cache/models', 'cache/engines', 'updater', 'updates'):
     candidate = ROOT / path
-    if candidate.is_symlink():
-      raise ValueError('Runtime directories cannot be symlinks')
+    if candidate.is_symlink() or (candidate.exists() and candidate.stat().st_dev != ROOT.stat().st_dev):
+      raise ValueError(f'Runtime directory escapes DATA: {path}')
   if not run('dpkg-query', '-W', '-f=${Version}', 'nvidia-l4t-core').startswith('36.4.7-'):
     raise ValueError('This installer requires L4T 36.4.7')
+  usage = shutil.disk_usage(DATA)
+  return {**layout, 'verified': True, 'data_total_bytes': usage.total, 'data_used_bytes': usage.used,
+          'data_free_bytes': usage.free, 'data_used_pct': round(100 * usage.used / usage.total, 1)}
+
+
+def storage_status():
+  try:
+    report = storage_guard()
+  except ValueError as error:
+    return {'verified': False, 'error': str(error)[:400]}
+  receipt = ROOT / 'updates/nexo-install-status.json'
+  try:
+    if not receipt.is_symlink() and receipt.stat().st_size <= 16384:
+      state = json.loads(receipt.read_text()).get('state')
+      if state in ('rolled_back', 'rollback_failed', 'restored_pending_services'):
+        report['rollback'] = state
+  except (OSError, ValueError):
+    pass
+  return report
 
 
 def selected_release():
@@ -396,11 +500,18 @@ def install_bridge():
   if target.is_symlink() or original.is_symlink() or identity.is_symlink():
     raise ValueError('Updater files cannot be symlinks')
   if target.read_text() != WRAPPER:
-    if original.exists() or identity.exists():
-      raise ValueError('Unknown existing updater backup; refusing to overwrite it')
     raw = target.read_bytes()
-    durable(original, raw)
-    store(identity, {'sha256': hashlib.sha256(raw).hexdigest()})
+    expected = {'sha256': hashlib.sha256(raw).hexdigest()}
+    # Resume an interruption between the two durable backup writes. An
+    # existing backup must still be identical to the unwrapped Carrot updater.
+    if original.exists() and original.read_bytes() != raw:
+      raise ValueError('Unknown existing updater backup; refusing to overwrite it')
+    if identity.exists() and (not original.exists() or json.loads(identity.read_text()) != expected):
+      raise ValueError('Carrot updater backup identity differs')
+    if not original.exists():
+      durable(original, raw)
+    if not identity.exists():
+      store(identity, expected)
   elif digest(original) != json.loads(identity.read_text())['sha256']:
     raise ValueError('Carrot updater backup checksum differs')
   # The guard lives independently of current; it also runs before USB services
@@ -565,9 +676,11 @@ def install(bundle, sha256, ncm=None, check_only=False):
     saved['ncm_previous'] = base64.b64encode(json.dumps(old_config).encode()).decode() if old_config is not None else None
   # All source staging precedes stopping services. Persist recovery before any
   # GPU probe changes last-loaded.json or current. The bridge never writes /etc.
+  # Recovery at the next boot must already understand the active medium
+  # before a durable transaction can require it.
+  install_bridge()
   store(updates / 'nexo-install-transaction.json', saved)
   try:
-    install_bridge()
     os.sync()
     run('systemctl', 'stop', *UNITS, timeout=60)
     if any(subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode == 0 for unit in UNITS):
@@ -682,7 +795,7 @@ def updater(action):
 def main():
   import fcntl
   parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-  parser.add_argument('action', choices=('install', 'rollback', 'activate', 'automatic', 'stage', 'verify-recovery'))
+  parser.add_argument('action', choices=('install', 'rollback', 'activate', 'automatic', 'stage', 'verify-recovery', 'storage-status'))
   parser.add_argument('--bundle', type=Path)
   parser.add_argument('--sha256')
   parser.add_argument('--ncm-interface')
@@ -714,6 +827,10 @@ def main():
       if (not (args.confirmed_offroad or (args.confirmed_parked and args.display_only))
           or args.ncm_interface is None or args.model_sha256 is None):
         parser.error('NCM installation requires verified interface/model hash and maintenance confirmation')
+  if args.action == 'storage-status':
+    result = storage_status()
+    print(json.dumps(result))
+    raise SystemExit(0 if result['verified'] else 1)
   def interrupted(signum, frame):
     raise InterruptedError('Installation interrupted')
   signal.signal(signal.SIGTERM, interrupted)

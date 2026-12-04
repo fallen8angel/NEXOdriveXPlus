@@ -93,7 +93,7 @@ def test_publish_is_still_gated_by_recovery_and_trusted_nexo_event():
   assert 'GITHUB_SHA' not in script
 
 
-@pytest.mark.parametrize('fault', [None, 'metadata', 'bundle_hash', 'archive_source'])
+@pytest.mark.parametrize('fault', [None, 'metadata', 'bundle_hash', 'archive_source', 'installer'])
 def test_publish_rejects_mistagged_or_changed_package_before_release_creation(tmp_path, fault):
   expected = 'a' * 40
   content = io.BytesIO()
@@ -102,12 +102,17 @@ def test_publish_rejects_mistagged_or_changed_package_before_release_creation(tm
     item = tarfile.TarInfo('SOURCE_COMMIT')
     item.size = len(source)
     tar.addfile(item, io.BytesIO(source))
+    installer = b'verified protected installer'
+    item = tarfile.TarInfo('openpilot/tools/jetson/protected_install.py')
+    item.size = len(installer)
+    tar.addfile(item, io.BytesIO(installer))
   payload = content.getvalue()
   metadata = {'source_commit': 'b' * 40 if fault == 'metadata' else expected,
               'bundle_sha256': '0' * 64 if fault == 'bundle_hash' else hashlib.sha256(payload).hexdigest()}
   package = tmp_path / 'package'
   package.mkdir()
   with zipfile.ZipFile(package / 'NEXO-Jetson-HUD-repair.zip', 'w') as archive:
+    archive.writestr('protected_install.py', b'old SD installer' if fault == 'installer' else installer)
     archive.writestr('nexo-hud-repair.json', json.dumps(metadata))
     archive.writestr('nexo-hud-repair.tar.gz', payload)
   script = block('Publish immutable HUD release for the 7000 protected updater')
