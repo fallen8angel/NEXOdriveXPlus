@@ -65,7 +65,8 @@ def test_unsafe_disk_rejected(monkeypatch, change):
     install.protected_layout(marker, mounts, devs)
 
 
-def test_guard_and_readonly_status(tmp_path, monkeypatch):
+@pytest.mark.parametrize('efi', ['unmounted', 'mounted', 'wrong_disk', 'writable'])
+def test_guard_and_readonly_status(tmp_path, monkeypatch, efi):
   root = tmp_path / 'runtime'
   root.mkdir()
   monkeypatch.setattr(install, 'DATA', tmp_path)
@@ -78,11 +79,20 @@ def test_guard_and_readonly_status(tmp_path, monkeypatch):
   monkeypatch.setattr(os, 'geteuid', lambda: 0)
   monkeypatch.setattr(os, 'uname', lambda: SimpleNamespace(machine='aarch64'))
   mounts, devs = topology()
-  monkeypatch.setattr(install, 'mounted_at', dict(zip([Path('/'), tmp_path, root], mounts)).__getitem__)
+  view = dict(zip([Path('/'), tmp_path, root], mounts))
+  efi_path = Path('/boot/efi')
+  monkeypatch.setattr(Path, 'is_mount', lambda path: path == efi_path and efi != 'unmounted')
+  view[efi_path] = {'maj:min': '8:10' if efi == 'wrong_disk' else '259:10', 'fsroot': '/',
+                    'fstype': 'vfat', 'options': 'rw' if efi == 'writable' else 'ro'}
+  monkeypatch.setattr(install, 'mounted_at', view.__getitem__)
   monkeypatch.setattr(install, 'block_number', kernel_number)
   monkeypatch.setattr(install, 'run', lambda *args: json.dumps({'blockdevices': devs}) if args[0] == 'lsblk' else '36.4.7-test')
   result = install.storage_status()
-  assert result['verified'] and result['data_total_bytes'] >= result['data_free_bytes'] > 0
+  if efi in ('wrong_disk', 'writable'):
+    assert not result['verified'] and 'EFI mount' in result['error']
+    return
+  assert result['verified'], result
+  assert result['data_total_bytes'] >= result['data_free_bytes'] > 0
   (root / 'cache').symlink_to(tmp_path)
   result = install.storage_status()
   assert not result['verified'] and 'escapes DATA' in result['error']
