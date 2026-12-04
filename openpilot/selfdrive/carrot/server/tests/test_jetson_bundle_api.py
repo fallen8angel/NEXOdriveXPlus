@@ -99,7 +99,7 @@ async def test_bundle_collects_only_read_only_remote_commands(request_for_bundle
   response = await api.api_jetson_bundle(request_for_bundle)
   assert response.status == 200
   assert set(actions) == {'status', 'video_test', 'model', 'logs', 'settings', 'hud_trace', 'performance',
-                          'performance_history', 'inference_readiness', 'engine_experiments', 'ssh_diagnostics', 'engine_candidates', 'n16_trial_status', 'n16_partition_parity_status', 'n16_boundary_diagnosis_status'}
+                          'performance_history', 'inference_readiness', 'engine_experiments', 'ssh_diagnostics', 'engine_candidates', 'n16_trial_status', 'carrot_catalog_status', 'n16_partition_parity_status', 'n16_boundary_diagnosis_status'}
   with ZipFile(BytesIO(response.body)) as archive:
     assert 'remote/09_hud_trace.json' in archive.namelist()
     assert 'remote/05_video_test.json' in archive.namelist()
@@ -109,6 +109,7 @@ async def test_bundle_collects_only_read_only_remote_commands(request_for_bundle
     assert 'remote/12_ai_inference_readiness.json' in archive.namelist()
     assert 'remote/15_engine_candidate_validation.json' in archive.namelist()
     assert 'remote/16_n16_trial_status.json' in archive.namelist()
+    assert json.loads(archive.read('remote/19_carrot_external_models.json'))['action'] == 'carrot_catalog_status'
     assert 'remote/17_n16_cpu_parity_status.json' in archive.namelist()
     assert 'remote/18_n16_boundary_diagnosis_status.json' in archive.namelist()
     assert '15_n16_boundary_diagnosis_summary.json' in archive.namelist()

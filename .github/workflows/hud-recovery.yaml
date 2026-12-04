@@ -70,6 +70,20 @@ jobs:
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo apt-get "${apt_options[@]}" update -qq
           sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg xvfb xauth iproute2 iptables iputils-ping
+      - name: Reproduce signed external AI catalog
+        if: github.event_name != 'workflow_dispatch' || hashFiles('openpilot/tools/jetson/carrot_external_catalog.json') != ''
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          catalog=openpilot/tools/jetson/carrot_external_catalog.json
+          revision=$(jq -er .commit "$catalog")
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          upstream="$RUNNER_TEMP/carrot-model-review"
+          git init --bare "$upstream"
+          git -C "$upstream" remote add origin https://github.com/ajouatom/openpilot.git
+          git -C "$upstream" fetch --filter=blob:none --depth=1 --no-tags origin "$revision"
+          python tools/jetson/review_carrot_catalog.py "$upstream" "$revision" > "$RUNNER_TEMP/reviewed-models.json"
+          cmp "$catalog" "$RUNNER_TEMP/reviewed-models.json"
       - name: Prepare pinned Jetson vendor
         timeout-minutes: 5
         run: |
@@ -139,6 +153,11 @@ jobs:
           mkdir -p /tmp/nexo-candidate /tmp/nexo-import-check
           tar -xzf package/nexo-hud-recovery.tar.gz -C /tmp/nexo-candidate
           test -s /tmp/nexo-candidate/openpilot/selfdrive/carrot/cluster/assets/models/sedan.obj
+          if test -f openpilot/tools/jetson/carrot_external_catalog.json; then
+            for file in openpilot/tools/jetson/carrot_external_*.py openpilot/tools/jetson/carrot_external_catalog.json; do
+              cmp "$file" "/tmp/nexo-candidate/$file"
+            done
+          fi
           test -s /tmp/nexo-candidate/openpilot/tools/jetson/nexo_park.jpg
           cd /tmp/nexo-import-check
           python -I /tmp/nexo-candidate/openpilot/tools/jetson/protected_probe.py /tmp/nexo-import-check --software-only

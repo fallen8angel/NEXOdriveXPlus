@@ -1,6 +1,14 @@
 # Repository memory
 
-# Standing AI direction: Carrot N16 adapted to 2019 Hyundai NEXO
+# Standing AI direction: reviewed upstream external AI on 2019 Hyundai NEXO
+
+- The external model catalog in ajouatom/openpilot carrot-wip is the development reference.
+  Preserve the original N16 cut-360, CPU/GPU parity, prepatch and bounded-memory trials.
+  Review changes to the upstream selector, contracts, signed Jetson release and backend before
+  adapting another candidate. The operating NEXO model, Display Only, CAN and HUD gates are independent.
+  See `docs/jetson_carrot_external_ai.md` for the catalog comparison and protected offline procedure.
+
+# Historical N16 baseline
 
 - User's explicit direction (2026-11-20): For future NEXOdriveXPlus Jetson AI work,
   prioritize adapting the publicly reviewed **CarrotPilot / ajouatom/openpilot

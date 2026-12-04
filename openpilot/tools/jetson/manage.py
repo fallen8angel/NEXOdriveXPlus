@@ -21,7 +21,7 @@ MANIFEST_URL = 'https://upload.shind0.synology.me/models/jetlink-host-stable/man
 SERVICES = ('carrot-jetlink.service', 'carrot-jetlink-hud.service', 'nexo-jetson-host.service', 'nexo-jetson-hud.service',
             'nexo-jetlink-server.service', 'nexo-yolo.service', 'jetlink-server.service')
 ACTIONS = ('status', 'logs', 'settings', 'model', 'check_update', 'restart', 'reconnect', 'video_test',
-           'hud_trace', 'performance', 'performance_history', 'inference_readiness', 'engine_experiments', 'ssh_diagnostics', 'engine_candidates', 'n16_trial_status', 'n16_partition_parity_status', 'n16_boundary_diagnosis_status')
+           'hud_trace', 'performance', 'performance_history', 'inference_readiness', 'engine_experiments', 'ssh_diagnostics', 'engine_candidates', 'n16_trial_status', 'carrot_catalog_status', 'n16_partition_parity_status', 'n16_boundary_diagnosis_status')
 
 
 # Only fixed one-frame commands are exposed to the management page.
@@ -80,6 +80,54 @@ def candidate_logs(root):
             '등록된 비활성 후보: ' + str(len(receipts)) + '개 (최대 8개 조회)',
             '운영 엔진·HUD·차량 제어는 변경하지 않았습니다. 실차 검증·주행 승인은 별도입니다.',
           ])}
+
+
+def summarize_external_catalog(catalog):
+  rows = []
+  for key, item in catalog['models'].items():
+    spec = catalog['contracts'][item['onnx_sha256']]
+    rows.append({'id': key, **item, 'onnx_bytes': spec['nbytes'],
+                 'navigation_inputs': 'nav_map' in spec['input_shapes'] and 'navigation' in spec['input_shapes'],
+                 'inputs': len(spec['input_shapes']), 'outputs': len(spec['output_shapes']),
+                 'packed_outputs': spec['output_shapes']['outputs'][-1]})
+  return {'scope': 'reviewed_source_catalog', 'upstream_commit': catalog['commit'],
+          'external_default': catalog['external_default'], 'candidates': rows}
+
+
+def carrot_catalog_status(root):
+  root = Path(root)
+  path = root / 'current/openpilot/tools/jetson/carrot_external_catalog.json'
+  try:
+    if path.is_symlink() or not path.is_file():
+      raise ValueError('missing catalog')
+    status = summarize_external_catalog(record(path))
+  except (TypeError, AttributeError, KeyError, IndexError, ValueError):
+    return {'ok': False, 'error': '젯슨 설치 버전에서 검토된 당근 후보 목록을 읽을 수 없습니다.'}
+  cache = root / 'cache'
+  for row in status['candidates']:
+    sha = row['onnx_sha256']
+    row['file_status'] = 'not_observed'
+    if not re.fullmatch('[a-f0-9]{64}', sha):
+      continue
+    paths = [cache / 'models' / (sha[:16] + '.onnx'), cache / 'nexo-carrot-research' / (sha + '.onnx')]
+    if row['id'] == 'n16':
+      paths.append(cache / 'nexo-n16-download/carrot-n16.onnx')
+    for candidate in paths:
+      try:
+        if not cache.is_symlink() and not candidate.parent.is_symlink() and not candidate.is_symlink() and candidate.is_file():
+          row['file_status'] = 'size_matches_unhashed' if candidate.stat().st_size == row['onnx_bytes'] else 'size_mismatch'
+          break
+      except OSError:
+        row['file_status'] = 'unavailable'
+  rows = {}
+  for frames in (3, 140):
+    path = cache / f'nexo-carrot-light-speed-2-{frames}-result.json'
+    result = record(path) if not path.is_symlink() and path.is_file() else {}
+    if result:
+      rows[str(frames)] = {k: result[k] for k in ('candidate', 'upstream_commit', 'model_sha256', 'requested_frames',
+        'state', 'phase', 'elapsed_s', 'candidate_progress', 'cpu_reference', 'trt_build', 'gpu_replay', 'error', 'minimum_memory_available_bytes',
+        'maximum_device_gpu_load_pct_sampled', 'gpu_inference_verified', 'gpu_parity_verified') if k in result}
+  return {**status, 'ok': True, 'recorded_trials': rows, 'production_activation_allowed': False}
 
 
 def n16_trial_status(root):
@@ -1193,6 +1241,8 @@ def handle(action):
               'ssh_preflight': detail, 'code': detail.get('code')}
     return ({'ok': True, 'ssh_preflight': value} if action == 'comma_ssh_preflight' else
             {'ok': True, 'host_key': value} if preflight else {'ok': True, 'experiment': value})
+  if action == 'carrot_catalog_status':
+    return carrot_catalog_status(Path('/opt/carrot-jetlink'))
   if action == 'n16_trial_status':
     return n16_trial_status(Path('/opt/carrot-jetlink'))
   if action == 'n16_partition_parity_status':
