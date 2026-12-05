@@ -377,6 +377,39 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
       summary['candidate_diagnostics'] = {k: inventory.get(k) for k in (
         'candidate_count','eligible_candidates','rejection_counts','initializer_dtypes','activation_dtypes')}
     research['comma_onnx_partial_record'] = summary
+  suite_path = root / 'cache' / comma_onnx_partial.SUITE_RECEIPT
+  suite = record(suite_path, 524288) if not suite_path.is_symlink() and suite_path.is_file() else {}
+  if (suite.get('scope') == 'pinned_onnx_bounded_suite_synthetic_only' and suite.get('sha256') == COMMA_SHA
+      and suite.get('source_commit') == COMMA_COMMIT and suite.get('nbytes') == COMMA_BYTES
+      and suite.get('pinned_tinygrad_commit') == TINYGRAD_COMMIT
+      and all(suite.get(k) is False for k in ('production_activation_allowed', 'vehicle_control_enabled',
+              'production_engine_published', 'gpu_inference_verified', 'gpu_parity_verified',
+              'whole_model_verified', 'backend_compatibility_verified'))):
+    rows = suite.get('cases')
+    rows = rows if isinstance(rows,dict) else {}
+    cases = {}
+    for name in comma_onnx_partial.SUITE_CASES:
+      row = rows.get(name)
+      if not isinstance(row,dict): continue
+      meta,gpu = row.get('partial_reference'),row.get('partial_gpu')
+      case_summary = {k: row.get(k) for k in ('state','error','minimum_available_bytes')}
+      case_summary['verified'] = comma_onnx_partial.case_passed(name,row)
+      if comma_onnx_partial.valid_case(name,meta):
+        case_summary['operations'] = meta['selected_operations']
+        case_summary['indices'] = meta['selected_node_indices']
+        case_summary['dtype'] = meta['dtype']
+        if comma_onnx_partial.valid_gpu(meta,gpu):
+          case_summary['mean_ms'] = gpu['mean_ms']
+          case_summary['outside_tolerance'] = gpu['outside_tolerance']
+          case_summary['max_abs_error'] = gpu['max_abs_error']
+      cases[name] = case_summary
+    passed = sum(row['verified'] for row in cases.values())
+    research['comma_onnx_suite_record'] = dict(state=suite.get('state'),error=suite.get('error'),
+      cases=cases,cases_passed=passed,cases_planned=len(comma_onnx_partial.SUITE_CASES),
+      suite_parity_verified=(suite.get('state')=='partial_suite_passed'
+                             and passed==len(comma_onnx_partial.SUITE_CASES)
+                             and suite.get('model_identity_verified') is True
+                             and suite.get('suite_parity_verified') is True))
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,
