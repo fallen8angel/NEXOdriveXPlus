@@ -222,3 +222,24 @@ engine-candidates 캐시 및 기존 nexo-ai-validation 내부를 제한적으로
 전처리 SHA `9f6f01081942f93cd9175a51d69b98f44427d86f1461083e686496c21e766f96`를 검증하며 새 모델 다운로드는 필요하지 않다.
 `cache/nexo-carrot-light-speed-2-{reviewed-140,workspace-140}-result.json`에 엔진 출처·빌드·3/140프레임 결과·측정 온도·시험 후 메모리가 단계별로 남는다.
 workspace 시험의 memory.json에는 RAM 표본과 가장 최근에 관측한 TRT 하위 단계가 기록된다. 이 표본은 개별 CUDA 할당의 소유자를 확정하지 않는다.
+
+### NEXO 자체 빌드와 연구용 엔진 보존
+
+Light speed 2 성공 기록의 [probe_release.py](https://github.com/ajouatom/openpilot/blob/7c6be06a5b67b49f48b4a68a5a73336ff199c529/tools/jetlink/probe_release.py)는 EngineHost에 모델을 요청한다. [session.py](https://github.com/ajouatom/openpilot/blob/7c6be06a5b67b49f48b4a68a5a73336ff199c529/third_party/jetlink/jetlink/server/session.py)의 빌드 경로는 검증한 모델 spec을 TrtBackend.build에 전달한다. 부팅 probe는 합성 3프레임의 유한값을 확인한다. [실물 기록](https://github.com/ajouatom/openpilot/blob/b32b2dc476ab33a1e9eb5dc2a514ab5e173a4f1a/docs/light_speed_2_model_20261105.md)의 성공 장치에서 769,895,844바이트 엔진과 47초 빌드가 관측됐다. 정차 시 모델 실행 평균은 37.569ms, 호스트 GPU 평균은 21.159ms였다.
+
+| 조건 | 당근 성공 버전 | NEXO 직전 실물 시험 | 새 독립 시험 |
+|---|---|---|---|
+| 빌드 구현 | openpilot 7c6be06a의 build_engine·EngineCache | carrot-jetson d0dc96fa 빌더에 NEXO 설정 적용 | 7c6be06a의 전처리, 캐시, CUDA 바인딩 및 빌드에 필요한 Python 파일 10개를 원문으로 격리. 소스 지문과 MIT 라이선스 포함 |
+| 준비 과정 | 전처리·ONNX 파싱·엔진 생성을 한 빌더에서 실행 | 별도 프로세스에서 전처리, 파일 연결 후 파싱 | 원본 전처리 후 기존 실측 SHA와 대조하고 같은 프로세스에서 parse_from_file 실행 |
+| TRT 설정 | FP16, OPT3, 가용 RAM 기반 workspace. tactic DRAM·thread·aux·컴파일 캐시를 TRT 기본값에 맡김 | workspace 2,861,095,321B, tactic 256MiB, thread 1, aux 0, 컴파일 캐시 끔 | 상류 기본 호출 전체를 비교. 개별 옵션의 절감 효과는 이 시험으로 분리할 수 없음 |
+| 캐시·서비스 | GPU/TRT별 timing cache 및 plan. 부팅 활성화 경로는 기존 HUD·추론 서비스가 정지된 상태를 요구 | 서비스 유지, 빈 timing cache, 임시 plan | 매 실행 빈 전용 EngineCache. 작동 중인 HUD/NCM 서비스 유지. 상류 캐시가 성공 당시 비어 있었는지는 미확인 |
+| 환경·메모리 | aarch64, L4T 36.4.7, TRT 10.3.0, Orin-sm87. 당시 단계별 RAM·CMA와 전체 패키지 실측 목록 미공개 | 파싱 완료 가용 RAM 4.73GiB, 최저 1.96GiB, 빌더 RSS 최대 4.00GiB. 마지막 관측 단계는 tactic 측정, 146.9초에 보호 중단 | build/patch/parse RSS·가용 RAM·CMA, CUDA 런타임·드라이버, Python·패키지·L4T 버전을 결과에 기록 |
+| 검증·보존 | 캐시 초기화·삭제 및 last-loaded 갱신은 상류 운영 기능 | 운영 모델과 분리 | 3프레임 → 같은 plan의 140프레임 전체 출력·순환 상태 비교. 최종 Offroad·메모리·디스크·설치 확인 후 검증 후보만 DATA의 engine-candidates에 보존 |
+
+상류 requirements-jetson.txt에는 numpy 1.26.4, onnx 1.23.0, cuda-python 12.9.0이 지정되어 있다. Python 바인딩의 버전과 시스템 CUDA 버전은 서로 다른 값이다. 실제 설치된 패키지·커널·CUDA 정보는 새 시험 결과의 builder_profile에서 확인한다. NEXO의 ONNX Runtime CPU 참조 및 2GiB 보호 조건은 유지한다. 최신 carrot-wip b32b2dc4와 성공 커밋 간 비교에서 이 빌드 경로의 build.py·onnx_patch.py·cache.py는 동일했다.
+
+차량과 분리된 완전 Offroad에서 위 SSH 함수를 사용해 `carrot_trial --native-builder`를 실행한다. 6.5GiB 시작 여유와 진행 중 2GiB 메모리 하한을 그대로 검사한다. 운영 모델·네트워크·서비스 변경이나 모델 다운로드는 필요하지 않다. 메모리 보호로 중단되면 같은 명령을 반복하기 전에 `cache/nexo-carrot-light-speed-2-native-140-result.json`의 phase_memory와 builder_checkpoints, builder_profile을 검토한다. 기존 workspace 시험 결과는 독립 파일에 남는다.
+
+성공 시 research_candidate에 DATA 상대 경로와 제작자 기록의 SHA256이 남는다. 후보 디렉터리에는 원래 엔진·메타데이터, 제작 기록, 상류가 생성한 경우 timing cache가 들어간다. 다른 호환 개발용 Jetson도 같은 보호 런타임, Offroad 확인 및 승인된 장비 구성이 있어야 이 명령을 사용할 수 있다. 제작 장치의 신뢰된 SSH 채널에서 제작 기록 해시를 별도로 확보하고 대상 DATA의 engine-candidates에 후보 파일을 복사한 뒤 `--reviewed-plan … --provenance-sha256 …`로 대상 장치에서 다시 검증한다. Orin 계열명만으로 전송 가능 여부를 판단하지 않는다. x86 GPU나 다른 SM·TRT·CUDA 조합으로 생성한 plan은 이 경로의 대상에서 제외된다.
+
+향후 모델은 카탈로그의 원본 SHA·입출력 및 상태 계약, 검토한 전처리 SHA, 독립 CPU oracle을 먼저 등록해야 한다. 이번 경로는 Light speed 2의 검토된 계약에 한정된다.

@@ -158,6 +158,11 @@ jobs:
               cmp "$file" "/tmp/nexo-candidate/$file"
             done
           fi
+          if test -f openpilot/tools/jetson/carrot_external_native.py; then
+            git ls-files openpilot/tools/jetson/research_sources/light2 | while IFS= read -r file; do
+              cmp "$file" "/tmp/nexo-candidate/$file" || exit 1
+            done
+          fi
           test -s /tmp/nexo-candidate/openpilot/tools/jetson/nexo_park.jpg
           cd /tmp/nexo-import-check
           python -I /tmp/nexo-candidate/openpilot/tools/jetson/protected_probe.py /tmp/nexo-import-check --software-only

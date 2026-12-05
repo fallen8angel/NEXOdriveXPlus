@@ -127,7 +127,7 @@ def carrot_catalog_status(root):
       except OSError:
         row['file_status'] = 'unavailable'
   rows = {}
-  for frames in ('3', '3-tactic128', '3-seeded', '3-cache-pair', '140', 'parser-memory', 'reviewed-140', 'workspace-140'):
+  for frames in ('3', '3-tactic128', '3-seeded', '3-cache-pair', '140', 'parser-memory', 'reviewed-140', 'workspace-140', 'native-140'):
     path = cache / f'nexo-carrot-light-speed-2-{frames}-result.json'
     result = record(path) if not path.is_symlink() and path.is_file() else {}
     if result:
@@ -137,7 +137,7 @@ def carrot_catalog_status(root):
         'stop_reason', 'phase_handoffs', 'after_cleanup_available_bytes', 'builder_profile', 'builder_checkpoints', 'boot_id', 'observed_monotonic',
         'tactic_dram_mib', 'maximum_worker_rss_bytes_observed', 'builder_rss_samples', 'maximum_builder_rss_bytes_sampled',
         'cache_mode', 'trt_cold', 'replay_cold', 'cold_timing', 'cold_builder_checkpoints', 'cold_builder_profile',
-        'timing_seed', 'verify_plan', 'existing_plan', 'short_gpu', 'maximum_sampled_temperature_c', 'parser_only', 'parser_memory', 'engine_build_attempted', 'after_cleanup_memory') if k in result}
+        'research_candidate', 'timing_seed', 'verify_plan', 'existing_plan', 'short_gpu', 'maximum_sampled_temperature_c', 'parser_only', 'parser_memory', 'engine_build_attempted', 'after_cleanup_memory') if k in result}
   return {**status, 'ok': True, 'recorded_trials': rows, 'production_activation_allowed': False}
 
 
@@ -160,7 +160,7 @@ def offline_stage(receipt, frames, built, boot_id, now):
         and (receipt.get('parser_memory') or {}).get('state') == 'parser_memory_probe_complete'):
       return 'parser_measured'
     return 'unverified'
-  if receipt.get('existing_plan') or receipt.get('cache_mode') == 'workspace':
+  if receipt.get('existing_plan') or receipt.get('cache_mode') in ('workspace', 'native'):
     short = receipt.get('short_gpu') or {}
     if not built or short.get('frames') != 3 or type(short.get('outside_tolerance')) is not int:
       return 'unverified'
@@ -258,9 +258,10 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
   expected_sha = next((row['onnx_sha256'] for row in catalog.get('candidates', []) if row['id'] == 'light-speed-2'), None)
   boot_id = _safe_text(Path('/proc/sys/kernel/random/boot_id')).strip()
   for n, receipt in catalog.get('recorded_trials', {}).items():
-    frames = 0 if n == 'parser-memory' else 140 if n in ('140', 'reviewed-140', 'workspace-140') else 3
+    frames = 0 if n == 'parser-memory' else 140 if n in ('140', 'reviewed-140', 'workspace-140', 'native-140') else 3
     if (not expected_sha or receipt.get('model_sha256') != expected_sha or receipt.get('candidate') != 'light-speed-2'
         or (n == 'reviewed-140' and receipt.get('existing_plan') is not True)
+        or (n == 'native-140' and receipt.get('cache_mode') != 'native')
         or (n == 'workspace-140' and receipt.get('cache_mode') != 'workspace')
         or (n == '3-seeded' and receipt.get('cache_mode') != 'existing')
         or (n == '3-cache-pair' and receipt.get('cache_mode') != 'pair')

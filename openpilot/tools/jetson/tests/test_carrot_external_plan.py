@@ -76,9 +76,10 @@ def test_plan_path_restrictions(path):
     plan.plan_path(path)
 
 
-@pytest.mark.parametrize('imported', [True, False])
+@pytest.mark.parametrize('route', ['reviewed', 'workspace', 'native'])
 @pytest.mark.parametrize('short_fail', [True, False])
-def test_same_private_engine_and_staged_full_replay(tmp_path, monkeypatch, imported, short_fail):
+def test_same_private_engine_and_staged_full_replay(tmp_path, monkeypatch, route, short_fail):
+  imported = route == 'reviewed'
   from openpilot.tools.jetson import manage
   for fn in ('setsid', 'nice'):
     monkeypatch.setattr(runner.os, fn, lambda *_: None)
@@ -107,9 +108,10 @@ def test_same_private_engine_and_staged_full_replay(tmp_path, monkeypatch, impor
       save_json(tmp_path / (self.role + '.json'), {'frames': self.frames, 'outside_tolerance': int(short_fail),
                 'numerical_parity_verified': self.frames == 140 and not short_fail})
   monkeypatch.setattr(runner.multiprocessing, 'get_context', lambda *_: SimpleNamespace(Process=Job))
-  mode = None if imported else 'workspace'
+  mode = None if imported else route
   runner.worker(tmp_path, tmp_path, tmp_path, 140, 256, mode, reviewed)
-  assert roles == (['verify_plan'] if imported else ['onnx_prepatch', 'trt_build']) + ['short_cpu', 'short_gpu'] + (
+  preparation = {'reviewed': ['verify_plan'], 'workspace': ['onnx_prepatch', 'trt_build'], 'native': ['trt_build']}
+  assert roles == preparation[route] + ['short_cpu', 'short_gpu'] + (
     [] if short_fail else ['cpu_reference', 'gpu_replay'])
   receipt = read_report(tmp_path / 'result.json')
   assert receipt['gpu_inference_verified'] and receipt['gpu_parity_verified'] == (not short_fail)
