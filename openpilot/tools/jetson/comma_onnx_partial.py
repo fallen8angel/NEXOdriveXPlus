@@ -13,6 +13,8 @@ MAX_WEIGHT_ELEMENTS = 1048576
 MAX_MACS = 32000000
 MAX_MODEL_BYTES = 8 * 1024**2
 ATOL, RTOL = 1e-4, 1e-3
+FP16_ATOL, FP16_RTOL = 4e-3, 4e-3
+DIAGNOSTIC_LIMIT = 524288
 WARMUPS, SAMPLES = 2, 5
 
 
@@ -58,53 +60,121 @@ onnx.checker.check_model(model, full_check=True)
 inferred = shape_inference.infer_shapes(model, strict_mode=True)
 graph = inferred.graph
 initializers = {t.name:t for t in graph.initializer}
-shapes = {}
+from collections import Counter
+types, shapes = {}, {}
 for v in (*graph.input,*graph.value_info,*graph.output):
   if not v.type.HasField('tensor_type'): continue
   t = v.type.tensor_type
-  if t.elem_type != onnx.TensorProto.FLOAT or not t.HasField('shape'): continue
+  types[v.name] = t.elem_type
+  if not t.HasField('shape'): continue
   dims = tuple(d.dim_value for d in t.shape.dim)
   if dims and all(d > 0 for d in dims): shapes[v.name] = dims
+for t in graph.initializer:
+  types[t.name] = t.data_type
+  shapes[t.name] = tuple(t.dims)
+producers = {out:(i,n) for i,n in enumerate(graph.node) for out in n.output if out}
 limits = json.loads(sys.argv[5])
-candidates = []
+candidates, rows = [], []
+allowed = (onnx.TensorProto.FLOAT,onnx.TensorProto.FLOAT16)
+def dtype_name(value):
+  return onnx.TensorProto.DataType.Name(value) if value is not None else 'UNKNOWN'
+def trace(name):
+  # Only direct initializers, or a single standard Cast/Transpose with
+  # initializer input, are supported. Preserve that exact producer node.
+  if name in initializers:
+    return initializers[name], None
+  producer = producers.get(name)
+  if producer is None: return None, None
+  i,p = producer
+  if (p.domain not in ('','ai.onnx') or p.overload or p.op_type not in ('Cast','Transpose')
+      or len(p.input)!=1 or len(p.output)!=1 or p.input[0] not in initializers):
+    return None,None
+  return initializers[p.input[0]],i
+def describe(name):
+  p = producers.get(name)
+  t,idx = trace(name)
+  return dict(name=name,dtype=dtype_name(types.get(name)),shape=shapes.get(name),
+              producer='initializer' if name in initializers else (p[1].op_type if p else 'graph_input_or_unknown'),
+              source_initializer=t.name if t is not None else None,
+              source_dtype=dtype_name(t.data_type) if t is not None else None,
+              source_shape=list(t.dims) if t is not None else None,producer_index=idx)
 for index,n in enumerate(graph.node):
-  if n.domain not in ('','ai.onnx') or n.op_type not in ('Conv','Gemm') or n.overload: continue
-  if len(n.input) not in (2,3) or len(n.output) != 1: continue
-  if not n.input[0] or n.input[0] in initializers or n.input[0] not in shapes or n.output[0] not in shapes: continue
-  constants = [initializers.get(x) for x in n.input[1:] if x]
-  if len(constants) != len(n.input)-1 or any(t is None for t in constants): continue
-  if any(t.data_type != onnx.TensorProto.FLOAT or uses_external_data(t) or t.external_data for t in constants): continue
-  a, y, w = shapes[n.input[0]], shapes[n.output[0]], tuple(constants[0].dims)
-  if max(math.prod(a),math.prod(y)) > limits['elements']: continue
-  if sum(math.prod(t.dims) for t in constants) > limits['weights']: continue
-  if n.op_type == 'Conv':
-    if len(a)!=4 or len(y)!=4 or len(w)!=4: continue
-    macs = math.prod(y)*math.prod(w[1:])
-  else:
-    if len(a)!=2 or len(y)!=2 or len(w)!=2: continue
-    trans_a = next((int(attr.i) for attr in n.attribute if attr.name=='transA'),0)
-    macs = math.prod(y)*a[0 if trans_a else 1]
-  if 0 < macs <= limits['macs']:
-    candidates.append((macs,index,a,y,constants))
+  if n.op_type not in ('Conv','Gemm','MatMul'): continue
+  row = dict(index=index,op=n.op_type,inputs=[describe(x) for x in n.input if x],
+             outputs=[describe(x) for x in n.output if x])
+  reasons = []
+  if n.domain not in ('','ai.onnx') or n.overload: reasons.append('nonstandard_domain_or_overload')
+  names = list(n.input)
+  if len(names)==3 and not names[-1] and n.op_type in ('Conv','Gemm'): names.pop()
+  if len(names) not in ((2,) if n.op_type=='MatMul' else (2,3)) or len(n.output)!=1 or not all(names):
+    reasons.append('input_output_arity')
+  if reasons:
+    row['reasons']=reasons; rows.append(row); continue
+  a, y, w = shapes.get(names[0]),shapes.get(n.output[0]),shapes.get(names[1])
+  dtype = types.get(names[0])
+  if names[0] in initializers: reasons.append('activation_is_initializer')
+  if not a or not y or not w: reasons.append('unknown_static_shape')
+  if dtype not in allowed or any(types.get(x)!=dtype for x in (*names,n.output[0])):
+    reasons.append('unsupported_or_mixed_activation_dtype')
+  traced = [trace(x) for x in names[1:]]
+  constants = [t for t,_ in traced]
+  producer_indices = sorted({i for _,i in traced if i is not None})
+  if any(t is None for t in constants):
+    reasons.append('weight_not_direct_or_single_cast_transpose')
+  elif any(t.data_type not in allowed or uses_external_data(t) or t.external_data for t in constants):
+    reasons.append('unsupported_or_external_weight')
+  elif sum(math.prod(t.dims) for t in constants)>limits['weights']:
+    reasons.append('weight_elements_limit')
+  macs = None
+  if a and y and w:
+    if max(math.prod(a),math.prod(y))>limits['elements']: reasons.append('activation_elements_limit')
+    if n.op_type=='Conv':
+      if len(a)!=4 or len(y)!=4 or len(w)!=4: reasons.append('unsupported_conv_rank')
+      else: macs = math.prod(y)*math.prod(w[1:])
+    elif n.op_type=='Gemm':
+      if len(a)!=2 or len(y)!=2 or len(w)!=2: reasons.append('unsupported_gemm_rank')
+      else:
+        trans_a = next((int(attr.i) for attr in n.attribute if attr.name=='transA'),0)
+        macs = math.prod(y)*a[0 if trans_a else 1]
+    else:
+      if not 2<=len(a)<=4 or len(w)!=2 or len(y)!=len(a): reasons.append('unsupported_matmul_rank')
+      else: macs = math.prod(y)*a[-1]
+    if macs is not None and not 0<macs<=limits['macs']: reasons.append('macs_limit')
+  row.update(reasons=reasons,estimated_macs=macs)
+  rows.append(row)
+  if not reasons and macs is not None:
+    candidates.append((macs,index,a,y,constants,producer_indices,dtype))
+diagnostics = dict(node_count=len(graph.node),initializer_count=len(graph.initializer),
+                   operator_counts=dict(Counter(n.op_type for n in graph.node)),
+                   initializer_dtypes=dict(Counter(dtype_name(t.data_type) for t in graph.initializer)),
+                   activation_dtypes=dict(Counter(dtype_name(t) for t in types.values())),
+                   candidate_count=len(rows),eligible_candidates=len(candidates),
+                   rejection_counts=dict(Counter(reason for row in rows for reason in row['reasons'])),
+                   candidates=rows)
+with (stage/'candidate-diagnostics.json').open('x') as f:
+  json.dump(diagnostics,f,separators=(',',':'))
 if not candidates:
-  raise ValueError('No bounded FP32 Conv/Gemm with static activation and initializer weights')
-macs,index,a,y,constants = min(candidates,key=lambda v:(v[0],v[1]))
+  raise ValueError('No bounded supported Conv/Gemm/MatMul candidate; inspect candidate diagnostics')
+macs,index,a,y,constants,producer_indices,dtype = min(candidates,key=lambda v:(v[0],v[1]))
 node = graph.node[index]
-# Copy the exact selected node and original initializer protos. No conversion,
-# weight replacement, guessed shape, training graph or other model nodes.
-sub = helper.make_model(helper.make_graph([node],'offline_single_node',
-  [helper.make_tensor_value_info(node.input[0],onnx.TensorProto.FLOAT,a)],
-  [helper.make_tensor_value_info(node.output[0],onnx.TensorProto.FLOAT,y)],
+# Keep exact weight initializer bytes and original producer nodes. No
+# guessed shapes, reduced dimensions, weight conversion or replacement.
+constants = list({t.name:t for t in constants}.values())
+nodes = [graph.node[i] for i in producer_indices]+[node]
+sub = helper.make_model(helper.make_graph(nodes,'offline_single_node',
+  [helper.make_tensor_value_info(node.input[0],dtype,a)],
+  [helper.make_tensor_value_info(node.output[0],dtype,y)],
   initializer=constants),opset_imports=list(model.opset_import),ir_version=model.ir_version)
 onnx.checker.check_model(sub,full_check=True)
 serialized = sub.SerializeToString()
 if len(serialized)>limits['model_bytes']: raise ValueError('Partial model exceeds byte limit')
-x = (((np.arange(math.prod(a),dtype=np.int32)*7)%31-15)/32).astype(np.float32).reshape(a)
+np_dtype = np.float32 if dtype==onnx.TensorProto.FLOAT else np.float16
+x = (((np.arange(math.prod(a),dtype=np.int32)*7)%31-15)/32).astype(np_dtype).reshape(a)
 start = time.perf_counter()
 values = ReferenceEvaluator(sub).run([node.output[0]],{node.input[0]:x})
 elapsed = (time.perf_counter()-start)*1000
 out = values[0]
-if out.dtype!=np.float32 or out.shape!=y or not np.isfinite(out).all():
+if out.dtype!=np_dtype or out.shape!=y or not np.isfinite(out).all():
   raise ValueError('CPU reference output shape/dtype/finite check failed')
 if not np.any(out): raise ValueError('Degenerate all-zero CPU reference')
 files = {'partial.onnx':serialized,'input.f32':x.astype('<f4',copy=False).tobytes(),
@@ -115,7 +185,8 @@ print(json.dumps(dict(operation=node.op_type,node_index=index,node_name=node.nam
   input_name=node.input[0],output_name=node.output[0],input_shape=a,output_shape=y,
   weight_shapes=[list(t.dims) for t in constants],weight_names=[t.name for t in constants],
   weight_proto_sha256=[hashlib.sha256(t.SerializeToString()).hexdigest() for t in constants],
-  estimated_macs=macs,eligible_candidates=len(candidates),dtype='FLOAT',
+  estimated_macs=macs,eligible_candidates=len(candidates),dtype=dtype_name(dtype),
+  weight_producer_indices=producer_indices,
   cpu_reference_ms=elapsed,reference_nonzero=int(np.count_nonzero(out)),
   onnx_version=onnx.__version__,files={n:dict(nbytes=len(d),sha256=hashlib.sha256(d).hexdigest()) for n,d in files.items()})))
 """
@@ -153,6 +224,7 @@ if len(inputs)!=math.prod(meta['input_shape']) or len(expected)!=math.prod(meta[
 if not all(math.isfinite(v) for v in expected+inputs):
   raise ValueError('Nonfinite fixture')
 warmups,samples,atol,rtol = int(sys.argv[2]),int(sys.argv[3]),float(sys.argv[4]),float(sys.argv[5])
+dtype = {'FLOAT':dtypes.float32,'FLOAT16':dtypes.float16}[meta['dtype']]
 print('phase=load_partial_model',file=sys.stderr,flush=True)
 start = time.perf_counter()
 runner = OnnxRunner(stage/'partial.onnx').to('CUDA')
@@ -164,12 +236,12 @@ times, outside, max_abs, max_ratio = [],0,0.,0.
 for i in range(warmups+samples):
   print('phase=partial_sample_'+str(i),file=sys.stderr,flush=True)
   start = time.perf_counter()
-  x = Tensor(inputs,device='CUDA',dtype=dtypes.float32).reshape(tuple(meta['input_shape']))
+  x = Tensor(inputs,device='CUDA',dtype=dtype).reshape(tuple(meta['input_shape']))
   outputs = runner({meta['input_name']:x})
   z = outputs[meta['output_name']].realize()
-  if z.device!='CUDA' or z.dtype!=dtypes.float32 or tuple(z.shape)!=tuple(meta['output_shape']):
+  if z.device!='CUDA' or z.dtype!=dtype or tuple(z.shape)!=tuple(meta['output_shape']):
     raise ValueError('Unexpected GPU result contract')
-  actual = z.reshape(-1).data().tolist()
+  actual = z.cast(dtypes.float32).reshape(-1).data().tolist()
   gpu.synchronize()
   elapsed = (time.perf_counter()-start)*1000
   if len(actual)!=len(expected): raise ValueError('GPU result length mismatch')
@@ -190,7 +262,7 @@ print(json.dumps(dict(device='CUDA',host_renderer=host,gpu_renderer=renderer,gpu
 
 
 def valid_reference(meta):
-  if not isinstance(meta, dict) or meta.get('operation') not in ('Conv','Gemm') or meta.get('dtype') != 'FLOAT':
+  if not isinstance(meta, dict) or meta.get('operation') not in ('Conv','Gemm','MatMul') or meta.get('dtype') not in ('FLOAT','FLOAT16'):
     return False
   if type(meta.get('node_index')) is not int or not 0 <= meta['node_index'] < 440:
     return False
@@ -222,7 +294,9 @@ def valid_gpu(meta, value):
     return False
   expected = dict(device='CUDA',host_renderer='ClangRenderer',gpu_renderer='CUDARenderer',gpu_arch='sm_87',
                   partial_sha256=meta['files']['partial.onnx']['sha256'],elements=math.prod(meta['output_shape']),
-                  warmups=WARMUPS,samples=SAMPLES,atol=ATOL,rtol=RTOL)
+                  warmups=WARMUPS,samples=SAMPLES,
+                  atol=FP16_ATOL if meta['dtype']=='FLOAT16' else ATOL,
+                  rtol=FP16_RTOL if meta['dtype']=='FLOAT16' else RTOL)
   if any(value.get(k)!=v for k,v in expected.items()):
     return False
   outside = value.get('outside_tolerance')
@@ -240,8 +314,28 @@ def run_trial(target, stage, python, source, check, result):
   from openpilot.tools.jetson.comma_tinygrad_smoke import run_child, extract_source, compiler_inventory, stderr_tail
   limits = dict(elements=MAX_ELEMENTS,weights=MAX_WEIGHT_ELEMENTS,macs=MAX_MACS,model_bytes=MAX_MODEL_BYTES)
   report = stage/'partial-reference.json'
-  run_child([sys.executable,'-I','-B','-c',CPU_WORKER,str(target),str(stage),str(COMMA_BYTES),COMMA_SHA,
-             json.dumps(limits)],report,stage,check,max_bytes=16384)
+  try:
+    run_child([sys.executable,'-I','-B','-c',CPU_WORKER,str(target),str(stage),str(COMMA_BYTES),COMMA_SHA,
+               json.dumps(limits)],report,stage,check,max_bytes=16384)
+  finally:
+    diagnostics = stage/'candidate-diagnostics.json'
+    if diagnostics.is_file() and not diagnostics.is_symlink() and 0<diagnostics.stat().st_size<=DIAGNOSTIC_LIMIT:
+      try:
+        inventory = json.loads(diagnostics.read_text())
+        if isinstance(inventory,dict) and inventory.get('node_count')==440:
+          # Compact per-node evidence stays in the receipt. Avoid excessive
+          # terminal output by retaining only the first rejection examples.
+          rows = inventory.pop('candidates',[])
+          inventory['rejection_examples'] = [r for r in rows if r.get('reasons')][:12]
+          inventory['node_decisions'] = [dict(index=r['index'],op=r['op'],reasons=r['reasons'],
+                                             estimated_macs=r.get('estimated_macs'),
+                                             input_types=[i['dtype'] for i in r['inputs']],
+                                             input_shapes=[i['shape'] for i in r['inputs']],
+                                             weight_sources=[i['producer'] for i in r['inputs'][1:]])
+                                         for r in rows]
+          result['candidate_diagnostics'] = inventory
+      except (ValueError,KeyError,TypeError):
+        result['candidate_diagnostics_error'] = 'Invalid candidate inventory'
   meta = json.loads(report.read_text())
   if not valid_reference(meta):
     raise ValueError('Incomplete CPU reference evidence')
@@ -256,7 +350,8 @@ def run_trial(target, stage, python, source, check, result):
   clang = compiler_inventory()['compiler_executables'].get('clang')
   if not clang: raise ValueError('Reviewed local Clang executable required')
   gpu_report = stage/'partial-gpu.json'
-  run_child([str(python),'-I','-B','-S','-c',GPU_WORKER,str(stage),str(WARMUPS),str(SAMPLES),str(ATOL),str(RTOL)],
+  atol,rtol = (FP16_ATOL,FP16_RTOL) if meta['dtype']=='FLOAT16' else (ATOL,RTOL)
+  run_child([str(python),'-I','-B','-S','-c',GPU_WORKER,str(stage),str(WARMUPS),str(SAMPLES),str(atol),str(rtol)],
             gpu_report,stage,check,max_bytes=16384,profile='host-clang',clang=clang)
   result['worker_stderr_tail'] = stderr_tail(stage/'partial-gpu.json.stderr')
   value = json.loads(gpu_report.read_text())
