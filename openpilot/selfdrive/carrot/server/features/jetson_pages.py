@@ -1010,6 +1010,15 @@ $('offroadSystem').onclick=async()=>{
             +' · 제외 '+JSON.stringify(row.diagnostics.rejection_counts||{}));
         }
       }
+      const precision=research.comma_onnx_precision_record;
+      if(precision){
+        lines.push('8노드 정밀도 원인 진단(합성 입력) · '+precision.state
+          +' · 진단 완료 '+yes(precision.diagnostic_complete)+' · 원본 불일치 재현 '+yes(precision.original_mismatch_reproduced)
+          +' · 운영 모델 수정 없음'+(precision.error?' · '+precision.error:''));
+        for(const [name,row] of Object.entries(precision.cases||{}))
+          lines.push('  '+name+' · 오차 초과 '+row.outside_tolerance+'/'+row.elements
+            +' · 최대 절대오차 '+row.max_abs_error+' · 허용오차 대비 '+row.max_tolerance_ratio);
+      }
       const comparison=research.light2_memory_comparison;
       for(const [profile,row] of Object.entries(comparison?.records||{})){
         lines.push('Light speed 2 '+profile+' · '+row.state+' · 빌더 RSS 최대 '+mib(row.peak_builder_rss_bytes)
