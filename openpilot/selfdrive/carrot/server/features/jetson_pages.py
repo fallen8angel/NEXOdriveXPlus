@@ -932,6 +932,15 @@ $('offroadSystem').onclick=async()=>{
       lines.push('콤마 공식 경량 모델 · '+research.candidate.nbytes+' B · 계약 검증 전',
         'Tinygrad CUDA · '+(tg?'설치 버전 '+tg.version+' / CUDA 소스 '+yes(tg.cuda_source_present):'조회 Python에서 패키지 미확인')+' · GPU 실행 미검증',
         '시스템 메모리 · 가용 '+mib(mem.MemAvailable_bytes)+' / 공유 '+mib(mem.Shmem_bytes)+' / CMA '+mib(mem.CmaFree_bytes));
+      const lab=research.tinygrad_lab;
+      if(lab){
+        const interpreters=(lab.interpreter_candidates||[]).filter(p=>p.present).map(p=>p.path);
+        lines.push('Tinygrad 연구 환경 · Python '+lab.required_python+' 필요 · '+(interpreters.length?interpreters.join(', '):'후보 인터프리터 없음'),
+          '고정 소스 체크아웃 '+yes(lab.local_source_checkout_present));
+      }
+      const smoke=research.tinygrad_smoke_record;
+      if(smoke)lines.push('Tinygrad 합성 산술 시험(저장 기록) · '+smoke.state+' · CUDA 산술 '+yes(smoke.cuda_arithmetic_verified)
+        +' · 평균 '+(smoke.arithmetic?.mean_ms??'미측정')+'ms · 전체 AI 모델 미검증'+(smoke.error?' · '+smoke.error:''));
       const comparison=research.light2_memory_comparison;
       for(const [profile,row] of Object.entries(comparison?.records||{})){
         lines.push('Light speed 2 '+profile+' · '+row.state+' · 빌더 RSS 최대 '+mib(row.peak_builder_rss_bytes)
