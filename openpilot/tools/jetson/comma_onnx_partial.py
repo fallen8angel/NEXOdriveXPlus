@@ -463,10 +463,15 @@ def run_suite(target, stage, python, source, check, result):
   for case in SUITE_CASES:
     check()
     minimum = meminfo_bytes().get('MemAvailable_bytes',0)
+    guard_error = None
     def case_check():
-      nonlocal minimum
-      minimum = min(minimum,meminfo_bytes().get('MemAvailable_bytes',0))
-      check()
+      nonlocal minimum, guard_error
+      try:
+        minimum = min(minimum,meminfo_bytes().get('MemAvailable_bytes',0))
+        check()
+      except Exception as error:
+        guard_error = error
+        raise
     row = dict(state='failed',cpu_reference_verified=False,partial_gpu_executed=False,partial_node_parity_verified=False)
     result['cases'][case] = row
     try:
@@ -479,7 +484,9 @@ def run_suite(target, stage, python, source, check, result):
     finally:
       row['minimum_available_bytes'] = minimum
       row['after_cleanup_available_bytes'] = meminfo_bytes().get('MemAvailable_bytes',0)
-    # A resource/safety guard trip must abort the suite, not continue.
+    # Latch even a transient guard failure, regardless of cleanup recovery.
+    if guard_error is not None:
+      raise guard_error
     check()
   passed = sum(case_passed(case,result['cases'].get(case)) for case in SUITE_CASES)
   result.update(state='partial_suite_passed' if passed==len(SUITE_CASES) else 'partial_suite_incomplete',
