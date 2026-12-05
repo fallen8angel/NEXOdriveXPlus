@@ -335,6 +335,23 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
     research['tinygrad_neural_record']['neural_ops_verified'] = (
       neural.get('state') == 'synthetic_neural_ops_passed' and valid
       and all(row['outside_tolerance'] == 0 for row in evidence['cases']))
+  from openpilot.tools.jetson.comma_onnx_audit import RECEIPT as ONNX_RECEIPT
+  from openpilot.tools.jetson.comma_research_audit import COMMA_SHA, COMMA_COMMIT, COMMA_BYTES
+  onnx_path = root / 'cache' / ONNX_RECEIPT
+  audit = record(onnx_path, 524288) if not onnx_path.is_symlink() and onnx_path.is_file() else {}
+  if (audit.get('scope') == 'pinned_onnx_structure_registry_only' and audit.get('sha256') == COMMA_SHA
+      and audit.get('source_commit') == COMMA_COMMIT and audit.get('nbytes') == COMMA_BYTES
+      and audit.get('pinned_tinygrad_commit') == TINYGRAD_COMMIT
+      and all(audit.get(k) is False for k in ('production_activation_allowed', 'vehicle_control_enabled',
+              'production_engine_published', 'gpu_inference_verified', 'gpu_parity_verified',
+              'whole_model_verified', 'backend_compatibility_verified'))):
+    contract = audit.get('contract')
+    contract = contract if isinstance(contract, dict) else {}
+    research['comma_onnx_audit_record'] = {k: audit.get(k) for k in (
+      'state', 'model_identity_verified', 'onnx_contract_verified', 'registry_checked',
+      'registered_operator_kinds', 'operator_kinds', 'all_operators_registered', 'error')}
+    research['comma_onnx_audit_record'].update(
+      node_count=contract.get('node_count'), inputs=contract.get('inputs'), outputs=contract.get('outputs'))
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,
