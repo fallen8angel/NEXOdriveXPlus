@@ -126,3 +126,36 @@ After successful provisioning, use the separately documented synthetic
 CUDA smoke command. Neither command selects a model, publishes a production
 engine, changes vehicle controls, or installs a service. The full Comma
 model ONNX comparison remains a separate later research task.
+
+
+## Host compiler compatibility investigation
+
+The first real synthetic trial on the Orin Nano reached an exception in
+compiler_llvm.py, with ample RAM and no failed services. The earlier
+400-character error summary did not retain the actual LLVM error. This
+does not establish the root cause or prove CUDA execution.
+
+The reviewed upstream Tinygrad revision selects CPU:TCC if libtcc is
+available, otherwise CPU:LLVM, for its host-side HCQ runtime. The new
+inventory lists candidate local LLVM, TCC, CUDA and compiler paths without
+loading them. The explicit smoke probe records phase markers, renderer
+identities, mapped libraries, the final exception line and a bounded
+6 KiB stderr tail. It keeps the same RAM, disk, lock, deadline, SSH and
+Display Only guards.
+
+First repeat the normal guarded smoke test to obtain complete diagnostics.
+Then, only on the disconnected bench, independently try the alternative:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_tinygrad_smoke --run --host-clang --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+The alternative explicitly sets HCQ_RUNTIME_DEV=CPU:CLANG and
+DEV=CUDA;CPU:CLANG in the isolated child only, with a discovered local
+Clang executable. CUDA remains mandatory for all tested tensors; the
+actual host renderer must be ClangRenderer. Missing Clang blocks the
+alternative without installing packages. It is not a CPU inference fallback,
+a modification of upstream Tinygrad, or evidence that the LLVM issue is fixed.
+The default and Clang receipts are separate. No automatic retry follows
+a failed or interrupted guard. The 7000 diagnostic shows summary records;
+the full bounded worker stderr is available in the terminal/receipt.
+Whole-model verification and any compiler provisioning remain gated on
+the actual bench evidence.
