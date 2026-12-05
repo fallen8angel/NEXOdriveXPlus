@@ -942,9 +942,15 @@ $('offroadSystem').onclick=async()=>{
       if(provision)lines.push('Tinygrad 독립 연구 환경 준비(저장 기록) · '+provision.state
         +' · Python '+provision.python_version+' '+yes(provision.python_ready)
         +' · 고정 소스 '+yes(provision.source_ready)+(provision.error?' · '+provision.error:''));
-      const smoke=research.tinygrad_smoke_record;
-      if(smoke)lines.push('Tinygrad 합성 산술 시험(저장 기록) · '+smoke.state+' · CUDA 산술 '+yes(smoke.cuda_arithmetic_verified)
-        +' · 평균 '+(smoke.arithmetic?.mean_ms??'미측정')+'ms · 전체 AI 모델 미검증'+(smoke.error?' · '+smoke.error:''));
+      const compilers=lab?.compiler_inventory;
+      if(compilers){
+        const tools=Object.entries(compilers.compiler_executables||{}).filter(([name,path])=>path).map(([name])=>name);
+        lines.push('Tinygrad 컴파일러 후보 · '+(tools.join(', ')||'없음')+' · 호환성 미확정');
+      }
+      for(const [profile,smoke] of [['기본',research.tinygrad_smoke_record],['Clang 호스트',research.tinygrad_clang_record]]){
+        if(smoke)lines.push('Tinygrad '+profile+' 합성 산술(저장 기록) · '+smoke.state+' · CUDA 산술 '+yes(smoke.cuda_arithmetic_verified)
+          +' · 평균 '+(smoke.arithmetic?.mean_ms??'미측정')+'ms · 전체 AI 모델 미검증'+(smoke.error?' · '+smoke.error:''));
+      }
       const comparison=research.light2_memory_comparison;
       for(const [profile,row] of Object.entries(comparison?.records||{})){
         lines.push('Light speed 2 '+profile+' · '+row.state+' · 빌더 RSS 최대 '+mib(row.peak_builder_rss_bytes)
