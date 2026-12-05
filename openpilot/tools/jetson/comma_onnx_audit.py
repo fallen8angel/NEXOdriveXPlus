@@ -287,8 +287,8 @@ def validate_registry(contract, rows):
   return [r for r in rows if not r['registered']]
 
 
-def audit(root, guard, *, partial=False, suite=False, regions=False):
-  from openpilot.tools.jetson import comma_onnx_partial
+def audit(root, guard, *, partial=False, suite=False, regions=False, precision=False):
+  from openpilot.tools.jetson import comma_onnx_partial, comma_onnx_precision
   from openpilot.tools.jetson.carrot_external_stage import protected_data
   if guard() is not True:
     raise RuntimeError('Verified Offroad and external AI OFF required')
@@ -312,7 +312,9 @@ def audit(root, guard, *, partial=False, suite=False, regions=False):
                 model_identity_verified=False, onnx_contract_verified=False, registry_checked=False,
                 backend_compatibility_verified=False, whole_model_verified=False, **safety())
 
-  if regions:
+  if precision:
+    result.update(scope=comma_onnx_precision.SCOPE,diagnostic_complete=False,exact_region_reproduced=False)
+  elif regions:
     result.update(scope=comma_onnx_partial.REGION_SCOPE,region_parity_verified=False)
   elif suite:
     result.update(scope='pinned_onnx_bounded_suite_synthetic_only',suite_parity_verified=False)
@@ -343,11 +345,11 @@ def audit(root, guard, *, partial=False, suite=False, regions=False):
       check()
       if not neural_ready(read_report(cache / CLANG_RECEIPT), read_report(cache / NEURAL_RECEIPT)):
         raise RuntimeError('Successful local Clang and neural operation receipts required')
-      if (partial or suite or regions) and not comma_onnx_partial.audit_ready(read_report(cache / RECEIPT)):
+      if (partial or suite or regions or precision) and not comma_onnx_partial.audit_ready(read_report(cache / RECEIPT)):
         raise RuntimeError('Successful pinned 440-node, 26-operator structural audit required')
-      if (suite or regions) and not comma_onnx_partial.single_ready(read_report(cache / comma_onnx_partial.RECEIPT, limit=524288)):
+      if (suite or regions or precision) and not comma_onnx_partial.single_ready(read_report(cache / comma_onnx_partial.RECEIPT, limit=524288)):
         raise RuntimeError('Successful actual single-node CPU/CUDA receipt required')
-      if regions and not comma_onnx_partial.suite_ready(read_report(cache / comma_onnx_partial.SUITE_RECEIPT, limit=524288)):
+      if (regions or precision) and not comma_onnx_partial.suite_ready(read_report(cache / comma_onnx_partial.SUITE_RECEIPT, limit=524288)):
         raise RuntimeError('Successful seven-case actual model parity receipt required')
       source = lab / 'tinygrad-source'
       python = lab / 'python/bin/python3.11'
@@ -356,7 +358,12 @@ def audit(root, guard, *, partial=False, suite=False, regions=False):
       target = lab / (COMMA_SHA+'.onnx')
       with tempfile.TemporaryDirectory(prefix='onnx-audit-',dir=lab) as temp:
         stage = Path(temp)
-        if regions:
+        if precision:
+          hash_file(target, check)
+          result['model_identity_verified'] = True
+          previous = read_report(cache / comma_onnx_partial.REGION_RECEIPT, limit=524288)
+          comma_onnx_precision.run(target,stage,python,source,check,result,previous)
+        elif regions:
           hash_file(target, check)
           result['model_identity_verified'] = True
           comma_onnx_partial.run_regions(target,stage,python,source,check,result)
@@ -377,7 +384,7 @@ def audit(root, guard, *, partial=False, suite=False, regions=False):
           check()
           downloaded.chmod(0o400)
           os.link(downloaded, target)  # no overwrite, same protected filesystem
-        if not (partial or suite or regions):
+        if not (partial or suite or regions or precision):
           result['model_identity_verified'] = True
           report = stage / 'contract.json'
           run_child([sys.executable, '-I', '-B', '-c', INSPECT, str(target), str(COMMA_BYTES), COMMA_SHA],
@@ -410,7 +417,7 @@ def audit(root, guard, *, partial=False, suite=False, regions=False):
       if hasattr(error,'stderr_tail'): result['worker_stderr_tail'] = error.stderr_tail
     result['minimum_available_bytes'] = minimum
     result['after_cleanup_available_bytes'] = meminfo_bytes().get('MemAvailable_bytes')
-    receipt = (comma_onnx_partial.REGION_RECEIPT if regions else comma_onnx_partial.SUITE_RECEIPT if suite
+    receipt = (comma_onnx_precision.RECEIPT if precision else comma_onnx_partial.REGION_RECEIPT if regions else comma_onnx_partial.SUITE_RECEIPT if suite
                else comma_onnx_partial.RECEIPT if partial else RECEIPT)
     save_json(cache / receipt,result)
   return result
@@ -423,16 +430,17 @@ def main():
   mode.add_argument('--partial', action='store_true', help='Explicit single-node synthetic CPU/CUDA parity trial after structural audit')
   mode.add_argument('--suite', action='store_true', help='Explicit bounded synthetic operation and connected-region parity suite')
   mode.add_argument('--regions', action='store_true', help='Explicit bounded 4/8/16-node and attention synthetic parity after suite')
+  mode.add_argument('--precision', action='store_true', help='Diagnose exact failed region8 using isolated synthetic FP32 comparisons')
   parser.add_argument('--comma-ssh', required=True)
   parser.add_argument('--identity-file')
   args = parser.parse_args()
   from openpilot.tools.jetson.ssh_preflight import CommaGuard
   try:
-    result = audit(ROOT,CommaGuard(args.comma_ssh,args.identity_file,ROOT),partial=args.partial,suite=args.suite,regions=args.regions)
+    result = audit(ROOT,CommaGuard(args.comma_ssh,args.identity_file,ROOT),partial=args.partial,suite=args.suite,regions=args.regions,precision=args.precision)
   except Exception as error:
     result = dict(state='blocked',error=str(error)[:800],**safety())
   print(json.dumps(result,indent=2,ensure_ascii=False))
-  return 0 if result['state'] in ('onnx_registry_audited','partial_node_parity_passed','partial_suite_passed','region_suite_passed') else 1
+  return 0 if result['state'] in ('onnx_registry_audited','partial_node_parity_passed','partial_suite_passed','region_suite_passed','precision_diagnosed') else 1
 
 
 if __name__ == '__main__':
