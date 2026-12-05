@@ -229,3 +229,29 @@ Both successful local synthetic receipts are required. The private cache
 holds the verified ONNX and the separate nexo-comma-onnx-audit.json receipt;
 the 7000 page only reads its summary. Full-model and partial execution
 remain subsequent research, subject to the actual audit results.
+
+
+## Local ONNX function inventory and in-memory expansion
+
+The user-reported bench audit on ea45a935 verified the exact 69,699,272-byte
+official ONNX SHA256 after reboot restored 6.8 GiB available RAM. The
+original structural worker intentionally stopped on local functions or
+training information, before registry selection. The actual type and count
+of those definitions have not yet been observed.
+
+Re-run the same explicit comma_onnx_audit command after both devices are
+updated. The pinned cache is rehashed and reused without downloading again
+when valid. The worker now inventories function identities, overloads,
+per-function imports and primitive operators, graph call counts, and any
+training graphs. External tensor checks extend into function bodies,
+attribute defaults and training graphs. Training information is reported
+but still blocks inference-graph expansion. Local-function dependencies
+are checked for cycles and bounded expansion before invoking the official
+ONNX inliner in memory with automatic opset conversion disabled. The
+original and expanded checker must pass, the interface must be unchanged,
+and no residual local functions/calls may remain before the expanded
+primitive operator registry is audited. The expanded graph is never
+published or executed; numerical equivalence and GPU compatibility remain
+unverified. Expansion/checker failure retains the structural inventory and
+reports an explicit review-required state. Existing guards and production
+settings are unchanged. Real-model expansion is not yet bench-tested.
