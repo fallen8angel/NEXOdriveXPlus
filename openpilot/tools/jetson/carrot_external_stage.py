@@ -8,8 +8,8 @@ import tempfile
 import time
 import urllib.request
 
-from openpilot.tools.jetson.carrot_external_trial import MODEL_ID, source_path, trial_spec
-from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
+from openpilot.tools.jetson.carrot_external_trial import MODEL_ID, file_identity, source_path, trial_spec
+from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
 from openpilot.tools.jetson.nexo_n16_trt_trial import DISK_MIN
 
 
@@ -21,6 +21,14 @@ def protected_data(root):
       or runtime.is_symlink() or not runtime.samefile(root) or
       read_report(root / 'protected-runtime.json') != {'format': 1}):
     raise ValueError('Protected DATA runtime bind and read-only system required')
+
+
+def record_verified_file(cache, path, spec, state, identity):
+  if identity != file_identity(path.stat()):
+    raise ValueError("Verified model changed before receipt")
+  save_json(cache / 'nexo-carrot-light-speed-2-model.json', {
+    'sha256': spec['sha256'], 'file_identity': identity})
+  return {'state': state, 'path': str(path), 'sha256': spec['sha256']}
 
 
 def stage_model(root, guard):
@@ -48,10 +56,11 @@ def stage_model(root, guard):
   fd = os.open(cache / 'nexo-engine-preparation.lock', os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
   with os.fdopen(fd, 'r+b') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    existing = source_path(root, spec, allow_missing=True)
+    identity = []
+    existing = source_path(root, spec, allow_missing=True, verified_identity=identity)
     check()
     if existing is not None:
-      return {'state': 'already_verified', 'path': str(existing), 'sha256': spec['sha256']}
+      return record_verified_file(cache, existing, spec, 'already_verified', identity)
     directory = cache / 'nexo-carrot-research'
     directory.mkdir(mode=0o700, exist_ok=True)
     if directory.is_symlink() or directory.stat().st_dev != root.stat().st_dev:
@@ -87,10 +96,14 @@ def stage_model(root, guard):
       check()
       if shutil.disk_usage(directory).free < DISK_MIN:
         raise RuntimeError('DATA reserve crossed before staging')
+      downloaded = file_identity(os.fstat(tmp.fileno()))
       os.link(tmp.name, target, follow_symlinks=False)
       dfd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
       try:
         os.fsync(dfd)
       finally:
         os.close(dfd)
-    return {'state': 'verified_research_file', 'path': str(target), 'sha256': spec['sha256']}
+    identity = file_identity(target.stat())
+    if downloaded[:4] != identity[:4]:
+      raise ValueError('Downloaded inode changed during publication')
+    return record_verified_file(cache, target, spec, 'verified_research_file', identity)

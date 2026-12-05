@@ -719,7 +719,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           whole_carrot_probe: bool = False, parser_memory_probe: bool = False,
           no_compilation_cache: bool = False, memory_wait_s: int = 0,
           prepatch_only: bool = False, retain_checked_prepatch: bool = False,
-          reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, external_frames=None):
+          reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, external_frames=None, external_tactic128=False):
+  if type(external_tactic128) is not bool or (external_tactic128 and external_frames != 3):
+    raise ValueError("External tactic128 requires the isolated replay of three frames")
   external = external_frames is not None
   if external:
     from openpilot.tools.jetson.carrot_external_trial import MODEL_ID, trial_spec, worker as external_worker
@@ -958,10 +960,12 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                     production_activation_allowed=False, cpu_entry_reserve_bytes=MEMORY_MIN,
                     runtime_floor_bytes=MEMORY_FLOOR)
     if external:
-      stem = f'nexo-carrot-{MODEL_ID}-{external_frames}'
+      external_tactic = 128 if external_tactic128 else 256
+      stem = f'nexo-carrot-{MODEL_ID}-{external_frames}' + ('-tactic128' if external_tactic128 else '')
+      report['boot_id'] = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
       target, timeline_target = cache / (stem + '-result.json'), cache / (stem + '-memory.json')
       report.update(candidate=MODEL_ID, upstream_commit=catalog['commit'], model_sha256=external_spec['sha256'],
-                    requested_frames=external_frames, partition_cut=None, workspace_mib=256, tactic_dram_mib=256,
+                    requested_frames=external_frames, partition_cut=None, workspace_mib=256, tactic_dram_mib=external_tactic,
                     optimization_level=0, split_builder=True, gpu_inference_verified=False, gpu_parity_verified=False,
                     production_activation_allowed=False)
     # Preflight inventories existing credentials. Periodic and final GPU checks
@@ -999,7 +1003,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         save_json(target, {**report, 'state': 'failed', 'error': str(error)})
         raise
     if external:
-      child = multiprocessing.get_context('spawn').Process(target=external_worker, args=(ROOT, release, stage, external_frames))
+      child = multiprocessing.get_context('spawn').Process(target=external_worker, args=(ROOT, release, stage, external_frames, external_tactic))
     else:
       child = multiprocessing.get_context('spawn').Process(
         target=_prepatch_only_worker, args=(release, stage)) if prepatch_only else multiprocessing.get_context('spawn').Process(
@@ -1087,6 +1091,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           on_progress(f"{MODEL_ID if external else 'N16'} {report['elapsed_s']:.1f}s {phase}{frame}{available}")
         # Stop on a sampled low-water mark before a potentially blocking SSH check.
         if guarded_whole and available_now is not None and available_now < MEMORY_FLOOR:
+          if external:
+            report['stop_reason'] = 'host_memory_guard'
           raise RuntimeError('N16 trial memory reserve below 2 GiB; stopping')
         if (time.monotonic() - last_guard >= 3.0):
           if (checked_state() is not True or (ROOT / 'current').resolve() != release
@@ -1100,6 +1106,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if available_now is not None and available_now < MEMORY_FLOOR:
           raise RuntimeError('N16 trial memory reserve below 2 GiB; stopping')
         if refresh_progress:
+          if external:
+            report['observed_monotonic'] = time.monotonic()
           if sequence_trial or guarded_whole:
             if precision_pair or precision_off:
               report.update(precision_receipts(stage))
@@ -1119,8 +1127,11 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       if external:
         if time.monotonic() > until:
           raise TrialTimeLimit('External candidate trial time limit reached')
-        if mem_available() < MEMORY_FLOOR or shutil.disk_usage(cache).free < DISK_FLOOR:
-          raise RuntimeError('External candidate completion reserve lost')
+        if mem_available() < MEMORY_FLOOR:
+          report['stop_reason'] = 'host_memory_guard'
+          raise RuntimeError('External candidate completion memory reserve lost')
+        if shutil.disk_usage(cache).free < DISK_FLOOR:
+          raise RuntimeError('External candidate completion disk reserve lost')
       report.update(json.loads((stage / 'result.json').read_text()))
       if retain_checked_prepatch:
         if report.get('state') != 'cpu_prepatch_complete':
@@ -1259,6 +1270,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           report['gpu_inference_verified'] = False
         report.update(gpu_parity_verified=False, production_activation_allowed=False)
       if external:
+        report['phase_handoffs'] = read_report(stage / 'phase-handoffs.json')
+        report['builder_profile'] = read_report(stage / 'builder-profile.json')
+        report['builder_checkpoints'] = read_report(stage / 'builder-checkpoints.json').get('events', [])
         report['phase_memory'] = dict(timeline.phase_memory)
         for completed in ('cpu_reference', 'onnx_prepatch', 'trt_build'):
           proof = read_report(stage / (completed + '.json'))
@@ -1272,6 +1286,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report['scratch_artifacts_deleted'] = True
       if external:
         report['ssh_guard'] = guard_evidence()
+        report['after_cleanup_available_bytes'] = mem_available()
         # A final guard failure must never inherit a child-only success receipt.
         if report['state'] in ('failed', 'timed_out'):
           report.update(gpu_inference_verified=False, gpu_parity_verified=False)

@@ -2,6 +2,7 @@
 
 # Standing AI direction: reviewed upstream external AI on 2019 Hyundai NEXO
 
+- Highest AI priority: reproduce upstream Jetson GPU inference and verify numerical parity in isolated Offroad trials.
 - The external model catalog in ajouatom/openpilot carrot-wip is the development reference.
   Preserve the original N16 cut-360, CPU/GPU parity, prepatch and bounded-memory trials.
   Review changes to the upstream selector, contracts, signed Jetson release and backend before

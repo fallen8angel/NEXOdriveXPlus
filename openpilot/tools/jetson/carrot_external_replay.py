@@ -23,7 +23,7 @@ def replay(session, spec, frames, observe=None):
   evidence = {p.name: hashlib.sha256() for p in inputs if p.name not in states}
   if set(output_types) != {'outputs'} | {'next_' + k for k in states}:
     raise ValueError('Incomplete recurrent output mapping')
-  elapsed, pipeline = [], []
+  elapsed, pipeline, with_observer = [], [], []
   output_digest = hashlib.sha256()
   for frame in range(frames):
     started = time.perf_counter()
@@ -58,11 +58,13 @@ def replay(session, spec, frames, observe=None):
     pipeline.append(1000 * (time.perf_counter() - started))
     if observe is not None:
       observe(frame, values)
+    with_observer.append(1000 * (time.perf_counter() - started))
 
   def timing(samples):
     return {'mean': float(np.mean(samples)), 'p95': float(np.percentile(samples, 95)), 'max': max(samples)}
 
   return {'frames': frames, 'session_run_ms': timing(elapsed),
+          'offline_frame_with_observer_ms': timing(with_observer),
           'synthetic_loop_ms': timing(pipeline), 'synthetic_frames_over_50ms': sum(v > 50 for v in pipeline),
           'input_sequence_sha256': {k: v.hexdigest() for k, v in evidence.items()},
           'packed_output_sequence_sha256': output_digest.hexdigest(), 'numerical_parity_verified': False}

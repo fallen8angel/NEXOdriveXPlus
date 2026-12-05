@@ -205,6 +205,8 @@ def test_gpu_replay_checks_all_frames_and_outputs(tmp_path, monkeypatch, frames,
   assert receipt['outside_tolerance'] == (frames if offset else 0)
   assert receipt['numerical_parity_verified'] is accepted
   assert receipt['input_sequence_sha256'] == cpu['input_sequence_sha256']
+  for statistic in ('mean', 'p95', 'max'):
+    assert receipt['offline_frame_with_observer_ms'][statistic] >= receipt['synthetic_loop_ms'][statistic] >= receipt['session_run_ms'][statistic]
 
 
 def test_candidate_rechecks_offroad_before_worker(tmp_path, monkeypatch):
@@ -231,3 +233,119 @@ def test_capture_requires_exact_matched_anchor(captured, perturb, expected):
   else:
     with pytest.raises(ValueError, match='differs'):
       external.check_cuda_graph(engine)
+
+
+@pytest.mark.parametrize(('state', 'fields', 'frames', 'expected'), [
+  ('running', {'boot_id': 'boot', 'observed_monotonic': 89}, 3, 'offline_running'),
+  ('running', {'boot_id': 'previous', 'observed_monotonic': 89}, 3, 'progress_unconfirmed'),
+  ('running', {'boot_id': 'boot', 'observed_monotonic': 40}, 3, 'progress_unconfirmed'),
+  ('failed', {'phase': 'trt_build', 'stop_reason': 'host_memory_guard'}, 3, 'memory_guard'),
+  ('failed', {'phase': 'trt_build', 'error': 'N16 trial memory reserve below 2 GiB; stopping'}, 3, 'memory_guard'),
+  ('failed', {'phase': 'trt_build', 'stop_reason': 'builder_worker_failed'}, 3, 'engine_build_failed'),
+  ('failed', {'phase': 'trt_build', 'error': 'SSH_TIMEOUT'}, 3, 'trial_stopped'),
+  ('candidate_short_match', {}, 3, 'gpu_executed'),
+  ('candidate_parity_passed', {}, 3, 'gpu_executed'),
+  ('candidate_parity_passed', {}, 140, 'offline_parity_verified'),
+  ('candidate_accuracy_failed', {'gpu_replay': {'frames': 140, 'outside_tolerance': 2368}}, 140, 'parity_failed'),
+])
+def test_offline_evidence(state, fields, frames, expected):
+  row = {'state': state, 'gpu_inference_verified': True, 'gpu_parity_verified': True,
+         'gpu_replay': {'frames': frames, 'outside_tolerance': 0, 'numerical_parity_verified': True}, **fields}
+  built = state.startswith('candidate')
+  assert manage.offline_stage(row, frames, built, 'boot', 95) == expected
+
+
+def test_tactic128_preserves_old_receipts_even_on_abort(tmp_path, monkeypatch):
+  cache, release = tmp_path / 'cache', tmp_path / 'current'
+  cache.mkdir()
+  release.mkdir()
+  (tmp_path / 'updates').mkdir()
+  (tmp_path / 'updates/nexo-ncm.json').write_bytes(b'original')
+  baseline = cache / 'nexo-carrot-light-speed-2-3-result.json'
+  baseline.write_bytes(b'original evidence')
+  monkeypatch.setattr(trial, 'ROOT', tmp_path)
+  monkeypatch.setattr(trial, 'readiness', lambda *a, **kw: (release, b'original', 8 << 30, 7 << 30))
+  result = trial.trial(lambda: False, external_frames=3, external_tactic128=True)
+  assert result['state'] == 'failed' and not result['gpu_inference_verified']
+  assert result['tactic_dram_mib'] == 128 and result['after_cleanup_available_bytes'] > 0
+  assert (cache / 'nexo-carrot-light-speed-2-3-tactic128-result.json').is_file()
+  assert baseline.read_bytes() == b'original evidence'
+  for frames in (None, 140):
+    with pytest.raises(ValueError, match='isolated replay'):
+      trial.trial(lambda: pytest.fail('must refuse before launch'), external_frames=frames, external_tactic128=True)
+
+
+def test_hash_verified_metadata_not_reused_for_replaced_model(tmp_path, monkeypatch):
+  spec = {'sha256': hashlib.sha256(b'model').hexdigest(), 'nbytes': 5}
+  cache = tmp_path / 'cache'
+  model = cache / 'models' / (spec['sha256'][:16] + '.onnx')
+  model.parent.mkdir(parents=True)
+  model.write_bytes(b'model')
+  identity = []
+  external.source_path(tmp_path, spec, verified_identity=identity)
+  model.write_bytes(b'wrong')
+  with pytest.raises(ValueError, match='changed'):
+    staging.record_verified_file(cache, model, spec, 'already_verified', identity)
+
+
+@pytest.mark.parametrize('build_reserve', [2 << 30, (2 << 30) - 1])
+def test_worker_reaps_cpu_and_prepatch_before_build_and_checks_reserve(tmp_path, monkeypatch, build_reserve):
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
+  for action in ('setsid', 'nice'):
+    monkeypatch.setattr(external.os, action, lambda *args: None)
+  monkeypatch.setattr(external, 'source_path', lambda *args: tmp_path / 'model')
+  monkeypatch.setattr(trial, 'verify_whole_vendor', lambda *_: 'pinned')
+  readings = iter([5 << 30, 6 << 30, 5 << 30, 6 << 30, build_reserve, 5 << 30, 5 << 30, 5 << 30])
+  monkeypatch.setattr(trial, 'mem_available', lambda: next(readings))
+  events = []
+  class Job:
+    def __init__(self, target, args):
+      self.role = args[0]
+      assert args[-1] == 128
+    def start(self):
+      events.append(('start', self.role))
+    def join(self):
+      events.append(('exit', self.role))
+      self.exitcode = 0
+      save_json(tmp_path / (self.role + '.json'), {'outside_tolerance': 0, 'numerical_parity_verified': False})
+  monkeypatch.setattr(external.multiprocessing, 'get_context', lambda _: SimpleNamespace(Process=Job))
+  external.worker(tmp_path, tmp_path, tmp_path, 3, 128)
+  result = read_report(tmp_path / 'result.json')
+  roles = external.PHASES if build_reserve == 2 << 30 else external.PHASES[:2]
+  assert events == [(event, role) for role in roles for event in ('start', 'exit')]
+  handoffs = read_report(tmp_path / 'phase-handoffs.json')
+  assert handoffs['cpu_reference']['exit_code'] == 0 and handoffs['trt_build']['before_spawn_available_bytes'] == build_reserve
+  if build_reserve < 2 << 30:
+    assert result['stop_reason'] == 'host_memory_guard' and not result['gpu_inference_verified']
+    assert 'after_exit_available_bytes' not in handoffs['trt_build']
+
+
+def test_tighter_builder_reports_effective_entry_and_keeps_parser_evidence(tmp_path, monkeypatch):
+  from contextlib import contextmanager
+  from openpilot.tools.jetson import nexo_n16_trt_memory as memory
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
+  patched = tmp_path / 'patched.onnx'
+  patched.write_bytes(b'synthetic')
+  save_json(tmp_path / 'onnx_prepatch.json', {'sha256': trial.digest(patched)})
+  @contextmanager
+  def bounded(vendor, limit, **kwargs):
+    assert limit == 128 and kwargs['allow_tighter_tactic'] and kwargs['no_compilation_cache']
+    vendor.verified = kwargs['on_verified']
+    yield
+  def build(source, plan, report, **opts):
+    assert opts == {'fp16': True, 'optimization_level': 0, 'workspace': 256 << 20}
+    for pct in (0, 0, 0.5, 1):
+      report('parse', pct, '')
+    vendor.verified()
+    raise RuntimeError('simulated build failure')
+  vendor = SimpleNamespace(build_engine=build)
+  monkeypatch.setattr(memory, 'bounded_vendor_builder', bounded)
+  monkeypatch.setattr(trial, '_vendor', lambda *args, **kwargs: vendor)
+  monkeypatch.setattr(external.sys, 'path', external.sys.path.copy())
+  with pytest.raises(RuntimeError, match='simulated'):
+    external._phase('trt_build', tmp_path, patched, {}, tmp_path, 3, 128)
+  assert read_report(tmp_path / 'builder-profile.json')['tactic_dram_mib'] == 128
+  marks = read_report(tmp_path / 'builder-checkpoints.json')['events']
+  assert [m['point'] for m in marks] == ['start', 'progress_100pct']
+  assert all(m['process_peak_rss_bytes'] > 0 for m in marks)
+  assert not (tmp_path / 'trt_build.json').exists()
