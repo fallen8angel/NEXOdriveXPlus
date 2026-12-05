@@ -299,7 +299,15 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                 'after_cleanup_available_bytes': receipt.get('after_cleanup_available_bytes')}
     light[n]['offline_stage'] = offline_stage(receipt, frames, light[n]['engine_build_recorded'] or verified_copy, boot_id, now)
   from openpilot.tools.jetson.comma_research_audit import platform_inventory, compare_saved_light2
+  from openpilot.tools.jetson.comma_tinygrad_smoke import inventory, RECEIPT, TINYGRAD_COMMIT
   research = platform_inventory()
+  research['tinygrad_lab'] = inventory(root)
+  smoke_path = root / 'cache' / RECEIPT
+  smoke = record(smoke_path, 16384) if not smoke_path.is_symlink() and smoke_path.is_file() else {}
+  if (smoke.get('pinned_tinygrad_commit') == TINYGRAD_COMMIT and smoke.get('scope') == 'synthetic_arithmetic_only'
+      and all(smoke.get(k) is False for k in ('production_activation_allowed', 'vehicle_control_enabled',
+                                             'production_engine_published', 'whole_model_verified'))):
+    research['tinygrad_smoke_record'] = smoke
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,
