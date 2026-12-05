@@ -442,6 +442,24 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                              and regions.get('model_identity_verified') is True
                              and regions.get('region_parity_verified') is True
                              and passed==len(comma_onnx_partial.REGION_CASES)))
+  from openpilot.tools.jetson import comma_onnx_precision
+  precision_path = root / 'cache' / comma_onnx_precision.RECEIPT
+  precision = record(precision_path, 524288) if not precision_path.is_symlink() and precision_path.is_file() else {}
+  if (precision.get('scope')==comma_onnx_precision.SCOPE and precision.get('source_commit')==COMMA_COMMIT
+      and precision.get('sha256')==COMMA_SHA and precision.get('nbytes')==COMMA_BYTES
+      and precision.get('pinned_tinygrad_commit')==TINYGRAD_COMMIT
+      and all(precision.get(k) is False for k in ('production_activation_allowed','vehicle_control_enabled',
+              'production_engine_published','gpu_inference_verified','gpu_parity_verified',
+              'whole_model_verified','backend_compatibility_verified'))):
+    complete = (precision.get('state')=='precision_diagnosed'
+                and precision.get('exact_region_reproduced') is True
+                and precision.get('diagnostic_complete') is True
+                and precision.get('model_identity_verified') is True
+                and comma_onnx_precision.valid_report(precision.get('precision')))
+    research['comma_onnx_precision_record'] = dict(state=precision.get('state'),error=precision.get('error'),
+      diagnostic_complete=complete,original_mismatch_reproduced=precision.get('original_mismatch_reproduced') if complete else None,
+      cases=precision['precision']['cases'] if complete else {},
+      minimum_available_bytes=precision.get('minimum_available_bytes'))
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,
