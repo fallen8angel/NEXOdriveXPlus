@@ -7,7 +7,6 @@ import hashlib
 import json
 import math
 import sys
-from pathlib import Path
 
 from openpilot.tools.jetson import comma_onnx_partial as p
 
@@ -16,7 +15,6 @@ SCOPE = 'pinned_onnx_region8_precision_synthetic_only'
 INDICES = list(range(211,219))
 OPS = ['Split','Squeeze','Squeeze','Squeeze','LayerNormalization','LayerNormalization','Transpose','MatMul']
 EXPECTED_REGION_SHA = 'e5aa0119dcc03c6a7a2de7ba538bfc8c32db22bb781e82e05536d9940942b046'
-NAMES = ('layer_norm_6','layer_norm_7','transpose_2','matmul')
 CASES = ('original_graph','native_cpu_inputs','fp32_cpu_inputs','native_gpu_inputs',
          'fp32_gpu_inputs','native_gpu_same_input','fp32_gpu_same_input',
          'fp32_norm_q','fp32_norm_k','fp32_norm_native_matmul','fp32_norm_fp32_matmul',
@@ -46,8 +44,8 @@ def mismatch_ready(receipt):
 # Build the same exact fixture and separately export only the two original
 # LayerNormalization scale/bias tensors for a controlled FP32 comparison.
 CPU_WORKER = p.REGION_CPU_WORKER.replace('print(json.dumps(dict(case=selector,',r"""
-if indices!=list(range(211,219)) or [graph.node[i].op_type for i in indices]!=
-  ['Split','Squeeze','Squeeze','Squeeze','LayerNormalization','LayerNormalization','Transpose','MatMul']:
+if (indices!=list(range(211,219)) or [graph.node[i].op_type for i in indices]!=
+    ['Split','Squeeze','Squeeze','Squeeze','LayerNormalization','LayerNormalization','Transpose','MatMul']):
   raise ValueError('Expected exact region8 node sequence')
 extra = {}
 for label,i,name in [('q',215,'layer_norm_6'),('k',216,'layer_norm_7')]:
@@ -75,7 +73,7 @@ if list(graph.node[217].input)!=['layer_norm_7'] or list(graph.node[218].input)!
 if list(graph.node[218].output)!=['matmul']:
   raise ValueError('Unexpected MatMul output')
 (stage/'precision-extra.json').write_text(json.dumps(extra))
-print(json.dumps(dict(case=selector,""").replace("if indices!=list(range(211,219)) or [graph.node[i].op_type for i in indices]!=\n  [","if indices!=list(range(211,219)) or [graph.node[i].op_type for i in indices]!=[")
+print(json.dumps(dict(case=selector,""")
 
 # Exact original GPU graph first; isolate the same operation using CPU and GPU
 # boundary tensors. FP32 variants are temporary diagnostic tensors only.
@@ -83,7 +81,6 @@ GPU_WORKER = p.REGION_GPU_WORKER.split('metrics={',1)[0] + r"""
 import struct
 extra=json.loads((stage/'precision-extra.json').read_text())
 reference={s['name']:v for s,v in outputs}
-specs={s['name']:s for s,_ in outputs}
 if set(extra)!= {'q','k'}: raise ValueError('Missing normalization fixtures')
 def tensor(values,shape,dtype=dtypes.float16):
   return Tensor(values,device='CUDA',dtype=dtype).reshape(tuple(shape))
