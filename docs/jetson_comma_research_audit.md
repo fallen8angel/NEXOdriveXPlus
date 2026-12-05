@@ -159,3 +159,39 @@ a failed or interrupted guard. The 7000 diagnostic shows summary records;
 the full bounded worker stderr is available in the terminal/receipt.
 Whole-model verification and any compiler provisioning remain gated on
 the actual bench evidence.
+
+
+## Synthetic neural operations after successful Clang arithmetic
+
+The disconnected Orin Nano bench passed the Clang CUDA arithmetic smoke
+test on 2026-12-05: Python 3.11.18, Clang 14.0.0, CUDA/NVRTC 12.6.68,
+SM87, 4096 FP32 values, 3 warmups, 10 measured runs, exact CPU reference,
+mean 21.094 ms including setup and readback. This is a user-reported
+physical-device receipt, not model inference or an official performance
+benchmark. The default LLVM profile failed IR parsing on a pointer type
+mismatch. The Clang result is kept locally; the new test requires that
+valid receipt rather than hardcoding a successful hardware claim.
+
+Run explicitly on the disconnected bench after updating both devices:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_tinygrad_smoke --run --host-clang --neural-ops --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+Four fixed cases: 64x96 by 96x64 matrix multiplication and a 1x4x16x16
+input with 8x4x3x3 convolution weights followed by ReLU, each FP32 and
+FP16. Two warmups and five measured samples per case; all outputs checked
+against an independent Python CPU reference, with FP16 readback converted
+to FP32 because Python 3.11 memoryview lacks half-format support.
+FP32 atol/rtol 1e-5, FP16 0.004/0.004; these are synthetic test tolerances,
+not driving-model acceptance criteria. Times include graph setup,
+input transfer, dispatch, output conversion/readback and synchronization,
+not kernel-only throughput. No TensorRT comparison is implied.
+
+The existing strict remote guard, Display Only configuration, exclusive
+engine lock, 6.5 GiB start reserve, 2 GiB floor and 4 GiB disk reserve
+remain in force; the neural test has a 300-second deadline. No model,
+vehicle inputs, controls, production configuration or services are changed.
+Results are stored separately in nexo-comma-tinygrad-neural.json and shown
+in the 7000 read-only diagnosis. A passed report requires all four cases
+with zero out-of-tolerance values. The official ONNX candidate remains
+unexecuted; whole-model parity, throughput and controlled TensorRT
+comparison are later tasks, not established by these tests.
