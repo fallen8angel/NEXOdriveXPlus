@@ -996,6 +996,20 @@ $('offroadSystem').onclick=async()=>{
             +(row.error?' · '+row.error:''));
         }
       }
+      const regions=research.comma_onnx_region_record;
+      if(regions){
+        lines.push('콤마 공식 모델 연결 구간(합성 입력) · '+regions.state
+          +' · 통과 '+regions.cases_passed+'/'+regions.cases_planned+' · 전체 모델 미검증'+(regions.error?' · '+regions.error:''));
+        for(const [name,row] of Object.entries(regions.cases||{})){
+          lines.push('  '+name+' · 노드 '+(row.indices||[]).join(',')
+            +' · 입력 '+(row.inputs??'미확인')+' · 중간 출력 '+(row.intermediates??'미확인')
+            +' · 일치 '+yes(row.verified)+' · 평균 '+(row.mean_ms??'미측정')+'ms'
+            +' · 오차 초과 '+(row.outside_tolerance??'미측정')+' · RAM 최저 '+mib(row.minimum_available_bytes)
+            +(row.error?' · '+row.error:''));
+          if(row.diagnostics)lines.push('    후보 '+row.diagnostics.candidate_count
+            +' · 제외 '+JSON.stringify(row.diagnostics.rejection_counts||{}));
+        }
+      }
       const comparison=research.light2_memory_comparison;
       for(const [profile,row] of Object.entries(comparison?.records||{})){
         lines.push('Light speed 2 '+profile+' · '+row.state+' · 빌더 RSS 최대 '+mib(row.peak_builder_rss_bytes)
