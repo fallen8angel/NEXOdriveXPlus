@@ -930,9 +930,9 @@ $('offroadSystem').onclick=async()=>{
         +' · 실행 '+yes(r.gpu_inference_verified)+' · '+(r.frames_completed??'미확인')+'/140 · 정확도 '
         +(r.state==='gpu_parity_failed'?'불합격':r.state==='gpu_parity_passed'&&r.gpu_parity_verified===true?'통과':'미검증'));
     }
-    for(const f of [3,'3-tactic128',140,'parser-memory','3-seeded','3-cache-pair']){
+    for(const f of [3,'3-tactic128',140,'parser-memory','3-seeded','3-cache-pair','reviewed-140','workspace-140']){
       const r=d.light_speed_2.offline_records[String(f)];
-      lines.push('Light speed 2 '+(f==='parser-memory'?'파서 메모리 단독 시험':f==='3-seeded'?'기존 타이밍 캐시 · 3프레임':f==='3-cache-pair'?'빈 캐시·재사용 캐시 비교':f+'프레임')+' · '+(r?({parser_measured:'파서 측정 완료 · 엔진 빌드 및 추론 미실행',offline_running:'오프라인 시험 중',progress_unconfirmed:'최근 진행 미확인',
+      lines.push('Light speed 2 '+(f==='parser-memory'?'파서 메모리 단독 시험':f==='3-seeded'?'기존 타이밍 캐시 · 3프레임':f==='3-cache-pair'?'빈 캐시·재사용 캐시 비교':f==='reviewed-140'?'기존 엔진 독립 검증':f==='workspace-140'?'당근 workspace 독립 빌드':f+'프레임')+' · '+(r?({parser_measured:'파서 측정 완료 · 엔진 빌드 및 추론 미실행',offline_running:'오프라인 시험 중',progress_unconfirmed:'최근 진행 미확인',
         engine_build_failed:'엔진 생성 실패',memory_guard:'메모리 보호 중단',gpu_executed:'GPU 추론 시험 성공',
         parity_failed:'정밀도 검증 실패',offline_parity_verified:'오프라인 정밀도 검증 완료',trial_stopped:'시험 중단'}[r.offline_stage]||r.state):'시험 기록 없음'));
       if(r&&r.state!=='receipt_identity_unverified')lines.push('엔진 생성 기록 '+yes(r.engine_build_recorded)+' · GPU 실행 '+yes(r.gpu_inference_verified)
@@ -940,6 +940,9 @@ $('offroadSystem').onclick=async()=>{
       if(r?.offline_frame_with_observer_ms)lines.push('합성 전체 프레임 (정밀도 비교 포함, ms) '+JSON.stringify(r.offline_frame_with_observer_ms));
       if(r?.cache_builds?.trt_cold)lines.push('빈 캐시 빌드 '+JSON.stringify(r.cache_builds.trt_cold),
         '재사용 캐시 빌드 '+JSON.stringify(r.cache_builds.trt_build));
+      if(r?.verified_private_copy)lines.push('출처 검증된 기존 엔진 사본');
+      if(r?.short_gpu)lines.push('초기 GPU 시험 '+r.short_gpu.frames+'프레임 · 허용 오차 초과 '+r.short_gpu.outside_tolerance);
+      if(r?.maximum_sampled_temperature_c!=null)lines.push('최고 관측 온도 '+r.maximum_sampled_temperature_c+' °C');
       if(r?.parser_heap)lines.push('파싱 후 힙 반환 전후 RSS 감소 '+r.parser_heap.rss_reduction_bytes+' B · 가용 RAM 변화 '+r.parser_heap.memavailable_change_bytes+' B');
       if(r?.builder_rss_samples!=null)lines.push('빌더 프로세스 RSS 표본 '+r.builder_rss_samples+'개 · 관측 최대 '+(r.builder_peak_bytes??'미측정')+' B');
       if(r?.after_cleanup_available_bytes)lines.push('정리 후 가용 RAM '+r.after_cleanup_available_bytes+' B');
@@ -962,9 +965,9 @@ $('externalModels').onclick=async()=>{
         +' · 입력 '+row.inputs+' / 출력 '+row.outputs+' · '+({verified_file:'모델 준비 완료 (SHA 확인 기록 일치)',size_matches_unhashed:'파일 크기 일치 (해시 미검사)',
           size_mismatch:'파일 크기 불일치',not_observed:'지정 경로에 파일 없음',unavailable:'파일 조회 불가'}[row.file_status]||'미확인'));
     }
-    for(const frames of [3,'3-tactic128',140,'parser-memory','3-seeded','3-cache-pair']){
+    for(const frames of [3,'3-tactic128',140,'parser-memory','3-seeded','3-cache-pair','reviewed-140','workspace-140']){
       const r=data.recorded_trials[String(frames)];
-      lines.push('Light speed 2 '+(frames==='parser-memory'?'파서 메모리 단독 시험':frames==='3-seeded'?'기존 타이밍 캐시 · 3프레임':frames==='3-cache-pair'?'빈 캐시·재사용 캐시 비교':frames+'프레임')+' · '+(r?(r.state+' / '+r.phase):'시험 기록 없음'));
+      lines.push('Light speed 2 '+(frames==='parser-memory'?'파서 메모리 단독 시험':frames==='3-seeded'?'기존 타이밍 캐시 · 3프레임':frames==='3-cache-pair'?'빈 캐시·재사용 캐시 비교':frames==='reviewed-140'?'기존 엔진 독립 검증':frames==='workspace-140'?'당근 workspace 독립 빌드':frames+'프레임')+' · '+(r?(r.state+' / '+r.phase):'시험 기록 없음'));
       if(r){
         lines.push('시험 SHA '+r.model_sha256, '시험 기준 커밋 '+r.upstream_commit);
         if(r.candidate_progress)lines.push('완료 프레임 '+r.candidate_progress.frames_completed+' / '+r.candidate_progress.total);

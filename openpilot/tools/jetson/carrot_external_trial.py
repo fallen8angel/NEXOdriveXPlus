@@ -118,26 +118,51 @@ def parser_study(vendor, patched, stage):
                           measure=lambda: measure_heap_trim(snapshot=builder_memory_snapshot))
 
 
-def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mode=None):
+def enable_phase_observation(vendor, stage):
+  """Bound subphase observation in this one disposable builder, with no CUDA calls in TRT callbacks."""
+  import threading
+  lock = threading.Lock()
+  class Monitor(vendor._Monitor):
+    last = -float('inf')
+
+    def phase_start(self, phase_name, parent_phase, num_steps):
+      super().phase_start(phase_name, parent_phase, num_steps)
+      if lock.acquire(blocking=False):
+        try:
+          stamp = time.monotonic()
+          if stamp - self.last >= 1:
+            self.last = stamp
+            save_json(stage / 'trt-subphase.json', {'name': str(phase_name)[:160], 'parent': str(parent_phase)[:160],
+                                                     'observed_monotonic': stamp})
+        finally:
+          lock.release()
+  vendor._Monitor = Monitor
+
+
+def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mode=None, reviewed_plan=None):
   from openpilot.tools.jetson.nexo_n16_trt_trial import _vendor, prepare_onnx_separately, digest
   from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import save_arrays, load_arrays, compare_array, POLICY
   from openpilot.tools.jetson.carrot_external_replay import replay
   sys.path.insert(0, str(release / 'carrot-server/third_party/jetlink'))
   cold = role in ('trt_cold', 'replay_cold')
   plan = stage / ('cold.plan' if cold else 'research.plan')
+  ref_prefix = 'short-ref' if role in ('short_cpu', 'short_gpu') else 'ref'
   try:
     def progress(frame):
       if frame == 0 or (frame + 1) % 10 == 0 or frame + 1 == frames:
         save_json(stage / 'candidate-progress.json', {'stage': role, 'frames_completed': frame + 1, 'total': frames})
 
-    if role == 'cpu_reference':
+    if role == 'verify_plan':
+      from openpilot.tools.jetson.carrot_external_plan import import_reviewed
+      result = import_reviewed(stage.parent.parent, stage, source, spec, *reviewed_plan)
+    elif role in ('cpu_reference', 'short_cpu'):
       from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
       session = cpu_session(source)
       ports = {k: [{'name': p.name, 'type': p.type, 'shape': p.shape} for p in items]
                for k, items in (('inputs', session.get_inputs()), ('outputs', session.get_outputs()))}
       save_json(stage / 'ports.json', ports)
       def record(frame, values):
-        save_arrays(stage / f'ref-{frame}.npz', values)
+        save_arrays(stage / f'{ref_prefix}-{frame}.npz', values)
         progress(frame)
       result = replay(session, spec, frames, record)
     elif role == 'onnx_prepatch':
@@ -170,31 +195,42 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
             events[-1].update(builder_memory_snapshot())
           save_json(stage / ('cold-checkpoints.json' if cold else 'builder-checkpoints.json'), {'events': events})
       opt_level = 3 if cache_mode else 0
+      workspace = 256 << 20
+      if cache_mode == 'workspace':
+        from openpilot.tools.jetson.carrot_external_plan import PATCHED_SHA
+        if read_report(stage / 'onnx_prepatch.json')['sha256'] != PATCHED_SHA or vendor.available_bytes() <= 0:
+          raise ValueError('Reviewed prepatch and observed workspace headroom required')
+        workspace = vendor.workspace_bytes()
+        if not 256 << 20 <= workspace <= 4 << 30:
+          raise ValueError('Unexpected upstream workspace calculation')
+        enable_phase_observation(vendor, stage)
+
       def verified():
-        if cache_mode and read_report(stage / ('timing-cold.json' if cold else 'timing-seed.json')).get('accepted') is not True:
+        if cache_mode and read_report(stage / ('timing-cold.json' if cold or cache_mode == 'workspace' else 'timing-seed.json')).get('accepted') is not True:
           raise RuntimeError('No accepted timing seed before serialization')
         save_json(stage / ('cold-profile.json' if cold else 'builder-profile.json'),
-                  {'optimization_level': opt_level, 'tactic_dram_mib': tactic_mib, 'serialized_build_entered': True,
+                  {'optimization_level': opt_level, 'workspace_bytes': workspace, 'tactic_dram_mib': tactic_mib, 'serialized_build_entered': True,
                    'before_serialization': builder_memory_snapshot()})
       with bounded_vendor_builder(vendor, tactic_mib, allow_low_memory=True, no_compilation_cache=True,
                                   allow_tighter_tactic=tactic_mib == 128, on_verified=verified):
-        options = dict(report=mark, fp16=True, optimization_level=opt_level, workspace=256 << 20)
+        options = dict(report=mark, fp16=True, optimization_level=opt_level, workspace=workspace)
         if cache_mode:
           from openpilot.tools.jetson.carrot_external_timing import build_cached
-          seed = None if cold else read_report(stage / 'timing-seed.json')
-          build_cached(vendor, source, plan, seed, builder_memory_snapshot, **options)
+          seed = None if cold or cache_mode == 'workspace' else read_report(stage / 'timing-seed.json')
+          build_cached(vendor, source, plan, seed, builder_memory_snapshot, verify_workspace=cache_mode == 'workspace', **options)
         else:
           vendor.build_engine(source, plan, **options)
       result = {'sha256': digest(plan), 'bytes': plan.stat().st_size}
-    elif role in ('gpu_replay', 'replay_cold'):
+    elif role in ('gpu_replay', 'replay_cold', 'short_gpu'):
       from jetlink.server.backends.trt.engine import TrtEngine
-      build = read_report(stage / ('trt_cold.json' if cold else 'trt_build.json'))
+      proof_file = 'verify_plan.json' if reviewed_plan else 'trt_cold.json' if cold else 'trt_build.json'
+      build = read_report(stage / proof_file)
       if plan.stat().st_size != build['bytes'] or digest(plan) != build['sha256']:
         raise ValueError('Private plan changed before GPU execution')
       failed, maxima = 0, {}
       def compare(frame, values):
         nonlocal failed
-        expected = load_arrays(stage / f'ref-{frame}.npz')
+        expected = load_arrays(stage / f'{ref_prefix}-{frame}.npz')
         if expected.keys() != values.keys():
           raise ValueError('CPU and GPU output sets differ')
         for name, observed in values.items():
@@ -212,7 +248,7 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
         result.update(execution_mode=mode, before_replay_memory=before, after_replay_memory=memory_snapshot())
       finally:
         engine.close()
-      reference = read_report(stage / 'cpu_reference.json')
+      reference = read_report(stage / ('short_cpu.json' if role == 'short_gpu' else 'cpu_reference.json'))
       if result['input_sequence_sha256'] != reference['input_sequence_sha256']:
         raise ValueError('CPU and GPU external inputs differ')
       result.update(outside_tolerance=failed, maximum_error=maxima, policy=POLICY,
@@ -226,7 +262,7 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
     raise
 
 
-def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None):
+def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, reviewed_plan=None):
   os.setsid()
   os.nice(5)
   os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
@@ -247,6 +283,10 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None):
     roles = ('onnx_prepatch', 'parser_memory') if frames is None else PHASES
     if cache_mode == 'pair':
       roles = ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'gpu_replay')
+    staged_replay = reviewed_plan is not None or cache_mode == 'workspace'
+    if staged_replay:
+      preparation = ('verify_plan',) if reviewed_plan else ('onnx_prepatch', 'trt_build')
+      roles = preparation + ('short_cpu', 'short_gpu', 'cpu_reference', 'gpu_replay')
     for role in roles:
       status['phase'] = role
       save_json(stage / 'result.json', status)
@@ -256,8 +296,11 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None):
       if handoffs[role]['before_spawn_available_bytes'] < MEMORY_FLOOR:
         status['stop_reason'] = 'host_memory_guard'
         raise RuntimeError('Stage entry below the 2 GiB memory reserve')
-      phase_args = (role, release, source, spec, stage, frames, tactic_mib)
-      if cache_mode and role in ('trt_build', 'trt_cold'):
+      phase_frames = 3 if role in ('short_cpu', 'short_gpu') else frames
+      phase_args = (role, release, source, spec, stage, phase_frames, tactic_mib)
+      if reviewed_plan and role in ('verify_plan', 'short_gpu', 'gpu_replay'):
+        phase_args += (None, reviewed_plan)
+      elif cache_mode and role in ('trt_build', 'trt_cold'):
         phase_args += (cache_mode,)
       job = multiprocessing.get_context('spawn').Process(target=_phase, args=phase_args)
       job.start()
@@ -272,6 +315,16 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None):
       if job.exitcode != 0:
         raise RuntimeError(read_report(stage / 'phase-error.json').get('error') or f'{role} exited {job.exitcode}')
       status[role] = read_report(stage / (role + '.json'))
+      if role == 'short_gpu':
+        short = status[role]
+        if short.get('frames') != 3 or type(short.get('outside_tolerance')) is not int:
+          raise RuntimeError('Missing three-frame GPU evidence')
+        if short['outside_tolerance']:
+          if source_path(root, spec) != source:
+            raise ValueError('Source changed during short candidate trial')
+          status.update(state='candidate_accuracy_failed', gpu_inference_verified=True, phase='short_gpu')
+          save_json(stage / 'result.json', status)
+          return
       if role == 'replay_cold':
         (stage / 'cold.plan').unlink()  # Keep CPU reference and seed only for the matched warm run.
         if not read_report(stage / 'timing-seed.json').get('sha256'):
@@ -310,19 +363,39 @@ def main():
   mode.add_argument('--parser-memory-only', action='store_true', help='Measure the isolated parser without building an engine or replaying frames')
   mode.add_argument('--timing-cache-pair', action='store_true', help='Compare OPT3 cold and warm builds in separate scratch workers')
   mode.add_argument('--seeded-timing-cache', action='store_true', help='Three synthetic frames using a required, read-only local timing seed')
+  mode.add_argument('--inventory-plans', action='store_true', help='Read-only local DATA cache inventory; no TensorRT load')
+  mode.add_argument('--reviewed-plan', metavar='RELATIVE_PLAN', help='Isolated replay of an independently attested plan')
+  mode.add_argument('--upstream-workspace', action='store_true', help='OPT3 cold build with vendor adaptive workspace, then 3 and 140 frames')
+  parser.add_argument('--provenance-sha256', help='Independent SHA256 of the authenticated producer attestation')
   mode.add_argument('--stage-model', action='store_true', help='Fetch the signed-manifest ONNX to protected DATA only')
 
   parser.add_argument('--tactic128', action='store_true', help='Isolated 3-frame comparison with a 128 MiB tactic DRAM limit')
   args = parser.parse_args()
   if args.tactic128 and (args.stage_model or args.parser_memory_only or args.seeded_timing_cache or args.timing_cache_pair or args.frames != 3):
     parser.error('--tactic128 requires a three-frame offline trial')
+  if bool(args.reviewed_plan) != bool(args.provenance_sha256):
+    parser.error('--reviewed-plan requires --provenance-sha256')
+  if args.tactic128 and (args.inventory_plans or args.reviewed_plan or args.upstream_workspace):
+    parser.error('Conflict with --tactic128')
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
+  if args.inventory_plans:
+    from openpilot.tools.jetson.carrot_external_plan import inventory
+    from openpilot.tools.jetson.carrot_external_stage import protected_data
+    if guard() is not True:
+      raise RuntimeError('Verified Offroad and external AI OFF required')
+    protected_data(ROOT)
+    print(json.dumps(inventory(ROOT), ensure_ascii=False, indent=2))
+    return 0
   if args.stage_model:
     from openpilot.tools.jetson.carrot_external_stage import stage_model
     print(json.dumps(stage_model(ROOT, guard), indent=2))
     return 0
   cache_mode = 'existing' if args.seeded_timing_cache else 'pair' if args.timing_cache_pair else None
-  result = trial(guard, external_frames=None if args.parser_memory_only else args.frames,
+  if args.upstream_workspace:
+    cache_mode = 'workspace'
+  frames = 140 if args.upstream_workspace or args.reviewed_plan else args.frames
+  plan = (args.reviewed_plan, args.provenance_sha256) if args.reviewed_plan else None
+  result = trial(guard, external_frames=None if args.parser_memory_only else frames, external_plan=plan,
                  external_parser_only=args.parser_memory_only, external_tactic128=args.tactic128, external_cache_mode=cache_mode,
                  on_progress=lambda message: print(message, flush=True))
   print(json.dumps(result, ensure_ascii=False, indent=2))

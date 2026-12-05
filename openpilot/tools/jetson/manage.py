@@ -127,7 +127,7 @@ def carrot_catalog_status(root):
       except OSError:
         row['file_status'] = 'unavailable'
   rows = {}
-  for frames in ('3', '3-tactic128', '3-seeded', '3-cache-pair', '140', 'parser-memory'):
+  for frames in ('3', '3-tactic128', '3-seeded', '3-cache-pair', '140', 'parser-memory', 'reviewed-140', 'workspace-140'):
     path = cache / f'nexo-carrot-light-speed-2-{frames}-result.json'
     result = record(path) if not path.is_symlink() and path.is_file() else {}
     if result:
@@ -137,7 +137,7 @@ def carrot_catalog_status(root):
         'stop_reason', 'phase_handoffs', 'after_cleanup_available_bytes', 'builder_profile', 'builder_checkpoints', 'boot_id', 'observed_monotonic',
         'tactic_dram_mib', 'maximum_worker_rss_bytes_observed', 'builder_rss_samples', 'maximum_builder_rss_bytes_sampled',
         'cache_mode', 'trt_cold', 'replay_cold', 'cold_timing', 'cold_builder_checkpoints', 'cold_builder_profile',
-        'timing_seed', 'parser_only', 'parser_memory', 'engine_build_attempted', 'after_cleanup_memory') if k in result}
+        'timing_seed', 'verify_plan', 'existing_plan', 'short_gpu', 'maximum_sampled_temperature_c', 'parser_only', 'parser_memory', 'engine_build_attempted', 'after_cleanup_memory') if k in result}
   return {**status, 'ok': True, 'recorded_trials': rows, 'production_activation_allowed': False}
 
 
@@ -160,6 +160,12 @@ def offline_stage(receipt, frames, built, boot_id, now):
         and (receipt.get('parser_memory') or {}).get('state') == 'parser_memory_probe_complete'):
       return 'parser_measured'
     return 'unverified'
+  if receipt.get('existing_plan') or receipt.get('cache_mode') == 'workspace':
+    short = receipt.get('short_gpu') or {}
+    if not built or short.get('frames') != 3 or type(short.get('outside_tolerance')) is not int:
+      return 'unverified'
+    if short['outside_tolerance'] > 0 and receipt.get('gpu_inference_verified') is True:
+      return 'parity_failed'
   replay = receipt.get('gpu_replay') or {}
   if built and receipt.get('gpu_inference_verified') is True and replay.get('frames') == frames:
     failures = replay.get('outside_tolerance')
@@ -252,8 +258,10 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
   expected_sha = next((row['onnx_sha256'] for row in catalog.get('candidates', []) if row['id'] == 'light-speed-2'), None)
   boot_id = _safe_text(Path('/proc/sys/kernel/random/boot_id')).strip()
   for n, receipt in catalog.get('recorded_trials', {}).items():
-    frames = 0 if n == 'parser-memory' else 3 if n in ('3-tactic128', '3-seeded', '3-cache-pair') else int(n)
+    frames = 0 if n == 'parser-memory' else 140 if n in ('140', 'reviewed-140', 'workspace-140') else 3
     if (not expected_sha or receipt.get('model_sha256') != expected_sha or receipt.get('candidate') != 'light-speed-2'
+        or (n == 'reviewed-140' and receipt.get('existing_plan') is not True)
+        or (n == 'workspace-140' and receipt.get('cache_mode') != 'workspace')
         or (n == '3-seeded' and receipt.get('cache_mode') != 'existing')
         or (n == '3-cache-pair' and receipt.get('cache_mode') != 'pair')
         or (n == 'parser-memory' and receipt.get('parser_only') is not True)
@@ -270,9 +278,15 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                               'worker_elapsed_s': handoff.get('elapsed_s'), 'exit_code': handoff.get('exit_code')}
     replay = receipt.get('gpu_replay') or {}
     build = receipt.get('trt_build') or {}
+    imported = receipt.get('verify_plan') or {}
+    verified_copy = bool(n == 'reviewed-140' and imported.get('origin') == 'reviewed_existing_plan'
+                         and re.fullmatch('[a-f0-9]{64}', str(imported.get('sha256')))
+                         and re.fullmatch('[a-f0-9]{64}', str(imported.get('provenance_sha256'))))
     light[n] = {**{k: receipt.get(k) for k in ('state', 'phase', 'gpu_inference_verified', 'gpu_parity_verified',
                   'minimum_memory_available_bytes', 'maximum_device_gpu_load_pct_sampled', 'elapsed_s', 'error')},
                 'builder_rss_samples': receipt.get('builder_rss_samples'), 'builder_peak_bytes': receipt.get('maximum_builder_rss_bytes_sampled'),
+                'verified_private_copy': verified_copy, 'short_gpu': receipt.get('short_gpu'),
+                'maximum_sampled_temperature_c': receipt.get('maximum_sampled_temperature_c'),
                 'timing_seed': receipt.get('timing_seed'), 'cache_builds': cache_builds,
                 'parser_heap': (receipt.get('parser_memory') or {}).get('parser_memory_trim'),
                 'engine_build_recorded': bool(type(build.get('bytes')) is int and build['bytes'] > 0
@@ -281,7 +295,7 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                 'synthetic_loop_ms': replay.get('synthetic_loop_ms'), 'phase_handoffs': receipt.get('phase_handoffs'),
                 'builder_checkpoints': receipt.get('builder_checkpoints'), 'offline_frame_with_observer_ms': replay.get('offline_frame_with_observer_ms'),
                 'after_cleanup_available_bytes': receipt.get('after_cleanup_available_bytes')}
-    light[n]['offline_stage'] = offline_stage(receipt, frames, light[n]['engine_build_recorded'], boot_id, now)
+    light[n]['offline_stage'] = offline_stage(receipt, frames, light[n]['engine_build_recorded'] or verified_copy, boot_id, now)
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'automatic_update': automatic_update_state(service, timer, record(run_dir / 'nexo-automatic-deferred.json')),
           'clock': clock,
