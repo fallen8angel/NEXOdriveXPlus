@@ -385,3 +385,38 @@ The 600-second deadline applies to all four cases. Record case timing
 minimum available memory separately; no production changes. A larger
 region may have no eligible candidate under current bounds; physical
 tests and candidate eligibility remain unverified.
+
+
+## Exact region8 precision diagnosis
+
+Physical bench at 459dfc26: region4 passed (419–422, five outputs,
+36.818 ms mean). Region8 executed on CUDA (211–218, ten outputs,
+131.652 ms mean), but only its MatMul exceeded tolerance: 322
+element comparisons across seven iterations, max absolute error .25,
+max tolerance ratio 6.964. The two Q/K LayerNormalization outputs
+were within tolerance (max absolute errors .00390625 and .0078125).
+This does not establish whether the MatMul itself or upstream rounding
+is responsible. Region16 and attention were not attempted. RAM and
+service guards remained healthy.
+
+Retain all preceding receipts including the region mismatch. With
+the vehicle disconnected, Display Only and external AI OFF, run:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_onnx_audit --run --precision --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+The explicit precision mode requires the exact previous region8
+mismatch receipt and re-generates all fixture hashes. It isolates the
+original dynamic Q/K MatMul with CPU reference operands and with
+original GPU operands; compares FP16 and temporary FP32 arithmetic
+against the original ONNX reference and an independent fsum dot-product
+reference rounded once to FP16. Separately reconstructs both original
+LayerNormalization operations in FP32 using their pinned scale, bias,
+axis and epsilon, casts to FP16 and evaluates native and FP32 MatMul.
+One deterministic diagnostic sample, not a performance benchmark.
+A diagnosis is not a region pass; a candidate matching tolerance
+must be confirmed in separate repeated region tests before wider
+regions are resumed. No production changes, no tolerance relaxation,
+no inferred hardware capability, no overwrite of prior evidence.
+The same admission, live offroad, runtime memory and deadline gates apply.
+Exact fixture and original normalization attribute checks can block
+the experiment; physical execution remains unverified.
