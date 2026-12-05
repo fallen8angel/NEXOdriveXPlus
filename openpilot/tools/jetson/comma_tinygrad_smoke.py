@@ -105,7 +105,9 @@ def extract_source(archive, stage):
 
 
 def run_child(command, output, stage, check, *, max_bytes=ARCHIVE_LIMIT):
-  with output.open('xb') as stream, (stage / 'worker.stderr').open('ab') as errors:
+  check()
+  error_path = stage / (output.name + '.stderr')
+  with output.open('xb') as stream, error_path.open('xb') as errors:
     process = subprocess.Popen(command, cwd=stage, env=child_environment(stage),
                                stdout=stream, stderr=errors, start_new_session=True)
     try:
@@ -116,7 +118,10 @@ def run_child(command, output, stage, check, *, max_bytes=ARCHIVE_LIMIT):
         code = process.poll()
         if code is not None:
           if code:
-            raise RuntimeError(f'Child failed with exit {code}')
+            with error_path.open('rb') as details:
+              details.seek(max(0, errors.tell() - 600))
+              tail = details.read(600).decode('utf-8', errors='replace').strip()
+            raise RuntimeError(f'Child failed with exit {code}: {tail}')
           return
         time.sleep(.2)
     finally:
