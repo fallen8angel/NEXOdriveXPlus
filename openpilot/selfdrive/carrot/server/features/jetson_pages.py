@@ -964,6 +964,8 @@ $('offroadSystem').onclick=async()=>{
       if(onnx){
         lines.push('콤마 공식 ONNX (저장 기록) · '+onnx.state+' · 파일 무결성 '+yes(onnx.model_identity_verified)
           +' · 구조 검사 '+yes(onnx.onnx_contract_verified)+' · 노드 '+(onnx.node_count??'미확인')
+          +' · 자체 함수 '+(onnx.local_function_count??'미확인')+' · 함수 전개 '+yes(onnx.local_functions_inlined)
+          +' · 학습 그래프 '+(onnx.training_info_count??'미확인')
           +' · Tinygrad 등록 연산 '+(onnx.registered_operator_kinds??'미확인')+'/'+(onnx.operator_kinds??'미확인')
           +' · 실제 GPU 호환성 미검증'+(onnx.error?' · '+onnx.error:''));
       }
