@@ -349,3 +349,39 @@ deadline is shared across the entire suite. The existing single-node
 receipt and normal structural audit are not replaced. No production
 engine, camera feed, vehicle-control path or runtime selection change.
 Actual device suite not yet executed.
+
+
+## Connected-region follow-up after seven-case bench success
+
+Physical bench at aa9debc4 passed all seven cases, FP16 CUDA sm_87,
+zero outside tolerance. Average diagnostic milliseconds:
+Conv 16.8656, Gemm 10.4709, MatMul 18.7540, Gelu 13.6913,
+Softmax 15.2624, LayerNormalization 16.1526, connected 10.7255.
+The last case preserved actual Gemm 192 -> Sigmoid 193. Minimum
+available RAM 6792220672 bytes; after cleanup 7155093504 bytes,
+swap unused and no failed services. These are small synthetic fixtures
+including input construction/readback, not full-model latency.
+
+Next explicit disconnected-bench command:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_onnx_audit --run --regions --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+Require verified structural, Clang/neural, single-node and all seven
+suite receipts. Search actual consecutive graph windows of 4, 8, 16
+nodes and a five-node dynamic MatMul -> Softmax -> MatMul attention
+path. Require real connected tensor edges, bounded static shapes,
+original initializer bytes and original attributes. Multiple boundary
+inputs (at most eight) are synthetic, not camera, driving or recurrent
+state data. Shape/index operands must be original constants. Compare
+every selected intermediate and final output against independent
+ONNX CPU reference; preserve FP16/FP32 tolerances. Aggregate element,
+weight, MAC, serialized-model, memory, disk and deadline guards remain
+bounded. Select the lowest-work eligible compute-bearing window when
+available. Abort at the first missing candidate, parity mismatch or
+guard failure rather than silently expanding scope. Attention is a
+bounded subregion, not complete attention or whole-model verification.
+The 600-second deadline applies to all four cases. Record case timing
+(including intermediate readback), rejection reasons, output errors and
+minimum available memory separately; no production changes. A larger
+region may have no eligible candidate under current bounds; physical
+tests and candidate eligibility remain unverified.

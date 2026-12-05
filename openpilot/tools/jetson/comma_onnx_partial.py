@@ -491,3 +491,383 @@ def run_suite(target, stage, python, source, check, result):
   passed = sum(case_passed(case,result['cases'].get(case)) for case in SUITE_CASES)
   result.update(state='partial_suite_passed' if passed==len(SUITE_CASES) else 'partial_suite_incomplete',
                 cases_passed=passed,suite_parity_verified=passed==len(SUITE_CASES))
+
+
+# A separate receipt prevents wider experiments from overwriting proven suite
+# evidence. All limits below are shared with, not relaxed from, the single-node trial.
+REGION_RECEIPT = 'nexo-comma-onnx-regions.json'
+REGION_CASES = ('region4','region8','region16','attention')
+REGION_COUNTS = {'region4':4,'region8':8,'region16':16,'attention':5}
+REGION_SCOPE = 'pinned_onnx_connected_regions_synthetic_only'
+REGION_TYPES = ('FLOAT','FLOAT16','BOOL')
+REGION_OPS = ('Conv','Gemm','MatMul','Gelu','Relu','Sigmoid','Softmax','LayerNormalization',
+              'Add','Mul','Sub','Div','Where','Transpose','Reshape','Squeeze','Unsqueeze',
+              'ReduceMean','Concat','Cast','Split','Slice','Gather')
+
+# Reuse the pinned-model check and strict shape inference. No model download,
+# conversion, or guessed dimensions; boundary inputs are deterministic synthetic values.
+REGION_CPU_WORKER = CPU_WORKER.split('candidates, rows = [], []',1)[0] + r"""
+from collections import Counter
+selector = limits['case']
+counts = {'region4':4,'region8':8,'region16':16,'attention':5}
+count = counts[selector]
+float_types = (onnx.TensorProto.FLOAT,onnx.TensorProto.FLOAT16)
+boundary_types = (*float_types,onnx.TensorProto.BOOL)
+ops = ('Conv','Gemm','MatMul','Gelu','Relu','Sigmoid','Softmax','LayerNormalization',
+       'Add','Mul','Sub','Div','Where','Transpose','Reshape','Squeeze','Unsqueeze',
+       'ReduceMean','Concat','Cast','Split','Slice','Gather')
+def static(name):
+  shape = shapes.get(name)
+  return shape is not None and len(shape)<=5 and all(d>0 for d in shape)
+def dtype(name):
+  return onnx.TensorProto.DataType.Name(types[name])
+def inspect(indices):
+  ns = [graph.node[i] for i in indices]
+  outputs = [x for n in ns for x in n.output if x]
+  produced = set(outputs)
+  if not outputs or len(outputs)!=len(produced): return 'duplicate_output',None
+  if any(n.domain not in ('','ai.onnx') or n.overload or n.op_type not in ops
+         or any(a.type in (onnx.AttributeProto.GRAPH,onnx.AttributeProto.GRAPHS) for a in n.attribute)
+         for n in ns): return 'unsupported_operator',None
+  # All selected nodes must form a weakly connected component via real tensor edges.
+  owners = {x:i for i,n in zip(indices,ns) for x in n.output if x}
+  links = {i:set() for i in indices}
+  for i,n in zip(indices,ns):
+    for x in n.input:
+      if x in owners:
+        j = owners[x]
+        if j>=i: return 'non_topological',None
+        links[i].add(j); links[j].add(i)
+  visited, pending = set(),[indices[0]]
+  while pending:
+    i = pending.pop()
+    if i in visited: continue
+    visited.add(i); pending.extend(links[i]-visited)
+  if len(visited)!=len(indices): return 'disconnected',None
+  names = list(dict.fromkeys(x for n in ns for x in n.input if x and x not in produced))
+  weights = [initializers[x] for x in names if x in initializers]
+  inputs = [x for x in names if x not in initializers]
+  if not 1<=len(inputs)<=8: return 'boundary_count',None
+  if any(not static(x) or types.get(x) not in boundary_types for x in inputs):
+    return 'boundary_shape_dtype',None
+  if any(not static(x) or types.get(x) not in float_types for x in outputs):
+    return 'output_shape_dtype',None
+  if any(uses_external_data(t) or t.external_data or t.data_type not in (*boundary_types,onnx.TensorProto.INT64)
+         for t in weights): return 'external_or_unsupported_constant',None
+  if sum(math.prod(t.dims) for t in weights)>limits['weights']: return 'weight_budget',None
+  elements = sum(math.prod(shapes[x]) for x in inputs+outputs)
+  if elements>limits['elements']: return 'aggregate_tensor_budget',None
+  # Restrict shape/axis/index inputs to original constants, never random integers.
+  for n in ns:
+    if n.op_type=='Div' and (len(n.input)!=2 or n.input[1] not in initializers):
+      return 'dynamic_divisor',None
+    if n.op_type in ('Reshape','Squeeze','Unsqueeze','Split','Slice','Gather','ReduceMean'):
+      if any(x and x not in initializers for x in n.input[1:]): return 'dynamic_index_or_shape',None
+  macs = 0
+  for n in ns:
+    if n.op_type not in ('Conv','Gemm','MatMul'): continue
+    if len(n.input)<2 or len(n.output)!=1 or not all(static(x) for x in (n.input[0],n.input[1],n.output[0])):
+      return 'weighted_shape',None
+    a,w,y = [shapes[x] for x in (n.input[0],n.input[1],n.output[0])]
+    if n.op_type=='Conv':
+      if len(a)!=4 or len(w)!=4 or len(y)!=4: return 'conv_rank',None
+      macs += math.prod(y)*math.prod(w[1:])
+    elif n.op_type=='Gemm':
+      if len(a)!=2 or len(w)!=2 or len(y)!=2: return 'gemm_rank',None
+      trans = next((int(attr.i) for attr in n.attribute if attr.name=='transA'),0)
+      macs += math.prod(y)*a[0 if trans else 1]
+    else:
+      if not 2<=len(a)<=4 or not 2<=len(w)<=4: return 'matmul_rank',None
+      if a[-1]!=w[-2]: return 'matmul_inner',None
+      macs += math.prod(y)*a[-1]
+  if macs>limits['macs']: return 'aggregate_mac_budget',None
+  if selector=='attention':
+    # Require actual two dynamic MatMuls and directed path through Softmax.
+    mm = [i for i,n in zip(indices,ns) if n.op_type=='MatMul']
+    soft = [i for i,n in zip(indices,ns) if n.op_type=='Softmax']
+    if len(mm)!=2 or len(soft)!=1 or not mm[0]<soft[0]<mm[1]: return 'attention_order',None
+    def reaches(start,end):
+      known = set(graph.node[start].output)
+      for i in indices:
+        if start<i<=end and any(x in known for x in graph.node[i].input):
+          if i==end: return True
+          known.update(graph.node[i].output)
+      return False
+    if not reaches(mm[0],soft[0]) or not reaches(soft[0],mm[1]):
+      return 'attention_path',None
+    if any(any(x in initializers for x in graph.node[i].input) for i in mm):
+      return 'attention_not_dynamic',None
+  return None,(inputs,outputs,weights,elements,macs)
+
+rejections = Counter()
+options = []
+# Bounded consecutive graph windows, preserving source order. A region is
+# selected only if every node is connected by original edges.
+for start in range(len(graph.node)-count+1):
+  indices = list(range(start,start+count))
+  reason,info = inspect(indices)
+  if reason: rejections[reason]+=1
+  else: options.append((indices,info))
+diagnostics = dict(candidate_count=len(options),rejection_counts=dict(rejections),requested_nodes=count)
+(stage/'region-diagnostics.json').write_text(json.dumps(diagnostics))
+if not options: raise ValueError('No eligible connected region; inspect rejection counts')
+# Prefer a real weighted/matrix computation over a shape-only region,
+# then choose the smallest bounded workload within that class.
+indices,info = min(options,key=lambda item:(item[1][4]==0,item[1][4],item[1][3],item[0][0]))
+inputs,outputs,weights,elements,macs = info
+def vi(x): return helper.make_tensor_value_info(x,types[x],shapes[x])
+sub = helper.make_model(helper.make_graph([graph.node[i] for i in indices],'offline_region',
+  [vi(x) for x in inputs],[vi(x) for x in outputs],initializer=weights),
+  opset_imports=list(model.opset_import),ir_version=model.ir_version)
+onnx.checker.check_model(sub,full_check=True)
+raw = sub.SerializeToString()
+if len(raw)>limits['model_bytes']: raise ValueError('Region model exceeds byte limit')
+files = {}
+def store(name,data):
+  with (stage/name).open('xb') as f: f.write(data)
+  files[name]=dict(nbytes=len(data),sha256=hashlib.sha256(data).hexdigest())
+store('region.onnx',raw)
+def spec(name,file):
+  return dict(name=name,file=file,shape=list(shapes[name]),dtype=dtype(name))
+feeds, input_specs, output_specs = {},[],[]
+for j,x in enumerate(inputs):
+  v = np.arange(math.prod(shapes[x]),dtype=np.int32)
+  if types[x]==onnx.TensorProto.BOOL:
+    v = (v+j)%5==0
+  else:
+    v = (((v*7+j*3)%31-15)/32).astype(np.float16 if types[x]==onnx.TensorProto.FLOAT16 else np.float32)
+  v = v.reshape(shapes[x])
+  feeds[x]=v
+  file='input-'+str(j)+'.f32'
+  store(file,v.astype('<f4').tobytes())
+  input_specs.append(spec(x,file))
+start = time.perf_counter()
+values = ReferenceEvaluator(sub).run(outputs,feeds)
+cpu_ms = (time.perf_counter()-start)*1000
+for j,(x,v) in enumerate(zip(outputs,values,strict=True)):
+  expected = np.float16 if types[x]==onnx.TensorProto.FLOAT16 else np.float32
+  if v.dtype!=expected or v.shape!=shapes[x] or not np.isfinite(v).all():
+    raise ValueError('CPU intermediate contract/nonfinite: '+x)
+  file='output-'+str(j)+'.f32'
+  store(file,v.astype('<f4').tobytes())
+  output_specs.append(spec(x,file))
+if not any(np.any(v) for v in values): raise ValueError('Degenerate all-zero region reference')
+print(json.dumps(dict(case=selector,indices=indices,operations=[graph.node[i].op_type for i in indices],
+  inputs=input_specs,outputs=output_specs,aggregate_elements=elements,estimated_macs=macs,
+  weight_names=[t.name for t in weights],weight_proto_sha256=[hashlib.sha256(t.SerializeToString()).hexdigest() for t in weights],
+  cpu_reference_ms=cpu_ms,files=files)))
+"""
+
+REGION_GPU_WORKER = r"""
+import array,hashlib,json,math,pathlib,sys,time
+stage=pathlib.Path(sys.argv[1])
+meta=json.loads((stage/'region-reference.json').read_text())
+sys.path.insert(0,str(stage))
+import tinygrad
+from tinygrad import Tensor,Device,dtypes
+from tinygrad.helpers import HCQ_RUNTIME_DEV
+from tinygrad.nn.onnx import OnnxRunner
+if not pathlib.Path(tinygrad.__file__).resolve().is_relative_to(stage.resolve()):
+  raise ValueError('Unexpected Tinygrad source')
+gpu=Device['CUDA']
+host,renderer=type(Device.renderer_for('CPU',HCQ_RUNTIME_DEV)).__name__,type(gpu.renderer).__name__
+if host!='ClangRenderer' or renderer!='CUDARenderer' or gpu.arch!='sm_87':
+  raise ValueError('Expected explicit Clang and Orin CUDA profile')
+def verified(name):
+  data=(stage/name).read_bytes()
+  info=meta['files'][name]
+  if len(data)!=info['nbytes'] or hashlib.sha256(data).hexdigest()!=info['sha256']:
+    raise ValueError('Region fixture integrity mismatch')
+  return data
+def floats(spec):
+  data=array.array('f')
+  data.frombytes(verified(spec['file']))
+  if sys.byteorder!='little': data.byteswap()
+  if len(data)!=math.prod(spec['shape']) or not all(math.isfinite(v) for v in data):
+    raise ValueError('Region fixture shape or finite check')
+  return data.tolist()
+dtype_map={'FLOAT':dtypes.float32,'FLOAT16':dtypes.float16,'BOOL':dtypes.bool}
+inputs=[(s,floats(s)) for s in meta['inputs']]
+outputs=[(s,floats(s)) for s in meta['outputs']]
+verified('region.onnx')
+warmups,samples=int(sys.argv[2]),int(sys.argv[3])
+atol,rtol,half_atol,half_rtol=map(float,sys.argv[4:8])
+start=time.perf_counter()
+runner=OnnxRunner(stage/'region.onnx').to('CUDA')
+gpu.synchronize()
+load_ms=(time.perf_counter()-start)*1000
+if set(runner.graph_inputs)!={s['name'] for s,_ in inputs} or tuple(runner.graph_outputs)!=tuple(s['name'] for s,_ in outputs):
+  raise ValueError('Unexpected region interface')
+metrics={s['name']:dict(elements=len(v),outside_tolerance=0,max_abs_error=0.,max_tolerance_ratio=0.) for s,v in outputs}
+times=[]
+for i in range(warmups+samples):
+  print('phase=region_sample_'+str(i),file=sys.stderr,flush=True)
+  start=time.perf_counter()
+  feeds={s['name']:Tensor([bool(x) for x in v] if s['dtype']=='BOOL' else v,
+          device='CUDA',dtype=dtype_map[s['dtype']]).reshape(tuple(s['shape'])) for s,v in inputs}
+  actual=runner(feeds)
+  # Expose every original intermediate, not just a potentially forgiving final output.
+  realized=[]
+  for s,want in outputs:
+    z=actual[s['name']].realize()
+    if z.device!='CUDA' or z.dtype!=dtype_map[s['dtype']] or tuple(z.shape)!=tuple(s['shape']):
+      raise ValueError('Unexpected CUDA intermediate contract: '+s['name'])
+    got=z.cast(dtypes.float32).reshape(-1).data().tolist()
+    realized.append((s,want,got))
+  gpu.synchronize()
+  elapsed=(time.perf_counter()-start)*1000
+  for s,want,got in realized:
+    m=metrics[s['name']]
+    a,r=(half_atol,half_rtol) if s['dtype']=='FLOAT16' else (atol,rtol)
+    for x,y in zip(got,want,strict=True):
+      if not math.isfinite(x): raise ValueError('Nonfinite GPU intermediate: '+s['name'])
+      delta=abs(x-y); limit=a+r*abs(y)
+      m['outside_tolerance']+=int(delta>limit)
+      m['max_abs_error']=max(m['max_abs_error'],delta)
+      m['max_tolerance_ratio']=max(m['max_tolerance_ratio'],delta/limit)
+  if i>=warmups: times.append(elapsed)
+print(json.dumps(dict(device='CUDA',host_renderer=host,gpu_renderer=renderer,gpu_arch=gpu.arch,
+  region_sha256=meta['files']['region.onnx']['sha256'],warmups=warmups,samples=samples,outputs=metrics,
+  load_ms=load_ms,mean_ms=sum(times)/len(times),min_ms=min(times),max_ms=max(times))))
+"""
+
+
+def suite_ready(receipt):
+  return (isinstance(receipt,dict) and receipt.get('state')=='partial_suite_passed'
+          and receipt.get('scope')=='pinned_onnx_bounded_suite_synthetic_only'
+          and receipt.get('source_commit')==COMMA_COMMIT and receipt.get('sha256')==COMMA_SHA
+          and receipt.get('nbytes')==COMMA_BYTES and receipt.get('pinned_tinygrad_commit')==TINYGRAD_COMMIT
+          and receipt.get('model_identity_verified') is True and receipt.get('suite_parity_verified') is True
+          and all(receipt.get(k) is False for k in (*safety(),'whole_model_verified','backend_compatibility_verified'))
+          and isinstance(receipt.get('cases'),dict) and set(receipt['cases'])==set(SUITE_CASES)
+          and all(case_passed(case,receipt['cases'][case]) for case in SUITE_CASES))
+
+
+def region_reference(case,meta):
+  if case not in REGION_CASES or not isinstance(meta,dict) or meta.get('case')!=case: return False
+  indices,ops=meta.get('indices'),meta.get('operations')
+  if (not isinstance(indices,list) or len(indices)!=REGION_COUNTS[case]
+      or any(type(i) is not int or not 0<=i<440 for i in indices)
+      or indices!=list(range(indices[0],indices[0]+len(indices)))
+      or not isinstance(ops,list) or len(ops)!=len(indices) or any(op not in REGION_OPS for op in ops)): return False
+  if case=='attention' and (ops.count('MatMul')!=2 or ops.count('Softmax')!=1
+                           or not ops.index('MatMul')<ops.index('Softmax')<len(ops)-1-ops[::-1].index('MatMul')): return False
+  inputs,outputs=meta.get('inputs'),meta.get('outputs')
+  if not isinstance(inputs,list) or not 1<=len(inputs)<=8 or not isinstance(outputs,list) or not len(indices)<=len(outputs)<=32: return False
+  names,files,elements=set(),{'region.onnx'},0
+  for role,specs in (('input',inputs),('output',outputs)):
+    for i,s in enumerate(specs):
+      if not isinstance(s,dict): return False
+      name,shape,dt=s.get('name'),s.get('shape'),s.get('dtype')
+      if (not isinstance(name,str) or not name or name in names or not isinstance(shape,list) or len(shape)>5
+          or any(type(d) is not int or d<=0 for d in shape)
+          or dt not in (REGION_TYPES if role=='input' else REGION_TYPES[:2])
+          or s.get('file')!=f'{role}-{i}.f32'): return False
+      names.add(name); files.add(s['file']); elements+=math.prod(shape)
+  if elements>MAX_ELEMENTS or meta.get('aggregate_elements')!=elements: return False
+  macs=meta.get('estimated_macs')
+  if type(macs) is not int or not 0<=macs<=MAX_MACS: return False
+  info=meta.get('files')
+  if not isinstance(info,dict) or set(info)!=files: return False
+  for v in info.values():
+    if not isinstance(v,dict) or type(v.get('nbytes')) is not int or not 0<v['nbytes']<=MAX_MODEL_BYTES: return False
+    sha=v.get('sha256')
+    if not isinstance(sha,str) or len(sha)!=64 or any(c not in '0123456789abcdef' for c in sha): return False
+  return all(info[s['file']]['nbytes']==4*math.prod(s['shape']) for s in inputs+outputs)
+
+
+def region_gpu(case,meta,value):
+  if not region_reference(case,meta) or not isinstance(value,dict): return False
+  expected=dict(device='CUDA',host_renderer='ClangRenderer',gpu_renderer='CUDARenderer',gpu_arch='sm_87',
+                region_sha256=meta['files']['region.onnx']['sha256'],warmups=WARMUPS,samples=SAMPLES)
+  if any(value.get(k)!=v for k,v in expected.items()): return False
+  rows=value.get('outputs')
+  if not isinstance(rows,dict) or set(rows)!={s['name'] for s in meta['outputs']}: return False
+  for s in meta['outputs']:
+    r=rows[s['name']]
+    if not isinstance(r,dict) or r.get('elements')!=math.prod(s['shape']): return False
+    n=r.get('outside_tolerance')
+    if type(n) is not int or not 0<=n<=r['elements']*(WARMUPS+SAMPLES): return False
+    if any(type(r.get(k)) not in (float,int) or not math.isfinite(r[k]) or r[k]<0
+           for k in ('max_abs_error','max_tolerance_ratio')): return False
+    if (n==0)!=(r['max_tolerance_ratio']<=1.): return False
+  if any(type(value.get(k)) not in (float,int) or not math.isfinite(value[k]) or value[k]<0
+         for k in ('load_ms','min_ms','mean_ms','max_ms')): return False
+  return value['min_ms']<=value['mean_ms']<=value['max_ms']
+
+
+def region_passed(case,row):
+  return (isinstance(row,dict) and row.get('state')=='region_parity_passed'
+          and region_gpu(case,row.get('reference'),row.get('gpu'))
+          and all(v['outside_tolerance']==0 for v in row['gpu']['outputs'].values()))
+
+
+def run_regions(target,stage,python,source,check,result):
+  import sys
+  import tempfile
+  from pathlib import Path
+  from openpilot.tools.jetson.comma_tinygrad_smoke import run_child,extract_source,compiler_inventory,stderr_tail
+  from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+  result.update(cases={},planned_cases=list(REGION_CASES),region_parity_verified=False)
+  clang=compiler_inventory()['compiler_executables'].get('clang')
+  if not clang: raise ValueError('Reviewed local Clang executable required')
+  for case in REGION_CASES:
+    check()
+    row=dict(state='failed')
+    result['cases'][case]=row
+    minimum=meminfo_bytes().get('MemAvailable_bytes',0)
+    guard_error=None
+    def case_check():
+      nonlocal minimum,guard_error
+      try:
+        minimum=min(minimum,meminfo_bytes().get('MemAvailable_bytes',0))
+        check()
+      except Exception as error:
+        guard_error=error
+        raise
+    try:
+      with tempfile.TemporaryDirectory(prefix='region-',dir=stage) as work:
+        work=Path(work)
+        limits=dict(case=case,elements=MAX_ELEMENTS,weights=MAX_WEIGHT_ELEMENTS,macs=MAX_MACS,model_bytes=MAX_MODEL_BYTES)
+        report=work/'region-reference.json'
+        try:
+          run_child([sys.executable,'-I','-B','-c',REGION_CPU_WORKER,str(target),str(work),str(COMMA_BYTES),COMMA_SHA,
+                     json.dumps(limits)],report,work,case_check,max_bytes=65536)
+        finally:
+          diag=work/'region-diagnostics.json'
+          if diag.is_file() and not diag.is_symlink() and diag.stat().st_size<=16384:
+            row['diagnostics']=json.loads(diag.read_text())
+        meta=json.loads(report.read_text())
+        if not region_reference(case,meta): raise ValueError('Invalid region CPU evidence')
+        for name,info in meta['files'].items():
+          p=work/name
+          if p.is_symlink() or not p.is_file() or p.stat().st_size!=info['nbytes'] or hashlib.sha256(p.read_bytes()).hexdigest()!=info['sha256']:
+            raise ValueError('Region fixture verification failed')
+        row['reference']=meta
+        archive=work/'source.tar'
+        run_child(['/usr/bin/git','-C',str(source),'archive','--format=tar',TINYGRAD_COMMIT,'tinygrad'],archive,work,case_check)
+        extract_source(archive,work)
+        gpu_report=work/'region-gpu.json'
+        run_child([str(python),'-I','-B','-S','-c',REGION_GPU_WORKER,str(work),str(WARMUPS),str(SAMPLES),
+                   str(ATOL),str(RTOL),str(FP16_ATOL),str(FP16_RTOL)],gpu_report,work,case_check,
+                  max_bytes=65536,profile='host-clang',clang=clang)
+        row['worker_stderr_tail']=stderr_tail(work/'region-gpu.json.stderr')
+        value=json.loads(gpu_report.read_text())
+        if not region_gpu(case,meta,value): raise ValueError('Invalid region GPU evidence')
+        case_check()
+        row['gpu']=value
+        row['state']='region_parity_passed' if all(v['outside_tolerance']==0 for v in value['outputs'].values()) else 'region_parity_mismatch'
+    except Exception as error:
+      row['error']=str(error)[:800]
+      if hasattr(error,'stderr_tail'): row['worker_stderr_tail']=error.stderr_tail
+    finally:
+      row['minimum_available_bytes']=minimum
+      row['after_cleanup_available_bytes']=meminfo_bytes().get('MemAvailable_bytes',0)
+    if guard_error is not None: raise guard_error
+    check()
+    # Increasing scope only after the previous region passed; do not
+    # proceed after a mismatch, missing candidate, or failed worker.
+    if not region_passed(case,row): break
+  passed=sum(region_passed(case,result['cases'].get(case)) for case in REGION_CASES)
+  result.update(state='region_suite_passed' if passed==len(REGION_CASES) else 'region_suite_incomplete',
+                cases_passed=passed,region_parity_verified=passed==len(REGION_CASES))

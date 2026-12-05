@@ -410,6 +410,38 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                              and passed==len(comma_onnx_partial.SUITE_CASES)
                              and suite.get('model_identity_verified') is True
                              and suite.get('suite_parity_verified') is True))
+  region_path = root / 'cache' / comma_onnx_partial.REGION_RECEIPT
+  regions = record(region_path, 524288) if not region_path.is_symlink() and region_path.is_file() else {}
+  if (regions.get('scope') == comma_onnx_partial.REGION_SCOPE and regions.get('sha256') == COMMA_SHA
+      and regions.get('source_commit') == COMMA_COMMIT and regions.get('nbytes') == COMMA_BYTES
+      and regions.get('pinned_tinygrad_commit') == TINYGRAD_COMMIT
+      and all(regions.get(k) is False for k in ('production_activation_allowed', 'vehicle_control_enabled',
+              'production_engine_published', 'gpu_inference_verified', 'gpu_parity_verified',
+              'whole_model_verified', 'backend_compatibility_verified'))):
+    rows = regions.get('cases')
+    rows = rows if isinstance(rows,dict) else {}
+    cases = {}
+    for name in comma_onnx_partial.REGION_CASES:
+      row = rows.get(name)
+      if not isinstance(row,dict): continue
+      meta,gpu = row.get('reference'),row.get('gpu')
+      item = {k:row.get(k) for k in ('state','error','minimum_available_bytes','diagnostics')}
+      item['verified'] = comma_onnx_partial.region_passed(name,row)
+      if comma_onnx_partial.region_reference(name,meta):
+        item.update(indices=meta['indices'],operations=meta['operations'],
+                    inputs=len(meta['inputs']),intermediates=len(meta['outputs']))
+        if comma_onnx_partial.region_gpu(name,meta,gpu):
+          item.update(mean_ms=gpu['mean_ms'],
+                      outside_tolerance=sum(v['outside_tolerance'] for v in gpu['outputs'].values()),
+                      max_abs_error=max(v['max_abs_error'] for v in gpu['outputs'].values()))
+      cases[name] = item
+    passed = sum(row['verified'] for row in cases.values())
+    research['comma_onnx_region_record'] = dict(state=regions.get('state'),error=regions.get('error'),
+      cases=cases,cases_passed=passed,cases_planned=len(comma_onnx_partial.REGION_CASES),
+      region_parity_verified=(regions.get('state')=='region_suite_passed'
+                             and regions.get('model_identity_verified') is True
+                             and regions.get('region_parity_verified') is True
+                             and passed==len(comma_onnx_partial.REGION_CASES)))
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,
