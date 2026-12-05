@@ -951,6 +951,15 @@ $('offroadSystem').onclick=async()=>{
         if(smoke)lines.push('Tinygrad '+profile+' 합성 산술(저장 기록) · '+smoke.state+' · CUDA 산술 '+yes(smoke.cuda_arithmetic_verified)
           +' · 평균 '+(smoke.arithmetic?.mean_ms??'미측정')+'ms · 전체 AI 모델 미검증'+(smoke.error?' · '+smoke.error:''));
       }
+      const neural=research.tinygrad_neural_record;
+      if(neural){
+        lines.push('Tinygrad 합성 신경망 연산(저장 기록) · '+neural.state+' · 검증 '+yes(neural.neural_ops_verified)
+          +' · 전체 AI 모델 미검증'+(neural.error?' · '+neural.error:''));
+        for(const row of neural.neural_operations?.cases||[]){
+          lines.push('Tinygrad '+row.operation+' '+row.precision+' · 평균 '+row.mean_ms.toFixed(3)+'ms'
+            +' · 허용오차 초과 '+row.outside_tolerance+' · 최대 절대오차 '+row.max_abs_error);
+        }
+      }
       const comparison=research.light2_memory_comparison;
       for(const [profile,row] of Object.entries(comparison?.records||{})){
         lines.push('Light speed 2 '+profile+' · '+row.state+' · 빌더 RSS 최대 '+mib(row.peak_builder_rss_bytes)
