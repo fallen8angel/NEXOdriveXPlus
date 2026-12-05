@@ -1,0 +1,268 @@
+"""Offline single-node trial using exact pinned model weights and synthetic tensors."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+
+from openpilot.tools.jetson.comma_research_audit import COMMA_COMMIT, COMMA_SHA, COMMA_BYTES, TINYGRAD_COMMIT, safety
+
+RECEIPT = 'nexo-comma-onnx-partial.json'
+MAX_ELEMENTS = 262144
+MAX_WEIGHT_ELEMENTS = 1048576
+MAX_MACS = 32000000
+MAX_MODEL_BYTES = 8 * 1024**2
+ATOL, RTOL = 1e-4, 1e-3
+WARMUPS, SAMPLES = 2, 5
+
+
+def audit_ready(receipt):
+  if not isinstance(receipt, dict):
+    return False
+  if (receipt.get('state') != 'onnx_registry_audited'
+      or receipt.get('scope') != 'pinned_onnx_structure_registry_only'
+      or receipt.get('source_commit') != COMMA_COMMIT or receipt.get('sha256') != COMMA_SHA
+      or receipt.get('nbytes') != COMMA_BYTES or receipt.get('pinned_tinygrad_commit') != TINYGRAD_COMMIT
+      or any(receipt.get(k) is not True for k in ('model_identity_verified', 'onnx_contract_verified',
+                                                 'registry_checked', 'all_operators_registered'))
+      or any(receipt.get(k) is not False for k in (*safety(), 'whole_model_verified', 'backend_compatibility_verified'))
+      or receipt.get('unregistered_operators') != []):
+    return False
+  c = receipt.get('contract')
+  return (isinstance(c, dict) and c.get('node_count') == 440 and c.get('original_node_count') == 440
+          and c.get('initializer_count') == 351 and c.get('training_info_count') == 0
+          and c.get('original_local_calls') == [] and c.get('original_checker_passed') is True
+          and c.get('expanded_checker_passed') is True and c.get('registry_graph_ready') is True
+          and receipt.get('operator_kinds') == receipt.get('registered_operator_kinds') == 26)
+
+
+# This independent CPU child uses ONNX's reference implementation, not Tinygrad.
+# Select one bounded actual FP32 Conv/Gemm with constant original weights.
+# It is isolated from all camera/vehicle inputs and does not execute the full model.
+CPU_WORKER = r"""
+import hashlib, json, math, pathlib, sys, time
+import numpy as np
+import onnx
+from onnx import helper, numpy_helper, shape_inference
+from onnx.reference import ReferenceEvaluator
+from onnx.external_data_helper import uses_external_data
+source, stage = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+raw = source.read_bytes()
+if len(raw) != int(sys.argv[3]) or hashlib.sha256(raw).hexdigest() != sys.argv[4]:
+  raise ValueError('Pinned source identity mismatch')
+model = onnx.load_model_from_string(raw)
+del raw
+if model.training_info or len(model.graph.node) > 50000:
+  raise ValueError('Unexpected source graph')
+onnx.checker.check_model(model, full_check=True)
+inferred = shape_inference.infer_shapes(model, strict_mode=True)
+graph = inferred.graph
+initializers = {t.name:t for t in graph.initializer}
+shapes = {}
+for v in (*graph.input,*graph.value_info,*graph.output):
+  if not v.type.HasField('tensor_type'): continue
+  t = v.type.tensor_type
+  if t.elem_type != onnx.TensorProto.FLOAT or not t.HasField('shape'): continue
+  dims = tuple(d.dim_value for d in t.shape.dim)
+  if dims and all(d > 0 for d in dims): shapes[v.name] = dims
+limits = json.loads(sys.argv[5])
+candidates = []
+for index,n in enumerate(graph.node):
+  if n.domain not in ('','ai.onnx') or n.op_type not in ('Conv','Gemm') or n.overload: continue
+  if len(n.input) not in (2,3) or len(n.output) != 1: continue
+  if not n.input[0] or n.input[0] in initializers or n.input[0] not in shapes or n.output[0] not in shapes: continue
+  constants = [initializers.get(x) for x in n.input[1:] if x]
+  if len(constants) != len(n.input)-1 or any(t is None for t in constants): continue
+  if any(t.data_type != onnx.TensorProto.FLOAT or uses_external_data(t) or t.external_data for t in constants): continue
+  a, y, w = shapes[n.input[0]], shapes[n.output[0]], tuple(constants[0].dims)
+  if max(math.prod(a),math.prod(y)) > limits['elements']: continue
+  if sum(math.prod(t.dims) for t in constants) > limits['weights']: continue
+  if n.op_type == 'Conv':
+    if len(a)!=4 or len(y)!=4 or len(w)!=4: continue
+    macs = math.prod(y)*math.prod(w[1:])
+  else:
+    if len(a)!=2 or len(y)!=2 or len(w)!=2: continue
+    trans_a = next((int(attr.i) for attr in n.attribute if attr.name=='transA'),0)
+    macs = math.prod(y)*a[0 if trans_a else 1]
+  if 0 < macs <= limits['macs']:
+    candidates.append((macs,index,a,y,constants))
+if not candidates:
+  raise ValueError('No bounded FP32 Conv/Gemm with static activation and initializer weights')
+macs,index,a,y,constants = min(candidates,key=lambda v:(v[0],v[1]))
+node = graph.node[index]
+# Copy the exact selected node and original initializer protos. No conversion,
+# weight replacement, guessed shape, training graph or other model nodes.
+sub = helper.make_model(helper.make_graph([node],'offline_single_node',
+  [helper.make_tensor_value_info(node.input[0],onnx.TensorProto.FLOAT,a)],
+  [helper.make_tensor_value_info(node.output[0],onnx.TensorProto.FLOAT,y)],
+  initializer=constants),opset_imports=list(model.opset_import),ir_version=model.ir_version)
+onnx.checker.check_model(sub,full_check=True)
+serialized = sub.SerializeToString()
+if len(serialized)>limits['model_bytes']: raise ValueError('Partial model exceeds byte limit')
+x = (((np.arange(math.prod(a),dtype=np.int32)*7)%31-15)/32).astype(np.float32).reshape(a)
+start = time.perf_counter()
+values = ReferenceEvaluator(sub).run([node.output[0]],{node.input[0]:x})
+elapsed = (time.perf_counter()-start)*1000
+out = values[0]
+if out.dtype!=np.float32 or out.shape!=y or not np.isfinite(out).all():
+  raise ValueError('CPU reference output shape/dtype/finite check failed')
+if not np.any(out): raise ValueError('Degenerate all-zero CPU reference')
+files = {'partial.onnx':serialized,'input.f32':x.astype('<f4',copy=False).tobytes(),
+         'reference.f32':out.astype('<f4',copy=False).tobytes()}
+for name,data in files.items():
+  with (stage/name).open('xb') as f: f.write(data)
+print(json.dumps(dict(operation=node.op_type,node_index=index,node_name=node.name,
+  input_name=node.input[0],output_name=node.output[0],input_shape=a,output_shape=y,
+  weight_shapes=[list(t.dims) for t in constants],weight_names=[t.name for t in constants],
+  weight_proto_sha256=[hashlib.sha256(t.SerializeToString()).hexdigest() for t in constants],
+  estimated_macs=macs,eligible_candidates=len(candidates),dtype='FLOAT',
+  cpu_reference_ms=elapsed,reference_nonzero=int(np.count_nonzero(out)),
+  onnx_version=onnx.__version__,files={n:dict(nbytes=len(d),sha256=hashlib.sha256(d).hexdigest()) for n,d in files.items()})))
+"""
+
+GPU_WORKER = r"""
+import array, hashlib, json, math, pathlib, sys, time
+stage = pathlib.Path(sys.argv[1])
+meta = json.loads((stage/'partial-reference.json').read_text())
+sys.path.insert(0,str(stage))
+import tinygrad
+from tinygrad import Tensor, Device, dtypes
+from tinygrad.helpers import HCQ_RUNTIME_DEV
+from tinygrad.nn.onnx import OnnxRunner
+if not pathlib.Path(tinygrad.__file__).resolve().is_relative_to(stage.resolve()):
+  raise ValueError('Unexpected Tinygrad source')
+gpu = Device['CUDA']
+host, renderer = type(Device.renderer_for('CPU',HCQ_RUNTIME_DEV)).__name__,type(gpu.renderer).__name__
+if host!='ClangRenderer' or renderer!='CUDARenderer' or gpu.arch!='sm_87':
+  raise ValueError('Expected explicit Clang and Orin CUDA profile')
+def verified(name):
+  raw = (stage/name).read_bytes()
+  info = meta['files'][name]
+  if len(raw)!=info['nbytes'] or hashlib.sha256(raw).hexdigest()!=info['sha256']:
+    raise ValueError('Partial fixture integrity mismatch')
+  return raw
+def floats(name):
+  data = array.array('f')
+  data.frombytes(verified(name))
+  if sys.byteorder!='little': data.byteswap()
+  return data.tolist()
+verified('partial.onnx')
+inputs, expected = floats('input.f32'), floats('reference.f32')
+if len(inputs)!=math.prod(meta['input_shape']) or len(expected)!=math.prod(meta['output_shape']):
+  raise ValueError('Fixture length mismatch')
+if not all(math.isfinite(v) for v in expected+inputs):
+  raise ValueError('Nonfinite fixture')
+warmups,samples,atol,rtol = int(sys.argv[2]),int(sys.argv[3]),float(sys.argv[4]),float(sys.argv[5])
+print('phase=load_partial_model',file=sys.stderr,flush=True)
+start = time.perf_counter()
+runner = OnnxRunner(stage/'partial.onnx').to('CUDA')
+gpu.synchronize()
+load_ms = (time.perf_counter()-start)*1000
+if set(runner.graph_inputs)!={meta['input_name']} or tuple(runner.graph_outputs)!=(meta['output_name'],):
+  raise ValueError('Unexpected partial runner interface')
+times, outside, max_abs, max_ratio = [],0,0.,0.
+for i in range(warmups+samples):
+  print('phase=partial_sample_'+str(i),file=sys.stderr,flush=True)
+  start = time.perf_counter()
+  x = Tensor(inputs,device='CUDA',dtype=dtypes.float32).reshape(tuple(meta['input_shape']))
+  outputs = runner({meta['input_name']:x})
+  z = outputs[meta['output_name']].realize()
+  if z.device!='CUDA' or z.dtype!=dtypes.float32 or tuple(z.shape)!=tuple(meta['output_shape']):
+    raise ValueError('Unexpected GPU result contract')
+  actual = z.reshape(-1).data().tolist()
+  gpu.synchronize()
+  elapsed = (time.perf_counter()-start)*1000
+  if len(actual)!=len(expected): raise ValueError('GPU result length mismatch')
+  for got,want in zip(actual,expected,strict=True):
+    if not math.isfinite(got): raise ValueError('Nonfinite GPU result')
+    delta = abs(got-want)
+    limit = atol+rtol*abs(want)
+    outside += int(delta>limit)
+    max_abs = max(max_abs,delta)
+    max_ratio = max(max_ratio,delta/limit)
+  if i>=warmups: times.append(elapsed)
+print(json.dumps(dict(device='CUDA',host_renderer=host,gpu_renderer=renderer,gpu_arch=gpu.arch,
+  partial_sha256=meta['files']['partial.onnx']['sha256'],elements=len(expected),
+  warmups=warmups,samples=samples,atol=atol,rtol=rtol,outside_tolerance=outside,
+  max_abs_error=max_abs,max_tolerance_ratio=max_ratio,load_ms=load_ms,
+  mean_ms=sum(times)/len(times),min_ms=min(times),max_ms=max(times))))
+"""
+
+
+def valid_reference(meta):
+  if not isinstance(meta, dict) or meta.get('operation') not in ('Conv','Gemm') or meta.get('dtype') != 'FLOAT':
+    return False
+  if type(meta.get('node_index')) is not int or not 0 <= meta['node_index'] < 440:
+    return False
+  for key in ('input_shape','output_shape'):
+    shape = meta.get(key)
+    if not isinstance(shape,list) or not 1 <= len(shape) <= 4 or any(type(d) is not int or d <= 0 for d in shape):
+      return False
+    if math.prod(shape)>MAX_ELEMENTS:
+      return False
+  if type(meta.get('estimated_macs')) is not int or not 0 < meta['estimated_macs'] <= MAX_MACS:
+    return False
+  files = meta.get('files')
+  if not isinstance(files,dict) or set(files) != {'partial.onnx','input.f32','reference.f32'}:
+    return False
+  for name, info in files.items():
+    if not isinstance(info,dict) or type(info.get('nbytes')) is not int or not 0 < info['nbytes'] <= MAX_MODEL_BYTES:
+      return False
+    sha = info.get('sha256')
+    if not isinstance(sha,str) or len(sha)!=64 or any(c not in '0123456789abcdef' for c in sha):
+      return False
+  return (files['input.f32']['nbytes']==4*math.prod(meta['input_shape'])
+          and files['reference.f32']['nbytes']==4*math.prod(meta['output_shape'])
+          and type(meta.get('reference_nonzero')) is int
+          and 0 < meta['reference_nonzero'] <= math.prod(meta['output_shape']))
+
+
+def valid_gpu(meta, value):
+  if not valid_reference(meta) or not isinstance(value,dict):
+    return False
+  expected = dict(device='CUDA',host_renderer='ClangRenderer',gpu_renderer='CUDARenderer',gpu_arch='sm_87',
+                  partial_sha256=meta['files']['partial.onnx']['sha256'],elements=math.prod(meta['output_shape']),
+                  warmups=WARMUPS,samples=SAMPLES,atol=ATOL,rtol=RTOL)
+  if any(value.get(k)!=v for k,v in expected.items()):
+    return False
+  outside = value.get('outside_tolerance')
+  if type(outside) is not int or not 0 <= outside <= expected['elements']*(WARMUPS+SAMPLES):
+    return False
+  for k in ('max_abs_error','max_tolerance_ratio','load_ms','mean_ms','min_ms','max_ms'):
+    v = value.get(k)
+    if type(v) not in (float,int) or not math.isfinite(v) or v<0:
+      return False
+  return value['min_ms']<=value['mean_ms']<=value['max_ms'] and ((outside==0)==(value['max_tolerance_ratio']<=1.0))
+
+
+def run_trial(target, stage, python, source, check, result):
+  import sys
+  from openpilot.tools.jetson.comma_tinygrad_smoke import run_child, extract_source, compiler_inventory, stderr_tail
+  limits = dict(elements=MAX_ELEMENTS,weights=MAX_WEIGHT_ELEMENTS,macs=MAX_MACS,model_bytes=MAX_MODEL_BYTES)
+  report = stage/'partial-reference.json'
+  run_child([sys.executable,'-I','-B','-c',CPU_WORKER,str(target),str(stage),str(COMMA_BYTES),COMMA_SHA,
+             json.dumps(limits)],report,stage,check,max_bytes=16384)
+  meta = json.loads(report.read_text())
+  if not valid_reference(meta):
+    raise ValueError('Incomplete CPU reference evidence')
+  for name,info in meta['files'].items():
+    p = stage/name
+    if p.is_symlink() or not p.is_file() or p.stat().st_size!=info['nbytes'] or hashlib.sha256(p.read_bytes()).hexdigest()!=info['sha256']:
+      raise ValueError('Partial fixture verification failed')
+  result.update(cpu_reference_verified=True,partial_reference=meta)
+  archive = stage/'source.tar'
+  run_child(['/usr/bin/git','-C',str(source),'archive','--format=tar',TINYGRAD_COMMIT,'tinygrad'],archive,stage,check)
+  extract_source(archive,stage)
+  clang = compiler_inventory()['compiler_executables'].get('clang')
+  if not clang: raise ValueError('Reviewed local Clang executable required')
+  gpu_report = stage/'partial-gpu.json'
+  run_child([str(python),'-I','-B','-S','-c',GPU_WORKER,str(stage),str(WARMUPS),str(SAMPLES),str(ATOL),str(RTOL)],
+            gpu_report,stage,check,max_bytes=16384,profile='host-clang',clang=clang)
+  result['worker_stderr_tail'] = stderr_tail(stage/'partial-gpu.json.stderr')
+  value = json.loads(gpu_report.read_text())
+  if not valid_gpu(meta,value):
+    raise ValueError('Incomplete partial CUDA evidence')
+  check()
+  passed = value['outside_tolerance']==0
+  result.update(state='partial_node_parity_passed' if passed else 'partial_node_parity_mismatch',
+                partial_gpu_executed=True,partial_node_parity_verified=passed,partial_gpu=value)
