@@ -147,7 +147,7 @@ def proc_memory_bytes(root_pid: int, proc: Path = Path('/proc'), *, isolated_gro
     fields = {}
     for line in data.splitlines():
       key, _, value = line.partition(':')
-      if key in ('VmRSS', 'VmHWM', 'VmSwap'):
+      if key in ('VmRSS', 'VmHWM', 'VmSwap') or (pid == expected_builder_pid and key in ('RssAnon', 'RssFile', 'RssShmem')):
         try:
           fields[key] = int(value.split()[0]) * 1024
         except (IndexError, ValueError):
@@ -167,6 +167,10 @@ def proc_memory_bytes(root_pid: int, proc: Path = Path('/proc'), *, isolated_gro
     identity = _proc_identity(expected_builder_pid, proc) if builder is not None else None
     if identity is None or identity[1:] != (root_pid, root_pid):
       builder = None
+    if builder is not None:
+      for field in ('RssAnon', 'RssFile', 'RssShmem'):
+        if field in builder:
+          out['builder_' + field + '_bytes'] = builder[field]
     out.update(worker_group_scan_complete=group_complete,
                worker_rss_processes_sampled=len(measured),
                builder_rss_bytes=builder.get('VmRSS') if builder is not None else None,

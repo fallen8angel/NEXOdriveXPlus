@@ -101,6 +101,23 @@ def check_cuda_graph(engine):
   return 'cuda_graph_anchor_matched'
 
 
+def builder_memory_snapshot():
+  """Three overlapping views of Orin RAM, collected inside the TRT process."""
+  from openpilot.tools.jetson.engine_experiments import memory_snapshot
+  from openpilot.tools.jetson.nexo_n16_parser_memory import process_snapshot
+  return {**memory_snapshot(), **process_snapshot()}
+
+
+def parser_study(vendor, patched, stage):
+  from openpilot.tools.jetson.nexo_n16_parser_memory import measure_heap_trim, run_parser_probe
+  events = []
+  def checkpoint(phase):
+    events.append({'phase': phase, **builder_memory_snapshot()})
+    save_json(stage / 'builder-checkpoints.json', {'events': events})
+  return run_parser_probe(vendor, patched, checkpoint,
+                          measure=lambda: measure_heap_trim(snapshot=builder_memory_snapshot))
+
+
 def _phase(role, release, source, spec, stage, frames, tactic_mib=256):
   from openpilot.tools.jetson.nexo_n16_trt_trial import _vendor, prepare_onnx_separately, digest
   from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import save_arrays, load_arrays, compare_array, POLICY
@@ -127,12 +144,16 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256):
       patched = stage / 'patched.onnx'
       prepare_onnx_separately(source, patched, strip_tinygrad_ops)
       result = {'sha256': digest(patched)}
-    elif role == 'trt_build':
+    elif role in ('trt_build', 'parser_memory'):
       from openpilot.tools.jetson.nexo_n16_trt_memory import bounded_vendor_builder
       patched = stage / 'patched.onnx'
       if digest(patched) != read_report(stage / 'onnx_prepatch.json')['sha256']:
         raise ValueError('Checked parser input changed')
       vendor = _vendor(release, prepatched=patched, source_model=source)
+      if role == 'parser_memory':
+        result = parser_study(vendor, patched, stage)
+        save_json(stage / 'parser_memory.json', result)
+        return
       from openpilot.tools.jetson.nexo_n16_trt_trial import mem_available
       events = []
       def mark(phase, fraction, _detail):
@@ -142,9 +163,14 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256):
         if not any(e['phase'] == phase and e['point'] == point for e in events):
           events.append({'phase': phase, 'point': point, 'available_bytes': mem_available(),
                          'process_peak_rss_bytes': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024})
+          # Parse notifications run in the build process's caller thread. TRT's
+          # internal progress threads must not create their own CUDA context.
+          if phase == 'parse':
+            events[-1].update(builder_memory_snapshot())
           save_json(stage / 'builder-checkpoints.json', {'events': events})
       def verified():
-        save_json(stage / 'builder-profile.json', {'tactic_dram_mib': tactic_mib, 'serialized_build_entered': True})
+        save_json(stage / 'builder-profile.json', {'tactic_dram_mib': tactic_mib, 'serialized_build_entered': True,
+                                                  'before_serialization': builder_memory_snapshot()})
       with bounded_vendor_builder(vendor, tactic_mib, allow_low_memory=True, no_compilation_cache=True,
                                   allow_tighter_tactic=tactic_mib == 128, on_verified=verified):
         vendor.build_engine(source, plan, report=mark, fp16=True, optimization_level=0, workspace=256 << 20)
@@ -202,7 +228,8 @@ def worker(root, release, stage, frames, tactic_mib=256):
     status.update(upstream_commit=catalog['commit'], model_sha256=spec['sha256'], candidate=MODEL_ID,
                   vendor_commit=verify_whole_vendor(release))
     handoffs = {}
-    for role in PHASES:
+    roles = ('onnx_prepatch', 'parser_memory') if frames is None else PHASES
+    for role in roles:
       status['phase'] = role
       save_json(stage / 'result.json', status)
       started = time.monotonic()
@@ -213,7 +240,11 @@ def worker(root, release, stage, frames, tactic_mib=256):
         raise RuntimeError('Stage entry below the 2 GiB memory reserve')
       job = multiprocessing.get_context('spawn').Process(target=_phase, args=(role, release, source, spec, stage, frames, tactic_mib))
       job.start()
+      if role in ('trt_build', 'parser_memory'):
+        status['builder_pid'] = job.pid
+        save_json(stage / 'result.json', status)
       job.join()
+      status.pop('builder_pid', None)
       handoffs[role].update(after_exit_available_bytes=mem_available(), elapsed_s=round(time.monotonic() - started, 3),
                             exit_code=job.exitcode)
       save_json(stage / 'phase-handoffs.json', handoffs)
@@ -222,11 +253,16 @@ def worker(root, release, stage, frames, tactic_mib=256):
       status[role] = read_report(stage / (role + '.json'))
     if source_path(root, spec) != source:
       raise ValueError('Source changed during candidate trial')
-    gpu = status['gpu_replay']
-    status.update(state='candidate_accuracy_failed' if gpu['outside_tolerance'] else
-                  'candidate_parity_passed' if gpu['numerical_parity_verified'] else 'candidate_short_match',
-                  phase='offline_replay_complete', gpu_inference_verified=True,
-                  gpu_parity_verified=gpu['numerical_parity_verified'])
+    if frames is None:
+      if status['parser_memory'].get('state') != 'parser_memory_probe_complete':
+        raise RuntimeError('Missing completed Light speed 2 parser evidence')
+      status.update(state='external_parser_memory_complete', phase='parser_memory_complete')
+    else:
+      gpu = status['gpu_replay']
+      status.update(state='candidate_accuracy_failed' if gpu['outside_tolerance'] else
+                    'candidate_parity_passed' if gpu['numerical_parity_verified'] else 'candidate_short_match',
+                    phase='offline_replay_complete', gpu_inference_verified=True,
+                    gpu_parity_verified=gpu['numerical_parity_verified'])
   except Exception as error:
     if status['phase'] == 'trt_build' and 'stop_reason' not in status:
       status['stop_reason'] = 'builder_worker_failed'
@@ -242,21 +278,23 @@ def main():
   parser.add_argument('--identity-file')
   mode = parser.add_mutually_exclusive_group()
   mode.add_argument('--frames', type=int, choices=(3, 140), default=3)
+  mode.add_argument('--parser-memory-only', action='store_true', help='Measure the isolated parser without building an engine or replaying frames')
   mode.add_argument('--stage-model', action='store_true', help='Fetch the signed-manifest ONNX to protected DATA only')
 
   parser.add_argument('--tactic128', action='store_true', help='Isolated 3-frame comparison with a 128 MiB tactic DRAM limit')
   args = parser.parse_args()
-  if args.tactic128 and (args.stage_model or args.frames != 3):
+  if args.tactic128 and (args.stage_model or args.parser_memory_only or args.frames != 3):
     parser.error('--tactic128 requires a three-frame offline trial')
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   if args.stage_model:
     from openpilot.tools.jetson.carrot_external_stage import stage_model
     print(json.dumps(stage_model(ROOT, guard), indent=2))
     return 0
-  result = trial(guard, external_frames=args.frames, external_tactic128=args.tactic128,
+  result = trial(guard, external_frames=None if args.parser_memory_only else args.frames,
+                 external_parser_only=args.parser_memory_only, external_tactic128=args.tactic128,
                  on_progress=lambda message: print(message, flush=True))
   print(json.dumps(result, ensure_ascii=False, indent=2))
-  return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed') else 1
+  return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed', 'external_parser_memory_complete') else 1
 
 
 if __name__ == '__main__':

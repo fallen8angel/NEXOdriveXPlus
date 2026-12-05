@@ -127,7 +127,7 @@ def carrot_catalog_status(root):
       except OSError:
         row['file_status'] = 'unavailable'
   rows = {}
-  for frames in ('3', '3-tactic128', '140'):
+  for frames in ('3', '3-tactic128', '140', 'parser-memory'):
     path = cache / f'nexo-carrot-light-speed-2-{frames}-result.json'
     result = record(path) if not path.is_symlink() and path.is_file() else {}
     if result:
@@ -135,7 +135,8 @@ def carrot_catalog_status(root):
         'state', 'phase', 'elapsed_s', 'candidate_progress', 'cpu_reference', 'trt_build', 'gpu_replay', 'error', 'minimum_memory_available_bytes',
         'maximum_device_gpu_load_pct_sampled', 'phase_memory', 'gpu_inference_verified', 'gpu_parity_verified',
         'stop_reason', 'phase_handoffs', 'after_cleanup_available_bytes', 'builder_profile', 'builder_checkpoints', 'boot_id', 'observed_monotonic',
-        'tactic_dram_mib', 'maximum_worker_rss_bytes_observed') if k in result}
+        'tactic_dram_mib', 'maximum_worker_rss_bytes_observed', 'builder_rss_samples', 'maximum_builder_rss_bytes_sampled',
+        'parser_only', 'parser_memory', 'engine_build_attempted', 'after_cleanup_memory') if k in result}
   return {**status, 'ok': True, 'recorded_trials': rows, 'production_activation_allowed': False}
 
 
@@ -152,6 +153,12 @@ def offline_stage(receipt, frames, built, boot_id, now):
         and receipt.get('stop_reason') == 'builder_worker_failed'):
       return 'engine_build_failed'
     return 'trial_stopped'
+  if frames == 0:
+    if (state == 'external_parser_memory_complete' and receipt.get('parser_only') is True
+        and receipt.get('engine_build_attempted') is False and not built and receipt.get('gpu_inference_verified') is False
+        and (receipt.get('parser_memory') or {}).get('state') == 'parser_memory_probe_complete'):
+      return 'parser_measured'
+    return 'unverified'
   replay = receipt.get('gpu_replay') or {}
   if built and receipt.get('gpu_inference_verified') is True and replay.get('frames') == frames:
     failures = replay.get('outside_tolerance')
@@ -238,8 +245,9 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
   expected_sha = next((row['onnx_sha256'] for row in catalog.get('candidates', []) if row['id'] == 'light-speed-2'), None)
   boot_id = _safe_text(Path('/proc/sys/kernel/random/boot_id')).strip()
   for n, receipt in catalog.get('recorded_trials', {}).items():
-    frames = 3 if n == '3-tactic128' else int(n)
+    frames = 0 if n == 'parser-memory' else 3 if n == '3-tactic128' else int(n)
     if (not expected_sha or receipt.get('model_sha256') != expected_sha or receipt.get('candidate') != 'light-speed-2'
+        or (n == 'parser-memory' and receipt.get('parser_only') is not True)
         or receipt.get('requested_frames') != frames or (n == '3-tactic128' and receipt.get('tactic_dram_mib') != 128)):
       light[n] = {'state': 'receipt_identity_unverified'}
       continue
@@ -247,6 +255,8 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
     build = receipt.get('trt_build') or {}
     light[n] = {**{k: receipt.get(k) for k in ('state', 'phase', 'gpu_inference_verified', 'gpu_parity_verified',
                   'minimum_memory_available_bytes', 'maximum_device_gpu_load_pct_sampled', 'elapsed_s', 'error')},
+                'builder_rss_samples': receipt.get('builder_rss_samples'), 'builder_peak_bytes': receipt.get('maximum_builder_rss_bytes_sampled'),
+                'parser_heap': (receipt.get('parser_memory') or {}).get('parser_memory_trim'),
                 'engine_build_recorded': bool(type(build.get('bytes')) is int and build['bytes'] > 0
                                               and re.fullmatch('[a-f0-9]{64}', str(build.get('sha256')))),
                 'frames_completed': replay.get('frames'), 'session_ms': replay.get('session_run_ms'),
