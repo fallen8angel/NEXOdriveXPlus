@@ -353,6 +353,26 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
       'original_checker_passed', 'local_function_count', 'training_info_count', 'local_functions_inlined')}
     research['comma_onnx_audit_record'].update(
       node_count=contract.get('node_count'), inputs=contract.get('inputs'), outputs=contract.get('outputs'))
+  from openpilot.tools.jetson import comma_onnx_partial
+  partial_path = root / 'cache' / comma_onnx_partial.RECEIPT
+  partial = record(partial_path, 65536) if not partial_path.is_symlink() and partial_path.is_file() else {}
+  if (partial.get('scope') == 'pinned_onnx_single_node_synthetic_only' and partial.get('sha256') == COMMA_SHA
+      and partial.get('source_commit') == COMMA_COMMIT and partial.get('nbytes') == COMMA_BYTES
+      and partial.get('pinned_tinygrad_commit') == TINYGRAD_COMMIT
+      and all(partial.get(k) is False for k in ('production_activation_allowed', 'vehicle_control_enabled',
+              'production_engine_published', 'gpu_inference_verified', 'gpu_parity_verified',
+              'whole_model_verified', 'backend_compatibility_verified'))):
+    meta, gpu = partial.get('partial_reference'), partial.get('partial_gpu')
+    valid = comma_onnx_partial.valid_gpu(meta, gpu)
+    summary = {k: partial.get(k) for k in ('state', 'model_identity_verified', 'error',
+                 'minimum_available_bytes', 'after_cleanup_available_bytes')}
+    summary['partial_node_parity_verified'] = (valid and partial.get('state') == 'partial_node_parity_passed'
+                                               and gpu['outside_tolerance'] == 0)
+    if comma_onnx_partial.valid_reference(meta):
+      summary['reference'] = {k: meta.get(k) for k in ('operation','node_index','input_shape','output_shape','estimated_macs')}
+    if valid:
+      summary['gpu'] = {k: gpu[k] for k in ('mean_ms','outside_tolerance','max_abs_error','max_tolerance_ratio')}
+    research['comma_onnx_partial_record'] = summary
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,
