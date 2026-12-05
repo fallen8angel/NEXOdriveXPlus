@@ -355,12 +355,12 @@ def audit(root, guard, *, partial=False):
         elif target.exists() or target.is_symlink():
           hash_file(target, check)
         else:
-          partial = stage / 'model.onnx'
-          download(partial, check)
-          hash_file(partial, check)
+          downloaded = stage / 'model.onnx'
+          download(downloaded, check)
+          hash_file(downloaded, check)
           check()
-          partial.chmod(0o400)
-          os.link(partial, target)  # no overwrite, same protected filesystem
+          downloaded.chmod(0o400)
+          os.link(downloaded, target)  # no overwrite, same protected filesystem
         if not partial:
           result['model_identity_verified'] = True
           report = stage / 'contract.json'
