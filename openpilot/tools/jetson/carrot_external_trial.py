@@ -118,12 +118,13 @@ def parser_study(vendor, patched, stage):
                           measure=lambda: measure_heap_trim(snapshot=builder_memory_snapshot))
 
 
-def _phase(role, release, source, spec, stage, frames, tactic_mib=256):
+def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mode=None):
   from openpilot.tools.jetson.nexo_n16_trt_trial import _vendor, prepare_onnx_separately, digest
   from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import save_arrays, load_arrays, compare_array, POLICY
   from openpilot.tools.jetson.carrot_external_replay import replay
   sys.path.insert(0, str(release / 'carrot-server/third_party/jetlink'))
-  plan = stage / 'research.plan'
+  cold = role in ('trt_cold', 'replay_cold')
+  plan = stage / ('cold.plan' if cold else 'research.plan')
   try:
     def progress(frame):
       if frame == 0 or (frame + 1) % 10 == 0 or frame + 1 == frames:
@@ -144,7 +145,7 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256):
       patched = stage / 'patched.onnx'
       prepare_onnx_separately(source, patched, strip_tinygrad_ops)
       result = {'sha256': digest(patched)}
-    elif role in ('trt_build', 'parser_memory'):
+    elif role in ('trt_cold', 'trt_build', 'parser_memory'):
       from openpilot.tools.jetson.nexo_n16_trt_memory import bounded_vendor_builder
       patched = stage / 'patched.onnx'
       if digest(patched) != read_report(stage / 'onnx_prepatch.json')['sha256']:
@@ -167,17 +168,27 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256):
           # internal progress threads must not create their own CUDA context.
           if phase == 'parse':
             events[-1].update(builder_memory_snapshot())
-          save_json(stage / 'builder-checkpoints.json', {'events': events})
+          save_json(stage / ('cold-checkpoints.json' if cold else 'builder-checkpoints.json'), {'events': events})
+      opt_level = 3 if cache_mode else 0
       def verified():
-        save_json(stage / 'builder-profile.json', {'tactic_dram_mib': tactic_mib, 'serialized_build_entered': True,
-                                                  'before_serialization': builder_memory_snapshot()})
+        if cache_mode and read_report(stage / ('timing-cold.json' if cold else 'timing-seed.json')).get('accepted') is not True:
+          raise RuntimeError('No accepted timing seed before serialization')
+        save_json(stage / ('cold-profile.json' if cold else 'builder-profile.json'),
+                  {'optimization_level': opt_level, 'tactic_dram_mib': tactic_mib, 'serialized_build_entered': True,
+                   'before_serialization': builder_memory_snapshot()})
       with bounded_vendor_builder(vendor, tactic_mib, allow_low_memory=True, no_compilation_cache=True,
                                   allow_tighter_tactic=tactic_mib == 128, on_verified=verified):
-        vendor.build_engine(source, plan, report=mark, fp16=True, optimization_level=0, workspace=256 << 20)
+        options = dict(report=mark, fp16=True, optimization_level=opt_level, workspace=256 << 20)
+        if cache_mode:
+          from openpilot.tools.jetson.carrot_external_timing import build_cached
+          seed = None if cold else read_report(stage / 'timing-seed.json')
+          build_cached(vendor, source, plan, seed, builder_memory_snapshot, **options)
+        else:
+          vendor.build_engine(source, plan, **options)
       result = {'sha256': digest(plan), 'bytes': plan.stat().st_size}
-    elif role == 'gpu_replay':
+    elif role in ('gpu_replay', 'replay_cold'):
       from jetlink.server.backends.trt.engine import TrtEngine
-      build = read_report(stage / 'trt_build.json')
+      build = read_report(stage / ('trt_cold.json' if cold else 'trt_build.json'))
       if plan.stat().st_size != build['bytes'] or digest(plan) != build['sha256']:
         raise ValueError('Private plan changed before GPU execution')
       failed, maxima = 0, {}
@@ -215,7 +226,7 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256):
     raise
 
 
-def worker(root, release, stage, frames, tactic_mib=256):
+def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None):
   os.setsid()
   os.nice(5)
   os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
@@ -227,8 +238,15 @@ def worker(root, release, stage, frames, tactic_mib=256):
     source = source_path(root, spec)
     status.update(upstream_commit=catalog['commit'], model_sha256=spec['sha256'], candidate=MODEL_ID,
                   vendor_commit=verify_whole_vendor(release))
+    if cache_mode == 'existing':
+      from openpilot.tools.jetson.carrot_external_timing import snapshot_seed
+      status['phase'] = 'timing_seed_preflight'
+      save_json(stage / 'result.json', status)
+      snapshot_seed(root, stage)
     handoffs = {}
     roles = ('onnx_prepatch', 'parser_memory') if frames is None else PHASES
+    if cache_mode == 'pair':
+      roles = ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'gpu_replay')
     for role in roles:
       status['phase'] = role
       save_json(stage / 'result.json', status)
@@ -238,9 +256,12 @@ def worker(root, release, stage, frames, tactic_mib=256):
       if handoffs[role]['before_spawn_available_bytes'] < MEMORY_FLOOR:
         status['stop_reason'] = 'host_memory_guard'
         raise RuntimeError('Stage entry below the 2 GiB memory reserve')
-      job = multiprocessing.get_context('spawn').Process(target=_phase, args=(role, release, source, spec, stage, frames, tactic_mib))
+      phase_args = (role, release, source, spec, stage, frames, tactic_mib)
+      if cache_mode and role in ('trt_build', 'trt_cold'):
+        phase_args += (cache_mode,)
+      job = multiprocessing.get_context('spawn').Process(target=_phase, args=phase_args)
       job.start()
-      if role in ('trt_build', 'parser_memory'):
+      if role in ('trt_cold', 'trt_build', 'parser_memory'):
         status['builder_pid'] = job.pid
         save_json(stage / 'result.json', status)
       job.join()
@@ -251,6 +272,11 @@ def worker(root, release, stage, frames, tactic_mib=256):
       if job.exitcode != 0:
         raise RuntimeError(read_report(stage / 'phase-error.json').get('error') or f'{role} exited {job.exitcode}')
       status[role] = read_report(stage / (role + '.json'))
+      if role == 'replay_cold':
+        (stage / 'cold.plan').unlink()  # Keep CPU reference and seed only for the matched warm run.
+        if not read_report(stage / 'timing-seed.json').get('sha256'):
+          status['phase'] = 'timing_seed_preflight'
+          raise RuntimeError('Cold engine completed without a usable timing cache; warm build stopped')
     if source_path(root, spec) != source:
       raise ValueError('Source changed during candidate trial')
     if frames is None:
@@ -259,12 +285,15 @@ def worker(root, release, stage, frames, tactic_mib=256):
       status.update(state='external_parser_memory_complete', phase='parser_memory_complete')
     else:
       gpu = status['gpu_replay']
-      status.update(state='candidate_accuracy_failed' if gpu['outside_tolerance'] else
+      if cache_mode == 'pair' and status['replay_cold']['input_sequence_sha256'] != gpu['input_sequence_sha256']:
+        raise ValueError('Cold/warm replay inputs differ')
+      outside = gpu['outside_tolerance'] or status.get('replay_cold', {}).get('outside_tolerance', 0)
+      status.update(state='candidate_accuracy_failed' if outside else
                     'candidate_parity_passed' if gpu['numerical_parity_verified'] else 'candidate_short_match',
                     phase='offline_replay_complete', gpu_inference_verified=True,
                     gpu_parity_verified=gpu['numerical_parity_verified'])
   except Exception as error:
-    if status['phase'] == 'trt_build' and 'stop_reason' not in status:
+    if status['phase'] in ('trt_build', 'trt_cold') and 'stop_reason' not in status:
       status['stop_reason'] = 'builder_worker_failed'
     status.update(state='failed', error=f'{type(error).__name__}: {error}'[:700])
   save_json(stage / 'result.json', status)
@@ -279,19 +308,22 @@ def main():
   mode = parser.add_mutually_exclusive_group()
   mode.add_argument('--frames', type=int, choices=(3, 140), default=3)
   mode.add_argument('--parser-memory-only', action='store_true', help='Measure the isolated parser without building an engine or replaying frames')
+  mode.add_argument('--timing-cache-pair', action='store_true', help='Compare OPT3 cold and warm builds in separate scratch workers')
+  mode.add_argument('--seeded-timing-cache', action='store_true', help='Three synthetic frames using a required, read-only local timing seed')
   mode.add_argument('--stage-model', action='store_true', help='Fetch the signed-manifest ONNX to protected DATA only')
 
   parser.add_argument('--tactic128', action='store_true', help='Isolated 3-frame comparison with a 128 MiB tactic DRAM limit')
   args = parser.parse_args()
-  if args.tactic128 and (args.stage_model or args.parser_memory_only or args.frames != 3):
+  if args.tactic128 and (args.stage_model or args.parser_memory_only or args.seeded_timing_cache or args.timing_cache_pair or args.frames != 3):
     parser.error('--tactic128 requires a three-frame offline trial')
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   if args.stage_model:
     from openpilot.tools.jetson.carrot_external_stage import stage_model
     print(json.dumps(stage_model(ROOT, guard), indent=2))
     return 0
+  cache_mode = 'existing' if args.seeded_timing_cache else 'pair' if args.timing_cache_pair else None
   result = trial(guard, external_frames=None if args.parser_memory_only else args.frames,
-                 external_parser_only=args.parser_memory_only, external_tactic128=args.tactic128,
+                 external_parser_only=args.parser_memory_only, external_tactic128=args.tactic128, external_cache_mode=cache_mode,
                  on_progress=lambda message: print(message, flush=True))
   print(json.dumps(result, ensure_ascii=False, indent=2))
   return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed', 'external_parser_memory_complete') else 1
