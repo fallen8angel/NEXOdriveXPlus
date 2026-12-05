@@ -1,0 +1,300 @@
+"""Explicit offline acquisition and structural audit of the pinned Comma ONNX, never inference."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+from openpilot.tools.jetson.comma_research_audit import COMMA_COMMIT, COMMA_SHA, COMMA_BYTES, TINYGRAD_COMMIT, safety
+from openpilot.tools.jetson.comma_tinygrad_smoke import ROOT, LAB_NAME, DISK_RESERVE, run_child, extract_source, valid_clang_baseline, CLANG_RECEIPT
+from openpilot.tools.jetson.comma_tinygrad_neural import RECEIPT as NEURAL_RECEIPT, valid_report
+from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes, read_report, save_json
+from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN, RUNTIME_FLOOR
+
+RECEIPT = 'nexo-comma-onnx-audit.json'
+MODEL_URL = ('https://media.githubusercontent.com/media/commaai/openpilot/' + COMMA_COMMIT
+             + '/openpilot/selfdrive/modeld/models/driving_supercombo.onnx')
+HOSTS = frozenset(('media.githubusercontent.com', 'raw.githubusercontent.com', 'objects.githubusercontent.com'))
+REPORT_LIMIT = 262144
+
+
+def check_url(url):
+  parsed = urllib.parse.urlparse(url)
+  if (parsed.scheme != 'https' or parsed.hostname not in HOSTS or parsed.username is not None
+      or parsed.password is not None or parsed.port not in (None, 443)):
+    raise ValueError('Unreviewed ONNX download destination')
+
+
+class Redirect(urllib.request.HTTPRedirectHandler):
+  def redirect_request(self, req, fp, code, msg, headers, newurl):
+    check_url(newurl)
+    return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def hash_file(path, check):
+  if path.is_symlink() or not stat.S_ISREG(path.stat().st_mode) or path.stat().st_size != COMMA_BYTES:
+    raise ValueError('Expected exact pinned ONNX size; no symlinks or LFS pointers')
+  digest = hashlib.sha256()
+  with path.open('rb') as source:
+    while chunk := source.read(1024**2):
+      digest.update(chunk)
+      check()
+  if digest.hexdigest() != COMMA_SHA:
+    raise ValueError('Pinned ONNX SHA256 mismatch')
+
+
+def download(target, check):
+  check_url(MODEL_URL)
+  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), Redirect())
+  count = 0
+  digest = hashlib.sha256()
+  with opener.open(MODEL_URL, timeout=8) as response, target.open('xb') as out:
+    check_url(response.geturl())
+    while chunk := response.read(1024**2):
+      count += len(chunk)
+      if count > COMMA_BYTES:
+        raise ValueError('ONNX exceeds pinned size')
+      digest.update(chunk)
+      out.write(chunk)
+      check()
+    if count != COMMA_BYTES or digest.hexdigest() != COMMA_SHA:
+      raise ValueError('ONNX size or SHA256 mismatch')
+    out.flush()
+    os.fsync(out.fileno())
+
+
+def neural_ready(clang, neural):
+  if not valid_clang_baseline(clang) or not isinstance(neural, dict):
+    return False
+  evidence = neural.get('neural_operations')
+  return (neural.get('state') == 'synthetic_neural_ops_passed'
+          and neural.get('scope') == 'synthetic_neural_ops_only'
+          and neural.get('pinned_tinygrad_commit') == TINYGRAD_COMMIT
+          and neural.get('compiler_profile') == 'host-clang'
+          and neural.get('neural_ops_verified') is True
+          and all(neural.get(k) is False for k in (*safety(), 'whole_model_verified'))
+          and valid_report(evidence) and all(row['outside_tolerance'] == 0 for row in evidence['cases']))
+
+
+# Independent ONNX parser: no Tinygrad graph runner, no inference session,
+# no external tensor files, no unpickling. The parent monitors memory.
+INSPECT = r"""
+import collections, hashlib, json, pathlib, sys
+import onnx
+from onnx.external_data_helper import uses_external_data
+p = pathlib.Path(sys.argv[1])
+raw = p.read_bytes()
+if len(raw) != int(sys.argv[2]) or hashlib.sha256(raw).hexdigest() != sys.argv[3]:
+  raise ValueError('ONNX identity changed')
+model = onnx.load_model_from_string(raw)
+del raw
+if model.functions or model.training_info:
+  raise ValueError('Local functions/training graphs require separate review')
+opsets = {}
+for item in model.opset_import:
+  domain = item.domain or 'ai.onnx'
+  if domain in opsets or item.version <= 0:
+    raise ValueError('Invalid opset imports')
+  opsets[domain] = item.version
+counts = collections.Counter()
+nested = 0
+initializers = 0
+def tensor(t):
+  if uses_external_data(t) or t.external_data:
+    raise ValueError('External tensor data prohibited')
+def graph(g, depth=0):
+  global nested, initializers
+  if depth > 16:
+    raise ValueError('Graph nesting exceeds audit bound')
+  nested += int(depth > 0)
+  initializers += len(g.initializer) + len(g.sparse_initializer)
+  for t in g.initializer: tensor(t)
+  for t in g.sparse_initializer: tensor(t.values); tensor(t.indices)
+  for n in g.node:
+    domain = n.domain or 'ai.onnx'
+    if domain not in opsets: raise ValueError('Missing opset import')
+    counts[(domain, n.op_type, opsets[domain])] += 1
+    if sum(counts.values()) > 50000: raise ValueError('Node audit bound exceeded')
+    for a in n.attribute:
+      if a.HasField('t'): tensor(a.t)
+      for t in a.tensors: tensor(t)
+      if a.HasField('sparse_tensor'): tensor(a.sparse_tensor.values); tensor(a.sparse_tensor.indices)
+      for t in a.sparse_tensors: tensor(t.values); tensor(t.indices)
+      if a.HasField('g'): graph(a.g, depth+1)
+      for g2 in a.graphs: graph(g2, depth+1)
+graph(model.graph)
+onnx.checker.check_model(model, full_check=True)
+def interface(values):
+  rows = []
+  for v in values:
+    if not v.type.HasField('tensor_type'): raise ValueError('Non-tensor interface')
+    t = v.type.tensor_type
+    dims = [d.dim_value if d.HasField('dim_value') else d.dim_param or None for d in t.shape.dim]
+    if not t.HasField('shape'): raise ValueError('Unknown tensor rank')
+    rows.append(dict(name=v.name,dtype=onnx.TensorProto.DataType.Name(t.elem_type),shape=dims))
+  if not rows or len({r['name'] for r in rows}) != len(rows): raise ValueError('Invalid interface')
+  return rows
+print(json.dumps(dict(onnx_version=onnx.__version__, ir_version=model.ir_version,
+  inputs=interface(model.graph.input), outputs=interface(model.graph.output),
+  opsets=opsets, node_count=sum(counts.values()), initializer_count=initializers,
+  nested_graphs=nested, operators=[dict(domain=d,op=o,version=v,count=c) for (d,o,v),c in sorted(counts.items())],
+  metadata_keys=sorted(x.key for x in model.metadata_props))))
+"""
+
+# Registry selection only. No model loaded by Tinygrad and no GPU context
+# explicitly opened. CPU target is set before the pinned package import.
+REGISTRY = r"""
+import json, os, pathlib, sys
+os.environ['DEV'] = 'CPU:CLANG'
+os.environ['HCQ_RUNTIME_DEV'] = 'CPU:CLANG'
+sys.path.insert(0, sys.argv[1])
+import tinygrad
+from tinygrad.nn.onnx import OnnxRunner, Domain, OpSetId, onnx_ops
+if not pathlib.Path(tinygrad.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]).resolve()):
+  raise ValueError('Unexpected Tinygrad source')
+runner = OnnxRunner.__new__(OnnxRunner)
+runner.onnx_ops = onnx_ops
+rows = json.loads(pathlib.Path(sys.argv[2]).read_text())['operators']
+for row in rows:
+  try:
+    runner._select_op(row['op'], OpSetId(Domain.from_onnx(row['domain']), row['version']))
+    row['registered'] = True
+  except (NotImplementedError, ValueError) as exc:
+    row['registered'] = False
+    row['reason'] = str(exc)[:300]
+print(json.dumps(rows))
+"""
+
+
+def validate_registry(contract, rows):
+  expected = contract['operators']
+  if not isinstance(rows, list) or len(rows) != len(expected) or not rows:
+    raise ValueError('Incomplete registry result')
+  for original, row in zip(expected, rows, strict=True):
+    if not isinstance(row, dict) or any(row.get(k) != original[k] for k in ('domain','op','version','count')):
+      raise ValueError('Registry operator evidence mismatch')
+    if type(row.get('registered')) is not bool:
+      raise ValueError('Missing registry status')
+  if sum(r['count'] for r in rows) != contract['node_count']:
+    raise ValueError('Registry node count mismatch')
+  return [r for r in rows if not r['registered']]
+
+
+def audit(root, guard):
+  from openpilot.tools.jetson.carrot_external_stage import protected_data
+  if guard() is not True:
+    raise RuntimeError('Verified Offroad and external AI OFF required')
+  protected_data(root)
+  cache = root / 'cache'
+  lab = cache / LAB_NAME
+  if cache.is_symlink() or lab.is_symlink() or cache.stat().st_dev != root.stat().st_dev:
+    raise ValueError('Unsafe research directory')
+  if not lab.is_dir() or lab.stat().st_dev != cache.stat().st_dev or lab.stat().st_uid != os.getuid() or lab.stat().st_mode & 0o022:
+    raise ValueError('Private existing research environment required')
+  config = root / 'updates/nexo-ncm.json'
+  original = config.read_bytes()
+  settings = json.loads(original)
+  if settings.get('display_only') is not True or settings.get('transport') != 'ncm-tcp':
+    raise ValueError('Display Only NCM required')
+  release = (root / 'current').resolve(strict=True)
+  deadline, last_remote = time.monotonic()+600, 0.
+  minimum = START_MIN
+  result = dict(state='failed', scope='pinned_onnx_structure_registry_only', source_commit=COMMA_COMMIT,
+                pinned_tinygrad_commit=TINYGRAD_COMMIT, sha256=COMMA_SHA, nbytes=COMMA_BYTES,
+                model_identity_verified=False, onnx_contract_verified=False, registry_checked=False,
+                backend_compatibility_verified=False, whole_model_verified=False, **safety())
+
+  def check():
+    nonlocal minimum, last_remote
+    available = meminfo_bytes().get('MemAvailable_bytes', 0)
+    minimum = min(minimum, available)
+    if (available < RUNTIME_FLOOR or shutil.disk_usage(cache).free < DISK_RESERVE
+        or time.monotonic() >= deadline or config.read_bytes() != original
+        or (root / 'current').resolve() != release):
+      raise RuntimeError('Memory, disk, deadline or installation guard stopped audit')
+    if time.monotonic()-last_remote >= 1:
+      if guard.live_state() is not True:
+        raise RuntimeError('Offroad guard stopped audit')
+      last_remote = time.monotonic()
+
+  fd = os.open(cache / 'nexo-engine-preparation.lock', os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
+  with os.fdopen(fd,'r+b') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+      minimum = meminfo_bytes().get('MemAvailable_bytes',0)
+      if minimum < START_MIN:
+        raise RuntimeError('6.5 GiB initial memory reserve required')
+      check()
+      if not neural_ready(read_report(cache / CLANG_RECEIPT), read_report(cache / NEURAL_RECEIPT)):
+        raise RuntimeError('Successful local Clang and neural operation receipts required')
+      source = lab / 'tinygrad-source'
+      python = lab / 'python/bin/python3.11'
+      if source.is_symlink() or not (source / '.git').is_dir() or (source / '.git').is_symlink() or not python.is_file():
+        raise ValueError('Pinned research environment missing')
+      target = lab / (COMMA_SHA+'.onnx')
+      with tempfile.TemporaryDirectory(prefix='onnx-audit-',dir=lab) as temp:
+        stage = Path(temp)
+        if target.exists() or target.is_symlink():
+          hash_file(target, check)
+        else:
+          partial = stage / 'model.onnx'
+          download(partial, check)
+          hash_file(partial, check)
+          check()
+          partial.chmod(0o400)
+          os.link(partial, target)  # no overwrite, same protected filesystem
+        result['model_identity_verified'] = True
+        report = stage / 'contract.json'
+        run_child([sys.executable, '-I', '-B', '-c', INSPECT, str(target), str(COMMA_BYTES), COMMA_SHA],
+                  report, stage, check, max_bytes=REPORT_LIMIT)
+        contract = json.loads(report.read_text())
+        result.update(onnx_contract_verified=True, contract=contract)
+        archive = stage / 'source.tar'
+        run_child(['/usr/bin/git','-C',str(source),'archive','--format=tar',TINYGRAD_COMMIT,'tinygrad'],
+                  archive,stage,check)
+        extract_source(archive,stage)
+        registry = stage / 'registry.json'
+        run_child([str(python),'-I','-B','-S','-c',REGISTRY,str(stage),str(report)],registry,stage,check,max_bytes=REPORT_LIMIT)
+        rows = json.loads(registry.read_text())
+        missing = validate_registry(contract, rows)
+        check()
+        result.update(state='onnx_registry_audited', registry_checked=True,
+                      registered_operator_kinds=len(rows)-len(missing), operator_kinds=len(rows),
+                      unregistered_operators=missing, all_operators_registered=not missing)
+    except Exception as error:
+      result['error'] = str(error)[:800]
+      if hasattr(error,'stderr_tail'): result['worker_stderr_tail'] = error.stderr_tail
+    result['minimum_available_bytes'] = minimum
+    result['after_cleanup_available_bytes'] = meminfo_bytes().get('MemAvailable_bytes')
+    save_json(cache / RECEIPT,result)
+  return result
+
+
+def main():
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument('--run', action='store_true', required=True)
+  parser.add_argument('--comma-ssh', required=True)
+  parser.add_argument('--identity-file')
+  args = parser.parse_args()
+  from openpilot.tools.jetson.ssh_preflight import CommaGuard
+  try:
+    result = audit(ROOT,CommaGuard(args.comma_ssh,args.identity_file,ROOT))
+  except Exception as error:
+    result = dict(state='blocked',error=str(error)[:800],**safety())
+  print(json.dumps(result,indent=2,ensure_ascii=False))
+  return 0 if result['state'] == 'onnx_registry_audited' else 1
+
+
+if __name__ == '__main__':
+  raise SystemExit(main())
