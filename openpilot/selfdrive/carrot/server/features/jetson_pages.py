@@ -972,12 +972,18 @@ $('offroadSystem').onclick=async()=>{
       const partial=research.comma_onnx_partial_record;
       if(partial){
         lines.push('콤마 공식 모델 단일 노드(합성 입력) · '+partial.state
-          +' · '+(partial.reference?.operation??'미확인')+' · 노드 '+(partial.reference?.node_index??'미확인')
+          +' · '+(partial.reference?.operation??'미확인')+' '+(partial.reference?.dtype??'')+' · 노드 '+(partial.reference?.node_index??'미확인')
           +' · CPU/GPU 일치 '+yes(partial.partial_node_parity_verified)
           +' · 평균 '+(partial.gpu?.mean_ms??'미측정')+'ms'
           +' · 허용오차 초과 '+(partial.gpu?.outside_tolerance??'미측정')
           +' · RAM 최저 '+mib(partial.minimum_available_bytes)
           +' · 전체 모델 미검증'+(partial.error?' · '+partial.error:''));
+        const inventory=partial.candidate_diagnostics;
+        if(inventory){
+          lines.push('부분 추론 후보 '+(inventory.eligible_candidates??'미확인')+'/'+(inventory.candidate_count??'미확인')
+            +' · 가중치 자료형 '+JSON.stringify(inventory.initializer_dtypes??{})
+            +' · 제외 사유 '+JSON.stringify(inventory.rejection_counts??{}));
+        }
       }
       const comparison=research.light2_memory_comparison;
       for(const [profile,row] of Object.entries(comparison?.records||{})){
