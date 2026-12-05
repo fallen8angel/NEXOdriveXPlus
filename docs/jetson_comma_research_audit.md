@@ -255,3 +255,38 @@ published or executed; numerical equivalence and GPU compatibility remain
 unverified. Expansion/checker failure retains the structural inventory and
 reports an explicit review-required state. Existing guards and production
 settings are unchanged. Real-model expansion is not yet bench-tested.
+
+
+## Actual-weight single-node synthetic trial
+
+The user-reported physical audit at f5a9b5fe passed the original and
+expanded checker with 440 nodes, 351 initializers and all 26 operator
+kinds registered. One unused org.tinygrad Contiguous definition was
+present; no local calls or training graphs were observed. Input and
+output contracts differ from the existing NEXO model. This is structural
+evidence only, not runtime or numerical equivalence.
+
+After updating both devices, on the disconnected bench explicitly run:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_onnx_audit --run --partial --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+The prior pinned structural and Clang/neural receipts are required and
+the original model is rehashed. Select the lowest estimated MAC count
+eligible FP32 Conv or Gemm with statically inferred activation/output
+shapes and exact original initializer protos. Bounds: 262144 input/output
+elements each, 1048576 weight elements, 32 million estimated MACs,
+8 MiB partial model. No candidate means blocked rather than inventing
+shapes or replacing weights. An isolated ONNX ReferenceEvaluator child
+computes a finite nonzero reference from deterministic synthetic input.
+The separate Tinygrad child loads the extracted one-node graph with
+explicit Clang/CUDA SM87, verifies fixture hashes and compares every
+output in two warmups and five measured samples, using atol 1e-4 and
+rtol 1e-3 (research-only tolerance). Timings include input construction,
+graph dispatch, synchronization and readback. They are not whole-model
+or kernel timings. A single node can pass without establishing any
+other node's runtime compatibility. All temporary tensors and partial
+model files are removed; only separate receipt nexo-comma-onnx-partial.json
+remains. The existing 6.5 GiB start, 2 GiB floor, 4 GiB disk, 600-second
+deadline, protected DATA, Offroad/external-AI-off and lock remain intact.
+No inference with actual camera frames, no vehicle control, no model
+installation or selection. Physical GPU execution remains untested.
