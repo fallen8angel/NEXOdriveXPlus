@@ -960,6 +960,13 @@ $('offroadSystem').onclick=async()=>{
             +' · 허용오차 초과 '+row.outside_tolerance+' · 최대 절대오차 '+row.max_abs_error);
         }
       }
+      const onnx=research.comma_onnx_audit_record;
+      if(onnx){
+        lines.push('콤마 공식 ONNX (저장 기록) · '+onnx.state+' · 파일 무결성 '+yes(onnx.model_identity_verified)
+          +' · 구조 검사 '+yes(onnx.onnx_contract_verified)+' · 노드 '+(onnx.node_count??'미확인')
+          +' · Tinygrad 등록 연산 '+(onnx.registered_operator_kinds??'미확인')+'/'+(onnx.operator_kinds??'미확인')
+          +' · 실제 GPU 호환성 미검증'+(onnx.error?' · '+onnx.error:''));
+      }
       const comparison=research.light2_memory_comparison;
       for(const [profile,row] of Object.entries(comparison?.records||{})){
         lines.push('Light speed 2 '+profile+' · '+row.state+' · 빌더 RSS 최대 '+mib(row.peak_builder_rss_bytes)
