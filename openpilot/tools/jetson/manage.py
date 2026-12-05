@@ -349,7 +349,8 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
     contract = contract if isinstance(contract, dict) else {}
     research['comma_onnx_audit_record'] = {k: audit.get(k) for k in (
       'state', 'model_identity_verified', 'onnx_contract_verified', 'registry_checked',
-      'registered_operator_kinds', 'operator_kinds', 'all_operators_registered', 'error')}
+      'registered_operator_kinds', 'operator_kinds', 'all_operators_registered', 'error',
+      'original_checker_passed', 'local_function_count', 'training_info_count', 'local_functions_inlined')}
     research['comma_onnx_audit_record'].update(
       node_count=contract.get('node_count'), inputs=contract.get('inputs'), outputs=contract.get('outputs'))
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
