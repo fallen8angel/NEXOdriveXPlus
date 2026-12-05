@@ -195,3 +195,37 @@ in the 7000 read-only diagnosis. A passed report requires all four cases
 with zero out-of-tolerance values. The official ONNX candidate remains
 unexecuted; whole-model parity, throughput and controlled TensorRT
 comparison are later tasks, not established by these tests.
+
+
+## Pinned official ONNX structure and operator registry audit
+
+User-reported physical bench result on 128d65385672d7ec71149a0af48b60e2412986fd:
+all four synthetic neural cases passed with zero maximum absolute error and
+zero out-of-tolerance values. FP32/FP16 matmul means 53.338/62.078 ms;
+FP32/FP16 convolution-ReLU means 17.285/20.583 ms. The minimum available
+RAM was 7044366336 bytes; swap use and failed services were zero. These
+small synthetic tests include setup and transfer, not model throughput.
+
+After updating both devices, on the disconnected bench run explicitly:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_onnx_audit --run --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+The exact official Git LFS pointer was reviewed at the pinned Comma
+commit c06483b9696e1ba6996c3b4cd52db84259ad91a1. Acquisition uses its
+commit-specific media URL and verifies 69699272 bytes and SHA256
+962396e7909556af6a9c7bfb7ad6db01a8d2c8da0760379eb71efda004cb3548.
+Actual media delivery is not yet bench-tested. Existing verified files
+are reused; incorrect files are not overwritten. The independent ONNX
+checker reports interfaces, opsets, initializers and nested operator
+counts; external tensors and local functions/training graphs are rejected.
+The pinned Tinygrad registry is checked using its actual selector in a
+separate CPU-targeted process. Registry availability is not proof of
+correct execution, supported attributes, memory feasibility or GPU parity.
+No model inference, pickle loading or activation occurs.
+
+The existing Offroad/external-AI-off, Display Only, protected DATA, memory,
+disk and exclusive lock guards apply with a 600-second audit deadline.
+Both successful local synthetic receipts are required. The private cache
+holds the verified ONNX and the separate nexo-comma-onnx-audit.json receipt;
+the 7000 page only reads its summary. Full-model and partial execution
+remain subsequent research, subject to the actual audit results.
