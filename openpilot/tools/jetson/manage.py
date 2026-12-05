@@ -298,7 +298,11 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                 'builder_checkpoints': receipt.get('builder_checkpoints'), 'offline_frame_with_observer_ms': replay.get('offline_frame_with_observer_ms'),
                 'after_cleanup_available_bytes': receipt.get('after_cleanup_available_bytes')}
     light[n]['offline_stage'] = offline_stage(receipt, frames, light[n]['engine_build_recorded'] or verified_copy, boot_id, now)
+  from openpilot.tools.jetson.comma_research_audit import platform_inventory, compare_saved_light2
+  research = platform_inventory()
+  research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
+          'comma_research': research,
           'automatic_update': automatic_update_state(service, timer, record(run_dir / 'nexo-automatic-deferred.json')),
           'clock': clock,
           'ncm': {**{k: network.get(k) for k in ('interface', 'configured_interface', 'first_ready_delay_s', 'ready_recoveries', 'error')},

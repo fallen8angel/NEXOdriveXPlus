@@ -51,7 +51,9 @@ def host_fingerprint():
 
 def process_snapshot():
   fields = meminfo_bytes(Path('/proc/self/status'), ('VmRSS', 'RssAnon', 'RssFile', 'VmSwap'))
-  fields.update(meminfo_bytes(fields=('MemAvailable', 'CmaFree')))
+  fields.update(meminfo_bytes(fields=('MemAvailable', 'CmaFree', 'Shmem', 'Cached', 'SReclaimable', 'SUnreclaim', 'SwapFree')))
+  from openpilot.tools.jetson.comma_research_audit import pss_snapshot
+  fields['pss_checkpoint'] = pss_snapshot(os.getpid())
   return fields
 
 

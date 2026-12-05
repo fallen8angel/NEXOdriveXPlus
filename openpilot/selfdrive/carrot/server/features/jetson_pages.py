@@ -924,6 +924,24 @@ $('offroadSystem').onclick=async()=>{
       '젯슨 UTC '+c.system_utc+' · RTC '+(c.rtc_date||'미확인')+' · NTP 설정 '+(c.NTP||'미확인')+' · 동기화 '+(c.NTPSynchronized||'미확인'),
       'USB-NCM '+(n.state==='waiting_interface'?'검증된 USB 인터페이스 인식 대기':(n.state||'미확인'))+' · 첫 연결 '+(n.first_ready_delay_s??'미확인')+'초 · 워커 시작 후 복구 '+(n.ready_recoveries??'미확인')+'회',
       'N16 CPU · '+cpu.state+' · '+(cpu.frames_completed??'미확인')+'/140 · 정확도 통과 '+yes(cpu.verified)];
+    const research=d.comma_research;
+    if(research){
+      const tg=research.python_packages?.tinygrad;
+      const mem=research.memory||{};
+      const mib=v=>Number.isFinite(v)?(v/1048576).toFixed(1)+' MiB':'미측정';
+      lines.push('콤마 공식 경량 모델 · '+research.candidate.nbytes+' B · 계약 검증 전',
+        'Tinygrad CUDA · '+(tg?'설치 버전 '+tg.version+' / CUDA 소스 '+yes(tg.cuda_source_present):'조회 Python에서 패키지 미확인')+' · GPU 실행 미검증',
+        '시스템 메모리 · 가용 '+mib(mem.MemAvailable_bytes)+' / 공유 '+mib(mem.Shmem_bytes)+' / CMA '+mib(mem.CmaFree_bytes));
+      const comparison=research.light2_memory_comparison;
+      for(const [profile,row] of Object.entries(comparison?.records||{})){
+        lines.push('Light speed 2 '+profile+' · '+row.state+' · 빌더 RSS 최대 '+mib(row.peak_builder_rss_bytes)
+          +' · RAM 최저 '+mib(row.min_available_bytes)+' · CMA 최저 '+mib(row.min_cma_bytes)+' · '+(row.elapsed_s??'미측정')+'초');
+      }
+      const delta=comparison?.split_minus_native;
+      if(Number.isFinite(delta?.peak_builder_rss_bytes))lines.push('기존 대비 분리 방식 RSS 차이 '+mib(delta.peak_builder_rss_bytes)
+        +' · 가용 RAM 최저 차이 '+mib(delta.min_available_bytes)+' · 통제된 A/B 아님');
+      lines.push('Tinygrad/TRT 실측 비교 미완료 · 운영 모델 변경 없음');
+    }
     for(const [key,label] of [['offline_split_gpu_validation','분할'],['offline_carrot_builder_validation','당근 빌더']]){
       const r=d.n16[key];
       lines.push('N16 GPU '+label+' · 엔진 생성 기록 좌 '+yes(r.engine_builds_recorded.left)+' / 우 '+yes(r.engine_builds_recorded.right)
