@@ -93,63 +93,159 @@ INSPECT = r"""
 import collections, hashlib, json, pathlib, sys
 import onnx
 from onnx.external_data_helper import uses_external_data
+from onnx.inliner import inline_local_functions
 p = pathlib.Path(sys.argv[1])
 raw = p.read_bytes()
 if len(raw) != int(sys.argv[2]) or hashlib.sha256(raw).hexdigest() != sys.argv[3]:
   raise ValueError('ONNX identity changed')
 model = onnx.load_model_from_string(raw)
 del raw
-if model.functions or model.training_info:
-  raise ValueError('Local functions/training graphs require separate review')
-opsets = {}
-for item in model.opset_import:
-  domain = item.domain or 'ai.onnx'
-  if domain in opsets or item.version <= 0:
-    raise ValueError('Invalid opset imports')
-  opsets[domain] = item.version
-counts = collections.Counter()
-nested = 0
-initializers = 0
+MAX_NODES, MAX_FUNCTIONS, MAX_DEPTH = 50000, 256, 16
+def imports(items):
+  result = {}
+  for item in items:
+    domain = item.domain or 'ai.onnx'
+    if domain in result or item.version <= 0:
+      raise ValueError('Invalid opset imports')
+    result[domain] = item.version
+  return result
+def identity(node):
+  return (node.domain or 'ai.onnx', node.op_type, node.overload)
+def function_id(fn):
+  return (fn.domain or 'ai.onnx', fn.name, fn.overload)
 def tensor(t):
   if uses_external_data(t) or t.external_data:
     raise ValueError('External tensor data prohibited')
-def graph(g, depth=0):
-  global nested, initializers
-  if depth > 16:
-    raise ValueError('Graph nesting exceeds audit bound')
-  nested += int(depth > 0)
-  initializers += len(g.initializer) + len(g.sparse_initializer)
-  for t in g.initializer: tensor(t)
-  for t in g.sparse_initializer: tensor(t.values); tensor(t.indices)
-  for n in g.node:
-    domain = n.domain or 'ai.onnx'
+def sparse(t):
+  tensor(t.values); tensor(t.indices)
+def attribute(a):
+  if a.HasField('t'): tensor(a.t)
+  for t in a.tensors: tensor(t)
+  if a.HasField('sparse_tensor'): sparse(a.sparse_tensor)
+  for t in a.sparse_tensors: sparse(t)
+  if a.HasField('g'): yield a.g
+  yield from a.graphs
+def inspect(nodes, opsets, functions, counts, calls, budget, depth=0):
+  if depth > MAX_DEPTH: raise ValueError('Graph nesting exceeds audit bound')
+  for n in nodes:
+    budget[0] += 1
+    if budget[0] > MAX_NODES: raise ValueError('Node audit bound exceeded')
+    domain, op, overload = identity(n)
     if domain not in opsets: raise ValueError('Missing opset import')
-    counts[(domain, n.op_type, opsets[domain])] += 1
-    if sum(counts.values()) > 50000: raise ValueError('Node audit bound exceeded')
+    if (domain,op,overload) in functions:
+      calls[(domain,op,overload)] += 1
+    else:
+      counts[(domain,op,opsets[domain])] += 1
     for a in n.attribute:
-      if a.HasField('t'): tensor(a.t)
-      for t in a.tensors: tensor(t)
-      if a.HasField('sparse_tensor'): tensor(a.sparse_tensor.values); tensor(a.sparse_tensor.indices)
-      for t in a.sparse_tensors: tensor(t.values); tensor(t.indices)
-      if a.HasField('g'): graph(a.g, depth+1)
-      for g2 in a.graphs: graph(g2, depth+1)
-graph(model.graph)
-onnx.checker.check_model(model, full_check=True)
+      for g in attribute(a):
+        inspect_graph(g,opsets,functions,counts,calls,budget,depth+1)
+def inspect_graph(g, opsets, functions, counts, calls, budget, depth=0):
+  budget[1] += int(depth > 0)
+  budget[2] += len(g.initializer) + len(g.sparse_initializer)
+  for t in g.initializer: tensor(t)
+  for t in g.sparse_initializer: sparse(t)
+  inspect(g.node,opsets,functions,counts,calls,budget,depth)
+def operators(counts):
+  return [dict(domain=d,op=o,version=v,count=c) for (d,o,v),c in sorted(counts.items())]
+def call_rows(calls):
+  return [dict(domain=d,name=n,overload=o,count=c) for (d,n,o),c in sorted(calls.items())]
 def interface(values):
   rows = []
   for v in values:
     if not v.type.HasField('tensor_type'): raise ValueError('Non-tensor interface')
     t = v.type.tensor_type
-    dims = [d.dim_value if d.HasField('dim_value') else d.dim_param or None for d in t.shape.dim]
     if not t.HasField('shape'): raise ValueError('Unknown tensor rank')
+    dims = [d.dim_value if d.HasField('dim_value') else d.dim_param or None for d in t.shape.dim]
     rows.append(dict(name=v.name,dtype=onnx.TensorProto.DataType.Name(t.elem_type),shape=dims))
   if not rows or len({r['name'] for r in rows}) != len(rows): raise ValueError('Invalid interface')
   return rows
-print(json.dumps(dict(onnx_version=onnx.__version__, ir_version=model.ir_version,
-  inputs=interface(model.graph.input), outputs=interface(model.graph.output),
-  opsets=opsets, node_count=sum(counts.values()), initializer_count=initializers,
-  nested_graphs=nested, operators=[dict(domain=d,op=o,version=v,count=c) for (d,o,v),c in sorted(counts.items())],
-  metadata_keys=sorted(x.key for x in model.metadata_props))))
+
+opsets = imports(model.opset_import)
+functions = {function_id(fn): fn for fn in model.functions}
+if len(functions) != len(model.functions) or len(functions) > MAX_FUNCTIONS:
+  raise ValueError('Duplicate or excessive local function definitions')
+counts, calls, budget = collections.Counter(), collections.Counter(), [0,0,0]
+inspect_graph(model.graph,opsets,functions,counts,calls,budget)
+main_nodes = budget[0]
+definitions, call_map, body_sizes = [], {}, {}
+default_graphs = False
+for key, fn in sorted(functions.items()):
+  fc, nested_calls, fb = collections.Counter(), collections.Counter(), [0,0,0]
+  fn_opsets = imports(fn.opset_import)
+  inspect(fn.node,fn_opsets,functions,fc,nested_calls,fb)
+  for a in fn.attribute_proto:
+    for g in attribute(a):
+      default_graphs = True
+      inspect_graph(g,fn_opsets,functions,fc,nested_calls,fb,1)
+  body_sizes[key], call_map[key] = fb[0], nested_calls
+  budget[0] += fb[0]
+  if budget[0] > MAX_NODES: raise ValueError('Combined function inventory exceeds audit bound')
+  definitions.append(dict(domain=key[0],name=key[1],overload=key[2],node_count=fb[0],
+                          inputs=list(fn.input),outputs=list(fn.output),attributes=list(fn.attribute),
+                          opsets=fn_opsets,operators=operators(fc),local_calls=call_rows(nested_calls)))
+# Training graphs are inventoried but never inlined or treated as inference.
+training = []
+for info in model.training_info:
+  item = {}
+  for name in ('initialization','algorithm'):
+    if info.HasField(name):
+      tc, tcall, tb = collections.Counter(), collections.Counter(), [0,0,0]
+      inspect_graph(getattr(info,name),opsets,functions,tc,tcall,tb)
+      budget[0] += tb[0]
+      if budget[0] > MAX_NODES: raise ValueError('Training inventory exceeds audit bound')
+      item[name] = dict(node_count=tb[0],operators=operators(tc),local_calls=call_rows(tcall))
+  training.append(item)
+inputs, outputs = interface(model.graph.input), interface(model.graph.output)
+report = dict(onnx_version=onnx.__version__,ir_version=model.ir_version,inputs=inputs,outputs=outputs,
+              opsets=opsets,original_node_count=main_nodes,original_operators=operators(counts),
+              original_local_calls=call_rows(calls),local_function_count=len(functions),
+              local_functions=definitions,training_info_count=len(training),training_graphs=training,
+              metadata_keys=sorted(x.key for x in model.metadata_props),
+              original_checker_passed=False,expanded_checker_passed=False,
+              local_functions_inlined=False,registry_graph_ready=False)
+try:
+  onnx.checker.check_model(model, full_check=True)
+  report['original_checker_passed'] = True
+  if training:
+    raise ValueError('Training graphs inventoried; inference audit remains blocked')
+  if default_graphs:
+    raise ValueError('Graph-valued function defaults require separate expansion review')
+  # Bound recursive call expansion before the native inliner. Count local
+  # call nodes as well as their bodies for a conservative upper bound.
+  memo = {}
+  def cost(key, ancestors=()):
+    if key in ancestors or len(ancestors) >= MAX_DEPTH:
+      raise ValueError('Recursive or deeply nested local functions')
+    if key in memo: return memo[key]
+    total = body_sizes[key]
+    for child, count in call_map[key].items():
+      total += count*cost(child,ancestors+(key,))
+      if total > MAX_NODES: raise ValueError('Function expansion exceeds audit bound')
+    memo[key] = total
+    return total
+  for key in functions: cost(key)
+  projected = main_nodes + sum(n*cost(key) for key,n in calls.items())
+  report['projected_expanded_node_bound'] = projected
+  if projected > MAX_NODES: raise ValueError('Projected model expansion exceeds audit bound')
+  # No automatic opset conversion and no file publication.
+  expanded = inline_local_functions(model,convert_version=False) if functions else model
+  if expanded.functions or expanded.training_info:
+    raise ValueError('Local function definitions or training graphs remain after expansion')
+  if interface(expanded.graph.input) != inputs or interface(expanded.graph.output) != outputs:
+    raise ValueError('Expanded graph interface changed')
+  ec, remaining, eb = collections.Counter(), collections.Counter(), [0,0,0]
+  expanded_opsets = imports(expanded.opset_import)
+  inspect_graph(expanded.graph,expanded_opsets,functions,ec,remaining,eb)
+  if remaining:
+    raise ValueError('Residual local function calls after expansion')
+  onnx.checker.check_model(expanded,full_check=True)
+  report.update(expanded_checker_passed=True,local_functions_inlined=bool(functions),
+                registry_graph_ready=True,expanded_opsets=expanded_opsets,
+                node_count=eb[0],initializer_count=eb[2],nested_graphs=eb[1],
+                operators=operators(ec))
+except Exception as exc:
+  report['structure_error'] = (type(exc).__name__+': '+str(exc))[:1000]
+print(json.dumps(report))
 """
 
 # Registry selection only. No model loaded by Tinygrad and no GPU context
@@ -259,7 +355,16 @@ def audit(root, guard):
         run_child([sys.executable, '-I', '-B', '-c', INSPECT, str(target), str(COMMA_BYTES), COMMA_SHA],
                   report, stage, check, max_bytes=REPORT_LIMIT)
         contract = json.loads(report.read_text())
-        result.update(onnx_contract_verified=True, contract=contract)
+        result.update(contract=contract, original_checker_passed=contract.get('original_checker_passed') is True,
+                      local_function_count=contract.get('local_function_count'),
+                      training_info_count=contract.get('training_info_count'),
+                      local_functions_inlined=contract.get('local_functions_inlined') is True)
+        if not (contract.get('original_checker_passed') is True
+                and contract.get('expanded_checker_passed') is True
+                and contract.get('registry_graph_ready') is True):
+          result['state'] = 'onnx_structure_review_required'
+          raise ValueError(contract.get('structure_error','Expanded registry graph not verified'))
+        result['onnx_contract_verified'] = True
         archive = stage / 'source.tar'
         run_child(['/usr/bin/git','-C',str(source),'archive','--format=tar',TINYGRAD_COMMIT,'tinygrad'],
                   archive,stage,check)
