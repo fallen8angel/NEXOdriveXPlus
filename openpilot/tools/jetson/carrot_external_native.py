@@ -1,4 +1,5 @@
 """Run the reviewed upstream builder in a disposable process on protected DATA."""
+from contextlib import contextmanager, nullcontext
 import hashlib
 from importlib import metadata
 import os
@@ -24,17 +25,72 @@ def source_digest(root):
   return digest.hexdigest()
 
 
-def native_backend():
+def use_native_sources():
   if source_digest(SOURCES) != SOURCE_DIGEST or any(k == 'jetlink' or k.startswith('jetlink.') for k in sys.modules):
     raise ValueError('Native build requires a clean worker and the reviewed upstream source tree')
   sys.dont_write_bytecode = True
   sys.path.insert(0, str(SOURCES))
+
+
+def native_backend():
+  use_native_sources()
   from jetlink.server.backends.trt import TrtBackend
   from jetlink.server.cache import EngineCache
   return TrtBackend(), EngineCache
 
 
-def build(release, source, spec, stage):
+def prepatch(source, stage):
+  """Run the reviewed upstream patch in a disposable child, not the TRT child."""
+  from openpilot.tools.jetson.nexo_n16_trt_trial import digest
+  use_native_sources()
+  from jetlink.onnx_patch import patch_file
+  patched = stage / 'patched.onnx'
+  if patched.exists() or patched.is_symlink():
+    raise ValueError('Native split requires a fresh private prepatch path')
+  patch_file(str(source), str(patched))
+  if patched.is_symlink() or not patched.is_file() or digest(patched) != PATCHED_SHA:
+    raise ValueError('Native split prepatch differs from the reviewed parser input')
+  patched.chmod(0o400)
+  return {'sha256': PATCHED_SHA, 'builder_commit': UPSTREAM, 'prepatch_mode': 'separate_child'}
+
+
+@contextmanager
+def prepatched_input(source, stage):
+  """Replace only the patch callback for this private builder invocation."""
+  from openpilot.tools.jetson.nexo_n16_trt_trial import digest
+  from jetlink import onnx_patch
+  patched = stage / 'patched.onnx'
+  receipt = read_report(stage / 'onnx_prepatch.json')
+  if (receipt.get('sha256') != PATCHED_SHA or receipt.get('builder_commit') != UPSTREAM
+      or receipt.get('prepatch_mode') != 'separate_child' or patched.is_symlink()
+      or not patched.is_file() or digest(patched) != PATCHED_SHA):
+    raise ValueError('Native split requires verified independent prepatch evidence')
+  original = onnx_patch.patch_file
+  called = False
+
+  def link_checked(src, dst, check=True):
+    nonlocal called
+    target = Path(dst)
+    if (called or check is not True or Path(src).resolve() != source.resolve()
+        or not target.resolve().is_relative_to(stage.resolve()) or target.exists()
+        or target.is_symlink() or digest(patched) != PATCHED_SHA):
+      raise ValueError('Unexpected native split patch request')
+    os.link(patched, target)
+    if digest(target) != PATCHED_SHA:
+      raise ValueError('Native split parser input changed')
+    called = True
+    return str(target)
+
+  onnx_patch.patch_file = link_checked
+  try:
+    yield
+    if not called:
+      raise ValueError('Native builder did not consume the checked prepatch')
+  finally:
+    onnx_patch.patch_file = original
+
+
+def build(release, source, spec, stage, *, split=False):
   from openpilot.tools.jetson.nexo_n16_trt_trial import digest
   from openpilot.tools.jetson.nexo_n16_parser_memory import host_fingerprint, process_snapshot
   from openpilot.tools.jetson.carrot_external_plan import runtime_identity
@@ -47,7 +103,8 @@ def build(release, source, spec, stage):
       host['python_packages'][name] = None
   host['python'] = sys.version.split()[0]
   profile = {'upstream': UPSTREAM, 'source_digest': SOURCE_DIGEST, 'dependencies': host,
-             'cache': 'empty_private', 'builder_options': 'upstream_defaults'}
+             'cache': 'empty_private', 'builder_options': 'upstream_defaults',
+             'prepatch_mode': 'separate_child' if split else 'same_process'}
   save_json(stage / 'builder-profile.json', profile)
   runtime = runtime_identity()
   profile['runtime'] = runtime
@@ -70,9 +127,11 @@ def build(release, source, spec, stage):
       files = list(cache.engines.glob('*/patched.onnx'))
       if len(files) != 1 or digest(files[0]) != PATCHED_SHA:
         raise ValueError('Native prepatch differs from the measured parser input')
-      save_json(stage / 'onnx_prepatch.json', {'sha256': PATCHED_SHA})
-  # Same backend call and metadata contract as the upstream EngineHost build.
-  backend.build(source, entry.path, report=report, meta_extra={'spec': spec})
+      if not split:
+        save_json(stage / 'onnx_prepatch.json', {'sha256': PATCHED_SHA})
+  # Same backend call, builder settings and sidecar contract as the upstream EngineHost.
+  with prepatched_input(source, stage) if split else nullcontext():
+    backend.build(source, entry.path, report=report, meta_extra={'spec': spec})
   if read_report(stage / 'onnx_prepatch.json').get('sha256') != PATCHED_SHA:
     raise ValueError('Missing native parser input evidence')
   meta = entry.meta()
@@ -86,7 +145,8 @@ def build(release, source, spec, stage):
   proof = entry.path.with_suffix('.provenance.json')
   save_json(proof, {'model_sha256': spec['sha256'], 'patched_sha256': PATCHED_SHA, 'runtime': runtime,
                     'producer_commit': (release / 'SOURCE_COMMIT').read_text().strip(), 'builder_commit': UPSTREAM,
-                    'plan_bytes': entry.path.stat().st_size, 'plan_sha256': checksum, 'metadata_sha256': digest(entry.meta_path)})
+                    'plan_bytes': entry.path.stat().st_size, 'plan_sha256': checksum, 'metadata_sha256': digest(entry.meta_path),
+                    'prepatch_mode': profile['prepatch_mode']})
   return {'bytes': entry.path.stat().st_size, 'sha256': checksum, 'filename': entry.path.name,
           'provenance_sha256': digest(proof), 'builder_commit': UPSTREAM}
 

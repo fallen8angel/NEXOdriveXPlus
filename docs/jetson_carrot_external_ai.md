@@ -243,3 +243,29 @@ Light speed 2 성공 기록의 [probe_release.py](https://github.com/ajouatom/op
 성공 시 research_candidate에 DATA 상대 경로와 제작자 기록의 SHA256이 남는다. 후보 디렉터리에는 원래 엔진·메타데이터, 제작 기록, 상류가 생성한 경우 timing cache가 들어간다. 다른 호환 개발용 Jetson도 같은 보호 런타임, Offroad 확인 및 승인된 장비 구성이 있어야 이 명령을 사용할 수 있다. 제작 장치의 신뢰된 SSH 채널에서 제작 기록 해시를 별도로 확보하고 대상 DATA의 engine-candidates에 후보 파일을 복사한 뒤 `--reviewed-plan … --provenance-sha256 …`로 대상 장치에서 다시 검증한다. Orin 계열명만으로 전송 가능 여부를 판단하지 않는다. x86 GPU나 다른 SM·TRT·CUDA 조합으로 생성한 plan은 이 경로의 대상에서 제외된다.
 
 향후 모델은 카탈로그의 원본 SHA·입출력 및 상태 계약, 검토한 전처리 SHA, 독립 CPU oracle을 먼저 등록해야 한다. 이번 경로는 Light speed 2의 검토된 계약에 한정된다.
+
+
+### 원본 빌더 전처리 분리 비교 (연구 전용)
+
+당근의 원본 빌더와 동일한 FP16·OPT3·adaptive workspace 및 TRT 기본 옵션을 유지하고,
+기존 native-140 기록을 덮어쓰지 않는 새 시험 프로필을 추가한다. 원본 벤더 소스와 SHA는 수정하지 않는다.
+ONNX 패치는 독립 spawn 자식에서 원본 patch_file로 완료하고 검토된 전체 SHA와 일치할 때만
+읽기 전용으로 보존한다. 자식 종료 뒤 다음 빌더 프로세스가 새 private EngineCache에서 시작한다.
+빌더 내부 patch_file 호출만 해당 DATA 파일의 검증된 하드링크로 연결하며 나머지 parser/build/sidecar 동작은 원본이다.
+원본 ONNX와 운영 plan·last-loaded 및 서비스는 변경하지 않는다.
+
+차량과 분리된 완전 Offroad에서 앞의 SSH 함수를 이용하는 명령은 다음과 같다.
+
+    carrot_trial --native-split-builder
+
+기존 시작 RAM 6.5GiB, 진행 중 2GiB·DATA 1.5GiB 하한, SSH 및 설치 상태 보호를 유지한다.
+`cache/nexo-carrot-light-speed-2-native-split-140-result.json`과 별도 memory.json을 비교한다.
+phase_handoffs의 onnx_prepatch 종료 전후 가용 RAM, trt_build 진입 RAM, builder_checkpoints,
+최저 RAM·CMA 및 최대 RSS를 기존 native-140과 비교한다. adaptive workspace는 시작 RAM에 따라
+달라질 수 있어 전처리만의 인과 효과를 확정할 수 없다. 엔진 성공 여부와 실제 메모리 절감은 실물 확인 전이다.
+성공한 동일 plan도 합성 3/140프레임 검증에 통과해야 연구 후보로 보존한다. 운영 활성화는 하지 않는다.
+
+상류 platform.py의 bench Jetson 25GB swap 주석은 특정 시험용 장비의 기록이며 Light speed 2의
+47초 빌드에서 사용한 swap 구성이나 사용량이라는 증거는 아니다. 상류 workspace 계산은 swap을
+포함하지 않고 고정 GPU 메모리는 swap으로 대체할 수 없다. 이번 변경은 swap 설정을 늘리거나
+부팅 서비스 정지·운영 모델 전환을 자동 실행하지 않는다.

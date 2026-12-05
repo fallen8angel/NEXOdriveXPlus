@@ -728,8 +728,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         or not re.fullmatch('[0-9a-f]{64}', external_plan[1]) or external_frames != 140 or external_cache_mode or external_parser_only):
       raise ValueError('A reviewed plan and independent provenance digest require isolated 3-to-140 replay')
     plan_path(external_plan[0])
-  if external_cache_mode not in (None, 'existing', 'pair', 'workspace', 'native') or (external_cache_mode and
-      (external_frames != (140 if external_cache_mode in ('workspace', 'native') else 3) or external_tactic128 or external_parser_only)):
+  if external_cache_mode not in (None, 'existing', 'pair', 'workspace', 'native', 'native-split') or (external_cache_mode and
+      (external_frames != (140 if external_cache_mode in ('workspace', 'native', 'native-split') else 3) or external_tactic128 or external_parser_only)):
     raise ValueError('Timing cache reuse requires the isolated three-frame tactic256 profile')
   if type(external_tactic128) is not bool or (external_tactic128 and external_frames != 3):
     raise ValueError("External tactic128 requires the isolated replay of three frames")
@@ -976,7 +976,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       external_tactic = 128 if external_tactic128 else 256
       profile = 'parser-memory' if external_parser_only else f'{external_frames}-tactic128' if external_tactic128 else str(external_frames)
       if external_cache_mode:
-        profile = {'existing': '3-seeded', 'pair': '3-cache-pair', 'workspace': 'workspace-140', 'native': 'native-140'}[external_cache_mode]
+        profile = {'existing': '3-seeded', 'pair': '3-cache-pair', 'workspace': 'workspace-140', 'native': 'native-140', 'native-split': 'native-split-140'}[external_cache_mode]
       if external_plan:
         profile = 'reviewed-140'
       stem = f'nexo-carrot-{MODEL_ID}-{profile}'
@@ -988,8 +988,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                     production_activation_allowed=False)
       if external_plan:
         report.update(existing_plan=True, workspace_mib=None, tactic_dram_mib=None, optimization_level=None, engine_build_attempted=False)
-      if external_cache_mode == 'native':
-        report.update(tactic_dram_mib=None, workspace_mib='upstream_default', split_builder=False)
+      if external_cache_mode in ('native', 'native-split'):
+        report.update(tactic_dram_mib=None, workspace_mib='upstream_default', split_builder=external_cache_mode == 'native-split')
       if external_cache_mode == 'workspace':
         report.update(workspace_mib='vendor_adaptive')
       if external_parser_only:
@@ -1103,7 +1103,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           sample['builder_progress_detail'] = worker_status.get('builder_progress_detail')
         if external_cache_mode == 'workspace' and phase == 'trt_build':
           sample['last_sampled_trt_subphase'] = read_report(stage / 'trt-subphase.json')
-        if (external_plan or external_cache_mode in ('workspace', 'native')) and timeline.total_samples % 10 == 0:
+        if (external_plan or external_cache_mode in ('workspace', 'native', 'native-split')) and timeline.total_samples % 10 == 0:
           from openpilot.tools.jetson.host import temperature
           temp = temperature()
           if temp is not None:
@@ -1172,7 +1172,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if shutil.disk_usage(cache).free < DISK_FLOOR:
           raise RuntimeError('External candidate completion disk reserve lost')
       report.update(json.loads((stage / 'result.json').read_text()))
-      if external_cache_mode == 'native':
+      if external_cache_mode in ('native', 'native-split'):
         from openpilot.tools.jetson.carrot_external_native import retain
         retain(cache, stage, report)
       if retain_checked_prepatch:
