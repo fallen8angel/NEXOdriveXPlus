@@ -8,6 +8,8 @@ import math
 from openpilot.tools.jetson.comma_research_audit import COMMA_COMMIT, COMMA_SHA, COMMA_BYTES, TINYGRAD_COMMIT, safety
 
 RECEIPT = 'nexo-comma-onnx-partial.json'
+SUITE_RECEIPT = 'nexo-comma-onnx-suite.json'
+SUITE_CASES = ('Conv','Gemm','MatMul','Gelu','Softmax','LayerNormalization','connected')
 MAX_ELEMENTS = 262144
 MAX_WEIGHT_ELEMENTS = 1048576
 MAX_MACS = 32000000
@@ -39,7 +41,8 @@ def audit_ready(receipt):
 
 
 # This independent CPU child uses ONNX's reference implementation, not Tinygrad.
-# Select one bounded actual FP32 Conv/Gemm with constant original weights.
+# Select one bounded actual operation or a directly connected two-node block.
+# Keep original initializers, attributes, shapes and precision.
 # It is isolated from all camera/vehicle inputs and does not execute the full model.
 CPU_WORKER = r"""
 import hashlib, json, math, pathlib, sys, time
@@ -153,17 +156,62 @@ diagnostics = dict(node_count=len(graph.node),initializer_count=len(graph.initia
                    candidates=rows)
 with (stage/'candidate-diagnostics.json').open('x') as f:
   json.dump(diagnostics,f,separators=(',',':'))
-if not candidates:
-  raise ValueError('No bounded supported Conv/Gemm/MatMul candidate; inspect candidate diagnostics')
-macs,index,a,y,constants,producer_indices,dtype = min(candidates,key=lambda v:(v[0],v[1]))
-node = graph.node[index]
-# Keep exact weight initializer bytes and original producer nodes. No
-# guessed shapes, reduced dimensions, weight conversion or replacement.
+selector = limits.get('case','default')
+if selector not in ('default','Conv','Gemm','MatMul','Gelu','Softmax','LayerNormalization','connected'):
+  raise ValueError('Unknown offline trial case')
+# For the connected case, follow an actual activation edge, not an
+# artificial concatenation. Use only a simple shape-preserving unary
+# successor so no second synthetic input or guessed shape is needed.
+if selector == 'connected':
+  options = []
+  for candidate in candidates:
+    macs,index,a,y,constants,producer_indices,dtype = candidate
+    head = graph.node[index]
+    for j,n in enumerate(graph.node[index+1:],index+1):
+      if (n.domain in ('','ai.onnx') and not n.overload and n.op_type in ('Gelu','Relu','Sigmoid')
+          and list(n.input)==[head.output[0]] and len(n.output)==1
+          and shapes.get(n.output[0])==y and types.get(n.output[0])==dtype
+          and math.prod(a)+2*math.prod(y)<=limits['elements']):
+        options.append((candidate,j))
+  if not options: raise ValueError('No bounded actual weighted-to-activation edge')
+  chosen,tail = min(options,key=lambda v:(v[0][0],v[0][1],v[1]))
+  macs,index,a,y,constants,producer_indices,dtype = chosen
+  selected = [index,tail]
+elif selector in ('Gelu','Softmax','LayerNormalization'):
+  options = []
+  for index,n in enumerate(graph.node):
+    if n.domain not in ('','ai.onnx') or n.overload or n.op_type!=selector: continue
+    if len(n.output)!=1 or not n.output[0] or not n.input or not n.input[0]: continue
+    if selector=='LayerNormalization':
+      if len(n.input) not in (2,3) or not all(n.input): continue
+      constants = [initializers.get(x) for x in n.input[1:]]
+      if any(t is None or uses_external_data(t) or t.external_data for t in constants): continue
+      if sum(math.prod(t.dims) for t in constants)>limits['weights']: continue
+    else:
+      if len(n.input)!=1: continue
+      constants = []
+    a,y = shapes.get(n.input[0]),shapes.get(n.output[0])
+    dtype = types.get(n.input[0])
+    if (not a or a!=y or not 1<=len(a)<=4 or dtype not in allowed or types.get(n.output[0])!=dtype
+        or n.input[0] in initializers or any(t.data_type!=dtype for t in constants)
+        or 2*math.prod(a)>limits['elements']): continue
+    options.append((math.prod(a),index,a,y,constants,dtype))
+  if not options: raise ValueError('No bounded actual '+selector+' candidate')
+  _,index,a,y,constants,dtype = min(options,key=lambda v:(v[0],v[1]))
+  macs,producer_indices,selected = 0,[],[index]
+else:
+  options = [v for v in candidates if selector=='default' or graph.node[v[1]].op_type==selector]
+  if not options:
+    raise ValueError('No bounded supported '+selector+' candidate; inspect candidate diagnostics')
+  macs,index,a,y,constants,producer_indices,dtype = min(options,key=lambda v:(v[0],v[1]))
+  selected = [index]
+node, last = graph.node[selected[0]], graph.node[selected[-1]]
+# Keep exact original initializer bytes and original node attributes.
 constants = list({t.name:t for t in constants}.values())
-nodes = [graph.node[i] for i in producer_indices]+[node]
-sub = helper.make_model(helper.make_graph(nodes,'offline_single_node',
+nodes = [graph.node[i] for i in sorted(set(producer_indices+selected))]
+sub = helper.make_model(helper.make_graph(nodes,'offline_bounded_region',
   [helper.make_tensor_value_info(node.input[0],dtype,a)],
-  [helper.make_tensor_value_info(node.output[0],dtype,y)],
+  [helper.make_tensor_value_info(last.output[0],dtype,y)],
   initializer=constants),opset_imports=list(model.opset_import),ir_version=model.ir_version)
 onnx.checker.check_model(sub,full_check=True)
 serialized = sub.SerializeToString()
@@ -171,7 +219,7 @@ if len(serialized)>limits['model_bytes']: raise ValueError('Partial model exceed
 np_dtype = np.float32 if dtype==onnx.TensorProto.FLOAT else np.float16
 x = (((np.arange(math.prod(a),dtype=np.int32)*7)%31-15)/32).astype(np_dtype).reshape(a)
 start = time.perf_counter()
-values = ReferenceEvaluator(sub).run([node.output[0]],{node.input[0]:x})
+values = ReferenceEvaluator(sub).run([last.output[0]],{node.input[0]:x})
 elapsed = (time.perf_counter()-start)*1000
 out = values[0]
 if out.dtype!=np_dtype or out.shape!=y or not np.isfinite(out).all():
@@ -182,7 +230,8 @@ files = {'partial.onnx':serialized,'input.f32':x.astype('<f4',copy=False).tobyte
 for name,data in files.items():
   with (stage/name).open('xb') as f: f.write(data)
 print(json.dumps(dict(operation=node.op_type,node_index=index,node_name=node.name,
-  input_name=node.input[0],output_name=node.output[0],input_shape=a,output_shape=y,
+  input_name=node.input[0],output_name=last.output[0],input_shape=a,output_shape=y,
+  selected_node_indices=selected,selected_operations=[graph.node[i].op_type for i in selected],case=selector,
   weight_shapes=[list(t.dims) for t in constants],weight_names=[t.name for t in constants],
   weight_proto_sha256=[hashlib.sha256(t.SerializeToString()).hexdigest() for t in constants],
   estimated_macs=macs,eligible_candidates=len(candidates),dtype=dtype_name(dtype),
@@ -262,7 +311,7 @@ print(json.dumps(dict(device='CUDA',host_renderer=host,gpu_renderer=renderer,gpu
 
 
 def valid_reference(meta):
-  if not isinstance(meta, dict) or meta.get('operation') not in ('Conv','Gemm','MatMul') or meta.get('dtype') not in ('FLOAT','FLOAT16'):
+  if not isinstance(meta, dict) or meta.get('operation') not in ('Conv','Gemm','MatMul','Gelu','Softmax','LayerNormalization') or meta.get('dtype') not in ('FLOAT','FLOAT16'):
     return False
   if type(meta.get('node_index')) is not int or not 0 <= meta['node_index'] < 440:
     return False
@@ -272,7 +321,9 @@ def valid_reference(meta):
       return False
     if math.prod(shape)>MAX_ELEMENTS:
       return False
-  if type(meta.get('estimated_macs')) is not int or not 0 < meta['estimated_macs'] <= MAX_MACS:
+  if type(meta.get('estimated_macs')) is not int or not 0 <= meta['estimated_macs'] <= MAX_MACS:
+    return False
+  if (meta['estimated_macs']==0) != (meta['operation'] in ('Gelu','Softmax','LayerNormalization')):
     return False
   files = meta.get('files')
   if not isinstance(files,dict) or set(files) != {'partial.onnx','input.f32','reference.f32'}:
@@ -309,10 +360,10 @@ def valid_gpu(meta, value):
   return value['min_ms']<=value['mean_ms']<=value['max_ms'] and ((outside==0)==(value['max_tolerance_ratio']<=1.0))
 
 
-def run_trial(target, stage, python, source, check, result):
+def run_trial(target, stage, python, source, check, result, *, case='default'):
   import sys
   from openpilot.tools.jetson.comma_tinygrad_smoke import run_child, extract_source, compiler_inventory, stderr_tail
-  limits = dict(elements=MAX_ELEMENTS,weights=MAX_WEIGHT_ELEMENTS,macs=MAX_MACS,model_bytes=MAX_MODEL_BYTES)
+  limits = dict(elements=MAX_ELEMENTS,weights=MAX_WEIGHT_ELEMENTS,macs=MAX_MACS,model_bytes=MAX_MODEL_BYTES,case=case)
   report = stage/'partial-reference.json'
   try:
     run_child([sys.executable,'-I','-B','-c',CPU_WORKER,str(target),str(stage),str(COMMA_BYTES),COMMA_SHA,
@@ -333,11 +384,14 @@ def run_trial(target, stage, python, source, check, result):
                                              input_shapes=[i['shape'] for i in r['inputs']],
                                              weight_sources=[i['producer'] for i in r['inputs'][1:]])
                                          for r in rows]
+          if case!='default':
+            inventory.pop('node_decisions',None)
+            inventory.pop('rejection_examples',None)
           result['candidate_diagnostics'] = inventory
       except (ValueError,KeyError,TypeError):
         result['candidate_diagnostics_error'] = 'Invalid candidate inventory'
   meta = json.loads(report.read_text())
-  if not valid_reference(meta):
+  if not valid_reference(meta) or (case!='default' and not valid_case(case,meta)):
     raise ValueError('Incomplete CPU reference evidence')
   for name,info in meta['files'].items():
     p = stage/name
@@ -361,3 +415,72 @@ def run_trial(target, stage, python, source, check, result):
   passed = value['outside_tolerance']==0
   result.update(state='partial_node_parity_passed' if passed else 'partial_node_parity_mismatch',
                 partial_gpu_executed=True,partial_node_parity_verified=passed,partial_gpu=value)
+
+
+def valid_case(case, meta):
+  if case not in SUITE_CASES or not valid_reference(meta) or meta.get('case')!=case:
+    return False
+  indices,ops = meta.get('selected_node_indices'),meta.get('selected_operations')
+  if (not isinstance(indices,list) or not isinstance(ops,list) or len(indices)!=len(ops)
+      or any(type(i) is not int or not 0<=i<440 for i in indices)
+      or not indices or indices[0]!=meta['node_index'] or ops[0]!=meta['operation']):
+    return False
+  if case=='connected':
+    return (len(indices)==2 and indices[0]<indices[1] and ops[0] in ('Conv','Gemm','MatMul')
+            and ops[1] in ('Gelu','Relu','Sigmoid'))
+  return len(indices)==1 and ops==[case]
+
+
+def single_ready(receipt):
+  if not isinstance(receipt,dict):
+    return False
+  meta,gpu = receipt.get('partial_reference'),receipt.get('partial_gpu')
+  return (receipt.get('state')=='partial_node_parity_passed'
+          and receipt.get('scope')=='pinned_onnx_single_node_synthetic_only'
+          and receipt.get('source_commit')==COMMA_COMMIT and receipt.get('sha256')==COMMA_SHA
+          and receipt.get('nbytes')==COMMA_BYTES and receipt.get('pinned_tinygrad_commit')==TINYGRAD_COMMIT
+          and all(receipt.get(k) is True for k in ('model_identity_verified','cpu_reference_verified',
+                                                 'partial_gpu_executed','partial_node_parity_verified'))
+          and all(receipt.get(k) is False for k in (*safety(),'whole_model_verified','backend_compatibility_verified'))
+          and valid_gpu(meta,gpu) and gpu['outside_tolerance']==0)
+
+
+def case_passed(case, row):
+  if not isinstance(row,dict) or row.get('state')!='partial_node_parity_passed':
+    return False
+  meta,gpu = row.get('partial_reference'),row.get('partial_gpu')
+  return (row.get('cpu_reference_verified') is True and row.get('partial_gpu_executed') is True
+          and row.get('partial_node_parity_verified') is True and valid_case(case,meta)
+          and valid_gpu(meta,gpu) and gpu['outside_tolerance']==0)
+
+
+def run_suite(target, stage, python, source, check, result):
+  import tempfile
+  from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+  result['cases'] = {}
+  result['planned_cases'] = list(SUITE_CASES)
+  result['suite_parity_verified'] = False
+  for case in SUITE_CASES:
+    check()
+    minimum = meminfo_bytes().get('MemAvailable_bytes',0)
+    def case_check():
+      nonlocal minimum
+      minimum = min(minimum,meminfo_bytes().get('MemAvailable_bytes',0))
+      check()
+    row = dict(state='failed',cpu_reference_verified=False,partial_gpu_executed=False,partial_node_parity_verified=False)
+    result['cases'][case] = row
+    try:
+      with tempfile.TemporaryDirectory(prefix='case-',dir=stage) as work:
+        from pathlib import Path
+        run_trial(target,Path(work),python,source,case_check,row,case=case)
+    except Exception as error:
+      row['error'] = str(error)[:800]
+      if hasattr(error,'stderr_tail'): row['worker_stderr_tail'] = error.stderr_tail
+    finally:
+      row['minimum_available_bytes'] = minimum
+      row['after_cleanup_available_bytes'] = meminfo_bytes().get('MemAvailable_bytes',0)
+    # A resource/safety guard trip must abort the suite, not continue.
+    check()
+  passed = sum(case_passed(case,result['cases'].get(case)) for case in SUITE_CASES)
+  result.update(state='partial_suite_passed' if passed==len(SUITE_CASES) else 'partial_suite_incomplete',
+                cases_passed=passed,suite_parity_verified=passed==len(SUITE_CASES))
