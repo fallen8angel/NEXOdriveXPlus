@@ -287,7 +287,8 @@ def validate_registry(contract, rows):
   return [r for r in rows if not r['registered']]
 
 
-def audit(root, guard):
+def audit(root, guard, *, partial=False):
+  from openpilot.tools.jetson import comma_onnx_partial
   from openpilot.tools.jetson.carrot_external_stage import protected_data
   if guard() is not True:
     raise RuntimeError('Verified Offroad and external AI OFF required')
@@ -310,6 +311,10 @@ def audit(root, guard):
                 pinned_tinygrad_commit=TINYGRAD_COMMIT, sha256=COMMA_SHA, nbytes=COMMA_BYTES,
                 model_identity_verified=False, onnx_contract_verified=False, registry_checked=False,
                 backend_compatibility_verified=False, whole_model_verified=False, **safety())
+
+  if partial:
+    result.update(scope='pinned_onnx_single_node_synthetic_only', cpu_reference_verified=False,
+                  partial_gpu_executed=False, partial_node_parity_verified=False)
 
   def check():
     nonlocal minimum, last_remote
@@ -334,6 +339,8 @@ def audit(root, guard):
       check()
       if not neural_ready(read_report(cache / CLANG_RECEIPT), read_report(cache / NEURAL_RECEIPT)):
         raise RuntimeError('Successful local Clang and neural operation receipts required')
+      if partial and not comma_onnx_partial.audit_ready(read_report(cache / RECEIPT)):
+        raise RuntimeError('Successful pinned 440-node, 26-operator structural audit required')
       source = lab / 'tinygrad-source'
       python = lab / 'python/bin/python3.11'
       if source.is_symlink() or not (source / '.git').is_dir() or (source / '.git').is_symlink() or not python.is_file():
@@ -341,7 +348,11 @@ def audit(root, guard):
       target = lab / (COMMA_SHA+'.onnx')
       with tempfile.TemporaryDirectory(prefix='onnx-audit-',dir=lab) as temp:
         stage = Path(temp)
-        if target.exists() or target.is_symlink():
+        if partial:
+          hash_file(target, check)
+          result['model_identity_verified'] = True
+          comma_onnx_partial.run_trial(target, stage, python, source, check, result)
+        elif target.exists() or target.is_symlink():
           hash_file(target, check)
         else:
           partial = stage / 'model.onnx'
@@ -350,55 +361,57 @@ def audit(root, guard):
           check()
           partial.chmod(0o400)
           os.link(partial, target)  # no overwrite, same protected filesystem
-        result['model_identity_verified'] = True
-        report = stage / 'contract.json'
-        run_child([sys.executable, '-I', '-B', '-c', INSPECT, str(target), str(COMMA_BYTES), COMMA_SHA],
-                  report, stage, check, max_bytes=REPORT_LIMIT)
-        contract = json.loads(report.read_text())
-        result.update(contract=contract, original_checker_passed=contract.get('original_checker_passed') is True,
-                      local_function_count=contract.get('local_function_count'),
-                      training_info_count=contract.get('training_info_count'),
-                      local_functions_inlined=contract.get('local_functions_inlined') is True)
-        if not (contract.get('original_checker_passed') is True
-                and contract.get('expanded_checker_passed') is True
-                and contract.get('registry_graph_ready') is True):
-          result['state'] = 'onnx_structure_review_required'
-          raise ValueError(contract.get('structure_error','Expanded registry graph not verified'))
-        result['onnx_contract_verified'] = True
-        archive = stage / 'source.tar'
-        run_child(['/usr/bin/git','-C',str(source),'archive','--format=tar',TINYGRAD_COMMIT,'tinygrad'],
-                  archive,stage,check)
-        extract_source(archive,stage)
-        registry = stage / 'registry.json'
-        run_child([str(python),'-I','-B','-S','-c',REGISTRY,str(stage),str(report)],registry,stage,check,max_bytes=REPORT_LIMIT)
-        rows = json.loads(registry.read_text())
-        missing = validate_registry(contract, rows)
-        check()
-        result.update(state='onnx_registry_audited', registry_checked=True,
-                      registered_operator_kinds=len(rows)-len(missing), operator_kinds=len(rows),
-                      unregistered_operators=missing, all_operators_registered=not missing)
+        if not partial:
+          result['model_identity_verified'] = True
+          report = stage / 'contract.json'
+          run_child([sys.executable, '-I', '-B', '-c', INSPECT, str(target), str(COMMA_BYTES), COMMA_SHA],
+                    report, stage, check, max_bytes=REPORT_LIMIT)
+          contract = json.loads(report.read_text())
+          result.update(contract=contract, original_checker_passed=contract.get('original_checker_passed') is True,
+                        local_function_count=contract.get('local_function_count'),
+                        training_info_count=contract.get('training_info_count'),
+                        local_functions_inlined=contract.get('local_functions_inlined') is True)
+          if not (contract.get('original_checker_passed') is True
+                  and contract.get('expanded_checker_passed') is True
+                  and contract.get('registry_graph_ready') is True):
+            result['state'] = 'onnx_structure_review_required'
+            raise ValueError(contract.get('structure_error','Expanded registry graph not verified'))
+          result['onnx_contract_verified'] = True
+          archive = stage / 'source.tar'
+          run_child(['/usr/bin/git','-C',str(source),'archive','--format=tar',TINYGRAD_COMMIT,'tinygrad'],
+                    archive,stage,check)
+          extract_source(archive,stage)
+          registry = stage / 'registry.json'
+          run_child([str(python),'-I','-B','-S','-c',REGISTRY,str(stage),str(report)],registry,stage,check,max_bytes=REPORT_LIMIT)
+          rows = json.loads(registry.read_text())
+          missing = validate_registry(contract, rows)
+          check()
+          result.update(state='onnx_registry_audited', registry_checked=True,
+                        registered_operator_kinds=len(rows)-len(missing), operator_kinds=len(rows),
+                        unregistered_operators=missing, all_operators_registered=not missing)
     except Exception as error:
       result['error'] = str(error)[:800]
       if hasattr(error,'stderr_tail'): result['worker_stderr_tail'] = error.stderr_tail
     result['minimum_available_bytes'] = minimum
     result['after_cleanup_available_bytes'] = meminfo_bytes().get('MemAvailable_bytes')
-    save_json(cache / RECEIPT,result)
+    save_json(cache / (comma_onnx_partial.RECEIPT if partial else RECEIPT),result)
   return result
 
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--run', action='store_true', required=True)
+  parser.add_argument('--partial', action='store_true', help='Explicit single-node synthetic CPU/CUDA parity trial after structural audit')
   parser.add_argument('--comma-ssh', required=True)
   parser.add_argument('--identity-file')
   args = parser.parse_args()
   from openpilot.tools.jetson.ssh_preflight import CommaGuard
   try:
-    result = audit(ROOT,CommaGuard(args.comma_ssh,args.identity_file,ROOT))
+    result = audit(ROOT,CommaGuard(args.comma_ssh,args.identity_file,ROOT),partial=args.partial)
   except Exception as error:
     result = dict(state='blocked',error=str(error)[:800],**safety())
   print(json.dumps(result,indent=2,ensure_ascii=False))
-  return 0 if result['state'] == 'onnx_registry_audited' else 1
+  return 0 if result['state'] in ('onnx_registry_audited','partial_node_parity_passed') else 1
 
 
 if __name__ == '__main__':
