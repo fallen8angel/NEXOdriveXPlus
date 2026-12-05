@@ -21,6 +21,7 @@ from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN, RUNTIME_
 ROOT = Path('/opt/carrot-jetlink')
 LAB_NAME = 'nexo-comma-research'
 RECEIPT = 'nexo-comma-tinygrad-smoke.json'
+CLANG_RECEIPT = 'nexo-comma-tinygrad-host-clang-smoke.json'
 DISK_RESERVE = 4 * 1024**3
 ARCHIVE_LIMIT = 128 * 1024**2
 TIME_LIMIT = 180
@@ -30,8 +31,17 @@ TOOL_PATH = '/usr/local/cuda/bin:/usr/bin:/bin'
 
 # Fixed code, fixed small arrays, no ONNX, pickle, camera or vehicle inputs.
 WORKER = r"""
-import json, math, os, sys, time
+import json, math, sys, time
 from pathlib import Path
+def mapped_libraries():
+  return sorted({line.split()[-1] for line in Path('/proc/self/maps').read_text().splitlines()
+                 if '/libLLVM' in line or '/libcuda.so' in line or '/libnvrtc.so' in line})[:32]
+def exception_report(kind, value, traceback):
+  try:
+    print('failure_mapped_libraries='+json.dumps(mapped_libraries()), file=sys.stderr, flush=True)
+  finally:
+    sys.__excepthook__(kind, value, traceback)
+sys.excepthook = exception_report
 print('phase=import', file=sys.stderr, flush=True)
 if sys.version_info < (3, 11):
   raise RuntimeError('Pinned Tinygrad requires Python >=3.11')
@@ -52,9 +62,7 @@ gpu = Device['CUDA']
 gpu_renderer = type(gpu.renderer).__name__
 print('gpu_renderer='+gpu_renderer+' arch='+str(gpu.arch), file=sys.stderr, flush=True)
 # A diagnostic snapshot only; maps may omit libraries loaded later.
-libs = sorted({line.split()[-1] for line in Path('/proc/self/maps').read_text().splitlines()
-               if '/libLLVM' in line or '/libcuda.so' in line or '/libnvrtc.so' in line})
-print('mapped_libraries='+json.dumps(libs[:32]), file=sys.stderr, flush=True)
+print('mapped_libraries='+json.dumps(mapped_libraries()), file=sys.stderr, flush=True)
 times = []
 for index in range(13):
   values = [float((i % 97) - 48 + index) for i in range(4096)]
@@ -77,7 +85,7 @@ for index in range(13):
 print(json.dumps({'device': 'CUDA', 'python': list(sys.version_info[:3]),
                   'elements': 4096, 'warmups': 3, 'samples': 10,
                   'compiler_profile': sys.argv[2], 'host_renderer': host_renderer,
-                  'gpu_renderer': gpu_renderer, 'gpu_arch': gpu.arch,
+                  'gpu_renderer': gpu_renderer, 'gpu_arch': gpu.arch, 'mapped_libraries': mapped_libraries(),
                   'cpu_reference_match': True, 'mean_ms': sum(times)/len(times),
                   'max_ms': max(times), 'min_ms': min(times)}))
 """
@@ -282,7 +290,7 @@ def probe(root, guard, *, profile='upstream-default'):
         result['worker_stderr_tail'] = error.stderr_tail
     result['minimum_available_bytes'] = minimum
     result['after_cleanup_available_bytes'] = meminfo_bytes().get('MemAvailable_bytes')
-    save_json(cache / RECEIPT, result)
+    save_json(cache / (CLANG_RECEIPT if profile == 'host-clang' else RECEIPT), result)
   return result
 
 
