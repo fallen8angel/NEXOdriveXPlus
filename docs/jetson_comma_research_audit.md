@@ -56,3 +56,38 @@ kernel with synchronized timings, then independently review the exact official
 ONNX I/O contract and compare against a CPU reference before attempting any
 whole-model benchmark. No GPU backend compatibility, model numerical parity,
 TensorRT-vs-Tinygrad speedup or vehicle readiness is asserted by this change.
+
+
+## Python version gate and synthetic CUDA arithmetic
+
+The exact upstream Tinygrad 9ae5c0bd3d41b172e156ad3298b7be17d9321afe
+declares version 0.14.0 and requires Python >=3.11 in pyproject.toml.
+The protected Jetson runtime is Python 3.10; do not upgrade it in place.
+First run the new inventory (no imports of GPU libraries):
+
+    cd /opt/carrot-jetlink/current
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_tinygrad_smoke
+
+The smoke tool requires a separately provisioned trusted Python >=3.11
+(candidate paths are reported), and a local checkout of the reviewed
+tinygrad/tinygrad repository containing the pinned commit at
+/opt/carrot-jetlink/cache/nexo-comma-research/tinygrad-source.
+Provision these separately on protected DATA, not on the system partition.
+The tool does not install Python or packages, download sources, change
+services, or alter the operational interpreter. Git archive reads the
+exact pinned commit rather than the working tree; no pickle is loaded.
+
+Only on the disconnected bench, with confirmed Offroad and external AI off:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_tinygrad_smoke --run --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+Uses the existing exclusive engine preparation lock, strict SSH guard,
+Display Only config, 6.5 GiB initial RAM, 2 GiB runtime floor, 4 GiB DATA
+reserve and a 180 second deadline. Isolated child uses a fixed 4096-element
+FP32 arithmetic workload, 3 warmups and 10 measured results against exact
+Python CPU arithmetic, with explicit CUDA device and synchronization.
+Timing includes transfer, graph preparation and readback; not kernel-only.
+Only a successful child with checked results records cuda_arithmetic_verified.
+The saved receipt is not proof of whole-model inference, road readiness,
+or a controlled TensorRT comparison. The 7000 view reads it without running
+any test. Missing Python/source is reported as blocked, not CUDA failure.
