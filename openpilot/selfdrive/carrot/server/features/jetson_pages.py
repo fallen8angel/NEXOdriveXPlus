@@ -985,6 +985,17 @@ $('offroadSystem').onclick=async()=>{
             +' · 제외 사유 '+JSON.stringify(inventory.rejection_counts??{}));
         }
       }
+      const suite=research.comma_onnx_suite_record;
+      if(suite){
+        lines.push('콤마 공식 모델 부분 연산 묶음(합성 입력) · '+suite.state
+          +' · 통과 '+suite.cases_passed+'/'+suite.cases_planned+' · 전체 모델 미검증'+(suite.error?' · '+suite.error:''));
+        for(const [name,row] of Object.entries(suite.cases||{})){
+          lines.push('  '+name+' · '+(row.operations||[]).join(' → ')+' · 노드 '+(row.indices||[]).join(',')
+            +' · 일치 '+yes(row.verified)+' · 평균 '+(row.mean_ms??'미측정')+'ms'
+            +' · 오차 초과 '+(row.outside_tolerance??'미측정')+' · RAM 최저 '+mib(row.minimum_available_bytes)
+            +(row.error?' · '+row.error:''));
+        }
+      }
       const comparison=research.light2_memory_comparison;
       for(const [profile,row] of Object.entries(comparison?.records||{})){
         lines.push('Light speed 2 '+profile+' · '+row.state+' · 빌더 RSS 최대 '+mib(row.peak_builder_rss_bytes)

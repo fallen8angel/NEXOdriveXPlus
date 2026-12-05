@@ -287,7 +287,7 @@ def validate_registry(contract, rows):
   return [r for r in rows if not r['registered']]
 
 
-def audit(root, guard, *, partial=False):
+def audit(root, guard, *, partial=False, suite=False):
   from openpilot.tools.jetson import comma_onnx_partial
   from openpilot.tools.jetson.carrot_external_stage import protected_data
   if guard() is not True:
@@ -312,7 +312,9 @@ def audit(root, guard, *, partial=False):
                 model_identity_verified=False, onnx_contract_verified=False, registry_checked=False,
                 backend_compatibility_verified=False, whole_model_verified=False, **safety())
 
-  if partial:
+  if suite:
+    result.update(scope='pinned_onnx_bounded_suite_synthetic_only',suite_parity_verified=False)
+  elif partial:
     result.update(scope='pinned_onnx_single_node_synthetic_only', cpu_reference_verified=False,
                   partial_gpu_executed=False, partial_node_parity_verified=False)
 
@@ -339,8 +341,10 @@ def audit(root, guard, *, partial=False):
       check()
       if not neural_ready(read_report(cache / CLANG_RECEIPT), read_report(cache / NEURAL_RECEIPT)):
         raise RuntimeError('Successful local Clang and neural operation receipts required')
-      if partial and not comma_onnx_partial.audit_ready(read_report(cache / RECEIPT)):
+      if (partial or suite) and not comma_onnx_partial.audit_ready(read_report(cache / RECEIPT)):
         raise RuntimeError('Successful pinned 440-node, 26-operator structural audit required')
+      if suite and not comma_onnx_partial.single_ready(read_report(cache / comma_onnx_partial.RECEIPT, limit=524288)):
+        raise RuntimeError('Successful actual single-node CPU/CUDA receipt required')
       source = lab / 'tinygrad-source'
       python = lab / 'python/bin/python3.11'
       if source.is_symlink() or not (source / '.git').is_dir() or (source / '.git').is_symlink() or not python.is_file():
@@ -348,7 +352,11 @@ def audit(root, guard, *, partial=False):
       target = lab / (COMMA_SHA+'.onnx')
       with tempfile.TemporaryDirectory(prefix='onnx-audit-',dir=lab) as temp:
         stage = Path(temp)
-        if partial:
+        if suite:
+          hash_file(target, check)
+          result['model_identity_verified'] = True
+          comma_onnx_partial.run_suite(target,stage,python,source,check,result)
+        elif partial:
           hash_file(target, check)
           result['model_identity_verified'] = True
           comma_onnx_partial.run_trial(target, stage, python, source, check, result)
@@ -361,7 +369,7 @@ def audit(root, guard, *, partial=False):
           check()
           downloaded.chmod(0o400)
           os.link(downloaded, target)  # no overwrite, same protected filesystem
-        if not partial:
+        if not (partial or suite):
           result['model_identity_verified'] = True
           report = stage / 'contract.json'
           run_child([sys.executable, '-I', '-B', '-c', INSPECT, str(target), str(COMMA_BYTES), COMMA_SHA],
@@ -394,24 +402,27 @@ def audit(root, guard, *, partial=False):
       if hasattr(error,'stderr_tail'): result['worker_stderr_tail'] = error.stderr_tail
     result['minimum_available_bytes'] = minimum
     result['after_cleanup_available_bytes'] = meminfo_bytes().get('MemAvailable_bytes')
-    save_json(cache / (comma_onnx_partial.RECEIPT if partial else RECEIPT),result)
+    receipt = comma_onnx_partial.SUITE_RECEIPT if suite else comma_onnx_partial.RECEIPT if partial else RECEIPT
+    save_json(cache / receipt,result)
   return result
 
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--run', action='store_true', required=True)
-  parser.add_argument('--partial', action='store_true', help='Explicit single-node synthetic CPU/CUDA parity trial after structural audit')
+  mode = parser.add_mutually_exclusive_group()
+  mode.add_argument('--partial', action='store_true', help='Explicit single-node synthetic CPU/CUDA parity trial after structural audit')
+  mode.add_argument('--suite', action='store_true', help='Explicit bounded synthetic operation and connected-region parity suite')
   parser.add_argument('--comma-ssh', required=True)
   parser.add_argument('--identity-file')
   args = parser.parse_args()
   from openpilot.tools.jetson.ssh_preflight import CommaGuard
   try:
-    result = audit(ROOT,CommaGuard(args.comma_ssh,args.identity_file,ROOT),partial=args.partial)
+    result = audit(ROOT,CommaGuard(args.comma_ssh,args.identity_file,ROOT),partial=args.partial,suite=args.suite)
   except Exception as error:
     result = dict(state='blocked',error=str(error)[:800],**safety())
   print(json.dumps(result,indent=2,ensure_ascii=False))
-  return 0 if result['state'] in ('onnx_registry_audited','partial_node_parity_passed') else 1
+  return 0 if result['state'] in ('onnx_registry_audited','partial_node_parity_passed','partial_suite_passed') else 1
 
 
 if __name__ == '__main__':

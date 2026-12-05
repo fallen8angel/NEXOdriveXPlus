@@ -313,3 +313,39 @@ and relative, not a production accuracy criterion. Memory, compute,
 disk, deadline and external AI OFF guards are unchanged. No full
 model execution, vehicle input or production activation. Actual model
 eligibility and physical CUDA parity are still unverified.
+
+
+## Bounded multi-case follow-up after actual single-node parity
+
+Physical bench result at 50b77679: actual node 192 (Gemm, FP16,
+input [1,2], output [1,512]) passed every comparison, 2 warmups and
+5 measured samples, max absolute error 0.00048828125, zero outside
+tolerance. GPU average 10.4844442 ms includes construction and
+readback; CPU reference 78.187226 ms includes reference setup and
+is not a comparable benchmark. Available RAM minimum 6900862976
+bytes, cleanup 7183761408 bytes; swap unused and no failed services.
+326 FLOAT16, 24 INT64, 1 BOOL initializers; 129 of 145 weighted
+candidates eligible, only one tested. Whole model still unverified.
+
+Next explicit disconnected-bench command:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_onnx_audit --run --suite --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+Require previous pinned structural, Clang/neural and actual single
+node receipts. Seven separate bounded cases: Conv, Gemm, MatMul, Gelu,
+Softmax, LayerNormalization and a connected weighted-to-activation
+pair selected by a real original graph edge. Preserve weights, node
+attributes, exact inferred shapes and precision. Select smallest
+eligible operation or pair; no guessed input shapes, full graph or
+vehicle inputs. CPU reference and Tinygrad CUDA child run separately
+for each case. Activation-only cases use an element bound, not
+a fabricated MAC estimate. Existing tolerances and all safety guards
+are unchanged. Per-case errors, timing, and available-memory minima
+are saved to a separate nexo-comma-onnx-suite.json receipt; all
+seven independently validated cases must pass to mark suite complete.
+A missing candidate or numerical mismatch remains explicit. A guard
+trip aborts the suite even if cleanup restores memory. The 600-second
+deadline is shared across the entire suite. The existing single-node
+receipt and normal structural audit are not replaced. No production
+engine, camera feed, vehicle-control path or runtime selection change.
+Actual device suite not yet executed.
