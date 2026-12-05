@@ -938,6 +938,10 @@ $('offroadSystem').onclick=async()=>{
         lines.push('Tinygrad 연구 환경 · Python '+lab.required_python+' 필요 · '+(interpreters.length?interpreters.join(', '):'후보 인터프리터 없음'),
           '고정 소스 체크아웃 '+yes(lab.local_source_checkout_present));
       }
+      const provision=research.tinygrad_provision_record;
+      if(provision)lines.push('Tinygrad 독립 연구 환경 준비(저장 기록) · '+provision.state
+        +' · Python '+provision.python_version+' '+yes(provision.python_ready)
+        +' · 고정 소스 '+yes(provision.source_ready)+(provision.error?' · '+provision.error:''));
       const smoke=research.tinygrad_smoke_record;
       if(smoke)lines.push('Tinygrad 합성 산술 시험(저장 기록) · '+smoke.state+' · CUDA 산술 '+yes(smoke.cuda_arithmetic_verified)
         +' · 평균 '+(smoke.arithmetic?.mean_ms??'미측정')+'ms · 전체 AI 모델 미검증'+(smoke.error?' · '+smoke.error:''));

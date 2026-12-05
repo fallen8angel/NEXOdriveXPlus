@@ -91,3 +91,38 @@ Only a successful child with checked results records cuda_arithmetic_verified.
 The saved receipt is not proof of whole-model inference, road readiness,
 or a controlled TensorRT comparison. The 7000 view reads it without running
 any test. Missing Python/source is reported as blocked, not CUDA failure.
+
+
+## Explicit DATA-only research environment acquisition
+
+The provisioning helper uses the reviewed astral-sh/python-build-standalone
+release 20261201, CPython 3.11.18 aarch64 GNU/Linux install-only archive
+(49,509,723 bytes; SHA256
+31f663075b70b09f97363be3caa84dee1fc394735188f9db476355fe5fada6a9).
+The release asset digest and size are pinned from GitHub release metadata.
+The helper verifies the archive before unpacking or executing it, validates
+the interpreter version/architecture/relocation and fetches the exact pinned
+Tinygrad Git commit with object validation. No apt, sudo, pip, system Python
+replacement, or automatic startup action is used.
+
+Run explicitly on the disconnected bench, after confirming Offroad,
+Display Only, external AI off, and at least 6.5 GiB available RAM:
+
+    cd /opt/carrot-jetlink/current
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_tinygrad_provision --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+The operation requires internet access to the pinned GitHub release and
+Tinygrad repository, the existing SSH guard, protected DATA and shared
+engine preparation lock. It retains the 2 GiB runtime RAM floor and 4 GiB
+DATA reserve, with a 900-second acquisition deadline. It stages files in
+a private temporary directory, confines archive paths and links, and only
+moves validated artifacts into the research directory. Ordinary failures
+clean up staged files; interrupted or pre-existing installations are not
+automatically overwritten. A successful receipt means acquisition only,
+not CUDA or AI inference verification. The 7000 read-only diagnostic page
+shows the saved preparation result separately from the smoke result.
+
+After successful provisioning, use the separately documented synthetic
+CUDA smoke command. Neither command selects a model, publishes a production
+engine, changes vehicle controls, or installs a service. The full Comma
+model ONNX comparison remains a separate later research task.

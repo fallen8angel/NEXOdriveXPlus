@@ -302,6 +302,14 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
   from openpilot.tools.jetson.comma_tinygrad_smoke import inventory, RECEIPT, TINYGRAD_COMMIT
   research = platform_inventory()
   research['tinygrad_lab'] = inventory(root)
+  from openpilot.tools.jetson.comma_tinygrad_provision import RECEIPT as PROVISION_RECEIPT, PYTHON_SHA, PYTHON_VERSION
+  provision_path = root / 'cache' / PROVISION_RECEIPT
+  provision = record(provision_path, 16384) if not provision_path.is_symlink() and provision_path.is_file() else {}
+  if (provision.get('scope') == 'research_acquisition_only' and provision.get('python_archive_sha256') == PYTHON_SHA
+      and provision.get('tinygrad_commit') == TINYGRAD_COMMIT and provision.get('python_version') == PYTHON_VERSION
+      and all(provision.get(k) is False for k in ('production_activation_allowed', 'vehicle_control_enabled',
+                                                 'production_engine_published', 'gpu_inference_verified'))):
+    research['tinygrad_provision_record'] = provision
   smoke_path = root / 'cache' / RECEIPT
   smoke = record(smoke_path, 16384) if not smoke_path.is_symlink() and smoke_path.is_file() else {}
   if (smoke.get('pinned_tinygrad_commit') == TINYGRAD_COMMIT and smoke.get('scope') == 'synthetic_arithmetic_only'
