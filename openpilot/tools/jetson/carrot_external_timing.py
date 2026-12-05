@@ -44,7 +44,7 @@ def snapshot_seed(root, stage):
   return receipt
 
 
-def build_cached(vendor, source, plan, receipt, sample, **options):
+def build_cached(vendor, source, plan, receipt, sample, *, verify_workspace=False, **options):
   """Use the pinned vendor cache API, but require an accepted seed before serialization."""
   stage = plan.parent
   path = stage / NAME
@@ -65,6 +65,11 @@ def build_cached(vendor, source, plan, receipt, sample, **options):
       raise RuntimeError('Effective TensorRT optimization level differs from the cache study')
     if Path(requested) != path:
       raise ValueError('Private timing cache path changed')
+    if verify_workspace:
+      effective = config.get_memory_pool_limit(vendor.trt.MemoryPoolType.WORKSPACE)
+      if effective != options['workspace']:
+        raise ValueError('TensorRT did not apply the requested vendor workspace')
+      evidence['effective_workspace_bytes'] = effective
     evidence['before_attach'] = sample()
     save_json(record, evidence)
     cache = config.create_timing_cache(b'')

@@ -16,6 +16,7 @@ import inspect
 import json
 import multiprocessing
 import os
+import re
 from pathlib import Path
 from contextlib import nullcontext
 import shutil
@@ -720,8 +721,15 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           no_compilation_cache: bool = False, memory_wait_s: int = 0,
           prepatch_only: bool = False, retain_checked_prepatch: bool = False,
           reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, external_frames=None, external_tactic128=False,
-          external_parser_only=False, external_cache_mode=None):
-  if external_cache_mode not in (None, 'existing', 'pair') or (external_cache_mode and (external_frames != 3 or external_tactic128 or external_parser_only)):
+          external_parser_only=False, external_cache_mode=None, external_plan=None):
+  if external_plan is not None:
+    from openpilot.tools.jetson.carrot_external_plan import plan_path
+    if (not isinstance(external_plan, tuple) or len(external_plan) != 2 or not all(isinstance(x, str) for x in external_plan)
+        or not re.fullmatch('[0-9a-f]{64}', external_plan[1]) or external_frames != 140 or external_cache_mode or external_parser_only):
+      raise ValueError('A reviewed plan and independent provenance digest require isolated 3-to-140 replay')
+    plan_path(external_plan[0])
+  if external_cache_mode not in (None, 'existing', 'pair', 'workspace') or (external_cache_mode and
+      (external_frames != (140 if external_cache_mode == 'workspace' else 3) or external_tactic128 or external_parser_only)):
     raise ValueError('Timing cache reuse requires the isolated three-frame tactic256 profile')
   if type(external_tactic128) is not bool or (external_tactic128 and external_frames != 3):
     raise ValueError("External tactic128 requires the isolated replay of three frames")
@@ -968,7 +976,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       external_tactic = 128 if external_tactic128 else 256
       profile = 'parser-memory' if external_parser_only else f'{external_frames}-tactic128' if external_tactic128 else str(external_frames)
       if external_cache_mode:
-        profile = '3-seeded' if external_cache_mode == 'existing' else '3-cache-pair'
+        profile = {'existing': '3-seeded', 'pair': '3-cache-pair', 'workspace': 'workspace-140'}[external_cache_mode]
+      if external_plan:
+        profile = 'reviewed-140'
       stem = f'nexo-carrot-{MODEL_ID}-{profile}'
       report['boot_id'] = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
       target, timeline_target = cache / (stem + '-result.json'), cache / (stem + '-memory.json')
@@ -976,6 +986,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                     requested_frames=external_frames, cache_mode=external_cache_mode, partition_cut=None, workspace_mib=256, tactic_dram_mib=external_tactic,
                     optimization_level=3 if external_cache_mode else 0, split_builder=True, gpu_inference_verified=False, gpu_parity_verified=False,
                     production_activation_allowed=False)
+      if external_plan:
+        report.update(existing_plan=True, workspace_mib=None, tactic_dram_mib=None, optimization_level=None, engine_build_attempted=False)
+      if external_cache_mode == 'workspace':
+        report.update(workspace_mib='vendor_adaptive')
       if external_parser_only:
         report.update(requested_frames=0, parser_only=True, engine_build_attempted=False,
                       workspace_mib=None, tactic_dram_mib=None, optimization_level=None)
@@ -1015,7 +1029,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         raise
     if external:
       args = (ROOT, release, stage, external_frames, external_tactic)
-      if external_cache_mode:
+      if external_plan:
+        args += (None, external_plan)
+      elif external_cache_mode:
         args += (external_cache_mode,)
       child = multiprocessing.get_context('spawn').Process(target=external_worker, args=args)
     else:
@@ -1083,6 +1099,13 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if whole_carrot_probe:
           sample['builder_progress'] = worker_status.get('progress')
           sample['builder_progress_detail'] = worker_status.get('builder_progress_detail')
+        if external_cache_mode == 'workspace' and phase == 'trt_build':
+          sample['last_sampled_trt_subphase'] = read_report(stage / 'trt-subphase.json')
+        if (external_plan or external_cache_mode == 'workspace') and timeline.total_samples % 10 == 0:
+          from openpilot.tools.jetson.host import temperature
+          temp = temperature()
+          if temp is not None:
+            report['maximum_sampled_temperature_c'] = max(report.get('maximum_sampled_temperature_c', temp), temp)
         timeline.record(sample, phase)
         if guarded_whole and type(sample.get('MemAvailable_bytes')) is not int:
           raise RuntimeError('Whole Carrot memory sample unavailable; stopping')
@@ -1289,6 +1312,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
             report['cold_timing'] = read_report(stage / 'timing-cold.json')
             report['cold_builder_checkpoints'] = read_report(stage / 'cold-checkpoints.json').get('events', [])
             report['cold_builder_profile'] = read_report(stage / 'cold-profile.json')
+          if external_cache_mode == 'workspace':
+            report['cold_timing'] = read_report(stage / 'timing-cold.json')
+            report['last_sampled_trt_subphase'] = read_report(stage / 'trt-subphase.json')
           report['timing_seed'] = read_report(stage / 'timing-seed.json')
         report['builder_rss_samples'] = timeline.builder_samples
         report['maximum_builder_rss_bytes_sampled'] = timeline.maximum_builder_rss_bytes
@@ -1296,7 +1322,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report['builder_profile'] = read_report(stage / 'builder-profile.json')
         report['builder_checkpoints'] = read_report(stage / 'builder-checkpoints.json').get('events', [])
         report['phase_memory'] = dict(timeline.phase_memory)
-        for completed in ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'parser_memory'):
+        for completed in ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'parser_memory', 'verify_plan', 'short_gpu', 'short_cpu', 'gpu_replay'):
           proof = read_report(stage / (completed + '.json'))
           if proof:
             report[completed] = proof

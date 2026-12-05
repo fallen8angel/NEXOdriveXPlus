@@ -194,3 +194,31 @@ TensorRT 10.3 헤더는 레벨 0에서 첫 실행 가능한 tactic을 선택하�
 `phase_memory.trt_cold`와 `phase_memory.trt_build`의 최대 빌더 RSS, 최저 MemAvailable·CmaFree 및 표본 수를 비교한다.
 `phase_handoffs`의 elapsed_s는 프로세스 시작·파싱·plan 기록을 포함하고, `replay_cold` 및 `gpu_replay`에 각 추론 지연과 오차가 있다.
 측정 누락은 0 절감으로 간주하지 않는다. 순차 실험이므로 OS 파일 캐시·온도·클럭과 시작 RAM 차이가 남는다.
+
+### Light speed 2 기존 엔진 확인과 동일 엔진 재생
+
+당근의 성공 기준 [7c6be06a](https://github.com/ajouatom/openpilot/blob/7c6be06a5b67b49f48b4a68a5a73336ff199c529/tools/jetlink/prepare_cache.py),
+[carrot-wip b32b2dc4](https://github.com/ajouatom/openpilot/blob/b32b2dc476ab33a1e9eb5dc2a514ab5e173a4f1a/tools/jetlink/prepare_cache.py),
+[carrot-jetson d0dc96fa](https://github.com/ajouatom/carrot-jetson/blob/d0dc96fa32410403dfb2fefff3e2909c11ec109b/tools/jetlink/prepare_cache.py)의 import 도구는 같은 소스다.
+오프라인 시험은 이 도구의 실제 Jetlink ONNX 계약 판독과 TRT 장치 확인을 재사용한다. 운영 캐시를 설치하는 단계와 마지막 로드 모델 갱신은 운영 도구에만 있다.
+확인한 공개 릴리스 자산과 서명 카탈로그에는 직접 검증 가능한 Light speed 2 plan 및 그 SHA가 없었다. 배포 런타임 tar.gz는 명세의 SHA256(026453481bdfa271ff9cd4d96067f49ba4e95a7b4bfb8f131c351556113bf5b2)과 일치했고 내부 일반 파일 1,186개 중 .plan과 .engine은 0개였다. 상류의 측정치는 이 장치의 결과와 별도로 해석한다.
+
+완전 Offroad에서 위 SSH 함수로 먼저 `carrot_trial --inventory-plans`를 실행한다. 보호된 DATA의 engines, models, nexo-carrot-research,
+engine-candidates 캐시 및 기존 nexo-ai-validation 내부를 제한적으로 조회한다. `claimed_match`는 메타데이터의 모델 표기다.
+`partial` 또는 `unscanned`는 수집 한도에 걸린 경로다. 스캔은 엔진 로드와 파일 복사를 수행하지 않는다.
+
+기존 엔진을 시험하려면 같은 디렉터리에 `NAME.plan`, 원래 엔진 메타데이터 `NAME.json`, 신뢰한 제작자가 확인한
+`NAME.provenance.json`이 필요하다. 제작자 기록은 `producer_commit`, `model_sha256`, `patched_sha256`, `plan_sha256`,
+`metadata_sha256`, `plan_bytes`, `runtime`을 포함한다. runtime에는 `device`, `device_model`, `multiprocessors`, `device_memory_bytes`,
+`l4t_package`, `trt_version`, `cuda_runtime`, `cuda_driver`가 있어야 한다. CUDA 버전은 Runtime API가 반환한 정수다.
+출처를 확인한 독립적인 채널에서 받은 **제작자 기록 파일의 SHA256**을 사용한다. 옆에 있는 파일을 직접 해싱한 값만으로는 출처를 증명할 수 없다.
+예를 들어 위 함수에 `--reviewed-plan cache/engines/NAME.plan --provenance-sha256 DIGEST`를 한 문자열로 전달한다.
+검증 실패 시 중지하고, 통과 시 시험 폴더의 사본으로 합성 3프레임 전체 출력을 비교한다. 통과한 동일 엔진만 140프레임 연속 CPU·GPU 비교로 이어진다.
+
+후보가 없거나 신뢰 자료를 확보할 수 없는 경우, 별도 선택인 `carrot_trial --upstream-workspace`로 격리 빌드를 시험할 수 있다.
+당근 빌더의 실제 `workspace_bytes()`로 가용 메모리의 40%를 256MiB~4GiB로 제한하고 TRT 설정을 다시 읽어 확인한다.
+이전 OPT3 cold 조건의 tactic 256MiB, 빌더 스레드 1, aux 0, 컴파일 캐시 해제, 빈 timing cache는 동일하다.
+큰 workspace는 더 많은 tactic을 허용하여 메모리 압박을 **늘릴 수도 있다**. 2GiB 하한과 종료 후 정리는 그대로 적용된다.
+전처리 SHA `9f6f01081942f93cd9175a51d69b98f44427d86f1461083e686496c21e766f96`를 검증하며 새 모델 다운로드는 필요하지 않다.
+`cache/nexo-carrot-light-speed-2-{reviewed-140,workspace-140}-result.json`에 엔진 출처·빌드·3/140프레임 결과·측정 온도·시험 후 메모리가 단계별로 남는다.
+workspace 시험의 memory.json에는 RAM 표본과 가장 최근에 관측한 TRT 하위 단계가 기록된다. 이 표본은 개별 CUDA 할당의 소유자를 확정하지 않는다.
