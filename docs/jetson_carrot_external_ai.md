@@ -151,3 +151,46 @@ DATA 결과 파일은 cache/nexo-carrot-light-speed-2-parser-memory-result.json�
   응답하지 않으면 원인을 남긴다. host_fingerprint에는 설치된 CUDA·TRT 패키지 정보가 있다.
 * 힙 반환으로 RSS가 줄어도 전체 엔진 빌드가 가능하다는 뜻은 아니다. 2GiB 보호 기준과
   GPU 정확도 판정은 그대로 적용한다. 파서 시험 완료는 GPU 실행으로 표시되지 않는다.
+
+## Light speed 2 빌더와 실행기 메모리 비교 (2026-12-05)
+
+비교 기준은 [carrot-wip 28827bbf9e561869b4d98b3ec98412140a1bc6ed](https://github.com/ajouatom/openpilot/tree/28827bbf9e561869b4d98b3ec98412140a1bc6ed/third_party/jetlink/jetlink),
+[carrot-jetson d0dc96fa32410403dfb2fefff3e2909c11ec109b](https://github.com/ajouatom/carrot-jetson/tree/d0dc96fa32410403dfb2fefff3e2909c11ec109b/third_party/jetlink/jetlink),
+[NEXO 0585dc6de041b2a9e9b88afaa1900a89f9171cc3](https://github.com/fallen8angel/NEXOdriveXPlus/tree/0585dc6de041b2a9e9b88afaa1900a89f9171cc3/openpilot/tools/jetson)이다.
+아래의 상류 경로는 두 저장소의 `third_party/jetlink/jetlink/`를 기준으로 한다. NEXO 빌더 원본은 두 번째 저장소에 고정되어 있다.
+47초 기록의 서명 호스트와 최신 carrot-wip의 빌더 파일은 같은 Git 객체다. 이 사실만으로 성공 당시의 실행 옵션까지 알 수는 없다.
+
+| 항목 및 확인한 소스 | 당근 구현 | NEXO 기존 경로와 이번 판단 |
+|---|---|---|
+| 빌더·파서 수명 / `server/backends/trt/build.py` | 임시 디렉터리 안에서 Builder → Network → Parser → Config → 직렬화. 파서와 가중치는 직렬화까지 생존 | 동일한 벤더 객체를 사용한다. CPU, 전처리, 빌드, 재생은 순차 자식 프로세스이며 종료 후 OS가 주소 공간을 회수한다. 파서 조기 해제는 적용하지 않았다. |
+| Workspace / 위 파일, `server/platform.py` | Linux MemAvailable의 40%, 256MiB~4GiB. 측정 불가 시 4GiB | 고정 256MiB. 후보 tactic의 workspace 상한이며 빌더 전체 호스트·GPU 메모리 한도가 아니다. 이번 비교에서는 고정한다. |
+| Tactic DRAM / 위 파일, NEXO `nexo_n16_trt_memory.py` | 해당 풀을 별도로 설정하지 않는다 | 256/128MiB 실측 그룹 최대 RSS 차이는 8.61MiB. 풀 축소에 따른 전체 피크 감소는 확인되지 않았다. |
+| 빌더 스레드 / 같은 파일 | max_threads 명시 없음. 실제 개수 미확인 | 1개 지정 및 읽기 검증. 병렬 작업과 빌드 시간에 영향을 줄 수 있으나 절감량 미측정. |
+| 보조 스트림 / 같은 파일 | max_aux_streams 명시 없음. 실제 수 미확인 | 0 고정. 다중 스트림에 필요한 버퍼와 병렬 실행의 절충이며 파서 메모리 절약 증거는 없다. |
+| 최적화·타이밍 캐시 / `trt/__init__.py`, `trt/build.py` (모두 `server/backends/` 아래) | 기본 레벨 3. GPU·TRT별 파일을 읽어 불일치 무시 없이 등록하고 성공 후 원자 교체 | 기존 레벨 0에서는 TensorRT 10.3이 timing cache를 사용하지 않는다. 새 연구는 레벨 3에서 같은 조건의 빈 캐시/채운 캐시를 비교한다. 캐시 등록은 tactic 적중 증거가 아니다. |
+| 컴파일 캐시 / `trt/build.py`, NEXO `nexo_n16_trt_memory.py` | DISABLE_COMPILATION_CACHE를 설정하지 않음 | 비활성 플래그를 양쪽에 동일 적용한다. 커널 재컴파일 비용과 캐시 크기에 영향이 있을 수 있다. 두 캐시 실험을 섞지 않는다. |
+| ONNX 전처리·복사 / `onnx_patch.py`, `trt/build.py` | 원본을 패치한 임시 파일을 parse_from_file로 읽음 | 별도 프로세스에서 전처리하고 SHA 확인 후 같은 DATA 파일의 하드링크를 사용한다. 파서에 대형 Python bytes를 전달하지 않는다. CPU·전처리 종료 후 약 20.8MiB 순감소. |
+| CUDA 공유 메모리·Swap·CMA / `server/platform.py`, NEXO `nexo_n16_diagnostics.py` | workspace 계산에 swap을 포함하지 않는다. 성공 당시 프로세스별 CUDA 할당과 CMA 최저치 미공개 | 통합 RAM에서 장치 여유, 시스템 MemAvailable, RSS 및 CMA는 범위가 겹친다. 파싱 완료 약 4.76GiB, 빌드 중 약 1.95GiB, CMA 최저 268KiB. 이 값만으로 단일 할당 실패 원인을 지정할 수 없다. |
+| GPU 버퍼·CUDA Graph / `trt/engine.py`, `trt/cudart.py` | 바인딩마다 device·pinned host 버퍼를 생성·재사용. 준비 이후 그래프 캡처·재생, close 시 해제 | 고정 벤더 엔진을 재사용하고 일반 실행과 캡처 결과를 먼저 비교한다. 엔진 생성 후의 경로이므로 이번 빌드 중단을 해결하는 수단으로 사용하지 않는다. |
+| 순환 상태 / carrot-wip `trt/engine.py`, `trt/state_buffers.py`, `trt/device_state.py` | 지원되는 상태 계약에서 장치 내부 피드백·유한값 확인. 고정 carrot-jetson에는 최신 device_state 코드가 없다 | `carrot_external_replay.py`에서 CPU/GPU 각각 모든 상태 출력과 원본 자료형을 확인한다. 이 경로를 GPU 내부 피드백으로 교체하면 비교 범위가 달라진다. |
+| 반환 및 엔진 설치 / `trt/build.py`, `trt/engine.py` | carrot-wip은 plan을 fsync/replace. GPU 실행 자원은 소유자가 close | 연구 자식 종료, 임시 plan 제거, 단계별 RSS·CMA와 종료 후 가용 RAM 관측. 실물 종료 후 RAM 6.5GiB, swap 0. 운영 엔진을 교체하지 않는다. |
+| JetPack·CUDA·TensorRT / 서명 호스트 기록, `nexo_n16_parser_memory.py` | L4T R36.4.7, TRT 10.3, Orin-sm87 FP16. 성공 당시 CUDA 패키지·할당기·캐시 내용·workspace 실효값은 미확인 | 실제 호스트 패키지는 파서 단독 결과의 host_fingerprint로 조회한다. SDK 버전이 같아도 시작 시점 가용 RAM과 서비스 점유까지 같다고 보지 않는다. |
+
+TensorRT 10.3 헤더는 레벨 0에서 첫 실행 가능한 tactic을 선택하고 timing cache를 따르지 않는다고 명시한다.
+캐시 재사용에 따른 메모리 **감소를 전제하지 않는다**. 캐시 로드·검사 자체가 호스트 RAM을 사용하고, 레벨 3에서는 더 많은 후보를 탐색할 수 있다.
+[TensorRT 10.3 IBuilderConfig 문서](https://github.com/NVIDIA/TensorRT/blob/5b990f0a739d8faf962dfe54f4829942633c639c/include/NvInfer.h#L9395-L9406)
+
+완전 Offroad에서 위 SSH 함수로 `carrot_trial --timing-cache-pair`를 실행하면 동일 원본·동일 전처리·동일 합성 3프레임 CPU 기준을 한 번 준비한다.
+레벨 3·FP16·workspace/tactic 256MiB·스레드 1·보조 스트림 0·컴파일 캐시 비활성 조건에서 첫 자식이 빈 캐시로 빌드한다.
+다음 자식은 CPU와 모든 출력을 비교하고 첫 plan을 제거한다. 새 빌더 자식은 첫 빌드가 남긴 같은 GPU/TRT 키의 scratch 캐시를 SHA 검증 후 등록한다.
+모델별 운영 캐시, 네트워크 및 서비스에는 쓰지 않는다. 첫 실행에서 정상적인 캐시가 생성되지 않거나 2GiB 보호로 중단되면 재사용 빌드는 진행하지 않는다.
+한쪽의 수치 실패도 결과에 보존한다. 3프레임과 캐시 등록은 140프레임 정확도·장기 안정성·실차 검증을 대신하지 않는다.
+
+이미 같은 장치의 `cache/engines/timing.trt10.3.0.Orin-sm87.cache`가 있는 경우에는 `carrot_trial --seeded-timing-cache`로
+읽기 전용 복사본을 사용한 레벨 3 단독 시험도 가능하다. 원본 부재, 심볼릭 링크, 32MiB 초과, SHA나 장치 불일치, TRT 거부 시 중단한다.
+이 단독 결과를 과거 레벨 0과 비교해 타이밍 캐시 하나의 효과로 해석할 수 없다.
+
+7000과 통합 진단은 `3-cache-pair` 및 `3-seeded` 기록을 각각 보존한다. DATA의 `cache/nexo-carrot-light-speed-2-3-cache-pair-result.json`에서
+`phase_memory.trt_cold`와 `phase_memory.trt_build`의 최대 빌더 RSS, 최저 MemAvailable·CmaFree 및 표본 수를 비교한다.
+`phase_handoffs`의 elapsed_s는 프로세스 시작·파싱·plan 기록을 포함하고, `replay_cold` 및 `gpu_replay`에 각 추론 지연과 오차가 있다.
+측정 누락은 0 절감으로 간주하지 않는다. 순차 실험이므로 OS 파일 캐시·온도·클럭과 시작 RAM 차이가 남는다.

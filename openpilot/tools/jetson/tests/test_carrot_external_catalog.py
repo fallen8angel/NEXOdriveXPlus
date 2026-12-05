@@ -473,3 +473,161 @@ def test_parser_study_captures_distinct_memory_views_without_serializing(tmp_pat
   with pytest.raises(ValueError, match='parser input changed'):
     external._phase('parser_memory', tmp_path, tmp_path / 'model', {}, tmp_path, None)
   assert len(parsed) == 1
+
+
+@pytest.mark.parametrize('kind', ['missing', 'empty', 'oversized', 'symlink', 'directory_link', 'fifo'])
+def test_seed_snapshot_rejects_unsafe_inputs(tmp_path, kind):
+  import os
+  from openpilot.tools.jetson import carrot_external_timing as timing
+  engines = tmp_path / 'cache/engines'
+  engines.mkdir(parents=True)
+  path = engines / timing.NAME
+  if kind == 'symlink':
+    path.symlink_to(tmp_path / 'other')
+  if kind == 'directory_link':
+    engines.rmdir()
+    engines.symlink_to(tmp_path)
+  if kind == 'fifo':
+    os.mkfifo(path)
+  if kind in ('oversized', 'empty'):
+    with path.open('wb') as f:
+      f.truncate(timing.MAX_BYTES + 1 if kind == 'oversized' else 0)
+  with pytest.raises((ValueError, OSError)):
+    timing.snapshot_seed(tmp_path, tmp_path)
+  assert not (tmp_path / 'timing-seed.json').exists()
+
+
+@pytest.mark.parametrize('mode', ['accepted', 'empty_cache', 'rejected', 'changed', 'wrong_device', 'build_failure'])
+def test_seeded_vendor_reuses_private_copy_or_stops_before_serialization(tmp_path, mode):
+  from openpilot.tools.jetson import carrot_external_timing as timing
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
+  engines = tmp_path / 'cache/engines'
+  engines.mkdir(parents=True)
+  seed = engines / timing.NAME
+  seed.write_bytes(b'xyz' if mode == 'empty_cache' else b'abc-containing-timings')
+  previous = seed.read_bytes()
+  stage = tmp_path / 'scratch'
+  stage.mkdir()
+  receipt = timing.snapshot_seed(tmp_path, stage)
+  assert receipt['sha256'] == hashlib.sha256(previous).hexdigest()
+  if mode == 'changed':
+    (stage / timing.NAME).write_bytes(b'x' * len(previous))
+  loaded, serialized = [], []
+  def create(blob):
+    loaded.append(blob)
+    return SimpleNamespace(serialize=lambda: blob or b'xyz')
+  def attach(cache, *, ignore_mismatch):
+    assert ignore_mismatch is False
+    return mode != 'rejected'
+  def original(*args):
+    pytest.fail('must not silently fall back to a cold build')
+  def build(source, plan, timing_cache, **kwargs):
+    obj = vendor._load_timing_cache(SimpleNamespace(builder_optimization_level=3, create_timing_cache=create, set_timing_cache=attach), timing_cache)
+    assert obj is not None
+    serialized.append(1)
+    if mode == 'build_failure':
+      raise RuntimeError('guarded build interrupted')
+    timing_cache.write_bytes(b'updated by vendor')
+  vendor = SimpleNamespace(timing_cache_path=lambda stage: stage / ('other' if mode == 'wrong_device' else timing.NAME),
+                           _load_timing_cache=original, build_engine=build)
+  def run():
+    timing.build_cached(vendor, tmp_path / 'model', stage / 'trial.plan', receipt, lambda: {'VmRSS_bytes': 123}, optimization_level=3)
+  if mode == 'accepted':
+    run()
+  else:
+    with pytest.raises((ValueError, RuntimeError)):
+      run()
+  assert bool(serialized) == (mode in ('accepted', 'build_failure'))
+  if serialized:
+    proof = read_report(stage / 'timing-seed.json')
+    assert loaded == [b'', previous] and proof['accepted'] and not proof['tactic_hits_measured']
+    assert proof['before_attach'] == proof['after_attach'] == {'VmRSS_bytes': 123}
+  assert seed.read_bytes() == previous and vendor._load_timing_cache is original
+
+
+def test_missing_timing_seed_never_launches_cold_build_or_cpu(tmp_path, monkeypatch):
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
+  monkeypatch.setattr(external.os, 'setsid', lambda: None)
+  monkeypatch.setattr(external.os, 'nice', lambda n: None)
+  monkeypatch.setenv('CUDA_MODULE_LOADING', '')
+  monkeypatch.setattr(external, 'source_path', lambda *_: tmp_path / 'source')
+  monkeypatch.setattr(trial, 'verify_whole_vendor', lambda *_: 'fixture')
+  monkeypatch.setattr(external.multiprocessing, 'get_context', lambda *_: pytest.fail('unexpected child'))
+  external.worker(tmp_path, tmp_path, tmp_path, 3, 256, 'existing')
+  result = read_report(tmp_path / 'result.json')
+  assert result['state'] == 'failed' and result['phase'] == 'timing_seed_preflight' and not result['gpu_inference_verified']
+  for frames, tighter in ((3, True), (140, False), (None, False)):
+    with pytest.raises(ValueError, match='Timing cache reuse'):
+      trial.trial(lambda: pytest.fail('unexpected admission'), external_cache_mode='existing', external_frames=frames, external_tactic128=tighter)
+
+
+def test_cache_pair_builds_same_opt3_configuration_and_checks_generated_seed(tmp_path):
+  from openpilot.tools.jetson import carrot_external_timing as timing
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
+  loaded = []
+  def create(blob):
+    return SimpleNamespace(serialize=lambda: blob or b'header')
+  def build(source, plan, timing_cache, **kwargs):
+    assert kwargs == {'optimization_level': 3}
+    def attach(cache, *, ignore_mismatch):
+      assert not ignore_mismatch
+      loaded.append(cache.serialize())
+      return True
+    vendor._load_timing_cache(SimpleNamespace(builder_optimization_level=3, create_timing_cache=create,
+                                              set_timing_cache=attach), timing_cache)
+    timing_cache.write_bytes(b'header-tactics')
+  vendor = SimpleNamespace(timing_cache_path=lambda stage: stage / timing.NAME, _load_timing_cache=None, build_engine=build)
+  for level in (0, 3):
+    if level == 0:
+      with pytest.raises(ValueError, match='optimization level'):
+        timing.build_cached(vendor, None, tmp_path / 'cold.plan', None, dict, optimization_level=level)
+      continue
+    timing.build_cached(vendor, None, tmp_path / 'cold.plan', None, dict, optimization_level=level)
+    seed = read_report(tmp_path / 'timing-seed.json')
+    assert seed['sha256'] == hashlib.sha256(b'header-tactics').hexdigest()
+    timing.build_cached(vendor, None, tmp_path / 'research.plan', seed, dict, optimization_level=level)
+  assert loaded == [b'header', b'header-tactics']
+  assert read_report(tmp_path / 'timing-cold.json')['initial_cache'] == 'empty'
+  assert read_report(tmp_path / 'timing-seed.json')['initial_cache'] == 'seeded'
+
+
+@pytest.mark.parametrize('fail_at', [None, 'trt_cold', 'replay_cold', 'trt_build', 'no_seed'])
+def test_pair_uses_only_one_cpu_reference_and_aborts_on_worker_failure(tmp_path, monkeypatch, fail_at):
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
+  monkeypatch.setattr(external.os, 'setsid', lambda: None)
+  monkeypatch.setattr(external.os, 'nice', lambda n: None)
+  monkeypatch.setenv('CUDA_MODULE_LOADING', '')
+  monkeypatch.setattr(external, 'source_path', lambda *_: tmp_path / 'source')
+  monkeypatch.setattr(trial, 'verify_whole_vendor', lambda *_: 'fixture')
+  monkeypatch.setattr(trial, 'mem_available', lambda: 7 << 30)
+  phases = []
+  class Job:
+    pid = 1234
+    def __init__(self, target, args):
+      self.role = args[0]
+      if self.role in ('trt_cold', 'trt_build'):
+        assert args[-2:] == (256, 'pair')
+    def start(self):
+      phases.append(self.role)
+    def join(self):
+      self.exitcode = int(self.role == fail_at)
+      if self.role == 'trt_cold':
+        (tmp_path / 'cold.plan').touch()
+        if fail_at != 'no_seed':
+          save_json(tmp_path / 'timing-seed.json', {'sha256': 'fixture'})
+      if self.role == 'trt_build':
+        assert not (tmp_path / 'cold.plan').exists()
+      save_json(tmp_path / (self.role + '.json'), {'outside_tolerance': int(self.role == 'replay_cold'),
+                'numerical_parity_verified': False, 'input_sequence_sha256': {'camera': 'same'}, 'frames': 3})
+  monkeypatch.setattr(external.multiprocessing, 'get_context', lambda _: SimpleNamespace(Process=Job))
+  external.worker(tmp_path, tmp_path, tmp_path, 3, 256, 'pair')
+  expected = ['cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'gpu_replay']
+  last = 'replay_cold' if fail_at == 'no_seed' else fail_at
+  assert phases == (expected[:expected.index(last) + 1] if last else expected)
+  result = read_report(tmp_path / 'result.json')
+  assert not result['gpu_parity_verified'] and not result['production_engine_published']
+  if fail_at:
+    assert result['state'] == 'failed' and result['phase'] == ('timing_seed_preflight' if fail_at == 'no_seed' else fail_at)
+  else:
+    assert result['state'] == 'candidate_accuracy_failed'
+    assert manage.offline_stage({**result, 'cache_mode': 'pair'}, 3, True, 'boot', 12) == 'parity_failed'
