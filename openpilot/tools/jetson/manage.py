@@ -329,8 +329,11 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                                                'gpu_inference_verified', 'gpu_parity_verified'))):
     research['tinygrad_neural_record'] = {k: v for k, v in neural.items() if k not in ('worker_stderr_tail', 'compiler_inventory')}
     evidence = neural.get('neural_operations')
+    valid = valid_neural_report(evidence)
+    if not valid:
+      research['tinygrad_neural_record'].pop('neural_operations', None)
     research['tinygrad_neural_record']['neural_ops_verified'] = (
-      neural.get('state') == 'synthetic_neural_ops_passed' and valid_neural_report(evidence)
+      neural.get('state') == 'synthetic_neural_ops_passed' and valid
       and all(row['outside_tolerance'] == 0 for row in evidence['cases']))
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
