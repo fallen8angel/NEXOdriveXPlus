@@ -355,7 +355,7 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
       node_count=contract.get('node_count'), inputs=contract.get('inputs'), outputs=contract.get('outputs'))
   from openpilot.tools.jetson import comma_onnx_partial
   partial_path = root / 'cache' / comma_onnx_partial.RECEIPT
-  partial = record(partial_path, 65536) if not partial_path.is_symlink() and partial_path.is_file() else {}
+  partial = record(partial_path, 524288) if not partial_path.is_symlink() and partial_path.is_file() else {}
   if (partial.get('scope') == 'pinned_onnx_single_node_synthetic_only' and partial.get('sha256') == COMMA_SHA
       and partial.get('source_commit') == COMMA_COMMIT and partial.get('nbytes') == COMMA_BYTES
       and partial.get('pinned_tinygrad_commit') == TINYGRAD_COMMIT
@@ -369,9 +369,13 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
     summary['partial_node_parity_verified'] = (valid and partial.get('state') == 'partial_node_parity_passed'
                                                and gpu['outside_tolerance'] == 0)
     if comma_onnx_partial.valid_reference(meta):
-      summary['reference'] = {k: meta.get(k) for k in ('operation','node_index','input_shape','output_shape','estimated_macs')}
+      summary['reference'] = {k: meta.get(k) for k in ('operation','node_index','input_shape','output_shape','estimated_macs','dtype')}
     if valid:
       summary['gpu'] = {k: gpu[k] for k in ('mean_ms','outside_tolerance','max_abs_error','max_tolerance_ratio')}
+    inventory = partial.get('candidate_diagnostics')
+    if isinstance(inventory, dict) and inventory.get('node_count') == 440:
+      summary['candidate_diagnostics'] = {k: inventory.get(k) for k in (
+        'candidate_count','eligible_candidates','rejection_counts','initializer_dtypes','activation_dtypes')}
     research['comma_onnx_partial_record'] = summary
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
