@@ -20,11 +20,11 @@ from openpilot.tools.jetson.comma_research_audit import TINYGRAD_COMMIT, safety
 from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes, save_json
 from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN, RUNTIME_FLOOR
 
-PYTHON_VERSION = '3.11.14'
-PYTHON_URL = ('https://github.com/astral-sh/python-build-standalone/releases/download/20251014/'
-              'cpython-3.11.14%2B20251014-aarch64-unknown-linux-gnu-install_only.tar.gz')
-PYTHON_SHA = '8b033614f3a6969d86c20f9b823277ee8e1f72788307c082a44d2ad4cc856e2b'
-PYTHON_BYTES = 47379070
+PYTHON_VERSION = '3.11.18'
+PYTHON_URL = ('https://github.com/astral-sh/python-build-standalone/releases/download/20261201/'
+              'cpython-3.11.18%2B20261201-aarch64-unknown-linux-gnu-install_only.tar.gz')
+PYTHON_SHA = '31f663075b70b09f97363be3caa84dee1fc394735188f9db476355fe5fada6a9'
+PYTHON_BYTES = 49509723
 SOURCE_URL = 'https://github.com/tinygrad/tinygrad.git'
 RECEIPT = 'nexo-comma-tinygrad-provision.json'
 EXTRACT_LIMIT = 512 * 1024**2
