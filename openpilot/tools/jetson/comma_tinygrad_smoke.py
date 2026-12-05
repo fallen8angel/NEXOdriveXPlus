@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -160,7 +161,8 @@ class ChildFailure(RuntimeError):
   def __init__(self, code, tail):
     self.code, self.stderr_tail = code, tail
     lines = [line.strip() for line in tail.splitlines() if line.strip()]
-    super().__init__(f'Child failed with exit {code}: {lines[-1] if lines else "no stderr"}')
+    detail = next((line for line in reversed(lines) if any(k in line for k in ('Error:', 'Exception:'))), lines[-1] if lines else 'no stderr')
+    super().__init__(f'Child failed with exit {code}: {detail}')
 
 
 def stderr_tail(path):
@@ -195,8 +197,12 @@ def run_child(command, output, stage, check, *, max_bytes=ARCHIVE_LIMIT, profile
         process.wait(timeout=5)
 
 
-def probe(root, guard, *, profile='upstream-default'):
+def probe(root, guard, *, profile='upstream-default', neural=False):
   from openpilot.tools.jetson.carrot_external_stage import protected_data
+  from openpilot.tools.jetson import comma_tinygrad_neural as neural_ops
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
+  if neural and profile != 'host-clang':
+    raise ValueError('Neural test requires explicit host-clang profile')
   if profile not in COMPILER_PROFILES:
     raise ValueError('Unknown compiler profile')
   if guard() is not True:
@@ -213,12 +219,15 @@ def probe(root, guard, *, profile='upstream-default'):
   if settings.get('display_only') is not True or settings.get('transport') != 'ncm-tcp':
     raise ValueError('Display Only NCM installation required')
   release = (root / 'current').resolve(strict=True)
-  deadline = time.monotonic() + TIME_LIMIT
+  deadline = time.monotonic() + (300 if neural else TIME_LIMIT)
   minimum = START_MIN
   last_remote = 0.0
-  result = {'state': 'failed', 'scope': 'synthetic_arithmetic_only', 'pinned_tinygrad_commit': TINYGRAD_COMMIT,
+  result = {'state': 'failed', 'scope': 'synthetic_neural_ops_only' if neural else 'synthetic_arithmetic_only', 'pinned_tinygrad_commit': TINYGRAD_COMMIT,
             'cuda_arithmetic_verified': False, 'whole_model_verified': False,
             'compiler_profile': profile, **safety()}
+
+  if neural:
+    result['neural_ops_verified'] = False
 
   def check():
     nonlocal minimum, last_remote
@@ -242,6 +251,12 @@ def probe(root, guard, *, profile='upstream-default'):
       if available < START_MIN:
         raise RuntimeError('6.5 GiB initial memory reserve required')
       check()
+      if neural:
+        baseline = read_report(cache / CLANG_RECEIPT)
+        if not valid_clang_baseline(baseline):
+          result['state'] = 'blocked_clang_baseline_required'
+          raise RuntimeError('Successful local Clang CUDA arithmetic receipt required')
+        result['baseline_arithmetic_mean_ms'] = baseline['arithmetic']['mean_ms']
       observed = inventory(root)
       result['compiler_inventory'] = observed['compiler_inventory']
       candidates = observed['interpreter_candidates']
@@ -271,18 +286,28 @@ def probe(root, guard, *, profile='upstream-default'):
           version = stage / 'clang-version.txt'
           run_child([clang, '--version'], version, stage, check, max_bytes=8192)
           result['clang_version'] = version.read_text(errors='replace')[:600]
+        if neural:
+          (stage / 'neural_reference.py').write_bytes(Path(neural_ops.__file__).read_bytes())
         report = stage / 'worker.json'
-        run_child([python, '-I', '-B', '-S', '-c', WORKER, str(stage), profile], report, stage, check,
+        run_child([python, '-I', '-B', '-S', '-c', neural_ops.WORKER if neural else WORKER, str(stage), profile], report, stage, check,
                   max_bytes=16384, profile=profile, clang=clang)
         result['worker_stderr_tail'] = stderr_tail(stage / 'worker.json.stderr')
         value = json.loads(report.read_text())
-        if (value.get('device') != 'CUDA' or value.get('cpu_reference_match') is not True
+        if neural:
+          if not neural_ops.valid_report(value):
+            raise ValueError('Incomplete neural operation evidence')
+          check()
+          passed = all(row['outside_tolerance'] == 0 for row in value['cases'])
+          result.update(state='synthetic_neural_ops_passed' if passed else 'synthetic_neural_ops_mismatch',
+                        neural_ops_verified=passed, neural_operations=value)
+        elif (value.get('device') != 'CUDA' or value.get('cpu_reference_match') is not True
             or value.get('samples') != 10 or value.get('elements') != 4096
             or value.get('compiler_profile') != profile
             or (profile == 'host-clang' and value.get('host_renderer') != 'ClangRenderer')):
           raise ValueError('Incomplete CUDA smoke evidence')
-        check()
-        result.update(state='synthetic_cuda_passed', cuda_arithmetic_verified=True, arithmetic=value)
+        if not neural:
+          check()
+          result.update(state='synthetic_cuda_passed', cuda_arithmetic_verified=True, arithmetic=value)
     except Exception as error:
       result['error'] = str(error)[:800]
       if isinstance(error, ChildFailure):
@@ -290,17 +315,39 @@ def probe(root, guard, *, profile='upstream-default'):
         result['worker_stderr_tail'] = error.stderr_tail
     result['minimum_available_bytes'] = minimum
     result['after_cleanup_available_bytes'] = meminfo_bytes().get('MemAvailable_bytes')
-    save_json(cache / (CLANG_RECEIPT if profile == 'host-clang' else RECEIPT), result)
+    save_json(cache / (neural_ops.RECEIPT if neural else CLANG_RECEIPT if profile == 'host-clang' else RECEIPT), result)
   return result
+
+
+def valid_clang_baseline(value):
+  if not isinstance(value, dict) or value.get('state') != 'synthetic_cuda_passed':
+    return False
+  if (value.get('scope') != 'synthetic_arithmetic_only' or value.get('pinned_tinygrad_commit') != TINYGRAD_COMMIT
+      or value.get('compiler_profile') != 'host-clang' or value.get('cuda_arithmetic_verified') is not True
+      or any(value.get(k) is not False for k in ('production_activation_allowed', 'vehicle_control_enabled',
+                                                  'production_engine_published', 'whole_model_verified',
+                                                  'gpu_inference_verified', 'gpu_parity_verified'))):
+    return False
+  row = value.get('arithmetic')
+  if not isinstance(row, dict):
+    return False
+  mean = row.get('mean_ms')
+  return (row.get('device') == 'CUDA' and row.get('host_renderer') == 'ClangRenderer'
+          and row.get('gpu_renderer') == 'CUDARenderer' and row.get('gpu_arch') == 'sm_87'
+          and row.get('cpu_reference_match') is True and row.get('samples') == 10
+          and row.get('elements') == 4096 and type(mean) in (int, float) and math.isfinite(mean) and mean >= 0)
 
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--run', action='store_true', help='Explicit disconnected lab arithmetic only')
   parser.add_argument('--host-clang', action='store_true', help='Explicit alternate CPU host compiler; GPU remains CUDA')
+  parser.add_argument('--neural-ops', action='store_true', help='Fixed synthetic matmul/conv2d precision tests; requires successful Clang receipt')
   parser.add_argument('--comma-ssh')
   parser.add_argument('--identity-file')
   args = parser.parse_args()
+  if args.neural_ops and not (args.run and args.host_clang):
+    parser.error('--neural-ops requires --run --host-clang')
   if args.host_clang and not args.run:
     parser.error('--host-clang requires --run')
   if args.run:
@@ -308,11 +355,11 @@ def main():
       parser.error('--run requires the existing Comma SSH guard')
     from openpilot.tools.jetson.ssh_preflight import CommaGuard
     result = probe(ROOT, CommaGuard(args.comma_ssh, args.identity_file, ROOT),
-                   profile='host-clang' if args.host_clang else 'upstream-default')
+                   profile='host-clang' if args.host_clang else 'upstream-default', neural=args.neural_ops)
   else:
     result = inventory()
   print(json.dumps(result, indent=2))
-  return 0 if not args.run or result['cuda_arithmetic_verified'] else 1
+  return 0 if not args.run or result.get('neural_ops_verified' if args.neural_ops else 'cuda_arithmetic_verified') else 1
 
 
 if __name__ == '__main__':
