@@ -719,13 +719,16 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           whole_carrot_probe: bool = False, parser_memory_probe: bool = False,
           no_compilation_cache: bool = False, memory_wait_s: int = 0,
           prepatch_only: bool = False, retain_checked_prepatch: bool = False,
-          reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, external_frames=None, external_tactic128=False):
+          reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, external_frames=None, external_tactic128=False,
+          external_parser_only=False):
   if type(external_tactic128) is not bool or (external_tactic128 and external_frames != 3):
     raise ValueError("External tactic128 requires the isolated replay of three frames")
-  external = external_frames is not None
+  if type(external_parser_only) is not bool or (external_parser_only and external_frames is not None):
+    raise ValueError('Choose a parser-only study or an external replay')
+  external = external_frames is not None or external_parser_only
   if external:
     from openpilot.tools.jetson.carrot_external_trial import MODEL_ID, trial_spec, worker as external_worker
-    if type(external_frames) is not int or external_frames not in (3, 140) or any((
+    if (not external_parser_only and (type(external_frames) is not int or external_frames not in (3, 140))) or any((
         samples != 3, workspace_mib is not None, optimization_level != 3, split_builder, tactic_dram_mib is not None,
         partition_plan_only, partition_extract_only, partition_parity_only, partition_boundary_diagnose_only,
         partition_cut != 364, partition_stateful_cpu_only, partition_gpu_parity, trace_targets is not None,
@@ -961,13 +964,17 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                     runtime_floor_bytes=MEMORY_FLOOR)
     if external:
       external_tactic = 128 if external_tactic128 else 256
-      stem = f'nexo-carrot-{MODEL_ID}-{external_frames}' + ('-tactic128' if external_tactic128 else '')
+      profile = 'parser-memory' if external_parser_only else f'{external_frames}-tactic128' if external_tactic128 else str(external_frames)
+      stem = f'nexo-carrot-{MODEL_ID}-{profile}'
       report['boot_id'] = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
       target, timeline_target = cache / (stem + '-result.json'), cache / (stem + '-memory.json')
       report.update(candidate=MODEL_ID, upstream_commit=catalog['commit'], model_sha256=external_spec['sha256'],
                     requested_frames=external_frames, partition_cut=None, workspace_mib=256, tactic_dram_mib=external_tactic,
                     optimization_level=0, split_builder=True, gpu_inference_verified=False, gpu_parity_verified=False,
                     production_activation_allowed=False)
+      if external_parser_only:
+        report.update(requested_frames=0, parser_only=True, engine_build_attempted=False,
+                      workspace_mib=None, tactic_dram_mib=None, optimization_level=None)
     # Preflight inventories existing credentials. Periodic and final GPU checks
     # still require a fresh authenticated response over the verified NCM route.
     state_check = getattr(guard, 'live_state', guard) if (partition_gpu_parity or guarded_whole) else guard
@@ -1270,11 +1277,13 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           report['gpu_inference_verified'] = False
         report.update(gpu_parity_verified=False, production_activation_allowed=False)
       if external:
+        report['builder_rss_samples'] = timeline.builder_samples
+        report['maximum_builder_rss_bytes_sampled'] = timeline.maximum_builder_rss_bytes
         report['phase_handoffs'] = read_report(stage / 'phase-handoffs.json')
         report['builder_profile'] = read_report(stage / 'builder-profile.json')
         report['builder_checkpoints'] = read_report(stage / 'builder-checkpoints.json').get('events', [])
         report['phase_memory'] = dict(timeline.phase_memory)
-        for completed in ('cpu_reference', 'onnx_prepatch', 'trt_build'):
+        for completed in ('cpu_reference', 'onnx_prepatch', 'trt_build', 'parser_memory'):
           proof = read_report(stage / (completed + '.json'))
           if proof:
             report[completed] = proof
@@ -1286,7 +1295,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report['scratch_artifacts_deleted'] = True
       if external:
         report['ssh_guard'] = guard_evidence()
-        report['after_cleanup_available_bytes'] = mem_available()
+        from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+        report['after_cleanup_memory'] = meminfo_bytes()
+        report['after_cleanup_available_bytes'] = report['after_cleanup_memory'].get('MemAvailable_bytes')
         # A final guard failure must never inherit a child-only success receipt.
         if report['state'] in ('failed', 'timed_out'):
           report.update(gpu_inference_verified=False, gpu_parity_verified=False)

@@ -170,6 +170,8 @@ def test_isolated_group_sampling_recovers_missing_builder_and_excludes_other_ses
   proc = tmp_path / 'proc'
   _fake_proc(proc, 123, 10, 123, 123, 20)  # task/children omitted builder
   _fake_proc(proc, 124, 123, 123, 123, 4096)
+  with (proc / '124/status').open('a') as builder:
+    builder.write('RssAnon: 3500 kB\nRssFile: 496 kB\nRssShmem: 100 kB\n')
   _fake_proc(proc, 125, 1, 123, 123, 100)  # reparented child
   _fake_proc(proc, 456, 10, 456, 456, 8192)
   result = proc_memory_bytes(123, proc, isolated_group=True, expected_builder_pid=124)
@@ -177,9 +179,12 @@ def test_isolated_group_sampling_recovers_missing_builder_and_excludes_other_ses
   assert result['worker_processes_observed'] == 3
   assert result['worker_rss_bytes'] == (20 + 4096 + 100) * 1024
   assert result['builder_rss_bytes'] == 4096 * 1024
+  assert result['builder_RssAnon_bytes'] == 3500 * 1024
+  assert result['builder_RssFile_bytes'] == 496 * 1024
+  assert result['builder_RssShmem_bytes'] == 100 * 1024
   assert result['builder_rss_observed'] is True
   other = proc_memory_bytes(123, proc, isolated_group=True, expected_builder_pid=456)
-  assert other['builder_rss_bytes'] is None
+  assert other['builder_rss_bytes'] is None and 'builder_RssAnon_bytes' not in other
   assert other['builder_rss_observed'] is False
 
 

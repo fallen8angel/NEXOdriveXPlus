@@ -67,7 +67,7 @@ tactic 풀, 캐시 온도 및 JetPack 세부 패키지가 모두 기록되지는
 다음 프로세스를 시작한다. TensorRT parser와 builder, 공유 GPU 메모리, 시스템의 다른
 프로세스까지 포함한 전체 메모리에는 tactic 풀 상한이 적용되지 않는다.
 
-완전 Offroad에서 위의 carrot_trial 함수를 사용해 다음 **한 번의** 독립 시험을 실행한다.
+아래 명령은 e5259b64에서 완료한 기존 128MiB 실험의 재현 조건이다. 다음 실물 시험은 마지막 절의 파서 단독 모드를 사용한다.
 
     carrot_trial '--frames 3 --tactic128'
 
@@ -98,3 +98,56 @@ DATA 기록을 검증한다. 나머지 프로필 및 키는 기존 세대의 값
 부팅 복원용 공개키를 보관한다. 기존 seed 충돌은 운영자가 확인해야 한다.
 재부팅 후에는 전에 승인한 무선 네트워크 연결과 양방향 BatchMode/StrictHostKeyChecking SSH를
 실물에서 각각 확인한다. 암호·개인키·identity 슬롯 내용은 진단 로그에 붙여넣지 않는다.
+
+## e5259b64 실측과 다음 파서 단독 시험
+
+사용자가 보고한 Light speed 2 결과다. 두 빌드 모두 원본 SHA와 CPU 3프레임,
+ONNX 전처리를 확인했고 엔진 생성 중 가용 RAM 하한 2GiB에서 중단됐다.
+
+| tactic DRAM | CPU 평균 | 그룹 RSS 관측 최대 | 가용 RAM 관측 최저 | 중단 시점 |
+|---|---:|---:|---:|---:|
+| 256MiB | 4940.65ms | 5,044,039,680 B | 2,127,413,248 B | 147.5초 |
+| 128MiB | 5024.32ms | 5,035,012,096 B | 2,098,262,016 B | 138.5초 |
+
+그룹 RSS 차이는 약 8.61MiB이다. 128MiB 시험의 CPU 시작 전부터 전처리 종료까지
+가용 RAM 순감소는 약 20.8MiB였고, 파싱 시작부터 완료까지 약 746MiB,
+빌드 시작부터 최저점까지 약 2.80GiB 감소했다. 최저 CMA 여유는 268KiB였다.
+서로 다른 시점의 장치 전체 측정값이며 프로세스별 CUDA 할당이나 OOM 원인까지
+식별하는 값은 아니다. 종료 후 사용자가 관측한 RAM 여유는 6.5GiB, swap 사용은 0,
+CMA 여유는 222036kB, GPU 사용률은 0%였으며 서비스 실패는 없었다.
+
+carrot-wip의 28827bbf와 서명 호스트 7c6be06a는 같은 TensorRT 빌더 소스를 쓴다.
+상류 TrtBackend.build는 보드·TRT 버전별 timing cache 경로를 제공한다.
+47초 빌드에서 실제로 cache hit가 있었는지, CUDA 드라이버·런타임 패키지와 libc
+할당기 설정, 시작 메모리 및 CMA가 무엇이었는지는 공개 기록에서 확정할 수 없다.
+NEXO는 고정 서버 d0dc96fa의 빌더에 독립 전처리 파일과 스레드 1개, 보조 스트림 0개,
+workspace 256MiB, 최적화 0, compilation cache 비활성, 영구 timing cache 경로 없음
+조건을 적용했다. 상류 sidecar에 기록된 Orin-sm87 FP16 plan은 769,895,844바이트, 빌드 시간은 47.0초다.
+콤마 f8e02ee19d가 Onroad/P/완전 정지·제어 비활성에서 120.004초 동안 2,405프레임을
+수집했다. 37.569ms는 발행 모델 실행 평균이고, 같은 보고서의 호스트 GPU 평균은 21.159ms,
+USB 교환 평균은 31.417ms다. NEXO의 수치는 차량에서 분리한 Offroad 합성 시험에 해당한다.
+[상류 실측 상세](https://github.com/ajouatom/openpilot/blob/28827bbf9e561869b4d98b3ec98412140a1bc6ed/docs/light_speed_2_model_20261105.md#L65)
+[시험 기록](https://github.com/ajouatom/openpilot/blob/28827bbf9e561869b4d98b3ec98412140a1bc6ed/AGENTS.md#L1160)
+[상류 빌더 호출부](https://github.com/ajouatom/openpilot/blob/28827bbf9e561869b4d98b3ec98412140a1bc6ed/third_party/jetlink/jetlink/server/backends/trt/__init__.py#L44)
+
+다음 비교에서는 위 두 빌드를 반복할 필요가 없다. 완전 Offroad에서 앞의 SSH 함수를 사용한다.
+
+    carrot_trial --parser-memory-only
+
+이 모드는 기존 ONNX의 SHA를 확인하고 독립 전처리와 TRT 10.3 파싱만 실행한다.
+parser, network 및 가중치가 살아 있는 동안 glibc의 미사용 힙 페이지 반환 전후를
+측정한 뒤 프로세스를 종료한다. CPU 기준값 재계산, 엔진 생성, GPU 추론 프레임은 0회다.
+전처리 산출물은 기존 보호 감독자의 종료 처리에서 제거된다.
+7000의 젯슨 상태 조회 및 통합진단 JSON에서 '파서 메모리 단독 시험'을 확인한다.
+DATA 결과 파일은 cache/nexo-carrot-light-speed-2-parser-memory-result.json이고,
+동일 접두어의 -memory.json은 제한된 최근 시계열이다. 기존 3/140프레임 결과와 별도다.
+
+* builder_rss_samples와 maximum_builder_rss_bytes_sampled는 감독자가 같은 격리 세션과
+  프로세스 그룹에서 실제 TRT 자식 PID를 검증하고 관측한 값이다. 그룹 RSS는 공유 페이지를
+  중복 집계할 수 있다. RSS의 익명·파일·공유메모리 세부 값은 최근 시계열에 기록한다.
+* parser_memory.parser_memory_trim의 before/after에는 해당 프로세스의 RSS,
+  장치 전체 MemAvailable·CmaFree, CUDA가 보고한 free/total이 담긴다. CUDA 값은
+  프로세스 전용 점유량 또는 피크가 아니며 RSS·CMA에 더할 수 없다. CUDA API가
+  응답하지 않으면 원인을 남긴다. host_fingerprint에는 설치된 CUDA·TRT 패키지 정보가 있다.
+* 힙 반환으로 RSS가 줄어도 전체 엔진 빌드가 가능하다는 뜻은 아니다. 2GiB 보호 기준과
+  GPU 정확도 판정은 그대로 적용한다. 파서 시험 완료는 GPU 실행으로 표시되지 않는다.

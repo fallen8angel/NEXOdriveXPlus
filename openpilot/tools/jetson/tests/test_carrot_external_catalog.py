@@ -299,6 +299,7 @@ def test_worker_reaps_cpu_and_prepatch_before_build_and_checks_reserve(tmp_path,
   monkeypatch.setattr(trial, 'mem_available', lambda: next(readings))
   events = []
   class Job:
+    pid = 4321
     def __init__(self, target, args):
       self.role = args[0]
       assert args[-1] == 128
@@ -349,3 +350,126 @@ def test_tighter_builder_reports_effective_entry_and_keeps_parser_evidence(tmp_p
   assert [m['point'] for m in marks] == ['start', 'progress_100pct']
   assert all(m['process_peak_rss_bytes'] > 0 for m in marks)
   assert not (tmp_path / 'trt_build.json').exists()
+
+
+@pytest.mark.parametrize(('frames', 'builder_role'), [(None, 'parser_memory'), (3, 'trt_build')])
+def test_external_supervisor_attributes_only_its_live_trt_child(tmp_path, monkeypatch, frames, builder_role):
+  import multiprocessing
+  import os
+  import time
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json, system_sample, Timeline
+  ctx = multiprocessing.get_context('fork')
+  release_child = ctx.Event()
+  def phase(role, release, source, spec, stage, count, tactic):
+    assert role in (('onnx_prepatch', 'parser_memory') if frames is None else external.PHASES)
+    if role == builder_role:
+      (stage / 'trt-owner').write_text(str(os.getpid()))
+      assert release_child.wait(10)
+    save_json(stage / (role + '.json'), {'state': 'parser_memory_probe_complete', 'outside_tolerance': 0,
+                                        'numerical_parity_verified': False})
+  monkeypatch.setattr(external, '_phase', phase)
+  monkeypatch.setattr(external, 'source_path', lambda *_: tmp_path / 'model')
+  monkeypatch.setattr(trial, 'verify_whole_vendor', lambda *_: 'fixture')
+  monkeypatch.setattr(trial, 'mem_available', lambda: 7 << 30)
+  monkeypatch.setattr(external.multiprocessing, 'get_context', lambda _: ctx)
+  controller = ctx.Process(target=external.worker, args=(tmp_path, tmp_path, tmp_path, frames))
+  controller.start()
+  try:
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+      row = read_report(tmp_path / 'result.json')
+      if row.get('builder_pid') and (tmp_path / 'trt-owner').is_file():
+        break
+      time.sleep(.02)
+    assert row['phase'] == builder_role
+    assert row['builder_pid'] == int((tmp_path / 'trt-owner').read_text()) != controller.pid
+    sample = system_sample(controller.pid, isolated_group=True, expected_builder_pid=row['builder_pid'])
+    trace = Timeline()
+    trace.record(sample, builder_role)
+    assert trace.builder_samples == 1 and trace.maximum_builder_rss_bytes > 0
+    assert sample['builder_RssAnon_bytes'] > 0 and sample['builder_RssFile_bytes'] > 0
+    alien = system_sample(controller.pid, isolated_group=True, expected_builder_pid=os.getpid())
+    assert alien['builder_rss_bytes'] is None
+  finally:
+    release_child.set()
+    controller.join(timeout=10)
+    if controller.is_alive():
+      controller.kill()
+      controller.join()
+  assert controller.exitcode == 0
+  result = read_report(tmp_path / 'result.json')
+  assert 'builder_pid' not in result
+  if frames is None:
+    assert result['state'] == 'external_parser_memory_complete' and not result['gpu_inference_verified']
+    assert not any((tmp_path / (p + '.json')).exists() for p in ('cpu_reference', 'trt_build', 'gpu_replay'))
+  else:
+    assert result['state'] == 'candidate_short_match'
+
+
+def test_parser_only_shares_offroad_gate_and_preserves_replay_receipts(tmp_path, monkeypatch):
+  release, cache = tmp_path / 'current', tmp_path / 'cache'
+  cache.mkdir()
+  release.mkdir()
+  (tmp_path / 'updates').mkdir()
+  (tmp_path / 'updates/nexo-ncm.json').write_bytes(b'original')
+  baseline = [cache / f'nexo-carrot-light-speed-2-{suffix}-result.json' for suffix in ('3', '3-tactic128', '140')]
+  for path in baseline:
+    path.write_bytes(b'previous')
+  monkeypatch.setattr(trial, 'ROOT', tmp_path)
+  monkeypatch.setattr(trial, 'readiness', lambda *a, **kw: (release, b'original', 8 << 30, 7 << 30))
+  result = trial.trial(lambda: False, external_parser_only=True)
+  assert result['state'] == 'failed' and result['artifacts_deleted']
+  assert result['parser_only'] and result['requested_frames'] == 0
+  assert result['builder_rss_samples'] == 0 and result['maximum_builder_rss_bytes_sampled'] is None
+  assert not result['engine_build_attempted'] and not result['gpu_inference_verified']
+  assert all(path.read_bytes() == b'previous' for path in baseline)
+  assert (cache / 'nexo-carrot-light-speed-2-parser-memory-result.json').is_file()
+  for opts in ({'external_frames': 3}, {'external_tactic128': True}, {'partition_gpu_parity': True}):
+    with pytest.raises(ValueError):
+      trial.trial(lambda: pytest.fail('invalid mode'), external_parser_only=True, **opts)
+
+
+def test_parser_memory_completion_cannot_qualify_inference():
+  row = {'state': 'external_parser_memory_complete', 'parser_memory': {'state': 'parser_memory_probe_complete'},
+         'engine_build_attempted': False, 'gpu_inference_verified': False, 'parser_only': True}
+  assert manage.offline_stage(row, 0, False, 'boot', 12) == 'parser_measured'
+  assert manage.offline_stage(row, 0, True, 'boot', 12) == 'unverified'
+  assert manage.offline_stage({**row, 'gpu_inference_verified': True}, 0, False, 'boot', 12) == 'unverified'
+
+
+def test_parser_study_captures_distinct_memory_views_without_serializing(tmp_path, monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_parser_memory as parser
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
+  parsed = []
+  class Logger:
+    WARNING = 1
+    def __init__(self, _):
+      pass
+  vendor = SimpleNamespace(network_flags=lambda: 0, trt=SimpleNamespace(
+    __version__='10.3.0', Logger=Logger, Builder=lambda _: SimpleNamespace(
+      create_network=lambda flags: SimpleNamespace(num_layers=5)),
+    OnnxParser=lambda *_: SimpleNamespace(parse_from_file=lambda path: parsed.append(path) is None)))
+  patched = tmp_path / 'patched.onnx'
+  patched.write_bytes(b'synthetic')
+  save_json(tmp_path / 'onnx_prepatch.json', {'sha256': trial.digest(patched)})
+  monkeypatch.setattr(external.sys, 'path', external.sys.path.copy())
+  monkeypatch.setattr(trial, '_vendor', lambda *a, **kw: vendor)
+  monkeypatch.setattr(parser, 'host_fingerprint', lambda: {'machine': 'fixture'})
+  snapshots = iter(range(4))
+  def snapshot():
+    return {'VmRSS_bytes': 4000 - 100 * next(snapshots), 'MemAvailable_bytes': 3 << 30,
+            'cuda_memory_available': False, 'CmaFree_bytes': 274432}
+  monkeypatch.setattr(external, 'builder_memory_snapshot', snapshot)
+  measure = parser.measure_heap_trim
+  monkeypatch.setattr(parser, 'measure_heap_trim', lambda snapshot: measure(snapshot=snapshot, trim=lambda: 1))
+  external._phase('parser_memory', tmp_path, tmp_path / 'model', {}, tmp_path, None)
+  row = read_report(tmp_path / 'parser_memory.json')
+  assert parsed == [str(patched)] and row['parser_layers'] == 5 and not row['engine_build_attempted']
+  assert row['parser_memory_trim']['rss_reduction_bytes'] == 100
+  assert not row['parser_memory_trim']['after']['cuda_memory_available']
+  assert row['parser_memory_trim']['after']['CmaFree_bytes'] == 274432
+  assert not (tmp_path / 'research.plan').exists() and not (tmp_path / 'gpu_replay.json').exists()
+  patched.write_bytes(b'changed')
+  with pytest.raises(ValueError, match='parser input changed'):
+    external._phase('parser_memory', tmp_path, tmp_path / 'model', {}, tmp_path, None)
+  assert len(parsed) == 1
