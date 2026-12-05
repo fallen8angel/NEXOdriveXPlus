@@ -48,3 +48,53 @@ carrot_trial '--frames 3'
 3프레임이 `candidate_short_match`일 때 같은 셸에서 `carrot_trial '--frames 140'`로 전체 연속 비교를 진행한다. `candidate_accuracy_failed`이면 7000에서 단계·오차·메모리를 먼저 확인한다. 비교 대상은 각 상태 출력과 전체 예측 벡터이며 절대 허용 오차는 0.005, 상대 허용 오차는 0이다. 결과는 시험 길이별로 따로 기록된다. 시작에는 6.5 GiB RAM 및 4 GiB DATA 여유가 필요하다. 시험 중에는 RAM 2 GiB·DATA 1.5 GiB 하한, SSH 확인, 동일 설치·Display Only 조건을 유지한다. 메모리 미달 시 서비스를 중단하거나 보호값을 낮추지 않는다.
 
 새 모델 저장 경로는 `cache/nexo-carrot-research/<전체 SHA>.onnx`이며, 기존 `cache/models/<SHA 앞 16자>.onnx`가 같은 원본이면 재사용한다. 임시 엔진과 프레임별 기준값은 시험 종료 시 정리된다. 전원 재인가·실제 HUD 출력·실시간 NCM 프레임 드롭·장시간 열 안정성은 별도 실물 확인 항목이다.
+
+## Light speed 2 빌드 메모리 비교
+
+상류의 서명된 Light speed 2 호스트는 L4T 36.4.7, TensorRT 10.3.0 및 런타임
+`7c6be06a`를 지정한다. Light speed 2, N16 서명 호스트와 최신 carrot-wip의 빌더 소스 객체는
+모두 cd750be7이다. NEXO 고정 서버의 94bdb94b와 비교하면 상류 변경은 plan 및
+메타데이터 기록의 fsync·원자 교체에 집중되어 있고 workspace 및 정밀도 선택 식은 같다.
+상류의 Orin Nano 8GB/MAXN_SUPER 기록과 Light speed 2
+47초 빌드·정차 120초 실행 기록이 있지만, 그 실행의 시작 RAM, 실제 workspace,
+tactic 풀, 캐시 온도 및 JetPack 세부 패키지가 모두 기록되지는 않았다.
+상류 실행 평균은 Light speed 2 37.569ms, 이전 N16 40.662ms였고 Light speed 2의
+전체 루프 최대는 61.614ms였다. NEXO의 분할 엔진 합계와 전체 루프는 측정 구간이 다르다.
+
+사용자 장비에서 Light speed 2 SHA 검증, CPU 3프레임(평균 4940.65ms), ONNX 전처리가 끝났다.
+256MiB tactic 시험의 RSS 최대는 5,044,039,680 B, 가용 RAM 최저는 2,127,413,248 B였고
+147.5초에 2GiB 보호 중단이 발생했다. ORT와 전처리 프로세스는 각 단계에서 join한 뒤
+다음 프로세스를 시작한다. TensorRT parser와 builder, 공유 GPU 메모리, 시스템의 다른
+프로세스까지 포함한 전체 메모리에는 tactic 풀 상한이 적용되지 않는다.
+
+완전 Offroad에서 위의 carrot_trial 함수를 사용해 다음 **한 번의** 독립 시험을 실행한다.
+
+    carrot_trial '--frames 3 --tactic128'
+
+기존 256MiB/3프레임 결과는 보존한다. 동일 SHA·입력·workspace 256MiB·최적화 레벨 0에서
+tactic DRAM만 128MiB로 변경한다. 7000의 젯슨 상태 조회에서 두 프로필의 단계별
+시작·종료 가용 RAM과 정리 후 RAM을 비교한다. 통합 진단의 모델별 JSON에는
+프로세스 RSS, ONNX 파싱·빌더 호출 지점, 단계별 결과, 세션 호출 시간, 합성 루프 시간,
+기준값 저장 또는 비교까지 포함한 전체 오프라인 프레임 시간이 남는다.
+실험 종료 후 MemAvailable은 장치 전체 관측값이다. 이 값으로 단일 프로세스의
+메모리 누수를 확정할 수 없다. 빌드에 실패하면 중단 단계 및 최저 RAM을 먼저 확인한다.
+3프레임은 초기 선별이며 전체 정확도는 같은 조건에서 140프레임을 별도로 검증해야 한다.
+128MiB 설정은 이번 3프레임 실험에 한정된다.
+
+## 승인된 네트워크 설정 보존
+
+보호 이미지의 /etc와 홈 오버레이에만 저장한 항목은 재부팅 때 사라질 수 있다.
+보호 이미지의 기존 자격 증명 스냅샷과 NEXO의 고정 콤마 호스트 공개키 부팅 복원을 사용한다.
+집에서 Offroad 상태로, 신뢰한 설치본의 젯슨 **로컬 관리자 셸**에서 아래 두 명령 중
+필요한 항목을 실행한다. 예시 이름과 지문은 실제 승인한 값으로 바꾼다.
+
+    cd /opt/carrot-jetlink/current
+    /usr/bin/python3 -m openpilot.tools.jetson.preserve_network --wifi-profile '승인한프로필.nmconnection'
+    /usr/bin/python3 -m openpilot.tools.jetson.preserve_network --comma-host-fingerprint 'SHA256:콤마4에서직접확인한지문'
+
+Wi-Fi 명령은 지정한 root 소유 비공개 프로필 한 개를 기존 이미지의 identity 슬롯에 반영하고
+DATA 기록을 검증한다. 나머지 프로필 및 키는 기존 세대의 값을 보존한다. SSH 명령은
+이미 jetlink 사용자가 신뢰한 192.168.100.127 공개키와 지정한 지문이 일치할 때만 DATA에
+부팅 복원용 공개키를 보관한다. 기존 seed 충돌은 운영자가 확인해야 한다.
+재부팅 후에는 전에 승인한 무선 네트워크 연결과 양방향 BatchMode/StrictHostKeyChecking SSH를
+실물에서 각각 확인한다. 암호·개인키·identity 슬롯 내용은 진단 로그에 붙여넣지 않는다.

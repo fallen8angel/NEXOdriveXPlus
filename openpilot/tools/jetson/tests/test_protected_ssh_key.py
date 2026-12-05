@@ -174,3 +174,45 @@ def test_host_key_restore_rejects_unsafe_seed(fixture):
   with pytest.raises(ValueError, match='Unsafe persistent'):
     protected.restore_comma_host_key(root, home, expected_seed_owner=os.getuid())
   assert not (home / '.ssh').exists()
+
+
+def test_only_matching_previously_approved_host_can_be_persisted():
+  import hashlib
+  from openpilot.tools.jetson.preserve_network import approved_host_line
+  raw = key().split()[1]
+  fp = 'SHA256:' + base64.b64encode(hashlib.sha256(base64.b64decode(raw)).digest()).decode().rstrip('=')
+  record = '192.168.100.127 ssh-ed25519 ' + raw.decode()
+  assert approved_host_line('# existing peer\n' + record, fp) == (record + '\n').encode()
+  for lines, requested in [('', fp), (record, fp + 'a'), ('@revoked ' + record, fp)]:
+    with pytest.raises(ValueError):
+      approved_host_line(lines, requested)
+
+
+def test_wifi_persists_one_profile_in_factory_slots_and_survives_restore(tmp_path, monkeypatch):
+  from contextlib import nullcontext
+  from openpilot.tools.jetson import preserve_network as network
+  monkeypatch.syspath_prepend(str(Path(os.environ['CARROT_JETSON']) / 'tools/jetlink'))
+  import persistent_state as factory
+  data, setup = tmp_path / 'data/identity', tmp_path / 'setup/identity'
+  monkeypatch.setattr(network, 'DATA', data.parent)
+  entries = {'etc/hostname': base64.b64encode(b'jetson').decode()}
+  factory.save([data, setup], entries)
+  native = SimpleNamespace(locked=nullcontext, setup_mount=lambda writable: nullcontext(setup),
+                           data_identity=lambda: [data], latest=factory.latest, save=factory.save)
+  name = 'selected.nmconnection'
+  profile = tmp_path / name
+  content = b'[connection]\ntype=wifi\n[wifi]\nssid=fixture\n'
+  profile.write_bytes(content)
+  profile.chmod(0o600)
+  network.preserve_wifi(name, native, tmp_path, owner=os.getuid())
+  for directory in (setup, data):
+    record = factory.latest([directory])
+    assert record['files']['etc/hostname'] == entries['etc/hostname']
+    factory.restore(tmp_path / 'reboot', record)
+    restored = tmp_path / 'reboot/etc/NetworkManager/system-connections' / name
+    assert restored.read_bytes() == content and restored.stat().st_mode & 0o777 == 0o600
+  profile.chmod(0o644)
+  with pytest.raises(ValueError, match='private'):
+    network.preserve_wifi(name, native, tmp_path, owner=os.getuid())
+  with pytest.raises(ValueError, match='filename'):
+    network.preserve_wifi('../' + name, native, tmp_path, owner=os.getuid())

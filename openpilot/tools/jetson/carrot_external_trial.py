@@ -3,7 +3,9 @@ import argparse
 import json
 import multiprocessing
 import os
+import resource
 import sys
+import time
 
 from openpilot.tools.jetson.carrot_external_catalog import candidate
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
@@ -21,7 +23,11 @@ def trial_spec():
   return catalog, spec
 
 
-def source_path(root, spec, *, allow_missing=False):
+def file_identity(st):
+  return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def source_path(root, spec, *, allow_missing=False, verified_identity=None):
   cache = root / 'cache'
   paths = (cache / 'models' / (spec['sha256'][:16] + '.onnx'),
            cache / 'nexo-carrot-research' / (spec['sha256'] + '.onnx'))
@@ -31,8 +37,12 @@ def source_path(root, spec, *, allow_missing=False):
     if path.parent.is_symlink() or path.is_symlink():
       raise ValueError('Unsafe candidate cache symlink')
     if path.exists():
-      if path.stat().st_dev != root.stat().st_dev or not hash_matches(path, sha256=spec['sha256'], nbytes=spec['nbytes']):
+      before = file_identity(path.stat())
+      if (before[0] != root.stat().st_dev or not hash_matches(path, sha256=spec['sha256'], nbytes=spec['nbytes'])
+          or before != file_identity(path.stat())):
         raise ValueError('Candidate ONNX differs from the reviewed DATA artifact')
+      if verified_identity is not None:
+        verified_identity.extend(before)
       return path
   if allow_missing:
     return None
@@ -91,7 +101,7 @@ def check_cuda_graph(engine):
   return 'cuda_graph_anchor_matched'
 
 
-def _phase(role, release, source, spec, stage, frames):
+def _phase(role, release, source, spec, stage, frames, tactic_mib=256):
   from openpilot.tools.jetson.nexo_n16_trt_trial import _vendor, prepare_onnx_separately, digest
   from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import save_arrays, load_arrays, compare_array, POLICY
   from openpilot.tools.jetson.carrot_external_replay import replay
@@ -123,8 +133,21 @@ def _phase(role, release, source, spec, stage, frames):
       if digest(patched) != read_report(stage / 'onnx_prepatch.json')['sha256']:
         raise ValueError('Checked parser input changed')
       vendor = _vendor(release, prepatched=patched, source_model=source)
-      with bounded_vendor_builder(vendor, 256, allow_low_memory=True, no_compilation_cache=True):
-        vendor.build_engine(source, plan, fp16=True, optimization_level=0, workspace=256 << 20)
+      from openpilot.tools.jetson.nexo_n16_trt_trial import mem_available
+      events = []
+      def mark(phase, fraction, _detail):
+        if phase not in ('patch', 'parse', 'build') or fraction not in (0, 1):
+          return
+        point = 'progress_100pct' if fraction == 1 else 'start'
+        if not any(e['phase'] == phase and e['point'] == point for e in events):
+          events.append({'phase': phase, 'point': point, 'available_bytes': mem_available(),
+                         'process_peak_rss_bytes': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024})
+          save_json(stage / 'builder-checkpoints.json', {'events': events})
+      def verified():
+        save_json(stage / 'builder-profile.json', {'tactic_dram_mib': tactic_mib, 'serialized_build_entered': True})
+      with bounded_vendor_builder(vendor, tactic_mib, allow_low_memory=True, no_compilation_cache=True,
+                                  allow_tighter_tactic=tactic_mib == 128, on_verified=verified):
+        vendor.build_engine(source, plan, report=mark, fp16=True, optimization_level=0, workspace=256 << 20)
       result = {'sha256': digest(plan), 'bytes': plan.stat().st_size}
     elif role == 'gpu_replay':
       from jetlink.server.backends.trt.engine import TrtEngine
@@ -159,17 +182,18 @@ def _phase(role, release, source, spec, stage, frames):
                     numerical_parity_verified=frames == 140 and failed == 0)
     else:
       raise ValueError('Unknown candidate trial phase')
+    result['process_peak_rss_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
     save_json(stage / (role + '.json'), result)
   except Exception as error:
     save_json(stage / 'phase-error.json', {'error': f'{type(error).__name__}: {error}'[:500]})
     raise
 
 
-def worker(root, release, stage, frames):
+def worker(root, release, stage, frames, tactic_mib=256):
   os.setsid()
   os.nice(5)
   os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
-  from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
+  from openpilot.tools.jetson.nexo_n16_trt_trial import MEMORY_FLOOR, mem_available, verify_whole_vendor
   status = {'state': 'running', 'phase': 'candidate_identity', 'production_engine_published': False,
             'gpu_inference_verified': False, 'gpu_parity_verified': False}
   try:
@@ -177,12 +201,22 @@ def worker(root, release, stage, frames):
     source = source_path(root, spec)
     status.update(upstream_commit=catalog['commit'], model_sha256=spec['sha256'], candidate=MODEL_ID,
                   vendor_commit=verify_whole_vendor(release))
+    handoffs = {}
     for role in PHASES:
       status['phase'] = role
       save_json(stage / 'result.json', status)
-      job = multiprocessing.get_context('spawn').Process(target=_phase, args=(role, release, source, spec, stage, frames))
+      started = time.monotonic()
+      handoffs[role] = {'before_spawn_available_bytes': mem_available()}
+      save_json(stage / 'phase-handoffs.json', handoffs)
+      if handoffs[role]['before_spawn_available_bytes'] < MEMORY_FLOOR:
+        status['stop_reason'] = 'host_memory_guard'
+        raise RuntimeError('Stage entry below the 2 GiB memory reserve')
+      job = multiprocessing.get_context('spawn').Process(target=_phase, args=(role, release, source, spec, stage, frames, tactic_mib))
       job.start()
       job.join()
+      handoffs[role].update(after_exit_available_bytes=mem_available(), elapsed_s=round(time.monotonic() - started, 3),
+                            exit_code=job.exitcode)
+      save_json(stage / 'phase-handoffs.json', handoffs)
       if job.exitcode != 0:
         raise RuntimeError(read_report(stage / 'phase-error.json').get('error') or f'{role} exited {job.exitcode}')
       status[role] = read_report(stage / (role + '.json'))
@@ -194,6 +228,8 @@ def worker(root, release, stage, frames):
                   phase='offline_replay_complete', gpu_inference_verified=True,
                   gpu_parity_verified=gpu['numerical_parity_verified'])
   except Exception as error:
+    if status['phase'] == 'trt_build' and 'stop_reason' not in status:
+      status['stop_reason'] = 'builder_worker_failed'
     status.update(state='failed', error=f'{type(error).__name__}: {error}'[:700])
   save_json(stage / 'result.json', status)
 
@@ -208,13 +244,16 @@ def main():
   mode.add_argument('--frames', type=int, choices=(3, 140), default=3)
   mode.add_argument('--stage-model', action='store_true', help='Fetch the signed-manifest ONNX to protected DATA only')
 
+  parser.add_argument('--tactic128', action='store_true', help='Isolated 3-frame comparison with a 128 MiB tactic DRAM limit')
   args = parser.parse_args()
+  if args.tactic128 and (args.stage_model or args.frames != 3):
+    parser.error('--tactic128 requires a three-frame offline trial')
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   if args.stage_model:
     from openpilot.tools.jetson.carrot_external_stage import stage_model
     print(json.dumps(stage_model(ROOT, guard), indent=2))
     return 0
-  result = trial(guard, external_frames=args.frames,
+  result = trial(guard, external_frames=args.frames, external_tactic128=args.tactic128,
                  on_progress=lambda message: print(message, flush=True))
   print(json.dumps(result, ensure_ascii=False, indent=2))
   return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed') else 1

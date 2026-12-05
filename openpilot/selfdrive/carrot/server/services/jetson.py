@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 import time
 
+from openpilot.tools.jetson.jetlink_ai_indicator import inference_active
 from openpilot.tools.jetson.state import decode_json, finite, public_telemetry, public_text, public_memory
 from openpilot.common.stability import memory_observer, usb_power_observation
 from openpilot.common.jetson_status import native_presentation
@@ -176,7 +177,8 @@ def snapshot(state, now=None):
                   model_ready=reported([p.get('model_ready', p.get('ready')) for _, p, _, _ in candidates]),
                   service_active=reported([p.get('service_active') for _, p, _, _ in candidates]),
                   last_error=error, state=state_name)
-  details = pipeline_details(candidates, combined, link, health if health_fresh else {}, usb, now)
+  details = pipeline_details(candidates, combined, link, health if health_fresh else {}, usb, now,
+                             inference_recent=inference_active(model, link, now))
   if presentation and presentation[1] in ('loading', 'error'):
     stages = {stage['id']: stage for stage in details['stages']}
     stages['jetlink'].update(state='ERROR' if error or presentation[1] == 'error' else 'WAITING',
@@ -213,7 +215,7 @@ def snapshot(state, now=None):
                        or ('상태 수신 중' if connected else '최근 상태 신호 없음')}
 
 
-def pipeline_details(candidates, status, link, health, usb, now):
+def pipeline_details(candidates, status, link, health, usb, now, *, inference_recent=False):
   """Observation only: TX, peer health and inference never authorize controls."""
   live = bool(candidates)
   local = [packet for channel, packet, _, _ in candidates if channel == 'usb']
@@ -309,8 +311,9 @@ def pipeline_details(candidates, status, link, health, usb, now):
             stage('camera', 'Camera', camera_tx or camera_rx or status.get('camera_frame_seen') is True,
                   '모델 입력 TX/응답 확인 · 캡처 시각 별도' if native_images else
                   'TX 완료' if camera_tx else 'RX 관측' if camera_rx else '최근 영상 확인 대기'),
-            stage('inference', 'Inference', status.get('model_active') is True,
-                  '엔진 준비 · 추론 대기' if status.get('model_ready') is True else '준비 또는 추론 확인 대기'),
+            stage('inference', 'Inference', inference_recent,
+                  '최근 추론 응답 확인' if inference_recent
+                  else '엔진 준비 · 추론 대기' if status.get('model_ready') is True else '비활성 또는 추론 응답 미확인'),
             stage('hud', 'HUD', hud_tx and hud_output is True,
                   'NCM TX 및 Jetson 패널 전송 보고 · 실제 화면은 별도 확인' if hud_tx and hud_output is True else
                   'NCM TX 정상 · 패널 출력 보고 미확인' if hud_tx else

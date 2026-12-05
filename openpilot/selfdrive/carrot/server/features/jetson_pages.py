@@ -379,7 +379,8 @@ async function refresh(){
     }else{
       $('ip').textContent=live?(s.ip||'USB 연결 · IP 확인 불가'):'미연결';
       for(const [id,key]of [['comma','comma_connected'],['usb','usb_connected'],['service','service_active'],
-        ['frame','camera_frame_seen'],['model','model_active'],['ready','model_ready']])$(id).textContent=stateLabel(s[key],live);
+        ['frame','camera_frame_seen'],['ready','model_ready']])$(id).textContent=stateLabel(s[key],live);
+      $('model').textContent=(d.stages||[]).find(stage=>stage.id==='inference')?.state==='OK'?'추론 응답 확인':'비활성 또는 실행 미확인';
       $('usb3').textContent=live?(s.usb3===true?'USB3 · '+s.usb_speed:s.usb3===false?'USB2 이하 · '+s.usb_speed:'확인 불가'):'미연결';
       $('age').textContent=d.age_ms==null?'수신 기록 없음':(d.age_ms/1000).toFixed(1)+'초 전'+(live?'':' · 연결 만료');
       $('pipeline').textContent=live?(s.pipeline||s.protocol||d.native_link?.model||'상태 신호'):enabledWaiting?(local.summary||'Jetlink 연결 대기'):'미연결';
@@ -929,11 +930,18 @@ $('offroadSystem').onclick=async()=>{
         +' · 실행 '+yes(r.gpu_inference_verified)+' · '+(r.frames_completed??'미확인')+'/140 · 정확도 '
         +(r.state==='gpu_parity_failed'?'불합격':r.state==='gpu_parity_passed'&&r.gpu_parity_verified===true?'통과':'미검증'));
     }
-    for(const f of [3,140]){
+    for(const f of [3,'3-tactic128',140]){
       const r=d.light_speed_2.offline_records[String(f)];
-      lines.push('Light speed 2 '+f+'프레임 · '+(r?r.state:'시험 기록 없음'));
+      lines.push('Light speed 2 '+f+'프레임 · '+(r?({offline_running:'오프라인 시험 중',progress_unconfirmed:'최근 진행 미확인',
+        engine_build_failed:'엔진 생성 실패',memory_guard:'메모리 보호 중단',gpu_executed:'GPU 추론 시험 성공',
+        parity_failed:'정밀도 검증 실패',offline_parity_verified:'오프라인 정밀도 검증 완료',trial_stopped:'시험 중단'}[r.offline_stage]||r.state):'시험 기록 없음'));
       if(r&&r.state!=='receipt_identity_unverified')lines.push('엔진 생성 기록 '+yes(r.engine_build_recorded)+' · GPU 실행 '+yes(r.gpu_inference_verified)
         +' · 완료 '+(r.frames_completed??'미확인')+'프레임 · 평균 '+(r.session_ms?.mean??'미확인')+'ms');
+      if(r?.offline_frame_with_observer_ms)lines.push('합성 전체 프레임 (정밀도 비교 포함, ms) '+JSON.stringify(r.offline_frame_with_observer_ms));
+      if(r?.after_cleanup_available_bytes)lines.push('정리 후 가용 RAM '+r.after_cleanup_available_bytes+' B');
+      if(r?.phase_handoffs)lines.push('단계별 시작·종료 가용 RAM '+JSON.stringify(r.phase_handoffs));
+      if(r?.builder_checkpoints?.length)lines.push('빌더 마지막 관측 '+JSON.stringify(r.builder_checkpoints[r.builder_checkpoints.length-1]));
+      if(r?.error)lines.push(r.error);
     }
     output.textContent=lines.join('\\n');
   }catch(error){output.textContent='젯슨 조회 실패 · '+String(error);}
@@ -947,10 +955,10 @@ $('externalModels').onclick=async()=>{
     const lines=['당근 기준 커밋 '+data.upstream_commit,'당근 외장 기본 모델 '+data.external_default];
     for(const row of data.candidates){
       lines.push(row.name+' · '+(row.retired?'상류 선택 종료':'연구 후보')+' · ONNX '+row.onnx_sha256.slice(0,12)
-        +' · 입력 '+row.inputs+' / 출력 '+row.outputs+' · '+({size_matches_unhashed:'파일 크기 일치 (해시 미검사)',
+        +' · 입력 '+row.inputs+' / 출력 '+row.outputs+' · '+({verified_file:'모델 준비 완료 (SHA 확인 기록 일치)',size_matches_unhashed:'파일 크기 일치 (해시 미검사)',
           size_mismatch:'파일 크기 불일치',not_observed:'지정 경로에 파일 없음',unavailable:'파일 조회 불가'}[row.file_status]||'미확인'));
     }
-    for(const frames of [3,140]){
+    for(const frames of [3,'3-tactic128',140]){
       const r=data.recorded_trials[String(frames)];
       lines.push('Light speed 2 '+frames+'프레임 · '+(r?(r.state+' / '+r.phase):'시험 기록 없음'));
       if(r){
