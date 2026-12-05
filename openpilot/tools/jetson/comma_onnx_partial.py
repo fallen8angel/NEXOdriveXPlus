@@ -559,6 +559,8 @@ def inspect(indices):
   if elements>limits['elements']: return 'aggregate_tensor_budget',None
   # Restrict shape/axis/index inputs to original constants, never random integers.
   for n in ns:
+    if n.op_type=='Div' and (len(n.input)!=2 or n.input[1] not in initializers):
+      return 'dynamic_divisor',None
     if n.op_type in ('Reshape','Squeeze','Unsqueeze','Split','Slice','Gather','ReduceMean'):
       if any(x and x not in initializers for x in n.input[1:]): return 'dynamic_index_or_shape',None
   macs = 0
@@ -609,7 +611,9 @@ for start in range(len(graph.node)-count+1):
 diagnostics = dict(candidate_count=len(options),rejection_counts=dict(rejections),requested_nodes=count)
 (stage/'region-diagnostics.json').write_text(json.dumps(diagnostics))
 if not options: raise ValueError('No eligible connected region; inspect rejection counts')
-indices,info = min(options,key=lambda item:(item[1][4],item[1][3],item[0][0]))
+# Prefer a real weighted/matrix computation over a shape-only region,
+# then choose the smallest bounded workload within that class.
+indices,info = min(options,key=lambda item:(item[1][4]==0,item[1][4],item[1][3],item[0][0]))
 inputs,outputs,weights,elements,macs = info
 def vi(x): return helper.make_tensor_value_info(x,types[x],shapes[x])
 sub = helper.make_model(helper.make_graph([graph.node[i] for i in indices],'offline_region',
