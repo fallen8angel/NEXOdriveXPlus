@@ -112,3 +112,51 @@ def test_fp16_cast_matmul_and_rejection_inventory(tmp_path, eligible):
   assert sub.graph.initializer[0].SerializeToString()==w.SerializeToString()
   assert sub.graph.node[0].SerializeToString()==cast.SerializeToString()
   assert source.read_bytes()==raw
+
+
+@pytest.mark.parametrize('case,expected_ops',[
+  ('Gemm',['Gemm']),('Gelu',['Gelu']),('Softmax',['Softmax']),
+  ('LayerNormalization',['LayerNormalization']),('connected',['Gemm','Gelu'])])
+def test_suite_actual_nodes_and_connected_edge(tmp_path,case,expected_ops):
+  onnx = pytest.importorskip('onnx')
+  np = pytest.importorskip('numpy')
+  h = onnx.helper
+  w = onnx.numpy_helper.from_array(np.array([[1.,2.],[3.,4.]],dtype=np.float32),name='w')
+  scale = onnx.numpy_helper.from_array(np.ones(2,dtype=np.float32),name='scale')
+  nodes = [h.make_node('Gemm',['x','w'],['a']),
+           h.make_node('Gelu',['a'],['b']),
+           h.make_node('Softmax',['b'],['c'],axis=-1),
+           h.make_node('LayerNormalization',['c','scale'],['y'],axis=-1)]
+  graph = h.make_graph(nodes,'fixture',
+                       [h.make_tensor_value_info('x',onnx.TensorProto.FLOAT,[1,2])],
+                       [h.make_tensor_value_info('y',onnx.TensorProto.FLOAT,[1,2])],
+                       initializer=[w,scale])
+  model = h.make_model(graph,opset_imports=[h.make_opsetid('',20)])
+  raw = model.SerializeToString()
+  source = tmp_path/'source.onnx'
+  source.write_bytes(raw)
+  limits = dict(elements=partial.MAX_ELEMENTS,weights=partial.MAX_WEIGHT_ELEMENTS,
+                macs=partial.MAX_MACS,model_bytes=partial.MAX_MODEL_BYTES,case=case)
+  proc = subprocess.run([sys.executable,'-I','-B','-c',partial.CPU_WORKER,str(source),str(tmp_path),
+                         str(len(raw)),hashlib.sha256(raw).hexdigest(),json.dumps(limits)],
+                        capture_output=True,text=True,timeout=60,check=True)
+  meta = json.loads(proc.stdout)
+  assert partial.valid_case(case,meta)
+  assert meta['selected_operations']==expected_ops
+  sub = onnx.load(tmp_path/'partial.onnx',load_external_data=False)
+  assert [n.op_type for n in sub.graph.node]==expected_ops
+  for index,n in zip(meta['selected_node_indices'],sub.graph.node,strict=True):
+    assert n.SerializeToString()==nodes[index].SerializeToString()
+  for tensor in sub.graph.initializer:
+    assert tensor.SerializeToString()=={'w':w,'scale':scale}[tensor.name].SerializeToString()
+  assert source.read_bytes()==raw
+  if case=='connected':
+    assert sub.graph.node[0].output[0]==sub.graph.node[1].input[0]
+    meta['selected_node_indices']=[0,0]
+    assert not partial.valid_case(case,meta)
+  assert not partial.case_passed(case,{'partial_reference':meta})
+
+
+def test_suite_gate_missing_receipt():
+  assert not partial.single_ready({})
+  assert not partial.single_ready({'state':'partial_node_parity_passed'})
