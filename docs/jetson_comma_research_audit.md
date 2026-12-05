@@ -290,3 +290,26 @@ remains. The existing 6.5 GiB start, 2 GiB floor, 4 GiB disk, 600-second
 deadline, protected DATA, Offroad/external-AI-off and lock remain intact.
 No inference with actual camera frames, no vehicle control, no model
 installation or selection. Physical GPU execution remains untested.
+
+
+## Candidate-selection follow-up
+
+The physical d66398a4 trial verified the cached model but found no
+eligible FP32 Conv/Gemm. CPU and CUDA were not executed. Available RAM
+remained above 6.5 GiB and no failed services were reported. The
+specific exclusion cause was not recorded by that version.
+
+The same --run --partial command now reports operator and dtype counts,
+all Conv/Gemm/MatMul candidate decisions (including missing static
+shapes, dtype, weight producer, element and MAC limits), and examples
+of excluded nodes. Diagnostic evidence is saved even if no candidate
+qualifies. Support FP16, bounded constant-right MatMul, and a direct
+initializer or a single original standard Cast/Transpose weight
+producer. Preserve the initializer bytes and original producer/operator
+attributes. No guessed dimensions, reduced shape, arbitrary constant
+folding, or model conversion. FP32 tolerance remains unchanged;
+FP16 uses the previously reviewed synthetic tolerance of 0.004 absolute
+and relative, not a production accuracy criterion. Memory, compute,
+disk, deadline and external AI OFF guards are unchanged. No full
+model execution, vehicle input or production activation. Actual model
+eligibility and physical CUDA parity are still unverified.

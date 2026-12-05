@@ -69,3 +69,46 @@ def test_actual_weight_extraction_and_cpu_reference(tmp_path):
 def test_worker_syntax():
   compile(partial.CPU_WORKER,'<cpu-worker>','exec')
   compile(partial.GPU_WORKER,'<gpu-worker>','exec')
+
+
+@pytest.mark.parametrize('eligible',[True,False])
+def test_fp16_cast_matmul_and_rejection_inventory(tmp_path, eligible):
+  onnx = pytest.importorskip('onnx')
+  np = pytest.importorskip('numpy')
+  h = onnx.helper
+  w = onnx.numpy_helper.from_array(np.array([[1.,2.],[3.,4.]],dtype=np.float32),name='weight')
+  cast = h.make_node('Cast',['weight'],['half_weight'],to=onnx.TensorProto.FLOAT16)
+  mm = h.make_node('MatMul',['x','half_weight'],['y'])
+  graph = h.make_graph([cast,mm],'fixture',
+    [h.make_tensor_value_info('x',onnx.TensorProto.FLOAT16,[1,2])],
+    [h.make_tensor_value_info('y',onnx.TensorProto.FLOAT16,[1,2])],initializer=[w])
+  model = h.make_model(graph,opset_imports=[h.make_opsetid('',20)])
+  raw = model.SerializeToString()
+  source = tmp_path/'source.onnx'
+  source.write_bytes(raw)
+  limits = dict(elements=partial.MAX_ELEMENTS,weights=partial.MAX_WEIGHT_ELEMENTS,
+                macs=partial.MAX_MACS if eligible else 1,model_bytes=partial.MAX_MODEL_BYTES)
+  proc = subprocess.run([sys.executable,'-I','-B','-c',partial.CPU_WORKER,str(source),str(tmp_path),
+                         str(len(raw)),hashlib.sha256(raw).hexdigest(),json.dumps(limits)],
+                        capture_output=True,text=True,timeout=60)
+  diagnostic = json.loads((tmp_path/'candidate-diagnostics.json').read_text())
+  assert diagnostic['candidate_count']==1
+  assert diagnostic['eligible_candidates']==int(eligible)
+  row = diagnostic['candidates'][0]
+  assert row['inputs'][1]['source_initializer']=='weight'
+  assert row['inputs'][1]['producer']=='Cast'
+  assert row['inputs'][1]['dtype']=='FLOAT16'
+  if not eligible:
+    assert proc.returncode!=0
+    assert diagnostic['rejection_counts']['macs_limit']==1
+    assert not (tmp_path/'partial.onnx').exists()
+    return
+  assert proc.returncode==0,proc.stderr
+  meta = json.loads(proc.stdout)
+  assert partial.valid_reference(meta)
+  assert meta['dtype']=='FLOAT16' and meta['weight_producer_indices']==[0]
+  sub = onnx.load(tmp_path/'partial.onnx',load_external_data=False)
+  assert [n.op_type for n in sub.graph.node]==['Cast','MatMul']
+  assert sub.graph.initializer[0].SerializeToString()==w.SerializeToString()
+  assert sub.graph.node[0].SerializeToString()==cast.SerializeToString()
+  assert source.read_bytes()==raw
