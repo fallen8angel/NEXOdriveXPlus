@@ -165,14 +165,17 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
         save_arrays(stage / f'{ref_prefix}-{frame}.npz', values)
         progress(frame)
       result = replay(session, spec, frames, record)
+    elif role == 'onnx_prepatch' and cache_mode == 'native-split':
+      from openpilot.tools.jetson.carrot_external_native import prepatch
+      result = prepatch(source, stage)
     elif role == 'onnx_prepatch':
       from jetlink.onnx_patch import strip_tinygrad_ops
       patched = stage / 'patched.onnx'
       prepare_onnx_separately(source, patched, strip_tinygrad_ops)
       result = {'sha256': digest(patched)}
-    elif role == 'trt_build' and cache_mode == 'native':
+    elif role == 'trt_build' and cache_mode in ('native', 'native-split'):
       from openpilot.tools.jetson.carrot_external_native import build
-      result = build(release, source, spec, stage)
+      result = build(release, source, spec, stage, split=True) if cache_mode == 'native-split' else build(release, source, spec, stage)
     elif role in ('trt_cold', 'trt_build', 'parser_memory'):
       from openpilot.tools.jetson.nexo_n16_trt_memory import bounded_vendor_builder
       patched = stage / 'patched.onnx'
@@ -277,7 +280,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
     source = source_path(root, spec)
     status.update(upstream_commit=catalog['commit'], model_sha256=spec['sha256'], candidate=MODEL_ID,
                   vendor_commit=verify_whole_vendor(release))
-    if cache_mode == 'native':
+    if cache_mode in ('native', 'native-split'):
       from openpilot.tools.jetson.carrot_external_native import UPSTREAM
       status['builder_commit'] = UPSTREAM
     if cache_mode == 'existing':
@@ -289,7 +292,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
     roles = ('onnx_prepatch', 'parser_memory') if frames is None else PHASES
     if cache_mode == 'pair':
       roles = ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'gpu_replay')
-    staged_replay = reviewed_plan is not None or cache_mode in ('workspace', 'native')
+    staged_replay = reviewed_plan is not None or cache_mode in ('workspace', 'native', 'native-split')
     if staged_replay:
       preparation = ('verify_plan',) if reviewed_plan else ('onnx_prepatch', 'trt_build')
       if cache_mode == 'native':
@@ -308,7 +311,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       phase_args = (role, release, source, spec, stage, phase_frames, tactic_mib)
       if reviewed_plan and role in ('verify_plan', 'short_gpu', 'gpu_replay'):
         phase_args += (None, reviewed_plan)
-      elif cache_mode and role in ('trt_build', 'trt_cold'):
+      elif cache_mode and (role in ('trt_build', 'trt_cold') or (role == 'onnx_prepatch' and cache_mode == 'native-split')):
         phase_args += (cache_mode,)
       job = multiprocessing.get_context('spawn').Process(target=_phase, args=phase_args)
       job.start()
@@ -375,6 +378,7 @@ def main():
   mode.add_argument('--reviewed-plan', metavar='RELATIVE_PLAN', help='Isolated replay of an independently attested plan')
   mode.add_argument('--upstream-workspace', action='store_true', help='OPT3 cold build with vendor adaptive workspace, then 3 and 140 frames')
   mode.add_argument('--native-builder', action='store_true', help='Build from upstream 7c6be06a in private DATA, validate then retain the research candidate')
+  mode.add_argument('--native-split-builder', action='store_true', help='Run the reviewed upstream ONNX patch in a separate child before the private native build')
   parser.add_argument('--provenance-sha256', help='Independent SHA256 of the authenticated producer attestation')
   mode.add_argument('--stage-model', action='store_true', help='Fetch the signed-manifest ONNX to protected DATA only')
 
@@ -384,7 +388,7 @@ def main():
     parser.error('--tactic128 requires a three-frame offline trial')
   if bool(args.reviewed_plan) != bool(args.provenance_sha256):
     parser.error('--reviewed-plan requires --provenance-sha256')
-  if args.tactic128 and (args.inventory_plans or args.reviewed_plan or args.upstream_workspace or args.native_builder):
+  if args.tactic128 and (args.inventory_plans or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder):
     parser.error('Conflict with --tactic128')
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   if args.inventory_plans:
@@ -404,7 +408,9 @@ def main():
     cache_mode = 'workspace'
   if args.native_builder:
     cache_mode = 'native'
-  frames = 140 if args.upstream_workspace or args.reviewed_plan or args.native_builder else args.frames
+  if args.native_split_builder:
+    cache_mode = 'native-split'
+  frames = 140 if args.upstream_workspace or args.reviewed_plan or args.native_builder or args.native_split_builder else args.frames
   plan = (args.reviewed_plan, args.provenance_sha256) if args.reviewed_plan else None
   result = trial(guard, external_frames=None if args.parser_memory_only else frames, external_plan=plan,
                  external_parser_only=args.parser_memory_only, external_tactic128=args.tactic128, external_cache_mode=cache_mode,
