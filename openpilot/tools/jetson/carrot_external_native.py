@@ -1,0 +1,122 @@
+"""Run the reviewed upstream builder in a disposable process on protected DATA."""
+import hashlib
+from importlib import metadata
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+from openpilot.tools.jetson.carrot_external_plan import PATCHED_SHA, MAX_PLAN, directory
+from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
+
+UPSTREAM = '7c6be06a5b67b49f48b4a68a5a73336ff199c529'
+SOURCES = Path(__file__).parent / 'research_sources/light2'
+SOURCE_DIGEST = 'd5a0160ec73f28863f52d6b44fb8d7be1b01cac408df3deec4f97c706efe0351'
+
+
+def source_digest(root):
+  digest = hashlib.sha256()
+  for path in sorted([root / 'LICENSE', *(root / 'jetlink').rglob('*.py')]):
+    if path.is_symlink() or not path.is_file():
+      raise ValueError('Unverified native builder source')
+    digest.update(str(path.relative_to(root)).encode() + b'\0' + hashlib.sha256(path.read_bytes()).digest())
+  return digest.hexdigest()
+
+
+def native_backend():
+  if source_digest(SOURCES) != SOURCE_DIGEST or any(k == 'jetlink' or k.startswith('jetlink.') for k in sys.modules):
+    raise ValueError('Native build requires a clean worker and the reviewed upstream source tree')
+  sys.dont_write_bytecode = True
+  sys.path.insert(0, str(SOURCES))
+  from jetlink.server.backends.trt import TrtBackend
+  from jetlink.server.cache import EngineCache
+  return TrtBackend(), EngineCache
+
+
+def build(release, source, spec, stage):
+  from openpilot.tools.jetson.nexo_n16_trt_trial import digest
+  from openpilot.tools.jetson.nexo_n16_parser_memory import host_fingerprint, process_snapshot
+  from openpilot.tools.jetson.carrot_external_plan import runtime_identity
+  backend, engine_cache = native_backend()
+  host = host_fingerprint()
+  for name in ('cuda-python', 'cuda-bindings'):
+    try:
+      host['python_packages'][name] = metadata.version(name)
+    except metadata.PackageNotFoundError:
+      host['python_packages'][name] = None
+  host['python'] = sys.version.split()[0]
+  profile = {'upstream': UPSTREAM, 'source_digest': SOURCE_DIGEST, 'dependencies': host,
+             'cache': 'empty_private', 'builder_options': 'upstream_defaults'}
+  save_json(stage / 'builder-profile.json', profile)
+  runtime = runtime_identity()
+  profile['runtime'] = runtime
+  save_json(stage / 'builder-profile.json', profile)
+  cache = engine_cache(stage / 'native-cache', backend)
+  entry = cache.entry(spec['sha256'])
+  if any(cache.engines.iterdir()):
+    raise ValueError('Native baseline requires a fresh private engine cache')
+  events = []
+  def report(phase, fraction, detail):
+    if phase not in ('patch', 'parse', 'build') or fraction not in (0, 1):
+      return
+    if phase == 'build' and detail != 'building engine' and not detail.startswith('done in '):
+      return  # Ignore internal TRT callback threads.
+    if any(e['phase'] == phase and e['fraction'] == fraction for e in events):
+      return
+    events.append(dict(phase=phase, fraction=fraction, monotonic=time.monotonic(), **process_snapshot()))
+    save_json(stage / 'builder-checkpoints.json', {'events': events})
+    if phase == 'patch' and fraction == 1:
+      files = list(cache.engines.glob('*/patched.onnx'))
+      if len(files) != 1 or digest(files[0]) != PATCHED_SHA:
+        raise ValueError('Native prepatch differs from the measured parser input')
+      save_json(stage / 'onnx_prepatch.json', {'sha256': PATCHED_SHA})
+  # Same backend call and metadata contract as the upstream EngineHost build.
+  backend.build(source, entry.path, report=report, meta_extra={'spec': spec})
+  if read_report(stage / 'onnx_prepatch.json').get('sha256') != PATCHED_SHA:
+    raise ValueError('Missing native parser input evidence')
+  meta = entry.meta()
+  if (meta.get('spec') != spec or meta.get('device') != runtime['device']
+      or meta.get('trt_version') != runtime['trt_version'] or meta.get('backend') != 'trt'
+      or meta.get('fp16') is not True or meta.get('strongly_typed') is not False
+      or meta.get('optimization_level') != 3 or not 0 < entry.path.stat().st_size <= MAX_PLAN):
+    raise ValueError('Native engine or sidecar differs from the reviewed runtime')
+  os.link(entry.path, stage / 'research.plan')
+  checksum = digest(entry.path)
+  proof = entry.path.with_suffix('.provenance.json')
+  save_json(proof, {'model_sha256': spec['sha256'], 'patched_sha256': PATCHED_SHA, 'runtime': runtime,
+                    'producer_commit': (release / 'SOURCE_COMMIT').read_text().strip(), 'builder_commit': UPSTREAM,
+                    'plan_bytes': entry.path.stat().st_size, 'plan_sha256': checksum, 'metadata_sha256': digest(entry.meta_path)})
+  return {'bytes': entry.path.stat().st_size, 'sha256': checksum, 'filename': entry.path.name,
+          'provenance_sha256': digest(proof), 'builder_commit': UPSTREAM}
+
+
+def retain(cache, stage, result):
+  """Called under the trial lock after the final live Offroad, disk and memory checks."""
+  from openpilot.tools.jetson.carrot_external_trial import GPU_TRIAL_SHA
+  from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import POLICY
+  if result['state'] != 'candidate_parity_passed':
+    return
+  built = result['trt_build']
+  name = GPU_TRIAL_SHA[:16] + '.trt10.3.0.Orin-sm87.plan'
+  if (result.get('model_sha256') != GPU_TRIAL_SHA or result.get('gpu_parity_verified') is not True
+      or result.get('gpu_inference_verified') is not True or built.get('filename') != name or built.get('builder_commit') != UPSTREAM
+      or any(result[k].get('frames') != n or result[k].get('outside_tolerance') != 0 or result[k].get('policy') != POLICY
+             for k, n in [('short_gpu', 3), ('gpu_replay', 140)])):
+    raise ValueError('Incomplete native plan validation evidence')
+  validated = stage / 'native-cache/engines'
+  save_json(validated / 'validation.json', {'model_sha256': result['model_sha256'], 'plan_sha256': built['sha256'],
+              'provenance_sha256': built['provenance_sha256'], 'short_gpu': result['short_gpu'], 'gpu_replay': result['gpu_replay'],
+              'scope': 'offline_synthetic', 'production_activation_allowed': False})
+  parent = cache / 'engine-candidates'
+  parent.mkdir(mode=0o700, exist_ok=True)
+  with directory(cache, 'engine-candidates') as fd:
+    # A unique destination owned by this invocation, even for a repeat with the same model.
+    name_reservation = Path(tempfile.mkdtemp(prefix='light2-', dir=f'/proc/self/fd/{fd}')).name
+    try:
+      os.rename(validated, name_reservation, dst_dir_fd=fd)
+    except OSError:
+      os.rmdir(name_reservation, dir_fd=fd)
+      raise
+  result['research_candidate'] = {'path': f'cache/engine-candidates/{name_reservation}/{name}',
+                                  'provenance_sha256': built['provenance_sha256']}
