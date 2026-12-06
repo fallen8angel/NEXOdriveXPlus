@@ -151,7 +151,11 @@ def report(status):
   measured = [c for c in cuts if c['state'] == 'measured' and type(c['recurrent_outside']) is int
               and type(c['same_input_outside']) is int and all(type(w) is int for w in c['weight_bytes'])]
   measured.sort(key=lambda c: (c['recurrent_outside'], c['same_input_outside'], max(c['weight_bytes'])))
+  profiles = {role: {'control_exact': row.get('control_exact'),
+                     'cast_count': (row.get('profile') or {}).get('cast_count'),
+                     'origin_hint_counts': (row.get('profile') or {}).get('origin_hint_counts')}
+              for role, row in status.items() if role.startswith('split_refine_baseline_') and isinstance(row, dict)}
   return {'cuts': cuts, 'best_measured_cpu_candidate': measured[0] if measured else None,
-          'region_experiments': regions, 'probes': probes,
+          'region_experiments': regions, 'probes': probes, 'profiles': profiles,
           'three_way_structure': status.get('split_window_structure', {}).get('candidates', []),
           'root_cause_confirmed': False, 'gpu_build_authorized': False, 'production_activation_allowed': False}
