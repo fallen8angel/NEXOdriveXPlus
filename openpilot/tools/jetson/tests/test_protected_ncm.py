@@ -331,3 +331,58 @@ def test_worker_records_observed_carrier_outage_and_reenumeration(linux, tmp_pat
   assert records[3]['ready_recoveries'] == 2
   assert records[3]['interface_index'] == 8
   assert not any('systemctl' in c for c in linux['commands'])
+
+
+def test_apt_pressure_checks_exact_volatile_overlay(tmp_path, monkeypatch):
+  volatile = tmp_path / 'volatile'
+  visible = tmp_path / 'var'
+  upper = volatile / 'var/lib/apt/lists'
+  lists = visible / 'lib/apt/lists'
+  upper.mkdir(parents=True)
+  lists.mkdir(parents=True)
+  def mount(path):
+    if path == volatile:
+      return {'target': str(volatile), 'fstype': 'tmpfs'}
+    return {'target': str(visible), 'fstype': 'overlay',
+            'options': 'rw,upperdir=' + str(volatile / 'var')}
+  monkeypatch.setattr(ncm, 'apt_mount', mount)
+  ncm.apt_cache_view(lists, upper, volatile)
+  other = volatile / 'other'
+  other.mkdir()
+  with pytest.raises(ValueError, match='Unverified'):
+    ncm.apt_cache_view(lists, other, volatile)
+  alias = visible / 'alias'
+  alias.symlink_to(lists, target_is_directory=True)
+  with pytest.raises(ValueError, match='Symlink'):
+    ncm.apt_cache_view(alias, upper, volatile)
+
+
+def test_apt_pressure_only_selects_rebuildable_known_cache_files(tmp_path):
+  lists, cache = tmp_path / 'lists', tmp_path / 'cache'
+  lists.mkdir()
+  cache.mkdir()
+  allowed = lists / 'ports.ubuntu.com_ubuntu-ports_dists_jammy_universe_binary-arm64_Packages'
+  binary = cache / 'pkgcache.bin'
+  for path in (allowed, binary, lists / 'lock', lists / 'other-repo_Packages', cache / 'archives.deb'):
+    path.write_bytes(b'test')
+  (cache / 'srcpkgcache.bin').symlink_to(lists / 'lock')
+  assert set(ncm.apt_cache_candidates(lists, cache)) == {allowed, binary}
+
+
+def test_apt_pressure_healthy_memory_never_inspects_mounts(monkeypatch):
+  monkeypatch.setattr(ncm, 'apt_memory_available', lambda: ncm.APT_MIN_AVAILABLE)
+  monkeypatch.setattr(ncm, 'apt_mount', lambda *a: pytest.fail('unneeded mount access'))
+  assert ncm.apt_cache_pressure()['state'] == 'not_needed'
+
+
+def test_apt_pressure_refuses_unverified_storage_before_any_removal(tmp_path, monkeypatch):
+  monkeypatch.setattr(ncm, 'apt_memory_available', lambda: ncm.APT_MIN_AVAILABLE - 1)
+  volatile = tmp_path / 'volatile'
+  lists = volatile / 'var/lib/apt/lists'
+  lists.mkdir(parents=True)
+  marker = lists / 'ports.ubuntu.com_ubuntu-ports_dists_jammy_Packages'
+  marker.write_bytes(b'preserve')
+  monkeypatch.setattr(ncm, 'apt_mount', lambda *a: pytest.fail('missing view must fail first'))
+  with pytest.raises(ValueError, match='Missing'):
+    ncm.apt_cache_pressure(volatile, tmp_path / 'missing')
+  assert marker.read_bytes() == b'preserve'
