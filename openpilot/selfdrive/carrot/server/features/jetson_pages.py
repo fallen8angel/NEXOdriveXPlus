@@ -952,7 +952,8 @@ $('offroadSystem').onclick=async()=>{
       'USB-NCM 실행 워커 · PID '+(n.worker_pid??'미확인')+' · 설치 소스 일치 '+(n.worker_revision_matches_installed===true?'확인':n.worker_revision_matches_installed===false?'불일치 · Offroad 재부팅 필요':'미확인')+' · SHA256 '+(n.worker_sha256||'미확인'),
       'USB-NCM 관측 전송량 · RX '+(Number.isFinite(n.data_counters?.rx_bytes_per_s)?(n.data_counters.rx_bytes_per_s/1024).toFixed(1)+' KiB/s':'미확인')+' · TX '+(Number.isFinite(n.data_counters?.tx_bytes_per_s)?(n.data_counters.tx_bytes_per_s/1024).toFixed(1)+' KiB/s':'미확인'),
       'USB-NCM 최초 준비 구간(관측 초) '+JSON.stringify(n.boot_wait_observed_s||{}),
-      'APT RAM 정리 · '+(d.apt_pressure?.state||'미확인')+' · 회수 '+(Number.isFinite(d.apt_pressure?.removed_bytes)?(d.apt_pressure.removed_bytes/1048576).toFixed(1)+' MiB':'미확인')+(d.apt_pressure?.error?' · '+d.apt_pressure.error:''),
+      'APT RAM 정리 · '+({not_needed:'정리 불필요',package_manager_present:'패키지 관리자 실행 중',packagekit_busy:'PackageKit 작업 중',packagekit_unconfirmed:'PackageKit 상태 미확인',packagekit_quit_requested:'유휴 PackageKit 종료 요청 · 다음 검사 대기',apt_busy:'APT 잠금 사용 중',lock_or_cache_unconfirmed:'잠금 또는 캐시 검증 불가',reclaim_incomplete:'일부 정리 후 중단',reclaimed:'정리 완료',below_reclaim_threshold:'회수 대상 부족'}[d.apt_pressure?.state]||d.apt_pressure?.state||'미확인')+' · 회수 '+(Number.isFinite(d.apt_pressure?.removed_bytes)?(d.apt_pressure.removed_bytes/1048576).toFixed(1)+' MiB':'미확인')+(d.apt_pressure?.error?' · '+d.apt_pressure.error:''),
+      'AI 시작 RAM 관측 · APT 검사 시점 부족분 '+(Number.isFinite(d.apt_pressure?.shortfall_bytes)?(d.apt_pressure.shortfall_bytes/1048576).toFixed(1)+' MiB':'미확인')+' · 검사 '+(d.apt_pressure?.age_s??'미확인')+'초 전 (실제 AI 시작 전 별도 안전 검증 필요)',
       'N16 CPU · '+cpu.state+' · '+(cpu.frames_completed??'미확인')+'/140 · 정확도 통과 '+yes(cpu.verified)];
     const research=d.comma_research;
     if(research){
