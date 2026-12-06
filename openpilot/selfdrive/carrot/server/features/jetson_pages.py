@@ -661,7 +661,7 @@ async function hudUpdatePoll(){
       $('hudUpdateMessage').textContent='작업 상태 확인 실패로 설치를 중단합니다.';
       $('hudUpdateInstall').disabled=true;
     }
-    if(!hudUpdateJobActive&&!hudUpdateStartPending&&(wasActive||!wasKnown)&&token)hudUpdateCheck();
+    if(!hudUpdateJobActive&&!hudUpdateStartPending&&(wasActive||!wasKnown||!hudUpdateLastCheckAt)&&token)hudUpdateCheck();
   }catch(_){
     hudUpdateStatusKnown=false;
     $('hudUpdateInstall').disabled=true;
