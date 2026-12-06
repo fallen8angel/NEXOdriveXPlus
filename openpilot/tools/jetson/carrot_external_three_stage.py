@@ -1,18 +1,17 @@
 """Private CPU-only three-stage parity and controlled cut-427 diagnostics."""
 import gc
 import math
-from pathlib import Path
 
 from openpilot.tools.jetson.carrot_external_partb_refine import (
-  checked_artifact, exact, save_model, whole_path, cut_supported, cut_contract, right_path,
+  TRACE_427, checked_artifact, exact, save_model, whole_path,
 )
 from openpilot.tools.jetson.carrot_external_split import IMAGE_PORTS, NODE_COUNT, fixed_port, partition_contract
 from openpilot.tools.jetson.carrot_external_split_diagnose import call, metrics, normalize, public_ports, public_values, summary
-from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
+from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
 from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import load_arrays, save_arrays, ort_dtype, POLICY
 
 CUTS = (340, 427)
-TRACE_INDICES = tuple(range(430, 442)) + (448, 464, 496, 528, 640, 768)
+TRACE_INDICES = (427, 428, 429) + TRACE_427
 MAX_BOUNDARY_BYTES = 64 << 20
 
 
@@ -48,6 +47,8 @@ def derive_contract(graph, cuts=CUTS):
         groups[part]['outputs'].add(name)
   declarations = {v.name: v for v in (*graph.input, *graph.value_info, *graph.output)}
   boundary = sorted({name for _, _, name in edges})
+  if original_outputs & set(boundary):
+    raise ValueError('Public output reused as internal boundary is not reviewed')
   ports = {n: fixed_port(declarations[n]) for n in boundary}
   sizes = {TensorProto.FLOAT16: 2, TensorProto.FLOAT: 4}
   if any(p['elem_type'] not in sizes for p in ports.values()):
@@ -188,7 +189,9 @@ class ThreeReplay:
     original = {p.name: p for p in ports['inputs']}
     output = {p.name: p for p in ports['outputs']}
     produced = {}
-    for index, (session, part) in enumerate(zip(sessions, plan['stages'], strict=True)):
+    for session, part in zip(sessions, plan['stages'], strict=True):
+      if session.get_providers() != ['CPUExecutionProvider']:
+        raise ValueError('Only CPU execution is permitted')
       for key, actual in (('inputs', session.get_inputs()), ('outputs', session.get_outputs())):
         declared = {p['name']: p for p in part[key]}
         if len(actual) != len(declared) or {p.name for p in actual} != set(declared):
@@ -300,6 +303,22 @@ def trace_summary(rows):
   earlier = [r for r in measured if first and r['index'] < first['index']]
   return {'first_sampled_outside': first, 'last_sampled_pass_before': earlier[-1] if earlier else None,
           'trusted_samples': len(measured), 'root_cause_confirmed': False, 'exhaustive_trace': False}
+
+
+def cast_compare(stage):
+  """Name matching is a diagnostic hint, not proof of runtime graph provenance."""
+  whole = read_report(stage / 'split_refine_baseline_340_whole.json')
+  right = read_report(stage / 'split_refine_baseline_427_right.json')
+  trusted = whole.get('control_exact') is True and right.get('control_exact') is True and right.get('anchor_exact') is True
+  a, b = (r.get('profile', {}) for r in (whole, right))
+  return {'controls_exact': trusted, 'whole_cast_count': a.get('cast_count'), 'right_cast_count': b.get('cast_count'),
+          'whole_origin_hints': a.get('origin_hint_counts'), 'right_origin_hints': b.get('origin_hint_counts'),
+          'per_node': [{'index': i, 'whole_hints': a.get('targeted_cast_hint_counts', {}).get(str(i), 0),
+                        'right_hints': b.get('targeted_cast_hint_counts', {}).get(str(i), 0)}
+                       for i in TRACE_427] if trusted else [],
+          'whole_targeted_events': a.get('targeted_cast_events', []) if trusted else [],
+          'right_targeted_events': b.get('targeted_cast_events', []) if trusted else [],
+          'runtime_graph_provenance_verified': False, 'gpu_build_authorized': False}
 
 
 def report(status):
