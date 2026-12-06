@@ -728,9 +728,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         or not re.fullmatch('[0-9a-f]{64}', external_plan[1]) or external_frames != 140 or external_cache_mode or external_parser_only):
       raise ValueError('A reviewed plan and independent provenance digest require isolated 3-to-140 replay')
     plan_path(external_plan[0])
-  if external_cache_mode not in (None, 'existing', 'pair', 'workspace', 'native', 'native-split') or (external_cache_mode and
+  if external_cache_mode not in (None, 'existing', 'pair', 'workspace', 'native', 'native-split', 'heap-trim') or (external_cache_mode and
       (external_frames != (140 if external_cache_mode in ('workspace', 'native', 'native-split') else 3) or external_tactic128 or external_parser_only)):
-    raise ValueError('Timing cache reuse requires the isolated three-frame tactic256 profile')
+    raise ValueError('External build mode requires its isolated reviewed frame count and tactic256 profile')
   if type(external_tactic128) is not bool or (external_tactic128 and external_frames != 3):
     raise ValueError("External tactic128 requires the isolated replay of three frames")
   if type(external_parser_only) is not bool or (external_parser_only and external_frames is not None):
@@ -976,7 +976,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       external_tactic = 128 if external_tactic128 else 256
       profile = 'parser-memory' if external_parser_only else f'{external_frames}-tactic128' if external_tactic128 else str(external_frames)
       if external_cache_mode:
-        profile = {'existing': '3-seeded', 'pair': '3-cache-pair', 'workspace': 'workspace-140', 'native': 'native-140', 'native-split': 'native-split-140'}[external_cache_mode]
+        profile = {'existing': '3-seeded', 'pair': '3-cache-pair', 'workspace': 'workspace-140', 'native': 'native-140', 'native-split': 'native-split-140', 'heap-trim': '3-heap-trim'}[external_cache_mode]
       if external_plan:
         profile = 'reviewed-140'
       stem = f'nexo-carrot-{MODEL_ID}-{profile}'
@@ -984,7 +984,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       target, timeline_target = cache / (stem + '-result.json'), cache / (stem + '-memory.json')
       report.update(candidate=MODEL_ID, upstream_commit=catalog['commit'], model_sha256=external_spec['sha256'],
                     requested_frames=external_frames, cache_mode=external_cache_mode, partition_cut=None, workspace_mib=256, tactic_dram_mib=external_tactic,
-                    optimization_level=3 if external_cache_mode else 0, split_builder=True, gpu_inference_verified=False, gpu_parity_verified=False,
+                    optimization_level=3 if external_cache_mode and external_cache_mode != 'heap-trim' else 0, split_builder=True, gpu_inference_verified=False, gpu_parity_verified=False,
                     production_activation_allowed=False)
       if external_plan:
         report.update(existing_plan=True, workspace_mib=None, tactic_dram_mib=None, optimization_level=None, engine_build_attempted=False)
@@ -1326,6 +1326,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report['phase_handoffs'] = read_report(stage / 'phase-handoffs.json')
         report['builder_profile'] = read_report(stage / 'builder-profile.json')
         report['builder_checkpoints'] = read_report(stage / 'builder-checkpoints.json').get('events', [])
+        report['last_sampled_trt_subphase'] = read_report(stage / 'trt-subphase.json')
+        report['trt_subphase_history'] = read_report(stage / 'trt-subphase-history.json').get('events', [])
+        if external_cache_mode == 'heap-trim':
+          report['heap_trim'] = read_report(stage / 'heap-trim.json')
         report['phase_memory'] = dict(timeline.phase_memory)
         for completed in ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'parser_memory', 'verify_plan', 'short_gpu', 'short_cpu', 'gpu_replay'):
           proof = read_report(stage / (completed + '.json'))
