@@ -845,6 +845,7 @@ def apt_cache_pressure(volatile=VOLATILE, var=Path('/var')):
 def apt_pressure_loop(stop, root=ROOT):
   # Separate from the two-second NCM loop; a slow package-manager check must
   # never delay address recovery or hold up the boot updater.
+  last_reclaim = None
   while not stop.wait(30):
     try:
       value = load(root)
@@ -853,8 +854,12 @@ def apt_pressure_loop(stop, root=ROOT):
       result = apt_cache_pressure()
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
       result = {'state': 'skipped', 'error': f'{type(error).__name__}: {error}'[:240]}
+    stamp = time.monotonic()
+    if result.get('state') in ('reclaimed', 'reclaim_incomplete') and result.get('removed_bytes', 0) > 0:
+      last_reclaim = {k: result.get(k) for k in ('state', 'removed_bytes', 'available_before', 'available_after', 'available_change_bytes')}
+      last_reclaim['updated'] = stamp
     try:
-      write(RUN / 'nexo-apt-pressure.json', json.dumps({**result, 'updated': time.monotonic()}))
+      write(RUN / 'nexo-apt-pressure.json', json.dumps({**result, 'updated': stamp, 'last_reclaim': last_reclaim}))
     except (OSError, ValueError):
       pass
 
