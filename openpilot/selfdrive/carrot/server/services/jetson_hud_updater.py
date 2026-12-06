@@ -590,9 +590,118 @@ def remote_check(target, remote):
   ssh(target, script, timeout=30)
 
 
+def prefix_digest(path, length):
+  digest = hashlib.sha256()
+  with path.open('rb') as source:
+    while length:
+      block = source.read(min(length, 1024 * 1024))
+      if not block:
+        raise UpdateError('로컬 파일 길이 변경')
+      digest.update(block)
+      length -= len(block)
+  return digest.hexdigest()
+
+
+def staged_prefix(target, remote_file):
+  # All paths are generated from the validated commit and fixed FILES list.
+  # Never follow a remote staging symlink.
+  result = ssh(target, 'test ! -L ' + remote_file + ' && if test -e ' + remote_file
+               + '; then test -f ' + remote_file + ' && stat -c %s ' + remote_file
+               + ' && sha256sum ' + remote_file + '; else printf "0\\n"; fi', timeout=30).splitlines()
+  if not result or not result[0].isdigit():
+    raise UpdateError('원격 전송 파일 크기 확인 실패')
+  size = int(result[0])
+  if size and (len(result) != 2 or not re.fullmatch(r'[0-9a-f]{64}', result[1].split()[0])):
+    raise UpdateError('원격 전송 파일 SHA256 확인 실패')
+  return size, result[1].split()[0] if size else None
+
+
+def report_transfer(count, total, rate, name):
+  # Local progress only. Never overwrite a different stage or worker record.
+  try:
+    previous = json.loads(STATUS.read_text(encoding='utf-8'))
+  except (OSError, ValueError):
+    return
+  if previous.get('stage') == 'transferring' and previous.get('pid') == os.getpid():
+    previous.pop('stage', None)
+    previous.pop('pid', None)
+    previous.pop('updated', None)
+    previous.update(transfer_bytes=count, transfer_total_bytes=total,
+                    transfer_bytes_per_s=round(rate, 1), transfer_file=name)
+    atomic_status('transferring', **previous)
+
+
+def sftp_verified_files(target, folder, remote, executable):
+  total = sum((folder / name).stat().st_size for name in FILES)
+  done = 0
+  deadline = time.monotonic() + 300
+  for name in FILES:
+    require_parked()
+    local = folder / name
+    remote_file = remote + '/' + name
+    length = local.stat().st_size
+    offset, digest = staged_prefix(target, remote_file)
+    if offset > length or (offset and digest != prefix_digest(local, offset)):
+      # Only discard an invalid partial in this update's staging directory.
+      require_parked()
+      ssh(target, 'test ! -L ' + remote_file + ' && test -f ' + remote_file
+          + ' && rm -- ' + remote_file, timeout=15)
+      offset = 0
+    report_transfer(done + offset, total, 0., name)
+    if offset == length:
+      done += length
+      continue
+    # OpenSSH reput resumes at the remote length. Prefix equality above and
+    # full SHA256 below are both required; size alone is not trusted.
+    cmd = [executable, '-b', '-', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+           *pinned_options(target), '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5',
+           '-o', 'ServerAliveCountMax=3', '--', target]
+    batch = ('reput' if offset else 'put') + ' "' + str(local) + '" "' + remote_file + '"\n'
+    last, stamp = offset, time.monotonic()
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, errors='replace') as worker:
+      try:
+        first = True
+        while True:
+          require_parked()
+          remaining = deadline - time.monotonic()
+          if remaining <= 0:
+            raise subprocess.TimeoutExpired('sftp staged transfer', 300)
+          try:
+            output, errors = worker.communicate(input=batch if first else None, timeout=min(5., remaining))
+            break
+          except subprocess.TimeoutExpired:
+            first = False
+          try:
+            current = int(ssh(target, 'test ! -L ' + remote_file + ' && stat -c %s ' + remote_file,
+                              timeout=5).strip())
+          except (OSError, ValueError, UpdateError, subprocess.SubprocessError):
+            continue
+          now = time.monotonic()
+          if offset <= current <= length:
+            report_transfer(done + current, total, max(0., (current - last) / max(.001, now - stamp)), name)
+            last, stamp = current, now
+        if worker.returncode:
+          raise UpdateError('SFTP 전송 실패: ' + (output + '\n' + errors)[-500:])
+      finally:
+        if worker.poll() is None:
+          worker.kill()
+          worker.communicate()
+    require_parked()
+    size, digest = staged_prefix(target, remote_file)
+    if size != length or digest != prefix_digest(local, length):
+      raise UpdateError('전송 후 SHA256 불일치: ' + name)
+    done += length
+    report_transfer(done, total, 0., name)
+
+
 def scp_files(target, folder, remote):
   # Only create the destination after the live DATA guard has passed.
   ssh(target, 'test ! -L ' + remote + ' && sudo -n install -d -o jetlink -g jetlink -m 0750 ' + remote, timeout=30)
+  executable = shutil.which('sftp')
+  if executable:
+    return sftp_verified_files(target, folder, remote, executable)
+  # Older AGNOS images may ship scp without a standalone sftp executable.
   cmd = ['scp', '-q', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
          *pinned_options(target), '-o', 'ConnectTimeout=8', '--']
   cmd.extend(str(folder / name) for name in FILES)
