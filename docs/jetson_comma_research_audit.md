@@ -462,3 +462,44 @@ no automatic profile selection, no resumption of region16 or attention,
 no alteration to pinned graph, runtime, tolerance, or control. Preserve
 earlier receipts and existing memory, deadline and live guards. The
 actual CUDA results and CPU trace exactness remain unverified.
+
+
+## GPU-resident follow-up after exact rounding candidate
+
+Physical bench at 3c120855 found reference_half was the only passing
+profile. On three deterministic inputs and three repeats each, all ten
+outputs and all twenty Q/K trace stages matched the CPU reference
+exactly. Native MatMul outside tolerance counts were 138/120/93;
+wide_final 156/96/96; mixed_affine 120/135/111; reference_half 0/0/0.
+The successful profile is a reference-matching candidate, not proof of
+ONNX spec conformance, full-model parity, or real-time performance.
+
+Explicit disconnected-bench command:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_onnx_audit --run --resident --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+Require original failed region, precision diagnosis, and validated
+exact rounding receipt. Keep original ONNX graph and independent CPU
+reference. Temporarily segment only the bounded synthetic region into
+native ONNX runners, explicit reference-half width-64 normalization
+and FP32 dynamic FP16 MatMul rounded to FP16. Intermediate tensors
+remain on CUDA between segments; no intentional host read/re-upload
+of intermediate activations. Original intermediate readback and
+comparison occur after the synchronized execution timer. Host dispatch
+and all intermediate realization remain included in compute timing;
+initial load and validation readback are separately reported. Not a
+production engine or full-model latency benchmark.
+
+Run exact 211–218 region8 first (require zero exact mismatches), then
+an eligible 16-node connected window containing those eight original
+nodes, then bounded five-node attention path. Each case has three
+synthetic patterns, two warmups, five measured iterations per pattern,
+and unchanged tolerances. Check every original intermediate. Stop on
+first missing candidate, mismatch or guard failure. Keep previous
+receipts separate. The existing aggregate activation, constant, MAC,
+fixture bytes, live offroad, display-only, memory, deadline and disk
+guards are retained. No production model or runtime patch, no camera
+input, vehicle control or automatic activation. Actual 16-node and
+attention candidate availability, precision and speed are unverified.
+32/64-node and full-model experiments remain deferred until these
+bounded cases pass.
