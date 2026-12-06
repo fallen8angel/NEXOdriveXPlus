@@ -355,6 +355,42 @@ print(json.dumps(dict(device='CUDA',host_renderer=host,gpu_renderer=renderer,gpu
 """
 
 
+def valid_masks(meta):
+  if not isinstance(meta,dict): return False
+  masks=meta.get('mask_contracts',{})
+  counts=meta.get('mask_counts',{})
+  if not isinstance(masks,dict) or not isinstance(counts,dict): return False
+  if 'mask_policy' not in meta:
+    return not masks and not counts  # legacy finite-only evidence
+  if meta['mask_policy']!=MASK_POLICY or set(counts)!=set(PATTERNS): return False
+  outputs={s['name']:s for s in meta['outputs']}
+  indices,ops=meta['indices'],meta['operations']
+  keys={'where_index','softmax_index','condition','score','constant','constant_sha256',
+        'mask_when_true','softmax_output','shape'}
+  soft_outputs=set()
+  for name,c in masks.items():
+    if name not in outputs or not isinstance(c,dict) or set(c)!=keys: return False
+    i,j=c['where_index'],c['softmax_index']
+    if (type(i) is not int or type(j) is not int or i not in indices or j not in indices or i>=j
+        or ops[indices.index(i)]!='Where' or ops[indices.index(j)]!='Softmax'): return False
+    if any(not isinstance(c[k],str) or not c[k] for k in ('condition','score','constant','softmax_output')): return False
+    soft=c['softmax_output']
+    if (soft not in outputs or soft==name or soft in masks or soft in soft_outputs
+        or outputs[name]['shape']!=c['shape'] or outputs[soft]['shape']!=c['shape']
+        or outputs[name]['dtype']!=outputs[soft]['dtype'] or not c['shape']): return False
+    soft_outputs.add(soft)
+    sha=c['constant_sha256']
+    if not isinstance(sha,str) or len(sha)!=64 or any(x not in '0123456789abcdef' for x in sha): return False
+    if type(c['mask_when_true']) is not bool: return False
+  for row in counts.values():
+    if not isinstance(row,dict) or set(row)!=set(masks): return False
+    for name,n in row.items():
+      shape=masks[name]['shape']
+      # A fully masked row was rejected by the original CPU evaluation.
+      if type(n) is not int or not 0<=n<=math.prod(shape)-math.prod(shape[:-1]): return False
+  return True
+
+
 def valid_plan(case,meta,data):
   # region_reference validates the original three-file contract, so check
   # the original subset separately from the additional resident fixtures.
@@ -362,7 +398,7 @@ def valid_plan(case,meta,data):
   files=meta.get('files')
   if not isinstance(files,dict): return False
   base=dict(meta,files={k:v for k,v in files.items() if k=='region.onnx' or k.startswith('input-') or k.startswith('output-')})
-  if not p.region_reference(case,base): return False
+  if not p.region_reference(case,base) or not valid_masks(meta): return False
   if case=='region8' and (meta['indices']!=precision.INDICES or files['region.onnx']['sha256']!=precision.EXPECTED_REGION_SHA): return False
   if case=='region16' and not set(precision.INDICES).issubset(meta['indices']): return False
   plan,patterns=data.get('plan'),data.get('patterns')
@@ -423,7 +459,7 @@ def valid_plan(case,meta,data):
 
 
 def valid_report(meta,value):
-  if not isinstance(meta,dict) or not isinstance(value,dict): return False
+  if not isinstance(meta,dict) or not isinstance(value,dict) or not valid_masks(meta): return False
   expected=dict(device='CUDA',host_renderer='ClangRenderer',gpu_renderer='CUDARenderer',gpu_arch='sm_87',
                 region_sha256=meta['files']['region.onnx']['sha256'],warmups=WARMUPS,samples=SAMPLES)
   if any(value.get(k)!=v for k,v in expected.items()): return False
@@ -432,7 +468,8 @@ def valid_report(meta,value):
   t=value.get('load_ms')
   if type(t) not in (float,int) or not math.isfinite(t) or t<0: return False
   specs={s['name']:math.prod(s['shape']) for s in meta['outputs']}
-  for row in patterns.values():
+  masks=meta.get('mask_contracts',{})
+  for pattern,row in patterns.items():
     if not isinstance(row,dict): return False
     for k in ('compute_mean_ms','compute_min_ms','compute_max_ms','readback_mean_ms'):
       t=row.get(k)
@@ -446,6 +483,15 @@ def valid_report(meta,value):
       if type(n) is not int or type(x) is not int or not 0<=n<=x<=specs[name]*(WARMUPS+SAMPLES): return False
       if any(type(m.get(k)) not in (int,float) or not math.isfinite(m[k]) or m[k]<0 for k in ('max_abs_error','max_tolerance_ratio')): return False
       if (n==0)!=(m['max_tolerance_ratio']<=1.) or (x==0)!=(m['max_abs_error']==0.): return False
+      mask_keys=('mask_expected','mask_matched','mask_mismatch','softmax_mask_nonzero')
+      if name in masks:
+        count=meta['mask_counts'][pattern][name]*(WARMUPS+SAMPLES)
+        if any(type(m.get(k)) is not int or m[k]<0 for k in mask_keys): return False
+        if (m['mask_expected']!=count or m['mask_matched']>count
+            or not count-m['mask_matched']<=m['mask_mismatch']<=specs[name]*(WARMUPS+SAMPLES)-m['mask_matched']
+            or m['softmax_mask_nonzero']>count
+            or x>specs[name]*(WARMUPS+SAMPLES)-m['mask_matched']-m['mask_mismatch']): return False
+      elif any(k in m for k in mask_keys): return False
   return True
 
 
@@ -454,6 +500,8 @@ def passed(case,row):
   meta,data,gpu=(row.get(k) for k in ('reference','plan','gpu'))
   return (valid_plan(case,meta,data) and valid_report(meta,gpu)
           and all(all(m['outside_tolerance']==0 and (case!='region8' or m['exact_mismatch']==0)
+                      and m.get('mask_mismatch',0)==0 and m.get('softmax_mask_nonzero',0)==0
+                      and m.get('mask_expected',0)==m.get('mask_matched',0)
                       for m in r['outputs'].values()) for r in gpu['patterns'].values()))
 
 
@@ -462,7 +510,7 @@ def run(target,stage,python,source,check,result,previous,diagnosis,rounding_rece
   from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
   if not precision.mismatch_ready(previous) or not rounding.diagnosis_ready(diagnosis) or not rounding_ready(rounding_receipt):
     raise ValueError('Exact prior region, precision and zero-error rounding receipts required')
-  result.update(cases={},planned_cases=list(CASES),resident_parity_verified=False)
+  result.update(cases={},planned_cases=list(CASES),resident_parity_verified=False,mask_policy=MASK_POLICY)
   clang=compiler_inventory()['compiler_executables'].get('clang')
   if not clang: raise ValueError('Reviewed local Clang required')
   for case in CASES:
@@ -496,7 +544,8 @@ def run(target,stage,python,source,check,result,previous,diagnosis,rounding_rece
         if plan_path.is_symlink() or not plan_path.is_file() or not 0<plan_path.stat().st_size<=65536:
           raise ValueError('Missing bounded resident plan')
         data=json.loads(plan_path.read_text())
-        if not valid_plan(case,meta,data): raise ValueError('Invalid resident plan evidence')
+        if meta.get('mask_policy')!=MASK_POLICY or not valid_plan(case,meta,data):
+          raise ValueError('Invalid resident plan evidence')
         if case=='region8':
           old=previous['cases']['region8']['reference']
           if any(meta['files'].get(k)!=v for k,v in old['files'].items()):
