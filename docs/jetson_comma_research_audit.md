@@ -649,3 +649,65 @@ and shared 600 s guards remain unchanged. The previous successful
 and failed receipts remain untouched. No production or vehicle
 control changes. Candidate correctness and performance are not yet
 verified on physical hardware.
+
+
+## Exact region32 prefix refinement after propagation diagnostics
+
+Physical bench e4797c48 completed the exact propagation study, with
+no candidate passing all three patterns. Original segmented baseline
+and split current had 861 finite tolerance exceedances each; wide
+prefix had 406 (231/28/147), and half512 had 1785 (553/581/651).
+These are repeated intermediate-element counts, not independent
+failure events. Mean synchronized compute times were approximately
+179.79, 200.57, 196.97 and 234.13 ms respectively, not whole-model
+latency. The unchanged Q/K override gave exact same-input output
+in all three patterns. MatMul 207 wide was exact on identical CPU
+inputs. Dynamic MatMul 218 had one exact mismatch on the shifted
+pattern, within tolerance; MatMul 222 was exact. Wide norm512 reduced
+local exact mismatches from 1380/1456/1372 to 58/545/85. Gemm 197
+had 87/0/52 native versus 91/54/55 wide exact mismatches, so
+widening every operator indiscriminately is not sufficient.
+Minimum available RAM 6810116096 bytes; cleanup 7170764800 bytes.
+No failed services.
+
+New explicit disconnected bench command:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_onnx_audit --run --refine-prefix --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+Require exact successful masked suite, failed expansion and completed
+propagation evidence; reproduce the original 32-node region and all
+fixture and node model hashes. Preserve previous receipts.
+
+Compare four independent connected GPU profiles on 34 outputs, all
+three patterns, two warmups and five samples each:
+- wide_prefix: reproduce the best previous precision profile;
+- sigmoid_lut: use a general FP16 Sigmoid lookup on nodes 193/198,
+  indexed by the actual GPU activation's binary16 bit representation;
+- sigmoid_lut_split_gemm: also explicitly round FP32 matrix product
+  to the original FP16 type before adding any original Gemm bias
+  on nodes 195/197/200, only for reviewed original attributes;
+- sigmoid_lut_split_gemm_norm: additionally test FP32 mean/variance
+  with staged FP16 normalized/affine rounding at node206.
+
+The lookup is an experimental operator implementation generated
+using pinned ONNX CPU Sigmoid over ALL 63488 finite binary16
+encodings, not a table of model fixture outputs. The remaining
+2048 nonfinite bit patterns map to NaN; existing checks reject
+nonfinite activations. Compare the general table against original
+CPU fixtures for both Sigmoid nodes across all patterns, separately
+from GPU execution. Do not admit any table candidate if these
+checks fail. No oracle injection into connected execution. Eleven
+target nodes also have explicitly isolated same-input diagnostics.
+MatMul207 FP32, width64 Q/K reference rounding, dynamic wide
+MatMul and exact original mask handling remain unchanged.
+The prior inferior half512 reduction experiment is not promoted.
+
+A candidate must pass every original intermediate and mask
+comparison at unchanged tolerances. No automatic promotion or
+64-node expansion. New extra fixture budget 4 MiB; existing
+memory admission, runtime floor, disk reserve, shared 600 s
+deadline and live offroad/external AI OFF checks remain unchanged.
+Separate receipt nexo-comma-onnx-prefix-refinement.json. Report
+candidate metrics in read-only management UI. CUDA lookup support,
+precision improvement and actual inference latency are unverified
+until bench testing. No production engine or vehicle-control changes.
