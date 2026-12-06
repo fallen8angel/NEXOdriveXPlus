@@ -345,7 +345,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       save_json(stage / 'result.json', status)
       started = time.monotonic()
       if role in ('split_build_left', 'split_build_right'):
-        from openpilot.tools.jetson.nexo_n16_trt_trial import START_MIN
+        from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN
         # Let the previous disposable worker's allocations settle naturally.
         # Never drop caches, stop protected services or weaken admission.
         deadline = started + 30
