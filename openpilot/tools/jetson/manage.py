@@ -569,6 +569,47 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
       expanded_parity_verified=(expanded.get('state')=='expanded_suite_passed'
                                and expanded.get('expanded_parity_verified') is True
                                and count==len(comma_onnx_resident.EXPANDED_CASES)))
+  from openpilot.tools.jetson import comma_onnx_propagation
+  prop_path=root / 'cache' / comma_onnx_propagation.RECEIPT
+  prop=record(prop_path,1048576) if not prop_path.is_symlink() and prop_path.is_file() else {}
+  if (prop.get('scope')==comma_onnx_propagation.SCOPE and prop.get('source_commit')==COMMA_COMMIT
+      and prop.get('sha256')==COMMA_SHA and prop.get('nbytes')==COMMA_BYTES
+      and prop.get('pinned_tinygrad_commit')==TINYGRAD_COMMIT
+      and all(prop.get(k) is False for k in ('production_activation_allowed','vehicle_control_enabled',
+             'production_engine_published','gpu_inference_verified','gpu_parity_verified',
+             'whole_model_verified','backend_compatibility_verified'))):
+    item=dict(state=prop.get('state'),error=prop.get('error'),diagnostic_complete=False,candidate_profiles=[])
+    meta,plan,manifest=(prop.get(k) for k in ('reference','plan','manifest'))
+    diag=prop.get('diagnostic')
+    if (prop.get('model_identity_verified') is True and prop.get('region_sha256')==comma_onnx_propagation.REGION_SHA
+        and comma_onnx_resident.valid_plan('region32',meta,plan)
+        and meta['files']['region.onnx']['sha256']==comma_onnx_propagation.REGION_SHA
+        and comma_onnx_propagation.valid_manifest(meta,manifest)
+        and isinstance(diag,dict) and comma_onnx_propagation.valid_local(meta,manifest,diag.get('local'))
+        and comma_onnx_resident.valid_report(meta,prop.get('baseline'))
+        and all(row['outputs']['matmul']['outside_tolerance']>0 and row['outputs']['matmul_1']['outside_tolerance']>0
+                for row in prop['baseline']['patterns'].values())):
+      try:
+        passing=comma_onnx_propagation.candidates(meta,plan,diag)
+      except ValueError:
+        passing=None
+      if passing is not None:
+        item.update(diagnostic_complete=(prop.get('state')=='propagation_diagnosed'
+                    and prop.get('diagnostic_complete') is True and prop.get('baseline_mismatch_reproduced') is True
+                    and prop.get('candidate_profiles')==passing and prop.get('candidate_region32_parity') is bool(passing)),
+                    candidate_profiles=passing,profiles={})
+        for name,g in diag['profiles'].items():
+          item['profiles'][name]={pattern:dict(compute_mean_ms=row['compute_mean_ms'],
+            outside_tolerance=sum(m['outside_tolerance'] for m in row['outputs'].values()),
+            mask_mismatch=sum(m.get('mask_mismatch',0) for m in row['outputs'].values()),
+            softmax_mask_nonzero=sum(m.get('softmax_mask_nonzero',0) for m in row['outputs'].values()),
+            first_outside=next((spec['name'] for spec in meta['outputs']
+                                if row['outputs'][spec['name']]['outside_tolerance']),None))
+            for pattern,row in g['patterns'].items()}
+        item['same_input']={pattern:{i:{profile:sum(m['outside_tolerance'] for m in outputs.values())
+          for profile,outputs in variants.items()} for i,variants in rows.items()}
+          for pattern,rows in diag['local'].items()}
+    research['comma_onnx_propagation_record']=item
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,
