@@ -505,10 +505,9 @@ def apt_ram_fixture(tmp_path, monkeypatch):
   monkeypatch.setattr(ncm, 'apt_mount', mount)
   monkeypatch.setattr(ncm, 'apt_owned_regular', lambda info:
                       stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1)
-  # Fixture paths are actual files but not root-owned on unprivileged CI.
-  # Keep mount identity checks active; replace only root directory ownership.
-  monkeypatch.setattr(ncm, 'apt_lock_parent', lambda parent, upper, volatile:
-                      ncm.apt_cache_view(parent, upper, volatile))
+  # Keep the real directory, mount and inode checks; allow the CI fixture owner.
+  monkeypatch.setattr(ncm, 'apt_owned_directory', lambda path:
+                      stat.S_ISDIR(path.lstat().st_mode) and path.lstat().st_uid == os.getuid())
   monkeypatch.setattr(ncm, 'APT_MIN_RECLAIM', 1)
   monkeypatch.setattr(ncm, 'apt_memory_available', lambda:
                       ncm.APT_MIN_AVAILABLE - 4096 if data.exists() else ncm.APT_MIN_AVAILABLE + 4096)
@@ -581,3 +580,24 @@ def test_apt_pressure_respects_real_posix_lock_contention(apt_ram_fixture):
     finally:
       child.stdin.close()
       child.wait(timeout=5)
+
+
+def test_apt_pressure_creates_only_missing_verified_archives_directory(apt_ram_fixture):
+  ram, var, lists, cache, data, preserved = apt_ram_fixture
+  preserved.unlink()
+  (cache / 'archives').rmdir()
+  result = ncm.apt_cache_pressure(ram, var)
+  assert result['state'] == 'reclaimed'
+  assert (cache / 'archives/lock').is_file() and not data.exists()
+
+
+def test_apt_pressure_rejects_archives_directory_symlink(apt_ram_fixture):
+  ram, var, lists, cache, data, preserved = apt_ram_fixture
+  archive = cache / 'archives'
+  moved = cache / 'elsewhere'
+  archive.rename(moved)
+  archive.symlink_to(moved, target_is_directory=True)
+  result = ncm.apt_cache_pressure(ram, var)
+  assert result['state'] == 'lock_or_cache_unconfirmed'
+  assert data.exists() and (moved / 'keep.deb').read_bytes() == b'never delete'
+  assert not (moved / 'lock').exists()
