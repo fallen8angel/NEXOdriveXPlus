@@ -526,6 +526,49 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                                 and resident.get('model_identity_verified') is True
                                 and resident.get('resident_parity_verified') is True
                                 and count==len(comma_onnx_resident.CASES)))
+  expanded_path = root / 'cache' / comma_onnx_resident.EXPANDED_RECEIPT
+  expanded = record(expanded_path, 1048576) if not expanded_path.is_symlink() and expanded_path.is_file() else {}
+  if (expanded.get('scope')==comma_onnx_resident.EXPANDED_SCOPE and expanded.get('source_commit')==COMMA_COMMIT
+      and expanded.get('sha256')==COMMA_SHA and expanded.get('nbytes')==COMMA_BYTES
+      and expanded.get('pinned_tinygrad_commit')==TINYGRAD_COMMIT
+      and all(expanded.get(k) is False for k in ('production_activation_allowed','vehicle_control_enabled',
+              'production_engine_published','gpu_inference_verified','gpu_parity_verified',
+              'whole_model_verified','backend_compatibility_verified','resident_parity_verified'))):
+    rows=expanded.get('cases')
+    rows=rows if isinstance(rows,dict) else {}
+    cases={}
+    required=comma_onnx_resident.REGION16_INDICES
+    prior_ok=(expanded.get('expansion_policy')==comma_onnx_resident.EXPANSION_POLICY
+              and expanded.get('prerequisite_region16_sha256')==comma_onnx_resident.REGION16_SHA
+              and expanded.get('model_identity_verified') is True)
+    for name in comma_onnx_resident.EXPANDED_CASES:
+      row=rows.get(name)
+      if not isinstance(row,dict): break
+      meta,data,gpu=(row.get(k) for k in ('reference','plan','gpu'))
+      item={k:row.get(k) for k in ('state','error','minimum_available_bytes','diagnostics')}
+      item['verified']=False
+      if comma_onnx_resident.valid_plan(name,meta,data):
+        e=meta['expansion']
+        item.update(indices=meta['indices'],operator_inventory=e['operator_inventory'],
+                    whole_operator_inventory=e['whole_operator_inventory'],exit_names=e['exit_names'],
+                    liveness_estimate=comma_onnx_resident.liveness_estimate(meta,data))
+        item['verified']=(prior_ok and e['required_indices']==required
+                          and comma_onnx_resident.passed(name,row))
+        if comma_onnx_resident.valid_report(meta,gpu):
+          item['patterns']={k:dict(compute_mean_ms=r['compute_mean_ms'],readback_mean_ms=r['readback_mean_ms'],
+                                   outside_tolerance=sum(m['outside_tolerance'] for m in r['outputs'].values()),
+                                   mask_mismatch=sum(m.get('mask_mismatch',0) for m in r['outputs'].values()),
+                                   softmax_mask_nonzero=sum(m.get('softmax_mask_nonzero',0) for m in r['outputs'].values()))
+                            for k,r in gpu['patterns'].items()}
+        required=meta['indices']
+      cases[name]=item
+      if not item['verified']: break
+    count=sum(v['verified'] for v in cases.values())
+    research['comma_onnx_expanded_record']=dict(state=expanded.get('state'),error=expanded.get('error'),
+      cases=cases,cases_passed=count,cases_planned=len(comma_onnx_resident.EXPANDED_CASES),
+      expanded_parity_verified=(expanded.get('state')=='expanded_suite_passed'
+                               and expanded.get('expanded_parity_verified') is True
+                               and count==len(comma_onnx_resident.EXPANDED_CASES)))
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,

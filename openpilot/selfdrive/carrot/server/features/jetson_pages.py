@@ -1050,6 +1050,25 @@ $('offroadSystem').onclick=async()=>{
               +' · 마스크 불일치 '+(r.mask_mismatch??0)+' · 마스크 확률 비영점 '+(r.softmax_mask_nonzero??0));
         }
       }
+      const expanded=research.comma_onnx_expanded_record;
+      if(expanded){
+        lines.push('32/64 노드 확장 시험(합성 입력) · '+expanded.state
+          +' · 통과 '+expanded.cases_passed+'/'+expanded.cases_planned
+          +' · 전체 모델 미검증'+(expanded.error?' · '+expanded.error:''));
+        for(const [name,row] of Object.entries(expanded.cases||{})){
+          lines.push('  '+name+' · 노드 '+(row.indices||[]).join(',')
+            +' · 일치 '+yes(row.verified)+(row.error?' · '+row.error:''));
+          if(row.diagnostics) lines.push('    후보 '+row.diagnostics.candidate_count
+            +' · 제외 사유 '+JSON.stringify(row.diagnostics.rejection_counts||{}));
+          if(row.operator_inventory) lines.push('    구간 연산자 '+JSON.stringify(row.operator_inventory));
+          if(row.liveness_estimate) lines.push('    논리 텐서 메모리(추정) '+mib(row.liveness_estimate.all_named_tensor_bytes)
+            +' · 마지막 사용 해제 시 '+mib(row.liveness_estimate.last_use_peak_named_tensor_bytes));
+          for(const [pattern,r] of Object.entries(row.patterns||{}))
+            lines.push('    '+pattern+' · GPU 연산 '+r.compute_mean_ms+'ms · 결과 읽기 '+r.readback_mean_ms
+              +'ms · 오차 초과 '+r.outside_tolerance+' · 마스크 불일치 '+r.mask_mismatch
+              +' · 마스크 확률 비영점 '+r.softmax_mask_nonzero);
+        }
+      }
       const comparison=research.light2_memory_comparison;
       for(const [profile,row] of Object.entries(comparison?.records||{})){
         lines.push('Light speed 2 '+profile+' · '+row.state+' · 빌더 RSS 최대 '+mib(row.peak_builder_rss_bytes)

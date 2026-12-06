@@ -548,3 +548,60 @@ A selected window without masks is not evidence of mask parity. The
 new physical result, actual mask source contract and broader region
 candidate availability remain unverified. GPU speed optimization and
 32/64-node tests remain deferred until this bounded parity succeeds.
+
+
+## Nested 32/64-node research after verified mask parity
+
+Physical bench b449ef43 passed all three resident cases, with three
+patterns and seven executions each (63 executions). The exact region8
+outputs matched; region16 and attention were inside unchanged
+tolerances. Region16 was nodes 209–224, SHA256
+79f7ca7f7d436709dcfbe865e507c05ed18457ff0cc7c56182a53780408ab3ea.
+Attention was nodes 218–222, SHA256
+c6d895a96928a22e1fbd17e621c3315288b33873a8292ea7a50abd9cc581f2a7.
+Each of these two cases retained the source-proven 220–221
+Where/Softmax mask, 288 masked values per execution. Minimum available
+RAM 6798336000 bytes; after cleanup 7157317632 bytes; no failed services.
+The original GPU compute means (excluding readback) across patterns were
+87.586/102.154/86.182 ms for region8, 111.765/111.288/112.997 ms for
+region16, 25.513/23.574/23.803 ms for attention. Not full-model latency.
+
+New explicit disconnected-bench mode, separate receipt:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_onnx_audit --run --expanded --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+Requires the exact successful masked resident receipt, all earlier
+prerequisites, and pinned original ONNX/Tinygrad identity. Region32
+must contain the actual successful 209–224 window. Region64 must
+contain the actual passing region32 window in this run. Preserve the
+original attention mask identity and count. Keep the previously
+measured width-64 FP16 normalization and wide dynamic MatMul. Other
+static standard affine normalization contracts (width at most 4096)
+are tested natively in isolated segments, not assumed equivalent.
+Compare all original intermediate outputs for all three patterns,
+two warmups and five samples per pattern. Fail closed at the first
+failed selection, CPU fixture, GPU mismatch or guard violation.
+
+Separate workload admission caps (not RAM thresholds):
+32 nodes: 524288 named activation elements, 4194304 weight elements,
+96 million MACs, 32 MiB combined fixtures, 64 output tensors.
+64 nodes: 1048576 activation elements, 8388608 weight elements,
+192 million MACs, 64 MiB combined fixtures, 96 output tensors.
+The previous limits remain unchanged for the legacy modes. Keep
+6.5 GiB initial admission, runtime memory floor, shared 600 s
+deadline, disk reserve, SSH/live offroad and display-only checks.
+These chosen caps are conservative experiment bounds, not evidence
+of actual memory use. Report rejection reasons, eligible candidate
+costs, original whole graph operator inventory and region exit names
+for future partitioning. Report a logical last-use memory estimate
+at segment boundaries; it is not GPU allocator usage and does not
+yet release intermediates during the all-output validation path.
+Future optimization must compare any final-only/replay path
+independently against the original reference.
+
+Write nexo-comma-onnx-resident-expanded.json; preserve all earlier
+receipts. No automatic full-model, 440-node, live camera, recurrent
+frame or vehicle-control execution. No engine activation or
+production runtime changes. The existence of eligible 32/64-node
+windows and all new physical parity/performance results are
+unverified until disconnected bench testing.

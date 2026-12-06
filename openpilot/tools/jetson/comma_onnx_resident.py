@@ -19,6 +19,14 @@ RECEIPT = 'nexo-comma-onnx-resident-mask.json'
 SCOPE = 'pinned_onnx_gpu_resident_regions_synthetic_only'
 MASK_POLICY = 'verified_where_negative_inf_direct_softmax_v1'
 CASES = ('region8','region16','attention')
+EXPANDED_CASES = ('region32','region64')
+EXPANDED_RECEIPT = 'nexo-comma-onnx-resident-expanded.json'
+EXPANDED_SCOPE = 'pinned_onnx_gpu_resident_expanded_synthetic_only'
+EXPANSION_POLICY = 'nested_region16_32_64_v1'
+REGION16_INDICES = list(range(209,225))
+REGION16_SHA = '79f7ca7f7d436709dcfbe865e507c05ed18457ff0cc7c56182a53780408ab3ea'
+ATTENTION_SHA = 'c6d895a96928a22e1fbd17e621c3315288b33873a8292ea7a50abd9cc581f2a7'
+ANCHOR_MASK_SHA = '4559818483e10540001a79cd3311f4f9518a3421dd1c0e22b11ecef93e4c7e1e'
 PATTERNS = rounding.PATTERNS
 WARMUPS, SAMPLES = 2, 5
 
@@ -48,6 +56,8 @@ def rounding_ready(receipt):
 # window is eligible. Patch only the reviewed FP16 width-64 normalization and
 # FP16 MatMul (both operands dynamic). Original CPU graph stays unchanged.
 CPU_WORKER = p.REGION_CPU_WORKER.replace(
+  "counts = {'region4':4,'region8':8,'region16':16,'attention':5}",
+  "counts = {'region4':4,'region8':8,'region16':16,'attention':5,'region32':32,'region64':64}").replace(
   "def inspect(indices):",r"""# Only a source-proven Where with an original all-negative-infinity
 # initializer and a direct last-axis Softmax consumer may contain -inf.
 mask_cache={}
@@ -112,17 +122,34 @@ def inspect(indices):""").replace(
       return 'mask_softmax_outside_region',None
   if selector=='region8' and indices!=list(range(211,219)): return 'exact_region8',None
   if selector=='region16' and not set(range(211,219)).issubset(indices): return 'contains_region8',None
+  if selector in ('region32','region64'):
+    required=limits.get('required_indices',[])
+    if len(required)!=(16 if selector=='region32' else 32): raise ValueError('Missing expansion anchor')
+    if not set(required).issubset(indices): return 'contains_previous_region',None
+    if len(outputs)>limits['outputs']: return 'output_count_budget',None
   for n in ns:
     if n.op_type=='LayerNormalization':
       if len(n.input)!=3 or len(n.output)!=1: return 'norm_arity',None
       x,w,b=n.input
       attrs={a.name:helper.get_attribute_value(a) for a in n.attribute}
-      if (not static(x) or shapes[x][-1]!=64 or types[x]!=onnx.TensorProto.FLOAT16
-          or types.get(n.output[0])!=onnx.TensorProto.FLOAT16 or shapes.get(n.output[0])!=shapes[x]
-          or any(k not in initializers or shapes[k]!=(64,) or types[k]!=onnx.TensorProto.FLOAT16 for k in (w,b))
+      width=shapes[x][-1] if static(x) else 0
+      # Keep the proven width-64 FP16 override. Wider static affine
+      # normalization stays native in the experimental expanded cases.
+      allowed=(width==64 and types.get(x)==onnx.TensorProto.FLOAT16) or (
+        selector in ('region32','region64') and 1<=width<=4096 and types.get(x) in float_types)
+      if (not allowed or types.get(n.output[0])!=types.get(x) or shapes.get(n.output[0])!=shapes[x]
+          or any(k not in initializers or shapes[k]!=(width,) or types[k]!=types[x] for k in (w,b))
           or attrs.get('axis',-1) not in (-1,len(shapes[x])-1) or attrs.get('stash_type',1)!=1
           or not 0<attrs.get('epsilon',1e-5)<=0.01): return 'unreviewed_norm_contract',None
 """).replace(
+  "(stage/'region-diagnostics.json').write_text(json.dumps(diagnostics))",r"""if selector in ('region32','region64'):
+  diagnostics.update(required_indices=limits['required_indices'],
+                     workload_limits={k:limits[k] for k in ('elements','weights','macs','model_bytes','outputs')},
+                     whole_operator_inventory=dict(Counter(n.op_type for n in graph.node)),
+                     selected_candidates=[dict(indices=ii,elements=info[3],macs=info[4],
+                                               weight_elements=sum(math.prod(t.dims) for t in info[2]))
+                                          for ii,info in options])
+(stage/'region-diagnostics.json').write_text(json.dumps(diagnostics))""").replace(
   "start = time.perf_counter()\nvalues = ReferenceEvaluator(sub).run(outputs,feeds)",r"""mask_contracts={graph.node[i].output[0]:source_mask(i) for i in indices if source_mask(i) is not None}
 def validate_mask_values(values,feeds):
   refs=dict(zip(outputs,values,strict=True))
@@ -192,6 +219,10 @@ for i in indices:
   if n.op_type=='LayerNormalization':
     flush()
     x,w,b=n.input
+    if shapes[x][-1]!=64 or types[x]!=onnx.TensorProto.FLOAT16:
+      native.append(i)
+      flush()
+      continue
     attrs={a.name:helper.get_attribute_value(a) for a in n.attribute}
     row=dict(kind='reference_half',indices=[i],inputs=[x],outputs=list(n.output),
              epsilon=attrs.get('epsilon',1e-5),weights={})
@@ -209,6 +240,17 @@ for i in indices:
 flush()
 if not any(s['kind']=='wide_matmul' for s in plan):
   raise ValueError('Expected dynamic FP16 MatMul in selected region')
+# Keep every exit that the original graph consumes outside this region.
+# This inventory is preparatory only; parity still compares every output.
+exit_names=[name for name in outputs if not consumers.get(name) or
+            any(j not in indices for j in consumers.get(name,[])) or name in {v.name for v in graph.output}]
+expansion={}
+if selector in ('region32','region64'):
+  expansion=dict(required_indices=limits['required_indices'],exit_names=exit_names,
+                 weight_elements=sum(math.prod(t.dims) for t in weights),
+                 operator_inventory=dict(Counter(graph.node[i].op_type for i in indices)),
+                 whole_operator_inventory=dict(Counter(n.op_type for n in graph.node)))
+  if not exit_names: raise ValueError('Missing original region exit')
 patterns={}
 mask_counts={}
 for pattern in ('original','shifted','varied'):
@@ -235,7 +277,7 @@ for pattern in ('original','shifted','varied'):
   patterns[pattern]=row
 (stage/'resident-plan.json').write_text(json.dumps(dict(plan=plan,patterns=patterns)))
 if mask_counts['original']!=original_mask_counts: raise ValueError('Original mask fixture changed')
-print(json.dumps(dict(case=selector,mask_policy='verified_where_negative_inf_direct_softmax_v1',mask_contracts=mask_contracts,mask_counts=mask_counts,""")
+print(json.dumps(dict(case=selector,mask_policy='verified_where_negative_inf_direct_softmax_v1',mask_contracts=mask_contracts,mask_counts=mask_counts,expansion=expansion,""")
 
 GPU_WORKER = p.REGION_GPU_WORKER.split('start=time.perf_counter()\nrunner=',1)[0].replace(
   "def floats(spec):","def floats(spec,masked=False):").replace(
@@ -403,16 +445,59 @@ def valid_masks(meta):
   return True
 
 
+def anchor_mask_ready(meta):
+  masks=meta.get('mask_contracts')
+  counts=meta.get('mask_counts')
+  if not isinstance(masks,dict) or not isinstance(counts,dict): return False
+  c=masks.get('masked_fill')
+  return (isinstance(c,dict) and c.get('where_index')==220 and c.get('softmax_index')==221
+          and c.get('constant_sha256')==ANCHOR_MASK_SHA and c.get('condition')=='bitwise_not'
+          and c.get('score')=='mul_14' and c.get('constant')=='val_330'
+          and c.get('mask_when_true') is True and c.get('softmax_output')=='softmax'
+          and c.get('shape')==[1,8,9,9]
+          and all(isinstance(counts.get(pattern),dict) and counts[pattern].get('masked_fill')==288
+                  for pattern in PATTERNS))
+
+
+def valid_expansion(case,meta):
+  from collections import Counter
+  bounds=p.EXPANDED_REGION_LIMITS.get(case)
+  if not bounds or not isinstance(meta,dict): return False
+  e=meta.get('expansion')
+  if not isinstance(e,dict) or set(e)!= {'required_indices','exit_names','weight_elements','operator_inventory','whole_operator_inventory'}:
+    return False
+  required=e['required_indices']
+  count=16 if case=='region32' else 32
+  if (not isinstance(required,list) or len(required)!=count or any(type(i) is not int for i in required)
+      or required!=list(range(required[0],required[0]+count))
+      or not set(required).issubset(meta['indices']) or not set(REGION16_INDICES).issubset(required)):
+    return False
+  if case=='region32' and required!=REGION16_INDICES: return False
+  exits=e['exit_names']
+  if (not isinstance(exits,list) or not exits or any(not isinstance(x,str) for x in exits)
+      or len(set(exits))!=len(exits) or not set(exits).issubset({s['name'] for s in meta['outputs']})): return False
+  n=e['weight_elements']
+  if type(n) is not int or not 0<=n<=bounds['weights']: return False
+  inv,whole=e['operator_inventory'],e['whole_operator_inventory']
+  if inv!=dict(Counter(meta['operations'])) or not isinstance(whole,dict) or len(whole)!=26: return False
+  if any(not isinstance(k,str) or not k or type(v) is not int or v<=0 for k,v in whole.items()): return False
+  if sum(whole.values())!=440 or any(whole.get(k,0)<v for k,v in inv.items()): return False
+  return anchor_mask_ready(meta)
+
+
 def valid_plan(case,meta,data):
   # region_reference validates the original three-file contract, so check
   # the original subset separately from the additional resident fixtures.
-  if case not in CASES or not isinstance(meta,dict) or not isinstance(data,dict): return False
+  if case not in (*CASES,*EXPANDED_CASES) or not isinstance(meta,dict) or not isinstance(data,dict): return False
+  bounds=p.EXPANDED_REGION_LIMITS.get(case)
+  max_bytes=bounds['model_bytes'] if bounds else p.MAX_MODEL_BYTES
   files=meta.get('files')
   if not isinstance(files,dict): return False
   base=dict(meta,files={k:v for k,v in files.items() if k=='region.onnx' or k.startswith('input-') or k.startswith('output-')})
-  if not p.region_reference(case,base) or not valid_masks(meta): return False
+  if not p.region_reference(case,base,expanded=bool(bounds)) or not valid_masks(meta): return False
   if case=='region8' and (meta['indices']!=precision.INDICES or files['region.onnx']['sha256']!=precision.EXPECTED_REGION_SHA): return False
   if case=='region16' and not set(precision.INDICES).issubset(meta['indices']): return False
+  if bounds and not valid_expansion(case,meta): return False
   plan,patterns=data.get('plan'),data.get('patterns')
   if not isinstance(plan,list) or not 1<=len(plan)<=len(meta['indices']) or not isinstance(patterns,dict) or set(patterns)!=set(PATTERNS):
     return False
@@ -424,7 +509,7 @@ def valid_plan(case,meta,data):
   def file(name,size):
     if not isinstance(name,str) or name in used or name not in files: return False
     info=files[name]
-    if (not isinstance(info,dict) or type(info.get('nbytes')) is not int or not 0<info['nbytes']<=p.MAX_MODEL_BYTES
+    if (not isinstance(info,dict) or type(info.get('nbytes')) is not int or not 0<info['nbytes']<=max_bytes
         or (size is not None and info['nbytes']!=size)): return False
     sha=info.get('sha256')
     if not isinstance(sha,str) or len(sha)!=64 or any(c not in '0123456789abcdef' for c in sha): return False
@@ -439,7 +524,13 @@ def valid_plan(case,meta,data):
         or any(not isinstance(x,str) or x not in outs or x in available for x in b) or len(set(b))!=len(b)): return False
     ops=[meta['operations'][meta['indices'].index(i)] for i in indices]
     if kind=='native':
-      if 'LayerNormalization' in ops or row.get('file')!=f'segment-{j}.onnx' or not file(row['file'],None): return False
+      if row.get('file')!=f'segment-{j}.onnx' or not file(row['file'],None): return False
+      if 'LayerNormalization' in ops:
+        if not bounds or ops!=['LayerNormalization'] or len(a)!=1 or len(b)!=1: return False
+        sa,sb=specs[a[0]],specs[b[0]]
+        if (sa['dtype'] not in ('FLOAT','FLOAT16') or sa['dtype']!=sb['dtype'] or sa['shape']!=sb['shape']
+            or not sa['shape'] or not 1<=sa['shape'][-1]<=4096
+            or (sa['shape'][-1]==64 and sa['dtype']=='FLOAT16')): return False
     elif kind=='reference_half':
       if ops!=['LayerNormalization'] or len(a)!=1 or len(b)!=1: return False
       if (specs[a[0]]['dtype']!='FLOAT16' or specs[b[0]]['dtype']!='FLOAT16'
@@ -467,7 +558,24 @@ def valid_plan(case,meta,data):
         filename=f'{pattern}-{role[:-1]}-{j}.f32'
         if mapping[name]!=dict(file=filename,shape=s['shape'],dtype=s['dtype']) or not file(filename,4*math.prod(s['shape'])): return False
         if pattern=='original' and files[filename]['sha256']!=files[s['file']]['sha256']: return False
-  return used==set(files) and sum(v['nbytes'] for v in files.values())<=p.MAX_MODEL_BYTES
+  return used==set(files) and sum(v['nbytes'] for v in files.values())<=max_bytes
+
+
+def liveness_estimate(meta,data):
+  """Logical named tensor bytes at segment boundaries, not allocator RSS."""
+  sizes={s['name']:math.prod(s['shape'])*(2 if s['dtype']=='FLOAT16' else 1 if s['dtype']=='BOOL' else 4)
+         for s in meta['inputs']+meta['outputs']}
+  plan=data['plan']
+  exits=set(meta['expansion']['exit_names'])
+  last_use={name:j for j,row in enumerate(plan) for name in row['inputs']}
+  active={s['name'] for s in meta['inputs']}
+  peak=sum(sizes[x] for x in active)
+  for j,row in enumerate(plan):
+    active.update(row['outputs'])
+    peak=max(peak,sum(sizes[x] for x in active))
+    active={x for x in active if x in exits or last_use.get(x,-1)>j}
+  return dict(all_named_tensor_bytes=sum(sizes.values()),last_use_peak_named_tensor_bytes=peak,
+              exit_tensor_bytes=sum(sizes[x] for x in exits),estimate_only=True)
 
 
 def valid_report(meta,value):
@@ -517,15 +625,43 @@ def passed(case,row):
                       for m in r['outputs'].values()) for r in gpu['patterns'].values()))
 
 
-def run(target,stage,python,source,check,result,previous,diagnosis,rounding_receipt):
+def expansion_ready(receipt):
+  if not isinstance(receipt,dict): return False
+  if (receipt.get('state')!='resident_suite_passed' or receipt.get('scope')!=SCOPE
+      or receipt.get('mask_policy')!=MASK_POLICY or receipt.get('source_commit')!=p.COMMA_COMMIT
+      or receipt.get('sha256')!=p.COMMA_SHA or receipt.get('nbytes')!=p.COMMA_BYTES
+      or receipt.get('pinned_tinygrad_commit')!=p.TINYGRAD_COMMIT
+      or receipt.get('model_identity_verified') is not True or receipt.get('resident_parity_verified') is not True
+      or receipt.get('cases_passed')!=len(CASES)
+      or any(receipt.get(k) is not False for k in (*p.safety(),'whole_model_verified','backend_compatibility_verified'))):
+    return False
+  rows=receipt.get('cases')
+  if not isinstance(rows,dict) or set(rows)!=set(CASES) or not all(passed(case,rows[case]) for case in CASES): return False
+  meta=rows['region16']['reference']
+  attention=rows['attention']['reference']
+  return (meta['indices']==REGION16_INDICES and meta['files']['region.onnx']['sha256']==REGION16_SHA
+          and attention['indices']==list(range(218,223))
+          and attention['files']['region.onnx']['sha256']==ATTENTION_SHA
+          and anchor_mask_ready(meta) and anchor_mask_ready(attention))
+
+
+def run(target,stage,python,source,check,result,previous,diagnosis,rounding_receipt,*,expanded_receipt=None):
   from openpilot.tools.jetson.comma_tinygrad_smoke import run_child,extract_source,compiler_inventory,stderr_tail
   from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
   if not precision.mismatch_ready(previous) or not rounding.diagnosis_ready(diagnosis) or not rounding_ready(rounding_receipt):
     raise ValueError('Exact prior region, precision and zero-error rounding receipts required')
-  result.update(cases={},planned_cases=list(CASES),resident_parity_verified=False,mask_policy=MASK_POLICY)
+  expanded=expanded_receipt is not None
+  if expanded and not expansion_ready(expanded_receipt):
+    raise ValueError('Successful exact region8/16 and attention mask receipt required')
+  cases=EXPANDED_CASES if expanded else CASES
+  required_indices=REGION16_INDICES
+  result.update(cases={},planned_cases=list(cases),resident_parity_verified=False,mask_policy=MASK_POLICY)
+  if expanded:
+    result.update(expanded_parity_verified=False,expansion_policy=EXPANSION_POLICY,
+                  prerequisite_region16_sha256=REGION16_SHA,workload_limits=p.EXPANDED_REGION_LIMITS)
   clang=compiler_inventory()['compiler_executables'].get('clang')
   if not clang: raise ValueError('Reviewed local Clang required')
-  for case in CASES:
+  for case in cases:
     check()
     row=dict(state='failed')
     result['cases'][case]=row
@@ -543,21 +679,24 @@ def run(target,stage,python,source,check,result,previous,diagnosis,rounding_rece
       with tempfile.TemporaryDirectory(prefix='resident-',dir=stage) as work:
         work=Path(work)
         limits=dict(case=case,elements=p.MAX_ELEMENTS,weights=p.MAX_WEIGHT_ELEMENTS,macs=p.MAX_MACS,model_bytes=p.MAX_MODEL_BYTES)
+        if expanded: limits.update(p.EXPANDED_REGION_LIMITS[case],required_indices=required_indices)
         report=work/'region-reference.json'
         try:
           run_child([sys.executable,'-I','-B','-c',CPU_WORKER,str(target),str(work),str(p.COMMA_BYTES),p.COMMA_SHA,
-                     json.dumps(limits)],report,work,case_check,max_bytes=131072)
+                     json.dumps(limits)],report,work,case_check,max_bytes=262144 if expanded else 131072)
         finally:
           diag=work/'region-diagnostics.json'
-          if diag.is_file() and not diag.is_symlink() and 0<diag.stat().st_size<=16384:
+          if diag.is_file() and not diag.is_symlink() and 0<diag.stat().st_size<=(65536 if expanded else 16384):
             row['diagnostics']=json.loads(diag.read_text())
         meta=json.loads(report.read_text())
         plan_path=work/'resident-plan.json'
-        if plan_path.is_symlink() or not plan_path.is_file() or not 0<plan_path.stat().st_size<=65536:
+        if plan_path.is_symlink() or not plan_path.is_file() or not 0<plan_path.stat().st_size<=(262144 if expanded else 65536):
           raise ValueError('Missing bounded resident plan')
         data=json.loads(plan_path.read_text())
         if meta.get('mask_policy')!=MASK_POLICY or not valid_plan(case,meta,data):
           raise ValueError('Invalid resident plan evidence')
+        if expanded and (meta['expansion']['required_indices']!=required_indices or not anchor_mask_ready(meta)):
+          raise ValueError('Expanded region must retain verified attention mask and previous anchor')
         if case=='region8':
           old=previous['cases']['region8']['reference']
           if any(meta['files'].get(k)!=v for k,v in old['files'].items()):
@@ -567,13 +706,14 @@ def run(target,stage,python,source,check,result,previous,diagnosis,rounding_rece
           if f.is_symlink() or not f.is_file() or f.stat().st_size!=info['nbytes'] or hashlib.sha256(f.read_bytes()).hexdigest()!=info['sha256']:
             raise ValueError('Resident fixture identity mismatch')
         row.update(reference=meta,plan=data)
+        if expanded: row['liveness_estimate']=liveness_estimate(meta,data)
         archive=work/'source.tar'
         run_child(['/usr/bin/git','-C',str(source),'archive','--format=tar',p.TINYGRAD_COMMIT,'tinygrad'],archive,work,case_check)
         extract_source(archive,work)
         output=work/'resident-gpu.json'
         run_child([str(python),'-I','-B','-S','-c',GPU_WORKER,str(work),str(WARMUPS),str(SAMPLES),
                    str(p.ATOL),str(p.RTOL),str(p.FP16_ATOL),str(p.FP16_RTOL)],output,work,case_check,
-                  max_bytes=131072,profile='host-clang',clang=clang)
+                  max_bytes=262144 if expanded else 131072,profile='host-clang',clang=clang)
         row['worker_stderr_tail']=stderr_tail(work/'resident-gpu.json.stderr')
         value=json.loads(output.read_text())
         if not valid_report(meta,value): raise ValueError('Invalid resident GPU evidence')
@@ -589,6 +729,11 @@ def run(target,stage,python,source,check,result,previous,diagnosis,rounding_rece
     if guard_error is not None: raise guard_error
     check()
     if not passed(case,row): break
-  count=sum(passed(case,result['cases'].get(case)) for case in CASES)
-  result.update(state='resident_suite_passed' if count==len(CASES) else 'resident_suite_incomplete',
-                cases_passed=count,resident_parity_verified=count==len(CASES))
+    if expanded: required_indices=row['reference']['indices']
+  count=sum(passed(case,result['cases'].get(case)) for case in cases)
+  if expanded:
+    result.update(state='expanded_suite_passed' if count==len(cases) else 'expanded_suite_incomplete',
+                  cases_passed=count,expanded_parity_verified=count==len(cases))
+  else:
+    result.update(state='resident_suite_passed' if count==len(cases) else 'resident_suite_incomplete',
+                  cases_passed=count,resident_parity_verified=count==len(cases))
