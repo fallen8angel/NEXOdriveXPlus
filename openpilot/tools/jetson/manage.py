@@ -673,7 +673,7 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
           'clock': clock,
           'apt_pressure': {**{k: apt_pressure.get(k) for k in ('state', 'available_before', 'available_after', 'removed_bytes', 'error',
                             'required_available_bytes', 'shortfall_bytes', 'candidate_bytes', 'available_change_bytes',
-                            'ai_memory_admission_observed', 'package_processes', 'lock_files_created')},
+                            'ai_memory_admission_observed', 'package_processes', 'lock_files_created', 'last_reclaim')},
                            'age_s': age(apt_pressure)},
           'ncm': {**{k: network.get(k) for k in ('interface', 'configured_interface', 'first_ready_delay_s', 'ready_recoveries', 'error',
                     'interface_index', 'carrier', 'carrier_loss_observations', 'interface_changes',
