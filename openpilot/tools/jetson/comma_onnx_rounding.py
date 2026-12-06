@@ -137,7 +137,7 @@ def norm_profile(label,actual,profile):
     centered=round16(wide(x)-wide(mean))
     squared=round16(wide(centered)*wide(centered))
     variance=round16(wide(round16(wide(squared).sum(axis=-1,keepdim=True)))/64)
-    variance_eps=round16(wide(variance)+eps)
+    variance_eps=round16(wide(variance)+half(eps))
     std=round16(wide(variance_eps).sqrt())
     inv_std=round16(1/wide(std))
     normalized=round16(wide(centered)*wide(inv_std))
@@ -283,17 +283,29 @@ def run(target,stage,python,source,check,result,previous,diagnosis):
   def add(info,name,elements):
     if info.get('file')!=name or name in files or info.get('nbytes')!=4*elements:
       raise ValueError('Invalid rounding fixture name or length')
-    if math.prod(info['shape'])!=elements: raise ValueError('Invalid rounding fixture shape')
+    shape=info.get('shape')
+    if not isinstance(shape,list) or not 1<=len(shape)<=5 or any(type(d) is not int or d<=0 for d in shape) or math.prod(shape)!=elements:
+      raise ValueError('Invalid rounding fixture shape')
     files[name]=info
   for pattern,row in rounding.items():
     add(row['input'],pattern+'-input.f32',13824)
+    if row['input']['shape']!=[3,1,8,9,64]: raise ValueError('Unexpected input shape')
+    if pattern=='original' and row['input']['sha256']!=meta['files']['input-0.f32']['sha256']:
+      raise ValueError('Original input changed')
     if set(row['outputs'])!=set(OUTPUT_ELEMENTS) or set(row['traces'])!= {'q','k'}:
       raise ValueError('Incomplete rounding fixtures')
     for j,s in enumerate(meta['outputs']):
-      add(row['outputs'][s['name']],pattern+'-out-'+str(j)+'.f32',OUTPUT_ELEMENTS[s['name']])
+      info=row['outputs'][s['name']]
+      add(info,pattern+'-out-'+str(j)+'.f32',OUTPUT_ELEMENTS[s['name']])
+      if info['shape']!=s['shape']: raise ValueError('Unexpected output shape')
+      if pattern=='original' and info['sha256']!=meta['files'][s['file']]['sha256']:
+        raise ValueError('Original reference changed')
     for label,stages in row['traces'].items():
       if set(stages)!=set(STAGES): raise ValueError('Missing rounding stage')
-      for name,info in stages.items(): add(info,pattern+'-'+label+'-'+name+'.f32',STAGE_ELEMENTS[name])
+      for name,info in stages.items():
+        add(info,pattern+'-'+label+'-'+name+'.f32',STAGE_ELEMENTS[name])
+        if info['shape']!=[1,8,9,1 if STAGE_ELEMENTS[name]==72 else 64]:
+          raise ValueError('Unexpected trace shape')
   if sum(info['nbytes'] for info in files.values())>p.MAX_MODEL_BYTES:
     raise ValueError('Aggregate fixture byte budget exceeded')
   for name,info in files.items():
