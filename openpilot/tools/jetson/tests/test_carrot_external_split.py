@@ -10,7 +10,8 @@ from openpilot.tools.jetson import carrot_external_split as split
 def model_fixture():
   import onnx
   from onnx import helper, TensorProto
-  port = lambda name: helper.make_tensor_value_info(name, TensorProto.FLOAT, [1])
+  def port(name):
+    return helper.make_tensor_value_info(name, TensorProto.FLOAT, [1])
   graph = helper.make_graph([
     helper.make_node('Add', ['x', 'w'], ['a']),
     helper.make_node('Identity', ['a'], ['early']),
@@ -84,9 +85,10 @@ def test_split_adapter_preserves_public_outputs_and_checks_edges():
 
 def link_fixture():
   ncm = {'updated': 98., 'state': 'ready', 'carrier': '1', 'interface_index': 4,
-         'carrier_loss_observations': 0, 'interface_changes': 0, 'ready_recoveries': 0}
+         'carrier_loss_observations': 0, 'interface_changes': 0, 'ready_recoveries': 0,
+         'data_counters': {'totals': {'rx_errors': 0, 'rx_dropped': 0}}}
   display = {'updated': 99., 'state': 'connected', 'transport': 'ncm-tcp', 'inference_enabled': False,
-             'connection_anomalies': 0, 'transport_recoveries': 0, 'hud_link': {'connection_id': 'fixture'}}
+             'connection_anomalies': 0, 'transport_recoveries': 0, 'hud_clock_reject_count': 0, 'hud_link': {'connection_id': 'fixture'}}
   return ncm, display
 
 
@@ -159,3 +161,14 @@ def test_worker_stops_before_builder_on_cpu_mismatch(tmp_path, monkeypatch, mode
                              'external_split_cpu_complete' if mode == 'split-cpu' else 'candidate_short_match')
   assert result['gpu_parity_verified'] is False
   assert result['production_engine_published'] is False
+
+
+def test_link_guard_rejects_new_rx_errors(monkeypatch):
+  import time
+  ncm, display = link_fixture()
+  baseline = split.link_snapshot(100., ncm, display)
+  monkeypatch.setattr(time, 'monotonic', lambda: 100.)
+  monkeypatch.setattr(split, 'read_report', lambda path: ncm if path.name == 'nexo-ncm-status.json' else display)
+  ncm['data_counters']['totals']['rx_errors'] += 1
+  with pytest.raises(RuntimeError, match='interruption'):
+    split.check_link(baseline)
