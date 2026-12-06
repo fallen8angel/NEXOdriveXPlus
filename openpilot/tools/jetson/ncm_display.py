@@ -568,7 +568,8 @@ def observe_interface(interface, host=False):
         counters[name] = int((path / 'statistics' / name).read_text())
       except (OSError, ValueError):
         continue
-    result['counters'] = counters
+    if counters:
+      result['counters'] = counters
     return result
   except OSError:
     return {'interface': interface, 'present': path.exists(), 'carrier': None}
