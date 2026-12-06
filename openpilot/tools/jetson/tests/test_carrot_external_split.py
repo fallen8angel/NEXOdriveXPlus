@@ -124,3 +124,38 @@ def test_split_admission_rejects_full_replay_and_tactic_override(mode):
     trial(lambda: pytest.fail('device access'), external_frames=140, external_cache_mode=mode)
   with pytest.raises(ValueError, match='isolated reviewed frame count'):
     trial(lambda: pytest.fail('device access'), external_frames=3, external_cache_mode=mode, external_tactic128=True)
+
+
+@pytest.mark.parametrize('mode,match', [('split-cpu', True), ('split-gpu', True), ('split-gpu', False)])
+def test_worker_stops_before_builder_on_cpu_mismatch(tmp_path, monkeypatch, mode, match):
+  from openpilot.tools.jetson import carrot_external_trial as runner
+  from openpilot.tools.jetson import nexo_n16_trt_trial as trial
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
+  for fn in ('setsid', 'nice'):
+    monkeypatch.setattr(runner.os, fn, lambda *_: None)
+  monkeypatch.setenv('CUDA_MODULE_LOADING', '')
+  monkeypatch.setattr(runner, 'source_path', lambda *_: tmp_path / 'source')
+  monkeypatch.setattr(trial, 'verify_whole_vendor', lambda *_: 'fixture')
+  monkeypatch.setattr(trial, 'mem_available', lambda: 7 << 30)
+  roles = []
+  class Job:
+    pid = 1000
+    exitcode = 0
+    def __init__(self, target, args):
+      self.role = args[0]
+      assert args[5] == 3
+    def start(self):
+      roles.append(self.role)
+    def join(self):
+      save_json(tmp_path / (self.role + '.json'), {'three_frame_match': match, 'frames': 3})
+  monkeypatch.setattr(runner.multiprocessing, 'get_context', lambda *_: SimpleNamespace(Process=Job))
+  runner.worker(tmp_path, tmp_path, tmp_path, 3, 256, mode)
+  expected = ['cpu_reference', 'onnx_prepatch', 'split_contract', 'split_extract_left', 'split_extract_right', 'split_cpu']
+  if match and mode == 'split-gpu':
+    expected += ['split_build_left', 'split_build_right', 'split_gpu']
+  assert roles == expected
+  result = read_report(tmp_path / 'result.json')
+  assert result['state'] == ('candidate_accuracy_failed' if not match else
+                             'external_split_cpu_complete' if mode == 'split-cpu' else 'candidate_short_match')
+  assert result['gpu_parity_verified'] is False
+  assert result['production_engine_published'] is False
