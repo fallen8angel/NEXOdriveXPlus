@@ -127,7 +127,7 @@ def carrot_catalog_status(root):
       except OSError:
         row['file_status'] = 'unavailable'
   rows = {}
-  for frames in ('3', '3-tactic128', '3-seeded', '3-cache-pair', '140', 'parser-memory', 'reviewed-140', 'workspace-140', 'native-140', 'native-split-140', 'split-340-cpu-3', 'split-340-gpu-3'):
+  for frames in ('3', '3-tactic128', '3-seeded', '3-cache-pair', '140', 'parser-memory', 'reviewed-140', 'workspace-140', 'native-140', 'native-split-140', 'split-340-cpu-3', 'split-340-gpu-3', 'split-340-diagnose-3'):
     path = cache / f'nexo-carrot-light-speed-2-{frames}-result.json'
     result = record(path) if not path.is_symlink() and path.is_file() else {}
     if result:
@@ -138,7 +138,7 @@ def carrot_catalog_status(root):
         'tactic_dram_mib', 'maximum_worker_rss_bytes_observed', 'builder_rss_samples', 'maximum_builder_rss_bytes_sampled',
         'cache_mode', 'trt_cold', 'replay_cold', 'cold_timing', 'cold_builder_checkpoints', 'cold_builder_profile',
         'research_candidate', 'timing_seed', 'verify_plan', 'existing_plan', 'short_gpu', 'maximum_sampled_temperature_c', 'parser_only', 'parser_memory', 'engine_build_attempted', 'after_cleanup_memory',
-        'split_cpu', 'split_gpu', 'split_build_left', 'split_build_right', 'split_link', 'partition_cut', 'split_cpu_match', 'partition_build_verified') if k in result}
+        'split_cpu', 'split_gpu', 'split_build_left', 'split_build_right', 'split_link', 'partition_cut', 'split_cpu_match', 'partition_build_verified', 'precision_attribution') if k in result}
   return {**status, 'ok': True, 'recorded_trials': rows, 'production_activation_allowed': False}
 
 
@@ -155,6 +155,13 @@ def offline_stage(receipt, frames, built, boot_id, now):
         and receipt.get('stop_reason') == 'builder_worker_failed'):
       return 'engine_build_failed'
     return 'trial_stopped'
+  if receipt.get('cache_mode') == 'split-diagnose':
+    proof = receipt.get('precision_attribution') or {}
+    if (state == 'external_split_diagnosis_complete' and receipt.get('partition_cut') == 340
+        and receipt.get('engine_build_attempted') is False and receipt.get('gpu_inference_verified') is False
+        and proof.get('gpu_build_authorized') is False):
+      return 'split_precision_measured'
+    return 'unverified'
   if receipt.get('cache_mode') in ('split-cpu', 'split-gpu'):
     cpu = receipt.get('split_cpu') or {}
     gpu = receipt.get('split_gpu') or {}
@@ -293,6 +300,7 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
         or (n == '3-cache-pair' and receipt.get('cache_mode') != 'pair')
         or (n == 'split-340-cpu-3' and receipt.get('cache_mode') != 'split-cpu')
         or (n == 'split-340-gpu-3' and receipt.get('cache_mode') != 'split-gpu')
+        or (n == 'split-340-diagnose-3' and receipt.get('cache_mode') != 'split-diagnose')
         or (n == 'parser-memory' and receipt.get('parser_only') is not True)
         or receipt.get('requested_frames') != frames or (n == '3-tactic128' and receipt.get('tactic_dram_mib') != 128)):
       light[n] = {'state': 'receipt_identity_unverified'}
@@ -329,6 +337,8 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                       split_builds={side: bool((receipt.get('split_build_' + side) or {}).get('sha256'))
                                     for side in ('left', 'right')},
                       partition_build_verified=receipt.get('partition_build_verified'))
+    if n == 'split-340-diagnose-3':
+      light[n].update(precision_attribution=receipt.get('precision_attribution'), split_link=receipt.get('split_link'))
     light[n]['offline_stage'] = offline_stage(receipt, frames, light[n]['engine_build_recorded'] or verified_copy, boot_id, now)
   from openpilot.tools.jetson.comma_research_audit import platform_inventory, compare_saved_light2
   from openpilot.tools.jetson.comma_tinygrad_smoke import inventory, RECEIPT, CLANG_RECEIPT, TINYGRAD_COMMIT
