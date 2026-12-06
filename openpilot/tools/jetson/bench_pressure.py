@@ -22,9 +22,13 @@ def read_text(path):
     return raw.decode('utf-8')
 
 
+def reject_constant(value):
+  raise ValueError('Nonfinite JSON constant')
+
+
 def record(path, fields, now, ttl):
   try:
-    row = json.loads(read_text(path))
+    row = json.loads(read_text(path), parse_constant=reject_constant)
     if not isinstance(row, dict):
       raise ValueError('Not a JSON object')
     stamp = row.get('updated')
@@ -33,8 +37,10 @@ def record(path, fields, now, ttl):
     age = now - stamp
     if age >= ttl:
       return {'quality': 'stale', 'age_s': round(age, 3)}
-    return {'quality': 'fresh', 'age_s': round(age, 3),
-            **{key: row.get(key) for key in fields}}
+    selected = {key: row.get(key) for key in fields}
+    # Also reject exponent overflows and nonfinite nested values.
+    json.dumps(selected, allow_nan=False)
+    return {'quality': 'fresh', 'age_s': round(age, 3), **selected}
   except (OSError, ValueError, TypeError, OverflowError):
     return {'quality': 'unavailable', 'age_s': None}
 
@@ -55,7 +61,7 @@ def memory(path):
 
 
 def sample(run=Path('/run'), hud=Path('/dev/shm/nexo-jetson'), mem=Path('/proc/meminfo'), now=None):
-  # Read first, then check monotonic age with a current timestamp at each sample.
+  # A record updated during this snapshot is conservatively unconfirmed.
   now = time.monotonic() if now is None else now
   return {
     'mono_s': now,
