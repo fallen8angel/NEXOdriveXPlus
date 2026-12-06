@@ -9,6 +9,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -444,10 +445,44 @@ def run(argv, timeout=30):
   return result.stdout
 
 
+class PinnedWifiTarget(str):
+  """A discovered address must authenticate as the already trusted USB peer."""
+
+
+def pinned_options(target):
+  return ['-o', 'HostKeyAlias=192.168.100.250'] if isinstance(target, PinnedWifiTarget) else []
+
+
 def ssh(target, command, timeout=30):
   return run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-              '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5',
+              *pinned_options(target), '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5',
               '-o', 'ServerAliveCountMax=3', '--', target, command], timeout)
+
+
+def preferred_update_target(target):
+  # Never scan the LAN or change an explicitly supplied destination. Ask
+  # only the already authenticated USB peer for its own Wi-Fi addresses.
+  if target != 'jetlink@192.168.100.250':
+    return target
+  try:
+    interfaces = json.loads(ssh(target, 'ip -j -4 addr show up', timeout=8))
+    for interface in interfaces:
+      if not str(interface.get('ifname', '')).startswith('wl'):
+        continue
+      for address in interface.get('addr_info', []):
+        candidate = ipaddress.IPv4Address(address['local'])
+        if not candidate.is_private or candidate.is_loopback or candidate.is_link_local:
+          continue
+        route = json.loads(run(['ip', '-j', 'route', 'get', str(candidate)], timeout=3))[0]
+        if not str(route.get('dev', '')).startswith('wl') or route.get('gateway'):
+          continue
+        wifi = PinnedWifiTarget('jetlink@' + str(candidate))
+        # StrictHostKeyChecking with the USB HostKeyAlias is mandatory.
+        if ssh(wifi, 'true', timeout=8).strip() == '':
+          return wifi
+  except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, UpdateError, subprocess.SubprocessError):
+    pass
+  return target
 
 
 def transient_link_error(error):
@@ -500,13 +535,32 @@ def download(url, dest, limit, progress=None):
 
 def unpack_verified(work, info, progress=None):
   zip_path = work / PACKAGE
-  args = (info['download'], zip_path, MAX_ZIP)
-  total, digest = download(*args) if progress is None else download(*args, progress=progress)
-  if total != info['size']:
-    raise UpdateError('GitHub 릴리스 파일 크기가 일치하지 않습니다.')
   line = request(info['checksum'], 4096).decode('ascii').strip()
   match = re.fullmatch(r'([0-9a-f]{64})  ' + re.escape(PACKAGE), line)
-  if not match or match.group(1) != digest:
+  if not match:
+    raise UpdateError('릴리스 ZIP SHA256 불일치')
+  # One bounded cache, under the same updater lock as staging. The selected
+  # immutable release checksum and every inner file are revalidated on reuse.
+  cache = ROOT / 'verified-package.zip' if work.parent == ROOT else None
+  reused = False
+  if cache is not None:
+    try:
+      if (not cache.is_symlink() and cache.is_file() and 0 < info['size'] <= MAX_ZIP
+          and cache.stat().st_size == info['size'] and prefix_digest(cache, info['size']) == match.group(1)):
+        os.link(cache, zip_path)
+        reused = True
+    except OSError:
+      pass
+  if reused:
+    total, digest = info['size'], prefix_digest(zip_path, info['size'])
+    if progress is not None:
+      progress(total)
+  else:
+    args = (info['download'], zip_path, MAX_ZIP)
+    total, digest = download(*args) if progress is None else download(*args, progress=progress)
+  if total != info['size']:
+    raise UpdateError('GitHub 릴리스 파일 크기가 일치하지 않습니다.')
+  if match.group(1) != digest:
     raise UpdateError('릴리스 ZIP SHA256 불일치')
   folder = work / 'package'
   folder.mkdir()
@@ -541,6 +595,14 @@ def unpack_verified(work, info, progress=None):
   tar_digest = expected['nexo-hud-repair.tar.gz']
   if report.get('source_commit') != info['commit'] or report.get('bundle_sha256') != tar_digest:
     raise UpdateError('패키지 소스 커밋 또는 보호형 번들 해시 불일치')
+  if cache is not None and not reused:
+    # Hardlink avoids a second ZIP copy; replace only after all checks pass.
+    cached = work / 'cache-link'
+    try:
+      os.link(zip_path, cached)
+      os.replace(cached, cache)
+    except OSError:
+      cached.unlink(missing_ok=True)
   return folder, tar_digest
 
 
@@ -555,11 +617,128 @@ def remote_check(target, remote):
   ssh(target, script, timeout=30)
 
 
-def scp_files(target, folder, remote):
+def prefix_digest(path, length):
+  digest = hashlib.sha256()
+  with path.open('rb') as source:
+    while length:
+      block = source.read(min(length, 1024 * 1024))
+      if not block:
+        raise UpdateError('로컬 파일 길이 변경')
+      digest.update(block)
+      length -= len(block)
+  return digest.hexdigest()
+
+
+def staged_prefix(target, remote_file):
+  # All paths are generated from the validated commit and fixed FILES list.
+  # Never follow a remote staging symlink.
+  result = ssh(target, 'test ! -L ' + remote_file + ' && if test -e ' + remote_file
+               + '; then test -f ' + remote_file + ' && stat -c %s ' + remote_file
+               + ' && sha256sum ' + remote_file + '; else printf "0\\n"; fi', timeout=30).splitlines()
+  if not result or not result[0].isdigit():
+    raise UpdateError('원격 전송 파일 크기 확인 실패')
+  size = int(result[0])
+  fields = result[1].split() if len(result) == 2 else []
+  if size and (not fields or not re.fullmatch(r'[0-9a-f]{64}', fields[0])):
+    raise UpdateError('원격 전송 파일 SHA256 확인 실패')
+  return size, fields[0] if size else None
+
+
+def report_transfer(count, total, rate, name, progress=None):
+  if progress is not None:
+    progress(f'HUD transferring {count}/{total} B · {rate / 1024:.1f} KiB/s')
+  # Local progress only. Never overwrite a different stage or worker record.
+  try:
+    previous = json.loads(STATUS.read_text(encoding='utf-8'))
+  except (OSError, ValueError):
+    return
+  if previous.get('stage') == 'transferring' and previous.get('pid') == os.getpid():
+    previous.pop('stage', None)
+    previous.pop('pid', None)
+    previous.pop('updated', None)
+    previous.update(transfer_bytes=count, transfer_total_bytes=total,
+                    transfer_bytes_per_s=round(rate, 1), transfer_file=name)
+    atomic_status('transferring', **previous)
+
+
+def sftp_verified_files(target, folder, remote, executable, progress=None):
+  total = sum((folder / name).stat().st_size for name in FILES)
+  done = 0
+  deadline = time.monotonic() + 300
+  for name in FILES:
+    require_parked()
+    local = folder / name
+    remote_file = remote + '/' + name
+    length = local.stat().st_size
+    offset, digest = staged_prefix(target, remote_file)
+    if offset > length or (offset and digest != prefix_digest(local, offset)):
+      # Only discard an invalid partial in this update's staging directory.
+      require_parked()
+      ssh(target, 'test ! -L ' + remote_file + ' && test -f ' + remote_file
+          + ' && rm -- ' + remote_file, timeout=15)
+      offset = 0
+    report_transfer(done + offset, total, 0., name, progress)
+    if offset == length:
+      done += length
+      continue
+    # OpenSSH reput resumes at the remote length. Prefix equality above and
+    # full SHA256 below are both required; size alone is not trusted.
+    cmd = [executable, '-b', '-', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+           *pinned_options(target), '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5',
+           '-o', 'ServerAliveCountMax=3', '--', target]
+    batch = ('reput' if offset else 'put') + ' "' + str(local) + '" "' + remote_file + '"\n'
+    last, stamp = offset, time.monotonic()
+    last_advance = stamp
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, errors='replace') as worker:
+      try:
+        first = True
+        while True:
+          require_parked()
+          remaining = deadline - time.monotonic()
+          if remaining <= 0:
+            raise subprocess.TimeoutExpired('sftp staged transfer', 300)
+          try:
+            output, errors = worker.communicate(input=batch if first else None, timeout=min(5., remaining))
+            break
+          except subprocess.TimeoutExpired:
+            first = False
+          try:
+            current = int(ssh(target, 'test ! -L ' + remote_file + ' && stat -c %s ' + remote_file,
+                              timeout=5).strip())
+          except (OSError, ValueError, UpdateError, subprocess.SubprocessError):
+            continue
+          now = time.monotonic()
+          if offset <= current <= length:
+            report_transfer(done + current, total, max(0., (current - last) / max(.001, now - stamp)), name, progress)
+            if current > last:
+              last_advance = now
+            elif now - last_advance >= 60:
+              raise subprocess.TimeoutExpired('sftp staged transfer stalled', 60)
+            last, stamp = current, now
+        if worker.returncode:
+          raise UpdateError('SFTP 전송 실패: ' + (output + '\n' + errors)[-500:])
+      finally:
+        if worker.poll() is None:
+          worker.kill()
+          worker.communicate()
+    require_parked()
+    size, digest = staged_prefix(target, remote_file)
+    if size != length or digest != prefix_digest(local, length):
+      raise UpdateError('전송 후 SHA256 불일치: ' + name)
+    done += length
+    report_transfer(done, total, 0., name, progress)
+
+
+def scp_files(target, folder, remote, progress=None):
   # Only create the destination after the live DATA guard has passed.
   ssh(target, 'test ! -L ' + remote + ' && sudo -n install -d -o jetlink -g jetlink -m 0750 ' + remote, timeout=30)
+  executable = shutil.which('sftp')
+  if executable:
+    return sftp_verified_files(target, folder, remote, executable, progress)
+  # Older AGNOS images may ship scp without a standalone sftp executable.
   cmd = ['scp', '-q', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-         '-o', 'ConnectTimeout=8', '--']
+         *pinned_options(target), '-o', 'ConnectTimeout=8', '--']
   cmd.extend(str(folder / name) for name in FILES)
   cmd.append(target + ':' + remote + '/')
   run(cmd, timeout=300)
@@ -706,19 +885,33 @@ def apply(target, commit, *, on_progress=None):
         except UpdateError as error:
           raise UpdateError('젯슨 SSH 연결이 확인되지 않았습니다. USB-NCM 연결 및 인증 상태를 점검해 주세요.') from error
         require_parked()
-        status('transferring', commit=commit)
+        usb_target = target
+        target = preferred_update_target(target)
+        route = 'wifi' if isinstance(target, PinnedWifiTarget) else 'explicit_or_usb'
+        status('transferring', commit=commit, transfer_route=route)
         remote_check(target, remote)
         require_parked()
         storage = remote_storage(target, folder, commit)
-        status('transferring', commit=commit, storage=storage)
+        status('transferring', commit=commit, storage=storage, transfer_route=route)
         require_parked()
         def transfer():
-          remote_check(target, remote)
-          require_parked()
-          scp_files(target, folder, remote)
-        # Re-send the same locally verified staging files; never retry install.
+          nonlocal target, route
+          try:
+            remote_check(target, remote)
+            require_parked()
+            scp_files(target, folder, remote, on_progress)
+          except (UpdateError, subprocess.TimeoutExpired) as error:
+            if not isinstance(target, PinnedWifiTarget) or not transient_link_error(error):
+              raise
+            # Same pinned host, same staging directory. Never change paths
+            # once preflight/install starts or retry an ambiguous dispatch.
+            target, route = usb_target, 'usb_fallback'
+            status('transferring', commit=commit, storage=storage, transfer_route=route,
+                   detail='Wi-Fi 전송 중단 · USB 경로 재검증')
+            raise
         retry_before_install(transfer, lambda attempt, delay: status('transferring', commit=commit,
-          storage=storage, retry_attempt=attempt, retry_delay_s=delay, detail='통신 중단 · 검증된 파일 다시 전송'))
+          storage=storage, transfer_route=route, retry_attempt=attempt, retry_delay_s=delay,
+          detail='통신 중단 · 검증된 파일 다시 전송'))
         require_parked()
         status('preflight', commit=commit)
         remote_preflight(target, remote, digest)
@@ -752,6 +945,10 @@ def apply(target, commit, *, on_progress=None):
 
 def classify_failure(stage, error):
   """Non-secret, actionable update failure codes. No automatic retry."""
+  # TimeoutExpired stringifies the entire argv, including SHA256SUMS.
+  # Classify the typed transport failure before inspecting arbitrary text.
+  if isinstance(error, subprocess.TimeoutExpired) and stage in ('checking_jetson_ssh', 'transferring'):
+    return 'JETSON_LINK', '젯슨 전송 또는 SSH 응답 시간 초과입니다. Wi-Fi/USB 연결을 확인해 주세요.', True
   chain = []
   current = error
   for _ in range(3):

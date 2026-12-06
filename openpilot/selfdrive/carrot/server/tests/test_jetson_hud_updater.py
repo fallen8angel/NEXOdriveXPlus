@@ -640,3 +640,100 @@ def test_remote_install_dispatch_uncertainty_is_blocking(tmp_path, monkeypatch):
   assert record['stage'] == 'unknown' and record['failed_stage'] == 'installing'
   assert record['stage'] in upd.BLOCKING_STAGES and record['retry_safe'] is False
   assert len(launches) == 1
+
+
+def test_transfer_timeout_with_checksum_filename_is_not_integrity_failure():
+  error = subprocess.TimeoutExpired(['scp', 'SHA256SUMS'], 300)
+  code, _, retry = upd.classify_failure('transferring', error)
+  assert code == 'JETSON_LINK' and retry
+
+
+def test_wifi_discovery_requires_direct_route_and_existing_usb_host_key(monkeypatch):
+  usb = 'jetlink@192.168.100.250'
+  calls = []
+  def ssh(target, command, timeout):
+    calls.append((target, command, upd.pinned_options(target)))
+    if target == usb:
+      return json.dumps([{'ifname': 'wlP1p1s0', 'addr_info': [{'local': '192.168.45.227'}]}])
+    assert isinstance(target, upd.PinnedWifiTarget)
+    return ''
+  monkeypatch.setattr(upd, 'ssh', ssh)
+  monkeypatch.setattr(upd, 'run', lambda *a, **kw: json.dumps([{'dev': 'wlan0'}]))
+  target = upd.preferred_update_target(usb)
+  assert str(target) == 'jetlink@192.168.45.227'
+  assert calls[-1][2] == ['-o', 'HostKeyAlias=192.168.100.250']
+  monkeypatch.setattr(upd, 'run', lambda *a, **kw: json.dumps([{'dev': 'wlan0', 'gateway': '192.168.45.1'}]))
+  assert upd.preferred_update_target(usb) == usb
+  assert upd.preferred_update_target('jetlink@jetson') == 'jetlink@jetson'
+
+
+def test_wifi_discovery_never_accepts_untrusted_peer(monkeypatch):
+  usb = 'jetlink@192.168.100.250'
+  def ssh(target, command, timeout):
+    if target == usb:
+      return json.dumps([{'ifname': 'wlan0', 'addr_info': [{'local': '192.168.45.227'}]}])
+    raise upd.UpdateError('Host key verification failed')
+  monkeypatch.setattr(upd, 'ssh', ssh)
+  monkeypatch.setattr(upd, 'run', lambda *a, **kw: json.dumps([{'dev': 'wlan0'}]))
+  assert upd.preferred_update_target(usb) == usb
+
+
+def test_staged_prefix_must_match_local_bytes(tmp_path, monkeypatch):
+  local = tmp_path / 'payload'
+  local.write_bytes(b'abcdef')
+  assert upd.prefix_digest(local, 3) == hashlib.sha256(b'abc').hexdigest()
+  with pytest.raises(upd.UpdateError):
+    upd.prefix_digest(local, 7)
+  monkeypatch.setattr(upd, 'ssh', lambda *a, **kw: '3\n' + hashlib.sha256(b'abc').hexdigest() + '  file\n')
+  assert upd.staged_prefix('jetlink@jetson', '/opt/carrot-jetlink/updates/hud-aaaaaaaaaaaa/file') == (3, upd.prefix_digest(local, 3))
+
+
+def test_verified_zip_cache_rechecks_release_and_inner_hashes(tmp_path, monkeypatch):
+  payload = make_zip()
+  info = {'commit': COMMIT, 'download': 'zip', 'checksum': 'sum', 'size': len(payload)}
+  monkeypatch.setattr(upd, 'ROOT', tmp_path)
+  monkeypatch.setattr(upd, 'request', lambda *a: (hashlib.sha256(payload).hexdigest() + '  ' + upd.PACKAGE).encode())
+  calls = []
+  def download(url, dest, limit, progress=None):
+    calls.append(url)
+    dest.write_bytes(payload)
+    return len(payload), hashlib.sha256(payload).hexdigest()
+  monkeypatch.setattr(upd, 'download', download)
+  for name in ('first', 'second', 'third'):
+    work = tmp_path / name
+    work.mkdir()
+    if name == 'third':
+      (tmp_path / 'verified-package.zip').write_bytes(b'x' * len(payload))
+    upd.unpack_verified(work, info)
+  assert len(calls) == 2
+
+
+def test_sftp_reuses_verified_prefix_and_skips_complete_files(tmp_path, monkeypatch):
+  payloads = {'nexo-hud-repair.tar.gz': b'abcdef', 'SHA256SUMS': b'complete'}
+  for name, content in payloads.items():
+    (tmp_path / name).write_bytes(content)
+  monkeypatch.setattr(upd, 'FILES', tuple(payloads))
+  monkeypatch.setattr(upd, 'require_parked', lambda: None)
+  monkeypatch.setattr(upd, 'report_transfer', lambda *a, **kw: None)
+  staged = {'nexo-hud-repair.tar.gz': b'abc', 'SHA256SUMS': b'complete'}
+  def prefix(target, path):
+    content = staged[Path(path).name]
+    return len(content), hashlib.sha256(content).hexdigest()
+  monkeypatch.setattr(upd, 'staged_prefix', prefix)
+  commands = []
+  class Worker:
+    returncode = 0
+    def __init__(self, cmd, **kw):
+      commands.append(cmd)
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+    def poll(self): return self.returncode
+    def communicate(self, input=None, timeout=None):
+      assert input.startswith('reput ')
+      staged['nexo-hud-repair.tar.gz'] = payloads['nexo-hud-repair.tar.gz']
+      return '', ''
+  monkeypatch.setattr(upd.subprocess, 'Popen', Worker)
+  upd.sftp_verified_files(upd.PinnedWifiTarget('jetlink@192.168.45.227'),
+                         tmp_path, '/opt/carrot-jetlink/updates/hud-aaaaaaaaaaaa', '/usr/bin/sftp')
+  assert len(commands) == 1
+  assert 'HostKeyAlias=192.168.100.250' in commands[0]

@@ -98,6 +98,9 @@ class DisplaySession:
     self.camera_received = self.camera_capture = None
     self.link = {}
     self.source_state = {}
+    self.clock_reject_seq = None
+    self.clock_reject_count = 0
+    self.clock_recovery_pending = False
     SNAPSHOT.unlink(missing_ok=True)
 
   def check_alive(self):
@@ -145,9 +148,21 @@ class DisplaySession:
         # No cross-device monotonic subtraction; transit time remains unknown.
         value['updated'] -= sent - produced
         floor = link.get('jetson_clock_floor')
-        if floor is not None:
+        if floor is not None or self.clock_recovery_pending:
           if type(floor) not in (int, float) or not math.isfinite(floor) or produced + floor > self.clock():
-            raise ValueError('Invalid HUD clock bound')
+            # Reject the entire snapshot, not just its age evidence. Keep the
+            # framed control stream alive so STATE can supply a new clock sample.
+            SNAPSHOT.unlink(missing_ok=True)
+            self.clock_reject_seq = msg.seq
+            self.clock_reject_count += 1
+            self.clock_recovery_pending = True
+            self.last_hud = self.last_hud_seq = None
+            self.camera_received = self.camera_capture = None
+            self.link = {}
+            self.store_ms = None
+            self.last_activity = self.clock()
+            return
+          self.clock_recovery_pending = False
           # HELLO host-send minus comma-receive bounds the offset from below.
           # This includes transit/backpressure in age without assuming synced
           # boots. Conservative early expiry is safer than a renewed stale lease.
@@ -155,6 +170,11 @@ class DisplaySession:
           self.link['source_age_upper_s'] = self.clock() - value['updated']
         value['hud_link'] = dict(self.link)
       else:
+        if self.clock_recovery_pending:
+          self.clock_reject_seq = msg.seq
+          self.clock_reject_count += 1
+          self.last_activity = self.clock()
+          return
         self.link = {}
       atomic_json(SNAPSHOT, value)
       from openpilot.tools.jetson.camera import preview_stamp
@@ -211,6 +231,9 @@ class DisplaySession:
                        'hud_link': self.link,
                        'source_revision': self.source_revision, 'host_pid': os.getpid(),
                        'hud_rx_seq': self.last_hud_seq,
+                       'hud_clock_reject_seq': self.clock_reject_seq,
+                       'hud_clock_reject_count': self.clock_reject_count,
+                       'hud_clock_recovery_pending': self.clock_recovery_pending,
                        'hud_rx_age': None if self.last_hud is None else self.clock() - self.last_hud,
                        'hud_rx_gap_s': self.rx_gap, 'hud_store_ms': self.store_ms,
                        'camera_rx_age_s': self.clock() - self.camera_received if self.camera_received is not None else None,
@@ -259,7 +282,9 @@ def receive_session(session, timeout_error):
     except timeout_error:
       continue
     publish('connected', hello_complete=session.hello, last_hud_rx=session.last_hud, hud_link=session.link, source_state=session.source_state,
-            hud_rx_gap_s=session.rx_gap, hud_store_ms=session.store_ms)
+            hud_rx_gap_s=session.rx_gap, hud_store_ms=session.store_ms,
+            hud_clock_reject_seq=session.clock_reject_seq, hud_clock_reject_count=session.clock_reject_count,
+            hud_clock_recovery_pending=session.clock_recovery_pending)
 
 
 def host_main():
@@ -333,6 +358,9 @@ class HudReceipt:
       if seq is not None or age is not None:
         raise ValueError('NCM display acknowledgement belongs to a different session')
       return False
+    if (type(state.get('hud_clock_reject_seq')) is int and state['hud_clock_reject_seq'] == expected
+        and seq is None and age is None and state.get('hud_clock_recovery_pending') is True):
+      return False  # Explicit negative receipt: never claim the rejected frame was stored.
     if type(seq) is not int or seq != expected:
       raise ValueError(f'NCM display acknowledgement mismatch: sent={expected}, received={seq}')
     if type(age) not in (int, float) or not math.isfinite(age) or age < 0:
@@ -405,6 +433,11 @@ class StatePoll:
     self.client.last_state = state
     stamp = state.get('jetson_state_mono')
     if receipt.deferred and type(stamp) in (int, float) and math.isfinite(stamp):
+      if (state.get('hud_clock_recovery_pending') is True
+          and type(state.get('hud_clock_reject_seq')) is int
+          and state['hud_clock_reject_seq'] == expected
+          and hasattr(self.client.t, 'clock_samples')):
+        self.client.t.clock_samples.clear()
       self.client.t.observe_reply_clock(stamp, self.clock())
     return received, started, self.clock()
 
