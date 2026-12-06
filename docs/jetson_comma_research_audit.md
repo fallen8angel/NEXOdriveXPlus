@@ -711,3 +711,58 @@ Separate receipt nexo-comma-onnx-prefix-refinement.json. Report
 candidate metrics in read-only management UI. CUDA lookup support,
 precision improvement and actual inference latency are unverified
 until bench testing. No production engine or vehicle-control changes.
+
+
+## NCM stability first; independent norm512 refinement v2
+
+Bench f00ee5ab completed the first refinement on the identical
+region32, with no candidate passing all three synthetic patterns.
+Wide prefix: 231/28/147 outside tolerance; sigmoid LUT: 238/21/70;
+LUT split Gemm: 0/182/0; LUT split Gemm staged norm: 392/364/462.
+Counts include repeated intermediate-element comparisons, not
+independent error incidents. The best profile's connected mean
+compute latency was approximately 210.85 ms across patterns.
+The general sigmoid table matched both original sigmoid fixtures
+in all three patterns. Isolated Gemm197 was exact with split rounding.
+Isolated norm512 remained 58/545/85 exact mismatches with wide
+arithmetic, so target its FP32 statistics and affine boundaries.
+Staged half normalization is not promoted. All safety gates remain
+unchanged; the whole model and real-time performance are unverified.
+
+Use the following explicitly disconnected offroad, Display Only
+bench command after checking the dedicated USB link is stable:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_onnx_audit --run --refine-prefix-v2 --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+Require the completed first refinement receipt with both original
+and varied clean and a shifted MatMul mismatch, along with earlier
+validated receipts and exact regenerated region/fixture identities.
+Compare the prior best profile and two explicit FP32 norm512
+implementations (division or separately realized reciprocal multiply,
+with FP32 mean, variance and affine operations, final FP16 cast).
+Three patterns, two warmups and five samples per profile; compare
+all 34 original intermediate outputs and exact masks. Eleven target
+nodes are also checked independently on identical CPU inputs. No
+connected execution uses injected CPU intermediates. Preserve the
+first refinement receipt and write separate v2 evidence. A candidate
+needs all existing numeric and mask gates, with no automatic
+promotion, region64 expansion or production activation.
+
+NCM bench observations included both actual USB carrier loss and
+TCP refusal with carrier still present during a package update.
+The latter is consistent with a temporary service restart, not proof
+of a bad cable. A transient route/carrier check failure rejects
+the unverified accepted session before any protocol traffic.
+The device-bound listener is now retained only when the kernel
+interface index is unchanged; removed/replaced interfaces still
+close and reopen. No permissive route, peer or device binding
+fallback, no automatic USB/gadget reset, no change to inference
+or vehicle control. Protected NCM worker records observed carrier
+losses, interface-index replacements, and monotonic observed
+outage/ready durations, rather than using the pre-NTP wall clock.
+Unchanged lease contents are not rewritten on every poll.
+Counters are worker-lifetime observations at the existing polling
+interval and may miss short transitions; they are not proof of
+continuous physical HUD output or a hardware repair. Check the
+read-only management report or /run/nexo-ncm-status.json and
+perform a sustained link soak before starting AI research.

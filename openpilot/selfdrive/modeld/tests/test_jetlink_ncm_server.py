@@ -278,25 +278,37 @@ def test_listener_recovers_missing_address_and_recreated_usb_interface(monkeypat
   assert all(listener.closed for listener in listeners)
 
 
-def test_listener_closes_accepted_peer_after_route_loss(monkeypatch):
+@pytest.mark.parametrize('replace_interface', [False, True])
+def test_listener_rejects_peer_after_route_loss_and_reuses_only_same_interface(monkeypatch, replace_interface):
   from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
-  calls, closed = [], []
+  calls, closed, listeners = [], [], []
+  index = [7]
   def route(*args, **kwargs):
     calls.append(True)
     if len(calls) == 2:
+      if replace_interface:
+        index[0] = 8
       raise ncm.LinkError('USB route disappeared')
-  connection = SimpleNamespace(close=lambda: closed.append('peer'))
-  listener = SimpleNamespace(setsockopt=lambda *a: None, bind=lambda *a: None, listen=lambda *a: None,
-                             settimeout=lambda *a: None, accept=lambda: (connection, (ncm.COMMA_ADDR, 1)),
-                             close=lambda: closed.append('listener'))
+  first = SimpleNamespace(close=lambda: closed.append('peer'))
+  second = SimpleNamespace(close=lambda: pytest.fail('healthy peer closed'))
+  arrivals = iter([first, second])
+  def make_listener(*args):
+    listener = SimpleNamespace(setsockopt=lambda *a: None, bind=lambda *a: None, listen=lambda *a: None,
+                               settimeout=lambda *a: None,
+                               accept=lambda: (next(arrivals), (ncm.COMMA_ADDR, 1)),
+                               close=lambda: closed.append('listener'))
+    listeners.append(listener)
+    return listener
   monkeypatch.setattr(ncm, 'require_usb_route', route)
   monkeypatch.setattr(ncm, 'bind_device', lambda *a: None)
-  monkeypatch.setattr(ncm.socket, 'if_nametoindex', lambda iface: 7)
-  monkeypatch.setattr(ncm.socket, 'socket', lambda *a: listener)
-  monkeypatch.setattr(ncm_server, 'transport_class', lambda: lambda conn: pytest.fail('unverified peer admitted'))
+  monkeypatch.setattr(ncm.socket, 'if_nametoindex', lambda iface: index[0])
+  monkeypatch.setattr(ncm.socket, 'socket', make_listener)
+  monkeypatch.setattr(ncm_server, 'transport_class', lambda: lambda conn: SimpleNamespace(conn=conn))
   opener = ncm_server.tcp_opener('enxVerified')(SimpleNamespace(host=ncm.JETSON_ADDR, port=ncm.PORT))
   assert opener() is None
-  assert closed == ['peer', 'listener']
+  assert closed == (['peer', 'listener'] if replace_interface else ['peer'])
+  assert opener().conn is second
+  assert len(listeners) == (2 if replace_interface else 1)
   opener.close()
 
 

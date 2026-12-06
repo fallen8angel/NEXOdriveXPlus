@@ -923,6 +923,7 @@ $('offroadSystem').onclick=async()=>{
       'HUD 전용 설정 '+yes(h.display_only_configured)+(h.display_only_configured?' · AI 없이 HUD 사용 가능':'')+' · HUD 경로 추론 비활성 관측 '+yes(h.display_path_inference_off_observed),
       '젯슨 UTC '+c.system_utc+' · RTC '+(c.rtc_date||'미확인')+' · NTP 설정 '+(c.NTP||'미확인')+' · 동기화 '+(c.NTPSynchronized||'미확인'),
       'USB-NCM '+(n.state==='waiting_interface'?'검증된 USB 인터페이스 인식 대기':(n.state||'미확인'))+' · 첫 연결 '+(n.first_ready_delay_s??'미확인')+'초 · 워커 시작 후 복구 '+(n.ready_recoveries??'미확인')+'회',
+      'USB-NCM 관측 · carrier 손실 '+(n.carrier_loss_observations??'미확인')+'회 · 인터페이스 변경 '+(n.interface_changes??'미확인')+'회 · 연속 연결 '+(n.ready_duration_s??'미확인')+'초 · 마지막 장애 관측 '+(n.last_outage_s??'미확인')+'초',
       'N16 CPU · '+cpu.state+' · '+(cpu.frames_completed??'미확인')+'/140 · 정확도 통과 '+yes(cpu.verified)];
     const research=d.comma_research;
     if(research){
@@ -1081,8 +1082,7 @@ $('offroadSystem').onclick=async()=>{
               +' · 마스크 확률 비영점 '+row.softmax_mask_nonzero);
         }
       }
-      const refine=research.comma_onnx_refine_record;
-      if(refine){
+      for(const refine of [research.comma_onnx_refine_record,research.comma_onnx_refine_v2_record].filter(Boolean)){
         lines.push('32노드 앞단 정밀도 개선(합성 입력) · '+refine.state
           +' · 후보 '+(refine.candidate_profiles||[]).join(',')+' · 전체 모델 미검증'
           +(refine.error?' · '+refine.error:''));

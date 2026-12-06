@@ -99,7 +99,22 @@ def tcp_opener(iface):
         if addr[0] != ncm.COMMA_ADDR:
           conn.close()
           return None
-        ncm.require_usb_route(active_iface, ncm.JETSON_ADDR, ncm.COMMA_ADDR, host=True)
+        try:
+          ncm.require_usb_route(active_iface, ncm.JETSON_ADDR, ncm.COMMA_ADDR, host=True)
+        except (OSError, ncm.LinkError) as exc:
+          # A transient carrier/address/route loss is not a broken listener.
+          # Reject this session before any protocol data, but preserve the
+          # device-bound listener if its kernel interface identity is intact.
+          # A replaced/removed interface still takes the full reopen path.
+          if socket.if_nametoindex(active_iface) != interface_index:
+            raise ncm.LinkError('NCM interface changed during route loss') from exc
+          conn.close()
+          conn = None
+          detail = f'peer rejected; waiting for verified USB route: {exc}'
+          if detail != last_error:
+            log.warning('%s', detail)
+            last_error = detail
+          return None
         if socket.if_nametoindex(active_iface) != interface_index:
           raise ncm.LinkError('NCM interface changed before accepting peer')
         ncm.bind_device(conn, active_iface)

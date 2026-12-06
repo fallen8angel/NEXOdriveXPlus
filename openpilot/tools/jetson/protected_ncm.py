@@ -160,6 +160,7 @@ def network_once(value):
     raise ValueError('A conflicting peer host route exists; refusing to overwrite it')
   leases_path = RUN / 'nexo-ncm-leases.json'
   leases = read_json(leases_path, {})
+  before = signature(leases)
   for old_key, old in list(leases.items()):
     try:
       present = socket.if_nametoindex(old['interface']) == old['index'] and usb_device(old['interface']) == old['device']
@@ -175,7 +176,8 @@ def network_once(value):
   if lease['device'] != device:
     raise ValueError('NCM ifindex was reused by a different USB device')
   # Record intent before mutation, including a failure halfway through setup.
-  write(leases_path, json.dumps(leases), 0o600)
+  if signature(leases) != before or not leases_path.exists():
+    write(leases_path, json.dumps(leases), 0o600)
   if usb_device(interface) != device or socket.if_nametoindex(interface) != index:
     raise ValueError('NCM interface changed before setup')
   if managed == 'yes':
@@ -205,6 +207,7 @@ def network_once(value):
   carrier = (NET / interface / 'carrier').read_text().strip()
   return {'state': 'ready' if carrier == '1' else 'waiting_usb', 'interface': interface,
           'configured_interface': value['interface'], 'interface_renamed': interface != value['interface'],
+          'interface_index': index, 'carrier': carrier,
           'updated': time.monotonic(), 'configuration': signature(value), 'error': ''}
 
 
@@ -463,6 +466,12 @@ def network_loop(root=ROOT):
   started = time.monotonic()
   first_ready = None
   last_state = None
+  last_ready_index = None
+  ready_since = None
+  outage_since = None
+  last_outage_s = None
+  carrier_losses = 0
+  interface_changes = 0
   recoveries = 0
   running = [True]
   def stop(*args):
@@ -480,13 +489,34 @@ def network_loop(root=ROOT):
         status = {'state': 'waiting_interface', 'updated': time.monotonic(), 'error': str(error)}
       except (OSError, ValueError, subprocess.SubprocessError) as error:
         status = {'state': 'error', 'updated': time.monotonic(), 'error': f'{type(error).__name__}: {error}'[:400]}
+      now = time.monotonic()
       if status['state'] == 'ready':
+        index = status.get('interface_index')
+        changed = last_ready_index is not None and index != last_ready_index
+        if changed:
+          interface_changes += 1
         if first_ready is None:
-          first_ready = time.monotonic() - started
-        elif last_state != 'ready':
+          first_ready = now - started
+        elif last_state != 'ready' or changed:
           recoveries += 1
+        if last_state != 'ready' or changed:
+          ready_since = now
+        if outage_since is not None:
+          last_outage_s = max(0., now - outage_since)
+          outage_since = None
+        last_ready_index = index
+      else:
+        if last_state == 'ready':
+          ready_since = None
+          outage_since = now
+        if last_state != 'waiting_usb' and status['state'] == 'waiting_usb':
+          carrier_losses += 1
       last_state = status['state']
-      status.update(first_ready_delay_s=first_ready, ready_recoveries=recoveries)
+      status.update(first_ready_delay_s=first_ready, ready_recoveries=recoveries,
+                    carrier_loss_observations=carrier_losses, interface_changes=interface_changes,
+                    ready_duration_s=None if ready_since is None else max(0., now-ready_since),
+                    outage_duration_s=None if outage_since is None else max(0., now-outage_since),
+                    last_outage_s=last_outage_s)
       write(RUN / 'nexo-ncm-status.json', json.dumps(status))
       time.sleep(2)
   finally:

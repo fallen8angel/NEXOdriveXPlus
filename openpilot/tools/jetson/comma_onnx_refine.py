@@ -12,7 +12,10 @@ from openpilot.tools.jetson import comma_onnx_propagation as q
 
 RECEIPT = 'nexo-comma-onnx-prefix-refinement.json'
 SCOPE = 'pinned_onnx_region32_prefix_refinement_synthetic_only'
+V2_SCOPE = 'pinned_onnx_region32_norm512_fp32_synthetic_only'
+V2_RECEIPT = 'nexo-comma-onnx-prefix-refinement-v2.json'
 PROFILES = ('wide_prefix','sigmoid_lut','sigmoid_lut_split_gemm','sigmoid_lut_split_gemm_norm')
+V2_PROFILES = ('sigmoid_lut_split_gemm','norm512_fp32_explicit','norm512_fp32_reciprocal')
 NODES = (193,195,197,198,200,206,207,215,216,218,222)
 GEMMS = (195,197,200)
 FILE_LIMIT = 4*1024**2
@@ -177,6 +180,35 @@ def node_run(row,state,profile):""").replace(
   "for profile in ('wide_prefix','sigmoid_lut','sigmoid_lut_split_gemm','sigmoid_lut_split_gemm_norm'):")
 
 
+# Only the width-512 normalization changes. Preserve the verified full-domain
+# sigmoid lookup and split Gemm rounding. No reference activations are injected.
+GPU_WORKER_V2 = GPU_WORKER.replace(
+  'def node_run(row,state,profile):', r"""
+def norm512_fp32(x,w,b,eps,reciprocal=False):
+  y=wide(x).realize()
+  mean=(y.sum(axis=-1,keepdim=True)/512).realize()
+  centered=(y-mean).realize()
+  square=(centered*centered).realize()
+  var=(square.sum(axis=-1,keepdim=True)/512).realize()
+  std=(var+eps).realize().sqrt().realize()
+  if reciprocal:
+    inv=(1/std).realize()
+    z=(centered*inv).realize()
+  else:
+    z=(centered/std).realize()
+  scaled=(z*wide(w)).realize()
+  return round16((scaled+wide(b)).realize())
+def node_run(row,state,profile):""").replace(
+  "elif profile in ('sigmoid_lut_split_gemm','sigmoid_lut_split_gemm_norm') and i in split_gemms:",
+  "elif i in split_gemms:").replace(
+  "elif profile=='sigmoid_lut_split_gemm_norm' and i==206:\n    values={out:staged_norm512(args[0],*w512,row['epsilon'])}",
+  "elif profile!='sigmoid_lut_split_gemm' and i==206:\n    values={out:norm512_fp32(args[0],*w512,row['epsilon'],profile=='norm512_fp32_reciprocal')}").replace(
+  "variants=('wide_prefix','sigmoid_lut','sigmoid_lut_split_gemm','sigmoid_lut_split_gemm_norm')",
+  "variants="+repr(V2_PROFILES)).replace(
+  "for profile in ('wide_prefix','sigmoid_lut','sigmoid_lut_split_gemm','sigmoid_lut_split_gemm_norm'):",
+  "for profile in "+repr(V2_PROFILES)+":")
+
+
 def valid_refine_manifest(m):
   if not isinstance(m,dict) or set(m)!= {'files','gemms','sigmoid_finite_encodings','sigmoid_fixture_mismatch'}: return False
   if m['gemms']!={str(i):f'split-gemm-{i}.onnx' for i in GEMMS} or m['sigmoid_finite_encodings']!=63488: return False
@@ -193,7 +225,7 @@ def valid_refine_manifest(m):
   return files['sigmoid-binary16.f16']['nbytes']==131072 and sum(v['nbytes'] for v in files.values())<=FILE_LIMIT
 
 
-def validate(meta,manifest,report):
+def validate(meta,manifest,report,profile_names=PROFILES):
   if not isinstance(report,dict) or set(report)!= {'local','profiles'}: raise ValueError('Incomplete refinement report')
   local,profiles=report['local'],report['profiles']
   if not isinstance(local,dict) or set(local)!=set(r.PATTERNS): raise ValueError('Missing local evidence')
@@ -203,7 +235,7 @@ def validate(meta,manifest,report):
     if not isinstance(rows,dict) or set(rows)!={str(i) for i in NODES}: raise ValueError('Missing local nodes')
     for i in NODES:
       variants=rows[str(i)]
-      if not isinstance(variants,dict) or set(variants)!=set(PROFILES): raise ValueError('Missing local variants')
+      if not isinstance(variants,dict) or set(variants)!=set(profile_names): raise ValueError('Missing local variants')
       for outputs in variants.values():
         if not isinstance(outputs,dict) or set(outputs)!=set(nodes[i]['outputs']): raise ValueError('Local outputs')
         for name,m in outputs.items():
@@ -213,25 +245,53 @@ def validate(meta,manifest,report):
           if any(type(m.get(k)) not in (int,float) or not math.isfinite(m[k]) or m[k]<0
                  for k in ('max_abs_error','max_tolerance_ratio')): raise ValueError('Local error metric')
           if (a==0)!=(m['max_tolerance_ratio']<=1.) or (b==0)!=(m['max_abs_error']==0.): raise ValueError('Local metric consistency')
-  if not isinstance(profiles,dict) or set(profiles)!=set(PROFILES): raise ValueError('Missing connected profiles')
+  if not isinstance(profiles,dict) or set(profiles)!=set(profile_names): raise ValueError('Missing connected profiles')
   if any(not r.valid_report(meta,g) for g in profiles.values()): raise ValueError('Connected profile evidence')
   return profiles
 
 
-def candidates(meta,plan,manifest,refine,report):
+def candidates(meta,plan,manifest,refine,report,profile_names=PROFILES):
   if not valid_refine_manifest(refine): raise ValueError('Invalid refinement manifest')
-  profiles=validate(meta,manifest,report)
+  profiles=validate(meta,manifest,report,profile_names)
   # Exact general LUT fixture consistency is required for any LUT
   # candidate, in addition to all connected numeric/mask checks.
   lut_ok=all(v==0 for row in refine['sigmoid_fixture_mismatch'].values() for v in row.values())
-  return [name for name in PROFILES if (name=='wide_prefix' or lut_ok)
+  return [name for name in profile_names if (name=='wide_prefix' or lut_ok)
           and r.passed('region32',dict(state='resident_region_passed',reference=meta,plan=plan,gpu=profiles[name]))]
 
 
-def run(target,stage,python,source,check,result,masked,failed,prior):
+def v2_ready(previous):
+  if not isinstance(previous,dict): return False
+  if (previous.get('state')!='prefix_refinement_diagnosed' or previous.get('scope')!=SCOPE
+      or previous.get('source_commit')!=p.COMMA_COMMIT or previous.get('sha256')!=p.COMMA_SHA
+      or previous.get('nbytes')!=p.COMMA_BYTES or previous.get('pinned_tinygrad_commit')!=p.TINYGRAD_COMMIT
+      or previous.get('model_identity_verified') is not True or previous.get('diagnostic_complete') is not True
+      or previous.get('candidate_region32_parity') is not False or previous.get('candidate_profiles')!=[]
+      or previous.get('region_sha256')!=q.REGION_SHA or previous.get('region_indices')!=q.INDICES
+      or any(previous.get(k) is not False for k in (*p.safety(),'whole_model_verified','backend_compatibility_verified'))):
+    return False
+  m,d,f,extra,g=(previous.get(k) for k in ('reference','plan','manifest','refine_manifest','diagnostic'))
+  if not r.valid_plan('region32',m,d) or not q.valid_manifest(m,f) or not valid_refine_manifest(extra): return False
+  if m['indices']!=q.INDICES or m['files']['region.onnx']['sha256']!=q.REGION_SHA: return False
+  if any(v for row in extra['sigmoid_fixture_mismatch'].values() for v in row.values()): return False
+  try:
+    if candidates(m,d,f,extra,g): return False
+  except ValueError: return False
+  rows=g['profiles']['sigmoid_lut_split_gemm']['patterns']
+  def clean(row):
+    return all(z['outside_tolerance']==0 and z.get('mask_mismatch',0)==0
+               and z.get('softmax_mask_nonzero',0)==0 for z in row['outputs'].values())
+  return (clean(rows['original']) and clean(rows['varied']) and not clean(rows['shifted'])
+          and rows['shifted']['outputs']['matmul']['outside_tolerance']>0)
+
+
+def run(target,stage,python,source,check,result,masked,failed,prior,previous_refinement=None):
   from openpilot.tools.jetson.comma_tinygrad_smoke import run_child,extract_source,compiler_inventory
   if not r.expansion_ready(masked) or not q.mismatch_ready(failed) or not prior_ready(prior):
     raise ValueError('Exact successful masked suite, failed expansion and completed propagation required')
+  second_pass=previous_refinement is not None
+  if second_pass and not v2_ready(previous_refinement):
+    raise ValueError('Exact completed first refinement with two passing patterns required')
   result.update(region_sha256=q.REGION_SHA,region_indices=q.INDICES,diagnostic_complete=False,
                 candidate_region32_parity=False,candidate_profiles=[])
   clang=compiler_inventory()['compiler_executables'].get('clang')
@@ -252,6 +312,10 @@ def run(target,stage,python,source,check,result,masked,failed,prior):
       or meta['files']!=prior['reference']['files'] or plan!=prior['plan']
       or manifest!=prior['manifest'] or not q.valid_manifest(meta,manifest) or not valid_refine_manifest(refine)):
     raise ValueError('Exact prior region/manifest not reproduced')
+  if second_pass and (meta['files']!=previous_refinement['reference']['files']
+      or plan!=previous_refinement['plan'] or manifest!=previous_refinement['manifest']
+      or refine!=previous_refinement['refine_manifest']):
+    raise ValueError('Exact first refinement fixtures not reproduced')
   for files in (meta['files'],manifest['files'],refine['files']):
     for name,info in files.items():
       f=stage/name
@@ -263,11 +327,12 @@ def run(target,stage,python,source,check,result,masked,failed,prior):
   run_child(['/usr/bin/git','-C',str(source),'archive','--format=tar',p.TINYGRAD_COMMIT,'tinygrad'],archive,stage,check)
   extract_source(archive,stage)
   out=stage/'prefix-refinement-gpu.json'
-  run_child([str(python),'-I','-B','-S','-c',GPU_WORKER,str(stage),str(r.WARMUPS),str(r.SAMPLES),
+  run_child([str(python),'-I','-B','-S','-c',GPU_WORKER_V2 if second_pass else GPU_WORKER,str(stage),str(r.WARMUPS),str(r.SAMPLES),
              str(p.ATOL),str(p.RTOL),str(p.FP16_ATOL),str(p.FP16_RTOL)],out,stage,check,
             max_bytes=q.REPORT_LIMIT,profile='host-clang',clang=clang)
   diagnostic=json.loads(out.read_text())
-  passing=candidates(meta,plan,manifest,refine,diagnostic)
+  profile_names=V2_PROFILES if second_pass else PROFILES
+  passing=candidates(meta,plan,manifest,refine,diagnostic,profile_names)
   check()
-  result.update(state='prefix_refinement_diagnosed',diagnostic_complete=True,diagnostic=diagnostic,
+  result.update(state='prefix_refinement_v2_diagnosed' if second_pass else 'prefix_refinement_diagnosed',diagnostic_complete=True,diagnostic=diagnostic,
                 candidate_profiles=passing,candidate_region32_parity=bool(passing))

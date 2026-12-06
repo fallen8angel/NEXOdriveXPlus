@@ -611,51 +611,58 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
           for pattern,rows in diag['local'].items()}
     research['comma_onnx_propagation_record']=item
   from openpilot.tools.jetson import comma_onnx_refine
-  refine_path=root / 'cache' / comma_onnx_refine.RECEIPT
-  refine=record(refine_path,1048576) if not refine_path.is_symlink() and refine_path.is_file() else {}
-  if (refine.get('scope')==comma_onnx_refine.SCOPE and refine.get('source_commit')==COMMA_COMMIT
-      and refine.get('sha256')==COMMA_SHA and refine.get('nbytes')==COMMA_BYTES
-      and refine.get('pinned_tinygrad_commit')==TINYGRAD_COMMIT
-      and all(refine.get(k) is False for k in ('production_activation_allowed','vehicle_control_enabled',
-             'production_engine_published','gpu_inference_verified','gpu_parity_verified',
-             'whole_model_verified','backend_compatibility_verified'))):
-    item=dict(state=refine.get('state'),error=refine.get('error'),diagnostic_complete=False,candidate_profiles=[])
-    meta,plan,manifest=(refine.get(k) for k in ('reference','plan','manifest'))
-    diag=refine.get('diagnostic')
-    extra=refine.get('refine_manifest')
-    if (refine.get('model_identity_verified') is True
-        and refine.get('region_sha256')==comma_onnx_propagation.REGION_SHA
-        and refine.get('region_indices')==comma_onnx_propagation.INDICES
-        and comma_onnx_resident.valid_plan('region32',meta,plan)
-        and meta['files']['region.onnx']['sha256']==comma_onnx_propagation.REGION_SHA
-        and comma_onnx_propagation.valid_manifest(meta,manifest)):
-      try:
-        passing=comma_onnx_refine.candidates(meta,plan,manifest,extra,diag)
-      except ValueError:
-        passing=None
-      if passing is not None:
-        item.update(diagnostic_complete=(refine.get('state')=='prefix_refinement_diagnosed'
-                    and refine.get('diagnostic_complete') is True and refine.get('candidate_profiles')==passing
-                    and refine.get('candidate_region32_parity') is bool(passing)),
-                    candidate_profiles=passing,profiles={},sigmoid_fixture_mismatch=extra['sigmoid_fixture_mismatch'])
-        for name,g in diag['profiles'].items():
-          item['profiles'][name]={pattern:dict(compute_mean_ms=row['compute_mean_ms'],
-            outside_tolerance=sum(m['outside_tolerance'] for m in row['outputs'].values()),
-            mask_mismatch=sum(m.get('mask_mismatch',0) for m in row['outputs'].values()),
-            softmax_mask_nonzero=sum(m.get('softmax_mask_nonzero',0) for m in row['outputs'].values()),
-            first_outside=next((spec['name'] for spec in meta['outputs']
-                                if row['outputs'][spec['name']]['outside_tolerance']),None))
-            for pattern,row in g['patterns'].items()}
-        item['same_input']={pattern:{i:{profile:sum(m['exact_mismatch'] for m in outputs.values())
-          for profile,outputs in variants.items()} for i,variants in rows.items()}
-          for pattern,rows in diag['local'].items()}
-    research['comma_onnx_refine_record']=item
+  for filename,scope,profiles,complete_state,key in (
+      (comma_onnx_refine.RECEIPT,comma_onnx_refine.SCOPE,comma_onnx_refine.PROFILES,
+       'prefix_refinement_diagnosed','comma_onnx_refine_record'),
+      (comma_onnx_refine.V2_RECEIPT,comma_onnx_refine.V2_SCOPE,comma_onnx_refine.V2_PROFILES,
+       'prefix_refinement_v2_diagnosed','comma_onnx_refine_v2_record')):
+    refine_path=root / 'cache' / filename
+    refine=record(refine_path,1048576) if not refine_path.is_symlink() and refine_path.is_file() else {}
+    if (refine.get('scope')==scope and refine.get('source_commit')==COMMA_COMMIT
+        and refine.get('sha256')==COMMA_SHA and refine.get('nbytes')==COMMA_BYTES
+        and refine.get('pinned_tinygrad_commit')==TINYGRAD_COMMIT
+        and all(refine.get(k) is False for k in ('production_activation_allowed','vehicle_control_enabled',
+               'production_engine_published','gpu_inference_verified','gpu_parity_verified',
+               'whole_model_verified','backend_compatibility_verified'))):
+      item=dict(state=refine.get('state'),error=refine.get('error'),diagnostic_complete=False,candidate_profiles=[])
+      meta,plan,manifest=(refine.get(k) for k in ('reference','plan','manifest'))
+      diag=refine.get('diagnostic')
+      extra=refine.get('refine_manifest')
+      if (refine.get('model_identity_verified') is True
+          and refine.get('region_sha256')==comma_onnx_propagation.REGION_SHA
+          and refine.get('region_indices')==comma_onnx_propagation.INDICES
+          and comma_onnx_resident.valid_plan('region32',meta,plan)
+          and meta['files']['region.onnx']['sha256']==comma_onnx_propagation.REGION_SHA
+          and comma_onnx_propagation.valid_manifest(meta,manifest)):
+        try:
+          passing=comma_onnx_refine.candidates(meta,plan,manifest,extra,diag,profiles)
+        except ValueError:
+          passing=None
+        if passing is not None:
+          item.update(diagnostic_complete=(refine.get('state')==complete_state
+                      and refine.get('diagnostic_complete') is True and refine.get('candidate_profiles')==passing
+                      and refine.get('candidate_region32_parity') is bool(passing)),
+                      candidate_profiles=passing,profiles={},sigmoid_fixture_mismatch=extra['sigmoid_fixture_mismatch'])
+          for name,g in diag['profiles'].items():
+            item['profiles'][name]={pattern:dict(compute_mean_ms=row['compute_mean_ms'],
+              outside_tolerance=sum(m['outside_tolerance'] for m in row['outputs'].values()),
+              mask_mismatch=sum(m.get('mask_mismatch',0) for m in row['outputs'].values()),
+              softmax_mask_nonzero=sum(m.get('softmax_mask_nonzero',0) for m in row['outputs'].values()),
+              first_outside=next((spec['name'] for spec in meta['outputs']
+                                  if row['outputs'][spec['name']]['outside_tolerance']),None))
+              for pattern,row in g['patterns'].items()}
+          item['same_input']={pattern:{i:{profile:sum(m['exact_mismatch'] for m in outputs.values())
+            for profile,outputs in variants.items()} for i,variants in rows.items()}
+            for pattern,rows in diag['local'].items()}
+      research[key]=item
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,
           'automatic_update': automatic_update_state(service, timer, record(run_dir / 'nexo-automatic-deferred.json')),
           'clock': clock,
-          'ncm': {**{k: network.get(k) for k in ('interface', 'configured_interface', 'first_ready_delay_s', 'ready_recoveries', 'error')},
+          'ncm': {**{k: network.get(k) for k in ('interface', 'configured_interface', 'first_ready_delay_s', 'ready_recoveries', 'error',
+                    'interface_index', 'carrier', 'carrier_loss_observations', 'interface_changes',
+                    'ready_duration_s', 'outage_duration_s', 'last_outage_s')},
                   'state': network.get('state') if network_age is not None and network_age < 8 else 'unconfirmed',
                   'age_s': network_age},
           'hud': {'boot_panel_write_age_s': boot_age, 'boot_panel_recent_write': boot_age is not None and boot_age < 12,
