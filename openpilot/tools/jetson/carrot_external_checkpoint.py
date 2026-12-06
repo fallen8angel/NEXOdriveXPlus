@@ -89,6 +89,16 @@ class Checkpoint:
     except (OSError, ValueError):
       return None
 
+  @staticmethod
+  def reusable(role, result):
+    if not isinstance(result, dict) or result.get('gpu_build_authorized') is not False:
+      return False
+    if role == 'split_three_replay':
+      return result.get('anchor_exact') is True and bool(result.get('same_input')) and bool(result.get('recurrent'))
+    if role.startswith('split_focus_') or role.startswith('split_refine_probe_'):
+      return result.get('state') == 'measured' and result.get('controls_exact') is True
+    return result.get('state') == 'measured' and bool(result.get('same_input')) and bool(result.get('recurrent'))
+
   def get(self, role):
     key = self.key(role)
     entry = self.entries.get(role, {})
@@ -96,7 +106,7 @@ class Checkpoint:
     if not key or entry.get('key') != key or not isinstance(result, dict):
       return None
     try:
-      if entry.get('sha256') != canonical(result) or result.get('gpu_build_authorized') is not False:
+      if entry.get('sha256') != canonical(result) or not self.reusable(role, result):
         return None
     except (TypeError, ValueError):
       return None
@@ -105,7 +115,7 @@ class Checkpoint:
 
   def put(self, role, result):
     key = self.key(role)
-    if not key or not result or result.get('gpu_build_authorized') is not False:
+    if not key or not self.reusable(role, result):
       return
     try:
       entry = {'key': key, 'result': result, 'sha256': canonical(result)}
