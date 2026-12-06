@@ -389,6 +389,8 @@ async function refresh(){
     if(d.hud_service_state)$('service').textContent='HUD · '+d.hud_service_state;
     $('frame').textContent='송신 '+(d.camera_tx_recent?'확인':'기록 없음')+' · 수신 '+(d.camera_rx_recent?'확인':'기록 없음');
     $('recentStages').textContent+=' · HUD 렌더러 '+(d.hud_pipeline?.renderer_stage||'상태 미확인')+' / PID '+(d.hud_pipeline?.renderer_pid??'미확인')+' · 패널 쓰기 '+fmt(d.hud_output_reported);
+    if(d.hud_state_health)$('recentStages').textContent+=' · STATE '+({fresh:d.hud_state_receipt_confirmed?'최근 HUD 수신 확인':'응답 수신 · HUD 확인 만료',reply_unconfirmed:'응답 수신 · HUD 미확인',delayed_unconfirmed:'응답 지연 · HUD 미확인',reconnecting:'재연결 중',unconfirmed:'확인 대기',unavailable:'확인 불가'}[d.hud_state_health]||'확인 대기')+
+      (d.hud_state_reply_age_s!=null?' · 최근 응답 '+d.hud_state_reply_age_s.toFixed(2)+'초 전':'');
     if(d.clock_sync)$('recentStages').textContent+=' · 시각 동기화 '+[d.clock_sync.status,d.clock_sync.reason].filter(Boolean).join(' / ');
     if(enabledWaiting||(local.enabled===true&&local.usb_admin_up===false))
       $('usb').textContent=(d.stages||[]).find(stage=>stage.id==='usb')?.detail||'USB 상태 확인 대기';

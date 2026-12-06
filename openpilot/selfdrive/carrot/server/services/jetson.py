@@ -88,6 +88,8 @@ def snapshot(state, now=None):
   if fresh(ncm_display, now, 1) and ncm_display.get('state') == 'connected':
     reply_age = age(ncm_display.get('last_peer_rx_mono'), now)
     peer = ncm_display.get('peer') if isinstance(ncm_display.get('peer'), dict) else {}
+    if ncm_display.get('state_health') == 'delayed_unconfirmed':
+      peer = {}  # Never promote an old panel report while waiting for a late reply.
     rx, capture = peer.get('camera_rx_age_s'), peer.get('camera_capture_age_s')
     camera = {}
     if reply_age is not None and reply_age < 2 and finite(rx) and finite(capture) and min(rx, capture) >= 0:
@@ -99,7 +101,7 @@ def snapshot(state, now=None):
     hud_service = (service.get('ActiveState') if isinstance(service, dict) and service.get('available')
                    and reply_age is not None and reply_age < 2 else None)
     candidates.append(('usb', {'usb_connected': True, 'comma_connected': True, 'hud_service_state': hud_service, **camera,
-                               'protocol': 'nexo-ncm-display-v1', 'host_telemetry': ncm_display.get('peer', {}),
+                               'protocol': 'nexo-ncm-display-v1', 'host_telemetry': peer,
                                'ip': '192.168.100.250', 'model_ready': False, 'model_active': False,
                                **{k: ncm_display[k] for k in ('last_hud_tx_mono', 'last_navi_tx_mono', 'hud_bytes', 'hud_send_ms',
                                                              'hud_enabled', 'display_error', 'capability_negotiated',
@@ -202,6 +204,17 @@ def snapshot(state, now=None):
   if not connected:
     combined = {'state': state_name, 'last_error': error, 'usb_speed': usb['speed'], 'usb3': usb['usb3']}
   deltas = [c[3] for c in candidates] or last_receive
+  # A live local sender is not proof of a fresh Jetson STATE reply.
+  state_health = 'unavailable'
+  if fresh(ncm_display, now, 1) and ncm_display.get('state') == 'connected':
+    state_health = ncm_display.get('state_health')
+    if state_health not in ('fresh', 'reply_unconfirmed', 'delayed_unconfirmed'):
+      state_health = 'unconfirmed'
+  elif fresh(ncm_display, now, 1) and ncm_display.get('state') == 'retrying':
+    state_health = 'reconnecting'
+  details['hud_state_health'] = state_health
+  details['hud_state_reply_age_s'] = age(ncm_display.get('last_peer_rx_mono'), now) if state_health not in ('unavailable', 'reconnecting') else None
+  details['hud_state_receipt_confirmed'] = state_health == 'fresh' and ncm_display.get('hud_rx_confirmed') is True
   return {'connected': connected, 'display_hello_verified': display_hello, 'state': state_name, 'status': combined, **details,
           'age_ms': int(min(deltas) * 1000) if deltas else None,
           'native_link': {'state': link.get('state', 'unavailable'), 'model': link.get('model', ''),

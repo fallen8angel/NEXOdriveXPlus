@@ -72,7 +72,7 @@ class HudTx:
       if len(self.queue) >= 3:
         raise LinkError('HUD transmit queue overflow')
     self.queue.append(dict(kind=kind, seq=seq, raw=raw, flags=flags, produced=produced,
-                           queued=now, deadline=min(now + .3, produced + .3)))
+                           queued=now, deadline=now + 1. if kind == P.Msg.STATE_REQ else min(now + .3, produced + .3)))
     if kind == P.Msg.STATE_REQ:
       self.state_wire = {'seq': seq, 'state': 'queued', 'at': now}
       self.status['state_wire'] = dict(self.state_wire)
@@ -90,7 +90,7 @@ class HudTx:
         or any(item['kind'] == P.Msg.STATE_REQ for item in items)):
       return False
     # A short normal burst should finish without losing HUD or media.
-    if now - min(items[0]['queued'], self.state_wait_since) < .1:
+    if now - min(items[0]['queued'], self.state_wait_since) < .05:
       return False
     # Every discarded frame is wholly unsent. Later sequence numbers may
     # skip these frames; a partially written message must finish or close.
@@ -154,7 +154,8 @@ class HudTx:
           self.active = None
           self._drop_unsent(item)
           continue
-        self._fail(LinkError('HUD partial message freshness deadline expired'), 'partial_send_expired')
+        reason = 'STATE partial control deadline expired' if item['kind'] == P.Msg.STATE_REQ else 'HUD partial message freshness deadline expired'
+        self._fail(LinkError(reason), 'partial_send_expired')
       try:
         readable, writable, _ = select.select([self.sock], [self.sock], [], 0)
         self.last_send['rx_readable'] = bool(readable)

@@ -25,11 +25,14 @@ HELLO_TIMEOUT = 3.
 IDLE_TIMEOUT = 5.
 # Display-only transport must reconnect promptly after a transient USB-NCM
 # dropout. Never shorten the separate model/inference owner's retry policy.
-MAX_HUD_RECONNECT_DELAY = 8.
+MAX_HUD_RECONNECT_DELAY = 2.
+STATE_FRESHNESS_S = .5
+STATE_RESPONSE_HARD_S = 2.5
+STATE_NO_PROGRESS_S = 3.
 
 
 def hud_reconnect_delay(failures):
-  return min(MAX_HUD_RECONNECT_DELAY, 2 ** min(max(0, failures), 3))
+  return min(MAX_HUD_RECONNECT_DELAY, .5 * 2 ** min(max(0, failures), 2))
 
 log = logging.getLogger(__name__)
 _diagnostic_events = deque(maxlen=32)
@@ -370,15 +373,38 @@ class HudReceipt:
 
 
 class StatePoll:
-  """Display-only STATE replies must not stop 10 Hz HUD writes for 500 ms."""
+  """Separate STATE evidence freshness from bounded TCP liveness."""
   def __init__(self, client, clock):
     self.client, self.clock = client, clock
     self.pending = None
     self.next_request = 0.
     self.consecutive_unsent = 0
+    self.last_reply_at = None
+    self.wait_started = None
+    self.soft_expired = False
+    # StatePoll also supports standalone/legacy clients without a publisher.
+    if not isinstance(getattr(client, 'hud_source_status', None), dict):
+      client.hud_source_status = {}
+
+  def mark_delayed(self, receipt):
+    # Do not renew a receipt or present cached peer/panel status as current.
+    receipt.fresh_for = 0.
+    self.client.last_state = None
+    status = self.client.hud_source_status
+    if not self.soft_expired:
+      status['state_soft_expiries'] = status.get('state_soft_expiries', 0) + 1
+    self.soft_expired = True
+    status['state_health'] = 'delayed_unconfirmed'
 
   def poll(self, receipt):
     now = self.clock()
+    if self.wait_started is None:
+      self.wait_started = now
+    if now - self.wait_started >= STATE_NO_PROGRESS_S:
+      self.mark_delayed(receipt)
+      raise TimeoutError('NCM display STATE no progress hard deadline')
+    if now - self.wait_started >= STATE_FRESHNESS_S:
+      self.mark_delayed(receipt)
     if self.pending is None and now >= self.next_request:
       if receipt.deferred and hasattr(self.client.t, 'prepare_state'):
         if not self.client.t.prepare_state():
@@ -408,18 +434,20 @@ class StatePoll:
         self.client.hud_source_status['state_unsent_drops'] = self.client.hud_source_status.get('state_unsent_drops', 0) + 1
         self.consecutive_unsent += 1
         if self.consecutive_unsent >= 3:
-          raise TimeoutError('NCM display STATE repeatedly expired before wire send')
+          self.mark_delayed(receipt)
         return None
       if wire['state'] == 'queued':
-        if now - started >= .5:
-          raise TimeoutError('NCM display STATE transmit stalled')
+        if now - started >= STATE_FRESHNESS_S:
+          self.mark_delayed(receipt)
         return None
       if wire['state'] != 'sent':
         raise ValueError('Invalid NCM display STATE wire state')
       self.client.hud_source_status['state_queue_ms'] = (wire['at'] - started) * 1000
       expected, started = wire['hud_seq'], wire['at']
-    if now - started >= .5:
-      raise TimeoutError('NCM display STATE response deadline expired')
+    if now - started >= STATE_FRESHNESS_S:
+      self.mark_delayed(receipt)
+    if now - started >= STATE_RESPONSE_HARD_S:
+      raise TimeoutError('NCM display STATE response hard deadline expired')
     try:
       msg = self.client.t.recv(timeout=.001)
     except LinkTimeout:
@@ -430,7 +458,18 @@ class StatePoll:
     received = receipt.check(state, expected)
     self.pending = None
     self.consecutive_unsent = 0
-    self.client.last_state = state
+    finished = self.clock()
+    late = finished - started >= STATE_FRESHNESS_S
+    self.last_reply_at = finished
+    self.wait_started = finished
+    if late:
+      self.mark_delayed(receipt)
+      received = False
+      self.client.hud_source_status['state_late_replies'] = self.client.hud_source_status.get('state_late_replies', 0) + 1
+    else:
+      self.soft_expired = False
+      self.client.last_state = state
+      self.client.hud_source_status['state_health'] = 'fresh' if received else 'reply_unconfirmed'
     stamp = state.get('jetson_state_mono')
     if receipt.deferred and type(stamp) in (int, float) and math.isfinite(stamp):
       if (state.get('hud_clock_recovery_pending') is True
@@ -439,7 +478,7 @@ class StatePoll:
           and hasattr(self.client.t, 'clock_samples')):
         self.client.t.clock_samples.clear()
       self.client.t.observe_reply_clock(stamp, self.clock())
-    return received, started, self.clock()
+    return received, started, finished
 
 
 def send_session(client, publisher, running, clock=time.monotonic, sleep=time.sleep):
@@ -530,7 +569,7 @@ def main():
         if publisher is None:
           publisher = DisplayPublisher(standalone=True)
         publisher.last_sent, publisher.next_hud = 0., 0.
-        for key in ('last_hud_tx_mono', 'hud_send_ms', 'state_rtt_ms', 'hud_source_age_s', 'connection_id', 'state_wire', 'state_queue_ms', 'state_unsent_drops', 'state_backpressure_skips'):
+        for key in ('last_hud_tx_mono', 'hud_send_ms', 'state_rtt_ms', 'hud_source_age_s', 'connection_id', 'state_wire', 'state_queue_ms', 'state_unsent_drops', 'state_backpressure_skips', 'state_soft_expiries', 'state_late_replies', 'state_health'):
           publisher.status.pop(key, None)
         send_session(client, publisher, running)
       except Exception as error:

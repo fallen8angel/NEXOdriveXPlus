@@ -177,7 +177,19 @@ def test_state_deadline_and_wrong_reply_do_not_reuse_session():
   receipt = ncm_display.HudReceipt(client.t, True)
   assert poll.poll(receipt) is None
   now[0] = 100.5
-  with pytest.raises(TimeoutError, match='STATE response'):
+  assert poll.poll(receipt) is None
+  assert receipt.fresh_for == 0.
+  assert client.hud_source_status['state_health'] == 'delayed_unconfirmed'
+  assert client.last_state is None
+  now[0] = 102.5
+  with pytest.raises(TimeoutError, match='STATE response hard deadline'):
+    poll.poll(receipt)
+  # A late or incorrect sequence must not be accepted as another poll.
+  now[0] = 100.
+  poll = ncm_display.StatePoll(client, lambda: now[0])
+  assert poll.poll(receipt) is None
+  client.t.recv = lambda **kw: SimpleNamespace(msg_type=ncm_display.Msg.STATE_RESP, seq=2, payload=b'{}')
+  with pytest.raises(ValueError, match='Unexpected NCM display STATE response'):
     poll.poll(receipt)
 
 

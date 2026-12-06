@@ -430,10 +430,10 @@ def test_receive_loop_releases_silent_or_partial_stream(session, handshake):
   assert now[0] <= (display.IDLE_TIMEOUT if handshake else display.HELLO_TIMEOUT) + .1
 
 
-@pytest.mark.parametrize('failures,seconds', [(0, 1), (1, 2), (2, 4), (3, 8), (5, 8), (50, 8)])
+@pytest.mark.parametrize('failures,seconds', [(0, .5), (1, 1), (2, 2), (3, 2), (5, 2), (50, 2)])
 def test_hud_only_ncm_reconnect_remains_bounded(failures, seconds):
   assert display.hud_reconnect_delay(failures) == seconds
-  assert display.MAX_HUD_RECONNECT_DELAY == 8
+  assert display.MAX_HUD_RECONNECT_DELAY == 2
 
 
 def test_display_retry_closes_previous_session_and_preserves_disabled_inference(monkeypatch):
@@ -458,7 +458,7 @@ def test_display_retry_closes_previous_session_and_preserves_disabled_inference(
   assert len(attempts) == 2 and calls.count('client closed') == 2
   assert calls.count('publisher closed') == 1  # Producer survives TCP retry.
   assert 'retrying' in calls and calls[-1] == 'disabled'
-  assert ('retry delay', 2) in calls
+  assert ('retry delay', 1) in calls
 
 
 def test_slow_state_roundtrip_is_included_in_receipt_freshness(monkeypatch):
@@ -658,3 +658,22 @@ def test_negative_clock_receipt_replaces_sender_samples():
   poll.pending = (4, 3, 99.8)
   assert poll.poll(display.HudReceipt(t, True))[0] is False
   assert list(samples) == [(100., -80.)]
+
+
+def test_7000_delayed_state_keeps_tx_separate_from_stale_panel_receipt(tmp_path, monkeypatch):
+  from openpilot.selfdrive.carrot.server.services import jetson
+  monkeypatch.setattr(jetson, 'NCM_DISPLAY_STATUS', tmp_path / 'ncm.json')
+  monkeypatch.setattr(jetson, 'DISPLAY_STATUS', tmp_path / 'legacy.json')
+  monkeypatch.setattr(jetson, 'LINK_STATUS', ())
+  monkeypatch.setattr(jetson, 'MODEL_STATUS', ())
+  monkeypatch.setattr(jetson, 'UDC_ROOT', tmp_path / 'udc')
+  jetson.NCM_DISPLAY_STATUS.write_text(json.dumps({
+    'updated': 100., 'state': 'connected', 'last_hud_tx_mono': 100.,
+    'last_peer_rx_mono': 99., 'hello_complete': True, 'hud_enabled': True,
+    'state_health': 'delayed_unconfirmed', 'hud_rx_confirmed': True,
+    'peer': {'telemetry': {'carrot_hud_connected': True}}}))
+  value = jetson.snapshot({}, now=100.1)
+  assert value['hud_tx_recent']
+  assert value['hud_state_health'] == 'delayed_unconfirmed'
+  assert value['hud_state_receipt_confirmed'] is False
+  assert value['hud_output_reported'] is None
