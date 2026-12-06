@@ -658,3 +658,22 @@ def test_negative_clock_receipt_replaces_sender_samples():
   poll.pending = (4, 3, 99.8)
   assert poll.poll(display.HudReceipt(t, True))[0] is False
   assert list(samples) == [(100., -80.)]
+
+
+def test_7000_delayed_state_keeps_tx_separate_from_stale_panel_receipt(tmp_path, monkeypatch):
+  from openpilot.selfdrive.carrot.server.services import jetson
+  monkeypatch.setattr(jetson, 'NCM_DISPLAY_STATUS', tmp_path / 'ncm.json')
+  monkeypatch.setattr(jetson, 'DISPLAY_STATUS', tmp_path / 'legacy.json')
+  monkeypatch.setattr(jetson, 'LINK_STATUS', ())
+  monkeypatch.setattr(jetson, 'MODEL_STATUS', ())
+  monkeypatch.setattr(jetson, 'UDC_ROOT', tmp_path / 'udc')
+  jetson.NCM_DISPLAY_STATUS.write_text(json.dumps({
+    'updated': 100., 'state': 'connected', 'last_hud_tx_mono': 100.,
+    'last_peer_rx_mono': 99., 'hello_complete': True, 'hud_enabled': True,
+    'state_health': 'delayed_unconfirmed', 'hud_rx_confirmed': True,
+    'peer': {'telemetry': {'carrot_hud_connected': True}}}))
+  value = jetson.snapshot({}, now=100.1)
+  assert value['hud_tx_recent']
+  assert value['hud_state_health'] == 'delayed_unconfirmed'
+  assert value['hud_state_receipt_confirmed'] is False
+  assert value['hud_output_reported'] is None
