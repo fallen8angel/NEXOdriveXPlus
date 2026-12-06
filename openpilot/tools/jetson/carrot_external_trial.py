@@ -164,7 +164,21 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
       if frame == 0 or (frame + 1) % 10 == 0 or frame + 1 == frames:
         save_json(stage / 'candidate-progress.json', {'stage': role, 'frames_completed': frame + 1, 'total': frames})
 
-    if role == 'verify_plan':
+    if role.startswith('split_'):
+      from openpilot.tools.jetson import carrot_external_split as split
+      if role == 'split_contract':
+        result = split.prepare_contract(stage, spec)
+      elif role in ('split_extract_left', 'split_extract_right'):
+        result = split.extract_side(stage, role.rsplit('_', 1)[1])
+      elif role == 'split_cpu':
+        result = split.cpu_replay(stage, spec, frames, progress)
+      elif role in ('split_build_left', 'split_build_right'):
+        result = split.build_half(release, stage, role.rsplit('_', 1)[1])
+      elif role == 'split_gpu':
+        result = split.gpu_replay(stage, spec, frames, progress)
+      else:
+        raise ValueError('Unknown split research phase')
+    elif role == 'verify_plan':
       from openpilot.tools.jetson.carrot_external_plan import import_reviewed
       result = import_reviewed(stage.parent.parent, stage, source, spec, *reviewed_plan)
     elif role in ('cpu_reference', 'short_cpu'):
@@ -314,6 +328,10 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       snapshot_seed(root, stage)
     handoffs = {}
     roles = ('onnx_prepatch', 'parser_memory') if frames is None else PHASES
+    if cache_mode in ('split-cpu', 'split-gpu'):
+      roles = ('cpu_reference', 'onnx_prepatch', 'split_contract', 'split_extract_left', 'split_extract_right', 'split_cpu')
+      if cache_mode == 'split-gpu':
+        roles += ('split_build_left', 'split_build_right', 'split_gpu')
     if cache_mode == 'pair':
       roles = ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'gpu_replay')
     staged_replay = reviewed_plan is not None or cache_mode in ('workspace', 'native', 'native-split')
@@ -339,7 +357,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
         phase_args += (cache_mode,)
       job = multiprocessing.get_context('spawn').Process(target=_phase, args=phase_args)
       job.start()
-      if role in ('trt_cold', 'trt_build', 'parser_memory'):
+      if role in ('trt_cold', 'trt_build', 'parser_memory', 'split_build_left', 'split_build_right'):
         status['builder_pid'] = job.pid
         save_json(stage / 'result.json', status)
       job.join()
@@ -350,6 +368,12 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       if job.exitcode != 0:
         raise RuntimeError(read_report(stage / 'phase-error.json').get('error') or f'{role} exited {job.exitcode}')
       status[role] = read_report(stage / (role + '.json'))
+      if role == 'split_cpu':
+        if status[role].get('three_frame_match') is not True:
+          status.update(state='candidate_accuracy_failed', phase=role, split_cpu_match=False)
+          save_json(stage / 'result.json', status)
+          return
+        status['split_cpu_match'] = True
       if role == 'short_gpu':
         short = status[role]
         if short.get('frames') != 3 or type(short.get('outside_tolerance')) is not int:
@@ -367,7 +391,16 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
           raise RuntimeError('Cold engine completed without a usable timing cache; warm build stopped')
     if source_path(root, spec) != source:
       raise ValueError('Source changed during candidate trial')
-    if frames is None:
+    if cache_mode in ('split-cpu', 'split-gpu'):
+      status.update(split_cpu_match=True, partition_cut=340, production_activation_allowed=False)
+      if cache_mode == 'split-cpu':
+        status.update(state='external_split_cpu_complete', phase='split_cpu_complete')
+      else:
+        gpu = status['split_gpu']
+        status.update(state='candidate_short_match' if gpu.get('three_frame_match') is True else 'candidate_accuracy_failed',
+                      phase='split_gpu_complete', gpu_inference_verified=True,
+                      gpu_parity_verified=False, partition_build_verified=True)
+    elif frames is None:
       if status['parser_memory'].get('state') != 'parser_memory_probe_complete':
         raise RuntimeError('Missing completed Light speed 2 parser evidence')
       status.update(state='external_parser_memory_complete', phase='parser_memory_complete')
@@ -381,7 +414,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
                     phase='offline_replay_complete', gpu_inference_verified=True,
                     gpu_parity_verified=gpu['numerical_parity_verified'])
   except Exception as error:
-    if status['phase'] in ('trt_build', 'trt_cold') and 'stop_reason' not in status:
+    if status['phase'] in ('trt_build', 'trt_cold', 'split_build_left', 'split_build_right') and 'stop_reason' not in status:
       status['stop_reason'] = 'builder_worker_failed'
     status.update(state='failed', error=f'{type(error).__name__}: {error}'[:700])
   save_json(stage / 'result.json', status)
@@ -399,6 +432,8 @@ def main():
   mode.add_argument('--timing-cache-pair', action='store_true', help='Compare OPT3 cold and warm builds in separate scratch workers')
   mode.add_argument('--seeded-timing-cache', action='store_true', help='Three synthetic frames using a required, read-only local timing seed')
   mode.add_argument('--heap-trim-build', action='store_true', help='Three synthetic frames with one measured libc heap trim before serialization; no live weight release')
+  mode.add_argument('--split-cpu-only', action='store_true', help='Cut-340 private extraction and three-frame CPU parity only')
+  mode.add_argument('--split-gpu-trial', action='store_true', help='Cut-340 private CPU parity, independent builds and three-frame GPU replay')
   mode.add_argument('--inventory-plans', action='store_true', help='Read-only local DATA cache inventory; no TensorRT load')
   mode.add_argument('--reviewed-plan', metavar='RELATIVE_PLAN', help='Isolated replay of an independently attested plan')
   mode.add_argument('--upstream-workspace', action='store_true', help='OPT3 cold build with vendor adaptive workspace, then 3 and 140 frames')
@@ -413,7 +448,7 @@ def main():
     parser.error('--tactic128 requires a three-frame offline trial')
   if bool(args.reviewed_plan) != bool(args.provenance_sha256):
     parser.error('--reviewed-plan requires --provenance-sha256')
-  if args.tactic128 and (args.inventory_plans or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.heap_trim_build):
+  if args.tactic128 and (args.inventory_plans or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.heap_trim_build or args.split_cpu_only or args.split_gpu_trial):
     parser.error('Conflict with --tactic128')
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   if args.inventory_plans:
@@ -431,6 +466,10 @@ def main():
   cache_mode = 'existing' if args.seeded_timing_cache else 'pair' if args.timing_cache_pair else None
   if args.heap_trim_build:
     cache_mode = 'heap-trim'
+  if args.split_cpu_only:
+    cache_mode = 'split-cpu'
+  if args.split_gpu_trial:
+    cache_mode = 'split-gpu'
   if args.upstream_workspace:
     cache_mode = 'workspace'
   if args.native_builder:
@@ -443,7 +482,7 @@ def main():
                  external_parser_only=args.parser_memory_only, external_tactic128=args.tactic128, external_cache_mode=cache_mode,
                  on_progress=lambda message: print(message, flush=True))
   print(json.dumps(result, ensure_ascii=False, indent=2))
-  return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed', 'external_parser_memory_complete') else 1
+  return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed', 'external_parser_memory_complete', 'external_split_cpu_complete') else 1
 
 
 if __name__ == '__main__':
