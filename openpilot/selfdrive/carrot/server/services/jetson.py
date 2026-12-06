@@ -202,6 +202,17 @@ def snapshot(state, now=None):
   if not connected:
     combined = {'state': state_name, 'last_error': error, 'usb_speed': usb['speed'], 'usb3': usb['usb3']}
   deltas = [c[3] for c in candidates] or last_receive
+  # A live local sender is not proof of a fresh Jetson STATE reply.
+  state_health = 'unavailable'
+  if fresh(ncm_display, now, 1) and ncm_display.get('state') == 'connected':
+    state_health = ncm_display.get('state_health')
+    if state_health not in ('fresh', 'reply_unconfirmed', 'delayed_unconfirmed'):
+      state_health = 'unconfirmed'
+  elif fresh(ncm_display, now, 1) and ncm_display.get('state') == 'retrying':
+    state_health = 'reconnecting'
+  details['hud_state_health'] = state_health
+  details['hud_state_reply_age_s'] = age(ncm_display.get('last_peer_rx_mono'), now) if state_health not in ('unavailable', 'reconnecting') else None
+  details['hud_state_receipt_confirmed'] = state_health == 'fresh' and ncm_display.get('hud_rx_confirmed') is True
   return {'connected': connected, 'display_hello_verified': display_hello, 'state': state_name, 'status': combined, **details,
           'age_ms': int(min(deltas) * 1000) if deltas else None,
           'native_link': {'state': link.get('state', 'unavailable'), 'model': link.get('model', ''),
