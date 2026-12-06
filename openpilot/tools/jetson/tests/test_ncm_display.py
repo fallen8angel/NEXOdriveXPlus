@@ -640,3 +640,21 @@ def test_invalid_clock_frame_is_negative_receipt_and_recovers_on_same_stream(ses
   assert sent[-1][2]['hud_clock_reject_count'] == 2
   assert not sent[-1][2]['hud_clock_recovery_pending']
   host.close()
+
+
+def test_negative_clock_receipt_replaces_sender_samples():
+  from collections import deque
+  samples = deque([(99., 10.)], maxlen=5)
+  t = SimpleNamespace(
+    state_wire={'seq': 4, 'state': 'sent', 'at': 99.9, 'hud_seq': 3},
+    recv=lambda **kw: message(Msg.STATE_RESP, 4, {'hud_rx_seq': None,
+      'hud_rx_age': None, 'hud_clock_reject_seq': 3, 'hud_clock_recovery_pending': True,
+      'jetson_state_mono': 20.}),
+    clock_samples=samples,
+    observe_reply_clock=lambda stamp, received: samples.append((received, stamp - received)),
+    pump=lambda: None)
+  client = SimpleNamespace(t=t, hud_source_status={})
+  poll = display.StatePoll(client, lambda: 100.)
+  poll.pending = (4, 3, 99.8)
+  assert poll.poll(display.HudReceipt(t, True))[0] is False
+  assert list(samples) == [(100., -80.)]
