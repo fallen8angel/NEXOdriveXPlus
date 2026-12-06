@@ -1019,6 +1019,20 @@ $('offroadSystem').onclick=async()=>{
           lines.push('  '+name+' · 오차 초과 '+row.outside_tolerance+'/'+row.elements
             +' · 최대 절대오차 '+row.max_abs_error+' · 허용오차 대비 '+row.max_tolerance_ratio);
       }
+      const rounding=research.comma_onnx_rounding_record;
+      if(rounding){
+        lines.push('8노드 정규화 변환 시점 비교(합성 입력) · '+rounding.state
+          +' · 진단 완료 '+yes(rounding.diagnostic_complete)
+          +' · 후보 '+(rounding.candidate_profiles||[]).join(',')
+          +' · 전체 모델 미검증'+(rounding.error?' · '+rounding.error:''));
+        for(const [pattern,row] of Object.entries(rounding.patterns||{})){
+          lines.push('  '+pattern+' · CPU 단계 재현 '+JSON.stringify(row.cpu_trace_exact||{}));
+          for(const [name,p] of Object.entries(row.profiles||{}))
+            lines.push('    '+name+' · 전체 초과 '+p.outside_tolerance
+              +' · MatMul 초과 '+p.matmul.outside_tolerance+' · 최대오차 '+p.matmul.max_abs_error);
+          lines.push('    정규화 단계별 정확 불일치 '+JSON.stringify(row.trace_exact_mismatch||{}));
+        }
+      }
       const comparison=research.light2_memory_comparison;
       for(const [profile,row] of Object.entries(comparison?.records||{})){
         lines.push('Light speed 2 '+profile+' · '+row.state+' · 빌더 RSS 최대 '+mib(row.peak_builder_rss_bytes)
