@@ -289,3 +289,45 @@ def test_display_mode_is_explicit_and_boot_replayed(linux, tmp_path):
   assert 'NEXO_JETLINK_DISPLAY_ONLY=1' in next(iter(ncm.unit_files(tmp_path, display).values()))
   with pytest.raises(ValueError):
     ncm.validate({**plain, 'display_only': 'true'})
+
+
+def test_worker_records_observed_carrier_outage_and_reenumeration(linux, tmp_path, monkeypatch):
+  root = tmp_path / 'runtime'
+  path = ncm.config_path(root)
+  path.parent.mkdir(parents=True)
+  path.write_text(json.dumps(ncm.configuration(IFACE, SHA)))
+  records = []
+  original = ncm.write
+  def observe(target, value, mode=0o644):
+    if target.name == 'nexo-ncm-status.json':
+      records.append(json.loads(value))
+    original(target, value, mode)
+  monkeypatch.setattr(ncm, 'write', observe)
+  monkeypatch.setattr(ncm.signal, 'signal', lambda *a: None)
+  clock = [100.]
+  monkeypatch.setattr(ncm.time, 'monotonic', lambda: clock[0])
+  def tick(delay):
+    clock[0] += delay
+    if len(records) == 1:
+      (ncm.NET / IFACE / 'carrier').write_text('0')
+    elif len(records) == 2:
+      (ncm.NET / IFACE / 'carrier').write_text('1')
+    elif len(records) == 3:
+      (ncm.NET / IFACE / 'carrier').unlink()
+      (ncm.NET / IFACE).rmdir()
+      del linux['names'][IFACE]
+      linux['routes'] = []
+      linux['add'](IFACE, 8)
+    else:
+      path.unlink()
+  monkeypatch.setattr(ncm.time, 'sleep', tick)
+  ncm.network_loop(root)
+  assert [row['state'] for row in records] == ['ready','waiting_usb','ready','ready']
+  assert records[1]['carrier_loss_observations'] == 1
+  assert records[1]['outage_duration_s'] == 0.
+  assert records[2]['last_outage_s'] == 2.
+  assert records[2]['ready_recoveries'] == 1
+  assert records[3]['interface_changes'] == 1
+  assert records[3]['ready_recoveries'] == 2
+  assert records[3]['interface_index'] == 8
+  assert not any('systemctl' in c for c in linux['commands'])
