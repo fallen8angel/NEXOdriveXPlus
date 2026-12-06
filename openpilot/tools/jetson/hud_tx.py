@@ -25,6 +25,7 @@ class HudTx:
     self.connection_id = uuid.uuid4().hex
     self.last_hud_seq = None
     self.state_wire = None
+    self.state_wait_since = None
     self.status = {'tx_coalesced': 0, 'tx_dropped': 0}
     self.last_send = {}
 
@@ -79,19 +80,24 @@ class HudTx:
   def prepare_state(self):
     """Reserve a control poll under sustained backpressure, without reordering bytes."""
     if self.idle:
+      self.state_wait_since = None
       return True
+    now = self.clock()
+    if self.state_wait_since is None:
+      self.state_wait_since = now
     items = ([self.active] if self.active is not None else []) + self.queue
     if (self.active is not None and self.active['offset'] != 0
         or any(item['kind'] == P.Msg.STATE_REQ for item in items)):
       return False
     # A short normal burst should finish without losing HUD or media.
-    if self.clock() - items[0]['queued'] < .1:
+    if now - min(items[0]['queued'], self.state_wait_since) < .1:
       return False
     # Every discarded frame is wholly unsent. Later sequence numbers may
     # skip these frames; a partially written message must finish or close.
     for item in items:
       self._drop_unsent(item)
     self.active, self.queue = None, []
+    self.state_wait_since = None
     self.status['state_backpressure_skips'] = self.status.get('state_backpressure_skips', 0) + len(items)
     return True
 
