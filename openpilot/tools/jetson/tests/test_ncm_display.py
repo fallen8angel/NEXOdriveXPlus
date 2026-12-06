@@ -610,3 +610,33 @@ def test_close_evidence_preserves_local_role_and_wrapped_errno():
   assert result['local_port'] == 5599 and result['peer_port'] == 32000
   assert result['exceptions'][-1] == {'type': 'ConnectionResetError', 'errno': 104}
   assert result['local_close_pending'] is True
+
+
+def test_invalid_clock_frame_is_negative_receipt_and_recovers_on_same_stream(session):
+  host, sent = session
+  host.handle(message(Msg.HELLO_REQ, value={'client': {'name': 'nexo-ncm-display'}}))
+  base = {**snapshot(), 'session': 'a' * 32}
+  host.handle(message(Msg.HUD, 2, base))
+  assert display.SNAPSHOT.exists()
+  def frame(seq, floor):
+    return {**base, 'hud_link': {'connection_id': 'b' * 32, 'seq': seq,
+      'comma_produced_mono': 1., 'comma_tx_mono': 1.01, 'jetson_clock_floor': floor}}
+  host.handle(message(Msg.HUD, 3, frame(3, host.clock() + 10)))
+  assert not display.SNAPSHOT.exists()
+  host.handle(message(Msg.STATE_REQ, 4))
+  state = sent[-1][2]
+  assert state['hud_clock_reject_seq'] == 3 and state['hud_clock_recovery_pending']
+  assert state['hud_rx_seq'] is None and not state['telemetry']['hud_data_received']
+  receipt = display.HudReceipt(host.t, True)
+  assert receipt.check(state, 3) is False
+  with pytest.raises(ValueError, match='acknowledgement mismatch'):
+    receipt.check(state, 5)
+  host.handle(message(Msg.HUD, 5, frame(5, None)))
+  assert not display.SNAPSHOT.exists()
+  host.handle(message(Msg.HUD, 6, frame(6, host.clock() - 1.1)))
+  assert display.SNAPSHOT.exists()
+  host.handle(message(Msg.STATE_REQ, 7))
+  assert receipt.check(sent[-1][2], 6)
+  assert sent[-1][2]['hud_clock_reject_count'] == 2
+  assert not sent[-1][2]['hud_clock_recovery_pending']
+  host.close()
