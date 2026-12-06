@@ -348,7 +348,14 @@ def promotion_compare(stage, spec, frames, progress, cut):
 
 
 def report(status):
-  cuts = []
+  native = status.get('split_diag_native', {})
+  survey = (status.get('split_contract') or {}).get('alternative_cut_survey', [])
+  base = next((row for row in survey if row.get('cut_after_nodes') == CUT), {})
+  cuts = [{'cut': CUT, 'state': 'measured' if native else 'unverified',
+           'weight_bytes': [base.get('left_weight_serialized_bytes'), base.get('right_weight_serialized_bytes')],
+           'same_input_outside': (native.get('split_vs_raw') or {}).get('outside_tolerance'),
+           'recurrent_outside': (native.get('independent_recurrence_vs_raw') or {}).get('outside_tolerance'),
+           'build_memory_measured': False}]
   for cut in CUTS:
     result = status.get(f'split_refine_replay_{cut}', {})
     sides = [status.get(f'split_refine_cut_{cut}_{side}', {}) for side in ('left', 'right')]
