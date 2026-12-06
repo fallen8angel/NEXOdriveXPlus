@@ -236,6 +236,16 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
     return round(now - stamp, 3) if type(stamp) in (float, int) and 0 <= stamp <= now else None
 
   boot_age, hud_age, network_age = age(boot), age(supervisor), age(network)
+  expected_worker = None
+  try:
+    with (root / 'current/openpilot/tools/jetson/protected_ncm.py').open('rb') as source:
+      data = source.read(256 * 1024 + 1)
+    if len(data) <= 256 * 1024:
+      expected_worker = hashlib.sha256(data).hexdigest()
+  except OSError:
+    pass
+  live_worker = network.get('worker_sha256') if network_age is not None and network_age < 5 else None
+  worker_match = (live_worker == expected_worker if expected_worker and live_worker else None)
   display_age = age(display)
   inference_off = (display_age is not None and display_age < 5 and display.get('transport') == 'ncm-tcp'
                    and display.get('inference_enabled') is False)
@@ -670,7 +680,8 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                   'age_s': network_age,
                   'data_counters': network.get('data_counters') if network_age is not None and network_age < 8 else None,
                   'worker_sha256': network.get('worker_sha256') if network_age is not None and network_age < 8 else None,
-                  'worker_pid': network.get('worker_pid') if network_age is not None and network_age < 8 else None},
+                  'worker_pid': network.get('worker_pid') if network_age is not None and network_age < 8 else None,
+                  'worker_revision_matches_installed': worker_match},
           'hud': {'boot_panel_write_age_s': boot_age, 'boot_panel_recent_write': boot_age is not None and boot_age < 12,
                   'renderer': ('waiting_for_input' if standby else supervisor.get('state')) if live else 'unconfirmed',
                   'renderer_stage': supervisor.get('renderer_stage') if live else None,
