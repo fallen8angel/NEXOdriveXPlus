@@ -3,7 +3,9 @@ from collections import Counter
 import gc
 import math
 
-from openpilot.tools.jetson.carrot_external_split import CUT, NODE_COUNT, SplitReplay, checked_half, fixed_port
+from openpilot.tools.jetson.carrot_external_split import (
+  CUT, NODE_COUNT, SplitReplay, checked_half, fixed_port, partition_contract, extract_graph,
+)
 from openpilot.tools.jetson.carrot_external_split_diagnose import call, metrics, summary
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
 from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import digest, load_arrays, save_arrays, POLICY
@@ -131,9 +133,14 @@ def trace_replay(stage, side):
   else:
     actual_public = {name: observed[name] for name in public}
   control = metrics(baseline, actual_public)
+  anchor_exact = True
+  if side == 'whole':
+    raw = load_arrays(stage / 'ref-0.npz')
+    anchor_exact = all(v['max_abs_error'] == 0 for v in metrics(raw, baseline).values())
   save_arrays(stage / ('partb-trace-' + side + '.npz'), {name: observed[name] for name in probes})
   return {'instrumentation_control': control, 'control_match': all(v['passed'] for v in control.values()),
-          'control_exact': all(v['max_abs_error'] == 0 for v in control.values()),
+          'control_exact': anchor_exact and all(v['max_abs_error'] == 0 for v in control.values()),
+          'anchor_public_exact': anchor_exact if side == 'whole' else None,
           'frame_zero_based': 0, 'production_activation_allowed': False}
 
 
@@ -234,9 +241,10 @@ def promotion_replay(stage, spec, frames, progress):
           'gpu_build_authorized': False, 'production_activation_allowed': False}
 
 
-def report(trace, promotion, native=None):
+def report(trace, promotion, native=None, alternative=None):
   first = trace.get('first_sampled_outside')
   native = native or {}
+  alternative = alternative or {}
   return {'controls_exact': trace.get('controls_exact') is True, 'sampled_first': first,
           'probe_count': len(trace.get('probes', [])), 'exact_first_node_confirmed': False,
           'promotion_tested': promotion.get('tested') is True,
@@ -244,4 +252,79 @@ def report(trace, promotion, native=None):
           'native_recurrent_outside': (native.get('independent_recurrence_vs_raw') or {}).get('outside_tolerance'),
           'promotion_recurrent_outside': (promotion.get('recurrent') or {}).get('outside_tolerance'),
           'promotion_same_input_outside': (promotion.get('same_input') or {}).get('outside_tolerance'),
+          'alternative_cut': alternative.get('cut'),
+          'alternative_same_input_outside': (alternative.get('same_input') or {}).get('outside_tolerance'),
+          'alternative_recurrent_outside': (alternative.get('recurrent') or {}).get('outside_tolerance'),
           'gpu_build_authorized': False, 'production_activation_allowed': False}
+
+
+ALT_CUT = 426
+
+
+def alternative_extract(stage, side):
+  """Compare the next surveyed cut, without changing the reviewed 340 artifacts."""
+  import onnx
+  from openpilot.tools.jetson.nexo_n16_diagnostics import save_json
+  if side not in ('left', 'right'):
+    raise ValueError('Invalid alternative side')
+  source = stage / 'split-inferred.onnx'
+  primary = read_report(stage / 'split_contract.json')
+  if (primary.get('cut') != CUT or primary.get('nodes') != NODE_COUNT
+      or digest(source) != primary.get('inferred_sha256')):
+    raise ValueError('Alternative source identity changed')
+  model = onnx.load(str(source), load_external_data=False)
+  contract = partition_contract(model.graph, ALT_CUT)
+  if (contract['nodes'] != NODE_COUNT or len(contract['boundary']) != 6
+      or set(contract['public_left']) != set(primary['public_left'])
+      or set(contract['public_right']) != set(primary['public_right'])):
+    raise ValueError('Alternative cut contract changed')
+  contract_path = stage / 'partb-alt-contract.json'
+  if side == 'left':
+    if contract_path.exists():
+      raise ValueError('Alternative contract exists')
+    save_json(contract_path, contract)
+  elif read_report(contract_path) != contract:
+    raise ValueError('Alternative sides disagree')
+  ports = extract_graph(model, contract, side)
+  target = stage / ('partb-alt-' + side + '.onnx')
+  if target.exists():
+    raise ValueError('Alternative model exists')
+  onnx.save(model, str(target))
+  del model
+  gc.collect()
+  onnx.checker.check_model(str(target), full_check=False)
+  return {'cut': ALT_CUT, 'side': side, 'ports': ports, 'bytes': target.stat().st_size,
+          'sha256': digest(target), 'production_activation_allowed': False}
+
+
+def alternative_replay(stage, spec, frames, progress):
+  from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
+  from openpilot.tools.jetson.carrot_external_replay import replay
+  contract = read_report(stage / 'partb-alt-contract.json')
+  if contract.get('cut') != ALT_CUT or contract.get('nodes') != NODE_COUNT:
+    raise ValueError('Alternative contract unverified')
+  sessions = []
+  for side in ('left', 'right'):
+    path = stage / ('partb-alt-' + side + '.onnx')
+    proof = read_report(stage / ('split_partb_alt_' + side + '.json'))
+    if (proof.get('cut') != ALT_CUT or proof.get('side') != side
+        or path.stat().st_size != proof.get('bytes') or digest(path) != proof.get('sha256')):
+      raise ValueError('Alternative artifact identity changed')
+    sessions.append(cpu_session(path))
+  adapter = SplitReplay(*sessions, read_report(stage / 'ports.json'), contract)
+  same, recurrent = [], []
+  for frame in range(frames):
+    feeds = load_arrays(stage / f'diag-input-{frame}.npz')
+    actual = dict(zip((p.name for p in adapter.get_outputs()), adapter.run(None, feeds), strict=True))
+    same.append(metrics(load_arrays(stage / f'ref-{frame}.npz'), actual))
+
+  def observe(frame, values):
+    recurrent.append(metrics(load_arrays(stage / f'ref-{frame}.npz'), values))
+    progress(frame)
+
+  result = replay(adapter, spec, frames, observe)
+  if result['input_sequence_sha256'] != read_report(stage / 'cpu_reference.json')['input_sequence_sha256']:
+    raise ValueError('Alternative input sequence differs')
+  return {'cut': ALT_CUT, 'same_input': summary(same), 'recurrent': summary(recurrent),
+          'replay': result, 'policy': POLICY, 'gpu_build_authorized': False,
+          'production_activation_allowed': False}
