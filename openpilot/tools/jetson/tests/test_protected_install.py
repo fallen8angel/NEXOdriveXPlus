@@ -39,6 +39,7 @@ def test_display_only_install_keeps_carrot_model_and_rollback(device, ncm_device
   installer.install(archive, bundle(archive), config)
   status = json.loads((root / 'updates/nexo-install-status.json').read_text())
   assert status['state'] == 'display_only_installed' and not status['synthetic_inference']
+  assert status['ncm_worker_revision']['state'] == 'reboot_required'
   assert not status['physical_hud_verified'] and not status['vehicle_inference_verified']
   assert helper.load(root)['display_only'] and (root / 'cache/last-loaded.json').read_bytes() == old_metadata
   assert (root / 'updater/nexo_protected.py').read_bytes() == Path(installer.__file__).read_bytes()
@@ -313,7 +314,8 @@ def ncm_device(device, monkeypatch):
                            check_service_prerequisites=lambda *a: None,
                            activate=lambda target, **kw: actions.append(('activate', kw)),
                            deactivate=lambda target: actions.append(('deactivate', {})),
-                           check_listener=lambda: actions.append(('listener', {})))
+                           check_listener=lambda: actions.append(('listener', {})),
+                           worker_revision_status=lambda root: {'state': 'reboot_required', 'verified': False})
   monkeypatch.setattr(installer, 'ncm_helper', lambda: helper)
   def probe(release):
     assert not services[0]

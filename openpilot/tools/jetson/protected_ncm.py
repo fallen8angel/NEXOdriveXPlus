@@ -468,7 +468,7 @@ def check_listener(timeout=30):
 # data integrity; counters are cumulative driver observations, not packet loss.
 NCM_COUNTERS = ('rx_packets', 'rx_errors', 'rx_dropped', 'rx_length_errors',
                 'rx_crc_errors', 'rx_frame_errors', 'rx_fifo_errors',
-                'rx_over_errors', 'tx_packets', 'tx_errors', 'tx_dropped')
+                'rx_over_errors', 'tx_packets', 'tx_errors', 'tx_dropped', 'rx_bytes', 'tx_bytes')
 
 
 def ncm_counter_sample(status, previous, now):
@@ -532,11 +532,40 @@ def ncm_counter_sample(status, previous, now):
     return {**result, 'state': 'counter_reset'}
   delta = {k: values[k] - old[k] for k in sorted(common)}
   return {**result, 'state': 'rx_errors_increasing' if delta['rx_errors'] else 'no_new_rx_errors',
-          'interval_s': elapsed, 'delta': delta, 'rx_errors_per_s': delta['rx_errors'] / elapsed}
+          'interval_s': elapsed, 'delta': delta, 'rx_errors_per_s': delta['rx_errors'] / elapsed,
+          'rx_bytes_per_s': delta['rx_bytes'] / elapsed if 'rx_bytes' in delta else None,
+          'tx_bytes_per_s': delta['tx_bytes'] / elapsed if 'tx_bytes' in delta else None}
+
+
+def worker_source_digest():
+  # Capture once per process, before a later update can replace the bridge.
+  try:
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+  except OSError:
+    return None
+
+
+def worker_revision_status(root=ROOT):
+  """Read-only attestation of the last live worker sample, not just its file."""
+  expected = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+  status = read_json(RUN / 'nexo-ncm-status.json', {})
+  if not isinstance(status, dict):
+    status = {}
+  age = time.monotonic() - status.get('updated', -1) if type(status.get('updated')) in (float, int) else -1
+  live = status.get('worker_sha256')
+  pid = status.get('worker_pid')
+  fresh = 0 <= age < 5 and status.get('state') == 'ready'
+  verified = fresh and live == expected and type(pid) is int and pid > 0
+  return {'state': 'verified' if verified else 'reboot_required',
+          'verified': verified, 'expected_sha256': expected,
+          'observed_sha256': live if isinstance(live, str) else None,
+          'worker_pid': pid if type(pid) is int else None,
+          'fresh': fresh}
 
 
 def network_loop(root=ROOT):
   started = time.monotonic()
+  source_digest = worker_source_digest()
   first_ready = None
   last_state = None
   last_observed = started
@@ -599,6 +628,8 @@ def network_loop(root=ROOT):
                     last_outage_s=last_outage_s)
       counters = ncm_counter_sample(status, previous_counters, now)
       status['data_counters'] = counters
+      status['worker_sha256'] = source_digest
+      status['worker_pid'] = os.getpid()
       previous_counters = counters if 'totals' in counters else None
       write(RUN / 'nexo-ncm-status.json', json.dumps(status))
       time.sleep(2)

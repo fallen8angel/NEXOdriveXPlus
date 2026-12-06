@@ -594,3 +594,19 @@ def test_panel_commands_and_suspected_gap_reach_comma_diagnostics(session, tmp_p
       'usb_command_requested', 'usb_command_requested', 'usb_reset_requested', 'usb_io_disconnect']
   assert events[0]['address'] == 7 and events[3]['command'] == 'brightness-off' and events[3]['value'] == 0
   assert all(e['at_mono'] > 0 and e['jetson_unix'] > 0 and e['pid'] > 0 for e in events)
+
+
+def test_close_evidence_preserves_local_role_and_wrapped_errno():
+  try:
+    try:
+      raise ConnectionResetError(104, 'reset')
+    except OSError as cause:
+      raise RuntimeError('receive failed') from cause
+  except RuntimeError as error:
+    sock = SimpleNamespace(getsockname=lambda: ('192.168.100.250', 5599),
+                           getpeername=lambda: ('192.168.100.127', 32000))
+    result = display.close_evidence(SimpleNamespace(sock=sock), error, 'jetson_receiver')
+  assert result['role'] == 'jetson_receiver'
+  assert result['local_port'] == 5599 and result['peer_port'] == 32000
+  assert result['exceptions'][-1] == {'type': 'ConnectionResetError', 'errno': 104}
+  assert result['local_close_pending'] is True

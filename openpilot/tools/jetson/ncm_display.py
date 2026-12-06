@@ -55,7 +55,8 @@ def publish(state, **values):
     _last_transport_error = {'time_unix': time.time(), 'detail': public_text(values['error']),
                              'domain': values.get('error_domain', 'tcp'),
                              'error_type': values.get('error_type'), 'errno': values.get('errno'),
-                             'wire_send': values.get('wire_send'), 'usb_link': values.get('usb_link')}
+                             'wire_send': values.get('wire_send'), 'usb_link': values.get('usb_link'),
+                             'close_evidence': values.get('close_evidence')}
   if state != _diagnostic_state:
     _last_observations.clear()
     if _diagnostic_state == 'connected' and state == 'retrying':
@@ -287,7 +288,11 @@ def _host_main():
         receive_session(session, LinkTimeout)
       except Exception as error:
         log.warning('NCM display session: %s', error)
-        publish('retrying', error=str(error)[:400])
+        interface = getattr(transport, 'interface', '')
+        publish('retrying', error=str(error)[:400], error_type=type(error).__name__,
+                errno=getattr(error, 'errno', None),
+                usb_link=observe_interface(interface, host=True),
+                close_evidence=close_evidence(transport, error, 'jetson_receiver'))
       finally:
         if session is not None:
           session.close()
@@ -510,6 +515,7 @@ def main():
                 usb_link=usb_link,
                 error_type=type(error).__name__, errno=getattr(error, 'errno', None),
                 reconnect_delay_s=hud_reconnect_delay(failures),
+                close_evidence=close_evidence(client.t if client is not None else None, error, 'comma_sender'),
                 **{**(publisher.status if publisher is not None else {}), 'last_hud_tx_mono': None,
                    'wire_send': getattr(client.t, 'last_send', None) if client is not None else None})
       finally:
@@ -522,17 +528,49 @@ def main():
     publish('disabled', hud_enabled=False)
 
 
-def observe_interface(interface):
+def close_evidence(transport, error, role):
+  """Local exception and socket tuple before close; never infer the RST origin."""
+  evidence = {'role': role, 'local_close_pending': transport is not None,
+              'time_unix': time.time(), 'monotonic': time.monotonic()}
+  sock = getattr(transport, 'sock', None)
+  for label, method in (('local_port', 'getsockname'), ('peer_port', 'getpeername')):
+    try:
+      endpoint = getattr(sock, method)()
+      if isinstance(endpoint, tuple) and len(endpoint) >= 2 and type(endpoint[1]) is int:
+        evidence[label] = endpoint[1]
+    except (OSError, AttributeError):
+      pass
+  chain = []
+  current = error
+  for _ in range(3):
+    if current is None:
+      break
+    chain.append({'type': type(current).__name__, 'errno': getattr(current, 'errno', None)})
+    current = current.__cause__ or current.__context__
+  evidence['exceptions'] = chain
+  return evidence
+
+
+def observe_interface(interface, host=False):
   """Read evidence, never reset/reconfigure a gadget to repair TCP."""
   if not interface:
     try:
-      interface = ncm.comma_interface()
+      interface = ncm.host_interface(os.environ.get('NEXO_JETLINK_USB_IFACE', '')) if host else ncm.comma_interface()
     except (OSError, ncm.LinkError):
       return {'present': None, 'carrier': None}
   path = ncm.NET_CLASS / interface
   try:
-    return {'interface': interface, 'present': path.exists(),
-            'carrier': (path / 'carrier').read_text().strip()}
+    result = {'interface': interface, 'present': path.exists(),
+              'carrier': (path / 'carrier').read_text().strip()}
+    counters = {}
+    for name in ('rx_packets', 'rx_errors', 'rx_dropped', 'tx_packets', 'tx_errors', 'tx_dropped'):
+      try:
+        counters[name] = int((path / 'statistics' / name).read_text())
+      except (OSError, ValueError):
+        continue
+    if counters:
+      result['counters'] = counters
+    return result
   except OSError:
     return {'interface': interface, 'present': path.exists(), 'carrier': None}
 

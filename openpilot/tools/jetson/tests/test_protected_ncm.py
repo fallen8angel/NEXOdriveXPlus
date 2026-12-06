@@ -421,3 +421,39 @@ def test_ncm_data_errors_independent_of_carrier(tmp_path, monkeypatch):
   (net / 'carrier').write_text('1')
   (stats / 'rx_errors').unlink()
   assert ncm.ncm_counter_sample(status, quiet, 115.)['state'] == 'unavailable'
+
+
+def test_worker_revision_rejects_old_or_stale_worker(tmp_path, monkeypatch):
+  monkeypatch.setattr(ncm, 'RUN', tmp_path)
+  monkeypatch.setattr(ncm.time, 'monotonic', lambda: 100.)
+  path = tmp_path / 'nexo-ncm-status.json'
+  expected = ncm.worker_source_digest()
+  assert ncm.worker_revision_status()['verified'] is False
+  for digest, stamp, verified in [('a' * 64, 99., False), (expected, 90., False), (expected, 99., True)]:
+    path.write_text(json.dumps({'state': 'ready', 'updated': stamp,
+                                'worker_sha256': digest, 'worker_pid': 42}))
+    result = ncm.worker_revision_status()
+    assert result['verified'] is verified
+    assert result['state'] == ('verified' if verified else 'reboot_required')
+
+
+def test_ncm_passive_byte_rates_are_not_packet_loss(tmp_path, monkeypatch):
+  interface = 'enx1234'
+  net = tmp_path / interface
+  stats = net / 'statistics'
+  stats.mkdir(parents=True)
+  (net / 'carrier').write_text('1')
+  monkeypatch.setattr(ncm, 'NET', tmp_path)
+  monkeypatch.setattr(ncm, 'usb_device', lambda name: '/verified/usb')
+  monkeypatch.setattr(ncm.socket, 'if_nametoindex', lambda name: 4)
+  status = {'state': 'ready', 'carrier': '1', 'interface': interface, 'interface_index': 4}
+  for name, value in {'rx_packets': 100, 'rx_errors': 20, 'rx_bytes': 1024, 'tx_bytes': 2048}.items():
+    (stats / name).write_text(str(value))
+  first = ncm.ncm_counter_sample(status, None, 10.)
+  (stats / 'rx_errors').write_text('24')
+  (stats / 'rx_bytes').write_text('5120')
+  (stats / 'tx_bytes').write_text('4096')
+  second = ncm.ncm_counter_sample(status, first, 12.)
+  assert second['rx_bytes_per_s'] == 2048
+  assert second['tx_bytes_per_s'] == 1024
+  assert second['rx_errors_per_s'] == 2

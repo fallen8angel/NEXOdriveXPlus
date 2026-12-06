@@ -644,6 +644,9 @@ def observe_install(target, commit, limit=900, baseline_status=None, attempt=Non
       if (new_attempt_seen and status.get('state') == 'display_only_installed'
           and status.get('source_commit') == commit
           and 'SOURCE_COMMIT=' + commit in output):
+        worker = status.get('ncm_worker_revision')
+        if isinstance(worker, dict) and worker.get('verified') is not True:
+          return '보호형 설치 완료 · NCM 최신 실행 코드 적용은 Offroad 재부팅 후 확인 필요 · 실제 HUD 별도 확인'
         return '보호형 설치 완료 · 콤마/실제 HUD 화면은 별도 확인 필요'
       if (new_attempt_seen and status.get('state') in
           ('rollback_failed', 'rolled_back', 'restore_failed', 'failed')):

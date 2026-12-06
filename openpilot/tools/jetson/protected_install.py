@@ -770,12 +770,16 @@ def install(bundle, sha256, ncm=None, check_only=False):
       raise RuntimeError('NEXO server/HUD service failed to remain active')
     if helper is not None:
       helper.check_listener()
+    # Do not restart the address-owning worker over the live management link.
+    # A new boot is required if its in-memory source revision is still old.
+    worker_revision = helper.worker_revision_status(ROOT) if helper is not None else None
     store(updates / 'nexo-install-previous.json', journal)
     store(updates / 'nexo-install-status.json', {'state': 'display_only_installed' if display_only else 'installed',
                                                'source_commit': marker['source_commit'], 'display_only': display_only,
                                                'model_sha256': marker['model']['sha256'], 'synthetic_inference': not display_only,
                                                'transport': 'ncm-tcp' if helper is not None else 'usb',
                                                'network_listener_verified': helper is not None,
+                                               'ncm_worker_revision': worker_revision,
                                                'vehicle_inference_verified': False, 'physical_hud_verified': False})
     os.sync()
     (updates / 'nexo-install-transaction.json').unlink()
