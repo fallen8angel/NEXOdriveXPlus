@@ -121,8 +121,13 @@ def parser_study(vendor, patched, stage):
 def enable_phase_observation(vendor, stage):
   """Bound subphase observation in this one disposable builder, with no CUDA calls in TRT callbacks."""
   import threading
+  base = getattr(vendor, '_Monitor', None)
+  if not isinstance(base, type):
+    save_json(stage / 'trt-subphase.json', {'state': 'monitor_unavailable'})
+    return
   lock = threading.Lock()
-  class Monitor(vendor._Monitor):
+  events = []
+  class Monitor(base):
     last = -float('inf')
 
     def phase_start(self, phase_name, parent_phase, num_steps):
@@ -132,8 +137,15 @@ def enable_phase_observation(vendor, stage):
           stamp = time.monotonic()
           if stamp - self.last >= 1:
             self.last = stamp
-            save_json(stage / 'trt-subphase.json', {'name': str(phase_name)[:160], 'parent': str(parent_phase)[:160],
-                                                     'observed_monotonic': stamp})
+            event = {'name': str(phase_name)[:160], 'parent': str(parent_phase)[:160],
+                     'observed_monotonic': stamp, 'num_steps': int(num_steps)}
+            events.append(event)
+            del events[:-128]
+            save_json(stage / 'trt-subphase.json', event)
+            save_json(stage / 'trt-subphase-history.json', {'events': events})
+        except (OSError, ValueError, TypeError):
+          # Optional progress evidence must not alter native compilation.
+          pass
         finally:
           lock.release()
   vendor._Monitor = Monitor
@@ -173,6 +185,9 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
       patched = stage / 'patched.onnx'
       prepare_onnx_separately(source, patched, strip_tinygrad_ops)
       result = {'sha256': digest(patched)}
+      if frames is None:
+        from openpilot.tools.jetson.carrot_external_partition_survey import survey_file
+        result['partition_survey'] = survey_file(patched)
     elif role == 'trt_build' and cache_mode in ('native', 'native-split'):
       from openpilot.tools.jetson.carrot_external_native import build
       result = build(release, source, spec, stage, split=True) if cache_mode == 'native-split' else build(release, source, spec, stage)
@@ -186,7 +201,7 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
         result = parser_study(vendor, patched, stage)
         save_json(stage / 'parser_memory.json', result)
         return
-      from openpilot.tools.jetson.nexo_n16_trt_trial import mem_available
+      from openpilot.tools.jetson.nexo_n16_trt_trial import mem_available, MEMORY_FLOOR
       events = []
       def mark(phase, fraction, _detail):
         if phase not in ('patch', 'parse', 'build') or fraction not in (0, 1):
@@ -200,7 +215,8 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
           if phase == 'parse':
             events[-1].update(builder_memory_snapshot())
           save_json(stage / ('cold-checkpoints.json' if cold else 'builder-checkpoints.json'), {'events': events})
-      opt_level = 3 if cache_mode else 0
+      timing_mode = cache_mode in ('existing', 'pair', 'workspace')
+      opt_level = 3 if timing_mode else 0
       workspace = 256 << 20
       if cache_mode == 'workspace':
         from openpilot.tools.jetson.carrot_external_plan import PATCHED_SHA
@@ -209,18 +225,26 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
         workspace = vendor.workspace_bytes()
         if not 256 << 20 <= workspace <= 4 << 30:
           raise ValueError('Unexpected upstream workspace calculation')
-        enable_phase_observation(vendor, stage)
+      enable_phase_observation(vendor, stage)
 
       def verified():
-        if cache_mode and read_report(stage / ('timing-cold.json' if cold or cache_mode == 'workspace' else 'timing-seed.json')).get('accepted') is not True:
+        if timing_mode and read_report(stage / ('timing-cold.json' if cold or cache_mode == 'workspace' else 'timing-seed.json')).get('accepted') is not True:
           raise RuntimeError('No accepted timing seed before serialization')
+        if cache_mode == 'heap-trim':
+          from openpilot.tools.jetson.nexo_n16_parser_memory import measure_heap_trim
+          # The native parser and all live weights remain owned by vendor.build_engine.
+          # Only unused glibc heap pages may be returned, once before serialization.
+          trim = measure_heap_trim(snapshot=builder_memory_snapshot)
+          save_json(stage / 'heap-trim.json', trim)
+          if mem_available() < MEMORY_FLOOR:
+            raise RuntimeError('Heap-trim build below 2 GiB reserve')
         save_json(stage / ('cold-profile.json' if cold else 'builder-profile.json'),
                   {'optimization_level': opt_level, 'workspace_bytes': workspace, 'tactic_dram_mib': tactic_mib, 'serialized_build_entered': True,
                    'before_serialization': builder_memory_snapshot()})
       with bounded_vendor_builder(vendor, tactic_mib, allow_low_memory=True, no_compilation_cache=True,
                                   allow_tighter_tactic=tactic_mib == 128, on_verified=verified):
         options = dict(report=mark, fp16=True, optimization_level=opt_level, workspace=workspace)
-        if cache_mode:
+        if timing_mode:
           from openpilot.tools.jetson.carrot_external_timing import build_cached
           seed = None if cold or cache_mode == 'workspace' else read_report(stage / 'timing-seed.json')
           build_cached(vendor, source, plan, seed, builder_memory_snapshot, verify_workspace=cache_mode == 'workspace', **options)
@@ -374,6 +398,7 @@ def main():
   mode.add_argument('--parser-memory-only', action='store_true', help='Measure the isolated parser without building an engine or replaying frames')
   mode.add_argument('--timing-cache-pair', action='store_true', help='Compare OPT3 cold and warm builds in separate scratch workers')
   mode.add_argument('--seeded-timing-cache', action='store_true', help='Three synthetic frames using a required, read-only local timing seed')
+  mode.add_argument('--heap-trim-build', action='store_true', help='Three synthetic frames with one measured libc heap trim before serialization; no live weight release')
   mode.add_argument('--inventory-plans', action='store_true', help='Read-only local DATA cache inventory; no TensorRT load')
   mode.add_argument('--reviewed-plan', metavar='RELATIVE_PLAN', help='Isolated replay of an independently attested plan')
   mode.add_argument('--upstream-workspace', action='store_true', help='OPT3 cold build with vendor adaptive workspace, then 3 and 140 frames')
@@ -388,7 +413,7 @@ def main():
     parser.error('--tactic128 requires a three-frame offline trial')
   if bool(args.reviewed_plan) != bool(args.provenance_sha256):
     parser.error('--reviewed-plan requires --provenance-sha256')
-  if args.tactic128 and (args.inventory_plans or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder):
+  if args.tactic128 and (args.inventory_plans or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.heap_trim_build):
     parser.error('Conflict with --tactic128')
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   if args.inventory_plans:
@@ -404,6 +429,8 @@ def main():
     print(json.dumps(stage_model(ROOT, guard), indent=2))
     return 0
   cache_mode = 'existing' if args.seeded_timing_cache else 'pair' if args.timing_cache_pair else None
+  if args.heap_trim_build:
+    cache_mode = 'heap-trim'
   if args.upstream_workspace:
     cache_mode = 'workspace'
   if args.native_builder:

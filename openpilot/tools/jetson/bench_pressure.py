@@ -95,7 +95,7 @@ def driver_evidence(role):
       ncm.require_usb_route(interface, ncm.JETSON_ADDR, ncm.COMMA_ADDR, host=True)
     index = socket.if_nametoindex(interface)
     result = {'quality': 'verified', 'interface': interface, 'ifindex': index, 'role': role,
-              'mono_s': time.monotonic(), 'totals': {}, 'driver_counters': {}, 'gadget': {}}
+              'mono_s': time.monotonic(), 'totals': {}, 'driver_counters': {}, 'driver_counter_status': 'unavailable', 'gadget': {}}
     for key in ('rx_packets', 'rx_errors', 'rx_dropped', 'rx_bytes', 'rx_length_errors',
                 'rx_crc_errors', 'rx_frame_errors', 'rx_fifo_errors', 'rx_over_errors',
                 'tx_packets', 'tx_errors', 'tx_dropped', 'tx_bytes'):
@@ -121,13 +121,20 @@ def driver_evidence(role):
     try:
       output = subprocess.run(['ethtool', '-S', interface], capture_output=True,
                               text=True, timeout=3, check=False)
+      result['driver_counter_status'] = 'unsupported_or_denied' if output.returncode else 'no_numeric_counters'
       if output.returncode == 0:
         for line in output.stdout[:32768].splitlines():
           match = re.fullmatch(r'\\s*([a-zA-Z0-9_.-]{1,80}):\\s*([0-9]{1,20})\\s*', line)
           if match:
             result['driver_counters'][match.group(1)] = int(match.group(2))
+        if result['driver_counters']:
+          result['driver_counter_status'] = 'observed'
+    except FileNotFoundError:
+      result['driver_counter_status'] = 'ethtool_missing'
+    except subprocess.TimeoutExpired:
+      result['driver_counter_status'] = 'query_timeout'
     except (OSError, subprocess.SubprocessError):
-      pass
+      result['driver_counter_status'] = 'query_failed'
     if socket.if_nametoindex(interface) != index or (ncm.NET_CLASS / interface / 'carrier').read_text().strip() != '1':
       raise ValueError('Interface changed')
     return result
@@ -142,12 +149,14 @@ def driver_delta(first, last):
   elapsed = last['mono_s'] - first['mono_s']
   if elapsed <= 0:
     return {'quality': 'unconfirmed'}
-  result = {'quality': 'verified', 'elapsed_s': elapsed}
+  result = {'quality': 'verified', 'elapsed_s': elapsed,
+            'driver_counter_status': [first.get('driver_counter_status'), last.get('driver_counter_status')]}
   for group in ('totals', 'driver_counters'):
     before, after = first[group], last[group]
     common = before.keys() & after.keys()
     result[group] = {key: after[key] - before[key] for key in sorted(common) if after[key] >= before[key]}
     result[group + '_reset'] = sorted(key for key in common if after[key] < before[key])
+  result['rx_errors_per_s'] = result['totals']['rx_errors'] / elapsed if 'rx_errors' in result['totals'] else None
   return result
 
 
@@ -173,6 +182,12 @@ def summarize(rows):
     'ncm_counter_delta': counters,
     'observed_rx_error_increase': any(isinstance(r['ncm'].get('data_counters'), dict)
       and r['ncm']['data_counters'].get('state') == 'rx_errors_increasing' for r in rows),
+    'display_sample_quality': {quality: sum(r['display'].get('quality') == quality for r in rows)
+                               for quality in ('fresh', 'unconfirmed', 'stale', 'unavailable')},
+    'display_connected_samples': sum(r['display'].get('quality') == 'fresh' and r['display'].get('state') == 'connected' for r in rows),
+    'display_inference_on_samples': sum(r['display'].get('quality') == 'fresh' and r['display'].get('inference_enabled') is True for r in rows),
+    'renderer_waiting_without_input_samples': sum(r.get('hud', {}).get('quality') == 'fresh'
+      and r['hud'].get('state') == 'waiting_data' and r['hud'].get('input_requested') is False for r in rows),
     'physical_hud_verified': False,
     'ai_admission_verified': False,
   }
