@@ -468,6 +468,8 @@ def network_loop(root=ROOT):
   started = time.monotonic()
   first_ready = None
   last_state = None
+  last_observed = started
+  boot_wait = {'waiting_interface': 0., 'waiting_usb': 0., 'error': 0., 'unobserved': 0.}
   last_ready_index = None
   ready_since = None
   outage_since = None
@@ -492,6 +494,10 @@ def network_loop(root=ROOT):
       except (OSError, ValueError, subprocess.SubprocessError) as error:
         status = {'state': 'error', 'updated': time.monotonic(), 'error': f'{type(error).__name__}: {error}'[:400]}
       now = time.monotonic()
+      if first_ready is None:
+        key = last_state if last_state in boot_wait else 'unobserved'
+        boot_wait[key] += max(0., now-last_observed)
+      last_observed = now
       if status['state'] == 'ready':
         index = status.get('interface_index')
         changed = last_ready_index is not None and index != last_ready_index
@@ -514,7 +520,7 @@ def network_loop(root=ROOT):
         if last_state != 'waiting_usb' and status['state'] == 'waiting_usb':
           carrier_losses += 1
       last_state = status['state']
-      status.update(first_ready_delay_s=first_ready, ready_recoveries=recoveries,
+      status.update(first_ready_delay_s=first_ready, boot_wait_observed_s=dict(boot_wait), ready_recoveries=recoveries,
                     carrier_loss_observations=carrier_losses, interface_changes=interface_changes,
                     ready_duration_s=None if ready_since is None else max(0., now-ready_since),
                     outage_duration_s=None if outage_since is None else max(0., now-outage_since),
