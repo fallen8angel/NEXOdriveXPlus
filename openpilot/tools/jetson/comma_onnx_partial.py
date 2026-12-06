@@ -499,6 +499,12 @@ REGION_RECEIPT = 'nexo-comma-onnx-regions.json'
 REGION_CASES = ('region4','region8','region16','attention')
 REGION_COUNTS = {'region4':4,'region8':8,'region16':16,'attention':5}
 REGION_SCOPE = 'pinned_onnx_connected_regions_synthetic_only'
+# Separate, explicit experimental bounds; legacy cases keep their limits.
+# These are workload/fixture caps, not system memory admission thresholds.
+EXPANDED_REGION_LIMITS = {
+  'region32': dict(nodes=32,elements=524288,weights=4194304,macs=96000000,model_bytes=32*1024**2,outputs=64),
+  'region64': dict(nodes=64,elements=1048576,weights=8388608,macs=192000000,model_bytes=64*1024**2,outputs=96),
+}
 REGION_TYPES = ('FLOAT','FLOAT16','BOOL')
 REGION_OPS = ('Conv','Gemm','MatMul','Gelu','Relu','Sigmoid','Softmax','LayerNormalization',
               'Add','Mul','Sub','Div','Where','Transpose','Reshape','Squeeze','Unsqueeze',
@@ -743,17 +749,23 @@ def suite_ready(receipt):
           and all(case_passed(case,receipt['cases'][case]) for case in SUITE_CASES))
 
 
-def region_reference(case,meta):
-  if case not in REGION_CASES or not isinstance(meta,dict) or meta.get('case')!=case: return False
+def region_reference(case,meta,*,expanded=False):
+  bounds=EXPANDED_REGION_LIMITS.get(case) if expanded else None
+  if (case not in REGION_CASES and bounds is None) or not isinstance(meta,dict) or meta.get('case')!=case: return False
+  count=bounds['nodes'] if bounds else REGION_COUNTS[case]
+  max_outputs=bounds['outputs'] if bounds else 32
+  max_elements=bounds['elements'] if bounds else MAX_ELEMENTS
+  max_macs=bounds['macs'] if bounds else MAX_MACS
+  max_bytes=bounds['model_bytes'] if bounds else MAX_MODEL_BYTES
   indices,ops=meta.get('indices'),meta.get('operations')
-  if (not isinstance(indices,list) or len(indices)!=REGION_COUNTS[case]
+  if (not isinstance(indices,list) or len(indices)!=count
       or any(type(i) is not int or not 0<=i<440 for i in indices)
       or indices!=list(range(indices[0],indices[0]+len(indices)))
       or not isinstance(ops,list) or len(ops)!=len(indices) or any(op not in REGION_OPS for op in ops)): return False
   if case=='attention' and (ops.count('MatMul')!=2 or ops.count('Softmax')!=1
                            or not ops.index('MatMul')<ops.index('Softmax')<len(ops)-1-ops[::-1].index('MatMul')): return False
   inputs,outputs=meta.get('inputs'),meta.get('outputs')
-  if not isinstance(inputs,list) or not 1<=len(inputs)<=8 or not isinstance(outputs,list) or not len(indices)<=len(outputs)<=32: return False
+  if not isinstance(inputs,list) or not 1<=len(inputs)<=8 or not isinstance(outputs,list) or not len(indices)<=len(outputs)<=max_outputs: return False
   names,files,elements=set(),{'region.onnx'},0
   for role,specs in (('input',inputs),('output',outputs)):
     for i,s in enumerate(specs):
@@ -764,13 +776,13 @@ def region_reference(case,meta):
           or dt not in (REGION_TYPES if role=='input' else REGION_TYPES[:2])
           or s.get('file')!=f'{role}-{i}.f32'): return False
       names.add(name); files.add(s['file']); elements+=math.prod(shape)
-  if elements>MAX_ELEMENTS or meta.get('aggregate_elements')!=elements: return False
+  if elements>max_elements or meta.get('aggregate_elements')!=elements: return False
   macs=meta.get('estimated_macs')
-  if type(macs) is not int or not 0<=macs<=MAX_MACS: return False
+  if type(macs) is not int or not 0<=macs<=max_macs: return False
   info=meta.get('files')
   if not isinstance(info,dict) or set(info)!=files: return False
   for v in info.values():
-    if not isinstance(v,dict) or type(v.get('nbytes')) is not int or not 0<v['nbytes']<=MAX_MODEL_BYTES: return False
+    if not isinstance(v,dict) or type(v.get('nbytes')) is not int or not 0<v['nbytes']<=max_bytes: return False
     sha=v.get('sha256')
     if not isinstance(sha,str) or len(sha)!=64 or any(c not in '0123456789abcdef' for c in sha): return False
   return all(info[s['file']]['nbytes']==4*math.prod(s['shape']) for s in inputs+outputs)
