@@ -178,6 +178,9 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
       patched = stage / 'patched.onnx'
       prepare_onnx_separately(source, patched, strip_tinygrad_ops)
       result = {'sha256': digest(patched)}
+      if frames is None:
+        from openpilot.tools.jetson.carrot_external_partition_survey import survey_file
+        result['partition_survey'] = survey_file(patched)
     elif role == 'trt_build' and cache_mode in ('native', 'native-split'):
       from openpilot.tools.jetson.carrot_external_native import build
       result = build(release, source, spec, stage, split=True) if cache_mode == 'native-split' else build(release, source, spec, stage)
@@ -191,7 +194,7 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
         result = parser_study(vendor, patched, stage)
         save_json(stage / 'parser_memory.json', result)
         return
-      from openpilot.tools.jetson.nexo_n16_trt_trial import mem_available
+      from openpilot.tools.jetson.nexo_n16_trt_trial import mem_available, MEMORY_FLOOR
       events = []
       def mark(phase, fraction, _detail):
         if phase not in ('patch', 'parse', 'build') or fraction not in (0, 1):
@@ -226,7 +229,7 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
           # Only unused glibc heap pages may be returned, once before serialization.
           trim = measure_heap_trim(snapshot=builder_memory_snapshot)
           save_json(stage / 'heap-trim.json', trim)
-          if mem_available() < 2 * (1 << 30):
+          if mem_available() < MEMORY_FLOOR:
             raise RuntimeError('Heap-trim build below 2 GiB reserve')
         save_json(stage / ('cold-profile.json' if cold else 'builder-profile.json'),
                   {'optimization_level': opt_level, 'workspace_bytes': workspace, 'tactic_dram_mib': tactic_mib, 'serialized_build_entered': True,
