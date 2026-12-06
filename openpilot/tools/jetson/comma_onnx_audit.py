@@ -371,9 +371,12 @@ def audit(root, guard, *, partial=False, suite=False, regions=False, precision=F
           previous = read_report(cache / comma_onnx_partial.REGION_RECEIPT, limit=524288)
           diagnosis = read_report(cache / comma_onnx_precision.RECEIPT, limit=524288)
           rounding_receipt = read_report(cache / comma_onnx_rounding.RECEIPT, limit=524288)
-          prior=(read_report(cache / comma_onnx_resident.RECEIPT, limit=524288) or {}) if expanded else None
-          comma_onnx_resident.run(target,stage,python,source,check,result,previous,diagnosis,rounding_receipt,
-                                  expanded_receipt=prior)
+          if expanded:
+            prior=read_report(cache / comma_onnx_resident.RECEIPT, limit=524288) or {}
+            comma_onnx_resident.run(target,stage,python,source,check,result,previous,diagnosis,rounding_receipt,
+                                    expanded_receipt=prior)
+          else:
+            comma_onnx_resident.run(target,stage,python,source,check,result,previous,diagnosis,rounding_receipt)
         elif rounding:
           hash_file(target, check)
           result['model_identity_verified'] = True
