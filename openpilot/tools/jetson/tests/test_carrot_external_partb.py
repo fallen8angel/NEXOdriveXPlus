@@ -114,7 +114,16 @@ def test_partb_worker_only_runs_cpu_phases(tmp_path, monkeypatch):
   assert roles == ['cpu_reference', 'onnx_prepatch', 'split_contract', 'split_extract_left', 'split_extract_right',
                    'split_diag_patched', 'split_diag_anchor_model', 'split_diag_anchor', 'split_diag_native',
                    'split_partb_model_whole', 'split_partb_trace_whole', 'split_partb_model_right',
-                   'split_partb_trace_right', 'split_partb_compare', 'split_partb_promote_model', 'split_partb_promote_replay']
+                   'split_partb_trace_right', 'split_partb_compare', 'split_partb_promote_model', 'split_partb_promote_replay',
+                   'split_partb_alt_left', 'split_partb_alt_right', 'split_partb_alt_replay']
   assert result['engine_build_attempted'] is False
   assert result['gpu_inference_verified'] is False
   assert result['partb_attribution']['gpu_build_authorized'] is False
+
+
+def test_alternative_receipt_does_not_authorize_gpu():
+  result = partb.report({}, {}, alternative={'cut': 426, 'same_input': {'outside_tolerance': 4},
+                                           'recurrent': {'outside_tolerance': 8}})
+  assert result['alternative_cut'] == 426
+  assert result['alternative_recurrent_outside'] == 8
+  assert result['gpu_build_authorized'] is False
