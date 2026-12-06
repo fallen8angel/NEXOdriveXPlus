@@ -823,3 +823,35 @@ precision receipts and use the already implemented --refine-prefix-v2
 only after stable link, sufficient memory and disconnected offroad
 Display Only checks. No new numerical profile or speed claim until
 that experiment actually executes.
+
+
+## RX errors with carrier continuously up (2026-12-06 bench)
+
+Comma 6d640fe1 and Jetson 6316ea0 were mismatched. At the time of the
+bench, Jetson cdc_ncm on 5.15.148-tegra reported 10369 to 11000 RX
+errors over 55 seconds (+631, about 11.5/s), with carrier 1 and zero
+reported length/CRC/frame/FIFO/overrun errors. Earlier ICMP test
+received 56/60 replies. STATE deadlines and TCP resets were observed;
+this does not prove whether USB hardware, gadget, host controller,
+driver, NTB handling or another issue is the root cause.
+
+The verified-interface network worker now samples cumulative sysfs
+statistics, computes deltas only across consecutive valid samples on
+the same interface identity, and reports missing, gap and reset
+states separately. The two-second network status and the read-only
+7000 offroad system report distinguish carrier from data errors.
+CDC-NCM NTB and USB runtime power attributes are read only when
+available. No writes to MTU, NTB size, USB power, driver, configfs,
+timeout or model settings. The update check warns about different
+installed revisions without treating them as proof of incompatibility.
+
+The opt-in bench sampler records NCM counters and local HUD session
+events on the Jetson monotonic clock for temporal comparison, not
+causal attribution. Do not treat cumulative RX errors as an ICMP
+packet loss percentage. First validate a matching signed/verified
+release through the existing update path, then compare two stationary
+bench runs (same cable versus known-good replacement cable). Check
+counter deltas, HELLO and STATE continuity, actual display separately.
+Do not resume AI research on a demonstrably unstable link. No kernel,
+gadget or NTB tuning should be deployed without specific evidence
+and controlled bench validation.
