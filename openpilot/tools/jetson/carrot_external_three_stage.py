@@ -332,6 +332,10 @@ def report(status):
             'recurrent_match': (r.get('recurrent') or {}).get('match') is True}
   return {'cut': 427, 'three_cuts': list(CUTS), 'two_stage': compact(two), 'three_stage': compact(three),
           'three_weight_bytes': [p['weight_bytes'] for p in plan.get('stages', [])],
+          'two_cpu_worker_peak_rss_bytes': two.get('process_peak_rss_bytes'),
+          'three_cpu_worker_peak_rss_bytes': three.get('process_peak_rss_bytes'),
+          'three_extract_worker_peak_rss_bytes': [status.get(f'split_three_extract_{i}', {}).get('process_peak_rss_bytes') for i in range(3)],
+          'gpu_build_memory_measured': False,
           'anchor_exact': three.get('anchor_exact') is True,
           'stage_local_outside': [r['outside_tolerance'] for r in three.get('stage_local') or []],
           'stage_chained_outside': [r['outside_tolerance'] for r in three.get('stage_chained') or []],
