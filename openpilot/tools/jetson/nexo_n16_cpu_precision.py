@@ -97,13 +97,16 @@ def widen_boundary(model, tensors: list[dict], side: str) -> dict:
           'gpu_inference_verified': False, 'vehicle_control_enabled': False}
 
 
-def cpu_session(model, *, save_plan=None):
+def cpu_session(model, *, save_plan=None, profile_prefix=None):
   from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import load_cpu_ort
   ort = load_cpu_ort()
   opts = ort.SessionOptions()
   opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
   opts.intra_op_num_threads = opts.inter_op_num_threads = 1
   opts.enable_cpu_mem_arena = opts.enable_mem_pattern = False
+  if profile_prefix is not None:
+    opts.enable_profiling = True
+    opts.profile_file_prefix = str(profile_prefix)
   if save_plan is not None:
     opts.optimized_model_filepath = str(save_plan)
     opts.add_session_config_entry('session.optimized_model_external_initializers_file_name', 'weights.bin')
