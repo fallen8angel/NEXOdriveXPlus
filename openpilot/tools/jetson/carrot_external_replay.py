@@ -10,7 +10,7 @@ from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import ort_dtype
 from openpilot.tools.jetson.onnx_contract import validate_outputs
 
 
-def replay(session, spec, frames, observe=None):
+def replay(session, spec, frames, observe=None, *, observe_inputs=None):
   if type(frames) is not int or not 1 <= frames <= FRAMES:
     raise ValueError('Expected 1 to 140 synthetic frames')
   inputs, outputs = session.get_inputs(), session.get_outputs()
@@ -43,6 +43,8 @@ def replay(session, spec, frames, observe=None):
         raise ValueError('Unreviewed synthetic input: ' + name)
       feeds[name] = value.astype(dtype, copy=False)
       evidence[name].update(feeds[name].tobytes())
+    if observe_inputs is not None:
+      observe_inputs(frame, feeds)
     begin = time.perf_counter()
     values = dict(zip(output_types, session.run(None, feeds), strict=True))
     elapsed.append(1000 * (time.perf_counter() - begin))
