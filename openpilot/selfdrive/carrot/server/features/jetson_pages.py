@@ -160,6 +160,10 @@ SSH 신뢰 등록과 인증이 미완료면 시험을 시작하지 않습니다.
 <a href="/api/jetson/history?format=txt" download>이력 TXT 다운로드</a>
 <a href="/api/jetson/history?format=json" download>이력 JSON 다운로드</a></div>
 <pre id="linkHistory">연결 이력 확인 중…</pre></section>
+ <section class="card section" data-jetson-section="diagnostics"><h2>7000 상태 조회 지연 · 브라우저 관측</h2>
+ <p class="sub">HTTP 조회와 USB carrier, SSH 최근 검사, HUD TCP 응답, 상태 신호를 별도로 기록합니다. 브라우저 관측은 물리 연결 장애의 증명이 아닙니다. 이 탭에서 최대 80건을 RAM에 기록하며 제어에는 사용하지 않습니다.</p>
+ <div class="actions"><button id="downloadStatusPoll">조회 이력 JSON 저장</button></div>
+ <pre id="statusPollHistory">조회 관측 대기</pre></section>
 <section class="card section" data-jetson-section="diagnostics"><h2>부팅·업데이트·오프라인 AI</h2>
 <button id="offroadSystem">젯슨 상태 조회</button>
 <pre id="offroadSystemResult" aria-live="polite">최근 부팅 화면 전송, HUD 입력 대기 및 모델별 시험 결과를 확인합니다.</pre></section>
@@ -284,12 +288,50 @@ async function lampOptions(save=false){
 }
 $('saveLamps').onclick=()=>lampOptions(true);
 lampOptions();
+const statusPollEvents=[];
+let statusPollPrevious=null,statusPollLastSuccess=null,statusPollSequence=0;
+function recordStatusPoll(started,d,error,http){
+  const elapsed=Math.round(performance.now()-started),local=d?.local_jetlink||{},
+    display=d?.display_observation||{},ssh=d?.remote_service_check||{},recent=d?.recent||{};
+  const row={sequence:++statusPollSequence,utc:new Date().toISOString(),elapsed_ms:elapsed,http_status:http,
+    web_query:error?'failed':elapsed>=1000?'slow':'ok',error:error?String(error).slice(0,240):null,
+    usb_carrier:local.usb_carrier??null,usb_admin_up:local.usb_admin_up??null,
+    usb_interface:local.usb_interface??null,ssh_recent:d?.connection_health?.recent_ssh_clock_check??null,
+    ssh_service_fresh:ssh.fresh??null,hud_tcp_response:display.server_reachable??null,
+    hud_state_health:d?.hud_state_health??null,hud_state_receipt_confirmed:d?.hud_state_receipt_confirmed??null,
+    heartbeat_age_s:recent.heartbeat_age_s??null,app_connected:d?d.connected===true:null,
+    app_state:d?.state??null,connection_label:d?.connection_health?.label??null,
+    last_success_age_ms:statusPollLastSuccess===null?null:Math.round(performance.now()-statusPollLastSuccess),
+    page_hidden:document.hidden};
+  const signature=JSON.stringify([row.web_query,row.usb_carrier,row.usb_admin_up,row.usb_interface,
+    row.ssh_recent,row.ssh_service_fresh,row.hud_tcp_response,row.hud_state_health,
+    row.hud_state_receipt_confirmed,row.app_connected,row.app_state]);
+  if(signature!==statusPollPrevious||error||elapsed>=1000){
+    statusPollEvents.push(row);
+    if(statusPollEvents.length>80)statusPollEvents.shift();
+  }
+  statusPollPrevious=signature;
+  if(!error)statusPollLastSuccess=performance.now();
+  $('statusPollHistory').textContent='최근 조회: '+JSON.stringify(row)+'\\n\\n변화·지연 이력 (최신 순)\\n'+
+    statusPollEvents.slice().reverse().map(v=>JSON.stringify(v)).join('\\n');
+}
+$('downloadStatusPoll').onclick=()=>{
+  const url=URL.createObjectURL(new Blob([JSON.stringify({scope:'browser_observation_only',
+    sample_count:statusPollSequence,events:statusPollEvents},null,2)],{type:'application/json'}));
+  const a=document.createElement('a');a.href=url;a.download='jetson-status-poll.json';a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
 async function refresh(){
   if(refreshing)return;refreshing=true;
+  const started=performance.now(),controller=new AbortController();
+  const deadline=setTimeout(()=>controller.abort(),5000);
+  let http=null;
   try{
-    const response=await fetch('/api/jetson/status',{cache:'no-store'});
+    const response=await fetch('/api/jetson/status',{cache:'no-store',signal:controller.signal});
+    http=response.status;
     if(!response.ok)throw new Error('상태 API 응답 '+response.status);
     const d=await response.json(),s=d.status||{},jl=d.jetlink||{},local=d.local_jetlink||{},live=d.connected===true;
+    recordStatusPoll(started,d,null,http);
     const waiting=local.waiting_modeld===true,enabledWaiting=local.enabled===true&&!live;
     const display=d.display_observation||{},detected=d.auto_detection||{},recovery=d.network_recovery||{},
           assessment=d.observer_summary||{},remote=d.remote_boot_and_services||{},ssh=d.remote_service_check||{};
@@ -401,12 +443,15 @@ async function refresh(){
       d.can_restart?'정차 확인됨 · 재시작 전 확인 창이 표시됩니다.':'주행 중 또는 상태 확인 불가 · 재시작 사용 불가';
     if(!configured){$('sshTarget').value=d.ssh_target||'';configured=true;}
   }catch(error){
-    $('hero').className='hero error';$('stateText').textContent='상태 확인 오류';$('diagnosis').textContent=String(error);
+    recordStatusPoll(started,null,error,http);
+    token='';
+    for(const id of ['experimentStart','bundleTrialStart','parkedAiCheck'])$(id).disabled=true;
+    $('hero').className='hero error';$('stateText').textContent='7000 상태 조회 실패 · USB 단절 여부 미확인';$('diagnosis').textContent=String(error);
     $('linkSummary').textContent='상세 진단 확인 불가';$('linkChecks').textContent=String(error);
     for(const id of ['physicalUsb','hudServer','hudPhysical','ip','comma','usb','usb3','service','frame','model','nativeStatus','ready','age','pipeline','web'])$(id).textContent='확인 불가';
     for(const id of ['stages','recentStages','negotiation','temperature','interface','storage','version','previewMetrics'])$(id).textContent='확인 불가';
     $('restart').disabled=$('reconnect').disabled=true;$('webOpen').hidden=true;
-  }finally{refreshing=false;}
+  }finally{clearTimeout(deadline);refreshing=false;}
 }
 let lastCheck=null;
 function saveCheck(format){
@@ -1139,13 +1184,14 @@ $('offroadSystem').onclick=async()=>{
         +' · 실행 '+yes(r.gpu_inference_verified)+' · '+(r.frames_completed??'미확인')+'/140 · 정확도 '
         +(r.state==='gpu_parity_failed'?'불합격':r.state==='gpu_parity_passed'&&r.gpu_parity_verified===true?'통과':'미검증'));
     }
-    for(const f of [3,'3-tactic128',140,'parser-memory','3-seeded','3-cache-pair','reviewed-140','workspace-140','native-140','native-split-140','split-340-cpu-3','split-340-gpu-3','split-340-diagnose-3','split-340-partb-3','split-refine-3']){
+    for(const f of [3,'3-tactic128',140,'parser-memory','3-seeded','3-cache-pair','reviewed-140','workspace-140','native-140','native-split-140','split-340-cpu-3','split-340-gpu-3','split-340-diagnose-3','split-340-partb-3','split-refine-3','split-window-3']){
       const r=d.light_speed_2.offline_records[String(f)];
-      lines.push('Light speed 2 '+(f==='split-refine-3'?'개별 연산 및 분할 위치 정밀도 비교':f==='split-340-partb-3'?'Part B 내부 연산 정밀도 진단':f==='split-340-diagnose-3'?'340 분할 정밀도 원인 분석':f==='split-340-cpu-3'?'340 분할 CPU 3프레임':f==='split-340-gpu-3'?'340 분할 GPU 3프레임':f==='parser-memory'?'파서 메모리 단독 시험':f==='3-seeded'?'기존 타이밍 캐시 · 3프레임':f==='3-cache-pair'?'빈 캐시·재사용 캐시 비교':f==='reviewed-140'?'기존 엔진 독립 검증':f==='native-split-140'?'당근 원본 빌더 · 전처리 분리':f==='native-140'?'당근 원본 빌더 · 독립 검증':f==='workspace-140'?'당근 workspace 독립 빌드':f+'프레임')+' · '+(r?({split_refinement_measured:'분할 비교 진단 완료 · GPU 승인 아님',partb_diagnosis_measured:'Part B 표본 진단 완료 · GPU 승인 아님',split_precision_measured:'CPU 정밀도 진단 완료 · 엔진 생성 승인 아님',split_cpu_measured:'분할 CPU 3프레임 비교 통과 · GPU 미검증',split_gpu_short_match:'분할 GPU 3프레임 비교 통과 · 140프레임 미검증',parser_measured:'파서 측정 완료 · 엔진 빌드 및 추론 미실행',offline_running:'오프라인 시험 중',progress_unconfirmed:'최근 진행 미확인',
+      lines.push('Light speed 2 '+(f==='split-window-3'?'426–435 분할 및 연속 연산 비교':f==='split-refine-3'?'개별 연산 및 분할 위치 정밀도 비교':f==='split-340-partb-3'?'Part B 내부 연산 정밀도 진단':f==='split-340-diagnose-3'?'340 분할 정밀도 원인 분석':f==='split-340-cpu-3'?'340 분할 CPU 3프레임':f==='split-340-gpu-3'?'340 분할 GPU 3프레임':f==='parser-memory'?'파서 메모리 단독 시험':f==='3-seeded'?'기존 타이밍 캐시 · 3프레임':f==='3-cache-pair'?'빈 캐시·재사용 캐시 비교':f==='reviewed-140'?'기존 엔진 독립 검증':f==='native-split-140'?'당근 원본 빌더 · 전처리 분리':f==='native-140'?'당근 원본 빌더 · 독립 검증':f==='workspace-140'?'당근 workspace 독립 빌드':f+'프레임')+' · '+(r?({split_window_measured:'분할 후보 비교 완료 · GPU 승인 아님',split_refinement_measured:'분할 비교 진단 완료 · GPU 승인 아님',partb_diagnosis_measured:'Part B 표본 진단 완료 · GPU 승인 아님',split_precision_measured:'CPU 정밀도 진단 완료 · 엔진 생성 승인 아님',split_cpu_measured:'분할 CPU 3프레임 비교 통과 · GPU 미검증',split_gpu_short_match:'분할 GPU 3프레임 비교 통과 · 140프레임 미검증',parser_measured:'파서 측정 완료 · 엔진 빌드 및 추론 미실행',offline_running:'오프라인 시험 중',progress_unconfirmed:'최근 진행 미확인',
         engine_build_failed:'엔진 생성 실패',memory_guard:'메모리 보호 중단',gpu_executed:'GPU 추론 시험 성공',
         parity_failed:'정밀도 검증 실패',offline_parity_verified:'오프라인 정밀도 검증 완료',trial_stopped:'시험 중단'}[r.offline_stage]||r.state):'시험 기록 없음'));
       if(r&&r.state!=='receipt_identity_unverified')lines.push('엔진 생성 기록 '+yes(r.engine_build_recorded)+' · GPU 실행 '+yes(r.gpu_inference_verified)
         +' · 완료 '+(r.frames_completed??'미확인')+'프레임 · 평균 '+(r.session_ms?.mean??'미확인')+'ms');
+      if(r?.window_attribution)lines.push('분할 후보 및 연속 FP32 연산 '+JSON.stringify(r.window_attribution)+' · GPU 승인 아님');
       if(r?.refine_attribution)lines.push('개별 노드 및 분할 후보 '+JSON.stringify(r.refine_attribution)+' · GPU 승인 아님');
       if(r?.partb_attribution)lines.push('Part B 내부 연산 표본 '+JSON.stringify(r.partb_attribution)+' · 주행 적용 금지');
       if(r?.precision_attribution)lines.push('정밀도 비교 결과 '+JSON.stringify(r.precision_attribution)+' · 주행 적용 금지');
