@@ -830,8 +830,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     raise ValueError('Partition modes must not override TensorRT build options')
   if on_progress:
     on_progress('N16 preflight: checking Offroad, SSH, model and resource reserves')
+  disk_required = 12 * 1024 ** 3 if external_cache_mode == 'split-window' else (
+    CPU_PARITY_DISK_MIN if (partition_parity_only or partition_boundary_diagnose_only or partition_stateful_cpu_only) else DISK_MIN)
   release, config, free, memory = readiness(
-    guard, disk_min=CPU_PARITY_DISK_MIN if (partition_parity_only or partition_boundary_diagnose_only or partition_stateful_cpu_only) else DISK_MIN,
+    guard, disk_min=disk_required,
     **({'external_spec': external_spec} if external else {}))
   if (external or (low_memory and not no_compilation_cache)) and memory < START_MIN:
     raise RuntimeError('Low-memory whole probe requires 6.5 GiB initial MemAvailable; do not stop protected services')
@@ -1012,12 +1014,16 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       return {key: last[key] for key in fields if key in last}
 
     split_link = None
+    guard_history = {'samples': 0, 'max_elapsed_ms': 0, 'events': []}
+    status_limit = 524288 if external_cache_mode == 'split-window' else 262144
     def checked_state():
       nonlocal split_link
       if not (partition_gpu_parity or guarded_whole):
         return state_check()
-      phase = read_report(stage / 'result.json').get('phase', report['phase'])
+      phase = read_report(stage / 'result.json', limit=status_limit).get('phase', report['phase'])
       before = guard_load_sample(cache)
+      guard_started = time.monotonic()
+      allowed = None
       try:
         allowed = state_check()
         if allowed is True and external_cache_mode in ('split-cpu', 'split-gpu', 'split-diagnose', 'split-partb', 'split-refine', 'split-window'):
@@ -1036,8 +1042,19 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       finally:
         after = guard_load_sample(cache)
         report['guard_window'] = {**guard_load_window(before, after), 'phase_before': phase,
-                                  'phase_after': read_report(stage / 'result.json').get('phase', phase)}
+                                  'phase_after': read_report(stage / 'result.json', limit=status_limit).get('phase', phase)}
         report['ssh_guard'] = guard_evidence()
+        if external_cache_mode == 'split-window':
+          duration = round((time.monotonic() - guard_started) * 1000, 2)
+          guard_history['samples'] += 1
+          guard_history['max_elapsed_ms'] = max(guard_history['max_elapsed_ms'], duration)
+          link = report.get('split_link', {})
+          if guard_history['samples'] == 1 or duration >= 1000 or allowed is not True or link.get('state') == 'interrupted':
+            guard_history['events'].append({'monotonic_s': time.monotonic(), 'phase': phase,
+              'elapsed_ms': duration, 'offroad_allowed': allowed, 'ssh': report['ssh_guard'],
+              'link': link.copy()})
+            del guard_history['events'][:-80]
+          report['guard_latency_observation'] = guard_history
     started = time.monotonic()
     report['time_limit_s'] = timeout_s
     if detach_short:
@@ -1086,7 +1103,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         raise RuntimeError('CPU prepatch entry conditions changed before launch')
       if external and (checked_state() is not True or (ROOT / 'current').resolve() != release
           or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config or mem_available() < START_MIN
-          or shutil.disk_usage(cache).free < DISK_MIN):
+          or shutil.disk_usage(cache).free < disk_required):
         raise RuntimeError('External candidate entry safety or resource reserves changed')
       child.start()
       until = started + timeout_s
@@ -1094,7 +1111,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       previous_phase = None
       while child.is_alive():
         child.join(timeout=0.5)
-        worker_status = read_report(stage / 'result.json')
+        worker_status = read_report(stage / 'result.json', limit=status_limit)
         if sequence_trial:
           sampled = read_report(stage / 'stateful-cpu-rss.json').get(
             'maximum_controller_and_cpu_worker_rss_bytes_sampled', 0)
