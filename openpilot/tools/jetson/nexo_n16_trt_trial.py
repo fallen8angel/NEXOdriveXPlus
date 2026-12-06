@@ -728,9 +728,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         or not re.fullmatch('[0-9a-f]{64}', external_plan[1]) or external_frames != 140 or external_cache_mode or external_parser_only):
       raise ValueError('A reviewed plan and independent provenance digest require isolated 3-to-140 replay')
     plan_path(external_plan[0])
-  if external_cache_mode not in (None, 'existing', 'pair', 'workspace', 'native', 'native-split', 'heap-trim') or (external_cache_mode and
+  if external_cache_mode not in (None, 'existing', 'pair', 'workspace', 'native', 'native-split', 'heap-trim', 'split-cpu', 'split-gpu') or (external_cache_mode and
       (external_frames != (140 if external_cache_mode in ('workspace', 'native', 'native-split') else 3) or external_tactic128 or external_parser_only)):
-    if external_cache_mode == 'heap-trim':
+    if external_cache_mode in ('heap-trim', 'split-cpu', 'split-gpu'):
       raise ValueError('External build mode requires its isolated reviewed frame count and tactic256 profile')
     raise ValueError('Timing cache reuse requires the isolated three-frame tactic256 profile')
   if type(external_tactic128) is not bool or (external_tactic128 and external_frames != 3):
@@ -978,7 +978,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       external_tactic = 128 if external_tactic128 else 256
       profile = 'parser-memory' if external_parser_only else f'{external_frames}-tactic128' if external_tactic128 else str(external_frames)
       if external_cache_mode:
-        profile = {'existing': '3-seeded', 'pair': '3-cache-pair', 'workspace': 'workspace-140', 'native': 'native-140', 'native-split': 'native-split-140', 'heap-trim': '3-heap-trim'}[external_cache_mode]
+        profile = {'existing': '3-seeded', 'pair': '3-cache-pair', 'workspace': 'workspace-140', 'native': 'native-140', 'native-split': 'native-split-140', 'heap-trim': '3-heap-trim', 'split-cpu': 'split-340-cpu-3', 'split-gpu': 'split-340-gpu-3'}[external_cache_mode]
       if external_plan:
         profile = 'reviewed-140'
       stem = f'nexo-carrot-{MODEL_ID}-{profile}'
@@ -986,7 +986,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       target, timeline_target = cache / (stem + '-result.json'), cache / (stem + '-memory.json')
       report.update(candidate=MODEL_ID, upstream_commit=catalog['commit'], model_sha256=external_spec['sha256'],
                     requested_frames=external_frames, cache_mode=external_cache_mode, partition_cut=None, workspace_mib=256, tactic_dram_mib=external_tactic,
-                    optimization_level=3 if external_cache_mode and external_cache_mode != 'heap-trim' else 0, split_builder=True, gpu_inference_verified=False, gpu_parity_verified=False,
+                    optimization_level=3 if external_cache_mode and external_cache_mode not in ('heap-trim', 'split-cpu', 'split-gpu') else 0, split_builder=True, gpu_inference_verified=False, gpu_parity_verified=False,
                     production_activation_allowed=False)
       if external_plan:
         report.update(existing_plan=True, workspace_mib=None, tactic_dram_mib=None, optimization_level=None, engine_build_attempted=False)
@@ -994,6 +994,11 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report.update(tactic_dram_mib=None, workspace_mib='upstream_default', split_builder=external_cache_mode == 'native-split')
       if external_cache_mode == 'workspace':
         report.update(workspace_mib='vendor_adaptive')
+      if external_cache_mode in ('split-cpu', 'split-gpu'):
+        report.update(partition_cut=340, partition_build_verified=False, split_cpu_match=False,
+                      split_research_only=True, engine_build_attempted=False)
+        if external_cache_mode == 'split-cpu':
+          report.update(workspace_mib=None, tactic_dram_mib=None, optimization_level=None)
       if external_parser_only:
         report.update(requested_frames=0, parser_only=True, engine_build_attempted=False,
                       workspace_mib=None, tactic_dram_mib=None, optimization_level=None)
@@ -1006,13 +1011,25 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       last = getattr(guard, 'last', {})
       return {key: last[key] for key in fields if key in last}
 
+    split_link = None
     def checked_state():
+      nonlocal split_link
       if not (partition_gpu_parity or guarded_whole):
         return state_check()
       phase = read_report(stage / 'result.json').get('phase', report['phase'])
       before = guard_load_sample(cache)
       try:
-        return state_check()
+        allowed = state_check()
+        if allowed is True and external_cache_mode in ('split-cpu', 'split-gpu'):
+          from openpilot.tools.jetson.carrot_external_split import check_link
+          try:
+            split_link = check_link(split_link)
+            report['split_link'] = {'state': 'unchanged', **split_link}
+          except RuntimeError as error:
+            report['split_link'] = {'state': 'interrupted', 'error': str(error)}
+            report['stop_reason'] = 'display_link_guard'
+            raise
+        return allowed
       finally:
         after = guard_load_sample(cache)
         report['guard_window'] = {**guard_load_window(before, after), 'phase_before': phase,
@@ -1103,7 +1120,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if whole_carrot_probe:
           sample['builder_progress'] = worker_status.get('progress')
           sample['builder_progress_detail'] = worker_status.get('builder_progress_detail')
-        if external_cache_mode == 'workspace' and phase == 'trt_build':
+        if (external_cache_mode == 'workspace' and phase == 'trt_build') or phase in ('split_build_left', 'split_build_right'):
           sample['last_sampled_trt_subphase'] = read_report(stage / 'trt-subphase.json')
         if (external_plan or external_cache_mode in ('workspace', 'native', 'native-split')) and timeline.total_samples % 10 == 0:
           from openpilot.tools.jetson.host import temperature
@@ -1332,6 +1349,14 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report['trt_subphase_history'] = read_report(stage / 'trt-subphase-history.json').get('events', [])
         if external_cache_mode == 'heap-trim':
           report['heap_trim'] = read_report(stage / 'heap-trim.json')
+        if external_cache_mode in ('split-cpu', 'split-gpu'):
+          for name in ('split_contract', 'split_extract_left', 'split_extract_right', 'split_cpu',
+                       'split_build_left', 'split_build_right', 'split_gpu', 'split-profile-left', 'split-profile-right'):
+            proof = read_report(stage / (name + '.json'))
+            if proof:
+              report[name] = proof
+          report['engine_build_attempted'] = any((stage / ('split-profile-' + side + '.json')).is_file()
+                                                 for side in ('left', 'right'))
         report['phase_memory'] = dict(timeline.phase_memory)
         for completed in ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'parser_memory', 'verify_plan', 'short_gpu', 'short_cpu', 'gpu_replay'):
           proof = read_report(stage / (completed + '.json'))
