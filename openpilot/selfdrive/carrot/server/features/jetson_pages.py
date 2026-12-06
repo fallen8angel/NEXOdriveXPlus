@@ -1037,6 +1037,7 @@ $('offroadSystem').onclick=async()=>{
       if(resident){
         lines.push('GPU 내부 연결 구간(합성 입력) · '+resident.state
           +' · 통과 '+resident.cases_passed+'/'+resident.cases_planned
+          +' · 마스크 검증 '+(resident.mask_policy||'기존 유한값 검증 기록')
           +' · 전체 모델 미검증'+(resident.error?' · '+resident.error:''));
         for(const [name,row] of Object.entries(resident.cases||{})){
           lines.push('  '+name+' · 노드 '+(row.indices||[]).join(',')
@@ -1044,7 +1045,9 @@ $('offroadSystem').onclick=async()=>{
             +(row.error?' · '+row.error:''));
           for(const [pattern,r] of Object.entries(row.patterns||{}))
             lines.push('    '+pattern+' · GPU 연산 '+r.compute_mean_ms+'ms · 결과 읽기 '+r.readback_mean_ms
-              +'ms · 오차 초과 '+r.outside_tolerance+' · 정확 불일치 '+r.exact_mismatch);
+              +'ms · 오차 초과 '+r.outside_tolerance+' · 정확 불일치 '+r.exact_mismatch
+              +' · 마스크 일치 '+(r.mask_matched??0)+'/'+(r.mask_expected??0)
+              +' · 마스크 불일치 '+(r.mask_mismatch??0)+' · 마스크 확률 비영점 '+(r.softmax_mask_nonzero??0));
         }
       }
       const comparison=research.light2_memory_comparison;
