@@ -855,3 +855,27 @@ counter deltas, HELLO and STATE continuity, actual display separately.
 Do not resume AI research on a demonstrably unstable link. No kernel,
 gadget or NTB tuning should be deployed without specific evidence
 and controlled bench validation.
+
+
+## Matched revisions still lose packets: transport backlog follow-up
+
+Both devices ran 6d640fe1 in the next bench; 257/300 ICMP replies,
+14.33% loss. With the newly discovered cdc_ncm interface the later
+sample rose from 6128 to 6958 RX errors in about 60 seconds while
+carrier stayed 1. NTB RX/TX 16384, min_tx_pkt 14848, timer 400 us,
+alignment/divisor 4, USB high-speed and shared hub observed. The
+version mismatch is therefore not necessary for this failure.
+
+Display-only writer now replaces an active HUD only when zero bytes
+have been written, and gives a due STATE poll a bounded opportunity
+after 100 ms of queue pressure by dropping only wholly unsent HUD
+and optional navigation frames. No partially sent frame is abandoned
+on an open TCP stream; existing 300 ms send and 500 ms receipt/lease
+checks and exact acknowledgement remain. The display host explicitly
+reports completed HELLO and counts recovery across its waiting state.
+This is an application backlog mitigation, not a USB driver repair.
+No automatic USB reset, kernel changes, NTB writes, or longer timeout.
+Validate on a stationary bench and compare with a known-good cable
+and alternate USB port before attempting any NTB tuning. New tests
+cover zero-offset coalescing, ordered STATE priority, partial stream
+protection and verified reconnection accounting.
