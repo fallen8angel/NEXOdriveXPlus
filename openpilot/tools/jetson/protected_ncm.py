@@ -491,6 +491,25 @@ def ncm_counter_sample(status, previous, now):
           values[key] = value
       except (OSError, ValueError):
         pass
+    # Linux CDC-NCM ABI; inspect only. Do not change NTB size, timer or USB PM.
+    ncm_parameters = {}
+    for key in ('rx_max', 'tx_max', 'tx_timer_usecs', 'ndp_to_end',
+                'dwNtbInMaxSize', 'dwNtbOutMaxSize', 'wNtbOutMaxDatagrams',
+                'wNdpInAlignment', 'wNdpOutAlignment', 'bmNtbFormatsSupported'):
+      try:
+        raw = (NET / interface / 'cdc_ncm' / key).read_text().strip()
+        if re.fullmatch(r'(?:[0-9]{1,12}|0x[0-9a-fA-F]{1,8})', raw):
+          ncm_parameters[key] = raw
+      except OSError:
+        pass
+    usb_parameters = {}
+    for key in ('speed', 'power/control', 'power/runtime_status', 'power/autosuspend_delay_ms'):
+      try:
+        raw = (Path(device) / key).read_text().strip()
+        if re.fullmatch(r'[a-zA-Z0-9_.-]{1,32}', raw):
+          usb_parameters[key] = raw
+      except OSError:
+        pass
     if (socket.if_nametoindex(interface) != index or usb_device(interface) != device
         or (NET / interface / 'carrier').read_text().strip() != '1'
         or not all(k in values for k in ('rx_errors', 'rx_packets'))):
@@ -498,7 +517,8 @@ def ncm_counter_sample(status, previous, now):
   except (OSError, ValueError):
     return unavailable
   result = {'state': 'baseline', 'sample_mono': now, 'interface': interface,
-            'interface_index': index, 'device': device, 'totals': values}
+            'interface_index': index, 'device': device, 'totals': values,
+            'ncm_parameters': ncm_parameters, 'usb_parameters': usb_parameters}
   if (not previous or previous.get('interface') != interface
       or previous.get('interface_index') != index or previous.get('device') != device):
     return result
