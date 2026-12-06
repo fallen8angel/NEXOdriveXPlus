@@ -164,7 +164,25 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
       if frame == 0 or (frame + 1) % 10 == 0 or frame + 1 == frames:
         save_json(stage / 'candidate-progress.json', {'stage': role, 'frames_completed': frame + 1, 'total': frames})
 
-    if role.startswith('split_diag_'):
+    if role.startswith('split_partb_'):
+      from openpilot.tools.jetson import carrot_external_partb as partb
+      if role in ('split_partb_model_whole', 'split_partb_model_right'):
+        result = partb.trace_model(stage, role.rsplit('_', 1)[1])
+      elif role in ('split_partb_trace_whole', 'split_partb_trace_right'):
+        result = partb.trace_replay(stage, role.rsplit('_', 1)[1])
+      elif role == 'split_partb_compare':
+        result = partb.compare_trace(stage)
+      elif role == 'split_partb_promote_model':
+        result = partb.promotion_model(stage)
+      elif role == 'split_partb_promote_replay':
+        result = partb.promotion_replay(stage, spec, frames, progress)
+      elif role in ('split_partb_alt_left', 'split_partb_alt_right'):
+        result = partb.alternative_extract(stage, role.rsplit('_', 1)[1])
+      elif role == 'split_partb_alt_replay':
+        result = partb.alternative_replay(stage, spec, frames, progress)
+      else:
+        raise ValueError('Unknown Part B research phase')
+    elif role.startswith('split_diag_'):
       from openpilot.tools.jetson import carrot_external_split_diagnose as diag
       if role == 'split_diag_patched':
         result = diag.patched_full(stage, spec, frames, progress)
@@ -204,7 +222,7 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
       def record(frame, values):
         save_arrays(stage / f'{ref_prefix}-{frame}.npz', values)
         progress(frame)
-      if cache_mode == 'split-diagnose':
+      if cache_mode in ('split-diagnose', 'split-partb'):
         def record_inputs(frame, values):
           save_arrays(stage / f'diag-input-{frame}.npz', values)
         result = replay(session, spec, frames, record, observe_inputs=record_inputs)
@@ -355,6 +373,12 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       roles = ('cpu_reference', 'onnx_prepatch', 'split_contract', 'split_extract_left', 'split_extract_right',
                'split_diag_patched', 'split_diag_anchor_model', 'split_diag_anchor', 'split_diag_native',
                'split_diag_widen_left', 'split_diag_widen_right', 'split_diag_fp32')
+    if cache_mode == 'split-partb':
+      roles = ('cpu_reference', 'onnx_prepatch', 'split_contract', 'split_extract_left', 'split_extract_right',
+               'split_diag_patched', 'split_diag_anchor_model', 'split_diag_anchor', 'split_diag_native',
+               'split_partb_model_whole', 'split_partb_trace_whole', 'split_partb_model_right',
+               'split_partb_trace_right', 'split_partb_compare', 'split_partb_promote_model', 'split_partb_promote_replay',
+               'split_partb_alt_left', 'split_partb_alt_right', 'split_partb_alt_replay')
     if cache_mode == 'pair':
       roles = ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'gpu_replay')
     staged_replay = reviewed_plan is not None or cache_mode in ('workspace', 'native', 'native-split')
@@ -386,7 +410,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       phase_args = (role, release, source, spec, stage, phase_frames, tactic_mib)
       if reviewed_plan and role in ('verify_plan', 'short_gpu', 'gpu_replay'):
         phase_args += (None, reviewed_plan)
-      elif cache_mode == 'split-diagnose' and role == 'cpu_reference':
+      elif cache_mode in ('split-diagnose', 'split-partb') and role == 'cpu_reference':
         phase_args += (cache_mode,)
       elif cache_mode and (role in ('trt_build', 'trt_cold') or (role == 'onnx_prepatch' and cache_mode == 'native-split')):
         phase_args += (cache_mode,)
@@ -426,7 +450,13 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
           raise RuntimeError('Cold engine completed without a usable timing cache; warm build stopped')
     if source_path(root, spec) != source:
       raise ValueError('Source changed during candidate trial')
-    if cache_mode == 'split-diagnose':
+    if cache_mode == 'split-partb':
+      from openpilot.tools.jetson.carrot_external_partb import report
+      status.update(state='external_partb_diagnosis_complete', phase='split_partb_complete',
+                    partb_attribution=report(status['split_partb_compare'], status['split_partb_promote_replay'],
+                                             status['split_diag_native'], status['split_partb_alt_replay']),
+                    partition_cut=340, production_activation_allowed=False, engine_build_attempted=False)
+    elif cache_mode == 'split-diagnose':
       from openpilot.tools.jetson.carrot_external_split_diagnose import attribution
       status.update(state='external_split_diagnosis_complete', phase='split_diagnosis_complete',
                     precision_attribution=attribution(status['split_diag_patched'], status['split_diag_anchor'],
@@ -473,6 +503,7 @@ def main():
   mode.add_argument('--timing-cache-pair', action='store_true', help='Compare OPT3 cold and warm builds in separate scratch workers')
   mode.add_argument('--seeded-timing-cache', action='store_true', help='Three synthetic frames using a required, read-only local timing seed')
   mode.add_argument('--heap-trim-build', action='store_true', help='Three synthetic frames with one measured libc heap trim before serialization; no live weight release')
+  mode.add_argument('--split-partb', action='store_true', help='CPU-only bounded Part B node probes and isolated FP32 arithmetic comparison')
   mode.add_argument('--split-diagnose', action='store_true', help='Three-frame raw/patched/FP16/FP32 CPU-only precision attribution; never builds engines')
   mode.add_argument('--split-cpu-only', action='store_true', help='Cut-340 private extraction and three-frame CPU parity only')
   mode.add_argument('--split-gpu-trial', action='store_true', help='Cut-340 private CPU parity, independent builds and three-frame GPU replay')
@@ -490,7 +521,7 @@ def main():
     parser.error('--tactic128 requires a three-frame offline trial')
   if bool(args.reviewed_plan) != bool(args.provenance_sha256):
     parser.error('--reviewed-plan requires --provenance-sha256')
-  if args.tactic128 and (args.inventory_plans or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.heap_trim_build or args.split_cpu_only or args.split_gpu_trial or args.split_diagnose):
+  if args.tactic128 and (args.inventory_plans or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.heap_trim_build or args.split_cpu_only or args.split_gpu_trial or args.split_diagnose or args.split_partb):
     parser.error('Conflict with --tactic128')
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   if args.inventory_plans:
@@ -508,6 +539,8 @@ def main():
   cache_mode = 'existing' if args.seeded_timing_cache else 'pair' if args.timing_cache_pair else None
   if args.heap_trim_build:
     cache_mode = 'heap-trim'
+  if args.split_partb:
+    cache_mode = 'split-partb'
   if args.split_diagnose:
     cache_mode = 'split-diagnose'
   if args.split_cpu_only:
@@ -526,7 +559,7 @@ def main():
                  external_parser_only=args.parser_memory_only, external_tactic128=args.tactic128, external_cache_mode=cache_mode,
                  on_progress=lambda message: print(message, flush=True))
   print(json.dumps(result, ensure_ascii=False, indent=2))
-  return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed', 'external_parser_memory_complete', 'external_split_cpu_complete', 'external_split_diagnosis_complete') else 1
+  return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed', 'external_parser_memory_complete', 'external_split_cpu_complete', 'external_split_diagnosis_complete', 'external_partb_diagnosis_complete') else 1
 
 
 if __name__ == '__main__':
