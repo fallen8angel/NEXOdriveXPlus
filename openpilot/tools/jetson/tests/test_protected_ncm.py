@@ -457,3 +457,127 @@ def test_ncm_passive_byte_rates_are_not_packet_loss(tmp_path, monkeypatch):
   assert second['rx_bytes_per_s'] == 2048
   assert second['tx_bytes_per_s'] == 1024
   assert second['rx_errors_per_s'] == 2
+
+
+@pytest.mark.parametrize('reply,state,quit_called', [
+  ('ao 0', 'packagekit_quit_requested', True),
+  ('ao 1 "/org/freedesktop/PackageKit/transactions/1"', 'packagekit_busy', False),
+  ('', 'packagekit_unconfirmed', False),
+  ('error', 'packagekit_unconfirmed', False),
+])
+def test_apt_packagekit_only_requests_idle_quit(monkeypatch, reply, state, quit_called):
+  calls = []
+  def run(*args, timeout):
+    assert timeout == 3 and '--auto-start=no' in args
+    calls.append(args[-1])
+    if args[-1] == 'GetTransactionList':
+      return reply
+    assert args[-1] == 'SuggestDaemonQuit'
+    return ''
+  monkeypatch.setattr(ncm, 'run', run)
+  assert ncm.apt_packagekit_idle_quit() == state
+  assert calls == ['GetTransactionList'] + (['SuggestDaemonQuit'] if quit_called else [])
+
+
+def test_apt_packagekit_query_failure_never_requests_exit(monkeypatch):
+  def run(*args, timeout):
+    assert args[-1] == 'GetTransactionList'
+    raise subprocess.TimeoutExpired(args, timeout)
+  monkeypatch.setattr(ncm, 'run', run)
+  assert ncm.apt_packagekit_idle_quit() == 'packagekit_unconfirmed'
+
+
+@pytest.fixture
+def apt_ram_fixture(tmp_path, monkeypatch):
+  import os
+  import stat
+  ram = tmp_path / 'ram'
+  var = ram / 'var'
+  lists, cache = var / 'lib/apt/lists', var / 'cache/apt'
+  lists.mkdir(parents=True)
+  (cache / 'archives').mkdir(parents=True)
+  data = lists / 'ports.ubuntu.com_ubuntu-ports_dists_jammy_Packages'
+  data.write_bytes(b'x' * 8192)
+  preserved = cache / 'archives/keep.deb'
+  preserved.write_bytes(b'never delete')
+  def mount(path):
+    return {'target': str(ram), 'fstype': 'tmpfs'}
+  monkeypatch.setattr(ncm, 'apt_mount', mount)
+  monkeypatch.setattr(ncm, 'apt_owned_regular', lambda info:
+                      stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1)
+  # Fixture paths are actual files but not root-owned on unprivileged CI.
+  # Keep mount identity checks active; replace only root directory ownership.
+  monkeypatch.setattr(ncm, 'apt_lock_parent', lambda parent, upper, volatile:
+                      ncm.apt_cache_view(parent, upper, volatile))
+  monkeypatch.setattr(ncm, 'APT_MIN_RECLAIM', 1)
+  monkeypatch.setattr(ncm, 'apt_memory_available', lambda:
+                      ncm.APT_MIN_AVAILABLE - 4096 if data.exists() else ncm.APT_MIN_AVAILABLE + 4096)
+  monkeypatch.setattr(ncm, 'apt_processes', lambda: set())
+  return ram, var, lists, cache, data, preserved
+
+
+def test_apt_pressure_creates_missing_real_lock_files_and_reclaims_only_indices(apt_ram_fixture):
+  ram, var, lists, cache, data, preserved = apt_ram_fixture
+  result = ncm.apt_cache_pressure(ram, var)
+  assert result['state'] == 'reclaimed'
+  assert result['lock_files_created'] == [str(lists / 'lock'), str(cache / 'archives/lock')]
+  assert result['removed_bytes'] > 0 and result['available_change_bytes'] == 8192
+  assert result['ai_memory_admission_observed'] is True
+  assert not data.exists()
+  assert preserved.read_bytes() == b'never delete'
+  assert (lists / 'lock').is_file() and (cache / 'archives/lock').is_file()
+
+
+@pytest.mark.parametrize('processes,state', [
+  ({'packagekitd'}, 'packagekit_quit_requested'),
+  ({'apt-get'}, 'package_manager_present'),
+  ({'dpkg', 'packagekitd'}, 'package_manager_present'),
+])
+def test_apt_pressure_defers_every_active_or_exiting_manager(apt_ram_fixture, monkeypatch, processes, state):
+  ram, var, lists, cache, data, preserved = apt_ram_fixture
+  monkeypatch.setattr(ncm, 'apt_processes', lambda: processes)
+  def quit_idle():
+    assert processes == {'packagekitd'}
+    return 'packagekit_quit_requested'
+  monkeypatch.setattr(ncm, 'apt_packagekit_idle_quit', quit_idle)
+  result = ncm.apt_cache_pressure(ram, var)
+  assert result['state'] == state
+  assert result['removed_bytes'] == 0 and data.exists() and preserved.exists()
+  assert not (lists / 'lock').exists()
+
+
+def test_apt_pressure_rechecks_processes_under_both_locks(apt_ram_fixture, monkeypatch):
+  ram, var, lists, cache, data, preserved = apt_ram_fixture
+  states = iter([set(), {'packagekitd'}])
+  monkeypatch.setattr(ncm, 'apt_processes', lambda: next(states))
+  result = ncm.apt_cache_pressure(ram, var)
+  assert result['state'] == 'package_manager_present'
+  assert data.exists() and preserved.exists() and result['removed_bytes'] == 0
+  assert (lists / 'lock').exists() and (cache / 'archives/lock').exists()
+
+
+def test_apt_pressure_rejects_symlink_lock_before_removing_any_cache(apt_ram_fixture):
+  ram, var, lists, cache, data, preserved = apt_ram_fixture
+  (cache / 'archives/lock').symlink_to(preserved)
+  result = ncm.apt_cache_pressure(ram, var)
+  assert result['state'] == 'lock_or_cache_unconfirmed'
+  assert result['removed_bytes'] == 0
+  assert data.exists() and preserved.read_bytes() == b'never delete'
+
+
+def test_apt_pressure_respects_real_posix_lock_contention(apt_ram_fixture):
+  import sys
+  ram, var, lists, cache, data, preserved = apt_ram_fixture
+  lock = cache / 'archives/lock'
+  lock.touch()
+  code = 'import fcntl,sys; f=open(sys.argv[1],"r+"); fcntl.lockf(f,fcntl.LOCK_EX); print("locked",flush=True); sys.stdin.read()'
+  with subprocess.Popen([sys.executable, '-c', code, str(lock)], stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, text=True) as child:
+    try:
+      assert child.stdout.readline().strip() == 'locked'
+      result = ncm.apt_cache_pressure(ram, var)
+      assert result['state'] == 'apt_busy' and result['removed_bytes'] == 0
+      assert data.exists() and preserved.exists()
+    finally:
+      child.stdin.close()
+      child.wait(timeout=5)
