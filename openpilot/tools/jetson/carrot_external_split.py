@@ -338,7 +338,15 @@ def check_link(previous=None):
 def boot_evidence():
   """Read existing worker timing; no USB reset or changes to boot policy."""
   ncm = read_report(Path('/run/nexo-ncm-status.json'))
-  return {'first_ready_delay_s': ncm.get('first_ready_delay_s'),
+  data = ncm.get('data_counters') or {}
+  usb = data.get('usb_parameters') or {}
+  speed = usb.get('speed')
+  return {'negotiated_usb_speed_mbps': speed,
+          'usb_speed_class': 'high_speed_480' if speed == '480' else 'super_speed' if speed in ('5000', '10000', '20000') else 'unknown_or_other',
+          'usb_device_path': data.get('device'), 'usb_power_control': usb.get('power/control'),
+          'usb_runtime_status': usb.get('power/runtime_status'),
+          'usb_speed_root_cause_confirmed': False,
+          'first_ready_delay_s': ncm.get('first_ready_delay_s'),
           'boot_wait_observed_s': ncm.get('boot_wait_observed_s'),
           'carrier_loss_observations_at_sample': ncm.get('carrier_loss_observations'),
           'scope': 'worker_observed_boot_wait_not_root_cause'}
