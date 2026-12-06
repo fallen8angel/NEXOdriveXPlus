@@ -129,7 +129,7 @@ def carrot_catalog_status(root):
   rows = {}
   for frames in ('3', '3-tactic128', '3-seeded', '3-cache-pair', '140', 'parser-memory', 'reviewed-140', 'workspace-140', 'native-140', 'native-split-140', 'split-340-cpu-3', 'split-340-gpu-3', 'split-340-diagnose-3', 'split-340-partb-3', 'split-refine-3'):
     path = cache / f'nexo-carrot-light-speed-2-{frames}-result.json'
-    result = record(path, 524288 if frames == 'split-refine-3' else 65536) if not path.is_symlink() and path.is_file() else {}
+    result = (record(path, 524288) if frames == 'split-refine-3' else record(path)) if not path.is_symlink() and path.is_file() else {}
     if result:
       rows[str(frames)] = {k: result[k] for k in ('candidate', 'upstream_commit', 'model_sha256', 'requested_frames',
         'state', 'phase', 'elapsed_s', 'candidate_progress', 'cpu_reference', 'trt_build', 'gpu_replay', 'error', 'minimum_memory_available_bytes',
