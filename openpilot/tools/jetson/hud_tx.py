@@ -90,7 +90,7 @@ class HudTx:
         or any(item['kind'] == P.Msg.STATE_REQ for item in items)):
       return False
     # A short normal burst should finish without losing HUD or media.
-    if now - min(items[0]['queued'], self.state_wait_since) < .1:
+    if now - min(items[0]['queued'], self.state_wait_since) < .05:
       return False
     # Every discarded frame is wholly unsent. Later sequence numbers may
     # skip these frames; a partially written message must finish or close.
