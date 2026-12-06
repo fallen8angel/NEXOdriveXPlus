@@ -15,7 +15,9 @@ import shlex
 import socket
 import subprocess
 import tempfile
+import threading
 import time
+import stat
 
 ROOT = Path('/opt/carrot-jetlink')
 RUN = Path('/run')
@@ -523,6 +525,133 @@ def network_loop(root=ROOT):
     restore_network()
 
 
+# The factory volatile /var can accumulate hundreds of MiB of rebuildable
+# APT metadata. Only reclaim cache files that actually occupy that tmpfs.
+# Do not change package configuration, disable timers, remove locks, or touch
+# the protected APP, SETUP, dpkg database or NVIDIA gadget backing image.
+VOLATILE = Path('/run/carrot-volatile')
+APT_MIN_AVAILABLE = 13 * 1024**3 // 2
+APT_MIN_RECLAIM = 256 * 1024**2
+
+
+def apt_mount(path):
+  rows = json.loads(run('findmnt', '-J', '-o', 'TARGET,FSTYPE,OPTIONS', '-T', str(path)))['filesystems']
+  if len(rows) != 1:
+    raise ValueError('Ambiguous APT mount')
+  return rows[0]
+
+
+def apt_cache_view(visible, upper, volatile=VOLATILE):
+  """Require a direct RAM bind or the exact reviewed overlay upper directory."""
+  if any(p.is_symlink() for p in (visible, *visible.parents, upper, *upper.parents)):
+    raise ValueError('Symlink in APT cache path')
+  if not visible.is_dir() or not upper.is_dir() or not upper.is_relative_to(volatile):
+    raise ValueError('Missing APT volatile directory')
+  ram = apt_mount(volatile)
+  if ram['fstype'] != 'tmpfs' or Path(ram['target']) != volatile or upper.stat().st_dev != volatile.stat().st_dev:
+    raise ValueError('APT cache upper is not the factory tmpfs')
+  mount = apt_mount(visible)
+  if mount['fstype'] == 'tmpfs' and visible.samefile(upper):
+    return
+  if mount['fstype'] == 'overlay':
+    options = dict(item.split('=', 1) for item in mount['options'].split(',') if '=' in item)
+    relative = visible.relative_to(Path(mount['target']))
+    if 'upperdir' in options and Path(options['upperdir']) / relative == upper:
+      return
+  raise ValueError('Unverified APT volatile cache view')
+
+
+def apt_cache_candidates(lists, cache):
+  # These are downloaded indices and generated binary caches, never packages,
+  # lock files, partial downloads, credentials or dpkg status.
+  return [p for p in lists.glob('ports.ubuntu.com_ubuntu-ports_dists_jammy*')
+          if p.is_file() and not p.is_symlink()] + [
+            p for p in (cache / 'pkgcache.bin', cache / 'srcpkgcache.bin')
+            if p.is_file() and not p.is_symlink()]
+
+
+def apt_memory_available():
+  with open('/proc/meminfo') as stream:
+    for line in stream:
+      if line.startswith('MemAvailable:'):
+        return int(line.split()[1]) * 1024
+  raise ValueError('MemAvailable missing')
+
+
+def apt_cache_pressure(volatile=VOLATILE, var=Path('/var')):
+  import fcntl
+  from contextlib import ExitStack
+
+  before = apt_memory_available()
+  result = {'state': 'not_needed', 'available_before': before, 'removed_bytes': 0}
+  if before >= APT_MIN_AVAILABLE:
+    return result
+  lists, cache = var / 'lib/apt/lists', var / 'cache/apt'
+  upper_lists, upper_cache = volatile / 'var/lib/apt/lists', volatile / 'var/cache/apt'
+  apt_cache_view(lists, upper_lists, volatile)
+  apt_cache_view(cache, upper_cache, volatile)
+  candidates = apt_cache_candidates(upper_lists, upper_cache)
+  # Do not run an APT command: that could rebuild the very cache being freed.
+  # Skip when package management is active, even if it has not taken a lock.
+  names = {'apt', 'apt-get', 'apt-cache', 'aptitude', 'dpkg', 'unattended-upgr', 'packagekitd'}
+  for path in Path('/proc').glob('[0-9]*/comm'):
+    try:
+      if path.read_text().strip() in names:
+        return {**result, 'state': 'package_manager_present'}
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+      continue
+  def reviewed(p):
+    view = (lists if p.parent == upper_lists else cache) / p.name
+    a, b = p.lstat(), view.lstat()
+    if (not stat.S_ISREG(a.st_mode) or not stat.S_ISREG(b.st_mode)
+        or a.st_uid != 0 or b.st_uid != 0 or a.st_nlink != 1 or b.st_size != a.st_size):
+      raise ValueError('Unexpected APT cache file identity')
+    return view, a.st_blocks * 512
+  entries = [reviewed(p) for p in candidates]
+  if sum(size for _, size in entries) < APT_MIN_RECLAIM:
+    return {**result, 'state': 'below_reclaim_threshold'}
+  with ExitStack() as stack:
+    # Hold the same POSIX locks as APT. Never create or remove its lock files.
+    for lock in (lists / 'lock', cache / 'archives/lock'):
+      if any(p.is_symlink() for p in (lock, *lock.parents)):
+        raise ValueError('Unsafe APT lock')
+      fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+      stack.callback(os.close, fd)
+      info = os.fstat(fd)
+      if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
+        raise ValueError('Unexpected APT lock identity')
+      try:
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      except BlockingIOError:
+        return {**result, 'state': 'apt_busy'}
+    # Revalidate both mounts and the exact cache entries under the locks.
+    apt_cache_view(lists, upper_lists, volatile)
+    apt_cache_view(cache, upper_cache, volatile)
+    for p in candidates:
+      view, size = reviewed(p)
+      view.unlink()  # Through the live view, never bypass an overlay mount.
+      result['removed_bytes'] += size
+  result.update(state='reclaimed', available_after=apt_memory_available())
+  return result
+
+
+def apt_pressure_loop(stop, root=ROOT):
+  # Separate from the two-second NCM loop; a slow package-manager check must
+  # never delay address recovery or hold up the boot updater.
+  while not stop.wait(30):
+    try:
+      value = load(root)
+      if value is None or value.get('display_only') is not True:
+        continue
+      result = apt_cache_pressure()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+      result = {'state': 'skipped', 'error': f'{type(error).__name__}: {error}'[:240]}
+    try:
+      write(RUN / 'nexo-apt-pressure.json', json.dumps({**result, 'updated': time.monotonic()}))
+    except (OSError, ValueError):
+      pass
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('action', choices=('network',))
@@ -534,7 +663,14 @@ def main():
   import fcntl
   with (RUN / 'nexo-ncm-worker.lock').open('a') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    network_loop()
+    stop = threading.Event()
+    worker = threading.Thread(target=apt_pressure_loop, args=(stop,), name='nexo-apt-pressure', daemon=True)
+    worker.start()
+    try:
+      network_loop()
+    finally:
+      stop.set()
+      worker.join(timeout=1)
 
 
 if __name__ == '__main__':
