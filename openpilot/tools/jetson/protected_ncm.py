@@ -690,12 +690,106 @@ def apt_memory_available():
   raise ValueError('MemAvailable missing')
 
 
-def apt_cache_pressure(volatile=VOLATILE, var=Path('/var')):
+def apt_processes():
+  names = {'apt', 'apt-get', 'apt-cache', 'aptitude', 'apt-helper', 'apt.systemd.dail',
+           'dpkg', 'unattended-upgr', 'packagekitd'}
+  found = set()
+  for path in Path('/proc').glob('[0-9]*/comm'):
+    try:
+      name = path.read_text().strip()
+      if name in names:
+        found.add(name)
+    except (FileNotFoundError, ProcessLookupError):
+      continue
+  return found
+
+
+def apt_packagekit_idle_quit():
+  """Never activate PackageKit or terminate an active transaction."""
+  base = ('busctl', '--system', '--auto-start=no', 'call',
+          'org.freedesktop.PackageKit', '/org/freedesktop/PackageKit', 'org.freedesktop.PackageKit')
+  try:
+    reply = run(*base, 'GetTransactionList', timeout=3)
+    if reply != 'ao 0':
+      return 'packagekit_busy' if re.fullmatch(r'ao [1-9][0-9]*(?: .*)?', reply) else 'packagekit_unconfirmed'
+    run(*base, 'SuggestDaemonQuit', timeout=3)
+    return 'packagekit_quit_requested'
+  except (OSError, subprocess.SubprocessError, ValueError):
+    return 'packagekit_unconfirmed'
+
+
+def apt_owned_regular(info):
+  return stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+
+
+def apt_owned_directory(path):
+  info = path.lstat()
+  return stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+
+
+def apt_lock_parent(parent, upper, volatile):
+  """Validate an existing lock directory, including an uncopied overlay directory."""
+  if any(p.is_symlink() for p in (parent, *parent.parents, upper, *upper.parents)):
+    raise ValueError('Symlink in APT lock path')
+  if not parent.exists() and not upper.exists() and parent.name == upper.name == 'archives':
+    # Some protected images omit the rebuildable archives directory entirely.
+    # Only provision this exact child of the already verified cache view.
+    apt_cache_view(parent.parent, upper.parent, volatile)
+    if not apt_owned_directory(parent.parent):
+      raise ValueError('Unsafe APT archives parent')
+    parent.mkdir(mode=0o755, exist_ok=True)
+  if not parent.is_dir() or not apt_owned_directory(parent):
+    raise ValueError('Missing or unsafe APT lock directory')
+  if upper.exists():
+    apt_cache_view(parent, upper, volatile)
+    return
+  # An existing overlay directory can have no RAM upper until the first write.
+  # Verify its parent and exact upper mapping before allowing that copy-up.
+  apt_cache_view(parent.parent, upper.parent, volatile)
+  mount = apt_mount(parent)
+  options = dict(item.split('=', 1) for item in mount['options'].split(',') if '=' in item)
+  if (mount['fstype'] != 'overlay' or 'upperdir' not in options
+      or Path(options['upperdir']) / parent.relative_to(Path(mount['target'])) != upper):
+    raise ValueError('Unverified APT lock directory upper')
+
+
+def apt_take_lock(stack, lock, upper, volatile, created):
+  """Use APT's own POSIX lock file, creating it only in the proven RAM view."""
   import fcntl
+  apt_lock_parent(lock.parent, upper.parent, volatile)
+  if lock.is_symlink() or upper.is_symlink():
+    raise ValueError('Unsafe APT lock symlink')
+  flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+  try:
+    fd = os.open(lock, flags)
+  except FileNotFoundError:
+    try:
+      fd = os.open(lock, flags | os.O_CREAT | os.O_EXCL, 0o640)
+      created.append(str(lock))
+    except FileExistsError:
+      fd = os.open(lock, flags)
+  stack.callback(os.close, fd)
+  info = os.fstat(fd)
+  if not apt_owned_regular(info):
+    raise ValueError('Unexpected APT lock identity')
+  fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  apt_cache_view(lock.parent, upper.parent, volatile)
+  visible = lock.lstat()
+  backing = upper.lstat()
+  if (not apt_owned_regular(visible) or not apt_owned_regular(backing)
+      or (info.st_dev, info.st_ino) != (visible.st_dev, visible.st_ino)):
+    raise ValueError('APT lock replaced or not in verified RAM view')
+  # Never remove a lock file, including one created by this worker.
+  return fd
+
+
+def apt_cache_pressure(volatile=VOLATILE, var=Path('/var')):
   from contextlib import ExitStack
 
   before = apt_memory_available()
-  result = {'state': 'not_needed', 'available_before': before, 'removed_bytes': 0}
+  result = {'state': 'not_needed', 'available_before': before, 'removed_bytes': 0,
+            'required_available_bytes': APT_MIN_AVAILABLE,
+            'shortfall_bytes': max(0, APT_MIN_AVAILABLE - before), 'lock_files_created': []}
   if before >= APT_MIN_AVAILABLE:
     return result
   lists, cache = var / 'lib/apt/lists', var / 'cache/apt'
@@ -703,53 +797,55 @@ def apt_cache_pressure(volatile=VOLATILE, var=Path('/var')):
   apt_cache_view(lists, upper_lists, volatile)
   apt_cache_view(cache, upper_cache, volatile)
   candidates = apt_cache_candidates(upper_lists, upper_cache)
-  # Do not run an APT command: that could rebuild the very cache being freed.
-  # Skip when package management is active, even if it has not taken a lock.
-  names = {'apt', 'apt-get', 'apt-cache', 'aptitude', 'dpkg', 'unattended-upgr', 'packagekitd'}
-  for path in Path('/proc').glob('[0-9]*/comm'):
-    try:
-      if path.read_text().strip() in names:
-        return {**result, 'state': 'package_manager_present'}
-    except (FileNotFoundError, ProcessLookupError, PermissionError):
-      continue
   def reviewed(p):
     view = (lists if p.parent == upper_lists else cache) / p.name
     a, b = p.lstat(), view.lstat()
-    if (not stat.S_ISREG(a.st_mode) or not stat.S_ISREG(b.st_mode)
-        or a.st_uid != 0 or b.st_uid != 0 or a.st_nlink != 1 or b.st_size != a.st_size):
+    if (not apt_owned_regular(a) or not apt_owned_regular(b) or b.st_size != a.st_size):
       raise ValueError('Unexpected APT cache file identity')
     return view, a.st_blocks * 512
   entries = [reviewed(p) for p in candidates]
-  if sum(size for _, size in entries) < APT_MIN_RECLAIM:
+  result['candidate_bytes'] = sum(size for _, size in entries)
+  if result['candidate_bytes'] < APT_MIN_RECLAIM:
     return {**result, 'state': 'below_reclaim_threshold'}
-  with ExitStack() as stack:
-    # Hold the same POSIX locks as APT. Never create or remove its lock files.
-    for lock in (lists / 'lock', cache / 'archives/lock'):
-      if any(p.is_symlink() for p in (lock, *lock.parents)):
-        raise ValueError('Unsafe APT lock')
-      fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-      stack.callback(os.close, fd)
-      info = os.fstat(fd)
-      if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
-        raise ValueError('Unexpected APT lock identity')
-      try:
-        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-      except BlockingIOError:
-        return {**result, 'state': 'apt_busy'}
-    # Revalidate both mounts and the exact cache entries under the locks.
-    apt_cache_view(lists, upper_lists, volatile)
-    apt_cache_view(cache, upper_cache, volatile)
-    for p in candidates:
-      view, size = reviewed(p)
-      view.unlink()  # Through the live view, never bypass an overlay mount.
-      result['removed_bytes'] += size
-  result.update(state='reclaimed', available_after=apt_memory_available())
+  processes = apt_processes()
+  if processes:
+    if processes == {'packagekitd'}:
+      # SuggestDaemonQuit may race a new request. Do not reclaim in this pass;
+      # the next pass must independently see no process and acquire both locks.
+      return {**result, 'state': apt_packagekit_idle_quit(), 'package_processes': sorted(processes)}
+    return {**result, 'state': 'package_manager_present', 'package_processes': sorted(processes)}
+  try:
+    with ExitStack() as stack:
+      # APT itself creates missing lock files. Do so only in the reviewed
+      # volatile view, never bypass a lock or remove an existing lock inode.
+      for lock, upper in ((lists / 'lock', upper_lists / 'lock'),
+                          (cache / 'archives/lock', upper_cache / 'archives/lock')):
+        apt_take_lock(stack, lock, upper, volatile, result['lock_files_created'])
+      processes = apt_processes()
+      if processes:
+        return {**result, 'state': 'package_manager_present', 'package_processes': sorted(processes)}
+      apt_cache_view(lists, upper_lists, volatile)
+      apt_cache_view(cache, upper_cache, volatile)
+      # Validate the entire set under both locks before deleting any entry.
+      entries = [reviewed(p) for p in candidates]
+      for view, size in entries:
+        view.unlink()
+        result['removed_bytes'] += size
+  except BlockingIOError:
+    return {**result, 'state': 'apt_busy'}
+  except (OSError, ValueError, KeyError, TypeError) as error:
+    return {**result, 'state': 'reclaim_incomplete' if result['removed_bytes'] else 'lock_or_cache_unconfirmed',
+            'error': f'{type(error).__name__}: {error}'[:240], 'available_after': apt_memory_available()}
+  after = apt_memory_available()
+  result.update(state='reclaimed', available_after=after, available_change_bytes=after - before,
+                shortfall_bytes=max(0, APT_MIN_AVAILABLE - after), ai_memory_admission_observed=after >= APT_MIN_AVAILABLE)
   return result
 
 
 def apt_pressure_loop(stop, root=ROOT):
   # Separate from the two-second NCM loop; a slow package-manager check must
   # never delay address recovery or hold up the boot updater.
+  last_reclaim = None
   while not stop.wait(30):
     try:
       value = load(root)
@@ -758,8 +854,12 @@ def apt_pressure_loop(stop, root=ROOT):
       result = apt_cache_pressure()
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
       result = {'state': 'skipped', 'error': f'{type(error).__name__}: {error}'[:240]}
+    stamp = time.monotonic()
+    if result.get('state') in ('reclaimed', 'reclaim_incomplete') and result.get('removed_bytes', 0) > 0:
+      last_reclaim = {k: result.get(k) for k in ('state', 'removed_bytes', 'available_before', 'available_after', 'available_change_bytes')}
+      last_reclaim['updated'] = stamp
     try:
-      write(RUN / 'nexo-apt-pressure.json', json.dumps({**result, 'updated': time.monotonic()}))
+      write(RUN / 'nexo-apt-pressure.json', json.dumps({**result, 'updated': stamp, 'last_reclaim': last_reclaim}))
     except (OSError, ValueError):
       pass
 
