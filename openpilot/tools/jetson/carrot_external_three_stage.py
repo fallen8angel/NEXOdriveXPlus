@@ -341,4 +341,9 @@ def report(status):
           'stage_chained_outside': [r['outside_tolerance'] for r in three.get('stage_chained') or []],
           'trace': trace_summary(rows), 'probe_results': [{k: r.get(k) for k in ('index', 'op', 'state', 'metric', 'controls_exact')} for r in rows],
           'runtime_cast_comparison': status.get('split_three_cast_compare', {}),
+          'add437_operands': status.get('split_focus_add437', {}),
+          'add437_fp32_replay': compact(status.get('split_refine_promote_replay_427', {})),
+          'add437_fp32_preparation': status.get('split_refine_promote_427', {}),
+          'middle_samples': [{k: row.get(k) for k in ('index', 'op', 'name', 'state', 'controls_exact', 'metric')}
+                             for key, row in sorted(status.items()) if key.startswith('split_focus_middle_') and isinstance(row, dict)],
           'gpu_build_authorized': False, 'production_activation_allowed': False}
