@@ -54,3 +54,18 @@ def test_counter_reset_never_reports_negative_delta():
             'ncm': {'carrier_loss_observations': value}}
   assert bench.summarize([row(3), row(0), row(4)])['ncm_counter_delta']['carrier_loss_observations'] is None
   assert bench.summarize([])['all_samples_at_or_above_reserve'] is False
+
+
+def test_driver_delta_does_not_compare_renamed_or_reset_counters():
+  first = {'quality': 'verified', 'role': 'jetson', 'interface': 'enx1', 'ifindex': 4,
+           'mono_s': 10., 'totals': {'rx_errors': 10, 'rx_packets': 200},
+           'driver_counters': {'rx_ntbs': 100}}
+  last = {**first, 'mono_s': 20., 'totals': {'rx_errors': 15, 'rx_packets': 2},
+          'driver_counters': {'rx_ntbs': 120}}
+  delta = bench.driver_delta(first, last)
+  assert delta['elapsed_s'] == 10.
+  assert delta['totals'] == {'rx_errors': 5}
+  assert delta['totals_reset'] == ['rx_packets']
+  assert delta['driver_counters'] == {'rx_ntbs': 20}
+  assert bench.driver_delta(first, {**last, 'ifindex': 5}) == {'quality': 'unconfirmed'}
+  assert bench.driver_delta(first, {'quality': 'unavailable'}) == {'quality': 'unconfirmed'}
