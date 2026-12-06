@@ -420,3 +420,45 @@ no inferred hardware capability, no overwrite of prior evidence.
 The same admission, live offroad, runtime memory and deadline gates apply.
 Exact fixture and original normalization attribute checks can block
 the experiment; physical execution remains unverified.
+
+
+## Normalization rounding follow-up
+
+Physical bench at 906984f4 reproduced the exact region8 mismatch in one
+sample (46/648 comparisons). With CPU reference operands native MatMul
+had 9 failures; FP32 MatMul had exactly zero error. With identical GPU
+operands the FP32 result also matched the independent dot reference
+exactly, but against original ONNX output still had 45 failures. The
+previous wide normalization + FP32 MatMul had 52 failures. Thus wider
+MatMul alone is insufficient. The ONNX LayerNormalization specification
+describes a stash-type FP32 normalization stage and a cast before affine
+scaling; the installed ONNX 1.23.0 Python reference may use different
+rounding semantics. Do not equate matching this reference with proving
+specification conformance. See https://onnx.ai/onnx/operators/onnx__LayerNormalization.html
+and the installed reference implementation.
+
+New disconnected-bench command:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_onnx_audit --run --rounding --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+Requires prior exact mismatch and successful precision diagnosis, as
+well as all earlier structural and synthetic prerequisites. Uses the
+same pinned original region and reference hashes. Three distinct
+deterministic synthetic inputs (original, shifted, varied), three
+repetitions each. Four predefined profiles: native; FP32 normalization
+and affine with final FP16 cast; FP32 normalization and separate FP16
+affine boundaries; reference-like explicit half rounding at every
+stage with wide reductions. All non-native profiles use FP32 MatMul
+rounded once to FP16. For the last profile record mean, centered values,
+squares, variance, epsilon addition, square root, reciprocal, normalized
+values, scaled values, affine output for both Q and K; compare each to
+a separate numpy trace and record whether CPU trace exactly matches
+the ONNX reference. Every candidate must independently meet unchanged
+tolerances for all ten original outputs on all patterns and repetitions.
+Exact numeric mismatch count is reported separately from tolerance.
+Timing includes original runner and intermediate diagnostic readback,
+not deployable inference latency. Candidates are not production fixes;
+no automatic profile selection, no resumption of region16 or attention,
+no alteration to pinned graph, runtime, tolerance, or control. Preserve
+earlier receipts and existing memory, deadline and live guards. The
+actual CUDA results and CPU trace exactness remain unverified.
