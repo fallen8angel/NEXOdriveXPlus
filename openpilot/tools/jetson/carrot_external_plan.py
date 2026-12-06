@@ -84,7 +84,8 @@ def inventory(root):
             continue
           if p.suffix not in ('.plan', '.engine') or not entry.is_file(follow_symlinks=False):
             continue
-          row = {'path': str(p), 'model_identity': 'unknown'}
+          row = {'path': str(p), 'model_identity': 'unknown', 'bytes': entry.stat(follow_symlinks=False).st_size,
+                 'load_authorized': False}
           try:
             meta = metadata(fd, p.with_suffix('.json').name)
             sha = meta.get('source_sha256') or (meta.get('spec') or {}).get('sha256')
@@ -98,7 +99,9 @@ def inventory(root):
     except (ValueError, OSError) as e:
       coverage[location] = str(e)
   coverage.update({p: 'unscanned' for p in pending})
-  return {'directories': coverage, 'plans': records, 'deserialized': False}
+  return {'directories': coverage, 'plans': records, 'deserialized': False,
+          'claimed_model_matches': sum(r['model_identity'] == 'claimed_match' for r in records),
+          'compatibility_verified': False, 'production_activation_allowed': False}
 
 
 def runtime_identity():
