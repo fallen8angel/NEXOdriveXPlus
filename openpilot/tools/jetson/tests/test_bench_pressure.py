@@ -69,3 +69,16 @@ def test_driver_delta_does_not_compare_renamed_or_reset_counters():
   assert delta['driver_counters'] == {'rx_ntbs': 20}
   assert bench.driver_delta(first, {**last, 'ifindex': 5}) == {'quality': 'unconfirmed'}
   assert bench.driver_delta(first, {'quality': 'unavailable'}) == {'quality': 'unconfirmed'}
+
+
+def test_bench_reports_missing_display_evidence_without_claiming_inference_on():
+  def row(display):
+    return {'memory_bytes': {}, 'apt': {'quality': 'unavailable'}, 'display': display,
+            'ncm': {}, 'hud': {'quality': 'fresh', 'state': 'waiting_data', 'input_requested': False}}
+  result = bench.summarize([row({'quality': 'unconfirmed'}),
+                           row({'quality': 'fresh', 'state': 'connected', 'inference_enabled': False})])
+  assert not result['all_samples_display_inference_off']
+  assert result['display_connected_samples'] == 1
+  assert result['display_sample_quality']['unconfirmed'] == 1
+  assert result['display_inference_on_samples'] == 0
+  assert result['renderer_waiting_without_input_samples'] == 2
