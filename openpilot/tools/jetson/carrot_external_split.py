@@ -312,7 +312,9 @@ def link_snapshot(now, ncm, display):
       or display.get('transport') != 'ncm-tcp' or display.get('inference_enabled') is not False):
     raise RuntimeError('Split research requires healthy display-only NCM')
   result = {k: ncm.get(k) for k in ('interface_index', 'carrier_loss_observations', 'interface_changes', 'ready_recoveries')}
-  result.update({k: display.get(k) for k in ('connection_anomalies', 'transport_recoveries')})
+  result.update({k: display.get(k) for k in ('connection_anomalies', 'transport_recoveries', 'hud_clock_reject_count')})
+  totals = (ncm.get('data_counters') or {}).get('totals') or {}
+  result.update({k: totals.get(k) for k in ('rx_errors', 'rx_dropped')})
   result['connection_id'] = (display.get('hud_link') or {}).get('connection_id')
   if any(type(v) is not int or v < 0 for k, v in result.items() if k != 'connection_id') or not result['connection_id']:
     raise RuntimeError('Split research link counters unavailable')
