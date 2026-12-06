@@ -121,9 +121,13 @@ def parser_study(vendor, patched, stage):
 def enable_phase_observation(vendor, stage):
   """Bound subphase observation in this one disposable builder, with no CUDA calls in TRT callbacks."""
   import threading
+  base = getattr(vendor, '_Monitor', None)
+  if not isinstance(base, type):
+    save_json(stage / 'trt-subphase.json', {'state': 'monitor_unavailable'})
+    return
   lock = threading.Lock()
   events = []
-  class Monitor(vendor._Monitor):
+  class Monitor(base):
     last = -float('inf')
 
     def phase_start(self, phase_name, parent_phase, num_steps):
@@ -139,6 +143,9 @@ def enable_phase_observation(vendor, stage):
             del events[:-128]
             save_json(stage / 'trt-subphase.json', event)
             save_json(stage / 'trt-subphase-history.json', {'events': events})
+        except (OSError, ValueError, TypeError):
+          # Optional progress evidence must not alter native compilation.
+          pass
         finally:
           lock.release()
   vendor._Monitor = Monitor
