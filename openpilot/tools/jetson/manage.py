@@ -487,6 +487,8 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
       patterns=patterns,minimum_available_bytes=rounding.get('minimum_available_bytes'))
   from openpilot.tools.jetson import comma_onnx_resident
   resident_path = root / 'cache' / comma_onnx_resident.RECEIPT
+  legacy_path = root / 'cache' / comma_onnx_resident.LEGACY_RECEIPT
+  if not resident_path.exists() and not resident_path.is_symlink(): resident_path=legacy_path
   resident = record(resident_path, 524288) if not resident_path.is_symlink() and resident_path.is_file() else {}
   if (resident.get('scope')==comma_onnx_resident.SCOPE and resident.get('source_commit')==COMMA_COMMIT
       and resident.get('sha256')==COMMA_SHA and resident.get('nbytes')==COMMA_BYTES
@@ -504,15 +506,21 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
       item={k:row.get(k) for k in ('state','error','minimum_available_bytes','diagnostics')}
       item['verified']=comma_onnx_resident.passed(name,row)
       if comma_onnx_resident.valid_plan(name,meta,data):
-        item.update(indices=meta['indices'],segments=[s['kind'] for s in data['plan']])
+        item.update(indices=meta['indices'],segments=[s['kind'] for s in data['plan']],
+                    mask_contracts=meta.get('mask_contracts',{}),mask_counts=meta.get('mask_counts',{}))
         if comma_onnx_resident.valid_report(meta,gpu):
           item['patterns']={k:dict(compute_mean_ms=r['compute_mean_ms'],readback_mean_ms=r['readback_mean_ms'],
                                    outside_tolerance=sum(m['outside_tolerance'] for m in r['outputs'].values()),
-                                   exact_mismatch=sum(m['exact_mismatch'] for m in r['outputs'].values()))
+                                   exact_mismatch=sum(m['exact_mismatch'] for m in r['outputs'].values()),
+                                   mask_expected=sum(m.get('mask_expected',0) for m in r['outputs'].values()),
+                                   mask_matched=sum(m.get('mask_matched',0) for m in r['outputs'].values()),
+                                   mask_mismatch=sum(m.get('mask_mismatch',0) for m in r['outputs'].values()),
+                                   softmax_mask_nonzero=sum(m.get('softmax_mask_nonzero',0) for m in r['outputs'].values()))
                             for k,r in gpu['patterns'].items()}
       cases[name]=item
     count=sum(v['verified'] for v in cases.values())
     research['comma_onnx_resident_record']=dict(state=resident.get('state'),error=resident.get('error'),
+      mask_policy=resident.get('mask_policy'),legacy_record=resident_path==legacy_path,
       cases=cases,cases_passed=count,cases_planned=len(comma_onnx_resident.CASES),
       resident_parity_verified=(resident.get('state')=='resident_suite_passed'
                                 and resident.get('model_identity_verified') is True
