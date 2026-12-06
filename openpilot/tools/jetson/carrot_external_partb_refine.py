@@ -191,10 +191,12 @@ def anchor_feeds(stage, cut):
   return feeds, anchor_exact
 
 
-def profile_rows(events):
+def profile_rows(events, declared_cast_names=None):
   """Summarize executed CPU kernel events. Names suggest but do not prove insertion."""
   counts = Counter()
   casts = []
+  origins = Counter()
+  declared_cast_names = set(declared_cast_names or ())
   for event in events:
     if not isinstance(event, dict) or event.get('cat') != 'Node':
       continue
@@ -205,12 +207,17 @@ def profile_rows(events):
     if not isinstance(name, str) or not name.endswith('_kernel_time') or not isinstance(op, str):
       continue
     counts[op] += 1
-    if op == 'Cast' and len(casts) < 24:
-      casts.append({'name': name[:180], 'inserted_name_hint': 'inserted' in name.lower(),
+    if op != 'Cast':
+      continue
+    origin = 'declared_name_match' if name.removesuffix('_kernel_time') in declared_cast_names else (
+      'inserted_name_hint' if 'inserted' in name.lower() else 'unmatched')
+    origins[origin] += 1
+    if len(casts) < 24:
+      casts.append({'name': name[:180], 'inserted_name_hint': 'inserted' in name.lower(), 'origin_hint': origin,
                     'input_type_shape': str(args.get('input_type_shape', ''))[:160],
                     'output_type_shape': str(args.get('output_type_shape', ''))[:300]})
   return {'kernel_counts': dict(counts), 'cast_count': counts['Cast'], 'cast_events': casts,
-          'insertion_proven': False, 'cast_events_truncated': counts['Cast'] > len(casts)}
+          'origin_hint_counts': dict(origins), 'insertion_proven': False, 'cast_events_truncated': counts['Cast'] > len(casts)}
 
 
 def baseline(stage, side, cut):
@@ -243,7 +250,13 @@ def baseline(stage, side, cut):
     events = json.load(stream)
   if not isinstance(events, list):
     raise ValueError('Unexpected CPU profile shape')
-  profile = profile_rows(events)
+  import onnx
+  graph = onnx.load(str(source), load_external_data=False)
+  declared = {n.name for n in graph.graph.node if n.op_type == 'Cast' and n.name}
+  del graph
+  gc.collect()
+  profile = profile_rows(events, declared)
+  profile['named_declared_cast_count'] = len(declared)
   path.unlink()
   save_arrays(stage / f'refine-base-{cut}-{side}.npz', expected)
   return {'state': 'measured', 'control_exact': exact(control), 'control': control,
