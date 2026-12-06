@@ -174,7 +174,7 @@ def node_run(row,state,profile):""").replace(
       ('split_current','wide_prefix') if i in wide_nodes else ('split_current',))""",
   """    variants=('wide_prefix','sigmoid_lut','sigmoid_lut_split_gemm','sigmoid_lut_split_gemm_norm')""").replace(
   "for profile in ('split_current','wide_prefix','wide_prefix_half512'):",
-  "for profile in ('wide_prefix','sigmoid_lut','sigmoid_lut_split_gemm','sigmoid_lut_split_gemm_norm')")
+  "for profile in ('wide_prefix','sigmoid_lut','sigmoid_lut_split_gemm','sigmoid_lut_split_gemm_norm'):")
 
 
 def valid_refine_manifest(m):
