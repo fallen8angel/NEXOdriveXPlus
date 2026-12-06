@@ -503,3 +503,48 @@ input, vehicle control or automatic activation. Actual 16-node and
 attention candidate availability, precision and speed are unverified.
 32/64-node and full-model experiments remain deferred until these
 bounded cases pass.
+
+
+## Source-proven negative-infinity attention mask validation
+
+Physical bench at 5dd7f1e0: exact GPU-resident region8 passed all
+21 executions (3 input patterns, 2 warmups and 5 samples each).
+All ten original outputs matched exactly. Synchronized computation
+means were 86.729, 101.415 and 86.301 ms; separate readback means
+49.365, 50.362 and 49.566 ms. These measurements include host dispatch
+and intermediate realization and are not end-to-end inference.
+Region16 had five eligible windows but CPU fixture creation stopped
+at "CPU intermediate contract/nonfinite: masked_fill". No region16
+GPU execution or attention trial occurred. RAM and services were healthy.
+
+The new resident trial preserves the previous receipt
+nexo-comma-onnx-resident.json and writes a separate
+nexo-comma-onnx-resident-mask.json. Use the same explicit disconnected
+bench command (--run --resident) with unchanged prerequisites and
+memory/deadline/disk/live guards.
+
+A negative infinity is permitted only at a source-proven original
+Where output: exactly one branch is an original initializer containing
+only negative infinity, with matching floating dtype, Boolean condition,
+compatible broadcast shape, and a single direct last-axis Softmax
+consumer inside the selected region. The initializer hash is tied to the
+original weight inventory. Before GPU execution, independently derive
+the expected mask from the original condition and verify every position
+against the CPU result, finite unmasked scores, at least one unmasked
+element per row, finite Softmax and exact zero probability at masked
+positions. Unsupported mask structures fail closed. No assumption about
+the actual pinned model's mask structure is made before this check.
+
+On CUDA, match negative infinity position by position against the
+independent original CPU fixture. Count expected/matched masks, wrong
+or missing masks, and nonzero masked Softmax probabilities separately.
+NaN, positive infinity and nonfinite values elsewhere remain prohibited.
+All finite comparisons retain the original atol/rtol. A mask mismatch
+or nonzero masked probability prevents a region pass regardless of
+finite errors. No replacing infinities with finite sentinels or
+modifying original model bytes or production code. Region8 exact
+revalidation remains first, followed by eligible region16 and attention.
+A selected window without masks is not evidence of mask parity. The
+new physical result, actual mask source contract and broader region
+candidate availability remain unverified. GPU speed optimization and
+32/64-node tests remain deferred until this bounded parity succeeds.
