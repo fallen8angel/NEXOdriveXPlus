@@ -376,3 +376,58 @@ def test_partial_state_expiry_still_closes_corrupted_stream():
     with pytest.raises(LinkError, match='partial message'):
       tx.pump()
     assert original.sock.fileno() == -1
+
+
+def test_active_unsent_hud_is_replaced_by_latest_without_stream_damage():
+  with tcp_pair() as (original, peer):
+    original.sock = DelayedSocket(original.sock, 10)
+    tx = hud_tx.HudTx(original)
+    tx.send(Msg.HUD, 1, [packet()])
+    tx.pump()
+    assert tx.active['offset'] == 0
+    tx.send(Msg.HUD, 2, [packet()])
+    assert tx.active is None and tx.status['tx_coalesced'] == 1
+    original.sock.until = 0
+    tx.pump()
+    assert peer.recv(.2).seq == 2
+
+
+@pytest.mark.parametrize('partial', [0, 8])
+def test_state_priority_never_interrupts_partial_frame(partial):
+  with tcp_pair() as (original, peer):
+    original.sock = DelayedSocket(original.sock, 10, partial=partial)
+    now = [time.monotonic()]
+    tx = hud_tx.HudTx(original, lambda: now[0])
+    tx.send(Msg.HUD, 1, [packet()])
+    tx.pump()
+    assert not tx.prepare_state()
+    now[0] += .12
+    if partial:
+      assert not tx.prepare_state()
+      assert tx.active['offset'] == partial
+      return
+    assert tx.prepare_state() and tx.idle
+    assert tx.status['state_backpressure_skips'] == 1
+    tx.send(Msg.STATE_REQ, 2, [b'{}'])
+    original.sock.until = 0
+    tx.pump()
+    message = peer.recv(.2)
+    assert message.seq == 2 and message.msg_type == Msg.STATE_REQ
+
+
+def test_host_recovery_counts_only_completed_hello(tmp_path, monkeypatch):
+  monkeypatch.setattr(ncm_display, 'STATUS', tmp_path / 'status.json')
+  monkeypatch.setattr(ncm_display, '_diagnostic_events', ncm_display.deque(maxlen=32))
+  monkeypatch.setattr(ncm_display, '_last_observations', {})
+  for name, value in (('_diagnostic_state', None), ('_connection_anomalies', 0),
+                      ('_transport_recoveries', 0), ('_recovery_pending', False), ('_last_transport_error', None)):
+    monkeypatch.setattr(ncm_display, name, value)
+  ncm_display.publish('connected', hello_complete=True)
+  ncm_display.publish('retrying', error='test disconnect')
+  ncm_display.publish('waiting_comma_ncm')
+  ncm_display.publish('connected', hello_complete=False)
+  assert json.loads(ncm_display.STATUS.read_text())['transport_recoveries'] == 0
+  ncm_display.publish('connected', hello_complete=True)
+  result = json.loads(ncm_display.STATUS.read_text())
+  assert result['hello_complete'] is True
+  assert result['connection_anomalies'] == result['transport_recoveries'] == 1
