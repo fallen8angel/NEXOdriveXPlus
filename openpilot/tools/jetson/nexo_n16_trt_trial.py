@@ -1035,7 +1035,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
               from openpilot.tools.jetson.carrot_external_split import boot_evidence
               report['split_boot_evidence'] = boot_evidence()
           except RuntimeError as error:
-            report['split_link'] = {'state': 'interrupted', 'error': str(error)}
+            report['split_link'] = {'state': 'interrupted', 'error': str(error),
+                                    'detail': getattr(error, 'detail', {})}
             report['stop_reason'] = 'display_link_guard'
             raise
         return allowed

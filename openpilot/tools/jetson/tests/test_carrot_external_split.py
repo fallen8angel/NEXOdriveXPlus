@@ -119,6 +119,84 @@ def test_link_guard_rejects_changed_connection(monkeypatch):
     split.check_link(baseline)
 
 
+def test_link_guard_samples_clock_after_both_receipt_reads(monkeypatch):
+  import time
+  ncm, display = link_fixture()
+  now = [100.]
+  calls = []
+
+  def read(path):
+    calls.append(path.name)
+    now[0] += 0.02
+    row = ncm if path.name == 'nexo-ncm-status.json' else display
+    row['updated'] = now[0]
+    return row
+
+  def clock():
+    calls.append('clock')
+    return now[0]
+
+  monkeypatch.setattr(split, 'read_report', read)
+  monkeypatch.setattr(time, 'monotonic', clock)
+  baseline = split.check_link()
+  assert calls == ['nexo-ncm-status.json', 'ncm-display.json', 'clock']
+  assert baseline['connection_id'] == 'fixture'
+  assert split.check_link(baseline) == baseline
+
+
+@pytest.mark.parametrize('source', ['ncm', 'hud'])
+@pytest.mark.parametrize('stamp,reason', [(95., 'stale'), (94.99, 'stale'), (100.01, 'future_timestamp'),
+                                         (None, 'timestamp_unavailable'), (float('nan'), 'timestamp_unavailable'),
+                                         (float('inf'), 'timestamp_unavailable'), (True, 'timestamp_unavailable')])
+def test_link_guard_distinguishes_receipt_age_without_relaxing_limit(source, stamp, reason):
+  ncm, hud = link_fixture()
+  (ncm if source == 'ncm' else hud)['updated'] = stamp
+  with pytest.raises(split.LinkGuardError, match='stale') as exc:
+    split.link_snapshot(100., ncm, hud)
+  detail = exc.value.detail
+  assert detail['max_age_s'] == 5
+  assert detail['sampled_mono'] == 100.
+  assert detail[source]['reason'] == reason
+  assert detail['hud' if source == 'ncm' else 'ncm']['reason'] == 'fresh'
+  if reason == 'stale':
+    assert detail[source]['age_s'] >= 5
+  elif reason == 'future_timestamp':
+    assert detail[source]['age_s'] < 0
+  else:
+    assert detail[source]['age_s'] is None
+
+
+def test_link_guard_accepts_fresh_boundary_but_rejects_unhealthy_state():
+  ncm, hud = link_fixture()
+  ncm['updated'], hud['updated'] = 95.001, 100.
+  assert split.link_snapshot(100., ncm, hud)['connection_id'] == 'fixture'
+  hud['inference_enabled'] = True
+  with pytest.raises(split.LinkGuardError, match='healthy display-only') as exc:
+    split.link_snapshot(100., ncm, hud)
+  assert exc.value.detail['inference_off'] is False
+
+
+def test_link_guard_reports_changed_fields_and_read_error(monkeypatch):
+  import time
+  ncm, display = link_fixture()
+  monkeypatch.setattr(time, 'monotonic', lambda: 100.)
+  monkeypatch.setattr(split, 'read_report', lambda path: ncm if path.name == 'nexo-ncm-status.json' else display)
+  baseline = split.check_link()
+  ncm['data_counters']['totals']['rx_dropped'] += 1
+  display['hud_link']['connection_id'] = 'new'
+  with pytest.raises(split.LinkGuardError, match='interruption') as exc:
+    split.check_link(baseline)
+  assert exc.value.detail['changed_fields'] == ['connection_id', 'rx_dropped']
+
+  def unavailable(_path):
+    raise FileNotFoundError('replaced during read')
+
+  monkeypatch.setattr(split, 'read_report', unavailable)
+  with pytest.raises(split.LinkGuardError, match='unreadable') as exc:
+    split.check_link()
+  assert exc.value.detail['reason'] == 'read_error'
+
+
 @pytest.mark.parametrize('mode', ['split-cpu', 'split-gpu'])
 def test_split_admission_rejects_full_replay_and_tactic_override(mode):
   from openpilot.tools.jetson.nexo_n16_trt_trial import trial
