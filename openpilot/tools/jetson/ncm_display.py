@@ -354,6 +354,24 @@ class StatePoll:
     if self.pending is None:
       return None
     seq, expected, started = self.pending
+    if receipt.deferred:
+      wire = self.client.t.state_wire
+      if not isinstance(wire, dict) or wire.get('seq') != seq:
+        raise ValueError('NCM display STATE wire tracking mismatch')
+      if wire['state'] == 'dropped':
+        # No bytes reached the peer. Retry with a new sequence without
+        # tearing down a healthy connection or claiming an acknowledgement.
+        self.pending = None
+        self.next_request = now + .1
+        self.client.hud_source_status['state_unsent_drops'] = self.client.hud_source_status.get('state_unsent_drops', 0) + 1
+        return None
+      if wire['state'] == 'queued':
+        if now - started >= .5:
+          raise TimeoutError('NCM display STATE transmit stalled')
+        return None
+      if wire['state'] != 'sent':
+        raise ValueError('Invalid NCM display STATE wire state')
+      expected, started = wire['hud_seq'], wire['at']
     if now - started >= .5:
       raise TimeoutError('NCM display STATE response deadline expired')
     try:
