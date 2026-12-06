@@ -60,3 +60,26 @@ def test_lut_mismatch_cannot_admit_candidate(monkeypatch):
   assert f.candidates({}, {}, {}, m, {})==list(f.PROFILES)
   m['sigmoid_fixture_mismatch']['varied']['198']=1
   assert f.candidates({}, {}, {}, m, {})==['wide_prefix']
+
+
+def test_v2_worker_construction_and_profile_scope():
+  compile(f.GPU_WORKER_V2,'<refine-v2-gpu>','exec')
+  assert "for profile in "+repr(f.V2_PROFILES)+":" in f.GPU_WORKER_V2
+  assert "variants="+repr(f.V2_PROFILES) in f.GPU_WORKER_V2
+  assert "elif i in split_gemms:" in f.GPU_WORKER_V2
+  assert "elif profile!='sigmoid_lut_split_gemm' and i==206:" in f.GPU_WORKER_V2
+  assert "state=execute_diagnostic(feeds,profile)" in f.GPU_WORKER_V2
+  assert "values={out:norm512_fp32(args[0],*w512" in f.GPU_WORKER_V2
+  assert f.V2_RECEIPT not in (r.RECEIPT,r.EXPANDED_RECEIPT,q.RECEIPT,f.RECEIPT)
+  assert not f.v2_ready({})
+  assert not f.v2_ready(dict(state='prefix_refinement_diagnosed',diagnostic_complete=True))
+
+
+def test_v2_all_candidates_require_exact_sigmoid_reference(monkeypatch):
+  reports={name:{} for name in f.V2_PROFILES}
+  monkeypatch.setattr(f,'validate',lambda *args:reports)
+  monkeypatch.setattr(r,'passed',lambda *args:True)
+  m=manifest()
+  assert f.candidates({}, {}, {}, m, {}, f.V2_PROFILES)==list(f.V2_PROFILES)
+  m['sigmoid_fixture_mismatch']['varied']['198']=1
+  assert f.candidates({}, {}, {}, m, {}, f.V2_PROFILES)==[]
