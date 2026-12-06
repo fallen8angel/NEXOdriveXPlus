@@ -369,7 +369,7 @@ def link_snapshot(now, ncm, display):
   return result
 
 
-def check_link(previous=None):
+def check_link(previous=None, *, observation=None):
   import time
   # Both files may be atomically replaced while reading. Sample the comparison
   # clock AFTER the reads so a genuinely new stamp cannot look like the future.
@@ -382,11 +382,70 @@ def check_link(previous=None):
                          {'reason': 'read_error', 'error_type': type(error).__name__}) from error
   now = time.monotonic()
   current = link_snapshot(now, ncm, display)
+  if observation is not None:
+    counters = ncm.get('data_counters') or {}
+    observation.update(sampled_mono=now, counter_sample_mono=counters.get('sample_mono'),
+                       counter_state=counters.get('state'), worker_pid=ncm.get('worker_pid'),
+                       totals={k: (counters.get('totals') or {}).get(k) for k in ('rx_errors', 'rx_dropped', 'tx_errors', 'tx_dropped', 'rx_packets', 'tx_packets')})
   if previous is not None and current != previous:
     raise LinkGuardError('Split research observed a new NCM or display session interruption',
                          {**link_freshness(now, ncm, display), 'reason': 'session_or_counter_changed',
-                          'changed_fields': sorted(k for k in current if current[k] != previous.get(k))})
+                          'changed_fields': sorted(k for k in current if current[k] != previous.get(k)),
+                          'counter_changes': {k: {'before': previous.get(k), 'after': current[k]}
+                                              for k in ('rx_errors', 'rx_dropped') if current[k] != previous.get(k)}})
   return current
+
+
+def stable_link_preflight(check, evidence, report, *, clock=None, sleep=None):
+  """Require 30 observed seconds of fresh, unchanged counters before starting a model worker."""
+  import math
+  import time
+  clock, sleep = clock or time.monotonic, sleep or time.sleep
+  window = {'state': 'checking', 'required_s': 30, 'distinct_samples': 0, 'samples': [],
+            'vehicle_control_enabled': False}
+  report['split_link_preflight'] = window
+  first = last = baseline = pid = None
+  deadline = clock() + 40
+
+  def fail(reason):
+    window.update(state='blocked', reason=reason)
+    report.setdefault('stop_reason', 'display_link_guard')
+    raise RuntimeError('Split research stable link preflight: ' + reason)
+
+  try:
+    while clock() < deadline:
+      if check() is not True:
+        fail('offroad_unverified')
+      row = dict(evidence)
+      stamp, now = row.get('counter_sample_mono'), row.get('sampled_mono')
+      if any(type(v) not in (int, float) or not math.isfinite(v) for v in (stamp, now)) or not 0 <= now - stamp < LINK_MAX_AGE_S:
+        fail('counter_sample_unavailable_or_stale')
+      if row.get('counter_state') != 'no_new_rx_errors':
+        fail('counter_interval_not_clean')
+      totals = row.get('totals') or {}
+      errors = {k: totals.get(k) for k in ('rx_errors', 'rx_dropped', 'tx_errors', 'tx_dropped')}
+      if any(type(v) is not int or v < 0 for v in errors.values()) or type(row.get('worker_pid')) is not int or row['worker_pid'] <= 0:
+        fail('counter_or_worker_unverified')
+      if first is None:
+        first, baseline, pid = stamp, errors, row['worker_pid']
+      if row['worker_pid'] != pid or errors != baseline:
+        fail('counter_or_worker_changed')
+      if last is None or stamp != last:
+        if last is not None and not 0 < stamp - last < LINK_MAX_AGE_S:
+          fail('counter_sample_gap')
+        last = stamp
+        window['distinct_samples'] += 1
+        window['samples'].append({'counter_sample_mono': stamp, 'totals': totals})
+        window['observed_s'] = stamp - first
+        if stamp - first >= 30 and window['distinct_samples'] >= 10:
+          window['state'] = 'passed'
+          return
+      sleep(1)
+    fail('observation_deadline')
+  except Exception:
+    if window['state'] == 'checking':
+      window.update(state='blocked', reason='guard_interrupted')
+    raise
 
 
 def boot_evidence():

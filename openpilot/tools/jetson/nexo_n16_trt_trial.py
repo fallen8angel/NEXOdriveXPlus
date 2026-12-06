@@ -1014,6 +1014,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       return {key: last[key] for key in fields if key in last}
 
     split_link = None
+    split_observation = {}
     guard_history = {'samples': 0, 'max_elapsed_ms': 0, 'events': []}
     status_limit = 524288 if external_cache_mode in ('split-window', 'split-three') else 262144
     def checked_state():
@@ -1029,7 +1030,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if allowed is True and external_cache_mode in ('split-cpu', 'split-gpu', 'split-diagnose', 'split-partb', 'split-refine', 'split-window', 'split-three'):
           from openpilot.tools.jetson.carrot_external_split import check_link
           try:
-            split_link = check_link(split_link)
+            split_link = check_link(split_link, observation=split_observation)
             report['split_link'] = {'state': 'unchanged', **split_link}
             if 'split_boot_evidence' not in report:
               from openpilot.tools.jetson.carrot_external_split import boot_evidence
@@ -1102,6 +1103,11 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config or mem_available() < MEMORY_MIN
           or shutil.disk_usage(cache).free < DISK_MIN):
         raise RuntimeError('CPU prepatch entry conditions changed before launch')
+      if external_cache_mode in ('split-cpu', 'split-gpu', 'split-diagnose', 'split-partb', 'split-refine', 'split-window', 'split-three'):
+        from openpilot.tools.jetson.carrot_external_split import stable_link_preflight
+        if on_progress:
+          on_progress('Light speed 2: checking 30 seconds of unchanged USB-NCM error counters before CPU/GPU work')
+        stable_link_preflight(checked_state, split_observation, report)
       if external and (checked_state() is not True or (ROOT / 'current').resolve() != release
           or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config or mem_available() < START_MIN
           or shutil.disk_usage(cache).free < disk_required):

@@ -471,6 +471,47 @@ NCM_COUNTERS = ('rx_packets', 'rx_errors', 'rx_dropped', 'rx_length_errors',
                 'rx_over_errors', 'tx_packets', 'tx_errors', 'tx_dropped', 'rx_bytes', 'tx_bytes')
 
 
+def usb_topology(device):
+  """Read the verified USB device and ancestor hubs; never reconfigure them."""
+  chain = []
+  for path in (Path(device), *Path(device).parents):
+    try:
+      values = {}
+      for key in ('idVendor', 'idProduct', 'speed', 'bDeviceClass', 'busnum', 'devnum', 'devpath'):
+        raw = (path / key).read_text().strip() if (path / key).is_file() else ''
+        if re.fullmatch(r'[a-zA-Z0-9_.-]{1,32}', raw):
+          values[key] = raw
+      if 'idVendor' in values and 'idProduct' in values:
+        chain.append({'node': path.name, **values})
+    except OSError:
+      continue
+    if len(chain) >= 8:
+      break
+  return chain
+
+
+def error_observation(counters):
+  """Classify measured counter changes, not their physical cause."""
+  delta = counters.get('delta') or {}
+  keys = ('rx_length_errors', 'rx_crc_errors', 'rx_frame_errors', 'rx_fifo_errors', 'rx_over_errors')
+  changed = {k: v for k, v in delta.items() if k in (*keys, 'rx_errors', 'rx_dropped', 'tx_errors', 'tx_dropped') and v > 0}
+  if not changed:
+    return None
+  if delta.get('rx_errors', 0):
+    if any(delta.get(k, 0) for k in keys):
+      kind = 'rx_subcounter_increase'
+    elif all(k in delta for k in keys):
+      kind = 'rx_aggregate_only'
+    else:
+      kind = 'rx_subcounters_incomplete'
+  else:
+    kind = 'other_counter_increase'
+  return {'sample_mono': counters['sample_mono'], 'interface_index': counters.get('interface_index'),
+          'interval_s': counters.get('interval_s'), 'classification': kind, 'delta': changed,
+          'rx_packets_delta': delta.get('rx_packets'), 'tx_packets_delta': delta.get('tx_packets'),
+          'root_cause_confirmed': False}
+
+
 def ncm_counter_sample(status, previous, now):
   interface, index = status.get('interface'), status.get('interface_index')
   unavailable = {'state': 'unavailable', 'sample_mono': now}
@@ -519,7 +560,8 @@ def ncm_counter_sample(status, previous, now):
     return unavailable
   result = {'state': 'baseline', 'sample_mono': now, 'interface': interface,
             'interface_index': index, 'device': device, 'totals': values,
-            'ncm_parameters': ncm_parameters, 'usb_parameters': usb_parameters}
+            'ncm_parameters': ncm_parameters, 'usb_parameters': usb_parameters,
+            'usb_topology': usb_topology(device)}
   if (not previous or previous.get('interface') != interface
       or previous.get('interface_index') != index or previous.get('device') != device):
     return result
@@ -578,6 +620,7 @@ def network_loop(root=ROOT):
   interface_changes = 0
   recoveries = 0
   previous_counters = None
+  error_history = []
   running = [True]
   def stop(*args):
     running[0] = False
@@ -628,6 +671,11 @@ def network_loop(root=ROOT):
                     last_outage_s=last_outage_s)
       counters = ncm_counter_sample(status, previous_counters, now)
       status['data_counters'] = counters
+      event = error_observation(counters)
+      if event is not None:
+        error_history.append(event)
+        del error_history[:-32]
+      status['data_error_history'] = list(error_history)
       status['worker_sha256'] = source_digest
       status['worker_pid'] = os.getpid()
       previous_counters = counters if 'totals' in counters else None

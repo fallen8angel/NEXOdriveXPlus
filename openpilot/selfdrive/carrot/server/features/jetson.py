@@ -1173,6 +1173,9 @@ async def api_jetson_action(request):
     if disruptive and not parked(request.app):
       raise web.HTTPConflict(text='정차 상태를 다시 확인하지 못했습니다.')
     result = await ssh_action(ssh_target, action, disruptive)
+    if action == 'offroad_system_status' and result.get('ok'):
+      from openpilot.tools.jetson.ncm_rx_diagnostics import snapshot as ncm_rx_snapshot
+      result['comma_ncm_diagnostics'] = await asyncio.to_thread(ncm_rx_snapshot, 'comma')
     if result.get('ok'):
       remote = result.get('status', result.get('after', {}))
       if action == 'status' and isinstance(remote, dict):

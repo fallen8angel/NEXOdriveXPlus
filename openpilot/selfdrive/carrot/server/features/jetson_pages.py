@@ -1000,6 +1000,12 @@ $('offroadSystem').onclick=async()=>{
       'APT RAM 정리 · '+({not_needed:'정리 불필요',package_manager_present:'패키지 관리자 실행 중',packagekit_busy:'PackageKit 작업 중',packagekit_unconfirmed:'PackageKit 상태 미확인',packagekit_quit_requested:'유휴 PackageKit 종료 요청 · 다음 검사 대기',apt_busy:'APT 잠금 사용 중',lock_or_cache_unconfirmed:'잠금 또는 캐시 검증 불가',reclaim_incomplete:'일부 정리 후 중단',reclaimed:'정리 완료',below_reclaim_threshold:'회수 대상 부족',no_volatile_apt_cache:'RAM 내 APT 파일 없음 · 다른 메모리 원인 확인',volatile_cache_incomplete:'APT RAM 디렉터리 일부 미확인'}[d.apt_pressure?.state]||d.apt_pressure?.state||'미확인')+' · 회수 '+(Number.isFinite(d.apt_pressure?.removed_bytes)?(d.apt_pressure.removed_bytes/1048576).toFixed(1)+' MiB':'미확인')+(d.apt_pressure?.error?' · '+d.apt_pressure.error:''),
       'AI 시작 RAM 관측 · APT 검사 시점 부족분 '+(Number.isFinite(d.apt_pressure?.shortfall_bytes)?(d.apt_pressure.shortfall_bytes/1048576).toFixed(1)+' MiB':'미확인')+' · 검사 '+(d.apt_pressure?.age_s??'미확인')+'초 전 (실제 AI 시작 전 별도 안전 검증 필요)',
       'N16 CPU · '+cpu.state+' · '+(cpu.frames_completed??'미확인')+'/140 · 정확도 통과 '+yes(cpu.verified)];
+    const commaNcm=d.comma_ncm_diagnostics, jetsonDriver=n.driver_diagnostics;
+    lines.push('콤마4 USB TX 오류 / Drop '+(commaNcm?.totals?.tx_errors??'미확인')+' / '+(commaNcm?.totals?.tx_dropped??'미확인')+' · RX 오류 '+(commaNcm?.totals?.rx_errors??'미확인'),
+      '젯슨 USB TX 오류 / Drop '+(n.data_counters?.totals?.tx_errors??'미확인')+' / '+(n.data_counters?.totals?.tx_dropped??'미확인'),
+      'USB 장치·상위 허브 '+JSON.stringify(n.data_counters?.usb_topology||[]),
+      'CDC-NCM 드라이버 NTB 통계 '+JSON.stringify(jetsonDriver?.driver_stats||{state:'미확인'}),
+      '최근 오류 관측 이력 (최대 32개, 원인 미확정) '+JSON.stringify(n.data_error_history||[]));
     const research=d.comma_research;
     if(research){
       const tg=research.python_packages?.tinygrad;
@@ -1191,6 +1197,10 @@ $('offroadSystem').onclick=async()=>{
         parity_failed:'정밀도 검증 실패',offline_parity_verified:'오프라인 정밀도 검증 완료',trial_stopped:'시험 중단'}[r.offline_stage]||r.state):'시험 기록 없음'));
       if(r&&r.state!=='receipt_identity_unverified')lines.push('엔진 생성 기록 '+yes(r.engine_build_recorded)+' · GPU 실행 '+yes(r.gpu_inference_verified)
         +' · 완료 '+(r.frames_completed??'미확인')+'프레임 · 평균 '+(r.session_ms?.mean??'미확인')+'ms');
+      if(r?.split_link_preflight){
+        const p=r.split_link_preflight;
+        lines.push('30초 통신 안정성 검사 '+({checking:'검사 중',passed:'통과',blocked:'중단'}[p.state]||'미확인')+' · 실제 관측 '+(p.observed_s??'미확인')+'초 · 독립 표본 '+(p.distinct_samples??0)+'개'+(p.reason?' · '+p.reason:''));
+      }
       if(r?.split_link?.state==='interrupted'){
         const detail=r.split_link.detail||{};
         lines.push('연결 안전 검사 중단 · '+(r.split_link.error||'원인 미확인'));
@@ -1199,6 +1209,7 @@ $('offroadSystem').onclick=async()=>{
           if(sample)lines.push(label+' 상태 기록: '+(sample.reason||'미확인')+' · 경과 '+(Number.isFinite(sample.age_s)?sample.age_s.toFixed(3)+'초':'미확인'));
         }
         if(detail.changed_fields?.length)lines.push('변경된 연결 증거: '+detail.changed_fields.join(', '));
+        if(detail.counter_changes)lines.push('오류 카운터 변화 '+JSON.stringify(detail.counter_changes));
         if(detail.missing_counters?.length)lines.push('누락된 카운터: '+detail.missing_counters.join(', '));
         lines.push('유효성 보호 기준 '+(detail.max_age_s??5)+'초 · 주행 적용 금지');
       }
