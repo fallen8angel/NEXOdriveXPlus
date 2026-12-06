@@ -594,6 +594,7 @@ async function hudUpdateCheck(){
         'NVMe 비정상 종료 '+(layout.health?.unsafe_shutdowns??'미확인')+' · 매체 오류 '+(layout.health?.media_errors??'미확인')+' · 경고 비트 '+(layout.health?.critical_warning??'미확인'),
         ...(layout.rollback?['복구 기록: '+layout.rollback]:[])]:['저장장치 검증: '+(layout.error||'미확인')]),
       '젯슨 현재 버전: '+(d.installed||'확인 불가'),
+      ...(d.comma_commit&&d.installed&&d.comma_commit!==d.installed?['버전 불일치: 콤마와 젯슨의 설치 버전이 다릅니다. 검증 패키지 확인 후 정차 상태에서 업데이트하십시오. 불일치 자체는 통신 장애의 원인 확정이 아닙니다.']:[]),
       '업데이트 필요: '+(d.available===true?'예':d.available===false?'아니요':'확인 불가'),
       'SSH 연결: '+(d.ssh_configured?'설정됨':'미설정'),
       'SSH 조회 오류: '+(d.remote_error||'없음'),
