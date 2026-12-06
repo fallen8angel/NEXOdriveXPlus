@@ -25,6 +25,8 @@ EXPANDED_SCOPE = 'pinned_onnx_gpu_resident_expanded_synthetic_only'
 EXPANSION_POLICY = 'nested_region16_32_64_v1'
 REGION16_INDICES = list(range(209,225))
 REGION16_SHA = '79f7ca7f7d436709dcfbe865e507c05ed18457ff0cc7c56182a53780408ab3ea'
+ATTENTION_SHA = 'c6d895a96928a22e1fbd17e621c3315288b33873a8292ea7a50abd9cc581f2a7'
+ANCHOR_MASK_SHA = '4559818483e10540001a79cd3311f4f9518a3421dd1c0e22b11ecef93e4c7e1e'
 PATTERNS = rounding.PATTERNS
 WARMUPS, SAMPLES = 2, 5
 
@@ -435,6 +437,20 @@ def valid_masks(meta):
   return True
 
 
+def anchor_mask_ready(meta):
+  masks=meta.get('mask_contracts')
+  counts=meta.get('mask_counts')
+  if not isinstance(masks,dict) or not isinstance(counts,dict): return False
+  c=masks.get('masked_fill')
+  return (isinstance(c,dict) and c.get('where_index')==220 and c.get('softmax_index')==221
+          and c.get('constant_sha256')==ANCHOR_MASK_SHA and c.get('condition')=='bitwise_not'
+          and c.get('score')=='mul_14' and c.get('constant')=='val_330'
+          and c.get('mask_when_true') is True and c.get('softmax_output')=='softmax'
+          and c.get('shape')==[1,8,9,9]
+          and all(isinstance(counts.get(pattern),dict) and counts[pattern].get('masked_fill')==288
+                  for pattern in PATTERNS))
+
+
 def valid_expansion(case,meta):
   from collections import Counter
   bounds=p.EXPANDED_REGION_LIMITS.get(case)
@@ -458,7 +474,7 @@ def valid_expansion(case,meta):
   if inv!=dict(Counter(meta['operations'])) or not isinstance(whole,dict) or len(whole)!=26: return False
   if any(not isinstance(k,str) or not k or type(v) is not int or v<=0 for k,v in whole.items()): return False
   if sum(whole.values())!=440 or any(whole.get(k,0)<v for k,v in inv.items()): return False
-  return True
+  return anchor_mask_ready(meta)
 
 
 def valid_plan(case,meta,data):
@@ -537,6 +553,23 @@ def valid_plan(case,meta,data):
   return used==set(files) and sum(v['nbytes'] for v in files.values())<=max_bytes
 
 
+def liveness_estimate(meta,data):
+  """Logical named tensor bytes at segment boundaries, not allocator RSS."""
+  sizes={s['name']:math.prod(s['shape'])*(2 if s['dtype']=='FLOAT16' else 1 if s['dtype']=='BOOL' else 4)
+         for s in meta['inputs']+meta['outputs']}
+  plan=data['plan']
+  exits=set(meta['expansion']['exit_names'])
+  last_use={name:j for j,row in enumerate(plan) for name in row['inputs']}
+  active={s['name'] for s in meta['inputs']}
+  peak=sum(sizes[x] for x in active)
+  for j,row in enumerate(plan):
+    active.update(row['outputs'])
+    peak=max(peak,sum(sizes[x] for x in active))
+    active={x for x in active if x in exits or last_use.get(x,-1)>j}
+  return dict(all_named_tensor_bytes=sum(sizes.values()),last_use_peak_named_tensor_bytes=peak,
+              exit_tensor_bytes=sum(sizes[x] for x in exits),estimate_only=True)
+
+
 def valid_report(meta,value):
   if not isinstance(meta,dict) or not isinstance(value,dict) or not valid_masks(meta): return False
   expected=dict(device='CUDA',host_renderer='ClangRenderer',gpu_renderer='CUDARenderer',gpu_arch='sm_87',
@@ -597,9 +630,11 @@ def expansion_ready(receipt):
   rows=receipt.get('cases')
   if not isinstance(rows,dict) or set(rows)!=set(CASES) or not all(passed(case,rows[case]) for case in CASES): return False
   meta=rows['region16']['reference']
+  attention=rows['attention']['reference']
   return (meta['indices']==REGION16_INDICES and meta['files']['region.onnx']['sha256']==REGION16_SHA
-          and all(any(n>0 for n in row['reference']['mask_counts'][pattern].values())
-                  for name,row in rows.items() if name!='region8' for pattern in PATTERNS))
+          and attention['indices']==list(range(218,223))
+          and attention['files']['region.onnx']['sha256']==ATTENTION_SHA
+          and anchor_mask_ready(meta) and anchor_mask_ready(attention))
 
 
 def run(target,stage,python,source,check,result,previous,diagnosis,rounding_receipt,*,expanded_receipt=None):
@@ -652,11 +687,7 @@ def run(target,stage,python,source,check,result,previous,diagnosis,rounding_rece
         data=json.loads(plan_path.read_text())
         if meta.get('mask_policy')!=MASK_POLICY or not valid_plan(case,meta,data):
           raise ValueError('Invalid resident plan evidence')
-        if expanded and (meta['expansion']['required_indices']!=required_indices
-                         or not any(all(c.get('where_index')==220 and c.get('softmax_index')==221
-                                          for c in [meta['mask_contracts'][name]])
-                                    and all(meta['mask_counts'][pattern][name]>0 for pattern in PATTERNS)
-                                    for name in meta['mask_contracts'])):
+        if expanded and (meta['expansion']['required_indices']!=required_indices or not anchor_mask_ready(meta)):
           raise ValueError('Expanded region must retain verified attention mask and previous anchor')
         if case=='region8':
           old=previous['cases']['region8']['reference']
@@ -667,6 +698,7 @@ def run(target,stage,python,source,check,result,previous,diagnosis,rounding_rece
           if f.is_symlink() or not f.is_file() or f.stat().st_size!=info['nbytes'] or hashlib.sha256(f.read_bytes()).hexdigest()!=info['sha256']:
             raise ValueError('Resident fixture identity mismatch')
         row.update(reference=meta,plan=data)
+        if expanded: row['liveness_estimate']=liveness_estimate(meta,data)
         archive=work/'source.tar'
         run_child(['/usr/bin/git','-C',str(source),'archive','--format=tar',p.TINYGRAD_COMMIT,'tinygrad'],archive,work,case_check)
         extract_source(archive,work)
