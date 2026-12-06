@@ -684,7 +684,7 @@ def test_staged_prefix_must_match_local_bytes(tmp_path, monkeypatch):
   assert upd.prefix_digest(local, 3) == hashlib.sha256(b'abc').hexdigest()
   with pytest.raises(upd.UpdateError):
     upd.prefix_digest(local, 7)
-  monkeypatch.setattr(upd, 'ssh', lambda *a, **kw: '3\\n' + hashlib.sha256(b'abc').hexdigest() + '  file\\n')
+  monkeypatch.setattr(upd, 'ssh', lambda *a, **kw: '3\n' + hashlib.sha256(b'abc').hexdigest() + '  file\n')
   assert upd.staged_prefix('jetlink@jetson', '/opt/carrot-jetlink/updates/hud-aaaaaaaaaaaa/file') == (3, upd.prefix_digest(local, 3))
 
 
@@ -706,3 +706,34 @@ def test_verified_zip_cache_rechecks_release_and_inner_hashes(tmp_path, monkeypa
       (tmp_path / 'verified-package.zip').write_bytes(b'x' * len(payload))
     upd.unpack_verified(work, info)
   assert len(calls) == 2
+
+
+def test_sftp_reuses_verified_prefix_and_skips_complete_files(tmp_path, monkeypatch):
+  payloads = {'nexo-hud-repair.tar.gz': b'abcdef', 'SHA256SUMS': b'complete'}
+  for name, content in payloads.items():
+    (tmp_path / name).write_bytes(content)
+  monkeypatch.setattr(upd, 'FILES', tuple(payloads))
+  monkeypatch.setattr(upd, 'require_parked', lambda: None)
+  monkeypatch.setattr(upd, 'report_transfer', lambda *a, **kw: None)
+  staged = {'nexo-hud-repair.tar.gz': b'abc', 'SHA256SUMS': b'complete'}
+  def prefix(target, path):
+    content = staged[Path(path).name]
+    return len(content), hashlib.sha256(content).hexdigest()
+  monkeypatch.setattr(upd, 'staged_prefix', prefix)
+  commands = []
+  class Worker:
+    returncode = 0
+    def __init__(self, cmd, **kw):
+      commands.append(cmd)
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+    def poll(self): return self.returncode
+    def communicate(self, input=None, timeout=None):
+      assert input.startswith('reput ')
+      staged['nexo-hud-repair.tar.gz'] = payloads['nexo-hud-repair.tar.gz']
+      return '', ''
+  monkeypatch.setattr(upd.subprocess, 'Popen', Worker)
+  upd.sftp_verified_files(upd.PinnedWifiTarget('jetlink@192.168.45.227'),
+                         tmp_path, '/opt/carrot-jetlink/updates/hud-aaaaaaaaaaaa', '/usr/bin/sftp')
+  assert len(commands) == 1
+  assert 'HostKeyAlias=192.168.100.250' in commands[0]
