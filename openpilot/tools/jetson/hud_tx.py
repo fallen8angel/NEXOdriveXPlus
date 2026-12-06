@@ -24,6 +24,7 @@ class HudTx:
     self.queue, self.active = [], None
     self.connection_id = uuid.uuid4().hex
     self.last_hud_seq = None
+    self.state_wire = None
     self.status = {'tx_coalesced': 0, 'tx_dropped': 0}
     self.last_send = {}
 
@@ -66,6 +67,15 @@ class HudTx:
         raise LinkError('HUD transmit queue overflow')
     self.queue.append(dict(kind=kind, seq=seq, raw=raw, flags=flags, produced=produced,
                            queued=now, deadline=min(now + .3, produced + .3)))
+    if kind == P.Msg.STATE_REQ:
+      self.state_wire = {'seq': seq, 'state': 'queued', 'at': now}
+      self.status['state_wire'] = dict(self.state_wire)
+
+  def _drop_unsent(self, item):
+    self.status['tx_dropped'] += 1
+    if item['kind'] == P.Msg.STATE_REQ:
+      self.state_wire = {'seq': item['seq'], 'state': 'dropped', 'at': self.clock()}
+      self.status['state_wire'] = dict(self.state_wire)
 
   def pump(self, budget=.012):
     end = self.clock() + budget
@@ -79,7 +89,7 @@ class HudTx:
           break
         item = self.queue.pop(0)
         if now >= item['deadline']:
-          self.status['tx_dropped'] += 1
+          self._drop_unsent(item)
           continue
         raw = item['raw']
         if item['kind'] == P.Msg.HUD:
@@ -112,7 +122,7 @@ class HudTx:
       if now >= item['deadline']:
         if item['offset'] == 0:
           self.active = None
-          self.status['tx_dropped'] += 1
+          self._drop_unsent(item)
           continue
         self._fail(LinkError('HUD partial message freshness deadline expired'), 'partial_send_expired')
       try:
@@ -138,6 +148,10 @@ class HudTx:
             self.status.update(camera_frame_mono=item['preview_stamp'], last_camera_tx_mono=finished)
           self.status.update(last_hud_tx_mono=finished, hud_send_ms=(finished - item['started']) * 1000,
                              hud_source_age_s=finished - item['produced'], hud_wire_seq=item['seq'])
+        elif item['kind'] == P.Msg.STATE_REQ:
+          self.state_wire = {'seq': item['seq'], 'state': 'sent', 'at': finished,
+                             'hud_seq': self.last_hud_seq}
+          self.status['state_wire'] = dict(self.state_wire)
         self.active = None
     self.status.update(wire_send=dict(self.last_send), tx_queue_depth=len(self.queue) + int(self.active is not None),
                        connection_id=self.connection_id)
