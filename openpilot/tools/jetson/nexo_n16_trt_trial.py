@@ -1425,6 +1425,18 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           report['three_attribution'] = three_report(report)
           report['three_attribution']['partial'] = report['state'] != 'external_split_three_complete'
           report['three_attribution']['completed_trial'] = report['state'] == 'external_split_three_complete'
+          if report.get('stop_reason') == 'display_link_guard':
+            # Capture after the isolated worker has stopped, without modifying
+            # the interface or interpreting aggregate errors as packet loss.
+            try:
+              from openpilot.tools.jetson.ncm_rx_diagnostics import snapshot
+              ncm_receipt = read_report(Path('/run/nexo-ncm-status.json'))
+              report['split_stop_ncm_diagnostics'] = {
+                'sample': snapshot('jetson', ncm_receipt, driver=True, kernel=True),
+                'error_history': (ncm_receipt.get('data_error_history') or [])[-8:],
+                'scope': 'post_stop_observation_not_root_cause'}
+            except (OSError, ValueError, RuntimeError):
+              report['split_stop_ncm_diagnostics'] = {'state': 'unavailable'}
       shutil.rmtree(stage)
       report.update(artifacts_deleted=True, production_engine_published=False)
       if report.get('research_candidate'):
