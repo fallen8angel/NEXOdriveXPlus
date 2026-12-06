@@ -127,9 +127,9 @@ def carrot_catalog_status(root):
       except OSError:
         row['file_status'] = 'unavailable'
   rows = {}
-  for frames in ('3', '3-tactic128', '3-seeded', '3-cache-pair', '140', 'parser-memory', 'reviewed-140', 'workspace-140', 'native-140', 'native-split-140', 'split-340-cpu-3', 'split-340-gpu-3', 'split-340-diagnose-3', 'split-340-partb-3', 'split-refine-3', 'split-window-3'):
+  for frames in ('3', '3-tactic128', '3-seeded', '3-cache-pair', '140', 'parser-memory', 'reviewed-140', 'workspace-140', 'native-140', 'native-split-140', 'split-340-cpu-3', 'split-340-gpu-3', 'split-340-diagnose-3', 'split-340-partb-3', 'split-refine-3', 'split-window-3', 'split-three-3'):
     path = cache / f'nexo-carrot-light-speed-2-{frames}-result.json'
-    result = (record(path, 524288) if frames in ('split-refine-3', 'split-window-3') else record(path)) if not path.is_symlink() and path.is_file() else {}
+    result = (record(path, 524288) if frames in ('split-refine-3', 'split-window-3', 'split-three-3') else record(path)) if not path.is_symlink() and path.is_file() else {}
     if result:
       rows[str(frames)] = {k: result[k] for k in ('candidate', 'upstream_commit', 'model_sha256', 'requested_frames',
         'state', 'phase', 'elapsed_s', 'candidate_progress', 'cpu_reference', 'trt_build', 'gpu_replay', 'error', 'minimum_memory_available_bytes',
@@ -138,7 +138,7 @@ def carrot_catalog_status(root):
         'tactic_dram_mib', 'maximum_worker_rss_bytes_observed', 'builder_rss_samples', 'maximum_builder_rss_bytes_sampled',
         'cache_mode', 'trt_cold', 'replay_cold', 'cold_timing', 'cold_builder_checkpoints', 'cold_builder_profile',
         'research_candidate', 'timing_seed', 'verify_plan', 'existing_plan', 'short_gpu', 'maximum_sampled_temperature_c', 'parser_only', 'parser_memory', 'engine_build_attempted', 'after_cleanup_memory',
-        'split_cpu', 'split_gpu', 'split_build_left', 'split_build_right', 'split_link', 'partition_cut', 'split_cpu_match', 'partition_build_verified', 'precision_attribution', 'partb_attribution', 'refine_attribution', 'window_attribution') if k in result}
+        'split_cpu', 'split_gpu', 'split_build_left', 'split_build_right', 'split_link', 'partition_cut', 'split_cpu_match', 'partition_build_verified', 'precision_attribution', 'partb_attribution', 'refine_attribution', 'window_attribution', 'three_attribution') if k in result}
   return {**status, 'ok': True, 'recorded_trials': rows, 'production_activation_allowed': False}
 
 
@@ -155,6 +155,13 @@ def offline_stage(receipt, frames, built, boot_id, now):
         and receipt.get('stop_reason') == 'builder_worker_failed'):
       return 'engine_build_failed'
     return 'trial_stopped'
+  if receipt.get('cache_mode') == 'split-three':
+    proof = receipt.get('three_attribution') or {}
+    if (state == 'external_split_three_complete' and receipt.get('partition_cut') == 340
+        and receipt.get('engine_build_attempted') is False and receipt.get('gpu_inference_verified') is False
+        and proof.get('gpu_build_authorized') is False):
+      return 'split_three_measured'
+    return 'unverified'
   if receipt.get('cache_mode') == 'split-window':
     proof = receipt.get('window_attribution') or {}
     if (state == 'external_split_window_complete' and receipt.get('partition_cut') == 340
@@ -325,6 +332,7 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
         or (n == 'split-340-partb-3' and receipt.get('cache_mode') != 'split-partb')
         or (n == 'split-refine-3' and receipt.get('cache_mode') != 'split-refine')
         or (n == 'split-window-3' and receipt.get('cache_mode') != 'split-window')
+        or (n == 'split-three-3' and receipt.get('cache_mode') != 'split-three')
         or (n == 'parser-memory' and receipt.get('parser_only') is not True)
         or receipt.get('requested_frames') != frames or (n == '3-tactic128' and receipt.get('tactic_dram_mib') != 128)):
       light[n] = {'state': 'receipt_identity_unverified'}
@@ -369,6 +377,8 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
       light[n].update(refine_attribution=receipt.get('refine_attribution'), split_link=receipt.get('split_link'))
     if n == 'split-window-3':
       light[n].update(window_attribution=receipt.get('window_attribution'), split_link=receipt.get('split_link'))
+    if n == 'split-three-3':
+      light[n].update(three_attribution=receipt.get('three_attribution'), split_link=receipt.get('split_link'))
     light[n]['offline_stage'] = offline_stage(receipt, frames, light[n]['engine_build_recorded'] or verified_copy, boot_id, now)
   from openpilot.tools.jetson.comma_research_audit import platform_inventory, compare_saved_light2
   from openpilot.tools.jetson.comma_tinygrad_smoke import inventory, RECEIPT, CLANG_RECEIPT, TINYGRAD_COMMIT
