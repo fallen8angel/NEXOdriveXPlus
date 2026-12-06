@@ -576,3 +576,67 @@ def test_observer_matches_only_this_workers_lock_refusal(monkeypatch):
     value = upd.export_update_diagnostic(record, installed_commit=installed)
     assert value['stage'] == 'failed'
     assert value['manual_retry_possible_after_checks'] is retry
+
+
+def test_transient_staging_retry_is_bounded_and_rechecks_safety(monkeypatch):
+  safety, delays, attempts, notices = [], [], [], []
+  monkeypatch.setattr(upd, 'require_parked', lambda: safety.append(True))
+  monkeypatch.setattr(upd.time, 'sleep', delays.append)
+  def transfer():
+    attempts.append(True)
+    if len(attempts) < 3:
+      raise upd.UpdateError('Connection reset by peer')
+    return 'verified files'
+  assert upd.retry_before_install(transfer, lambda n, d: notices.append((n, d))) == 'verified files'
+  assert len(safety) == len(attempts) == 3
+  assert delays == [2, 4] and notices == [(2, 2), (3, 4)]
+
+
+@pytest.mark.parametrize('message', ['Permission denied (publickey)', 'Host key verification failed',
+                                   'SHA256 checksum mismatch', 'No space left on device'])
+def test_staging_does_not_retry_nontransport_failure(monkeypatch, message):
+  monkeypatch.setattr(upd, 'require_parked', lambda: None)
+  monkeypatch.setattr(upd.time, 'sleep', lambda _: pytest.fail('must not retry'))
+  def fail():
+    raise upd.UpdateError(message)
+  with pytest.raises(upd.UpdateError, match=message.split()[0]):
+    upd.retry_before_install(fail)
+
+
+def test_staging_retry_stops_if_parking_proof_is_lost(monkeypatch):
+  calls = []
+  def parked():
+    if calls:
+      raise upd.UpdateError('P단 확인 실패')
+  monkeypatch.setattr(upd, 'require_parked', parked)
+  monkeypatch.setattr(upd.time, 'sleep', lambda _: None)
+  def transfer():
+    calls.append(True)
+    raise subprocess.TimeoutExpired('scp', 30)
+  with pytest.raises(upd.UpdateError, match='P단'):
+    upd.retry_before_install(transfer)
+  assert len(calls) == 1
+
+
+def test_remote_install_dispatch_uncertainty_is_blocking(tmp_path, monkeypatch):
+  for name, path in [('ROOT', tmp_path), ('LOCK', tmp_path / 'lock'), ('STATUS', tmp_path / 'status')]:
+    monkeypatch.setattr(upd, name, path)
+  monkeypatch.setattr(upd, 'require_parked', lambda: None)
+  monkeypatch.setattr(upd, 'ssh', lambda *a, **kw: 'b' * 40)
+  monkeypatch.setattr(upd, 'select_release_info', lambda installed: {'commit': COMMIT, 'size': 123})
+  monkeypatch.setattr(upd, 'unpack_verified', lambda *a: (tmp_path, 'c' * 64))
+  monkeypatch.setattr(upd, 'remote_check', lambda *a: None)
+  monkeypatch.setattr(upd, 'remote_storage', lambda *a: {})
+  monkeypatch.setattr(upd, 'scp_files', lambda *a: None)
+  monkeypatch.setattr(upd, 'remote_preflight', lambda *a: None)
+  launches = []
+  def launch(*a):
+    launches.append(True)
+    raise upd.UpdateError('Connection reset by peer')
+  monkeypatch.setattr(upd, 'remote_install', launch)
+  with pytest.raises(upd.UpdateError, match='Connection reset'):
+    upd.apply('jetlink@jetson', COMMIT)
+  record = json.loads(upd.STATUS.read_text())
+  assert record['stage'] == 'unknown' and record['failed_stage'] == 'installing'
+  assert record['stage'] in upd.BLOCKING_STAGES and record['retry_safe'] is False
+  assert len(launches) == 1
