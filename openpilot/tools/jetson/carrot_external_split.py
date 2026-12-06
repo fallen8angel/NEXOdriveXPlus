@@ -307,31 +307,85 @@ def gpu_replay(stage, spec, frames, progress):
     return compare_replay(session, spec, stage, frames, progress)
 
 
+LINK_MAX_AGE_S = 5
+
+
+class LinkGuardError(RuntimeError):
+  """Bounded diagnostic evidence; does not alter the fail-closed decision."""
+  def __init__(self, message, detail):
+    super().__init__(message)
+    self.detail = detail
+
+
+def link_freshness(now, ncm, display):
+  import math
+
+  def valid_time(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+  def sample(row):
+    stamp = row.get('updated')
+    age = now - stamp if valid_time(stamp) and valid_time(now) else None
+    if age is None or not valid_time(age):
+      reason, age = 'timestamp_unavailable', None
+    elif age < 0:
+      reason = 'future_timestamp'
+    elif age >= LINK_MAX_AGE_S:
+      reason = 'stale'
+    else:
+      reason = 'fresh'
+    return {'updated_mono': stamp if valid_time(stamp) else None, 'age_s': age, 'reason': reason}
+
+  return {'sampled_mono': now if valid_time(now) else None, 'max_age_s': LINK_MAX_AGE_S,
+          'ncm': sample(ncm), 'hud': sample(display)}
+
+
 def link_snapshot(now, ncm, display):
   """Fail closed on stale link evidence; no changes to the network or display."""
-  for row in (ncm, display):
-    stamp = row.get('updated')
-    if type(stamp) not in (int, float) or not 0 <= now - stamp < 5:
-      raise RuntimeError('Split research link evidence stale')
+  detail = link_freshness(now, ncm, display)
+  invalid = [key for key in ('ncm', 'hud') if detail[key]['reason'] != 'fresh']
+  if invalid:
+    raise LinkGuardError('Split research link evidence stale: ' + ', '.join(
+      key + '=' + detail[key]['reason'] for key in invalid), detail)
   if (ncm.get('state') != 'ready' or ncm.get('carrier') != '1' or display.get('state') != 'connected'
       or display.get('transport') != 'ncm-tcp' or display.get('inference_enabled') is not False):
-    raise RuntimeError('Split research requires healthy display-only NCM')
+    raise LinkGuardError('Split research requires healthy display-only NCM',
+                         {**detail, 'reason': 'unhealthy_link_state',
+                          'ncm_ready': ncm.get('state') == 'ready', 'carrier_up': ncm.get('carrier') == '1',
+                          'hud_connected': display.get('state') == 'connected',
+                          'hud_ncm_tcp': display.get('transport') == 'ncm-tcp',
+                          'inference_off': display.get('inference_enabled') is False})
   result = {k: ncm.get(k) for k in ('interface_index', 'carrier_loss_observations', 'interface_changes', 'ready_recoveries')}
   result.update({k: display.get(k) for k in ('connection_anomalies', 'transport_recoveries', 'hud_clock_reject_count')})
   totals = (ncm.get('data_counters') or {}).get('totals') or {}
   result.update({k: totals.get(k) for k in ('rx_errors', 'rx_dropped')})
   result['connection_id'] = (display.get('hud_link') or {}).get('connection_id')
-  if any(type(v) is not int or v < 0 for k, v in result.items() if k != 'connection_id') or not result['connection_id']:
-    raise RuntimeError('Split research link counters unavailable')
+  missing = [k for k, v in result.items() if k != 'connection_id' and (type(v) is not int or v < 0)]
+  if not isinstance(result['connection_id'], str) or not result['connection_id']:
+    missing.append('connection_id')
+  if missing:
+    raise LinkGuardError('Split research link counters unavailable',
+                         {**detail, 'reason': 'counter_unavailable', 'missing_counters': missing})
   return result
 
 
 def check_link(previous=None):
   import time
-  current = link_snapshot(time.monotonic(), read_report(Path('/run/nexo-ncm-status.json')),
-                          read_report(Path('/dev/shm/nexo-jetson/ncm-display.json')))
+  # Both files may be atomically replaced while reading. Sample the comparison
+  # clock AFTER the reads so a genuinely new stamp cannot look like the future.
+  # No grace period, retry, or freshness relaxation.
+  try:
+    ncm = read_report(Path('/run/nexo-ncm-status.json'))
+    display = read_report(Path('/dev/shm/nexo-jetson/ncm-display.json'))
+  except OSError as error:
+    raise LinkGuardError('Split research link evidence unreadable',
+                         {'reason': 'read_error', 'error_type': type(error).__name__}) from error
+  now = time.monotonic()
+  current = link_snapshot(now, ncm, display)
   if previous is not None and current != previous:
-    raise RuntimeError('Split research observed a new NCM or display session interruption')
+    raise LinkGuardError('Split research observed a new NCM or display session interruption',
+                         {**link_freshness(now, ncm, display), 'reason': 'session_or_counter_changed',
+                          'changed_fields': sorted(k for k in current if current[k] != previous.get(k))})
   return current
 
 
