@@ -382,6 +382,9 @@ class StatePoll:
     self.last_reply_at = None
     self.wait_started = None
     self.soft_expired = False
+    # StatePoll also supports standalone/legacy clients without a publisher.
+    if not isinstance(getattr(client, 'hud_source_status', None), dict):
+      client.hud_source_status = {}
 
   def mark_delayed(self, receipt):
     # Do not renew a receipt or present cached peer/panel status as current.
