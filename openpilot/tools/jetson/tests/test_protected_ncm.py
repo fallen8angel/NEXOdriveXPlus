@@ -601,3 +601,17 @@ def test_apt_pressure_rejects_archives_directory_symlink(apt_ram_fixture):
   assert result['state'] == 'lock_or_cache_unconfirmed'
   assert data.exists() and (moved / 'keep.deb').read_bytes() == b'never delete'
   assert not (moved / 'lock').exists()
+
+
+def test_apt_pressure_distinguishes_fresh_boot_without_volatile_metadata(tmp_path, monkeypatch):
+  volatile = tmp_path / 'volatile'
+  volatile.mkdir()
+  var = tmp_path / 'var'
+  monkeypatch.setattr(ncm, 'apt_memory_available', lambda: ncm.APT_MIN_AVAILABLE - 4096)
+  monkeypatch.setattr(ncm, 'apt_mount', lambda path: {'fstype': 'tmpfs', 'target': str(volatile)})
+  monkeypatch.setattr(ncm, 'apt_processes', lambda: pytest.fail('no volatile cache to reclaim'))
+  result = ncm.apt_cache_pressure(volatile, var)
+  assert result['state'] == 'no_volatile_apt_cache'
+  assert result['candidate_bytes'] == 0 and result['shortfall_bytes'] == 4096
+  assert result['removed_bytes'] == 0 and not var.exists()
+  assert list(volatile.iterdir()) == []

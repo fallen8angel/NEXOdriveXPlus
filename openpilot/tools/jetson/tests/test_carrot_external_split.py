@@ -1,0 +1,174 @@
+"""Small graph, strict synthetic replay and read-only link guard tests."""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from openpilot.tools.jetson import carrot_external_split as split
+
+
+def model_fixture():
+  import onnx
+  from onnx import helper, TensorProto
+  def port(name):
+    return helper.make_tensor_value_info(name, TensorProto.FLOAT, [1])
+  graph = helper.make_graph([
+    helper.make_node('Add', ['x', 'w'], ['a']),
+    helper.make_node('Identity', ['a'], ['early']),
+    helper.make_node('Add', ['a', 'y'], ['late']),
+  ], 'split', [port('x'), port('y')], [port('early'), port('late')],
+    [helper.make_tensor('w', TensorProto.FLOAT, [1], [2.0])], value_info=[port('a')])
+  return helper.make_model(graph, opset_imports=[helper.make_opsetid('', 17)])
+
+
+def test_cut_preserves_early_public_output_and_exact_boundary():
+  import onnx
+  model = model_fixture()
+  contract = split.partition_contract(model.graph, 2)
+  assert contract['boundary'] == ['a']
+  assert contract['left_inputs'] == ['x']
+  assert contract['right_inputs'] == ['y', 'a']
+  assert contract['left_outputs'] == ['early', 'a']
+  assert contract['right_outputs'] == ['late']
+  for side in split.SIDES:
+    half = model_fixture()
+    ports = split.extract_graph(half, contract, side)
+    onnx.checker.check_model(half)
+    assert [p['name'] for p in ports['outputs']] == contract[side + '_outputs']
+    assert len(half.graph.initializer) == (1 if side == 'left' else 0)
+    assert [n.SerializeToString() for n in half.graph.node] == [
+      n.SerializeToString() for n in (list(model.graph.node)[:2] if side == 'left' else list(model.graph.node)[2:])]
+
+
+def test_unresolved_boundary_refused():
+  model = model_fixture()
+  contract = split.partition_contract(model.graph, 2)
+  del model.graph.value_info[:]
+  with pytest.raises(ValueError, match='Missing inferred tensor'):
+    split.extract_graph(model, contract, 'left')
+
+
+def test_non_topological_graph_refused():
+  model = model_fixture()
+  model.graph.node[0].input[0] = 'late'
+  with pytest.raises(ValueError, match='non-topological'):
+    split.partition_contract(model.graph, 2)
+
+
+def test_split_adapter_preserves_public_outputs_and_checks_edges():
+  contract = split.partition_contract(model_fixture().graph, 2)
+  def ports(names):
+    return [SimpleNamespace(name=n, shape=[1], type='tensor(float)') for n in names]
+  class Session:
+    def __init__(self, side):
+      self.side = side
+    def get_inputs(self):
+      return ports(contract[self.side + '_inputs'])
+    def get_outputs(self):
+      return ports(contract[self.side + '_outputs'])
+    def run(self, names, feeds):
+      if self.side == 'left':
+        a = feeds['x'] + np.float32(2)
+        return [a, a]
+      return [feeds['a'] + feeds['y']]
+  public = {'inputs': [vars(p) for p in ports(['x', 'y'])],
+            'outputs': [vars(p) for p in ports(['early', 'late'])]}
+  adapter = split.SplitReplay(Session('left'), Session('right'), public, contract)
+  actual = adapter.run(None, {'x': np.array([1], np.float32), 'y': np.array([5], np.float32)})
+  assert [x.tolist() for x in actual] == [[3.0], [8.0]]
+  right = Session('right')
+  right.get_inputs = lambda: [SimpleNamespace(name='y', shape=[1], type='tensor(float)'),
+                              SimpleNamespace(name='a', shape=[2], type='tensor(float)')]
+  with pytest.raises(ValueError, match='shape mismatch'):
+    split.SplitReplay(Session('left'), right, public, contract)
+
+
+def link_fixture():
+  ncm = {'updated': 98., 'state': 'ready', 'carrier': '1', 'interface_index': 4,
+         'carrier_loss_observations': 0, 'interface_changes': 0, 'ready_recoveries': 0,
+         'data_counters': {'totals': {'rx_errors': 0, 'rx_dropped': 0}}}
+  display = {'updated': 99., 'state': 'connected', 'transport': 'ncm-tcp', 'inference_enabled': False,
+             'connection_anomalies': 0, 'transport_recoveries': 0, 'hud_clock_reject_count': 0, 'hud_link': {'connection_id': 'fixture'}}
+  return ncm, display
+
+
+@pytest.mark.parametrize('fault', ['stale', 'carrier', 'inference', 'missing_counter'])
+def test_link_guard_rejects_unverified_state(fault):
+  ncm, display = link_fixture()
+  if fault == 'stale':
+    ncm['updated'] = 90.
+  elif fault == 'carrier':
+    ncm['carrier'] = '0'
+  elif fault == 'inference':
+    display['inference_enabled'] = True
+  else:
+    del display['connection_anomalies']
+  with pytest.raises(RuntimeError, match='Split research'):
+    split.link_snapshot(100., ncm, display)
+
+
+def test_link_guard_rejects_changed_connection(monkeypatch):
+  import time
+  ncm, display = link_fixture()
+  baseline = split.link_snapshot(100., ncm, display)
+  monkeypatch.setattr(time, 'monotonic', lambda: 100.)
+  monkeypatch.setattr(split, 'read_report', lambda path: ncm if path.name == 'nexo-ncm-status.json' else display)
+  assert split.check_link(baseline) == baseline
+  display['hud_link']['connection_id'] = 'new'
+  with pytest.raises(RuntimeError, match='interruption'):
+    split.check_link(baseline)
+
+
+@pytest.mark.parametrize('mode', ['split-cpu', 'split-gpu'])
+def test_split_admission_rejects_full_replay_and_tactic_override(mode):
+  from openpilot.tools.jetson.nexo_n16_trt_trial import trial
+  with pytest.raises(ValueError, match='isolated reviewed frame count'):
+    trial(lambda: pytest.fail('device access'), external_frames=140, external_cache_mode=mode)
+  with pytest.raises(ValueError, match='isolated reviewed frame count'):
+    trial(lambda: pytest.fail('device access'), external_frames=3, external_cache_mode=mode, external_tactic128=True)
+
+
+@pytest.mark.parametrize('mode,match', [('split-cpu', True), ('split-gpu', True), ('split-gpu', False)])
+def test_worker_stops_before_builder_on_cpu_mismatch(tmp_path, monkeypatch, mode, match):
+  from openpilot.tools.jetson import carrot_external_trial as runner
+  from openpilot.tools.jetson import nexo_n16_trt_trial as trial
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
+  for fn in ('setsid', 'nice'):
+    monkeypatch.setattr(runner.os, fn, lambda *_: None)
+  monkeypatch.setenv('CUDA_MODULE_LOADING', '')
+  monkeypatch.setattr(runner, 'source_path', lambda *_: tmp_path / 'source')
+  monkeypatch.setattr(trial, 'verify_whole_vendor', lambda *_: 'fixture')
+  monkeypatch.setattr(trial, 'mem_available', lambda: 7 << 30)
+  roles = []
+  class Job:
+    pid = 1000
+    exitcode = 0
+    def __init__(self, target, args):
+      self.role = args[0]
+      assert args[5] == 3
+    def start(self):
+      roles.append(self.role)
+    def join(self):
+      save_json(tmp_path / (self.role + '.json'), {'three_frame_match': match, 'frames': 3})
+  monkeypatch.setattr(runner.multiprocessing, 'get_context', lambda *_: SimpleNamespace(Process=Job))
+  runner.worker(tmp_path, tmp_path, tmp_path, 3, 256, mode)
+  expected = ['cpu_reference', 'onnx_prepatch', 'split_contract', 'split_extract_left', 'split_extract_right', 'split_cpu']
+  if match and mode == 'split-gpu':
+    expected += ['split_build_left', 'split_build_right', 'split_gpu']
+  assert roles == expected
+  result = read_report(tmp_path / 'result.json')
+  assert result['state'] == ('candidate_accuracy_failed' if not match else
+                             'external_split_cpu_complete' if mode == 'split-cpu' else 'candidate_short_match')
+  assert result['gpu_parity_verified'] is False
+  assert result['production_engine_published'] is False
+
+
+def test_link_guard_rejects_new_rx_errors(monkeypatch):
+  import time
+  ncm, display = link_fixture()
+  baseline = split.link_snapshot(100., ncm, display)
+  monkeypatch.setattr(time, 'monotonic', lambda: 100.)
+  monkeypatch.setattr(split, 'read_report', lambda path: ncm if path.name == 'nexo-ncm-status.json' else display)
+  ncm['data_counters']['totals']['rx_errors'] += 1
+  with pytest.raises(RuntimeError, match='interruption'):
+    split.check_link(baseline)

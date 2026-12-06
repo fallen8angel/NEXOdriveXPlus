@@ -794,6 +794,23 @@ def apt_cache_pressure(volatile=VOLATILE, var=Path('/var')):
     return result
   lists, cache = var / 'lib/apt/lists', var / 'cache/apt'
   upper_lists, upper_cache = volatile / 'var/lib/apt/lists', volatile / 'var/cache/apt'
+  # Fresh boot and GPU allocations can leave low headroom with no APT
+  # metadata in RAM at all. Do not create cache directories or locks in
+  # that case; report observed absence rather than misdiagnose it as APT.
+  if (not upper_lists.exists() or not upper_cache.exists()) and volatile.is_dir() and not any(p.is_symlink() for p in
+      (volatile, *volatile.parents, lists, *lists.parents, cache, *cache.parents,
+       upper_lists, *upper_lists.parents, upper_cache, *upper_cache.parents)):
+    for visible, upper in ((lists, upper_lists), (cache, upper_cache)):
+      if upper.exists():
+        apt_cache_view(visible, upper, volatile)
+    ram = apt_mount(volatile)
+    if ram['fstype'] == 'tmpfs' and Path(ram['target']) == volatile:
+      missing = [str(p) for p in (upper_lists, upper_cache) if not p.exists()]
+      if len(missing) == 2:
+        return {**result, 'state': 'no_volatile_apt_cache', 'candidate_bytes': 0,
+                'missing_volatile_directories': missing}
+      if missing:
+        return {**result, 'state': 'volatile_cache_incomplete', 'missing_volatile_directories': missing}
   apt_cache_view(lists, upper_lists, volatile)
   apt_cache_view(cache, upper_cache, volatile)
   candidates = apt_cache_candidates(upper_lists, upper_cache)
