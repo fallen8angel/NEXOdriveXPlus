@@ -766,3 +766,60 @@ interval and may miss short transitions; they are not proof of
 continuous physical HUD output or a hardware repair. Check the
 read-only management report or /run/nexo-ncm-status.json and
 perform a sustained link soak before starting AI research.
+
+
+## Volatile APT pressure and display STATE wire timing
+
+Bench 6316ea0: physical USB soak 300 sends / 299 replies (0.333%
+loss), mean 2.606 ms, max 67.062 ms. No new observed carrier loss
+or interface replacement. First ready 220.764 s. HUD repeatedly
+timed out waiting for STATE while USB carrier stayed up. The host
+logged peer reset, EOF, and idle timeout. The comma diagnostic
+showed a wire send with zero bytes and a pending queue. These are
+evidence of distinct network/transport symptoms, not a proven
+hardware failure or a proven single root cause.
+
+Display-only HudTx records each STATE request as queued, sent
+with actual final-write monotonic time and preceding HUD sequence,
+or dropped with zero bytes written. The poller starts its unchanged
+500 ms reply deadline only on completed wire transmission. A fully
+unsent expired STATE retries on the same socket using a new seq;
+three consecutive unsent expirations or a true response timeout
+still force reconnect. A partially transmitted expired message
+still closes the corrupted stream, and the 300 ms HUD freshness
+limit, exact acknowledgment, framing and inference isolation remain
+unchanged. Queue time and response RTT are separate measurements.
+No additional route fallback or gadget reset.
+
+The 6.5 GiB research admission guard refused the v2 trial before
+model execution (available approximately 6.27 GiB). Shmem was
+528 MiB; /dev/shm only 136 KiB. The factory volatile tmpfs contained
+343 MiB Ubuntu APT lists and about 137 MiB generated APT caches.
+The protected worker now has a separate bounded periodic cache
+pressure observer for configured display-only mode. If available
+memory is below the unchanged 6.5 GiB reserve and at least 256 MiB
+of reviewed generated/downloaded metadata resides in the exact
+factory tmpfs, attempt reclamation through the live APT path only.
+Require direct bind identity or matching overlay upperdir mapping,
+root-owned regular files, existing nonblocking package-manager
+locks, and no observed active package manager. Refuse unfamiliar
+mount layouts and skip busy package managers; no forced cleanup,
+APT command, package installation, timer disable, APP/SETUP write,
+dpkg database change, or USB backing image deletion. The dedicated
+network recovery loop does not wait for this optional worker.
+No new persistent cache migration to NVMe is performed, since
+changing factory /var mounts or apt policy without a verified
+protected layout is not required for this bounded first step.
+
+Read /run/nexo-apt-pressure.json to distinguish reclaimed,
+not_needed, skipped, busy, and insufficient reclaimable cache.
+A skip does not lower the research guard. The first-ready delay
+now records accumulated observed waiting-interface, waiting-USB,
+error and unobserved initial poll time. This is diagnosis, not a
+claim that the 220-second delay was fixed. Read-only management
+status displays these observations. Actual memory recovery and
+HUD stability require device testing. Preserve previous successful
+precision receipts and use the already implemented --refine-prefix-v2
+only after stable link, sufficient memory and disconnected offroad
+Display Only checks. No new numerical profile or speed claim until
+that experiment actually executes.
