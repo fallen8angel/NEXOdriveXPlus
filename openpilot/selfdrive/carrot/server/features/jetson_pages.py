@@ -952,7 +952,7 @@ $('offroadSystem').onclick=async()=>{
       'USB-NCM 실행 워커 · PID '+(n.worker_pid??'미확인')+' · 설치 소스 일치 '+(n.worker_revision_matches_installed===true?'확인':n.worker_revision_matches_installed===false?'불일치 · Offroad 재부팅 필요':'미확인')+' · SHA256 '+(n.worker_sha256||'미확인'),
       'USB-NCM 관측 전송량 · RX '+(Number.isFinite(n.data_counters?.rx_bytes_per_s)?(n.data_counters.rx_bytes_per_s/1024).toFixed(1)+' KiB/s':'미확인')+' · TX '+(Number.isFinite(n.data_counters?.tx_bytes_per_s)?(n.data_counters.tx_bytes_per_s/1024).toFixed(1)+' KiB/s':'미확인'),
       'USB-NCM 최초 준비 구간(관측 초) '+JSON.stringify(n.boot_wait_observed_s||{}),
-      'APT RAM 정리 · '+({not_needed:'정리 불필요',package_manager_present:'패키지 관리자 실행 중',packagekit_busy:'PackageKit 작업 중',packagekit_unconfirmed:'PackageKit 상태 미확인',packagekit_quit_requested:'유휴 PackageKit 종료 요청 · 다음 검사 대기',apt_busy:'APT 잠금 사용 중',lock_or_cache_unconfirmed:'잠금 또는 캐시 검증 불가',reclaim_incomplete:'일부 정리 후 중단',reclaimed:'정리 완료',below_reclaim_threshold:'회수 대상 부족'}[d.apt_pressure?.state]||d.apt_pressure?.state||'미확인')+' · 회수 '+(Number.isFinite(d.apt_pressure?.removed_bytes)?(d.apt_pressure.removed_bytes/1048576).toFixed(1)+' MiB':'미확인')+(d.apt_pressure?.error?' · '+d.apt_pressure.error:''),
+      'APT RAM 정리 · '+({not_needed:'정리 불필요',package_manager_present:'패키지 관리자 실행 중',packagekit_busy:'PackageKit 작업 중',packagekit_unconfirmed:'PackageKit 상태 미확인',packagekit_quit_requested:'유휴 PackageKit 종료 요청 · 다음 검사 대기',apt_busy:'APT 잠금 사용 중',lock_or_cache_unconfirmed:'잠금 또는 캐시 검증 불가',reclaim_incomplete:'일부 정리 후 중단',reclaimed:'정리 완료',below_reclaim_threshold:'회수 대상 부족',no_volatile_apt_cache:'RAM 내 APT 파일 없음 · 다른 메모리 원인 확인',volatile_cache_incomplete:'APT RAM 디렉터리 일부 미확인'}[d.apt_pressure?.state]||d.apt_pressure?.state||'미확인')+' · 회수 '+(Number.isFinite(d.apt_pressure?.removed_bytes)?(d.apt_pressure.removed_bytes/1048576).toFixed(1)+' MiB':'미확인')+(d.apt_pressure?.error?' · '+d.apt_pressure.error:''),
       'AI 시작 RAM 관측 · APT 검사 시점 부족분 '+(Number.isFinite(d.apt_pressure?.shortfall_bytes)?(d.apt_pressure.shortfall_bytes/1048576).toFixed(1)+' MiB':'미확인')+' · 검사 '+(d.apt_pressure?.age_s??'미확인')+'초 전 (실제 AI 시작 전 별도 안전 검증 필요)',
       'N16 CPU · '+cpu.state+' · '+(cpu.frames_completed??'미확인')+'/140 · 정확도 통과 '+yes(cpu.verified)];
     const research=d.comma_research;
@@ -1139,13 +1139,14 @@ $('offroadSystem').onclick=async()=>{
         +' · 실행 '+yes(r.gpu_inference_verified)+' · '+(r.frames_completed??'미확인')+'/140 · 정확도 '
         +(r.state==='gpu_parity_failed'?'불합격':r.state==='gpu_parity_passed'&&r.gpu_parity_verified===true?'통과':'미검증'));
     }
-    for(const f of [3,'3-tactic128',140,'parser-memory','3-seeded','3-cache-pair','reviewed-140','workspace-140','native-140','native-split-140']){
+    for(const f of [3,'3-tactic128',140,'parser-memory','3-seeded','3-cache-pair','reviewed-140','workspace-140','native-140','native-split-140','split-340-cpu-3','split-340-gpu-3']){
       const r=d.light_speed_2.offline_records[String(f)];
-      lines.push('Light speed 2 '+(f==='parser-memory'?'파서 메모리 단독 시험':f==='3-seeded'?'기존 타이밍 캐시 · 3프레임':f==='3-cache-pair'?'빈 캐시·재사용 캐시 비교':f==='reviewed-140'?'기존 엔진 독립 검증':f==='native-split-140'?'당근 원본 빌더 · 전처리 분리':f==='native-140'?'당근 원본 빌더 · 독립 검증':f==='workspace-140'?'당근 workspace 독립 빌드':f+'프레임')+' · '+(r?({parser_measured:'파서 측정 완료 · 엔진 빌드 및 추론 미실행',offline_running:'오프라인 시험 중',progress_unconfirmed:'최근 진행 미확인',
+      lines.push('Light speed 2 '+(f==='split-340-cpu-3'?'340 분할 CPU 3프레임':f==='split-340-gpu-3'?'340 분할 GPU 3프레임':f==='parser-memory'?'파서 메모리 단독 시험':f==='3-seeded'?'기존 타이밍 캐시 · 3프레임':f==='3-cache-pair'?'빈 캐시·재사용 캐시 비교':f==='reviewed-140'?'기존 엔진 독립 검증':f==='native-split-140'?'당근 원본 빌더 · 전처리 분리':f==='native-140'?'당근 원본 빌더 · 독립 검증':f==='workspace-140'?'당근 workspace 독립 빌드':f+'프레임')+' · '+(r?({split_cpu_measured:'분할 CPU 3프레임 비교 통과 · GPU 미검증',split_gpu_short_match:'분할 GPU 3프레임 비교 통과 · 140프레임 미검증',parser_measured:'파서 측정 완료 · 엔진 빌드 및 추론 미실행',offline_running:'오프라인 시험 중',progress_unconfirmed:'최근 진행 미확인',
         engine_build_failed:'엔진 생성 실패',memory_guard:'메모리 보호 중단',gpu_executed:'GPU 추론 시험 성공',
         parity_failed:'정밀도 검증 실패',offline_parity_verified:'오프라인 정밀도 검증 완료',trial_stopped:'시험 중단'}[r.offline_stage]||r.state):'시험 기록 없음'));
       if(r&&r.state!=='receipt_identity_unverified')lines.push('엔진 생성 기록 '+yes(r.engine_build_recorded)+' · GPU 실행 '+yes(r.gpu_inference_verified)
         +' · 완료 '+(r.frames_completed??'미확인')+'프레임 · 평균 '+(r.session_ms?.mean??'미확인')+'ms');
+      if(r?.split_builds)lines.push('분할 CPU 3프레임 '+yes(r.split_cpu_match)+' · 왼쪽 엔진 '+yes(r.split_builds.left)+' · 오른쪽 엔진 '+yes(r.split_builds.right)+' · NCM '+(r.split_link?.state||'미확인')+' · 주행 적용 금지');
       if(r?.offline_frame_with_observer_ms)lines.push('합성 전체 프레임 (정밀도 비교 포함, ms) '+JSON.stringify(r.offline_frame_with_observer_ms));
       if(r?.cache_builds?.trt_cold)lines.push('빈 캐시 빌드 '+JSON.stringify(r.cache_builds.trt_cold),
         '재사용 캐시 빌드 '+JSON.stringify(r.cache_builds.trt_build));
