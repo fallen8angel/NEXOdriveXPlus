@@ -460,6 +460,31 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
       diagnostic_complete=complete,original_mismatch_reproduced=precision.get('original_mismatch_reproduced') if complete else None,
       cases=precision['precision']['cases'] if complete else {},
       minimum_available_bytes=precision.get('minimum_available_bytes'))
+  from openpilot.tools.jetson import comma_onnx_rounding
+  rounding_path = root / 'cache' / comma_onnx_rounding.RECEIPT
+  rounding = record(rounding_path, 524288) if not rounding_path.is_symlink() and rounding_path.is_file() else {}
+  if (rounding.get('scope')==comma_onnx_rounding.SCOPE and rounding.get('source_commit')==COMMA_COMMIT
+      and rounding.get('sha256')==COMMA_SHA and rounding.get('nbytes')==COMMA_BYTES
+      and rounding.get('pinned_tinygrad_commit')==TINYGRAD_COMMIT
+      and all(rounding.get(k) is False for k in ('production_activation_allowed','vehicle_control_enabled',
+              'production_engine_published','gpu_inference_verified','gpu_parity_verified',
+              'whole_model_verified','backend_compatibility_verified'))):
+    evidence=rounding.get('rounding')
+    complete=(rounding.get('state')=='rounding_diagnosed' and rounding.get('diagnostic_complete') is True
+              and rounding.get('model_identity_verified') is True and rounding.get('exact_region_reproduced') is True
+              and comma_onnx_rounding.valid_report(evidence))
+    patterns={}
+    if complete:
+      for name,row in evidence['patterns'].items():
+        patterns[name]=dict(cpu_trace_exact=row['cpu_trace_exact'],
+                            profiles={k:dict(outside_tolerance=sum(v['outside_tolerance'] for v in m['outputs'].values()),
+                                             matmul=m['outputs']['matmul'],mean_ms=m['mean_ms'])
+                                      for k,m in row['profiles'].items()},
+                            trace_exact_mismatch={k:{stage:v['exact_mismatch'] for stage,v in stages.items()}
+                                                  for k,stages in row['trace'].items()})
+    research['comma_onnx_rounding_record']=dict(state=rounding.get('state'),error=rounding.get('error'),
+      diagnostic_complete=complete,candidate_profiles=comma_onnx_rounding.candidates(evidence) if complete else [],
+      patterns=patterns,minimum_available_bytes=rounding.get('minimum_available_bytes'))
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,
