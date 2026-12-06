@@ -142,6 +142,14 @@ def inspect(indices):""").replace(
           or attrs.get('axis',-1) not in (-1,len(shapes[x])-1) or attrs.get('stash_type',1)!=1
           or not 0<attrs.get('epsilon',1e-5)<=0.01): return 'unreviewed_norm_contract',None
 """).replace(
+  "(stage/'region-diagnostics.json').write_text(json.dumps(diagnostics))",r"""if selector in ('region32','region64'):
+  diagnostics.update(required_indices=limits['required_indices'],
+                     workload_limits={k:limits[k] for k in ('elements','weights','macs','model_bytes','outputs')},
+                     whole_operator_inventory=dict(Counter(n.op_type for n in graph.node)),
+                     selected_candidates=[dict(indices=ii,elements=info[3],macs=info[4],
+                                               weight_elements=sum(math.prod(t.dims) for t in info[2]))
+                                          for ii,info in options])
+(stage/'region-diagnostics.json').write_text(json.dumps(diagnostics))""").replace(
   "start = time.perf_counter()\nvalues = ReferenceEvaluator(sub).run(outputs,feeds)",r"""mask_contracts={graph.node[i].output[0]:source_mask(i) for i in indices if source_mask(i) is not None}
 def validate_mask_values(values,feeds):
   refs=dict(zip(outputs,values,strict=True))
