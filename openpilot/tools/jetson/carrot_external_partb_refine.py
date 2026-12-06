@@ -17,6 +17,7 @@ CUTS = (350, 425, 426, 427)
 WINDOW_CUTS = tuple(range(426, 436))
 PROBE_INDICES = {340: (344, 345, 346), 426: (426, 427, 428)}
 MAX_PROBE_BYTES = 4 << 20
+TRACE_427 = tuple(range(430, 442)) + (448, 464, 496, 528, 640, 768)
 
 
 def whole_path(stage):
@@ -191,12 +192,15 @@ def anchor_feeds(stage, cut):
   return feeds, anchor_exact
 
 
-def profile_rows(events, declared_cast_names=None):
+def profile_rows(events, declared_cast_names=None, watched=None):
   """Summarize executed CPU kernel events. Names suggest but do not prove insertion."""
   counts = Counter()
   casts = []
   origins = Counter()
   declared_cast_names = set(declared_cast_names or ())
+  watched = watched or {}
+  targeted = Counter()
+  targeted_events = []
   for event in events:
     if not isinstance(event, dict) or event.get('cat') != 'Node':
       continue
@@ -212,12 +216,22 @@ def profile_rows(events, declared_cast_names=None):
     origin = 'declared_name_match' if name.removesuffix('_kernel_time') in declared_cast_names else (
       'inserted_name_hint' if 'inserted' in name.lower() else 'unmatched')
     origins[origin] += 1
+    kernel_name = name.removesuffix('_kernel_time')
+    tensor_hint = kernel_name.removeprefix('InsertedPrecisionFreeCast_')
+    indices = watched.get(tensor_hint, ())
+    for index in indices:
+      targeted[index] += 1
+    if indices and len(targeted_events) < 24:
+      targeted_events.append({'name': name[:180], 'indices': list(indices), 'origin_hint': origin,
+                              'input_type_shape': str(args.get('input_type_shape', ''))[:160],
+                              'output_type_shape': str(args.get('output_type_shape', ''))[:160]})
     if len(casts) < 24:
       casts.append({'name': name[:180], 'inserted_name_hint': 'inserted' in name.lower(), 'origin_hint': origin,
                     'input_type_shape': str(args.get('input_type_shape', ''))[:160],
                     'output_type_shape': str(args.get('output_type_shape', ''))[:300]})
   return {'kernel_counts': dict(counts), 'cast_count': counts['Cast'], 'cast_events': casts,
-          'origin_hint_counts': dict(origins), 'insertion_proven': False, 'cast_events_truncated': counts['Cast'] > len(casts)}
+          'origin_hint_counts': dict(origins), 'insertion_proven': False, 'cast_events_truncated': counts['Cast'] > len(casts),
+          'targeted_cast_hint_counts': dict(targeted), 'targeted_cast_events': targeted_events}
 
 
 def baseline(stage, side, cut):
@@ -253,9 +267,18 @@ def baseline(stage, side, cut):
   import onnx
   graph = onnx.load(str(source), load_external_data=False)
   declared = {n.name for n in graph.graph.node if n.op_type == 'Cast' and n.name}
+  watched = {}
+  if side == 'whole' or cut == 427:
+    offset = 0 if side == 'whole' else cut
+    for index in TRACE_427:
+      local = index - offset
+      if 0 <= local < len(graph.graph.node):
+        node = graph.graph.node[local]
+        for name in sorted(set(filter(None, (node.name, *node.input, *node.output)))):
+          watched.setdefault(name, []).append(index)
   del graph
   gc.collect()
-  profile = profile_rows(events, declared)
+  profile = profile_rows(events, declared, watched)
   profile['named_declared_cast_count'] = len(declared)
   path.unlink()
   save_arrays(stage / f'refine-base-{cut}-{side}.npz', expected)
@@ -292,7 +315,7 @@ def select_port(graph, index, cut):
 def single_probe(stage, cut, index):
   import onnx
   from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
-  if index not in (PROBE_INDICES.get(cut, ()) if cut != 427 else (427, 428, 429)):
+  if index not in (PROBE_INDICES.get(cut, ()) if cut != 427 else (427, 428, 429) + TRACE_427):
     raise ValueError('Unreviewed single probe index')
   if cut != CUT and (not cut_supported(stage, cut) or read_report(stage / f'split_refine_anchor_{cut}.json').get('state') != 'measured'):
     return {'state': 'unsupported', 'cut': cut, 'index': index}
