@@ -124,6 +124,11 @@ def prepare_contract(stage, spec):
     raise ValueError('Original model shapes changed')
   values = {v.name: v for v in (*graph.input, *graph.value_info, *graph.output)}
   result['boundary_ports'] = [fixed_port(values[n]) for n in result['boundary']]
+  # Other cuts are structural candidates only, not numerical alternatives.
+  from openpilot.tools.jetson.carrot_external_partition_survey import survey_graph
+  survey = survey_graph(graph)
+  result['alternative_cut_survey'] = survey.get('candidate_cuts', [])
+  result['alternative_cut_parity_verified'] = False
   result['inferred_sha256'] = digest(inferred)
   result['production_activation_allowed'] = False
   del model, graph, values
@@ -328,3 +333,12 @@ def check_link(previous=None):
   if previous is not None and current != previous:
     raise RuntimeError('Split research observed a new NCM or display session interruption')
   return current
+
+
+def boot_evidence():
+  """Read existing worker timing; no USB reset or changes to boot policy."""
+  ncm = read_report(Path('/run/nexo-ncm-status.json'))
+  return {'first_ready_delay_s': ncm.get('first_ready_delay_s'),
+          'boot_wait_observed_s': ncm.get('boot_wait_observed_s'),
+          'carrier_loss_observations_at_sample': ncm.get('carrier_loss_observations'),
+          'scope': 'worker_observed_boot_wait_not_root_cause'}
