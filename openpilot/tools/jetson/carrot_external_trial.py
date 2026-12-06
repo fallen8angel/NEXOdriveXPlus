@@ -164,7 +164,15 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
       if frame == 0 or (frame + 1) % 10 == 0 or frame + 1 == frames:
         save_json(stage / 'candidate-progress.json', {'stage': role, 'frames_completed': frame + 1, 'total': frames})
 
-    if role.startswith('split_three_'):
+    if role.startswith('split_focus_'):
+      from openpilot.tools.jetson import carrot_external_focus as focus
+      if role == 'split_focus_add437':
+        result = focus.add437(stage)
+      elif role.startswith('split_focus_middle_'):
+        result = focus.middle_probe(stage, int(role.rsplit('_', 1)[1]))
+      else:
+        raise ValueError('Unknown focused diagnostic')
+    elif role.startswith('split_three_'):
       from openpilot.tools.jetson import carrot_external_three_stage as three
       if role == 'split_three_contract':
         result = three.prepare(stage)
@@ -270,6 +278,16 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
         def record_inputs(frame, values):
           save_arrays(stage / f'diag-input-{frame}.npz', values)
         result = replay(session, spec, frames, record, observe_inputs=record_inputs)
+        if cache_mode == 'split-three':
+          import numpy
+          import onnx
+          import onnxruntime
+          from onnxruntime.capi import onnxruntime_pybind11_state
+          from pathlib import Path
+          result['cpu_runtime_identity'] = {'ort': onnxruntime.__version__, 'numpy': numpy.__version__,
+                                            'onnx': onnx.__version__, 'python': sys.version,
+                                            'machine': os.uname().machine,
+                                            'ort_binary_sha256': digest(Path(onnxruntime_pybind11_state.__file__))}
       else:
         result = replay(session, spec, frames, record)
     elif role == 'onnx_prepatch' and cache_mode == 'native-split':
@@ -445,15 +463,24 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
           roles += (f'split_refine_anchor_{cut}', f'split_refine_baseline_{cut}_right')
           roles += tuple(f'split_refine_probe_{cut}_{index}' for index in range(cut, cut + 3))
           roles += (f'split_window_region_{cut}', f'split_window_region_replay_{cut}')
+    checkpoint = None
     if cache_mode == 'split-three':
       from openpilot.tools.jetson.carrot_external_three_stage import TRACE_INDICES
+      from openpilot.tools.jetson.carrot_external_focus import MIDDLE_INDICES
+      from openpilot.tools.jetson.carrot_external_checkpoint import Checkpoint
+      checkpoint = Checkpoint(root / 'cache', release, stage, {'candidate': MODEL_ID, 'model_sha256': spec['sha256'],
+                              'vendor_commit': status['vendor_commit'], 'upstream_commit': catalog['commit'],
+                              'frames': frames, 'mode': cache_mode})
       roles = ('cpu_reference', 'onnx_prepatch', 'split_contract',
                'split_refine_cut_427_left', 'split_refine_cut_427_right', 'split_refine_replay_427',
+               'split_refine_baseline_340_whole', 'split_refine_anchor_427', 'split_refine_baseline_427_right',
+               'split_refine_probe_427_437', 'split_focus_add437',
+               'split_refine_promote_427', 'split_refine_promote_replay_427',
                'split_three_contract', 'split_three_extract_0', 'split_three_extract_1',
                'split_three_extract_2', 'split_three_anchor', 'split_three_replay',
-               'split_refine_baseline_340_whole', 'split_refine_anchor_427', 'split_refine_baseline_427_right',
                'split_three_cast_compare')
-      roles += tuple(f'split_refine_probe_427_{index}' for index in TRACE_INDICES)
+      roles += tuple(f'split_focus_middle_{index}' for index in MIDDLE_INDICES)
+      roles += tuple(f'split_refine_probe_427_{index}' for index in TRACE_INDICES if index != 437)
     if cache_mode == 'pair':
       roles = ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'gpu_replay')
     staged_replay = reviewed_plan is not None or cache_mode in ('workspace', 'native', 'native-split')
@@ -481,6 +508,14 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       if handoffs[role]['before_spawn_available_bytes'] < MEMORY_FLOOR:
         status['stop_reason'] = 'host_memory_guard'
         raise RuntimeError('Stage entry below the 2 GiB memory reserve')
+      cached = checkpoint.get(role) if checkpoint is not None else None
+      if cached is not None:
+        save_json(stage / (role + '.json'), cached)
+        status[role] = cached
+        handoffs[role].update(reused_cpu_receipt=True, exit_code=None)
+        save_json(stage / 'phase-handoffs.json', handoffs)
+        save_json(stage / 'split-checkpoint-status.json', checkpoint.summary())
+        continue
       phase_frames = 3 if role in ('short_cpu', 'short_gpu') else frames
       phase_args = (role, release, source, spec, stage, phase_frames, tactic_mib)
       if reviewed_plan and role in ('verify_plan', 'short_gpu', 'gpu_replay'):
@@ -502,6 +537,9 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       if job.exitcode != 0:
         raise RuntimeError(read_report(stage / 'phase-error.json').get('error') or f'{role} exited {job.exitcode}')
       status[role] = read_report(stage / (role + '.json'))
+      if checkpoint is not None:
+        checkpoint.put(role, status[role])
+        save_json(stage / 'split-checkpoint-status.json', checkpoint.summary())
       if role == 'split_cpu':
         if status[role].get('three_frame_match') is not True:
           status.update(state='candidate_accuracy_failed', phase=role, split_cpu_match=False)

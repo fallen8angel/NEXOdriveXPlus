@@ -363,7 +363,9 @@ def choose_promotion(rows, cut):
 
 def promotion_prepare(stage, cut):
   import onnx
-  rows = [read_report(stage / f'split_refine_probe_{cut}_{index}.json') for index in PROBE_INDICES[cut]]
+  # The new cut-427 experiment is intentionally limited to the observed Add.
+  indices = (437,) if cut == 427 else PROBE_INDICES[cut]
+  rows = [read_report(stage / f'split_refine_probe_{cut}_{index}.json') for index in indices]
   candidate = choose_promotion(rows, cut)
   if not candidate:
     return {'state': 'not_tested', 'cut': cut, 'reason': 'no_exact_controlled_failing_supported_probe'}

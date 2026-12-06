@@ -1004,6 +1004,23 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       if external_parser_only:
         report.update(requested_frames=0, parser_only=True, engine_build_attempted=False,
                       workspace_mib=None, tactic_dram_mib=None, optimization_level=None)
+    if external_cache_mode == 'split-three':
+      # Archive only the previous bounded historical summary before replacing the live receipt.
+      # Old releases lack the new checkpoint identity and cannot authorize reuse.
+      from openpilot.tools.jetson.carrot_external_three_stage import report as three_report
+      previous = read_report(target, limit=524288)
+      if (previous.get('candidate') == MODEL_ID and previous.get('model_sha256') == external_spec['sha256']
+          and previous.get('cache_mode') == 'split-three' and previous.get('state') in ('failed', 'timed_out', 'external_split_three_complete')):
+        try:
+          historical = {'state': previous['state'], 'phase': previous.get('phase'), 'elapsed_s': previous.get('elapsed_s'),
+                        'model_sha256': previous['model_sha256'], 'upstream_commit': previous.get('upstream_commit'),
+                        'attribution': three_report(previous), 'historical_only': True,
+                        'gpu_build_authorized': False, 'production_activation_allowed': False}
+          save_json(cache / 'nexo-carrot-light-speed-2-split-three-previous-summary.json', historical)
+        except (OSError, ValueError, KeyError, TypeError):
+          report['historical_summary_saved'] = False
+        else:
+          report['historical_summary_saved'] = True
     # Preflight inventories existing credentials. Periodic and final GPU checks
     # still require a fresh authenticated response over the verified NCM route.
     state_check = getattr(guard, 'live_state', guard) if (partition_gpu_parity or guarded_whole) else guard
@@ -1257,7 +1274,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       if report.get('ssh_guard', {}).get('code') not in (None, 'SSH_VERIFIED'):
         report['phase'] = report['guard_window']['phase_after']
       if (stage / 'result.json').is_file():
-        report['worker_result'] = json.loads((stage / 'result.json').read_text())
+        worker_result = json.loads((stage / 'result.json').read_text())
+        # CPU leaf receipts are collected once below; avoid duplicating a large partial log.
+        report['worker_result'] = ({k: worker_result.get(k) for k in ('state', 'phase', 'error', 'vendor_commit', 'model_sha256')}
+                                   if external_cache_mode == 'split-three' else worker_result)
     finally:
       if child.is_alive():
         group = None
@@ -1386,7 +1406,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                        'split_partb_alt_left', 'split_partb_alt_right', 'split_partb_alt_replay') + (
                        tuple(p.stem for p in sorted(stage.glob('split_refine_*.json'))) if external_cache_mode in ('split-refine', 'split-window', 'split-three') else ()) + (
                        tuple(p.stem for p in sorted(stage.glob('split_window_*.json'))) if external_cache_mode == 'split-window' else ()) + (
-                       tuple(p.stem for p in sorted(stage.glob('split_three_*.json'))) if external_cache_mode == 'split-three' else ()):
+                       tuple(p.stem for p in sorted(stage.glob('split_three_*.json'))) + tuple(p.stem for p in sorted(stage.glob('split_focus_*.json')))
+                       if external_cache_mode == 'split-three' else ()):
             proof = read_report(stage / (name + '.json'))
             if proof:
               report[name] = proof
@@ -1398,6 +1419,24 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           if proof:
             report[completed] = proof
         report['candidate_progress'] = read_report(stage / 'candidate-progress.json') or None
+        if external_cache_mode == 'split-three':
+          from openpilot.tools.jetson.carrot_external_three_stage import report as three_report
+          report['split_checkpoint'] = read_report(stage / 'split-checkpoint-status.json')
+          report['three_attribution'] = three_report(report)
+          report['three_attribution']['partial'] = report['state'] != 'external_split_three_complete'
+          report['three_attribution']['completed_trial'] = report['state'] == 'external_split_three_complete'
+          if report.get('stop_reason') == 'display_link_guard':
+            # Capture after the isolated worker has stopped, without modifying
+            # the interface or interpreting aggregate errors as packet loss.
+            try:
+              from openpilot.tools.jetson.ncm_rx_diagnostics import snapshot
+              ncm_receipt = read_report(Path('/run/nexo-ncm-status.json'))
+              report['split_stop_ncm_diagnostics'] = {
+                'sample': snapshot('jetson', ncm_receipt, driver=True, kernel=True),
+                'error_history': (ncm_receipt.get('data_error_history') or [])[-8:],
+                'scope': 'post_stop_observation_not_root_cause'}
+            except (OSError, ValueError, RuntimeError):
+              report['split_stop_ncm_diagnostics'] = {'state': 'unavailable'}
       shutil.rmtree(stage)
       report.update(artifacts_deleted=True, production_engine_published=False)
       if report.get('research_candidate'):
