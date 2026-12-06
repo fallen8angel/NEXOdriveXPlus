@@ -638,12 +638,15 @@ def staged_prefix(target, remote_file):
   if not result or not result[0].isdigit():
     raise UpdateError('원격 전송 파일 크기 확인 실패')
   size = int(result[0])
-  if size and (len(result) != 2 or not re.fullmatch(r'[0-9a-f]{64}', result[1].split()[0])):
+  fields = result[1].split() if len(result) == 2 else []
+  if size and (not fields or not re.fullmatch(r'[0-9a-f]{64}', fields[0])):
     raise UpdateError('원격 전송 파일 SHA256 확인 실패')
-  return size, result[1].split()[0] if size else None
+  return size, fields[0] if size else None
 
 
-def report_transfer(count, total, rate, name):
+def report_transfer(count, total, rate, name, progress=None):
+  if progress is not None:
+    progress(f'HUD transferring {count}/{total} B · {rate / 1024:.1f} KiB/s')
   # Local progress only. Never overwrite a different stage or worker record.
   try:
     previous = json.loads(STATUS.read_text(encoding='utf-8'))
@@ -658,7 +661,7 @@ def report_transfer(count, total, rate, name):
     atomic_status('transferring', **previous)
 
 
-def sftp_verified_files(target, folder, remote, executable):
+def sftp_verified_files(target, folder, remote, executable, progress=None):
   total = sum((folder / name).stat().st_size for name in FILES)
   done = 0
   deadline = time.monotonic() + 300
@@ -674,7 +677,7 @@ def sftp_verified_files(target, folder, remote, executable):
       ssh(target, 'test ! -L ' + remote_file + ' && test -f ' + remote_file
           + ' && rm -- ' + remote_file, timeout=15)
       offset = 0
-    report_transfer(done + offset, total, 0., name)
+    report_transfer(done + offset, total, 0., name, progress)
     if offset == length:
       done += length
       continue
@@ -685,6 +688,7 @@ def sftp_verified_files(target, folder, remote, executable):
            '-o', 'ServerAliveCountMax=3', '--', target]
     batch = ('reput' if offset else 'put') + ' "' + str(local) + '" "' + remote_file + '"\n'
     last, stamp = offset, time.monotonic()
+    last_advance = stamp
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, errors='replace') as worker:
       try:
@@ -706,7 +710,11 @@ def sftp_verified_files(target, folder, remote, executable):
             continue
           now = time.monotonic()
           if offset <= current <= length:
-            report_transfer(done + current, total, max(0., (current - last) / max(.001, now - stamp)), name)
+            report_transfer(done + current, total, max(0., (current - last) / max(.001, now - stamp)), name, progress)
+            if current > last:
+              last_advance = now
+            elif now - last_advance >= 60:
+              raise subprocess.TimeoutExpired('sftp staged transfer stalled', 60)
             last, stamp = current, now
         if worker.returncode:
           raise UpdateError('SFTP 전송 실패: ' + (output + '\n' + errors)[-500:])
@@ -719,15 +727,15 @@ def sftp_verified_files(target, folder, remote, executable):
     if size != length or digest != prefix_digest(local, length):
       raise UpdateError('전송 후 SHA256 불일치: ' + name)
     done += length
-    report_transfer(done, total, 0., name)
+    report_transfer(done, total, 0., name, progress)
 
 
-def scp_files(target, folder, remote):
+def scp_files(target, folder, remote, progress=None):
   # Only create the destination after the live DATA guard has passed.
   ssh(target, 'test ! -L ' + remote + ' && sudo -n install -d -o jetlink -g jetlink -m 0750 ' + remote, timeout=30)
   executable = shutil.which('sftp')
   if executable:
-    return sftp_verified_files(target, folder, remote, executable)
+    return sftp_verified_files(target, folder, remote, executable, progress)
   # Older AGNOS images may ship scp without a standalone sftp executable.
   cmd = ['scp', '-q', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
          *pinned_options(target), '-o', 'ConnectTimeout=8', '--']
@@ -888,10 +896,10 @@ def apply(target, commit, *, on_progress=None):
         require_parked()
         def transfer():
           nonlocal target, route
-          remote_check(target, remote)
-          require_parked()
           try:
-            scp_files(target, folder, remote)
+            remote_check(target, remote)
+            require_parked()
+            scp_files(target, folder, remote, on_progress)
           except (UpdateError, subprocess.TimeoutExpired) as error:
             if not isinstance(target, PinnedWifiTarget) or not transient_link_error(error):
               raise
