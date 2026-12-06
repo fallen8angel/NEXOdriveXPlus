@@ -686,7 +686,7 @@ def run(target,stage,python,source,check,result,previous,diagnosis,rounding_rece
                      json.dumps(limits)],report,work,case_check,max_bytes=262144 if expanded else 131072)
         finally:
           diag=work/'region-diagnostics.json'
-          if diag.is_file() and not diag.is_symlink() and 0<diag.stat().st_size<=16384:
+          if diag.is_file() and not diag.is_symlink() and 0<diag.stat().st_size<=(65536 if expanded else 16384):
             row['diagnostics']=json.loads(diag.read_text())
         meta=json.loads(report.read_text())
         plan_path=work/'resident-plan.json'
