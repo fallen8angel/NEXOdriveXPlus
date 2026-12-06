@@ -1224,7 +1224,8 @@ def _hud_update_status():
     except (ProcessLookupError, PermissionError):
       return {**value, 'stage': 'unknown', 'detail': '작업 프로세스가 보이지 않습니다. 젯슨 설치 상태를 확인해 주세요.'}
   return {k: v for k, v in value.items() if k in ('stage', 'failed_stage', 'received_bytes', 'total_bytes',
-                                                   'commit', 'updated', 'detail', 'pid', 'failure_code', 'advice', 'retry_safe')}
+                                                   'commit', 'updated', 'detail', 'pid', 'failure_code', 'advice', 'retry_safe',
+                                                   'retry_attempt', 'retry_delay_s')}
 
 
 async def api_hud_update_status(_request):
