@@ -37,6 +37,7 @@ _diagnostic_state = None
 _last_observations = {}
 _connection_anomalies = _transport_recoveries = 0
 _last_transport_error = None
+_recovery_pending = False
 
 
 def requested(params):
@@ -47,7 +48,7 @@ def requested(params):
 
 def publish(state, **values):
   from openpilot.tools.jetson.health import boot_identity
-  global _diagnostic_state, _connection_anomalies, _transport_recoveries, _last_transport_error
+  global _diagnostic_state, _connection_anomalies, _transport_recoveries, _last_transport_error, _recovery_pending
   now = time.monotonic()
   if values.get('error'):
     from openpilot.tools.jetson.state import public_text
@@ -59,12 +60,16 @@ def publish(state, **values):
     _last_observations.clear()
     if _diagnostic_state == 'connected' and state == 'retrying':
       _connection_anomalies += 1
-    if state == 'connected' and _diagnostic_state == 'retrying':
-      _transport_recoveries += 1
+      _recovery_pending = True
+    if state == 'disabled':
+      _recovery_pending = False
     _diagnostic_events.append({'at': now, 'pid': os.getpid(), 'state': state, 'previous': _diagnostic_state,
                                'domain': values.get('error_domain'), 'usb_link': values.get('usb_link'),
                                'error': str(values.get('error', ''))[:400]})
     _diagnostic_state = state
+  if state == 'connected' and values.get('hello_complete') is True and _recovery_pending:
+    _transport_recoveries += 1
+    _recovery_pending = False
   for key in ('last_hud_tx_mono', 'last_peer_rx_mono', 'peer'):
     if key in values:
       _last_observations[key] = values[key]
@@ -252,7 +257,7 @@ def receive_session(session, timeout_error):
       session.handle(session.t.recv(.1))
     except timeout_error:
       continue
-    publish('connected', last_hud_rx=session.last_hud, hud_link=session.link, source_state=session.source_state,
+    publish('connected', hello_complete=session.hello, last_hud_rx=session.last_hud, hud_link=session.link, source_state=session.source_state,
             hud_rx_gap_s=session.rx_gap, hud_store_ms=session.store_ms)
 
 
@@ -342,8 +347,11 @@ class StatePoll:
   def poll(self, receipt):
     now = self.clock()
     if self.pending is None and now >= self.next_request:
-      if not getattr(self.client.t, 'idle', True):
-        return None  # Do not insert STATE into a partial/latest-only HUD queue.
+      if receipt.deferred and hasattr(self.client.t, 'prepare_state'):
+        if not self.client.t.prepare_state():
+          return None  # Never interrupt a partially transmitted frame.
+      elif not getattr(self.client.t, 'idle', True):
+        return None
       seq = self.client._next_seq()
       source = getattr(self.client, 'hud_source_status', {})
       request = json.dumps({'comma_state_mono': now, 'comma_produced_mono': source.get('hud_produced_mono')}).encode()
@@ -484,7 +492,7 @@ def main():
         if publisher is None:
           publisher = DisplayPublisher(standalone=True)
         publisher.last_sent, publisher.next_hud = 0., 0.
-        for key in ('last_hud_tx_mono', 'hud_send_ms', 'state_rtt_ms', 'hud_source_age_s', 'connection_id', 'state_wire', 'state_queue_ms', 'state_unsent_drops'):
+        for key in ('last_hud_tx_mono', 'hud_send_ms', 'state_rtt_ms', 'hud_source_age_s', 'connection_id', 'state_wire', 'state_queue_ms', 'state_unsent_drops', 'state_backpressure_skips'):
           publisher.status.pop(key, None)
         send_session(client, publisher, running)
       except Exception as error:

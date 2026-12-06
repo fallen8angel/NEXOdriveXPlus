@@ -386,3 +386,38 @@ def test_apt_pressure_refuses_unverified_storage_before_any_removal(tmp_path, mo
   with pytest.raises(ValueError, match='Missing'):
     ncm.apt_cache_pressure(volatile, tmp_path / 'missing')
   assert marker.read_bytes() == b'preserve'
+
+
+def test_ncm_data_errors_independent_of_carrier(tmp_path, monkeypatch):
+  interface = 'enx1234'
+  net = tmp_path / interface
+  stats = net / 'statistics'
+  stats.mkdir(parents=True)
+  (net / 'carrier').write_text('1')
+  monkeypatch.setattr(ncm, 'NET', tmp_path)
+  monkeypatch.setattr(ncm, 'usb_device', lambda name: '/verified/usb')
+  monkeypatch.setattr(ncm.socket, 'if_nametoindex', lambda name: 4)
+  status = {'state': 'ready', 'carrier': '1', 'interface': interface, 'interface_index': 4}
+  def set_counters(errors, packets):
+    (stats / 'rx_errors').write_text(str(errors))
+    (stats / 'rx_packets').write_text(str(packets))
+  set_counters(10369, 8144)
+  first = ncm.ncm_counter_sample(status, None, 100.)
+  assert first['state'] == 'baseline'
+  set_counters(10521, 8168)
+  second = ncm.ncm_counter_sample(status, first, 105.)
+  assert second['state'] == 'rx_errors_increasing'
+  assert second['delta'] == {'rx_errors': 152, 'rx_packets': 24}
+  assert second['rx_errors_per_s'] == pytest.approx(30.4)
+  set_counters(10521, 8200)
+  quiet = ncm.ncm_counter_sample(status, second, 110.)
+  assert quiet['state'] == 'no_new_rx_errors'
+  assert 'rx_crc_errors' not in quiet['totals']
+  assert ncm.ncm_counter_sample(status, quiet, 140.)['state'] == 'baseline_gap'
+  set_counters(0, 1)
+  assert ncm.ncm_counter_sample(status, quiet, 115.)['state'] == 'counter_reset'
+  (net / 'carrier').write_text('0')
+  assert ncm.ncm_counter_sample(status, quiet, 115.)['state'] == 'unavailable'
+  (net / 'carrier').write_text('1')
+  (stats / 'rx_errors').unlink()
+  assert ncm.ncm_counter_sample(status, quiet, 115.)['state'] == 'unavailable'

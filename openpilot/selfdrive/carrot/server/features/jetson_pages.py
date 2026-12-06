@@ -520,6 +520,7 @@ const hudUpdateStageLabels={
   checking:'업데이트 준비 및 확인 중',
   downloading:'업데이트 파일 다운로드 중',
   transferring:'젯슨으로 파일 전송 중',
+  checking_jetson_ssh:'젯슨 SSH 연결 확인 중',
   preflight:'설치 전 안전 점검 중',
   installing:'젯슨에 설치 중',
   verifying:'설치 결과 확인 중',
@@ -530,6 +531,7 @@ const hudUpdateStageLabels={
 const hudUpdateStageName=code=>hudUpdateStageLabels[code]||'상태 확인 필요';
 let hudUpdateCommit='',hudUpdateInstalled='',hudUpdateRecheck=false,hudUpdateChecking=false;
 let hudUpdateLastCheckAt=0,hudUpdateOnResume=false;
+let hudUpdatePolling=false,hudUpdateJobActive=false,hudUpdateStartPending=false,hudUpdateStatusKnown=false;
 async function hudUpdateCall(path, payload){
   const response=await fetch(path,{method:'POST',cache:'no-store',
     headers:{'Content-Type':'application/json','X-Jetson-Token':token},
@@ -549,7 +551,7 @@ function hudFailureIsHistory(job){
     (hudUpdateInstalled===hudUpdateCommit||Boolean(job.commit&&job.commit!==hudUpdateCommit));
 }
 async function hudUpdateCheck(){
-  if(hudUpdateChecking)return;
+  if(hudUpdateChecking||hudUpdateJobActive||hudUpdateStartPending)return;
   hudUpdateChecking=true;
   hudUpdateLastCheckAt=Date.now();
   $('hudUpdateInstall').disabled=true;
@@ -594,6 +596,7 @@ async function hudUpdateCheck(){
         'NVMe 비정상 종료 '+(layout.health?.unsafe_shutdowns??'미확인')+' · 매체 오류 '+(layout.health?.media_errors??'미확인')+' · 경고 비트 '+(layout.health?.critical_warning??'미확인'),
         ...(layout.rollback?['복구 기록: '+layout.rollback]:[])]:['저장장치 검증: '+(layout.error||'미확인')]),
       '젯슨 현재 버전: '+(d.installed||'확인 불가'),
+      ...(d.comma_commit&&d.installed&&d.comma_commit!==d.installed?['버전 불일치: 콤마와 젯슨의 설치 버전이 다릅니다. 검증 패키지 확인 후 정차 상태에서 업데이트하십시오. 불일치 자체는 통신 장애의 원인 확정이 아닙니다.']:[]),
       '업데이트 필요: '+(d.available===true?'예':d.available===false?'아니요':'확인 불가'),
       'SSH 연결: '+(d.ssh_configured?'설정됨':'미설정'),
       'SSH 조회 오류: '+(d.remote_error||'없음'),
@@ -612,7 +615,7 @@ async function hudUpdateCheck(){
     $('hudUpdateMessage').textContent=priorFailure?'이전 설치 실패가 기록되어 있습니다. 상세 내역을 확인해 주세요.':
       oldInstall?'이전 버전 설치 기록이 있습니다.':'설치 전 차량의 안전 조건을 실시간으로 확인합니다.';
     const activeJob=previous.stage&&!['idle','completed','failed'].includes(previous.stage);
-    $('hudUpdateInstall').disabled=!(hudUpdateCommit&&d.release_ready===true&&d.available===true&&d.ssh_configured&&!d.remote_error&&layout.verified===true&&d.can_install_safely===true&&!activeJob);
+    $('hudUpdateInstall').disabled=!(hudUpdateCommit&&d.release_ready===true&&d.available===true&&d.ssh_configured&&!d.remote_error&&layout.verified===true&&d.can_install_safely===true&&!activeJob&&hudUpdateStatusKnown&&!hudUpdateStartPending&&!hudUpdateJobActive);
   }catch(e){hudUpdateCommit='';hudUpdateInstalled='';hudUpdateRecheck=true;hudUpdateOnResume=false;
     $('hudSummaryRelease').textContent='확인 실패';$('hudSummaryInstalled').textContent='확인 불가';
     $('hudSummaryAvailable').textContent='확인 필요';$('hudSummarySafety').textContent='확인 필요';
@@ -621,9 +624,17 @@ async function hudUpdateCheck(){
   finally{hudUpdateChecking=false;}
 }
 async function hudUpdatePoll(){
+  if(hudUpdatePolling)return;
+  hudUpdatePolling=true;
   try{
-    const r=await fetch('/api/jetson/hud-update/status',{cache:'no-store'});
+    const r=await fetch('/api/jetson/hud-update/status',{cache:'no-store',signal:AbortSignal.timeout(8000)});
+    if(!r.ok)throw new Error('HTTP '+r.status);
     const d=await r.json(),j=d.job||{};
+    if(!d.ok||typeof j.stage!=='string')throw new Error('작업 상태 응답 오류');
+    const wasActive=hudUpdateJobActive,wasKnown=hudUpdateStatusKnown;
+    hudUpdateStatusKnown=true;
+    hudUpdateJobActive=!['idle','completed','failed'].includes(j.stage);
+    if(hudUpdateJobActive||hudUpdateStartPending)$('hudUpdateInstall').disabled=true;
     if(j.stage&&j.stage!=='idle'&&j.stage!=='unknown'){
       const pastInstall=(j.stage==='completed'&&(!hudUpdateCommit||j.commit!==hudUpdateCommit))||
         hudFailureIsHistory(j);
@@ -631,6 +642,7 @@ async function hudUpdatePoll(){
         '진행 단계: '+hudUpdateStageName(j.stage)+'\\n커밋: '+(j.commit||'')+
         '\\n시간: '+(j.updated?new Date(j.updated*1000).toLocaleString():'')+
         (j.total_bytes>0?'\\n다운로드: '+j.received_bytes+' / '+j.total_bytes+' bytes':'')+
+        (j.retry_attempt?'\\n통신 재시도 '+j.retry_attempt+'/3 · 대기 '+(j.retry_delay_s??0)+'초':'')+
         (j.failed_stage?'\\n실패 단계: '+hudUpdateStageName(j.failed_stage):'')+'\\n'+(j.detail||'')+
         (j.stage==='failed'&&j.advice?'\\n점검 안내: '+j.advice:'');
       if(!['completed','failed'].includes(j.stage)){
@@ -644,26 +656,33 @@ async function hudUpdatePoll(){
           '설치 완료 기록 · 실제 HUD 출력은 별도 확인이 필요합니다.';
       }
     }else if(j.stage==='unknown'){
-      $('hudUpdateJob').textContent='확인 필요: '+(j.detail||'작업 상태 확인 실패');
+      $('hudUpdateJob').textContent='설치 결과 확인 필요 · 재설치 금지: '+(j.detail||'작업 상태 확인 실패');
       $('hudSummaryAvailable').textContent='작업 상태 불명';
       $('hudUpdateMessage').textContent='작업 상태 확인 실패로 설치를 중단합니다.';
       $('hudUpdateInstall').disabled=true;
     }
-  }catch(_){}
+    if(!hudUpdateJobActive&&!hudUpdateStartPending&&(wasActive||!wasKnown||!hudUpdateLastCheckAt)&&token)hudUpdateCheck();
+  }catch(_){
+    hudUpdateStatusKnown=false;
+    $('hudUpdateInstall').disabled=true;
+    $('hudUpdateMessage').textContent='업데이트 상태 조회 일시 중단 · 기존 작업을 다시 시작하지 않습니다. 서버 재접속 시 상태를 다시 확인합니다.';
+  }finally{hudUpdatePolling=false;}
 }
 $('hudUpdateCheck').onclick=hudUpdateCheck;
 $('hudUpdateInstall').onclick=async()=>{
-  if(!hudUpdateCommit)return;
+  if(!hudUpdateCommit||!hudUpdateStatusKnown||hudUpdateJobActive||hudUpdateStartPending)return;
   if(!confirm('차량이 P단에 완전 정지해 있고 주행 제어가 꺼져 있으며 업데이트가 완료될 때까지 P단과 젯슨 전원이 유지됩니까? (Offroad도 가능)\\n'+
               'HUD 영상이 중단될 수 있습니다. 검증된 '+hudUpdateCommit.slice(0,12)+' 버전을 설치하시겠습니까?'))return;
   $('hudUpdateInstall').disabled=true;
+  hudUpdateStartPending=true;
   $('hudSummaryAvailable').textContent='시작 요청 중';
   $('hudUpdateMessage').textContent='안전 조건을 확인하며 설치 시작을 요청하고 있습니다.';
   $('hudUpdateState').textContent='업데이트 시작 요청 중…';
   try{
     const d=await hudUpdateCall('/api/jetson/hud-update/start',{confirm:true,commit:hudUpdateCommit});
     $('hudUpdateState').textContent=d.message||'업데이트 작업이 시작되었습니다.';
-  }catch(e){$('hudUpdateState').textContent='시작 실패: '+String(e);}
+  }catch(e){$('hudUpdateState').textContent='시작 응답 미확인: '+String(e)+' · 재요청하지 않고 작업 상태 확인';}
+  finally{hudUpdateStartPending=false;hudUpdateStatusKnown=false;}
   await hudUpdatePoll();
 };
 setInterval(hudUpdatePoll,5000);hudUpdatePoll();
@@ -924,6 +943,7 @@ $('offroadSystem').onclick=async()=>{
       '젯슨 UTC '+c.system_utc+' · RTC '+(c.rtc_date||'미확인')+' · NTP 설정 '+(c.NTP||'미확인')+' · 동기화 '+(c.NTPSynchronized||'미확인'),
       'USB-NCM '+(n.state==='waiting_interface'?'검증된 USB 인터페이스 인식 대기':(n.state||'미확인'))+' · 첫 연결 '+(n.first_ready_delay_s??'미확인')+'초 · 워커 시작 후 복구 '+(n.ready_recoveries??'미확인')+'회',
       'USB-NCM 관측 · carrier 손실 '+(n.carrier_loss_observations??'미확인')+'회 · 인터페이스 변경 '+(n.interface_changes??'미확인')+'회 · 연속 연결 '+(n.ready_duration_s??'미확인')+'초 · 마지막 장애 관측 '+(n.last_outage_s??'미확인')+'초',
+      'USB-NCM 데이터 수신 · '+({rx_errors_increasing:'수신 오류 증가',no_new_rx_errors:'이번 관측 구간 신규 오류 없음',baseline:'기준 측정',baseline_gap:'관측 간격 초과',counter_reset:'카운터 초기화',unavailable:'미확인'}[n.data_counters?.state]||'미확인')+' · 누적 RX 오류 '+(n.data_counters?.totals?.rx_errors??'미확인')+' · 증가 '+(n.data_counters?.delta?.rx_errors??'미확인')+' · 초당 '+(Number.isFinite(n.data_counters?.rx_errors_per_s)?n.data_counters.rx_errors_per_s.toFixed(1):'미확인')+' (패킷 손실률과 별개)',
       'USB-NCM 최초 준비 구간(관측 초) '+JSON.stringify(n.boot_wait_observed_s||{}),
       'APT RAM 정리 · '+(d.apt_pressure?.state||'미확인')+' · 회수 '+(Number.isFinite(d.apt_pressure?.removed_bytes)?(d.apt_pressure.removed_bytes/1048576).toFixed(1)+' MiB':'미확인')+(d.apt_pressure?.error?' · '+d.apt_pressure.error:''),
       'N16 CPU · '+cpu.state+' · '+(cpu.frames_completed??'미확인')+'/140 · 정확도 통과 '+yes(cpu.verified)];

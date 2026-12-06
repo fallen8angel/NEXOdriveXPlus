@@ -464,6 +464,77 @@ def check_listener(timeout=30):
     time.sleep(.5)
 
 
+# Read-only per-interface statistics. A high carrier does not establish
+# data integrity; counters are cumulative driver observations, not packet loss.
+NCM_COUNTERS = ('rx_packets', 'rx_errors', 'rx_dropped', 'rx_length_errors',
+                'rx_crc_errors', 'rx_frame_errors', 'rx_fifo_errors',
+                'rx_over_errors', 'tx_packets', 'tx_errors', 'tx_dropped')
+
+
+def ncm_counter_sample(status, previous, now):
+  interface, index = status.get('interface'), status.get('interface_index')
+  unavailable = {'state': 'unavailable', 'sample_mono': now}
+  if (status.get('state') != 'ready' or status.get('carrier') != '1'
+      or not isinstance(interface, str) or type(index) is not int
+      or re.fullmatch(r'[a-zA-Z0-9_.:-]{1,15}', interface) is None
+      or interface in ('.', '..')):
+    return unavailable
+  try:
+    device = usb_device(interface)
+    if socket.if_nametoindex(interface) != index:
+      return unavailable
+    values = {}
+    for key in NCM_COUNTERS:
+      try:
+        value = int((NET / interface / 'statistics' / key).read_text().strip())
+        if value >= 0:
+          values[key] = value
+      except (OSError, ValueError):
+        pass
+    # Linux CDC-NCM ABI; inspect only. Do not change NTB size, timer or USB PM.
+    ncm_parameters = {}
+    for key in ('rx_max', 'tx_max', 'min_tx_pkt', 'tx_timer_usecs', 'ndp_to_end',
+                'dwNtbInMaxSize', 'dwNtbOutMaxSize', 'wNtbOutMaxDatagrams',
+                'wNdpInAlignment', 'wNdpOutAlignment', 'wNdpInDivisor', 'wNdpOutDivisor',
+                'wNdpInPayloadRemainder', 'wNdpOutPayloadRemainder', 'bmNtbFormatsSupported'):
+      try:
+        raw = (NET / interface / 'cdc_ncm' / key).read_text().strip()
+        if re.fullmatch(r'(?:[0-9]{1,12}|0x[0-9a-fA-F]{1,8}|[YN])', raw):
+          ncm_parameters[key] = raw
+      except OSError:
+        pass
+    usb_parameters = {}
+    for key in ('speed', 'busnum', 'devnum', 'devpath', 'power/control', 'power/runtime_status', 'power/autosuspend_delay_ms'):
+      try:
+        raw = (Path(device) / key).read_text().strip()
+        if re.fullmatch(r'[a-zA-Z0-9_.-]{1,32}', raw):
+          usb_parameters[key] = raw
+      except OSError:
+        pass
+    if (socket.if_nametoindex(interface) != index or usb_device(interface) != device
+        or (NET / interface / 'carrier').read_text().strip() != '1'
+        or not all(k in values for k in ('rx_errors', 'rx_packets'))):
+      return unavailable
+  except (OSError, ValueError):
+    return unavailable
+  result = {'state': 'baseline', 'sample_mono': now, 'interface': interface,
+            'interface_index': index, 'device': device, 'totals': values,
+            'ncm_parameters': ncm_parameters, 'usb_parameters': usb_parameters}
+  if (not previous or previous.get('interface') != interface
+      or previous.get('interface_index') != index or previous.get('device') != device):
+    return result
+  elapsed = now - previous['sample_mono']
+  old = previous['totals']
+  if elapsed <= 0 or elapsed > 15:
+    return {**result, 'state': 'baseline_gap'}
+  common = values.keys() & old.keys()
+  if not {'rx_errors', 'rx_packets'} <= common or any(values[k] < old[k] for k in common):
+    return {**result, 'state': 'counter_reset'}
+  delta = {k: values[k] - old[k] for k in sorted(common)}
+  return {**result, 'state': 'rx_errors_increasing' if delta['rx_errors'] else 'no_new_rx_errors',
+          'interval_s': elapsed, 'delta': delta, 'rx_errors_per_s': delta['rx_errors'] / elapsed}
+
+
 def network_loop(root=ROOT):
   started = time.monotonic()
   first_ready = None
@@ -477,6 +548,7 @@ def network_loop(root=ROOT):
   carrier_losses = 0
   interface_changes = 0
   recoveries = 0
+  previous_counters = None
   running = [True]
   def stop(*args):
     running[0] = False
@@ -525,6 +597,9 @@ def network_loop(root=ROOT):
                     ready_duration_s=None if ready_since is None else max(0., now-ready_since),
                     outage_duration_s=None if outage_since is None else max(0., now-outage_since),
                     last_outage_s=last_outage_s)
+      counters = ncm_counter_sample(status, previous_counters, now)
+      status['data_counters'] = counters
+      previous_counters = counters if 'totals' in counters else None
       write(RUN / 'nexo-ncm-status.json', json.dumps(status))
       time.sleep(2)
   finally:
