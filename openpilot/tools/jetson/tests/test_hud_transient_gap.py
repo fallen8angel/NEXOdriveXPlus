@@ -330,7 +330,7 @@ def test_state_unsent_expiry_retries_on_same_socket():
     poll = ncm_display.StatePoll(client, lambda: now[0])
     assert poll.poll(receipt) is None and tx.state_wire['state'] == 'queued'
     tx.pump()
-    now[0] += .31
+    now[0] += 1.01
     tx.pump()
     assert tx.state_wire['state'] == 'dropped' and tx.last_send['bytes_written'] == 0
     assert poll.poll(receipt) is None and poll.pending is None
@@ -361,7 +361,10 @@ def test_state_response_deadline_begins_on_wire_not_enqueue():
     now[0] += .3
     assert poll.poll(receipt) is None  # .55 since enqueue, .3 since wire.
     now[0] += .21
-    with pytest.raises(TimeoutError, match='response deadline'):
+    assert poll.poll(receipt) is None
+    assert client.hud_source_status['state_health'] == 'delayed_unconfirmed'
+    now[0] += 2.0
+    with pytest.raises(TimeoutError, match='response hard deadline'):
       poll.poll(receipt)
 
 
@@ -372,8 +375,8 @@ def test_partial_state_expiry_still_closes_corrupted_stream():
     tx = hud_tx.HudTx(original, lambda: now[0])
     tx.send(Msg.STATE_REQ, 1, [b'{}'])
     tx.pump()
-    now[0] += .31
-    with pytest.raises(LinkError, match='partial message'):
+    now[0] += 1.01
+    with pytest.raises(LinkError, match='STATE partial control deadline'):
       tx.pump()
     assert original.sock.fileno() == -1
 
@@ -431,3 +434,46 @@ def test_host_recovery_counts_only_completed_hello(tmp_path, monkeypatch):
   result = json.loads(ncm_display.STATUS.read_text())
   assert result['hello_complete'] is True
   assert result['connection_anomalies'] == result['transport_recoveries'] == 1
+
+
+def test_late_ordered_state_reply_keeps_socket_but_never_renews_receipt():
+  with tcp_pair() as (original, peer):
+    now = [100.]
+    tx = hud_tx.HudTx(original, lambda: now[0])
+    tx.last_hud_seq = 7
+    numbers = iter((8, 9))
+    client = SimpleNamespace(t=tx, _next_seq=lambda: next(numbers), hud_source_status={})
+    receipt = ncm_display.HudReceipt(tx, True)
+    poll = ncm_display.StatePoll(client, lambda: now[0])
+    assert poll.poll(receipt) is None
+    tx.pump()
+    assert peer.recv(.2).seq == 8
+    now[0] += .8
+    assert poll.poll(receipt) is None
+    assert client.last_state is None and receipt.fresh_for == 0
+    peer.send_json(Msg.STATE_RESP, 8, {'hud_rx_seq': 7, 'hud_rx_age': .01})
+    assert poll.poll(receipt)[0] is False
+    assert receipt.fresh_for == 0 and client.last_state is None
+    assert client.hud_source_status['state_late_replies'] == 1
+    assert original.sock.fileno() >= 0
+    assert poll.poll(receipt) is None
+    tx.pump()
+    assert peer.recv(.2).seq == 9
+    peer.send_json(Msg.STATE_RESP, 9, {'hud_rx_seq': 7, 'hud_rx_age': .01})
+    assert poll.poll(receipt)[0] is True
+    assert client.hud_source_status['state_health'] == 'fresh'
+
+
+def test_state_never_queued_is_bounded_by_no_progress_watchdog():
+  now = [100.]
+  client = SimpleNamespace(t=SimpleNamespace(pump=lambda: None, prepare_state=lambda: False),
+                           hud_source_status={})
+  receipt = ncm_display.HudReceipt(client.t, True)
+  poll = ncm_display.StatePoll(client, lambda: now[0])
+  assert poll.poll(receipt) is None
+  now[0] += .6
+  assert poll.poll(receipt) is None
+  assert client.hud_source_status['state_health'] == 'delayed_unconfirmed'
+  now[0] += 2.5
+  with pytest.raises(TimeoutError, match='no progress hard deadline'):
+    poll.poll(receipt)
