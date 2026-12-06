@@ -726,7 +726,14 @@ def apt_lock_parent(parent, upper, volatile):
   """Validate an existing lock directory, including an uncopied overlay directory."""
   if any(p.is_symlink() for p in (parent, *parent.parents, upper, *upper.parents)):
     raise ValueError('Symlink in APT lock path')
-  if not parent.is_dir() or parent.stat().st_uid != 0:
+  if not parent.exists() and not upper.exists() and parent.name == upper.name == 'archives':
+    # Some protected images omit the rebuildable archives directory entirely.
+    # Only provision this exact child of the already verified cache view.
+    apt_cache_view(parent.parent, upper.parent, volatile)
+    if parent.parent.stat().st_uid != 0:
+      raise ValueError('Unsafe APT archives parent')
+    parent.mkdir(mode=0o755, exist_ok=True)
+  if not parent.is_dir() or parent.is_symlink() or parent.stat().st_uid != 0:
     raise ValueError('Missing or unsafe APT lock directory')
   if upper.exists():
     apt_cache_view(parent, upper, volatile)
