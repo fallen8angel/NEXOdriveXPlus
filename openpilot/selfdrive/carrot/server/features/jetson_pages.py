@@ -924,6 +924,8 @@ $('offroadSystem').onclick=async()=>{
       '젯슨 UTC '+c.system_utc+' · RTC '+(c.rtc_date||'미확인')+' · NTP 설정 '+(c.NTP||'미확인')+' · 동기화 '+(c.NTPSynchronized||'미확인'),
       'USB-NCM '+(n.state==='waiting_interface'?'검증된 USB 인터페이스 인식 대기':(n.state||'미확인'))+' · 첫 연결 '+(n.first_ready_delay_s??'미확인')+'초 · 워커 시작 후 복구 '+(n.ready_recoveries??'미확인')+'회',
       'USB-NCM 관측 · carrier 손실 '+(n.carrier_loss_observations??'미확인')+'회 · 인터페이스 변경 '+(n.interface_changes??'미확인')+'회 · 연속 연결 '+(n.ready_duration_s??'미확인')+'초 · 마지막 장애 관측 '+(n.last_outage_s??'미확인')+'초',
+      'USB-NCM 최초 준비 구간(관측 초) '+JSON.stringify(n.boot_wait_observed_s||{}),
+      'APT RAM 정리 · '+(d.apt_pressure?.state||'미확인')+' · 회수 '+(Number.isFinite(d.apt_pressure?.removed_bytes)?(d.apt_pressure.removed_bytes/1048576).toFixed(1)+' MiB':'미확인')+(d.apt_pressure?.error?' · '+d.apt_pressure.error:''),
       'N16 CPU · '+cpu.state+' · '+(cpu.frames_completed??'미확인')+'/140 · 정확도 통과 '+yes(cpu.verified)];
     const research=d.comma_research;
     if(research){

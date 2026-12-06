@@ -225,6 +225,7 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
   clock['rtc_date'] = _safe_text(Path('/sys/class/rtc/rtc0/date')).strip() or None
   cfg = record(root / 'updates/nexo-ncm.json')
   network = record(run_dir / 'nexo-ncm-status.json')
+  apt_pressure = record(run_dir / 'nexo-apt-pressure.json')
   display = record(hud_dir / 'ncm-display.json')
   supervisor = record(hud_dir / 'hud-recovery.json')
   boot = record(hud_dir / 'boot-panel-write.json')
@@ -660,9 +661,11 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
           'comma_research': research,
           'automatic_update': automatic_update_state(service, timer, record(run_dir / 'nexo-automatic-deferred.json')),
           'clock': clock,
+          'apt_pressure': {**{k: apt_pressure.get(k) for k in ('state', 'available_before', 'available_after', 'removed_bytes', 'error')},
+                           'age_s': age(apt_pressure)},
           'ncm': {**{k: network.get(k) for k in ('interface', 'configured_interface', 'first_ready_delay_s', 'ready_recoveries', 'error',
                     'interface_index', 'carrier', 'carrier_loss_observations', 'interface_changes',
-                    'ready_duration_s', 'outage_duration_s', 'last_outage_s')},
+                    'ready_duration_s', 'outage_duration_s', 'last_outage_s', 'boot_wait_observed_s')},
                   'state': network.get('state') if network_age is not None and network_age < 8 else 'unconfirmed',
                   'age_s': network_age},
           'hud': {'boot_panel_write_age_s': boot_age, 'boot_panel_recent_write': boot_age is not None and boot_age < 12,

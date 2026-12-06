@@ -316,3 +316,63 @@ def test_waiting_font_failure_uses_ascii_safe_fallback(monkeypatch):
     assert len(pixels) == 80 * 320 * 4
   finally:
     hud.waiting_frame.cache_clear()
+
+
+def test_state_unsent_expiry_retries_on_same_socket():
+  with tcp_pair() as (original, peer):
+    delayed = DelayedSocket(original.sock, 10)
+    original.sock = delayed
+    now = [100.]
+    tx = hud_tx.HudTx(original, lambda: now[0])
+    numbers = iter(range(1, 10))
+    client = SimpleNamespace(t=tx, _next_seq=lambda: next(numbers), hud_source_status={})
+    receipt = ncm_display.HudReceipt(tx, True)
+    poll = ncm_display.StatePoll(client, lambda: now[0])
+    assert poll.poll(receipt) is None and tx.state_wire['state'] == 'queued'
+    tx.pump()
+    now[0] += .31
+    tx.pump()
+    assert tx.state_wire['state'] == 'dropped' and tx.last_send['bytes_written'] == 0
+    assert poll.poll(receipt) is None and poll.pending is None
+    assert client.hud_source_status['state_unsent_drops'] == 1 and original.sock.fileno() >= 0
+    delayed.until = 0
+    now[0] += .11
+    assert poll.poll(receipt) is None
+    tx.pump()
+    msg = peer.recv(.2)
+    assert msg.msg_type == Msg.STATE_REQ and msg.seq == 2
+    assert tx.state_wire['state'] == 'sent'
+    peer.send_json(Msg.STATE_RESP, msg.seq, {'hud_rx_seq': None, 'hud_rx_age': None})
+    assert poll.poll(receipt)[0] is False
+
+
+def test_state_response_deadline_begins_on_wire_not_enqueue():
+  with tcp_pair() as (original, peer):
+    now = [100.]
+    tx = hud_tx.HudTx(original, lambda: now[0])
+    client = SimpleNamespace(t=tx, _next_seq=lambda: 1, hud_source_status={})
+    receipt = ncm_display.HudReceipt(tx, True)
+    poll = ncm_display.StatePoll(client, lambda: now[0])
+    assert poll.poll(receipt) is None
+    now[0] += .25
+    tx.pump()
+    assert tx.state_wire == {'seq': 1, 'state': 'sent', 'at': now[0], 'hud_seq': None}
+    assert peer.recv(.2).seq == 1
+    now[0] += .3
+    assert poll.poll(receipt) is None  # .55 since enqueue, .3 since wire.
+    now[0] += .21
+    with pytest.raises(TimeoutError, match='response deadline'):
+      poll.poll(receipt)
+
+
+def test_partial_state_expiry_still_closes_corrupted_stream():
+  with tcp_pair() as (original, _):
+    original.sock = DelayedSocket(original.sock, 10, partial=8)
+    now = [100.]
+    tx = hud_tx.HudTx(original, lambda: now[0])
+    tx.send(Msg.STATE_REQ, 1, [b'{}'])
+    tx.pump()
+    now[0] += .31
+    with pytest.raises(LinkError, match='partial message'):
+      tx.pump()
+    assert original.sock.fileno() == -1

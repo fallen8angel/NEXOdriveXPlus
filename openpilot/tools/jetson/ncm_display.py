@@ -337,6 +337,7 @@ class StatePoll:
     self.client, self.clock = client, clock
     self.pending = None
     self.next_request = 0.
+    self.consecutive_unsent = 0
 
   def poll(self, receipt):
     now = self.clock()
@@ -354,6 +355,28 @@ class StatePoll:
     if self.pending is None:
       return None
     seq, expected, started = self.pending
+    if receipt.deferred:
+      wire = self.client.t.state_wire
+      if not isinstance(wire, dict) or wire.get('seq') != seq:
+        raise ValueError('NCM display STATE wire tracking mismatch')
+      if wire['state'] == 'dropped':
+        # No bytes reached the peer. Retry with a new sequence without
+        # tearing down a healthy connection or claiming an acknowledgement.
+        self.pending = None
+        self.next_request = now + .1
+        self.client.hud_source_status['state_unsent_drops'] = self.client.hud_source_status.get('state_unsent_drops', 0) + 1
+        self.consecutive_unsent += 1
+        if self.consecutive_unsent >= 3:
+          raise TimeoutError('NCM display STATE repeatedly expired before wire send')
+        return None
+      if wire['state'] == 'queued':
+        if now - started >= .5:
+          raise TimeoutError('NCM display STATE transmit stalled')
+        return None
+      if wire['state'] != 'sent':
+        raise ValueError('Invalid NCM display STATE wire state')
+      self.client.hud_source_status['state_queue_ms'] = (wire['at'] - started) * 1000
+      expected, started = wire['hud_seq'], wire['at']
     if now - started >= .5:
       raise TimeoutError('NCM display STATE response deadline expired')
     try:
@@ -365,6 +388,7 @@ class StatePoll:
     state = decode_json(bytes(msg.payload), 65536)
     received = receipt.check(state, expected)
     self.pending = None
+    self.consecutive_unsent = 0
     self.client.last_state = state
     stamp = state.get('jetson_state_mono')
     if receipt.deferred and type(stamp) in (int, float) and math.isfinite(stamp):
@@ -460,7 +484,7 @@ def main():
         if publisher is None:
           publisher = DisplayPublisher(standalone=True)
         publisher.last_sent, publisher.next_hud = 0., 0.
-        for key in ('last_hud_tx_mono', 'hud_send_ms', 'state_rtt_ms', 'hud_source_age_s', 'connection_id'):
+        for key in ('last_hud_tx_mono', 'hud_send_ms', 'state_rtt_ms', 'hud_source_age_s', 'connection_id', 'state_wire', 'state_queue_ms', 'state_unsent_drops'):
           publisher.status.pop(key, None)
         send_session(client, publisher, running)
       except Exception as error:
