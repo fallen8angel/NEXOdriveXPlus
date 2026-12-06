@@ -88,6 +88,8 @@ def snapshot(state, now=None):
   if fresh(ncm_display, now, 1) and ncm_display.get('state') == 'connected':
     reply_age = age(ncm_display.get('last_peer_rx_mono'), now)
     peer = ncm_display.get('peer') if isinstance(ncm_display.get('peer'), dict) else {}
+    if ncm_display.get('state_health') == 'delayed_unconfirmed':
+      peer = {}  # Never promote an old panel report while waiting for a late reply.
     rx, capture = peer.get('camera_rx_age_s'), peer.get('camera_capture_age_s')
     camera = {}
     if reply_age is not None and reply_age < 2 and finite(rx) and finite(capture) and min(rx, capture) >= 0:
@@ -99,7 +101,7 @@ def snapshot(state, now=None):
     hud_service = (service.get('ActiveState') if isinstance(service, dict) and service.get('available')
                    and reply_age is not None and reply_age < 2 else None)
     candidates.append(('usb', {'usb_connected': True, 'comma_connected': True, 'hud_service_state': hud_service, **camera,
-                               'protocol': 'nexo-ncm-display-v1', 'host_telemetry': ncm_display.get('peer', {}),
+                               'protocol': 'nexo-ncm-display-v1', 'host_telemetry': peer,
                                'ip': '192.168.100.250', 'model_ready': False, 'model_active': False,
                                **{k: ncm_display[k] for k in ('last_hud_tx_mono', 'last_navi_tx_mono', 'hud_bytes', 'hud_send_ms',
                                                              'hud_enabled', 'display_error', 'capability_negotiated',
