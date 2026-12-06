@@ -4,6 +4,7 @@ from openpilot.tools.jetson import carrot_external_three_stage as three
 
 
 def fixture_model():
+  # Opset 17 requires IR 8; avoid inheriting the installed ONNX package's newer IR.
   from onnx import helper, TensorProto
   def port(name):
     return helper.make_tensor_value_info(name, TensorProto.FLOAT, [1])
@@ -13,7 +14,7 @@ def fixture_model():
     helper.make_node('Add', ['a', 'b'], ['y']),
   ], 'three_stage', [port('x')], [port('y')],
     [helper.make_tensor('w', TensorProto.FLOAT, [1], [2.0])],
-    value_info=[port('a'), port('b')]), opset_imports=[helper.make_opsetid('', 17)])
+    value_info=[port('a'), port('b')]), opset_imports=[helper.make_opsetid('', 17)], ir_version=8)
 
 
 def test_contract_preserves_direct_skip_and_prunes_only_unused_weights():
