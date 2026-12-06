@@ -605,3 +605,47 @@ frame or vehicle-control execution. No engine activation or
 production runtime changes. The existence of eligible 32/64-node
 windows and all new physical parity/performance results are
 unverified until disconnected bench testing.
+
+
+## Exact region32 error propagation study
+
+Physical bench ac9ee0a2 executed 21 GPU runs of nodes 193–224
+(SHA256 17b995c9a3a24cbb29fef15009e0160ed71a30373794e4fb68d0cf36f1746b19).
+All 6048 expected masked positions matched and no masked Softmax
+probabilities were nonzero. Finite tolerance breaches were observed
+after the Q/K projection, notably at layer_norm_7, matmul and matmul_1.
+The first small exact discrepancy already appeared at node193
+Sigmoid (val_285). The width512 LayerNormalization and weighted
+projection also differed but were within tolerance individually.
+These observations do not establish which operator is causal.
+Region64 was not attempted. Minimum available RAM 6803447808 bytes,
+after cleanup 7154147328 bytes. No failed services.
+
+New explicit disconnected bench command:
+
+    /opt/carrot-jetlink/venv/bin/python -m openpilot.tools.jetson.comma_onnx_audit --run --propagation --comma-ssh comma@192.168.100.127 --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519
+
+Preserve the failed expanded receipt and require prior successful
+resident mask evidence. Reproduce the exact region model, plan and
+all original CPU fixture hashes. Rerun the unchanged segmented
+baseline before any candidate experiment. Isolated same-input tests
+use original CPU inputs for each node 193–218 and 222, with the
+original constants and independently calculated ONNX reference outputs.
+These tests deliberately inject reference inputs and are diagnostic
+only. Compare existing precision behavior, FP32 casts at eligible
+prefix nodes (193–208) and explicit width512 half-rounding candidate.
+The three connected profiles do NOT inject reference intermediates:
+each original GPU node receives the preceding GPU results. Split
+current, wide prefix, and wide prefix with half512 are independently
+tested for all 34 original outputs, 3 patterns, 2 warmups and 5
+measured runs each. Preserve the width64 and dynamic MatMul overrides,
+exact mask policy and existing finite tolerances. A candidate is
+admitted only if every connected pattern passes. No automatic
+promotion, no region64 until subsequent independent revalidation.
+Record separate compute/readback times. This is synthetic research,
+not a full-model or real-time inference benchmark. Additional
+node model fixture budget 16 MiB; system memory, disk, live offroad
+and shared 600 s guards remain unchanged. The previous successful
+and failed receipts remain untouched. No production or vehicle
+control changes. Candidate correctness and performance are not yet
+verified on physical hardware.
