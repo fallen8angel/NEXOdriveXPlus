@@ -363,16 +363,27 @@ def valid_masks(meta):
   if 'mask_policy' not in meta:
     return not masks and not counts  # legacy finite-only evidence
   if meta['mask_policy']!=MASK_POLICY or set(counts)!=set(PATTERNS): return False
+  if not isinstance(meta.get('outputs'),list) or not isinstance(meta.get('inputs'),list):
+    return False
+  if any(not isinstance(v,dict) or not isinstance(v.get('name'),str) for v in meta['inputs']+meta['outputs']): return False
   outputs={s['name']:s for s in meta['outputs']}
-  indices,ops=meta['indices'],meta['operations']
+  indices,ops=meta.get('indices'),meta.get('operations')
+  if not isinstance(indices,list) or not isinstance(ops,list) or len(indices)!=len(ops): return False
+  weight_names,weight_hashes=meta.get('weight_names',[]),meta.get('weight_proto_sha256',[])
+  if (not isinstance(weight_names,list) or not isinstance(weight_hashes,list) or len(weight_names)!=len(weight_hashes)
+      or any(not isinstance(x,str) for x in weight_names) or len(set(weight_names))!=len(weight_names)): return False
+  weights=dict(zip(weight_names,weight_hashes,strict=True))
+  known=set(outputs)|{s['name'] for s in meta['inputs']}|set(weights)
   keys={'where_index','softmax_index','condition','score','constant','constant_sha256',
         'mask_when_true','softmax_output','shape'}
   soft_outputs=set()
+  where_indices=set()
   for name,c in masks.items():
     if name not in outputs or not isinstance(c,dict) or set(c)!=keys: return False
     i,j=c['where_index'],c['softmax_index']
     if (type(i) is not int or type(j) is not int or i not in indices or j not in indices or i>=j
-        or ops[indices.index(i)]!='Where' or ops[indices.index(j)]!='Softmax'): return False
+        or i in where_indices or ops[indices.index(i)]!='Where' or ops[indices.index(j)]!='Softmax'): return False
+    where_indices.add(i)
     if any(not isinstance(c[k],str) or not c[k] for k in ('condition','score','constant','softmax_output')): return False
     soft=c['softmax_output']
     if (soft not in outputs or soft==name or soft in masks or soft in soft_outputs
@@ -381,7 +392,8 @@ def valid_masks(meta):
     soft_outputs.add(soft)
     sha=c['constant_sha256']
     if not isinstance(sha,str) or len(sha)!=64 or any(x not in '0123456789abcdef' for x in sha): return False
-    if type(c['mask_when_true']) is not bool: return False
+    if (weights.get(c['constant'])!=sha or c['condition'] not in known or c['score'] not in known
+        or type(c['mask_when_true']) is not bool): return False
   for row in counts.values():
     if not isinstance(row,dict) or set(row)!=set(masks): return False
     for name,n in row.items():
