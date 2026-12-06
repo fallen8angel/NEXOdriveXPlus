@@ -70,11 +70,12 @@ def sample(run=Path('/run'), hud=Path('/dev/shm/nexo-jetson'), mem=Path('/proc/m
                   ('state', 'available_before', 'available_after', 'removed_bytes'), now, 65),
     'ncm': record(run / 'nexo-ncm-status.json',
                   ('state', 'carrier', 'interface_index', 'first_ready_delay_s', 'boot_wait_observed_s',
-                   'carrier_loss_observations', 'interface_changes', 'ready_recoveries'), now, 8),
+                   'carrier_loss_observations', 'interface_changes', 'ready_recoveries', 'data_counters'), now, 8),
     'hud': record(hud / 'hud-recovery.json',
                   ('state', 'renderer_stage', 'input_requested', 'blocked'), now, 2),
     'display': record(hud / 'ncm-display.json',
-                      ('transport', 'inference_enabled'), now, 5),
+                      ('transport', 'inference_enabled', 'state', 'hello_complete', 'connection_anomalies',
+                       'last_transport_error'), now, 5),
   }
 
 
@@ -98,6 +99,8 @@ def summarize(rows):
     'all_samples_display_inference_off': bool(rows) and all(
       r['display'].get('transport') == 'ncm-tcp' and r['display'].get('inference_enabled') is False for r in rows),
     'ncm_counter_delta': counters,
+    'observed_rx_error_increase': any(isinstance(r['ncm'].get('data_counters'), dict)
+      and r['ncm']['data_counters'].get('state') == 'rx_errors_increasing' for r in rows),
     'physical_hud_verified': False,
     'ai_admission_verified': False,
   }
