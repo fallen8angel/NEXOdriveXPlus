@@ -421,3 +421,17 @@ def test_ncm_data_errors_independent_of_carrier(tmp_path, monkeypatch):
   (net / 'carrier').write_text('1')
   (stats / 'rx_errors').unlink()
   assert ncm.ncm_counter_sample(status, quiet, 115.)['state'] == 'unavailable'
+
+
+def test_worker_revision_rejects_old_or_stale_worker(tmp_path, monkeypatch):
+  monkeypatch.setattr(ncm, 'RUN', tmp_path)
+  monkeypatch.setattr(ncm.time, 'monotonic', lambda: 100.)
+  path = tmp_path / 'nexo-ncm-status.json'
+  expected = ncm.worker_source_digest()
+  assert ncm.worker_revision_status()['verified'] is False
+  for digest, stamp, verified in [('a' * 64, 99., False), (expected, 90., False), (expected, 99., True)]:
+    path.write_text(json.dumps({'state': 'ready', 'updated': stamp,
+                                'worker_sha256': digest, 'worker_pid': 42}))
+    result = ncm.worker_revision_status()
+    assert result['verified'] is verified
+    assert result['state'] == ('verified' if verified else 'reboot_required')
