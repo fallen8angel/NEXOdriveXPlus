@@ -344,6 +344,16 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       status['phase'] = role
       save_json(stage / 'result.json', status)
       started = time.monotonic()
+      if role in ('split_build_left', 'split_build_right'):
+        from openpilot.tools.jetson.nexo_n16_trt_trial import START_MIN
+        # Let the previous disposable worker's allocations settle naturally.
+        # Never drop caches, stop protected services or weaken admission.
+        deadline = started + 30
+        while mem_available() < START_MIN and time.monotonic() < deadline:
+          time.sleep(0.5)
+        if mem_available() < START_MIN:
+          status['stop_reason'] = 'split_stage_start_reserve'
+          raise RuntimeError('Split build stage requires 6.5 GiB initial MemAvailable')
       handoffs[role] = {'before_spawn_available_bytes': mem_available()}
       save_json(stage / 'phase-handoffs.json', handoffs)
       if handoffs[role]['before_spawn_available_bytes'] < MEMORY_FLOOR:
