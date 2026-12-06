@@ -642,6 +642,9 @@ async function hudUpdatePoll(){
         '진행 단계: '+hudUpdateStageName(j.stage)+'\\n커밋: '+(j.commit||'')+
         '\\n시간: '+(j.updated?new Date(j.updated*1000).toLocaleString():'')+
         (j.total_bytes>0?'\\n다운로드: '+j.received_bytes+' / '+j.total_bytes+' bytes':'')+
+        (j.transfer_route?'\\n전송 경로: '+({wifi:'검증된 Wi-Fi',usb_fallback:'USB 대체 경로',explicit_or_usb:'지정 경로 / USB'}[j.transfer_route]||'확인 중'):'')+
+        (j.transfer_total_bytes>0?'\\n전송: '+j.transfer_bytes+' / '+j.transfer_total_bytes+' bytes ('+(100*j.transfer_bytes/j.transfer_total_bytes).toFixed(1)+'%) · '+((j.transfer_bytes_per_s||0)/1024).toFixed(1)+' KiB/s':'')+
+        (j.transfer_file?'\\n전송 파일: '+j.transfer_file:'')+
         (j.retry_attempt?'\\n통신 재시도 '+j.retry_attempt+'/3 · 대기 '+(j.retry_delay_s??0)+'초':'')+
         (j.failed_stage?'\\n실패 단계: '+hudUpdateStageName(j.failed_stage):'')+'\\n'+(j.detail||'')+
         (j.stage==='failed'&&j.advice?'\\n점검 안내: '+j.advice:'');
