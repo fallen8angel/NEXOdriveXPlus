@@ -138,7 +138,7 @@ def carrot_catalog_status(root):
         'tactic_dram_mib', 'maximum_worker_rss_bytes_observed', 'builder_rss_samples', 'maximum_builder_rss_bytes_sampled',
         'cache_mode', 'trt_cold', 'replay_cold', 'cold_timing', 'cold_builder_checkpoints', 'cold_builder_profile',
         'research_candidate', 'timing_seed', 'verify_plan', 'existing_plan', 'short_gpu', 'maximum_sampled_temperature_c', 'parser_only', 'parser_memory', 'engine_build_attempted', 'after_cleanup_memory',
-        'split_cpu', 'split_gpu', 'split_build_left', 'split_build_right', 'split_link', 'partition_cut', 'split_cpu_match', 'partition_build_verified', 'precision_attribution', 'partb_attribution', 'refine_attribution', 'window_attribution', 'three_attribution') if k in result}
+        'split_cpu', 'split_gpu', 'split_build_left', 'split_build_right', 'split_link', 'partition_cut', 'split_cpu_match', 'partition_build_verified', 'precision_attribution', 'partb_attribution', 'refine_attribution', 'window_attribution', 'three_attribution', 'split_link_preflight') if k in result}
   return {**status, 'ok': True, 'recorded_trials': rows, 'production_activation_allowed': False}
 
 
@@ -379,6 +379,8 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
       light[n].update(window_attribution=receipt.get('window_attribution'), split_link=receipt.get('split_link'))
     if n == 'split-three-3':
       light[n].update(three_attribution=receipt.get('three_attribution'), split_link=receipt.get('split_link'))
+    if n.startswith('split-'):
+      light[n]['split_link_preflight'] = receipt.get('split_link_preflight')
     light[n]['offline_stage'] = offline_stage(receipt, frames, light[n]['engine_build_recorded'] or verified_copy, boot_id, now)
   from openpilot.tools.jetson.comma_research_audit import platform_inventory, compare_saved_light2
   from openpilot.tools.jetson.comma_tinygrad_smoke import inventory, RECEIPT, CLANG_RECEIPT, TINYGRAD_COMMIT
@@ -738,6 +740,8 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
             for pattern,rows in diag['local'].items()}
       research[key]=item
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
+  from openpilot.tools.jetson.ncm_rx_diagnostics import snapshot as ncm_rx_snapshot
+  ncm_driver = ncm_rx_snapshot('jetson', network, driver=True) if network_age is not None and network_age < 5 else None
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,
           'automatic_update': automatic_update_state(service, timer, record(run_dir / 'nexo-automatic-deferred.json')),
@@ -752,6 +756,8 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                   'state': network.get('state') if network_age is not None and network_age < 8 else 'unconfirmed',
                   'age_s': network_age,
                   'data_counters': network.get('data_counters') if network_age is not None and network_age < 8 else None,
+                  'data_error_history': network.get('data_error_history') if network_age is not None and network_age < 8 else None,
+                  'driver_diagnostics': ncm_driver,
                   'worker_sha256': network.get('worker_sha256') if network_age is not None and network_age < 8 else None,
                   'worker_pid': network.get('worker_pid') if network_age is not None and network_age < 8 else None,
                   'worker_revision_matches_installed': worker_match},
