@@ -1033,6 +1033,20 @@ $('offroadSystem').onclick=async()=>{
           lines.push('    정규화 단계별 정확 불일치 '+JSON.stringify(row.trace_exact_mismatch||{}));
         }
       }
+      const resident=research.comma_onnx_resident_record;
+      if(resident){
+        lines.push('GPU 내부 연결 구간(합성 입력) · '+resident.state
+          +' · 통과 '+resident.cases_passed+'/'+resident.cases_planned
+          +' · 전체 모델 미검증'+(resident.error?' · '+resident.error:''));
+        for(const [name,row] of Object.entries(resident.cases||{})){
+          lines.push('  '+name+' · 노드 '+(row.indices||[]).join(',')
+            +' · 일치 '+yes(row.verified)+' · RAM 최저 '+mib(row.minimum_available_bytes)
+            +(row.error?' · '+row.error:''));
+          for(const [pattern,r] of Object.entries(row.patterns||{}))
+            lines.push('    '+pattern+' · GPU 연산 '+r.compute_mean_ms+'ms · 결과 읽기 '+r.readback_mean_ms
+              +'ms · 오차 초과 '+r.outside_tolerance+' · 정확 불일치 '+r.exact_mismatch);
+        }
+      }
       const comparison=research.light2_memory_comparison;
       for(const [profile,row] of Object.entries(comparison?.records||{})){
         lines.push('Light speed 2 '+profile+' · '+row.state+' · 빌더 RSS 최대 '+mib(row.peak_builder_rss_bytes)
