@@ -37,7 +37,7 @@ def capture(stage, source, feeds, expected, name, label, *, whole=False):
     graph.output.append(declared[name])
   target = stage / ('focus-' + label + '.onnx')
   proof = refine.save_model(model, target)
-  del model
+  del declared, initializers, graph, model
   gc.collect()
   onnx.checker.check_model(str(target), full_check=False)
   session = cpu_session(refine.checked_artifact(target, proof))
@@ -76,7 +76,7 @@ def add437(stage):
     if node.domain or node.op_type != 'Add' or len(node.input) != 2 or list(node.output) != ['add_35']:
       return {'state': 'unsupported_add_identity', 'gpu_build_authorized': False}
     names = tuple(node.input) + tuple(node.output)
-    del model
+    del node, model
     gc.collect()
     if side == 'whole':
       declared = names
@@ -122,7 +122,7 @@ def middle_probe(stage, index):
   node = model.graph.node[index]
   names = list(node.output)
   op = node.op_type
-  del model
+  del node, model
   gc.collect()
   if len(names) != 1:
     return {'state': 'unsupported', 'index': index, 'gpu_build_authorized': False}
