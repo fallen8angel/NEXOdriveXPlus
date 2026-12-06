@@ -1191,6 +1191,17 @@ $('offroadSystem').onclick=async()=>{
         parity_failed:'정밀도 검증 실패',offline_parity_verified:'오프라인 정밀도 검증 완료',trial_stopped:'시험 중단'}[r.offline_stage]||r.state):'시험 기록 없음'));
       if(r&&r.state!=='receipt_identity_unverified')lines.push('엔진 생성 기록 '+yes(r.engine_build_recorded)+' · GPU 실행 '+yes(r.gpu_inference_verified)
         +' · 완료 '+(r.frames_completed??'미확인')+'프레임 · 평균 '+(r.session_ms?.mean??'미확인')+'ms');
+      if(r?.split_link?.state==='interrupted'){
+        const detail=r.split_link.detail||{};
+        lines.push('연결 안전 검사 중단 · '+(r.split_link.error||'원인 미확인'));
+        for(const [key,label] of [['ncm','NCM'],['hud','HUD']]){
+          const sample=detail[key];
+          if(sample)lines.push(label+' 상태 기록: '+(sample.reason||'미확인')+' · 경과 '+(Number.isFinite(sample.age_s)?sample.age_s.toFixed(3)+'초':'미확인'));
+        }
+        if(detail.changed_fields?.length)lines.push('변경된 연결 증거: '+detail.changed_fields.join(', '));
+        if(detail.missing_counters?.length)lines.push('누락된 카운터: '+detail.missing_counters.join(', '));
+        lines.push('유효성 보호 기준 '+(detail.max_age_s??5)+'초 · 주행 적용 금지');
+      }
       if(r?.three_attribution)lines.push('3분할·최초 관측 오차 및 Cast 비교 '+JSON.stringify(r.three_attribution)+' · GPU 승인 아님');
       if(r?.window_attribution)lines.push('분할 후보 및 연속 FP32 연산 '+JSON.stringify(r.window_attribution)+' · GPU 승인 아님');
       if(r?.refine_attribution)lines.push('개별 노드 및 분할 후보 '+JSON.stringify(r.refine_attribution)+' · GPU 승인 아님');
