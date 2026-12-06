@@ -57,9 +57,16 @@ def test_independent_plan_provenance(tmp_path, monkeypatch, fault):
   monkeypatch.setitem(sys.modules, 'jetlink.spec', SimpleNamespace(spec_from_onnx=lambda *_:
                       SimpleNamespace(to_dict=lambda: spec if fault != 'actual_spec' else {})))
   inventory = plan.inventory(tmp_path)
-  assert not inventory['deserialized']
-  if fault != 'symlink':
-    assert inventory['plans'] == [{'path': 'cache/engines/fixture.plan', 'model_identity': 'claimed_match'}]
+  assert inventory['deserialized'] is False
+  assert inventory['compatibility_verified'] is False
+  assert inventory['production_activation_allowed'] is False
+  if fault == 'symlink':
+    assert inventory['plans'] == []
+    assert inventory['claimed_model_matches'] == 0
+  else:
+    assert inventory['plans'] == [{'path': 'cache/engines/fixture.plan', 'model_identity': 'claimed_match',
+                                   'bytes': len(b'research plan'), 'load_authorized': False}]
+    assert inventory['claimed_model_matches'] == 1
   cached = {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
   if not fault or fault == 'source_only':
     result = plan.import_reviewed(tmp_path, stage, source, spec, rel, approved)
