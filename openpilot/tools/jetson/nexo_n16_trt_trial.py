@@ -730,7 +730,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     plan_path(external_plan[0])
   if external_cache_mode not in (None, 'existing', 'pair', 'workspace', 'native', 'native-split', 'heap-trim') or (external_cache_mode and
       (external_frames != (140 if external_cache_mode in ('workspace', 'native', 'native-split') else 3) or external_tactic128 or external_parser_only)):
-    raise ValueError('External build mode requires its isolated reviewed frame count and tactic256 profile')
+    if external_cache_mode == 'heap-trim':
+      raise ValueError('External build mode requires its isolated reviewed frame count and tactic256 profile')
+    raise ValueError('Timing cache reuse requires the isolated three-frame tactic256 profile')
   if type(external_tactic128) is not bool or (external_tactic128 and external_frames != 3):
     raise ValueError("External tactic128 requires the isolated replay of three frames")
   if type(external_parser_only) is not bool or (external_parser_only and external_frames is not None):
@@ -1312,7 +1314,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           report['gpu_inference_verified'] = False
         report.update(gpu_parity_verified=False, production_activation_allowed=False)
       if external:
-        if external_cache_mode:
+        if external_cache_mode in ('existing', 'pair', 'workspace'):
           if external_cache_mode == 'pair':
             report['cold_timing'] = read_report(stage / 'timing-cold.json')
             report['cold_builder_checkpoints'] = read_report(stage / 'cold-checkpoints.json').get('events', [])
