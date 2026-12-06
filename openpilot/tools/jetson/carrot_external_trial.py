@@ -176,6 +176,10 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
         result = partb.promotion_model(stage)
       elif role == 'split_partb_promote_replay':
         result = partb.promotion_replay(stage, spec, frames, progress)
+      elif role in ('split_partb_alt_left', 'split_partb_alt_right'):
+        result = partb.alternative_extract(stage, role.rsplit('_', 1)[1])
+      elif role == 'split_partb_alt_replay':
+        result = partb.alternative_replay(stage, spec, frames, progress)
       else:
         raise ValueError('Unknown Part B research phase')
     elif role.startswith('split_diag_'):
@@ -373,7 +377,8 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       roles = ('cpu_reference', 'onnx_prepatch', 'split_contract', 'split_extract_left', 'split_extract_right',
                'split_diag_patched', 'split_diag_anchor_model', 'split_diag_anchor', 'split_diag_native',
                'split_partb_model_whole', 'split_partb_trace_whole', 'split_partb_model_right',
-               'split_partb_trace_right', 'split_partb_compare', 'split_partb_promote_model', 'split_partb_promote_replay')
+               'split_partb_trace_right', 'split_partb_compare', 'split_partb_promote_model', 'split_partb_promote_replay',
+               'split_partb_alt_left', 'split_partb_alt_right', 'split_partb_alt_replay')
     if cache_mode == 'pair':
       roles = ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'gpu_replay')
     staged_replay = reviewed_plan is not None or cache_mode in ('workspace', 'native', 'native-split')
@@ -449,7 +454,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       from openpilot.tools.jetson.carrot_external_partb import report
       status.update(state='external_partb_diagnosis_complete', phase='split_partb_complete',
                     partb_attribution=report(status['split_partb_compare'], status['split_partb_promote_replay'],
-                                             status['split_diag_native']),
+                                             status['split_diag_native'], status['split_partb_alt_replay']),
                     partition_cut=340, production_activation_allowed=False, engine_build_attempted=False)
     elif cache_mode == 'split-diagnose':
       from openpilot.tools.jetson.carrot_external_split_diagnose import attribution
