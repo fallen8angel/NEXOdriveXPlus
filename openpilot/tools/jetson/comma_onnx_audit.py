@@ -287,8 +287,8 @@ def validate_registry(contract, rows):
   return [r for r in rows if not r['registered']]
 
 
-def audit(root, guard, *, partial=False, suite=False, regions=False, precision=False, rounding=False, resident=False, expanded=False, propagation=False):
-  from openpilot.tools.jetson import comma_onnx_partial, comma_onnx_precision, comma_onnx_rounding, comma_onnx_resident, comma_onnx_propagation
+def audit(root, guard, *, partial=False, suite=False, regions=False, precision=False, rounding=False, resident=False, expanded=False, propagation=False, refine_prefix=False):
+  from openpilot.tools.jetson import comma_onnx_partial, comma_onnx_precision, comma_onnx_rounding, comma_onnx_resident, comma_onnx_propagation, comma_onnx_refine
   from openpilot.tools.jetson.carrot_external_stage import protected_data
   if guard() is not True:
     raise RuntimeError('Verified Offroad and external AI OFF required')
@@ -312,7 +312,9 @@ def audit(root, guard, *, partial=False, suite=False, regions=False, precision=F
                 model_identity_verified=False, onnx_contract_verified=False, registry_checked=False,
                 backend_compatibility_verified=False, whole_model_verified=False, **safety())
 
-  if propagation:
+  if refine_prefix:
+    result.update(scope=comma_onnx_refine.SCOPE,diagnostic_complete=False,candidate_region32_parity=False)
+  elif propagation:
     result.update(scope=comma_onnx_propagation.SCOPE,diagnostic_complete=False,candidate_region32_parity=False)
   elif expanded:
     result.update(scope=comma_onnx_resident.EXPANDED_SCOPE,expanded_parity_verified=False,resident_parity_verified=False)
@@ -354,11 +356,11 @@ def audit(root, guard, *, partial=False, suite=False, regions=False, precision=F
       check()
       if not neural_ready(read_report(cache / CLANG_RECEIPT), read_report(cache / NEURAL_RECEIPT)):
         raise RuntimeError('Successful local Clang and neural operation receipts required')
-      if (partial or suite or regions or precision or rounding or resident or expanded or propagation) and not comma_onnx_partial.audit_ready(read_report(cache / RECEIPT)):
+      if (partial or suite or regions or precision or rounding or resident or expanded or propagation or refine_prefix) and not comma_onnx_partial.audit_ready(read_report(cache / RECEIPT)):
         raise RuntimeError('Successful pinned 440-node, 26-operator structural audit required')
-      if (suite or regions or precision or rounding or resident or expanded or propagation) and not comma_onnx_partial.single_ready(read_report(cache / comma_onnx_partial.RECEIPT, limit=524288)):
+      if (suite or regions or precision or rounding or resident or expanded or propagation or refine_prefix) and not comma_onnx_partial.single_ready(read_report(cache / comma_onnx_partial.RECEIPT, limit=524288)):
         raise RuntimeError('Successful actual single-node CPU/CUDA receipt required')
-      if (regions or precision or rounding or resident or expanded or propagation) and not comma_onnx_partial.suite_ready(read_report(cache / comma_onnx_partial.SUITE_RECEIPT, limit=524288)):
+      if (regions or precision or rounding or resident or expanded or propagation or refine_prefix) and not comma_onnx_partial.suite_ready(read_report(cache / comma_onnx_partial.SUITE_RECEIPT, limit=524288)):
         raise RuntimeError('Successful seven-case actual model parity receipt required')
       source = lab / 'tinygrad-source'
       python = lab / 'python/bin/python3.11'
@@ -367,7 +369,14 @@ def audit(root, guard, *, partial=False, suite=False, regions=False, precision=F
       target = lab / (COMMA_SHA+'.onnx')
       with tempfile.TemporaryDirectory(prefix='onnx-audit-',dir=lab) as temp:
         stage = Path(temp)
-        if propagation:
+        if refine_prefix:
+          hash_file(target,check)
+          result['model_identity_verified']=True
+          masked=read_report(cache / comma_onnx_resident.RECEIPT,limit=524288)
+          failed=read_report(cache / comma_onnx_resident.EXPANDED_RECEIPT,limit=1048576)
+          prior=read_report(cache / comma_onnx_propagation.RECEIPT,limit=1048576)
+          comma_onnx_refine.run(target,stage,python,source,check,result,masked,failed,prior)
+        elif propagation:
           hash_file(target,check)
           result['model_identity_verified']=True
           prior=read_report(cache / comma_onnx_resident.RECEIPT,limit=524288)
@@ -417,7 +426,7 @@ def audit(root, guard, *, partial=False, suite=False, regions=False, precision=F
           check()
           downloaded.chmod(0o400)
           os.link(downloaded, target)  # no overwrite, same protected filesystem
-        if not (partial or suite or regions or precision or rounding or resident or expanded or propagation):
+        if not (partial or suite or regions or precision or rounding or resident or expanded or propagation or refine_prefix):
           result['model_identity_verified'] = True
           report = stage / 'contract.json'
           run_child([sys.executable, '-I', '-B', '-c', INSPECT, str(target), str(COMMA_BYTES), COMMA_SHA],
@@ -450,7 +459,7 @@ def audit(root, guard, *, partial=False, suite=False, regions=False, precision=F
       if hasattr(error,'stderr_tail'): result['worker_stderr_tail'] = error.stderr_tail
     result['minimum_available_bytes'] = minimum
     result['after_cleanup_available_bytes'] = meminfo_bytes().get('MemAvailable_bytes')
-    receipt = (comma_onnx_propagation.RECEIPT if propagation else comma_onnx_resident.EXPANDED_RECEIPT if expanded else comma_onnx_resident.RECEIPT if resident else comma_onnx_rounding.RECEIPT if rounding else comma_onnx_precision.RECEIPT if precision else comma_onnx_partial.REGION_RECEIPT if regions else comma_onnx_partial.SUITE_RECEIPT if suite
+    receipt = (comma_onnx_refine.RECEIPT if refine_prefix else comma_onnx_propagation.RECEIPT if propagation else comma_onnx_resident.EXPANDED_RECEIPT if expanded else comma_onnx_resident.RECEIPT if resident else comma_onnx_rounding.RECEIPT if rounding else comma_onnx_precision.RECEIPT if precision else comma_onnx_partial.REGION_RECEIPT if regions else comma_onnx_partial.SUITE_RECEIPT if suite
                else comma_onnx_partial.RECEIPT if partial else RECEIPT)
     save_json(cache / receipt,result)
   return result
@@ -468,16 +477,17 @@ def main():
   mode.add_argument('--resident', action='store_true', help='Guarded GPU-resident synthetic region8/16/attention parity after exact rounding evidence')
   mode.add_argument('--expanded', action='store_true', help='Guarded nested 32/64-node synthetic resident parity after successful mask receipt')
   mode.add_argument('--propagation', action='store_true', help='Exact failed region32 same-input and connected precision diagnostics')
+  mode.add_argument('--refine-prefix', action='store_true', help='Exact region32 prefix precision refinement after propagation study')
   parser.add_argument('--comma-ssh', required=True)
   parser.add_argument('--identity-file')
   args = parser.parse_args()
   from openpilot.tools.jetson.ssh_preflight import CommaGuard
   try:
-    result = audit(ROOT,CommaGuard(args.comma_ssh,args.identity_file,ROOT),partial=args.partial,suite=args.suite,regions=args.regions,precision=args.precision,rounding=args.rounding,resident=args.resident,expanded=args.expanded,propagation=args.propagation)
+    result = audit(ROOT,CommaGuard(args.comma_ssh,args.identity_file,ROOT),partial=args.partial,suite=args.suite,regions=args.regions,precision=args.precision,rounding=args.rounding,resident=args.resident,expanded=args.expanded,propagation=args.propagation,refine_prefix=args.refine_prefix)
   except Exception as error:
     result = dict(state='blocked',error=str(error)[:800],**safety())
   print(json.dumps(result,indent=2,ensure_ascii=False))
-  return 0 if result['state'] in ('onnx_registry_audited','partial_node_parity_passed','partial_suite_passed','region_suite_passed','precision_diagnosed','rounding_diagnosed','resident_suite_passed','expanded_suite_passed','propagation_diagnosed') else 1
+  return 0 if result['state'] in ('onnx_registry_audited','partial_node_parity_passed','partial_suite_passed','region_suite_passed','precision_diagnosed','rounding_diagnosed','resident_suite_passed','expanded_suite_passed','propagation_diagnosed','prefix_refinement_diagnosed') else 1
 
 
 if __name__ == '__main__':
