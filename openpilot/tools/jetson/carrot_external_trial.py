@@ -164,7 +164,21 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
       if frame == 0 or (frame + 1) % 10 == 0 or frame + 1 == frames:
         save_json(stage / 'candidate-progress.json', {'stage': role, 'frames_completed': frame + 1, 'total': frames})
 
-    if role.startswith('split_window_'):
+    if role.startswith('split_three_'):
+      from openpilot.tools.jetson import carrot_external_three_stage as three
+      if role == 'split_three_contract':
+        result = three.prepare(stage)
+      elif role.startswith('split_three_extract_'):
+        result = three.extract(stage, int(role.rsplit('_', 1)[1]))
+      elif role == 'split_three_anchor':
+        result = three.anchors(stage, frames, progress)
+      elif role == 'split_three_replay':
+        result = three.replay_three(stage, spec, frames, progress)
+      elif role == 'split_three_cast_compare':
+        result = three.cast_compare(stage)
+      else:
+        raise ValueError('Unknown three-stage phase')
+    elif role.startswith('split_window_'):
       from openpilot.tools.jetson import carrot_external_window as window
       if role == 'split_window_structure':
         result = window.structure_survey(stage)
@@ -252,7 +266,7 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
       def record(frame, values):
         save_arrays(stage / f'{ref_prefix}-{frame}.npz', values)
         progress(frame)
-      if cache_mode in ('split-diagnose', 'split-partb', 'split-refine', 'split-window'):
+      if cache_mode in ('split-diagnose', 'split-partb', 'split-refine', 'split-window', 'split-three'):
         def record_inputs(frame, values):
           save_arrays(stage / f'diag-input-{frame}.npz', values)
         result = replay(session, spec, frames, record, observe_inputs=record_inputs)
@@ -431,6 +445,15 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
           roles += (f'split_refine_anchor_{cut}', f'split_refine_baseline_{cut}_right')
           roles += tuple(f'split_refine_probe_{cut}_{index}' for index in range(cut, cut + 3))
           roles += (f'split_window_region_{cut}', f'split_window_region_replay_{cut}')
+    if cache_mode == 'split-three':
+      from openpilot.tools.jetson.carrot_external_three_stage import TRACE_INDICES
+      roles = ('cpu_reference', 'onnx_prepatch', 'split_contract',
+               'split_refine_cut_427_left', 'split_refine_cut_427_right', 'split_refine_replay_427',
+               'split_three_contract', 'split_three_extract_0', 'split_three_extract_1',
+               'split_three_extract_2', 'split_three_anchor', 'split_three_replay',
+               'split_refine_baseline_340_whole', 'split_refine_anchor_427', 'split_refine_baseline_427_right',
+               'split_three_cast_compare')
+      roles += tuple(f'split_refine_probe_427_{index}' for index in TRACE_INDICES)
     if cache_mode == 'pair':
       roles = ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'gpu_replay')
     staged_replay = reviewed_plan is not None or cache_mode in ('workspace', 'native', 'native-split')
@@ -462,7 +485,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       phase_args = (role, release, source, spec, stage, phase_frames, tactic_mib)
       if reviewed_plan and role in ('verify_plan', 'short_gpu', 'gpu_replay'):
         phase_args += (None, reviewed_plan)
-      elif cache_mode in ('split-diagnose', 'split-partb', 'split-refine', 'split-window') and role == 'cpu_reference':
+      elif cache_mode in ('split-diagnose', 'split-partb', 'split-refine', 'split-window', 'split-three') and role == 'cpu_reference':
         phase_args += (cache_mode,)
       elif cache_mode and (role in ('trt_build', 'trt_cold') or (role == 'onnx_prepatch' and cache_mode == 'native-split')):
         phase_args += (cache_mode,)
@@ -502,7 +525,12 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
           raise RuntimeError('Cold engine completed without a usable timing cache; warm build stopped')
     if source_path(root, spec) != source:
       raise ValueError('Source changed during candidate trial')
-    if cache_mode == 'split-window':
+    if cache_mode == 'split-three':
+      from openpilot.tools.jetson.carrot_external_three_stage import report
+      status.update(state='external_split_three_complete', phase='split_three_complete',
+                    three_attribution=report(status), partition_cut=340,
+                    production_activation_allowed=False, engine_build_attempted=False)
+    elif cache_mode == 'split-window':
       from openpilot.tools.jetson.carrot_external_window import report
       status.update(state='external_split_window_complete', phase='split_window_complete',
                     window_attribution=report(status), partition_cut=340,
@@ -565,6 +593,7 @@ def main():
   mode.add_argument('--timing-cache-pair', action='store_true', help='Compare OPT3 cold and warm builds in separate scratch workers')
   mode.add_argument('--seeded-timing-cache', action='store_true', help='Three synthetic frames using a required, read-only local timing seed')
   mode.add_argument('--heap-trim-build', action='store_true', help='Three synthetic frames with one measured libc heap trim before serialization; no live weight release')
+  mode.add_argument('--split-three', action='store_true', help='CPU-only 340/427 three-stage replay and exact-control cut-427 trace')
   mode.add_argument('--split-window', action='store_true', help='CPU-only cut 426–435 comparison and controlled region research')
   mode.add_argument('--split-refine', action='store_true', help='CPU-only single-probe refinement, Cast profile and neighboring cuts')
   mode.add_argument('--split-partb', action='store_true', help='CPU-only bounded Part B node probes and isolated FP32 arithmetic comparison')
@@ -585,7 +614,7 @@ def main():
     parser.error('--tactic128 requires a three-frame offline trial')
   if bool(args.reviewed_plan) != bool(args.provenance_sha256):
     parser.error('--reviewed-plan requires --provenance-sha256')
-  if args.tactic128 and (args.inventory_plans or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.heap_trim_build or args.split_cpu_only or args.split_gpu_trial or args.split_diagnose or args.split_partb or args.split_refine or args.split_window):
+  if args.tactic128 and (args.inventory_plans or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.heap_trim_build or args.split_cpu_only or args.split_gpu_trial or args.split_diagnose or args.split_partb or args.split_refine or args.split_window or args.split_three):
     parser.error('Conflict with --tactic128')
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   if args.inventory_plans:
@@ -603,6 +632,8 @@ def main():
   cache_mode = 'existing' if args.seeded_timing_cache else 'pair' if args.timing_cache_pair else None
   if args.heap_trim_build:
     cache_mode = 'heap-trim'
+  if args.split_three:
+    cache_mode = 'split-three'
   if args.split_window:
     cache_mode = 'split-window'
   if args.split_refine:
@@ -627,7 +658,7 @@ def main():
                  external_parser_only=args.parser_memory_only, external_tactic128=args.tactic128, external_cache_mode=cache_mode,
                  on_progress=lambda message: print(message, flush=True))
   print(json.dumps(result, ensure_ascii=False, indent=2))
-  return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed', 'external_parser_memory_complete', 'external_split_cpu_complete', 'external_split_diagnosis_complete', 'external_partb_diagnosis_complete', 'external_split_refinement_complete', 'external_split_window_complete') else 1
+  return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed', 'external_parser_memory_complete', 'external_split_cpu_complete', 'external_split_diagnosis_complete', 'external_partb_diagnosis_complete', 'external_split_refinement_complete', 'external_split_window_complete', 'external_split_three_complete') else 1
 
 
 if __name__ == '__main__':
