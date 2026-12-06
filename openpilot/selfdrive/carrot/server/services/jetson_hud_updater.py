@@ -9,6 +9,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -444,10 +445,44 @@ def run(argv, timeout=30):
   return result.stdout
 
 
+class PinnedWifiTarget(str):
+  """A discovered address must authenticate as the already trusted USB peer."""
+
+
+def pinned_options(target):
+  return ['-o', 'HostKeyAlias=192.168.100.250'] if isinstance(target, PinnedWifiTarget) else []
+
+
 def ssh(target, command, timeout=30):
   return run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-              '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5',
+              *pinned_options(target), '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5',
               '-o', 'ServerAliveCountMax=3', '--', target, command], timeout)
+
+
+def preferred_update_target(target):
+  # Never scan the LAN or change an explicitly supplied destination. Ask
+  # only the already authenticated USB peer for its own Wi-Fi addresses.
+  if target != 'jetlink@192.168.100.250':
+    return target
+  try:
+    interfaces = json.loads(ssh(target, 'ip -j -4 addr show up', timeout=8))
+    for interface in interfaces:
+      if not str(interface.get('ifname', '')).startswith('wl'):
+        continue
+      for address in interface.get('addr_info', []):
+        candidate = ipaddress.IPv4Address(address['local'])
+        if not candidate.is_private or candidate.is_loopback or candidate.is_link_local:
+          continue
+        route = json.loads(run(['ip', '-j', 'route', 'get', str(candidate)], timeout=3))[0]
+        if not str(route.get('dev', '')).startswith('wl') or route.get('gateway'):
+          continue
+        wifi = PinnedWifiTarget('jetlink@' + str(candidate))
+        # StrictHostKeyChecking with the USB HostKeyAlias is mandatory.
+        if ssh(wifi, 'true', timeout=8).strip() == '':
+          return wifi
+  except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, UpdateError, subprocess.SubprocessError):
+    pass
+  return target
 
 
 def transient_link_error(error):
@@ -559,7 +594,7 @@ def scp_files(target, folder, remote):
   # Only create the destination after the live DATA guard has passed.
   ssh(target, 'test ! -L ' + remote + ' && sudo -n install -d -o jetlink -g jetlink -m 0750 ' + remote, timeout=30)
   cmd = ['scp', '-q', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-         '-o', 'ConnectTimeout=8', '--']
+         *pinned_options(target), '-o', 'ConnectTimeout=8', '--']
   cmd.extend(str(folder / name) for name in FILES)
   cmd.append(target + ':' + remote + '/')
   run(cmd, timeout=300)
@@ -706,19 +741,33 @@ def apply(target, commit, *, on_progress=None):
         except UpdateError as error:
           raise UpdateError('젯슨 SSH 연결이 확인되지 않았습니다. USB-NCM 연결 및 인증 상태를 점검해 주세요.') from error
         require_parked()
-        status('transferring', commit=commit)
+        usb_target = target
+        target = preferred_update_target(target)
+        route = 'wifi' if isinstance(target, PinnedWifiTarget) else 'explicit_or_usb'
+        status('transferring', commit=commit, transfer_route=route)
         remote_check(target, remote)
         require_parked()
         storage = remote_storage(target, folder, commit)
-        status('transferring', commit=commit, storage=storage)
+        status('transferring', commit=commit, storage=storage, transfer_route=route)
         require_parked()
         def transfer():
+          nonlocal target, route
           remote_check(target, remote)
           require_parked()
-          scp_files(target, folder, remote)
-        # Re-send the same locally verified staging files; never retry install.
+          try:
+            scp_files(target, folder, remote)
+          except (UpdateError, subprocess.TimeoutExpired) as error:
+            if not isinstance(target, PinnedWifiTarget) or not transient_link_error(error):
+              raise
+            # Same pinned host, same staging directory. Never change paths
+            # once preflight/install starts or retry an ambiguous dispatch.
+            target, route = usb_target, 'usb_fallback'
+            status('transferring', commit=commit, storage=storage, transfer_route=route,
+                   detail='Wi-Fi 전송 중단 · USB 경로 재검증')
+            raise
         retry_before_install(transfer, lambda attempt, delay: status('transferring', commit=commit,
-          storage=storage, retry_attempt=attempt, retry_delay_s=delay, detail='통신 중단 · 검증된 파일 다시 전송'))
+          storage=storage, transfer_route=route, retry_attempt=attempt, retry_delay_s=delay,
+          detail='통신 중단 · 검증된 파일 다시 전송'))
         require_parked()
         status('preflight', commit=commit)
         remote_preflight(target, remote, digest)
@@ -752,6 +801,10 @@ def apply(target, commit, *, on_progress=None):
 
 def classify_failure(stage, error):
   """Non-secret, actionable update failure codes. No automatic retry."""
+  # TimeoutExpired stringifies the entire argv, including SHA256SUMS.
+  # Classify the typed transport failure before inspecting arbitrary text.
+  if isinstance(error, subprocess.TimeoutExpired) and stage in ('checking_jetson_ssh', 'transferring'):
+    return 'JETSON_LINK', '젯슨 전송 또는 SSH 응답 시간 초과입니다. Wi-Fi/USB 연결을 확인해 주세요.', True
   chain = []
   current = error
   for _ in range(3):
