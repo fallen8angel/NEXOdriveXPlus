@@ -72,7 +72,14 @@ class Checkpoint:
         identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         old = self.file_hashes.get(name)
         if old is None or old[0] != identity:
-          sha = digest(path)
+          if name.endswith('.json') and name.startswith('split_'):
+            row = read_report(path)
+            if not row:
+              return None
+            # Worker RSS is an observation, not dependency identity.
+            sha = canonical({k: v for k, v in row.items() if k != 'process_peak_rss_bytes'})
+          else:
+            sha = digest(path)
           after = path.stat()
           if identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             return None
@@ -115,5 +122,5 @@ class Checkpoint:
 
   def summary(self):
     return {'enabled': self.enabled, 'reused_roles': list(self.reused), 'new_saved_roles': list(self.completed),
-            'dependency_artifacts_regenerated': True, 'live_safety_rechecked': True,
+            'dependency_artifacts_regenerated': True, 'requires_fresh_parent_safety_checks': True,
             'gpu_build_authorized': False, 'production_activation_allowed': False}
