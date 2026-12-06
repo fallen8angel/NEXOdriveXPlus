@@ -138,7 +138,7 @@ def carrot_catalog_status(root):
         'tactic_dram_mib', 'maximum_worker_rss_bytes_observed', 'builder_rss_samples', 'maximum_builder_rss_bytes_sampled',
         'cache_mode', 'trt_cold', 'replay_cold', 'cold_timing', 'cold_builder_checkpoints', 'cold_builder_profile',
         'research_candidate', 'timing_seed', 'verify_plan', 'existing_plan', 'short_gpu', 'maximum_sampled_temperature_c', 'parser_only', 'parser_memory', 'engine_build_attempted', 'after_cleanup_memory',
-        'split_cpu', 'split_gpu', 'split_build_left', 'split_build_right', 'split_link', 'partition_cut', 'split_cpu_match', 'partition_build_verified', 'precision_attribution', 'partb_attribution', 'refine_attribution', 'window_attribution', 'three_attribution', 'split_link_preflight', 'split_checkpoint', 'historical_summary_saved') if k in result}
+        'split_cpu', 'split_gpu', 'split_build_left', 'split_build_right', 'split_link', 'partition_cut', 'split_cpu_match', 'partition_build_verified', 'precision_attribution', 'partb_attribution', 'refine_attribution', 'window_attribution', 'three_attribution', 'split_link_preflight', 'split_checkpoint', 'historical_summary_saved', 'split_stop_ncm_diagnostics') if k in result}
   return {**status, 'ok': True, 'recorded_trials': rows, 'production_activation_allowed': False}
 
 
@@ -379,7 +379,8 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
       light[n].update(window_attribution=receipt.get('window_attribution'), split_link=receipt.get('split_link'))
     if n == 'split-three-3':
       light[n].update(three_attribution=receipt.get('three_attribution'), split_link=receipt.get('split_link'),
-                      split_checkpoint=receipt.get('split_checkpoint'), historical_summary_saved=receipt.get('historical_summary_saved'))
+                      split_checkpoint=receipt.get('split_checkpoint'), historical_summary_saved=receipt.get('historical_summary_saved'),
+                      split_stop_ncm_diagnostics=receipt.get('split_stop_ncm_diagnostics'))
     if n.startswith('split-'):
       light[n]['split_link_preflight'] = receipt.get('split_link_preflight')
     light[n]['offline_stage'] = offline_stage(receipt, frames, light[n]['engine_build_recorded'] or verified_copy, boot_id, now)
