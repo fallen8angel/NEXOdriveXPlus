@@ -148,12 +148,14 @@ def anchor_426(stage):
   contract = cut_contract(stage, 426)
   path = stage / 'refine-426-anchor.onnx'
   model = onnx.load(str(whole_path(stage)), load_external_data=False)
-  declarations = {v.name: v for v in model.graph.value_info}
+  declarations = {v.name: v for v in (*model.graph.value_info, *model.graph.output)}
+  public = {v.name for v in model.graph.output}
   for port in contract['boundary_ports']:
     value = declarations[port['name']]
     if fixed_port(value) != port:
       raise ValueError('Refine anchor declaration changed')
-    model.graph.output.append(value)
+    if port['name'] not in public:
+      model.graph.output.append(value)
   proof = save_model(model, path)
   del model
   gc.collect()
@@ -198,9 +200,9 @@ def profile_rows(events):
     if not isinstance(name, str) or not name.endswith('_kernel_time') or not isinstance(op, str):
       continue
     counts[op] += 1
-    if op == 'Cast' and len(casts) < 96:
+    if op == 'Cast' and len(casts) < 24:
       casts.append({'name': name[:180], 'inserted_name_hint': 'inserted' in name.lower(),
-                    'input_type_shape': str(args.get('input_type_shape', ''))[:300],
+                    'input_type_shape': str(args.get('input_type_shape', ''))[:160],
                     'output_type_shape': str(args.get('output_type_shape', ''))[:300]})
   return {'kernel_counts': dict(counts), 'cast_count': counts['Cast'], 'cast_events': casts,
           'insertion_proven': False, 'cast_events_truncated': counts['Cast'] > len(casts)}
