@@ -14,6 +14,7 @@ from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
 from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import digest, load_arrays, save_arrays, POLICY
 
 CUTS = (350, 425, 426, 427)
+WINDOW_CUTS = tuple(range(426, 436))
 PROBE_INDICES = {340: (344, 345, 346), 426: (426, 427, 428)}
 MAX_PROBE_BYTES = 4 << 20
 
@@ -59,7 +60,7 @@ def save_model(model, path):
 def extract_cut(stage, cut, side):
   """Keep distinct contracts, enforce bounded typed handoffs, record weight balance."""
   import onnx
-  if cut not in CUTS or side not in ('left', 'right'):
+  if cut not in CUTS + WINDOW_CUTS or side not in ('left', 'right'):
     raise ValueError('Unknown refine cut or side')
   left_receipt = read_report(stage / f'split_refine_cut_{cut}_left.json') if side == 'right' else {}
   if side == 'right' and left_receipt.get('state') == 'unsupported':
@@ -140,13 +141,17 @@ def exact(row):
 
 
 def anchor_426(stage):
-  """The 426 cut needs its own whole-model handoff, not a 340 or split-derived anchor."""
+  return cut_anchor(stage, 426)
+
+
+def cut_anchor(stage, cut):
+  """Each cut needs its own independently controlled whole-model handoff."""
   import onnx
   from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
-  if not cut_supported(stage, 426):
+  if cut not in (426, 427) or not cut_supported(stage, cut):
     return {'state': 'unsupported', 'control_exact': False}
-  contract = cut_contract(stage, 426)
-  path = stage / 'refine-426-anchor.onnx'
+  contract = cut_contract(stage, cut)
+  path = stage / f'refine-{cut}-anchor.onnx'
   model = onnx.load(str(whole_path(stage)), load_external_data=False)
   declarations = {v.name: v for v in (*model.graph.value_info, *model.graph.output)}
   public = {v.name for v in model.graph.output}
@@ -164,10 +169,10 @@ def anchor_426(stage):
   actual = call(session, load_arrays(stage / 'diag-input-0.npz'))
   public = public_values(public_ports(stage), actual)
   control = metrics(load_arrays(stage / 'ref-0.npz'), public)
-  save_arrays(stage / 'refine-426-anchor.npz', {n: actual[n] for n in contract['boundary']})
+  save_arrays(stage / f'refine-{cut}-anchor.npz', {n: actual[n] for n in contract['boundary']})
   del session
   path.unlink()
-  return {'state': 'measured', 'control_exact': exact(control), 'control': control, 'cut': 426}
+  return {'state': 'measured', 'control_exact': exact(control), 'control': control, 'cut': cut}
 
 
 def anchor_feeds(stage, cut):
@@ -177,19 +182,21 @@ def anchor_feeds(stage, cut):
     public = {n: anchor[n] for n in load_arrays(stage / 'ref-0.npz')}
     anchor_exact = exact(metrics(load_arrays(stage / 'ref-0.npz'), public))
   else:
-    proof = read_report(stage / 'split_refine_anchor_426.json')
+    proof = read_report(stage / f'split_refine_anchor_{cut}.json')
     if proof.get('state') != 'measured':
-      raise ValueError('Missing 426 anchor')
-    anchor = load_arrays(stage / 'refine-426-anchor.npz')
+      raise ValueError('Missing independent cut anchor')
+    anchor = load_arrays(stage / f'refine-{cut}-anchor.npz')
     anchor_exact = proof.get('control_exact') is True
   feeds.update({n: anchor[n] for n in cut_contract(stage, cut)['boundary']})
   return feeds, anchor_exact
 
 
-def profile_rows(events):
+def profile_rows(events, declared_cast_names=None):
   """Summarize executed CPU kernel events. Names suggest but do not prove insertion."""
   counts = Counter()
   casts = []
+  origins = Counter()
+  declared_cast_names = set(declared_cast_names or ())
   for event in events:
     if not isinstance(event, dict) or event.get('cat') != 'Node':
       continue
@@ -200,17 +207,22 @@ def profile_rows(events):
     if not isinstance(name, str) or not name.endswith('_kernel_time') or not isinstance(op, str):
       continue
     counts[op] += 1
-    if op == 'Cast' and len(casts) < 24:
-      casts.append({'name': name[:180], 'inserted_name_hint': 'inserted' in name.lower(),
+    if op != 'Cast':
+      continue
+    origin = 'declared_name_match' if name.removesuffix('_kernel_time') in declared_cast_names else (
+      'inserted_name_hint' if 'inserted' in name.lower() else 'unmatched')
+    origins[origin] += 1
+    if len(casts) < 24:
+      casts.append({'name': name[:180], 'inserted_name_hint': 'inserted' in name.lower(), 'origin_hint': origin,
                     'input_type_shape': str(args.get('input_type_shape', ''))[:160],
                     'output_type_shape': str(args.get('output_type_shape', ''))[:300]})
   return {'kernel_counts': dict(counts), 'cast_count': counts['Cast'], 'cast_events': casts,
-          'insertion_proven': False, 'cast_events_truncated': counts['Cast'] > len(casts)}
+          'origin_hint_counts': dict(origins), 'insertion_proven': False, 'cast_events_truncated': counts['Cast'] > len(casts)}
 
 
 def baseline(stage, side, cut):
   from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
-  if side == 'right' and cut != CUT and not cut_supported(stage, cut):
+  if side == 'right' and cut != CUT and (not cut_supported(stage, cut) or read_report(stage / f'split_refine_anchor_{cut}.json').get('state') != 'measured'):
     return {'state': 'unsupported'}
   if side == 'whole':
     source, feeds = whole_path(stage), load_arrays(stage / 'diag-input-0.npz')
@@ -238,7 +250,13 @@ def baseline(stage, side, cut):
     events = json.load(stream)
   if not isinstance(events, list):
     raise ValueError('Unexpected CPU profile shape')
-  profile = profile_rows(events)
+  import onnx
+  graph = onnx.load(str(source), load_external_data=False)
+  declared = {n.name for n in graph.graph.node if n.op_type == 'Cast' and n.name}
+  del graph
+  gc.collect()
+  profile = profile_rows(events, declared)
+  profile['named_declared_cast_count'] = len(declared)
   path.unlink()
   save_arrays(stage / f'refine-base-{cut}-{side}.npz', expected)
   return {'state': 'measured', 'control_exact': exact(control), 'control': control,
@@ -274,9 +292,9 @@ def select_port(graph, index, cut):
 def single_probe(stage, cut, index):
   import onnx
   from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
-  if index not in PROBE_INDICES.get(cut, ()):
+  if index not in (PROBE_INDICES.get(cut, ()) if cut != 427 else (427, 428, 429)):
     raise ValueError('Unreviewed single probe index')
-  if cut != CUT and not cut_supported(stage, cut):
+  if cut != CUT and (not cut_supported(stage, cut) or read_report(stage / f'split_refine_anchor_{cut}.json').get('state') != 'measured'):
     return {'state': 'unsupported', 'cut': cut, 'index': index}
   results, values = {}, {}
   right_feeds, anchor_exact = anchor_feeds(stage, cut)
