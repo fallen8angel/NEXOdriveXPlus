@@ -535,13 +535,32 @@ def download(url, dest, limit, progress=None):
 
 def unpack_verified(work, info, progress=None):
   zip_path = work / PACKAGE
-  args = (info['download'], zip_path, MAX_ZIP)
-  total, digest = download(*args) if progress is None else download(*args, progress=progress)
-  if total != info['size']:
-    raise UpdateError('GitHub 릴리스 파일 크기가 일치하지 않습니다.')
   line = request(info['checksum'], 4096).decode('ascii').strip()
   match = re.fullmatch(r'([0-9a-f]{64})  ' + re.escape(PACKAGE), line)
-  if not match or match.group(1) != digest:
+  if not match:
+    raise UpdateError('릴리스 ZIP SHA256 불일치')
+  # One bounded cache, under the same updater lock as staging. The selected
+  # immutable release checksum and every inner file are revalidated on reuse.
+  cache = ROOT / 'verified-package.zip' if work.parent == ROOT else None
+  reused = False
+  if cache is not None:
+    try:
+      if (not cache.is_symlink() and cache.is_file() and 0 < info['size'] <= MAX_ZIP
+          and cache.stat().st_size == info['size'] and prefix_digest(cache, info['size']) == match.group(1)):
+        os.link(cache, zip_path)
+        reused = True
+    except OSError:
+      pass
+  if reused:
+    total, digest = info['size'], prefix_digest(zip_path, info['size'])
+    if progress is not None:
+      progress(total)
+  else:
+    args = (info['download'], zip_path, MAX_ZIP)
+    total, digest = download(*args) if progress is None else download(*args, progress=progress)
+  if total != info['size']:
+    raise UpdateError('GitHub 릴리스 파일 크기가 일치하지 않습니다.')
+  if match.group(1) != digest:
     raise UpdateError('릴리스 ZIP SHA256 불일치')
   folder = work / 'package'
   folder.mkdir()
@@ -576,6 +595,14 @@ def unpack_verified(work, info, progress=None):
   tar_digest = expected['nexo-hud-repair.tar.gz']
   if report.get('source_commit') != info['commit'] or report.get('bundle_sha256') != tar_digest:
     raise UpdateError('패키지 소스 커밋 또는 보호형 번들 해시 불일치')
+  if cache is not None and not reused:
+    # Hardlink avoids a second ZIP copy; replace only after all checks pass.
+    cached = work / 'cache-link'
+    try:
+      os.link(zip_path, cached)
+      os.replace(cached, cache)
+    except OSError:
+      cached.unlink(missing_ok=True)
   return folder, tar_digest
 
 
