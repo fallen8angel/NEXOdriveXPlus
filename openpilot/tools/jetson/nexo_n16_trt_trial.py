@@ -1358,7 +1358,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                        'split_diag_patched', 'split_diag_anchor_model', 'split_diag_anchor', 'split_diag_native',
                        'split_diag_widen_left', 'split_diag_widen_right', 'split_diag_fp32',
                        'split_partb_model_whole', 'split_partb_model_right', 'split_partb_trace_whole',
-                       'split_partb_trace_right', 'split_partb_compare', 'split_partb_promote_model', 'split_partb_promote_replay'):
+                       'split_partb_trace_right', 'split_partb_compare', 'split_partb_promote_model', 'split_partb_promote_replay',
+                       'split_partb_alt_left', 'split_partb_alt_right', 'split_partb_alt_replay'):
             proof = read_report(stage / (name + '.json'))
             if proof:
               report[name] = proof
