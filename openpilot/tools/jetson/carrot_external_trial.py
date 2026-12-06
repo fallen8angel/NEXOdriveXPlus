@@ -448,7 +448,8 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
     if cache_mode == 'split-partb':
       from openpilot.tools.jetson.carrot_external_partb import report
       status.update(state='external_partb_diagnosis_complete', phase='split_partb_complete',
-                    partb_attribution=report(status['split_partb_compare'], status['split_partb_promote_replay']),
+                    partb_attribution=report(status['split_partb_compare'], status['split_partb_promote_replay'],
+                                             status['split_diag_native']),
                     partition_cut=340, production_activation_allowed=False, engine_build_attempted=False)
     elif cache_mode == 'split-diagnose':
       from openpilot.tools.jetson.carrot_external_split_diagnose import attribution
