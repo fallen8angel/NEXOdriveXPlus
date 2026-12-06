@@ -247,6 +247,7 @@ def valid_plan(case,meta,data):
   used=set(base['files'])
   ins={s['name']:s for s in meta['inputs']}
   outs={s['name']:s for s in meta['outputs']}
+  specs={**ins,**outs}
   available=set(ins); covered=[]
   def file(name,size):
     if not isinstance(name,str) or name in used or name not in files: return False
@@ -262,13 +263,15 @@ def valid_plan(case,meta,data):
     kind,indices,a,b=(row.get(k) for k in ('kind','indices','inputs','outputs'))
     if (not isinstance(indices,list) or not indices or any(type(i) is not int or i not in meta['indices'] for i in indices)
         or not isinstance(a,list) or not a or any(not isinstance(x,str) or x not in available for x in a)
-        or not isinstance(b,list) or not b or len(set(b))!=len(b)
-        or any(not isinstance(x,str) or x not in outs or x in available for x in b)): return False
+        or not isinstance(b,list) or not b
+        or any(not isinstance(x,str) or x not in outs or x in available for x in b) or len(set(b))!=len(b)): return False
     ops=[meta['operations'][meta['indices'].index(i)] for i in indices]
     if kind=='native':
       if 'LayerNormalization' in ops or row.get('file')!=f'segment-{j}.onnx' or not file(row['file'],None): return False
     elif kind=='reference_half':
       if ops!=['LayerNormalization'] or len(a)!=1 or len(b)!=1: return False
+      if (specs[a[0]]['dtype']!='FLOAT16' or specs[b[0]]['dtype']!='FLOAT16'
+          or specs[a[0]]['shape'][-1:]!=[64] or specs[a[0]]['shape']!=specs[b[0]]['shape']): return False
       eps=row.get('epsilon')
       if type(eps) not in (int,float) or not 0<eps<=.01: return False
       weights=row.get('weights')
@@ -278,6 +281,8 @@ def valid_plan(case,meta,data):
         if not isinstance(s,dict) or s!=dict(file=name,shape=[64],dtype='FLOAT16') or not file(name,256): return False
     elif kind=='wide_matmul':
       if ops!=['MatMul'] or len(a)!=2 or len(b)!=1: return False
+      if any(specs[x]['dtype']!='FLOAT16' or not 2<=len(specs[x]['shape'])<=4 for x in a+b): return False
+      if specs[a[0]]['shape'][-1]!=specs[a[1]]['shape'][-2]: return False
     else: return False
     available.update(b); covered.extend(indices)
   if covered!=meta['indices'] or available!=set(ins)|set(outs) or not any(r['kind']=='wide_matmul' for r in plan): return False
