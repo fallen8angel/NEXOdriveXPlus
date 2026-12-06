@@ -57,6 +57,11 @@ class HudTx:
     produced = now
     if kind == P.Msg.HUD:
       produced = json.loads(raw)['sent']
+      # An active item with zero bytes written is still replaceable. Do
+      # not hold an older HUD in front of the newest snapshot or a STATE.
+      if self.active is not None and self.active['kind'] == kind and self.active['offset'] == 0:
+        self.active = None
+        self.status['tx_coalesced'] += 1
       old = len(self.queue)
       self.queue = [item for item in self.queue if item['kind'] != kind]
       self.status['tx_coalesced'] += old - len(self.queue)
@@ -70,6 +75,25 @@ class HudTx:
     if kind == P.Msg.STATE_REQ:
       self.state_wire = {'seq': seq, 'state': 'queued', 'at': now}
       self.status['state_wire'] = dict(self.state_wire)
+
+  def prepare_state(self):
+    """Reserve a control poll under sustained backpressure, without reordering bytes."""
+    if self.idle:
+      return True
+    items = ([self.active] if self.active is not None else []) + self.queue
+    if (self.active is not None and self.active['offset'] != 0
+        or any(item['kind'] == P.Msg.STATE_REQ for item in items)):
+      return False
+    # A short normal burst should finish without losing HUD or media.
+    if self.clock() - items[0]['queued'] < .1:
+      return False
+    # Every discarded frame is wholly unsent. Later sequence numbers may
+    # skip these frames; a partially written message must finish or close.
+    for item in items:
+      self._drop_unsent(item)
+    self.active, self.queue = None, []
+    self.status['state_backpressure_skips'] = self.status.get('state_backpressure_skips', 0) + len(items)
+    return True
 
   def _drop_unsent(self, item):
     self.status['tx_dropped'] += 1
