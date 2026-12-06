@@ -450,6 +450,36 @@ def ssh(target, command, timeout=30):
               '-o', 'ServerAliveCountMax=3', '--', target, command], timeout)
 
 
+def transient_link_error(error):
+  """Retry only clear transport interruption, not auth, integrity or remote commands."""
+  if isinstance(error, subprocess.TimeoutExpired):
+    return True
+  if not isinstance(error, UpdateError):
+    return False
+  message = str(error).lower()
+  if any(word in message for word in ('permission denied', 'publickey', 'host key',
+                                      'checksum', 'sha256', 'no space', 'not a directory')):
+    return False
+  return any(word in message for word in ('connection timed out', 'connection reset',
+    'connection closed', 'connection refused', 'broken pipe', 'no route to host',
+    'network is unreachable', 'lost connection', 'operation timed out'))
+
+
+def retry_before_install(operation, on_retry=None):
+  """Bounded retry of a caller-reviewed read-only or staged transfer operation."""
+  for attempt in range(1, 4):
+    require_parked()
+    try:
+      return operation()
+    except (UpdateError, subprocess.TimeoutExpired) as error:
+      if attempt == 3 or not transient_link_error(error):
+        raise
+      delay = 2 * attempt
+      if on_retry is not None:
+        on_retry(attempt + 1, delay)
+      time.sleep(delay)
+
+
 def download(url, dest, limit, progress=None):
   req = Request(url, headers={'User-Agent': 'NEXO-HUD-Protected-Updater/1'})
   total = 0
@@ -648,7 +678,9 @@ def apply(target, commit, *, on_progress=None):
     storage = None
     try:
       require_parked()
-      installed = ssh(target, 'cat /opt/carrot-jetlink/current/SOURCE_COMMIT', timeout=20).strip()
+      installed = retry_before_install(lambda: ssh(target, 'cat /opt/carrot-jetlink/current/SOURCE_COMMIT', timeout=20),
+        lambda attempt, delay: status('checking', commit=commit, retry_attempt=attempt, retry_delay_s=delay,
+                                     detail='SSH 버전 조회 재시도')).strip()
       if not SHA.fullmatch(installed):
         raise UpdateError('젯슨 설치 버전을 검증할 수 없습니다.')
       info = select_release_info(installed)
@@ -665,7 +697,9 @@ def apply(target, commit, *, on_progress=None):
         # long transfer. A reachable USB carrier alone is not SSH proof.
         status('checking_jetson_ssh', commit=commit)
         try:
-          ssh(target, 'true', timeout=20)
+          retry_before_install(lambda: ssh(target, 'true', timeout=20),
+            lambda attempt, delay: status('checking_jetson_ssh', commit=commit, retry_attempt=attempt,
+                                         retry_delay_s=delay, detail='SSH 연결 재확인'))
         except UpdateError as error:
           raise UpdateError('젯슨 SSH 연결이 확인되지 않았습니다. USB-NCM 연결 및 인증 상태를 점검해 주세요.') from error
         require_parked()
@@ -675,7 +709,13 @@ def apply(target, commit, *, on_progress=None):
         storage = remote_storage(target, folder, commit)
         status('transferring', commit=commit, storage=storage)
         require_parked()
-        scp_files(target, folder, remote)
+        def transfer():
+          remote_check(target, remote)
+          require_parked()
+          scp_files(target, folder, remote)
+        # Re-send the same locally verified staging files; never retry install.
+        retry_before_install(transfer, lambda attempt, delay: status('transferring', commit=commit,
+          storage=storage, retry_attempt=attempt, retry_delay_s=delay, detail='통신 중단 · 검증된 파일 다시 전송'))
         require_parked()
         status('preflight', commit=commit)
         remote_preflight(target, remote, digest)
@@ -696,8 +736,11 @@ def apply(target, commit, *, on_progress=None):
         previous = {}
       failed_stage = previous.get('stage') if previous.get('commit') == commit else None
       code, advice, retry_safe = classify_failure(failed_stage, error)
-      status('failed', commit=commit, failed_stage=failed_stage,
-                    failure_code=code, advice=advice, retry_safe=retry_safe,
+      # SSH loss after dispatch is not proof the detached installer failed.
+      # Keep the management lockout until the remote result is reconciled.
+      uncertain = failed_stage in ('installing', 'verifying') and code not in ('UPDATE_LOCK_BUSY', 'INSTALL_ROLLBACK')
+      status('unknown' if uncertain else 'failed', commit=commit, failed_stage=failed_stage,
+                    failure_code=code, advice=advice, retry_safe=False if uncertain else retry_safe,
                     storage=storage,
                     detail=(type(error).__name__ + ': ' + str(error))[-700:])
       raise
