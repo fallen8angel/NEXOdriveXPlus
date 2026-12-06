@@ -1,6 +1,5 @@
 """Bounded CPU-only Light speed 2 Part B probes. No engine publication."""
 from collections import Counter
-from pathlib import Path
 import gc
 import math
 
@@ -146,8 +145,9 @@ def compare_trace(stage):
   controls = whole.get('control_exact') is True and right.get('control_exact') is True
   rows = [{**row, 'metric': observed[row['port']['name']]} for row in plan['probes']]
   first = next((row for row in rows if not row['metric']['passed']), None)
-  # Only propose an isolated arithmetic experiment after exact public-output controls.
-  candidate = first if controls and first and first['promotion_candidate'] else None
+  # A sampled divergence need not be the root cause. Experiment only on an
+  # observed failing, supported operator after exact public-output controls.
+  candidate = next((row for row in rows if not row['metric']['passed'] and row['promotion_candidate']), None) if controls else None
   return {'controls_exact': controls, 'probes': rows,
           'first_sampled_outside': first if controls else None, 'promotion_candidate': candidate,
           'first_actual_divergent_node_confirmed': False, 'exhaustive_trace': False,
@@ -234,11 +234,14 @@ def promotion_replay(stage, spec, frames, progress):
           'gpu_build_authorized': False, 'production_activation_allowed': False}
 
 
-def report(trace, promotion):
+def report(trace, promotion, native=None):
   first = trace.get('first_sampled_outside')
+  native = native or {}
   return {'controls_exact': trace.get('controls_exact') is True, 'sampled_first': first,
           'probe_count': len(trace.get('probes', [])), 'exact_first_node_confirmed': False,
           'promotion_tested': promotion.get('tested') is True,
+          'native_same_input_outside': (native.get('right_with_anchor_boundary') or {}).get('outside_tolerance'),
+          'native_recurrent_outside': (native.get('independent_recurrence_vs_raw') or {}).get('outside_tolerance'),
           'promotion_recurrent_outside': (promotion.get('recurrent') or {}).get('outside_tolerance'),
           'promotion_same_input_outside': (promotion.get('same_input') or {}).get('outside_tolerance'),
           'gpu_build_authorized': False, 'production_activation_allowed': False}
