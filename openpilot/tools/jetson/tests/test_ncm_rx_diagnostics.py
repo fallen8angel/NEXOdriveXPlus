@@ -101,3 +101,65 @@ def test_preflight_preserves_existing_guard_failure():
     split.stable_link_preflight(check, {}, report)
   assert report['split_link_preflight']['state'] == 'blocked'
   assert report['split_link_preflight']['reason'] == 'guard_interrupted'
+
+
+def sample(host, stamp, rx, tx, **extra):
+  return {'state': 'observed', 'host': host, 'boot_id': 'a' * 36,
+          'interface': 'usb0' if host == 'comma' else 'enx1234', 'interface_index': 4,
+          'carrier': '1', 'sample_mono': stamp, 'totals': {'rx_errors': rx, 'tx_dropped': tx}, **extra}
+
+
+def test_paired_counter_deltas_do_not_require_common_clock_or_assert_cause():
+  before = {'comma': sample('comma', 1000, 0, 134), 'jetson': sample('jetson', 30, 4228, 0)}
+  after = {'comma': sample('comma', 1002, 0, 136), 'jetson': sample('jetson', 32, 4253, 0)}
+  row = diag.paired_interval(before, after)
+  assert row['relation'] == 'both_increased'
+  assert row['comma']['delta']['tx_dropped'] == 2
+  assert row['jetson']['delta']['rx_errors'] == 25
+  assert row['root_cause_confirmed'] is False
+  assert row['packet_loss_rate_verified'] is False
+  after['comma']['totals']['tx_dropped'] = 134
+  assert diag.paired_interval(before, after)['relation'] == 'jetson_rx_error_only'
+  after['comma']['boot_id'] = 'b' * 36
+  assert diag.paired_interval(before, after)['relation'] == 'not_comparable'
+
+
+def test_counter_deltas_reject_reset_gap_and_device_change():
+  before = sample('jetson', 30, 4228, 0, usb_device='first')
+  assert diag.counter_delta(before, sample('jetson', 32, 1, 0, usb_device='first'))['state'] == 'counter_reset'
+  assert diag.counter_delta(before, sample('jetson', 32, 4253, 0, usb_device='second'))['state'] == 'not_comparable'
+  assert diag.counter_delta(before, sample('jetson', 90, 4253, 0, usb_device='first'))['state'] == 'not_comparable'
+  after = sample('jetson', 32, 4253, 0, usb_device='first')
+  del after['totals']['tx_dropped']
+  assert diag.counter_delta(before, after)['state'] == 'incomplete'
+
+
+def test_quality_summary_does_not_confuse_carrier_with_data_integrity(monkeypatch):
+  monkeypatch.setattr(diag.time, 'monotonic', lambda: 100.)
+  receipt = {'state': 'ready', 'carrier': '1', 'data_counters': {
+    'state': 'rx_errors_increasing', 'sample_mono': 98., 'usb_parameters': {'speed': '480'}},
+    'boot_wait_observed_s': {'waiting_usb': 32.7}, 'carrier_loss_observations': 1,
+    'data_error_history': [{'delta': {'rx_errors': 25}}, {'delta': {'rx_errors': 2}}]}
+  row = diag.quality_summary(receipt)
+  assert row['state'] == 'degraded'
+  assert row['recent_rx_error_delta_sum'] == 27
+  assert row['startup_wait_observed_s'] == 32.7
+  assert row['root_cause_confirmed'] is False
+  receipt['data_counters']['sample_mono'] = 80.
+  assert diag.quality_summary(receipt)['state'] == 'unconfirmed'
+
+
+def test_paired_observation_stops_without_verified_offroad(monkeypatch):
+  monkeypatch.setattr(diag, 'comma_sample', lambda *_: {'offroad_allowed': False})
+  monkeypatch.setattr(diag, 'snapshot', lambda *_a, **_k: pytest.fail('should not sample'))
+  row = diag.paired_observation('comma@192.168.100.127')
+  assert row['state'] == 'blocked'
+  assert row['samples'] == []
+  with pytest.raises(ValueError):
+    diag.paired_observation('comma@192.168.100.127', samples=100)
+
+
+def test_remote_script_compiles_and_does_not_modify_settings():
+  compile(diag.COMMA_SAMPLE, '<remote-read-only>', 'exec')
+  assert '.lstat()' in diag.COMMA_SAMPLE
+  assert '.write_text(' not in diag.COMMA_SAMPLE

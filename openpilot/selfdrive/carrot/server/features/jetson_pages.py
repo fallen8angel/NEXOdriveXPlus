@@ -1000,7 +1000,9 @@ $('offroadSystem').onclick=async()=>{
       'APT RAM 정리 · '+({not_needed:'정리 불필요',package_manager_present:'패키지 관리자 실행 중',packagekit_busy:'PackageKit 작업 중',packagekit_unconfirmed:'PackageKit 상태 미확인',packagekit_quit_requested:'유휴 PackageKit 종료 요청 · 다음 검사 대기',apt_busy:'APT 잠금 사용 중',lock_or_cache_unconfirmed:'잠금 또는 캐시 검증 불가',reclaim_incomplete:'일부 정리 후 중단',reclaimed:'정리 완료',below_reclaim_threshold:'회수 대상 부족',no_volatile_apt_cache:'RAM 내 APT 파일 없음 · 다른 메모리 원인 확인',volatile_cache_incomplete:'APT RAM 디렉터리 일부 미확인'}[d.apt_pressure?.state]||d.apt_pressure?.state||'미확인')+' · 회수 '+(Number.isFinite(d.apt_pressure?.removed_bytes)?(d.apt_pressure.removed_bytes/1048576).toFixed(1)+' MiB':'미확인')+(d.apt_pressure?.error?' · '+d.apt_pressure.error:''),
       'AI 시작 RAM 관측 · APT 검사 시점 부족분 '+(Number.isFinite(d.apt_pressure?.shortfall_bytes)?(d.apt_pressure.shortfall_bytes/1048576).toFixed(1)+' MiB':'미확인')+' · 검사 '+(d.apt_pressure?.age_s??'미확인')+'초 전 (실제 AI 시작 전 별도 안전 검증 필요)',
       'N16 CPU · '+cpu.state+' · '+(cpu.frames_completed??'미확인')+'/140 · 정확도 통과 '+yes(cpu.verified)];
-    const commaNcm=d.comma_ncm_diagnostics, jetsonDriver=n.driver_diagnostics;
+    const commaNcm=d.comma_ncm_diagnostics, jetsonDriver=n.driver_diagnostics, quality=n.quality_summary;
+    lines.push('USB-NCM 데이터 품질 · '+({degraded:'수신 오류 증가 · 연결 정상과 별개',no_new_rx_errors_observed:'이번 구간 신규 RX 오류 없음 · 장기 안정성 미검증',unconfirmed:'미확인'}[quality?.state]||'미확인')+' · 최근 오류 관측 합계 '+(quality?.recent_rx_error_delta_sum??'미확인')+' · 원인 및 손실률 미확정',
+      '부팅 USB 대기 '+(quality?.startup_wait_observed_s??'미확인')+'초 · 협상 속도 '+(quality?.usb_speed_mbps??'미확인')+' Mbps (속도 자체는 원인 증거 아님)');
     lines.push('콤마4 USB TX 오류 / Drop '+(commaNcm?.totals?.tx_errors??'미확인')+' / '+(commaNcm?.totals?.tx_dropped??'미확인')+' · RX 오류 '+(commaNcm?.totals?.rx_errors??'미확인'),
       '젯슨 USB TX 오류 / Drop '+(n.data_counters?.totals?.tx_errors??'미확인')+' / '+(n.data_counters?.totals?.tx_dropped??'미확인'),
       'USB 장치·상위 허브 '+JSON.stringify(n.data_counters?.usb_topology||[]),

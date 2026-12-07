@@ -742,7 +742,7 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
             for pattern,rows in diag['local'].items()}
       research[key]=item
   research['light2_memory_comparison'] = compare_saved_light2(catalog.get('recorded_trials', {}))
-  from openpilot.tools.jetson.ncm_rx_diagnostics import snapshot as ncm_rx_snapshot
+  from openpilot.tools.jetson.ncm_rx_diagnostics import snapshot as ncm_rx_snapshot, quality_summary
   ncm_driver = ncm_rx_snapshot('jetson', network, driver=True) if network_age is not None and network_age < 5 else None
   return {'ok': True, 'jetson_version': installed_source_commit(root), 'read_only': True,
           'comma_research': research,
@@ -760,6 +760,7 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
                   'data_counters': network.get('data_counters') if network_age is not None and network_age < 8 else None,
                   'data_error_history': network.get('data_error_history') if network_age is not None and network_age < 8 else None,
                   'driver_diagnostics': ncm_driver,
+                  'quality_summary': quality_summary(network),
                   'worker_sha256': network.get('worker_sha256') if network_age is not None and network_age < 8 else None,
                   'worker_pid': network.get('worker_pid') if network_age is not None and network_age < 8 else None,
                   'worker_revision_matches_installed': worker_match},
