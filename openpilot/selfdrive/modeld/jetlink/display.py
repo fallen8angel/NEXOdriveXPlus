@@ -8,6 +8,7 @@ shared transport rather than continuing on a partially written stream.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -40,6 +41,7 @@ STANDALONE_HUD_POLL_S = .02
 HUD_WORKER_CONNECTED_PERIOD_S = .075
 HUD_WORKER_IDLE_PERIOD_S = .1
 HUD_SNAPSHOT_NICE = 12  # Still below normal-priority vehicle tasks.
+STANDALONE_STALL_S = 10.  # Parked-only recovery, not a display freshness lease.
 
 
 def snapshot_worker_period(hud_connected):
@@ -154,7 +156,13 @@ class DisplayPublisher:
       self.close()
       raise
 
-  def packet(self, now):
+  def packet(self, now, *, clock=None):
+    # Carrot hud_protocol.Publisher samples monotonic time after reading the
+    # atomic packet. Apply that race fix only to the isolated display owner.
+    standalone = getattr(self, 'standalone', False)
+    if standalone:
+      self.status['snapshot_file_mono'] = None
+      self.status['snapshot_file_observed_mono'] = None
     if self.process.poll() is not None:
       self.status['display_error'] = 'HUD snapshot worker stopped · inference continues'
       return None
@@ -164,6 +172,11 @@ class DisplayPublisher:
       if not HEADER.size < len(raw) <= HUD_LIMIT + HEADER.size:
         return None
       stamp, = HEADER.unpack_from(raw)
+      if clock is not None:
+        now = clock()
+      if standalone and math.isfinite(stamp) and 0 <= stamp <= now:
+        self.status['snapshot_file_mono'] = stamp
+        self.status['snapshot_file_observed_mono'] = now
       if stamp <= self.last_sent or not 0 <= now - stamp < .3:
         self.status['snapshot_drop_age_s'] = max(0., now - stamp)
         return None
@@ -202,7 +215,8 @@ class DisplayPublisher:
           self.hud_connected = connected
         except OSError:
           pass  # Only the display worker reads this marker, never controls.
-      raw = self.packet(started)
+      raw = (self.packet(started, clock=clock) if getattr(self, 'standalone', False)
+             else self.packet(started))
       prepared = clock()
       self.status['hud_prepare_ms'] = (prepared - started) * 1000
       # Only the separate Display Only process may prepare outside the wire
@@ -236,26 +250,59 @@ class DisplayPublisher:
       client.t.send(P.Msg.NAVI_MEDIA, client._next_seq(), [packet], timeout=remaining)
       self.status['last_navi_tx_mono'] = clock()
 
+  def stalled_snapshot(self, now):
+    """Require a recent observation of an actual stale packet, not TCP delay."""
+    stamp = self.status.get('snapshot_file_mono')
+    observed = self.status.get('snapshot_file_observed_mono')
+    if not (type(stamp) in (int, float) and type(observed) in (int, float)
+            and 0 <= now - observed < 1 and 0 <= stamp <= observed
+            and now - stamp >= STANDALONE_STALL_S):
+      return False
+    try:
+      with self.path.open('rb') as src:
+        raw = src.read(HEADER.size + 1)
+      return len(raw) == HEADER.size + 1 and HEADER.unpack_from(raw)[0] == stamp
+    except (OSError, struct.error):
+      return False
+
   def recover_snapshot(self, now):
     """Only the optional NCM owner calls this; never restart the transport/GPU."""
+    reason = 'worker_exited'
     if self.process.poll() is None:
-      stamp = self.status.get('hud_produced_mono')
-      if stamp is not None and 0 <= now - stamp < .3:
-        self.worker_healthy_since = self.worker_healthy_since or now
-        if now - self.worker_healthy_since >= 30:
-          self.worker_attempts = 0
-      else:
+      if (getattr(self, 'standalone', False) and now >= self.worker_retry_at
+          and self.stalled_snapshot(now)
+          and getattr(self, 'live_restart_allowed', lambda: False)()):
+        # Use existing owned-child shutdown. Do not replace a child that
+        # failed to exit; preserve media, network and inference owners.
+        reason = 'verified_stale_snapshot'
         self.worker_healthy_since = None
-      return
+        self.status['snapshot_restart_reason'] = reason
+        self.worker_retry_at = now + min(60, 2 ** min(self.worker_attempts + 1, 6))
+        if not stop_process(self.process):
+          self.status['display_error'] = 'HUD snapshot shutdown pending'
+          return
+      else:
+        stamp = self.status.get('hud_produced_mono')
+        if stamp is not None and 0 <= now - stamp < .3:
+          self.worker_healthy_since = self.worker_healthy_since or now
+          if now - self.worker_healthy_since >= 30:
+            self.worker_attempts = 0
+        else:
+          self.worker_healthy_since = None
+        return
     self.worker_healthy_since = None
-    # Do not permanently disable the HUD snapshot producer after three
-    # crashes. Bound retries to at most one per minute during persistent
-    # failure; inference and the USB owner remain untouched.
-    if now < self.worker_retry_at:
+    from openpilot.tools.jetson.process import children_reaping
+    if children_reaping():
+      return
+    # A successful stale-worker stop has already reserved a retry window.
+    if reason == 'worker_exited' and now < self.worker_retry_at:
       return
     self.worker_attempts += 1
     self.worker_retry_at = now + min(60, 2 ** min(self.worker_attempts, 6))
     self.status['snapshot_restart_attempts'] = self.worker_attempts
+    self.status['snapshot_restart_reason'] = reason
+    for key in ('hud_produced_mono', 'snapshot_file_mono', 'snapshot_file_observed_mono'):
+      self.status.pop(key, None)
     try:
       self.path.unlink(missing_ok=True)
       self.process = subprocess.Popen(
