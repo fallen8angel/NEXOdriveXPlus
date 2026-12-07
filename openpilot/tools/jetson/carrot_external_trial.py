@@ -640,6 +640,7 @@ def main():
   mode.add_argument('--split-gpu-trial', action='store_true', help='Cut-340 private CPU parity, independent builds and three-frame GPU replay')
   mode.add_argument('--upstream-audit', action='store_true', help='Compare upstream release and native runtime before custom split research; read-only')
   mode.add_argument('--inventory-plans', action='store_true', help='Read-only local DATA cache inventory; no TensorRT load')
+  mode.add_argument('--reviewed-plan-audit', metavar='RELATIVE_PLAN', help='Check independent producer metadata and size only; no engine load')
   mode.add_argument('--reviewed-plan', metavar='RELATIVE_PLAN', help='Isolated replay of an independently attested plan')
   mode.add_argument('--upstream-workspace', action='store_true', help='OPT3 cold build with vendor adaptive workspace, then 3 and 140 frames')
   mode.add_argument('--native-builder', action='store_true', help='Build from upstream 7c6be06a in private DATA, validate then retain the research candidate')
@@ -651,11 +652,20 @@ def main():
   args = parser.parse_args()
   if args.tactic128 and (args.stage_model or args.parser_memory_only or args.seeded_timing_cache or args.timing_cache_pair or args.frames != 3):
     parser.error('--tactic128 requires a three-frame offline trial')
-  if bool(args.reviewed_plan) != bool(args.provenance_sha256):
-    parser.error('--reviewed-plan requires --provenance-sha256')
-  if args.tactic128 and (args.upstream_audit or args.inventory_plans or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.heap_trim_build or args.split_cpu_only or args.split_gpu_trial or args.split_diagnose or args.split_partb or args.split_refine or args.split_window or args.split_three):
+  if bool(args.reviewed_plan or args.reviewed_plan_audit) != bool(args.provenance_sha256):
+    parser.error('--reviewed-plan or --reviewed-plan-audit requires --provenance-sha256')
+  if args.tactic128 and (args.upstream_audit or args.inventory_plans or args.reviewed_plan_audit or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.heap_trim_build or args.split_cpu_only or args.split_gpu_trial or args.split_diagnose or args.split_partb or args.split_refine or args.split_window or args.split_three):
     parser.error('Conflict with --tactic128')
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
+  if args.reviewed_plan_audit:
+    from openpilot.tools.jetson.carrot_external_plan import audit_reviewed
+    from openpilot.tools.jetson.carrot_external_stage import protected_data
+    if guard() is not True:
+      raise RuntimeError('Verified Offroad and external AI OFF required')
+    protected_data(ROOT)
+    _, spec = trial_spec()
+    print(json.dumps(audit_reviewed(ROOT, spec, args.reviewed_plan_audit, args.provenance_sha256), indent=2))
+    return 0
   if args.upstream_audit:
     from openpilot.tools.jetson.carrot_external_catalog import upstream_comparison
     from openpilot.tools.jetson.carrot_external_stage import protected_data
