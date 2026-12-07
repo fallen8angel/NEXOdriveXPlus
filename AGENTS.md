@@ -9,6 +9,21 @@
   adapting another candidate. The operating NEXO model, Display Only, CAN and HUD gates are independent.
   See `docs/jetson_carrot_external_ai.md` for the catalog comparison and protected offline procedure.
 
+# Upstream reuse policy (owner direction, 2026-12-07)
+
+- For all XPlus changes, first inspect the current Carrot implementation and reuse the verified
+  model, runtime, TensorRT/Jetlink transport, optimization and update technology when compatible.
+  Record exact source commit and reused file identities; make only the minimum NEXO FE adaptation.
+  Implement new code only for unsupported functionality or evidenced incompatibility.
+- Preserve NEXO-specific HUD, hydrogen information, 7000 protected updater and all safety gates.
+  Do not weaken resource/Offroad guards or numerical acceptance to imitate upstream results.
+- Light Speed 2: prioritize a compatible independently attested whole-model engine and the
+  existing reviewed import path. Previous native and native-prepatch builds stopped at the
+  2 GiB guard. Do not repeat an unchanged failed build without new evidence; retain custom
+  2/3-stage research as fallback, not the default. See docs/nexo_carrot_cache_reuse_20261207.md.
+- Each change report must separate reused upstream technology, minimal adaptations, new code,
+  source/CI/deployment/device validation, remaining blockers and next priorities.
+
 # Historical N16 baseline
 
 - User's explicit direction (2026-11-20): For future NEXOdriveXPlus Jetson AI work,
