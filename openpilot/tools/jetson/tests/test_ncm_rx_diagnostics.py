@@ -163,3 +163,44 @@ def test_remote_script_compiles_and_does_not_modify_settings():
   compile(diag.COMMA_SAMPLE, '<remote-read-only>', 'exec')
   assert '.lstat()' in diag.COMMA_SAMPLE
   assert '.write_text(' not in diag.COMMA_SAMPLE
+
+
+def test_session_health_never_confuses_reconnected_with_stable():
+  network = {'state': 'ready', 'carrier': '1', 'updated': 169.,
+             'data_counters': {'state': 'rx_errors_increasing', 'sample_mono': 169.}}
+  display = {'state': 'connected', 'updated': 169.8, 'transport': 'ncm-tcp',
+             'connection_anomalies': 22, 'transport_recoveries': 22,
+             'source_state': {'reason': 'snapshot_producer_stalled'},
+             'diagnostic_events': [
+               {'at': 164., 'state': 'retrying', 'previous': 'connected',
+                'error': 'NCM display idle timeout', 'usb_link': {'carrier': '1'}},
+               {'at': 158., 'state': 'retrying', 'previous': 'connected',
+                'error': 'NCM receive failed: Connection reset by peer'},
+               {'at': 100., 'state': 'retrying', 'previous': 'connected',
+                'error': 'old fault'},
+               {'at': 180., 'state': 'retrying', 'previous': 'connected',
+                'error': 'future fault'}]}
+  row = diag.session_health(network, display, now=170.)
+  assert row['state'] == 'degraded'
+  assert row['recent_retry_count'] == 2
+  assert row['rx_error_increase'] is True
+  assert row['producer_stall_reported'] is True
+  assert row['root_cause_confirmed'] is False
+  assert diag.session_health(network, display, now=180.)['state'] == 'unconfirmed'
+  network['data_counters']['state'] = 'no_new_rx_errors'
+  display['diagnostic_events'] = []
+  display['source_state'] = {}
+  assert diag.session_health(network, display, now=170.)['state'] == 'observed_without_recent_fault'
+  network['carrier'] = '0'
+  assert diag.session_health(network, display, now=170.)['state'] == 'link_unavailable'
+
+
+def test_version_mismatch_is_not_root_cause():
+  assert diag.version_relation('a'*40, 'a'*40)['state'] == 'match'
+  row = diag.version_relation('a'*40, 'b'*40)
+  assert row['state'] == 'mismatch'
+  assert row['root_cause_confirmed'] is False
+  assert diag.version_relation(None, 'b'*40)['state'] == 'unconfirmed'
+  assert diag.version_relation('x'*40, 'x'*40)['state'] == 'unconfirmed'
+  assert 'USB_ICL/force_active' in diag.COMMA_SAMPLE
+  assert '.write_text(' not in diag.COMMA_SAMPLE
