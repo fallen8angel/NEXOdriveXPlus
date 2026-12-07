@@ -87,3 +87,65 @@ def test_producer_metadata_audit_never_claims_plan_verified(tmp_path):
   p.write_bytes(b'changed size')
   with pytest.raises(ValueError, match='size mismatch'):
     plan.audit_reviewed(tmp_path, spec, rel, pin)
+
+
+def test_signed_runtime_manifest_exact_pin_and_tampering():
+  from openpilot.tools.jetson import carrot_external_bundle as bundle
+  _, spec = catalog.candidate('light-speed-2')
+  manifest = bundle.manifest_for(spec)
+  assert manifest['source_commit'] == native.UPSTREAM
+  with pytest.raises(ValueError):
+    bundle.verify_signature({**manifest, 'source_commit': 'a' * 40})
+  with pytest.raises(ValueError):
+    bundle.manifest_for({**spec, 'nbytes': 1})
+
+
+def runtime_archive(rows):
+  import io
+  import tarfile
+  raw = io.BytesIO()
+  with tarfile.open(fileobj=raw, mode='w:gz') as archive:
+    for name, payload in rows:
+      data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+      item = tarfile.TarInfo(name)
+      item.size = len(data)
+      archive.addfile(item, io.BytesIO(data))
+  raw.seek(0)
+  return raw
+
+
+def test_runtime_archive_inventory_never_loads_plan():
+  from openpilot.tools.jetson import carrot_external_bundle as bundle
+  _, spec = catalog.candidate('light-speed-2')
+  manifest = bundle.manifest_for(spec)
+  rows = [(bundle.SOURCE, native.UPSTREAM.encode()), (bundle.SELECTED, spec),
+          (bundle.STORAGE, {'protected_storage_format': 1}), ('test/fake.plan', b'not executable')]
+  result = bundle.inspect_archive(runtime_archive(rows), manifest, spec)
+  assert result['plan_member_count'] == 1
+  assert result['plan_members'][0]['load_authorized'] is False
+  assert not result['extracted'] and not result['deserialized']
+  assert not result['gpu_inference_verified'] and not result['production_activation_allowed']
+  assert bundle.inspect_archive(runtime_archive(rows[:-1]), manifest, spec)['plan_member_count'] == 0
+  for extra in [('../escape.plan', b'x'), (bundle.SOURCE, b'duplicate')]:
+    with pytest.raises(ValueError, match='Unsafe or excessive'):
+      bundle.inspect_archive(runtime_archive(rows + [extra]), manifest, spec)
+  with pytest.raises(ValueError, match='model contract'):
+    bundle.inspect_archive(runtime_archive([(bundle.SOURCE, native.UPSTREAM.encode()),
+      (bundle.SELECTED, {'sha256': spec['sha256'], 'nbytes': spec['nbytes']}),
+      (bundle.STORAGE, {'protected_storage_format': 1})]), manifest, spec)
+
+
+def test_reset_evidence_does_not_assign_cause(tmp_path):
+  assert catalog.reset_evidence(tmp_path)['available'] is False
+  (tmp_path / 'console-ramoops-0').write_text(
+    '[322.455118] nvgpu: PMU wait timeout expired.\n[322.456702] reboot: Restarting system\n')
+  result = catalog.reset_evidence(tmp_path)
+  assert result['gpu_pmu_timeout_observed'] and result['kernel_restart_observed']
+  assert result['pmu_precedes_restart_in_console']
+  assert result['reboot_cause_confirmed'] is False
+
+
+def test_bundle_audit_requires_offroad_before_any_access(tmp_path):
+  from openpilot.tools.jetson import carrot_external_bundle as bundle
+  with pytest.raises(RuntimeError, match='Offroad'):
+    bundle.audit_bundle(tmp_path, lambda: False, {})
