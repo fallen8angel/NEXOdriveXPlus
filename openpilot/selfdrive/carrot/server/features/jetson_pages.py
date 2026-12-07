@@ -1213,7 +1213,8 @@ $('offroadSystem').onclick=async()=>{
         if(detail.missing_counters?.length)lines.push('누락된 카운터: '+detail.missing_counters.join(', '));
         lines.push('유효성 보호 기준 '+(detail.max_age_s??5)+'초 · 주행 적용 금지');
       }
-      if(r?.split_checkpoint)lines.push('CPU 연구 이어하기 · 재사용 '+(r.split_checkpoint.reused_roles?.length??0)+'개 · 신규 저장 '+(r.split_checkpoint.new_saved_roles?.length??0)+'개 · 안전 검사 별도 수행');
+      if(r?.split_checkpoint)lines.push('CPU 연구 이어하기 · 재사용 '+(r.split_checkpoint.reused_roles?.length??0)+'개 · 신규 저장 '+(r.split_checkpoint.new_saved_roles?.length??0)+'개 · 기존 기록 '+(r.split_checkpoint.identity_status??'미확인')+' · 안전 검사 별도 수행');
+      if(r?.three_attribution?.diagnostic_coverage_complete===false)lines.push('내부 진단 일부 미측정 또는 예외 · 수치 일치 및 GPU 승인 아님');
       if(r?.three_attribution)lines.push((r.three_attribution.partial?'중단 전 부분 측정 · ':'')+'3분할·Add437·중간 구간 및 Cast 비교 '+JSON.stringify(r.three_attribution)+' · GPU 승인 아님');
       if(r?.window_attribution)lines.push('분할 후보 및 연속 FP32 연산 '+JSON.stringify(r.window_attribution)+' · GPU 승인 아님');
       if(r?.refine_attribution)lines.push('개별 노드 및 분할 후보 '+JSON.stringify(r.refine_attribution)+' · GPU 승인 아님');
