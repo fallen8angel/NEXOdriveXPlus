@@ -8,10 +8,10 @@ from pathlib import Path
 from openpilot.tools.jetson.carrot_external_split import (
   CUT, NODE_COUNT, PATCHED_SHA, SplitReplay, checked_half, extract_graph, fixed_port, partition_contract,
 )
-from openpilot.tools.jetson.carrot_external_split_diagnose import call, metrics, public_ports, public_values, summary
+from openpilot.tools.jetson.carrot_external_split_diagnose import call, metrics, normalize, public_ports, public_values, summary
 from openpilot.tools.jetson.carrot_external_partb import PROMOTABLE, promote_node
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
-from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import digest, load_arrays, save_arrays, POLICY
+from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import digest, load_arrays, save_arrays, ort_dtype, POLICY
 
 CUTS = (350, 425, 426, 427)
 WINDOW_CUTS = tuple(range(426, 436))
@@ -312,6 +312,62 @@ def select_port(graph, index, cut):
   return None
 
 
+def internal_probe_value(port, value):
+  """Describe a scratch-only internal output; never relax input/public output checks."""
+  import numpy as np
+  dtype = ort_dtype(port.type)
+  valid = (value.dtype == dtype and list(value.shape) == list(port.shape)
+           and 0 < value.nbytes <= MAX_PROBE_BYTES)
+  detail = {'name': port.name, 'expected_dtype': str(dtype), 'actual_dtype': str(value.dtype),
+            'expected_shape': list(port.shape), 'actual_shape': list(value.shape),
+            'elements': int(value.size), 'contract_valid': bool(valid)}
+  if not valid:
+    return None, detail
+  detail.update(nan_count=int(np.count_nonzero(np.isnan(value))),
+                positive_inf_count=int(np.count_nonzero(np.isposinf(value))),
+                negative_inf_count=int(np.count_nonzero(np.isneginf(value))))
+  return value.copy(), detail
+
+
+def call_internal_probe(session, available, name):
+  """All original outputs and inputs retain the existing strict finite contract."""
+  feeds = {p.name: normalize(p, available[p.name]) for p in session.get_inputs()}
+  original, selected, detail = {}, None, None
+  for port, value in zip(session.get_outputs(), session.run(None, feeds), strict=True):
+    if port.name == name:
+      if detail is not None:
+        raise ValueError('Duplicate internal probe output')
+      selected, detail = internal_probe_value(port, value)
+    else:
+      original[port.name] = normalize(port, value)
+  if detail is None:
+    raise ValueError('Missing internal probe output')
+  return original, selected, detail
+
+
+def compare_internal_probe(cut, index, name, values, details):
+  """Keep exceptional internal evidence distinct from valid finite parity."""
+  import numpy as np
+  base = {'probe_contracts': details, 'metric': None}
+  if not all(d.get('contract_valid') is True for d in details.values()):
+    return {**base, 'state': 'unsupported_probe_contract', 'reason': 'internal_shape_dtype_or_size'}
+  a, b = values['whole'], values['right']
+  if np.isfinite(a).all() and np.isfinite(b).all():
+    return {**base, 'state': 'measured', 'metric': metrics({name: a}, {name: b})[name]}
+  if ((cut, index, name) == (427, 528, 'masked_fill')
+      and all(d['nan_count'] == d['positive_inf_count'] == 0 for d in details.values())):
+    ma, mb = np.isneginf(a), np.isneginf(b)
+    finite = np.isfinite(a) & np.isfinite(b)
+    return {**base, 'state': 'masked_probe_observed',
+            'reason': 'negative_infinity_observed_in_internal_probe_only',
+            'mask_positions_equal': bool(np.array_equal(ma, mb)),
+            'mask_position_mismatches': int(np.count_nonzero(ma != mb)),
+            'joint_finite_elements': int(np.count_nonzero(finite)),
+            'finite_subset_metric': metrics({name: a[finite]}, {name: b[finite]})[name] if finite.any() else None,
+            'mask_semantics_verified': False}
+  return {**base, 'state': 'unsupported_probe_nonfinite', 'reason': 'unexpected_internal_nonfinite'}
+
+
 def single_probe(stage, cut, index):
   import onnx
   from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
@@ -319,7 +375,7 @@ def single_probe(stage, cut, index):
     raise ValueError('Unreviewed single probe index')
   if cut != CUT and (not cut_supported(stage, cut) or read_report(stage / f'split_refine_anchor_{cut}.json').get('state') != 'measured'):
     return {'state': 'unsupported', 'cut': cut, 'index': index}
-  results, values = {}, {}
+  results, values, details = {}, {}, {}
   right_feeds, anchor_exact = anchor_feeds(stage, cut)
   selected = None
   for side in ('whole', 'right'):
@@ -337,9 +393,9 @@ def single_probe(stage, cut, index):
     gc.collect()
     onnx.checker.check_model(str(target), full_check=False)
     session = cpu_session(checked_artifact(target, proof))
-    observed = call(session, load_arrays(stage / 'diag-input-0.npz') if side == 'whole' else right_feeds)
+    observed, values[side], details[side] = call_internal_probe(
+      session, load_arrays(stage / 'diag-input-0.npz') if side == 'whole' else right_feeds, name)
     expected = load_arrays(stage / f'refine-base-{CUT if side == "whole" else cut}-{side}.npz')
-    values[side] = observed.pop(name).copy()
     actual = public_values(public_ports(stage), observed) if side == 'whole' else observed
     results[side] = metrics(expected, actual)
     if side == 'whole':
@@ -347,12 +403,13 @@ def single_probe(stage, cut, index):
     del session, observed, actual, expected
     gc.collect()
     target.unlink()
-  compare = metrics({name: values['whole']}, {name: values['right']})[name]
+  comparison = compare_internal_probe(cut, index, name, values, details)
   trusted = anchor_exact and all(exact(row) for row in results.values())
-  return {'state': 'measured', 'cut': cut, **selected, 'metric': compare,
+  return {'cut': cut, **selected, **comparison,
           'controls_exact': trusted, 'controls': results, 'anchor_exact': anchor_exact,
-          'eligible_promotion': trusted and selected['promotion_candidate'] and not compare['passed'],
-          'root_cause_confirmed': False, 'gpu_build_authorized': False}
+          'eligible_promotion': (trusted and selected['promotion_candidate'] and comparison['state'] == 'measured'
+                                 and not comparison['metric']['passed']),
+          'root_cause_confirmed': False, 'gpu_build_authorized': False, 'production_activation_allowed': False}
 
 
 def choose_promotion(rows, cut):

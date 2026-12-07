@@ -323,6 +323,21 @@ def cast_compare(stage):
 
 def report(status):
   rows = [status.get(f'split_refine_probe_427_{i}', {}) for i in TRACE_INDICES]
+  from openpilot.tools.jetson.carrot_external_focus import MIDDLE_INDICES
+  middle = [status.get(f'split_focus_middle_{i}', {}) for i in MIDDLE_INDICES]
+  probe_fields = ('index', 'op', 'state', 'metric', 'controls_exact', 'reason',
+                  'probe_contracts', 'mask_positions_equal', 'mask_position_mismatches',
+                  'joint_finite_elements', 'finite_subset_metric', 'mask_semantics_verified')
+  def coverage(indices, samples):
+    return {'expected': len(indices),
+            'trusted_finite_indices': [i for i, r in zip(indices, samples, strict=True)
+                                       if r.get('state') == 'measured' and r.get('controls_exact') is True],
+            'unmeasured_indices': [i for i, r in zip(indices, samples, strict=True) if not r],
+            'exceptional_or_untrusted': [{'index': i, 'state': r.get('state'), 'reason': r.get('reason')}
+                                        for i, r in zip(indices, samples, strict=True) if r and
+                                        (r.get('state') != 'measured' or r.get('controls_exact') is not True)]}
+  trace_coverage = coverage(TRACE_INDICES, rows)
+  middle_coverage = coverage(MIDDLE_INDICES, middle)
   three = status.get('split_three_replay', {})
   plan = status.get('split_three_contract', {})
   two = status.get('split_refine_replay_427', {})
@@ -339,7 +354,11 @@ def report(status):
           'anchor_exact': three.get('anchor_exact') is True,
           'stage_local_outside': [r['outside_tolerance'] for r in three.get('stage_local') or []],
           'stage_chained_outside': [r['outside_tolerance'] for r in three.get('stage_chained') or []],
-          'trace': trace_summary(rows), 'probe_results': [{k: r.get(k) for k in ('index', 'op', 'state', 'metric', 'controls_exact')} for r in rows],
+          'trace': trace_summary(rows), 'probe_results': [{k: r[k] for k in probe_fields if k in r} for r in rows],
+          'trace_coverage': trace_coverage, 'middle_coverage': middle_coverage,
+          'middle_trace': trace_summary(middle),
+          'diagnostic_coverage_complete': all(not c['unmeasured_indices'] and not c['exceptional_or_untrusted']
+                                              for c in (trace_coverage, middle_coverage)),
           'runtime_cast_comparison': status.get('split_three_cast_compare', {}),
           'add437_operands': status.get('split_focus_add437', {}),
           'add437_fp32_replay': compact(status.get('split_refine_promote_replay_427', {})),

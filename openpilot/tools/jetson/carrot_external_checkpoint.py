@@ -44,6 +44,9 @@ class Checkpoint:
     self.reused = []
     self.completed = []
     self.enabled = False
+    self.identity_status = 'unavailable'
+    self.loaded_roles = 0
+    self.misses = {}
     try:
       commit = (release / 'SOURCE_COMMIT').read_text().strip()
       if not re.fullmatch('[0-9a-f]{40}', commit) or cache.is_symlink() or self.path.is_symlink():
@@ -52,6 +55,10 @@ class Checkpoint:
       old = read_report(self.path, limit=LIMIT)
       if old.get('identity') == self.identity and isinstance(old.get('entries'), dict):
         self.entries = {k: v for k, v in old['entries'].items() if dependencies(k) and isinstance(v, dict)}
+        self.identity_status = 'same_identity'
+        self.loaded_roles = len(self.entries)
+      else:
+        self.identity_status = 'identity_mismatch' if old else 'no_previous_receipt'
       self.enabled = True
     except (OSError, ValueError):
       pass
@@ -91,7 +98,8 @@ class Checkpoint:
 
   @staticmethod
   def reusable(role, result):
-    if not isinstance(result, dict) or result.get('gpu_build_authorized') is not False:
+    if (not isinstance(result, dict) or result.get('gpu_build_authorized') is not False
+        or result.get('production_activation_allowed') is True or result.get('gpu_inference_verified') is True):
       return False
     if role == 'split_three_replay':
       return result.get('anchor_exact') is True and bool(result.get('same_input')) and bool(result.get('recurrent'))
@@ -104,11 +112,16 @@ class Checkpoint:
     entry = self.entries.get(role, {})
     result = entry.get('result')
     if not key or entry.get('key') != key or not isinstance(result, dict):
+      if dependencies(role):
+        self.misses[role] = ('dependency_key_unavailable' if not key else
+                             'no_matching_receipt' if not entry else 'dependency_or_runtime_changed')
       return None
     try:
       if entry.get('sha256') != canonical(result) or not self.reusable(role, result):
+        self.misses[role] = 'receipt_integrity_or_reuse_policy'
         return None
     except (TypeError, ValueError):
+      self.misses[role] = 'receipt_integrity_or_reuse_policy'
       return None
     self.reused.append(role)
     return result
@@ -131,6 +144,7 @@ class Checkpoint:
       self.entries.pop(role, None)
 
   def summary(self):
-    return {'enabled': self.enabled, 'reused_roles': list(self.reused), 'new_saved_roles': list(self.completed),
+    return {'enabled': self.enabled, 'identity_status': self.identity_status, 'loaded_roles': self.loaded_roles,
+            'reuse_misses': dict(self.misses), 'reused_roles': list(self.reused), 'new_saved_roles': list(self.completed),
             'dependency_artifacts_regenerated': True, 'requires_fresh_parent_safety_checks': True,
             'gpu_build_authorized': False, 'production_activation_allowed': False}
