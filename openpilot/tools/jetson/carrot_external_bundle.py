@@ -18,7 +18,8 @@ import urllib.request
 
 from openpilot.tools.jetson.carrot_external_native import SOURCES, UPSTREAM
 from openpilot.tools.jetson.carrot_external_stage import protected_data
-from openpilot.tools.jetson.nexo_n16_trt_trial import DISK_MIN
+from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+from openpilot.tools.jetson.nexo_n16_trt_trial import DISK_MIN, MEMORY_FLOOR
 
 # ajouatom/openpilot 0502bff3, tools/jetlink/release-signing-public.pem
 # Git blob 6d3d804b641632b400ffa36f73d3d1ff90282a95. Audit only, no new update trust.
@@ -125,8 +126,9 @@ def audit_bundle(root, guard, spec):
       raise RuntimeError('Runtime bundle audit deadline exceeded')
     if force or now - last_check >= 2:
       if (live() is not True or config.read_bytes() != original or (root / 'current').resolve() != release
-          or shutil.disk_usage(cache).free < DISK_MIN):
-        raise RuntimeError('Offroad, installation identity or DATA reserve changed')
+          or shutil.disk_usage(cache).free < DISK_MIN
+          or meminfo_bytes().get('MemAvailable_bytes', 0) < MEMORY_FLOOR):
+        raise RuntimeError('Offroad, installation identity or DATA/RAM reserve changed')
       last_check = now
   fd = os.open(cache / 'nexo-engine-preparation.lock', os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
   with os.fdopen(fd, 'r+b') as lock:
