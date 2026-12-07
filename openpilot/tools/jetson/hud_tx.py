@@ -101,6 +101,24 @@ class HudTx:
     self.status['state_backpressure_skips'] = self.status.get('state_backpressure_skips', 0) + len(items)
     return True
 
+  def suspend_optional(self):
+    """Preserve ordered STATE/partial frames, discard only wholly unsent display data."""
+    discarded = 0
+    if (self.active is not None and self.active['offset'] == 0
+        and self.active['kind'] != P.Msg.STATE_REQ):
+      self._drop_unsent(self.active)
+      self.active = None
+      discarded += 1
+    keep = []
+    for item in self.queue:
+      if item['kind'] == P.Msg.STATE_REQ:
+        keep.append(item)
+      else:
+        self._drop_unsent(item)
+        discarded += 1
+    self.queue = keep
+    self.status['state_optional_drops'] = self.status.get('state_optional_drops', 0) + discarded
+
   def _drop_unsent(self, item):
     self.status['tx_dropped'] += 1
     if item['kind'] == P.Msg.STATE_REQ:

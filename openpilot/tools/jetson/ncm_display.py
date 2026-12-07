@@ -29,6 +29,8 @@ MAX_HUD_RECONNECT_DELAY = 2.
 STATE_FRESHNESS_S = .5
 STATE_RESPONSE_HARD_S = 2.5
 STATE_NO_PROGRESS_S = 3.
+# Admission only: give an outstanding STATE a quiet interval before expiry.
+STATE_OPTIONAL_ADMISSION_S = .25
 
 
 def hud_reconnect_delay(failures):
@@ -41,6 +43,7 @@ _last_observations = {}
 _connection_anomalies = _transport_recoveries = 0
 _last_transport_error = None
 _recovery_pending = False
+_process_source_revision = None
 
 
 def requested(params):
@@ -79,7 +82,8 @@ def publish(state, **values):
       _last_observations[key] = values[key]
   try:
     atomic_json(STATUS, {'updated': now, 'state': state, 'transport': 'ncm-tcp',
-                        'pid': os.getpid(), 'boot_id': boot_identity(), 'diagnostic_events': list(_diagnostic_events),
+                        'pid': os.getpid(), 'boot_id': boot_identity(), 'runtime_source_revision': _process_source_revision,
+                        'diagnostic_events': list(_diagnostic_events),
                         'last_transport_error': _last_transport_error,
                         'inference_enabled': False, **_last_observations, **values,
                         'hello_complete': state == 'connected' and values.get('hello_complete') is True,
@@ -304,6 +308,9 @@ def host_main():
 
 
 def _host_main():
+  global _process_source_revision
+  from openpilot.tools.jetson.health import source_revision
+  _process_source_revision = source_revision()
   vendor = Path(os.environ['CARROT_JETSON'])
   sys.path[:0] = [str(vendor / 'tools/jetlink'), str(vendor / 'third_party/jetlink')]
   from hud_navi import HostForwarder
@@ -392,6 +399,11 @@ class StatePoll:
     # StatePoll also supports standalone/legacy clients without a publisher.
     if not isinstance(getattr(client, 'hud_source_status', None), dict):
       client.hud_source_status = {}
+
+  def optional_admission_paused(self):
+    now = self.clock()
+    return (self.soft_expired or
+            (self.wait_started is not None and now - self.wait_started >= STATE_OPTIONAL_ADMISSION_S))
 
   def mark_delayed(self, receipt):
     # Do not renew a receipt or present cached peer/panel status as current.
@@ -496,8 +508,8 @@ def send_session(client, publisher, running, clock=time.monotonic, sleep=time.sl
   peer = client.hello(timeout=3)
   if peer.get(DISPLAY_CAPABILITY) is not True or peer.get(CAPABILITY) is not True:
     raise ValueError('Install the explicitly selected NEXO NCM display-only host first')
+  from openpilot.tools.jetson.hud_tx import HudTx
   if isinstance(client.t, ncm.JetlinkNcmTcpTransport):
-    from openpilot.tools.jetson.hud_tx import HudTx
     stamp = peer.get('jetson_hello_mono')
     floor = stamp - clock() if type(stamp) in (int, float) and math.isfinite(stamp) else None
     client.t = HudTx(client.t, clock, floor)
@@ -507,7 +519,11 @@ def send_session(client, publisher, running, clock=time.monotonic, sleep=time.sl
   poller = StatePoll(client, clock)
   client.hud_source_status = publisher.status
   last_peer_rx = None
+  bounded_writer = isinstance(client.t, HudTx)
+  optional_paused = False
   while running():
+    if bounded_writer and poller.optional_admission_paused():
+      client.t.suspend_optional()
     if receipt.deferred:
       client.t.pump()
     result = poller.poll(receipt)
@@ -515,7 +531,22 @@ def send_session(client, publisher, running, clock=time.monotonic, sleep=time.sl
       received, checked_at, last_peer_rx = result
       publisher.status['state_rtt_ms'] = (last_peer_rx - checked_at) * 1000
     sender.last_state = getattr(client, 'last_state', None)
-    publisher.send(sender)
+    paused = bounded_writer and poller.optional_admission_paused()
+    if paused:
+      # TCP ordering cannot preempt bytes already written. Stop adding
+      # optional payload while awaiting STATE; keep every original lease,
+      # hard deadline and partial-frame failure rule. No inference changes.
+      client.t.suspend_optional()
+      if not optional_paused:
+        publisher.status['state_optional_pause_count'] = publisher.status.get('state_optional_pause_count', 0) + 1
+      # The producer is not sampled here. Never report a paused sender as a
+      # stalled producer or restart an alive worker based on old evidence.
+      publisher.status['snapshot_file_mono'] = None
+      publisher.status['snapshot_file_observed_mono'] = None
+    else:
+      publisher.send(sender)
+    optional_paused = paused
+    publisher.status['state_optional_paused'] = paused
     if receipt.deferred:
       client.t.pump()
       publisher.status.update(client.t.status)
@@ -569,6 +600,9 @@ def parked_display_restart(params):
 
 
 def main():
+  global _process_source_revision
+  from openpilot.tools.jetson.health import source_revision
+  _process_source_revision = source_revision()
   from openpilot.common.params import Params
   from openpilot.selfdrive.modeld.jetlink.client import JetlinkClient
   params = Params()
@@ -591,7 +625,7 @@ def main():
           publisher = DisplayPublisher(standalone=True)
           publisher.live_restart_allowed = lambda: parked_display_restart(params)
         publisher.last_sent, publisher.next_hud = 0., 0.
-        for key in ('last_hud_tx_mono', 'hud_send_ms', 'state_rtt_ms', 'hud_source_age_s', 'connection_id', 'state_wire', 'state_queue_ms', 'state_unsent_drops', 'state_backpressure_skips', 'state_soft_expiries', 'state_late_replies', 'state_health'):
+        for key in ('last_hud_tx_mono', 'hud_send_ms', 'state_rtt_ms', 'hud_source_age_s', 'connection_id', 'state_wire', 'state_queue_ms', 'state_unsent_drops', 'state_backpressure_skips', 'state_soft_expiries', 'state_late_replies', 'state_health', 'state_optional_pause_count', 'state_optional_paused', 'state_optional_drops'):
           publisher.status.pop(key, None)
         send_session(client, publisher, running)
       except Exception as error:
@@ -599,7 +633,7 @@ def main():
         failures = min(5, failures + 1) if time.monotonic() - started < 30 else 1
         detail = str(error)
         domain = ('usb_ncm_preflight' if client is None and any(word in detail for word in
-                  ('carrier', 'gadget', 'interface', 'direct route', 'USB-NCM')) else
+                  ('carrier', 'gadget', 'interface', 'direct route', 'USB-NCM', 'explicitly provisioned')) else
                   'protocol' if isinstance(error, ValueError) else 'tcp')
         interface = getattr(client.t, 'interface', '') if client is not None else ''
         usb_link = observe_interface(interface)
