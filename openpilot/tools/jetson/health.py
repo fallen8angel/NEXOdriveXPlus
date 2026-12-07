@@ -93,6 +93,11 @@ def diagnostic_evidence(now=None):
   if output_recent and remote.get('display_mode') == 'waiting_data' and remote.get('output_reason'):
     waiting = public_text(remote['output_reason'])
   return {'comma_revision': source_revision(), 'jetson_revision': peer.get('source_revision'),
+          'comma_runtime_revision': ncm.get('runtime_source_revision') if live else None,
+          'jetson_runtime_revision': peer.get('source_revision') if peer_live else None,
+          'state_optional_paused': ncm.get('state_optional_paused') if live else None,
+          'state_optional_pause_count': ncm.get('state_optional_pause_count') if live else None,
+          'state_optional_drops': ncm.get('state_optional_drops') if live else None,
           'comma_boot_id': ncm.get('boot_id'), 'jetson_boot_id': peer.get('jetson_boot_id'),
           'connection_id': ncm.get('connection_id'), 'hud_link': peer.get('hud_link'),
           'display_mode': remote.get('display_mode'), 'input_gap': remote.get('input_gap'),
