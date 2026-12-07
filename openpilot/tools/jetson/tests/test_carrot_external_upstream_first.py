@@ -69,7 +69,11 @@ def test_producer_metadata_audit_never_claims_plan_verified(tmp_path):
   p.with_suffix('.json').write_bytes(meta)
   proof = json.dumps({'model_sha256': spec['sha256'], 'patched_sha256': plan.PATCHED_SHA,
                       'producer_commit': native.UPSTREAM, 'metadata_sha256': hashlib.sha256(meta).hexdigest(),
-                      'plan_sha256': 'a' * 64, 'plan_bytes': p.stat().st_size}).encode()
+                      'plan_sha256': 'a' * 64, 'plan_bytes': p.stat().st_size,
+                      'runtime': {'device': 'Orin-sm87', 'trt_version': '10.3.0',
+                                  'l4t_package': '36.4.7-1', 'device_model': 'Orin Nano Super',
+                                  'multiprocessors': 8, 'device_memory_bytes': 7989993472,
+                                  'cuda_runtime': 12090, 'cuda_driver': 12060}}).encode()
   p.with_suffix('.provenance.json').write_bytes(proof)
   pin = hashlib.sha256(proof).hexdigest()
   rel = str(p.relative_to(tmp_path))
