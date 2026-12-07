@@ -192,10 +192,17 @@ class DisplaySession:
     elif msg.msg_type == Msg.STATE_REQ:
       source = decode_json(bytes(msg.payload), 4096)
       generated, observed = source.get('comma_produced_mono'), source.get('comma_state_mono')
-      if all(type(v) in (int, float) and math.isfinite(v) for v in (generated, observed)):
+      sampled = source.get('comma_file_observed_mono')
+      valid = all(type(v) in (int, float) and math.isfinite(v) for v in (generated, observed)) and 0 <= generated <= observed
+      if 'comma_file_observed_mono' in source:
+        valid = (valid and type(sampled) in (int, float) and math.isfinite(sampled)
+                 and generated <= sampled <= observed and observed - sampled < .5)
+      if valid:
         self.source_state = {'comma_produced_mono': generated, 'comma_state_mono': observed,
-                             'source_age_s': max(0., observed - generated), 'jetson_observed_mono': self.clock(),
+                             'source_age_s': observed - generated, 'jetson_observed_mono': self.clock(),
                              'reason': 'snapshot_producer_stalled' if observed - generated >= .5 else 'source_running'}
+      else:
+        self.source_state = {'reason': 'source_observation_unconfirmed', 'jetson_observed_mono': self.clock()}
       # The NCM receipt confirms file storage only. A *separate* fresh renderer
       # report confirms the Jetson software finished a panel write, not pixels.
       # Read the panel once so its status and telemetry cannot disagree.
@@ -413,7 +420,11 @@ class StatePoll:
         return None
       seq = self.client._next_seq()
       source = getattr(self.client, 'hud_source_status', {})
-      request = json.dumps({'comma_state_mono': now, 'comma_produced_mono': source.get('hud_produced_mono')}).encode()
+      request_state = {'comma_state_mono': now, 'comma_produced_mono': source.get('hud_produced_mono')}
+      if 'snapshot_file_mono' in source:
+        request_state.update(comma_produced_mono=source.get('snapshot_file_mono'),
+                             comma_file_observed_mono=source.get('snapshot_file_observed_mono'))
+      request = json.dumps(request_state).encode()
       self.client.t.send(Msg.STATE_REQ, seq, [request], timeout=.012)
       # Subsequent HUD messages must not change the receipt expected for this
       # ordered request. Only one outstanding STATE is allowed.
@@ -547,6 +558,16 @@ def connect_display_ncm(timeout=5.0):
     raise
 
 
+def parked_display_restart(params):
+  """Fail closed on missing/transitioning ignition state; display-only owner."""
+  try:
+    root = Path('/data/params/d')
+    return (requested(params) and (root / 'IsOffroad').read_bytes() == b'1'
+            and (root / 'IsOnroad').read_bytes() == b'0')
+  except OSError:
+    return False
+
+
 def main():
   from openpilot.common.params import Params
   from openpilot.selfdrive.modeld.jetlink.client import JetlinkClient
@@ -568,6 +589,7 @@ def main():
         client = JetlinkClient(connect_display_ncm(), name='nexo-ncm-display')
         if publisher is None:
           publisher = DisplayPublisher(standalone=True)
+          publisher.live_restart_allowed = lambda: parked_display_restart(params)
         publisher.last_sent, publisher.next_hud = 0., 0.
         for key in ('last_hud_tx_mono', 'hud_send_ms', 'state_rtt_ms', 'hud_source_age_s', 'connection_id', 'state_wire', 'state_queue_ms', 'state_unsent_drops', 'state_backpressure_skips', 'state_soft_expiries', 'state_late_replies', 'state_health'):
           publisher.status.pop(key, None)

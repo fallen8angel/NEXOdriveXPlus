@@ -350,3 +350,64 @@ def test_idle_telemetry_probe_is_throttled_and_publishes_fresh_reply(daemon):
   assert probes == [101., 102., 103.]
   assert reports[-1]['telemetry_updated'] == 102.
   assert reports[-1]['peer'] == {'generation': 2}
+
+
+def test_standalone_packet_samples_clock_after_atomic_read(tmp_path):
+  obj = publisher(tmp_path)
+  obj.standalone = True
+  obj.path.write_bytes(display.HEADER.pack(100.01) + b'new')
+  assert obj.packet(100., clock=lambda: 100.02) == b'new'
+  assert obj.status['snapshot_file_mono'] == 100.01
+  assert obj.status['snapshot_file_observed_mono'] == 100.02
+  assert obj.packet(100.03, clock=lambda: 100.04) is None
+  assert obj.status['snapshot_file_mono'] == 100.01
+  obj.path.unlink()
+  assert obj.packet(100.05, clock=lambda: 100.06) is None
+  assert obj.status['snapshot_file_mono'] is None
+
+
+@pytest.mark.parametrize('allowed,replace,stop_ok,expected', [
+  (False, False, True, False),
+  (True, True, True, False),
+  (True, False, False, False),
+  (True, False, True, True),
+])
+def test_stale_snapshot_recovery_requires_actual_file_and_parked_owner(tmp_path, monkeypatch, allowed, replace, stop_ok, expected):
+  obj = publisher(tmp_path)
+  obj.standalone = True
+  obj.live_restart_allowed = lambda: allowed
+  obj.path.write_bytes(display.HEADER.pack(89.) + b'stale')
+  assert obj.packet(100.) is None
+  if replace:
+    obj.path.write_bytes(display.HEADER.pack(100.) + b'fresh')
+  media = obj.media_process = object()
+  stops, starts = [], []
+  def stop(child):
+    stops.append(child)
+    return stop_ok
+  def spawn(*args, **kw):
+    starts.append(args)
+    return SimpleNamespace(poll=lambda: None)
+  monkeypatch.setattr(display, 'stop_process', stop)
+  monkeypatch.setattr(display.subprocess, 'Popen', spawn)
+  obj.recover_snapshot(100.)
+  assert bool(starts) is expected
+  assert bool(stops) is (allowed and not replace)
+  assert obj.media_process is media
+  if expected:
+    assert obj.status['snapshot_restart_reason'] == 'verified_stale_snapshot'
+    assert obj.worker_retry_at == 102.
+    assert obj.worker_attempts == 1
+    assert not obj.path.exists()
+
+
+def test_stale_sender_status_is_not_evidence_of_worker_stall(tmp_path, monkeypatch):
+  obj = publisher(tmp_path)
+  obj.standalone = True
+  obj.live_restart_allowed = lambda: True
+  obj.status['hud_produced_mono'] = 80.
+  obj.path.write_bytes(display.HEADER.pack(99.9) + b'fresh')
+  monkeypatch.setattr(display, 'stop_process', lambda *_: pytest.fail('must not stop fresh worker'))
+  obj.recover_snapshot(100.)
+  obj.packet(100.)
+  obj.recover_snapshot(100.)

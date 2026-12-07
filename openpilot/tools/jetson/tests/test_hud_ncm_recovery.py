@@ -195,8 +195,12 @@ def test_ncm_preparation_budget_is_separate_only_in_display_only(tmp_path, stand
   p.path, p.status = tmp_path / 'snapshot', {}
   p.next_hud, p.hud_connected, p.last_sent = 0., False, 100.
   p.standalone = standalone
-  def packet(stamp):
+  def packet(stamp, *, clock=None):
     now[0] += .010
+    if standalone:
+      assert clock is not None and clock() == now[0]
+    else:
+      assert clock is None
     return b'fresh'
   p.packet, p.media_packet = packet, lambda: None
   sent = []
