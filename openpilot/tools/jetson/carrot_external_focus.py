@@ -9,7 +9,7 @@ from openpilot.tools.jetson.carrot_external_split_diagnose import call, metrics,
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
 from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import load_arrays, POLICY
 
-MIDDLE_INDICES = (340, 344, 360, 380, 400, 426)
+MIDDLE_INDICES = (340, 341, 342, 343, 344, 360, 368, 372, 376, 380, 400, 426)
 
 
 def capture(stage, source, feeds, expected, name, label, *, whole=False):
