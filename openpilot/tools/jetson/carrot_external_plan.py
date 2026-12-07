@@ -145,6 +145,15 @@ def audit_reviewed(root, spec, relative, pin):
   p = plan_path(relative)
   with directory(root, p.parent) as fd:
     proof, meta = checked_metadata(fd, p, spec, pin)
+    runtime = proof.get('runtime')
+    if (not isinstance(runtime, dict) or runtime.get('device') != 'Orin-sm87'
+        or runtime.get('trt_version') != '10.3.0'
+        or not isinstance(runtime.get('l4t_package'), str) or not runtime['l4t_package'].startswith('36.4.7-')
+        or not isinstance(runtime.get('device_model'), str) or not runtime['device_model']
+        or any(type(runtime.get(k)) is not int or runtime[k] <= 0
+               for k in ('multiprocessors', 'device_memory_bytes', 'cuda_runtime', 'cuda_driver'))
+        or any(meta.get(k) != runtime[k] for k in ('device', 'trt_version'))):
+      raise ValueError('Incomplete or inconsistent producer runtime metadata')
     with regular(fd, p.name, MAX_PLAN) as stream:
       size = os.fstat(stream.fileno()).st_size
       if size != proof.get('plan_bytes'):
