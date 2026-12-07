@@ -63,10 +63,12 @@ def replay(session, spec, frames, observe=None, *, observe_inputs=None):
     with_observer.append(1000 * (time.perf_counter() - started))
 
   def timing(samples):
-    return {'mean': float(np.mean(samples)), 'p95': float(np.percentile(samples, 95)), 'max': max(samples)}
+    return {'mean': float(np.mean(samples)), 'p95': float(np.percentile(samples, 95)), 'p99': float(np.percentile(samples, 99)), 'max': max(samples)}
 
   return {'frames': frames, 'session_run_ms': timing(elapsed),
           'offline_frame_with_observer_ms': timing(with_observer),
           'synthetic_loop_ms': timing(pipeline), 'synthetic_frames_over_50ms': sum(v > 50 for v in pipeline),
+          'synthetic_unpaced_20hz_budget_met': frames == FRAMES and all(v <= 50 for v in pipeline),
+          'paced_20hz_verified': False, 'vehicle_20hz_verified': False,
           'input_sequence_sha256': {k: v.hexdigest() for k, v in evidence.items()},
           'packed_output_sequence_sha256': output_digest.hexdigest(), 'numerical_parity_verified': False}
