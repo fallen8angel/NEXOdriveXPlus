@@ -173,7 +173,8 @@ def session_health(network, display, now=None):
     return result
   if network.get('state') != 'ready' or network.get('carrier') != '1':
     return dict(result, state='link_unavailable')
-  counters = network.get('data_counters') or {}
+  counters = network.get('data_counters')
+  counters = counters if isinstance(counters, dict) else {}
   sample = counters.get('sample_mono')
   data_fresh = type(sample) in (float, int) and math.isfinite(sample) and 0 <= now-sample < 5
   events = display.get('diagnostic_events')
@@ -344,7 +345,10 @@ def paired_observation(target, identity_file=None, *, samples=5, interval=2):
     jetson = snapshot('jetson', receipt, driver=True, kernel=i == samples-1)
     if jetson.get('interface') != comma.get('verified_usb_route'):
       jetson['state'] = 'route_interface_unconfirmed'
-    display = ncm.read_json(Path('/dev/shm/nexo-jetson/ncm-display.json'), {})
+    try:
+      display = ncm.read_json(Path('/dev/shm/nexo-jetson/ncm-display.json'), {})
+    except (OSError, ValueError, RecursionError):
+      display = {}
     try:
       installed = Path('/opt/carrot-jetlink/current/SOURCE_COMMIT').read_text().strip()
     except OSError:
