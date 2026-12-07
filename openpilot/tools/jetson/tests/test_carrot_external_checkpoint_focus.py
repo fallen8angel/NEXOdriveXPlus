@@ -125,7 +125,9 @@ def test_internal_probe_distinguishes_invalid_values_and_preserves_finite_compar
 
 
 def test_optional_probe_never_weakens_public_output_or_input_contract():
-  port = lambda name: SimpleNamespace(name=name, type='tensor(float16)', shape=[3])
+  def port(name):
+    return SimpleNamespace(name=name, type='tensor(float16)', shape=[3])
+
   clean = np.ones(3, dtype=np.float16)
   bad = np.array([1, -np.inf, 3], dtype=np.float16)
   class Session:
@@ -161,3 +163,29 @@ def test_report_distinguishes_unmeasured_and_masked_probes():
   assert receipt['middle_trace']['first_sampled_outside']['index'] == 341
   assert receipt['gpu_build_authorized'] is False
   assert receipt['production_activation_allowed'] is False
+
+
+def test_joint_add437_keeps_original_output_control(tmp_path):
+  onnx = pytest.importorskip('onnx')
+  pytest.importorskip('onnxruntime')
+  from onnx import TensorProto, helper
+  def port(name):
+    return helper.make_tensor_value_info(name, TensorProto.FLOAT16, [2])
+  names = ('mul_35', 'add_34', 'add_35')
+  graph = helper.make_graph([
+    helper.make_node('Identity', ['x'], [names[0]]),
+    helper.make_node('Identity', ['z'], [names[1]]),
+    helper.make_node('Add', list(names[:2]), [names[2]]),
+    helper.make_node('Identity', [names[2]], ['y']),
+  ], 'joint-add-fixture', [port('x'), port('z')], [port('y')],
+    value_info=[port(name) for name in names])
+  model = helper.make_model(graph, ir_version=10, opset_imports=[helper.make_opsetid('', 17)])
+  source = tmp_path / 'fixture.onnx'
+  onnx.save(model, str(source))
+  x = np.array([1., 2.], dtype=np.float16)
+  z = np.array([0.5, 0.25], dtype=np.float16)
+  values, exact = focus.capture_add_triplet(tmp_path, source, {'x': x, 'z': z},
+                                           {'y': x + z}, names, 'fixture')
+  assert exact is True
+  assert focus.add_rounding(values[:2], values[2])['passed'] is True
+  assert not (tmp_path / 'focus-add437-joint-fixture.onnx').exists()
