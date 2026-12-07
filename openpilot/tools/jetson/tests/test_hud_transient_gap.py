@@ -170,10 +170,10 @@ def test_state_observation_distinguishes_source_stall_from_tcp_delay(tmp_path, m
   session.handle(state(2, 99.95))
   assert session.source_state['reason'] == 'source_running'
   # A newly sampled old packet is evidence; an old sampling timestamp is not.
-  for sampled, expected in [(99.9, 'snapshot_producer_stalled'),
-                            (98., 'source_observation_unconfirmed'),
-                            (None, 'source_observation_unconfirmed')]:
-    session.handle(SimpleNamespace(msg_type=Msg.STATE_REQ, seq=3,
+  for seq, (sampled, expected) in enumerate([(99.9, 'snapshot_producer_stalled'),
+                                             (98., 'source_observation_unconfirmed'),
+                                             (None, 'source_observation_unconfirmed')], 3):
+    session.handle(SimpleNamespace(msg_type=Msg.STATE_REQ, seq=seq,
       payload=json.dumps({'comma_state_mono': 100., 'comma_produced_mono': 97.,
                           'comma_file_observed_mono': sampled}).encode()))
     assert session.source_state['reason'] == expected
