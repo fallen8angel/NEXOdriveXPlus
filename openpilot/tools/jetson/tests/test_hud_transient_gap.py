@@ -454,9 +454,12 @@ def test_late_ordered_state_reply_keeps_socket_but_never_renews_receipt():
     receipt = ncm_display.HudReceipt(tx, True)
     poll = ncm_display.StatePoll(client, lambda: now[0])
     assert poll.poll(receipt) is None
+    assert not poll.optional_admission_paused()
     tx.pump()
     assert peer.recv(.2).seq == 8
-    now[0] += .8
+    now[0] += .3
+    assert poll.optional_admission_paused()
+    now[0] += .5
     assert poll.poll(receipt) is None
     assert client.last_state is None and receipt.fresh_for == 0
     peer.send_json(Msg.STATE_RESP, 8, {'hud_rx_seq': 7, 'hud_rx_age': .01})
@@ -470,6 +473,7 @@ def test_late_ordered_state_reply_keeps_socket_but_never_renews_receipt():
     peer.send_json(Msg.STATE_RESP, 9, {'hud_rx_seq': 7, 'hud_rx_age': .01})
     assert poll.poll(receipt)[0] is True
     assert client.hud_source_status['state_health'] == 'fresh'
+    assert not poll.optional_admission_paused()
 
 
 def test_state_never_queued_is_bounded_by_no_progress_watchdog():
@@ -485,3 +489,72 @@ def test_state_never_queued_is_bounded_by_no_progress_watchdog():
   now[0] += 2.5
   with pytest.raises(TimeoutError, match='no progress hard deadline'):
     poll.poll(receipt)
+
+
+@pytest.mark.parametrize('partial', [0, 8])
+def test_optional_pause_drops_only_unsent_hud_and_media_preserves_state(partial):
+  with tcp_pair() as (original, peer):
+    original.sock = DelayedSocket(original.sock, 10, partial=partial)
+    tx = hud_tx.HudTx(original)
+    tx.send(Msg.HUD, 1, [packet()])
+    tx.pump()
+    tx.send(Msg.NAVI_MEDIA, 2, [b'optional'])
+    tx.send(Msg.STATE_REQ, 3, [b'{}'])
+    tx.suspend_optional()
+    assert tx.status['state_optional_drops'] == (1 if partial else 2)
+    assert [item['seq'] for item in tx.queue] == [3]
+    assert (tx.active is not None) == bool(partial)
+    assert tx.state_wire['state'] == 'queued'
+    original.sock.until = 0
+    tx.pump()
+    if partial:
+      assert peer.recv(.2).seq == 1
+    msg = peer.recv(.2)
+    assert msg.msg_type == Msg.STATE_REQ and msg.seq == 3
+    assert tx.state_wire['state'] == 'sent'
+    assert tx.state_wire['hud_seq'] == (1 if partial else None)
+    assert original.sock.fileno() >= 0
+
+
+def test_send_session_suspends_optional_data_during_delayed_state(tmp_path, monkeypatch):
+  from openpilot.tools.jetson.transport.base import LinkTimeout
+  with tcp_pair() as (original, peer):
+    now = [100.]
+    clock = lambda: now[0]
+    sequence = iter(range(1, 1000))
+    tx = hud_tx.HudTx(original, clock)
+    client = SimpleNamespace(t=tx, _next_seq=lambda: next(sequence),
+      hello=lambda **kw: {ncm_display.DISPLAY_CAPABILITY: True, ncm_display.CAPABILITY: True,
+                          ncm_display.ACK_CAPABILITY: True})
+    calls, statuses, replies = [], [], []
+    last_hud = [None]
+    def send(sender):
+      calls.append(clock())
+      raw = json.loads(packet())
+      raw['sent'] = clock()
+      sender.t.send(Msg.HUD, sender._next_seq(), [json.dumps(raw).encode()])
+    publisher = SimpleNamespace(status={}, send=send)
+    monkeypatch.setattr(ncm_display, 'publish', lambda state, **values: statuses.append(dict(values)))
+    def sleep(seconds):
+      now[0] += seconds
+      while True:
+        try:
+          msg = peer.recv(.001)
+        except LinkTimeout:
+          break
+        if msg.msg_type == Msg.HUD:
+          last_hud[0] = msg.seq
+        elif msg.msg_type == Msg.STATE_REQ:
+          delay = .40 if not replies and msg.seq == 1 else .02
+          replies.append((clock() + delay, msg.seq, last_hud[0]))
+      while replies and clock() >= replies[0][0]:
+        _, seq, hud_seq = replies.pop(0)
+        peer.send_json(Msg.STATE_RESP, seq, {'hud_rx_seq': hud_seq, 'hud_rx_age': .01 if hud_seq is not None else None})
+    ncm_display.send_session(client, publisher, lambda: clock() < 101., clock=clock, sleep=sleep)
+    paused = [s for s in statuses if s.get('state_optional_paused')]
+    assert paused and all(not s['hud_rx_confirmed'] for s in paused)
+    assert all(s['snapshot_file_mono'] is None for s in paused)
+    assert not statuses[-1]['state_optional_paused']
+    assert statuses[-1]['state_optional_pause_count'] == 1
+    assert max(b - a for a, b in zip(calls, calls[1:])) > .1
+    assert original.sock.fileno() >= 0
