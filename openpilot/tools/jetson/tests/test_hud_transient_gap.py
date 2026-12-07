@@ -169,6 +169,14 @@ def test_state_observation_distinguishes_source_stall_from_tcp_delay(tmp_path, m
   assert session.source_state['reason'] == 'snapshot_producer_stalled'
   session.handle(state(2, 99.95))
   assert session.source_state['reason'] == 'source_running'
+  # A newly sampled old packet is evidence; an old sampling timestamp is not.
+  for sampled, expected in [(99.9, 'snapshot_producer_stalled'),
+                            (98., 'source_observation_unconfirmed'),
+                            (None, 'source_observation_unconfirmed')]:
+    session.handle(SimpleNamespace(msg_type=Msg.STATE_REQ, seq=3,
+      payload=json.dumps({'comma_state_mono': 100., 'comma_produced_mono': 97.,
+                          'comma_file_observed_mono': sampled}).encode()))
+    assert session.source_state['reason'] == expected
   assert session.last_hud is None  # TCP is alive, but HUD has not arrived.
 
 
