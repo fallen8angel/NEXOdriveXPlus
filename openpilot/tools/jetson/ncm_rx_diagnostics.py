@@ -154,6 +154,67 @@ def paired_interval(before, after):
   return result
 
 
+def session_health(network, display, now=None):
+  """Freshness and recovery evidence are independent of carrier, as in Carrot link status.
+
+  Both receipts are Jetson-local. Never align Comma monotonic timestamps with them.
+  A current connection after a retry is not proof of stable HUD delivery.
+  """
+  now = time.monotonic() if now is None else now
+  def fresh(row):
+    stamp = row.get('updated')
+    return type(stamp) in (int, float) and math.isfinite(stamp) and 0 <= now - stamp < 5
+
+  network = network if isinstance(network, dict) else {}
+  display = display if isinstance(display, dict) else {}
+  result = {'state': 'unconfirmed', 'root_cause_confirmed': False, 'read_only': True,
+            'packet_loss_rate_verified': False, 'physical_hud_verified': False}
+  if not fresh(network) or not fresh(display) or display.get('transport') != 'ncm-tcp':
+    return result
+  if network.get('state') != 'ready' or network.get('carrier') != '1':
+    return dict(result, state='link_unavailable')
+  counters = network.get('data_counters') or {}
+  sample = counters.get('sample_mono')
+  data_fresh = type(sample) in (float, int) and math.isfinite(sample) and 0 <= now-sample < 5
+  events = display.get('diagnostic_events')
+  events = events[-32:] if isinstance(events, list) else []
+  recent = []
+  for row in events:
+    if not isinstance(row, dict) or row.get('state') != 'retrying' or row.get('previous') != 'connected':
+      continue
+    stamp = row.get('at')
+    if type(stamp) not in (int, float) or not math.isfinite(stamp) or not 0 <= now-stamp <= 60:
+      continue
+    error = str(row.get('error') or '')[:200]
+    category = ('idle_timeout' if 'idle timeout' in error.lower() else
+                'peer_reset' if 'reset by peer' in error.lower() else
+                'peer_disconnected' if 'peer disconnected' in error.lower() else 'other')
+    usb = row.get('usb_link')
+    recent.append({'category': category, 'age_s': round(now-stamp, 3),
+                   'carrier': usb.get('carrier') if isinstance(usb, dict) else None})
+  src = display.get('source_state')
+  stalled = isinstance(src, dict) and src.get('reason') == 'snapshot_producer_stalled'
+  rx = data_fresh and counters.get('state') == 'rx_errors_increasing'
+  result.update(state=('degraded' if rx or recent or stalled else
+                       'not_connected' if display.get('state') != 'connected' else
+                       'observed_without_recent_fault' if data_fresh and counters.get('state') == 'no_new_rx_errors' else 'unconfirmed'),
+                display_state=display.get('state'), rx_error_increase=rx,
+                recent_retries=recent, recent_retry_count=len(recent),
+                connection_anomalies=display.get('connection_anomalies'),
+                transport_recoveries=display.get('transport_recoveries'),
+                producer_stall_reported=stalled, event_window_s=60,
+                inference_enabled=display.get('inference_enabled'))
+  return result
+
+
+def version_relation(comma, jetson):
+  def valid(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{40}', value) is not None
+  return {'state': ('match' if comma == jetson else 'mismatch') if valid(comma) and valid(jetson) else 'unconfirmed',
+          'comma': comma if valid(comma) else None, 'jetson': jetson if valid(jetson) else None,
+          'root_cause_confirmed': False}
+
+
 def quality_summary(receipt):
   """Distinguish link readiness from data integrity and startup wait."""
   receipt = receipt if isinstance(receipt, dict) else {}
@@ -175,7 +236,7 @@ def quality_summary(receipt):
 
 
 # Fixed remote script: no user interpolation, no packet contents, no settings writes.
-COMMA_SAMPLE = """import json, time
+COMMA_SAMPLE = """import json, time, subprocess
 from pathlib import Path
 def offroad():
   try:
@@ -215,6 +276,25 @@ try:
         except OSError:
           pass
       udc.append(item)
+    # Same read-only power role/voter nodes as upstream tools/jetlink/usb_power.py.
+    # No power vote, USB role or gadget writes; attached-port safety is preserved.
+    power = {}
+    for key, path in (
+        ('power_role', '/sys/class/usbpd/usbpd0/current_pr'),
+        ('data_role', '/sys/class/usbpd/usbpd0/current_dr'),
+        ('force_active', '/sys/kernel/debug/pmic-votable/USB_ICL/force_active'),
+        ('force_val', '/sys/kernel/debug/pmic-votable/USB_ICL/force_val')):
+      try:
+        power[key] = Path(path).read_text().strip()[:80]
+      except OSError:
+        power[key] = None
+    try:
+      version = subprocess.run(['git', '-C', '/data/openpilot', 'rev-parse', 'HEAD'],
+                               capture_output=True, text=True, timeout=1, check=False)
+      r['source_commit'] = version.stdout.strip()[:40] if version.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+      r['source_commit'] = None
+    r['usb_power_readback'] = power
     if idx == int((p/'ifindex').read_text()) and offroad():
       r.update(totals=totals, usb_gadget_udc=udc, offroad_allowed=True,
                state='observed' if {'rx_errors','tx_dropped'} <= totals.keys() else 'incomplete')
@@ -264,8 +344,15 @@ def paired_observation(target, identity_file=None, *, samples=5, interval=2):
     jetson = snapshot('jetson', receipt, driver=True, kernel=i == samples-1)
     if jetson.get('interface') != comma.get('verified_usb_route'):
       jetson['state'] = 'route_interface_unconfirmed'
+    display = ncm.read_json(Path('/dev/shm/nexo-jetson/ncm-display.json'), {})
+    try:
+      installed = Path('/opt/carrot-jetlink/current/SOURCE_COMMIT').read_text().strip()
+    except OSError:
+      installed = None
     row = {'observer_start_mono': start, 'observer_end_mono': time.monotonic(), 'comma': comma,
-           'jetson': jetson, 'quality': quality_summary(receipt)}
+           'jetson': jetson, 'quality': quality_summary(receipt),
+           'session_health': session_health(receipt, display),
+           'version_relation': version_relation(comma.get('source_commit'), installed)}
     if rows:
       intervals.append(paired_interval(rows[-1], row))
     rows.append(row)
