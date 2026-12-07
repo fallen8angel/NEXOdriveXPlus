@@ -53,6 +53,45 @@ def capture(stage, source, feeds, expected, name, label, *, whole=False):
   return value, controlled
 
 
+def capture_add_triplet(stage, source, feeds, expected, names, label, *, whole=False):
+  """Scratch-only simultaneous observation of the three known Add437 tensors."""
+  import onnx
+  from onnx import TensorProto
+  from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
+  if tuple(names) != ('mul_35', 'add_34', 'add_35'):
+    raise ValueError('Unexpected joint Add437 identity')
+  model = onnx.load(str(source), load_external_data=False)
+  graph = model.graph
+  declared = {v.name: v for v in graph.value_info}
+  original = {v.name for v in graph.output}
+  total = 0
+  for name in names:
+    if name not in declared or name in original:
+      raise ValueError('Joint Add437 requires three declared internal outputs')
+    port = fixed_port(declared[name])
+    if port['elem_type'] != TensorProto.FLOAT16:
+      raise ValueError('Joint Add437 requires FP16 declarations')
+    total += math.prod(port['shape']) * 2
+  if not 0 < total <= refine.MAX_PROBE_BYTES:
+    raise ValueError('Joint Add437 probe exceeds research bound')
+  for name in names:
+    graph.output.append(declared[name])
+  target = stage / ('focus-add437-joint-' + label + '.onnx')
+  proof = refine.save_model(model, target)
+  del declared, graph, model
+  gc.collect()
+  onnx.checker.check_model(str(target), full_check=False)
+  session = cpu_session(refine.checked_artifact(target, proof))
+  observed = call(session, feeds)
+  values = [observed.pop(name).copy() for name in names]
+  actual = public_values(public_ports(stage), observed) if whole else observed
+  controlled = refine.exact(metrics(expected, actual))
+  del session, observed, actual
+  gc.collect()
+  target.unlink()
+  return values, controlled
+
+
 def add_rounding(operands, actual):
   import numpy as np
   a, b = operands
@@ -68,7 +107,7 @@ def add437(stage):
   if not refine.cut_supported(stage, 427):
     return {'state': 'unsupported', 'gpu_build_authorized': False}
   feeds, anchor_exact = refine.anchor_feeds(stage, 427)
-  rows, observed = {}, {}
+  rows, observed, joint_rows, joint_values = {}, {}, {}, {}
   for side in ('whole', 'right'):
     source = refine.whole_path(stage) if side == 'whole' else refine.right_path(stage, 427, 'right')
     model = onnx.load(str(source), load_external_data=False)
@@ -100,12 +139,27 @@ def add437(stage):
       rows[side]['rounded_fp32_add_vs_observed'] = add_rounding(values[:2], values[2])
     except ValueError as error:
       rows[side]['rounding_unavailable'] = str(error)
+    try:
+      together, controlled = capture_add_triplet(stage, source, available, expected, names, side, whole=side == 'whole')
+      joint_values[side] = together
+      joint_rows[side] = {'state': 'measured', 'controls_exact': controlled,
+                          'joint_vs_separate': metrics(dict(zip(names, values, strict=True)),
+                                                       dict(zip(names, together, strict=True))) if controlled and all(controls) else {},
+                          'rounded_fp32_add_vs_observed': add_rounding(together[:2], together[2]) if controlled else None}
+    except ValueError as error:
+      joint_rows[side] = {'state': 'unsupported', 'controls_exact': False, 'reason': str(error)[:180]}
   trusted = anchor_exact and all(v['controls_exact'] for v in rows.values())
+  joint_trusted = trusted and set(joint_values) == {'whole', 'right'} and all(v['controls_exact'] for v in joint_rows.values())
+  joint = {'state': 'measured' if joint_trusted else 'untrusted_or_unsupported',
+           'controls_exact': joint_trusted, 'sides': joint_rows,
+           'operand_and_output_metrics': metrics(dict(zip(declared, joint_values['whole'], strict=True)),
+                                                 dict(zip(declared, joint_values['right'], strict=True))) if joint_trusted else {},
+           'root_cause_confirmed': False, 'gpu_build_authorized': False}
   return {'state': 'measured', 'index': 437, 'names': list(declared), 'anchor_exact': anchor_exact,
           'controls_exact': trusted, 'sides': rows,
           'operand_and_output_metrics': {name: metrics({name: a}, {name: b})[name]
                                          for name, a, b in zip(declared, observed['whole'], observed['right'], strict=True)} if trusted else {},
-          'policy': POLICY, 'root_cause_confirmed': False, 'gpu_build_authorized': False,
+          'joint_capture': joint, 'policy': POLICY, 'root_cause_confirmed': False, 'gpu_build_authorized': False,
           'production_activation_allowed': False}
 
 
