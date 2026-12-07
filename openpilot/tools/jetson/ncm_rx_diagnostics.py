@@ -1,6 +1,7 @@
 """Bounded read-only USB-NCM evidence; no packet capture, tuning or resets."""
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -120,7 +121,7 @@ def counter_delta(before, after):
           and before.get('interface_index') == after.get('interface_index')
           and before.get('usb_device') == after.get('usb_device'))
   a, b = before.get('sample_mono'), after.get('sample_mono')
-  if not same or type(a) not in (int, float) or type(b) not in (int, float) or not 0 < b-a <= 30:
+  if not same or type(a) not in (int, float) or type(b) not in (int, float) or not math.isfinite(a) or not math.isfinite(b) or not 0 < b-a <= 30:
     return {'state': 'not_comparable'}
   def difference(old, new, keys):
     common = [k for k in keys if type(old.get(k)) is int and type(new.get(k)) is int
@@ -155,12 +156,13 @@ def paired_interval(before, after):
 
 def quality_summary(receipt):
   """Distinguish link readiness from data integrity and startup wait."""
+  receipt = receipt if isinstance(receipt, dict) else {}
   data = receipt.get('data_counters') or {}
   recent = receipt.get('data_error_history') or []
-  recent = [r for r in recent[-32:] if isinstance(r, dict)]
+  recent = [r for r in recent[-32:] if isinstance(r, dict)] if isinstance(recent, list) else []
   now = data.get('sample_mono')
   active = data.get('state') == 'rx_errors_increasing'
-  age = time.monotonic() - now if type(now) in (int, float) else None
+  age = time.monotonic() - now if type(now) in (int, float) and math.isfinite(now) else None
   fresh = age is not None and 0 <= age < 5
   state = ('unconfirmed' if not fresh or receipt.get('state') != 'ready' else
            'degraded' if active else 'no_new_rx_errors_observed' if data.get('state') == 'no_new_rx_errors' else 'unconfirmed')
@@ -177,9 +179,15 @@ COMMA_SAMPLE = """import json, time
 from pathlib import Path
 def offroad():
   try:
+    Path('/data/nexo_jetlink_enabled').lstat()
+    return False
+  except FileNotFoundError:
+    pass
+  except OSError:
+    return False
+  try:
     return (Path('/data/params/d/IsOffroad').read_text().strip() == '1'
-            and Path('/data/params/d/IsOnroad').read_text().strip() == '0'
-            and not Path('/data/nexo_jetlink_enabled').exists())
+            and Path('/data/params/d/IsOnroad').read_text().strip() == '0')
   except OSError:
     return False
 r = {'host': 'comma', 'interface': 'usb0', 'state': 'unavailable',
@@ -208,11 +216,15 @@ print(json.dumps(r))
 
 
 def comma_sample(target, identity_file=None):
-  from openpilot.tools.jetson.ssh_preflight import COMMA, JETSON, ncm_check, ssh_args
+  from openpilot.tools.jetson.ssh_preflight import COMMA, JETSON, SSHFailure, ncm_check, ssh_args
   if not target.endswith('@' + COMMA):
     raise ValueError('Only the fixed Comma USB peer is supported')
-  ncm_check(target)
   args = ssh_args(target, identity_file)
+  try:
+    route = ncm_check(target)
+  except SSHFailure as error:
+    return {'host': 'comma', 'state': 'unavailable', 'offroad_allowed': False,
+            'code': error.diagnosis.get('code'), 'ncm_reason': error.diagnosis.get('ncm_reason')}
   args[1:1] = ['-S', 'none', '-4', '-b', JETSON, '-o', 'Hostname=' + COMMA,
                '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none', '-o', 'CanonicalizeHostname=no',
                '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no']
@@ -221,6 +233,7 @@ def comma_sample(target, identity_file=None):
                          capture_output=True, text=True, timeout=7, check=False)
     value = json.loads(run.stdout) if run.returncode == 0 and len(run.stdout) < 8192 else {}
     if isinstance(value, dict) and value.get('host') == 'comma':
+      value['verified_usb_route'] = route.get('interface')
       return value
   except (OSError, ValueError, subprocess.SubprocessError):
     pass
@@ -240,6 +253,8 @@ def paired_observation(target, identity_file=None, *, samples=5, interval=2):
               'intervals': intervals, 'read_only': True, 'root_cause_confirmed': False}
     receipt = ncm.read_json(Path('/run/nexo-ncm-status.json'), {})
     jetson = snapshot('jetson', receipt, driver=True, kernel=i == samples-1)
+    if jetson.get('interface') != comma.get('verified_usb_route'):
+      jetson['state'] = 'route_interface_unconfirmed'
     row = {'observer_start_mono': start, 'observer_end_mono': time.monotonic(), 'comma': comma,
            'jetson': jetson, 'quality': quality_summary(receipt)}
     if rows:
@@ -247,7 +262,8 @@ def paired_observation(target, identity_file=None, *, samples=5, interval=2):
     rows.append(row)
     if i < samples-1:
       time.sleep(interval)
-  return {'state': 'observed', 'samples': rows, 'intervals': intervals,
+  return {'state': 'observed' if any(r['relation'] != 'not_comparable' for r in intervals) else 'inconclusive',
+          'samples': rows, 'intervals': intervals,
           'read_only': True, 'load_generated': False, 'root_cause_confirmed': False,
           'packet_loss_rate_verified': False}
 
