@@ -31,6 +31,40 @@ def candidate(key):
   return catalog, catalog['contracts'][item['onnx_sha256']]
 
 
+# Only fixed historical receipts of whole-model builds. They never authorize a retry.
+WHOLE_BUILD_PROFILES = ('3', '3-tactic128', '3-cache-pair', '3-heap-trim',
+                        'workspace-140', 'native-140', 'native-split-140')
+
+
+def whole_build_history(root, spec):
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
+  from openpilot.tools.jetson.nexo_n16_trt_trial import MEMORY_FLOOR
+  rows = {}
+  for name in WHOLE_BUILD_PROFILES:
+    result = read_report(root / 'cache' / f'nexo-carrot-light-speed-2-{name}-result.json')
+    if not result or result.get('model_sha256') != spec['sha256']:
+      rows[name] = {'state': 'unconfirmed'}
+      continue
+    profile = result.get('builder_profile')
+    available = result.get('minimum_memory_available_bytes')
+    memory_stop = (result.get('state') == 'failed'
+                   and result.get('phase') in ('trt_build', 'trt_cold')
+                   and (result.get('stop_reason') == 'host_memory_guard'
+                        or result.get('error') == 'RuntimeError: N16 trial memory reserve below 2 GiB; stopping')
+                   and type(available) is int and 0 <= available < MEMORY_FLOOR)
+    rows[name] = {'state': result.get('state'), 'phase': result.get('phase'),
+                  'elapsed_s': result.get('elapsed_s'), 'minimum_available_bytes': available,
+                  'memory_guard_stop': memory_stop,
+                  'builder_commit': profile.get('upstream') if isinstance(profile, dict) else None,
+                  'gpu_inference_verified': result.get('gpu_inference_verified') is True,
+                  'historical_only': True}
+  count = sum(row.get('memory_guard_stop') is True for row in rows.values())
+  return {'profiles': rows, 'memory_guard_stops': count, 'runtime_floor_bytes': MEMORY_FLOOR,
+          'native_memory_stop_observed': any(rows[key].get('memory_guard_stop') is True
+                                             for key in ('native-140', 'native-split-140')),
+          'oom_confirmed': False, 'retry_authorized': False}
+
+
 def upstream_comparison(root):
   """Read-only upstream-first evidence. No network download, CUDA load or activation."""
   from openpilot.tools.jetson.carrot_external_native import UPSTREAM, SOURCES, SOURCE_DIGEST, source_digest
@@ -58,11 +92,16 @@ def upstream_comparison(root):
     source_match = source_digest(SOURCES) == SOURCE_DIGEST
   except (OSError, ValueError):
     source_match = False
+  plans = inventory(root)
+  history = whole_build_history(root, spec)
+  next_step = ('inspect_independently_attested_plan' if plans.get('claimed_model_matches', 0) else
+               'obtain_compatible_verified_producer_plan_or_new_memory_evidence' if history['native_memory_stop_observed'] else
+               'review_whole_builder_history')
   return {'strategy': 'upstream_first', 'upstream_model_commit': UPSTREAM,
           'release_descriptor': descriptor, 'descriptor_matches_catalog': contract_match,
           'descriptor_signature_verified_here': False, 'bundle_downloaded_or_inspected': False,
           'reviewed_native_source_matches': source_match, 'host': host, 'runtime_package_matches': matches,
-          'existing_plan_inventory': inventory(root),
+          'existing_plan_inventory': plans, 'whole_build_history': history, 'next_step': next_step,
           'recommended_order': ['compare_native_runtime_and_host', 'verify_producer_attested_existing_plan_if_available',
                                 'review_native_whole_builder_failure_before_retry',
                                 'keep_split_research_as_fallback'],
