@@ -1001,6 +1001,8 @@ $('offroadSystem').onclick=async()=>{
       'AI 시작 RAM 관측 · APT 검사 시점 부족분 '+(Number.isFinite(d.apt_pressure?.shortfall_bytes)?(d.apt_pressure.shortfall_bytes/1048576).toFixed(1)+' MiB':'미확인')+' · 검사 '+(d.apt_pressure?.age_s??'미확인')+'초 전 (실제 AI 시작 전 별도 안전 검증 필요)',
       'N16 CPU · '+cpu.state+' · '+(cpu.frames_completed??'미확인')+'/140 · 정확도 통과 '+yes(cpu.verified)];
     const commaNcm=d.comma_ncm_diagnostics, jetsonDriver=n.driver_diagnostics, quality=n.quality_summary;
+    const session=n.session_health;
+    lines.push('HUD 세션 품질 · '+({degraded:'불안정 · USB 연결 표시와 별개',not_connected:'HUD 세션 미연결',link_unavailable:'USB 연결 미확인',observed_without_recent_fault:'현재 관측 이상 없음',unconfirmed:'미확인'}[session?.state]||'미확인')+' · 최근 재접속 관측 '+(session?.recent_retry_count??'미확인')+' · 송신 데이터 지연 '+(session?.producer_stall_reported===true?'관측':session?.producer_stall_reported===false?'현재 미관측':'미확인'));
     lines.push('USB-NCM 데이터 품질 · '+({degraded:'수신 오류 증가 · 연결 정상과 별개',no_new_rx_errors_observed:'이번 구간 신규 RX 오류 없음 · 장기 안정성 미검증',unconfirmed:'미확인'}[quality?.state]||'미확인')+' · 최근 오류 관측 합계 '+(quality?.recent_rx_error_delta_sum??'미확인')+' · 원인 및 손실률 미확정',
       '부팅 USB 대기 '+(quality?.startup_wait_observed_s??'미확인')+'초 · 협상 속도 '+(quality?.usb_speed_mbps??'미확인')+' Mbps (속도 자체는 원인 증거 아님)');
     lines.push('콤마4 USB TX 오류 / Drop '+(commaNcm?.totals?.tx_errors??'미확인')+' / '+(commaNcm?.totals?.tx_dropped??'미확인')+' · RX 오류 '+(commaNcm?.totals?.rx_errors??'미확인'),

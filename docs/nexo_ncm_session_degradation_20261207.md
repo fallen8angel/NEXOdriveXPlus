@@ -1,0 +1,13 @@
+# NEXO USB-NCM session degradation, 2026-12-07
+
+Reviewed Carrot carrot-wip abbe9fa525cbd420188f91623fd11580698d7dac:
+- docs/jetlink_usb_power_20261019.md and tools/jetlink/usb_power.py (blob d9f084a70a44cf3334d47a18c7354a89c80a0419): input-current protection requires a verified empty port, independently powered device and bounded privileged helper. The latest NEXO log does not establish undervoltage or independent power. Reuse only the readback paths for diagnosis; do not change the voter, role or gadget.
+- docs/jetlink_pr534_review_20261007.md: upstream bulk USB/FunctionFS Jetson expects SuperSpeed and uses bounded discovery and transport arbitration. NEXO uses its existing protected NCM-TCP display path. Do not blindly replace that transport or enable external inference.
+- docs/jetlink_konik_usb_recognition_20261023.md: explicit gadget handoff can interrupt ADB/NCM. Do not enable it on the basis of an aggregate RX counter.
+- openpilot/common/jetlink_status.py: current, fresh reports determine link health, not a remembered HELLO. Adapt this principle to the existing NEXO receiver/network receipts, without changing protocol deadlines.
+
+Owner observation: Comma d5a045bc and Jetson c8066bd, carrier=1, 2192 Jetson RX errors increasing by 31 in 2.05s, 22 HUD anomalies/recoveries, idle timeouts, peer resets, snapshot_producer_stalled. Comma interface counters zero at its snapshot. Five successful ping replies do not prove sustained data delivery. Prior clean boot had zero new errors. Boot timestamps across devices are not aligned, and the kernel log does not establish the underlying mechanism.
+
+Reuse the existing paired read-only diagnostic and Offroad/USB route verification. Add fresh HUD session state, up to 32 recent recorded events in a 60s window, version comparison, and read-only upstream USB power node observations (unavailable values remain unknown). The 7000 status distinguishes carrier from degraded/recovering sessions and producer stall observations. No USB reconfiguration, role/power change, deadline extension, control changes, production AI activation or new transport is introduced.
+
+After both installed versions match, use the existing paired diagnostic while parked. If errors persist, compare controlled independently-powered cable/hub configurations and collect sender-side close/producer evidence and kernel/driver evidence before proposing a specific recovery patch. Never interpret the aggregation timer count as a USB error or the sysfs power vote as measured electrical current. This patch is an observability improvement, not proof of a physical repair. Keep AI trials paused while link quality is degraded.
