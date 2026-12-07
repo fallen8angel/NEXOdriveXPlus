@@ -1,11 +1,14 @@
 """CPU-only checkpoint identity and focused arithmetic regression tests."""
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from openpilot.tools.jetson import carrot_external_checkpoint as checkpoint
 from openpilot.tools.jetson import carrot_external_focus as focus
+from openpilot.tools.jetson import carrot_external_partb_refine as refine
+from openpilot.tools.jetson import carrot_external_three_stage as three
 from openpilot.tools.jetson.nexo_n16_diagnostics import save_json
 
 
@@ -32,6 +35,8 @@ def test_completed_leaf_receipts_are_bound_to_release_runtime_and_dependencies(t
   second = checkpoint.Checkpoint(cache, release, stage, identity)
   assert second.get(role) == result
   assert second.summary()['reused_roles'] == [role]
+  assert second.summary()['identity_status'] == 'same_identity'
+  assert second.summary()['loaded_roles'] == 1
   save_json(stage / 'split_refine_anchor_427.json',
             {'state': 'measured', 'control_exact': True, 'process_peak_rss_bytes': 999})
   assert second.get(role) == result
@@ -44,7 +49,10 @@ def test_completed_leaf_receipts_are_bound_to_release_runtime_and_dependencies(t
   (stage / 'refine-427-right.onnx').write_bytes(b'refine-427-right.onnx')
   assert second.get(role) == result
   (release / 'SOURCE_COMMIT').write_text('d' * 40)
-  assert checkpoint.Checkpoint(cache, release, stage, identity).get(role) is None
+  changed = checkpoint.Checkpoint(cache, release, stage, identity)
+  assert changed.get(role) is None
+  assert changed.summary()['identity_status'] == 'identity_mismatch'
+  assert changed.summary()['reuse_misses'][role] == 'no_matching_receipt'
 
 
 def test_checkpoint_refuses_untrusted_or_tampered_evidence(tmp_path):
@@ -75,3 +83,81 @@ def test_explicit_fp32_add_then_fp16_rounding_is_measured_not_assumed():
   assert focus.add_rounding((a, b), observed)['outside_tolerance'] == 1
   with pytest.raises(ValueError, match='FP16'):
     focus.add_rounding((a.astype(np.float32), b), exact)
+
+
+def probe_comparison(a, b, *, index=528, name='masked_fill'):
+  port = SimpleNamespace(name=name, type='tensor(float16)', shape=[3])
+  values, details = {}, {}
+  for side, value in (('whole', a), ('right', b)):
+    values[side], details[side] = refine.internal_probe_value(port, value)
+  return refine.compare_internal_probe(427, index, name, values, details)
+
+
+def test_masked_probe_records_negative_inf_positions_without_finite_parity_credit():
+  a = np.array([1, -np.inf, 2], dtype=np.float16)
+  b = np.array([1, -np.inf, 2.25], dtype=np.float16)
+  row = probe_comparison(a, b)
+  assert row['state'] == 'masked_probe_observed'
+  assert row['metric'] is None
+  assert row['mask_positions_equal'] is True
+  assert row['mask_semantics_verified'] is False
+  assert row['probe_contracts']['whole']['negative_inf_count'] == 1
+  assert row['finite_subset_metric']['outside_tolerance'] == 1
+  other = probe_comparison(a, b[::-1].copy())
+  assert other['mask_positions_equal'] is True
+  changed = probe_comparison(a, np.array([-np.inf, 1, 2], dtype=np.float16))
+  assert changed['mask_positions_equal'] is False
+  assert changed['mask_position_mismatches'] == 2
+  assert not checkpoint.Checkpoint.reusable('split_refine_probe_427_528',
+    {**row, 'controls_exact': True, 'gpu_build_authorized': False})
+
+
+def test_internal_probe_distinguishes_invalid_values_and_preserves_finite_comparison():
+  a = np.array([1, 2, 3], dtype=np.float16)
+  assert probe_comparison(a, a)['metric']['passed'] is True
+  assert probe_comparison(a, a.astype(np.float32))['state'] == 'unsupported_probe_contract'
+  assert probe_comparison(a, a[:2])['state'] == 'unsupported_probe_contract'
+  for nonfinite in (np.nan, np.inf):
+    b = np.array([1, nonfinite, 3], dtype=np.float16)
+    assert probe_comparison(a, b)['state'] == 'unsupported_probe_nonfinite'
+  b = np.array([1, -np.inf, 3], dtype=np.float16)
+  assert probe_comparison(a, b, index=529)['state'] == 'unsupported_probe_nonfinite'
+
+
+def test_optional_probe_never_weakens_public_output_or_input_contract():
+  port = lambda name: SimpleNamespace(name=name, type='tensor(float16)', shape=[3])
+  clean = np.ones(3, dtype=np.float16)
+  bad = np.array([1, -np.inf, 3], dtype=np.float16)
+  class Session:
+    def __init__(self, public):
+      self.public = public
+
+    def get_inputs(self):
+      return [port('input')]
+
+    def get_outputs(self):
+      return [port('outputs'), port('masked_fill')]
+
+    def run(self, names, feeds):
+      return [self.public, bad]
+
+  public, _, detail = refine.call_internal_probe(Session(clean), {'input': clean}, 'masked_fill')
+  assert np.array_equal(public['outputs'], clean)
+  assert detail['negative_inf_count'] == 1
+  with pytest.raises(ValueError, match='outputs'):
+    refine.call_internal_probe(Session(bad), {'input': clean}, 'masked_fill')
+  with pytest.raises(ValueError, match='input'):
+    refine.call_internal_probe(Session(clean), {'input': bad}, 'masked_fill')
+
+
+def test_report_distinguishes_unmeasured_and_masked_probes():
+  row = {'state': 'masked_probe_observed', 'index': 528, 'controls_exact': True, 'metric': None}
+  measured = {'state': 'measured', 'index': 341, 'controls_exact': True,
+              'metric': {'passed': False}}
+  receipt = three.report({'split_refine_probe_427_528': row, 'split_focus_middle_341': measured})
+  assert receipt['diagnostic_coverage_complete'] is False
+  assert receipt['trace_coverage']['exceptional_or_untrusted'][0]['index'] == 528
+  assert 640 in receipt['trace_coverage']['unmeasured_indices']
+  assert receipt['middle_trace']['first_sampled_outside']['index'] == 341
+  assert receipt['gpu_build_authorized'] is False
+  assert receipt['production_activation_allowed'] is False
