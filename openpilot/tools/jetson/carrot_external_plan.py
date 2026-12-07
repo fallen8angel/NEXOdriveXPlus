@@ -121,24 +121,58 @@ def runtime_identity():
   return result
 
 
+def checked_metadata(fd, p, spec, pin):
+  """Shared upstream cache contract plus NEXO independent producer digest."""
+  if not re.fullmatch('[a-f0-9]{64}', pin):
+    raise ValueError('Independent trusted producer manifest SHA256 required')
+  proof = metadata(fd, p.with_suffix('.provenance.json').name, pin)
+  if (proof.get('model_sha256') != spec['sha256'] or spec['sha256'] != GPU_TRIAL_SHA
+      or proof.get('patched_sha256') != PATCHED_SHA or not re.fullmatch('[a-f0-9]{40}', str(proof.get('producer_commit')))
+      or not all(re.fullmatch('[a-f0-9]{64}', str(proof.get(k))) for k in ('metadata_sha256', 'plan_sha256'))):
+    raise ValueError('Incomplete or incompatible authenticated build provenance')
+  meta = metadata(fd, p.with_suffix('.json').name, proof['metadata_sha256'])
+  if (meta.get('backend') != 'trt' or meta.get('spec', spec) != spec
+      or ('source_sha256' not in meta and 'spec' not in meta)
+      or meta.get('imported_plan_sha256', proof['plan_sha256']) != proof['plan_sha256']
+      or meta.get('source_sha256', spec['sha256']) != spec['sha256']
+      or meta.get('fp16') is not True or meta.get('strongly_typed') is not False):
+    raise ValueError('Native engine metadata differs from the reviewed FP16 model contract')
+  return proof, meta
+
+
+def audit_reviewed(root, spec, relative, pin):
+  """Read-only metadata admission check. The full guarded trial still hashes and loads separately."""
+  p = plan_path(relative)
+  with directory(root, p.parent) as fd:
+    proof, meta = checked_metadata(fd, p, spec, pin)
+    runtime = proof.get('runtime')
+    if (not isinstance(runtime, dict) or runtime.get('device') != 'Orin-sm87'
+        or runtime.get('trt_version') != '10.3.0'
+        or not isinstance(runtime.get('l4t_package'), str) or not runtime['l4t_package'].startswith('36.4.7-')
+        or not isinstance(runtime.get('device_model'), str) or not runtime['device_model']
+        or any(type(runtime.get(k)) is not int or runtime[k] <= 0
+               for k in ('multiprocessors', 'device_memory_bytes', 'cuda_runtime', 'cuda_driver'))
+        or any(meta.get(k) != runtime[k] for k in ('device', 'trt_version'))):
+      raise ValueError('Incomplete or inconsistent producer runtime metadata')
+    with regular(fd, p.name, MAX_PLAN) as stream:
+      size = os.fstat(stream.fileno()).st_size
+      if size != proof.get('plan_bytes'):
+        raise ValueError('Engine size mismatch')
+  return {'state': 'metadata_checked', 'plan_bytes': size, 'model_sha256': spec['sha256'],
+          'producer_commit': proof['producer_commit'], 'provenance_sha256': pin,
+          'producer_runtime': proof.get('runtime'), 'sidecar_device': meta.get('device'),
+          'sidecar_trt_version': meta.get('trt_version'),
+          'independent_pin_trust_requires_operator': True,
+          'plan_sha256_verified': False, 'runtime_compatibility_verified': False,
+          'gpu_inference_verified': False, 'production_activation_allowed': False,
+          'deserialized': False, 'read_only': True}
+
+
 def import_reviewed(root, stage, source, spec, relative, pin):
   from jetlink.spec import spec_from_onnx
   p = plan_path(relative)
-  if not re.fullmatch('[a-f0-9]{64}', pin):
-    raise ValueError('Independent trusted producer manifest SHA256 required')
   with directory(root, p.parent) as fd:
-    proof = metadata(fd, p.with_suffix('.provenance.json').name, pin)
-    if (proof.get('model_sha256') != spec['sha256'] or spec['sha256'] != GPU_TRIAL_SHA
-        or proof.get('patched_sha256') != PATCHED_SHA or not re.fullmatch('[a-f0-9]{40}', str(proof.get('producer_commit')))
-        or not all(re.fullmatch('[a-f0-9]{64}', str(proof.get(k))) for k in ('metadata_sha256', 'plan_sha256'))):
-      raise ValueError('Incomplete or incompatible authenticated build provenance')
-    meta = metadata(fd, p.with_suffix('.json').name, proof['metadata_sha256'])
-    if (meta.get('backend') != 'trt' or meta.get('spec', spec) != spec
-        or ('source_sha256' not in meta and 'spec' not in meta)
-        or meta.get('imported_plan_sha256', proof['plan_sha256']) != proof['plan_sha256']
-        or meta.get('source_sha256', spec['sha256']) != spec['sha256']
-        or meta.get('fp16') is not True or meta.get('strongly_typed') is not False):
-      raise ValueError('Native engine metadata differs from the reviewed FP16 model contract')
+    proof, meta = checked_metadata(fd, p, spec, pin)
     if spec_from_onnx(str(source), spec['frame_skip']).to_dict() != spec:
       raise ValueError('Original ONNX differs from the upstream model contract')
     host = runtime_identity()
