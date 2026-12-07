@@ -206,8 +206,17 @@ try:
           totals[k] = v
       except (OSError, ValueError):
         pass
+    udc = []
+    for entry in sorted(Path('/sys/class/udc').glob('*'))[:8]:
+      item = {'name': entry.name[:80]}
+      for key in ('state', 'current_speed', 'maximum_speed'):
+        try:
+          item[key] = (entry/key).read_text().strip()[:80]
+        except OSError:
+          pass
+      udc.append(item)
     if idx == int((p/'ifindex').read_text()) and offroad():
-      r.update(totals=totals, offroad_allowed=True,
+      r.update(totals=totals, usb_gadget_udc=udc, offroad_allowed=True,
                state='observed' if {'rx_errors','tx_dropped'} <= totals.keys() else 'incomplete')
 except (OSError, ValueError):
   pass
