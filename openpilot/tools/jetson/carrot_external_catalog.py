@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 from openpilot.tools.jetson.nexo_n16_registry import hash_matches, load_registry
@@ -68,16 +69,19 @@ def whole_build_history(root, spec):
 def reset_evidence(pstore=Path('/sys/fs/pstore')):
   """Passive prior-console classification, never infer PMU timeout caused reboot."""
   try:
-    with (pstore / 'console-ramoops-0').open('rb') as stream:
-      raw = stream.read((1 << 20) + 1)
-    if len(raw) > 1 << 20:
-      raise ValueError('oversized console')
+    from openpilot.tools.jetson.nexo_n16_upstream_audit import read_bounded
+    raw = read_bounded(pstore / 'console-ramoops-0', limit=1 << 20)
   except (OSError, ValueError):
     return {'available': False, 'reboot_cause_confirmed': False}
   lines = raw.decode(errors='replace').splitlines()
   pmu = [i for i, line in enumerate(lines) if 'nvgpu:' in line and 'PMU wait timeout expired' in line]
   reboot = [i for i, line in enumerate(lines) if 'reboot: Restarting system' in line]
+  nvmap = [i for i, line in enumerate(lines) if 'NvMapMemAllocInternalTagged:' in line and re.search(r'\berror 12\b', line)]
+  oom = [i for i, line in enumerate(lines) if 'Out of memory: Killed process' in line or 'oom-kill:' in line]
   return {'available': True, 'gpu_pmu_timeout_observed': bool(pmu),
+          'nvmap_error_12_observed': bool(nvmap), 'kernel_oom_observed': bool(oom),
+          'nvmap_precedes_restart_in_console': bool(nvmap and reboot and nvmap[-1] < reboot[-1]),
+          'same_cause_as_upstream_failure_verified': False,
           'kernel_restart_observed': bool(reboot),
           'pmu_precedes_restart_in_console': bool(pmu and reboot and pmu[-1] < reboot[-1]),
           'reboot_cause_confirmed': False, 'raw_console_exported': False}
