@@ -34,7 +34,7 @@ def candidate(key):
 
 # Only fixed historical receipts of whole-model builds. They never authorize a retry.
 WHOLE_BUILD_PROFILES = ('3', '3-tactic128', '3-cache-pair', '3-heap-trim',
-                        'workspace-140', 'native-140', 'native-split-140', 'native-seeded-140')
+                        'workspace-140', 'native-140', 'native-split-140', 'native-seeded-140', 'native-cold512-140')
 
 
 def whole_build_history(root, spec):
@@ -128,6 +128,8 @@ def upstream_comparison(root):
           'runtime_bundle_audit_available': True,
           'native_seeded_research_available': True,
           'native_seeded_research_requires_accepted_private_seed': True,
+          'native_cold512_research_available': True,
+          'native_cold512_automatic_retry_allowed': False,
           'bundle_audit_command': '--audit-runtime-bundle',
           'recommended_order': ['compare_native_runtime_and_host', 'verify_producer_attested_existing_plan_if_available',
                                 'review_native_whole_builder_failure_before_retry',
