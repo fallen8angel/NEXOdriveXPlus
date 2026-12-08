@@ -15,6 +15,29 @@ from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN, RUNTIME_
 CARROT_REFERENCE = '0502bff33bffa1a0ab78486848ce733b3d5d2a34'
 BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
 
+# Exact carrot-wip source objects, not a claim that these features executed.
+RUNTIME_BLOBS = {
+  'engine.py': 'fae6aebb3c527837797a7ab10c3b5eeb659dfe42',
+  'device_state.py': '6ef4665a2a743e5bdd32a5d1d5387ef4dfff9ae6',
+  'state_buffers.py': '5a8069930dc9dd661dee83bc41f16cb19edad391',
+  'cudart.py': 'a65152a7448e4d2d0ef4fc401e887a915e70efc8',
+}
+
+
+def runtime_source_comparison(release):
+  vendor = release / baseline.VENDOR / 'server/backends/trt'
+  return {'reference_commit': CARROT_REFERENCE,
+          'installed_sources': {name: baseline.source_identity(vendor / name, blob)
+                                for name, blob in RUNTIME_BLOBS.items()},
+          'cuda_graph_anchor_checked_in_existing_replay_code': True,
+          'full_state_cpu_gpu_comparison_required': True,
+          'device_state_reuse_requires_separate_parity_validation': True,
+          'cuda_graph_runtime_verified_here': False,
+          'device_state_runtime_verified_here': False,
+          'paced_20hz_verified_here': False,
+          'physical_hud_verified_here': False,
+          'vehicle_control_allowed': False}
+
 
 def timing_seed_identity(root):
   """Hash only the existing device-keyed timing seed, not plans or model weights."""
@@ -84,6 +107,7 @@ def compare(root, guard):
     source_match = source_digest(SOURCES) == SOURCE_DIGEST
   except (OSError, ValueError):
     source_match = False
+  runtime = runtime_source_comparison(release)
   after = snapshot()
   if (getattr(guard, 'live_state', guard)() is not True or BOOT_ID.read_text().strip() != boot
       or (root / 'current').resolve() != release or config.read_bytes() != original):
@@ -109,6 +133,7 @@ def compare(root, guard):
           'service_memory_is_cgroup_charge_not_reclaimable_ram': True,
           'service_stop_memory_savings_proven': False,
           'timing_seed': seed, 'whole_build_history': history,
+          'runtime_source_comparison': runtime,
           'previous_console_evidence': reset,
           'matched_success_environment_verified': False, 'services_changed': False,
           'cache_changed': False, 'engine_build_attempted': False,
