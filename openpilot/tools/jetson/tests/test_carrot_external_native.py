@@ -146,3 +146,74 @@ def test_native_split_prepatch_receipt(tmp_path, monkeypatch):
   assert (tmp_path / 'patched.onnx').stat().st_mode & 0o777 == 0o400
   with pytest.raises(ValueError, match='fresh private'):
     native.prepatch(source, tmp_path)
+
+
+@pytest.mark.parametrize('fault', [None, 'missing', 'changed', 'rejected'])
+def test_native_seeded_build_private_seed_and_upstream_options(tmp_path, monkeypatch, fault):
+  from openpilot.tools.jetson import carrot_external_timing as timing
+  from openpilot.tools.jetson import nexo_n16_parser_memory as memory
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
+  import contextlib
+
+  spec = external.trial_spec()[1]
+  stage = tmp_path / 'scratch'
+  stage.mkdir()
+  (tmp_path / 'SOURCE_COMMIT').write_text('2' * 40)
+  source = stage / 'model.onnx'
+  source.write_bytes(b'fixture')
+  engines = tmp_path / 'cache/engines'
+  engines.mkdir(parents=True)
+  original = b'header-and-tactics'
+  (engines / timing.NAME).write_bytes(original)
+  if fault != 'missing':
+    timing.snapshot_seed(tmp_path, stage)
+  if fault == 'changed':
+    (stage / timing.NAME).write_bytes(b'x' * len(original))
+  runtime = {'device': 'Orin-sm87', 'trt_version': '10.3.0'}
+  monkeypatch.setattr(memory, 'host_fingerprint', lambda: {'python_packages': {}})
+  monkeypatch.setattr(memory, 'process_snapshot', lambda: {})
+  monkeypatch.setattr(plan, 'runtime_identity', lambda: runtime)
+  monkeypatch.setattr(native, 'prepatched_input', lambda *args: contextlib.nullcontext())
+  patch = hashlib.sha256(b'patch').hexdigest()
+  monkeypatch.setattr(native, 'PATCHED_SHA', patch)
+  (stage / 'onnx_prepatch.json').write_text(json.dumps({'sha256': patch}))
+
+  class Cache:
+    def __init__(self, path, backend):
+      self.engines = path / 'engines'
+      self.engines.mkdir(parents=True)
+    def entry(self, sha):
+      path = self.engines / (sha[:16] + '.trt10.3.0.Orin-sm87.plan')
+      meta = path.with_suffix('.json')
+      return SimpleNamespace(path=path, meta_path=meta, meta=lambda: json.loads(meta.read_bytes()))
+
+  built = []
+  def build(src, target, *, timing_cache, **opts):
+    assert src == source and opts['optimization_level'] == 3 and opts['fp16'] is True
+    assert opts['workspace'] == 512 << 20 and opts['meta_extra'] == {'spec': spec}
+    assert timing_cache.parent == target.parent and timing_cache.read_bytes() == original
+    cfg = SimpleNamespace(builder_optimization_level=3, get_memory_pool_limit=lambda _: opts['workspace'],
+                          create_timing_cache=lambda blob: SimpleNamespace(serialize=lambda: blob or b'header'),
+                          set_timing_cache=lambda cache, **kw: fault != 'rejected')
+    vendor._load_timing_cache(cfg, timing_cache)
+    built.append(True)
+    target.write_bytes(b'candidate-plan')
+    target.with_suffix('.json').write_text(json.dumps(dict(spec=spec, **runtime, fp16=True,
+        strongly_typed=False, optimization_level=3, backend='trt')))
+  vendor = SimpleNamespace(workspace_bytes=lambda: 512 << 20, timing_cache_path=lambda parent: parent / timing.NAME,
+                           trt=SimpleNamespace(MemoryPoolType=SimpleNamespace(WORKSPACE=1)),
+                           _load_timing_cache=None, build_engine=build)
+  monkeypatch.setitem(native.sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(build=vendor))
+  monkeypatch.setattr(native, 'native_backend', lambda: (object(), Cache))
+  if fault is not None:
+    with pytest.raises((ValueError, RuntimeError)):
+      native.build(tmp_path, source, spec, stage, split=True, seeded=True)
+    assert not built and not (stage / 'research.plan').exists()
+  else:
+    proof = native.build(tmp_path, source, spec, stage, split=True, seeded=True)
+    assert built == [True] and proof['sha256'] == hashlib.sha256(b'candidate-plan').hexdigest()
+    assert read_report(stage / 'timing-seed.json')['accepted'] is True
+    assert (stage / 'research.plan').read_bytes() == b'candidate-plan'
+  assert (engines / timing.NAME).read_bytes() == original
+  assert vendor._load_timing_cache is None
+  assert not (tmp_path / 'cache/engine-candidates').exists()
