@@ -6,6 +6,7 @@ import time
 
 from openpilot.tools.jetson import nexo_n16_build_environment as baseline
 from openpilot.tools.jetson.carrot_external_catalog import candidate, whole_build_history, reset_evidence
+from openpilot.tools.jetson.carrot_external_host_risk import power_mode, upstream_risk, next_diagnostic
 from openpilot.tools.jetson.carrot_external_native import SOURCES, SOURCE_DIGEST, UPSTREAM, source_digest
 from openpilot.tools.jetson.carrot_external_plan import directory, regular
 from openpilot.tools.jetson.carrot_external_stage import protected_data
@@ -90,7 +91,7 @@ def compare(root, guard):
   protected_data(root)
   release = (root / 'current').resolve(strict=True)
   config = root / 'updates/nexo-ncm.json'
-  original = config.read_bytes()
+  original = baseline.read_bounded(config)
   import json
   setting = json.loads(original)
   if setting.get('display_only') is not True or setting.get('transport') != 'ncm-tcp':
@@ -108,9 +109,11 @@ def compare(root, guard):
   except (OSError, ValueError):
     source_match = False
   runtime = runtime_source_comparison(release)
+  power = power_mode()
+  risk = upstream_risk()
   after = snapshot()
   if (getattr(guard, 'live_state', guard)() is not True or BOOT_ID.read_text().strip() != boot
-      or (root / 'current').resolve() != release or config.read_bytes() != original):
+      or (root / 'current').resolve() != release or baseline.read_bounded(config) != original):
     raise RuntimeError('Offroad or installation identity changed during observation')
   memory = memory_comparison(before, after, history)
   boot_services = ('carrot-jetlink.service', 'carrot-jetlink-hud.service')
@@ -121,7 +124,9 @@ def compare(root, guard):
                                'update_host_blob': '4e21560e1514e26fac9d162d70bd8ef1879ee5de',
                                'probe_release_blob': 'bef60b446896388feac6babfddc63079260ca289',
                                'builder_blob': 'cd750be7aa5fa4639451d03346f1797950458270',
-                               'boot_requires_inference_hud_stopped': True,
+                               'usb_boot_gate_verifies_release_not_engine': True,
+                               'normal_server_builds_on_request': True,
+                               'legacy_activation_probe_requires_inference_hud_stopped': True,
                                'uses_separate_probe_before_activation': True,
                                'finite_recurrent_probe_frames': 3,
                                'documented_build_seconds': 47.0,
@@ -135,6 +140,8 @@ def compare(root, guard):
           'timing_seed': seed, 'whole_build_history': history,
           'runtime_source_comparison': runtime,
           'previous_console_evidence': reset,
+          'power_mode': power, 'upstream_risk_reference': risk,
+          'host_review': next_diagnostic(seed, memory, reset, power),
           'matched_success_environment_verified': False, 'services_changed': False,
           'cache_changed': False, 'engine_build_attempted': False,
           'gpu_build_authorized': False, 'gpu_inference_verified': False,
