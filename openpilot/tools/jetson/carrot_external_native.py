@@ -190,6 +190,10 @@ def retain(cache, stage, result):
       or any(result[k].get('frames') != n or result[k].get('outside_tolerance') != 0 or result[k].get('policy') != POLICY
              for k, n in [('short_gpu', 3), ('gpu_replay', 140)])):
     raise ValueError('Incomplete native plan validation evidence')
+  if result.get('cache_mode') == 'native-seeded':
+    seed = read_report(stage / 'timing-seed.json')
+    if seed.get('accepted') is not True or seed.get('initial_cache') != 'seeded':
+      raise ValueError('Seeded native retention requires accepted timing cache evidence')
   validated = stage / 'native-cache/engines'
   save_json(validated / 'validation.json', {'model_sha256': result['model_sha256'], 'plan_sha256': built['sha256'],
               'provenance_sha256': built['provenance_sha256'], 'short_gpu': result['short_gpu'], 'gpu_replay': result['gpu_replay'],
