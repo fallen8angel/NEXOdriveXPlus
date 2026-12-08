@@ -33,7 +33,7 @@ def candidate(key):
 
 # Only fixed historical receipts of whole-model builds. They never authorize a retry.
 WHOLE_BUILD_PROFILES = ('3', '3-tactic128', '3-cache-pair', '3-heap-trim',
-                        'workspace-140', 'native-140', 'native-split-140')
+                        'workspace-140', 'native-140', 'native-split-140', 'native-seeded-140')
 
 
 def whole_build_history(root, spec):
@@ -61,7 +61,7 @@ def whole_build_history(root, spec):
   count = sum(row.get('memory_guard_stop') is True for row in rows.values())
   return {'profiles': rows, 'memory_guard_stops': count, 'runtime_floor_bytes': MEMORY_FLOOR,
           'native_memory_stop_observed': any(rows[key].get('memory_guard_stop') is True
-                                             for key in ('native-140', 'native-split-140')),
+                                             for key in ('native-140', 'native-split-140', 'native-seeded-140')),
           'oom_confirmed': False, 'retry_authorized': False}
 
 
@@ -122,6 +122,8 @@ def upstream_comparison(root):
           'existing_plan_inventory': plans, 'whole_build_history': history, 'next_step': next_step,
           'previous_console_evidence': reset_evidence(),
           'runtime_bundle_audit_available': True,
+          'native_seeded_research_available': True,
+          'native_seeded_research_requires_accepted_private_seed': True,
           'bundle_audit_command': '--audit-runtime-bundle',
           'recommended_order': ['compare_native_runtime_and_host', 'verify_producer_attested_existing_plan_if_available',
                                 'review_native_whole_builder_failure_before_retry',
