@@ -553,9 +553,10 @@ def test_missing_timing_seed_never_launches_cold_build_or_cpu(tmp_path, monkeypa
   monkeypatch.setattr(external, 'source_path', lambda *_: tmp_path / 'source')
   monkeypatch.setattr(trial, 'verify_whole_vendor', lambda *_: 'fixture')
   monkeypatch.setattr(external.multiprocessing, 'get_context', lambda *_: pytest.fail('unexpected child'))
-  external.worker(tmp_path, tmp_path, tmp_path, 3, 256, 'existing')
-  result = read_report(tmp_path / 'result.json')
-  assert result['state'] == 'failed' and result['phase'] == 'timing_seed_preflight' and not result['gpu_inference_verified']
+  for mode, frames in (('existing', 3), ('native-seeded', 140)):
+    external.worker(tmp_path, tmp_path, tmp_path, frames, 256, mode)
+    result = read_report(tmp_path / 'result.json')
+    assert result['state'] == 'failed' and result['phase'] == 'timing_seed_preflight' and not result['gpu_inference_verified']
   for frames, tighter in ((3, True), (140, False), (None, False)):
     with pytest.raises(ValueError, match='Timing cache reuse'):
       trial.trial(lambda: pytest.fail('unexpected admission'), external_cache_mode='existing', external_frames=frames, external_tactic128=tighter)
@@ -631,3 +632,38 @@ def test_pair_uses_only_one_cpu_reference_and_aborts_on_worker_failure(tmp_path,
   else:
     assert result['state'] == 'candidate_accuracy_failed'
     assert manage.offline_stage({**result, 'cache_mode': 'pair'}, 3, True, 'boot', 12) == 'parity_failed'
+
+
+@pytest.mark.parametrize('accepted', [True, False])
+def test_native_private_seed_receipt_separate_from_engine_directory(tmp_path, accepted):
+  from openpilot.tools.jetson import carrot_external_timing as timing
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
+  engines = tmp_path / 'engines'
+  engines.mkdir()
+  seed = b'header-and-tactics'
+  (engines / timing.NAME).write_bytes(seed)
+  receipt = {'name': timing.NAME, 'bytes': len(seed), 'sha256': hashlib.sha256(seed).hexdigest()}
+  entered = []
+  def build(source, plan, timing_cache, **options):
+    cfg = SimpleNamespace(builder_optimization_level=3,
+                          get_memory_pool_limit=lambda _: 512 << 20,
+                          create_timing_cache=lambda blob: SimpleNamespace(serialize=lambda: blob or b'header'),
+                          set_timing_cache=lambda cache, **kw: accepted)
+    vendor._load_timing_cache(cfg, timing_cache)
+    entered.append(True)
+  vendor = SimpleNamespace(timing_cache_path=lambda stage: stage / timing.NAME,
+                           trt=SimpleNamespace(MemoryPoolType=SimpleNamespace(WORKSPACE=1)),
+                           _load_timing_cache=None, build_engine=build)
+  def run():
+    timing.build_cached(vendor, None, engines / 'research.plan', receipt, dict,
+                        receipt_dir=tmp_path, verify_workspace=True, optimization_level=3, workspace=512 << 20)
+  if accepted:
+    run()
+  else:
+    with pytest.raises(RuntimeError, match='rejected'):
+      run()
+  proof = read_report(tmp_path / 'timing-seed.json')
+  assert proof['accepted'] is accepted and proof['effective_workspace_bytes'] == 512 << 20
+  assert bool(entered) is accepted
+  assert not (engines / 'timing-seed.json').exists()
+  assert vendor._load_timing_cache is None
