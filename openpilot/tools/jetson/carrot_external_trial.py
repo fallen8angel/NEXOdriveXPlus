@@ -417,7 +417,7 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
     raise
 
 
-def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, reviewed_plan=None):
+def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, reviewed_plan=None, donor_seed=None):
   os.setsid()
   os.nice(5)
   os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
@@ -436,7 +436,15 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       from openpilot.tools.jetson.carrot_external_timing import snapshot_seed
       status['phase'] = 'timing_seed_preflight'
       save_json(stage / 'result.json', status)
-      snapshot_seed(root, stage)
+      if donor_seed is not None:
+        if cache_mode != 'native-seeded' or reviewed_plan is not None:
+          raise ValueError('Donor seed requires the native-seeded research profile')
+        from openpilot.tools.jetson.carrot_external_donor_seed import snapshot_donor_seed
+        snapshot_donor_seed(root, stage, *donor_seed, spec)
+      else:
+        snapshot_seed(root, stage)
+    elif donor_seed is not None:
+      raise ValueError('Donor seed requires the native-seeded research profile')
     handoffs = {}
     roles = ('onnx_prepatch', 'parser_memory') if frames is None else PHASES
     if cache_mode in ('split-cpu', 'split-gpu'):
@@ -662,6 +670,8 @@ def main():
   mode.add_argument('--native-cold512-builder', action='store_true', help='Explicit private cold 512 MiB upstream build experiment, then 3/140 parity; no automatic retry')
   mode.add_argument('--native-split-builder', action='store_true', help='Run the reviewed upstream ONNX patch in a separate child before the private native build')
   parser.add_argument('--provenance-sha256', help='Independent SHA256 of the authenticated producer attestation')
+  parser.add_argument('--donor-seed-dir', help='Explicit private donor directory for native-seeded research only')
+  parser.add_argument('--donor-provenance-sha256', help='Independent trusted SHA256 of donor timing-provenance.json')
   mode.add_argument('--stage-model', action='store_true', help='Fetch the signed-manifest ONNX to protected DATA only')
 
   parser.add_argument('--tactic128', action='store_true', help='Isolated 3-frame comparison with a 128 MiB tactic DRAM limit')
@@ -672,6 +682,11 @@ def main():
     parser.error('--reviewed-plan or --reviewed-plan-audit requires --provenance-sha256')
   if args.tactic128 and (args.upstream_audit or args.build_environment_audit or args.audit_runtime_bundle or args.inventory_plans or args.reviewed_plan_audit or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.native_seeded_builder or args.native_cold512_builder or args.heap_trim_build or args.split_cpu_only or args.split_gpu_trial or args.split_diagnose or args.split_partb or args.split_refine or args.split_window or args.split_three):
     parser.error('Conflict with --tactic128')
+  donor_seed = None
+  if args.donor_seed_dir is not None or args.donor_provenance_sha256 is not None:
+    if not args.donor_seed_dir or not args.donor_provenance_sha256 or not args.native_seeded_builder:
+      parser.error('Both donor seed arguments require --native-seeded-builder')
+    donor_seed = (args.donor_seed_dir, args.donor_provenance_sha256)
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   if args.reviewed_plan_audit:
     from openpilot.tools.jetson.carrot_external_plan import audit_reviewed
@@ -742,7 +757,8 @@ def main():
   plan = (args.reviewed_plan, args.provenance_sha256) if args.reviewed_plan else None
   result = trial(guard, external_frames=None if args.parser_memory_only else frames, external_plan=plan,
                  external_parser_only=args.parser_memory_only, external_tactic128=args.tactic128, external_cache_mode=cache_mode,
-                 on_progress=lambda message: print(message, flush=True))
+                 on_progress=lambda message: print(message, flush=True),
+                 **({'external_donor_seed': donor_seed} if donor_seed is not None else {}))
   print(json.dumps(result, ensure_ascii=False, indent=2))
   return 0 if result['state'] in ('candidate_short_match', 'candidate_parity_passed', 'external_parser_memory_complete', 'external_split_cpu_complete', 'external_split_diagnosis_complete', 'external_partb_diagnosis_complete', 'external_split_refinement_complete', 'external_split_window_complete', 'external_split_three_complete') else 1
 
