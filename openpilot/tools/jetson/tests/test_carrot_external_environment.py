@@ -61,6 +61,7 @@ def test_guard_before_and_after_observation(tmp_path, monkeypatch):
   monkeypatch.setattr(env, 'snapshot', lambda: {'MemTotal_bytes': 8 << 30, 'MemAvailable_bytes': 7 << 30})
   monkeypatch.setattr(env.baseline, 'service_snapshot', lambda: {})
   monkeypatch.setattr(env, 'reset_evidence', lambda: {'available': False})
+  monkeypatch.setattr(env, 'power_mode', lambda: {'state': 'unavailable', 'power_mode_changed': False})
   monkeypatch.setattr(env, 'source_digest', lambda p: env.SOURCE_DIGEST)
   values = iter((True, False))
   with pytest.raises(RuntimeError, match='identity changed'):
@@ -70,6 +71,10 @@ def test_guard_before_and_after_observation(tmp_path, monkeypatch):
   assert result['memory']['start_reserve_observed_at_both_endpoints']
   assert result['carrot_reference']['successful_build_timing_cache_hit'] is None
   assert not result['inference_hud_inactive_observed']
+  assert result['carrot_reference']['usb_boot_gate_verifies_release_not_engine']
+  assert result['power_mode']['power_mode_changed'] is False
+  assert result['host_review']['retry_authorized'] is False
+  assert 'prior_console_unavailable' in result['host_review']['observations_requiring_review']
   for key in ('services_changed', 'cache_changed', 'engine_build_attempted', 'gpu_build_authorized',
               'gpu_inference_verified', 'production_activation_allowed', 'matched_success_environment_verified'):
     assert result[key] is False
@@ -79,4 +84,17 @@ def test_guard_before_and_after_observation(tmp_path, monkeypatch):
     return {}
   monkeypatch.setattr(env.baseline, 'service_snapshot', changed_services)
   with pytest.raises(RuntimeError, match='identity changed'):
+    env.compare(tmp_path, lambda: True)
+
+
+def test_audit_rejects_unsafe_configuration(tmp_path, monkeypatch):
+  (tmp_path / 'current').mkdir()
+  (tmp_path / 'updates').mkdir()
+  config = tmp_path / 'updates/nexo-ncm.json'
+  target = tmp_path / 'settings'
+  target.write_text(json.dumps({'display_only': True, 'transport': 'ncm-tcp'}))
+  config.symlink_to(target)
+  monkeypatch.setattr(env, 'protected_data', lambda root: None)
+  monkeypatch.setattr(env, 'power_mode', lambda: pytest.fail('must not inspect unsafe configuration'))
+  with pytest.raises(ValueError, match='non-regular'):
     env.compare(tmp_path, lambda: True)
