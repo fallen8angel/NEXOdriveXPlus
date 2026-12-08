@@ -65,6 +65,24 @@ def whole_build_history(root, spec):
           'oom_confirmed': False, 'retry_authorized': False}
 
 
+def reset_evidence(pstore=Path('/sys/fs/pstore')):
+  """Passive prior-console classification, never infer PMU timeout caused reboot."""
+  try:
+    with (pstore / 'console-ramoops-0').open('rb') as stream:
+      raw = stream.read((1 << 20) + 1)
+    if len(raw) > 1 << 20:
+      raise ValueError('oversized console')
+  except (OSError, ValueError):
+    return {'available': False, 'reboot_cause_confirmed': False}
+  lines = raw.decode(errors='replace').splitlines()
+  pmu = [i for i, line in enumerate(lines) if 'nvgpu:' in line and 'PMU wait timeout expired' in line]
+  reboot = [i for i, line in enumerate(lines) if 'reboot: Restarting system' in line]
+  return {'available': True, 'gpu_pmu_timeout_observed': bool(pmu),
+          'kernel_restart_observed': bool(reboot),
+          'pmu_precedes_restart_in_console': bool(pmu and reboot and pmu[-1] < reboot[-1]),
+          'reboot_cause_confirmed': False, 'raw_console_exported': False}
+
+
 def upstream_comparison(root):
   """Read-only upstream-first evidence. No network download, CUDA load or activation."""
   from openpilot.tools.jetson.carrot_external_native import UPSTREAM, SOURCES, SOURCE_DIGEST, source_digest
@@ -102,6 +120,9 @@ def upstream_comparison(root):
           'descriptor_signature_verified_here': False, 'bundle_downloaded_or_inspected': False,
           'reviewed_native_source_matches': source_match, 'host': host, 'runtime_package_matches': matches,
           'existing_plan_inventory': plans, 'whole_build_history': history, 'next_step': next_step,
+          'previous_console_evidence': reset_evidence(),
+          'runtime_bundle_audit_available': True,
+          'bundle_audit_command': '--audit-runtime-bundle',
           'recommended_order': ['compare_native_runtime_and_host', 'verify_producer_attested_existing_plan_if_available',
                                 'review_native_whole_builder_failure_before_retry',
                                 'keep_split_research_as_fallback'],
