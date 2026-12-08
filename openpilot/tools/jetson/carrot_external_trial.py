@@ -374,8 +374,9 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
       if plan.stat().st_size != build['bytes'] or digest(plan) != build['sha256']:
         raise ValueError('Private plan changed before GPU execution')
       failed, maxima = 0, {}
+      preview = None
       def compare(frame, values):
-        nonlocal failed
+        nonlocal failed, preview
         expected = load_arrays(stage / f'{ref_prefix}-{frame}.npz')
         if expected.keys() != values.keys():
           raise ValueError('CPU and GPU output sets differ')
@@ -383,6 +384,9 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
           metric = compare_array(expected[name], observed, name)
           maxima[name] = max(maxima.get(name, 0.), metric['max_abs_error'])
           failed += metric['outside_tolerance']
+        if role == 'gpu_replay' and frames == 140 and frame == frames - 1 and failed == 0 and spec.get('sha256') == GPU_TRIAL_SHA:
+          from openpilot.tools.jetson.carrot_external_observer import paired_summary
+          preview = paired_summary(expected['outputs'], values['outputs'], spec)
         progress(frame)
       engine = TrtEngine(str(plan))
       try:
@@ -398,7 +402,10 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
       if result['input_sequence_sha256'] != reference['input_sequence_sha256']:
         raise ValueError('CPU and GPU external inputs differ')
       result.update(outside_tolerance=failed, maximum_error=maxima, policy=POLICY,
-                    numerical_parity_verified=frames == 140 and failed == 0)
+                    numerical_parity_verified=frames == 140 and failed == 0,
+                    gpu_device_state_reuse_verified=False)
+      if result['numerical_parity_verified'] and preview is not None:
+        result['offline_hud_numeric_preview'] = preview
     else:
       raise ValueError('Unknown candidate trial phase')
     result['process_peak_rss_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
