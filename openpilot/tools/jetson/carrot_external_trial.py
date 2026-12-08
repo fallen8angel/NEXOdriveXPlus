@@ -290,7 +290,7 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
                                             'ort_binary_sha256': digest(Path(onnxruntime_pybind11_state.__file__))}
       else:
         result = replay(session, spec, frames, record)
-    elif role == 'onnx_prepatch' and cache_mode in ('native-split', 'native-seeded'):
+    elif role == 'onnx_prepatch' and cache_mode in ('native-split', 'native-seeded', 'native-cold512'):
       from openpilot.tools.jetson.carrot_external_native import prepatch
       result = prepatch(source, stage)
     elif role == 'onnx_prepatch':
@@ -301,9 +301,11 @@ def _phase(role, release, source, spec, stage, frames, tactic_mib=256, cache_mod
       if frames is None:
         from openpilot.tools.jetson.carrot_external_partition_survey import survey_file
         result['partition_survey'] = survey_file(patched)
-    elif role == 'trt_build' and cache_mode in ('native', 'native-split', 'native-seeded'):
+    elif role == 'trt_build' and cache_mode in ('native', 'native-split', 'native-seeded', 'native-cold512'):
       from openpilot.tools.jetson.carrot_external_native import build
-      if cache_mode == 'native-seeded':
+      if cache_mode == 'native-cold512':
+        result = build(release, source, spec, stage, split=True, cold512=True)
+      elif cache_mode == 'native-seeded':
         result = build(release, source, spec, stage, split=True, seeded=True)
       else:
         result = build(release, source, spec, stage, split=True) if cache_mode == 'native-split' else build(release, source, spec, stage)
@@ -427,7 +429,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
     source = source_path(root, spec)
     status.update(upstream_commit=catalog['commit'], model_sha256=spec['sha256'], candidate=MODEL_ID,
                   vendor_commit=verify_whole_vendor(release))
-    if cache_mode in ('native', 'native-split', 'native-seeded'):
+    if cache_mode in ('native', 'native-split', 'native-seeded', 'native-cold512'):
       from openpilot.tools.jetson.carrot_external_native import UPSTREAM
       status['builder_commit'] = UPSTREAM
     if cache_mode in ('existing', 'native-seeded'):
@@ -493,7 +495,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       roles += tuple(f'split_refine_probe_427_{index}' for index in TRACE_INDICES if index != 437)
     if cache_mode == 'pair':
       roles = ('cpu_reference', 'onnx_prepatch', 'trt_cold', 'replay_cold', 'trt_build', 'gpu_replay')
-    staged_replay = reviewed_plan is not None or cache_mode in ('workspace', 'native', 'native-split', 'native-seeded')
+    staged_replay = reviewed_plan is not None or cache_mode in ('workspace', 'native', 'native-split', 'native-seeded', 'native-cold512')
     if staged_replay:
       preparation = ('verify_plan',) if reviewed_plan else ('onnx_prepatch', 'trt_build')
       if cache_mode == 'native':
@@ -503,7 +505,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
       status['phase'] = role
       save_json(stage / 'result.json', status)
       started = time.monotonic()
-      if role in ('split_build_left', 'split_build_right') or (role == 'trt_build' and cache_mode == 'native-seeded'):
+      if role in ('split_build_left', 'split_build_right') or (role == 'trt_build' and cache_mode in ('native-seeded', 'native-cold512')):
         from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN
         # Let the previous disposable worker's allocations settle naturally.
         # Never drop caches, stop protected services or weaken admission.
@@ -532,7 +534,7 @@ def worker(root, release, stage, frames, tactic_mib=256, cache_mode=None, review
         phase_args += (None, reviewed_plan)
       elif cache_mode in ('split-diagnose', 'split-partb', 'split-refine', 'split-window', 'split-three') and role == 'cpu_reference':
         phase_args += (cache_mode,)
-      elif cache_mode and (role in ('trt_build', 'trt_cold') or (role == 'onnx_prepatch' and cache_mode in ('native-split', 'native-seeded'))):
+      elif cache_mode and (role in ('trt_build', 'trt_cold') or (role == 'onnx_prepatch' and cache_mode in ('native-split', 'native-seeded', 'native-cold512'))):
         phase_args += (cache_mode,)
       job = multiprocessing.get_context('spawn').Process(target=_phase, args=phase_args)
       job.start()
@@ -657,6 +659,7 @@ def main():
   mode.add_argument('--upstream-workspace', action='store_true', help='OPT3 cold build with vendor adaptive workspace, then 3 and 140 frames')
   mode.add_argument('--native-builder', action='store_true', help='Build from upstream 7c6be06a in private DATA, validate then retain the research candidate')
   mode.add_argument('--native-seeded-builder', action='store_true', help='Explicit isolated upstream build using a required accepted local timing seed, then 3/140 parity')
+  mode.add_argument('--native-cold512-builder', action='store_true', help='Explicit private cold 512 MiB upstream build experiment, then 3/140 parity; no automatic retry')
   mode.add_argument('--native-split-builder', action='store_true', help='Run the reviewed upstream ONNX patch in a separate child before the private native build')
   parser.add_argument('--provenance-sha256', help='Independent SHA256 of the authenticated producer attestation')
   mode.add_argument('--stage-model', action='store_true', help='Fetch the signed-manifest ONNX to protected DATA only')
@@ -667,7 +670,7 @@ def main():
     parser.error('--tactic128 requires a three-frame offline trial')
   if bool(args.reviewed_plan or args.reviewed_plan_audit) != bool(args.provenance_sha256):
     parser.error('--reviewed-plan or --reviewed-plan-audit requires --provenance-sha256')
-  if args.tactic128 and (args.upstream_audit or args.build_environment_audit or args.audit_runtime_bundle or args.inventory_plans or args.reviewed_plan_audit or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.native_seeded_builder or args.heap_trim_build or args.split_cpu_only or args.split_gpu_trial or args.split_diagnose or args.split_partb or args.split_refine or args.split_window or args.split_three):
+  if args.tactic128 and (args.upstream_audit or args.build_environment_audit or args.audit_runtime_bundle or args.inventory_plans or args.reviewed_plan_audit or args.reviewed_plan or args.upstream_workspace or args.native_builder or args.native_split_builder or args.native_seeded_builder or args.native_cold512_builder or args.heap_trim_build or args.split_cpu_only or args.split_gpu_trial or args.split_diagnose or args.split_partb or args.split_refine or args.split_window or args.split_three):
     parser.error('Conflict with --tactic128')
   guard = CommaGuard(args.comma_ssh, args.identity_file, ROOT)
   if args.reviewed_plan_audit:
@@ -733,7 +736,9 @@ def main():
     cache_mode = 'native-split'
   if args.native_seeded_builder:
     cache_mode = 'native-seeded'
-  frames = 140 if args.upstream_workspace or args.reviewed_plan or args.native_builder or args.native_split_builder or args.native_seeded_builder else args.frames
+  if args.native_cold512_builder:
+    cache_mode = 'native-cold512'
+  frames = 140 if args.upstream_workspace or args.reviewed_plan or args.native_builder or args.native_split_builder or args.native_seeded_builder or args.native_cold512_builder else args.frames
   plan = (args.reviewed_plan, args.provenance_sha256) if args.reviewed_plan else None
   result = trial(guard, external_frames=None if args.parser_memory_only else frames, external_plan=plan,
                  external_parser_only=args.parser_memory_only, external_tactic128=args.tactic128, external_cache_mode=cache_mode,

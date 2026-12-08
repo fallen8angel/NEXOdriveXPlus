@@ -667,3 +667,38 @@ def test_native_private_seed_receipt_separate_from_engine_directory(tmp_path, ac
   assert bool(entered) is accepted
   assert not (engines / 'timing-seed.json').exists()
   assert vendor._load_timing_cache is None
+
+
+@pytest.mark.parametrize('fault', [None, 'trt_build', 'short_accuracy'])
+def test_cold512_worker_stops_on_build_or_short_parity_failure(tmp_path, monkeypatch, fault):
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
+  monkeypatch.setattr(external.os, 'setsid', lambda: None)
+  monkeypatch.setattr(external.os, 'nice', lambda n: None)
+  monkeypatch.setenv('CUDA_MODULE_LOADING', '')
+  monkeypatch.setattr(external, 'source_path', lambda *_: tmp_path / 'source')
+  monkeypatch.setattr(trial, 'verify_whole_vendor', lambda *_: 'fixture')
+  monkeypatch.setattr(trial, 'mem_available', lambda: 7 << 30)
+  phases = []
+  class Job:
+    pid = 1234
+    def __init__(self, target, args):
+      self.role = args[0]
+      self.frames = args[5]
+      if self.role in ('onnx_prepatch', 'trt_build'):
+        assert args[-2:] == (256, 'native-cold512')
+    def start(self):
+      phases.append(self.role)
+    def join(self):
+      self.exitcode = int(fault == self.role)
+      save_json(tmp_path / (self.role + '.json'), {
+        'frames': self.frames, 'outside_tolerance': int(fault == 'short_accuracy' and self.role == 'short_gpu'),
+        'numerical_parity_verified': self.role == 'gpu_replay'})
+  monkeypatch.setattr(external.multiprocessing, 'get_context', lambda _: SimpleNamespace(Process=Job))
+  external.worker(tmp_path, tmp_path, tmp_path, 140, 256, 'native-cold512')
+  expected = ['onnx_prepatch', 'trt_build', 'short_cpu', 'short_gpu', 'cpu_reference', 'gpu_replay']
+  assert phases == expected[:2] if fault == 'trt_build' else phases == expected[:4] if fault == 'short_accuracy' else phases == expected
+  result = read_report(tmp_path / 'result.json')
+  assert result['production_engine_published'] is False
+  assert result['gpu_parity_verified'] is (fault is None)
+  assert result['state'] == ('failed' if fault == 'trt_build' else 'candidate_accuracy_failed' if fault == 'short_accuracy' else 'candidate_parity_passed')
+  assert not (tmp_path / 'timing-seed.json').exists()
