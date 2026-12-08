@@ -90,12 +90,15 @@ def prepatched_input(source, stage):
     onnx_patch.patch_file = original
 
 
-def build(release, source, spec, stage, *, split=False, seeded=False):
+COLD_WORKSPACE = 512 << 20
+
+
+def build(release, source, spec, stage, *, split=False, seeded=False, cold512=False):
   from openpilot.tools.jetson.nexo_n16_trt_trial import digest
   from openpilot.tools.jetson.nexo_n16_parser_memory import host_fingerprint, process_snapshot
   from openpilot.tools.jetson.carrot_external_plan import runtime_identity
-  if seeded and not split:
-    raise ValueError('Seeded native trial requires independent ONNX prepatch')
+  if (seeded or cold512) and not split or seeded and cold512:
+    raise ValueError('Explicit native cache profiles require independent ONNX prepatch and cannot be combined')
   backend, engine_cache = native_backend()
   host = host_fingerprint()
   for name in ('cuda-python', 'cuda-bindings'):
@@ -105,7 +108,8 @@ def build(release, source, spec, stage, *, split=False, seeded=False):
       host['python_packages'][name] = None
   host['python'] = sys.version.split()[0]
   profile = {'upstream': UPSTREAM, 'source_digest': SOURCE_DIGEST, 'dependencies': host,
-             'cache': 'private_verified_seed' if seeded else 'empty_private', 'builder_options': 'upstream_defaults',
+             'cache': 'private_verified_seed' if seeded else 'empty_private',
+             'builder_options': 'upstream_fixed_512_mib_experiment' if cold512 else 'upstream_defaults',
              'prepatch_mode': 'separate_child' if split else 'same_process'}
   save_json(stage / 'builder-profile.json', profile)
   runtime = runtime_identity()
@@ -155,6 +159,22 @@ def build(release, source, spec, stage, *, split=False, seeded=False):
       build_cached(vendor, source, entry.path, receipt, process_snapshot, verify_workspace=True,
                    receipt_dir=stage, report=report, fp16=True, optimization_level=3,
                    workspace=workspace, meta_extra={'spec': spec})
+    elif cold512:
+      from jetlink.server.backends.trt import build as vendor
+      from openpilot.tools.jetson.carrot_external_timing import NAME, build_cached
+      from openpilot.tools.jetson.carrot_external_trial import enable_phase_observation
+      from openpilot.tools.jetson.nexo_n16_memory_admission import RUNTIME_FLOOR
+      from openpilot.tools.jetson.nexo_n16_trt_trial import mem_available
+      if (stage / NAME).exists() or (stage / NAME).is_symlink():
+        raise ValueError('Cold 512 MiB profile requires an empty private cache')
+      profile['workspace_bytes'] = COLD_WORKSPACE
+      save_json(stage / 'builder-profile.json', profile)
+      if mem_available() < RUNTIME_FLOOR:
+        raise RuntimeError('Cold 512 MiB builder below existing 2 GiB reserve')
+      enable_phase_observation(vendor, stage)
+      build_cached(vendor, source, entry.path, None, process_snapshot, verify_workspace=True,
+                   receipt_dir=stage, report=report, fp16=True, optimization_level=3,
+                   workspace=COLD_WORKSPACE, meta_extra={'spec': spec, 'workspace_bytes': COLD_WORKSPACE})
     else:
       backend.build(source, entry.path, report=report, meta_extra={'spec': spec})
   if read_report(stage / 'onnx_prepatch.json').get('sha256') != PATCHED_SHA:
@@ -165,6 +185,10 @@ def build(release, source, spec, stage, *, split=False, seeded=False):
       or meta.get('fp16') is not True or meta.get('strongly_typed') is not False
       or meta.get('optimization_level') != 3 or not 0 < entry.path.stat().st_size <= MAX_PLAN):
     raise ValueError('Native engine or sidecar differs from the reviewed runtime')
+  if cold512 and (meta.get('workspace_bytes') != COLD_WORKSPACE
+      or read_report(stage / 'timing-cold.json').get('effective_workspace_bytes') != COLD_WORKSPACE
+      or read_report(stage / 'timing-cold.json').get('accepted') is not True):
+    raise ValueError('Missing cold 512 MiB workspace or empty-cache acceptance evidence')
   os.link(entry.path, stage / 'research.plan')
   checksum = digest(entry.path)
   proof = entry.path.with_suffix('.provenance.json')
@@ -172,7 +196,7 @@ def build(release, source, spec, stage, *, split=False, seeded=False):
                     'producer_commit': (release / 'SOURCE_COMMIT').read_text().strip(), 'builder_commit': UPSTREAM,
                     'plan_bytes': entry.path.stat().st_size, 'plan_sha256': checksum, 'metadata_sha256': digest(entry.meta_path),
                     'prepatch_mode': profile['prepatch_mode'],
-                    'seeded_timing_cache': seeded})
+                    'seeded_timing_cache': seeded, 'cold512_workspace_experiment': cold512})
   return {'bytes': entry.path.stat().st_size, 'sha256': checksum, 'filename': entry.path.name,
           'provenance_sha256': digest(proof), 'builder_commit': UPSTREAM}
 
@@ -194,6 +218,11 @@ def retain(cache, stage, result):
     seed = read_report(stage / 'timing-seed.json')
     if seed.get('accepted') is not True or seed.get('initial_cache') != 'seeded':
       raise ValueError('Seeded native retention requires accepted timing cache evidence')
+  if result.get('cache_mode') == 'native-cold512':
+    cold = read_report(stage / 'timing-cold.json')
+    if (cold.get('initial_cache') != 'empty' or cold.get('accepted') is not True
+        or cold.get('effective_workspace_bytes') != COLD_WORKSPACE):
+      raise ValueError('Cold 512 MiB retention requires verified workspace and cache evidence')
   validated = stage / 'native-cache/engines'
   save_json(validated / 'validation.json', {'model_sha256': result['model_sha256'], 'plan_sha256': built['sha256'],
               'provenance_sha256': built['provenance_sha256'], 'short_gpu': result['short_gpu'], 'gpu_replay': result['gpu_replay'],
