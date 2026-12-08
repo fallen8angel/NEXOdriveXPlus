@@ -217,3 +217,80 @@ def test_native_seeded_build_private_seed_and_upstream_options(tmp_path, monkeyp
   assert (engines / timing.NAME).read_bytes() == original
   assert vendor._load_timing_cache is None
   assert not (tmp_path / 'cache/engine-candidates').exists()
+
+
+@pytest.mark.parametrize('fault', [None, 'workspace', 'cache', 'existing_private_seed', 'reserve'])
+def test_cold512_private_empty_cache_and_checked_workspace(tmp_path, monkeypatch, fault):
+  from openpilot.tools.jetson import carrot_external_timing as timing
+  from openpilot.tools.jetson import nexo_n16_parser_memory as memory, nexo_n16_trt_trial as trial
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
+  import contextlib
+
+  stage = tmp_path / 'scratch'
+  stage.mkdir()
+  (tmp_path / 'SOURCE_COMMIT').write_text('2' * 40)
+  source = stage / 'model.onnx'
+  source.write_bytes(b'model')
+  spec = external.trial_spec()[1]
+  runtime = {'device': 'Orin-sm87', 'trt_version': '10.3.0'}
+  monkeypatch.setattr(memory, 'host_fingerprint', lambda: {'python_packages': {}})
+  monkeypatch.setattr(memory, 'process_snapshot', lambda: {})
+  monkeypatch.setattr(plan, 'runtime_identity', lambda: runtime)
+  monkeypatch.setattr(trial, 'mem_available', lambda: (1 if fault == 'reserve' else 7) << 30)
+  monkeypatch.setattr(native, 'prepatched_input', lambda *args: contextlib.nullcontext())
+  (stage / 'onnx_prepatch.json').write_text(json.dumps({'sha256': native.PATCHED_SHA}))
+  production = tmp_path / 'cache/engines'
+  production.mkdir(parents=True)
+  (production / 'old.plan').write_bytes(b'keep')
+  if fault == 'existing_private_seed':
+    (stage / timing.NAME).write_bytes(b'not-empty')
+
+  class Cache:
+    def __init__(self, path, backend):
+      self.engines = path / 'engines'
+      self.engines.mkdir(parents=True)
+    def entry(self, sha):
+      path = self.engines / (sha[:16] + '.trt10.3.0.Orin-sm87.plan')
+      meta = path.with_suffix('.json')
+      return SimpleNamespace(path=path, meta_path=meta, meta=lambda: json.loads(meta.read_bytes()))
+
+  built = []
+  def build(src, target, *, timing_cache, **opts):
+    assert src == source and opts['workspace'] == 512 << 20
+    assert opts['optimization_level'] == 3 and opts['fp16'] is True
+    assert not timing_cache.exists() and timing_cache.parent == target.parent
+    cfg = SimpleNamespace(builder_optimization_level=3,
+                          get_memory_pool_limit=lambda _: 256 << 20 if fault == 'workspace' else 512 << 20,
+                          create_timing_cache=lambda blob: SimpleNamespace(serialize=lambda: blob or b'header'),
+                          set_timing_cache=lambda cache, **kw: fault != 'cache')
+    vendor._load_timing_cache(cfg, timing_cache)
+    built.append(True)
+    target.write_bytes(b'candidate-plan')
+    target.with_suffix('.json').write_text(json.dumps(dict(**opts['meta_extra'], **runtime, fp16=True,
+        strongly_typed=False, optimization_level=3, backend='trt')))
+  vendor = SimpleNamespace(timing_cache_path=lambda parent: parent / timing.NAME,
+                           trt=SimpleNamespace(MemoryPoolType=SimpleNamespace(WORKSPACE=1)),
+                           _load_timing_cache=None, build_engine=build)
+  monkeypatch.setitem(native.sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(build=vendor))
+  monkeypatch.setattr(native, 'native_backend', lambda: (object(), Cache))
+  if fault is None:
+    proof = native.build(tmp_path, source, spec, stage, split=True, cold512=True)
+    assert built == [True] and proof['sha256'] == hashlib.sha256(b'candidate-plan').hexdigest()
+    receipt = read_report(stage / 'timing-cold.json')
+    assert receipt['initial_cache'] == 'empty' and receipt['accepted'] is True
+    assert receipt['effective_workspace_bytes'] == 512 << 20
+    assert (stage / 'research.plan').read_bytes() == b'candidate-plan'
+  else:
+    with pytest.raises((ValueError, RuntimeError)):
+      native.build(tmp_path, source, spec, stage, split=True, cold512=True)
+    assert not built and not (stage / 'research.plan').exists()
+  assert vendor._load_timing_cache is None
+  assert list(production.iterdir()) == [production / 'old.plan']
+  assert (production / 'old.plan').read_bytes() == b'keep'
+  assert not (tmp_path / 'cache/engine-candidates').exists()
+
+
+def test_cold512_rejects_mixed_or_unpatched_profiles(tmp_path):
+  for options in ({'cold512': True}, {'cold512': True, 'seeded': True, 'split': True}):
+    with pytest.raises(ValueError, match='cannot be combined'):
+      native.build(tmp_path, None, None, tmp_path, **options)
