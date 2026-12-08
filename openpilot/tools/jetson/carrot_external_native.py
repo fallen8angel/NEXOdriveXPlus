@@ -90,10 +90,12 @@ def prepatched_input(source, stage):
     onnx_patch.patch_file = original
 
 
-def build(release, source, spec, stage, *, split=False):
+def build(release, source, spec, stage, *, split=False, seeded=False):
   from openpilot.tools.jetson.nexo_n16_trt_trial import digest
   from openpilot.tools.jetson.nexo_n16_parser_memory import host_fingerprint, process_snapshot
   from openpilot.tools.jetson.carrot_external_plan import runtime_identity
+  if seeded and not split:
+    raise ValueError('Seeded native trial requires independent ONNX prepatch')
   backend, engine_cache = native_backend()
   host = host_fingerprint()
   for name in ('cuda-python', 'cuda-bindings'):
@@ -103,7 +105,7 @@ def build(release, source, spec, stage, *, split=False):
       host['python_packages'][name] = None
   host['python'] = sys.version.split()[0]
   profile = {'upstream': UPSTREAM, 'source_digest': SOURCE_DIGEST, 'dependencies': host,
-             'cache': 'empty_private', 'builder_options': 'upstream_defaults',
+             'cache': 'private_verified_seed' if seeded else 'empty_private', 'builder_options': 'upstream_defaults',
              'prepatch_mode': 'separate_child' if split else 'same_process'}
   save_json(stage / 'builder-profile.json', profile)
   runtime = runtime_identity()
@@ -131,7 +133,30 @@ def build(release, source, spec, stage, *, split=False):
         save_json(stage / 'onnx_prepatch.json', {'sha256': PATCHED_SHA})
   # Same backend call, builder settings and sidecar contract as the upstream EngineHost.
   with prepatched_input(source, stage) if split else nullcontext():
-    backend.build(source, entry.path, report=report, meta_extra={'spec': spec})
+    if seeded:
+      from jetlink.server.backends.trt import build as vendor
+      from openpilot.tools.jetson.carrot_external_timing import NAME, MAX_BYTES, build_cached
+      receipt = read_report(stage / 'timing-seed.json')
+      seed = stage / NAME
+      if (receipt.get('name') != NAME or type(receipt.get('bytes')) is not int
+          or not 0 < receipt['bytes'] <= MAX_BYTES or seed.is_symlink()
+          or not seed.is_file() or seed.stat().st_size != receipt['bytes']
+          or digest(seed) != receipt.get('sha256')):
+        raise ValueError('Missing verified private timing seed')
+      target = entry.path.parent / NAME
+      if target.exists() or target.is_symlink():
+        raise ValueError('Native timing seed destination is not fresh')
+      os.rename(seed, target)
+      workspace = vendor.workspace_bytes()
+      if not 256 << 20 <= workspace <= 4 << 30:
+        raise ValueError('Unexpected upstream workspace calculation')
+      profile['workspace_bytes'] = workspace
+      save_json(stage / 'builder-profile.json', profile)
+      build_cached(vendor, source, entry.path, receipt, process_snapshot, verify_workspace=True,
+                   receipt_dir=stage, report=report, fp16=True, optimization_level=3,
+                   workspace=workspace, meta_extra={'spec': spec})
+    else:
+      backend.build(source, entry.path, report=report, meta_extra={'spec': spec})
   if read_report(stage / 'onnx_prepatch.json').get('sha256') != PATCHED_SHA:
     raise ValueError('Missing native parser input evidence')
   meta = entry.meta()
@@ -146,7 +171,8 @@ def build(release, source, spec, stage, *, split=False):
   save_json(proof, {'model_sha256': spec['sha256'], 'patched_sha256': PATCHED_SHA, 'runtime': runtime,
                     'producer_commit': (release / 'SOURCE_COMMIT').read_text().strip(), 'builder_commit': UPSTREAM,
                     'plan_bytes': entry.path.stat().st_size, 'plan_sha256': checksum, 'metadata_sha256': digest(entry.meta_path),
-                    'prepatch_mode': profile['prepatch_mode']})
+                    'prepatch_mode': profile['prepatch_mode'],
+                    'seeded_timing_cache': seeded})
   return {'bytes': entry.path.stat().st_size, 'sha256': checksum, 'filename': entry.path.name,
           'provenance_sha256': digest(proof), 'builder_commit': UPSTREAM}
 
@@ -164,6 +190,10 @@ def retain(cache, stage, result):
       or any(result[k].get('frames') != n or result[k].get('outside_tolerance') != 0 or result[k].get('policy') != POLICY
              for k, n in [('short_gpu', 3), ('gpu_replay', 140)])):
     raise ValueError('Incomplete native plan validation evidence')
+  if result.get('cache_mode') == 'native-seeded':
+    seed = read_report(stage / 'timing-seed.json')
+    if seed.get('accepted') is not True or seed.get('initial_cache') != 'seeded':
+      raise ValueError('Seeded native retention requires accepted timing cache evidence')
   validated = stage / 'native-cache/engines'
   save_json(validated / 'validation.json', {'model_sha256': result['model_sha256'], 'plan_sha256': built['sha256'],
               'provenance_sha256': built['provenance_sha256'], 'short_gpu': result['short_gpu'], 'gpu_replay': result['gpu_replay'],

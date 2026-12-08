@@ -44,7 +44,7 @@ def snapshot_seed(root, stage):
   return receipt
 
 
-def build_cached(vendor, source, plan, receipt, sample, *, verify_workspace=False, **options):
+def build_cached(vendor, source, plan, receipt, sample, *, verify_workspace=False, receipt_dir=None, **options):
   """Use the pinned vendor cache API, but require an accepted seed before serialization."""
   stage = plan.parent
   path = stage / NAME
@@ -54,7 +54,7 @@ def build_cached(vendor, source, plan, receipt, sample, *, verify_workspace=Fals
   if vendor.timing_cache_path(stage) != path:
     raise ValueError('Timing cache key differs from the actual device/TRT version')
   original = vendor._load_timing_cache
-  record = stage / ('timing-cold.json' if cold else 'timing-seed.json')
+  record = (stage if receipt_dir is None else receipt_dir) / ('timing-cold.json' if cold else 'timing-seed.json')
   evidence = {**(receipt or {}), 'initial_cache': 'empty' if cold else 'seeded',
               'accepted': False, 'tactic_hits_measured': False}
   if cold and (path.exists() or path.is_symlink()):
