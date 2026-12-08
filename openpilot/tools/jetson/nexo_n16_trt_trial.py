@@ -721,7 +721,15 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           no_compilation_cache: bool = False, memory_wait_s: int = 0,
           prepatch_only: bool = False, retain_checked_prepatch: bool = False,
           reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, external_frames=None, external_tactic128=False,
-          external_parser_only=False, external_cache_mode=None, external_plan=None):
+          external_parser_only=False, external_cache_mode=None, external_plan=None, external_donor_seed=None):
+  if external_donor_seed is not None:
+    from openpilot.tools.jetson.carrot_external_donor_seed import donor_directory
+    if (not isinstance(external_donor_seed, tuple) or len(external_donor_seed) != 2
+        or not all(isinstance(x, str) for x in external_donor_seed)
+        or not re.fullmatch('[0-9a-f]{64}', external_donor_seed[1])
+        or external_cache_mode != 'native-seeded' or external_frames != 140 or external_plan is not None):
+      raise ValueError('Donor seed requires explicit native-seeded research and independent provenance digest')
+    donor_directory(external_donor_seed[0])
   if external_plan is not None:
     from openpilot.tools.jetson.carrot_external_plan import plan_path
     if (not isinstance(external_plan, tuple) or len(external_plan) != 2 or not all(isinstance(x, str) for x in external_plan)
@@ -983,6 +991,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         profile = {'existing': '3-seeded', 'pair': '3-cache-pair', 'workspace': 'workspace-140', 'native': 'native-140', 'native-split': 'native-split-140', 'native-seeded': 'native-seeded-140', 'native-cold512': 'native-cold512-140', 'heap-trim': '3-heap-trim', 'split-cpu': 'split-340-cpu-3', 'split-gpu': 'split-340-gpu-3', 'split-diagnose': 'split-340-diagnose-3', 'split-partb': 'split-340-partb-3', 'split-refine': 'split-refine-3', 'split-window': 'split-window-3', 'split-three': 'split-three-3'}[external_cache_mode]
       if external_plan:
         profile = 'reviewed-140'
+      if external_donor_seed is not None:
+        profile = 'native-donor-seeded-140'
       stem = f'nexo-carrot-{MODEL_ID}-{profile}'
       report['boot_id'] = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
       target, timeline_target = cache / (stem + '-result.json'), cache / (stem + '-memory.json')
@@ -996,6 +1006,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         report.update(tactic_dram_mib=None, workspace_mib='upstream_default', split_builder=external_cache_mode in ('native-split', 'native-seeded', 'native-cold512'))
         if external_cache_mode == 'native-cold512':
           report.update(workspace_mib=512)
+      if external_donor_seed is not None:
+        report.update(donor_timing_seed=True, donor_provenance_sha256=external_donor_seed[1])
       if external_cache_mode == 'workspace':
         report.update(workspace_mib='vendor_adaptive')
       if external_cache_mode in ('split-cpu', 'split-gpu', 'split-diagnose', 'split-partb', 'split-refine', 'split-window', 'split-three'):
@@ -1093,6 +1105,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       args = (ROOT, release, stage, external_frames, external_tactic)
       if external_plan:
         args += (None, external_plan)
+      elif external_donor_seed is not None:
+        args += (external_cache_mode, None, external_donor_seed)
       elif external_cache_mode:
         args += (external_cache_mode,)
       child = multiprocessing.get_context('spawn').Process(target=external_worker, args=args)

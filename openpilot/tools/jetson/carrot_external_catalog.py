@@ -34,7 +34,7 @@ def candidate(key):
 
 # Only fixed historical receipts of whole-model builds. They never authorize a retry.
 WHOLE_BUILD_PROFILES = ('3', '3-tactic128', '3-cache-pair', '3-heap-trim',
-                        'workspace-140', 'native-140', 'native-split-140', 'native-seeded-140', 'native-cold512-140')
+                        'workspace-140', 'native-140', 'native-split-140', 'native-seeded-140', 'native-cold512-140', 'native-donor-seeded-140')
 
 
 def whole_build_history(root, spec):
@@ -62,7 +62,7 @@ def whole_build_history(root, spec):
   count = sum(row.get('memory_guard_stop') is True for row in rows.values())
   return {'profiles': rows, 'memory_guard_stops': count, 'runtime_floor_bytes': MEMORY_FLOOR,
           'native_memory_stop_observed': any(rows[key].get('memory_guard_stop') is True
-                                             for key in ('native-140', 'native-split-140', 'native-seeded-140', 'native-cold512-140')),
+                                             for key in ('native-140', 'native-split-140', 'native-seeded-140', 'native-cold512-140', 'native-donor-seeded-140')),
           'oom_confirmed': False, 'retry_authorized': False}
 
 

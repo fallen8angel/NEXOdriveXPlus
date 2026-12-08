@@ -147,6 +147,11 @@ def build(release, source, spec, stage, *, split=False, seeded=False, cold512=Fa
           or not seed.is_file() or seed.stat().st_size != receipt['bytes']
           or digest(seed) != receipt.get('sha256')):
         raise ValueError('Missing verified private timing seed')
+      if receipt.get('origin') == 'independent_donor':
+        from openpilot.tools.jetson.carrot_external_donor_seed import check_runtime
+        check_runtime(receipt, runtime)
+        receipt['runtime_identity_matches'] = True
+        save_json(stage / 'timing-seed.json', receipt)
       target = entry.path.parent / NAME
       if target.exists() or target.is_symlink():
         raise ValueError('Native timing seed destination is not fresh')
