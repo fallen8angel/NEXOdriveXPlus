@@ -29,6 +29,7 @@ class CancelStudy:
     self._reason = None
     self._minimum = available_bytes
     self._hard_floor_seen = False
+    self._guard_lost = False
 
   def step_complete(self, available_bytes, *, guards_ok):
     """False means request cancellation, not proof the builder has stopped."""
@@ -37,6 +38,8 @@ class CancelStudy:
         self._minimum = min(self._minimum, available_bytes)
         if available_bytes < RUNTIME_FLOOR:
           self._hard_floor_seen = True
+      if guards_ok is not True or not _memory_valid(available_bytes):
+        self._guard_lost = True
       if self._reason is None:
         if guards_ok is not True or not _memory_valid(available_bytes):
           self._reason = 'invalid_or_lost_guard'
@@ -48,7 +51,7 @@ class CancelStudy:
     with self._lock:
       return {'cancel_requested': self._reason is not None,
               'reason': self._reason, 'minimum_available_bytes': self._minimum,
-              'hard_floor_seen': self._hard_floor_seen}
+              'hard_floor_seen': self._hard_floor_seen, 'guard_lost': self._guard_lost}
 
 
 @dataclass(frozen=True)
@@ -65,7 +68,7 @@ def assess_cancelled_return(study, *, returned_normally, plan_absent, hard_guard
                             guards_ok, available_bytes):
   """Classify simulated post-return evidence; never authorize serialization."""
   s = study.snapshot()
-  eligible = (s['reason'] == 'early_memory_cancel' and not s['hard_floor_seen']
+  eligible = (s['reason'] == 'early_memory_cancel' and not s['hard_floor_seen'] and not s['guard_lost']
               and returned_normally is True and plan_absent is True
               and hard_guard_triggered is False and guards_ok is True
               and _memory_valid(available_bytes) and available_bytes > EARLY_CANCEL)
@@ -81,6 +84,6 @@ def assess_cache_observation(before, after, *, empty_bytes, strict_roundtrip_acc
            and type(empty_bytes) is int and 0 < empty_bytes <= before.size
            and after.size > empty_bytes and strict_roundtrip_accepted is True)
   return {'changed_accepted_payload_observed': bool(valid and before.sha256 != after.sha256),
-          'size_increased': bool(valid and after.size > before.size),
+          'size_increased': bool(valid and before.sha256 != after.sha256 and after.size > before.size),
           'tactic_hits_measured': False, 'build_memory_fit_proven': False,
           'seed_reuse_authorized': False, 'production_activation_allowed': False}
