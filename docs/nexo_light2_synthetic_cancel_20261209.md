@@ -17,7 +17,7 @@ numpy, not the installed vehicle Jetson or comma. Path-marker checks reject
 known vehicle layouts but cannot establish physical isolation; the operator
 must independently establish that. The explicit bench flag is an attestation,
 not authorization for vehicle testing. Use separate invocations:
- 
+
     python -m openpilot.tools.jetson.carrot_light2_synthetic_cancel_probe --isolated-bench --cancel-after-steps 0
     python -m openpilot.tools.jetson.carrot_light2_synthetic_cancel_probe --isolated-bench --cancel-after-steps 1
 
