@@ -212,6 +212,7 @@ def supervise(steps):
   worker = ctx.Process(target=_worker, args=(steps, stop, sender))
   deadline = time.monotonic() + DEADLINE_S
   reason, message = None, None
+  pipe_closed = False
   worker.start()
   sender.close()
   try:
@@ -228,13 +229,16 @@ def supervise(steps):
       if reason:
         stop.set()
         break
-      if receiver.poll(POLL_S):
-        try:
-          message = receiver.recv()
-        except EOFError:
-          break
+      if message is None and not pipe_closed:
+        if receiver.poll(POLL_S):
+          try:
+            message = receiver.recv()
+          except EOFError:
+            pipe_closed = True
+      else:
+        time.sleep(POLL_S)
       if not worker.is_alive():
-        if message is None and receiver.poll():
+        if message is None and not pipe_closed and receiver.poll():
           try:
             message = receiver.recv()
           except EOFError:
