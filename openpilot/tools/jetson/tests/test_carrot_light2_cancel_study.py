@@ -93,3 +93,12 @@ def test_cache_evidence(after, accepted, changed):
   assert not r['build_memory_fit_proven']
   assert not r['seed_reuse_authorized']
   assert not r['production_activation_allowed']
+
+
+def test_guard_loss_after_cancel_cannot_be_cleared():
+  study = CancelStudy(START_MIN)
+  study.step_complete(EARLY_CANCEL, guards_ok=True)
+  study.step_complete(START_MIN, guards_ok=False)
+  study.step_complete(START_MIN, guards_ok=True)
+  assert study.snapshot()['guard_lost']
+  assert not _returned(study)['simulated_return_eligible']
