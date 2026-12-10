@@ -9,6 +9,7 @@ import re
 from decimal import Decimal
 
 from openpilot.tools.jetson.nexo_usb_topology_evidence import summarize_usb_tree
+from openpilot.tools.jetson.nexo_comma_usb_evidence import summarize_comma_usb
 
 MAX_BYTES = 512 * 1024
 HEAD = re.compile(r'^===== \d+\. ([A-Z][A-Z0-9 ]+) =====$')
@@ -126,6 +127,7 @@ def summarize(raw):
           'nvmap_pool_occupancy_verified': False,
           'jetlink_established_observed': True if established else None,
           'usb_topology': summarize_usb_tree(section('USB SPEED', 'USB TOPOLOGY')),
+          'comma_usb': summarize_comma_usb(s) if 'USB CONTROLLER' in s else None,
           'live_inference_verified': False, 'physical_hud_verified': False,
           'root_cause_confirmed': False, 'gpu_build_authorized': False,
           'automatic_retry_allowed': False, 'production_activation_allowed': False}
