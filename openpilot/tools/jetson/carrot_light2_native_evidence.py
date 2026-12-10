@@ -11,6 +11,12 @@ from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN, RUNTIME_
 
 MODEL_SHA = '909a140019050a9d7f00db22dd4f4085928d2af9474a82244672ddab964f95a8'
 PROFILES = {
+  '3': None,
+  '3-tactic128': None,
+  '3-heap-trim': 'heap-trim',
+  '3-cache-pair': 'pair',
+  '3-seeded': 'existing',
+  'parser-memory': None,
   'workspace-140': 'workspace',
   'native-140': 'native',
   'native-split-140': 'native-split',
@@ -59,6 +65,17 @@ def summarize(profile, record):
   if (record.get('candidate') != 'light-speed-2' or record.get('model_sha256') != MODEL_SHA
       or record.get('cache_mode') != expected):
     raise ValueError('Receipt model or profile identity mismatch')
+  # The unseeded legacy profiles share a cache_mode; never infer identity
+  # from the filename alone. These are reported request fields, not proof
+  # of the effective native TensorRT configuration.
+  if profile in ('3', '3-tactic128', 'parser-memory'):
+    expected_tactic = 128 if profile == '3-tactic128' else 256
+    if record.get('requested_frames') != 3 or record.get('tactic_dram_mib') != expected_tactic:
+      raise ValueError('Legacy profile request mismatch')
+    if profile == 'parser-memory' and not mapping(record.get('parser_memory')):
+      raise ValueError('Missing parser-only receipt')
+    if profile != 'parser-memory' and mapping(record.get('parser_memory')):
+      raise ValueError('Parser-only receipt cannot describe a build profile')
   if record.get('production_activation_allowed') is not False:
     raise ValueError('Missing research-only scope')
   builder = mapping(record.get('builder_profile'))
@@ -82,6 +99,14 @@ def summarize(profile, record):
   attach_after = positive_int(after_attach.get('MemAvailable_bytes'))
   return {
     'receipt_scope': 'historical_only',
+    'requested_frames': positive_int(record.get('requested_frames')),
+    'reported_optimization_level': record.get('optimization_level') if type(record.get('optimization_level')) is int and 0 <= record['optimization_level'] <= 5 else None,
+    'reported_tactic_dram_mib': positive_int(record.get('tactic_dram_mib')),
+    'builder_checkpoint_optimization_level': builder.get('optimization_level') if type(builder.get('optimization_level')) is int and 0 <= builder['optimization_level'] <= 5 else None,
+    'builder_checkpoint_tactic_dram_mib': positive_int(builder.get('tactic_dram_mib')),
+    'effective_tactic_dram_verified': False,
+    'profile_comparison_is_controlled_experiment': False,
+    'parser_only_receipt_observed': bool(mapping(record.get('parser_memory'))),
     'builder_environment_available_bytes': initial,
     'before_cache_attach_available_bytes': attach_before,
     'after_cache_attach_available_bytes': attach_after,
