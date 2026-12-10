@@ -10,7 +10,7 @@ import math
 import os
 from pathlib import Path
 
-from openpilot.tools.jetson.carrot_light2_native_evidence import MODEL_SHA, PROFILES, summarize
+from openpilot.tools.jetson.carrot_light2_native_evidence import MODEL_SHA, summarize
 from openpilot.tools.jetson.carrot_light2_donor_handoff import fingerprint
 from openpilot.tools.jetson.nexo_n16_diagnostics import MAX_SAMPLES
 
@@ -50,6 +50,40 @@ def stats(rows):
   return result
 
 
+def marker_runs(pairs):
+  """Aggregate contiguous samples by marker name, without proving active phase.
+
+  Do not bridge gaps in source sample order. Each pair includes an ordinal
+  assigned by the caller, and changes in parent or name break the run.
+  """
+  runs = []
+  current = []
+  previous = None
+  for m, row in pairs:
+    key = (m[0], m[1])
+    ordinal = row['_evidence_ordinal']
+    if current and (key != previous or ordinal != current[-1]['_evidence_ordinal'] + 1):
+      runs.append((previous, current))
+      current = []
+    current.append(row)
+    previous = key
+  if current:
+    runs.append((previous, current))
+  result = []
+  for key, rows in runs:
+    memory = stats(rows)
+    # A simultaneous endpoint difference is descriptive only: shared RAM,
+    # RSS and CMA overlap and their deltas cannot be summed.
+    result.append({'name': key[0], 'parent': key[1], 'samples': len(rows),
+                   'first_wall_sample': rows[0]['elapsed_wall_unix'],
+                   'last_wall_sample': rows[-1]['elapsed_wall_unix'],
+                   'memory': memory})
+  result.sort(key=lambda run: (run['memory']['MemAvailable_bytes']['minimum'] is None,
+                               run['memory']['MemAvailable_bytes']['minimum'] or 0))
+  return {'runs': result, 'active_phase_verified': False,
+          'allocation_cause_confirmed': False}
+
+
 def analyze(profile, receipt, timeline):
   if profile not in ('workspace-140', 'native-cold512-140'):
     raise ValueError('Only profiles with existing supervisor subphase sampling are supported')
@@ -74,7 +108,10 @@ def analyze(profile, receipt, timeline):
   known = set(markers)
   segments, current, previous, last_wall = [], [], None, None
   unmarked = unmatched = build_rows = 0
-  for row in samples:
+  embedded_rows = []
+  matched_rows = []
+  for ordinal, sample in enumerate(samples):
+    row = {**sample, '_evidence_ordinal': ordinal}
     wall = row.get('elapsed_wall_unix')
     if not timestamp(wall) or (last_wall is not None and wall < last_wall):
       raise ValueError('Invalid or nonmonotonic wall samples')
@@ -84,6 +121,10 @@ def analyze(profile, receipt, timeline):
       build_rows += 1
       unmarked += int(m is None)
       unmatched += int(m is not None and m not in known)
+      if m is not None:
+        embedded_rows.append((m, row))
+        if m in known:
+          matched_rows.append((m, row))
     key = m if m in known else None
     if key != previous:
       if current:
@@ -106,6 +147,8 @@ def analyze(profile, receipt, timeline):
           'history_truncated': taken > len(samples), 'build_samples': build_rows,
           'unmarked_build_samples': unmarked, 'unmatched_marker_samples': unmatched,
           'intervals': intervals,
+          'embedded_marker_only': marker_runs(embedded_rows),
+          'history_corroborated_marker_runs': marker_runs(matched_rows),
           'lowest_observed_interval': None if lowest is None else lowest['last_observed_start_name'],
           'lowest_observed_available_bytes': None if lowest is None else lowest['memory']['MemAvailable_bytes']['minimum'],
           'receipt_timeline_same_trial_authenticated': False, 'active_subphase_verified': False,
