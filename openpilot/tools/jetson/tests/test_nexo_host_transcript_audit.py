@@ -73,3 +73,69 @@ def test_nonadjacent_pmu_is_not_shutdown_proximity():
 def test_bad_input_rejected(raw):
   with pytest.raises((ValueError, UnicodeError)):
     summarize(raw)
+
+
+def test_update_transcript_aliases_and_usb_tree():
+  r = summarize(b"""===== 8. MEMORY ALLOCATION =====
+oom_kill 0
+===== 14. JETLINK CONNECTION =====
+ESTAB 0 0 192.0.2.1:5599 192.0.2.2:43210
+===== 15. USB SPEED =====
+/:  Bus 02.Port 1: Dev 1, Class=root_hub, Driver=tegra-xusb/4p, 10000M
+    |__ Port 1: Dev 2, If 0, Class=Hub, Driver=hub/4p, 10000M
+/:  Bus 01.Port 1: Dev 1, Class=root_hub, Driver=tegra-xusb/4p, 480M
+    |__ Port 2: Dev 2, If 0, Class=Hub, Driver=hub/4p, 480M
+        |__ Port 1: Dev 4, If 0, Class=Vendor Specific Class, Driver=usbfs, 480M
+        |__ Port 2: Dev 5, If 1, Class=CDC Data, Driver=cdc_ncm, 480M
+        |__ Port 2: Dev 5, If 0, Class=Communications, Driver=cdc_ncm, 480M
+===== 20. NVMAP PAGEPOOL =====
+page_pool_available_big_pages: 32
+page_pool_available_pages: 35
+""")
+  assert r['vmstat_cumulative']['oom_kill'] == 0
+  assert r['jetlink_established_observed'] is True
+  assert r['nvmap_pool_raw']['page_pool_available_pages'] == 35
+  u = r['usb_topology']
+  assert u['ncm_devices_observed'] == 1
+  assert u['ncm_negotiated_mbps'] == 480
+  assert u['ncm_path_speeds_mbps'] == [480, 480, 480]
+  assert u['super_speed_root_observed'] is True
+  assert u['device_identity_verified'] is False
+  assert u['cable_limit_proven'] is False
+  assert u['transport_change_authorized'] is False
+
+
+def test_multiple_ncm_devices_not_selected():
+  r = summarize(b"""===== 15. USB SPEED =====
+/:  Bus 01.Port 1: Dev 1, Class=root_hub, Driver=xhci/4p, 5000M
+    |__ Port 1: Dev 2, If 0, Class=Communications, Driver=cdc_ncm, 5000M
+    |__ Port 2: Dev 3, If 0, Class=Communications, Driver=cdc_ncm, 480M
+""")['usb_topology']
+  assert r['state'] == 'ambiguous_ncm'
+  assert r['ncm_negotiated_mbps'] is None
+
+
+def test_malformed_usb_tree_not_interpreted_as_measurement():
+  r = summarize(b"""===== 15. USB SPEED =====
+/:  Bus 01.Port 1: Dev 1, Class=root_hub, Driver=xhci/4p, 5000M
+        |__ Port 1: Dev 2, If 0, Class=Communications, Driver=cdc_ncm, 5000M
+""")['usb_topology']
+  assert r['state'] == 'unrecognized_tree'
+  assert r['ncm_negotiated_mbps'] is None
+
+
+def test_console_alias_and_missing_usb():
+  r = summarize(b"""===== 1. PREVIOUS SHUTDOWN GPU EVIDENCE =====
+[ 212.605000] nvgpu: PMU wait timeout expired.
+[ 212.606631] reboot: Restarting system
+""")
+  assert r['prior_console']['last_pmu_before_restart_seconds'] == pytest.approx(0.001631)
+  assert r['usb_topology']['state'] == 'unavailable'
+  assert r['usb_topology']['ncm_negotiated_mbps'] is None
+
+
+def test_conflicting_aliases_rejected():
+  with pytest.raises(ValueError):
+    summarize(b"""===== 1. CRASH CONSOLE =====
+===== 2. PREVIOUS SHUTDOWN GPU EVIDENCE =====
+""")

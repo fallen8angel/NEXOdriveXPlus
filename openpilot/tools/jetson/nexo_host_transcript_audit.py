@@ -8,6 +8,8 @@ import json
 import re
 from decimal import Decimal
 
+from openpilot.tools.jetson.nexo_usb_topology_evidence import summarize_usb_tree
+
 MAX_BYTES = 512 * 1024
 HEAD = re.compile(r'^===== \d+\. ([A-Z][A-Z0-9 ]+) =====$')
 STAMP = re.compile(r'^\[\s*(\d{1,12}(?:\.\d{1,9})?)\]\s+(.*)$')
@@ -96,15 +98,21 @@ def summarize(raw):
   s = sections(raw.decode('utf-8', errors='strict'))
   if not s:
     raise ValueError('no diagnostic sections')
-  console = console_summary(s.get('CRASH CONSOLE'))
-  vm = counters(s.get('MEMORY ALLOCATION EVENTS'), VM_KEYS, r'([a-z0-9_]+)\s+(\d{1,20})')
+  def section(*names):
+    matched = [s[name] for name in names if name in s]
+    if len(matched) > 1:
+      raise ValueError('ambiguous diagnostic section aliases')
+    return matched[0] if matched else None
+
+  console = console_summary(section('CRASH CONSOLE', 'PREVIOUS SHUTDOWN GPU EVIDENCE'))
+  vm = counters(section('MEMORY ALLOCATION EVENTS', 'MEMORY ALLOCATION'), VM_KEYS, r'([a-z0-9_]+)\s+(\d{1,20})')
   pool = counters(s.get('NVMAP PAGEPOOL'), POOL_KEYS,
-                  r'/sys/kernel/debug/nvmap/pagepool/([a-z0-9_]+):\s*(\d{1,20})')
+                  r'(?:/sys/kernel/debug/nvmap/pagepool/)?([a-z0-9_]+):\s*(\d{1,20})')
   config = {line.strip() for line in s.get('MEMORY PRESSURE SUPPORT', [])}
   enabled = 'CONFIG_PSI=y' in config
   disabled = '# CONFIG_PSI is not set' in config
   psi = 'enabled' if enabled and not disabled else 'disabled' if disabled and not enabled else 'unknown'
-  sockets = s.get('ACTIVE JETLINK CONNECTION')
+  sockets = section('ACTIVE JETLINK CONNECTION', 'JETLINK CONNECTION')
   # An ESTAB socket is transport evidence, not proof of inference or HUD frames.
   established = None if sockets is None else any(
     re.match(r'^ESTAB\s+\d+\s+\d+\s+\S+:5599\s+\S+', line.strip())
@@ -117,6 +125,7 @@ def summarize(raw):
           'nvmap_missing_fields': [k for k, v in pool.items() if v is None],
           'nvmap_pool_occupancy_verified': False,
           'jetlink_established_observed': True if established else None,
+          'usb_topology': summarize_usb_tree(section('USB SPEED', 'USB TOPOLOGY')),
           'live_inference_verified': False, 'physical_hud_verified': False,
           'root_cause_confirmed': False, 'gpu_build_authorized': False,
           'automatic_retry_allowed': False, 'production_activation_allowed': False}
