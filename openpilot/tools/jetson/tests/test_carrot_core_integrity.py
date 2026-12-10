@@ -32,7 +32,7 @@ def git_blob(path):
 
 
 def test_reviewed_upstream_blobs():
-  assert {str(p.relative_to(SOURCES)) for p in (SOURCES / "jetlink").rglob("*.py")} == set(BLOBS)
+  assert {p.relative_to(SOURCES).as_posix() for p in (SOURCES / "jetlink").rglob("*.py")} == set(BLOBS)
   for name, digest in BLOBS.items():
     assert git_blob(SOURCES / name) == digest, name
 
