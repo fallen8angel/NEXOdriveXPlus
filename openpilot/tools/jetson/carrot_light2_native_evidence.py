@@ -60,6 +60,87 @@ def read_receipt(directory_fd, name):
     return value, hashlib.sha256(data).hexdigest()
 
 
+MEMORY_FIELDS = ('MemAvailable_bytes', 'VmRSS_bytes', 'RssAnon_bytes',
+                 'RssFile_bytes', 'VmSwap_bytes', 'CmaFree_bytes')
+
+
+def memory_value(row, key):
+  value = row.get(key)
+  return value if type(value) is int and 0 <= value < 1 << 64 else None
+
+
+def snapshot_summary(row):
+  row = mapping(row)
+  result = {key: memory_value(row, key) for key in MEMORY_FIELDS}
+  pss = mapping(row.get('pss_checkpoint'))
+  result['Pss_bytes'] = memory_value(pss, 'Pss_bytes') if pss.get('available') is True else None
+  return result
+
+
+def memory_change(before, after):
+  a, b = snapshot_summary(before), snapshot_summary(after)
+  return {'before': a, 'after': b,
+          'endpoint_delta_bytes': {k: None if a[k] is None or b[k] is None else b[k] - a[k] for k in a},
+          'memory_components_additive': False, 'allocation_cause_confirmed': False}
+
+
+def validate_parser_receipt(record):
+  # Match the supervisor's external_parser_only report, not a 3-frame
+  # build request. Never admit a parser receipt as an engine artifact.
+  if (type(record.get('requested_frames')) is not int or record['requested_frames'] != 0
+      or record.get('parser_only') is not True
+      or any(k not in record or record[k] is not None for k in ('workspace_mib', 'tactic_dram_mib', 'optimization_level'))
+      or any(record.get(k) is not False for k in ('engine_build_attempted', 'gpu_inference_verified',
+                                                  'gpu_parity_verified', 'production_activation_allowed'))
+      or any(record.get(k) for k in ('trt_build', 'trt_cold', 'gpu_replay', 'verify_plan', 'research_candidate'))):
+    raise ValueError('Parser-only supervisor contract mismatch')
+  probe = mapping(record.get('parser_memory'))
+  if (record.get('state') != 'external_parser_memory_complete'
+      or record.get('phase') != 'parser_memory_complete'
+      or probe.get('state') != 'parser_memory_probe_complete'
+      or probe.get('phase') != 'parser_memory_probe_complete'
+      or any(probe.get(k) is not False for k in ('engine_build_attempted', 'gpu_inference_verified',
+                                                'gpu_parity_verified', 'production_activation_allowed',
+                                                'production_engine_published', 'vehicle_control_enabled'))):
+    raise ValueError('Missing completed no-build parser evidence')
+
+
+def trim_summary(trim):
+  trim = mapping(trim)
+  if not trim:
+    return None
+  result = memory_change(trim.get('before'), trim.get('after'))
+  delta = result['endpoint_delta_bytes']
+  rss = trim.get('rss_reduction_bytes')
+  avail = trim.get('memavailable_change_bytes')
+  result.update(malloc_trim_return=trim['malloc_trim_return'] if type(trim.get('malloc_trim_return')) is int
+                and trim['malloc_trim_return'] in (0, 1) else None,
+                reported_deltas_match=(type(rss) is int and type(avail) is int
+                                       and delta['VmRSS_bytes'] is not None
+                                       and rss == -delta['VmRSS_bytes']
+                                       and avail == delta['MemAvailable_bytes']),
+                live_weights_unchanged_reported=trim.get('live_weights_modified') is False,
+                cuda_peak_measured=False, full_build_memory_savings_proven=False)
+  return result
+
+
+def parser_summary(record):
+  probe = mapping(record.get('parser_memory'))
+  checkpoints = record.get('builder_checkpoints')
+  changes = None
+  if isinstance(checkpoints, list) and len(checkpoints) <= 128:
+    parse = [r for r in checkpoints if isinstance(r, dict) and r.get('phase') == 'tensorrt_parser_memory_parse']
+    parsed = [r for r in checkpoints if isinstance(r, dict) and r.get('phase') == 'tensorrt_parser_memory_trim']
+    if len(parse) == len(parsed) == 1 and checkpoints.index(parse[0]) < checkpoints.index(parsed[0]):
+      changes = memory_change(parse[0], parsed[0])
+  return {'parser_layers': positive_int(probe.get('parser_layers')),
+          'parse_checkpoint_change': changes,
+          'heap_trim': trim_summary(probe.get('parser_memory_trim')),
+          'engine_build_attempted': False, 'actual_weight_allocation_verified': False,
+          'gpu_allocation_peak_verified': False, 'full_build_memory_savings_proven': False,
+          'production_activation_allowed': False}
+
+
 def summarize(profile, record):
   expected = PROFILES[profile]
   if (record.get('candidate') != 'light-speed-2' or record.get('model_sha256') != MODEL_SHA
@@ -68,14 +149,14 @@ def summarize(profile, record):
   # The unseeded legacy profiles share a cache_mode; never infer identity
   # from the filename alone. These are reported request fields, not proof
   # of the effective native TensorRT configuration.
-  if profile in ('3', '3-tactic128', 'parser-memory'):
+  if profile == 'parser-memory':
+    validate_parser_receipt(record)
+  elif profile in ('3', '3-tactic128'):
     expected_tactic = 128 if profile == '3-tactic128' else 256
+    if record.get('parser_only') is True or mapping(record.get('parser_memory')):
+      raise ValueError('Parser-only receipt cannot describe a build profile')
     if record.get('requested_frames') != 3 or record.get('tactic_dram_mib') != expected_tactic:
       raise ValueError('Legacy profile request mismatch')
-    if profile == 'parser-memory' and not mapping(record.get('parser_memory')):
-      raise ValueError('Missing parser-only receipt')
-    if profile != 'parser-memory' and mapping(record.get('parser_memory')):
-      raise ValueError('Parser-only receipt cannot describe a build profile')
   if record.get('production_activation_allowed') is not False:
     raise ValueError('Missing research-only scope')
   builder = mapping(record.get('builder_profile'))
@@ -99,14 +180,16 @@ def summarize(profile, record):
   attach_after = positive_int(after_attach.get('MemAvailable_bytes'))
   return {
     'receipt_scope': 'historical_only',
-    'requested_frames': positive_int(record.get('requested_frames')),
+    'requested_frames': 0 if profile == 'parser-memory' else positive_int(record.get('requested_frames')),
     'reported_optimization_level': record.get('optimization_level') if type(record.get('optimization_level')) is int and 0 <= record['optimization_level'] <= 5 else None,
     'reported_tactic_dram_mib': positive_int(record.get('tactic_dram_mib')),
     'builder_checkpoint_optimization_level': builder.get('optimization_level') if type(builder.get('optimization_level')) is int and 0 <= builder['optimization_level'] <= 5 else None,
     'builder_checkpoint_tactic_dram_mib': positive_int(builder.get('tactic_dram_mib')),
     'effective_tactic_dram_verified': False,
     'profile_comparison_is_controlled_experiment': False,
-    'parser_only_receipt_observed': bool(mapping(record.get('parser_memory'))),
+    'parser_only_receipt_observed': profile == 'parser-memory',
+    'parser_measurements': parser_summary(record) if profile == 'parser-memory' else None,
+    'build_heap_trim_measurements': trim_summary(record.get('heap_trim')) if profile == '3-heap-trim' else None,
     'builder_environment_available_bytes': initial,
     'before_cache_attach_available_bytes': attach_before,
     'after_cache_attach_available_bytes': attach_after,

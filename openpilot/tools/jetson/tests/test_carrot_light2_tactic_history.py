@@ -66,6 +66,7 @@ def test_parser_receipt_not_mistaken_for_tactic256_build():
   r, _ = sample()
   r.update(cache_mode=None, requested_frames=3, tactic_dram_mib=256,
            optimization_level=0, parser_memory={'state': 'parser_memory_probe_complete'})
-  assert evidence.summarize('parser-memory', r)['parser_only_receipt_observed']
+  with pytest.raises(ValueError, match='Parser-only'):
+    evidence.summarize('parser-memory', r)
   with pytest.raises(ValueError, match='Parser-only'):
     evidence.summarize('3', r)
