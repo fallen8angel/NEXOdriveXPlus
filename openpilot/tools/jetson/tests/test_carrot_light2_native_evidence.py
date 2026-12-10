@@ -99,3 +99,25 @@ def test_completed_cpu_trial_is_not_gpu_parity():
   assert row['three_stage_recurrent_match'] is False
   assert not row['gpu_parity_reported']
   assert not row['production_activation_allowed']
+
+
+def test_cache_stage_memory_and_cuda_versions_are_observations():
+  data = receipt()
+  data['builder_profile']['dependencies'] = {
+    'memory': {'MemAvailable_bytes': 7167791104},
+    'python_packages': {'cuda-bindings': '12.9.9'},
+    'system_packages': {'cuda-cudart-12-6': '12.6.68-1'},
+  }
+  data['builder_profile']['runtime'] = {'cuda_runtime': 12090, 'cuda_driver': 12060}
+  data['cold_timing'].update(before_attach={'MemAvailable_bytes': 5099429888, 'VmRSS_bytes': 2226589696},
+                             after_attach={'MemAvailable_bytes': 5099089920})
+  data['minimum_memory_available_bytes'] = 2118164480
+  row = evidence.summarize('native-cold512-140', data)
+  assert row['builder_environment_available_bytes'] == 7167791104
+  assert row['cache_attach_available_delta_bytes'] == -339968
+  assert row['after_attach_to_sampled_minimum_delta_bytes'] == -2980925440
+  assert row['reported_runtime_cuda'] == 12090
+  assert row['reported_driver_cuda'] == 12060
+  assert row['reported_python_cuda_bindings'] == '12.9.9'
+  assert not row['cuda_library_mismatch_confirmed']
+  assert not row['peak_allocation_cause_confirmed']
