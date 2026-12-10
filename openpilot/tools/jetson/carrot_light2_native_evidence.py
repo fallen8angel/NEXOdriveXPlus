@@ -72,8 +72,29 @@ def summarize(profile, record):
   requested_workspace = positive_int(builder.get('workspace_bytes'))
   minimum = positive_int(record.get('minimum_memory_available_bytes'))
   start = positive_int(handoff.get('before_spawn_available_bytes'))
+  dependencies = mapping(builder.get('dependencies'))
+  runtime = mapping(builder.get('runtime'))
+  initial = positive_int(mapping(dependencies.get('memory')).get('MemAvailable_bytes'))
+  before_attach = mapping(cold.get('before_attach'))
+  after_attach = mapping(cold.get('after_attach'))
+  pre_serial = mapping(builder.get('before_serialization'))
+  attach_before = positive_int(before_attach.get('MemAvailable_bytes'))
+  attach_after = positive_int(after_attach.get('MemAvailable_bytes'))
   return {
     'receipt_scope': 'historical_only',
+    'builder_environment_available_bytes': initial,
+    'before_cache_attach_available_bytes': attach_before,
+    'after_cache_attach_available_bytes': attach_after,
+    'before_serialization_available_bytes': positive_int(pre_serial.get('MemAvailable_bytes')),
+    'cache_attach_available_delta_bytes': None if attach_before is None or attach_after is None else attach_after - attach_before,
+    'after_attach_to_sampled_minimum_delta_bytes': None if attach_after is None or minimum is None else minimum - attach_after,
+    'builder_rss_before_cache_bytes': positive_int(before_attach.get('VmRSS_bytes')),
+    'reported_runtime_cuda': positive_int(runtime.get('cuda_runtime')),
+    'reported_driver_cuda': positive_int(runtime.get('cuda_driver')),
+    'reported_python_cuda_bindings': text_value(mapping(dependencies.get('python_packages')).get('cuda-bindings')),
+    'reported_cudart_system_package': text_value(mapping(dependencies.get('system_packages')).get('cuda-cudart-12-6')),
+    'cuda_library_mismatch_confirmed': False,
+    'peak_allocation_cause_confirmed': False,
     'state': text_value(record.get('state')),
     'phase': text_value(record.get('phase')),
     'stop_reason': text_value(record.get('stop_reason')),
