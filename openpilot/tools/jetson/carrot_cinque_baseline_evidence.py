@@ -5,6 +5,8 @@ parse ONNX, import CUDA, change caches or authorize a build or activation.
 """
 import argparse
 import json
+import math
+import re
 import os
 from pathlib import Path
 
@@ -44,6 +46,25 @@ def snapshot_files(root, directory, files):
   return rows, meta
 
 
+def build_claims(meta):
+  """Keep historical sidecar claims separate from authenticated build evidence."""
+  meta = meta if isinstance(meta, dict) else {}
+  seconds = meta.get('build_seconds')
+  workspace = meta.get('workspace_bytes')
+  commit = meta.get('jetlink_commit')
+  note = meta.get('note')
+  return {
+    'external_weights_claim': meta.get('external_weights') if type(meta.get('external_weights')) is bool else None,
+    'workspace_bytes_claim': workspace if type(workspace) is int and 0 < workspace <= 16 << 30 else None,
+    'build_seconds_claim': seconds if type(seconds) in (int, float) and 0 < seconds <= 86400 and math.isfinite(seconds) else None,
+    'jetlink_commit_claim': commit if isinstance(commit, str) and re.fullmatch('[0-9a-f]{40}', commit) else None,
+    'separate_patch_process_note_claim': None if not isinstance(note, str) else 'separate onnx patch subprocess' in note.lower(),
+    'external_weights_implementation_verified': False,
+    'producer_authenticated': False,
+    'peak_memory_verified': False,
+  }
+
+
 def compare_contract(meta, light2):
   spec = meta.get('spec') if isinstance(meta, dict) else None
   spec = spec if isinstance(spec, dict) else {}
@@ -64,6 +85,7 @@ def compare_contract(meta, light2):
     'runtime_tag_claim_matches': None if not isinstance(meta, dict) or not all(
       key in meta for key in ('device', 'trt_version')) else (
         meta['device'] == 'Orin-sm87' and meta['trt_version'] == '10.3.0'),
+    'historical_build_claims': build_claims(meta),
     'onnx_graph_comparison_performed': False,
     'build_host_verified': False, 'build_peak_memory_verified': False,
     'numerical_equivalence_verified': False,

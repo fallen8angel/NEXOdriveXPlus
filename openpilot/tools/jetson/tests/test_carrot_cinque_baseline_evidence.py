@@ -86,3 +86,28 @@ def test_symlink_directory_rejected(tmp_path, monkeypatch):
   (tmp_path / 'engines').symlink_to(tmp_path / 'other', target_is_directory=True)
   with pytest.raises(OSError):
     evidence.audit(tmp_path)
+
+
+def test_historical_build_claims_not_verified():
+  claims = evidence.build_claims({
+    'external_weights': True, 'workspace_bytes': 512 << 20, 'build_seconds': 215.834,
+    'jetlink_commit': '194ff6dc71cd27282378fff155e94daa7770152b',
+    'note': 'Separate ONNX patch subprocess to release parser heap before TensorRT build; workspace reduced to 512 MiB',
+  })
+  assert claims['external_weights_claim'] is True
+  assert claims['workspace_bytes_claim'] == 512 << 20
+  assert claims['build_seconds_claim'] == 215.834
+  assert claims['separate_patch_process_note_claim'] is True
+  assert not claims['external_weights_implementation_verified']
+  assert not claims['producer_authenticated']
+  assert not claims['peak_memory_verified']
+
+
+def test_malformed_claims_do_not_become_build_facts():
+  claims = evidence.build_claims({
+    'external_weights': 'true', 'workspace_bytes': True, 'build_seconds': float('nan'),
+    'jetlink_commit': 'unknown', 'note': 7,
+  })
+  for key in ('external_weights_claim', 'workspace_bytes_claim', 'build_seconds_claim',
+              'jetlink_commit_claim', 'separate_patch_process_note_claim'):
+    assert claims[key] is None

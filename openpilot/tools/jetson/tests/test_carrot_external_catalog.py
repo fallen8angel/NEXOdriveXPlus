@@ -360,10 +360,14 @@ def test_external_supervisor_attributes_only_its_live_trt_child(tmp_path, monkey
   from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json, system_sample, Timeline
   ctx = multiprocessing.get_context('fork')
   release_child = ctx.Event()
+  owner_ready = ctx.Event()
   def phase(role, release, source, spec, stage, count, tactic):
     assert role in (('onnx_prepatch', 'parser_memory') if frames is None else external.PHASES)
     if role == builder_role:
       (stage / 'trt-owner').write_text(str(os.getpid()))
+      # Signal only after the marker has been written and closed. File existence
+      # alone can be observed between open/truncate and write.
+      owner_ready.set()
       assert release_child.wait(10)
     save_json(stage / (role + '.json'), {'state': 'parser_memory_probe_complete', 'outside_tolerance': 0,
                                         'numerical_parity_verified': False})
@@ -378,9 +382,11 @@ def test_external_supervisor_attributes_only_its_live_trt_child(tmp_path, monkey
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
       row = read_report(tmp_path / 'result.json')
-      if row.get('builder_pid') and (tmp_path / 'trt-owner').is_file():
+      if row.get('builder_pid') and owner_ready.is_set():
         break
       time.sleep(.02)
+    else:
+      pytest.fail('Timed out waiting for builder PID and completed owner marker')
     assert row['phase'] == builder_role
     assert row['builder_pid'] == int((tmp_path / 'trt-owner').read_text()) != controller.pid
     sample = system_sample(controller.pid, isolated_group=True, expected_builder_pid=row['builder_pid'])
