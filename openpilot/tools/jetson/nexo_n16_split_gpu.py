@@ -144,7 +144,10 @@ def build_half(stage, side, trt, mark, warnings, *, trace=False, carrot_profile=
   if config.get_memory_pool_limit(trt.MemoryPoolType.WORKSPACE) != 256 * MIB:
     raise RuntimeError('TensorRT rejected workspace bound')
   config.clear_flag(trt.BuilderFlag.TF32)
-  if inspect_layers:
+  # Scratch-only Conv plans now collect the same bounded inspector evidence
+  # as the existing tail audit; no precision flag or resource limit changes.
+  isolated_inspection = side in ('conv16', 'conv32') and not trace and not carrot_profile
+  if inspect_layers or isolated_inspection:
     config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     if config.profiling_verbosity != trt.ProfilingVerbosity.DETAILED:
       raise RuntimeError('TensorRT rejected detailed inspector metadata')
@@ -175,8 +178,11 @@ def build_half(stage, side, trt, mark, warnings, *, trace=False, carrot_profile=
     receipt.update(builder_profile='carrot_trt10_bounded', upstream_commit=CARROT_BUILDER_SOURCE,
                    upstream_builder_blob=CARROT_BUILDER_BLOB, fp16_builder_flag=not disable_fp16, optimization_level=3,
                    parsed_onnx_sha256=digest(path))
-  if inspect_layers:
+  if inspect_layers or isolated_inspection:
     receipt['profiling_verbosity'] = 'DETAILED'
+  if isolated_inspection:
+    receipt['parsed_onnx_sha256'] = digest(path)
+    receipt['timing_scope'] = 'scratch_detailed_metadata_not_production_benchmark'
   if constraints is not None:
     receipt['integrated_precision'] = constraints
   return receipt
