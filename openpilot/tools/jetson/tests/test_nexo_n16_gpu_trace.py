@@ -414,6 +414,9 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
   for index, row in enumerate(result['cases']):
     oracle = arrays[f'oracle{index}']
     assert row['fp16_rounding_only_vs_fp64_oracle']['max_abs_error'] == np.max(np.abs(oracle - oracle.astype(np.float16)))
+    assert row['fp16_cpu_channel_error_vs_fp64']['total_outside_tolerance'] == row['conv16_cpu_vs_oracle']['outside_tolerance']
+    assert row['fp16_cpu_channel_error_vs_rounded_fp64']['total_outside_tolerance'] == row['conv16_cpu_vs_rounded_oracle']['outside_tolerance']
+    assert len(arrays) <= 64 and all(np.isfinite(v).all() for v in arrays.values())
   assert arrays['oracle0'].dtype == np.float64
   if widened:
     assert result['cases'][0]['input_fp16_rounding']['max_abs_error'] > 0
@@ -463,6 +466,11 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
       assert all(row['gpu_vs_cpu']['passed'] for row in gpu['cases'])
       continue
     assert all(row['gpu_vs_cpu']['passed'] for row in gpu['cases'])
+    if side == 'conv16':
+      for row in gpu['cases']:
+        assert row['fp16_gpu_channel_error_vs_cpu']['total_outside_tolerance'] == 0
+        assert row['fp16_gpu_channel_error_vs_fp64']['total_outside_tolerance'] == row['gpu_vs_fp64_oracle']['outside_tolerance']
+        assert set(row['fp16_accumulation_attribution']['gpu_vs_candidates']) == set(isolated.FP16_ACCUMULATION_CANDIDATES)
     assert ('gpu_rounded_fp16_vs_original_graph_cpu' in gpu['cases'][0]) == (not widened)
     assert ('gpu_vs_original_graph_cpu' in gpu['cases'][0]) == (side == ('conv32' if widened else 'conv16'))
     assert ('gpu_rounded_fp16_vs_isolated_cpu_fp16' in gpu['cases'][0]) == (side == 'conv16' or not widened)

@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from openpilot.tools.jetson.nexo_n16_conv_isolated import (
+  channel_error_profile,
   conv_accumulation_attribution,
   independent_conv,
 )
@@ -75,3 +76,49 @@ def test_sampled_conv_attribution_reports_half_accumulator_overflow_without_abor
   assert "fp16_fma" in report["candidate_overflow_names"]
   assert report["candidate_metrics"]["fp32_fma_to_fp16"]["state"] == "measured"
   assert report["kernel_precision_identified"] is False
+
+
+def test_channel_profile_counts_full_tensor_and_tracks_channel_170():
+  ref = np.zeros((1, 256, 2, 2), dtype=np.float64)
+  actual = ref.astype(np.float16)
+  actual[0, 170] = 1
+  actual[0, 12, 0, 0] = -2
+  report = channel_error_profile(ref, actual)
+  assert report['total_outside_tolerance'] == 5
+  assert report['channels_with_failures'] == 2
+  assert report['worst_by_max_error'][0] == 12
+  assert report['worst_by_failure_count'][0] == 170
+  assert report['selected_channels']['170']['outside_tolerance'] == 4
+  assert report['selected_channels']['12']['mean_signed_error'] == -0.5
+  assert report['production_activation_allowed'] is False
+
+
+def test_error_sampling_covers_distinct_channels_even_if_one_map_dominates():
+  x = np.ones((1, 1, 1, 16), dtype=np.float16)
+  weight = np.ones((8, 1, 1, 1), dtype=np.float16)
+  bias = np.zeros(8, dtype=np.float16)
+  oracle = independent_conv(x, weight, bias)
+  observed = oracle.astype(np.float16)
+  observed[0, 3] += 10
+  result = conv_accumulation_attribution(x, weight, bias, observed, oracle, sample_limit=16)
+  report = result['report']
+  assert report['sample_count'] <= 16
+  assert report['error_cohort_distinct_channels'] == 8
+  assert report['sample_distinct_channels'] == 8
+  assert report['kernel_precision_identified'] is False
+
+
+@pytest.mark.parametrize('x_values,bias_value,candidate,expected', [
+  ([2048., -2048.], 1., 'fp16_bias_first', 0.),
+  ([2048., 1., -2048., 1.], 0., 'fp16_reverse_order', 2.),
+  ([2048., 1.], -2048., 'fp32_sum_half_then_bias', 0.),
+])
+def test_distinct_bias_and_reduction_hypotheses(x_values, bias_value, candidate, expected):
+  x = np.array(x_values, dtype=np.float16).reshape(1, 1, 1, -1)
+  weight = np.ones_like(x)
+  bias = np.array([bias_value], dtype=np.float16)
+  oracle = independent_conv(x, weight, bias)
+  report = conv_accumulation_attribution(x, weight, bias, oracle.astype(np.float16), oracle, sample_limit=8)
+  assert report['candidate_outputs'][candidate].tolist() == [expected]
+  assert report['candidate_outputs'][candidate].tolist() != report['candidate_outputs']['fp16_fma'].tolist() or candidate == 'fp32_sum_half_then_bias'
+  assert report['report']['production_activation_allowed'] is False
