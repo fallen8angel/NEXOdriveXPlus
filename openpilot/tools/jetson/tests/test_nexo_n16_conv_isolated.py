@@ -57,3 +57,21 @@ def test_sampled_conv_attribution_rejects_non_fp16_observed_output():
   with pytest.raises(ValueError, match="output geometry or dtype"):
     conv_accumulation_attribution(
       x, weight, bias, oracle.astype(np.float32), oracle, sample_limit=8)
+
+
+def test_sampled_conv_attribution_reports_half_accumulator_overflow_without_aborting():
+  x = np.array([[[[65504.0, 65504.0, -65504.0, -65504.0]]]], dtype=np.float16)
+  weight = np.ones((1, 1, 1, 4), dtype=np.float16)
+  bias = np.zeros((1,), dtype=np.float16)
+  oracle = independent_conv(x, weight, bias)
+  observed = np.zeros((1, 1, 1, 1), dtype=np.float16)
+
+  result = conv_accumulation_attribution(
+    x, weight, bias, observed, oracle, sample_limit=8)
+
+  report = result["report"]
+  assert report["candidate_metrics"]["fp16_fma"]["state"] == "nonfinite_candidate"
+  assert report["candidate_metrics"]["fp16_separate"]["state"] == "nonfinite_candidate"
+  assert "fp16_fma" in report["candidate_overflow_names"]
+  assert report["candidate_metrics"]["fp32_fma_to_fp16"]["state"] == "measured"
+  assert report["kernel_precision_identified"] is False
