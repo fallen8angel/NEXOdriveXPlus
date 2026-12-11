@@ -80,6 +80,29 @@ def channel_error_profile(expected, actual, *, limit=8):
           'selected_channels': rows, 'production_activation_allowed': False}
 
 
+def bias_rounding_reference(oracle, bias):
+  """Full-tensor counterfactual: ideal sum rounded to half before adding bias.
+
+  The oracle already contains the bias. This is a mathematical sensitivity
+  reference, not an actual split TensorRT kernel or a replacement CPU baseline.
+  """
+  import numpy as np
+
+  if (oracle.ndim != 4 or oracle.shape[0] != 1 or not 0 < oracle.size <= 1_000_000
+      or oracle.dtype != np.float64 or bias.dtype != np.float16
+      or bias.shape != (oracle.shape[1],)
+      or not np.isfinite(oracle).all() or not np.isfinite(bias).all()):
+    raise ValueError('Invalid bounded Conv bias rounding reference')
+  b = bias.astype(np.float64).reshape(1, -1, 1, 1)
+  summed = oracle - b
+  with np.errstate(over='ignore', invalid='ignore'):
+    rounded_sum = summed.astype(np.float16)
+    split = (rounded_sum.astype(np.float64) + b).astype(np.float16)
+  if not np.isfinite(rounded_sum).all() or not np.isfinite(split).all():
+    return None
+  return split
+
+
 def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_limit=128):
   """Compare bounded FP16/FP32 Conv accumulation hypotheses on observed samples.
 
@@ -388,6 +411,16 @@ def prepare_isolated_conv(stage, *, mixed=False):
                 'weight_max_abs': float(np.abs(weight[int(channel)].astype(np.float64)).max())}
       for channel in report['cases'][index]['fp16_cpu_channel_error_vs_fp64']['selected_channels']
     }
+    split = bias_rounding_reference(oracle[index], bias)
+    bias_report = {'scope': 'full_tensor_ideal_sum_rounded_before_bias',
+                   'state': 'nonfinite_counterfactual' if split is None else 'measured',
+                   'actual_kernel_precision_measured': False, 'production_activation_allowed': False}
+    if split is not None:
+      archive[f'conv16_bias_rounding_reference{index}'] = split
+      rounded = oracle[index].astype(np.float16)
+      bias_report.update(cpu_vs_split=compare_array(archive[f'conv16_cpu{index}'], split, 'bias_split'),
+                         split_vs_final_rounding=compare_array(rounded, split, 'bias_split'))
+    report['cases'][index]['bias_rounding_reference'] = bias_report
     archive[f'conv16_attribution_indices{index}'] = attribution['indices']
     for name in FP16_ACCUMULATION_CANDIDATES:
       candidate = attribution['candidate_outputs'][name]
@@ -429,10 +462,20 @@ def replay_isolated_conv(stage, side, *, save_control=False):
     control = load_arrays(control_path)
     if set(control) != {'0', '1'}:
       raise ValueError('Incomplete paired FP32 GPU control')
+  graph_path = stage / (side + '.onnx')
+  detailed = receipt.get('profiling_verbosity') == 'DETAILED'
+  if detailed and (side not in SIDES or receipt.get('parsed_onnx_sha256') != digest(graph_path)):
+    raise ValueError('Isolated Conv inspector graph identity changed')
   engine = TrtEngine(str(plan))
   cases = []
+  inspector = None
   try:
-    session = GpuSession(engine, stage / (side + '.onnx'))
+    session = GpuSession(engine, graph_path)
+    if detailed:
+      from openpilot.tools.jetson.nexo_n16_engine_inspector import inspect_engine
+      inspector = inspect_engine(engine, graph_path, isolated_conv=True)
+      inspector.update(plan_sha256=receipt['sha256'], parsed_onnx_sha256=receipt['parsed_onnx_sha256'],
+                       scope='exact_scratch_conv_plan', profiling_verbosity='DETAILED')
     for index in range(2):
       x = arrays[f'input{index}'].astype(dtype)
       cpu = arrays[f'{side}_cpu{index}']
@@ -448,6 +491,14 @@ def replay_isolated_conv(stage, side, *, save_control=False):
         metrics['fp16_gpu_channel_error_vs_fp64'] = channel_error_profile(ref, gpu)
         metrics['fp16_gpu_channel_error_vs_cpu'] = channel_error_profile(cpu, gpu)
         metrics['fp16_gpu_channel_error_vs_rounded_fp64'] = channel_error_profile(ref.astype(np.float16), gpu)
+        split = arrays.get(f'conv16_bias_rounding_reference{index}')
+        bias_report = {'scope': 'full_tensor_ideal_sum_rounded_before_bias',
+                       'state': 'nonfinite_counterfactual' if split is None else 'measured',
+                       'actual_kernel_precision_measured': False, 'production_activation_allowed': False}
+        if split is not None:
+          bias_report.update(gpu_vs_split=compare_array(split, gpu, 'bias_split'),
+                             gpu_vs_final_rounding=compare_array(ref.astype(np.float16), gpu, 'bias_final'))
+        metrics['bias_rounding_reference'] = bias_report
         indices_key = f'conv16_attribution_indices{index}'
         if indices_key not in arrays or gpu.dtype != np.float16:
           raise ValueError('Missing sampled FP16 attribution or unexpected GPU output dtype')
@@ -531,6 +582,8 @@ def replay_isolated_conv(stage, side, *, save_control=False):
   finally:
     engine.close()
   result = {'precision': side, 'cases': cases, 'production_activation_allowed': False}
+  if inspector is not None:
+    result['engine_inspector'] = inspector
   if save_control:
     save_arrays(control_path, control)
     result['control_sha256'] = digest(control_path)
