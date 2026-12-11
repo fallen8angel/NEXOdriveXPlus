@@ -10,7 +10,7 @@ MIXED_PRESET = ('conv-mixed',)
 NORM_PRESET = ('layernorm-isolated',)
 NORM_SIDES = ('norm16', 'norm32', 'normmixed')
 FP16_ACCUMULATION_CANDIDATES = (
-  'fp32_fma_to_fp16', 'fp32_separate_to_fp16', 'fp32_accum_fp16_product_to_fp16',
+  'fp32_fma_to_fp16', 'fp32_accum_fp16_product_to_fp16',
   'fp16_fma', 'fp16_separate',
 )
 # (scratch ONNX/plan stem, replay phase); one plan is resident at a time.
@@ -86,9 +86,8 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
   indices = np.unique(np.concatenate((uniform, largest)))
 
   names = (
-    'fp32_fma', 'fp32_separate', 'fp32_accum_fp16_product',
-    'fp32_fma_to_fp16', 'fp32_separate_to_fp16',
-    'fp32_accum_fp16_product_to_fp16', 'fp16_fma', 'fp16_separate',
+    'fp32_fma', 'fp32_accum_fp16_product',
+    'fp32_fma_to_fp16', 'fp32_accum_fp16_product_to_fp16', 'fp16_fma', 'fp16_separate',
   )
   values = {name: [] for name in names}
   exact_values = []
@@ -102,7 +101,6 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
                         + float(bias16[out_channel]))
 
     acc32_fma = np.float32(0.0)
-    acc32_separate = np.float32(0.0)
     acc32_half_product = np.float32(0.0)
     acc16_fma = np.float16(0.0)
     acc16_separate = np.float16(0.0)
@@ -114,22 +112,19 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
         # FMA-like: exact FP16 product plus accumulator, rounded once per step.
         acc32_fma = np.float32(float(acc32_fma) + product64)
         acc16_fma = np.float16(float(acc16_fma) + product64)
-        # Separate multiply/add: round the product before accumulation.
-        acc32_separate = np.float32(float(acc32_separate) + float(product32))
+        # The FP16 product is exactly representable in FP32; only the
+        # explicitly rounded-half-product hypothesis differs from FP32 FMA.
         acc32_half_product = np.float32(float(acc32_half_product) + float(product16))
         acc16_separate = np.float16(float(acc16_separate) + float(product16))
       channel_bias = float(bias16[out_channel])
       acc32_fma = np.float32(float(acc32_fma) + channel_bias)
-      acc32_separate = np.float32(float(acc32_separate) + float(np.float32(bias16[out_channel])))
       acc32_half_product = np.float32(float(acc32_half_product) + channel_bias)
       acc16_fma = np.float16(float(acc16_fma) + channel_bias)
       acc16_separate = np.float16(float(acc16_separate) + channel_bias)
       row = {
         'fp32_fma': acc32_fma,
-        'fp32_separate': acc32_separate,
         'fp32_accum_fp16_product': acc32_half_product,
         'fp32_fma_to_fp16': np.float16(acc32_fma),
-        'fp32_separate_to_fp16': np.float16(acc32_separate),
         'fp32_accum_fp16_product_to_fp16': np.float16(acc32_half_product),
         'fp16_fma': acc16_fma,
         'fp16_separate': acc16_separate,
