@@ -156,7 +156,7 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
       finite_half_candidates.append(name)
     candidate_metrics[name] = {
       'state': 'measured',
-      'vs_cpu_fp16': compare_array(observed_samples, candidate, name),
+      'vs_cpu_fp16': compare_array(observed_samples, candidate.astype(observed_samples.dtype), name),
       'vs_fp64_fsum': compare_array(exact_samples, candidate.astype(np.float64), name),
     }
   if not finite_half_candidates:
