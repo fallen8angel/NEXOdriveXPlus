@@ -321,8 +321,13 @@ def prepare_isolated_conv(stage, *, mixed=False):
       a.astype(np.float16), weight, bias, archive[f'conv16_cpu{index}'], oracle[index], sample_limit=128)
     report['cases'][index]['fp16_accumulation_attribution'] = attribution['report']
     archive[f'conv16_attribution_indices{index}'] = attribution['indices']
-    for name, candidate in attribution['candidate_outputs'].items():
-      archive[f'conv16_attribution_{name}_{index}'] = candidate
+    for name in FP16_ACCUMULATION_CANDIDATES:
+      candidate = attribution['candidate_outputs'][name]
+      finite = np.isfinite(candidate)
+      archive[f'conv16_attribution_finite_{name}_{index}'] = np.asarray([bool(finite.all())], dtype=np.bool_)
+      archive[f'conv16_attribution_nonfinite_count_{name}_{index}'] = np.asarray([int((~finite).sum())], dtype=np.int32)
+      if finite.all():
+        archive[f'conv16_attribution_{name}_{index}'] = candidate
   report['fp16_accumulation_attribution_scope'] = {
     'candidate_modes': list(attribution['candidate_outputs']),
     'actual_kernel_precision_measured': False,
@@ -383,21 +388,35 @@ def replay_isolated_conv(stage, side, *, save_control=False):
         candidate_metrics = {}
         for name in FP16_ACCUMULATION_CANDIDATES:
           key = f'conv16_attribution_{name}_{index}'
-          if key not in arrays:
-            raise ValueError('Missing FP16 arithmetic candidate: ' + name)
-          candidate = np.asarray(arrays[key])
-          if candidate.dtype != np.float16 or candidate.shape != indices.shape:
-            raise ValueError('FP16 arithmetic candidate contract changed: ' + name)
-          if not np.isfinite(candidate).all():
+          finite_key = f'conv16_attribution_finite_{name}_{index}'
+          count_key = f'conv16_attribution_nonfinite_count_{name}_{index}'
+          if finite_key not in arrays or count_key not in arrays:
+            raise ValueError('Missing FP16 arithmetic candidate status: ' + name)
+          finite = np.asarray(arrays[finite_key])
+          nonfinite_count = np.asarray(arrays[count_key])
+          if (finite.shape != (1,) or finite.dtype != np.bool_
+              or nonfinite_count.shape != (1,) or nonfinite_count.dtype != np.int32
+              or int(nonfinite_count[0]) < 0 or int(nonfinite_count[0]) > indices.size):
+            raise ValueError('Invalid FP16 arithmetic candidate status: ' + name)
+          if not bool(finite[0]):
+            if key in arrays or int(nonfinite_count[0]) == 0:
+              raise ValueError('Inconsistent nonfinite FP16 arithmetic candidate: ' + name)
             candidate_metrics[name] = {
               'state': 'nonfinite_candidate',
-              'nonfinite_count': int((~np.isfinite(candidate)).sum()),
+              'nonfinite_count': int(nonfinite_count[0]),
             }
-          else:
-            candidate_metrics[name] = {
-              'state': 'measured',
-              **compare_array(candidate, gpu_samples, name),
-            }
+            continue
+          if key not in arrays:
+            raise ValueError('Missing finite FP16 arithmetic candidate: ' + name)
+          candidate = np.asarray(arrays[key])
+          if candidate.dtype != np.float16 or candidate.shape != indices.shape or not np.isfinite(candidate).all():
+            raise ValueError('FP16 arithmetic candidate contract changed: ' + name)
+          if int(nonfinite_count[0]) != 0:
+            raise ValueError('Finite FP16 arithmetic candidate has nonfinite count: ' + name)
+          candidate_metrics[name] = {
+            'state': 'measured',
+            **compare_array(candidate, gpu_samples, name),
+          }
         finite_candidates = [name for name, row in candidate_metrics.items() if row.get('state') == 'measured']
         if not finite_candidates:
           raise ValueError('No finite FP16 arithmetic candidates for GPU comparison')
