@@ -142,20 +142,27 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
     name: np.asarray(row, dtype=np.float16 if name in half_outputs else np.float32)
     for name, row in values.items()
   }
-  if any(not np.isfinite(value).all() for value in candidate_outputs.values()):
-    raise ValueError('Conv accumulation candidate overflow')
-
   observed_samples = observed.reshape(-1)[indices]
   exact_samples = np.asarray(exact_values, dtype=np.float64)
   oracle_samples = oracle.reshape(-1)[indices].astype(np.float64)
-  candidate_metrics = {
-    name: {
+  candidate_metrics = {}
+  finite_candidates = []
+  for name, candidate in candidate_outputs.items():
+    if not np.isfinite(candidate).all():
+      candidate_metrics[name] = {
+        'state': 'nonfinite_candidate',
+        'nonfinite_count': int((~np.isfinite(candidate)).sum()),
+      }
+      continue
+    finite_candidates.append(name)
+    candidate_metrics[name] = {
+      'state': 'measured',
       'vs_cpu_fp16': compare_array(observed_samples, candidate, name),
       'vs_fp64_fsum': compare_array(exact_samples, candidate.astype(np.float64), name),
     }
-    for name, candidate in candidate_outputs.items()
-  }
-  closest = min(candidate_metrics, key=lambda name: (
+  if not finite_candidates:
+    raise ValueError('No finite Conv accumulation candidates')
+  closest = min(finite_candidates, key=lambda name: (
     candidate_metrics[name]['vs_cpu_fp16']['outside_tolerance'],
     candidate_metrics[name]['vs_cpu_fp16']['max_abs_error'],
     candidate_metrics[name]['vs_cpu_fp16']['rmse'],
@@ -167,6 +174,7 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
     'largest_cpu_fp16_vs_fp64_error_cohort_count': int(largest.size),
     'sample_indices': indices.tolist(),
     'candidate_metrics': candidate_metrics,
+    'candidate_overflow_names': [name for name in candidate_outputs if name not in finite_candidates],
     'closest_candidate_to_cpu_fp16': closest,
     'closest_candidate_passes_cpu_fp16_tolerance': candidate_metrics[closest]['vs_cpu_fp16']['passed'],
     'fp64_fsum_vs_independent_oracle': compare_array(oracle_samples, exact_samples, 'fp64_fsum'),
@@ -381,8 +389,20 @@ def replay_isolated_conv(stage, side, *, save_control=False):
           candidate = np.asarray(arrays[key])
           if candidate.dtype != np.float16 or candidate.shape != indices.shape:
             raise ValueError('FP16 arithmetic candidate contract changed: ' + name)
-          candidate_metrics[name] = compare_array(candidate, gpu_samples, name)
-        closest = min(candidate_metrics, key=lambda name: (
+          if not np.isfinite(candidate).all():
+            candidate_metrics[name] = {
+              'state': 'nonfinite_candidate',
+              'nonfinite_count': int((~np.isfinite(candidate)).sum()),
+            }
+          else:
+            candidate_metrics[name] = {
+              'state': 'measured',
+              **compare_array(candidate, gpu_samples, name),
+            }
+        finite_candidates = [name for name, row in candidate_metrics.items() if row.get('state') == 'measured']
+        if not finite_candidates:
+          raise ValueError('No finite FP16 arithmetic candidates for GPU comparison')
+        closest = min(finite_candidates, key=lambda name: (
           candidate_metrics[name]['outside_tolerance'],
           candidate_metrics[name]['max_abs_error'],
           candidate_metrics[name]['rmse'],
@@ -390,6 +410,7 @@ def replay_isolated_conv(stage, side, *, save_control=False):
         metrics['fp16_accumulation_attribution'] = {
           'sample_count': int(indices.size),
           'gpu_vs_candidates': candidate_metrics,
+          'candidate_overflow_names': [name for name in candidate_metrics if name not in finite_candidates],
           'closest_candidate_to_gpu_fp16': closest,
           'closest_candidate_passes_gpu_tolerance': candidate_metrics[closest]['passed'],
           'kernel_precision_identified': False,
