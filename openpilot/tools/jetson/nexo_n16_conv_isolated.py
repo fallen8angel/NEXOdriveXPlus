@@ -60,6 +60,7 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
   x, weight, bias = (np.asarray(v) for v in (x, weight, bias))
   observed, oracle = np.asarray(observed), np.asarray(oracle)
   if (x.ndim != 4 or weight.ndim != 4 or x.shape[0] != 1
+      or min(*x.shape, *weight.shape) <= 0
       or x.shape[1] != weight.shape[1] or bias.shape != (weight.shape[0],)):
     raise ValueError('Invalid isolated Conv attribution operands')
   n, _, height, width = x.shape
