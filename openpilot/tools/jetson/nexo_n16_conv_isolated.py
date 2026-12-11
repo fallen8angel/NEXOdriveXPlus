@@ -9,6 +9,10 @@ SIDES = ('conv16', 'conv32')
 MIXED_PRESET = ('conv-mixed',)
 NORM_PRESET = ('layernorm-isolated',)
 NORM_SIDES = ('norm16', 'norm32', 'normmixed')
+FP16_ACCUMULATION_CANDIDATES = (
+  'fp32_fma_to_fp16', 'fp32_accum_fp16_product_to_fp16',
+  'fp16_fma', 'fp16_separate',
+)
 # (scratch ONNX/plan stem, replay phase); one plan is resident at a time.
 REPLAYS = {PRESET: (('conv16', 'gpu_conv16'), ('conv32', 'gpu_conv32')),
            MIXED_PRESET: (('conv32', 'gpu_control32'), ('convmixed', 'gpu_convmixed')),
@@ -42,6 +46,143 @@ def independent_conv(x, weight, bias):
   for start in range(0, len(patches), 128):
     result[start:start + 128] = patches[start:start + 128].astype(np.float64) @ w.T + bias.astype(np.float64)
   return result.reshape(n, oh, ow, out).transpose(0, 3, 1, 2).copy()
+
+
+def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_limit=128):
+  """Compare bounded FP16/FP32 Conv accumulation hypotheses on observed samples.
+
+  This is arithmetic emulation, not TensorRT/ORT kernel disassembly. It never
+  changes the source graph, weights, production engine or activation policy.
+  """
+  import math
+  import numpy as np
+
+  x, weight, bias = (np.asarray(v) for v in (x, weight, bias))
+  observed, oracle = np.asarray(observed), np.asarray(oracle)
+  if (x.ndim != 4 or weight.ndim != 4 or x.shape[0] != 1
+      or min(*x.shape, *weight.shape) <= 0
+      or x.shape[1] != weight.shape[1] or bias.shape != (weight.shape[0],)):
+    raise ValueError('Invalid isolated Conv attribution operands')
+  n, _, height, width = x.shape
+  out_channels, _, kh, kw = weight.shape
+  expected = (n, out_channels, height // kh, width // kw) if kh and kw else ()
+  if (not kh or not kw or height % kh or width % kw
+      or observed.shape != expected or oracle.shape != expected
+      or observed.dtype != np.float16):
+    raise ValueError('Invalid isolated Conv attribution output geometry or dtype')
+  if (type(sample_limit) is not int or not 2 <= sample_limit <= 256
+      or x.size > 1_000_000 or weight.size > 1_000_000 or observed.size > 1_000_000):
+    raise ValueError('Conv attribution exceeds bounded sample profile')
+  if not all(np.isfinite(v).all() for v in (x, weight, bias, observed, oracle)):
+    raise ValueError('Nonfinite Conv attribution operand')
+
+  x16, weight16, bias16 = x.astype(np.float16), weight.astype(np.float16), bias.astype(np.float16)
+  if not all(np.isfinite(v).all() for v in (x16, weight16, bias16)):
+    raise ValueError('FP16 Conv attribution operand overflow')
+
+  flat_error = np.abs(observed.astype(np.float64).ravel() - oracle.astype(np.float64).ravel())
+  cohort_size = min(sample_limit // 2, observed.size)
+  uniform = np.linspace(0, observed.size - 1, cohort_size, dtype=np.int64)
+  largest = np.argsort(-flat_error, kind='stable')[:cohort_size].astype(np.int64)
+  indices = np.unique(np.concatenate((uniform, largest)))
+
+  names = (
+    'fp32_fma', 'fp32_accum_fp16_product',
+    'fp32_fma_to_fp16', 'fp32_accum_fp16_product_to_fp16', 'fp16_fma', 'fp16_separate',
+  )
+  values = {name: [] for name in names}
+  exact_values = []
+  for flat in indices:
+    batch, out_channel, out_y, out_x = np.unravel_index(int(flat), observed.shape)
+    patch = x16[batch, :, out_y * kh:(out_y + 1) * kh, out_x * kw:(out_x + 1) * kw].reshape(-1)
+    kernel = weight16[out_channel].reshape(-1)
+    if patch.size != kernel.size:
+      raise ValueError('Invalid Conv patch geometry')
+    exact_values.append(math.fsum(float(a) * float(b) for a, b in zip(patch, kernel, strict=True))
+                        + float(bias16[out_channel]))
+
+    acc32_fma = np.float32(0.0)
+    acc32_half_product = np.float32(0.0)
+    acc16_fma = np.float16(0.0)
+    acc16_separate = np.float16(0.0)
+    with np.errstate(over='ignore', invalid='ignore'):
+      for a, b in zip(patch, kernel, strict=True):
+        product64 = float(a) * float(b)
+        product32 = np.float32(product64)
+        product16 = np.float16(product32)
+        # FMA-like: exact FP16 product plus accumulator, rounded once per step.
+        acc32_fma = np.float32(float(acc32_fma) + product64)
+        acc16_fma = np.float16(float(acc16_fma) + product64)
+        # The FP16 product is exactly representable in FP32; only the
+        # explicitly rounded-half-product hypothesis differs from FP32 FMA.
+        acc32_half_product = np.float32(float(acc32_half_product) + float(product16))
+        acc16_separate = np.float16(float(acc16_separate) + float(product16))
+      channel_bias = float(bias16[out_channel])
+      acc32_fma = np.float32(float(acc32_fma) + channel_bias)
+      acc32_half_product = np.float32(float(acc32_half_product) + channel_bias)
+      acc16_fma = np.float16(float(acc16_fma) + channel_bias)
+      acc16_separate = np.float16(float(acc16_separate) + channel_bias)
+      row = {
+        'fp32_fma': acc32_fma,
+        'fp32_accum_fp16_product': acc32_half_product,
+        'fp32_fma_to_fp16': np.float16(acc32_fma),
+        'fp32_accum_fp16_product_to_fp16': np.float16(acc32_half_product),
+        'fp16_fma': acc16_fma,
+        'fp16_separate': acc16_separate,
+      }
+    for name, value in row.items():
+      values[name].append(value)
+
+  half_outputs = {name for name in names if name.endswith('_to_fp16') or name.startswith('fp16_')}
+  candidate_outputs = {
+    name: np.asarray(row, dtype=np.float16 if name in half_outputs else np.float32)
+    for name, row in values.items()
+  }
+  observed_samples = observed.reshape(-1)[indices]
+  exact_samples = np.asarray(exact_values, dtype=np.float64)
+  oracle_samples = oracle.reshape(-1)[indices].astype(np.float64)
+  candidate_metrics = {}
+  finite_candidates = []
+  finite_half_candidates = []
+  for name, candidate in candidate_outputs.items():
+    if not np.isfinite(candidate).all():
+      candidate_metrics[name] = {
+        'state': 'nonfinite_candidate',
+        'nonfinite_count': int((~np.isfinite(candidate)).sum()),
+      }
+      continue
+    finite_candidates.append(name)
+    if name in half_outputs:
+      finite_half_candidates.append(name)
+    candidate_metrics[name] = {
+      'state': 'measured',
+      'vs_cpu_fp16': compare_array(observed_samples, candidate.astype(observed_samples.dtype), name),
+      'vs_fp64_fsum': compare_array(exact_samples, candidate.astype(np.float64), name),
+    }
+  if not finite_half_candidates:
+    raise ValueError('No finite FP16-output Conv accumulation candidates')
+  closest = min(finite_half_candidates, key=lambda name: (
+    candidate_metrics[name]['vs_cpu_fp16']['outside_tolerance'],
+    candidate_metrics[name]['vs_cpu_fp16']['max_abs_error'],
+    candidate_metrics[name]['vs_cpu_fp16']['rmse'],
+  ))
+  report = {
+    'scope': 'sampled_first_conv_arithmetic_emulation',
+    'sample_count': int(indices.size),
+    'uniform_cohort_count': int(uniform.size),
+    'largest_cpu_fp16_vs_fp64_error_cohort_count': int(largest.size),
+    'sample_indices': indices.tolist(),
+    'candidate_metrics': candidate_metrics,
+    'candidate_overflow_names': [name for name in candidate_outputs if name not in finite_candidates],
+    'closest_candidate_to_cpu_fp16': closest,
+    'closest_candidate_passes_cpu_fp16_tolerance': candidate_metrics[closest]['vs_cpu_fp16']['passed'],
+    'fp64_fsum_vs_independent_oracle': compare_array(oracle_samples, exact_samples, 'fp64_fsum'),
+    'kernel_precision_identified': False,
+    'actual_kernel_precision_measured': False,
+    'production_activation_allowed': False,
+    'note': 'Candidate similarity is diagnostic only; it does not identify the implementation of an ORT or TensorRT kernel.',
+  }
+  return {'report': report, 'indices': indices, 'candidate_outputs': candidate_outputs}
 
 
 def stem_operands(model, stage, original):
@@ -175,6 +316,23 @@ def prepare_isolated_conv(stage, *, mixed=False):
   native = '16' if port_type == 'FLOAT16' else '32'
   report[f'original_graph_cpu_vs_isolated_fp{native}_cpu'] = compare_array(original_output, archive[f'conv{native}_cpu0'], 'original_vs_isolated')
   report['original_graph_cpu_vs_fp64_oracle'] = compare_array(archive.get('oracle32_0', oracle[0]), original_output.astype(np.float64), 'original_vs_oracle')
+  for index, a in enumerate(cases):
+    attribution = conv_accumulation_attribution(
+      a.astype(np.float16), weight, bias, archive[f'conv16_cpu{index}'], oracle[index], sample_limit=128)
+    report['cases'][index]['fp16_accumulation_attribution'] = attribution['report']
+    archive[f'conv16_attribution_indices{index}'] = attribution['indices']
+    for name in FP16_ACCUMULATION_CANDIDATES:
+      candidate = attribution['candidate_outputs'][name]
+      finite = np.isfinite(candidate)
+      archive[f'conv16_attribution_finite_{name}_{index}'] = np.asarray([bool(finite.all())], dtype=np.bool_)
+      archive[f'conv16_attribution_nonfinite_count_{name}_{index}'] = np.asarray([int((~finite).sum())], dtype=np.int32)
+      if finite.all():
+        archive[f'conv16_attribution_{name}_{index}'] = candidate
+  report['fp16_accumulation_attribution_scope'] = {
+    'candidate_modes': list(attribution['candidate_outputs']),
+    'actual_kernel_precision_measured': False,
+    'production_activation_allowed': False,
+  }
   save_arrays(stage / 'conv-isolated-inputs.npz', archive)
   return report
 
@@ -218,6 +376,65 @@ def replay_isolated_conv(stage, side, *, save_control=False):
                  'gpu_vs_cpu': compare_array(cpu, gpu, side),
                  'gpu_vs_fp64_oracle': compare_array(ref, gpu.astype(np.float64), side),
                  'gpu_vs_rounded_oracle': compare_array(ref.astype(gpu.dtype), gpu, side)}
+      if side == 'conv16':
+        indices_key = f'conv16_attribution_indices{index}'
+        if indices_key not in arrays or gpu.dtype != np.float16:
+          raise ValueError('Missing sampled FP16 attribution or unexpected GPU output dtype')
+        indices = np.asarray(arrays[indices_key])
+        if (indices.ndim != 1 or not 0 < indices.size <= 256 or indices.dtype.kind not in 'iu'
+            or int(indices.min()) < 0 or int(indices.max()) >= gpu.size):
+          raise ValueError('Invalid sampled FP16 attribution indices')
+        gpu_samples = gpu.reshape(-1)[indices]
+        candidate_metrics = {}
+        for name in FP16_ACCUMULATION_CANDIDATES:
+          key = f'conv16_attribution_{name}_{index}'
+          finite_key = f'conv16_attribution_finite_{name}_{index}'
+          count_key = f'conv16_attribution_nonfinite_count_{name}_{index}'
+          if finite_key not in arrays or count_key not in arrays:
+            raise ValueError('Missing FP16 arithmetic candidate status: ' + name)
+          finite = np.asarray(arrays[finite_key])
+          nonfinite_count = np.asarray(arrays[count_key])
+          if (finite.shape != (1,) or finite.dtype != np.bool_
+              or nonfinite_count.shape != (1,) or nonfinite_count.dtype != np.int32
+              or int(nonfinite_count[0]) < 0 or int(nonfinite_count[0]) > indices.size):
+            raise ValueError('Invalid FP16 arithmetic candidate status: ' + name)
+          if not bool(finite[0]):
+            if key in arrays or int(nonfinite_count[0]) == 0:
+              raise ValueError('Inconsistent nonfinite FP16 arithmetic candidate: ' + name)
+            candidate_metrics[name] = {
+              'state': 'nonfinite_candidate',
+              'nonfinite_count': int(nonfinite_count[0]),
+            }
+            continue
+          if key not in arrays:
+            raise ValueError('Missing finite FP16 arithmetic candidate: ' + name)
+          candidate = np.asarray(arrays[key])
+          if candidate.dtype != np.float16 or candidate.shape != indices.shape or not np.isfinite(candidate).all():
+            raise ValueError('FP16 arithmetic candidate contract changed: ' + name)
+          if int(nonfinite_count[0]) != 0:
+            raise ValueError('Finite FP16 arithmetic candidate has nonfinite count: ' + name)
+          candidate_metrics[name] = {
+            'state': 'measured',
+            **compare_array(candidate, gpu_samples, name),
+          }
+        finite_candidates = [name for name, row in candidate_metrics.items() if row.get('state') == 'measured']
+        if not finite_candidates:
+          raise ValueError('No finite FP16 arithmetic candidates for GPU comparison')
+        closest = min(finite_candidates, key=lambda name: (
+          candidate_metrics[name]['outside_tolerance'],
+          candidate_metrics[name]['max_abs_error'],
+          candidate_metrics[name]['rmse'],
+        ))
+        metrics['fp16_accumulation_attribution'] = {
+          'sample_count': int(indices.size),
+          'gpu_vs_candidates': candidate_metrics,
+          'candidate_overflow_names': [name for name in candidate_metrics if name not in finite_candidates],
+          'closest_candidate_to_gpu_fp16': closest,
+          'closest_candidate_passes_gpu_tolerance': candidate_metrics[closest]['passed'],
+          'kernel_precision_identified': False,
+          'actual_kernel_precision_measured': False,
+          'production_activation_allowed': False,
+        }
       # Simulate the FP16 interface of a possible future FP32 stem without
       # changing the original model, downstream tensors or acceptance policy.
       if np.max(np.abs(gpu.astype(np.float64))) <= np.finfo(np.float16).max:
