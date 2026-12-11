@@ -122,11 +122,10 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
   worst_pixels = by_channel.argmax(axis=1)
   worst_channels = np.argsort(-by_channel.max(axis=1), kind='stable')
   diverse = (worst_channels * spatial + worst_pixels[worst_channels])[:cohort_size]
-  largest = np.argsort(-flat_error, kind='stable')
   chosen = list(dict.fromkeys(int(i) for i in diverse))
   if len(chosen) < cohort_size:
     chosen_set = set(chosen)
-    for i in largest:
+    for i in np.argsort(-flat_error, kind='stable'):
       if int(i) not in chosen_set:
         chosen.append(int(i))
         if len(chosen) == cohort_size:
