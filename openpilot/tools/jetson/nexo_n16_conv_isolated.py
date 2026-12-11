@@ -1,5 +1,5 @@
 """Scratch-only first Conv: independent FP64 oracle and separate typed engines."""
-from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import compare_array, load_arrays, save_arrays
+from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import POLICY, compare_array, load_arrays, save_arrays
 
 from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET, SIDES as MATMUL_SIDES
 from openpilot.tools.jetson.nexo_n16_residual import PRESET as RESIDUAL_PRESET, SIDES as RESIDUAL_SIDES
@@ -12,6 +12,7 @@ NORM_SIDES = ('norm16', 'norm32', 'normmixed')
 FP16_ACCUMULATION_CANDIDATES = (
   'fp32_fma_to_fp16', 'fp32_accum_fp16_product_to_fp16',
   'fp16_fma', 'fp16_separate',
+  'fp16_bias_first', 'fp16_reverse_order', 'fp32_sum_half_then_bias',
 )
 # (scratch ONNX/plan stem, replay phase); one plan is resident at a time.
 REPLAYS = {PRESET: (('conv16', 'gpu_conv16'), ('conv32', 'gpu_conv32')),
@@ -46,6 +47,37 @@ def independent_conv(x, weight, bias):
   for start in range(0, len(patches), 128):
     result[start:start + 128] = patches[start:start + 128].astype(np.float64) @ w.T + bias.astype(np.float64)
   return result.reshape(n, oh, ow, out).transpose(0, 3, 1, 2).copy()
+
+
+def channel_error_profile(expected, actual, *, limit=8):
+  """Full NCHW output, not a sample-based claim of channel concentration."""
+  import numpy as np
+
+  if (expected.shape != actual.shape or expected.ndim != 4 or expected.shape[0] != 1
+      or not 0 < expected.size <= 1_000_000 or type(limit) is not int or not 1 <= limit <= 8
+      or not np.isfinite(expected).all() or not np.isfinite(actual).all()):
+    raise ValueError('Invalid bounded Conv channel comparison')
+  channels = expected.shape[1]
+  ref = expected.astype(np.float64).reshape(channels, -1)
+  delta = actual.astype(np.float64).reshape(channels, -1) - ref
+  absolute = np.abs(delta)
+  failures = (absolute > POLICY['atol'] + POLICY['rtol'] * np.abs(ref)).sum(axis=1)
+  maxima = absolute.max(axis=1)
+  worst_error = np.argsort(-maxima, kind='stable')[:limit]
+  worst_count = np.argsort(-failures, kind='stable')[:limit]
+  selected = list(dict.fromkeys([int(i) for i in (*worst_error, *worst_count)]))
+  if channels > 170 and 170 not in selected:
+    selected.append(170)  # Explicit follow-up of the 2026-12-11 hypothesis.
+  rows = {str(i): {'channel': i, 'elements': int(ref.shape[1]),
+                   'outside_tolerance': int(failures[i]), 'max_abs_error': float(maxima[i]),
+                   'mean_signed_error': float(delta[i].mean()),
+                   'rmse': float(np.sqrt(np.mean(delta[i] ** 2)))} for i in selected}
+  return {'scope': 'all_output_elements_nchw', 'channels': channels,
+          'total_outside_tolerance': int(failures.sum()),
+          'channels_with_failures': int(np.count_nonzero(failures)),
+          'worst_by_max_error': [int(i) for i in worst_error],
+          'worst_by_failure_count': [int(i) for i in worst_count],
+          'selected_channels': rows, 'production_activation_allowed': False}
 
 
 def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_limit=128):
@@ -83,12 +115,27 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
   flat_error = np.abs(observed.astype(np.float64).ravel() - oracle.astype(np.float64).ravel())
   cohort_size = min(sample_limit // 2, observed.size)
   uniform = np.linspace(0, observed.size - 1, cohort_size, dtype=np.int64)
-  largest = np.argsort(-flat_error, kind='stable')[:cohort_size].astype(np.int64)
-  indices = np.unique(np.concatenate((uniform, largest)))
+  # One worst coordinate per channel first, then fill with worst remaining
+  # coordinates. Avoid allowing a constant feature map to consume the cohort.
+  by_channel = flat_error.reshape(out_channels, -1)
+  spatial = by_channel.shape[1]
+  worst_pixels = by_channel.argmax(axis=1)
+  worst_channels = np.argsort(-by_channel.max(axis=1), kind='stable')
+  diverse = (worst_channels * spatial + worst_pixels[worst_channels])[:cohort_size]
+  largest = np.argsort(-flat_error, kind='stable')
+  chosen = list(dict.fromkeys(int(i) for i in diverse))
+  if len(chosen) < cohort_size:
+    chosen_set = set(chosen)
+    for i in largest:
+      if int(i) not in chosen_set:
+        chosen.append(int(i))
+        if len(chosen) == cohort_size:
+          break
+  indices = np.unique(np.concatenate((uniform, np.asarray(chosen, dtype=np.int64))))
 
   names = (
     'fp32_fma', 'fp32_accum_fp16_product',
-    'fp32_fma_to_fp16', 'fp32_accum_fp16_product_to_fp16', 'fp16_fma', 'fp16_separate',
+    *FP16_ACCUMULATION_CANDIDATES,
   )
   values = {name: [] for name in names}
   exact_values = []
@@ -105,6 +152,8 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
     acc32_half_product = np.float32(0.0)
     acc16_fma = np.float16(0.0)
     acc16_separate = np.float16(0.0)
+    acc16_bias_first = bias16[out_channel]
+    acc16_reverse = np.float16(0.0)
     with np.errstate(over='ignore', invalid='ignore'):
       for a, b in zip(patch, kernel, strict=True):
         product64 = float(a) * float(b)
@@ -117,7 +166,11 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
         # explicitly rounded-half-product hypothesis differs from FP32 FMA.
         acc32_half_product = np.float32(float(acc32_half_product) + float(product16))
         acc16_separate = np.float16(float(acc16_separate) + float(product16))
+        acc16_bias_first = np.float16(float(acc16_bias_first) + product64)
+      for a, b in zip(patch[::-1], kernel[::-1], strict=True):
+        acc16_reverse = np.float16(float(acc16_reverse) + float(a) * float(b))
       channel_bias = float(bias16[out_channel])
+      sum_half_then_bias = np.float16(float(np.float16(acc32_fma)) + channel_bias)
       acc32_fma = np.float32(float(acc32_fma) + channel_bias)
       acc32_half_product = np.float32(float(acc32_half_product) + channel_bias)
       acc16_fma = np.float16(float(acc16_fma) + channel_bias)
@@ -129,11 +182,14 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
         'fp32_accum_fp16_product_to_fp16': np.float16(acc32_half_product),
         'fp16_fma': acc16_fma,
         'fp16_separate': acc16_separate,
+        'fp16_bias_first': acc16_bias_first,
+        'fp16_reverse_order': np.float16(float(acc16_reverse) + channel_bias),
+        'fp32_sum_half_then_bias': sum_half_then_bias,
       }
     for name, value in row.items():
       values[name].append(value)
 
-  half_outputs = {name for name in names if name.endswith('_to_fp16') or name.startswith('fp16_')}
+  half_outputs = set(FP16_ACCUMULATION_CANDIDATES)
   candidate_outputs = {
     name: np.asarray(row, dtype=np.float16 if name in half_outputs else np.float32)
     for name, row in values.items()
@@ -170,7 +226,10 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
     'scope': 'sampled_first_conv_arithmetic_emulation',
     'sample_count': int(indices.size),
     'uniform_cohort_count': int(uniform.size),
-    'largest_cpu_fp16_vs_fp64_error_cohort_count': int(largest.size),
+    'largest_cpu_fp16_vs_fp64_error_cohort_count': len(chosen),
+    'error_cohort_policy': 'worst_coordinate_per_channel_then_global_error',
+    'error_cohort_distinct_channels': len({i // spatial for i in chosen}),
+    'sample_distinct_channels': int(np.unique(indices // spatial).size),
     'sample_indices': indices.tolist(),
     'candidate_metrics': candidate_metrics,
     'candidate_overflow_names': [name for name in candidate_outputs if name not in finite_candidates],
@@ -320,6 +379,16 @@ def prepare_isolated_conv(stage, *, mixed=False):
     attribution = conv_accumulation_attribution(
       a.astype(np.float16), weight, bias, archive[f'conv16_cpu{index}'], oracle[index], sample_limit=128)
     report['cases'][index]['fp16_accumulation_attribution'] = attribution['report']
+    report['cases'][index]['fp16_cpu_channel_error_vs_fp64'] = channel_error_profile(
+      oracle[index], archive[f'conv16_cpu{index}'])
+    report['cases'][index]['fp16_cpu_channel_error_vs_rounded_fp64'] = channel_error_profile(
+      oracle[index].astype(np.float16), archive[f'conv16_cpu{index}'])
+    report['cases'][index]['channel_constant_summary'] = {
+      channel: {'bias': float(bias[int(channel)]),
+                'weight_l1': float(np.abs(weight[int(channel)].astype(np.float64)).sum()),
+                'weight_max_abs': float(np.abs(weight[int(channel)].astype(np.float64)).max())}
+      for channel in report['cases'][index]['fp16_cpu_channel_error_vs_fp64']['selected_channels']
+    }
     archive[f'conv16_attribution_indices{index}'] = attribution['indices']
     for name in FP16_ACCUMULATION_CANDIDATES:
       candidate = attribution['candidate_outputs'][name]
@@ -377,6 +446,9 @@ def replay_isolated_conv(stage, side, *, save_control=False):
                  'gpu_vs_fp64_oracle': compare_array(ref, gpu.astype(np.float64), side),
                  'gpu_vs_rounded_oracle': compare_array(ref.astype(gpu.dtype), gpu, side)}
       if side == 'conv16':
+        metrics['fp16_gpu_channel_error_vs_fp64'] = channel_error_profile(ref, gpu)
+        metrics['fp16_gpu_channel_error_vs_cpu'] = channel_error_profile(cpu, gpu)
+        metrics['fp16_gpu_channel_error_vs_rounded_fp64'] = channel_error_profile(ref.astype(np.float16), gpu)
         indices_key = f'conv16_attribution_indices{index}'
         if indices_key not in arrays or gpu.dtype != np.float16:
           raise ValueError('Missing sampled FP16 attribution or unexpected GPU output dtype')
