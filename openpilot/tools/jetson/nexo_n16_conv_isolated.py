@@ -147,6 +147,7 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
   oracle_samples = oracle.reshape(-1)[indices].astype(np.float64)
   candidate_metrics = {}
   finite_candidates = []
+  finite_half_candidates = []
   for name, candidate in candidate_outputs.items():
     if not np.isfinite(candidate).all():
       candidate_metrics[name] = {
@@ -155,14 +156,16 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
       }
       continue
     finite_candidates.append(name)
+    if name in half_outputs:
+      finite_half_candidates.append(name)
     candidate_metrics[name] = {
       'state': 'measured',
       'vs_cpu_fp16': compare_array(observed_samples, candidate, name),
       'vs_fp64_fsum': compare_array(exact_samples, candidate.astype(np.float64), name),
     }
-  if not finite_candidates:
-    raise ValueError('No finite Conv accumulation candidates')
-  closest = min(finite_candidates, key=lambda name: (
+  if not finite_half_candidates:
+    raise ValueError('No finite FP16-output Conv accumulation candidates')
+  closest = min(finite_half_candidates, key=lambda name: (
     candidate_metrics[name]['vs_cpu_fp16']['outside_tolerance'],
     candidate_metrics[name]['vs_cpu_fp16']['max_abs_error'],
     candidate_metrics[name]['vs_cpu_fp16']['rmse'],
