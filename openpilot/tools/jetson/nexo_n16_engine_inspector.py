@@ -93,12 +93,19 @@ def summarize(raw, targets):
   return receipt
 
 
-def inspect_engine(engine, path):
+def inspect_engine(engine, path, *, isolated_conv=False):
   import onnx
   import tensorrt as trt
   try:
     model = onnx.load(path, load_external_data=False)
-    targets = graph_targets(model.graph)
+    if isolated_conv:
+      nodes = list(model.graph.node)
+      if (len(nodes) != 1 or nodes[0].op_type != 'Conv' or nodes[0].domain
+          or nodes[0].name != 'isolated_first_conv' or list(nodes[0].output) != ['conv_output']):
+        raise ValueError('Unexpected isolated Conv inspector graph')
+      targets = [{'node': nodes[0].name, 'op': 'Conv', 'outputs': list(nodes[0].output)}]
+    else:
+      targets = graph_targets(model.graph)
     inspector = engine.engine.create_engine_inspector()
     raw = inspector.get_engine_information(trt.LayerInformationFormat.JSON)
     return summarize(raw, targets)
