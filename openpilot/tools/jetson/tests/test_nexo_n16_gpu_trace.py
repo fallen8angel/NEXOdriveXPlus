@@ -526,7 +526,8 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
                                           ('matmul-isolated', ['build_matmul32', 'gpu_matmul32', 'build_matmul16', 'gpu_matmul16']),
                                           ('residual-isolated', ['build_residual32', 'gpu_residual32', 'build_residual16', 'gpu_residual16',
                                                                  'build_residualmixed', 'gpu_residualmixed']),
-                                          ('layernorm-isolated', ['build_convmixed', 'gpu_norm_handoff', 'build_norm16', 'gpu_norm16',
+                                          ('layernorm-isolated', ['build_conv16', 'gpu_norm_handoff_native',
+                                                                  'build_convmixed', 'gpu_norm_handoff', 'build_norm16', 'gpu_norm16',
                                                                   'build_norm32', 'gpu_norm32', 'build_normmixed', 'gpu_normmixed'])])
 def test_isolated_conv_serial_work_does_not_build_whole_gpu_graph(tmp_path, monkeypatch, preset, phases):
   from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
