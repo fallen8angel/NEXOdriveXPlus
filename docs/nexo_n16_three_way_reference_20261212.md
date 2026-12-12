@@ -62,3 +62,30 @@ Source identity is not memory-fit or numerical-equivalence evidence.
 Retain existing whole-model memory-guard failures and split replay
 receipts; do not lower reserves, widen tolerances, repeat identical builds
 or activate an unverified engine. No live inference or DM changes.
+
+## Installed native-path findings (2026-12-12, e46581b8)
+
+The device audit confirmed the pinned Jetson vendor, and the build.py blob
+matched the documented successful N16 runtime. The vendor's onnx_patch.py
+only supports img/big_img, whereas the successful runtime adds the stateful
+image queue. NEXO's existing isolated patch_stateful_images already implements
+that donor algorithm (same supported operators, floating-point Cast rules,
+and UINT8-to-FP16 retyping); do not create another implementation.
+The successful engine.py adds configure_state_feedback and host staging
+reuse via state_buffers.feedback_sources. This is a recurrent host-copy
+optimization, not evidence of changed mathematical precision or a solution
+to whole-model build memory exhaustion. No live port is made.
+
+The installed package manifest reports f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5,
+distinct from the experimental N16 pin 01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a.
+Manifest identity alone cannot establish the active model or engine.
+The historical full replay receipt lacks failure_counts_by_output; the
+audit now lists missing fields without synthesizing counts or accepting
+parity. The older whole-model memory timeline remains independently
+consistent: initial available 7221035008 bytes, minimum 2099941376 bytes,
+2 GiB guard shortfall 47542272 bytes. Prefer reviewing this measured
+guard failure and native donor differences rather than rerunning an
+identical trial. Other missing receipts remain missing.
+No inference implementation, active model selection, DM, HUD, CAN, memory
+guard or production gate changes. Actual native whole-model parity and
+hardware fit remain unverified.
