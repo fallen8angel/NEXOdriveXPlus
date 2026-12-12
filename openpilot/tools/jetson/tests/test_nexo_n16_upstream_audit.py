@@ -483,3 +483,29 @@ def test_tactic128_receipt_requires_effective_worker_profile():
   record['worker_result']['tactic128_effective_verified'] = False
   assert not audit.extra_profile_verified(record, 'tactic128')
   assert not audit.extra_profile_verified(record, 'reuse_prepatch')
+
+
+def test_successful_runtime_comparison_distinguishes_vendor_wip_and_installed():
+  result = audit.successful_runtime_source_comparison({
+    name: {'installed_blob': blob} for name, blob in audit.BLOBS.items()})
+  rows = result['files']
+  assert rows['server/backends/trt/build.py']['installed_matches_successful_runtime'] is True
+  assert rows['onnx_patch.py']['installed_matches_successful_runtime'] is False
+  assert rows['onnx_patch.py']['reviewed_wip_matches_successful_runtime'] is True
+  assert rows['server/backends/trt/engine.py']['installed_matches_successful_runtime'] is False
+  assert not result['installed_three_source_blobs_match']
+  assert not result['automatic_build_allowed']
+  assert not result['production_activation_allowed']
+
+
+def test_successful_runtime_source_identity_is_not_runtime_approval(tmp_path):
+  missing = audit.audit(tmp_path)['successful_n16_runtime_comparison']
+  assert all(row['installed_matches_successful_runtime'] is None for row in missing['files'].values())
+  assert not missing['installed_three_source_blobs_match']
+  matched = audit.successful_runtime_source_comparison({
+    name: {'installed_blob': blob} for name, blob in audit.N16_SUCCESSFUL_BLOBS.items()})
+  assert matched['installed_three_source_blobs_match']
+  assert not matched['source_match_proves_runtime_equivalence']
+  assert not matched['whole_model_hardware_fit_proven']
+  assert not matched['automatic_build_allowed']
+  assert not matched['production_activation_allowed']

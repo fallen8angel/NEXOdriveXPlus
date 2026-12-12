@@ -34,3 +34,31 @@ Independent native FP32 graph/oracle remains a separate research blocker;
 do not treat widened resolved graph as original training precision.
 Further targeted upstream tracing, parsed output equivalence, full GPU
 and recurrent validation remain pending. Never activate on vehicle.
+
+## Native Carrot baseline review (2026-12-12)
+
+Prefer the documented whole-model route over adding more precision probes.
+The actual N16 runtime described in
+[the upstream integration record](https://github.com/ajouatom/openpilot/blob/a5350e34cadd2ac5c599178f620c801cc373a731/docs/jetson_n16_integration_20261020.md)
+is signed runtime abac23f644877876285a57631674ade5e901f77e. The N16 ONNX hash
+and size match the NEXO trial pin. Upstream reports a three-frame finite
+GPU probe and 6000 parked camera frames, not road or PKL/TRT parity.
+
+Exact MIT Jetlink source blob IDs fetched from that runtime:
+
+| File | Successful N16 runtime | Pinned deployment vendor | Reviewed carrot-wip |
+| --- | --- | --- | --- |
+| build.py | 94bdb94b1a5d01ba2d3076618d15049d5f6c44ef | same | cd750be7aa5fa4639451d03346f1797950458270 |
+| onnx_patch.py | 9fdd469b27b4dc4595d3cccb79aa817c8c07a156 | d6afc28fa9cef377e2c5349082a48fa5622f2be3 | same as successful |
+| engine.py | 4e713a2e3fe28edbaa783524f00e05b77bded098 | 1734bca964c72ba70cd6e4a7f839cd893baca106 | fae6aebb3c527837797a7ab10c3b5eeb659dfe42 |
+
+Pinned vendor IDs are the existing NEXO deployment references, not newly
+measured installed files. The read-only upstream audit now separately
+reports installed blob equality against the successful runtime.
+Latest reviewed carrot-wip a5350e34cadd2ac5c599178f620c801cc373a731
+has the same three blobs as the prior openpilot reference. No new donor
+implementation is justified solely by that branch head.
+Source identity is not memory-fit or numerical-equivalence evidence.
+Retain existing whole-model memory-guard failures and split replay
+receipts; do not lower reserves, widen tolerances, repeat identical builds
+or activate an unverified engine. No live inference or DM changes.
