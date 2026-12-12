@@ -281,6 +281,8 @@ def classify_trial(result: dict | None) -> dict:
     code = 'cpu_fp32_reference_only'
   elif value.get('phase') == 'offline_cpu_precision_origin_complete' and state == 'cpu_precision_origin_complete':
     code = 'cpu_precision_origin_only'
+  elif value.get('phase') == 'offline_gpu_three_way_reference_complete' and state == 'gpu_left_trace_complete':
+    code = 'offline_gpu_three_way_reference_only'
   elif value.get('phase') == 'offline_gpu_final_output_impact_complete' and state == 'gpu_left_trace_complete':
     code = 'offline_gpu_final_output_impact_only'
   elif value.get('phase') == 'offline_gpu_integrated_precision_complete' and state == 'gpu_left_trace_complete':
@@ -344,6 +346,8 @@ def classify_trial(result: dict | None) -> dict:
                              if code == 'cpu_bias_ablation_only' else
                              'review anchored residual storage sensitivity; earlier encoder and actual GPU precision remain unverified'
                              if code == 'cpu_precision_accumulation_only' else
+                             'review original/widened CPU and direct GPU-left comparisons on identical inputs; no vehicle acceptance'
+                             if code == 'offline_gpu_three_way_reference_only' else
                              'inspect FP32 constant type, consumer ports and completed CPU half receipts; no GPU acceptance'
                              if code in ('cpu_fp32_reference_only', 'cpu_fp32_reference_failed') else
                              'compare all nine boundary errors with FP16 tactics enabled and disabled; trace divergent operands before full replay'
@@ -383,6 +387,8 @@ def assess_feasibility(trial: dict | None, timeline: dict | None = None) -> dict
     'diagnosis': diagnosis['diagnosis_code'],
     'recommended_action': ('calibrate and compare CPU/GPU reference on offline inputs'
                            if diagnosis['synthetic_gpu_verified'] else
+                           'review three-way boundary and raw output comparisons; independent oracle and full GPU still unverified'
+                           if diagnosis['diagnosis_code'] == 'offline_gpu_three_way_reference_only' else
                            'inspect FP32 conversion and CPU output receipts; no GPU engine trial'
                            if diagnosis['diagnosis_code'] in ('cpu_fp32_reference_only', 'cpu_fp32_reference_failed') else
                            'evaluate split-process ONNX preprocessing and bounded RAM timeline; no repeat of identical build'),
