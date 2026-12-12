@@ -555,3 +555,58 @@ def test_legacy_memory_guard_remains_evidence_when_direct_receipt_is_old(tmp_pat
   assert result['next_step'] == 'review_verified_legacy_memory_guard_and_native_source_differences_no_identical_retry'
   assert not result['automatic_build_allowed']
   assert not result['production_activation_allowed']
+
+
+def test_lean_history_identity_tactic_growth_and_no_duplicate(tmp_path):
+  import pytest
+  from openpilot.tools.jetson.nexo_n16_prepatch_cache import PATCHED_SHA
+
+  stem, profile = audit.EXTRA_PROFILES['lean_builder']
+  path = tmp_path / (stem + '-result.json')
+  memory = tmp_path / (stem + '-memory.json')
+  with pytest.raises(RuntimeError, match='matching'):
+    audit.check_lean_comparison(tmp_path)
+  worker = dict(checked_prepatch_reused=True, cpu_prepatch_skipped=True, serialization_entry_verified=True,
+                lean_builder=True, optimization_level=0, tactic_dram_mib=256, workspace_mib=256,
+                compilation_cache_disabled_verified=True, builder_input_sha256=PATCHED_SHA)
+  phase = {'tensorrt_engine_build': {'samples': 2, 'builder_rss_samples': 2}}
+  report = dict(direct_receipt(), whole_carrot_probe=True, builder_profile=profile, lean_builder=True,
+                no_compilation_cache=True, compilation_cache_disabled_verified=True, parser_memory_probe=False,
+                gpu_parity_verified=False, production_activation_allowed=False, tactic_dram_mib=256,
+                timing_cache_scope='private_scratch_no_reuse', checked_prepatch_reuse_requested=True,
+                ssh_guard={'code': 'SSH_VERIFIED', 'offroad_allowed': True}, engine_build_attempted=True,
+                error='N16 trial memory reserve below 2 GiB', worker_result=worker,
+                whole_memory_observations={'phase_memory': phase, 'maximum_builder_rss_bytes_sampled': 5150400512,
+                                           'builder_rss_samples': 2},
+                minimum_memory_available_bytes=2136838144, memory_timeline_samples=2)
+  def row(ram, anon, used):
+    return {'phase': 'tensorrt_engine_build', 'builder_rss_observed': True, 'MemAvailable_bytes': ram,
+            'CmaFree_bytes': 0, 'builder_pss': {'available': True, 'Pss_Anon_bytes': anon},
+            'last_sampled_trt_subphase': {'name': 'Measuring tactic time', 'host_allocator': {'glibc_in_use_bytes': used}}}
+  timeline = dict(samples=[row(2481676288, 120, 90), row(2136838144, 210, 100)], samples_taken=2,
+                  schema_version=1, scope='read_only_shared_RAM_samples_not_cuda_peak',
+                  minimum_memavailable_bytes=2136838144, whole_builder_rss_samples=2, group_scan_incomplete_samples=0,
+                  maximum_whole_builder_rss_bytes_sampled=5150400512, whole_phase_memory=phase)
+  memory.write_text(json.dumps(timeline))
+  for override in ({'worker_result': dict(worker, builder_input_sha256='0' * 64)},
+                   {'vehicle_control_enabled': True}, {'model_sha256': '0' * 64}, {'memory_timeline_samples': 3},
+                   {'gpu_parity_verified': True}, {'optimization_level': 3}, {'ssh_guard': {}}):
+    path.write_text(json.dumps(report | override))
+    with pytest.raises(RuntimeError, match='matching'):
+      audit.check_lean_comparison(tmp_path)
+  path.write_text(json.dumps(report))
+  audit.check_lean_comparison(tmp_path)
+  out = audit.native_route_benchmark(tmp_path, True, {})
+  pressure = out['whole_model_memory_history']['lean_builder']['tactic_pressure']
+  assert pressure['pss_delta'] == {'Pss_Anon_bytes': 90}
+  assert pressure['glibc_delta'] == {'glibc_in_use_bytes': 10}
+  assert pressure['first_retained_zero_cma_memavailable_bytes'] == 2481676288
+  assert not pressure['allocation_cause_confirmed']
+  assert out['lean_trials']['lean_builder']['outcome'] == 'host_memory_guard'
+  assert not out['lean_trials']['lean_builder']['production_activation_allowed']
+  assert not out['lean_trials']['lean_opt3']['receipt_present']
+  second = tmp_path / (audit.EXTRA_PROFILES['lean_opt3'][0] + '-memory.json')
+  second.symlink_to('missing')
+  with pytest.raises(RuntimeError, match='already exists'):
+    audit.check_lean_comparison(tmp_path)
+  assert path.read_text() == json.dumps(report)

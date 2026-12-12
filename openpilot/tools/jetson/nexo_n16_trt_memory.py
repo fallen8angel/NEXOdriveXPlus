@@ -18,7 +18,8 @@ def validate_tactic_dram_mib(value, *, allow_low_memory=False, allow_tighter_tac
 
 
 class _BoundedBuilder:
-  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None):
+  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None):
+    self._verify_lean_level = verify_lean_level
     self._native, self._trt, self._limit = native, trt, limit
     self._no_compilation_cache, self._on_verified = no_compilation_cache, on_verified
     if not hasattr(native, 'max_threads'):
@@ -59,6 +60,13 @@ class _BoundedBuilder:
       timing_off = getattr(self._trt.BuilderFlag, 'DISABLE_TIMING_CACHE', None)
       if timing_off is None or config.get_flag(timing_off):
         raise RuntimeError('Timing-cache state unavailable or disabled; experiment must isolate compilation cache')
+      if self._verify_lean_level is not None:
+        if (config.builder_optimization_level != self._verify_lean_level
+            or not config.get_flag(self._trt.BuilderFlag.FP16)
+            or config.get_memory_pool_limit(self._trt.MemoryPoolType.TACTIC_DRAM) != 256 * MIB
+            or config.get_memory_pool_limit(self._trt.MemoryPoolType.WORKSPACE) != 256 * MIB
+            or self._native.max_threads != 1 or config.max_aux_streams != 0):
+          raise RuntimeError('Lean effective TensorRT settings changed before build')
       if self._limit == 128 * MIB:
         if (config.get_memory_pool_limit(self._trt.MemoryPoolType.TACTIC_DRAM) != self._limit
             or config.get_memory_pool_limit(self._trt.MemoryPoolType.WORKSPACE) != 256 * MIB
@@ -76,13 +84,14 @@ class _BoundedBuilder:
 class _TrtView:
   """Override only the pinned vendor module's TRT reference in this worker."""
 
-  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None):
+  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None):
+    self._verify_lean_level = verify_lean_level
     self._module, self._limit = module, limit
     self._no_compilation_cache, self._on_verified = no_compilation_cache, on_verified
 
   def Builder(self, *args, **kwargs):
     return _BoundedBuilder(self._module.Builder(*args, **kwargs), self._module, self._limit,
-                           self._no_compilation_cache, self._on_verified)
+                           self._no_compilation_cache, self._on_verified, self._verify_lean_level)
 
   def __getattr__(self, name):
     return getattr(self._module, name)
@@ -90,7 +99,11 @@ class _TrtView:
 
 @contextmanager
 def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
-                           no_compilation_cache=False, on_verified=None, allow_tighter_tactic=False):
+                           no_compilation_cache=False, on_verified=None, allow_tighter_tactic=False,
+                           verify_lean_level=None):
+  if verify_lean_level is not None and (verify_lean_level not in (0, 3) or tactic_dram_mib != 256
+                                        or not no_compilation_cache or on_verified is None):
+    raise ValueError('Invalid lean builder profile')
   if type(allow_tighter_tactic) is not bool or (allow_tighter_tactic and not (
       allow_low_memory is True and no_compilation_cache is True and tactic_dram_mib == 128)):
     raise ValueError('Tighter tactic experiment requires explicit isolated tactic128 and no compilation cache')
@@ -109,7 +122,7 @@ def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
   original = vendor.trt
   if getattr(original, '__version__', None) != '10.3.0':
     raise RuntimeError('Requires pinned TensorRT 10.3.0')
-  vendor.trt = _TrtView(original, limit, no_compilation_cache, on_verified)
+  vendor.trt = _TrtView(original, limit, no_compilation_cache, on_verified, verify_lean_level)
   try:
     yield
   finally:
