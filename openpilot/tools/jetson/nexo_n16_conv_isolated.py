@@ -5,6 +5,7 @@ from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET, SIDE
 from openpilot.tools.jetson.nexo_n16_residual import PRESET as RESIDUAL_PRESET, SIDES as RESIDUAL_SIDES
 
 PRESET = ('conv-isolated',)
+CPU_BIAS_PRESET = ('conv-cpu-bias',)
 SIDES = ('conv16', 'conv32')
 MIXED_PRESET = ('conv-mixed',)
 NORM_PRESET = ('layernorm-isolated',)
@@ -315,22 +316,23 @@ def stem_operands(model, stage, original):
   return evidence, x, original_output, weight, bias
 
 
-def write_scratch_conv(stage, side, x_shape, output_shape, weight, bias):
+def write_scratch_conv(stage, side, x_shape, output_shape, weight, bias, *, omit_bias=False):
   import numpy as np
   import onnx
   from onnx import TensorProto as T, helper as h, numpy_helper
   kernel = list(weight.shape[2:])
   dtype, tensor_type = (np.float16, T.FLOAT16) if side == 'conv16' else (np.float32, T.FLOAT)
   output_type = T.FLOAT16 if side == 'convmixed' else tensor_type
-  nodes = [h.make_node('Conv', ['conv_input', 'weight', 'bias'],
+  conv_inputs = ['conv_input', 'weight'] + ([] if omit_bias else ['bias'])
+  nodes = [h.make_node('Conv', conv_inputs,
                        ['sum_fp32' if side == 'convmixed' else 'conv_output'],
                        name='isolated_first_conv', kernel_shape=kernel, strides=kernel)]
   if side == 'convmixed':
     nodes.append(h.make_node('Cast', ['sum_fp32'], ['conv_output'], to=T.FLOAT16))
   graph = h.make_graph(nodes, side, [h.make_tensor_value_info('conv_input', tensor_type, list(x_shape))],
      [h.make_tensor_value_info('conv_output', output_type, list(output_shape))],
-     initializer=[numpy_helper.from_array(weight.astype(dtype), name='weight'),
-                  numpy_helper.from_array(bias.astype(dtype), name='bias')])
+     initializer=[numpy_helper.from_array(weight.astype(dtype), name='weight')] +
+                 ([] if omit_bias else [numpy_helper.from_array(bias.astype(dtype), name='bias')]))
   small = h.make_model(graph, ir_version=10, opset_imports=[h.make_opsetid('', 17)])
   onnx.checker.check_model(small)
   path = stage / (side + '.onnx')
@@ -338,6 +340,83 @@ def write_scratch_conv(stage, side, x_shape, output_shape, weight, bias):
     raise ValueError('Refusing overwrite of isolated Conv graph')
   onnx.save_model(small, path)
   return path
+
+
+def measure_cpu_bias(stage, x, weight, bias, observed):
+  """Actual CPU Conv bias ablation on the same bounded synthetic operand."""
+  import hashlib
+  import numpy as np
+  from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
+
+  if (x.dtype not in (np.float16, np.float32) or observed.dtype not in (np.float16, np.float32)
+      or weight.dtype != np.float16 or bias.dtype != np.float16
+      or not all(np.isfinite(a).all() for a in (x, weight, bias, observed))
+      or not np.array_equal(x, x.astype(np.float16).astype(x.dtype))):
+    raise ValueError('CPU bias ablation requires exact FP16-representable operands')
+  ideal = independent_conv(x, weight, bias)
+  ideal_sum = independent_conv(x, weight, np.zeros_like(bias))
+  if (ideal.shape != observed.shape or not np.isfinite(ideal).all()
+      or np.max(np.abs(ideal)) > np.finfo(np.float16).max
+      or np.max(np.abs(observed)) > np.finfo(np.float16).max):
+    raise ValueError('CPU bias ablation output geometry or FP16 range changed')
+  rows, outputs = {}, {}
+  b = bias.astype(np.float64).reshape(1, -1, 1, 1)
+  target = observed.astype(np.float16)
+  rounded_ideal = ideal.astype(np.float16)
+  for name, side, use_bias, omit in (
+      ('native_fused', 'conv16', bias, False),
+      ('native_omitted', 'conv16', np.zeros_like(bias), True),
+      ('native_zero_bias', 'conv16', np.zeros_like(bias), False),
+      ('wide_fused', 'conv32', bias, False),
+      ('wide_omitted', 'conv32', np.zeros_like(bias), True)):
+    scratch = stage / ('cpu-bias-' + name)
+    scratch.mkdir()
+    path = write_scratch_conv(scratch, side, x.shape, observed.shape, weight, use_bias, omit_bias=omit)
+    dtype = np.float16 if side == 'conv16' else np.float32
+    session = cpu_session(path)
+    out = session.run(['conv_output'], {'conv_input': x.astype(dtype)})[0]
+    del session
+    if out.shape != observed.shape or out.dtype != dtype or not np.isfinite(out).all():
+      raise ValueError('CPU bias ablation produced invalid output: ' + name)
+    outputs[name] = out
+    ref = ideal if name.endswith('fused') else ideal_sum
+    rows[name] = {'vs_fp64': compare_array(ref, out.astype(np.float64), name),
+                  'output_sha256': hashlib.sha256(out.tobytes()).hexdigest(),
+                  'output_dtype': str(out.dtype)}
+  native, wide = outputs['native_fused'], outputs['wide_fused']
+  anchor = compare_array(observed, native if observed.dtype == np.float16 else wide, 'trace_anchor')
+  candidates = {}
+  with np.errstate(over='ignore', invalid='ignore'):
+    variants = {
+      'native_fused': native,
+      'wide_fused_rounded': wide.astype(np.float16),
+      'native_omitted_then_bias': (outputs['native_omitted'].astype(np.float64) + b).astype(np.float16),
+      'native_zero_then_bias': (outputs['native_zero_bias'].astype(np.float64) + b).astype(np.float16),
+      'wide_omitted_then_bias': (outputs['wide_omitted'].astype(np.float64) + b).astype(np.float16),
+      'wide_omitted_rounded_then_bias': (outputs['wide_omitted'].astype(np.float16).astype(np.float64) + b).astype(np.float16),
+    }
+  for name, result in variants.items():
+    if not np.isfinite(result).all():
+      candidates[name] = {'state': 'nonfinite_candidate'}
+      continue
+    candidates[name] = {'state': 'measured', 'vs_observed_cpu_half': compare_array(target, result, name),
+                        'vs_rounded_fp64': compare_array(rounded_ideal, result, name)}
+  return {'scope': 'actual_ort_cpu_first_conv_bias_ablation_one_synthetic_frame',
+          'input_sha256': hashlib.sha256(x.astype(np.float16).tobytes()).hexdigest(),
+          'weight_sha256': hashlib.sha256(weight.tobytes()).hexdigest(),
+          'bias_sha256': hashlib.sha256(bias.tobytes()).hexdigest(),
+          'trace_output_sha256': hashlib.sha256(observed.tobytes()).hexdigest(),
+          'trace_anchor': anchor, 'trace_anchor_exact': anchor['max_abs_error'] == 0,
+          'native_omitted_vs_zero_bias': compare_array(outputs['native_omitted'], outputs['native_zero_bias'], 'omitted_vs_zero'),
+          'runs': rows, 'candidates': candidates,
+          'actual_kernel_precision_measured': False, 'production_activation_allowed': False}
+
+
+def prepare_cpu_bias(stage):
+  import onnx
+  model = onnx.load(stage / 'left.onnx', load_external_data=False)
+  _, x, observed, weight, bias = stem_operands(model, stage, load_arrays(stage / 'trace-original.npz'))
+  return measure_cpu_bias(stage, x, weight, bias, observed)
 
 
 def prepare_isolated_conv(stage, *, mixed=False):

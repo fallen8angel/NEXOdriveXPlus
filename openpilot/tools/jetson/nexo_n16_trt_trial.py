@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 
-from openpilot.tools.jetson.nexo_n16_conv_isolated import MIXED_PRESET, NORM_PRESET, REPLAYS
+from openpilot.tools.jetson.nexo_n16_conv_isolated import CPU_BIAS_PRESET, MIXED_PRESET, NORM_PRESET, REPLAYS
 from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET
 from openpilot.tools.jetson.nexo_n16_residual import PRESET as RESIDUAL_PRESET
 from openpilot.tools.jetson.nexo_n16_integrated_precision import PRESETS as INTEGRATED_PRESETS, TAIL_PRESET, INSPECT_PRESET
@@ -795,12 +795,12 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     from openpilot.tools.jetson.nexo_n16_gpu_trace import DEFAULT_TARGETS
     if (not partition_gpu_parity or not isinstance(trace_targets, (list, tuple)) or len(trace_targets) > 2
         or any(not isinstance(t, str) or not 0 < len(t) <= 256 for t in trace_targets)
-        or len(set(trace_targets)) != len(trace_targets) or (any(t in ('encoder-stages', 'encoder-upstream', 'conv-isolated', 'conv-mixed', 'layernorm-isolated', 'matmul-isolated', 'residual-isolated', 'precision-integrated', 'precision-tail', 'precision-inspect', 'precision-origin', 'precision-rounding', 'precision-accumulation', 'precision-pair', 'precision-off') for t in trace_targets) and len(trace_targets) != 1)):
+        or len(set(trace_targets)) != len(trace_targets) or (any(t in ('encoder-stages', 'encoder-upstream', 'conv-isolated', 'conv-mixed', 'conv-cpu-bias', 'layernorm-isolated', 'matmul-isolated', 'residual-isolated', 'precision-integrated', 'precision-tail', 'precision-inspect', 'precision-origin', 'precision-rounding', 'precision-accumulation', 'precision-pair', 'precision-off') for t in trace_targets) and len(trace_targets) != 1)):
       raise ValueError('Left GPU trace requires split GPU mode and at most two distinct tensor names')
     trace_targets = tuple(trace_targets or DEFAULT_TARGETS)
     if trace_targets in (('precision-pair',), ('precision-off',), ('encoder-upstream',), ORIGIN_PRESET, ROUNDING_PRESET, ACCUMULATION_PRESET, *INTEGRATED_PRESETS) and not carrot_builder_profile:
       raise ValueError('Selected first-frame trial requires Carrot builder profile')
-    if carrot_builder_profile and trace_targets in REPLAYS:
+    if carrot_builder_profile and (trace_targets in REPLAYS or trace_targets == CPU_BIAS_PRESET):
       raise ValueError('Carrot builder profile requires original graph operations')
   conv_replays = REPLAYS.get(trace_targets or ())
   isolated_conv = bool(conv_replays)
@@ -932,7 +932,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       carrot_stem = ('nexo-n16-carrot-tail-inspector' if trace_targets == INSPECT_PRESET else
                      'nexo-n16-carrot-tail-precision' if tail_only else 'nexo-n16-carrot-integrated-precision')
       report['precision_subset'] = 'four_tail_layers' if tail_only else 'six_layers'
-    target = cache / (carrot_stem + '-result.json' if carrot_builder_profile else
+    target = cache / ('nexo-n16-cpu-bias-ablation-result.json' if trace_targets == CPU_BIAS_PRESET else
+                      carrot_stem + '-result.json' if carrot_builder_profile else
                       conv_stem + '-result.json' if isolated_conv else
                       'nexo-n16-left-gpu-trace-result.json' if trace_targets else
                       'nexo-n16-split-gpu-parity-result.json' if partition_gpu_parity else
@@ -942,7 +943,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                       'nexo-n16-partition-cpu-parity-result.json' if partition_parity_only else
                       'nexo-n16-partition-boundary-diagnosis-result.json' if partition_boundary_diagnose_only else
                       'nexo-n16-trial-result.json')
-    timeline_target = (cache / (carrot_stem + '-memory.json') if carrot_builder_profile else
+    timeline_target = (cache / 'nexo-n16-cpu-bias-ablation-memory.json' if trace_targets == CPU_BIAS_PRESET else
+                       cache / (carrot_stem + '-memory.json') if carrot_builder_profile else
                        cache / (conv_stem + '-memory.json') if isolated_conv else
                        cache / 'nexo-n16-left-gpu-trace-memory.json' if trace_targets else
                        cache / 'nexo-n16-split-gpu-parity-memory.json' if partition_gpu_parity else
@@ -1330,7 +1332,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         from openpilot.tools.jetson.nexo_n16_split_gpu import memory_summary
         report['ssh_guard'] = guard_evidence()
         report['cpu_runtime'] = read_report(stage / 'cpu-runtime.json')
-        roles = (() if origin else
+        roles = (() if origin or trace_targets == CPU_BIAS_PRESET else
                  ('build_left', 'gpu_plain', 'build_left_precision', 'gpu_precision') if integrated else
                  ('build_left', 'gpu_plain', 'build_left_no_fp16', 'gpu_no_fp16') if precision_pair else
                  ('build_left_no_fp16', 'gpu_no_fp16') if precision_off else
@@ -1501,7 +1503,7 @@ def main():
                       help='Guarded CPU-only N16 numerical comparison; requires existing verified halves')
   parser.add_argument('--detach-short', action='store_true', help='Acknowledge a guarded first-frame management request under the shared lock')
   parser.add_argument('--gpu-trace-left', metavar='TENSOR', nargs='*', default=None,
-                      help='Trace frame zero: up to two producer outputs, precision-pair for the Carrot FP16 flag A/B, precision-off for the disabled flag alone, encoder-upstream for image features before Add_26, encoder-stages for four upstream checkpoints, conv-isolated for FP16/FP32 stem engines, conv-mixed for paired FP32 and FP32-to-FP16 engines, layernorm-isolated for the first stem LayerNorm, matmul-isolated for the pinned MatMul_407, residual-isolated for the original Add_26/Mul_27/Add_27 block, precision-integrated for the previous six-layer Carrot A/B, or precision-tail for the guarded four-layer A/B without stem constraints or precision-inspect for the four-layer A/B with detailed engine metadata, precision-origin for native vs resolved ONNX metadata and final FP16 rounding without a GPU build, precision-rounding for CPU-only local operand and output rounding attribution, precision-accumulation for CPU-only three-node residual storage sensitivity (precision modes require --carrot-builder-profile).')
+                      help='Trace frame zero: up to two producer outputs, precision-pair for the Carrot FP16 flag A/B, precision-off for the disabled flag alone, encoder-upstream for image features before Add_26, encoder-stages for four upstream checkpoints, conv-isolated for FP16/FP32 stem engines, conv-mixed for paired FP32 and FP32-to-FP16 engines, conv-cpu-bias for CPU-only first Conv bias ablation, layernorm-isolated for the first stem LayerNorm, matmul-isolated for the pinned MatMul_407, residual-isolated for the original Add_26/Mul_27/Add_27 block, precision-integrated for the previous six-layer Carrot A/B, or precision-tail for the guarded four-layer A/B without stem constraints or precision-inspect for the four-layer A/B with detailed engine metadata, precision-origin for native vs resolved ONNX metadata and final FP16 rounding without a GPU build, precision-rounding for CPU-only local operand and output rounding attribution, precision-accumulation for CPU-only three-node residual storage sensitivity (precision modes require --carrot-builder-profile).')
   parser.add_argument('--carrot-builder-profile', action='store_true',
                       help='Use upstream TRT10 weak FP16/opt3 with NEXO memory guards; existing N16 only, no publication')
   parser.add_argument('--whole-carrot-probe', action='store_true',

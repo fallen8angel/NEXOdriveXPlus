@@ -271,6 +271,8 @@ def classify_trial(result: dict | None) -> dict:
         and value.get('parser_memory_probe') is True and value.get('engine_build_attempted') is False
         and value.get('gpu_inference_verified') is False):
     code = 'parser_heap_trim_measured_no_build'
+  elif value.get('phase') == 'offline_cpu_bias_ablation_complete' and state == 'cpu_bias_ablation_complete':
+    code = 'cpu_bias_ablation_only'
   elif value.get('phase') == 'offline_cpu_precision_accumulation_complete' and state == 'cpu_precision_accumulation_complete':
     code = 'cpu_precision_accumulation_only'
   elif value.get('phase') == 'offline_cpu_precision_rounding_complete' and state == 'cpu_precision_rounding_complete':
@@ -332,6 +334,8 @@ def classify_trial(result: dict | None) -> dict:
                              if code == 'cpu_precision_origin_only' else
                              'review local operand/output rounding attribution; upstream and GPU acceptance remain unverified'
                              if code == 'cpu_precision_rounding_only' else
+                             'compare actual CPU fused and bias-omitted runs against the original trace; no GPU acceptance'
+                             if code == 'cpu_bias_ablation_only' else
                              'review anchored residual storage sensitivity; earlier encoder and actual GPU precision remain unverified'
                              if code == 'cpu_precision_accumulation_only' else
                              'compare all nine boundary errors with FP16 tactics enabled and disabled; trace divergent operands before full replay'

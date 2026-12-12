@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 
 from openpilot.tools.jetson.engine_experiments import memory_snapshot
-from openpilot.tools.jetson.nexo_n16_conv_isolated import NORM_PRESET, NORM_SIDES, REPLAYS
+from openpilot.tools.jetson.nexo_n16_conv_isolated import CPU_BIAS_PRESET, NORM_PRESET, NORM_SIDES, REPLAYS
 from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET, SIDES as MATMUL_SIDES
 from openpilot.tools.jetson.nexo_n16_residual import PRESET as RESIDUAL_PRESET, SIDES as RESIDUAL_SIDES
 from openpilot.tools.jetson.nexo_n16_integrated_precision import PRESETS as INTEGRATED_PRESETS, TAIL_PRESET, INSPECT_PRESET
@@ -364,11 +364,12 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
   origin = tuple(trace_targets or ()) == ORIGIN_PRESET
   rounding = tuple(trace_targets or ()) == ROUNDING_PRESET
   accumulation = tuple(trace_targets or ()) == ACCUMULATION_PRESET
+  cpu_bias = tuple(trace_targets or ()) == CPU_BIAS_PRESET
   integrated = tuple(trace_targets or ()) in INTEGRATED_PRESETS
   inspect_layers = tuple(trace_targets or ()) == INSPECT_PRESET
   tail_only = tuple(trace_targets or ()) in (TAIL_PRESET, INSPECT_PRESET)
   if (type(carrot_profile) is not bool or ((precision_pair or off_only or encoder_trace or integrated or origin or rounding or accumulation) and not carrot_profile)
-      or (carrot_profile and tuple(trace_targets or ()) in REPLAYS)):
+      or (carrot_profile and (tuple(trace_targets or ()) in REPLAYS or cpu_bias))):
     raise ValueError('Invalid original-graph Carrot precision trial')
   spec, _ = load_registry()
   approved = accepted_cpu_plan(cpu_report, spec)
@@ -387,6 +388,14 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
       raise ValueError('Incomplete CPU oracle')
   if result['plan'] != approved:
     raise ValueError('Regenerated cut-360 boundary or first-frame identity differs from accepted CPU receipt')
+  if cpu_bias:
+    prepared = run(_cpu_child, ('trace_original', source, release, 360, stage, True, trace_targets), 'trace_original')
+    return {'state': 'cpu_bias_ablation_complete', 'phase': 'offline_cpu_bias_ablation_complete',
+            'trace_frame': 0, 'policy': dict(POLICY), 'policy_scope': 'actual_cpu_first_conv_bias_ablation',
+            'cpu_bias_ablation': prepared['cpu_bias_ablation'], 'stage_controller_and_worker_rss_bytes_sampled': rss,
+            'first_frame_input_sha256': approved['first_frame_input_sha256'],
+            'engine_build_attempted': False, 'gpu_inference_verified': False, 'gpu_parity_verified': False,
+            'production_activation_allowed': False}
   if accumulation:
     evidence = run(accumulation_worker, (source, stage), 'accumulation')
     return {'state': 'cpu_precision_accumulation_complete', 'phase': ACCUMULATION_PHASE,

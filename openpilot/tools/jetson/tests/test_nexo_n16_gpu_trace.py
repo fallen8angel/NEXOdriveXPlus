@@ -1113,3 +1113,31 @@ def test_precision_origin_serial_cpu_only_no_engine(tmp_path, monkeypatch):
   with pytest.raises(ValueError, match='requires Carrot builder profile'):
     trial(lambda: pytest.fail('device access'), partition_gpu_parity=True, partition_cut=360,
           trace_targets=list(origin.PRESET))
+
+def test_cpu_bias_ablation_never_launches_gpu_worker(tmp_path, monkeypatch):
+  from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
+  receipt = accepted()
+  frame_digest = 'a' * 64
+  receipt['boundary_transport']['first_frame_input_sha256'] = frame_digest
+  monkeypatch.setattr(split, 'load_registry', lambda: (SPEC, None))
+  calls = []
+  def fake(target, args, role, *a, **kw):
+    calls.append(role)
+    result = {'controller_and_cpu_worker_rss_bytes_sampled': 1024, 'ort_version': 'test'}
+    if role == 'reference':
+      result['frames'] = 1
+    elif role == 'probe':
+      result['plan'] = receipt['boundary_transport']
+    elif role == 'trace_original':
+      result['cpu_bias_ablation'] = {'trace_anchor_exact': True}
+    else:
+      pytest.fail('Unexpected GPU or other worker: ' + role)
+    return result
+  monkeypatch.setattr(split, 'isolated_phase', fake)
+  report = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, ('conv-cpu-bias',))
+  assert calls == ['reference', 'probe', 'trace_original']
+  assert report['phase'] == 'offline_cpu_bias_ablation_complete'
+  assert report['first_frame_input_sha256'] == frame_digest
+  assert not report['engine_build_attempted'] and not report['gpu_inference_verified']
+  assert not report['gpu_parity_verified'] and not report['production_activation_allowed']
+  assert classify_trial(report)['diagnosis_code'] == 'cpu_bias_ablation_only'
