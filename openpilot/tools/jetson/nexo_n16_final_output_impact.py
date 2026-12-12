@@ -17,7 +17,7 @@ def output_metrics(expected, actual, spec):
   metrics = {}
   for name, (reference, candidate) in pairs.items():
     metric = compare_array(reference, candidate, name)
-    x, y = reference.astype(np.float64), candidate.astype(np.float64)
+    x = reference.astype(np.float64)
     norm = float(np.sqrt(np.mean(x*x)))
     metric['reference_rms'] = norm
     metric['relative_l2'] = metric['rmse'] / norm if norm else None
