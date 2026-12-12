@@ -307,6 +307,7 @@ def test_carrot_builder_uses_upstream_flags_without_relaxing_resource_guards(tmp
   original.write_bytes(b'original-graph')
   trt = SimpleNamespace(__version__='10.3.0', ILogger=object, Builder=Builder, OnnxParser=Parser,
                         BuilderFlag=SimpleNamespace(TF32='tf32', FP16='fp16'),
+                        ProfilingVerbosity=SimpleNamespace(DETAILED='detailed'),
                         NetworkDefinitionCreationFlag=SimpleNamespace(STRONGLY_TYPED=2),
                         MemoryPoolType=SimpleNamespace(WORKSPACE='workspace', TACTIC_DRAM='dram'))
   monkeypatch.setattr(gpu.shutil, 'disk_usage', lambda _: SimpleNamespace(free=4 << 30))
