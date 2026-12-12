@@ -169,7 +169,6 @@ def test_cpu_bias_ablation_rejects_nonrepresentable_operand(tmp_path):
     measure_cpu_bias(tmp_path, x, weight, bias, x)
 
 
-
 def test_gpu_error_cohort_selects_from_gpu_mismatch_and_compares_cpu_on_same_indices():
   x = np.array([[[[2048.0, 1.0, -2048.0, 1.0]]]], dtype=np.float16)
   weight = np.ones((1, 1, 1, 4), dtype=np.float16)
