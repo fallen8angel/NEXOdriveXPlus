@@ -60,6 +60,26 @@ def test_recorded_probe_and_all_recurrent_frames_with_boundary_damage(tmp_path):
   assert bad['failed_outputs'][0]['output'] == 'boundary:' + edge
 
 
+def test_new_sequence_resets_both_recurrent_paths_with_warm_cpu_sessions(tmp_path):
+  original, contract = prepare(tmp_path)
+  split_plan(tmp_path, contract)
+  left, right = (cpu_session(tmp_path / (side + '.onnx')) for side in ('left', 'right'))
+  observed = {'original': [], 'left': []}
+
+  def capture(session, role):
+    def run(outputs, feeds):
+      observed[role].append(feeds['state_feat_q'].copy())
+      return session.run(outputs, feeds)
+    return SimpleNamespace(get_inputs=session.get_inputs, get_outputs=session.get_outputs, run=run)
+
+  for _ in range(2):
+    result = compare_sequence(capture(original, 'original'), capture(left, 'left'), right, SPEC, frames=3)
+    assert result['failed_output_count'] == 0 and not result['stateful_140_frames_verified']
+  for states in observed.values():
+    assert not np.any(states[0]) and np.any(states[2])
+    np.testing.assert_array_equal(states[:3], states[3:])
+
+
 def test_missing_producer_or_changed_weight_rejected(tmp_path):
   _, contract = prepare(tmp_path)
   name = next(iter(contract['ports']))

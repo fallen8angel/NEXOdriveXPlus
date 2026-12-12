@@ -141,3 +141,51 @@ physical RAM across these views. Each is a point sample. The probe uses the
 pinned native TensorRT parser directly on the separately checked file and
 does not load the Python ONNX rewriter. GPU allocation ownership and the
 peak of tactic selection still require independent evidence.
+
+### After the 5110efe4 parser probe
+
+The reported 3,146-layer device parse cost 787 MiB of MemAvailable.
+RSS grew 793 MiB, CUDA free fell 654 MiB and CmaFree fell 133 MiB.
+These overlapping views of shared RAM cannot be added. Heap trim had no
+material benefit. The older 1.96 GiB guard stop with zero free CMA is a
+different run. Neither record identifies a failing CUDA allocation.
+
+The successful and development Carrot build.py revisions above use weak
+typing with FP16 on TRT10, default opt3 and 40% of available RAM clamped to
+256 MiB–4 GiB. They pass the file to OnnxParser and keep the parser and
+network alive through build_serialized_network. The plan is written via
+the buffer protocol. Actual field overrides, power mode, board memory,
+initial timing cache and peak memory in that successful run are unknown.
+Pinned host state feedback and CUDA Graph replay apply after engine load.
+
+The opt-in --whole-lean-builder experiment compares against the existing
+--reuse-checked-prepatch --whole-no-compilation-cache opt0/tactic256 path.
+Keep the same workspace (256 MiB), one builder thread, no auxiliary
+streams, private cold timing cache and guards. Require the verified read-only
+slot, original SHA, Offroad and external AI off. Only in the disposable
+builder, supply the verified hardlink to Jetlink's local patch_file import.
+A missing, duplicate or changed handoff stops the trial. No model rewrite,
+heap trim, parser destruction or change of tactic sources is involved.
+
+A Linux x86_64 import-only comparison used five fresh processes per path
+with a stand-in TRT module, the pinned vendor and a sparse test file.
+Median RSS after handoff was 37,888,000 versus 31,129,600 bytes. Median
+PSS was 35,449,856 versus 28,709,888 bytes. The difference is smaller
+than the previous device guard shortfall. Measure the device separately.
+
+Use cache/nexo-n16-whole-lean-builder-{result,memory}.json. Compare the
+builder RSS/PSS and system minima at matched phases with prior receipts.
+Read before_parse, after_parse, before_serialization and after_build from
+the result or its worker_result on interruption. Subphase sampling is
+bounded and can miss short phases. CUDA free samples are taken outside
+TensorRT callbacks. Missing checkpoints remain unknown. Require a verified
+plan, load and finite outputs before considering a separate GPU parity test.
+A guard stop is a failure. Preserve the evidence and avoid identical retries.
+
+Additional read-only references (MIT, no code imported) were
+fallen8angel/sunnypilot master b12d75706aeca82092dc5e26474161636e2bd9e2
+(openpilot/sunnypilot/models/manager.py, cached artifact hash checks) and
+fallen8angel/openpilot master 4f3eb3f8fe76d8359ff7c14a57489bf269998250
+(openpilot/selfdrive/modeld/modeld.py, tinygrad input views and state queues).
+NEXO already validates the staged file. The tinygrad runtime has different
+buffer ownership. Jetlink references above use the original MIT sources.
