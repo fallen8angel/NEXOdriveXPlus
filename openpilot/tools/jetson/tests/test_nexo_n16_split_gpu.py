@@ -176,7 +176,8 @@ def test_builder_uses_relative_external_weights_and_verified_resource_limits(tmp
       return 'unsupported operator'
   trt = SimpleNamespace(ILogger=object, Builder=Builder, OnnxParser=Parser,
                         BuilderFlag=SimpleNamespace(TF32='tf32'), NetworkDefinitionCreationFlag=SimpleNamespace(STRONGLY_TYPED=2),
-                        MemoryPoolType=SimpleNamespace(WORKSPACE='workspace', TACTIC_DRAM='dram'))
+                        MemoryPoolType=SimpleNamespace(WORKSPACE='workspace', TACTIC_DRAM='dram'),
+                        ProfilingVerbosity=SimpleNamespace(DETAILED='detailed'))
   monkeypatch.setattr(gpu.shutil, 'disk_usage', lambda _: SimpleNamespace(free=4 << 30))
   if parse_ok:
     result = gpu.build_half(tmp_path, 'right', trt, lambda _: None, deque())
@@ -252,9 +253,11 @@ def test_builder_lowers_only_worker_priority_and_records_cpu_observations(tmp_pa
   assert sample['worker_nice'] == 5 and sample['elapsed_s'] >= 0 and sample['worker_cpu_s'] >= 0
 
 
-@pytest.mark.parametrize('carrot_profile,disable_fp16,paced', [(False, False, False), (True, False, False),
-                                                              (True, True, False), (True, True, True)])
-def test_carrot_builder_uses_upstream_flags_without_relaxing_resource_guards(tmp_path, monkeypatch, carrot_profile, disable_fp16, paced):
+@pytest.mark.parametrize('carrot_profile,disable_fp16,paced,isolated_side', [
+  (False, False, False, None), (True, False, False, None),
+  (True, True, False, None), (True, True, True, None),
+  (False, False, False, 'conv16'), (False, False, False, 'conv32')])
+def test_carrot_builder_uses_upstream_flags_without_relaxing_resource_guards(tmp_path, monkeypatch, carrot_profile, disable_fp16, paced, isolated_side):
   from collections import deque
   from pathlib import Path
 
@@ -299,11 +302,12 @@ def test_carrot_builder_uses_upstream_flags_without_relaxing_resource_guards(tmp
       assert Path(filename) == original
       return True
 
-  side = 'left' if disable_fp16 else 'right'
-  original = tmp_path / ('left-trt.onnx' if disable_fp16 else 'right.onnx')
+  side = isolated_side or ('left' if disable_fp16 else 'right')
+  original = tmp_path / ('left-trt.onnx' if disable_fp16 else side + '.onnx')
   original.write_bytes(b'original-graph')
   trt = SimpleNamespace(__version__='10.3.0', ILogger=object, Builder=Builder, OnnxParser=Parser,
                         BuilderFlag=SimpleNamespace(TF32='tf32', FP16='fp16'),
+                        ProfilingVerbosity=SimpleNamespace(DETAILED='detailed'),
                         NetworkDefinitionCreationFlag=SimpleNamespace(STRONGLY_TYPED=2),
                         MemoryPoolType=SimpleNamespace(WORKSPACE='workspace', TACTIC_DRAM='dram'))
   monkeypatch.setattr(gpu.shutil, 'disk_usage', lambda _: SimpleNamespace(free=4 << 30))
@@ -315,6 +319,11 @@ def test_carrot_builder_uses_upstream_flags_without_relaxing_resource_guards(tmp
   assert result['strongly_typed'] is not carrot_profile and not result['tf32']
   assert original.read_bytes() == b'original-graph'
   assert result['sha256'] == gpu.digest(tmp_path / (side + '.plan'))
+  assert ('profiling_verbosity' in result) == bool(isolated_side)
+  if isolated_side:
+    assert config.profiling_verbosity == 'detailed'
+    assert result['profiling_verbosity'] == 'DETAILED'
+    assert result['parsed_onnx_sha256'] == gpu.digest(original)
   if carrot_profile:
     assert result['builder_profile'] == 'carrot_trt10_bounded'
     assert result['upstream_builder_blob'] == gpu.CARROT_BUILDER_BLOB

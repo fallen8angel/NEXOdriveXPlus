@@ -417,6 +417,8 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
     assert row['fp16_cpu_channel_error_vs_fp64']['total_outside_tolerance'] == row['conv16_cpu_vs_oracle']['outside_tolerance']
     assert row['fp16_cpu_channel_error_vs_rounded_fp64']['total_outside_tolerance'] == row['conv16_cpu_vs_rounded_oracle']['outside_tolerance']
     assert len(arrays) <= 64 and all(np.isfinite(v).all() for v in arrays.values())
+    assert row['bias_rounding_reference']['state'] == 'measured'
+    assert arrays[f'conv16_bias_rounding_reference{index}'].shape == oracle.shape
   assert arrays['oracle0'].dtype == np.float64
   if widened:
     assert result['cases'][0]['input_fp16_rounding']['max_abs_error'] > 0
@@ -434,7 +436,9 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
     plan = stage / (side + '.plan')
     plan.write_bytes(side.encode())
     (stage / ('build_' + side + '-result.json')).write_text(
-      json.dumps({'bytes': plan.stat().st_size, 'sha256': split.digest(plan)}))
+      json.dumps({'bytes': plan.stat().st_size, 'sha256': split.digest(plan),
+                  'profiling_verbosity': 'DETAILED',
+                  'parsed_onnx_sha256': split.digest(stage / (side + '.onnx'))}))
   if mixed:
     model = onnx.load(stage / 'convmixed.onnx')
     assert [n.op_type for n in model.graph.node] == ['Conv', 'Cast']
@@ -445,8 +449,14 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
     plan.write_bytes(b'mixed')
     (stage / 'build_convmixed-result.json').write_text(json.dumps({'bytes': 5, 'sha256': split.digest(plan)}))
   closed = []
+  raw = json.dumps({'Layers': [{'Name': 'isolated_first_conv',
+    'Outputs': [{'Name': 'conv_output', 'Format/Datatype': 'Half'}],
+    'TacticName': 'synthetic_tactic'}]})
+  inspector = SimpleNamespace(get_engine_information=lambda _: raw)
+  monkeypatch.setitem(sys.modules, 'tensorrt', SimpleNamespace(LayerInformationFormat=SimpleNamespace(JSON=0)))
   monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt.engine',
-                      SimpleNamespace(TrtEngine=lambda p: SimpleNamespace(close=lambda: closed.append(p))))
+                      SimpleNamespace(TrtEngine=lambda p: SimpleNamespace(close=lambda: closed.append(p),
+                        engine=SimpleNamespace(create_engine_inspector=lambda: inspector))))
   damage = False
   class EmulatedSession:
     def __init__(self, engine, path):
@@ -459,6 +469,11 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
   monkeypatch.setattr(split, 'GpuSession', EmulatedSession)
   for side, role in isolated.REPLAYS[preset]:
     gpu = isolated.replay_isolated_conv(stage, side, save_control=role == 'gpu_control32')
+    if side in isolated.SIDES:
+      audit = gpu['engine_inspector']
+      assert audit['status'] == 'captured' and not audit['actual_kernel_precision_measured']
+      assert audit['plan_sha256'] == split.digest(stage / (side + '.plan'))
+      assert audit['checkpoints']['isolated_first_conv']['matches'][0]['tactic_name'] == 'synthetic_tactic'
     if role == 'gpu_control32':
       (stage / 'gpu_control32-result.json').write_text(json.dumps(gpu))
     if side == 'convmixed':
@@ -469,6 +484,8 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
     if side == 'conv16':
       for row in gpu['cases']:
         assert row['fp16_gpu_channel_error_vs_cpu']['total_outside_tolerance'] == 0
+        assert row['bias_rounding_reference']['state'] == 'measured'
+        assert not row['bias_rounding_reference']['production_activation_allowed']
         assert row['fp16_gpu_channel_error_vs_fp64']['total_outside_tolerance'] == row['gpu_vs_fp64_oracle']['outside_tolerance']
         assert set(row['fp16_accumulation_attribution']['gpu_vs_candidates']) == set(isolated.FP16_ACCUMULATION_CANDIDATES)
     assert ('gpu_rounded_fp16_vs_original_graph_cpu' in gpu['cases'][0]) == (not widened)
@@ -480,6 +497,13 @@ def test_isolated_conv_real_external_data_and_separate_engines(tmp_path, monkeyp
     assert 'gpu_rounded_fp16_vs_original_graph_cpu' not in gpu['cases'][1]
     assert gpu['production_activation_allowed'] is False
   assert len(closed) == 2
+  build_receipt = stage / 'build_conv16-result.json'
+  original_receipt = build_receipt.read_text()
+  build_receipt.write_text(json.dumps({**json.loads(original_receipt), 'parsed_onnx_sha256': '0' * 64}))
+  with pytest.raises(ValueError, match='inspector graph identity'):
+    isolated.replay_isolated_conv(stage, 'conv16')
+  assert len(closed) == 2
+  build_receipt.write_text(original_receipt)
   if mixed:
     damage = True
     mismatch = isolated.replay_isolated_conv(stage, 'convmixed')

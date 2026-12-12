@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from openpilot.tools.jetson.nexo_n16_conv_isolated import (
+  bias_rounding_reference,
   channel_error_profile,
   conv_accumulation_attribution,
   independent_conv,
@@ -122,3 +123,19 @@ def test_distinct_bias_and_reduction_hypotheses(x_values, bias_value, candidate,
   assert report['candidate_outputs'][candidate].tolist() == [expected]
   assert report['candidate_outputs'][candidate].tolist() != report['candidate_outputs']['fp16_fma'].tolist() or candidate == 'fp32_sum_half_then_bias'
   assert report['report']['production_activation_allowed'] is False
+
+
+def test_full_tensor_bias_rounding_reference_distinguishes_placement():
+  oracle = np.array([[[[1.0, 2.0]], [[1.0, 2.0]]]], dtype=np.float64)
+  bias = np.array([-2048., 0.], dtype=np.float16)
+  split = bias_rounding_reference(oracle, bias)
+  np.testing.assert_array_equal(split, np.array([[[[0., 2.]], [[1., 2.]]]], dtype=np.float16))
+  np.testing.assert_array_equal(oracle, np.array([[[[1., 2.]], [[1., 2.]]]], dtype=np.float64))
+
+
+def test_bias_rounding_reference_nonfinite_is_not_a_valid_candidate():
+  oracle = np.full((1, 1, 1, 1), 65504., dtype=np.float64)
+  bias = np.array([-65504.], dtype=np.float16)
+  assert bias_rounding_reference(oracle, bias) is None
+  with pytest.raises(ValueError, match='bounded Conv bias'):
+    bias_rounding_reference(oracle.astype(np.float32), bias)
