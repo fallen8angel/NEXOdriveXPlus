@@ -279,6 +279,8 @@ def classify_trial(result: dict | None) -> dict:
     code = 'cpu_precision_rounding_only'
   elif value.get('phase') == 'offline_cpu_precision_origin_complete' and state == 'cpu_precision_origin_complete':
     code = 'cpu_precision_origin_only'
+  elif value.get('phase') == 'offline_gpu_final_output_impact_complete' and state == 'gpu_left_trace_complete':
+    code = 'offline_gpu_final_output_impact_only'
   elif value.get('phase') == 'offline_gpu_integrated_precision_complete' and state == 'gpu_left_trace_complete':
     code = 'offline_gpu_integrated_first_frame_only'
   elif value.get('phase') == 'offline_gpu_precision_pair_complete' and state == 'gpu_left_trace_complete':
