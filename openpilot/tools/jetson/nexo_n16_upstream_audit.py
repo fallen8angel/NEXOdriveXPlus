@@ -165,6 +165,15 @@ def full_replay_evidence(cache):
         or any(data.get(k) is not False for k in ('vehicle_control_enabled',
                 'production_activation_allowed', 'production_engine_published'))):
       raise ValueError('Replay identity, completion or guard evidence mismatch')
+    # Older receipts did not retain per-output failure counts or stage evidence.
+    # Identify the missing fields without inventing counts or accepting parity.
+    required = ('first_frame_boundary_max_abs_error', 'max_abs_error_by_output',
+                'failure_counts_by_output', 'failed_output_count', 'split_stage_ms',
+                'split_frame_ms', 'state_feedback_contract', 'engines')
+    missing = [key for key in required if key not in data]
+    if missing:
+      return {**base, 'reason': 'Incomplete historical replay receipt',
+              'missing_fields': missing, 'repeat_identical_trial_recommended': False}
     bounds = data['first_frame_boundary_max_abs_error']
     maxima = data['max_abs_error_by_output']
     counts = data['failure_counts_by_output']
@@ -637,6 +646,10 @@ def native_route_benchmark(cache, vendor_verified, split):
     next_step = 'review_low_memory_probe_and_compatible_higher_memory_build_environment_no_automatic_retry'
   elif native_memory['memory_evidence_consistent']:
     next_step = 'compare_compatible_higher_memory_build_environment_or_new_bounded_strategy_no_identical_retry'
+  elif legacy_memory['memory_evidence_consistent']:
+    # The older direct receipt may lack current schema fields, while its
+    # independent memory timeline still establishes a guard-triggered abort.
+    next_step = 'review_verified_legacy_memory_guard_and_native_source_differences_no_identical_retry'
   elif direct['receipt_consistent']:
     next_step = 'review_whole_engine_build_failure_and_memory_budget_before_new_experiment'
   else:
@@ -667,6 +680,20 @@ def native_route_benchmark(cache, vendor_verified, split):
     'preferred_research_route': 'native_whole_model_with_existing_offroad_memory_guards',
     'next_step': next_step, 'automatic_build_allowed': False,
     'repeat_identical_build_recommended': False, 'production_activation_allowed': False,
+  }
+
+
+def package_model_identity(package_sha):
+  """Manifest identity is not the active model or measured engine identity."""
+  valid = (isinstance(package_sha, str) and len(package_sha) == 64
+           and all(ch in '0123456789abcdef' for ch in package_sha))
+  return {
+    'manifest_model_sha256': package_sha if valid else None,
+    'experimental_n16_sha256': MODEL_SHA,
+    'manifest_matches_experimental_n16': package_sha == MODEL_SHA if valid else None,
+    'active_model_verified': False,
+    'engine_model_verified': False,
+    'model_selection_change_allowed': False,
   }
 
 
@@ -702,6 +729,7 @@ def audit(root=ROOT):
     'scope': 'read_only_offline_evidence_not_vehicle_approval',
     'upstream_commit': UPSTREAM, 'model_sha256': MODEL_SHA,
     'experiment_model_sha256': MODEL_SHA, 'installed_package_model_sha256': package_sha,
+    'package_model_identity': package_model_identity(package_sha),
     'vendor_reference_repository': 'ajouatom/carrot-jetson',
     'vendor_reference_commit': PINNED_CARROT_COMMIT,
     'installed_carrot_commit': installed_commit,
