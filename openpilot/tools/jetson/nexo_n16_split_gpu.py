@@ -17,6 +17,7 @@ from openpilot.tools.jetson.nexo_n16_precision_origin import PRESET as ORIGIN_PR
 from openpilot.tools.jetson.nexo_n16_precision_rounding import PRESET as ROUNDING_PRESET, PHASE as ROUNDING_PHASE, rounding_worker
 from openpilot.tools.jetson.nexo_n16_precision_accumulation import PRESET as ACCUMULATION_PRESET, PHASE as ACCUMULATION_PHASE, accumulation_worker
 from openpilot.tools.jetson.nexo_n16_final_output_impact import PRESET as FINAL_OUTPUT_PRESET, PHASE as FINAL_OUTPUT_PHASE, impact_worker
+from openpilot.tools.jetson.nexo_n16_fp32_reference import PRESET as FP32_PRESET, PHASE as FP32_PHASE, fp32_worker
 from openpilot.tools.jetson.nexo_n16_cpu_precision import FRAMES, compare_sequence
 from openpilot.tools.jetson.nexo_n16_cpu_workers import ReferenceReplay, _cpu_child, isolated_phase
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
@@ -367,10 +368,11 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
   accumulation = tuple(trace_targets or ()) == ACCUMULATION_PRESET
   cpu_bias = tuple(trace_targets or ()) == CPU_BIAS_PRESET
   final_output = tuple(trace_targets or ()) == FINAL_OUTPUT_PRESET
+  fp32_reference = tuple(trace_targets or ()) == FP32_PRESET
   integrated = tuple(trace_targets or ()) in INTEGRATED_PRESETS
   inspect_layers = tuple(trace_targets or ()) == INSPECT_PRESET
   tail_only = tuple(trace_targets or ()) in (TAIL_PRESET, INSPECT_PRESET)
-  if (type(carrot_profile) is not bool or ((precision_pair or off_only or encoder_trace or integrated or origin or rounding or accumulation or final_output) and not carrot_profile)
+  if (type(carrot_profile) is not bool or ((precision_pair or off_only or encoder_trace or integrated or origin or rounding or accumulation or final_output or fp32_reference) and not carrot_profile)
       or (carrot_profile and (tuple(trace_targets or ()) in REPLAYS or cpu_bias))):
     raise ValueError('Invalid original-graph Carrot precision trial')
   spec, _ = load_registry()
@@ -390,6 +392,23 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
       raise ValueError('Incomplete CPU oracle')
   if result['plan'] != approved:
     raise ValueError('Regenerated cut-360 boundary or first-frame identity differs from accepted CPU receipt')
+  if fp32_reference:
+    halves = {}
+    for side in ('left', 'right'):
+      measured = run(fp32_worker, (stage, side), 'fp32_' + side)
+      if (measured['ort_version'] != cpu_report['ort_version'] or
+          measured['first_frame_input_sha256'] != approved['first_frame_input_sha256']):
+        raise ValueError('FP32 reference runtime or input provenance differs')
+      halves[side] = measured
+    if (set(halves['left']['boundary_metrics']) != {e['tensor'] for e in approved['boundary']}
+        or set(halves['right']['public_output_metrics']) != set(spec['output_shapes']) | {'outputs:' + n for n in spec['output_slices']}):
+      raise ValueError('Incomplete widened CPU reference outputs')
+    return {'state': 'cpu_fp32_reference_complete', 'phase': FP32_PHASE, 'trace_frame': 0,
+            'policy': dict(POLICY), 'policy_scope': 'widened_resolved_cpu_graph_counterfactual_only',
+            'fp32_reference': halves, 'stage_controller_and_worker_rss_bytes_sampled': rss,
+            'canonical_model_oracle_verified': False, 'independent_original_graph_fp32_verified': False,
+            'engine_build_attempted': False, 'gpu_inference_verified': False, 'gpu_parity_verified': False,
+            'production_activation_allowed': False}
   if final_output:
     built = run(gpu_child, ('build_left', release, stage, True, False, True), 'build_left')
     measured = run(gpu_child, ('gpu_plain', release, stage), 'gpu_plain')
