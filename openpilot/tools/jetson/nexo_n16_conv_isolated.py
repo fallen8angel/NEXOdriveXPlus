@@ -17,7 +17,7 @@ FP16_ACCUMULATION_CANDIDATES = (
 # (scratch ONNX/plan stem, replay phase); one plan is resident at a time.
 REPLAYS = {PRESET: (('conv16', 'gpu_conv16'), ('conv32', 'gpu_conv32')),
            MIXED_PRESET: (('conv32', 'gpu_control32'), ('convmixed', 'gpu_convmixed')),
-           NORM_PRESET: (('convmixed', 'gpu_norm_handoff'), *((side, 'gpu_' + side) for side in NORM_SIDES)),
+           NORM_PRESET: (('conv16', 'gpu_norm_handoff_native'), ('convmixed', 'gpu_norm_handoff'), *((side, 'gpu_' + side) for side in NORM_SIDES)),
            MATMUL_PRESET: tuple((side, 'gpu_' + side) for side in MATMUL_SIDES),
            RESIDUAL_PRESET: tuple((side, 'gpu_' + side) for side in RESIDUAL_SIDES)}
 

@@ -326,9 +326,9 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_p
     elif role.startswith('gpu_') and role.removeprefix('gpu_') in MATMUL_SIDES:
       from openpilot.tools.jetson.nexo_n16_matmul import replay_matmul
       result = replay_matmul(stage, role.removeprefix('gpu_'))
-    elif role == 'gpu_norm_handoff':
+    elif role in ('gpu_norm_handoff', 'gpu_norm_handoff_native'):
       from openpilot.tools.jetson.nexo_n16_layernorm import measure_gpu_handoff
-      result = measure_gpu_handoff(stage)
+      result = measure_gpu_handoff(stage, native=role == 'gpu_norm_handoff_native')
     elif role.startswith('gpu_') and role.removeprefix('gpu_') in NORM_SIDES:
       from openpilot.tools.jetson.nexo_n16_layernorm import replay_layernorm
       result = replay_layernorm(stage, role.removeprefix('gpu_'))

@@ -47,7 +47,7 @@ def test_shared_inputs_propagation_and_local_precision(tmp_path, monkeypatch):
   assert cpu['production_activation_allowed'] is False
   assert cpu['cases']['observed_conv']['norm32']['passed']
   (tmp_path / 'trace_original-result.json').write_text(json.dumps({'isolated_norm_cpu': cpu}))
-  for side in ('convmixed', *norm.NORM_SIDES):
+  for side in ('conv16', 'convmixed', *norm.NORM_SIDES):
     plan = tmp_path / (side + '.plan')
     plan.write_bytes(side.encode())
     (tmp_path / ('build_' + side + '-result.json')).write_text(json.dumps({'bytes': plan.stat().st_size, 'sha256': split.digest(plan)}))
@@ -57,10 +57,11 @@ def test_shared_inputs_propagation_and_local_precision(tmp_path, monkeypatch):
   class EmulatedGPU:
     def __init__(self, engine, path):
       self.session = cpu_session(path)
+      self.native = path.stem == 'conv16'
     def run(self, names, feeds):
       output = self.session.run(names, feeds)
       if names == ['conv_output']:
-        output[0][0, 1] += np.float16(0.25)  # known upstream error only
+        output[0][0, 1] += np.float16(0.5 if self.native else 0.25)  # known upstream error only
       return output
   monkeypatch.setattr(split, 'GpuSession', EmulatedGPU)
   handoff = norm.measure_gpu_handoff(tmp_path)
@@ -68,12 +69,25 @@ def test_shared_inputs_propagation_and_local_precision(tmp_path, monkeypatch):
   assert handoff['propagated_delta_fp64']['outside_tolerance'] > 0
   receipt = tmp_path / 'gpu_norm_handoff-result.json'
   receipt.write_text(json.dumps(handoff))
+  native = norm.measure_gpu_handoff(tmp_path, native=True)
+  assert native['conv_precision'] == 'conv16'
+  assert native['input_sha256'] != handoff['input_sha256']
+  native_receipt = tmp_path / 'gpu_norm_handoff_native-result.json'
+  native_receipt.write_text(json.dumps(native))
   for side in norm.NORM_SIDES:
     gpu = norm.replay_layernorm(tmp_path, side)
     assert not gpu['production_activation_allowed']
-    assert set(gpu['cases']) == {*norm.CASES, 'gpu_conv'}
+    assert set(gpu['cases']) == {*norm.CASES, 'gpu_conv', 'gpu_conv_native'}
+    assert gpu['mixed_vs_native_conv_chain']['max_abs_error'] > 0
+    for case in ('gpu_conv', 'gpu_conv_native'):
+      assert gpu['cases'][case]['chain_vs_original_cpu']['dtype'] == 'float16'
+      assert gpu['cases'][case]['chain_vs_ideal_rounded']['elements'] == 12
     assert all(row['gpu_vs_cpu']['max_abs_error'] == 0 for row in gpu['cases'].values())
-  assert len(closed) == 4
+  assert len(closed) == 5
+  native_receipt.write_text(json.dumps({**native, 'conv_precision': 'convmixed'}))
+  with pytest.raises(ValueError, match='precision receipt'):
+    norm.replay_layernorm(tmp_path, 'norm32')
+  native_receipt.write_text(json.dumps(native))
   receipt.write_text(json.dumps({**handoff, 'input_sha256': 'bad'}))
   with pytest.raises(ValueError, match='input identity'):
     norm.replay_layernorm(tmp_path, 'norm32')
