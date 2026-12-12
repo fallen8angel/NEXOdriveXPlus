@@ -313,6 +313,8 @@ def classify_trial(result: dict | None) -> dict:
     code = 'host_memory_guard'
   elif any(term in reason for term in ('out of memory', 'cudaerrormemoryallocation')):
     code = 'cuda_allocation_failed'
+  elif state == 'failed' and value.get('trace_targets') in (['precision-fp32-reference'], ('precision-fp32-reference',)):
+    code = 'cpu_fp32_reference_failed'
   elif value.get('partition_gpu_parity') is True and state == 'failed':
     if reason.startswith('sshfailure:'):
       code = 'offline_gpu_ssh_guard_failed'
@@ -342,6 +344,8 @@ def classify_trial(result: dict | None) -> dict:
                              if code == 'cpu_bias_ablation_only' else
                              'review anchored residual storage sensitivity; earlier encoder and actual GPU precision remain unverified'
                              if code == 'cpu_precision_accumulation_only' else
+                             'inspect FP32 constant type, consumer ports and completed CPU half receipts; no GPU acceptance'
+                             if code in ('cpu_fp32_reference_only', 'cpu_fp32_reference_failed') else
                              'compare all nine boundary errors with FP16 tactics enabled and disabled; trace divergent operands before full replay'
                              if code == 'offline_gpu_first_frame_precision_comparison' else
                              'inspect offline stage, CUDA samples and per-output errors; keep Display Only'
@@ -379,6 +383,8 @@ def assess_feasibility(trial: dict | None, timeline: dict | None = None) -> dict
     'diagnosis': diagnosis['diagnosis_code'],
     'recommended_action': ('calibrate and compare CPU/GPU reference on offline inputs'
                            if diagnosis['synthetic_gpu_verified'] else
+                           'inspect FP32 conversion and CPU output receipts; no GPU engine trial'
+                           if diagnosis['diagnosis_code'] in ('cpu_fp32_reference_only', 'cpu_fp32_reference_failed') else
                            'evaluate split-process ONNX preprocessing and bounded RAM timeline; no repeat of identical build'),
   }
 

@@ -1345,6 +1345,16 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                  tuple(role for side, replay in conv_replays for role in ('build_' + side, replay)) if isolated_conv else
                  ('build_left', 'gpu_plain', 'build_left_trace', 'gpu_trace') if trace_targets else
                  ('build_left', 'build_right', 'gpu_replay'))
+        if trace_targets == FP32_PRESET:
+          # Keep completed left evidence and bounded special-constant receipts even if right fails.
+          for side in ('left', 'right'):
+            role = 'fp32_' + side
+            measured = read_report(stage / (role + '-result.json'))
+            constants = read_report(stage / (role + '-constants.json'))
+            if measured:
+              report.setdefault('fp32_reference', {}).setdefault(side, measured)
+            if constants:
+              report.setdefault('fp32_constant_diagnostics', {})[side] = constants
         if precision_pair or precision_off:
           report.update(precision_receipts(stage))
         if integrated:

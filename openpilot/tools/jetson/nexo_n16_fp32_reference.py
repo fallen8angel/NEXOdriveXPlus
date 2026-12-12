@@ -30,7 +30,63 @@ def external_span(tensor, backing):
   return int(offset), length
 
 
-def widen_graph(source, destination, *, disk_floor=0):
+def constant_receipt(graph, tensor, array):
+  """Record actual consumers and special values without dumping tensor data."""
+  import numpy as np
+  consumers = [{'node': node.name[:80], 'op': node.op_type, 'domain': node.domain, 'port': port}
+               for node in graph.node for port, name in enumerate(node.input) if name == tensor.name]
+  return {'name': tensor.name[:80], 'declared_dtype': int(tensor.data_type),
+          'actual_dtype': str(array.dtype), 'shape': list(array.shape),
+          'elements': int(array.size), 'nan': int(np.count_nonzero(np.isnan(array))),
+          'negative_inf': int(np.count_nonzero(np.isneginf(array))),
+          'positive_inf': int(np.count_nonzero(np.isposinf(array))),
+          'consumer_count': len(consumers), 'consumers': consumers[:16]}
+
+
+def permitted_infinity(graph, tensor, array, receipt, *, source_name):
+  """Only the observed failing right-half constant, with an explicit port contract.
+
+  This is a conditional hypothesis until the device reports its actual use.
+  No global allowance for infinities, NaNs, or model weights.
+  """
+  import numpy as np
+  if (source_name != 'right.onnx' or tensor.name != 'val_857'
+      or array.dtype != np.float16 or not 0 < array.size <= 4096
+      or receipt['nan'] or (receipt['negative_inf'] and receipt['positive_inf'])
+      or tensor.name in {v.name for v in (*graph.input, *graph.output)}
+      or not receipt['consumer_count'] or receipt['consumer_count'] > 16):
+    return False
+  negative = bool(receipt['negative_inf'])
+  if not negative and not receipt['positive_inf']:
+    return False
+  # Finite entries are admitted only for a zero/-inf attention mask in a
+  # direct Add -> Softmax path. Other recognized uses must be scalar/all-inf.
+  all_inf = bool(np.isinf(array).all())
+  zero_mask = negative and bool(np.all(np.isneginf(array) | (array == 0)))
+  nodes = [node for node in graph.node if tensor.name in node.input]
+  for node in nodes:
+    ports = [i for i, name in enumerate(node.input) if name == tensor.name]
+    if node.domain not in ('', 'ai.onnx') or len(ports) != 1:
+      return False
+    port = ports[0]
+    if all_inf and node.op_type == 'Where' and port in (1, 2):
+      continue
+    if all_inf and node.op_type == 'Clip' and port == (1 if negative else 2):
+      continue
+    if all_inf and node.op_type == ('Max' if negative else 'Min') and len(node.input) >= 2:
+      continue
+    if zero_mask and node.op_type == 'Add' and len(node.input) == 2 and len(node.output) == 1:
+      output = node.output[0]
+      users = [(other, i) for other in graph.node for i, name in enumerate(other.input) if name == output]
+      if (output not in {v.name for v in graph.output} and users
+          and all(other.domain in ('', 'ai.onnx') and other.op_type == 'Softmax' and i == 0
+                  for other, i in users)):
+        continue
+    return False
+  return True
+
+
+def widen_graph(source, destination, *, disk_floor=0, on_constant=None):
   """Widen exact half values and half casts in a private, compact ONNX graph.
 
   Stream external weights; never materialize a whole FP32 model in Python.
@@ -60,7 +116,7 @@ def widen_graph(source, destination, *, disk_floor=0):
       value.type.tensor_type.elem_type = T.FLOAT
       counts['half_value_types'] += 1
 
-  def inline(tensor):
+  def inline(tensor, *, initializer=False):
     if tensor.data_location == T.EXTERNAL or tensor.external_data:
       raise ValueError('External attribute tensor unsupported')
     if tensor.data_type == T.FLOAT16:
@@ -68,15 +124,26 @@ def widen_graph(source, destination, *, disk_floor=0):
         raise ValueError('Excessive inline FP32 constant')
       array = numpy_helper.to_array(tensor)
       if array.dtype != np.float16 or not np.isfinite(array).all():
-        raise ValueError('Invalid FP16 constant: ' + tensor.name)
-      tensor.CopyFrom(numpy_helper.from_array(array.astype(np.float32), name=tensor.name))
+        receipt = constant_receipt(graph, tensor, array)
+        permitted = initializer and permitted_infinity(graph, tensor, array, receipt, source_name=source.name)
+        receipt['permitted_special_constant'] = bool(permitted)
+        if on_constant is not None:
+          on_constant(receipt)
+        if not permitted:
+          import json
+          raise ValueError('Invalid FP16 constant: ' + tensor.name + ' ' + json.dumps(receipt, separators=(',', ':'))[:350])
+      converted = array.astype(np.float32)
+      # A widening may not replace infinities by finite extrema or alter signs.
+      if not np.array_equal(array, converted):
+        raise ValueError('FP16 constant changed during widening: ' + tensor.name)
+      tensor.CopyFrom(numpy_helper.from_array(converted, name=tensor.name))
       return True
     return False
 
   with widened.open('xb') as out:
     for tensor in graph.initializer:
       if tensor.data_location != T.EXTERNAL:
-        counts['half_initializers'] += int(inline(tensor))
+        counts['half_initializers'] += int(inline(tensor, initializer=True))
         continue
       offset, length = external_span(tensor, backing)
       if tensor.data_type != T.FLOAT16:
@@ -184,10 +251,14 @@ def fp32_worker(stage, side):
       replay.close()
     source = stage / (side + '.onnx')
     save_json(stage / 'phase.json', {'phase': role + '_widen'})
-    counts = widen_graph(source, destination, disk_floor=DISK_FLOOR)
+    special_constants = []
+    def record_constant(receipt):
+      special_constants.append(receipt)
+      save_json(stage / (role + '-constants.json'), {'constants': special_constants})
+    counts = widen_graph(source, destination, disk_floor=DISK_FLOOR, on_constant=record_constant)
     receipt = {'source_graph_sha256': digest(source), 'widened_graph_sha256': digest(destination),
                'widened_weights_sha256': digest(destination.with_suffix('.bin')), 'conversion': counts,
-               'first_frame_input_sha256': proof['first_frame_input_sha256']}
+               'first_frame_input_sha256': proof['first_frame_input_sha256'], 'special_constants': special_constants}
     save_json(stage / 'phase.json', {'phase': role + '_cpu_session'})
     session = cpu_session(destination)
     available = dict(feeds)

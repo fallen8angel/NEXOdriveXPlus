@@ -63,3 +63,79 @@ def test_widened_metrics_keep_strict_policy():
   assert not result['passed']
   with pytest.raises(ValueError, match='Expected FP32'):
     compare_widened(a, a, 'test')
+
+
+def special_graph(tmp_path, *, value=-np.inf, op='Where', name='val_857', filename='right.onnx'):
+  tensor = numpy_helper.from_array(np.array([value], np.float16), name)
+  x = helper.make_tensor_value_info('x', T.FLOAT16, [2])
+  inputs = [x]
+  if op == 'Where':
+    inputs.append(helper.make_tensor_value_info('mask', T.BOOL, [2]))
+    nodes = [helper.make_node('Where', ['mask', name, 'x'], ['masked'], name='mask_select'),
+             helper.make_node('Softmax', ['masked'], ['y'], axis=-1)]
+  elif op == 'AttentionAdd':
+    nodes = [helper.make_node('Add', ['x', name], ['masked'], name='attention_mask'),
+             helper.make_node('Softmax', ['masked'], ['y'], axis=-1)]
+  else:
+    nodes = [helper.make_node(op, ['x', name], ['y'], name='other_consumer')]
+  graph = helper.make_graph(nodes, 'special', inputs,
+                            [helper.make_tensor_value_info('y', T.FLOAT16, [2])], initializer=[tensor])
+  model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 17)])
+  model.ir_version = 9
+  path = tmp_path / filename
+  onnx.save_model(model, path)
+  return path
+
+
+def test_negative_inf_mask_preserves_sign_and_finite_softmax(tmp_path):
+  source = special_graph(tmp_path)
+  original = source.read_bytes()
+  destination = tmp_path / 'fp32_right.onnx'
+  receipts = []
+  widen_graph(source, destination, on_constant=receipts.append)
+  assert source.read_bytes() == original
+  assert receipts[0]['name'] == 'val_857'
+  assert receipts[0]['negative_inf'] == 1
+  assert receipts[0]['consumers'] == [{'node': 'mask_select', 'op': 'Where', 'domain': '', 'port': 1}]
+  assert receipts[0]['permitted_special_constant'] is True
+  result = onnx.load(destination)
+  assert np.isneginf(numpy_helper.to_array(result.graph.initializer[0])).all()
+  import onnxruntime as ort
+  session = ort.InferenceSession(str(destination), providers=['CPUExecutionProvider'])
+  actual = session.run(None, {'x': np.array([1, 2], np.float32), 'mask': np.array([True, False])})[0]
+  np.testing.assert_array_equal(actual, np.array([0, 1], np.float32))
+
+
+@pytest.mark.parametrize('value,op,name,filename', [
+  (np.nan, 'Where', 'val_857', 'right.onnx'),
+  (-np.inf, 'Mul', 'val_857', 'right.onnx'),
+  (-np.inf, 'Add', 'val_857', 'right.onnx'),
+  (-np.inf, 'Where', 'other_weight', 'right.onnx'),
+  (-np.inf, 'Where', 'val_857', 'left.onnx'),
+  (np.inf, 'Max', 'val_857', 'right.onnx'),
+])
+def test_reject_unknown_special_constant_with_receipt(tmp_path, value, op, name, filename):
+  source = special_graph(tmp_path, value=value, op=op, name=name, filename=filename)
+  receipts = []
+  with pytest.raises(ValueError, match='Invalid FP16 constant'):
+    widen_graph(source, tmp_path / 'fp32_test.onnx', on_constant=receipts.append)
+  assert len(receipts) == 1
+  assert receipts[0]['actual_dtype'] == 'float16'
+  assert receipts[0]['consumer_count'] == 1
+  assert receipts[0]['permitted_special_constant'] is False
+
+
+def test_direct_attention_mask_contract(tmp_path):
+  source = special_graph(tmp_path, op='AttentionAdd')
+  # Use a finite/negative-infinity mask, not an all-masked Softmax row.
+  model = onnx.load(source)
+  model.graph.initializer[0].CopyFrom(numpy_helper.from_array(np.array([-np.inf, 0], np.float16), 'val_857'))
+  onnx.save_model(model, source)
+  receipts = []
+  destination = tmp_path / 'fp32_right.onnx'
+  widen_graph(source, destination, on_constant=receipts.append)
+  assert receipts[0]['permitted_special_constant'] is True
+  import onnxruntime as ort
+  session = ort.InferenceSession(str(destination), providers=['CPUExecutionProvider'])
+  np.testing.assert_array_equal(session.run(None, {'x': np.array([1, 2], np.float32)})[0],
+                                np.array([0, 1], np.float32))
