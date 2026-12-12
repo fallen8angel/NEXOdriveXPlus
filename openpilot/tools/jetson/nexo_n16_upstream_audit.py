@@ -30,6 +30,44 @@ OPENPILOT_BLOBS = {
 MAX_BYTES = 256 * 1024
 
 
+# Exact blobs from the signed upstream N16 runtime documented on Oct 20.
+# Distinct from the current carrot-wip development reference and Jetson package.
+N16_SUCCESSFUL_RUNTIME = 'abac23f644877876285a57631674ade5e901f77e'
+REVIEWED_CARROT_WIP = 'a5350e34cadd2ac5c599178f620c801cc373a731'
+N16_SUCCESSFUL_BLOBS = {
+  'server/backends/trt/build.py': '94bdb94b1a5d01ba2d3076618d15049d5f6c44ef',
+  'onnx_patch.py': '9fdd469b27b4dc4595d3cccb79aa817c8c07a156',
+  'server/backends/trt/engine.py': '4e713a2e3fe28edbaa783524f00e05b77bded098',
+}
+
+
+def successful_runtime_source_comparison(files):
+  """Compare source identity only; never execute or approve donor code."""
+  rows = {}
+  for name, expected in N16_SUCCESSFUL_BLOBS.items():
+    installed = files.get(name, {}).get('installed_blob')
+    rows[name] = {
+      'successful_runtime_blob': expected,
+      'installed_blob': installed,
+      'installed_matches_successful_runtime': installed == expected if installed is not None else None,
+      'pinned_vendor_matches_successful_runtime': BLOBS.get(name) == expected,
+      'reviewed_wip_matches_successful_runtime': OPENPILOT_BLOBS.get(name) == expected,
+    }
+  return {
+    'repository': 'ajouatom/openpilot',
+    'documented_successful_runtime_commit': N16_SUCCESSFUL_RUNTIME,
+    'reviewed_wip_commit': REVIEWED_CARROT_WIP,
+    'files': rows,
+    'installed_three_source_blobs_match': all(
+      row['installed_matches_successful_runtime'] is True for row in rows.values()),
+    'recommended_route': 'review_documented_whole_model_runtime_before_new_precision_experiments',
+    'source_match_proves_runtime_equivalence': False,
+    'whole_model_hardware_fit_proven': False,
+    'automatic_build_allowed': False,
+    'production_activation_allowed': False,
+  }
+
+
 def read_bounded(path, limit=MAX_BYTES):
   if path.is_symlink() or not path.is_file():
     raise ValueError('missing or non-regular file')
@@ -679,6 +717,7 @@ def audit(root=ROOT):
     'upstream_trt10_profile': 'weak typing, FP16 flag, opt3; no automatic LayerNorm FP32 rewrite in patch_file',
     'upstream_layernorm_fp32_scope': 'CoreML-oriented optional helper, not default TensorRT patch',
     'whole_replay_evidence': split,
+    'successful_n16_runtime_comparison': successful_runtime_source_comparison(files),
     'native_route_benchmark': native_route_benchmark(cache, exact_vendor and manifest_matches, split),
     'whole_model_parity_verified_by_this_audit': False,
     'production_activation_allowed': False,
