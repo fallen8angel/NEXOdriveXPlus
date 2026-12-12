@@ -521,7 +521,7 @@ def replay_trace(stage, *, baseline, build_role=None, compare_control=True, insp
   if receipt['bytes'] != plan.stat().st_size or receipt['sha256'] != digest(plan):
     raise ValueError('Left trace plan identity changed')
   boundary = load_arrays(stage / 'first-boundary.npz')
-  meta = read_report(stage / 'trace_patched-result.json')
+  meta = {} if baseline else read_report(stage / 'trace_patched-result.json')
   names = list(boundary) if baseline else list(dict.fromkeys([*meta['names'], *boundary]))
   engine = TrtEngine(str(plan))
   try:

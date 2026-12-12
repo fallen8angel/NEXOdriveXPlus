@@ -16,6 +16,7 @@ from openpilot.tools.jetson.nexo_n16_integrated_precision import PRESETS as INTE
 from openpilot.tools.jetson.nexo_n16_precision_origin import PRESET as ORIGIN_PRESET, PHASE as ORIGIN_PHASE, origin_worker
 from openpilot.tools.jetson.nexo_n16_precision_rounding import PRESET as ROUNDING_PRESET, PHASE as ROUNDING_PHASE, rounding_worker
 from openpilot.tools.jetson.nexo_n16_precision_accumulation import PRESET as ACCUMULATION_PRESET, PHASE as ACCUMULATION_PHASE, accumulation_worker
+from openpilot.tools.jetson.nexo_n16_final_output_impact import PRESET as FINAL_OUTPUT_PRESET, PHASE as FINAL_OUTPUT_PHASE, impact_worker
 from openpilot.tools.jetson.nexo_n16_cpu_precision import FRAMES, compare_sequence
 from openpilot.tools.jetson.nexo_n16_cpu_workers import ReferenceReplay, _cpu_child, isolated_phase
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
@@ -365,10 +366,11 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
   rounding = tuple(trace_targets or ()) == ROUNDING_PRESET
   accumulation = tuple(trace_targets or ()) == ACCUMULATION_PRESET
   cpu_bias = tuple(trace_targets or ()) == CPU_BIAS_PRESET
+  final_output = tuple(trace_targets or ()) == FINAL_OUTPUT_PRESET
   integrated = tuple(trace_targets or ()) in INTEGRATED_PRESETS
   inspect_layers = tuple(trace_targets or ()) == INSPECT_PRESET
   tail_only = tuple(trace_targets or ()) in (TAIL_PRESET, INSPECT_PRESET)
-  if (type(carrot_profile) is not bool or ((precision_pair or off_only or encoder_trace or integrated or origin or rounding or accumulation) and not carrot_profile)
+  if (type(carrot_profile) is not bool or ((precision_pair or off_only or encoder_trace or integrated or origin or rounding or accumulation or final_output) and not carrot_profile)
       or (carrot_profile and (tuple(trace_targets or ()) in REPLAYS or cpu_bias))):
     raise ValueError('Invalid original-graph Carrot precision trial')
   spec, _ = load_registry()
@@ -388,6 +390,19 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
       raise ValueError('Incomplete CPU oracle')
   if result['plan'] != approved:
     raise ValueError('Regenerated cut-360 boundary or first-frame identity differs from accepted CPU receipt')
+  if final_output:
+    built = run(gpu_child, ('build_left', release, stage, True, False, True), 'build_left')
+    measured = run(gpu_child, ('gpu_plain', release, stage), 'gpu_plain')
+    if set(measured['boundary_errors']) != {edge['tensor'] for edge in approved['boundary']}:
+      raise ValueError('Final-output impact requires every approved first-frame boundary')
+    (stage / 'left.plan').unlink()
+    impact = run(impact_worker, (stage,), 'final_output_impact')
+    return {'state': 'gpu_left_trace_complete', 'phase': FINAL_OUTPUT_PHASE, 'trace_frame': 0,
+            'policy': dict(POLICY), 'policy_scope': 'gpu_left_cpu_right_counterfactual_only',
+            'engines': {'left': built}, 'first_frame_left_ms': measured['first_frame_left_ms'],
+            'final_output_impact': impact, 'stage_controller_and_worker_rss_bytes_sampled': rss,
+            'engine_build_attempted': True, 'gpu_inference_verified': False, 'gpu_parity_verified': False,
+            'production_activation_allowed': False}
   if cpu_bias:
     prepared = run(_cpu_child, ('trace_original', source, release, 360, stage, True, trace_targets), 'trace_original')
     return {'state': 'cpu_bias_ablation_complete', 'phase': 'offline_cpu_bias_ablation_complete',
