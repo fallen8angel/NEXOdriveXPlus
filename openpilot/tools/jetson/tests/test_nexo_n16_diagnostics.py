@@ -221,3 +221,14 @@ def test_whole_phase_summary_preserves_early_samples_and_unknowns():
   assert stage['maximum_builder_rss_bytes'] == 400
   assert result['whole_phase_memory']['onnx_save']['maximum_builder_rss_bytes'] is None
   assert result['cuda_memory_peak_verified'] is False
+
+
+def test_fp32_failure_is_cpu_only():
+  from openpilot.tools.jetson.nexo_n16_diagnostics import classify_trial
+  result = classify_trial({'state': 'failed', 'phase': 'fp32_right_widen',
+                           'trace_targets': ['precision-fp32-reference'], 'partition_gpu_parity': True,
+                           'error': 'Invalid FP16 constant: val_857'})
+  assert result['diagnosis_code'] == 'cpu_fp32_reference_failed'
+  assert result['synthetic_gpu_verified'] is False
+  assert result['production_activation_allowed'] is False
+  assert result['repeat_same_build_recommended'] is False
