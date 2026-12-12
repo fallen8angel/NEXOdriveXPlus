@@ -9,6 +9,9 @@ PHASE = 'offline_cpu_fp32_reference_complete'
 BLOCK = 4 << 20
 MAX_GRAPH = 24 << 20
 MAX_WEIGHTS = 2 << 30
+MAX_SPECIAL_CONSTANTS = 16
+MAX_MASK_EDGES = 24
+MAX_MASK_DEPTH = 8
 
 
 def external_span(tensor, backing):
@@ -43,47 +46,145 @@ def constant_receipt(graph, tensor, array):
           'consumer_count': len(consumers), 'consumers': consumers[:16]}
 
 
-def permitted_infinity(graph, tensor, array, receipt, *, source_name):
-  """Only the observed failing right-half constant, with an explicit port contract.
+def mask_use_contract(graph, name, *, negative, all_inf, zero_mask):
+  """Bounded all-branch trace through only value-preserving float/shape ops.
 
-  This is a conditional hypothesis until the device reports its actual use.
-  No global allowance for infinities, NaNs, or model weights.
+  A Cast is never a terminal justification. Every reachable consumer must
+  end at a recognized semantic port; graph I/O escape, cycles, unrecognized
+  operations or budget exhaustion fail closed.
   """
+  from collections import defaultdict
+  from onnx import AttributeProto as A, TensorProto as T
+
+  uses = defaultdict(list)
+  for node in graph.node:
+    for port, value in enumerate(node.input):
+      if value:
+        uses[value].append((node, port))
+  public = {v.name for v in (*graph.input, *graph.output)}
+  shape_ops = {'Reshape', 'Expand', 'Squeeze', 'Unsqueeze', 'Flatten', 'Transpose', 'Tile'}
+  pending = [(name, 0, (), False)]
+  paths = []
+  while pending:
+    value, depth, ancestors, softmax_only = pending.pop()
+    if (value in public or value in ancestors or depth >= MAX_MASK_DEPTH
+        or not uses[value] or len(uses[value]) + len(paths) + len(pending) > MAX_MASK_EDGES):
+      return {'accepted': False, 'reason': 'public_or_unresolved_or_bounded_path', 'edges': paths,
+              'blocked_tensor': value[:80]}
+    for node, port in uses[value]:
+      row = {'tensor': value[:80], 'node': node.name[:80], 'op': node.op_type,
+             'domain': node.domain[:40], 'port': port, 'depth': depth}
+      paths.append(row)
+      if node.domain not in ('', 'ai.onnx') or list(node.input).count(value) != 1:
+        row['decision'] = 'unsupported_domain_or_repeated_operand'
+        return {'accepted': False, 'reason': row['decision'], 'edges': paths}
+      op = node.op_type
+      forward = False
+      if op == 'Cast' and port == 0 and len(node.input) == 1:
+        attrs = [a for a in node.attribute if a.name == 'to']
+        row['cast_to'] = int(attrs[0].i) if len(attrs) == 1 and attrs[0].type == A.INT else None
+        forward = row['cast_to'] in (T.FLOAT, T.FLOAT16)
+      elif op == 'Identity' and port == 0 and len(node.input) == 1:
+        forward = True
+      elif not softmax_only and op in shape_ops and port == 0:
+        forward = all_inf or zero_mask
+      elif softmax_only and op == 'Softmax' and port == 0 and len(node.input) == 1:
+        row['decision'] = 'attention_softmax'
+        continue
+      elif not softmax_only and all_inf and op == 'Where' and len(node.input) == 3 and port in (1, 2):
+        row['decision'] = 'where_data'
+        continue
+      elif not softmax_only and all_inf and op == 'Clip' and port == (1 if negative else 2):
+        row['decision'] = 'clip_bound'
+        continue
+      elif not softmax_only and all_inf and op == ('Max' if negative else 'Min') and len(node.input) >= 2:
+        row['decision'] = 'neutral_extremum'
+        continue
+      elif not softmax_only and zero_mask and op == 'Add' and len(node.input) == 2:
+        forward = True
+      if not forward or len(node.output) != 1 or not node.output[0]:
+        row['decision'] = 'unsupported_terminal_or_forwarder'
+        return {'accepted': False, 'reason': row['decision'], 'edges': paths}
+      row['decision'] = 'trace_forward'
+      row['output'] = node.output[0][:80]
+      pending.append((node.output[0], depth + 1, (*ancestors, value),
+                      softmax_only or op == 'Add'))
+    if len(paths) + len(pending) > MAX_MASK_EDGES:
+      return {'accepted': False, 'reason': 'edge_budget', 'edges': paths}
+  return {'accepted': bool(paths), 'reason': 'all_paths_recognized', 'edges': paths}
+
+
+def permitted_infinity(graph, tensor, array, receipt, *, source_name):
+  """Preserve only the known right-half constant and proven consumer paths."""
   import numpy as np
   if (source_name != 'right.onnx' or tensor.name != 'val_857'
       or array.dtype != np.float16 or not 0 < array.size <= 4096
       or receipt['nan'] or (receipt['negative_inf'] and receipt['positive_inf'])
-      or tensor.name in {v.name for v in (*graph.input, *graph.output)}
-      or not receipt['consumer_count'] or receipt['consumer_count'] > 16):
+      or not receipt['consumer_count'] or receipt['consumer_count'] > 16
+      or not (receipt['negative_inf'] or receipt['positive_inf'])):
     return False
   negative = bool(receipt['negative_inf'])
-  if not negative and not receipt['positive_inf']:
-    return False
-  # Finite entries are admitted only for a zero/-inf attention mask in a
-  # direct Add -> Softmax path. Other recognized uses must be scalar/all-inf.
-  all_inf = bool(np.isinf(array).all())
-  zero_mask = negative and bool(np.all(np.isneginf(array) | (array == 0)))
-  nodes = [node for node in graph.node if tensor.name in node.input]
-  for node in nodes:
-    ports = [i for i, name in enumerate(node.input) if name == tensor.name]
-    if node.domain not in ('', 'ai.onnx') or len(ports) != 1:
-      return False
-    port = ports[0]
-    if all_inf and node.op_type == 'Where' and port in (1, 2):
-      continue
-    if all_inf and node.op_type == 'Clip' and port == (1 if negative else 2):
-      continue
-    if all_inf and node.op_type == ('Max' if negative else 'Min') and len(node.input) >= 2:
-      continue
-    if zero_mask and node.op_type == 'Add' and len(node.input) == 2 and len(node.output) == 1:
-      output = node.output[0]
-      users = [(other, i) for other in graph.node for i, name in enumerate(other.input) if name == output]
-      if (output not in {v.name for v in graph.output} and users
-          and all(other.domain in ('', 'ai.onnx') and other.op_type == 'Softmax' and i == 0
-                  for other, i in users)):
-        continue
-    return False
-  return True
+  trace = mask_use_contract(graph, tensor.name, negative=negative,
+                            all_inf=bool(np.isinf(array).all()),
+                            zero_mask=negative and bool(np.all(np.isneginf(array) | (array == 0))))
+  receipt['consumer_path'] = trace
+  return trace['accepted']
+
+
+def preflight_inline_constants(graph, source_name, on_constant):
+  """Inspect every inline half initializer and tensor attribute before rewrite.
+
+  External weights remain independently finite-checked while streaming.
+  Bound the number of exceptional receipts and reject the full graph if any
+  exception is unsupported. Never mutate the graph during preflight.
+  """
+  import json
+  import numpy as np
+  from onnx import AttributeProto as A, TensorProto as T, numpy_helper
+
+  permitted = set()
+  rejected = []
+  special_count = 0
+  def inspect(tensor, *, initializer=False, owner=None):
+    nonlocal special_count
+    if tensor.data_location == T.EXTERNAL or tensor.external_data or tensor.data_type != T.FLOAT16:
+      return
+    if math.prod(tensor.dims) * 4 > MAX_GRAPH:
+      raise ValueError('Excessive inline FP32 constant: ' + tensor.name)
+    array = numpy_helper.to_array(tensor)
+    if array.dtype == np.float16 and np.isfinite(array).all():
+      return
+    special_count += 1
+    if special_count > MAX_SPECIAL_CONSTANTS:
+      raise ValueError('FP32 special constant receipt budget exceeded')
+    receipt = constant_receipt(graph, tensor, array)
+    if owner is not None:
+      receipt['attribute_owner'] = owner[:80]
+    allowed = initializer and permitted_infinity(graph, tensor, array, receipt, source_name=source_name)
+    receipt['permitted_special_constant'] = bool(allowed)
+    if on_constant is not None:
+      on_constant(receipt)
+    if allowed:
+      permitted.add(tensor.name)
+    else:
+      rejected.append(receipt)
+  names = [t.name for t in graph.initializer]
+  if len(names) != len(set(names)):
+    raise ValueError('Ambiguous FP32 initializer names')
+  for tensor in graph.initializer:
+    inspect(tensor, initializer=True)
+  for node in graph.node:
+    for attr in node.attribute:
+      if attr.type == A.TENSOR:
+        inspect(attr.t, owner=node.name)
+      elif attr.type == A.TENSORS:
+        for tensor in attr.tensors:
+          inspect(tensor, owner=node.name)
+  if rejected:
+    first = rejected[0]
+    raise ValueError('Invalid FP16 constant: ' + first['name'] + ' ' +
+                     json.dumps(first, separators=(',', ':'))[:350])
+  return permitted
 
 
 def widen_graph(source, destination, *, disk_floor=0, on_constant=None):
@@ -107,6 +208,7 @@ def widen_graph(source, destination, *, disk_floor=0, on_constant=None):
   graph = model.graph
   if model.functions or graph.sparse_initializer or model.training_info:
     raise ValueError('Unsupported function, sparse initializer or training graph in FP32 trial')
+  permitted = preflight_inline_constants(graph, source.name, on_constant)
   counts = {'half_initializers': 0, 'half_attribute_tensors': 0, 'half_casts': 0,
             'half_value_types': 0, 'widened_external_bytes': 0}
   for value in (*graph.input, *graph.output, *graph.value_info):
@@ -123,15 +225,9 @@ def widen_graph(source, destination, *, disk_floor=0, on_constant=None):
       if math.prod(tensor.dims) * 4 > MAX_GRAPH:
         raise ValueError('Excessive inline FP32 constant')
       array = numpy_helper.to_array(tensor)
-      if array.dtype != np.float16 or not np.isfinite(array).all():
-        receipt = constant_receipt(graph, tensor, array)
-        permitted = initializer and permitted_infinity(graph, tensor, array, receipt, source_name=source.name)
-        receipt['permitted_special_constant'] = bool(permitted)
-        if on_constant is not None:
-          on_constant(receipt)
-        if not permitted:
-          import json
-          raise ValueError('Invalid FP16 constant: ' + tensor.name + ' ' + json.dumps(receipt, separators=(',', ':'))[:350])
+      if array.dtype != np.float16 or (not np.isfinite(array).all() and
+                                      not (initializer and tensor.name in permitted)):
+        raise ValueError('FP32 constant differs from preflight: ' + tensor.name)
       converted = array.astype(np.float32)
       # A widening may not replace infinities by finite extrema or alter signs.
       if not np.array_equal(array, converted):
@@ -202,7 +298,10 @@ def compare_widened(expected, actual, name):
     metric = compare_array(expected.astype(np.float32), actual, name)
   else:
     metric = compare_array(expected, actual, name)
-  return {**metric, 'original_dtype': str(expected.dtype), 'widened_dtype': str(actual.dtype)}
+  reference = expected.astype(np.float64)
+  rms = float(np.sqrt(np.mean(reference * reference)))
+  return {**metric, 'original_dtype': str(expected.dtype), 'widened_dtype': str(actual.dtype),
+          'reference_rms': rms, 'relative_l2': metric['rmse'] / rms if rms else None}
 
 
 def widened_feeds(session, values):
