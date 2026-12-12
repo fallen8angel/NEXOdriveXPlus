@@ -157,10 +157,20 @@ def patch_stateful_images(model):
   return model
 
 
-def _vendor(release: Path, prepatched: Path | None = None, *, source_model: Path | None = None):
+def _vendor_builder(release: Path):
   sys.path[:0] = [str(release), str(release / 'carrot-server/third_party/jetlink')]
-  from jetlink import onnx_patch
   from jetlink.server.backends.trt import build
+  return build
+
+
+def _validate_staged_patch(path):
+  if path is None or path.is_symlink() or not path.is_file() or path.stat().st_size < 100_000_000:
+    raise RuntimeError('N16 staged ONNX patch missing or invalid')
+
+
+def _vendor(release: Path, prepatched: Path | None = None, *, source_model: Path | None = None):
+  build = _vendor_builder(release)
+  from jetlink import onnx_patch
 
   if not (hasattr(onnx_patch, 'patch_file') and hasattr(onnx_patch, 'patch_uint8_inputs')
           and hasattr(onnx_patch, 'needs_patch') and hasattr(build, 'build_engine')):
@@ -175,9 +185,7 @@ def _vendor(release: Path, prepatched: Path | None = None, *, source_model: Path
     # The ONNX parser's 800+ MB Python object was released by a short-lived
     # CPU-only subprocess. The builder gets the checked file by hardlink rather
     # than loading/rewriting the graph in this already memory-heavy process.
-    if prepatched.is_symlink() or not prepatched.is_file() or prepatched.stat().st_size < 100_000_000:
-      raise RuntimeError('N16 staged ONNX patch missing or invalid')
-    original_patch_file = onnx_patch.patch_file
+    _validate_staged_patch(prepatched)
     def link_prepatched(src, dst, check=True):
       if Path(src).resolve() != (source_model or N16_SOURCE).resolve():
         raise RuntimeError('N16 patch source changed during split builder')
@@ -423,13 +431,18 @@ def _whole_builder_child(release, stage, plan, prepatched, status, optimization_
                               allow_tighter_tactic=tactic_dram_mib == 128 and no_compilation_cache
                               and status.get('checked_prepatch_reused') is True)
     if parser_memory_probe:
-      from openpilot.tools.jetson.nexo_n16_parser_memory import run_parser_probe
+      from openpilot.tools.jetson.nexo_n16_parser_memory import builder_memory_snapshot, measure_heap_trim, run_parser_probe
       if not whole_low_memory_profile(True, optimization_level, tactic_dram_mib):
         raise ValueError('Parser memory probe requires whole opt0/tactic256')
       def parser_phase(phase):
         status.update(phase=phase, engine_build_attempted=False)
         _store(stage / 'result.json', status)
-      status.update(run_parser_probe(_vendor(release, prepatched=prepatched), prepatched, parser_phase))
+      # The model was checked before entering this child. The probe parses a
+      # file directly and never calls the builder's Python ONNX patcher.
+      _validate_staged_patch(prepatched)
+      status.update(run_parser_probe(_vendor_builder(release), prepatched, parser_phase,
+                                     snapshot=builder_memory_snapshot,
+                                     measure=lambda: measure_heap_trim(snapshot=builder_memory_snapshot)))
       _store(stage / 'result.json', status)
       return
     _build_whole_plan(release, stage, plan, prepatched, 256 * 1024**2, optimization_level, True,

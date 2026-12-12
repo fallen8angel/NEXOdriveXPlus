@@ -57,6 +57,12 @@ def process_snapshot():
   return fields
 
 
+def builder_memory_snapshot():
+  """Three overlapping views of Orin RAM, collected inside the TRT process."""
+  from openpilot.tools.jetson.engine_experiments import memory_snapshot
+  return {**memory_snapshot(), **process_snapshot()}
+
+
 def trim_glibc_heap():
   """Release free libc heap pages, never live TensorRT weights."""
   if not (os.confstr('CS_GNU_LIBC_VERSION') or '').startswith('glibc '):
@@ -85,7 +91,7 @@ def measure_heap_trim(snapshot=process_snapshot, trim=trim_glibc_heap):
           'full_build_memory_savings_proven': False}
 
 
-def run_parser_probe(vendor, patched, on_phase, *, measure=measure_heap_trim):
+def run_parser_probe(vendor, patched, on_phase, *, measure=measure_heap_trim, snapshot=None):
   """Match the pinned builder's weakly typed parse, then stop before any build.
 
   Keep parser/network/builder alive during both snapshots. Never destroy the
@@ -104,13 +110,15 @@ def run_parser_probe(vendor, patched, on_phase, *, measure=measure_heap_trim):
   network = builder.create_network(0)
   parser = trt.OnnxParser(network, logger)
   on_phase('tensorrt_parser_memory_parse')
+  before_parse = snapshot() if snapshot is not None else None
   if not parser.parse_from_file(str(patched)):
     raise RuntimeError('TensorRT parser probe failed: ' + '; '.join(
       str(parser.get_error(i)) for i in range(min(parser.num_errors, 8)))[:500])
   on_phase('tensorrt_parser_memory_trim')
   result = measure()
   return {'state': 'parser_memory_probe_complete', 'phase': 'parser_memory_probe_complete',
-          'parser_layers': int(network.num_layers), 'parser_memory_trim': result,
+          'parser_layers': int(network.num_layers), **({'before_parse': before_parse} if before_parse is not None else {}),
+          'parser_memory_trim': result,
           'host_fingerprint': host_fingerprint(),
           'engine_build_attempted': False, 'gpu_inference_verified': False,
           'gpu_parity_verified': False, 'production_activation_allowed': False,

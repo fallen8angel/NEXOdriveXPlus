@@ -199,6 +199,26 @@ def test_low_memory_child_forwards_actual_profile(monkeypatch, tmp_path):
   assert kwargs == {'isolated': True}
 
 
+def test_parser_child_uses_only_native_builder_after_vendor_verification(tmp_path, monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_parser_memory as parser, nexo_n16_trt_trial as trial
+  calls = []
+  monkeypatch.setattr(trial, 'verify_whole_vendor', lambda release: calls.append('verify'))
+  monkeypatch.setattr(trial, '_vendor', lambda *a, **kw: pytest.fail('Python patcher imported'))
+  monkeypatch.setattr(trial, '_vendor_builder', lambda release: calls.append('builder') or 'vendor')
+  with (tmp_path / 'model').open('wb') as stream:
+    stream.truncate(100_000_000)
+  def probe(vendor, model, phase, *, snapshot, measure):
+    assert vendor == 'vendor' and model == tmp_path / 'model'
+    assert snapshot.__name__ == 'builder_memory_snapshot'
+    calls.append('parse')
+    return {'state': 'parser_memory_probe_complete'}
+  monkeypatch.setattr(parser, 'run_parser_probe', probe)
+  trial._whole_builder_child(tmp_path, tmp_path, tmp_path / 'plan', tmp_path / 'model', {}, 0, 256,
+                             parser_memory_probe=True)
+  assert calls == ['verify', 'builder', 'parse']
+  assert not (tmp_path / 'plan').exists()
+
+
 def test_parser_heap_trim_reports_measured_delta_not_build_success():
   from openpilot.tools.jetson.nexo_n16_parser_memory import measure_heap_trim
   samples = iter([{'VmRSS_bytes': 200, 'MemAvailable_bytes': 300},
@@ -242,7 +262,12 @@ def test_parser_probe_never_builds_or_loads(tmp_path, monkeypatch):
   vendor = SimpleNamespace(network_flags=lambda: 0,
     trt=SimpleNamespace(__version__='10.3.0', Logger=Logger, Builder=Builder, OnnxParser=Parser))
   monkeypatch.setattr(mod, 'host_fingerprint', lambda: {'engine_transfer_approved': False})
-  out = mod.run_parser_probe(vendor, patched, phases.append, measure=lambda: {'rss_reduction_bytes': 30})
+  def snapshot():
+    assert not calls
+    return {'VmRSS_bytes': 100, 'CmaFree_bytes': 10}
+  out = mod.run_parser_probe(vendor, patched, phases.append, snapshot=snapshot,
+                             measure=lambda: {'rss_reduction_bytes': 30})
+  assert out['before_parse'] == {'VmRSS_bytes': 100, 'CmaFree_bytes': 10}
   assert calls == [str(patched)]
   assert phases == ['tensorrt_parser_memory_parse', 'tensorrt_parser_memory_trim']
   assert out['state'] == 'parser_memory_probe_complete'

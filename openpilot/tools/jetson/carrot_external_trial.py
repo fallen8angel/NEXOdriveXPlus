@@ -9,6 +9,7 @@ import time
 
 from openpilot.tools.jetson.carrot_external_catalog import candidate
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
+from openpilot.tools.jetson.nexo_n16_parser_memory import builder_memory_snapshot
 from openpilot.tools.jetson.nexo_n16_registry import hash_matches
 
 MODEL_ID = 'light-speed-2'
@@ -99,13 +100,6 @@ def check_cuda_graph(engine):
       or not np.array_equal(v, actual[k]) for k, v in expected.items())):
     raise ValueError('CUDA graph warmup differs from plain enqueue')
   return 'cuda_graph_anchor_matched'
-
-
-def builder_memory_snapshot():
-  """Three overlapping views of Orin RAM, collected inside the TRT process."""
-  from openpilot.tools.jetson.engine_experiments import memory_snapshot
-  from openpilot.tools.jetson.nexo_n16_parser_memory import process_snapshot
-  return {**memory_snapshot(), **process_snapshot()}
 
 
 def parser_study(vendor, patched, stage):
