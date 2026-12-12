@@ -121,3 +121,23 @@ environment or compatible higher-memory host, not a speculative timing-cache
 or engine transfer. The upstream successful build's actual RAM peak, timing
 cache warmth and hardware configuration remain undocumented in the reviewed
 integration record.
+
+### Full graph identity and parser memory checkpoints
+
+The complete official ONNX produced 814589179 identical bytes with the
+successful donor and the NEXO preprocessor on Linux x86_64. Both matched
+the pinned Jetson CPU prepatch SHA-256
+`b68573e1c10d72850c227266070d5f0c82b5a1d937ab5392b8180c988deb9b6a`.
+The opt-in Arm64 CI run compares this identity once before cut 360 and
+records each CPU patch worker's peak RSS in the artifact. Both cuts retain
+their separate first-frame and recurrent comparisons.
+
+Use the existing whole-parser-only Offroad trial to sample the same worker
+immediately before and after parsing and after the heap trim. The three
+samples are `before_parse`, `parser_memory_trim.before` and
+`parser_memory_trim.after` in the result JSON. Compare process RSS/PSS,
+system MemAvailable/CmaFree and CUDA free/total individually. Orin shares
+physical RAM across these views. Each is a point sample. The probe uses the
+pinned native TensorRT parser directly on the separately checked file and
+does not load the Python ONNX rewriter. GPU allocation ownership and the
+peak of tactic selection still require independent evidence.
