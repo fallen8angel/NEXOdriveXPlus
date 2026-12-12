@@ -5,6 +5,8 @@ from pathlib import Path
 import shutil
 
 PRESET = ('precision-fp32-reference',)
+THREE_WAY_PRESET = ('precision-three-way',)
+THREE_WAY_PHASE = 'offline_gpu_three_way_reference_complete'
 PHASE = 'offline_cpu_fp32_reference_complete'
 BLOCK = 4 << 20
 MAX_GRAPH = 24 << 20
@@ -315,7 +317,7 @@ def widened_feeds(session, values):
   return bind_inputs(session.get_inputs(), feeds)
 
 
-def fp32_worker(stage, side):
+def fp32_worker(stage, side, retain_public=False):
   """One CPU session per process, using the exact accepted first-frame inputs."""
   import gc
   import numpy as np
@@ -377,6 +379,7 @@ def fp32_worker(stage, side):
         raise ValueError('Unexpected FP32 left output contract')
       receipt['boundary_metrics'] = {n: compare_widened(v, actual[n], n) for n, v in boundary.items()}
       save_arrays(stage / 'fp32-left.npz', actual)
+      receipt['left_archive_sha256'] = digest(stage / 'fp32-left.npz')
     else:
       if set(actual) & set(left) or set(actual) | (set(left) - set(boundary)) != set(expected):
         raise ValueError('FP32 public output ownership changed')
@@ -386,6 +389,9 @@ def fp32_worker(stage, side):
         key = 'outputs:' + name
         metrics[key] = compare_widened(expected['outputs'][:, first:last], actual['outputs'][:, first:last], key)
       receipt['public_output_metrics'] = metrics
+      if retain_public:
+        save_arrays(stage / 'fp32-public.npz', actual)
+        receipt['public_archive_sha256'] = digest(stage / 'fp32-public.npz')
     receipt.update(ort_version=__import__('onnxruntime').__version__, production_activation_allowed=False)
     save_json(stage / (role + '-result.json'), receipt)
   except BaseException as error:

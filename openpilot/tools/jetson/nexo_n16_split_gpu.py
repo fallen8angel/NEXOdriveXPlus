@@ -17,7 +17,7 @@ from openpilot.tools.jetson.nexo_n16_precision_origin import PRESET as ORIGIN_PR
 from openpilot.tools.jetson.nexo_n16_precision_rounding import PRESET as ROUNDING_PRESET, PHASE as ROUNDING_PHASE, rounding_worker
 from openpilot.tools.jetson.nexo_n16_precision_accumulation import PRESET as ACCUMULATION_PRESET, PHASE as ACCUMULATION_PHASE, accumulation_worker
 from openpilot.tools.jetson.nexo_n16_final_output_impact import PRESET as FINAL_OUTPUT_PRESET, PHASE as FINAL_OUTPUT_PHASE, impact_worker
-from openpilot.tools.jetson.nexo_n16_fp32_reference import PRESET as FP32_PRESET, PHASE as FP32_PHASE, fp32_worker
+from openpilot.tools.jetson.nexo_n16_fp32_reference import PRESET as FP32_PRESET, PHASE as FP32_PHASE, THREE_WAY_PRESET, THREE_WAY_PHASE, fp32_worker
 from openpilot.tools.jetson.nexo_n16_cpu_precision import FRAMES, compare_sequence
 from openpilot.tools.jetson.nexo_n16_cpu_workers import ReferenceReplay, _cpu_child, isolated_phase
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
@@ -276,7 +276,7 @@ def replay_gpu(stage, spec, mark):
             'cpu_oracle_ms': result['performance_cpu_only_ms']['reference_ms']}
 
 
-def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_plan_write=False, tail_only=False, inspect_layers=False):
+def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_plan_write=False, tail_only=False, inspect_layers=False, verify_first_frame=False):
   sys.path.insert(0, str(release / 'carrot-server/third_party/jetlink'))
   os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
   phase = role
@@ -346,7 +346,8 @@ def gpu_child(role, release, stage, carrot_profile=False, off_only=False, pace_p
       result = replay_trace(stage, baseline=True, build_role='build_left_no_fp16', compare_control=not off_only)
     elif role in ('gpu_plain', 'gpu_trace'):
       from openpilot.tools.jetson.nexo_n16_gpu_trace import replay_trace
-      result = replay_trace(stage, baseline=role == 'gpu_plain', inspect_layers=inspect_layers)
+      result = replay_trace(stage, baseline=role == 'gpu_plain', inspect_layers=inspect_layers,
+                            verify_first_frame=verify_first_frame)
     elif role == 'gpu_replay':
       result = replay_gpu(stage, load_registry()[0], mark)
     else:
@@ -368,7 +369,8 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
   accumulation = tuple(trace_targets or ()) == ACCUMULATION_PRESET
   cpu_bias = tuple(trace_targets or ()) == CPU_BIAS_PRESET
   final_output = tuple(trace_targets or ()) == FINAL_OUTPUT_PRESET
-  fp32_reference = tuple(trace_targets or ()) == FP32_PRESET
+  three_way = tuple(trace_targets or ()) == THREE_WAY_PRESET
+  fp32_reference = tuple(trace_targets or ()) in (FP32_PRESET, THREE_WAY_PRESET)
   integrated = tuple(trace_targets or ()) in INTEGRATED_PRESETS
   inspect_layers = tuple(trace_targets or ()) == INSPECT_PRESET
   tail_only = tuple(trace_targets or ()) in (TAIL_PRESET, INSPECT_PRESET)
@@ -395,7 +397,7 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
   if fp32_reference:
     halves = {}
     for side in ('left', 'right'):
-      measured = run(fp32_worker, (stage, side), 'fp32_' + side)
+      measured = run(fp32_worker, (stage, side, three_way), 'fp32_' + side)
       if (measured['ort_version'] != cpu_report['ort_version'] or
           measured['first_frame_input_sha256'] != approved['first_frame_input_sha256']):
         raise ValueError('FP32 reference runtime or input provenance differs')
@@ -403,6 +405,26 @@ def run_offline(stage, release, source, cpu_report, on_phase, trace_targets=(), 
     if (set(halves['left']['boundary_metrics']) != {e['tensor'] for e in approved['boundary']}
         or set(halves['right']['public_output_metrics']) != set(spec['output_shapes']) | {'outputs:' + n for n in spec['output_slices']}):
       raise ValueError('Incomplete widened CPU reference outputs')
+    if three_way:
+      built = run(gpu_child, ('build_left', release, stage, True, False, True), 'build_left')
+      measured = run(gpu_child, ('gpu_plain', release, stage, False, False, False, False, False, True), 'gpu_plain')
+      if (set(measured['boundary_errors']) != {edge['tensor'] for edge in approved['boundary']}
+          or measured.get('first_frame_input_sha256') != approved['first_frame_input_sha256']):
+        raise ValueError('Three-way GPU boundary or input identity differs')
+      (stage / 'left.plan').unlink()
+      impact = run(impact_worker, (stage, True), 'final_output_impact')
+      if not impact.get('three_way'):
+        raise ValueError('Three-way comparison incomplete')
+      return {'state': 'gpu_left_trace_complete', 'phase': THREE_WAY_PHASE, 'trace_frame': 0,
+              'policy': dict(POLICY), 'policy_scope': 'same_first_frame_three_way_counterfactual_only',
+              'fp32_reference': halves, 'engines': {'left': built},
+              'first_frame_left_ms': measured['first_frame_left_ms'],
+              'gpu_bound_input_sha256': measured['gpu_bound_input_sha256'],
+              'first_frame_input_sha256': approved['first_frame_input_sha256'],
+              'final_output_impact': impact, 'stage_controller_and_worker_rss_bytes_sampled': rss,
+              'canonical_model_oracle_verified': False, 'independent_original_graph_fp32_verified': False,
+              'engine_build_attempted': True, 'gpu_inference_verified': False, 'gpu_parity_verified': False,
+              'production_activation_allowed': False}
     return {'state': 'cpu_fp32_reference_complete', 'phase': FP32_PHASE, 'trace_frame': 0,
             'policy': dict(POLICY), 'policy_scope': 'widened_resolved_cpu_graph_counterfactual_only',
             'fp32_reference': halves, 'stage_controller_and_worker_rss_bytes_sampled': rss,

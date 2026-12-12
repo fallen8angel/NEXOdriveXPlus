@@ -505,7 +505,8 @@ def trace_cpu(stage, targets, patched, *, original_ops_only=False):
           'boundary_reference_samples': boundary_reference_samples(trace, values) if original_ops_only else {}}
 
 
-def replay_trace(stage, *, baseline, build_role=None, compare_control=True, inspect_layers=False):
+def replay_trace(stage, *, baseline, build_role=None, compare_control=True, inspect_layers=False,
+                 verify_first_frame=False):
   import time
   from jetlink.server.backends.trt.engine import TrtEngine
   from openpilot.tools.jetson.nexo_n16_cpu_precision import image_adapter
@@ -527,7 +528,25 @@ def replay_trace(stage, *, baseline, build_role=None, compare_control=True, insp
   try:
     session = GpuSession(engine, stage / (stem + '-trt.onnx'))
     start = time.perf_counter()
-    feeds = synthetic_feeds(session.get_inputs(), 0)
+    if verify_first_frame:
+      from openpilot.tools.jetson.nexo_n16_cpu_precision import _feeds
+      from openpilot.tools.jetson.nexo_n16_cpu_workers import ReferenceReplay, input_digest
+      from openpilot.tools.jetson.nexo_n16_registry import load_registry
+      if not baseline or build_role is not None:
+        raise ValueError('Verified input requires the plain left replay')
+      proof = read_report(stage / 'probe-result.json')['plan']
+      replay = ReferenceReplay(stage / 'reference.xz', load_registry()[0], frames=1)
+      try:
+        native = synthetic_feeds(replay.get_inputs(), 0)
+        first_frame_digest = input_digest(native).hex()
+        if first_frame_digest != proof['first_frame_input_sha256']:
+          raise ValueError('GPU source input identity differs')
+        feeds = _feeds(session, native)
+        bound_digest = input_digest(feeds).hex()
+      finally:
+        replay.close()
+    else:
+      feeds = synthetic_feeds(session.get_inputs(), 0)
     prepared = time.perf_counter()
     outputs = dict(zip(names, session.run(names, feeds), strict=True))
     timing = {'synthetic_inputs': (prepared - start) * 1000, **session.last_call_ms,
@@ -542,6 +561,9 @@ def replay_trace(stage, *, baseline, build_role=None, compare_control=True, insp
       save_arrays(stage / 'plain-gpu.npz', outputs)
     result = {'boundary_errors': {n: compare_array(v, outputs[n], n) for n, v in boundary.items()},
               'first_frame_left_ms': timing}
+    if verify_first_frame:
+      result.update(first_frame_input_sha256=first_frame_digest, gpu_bound_input_sha256=bound_digest,
+                    boundary_archive_sha256=digest(stage / 'plain-gpu.npz'))
     if inspect_layers:
       result['engine_inspector'] = metadata
     if build_role == 'build_left_no_fp16' and compare_control:
