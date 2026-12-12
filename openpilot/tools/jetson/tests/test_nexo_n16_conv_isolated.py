@@ -5,6 +5,7 @@ from openpilot.tools.jetson.nexo_n16_conv_isolated import (
   bias_rounding_reference,
   channel_error_profile,
   conv_accumulation_attribution,
+  gpu_error_cohort_attribution,
   independent_conv,
 )
 
@@ -166,3 +167,39 @@ def test_cpu_bias_ablation_rejects_nonrepresentable_operand(tmp_path):
   bias = np.zeros(1, dtype=np.float16)
   with pytest.raises(ValueError, match='exact FP16'):
     measure_cpu_bias(tmp_path, x, weight, bias, x)
+
+
+def test_gpu_error_cohort_selects_from_gpu_mismatch_and_compares_cpu_on_same_indices():
+  x = np.array([[[[2048.0, 1.0, -2048.0, 1.0]]]], dtype=np.float16)
+  weight = np.ones((1, 1, 1, 4), dtype=np.float16)
+  bias = np.zeros((1,), dtype=np.float16)
+  oracle = independent_conv(x, weight, bias)
+  cpu = oracle.astype(np.float16)
+  gpu = np.array([[[[1.0]]]], dtype=np.float16)
+
+  report = gpu_error_cohort_attribution(x, weight, bias, cpu, gpu, oracle, sample_limit=8)
+
+  assert report['selection_basis'] == 'gpu_fp16_vs_fp64_oracle'
+  assert report['sample_count'] == 1
+  assert report['sample_indices'] == [0]
+  assert report['gpu_vs_cpu_fp16_same_cohort']['max_abs_error'] == 1.0
+  assert report['candidate_metrics']['fp16_fma']['vs_gpu_fp16']['max_abs_error'] == 0.0
+  assert report['candidate_metrics']['fp16_fma']['vs_cpu_fp16']['max_abs_error'] == 1.0
+  assert report['candidate_metrics']['fp32_fma_to_fp16']['vs_gpu_fp16']['max_abs_error'] == 1.0
+  assert report['candidate_metrics']['fp32_fma_to_fp16']['vs_cpu_fp16']['max_abs_error'] == 0.0
+  assert report['closest_candidate_to_gpu_fp16'] == 'fp16_fma'
+  assert report['closest_candidate_to_cpu_fp16_on_gpu_error_cohort'] == 'fp32_fma_to_fp16'
+  assert report['kernel_precision_identified'] is False
+  assert report['actual_kernel_precision_measured'] is False
+  assert report['production_activation_allowed'] is False
+
+
+def test_gpu_error_cohort_rejects_mismatched_or_non_fp16_baselines():
+  x = np.ones((1, 1, 1, 4), dtype=np.float16)
+  weight = np.ones((1, 1, 1, 4), dtype=np.float16)
+  bias = np.zeros((1,), dtype=np.float16)
+  oracle = independent_conv(x, weight, bias)
+  gpu = oracle.astype(np.float16)
+
+  with pytest.raises(ValueError, match='matching finite FP16'):
+    gpu_error_cohort_attribution(x, weight, bias, gpu.astype(np.float32), gpu, oracle)

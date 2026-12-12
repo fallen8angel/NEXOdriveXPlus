@@ -104,7 +104,7 @@ def bias_rounding_reference(oracle, bias):
   return split
 
 
-def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_limit=128):
+def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_limit=128, observed_label='cpu_fp16'):
   """Compare bounded FP16/FP32 Conv accumulation hypotheses on observed samples.
 
   This is arithmetic emulation, not TensorRT/ORT kernel disassembly. It never
@@ -115,6 +115,8 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
 
   x, weight, bias = (np.asarray(v) for v in (x, weight, bias))
   observed, oracle = np.asarray(observed), np.asarray(oracle)
+  if observed_label not in ('cpu_fp16', 'gpu_fp16'):
+    raise ValueError('Invalid Conv attribution observed label')
   if (x.ndim != 4 or weight.ndim != 4 or x.shape[0] != 1
       or min(*x.shape, *weight.shape) <= 0
       or x.shape[1] != weight.shape[1] or bias.shape != (weight.shape[0],)):
@@ -235,36 +237,100 @@ def conv_accumulation_attribution(x, weight, bias, observed, oracle, *, sample_l
       finite_half_candidates.append(name)
     candidate_metrics[name] = {
       'state': 'measured',
-      'vs_cpu_fp16': compare_array(observed_samples, candidate.astype(observed_samples.dtype), name),
       'vs_fp64_fsum': compare_array(exact_samples, candidate.astype(np.float64), name),
     }
+    candidate_metrics[name]['vs_' + observed_label] = compare_array(
+      observed_samples, candidate.astype(observed_samples.dtype), name)
   if not finite_half_candidates:
     raise ValueError('No finite FP16-output Conv accumulation candidates')
   closest = min(finite_half_candidates, key=lambda name: (
-    candidate_metrics[name]['vs_cpu_fp16']['outside_tolerance'],
-    candidate_metrics[name]['vs_cpu_fp16']['max_abs_error'],
-    candidate_metrics[name]['vs_cpu_fp16']['rmse'],
+    candidate_metrics[name]['vs_' + observed_label]['outside_tolerance'],
+    candidate_metrics[name]['vs_' + observed_label]['max_abs_error'],
+    candidate_metrics[name]['vs_' + observed_label]['rmse'],
   ))
   report = {
     'scope': 'sampled_first_conv_arithmetic_emulation',
     'sample_count': int(indices.size),
     'uniform_cohort_count': int(uniform.size),
-    'largest_cpu_fp16_vs_fp64_error_cohort_count': len(chosen),
+    'largest_observed_vs_fp64_error_cohort_count': len(chosen),
+    'observed_role': observed_label,
+    'sample_selection_basis': observed_label + '_vs_fp64_oracle',
     'error_cohort_policy': 'worst_coordinate_per_channel_then_global_error',
     'error_cohort_distinct_channels': len({i // spatial for i in chosen}),
     'sample_distinct_channels': int(np.unique(indices // spatial).size),
     'sample_indices': indices.tolist(),
     'candidate_metrics': candidate_metrics,
     'candidate_overflow_names': [name for name in candidate_outputs if name not in finite_candidates],
-    'closest_candidate_to_cpu_fp16': closest,
-    'closest_candidate_passes_cpu_fp16_tolerance': candidate_metrics[closest]['vs_cpu_fp16']['passed'],
     'fp64_fsum_vs_independent_oracle': compare_array(oracle_samples, exact_samples, 'fp64_fsum'),
     'kernel_precision_identified': False,
     'actual_kernel_precision_measured': False,
     'production_activation_allowed': False,
     'note': 'Candidate similarity is diagnostic only; it does not identify the implementation of an ORT or TensorRT kernel.',
   }
+  if observed_label == 'cpu_fp16':
+    report['largest_cpu_fp16_vs_fp64_error_cohort_count'] = len(chosen)
+  report['closest_candidate_to_' + observed_label] = closest
+  report['closest_candidate_passes_' + observed_label + '_tolerance'] = candidate_metrics[closest]['vs_' + observed_label]['passed']
   return {'report': report, 'indices': indices, 'candidate_outputs': candidate_outputs}
+
+
+def gpu_error_cohort_attribution(x, weight, bias, cpu, gpu, oracle, *, sample_limit=128):
+  """Select arithmetic samples from GPU errors, then compare the same candidates to CPU.
+
+  The candidates are numerical emulations only; this does not identify a TensorRT
+  kernel's accumulator or change the engine, graph, tolerance, or activation policy.
+  """
+  import numpy as np
+
+  cpu, gpu, oracle = np.asarray(cpu), np.asarray(gpu), np.asarray(oracle)
+  if (cpu.dtype != np.float16 or gpu.dtype != np.float16 or cpu.shape != gpu.shape
+      or oracle.shape != gpu.shape or not np.isfinite(cpu).all()):
+    raise ValueError('GPU error cohort requires matching finite FP16 CPU/GPU outputs and oracle geometry')
+  attribution = conv_accumulation_attribution(
+    x, weight, bias, gpu, oracle, sample_limit=sample_limit, observed_label='gpu_fp16')
+  indices = attribution['indices']
+  cpu_samples = cpu.reshape(-1)[indices]
+  gpu_samples = gpu.reshape(-1)[indices]
+  candidate_metrics = {}
+  for name, candidate in attribution['candidate_outputs'].items():
+    row = attribution['report']['candidate_metrics'][name]
+    if row['state'] != 'measured':
+      candidate_metrics[name] = row
+      continue
+    candidate_metrics[name] = {
+      'state': 'measured',
+      'vs_gpu_fp16': row['vs_gpu_fp16'],
+      'vs_cpu_fp16': compare_array(cpu_samples, candidate.astype(np.float16), name + '_vs_cpu'),
+      'vs_fp64_fsum': row['vs_fp64_fsum'],
+    }
+  finite_half_candidates = [name for name in FP16_ACCUMULATION_CANDIDATES
+                            if candidate_metrics[name].get('state') == 'measured']
+  if not finite_half_candidates:
+    raise ValueError('No finite FP16-output candidates for GPU-selected error cohort')
+  closest_gpu = attribution['report']['closest_candidate_to_gpu_fp16']
+  closest_cpu = min(finite_half_candidates, key=lambda name: (
+    candidate_metrics[name]['vs_cpu_fp16']['outside_tolerance'],
+    candidate_metrics[name]['vs_cpu_fp16']['max_abs_error'],
+    candidate_metrics[name]['vs_cpu_fp16']['rmse'],
+  ))
+  return {
+    'scope': 'gpu_error_selected_first_conv_arithmetic_emulation',
+    'selection_basis': attribution['report']['sample_selection_basis'],
+    'sample_count': int(indices.size),
+    'sample_indices': indices.tolist(),
+    'sample_distinct_channels': attribution['report']['sample_distinct_channels'],
+    'gpu_vs_cpu_fp16_same_cohort': compare_array(gpu_samples, cpu_samples, 'gpu_cpu_same_cohort'),
+    'candidate_metrics': candidate_metrics,
+    'candidate_overflow_names': attribution['report']['candidate_overflow_names'],
+    'closest_candidate_to_gpu_fp16': closest_gpu,
+    'closest_candidate_passes_gpu_fp16_tolerance': candidate_metrics[closest_gpu]['vs_gpu_fp16']['passed'],
+    'closest_candidate_to_cpu_fp16_on_gpu_error_cohort': closest_cpu,
+    'closest_candidate_passes_cpu_fp16_tolerance_on_gpu_error_cohort': candidate_metrics[closest_cpu]['vs_cpu_fp16']['passed'],
+    'kernel_precision_identified': False,
+    'actual_kernel_precision_measured': False,
+    'production_activation_allowed': False,
+    'note': 'GPU-selected samples improve error localization only; candidate similarity does not identify TensorRT kernel arithmetic.',
+  }
 
 
 def stem_operands(model, stage, original):
@@ -440,7 +506,7 @@ def prepare_isolated_conv(stage, *, mixed=False):
     raise ValueError('Isolated Conv output geometry mismatch')
   if any(np.max(np.abs(v)) > np.finfo(np.float16).max for v in oracle):
     raise ValueError('Isolated Conv FP16 reference overflow')
-  archive = {'original_graph_cpu0': original_output}
+  archive = {'original_graph_cpu0': original_output, 'conv_weight_fp16': weight, 'conv_bias_fp16': bias}
   report = {'scope': 'first_conv_only_two_synthetic_inputs', 'policy_scope': 'diagnostic_only',
             'conv_precision_evidence': evidence, 'cases': [], 'production_activation_allowed': False,
             'fp16_weight_payload_sha256': hashlib.sha256(weight.tobytes()).hexdigest(),
@@ -628,6 +694,8 @@ def replay_isolated_conv(stage, side, *, save_control=False):
         ))
         metrics['fp16_accumulation_attribution'] = {
           'sample_count': int(indices.size),
+          'sample_selection_basis': 'cpu_fp16_vs_fp64_oracle',
+          'sample_indices': indices.tolist(),
           'gpu_vs_candidates': candidate_metrics,
           'candidate_overflow_names': [name for name in candidate_metrics if name not in finite_candidates],
           'closest_candidate_to_gpu_fp16': closest,
@@ -636,6 +704,10 @@ def replay_isolated_conv(stage, side, *, save_control=False):
           'actual_kernel_precision_measured': False,
           'production_activation_allowed': False,
         }
+        if 'conv_weight_fp16' not in arrays or 'conv_bias_fp16' not in arrays:
+          raise ValueError('Missing pinned FP16 Conv operands for GPU error cohort')
+        metrics['fp16_gpu_error_cohort_attribution'] = gpu_error_cohort_attribution(
+          x, arrays['conv_weight_fp16'], arrays['conv_bias_fp16'], cpu, gpu, ref, sample_limit=128)
       # Simulate the FP16 interface of a possible future FP32 stem without
       # changing the original model, downstream tensors or acceptance policy.
       if np.max(np.abs(gpu.astype(np.float64))) <= np.finfo(np.float16).max:
