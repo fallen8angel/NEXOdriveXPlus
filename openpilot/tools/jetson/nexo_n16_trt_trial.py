@@ -18,7 +18,7 @@ import multiprocessing
 import os
 import re
 from pathlib import Path
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import shutil
 import signal
 import sys
@@ -166,6 +166,48 @@ def _vendor_builder(release: Path):
 def _validate_staged_patch(path):
   if path is None or path.is_symlink() or not path.is_file() or path.stat().st_size < 100_000_000:
     raise RuntimeError('N16 staged ONNX patch missing or invalid')
+
+
+@contextmanager
+def _checked_builder_input(source, patched, stage, status):
+  """Supply only the pinned builder's lazy patch_file import in a fresh child."""
+  from types import ModuleType
+  from openpilot.tools.jetson.nexo_n16_prepatch_cache import verify_model, PATCHED_SHA
+
+  key = 'jetlink.onnx_patch'
+  if key in sys.modules or 'onnx' in sys.modules:
+    raise RuntimeError('Expected an isolated builder without Python ONNX')
+  if patched != stage / 'n16-prepatched.onnx' or patched.is_symlink() or patched.stat().st_mode & 0o222:
+    raise ValueError('Expected the read-only staged N16 prepatch')
+  original = patched.stat()
+  consumed = False
+
+  def link_checked(src, dst):
+    nonlocal consumed
+    destination = Path(dst)
+    if (consumed or Path(src) != source or source.is_symlink()
+        or destination.name != 'patched.onnx' or destination.parent.parent != stage
+        or destination.parent.is_symlink()):
+      raise ValueError('Unexpected native N16 patch request')
+    os.link(patched, destination, follow_symlinks=False)
+    if destination.is_symlink() or not os.path.samestat(original, destination.stat()):
+      raise ValueError('N16 prepatch file changed during handoff')
+    verify_model(destination, digest)
+    consumed = True
+    status['builder_input_sha256'] = PATCHED_SHA
+    return str(destination)
+
+  # build_engine imports this function locally. Keep its native parser,
+  # weights lifetime, timing cache and serializer intact, even on errors.
+  adapter = ModuleType(key)
+  adapter.patch_file = link_checked
+  sys.modules[key] = adapter
+  try:
+    yield
+    if not consumed or 'onnx' in sys.modules:
+      raise RuntimeError('Unverified native builder handoff')
+  finally:
+    del sys.modules[key]
 
 
 def _vendor(release: Path, prepatched: Path | None = None, *, source_model: Path | None = None):
@@ -343,7 +385,20 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
   import tensorrt as trt
   if trt.__version__ != '10.3.0':
     raise ValueError('Unverified TensorRT version')
-  build = _vendor(release, prepatched=prepatched)
+  lean = status.get('lean_builder') is True
+  if lean:
+    if not (isolated and no_compilation_cache and status.get('checked_prepatch_reused') is True
+            and optimization_level == 0 and tactic_dram_mib == 256 and workspace == 256 * 1024**2):
+      raise ValueError('Lean builder requires the isolated checked opt0/tactic256 profile')
+    from openpilot.tools.jetson.carrot_external_trial import enable_phase_observation
+    from openpilot.tools.jetson.nexo_n16_parser_memory import builder_memory_snapshot
+    from openpilot.tools.jetson.nexo_n16_upstream_audit import BLOBS, blob_id, read_bounded
+    build = _vendor_builder(release)
+    if blob_id(read_bounded(Path(build.__file__))) != BLOBS['server/backends/trt/build.py']:
+      raise RuntimeError('Loaded TensorRT builder differs from reviewed source')
+    enable_phase_observation(build, stage)
+  else:
+    build = _vendor(release, prepatched=prepatched)
   status.update(phase='tensorrt_build', optimization_level=optimization_level,
                 split_builder=split_builder,
                 tactic_dram_mib=tactic_dram_mib,
@@ -355,6 +410,9 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
   def build_progress(phase, fraction, detail):
     if phase not in ('patch', 'parse', 'build'):
       return
+    if lean and phase == 'parse':
+      # Both events are emitted by build.py outside TensorRT callbacks.
+      status['before_parse' if fraction == 0 else 'after_parse'] = builder_memory_snapshot()
     mapped = {'patch': 'tensorrt_patch', 'parse': 'tensorrt_parse',
               'build': 'tensorrt_engine_build'}[phase]
     # Avoid frequent disk writes from the TensorRT progress callback.
@@ -376,6 +434,14 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
   if no_compilation_cache and not low_memory:
     raise ValueError('Compilation-cache experiment requires isolated whole opt0/tactic256')
   def cache_verified():
+    if lean:
+      if not status.get('builder_input_sha256') or 'onnx' in sys.modules:
+        raise RuntimeError('Lean ONNX handoff missing before serialization')
+      status['before_serialization'] = builder_memory_snapshot()
+      if status['before_serialization'].get('MemAvailable_bytes', 0) < MEMORY_FLOOR:
+        _store(stage / 'result.json', status)
+        raise RuntimeError('N16 trial memory reserve below 2 GiB; stopping')
+      status.update(serialization_entry_verified=True, engine_build_attempted=True)
     status['compilation_cache_disabled_verified'] = True
     if tighter:
       status['tactic128_effective_verified'] = True
@@ -389,9 +455,10 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
             if tactic_dram_mib is not None else nullcontext())
   options = {'timing_cache': str(stage / 'whole-carrot-timing.cache')} if isolated else {}
   if isolated:
-    status.update(engine_build_attempted=True, whole_carrot_builder_process_isolated=True)
+    status.update(engine_build_attempted=not lean, whole_carrot_builder_process_isolated=True)
     _store(stage / 'result.json', status)
-  with bounds:
+  handoff = _checked_builder_input(N16_SOURCE, prepatched, stage, status) if lean else nullcontext()
+  with handoff, bounds:
     build.build_engine(N16_SOURCE, plan, report=build_progress,
                        fp16=True, optimization_level=optimization_level,
                        workspace=workspace,
@@ -400,6 +467,10 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
                                    'tactic_dram_mib': tactic_dram_mib,
                                    'single_builder_thread': tactic_dram_mib is not None,
                                    'single_aux_stream': tactic_dram_mib is not None}, **options)
+  if lean:
+    if not status.get('serialization_entry_verified'):
+      raise RuntimeError('Native serialization entry was not verified')
+    status['after_build'] = builder_memory_snapshot()
   if isolated:
     receipt = {'state': 'whole_plan_built', 'model_sha256': MODEL_SHA,
                'engine_bytes': plan.stat().st_size, 'engine_sha256': digest(plan),
@@ -461,7 +532,7 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
             partition_cut: int = 364, partition_stateful_cpu_only: bool = False, partition_gpu_parity: bool = False, trace_targets=(),
              carrot_builder_profile: bool = False, whole_carrot_probe: bool = False,
              parser_memory_probe: bool = False, no_compilation_cache: bool = False,
-             reuse_checked_prepatch: bool = False, host_arena_bound: bool = False):
+             reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, lean_builder: bool = False):
   os.setsid()
   if tactic_dram_mib is not None:
     os.environ.setdefault('CUDA_MODULE_LOADING', 'LAZY')
@@ -586,6 +657,8 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
         raise RuntimeError('N16 isolated ONNX patch did not confirm completion')
     plan = stage / 'n16-trial.plan'
     if whole_carrot_probe:
+      if lean_builder:
+        status['lean_builder'] = True
       status.update(phase='whole_carrot_builder_start', engine_build_attempted=False,
                     whole_carrot_builder_process_isolated=True,
                     production_activation_allowed=False, gpu_parity_verified=False)
@@ -736,7 +809,12 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           no_compilation_cache: bool = False, memory_wait_s: int = 0,
           prepatch_only: bool = False, retain_checked_prepatch: bool = False,
           reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, external_frames=None, external_tactic128=False,
-          external_parser_only=False, external_cache_mode=None, external_plan=None, external_donor_seed=None):
+          external_parser_only=False, external_cache_mode=None, external_plan=None, external_donor_seed=None,
+          lean_builder: bool = False):
+  if type(lean_builder) is not bool or (lean_builder and not (
+      whole_carrot_probe is True and reuse_checked_prepatch is True and no_compilation_cache is True
+      and tactic_dram_mib == 256 and not host_arena_bound and not parser_memory_probe)):
+    raise ValueError('Lean builder requires the isolated checked opt0/tactic256 profile')
   if external_donor_seed is not None:
     from openpilot.tools.jetson.carrot_external_donor_seed import donor_directory
     if (not isinstance(external_donor_seed, tuple) or len(external_donor_seed) != 2
@@ -973,7 +1051,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                        cache / 'nexo-n16-partition-cpu-parity-memory.json' if partition_parity_only else
                        cache / 'nexo-n16-partition-boundary-diagnosis-memory.json' if partition_boundary_diagnose_only else TIMELINE)
     if whole_carrot_probe:
-      stem = ('nexo-n16-whole-parser-memory-probe' if parser_memory_probe else
+      stem = ('nexo-n16-whole-lean-builder' if lean_builder else
+              'nexo-n16-whole-parser-memory-probe' if parser_memory_probe else
               'nexo-n16-whole-tactic128' if tighter else
                'nexo-n16-whole-host-arena-bound' if host_arena_bound else
               'nexo-n16-whole-reused-prepatch' if reuse_checked_prepatch else
@@ -988,6 +1067,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       if no_compilation_cache:
         report.update(builder_profile='whole_carrot_opt0_tactic256_no_compilation_cache',
                       no_compilation_cache=True, compilation_cache_disabled_verified=False)
+    if lean_builder:
+      report.update(lean_builder=True, builder_profile='whole_carrot_opt0_tactic256_lean_builder')
     if tighter:
       report.update(builder_profile='whole_carrot_opt0_tactic128_reused_prepatch',
                     tactic128_effective_verified=False)
@@ -1140,7 +1221,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                               partition_cut, partition_stateful_cpu_only, partition_gpu_parity, trace_targets)
                               + ((carrot_builder_profile, whole_carrot_probe, parser_memory_probe)
                                  + ((True, True, True) if host_arena_bound else (True, True) if reuse_checked_prepatch else (True,) if no_compilation_cache else ()) if whole_carrot_probe
-                                 else (True,) if carrot_builder_profile else ()))
+                                 else (True,) if carrot_builder_profile else ()),
+        **({'kwargs': {'lean_builder': True}} if lean_builder else {}))
     try:
       if detach_short:
         os.setsid()
@@ -1201,7 +1283,12 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if whole_carrot_probe:
           sample['builder_progress'] = worker_status.get('progress')
           sample['builder_progress_detail'] = worker_status.get('builder_progress_detail')
-        if (external_cache_mode in ('workspace', 'native-cold512') and phase == 'trt_build') or phase in ('split_build_left', 'split_build_right'):
+        if lean_builder and sample.get('builder_rss_observed') and timeline.total_samples % 10 == 0:
+          from openpilot.tools.jetson.comma_research_audit import pss_snapshot
+          sample['builder_pss'] = pss_snapshot(worker_status['builder_pid'])
+        if ((lean_builder and phase == 'tensorrt_engine_build')
+            or (external_cache_mode in ('workspace', 'native-cold512') and phase == 'trt_build')
+            or phase in ('split_build_left', 'split_build_right')):
           sample['last_sampled_trt_subphase'] = read_report(stage / 'trt-subphase.json')
         if (external_plan or external_cache_mode in ('workspace', 'native', 'native-split', 'native-seeded', 'native-cold512')) and timeline.total_samples % 10 == 0:
           from openpilot.tools.jetson.host import temperature
@@ -1417,6 +1504,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           'phase_memory': dict(timeline.phase_memory),
           'cuda_peak_measured': False,
         }
+        if lean_builder:
+          report['trt_subphase_history'] = read_report(stage / 'trt-subphase-history.json').get('events', [])
+          report['after_worker_memory'] = system_sample()
         worker_result = report.get('worker_result', {})
         reconcile_worker_receipt(report, worker_result, reuse_requested=reuse_checked_prepatch,
                                  arena_requested=host_arena_bound)
@@ -1548,6 +1638,8 @@ def main():
                       help='Retain the exact checked CPU-only ONNX in a single private offline slot')
   parser.add_argument('--reuse-checked-prepatch', action='store_true',
                       help='Use verified offline ONNX instead of patch subprocess in isolated no-compilation-cache trial')
+  parser.add_argument('--whole-lean-builder', action='store_true',
+                      help='Isolated opt0/tactic256 builder without Python ONNX, requires verified prepatch reuse')
   parser.add_argument('--whole-host-arena-bound', action='store_true',
                       help='Experimental glibc arena cap in isolated builder only; requires checked ONNX reuse and no-compilation-cache')
   parser.add_argument('--whole-parser-memory-probe', action='store_true',
@@ -1581,7 +1673,7 @@ def main():
                    no_compilation_cache=args.whole_no_compilation_cache, memory_wait_s=args.whole_memory_wait_s,
                    prepatch_only=args.whole_prepatch_only, retain_checked_prepatch=args.retain_checked_prepatch,
                    reuse_checked_prepatch=args.reuse_checked_prepatch,
-                   host_arena_bound=args.whole_host_arena_bound)
+                   host_arena_bound=args.whole_host_arena_bound, lean_builder=args.whole_lean_builder)
   print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
