@@ -1117,6 +1117,8 @@ def test_precision_origin_serial_cpu_only_no_engine(tmp_path, monkeypatch):
 def test_cpu_bias_ablation_never_launches_gpu_worker(tmp_path, monkeypatch):
   from openpilot.tools.jetson.tests.test_nexo_n16_split_gpu import accepted, SPEC
   receipt = accepted()
+  frame_digest = 'a' * 64
+  receipt['boundary_transport']['first_frame_input_sha256'] = frame_digest
   monkeypatch.setattr(split, 'load_registry', lambda: (SPEC, None))
   calls = []
   def fake(target, args, role, *a, **kw):
@@ -1135,6 +1137,7 @@ def test_cpu_bias_ablation_never_launches_gpu_worker(tmp_path, monkeypatch):
   report = split.run_offline(tmp_path, tmp_path, tmp_path, receipt, lambda _: None, ('conv-cpu-bias',))
   assert calls == ['reference', 'probe', 'trace_original']
   assert report['phase'] == 'offline_cpu_bias_ablation_complete'
+  assert report['first_frame_input_sha256'] == frame_digest
   assert not report['engine_build_attempted'] and not report['gpu_inference_verified']
   assert not report['gpu_parity_verified'] and not report['production_activation_allowed']
   assert classify_trial(report)['diagnosis_code'] == 'cpu_bias_ablation_only'
