@@ -509,3 +509,49 @@ def test_successful_runtime_source_identity_is_not_runtime_approval(tmp_path):
   assert not matched['whole_model_hardware_fit_proven']
   assert not matched['automatic_build_allowed']
   assert not matched['production_activation_allowed']
+
+
+def test_historical_replay_missing_counts_stays_unverified(tmp_path):
+  record = full_receipt()
+  del record['failure_counts_by_output']
+  path = tmp_path / audit.FULL_RECEIPT
+  path.write_text(json.dumps(record))
+  before = path.read_bytes()
+  result = audit.full_replay_evidence(tmp_path)
+  assert result['receipt_present']
+  assert not result['receipt_consistent']
+  assert result['missing_fields'] == ['failure_counts_by_output']
+  assert not result['repeat_identical_trial_recommended']
+  assert not result['production_activation_allowed']
+  assert path.read_bytes() == before
+
+
+def test_manifest_model_identity_does_not_select_or_verify_active_model():
+  for sha, expected in ((audit.MODEL_SHA, True), ('f' * 64, False), (None, None), ('invalid', None)):
+    result = audit.package_model_identity(sha)
+    assert result['manifest_matches_experimental_n16'] is expected
+    assert not result['active_model_verified']
+    assert not result['engine_model_verified']
+    assert not result['model_selection_change_allowed']
+
+
+def test_legacy_memory_guard_remains_evidence_when_direct_receipt_is_old(tmp_path):
+  initial, minimum = 7221035008, 2099941376
+  record = {**direct_receipt(), 'available_memory': initial,
+            'minimum_memory_available_bytes': minimum,
+            'error': 'RuntimeError: N16 trial memory reserve below 2 GiB; stopping',
+            'memory_timeline_samples': 1,
+            'worker_result': {'gpu_inference_verified': False, 'progress': 0.5}}
+  for key in (*audit.DIRECT_FLAGS, 'gpu_inference_verified'):
+    record.pop(key)
+  (tmp_path / audit.DIRECT_RECEIPT).write_text(json.dumps(record))
+  (tmp_path / 'nexo-n16-trial-memory.json').write_text(json.dumps({
+    'schema_version': 1, 'scope': 'read_only_shared_RAM_samples_not_cuda_peak',
+    'samples_taken': 1, 'minimum_memavailable_bytes': minimum,
+    'samples': [{'phase': 'tensorrt_engine_build', 'MemAvailable_bytes': minimum, 'CmaFree_bytes': 0}]}))
+  result = audit.native_route_benchmark(tmp_path, True, {})
+  assert not result['nexo_direct']['receipt_consistent']
+  assert result['whole_model_memory_history']['legacy']['memory_evidence_consistent']
+  assert result['next_step'] == 'review_verified_legacy_memory_guard_and_native_source_differences_no_identical_retry'
+  assert not result['automatic_build_allowed']
+  assert not result['production_activation_allowed']
