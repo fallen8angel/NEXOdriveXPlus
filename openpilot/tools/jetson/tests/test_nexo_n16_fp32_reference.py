@@ -139,3 +139,85 @@ def test_direct_attention_mask_contract(tmp_path):
   session = ort.InferenceSession(str(destination), providers=['CPUExecutionProvider'])
   np.testing.assert_array_equal(session.run(None, {'x': np.array([1, 2], np.float32)})[0],
                                 np.array([0, 1], np.float32))
+
+
+def cast_mask_graph(tmp_path, *, target=T.FLOAT, extra_nodes=(), public_alias=False):
+  source = special_graph(tmp_path)
+  model = onnx.load(source)
+  graph = model.graph
+  # Reproduce the observed ORT inserted Cast from a half scalar -Inf.
+  graph.initializer[0].CopyFrom(numpy_helper.from_array(np.array(-np.inf, np.float16), 'val_857'))
+  graph.node[0].input[1] = 'cast_mask'
+  graph.node.insert(0, helper.make_node('Cast', ['val_857'], ['cast_mask'],
+                                      name='InsertedPrecisionFreeCast_val_857', to=target))
+  graph.node.extend(extra_nodes)
+  if public_alias:
+    graph.output.append(helper.make_tensor_value_info('cast_mask', target, []))
+  onnx.save_model(model, source)
+  return source
+
+
+def test_cast_mask_tracks_terminal_and_preserves_scalar(tmp_path):
+  source = cast_mask_graph(tmp_path)
+  receipts = []
+  destination = tmp_path / 'fp32_right.onnx'
+  widen_graph(source, destination, on_constant=receipts.append)
+  trace = receipts[0]['consumer_path']
+  assert trace['accepted'] and receipts[0]['permitted_special_constant']
+  assert [(e['op'], e['port']) for e in trace['edges']] == [('Cast', 0), ('Where', 1)]
+  assert trace['edges'][0]['cast_to'] == T.FLOAT
+  assert trace['edges'][1]['decision'] == 'where_data'
+  model = onnx.load(destination)
+  scalar = numpy_helper.to_array(model.graph.initializer[0])
+  assert scalar.shape == () and scalar.dtype == np.float32 and np.isneginf(scalar)
+  import onnxruntime as ort
+  session = ort.InferenceSession(str(destination), providers=['CPUExecutionProvider'])
+  np.testing.assert_array_equal(session.run(None, {'x': np.array([1, 2], np.float32),
+                                                   'mask': np.array([True, False])})[0],
+                                np.array([0, 1], np.float32))
+
+
+@pytest.mark.parametrize('case', ['integer_cast', 'unsafe_branch', 'public_escape', 'depth_budget', 'unused_cast'])
+def test_cast_is_not_terminal_permission(tmp_path, case):
+  source = cast_mask_graph(tmp_path, target=T.INT64 if case == 'integer_cast' else T.FLOAT,
+                           public_alias=case == 'public_escape')
+  model = onnx.load(source)
+  graph = model.graph
+  if case == 'unsafe_branch':
+    graph.node.append(helper.make_node('Mul', ['cast_mask', 'x'], ['unexpected']))
+  if case == 'depth_budget':
+    for i in range(9):
+      graph.node.insert(1 + i, helper.make_node('Identity', ['cast_mask' if i == 0 else f'alias{i-1}'], [f'alias{i}']))
+    graph.node[10].input[1] = 'alias8'
+  if case == 'unused_cast':
+    graph.node[1].input[1] = 'x'
+  onnx.save_model(model, source)
+  receipts = []
+  destination = tmp_path / 'fp32_right.onnx'
+  with pytest.raises(ValueError, match='Invalid FP16 constant'):
+    widen_graph(source, destination, on_constant=receipts.append)
+  assert not destination.exists() and not destination.with_suffix('.bin').exists()
+  assert not receipts[0]['permitted_special_constant']
+  assert not receipts[0]['consumer_path']['accepted']
+
+
+def test_preflight_reports_all_inline_special_constants_before_writing(tmp_path):
+  source = cast_mask_graph(tmp_path)
+  model = onnx.load(source)
+  model.graph.initializer.extend([numpy_helper.from_array(np.array(np.nan, np.float16), 'bad_nan'),
+                                  numpy_helper.from_array(np.array(np.inf, np.float16), 'bad_inf')])
+  onnx.save_model(model, source)
+  receipts = []
+  destination = tmp_path / 'fp32_right.onnx'
+  with pytest.raises(ValueError, match='Invalid FP16 constant: bad_nan'):
+    widen_graph(source, destination, on_constant=receipts.append)
+  assert [(r['name'], r['permitted_special_constant']) for r in receipts] == [
+    ('val_857', True), ('bad_nan', False), ('bad_inf', False)]
+  assert not destination.exists() and not destination.with_suffix('.bin').exists()
+
+
+def test_external_nonfinite_weight_still_rejected(tmp_path):
+  make_graph(tmp_path)
+  (tmp_path / 'weights.bin').write_bytes(b'prefix' + np.array([-np.inf, 1], np.float16).tobytes())
+  with pytest.raises(ValueError, match='Nonfinite FP16 weights'):
+    widen_graph(tmp_path / 'left.onnx', tmp_path / 'fp32_left.onnx')
