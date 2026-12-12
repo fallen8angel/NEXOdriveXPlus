@@ -89,3 +89,35 @@ identical trial. Other missing receipts remain missing.
 No inference implementation, active model selection, DM, HUD, CAN, memory
 guard or production gate changes. Actual native whole-model parity and
 hardware fit remain unverified.
+
+## Native source equivalence gate (2026-12-13)
+
+The successful Carrot builder (94bdb94b...) and current development builder
+(cd750be7...) use the same adaptive workspace calculation, timing cache
+load/save and tactic selection interface. The development version changes
+atomic plan/metadata persistence, not the memory budget algorithm.
+The successful runtime uses an advisory, device/TRT-specific timing cache;
+the NEXO isolated whole-builder already passes a private scratch cache
+path, but has no verified warm-cache reuse or measured RAM reduction.
+Do not assume a cache can solve the measured 2 GiB guard abort. No production
+cache access, memory guard adjustment or identical build retry is introduced.
+
+Hosted Arm64 CI now compares the actual pinned donor patch_file with
+NEXO's existing separate-process ONNX preprocessing using the exact pinned
+Jetson strip_tinygrad_ops (identical implementation in the two donor files).
+Both original MIT source files are fetched read-only at fixed commits and
+checked against their reviewed Git blob IDs before execution. The normal
+PR check verifies byte-identical patched graphs and exact CPU results over
+all byte pixel values in four synthetic input cases. The optional existing
+official-model ARM acceptance workflow also compares the complete 814591107
+byte source's patched output digests in separate CPU workers, after verifying
+the original model SHA-256. No ONNX rewrite implementation is added.
+The full-model step is opt-in; a synthetic pass does not imply official
+graph, recurrent GPU, memory-fit or vehicle acceptance. No production
+runtime, DM, HUD, CAN, 7000 server or safety protections are changed.
+
+Next native-route work requires a reproducible, guarded whole-engine build
+environment or compatible higher-memory host, not a speculative timing-cache
+or engine transfer. The upstream successful build's actual RAM peak, timing
+cache warmth and hardware configuration remain undocumented in the reviewed
+integration record.
