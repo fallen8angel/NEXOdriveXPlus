@@ -74,6 +74,11 @@ def prepare_layernorm(stage):
             'propagated_delta_fp64': compare_array(refs[1], refs[0], 'upstream_only'),
             'original_cpu_vs_fp64': compare_array(refs[0], y.astype(np.float64), 'original_cpu'),
             'cases': {}, 'production_activation_allowed': False}
+  # Both GPU candidates must see the same exactly representable source operand.
+  if not np.isfinite(conv_input).all() or not np.array_equal(conv_input, conv_input.astype(np.float16).astype(conv_input.dtype)):
+    raise ValueError('Stem chain requires an exactly representable FP16 Conv operand')
+  report['shared_conv_operand_sha256'] = hashlib.sha256(conv_input.astype(np.float16).tobytes()).hexdigest()
+  report['original_norm_output_sha256'] = hashlib.sha256(y.tobytes()).hexdigest()
   for side in ('conv16', 'convmixed'):
     write_scratch_conv(stage, side, conv_input.shape, observed.shape, weight, conv_bias)
   archive = {'conv_operand': conv_input.astype(np.float32), 'scale': scale, 'bias': bias,
@@ -136,7 +141,12 @@ def measure_gpu_handoff(stage, *, native=False):
   cpu = read_report(stage / 'trace_original-result.json')['isolated_norm_cpu']
   conv_side = 'conv16' if native else 'convmixed'
   case = 'gpu_conv_native' if native else 'gpu_conv'
-  operand = arrays['conv_operand'].astype(np.float16) if native else arrays['conv_operand']
+  source = arrays['conv_operand']
+  operand_half = source.astype(np.float16)
+  operand_sha = hashlib.sha256(operand_half.tobytes()).hexdigest()
+  if not np.array_equal(source, operand_half.astype(source.dtype)) or operand_sha != cpu['shared_conv_operand_sha256']:
+    raise ValueError('Stem chain shared Conv operand identity changed')
+  operand = operand_half if native else source
   engine = verified_engine(stage, conv_side)
   try:
     session = GpuSession(engine, stage / (conv_side + '.onnx'))
@@ -145,7 +155,8 @@ def measure_gpu_handoff(stage, *, native=False):
     engine.close()
   x = np.ascontiguousarray(y.transpose(0, 2, 3, 1))
   ref = reference64(x, arrays['scale'], arrays['bias'], cpu['epsilon'])
-  report = {'conv_precision': conv_side, 'input_sha256': hashlib.sha256(x.tobytes()).hexdigest(),
+  report = {'conv_precision': conv_side, 'shared_conv_operand_sha256': operand_sha,
+            'input_sha256': hashlib.sha256(x.tobytes()).hexdigest(),
             'gpu_conv_vs_observed_cpu': compare_array(arrays['observed_conv'], x, 'handoff'),
             'gpu_conv_vs_rounded_conv64': compare_array(arrays['fp64_conv_rounded'], x, 'handoff'),
             'propagated_delta_fp64': compare_array(arrays['ref_fp64_conv_rounded'], ref, 'upstream_only'),
@@ -176,6 +187,10 @@ def replay_layernorm(stage, side):
            'gpu_conv_native': read_report(stage / 'gpu_norm_handoff_native-result.json')}
   if cases['gpu_conv'].get('conv_precision') != 'convmixed' or cases['gpu_conv_native'].get('conv_precision') != 'conv16':
     raise ValueError('LayerNorm Conv precision receipt changed')
+  if any(cases[name].get('shared_conv_operand_sha256') != cpu['shared_conv_operand_sha256'] for name in ('gpu_conv', 'gpu_conv_native')):
+    raise ValueError('Stem chain shared Conv operand identity changed')
+  if hashlib.sha256(arrays['original_norm_output'].tobytes()).hexdigest() != cpu['original_norm_output_sha256']:
+    raise ValueError('Stem chain original CPU output identity changed')
   engine = verified_engine(stage, side)
   measurements, chain_outputs = {}, {}
   try:
