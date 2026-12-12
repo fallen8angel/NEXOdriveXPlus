@@ -74,8 +74,10 @@ def prepare_layernorm(stage):
             'propagated_delta_fp64': compare_array(refs[1], refs[0], 'upstream_only'),
             'original_cpu_vs_fp64': compare_array(refs[0], y.astype(np.float64), 'original_cpu'),
             'cases': {}, 'production_activation_allowed': False}
-  write_scratch_conv(stage, 'convmixed', conv_input.shape, observed.shape, weight, conv_bias)
-  archive = {'conv_operand': conv_input.astype(np.float32), 'scale': scale, 'bias': bias}
+  for side in ('conv16', 'convmixed'):
+    write_scratch_conv(stage, side, conv_input.shape, observed.shape, weight, conv_bias)
+  archive = {'conv_operand': conv_input.astype(np.float32), 'scale': scale, 'bias': bias,
+             'original_norm_output': y}
   for name, a, ref in zip(CASES, inputs, refs, strict=True):
     archive[name], archive['ref_' + name] = a, ref
     report['cases'][name] = {'input_sha256': hashlib.sha256(a.tobytes()).hexdigest(),
@@ -124,35 +126,38 @@ def verified_engine(stage, side):
   return TrtEngine(str(plan))
 
 
-def measure_gpu_handoff(stage):
-  """Measure the upstream mixed Conv before any LayerNorm GPU plan is built."""
+def measure_gpu_handoff(stage, *, native=False):
+  """Measure one scratch Conv before any LayerNorm GPU plan is built."""
   import numpy as np
   from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
   from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
   from openpilot.tools.jetson.nexo_n16_split_gpu import GpuSession
   arrays = load_arrays(stage / 'norm-inputs.npz')
   cpu = read_report(stage / 'trace_original-result.json')['isolated_norm_cpu']
-  engine = verified_engine(stage, 'convmixed')
+  conv_side = 'conv16' if native else 'convmixed'
+  case = 'gpu_conv_native' if native else 'gpu_conv'
+  operand = arrays['conv_operand'].astype(np.float16) if native else arrays['conv_operand']
+  engine = verified_engine(stage, conv_side)
   try:
-    session = GpuSession(engine, stage / 'convmixed.onnx')
-    y = session.run(['conv_output'], {'conv_input': arrays['conv_operand']})[0]
+    session = GpuSession(engine, stage / (conv_side + '.onnx'))
+    y = session.run(['conv_output'], {'conv_input': operand})[0]
   finally:
     engine.close()
   x = np.ascontiguousarray(y.transpose(0, 2, 3, 1))
   ref = reference64(x, arrays['scale'], arrays['bias'], cpu['epsilon'])
-  report = {'input_sha256': hashlib.sha256(x.tobytes()).hexdigest(),
+  report = {'conv_precision': conv_side, 'input_sha256': hashlib.sha256(x.tobytes()).hexdigest(),
             'gpu_conv_vs_observed_cpu': compare_array(arrays['observed_conv'], x, 'handoff'),
             'gpu_conv_vs_rounded_conv64': compare_array(arrays['fp64_conv_rounded'], x, 'handoff'),
             'propagated_delta_fp64': compare_array(arrays['ref_fp64_conv_rounded'], ref, 'upstream_only'),
             'output_rounding_only': compare_array(ref, ref.astype(np.float16).astype(np.float64), 'rounding')}
-  data = {'gpu_conv': x, 'ref_gpu_conv': ref}
+  data = {case: x, 'ref_' + case: ref}
   for side in NORM_SIDES:
     model = cpu_session(stage / (side + '.onnx'))
     out = model.run(['y'], {'x': x.astype(np.float32) if side == 'norm32' else x})[0]
-    data[side + '_gpu_conv'] = out
+    data[side + '_' + case] = out
     report[side] = compare_array(ref, out.astype(np.float64), side)
     del model
-  save_arrays(stage / 'norm-gpu-handoff.npz', data)
+  save_arrays(stage / ('norm-gpu-handoff-native.npz' if native else 'norm-gpu-handoff.npz'), data)
   return report
 
 
@@ -166,12 +171,16 @@ def replay_layernorm(stage, side):
   arrays = load_arrays(stage / 'norm-inputs.npz')
   cpu = read_report(stage / 'trace_original-result.json')['isolated_norm_cpu']
   arrays.update(load_arrays(stage / 'norm-gpu-handoff.npz'))
-  cases = {**cpu['cases'], 'gpu_conv': read_report(stage / 'gpu_norm_handoff-result.json')}
+  arrays.update(load_arrays(stage / 'norm-gpu-handoff-native.npz'))
+  cases = {**cpu['cases'], 'gpu_conv': read_report(stage / 'gpu_norm_handoff-result.json'),
+           'gpu_conv_native': read_report(stage / 'gpu_norm_handoff_native-result.json')}
+  if cases['gpu_conv'].get('conv_precision') != 'convmixed' or cases['gpu_conv_native'].get('conv_precision') != 'conv16':
+    raise ValueError('LayerNorm Conv precision receipt changed')
   engine = verified_engine(stage, side)
-  measurements = {}
+  measurements, chain_outputs = {}, {}
   try:
     session = GpuSession(engine, stage / (side + '.onnx'))
-    for name in (*CASES, 'gpu_conv'):
+    for name in (*CASES, 'gpu_conv', 'gpu_conv_native'):
       x = arrays[name]
       if x.dtype != np.float16 or hashlib.sha256(x.tobytes()).hexdigest() != cases[name]['input_sha256']:
         raise ValueError('LayerNorm shared input identity changed')
@@ -181,6 +190,17 @@ def replay_layernorm(stage, side):
       measurements[name] = {'gpu_vs_cpu': compare_array(arrays[side + '_' + name], out, side),
                             'gpu_vs_fp64': compare_array(ref, out.astype(np.float64), side),
                             'gpu_vs_rounded_ref': compare_array(ref.astype(out.dtype), out, side)}
+      if name in ('gpu_conv', 'gpu_conv_native'):
+        # Keep the original CPU result distinct from the mathematical oracle.
+        # Only the public half handoff is compared, including norm32's final rounding.
+        rounded = out.astype(np.float16)
+        chain_outputs[name] = rounded
+        measurements[name]['chain_vs_original_cpu'] = compare_array(arrays['original_norm_output'], rounded, 'stem_chain')
+        measurements[name]['chain_vs_ideal_rounded'] = compare_array(
+          arrays['ref_fp64_conv_rounded'].astype(np.float16), rounded, 'stem_chain_ideal')
   finally:
     engine.close()
-  return {'precision': side, 'cases': measurements, 'production_activation_allowed': False}
+  return {'precision': side, 'cases': measurements,
+          'chain_scope': 'sequential_scratch_conv_and_layernorm_same_synthetic_operand',
+          'mixed_vs_native_conv_chain': compare_array(chain_outputs['gpu_conv_native'], chain_outputs['gpu_conv'], 'stem_chain_ab'),
+          'production_activation_allowed': False}
