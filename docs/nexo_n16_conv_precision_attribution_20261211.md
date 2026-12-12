@@ -52,3 +52,11 @@ cd /opt/carrot-jetlink/current
 - 추가된 단위 테스트: `openpilot/tools/jetson/tests/test_nexo_n16_conv_isolated.py`
 - CI에서 해당 테스트와 기존 Jetson 회귀 테스트를 확인한 후에만 병합을 검토합니다.
 - GitHub CI 성공은 실제 젯슨 GPU 및 차량 검증을 대체하지 않습니다.
+
+## 2026-12-12 CPU bias ablation follow-up
+
+The Jetson sequential stem trial completed in 50.5 s with 3.43 GiB minimum available RAM. Mixed Conv matched the rounded FP64 oracle exactly, but differed from the observed CPU Conv (max 0.21875, 385024 outside tolerance). Mixed Conv + mixed LayerNorm matched the rounded mathematical oracle but not the original CPU stem (max 0.046875, 61440 outside tolerance). Do not replace the original model or relax tolerance.
+
+The new `conv-cpu-bias` preset reuses the guarded cut-360 CPU trace and existing isolated Conv graph writer. It executes five CPU Conv graphs serially: native with bias, native without bias, native with explicit zero bias, FP32 with bias and FP32 without bias. Actual CPU runs, post-Conv addition/rounding counterfactuals, original trace anchor and mathematical oracle are reported separately. If the anchor is not exact, candidate comparisons are exploratory only. No GPU plan is built and no physical camera or vehicle input is used.
+
+Run the existing guarded command above with `--gpu-trace-left conv-cpu-bias` instead of `conv-isolated`. Do not add the Carrot builder profile. Existing Offroad, SSH, resource, source identity and cleanup protections remain. No production activation, model or tolerance change. Real Jetson execution and CI are required before subsequent GPU experiments.

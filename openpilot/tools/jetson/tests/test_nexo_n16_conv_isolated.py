@@ -139,3 +139,30 @@ def test_bias_rounding_reference_nonfinite_is_not_a_valid_candidate():
   assert bias_rounding_reference(oracle, bias) is None
   with pytest.raises(ValueError, match='bounded Conv bias'):
     bias_rounding_reference(oracle.astype(np.float32), bias)
+
+def test_actual_cpu_bias_ablation_distinguishes_output_rounding(tmp_path):
+  pytest.importorskip('onnx')
+  pytest.importorskip('onnxruntime')
+  from openpilot.tools.jetson.nexo_n16_conv_isolated import measure_cpu_bias
+  x = np.array([2048., 1.], dtype=np.float16).reshape(1, 1, 1, 2)
+  weight = np.ones_like(x)
+  bias = np.array([-2048.], dtype=np.float16)
+  observed = independent_conv(x, weight, bias).astype(np.float32)
+  report = measure_cpu_bias(tmp_path, x, weight, bias, observed)
+  assert report['trace_anchor_exact']
+  assert report['candidates']['wide_fused_rounded']['vs_observed_cpu_half']['max_abs_error'] == 0
+  assert report['candidates']['wide_omitted_then_bias']['vs_observed_cpu_half']['max_abs_error'] == 0
+  assert report['candidates']['wide_omitted_rounded_then_bias']['vs_observed_cpu_half']['max_abs_error'] == 1
+  assert report['native_omitted_vs_zero_bias']['max_abs_error'] == 0
+  assert not report['actual_kernel_precision_measured']
+  assert not report['production_activation_allowed']
+  assert not list(tmp_path.rglob('*.plan'))
+
+
+def test_cpu_bias_ablation_rejects_nonrepresentable_operand(tmp_path):
+  from openpilot.tools.jetson.nexo_n16_conv_isolated import measure_cpu_bias
+  x = np.array([1.0001], dtype=np.float32).reshape(1, 1, 1, 1)
+  weight = np.ones_like(x, dtype=np.float16)
+  bias = np.zeros(1, dtype=np.float16)
+  with pytest.raises(ValueError, match='exact FP16'):
+    measure_cpu_bias(tmp_path, x, weight, bias, x)

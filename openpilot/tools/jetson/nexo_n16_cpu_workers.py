@@ -176,11 +176,17 @@ def _cpu_child(role, source, release, cut, stage, gpu_trial=False, trace_targets
     phase(role + '_before_load')
     if role in ('trace_original', 'trace_patched'):
       from openpilot.tools.jetson.nexo_n16_gpu_trace import trace_cpu
-      result = trace_cpu(stage, trace_targets, patched=role == 'trace_patched', original_ops_only=original_ops_only)
-      from openpilot.tools.jetson.nexo_n16_conv_isolated import MIXED_PRESET, NORM_PRESET, REPLAYS, prepare_isolated_conv
+      from openpilot.tools.jetson.nexo_n16_conv_isolated import CPU_BIAS_PRESET, PRESET, MIXED_PRESET, NORM_PRESET, REPLAYS, prepare_cpu_bias, prepare_isolated_conv
+      selected = PRESET if tuple(trace_targets) == CPU_BIAS_PRESET else trace_targets
+      result = trace_cpu(stage, selected, patched=role == 'trace_patched', original_ops_only=original_ops_only)
       from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET, prepare_matmul
       from openpilot.tools.jetson.nexo_n16_residual import PRESET as RESIDUAL_PRESET, prepare_residual
-      if role == 'trace_original' and tuple(trace_targets) == RESIDUAL_PRESET:
+      if role == 'trace_original' and tuple(trace_targets) == CPU_BIAS_PRESET:
+        if len(result['boundary_errors']) != 9 or any(result['boundary_errors'].values()):
+          raise ValueError('CPU bias ablation trace did not preserve all nine boundaries')
+        phase('cpu_bias_ablation')
+        result['cpu_bias_ablation'] = prepare_cpu_bias(stage)
+      elif role == 'trace_original' and tuple(trace_targets) == RESIDUAL_PRESET:
         phase('isolated_residual_cpu_oracle')
         result['isolated_residual_cpu'] = prepare_residual(stage)
       elif role == 'trace_original' and tuple(trace_targets) == MATMUL_PRESET:
