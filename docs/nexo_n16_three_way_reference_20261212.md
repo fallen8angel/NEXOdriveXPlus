@@ -240,3 +240,50 @@ ownership. Do not add those counters to PSS or MemAvailable. The labels
 are sampled, not exact tactic boundaries. Two interrupted runs do not
 establish savings. A plan and three finite constant-input calls still
 require a separate 140-frame recurrent parity study before further work.
+
+## One late host heap experiment after the Opt3 guard stop
+
+The Opt3 bench run on 067f0168c93887a697ef114f8f19e33889d91ea1
+stopped at the 2 GiB reserve. Two adjacent samples 519 ms apart
+showed builder RSS +1,131,233,280 bytes, anonymous RSS +1,133,826,048
+and file RSS -2,592,768. MemAvailable fell by 516,161,536 bytes.
+Both samples referenced the same older refit callback. They cannot establish
+the allocation owner, subphase at the instant of allocation or final plan size.
+The last glibc free arena sample (335,732,288 bytes) may include pages which
+cannot be returned. This is a different hypothesis from trimming at parse time.
+
+Compared the MIT Jetlink implementations in ajouatom/openpilot carrot-wip
+a5350e34cadd2ac5c599178f620c801cc373a731 and ajouatom/carrot-jetson main
+d0dc96fa32410403dfb2fefff3e2909c11ec109b. Both use parse_from_file,
+keep parser weights alive, then write the native plan buffer directly.
+The newer upstream flush, fsync and replace occur after the native build.
+Keep the pinned builder and existing checked handoff. No duplicate Python
+plan bytes, network changes, service stops or operational cache writes.
+
+On an isolated Offroad bench only, after installing the protected release,
+run the following from /opt/carrot-jetlink/current with external AI disabled.
+The original Opt3 failed result and matching on-device timeline must still
+exist. Never reconstruct or remove these files to enable another run.
+
+    /opt/carrot-jetlink/venv/bin/python -B -m openpilot.tools.jetson.nexo_n16_trt_trial \
+      --comma-ssh comma@192.168.100.127 \
+      --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519 \
+      --whole-carrot-probe --split-builder --whole-lean-builder --whole-lean-opt3 --whole-late-trim \
+      --workspace-mib 256 --optimization-level 3 --tactic-dram-mib 256 \
+      --whole-no-compilation-cache --reuse-checked-prepatch --whole-memory-wait-s 120 --samples 3
+
+This opts into one malloc_trim(0) only inside the private builder, at
+Determining refit engines under Computing profile costs, with at least
+256 MiB of free glibc arena. No CUDA calls inside the progress callback.
+A missing trigger, insufficient free arena or unavailable measurement
+prevents loading a candidate. The supervisor reduces the poll wait to 50 ms
+for up to 15 s after observing refit entry. Sampling is best effort, including
+gaps during mandatory SSH checks. Compare actual timestamps and read
+refit start/finish and native return markers separately. No marker means
+unobserved. A missing return does not identify a particular native operation.
+
+Only the CLI summary is shortened. Keep cache/nexo-n16-whole-late-trim-result.json
+and cache/nexo-n16-whole-late-trim-memory.json. Inspect late_trim.measurement
+for RSS reduction and MemAvailable change. Never add RSS and CUDA on Orin.
+A positive trim return alone cannot prove a lower peak or sufficient RAM.
+Even three finite synthetic calls leave 140-frame parity and 20 Hz unverified.

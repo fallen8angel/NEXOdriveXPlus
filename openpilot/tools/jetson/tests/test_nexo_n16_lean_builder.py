@@ -71,9 +71,9 @@ def test_lean_builder_requires_fresh_offroad_state(monkeypatch):
                 split_builder=True, workspace_mib=256)
 
 
-@pytest.mark.parametrize('level', [0, 3])
+@pytest.mark.parametrize(('level', 'late'), [(0, False), (3, False), (3, True)])
 @pytest.mark.parametrize('available', [trial.MEMORY_FLOOR - 1, trial.MEMORY_FLOOR])
-def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, available, level):
+def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, available, level, late):
   """Run the real vendor build.py against fake TensorRT and a private tiny file."""
   from openpilot.tools.jetson import nexo_n16_parser_memory as memory
   from openpilot.tools.jetson.nexo_n16_upstream_audit import BLOBS, blob_id
@@ -101,6 +101,12 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
       assert config.builder_optimization_level == level
       assert config.get_memory_pool_limit(trt.MemoryPoolType.TACTIC_DRAM) == 256 << 20
       config.progress_monitor.phase_start('Measuring tactic time', 'Evaluating tactic times', 2)
+      if late:
+        for _ in range(2):
+          config.progress_monitor.phase_start('Determining refit engines', 'Computing profile costs', 3)
+        assert config.progress_monitor.step_complete('Determining refit engines', 1)
+        config.progress_monitor.phase_finish('Determining refit engines')
+        assert not trial.read_report(tmp_path / 'late-trim.json')['native_return_observed']
       calls.append('serialize')
       return b'fake plan'
   trt.Builder = Builder
@@ -118,7 +124,13 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
   monkeypatch.setattr(vendor, 'device_tag', lambda: 'mock')
   monkeypatch.setattr(trial, '_vendor_builder', lambda release: vendor)
   monkeypatch.setattr(memory, 'builder_memory_snapshot', lambda: {'MemAvailable_bytes': available})
-  status = {'lean_builder': True, 'checked_prepatch_reused': True}
+  status = {'lean_builder': True, 'checked_prepatch_reused': True, 'late_trim_requested': late}
+  if late:
+    from openpilot.tools.jetson import nexo_n16_host_allocator as allocator
+    monkeypatch.setattr(allocator, 'glibc_sampler', lambda: lambda: {'glibc_in_use_bytes': 1024, 'glibc_free_arena_bytes': 320 << 20})
+    monkeypatch.setattr(memory, 'trim_glibc_heap', lambda: calls.append('trim') or 1)
+    monkeypatch.setattr('openpilot.tools.jetson.nexo_n16_diagnostics.meminfo_bytes',
+                        lambda *a, **kw: {'MemAvailable_bytes': available, 'VmRSS_bytes': 512 << 20})
   plan = tmp_path / 'test.plan'
   def build():
     trial._build_whole_plan(tmp_path, tmp_path, plan, checked[1], 256 << 20, level, True, 256, status,
@@ -129,7 +141,16 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
     assert calls == ['parse'] and not plan.exists()
   else:
     build()
-    assert calls == ['parse', 'serialize']
+    if late:
+      assert calls == ['parse', 'trim', 'serialize']
+      marker = trial.read_report(tmp_path / 'late-trim.json')
+      assert marker['native_return_observed'] and marker['plan_returned']
+      assert marker['refit_start_s'] <= marker['refit_finish_s'] <= marker['native_return_s']
+      assert marker['measurement']['rss_reduction_bytes'] == 0
+      assert not marker['full_build_memory_savings_proven']
+    else:
+      assert calls == ['parse', 'serialize']
+      assert not (tmp_path / 'late-trim.json').exists()
     assert status['effective_optimization_level'] == level
     event = trial.read_report(tmp_path / 'trt-subphase.json')
     assert event['name'] == 'Measuring tactic time'
@@ -184,3 +205,64 @@ def test_detect_runtime_override_before_serialization(drift):
     with pytest.raises(RuntimeError, match='effective TensorRT'):
       builder.build_serialized_network(None, config)
   assert vendor.trt is trt
+
+
+@pytest.mark.parametrize('mode', ['missing', 'small_arena', 'low_before', 'low_after', 'low_return', 'error'])
+def test_late_trim_fails_closed(tmp_path, monkeypatch, mode):
+  from openpilot.tools.jetson import nexo_n16_host_allocator as allocator
+  from openpilot.tools.jetson import nexo_n16_parser_memory as memory
+
+  class Monitor:
+    def phase_start(self, *args):
+      pass
+
+    def step_complete(self, *args):
+      return True
+
+  vendor = SimpleNamespace(_Monitor=Monitor)
+  calls = []
+  def trim():
+    calls.append(True)
+    if mode == 'error':
+      raise RuntimeError('allocator unavailable')
+    return 0
+
+  floor = trial.MEMORY_FLOOR
+  readings = iter([floor - (mode == m) for m in ('low_before', 'low_after', 'low_return')])
+  def stats(*args, **kwargs):
+    return {'VmRSS_bytes': 42} if args else {'MemAvailable_bytes': next(readings)}
+
+  monkeypatch.setattr('openpilot.tools.jetson.nexo_n16_diagnostics.meminfo_bytes', stats)
+  monkeypatch.setattr(memory, 'trim_glibc_heap', trim)
+  released = (256 << 20) - (mode == 'small_arena')
+  returned = allocator.install_late_trim(vendor, tmp_path, floor, lambda: {'glibc_free_arena_bytes': released})
+  monitor = vendor._Monitor()
+  monitor.phase_start('Determining refit engines', 'other', 1)
+  assert not calls
+  if mode != 'missing':
+    monitor.phase_start('Determining refit engines', 'Computing profile costs', 1)
+    if mode != 'low_return':
+      assert not monitor.step_complete('phase', 1)
+  with pytest.raises(RuntimeError, match='not verified'):
+    returned(True)
+  assert len(calls) == int(mode in ('low_after', 'low_return', 'error'))
+
+
+def test_late_trim_requires_opt3_and_live_guard(monkeypatch):
+  with pytest.raises(ValueError, match='Late trim'):
+    trial.trial(lambda: pytest.fail('invalid mode'), late_trim=True)
+  original = Path.is_file
+  monkeypatch.setattr(Path, 'is_file', lambda path: path == Path('/etc/nv_tegra_release') or original(path))
+  with pytest.raises(RuntimeError, match='Offroad'):
+    trial.trial(lambda: False, late_trim=True, **OPT3)
+
+
+def test_late_trim_terminal_summary_keeps_failure_and_preserves_original():
+  report = dict(state='failed', phase='tensorrt_engine_build', error='reserve', late_trim={'state': 'memory_guard'},
+                worker_result={'history': 'long'}, tactic_pressure={'largest_builder_jump': {'interval_ms': 519}},
+                gpu_inference_verified=False, production_activation_allowed=False)
+  short = trial.late_trim_summary(report)
+  assert short['state'] == 'failed' and short['error'] == 'reserve'
+  assert short['late_trim']['state'] == 'memory_guard' and short['largest_builder_jump']['interval_ms'] == 519
+  assert not short['gpu_inference_verified'] and not short['production_activation_allowed']
+  assert 'worker_result' not in short and report['worker_result']['history'] == 'long'

@@ -72,3 +72,85 @@ def glibc_sampler():
     return {'glibc_in_use_bytes': info.uordblks, 'glibc_mmap_bytes': info.hblkhd,
             'glibc_free_arena_bytes': info.fordblks}
   return sample
+
+
+def install_late_trim(vendor, stage, floor, sample_heap):
+  """One host-only intervention in a disposable Opt3 worker. Never free parser-owned weights."""
+  from pathlib import Path
+  import threading
+  import time
+  from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes, save_json
+  from openpilot.tools.jetson.nexo_n16_parser_memory import measure_heap_trim, trim_glibc_heap
+
+  if sample_heap is None or not isinstance(getattr(vendor, '_Monitor', None), type):
+    raise RuntimeError('Late trim requires glibc counters and the pinned TRT monitor')
+  once = threading.Lock()
+  stopped = threading.Event()
+  evidence = {'state': 'waiting_for_refit', 'native_return_observed': False,
+              'allocation_cause_confirmed': False, 'full_build_memory_savings_proven': False}
+  path = stage / 'late-trim.json'
+
+  def snapshot():
+    result = meminfo_bytes(Path('/proc/self/status'), ('VmRSS', 'RssAnon', 'RssFile'))
+    result.update(meminfo_bytes(fields=('MemAvailable', 'CmaFree')))
+    result.update(sample_heap())
+    result['monotonic_s'] = time.monotonic()
+    if result.get('MemAvailable_bytes', 0) < floor:
+      stopped.set()
+    return result
+
+  def guarded_trim():
+    if stopped.is_set():
+      raise RuntimeError('Memory reserve unavailable before late trim')
+    return trim_glibc_heap()
+
+  class Monitor(vendor._Monitor):
+    def phase_start(self, phase_name, parent_phase, num_steps):
+      super().phase_start(phase_name, parent_phase, num_steps)
+      if (phase_name != 'Determining refit engines' or parent_phase != 'Computing profile costs'
+          or not once.acquire(blocking=False)):
+        return
+      try:
+        evidence.update(state='refit_entered', refit_start_s=time.monotonic())
+        save_json(path, evidence)
+        # The parser probe did not help. Only try here, after the measured arena buildup.
+        if sample_heap()['glibc_free_arena_bytes'] < 256 * 1024**2:
+          raise RuntimeError('Insufficient free arena for the late trim hypothesis')
+        evidence['measurement'] = measure_heap_trim(snapshot=snapshot, trim=guarded_trim)
+        evidence['state'] = 'memory_guard' if stopped.is_set() else 'trim_measured'
+        save_json(path, evidence)
+      except Exception as exc:
+        # Do not propagate exceptions through TensorRT's callback boundary.
+        state = 'memory_guard' if stopped.is_set() else 'trim_aborted'
+        stopped.set()
+        evidence.update(state=state, error=str(exc)[:200])
+        try:
+          save_json(path, evidence)
+        except (OSError, ValueError):
+          pass
+
+    def phase_finish(self, phase_name):
+      if phase_name == 'Determining refit engines' and once.locked() and 'refit_finish_s' not in evidence:
+        evidence['refit_finish_s'] = time.monotonic()
+        try:
+          save_json(path, evidence)
+        except (OSError, ValueError):
+          stopped.set()
+      super().phase_finish(phase_name)
+
+    def step_complete(self, phase_name, step):
+      return not stopped.is_set() and super().step_complete(phase_name, step)
+
+  def returned(has_plan):
+    # Called synchronously before Carrot can save the timing cache or write the plan.
+    evidence.update(native_return_observed=True, native_return_s=time.monotonic(),
+                    plan_returned=has_plan, at_return=snapshot())
+    if stopped.is_set() and evidence['state'] == 'trim_measured':
+      evidence['state'] = 'memory_guard'
+    save_json(path, evidence)
+    if stopped.is_set() or evidence['state'] != 'trim_measured':
+      raise RuntimeError('Late trim or memory guard not verified before plan write')
+
+  save_json(path, evidence)
+  vendor._Monitor = Monitor
+  return returned
