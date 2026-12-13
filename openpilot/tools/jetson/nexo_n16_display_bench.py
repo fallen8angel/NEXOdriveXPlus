@@ -16,7 +16,7 @@ import time
 
 from openpilot.tools.jetson.comma_research_audit import pss_snapshot
 from openpilot.tools.jetson.nexo_n16_build_environment import SERVICES
-from openpilot.tools.jetson.nexo_n16_diagnostics import save_json
+from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes, save_json
 from openpilot.tools.jetson.nexo_n16_memory_admission import RUNTIME_FLOOR as MEMORY_FLOOR
 from openpilot.tools.jetson.nexo_n16_upstream_audit import ROOT
 from openpilot.tools.jetson.ssh_preflight import CommaGuard
@@ -26,10 +26,13 @@ DISPLAY = (XORG, BOOT, HUD)
 UNIT = 'nexo-n16-display-bench'
 PROFILE = 'lean-relay-v1'
 HISTORY = 'nexo-n16-display-lean'
-SERVER_PROFILE = 'pause-jetlink-v1'
-SERVER_HISTORY = 'nexo-n16-display-jetlink'
+SERVER_PROFILE = 'pause-jetlink-v2'
+SERVER_HISTORY = 'nexo-n16-display-jetlink-v2'
 WITH_SERVER = (SERVER, *DISPLAY)
 SETTLE_SAMPLES = 7
+EXTRA_SAMPLES = 8
+EXTRA_MS = 20_000
+TRACE_FIELDS = ('MemFree', 'AnonPages', 'Cached', 'CmaFree', 'Shmem', 'SUnreclaim', 'SwapFree', 'Dirty', 'Writeback')
 MAX_SPREAD = 4 * 1024**2
 ARM = '/run/' + UNIT + '/armed'
 MODULE = 'openpilot.tools.jetson.nexo_n16_display_bench'
@@ -214,23 +217,55 @@ def evaluate(report):
           'target_observed': min(quiet) >= report['target_bytes']}
 
 
-def settled(report, phase='display_paused'):
-  # Fixed final window. No best-of selection or credit for group charges.
+def stability_issue(values):
+  # Two overlapping three-sample windows. Bound their union as well.
+  tail = values[-4:]
+  if max(tail) - min(tail) > MAX_SPREAD:
+    return 'spread_over_4MiB'
+  if all(a > b for a, b in zip(tail, tail[1:], strict=False)):
+    return 'continuous_decline'
+  return None
+
+
+def stability(report, phase):
   pause = report[phase]
   history = pause.get('timeline', [])
-  if len(history) != SETTLE_SAMPLES:
-    return False
+  adaptive = report.get('profile') == SERVER_PROFILE
+  limit = SETTLE_SAMPLES + (EXTRA_SAMPLES if adaptive else 0)
+  if not SETTLE_SAMPLES <= len(history) <= limit:
+    return 'sample_count'
   values = [row['available_bytes'] for row in history]
-  return (all(type(n) is int and n >= MEMORY_FLOOR for n in values)
-          and values[-3:] == pause['available_bytes']
-          and max(values[-3:]) - min(values[-3:]) <= MAX_SPREAD)
+  if not all(type(n) is int and n >= MEMORY_FLOOR for n in values):
+    return 'memory_floor'
+  if values[-3:] != pause['available_bytes']:
+    return 'tail_mismatch'
+  if not adaptive:
+    return 'spread_over_4MiB' if max(values[-3:]) - min(values[-3:]) > MAX_SPREAD else None
+  times = [row['elapsed_ms'] for row in history]
+  if any(type(t) is not int or t < 0 for t in times) or times != sorted(times):
+    return 'invalid_timestamps'
+  if times[-1] - times[SETTLE_SAMPLES - 1] > EXTRA_MS:
+    return 'settle_timeout'
+  return stability_issue(values)
 
 
 def admission(report, pause_server):
   result = evaluate(report)
-  result['settled'] = settled(report) and (not pause_server or settled(report, 'server_paused'))
+  phases = ('display_paused', 'server_paused') if pause_server else ('display_paused',)
+  reasons = [f'{phase}:{issue}' for phase in phases if (issue := stability(report, phase))]
+  result['settled'] = not reasons
+  if pause_server:
+    tail = report['server_paused']['timeline'][-4:]
+    if tail:
+      result['shortfall_bytes'] = max(0, report['target_bytes'] - min(r['available_bytes'] for r in tail))
+      result['target_observed'] = result['shortfall_bytes'] == 0
   result['gain_confirmed'] = (result['gain_lower_bound_bytes'] > 0 and
                               (not pause_server or result['server_gain_lower_bound_bytes'] > 0))
+  if not result['target_observed']:
+    reasons.append(f"target_shortfall_bytes={result['shortfall_bytes']}")
+  if not result['gain_confirmed']:
+    reasons.append('gain_unconfirmed')
+  result['admission_issues'] = reasons
   return result
 
 
@@ -312,6 +347,9 @@ class Bench:
   def sample(self, name, paused):
     from openpilot.tools.jetson.nexo_n16_trt_trial import mem_available
     count = SETTLE_SAMPLES if paused else 3
+    adaptive = self.pause_server and name in ('display_paused', 'server_paused')
+    if adaptive:
+      count += EXTRA_SAMPLES
     started = time.monotonic()
     timeline = []
     for index in range(count):
@@ -327,6 +365,15 @@ class Bench:
       if available < MEMORY_FLOOR:
         raise RuntimeError('Memory reserve lost')
       timeline.append({'elapsed_ms': round(1000 * (time.monotonic() - started)), 'available_bytes': available})
+      if adaptive:
+        timeline[-1]['host_bytes'] = meminfo_bytes(fields=TRACE_FIELDS)
+        if len(timeline) >= SETTLE_SAMPLES:
+          extra_ms = timeline[-1]['elapsed_ms'] - timeline[SETTLE_SAMPLES - 1]['elapsed_ms']
+          issue = stability_issue([r['available_bytes'] for r in timeline])
+          if not issue or extra_ms >= EXTRA_MS:
+            break
+          if len(timeline) == SETTLE_SAMPLES:
+            print(f'{name}: {issue}, extending observation by up to {EXTRA_MS // 1000}s', flush=True)
       if index + 1 < count:
         time.sleep(1)
     values = [point['available_bytes'] for point in timeline[-3:]]
@@ -337,6 +384,15 @@ class Bench:
     if paused:
       self.report[name].update(timeline=timeline, final_spread_bytes=max(values) - min(values),
                                change_since_first_bytes=statistics.median(values) - timeline[0]['available_bytes'])
+    if adaptive:
+      tail = [r['available_bytes'] for r in timeline[-4:]]
+      start, end = timeline[0]['host_bytes'], timeline[-1]['host_bytes']
+      self.report[name]['stability'] = {
+        'extra_samples': len(timeline) - SETTLE_SAMPLES,
+        'spread_bytes': max(tail) - min(tail), 'net_change_bytes': tail[-1] - tail[0],
+        'host_delta_bytes': {key: end[key] - start[key] for key in end if key in start},
+        'cause_confirmed': False,
+      }
     if name in ('before', 'display_paused'):
       self.report[name]['retained_services'] = {
         unit: {'charge_bytes': rows[unit]['MemoryCurrent'], 'main_process_bytes': footprint(int(rows[unit]['MainPID']))}
@@ -347,9 +403,24 @@ class Bench:
   @contextmanager
   def window(self, target, release, config):
     self.release, self.config = release, config
-    if self.build and (self.proof.is_symlink() or not self.proof.is_file()
-                       or not eligible(json.loads(self.proof.read_text()), target, self.pause_server)):
-      raise RuntimeError('Requires same-boot measured headroom and confirmed recovery')
+    if self.build:
+      if self.proof.is_symlink() or not self.proof.is_file():
+        raise RuntimeError('Missing safe same-boot measurement. Run --measure first')
+      proof = json.loads(self.proof.read_text())
+      if not eligible(proof, target, self.pause_server):
+        if proof.get('identity') != self.report['identity']:
+          raise RuntimeError('Requires same-boot measurement on the current release')
+        if proof.get('target_bytes') != target:
+          raise RuntimeError('Memory target changed. Repeat measurement')
+        if proof.get('state') != 'restored' or proof.get('control_unchanged') is not True:
+          raise RuntimeError('Recovery or service continuity unconfirmed')
+        if self.pause_server and not all(proof.get(k) is True for k in ('network_unchanged', 'listener_stopped', 'listener_restored')):
+          raise RuntimeError('Network continuity or TCP 5599 recovery unconfirmed')
+        if (proof.get('profile') != self.report['profile'] or proof.get('mode') != 'measure'
+            or ('server_paused' in proof) != self.pause_server):
+          raise RuntimeError('Measurement profile mismatch')
+        issues = admission(proof, self.pause_server)['admission_issues']
+        raise RuntimeError('Invalid measurement: ' + (', '.join(issues) or 'inconsistent samples'))
     self.report.update(target_bytes=target, state='baseline')
     initial = units()
     if self.pause_server:
@@ -390,7 +461,7 @@ class Bench:
       save_json(self.path, self.report)
       self.holding = True
       if self.build and (not self.report['settled'] or not self.report['gain_confirmed'] or not self.report['target_observed']):
-        raise RuntimeError('Measured display gain or memory insufficient. No build')
+        raise RuntimeError('Live memory insufficient or unstable. No build: ' + ', '.join(self.report['admission_issues']))
       self.check()
       yield
       completed = True
@@ -453,6 +524,8 @@ def summary(report):
       out[name] = {'min_mib': round(min(stage['available_bytes']) / 2**20, 2),
                    'pss_mib': {role: round(values['Pss']/2**20, 2) if values.get('Pss') is not None else None
                                for role, values in stage['process_bytes'].items()}}
+      if 'stability' in stage:
+        out[name]['stability'] = stage['stability']
       if 'listener_present' in stage:
         out[name].update(server_pid=stage['server_pid'], listener_present=stage['listener_present'])
       if 'timeline' in stage:

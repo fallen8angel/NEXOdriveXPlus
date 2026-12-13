@@ -484,3 +484,64 @@ def test_server_must_restart_in_display_only(monkeypatch):
   raw += ' NEXO_JETLINK_DISPLAY_ONLY=0'
   with pytest.raises(RuntimeError):
     b.verify_server_config()
+
+
+@pytest.mark.parametrize('scenario', ['settles', 'drifting', 'disconnect', 'floor', 'timeout'])
+def test_jetlink_extended_window(server_rig, scenario, monkeypatch):
+  rig = server_rig
+  # First seven values are from 2c0caae on the detached Jetson. Extensions are synthetic.
+  first = [7014.86, 7015.52, 7014.86, 7016.14, 7016.11, 7011.03, 7008.95]
+  readings = first + ([7008 - i/4 for i in range(8)] if scenario == 'drifting' else [7008.5, 7008.8, 7008.9])
+  original = trial.mem_available
+  tick = 0
+
+  def sample():
+    if rig.rows[b.SERVER]['MainPID'] != '0':
+      return original()
+    if tick >= 7 and scenario == 'floor':
+      return 2**31 - 1
+    return round(readings[tick] * MIB)
+
+  def sleep(_):
+    nonlocal tick
+    if rig.rows[b.SERVER]['MainPID'] == '0':
+      tick += 1
+      if tick == 7 and scenario == 'disconnect':
+        rig.allowed = False
+
+  monkeypatch.setattr(trial, 'mem_available', sample)
+  monkeypatch.setattr(b.time, 'sleep', sleep)
+  monkeypatch.setattr(b.time, 'monotonic', lambda: tick + (21 if tick >= 7 and scenario == 'timeout' else 0))
+  monkeypatch.setattr(b, 'meminfo_bytes', lambda **kw: {'Cached_bytes': tick * MIB})
+  bench = b.Bench(False, pause_server=True)
+  if scenario in ('disconnect', 'floor'):
+    with pytest.raises(RuntimeError, match='reserve lost'):
+      bench.run()
+    assert not b.eligible(bench.report, TARGET, True)
+  else:
+    assert bench.run()
+    report = bench.report
+    trace = report['server_paused']['stability']
+    assert trace['host_delta_bytes']['Cached_bytes'] == tick * MIB
+    assert trace['cause_confirmed'] is False
+    assert report['ready_for_build_check'] is (scenario == 'settles')
+    if scenario == 'settles':
+      assert trace['extra_samples'] == 2
+      tick = 0  # Build admission starts a separate live observation.
+      with b.Bench(True, pause_server=True).window(TARGET, rig.root / 'current', b'{}'):
+        assert b.matches(rig.rows, b.WITH_SERVER)
+    else:
+      reason = 'continuous_decline' if scenario == 'drifting' else 'settle_timeout'
+      assert trace['extra_samples'] == (8 if scenario == 'drifting' else 1)
+      rig.actions.clear()
+      with pytest.raises(RuntimeError, match=reason):
+        with b.Bench(True, pause_server=True).window(TARGET, rig.root / 'current', b'{}'):
+          pytest.fail('unsafe entry')
+      assert not rig.actions
+  assert b.matches(rig.rows, ()) and not rig.armed
+
+
+def test_settle_exact_boundaries():
+  assert b.stability_issue([0, 4*MIB, 1, 2]) is None
+  assert b.stability_issue([0, 4*MIB + 1, 1, 2]) == 'spread_over_4MiB'
+  assert b.stability_issue([4, 3, 2, 1]) == 'continuous_decline'
