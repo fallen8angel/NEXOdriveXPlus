@@ -189,3 +189,54 @@ fallen8angel/openpilot master 4f3eb3f8fe76d8359ff7c14a57489bf269998250
 (openpilot/selfdrive/modeld/modeld.py, tinygrad input views and state queues).
 NEXO already validates the staged file. The tinygrad runtime has different
 buffer ownership. Jetlink references above use the original MIT sources.
+
+## One-variable Carrot tactic comparison on the 2019 NEXO FE bench
+
+Baseline NEXO 62e04082a80a91013ff2bc0c04eb18a576cfb84f used the checked
+N16 handoff. The 243-sample capture reached the 2 GiB guard at 2,136,838,144
+available bytes. The 23 PSS samples labelled Measuring tactic time gained
+2,527,375,360 anonymous bytes. The first retained zero-CMA observation
+still had 2,481,676,288 bytes available. Neither the allocation owner nor
+the full-build peak was established. Jetlink and HUD were charged 31,887,360
+bytes together in a separate idle snapshot. This is not guaranteed free
+space. No timing seed was observed.
+
+Reviewed MIT Jetlink sources, read-only
+
+- ajouatom/openpilot abac23f644877876285a57631674ade5e901f77e, signed nav
+  runtime, and carrot-wip a5350e34cadd2ac5c599178f620c801cc373a731.
+  tools/jetlink/update_host.py requires stopped inference and HUD before
+  activation. tools/jetlink/probe_release.py checks three recurrent frames.
+  third_party/jetlink/jetlink/server/backends/trt/build.py defaults to
+  optimization level 3, FP16 on TRT 10 and a dynamic workspace ceiling.
+  The deployment report was added in 8c5b317348a7b8f3d565b675a57664680890f4db.
+  Its exact board RAM, warm-cache state and build peak are unknown.
+- ajouatom/carrot-jetson main d0dc96fa32410403dfb2fefff3e2909c11ec109b,
+  same reviewed build.py blob 94bdb94b1a5d01ba2d3076618d15049d5f6c44ef.
+  Reuse that installed builder. Do not run the operational updater as a test.
+
+Read the comparison with the installed venv and current release on Jetson
+
+    python -B -m openpilot.tools.jetson.nexo_n16_build_host --environment
+
+One explicit Offroad experiment on a disconnected bench, external AI off.
+Requires the saved opt0 failure and timeline plus the verified prepatch.
+An existing opt3 result or timeline stops another run. Do not clear receipts.
+
+    python -B -m openpilot.tools.jetson.nexo_n16_trt_trial \
+      --comma-ssh comma@192.168.100.127 \
+      --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519 \
+      --whole-carrot-probe --split-builder --whole-lean-builder --whole-lean-opt3 \
+      --workspace-mib 256 --optimization-level 3 --tactic-dram-mib 256 \
+      --whole-no-compilation-cache --reuse-checked-prepatch --whole-memory-wait-s 120 --samples 3
+
+Only optimization level changes among builder settings. Test whether the
+upstream search strategy changes the observed memory trajectory. It can
+also increase memory or time. No automatic boot build, service stop,
+operating cache reuse, model selection or guard changes. Inspect
+cache/nexo-n16-whole-lean-opt3-{result,memory}.json. Optional glibc
+mallinfo2 counters describe allocator activity, not residency or CUDA
+ownership. Do not add those counters to PSS or MemAvailable. The labels
+are sampled, not exact tactic boundaries. Two interrupted runs do not
+establish savings. A plan and three finite constant-input calls still
+require a separate 140-frame recurrent parity study before further work.
