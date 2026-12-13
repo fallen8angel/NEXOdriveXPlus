@@ -646,6 +646,65 @@ def software_preflight(release):
       raise RuntimeError('Candidate software preflight failed: ' + detail) from error
 
 
+def ensure_candidate_research(data, root, uid, gid, *, parent_uid=0):
+  """Provision only the fixed private research sibling of runtime.
+
+  Called by the existing root installer after protected storage validation.
+  Never repair/chown an existing directory, follow a link, or change DATA
+  ownership, the live runtime or any existing research files.
+  """
+  name = 'nexo-n16-candidate-research'
+  flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+  parent = os.open(data, flags)
+  try:
+    identity = os.fstat(parent)
+    if (identity.st_uid != parent_uid or identity.st_mode & 0o022
+        or identity.st_dev != root.stat().st_dev):
+      raise ValueError('Research DATA parent ownership or filesystem differs')
+    created = False
+    try:
+      os.mkdir(name, mode=0o700, dir_fd=parent)
+      created = True
+    except FileExistsError:
+      pass
+    fd = os.open(name, flags, dir_fd=parent)
+    try:
+      before = os.fstat(fd)
+      if before.st_dev != identity.st_dev:
+        raise ValueError('Research directory escapes DATA filesystem')
+      if created:
+        if before.st_uid != os.geteuid() or before.st_mode & 0o077:
+          raise ValueError('New research directory identity differs')
+        os.fchmod(fd, 0o700)
+        os.fchown(fd, uid, gid)
+        os.fsync(fd)
+      after = os.fstat(fd)
+      named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+      if (after.st_uid != uid or after.st_gid != gid
+          or stat.S_IMODE(after.st_mode) != 0o700
+          or not os.path.samestat(after, named)):
+        raise ValueError('Existing research directory is unsafe; no ownership repair attempted')
+      if created:
+        os.fsync(parent)
+      return {'state': 'ready', 'created': created, 'uid': uid, 'gid': gid, 'mode': '0700'}
+    finally:
+      os.close(fd)
+  finally:
+    os.close(parent)
+
+
+def provision_candidate_research():
+  # Optional research must not block a normal HUD installation. Refuse
+  # unsafe pre-existing paths without changing them and report separately.
+  try:
+    account = pwd.getpwnam('jetlink')
+    result = ensure_candidate_research(DATA, ROOT, account.pw_uid, account.pw_gid)
+  except (OSError, ValueError, KeyError) as error:
+    result = {'state': 'unavailable', 'error': f'{type(error).__name__}: {error}'[:300]}
+  print('NEXO_CANDIDATE_RESEARCH ' + json.dumps(result, sort_keys=True), flush=True)
+  return result
+
+
 def install(bundle, sha256, ncm=None, check_only=False):
   storage_guard()
   display_only = ncm is not None and ncm.get('display_only') is True
@@ -715,6 +774,10 @@ def install(bundle, sha256, ncm=None, check_only=False):
       candidate.chmod(0o755)
       os.rename(candidate, release)
       sync_dir(release.parent)
+  if display_only:
+    # This is intentionally after check_only returned and after the checksummed
+    # package/ABI preflight, but before any service stop or model switch.
+    provision_candidate_research()
   if previous == release and (helper is None or helper.load(ROOT) == ncm):
     print('NEXO_ALREADY_INSTALLED', marker['source_commit'], flush=True)
     return

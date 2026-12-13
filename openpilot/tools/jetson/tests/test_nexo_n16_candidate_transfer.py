@@ -124,6 +124,7 @@ def protected_fixture(tmp_path, monkeypatch, inventory):
   (root / 'updates').mkdir(parents=True)
   (root / 'cache').mkdir()
   (root / 'current').mkdir()
+  (data / 'nexo-n16-candidate-research').mkdir(mode=0o700)
   (root / 'updates/nexo-ncm.json').write_text(json.dumps({'display_only': True, 'transport': 'ncm-tcp'}))
   bundle = tmp_path / 'private.n16'
   transfer.pack(directory, bundle, pin)
@@ -150,3 +151,12 @@ def test_intake_corruption_leaves_no_published_folder(protected_fixture):
   with pytest.raises(ValueError, match='payload SHA256'):
     transfer.receive(bundle, 'input-test', lambda: True, root, data)
   assert not list((data / 'nexo-n16-candidate-research').iterdir())
+
+
+def test_missing_provisioned_directory_is_not_created(protected_fixture):
+  data, root, bundle = protected_fixture
+  base = data / 'nexo-n16-candidate-research'
+  base.rmdir()
+  with pytest.raises(RuntimeError, match='not provisioned'):
+    transfer.receive(bundle, 'input-test', lambda: True, root, data)
+  assert not base.exists()

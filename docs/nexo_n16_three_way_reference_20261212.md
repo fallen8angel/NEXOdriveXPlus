@@ -958,3 +958,31 @@ verified by this change. A later explicitly approved disconnected
 single-candidate experiment is still required. No cache sharing between
 candidate and whole-model profiles is authorized; actual tactic hit
 counts, compatibility and full-model memory reduction remain unproven.
+
+
+### Protected research directory provisioning
+
+The installed 541bb7d8c63668fd7e2c0608d6af5777d245f2e3 device
+inspection established Python 3.10.12, jetlink UID/GID 1000, protected
+read-only system, 416 GiB reported DATA free and MemAvailable 7099012
+kB. /run/carrot-data is root:root 0755, and jetlink cannot write there.
+The runtime cache is separately writable by jetlink. Do not widen the
+DATA parent's permissions or move the research files into the runtime.
+
+The existing privileged protected display-only installer provisions
+only /run/carrot-data/nexo-n16-candidate-research, after storage checks
+and package/ABI validation, never during check-only. It opens the trusted
+parent and child with no-follow directory descriptors, checks same
+filesystem, and creates the new directory as jetlink:jetlink 0700.
+Existing correct directories are preserved without chmod/chown; unsafe
+existing entries are refused, not repaired. Optional research failure
+is reported by NEXO_CANDIDATE_RESEARCH without disabling the ordinary
+HUD installation. The directory persists on DATA across boots; no new
+boot service, privilege elevation route, or root permission for the
+GPU worker is added. Transfer and supervisor now require the preexisting
+private directory and verify its owner/group/mode. Candidate preparation
+and intake remain CPU-only; the GPU path is unchanged. Hosted Python 3.10
+contract tests complement existing Python 3.12 HUD recovery checks.
+Real hardware permission verification after the next update is still
+required; the actual private candidate transfer and GPU cache trial are
+not part of this patch.
