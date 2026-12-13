@@ -805,3 +805,50 @@ rejections. Each standalone graph still passes the full ONNX checker.
 The Light2 default rejection is unchanged. The real hosted extraction
 must succeed again before merging; no timing cache or memory saving is
 established by this correction.
+
+
+### Private candidate cache handoff contract
+
+PR #251 job 151055391145 established 41 passing CPU fixtures and the
+actual official graph with one local function, zero sparse initializers,
+57 Conv, 45 Gemm, 188 MatMul. The 12 candidates represent 166
+shape-matching nodes and total 24279731 bytes. Metadata artifact
+16673340966 contains JSON only; the actual candidate ONNX files were
+removed, so a separate x86 extraction is still required for GPU research.
+The installed 88dd714d39750c3986f8312b7d46f78a275a7a2c version was
+verified on both devices with the checked model SHA unchanged.
+
+The new nexo_n16_candidate_cache.py isolates the next worker contract:
+verify an independently pinned inventory, choose exactly one candidate,
+match all eight existing runtime identity fields, match the loaded
+vendor builder blob, and bind the private cache to N16 source/patched
+hashes, candidate hash, inventory hash and exact Opt3 FP16 profile.
+Reuse carrot_external_timing.build_cached (strict set_timing_cache,
+ignore_mismatch=False), the existing verified copy routine and
+bounded_vendor_builder (256 MiB workspace/tactic, one thread, zero aux,
+compilation cache disabled). The latest read-only carrot-wip
+960874fd24a3322ffaa232f537b86d7abf04fa46 build.py
+cd750be7aa5fa4639451d03346f1797950458270 still uses the upstream cache
+load/save API; the installed pinned MIT vendor blob
+94bdb94b1a5d01ba2d3076618d15049d5f6c44ef is retained. A cold or warm
+candidate uses a fresh scratch directory, returns only private cache
+evidence, deletes its temporary plan and sidecar, and never loads a plan
+or uses a production cache. Candidate cache size is bounded to 32 MiB.
+Cold/warm comparisons require matching identity, exact cold seed SHA,
+complete independent guard and memory evidence, and initial headroom
+within 32 MiB. Sampled memory drop is not a peak guarantee.
+
+This PR deliberately adds no runnable hardware command or automatic
+trial integration. Before calling the internal worker, integrate and
+test the existing external Offroad supervisor, continuous 2 GiB guard,
+timeout, process-group termination, cleanup and protected path checks;
+a phase callback alone cannot interrupt native TensorRT. Regenerate
+the candidates from the pinned model on x86, review the inventory
+digest, and use a matching isolated Orin runtime. CPU mock tests
+exercise the handoff, mismatch rejection and comparison math only.
+Neither GPU timing-cache generation nor measured memory reduction has
+occurred. No Light2 seed, cache transfer, whole-model build, STRIP_PLAN
+modification, driver-monitoring change or vehicle activation is allowed
+by this PR. The candidate profile does not use STRIP_PLAN; cache
+compatibility with the separate whole-model stripped profile remains
+unproven.
