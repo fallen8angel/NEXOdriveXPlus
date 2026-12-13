@@ -74,7 +74,7 @@ def glibc_sampler():
   return sample
 
 
-def install_late_trim(vendor, stage, floor, sample_heap, *, sample_finish=False):
+def install_late_trim(vendor, stage, floor, sample_heap, *, sample_finish=False, pressure_trim=False):
   """One host-only intervention in a disposable Opt3 worker. Never free parser-owned weights."""
   from pathlib import Path
   import threading
@@ -107,11 +107,34 @@ def install_late_trim(vendor, stage, floor, sample_heap, *, sample_finish=False)
   class Monitor(vendor._Monitor):
     def phase_start(self, phase_name, parent_phase, num_steps):
       super().phase_start(phase_name, parent_phase, num_steps)
-      if (phase_name != 'Determining refit engines' or parent_phase != 'Computing profile costs'
-          or not once.acquire(blocking=False)):
+      refit = phase_name == 'Determining refit engines' and parent_phase == 'Computing profile costs'
+      timing = pressure_trim and phase_name == 'Measuring tactic time' and parent_phase == 'Evaluating tactic times'
+      if not refit and not timing:
         return
       try:
-        evidence.update(state='refit_entered', refit_start_s=time.monotonic())
+        now = time.monotonic()
+        if refit:
+          evidence.setdefault('refit_start_s', now)
+        elif not once.locked():
+          if now - getattr(self, '_last_pressure_check', -1) < 0.25:
+            return
+          self._last_pressure_check = now
+          if sample_heap()['glibc_free_arena_bytes'] < 256 * 1024**2:
+            return
+          available = meminfo_bytes(fields=('MemAvailable',)).get('MemAvailable_bytes', 0)
+          if available < floor:
+            stopped.set()
+            evidence.update(state='memory_guard')
+            save_json(path, evidence)
+            return
+          if available >= 3 * 1024**3:
+            return
+        if not once.acquire(blocking=False):
+          if refit and pressure_trim:
+            save_json(path, evidence)
+          return
+        evidence.update(state='refit_entered' if refit else 'tactic_trim_entered',
+                        trim_trigger=phase_name, trim_start_s=now)
         save_json(path, evidence)
         # The parser probe did not help. Only try here, after the measured arena buildup.
         if sample_heap()['glibc_free_arena_bytes'] < 256 * 1024**2:
@@ -130,7 +153,7 @@ def install_late_trim(vendor, stage, floor, sample_heap, *, sample_finish=False)
           pass
 
     def phase_finish(self, phase_name):
-      if phase_name == 'Determining refit engines' and once.locked() and 'refit_finish_s' not in evidence:
+      if phase_name == 'Determining refit engines' and 'refit_start_s' in evidence and 'refit_finish_s' not in evidence:
         evidence['refit_finish_s'] = time.monotonic()
         try:
           if sample_finish:

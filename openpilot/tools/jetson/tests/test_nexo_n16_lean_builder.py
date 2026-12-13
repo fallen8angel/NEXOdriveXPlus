@@ -71,9 +71,10 @@ def test_lean_builder_requires_fresh_offroad_state(monkeypatch):
                 split_builder=True, workspace_mib=256)
 
 
-@pytest.mark.parametrize(('level', 'late', 'strip'), [(0, False, False), (3, False, False), (3, True, False), (3, True, True)])
+@pytest.mark.parametrize(('level', 'late', 'strip', 'trace'), [
+  (0, False, False, False), (3, False, False, False), (3, True, False, False), (3, True, True, False), (3, True, True, True)])
 @pytest.mark.parametrize('available', [trial.MEMORY_FLOOR - 1, trial.MEMORY_FLOOR])
-def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, available, level, late, strip):
+def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, available, level, late, strip, trace):
   """Run the real vendor build.py against fake TensorRT and a private tiny file."""
   from openpilot.tools.jetson import nexo_n16_parser_memory as memory
   from openpilot.tools.jetson.nexo_n16_upstream_audit import BLOBS, blob_id
@@ -96,7 +97,13 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
       pass
   trt.Logger = Logger
   calls = []
+  from openpilot.tools.jetson import nexo_n16_tactic_trace as tt
+  shared = tt.counters() if trace else None
+  trt.IGpuAllocator = object
+  monkeypatch.setattr(tt, 'jetlink_runtime', lambda: SimpleNamespace(malloc=lambda size: 4096, free=lambda ptr: None))
   class Builder(trt.Builder):
+    gpu_allocator = None
+
     def build_serialized_network(self, network, config):
       assert self.max_threads == 1 and config.max_aux_streams == 0
       assert config.get_flag(trt.BuilderFlag.FP16)
@@ -108,6 +115,11 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
       assert config.builder_optimization_level == level
       assert config.get_memory_pool_limit(trt.MemoryPoolType.TACTIC_DRAM) == 256 << 20
       config.progress_monitor.phase_start('Measuring tactic time', 'Evaluating tactic times', 2)
+      assert (self.gpu_allocator is not None) is trace
+      if trace:
+        ptr = self.gpu_allocator.allocate(123, 256, 0)
+        assert ptr == 4096 and self.gpu_allocator.deallocate(ptr)
+        config.progress_monitor.phase_finish('Measuring tactic time')
       if late:
         for _ in range(2):
           config.progress_monitor.phase_start('Determining refit engines', 'Computing profile costs', 3)
@@ -131,7 +143,7 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
   monkeypatch.setattr(vendor, 'device_tag', lambda: 'mock')
   monkeypatch.setattr(trial, '_vendor_builder', lambda release: vendor)
   monkeypatch.setattr(memory, 'builder_memory_snapshot', lambda: {'MemAvailable_bytes': available})
-  status = {'lean_builder': True, 'checked_prepatch_reused': True, 'late_trim_requested': late, 'strip_refit_requested': strip}
+  status = {'lean_builder': True, 'checked_prepatch_reused': True, 'late_trim_requested': late, 'strip_refit_requested': strip, 'tactic_trace_requested': trace}
   if late:
     from openpilot.tools.jetson import nexo_n16_host_allocator as allocator
     monkeypatch.setattr(allocator, 'glibc_sampler', lambda: lambda: {'glibc_in_use_bytes': 1024, 'glibc_free_arena_bytes': 320 << 20})
@@ -141,7 +153,7 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
   plan = tmp_path / 'test.plan'
   def build():
     trial._build_whole_plan(tmp_path, tmp_path, plan, checked[1], 256 << 20, level, True, 256, status,
-                            isolated=True, no_compilation_cache=True)
+                            isolated=True, no_compilation_cache=True, trace=shared)
   if available < trial.MEMORY_FLOOR:
     with pytest.raises(RuntimeError, match='below 2 GiB'):
       build()
@@ -161,6 +173,9 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
     else:
       assert calls == ['parse', 'serialize']
       assert not (tmp_path / 'late-trim.json').exists()
+    if trace:
+      assert status['trt_requests']['tactic_requested_bytes'] == 123
+      assert status['trt_requests']['live_bytes'] == 0
     assert status['effective_optimization_level'] == level
     event = trial.read_report(tmp_path / 'trt-subphase.json')
     assert event['name'] == 'Measuring tactic time'
