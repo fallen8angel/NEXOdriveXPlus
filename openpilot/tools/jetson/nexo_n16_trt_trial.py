@@ -3,7 +3,8 @@
 Uses the pinned Carrot builder without modifying its installed files. Supplies
 the stateful-image UINT8->FP16 ONNX patch from the newer Carrot implementation
 IN THIS WORKER PROCESS ONLY. The N16 source, live modeld, CAN, HUD, engine
-cache, last-loaded.json, services and release selection are never changed.
+cache, last-loaded.json and release selection are never changed. Only the
+separate display bench can provide a supervised temporary service window.
 
 A successful synthetic inference is *not* vehicle accuracy or driving approval.
 """
@@ -18,7 +19,7 @@ import multiprocessing
 import os
 import re
 from pathlib import Path
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import shutil
 import signal
 import sys
@@ -577,7 +578,7 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
              carrot_builder_profile: bool = False, whole_carrot_probe: bool = False,
              parser_memory_probe: bool = False, no_compilation_cache: bool = False,
              reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, lean_builder: bool = False,
-             late_trim: bool = False, strip_refit: bool = False, trace=None, pressure_trim=False, headroom=False):
+             late_trim: bool = False, strip_refit: bool = False, trace=None, pressure_trim=False, headroom=False, whole_replay=False):
   os.setsid()
   if tactic_dram_mib is not None:
     os.environ.setdefault('CUDA_MODULE_LOADING', 'LAZY')
@@ -820,6 +821,9 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
                   input_count=len(input_shapes), output_count=len(output_shapes),
                   input_dtypes={k: str(engine.inputs[k].dtype) for k in input_shapes},
                   model_sha256=MODEL_SHA, note='Synthetic zeros only. No real NEXO camera or numerical accuracy comparison.')
+    if whole_replay:
+      from openpilot.tools.jetson.nexo_n16_whole_replay import capture
+      capture(engine, stage, spec, status)
   except BaseException as error:
     status.update(state='failed', error=f'{type(error).__name__}: {error}'[:1000])
   finally:
@@ -894,7 +898,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, external_frames=None, external_tactic128=False,
           external_parser_only=False, external_cache_mode=None, external_plan=None, external_donor_seed=None,
           lean_builder: bool = False, lean_opt3: bool = False, late_trim: bool = False, strip_refit: bool = False,
-          tactic_trace: bool = False, pressure_trim: bool = False, driver_trace: bool = False, headroom: bool = False):
+          tactic_trace: bool = False, pressure_trim: bool = False, driver_trace: bool = False, headroom: bool = False, display_window=None):
   if headroom and (type(memory_wait_s) is not int or memory_wait_s < 5):
     raise ValueError('Headroom comparison requires --whole-memory-wait-s between 5 and 120')
   if (type(tactic_trace) is not bool or type(pressure_trim) is not bool
@@ -1041,15 +1045,19 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
   lockpath = cache / 'nexo-engine-preparation.lock'
   if lockpath.is_symlink():
     raise RuntimeError('Unsafe engine lock')
-  with lockpath.open('a+b') as lock:
+  with lockpath.open('a+b') as lock, ExitStack() as windows:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     admission = None
+    if display_window is not None and not headroom:
+      raise ValueError('Display bench requires guarded headroom mode')
     if tactic_trace:
       from openpilot.tools.jetson.nexo_n16_upstream_audit import check_tactic_trace
       from openpilot.tools.jetson.nexo_n16_tactic_trace import counters, eligible_trim, largest_drop, observe, paired_sample, read_counts
       baseline = check_tactic_trace(cache, pressure_trim, driver_trace, headroom)
       if headroom:
         from openpilot.tools.jetson.nexo_n16_build_environment import bench_snapshot, compare_services
+        if display_window is not None:
+          windows.enter_context(display_window(baseline['target_bytes'], release, config))
         before_services = bench_snapshot()
       if driver_trace:
         from openpilot.tools.jetson.nexo_n16_driver_trace import reclaim_supervisor
@@ -1072,10 +1080,12 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       if MEMORY_FLOOR != RUNTIME_FLOOR:
         raise RuntimeError('N16 memory reserve contract changed')
       if on_progress:
-        on_progress('N16 memory admission: observing natural headroom; no services or caches changed')
+        on_progress('N16 memory admission: checking available RAM')
       start_target = baseline['target_bytes'] if headroom else START_MIN
       admission = wait_for_reserve(getattr(guard, 'live_state', guard), memory_wait_s,
                                    on_progress=on_progress, **({'target': start_target} if headroom else {}))
+      if display_window is not None:
+        admission.update(services_changed=True, display_bench=True)
       if admission['status'] != 'start_reserve_observed':
         return blocked_report(admission)
       if ((ROOT / 'current').resolve() != release
@@ -1361,6 +1371,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                                  + ((True, True, True) if host_arena_bound else (True, True) if reuse_checked_prepatch else (True,) if no_compilation_cache else ()) if whole_carrot_probe
                                  else (True,) if carrot_builder_profile else ()),
         **({'kwargs': {'lean_builder': True, 'late_trim': late_trim, 'strip_refit': strip_refit,
+                        **({'whole_replay': True} if display_window is not None else {}),
                         **({'trace': trace, 'pressure_trim': pressure_trim, 'headroom': headroom} if tactic_trace else {})}} if lean_builder else {}))
     try:
       if detach_short:
@@ -1387,13 +1398,34 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           or (ROOT / 'updates/nexo-ncm.json').read_bytes() != config or mem_available() < START_MIN
           or shutil.disk_usage(cache).free < disk_required):
         raise RuntimeError('External candidate entry safety or resource reserves changed')
+      if display_window is not None and (checked_state() is not True or mem_available() < start_target
+                                         or shutil.disk_usage(cache).free < DISK_MIN):
+        raise RuntimeError('Display bench launch conditions changed')
       child.start()
       until = started + timeout_s
       last_guard = 0.0
       previous_phase = None
       fast_until = None
       refit_until = 0.0
-      while child.is_alive():
+      replay_pending = display_window is not None
+      while True:
+        if not child.is_alive():
+          if not replay_pending or child.exitcode != 0:
+            break
+          replay_pending = False
+          recorded = read_report(stage / 'result.json')
+          if recorded.get('phase') != 'whole_gpu_recorded' or recorded.get('state') != 'running':
+            break
+          # Return the screen before CPU work. No CUDA process survives into ORT.
+          windows.close()
+          if (time.monotonic() > until or checked_state() is not True or mem_available() < MEMORY_MIN
+              or shutil.disk_usage(cache).free < DISK_FLOOR):
+            raise RuntimeError('Whole CPU replay preflight failed')
+          from openpilot.tools.jetson.nexo_n16_whole_replay import cpu_worker
+          child = multiprocessing.get_context('spawn').Process(target=cpu_worker, args=(stage,))
+          child.start()
+          until = time.monotonic() + STATEFUL_CPU_TIMEOUT_S
+          report['cpu_replay_time_limit_s'] = STATEFUL_CPU_TIMEOUT_S
         # Preserve the regular guard cadence outside the short refit window.
         fast = fast_until is not None and time.monotonic() < fast_until
         # The previous 725 MiB change occurred within 69 ms of refit finish.
@@ -1535,6 +1567,14 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if shutil.disk_usage(cache).free < DISK_FLOOR:
           raise RuntimeError('External candidate completion disk reserve lost')
       report.update(json.loads((stage / 'result.json').read_text()))
+      if display_window is not None and report['state'] not in ('passed', 'failed'):
+        raise RuntimeError('Incomplete whole-model trial')
+      if display_window is not None and report['state'] == 'passed' and (
+          report.get('phase') != 'whole_comparison_complete'
+          or report.get('whole_comparison', {}).get('frames_completed') != 140
+          or report.get('whole_comparison', {}).get('failed_output_count') != 0
+          or report.get('whole_comparison', {}).get('stateful_140_frames_verified') is not True):
+        raise RuntimeError('Missing full stateful parity receipt')
       if external_cache_mode in ('native', 'native-split', 'native-seeded', 'native-cold512'):
         from openpilot.tools.jetson.carrot_external_native import retain
         retain(cache, stage, report)
