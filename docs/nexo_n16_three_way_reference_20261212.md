@@ -1021,3 +1021,50 @@ still independently revalidate the bundle and publish only a fresh
 private input directory. No public binary artifacts or new listeners.
 This change does not transfer a real device bundle, establish numeric
 parity, or authorize any GPU trial, full-model cache or driving use.
+
+
+### P0: sender-bound transfer and isolated CPU operator equivalence
+
+Installed 6bc28f31ab5e8687cc50ae21fd8bda5e4025faaf was verified from the
+device log: identical Comma/Jetson SHA, Offroad, NCM carrier 1, protected
+system, owner-only research directory, audit CLI available, 7094772 kB
+MemAvailable, 416 GiB free and both services active with zero failed
+units. The directory is empty and uptime was one minute. Neither actual
+private intake nor long-duration device stability was established.
+
+Reviewed carrot-wip 960874fd24a3322ffaa232f537b86d7abf04fa46 and its
+unchanged TensorRT build.py blob cd750be7aa5fa4639451d03346f1797950458270.
+Retain the existing pinned MIT vendor and protected GPU supervisor;
+the following is only an offline NEXO transport/acceptance adaptation.
+
+The existing guarded receive now returns the SHA256 and length of the
+exact complete bundle read by the unpacker. Pass the sender's independent
+receipt digest using --expected-bundle-sha256 to receive; a mismatch
+fails before private publication. The immutable inventory pin, each
+payload digest and existing guards remain mandatory, even without this
+additional option. No new listener, privilege or runtime write route.
+
+On the separate x86 Linux workstation, use the existing private prepare,
+audit-bundle, authenticated transfer and guarded receive steps, then
+retrieve a private copy of the received input directory to the same
+workstation. Do not publish any candidate binaries. With ONNX 1.23.0 and
+ONNX Runtime 1.23.2 installed, use:
+```sh
+PYTHONPATH="$PWD" python tools/ci/n16_candidate_cpu_equivalence.py /private/sender /private/received --report /private/p0-receipt.json
+```
+The two directories must match the independently reviewed manifest and
+all payload hashes. Run each of the 12 isolated standard operators with
+four deterministic inputs (zero, constant, ramp and seeded random).
+Compare the sender ONNX reference evaluator with the received ONNX
+Runtime CPU output, enforcing shape, dtype, finite values and absolute
+error <= 0.005. All 48 cases must pass, no output exclusion or tolerance
+adjustment. The CI exercises the official pinned x86 extraction and
+temporary transfer roundtrip with this same comparison. Only JSON
+metadata is published; binaries remain private or temporary.
+
+This is isolated operator execution evidence, not full N16 numerical
+parity (which still needs the separate recurrent-frame acceptance),
+not physical Jetson transfer, not a cache hit measurement and not GPU
+or production activation authorization. If an independent CPU reference
+or backend fails, retain the failure and investigate before merging;
+do not weaken acceptance to obtain a pass.
