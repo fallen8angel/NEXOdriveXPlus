@@ -112,7 +112,7 @@ def parser_study(vendor, patched, stage):
                           measure=lambda: measure_heap_trim(snapshot=builder_memory_snapshot))
 
 
-def enable_phase_observation(vendor, stage):
+def enable_phase_observation(vendor, stage, *, host_sample=None):
   """Bound subphase observation in this one disposable builder, with no CUDA calls in TRT callbacks."""
   import threading
   base = getattr(vendor, '_Monitor', None)
@@ -133,6 +133,8 @@ def enable_phase_observation(vendor, stage):
             self.last = stamp
             event = {'name': str(phase_name)[:160], 'parent': str(parent_phase)[:160],
                      'observed_monotonic': stamp, 'num_steps': int(num_steps)}
+            if host_sample is not None:
+              event['host_allocator'] = host_sample()
             events.append(event)
             del events[:-128]
             save_json(stage / 'trt-subphase.json', event)

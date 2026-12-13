@@ -68,3 +68,20 @@ def test_report_separates_static_evidence_from_current_observation(tmp_path):
               'services_changed', 'engine_build_attempted', 'automatic_build_allowed',
               'engine_transfer_approved', 'production_activation_allowed'):
     assert out[key] is False
+
+
+def test_pair_observations_never_claim_reclaimable_ram_or_cache_approval(tmp_path):
+  engines = tmp_path / 'cache/engines'
+  engines.mkdir(parents=True)
+  (engines / 'timing.trt10.3.0.Orin-sm87.cache').write_bytes(b'untrusted')
+  services = {name: {'memory_current_bytes': size} for name, size in zip(env.SERVICES, (21164032, 10723328, 42233856))}
+  route = {'lean_trials': {'lean_opt3': {'receipt_present': True}}, 'next_step': 'review',
+           'whole_model_memory_history': {k: {'memory_evidence_consistent': True,
+             'minimum_memavailable_bytes': n} for k, n in [('lean_builder', 100), ('lean_opt3', 80)]}}
+  out = env.compare_environment(tmp_path, services=services, diagnostic={'native_route_benchmark': route})
+  assert out['jetlink_and_hud_cgroup_bytes'] == 31887360
+  assert out['timing_cache_inventory']['trt103_orin_sm87_filename_present']
+  assert not out['timing_cache_inventory']['reuse_approved']
+  assert out['opt3_minus_opt0_guard_samples_bytes'] == {'minimum_memavailable_bytes': -20}
+  assert not out['memory_savings_proven'] and out['next_step'] == 'review'
+  assert env.compare_environment(tmp_path, services={}, diagnostic={})['jetlink_and_hud_cgroup_bytes'] is None

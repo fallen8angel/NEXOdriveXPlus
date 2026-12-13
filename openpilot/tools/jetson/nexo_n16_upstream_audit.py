@@ -260,6 +260,8 @@ DIRECT_FLAGS = ('partition_plan_only', 'partition_extract_only', 'partition_pari
 
 # Isolated profiles retain distinct receipts; none is a live engine.
 EXTRA_PROFILES = {
+  'lean_builder': ('nexo-n16-whole-lean-builder', 'whole_carrot_opt0_tactic256_lean_builder'),
+  'lean_opt3': ('nexo-n16-whole-lean-opt3', 'whole_carrot_opt3_tactic256_lean_builder'),
   'compilation_cache': ('nexo-n16-whole-no-compilation-cache', 'whole_carrot_opt0_tactic256_no_compilation_cache'),
   'reuse_prepatch': ('nexo-n16-whole-reused-prepatch', 'whole_carrot_opt0_tactic256_no_compilation_cache'),
   'host_arena': ('nexo-n16-whole-host-arena-bound', 'whole_carrot_opt0_tactic256_host_arena_bound'),
@@ -274,7 +276,7 @@ def extra_profile_verified(record, profile):
       or record.get('whole_carrot_probe') is not True or record.get('parser_memory_probe') is not False
       or record.get('no_compilation_cache') is not True
       or record.get('compilation_cache_disabled_verified') is not True
-      or record.get('optimization_level') != 0 or record.get('workspace_mib') != 256
+      or record.get('optimization_level') != (3 if profile == 'lean_opt3' else 0) or record.get('workspace_mib') != 256
       or record.get('tactic_dram_mib') != (128 if profile == 'tactic128' else 256)
       or record.get('split_builder') is not True):
     return False
@@ -292,6 +294,23 @@ def extra_profile_verified(record, profile):
       or record.get('engine_build_attempted') is not True
       or record.get('ssh_guard', {}).get('offroad_allowed') is not True):
     return False
+  if profile in ('lean_builder', 'lean_opt3'):
+    from openpilot.tools.jetson.nexo_n16_prepatch_cache import PATCHED_SHA
+    level = 3 if profile == 'lean_opt3' else 0
+    return (type(record.get('optimization_level')) is int
+            and all(record.get(k) is False for k in DIRECT_FLAGS)
+            and record.get('lean_builder') is True and record.get('host_arena_bound_requested') is not True
+            and record.get('timing_cache_scope') == 'private_scratch_no_reuse'
+            and record.get('gpu_parity_verified') is False and record.get('production_activation_allowed') is False
+            and record.get('ssh_guard', {}).get('code') == 'SSH_VERIFIED'
+            and evidence.get('serialization_entry_verified') is True
+            and evidence.get('builder_input_sha256') == PATCHED_SHA
+            and evidence.get('optimization_level') == level and evidence.get('lean_builder') is True
+            and evidence.get('workspace_mib') == evidence.get('tactic_dram_mib') == 256
+            and evidence.get('compilation_cache_disabled_verified') is True
+            and (record.get('state') != 'passed' or (record.get('samples') == 3
+                 and record.get('minimum_memory_available_bytes', 0) >= 2 * 1024**3))
+            and (level == 0 or evidence.get('effective_optimization_level') == level))
   if profile == 'tactic128':
     return (record.get('host_arena_bound_requested') is not True
             and record.get('tactic128_effective_verified') is True
@@ -354,7 +373,7 @@ def direct_path_evidence(cache, *, native_probe=False, low_memory=False, compila
                                            'whole_carrot_opt0_tactic256' if low_memory else 'whole_carrot_opt3_bounded')
         or data.get('gpu_parity_verified') is not False
         or data.get('production_activation_allowed') is not False
-        or data.get('workspace_mib') != 256 or data.get('optimization_level') != (0 if low_memory else 3)
+        or data.get('workspace_mib') != 256 or data.get('optimization_level') != (0 if low_memory and experiment != 'lean_opt3' else 3)
         or data.get('tactic_dram_mib') != (128 if experiment == 'tactic128' else 256 if low_memory else 512) or data.get('split_builder') is not True
         or (data['state'] == 'passed' and (
             data.get('whole_builder_exited_before_load') is not True
@@ -454,6 +473,26 @@ def accumulation_evidence(cache):
     return {**base, 'reason': str(error)[:300]}
 
 
+def tactic_pressure(rows):
+  """Endpoints from retained observations only. A phase label can outlive its callback."""
+  builds = [r for r in rows if r.get('phase') == 'tensorrt_engine_build' and r.get('builder_rss_observed') is True]
+  tactics = [r for r in builds if r.get('last_sampled_trt_subphase', {}).get('name') == 'Measuring tactic time']
+  pss = [r['builder_pss'] for r in tactics if r.get('builder_pss', {}).get('available') is True]
+  heaps = [r['last_sampled_trt_subphase'] for r in tactics if 'host_allocator' in r['last_sampled_trt_subphase']]
+  def changes(samples, keys):
+    if len(samples) < 2:
+      return {}
+    return {k: samples[-1][k] - samples[0][k] for k in keys
+            if all(type(x.get(k)) is int and x[k] >= 0 for x in (samples[0], samples[-1]))}
+  first_zero = next((r for r in builds if r.get('CmaFree_bytes') == 0), {})
+  return {'retained_samples_with_timing_label': len(tactics), 'pss_samples': len(pss),
+          'first_retained_zero_cma_memavailable_bytes': first_zero.get('MemAvailable_bytes'),
+          'pss_delta': changes(pss, ('Pss_bytes', 'Pss_Anon_bytes', 'Pss_File_bytes', 'Private_Dirty_bytes')),
+          'glibc_delta': changes([h['host_allocator'] for h in heaps],
+                                 ('glibc_in_use_bytes', 'glibc_mmap_bytes', 'glibc_free_arena_bytes')),
+          'cuda_peak_measured': False, 'allocation_cause_confirmed': False}
+
+
 def whole_memory_history(cache, *, native_probe=False, low_memory=False, experiment=None):
   """Read retained samples from a completed failure, never rerun the builder.
 
@@ -483,7 +522,8 @@ def whole_memory_history(cache, *, native_probe=False, low_memory=False, experim
         or record.get('whole_carrot_probe', False) is not (native_probe or low_memory)
         or (experiment is not None and not extra_profile_verified(record, experiment))
         or (low_memory and (record.get('builder_profile') != (EXTRA_PROFILES[experiment][1] if experiment is not None else 'whole_carrot_opt0_tactic256')
-            or record.get('optimization_level') != 0 or record.get('tactic_dram_mib') != (128 if experiment == 'tactic128' else 256)
+            or record.get('optimization_level') != (3 if experiment == 'lean_opt3' else 0)
+            or record.get('tactic_dram_mib') != (128 if experiment == 'tactic128' else 256)
             or record.get('workspace_mib') != 256))
         or 'memory reserve below 2 GiB' not in str(record.get('error'))):
       raise ValueError('No completed whole-build host-memory-guard record')
@@ -522,6 +562,17 @@ def whole_memory_history(cache, *, native_probe=False, low_memory=False, experim
     coverage = (observed and type(build_stage.get('samples')) is int and build_stage['samples'] > 0
                 and build_stage.get('builder_rss_samples') == build_stage['samples']
                 and timeline.get('group_scan_incomplete_samples') == 0)
+    observed_pressure = None
+    if experiment in ('lean_builder', 'lean_opt3'):
+      if (not coverage or min(r['MemAvailable_bytes'] for r in kept) != minimum
+          or record['whole_memory_observations']['maximum_builder_rss_bytes_sampled'] != builder_peak
+          or record['whole_memory_observations']['builder_rss_samples'] != builder_count
+          or record['whole_memory_observations']['phase_memory'] != timeline['whole_phase_memory']):
+        raise ValueError('Unmatched isolated builder receipt and timeline')
+      observed_pressure = tactic_pressure(kept)
+      if not any(r.get('builder_rss_observed') is True and r.get('phase') == 'tensorrt_engine_build'
+                 and r['MemAvailable_bytes'] < 2 * 1024**3 for r in kept):
+        raise ValueError('Missing sampled memory guard stop in the builder phase')
     progress = worker.get('progress')
     if not finite_nonnegative(progress) or progress > 1:
       progress = None
@@ -529,6 +580,7 @@ def whole_memory_history(cache, *, native_probe=False, low_memory=False, experim
             'minimum_memavailable_bytes': minimum, 'observed_shared_memory_drop_bytes': initial - minimum,
             'guard_floor_bytes': 2 * 1024**3, 'observed_floor_shortfall_bytes': 2 * 1024**3 - minimum,
             'elapsed_s': record.get('elapsed_s'), 'builder_root_progress_fraction_not_completion': progress,
+            'tactic_pressure': observed_pressure,
             'samples_taken': count, 'samples_retained': len(rows), 'history_truncated': len(rows) < count,
             'retained_phase_memory': stages,
             'all_phase_memory': timeline.get('whole_phase_memory', {}),
@@ -540,6 +592,18 @@ def whole_memory_history(cache, *, native_probe=False, low_memory=False, experim
             'repeat_identical_build_recommended': False}
   except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as error:
     return {**result, 'reason': str(error)[:300]}
+
+
+def check_lean_comparison(cache):
+  # Called under the preparation lock. Preserve completed or interrupted evidence.
+  stem = EXTRA_PROFILES['lean_opt3'][0]
+  for suffix in ('-result.json', '-memory.json'):
+    path = cache / (stem + suffix)
+    if path.exists() or path.is_symlink():
+      raise RuntimeError('Lean Opt3 evidence already exists. Inspect --environment before further research')
+  baseline = whole_memory_history(cache, experiment='lean_builder')
+  if not baseline['memory_evidence_consistent'] or not baseline['tactic_pressure']['retained_samples_with_timing_label']:
+    raise RuntimeError('Lean Opt3 needs the matching checked opt0 tactic guard report and memory timeline')
 
 
 def parser_memory_evidence(cache):
@@ -614,6 +678,10 @@ def native_route_benchmark(cache, vendor_verified, split):
             cache_direct if cache_direct['receipt_consistent'] else
             low_direct if low_direct['receipt_present'] else
             native_direct if native_direct['receipt_present'] else legacy_direct)
+  lean = {p: direct_path_evidence(cache, experiment=p) for p in ('lean_builder', 'lean_opt3')}
+  latest_lean = next((v for v in reversed(lean.values()) if v['receipt_present']), None)
+  if latest_lean:
+    direct = latest_lean
   accumulation = accumulation_evidence(cache)
   legacy_memory = whole_memory_history(cache)
   native_memory = whole_memory_history(cache, native_probe=True)
@@ -627,6 +695,10 @@ def native_route_benchmark(cache, vendor_verified, split):
     next_step = 'verify_installed_carrot_vendor_identity'
   elif direct['whole_engine_synthetic_verified']:
     next_step = 'design_guarded_whole_model_recurrent_parity_without_activation'
+  elif latest_lean:
+    next_step = ('inspect_opt3_evidence_no_automatic_retry' if lean['lean_opt3']['receipt_present'] else
+                 'review_lean_tactic_pressure_before_opt3' if extra_memory['lean_builder']['memory_evidence_consistent']
+                 else 'verify_lean_builder_receipt_and_timeline')
   elif tighter_direct['receipt_present']:
     next_step = ('review_tactic128_result_no_identical_retry' if tighter_direct['receipt_consistent'] else
                  'review_tactic128_effective_profile_failure_no_identical_retry')
@@ -664,7 +736,7 @@ def native_route_benchmark(cache, vendor_verified, split):
     'nexo_no_compilation_cache': cache_direct,
     'nexo_reuse_checked_prepatch': reuse_direct, 'nexo_host_arena_bound': arena_direct,
     'host_allocator_comparison': comparison,
-    'nexo_tactic128': tighter_direct,
+    'nexo_tactic128': tighter_direct, 'lean_trials': lean,
     'nexo_split': split, 'nexo_cpu_storage_sensitivity': accumulation,
     'whole_model_memory_history': {'legacy': legacy_memory, 'native_probe': native_memory,
                                    'low_memory_probe': low_memory, **extra_memory},

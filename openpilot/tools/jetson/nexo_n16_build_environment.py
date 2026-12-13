@@ -12,12 +12,12 @@ from pathlib import Path
 
 from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
 from openpilot.tools.jetson.nexo_n16_upstream_audit import (
-  ROOT, VENDOR, BLOBS, OPENPILOT_BLOBS, blob_id, read_bounded, audit,
+  ROOT, VENDOR, BLOBS, OPENPILOT_BLOBS, REVIEWED_CARROT_WIP, blob_id, read_bounded, audit,
 )
 
 MIB = 1024 ** 2
 GIB = 1024 ** 3
-REFERENCE = '88cf5e9de86126b62a34eb5b9f91f96b44c6299c'
+REFERENCE = REVIEWED_CARROT_WIP
 REFERENCE_FILES = {
   'tools/jetlink/boot_update.py': 'f93a4ed9ab05462e2aebc4542f8abe77b6f10c68',
   'tools/jetlink/update_host.py': '4e21560e1514e26fac9d162d70bd8ef1879ee5de',
@@ -28,11 +28,11 @@ REFERENCE_FILES = {
   'third_party/jetlink/jetlink/server/cache.py': 'c64100e418fd1593a60e0fb83baa1efc117b4ecb',
   'third_party/jetlink/jetlink/server/backends/trt/__init__.py': 'a8d9fe21c47228512105ae6188b53d358d5feb49',
 }
-NEXO_REVIEWED = '1ae749089b886ba7c2cccaa3193d1f16ae4a9708'
+NEXO_REVIEWED = '5dad326bee32d24003a8feaa74e3a1ff5705042d'
 NEXO_FILES = {
-  'openpilot/tools/jetson/protected_install.py': '81cd1fd38ce3f968536738c87fe9a99033457408',
-  'openpilot/tools/jetson/nexo_n16_trt_trial.py': '20e59a555aabd0b54850410bcf1594fccf393781',
-  'openpilot/tools/jetson/offline_boot_hook.py': '8813813b0435789fcb6581e9af15782ae997c19c',
+  'openpilot/tools/jetson/protected_install.py': 'c009a6cd120ef7ac11ed3b11c9fd194961d17b07',
+  'openpilot/tools/jetson/nexo_n16_trt_trial.py': '382db1ea6029674a21b7d173dae86fb5938b0a00',
+  'openpilot/tools/jetson/offline_boot_hook.py': '0126256188edab2f598fff80ce662f9aa7165aa0',
 }
 SERVICES = ('carrot-jetlink.service', 'carrot-jetlink-hud.service',
             'carrot-jetlink-boot-display.service', 'carrot-jetlink-xorg.service',
@@ -98,7 +98,7 @@ def service_snapshot(run=subprocess.run):
 
 def timing_inventory(directory):
   """Metadata-only inventory; never deserialize, copy or validate a timing cache."""
-  count = total = scanned = 0
+  count = total = scanned = device_keys = 0
   truncated = False
   try:
     if directory.is_symlink() or not directory.is_dir():
@@ -111,12 +111,15 @@ def timing_inventory(directory):
         scanned += 1
         if re.fullmatch(r'timing\.[A-Za-z0-9_.-]{1,160}\.cache', entry.name) and entry.is_file(follow_symlinks=False):
           count += 1
+          if entry.name == 'timing.trt10.3.0.Orin-sm87.cache':
+            device_keys += 1
           total += entry.stat(follow_symlinks=False).st_size
     status = 'partial' if truncated else 'observed'
   except (OSError, ValueError):
     status = 'unavailable'
   return {'status': status, 'entries_scanned': scanned, 'candidate_count': count,
           'candidate_bytes': total, 'truncated': truncated,
+          'trt103_orin_sm87_filename_present': bool(device_keys) if status == 'observed' else None,
           'content_or_compatibility_verified': False, 'reuse_approved': False}
 
 
@@ -138,7 +141,17 @@ def compare_environment(root=ROOT, *, memory=None, services=None, diagnostic=Non
       profiles[name] = {key: record.get(key) for key in (
         'initial_memavailable_bytes', 'minimum_memavailable_bytes',
         'observed_shared_memory_drop_bytes', 'maximum_builder_rss_bytes_sampled',
-        'timing_cache_reuse_verified', 'required_ram_bytes_proven')}
+        'timing_cache_reuse_verified', 'required_ram_bytes_proven', 'tactic_pressure')}
+  charges = [services.get(unit, {}).get('memory_current_bytes') for unit in SERVICES[:2]]
+  both_observed = all(type(n) is int and n >= 0 for n in charges)
+  lean = route.get('lean_trials', {})
+  baseline = profiles.get('lean_builder', {})
+  comparison = profiles.get('lean_opt3', {})
+  differences = {}
+  for field in ('initial_memavailable_bytes', 'minimum_memavailable_bytes', 'maximum_builder_rss_bytes_sampled'):
+    if type(baseline.get(field)) is int and type(comparison.get(field)) is int:
+      differences[field] = comparison[field] - baseline[field]
+  have_lean = any(v.get('receipt_present') for v in lean.values())
   return {
     'scope': 'read_only_carrot_boot_vs_nexo_offline_trial_not_build_authorization',
     'carrot_reference': {'repository': 'ajouatom/openpilot', 'commit': REFERENCE,
@@ -166,15 +179,22 @@ def compare_environment(root=ROOT, *, memory=None, services=None, diagnostic=Non
                          'engine_activation': False},
       'reviewed_vendor_builder_difference': 'plan_and_metadata_durability_not_a_new_memory_algorithm',
       'platform_source_expected_identical': True,
-      'n16_patch_port_equivalence_measured': False,
+      'n16_patch_port_equivalence_measured': False,  # This local inventory does not run ONNX.
+      'independent_arm64_full_graph': {'actions_run': 49037285303,
+                                       'tested_commit': '5110efe44c93b37957ca0edeb1ddcd6ce42ecf5e',
+                                       'serialized_bytes_matched': True, 'gpu_parity_verified': False},
     },
     'workspace_comparison': workspace_preview(memory),
     'current_memory': memory, 'current_services': services,
+    'jetlink_and_hud_cgroup_bytes': sum(charges) if both_observed else None,
     'service_memory_is_cgroup_charge_not_reclaimable_ram': True,
     'service_stop_memory_savings_proven': False,
     'timing_cache_inventory': timing_inventory(root / 'cache/engines'),
     'historical_guarded_profiles': profiles,
-    'next_step': 'review_measured_service_baseline_and_candidate_cache_identity_before_new_build_design',
+    'lean_trials': lean, 'opt3_minus_opt0_guard_samples_bytes': differences,
+    'memory_savings_proven': False,
+    'next_step': (route.get('next_step') if have_lean else
+                  'review_measured_service_baseline_and_candidate_cache_identity_before_new_build_design'),
     'matched_success_environment_verified': False, 'services_changed': False,
     'engine_build_attempted': False, 'automatic_build_allowed': False,
     'engine_transfer_approved': False, 'production_activation_allowed': False,

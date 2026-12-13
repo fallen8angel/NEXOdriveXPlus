@@ -50,3 +50,25 @@ def reconcile_worker_receipt(report, worker, *, reuse_requested, arena_requested
     receipt = worker.get('host_allocator')
     if isinstance(receipt, dict) and receipt.get('mallopt_accepted') is True:
       report['host_allocator'] = receipt
+
+
+def glibc_sampler():
+  """Resolve the read-only ABI once in the child. mallinfo2 cannot attribute CUDA allocations."""
+  import ctypes
+
+  class Mallinfo2(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_size_t) for name in
+                'arena ordblks smblks hblks hblkhd usmblks fsmblks uordblks fordblks keepcost'.split()]
+
+  try:
+    read = ctypes.CDLL('libc.so.6').mallinfo2
+  except (AttributeError, OSError):
+    return None
+  read.argtypes = []
+  read.restype = Mallinfo2
+
+  def sample():
+    info = read()
+    return {'glibc_in_use_bytes': info.uordblks, 'glibc_mmap_bytes': info.hblkhd,
+            'glibc_free_arena_bytes': info.fordblks}
+  return sample
