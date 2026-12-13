@@ -259,13 +259,15 @@ DIRECT_FLAGS = ('partition_plan_only', 'partition_extract_only', 'partition_pari
 
 
 # Isolated profiles retain distinct receipts; none is a live engine.
-TRACE_PROFILES = ('tactic_trace', 'pressure_trim', 'driver_trace')
+DRIVER_PROFILES = ('driver_trace', 'headroom')
+TRACE_PROFILES = ('tactic_trace', 'pressure_trim', *DRIVER_PROFILES)
 STRIP_PROFILES = ('strip_refit', *TRACE_PROFILES)
 TRIM_PROFILES = ('late_trim', *STRIP_PROFILES)
 OPT3_PROFILES = ('lean_opt3', *TRIM_PROFILES)
 LEAN_PROFILES = ('lean_builder', *OPT3_PROFILES)
 EXTRA_PROFILES = {
   'tactic_trace': ('nexo-n16-whole-tactic-trace', 'whole_carrot_opt3_tactic256_tactic_trace'),
+  'headroom': ('nexo-n16-whole-headroom', 'whole_carrot_opt3_tactic256_headroom'),
   'driver_trace': ('nexo-n16-whole-driver-trace', 'whole_carrot_opt3_tactic256_driver_trace'),
   'pressure_trim': ('nexo-n16-whole-pressure-trim', 'whole_carrot_opt3_tactic256_pressure_trim'),
   'lean_builder': ('nexo-n16-whole-lean-builder', 'whole_carrot_opt0_tactic256_lean_builder'),
@@ -308,7 +310,8 @@ def extra_profile_verified(record, profile):
     from openpilot.tools.jetson.nexo_n16_prepatch_cache import PATCHED_SHA
     if profile in TRACE_PROFILES:
       if not all(v.get('tactic_trace_requested') is True and v.get('pressure_trim_requested') is (profile == 'pressure_trim')
-                 and v.get('driver_trace_requested', False) is (profile == 'driver_trace')
+                 and v.get('driver_trace_requested', False) is (profile in DRIVER_PROFILES)
+                 and v.get('headroom_requested', False) is (profile == 'headroom')
                  for v in (record, evidence)):
         return False
       if record.get('state') == 'passed':
@@ -319,6 +322,17 @@ def extra_profile_verified(record, profile):
           return False
     elif any(v.get('tactic_trace_requested') or v.get('pressure_trim_requested') or v.get('driver_trace_requested') for v in (record, evidence)):
       return False
+    if profile == 'headroom':
+      from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN
+      reserve = record.get('memory_admission', {})
+      if (not isinstance(reserve, dict) or reserve.get('status') != 'start_reserve_observed'
+          or type(reserve.get('samples')) is not int or reserve['samples'] < 2
+          or type(reserve.get('start_reserve_bytes')) is not int
+          or reserve['start_reserve_bytes'] < START_MIN + 64 * 1024**2
+          or type(record.get('available_memory')) is not int
+          or record['available_memory'] < reserve['start_reserve_bytes']
+          or evidence.get('cpu_thread_limits') != {'OPENBLAS_NUM_THREADS': 1, 'OMP_NUM_THREADS': 1}):
+        return False
     if profile in STRIP_PROFILES:
       if (record.get('strip_refit_requested') is not True or evidence.get('strip_refit_requested') is not True
           or evidence.get('strip_refit_verified') is not True):
@@ -694,6 +708,9 @@ def whole_memory_history(cache, *, native_probe=False, low_memory=False, experim
         comparison = {'largest_ram_drop': largest_drop(rows), 'falling_rss_drop': largest_drop(rows, falling_rss=True),
                       'pressure_trim_candidate': any(eligible_trim(r) for r in kept),
                       'trt_requests': record.get('trt_requests', {})}
+        if experiment in DRIVER_PROFILES:
+          from openpilot.tools.jetson.nexo_n16_driver_trace import interval_evidence
+          comparison['driver_intervals'] = interval_evidence(rows, comparison['largest_ram_drop'])
       if not any(r.get('builder_rss_observed') is True and r.get('phase') == 'tensorrt_engine_build'
                  and r['MemAvailable_bytes'] < 2 * 1024**3 for r in kept):
         raise ValueError('Missing sampled memory guard stop in the builder phase')
@@ -768,12 +785,14 @@ def check_strip_refit(cache):
     raise RuntimeError('Strip/refit requires the matching Late Trim guard stop and post-refit anonymous growth')
 
 
-def check_tactic_trace(cache, pressure_trim=False, driver_trace=False):
+def check_tactic_trace(cache, pressure_trim=False, driver_trace=False, headroom=False):
   """Do not spend a second build unless the matched prior result supports the next variable."""
-  if pressure_trim and driver_trace:
+  if (pressure_trim and driver_trace) or (headroom and not driver_trace):
     raise ValueError('Independent allocation experiments only')
   profile = 'driver_trace' if driver_trace else 'pressure_trim' if pressure_trim else 'tactic_trace'
   previous = 'tactic_trace' if pressure_trim or driver_trace else 'strip_refit'
+  if headroom:
+    profile, previous = 'headroom', 'driver_trace'
   for suffix in ('-result.json', '-memory.json'):
     path = cache / (EXTRA_PROFILES[profile][0] + suffix)
     if path.exists() or path.is_symlink():
@@ -801,8 +820,15 @@ def check_tactic_trace(cache, pressure_trim=False, driver_trace=False):
       raise RuntimeError('No verified tactic pressure with sufficient free arena')
   elif not (window.get('available_drop_bytes', 0) >= 512 * 1024**2 and window['delta']['builder_rss_bytes'] < 0):
     raise RuntimeError('No observed rapid RAM drop with falling builder RSS')
-  return {'profile': previous, 'minimum_available_bytes': history['minimum_memavailable_bytes'],
-          'largest_ram_drop': window}
+  result = {'profile': previous, 'minimum_available_bytes': history['minimum_memavailable_bytes'],
+            'largest_ram_drop': window}
+  if headroom:
+    from openpilot.tools.jetson.nexo_n16_memory_admission import headroom_target
+    if (type(calls.get('cuda_samples')) is not int or calls['cuda_samples'] < 2 or calls.get('cuda_errors') != 0
+        or window.get('driver', {}).get('counter_delta', {}).get('between_allocations', 0) <= 0):
+      raise RuntimeError('Prior driver trace lacks CUDA or tactic evaluation evidence')
+    result['target_bytes'] = headroom_target(history['initial_memavailable_bytes'], history['minimum_memavailable_bytes'])
+  return result
 
 
 def parser_memory_evidence(cache):

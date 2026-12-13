@@ -39,8 +39,18 @@ def read_counts(shared):
     shared.release()
 
 
+def paired_sample(shared, sample_host, *args, **kwargs):
+  """Take a nonblocking copy before /proc reads, in the same monotonic clock domain."""
+  counts = read_counts(shared)
+  stamp = time.monotonic_ns()
+  sample = sample_host(*args, **kwargs)
+  sample.update(trt_requests=counts, cuda_before_ram=True, observed_monotonic=stamp / 1e9)
+  return sample
+
+
 def observe(sample, shared):
-  sample['trt_requests'] = read_counts(shared)
+  if 'trt_requests' not in sample:
+    sample['trt_requests'] = read_counts(shared)
   if driver_enabled(shared):
     sample.update(meminfo_bytes(fields=HOST + driver.HOST))
     driver.observe_nvmap(sample)

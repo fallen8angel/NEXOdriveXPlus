@@ -124,6 +124,23 @@ def test_matched_guard_stop_only_and_never_overwrite(tmp_path):
   with pytest.raises(RuntimeError, match='already exists'):
     audit.check_tactic_trace(tmp_path, driver_trace=True)
   assert json.loads(next_path.read_text()) == previous
+  driver.unlink()
+  driver_stem, driver_profile = audit.EXTRA_PROFILES['driver_trace']
+  previous.update(builder_profile=driver_profile, driver_trace_requested=True)
+  previous['worker_result']['driver_trace_requested'] = True
+  previous['trt_requests'].update(cuda_samples=278, cuda_errors=0)
+  (tmp_path / (driver_stem + '-result.json')).write_text(json.dumps(previous))
+  driver.write_text(json.dumps(timeline))
+  with pytest.raises(RuntimeError, match='CUDA or tactic'):
+    audit.check_tactic_trace(tmp_path, driver_trace=True, headroom=True)
+  for idx, count in ((0, 0), (-2, 374)):
+    rows[idx].update(nvmap_clients='permission_denied')
+    rows[idx]['trt_requests']['between_allocations'] = count
+  driver.write_text(json.dumps(timeline))
+  assert audit.check_tactic_trace(tmp_path, driver_trace=True, headroom=True)['target_bytes'] >= 6720*MIB
+  (tmp_path / (audit.EXTRA_PROFILES['headroom'][0] + '-memory.json')).write_text('saved')
+  with pytest.raises(RuntimeError, match='already exists'):
+    audit.check_tactic_trace(tmp_path, driver_trace=True, headroom=True)
 
 
 def _allocate(shared):

@@ -24,8 +24,15 @@ def snapshot():
   return meminfo_bytes(fields=FIELDS)
 
 
+def headroom_target(initial, minimum):
+  """An experiment threshold, never a prediction of the peak required to finish."""
+  if not (type(initial) is int and type(minimum) is int and 0 < minimum < RUNTIME_FLOOR <= initial):
+    raise ValueError('Invalid previous guard measurements')
+  return max(START_MIN, initial) + max(64 * 1024**2, RUNTIME_FLOOR - minimum)
+
+
 def wait_for_reserve(guard, seconds=0, *, read=snapshot, clock=time.monotonic, sleep=time.sleep,
-                     on_progress=None):
+                     on_progress=None, target=START_MIN):
   """Wait for naturally available RAM, checking the remote guard before each sample.
 
   The sampled reserve is not a guarantee of the next allocation or build success.
@@ -33,6 +40,8 @@ def wait_for_reserve(guard, seconds=0, *, read=snapshot, clock=time.monotonic, s
   MemAvailable, which already accounts for reclaimable memory.
   """
   validate_wait(seconds, True)
+  if type(target) is not int or target < START_MIN:
+    raise ValueError('Cannot reduce the N16 start reserve')
   started = clock()
   deadline = started + seconds
   values = []
@@ -53,11 +62,11 @@ def wait_for_reserve(guard, seconds=0, *, read=snapshot, clock=time.monotonic, s
     if on_progress is not None:
       elapsed = max(0.0, clock() - started)
       remaining = max(0.0, deadline - clock())
-      shortfall = max(0, START_MIN - available)
+      shortfall = max(0, target - available)
       on_progress(f'N16 memory admission: {elapsed:.1f}s/{seconds}s, remaining={remaining:.1f}s, '
                   f'available={available / 1024**3:.3f} GiB, shortfall={shortfall / 1024**2:.1f} MiB, '
                   f'sample={len(values)}')
-    if available >= START_MIN:
+    if available >= target and (target == START_MIN or len(values) >= 2 and values[-2] >= target):
       status = 'start_reserve_observed'
       break
     remaining = deadline - clock()
@@ -69,8 +78,8 @@ def wait_for_reserve(guard, seconds=0, *, read=snapshot, clock=time.monotonic, s
           'samples': len(values), 'last_sample': last,
           'minimum_available_bytes': min(values, default=None),
           'maximum_available_bytes': max(values, default=None),
-          'shortfall_bytes': max(0, START_MIN - values[-1]) if values else None,
-          'start_reserve_bytes': START_MIN, 'runtime_floor_bytes': RUNTIME_FLOOR,
+          'shortfall_bytes': max(0, target - values[-1]) if values else None,
+          'start_reserve_bytes': target, 'runtime_floor_bytes': RUNTIME_FLOOR,
           'cache_or_swap_counted_as_extra_ram': False,
           'services_changed': False, 'cache_dropped': False, 'swap_changed': False,
           'build_memory_fit_proven': False,

@@ -169,9 +169,14 @@ def main():
                     help='Print only this host identity and RAM snapshot; no build or audit')
   mode.add_argument('--summary', action='store_true',
                     help='Print a compact local RAM and next-route evidence report')
+  mode.add_argument('--driver-report', action='store_true', help='Recheck retained CUDA timing and current service memory')
   mode.add_argument('--environment', action='store_true',
                     help='Read-only Carrot boot vs NEXO trial source and service comparison')
   args = parser.parse_args()
+  if args.driver_report:
+    from openpilot.tools.jetson.nexo_n16_build_environment import driver_report
+    print(json.dumps(driver_report(), ensure_ascii=False, indent=2))
+    return
   if args.environment:
     from openpilot.tools.jetson.nexo_n16_build_environment import compare_environment
     print(json.dumps(compare_environment(), ensure_ascii=False, indent=2))
