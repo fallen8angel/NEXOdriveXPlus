@@ -200,9 +200,11 @@ def receive(bundle, folder, guard, root, data):
     if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
       raise ValueError('Unsafe engine preparation lock')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    base.mkdir(mode=0o700, exist_ok=True)
+    if not base.exists():
+      raise RuntimeError('Private research DATA not provisioned; verify the protected display-only installer')
     if (not base.is_dir() or base.is_symlink() or base.stat().st_dev != root.stat().st_dev
-        or base.stat().st_uid != os.getuid() or base.stat().st_mode & 0o077):
+        or base.stat().st_uid != os.getuid() or base.stat().st_gid != os.getgid()
+        or stat.S_IMODE(base.stat().st_mode) != 0o700):
       raise ValueError('Private owner-only research DATA directory required')
     if bundle.resolve().is_relative_to(root.resolve()):
       raise ValueError('Incoming bundle must not be in installed runtime')
