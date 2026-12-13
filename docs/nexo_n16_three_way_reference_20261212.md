@@ -493,7 +493,7 @@ No debugfs mount, permission change, service restart or cache drop is needed.
 
 The reviewed ajouatom/openpilot carrot-wip 960874fd24a3322ffaa232f537b86d7abf04fa46
 activation gate in tools/jetlink/update_host.py requires inference and HUD
-to be stopped. NEXO never stops either service to imitate that gate. The
+to be stopped. The natural headroom profile leaves both services running. The
 installed Jetlink (MIT) builder remains pinned to ajouatom/carrot-jetson
 main d0dc96fa32410403dfb2fefff3e2909c11ec109b. Apply its
 tools/jetlink/install_server.sh thread settings (blob
@@ -527,3 +527,72 @@ prove automatic recovery or physical HUD output. Compare peak timing,
 allocator churn, starting headroom and RAM minima separately. The combined
 trial cannot attribute a gain to thread limits alone. Three synthetic
 frames cannot establish parity or permit activation.
+
+## Optional reversible display bench after insufficient natural headroom
+
+This is a manual experiment for a physically disconnected 2019 NEXO bench.
+The previous read-only profile stays available. Do not run both profiles.
+They share one guarded build slot to prevent a repeat build.
+
+Reviewed ajouatom/openpilot carrot-wip 960874fd24a3322ffaa232f537b86d7abf04fa46
+and ajouatom/carrot-jetson main d0dc96fa32410403dfb2fefff3e2909c11ec109b
+(Jetlink MIT). See tools/jetlink/boot_update.py, update_host.py,
+probe_release.py, install_boot_display.py and install_headless.sh.
+
+| Stage | Carrot update gate | NEXO offline experiment |
+| --- | --- | --- |
+| Entry | Recover an interrupted update, otherwise stage a matching candidate before activation. | Manual transient systemd unit with update and engine locks. No boot job or change to current. |
+| Pause | Stop server and HUD before activation. No evidence of stopping Xorg or the boot display for the successful N16 probe. | Keep the USB-NCM server, Wi-Fi and NCM running. Pause the independent boot screen first. Pause HUD and Xorg together because HUD requires Xorg. Reject other stop dependencies. |
+| Probe | A separate jetlink user process loads or builds through EngineCache and runs three synthetic frames. | Measure first without building. An explicit second command retains STRIP_PLAN, identical refit, late trim, the original SSH checks and 2 GiB floor. The scratch builder exits before engine load. |
+| Exit | A passing candidate permits the release link switch and normal service startup. | No activation. Restore displays before CPU comparison. The separate raw CPU and whole GPU workers never hold both model sessions concurrently. |
+
+The prior handset log recorded 23 samples with 7253995520 bytes maximum
+and 7330672640 bytes required. The observed service charges cannot prove
+that pausing the services will return the missing 73.1 MiB.
+
+From comma SSH, after verifying both installations, with the vehicle
+disconnected, external AI disabled and Offroad confirmed, leave the terminal
+connected. Expect the external screen to go blank temporarily. Do not run
+while driving, during an update or when someone relies on the display.
+
+```sh
+bench() {
+  ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes jetlink@192.168.100.250 \
+    "cd /opt/carrot-jetlink/current && exec /opt/carrot-jetlink/venv/bin/python -B -m openpilot.tools.jetson.nexo_n16_display_bench $1"
+}
+bench '--measure --confirm-disconnected'
+bench '--status'
+```
+
+Check the physical screen separately. Read the three MemAvailable samples
+at each step, PID/restart continuity and the restored state. The conservative
+observed difference uses the quiet minimum minus the active maximum.
+Other activity can affect it. A failed pause, stale boot ID, release change,
+failed recovery or inadequate reserve blocks the next step. Check
+`measurement_current`, `ready_for_build_check` and `running` before the
+optional second command. It repeats the live checks and requires the
+existing two-sample admission test plus a final reserve check.
+
+```sh
+bench '--build --confirm-disconnected'
+```
+
+On successful refit and three finite GPU outputs the same engine runs a
+fresh 140-frame synthetic sequence. The compressed journal checks frame
+order and inputs including the candidate's own recurrent state. The CPU
+worker uses the original SHA-checked ONNX with independent state. See
+whole_comparison for every output and slice (absolute tolerance 0.005,
+relative tolerance 0). The original three-frame probe's activation and
+operational parity flags remain false. The 900 s GPU budget and separate
+3600 s CPU budget are bounded by the transient unit. Neither command writes
+a plan to the operating cache. No vehicle, physical display or 20 Hz
+approval follows from these checks.
+
+If interrupted, check `bench '--status'` and
+`journalctl -u nexo-n16-display-bench.service -n 40 --no-pager` on Jetson.
+Normal cleanup starts all three units even on guard failure. An armed
+ExecStopPost retries that fixed start if the supervisor dies. A power cut
+cannot run cleanup. The next boot relies on unchanged persistent service
+dependencies. A pending receipt stays unverified. Check the actual screen
+and services again and repeat measurement before any build. Never disable
+SSH host checks or edit the memory threshold to force a run.

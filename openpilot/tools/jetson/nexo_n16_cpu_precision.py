@@ -160,7 +160,7 @@ def sequence_feeds(seeds, frames):
     yield frame, feeds
 
 
-def compare_sequence(reference, left, right, spec, on_frame=lambda frame: None, *, frames=FRAMES, first_boundary=None):
+def compare_sequence(reference, left, right, spec, on_frame=lambda frame: None, *, frames=FRAMES, first_boundary=None, whole_candidate=False):
   """Independent recurrent chains, all public tensors and ALL declared slices."""
   import hashlib
   import numpy as np
@@ -168,6 +168,8 @@ def compare_sequence(reference, left, right, spec, on_frame=lambda frame: None, 
   from openpilot.tools.jetson.nexo_n16_partition_cpu_parity import compare_array, synthetic_feeds, POLICY
   if type(frames) is not int or not 1 <= frames <= FRAMES:
     raise ValueError('Invalid bounded CPU frame count')
+  if whole_candidate and (right is not None or frames != FRAMES or first_boundary is not None):
+    raise ValueError('Whole replay requires all frames without a partition boundary')
   seeds = synthetic_feeds(reference.get_inputs(), 0)
   states = {k: v for k, v in seeds.items() if k.startswith('state_')}
   reference_state = {k: v.copy() for k, v in states.items()}
@@ -199,9 +201,9 @@ def compare_sequence(reference, left, right, spec, on_frame=lambda frame: None, 
         first_boundary_errors[name] = metric['max_abs_error']
         if not metric['passed']:
           failed.append({'frame': frame, 'output': 'boundary:' + name, 'max_abs_error': metric['max_abs_error']})
-    right_feeds = _feeds(right, {**values, **l})
+    right_feeds = {} if whole_candidate else _feeds(right, {**values, **l})
     right_start = time.monotonic()
-    r = dict(zip([v.name for v in right.get_outputs()], right.run(None, right_feeds), strict=True))
+    r = {} if whole_candidate else dict(zip([v.name for v in right.get_outputs()], right.run(None, right_feeds), strict=True))
     right_end = time.monotonic()
     del right_feeds
     for key, tensors in (('input_bytes', values), ('left_output_bytes', l), ('right_output_bytes', r)):

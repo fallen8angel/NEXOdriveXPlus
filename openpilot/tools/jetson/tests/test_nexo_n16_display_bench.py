@@ -1,0 +1,244 @@
+"""Model systemd transitions, not real HUD panel, power-cycle or GPU tests."""
+import fcntl
+import json
+import shlex
+import subprocess
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from openpilot.tools.jetson import nexo_n16_display_bench as b
+from openpilot.tools.jetson import nexo_n16_trt_trial as trial
+from openpilot.tools.jetson import nexo_n16_upstream_audit as audit
+from openpilot.tools.jetson import nexo_n16_whole_replay as replay
+
+ORIGINAL_TRIAL = trial.trial
+MIB = 1024**2
+TARGET = 6991 * MIB
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+  rows = {name: dict.fromkeys(b.FIELDS, '') for name in b.SERVICES}
+  for i, (name, row) in enumerate(rows.items()):
+    row.update(Id=name, LoadState='loaded', ActiveState='active', SubState='running', MainPID=str(100 + i),
+               NRestarts='0', UnitFileState='enabled', MemoryCurrent='999999999')
+  rows[b.XORG]['RequiredBy'] = b.HUD
+  rows[b.HUD].update(Requires=b.XORG, After=b.XORG)
+  for folder in ('cache', 'updates', 'current'):
+    (tmp_path / folder).mkdir()
+  (tmp_path / 'updates/nexo-ncm.json').write_bytes(b'{}')
+  state = SimpleNamespace(root=tmp_path, rows=rows, actions=[], armed=False, allowed=True, boot='first',
+                          gain=104, error=False, drop=False)
+  def run(*cmd, **kwargs):
+    state.actions.append(cmd)
+    if cmd[0] == '/usr/bin/touch':
+      state.armed = True
+    elif cmd[0] == '/usr/bin/unlink':
+      state.armed = False
+    else:
+      assert cmd[0] == b.CONTROL and set(cmd[2:]) <= set(b.DISPLAY)
+      assert state.armed
+      for unit in cmd[2:]:
+        if cmd[1] == 'stop':
+          rows[unit].update(ActiveState='inactive', SubState='dead', MainPID='0')
+          if state.error:
+            raise subprocess.TimeoutExpired('systemctl', 5)
+          if state.drop:
+            state.allowed = False
+        else:
+          rows[unit].update(ActiveState='active', SubState='running', MainPID='999')
+  monkeypatch.setattr(b, 'units', lambda: rows)
+  monkeypatch.setattr(b, 'privileged', run)
+  monkeypatch.setattr(b, 'ROOT', tmp_path)
+  monkeypatch.setattr(b, 'identity', lambda: dict(commit='a'*40, boot=state.boot))
+  monkeypatch.setattr(b, 'heartbeat', lambda: b.time.monotonic_ns())
+  monkeypatch.setattr(b.time, 'sleep', lambda seconds: None)
+  monkeypatch.setattr(b, 'CommaGuard', lambda *args: SimpleNamespace(live_state=lambda: state.allowed))
+  monkeypatch.setattr(trial, 'mem_available', lambda: MIB * (6905 + (
+    state.gain if rows[b.XORG]['MainPID'] == '0' else 40 if rows[b.BOOT]['MainPID'] == '0' else 0)))
+  monkeypatch.setattr(trial, 'readiness', lambda guard: (tmp_path / 'current', b'{}', 2**34, 6905*MIB))
+  monkeypatch.setattr(audit, 'check_tactic_trace', lambda *a, **kw: {'target_bytes': TARGET})
+  monkeypatch.setattr(trial, 'trial', lambda *a, **kw: pytest.fail('measurement attempted a build'))
+  return state
+
+
+def test_measure_and_recheck_under_lock(rig):
+  bench = b.Bench(False)
+  assert bench.run()
+  assert b.matches(rig.rows, ()) and not rig.armed
+  assert bench.report['boot_delta_bytes'] == 40*MIB
+  assert bench.report['hud_xorg_delta_bytes'] == 64*MIB
+  assert b.eligible(json.loads(bench.path.read_text()), TARGET)
+  assert not b.eligible(bench.report, TARGET + 1)
+  assert not bench.report['physical_display_verified']
+  rig.gain = 60
+  with pytest.raises(RuntimeError, match='insufficient'):
+    with b.Bench(True).window(TARGET, rig.root / 'current', b'{}'):
+      pytest.fail('must not build')
+  assert b.matches(rig.rows, ())
+  rig.boot = 'reboot'
+  assert not b.eligible(bench.report, TARGET)
+  rig.actions.clear()
+  with pytest.raises(RuntimeError, match='same-boot'):
+    with b.Bench(True).window(TARGET, rig.root / 'current', b'{}'):
+      pytest.fail('must not build')
+  assert not rig.actions
+
+
+@pytest.mark.parametrize('condition', ['onroad', 'missing', 'other_dependency', 'not_enabled', 'job', 'reserve'])
+def test_fail_before_touch(rig, condition, monkeypatch):
+  if condition == 'onroad':
+    rig.allowed = False
+  elif condition == 'missing':
+    rig.rows[b.HUD]['Requires'] = ''
+  elif condition == 'other_dependency':
+    rig.rows[b.XORG]['BoundBy'] = b.SERVER
+  elif condition == 'not_enabled':
+    rig.rows[b.BOOT]['UnitFileState'] = 'disabled'
+  elif condition == 'job':
+    rig.rows[b.XORG]['Job'] = '7'
+  else:
+    monkeypatch.setattr(trial, 'mem_available', lambda: 2**31 - 1)
+  with pytest.raises(RuntimeError):
+    b.Bench(False).run()
+  assert not rig.actions
+
+
+def test_engine_lock_blocks_measurement(rig):
+  with (rig.root / 'cache/nexo-engine-preparation.lock').open('w') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    with pytest.raises(BlockingIOError):
+      b.Bench(False).run()
+  assert not rig.actions
+
+
+@pytest.mark.parametrize('condition', ['disconnect', 'partial_stop', 'interrupted', 'changed_pid', 'release', 'failed_start'])
+def test_recovery(rig, condition, monkeypatch):
+  bench = b.Bench(False)
+  rig.drop = condition == 'disconnect'
+  rig.error = condition == 'partial_stop'
+  with pytest.raises((RuntimeError, KeyboardInterrupt, subprocess.TimeoutExpired)):
+    with bench.window(TARGET, rig.root / 'current', b'{}'):
+      if condition == 'interrupted':
+        raise KeyboardInterrupt
+      if condition == 'failed_start':
+        monkeypatch.setattr(b, 'privileged', lambda *args, **kwargs: None)
+      if condition == 'changed_pid':
+        rig.rows[b.NCM]['MainPID'] = '444'
+      if condition == 'release':
+        (rig.root / 'updates/nexo-ncm.json').write_bytes(b'changed')
+      bench.check()
+  assert not b.eligible(json.loads(bench.path.read_text()), TARGET)
+  if condition == 'failed_start':
+    assert rig.armed and bench.report['state'] == 'restore_pending'
+  else:
+    assert b.matches(rig.rows, ())
+    assert (b.CONTROL, 'start', *b.DISPLAY) in rig.actions
+
+
+def test_fallback_runs_only_when_armed(tmp_path):
+  marker = tmp_path / 'armed'
+  cmd = shlex.split(b.RECOVERY.replace(b.ARM, str(marker)).replace(b.CONTROL, '/bin/echo'))
+  assert not subprocess.check_output(cmd)
+  marker.touch()
+  assert subprocess.check_output(cmd, text=True).split() == ['start', *b.DISPLAY]
+  for build in (False, True):
+    command = b.transient(build)
+    assert '--property=ExecStopPost=' + b.RECOVERY in command
+    assert '--property=KillMode=control-group' in command
+    assert command.index('/usr/bin/flock') < command.index('/usr/sbin/runuser') < command.index('-m')
+    assert '/run/carrot-jetlink-update.lock' in command
+    assert command[-1] == ('--build' if build else '--measure')
+
+
+def test_operator_eof_and_stale_buffer_fail_closed(monkeypatch):
+  monkeypatch.setattr(b.os, 'read', lambda *args: b'')
+  with pytest.raises(RuntimeError, match='closed'):
+    b.heartbeat()
+  monkeypatch.setattr(b.os, 'read', lambda *args: b'100\n200\n')
+  assert b.heartbeat() == 200
+  monkeypatch.setattr(b.time, 'monotonic_ns', lambda: 7_000_000_201)
+  with pytest.raises(RuntimeError, match='expired'):
+    b.Bench.operator(SimpleNamespace(last_beat=0))
+
+
+class Engine:
+  def __init__(self, offset=0):
+    self.offset = offset
+    self.arrays = {name: np.zeros((1, 4), np.float16) for name in ('new_img', 'state_data')}
+    self.inputs = self.arrays
+    self.outputs = {k: np.zeros((1, 4), np.float16) for k in ('outputs', 'next_state_data')}
+
+  def host_input(self, name):
+    return self.arrays[name]
+
+  def run(self):
+    self.outputs['outputs'][:] = self.arrays['state_data'] + self.arrays['new_img']
+    self.outputs['next_state_data'][:] = self.arrays['state_data'] + 1 + self.offset
+    return self.outputs
+
+
+@pytest.mark.parametrize('offset', [0, 1])
+def test_full_140_strict_recurrence(tmp_path, offset):
+  engine = Engine(offset)
+  spec = dict(input_shapes={n: [1, 4] for n in engine.inputs}, output_shapes={n: [1, 4] for n in engine.outputs},
+              output_slices={'lanes': [0, 2]}, sha256=trial.MODEL_SHA)
+  receipt = dict(whole_plan_built=True, identical_refit={'completed': True}, gpu_inference_verified=True, samples=3)
+  replay.capture(engine, tmp_path, spec, receipt)
+  assert receipt['state'] == 'running' and receipt['gpu_record']['frames'] == 140
+  reference = replay.WholeSession(Engine())
+  result = replay.compare(reference, tmp_path, spec, lambda _: None)
+  assert result['frames_completed'] == 140
+  assert result['stateful_140_frames_verified'] is (offset == 0)
+  assert result['policy']['atol'] == 0.005 and result['policy']['rtol'] == 0
+  if offset:
+    assert result['failure_counts_by_output']['next_state_data'] == 140
+    assert result['failure_counts_by_output']['outputs:lanes'] == 139
+  with (tmp_path / replay.JOURNAL).open('r+b') as journal:
+    journal.truncate(100)
+  with pytest.raises((EOFError, ValueError)):
+    replay.compare(reference, tmp_path, spec, lambda _: None)
+
+
+def test_real_trial_admission_rechecks_memory_and_restores(rig, monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_memory_admission as admission
+  from openpilot.tools.jetson import nexo_n16_build_environment as env
+  from openpilot.tools.jetson import nexo_n16_driver_trace as driver
+  assert b.Bench(False).run()
+  monkeypatch.setattr(trial, 'trial', ORIGINAL_TRIAL)
+  monkeypatch.setattr(trial, 'ROOT', rig.root)
+  monkeypatch.setattr(trial, 'readiness', lambda guard, **kw: (rig.root/'current', b'{}', 2**34, 6905*MIB))
+  monkeypatch.setattr(audit, 'check_tactic_trace', lambda *args: {'target_bytes': TARGET, 'minimum_available_bytes': 2000*MIB})
+  monkeypatch.setattr(driver, 'reclaim_supervisor', lambda *args: {})
+  monkeypatch.setattr(env, 'bench_snapshot', dict)
+  def blocked(guard, seconds, *, target, **kw):
+    assert b.matches(rig.rows, b.DISPLAY) and guard() is True
+    assert target == TARGET
+    return {'status': 'blocked_memory_start_reserve'}
+  monkeypatch.setattr(admission, 'wait_for_reserve', blocked)
+  bench = b.Bench(True)
+  assert not bench.run()
+  assert bench.report['trial_state'] == 'blocked_preflight'
+  assert b.matches(rig.rows, ()) and not rig.armed
+  assert not list((rig.root/'cache').glob('nexo-n16-trial-*'))
+
+
+def test_first_measurement_cannot_be_skipped(rig):
+  with pytest.raises(RuntimeError, match='same-boot'):
+    with b.Bench(True).window(TARGET, rig.root / 'current', b'{}'):
+      pytest.fail('missing proof')
+  assert not rig.actions
+
+
+def test_unknown_service_response_rejected(monkeypatch):
+  monkeypatch.setattr(b.subprocess, 'run', lambda *a, **kw: SimpleNamespace(stdout='LoadState=loaded\nId=bad.service'))
+  with pytest.raises(RuntimeError, match='Incomplete'):
+    b.units()
+
+
+def test_no_capture_without_refit(tmp_path):
+  with pytest.raises(RuntimeError, match='smoke'):
+    replay.capture(None, tmp_path, {}, {'whole_plan_built': False})
+  assert not list(tmp_path.iterdir())
