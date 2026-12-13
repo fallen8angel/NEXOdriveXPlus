@@ -71,9 +71,9 @@ def test_lean_builder_requires_fresh_offroad_state(monkeypatch):
                 split_builder=True, workspace_mib=256)
 
 
-@pytest.mark.parametrize(('level', 'late'), [(0, False), (3, False), (3, True)])
+@pytest.mark.parametrize(('level', 'late', 'strip'), [(0, False, False), (3, False, False), (3, True, False), (3, True, True)])
 @pytest.mark.parametrize('available', [trial.MEMORY_FLOOR - 1, trial.MEMORY_FLOOR])
-def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, available, level, late):
+def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, available, level, late, strip):
   """Run the real vendor build.py against fake TensorRT and a private tiny file."""
   from openpilot.tools.jetson import nexo_n16_parser_memory as memory
   from openpilot.tools.jetson.nexo_n16_upstream_audit import BLOBS, blob_id
@@ -86,6 +86,10 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
   _, trt = fake_vendor()
   trt.IProgressMonitor = object
   trt.BuilderFlag.FP16 = 42
+  trt.BuilderFlag.STRIP_PLAN, trt.BuilderFlag.REFIT_IDENTICAL, trt.BuilderFlag.REFIT = 43, 44, 45
+  trt.Refitter = type('Refitter', (), dict(weights_validation=True, get_all_weights=list,
+                                           get_missing_weights=list, refit_cuda_engine=bool))
+  trt.OnnxParserRefitter = type('Parser', (), dict(refit_from_file=bool))
   class Logger:
     WARNING = 1
     def __init__(self, severity):
@@ -96,6 +100,9 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
     def build_serialized_network(self, network, config):
       assert self.max_threads == 1 and config.max_aux_streams == 0
       assert config.get_flag(trt.BuilderFlag.FP16)
+      assert config.get_flag(trt.BuilderFlag.STRIP_PLAN) is strip
+      assert config.get_flag(trt.BuilderFlag.REFIT_IDENTICAL) is strip
+      assert not config.get_flag(trt.BuilderFlag.REFIT)
       assert config.get_flag(trt.BuilderFlag.DISABLE_COMPILATION_CACHE)
       assert config.get_memory_pool_limit(trt.MemoryPoolType.WORKSPACE) == 256 << 20
       assert config.builder_optimization_level == level
@@ -124,7 +131,7 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
   monkeypatch.setattr(vendor, 'device_tag', lambda: 'mock')
   monkeypatch.setattr(trial, '_vendor_builder', lambda release: vendor)
   monkeypatch.setattr(memory, 'builder_memory_snapshot', lambda: {'MemAvailable_bytes': available})
-  status = {'lean_builder': True, 'checked_prepatch_reused': True, 'late_trim_requested': late}
+  status = {'lean_builder': True, 'checked_prepatch_reused': True, 'late_trim_requested': late, 'strip_refit_requested': strip}
   if late:
     from openpilot.tools.jetson import nexo_n16_host_allocator as allocator
     monkeypatch.setattr(allocator, 'glibc_sampler', lambda: lambda: {'glibc_in_use_bytes': 1024, 'glibc_free_arena_bytes': 320 << 20})
@@ -146,6 +153,9 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
       marker = trial.read_report(tmp_path / 'late-trim.json')
       assert marker['native_return_observed'] and marker['plan_returned']
       assert marker['refit_start_s'] <= marker['refit_finish_s'] <= marker['native_return_s']
+      assert ('at_refit_finish' in marker) is strip
+      if strip:
+        assert marker['refit_finish_s'] <= marker['at_refit_finish']['monotonic_s'] <= marker['native_return_s']
       assert marker['measurement']['rss_reduction_bytes'] == 0
       assert not marker['full_build_memory_savings_proven']
     else:
@@ -159,7 +169,11 @@ def test_pinned_jetlink_build_with_fake_trt(tmp_path, monkeypatch, checked, avai
     assert status['builder_input_sha256'] == cache.PATCHED_SHA
     assert status['serialization_entry_verified']
     assert status['after_build'] == status['before_serialization'] == status['before_parse'] == status['after_parse']
-    trial.verify_whole_plan_receipt(plan, trial.read_report(tmp_path / 'whole-plan-result.json'))
+    receipt = trial.read_report(tmp_path / 'whole-plan-result.json')
+    trial.verify_whole_plan_receipt(plan, receipt)
+    assert receipt.get('strip_refit_verified', False) is strip
+    if strip:
+      assert receipt['builder_input_sha256'] == cache.PATCHED_SHA
   assert 'jetlink.onnx_patch' not in sys.modules and vendor.trt is trt
   assert checked[1].read_bytes() == b'checked'
 
@@ -255,6 +269,10 @@ def test_late_trim_requires_opt3_and_live_guard(monkeypatch):
   monkeypatch.setattr(Path, 'is_file', lambda path: path == Path('/etc/nv_tegra_release') or original(path))
   with pytest.raises(RuntimeError, match='Offroad'):
     trial.trial(lambda: False, late_trim=True, **OPT3)
+  with pytest.raises(ValueError, match='Strip/refit'):
+    trial.trial(lambda: pytest.fail('invalid mode'), strip_refit=True, **OPT3)
+  with pytest.raises(RuntimeError, match='Offroad'):
+    trial.trial(lambda: False, late_trim=True, strip_refit=True, **OPT3)
 
 
 def test_late_trim_terminal_summary_keeps_failure_and_preserves_original():

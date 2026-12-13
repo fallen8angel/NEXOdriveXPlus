@@ -18,7 +18,8 @@ def validate_tactic_dram_mib(value, *, allow_low_memory=False, allow_tighter_tac
 
 
 class _BoundedBuilder:
-  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None):
+  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False):
+    self._strip_refit = strip_refit
     self._verify_lean_level = verify_lean_level
     self._on_returned = on_returned
     self._native, self._trt, self._limit = native, trt, limit
@@ -74,6 +75,9 @@ class _BoundedBuilder:
             or config.builder_optimization_level != 0 or self._native.max_threads != 1
             or config.max_aux_streams != 0):
           raise RuntimeError('Tighter tactic experiment effective profile changed before build')
+      if self._strip_refit:
+        from openpilot.tools.jetson.nexo_n16_strip_refit import configure_strip
+        configure_strip(self._trt, config)
       if self._on_verified is not None:
         self._on_verified()
     plan = self._native.build_serialized_network(network, config)
@@ -88,7 +92,8 @@ class _BoundedBuilder:
 class _TrtView:
   """Override only the pinned vendor module's TRT reference in this worker."""
 
-  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None):
+  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False):
+    self._strip_refit = strip_refit
     self._verify_lean_level = verify_lean_level
     self._on_returned = on_returned
     self._module, self._limit = module, limit
@@ -96,7 +101,7 @@ class _TrtView:
 
   def Builder(self, *args, **kwargs):
     return _BoundedBuilder(self._module.Builder(*args, **kwargs), self._module, self._limit,
-                           self._no_compilation_cache, self._on_verified, self._verify_lean_level, self._on_returned)
+                           self._no_compilation_cache, self._on_verified, self._verify_lean_level, self._on_returned, self._strip_refit)
 
   def __getattr__(self, name):
     return getattr(self._module, name)
@@ -105,7 +110,9 @@ class _TrtView:
 @contextmanager
 def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
                            no_compilation_cache=False, on_verified=None, allow_tighter_tactic=False,
-                           verify_lean_level=None, on_returned=None):
+                           verify_lean_level=None, on_returned=None, strip_refit=False):
+  if type(strip_refit) is not bool or (strip_refit and (verify_lean_level != 3 or not callable(on_returned))):
+    raise ValueError('Stripped plans require explicit monitored Opt3')
   if on_returned is not None and (verify_lean_level != 3 or not callable(on_returned)):
     raise ValueError('Native return observation requires the isolated lean Opt3 profile')
   if verify_lean_level is not None and (verify_lean_level not in (0, 3) or tactic_dram_mib != 256
@@ -129,7 +136,10 @@ def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
   original = vendor.trt
   if getattr(original, '__version__', None) != '10.3.0':
     raise RuntimeError('Requires pinned TensorRT 10.3.0')
-  vendor.trt = _TrtView(original, limit, no_compilation_cache, on_verified, verify_lean_level, on_returned)
+  if strip_refit:
+    from openpilot.tools.jetson.nexo_n16_strip_refit import check_api
+    check_api(original)
+  vendor.trt = _TrtView(original, limit, no_compilation_cache, on_verified, verify_lean_level, on_returned, strip_refit)
   try:
     yield
   finally:
