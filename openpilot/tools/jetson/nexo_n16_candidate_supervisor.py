@@ -178,9 +178,11 @@ def research_paths(data, root, folder):
   base = data / 'nexo-n16-candidate-research'
   if data.is_symlink() or base.is_symlink():
     raise ValueError('Unsafe research path')
-  base.mkdir(mode=0o700, exist_ok=True)
-  if (base.stat().st_dev != root.stat().st_dev or base.stat().st_mode & 0o077
-      or base.stat().st_uid != os.getuid()):
+  if not base.exists():
+    raise RuntimeError('Private research DATA not provisioned; verify the protected display-only installer')
+  if (not base.is_dir() or base.stat().st_dev != root.stat().st_dev
+      or stat.S_IMODE(base.stat().st_mode) != 0o700
+      or base.stat().st_uid != os.getuid() or base.stat().st_gid != os.getgid()):
     raise ValueError('Private research directory on protected DATA required')
   directory = base / folder
   if (directory.is_symlink() or not directory.is_dir() or directory.stat().st_dev != base.stat().st_dev
