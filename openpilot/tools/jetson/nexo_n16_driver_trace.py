@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import time
 
 from openpilot.tools.jetson.nexo_memory_recovery_audit import number, parse_client_total, read_bounded
@@ -13,6 +14,34 @@ FIELDS = ('evaluation_depth', 'evaluation_starts', 'between_allocations', 'betwe
           'cuda_samples', 'cuda_errors', 'cuda_free_bytes', 'cuda_total_bytes', 'cuda_min_free_bytes')
 HOST = ('NvMapMemUsed', 'NvMapMemFree', 'SReclaimable', 'Unevictable', 'Mlocked', 'VmallocUsed', 'KernelStack')
 POOL = ('page_pool_available_pages', 'page_pool_fills', 'page_pool_hits', 'page_pool_misses')
+
+
+def dma_inventory(root=Path('/sys/kernel/dmabuf/buffers')):
+  """Optional idle snapshot. Count only nvmap exports. Never report a partial total."""
+  try:
+    count = size = 0
+    with os.scandir(root) as entries:
+      for i, entry in enumerate(entries):
+        if i >= 512:
+          return {'status': 'truncated'}
+        if not entry.name.isdecimal() or not entry.is_dir(follow_symlinks=False):
+          return {'status': 'unexpected_entry'}
+        directory = Path(entry.path)
+        exporter = read_bounded(directory / 'exporter_name', 128)
+        if not exporter:
+          return {'status': 'incomplete'}
+        if exporter.strip().lower() != 'nvmap':
+          continue
+        amount = number(directory / 'size')
+        if amount is None:
+          return {'status': 'incomplete'}
+        count += 1
+        size += amount
+    return {'status': 'observed', 'nvmap_exports': count, 'nvmap_export_bytes': size}
+  except PermissionError:
+    return {'status': 'permission_denied'}
+  except OSError:
+    return {'status': 'unavailable'}
 
 
 def observe_nvmap(sample, debug=Path('/sys/kernel/debug/nvmap')):
@@ -74,15 +103,23 @@ def compare(start, end):
     return None
 
   ages = [age(start, x), age(end, y)]
-  valid = (all(a is not None and 0 <= a <= 500_000_000 for a in ages)
+  # Earlier releases sampled /proc before reading the shared counters. Retain a
+  # separately labelled estimate for small forward offsets, never a strict result.
+  comparable = (all(a is not None and -10_000_000 <= a <= 500_000_000 for a in ages)
            and y['cuda_sample_ns'] > x['cuda_sample_ns']
-           and type(x.get('cuda_total_bytes')) is int and x['cuda_total_bytes'] == y.get('cuda_total_bytes')
+           and type(x.get('cuda_total_bytes')) is int and x['cuda_total_bytes'] > 0
+           and x['cuda_total_bytes'] == y.get('cuda_total_bytes')
            and all(type(v.get('cuda_free_bytes')) is int and 0 <= v['cuda_free_bytes'] <= x['cuda_total_bytes']
                    for v in (x, y)))
+  valid = comparable and min(ages) >= 0
+  legacy = comparable and not valid and all('cuda_before_ram' not in r for r in (start, end))
+  delta = y['cuda_free_bytes'] - x['cuda_free_bytes'] if comparable else None
   keys = ('evaluation_starts', 'between_allocations', 'between_requested_bytes', 'outside_allocations',
           'outside_requested_bytes', 'cuda_samples', 'cuda_errors')
   host = (*POOL, *(k + '_bytes' for k in HOST))
-  return {'cuda_endpoint_age_ns': ages, 'cuda_free_delta_bytes': y['cuda_free_bytes'] - x['cuda_free_bytes'] if valid else None,
+  return {'cuda_endpoint_age_ns': ages, 'cuda_free_delta_bytes': delta if valid else None,
+          'legacy_nearby_cuda_delta_bytes': delta if legacy else None,
+          'alignment': 'prior_samples' if valid else 'legacy_estimate' if legacy else 'unavailable',
           'nvmap_clients': [r.get('nvmap_clients') for r in (start, end)],
           'host_delta': {k: end[k] - start[k] for k in host if type(start.get(k)) is int and type(end.get(k)) is int},
           'counter_delta': {k: y[k] - x[k] for k in keys if type(x.get(k)) is int and type(y.get(k)) is int},
@@ -108,3 +145,27 @@ def reclaim_supervisor(floor, previous_minimum):
       return row
     result.update(measure_heap_trim(snapshot=checked, trim=trim_glibc_heap), attempted=True)
   return result
+
+
+def interval_evidence(rows, peak):
+  """At most eight adjacent observations within the peak, preserving timing uncertainty."""
+  if not peak:
+    return []
+  inside = [row for row in rows if row.get('phase') == 'tensorrt_engine_build'
+            and type(row.get('observed_monotonic')) in (int, float)
+            and peak['start_s'] <= row['observed_monotonic'] <= peak['end_s']]
+  pairs = []
+  for a, b in zip(inside, inside[1:]):
+    if any(type(r.get('MemAvailable_bytes')) is not int for r in (a, b)):
+      continue
+    d = compare(a, b)
+    x, y = a.get('trt_requests', {}), b.get('trt_requests', {})
+    row = {'start_s': a['observed_monotonic'], 'end_s': b['observed_monotonic'],
+           'available_delta_bytes': b['MemAvailable_bytes'] - a['MemAvailable_bytes'],
+           'alignment': d['alignment'], 'cuda_free_delta_bytes': d['cuda_free_delta_bytes'],
+           'legacy_nearby_cuda_delta_bytes': d['legacy_nearby_cuda_delta_bytes']}
+    for k in ('live_bytes', 'tactic_starts', 'between_allocations', 'between_requested_bytes'):
+      if type(x.get(k)) is int and type(y.get(k)) is int:
+        row[k + '_delta'] = y[k] - x[k]
+    pairs.append(row)
+  return sorted(pairs, key=lambda r: r['available_delta_bytes'])[:8]

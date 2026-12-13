@@ -37,7 +37,7 @@ NEXO_FILES = {
 SERVICES = ('carrot-jetlink.service', 'carrot-jetlink-hud.service',
             'carrot-jetlink-boot-display.service', 'carrot-jetlink-xorg.service',
             'carrot-jetlink-wifi.service', 'nexo-jetson-ncm.service')
-PROPERTIES = ('LoadState', 'ActiveState', 'SubState', 'MainPID', 'MemoryCurrent')
+PROPERTIES = ('LoadState', 'ActiveState', 'SubState', 'MainPID', 'MemoryCurrent', 'NRestarts')
 CACHE_LIMIT = 256
 
 
@@ -80,7 +80,7 @@ def parse_service(stdout):
     return value if re.fullmatch(r'[a-z][a-z-]{0,31}', value) else None
   return {'load_state': state('LoadState'), 'active_state': state('ActiveState'),
           'sub_state': state('SubState'), 'main_pid': number('MainPID'),
-          'memory_current_bytes': number('MemoryCurrent')}
+          'memory_current_bytes': number('MemoryCurrent'), 'restarts': number('NRestarts')}
 
 
 def service_snapshot(run=subprocess.run):
@@ -200,3 +200,62 @@ def compare_environment(root=ROOT, *, memory=None, services=None, diagnostic=Non
     'engine_build_attempted': False, 'automatic_build_allowed': False,
     'engine_transfer_approved': False, 'production_activation_allowed': False,
   }
+
+
+def bench_snapshot():
+  """Read service charges and main-process PSS only at idle checkpoints."""
+  from openpilot.tools.jetson.comma_research_audit import pss_snapshot
+  from openpilot.tools.jetson.nexo_n16_driver_trace import HOST, dma_inventory, observe_nvmap
+  services = service_snapshot()
+  for row in services.values():
+    pid = row.get('main_pid')
+    if pid:
+      row['main_pss_bytes'] = pss_snapshot(pid).get('Pss_bytes')
+  nvmap = meminfo_bytes(fields=HOST[:2])
+  observe_nvmap(nvmap)
+  return {'services': services, 'nvmap': nvmap, 'dma_buf': dma_inventory(),
+          'available_bytes': meminfo_bytes().get('MemAvailable_bytes'),
+          'carrot_stopped_pair_observed': all(services[name].get('load_state') == 'loaded'
+                                              and services[name].get('active_state') == 'inactive'
+                                              for name in SERVICES[:2]),
+          'services_changed': False, 'reclaimable_service_bytes': None}
+
+
+def compare_services(before, after):
+  """Presence after cleanup cannot establish that a restart or a physical recovery succeeded."""
+  result = {}
+  for name in SERVICES:
+    a, b = before['services'][name], after['services'][name]
+    if a.get('active_state') != 'active':
+      result[name] = 'no_active_baseline'
+    elif b.get('active_state') != 'active':
+      result[name] = 'not_confirmed_active'
+    elif type(a.get('restarts')) is int and type(b.get('restarts')) is int and b['restarts'] > a['restarts']:
+      result[name] = 'active_restart_observed'
+    elif not a.get('main_pid') or not b.get('main_pid'):
+      result[name] = 'active_pid_unknown'
+    else:
+      result[name] = 'active_same_pid' if a['main_pid'] == b['main_pid'] else 'active_changed_pid'
+  return result
+
+
+def driver_report(root=ROOT):
+  """Replay a stored timeline without starting SSH, a CUDA context or a builder."""
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import direct_path_evidence, whole_memory_history
+  from openpilot.tools.jetson.nexo_n16_memory_admission import headroom_target
+  history = whole_memory_history(root / 'cache', experiment='driver_trace')
+  out = {'current_idle_snapshot': bench_snapshot(), 'guard_stop_matched': history['memory_evidence_consistent'],
+         'automatic_build_allowed': False, 'production_activation_allowed': False}
+  latest = direct_path_evidence(root / 'cache', experiment='headroom')
+  out['headroom_trial'] = {key: latest.get(key) for key in (
+    'receipt_present', 'receipt_consistent', 'outcome', 'phase', 'whole_engine_synthetic_verified',
+    'constant_input_inference_ms', 'initial_memavailable_bytes', 'minimum_memavailable_bytes')}
+  if not out['guard_stop_matched']:
+    out['reason'] = history.get('reason', 'missing_or_unmatched_driver_trace')
+    return out
+  out['retained_window'] = history.get('largest_ram_drop')
+  out['intervals_by_ram_change'] = history.get('driver_intervals', [])
+  out['history_truncated'] = history['history_truncated']
+  out['previous_minimum_bytes'] = history['minimum_memavailable_bytes']
+  out['headroom_target_bytes'] = headroom_target(history['initial_memavailable_bytes'], history['minimum_memavailable_bytes'])
+  return out
