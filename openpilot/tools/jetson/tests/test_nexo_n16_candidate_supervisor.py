@@ -1,4 +1,6 @@
-from types import SimpleNamespace
+import multiprocessing
+import os
+import time
 
 import pytest
 
@@ -106,3 +108,21 @@ def test_disconnected_confirmation_required(tmp_path):
   with pytest.raises(ValueError, match='physically disconnected'):
     supervisor.run_pair(lambda: pytest.fail('guard should not run'), tmp_path, tmp_path,
                         'input-test', 'a' * 64, 1)
+
+
+def wait_child(parent):
+  supervisor.child_session(parent)
+  time.sleep(60)
+
+
+def test_real_spawn_is_terminated_after_guard_loss():
+  ctx = multiprocessing.get_context('spawn')
+  child = ctx.Process(target=wait_child, args=(os.getpid(),))
+  checks = iter([True, False])
+  with pytest.raises(RuntimeError, match='guard lost'):
+    supervisor.supervise(child, lambda: next(checks), lambda: supervisor.START_MIN,
+                         lambda: True, {}, 'cold')
+  assert child.pid is not None
+  assert not child.is_alive()
+  assert child.exitcode != 0
+  child.close()
