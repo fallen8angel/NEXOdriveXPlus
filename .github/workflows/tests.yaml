@@ -110,7 +110,7 @@ jobs:
 
   n16_official_x86_candidates:
     name: N16 official x86 CPU tactic candidates
-    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'research/n16-real-candidate-ci' || github.head_ref == 'research/n16-guarded-candidate-pair' || (github.head_ref == 'research/n16-private-candidate-transfer' || github.head_ref == 'nexo/n16-private-bundle-audit-20261213'))) || (github.event_name == 'workflow_dispatch' && inputs.n16_x86_candidates)
+    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'research/n16-real-candidate-ci' || github.head_ref == 'research/n16-guarded-candidate-pair' || (github.head_ref == 'research/n16-private-candidate-transfer' || (github.head_ref == 'nexo/n16-private-bundle-audit-20261213' || github.head_ref == 'research/n16-p0-cpu-equivalence')))) || (github.event_name == 'workflow_dispatch' && inputs.n16_x86_candidates)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -124,7 +124,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install pytest numpy onnx==1.23.0 onnxruntime==1.23.2
       - name: Exercise the offline extractor and manifest checks
-        run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_carrot_light2_seed_candidates.py openpilot/tools/jetson/tests/test_nexo_n16_seed_candidates.py
+        run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_carrot_light2_seed_candidates.py openpilot/tools/jetson/tests/test_nexo_n16_seed_candidates.py openpilot/tools/jetson/tests/test_n16_candidate_cpu_equivalence.py
       - name: Fetch existing public pinned model and reviewed patch sources
         run: |
           set -euo pipefail
@@ -145,7 +145,7 @@ jobs:
             --model "$RUNNER_TEMP/n16.onnx" --candidate-output "$RUNNER_TEMP/n16-candidates" \
             --report "$RUNNER_TEMP/n16-candidate-acceptance.json"
       - name: Verify actual private transfer round trip against reviewed inventory
-        if: (github.head_ref == 'research/n16-private-candidate-transfer' || github.head_ref == 'nexo/n16-private-bundle-audit-20261213')
+        if: (github.head_ref == 'research/n16-private-candidate-transfer' || (github.head_ref == 'nexo/n16-private-bundle-audit-20261213' || github.head_ref == 'research/n16-p0-cpu-equivalence'))
         run: |
           set -euo pipefail
           PYTHONPATH="$PWD" python -m openpilot.tools.jetson.nexo_n16_candidate_transfer pack "$RUNNER_TEMP/n16-candidates" "$RUNNER_TEMP/n16-private.bundle"
@@ -164,8 +164,17 @@ jobs:
           print(receipt)
           output = base / 'n16-private-roundtrip'
           output.mkdir(mode=0o700)
-          print(unpack(base / 'n16-private.bundle', output))
+          result = unpack(bundle, output, expected_bundle_sha256=receipt['bundle_sha256'])
+          assert result['bundle_sha256'] == receipt['bundle_sha256']
+          print(result)
           PY
+      - name: Compare isolated operator outputs on CPU before and after transfer
+        if: github.head_ref == 'research/n16-p0-cpu-equivalence'
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD" python tools/ci/n16_candidate_cpu_equivalence.py \
+            "$RUNNER_TEMP/n16-candidates" "$RUNNER_TEMP/n16-private-roundtrip" \
+            --report "$RUNNER_TEMP/n16-candidate-cpu-equivalence.json"
       - uses: actions/upload-artifact@v4
         with:
           name: n16-x86-candidate-metadata
@@ -173,6 +182,7 @@ jobs:
           path: |
             ${{ runner.temp }}/n16-candidate-acceptance.json
             ${{ runner.temp }}/n16-candidates/candidate-inventory.json
+            ${{ runner.temp }}/n16-candidate-cpu-equivalence.json
           retention-days: 7
       - name: Remove temporary model and candidate graphs
         if: always()
