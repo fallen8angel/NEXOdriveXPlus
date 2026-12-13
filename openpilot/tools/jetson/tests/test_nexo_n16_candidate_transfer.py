@@ -105,3 +105,48 @@ def test_transfer_guard_denial(tmp_path, inventory):
   with pytest.raises(RuntimeError, match='guard lost'):
     transfer.unpack(bundle, dest, pin, check=lambda: False)
   assert not list(dest.iterdir())
+
+
+@pytest.fixture
+def protected_fixture(tmp_path, monkeypatch, inventory):
+  from openpilot.tools.jetson import carrot_external_stage, nexo_n16_candidate_supervisor
+  directory, pin, _ = inventory
+  # unpack's default pin is deliberately immutable in production; supply the
+  # fixture pin explicitly when exercising the protected intake wrapper.
+  original_unpack = transfer.unpack
+  monkeypatch.setattr(transfer, 'unpack', lambda bundle, staged, **kw: original_unpack(bundle, staged, pin, **kw))
+  monkeypatch.setattr(carrot_external_stage, 'protected_data', lambda root: None)
+  monkeypatch.setattr(nexo_n16_candidate_supervisor, 'DISK_MIN', 0)
+  monkeypatch.setattr(nexo_n16_candidate_supervisor, 'DISK_FLOOR', 0)
+  # Do not pretend an actual device is present. Test the transaction only.
+  data = tmp_path / 'data'
+  root = data / 'runtime'
+  (root / 'updates').mkdir(parents=True)
+  (root / 'cache').mkdir()
+  (root / 'current').mkdir()
+  (root / 'updates/nexo-ncm.json').write_text(json.dumps({'display_only': True, 'transport': 'ncm-tcp'}))
+  bundle = tmp_path / 'private.n16'
+  transfer.pack(directory, bundle, pin)
+  return data, root, bundle
+
+
+def test_intake_transaction(protected_fixture):
+  data, root, bundle = protected_fixture
+  result = transfer.receive(bundle, 'input-test', lambda: True, root, data)
+  assert result['state'] == 'verified_private_candidates'
+  assert result['gpu_build_authorized'] is False
+  base = data / 'nexo-n16-candidate-research'
+  assert [p.name for p in base.iterdir()] == ['input-test']
+  assert (base / 'input-test/tactic-0111.onnx').read_bytes() == b'fixture operator'
+  with pytest.raises(FileExistsError):
+    transfer.receive(bundle, 'input-test', lambda: True, root, data)
+  assert [p.name for p in base.iterdir()] == ['input-test']
+
+
+def test_intake_corruption_leaves_no_published_folder(protected_fixture):
+  data, root, bundle = protected_fixture
+  raw = bundle.read_bytes()
+  bundle.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+  with pytest.raises(ValueError, match='payload SHA256'):
+    transfer.receive(bundle, 'input-test', lambda: True, root, data)
+  assert not list((data / 'nexo-n16-candidate-research').iterdir())
