@@ -775,7 +775,7 @@ def install(bundle, sha256, ncm=None, check_only=False):
       os.rename(candidate, release)
       sync_dir(release.parent)
   if display_only:
-    # This is intentionally after check_only returned and after the signed
+    # This is intentionally after check_only returned and after the checksummed
     # package/ABI preflight, but before any service stop or model switch.
     provision_candidate_research()
   if previous == release and (helper is None or helper.load(ROOT) == ncm):
