@@ -395,3 +395,70 @@ and measurement before attributing any change. Refit milestones remain
 mandatory before engine load. Never repeat a profile or delete its evidence.
 Results use nexo-n16-whole-pressure-trim-{result,memory}.json. Three
 finite calls do not establish parity or permit activation.
+
+## Correlating the repeated RAM drop on Orin
+
+The c152ed265f2c91b2d20cfdbf2714b93846cc8db3 device report stopped
+before refit. A 749.6 MiB drop over 1.56 seconds coincided with a
+29.2 MiB RSS increase, a 28 MiB increase in live allocator bytes and
+235 timed phase starts. The scoped allocation peak was 68 MiB. The
+earlier strip trial lost 753.5 MiB while RSS fell 60.4 MiB. Neither
+identifies the owner. A 2 GiB stop is not proof of CMA exhaustion.
+
+Rechecked ajouatom/openpilot carrot-wip 960874fd24a3322ffaa232f537b86d7abf04fa46
+against the boot, activation, probe, platform, cache and TensorRT files
+in nexo_n16_build_environment. The reviewed blobs are unchanged.
+Jetlink (MIT) on ajouatom/carrot-jetson main
+d0dc96fa32410403dfb2fefff3e2909c11ec109b supplies the installed
+build.py, cudart.py and timing cache path. Upstream sets 40% of
+available RAM for workspace bounded to 256 MiB through 4 GiB. It can
+load a matching cache and probes before starting services. The NEXO
+experiment leaves services running and keeps its own cold scratch
+cache, fixed workspace, tactic pool and opt3 settings. The historical
+probe does not document the actual cache, power mode or RAM peak.
+No upstream code was vendored. The TensorRT 10.3 allocator API was
+checked against NVIDIA/TensorRT release/10.3
+5b990f0a739d8faf962dfe54f4829942633c639c (Apache 2.0 headers).
+
+For a disconnected Offroad bench only, use the already approved SSH
+identity and verified deployment. Keep Display Only. A matching previous
+tactic trace must show a pre-refit memory stop, active measurement and a
+drop of at least 512 MiB exceeding the allocator peak. This independent
+experiment refuses pressure trim, duplicate evidence and missing safety
+checks. Never remove previous results to run it.
+
+    /opt/carrot-jetlink/venv/bin/python -B -m openpilot.tools.jetson.nexo_n16_trt_trial \
+      --comma-ssh comma@192.168.100.127 \
+      --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519 \
+      --whole-carrot-probe --split-builder --whole-lean-builder --whole-lean-opt3 \
+      --whole-late-trim --whole-strip-refit --whole-tactic-trace --whole-driver-trace \
+      --workspace-mib 256 --optimization-level 3 --tactic-dram-mib 256 \
+      --whole-no-compilation-cache --reuse-checked-prepatch --whole-memory-wait-s 120 --samples 3
+
+Inspect cache/nexo-n16-whole-driver-trace-{result,memory}.json.
+The result retains the largest observed drop even after its raw samples
+roll out of the 256-row tail. The retrospective audit recomputes only
+the retained tail. Compare largest_ram_drop.driver with request_delta
+and delta. Between counts cover completed allocations inside Evaluating
+tactic times with no Measuring tactic time open, including setup and
+teardown. Outside counts cover the rest outside both. Overlapping builder
+callbacks cannot identify an individual tactic or prove causation.
+
+CUDA free space is queried through the same Jetlink runtime on allocator
+threads at most once per 100 ms following a successful allocation or free.
+No new context is requested by the supervisor. A delta requires distinct
+samples no older than 500 ms at each endpoint and equal reported totals.
+Null means insufficient evidence. Check cuda_samples and cuda_errors before
+interpreting raw counters. Timing can change under instrumentation.
+NvMap client totals, raw page pool counters and optional kernel fields may
+be missing. Do not change debugfs permissions. Never add these views to
+RSS or infer driver usage by subtraction on shared memory.
+
+Before admission only, the idle supervisor can release its own unused
+glibc pages once if free arena reaches both 32 MiB and the previous guard
+shortfall. Inspect supervisor_reclaim for actual before and after readings.
+This does not change the isolated builder's Late Trim trigger. It neither
+drops filesystem caches nor stops any service. No estimated reclaim counts
+toward the reserve. The original 2 GiB guard, STRIP_PLAN, identical refit
+and synthetic replay gates remain mandatory. A successful three-frame
+probe still requires separate accuracy and sequence testing.
