@@ -110,7 +110,7 @@ jobs:
 
   n16_official_x86_candidates:
     name: N16 official x86 CPU tactic candidates
-    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'research/n16-real-candidate-ci' || github.head_ref == 'research/n16-guarded-candidate-pair')) || (github.event_name == 'workflow_dispatch' && inputs.n16_x86_candidates)
+    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'research/n16-real-candidate-ci' || github.head_ref == 'research/n16-guarded-candidate-pair' || github.head_ref == 'research/n16-private-candidate-transfer')) || (github.event_name == 'workflow_dispatch' && inputs.n16_x86_candidates)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -144,6 +144,20 @@ jobs:
             --donor "$RUNNER_TEMP/n16-donor-patch.py" --vendor "$RUNNER_TEMP/n16-vendor-patch.py" \
             --model "$RUNNER_TEMP/n16.onnx" --candidate-output "$RUNNER_TEMP/n16-candidates" \
             --report "$RUNNER_TEMP/n16-candidate-acceptance.json"
+      - name: Verify actual private transfer round trip against reviewed inventory
+        if: github.head_ref == 'research/n16-private-candidate-transfer'
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD" python -m openpilot.tools.jetson.nexo_n16_candidate_transfer pack "$RUNNER_TEMP/n16-candidates" "$RUNNER_TEMP/n16-private.bundle"
+          PYTHONPATH="$PWD" python - "$RUNNER_TEMP" <<'PY'
+          import sys
+          from pathlib import Path
+          from openpilot.tools.jetson.nexo_n16_candidate_transfer import unpack
+          base = Path(sys.argv[1])
+          output = base / 'n16-private-roundtrip'
+          output.mkdir(mode=0o700)
+          print(unpack(base / 'n16-private.bundle', output))
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: n16-x86-candidate-metadata
@@ -154,7 +168,7 @@ jobs:
           retention-days: 7
       - name: Remove temporary model and candidate graphs
         if: always()
-        run: rm -rf "$RUNNER_TEMP/n16.onnx" "$RUNNER_TEMP/n16-candidates" "$RUNNER_TEMP/n16-donor-patch.py" "$RUNNER_TEMP/n16-vendor-patch.py"
+        run: rm -rf "$RUNNER_TEMP/n16.onnx" "$RUNNER_TEMP/n16-candidates" "$RUNNER_TEMP/n16-donor-patch.py" "$RUNNER_TEMP/n16-vendor-patch.py" "$RUNNER_TEMP/n16-private.bundle" "$RUNNER_TEMP/n16-private-roundtrip"
 
   n16_candidate_cache_contract:
     name: N16 private candidate cache contract (CPU only)
@@ -171,7 +185,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install pytest
       - name: Verify private cache handoff and guard contracts without TensorRT
-        run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_nexo_n16_candidate_cache.py openpilot/tools/jetson/tests/test_nexo_n16_candidate_supervisor.py
+        run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_nexo_n16_candidate_cache.py openpilot/tools/jetson/tests/test_nexo_n16_candidate_supervisor.py openpilot/tools/jetson/tests/test_nexo_n16_candidate_transfer.py
 
   cruise_timing_regression:
     name: Bounded NEXO cruise timing diagnostics
