@@ -1,0 +1,216 @@
+"""Private N16 candidate timing-cache research contract, not an executable trial.
+
+Reuse Carrot's strict cache attachment and bounded TensorRT builder. The
+worker below is NOT connected to a CLI, service or vehicle. A separate
+Offroad supervisor with continuous memory monitoring and kill/cleanup
+must be integrated and reviewed before calling it on hardware.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import re
+
+from openpilot.tools.jetson import nexo_n16_seed_candidates as candidates
+from openpilot.tools.jetson.carrot_external_donor_seed import RUNTIME_FIELDS, copy_verified
+from openpilot.tools.jetson.carrot_external_timing import NAME, MAX_BYTES, build_cached
+from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN, RUNTIME_FLOOR
+from openpilot.tools.jetson.nexo_n16_trt_memory import bounded_vendor_builder
+
+WORKSPACE = 256 << 20
+PROFILE = {'fp16': True, 'strongly_typed': False, 'optimization_level': 3,
+           'workspace_bytes': WORKSPACE, 'tactic_dram_bytes': 256 << 20,
+           'max_threads': 1, 'max_aux_streams': 0, 'disable_compilation_cache': True,
+           'strip_refit': False}
+SHA = re.compile(r'[a-f0-9]{64}')
+MAX_MANIFEST = 256 << 10
+MAX_PLAN = 64 << 20
+
+
+def valid_sha(value):
+  return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+def runtime_contract(runtime):
+  if (not isinstance(runtime, dict) or set(runtime) != set(RUNTIME_FIELDS)
+      or runtime['device'] != 'Orin-sm87' or runtime['trt_version'] != '10.3.0'
+      or not isinstance(runtime['l4t_package'], str) or not runtime['l4t_package'].startswith('36.4.7-')
+      or not isinstance(runtime['device_model'], str) or not runtime['device_model']
+      or any(type(runtime[k]) is not int or runtime[k] <= 0 for k in RUNTIME_FIELDS[4:])):
+    raise ValueError('Incomplete or incompatible Orin runtime identity')
+  return dict(runtime)
+
+
+def read_inventory(directory, pin):
+  if not valid_sha(pin):
+    raise ValueError('Independently reviewed N16 inventory SHA256 required')
+  manifest = directory / 'candidate-inventory.json'
+  if (directory.is_symlink() or manifest.is_symlink() or not manifest.is_file()
+      or not 0 < manifest.stat().st_size <= MAX_MANIFEST):
+    raise ValueError('Invalid private candidate manifest')
+  with manifest.open('rb') as stream:
+    data = stream.read(MAX_MANIFEST + 1)
+  if len(data) > MAX_MANIFEST or hashlib.sha256(data).hexdigest() != pin:
+    raise ValueError('N16 candidate manifest SHA256 mismatch')
+  report = json.loads(data)
+  evidence = candidates.verify_inventory(directory, report)
+  if report.get('independent_standard_ops') is not True:
+    raise ValueError('Expected isolated N16 standard operators')
+  return report, evidence
+
+
+def prepare(directory: Path, pin, index, expected_runtime):
+  """CPU-only selection. No cache, CUDA import, GPU authorization or writes."""
+  report, evidence = read_inventory(directory, pin)
+  if type(index) is not int:
+    raise ValueError('Expected one explicit candidate index')
+  rows = [row for row in report['candidates'] if row['index'] == index]
+  if len(rows) != 1:
+    raise ValueError('Candidate is not in the reviewed inventory')
+  row = rows[0]
+  return {'model_sha256': candidates.SOURCE_SHA, 'patched_sha256': candidates.PATCHED_SHA,
+          'builder_blob': candidates.BUILDER, 'inventory_sha256': pin,
+          'candidate': dict(row), 'runtime': runtime_contract(expected_runtime),
+          'profile': dict(PROFILE), 'inventory_verified': evidence['candidate_bytes_verified'],
+          'gpu_build_authorized': False, 'production_activation_allowed': False}
+
+
+def binding(study):
+  """A seed from another model, candidate, runtime or profile is not reusable."""
+  if (study.get('model_sha256') != candidates.SOURCE_SHA
+      or study.get('patched_sha256') != candidates.PATCHED_SHA
+      or study.get('builder_blob') != candidates.BUILDER
+      or study.get('profile') != PROFILE or not valid_sha(study.get('inventory_sha256'))
+      or not valid_sha(study.get('candidate', {}).get('sha256'))):
+    raise ValueError('Wrong N16 study identity')
+  return {'model_sha256': candidates.SOURCE_SHA, 'patched_sha256': candidates.PATCHED_SHA,
+          'builder_blob': candidates.BUILDER, 'inventory_sha256': study['inventory_sha256'],
+          'candidate_sha256': study['candidate']['sha256'],
+          'runtime': runtime_contract(study['runtime']), 'profile': dict(PROFILE)}
+
+
+def cache_receipt(study, path, *, empty_bytes):
+  if (path.name != NAME or path.is_symlink() or not path.is_file()
+      or type(empty_bytes) is not int or empty_bytes <= 0
+      or not empty_bytes < path.stat().st_size <= MAX_BYTES):
+    raise ValueError('No usable bounded timing cache payload')
+  return {'binding': binding(study), 'name': NAME, 'bytes': path.stat().st_size,
+          'sha256': candidates.source_digest(path), 'empty_cache_bytes': empty_bytes,
+          'tactic_hits_measured': False, 'production_activation_allowed': False}
+
+
+def validate_seed(study, receipt):
+  if (not isinstance(receipt, dict) or receipt.get('binding') != binding(study)
+      or receipt.get('name') != NAME or not valid_sha(receipt.get('sha256'))
+      or type(receipt.get('empty_cache_bytes')) is not int or receipt['empty_cache_bytes'] <= 0
+      or type(receipt.get('bytes')) is not int or not receipt['empty_cache_bytes'] < receipt['bytes'] <= MAX_BYTES
+      or receipt.get('production_activation_allowed') is not False
+      or receipt.get('tactic_hits_measured') is not False):
+    raise ValueError('Candidate timing seed identity or size mismatch')
+
+
+def build_private_candidate(vendor, directory, study, stage, *, guard, sample, runtime, seed_path=None, seed=None):
+  """One cold OR warm build in a disposable *externally supervised* worker.
+
+  No automatic repeat, engine deserialization, production cache access or
+  whole-model build. The supervisor must enforce the existing continuous
+  Offroad, 2 GiB reserve, timeout and process-group cleanup outside this
+  blocking native call. This internal function is not a standalone runner.
+  """
+  if not callable(guard) or not callable(sample) or not callable(runtime):
+    raise ValueError('A supervised worker and measured runtime are required')
+  if guard() is not True:
+    raise RuntimeError('Offroad supervisor denied candidate trial')
+  expected = binding(study)
+  checked = prepare(directory, study['inventory_sha256'], study['candidate']['index'], study['runtime'])
+  if checked != study:
+    raise ValueError('Candidate selection changed')
+  if runtime_contract(runtime()) != expected['runtime']:
+    raise ValueError('Orin runtime mismatch; no cold fallback')
+  # Hash the loaded donor implementation, not merely its advertised version.
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import blob_id, read_bounded
+  if (blob_id(read_bounded(Path(vendor.__file__))) != candidates.BUILDER
+      or vendor.strongly_typed_only() is not False):
+    raise ValueError('Unexpected vendor builder or precision contract')
+  live = candidates.LIVE_ROOT.resolve()
+  if any(p.resolve().is_relative_to(live) for p in (directory, stage)):
+    raise ValueError('Use an independent scratch location, never installed DATA')
+  if (seed_path is None) != (seed is None):
+    raise ValueError('Warm candidate needs both a seed file and its reviewed receipt')
+  if seed is not None:
+    validate_seed(study, seed)
+    if seed_path.is_symlink() or seed_path.resolve().is_relative_to(live):
+      raise ValueError('Unsafe private seed path')
+  def checkpoint(minimum=RUNTIME_FLOOR):
+    if guard() is not True:
+      raise RuntimeError('Offroad supervisor denied candidate trial')
+    measured = sample()
+    available = measured.get('MemAvailable_bytes')
+    if type(available) is not int or available < minimum:
+      raise RuntimeError('Candidate trial below existing memory reserve')
+    return measured
+  checkpoint(START_MIN)
+  stage.mkdir(mode=0o700, exist_ok=False)
+  row = study['candidate']
+  source = stage / 'candidate.onnx'
+  plan = stage / 'discard.plan'
+  with (directory / row['name']).open('rb') as stream:
+    copy_verified(stream, source, row)
+  if seed is not None:
+    with seed_path.open('rb') as stream:
+      copy_verified(stream, stage / NAME, seed)
+  from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
+  try:
+    with bounded_vendor_builder(vendor, 256, allow_low_memory=True, no_compilation_cache=True,
+                                verify_lean_level=3, on_verified=checkpoint):
+      build_cached(vendor, source, plan, seed, checkpoint, verify_workspace=True,
+                   fp16=True, optimization_level=3, workspace=WORKSPACE)
+    checkpoint()
+    attached = read_report(stage / ('timing-cold.json' if seed is None else 'timing-seed.json'))
+    if (attached.get('accepted') is not True
+        or attached.get('initial_cache') != ('empty' if seed is None else 'seeded')
+        or attached.get('effective_workspace_bytes') != WORKSPACE):
+      raise RuntimeError('Missing strict timing-cache attachment evidence')
+    if plan.is_symlink() or not plan.is_file() or not 0 < plan.stat().st_size <= MAX_PLAN:
+      raise ValueError('Unexpected candidate plan')
+    output = cache_receipt(study, stage / NAME, empty_bytes=attached['empty_cache_bytes'])
+    return {'binding': expected, 'mode': 'cold' if seed is None else 'warm',
+            'accepted': True, 'input_seed_sha256': None if seed is None else seed['sha256'],
+            'output_seed': output, 'candidate_build_completed': True,
+            'tactic_hits_measured': False, 'build_memory_fit_proven': False,
+            'production_activation_allowed': False}
+  finally:
+    plan.unlink(missing_ok=True)
+    plan.with_suffix('.json').unlink(missing_ok=True)
+
+
+def compare_pair(study, cold, warm, cold_monitor, warm_monitor):
+  """Compare independently monitored matched runs; no full-engine inference."""
+  expected = binding(study)
+  for record, mode, monitor in ((cold, 'cold', cold_monitor), (warm, 'warm', warm_monitor)):
+    if (record.get('binding') != expected or record.get('mode') != mode
+        or record.get('candidate_build_completed') is not True or record.get('accepted') is not True
+        or record.get('production_activation_allowed') is not False):
+      raise ValueError('Incomplete matched candidate build evidence')
+    validate_seed(study, record.get('output_seed'))
+    if (monitor.get('complete') is not True or monitor.get('guard_passed') is not True
+        or monitor.get('binding') != expected or monitor.get('mode') != mode
+        or type(monitor.get('samples')) is not int or monitor['samples'] < 2
+        or type(monitor.get('initial_available_bytes')) is not int or monitor['initial_available_bytes'] < START_MIN
+        or type(monitor.get('minimum_available_bytes')) is not int
+        or not RUNTIME_FLOOR <= monitor['minimum_available_bytes'] <= monitor['initial_available_bytes']
+        or type(monitor.get('elapsed_ms')) is not int or monitor['elapsed_ms'] <= 0):
+      raise ValueError('Incomplete independent guard and memory measurements')
+  if cold.get('input_seed_sha256') is not None or warm.get('input_seed_sha256') != cold['output_seed']['sha256']:
+    raise ValueError('Warm build did not use the exact cold candidate seed')
+  if abs(cold_monitor['initial_available_bytes'] - warm_monitor['initial_available_bytes']) > 32 << 20:
+    raise ValueError('Initial memory differs by more than 32 MiB; pair not comparable')
+  def drop(monitor):
+    return monitor['initial_available_bytes'] - monitor['minimum_available_bytes']
+  return {'scope': 'single_candidate_cold_warm', 'cold_sampled_drop_bytes': drop(cold_monitor),
+          'warm_sampled_drop_bytes': drop(warm_monitor),
+          'sampled_drop_reduction_bytes': drop(cold_monitor) - drop(warm_monitor),
+          'elapsed_reduction_ms': cold_monitor['elapsed_ms'] - warm_monitor['elapsed_ms'],
+          'tactic_hits_measured': False, 'full_build_memory_savings_proven': False,
+          'production_activation_allowed': False}
