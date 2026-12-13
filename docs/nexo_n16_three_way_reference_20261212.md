@@ -635,3 +635,49 @@ while the child waits. Median launcher PSS fell from 12621 to 3847 KiB.
 Supervisor PSS rose from 18352 to 19099 KiB. Median paired totals fell
 from 30974 to 22946 KiB. These values exclude systemd, SSH, model loading
 and CUDA. They cannot predict Jetson MemAvailable or build success.
+
+## Optional detached bench with the Jetlink server paused
+
+On 4aa45a39307b63ca4f1d48ad14c5adfb8a34d5c1 the measured quiet
+minimum fell 5517312 bytes short. Server Private_Dirty (19580 KiB) was
+measured separately and cannot be credited as free RAM. The server
+profile isolates the extra change in MemAvailable after the display pause.
+
+Rechecked ajouatom/openpilot carrot-wip 960874fd24a3322ffaa232f537b86d7abf04fa46.
+The stop order adapts the stopped-server and HUD prerequisite in
+tools/jetlink/boot_update.py (f93a4ed9ab05462e2aebc4542f8abe77b6f10c68)
+and update_host.py (4e21560e1514e26fac9d162d70bd8ef1879ee5de).
+The installed Jetlink MIT vendor remains ajouatom/carrot-jetson main
+d0dc96fa32410403dfb2fefff3e2909c11ec109b. Its tools/jetlink/install_server.sh
+defines the enabled server. NEXO protected_ncm.py separately owns the
+network worker and configures the TCP server. No vendor unit, boot setting,
+release selection or model cache is modified by this option.
+
+Use the bench function above **only on a physically detached bench**.
+Keep power and SSH connected. TCP 5599, HUD data and the display will
+temporarily stop. Use the first two commands only for measurement.
+
+```sh
+bench '--measure --pause-jetlink --confirm-disconnected'
+bench '--status --pause-jetlink'
+```
+
+Check the physical display and the same boot and commit. Require restored,
+listener_restored, network_unchanged, control_unchanged, gain_confirmed,
+settled, target_observed and ready_for_build_check. Both pauses must
+settle. The smallest of the last three server-off samples must exceed the
+highest of the final three display-only pause samples and meet the dynamic
+target. Network evidence includes the NCM worker, counters and carrier,
+the Wi-Fi service and any visible wireless interfaces. This does not prove
+Internet access. SSH safety checks continue. Restored TCP requires the
+Jetlink MainPID on 192.168.100.250:5599. It cannot prove physical output.
+The transient ExecStopPost attempts recovery even after worker death.
+Power loss requires a normal boot and fresh measurements. If recovery
+is unconfirmed inspect unit status and the bench journal before retrying.
+
+Only after all checks above, the separate build command is
+`bench '--build --pause-jetlink --confirm-disconnected'`. It repeats
+live admission and retains the 2 GiB floor, STRIP_PLAN, Late Trim, refit,
+three-frame smoke and independent 140-frame synthetic comparison. Reports
+are cache/nexo-n16-display-jetlink-{measure,build}.json. The display-only
+bench uses separate receipts. Neither profile enables operational inference.

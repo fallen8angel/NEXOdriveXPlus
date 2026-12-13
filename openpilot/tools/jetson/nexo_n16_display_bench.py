@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -25,6 +26,9 @@ DISPLAY = (XORG, BOOT, HUD)
 UNIT = 'nexo-n16-display-bench'
 PROFILE = 'lean-relay-v1'
 HISTORY = 'nexo-n16-display-lean'
+SERVER_PROFILE = 'pause-jetlink-v1'
+SERVER_HISTORY = 'nexo-n16-display-jetlink'
+WITH_SERVER = (SERVER, *DISPLAY)
 SETTLE_SAMPLES = 7
 MAX_SPREAD = 4 * 1024**2
 ARM = '/run/' + UNIT + '/armed'
@@ -34,6 +38,11 @@ PROPAGATES = ('RequiredBy', 'RequisiteOf', 'BoundBy', 'ConsistsOf', 'PropagatesS
 FIELDS = ('Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID', 'NRestarts', 'Requires', 'After',
           'UnitFileState', 'MemoryCurrent', 'Job', *PROPAGATES)
 RECOVERY = f"/bin/sh -c 'if test -f {ARM}; then exec {CONTROL} start {' '.join(DISPLAY)}; fi'"
+SERVER_RECOVERY = f"/bin/sh -c 'if test -f {ARM}; then exec {CONTROL} start {' '.join(WITH_SERVER)}; fi'"
+
+
+def history(pause_server):
+  return SERVER_HISTORY if pause_server else HISTORY
 
 
 def footprint(pid):
@@ -43,26 +52,28 @@ def footprint(pid):
   return {k: snap.get(k + '_bytes') for k in ('Rss', 'Pss', 'Private_Dirty')}
 
 
-def transient(build):
+def transient(build, pause_server=False):
   # No caller-supplied command, unit, path, model or SSH target. Only the lock and
   # recovery belong to root. Never execute Python from the DATA partition as root.
+  recovery = SERVER_RECOVERY if pause_server else RECOVERY
   return ['sudo', '-n', '/usr/bin/systemd-run', '--collect', '--wait', '--pipe', '--unit=' + UNIT,
           '--property=Type=exec', '--property=KillMode=control-group', '--property=TimeoutStopSec=60',
           '--property=RuntimeMaxSec=' + ('4920' if build else '300'),
-          '--property=RuntimeDirectory=' + UNIT, '--property=ExecStopPost=' + RECOVERY,
+          '--property=RuntimeDirectory=' + UNIT, '--property=ExecStopPost=' + recovery,
           '--working-directory=' + str(ROOT / 'current'),
           '/usr/bin/flock', '-n', '/run/carrot-jetlink-update.lock', '/usr/sbin/runuser', '-u', 'jetlink', '--',
           str(ROOT / 'venv/bin/python'), '-B', '-m', MODULE, '--inside', '--confirm-disconnected',
-          '--launcher-pid', str(os.getpid()), '--build' if build else '--measure']
+          *(['--pause-jetlink'] if pause_server else []), '--launcher-pid', str(os.getpid()), '--build' if build else '--measure']
 
 
-def launch(build):
+def launch(build, pause_server=False):
   # With ssh -T the launcher loses its parent or pipe on disconnect. The
   # system service owns recovery even if the launcher or worker is killed.
   parent = os.getppid()
   script = Path(__file__).with_name('nexo_n16_heartbeat.py').resolve(strict=True)
   print('launcher before exec (bytes)', footprint(os.getpid()), flush=True)
-  with subprocess.Popen(transient(build), stdin=subprocess.PIPE, bufsize=0) as service:
+  command = transient(build, True) if pause_server else transient(build)
+  with subprocess.Popen(command, stdin=subprocess.PIPE, bufsize=0) as service:
     writer = service.stdin.fileno()
     os.set_inheritable(writer, True)
     os.write(writer, b'%d\n' % time.monotonic_ns())
@@ -95,7 +106,12 @@ def units():
   return rows
 
 
-def verify_topology(rows):
+def verify_topology(rows, pause_server=False):
+  if pause_server:
+    server = rows[SERVER]
+    if (server['UnitFileState'] != 'enabled' or server.get('Job')
+        or NCM not in server['After'].split() or any(server[key] for key in PROPAGATES)):
+      raise RuntimeError('Unsafe Jetlink stop dependency, job or startup configuration')
   # Stop propagation to any other unit would invalidate the control group.
   for name in DISPLAY:
     row = rows[name]
@@ -118,8 +134,57 @@ def matches(rows, paused):
   return True
 
 
-def retained(rows):
-  return {name: (rows[name]['MainPID'], rows[name]['NRestarts']) for name in (SERVER, WIFI, NCM)}
+def retained(rows, pause_server=False):
+  names = (WIFI, NCM) if pause_server else (SERVER, WIFI, NCM)
+  return {name: (rows[name]['MainPID'], rows[name]['NRestarts']) for name in names}
+
+
+def verify_server_config():
+  raw = subprocess.check_output([CONTROL, 'show', SERVER, '-p', 'Environment', '--value'], text=True, timeout=2)
+  env = shlex.split(raw)
+  for key, expected in (('NEXO_JETLINK_DISPLAY_ONLY', '1'), ('NEXO_JETLINK_TRANSPORT', 'ncm-tcp')):
+    if [item for item in env if item.startswith(key + '=')] != [key + '=' + expected]:
+      raise RuntimeError('Live Jetlink unit must be Display Only on USB-NCM')
+
+
+def network_identity(rows, config):
+  from openpilot.tools.jetson.protected_ncm import RUN, signature
+  status = json.loads((RUN / 'nexo-ncm-status.json').read_bytes())
+  if (status['state'] != 'ready' or status['carrier'] != '1'
+      or status['configuration'] != signature(json.loads(config))
+      or status['worker_pid'] != int(rows[NCM]['MainPID'])
+      or not 0 <= time.monotonic() - status['updated'] < 5):
+    raise RuntimeError('Missing, stale or changed USB-NCM status')
+  # Do not require a Wi-Fi association at a disconnected bench. Preserve
+  # existing links and notice carrier changes without collecting SSIDs.
+  wifi = tuple(sorted((p.parent.name, (p.parent / 'ifindex').read_text().strip(),
+                       (p.parent / 'operstate').read_text().strip())
+                      for p in Path('/sys/class/net').glob('*/wireless')))
+  return (status['interface_index'], status['ready_recoveries'], status['interface_changes'],
+          status['carrier_loss_observations'], wifi)
+
+
+def listener_matches(pid):
+  # The server has CAP_NET_RAW. An unprivileged ss may omit the owner.
+  raw = subprocess.check_output(['sudo', '-n', '/usr/bin/ss', '-H', '-ltnp', 'sport', '=', ':5599'],
+                                text=True, timeout=2, stdin=subprocess.DEVNULL)
+  if not pid:
+    return not raw.strip()
+  lines = raw.strip().splitlines()
+  return (len(lines) == 1 and len(fields := lines[0].split()) >= 4
+          and re.fullmatch(r'192\.168\.100\.250(?:%[A-Za-z0-9_.:-]+)?:5599', fields[3]) is not None
+          and f'pid={pid},' in lines[0])
+
+
+def restored_units(pause_server):
+  deadline = time.monotonic() + 30
+  while True:
+    rows = units()
+    if matches(rows, ()) and (not pause_server or listener_matches(int(rows[SERVER]['MainPID']))):
+      return rows
+    if not pause_server or time.monotonic() >= deadline:
+      raise RuntimeError('Recovery unconfirmed (services or TCP 5599). Armed systemd fallback')
+    time.sleep(.5)
 
 
 def identity():
@@ -135,17 +200,23 @@ def privileged(*cmd, timeout=5):
 
 def evaluate(report):
   normal, boot, quiet = (report[k]['available_bytes'] for k in ('before', 'boot_paused', 'display_paused'))
+  extra = {}
+  if 'server_paused' in report:
+    stopped = report['server_paused']['available_bytes']
+    extra = {'server_delta_bytes': statistics.median(stopped) - statistics.median(quiet),
+             'server_gain_lower_bound_bytes': min(stopped) - max(quiet)}
+    quiet = stopped
   # Conservative observed gain over the entire sample range, not MemoryCurrent.
-  return {'shortfall_bytes': max(0, report['target_bytes'] - min(quiet)),
+  return {**extra, 'shortfall_bytes': max(0, report['target_bytes'] - min(quiet)),
           'boot_delta_bytes': statistics.median(boot) - statistics.median(normal),
           'hud_xorg_delta_bytes': statistics.median(quiet) - statistics.median(boot),
           'gain_lower_bound_bytes': min(quiet) - max(normal),
           'target_observed': min(quiet) >= report['target_bytes']}
 
 
-def settled(report):
+def settled(report, phase='display_paused'):
   # Fixed final window. No best-of selection or credit for group charges.
-  pause = report['display_paused']
+  pause = report[phase]
   history = pause.get('timeline', [])
   if len(history) != SETTLE_SAMPLES:
     return False
@@ -155,21 +226,37 @@ def settled(report):
           and max(values[-3:]) - min(values[-3:]) <= MAX_SPREAD)
 
 
-def eligible(report, target):
+def admission(report, pause_server):
+  result = evaluate(report)
+  result['settled'] = settled(report) and (not pause_server or settled(report, 'server_paused'))
+  result['gain_confirmed'] = (result['gain_lower_bound_bytes'] > 0 and
+                              (not pause_server or result['server_gain_lower_bound_bytes'] > 0))
+  return result
+
+
+def eligible(report, target, pause_server=False):
   if (report.get('identity') != identity() or report.get('mode') != 'measure'
       or report.get('state') != 'restored' or report.get('control_unchanged') is not True
-      or report.get('profile') != PROFILE or report.get('target_bytes') != target):
+      or report.get('profile') != (SERVER_PROFILE if pause_server else PROFILE) or report.get('target_bytes') != target
+      or ('server_paused' in report) != pause_server):
     return False
-  for key in ('before', 'boot_paused', 'display_paused', 'after'):
+  if pause_server and (report.get('listener_restored') is not True or report.get('listener_stopped') is not True
+                       or report.get('network_unchanged') is not True):
+    return False
+  for key in ('before', 'boot_paused', 'display_paused', 'after') + (('server_paused',) if pause_server else ()):
     values = report[key]['available_bytes']
     if len(values) != 3 or not all(type(n) is int and n >= MEMORY_FLOOR for n in values):
       return False
-  result = evaluate(report)
-  return settled(report) and result['target_observed'] and result['gain_lower_bound_bytes'] > 0
+  result = admission(report, pause_server)
+  return result['settled'] and result['target_observed'] and result['gain_confirmed']
 
 
 class Bench:
-  def __init__(self, build, launcher_pid=None):
+  def __init__(self, build, launcher_pid=None, pause_server=False):
+    self.pause_server = pause_server
+    self.paused = WITH_SERVER if pause_server else DISPLAY
+    self.network = None
+    self.server = None
     self.launcher_pid = launcher_pid
     self.build = build
     self.guard = CommaGuard('comma@192.168.100.127', str(ROOT / 'cache/nexo-ai-ssh/id_ed25519'), ROOT)
@@ -177,9 +264,11 @@ class Bench:
     self.control = None
     self.checked_rows = None
     self.holding = False
-    self.proof = ROOT / 'cache' / (HISTORY + '-measure.json')
-    self.path = ROOT / 'cache' / (HISTORY + '-build.json') if build else self.proof
-    self.report = {'identity': identity(), 'profile': PROFILE, 'mode': 'build' if build else 'measure',
+    prefix = history(pause_server)
+    self.proof = ROOT / 'cache' / (prefix + '-measure.json')
+    self.path = ROOT / 'cache' / (prefix + '-build.json') if build else self.proof
+    self.report = {'identity': identity(), 'profile': SERVER_PROFILE if pause_server else PROFILE,
+                   'mode': 'build' if build else 'measure',
                    'physical_display_verified': False, 'production_activation_allowed': False}
 
   @property
@@ -203,7 +292,12 @@ class Bench:
     if self.control is not None:
       rows = units()
       self.checked_rows = rows
-      if (self.control != retained(rows) or self.holding and not matches(rows, DISPLAY)
+      if self.pause_server:
+        if self.network != network_identity(rows, self.config):
+          raise RuntimeError('USB-NCM or Wi-Fi continuity lost')
+        if self.server is not None and retained(rows)[SERVER] != self.server:
+          raise RuntimeError('Unexpected Jetlink restart')
+      if (self.control != retained(rows, self.pause_server) or self.holding and not matches(rows, self.paused)
           or self.report['state'] == 'restored' and not matches(rows, ())):
         raise RuntimeError('Service continuity lost')
       if (ROOT / 'current').resolve() != self.release or (ROOT / 'updates/nexo-ncm.json').read_bytes() != self.config:
@@ -226,7 +320,9 @@ class Bench:
       if not matches(rows, paused):
         raise RuntimeError('Service state not confirmed: ' + name)
       if not paused:
-        verify_topology(rows)
+        verify_topology(rows, self.pause_server)
+      if self.pause_server and not listener_matches(int(rows[SERVER]['MainPID'])):
+        raise RuntimeError('Unexpected TCP 5599 state or listener owner: ' + name)
       available = mem_available()
       if available < MEMORY_FLOOR:
         raise RuntimeError('Memory reserve lost')
@@ -234,8 +330,10 @@ class Bench:
       if index + 1 < count:
         time.sleep(1)
     values = [point['available_bytes'] for point in timeline[-3:]]
-    self.report[name] = {'available_bytes': values, 'charges': {k: rows[k]['MemoryCurrent'] for k in DISPLAY},
+    self.report[name] = {'available_bytes': values, 'charges': {k: rows[k]['MemoryCurrent'] for k in self.paused},
                          'process_bytes': {'launcher': footprint(self.launcher_pid), 'supervisor': footprint(os.getpid())}}
+    if self.pause_server:
+      self.report[name].update(server_pid=int(rows[SERVER]['MainPID']), listener_present=SERVER not in paused)
     if paused:
       self.report[name].update(timeline=timeline, final_spread_bytes=max(values) - min(values),
                                change_since_first_bytes=statistics.median(values) - timeline[0]['available_bytes'])
@@ -249,14 +347,21 @@ class Bench:
   @contextmanager
   def window(self, target, release, config):
     self.release, self.config = release, config
-    if self.build and (self.proof.is_symlink() or not self.proof.is_file() or not eligible(json.loads(self.proof.read_text()), target)):
+    if self.build and (self.proof.is_symlink() or not self.proof.is_file()
+                       or not eligible(json.loads(self.proof.read_text()), target, self.pause_server)):
       raise RuntimeError('Requires same-boot measured headroom and confirmed recovery')
     self.report.update(target_bytes=target, state='baseline')
-    self.control = retained(units())
+    initial = units()
+    if self.pause_server:
+      verify_server_config()
+      self.network = network_identity(initial, config)
+      self.server = retained(initial)[SERVER]
+      self.report['wifi_links_observed'] = len(self.network[-1])
+    self.control = retained(initial, self.pause_server)
     self.sample('before', ())
     self.check()
     current = units()
-    verify_topology(current)
+    verify_topology(current, self.pause_server)
     if not matches(current, ()):
       raise RuntimeError('Display baseline changed')
     privileged('/usr/bin/touch', ARM)
@@ -268,13 +373,23 @@ class Bench:
       privileged(CONTROL, 'stop', BOOT)
       self.sample('boot_paused', (BOOT,))
       self.check()
-      verify_topology(units())
+      verify_topology(units(), self.pause_server)
       privileged(CONTROL, 'stop', HUD, XORG)
       self.sample('display_paused', DISPLAY)
-      self.report.update(evaluate(self.report), settled=settled(self.report))
+      if self.pause_server:
+        self.check()
+        verify_topology(self.checked_rows, True)
+        verify_server_config()
+        if not matches(self.checked_rows, DISPLAY) or not listener_matches(int(self.server[0])):
+          raise RuntimeError('Jetlink baseline changed')
+        self.server = None
+        privileged(CONTROL, 'stop', SERVER, timeout=20)
+        self.sample('server_paused', WITH_SERVER)
+        self.report['listener_stopped'] = True
+      self.report.update(admission(self.report, self.pause_server))
       save_json(self.path, self.report)
       self.holding = True
-      if self.build and (not self.report['settled'] or self.report['gain_lower_bound_bytes'] <= 0 or not self.report['target_observed']):
+      if self.build and (not self.report['settled'] or not self.report['gain_confirmed'] or not self.report['target_observed']):
         raise RuntimeError('Measured display gain or memory insufficient. No build')
       self.check()
       yield
@@ -282,17 +397,19 @@ class Bench:
     finally:
       # Recovery has no dependency on SSH, measurements or writable DATA.
       self.holding = False
-      privileged(CONTROL, 'start', *DISPLAY, timeout=40)
-      rows = units()
-      if not matches(rows, ()):
-        raise RuntimeError('Recovery unconfirmed. Armed systemd fallback')
-      self.report.update(state='aborted_restored', control_unchanged=self.control == retained(rows))
+      privileged(CONTROL, 'start', *self.paused, timeout=40)
+      rows = restored_units(self.pause_server)
+      self.report.update(state='aborted_restored', control_unchanged=self.control == retained(rows, self.pause_server))
+      if self.pause_server:
+        verify_server_config()
+        self.server = retained(rows)[SERVER]
+        self.report.update(listener_restored=True, network_unchanged=self.network == network_identity(rows, config))
       save_json(self.path, self.report)
       if completed:
         self.sample('after', ())
         self.report['state'] = 'restored'
         if not self.build:
-          self.report['ready_for_build_check'] = eligible(self.report, target)
+          self.report['ready_for_build_check'] = eligible(self.report, target, self.pause_server)
         save_json(self.path, self.report)
       # No redundant start after releasing the shared update lock.
       privileged('/usr/bin/unlink', ARM)
@@ -325,17 +442,19 @@ class Bench:
 def summary(report):
   # Keep terminal output short. The full series stays in the per-mode receipt.
   out = {key: value for key, value in report.items() if key not in
-         ('before', 'boot_paused', 'display_paused', 'after', 'whole_comparison')}
+         ('before', 'boot_paused', 'display_paused', 'server_paused', 'after', 'whole_comparison')}
   comparison = report.get('whole_comparison')
   if comparison:
     out['comparison'] = {key: comparison.get(key) for key in
                          ('frames_completed', 'stateful_140_frames_verified', 'failed_output_count')}
-  for name in ('before', 'boot_paused', 'display_paused', 'after'):
+  for name in ('before', 'boot_paused', 'display_paused', 'server_paused', 'after'):
     if name in report:
       stage = report[name]
       out[name] = {'min_mib': round(min(stage['available_bytes']) / 2**20, 2),
                    'pss_mib': {role: round(values['Pss']/2**20, 2) if values.get('Pss') is not None else None
                                for role, values in stage['process_bytes'].items()}}
+      if 'listener_present' in stage:
+        out[name].update(server_pid=stage['server_pid'], listener_present=stage['listener_present'])
       if 'timeline' in stage:
         out[name]['ms_mib'] = [(r['elapsed_ms'], round(r['available_bytes']/2**20, 2)) for r in stage['timeline']]
   return out
@@ -347,6 +466,7 @@ def main():
   for option in ('measure', 'build', 'status'):
     mode.add_argument('--' + option, action='store_true')
   parser.add_argument('--confirm-disconnected', action='store_true')
+  parser.add_argument('--pause-jetlink', action='store_true', help='Also interrupt Jetlink TCP 5599 on a detached bench')
   parser.add_argument('--inside', action='store_true', help=argparse.SUPPRESS)
   parser.add_argument('--launcher-pid', type=int, help=argparse.SUPPRESS)
   args = parser.parse_args()
@@ -354,7 +474,7 @@ def main():
     current = units()
     reports = {}
     for name in ('measure', 'build'):
-      path = ROOT / 'cache' / f'{HISTORY}-{name}.json'
+      path = ROOT / 'cache' / f'{history(args.pause_jetlink)}-{name}.json'
       if path.is_file() and not path.is_symlink():
         reports[name] = json.loads(path.read_text())
     now = identity()
@@ -365,7 +485,7 @@ def main():
   if not args.confirm_disconnected:
     parser.error('Physically disconnect the vehicle before --confirm-disconnected')
   if not args.inside:
-    return launch(args.build)
+    return launch(args.build, args.pause_jetlink)
   if (Path.cwd() != (ROOT / 'current').resolve(strict=True)
       or not Path(__file__).resolve().is_relative_to(Path.cwd())):
     raise RuntimeError('Selected release changed before lock acquisition')
@@ -373,7 +493,7 @@ def main():
       or Path(ARM).exists() or not Path(ARM).parent.is_dir() or os.geteuid() == 0):
     raise RuntimeError('Requires fresh isolated systemd bench')
   os.set_blocking(0, False)
-  bench = Bench(args.build, args.launcher_pid)
+  bench = Bench(args.build, args.launcher_pid, args.pause_jetlink)
   ok = bench.run()
   print(json.dumps(summary(bench.report)))
   return 0 if ok else 1

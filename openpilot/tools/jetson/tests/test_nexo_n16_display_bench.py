@@ -38,7 +38,7 @@ def rig(tmp_path, monkeypatch):
     elif cmd[0] == '/usr/bin/unlink':
       state.armed = False
     else:
-      assert cmd[0] == b.CONTROL and set(cmd[2:]) <= set(b.DISPLAY)
+      assert cmd[0] == b.CONTROL and set(cmd[2:]) <= set(b.WITH_SERVER if getattr(state, 'server_test', False) else b.DISPLAY)
       assert state.armed
       for unit in cmd[2:]:
         if cmd[1] == 'stop':
@@ -202,11 +202,13 @@ def test_full_140_strict_recurrence(tmp_path, offset):
     replay.compare(reference, tmp_path, spec, lambda _: None)
 
 
-def test_real_trial_admission_rechecks_memory_and_restores(rig, monkeypatch):
+@pytest.mark.parametrize('pause', [False, True])
+def test_real_trial_admission_rechecks_memory_and_restores(request, monkeypatch, pause):
+  rig = request.getfixturevalue('server_rig' if pause else 'rig')
   from openpilot.tools.jetson import nexo_n16_memory_admission as admission
   from openpilot.tools.jetson import nexo_n16_build_environment as env
   from openpilot.tools.jetson import nexo_n16_driver_trace as driver
-  assert b.Bench(False).run()
+  assert b.Bench(False, pause_server=pause).run()
   monkeypatch.setattr(trial, 'trial', ORIGINAL_TRIAL)
   monkeypatch.setattr(trial, 'ROOT', rig.root)
   monkeypatch.setattr(trial, 'readiness', lambda guard, **kw: (rig.root/'current', b'{}', 2**34, 6905*MIB))
@@ -214,11 +216,11 @@ def test_real_trial_admission_rechecks_memory_and_restores(rig, monkeypatch):
   monkeypatch.setattr(driver, 'reclaim_supervisor', lambda *args: {})
   monkeypatch.setattr(env, 'bench_snapshot', dict)
   def blocked(guard, seconds, *, target, **kw):
-    assert b.matches(rig.rows, b.DISPLAY) and guard() is True
-    assert target == TARGET
+    assert b.matches(rig.rows, b.WITH_SERVER if pause else b.DISPLAY) and guard() is True
+    assert target == TARGET and trial.MEMORY_FLOOR == 2**31
     return {'status': 'blocked_memory_start_reserve'}
   monkeypatch.setattr(admission, 'wait_for_reserve', blocked)
-  bench = b.Bench(True)
+  bench = b.Bench(True, pause_server=pause)
   assert not bench.run()
   assert bench.report['trial_state'] == 'blocked_preflight'
   assert b.matches(rig.rows, ()) and not rig.armed
@@ -342,3 +344,143 @@ def test_only_fixed_settled_tail_qualifies(rig, monkeypatch, window, ok):
   assert b.summary(report)['display_paused']['pss_mib']['supervisor'] is None
   report['display_paused']['timeline'].pop()
   assert not b.eligible(report, TARGET)
+
+
+@pytest.fixture
+def server_rig(rig, monkeypatch):
+  rig.server_test = True
+  rig.rows[b.SERVER].update(After=b.NCM)
+  rig.extra = 19
+  rig.network = (1, 0, 0, 0, ())
+  previous = trial.mem_available
+  monkeypatch.setattr(trial, 'mem_available', lambda: previous() + (rig.extra * MIB if rig.rows[b.SERVER]['MainPID'] == '0' else 0))
+  monkeypatch.setattr(b, 'network_identity', lambda *_: rig.network)
+  monkeypatch.setattr(b, 'listener_matches', lambda pid: pid == int(rig.rows[b.SERVER]['MainPID']))
+  monkeypatch.setattr(b, 'verify_server_config', lambda: None)
+  rig.gain = 80
+  return rig
+
+
+def test_server_separate_measurement_and_live_recheck(server_rig):
+  rig = server_rig
+  old = b.Bench(False).proof
+  old.write_bytes(b'original display receipt')
+  bench = b.Bench(False, pause_server=True)
+  assert bench.run() and old.read_bytes() == b'original display receipt'
+  data = json.loads(bench.proof.read_text())
+  assert data['server_delta_bytes'] == data['server_gain_lower_bound_bytes'] == 19 * MIB
+  assert data['ready_for_build_check'] and data['network_unchanged'] and data['listener_restored']
+  assert b.summary(data)['server_paused']['min_mib'] == 7004
+  assert b.eligible(data, TARGET, True) and not b.eligible(data, TARGET)
+  for key in ('listener_stopped', 'listener_restored', 'network_unchanged'):
+    assert not b.eligible(dict(data, **{key: False}), TARGET, True)
+  assert [action[2:] for action in rig.actions if action[0] == b.CONTROL] == [(b.BOOT,), (b.HUD, b.XORG), (b.SERVER,), b.WITH_SERVER]
+  rig.extra = 5
+  with pytest.raises(RuntimeError, match='insufficient'):
+    with b.Bench(True, pause_server=True).window(TARGET, rig.root / 'current', b'{}'):
+      pytest.fail('lost headroom')
+  assert not rig.armed and b.matches(rig.rows, ())
+
+
+@pytest.mark.parametrize('cause', ['no_gain', 'shortfall', 'wrong_boot', 'tampered_tail'])
+def test_server_no_admission(server_rig, cause):
+  rig = server_rig
+  if cause == 'no_gain':
+    rig.gain, rig.extra = 110, 0
+  if cause == 'shortfall':
+    rig.extra = 5
+  bench = b.Bench(False, pause_server=True)
+  assert bench.run()
+  data = bench.report
+  if cause == 'wrong_boot':
+    rig.boot = 'next'
+  if cause == 'tampered_tail':
+    data['server_paused']['timeline'][-1]['available_bytes'] = 1
+  assert not b.eligible(data, TARGET, True)
+
+
+@pytest.mark.parametrize('cause', ['disconnect', 'killed', 'wifi_pid', 'ncm_restart', 'carrier', 'ram', 'listener_loss', 'ssh_eof'])
+def test_server_recovery_does_not_depend_on_operator(server_rig, cause, monkeypatch):
+  rig = server_rig
+  bench = b.Bench(False, pause_server=True)
+  with pytest.raises((RuntimeError, KeyboardInterrupt)):
+    with bench.window(TARGET, rig.root / 'current', b'{}'):
+      assert b.matches(rig.rows, b.WITH_SERVER)
+      if cause == 'disconnect':
+        rig.allowed = False
+      if cause == 'killed':
+        raise KeyboardInterrupt
+      if cause == 'wifi_pid':
+        rig.rows[b.WIFI]['MainPID'] = '321'
+      if cause == 'ncm_restart':
+        rig.rows[b.NCM]['NRestarts'] = '1'
+      if cause == 'carrier':
+        rig.network = (1, 1, 0, 1, ())
+      if cause == 'ram':
+        monkeypatch.setattr(trial, 'mem_available', lambda: 2**31 - 1)
+      if cause == 'listener_loss':
+        clock = iter([0, 31])
+        monkeypatch.setattr(b, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
+        monkeypatch.setattr(b, 'listener_matches', lambda _: False)
+        raise RuntimeError('abort during build')
+      if cause == 'ssh_eof':
+        monkeypatch.setattr(b, 'heartbeat', lambda: (_ for _ in ()).throw(RuntimeError('EOF')))
+      bench.check()
+  assert b.matches(rig.rows, ()) and (b.CONTROL, 'start', *b.WITH_SERVER) in rig.actions
+  assert rig.armed == (cause == 'listener_loss')
+  assert not b.eligible(json.loads(bench.proof.read_text()), TARGET, True)
+
+
+@pytest.mark.parametrize('cause', [*b.PROPAGATES, 'After', 'UnitFileState', 'listener'])
+def test_server_preconditions_prevent_any_stop(server_rig, monkeypatch, cause):
+  if cause == 'listener':
+    monkeypatch.setattr(b, 'listener_matches', lambda _: False)
+  else:
+    server_rig.rows[b.SERVER][cause] = b.WIFI
+  with pytest.raises(RuntimeError):
+    b.Bench(False, pause_server=True).run()
+  assert not server_rig.actions
+
+
+def test_server_fallback_is_armed_and_fixed(tmp_path):
+  command = b.transient(True, True)
+  assert '--pause-jetlink' in command
+  hook = next(arg.split('=', 2)[-1] for arg in command if arg.startswith('--property=ExecStopPost='))
+  marker = tmp_path / 'armed'
+  cmd = shlex.split(hook.replace(b.ARM, str(marker)).replace(b.CONTROL, '/bin/echo'))
+  assert not subprocess.check_output(cmd)
+  marker.touch()
+  assert subprocess.check_output(cmd, text=True).split() == ['start', *b.WITH_SERVER]
+
+
+def test_listener_requires_server_pid_and_local_ncm(monkeypatch):
+  reply = 'LISTEN 0 5 192.168.100.250%enx1:5599 0.0.0.0:* users:(("python",pid=123,fd=3))'
+  monkeypatch.setattr(b.subprocess, 'check_output', lambda *args, **kw: reply)
+  assert b.listener_matches(123) and not b.listener_matches(12) and not b.listener_matches(0)
+  reply = reply.replace('192.168.100.250', '0.0.0.0')
+  assert not b.listener_matches(123)
+  reply = ''
+  assert b.listener_matches(0) and not b.listener_matches(123)
+
+
+def test_server_ncm_evidence(rig, monkeypatch):
+  from openpilot.tools.jetson import protected_ncm as ncm
+  monkeypatch.setattr(ncm, 'RUN', rig.root)
+  evidence = rig.root / 'nexo-ncm-status.json'
+  status = dict(state='ready', carrier='1', worker_pid=int(rig.rows[b.NCM]['MainPID']), updated=b.time.monotonic(),
+                ready_recoveries=0, interface_changes=0, interface_index=9, carrier_loss_observations=0, configuration=ncm.signature({}))
+  evidence.write_text(json.dumps(status))
+  assert b.network_identity(rig.rows, b'{}')[:4] == (9, 0, 0, 0)
+  for key, value in [('carrier', '0'), ('worker_pid', 5), ('updated', 0), ('configuration', 'wrong')]:
+    evidence.write_text(json.dumps(dict(status, **{key: value})))
+    with pytest.raises(RuntimeError):
+      b.network_identity(rig.rows, b'{}')
+
+
+def test_server_must_restart_in_display_only(monkeypatch):
+  raw = 'NEXO_JETLINK_DISPLAY_ONLY=1 NEXO_JETLINK_TRANSPORT=ncm-tcp'
+  monkeypatch.setattr(b.subprocess, 'check_output', lambda *args, **kw: raw)
+  b.verify_server_config()
+  raw += ' NEXO_JETLINK_DISPLAY_ONLY=0'
+  with pytest.raises(RuntimeError):
+    b.verify_server_config()
