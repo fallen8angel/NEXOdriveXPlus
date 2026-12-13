@@ -122,7 +122,10 @@ def main():
   parser.add_argument('--vendor', required=True, type=Path)
   parser.add_argument('--model', type=Path)
   parser.add_argument('--report', type=Path)
+  parser.add_argument('--candidate-output', type=Path, help='Extract checked N16 tactic candidates on hosted x86-64 CPU')
   args = parser.parse_args()
+  if args.candidate_output is not None and (args.model is None or platform.machine().lower() not in ('x86_64', 'amd64')):
+    parser.error('--candidate-output requires the official model and a separate x86-64 workstation')
   with tempfile.TemporaryDirectory() as tmp:
     directory = Path(tmp)
     source = directory / 'fixture.onnx'
@@ -135,6 +138,10 @@ def main():
     outputs, result = compare(source, directory, args.donor, args.vendor, official=args.model is not None)
     result['scope'] = 'official_full_graph' if args.model is not None else 'synthetic_image_queue'
     result['synthetic_pixel_cases_exact'] = verify_pixels(source, outputs) if args.model is None else None
+    if args.candidate_output is not None:
+      from openpilot.tools.jetson.nexo_n16_seed_candidates import export, verify_inventory
+      candidates = export(outputs['nexo'], args.candidate_output)
+      result['candidate_inventory'] = verify_inventory(args.candidate_output, candidates)
     encoded = json.dumps(result, sort_keys=True)
     if args.report:
       with args.report.open('x') as report:
