@@ -110,7 +110,7 @@ jobs:
 
   n16_official_x86_candidates:
     name: N16 official x86 CPU tactic candidates
-    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'research/n16-real-candidate-ci' || github.head_ref == 'research/n16-guarded-candidate-pair' || github.head_ref == 'research/n16-private-candidate-transfer')) || (github.event_name == 'workflow_dispatch' && inputs.n16_x86_candidates)
+    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'research/n16-real-candidate-ci' || github.head_ref == 'research/n16-guarded-candidate-pair' || (github.head_ref == 'research/n16-private-candidate-transfer' || github.head_ref == 'nexo/n16-private-bundle-audit-20261213'))) || (github.event_name == 'workflow_dispatch' && inputs.n16_x86_candidates)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -145,15 +145,23 @@ jobs:
             --model "$RUNNER_TEMP/n16.onnx" --candidate-output "$RUNNER_TEMP/n16-candidates" \
             --report "$RUNNER_TEMP/n16-candidate-acceptance.json"
       - name: Verify actual private transfer round trip against reviewed inventory
-        if: github.head_ref == 'research/n16-private-candidate-transfer'
+        if: (github.head_ref == 'research/n16-private-candidate-transfer' || github.head_ref == 'nexo/n16-private-bundle-audit-20261213')
         run: |
           set -euo pipefail
           PYTHONPATH="$PWD" python -m openpilot.tools.jetson.nexo_n16_candidate_transfer pack "$RUNNER_TEMP/n16-candidates" "$RUNNER_TEMP/n16-private.bundle"
           PYTHONPATH="$PWD" python - "$RUNNER_TEMP" <<'PY'
+          import hashlib
           import sys
           from pathlib import Path
-          from openpilot.tools.jetson.nexo_n16_candidate_transfer import unpack
+          from openpilot.tools.jetson.nexo_n16_candidate_transfer import audit_bundle, unpack
           base = Path(sys.argv[1])
+          bundle = base / 'n16-private.bundle'
+          receipt = audit_bundle(bundle)
+          assert receipt['bundle_sha256'] == hashlib.sha256(bundle.read_bytes()).hexdigest()
+          assert receipt['candidate_count'] == 12
+          assert receipt['total_artifact_bytes'] == 24279731
+          assert receipt['gpu_build_authorized'] is False
+          print(receipt)
           output = base / 'n16-private-roundtrip'
           output.mkdir(mode=0o700)
           print(unpack(base / 'n16-private.bundle', output))

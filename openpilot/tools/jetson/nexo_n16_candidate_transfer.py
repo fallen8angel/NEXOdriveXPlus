@@ -99,15 +99,18 @@ def manifest(directory, pin):
   return raw, report, candidates.verify_inventory(directory, report)
 
 
-def copy_payload(source, target, row, check):
+def copy_payload(source, target, row, check, *, bundle_digest=None):
   digest = hashlib.sha256()
   remaining = row['bytes']
   while remaining:
     if check() is not True:
       raise RuntimeError('Candidate transfer guard lost')
     chunk = read_exact(source, min(CHUNK, remaining))
-    target.write(chunk)
+    if target is not None:
+      target.write(chunk)
     digest.update(chunk)
+    if bundle_digest is not None:
+      bundle_digest.update(chunk)
     remaining -= len(chunk)
   if digest.hexdigest() != row['sha256']:
     raise ValueError('Candidate payload SHA256 mismatch')
@@ -136,20 +139,45 @@ def pack(directory, output, pin=REVIEWED_PIN):
           'bundle_sha256': candidates.source_digest(output), 'private_transfer_only': True}
 
 
+def read_bundle_header(source, size, pin):
+  """Share the exact bounded format and independent pin checks."""
+  if read_exact(source, len(MAGIC)) != MAGIC:
+    raise ValueError('Unknown candidate bundle format')
+  length, = struct.unpack('>I', read_exact(source, 4))
+  if not 0 < length <= MAX_MANIFEST:
+    raise ValueError('Oversized candidate manifest')
+  raw = read_exact(source, length)
+  report = check_manifest(raw, pin)
+  if size != len(MAGIC) + 4 + length + report['total_artifact_bytes']:
+    raise ValueError('Bundle length differs from reviewed inventory')
+  return raw, report
+
+
+def audit_bundle(bundle, pin=REVIEWED_PIN, *, check=lambda: True):
+  """Read-only transport receipt, without staging files or importing CUDA."""
+  with regular_file(bundle, MAX_BUNDLE) as (source, size):
+    raw, report = read_bundle_header(source, size, pin)
+    digest = hashlib.sha256(MAGIC + struct.pack('>I', len(raw)) + raw)
+    for row in report['candidates']:
+      copy_payload(source, None, row, check, bundle_digest=digest)
+    if source.read(1):
+      raise ValueError('Unexpected trailing candidate bytes')
+    if check() is not True:
+      raise RuntimeError('Candidate transfer guard lost')
+  return {'state': 'verified_private_bundle', 'inventory_sha256': pin,
+          'bundle_sha256': digest.hexdigest(), 'bundle_bytes': size,
+          'candidate_count': len(report['candidates']),
+          'total_artifact_bytes': report['total_artifact_bytes'],
+          'candidate_bytes_verified': True, 'private_transfer_only': True,
+          'gpu_build_authorized': False, 'production_activation_allowed': False}
+
+
 def unpack(bundle, destination, pin=REVIEWED_PIN, *, check=lambda: True):
   """Write only into an empty private destination; reject trailing bytes."""
   if destination.is_symlink() or not destination.is_dir() or any(destination.iterdir()):
     raise ValueError('Fresh private destination required')
   with regular_file(bundle, MAX_BUNDLE) as (source, size):
-    if read_exact(source, len(MAGIC)) != MAGIC:
-      raise ValueError('Unknown candidate bundle format')
-    length, = struct.unpack('>I', read_exact(source, 4))
-    if not 0 < length <= MAX_MANIFEST:
-      raise ValueError('Oversized candidate manifest')
-    raw = read_exact(source, length)
-    report = check_manifest(raw, pin)
-    if size != len(MAGIC) + 4 + length + report['total_artifact_bytes']:
-      raise ValueError('Bundle length differs from reviewed inventory')
+    raw, report = read_bundle_header(source, size, pin)
     if check() is not True:
       raise RuntimeError('Candidate transfer guard lost')
     with (destination / 'candidate-inventory.json').open('xb') as target:
@@ -256,6 +284,8 @@ def main():
   packing.add_argument('new_bundle', type=Path)
   audit = subs.add_parser('audit', help='Read-only candidate directory verification')
   audit.add_argument('directory', type=Path)
+  bundle_audit = subs.add_parser('audit-bundle', help='Read-only CPU transport verification, no intake')
+  bundle_audit.add_argument('bundle', type=Path)
   intake = subs.add_parser('receive', help='Jetson CPU-only intake; never runs TensorRT')
   intake.add_argument('bundle', type=Path)
   intake.add_argument('--input', required=True)
@@ -267,6 +297,8 @@ def main():
     result = pack(args.new_directory, args.new_bundle)
   elif args.command == 'pack':
     result = pack(args.directory, args.new_bundle)
+  elif args.command == 'audit-bundle':
+    result = audit_bundle(args.bundle)
   elif args.command == 'audit':
     _, _, result = manifest(args.directory, REVIEWED_PIN)
     result.update(inventory_sha256=REVIEWED_PIN, private_transfer_only=True)

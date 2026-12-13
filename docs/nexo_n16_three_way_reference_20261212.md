@@ -986,3 +986,38 @@ contract tests complement existing Python 3.12 HUD recovery checks.
 Real hardware permission verification after the next update is still
 required; the actual private candidate transfer and GPU cache trial are
 not part of this patch.
+
+
+### Read-only private bundle audit before intake
+
+Device output supplied for installed 18eaa867c08f87b9ec1061c806a5ba510dec65ae
+confirmed matching Comma/Jetson SHA, Offroad, NCM carrier 1, parent
+root:root 0755, research jetlink:jetlink 0700 and writable, all three
+filesystem IDs identical, protected read-only system, 416 GiB free,
+7103948 kB MemAvailable, Python 3.10.12, both services active and zero
+failed units. Journal visibility was denied; service details remain
+unverified. No further permission change is justified.
+
+The current read-only carrot-wip head is
+960874fd24a3322ffaa232f537b86d7abf04fa46; TRT build.py blob
+cd750be7aa5fa4639451d03346f1797950458270 is unchanged. Keep the pinned
+vendor and GPU supervisor untouched. This NEXO-specific transport
+diagnostic reuses the existing reviewed bundle parser, independent
+inventory pin and per-payload SHA256 checks, rather than inventing a
+second format or network route.
+
+After private preparation on the separate x86 workstation, run:
+```sh
+PYTHONPATH="$PWD" python -m openpilot.tools.jetson.nexo_n16_candidate_transfer audit-bundle /private/n16.bundle
+```
+Run the same command using the installed Jetson runtime interpreter on
+the privately copied bundle outside the runtime. Compare both
+bundle_sha256 receipts with the preparation receipt. Expected inventory
+SHA256 is the existing reviewed pin, candidate count 12 and payload
+24279731 bytes. The audit streams bounded chunks and creates no staging
+files, changes no permissions, and does not invoke TensorRT. A failed
+audit is not an intake authorization. The existing guarded receive must
+still independently revalidate the bundle and publish only a fresh
+private input directory. No public binary artifacts or new listeners.
+This change does not transfer a real device bundle, establish numeric
+parity, or authorize any GPU trial, full-model cache or driving use.

@@ -74,6 +74,8 @@ def test_corrupt_bundle(tmp_path, inventory, change, match):
   destination.mkdir()
   with pytest.raises(ValueError, match=match):
     transfer.unpack(bundle, destination, pin)
+  with pytest.raises(ValueError, match=match):
+    transfer.audit_bundle(bundle, pin)
 
 
 def test_independent_pin_path_and_symlink(tmp_path, inventory):
@@ -160,3 +162,49 @@ def test_missing_provisioned_directory_is_not_created(protected_fixture):
   with pytest.raises(RuntimeError, match='not provisioned'):
     transfer.receive(bundle, 'input-test', lambda: True, root, data)
   assert not base.exists()
+
+
+def test_read_only_bundle_audit(tmp_path, inventory):
+  directory, pin, report = inventory
+  bundle = tmp_path / 'private.n16'
+  packed = transfer.pack(directory, bundle, pin)
+  before = bundle.stat()
+  names = set(tmp_path.iterdir())
+  result = transfer.audit_bundle(bundle, pin)
+  after = bundle.stat()
+  assert result['state'] == 'verified_private_bundle'
+  assert result['bundle_sha256'] == packed['bundle_sha256']
+  assert result['bundle_sha256'] == hashlib.sha256(bundle.read_bytes()).hexdigest()
+  assert result['inventory_sha256'] == pin
+  assert result['bundle_bytes'] == before.st_size
+  assert result['candidate_count'] == 1
+  assert result['total_artifact_bytes'] == report['total_artifact_bytes']
+  assert result['candidate_bytes_verified'] is True
+  assert result['gpu_build_authorized'] is False
+  assert result['production_activation_allowed'] is False
+  assert set(tmp_path.iterdir()) == names
+  assert (before.st_ino, before.st_mode, before.st_mtime_ns, before.st_ctime_ns) == (
+    after.st_ino, after.st_mode, after.st_mtime_ns, after.st_ctime_ns)
+
+
+def test_bundle_audit_rejects_wrong_pin_symlink_and_guard(tmp_path, inventory):
+  directory, pin, _ = inventory
+  bundle = tmp_path / 'private.n16'
+  transfer.pack(directory, bundle, pin)
+  with pytest.raises(ValueError, match='manifest SHA256 mismatch'):
+    transfer.audit_bundle(bundle, '0' * 64)
+  alias = tmp_path / 'alias'
+  alias.symlink_to(bundle)
+  with pytest.raises(OSError):
+    transfer.audit_bundle(alias, pin)
+  with pytest.raises(RuntimeError, match='guard lost'):
+    transfer.audit_bundle(bundle, pin, check=lambda: False)
+
+
+def test_bundle_audit_requires_final_guard(tmp_path, inventory):
+  directory, pin, _ = inventory
+  bundle = tmp_path / 'private.n16'
+  transfer.pack(directory, bundle, pin)
+  checks = iter((True, False))
+  with pytest.raises(RuntimeError, match='guard lost'):
+    transfer.audit_bundle(bundle, pin, check=lambda: next(checks))
