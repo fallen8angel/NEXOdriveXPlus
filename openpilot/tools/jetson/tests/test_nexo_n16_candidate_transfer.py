@@ -38,7 +38,9 @@ def test_round_trip_and_no_overwrite(tmp_path, inventory):
   assert bundle.stat().st_mode & 0o777 == 0o600
   destination = tmp_path / 'received'
   destination.mkdir(mode=0o700)
-  received = transfer.unpack(bundle, destination, pin)
+  received = transfer.unpack(bundle, destination, pin, expected_bundle_sha256=packed['bundle_sha256'])
+  assert received['bundle_sha256'] == packed['bundle_sha256']
+  assert received['bundle_bytes'] == packed['bundle_bytes']
   assert received['candidate_bytes_verified']
   assert received['gpu_build_authorized'] is False
   assert received['production_activation_allowed'] is False
@@ -208,3 +210,21 @@ def test_bundle_audit_requires_final_guard(tmp_path, inventory):
   checks = iter((True, False))
   with pytest.raises(RuntimeError, match='guard lost'):
     transfer.audit_bundle(bundle, pin, check=lambda: next(checks))
+
+
+def test_wrong_sender_digest_is_not_published(protected_fixture):
+  data, root, bundle = protected_fixture
+  base = data / 'nexo-n16-candidate-research'
+  with pytest.raises(ValueError, match='whole bundle SHA256 mismatch'):
+    transfer.receive(bundle, 'input-test', lambda: True, root, data,
+                     expected_bundle_sha256='0' * 64)
+  assert not list(base.iterdir())
+  with pytest.raises(ValueError, match='Invalid expected bundle SHA256'):
+    transfer.receive(bundle, 'input-test', lambda: True, root, data,
+                     expected_bundle_sha256='bad')
+  assert not list(base.iterdir())
+  digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+  receipt = transfer.receive(bundle, 'input-test', lambda: True, root, data,
+                             expected_bundle_sha256=digest)
+  assert receipt['bundle_sha256'] == digest
+  assert receipt['bundle_bytes'] == bundle.stat().st_size
