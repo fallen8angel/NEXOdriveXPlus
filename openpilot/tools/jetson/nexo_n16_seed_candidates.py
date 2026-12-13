@@ -26,7 +26,7 @@ def export(source: Path, output: Path):
   if any(p.resolve().is_relative_to(LIVE_ROOT.resolve()) for p in (source, output)):
     raise ValueError('Do not use the installed runtime or its cache')
   return _export_pinned(source, output, source_sha=SOURCE_SHA, patched_sha=PATCHED_SHA,
-                        builder_reference=BUILDER, model_label='N16')
+                        builder_reference=BUILDER, model_label='N16', independent_standard_ops=True)
 
 
 
