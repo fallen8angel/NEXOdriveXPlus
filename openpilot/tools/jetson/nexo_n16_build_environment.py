@@ -28,10 +28,10 @@ REFERENCE_FILES = {
   'third_party/jetlink/jetlink/server/cache.py': 'c64100e418fd1593a60e0fb83baa1efc117b4ecb',
   'third_party/jetlink/jetlink/server/backends/trt/__init__.py': 'a8d9fe21c47228512105ae6188b53d358d5feb49',
 }
-NEXO_REVIEWED = '5dad326bee32d24003a8feaa74e3a1ff5705042d'
+NEXO_REVIEWED = '2161002ad9c42e748f6154a42dffc14d83f48ce1'
 NEXO_FILES = {
   'openpilot/tools/jetson/protected_install.py': 'c009a6cd120ef7ac11ed3b11c9fd194961d17b07',
-  'openpilot/tools/jetson/nexo_n16_trt_trial.py': '382db1ea6029674a21b7d173dae86fb5938b0a00',
+  'openpilot/tools/jetson/nexo_n16_trt_trial.py': 'a413149e6bf17ee26592459044bd429af6fd3076',
   'openpilot/tools/jetson/offline_boot_hook.py': '0126256188edab2f598fff80ce662f9aa7165aa0',
 }
 SERVICES = ('carrot-jetlink.service', 'carrot-jetlink-hud.service',
