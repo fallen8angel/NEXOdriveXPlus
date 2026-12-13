@@ -564,8 +564,8 @@ bench '--measure --confirm-disconnected'
 bench '--status'
 ```
 
-Check the physical screen separately. Read the three MemAvailable samples
-at each step, PID/restart continuity and the restored state. The conservative
+Check the physical screen separately. Inspect the fixed final three
+MemAvailable samples at each step, PID/restart continuity and restored state. The conservative
 observed difference uses the quiet minimum minus the active maximum.
 Other activity can affect it. A failed pause, stale boot ID, release change,
 failed recovery or inadequate reserve blocks the next step. Check
@@ -596,3 +596,42 @@ cannot run cleanup. The next boot relies on unchanged persistent service
 dependencies. A pending receipt stays unverified. Check the actual screen
 and services again and repeat measurement before any build. Never disable
 SSH host checks or edit the memory threshold to force a run.
+
+### Lean relay and post-stop sampling
+
+The physical ffa89f5dc06b1ffbaef3aaa5350ebc309f522210 run restored the
+display services. Its quiet minimum was 7324278784 bytes against 7330672640
+required, a 6393856 byte shortfall. Never add estimated savings to a reading.
+
+Rechecked the upstream revisions above. In carrot-wip, boot_update.py
+(f93a4ed9ab05462e2aebc4542f8abe77b6f10c68) stops the server and HUD,
+update_host.py (4e21560e1514e26fac9d162d70bd8ef1879ee5de) waits up to
+960 s for the probe and probe_release.py (bef60b446896388feac6babfddc63079260ca289)
+runs three frames. countpia-a/openpilot carrot-sidevision
+c10473a0874d75ffdbd676103193062bbee77ca4 (MIT) has the same boot_update.py
+blob. These sources provide no comparable service PSS for the successful
+device. The NEXO-specific SSH heartbeat remains mandatory. The launcher
+executes a small isolated Python interpreter using the same PID and writer.
+The supervisor keeps the guard and receives no extra build privileges.
+
+The two pauses now have seven live-guarded observations each, one second
+of sleep between checks. Times include safety probes and start when the
+stop command returns. The last three quiet readings must all meet the
+unchanged target and span at most 4 MiB. This extra conservative stability
+criterion is experimental. It cannot authorize an early peak. The compact
+terminal summary reports times in ms and available RAM in MiB. Full
+receipts are in cache/nexo-n16-display-lean-{measure,build}.json. Prior
+receipts remain separate. Use the same commands above. Inspect process_bytes
+and retained_services before and during the pause. Rss, Pss and Private_Dirty
+are individual process measurements in bytes. Permissions can prevent a
+reading. Missing values do not count toward admission. Cgroup charges and
+PSS overlap and must never be added.
+
+Local x86-64 CPython 3.12 paired experiment on both revisions, five fresh
+process pairs each with bytecode writes disabled and alternating run order.
+Replace only the transient service command with a child importing the bench,
+trial and audit and consuming two heartbeats. Read both smaps_rollup files
+while the child waits. Median launcher PSS fell from 12621 to 3847 KiB.
+Supervisor PSS rose from 18352 to 19099 KiB. Median paired totals fell
+from 30974 to 22946 KiB. These values exclude systemd, SSH, model loading
+and CUDA. They cannot predict Jetson MemAvailable or build success.
