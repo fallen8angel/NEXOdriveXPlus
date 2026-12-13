@@ -789,3 +789,19 @@ command, new device build path, change to STRIP_PLAN, DM, safety guard,
 matching Orin/TRT and model/profile identity, a separately reviewed
 guarded cache producer, measured memory behavior, and full engine
 validation before any integration.
+
+
+The first hosted PR #251 run (49105058778, job 151051660362) passed all
+37 focused fixtures, downloaded the complete model and reached extraction
+after the full native patch comparison. It then failed at the extractor's
+combined sparse-initializer/local-function rejection. That log does not
+distinguish the two cases. The correction logs both counts and built-in
+top-level operator counts separately. For N16 only, unrelated local
+functions may coexist in the source: extract exclusively top-level
+standard Conv/MatMul/Gemm nodes with resolved tensor declarations and
+inline dense weights, no local-function body, call, overload, shadowed
+standard op or custom-domain import. Keep the sparse and external storage
+rejections. Each standalone graph still passes the full ONNX checker.
+The Light2 default rejection is unchanged. The real hosted extraction
+must succeed again before merging; no timing cache or memory saving is
+established by this correction.
