@@ -708,3 +708,50 @@ screen, network and ready_for_build_check. Do not retry a rejected build
 using the old receipt. Record the new timeline, build and refit status,
 GPU smoke, then the independent 140-frame comparison at atol=0.005 and
 rtol=0. Keep Display Only and the 2 GiB floor.
+
+
+### 2026-12-13 — Headroom admission passed; full build stopped before refit
+
+Device on 97c7a7a657f4ea2eb496c0e580e8b0fbf34ac5bd: the v2 measurement
+and live admission passed. The build stopped at 2107076608 available bytes
+(38.55 MiB below the unchanged 2 GiB floor). There were 667 memory samples;
+the maximum sampled builder RSS was 5129818112 bytes and minimum CMA free
+was zero. The stored late_trim state was waiting_for_refit; no native
+return or smoke result was observed. In the strongest measured RAM drop
+interval (~1.05 s), MemAvailable fell 528113664 bytes and the aligned
+CUDA-free reading fell 601600000 bytes; scoped live allocations grew only
+525312 bytes. These are overlapping physical-memory observations, not
+additive or proof of an allocation owner. The third interval had no
+aligned CUDA measurement. Do not repeat the same build or loosen the guard.
+
+Reviewed ajouatom/openpilot carrot-wip 960874fd24a3322ffaa232f537b86d7abf04fa46,
+Jetlink MIT build.py blob cd750be7aa5fa4639451d03346f1797950458270:
+workspace is 40% of free memory, bounded 256 MiB–4 GiB, Opt3, version/device
+keyed timing cache, ignore_mismatch=False. Its cache load is advisory and
+can fall back to cold; its save runs after a successful native build.
+The pinned vendor build.py blob 94bdb94b1a5d01ba2d3076618d15049d5f6c44ef
+in ajouatom/carrot-jetson d0dc96fa32410403dfb2fefff3e2909c11ec109b remains
+unchanged. No measured cache hit or successful N16 cache artifact has
+been established for this device. Do not use a Light2 cache merely because
+the runtime key matches. No evidence supports lowering the reserve or
+changing STRIP_PLAN/precision/tactics on the operating system.
+
+The next bounded preparation step reuses the existing Light2 offline
+candidate extractor rather than adding another device build or diagnostic.
+N16 has separate pinned original and byte-verified patched identities.
+On a separate x86-64 workstation with sufficient RAM and disk, using a
+local copy of the exact checked patched graph, run:
+
+    python -m openpilot.tools.jetson.nexo_n16_seed_candidates /path/to/checked-n16.onnx /path/to/new-n16-candidates
+
+The tool performs CPU shape inference and extracts at most 12 static
+Conv/MatMul/Gemm representatives, each bounded to 20 MiB and total serialized
+artifacts to 64 MiB. The existing signature groups shape/type/attributes,
+not fused tactic identity. Full shape inference may still require ample
+workstation RAM. A missing static shape or unsupported graph is not a
+cache miss measurement. No ONNX file, timing seed, engine or user log is
+published by this change. No automatic GPU experiment is added. Actual
+N16 extraction and reviewed matching seed generation, strict cache attach,
+measured tactic hits and guarded comparison of memory peaks remain future
+gates. The existing 3/140-frame checks and separate 20 Hz verification
+remain mandatory after a successful complete engine; no operating activation.
