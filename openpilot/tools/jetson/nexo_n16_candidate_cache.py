@@ -1,14 +1,16 @@
-"""Private N16 candidate timing-cache research contract, not an executable trial.
+"""Private N16 candidate timing-cache research contract.
 
-Reuse Carrot's strict cache attachment and bounded TensorRT builder. The
-worker below is NOT connected to a CLI, service or vehicle. A separate
-Offroad supervisor with continuous memory monitoring and kill/cleanup
-must be integrated and reviewed before calling it on hardware.
+Internal worker for the explicit disconnected candidate supervisor only.
+Never invoke this function without an independent Offroad and memory monitor.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
+import os
+import sys
+from types import ModuleType
 from pathlib import Path
 import re
 
@@ -110,6 +112,37 @@ def validate_seed(study, receipt):
     raise ValueError('Candidate timing seed identity or size mismatch')
 
 
+@contextmanager
+def exact_candidate_input(source, stage, digest):
+  """Supply the pinned builder's lazy patch import without rewriting this graph."""
+  key = 'jetlink.onnx_patch'
+  if key in sys.modules:
+    raise RuntimeError('Expected an isolated candidate builder without the patcher')
+  source.chmod(0o400)
+  consumed = False
+  def link_checked(src, dst):
+    nonlocal consumed
+    target = Path(dst)
+    if (consumed or Path(src) != source or target.name != 'patched.onnx'
+        or target.parent.parent != stage or target.parent.is_symlink()
+        or target.exists() or target.is_symlink() or candidates.source_digest(source) != digest):
+      raise ValueError('Unexpected candidate parser handoff')
+    os.link(source, target, follow_symlinks=False)
+    if target.is_symlink() or candidates.source_digest(target) != digest:
+      raise ValueError('Candidate parser bytes changed')
+    consumed = True
+    return str(target)
+  adapter = ModuleType(key)
+  adapter.patch_file = link_checked
+  sys.modules[key] = adapter
+  try:
+    yield
+    if not consumed:
+      raise RuntimeError('Builder did not consume exact candidate bytes')
+  finally:
+    del sys.modules[key]
+
+
 def build_private_candidate(vendor, directory, study, stage, *, guard, sample, runtime, seed_path=None, seed=None):
   """One cold OR warm build in a disposable *externally supervised* worker.
 
@@ -157,13 +190,16 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
   plan = stage / 'discard.plan'
   with (directory / row['name']).open('rb') as stream:
     copy_verified(stream, source, row)
+  previous_seed = None
   if seed is not None:
     with seed_path.open('rb') as stream:
       copy_verified(stream, stage / NAME, seed)
+    previous_seed = (stage / NAME).stat()
   from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
   try:
-    with bounded_vendor_builder(vendor, 256, allow_low_memory=True, no_compilation_cache=True,
-                                verify_lean_level=3, on_verified=checkpoint):
+    with exact_candidate_input(source, stage, row['sha256']), bounded_vendor_builder(
+        vendor, 256, allow_low_memory=True, no_compilation_cache=True,
+        verify_lean_level=3, on_verified=checkpoint):
       build_cached(vendor, source, plan, seed, checkpoint, verify_workspace=True,
                    fp16=True, optimization_level=3, workspace=WORKSPACE)
     checkpoint()
@@ -174,6 +210,8 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
       raise RuntimeError('Missing strict timing-cache attachment evidence')
     if plan.is_symlink() or not plan.is_file() or not 0 < plan.stat().st_size <= MAX_PLAN:
       raise ValueError('Unexpected candidate plan')
+    if previous_seed is not None and os.path.samestat(previous_seed, (stage / NAME).stat()):
+      raise RuntimeError('Warm builder did not atomically save a fresh timing cache')
     output = cache_receipt(study, stage / NAME, empty_bytes=attached['empty_cache_bytes'])
     return {'binding': expected, 'mode': 'cold' if seed is None else 'warm',
             'accepted': True, 'input_seed_sha256': None if seed is None else seed['sha256'],

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -60,6 +61,7 @@ def fake_worker(monkeypatch, tmp_path):
   vendor = SimpleNamespace(__file__=str(vendor_path), strongly_typed_only=lambda: False)
   monkeypatch.setattr(audit, 'blob_id', lambda _: candidates.BUILDER)
   events = []
+  monkeypatch.delitem(sys.modules, 'jetlink.onnx_patch', raising=False)
   @contextmanager
   def bounded(v, tactic, **kwargs):
     assert v is vendor and tactic == 256 and kwargs['verify_lean_level'] == 3
@@ -75,7 +77,14 @@ def fake_worker(monkeypatch, tmp_path):
     if receipt is not None:
       assert candidates.source_digest(plan.parent / cache.NAME) == receipt['sha256']
     events.append(mode)
-    (plan.parent / cache.NAME).write_bytes(b'cache contents ' + mode.encode())
+    patch_dir = plan.parent / 'parser'
+    patch_dir.mkdir()
+    patched = patch_dir / 'patched.onnx'
+    sys.modules['jetlink.onnx_patch'].patch_file(str(source), str(patched))
+    assert patched.read_bytes() == source.read_bytes()
+    temporary_cache = plan.parent / 'timing.tmp'
+    temporary_cache.write_bytes(b'cache contents ' + mode.encode())
+    temporary_cache.replace(plan.parent / cache.NAME)
     (plan.parent / ('timing-cold.json' if receipt is None else 'timing-seed.json')).write_text(
       json.dumps({'accepted': True, 'initial_cache': 'empty' if receipt is None else 'seeded',
                   'empty_cache_bytes': 4, 'effective_workspace_bytes': cache.WORKSPACE}))
