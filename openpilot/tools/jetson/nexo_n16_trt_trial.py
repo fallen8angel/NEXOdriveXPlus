@@ -385,7 +385,7 @@ def verify_whole_plan_receipt(plan, receipt):
 
 
 def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_level,
-                      split_builder, tactic_dram_mib, status, *, isolated=False, no_compilation_cache=False):
+                      split_builder, tactic_dram_mib, status, *, isolated=False, no_compilation_cache=False, trace=None):
   # Import GPU/TensorRT only after the large ONNX model object is released.
   import tensorrt as trt
   if trt.__version__ != '10.3.0':
@@ -393,6 +393,8 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
   lean = status.get('lean_builder') is True
   late_trim = status.get('late_trim_requested') is True
   strip_refit = status.get('strip_refit_requested') is True
+  if (trace is not None) != (status.get('tactic_trace_requested') is True) or (trace is not None and not strip_refit):
+    raise ValueError('Invalid private allocation trace')
   if strip_refit and not late_trim:
     raise ValueError('Stripped plan requires Late Trim')
   if late_trim and (not lean or optimization_level != 3):
@@ -410,9 +412,13 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
     from openpilot.tools.jetson.nexo_n16_host_allocator import glibc_sampler
     sample_heap = glibc_sampler()
     enable_phase_observation(build, stage, host_sample=sample_heap)
+    if trace is not None:
+      from openpilot.tools.jetson.nexo_n16_tactic_trace import instrument, read_counts, validate_trace
+      allocator = instrument(build, trace)
     if late_trim:
       from openpilot.tools.jetson.nexo_n16_host_allocator import install_late_trim
-      on_returned = install_late_trim(build, stage, MEMORY_FLOOR, sample_heap, sample_finish=strip_refit)
+      on_returned = install_late_trim(build, stage, MEMORY_FLOOR, sample_heap, sample_finish=strip_refit,
+                                      pressure_trim=trace is not None and status.get('pressure_trim_requested') is True)
   else:
     build = _vendor(release, prepatched=prepatched)
   status.update(phase='tensorrt_build', optimization_level=optimization_level,
@@ -473,6 +479,8 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
       cache_options['on_returned'] = on_returned
       if strip_refit:
         cache_options['strip_refit'] = True
+        if trace is not None:
+          cache_options['allocator'] = allocator
   if tighter:
     cache_options['allow_tighter_tactic'] = True
   bounds = (bounded_vendor_builder(build, tactic_dram_mib, allow_low_memory=True, **cache_options) if low_memory else
@@ -492,6 +500,9 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
                                    'tactic_dram_mib': tactic_dram_mib,
                                    'single_builder_thread': tactic_dram_mib is not None,
                                    'single_aux_stream': tactic_dram_mib is not None}, **options)
+  if trace is not None:
+    status['trt_requests'] = read_counts(trace)
+    validate_trace(status['trt_requests'])
   if lean:
     if not status.get('serialization_entry_verified'):
       raise RuntimeError('Native serialization entry was not verified')
@@ -514,7 +525,7 @@ def _build_whole_plan(release, stage, plan, prepatched, workspace, optimization_
 
 
 def _whole_builder_child(release, stage, plan, prepatched, status, optimization_level=3, tactic_dram_mib=512,
-                         parser_memory_probe=False, no_compilation_cache=False, host_arena_bound=False):
+                         parser_memory_probe=False, no_compilation_cache=False, host_arena_bound=False, trace=None):
   # Inherit the enclosing trial's process group and watchdog; never create a
   # separate session. Exit before the engine loader imports TensorRT.
   try:
@@ -550,7 +561,7 @@ def _whole_builder_child(release, stage, plan, prepatched, status, optimization_
       _store(stage / 'result.json', status)
       return
     _build_whole_plan(release, stage, plan, prepatched, 256 * 1024**2, optimization_level, True,
-                      tactic_dram_mib, status, isolated=True,
+                      tactic_dram_mib, status, isolated=True, **({'trace': trace} if trace is not None else {}),
                       **({'no_compilation_cache': True} if no_compilation_cache else {}))
   except BaseException as error:
     status.update(state='failed', error=f'{type(error).__name__}: {error}'[:1000])
@@ -566,7 +577,7 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
              carrot_builder_profile: bool = False, whole_carrot_probe: bool = False,
              parser_memory_probe: bool = False, no_compilation_cache: bool = False,
              reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, lean_builder: bool = False,
-             late_trim: bool = False, strip_refit: bool = False):
+             late_trim: bool = False, strip_refit: bool = False, trace=None, pressure_trim=False):
   os.setsid()
   if tactic_dram_mib is not None:
     os.environ.setdefault('CUDA_MODULE_LOADING', 'LAZY')
@@ -699,14 +710,16 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
           status['late_trim_requested'] = True
           if strip_refit:
             status['strip_refit_requested'] = True
+            if trace is not None:
+              status.update(tactic_trace_requested=True, pressure_trim_requested=pressure_trim)
       status.update(phase='whole_carrot_builder_start', engine_build_attempted=False,
                     whole_carrot_builder_process_isolated=True,
                     production_activation_allowed=False, gpu_parity_verified=False)
       _store(stage / 'result.json', status)
       build_child = multiprocessing.get_context('spawn').Process(
-        target=_whole_builder_child, args=(release, stage, plan, prepatched, status,
-                                          optimization_level, tactic_dram_mib, parser_memory_probe)
-                                         + ((True, True) if host_arena_bound else (True,) if no_compilation_cache else ()))
+        target=_whole_builder_child, kwargs={'trace': trace} if trace is not None else {},
+        args=(release, stage, plan, prepatched, status, optimization_level, tactic_dram_mib, parser_memory_probe)
+             + ((True, True) if host_arena_bound else (True,) if no_compilation_cache else ()))
       build_child.start()
       build_child.join()
       status.update(read_report(stage / 'result.json'))
@@ -726,6 +739,9 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
       if lean_builder and (status.get('effective_optimization_level') != optimization_level
                            or status.get('serialization_entry_verified') is not True):
         raise RuntimeError('Missing effective lean profile before load')
+      if trace is not None:
+        from openpilot.tools.jetson.nexo_n16_tactic_trace import validate_trace
+        validate_trace(status.get('trt_requests', {}))
       if late_trim:
         marker = read_report(stage / 'late-trim.json')
         if strip_refit and 'at_refit_finish' not in marker:
@@ -871,7 +887,12 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           prepatch_only: bool = False, retain_checked_prepatch: bool = False,
           reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, external_frames=None, external_tactic128=False,
           external_parser_only=False, external_cache_mode=None, external_plan=None, external_donor_seed=None,
-          lean_builder: bool = False, lean_opt3: bool = False, late_trim: bool = False, strip_refit: bool = False):
+          lean_builder: bool = False, lean_opt3: bool = False, late_trim: bool = False, strip_refit: bool = False,
+          tactic_trace: bool = False, pressure_trim: bool = False):
+  if (type(tactic_trace) is not bool or type(pressure_trim) is not bool
+      or (pressure_trim and not tactic_trace) or (tactic_trace and strip_refit is not True)):
+    raise ValueError('Tactic trace requires explicit strip/refit. Pressure trim requires trace')
+  trace = None
   if type(strip_refit) is not bool or (strip_refit and late_trim is not True):
     raise ValueError('Strip/refit requires explicit Late Trim')
   if type(late_trim) is not bool or (late_trim and lean_opt3 is not True):
@@ -1013,7 +1034,12 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
   with lockpath.open('a+b') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     admission = None
-    if strip_refit:
+    if tactic_trace:
+      from openpilot.tools.jetson.nexo_n16_upstream_audit import check_tactic_trace
+      from openpilot.tools.jetson.nexo_n16_tactic_trace import counters, eligible_trim, largest_drop, observe, read_counts
+      baseline = check_tactic_trace(cache, pressure_trim)
+      trace = counters()
+    elif strip_refit:
       from openpilot.tools.jetson.nexo_n16_upstream_audit import check_strip_refit
       check_strip_refit(cache)
     elif late_trim:
@@ -1132,6 +1158,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       lean_profile = 'lean_opt3' if lean_opt3 else 'lean_builder'
       if late_trim:
         lean_profile = 'strip_refit' if strip_refit else 'late_trim'
+      if tactic_trace:
+        lean_profile = 'pressure_trim' if pressure_trim else 'tactic_trace'
+        report.update(tactic_trace_requested=True, pressure_trim_requested=pressure_trim,
+                      baseline_pressure=baseline)
       stem = (EXTRA_PROFILES[lean_profile][0] if lean_builder else
               'nexo-n16-whole-parser-memory-probe' if parser_memory_probe else
               'nexo-n16-whole-tactic128' if tighter else
@@ -1307,7 +1337,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                               + ((carrot_builder_profile, whole_carrot_probe, parser_memory_probe)
                                  + ((True, True, True) if host_arena_bound else (True, True) if reuse_checked_prepatch else (True,) if no_compilation_cache else ()) if whole_carrot_probe
                                  else (True,) if carrot_builder_profile else ()),
-        **({'kwargs': {'lean_builder': True, 'late_trim': late_trim, 'strip_refit': strip_refit}} if lean_builder else {}))
+        **({'kwargs': {'lean_builder': True, 'late_trim': late_trim, 'strip_refit': strip_refit,
+                        **({'trace': trace, 'pressure_trim': pressure_trim} if tactic_trace else {})}} if lean_builder else {}))
     try:
       if detach_short:
         os.setsid()
@@ -1391,6 +1422,8 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         if late_trim and phase == 'tensorrt_engine_build':
           marker = read_report(stage / 'late-trim.json')
           sample['observed_monotonic'] = sample_start
+          if tactic_trace:
+            observe(sample, trace)
           for event in ('native_return', 'refit_finish'):
             sample[event + '_observed'] = marker.get(event + '_s', float('inf')) <= sample_start
           if strip_refit and not refit_until and 'refit_finish_s' in marker:
@@ -1621,6 +1654,13 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
             report['late_trim'] = read_report(stage / 'late-trim.json')
             from openpilot.tools.jetson.nexo_n16_upstream_audit import refit_window
             report['refit_window'] = refit_window(timeline.samples, report['late_trim'])
+            if tactic_trace:
+              report['largest_ram_drop'] = largest_drop(timeline.samples)
+              report['trt_requests'] = read_counts(trace)
+              report['eligible_trim_observed'] = any(eligible_trim(r) for r in timeline.samples)
+              report['trt_request_scope'] = 'builder_allocator_only_not_total_gpu_or_host_memory'
+              report['allocation_cause_confirmed'] = False
+              report['full_build_memory_savings_proven'] = False
         worker_result = report.get('worker_result', {})
         reconcile_worker_receipt(report, worker_result, reuse_requested=reuse_checked_prepatch,
                                  arena_requested=host_arena_bound)
@@ -1722,7 +1762,8 @@ def late_trim_summary(report):
   summary = {k: report[k] for k in ('state', 'phase', 'error', 'diagnosis', 'elapsed_s', 'minimum_memory_available_bytes',
              'engine_build_attempted', 'whole_plan_built', 'gpu_inference_verified', 'gpu_parity_verified',
              'vehicle_control_enabled', 'production_activation_allowed', 'late_trim', 'refit_window',
-             'strip_refit_requested', 'strip_refit_verified', 'identical_refit', 'inference_ms') if k in report}
+             'strip_refit_requested', 'strip_refit_verified', 'identical_refit', 'inference_ms',
+             'trt_requests', 'eligible_trim_observed', 'trt_request_scope', 'largest_ram_drop', 'baseline_pressure', 'full_build_memory_savings_proven') if k in report}
   if report.get('strip_refit_requested'):
     worker = report.get('worker_result', report)
     summary['plan_bytes'] = worker.get('whole_plan_receipt', {}).get('engine_bytes')
@@ -1771,6 +1812,8 @@ def main():
                       help='Use verified offline ONNX instead of patch subprocess in isolated no-compilation-cache trial')
   parser.add_argument('--whole-lean-builder', action='store_true',
                       help='Isolated tactic256 builder without Python ONNX, requires verified prepatch reuse')
+  parser.add_argument('--whole-tactic-trace', action='store_true', help='One private TRT allocator trace after a strip guard stop')
+  parser.add_argument('--whole-pressure-trim', action='store_true', help='Compare earlier trim only after eligible trace evidence')
   parser.add_argument('--whole-strip-refit', action='store_true',
                       help='Strip refittable weights from a private plan and restore the identical checked ONNX before replay')
   parser.add_argument('--whole-late-trim', action='store_true',
@@ -1811,7 +1854,8 @@ def main():
                    prepatch_only=args.whole_prepatch_only, retain_checked_prepatch=args.retain_checked_prepatch,
                    reuse_checked_prepatch=args.reuse_checked_prepatch,
                    host_arena_bound=args.whole_host_arena_bound, lean_builder=args.whole_lean_builder, lean_opt3=args.whole_lean_opt3,
-                   late_trim=args.whole_late_trim, strip_refit=args.whole_strip_refit)
+                   late_trim=args.whole_late_trim, strip_refit=args.whole_strip_refit,
+                   tactic_trace=args.whole_tactic_trace, pressure_trim=args.whole_pressure_trim)
   if args.whole_late_trim:
     result = late_trim_summary(result)
   print(json.dumps(result, ensure_ascii=False, indent=2))
