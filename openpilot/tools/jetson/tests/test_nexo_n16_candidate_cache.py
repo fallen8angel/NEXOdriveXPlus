@@ -1,0 +1,149 @@
+import hashlib
+import json
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+
+from openpilot.tools.jetson import nexo_n16_candidate_cache as cache
+from openpilot.tools.jetson import nexo_n16_seed_candidates as candidates
+from openpilot.tools.jetson import nexo_n16_upstream_audit as audit
+
+RUNTIME = {'device': 'Orin-sm87', 'trt_version': '10.3.0',
+           'device_model': 'test Orin', 'l4t_package': '36.4.7-test',
+           'multiprocessors': 8, 'device_memory_bytes': 7 << 30,
+           'cuda_runtime': 12060, 'cuda_driver': 12060}
+
+
+@pytest.fixture
+def prepared(tmp_path):
+  folder = tmp_path / 'inventory'
+  folder.mkdir()
+  graph = folder / 'tactic-0007.onnx'
+  graph.write_bytes(b'fixture graph')
+  row = {'index': 7, 'name': graph.name, 'op': 'MatMul', 'bytes': graph.stat().st_size,
+         'sha256': candidates.source_digest(graph), 'signature': 'a' * 64, 'matching_nodes': 3}
+  report = {'scope': 'offline_tactic_candidate_extraction',
+            'source_model_sha256': candidates.SOURCE_SHA, 'patched_model_sha256': candidates.PATCHED_SHA,
+            'builder_reference': candidates.BUILDER, 'shape_similarity_only': True,
+            'independent_standard_ops': True, 'candidates': [row], 'total_artifact_bytes': row['bytes']}
+  for key in ('timing_cache_generated', 'tactic_hits_measured', 'build_memory_fit_proven',
+              'gpu_build_authorized', 'production_activation_allowed'):
+    report[key] = False
+  manifest = folder / 'candidate-inventory.json'
+  manifest.write_text(json.dumps(report))
+  pin = hashlib.sha256(manifest.read_bytes()).hexdigest()
+  study = cache.prepare(folder, pin, 7, RUNTIME)
+  return folder, study
+
+
+def test_prepare_requires_exact_inventory_and_runtime(prepared):
+  folder, study = prepared
+  assert study['inventory_verified'] is True
+  assert study['gpu_build_authorized'] is False
+  with pytest.raises(ValueError, match='manifest SHA256'):
+    cache.prepare(folder, '0' * 64, 7, RUNTIME)
+  with pytest.raises(ValueError, match='runtime'):
+    cache.prepare(folder, study['inventory_sha256'], 7, dict(RUNTIME, trt_version='10.4.0'))
+  with pytest.raises(ValueError, match='not in'):
+    cache.prepare(folder, study['inventory_sha256'], 8, RUNTIME)
+  (folder / 'tactic-0007.onnx').write_bytes(b'wrong')
+  with pytest.raises(ValueError, match='SHA256 mismatch'):
+    cache.prepare(folder, study['inventory_sha256'], 7, RUNTIME)
+
+
+@pytest.fixture
+def fake_worker(monkeypatch, tmp_path):
+  # CPU-only fakes: demonstrate dispatch and fail-closed contract, not TRT execution.
+  vendor_path = tmp_path / 'build.py'
+  vendor_path.write_text('fixture')
+  vendor = SimpleNamespace(__file__=str(vendor_path), strongly_typed_only=lambda: False)
+  monkeypatch.setattr(audit, 'blob_id', lambda _: candidates.BUILDER)
+  events = []
+  @contextmanager
+  def bounded(v, tactic, **kwargs):
+    assert v is vendor and tactic == 256 and kwargs['verify_lean_level'] == 3
+    assert kwargs['no_compilation_cache'] is True
+    kwargs['on_verified']()
+    yield
+  def build(v, source, plan, receipt, sample, **kwargs):
+    assert v is vendor and source.read_bytes() == b'fixture graph'
+    assert kwargs['workspace'] == cache.WORKSPACE and kwargs['optimization_level'] == 3
+    assert kwargs['fp16'] is True and kwargs['verify_workspace'] is True
+    sample()
+    mode = 'cold' if receipt is None else 'warm'
+    if receipt is not None:
+      assert candidates.source_digest(plan.parent / cache.NAME) == receipt['sha256']
+    events.append(mode)
+    (plan.parent / cache.NAME).write_bytes(b'cache contents ' + mode.encode())
+    (plan.parent / ('timing-cold.json' if receipt is None else 'timing-seed.json')).write_text(
+      json.dumps({'accepted': True, 'initial_cache': 'empty' if receipt is None else 'seeded',
+                  'empty_cache_bytes': 4, 'effective_workspace_bytes': cache.WORKSPACE}))
+    plan.write_bytes(b'private plan')
+    plan.with_suffix('.json').write_text('{}')
+  monkeypatch.setattr(cache, 'bounded_vendor_builder', bounded)
+  monkeypatch.setattr(cache, 'build_cached', build)
+  return vendor, events
+
+
+def run_candidate(prepared, fake_worker, stage, **kwargs):
+  folder, study = prepared
+  vendor, _ = fake_worker
+  options = {'guard': lambda: True, 'sample': lambda: {'MemAvailable_bytes': cache.START_MIN},
+             'runtime': lambda: RUNTIME}
+  options.update(kwargs)
+  return cache.build_private_candidate(vendor, folder, study, stage, **options)
+
+
+def test_cold_warm_reuses_exact_seed_and_discards_plans(prepared, fake_worker, tmp_path):
+  _, study = prepared
+  cold_stage, warm_stage = tmp_path / 'cold', tmp_path / 'warm'
+  cold = run_candidate(prepared, fake_worker, cold_stage)
+  warm = run_candidate(prepared, fake_worker, warm_stage, seed_path=cold_stage / cache.NAME, seed=cold['output_seed'])
+  assert fake_worker[1] == ['cold', 'warm']
+  assert not list(tmp_path.rglob('*.plan'))
+  assert warm['input_seed_sha256'] == cold['output_seed']['sha256']
+  assert warm['production_activation_allowed'] is False
+  monitor = {'binding': cache.binding(study), 'complete': True, 'guard_passed': True,
+             'samples': 10, 'initial_available_bytes': cache.START_MIN,
+             'minimum_available_bytes': cache.START_MIN - (100 << 20), 'elapsed_ms': 2000}
+  result = cache.compare_pair(study, cold, warm, dict(monitor, mode='cold'),
+    dict(monitor, mode='warm', minimum_available_bytes=cache.START_MIN - (50 << 20), elapsed_ms=1000))
+  assert result['sampled_drop_reduction_bytes'] == 50 << 20
+  assert result['elapsed_reduction_ms'] == 1000
+  assert result['full_build_memory_savings_proven'] is False
+  assert result['tactic_hits_measured'] is False
+  with pytest.raises(ValueError, match='independent guard'):
+    cache.compare_pair(study, cold, warm, dict(monitor, mode='cold', guard_passed=False), dict(monitor, mode='warm'))
+  with pytest.raises(ValueError, match='exact cold'):
+    cache.compare_pair(study, cold, dict(warm, input_seed_sha256='f' * 64),
+                       dict(monitor, mode='cold'), dict(monitor, mode='warm'))
+  with pytest.raises(ValueError, match='not comparable'):
+    cache.compare_pair(study, cold, warm, dict(monitor, mode='cold'),
+      dict(monitor, mode='warm', initial_available_bytes=cache.START_MIN + (33 << 20)))
+
+
+@pytest.mark.parametrize('overrides,match', [
+  ({'guard': lambda: False}, 'Offroad'),
+  ({'sample': lambda: {'MemAvailable_bytes': cache.START_MIN - 1}}, 'reserve'),
+  ({'runtime': lambda: dict(RUNTIME, cuda_driver=12070)}, 'runtime mismatch'),
+])
+def test_guard_runtime_admission_fail_before_builder(prepared, fake_worker, tmp_path, overrides, match):
+  stage = tmp_path / 'blocked'
+  with pytest.raises((ValueError, RuntimeError), match=match):
+    run_candidate(prepared, fake_worker, stage, **overrides)
+  assert not stage.exists() and not fake_worker[1]
+
+
+def test_wrong_seed_binding_and_bytes(prepared, fake_worker, tmp_path):
+  cold_stage = tmp_path / 'cold'
+  cold = run_candidate(prepared, fake_worker, cold_stage)
+  seed = cold['output_seed']
+  path = cold_stage / cache.NAME
+  wrong = dict(seed, binding=dict(seed['binding'], candidate_sha256='f' * 64))
+  with pytest.raises(ValueError, match='seed identity'):
+    run_candidate(prepared, fake_worker, tmp_path / 'wrong', seed_path=path, seed=wrong)
+  path.write_bytes(b'x' * seed['bytes'])
+  with pytest.raises(ValueError, match='SHA256 mismatch'):
+    run_candidate(prepared, fake_worker, tmp_path / 'badbytes', seed_path=path, seed=seed)
+  assert fake_worker[1] == ['cold']
