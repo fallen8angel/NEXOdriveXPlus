@@ -755,3 +755,37 @@ N16 extraction and reviewed matching seed generation, strict cache attach,
 measured tactic hits and guarded comparison of memory peaks remain future
 gates. The existing 3/140-frame checks and separate 20 Hz verification
 remain mandatory after a successful complete engine; no operating activation.
+
+
+### Hosted official candidate acceptance
+
+The installed b5f506f70fa3b86758a804cd731522863b73e945 device reported the
+exact checked prepatch SHA, normal NCM, Offroad and both display services.
+Do not run candidate extraction or another engine build on that Jetson.
+
+The research/n16-real-candidate-ci PR runs the existing public-model
+download and pinned donor/vendor full-byte patch comparison on a hosted
+x86-64 CPU runner. It extends the existing
+tools/ci/n16_native_patch_equivalence.py with --candidate-output; the
+official original and both patched SHA/size checks must pass before the
+same extracted model enters the bounded candidate exporter. The
+n16_x86_candidates workflow_dispatch input permits an explicitly selected
+later CPU-only rerun. The default device and regular CI paths are unchanged.
+
+A separate inventory check rehashes every candidate, checks exact names,
+unique signatures, count, sizes, aggregate bytes, on-disk manifest and file
+set. The hosted artifact contains only the two JSON metadata reports, not
+ONNX weights, TensorRT caches or engines. The job must pass on the PR
+before merging this change; a missing real candidate is not a successful
+result. CPU candidate extraction does not establish that matching shapes
+share a fused TensorRT tactic or that a future cache will be accepted.
+
+The Carrot build.py timing-cache contract reviewed at carrot-wip
+960874fd24a3322ffaa232f537b86d7abf04fa46 is unchanged. The existing
+Light2 strict cache attach and donor-intake helpers are reference code,
+not authorization to reuse Light2 seeds with N16. No cache-generation
+command, new device build path, change to STRIP_PLAN, DM, safety guard,
+7000 or runtime cache is introduced here. Subsequent work requires
+matching Orin/TRT and model/profile identity, a separately reviewed
+guarded cache producer, measured memory behavior, and full engine
+validation before any integration.
