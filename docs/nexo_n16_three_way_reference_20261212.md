@@ -852,3 +852,54 @@ modification, driver-monitoring change or vehicle activation is allowed
 by this PR. The candidate profile does not use STRIP_PLAN; cache
 compatibility with the separate whole-model stripped profile remains
 unproven.
+
+
+### Disconnected single-candidate supervisor
+
+The installed 49ecf33e0e71960ac1832aa54354a68b73d21ece release was verified
+on Comma4 and Jetson: Offroad, NCM, 6.8 GiB available, no swap used, both
+services active and exact checked model digest. The reviewed carrot-wip
+head remains 960874fd24a3322ffaa232f537b86d7abf04fa46; use the already
+pinned MIT vendor builder rather than introducing another TensorRT stack.
+
+The explicit candidate supervisor reuses CommaGuard, the protected DATA
+check, and nexo-engine-preparation.lock shared with existing experiments.
+It requires a physically disconnected bench confirmation and display-only
+NCM configuration; this confirmation is operator supplied, not a sensor
+proof. The parent samples available RAM every 0.2 s while an independent
+SSH thread refreshes the guard every 3 s with an 8 s lease. A failed or
+expired guard, invalid sample, 2 GiB reserve crossing, installation
+change, low disk or 180 s per phase deadline stops the isolated worker.
+No sampled guard can guarantee that the next allocation will fit.
+Each child uses a separate process session and Linux parent-death
+protection; normal exit/error cleanup deletes temporary plans and cache
+bytes. SIGTERM is handled for cleanup. A power loss or SIGKILL can leave
+scratch files, never an active model. No services are stopped, no swap
+or cache-drop commands are used, and no engine is deserialized.
+
+Only one selected representative is built cold and then warm, never all
+12 at once. A new 6.5 GiB admission and 32 MiB baseline matching check is
+required for the warm phase. Require the actual cold cache SHA and an
+atomic warm cache save. The pinned vendor's lazy patch callback receives
+a read-only hardlink of the exact candidate rather than rewriting its
+Gemm/MatMul shapes. The supervisor outputs metadata and sampled drop
+comparison, not a production cache or a full-model engine. There is no
+automatic retry or service/7000 route. Hardware execution is not yet
+validated.
+
+Re-run official x86 extraction in the PR, recording the inventory SHA
+and candidate indices in the acceptance JSON. This repository is public
+according to GitHub metadata; do not publish candidate weight graphs or
+cache binaries to its Actions artifacts/releases. Reproduce the same
+candidate directory privately on a separate x86 host, using the pinned
+public source model and ONNX 1.23.0, the existing
+tools/ci/n16_native_patch_equivalence.py --candidate-output workflow.
+Verify its manifest digest independently against the CI receipt before
+copying the directory over a private local connection. The supervisor's
+input is an owner-only input-* directory under
+/run/carrot-data/nexo-n16-candidate-research (outside the runtime bind).
+Do not extract the full N16 graph on the vehicle Jetson. The first
+hardware study is one isolated cold/warm pair, after source and deployment
+review. CPU fake/real-process guard tests and x86 extraction are required
+before merge; none proves TensorRT execution, cache hits, full-engine
+memory fit, numerical parity, or road readiness.
