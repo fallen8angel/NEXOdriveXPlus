@@ -681,3 +681,30 @@ live admission and retains the 2 GiB floor, STRIP_PLAN, Late Trim, refit,
 three-frame smoke and independent 140-frame synthetic comparison. Reports
 are cache/nexo-n16-display-jetlink-{measure,build}.json. The display-only
 bench uses separate receipts. Neither profile enables operational inference.
+
+### Jetlink pause v2 — bounded settling and handoff
+
+The v1 measurement at 2c0caaeaf293e137adbf44fb3a2a730e73783183
+ended at 7016.11, 7011.03 and 7008.95 MiB. The 7.16 MiB spread blocked
+admission despite adequate RAM and verified service recovery. The device
+did not run a build. Rechecked the same Carrot upstream revisions above.
+Their stopped-service prerequisite remains unchanged. The bounded observer
+is specific to NEXO's guarded trial.
+
+Use the same detached --measure --pause-jetlink command above after
+installing a verified v2 release. Receipts now use
+cache/nexo-n16-display-jetlink-v2-{measure,build}.json, preserving v1.
+For the display and server pauses separately, observe seven samples first.
+Only unstable tails get up to eight extra samples. Samples more than 20 s
+after the seventh cannot qualify, even when a blocking probe finishes late.
+The final four must span at most 4 MiB without a strictly descending run.
+All four server samples must meet the target. The three-sample gain metrics
+are unchanged. Inspect admission_issues and stability for both phases.
+Host counters are correlated observations only. No causal allocation or
+actual memory improvement is established by the synthetic extension tests.
+
+Before a separate --build, confirm same release and boot, recovery, physical
+screen, network and ready_for_build_check. Do not retry a rejected build
+using the old receipt. Record the new timeline, build and refit status,
+GPU smoke, then the independent 140-frame comparison at atol=0.005 and
+rtol=0. Keep Display Only and the 2 GiB floor.
