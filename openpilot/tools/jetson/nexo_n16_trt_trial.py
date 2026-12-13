@@ -26,15 +26,6 @@ import sys
 import tempfile
 import time
 
-from openpilot.tools.jetson.nexo_n16_conv_isolated import CPU_BIAS_PRESET, MIXED_PRESET, NORM_PRESET, REPLAYS
-from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET
-from openpilot.tools.jetson.nexo_n16_residual import PRESET as RESIDUAL_PRESET
-from openpilot.tools.jetson.nexo_n16_integrated_precision import PRESETS as INTEGRATED_PRESETS, TAIL_PRESET, INSPECT_PRESET
-from openpilot.tools.jetson.nexo_n16_final_output_impact import PRESET as FINAL_OUTPUT_PRESET
-from openpilot.tools.jetson.nexo_n16_fp32_reference import PRESET as FP32_PRESET, THREE_WAY_PRESET
-from openpilot.tools.jetson.nexo_n16_precision_origin import PRESET as ORIGIN_PRESET
-from openpilot.tools.jetson.nexo_n16_precision_rounding import PRESET as ROUNDING_PRESET
-from openpilot.tools.jetson.nexo_n16_precision_accumulation import PRESET as ACCUMULATION_PRESET
 from openpilot.tools.jetson.nexo_n16_diagnostics import (
   TIMELINE, Timeline, assess_feasibility, classify_trial, hud_observer_contract, read_report,
   guard_load_sample, guard_load_window, save_json, system_sample,
@@ -987,7 +978,20 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                               carrot_builder_profile, detach_short, trace_targets is not None)))
   if type(carrot_builder_profile) is not bool or (carrot_builder_profile and not partition_gpu_parity):
     raise ValueError('Carrot builder profile requires split GPU parity')
+  # Do not import per-layer diagnostic graphs in the whole builder, its
+  # spawned children, or the service-only memory measurement supervisor.
+  cpu_bias = origin = three_way = final_output = integrated = False
+  conv_replays = None
   if trace_targets is not None:
+    from openpilot.tools.jetson.nexo_n16_conv_isolated import CPU_BIAS_PRESET, MIXED_PRESET, NORM_PRESET, REPLAYS
+    from openpilot.tools.jetson.nexo_n16_matmul import PRESET as MATMUL_PRESET
+    from openpilot.tools.jetson.nexo_n16_residual import PRESET as RESIDUAL_PRESET
+    from openpilot.tools.jetson.nexo_n16_integrated_precision import PRESETS as INTEGRATED_PRESETS, TAIL_PRESET, INSPECT_PRESET
+    from openpilot.tools.jetson.nexo_n16_final_output_impact import PRESET as FINAL_OUTPUT_PRESET
+    from openpilot.tools.jetson.nexo_n16_fp32_reference import PRESET as FP32_PRESET, THREE_WAY_PRESET
+    from openpilot.tools.jetson.nexo_n16_precision_origin import PRESET as ORIGIN_PRESET
+    from openpilot.tools.jetson.nexo_n16_precision_rounding import PRESET as ROUNDING_PRESET
+    from openpilot.tools.jetson.nexo_n16_precision_accumulation import PRESET as ACCUMULATION_PRESET
     from openpilot.tools.jetson.nexo_n16_gpu_trace import DEFAULT_TARGETS
     if (not partition_gpu_parity or not isinstance(trace_targets, (list, tuple)) or len(trace_targets) > 2
         or any(not isinstance(t, str) or not 0 < len(t) <= 256 for t in trace_targets)
@@ -996,9 +1000,14 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     trace_targets = tuple(trace_targets or DEFAULT_TARGETS)
     if trace_targets in (('precision-pair',), ('precision-off',), ('encoder-upstream',), ORIGIN_PRESET, ROUNDING_PRESET, ACCUMULATION_PRESET, FINAL_OUTPUT_PRESET, FP32_PRESET, THREE_WAY_PRESET, *INTEGRATED_PRESETS) and not carrot_builder_profile:
       raise ValueError('Selected first-frame trial requires Carrot builder profile')
-    if carrot_builder_profile and (trace_targets in REPLAYS or trace_targets == CPU_BIAS_PRESET):
+    cpu_bias = trace_targets == CPU_BIAS_PRESET
+    if carrot_builder_profile and (trace_targets in REPLAYS or cpu_bias):
       raise ValueError('Carrot builder profile requires original graph operations')
-  conv_replays = REPLAYS.get(trace_targets or ())
+    conv_replays = REPLAYS.get(trace_targets)
+    origin = trace_targets in (ORIGIN_PRESET, ROUNDING_PRESET, ACCUMULATION_PRESET, FP32_PRESET)
+    three_way = trace_targets == THREE_WAY_PRESET
+    final_output = trace_targets == FINAL_OUTPUT_PRESET or three_way
+    integrated = trace_targets in INTEGRATED_PRESETS
   isolated_conv = bool(conv_replays)
   if detach_short and not (isolated_conv or (carrot_builder_profile and trace_targets and
       trace_targets in (DEFAULT_TARGETS, ('precision-pair',), ('precision-off',), ('encoder-upstream',)))):
@@ -1131,14 +1140,15 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     if trace_targets:
       report['trace_targets'] = trace_targets
     conv_stem = 'nexo-n16-managed-isolated-conv' if detach_short else 'nexo-n16-isolated-conv'
-    if trace_targets == MIXED_PRESET:
-      conv_stem = 'nexo-n16-mixed-conv'
-    if trace_targets == NORM_PRESET:
-      conv_stem = 'nexo-n16-isolated-layernorm'
-    if trace_targets == MATMUL_PRESET:
-      conv_stem = 'nexo-n16-isolated-matmul'
-    if trace_targets == RESIDUAL_PRESET:
-      conv_stem = 'nexo-n16-isolated-residual'
+    if isolated_conv:
+      if trace_targets == MIXED_PRESET:
+        conv_stem = 'nexo-n16-mixed-conv'
+      if trace_targets == NORM_PRESET:
+        conv_stem = 'nexo-n16-isolated-layernorm'
+      if trace_targets == MATMUL_PRESET:
+        conv_stem = 'nexo-n16-isolated-matmul'
+      if trace_targets == RESIDUAL_PRESET:
+        conv_stem = 'nexo-n16-isolated-residual'
     precision_pair = trace_targets == ('precision-pair',)
     precision_off = trace_targets == ('precision-off',)
     carrot_stem = ('nexo-n16-carrot-precision-off' if precision_off else 'nexo-n16-carrot-precision-pair' if precision_pair else
@@ -1146,21 +1156,17 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     encoder_trace = trace_targets == ('encoder-upstream',)
     if encoder_trace:
       carrot_stem = 'nexo-n16-carrot-encoder-upstream'
-    origin = trace_targets in (ORIGIN_PRESET, ROUNDING_PRESET, ACCUMULATION_PRESET, FP32_PRESET)
     if origin:
       carrot_stem = 'nexo-n16-carrot-' + trace_targets[0]
       report['fp16_builder_flag'] = None  # No TensorRT builder in this diagnostic.
-    three_way = trace_targets == THREE_WAY_PRESET
-    final_output = trace_targets == FINAL_OUTPUT_PRESET or three_way
     if final_output:
       carrot_stem = 'nexo-n16-carrot-' + trace_targets[0]
-    integrated = trace_targets in INTEGRATED_PRESETS
     if integrated:
       tail_only = trace_targets in (TAIL_PRESET, INSPECT_PRESET)
       carrot_stem = ('nexo-n16-carrot-tail-inspector' if trace_targets == INSPECT_PRESET else
                      'nexo-n16-carrot-tail-precision' if tail_only else 'nexo-n16-carrot-integrated-precision')
       report['precision_subset'] = 'four_tail_layers' if tail_only else 'six_layers'
-    target = cache / ('nexo-n16-cpu-bias-ablation-result.json' if trace_targets == CPU_BIAS_PRESET else
+    target = cache / ('nexo-n16-cpu-bias-ablation-result.json' if cpu_bias else
                       carrot_stem + '-result.json' if carrot_builder_profile else
                       conv_stem + '-result.json' if isolated_conv else
                       'nexo-n16-left-gpu-trace-result.json' if trace_targets else
@@ -1171,7 +1177,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                       'nexo-n16-partition-cpu-parity-result.json' if partition_parity_only else
                       'nexo-n16-partition-boundary-diagnosis-result.json' if partition_boundary_diagnose_only else
                       'nexo-n16-trial-result.json')
-    timeline_target = (cache / 'nexo-n16-cpu-bias-ablation-memory.json' if trace_targets == CPU_BIAS_PRESET else
+    timeline_target = (cache / 'nexo-n16-cpu-bias-ablation-memory.json' if cpu_bias else
                        cache / (carrot_stem + '-memory.json') if carrot_builder_profile else
                        cache / (conv_stem + '-memory.json') if isolated_conv else
                        cache / 'nexo-n16-left-gpu-trace-memory.json' if trace_targets else
@@ -1654,7 +1660,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
         from openpilot.tools.jetson.nexo_n16_split_gpu import memory_summary
         report['ssh_guard'] = guard_evidence()
         report['cpu_runtime'] = read_report(stage / 'cpu-runtime.json')
-        roles = (() if origin or trace_targets == CPU_BIAS_PRESET else
+        roles = (() if origin or cpu_bias else
                  ('build_left', 'gpu_plain') if final_output else
                  ('build_left', 'gpu_plain', 'build_left_precision', 'gpu_precision') if integrated else
                  ('build_left', 'gpu_plain', 'build_left_no_fp16', 'gpu_no_fp16') if precision_pair else
@@ -1662,7 +1668,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
                  tuple(role for side, replay in conv_replays for role in ('build_' + side, replay)) if isolated_conv else
                  ('build_left', 'gpu_plain', 'build_left_trace', 'gpu_trace') if trace_targets else
                  ('build_left', 'build_right', 'gpu_replay'))
-        if trace_targets in (FP32_PRESET, THREE_WAY_PRESET):
+        if trace_targets and trace_targets in (FP32_PRESET, THREE_WAY_PRESET):
           # Keep completed left evidence and bounded special-constant receipts even if right fails.
           for side in ('left', 'right'):
             role = 'fp32_' + side

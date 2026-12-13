@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.metadata as metadata
 import json
 import math
 from pathlib import Path
@@ -19,7 +18,7 @@ NEXO_BYTES = 60792584
 LIGHT2_SHA = '909a140019050a9d7f00db22dd4f4085928d2af9474a82244672ddab964f95a8'
 MEMORY_KEYS = ('MemTotal', 'MemAvailable', 'Shmem', 'Cached', 'SReclaimable',
                'SUnreclaim', 'CmaTotal', 'CmaFree', 'SwapTotal', 'SwapFree')
-PSS_KEYS = ('Pss', 'Pss_Anon', 'Pss_File', 'Pss_Shmem', 'Private_Clean', 'Private_Dirty', 'SwapPss')
+PSS_KEYS = ('Rss', 'Pss', 'Pss_Anon', 'Pss_File', 'Pss_Shmem', 'Private_Clean', 'Private_Dirty', 'SwapPss')
 
 
 def safety():
@@ -49,6 +48,7 @@ def pss_snapshot(pid, proc=Path('/proc')):
 
 
 def installed_package(name):
+  import importlib.metadata as metadata
   try:
     dist = metadata.distribution(name)
     # Do not import the GPU backend, load a shared library or inspect package metadata URLs.

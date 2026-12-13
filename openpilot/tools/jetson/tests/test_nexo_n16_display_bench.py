@@ -242,3 +242,103 @@ def test_no_capture_without_refit(tmp_path):
   with pytest.raises(RuntimeError, match='smoke'):
     replay.capture(None, tmp_path, {}, {'whole_plan_built': False})
   assert not list(tmp_path.iterdir())
+
+
+def test_lean_relay_exec_heartbeat_and_child_status():
+  # Exercise the real exec and pipe without sudo, systemd, SSH or a model.
+  import sys
+  script = """
+from openpilot.tools.jetson import nexo_n16_display_bench as bench
+import sys
+bench.transient = lambda build: [sys.executable, '-B', '-c', sys.argv[1]]
+bench.launch(False)
+"""
+  observer = """
+import sys, time
+a, b, c = (int(sys.stdin.buffer.readline()) for _ in range(3))
+assert a < b < c <= time.monotonic_ns()
+sys.exit(13)
+"""
+  # Keep operator stdin open throughout the heartbeat check.
+  with subprocess.Popen([sys.executable, '-B', '-c', script, observer], stdin=subprocess.PIPE) as proc:
+    try:
+      assert proc.wait(timeout=12) == 13
+    finally:
+      if proc.poll() is None:
+        proc.kill()
+
+
+def test_shim_ssh_hangup_closes_heartbeat(monkeypatch):
+  import os
+  from openpilot.tools.jetson import nexo_n16_heartbeat as relay
+  read, write = os.pipe()
+  poll = SimpleNamespace(register=lambda *args: None, poll=lambda timeout: [(0, 16)])
+  monkeypatch.setattr(relay.select, 'poll', lambda: poll)
+  monkeypatch.setattr(relay.os, 'waitpid', lambda pid, flags: (pid, 0))
+  try:
+    assert relay.relay(os.getppid(), 300, write) == 1
+    os.set_blocking(read, False)
+    assert os.read(read, 64) == b''
+  finally:
+    os.close(read)
+
+
+def test_whole_import_excludes_split_diagnostics():
+  import sys
+  script = """
+import sys
+from openpilot.tools.jetson import nexo_n16_trt_trial
+assert not any('openpilot.tools.jetson.nexo_n16_' + k in sys.modules
+               for k in ('precision_origin', 'integrated_precision', 'conv_isolated', 'split_gpu'))
+assert 'tensorrt' not in sys.modules and 'onnxruntime' not in sys.modules
+"""
+  subprocess.run([sys.executable, '-B', '-c', script], check=True, timeout=12)
+
+
+def test_device_shortfall_cannot_be_credited_with_pss_or_service_charges():
+  result = b.evaluate(dict(target_bytes=7330672640, before={'available_bytes': [7255478272, 7254712320, 7252881408]},
+                           boot_paused={'available_bytes': [7295340544, 7294685184, 7292260352]},
+                           display_paused={'available_bytes': [7326195712, 7324278784, 7324884992]}))
+  assert result['shortfall_bytes'] == 6393856
+  assert result['gain_lower_bound_bytes'] == 68800512
+  assert not result['target_observed']
+
+
+def test_lean_accounting_separates_retained_services_and_preserves_history(rig, monkeypatch):
+  prior = rig.root / 'cache/nexo-n16-display-measure.json'
+  prior.write_bytes(b'original')
+  monkeypatch.setattr(b, 'pss_snapshot', lambda pid: {'Rss_bytes': 2*MIB, 'Pss_bytes': pid * 1024})
+  bench = b.Bench(False, 987)
+  assert bench.run() and prior.read_bytes() == b'original'
+  receipt = json.loads(bench.path.read_text())
+  for key in ('before', 'boot_paused', 'display_paused', 'after'):
+    stage = receipt[key]
+    assert stage['process_bytes']['launcher']['Pss'] == 987 * 1024
+    assert stage['process_bytes']['supervisor']['Rss'] == 2*MIB
+  assert set(receipt['display_paused']['retained_services']) == {b.SERVER, b.NCM, b.WIFI}
+  assert b.summary(receipt)['display_paused']['pss_mib']['launcher'] == 0.96
+  assert receipt['ready_for_build_check']
+  assert not b.eligible(dict(receipt, profile='old'), TARGET)
+
+
+@pytest.mark.parametrize('window,ok', [
+  ([0, 20, 50, 70, 91, 92, 91], True),
+  ([95, 97, 98, 98, 98, 98, 84], False),
+  ([95, 97, 98, 98, 98, 89, 98], False),
+])
+def test_only_fixed_settled_tail_qualifies(rig, monkeypatch, window, ok):
+  readings = iter(window)
+  def sleep(_):
+    if rig.rows[b.XORG]['MainPID'] == '0':
+      rig.gain = next(readings)
+  rig.gain = next(readings)
+  monkeypatch.setattr(b.time, 'sleep', sleep)
+  monkeypatch.setattr(b, 'pss_snapshot', lambda _: {'available': False})
+  bench = b.Bench(False)
+  assert bench.run() and b.matches(rig.rows, ())
+  report = bench.report
+  assert report['ready_for_build_check'] is ok
+  assert [v['available_bytes'] // MIB - 6905 for v in report['display_paused']['timeline']] == window
+  assert b.summary(report)['display_paused']['pss_mib']['supervisor'] is None
+  report['display_paused']['timeline'].pop()
+  assert not b.eligible(report, TARGET)

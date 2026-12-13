@@ -8,12 +8,12 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import statistics
 import subprocess
 import sys
 import time
 
+from openpilot.tools.jetson.comma_research_audit import pss_snapshot
 from openpilot.tools.jetson.nexo_n16_build_environment import SERVICES
 from openpilot.tools.jetson.nexo_n16_diagnostics import save_json
 from openpilot.tools.jetson.nexo_n16_memory_admission import RUNTIME_FLOOR as MEMORY_FLOOR
@@ -23,6 +23,10 @@ from openpilot.tools.jetson.ssh_preflight import CommaGuard
 SERVER, HUD, BOOT, XORG, WIFI, NCM = SERVICES
 DISPLAY = (XORG, BOOT, HUD)
 UNIT = 'nexo-n16-display-bench'
+PROFILE = 'lean-relay-v1'
+HISTORY = 'nexo-n16-display-lean'
+SETTLE_SAMPLES = 7
+MAX_SPREAD = 4 * 1024**2
 ARM = '/run/' + UNIT + '/armed'
 MODULE = 'openpilot.tools.jetson.nexo_n16_display_bench'
 CONTROL = '/usr/bin/systemctl'
@@ -30,6 +34,13 @@ PROPAGATES = ('RequiredBy', 'RequisiteOf', 'BoundBy', 'ConsistsOf', 'PropagatesS
 FIELDS = ('Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID', 'NRestarts', 'Requires', 'After',
           'UnitFileState', 'MemoryCurrent', 'Job', *PROPAGATES)
 RECOVERY = f"/bin/sh -c 'if test -f {ARM}; then exec {CONTROL} start {' '.join(DISPLAY)}; fi'"
+
+
+def footprint(pid):
+  if not pid:
+    return {}
+  snap = pss_snapshot(pid)
+  return {k: snap.get(k + '_bytes') for k in ('Rss', 'Pss', 'Private_Dirty')}
 
 
 def transient(build):
@@ -42,28 +53,22 @@ def transient(build):
           '--working-directory=' + str(ROOT / 'current'),
           '/usr/bin/flock', '-n', '/run/carrot-jetlink-update.lock', '/usr/sbin/runuser', '-u', 'jetlink', '--',
           str(ROOT / 'venv/bin/python'), '-B', '-m', MODULE, '--inside', '--confirm-disconnected',
-          '--build' if build else '--measure']
+          '--launcher-pid', str(os.getpid()), '--build' if build else '--measure']
 
 
 def launch(build):
   # With ssh -T the launcher loses its parent or pipe on disconnect. The
   # system service owns recovery even if the launcher or worker is killed.
   parent = os.getppid()
-  poll = select.poll()
-  poll.register(0, select.POLLHUP | select.POLLERR)
+  script = Path(__file__).with_name('nexo_n16_heartbeat.py').resolve(strict=True)
+  print('launcher before exec (bytes)', footprint(os.getpid()), flush=True)
   with subprocess.Popen(transient(build), stdin=subprocess.PIPE, bufsize=0) as service:
-    os.set_blocking(service.stdin.fileno(), False)
-    while service.poll() is None and parent == os.getppid() and parent != 1 and not poll.poll(0):
-      try:
-        print('.', end='', file=sys.stderr, flush=True)
-        service.stdin.write(f'{time.monotonic_ns()}\n'.encode())
-        service.wait(timeout=1)
-      except subprocess.TimeoutExpired:
-        continue
-      except BrokenPipeError:
-        break
-    service.stdin.close()
-    return service.wait()
+    writer = service.stdin.fileno()
+    os.set_inheritable(writer, True)
+    os.write(writer, b'%d\n' % time.monotonic_ns())
+    # Keep the SSH PID, parent, child, monotonic clock and pipe. Release the
+    # imported management code before measuring the real steady-state cost.
+    os.execv(sys.executable, [sys.executable, '-I', '-S', '-B', str(script), str(parent), str(service.pid), str(writer)])
 
 
 def heartbeat():
@@ -131,35 +136,50 @@ def privileged(*cmd, timeout=5):
 def evaluate(report):
   normal, boot, quiet = (report[k]['available_bytes'] for k in ('before', 'boot_paused', 'display_paused'))
   # Conservative observed gain over the entire sample range, not MemoryCurrent.
-  return {'boot_delta_bytes': statistics.median(boot) - statistics.median(normal),
+  return {'shortfall_bytes': max(0, report['target_bytes'] - min(quiet)),
+          'boot_delta_bytes': statistics.median(boot) - statistics.median(normal),
           'hud_xorg_delta_bytes': statistics.median(quiet) - statistics.median(boot),
           'gain_lower_bound_bytes': min(quiet) - max(normal),
           'target_observed': min(quiet) >= report['target_bytes']}
 
 
+def settled(report):
+  # Fixed final window. No best-of selection or credit for group charges.
+  pause = report['display_paused']
+  history = pause.get('timeline', [])
+  if len(history) != SETTLE_SAMPLES:
+    return False
+  values = [row['available_bytes'] for row in history]
+  return (all(type(n) is int and n >= MEMORY_FLOOR for n in values)
+          and values[-3:] == pause['available_bytes']
+          and max(values[-3:]) - min(values[-3:]) <= MAX_SPREAD)
+
+
 def eligible(report, target):
   if (report.get('identity') != identity() or report.get('mode') != 'measure'
       or report.get('state') != 'restored' or report.get('control_unchanged') is not True
-      or report.get('target_bytes') != target):
+      or report.get('profile') != PROFILE or report.get('target_bytes') != target):
     return False
   for key in ('before', 'boot_paused', 'display_paused', 'after'):
     values = report[key]['available_bytes']
     if len(values) != 3 or not all(type(n) is int and n >= MEMORY_FLOOR for n in values):
       return False
   result = evaluate(report)
-  return result['target_observed'] and result['gain_lower_bound_bytes'] > 0
+  return settled(report) and result['target_observed'] and result['gain_lower_bound_bytes'] > 0
 
 
 class Bench:
-  def __init__(self, build):
+  def __init__(self, build, launcher_pid=None):
+    self.launcher_pid = launcher_pid
     self.build = build
     self.guard = CommaGuard('comma@192.168.100.127', str(ROOT / 'cache/nexo-ai-ssh/id_ed25519'), ROOT)
     self.last_beat = 0
     self.control = None
+    self.checked_rows = None
     self.holding = False
-    self.proof = ROOT / 'cache/nexo-n16-display-measure.json'
-    self.path = ROOT / 'cache/nexo-n16-display-build.json' if build else self.proof
-    self.report = {'identity': identity(), 'mode': 'build' if build else 'measure',
+    self.proof = ROOT / 'cache' / (HISTORY + '-measure.json')
+    self.path = ROOT / 'cache' / (HISTORY + '-build.json') if build else self.proof
+    self.report = {'identity': identity(), 'profile': PROFILE, 'mode': 'build' if build else 'measure',
                    'physical_display_verified': False, 'production_activation_allowed': False}
 
   @property
@@ -182,6 +202,7 @@ class Bench:
     self.operator()
     if self.control is not None:
       rows = units()
+      self.checked_rows = rows
       if (self.control != retained(rows) or self.holding and not matches(rows, DISPLAY)
           or self.report['state'] == 'restored' and not matches(rows, ())):
         raise RuntimeError('Service continuity lost')
@@ -196,20 +217,32 @@ class Bench:
 
   def sample(self, name, paused):
     from openpilot.tools.jetson.nexo_n16_trt_trial import mem_available
-    values = []
-    for _ in range(3):
+    count = SETTLE_SAMPLES if paused else 3
+    started = time.monotonic()
+    timeline = []
+    for index in range(count):
       self.check()
-      rows = units()
+      rows = self.checked_rows
       if not matches(rows, paused):
         raise RuntimeError('Service state not confirmed: ' + name)
       if not paused:
         verify_topology(rows)
-      values.append(mem_available())
-      if values[-1] < MEMORY_FLOOR:
+      available = mem_available()
+      if available < MEMORY_FLOOR:
         raise RuntimeError('Memory reserve lost')
-      if len(values) < 3:
+      timeline.append({'elapsed_ms': round(1000 * (time.monotonic() - started)), 'available_bytes': available})
+      if index + 1 < count:
         time.sleep(1)
-    self.report[name] = {'available_bytes': values, 'charges': {k: rows[k]['MemoryCurrent'] for k in DISPLAY}}
+    values = [point['available_bytes'] for point in timeline[-3:]]
+    self.report[name] = {'available_bytes': values, 'charges': {k: rows[k]['MemoryCurrent'] for k in DISPLAY},
+                         'process_bytes': {'launcher': footprint(self.launcher_pid), 'supervisor': footprint(os.getpid())}}
+    if paused:
+      self.report[name].update(timeline=timeline, final_spread_bytes=max(values) - min(values),
+                               change_since_first_bytes=statistics.median(values) - timeline[0]['available_bytes'])
+    if name in ('before', 'display_paused'):
+      self.report[name]['retained_services'] = {
+        unit: {'charge_bytes': rows[unit]['MemoryCurrent'], 'main_process_bytes': footprint(int(rows[unit]['MainPID']))}
+        for unit in (SERVER, WIFI, NCM)}
     save_json(self.path, self.report)
     print(f'{name}: min MemAvailable {min(values) / 1024**2:.1f} MiB', flush=True)
 
@@ -238,10 +271,10 @@ class Bench:
       verify_topology(units())
       privileged(CONTROL, 'stop', HUD, XORG)
       self.sample('display_paused', DISPLAY)
-      self.report.update(evaluate(self.report))
+      self.report.update(evaluate(self.report), settled=settled(self.report))
       save_json(self.path, self.report)
       self.holding = True
-      if self.build and (self.report['gain_lower_bound_bytes'] <= 0 or not self.report['target_observed']):
+      if self.build and (not self.report['settled'] or self.report['gain_lower_bound_bytes'] <= 0 or not self.report['target_observed']):
         raise RuntimeError('Measured display gain or memory insufficient. No build')
       self.check()
       yield
@@ -289,6 +322,25 @@ class Bench:
     return True
 
 
+def summary(report):
+  # Keep terminal output short. The full series stays in the per-mode receipt.
+  out = {key: value for key, value in report.items() if key not in
+         ('before', 'boot_paused', 'display_paused', 'after', 'whole_comparison')}
+  comparison = report.get('whole_comparison')
+  if comparison:
+    out['comparison'] = {key: comparison.get(key) for key in
+                         ('frames_completed', 'stateful_140_frames_verified', 'failed_output_count')}
+  for name in ('before', 'boot_paused', 'display_paused', 'after'):
+    if name in report:
+      stage = report[name]
+      out[name] = {'min_mib': round(min(stage['available_bytes']) / 2**20, 2),
+                   'pss_mib': {role: round(values['Pss']/2**20, 2) if values.get('Pss') is not None else None
+                               for role, values in stage['process_bytes'].items()}}
+      if 'timeline' in stage:
+        out[name]['ms_mib'] = [(r['elapsed_ms'], round(r['available_bytes']/2**20, 2)) for r in stage['timeline']]
+  return out
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   mode = parser.add_mutually_exclusive_group(required=True)
@@ -296,12 +348,13 @@ def main():
     mode.add_argument('--' + option, action='store_true')
   parser.add_argument('--confirm-disconnected', action='store_true')
   parser.add_argument('--inside', action='store_true', help=argparse.SUPPRESS)
+  parser.add_argument('--launcher-pid', type=int, help=argparse.SUPPRESS)
   args = parser.parse_args()
   if args.status:
     current = units()
     reports = {}
     for name in ('measure', 'build'):
-      path = ROOT / f'cache/nexo-n16-display-{name}.json'
+      path = ROOT / 'cache' / f'{HISTORY}-{name}.json'
       if path.is_file() and not path.is_symlink():
         reports[name] = json.loads(path.read_text())
     now = identity()
@@ -320,9 +373,9 @@ def main():
       or Path(ARM).exists() or not Path(ARM).parent.is_dir() or os.geteuid() == 0):
     raise RuntimeError('Requires fresh isolated systemd bench')
   os.set_blocking(0, False)
-  bench = Bench(args.build)
+  bench = Bench(args.build, args.launcher_pid)
   ok = bench.run()
-  print(json.dumps(bench.report, indent=2))
+  print(json.dumps(summary(bench.report)))
   return 0 if ok else 1
 
 
