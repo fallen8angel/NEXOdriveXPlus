@@ -86,10 +86,18 @@ def select(rows):
   return selected
 
 
-def graph_candidates(model):
+def graph_candidates(model, *, independent_standard_ops=False):
   graph = model.graph
-  if graph.sparse_initializer or model.functions:
-    raise ValueError('Unsupported graph storage or functions')
+  if graph.sparse_initializer:
+    raise ValueError(f'Unsupported sparse initializer storage: {len(graph.sparse_initializer)} entries')
+  if model.functions:
+    if independent_standard_ops is not True:
+      raise ValueError('Unsupported local functions in source graph')
+    # N16 only: inspect top-level built-in single operators, not function
+    # bodies or calls. Never extract a local definition that shadows a
+    # supported standard op, regardless of its overload.
+    if any(fn.domain in ('', 'ai.onnx') and fn.name in OPS for fn in model.functions):
+      raise ValueError('Local function shadows a supported standard operator')
   declarations, weights = {}, {}
   for value in (*graph.input, *graph.value_info, *graph.output):
     if value.name in declarations and declarations[value.name].type != value.type:
@@ -101,7 +109,7 @@ def graph_candidates(model):
     weights[t.name] = t
   rows, rejected = [], Counter()
   for index, node in enumerate(graph.node):
-    if node.domain or node.op_type not in OPS:
+    if node.domain or node.op_type not in OPS or getattr(node, 'overload', ''):
       continue
     try:
       if len(node.output) != 1 or not node.output[0] or not 2 <= len(node.input) <= 3:
@@ -137,7 +145,8 @@ def graph_candidates(model):
   return select(rows), dict(rejected), declarations, weights
 
 
-def _export_pinned(source, output, *, source_sha, patched_sha, builder_reference, model_label):
+def _export_pinned(source, output, *, source_sha, patched_sha, builder_reference, model_label,
+                   independent_standard_ops=False):
   """Share the bounded extraction implementation; callers pin their own model."""
   if source_digest(source) != patched_sha:
     raise ValueError(f'Only the pinned upstream-patched {model_label} graph is accepted')
@@ -149,9 +158,19 @@ def _export_pinned(source, output, *, source_sha, patched_sha, builder_reference
     if source_digest(source) != patched_sha:
       raise ValueError('Source identity changed during shape inference')
     model = onnx.load(str(inferred), load_external_data=False)
-    rows, rejected, declarations, weights = graph_candidates(model)
+    structure = {'local_function_count': len(model.functions),
+                 'sparse_initializer_count': len(model.graph.sparse_initializer),
+                 'top_level_operator_counts': dict(Counter(n.op_type for n in model.graph.node
+                                                          if not n.domain and n.op_type in OPS))}
+    print('Source graph structure: ' + json.dumps(structure, sort_keys=True), flush=True)
+    rows, rejected, declarations, weights = graph_candidates(model, independent_standard_ops=independent_standard_ops)
     if not rows:
-      raise ValueError('No eligible bounded static operators')
+      raise ValueError('No eligible bounded static operators; rejected=' + json.dumps(rejected, sort_keys=True))
+    imports = list(model.opset_import)
+    if independent_standard_ops:
+      imports = [entry for entry in imports if entry.domain == '']
+      if len(imports) != 1:
+        raise ValueError('Expected exactly one standard ONNX opset import')
     records, total = [], 0
     for row in rows:
       node = model.graph.node[row['index']]
@@ -160,7 +179,11 @@ def _export_pinned(source, output, *, source_sha, patched_sha, builder_reference
         [declarations[n] for n in names if n not in weights],
         [declarations[n] for n in node.output],
         [weights[n] for n in names if n in weights])
-      small = onnx.helper.make_model(graph, opset_imports=list(model.opset_import), ir_version=model.ir_version)
+      small = onnx.helper.make_model(graph, opset_imports=imports, ir_version=model.ir_version)
+      if independent_standard_ops and (small.functions or len(small.graph.node) != 1
+          or small.graph.node[0].domain or getattr(small.graph.node[0], 'overload', '')
+          or small.graph.node[0].op_type not in OPS):
+        raise ValueError('Candidate is not an independent built-in operator')
       onnx.checker.check_model(small, full_check=True)
       data = small.SerializeToString()
       if len(data) > MAX_ARTIFACT or total + len(data) > MAX_TOTAL:
@@ -175,6 +198,7 @@ def _export_pinned(source, output, *, source_sha, patched_sha, builder_reference
   report = {'scope': 'offline_tactic_candidate_extraction', 'source_model_sha256': source_sha,
             'patched_model_sha256': patched_sha, 'builder_reference': builder_reference,
             'candidates': records, 'rejected_by_op': rejected, 'total_artifact_bytes': total,
+            'source_graph_structure': structure, 'independent_standard_ops': independent_standard_ops,
             'shape_similarity_only': True, 'timing_cache_generated': False,
             'tactic_hits_measured': False, 'build_memory_fit_proven': False,
             'gpu_build_authorized': False, 'production_activation_allowed': False}
