@@ -28,10 +28,10 @@ REFERENCE_FILES = {
   'third_party/jetlink/jetlink/server/cache.py': 'c64100e418fd1593a60e0fb83baa1efc117b4ecb',
   'third_party/jetlink/jetlink/server/backends/trt/__init__.py': 'a8d9fe21c47228512105ae6188b53d358d5feb49',
 }
-NEXO_REVIEWED = '2161002ad9c42e748f6154a42dffc14d83f48ce1'
+NEXO_REVIEWED = '34f9c825cfb033b5c018ce3ef90577bdaae6635a'
 NEXO_FILES = {
   'openpilot/tools/jetson/protected_install.py': 'c009a6cd120ef7ac11ed3b11c9fd194961d17b07',
-  'openpilot/tools/jetson/nexo_n16_trt_trial.py': 'a413149e6bf17ee26592459044bd429af6fd3076',
+  'openpilot/tools/jetson/nexo_n16_trt_trial.py': 'a8e58ca5fca0e58e0407a50ff6412bb43137309e',
   'openpilot/tools/jetson/offline_boot_hook.py': '0126256188edab2f598fff80ce662f9aa7165aa0',
 }
 SERVICES = ('carrot-jetlink.service', 'carrot-jetlink-hud.service',
@@ -141,7 +141,7 @@ def compare_environment(root=ROOT, *, memory=None, services=None, diagnostic=Non
       profiles[name] = {key: record.get(key) for key in (
         'initial_memavailable_bytes', 'minimum_memavailable_bytes',
         'observed_shared_memory_drop_bytes', 'maximum_builder_rss_bytes_sampled',
-        'timing_cache_reuse_verified', 'required_ram_bytes_proven', 'tactic_pressure')}
+        'timing_cache_reuse_verified', 'required_ram_bytes_proven', 'tactic_pressure', 'refit_window')}
   charges = [services.get(unit, {}).get('memory_current_bytes') for unit in SERVICES[:2]]
   both_observed = all(type(n) is int and n >= 0 for n in charges)
   lean = route.get('lean_trials', {})
