@@ -14,6 +14,10 @@ on:
         type: boolean
         description: Compare first-frame and 140-frame official N16 results on hosted Arm64
         default: false
+      n16_x86_candidates:
+        type: boolean
+        description: Extract and verify official N16 tactic candidates on hosted x86-64 CPU
+        default: false
   workflow_call:
     inputs:
       run_number:
@@ -102,6 +106,55 @@ jobs:
           path: |
             ${{ runner.temp }}/n16-*.jsonl
             ${{ runner.temp }}/n16-whole-equivalence.json
+
+
+  n16_official_x86_candidates:
+    name: N16 official x86 CPU tactic candidates
+    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/n16-real-candidate-ci') || (github.event_name == 'workflow_dispatch' && inputs.n16_x86_candidates)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest numpy onnx==1.23.0 onnxruntime==1.23.2
+      - name: Exercise the offline extractor and manifest checks
+        run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_carrot_light2_seed_candidates.py openpilot/tools/jetson/tests/test_nexo_n16_seed_candidates.py
+      - name: Fetch existing public pinned model and reviewed patch sources
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 240 --max-filesize 814591107 \
+            https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/big_driving_supercombo.onnx \
+            --output "$RUNNER_TEMP/n16.onnx"
+          curl --fail --location --retry 2 --max-time 60 --max-filesize 262144 \
+            https://raw.githubusercontent.com/ajouatom/openpilot/abac23f644877876285a57631674ade5e901f77e/third_party/jetlink/jetlink/onnx_patch.py \
+            --output "$RUNNER_TEMP/n16-donor-patch.py"
+          curl --fail --location --retry 2 --max-time 60 --max-filesize 262144 \
+            https://raw.githubusercontent.com/ajouatom/carrot-jetson/d0dc96fa32410403dfb2fefff3e2909c11ec109b/third_party/jetlink/jetlink/onnx_patch.py \
+            --output "$RUNNER_TEMP/n16-vendor-patch.py"
+      - name: Compare official patch bytes and extract actual candidates
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD" python tools/ci/n16_native_patch_equivalence.py \
+            --donor "$RUNNER_TEMP/n16-donor-patch.py" --vendor "$RUNNER_TEMP/n16-vendor-patch.py" \
+            --model "$RUNNER_TEMP/n16.onnx" --candidate-output "$RUNNER_TEMP/n16-candidates" \
+            --report "$RUNNER_TEMP/n16-candidate-acceptance.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n16-x86-candidate-metadata
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/n16-candidate-acceptance.json
+            ${{ runner.temp }}/n16-candidates/candidate-inventory.json
+          retention-days: 7
+      - name: Remove temporary model and candidate graphs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/n16.onnx" "$RUNNER_TEMP/n16-candidates" "$RUNNER_TEMP/n16-donor-patch.py" "$RUNNER_TEMP/n16-vendor-patch.py"
 
   cruise_timing_regression:
     name: Bounded NEXO cruise timing diagnostics
