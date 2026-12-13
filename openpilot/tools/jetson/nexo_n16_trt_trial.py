@@ -711,7 +711,9 @@ def _worker(release: Path, stage: Path, samples: int, workspace: int | None,
           if strip_refit:
             status['strip_refit_requested'] = True
             if trace is not None:
-              status.update(tactic_trace_requested=True, pressure_trim_requested=pressure_trim)
+              from openpilot.tools.jetson.nexo_n16_tactic_trace import driver_enabled
+              status.update(tactic_trace_requested=True, pressure_trim_requested=pressure_trim,
+                            driver_trace_requested=driver_enabled(trace))
       status.update(phase='whole_carrot_builder_start', engine_build_attempted=False,
                     whole_carrot_builder_process_isolated=True,
                     production_activation_allowed=False, gpu_parity_verified=False)
@@ -888,9 +890,10 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
           reuse_checked_prepatch: bool = False, host_arena_bound: bool = False, external_frames=None, external_tactic128=False,
           external_parser_only=False, external_cache_mode=None, external_plan=None, external_donor_seed=None,
           lean_builder: bool = False, lean_opt3: bool = False, late_trim: bool = False, strip_refit: bool = False,
-          tactic_trace: bool = False, pressure_trim: bool = False):
+          tactic_trace: bool = False, pressure_trim: bool = False, driver_trace: bool = False):
   if (type(tactic_trace) is not bool or type(pressure_trim) is not bool
-      or (pressure_trim and not tactic_trace) or (tactic_trace and strip_refit is not True)):
+      or type(driver_trace) is not bool or (driver_trace and pressure_trim)
+      or ((pressure_trim or driver_trace) and not tactic_trace) or (tactic_trace and strip_refit is not True)):
     raise ValueError('Tactic trace requires explicit strip/refit. Pressure trim requires trace')
   trace = None
   if type(strip_refit) is not bool or (strip_refit and late_trim is not True):
@@ -1037,8 +1040,11 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
     if tactic_trace:
       from openpilot.tools.jetson.nexo_n16_upstream_audit import check_tactic_trace
       from openpilot.tools.jetson.nexo_n16_tactic_trace import counters, eligible_trim, largest_drop, observe, read_counts
-      baseline = check_tactic_trace(cache, pressure_trim)
-      trace = counters()
+      baseline = check_tactic_trace(cache, pressure_trim, driver_trace)
+      if driver_trace:
+        from openpilot.tools.jetson.nexo_n16_driver_trace import reclaim_supervisor
+        reclaim = reclaim_supervisor(MEMORY_FLOOR, baseline['minimum_available_bytes'])
+      trace = counters(driver_trace)
     elif strip_refit:
       from openpilot.tools.jetson.nexo_n16_upstream_audit import check_strip_refit
       check_strip_refit(cache)
@@ -1078,6 +1084,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       admission.update(final_available_bytes=memory, final_free_disk_bytes=free)
     stage = Path(tempfile.mkdtemp(prefix='nexo-n16-trial-', dir=cache))
     timeline = Timeline()
+    driver_peak = {}
     report = {'state': 'running', 'phase': 'preflight', 'model_sha256': MODEL_SHA,
               'available_disk': free, 'available_memory': memory,
               'workspace_mib': workspace_mib if workspace_mib is not None else 'vendor_default',
@@ -1159,7 +1166,9 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
       if late_trim:
         lean_profile = 'strip_refit' if strip_refit else 'late_trim'
       if tactic_trace:
-        lean_profile = 'pressure_trim' if pressure_trim else 'tactic_trace'
+        lean_profile = 'driver_trace' if driver_trace else 'pressure_trim' if pressure_trim else 'tactic_trace'
+        if driver_trace:
+          report.update(driver_trace_requested=True, supervisor_reclaim=reclaim)
         report.update(tactic_trace_requested=True, pressure_trim_requested=pressure_trim,
                       baseline_pressure=baseline)
       stem = (EXTRA_PROFILES[lean_profile][0] if lean_builder else
@@ -1432,6 +1441,11 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
             fast_until = time.monotonic() + 15
 
         timeline.record(sample, phase)
+        if driver_trace and phase == 'tensorrt_engine_build':
+          # Keep the worst pair even after the 256-row timeline rolls over.
+          current_drop = largest_drop(timeline.samples, latest_only=True)
+          if current_drop.get('available_drop_bytes', 0) > driver_peak.get('available_drop_bytes', 0):
+            driver_peak = current_drop
         if guarded_whole and type(sample.get('MemAvailable_bytes')) is not int:
           raise RuntimeError('Whole Carrot memory sample unavailable; stopping')
         available_now = timeline.minimum_available_bytes
@@ -1655,7 +1669,7 @@ def trial(guard, samples: int = 3, timeout_s: int | None = None,
             from openpilot.tools.jetson.nexo_n16_upstream_audit import refit_window
             report['refit_window'] = refit_window(timeline.samples, report['late_trim'])
             if tactic_trace:
-              report['largest_ram_drop'] = largest_drop(timeline.samples)
+              report['largest_ram_drop'] = driver_peak if driver_trace else largest_drop(timeline.samples)
               report['trt_requests'] = read_counts(trace)
               report['eligible_trim_observed'] = any(eligible_trim(r) for r in timeline.samples)
               report['trt_request_scope'] = 'builder_allocator_only_not_total_gpu_or_host_memory'
@@ -1763,6 +1777,7 @@ def late_trim_summary(report):
              'engine_build_attempted', 'whole_plan_built', 'gpu_inference_verified', 'gpu_parity_verified',
              'vehicle_control_enabled', 'production_activation_allowed', 'late_trim', 'refit_window',
              'strip_refit_requested', 'strip_refit_verified', 'identical_refit', 'inference_ms',
+             'driver_trace_requested', 'supervisor_reclaim',
              'trt_requests', 'eligible_trim_observed', 'trt_request_scope', 'largest_ram_drop', 'baseline_pressure', 'full_build_memory_savings_proven') if k in report}
   if report.get('strip_refit_requested'):
     worker = report.get('worker_result', report)
@@ -1813,6 +1828,7 @@ def main():
   parser.add_argument('--whole-lean-builder', action='store_true',
                       help='Isolated tactic256 builder without Python ONNX, requires verified prepatch reuse')
   parser.add_argument('--whole-tactic-trace', action='store_true', help='One private TRT allocator trace after a strip guard stop')
+  parser.add_argument('--whole-driver-trace', action='store_true', help='Compare CUDA, NvMap and tactic windows after a traced drop')
   parser.add_argument('--whole-pressure-trim', action='store_true', help='Compare earlier trim only after eligible trace evidence')
   parser.add_argument('--whole-strip-refit', action='store_true',
                       help='Strip refittable weights from a private plan and restore the identical checked ONNX before replay')
@@ -1855,7 +1871,8 @@ def main():
                    reuse_checked_prepatch=args.reuse_checked_prepatch,
                    host_arena_bound=args.whole_host_arena_bound, lean_builder=args.whole_lean_builder, lean_opt3=args.whole_lean_opt3,
                    late_trim=args.whole_late_trim, strip_refit=args.whole_strip_refit,
-                   tactic_trace=args.whole_tactic_trace, pressure_trim=args.whole_pressure_trim)
+                   tactic_trace=args.whole_tactic_trace, pressure_trim=args.whole_pressure_trim,
+                   driver_trace=args.whole_driver_trace)
   if args.whole_late_trim:
     result = late_trim_summary(result)
   print(json.dumps(result, ensure_ascii=False, indent=2))

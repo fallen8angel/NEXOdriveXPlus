@@ -110,6 +110,20 @@ def test_matched_guard_stop_only_and_never_overwrite(tmp_path):
   rows[0]['last_sampled_trt_subphase']['observed_monotonic'] -= 3
   assert not tt.eligible_trim(rows[0])
   assert json.loads(path.read_text()) == report
+  with pytest.raises(RuntimeError, match='allocator peak'):
+    audit.check_tactic_trace(tmp_path, driver_trace=True)
+  previous = json.loads(next_path.read_text())
+  previous['trt_requests'].update(peak_bytes=68*MIB, tactic_starts=10031)
+  next_path.write_text(json.dumps(previous))
+  rows[0]['trt_requests'].update(tactic_starts=5)
+  rows[-2]['trt_requests'] = {'tactic_starts': 240}
+  mem.write_text(json.dumps(timeline))
+  assert audit.check_tactic_trace(tmp_path, driver_trace=True)['profile'] == 'tactic_trace'
+  driver = tmp_path / (audit.EXTRA_PROFILES['driver_trace'][0] + '-memory.json')
+  driver.symlink_to('absent')
+  with pytest.raises(RuntimeError, match='already exists'):
+    audit.check_tactic_trace(tmp_path, driver_trace=True)
+  assert json.loads(next_path.read_text()) == previous
 
 
 def _allocate(shared):
