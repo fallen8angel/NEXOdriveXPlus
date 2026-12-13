@@ -137,15 +137,16 @@ def graph_candidates(model):
   return select(rows), dict(rejected), declarations, weights
 
 
-def export(source, output):
+def _export_pinned(source, output, *, source_sha, patched_sha, builder_reference, model_label):
+  """Share the bounded extraction implementation; callers pin their own model."""
+  if source_digest(source) != patched_sha:
+    raise ValueError(f'Only the pinned upstream-patched {model_label} graph is accepted')
   import onnx
-  if source_digest(source) != PATCHED_SHA:
-    raise ValueError('Only the pinned upstream-patched Light2 graph is accepted')
   output.mkdir(mode=0o700, exist_ok=False)
   with tempfile.TemporaryDirectory(prefix='.shape-', dir=output) as tmp:
     inferred = Path(tmp) / 'inferred.onnx'
     onnx.shape_inference.infer_shapes_path(str(source), str(inferred), check_type=True, strict_mode=True)
-    if source_digest(source) != PATCHED_SHA:
+    if source_digest(source) != patched_sha:
       raise ValueError('Source identity changed during shape inference')
     model = onnx.load(str(inferred), load_external_data=False)
     rows, rejected, declarations, weights = graph_candidates(model)
@@ -171,8 +172,8 @@ def export(source, output):
       total += len(data)
   if not records:
     raise ValueError('No eligible serialized candidates')
-  report = {'scope': 'offline_tactic_candidate_extraction', 'source_model_sha256': SOURCE_SHA,
-            'patched_model_sha256': PATCHED_SHA, 'builder_reference': BUILDER,
+  report = {'scope': 'offline_tactic_candidate_extraction', 'source_model_sha256': source_sha,
+            'patched_model_sha256': patched_sha, 'builder_reference': builder_reference,
             'candidates': records, 'rejected_by_op': rejected, 'total_artifact_bytes': total,
             'shape_similarity_only': True, 'timing_cache_generated': False,
             'tactic_hits_measured': False, 'build_memory_fit_proven': False,
@@ -180,6 +181,11 @@ def export(source, output):
   with (output / 'candidate-inventory.json').open('x', encoding='utf-8') as stream:
     json.dump(report, stream, indent=2, sort_keys=True)
   return report
+
+
+def export(source, output):
+  return _export_pinned(source, output, source_sha=SOURCE_SHA, patched_sha=PATCHED_SHA,
+                        builder_reference=BUILDER, model_label='Light2')
 
 
 def main():
