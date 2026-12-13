@@ -142,6 +142,8 @@ def main():
       from openpilot.tools.jetson.nexo_n16_seed_candidates import export, verify_inventory
       candidates = export(outputs['nexo'], args.candidate_output)
       result['candidate_inventory'] = verify_inventory(args.candidate_output, candidates)
+      result['candidate_inventory_sha256'] = sha256(args.candidate_output / 'candidate-inventory.json')
+      result['candidate_indices'] = [row['index'] for row in candidates['candidates']]
     encoded = json.dumps(result, sort_keys=True)
     if args.report:
       with args.report.open('x') as report:
