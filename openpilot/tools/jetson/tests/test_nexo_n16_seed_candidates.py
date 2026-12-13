@@ -21,7 +21,7 @@ def test_model_identity_and_dispatch(tmp_path, monkeypatch):
   assert seed.export(source, output) == {'gpu_build_authorized': False}
   assert seen == dict(source=source, output=output, source_sha=seed.SOURCE_SHA,
                       patched_sha=seed.PATCHED_SHA, builder_reference=seed.BUILDER,
-                      model_label='N16')
+                      model_label='N16', independent_standard_ops=True)
   assert seed.SOURCE_SHA != shared.SOURCE_SHA
   assert seed.PATCHED_SHA != shared.PATCHED_SHA
 
@@ -164,3 +164,68 @@ def test_inventory_reject_manifest_difference(tmp_path):
   report['candidates'][0]['matching_nodes'] = 4
   with pytest.raises(ValueError, match='manifest mismatch'):
     seed.verify_inventory(directory, report)
+
+
+def function_fixture():
+  onnx = pytest.importorskip('onnx')
+  h = onnx.helper
+  dtype = onnx.TensorProto.FLOAT
+  x = h.make_tensor_value_info('x', dtype, [1, 4])
+  y = h.make_tensor_value_info('y', dtype, [1, 4])
+  z = h.make_tensor_value_info('z', dtype, [1, 4])
+  w = h.make_tensor('w', dtype, [4, 4], [0.125] * 16)
+  fn = h.make_function('research.fixture', 'Copy', ['a'], ['b'],
+    [h.make_node('Identity', ['a'], ['b'])], [h.make_opsetid('', 17)])
+  graph = h.make_graph([h.make_node('Copy', ['x'], ['y'], domain='research.fixture'),
+                        h.make_node('MatMul', ['y', 'w'], ['z'])],
+                       'fixture', [x], [z], [w], value_info=[y])
+  return h.make_model(graph, functions=[fn],
+                      opset_imports=[h.make_opsetid('', 17), h.make_opsetid('research.fixture', 1)])
+
+
+def test_local_functions_only_n16_independent_standard_ops(tmp_path, monkeypatch):
+  onnx = pytest.importorskip('onnx')
+  model = function_fixture()
+  onnx.checker.check_model(model, full_check=True)
+  with pytest.raises(ValueError, match='local functions'):
+    shared.graph_candidates(model)
+  source = tmp_path / 'with-functions.onnx'
+  onnx.save(model, str(source))
+  original = shared.source_digest(source)
+  monkeypatch.setattr(seed, 'PATCHED_SHA', original)
+  output = tmp_path / 'out'
+  report = seed.export(source, output)
+  assert shared.source_digest(source) == original
+  assert report['independent_standard_ops'] is True
+  assert report['source_graph_structure']['local_function_count'] == 1
+  assert report['source_graph_structure']['sparse_initializer_count'] == 0
+  assert seed.verify_inventory(output, report)['candidate_count'] == 1
+  row = report['candidates'][0]
+  assert row['index'] == 1 and row['op'] == 'MatMul'
+  small = onnx.load(str(output / row['name']), load_external_data=False)
+  assert not small.functions and len(small.graph.node) == 1
+  assert small.graph.node[0].domain == ''
+  assert [(v.domain, v.version) for v in small.opset_import] == [('', 17)]
+  onnx.checker.check_model(small, full_check=True)
+
+
+def test_reject_shadowed_standard_operator():
+  model = function_fixture()
+  model.functions[0].domain = ''
+  model.functions[0].name = 'MatMul'
+  with pytest.raises(ValueError, match='shadows'):
+    shared.graph_candidates(model, independent_standard_ops=True)
+
+
+def test_sparse_initializer_guard_not_bypassed():
+  model = function_fixture()
+  model.graph.sparse_initializer.add()
+  with pytest.raises(ValueError, match='sparse initializer storage'):
+    shared.graph_candidates(model, independent_standard_ops=True)
+
+
+def test_external_initializer_guard_not_bypassed():
+  model = function_fixture()
+  model.graph.initializer[0].data_location = 1
+  with pytest.raises(ValueError, match='initializer storage'):
+    shared.graph_candidates(model, independent_standard_ops=True)
