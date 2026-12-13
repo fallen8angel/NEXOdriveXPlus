@@ -18,8 +18,9 @@ def validate_tactic_dram_mib(value, *, allow_low_memory=False, allow_tighter_tac
 
 
 class _BoundedBuilder:
-  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None):
+  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None):
     self._verify_lean_level = verify_lean_level
+    self._on_returned = on_returned
     self._native, self._trt, self._limit = native, trt, limit
     self._no_compilation_cache, self._on_verified = no_compilation_cache, on_verified
     if not hasattr(native, 'max_threads'):
@@ -75,7 +76,10 @@ class _BoundedBuilder:
           raise RuntimeError('Tighter tactic experiment effective profile changed before build')
       if self._on_verified is not None:
         self._on_verified()
-    return self._native.build_serialized_network(network, config)
+    plan = self._native.build_serialized_network(network, config)
+    if self._on_returned is not None:
+      self._on_returned(plan is not None)
+    return plan
 
   def __getattr__(self, name):
     return getattr(self._native, name)
@@ -84,14 +88,15 @@ class _BoundedBuilder:
 class _TrtView:
   """Override only the pinned vendor module's TRT reference in this worker."""
 
-  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None):
+  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None):
     self._verify_lean_level = verify_lean_level
+    self._on_returned = on_returned
     self._module, self._limit = module, limit
     self._no_compilation_cache, self._on_verified = no_compilation_cache, on_verified
 
   def Builder(self, *args, **kwargs):
     return _BoundedBuilder(self._module.Builder(*args, **kwargs), self._module, self._limit,
-                           self._no_compilation_cache, self._on_verified, self._verify_lean_level)
+                           self._no_compilation_cache, self._on_verified, self._verify_lean_level, self._on_returned)
 
   def __getattr__(self, name):
     return getattr(self._module, name)
@@ -100,7 +105,9 @@ class _TrtView:
 @contextmanager
 def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
                            no_compilation_cache=False, on_verified=None, allow_tighter_tactic=False,
-                           verify_lean_level=None):
+                           verify_lean_level=None, on_returned=None):
+  if on_returned is not None and (verify_lean_level != 3 or not callable(on_returned)):
+    raise ValueError('Native return observation requires the isolated lean Opt3 profile')
   if verify_lean_level is not None and (verify_lean_level not in (0, 3) or tactic_dram_mib != 256
                                         or not no_compilation_cache or on_verified is None):
     raise ValueError('Invalid lean builder profile')
@@ -122,7 +129,7 @@ def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
   original = vendor.trt
   if getattr(original, '__version__', None) != '10.3.0':
     raise RuntimeError('Requires pinned TensorRT 10.3.0')
-  vendor.trt = _TrtView(original, limit, no_compilation_cache, on_verified, verify_lean_level)
+  vendor.trt = _TrtView(original, limit, no_compilation_cache, on_verified, verify_lean_level, on_returned)
   try:
     yield
   finally:

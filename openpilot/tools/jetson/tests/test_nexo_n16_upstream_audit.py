@@ -610,3 +610,49 @@ def test_lean_history_identity_tactic_growth_and_no_duplicate(tmp_path):
   with pytest.raises(RuntimeError, match='already exists'):
     audit.check_lean_comparison(tmp_path)
   assert path.read_text() == json.dumps(report)
+
+
+def test_opt3_refit_jump_requires_adjacent_samples_and_distinct_receipts(tmp_path, monkeypatch):
+  import pytest
+
+  def row(t, ram, rss, anon, file):
+    return dict(phase='tensorrt_engine_build', builder_rss_observed=True, elapsed_wall_unix=t,
+                MemAvailable_bytes=ram, builder_rss_bytes=rss, builder_RssAnon_bytes=anon, builder_RssFile_bytes=file,
+                last_sampled_trt_subphase={'name': 'Determining refit engines', 'parent': 'Computing profile costs',
+                                           'observed_monotonic': 441.937,
+                                           'host_allocator': {'glibc_free_arena_bytes': 335732288}})
+
+  a = row(10., 2443083776, 4344049664, 3786076160, 557973504)
+  b = row(10.519, 1926922240, 5475282944, 4919902208, 555380736)
+  assert not audit.largest_builder_jump([a, {}, b])
+  assert not audit.largest_builder_jump([a, dict(b, elapsed_wall_unix=9)])
+  jump = audit.largest_builder_jump([a, b, {}])
+  assert jump['rss_growth_bytes'] == 1131233280 and jump['interval_ms'] == 519
+  assert jump['anonymous_growth_bytes'] == 1133826048 and jump['file_growth_bytes'] == -2592768
+  assert jump['same_callback_sample'] is True and jump['native_return_observed_by_end'] is None
+  with pytest.raises(RuntimeError, match='verified Opt3'):
+    audit.check_late_trim(tmp_path)
+  def history(cache, *, experiment):
+    assert experiment == 'lean_opt3'
+    return dict(memory_evidence_consistent=True, observed_floor_shortfall_bytes=248176640,
+                tactic_pressure={'largest_builder_jump': jump})
+  monkeypatch.setattr(audit, 'whole_memory_history', history)
+  for key, invalid in [('last_sampled_free_arena_bytes', 0), ('anonymous_growth_bytes', 0),
+                       ('interval_ms', 5000), ('last_sampled_label', 'other')]:
+    old = jump[key]
+    jump[key] = invalid
+    with pytest.raises(RuntimeError, match='verified Opt3'):
+      audit.check_late_trim(tmp_path)
+    jump[key] = old
+  audit.check_late_trim(tmp_path)
+  for suffix in ('-memory.json', '-result.json'):
+    p = tmp_path / (audit.EXTRA_PROFILES['late_trim'][0] + suffix)
+    p.symlink_to('missing')
+    with pytest.raises(RuntimeError, match='already exists'):
+      audit.check_late_trim(tmp_path)
+    p.unlink()
+    p.write_text('saved')
+    with pytest.raises(RuntimeError, match='already exists'):
+      audit.check_late_trim(tmp_path)
+    assert p.read_text() == 'saved'
+    p.unlink()
