@@ -903,3 +903,58 @@ hardware study is one isolated cold/warm pair, after source and deployment
 review. CPU fake/real-process guard tests and x86 extraction are required
 before merge; none proves TensorRT execution, cache hits, full-engine
 memory fit, numerical parity, or road readiness.
+
+
+### Private candidate transfer, no model distribution
+
+PR #253 official x86 acceptance job 151074897321 succeeded with 41 CPU
+fixtures and the official N16 graph. Its reviewed inventory SHA256 is
+594362a09431de59413f069fabb621f96ef31975fe5e36ef2c67e89437efc871.
+The exact ordered indices are 111, 114, 117, 717, 721, 724, 698, 621,
+623, 682, 514, 517; total payload 24279731 bytes. This pin is independent
+of the transferred bundle; a self-declared new manifest is not trusted.
+Both installed devices reported 4218abab383935b22e13bf899e1aaaf8d7b4604b
+with 6.8 GiB available, zero failed services, both new modules and the
+checked prepatch hash unchanged. Current read-only carrot-wip reference
+remains 960874fd24a3322ffaa232f537b86d7abf04fa46.
+
+Use a separate x86-64 Linux workstation (WSL is an option; not native
+Windows Python because Linux no-follow file operations are required).
+Use ONNX 1.23.0 as in the reviewed CI. Copy the existing exact checked
+prepatch privately to that workstation or reproduce it from the reviewed
+official public source with the existing pinned native patch comparator.
+No full graph shape inference on Jetson. From the checked repository:
+```sh
+PYTHONPATH="$PWD" python -m openpilot.tools.jetson.nexo_n16_candidate_transfer prepare /private/model.onnx /private/n16-candidates /private/n16.bundle
+```
+This reuses the bounded exporter and packs the exact independent inventory
+without compression, archive extraction, executable content, or a new
+network listener. The output is an exclusive owner-only file. Transfer
+it privately over the user's existing authenticated local SSH route
+(not a public release/Actions artifact); on Jetson the incoming bundle
+must be outside the installed runtime. The actual workstation/Jetson
+route and DATA parent permissions must be verified before use. Do not
+change DATA parent ownership or permissions just to make intake work.
+
+On the Jetson, invoke the installed transfer module in the existing
+approved runtime interpreter using the verified Comma SSH credentials:
+```sh
+python -m openpilot.tools.jetson.nexo_n16_candidate_transfer receive /private/n16.bundle --input input-n16-reviewed --comma-ssh comma@192.168.100.127
+```
+The receive step uses the same protected DATA check, preparation lock,
+display-only config and Offroad/SSH lease as the existing supervisor.
+It bounds the total transfer, checks the independent manifest SHA and
+each payload size and SHA, refuses symlinks, traversal, duplicates,
+trailing bytes and overwrite, and publishes a fresh owner-only directory
+only after complete verification. It does not start TensorRT or call the
+supervisor. A corrupt or interrupted intake removes its temporary files.
+Hard crashes may leave private scratch; no automatic deletion of existing
+research inputs, models or caches. Candidate binaries are never uploaded
+to public CI; the new real-model CI round trip is temporary and uploads
+only the previously allowed JSON metadata.
+
+No actual Jetson transfer, GPU cache or memory savings have been
+verified by this change. A later explicitly approved disconnected
+single-candidate experiment is still required. No cache sharing between
+candidate and whole-model profiles is authorized; actual tactic hit
+counts, compatibility and full-model memory reduction remain unproven.
