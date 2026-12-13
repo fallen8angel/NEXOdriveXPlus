@@ -5,6 +5,7 @@ from pathlib import Path
 import multiprocessing
 import time
 
+from openpilot.tools.jetson import nexo_n16_driver_trace as driver
 from openpilot.tools.jetson.nexo_memory_recovery_audit import parse_client_total, read_bounded
 from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
 
@@ -16,8 +17,16 @@ HOST = ('AnonPages', 'Cached', 'Shmem', 'SUnreclaim', 'PageTables', 'Dirty', 'Wr
 TACTIC = 'Measuring tactic time'
 
 
-def counters():
-  return multiprocessing.get_context('spawn').Array('Q', len(FIELDS))
+def counters(driver_trace=False):
+  return multiprocessing.get_context('spawn').Array('Q', len(FIELDS) + (len(driver.FIELDS) if driver_trace else 0))
+
+
+def driver_enabled(shared):
+  return len(shared.get_obj()) == len(FIELDS) + len(driver.FIELDS)
+
+
+def fields(shared):
+  return FIELDS + driver.FIELDS if driver_enabled(shared) else FIELDS
 
 
 def read_counts(shared):
@@ -25,15 +34,19 @@ def read_counts(shared):
   if not shared.acquire(False):
     return {}
   try:
-    return dict(zip(FIELDS, shared.get_obj()[:], strict=True))
+    return dict(zip(fields(shared), shared.get_obj()[:], strict=True))
   finally:
     shared.release()
 
 
 def observe(sample, shared):
-  sample.update(meminfo_bytes(fields=HOST))
-  sample['nvmap_total_bytes'] = parse_client_total(read_bounded(Path('/sys/kernel/debug/nvmap/iovmm/clients')))
   sample['trt_requests'] = read_counts(shared)
+  if driver_enabled(shared):
+    sample.update(meminfo_bytes(fields=HOST + driver.HOST))
+    driver.observe_nvmap(sample)
+  else:
+    sample.update(meminfo_bytes(fields=HOST))
+    sample['nvmap_total_bytes'] = parse_client_total(read_bounded(Path('/sys/kernel/debug/nvmap/iovmm/clients')))
 
 
 def jetlink_runtime():
@@ -51,7 +64,8 @@ def instrument(vendor, shared, runtime=None):
   if api.__version__ != '10.3.0' or not hasattr(api, 'IGpuAllocator') or not hasattr(api.Builder, 'gpu_allocator'):
     raise RuntimeError('Missing TensorRT 10.3 builder allocator API')
   cuda = runtime if runtime is not None else jetlink_runtime()
-  values = dict.fromkeys(FIELDS, 0)
+  extended = driver_enabled(shared)
+  values = dict.fromkeys(fields(shared), 0)
   live = {}
 
   def publish():
@@ -61,6 +75,17 @@ def instrument(vendor, shared, runtime=None):
   def failed():
     with shared:
       values['failures'] += 1
+      publish()
+
+  def update_cuda():
+    # A failed optional query must never lose a successfully allocated pointer.
+    try:
+      driver.sample_cuda(cuda, shared, values)
+    except Exception:
+      with shared:
+        values['cuda_errors'] += 1
+        values['cuda_sample_ns'] = 0
+    with shared:
       publish()
 
   class Allocator(api.IGpuAllocator):
@@ -86,7 +111,15 @@ def instrument(vendor, shared, runtime=None):
             values['tactic_requested_bytes'] += size
             values['largest_tactic_request_bytes'] = max(values['largest_tactic_request_bytes'], size)
             values['tactic_peak_live_bytes'] = max(values['tactic_peak_live_bytes'], values['live_bytes'])
+          if extended:
+            values['last_allocate_ns'] = time.monotonic_ns()
+            if not values['tactic_depth']:
+              window = 'between' if values['evaluation_depth'] else 'outside'
+              values[window + '_allocations'] += 1
+              values[window + '_requested_bytes'] += size
           publish()
+        if extended:
+          update_cuda()
         return ptr
       except Exception:
         failed()
@@ -106,7 +139,11 @@ def instrument(vendor, shared, runtime=None):
         with shared:
           values['live_bytes'] -= size
           values['frees'] += 1
+          if extended:
+            values['last_free_ns'] = time.monotonic_ns()
           publish()
+        if extended:
+          update_cuda()
         return True
       except Exception:
         failed()
@@ -118,6 +155,13 @@ def instrument(vendor, shared, runtime=None):
         with shared:
           values['tactic_depth'] += 1
           values['tactic_starts'] += 1
+          if extended:
+            values['last_tactic_start_ns'] = time.monotonic_ns()
+          publish()
+      elif extended and phase_name == driver.EVALUATION:
+        with shared:
+          values['evaluation_depth'] += 1
+          values['evaluation_starts'] += 1
           publish()
       super().phase_start(phase_name, parent_phase, num_steps)
 
@@ -128,6 +172,15 @@ def instrument(vendor, shared, runtime=None):
             values['failures'] += 1
           else:
             values['tactic_depth'] -= 1
+          if extended:
+            values['last_tactic_finish_ns'] = time.monotonic_ns()
+          publish()
+      elif extended and phase_name == driver.EVALUATION:
+        with shared:
+          if values['evaluation_depth']:
+            values['evaluation_depth'] -= 1
+          else:
+            values['failures'] += 1
           publish()
       super().phase_finish(phase_name)
 
@@ -135,7 +188,7 @@ def instrument(vendor, shared, runtime=None):
   return Allocator()
 
 
-def largest_drop(rows, *, falling_rss=False):
+def largest_drop(rows, *, falling_rss=False, latest_only=False):
   """Retained 0–2.5 s windows only. Report overlapping counters separately, never sum them."""
   best = {}
   recent = []
@@ -149,6 +202,9 @@ def largest_drop(rows, *, falling_rss=False):
     if recent and stamp <= recent[-1]['observed_monotonic']:
       return {}
     recent = [a for a in recent if stamp - a['observed_monotonic'] <= 2.5]
+    if latest_only and row is not rows[-1]:
+      recent.append(row)
+      continue
     for a in recent:
       drop = a['MemAvailable_bytes'] - row['MemAvailable_bytes']
       if falling_rss and row['builder_rss_bytes'] >= a['builder_rss_bytes']:
@@ -164,6 +220,8 @@ def largest_drop(rows, *, falling_rss=False):
                   if type(x.get(k)) is int and type(y.get(k)) is int}
       best = {'start_s': a['observed_monotonic'], 'end_s': stamp, 'available_drop_bytes': drop,
               'delta': delta, 'request_delta': requests, 'allocation_cause_confirmed': False}
+      if 'nvmap_clients' in a or 'nvmap_clients' in row:
+        best['driver'] = driver.compare(a, row)
     recent.append(row)
   return best
 
@@ -172,6 +230,10 @@ def validate_trace(counts):
   if (not isinstance(counts, dict) or any(type(counts.get(k)) is not int or counts[k] < 0 for k in FIELDS)
       or not counts['allocations'] or counts['failures'] or counts['tactic_depth'] or not counts['tactic_starts']):
     raise RuntimeError('Incomplete or failed TensorRT allocation trace')
+  if 'evaluation_depth' in counts:
+    if (any(type(counts.get(k)) is not int or counts[k] < 0 for k in driver.FIELDS) or counts['evaluation_depth']
+        or counts['allocations'] != counts['between_allocations'] + counts['outside_allocations'] + counts['tactic_allocations']):
+      raise RuntimeError('Incomplete TensorRT evaluation windows')
 
 
 def eligible_trim(row):

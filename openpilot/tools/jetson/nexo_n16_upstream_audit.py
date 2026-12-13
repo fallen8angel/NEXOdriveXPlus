@@ -33,7 +33,7 @@ MAX_BYTES = 256 * 1024
 # Exact blobs from the signed upstream N16 runtime documented on Oct 20.
 # Distinct from the current carrot-wip development reference and Jetson package.
 N16_SUCCESSFUL_RUNTIME = 'abac23f644877876285a57631674ade5e901f77e'
-REVIEWED_CARROT_WIP = 'a5350e34cadd2ac5c599178f620c801cc373a731'
+REVIEWED_CARROT_WIP = '960874fd24a3322ffaa232f537b86d7abf04fa46'
 N16_SUCCESSFUL_BLOBS = {
   'server/backends/trt/build.py': '94bdb94b1a5d01ba2d3076618d15049d5f6c44ef',
   'onnx_patch.py': '9fdd469b27b4dc4595d3cccb79aa817c8c07a156',
@@ -259,13 +259,14 @@ DIRECT_FLAGS = ('partition_plan_only', 'partition_extract_only', 'partition_pari
 
 
 # Isolated profiles retain distinct receipts; none is a live engine.
-TRACE_PROFILES = ('tactic_trace', 'pressure_trim')
+TRACE_PROFILES = ('tactic_trace', 'pressure_trim', 'driver_trace')
 STRIP_PROFILES = ('strip_refit', *TRACE_PROFILES)
 TRIM_PROFILES = ('late_trim', *STRIP_PROFILES)
 OPT3_PROFILES = ('lean_opt3', *TRIM_PROFILES)
 LEAN_PROFILES = ('lean_builder', *OPT3_PROFILES)
 EXTRA_PROFILES = {
   'tactic_trace': ('nexo-n16-whole-tactic-trace', 'whole_carrot_opt3_tactic256_tactic_trace'),
+  'driver_trace': ('nexo-n16-whole-driver-trace', 'whole_carrot_opt3_tactic256_driver_trace'),
   'pressure_trim': ('nexo-n16-whole-pressure-trim', 'whole_carrot_opt3_tactic256_pressure_trim'),
   'lean_builder': ('nexo-n16-whole-lean-builder', 'whole_carrot_opt0_tactic256_lean_builder'),
   'strip_refit': ('nexo-n16-whole-strip-refit', 'whole_carrot_opt3_tactic256_strip_refit'),
@@ -307,6 +308,7 @@ def extra_profile_verified(record, profile):
     from openpilot.tools.jetson.nexo_n16_prepatch_cache import PATCHED_SHA
     if profile in TRACE_PROFILES:
       if not all(v.get('tactic_trace_requested') is True and v.get('pressure_trim_requested') is (profile == 'pressure_trim')
+                 and v.get('driver_trace_requested', False) is (profile == 'driver_trace')
                  for v in (record, evidence)):
         return False
       if record.get('state') == 'passed':
@@ -315,7 +317,7 @@ def extra_profile_verified(record, profile):
           validate_trace(record.get('trt_requests', {}))
         except (RuntimeError, AttributeError):
           return False
-    elif any(v.get('tactic_trace_requested') or v.get('pressure_trim_requested') for v in (record, evidence)):
+    elif any(v.get('tactic_trace_requested') or v.get('pressure_trim_requested') or v.get('driver_trace_requested') for v in (record, evidence)):
       return False
     if profile in STRIP_PROFILES:
       if (record.get('strip_refit_requested') is not True or evidence.get('strip_refit_requested') is not True
@@ -766,10 +768,12 @@ def check_strip_refit(cache):
     raise RuntimeError('Strip/refit requires the matching Late Trim guard stop and post-refit anonymous growth')
 
 
-def check_tactic_trace(cache, pressure_trim=False):
+def check_tactic_trace(cache, pressure_trim=False, driver_trace=False):
   """Do not spend a second build unless the matched prior result supports the next variable."""
-  profile = 'pressure_trim' if pressure_trim else 'tactic_trace'
-  previous = 'tactic_trace' if pressure_trim else 'strip_refit'
+  if pressure_trim and driver_trace:
+    raise ValueError('Independent allocation experiments only')
+  profile = 'driver_trace' if driver_trace else 'pressure_trim' if pressure_trim else 'tactic_trace'
+  previous = 'tactic_trace' if pressure_trim or driver_trace else 'strip_refit'
   for suffix in ('-result.json', '-memory.json'):
     path = cache / (EXTRA_PROFILES[profile][0] + suffix)
     if path.exists() or path.is_symlink():
@@ -780,8 +784,16 @@ def check_tactic_trace(cache, pressure_trim=False):
   if not (history.get('memory_evidence_consistent') and direct.get('outcome') == 'host_memory_guard'
           and marker.get('state') == 'waiting_for_refit' and marker.get('native_return_observed') is False):
     raise RuntimeError('Requires a matching pre-refit memory guard stop for ' + previous)
-  window = history.get('largest_ram_drop' if pressure_trim else 'falling_rss_drop', {})
-  if pressure_trim:
+  window = history.get('largest_ram_drop' if pressure_trim or driver_trace else 'falling_rss_drop', {})
+  if driver_trace:
+    calls = history.get('trt_requests', {})
+    peak = calls.get('peak_bytes') if isinstance(calls, dict) else None
+    drop = window.get('available_drop_bytes', 0)
+    if not (drop >= 512 * 1024**2 and type(peak) is int and 0 < peak < drop
+            and calls.get('failures') == 0 and type(calls.get('tactic_starts')) is int and calls['tactic_starts'] > 0
+            and window.get('request_delta', {}).get('tactic_starts', 0) > 0):
+      raise RuntimeError('No verified drop beyond the observed allocator peak during tactic evaluation')
+  elif pressure_trim:
     calls = history.get('trt_requests', {})
     if not (history.get('pressure_trim_candidate') and isinstance(calls, dict)
             and type(calls.get('allocations')) is int and calls['allocations'] > 0
