@@ -261,6 +261,7 @@ DIRECT_FLAGS = ('partition_plan_only', 'partition_extract_only', 'partition_pari
 # Isolated profiles retain distinct receipts; none is a live engine.
 EXTRA_PROFILES = {
   'lean_builder': ('nexo-n16-whole-lean-builder', 'whole_carrot_opt0_tactic256_lean_builder'),
+  'strip_refit': ('nexo-n16-whole-strip-refit', 'whole_carrot_opt3_tactic256_strip_refit'),
   'late_trim': ('nexo-n16-whole-late-trim', 'whole_carrot_opt3_tactic256_late_trim'),
   'lean_opt3': ('nexo-n16-whole-lean-opt3', 'whole_carrot_opt3_tactic256_lean_builder'),
   'compilation_cache': ('nexo-n16-whole-no-compilation-cache', 'whole_carrot_opt0_tactic256_no_compilation_cache'),
@@ -277,7 +278,7 @@ def extra_profile_verified(record, profile):
       or record.get('whole_carrot_probe') is not True or record.get('parser_memory_probe') is not False
       or record.get('no_compilation_cache') is not True
       or record.get('compilation_cache_disabled_verified') is not True
-      or record.get('optimization_level') != (3 if profile in ('lean_opt3', 'late_trim') else 0) or record.get('workspace_mib') != 256
+      or record.get('optimization_level') != (3 if profile in ('lean_opt3', 'late_trim', 'strip_refit') else 0) or record.get('workspace_mib') != 256
       or record.get('tactic_dram_mib') != (128 if profile == 'tactic128' else 256)
       or record.get('split_builder') is not True):
     return False
@@ -295,9 +296,23 @@ def extra_profile_verified(record, profile):
       or record.get('engine_build_attempted') is not True
       or record.get('ssh_guard', {}).get('offroad_allowed') is not True):
     return False
-  if profile in ('lean_builder', 'lean_opt3', 'late_trim'):
+  if profile in ('lean_builder', 'lean_opt3', 'late_trim', 'strip_refit'):
     from openpilot.tools.jetson.nexo_n16_prepatch_cache import PATCHED_SHA
-    if profile == 'late_trim':
+    if profile == 'strip_refit':
+      if (record.get('strip_refit_requested') is not True or evidence.get('strip_refit_requested') is not True
+          or evidence.get('strip_refit_verified') is not True):
+        return False
+      if record.get('state') == 'passed':
+        restored = record.get('identical_refit', {})
+        receipt = record.get('whole_plan_receipt', {})
+        if (receipt.get('strip_refit_verified') is not True or receipt.get('builder_input_sha256') != PATCHED_SHA
+            or restored.get('completed') is not True or restored.get('prepatch_sha256') != PATCHED_SHA
+            or restored.get('weights_validation') is not True or restored.get('missing_weights') != 0
+            or type(restored.get('refittable_weights')) is not int or restored['refittable_weights'] < 1):
+          return False
+    elif record.get('strip_refit_requested') or evidence.get('strip_refit_requested'):
+      return False
+    if profile in ('late_trim', 'strip_refit'):
       marker = record.get('late_trim', {})
       if (record.get('late_trim_requested') is not True or evidence.get('late_trim_requested') is not True
           or not isinstance(marker, dict) or (record.get('state') == 'passed' and (
@@ -307,7 +322,7 @@ def extra_profile_verified(record, profile):
         return False
     elif record.get('late_trim_requested') or evidence.get('late_trim_requested'):
       return False
-    level = 3 if profile in ('lean_opt3', 'late_trim') else 0
+    level = 3 if profile in ('lean_opt3', 'late_trim', 'strip_refit') else 0
     return (type(record.get('optimization_level')) is int
             and all(record.get(k) is False for k in DIRECT_FLAGS)
             and record.get('lean_builder') is True and record.get('host_arena_bound_requested') is not True
@@ -384,7 +399,7 @@ def direct_path_evidence(cache, *, native_probe=False, low_memory=False, compila
                                            'whole_carrot_opt0_tactic256' if low_memory else 'whole_carrot_opt3_bounded')
         or data.get('gpu_parity_verified') is not False
         or data.get('production_activation_allowed') is not False
-        or data.get('workspace_mib') != 256 or data.get('optimization_level') != (0 if low_memory and experiment not in ('lean_opt3', 'late_trim') else 3)
+        or data.get('workspace_mib') != 256 or data.get('optimization_level') != (0 if low_memory and experiment not in ('lean_opt3', 'late_trim', 'strip_refit') else 3)
         or data.get('tactic_dram_mib') != (128 if experiment == 'tactic128' else 256 if low_memory else 512) or data.get('split_builder') is not True
         or (data['state'] == 'passed' and (
             data.get('whole_builder_exited_before_load') is not True
@@ -427,7 +442,9 @@ def direct_path_evidence(cache, *, native_probe=False, low_memory=False, compila
       outcome = 'time_limit'
     return {**base, 'receipt_consistent': True, 'outcome': outcome, 'phase': phase,
             'error': error, 'whole_engine_synthetic_verified': passed,
-            **({'late_trim': data.get('late_trim')} if experiment == 'late_trim' else {}),
+            **({'late_trim': data.get('late_trim')} if experiment in ('late_trim', 'strip_refit') else {}),
+            **({'identical_refit': data.get('identical_refit'), 'refit_window': data.get('refit_window')}
+               if experiment == 'strip_refit' else {}),
             'constant_input_inference_ms': latency,
             'initial_memavailable_bytes': initial, 'minimum_memavailable_bytes': minimum,
             'builder_profile': {'workspace_mib': workspace, 'optimization_level': opt,
@@ -518,6 +535,39 @@ def largest_builder_jump(rows):
   return best
 
 
+def refit_window(rows, marker):
+  """Observe cumulative growth after actual refit finish, independent of stale tactic labels."""
+  finish = marker.get('refit_finish_s') if isinstance(marker, dict) else None
+  if not finite_nonnegative(finish):
+    return {}
+  window = []
+  for row in rows:
+    stamp = row.get('observed_monotonic')
+    if not finite_nonnegative(stamp) or stamp < finish:
+      continue
+    if (stamp - finish > 1 or row.get('phase') != 'tensorrt_engine_build'
+        or row.get('builder_rss_observed') is not True or row.get('refit_finish_observed') is not True
+        or row.get('native_return_observed') is not False
+        or any(type(row.get(k)) is not int or row[k] < 0 for k in (
+          'builder_rss_bytes', 'builder_RssAnon_bytes', 'builder_RssFile_bytes', 'MemAvailable_bytes'))):
+      break
+    if window and stamp <= window[-1]['observed_monotonic']:
+      return {}
+    window.append(row)
+  if len(window) < 2:
+    return {}
+  first = window[0]
+  peak = max(window, key=lambda r: r['builder_rss_bytes'])
+  return {'sample_count': len(window), 'start_after_finish_ms': round((first['observed_monotonic'] - finish) * 1000, 2),
+          'to_peak_ms': round((peak['observed_monotonic'] - first['observed_monotonic']) * 1000, 2),
+          'rss_growth_bytes': peak['builder_rss_bytes'] - first['builder_rss_bytes'],
+          'anonymous_growth_bytes': peak['builder_RssAnon_bytes'] - first['builder_RssAnon_bytes'],
+          'file_growth_bytes': peak['builder_RssFile_bytes'] - first['builder_RssFile_bytes'],
+          'memavailable_drop_bytes': first['MemAvailable_bytes'] - peak['MemAvailable_bytes'],
+          'minimum_available_bytes': min(r['MemAvailable_bytes'] for r in window),
+          'allocation_cause_confirmed': False}
+
+
 def tactic_pressure(rows):
   """Endpoints from retained observations only. A phase label can outlive its callback."""
   builds = [r for r in rows if r.get('phase') == 'tensorrt_engine_build' and r.get('builder_rss_observed') is True]
@@ -568,7 +618,7 @@ def whole_memory_history(cache, *, native_probe=False, low_memory=False, experim
         or record.get('whole_carrot_probe', False) is not (native_probe or low_memory)
         or (experiment is not None and not extra_profile_verified(record, experiment))
         or (low_memory and (record.get('builder_profile') != (EXTRA_PROFILES[experiment][1] if experiment is not None else 'whole_carrot_opt0_tactic256')
-            or record.get('optimization_level') != (3 if experiment in ('lean_opt3', 'late_trim') else 0)
+            or record.get('optimization_level') != (3 if experiment in ('lean_opt3', 'late_trim', 'strip_refit') else 0)
             or record.get('tactic_dram_mib') != (128 if experiment == 'tactic128' else 256)
             or record.get('workspace_mib') != 256))
         or 'memory reserve below 2 GiB' not in str(record.get('error'))):
@@ -609,7 +659,7 @@ def whole_memory_history(cache, *, native_probe=False, low_memory=False, experim
                 and build_stage.get('builder_rss_samples') == build_stage['samples']
                 and timeline.get('group_scan_incomplete_samples') == 0)
     observed_pressure = None
-    if experiment in ('lean_builder', 'lean_opt3', 'late_trim'):
+    if experiment in ('lean_builder', 'lean_opt3', 'late_trim', 'strip_refit'):
       if (not coverage or min(r['MemAvailable_bytes'] for r in kept) != minimum
           or record['whole_memory_observations']['maximum_builder_rss_bytes_sampled'] != builder_peak
           or record['whole_memory_observations']['builder_rss_samples'] != builder_count
@@ -627,6 +677,7 @@ def whole_memory_history(cache, *, native_probe=False, low_memory=False, experim
             'guard_floor_bytes': 2 * 1024**3, 'observed_floor_shortfall_bytes': 2 * 1024**3 - minimum,
             'elapsed_s': record.get('elapsed_s'), 'builder_root_progress_fraction_not_completion': progress,
             'tactic_pressure': observed_pressure,
+            'refit_window': refit_window(rows, record.get('late_trim', {})),
             'samples_taken': count, 'samples_retained': len(rows), 'history_truncated': len(rows) < count,
             'retained_phase_memory': stages,
             'all_phase_memory': timeline.get('whole_phase_memory', {}),
@@ -668,6 +719,25 @@ def check_late_trim(cache):
           and jump['available_before_bytes'] >= 2 * 1024**3 > jump['available_after_bytes']
           and type(free) is int and free >= max(256 * 1024**2, baseline['observed_floor_shortfall_bytes'])):
     raise RuntimeError('Late trim requires a verified Opt3 guard stop with a refit label and free arena evidence')
+
+
+def check_strip_refit(cache):
+  """Only a measured post-refit spike in the previous private Opt3 trial warrants this comparison."""
+  stem = EXTRA_PROFILES['strip_refit'][0]
+  for suffix in ('-result.json', '-memory.json'):
+    path = cache / (stem + suffix)
+    if path.exists() or path.is_symlink():
+      raise RuntimeError('Strip/refit evidence already exists. Do not repeat this trial')
+  history = whole_memory_history(cache, experiment='late_trim')
+  window = history.get('refit_window', {})
+  marker = direct_path_evidence(cache, experiment='late_trim').get('late_trim', {})
+  if not (history['memory_evidence_consistent'] and isinstance(marker, dict) and marker.get('state') == 'trim_measured'
+          and isinstance(marker.get('measurement'), dict)
+          and marker.get('native_return_observed') is False
+          and marker.get('measurement', {}).get('malloc_trim_return') == 1
+          and window.get('anonymous_growth_bytes', 0) >= 512 * 1024**2
+          and window['minimum_available_bytes'] < 2 * 1024**3):
+    raise RuntimeError('Strip/refit requires the matching Late Trim guard stop and post-refit anonymous growth')
 
 
 def parser_memory_evidence(cache):
@@ -742,7 +812,7 @@ def native_route_benchmark(cache, vendor_verified, split):
             cache_direct if cache_direct['receipt_consistent'] else
             low_direct if low_direct['receipt_present'] else
             native_direct if native_direct['receipt_present'] else legacy_direct)
-  lean = {p: direct_path_evidence(cache, experiment=p) for p in ('lean_builder', 'lean_opt3', 'late_trim')}
+  lean = {p: direct_path_evidence(cache, experiment=p) for p in ('lean_builder', 'lean_opt3', 'late_trim', 'strip_refit')}
   latest_lean = next((v for v in reversed(lean.values()) if v['receipt_present']), None)
   if latest_lean:
     direct = latest_lean
@@ -759,6 +829,8 @@ def native_route_benchmark(cache, vendor_verified, split):
     next_step = 'verify_installed_carrot_vendor_identity'
   elif direct['whole_engine_synthetic_verified']:
     next_step = 'design_guarded_whole_model_recurrent_parity_without_activation'
+  elif lean['strip_refit']['receipt_present']:
+    next_step = 'inspect_stripped_plan_and_identical_refit_no_automatic_retry'
   elif lean['late_trim']['receipt_present']:
     next_step = 'inspect_late_trim_and_native_return_no_automatic_retry'
   elif latest_lean:

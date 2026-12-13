@@ -287,3 +287,51 @@ and cache/nexo-n16-whole-late-trim-memory.json. Inspect late_trim.measurement
 for RSS reduction and MemAvailable change. Never add RSS and CUDA on Orin.
 A positive trim return alone cannot prove a lower peak or sufficient RAM.
 Even three finite synthetic calls leave 140-frame parity and 20 Hz unverified.
+
+## 2026-12-13 • N16 post-refit comparison on an isolated bench
+
+The baseline at 94c0dde9a665e21e57c9a50b5d44a45219b81bcb stopped below the
+2 GiB floor. The rounded Jetson samples from monotonic 397.045 to 397.390
+show +1198.7 MiB RSS, +1199.1 MiB anonymous RSS and -481.7 MiB MemAvailable.
+CMA stayed near 5.2 MiB. These are overlapping observations. The last
+tactic label does not identify the active allocation. TensorRT had finished
+the progress phase "Determining refit engines" but had not reported a
+native return. This phase is distinct from restoring weights at runtime.
+
+| Reviewed source | Relevant behavior |
+| --- | --- |
+| ajouatom/openpilot carrot-wip a5350e34cadd2ac5c599178f620c801cc373a731 and ajouatom/carrot-jetson main d0dc96fa32410403dfb2fefff3e2909c11ec109b, Jetlink MIT | third_party/jetlink/jetlink/server/backends/trt/build.py parses from file, keeps parser-owned weights through the build and writes the returned native buffer. Subsequent file writes cannot explain the observed pre-return jump. No measured peak for this exact N16 build was available. |
+| NVIDIA/TensorRT release/10.3 5b990f0a739d8faf962dfe54f4829942633c639c, Apache-2.0 | include/NvInfer.h, include/NvInferRuntime.h, python/src/infer/pyCore.cpp and python/src/parsers/pyOnnx.cpp expose STRIP_PLAN, REFIT_IDENTICAL and file-based ONNX refit. No streamed native builder output was found in these Python bindings. |
+
+The new opt-in profile uses the existing checked prepatch handoff and
+Carrot builder. No second Python ONNX graph or Python copy of the returned
+plan is needed in the builder. Internal TensorRT copies are unknown.
+The only builder policy change is the stripped identical-weight contract.
+It may alter fusion, tactics or phase order. It may also move pressure to
+load or refit. A smaller plan alone would not prove reduced peak memory.
+The existing single trim at refit entry remains unchanged. Capture allocator
+slack at phase finish and use a 20 ms poll wait for up to one second.
+Compare sample timestamps, not an assumed sampling frequency.
+
+Keep both previous Late Trim files. Only a matching guard stop with a
+measured anonymous rise of at least 512 MiB before native return qualifies.
+This threshold selects the experiment and never changes the 2 GiB floor.
+Do not delete evidence or repeat a failed baseline. Run once, only with
+the vehicle disconnected, Offroad confirmed and external AI disabled.
+
+    cd /opt/carrot-jetlink/current && /opt/carrot-jetlink/venv/bin/python -B -m openpilot.tools.jetson.nexo_n16_trt_trial \
+      --comma-ssh comma@192.168.100.127 \
+      --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519 \
+      --whole-carrot-probe --split-builder --whole-lean-builder --whole-lean-opt3 \
+      --whole-late-trim --whole-strip-refit \
+      --workspace-mib 256 --optimization-level 3 --tactic-dram-mib 256 \
+      --whole-no-compilation-cache --reuse-checked-prepatch --whole-memory-wait-s 120 --samples 3
+
+Inspect the private nexo-n16-whole-strip-refit-result.json and matching
+-memory.json under cache. Compare refit_window, at_refit_finish, at_return,
+plan_bytes in the terminal summary, and minimum available RAM across all
+stages. The builder must exit before load. Require a matching plan receipt,
+the same read-only prepatch SHA before and after parsing, a successful
+identical_refit with zero missing weights and three finite synthetic calls.
+No restored plan is reserialized or published. A passing probe does not
+establish 140-frame accuracy, timing suitability or authorization for use.

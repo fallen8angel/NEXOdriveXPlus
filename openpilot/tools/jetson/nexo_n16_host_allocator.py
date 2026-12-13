@@ -74,7 +74,7 @@ def glibc_sampler():
   return sample
 
 
-def install_late_trim(vendor, stage, floor, sample_heap):
+def install_late_trim(vendor, stage, floor, sample_heap, *, sample_finish=False):
   """One host-only intervention in a disposable Opt3 worker. Never free parser-owned weights."""
   from pathlib import Path
   import threading
@@ -133,9 +133,19 @@ def install_late_trim(vendor, stage, floor, sample_heap):
       if phase_name == 'Determining refit engines' and once.locked() and 'refit_finish_s' not in evidence:
         evidence['refit_finish_s'] = time.monotonic()
         try:
+          if sample_finish:
+            # Measure heap slack at the boundary, without a second trim or a CUDA call.
+            evidence['at_refit_finish'] = snapshot()
+            if stopped.is_set():
+              evidence['state'] = 'memory_guard'
           save_json(path, evidence)
-        except (OSError, ValueError):
+        except Exception as exc:
           stopped.set()
+          evidence.update(state='trim_aborted', error=str(exc)[:200])
+          try:
+            save_json(path, evidence)
+          except (OSError, ValueError):
+            pass
       super().phase_finish(phase_name)
 
     def step_complete(self, phase_name, step):
