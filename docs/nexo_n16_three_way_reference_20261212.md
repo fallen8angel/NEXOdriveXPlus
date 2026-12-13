@@ -335,3 +335,63 @@ the same read-only prepatch SHA before and after parsing, a successful
 identical_refit with zero missing weights and three finite synthetic calls.
 No restored plan is reserialized or published. A passing probe does not
 establish 140-frame accuracy, timing suitability or authorization for use.
+
+## 2026-12-13 • Separate system pressure from TensorRT builder requests
+
+At ad75e40539c4b0837caaeb052286b0b2e0005de4 the stripped builder reached
+the 2 GiB guard before the specified refit callback. Between 492.86 and
+494.94 s, MemAvailable fell 753.5 MiB while builder RSS fell 60.4 MiB.
+The minimum observed later was 2,123,411,456 bytes. The shortfall at
+interruption cannot predict the RAM needed for a completed build. The
+last sampled tactic label can outlive the event. Neither a CUDA allocation
+nor a CMA cause was established. Do not repeat the previous run.
+
+| Read-only source | Review and reuse |
+| --- | --- |
+| ajouatom/openpilot carrot-wip 960874fd24a3322ffaa232f537b86d7abf04fa46 and ajouatom/carrot-jetson main d0dc96fa32410403dfb2fefff3e2909c11ec109b | Jetlink MIT, third_party/jetlink/jetlink/server/backends/trt/build.py and cudart.py. The builder blobs remain cd750be7aa5fa4639451d03346f1797950458270 and 94bdb94b1a5d01ba2d3076618d15049d5f6c44ef. Checked CUDA wrappers a65152a7448e4d2d0ef4fc401e887a915e70efc8 and e415fd4167a4caa5e3b94d1154cc4b9509f91840 use the same checked cudaMalloc and cudaFree calls. Use the shipped vendor. |
+| NVIDIA/TensorRT release/10.3 5b990f0a739d8faf962dfe54f4829942633c639c | Apache-2.0. include/NvInferRuntimeBase.h and python/src/infer/pyCore.cpp expose builder.gpu_allocator and the synchronous IGpuAllocator bridge. Returning null on resize retains the previous allocation. include/NvInfer.h distinguishes TACTIC_DRAM from per-kernel shared memory. |
+| fallen8angel/sunnypilot master b12d75706aeca82092dc5e26474161636e2bd9e2 and fallen8angel/openpilot master 4f3eb3f8fe76d8359ff7c14a57489bf269998250 | No matching Jetlink TRT builder or allocator paths in these trees. No code imported. |
+
+Carrot normally sizes workspace from 40% of available RAM within 256 MiB
+and 4 GiB and accepts only a matching timing cache. Keep this comparison
+at the previous explicit 256 MiB workspace and tactic DRAM, one builder
+thread, zero auxiliary streams, Opt3 and private cold timing cache.
+Do not change tactic sources or filter algorithms yet. Per-kernel shared
+memory is not a host RAM cap. A source mask can remove valid implementations,
+and the memory samples lack layer and algorithm identities.
+
+From a disconnected bench, Offroad and external AI disabled, keep the
+previous strip-refit receipts. After updating and verifying SOURCE_COMMIT,
+run this once on Jetson. No live services or caches are changed.
+
+    cd /opt/carrot-jetlink/current && /opt/carrot-jetlink/venv/bin/python -B -m openpilot.tools.jetson.nexo_n16_trt_trial \
+      --comma-ssh comma@192.168.100.127 \
+      --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519 \
+      --whole-carrot-probe --split-builder --whole-lean-builder --whole-lean-opt3 \
+      --whole-late-trim --whole-strip-refit --whole-tactic-trace \
+      --workspace-mib 256 --optimization-level 3 --tactic-dram-mib 256 \
+      --whole-no-compilation-cache --reuse-checked-prepatch --whole-memory-wait-s 120 --samples 3
+
+The first comparison requires a matched pre-refit guard stop and a retained
+window of up to 2.5 seconds with at least 512 MiB of RAM loss and falling
+builder RSS. Only the isolated builder uses the allocator. It can change
+timings or tactic choices. Shared counters survive termination without
+per-allocation file writes. No addresses are persisted. Live and peak bytes
+cover this allocator only. Timing phase totals count requests completed
+while a Measuring tactic time phase was open. Cumulative requested bytes
+can exceed physical RAM. Compare largest_ram_drop, request_delta, RSS,
+cache, anonymous memory, unreclaimable slab, swap, CMA and the optional
+NvMap total separately. Missing fields remain unknown. Never add these
+overlapping counters or infer a specific tactic solely from a phase name.
+
+Inspect cache/nexo-n16-whole-tactic-trace-{result,memory}.json before
+considering a second experiment. Only if the trace records another
+matching pre-refit guard stop with no allocator failures, active timing,
+fresh free arena of at least 256 MiB and 2–3 GiB available RAM may an
+operator append --whole-pressure-trim. It keeps the same allocator, checks
+live conditions again and moves the single trim earlier if eligible.
+Otherwise the original refit trigger remains. Check late_trim.trim_trigger
+and measurement before attributing any change. Refit milestones remain
+mandatory before engine load. Never repeat a profile or delete its evidence.
+Results use nexo-n16-whole-pressure-trim-{result,memory}.json. Three
+finite calls do not establish parity or permit activation.
