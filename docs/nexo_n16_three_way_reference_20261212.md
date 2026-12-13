@@ -462,3 +462,68 @@ drops filesystem caches nor stops any service. No estimated reclaim counts
 toward the reserve. The original 2 GiB guard, STRIP_PLAN, identical refit
 and synthetic replay gates remain mandatory. A successful three-frame
 probe still requires separate accuracy and sequence testing.
+
+## Clock alignment and an independent higher-headroom comparison
+
+The 41daf0b906d38eb9b5a42a83cac7d301026a600f device log lost 618.8 MiB
+of MemAvailable while scoped live allocations fell 59.5 MiB. Nearby CUDA
+readings fell about 618.1 MiB. Both views share physical RAM. These
+observations cannot identify a driver allocation or an individual tactic.
+
+Read existing local receipts first from the installed release.
+
+    /opt/carrot-jetlink/venv/bin/python -B -m openpilot.tools.jetson.nexo_n16_build_host --driver-report
+
+This reads the retained 256-row tail and shows up to eight adjacent
+intervals ranked by RAM change. The historical view may differ from the
+full run's peak. Earlier logs sampled host RAM before reading the shared
+counters. For their 7.63 ms forward offset the report supplies a separate
+legacy_nearby_cuda_delta_bytes estimate. This field allows at most 10 ms
+forward offset for unmarked historical records and never authorizes a build.
+Strict deltas still require two distinct successful CUDA samples at or before
+the RAM timestamps and no more than 500 ms old. New trials snapshot the
+shared counters before the host timestamp and /proc reads.
+
+Current idle observations include systemd MemoryCurrent, main PID PSS,
+restart counters and optional NvMap data. DMA-BUF sysfs enumeration is
+limited to 512 entries at idle checkpoints. Only buffers explicitly exported
+by nvmap are counted. Exported sizes, resident pages, cgroup charges and
+reclaimable RAM are different measures. Unavailable data remains unknown.
+No debugfs mount, permission change, service restart or cache drop is needed.
+
+The reviewed ajouatom/openpilot carrot-wip 960874fd24a3322ffaa232f537b86d7abf04fa46
+activation gate in tools/jetlink/update_host.py requires inference and HUD
+to be stopped. NEXO never stops either service to imitate that gate. The
+installed Jetlink (MIT) builder remains pinned to ajouatom/carrot-jetson
+main d0dc96fa32410403dfb2fefff3e2909c11ec109b. Apply its
+tools/jetlink/install_server.sh thread settings (blob
+7b26e53c75fb6ae1d2f2d97bb049cace540c8cf5) only in the private trial worker
+and its child. OPENBLAS_NUM_THREADS and OMP_NUM_THREADS are set to one.
+Their effect depends on loaded libraries. The original successful boot
+probe's effective thread counts and service memory are unknown.
+
+On a disconnected Offroad bench only, the optional experiment below
+requires the previous matching driver trace and a verified pre-refit
+guard stop. The minimum start reserve is the higher of 6656 MiB and
+the prior start value, plus the greater of 64 MiB and the prior shortfall.
+Two successive fresh Offroad samples must meet it. The margin is an
+experimental admission condition. It does not predict the build peak.
+Keep the unchanged 2 GiB stop, Display Only, STRIP_PLAN, Late Trim and
+identical refit checks. A preflight block does not launch a builder.
+Do not disable services or delete evidence to obtain admission.
+
+    /opt/carrot-jetlink/venv/bin/python -B -m openpilot.tools.jetson.nexo_n16_trt_trial \
+      --comma-ssh comma@192.168.100.127 \
+      --identity-file /opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519 \
+      --whole-carrot-probe --split-builder --whole-lean-builder --whole-lean-opt3 \
+      --whole-late-trim --whole-strip-refit --whole-tactic-trace --whole-driver-trace --whole-headroom-probe \
+      --workspace-mib 256 --optimization-level 3 --tactic-dram-mib 256 \
+      --whole-no-compilation-cache --reuse-checked-prepatch --whole-memory-wait-s 120 --samples 3
+
+The independent cache/nexo-n16-whole-headroom-{result,memory}.json files
+preserve the old trace. Compare service_continuity, before_services and
+after_services after cleanup. A changed PID or active unit alone does not
+prove automatic recovery or physical HUD output. Compare peak timing,
+allocator churn, starting headroom and RAM minima separately. The combined
+trial cannot attribute a gain to thread limits alone. Three synthetic
+frames cannot establish parity or permit activation.
