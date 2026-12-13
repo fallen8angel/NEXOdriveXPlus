@@ -78,6 +78,7 @@ class GuardLease:
     self.stop.set()
     if self.thread is not None:
       self.thread.join(timeout=GUARD_LEASE_S)
+    return self.thread is None or not self.thread.is_alive()
 
 
 def child_session(parent):
@@ -110,19 +111,19 @@ def supervise(child, check, sample, disk_ok, expected, mode, *, clock=time.monot
   if check() is not True or disk_ok() is not True:
     raise RuntimeError('Candidate entry guard denied')
   initial = sample()
-  if initial < START_MIN:
+  if type(initial) is not int or initial < START_MIN:
     raise RuntimeError('Candidate entry below existing 6.5 GiB reserve')
   if baseline is not None and abs(initial - baseline) > MAX_BASELINE_DIFFERENCE:
     raise RuntimeError('Cold/warm initial RAM differs by more than 32 MiB')
   started = clock()
   minimum, count = initial, 1
-  child.start()
   try:
+    child.start()
     while True:
       current = sample()
-      minimum, count = min(minimum, current), count + 1
-      if current < RUNTIME_FLOOR:
+      if type(current) is not int or current < RUNTIME_FLOOR:
         raise RuntimeError('Candidate memory below existing 2 GiB reserve')
+      minimum, count = min(minimum, current), count + 1
       if check() is not True or disk_ok() is not True:
         raise RuntimeError('Candidate Offroad, installation or disk guard lost')
       if clock() - started >= timeout:
@@ -273,9 +274,16 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     except Exception as error:
       result.update(state='failed', error=f'{type(error).__name__}: {error}'[:600])
     finally:
-      lease.close()
-    if result['state'] == 'candidate_cache_pair_complete' and (not unchanged() or live() is not True or available() < RUNTIME_FLOOR or not disk_ok()):
-      result.update(state='failed', error='Final live guard or resource check failed')
+      lease_valid = lease.allowed()
+      stopped = lease.close()
+    if result['state'] == 'candidate_cache_pair_complete':
+      try:
+        if not (lease_valid and stopped and unchanged() and live() is True
+                and available() >= RUNTIME_FLOOR and disk_ok()):
+          raise RuntimeError('Final live guard or resource check failed')
+      except Exception as error:
+        result.update(state='failed', error=f'{type(error).__name__}: {error}'[:600])
+        result.pop('comparison', None)
     return result
 
 
@@ -290,8 +298,14 @@ def main():
   args = parser.parse_args()
   from openpilot.tools.jetson.protected_install import ROOT, DATA
   from openpilot.tools.jetson.ssh_preflight import CommaGuard
-  result = run_pair(CommaGuard(args.comma_ssh, args.identity_file, ROOT), ROOT, DATA,
-                    args.input, args.inventory_sha256, args.index, confirm_disconnected=args.confirm_disconnected)
+  def interrupt(signum, _frame):
+    raise InterruptedError(f'Private candidate supervisor interrupted: {signum}')
+  previous = signal.signal(signal.SIGTERM, interrupt)
+  try:
+    result = run_pair(CommaGuard(args.comma_ssh, args.identity_file, ROOT), ROOT, DATA,
+                      args.input, args.inventory_sha256, args.index, confirm_disconnected=args.confirm_disconnected)
+  finally:
+    signal.signal(signal.SIGTERM, previous)
   print(json.dumps(result, ensure_ascii=False, indent=2))
   return 0 if result['state'] == 'candidate_cache_pair_complete' else 1
 
