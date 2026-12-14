@@ -176,6 +176,7 @@ jobs:
             "$RUNNER_TEMP/n16-candidates" "$RUNNER_TEMP/n16-private-roundtrip" \
             --report "$RUNNER_TEMP/n16-candidate-cpu-equivalence.json"
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: n16-x86-candidate-metadata
           if-no-files-found: error
