@@ -110,7 +110,7 @@ jobs:
 
   n16_official_x86_candidates:
     name: N16 official x86 CPU tactic candidates
-    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'research/n16-real-candidate-ci' || github.head_ref == 'research/n16-guarded-candidate-pair' || (github.head_ref == 'research/n16-private-candidate-transfer' || (github.head_ref == 'nexo/n16-private-bundle-audit-20261213' || github.head_ref == 'research/n16-p0-cpu-equivalence')))) || (github.event_name == 'workflow_dispatch' && inputs.n16_x86_candidates)
+    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'research/n16-real-candidate-ci' || github.head_ref == 'research/n16-guarded-candidate-pair' || (github.head_ref == 'research/n16-private-candidate-transfer' || (github.head_ref == 'nexo/n16-private-bundle-audit-20261213' || (github.head_ref == 'research/n16-p0-cpu-equivalence' || github.head_ref == 'research/n16-p0-private-workflow'))))) || (github.event_name == 'workflow_dispatch' && inputs.n16_x86_candidates)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -124,7 +124,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install pytest numpy onnx==1.23.0 onnxruntime==1.23.2
       - name: Exercise the offline extractor and manifest checks
-        run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_carrot_light2_seed_candidates.py openpilot/tools/jetson/tests/test_nexo_n16_seed_candidates.py openpilot/tools/jetson/tests/test_n16_candidate_cpu_equivalence.py
+        run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_carrot_light2_seed_candidates.py openpilot/tools/jetson/tests/test_nexo_n16_seed_candidates.py openpilot/tools/jetson/tests/test_n16_candidate_cpu_equivalence.py openpilot/tools/jetson/tests/test_n16_p0_private_workflow.py
       - name: Fetch existing public pinned model and reviewed patch sources
         run: |
           set -euo pipefail
@@ -138,6 +138,7 @@ jobs:
             https://raw.githubusercontent.com/ajouatom/carrot-jetson/d0dc96fa32410403dfb2fefff3e2909c11ec109b/third_party/jetlink/jetlink/onnx_patch.py \
             --output "$RUNNER_TEMP/n16-vendor-patch.py"
       - name: Compare official patch bytes and extract actual candidates
+        if: github.head_ref != 'research/n16-p0-private-workflow'
         run: |
           set -euo pipefail
           PYTHONPATH="$PWD" python tools/ci/n16_native_patch_equivalence.py \
@@ -175,6 +176,13 @@ jobs:
           PYTHONPATH="$PWD" python tools/ci/n16_candidate_cpu_equivalence.py \
             "$RUNNER_TEMP/n16-candidates" "$RUNNER_TEMP/n16-private-roundtrip" \
             --report "$RUNNER_TEMP/n16-candidate-cpu-equivalence.json"
+      - name: Integrated official P0 preparation, roundtrip and CPU verification
+        if: github.head_ref == 'research/n16-p0-private-workflow'
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD" python tools/ci/n16_p0_private_workflow.py \
+            --model "$RUNNER_TEMP/n16.onnx" --donor "$RUNNER_TEMP/n16-donor-patch.py" \
+            --vendor "$RUNNER_TEMP/n16-vendor-patch.py" --workspace "$RUNNER_TEMP/n16-p0" --local-roundtrip
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -184,10 +192,11 @@ jobs:
             ${{ runner.temp }}/n16-candidate-acceptance.json
             ${{ runner.temp }}/n16-candidates/candidate-inventory.json
             ${{ runner.temp }}/n16-candidate-cpu-equivalence.json
+            ${{ runner.temp }}/n16-p0/p0-receipt.json
           retention-days: 7
       - name: Remove temporary model and candidate graphs
         if: always()
-        run: rm -rf "$RUNNER_TEMP/n16.onnx" "$RUNNER_TEMP/n16-candidates" "$RUNNER_TEMP/n16-donor-patch.py" "$RUNNER_TEMP/n16-vendor-patch.py" "$RUNNER_TEMP/n16-private.bundle" "$RUNNER_TEMP/n16-private-roundtrip"
+        run: rm -rf "$RUNNER_TEMP/n16.onnx" "$RUNNER_TEMP/n16-candidates" "$RUNNER_TEMP/n16-donor-patch.py" "$RUNNER_TEMP/n16-vendor-patch.py" "$RUNNER_TEMP/n16-private.bundle" "$RUNNER_TEMP/n16-private-roundtrip" "$RUNNER_TEMP/n16-p0"
 
   n16_candidate_cache_contract:
     name: N16 private candidate cache contract (CPU only)
