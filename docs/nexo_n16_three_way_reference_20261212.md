@@ -1021,3 +1021,112 @@ still independently revalidate the bundle and publish only a fresh
 private input directory. No public binary artifacts or new listeners.
 This change does not transfer a real device bundle, establish numeric
 parity, or authorize any GPU trial, full-model cache or driving use.
+
+
+### P0: sender-bound transfer and isolated CPU operator equivalence
+
+Installed 6bc28f31ab5e8687cc50ae21fd8bda5e4025faaf was verified from the
+device log: identical Comma/Jetson SHA, Offroad, NCM carrier 1, protected
+system, owner-only research directory, audit CLI available, 7094772 kB
+MemAvailable, 416 GiB free and both services active with zero failed
+units. The directory is empty and uptime was one minute. Neither actual
+private intake nor long-duration device stability was established.
+
+Reviewed carrot-wip 960874fd24a3322ffaa232f537b86d7abf04fa46 and its
+unchanged TensorRT build.py blob cd750be7aa5fa4639451d03346f1797950458270.
+Retain the existing pinned MIT vendor and protected GPU supervisor;
+the following is only an offline NEXO transport/acceptance adaptation.
+
+The existing guarded receive now returns the SHA256 and length of the
+exact complete bundle read by the unpacker. Pass the sender's independent
+receipt digest using --expected-bundle-sha256 to receive; a mismatch
+fails before private publication. The immutable inventory pin, each
+payload digest and existing guards remain mandatory, even without this
+additional option. No new listener, privilege or runtime write route.
+
+On the separate x86 Linux workstation, use the existing private prepare,
+audit-bundle, authenticated transfer and guarded receive steps, then
+retrieve a private copy of the received input directory to the same
+workstation. Do not publish any candidate binaries. With ONNX 1.23.0 and
+ONNX Runtime 1.23.2 installed, use:
+```sh
+PYTHONPATH="$PWD" python tools/ci/n16_candidate_cpu_equivalence.py /private/sender /private/received --report /private/p0-receipt.json
+```
+The two directories must match the independently reviewed manifest and
+all payload hashes. Run each of the 12 isolated standard operators with
+four deterministic inputs (zero, constant, ramp and seeded random).
+Compare the sender ONNX reference evaluator with the received ONNX
+Runtime CPU output, enforcing shape, dtype, finite values and absolute
+error <= 0.005. All 48 cases must pass, no output exclusion or tolerance
+adjustment. The CI exercises the official pinned x86 extraction and
+temporary transfer roundtrip with this same comparison. Only JSON
+metadata is published; binaries remain private or temporary.
+
+This is isolated operator execution evidence, not full N16 numerical
+parity (which still needs the separate recurrent-frame acceptance),
+not physical Jetson transfer, not a cache hit measurement and not GPU
+or production activation authorization. If an independent CPU reference
+or backend fails, retain the failure and investigate before merging;
+do not weaken acceptance to obtain a pass.
+
+
+### P0 numerical discrepancy: retain the failing acceptance gate
+
+PR #257 job 151112198202 passed official patch byte identity, all 12
+candidate hashes and sender-bound private roundtrip (24,289,925 bundle
+bytes, SHA256 b82cdd79017ef56ab66f1ca5dd9240e2ba94305e883a3f20c4c433eb29370c2a).
+The isolated ONNX Reference vs ORT CPU comparison failed with absolute
+error 0.015625 against 0.005. The old early exception did not identify
+the operator or case. This magnitude can occur at one FP16 representable
+step, but the cause is not yet established. The upstream carrot-wip head
+da550a80520237e73314051c923a0a256195ebac changed unrelated vehicle
+support; TensorRT builder blob cd750be7aa5fa4639451d03346f1797950458270
+remains unchanged. No vehicle or builder code is imported.
+
+The diagnostic revision preserves the exact original inputs, outputs,
+native reference/ORT comparison and 0.005 absolute limit. It also
+requires exact same-runtime sender/receiver execution, reports every
+numeric failure with operator index, case, dtype and shape, and uses a
+diagnostic-only FP64 copy of the same single operator to compare each
+native output to the common rounded high-precision result. The copy
+preserves stored weight and input values and never modifies an installed
+model or candidate. A diagnostic backend failure is separately recorded;
+the original failure cannot turn into a pass. All numeric cases are
+reported, and CI exits nonzero if any native comparison fails or
+same-runtime output differs. JSON metadata is retained even after
+failure, with no candidate binaries. No change to acceptance tolerance,
+GPU guards, runtime or production settings. Inspect the new evidence
+before deciding whether an implementation correction is warranted.
+
+
+### Correct the independent MatMul reference, not the native model
+
+PR #257 diagnostic job 151626414614 completed all 48 cases: 47 native
+comparisons passed and exactly one failed, MatMul index 724, ramp,
+FP16 output shape [1,288,512]. Both original ORT CPU sessions agreed
+exactly on every one of the 48 cases. Against the common FP64 result
+rounded to the original output dtype, the ONNX native reference error
+was 0.015625 and the actual ORT error was 0.000244140625. Of 147456
+elements, 146893 native reference values and 147127 ORT values matched
+the rounded reference exactly. This identifies the native reference
+precision as the observed out-of-limit source, not bundle corruption.
+The exact low-level rounding mechanism is not yet proven.
+
+Read-only ONNX v1.23.0 reference/ops/op_matmul.py (blob
+90b6f84d632834541d043a34346eb10cd82e59d9, Apache-2.0) delegates to NumPy
+dot/matmul at the incoming dtype and casts to the ONNX output type.
+No upstream code copied. Carrot head remains da550a80520237e73314051c923a0a256195ebac.
+Correct the reference uniformly for all seven MatMul candidates and
+all four original input cases: preserve original stored values, node,
+shape and attributes, compute in FP64, round once to declared output
+dtype. Use that independent output for the same absolute 0.005 gate on
+BOTH unchanged native ORT sessions. Require exact sender/receiver
+agreement as before. Conv and Gemm retain their previous native
+reference. Native reference results and all discrepancies remain in
+the report, separately from the corrected acceptance metric; no
+input exclusion, output masking, tolerance change or backend fallback.
+An invalid FP64 reference is a failure. Tests exercise genuine
+out-of-tolerance results, including the original discrepancy magnitude.
+This is a test-oracle correction, not a runtime precision change or
+authorization of GPU or vehicle operation. The actual official 48-case
+rerun and all required regression/build checks must pass before merge.

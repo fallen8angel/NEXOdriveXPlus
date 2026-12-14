@@ -172,32 +172,40 @@ def audit_bundle(bundle, pin=REVIEWED_PIN, *, check=lambda: True):
           'gpu_build_authorized': False, 'production_activation_allowed': False}
 
 
-def unpack(bundle, destination, pin=REVIEWED_PIN, *, check=lambda: True):
+def unpack(bundle, destination, pin=REVIEWED_PIN, *, check=lambda: True, expected_bundle_sha256=None):
   """Write only into an empty private destination; reject trailing bytes."""
   if destination.is_symlink() or not destination.is_dir() or any(destination.iterdir()):
     raise ValueError('Fresh private destination required')
+  if expected_bundle_sha256 is not None and (not isinstance(expected_bundle_sha256, str)
+      or re.fullmatch('[0-9a-f]{64}', expected_bundle_sha256) is None):
+    raise ValueError('Invalid expected bundle SHA256')
   with regular_file(bundle, MAX_BUNDLE) as (source, size):
     raw, report = read_bundle_header(source, size, pin)
+    digest = hashlib.sha256(MAGIC + struct.pack('>I', len(raw)) + raw)
     if check() is not True:
       raise RuntimeError('Candidate transfer guard lost')
     with (destination / 'candidate-inventory.json').open('xb') as target:
       target.write(raw)
     for row in report['candidates']:
       with (destination / row['name']).open('xb') as target:
-        copy_payload(source, target, row, check)
+        copy_payload(source, target, row, check, bundle_digest=digest)
         target.flush()
         os.fsync(target.fileno())
       (destination / row['name']).chmod(0o400)
     if source.read(1):
       raise ValueError('Unexpected trailing candidate bytes')
+  bundle_sha256 = digest.hexdigest()
+  if expected_bundle_sha256 is not None and bundle_sha256 != expected_bundle_sha256:
+    raise ValueError('Expected whole bundle SHA256 mismatch')
   (destination / 'candidate-inventory.json').chmod(0o400)
   _, _, evidence = manifest(destination, pin)
   if check() is not True:
     raise RuntimeError('Candidate transfer guard lost')
-  return {**evidence, 'inventory_sha256': pin, 'private_transfer_only': True}
+  return {**evidence, 'inventory_sha256': pin, 'bundle_sha256': bundle_sha256,
+          'bundle_bytes': size, 'private_transfer_only': True}
 
 
-def receive(bundle, folder, guard, root, data):
+def receive(bundle, folder, guard, root, data, *, expected_bundle_sha256=None):
   """CPU-only protected DATA intake, under the existing preparation lock."""
   import fcntl
   import shutil
@@ -254,7 +262,7 @@ def receive(bundle, folder, guard, root, data):
       with tempfile.TemporaryDirectory(prefix='.intake-', dir=base) as tmp:
         staged = Path(tmp) / 'verified'
         staged.mkdir(mode=0o700)
-        result = unpack(bundle, staged, check=check)
+        result = unpack(bundle, staged, check=check, expected_bundle_sha256=expected_bundle_sha256)
         if not check():
           raise RuntimeError('Final candidate intake guard lost')
         lease_valid = lease.allowed()
@@ -291,6 +299,7 @@ def main():
   intake.add_argument('--input', required=True)
   intake.add_argument('--comma-ssh', required=True)
   intake.add_argument('--identity-file')
+  intake.add_argument('--expected-bundle-sha256', help='Compare with the independent sender receipt before publishing')
   args = parser.parse_args()
   if args.command == 'prepare':
     candidates.export(args.patched_onnx, args.new_directory)
@@ -305,7 +314,8 @@ def main():
   else:
     from openpilot.tools.jetson.protected_install import ROOT, DATA
     from openpilot.tools.jetson.ssh_preflight import CommaGuard
-    result = receive(args.bundle, args.input, CommaGuard(args.comma_ssh, args.identity_file, ROOT), ROOT, DATA)
+    result = receive(args.bundle, args.input, CommaGuard(args.comma_ssh, args.identity_file, ROOT), ROOT, DATA,
+                     expected_bundle_sha256=args.expected_bundle_sha256)
   print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
