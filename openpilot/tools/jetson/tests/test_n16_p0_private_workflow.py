@@ -19,9 +19,10 @@ def test_remote_command_is_bounded_and_guarded(receipt):
   assert 'receive ' in cmd and '--expected-bundle-sha256 ' + 'a' * 64 in cmd
   assert '--comma-ssh comma@192.168.100.127' in cmd
   assert 'test ! -e "$base/input-n16-reviewed"' in cmd
-  assert cmd.count('SOURCE_COMMIT') == 2
+  assert cmd.count('SOURCE_COMMIT') == 3
   assert 'pack ' in cmd
   assert 'sudo' not in cmd and 'rm -rf' not in cmd
+  assert not any('&&' in line for line in cmd.splitlines() if line.startswith('test '))
 
 
 @pytest.mark.parametrize('folder,commit', [('input-a;bad', 'b' * 40), ('../input-a', 'b' * 40),
