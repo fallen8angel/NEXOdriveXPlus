@@ -94,6 +94,7 @@ def remote_command(folder, receipt, source_commit):
     'test ! -L "$base" && test -d "$base" && test -O "$base"',
     'test "$(stat -c %a "$base")" = 700',
     'test "$(stat -c %g "$base")" = "$(id -g)"',
+    f'test ! -e "$base/{folder}" && test ! -L "$base/{folder}"',
     'tmp=$(mktemp -d "$base/.p0-transport-XXXXXXXX")',
     "trap 'rm -f -- \"$tmp/incoming.bundle\" \"$tmp/returned.bundle\"; rmdir -- \"$tmp\"' EXIT",
     f'timeout 120 head -c {size + 1} > "$tmp/incoming.bundle"',
@@ -104,6 +105,7 @@ def remote_command(folder, receipt, source_commit):
     f'--identity-file {COMMA_IDENTITY} --expected-bundle-sha256 {digest} >&2',
     f'{REMOTE_PYTHON} -m openpilot.tools.jetson.nexo_n16_candidate_transfer pack '
     f'"$base/{folder}" "$tmp/returned.bundle" >&2',
+    f'test "$(cat {REMOTE_RUNTIME}/SOURCE_COMMIT)" = {shlex.quote(source_commit)}',
     'cat "$tmp/returned.bundle"',
   ])
 
