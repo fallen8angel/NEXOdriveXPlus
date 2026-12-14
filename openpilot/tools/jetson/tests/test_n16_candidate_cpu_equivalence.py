@@ -45,6 +45,8 @@ def test_independent_reference_and_received_cpu(pair):
   result = parity.verify(before, after, pin)
   assert result['candidate_cpu_equivalence_verified'] is True
   assert result['case_count'] == 4
+  assert result['same_runtime_transfer_exact'] is True
+  assert result['failed_case_count'] == 0
   assert result['max_abs_error'] <= 0.005
   assert result['gpu_equivalence_verified'] is False
   assert result['full_model_equivalence_verified'] is False
@@ -68,3 +70,46 @@ def test_tamper_and_same_directory_rejected(pair):
 def test_comparator_rejects_bad_output(other):
   with pytest.raises(ValueError):
     parity.compare_values(np.zeros(1, dtype=np.float32), other, [1], np.dtype('float32'))
+
+
+def test_fp16_one_ulp_is_diagnostic_not_a_pass():
+  reference = np.array([16], dtype=np.float16)
+  actual = np.array([16.015625], dtype=np.float16)
+  high = np.array([16.015625], dtype=np.float64)
+  info = parity.diagnose_values(reference, actual, high, [1], np.dtype('float16'))
+  assert info['reference_vs_rounded_fp64'] == 0.015625
+  assert info['runtime_vs_rounded_fp64'] == 0
+  assert info['runtime_exact_rounded_count'] == 1
+  with pytest.raises(ValueError, match='exceeds'):
+    parity.compare_values(reference, actual, [1], np.dtype('float16'))
+
+
+def test_promoted_reference_does_not_modify_model(pair):
+  before, _, _ = pair
+  model = onnx.load(before / 'tactic-0111.onnx')
+  original = model.SerializeToString()
+  diagnostic = parity.precision_reference(model)
+  data = np.ones((2, 3), dtype=np.float64)
+  result, = diagnostic.run(None, {'x': data})
+  assert result.dtype == np.float64
+  np.testing.assert_array_equal(result, [[6, 9], [6, 9]])
+  assert model.SerializeToString() == original
+
+
+def test_failed_report_remains_fail_closed(pair, monkeypatch, tmp_path):
+  before, after, pin = pair
+  monkeypatch.setattr(parity, 'execute_pair', lambda *args: {
+    'index': 111, 'op': 'MatMul', 'max_abs_error': 0.015625,
+    'cases': dict.fromkeys(parity.CASES, 0.015625),
+    'same_runtime_cases': dict.fromkeys(parity.CASES, 0),
+    'failures': dict.fromkeys(parity.CASES, {'native_abs_error': 0.015625})})
+  result = parity.verify(before, after, pin)
+  assert result['candidate_cpu_equivalence_verified'] is False
+  assert result['same_runtime_transfer_exact'] is True
+  assert result['failed_case_count'] == 4
+  assert result['gpu_build_authorized'] is False
+  monkeypatch.setattr(parity, 'verify', lambda *args: result)
+  report = tmp_path / 'failure.json'
+  monkeypatch.setattr('sys.argv', ['parity', str(before), str(after), '--report', str(report)])
+  assert parity.main() == 1
+  assert json.loads(report.read_text())['candidate_cpu_equivalence_verified'] is False
