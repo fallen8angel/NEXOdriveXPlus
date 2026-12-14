@@ -1068,3 +1068,32 @@ not physical Jetson transfer, not a cache hit measurement and not GPU
 or production activation authorization. If an independent CPU reference
 or backend fails, retain the failure and investigate before merging;
 do not weaken acceptance to obtain a pass.
+
+
+### P0 numerical discrepancy: retain the failing acceptance gate
+
+PR #257 job 151112198202 passed official patch byte identity, all 12
+candidate hashes and sender-bound private roundtrip (24,289,925 bundle
+bytes, SHA256 b82cdd79017ef56ab66f1ca5dd9240e2ba94305e883a3f20c4c433eb29370c2a).
+The isolated ONNX Reference vs ORT CPU comparison failed with absolute
+error 0.015625 against 0.005. The old early exception did not identify
+the operator or case. This magnitude can occur at one FP16 representable
+step, but the cause is not yet established. The upstream carrot-wip head
+da550a80520237e73314051c923a0a256195ebac changed unrelated vehicle
+support; TensorRT builder blob cd750be7aa5fa4639451d03346f1797950458270
+remains unchanged. No vehicle or builder code is imported.
+
+The diagnostic revision preserves the exact original inputs, outputs,
+native reference/ORT comparison and 0.005 absolute limit. It also
+requires exact same-runtime sender/receiver execution, reports every
+numeric failure with operator index, case, dtype and shape, and uses a
+diagnostic-only FP64 copy of the same single operator to compare each
+native output to the common rounded high-precision result. The copy
+preserves stored weight and input values and never modifies an installed
+model or candidate. A diagnostic backend failure is separately recorded;
+the original failure cannot turn into a pass. All numeric cases are
+reported, and CI exits nonzero if any native comparison fails or
+same-runtime output differs. JSON metadata is retained even after
+failure, with no candidate binaries. No change to acceptance tolerance,
+GPU guards, runtime or production settings. Inspect the new evidence
+before deciding whether an implementation correction is warranted.
