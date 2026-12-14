@@ -15,16 +15,61 @@ ATOL = 0.005
 CASES = ('zeros', 'constant', 'ramp', 'random')
 
 
-def compare_values(expected, actual, shape, dtype):
+def absolute_error(expected, actual, shape, dtype):
   import numpy as np
   if (expected.shape != tuple(shape) or actual.shape != tuple(shape)
       or expected.dtype != dtype or actual.dtype != dtype
       or not np.isfinite(expected).all() or not np.isfinite(actual).all()):
     raise ValueError('Candidate output shape, dtype or finite values differ')
-  error = float(np.max(np.abs(expected.astype(np.float64) - actual.astype(np.float64))))
+  return float(np.max(np.abs(expected.astype(np.float64) - actual.astype(np.float64))))
+
+
+def compare_values(expected, actual, shape, dtype):
+  error = absolute_error(expected, actual, shape, dtype)
   if error > ATOL:
     raise ValueError(f'Candidate absolute error {error} exceeds {ATOL}')
   return error
+
+
+def precision_reference(model):
+  """Diagnostic-only FP64 copy of one reviewed floating point operator.
+
+  Preserve the node, attributes, shapes and exact stored input/weight values.
+  Never modify the serialized candidate or substitute this for the gate.
+  """
+  import numpy as np
+  import onnx
+  from onnx.reference import ReferenceEvaluator
+  promoted = onnx.ModelProto()
+  promoted.CopyFrom(model)
+  graph = promoted.graph
+  for value in (*graph.input, *graph.output, *graph.value_info):
+    tensor = value.type.tensor_type
+    if tensor.elem_type not in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16):
+      raise ValueError('Unsupported diagnostic tensor type')
+    tensor.elem_type = onnx.TensorProto.DOUBLE
+  for tensor in graph.initializer:
+    if tensor.data_type not in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16):
+      raise ValueError('Unsupported diagnostic weight type')
+    weight = onnx.numpy_helper.to_array(tensor).astype(np.float64)
+    tensor.CopyFrom(onnx.numpy_helper.from_array(weight, name=tensor.name))
+  onnx.checker.check_model(promoted, full_check=True)
+  return ReferenceEvaluator(promoted)
+
+
+def diagnose_values(expected, actual, high, shape, dtype):
+  """Compare both native outputs against one common rounded FP64 result."""
+  import numpy as np
+  if high.shape != tuple(shape) or high.dtype != np.float64 or not np.isfinite(high).all():
+    raise ValueError('Invalid FP64 diagnostic output')
+  rounded = high.astype(dtype)
+  reference_error = absolute_error(rounded, expected, shape, dtype)
+  runtime_error = absolute_error(rounded, actual, shape, dtype)
+  return {'reference_vs_rounded_fp64': reference_error,
+          'runtime_vs_rounded_fp64': runtime_error,
+          'reference_exact_rounded_count': int(np.count_nonzero(expected == rounded)),
+          'runtime_exact_rounded_count': int(np.count_nonzero(actual == rounded)),
+          'element_count': int(rounded.size)}
 
 
 def execute_pair(before, after, row):
@@ -60,12 +105,14 @@ def execute_pair(before, after, row):
   options.intra_op_num_threads = 1
   options.inter_op_num_threads = 1
   options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+  sender_session = ort.InferenceSession(raw, sess_options=options, providers=['CPUExecutionProvider'])
   session = ort.InferenceSession(received, sess_options=options, providers=['CPUExecutionProvider'])
-  if session.get_providers() != ['CPUExecutionProvider']:
+  if any(s.get_providers() != ['CPUExecutionProvider'] for s in (sender_session, session)):
     raise RuntimeError('CPU provider required')
   rng = np.random.default_rng(20261213 + row['index'])
   count = int(np.prod(shape, dtype=np.int64))
-  errors = {}
+  errors, failures, transport_errors = {}, {}, {}
+  diagnostic = None
   for case in CASES:
     if case == 'zeros':
       data = np.zeros(shape, dtype=input_dtype)
@@ -78,11 +125,29 @@ def execute_pair(before, after, row):
     feeds = {name: data}
     expected = reference.run(None, feeds)
     actual = session.run(None, feeds)
-    if len(expected) != 1 or len(actual) != 1:
+    sender = sender_session.run(None, feeds)
+    if len(expected) != 1 or len(actual) != 1 or len(sender) != 1:
       raise ValueError('Unexpected candidate output count')
-    errors[case] = compare_values(expected[0], actual[0], out_shape, output_dtype)
+    transport_error = absolute_error(sender[0], actual[0], out_shape, output_dtype)
+    transport_errors[case] = transport_error
+    error = absolute_error(expected[0], actual[0], out_shape, output_dtype)
+    errors[case] = error
+    if error > ATOL or transport_error != 0:
+      detail = {'index': row['index'], 'op': row['op'], 'case': case,
+                'output_dtype': str(output_dtype), 'output_shape': out_shape,
+                'native_abs_error': error, 'same_runtime_abs_error': transport_error}
+      # Log the failing identity even if a diagnostic backend is unsupported.
+      print(json.dumps({'failed_case': detail}, sort_keys=True), flush=True)
+      try:
+        if diagnostic is None:
+          diagnostic = precision_reference(model)
+        high, = diagnostic.run(None, {name: data.astype(np.float64)})
+        detail.update(diagnose_values(expected[0], actual[0], high, out_shape, output_dtype))
+      except Exception as exc:
+        detail['diagnostic_error'] = type(exc).__name__
+      failures[case] = detail
   return {'index': row['index'], 'op': row['op'], 'max_abs_error': max(errors.values()),
-          'cases': errors}
+          'cases': errors, 'same_runtime_cases': transport_errors, 'failures': failures}
 
 
 def verify(before, after, pin=transfer.REVIEWED_PIN):
@@ -101,11 +166,15 @@ def verify(before, after, pin=transfer.REVIEWED_PIN):
   # Detect changes during execution as well as before it.
   transfer.manifest(before, pin)
   transfer.manifest(after, pin)
+  passed = all(not r['failures'] for r in results)
   return {'scope': 'isolated_candidate_cpu_equivalence', 'inventory_sha256': pin,
           'candidate_count': len(results), 'case_count': len(results) * len(CASES),
           'absolute_tolerance': ATOL, 'max_abs_error': max(r['max_abs_error'] for r in results),
           'reference_backend': 'onnx_reference', 'received_backend': 'onnxruntime_cpu',
-          'results': results, 'candidate_cpu_equivalence_verified': True,
+          'results': results, 'candidate_cpu_equivalence_verified': passed,
+          'failed_case_count': sum(len(r['failures']) for r in results),
+          'same_runtime_transfer_exact': all(
+            all(v == 0 for v in r['same_runtime_cases'].values()) for r in results),
           'full_model_equivalence_verified': False, 'gpu_equivalence_verified': False,
           'gpu_build_authorized': False, 'production_activation_allowed': False}
 
@@ -121,8 +190,9 @@ def main():
   if args.report:
     with args.report.open('x') as stream:
       stream.write(encoded + '\n')
-  print(encoded)
+  print(encoded, flush=True)
+  return 0 if result['candidate_cpu_equivalence_verified'] else 1
 
 
 if __name__ == '__main__':
-  main()
+  raise SystemExit(main())
