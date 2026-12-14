@@ -1130,3 +1130,70 @@ out-of-tolerance results, including the original discrepancy magnitude.
 This is a test-oracle correction, not a runtime precision change or
 authorization of GPU or vehicle operation. The actual official 48-case
 rerun and all required regression/build checks must pass before merge.
+
+
+### One-command P0 private workstation workflow
+
+Merged device baseline 49c8ee7c9eeca3a404cdb6dddbf549451b8c20fe:
+official x86 CI 48/48, corrected max absolute error 0.001953125
+(limit 0.005), exact same-runtime transfer, protected HUD release
+published. Operator installation logs confirm identical Comma/Jetson
+SHA, Offroad, carrier 1, owner-only research DATA, 6.8 GiB available RAM,
+416 GiB DATA free, no failed services, APP ro/block RO=1 and zero used
+zram. The research directory remains empty. No physical candidate
+transfer or GPU trial is established.
+
+Reviewed upstream carrot-wip da550a80520237e73314051c923a0a256195ebac
+and unchanged MIT Jetlink TensorRT build.py blob
+cd750be7aa5fa4639451d03346f1797950458270, countpia-a/openpilot head
+c10473a0874d75ffdbd676103193062bbee77ca4 and carrot-jetson head
+d0dc96fa32410403dfb2fefff3e2909c11ec109b. No new donor code needed.
+Reuse existing pinned model and patch comparison, extraction, private
+bundle format, protected receive and corrected CPU parity. Add only
+workstation orchestration; installed model, updater, DM and GPU guards
+are untouched.
+
+On a separate x86 Linux/WSL checkout at the same merged commit as the
+installed Jetson release, install the reviewed CPU dependencies in a
+private virtualenv (Python 3.12, numpy, onnx==1.23.0, onnxruntime==1.23.2).
+Use a new private Linux filesystem workspace, sufficient RAM and at
+least 5 GiB free disk. With the vehicle parked Offroad, external AI OFF,
+and an already authenticated, independently trusted SSH route from the
+workstation to the Jetson (direct or existing SSH-config jump alias):
+```sh
+PYTHONPATH="$PWD" python tools/ci/n16_p0_private_workflow.py \
+  --fetch-official --workspace "$HOME/n16-p0-private" \
+  --jetson-ssh jetlink@EXISTING_TRUSTED_HOST \
+  --input input-n16-p0 --confirm-offroad
+```
+Replace the host placeholder with the actual reachable configured host.
+No new route, host key, identity key or forwarding of the SSH agent is
+created. Jetson-to-Comma uses the already enrolled USB guard identity at
+/opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519. If the existing route or
+guard is unavailable, stop; do not bypass strict host checks or weaken
+guard settings. Alternative inputs: --patched-onnx for the exact pinned
+prepatch, or --model with --donor and --vendor for local pinned files.
+
+The workflow privately downloads only the same public pinned sources
+used in CI (or uses local files), compares both patches, extracts the
+12 reviewed candidates, packs and audits their SHA256, streams a
+bounded bundle through authenticated SSH into fresh owner-only DATA
+scratch, invokes existing guarded receive with the independent sender
+digest, packs the actual received directory and returns the bundle
+through the same SSH session. No candidate bytes are sent to GitHub.
+The workstation independently audits the returned bundle, requires
+identical bundle/manifest SHA256 and exact candidate inventory, then
+runs the 48 CPU comparisons with the unchanged 0.005 threshold and
+exact same-runtime agreement. A new p0-receipt.json records the results.
+The target SOURCE_COMMIT must match the workstation checkout before
+upload, before receive and after readback. Temporary remote bundles
+are removed on normal exit; a published input-* is never overwritten
+or automatically removed, even if subsequent readback fails. Inspect
+any interrupted run before choosing a fresh input folder.
+
+CI uses --local-roundtrip instead of SSH and explicitly reports
+physical_jetson_transfer_verified=false. The actual operator-run
+SSH result is required for physical candidate acceptance. Neither path
+verifies full 140-frame recurrent N16 parity, GPU build fit, timing-cache
+hits or production activation. All GPU/vehicle authorization flags
+remain false. No automated installation or driving activation.
