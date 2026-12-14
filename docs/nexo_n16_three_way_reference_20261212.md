@@ -1097,3 +1097,36 @@ same-runtime output differs. JSON metadata is retained even after
 failure, with no candidate binaries. No change to acceptance tolerance,
 GPU guards, runtime or production settings. Inspect the new evidence
 before deciding whether an implementation correction is warranted.
+
+
+### Correct the independent MatMul reference, not the native model
+
+PR #257 diagnostic job 151626414614 completed all 48 cases: 47 native
+comparisons passed and exactly one failed, MatMul index 724, ramp,
+FP16 output shape [1,288,512]. Both original ORT CPU sessions agreed
+exactly on every one of the 48 cases. Against the common FP64 result
+rounded to the original output dtype, the ONNX native reference error
+was 0.015625 and the actual ORT error was 0.000244140625. Of 147456
+elements, 146893 native reference values and 147127 ORT values matched
+the rounded reference exactly. This identifies the native reference
+precision as the observed out-of-limit source, not bundle corruption.
+The exact low-level rounding mechanism is not yet proven.
+
+Read-only ONNX v1.23.0 reference/ops/op_matmul.py (blob
+90b6f84d632834541d043a34346eb10cd82e59d9, Apache-2.0) delegates to NumPy
+dot/matmul at the incoming dtype and casts to the ONNX output type.
+No upstream code copied. Carrot head remains da550a80520237e73314051c923a0a256195ebac.
+Correct the reference uniformly for all seven MatMul candidates and
+all four original input cases: preserve original stored values, node,
+shape and attributes, compute in FP64, round once to declared output
+dtype. Use that independent output for the same absolute 0.005 gate on
+BOTH unchanged native ORT sessions. Require exact sender/receiver
+agreement as before. Conv and Gemm retain their previous native
+reference. Native reference results and all discrepancies remain in
+the report, separately from the corrected acceptance metric; no
+input exclusion, output masking, tolerance change or backend fallback.
+An invalid FP64 reference is a failure. Tests exercise genuine
+out-of-tolerance results, including the original discrepancy magnitude.
+This is a test-oracle correction, not a runtime precision change or
+authorization of GPU or vehicle operation. The actual official 48-case
+rerun and all required regression/build checks must pass before merge.
