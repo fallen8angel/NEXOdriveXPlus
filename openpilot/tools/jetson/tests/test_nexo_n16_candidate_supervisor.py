@@ -381,3 +381,27 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   assert out['comparison']['controlled_performance_comparison'] is False
   assert not out['production_activation_allowed'] and not out['gpu_parity_verified']
   assert not list(base.glob('pair-*'))
+
+
+def test_reviewed_predecessor_checkpoint_reuses_original_receipt_and_seed(cold_checkpoint, monkeypatch):
+  value = cold_checkpoint
+  import hashlib
+  import json
+  target = value['base'] / supervisor.COLD_CHECKPOINT
+  receipt_path = target / supervisor.CHECKPOINT_META
+  receipt = json.loads(receipt_path.read_text())
+  receipt['installation']['source_commit'] = supervisor.CHECKPOINT_PREDECESSOR
+  raw = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
+  receipt_path.write_bytes(raw)
+  digest = hashlib.sha256(raw).hexdigest()
+  current = dict(value['install'], source_commit='e' * 40)
+  out = load_checkpoint(value, installation=current, receipt_sha=digest)
+  assert out['installation']['source_commit'] == supervisor.CHECKPOINT_PREDECESSOR
+  assert receipt_path.read_bytes() == raw
+  assert (value['base'] / 'scratch.cache').read_bytes() == value['payload']
+  assert not supervisor.checkpoint_installation_compatible(receipt['installation'],
+      dict(current, config_sha256='f' * 64))
+  assert not supervisor.checkpoint_installation_compatible(receipt['installation'],
+      dict(current, kernel_release='changed'))
+  assert not supervisor.checkpoint_installation_compatible(
+      dict(receipt['installation'], source_commit='d' * 40), current)
