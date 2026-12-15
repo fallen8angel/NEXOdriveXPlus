@@ -329,7 +329,7 @@ def sync_directory(path):
     os.close(fd)
 
 
-def save_cold_checkpoint(base, source, study, cold, monitor, installation, folder):
+def save_cold_checkpoint(base, source, study, cold, monitor, installation, folder, *, host_memory=None):
   """One explicit local slot. Atomic publication; no plan or graph retained."""
   from openpilot.tools.jetson.carrot_external_donor_seed import copy_verified
   validate_cold(study, cold, monitor)
@@ -338,6 +338,7 @@ def save_cold_checkpoint(base, source, study, cold, monitor, installation, folde
     raise FileExistsError('Cold checkpoint already exists; do not repeat cold')
   receipt = {'schema': 1, 'installation': installation, 'input': folder,
              'boot_id': boot_id(), 'study': study, 'cold': cold, 'monitor': monitor,
+             'host_memory': host_memory if host_memory is not None else {},
              'production_activation_allowed': False}
   raw = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
   if len(raw) > study_cache.MAX_MANIFEST:
@@ -384,7 +385,8 @@ def load_cold_checkpoint(base, directory, pin, index, installation, folder, rece
   receipt = json.loads(raw)
   if (receipt.get('schema') != 1 or receipt.get('installation') != installation
       or receipt.get('input') != folder or receipt.get('production_activation_allowed') is not False
-      or not isinstance(receipt.get('boot_id'), str) or not receipt['boot_id']):
+      or not isinstance(receipt.get('boot_id'), str) or not receipt['boot_id']
+      or not isinstance(receipt.get('host_memory'), dict)):
     raise ValueError('Cold checkpoint installation or input mismatch')
   study = study_cache.prepare(directory, pin, index, receipt['study']['runtime'])
   if study != receipt['study']:
@@ -471,7 +473,8 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           records['cold'], monitors['cold'] = saved['cold'], saved['monitor']
           result.update(study=study, cold=records['cold'], monitors=dict(monitors),
                         checkpoint_receipt_sha256=resume_cold,
-                        same_boot=saved['boot_id'] == boot_id(), cold_rebuilt=False)
+                        same_boot=saved['boot_id'] == boot_id(), cold_rebuilt=False,
+                        cold_checkpoint_host_memory=saved['host_memory'])
           modes = ('warm',)
         for mode in modes:
           if mode == 'warm':
@@ -522,9 +525,11 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
                   and live() is True and lease.allowed() and unchanged()):
             raise RuntimeError('Cold checkpoint final guard denied')
           digest = save_cold_checkpoint(base, seed_path, study, records['cold'], monitors['cold'],
-                                        installation, folder)
+                                        installation, folder, host_memory={
+                                          'before': result['host_memory_before'],
+                                          'after_worker_exit': result['cold_host_memory_after_worker_exit']})
           result.update(state='candidate_cold_checkpoint_saved', phase='cold_checkpoint_saved',
-                        checkpoint_receipt_sha256=digest, warm_build_attempted=False)
+                        checkpoint_receipt_sha256=digest, warm_build_attempted=False, cold_rebuilt=True)
         else:
           result['phase'] = 'comparison'
           comparison = study_cache.compare_pair(study, records['cold'], records['warm'],
@@ -539,17 +544,24 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     finally:
       lease_valid = lease.allowed()
       stopped = lease.close()
-    if result['state'] == 'candidate_cache_pair_complete':
+    if result['state'] in ('candidate_cache_pair_complete', 'candidate_cold_checkpoint_saved'):
+      cold_saved = result['state'] == 'candidate_cold_checkpoint_saved'
       result['phase'] = 'final_guard'
       try:
         if not (lease_valid and stopped and unchanged() and live() is True
                 and available() >= RUNTIME_FLOOR and disk_ok()):
           raise RuntimeError('Final live guard or resource check failed')
-        result['phase'] = 'complete'
+        result['phase'] = 'cold_checkpoint_saved' if cold_saved else 'complete'
       except Exception as error:
         result.update(state='failed', failure_code='final_guard_failed',
                       error=f'{type(error).__name__}: {error}'[:600])
         result.pop('comparison', None)
+        if cold_saved:
+          # Only the checkpoint just created under this trial's exclusive lock.
+          # Never remove a preexisting checkpoint during a resume or failed admission.
+          result.pop('checkpoint_receipt_sha256', None)
+          shutil.rmtree(base / COLD_CHECKPOINT)
+          sync_directory(base)
     result['host_memory_final'] = memory_attribution()
     try:
       save_json(report_path, result)

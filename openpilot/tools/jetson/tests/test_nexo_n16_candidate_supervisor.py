@@ -320,3 +320,64 @@ def test_split_flags_are_mutually_exclusive(tmp_path):
   with pytest.raises(ValueError, match='exactly one'):
     supervisor.run_pair(lambda: pytest.fail('no guard or build'), tmp_path, tmp_path,
         'input-test', 'a' * 64, 114, confirm_disconnected=True, save_cold_only=True, resume_cold='b' * 64)
+
+
+def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
+  import json
+  from types import SimpleNamespace
+  from openpilot.tools.jetson import carrot_external_stage, nexo_n16_trt_trial
+  value = cold_checkpoint
+  data = value['base']
+  root = data / 'runtime'
+  (root / 'current').mkdir(parents=True)
+  (root / 'cache').mkdir()
+  (root / 'updates').mkdir()
+  (root / 'updates/nexo-ncm.json').write_text('{"display_only": true, "transport": "ncm-tcp"}')
+  base = data / 'nexo-n16-candidate-research'
+  base.mkdir(mode=0o700)
+  (base / 'input-test').mkdir(mode=0o700)
+  monkeypatch.setattr(carrot_external_stage, 'protected_data', lambda root: None)
+  monkeypatch.setattr(nexo_n16_trt_trial, 'verify_whole_vendor', lambda release: None)
+  monkeypatch.setattr(supervisor, 'install_identity', lambda *args: value['install'])
+  monkeypatch.setattr(supervisor.shutil, 'disk_usage', lambda path: SimpleNamespace(free=8 << 30))
+  monkeypatch.setattr(supervisor, 'available', lambda: supervisor.START_MIN)
+  monkeypatch.setattr(supervisor, 'memory_attribution', lambda: {'MemAvailable_bytes': supervisor.START_MIN})
+  monkeypatch.setattr(supervisor.study_cache, 'read_inventory', lambda *args: ({'candidates': [{'index': 114}]}, {}))
+  event = SimpleNamespace(set=lambda: None, clear=lambda: None)
+  monkeypatch.setattr(supervisor.multiprocessing, 'get_context',
+      lambda *args: SimpleNamespace(Event=lambda: event, Process=lambda **kwargs: kwargs['args']))
+  calls = []
+  def supervise(child, check, sample, disk_ok, expected, mode, **kwargs):
+    calls.append(mode)
+    stage = child[5]
+    stage.mkdir()
+    if mode == 'cold':
+      (stage / supervisor.study_cache.NAME).write_bytes(value['payload'])
+      record = value['cold']
+    else:
+      assert child[9].read_bytes() == value['payload']
+      assert child[10] == value['cold']['output_seed']
+      record = dict(value['cold'], mode='warm', input_seed_sha256=child[10]['sha256'])
+    child[6].write_text(json.dumps({'study': value['study'], 'result': record}))
+    return dict(value['monitor'], mode=mode)
+  monkeypatch.setattr(supervisor, 'supervise', supervise)
+  monkeypatch.setattr(supervisor, 'wait_for_warm_headroom', lambda *args, **kwargs:
+      {'status': 'warm_headroom_observed'})
+  monkeypatch.setattr(supervisor.study_cache, 'compare_pair', lambda *args: {'scope': 'test'})
+  kwargs = dict(confirm_disconnected=True)
+  out = supervisor.run_pair(lambda: True, root, data, 'input-test', 'c' * 64, 114,
+                            save_cold_only=True, **kwargs)
+  assert out['state'] == 'candidate_cold_checkpoint_saved'
+  assert calls == ['cold']
+  assert out['warm_build_attempted'] is False
+  assert not list(base.glob('pair-*'))
+  digest = out['checkpoint_receipt_sha256']
+  out = supervisor.run_pair(lambda: True, root, data, 'input-test', 'c' * 64, 114,
+                            resume_cold=digest, **kwargs)
+  assert calls == ['cold', 'warm']
+  assert out['state'] == 'candidate_cache_pair_complete' and out['cold_rebuilt'] is False
+  assert out['cold_checkpoint_host_memory']['before']['MemAvailable_bytes'] == supervisor.START_MIN
+  assert out['comparison']['same_session'] is False
+  assert out['comparison']['controlled_performance_comparison'] is False
+  assert not out['production_activation_allowed'] and not out['gpu_parity_verified']
+  assert not list(base.glob('pair-*'))
