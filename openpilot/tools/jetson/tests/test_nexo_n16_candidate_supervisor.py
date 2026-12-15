@@ -236,3 +236,87 @@ def test_cold_metadata_survives_warm_recovery_failure(tmp_path, monkeypatch):
   assert json.loads((base / supervisor.PAIR_REPORT).read_text()) == out
   assert not list(base.glob('pair-*'))
   assert not out['production_activation_allowed'] and not out['gpu_parity_verified']
+
+
+@pytest.fixture
+def cold_checkpoint(tmp_path, monkeypatch):
+  import hashlib
+  study = {'runtime': {'test': True}}
+  binding = {'test': True}
+  monkeypatch.setattr(supervisor.study_cache, 'binding', lambda value: binding)
+  monkeypatch.setattr(supervisor.study_cache, 'prepare', lambda *args: study)
+  monkeypatch.setattr(supervisor.study_cache, 'validate_seed', lambda *args: None)
+  monkeypatch.setattr(supervisor, 'boot_id', lambda: 'test-boot')
+  source = tmp_path / 'source.cache'
+  payload = b'private timing seed'
+  source.write_bytes(payload)
+  cold = {'binding': binding, 'mode': 'cold', 'accepted': True, 'candidate_build_completed': True,
+          'production_activation_allowed': False, 'input_seed_sha256': None,
+          'output_seed': {'sha256': hashlib.sha256(payload).hexdigest(), 'bytes': len(payload)}}
+  monitor = {'binding': binding, 'mode': 'cold', 'complete': True, 'guard_passed': True,
+             'samples': 4, 'initial_available_bytes': supervisor.START_MIN,
+             'minimum_available_bytes': supervisor.RUNTIME_FLOOR, 'elapsed_ms': 20}
+  install = {'source_commit': 'a' * 40, 'config_sha256': 'b' * 64, 'kernel_release': 'test'}
+  digest = supervisor.save_cold_checkpoint(tmp_path, source, study, cold, monitor, install, 'input-test')
+  return {'base': tmp_path, 'source': source, 'study': study, 'cold': cold, 'monitor': monitor,
+          'install': install, 'digest': digest, 'payload': payload}
+
+
+def load_checkpoint(value, **changes):
+  args = dict(base=value['base'], directory=value['base'], pin='c' * 64, index=114,
+              installation=value['install'], folder='input-test', receipt_sha=value['digest'],
+              scratch=value['base'] / 'scratch.cache')
+  args.update(changes)
+  return supervisor.load_cold_checkpoint(**args)
+
+
+def test_checkpoint_roundtrip_and_no_cold_overwrite(cold_checkpoint):
+  value = cold_checkpoint
+  target = value['base'] / supervisor.COLD_CHECKPOINT
+  assert set(p.name for p in target.iterdir()) == {supervisor.CHECKPOINT_META, supervisor.study_cache.NAME}
+  receipt = load_checkpoint(value)
+  assert receipt['cold'] == value['cold'] and receipt['monitor'] == value['monitor']
+  assert (value['base'] / 'scratch.cache').read_bytes() == value['payload']
+  assert receipt['production_activation_allowed'] is False
+  with pytest.raises(FileExistsError, match='do not repeat cold'):
+    supervisor.save_cold_checkpoint(value['base'], value['source'], value['study'], value['cold'],
+                                    value['monitor'], value['install'], 'input-test')
+
+
+@pytest.mark.parametrize('case', ['receipt_hash', 'cache_hash', 'installation', 'symlink', 'permissions', 'input'])
+def test_checkpoint_rejects_changed_or_unsafe_seed(cold_checkpoint, case):
+  value = cold_checkpoint
+  target = value['base'] / supervisor.COLD_CHECKPOINT
+  cache = target / supervisor.study_cache.NAME
+  changes = {}
+  if case == 'receipt_hash':
+    changes['receipt_sha'] = 'f' * 64
+  elif case == 'cache_hash':
+    cache.write_bytes(b'x' * len(value['payload']))
+  elif case == 'installation':
+    changes['installation'] = dict(value['install'], source_commit='d' * 40)
+  elif case == 'symlink':
+    cache.unlink()
+    cache.symlink_to(value['source'])
+  elif case == 'permissions':
+    cache.chmod(0o644)
+  else:
+    changes['folder'] = 'input-other'
+  with pytest.raises((OSError, ValueError)):
+    load_checkpoint(value, **changes)
+  assert not (value['base'] / 'scratch.cache').exists()
+
+
+def test_checkpoint_rejects_incomplete_monitor(cold_checkpoint):
+  value = cold_checkpoint
+  with pytest.raises(ValueError, match='independent monitor'):
+    supervisor.validate_cold(value['study'], value['cold'], dict(value['monitor'], guard_passed=False))
+  with pytest.raises(ValueError, match='independent monitor'):
+    supervisor.validate_cold(value['study'], value['cold'],
+        dict(value['monitor'], minimum_available_bytes=supervisor.RUNTIME_FLOOR - 1))
+
+
+def test_split_flags_are_mutually_exclusive(tmp_path):
+  with pytest.raises(ValueError, match='exactly one'):
+    supervisor.run_pair(lambda: pytest.fail('no guard or build'), tmp_path, tmp_path,
+        'input-test', 'a' * 64, 114, confirm_disconnected=True, save_cold_only=True, resume_cold='b' * 64)
