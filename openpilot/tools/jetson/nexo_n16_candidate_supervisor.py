@@ -17,12 +17,13 @@ from pathlib import Path
 import shutil
 import signal
 import stat
+import sys
 import threading
 import time
 import tempfile
 
 from openpilot.tools.jetson import nexo_n16_candidate_cache as study_cache
-from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN, RUNTIME_FLOOR
+from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN, RUNTIME_FLOOR, MAX_WAIT_S, snapshot
 from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes, save_json
 
 POLL_S = 0.2
@@ -32,6 +33,8 @@ PHASE_TIMEOUT_S = 180
 DISK_MIN = 4 << 30
 DISK_FLOOR = 1536 << 20
 MAX_BASELINE_DIFFERENCE = 32 << 20
+WARM_STABLE_SAMPLES = 3
+PAIR_REPORT = 'last-candidate-pair.json'
 
 
 def available():
@@ -40,6 +43,75 @@ def available():
   if type(free) is not int or type(total) is not int or not 0 < free <= total:
     raise RuntimeError('Missing valid host memory sample')
   return free
+
+
+def wait_for_warm_headroom(lease_ok, unchanged, disk_ok, baseline, *,
+                           read=snapshot, clock=time.monotonic, sleep=time.sleep, on_progress=None):
+  """Bounded natural recovery; never reclaim RAM or relax comparability."""
+  if type(baseline) is not int or baseline < START_MIN:
+    raise ValueError('Invalid cold memory baseline')
+  started = clock()
+  deadline = started + MAX_WAIT_S
+  first = last = {}
+  low = high = None
+  count = stable = longest_stable = 0
+  next_progress = started
+  while True:
+    if lease_ok() is not True:
+      status = 'blocked_offroad_guard'
+      break
+    if unchanged() is not True:
+      status = 'blocked_installation_changed'
+      break
+    if disk_ok() is not True:
+      status = 'blocked_disk_reserve'
+      break
+    value = read()
+    last = value if isinstance(value, dict) else {}
+    if count == 0:
+      first = last
+    current, total = last.get('MemAvailable_bytes'), last.get('MemTotal_bytes')
+    if (type(current) is not int or type(total) is not int
+        or not 0 < current <= total):
+      status = 'blocked_memory_sample_invalid'
+      break
+    count += 1
+    low = current if low is None else min(low, current)
+    high = current if high is None else max(high, current)
+    if current < RUNTIME_FLOOR:
+      status = 'blocked_memory_runtime_floor'
+      break
+    matched = current >= START_MIN and abs(current - baseline) <= MAX_BASELINE_DIFFERENCE
+    stable = stable + 1 if matched else 0
+    longest_stable = max(longest_stable, stable)
+    now = clock()
+    if on_progress is not None and now >= next_progress:
+      on_progress(f'N16 warm recovery: {now-started:.1f}s/{MAX_WAIT_S}s, '
+                  f'available={current / 1024**2:.1f} MiB, '
+                  f'cold_delta={(current-baseline) / 1024**2:+.1f} MiB, '
+                  f'stable={stable}/{WARM_STABLE_SAMPLES}')
+      next_progress = now + 10
+    if stable >= WARM_STABLE_SAMPLES and now < deadline:
+      status = 'warm_headroom_observed'
+      break
+    if now >= deadline:
+      status = ('blocked_memory_start_reserve' if current < START_MIN else
+                'blocked_memory_unstable' if matched else 'blocked_memory_baseline_mismatch')
+      break
+    sleep(min(POLL_S, deadline - now))
+  current = last.get('MemAvailable_bytes')
+  return {'status': status, 'wait_budget_s': MAX_WAIT_S,
+          'elapsed_s': round(max(0.0, clock()-started), 3), 'samples': count,
+          'first_sample': first, 'last_sample': last,
+          'minimum_available_bytes': low, 'maximum_available_bytes': high,
+          'cold_initial_available_bytes': baseline,
+          'last_delta_bytes': current-baseline if type(current) is int else None,
+          'start_reserve_bytes': START_MIN, 'runtime_floor_bytes': RUNTIME_FLOOR,
+          'maximum_baseline_difference_bytes': MAX_BASELINE_DIFFERENCE,
+          'stable_samples_required': WARM_STABLE_SAMPLES,
+          'longest_stable_samples': longest_stable,
+          'services_changed': False, 'cache_dropped': False, 'swap_changed': False,
+          'retry_automatically': False}
 
 
 class GuardLease:
@@ -233,23 +305,31 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     live = getattr(guard, 'live_state', guard)
     lease = GuardLease(lambda: unchanged() and live() is True)
     ctx = multiprocessing.get_context('spawn')
-    result = {'state': 'failed', 'production_activation_allowed': False,
-              'vehicle_control_enabled': False, 'full_build_memory_savings_proven': False,
-              'gpu_parity_verified': False}
+    report_path = base / PAIR_REPORT
+    result = {'state': 'in_progress', 'phase': 'initial_guard', 'candidate_index': index,
+              'input': folder, 'inventory_sha256': pin,
+              'production_activation_allowed': False, 'vehicle_control_enabled': False,
+              'full_build_memory_savings_proven': False, 'gpu_parity_verified': False,
+              'retry_automatically': False, 'private_report': str(report_path)}
     try:
       lease.start()
+      result['phase'] = 'cold_build'
+      save_json(report_path, result)
       with tempfile.TemporaryDirectory(prefix='pair-', dir=base) as tmp:
         work = Path(tmp)
         records, monitors = {}, {}
         for mode in ('cold', 'warm'):
           if mode == 'warm':
-            # No dropping caches, swap changes or service stops. Wait briefly
-            # for naturally comparable headroom; abort if it never returns.
-            until = time.monotonic() + 30
-            while abs(available() - monitors['cold']['initial_available_bytes']) > MAX_BASELINE_DIFFERENCE:
-              if not lease.allowed() or not unchanged() or not disk_ok() or time.monotonic() >= until:
-                raise RuntimeError('Warm phase comparable headroom not observed')
-              time.sleep(POLL_S)
+            result['phase'] = 'warm_recovery'
+            save_json(report_path, result)
+            recovery = wait_for_warm_headroom(lease.allowed, unchanged, disk_ok,
+                monitors['cold']['initial_available_bytes'],
+                on_progress=lambda message: print(message, file=sys.stderr, flush=True))
+            result['warm_recovery'] = recovery
+            if recovery['status'] != 'warm_headroom_observed':
+              result['failure_code'] = recovery['status']
+              raise RuntimeError('Warm phase comparable headroom not observed: ' + recovery['status'])
+          result['phase'] = mode + '_build'
           seed = records['cold']['output_seed'] if mode == 'warm' else None
           runtime = study['runtime'] if mode == 'warm' else None
           permission = ctx.Event()
@@ -268,24 +348,46 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
             raise ValueError('Worker study identity differs')
           study = checked
           monitor['binding'] = study_cache.binding(study)
-          records[mode], monitors[mode] = receipt['result'], monitor
-        result.update(state='candidate_cache_pair_complete', study=study, cold=records['cold'],
-                      warm=records['warm'], monitors=monitors,
-                      comparison=study_cache.compare_pair(study, records['cold'], records['warm'],
-                                                         monitors['cold'], monitors['warm']))
+          record = receipt['result']
+          if (record.get('binding') != monitor['binding'] or record.get('mode') != mode
+              or record.get('candidate_build_completed') is not True or record.get('accepted') is not True
+              or record.get('production_activation_allowed') is not False):
+            raise ValueError('Incomplete candidate build evidence')
+          study_cache.validate_seed(study, record.get('output_seed'))
+          records[mode], monitors[mode] = record, monitor
+          # Metadata only; the temporary directory still owns all cache/plan bytes.
+          result.update(study=study, monitors=dict(monitors))
+          result[mode] = record
+          result['phase'] = mode + '_complete'
+          save_json(report_path, result)
+        result['phase'] = 'comparison'
+        comparison = study_cache.compare_pair(study, records['cold'], records['warm'],
+                                               monitors['cold'], monitors['warm'])
+        result.update(state='candidate_cache_pair_complete', comparison=comparison)
     except Exception as error:
       result.update(state='failed', error=f'{type(error).__name__}: {error}'[:600])
+      result.setdefault('failure_code', result['phase'] + '_failed')
     finally:
       lease_valid = lease.allowed()
       stopped = lease.close()
     if result['state'] == 'candidate_cache_pair_complete':
+      result['phase'] = 'final_guard'
       try:
         if not (lease_valid and stopped and unchanged() and live() is True
                 and available() >= RUNTIME_FLOOR and disk_ok()):
           raise RuntimeError('Final live guard or resource check failed')
+        result['phase'] = 'complete'
       except Exception as error:
-        result.update(state='failed', error=f'{type(error).__name__}: {error}'[:600])
+        result.update(state='failed', failure_code='final_guard_failed',
+                      error=f'{type(error).__name__}: {error}'[:600])
         result.pop('comparison', None)
+    try:
+      save_json(report_path, result)
+    except (OSError, ValueError) as error:
+      result.update(state='failed', report_persistence_failed=True,
+                    report_error=f'{type(error).__name__}: {error}'[:600])
+      result.setdefault('failure_code', 'report_persistence_failed')
+      result.pop('comparison', None)
     return result
 
 

@@ -126,3 +126,113 @@ def test_real_spawn_is_terminated_after_guard_loss():
   assert not child.is_alive()
   assert child.exitcode != 0
   child.close()
+
+
+def memory_sample(available):
+  return {'MemAvailable_bytes': available, 'MemTotal_bytes': 8 << 30,
+          'Cached_bytes': 100 << 20}
+
+
+def test_warm_recovery_waits_for_stable_matching_samples(fake_monitor):
+  baseline = supervisor.START_MIN + (128 << 20)
+  readings = iter([baseline - (64 << 20), baseline, baseline + (33 << 20),
+                   baseline, baseline + 1, baseline - 1])
+  out = supervisor.wait_for_warm_headroom(lambda: True, lambda: True, lambda: True,
+      baseline, read=lambda: memory_sample(next(readings)), **fake_monitor)
+  assert out['status'] == 'warm_headroom_observed'
+  assert out['samples'] == 6
+  assert out['longest_stable_samples'] == 3
+  assert out['minimum_available_bytes'] == baseline - (64 << 20)
+  assert out['last_delta_bytes'] == -1
+  assert not out['retry_automatically']
+
+
+@pytest.mark.parametrize('delta,status', [
+  (-(160 << 20), 'blocked_memory_start_reserve'),
+  (33 << 20, 'blocked_memory_baseline_mismatch'),
+  (-(33 << 20), 'blocked_memory_baseline_mismatch')])
+def test_warm_recovery_timeout_does_not_relax_thresholds(fake_monitor, delta, status):
+  baseline = supervisor.START_MIN + (128 << 20)
+  out = supervisor.wait_for_warm_headroom(lambda: True, lambda: True, lambda: True,
+      baseline, read=lambda: memory_sample(baseline + delta), **fake_monitor)
+  assert out['status'] == status
+  assert out['elapsed_s'] == supervisor.MAX_WAIT_S
+  assert out['maximum_baseline_difference_bytes'] == 32 << 20
+  assert out['start_reserve_bytes'] == supervisor.START_MIN
+  assert out['runtime_floor_bytes'] == supervisor.RUNTIME_FLOOR
+  assert not out['cache_dropped'] and not out['swap_changed'] and not out['services_changed']
+
+
+@pytest.mark.parametrize('failure,status', [
+  (0, 'blocked_offroad_guard'), (1, 'blocked_installation_changed'),
+  (2, 'blocked_disk_reserve')])
+def test_warm_recovery_checks_each_guard_before_sampling(fake_monitor, failure, status):
+  checks = [lambda: True, lambda: True, lambda: True]
+  checks[failure] = lambda: False
+  out = supervisor.wait_for_warm_headroom(*checks, supervisor.START_MIN,
+      read=lambda: pytest.fail('must not sample after guard denial'), **fake_monitor)
+  assert out['status'] == status and out['samples'] == 0
+
+
+@pytest.mark.parametrize('sample,status', [
+  ({}, 'blocked_memory_sample_invalid'),
+  (memory_sample(supervisor.RUNTIME_FLOOR - 1), 'blocked_memory_runtime_floor')])
+def test_warm_recovery_stops_on_invalid_or_unsafe_memory(fake_monitor, sample, status):
+  out = supervisor.wait_for_warm_headroom(lambda: True, lambda: True, lambda: True,
+      supervisor.START_MIN, read=lambda: sample, **fake_monitor)
+  assert out['status'] == status
+
+
+def test_cold_metadata_survives_warm_recovery_failure(tmp_path, monkeypatch):
+  import json
+  from types import SimpleNamespace
+  from openpilot.tools.jetson import carrot_external_stage, nexo_n16_trt_trial
+  root = tmp_path / 'runtime'
+  (root / 'current').mkdir(parents=True)
+  (root / 'cache').mkdir()
+  (root / 'updates').mkdir()
+  (root / 'updates/nexo-ncm.json').write_text('{"display_only": true, "transport": "ncm-tcp"}')
+  base = tmp_path / 'nexo-n16-candidate-research'
+  base.mkdir(mode=0o700)
+  (base / 'input-test').mkdir(mode=0o700)
+  monkeypatch.setattr(carrot_external_stage, 'protected_data', lambda root: None)
+  monkeypatch.setattr(nexo_n16_trt_trial, 'verify_whole_vendor', lambda release: None)
+  monkeypatch.setattr(supervisor.shutil, 'disk_usage', lambda path: SimpleNamespace(free=8 << 30))
+  monkeypatch.setattr(supervisor, 'available', lambda: supervisor.START_MIN)
+  monkeypatch.setattr(supervisor.study_cache, 'read_inventory', lambda *args: ({'candidates': [{'index': 114}]}, {}))
+  study = {'runtime': {'test': True}}
+  binding = {'test': True}
+  cold = {'binding': binding, 'mode': 'cold', 'accepted': True,
+          'candidate_build_completed': True, 'production_activation_allowed': False,
+          'output_seed': {'sha256': 'a' * 64}}
+  monkeypatch.setattr(supervisor.study_cache, 'prepare', lambda *args: study)
+  monkeypatch.setattr(supervisor.study_cache, 'binding', lambda *args: binding)
+  monkeypatch.setattr(supervisor.study_cache, 'validate_seed', lambda *args: None)
+  monkeypatch.setattr(supervisor, 'read_private_result', lambda path: {'study': study, 'result': cold})
+  event = SimpleNamespace(set=lambda: None, clear=lambda: None)
+  monkeypatch.setattr(supervisor.multiprocessing, 'get_context',
+      lambda *args: SimpleNamespace(Event=lambda: event, Process=lambda **kwargs: object()))
+  monitor = {'initial_available_bytes': supervisor.START_MIN, 'minimum_available_bytes': supervisor.RUNTIME_FLOOR,
+             'samples': 4, 'elapsed_ms': 20, 'complete': True, 'guard_passed': True}
+  calls = []
+  def supervise(*args, **kwargs):
+    calls.append(args[5])
+    return dict(monitor)
+  monkeypatch.setattr(supervisor, 'supervise', supervise)
+  def recover(*args, **kwargs):
+    saved = json.loads((base / supervisor.PAIR_REPORT).read_text())
+    assert saved['state'] == 'in_progress'
+    assert saved['cold'] == cold
+    assert saved['monitors']['cold']['minimum_available_bytes'] == supervisor.RUNTIME_FLOOR
+    return {'status': 'blocked_memory_baseline_mismatch', 'samples': 600}
+  monkeypatch.setattr(supervisor, 'wait_for_warm_headroom', recover)
+  out = supervisor.run_pair(lambda: True, root, tmp_path, 'input-test', 'a' * 64, 114,
+                            confirm_disconnected=True)
+  assert calls == ['cold']
+  assert out['state'] == 'failed' and out['phase'] == 'warm_recovery'
+  assert out['failure_code'] == 'blocked_memory_baseline_mismatch'
+  assert out['cold'] == cold and 'warm' not in out and 'comparison' not in out
+  assert out['warm_recovery']['samples'] == 600
+  assert json.loads((base / supervisor.PAIR_REPORT).read_text()) == out
+  assert not list(base.glob('pair-*'))
+  assert not out['production_activation_allowed'] and not out['gpu_parity_verified']
