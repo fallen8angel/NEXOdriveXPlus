@@ -236,3 +236,148 @@ def test_cold_metadata_survives_warm_recovery_failure(tmp_path, monkeypatch):
   assert json.loads((base / supervisor.PAIR_REPORT).read_text()) == out
   assert not list(base.glob('pair-*'))
   assert not out['production_activation_allowed'] and not out['gpu_parity_verified']
+
+
+@pytest.fixture
+def cold_checkpoint(tmp_path, monkeypatch):
+  import hashlib
+  study = {'runtime': {'test': True}}
+  binding = {'test': True}
+  monkeypatch.setattr(supervisor.study_cache, 'binding', lambda value: binding)
+  monkeypatch.setattr(supervisor.study_cache, 'prepare', lambda *args: study)
+  monkeypatch.setattr(supervisor.study_cache, 'validate_seed', lambda *args: None)
+  monkeypatch.setattr(supervisor, 'boot_id', lambda: 'test-boot')
+  source = tmp_path / 'source.cache'
+  payload = b'private timing seed'
+  source.write_bytes(payload)
+  cold = {'binding': binding, 'mode': 'cold', 'accepted': True, 'candidate_build_completed': True,
+          'production_activation_allowed': False, 'input_seed_sha256': None,
+          'output_seed': {'sha256': hashlib.sha256(payload).hexdigest(), 'bytes': len(payload)}}
+  monitor = {'binding': binding, 'mode': 'cold', 'complete': True, 'guard_passed': True,
+             'samples': 4, 'initial_available_bytes': supervisor.START_MIN,
+             'minimum_available_bytes': supervisor.RUNTIME_FLOOR, 'elapsed_ms': 20}
+  install = {'source_commit': 'a' * 40, 'config_sha256': 'b' * 64, 'kernel_release': 'test'}
+  digest = supervisor.save_cold_checkpoint(tmp_path, source, study, cold, monitor, install, 'input-test')
+  return {'base': tmp_path, 'source': source, 'study': study, 'cold': cold, 'monitor': monitor,
+          'install': install, 'digest': digest, 'payload': payload}
+
+
+def load_checkpoint(value, **changes):
+  args = dict(base=value['base'], directory=value['base'], pin='c' * 64, index=114,
+              installation=value['install'], folder='input-test', receipt_sha=value['digest'],
+              scratch=value['base'] / 'scratch.cache')
+  args.update(changes)
+  return supervisor.load_cold_checkpoint(**args)
+
+
+def test_checkpoint_roundtrip_and_no_cold_overwrite(cold_checkpoint):
+  value = cold_checkpoint
+  target = value['base'] / supervisor.COLD_CHECKPOINT
+  assert set(p.name for p in target.iterdir()) == {supervisor.CHECKPOINT_META, supervisor.study_cache.NAME}
+  receipt = load_checkpoint(value)
+  assert receipt['cold'] == value['cold'] and receipt['monitor'] == value['monitor']
+  assert (value['base'] / 'scratch.cache').read_bytes() == value['payload']
+  assert receipt['production_activation_allowed'] is False
+  with pytest.raises(FileExistsError, match='do not repeat cold'):
+    supervisor.save_cold_checkpoint(value['base'], value['source'], value['study'], value['cold'],
+                                    value['monitor'], value['install'], 'input-test')
+
+
+@pytest.mark.parametrize('case', ['receipt_hash', 'cache_hash', 'installation', 'symlink', 'permissions', 'input'])
+def test_checkpoint_rejects_changed_or_unsafe_seed(cold_checkpoint, case):
+  value = cold_checkpoint
+  target = value['base'] / supervisor.COLD_CHECKPOINT
+  cache = target / supervisor.study_cache.NAME
+  changes = {}
+  if case == 'receipt_hash':
+    changes['receipt_sha'] = 'f' * 64
+  elif case == 'cache_hash':
+    cache.write_bytes(b'x' * len(value['payload']))
+  elif case == 'installation':
+    changes['installation'] = dict(value['install'], source_commit='d' * 40)
+  elif case == 'symlink':
+    cache.unlink()
+    cache.symlink_to(value['source'])
+  elif case == 'permissions':
+    cache.chmod(0o644)
+  else:
+    changes['folder'] = 'input-other'
+  with pytest.raises((OSError, ValueError)):
+    load_checkpoint(value, **changes)
+  assert not (value['base'] / 'scratch.cache').exists()
+
+
+def test_checkpoint_rejects_incomplete_monitor(cold_checkpoint):
+  value = cold_checkpoint
+  with pytest.raises(ValueError, match='independent monitor'):
+    supervisor.validate_cold(value['study'], value['cold'], dict(value['monitor'], guard_passed=False))
+  with pytest.raises(ValueError, match='independent monitor'):
+    supervisor.validate_cold(value['study'], value['cold'],
+        dict(value['monitor'], minimum_available_bytes=supervisor.RUNTIME_FLOOR - 1))
+
+
+def test_split_flags_are_mutually_exclusive(tmp_path):
+  with pytest.raises(ValueError, match='exactly one'):
+    supervisor.run_pair(lambda: pytest.fail('no guard or build'), tmp_path, tmp_path,
+        'input-test', 'a' * 64, 114, confirm_disconnected=True, save_cold_only=True, resume_cold='b' * 64)
+
+
+def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
+  import json
+  from types import SimpleNamespace
+  from openpilot.tools.jetson import carrot_external_stage, nexo_n16_trt_trial
+  value = cold_checkpoint
+  data = value['base']
+  root = data / 'runtime'
+  (root / 'current').mkdir(parents=True)
+  (root / 'cache').mkdir()
+  (root / 'updates').mkdir()
+  (root / 'updates/nexo-ncm.json').write_text('{"display_only": true, "transport": "ncm-tcp"}')
+  base = data / 'nexo-n16-candidate-research'
+  base.mkdir(mode=0o700)
+  (base / 'input-test').mkdir(mode=0o700)
+  monkeypatch.setattr(carrot_external_stage, 'protected_data', lambda root: None)
+  monkeypatch.setattr(nexo_n16_trt_trial, 'verify_whole_vendor', lambda release: None)
+  monkeypatch.setattr(supervisor, 'install_identity', lambda *args: value['install'])
+  monkeypatch.setattr(supervisor.shutil, 'disk_usage', lambda path: SimpleNamespace(free=8 << 30))
+  monkeypatch.setattr(supervisor, 'available', lambda: supervisor.START_MIN)
+  monkeypatch.setattr(supervisor, 'memory_attribution', lambda: {'MemAvailable_bytes': supervisor.START_MIN})
+  monkeypatch.setattr(supervisor.study_cache, 'read_inventory', lambda *args: ({'candidates': [{'index': 114}]}, {}))
+  event = SimpleNamespace(set=lambda: None, clear=lambda: None)
+  monkeypatch.setattr(supervisor.multiprocessing, 'get_context',
+      lambda *args: SimpleNamespace(Event=lambda: event, Process=lambda **kwargs: kwargs['args']))
+  calls = []
+  def supervise(child, check, sample, disk_ok, expected, mode, **kwargs):
+    calls.append(mode)
+    stage = child[5]
+    stage.mkdir()
+    if mode == 'cold':
+      (stage / supervisor.study_cache.NAME).write_bytes(value['payload'])
+      record = value['cold']
+    else:
+      assert child[9].read_bytes() == value['payload']
+      assert child[10] == value['cold']['output_seed']
+      record = dict(value['cold'], mode='warm', input_seed_sha256=child[10]['sha256'])
+    child[6].write_text(json.dumps({'study': value['study'], 'result': record}))
+    return dict(value['monitor'], mode=mode)
+  monkeypatch.setattr(supervisor, 'supervise', supervise)
+  monkeypatch.setattr(supervisor, 'wait_for_warm_headroom', lambda *args, **kwargs:
+      {'status': 'warm_headroom_observed'})
+  monkeypatch.setattr(supervisor.study_cache, 'compare_pair', lambda *args: {'scope': 'test'})
+  kwargs = dict(confirm_disconnected=True)
+  out = supervisor.run_pair(lambda: True, root, data, 'input-test', 'c' * 64, 114,
+                            save_cold_only=True, **kwargs)
+  assert out['state'] == 'candidate_cold_checkpoint_saved'
+  assert calls == ['cold']
+  assert out['warm_build_attempted'] is False
+  assert not list(base.glob('pair-*'))
+  digest = out['checkpoint_receipt_sha256']
+  out = supervisor.run_pair(lambda: True, root, data, 'input-test', 'c' * 64, 114,
+                            resume_cold=digest, **kwargs)
+  assert calls == ['cold', 'warm']
+  assert out['state'] == 'candidate_cache_pair_complete' and out['cold_rebuilt'] is False
+  assert out['cold_checkpoint_host_memory']['before']['MemAvailable_bytes'] == supervisor.START_MIN
+  assert out['comparison']['same_session'] is False
+  assert out['comparison']['controlled_performance_comparison'] is False
+  assert not out['production_activation_allowed'] and not out['gpu_parity_verified']
+  assert not list(base.glob('pair-*'))

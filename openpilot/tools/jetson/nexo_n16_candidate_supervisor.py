@@ -8,8 +8,10 @@ acceptance. No automatic scheduling or retry.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import fcntl
+import hashlib
 import json
 import multiprocessing
 import os
@@ -35,6 +37,13 @@ DISK_FLOOR = 1536 << 20
 MAX_BASELINE_DIFFERENCE = 32 << 20
 WARM_STABLE_SAMPLES = 3
 PAIR_REPORT = 'last-candidate-pair.json'
+COLD_CHECKPOINT = 'cold-checkpoint'
+CHECKPOINT_META = 'receipt.json'
+MEMORY_ATTRIBUTION_FIELDS = ('MemTotal', 'MemAvailable', 'MemFree', 'Cached', 'Buffers',
+    'Active(anon)', 'Inactive(anon)', 'Active(file)', 'Inactive(file)', 'AnonPages',
+    'Mapped', 'Shmem', 'Slab', 'SReclaimable', 'SUnreclaim', 'KernelStack',
+    'PageTables', 'VmallocUsed', 'Unevictable', 'Mlocked', 'Dirty', 'Writeback',
+    'CmaTotal', 'CmaFree', 'SwapTotal', 'SwapFree')
 
 
 def available():
@@ -263,11 +272,142 @@ def research_paths(data, root, folder):
   return base, directory
 
 
-def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=False):
-  """One selected candidate; all temporary graphs/plans/cache bytes removed."""
+def memory_attribution():
+  """Shared host RAM observations only; never attribute a delta to CUDA."""
+  return meminfo_bytes(fields=MEMORY_ATTRIBUTION_FIELDS)
+
+
+def boot_id():
+  return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def install_identity(release, config):
+  import re
+  commit = (release / 'SOURCE_COMMIT').read_text().strip()
+  if re.fullmatch(r'[0-9a-f]{40}', commit) is None:
+    raise ValueError('Invalid installed source identity')
+  return {'source_commit': commit, 'config_sha256': hashlib.sha256(config).hexdigest(),
+          'kernel_release': os.uname().release}
+
+
+def validate_cold(study, cold, monitor):
+  expected = study_cache.binding(study)
+  if (cold.get('binding') != expected or cold.get('mode') != 'cold'
+      or cold.get('accepted') is not True or cold.get('candidate_build_completed') is not True
+      or cold.get('input_seed_sha256') is not None
+      or cold.get('production_activation_allowed') is not False):
+    raise ValueError('Invalid cold checkpoint build evidence')
+  study_cache.validate_seed(study, cold.get('output_seed'))
+  initial, minimum = monitor.get('initial_available_bytes'), monitor.get('minimum_available_bytes')
+  if (monitor.get('binding') != expected or monitor.get('mode') != 'cold'
+      or monitor.get('complete') is not True or monitor.get('guard_passed') is not True
+      or type(monitor.get('samples')) is not int or monitor['samples'] < 2
+      or type(initial) is not int or initial < START_MIN or type(minimum) is not int
+      or not RUNTIME_FLOOR <= minimum <= initial
+      or type(monitor.get('elapsed_ms')) is not int or monitor['elapsed_ms'] <= 0):
+    raise ValueError('Invalid cold checkpoint independent monitor')
+
+
+@contextmanager
+def checkpoint_file(directory, name, limit):
+  """Owner-only, bounded, regular files; never follow a symlink or FIFO."""
+  fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+  with os.fdopen(fd, 'rb') as stream:
+    st = os.fstat(stream.fileno())
+    if (not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600
+        or st.st_uid != os.getuid() or st.st_gid != os.getgid() or st.st_nlink != 1
+        or st.st_dev != directory.stat().st_dev or not 0 < st.st_size <= limit):
+      raise ValueError('Unsafe private checkpoint file')
+    yield stream
+
+
+def sync_directory(path):
+  fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+  try:
+    os.fsync(fd)
+  finally:
+    os.close(fd)
+
+
+def save_cold_checkpoint(base, source, study, cold, monitor, installation, folder, *, host_memory=None):
+  """One explicit local slot. Atomic publication; no plan or graph retained."""
+  from openpilot.tools.jetson.carrot_external_donor_seed import copy_verified
+  validate_cold(study, cold, monitor)
+  target = base / COLD_CHECKPOINT
+  if target.exists() or target.is_symlink():
+    raise FileExistsError('Cold checkpoint already exists; do not repeat cold')
+  receipt = {'schema': 1, 'installation': installation, 'input': folder,
+             'boot_id': boot_id(), 'study': study, 'cold': cold, 'monitor': monitor,
+             'host_memory': host_memory if host_memory is not None else {},
+             'production_activation_allowed': False}
+  raw = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
+  if len(raw) > study_cache.MAX_MANIFEST:
+    raise ValueError('Oversized cold checkpoint receipt')
+  stage = Path(tempfile.mkdtemp(prefix='.cold-checkpoint-', dir=base))
+  try:
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+      if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        raise ValueError('Invalid cold cache source')
+      copy_verified(stream, stage / study_cache.NAME, cold['output_seed'])
+    with (stage / CHECKPOINT_META).open('xb') as stream:
+      stream.write(raw)
+    for name in (study_cache.NAME, CHECKPOINT_META):
+      file = stage / name
+      file.chmod(0o600)
+      with file.open('rb') as stream:
+        os.fsync(stream.fileno())
+    sync_directory(stage)
+    os.rename(stage, target)
+    sync_directory(base)
+  finally:
+    if stage.exists():
+      shutil.rmtree(stage)
+  return hashlib.sha256(raw).hexdigest()
+
+
+def load_cold_checkpoint(base, directory, pin, index, installation, folder, receipt_sha, scratch):
+  """Revalidate exact provenance and copy the pinned seed into disposable scratch."""
+  from openpilot.tools.jetson.carrot_external_donor_seed import copy_verified
+  if not study_cache.valid_sha(receipt_sha):
+    raise ValueError('Explicit cold checkpoint receipt SHA256 required')
+  target = base / COLD_CHECKPOINT
+  st = target.lstat()
+  if (not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700
+      or st.st_uid != os.getuid() or st.st_gid != os.getgid()
+      or st.st_dev != base.stat().st_dev
+      or set(p.name for p in target.iterdir()) != {CHECKPOINT_META, study_cache.NAME}):
+    raise ValueError('Unsafe private checkpoint directory')
+  with checkpoint_file(target, CHECKPOINT_META, study_cache.MAX_MANIFEST) as stream:
+    raw = stream.read(study_cache.MAX_MANIFEST + 1)
+  if len(raw) > study_cache.MAX_MANIFEST or hashlib.sha256(raw).hexdigest() != receipt_sha:
+    raise ValueError('Cold checkpoint receipt SHA256 mismatch')
+  receipt = json.loads(raw)
+  if (receipt.get('schema') != 1 or receipt.get('installation') != installation
+      or receipt.get('input') != folder or receipt.get('production_activation_allowed') is not False
+      or not isinstance(receipt.get('boot_id'), str) or not receipt['boot_id']
+      or not isinstance(receipt.get('host_memory'), dict)):
+    raise ValueError('Cold checkpoint installation or input mismatch')
+  study = study_cache.prepare(directory, pin, index, receipt['study']['runtime'])
+  if study != receipt['study']:
+    raise ValueError('Cold checkpoint study mismatch')
+  cold, monitor = receipt['cold'], receipt['monitor']
+  validate_cold(study, cold, monitor)
+  with checkpoint_file(target, study_cache.NAME, study_cache.MAX_BYTES) as stream:
+    copy_verified(stream, scratch, cold['output_seed'])
+  return receipt
+
+
+def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=False,
+             save_cold_only=False, resume_cold=None):
+  """Default matched pair, or explicit split private cold checkpoint and warm resume."""
   import re
   from openpilot.tools.jetson.carrot_external_stage import protected_data
   from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
+  if type(save_cold_only) is not bool or (save_cold_only and resume_cold is not None):
+    raise ValueError('Select exactly one checkpoint operation')
+  if resume_cold is not None and not study_cache.valid_sha(resume_cold):
+    raise ValueError('Explicit cold checkpoint receipt SHA256 required')
   if confirm_disconnected is not True:
     raise ValueError('Explicit physically disconnected bench confirmation required')
   if not re.fullmatch(r'input-[A-Za-z0-9_-]{1,60}', folder):
@@ -291,6 +431,9 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
       raise ValueError('Unsafe shared lock')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     base, directory = research_paths(data, root, folder)
+    installation = install_identity(release, config) if save_cold_only or resume_cold is not None else None
+    if save_cold_only and ((base / COLD_CHECKPOINT).exists() or (base / COLD_CHECKPOINT).is_symlink()):
+      raise FileExistsError('Cold checkpoint already exists; do not repeat cold')
     report, _ = study_cache.read_inventory(directory, pin)
     if type(index) is not int or sum(row['index'] == index for row in report['candidates']) != 1:
       raise ValueError('Select one reviewed candidate index')
@@ -310,15 +453,30 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
               'input': folder, 'inventory_sha256': pin,
               'production_activation_allowed': False, 'vehicle_control_enabled': False,
               'full_build_memory_savings_proven': False, 'gpu_parity_verified': False,
-              'retry_automatically': False, 'private_report': str(report_path)}
+              'retry_automatically': False, 'private_report': str(report_path),
+              'split_session': save_cold_only or resume_cold is not None,
+              'cuda_peak_measured': False, 'memory_retention_cause_proven': False}
     try:
       lease.start()
-      result['phase'] = 'cold_build'
+      result['phase'] = 'checkpoint_load' if resume_cold is not None else 'cold_build'
+      result['host_memory_before'] = memory_attribution()
       save_json(report_path, result)
       with tempfile.TemporaryDirectory(prefix='pair-', dir=base) as tmp:
         work = Path(tmp)
         records, monitors = {}, {}
-        for mode in ('cold', 'warm'):
+        seed_path = work / 'cold' / study_cache.NAME
+        modes = ('cold',) if save_cold_only else ('cold', 'warm')
+        if resume_cold is not None:
+          seed_path = work / study_cache.NAME
+          saved = load_cold_checkpoint(base, directory, pin, index, installation, folder, resume_cold, seed_path)
+          study = saved['study']
+          records['cold'], monitors['cold'] = saved['cold'], saved['monitor']
+          result.update(study=study, cold=records['cold'], monitors=dict(monitors),
+                        checkpoint_receipt_sha256=resume_cold,
+                        same_boot=saved['boot_id'] == boot_id(), cold_rebuilt=False,
+                        cold_checkpoint_host_memory=saved['host_memory'])
+          modes = ('warm',)
+        for mode in modes:
           if mode == 'warm':
             result['phase'] = 'warm_recovery'
             save_json(report_path, result)
@@ -336,7 +494,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           permission.set()
           output = work / (mode + '.json')
           child = ctx.Process(target=worker, args=(os.getpid(), release, directory, pin, index,
-              work / mode, output, runtime, permission, work / 'cold' / study_cache.NAME if seed else None, seed))
+              work / mode, output, runtime, permission, seed_path if seed else None, seed))
           try:
             monitor = supervise(child, lambda: lease.allowed() and unchanged(), available, disk_ok,
                 None, mode, baseline=monitors['cold']['initial_available_bytes'] if mode == 'warm' else None)
@@ -359,28 +517,52 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           result.update(study=study, monitors=dict(monitors))
           result[mode] = record
           result['phase'] = mode + '_complete'
+          result[mode + '_host_memory_after_worker_exit'] = memory_attribution()
           save_json(report_path, result)
-        result['phase'] = 'comparison'
-        comparison = study_cache.compare_pair(study, records['cold'], records['warm'],
-                                               monitors['cold'], monitors['warm'])
-        result.update(state='candidate_cache_pair_complete', comparison=comparison)
+        if save_cold_only:
+          result['phase'] = 'checkpoint_save'
+          if not (lease.allowed() and unchanged() and disk_ok() and available() >= RUNTIME_FLOOR
+                  and live() is True and lease.allowed() and unchanged()):
+            raise RuntimeError('Cold checkpoint final guard denied')
+          digest = save_cold_checkpoint(base, seed_path, study, records['cold'], monitors['cold'],
+                                        installation, folder, host_memory={
+                                          'before': result['host_memory_before'],
+                                          'after_worker_exit': result['cold_host_memory_after_worker_exit']})
+          result.update(state='candidate_cold_checkpoint_saved', phase='cold_checkpoint_saved',
+                        checkpoint_receipt_sha256=digest, warm_build_attempted=False, cold_rebuilt=True)
+        else:
+          result['phase'] = 'comparison'
+          comparison = study_cache.compare_pair(study, records['cold'], records['warm'],
+                                                 monitors['cold'], monitors['warm'])
+          if resume_cold is not None:
+            comparison.update(scope='single_candidate_split_session', same_session=False,
+                              same_boot=result['same_boot'], controlled_performance_comparison=False)
+          result.update(state='candidate_cache_pair_complete', comparison=comparison)
     except Exception as error:
       result.update(state='failed', error=f'{type(error).__name__}: {error}'[:600])
       result.setdefault('failure_code', result['phase'] + '_failed')
     finally:
       lease_valid = lease.allowed()
       stopped = lease.close()
-    if result['state'] == 'candidate_cache_pair_complete':
+    if result['state'] in ('candidate_cache_pair_complete', 'candidate_cold_checkpoint_saved'):
+      cold_saved = result['state'] == 'candidate_cold_checkpoint_saved'
       result['phase'] = 'final_guard'
       try:
         if not (lease_valid and stopped and unchanged() and live() is True
                 and available() >= RUNTIME_FLOOR and disk_ok()):
           raise RuntimeError('Final live guard or resource check failed')
-        result['phase'] = 'complete'
+        result['phase'] = 'cold_checkpoint_saved' if cold_saved else 'complete'
       except Exception as error:
         result.update(state='failed', failure_code='final_guard_failed',
                       error=f'{type(error).__name__}: {error}'[:600])
         result.pop('comparison', None)
+        if cold_saved:
+          # Only the checkpoint just created under this trial's exclusive lock.
+          # Never remove a preexisting checkpoint during a resume or failed admission.
+          result.pop('checkpoint_receipt_sha256', None)
+          shutil.rmtree(base / COLD_CHECKPOINT)
+          sync_directory(base)
+    result['host_memory_final'] = memory_attribution()
     try:
       save_json(report_path, result)
     except (OSError, ValueError) as error:
@@ -398,6 +580,9 @@ def main():
   parser.add_argument('--input', required=True, help='Private input-* directory on protected DATA')
   parser.add_argument('--inventory-sha256', required=True)
   parser.add_argument('--index', required=True, type=int)
+  group = parser.add_mutually_exclusive_group()
+  group.add_argument('--save-cold-only', action='store_true', help='Explicitly save one private cold checkpoint')
+  group.add_argument('--resume-cold', metavar='RECEIPT_SHA256', help='Explicit warm-only resume of pinned local cold checkpoint')
   parser.add_argument('--confirm-disconnected', action='store_true')
   args = parser.parse_args()
   from openpilot.tools.jetson.protected_install import ROOT, DATA
@@ -407,11 +592,12 @@ def main():
   previous = signal.signal(signal.SIGTERM, interrupt)
   try:
     result = run_pair(CommaGuard(args.comma_ssh, args.identity_file, ROOT), ROOT, DATA,
-                      args.input, args.inventory_sha256, args.index, confirm_disconnected=args.confirm_disconnected)
+                      args.input, args.inventory_sha256, args.index, confirm_disconnected=args.confirm_disconnected,
+                      save_cold_only=args.save_cold_only, resume_cold=args.resume_cold)
   finally:
     signal.signal(signal.SIGTERM, previous)
   print(json.dumps(result, ensure_ascii=False, indent=2))
-  return 0 if result['state'] == 'candidate_cache_pair_complete' else 1
+  return 0 if result['state'] in ('candidate_cache_pair_complete', 'candidate_cold_checkpoint_saved') else 1
 
 
 if __name__ == '__main__':
