@@ -28,7 +28,22 @@ PROFILE = {'fp16': True, 'strongly_typed': False, 'optimization_level': 3,
 SHA = re.compile(r'[a-f0-9]{64}')
 MAX_MANIFEST = 256 << 10
 MAX_PLAN = 64 << 20
-MAX_REBOOT_MEMORY_DRIFT = 16 << 10  # Observed on the same Orin across a reboot.
+# Private research pre-admission only, not a native TensorRT guarantee.
+# A 1 MiB ceiling bounds the boot-dependent shared RAM observation; it is
+# independent of the 6.5 GiB/2 GiB reserve and the 32 MiB comparison gate.
+MAX_REBOOT_MEMORY_DRIFT = 1 << 20
+ORIN_NANO_MODEL = 'NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super'
+HARDWARE_FIELDS = ('device', 'device_model', 'multiprocessors')
+SOFTWARE_FIELDS = ('trt_version', 'l4t_package', 'cuda_runtime', 'cuda_driver')
+
+
+def reported_memory_class(runtime):
+  """Recognize the reviewed 8 GiB-class Orin configuration, not a board serial."""
+  total = runtime['device_memory_bytes']
+  if (runtime['device'] == 'Orin-sm87' and runtime['device_model'] == ORIN_NANO_MODEL
+      and runtime['multiprocessors'] == 8 and (7 << 30) <= total <= (8 << 30)):
+    return 'reviewed_orin_nano_8g_class'
+  return None
 
 
 def valid_sha(value):
@@ -61,9 +76,19 @@ def runtime_compatibility(expected, actual, *, reboot_memory_totals=None):
       and len(reboot_memory_totals) == 2
       and all(type(value) is int and value > 0 for value in reboot_memory_totals)
       and tuple(reboot_memory_totals) == (expected['device_memory_bytes'], actual['device_memory_bytes']))
-  drift = (set(differences) == {'device_memory_bytes'} and corroborated
-           and 0 < abs(delta) <= MAX_REBOOT_MEMORY_DRIFT and delta % 4096 == 0)
+  hardware_match = all(expected[k] == actual[k] for k in HARDWARE_FIELDS)
+  software_match = all(expected[k] == actual[k] for k in SOFTWARE_FIELDS)
+  saved_class, current_class = reported_memory_class(expected), reported_memory_class(actual)
+  class_match = saved_class is not None and saved_class == current_class
+  aligned = all(r['device_memory_bytes'] % 4096 == 0 for r in (expected, actual))
+  drift = (set(differences) == {'device_memory_bytes'} and hardware_match and software_match
+           and class_match and corroborated and aligned and 0 < abs(delta) <= MAX_REBOOT_MEMORY_DRIFT)
   return {'compatible': not differences or drift, 'exact_match': not differences,
+          'classification': ('exact_runtime' if not differences else
+                             'corroborated_boot_memory_variation' if drift else 'incompatible'),
+          'hardware_descriptors_match': hardware_match, 'software_versions_match': software_match,
+          'saved_reported_memory_class': saved_class, 'current_reported_memory_class': current_class,
+          'memory_class_match': class_match, 'page_aligned_memory_totals': aligned,
           'reboot_memory_drift_allowed': drift, 'differences': differences,
           'expected_runtime': expected, 'actual_runtime': actual,
           'device_memory_delta_bytes': delta, 'maximum_reboot_memory_delta_bytes': MAX_REBOOT_MEMORY_DRIFT,

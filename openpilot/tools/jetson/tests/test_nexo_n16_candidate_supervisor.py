@@ -405,3 +405,48 @@ def test_reviewed_predecessor_checkpoint_reuses_original_receipt_and_seed(cold_c
       dict(current, kernel_release='changed'))
   assert not supervisor.checkpoint_installation_compatible(
       dict(receipt['installation'], source_commit='d' * 40), current)
+
+
+def test_board_fingerprint_is_local_and_rejects_unavailable_or_invalid(tmp_path, monkeypatch):
+  serial = tmp_path / 'serial-number'
+  assert supervisor.board_fingerprint(serial) is None
+  serial.write_bytes(b'000000000000\x00')
+  assert supervisor.board_fingerprint(serial) is None
+  serial.write_bytes(b'test-board-123456\x00')
+  fingerprint = supervisor.board_fingerprint(serial)
+  assert supervisor.study_cache.valid_sha(fingerprint) and 'test-board' not in fingerprint
+  monkeypatch.setattr(supervisor, 'board_fingerprint', lambda: fingerprint)
+  assert supervisor.checkpoint_board_status({'board_fingerprint_sha256': fingerprint}) == 'matched'
+  assert supervisor.checkpoint_board_status({}) == 'legacy_unrecorded'
+  assert supervisor.checkpoint_board_status({'board_fingerprint_sha256': None}) == 'unavailable_at_cold'
+  with pytest.raises(ValueError, match='board fingerprint mismatch'):
+    supervisor.checkpoint_board_status({'board_fingerprint_sha256': 'f' * 64})
+  monkeypatch.setattr(supervisor, 'board_fingerprint', lambda: None)
+  with pytest.raises(ValueError, match='board fingerprint mismatch'):
+    supervisor.checkpoint_board_status({'board_fingerprint_sha256': fingerprint})
+
+
+def test_cross_boot_memory_requires_independent_saved_and_live_totals():
+  total, current = 7990009856, 7989985280
+  receipt = {'installation': {'source_commit': supervisor.CHECKPOINT_PREDECESSOR},
+             'study': {'runtime': {'device_memory_bytes': total}},
+             'host_memory': {'before': {'MemTotal_bytes': total},
+                             'after_worker_exit': {'MemTotal_bytes': total}}}
+  assert supervisor.checkpoint_reboot_memtotal(receipt, 'legacy_unrecorded') == total
+  assert supervisor.checkpoint_reboot_memtotal(receipt, 'matched') == total
+  assert supervisor.checkpoint_reboot_memtotal(receipt, 'unavailable_at_cold') is None
+  assert supervisor.checkpoint_reboot_memtotal(
+      dict(receipt, installation={'source_commit': 'a' * 40}), 'legacy_unrecorded') is None
+  assert supervisor.checkpoint_reboot_memtotal(
+      dict(receipt, host_memory={'before': {'MemTotal_bytes': total}}), 'matched') is None
+  sample = {'MemTotal_bytes': current}
+  recovery = {'first_sample': sample, 'last_sample': sample}
+  assert supervisor.supervisor_reboot_totals(total, sample, recovery) == (total, current)
+  with pytest.raises(ValueError, match='Inconsistent supervisor'):
+    supervisor.supervisor_reboot_totals(total, sample, dict(recovery, last_sample={'MemTotal_bytes': total}))
+  assert supervisor.supervisor_reboot_totals(None, sample, {}) is None
+
+
+def test_reviewed_checkpoint_from_second_predecessor_is_admitted(cold_checkpoint):
+  saved = dict(cold_checkpoint['install'], source_commit='ae529666135676f84e5d6f060516acbd864aaf29')
+  assert supervisor.checkpoint_installation_compatible(saved, cold_checkpoint['install'])

@@ -41,6 +41,8 @@ COLD_CHECKPOINT = 'cold-checkpoint'
 CHECKPOINT_META = 'receipt.json'
 # Reviewed schema-1 predecessor: same pinned vendor/profile and seed format.
 CHECKPOINT_PREDECESSOR = 'f65af65b5b20e0fc6d3d148af82f2f70b4348280'
+REVIEWED_CHECKPOINT_PREDECESSORS = frozenset((CHECKPOINT_PREDECESSOR,
+    'ae529666135676f84e5d6f060516acbd864aaf29'))
 MEMORY_ATTRIBUTION_FIELDS = ('MemTotal', 'MemAvailable', 'MemFree', 'Cached', 'Buffers',
     'Active(anon)', 'Inactive(anon)', 'Active(file)', 'Inactive(file)', 'AnonPages',
     'Mapped', 'Shmem', 'Slab', 'SReclaimable', 'SUnreclaim', 'KernelStack',
@@ -225,7 +227,7 @@ def supervise(child, check, sample, disk_ok, expected, mode, *, clock=time.monot
 
 
 def worker(parent, release, directory, pin, index, stage, output, runtime, permission, seed_path, seed,
-           reboot_saved_memtotal=None):
+           reboot_memory_totals=None):
   child_session(parent)
   os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
   os.nice(5)
@@ -241,10 +243,12 @@ def worker(parent, release, directory, pin, index, stage, output, runtime, permi
   expected = actual if runtime is None else runtime
   study = study_cache.prepare(directory, pin, index, expected)
   totals = None
-  if reboot_saved_memtotal is not None:
+  if reboot_memory_totals is not None:
     if seed is None:
       raise ValueError('Reboot memory exception requires a private warm seed')
-    totals = (reboot_saved_memtotal, meminfo_bytes().get('MemTotal_bytes'))
+    totals = (reboot_memory_totals[0], meminfo_bytes().get('MemTotal_bytes'))
+    if totals != reboot_memory_totals:
+      raise ValueError('Host MemTotal changed between supervisor and worker; no cold fallback')
   admission = study_cache.runtime_compatibility(expected, actual, reboot_memory_totals=totals)
   save_json(output.with_suffix('.runtime.json'), admission)
   if admission['compatible'] is not True:
@@ -342,6 +346,62 @@ def sync_directory(path):
     os.close(fd)
 
 
+def board_fingerprint(path=Path('/proc/device-tree/serial-number')):
+  """Best-effort stable local board evidence; never expose the raw serial."""
+  try:
+    with path.open('rb') as stream:
+      serial = stream.read(257)
+  except OSError:
+    return None
+  if len(serial) > 256:
+    return None
+  serial = serial.rstrip(b'\x00').strip()
+  if (not 8 <= len(serial) <= 128 or not all(32 < c < 127 for c in serial)
+      or len(set(serial)) == 1 or serial.lower() in (b'unknown', b'notavailable', b'0123456789')):
+    return None
+  return hashlib.sha256(b'nexo-jetson-board-v1\x00' + serial).hexdigest()
+
+
+def checkpoint_board_status(receipt):
+  """Legacy pins cannot retroactively prove a unique board identity."""
+  if 'board_fingerprint_sha256' not in receipt:
+    return 'legacy_unrecorded'
+  saved = receipt['board_fingerprint_sha256']
+  if saved is None:
+    return 'unavailable_at_cold'
+  if not study_cache.valid_sha(saved) or board_fingerprint() != saved:
+    raise ValueError('Cold checkpoint board fingerprint mismatch or unavailable')
+  return 'matched'
+
+
+def checkpoint_reboot_memtotal(receipt, board_status):
+  """Require the saved pre/post-worker totals to agree with the pinned CUDA total."""
+  if board_status != 'matched' and not (board_status == 'legacy_unrecorded'
+      and receipt['installation']['source_commit'] in REVIEWED_CHECKPOINT_PREDECESSORS):
+    return None
+  memory = receipt['host_memory']
+  before, after = memory.get('before'), memory.get('after_worker_exit')
+  if not isinstance(before, dict) or not isinstance(after, dict):
+    return None
+  total = receipt['study']['runtime'].get('device_memory_bytes')
+  if (type(total) is int and total > 0 and before.get('MemTotal_bytes') == total
+      and after.get('MemTotal_bytes') == total):
+    return total
+  return None
+
+
+def supervisor_reboot_totals(saved_total, before, recovery):
+  """Independent host observations must agree across the warm recovery gate."""
+  if saved_total is None:
+    return None
+  first, last = recovery.get('first_sample', {}), recovery.get('last_sample', {})
+  current = before.get('MemTotal_bytes')
+  if (type(current) is not int or current <= 0
+      or first.get('MemTotal_bytes') != current or last.get('MemTotal_bytes') != current):
+    raise ValueError('Inconsistent supervisor MemTotal evidence; no cold fallback')
+  return (saved_total, current)
+
+
 def save_cold_checkpoint(base, source, study, cold, monitor, installation, folder, *, host_memory=None):
   """One explicit local slot. Atomic publication; no plan or graph retained."""
   from openpilot.tools.jetson.carrot_external_donor_seed import copy_verified
@@ -350,7 +410,8 @@ def save_cold_checkpoint(base, source, study, cold, monitor, installation, folde
   if target.exists() or target.is_symlink():
     raise FileExistsError('Cold checkpoint already exists; do not repeat cold')
   receipt = {'schema': 1, 'installation': installation, 'input': folder,
-             'boot_id': boot_id(), 'study': study, 'cold': cold, 'monitor': monitor,
+             'boot_id': boot_id(), 'board_fingerprint_sha256': board_fingerprint(),
+             'study': study, 'cold': cold, 'monitor': monitor,
              'host_memory': host_memory if host_memory is not None else {},
              'production_activation_allowed': False}
   raw = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
@@ -388,7 +449,7 @@ def checkpoint_installation_compatible(saved, current):
     return False
   if saved == current:
     return True
-  return (saved['source_commit'] == CHECKPOINT_PREDECESSOR
+  return (saved['source_commit'] in REVIEWED_CHECKPOINT_PREDECESSORS
           and isinstance(current['source_commit'], str)
           and len(current['source_commit']) == 40
           and all(c in '0123456789abcdef' for c in current['source_commit'])
@@ -418,6 +479,7 @@ def load_cold_checkpoint(base, directory, pin, index, installation, folder, rece
       or not isinstance(receipt.get('boot_id'), str) or not receipt['boot_id']
       or not isinstance(receipt.get('host_memory'), dict)):
     raise ValueError('Cold checkpoint installation or input mismatch')
+  checkpoint_board_status(receipt)
   study = study_cache.prepare(directory, pin, index, receipt['study']['runtime'])
   if study != receipt['study']:
     raise ValueError('Cold checkpoint study mismatch')
@@ -495,6 +557,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
         work = Path(tmp)
         records, monitors = {}, {}
         reboot_saved_memtotal = None
+        reboot_memory_totals = None
         seed_path = work / 'cold' / study_cache.NAME
         modes = ('cold',) if save_cold_only else ('cold', 'warm')
         if resume_cold is not None:
@@ -509,12 +572,11 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
                         checkpoint_source_commit=saved['installation']['source_commit'],
                         current_source_commit=installation['source_commit'],
                         checkpoint_source_migrated=saved['installation'] != installation)
+          board_status = checkpoint_board_status(saved)
+          result['checkpoint_board_identity'] = board_status
+          result['unique_board_identity_verified'] = board_status == 'matched'
           if not result['same_boot']:
-            before = saved['host_memory'].get('before', {})
-            if isinstance(before, dict):
-              value = before.get('MemTotal_bytes')
-              if type(value) is int and value > 0:
-                reboot_saved_memtotal = value
+            reboot_saved_memtotal = checkpoint_reboot_memtotal(saved, board_status)
           modes = ('warm',)
         for mode in modes:
           if mode == 'warm':
@@ -527,6 +589,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
             if recovery['status'] != 'warm_headroom_observed':
               result['failure_code'] = recovery['status']
               raise RuntimeError('Warm phase comparable headroom not observed: ' + recovery['status'])
+            reboot_memory_totals = supervisor_reboot_totals(reboot_saved_memtotal, result['host_memory_before'], recovery)
           result['phase'] = mode + '_build'
           seed = records['cold']['output_seed'] if mode == 'warm' else None
           runtime = study['runtime'] if mode == 'warm' else None
@@ -535,7 +598,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           output = work / (mode + '.json')
           child = ctx.Process(target=worker, args=(os.getpid(), release, directory, pin, index,
               work / mode, output, runtime, permission, seed_path if seed else None, seed,
-              reboot_saved_memtotal if mode == 'warm' else None))
+              reboot_memory_totals if mode == 'warm' else None))
           try:
             monitor = supervise(child, lambda: lease.allowed() and unchanged(), available, disk_ok,
                 None, mode, baseline=monitors['cold']['initial_available_bytes'] if mode == 'warm' else None)
@@ -562,11 +625,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           if admission is not None or (mode == 'warm' and reboot_saved_memtotal is not None):
             if not isinstance(admission, dict):
               raise ValueError('Missing runtime admission evidence')
-            totals = None
-            if mode == 'warm' and reboot_saved_memtotal is not None:
-              observed = admission.get('host_memtotal_bytes')
-              if isinstance(observed, list) and len(observed) == 2:
-                totals = (reboot_saved_memtotal, observed[1])
+            totals = reboot_memory_totals if mode == 'warm' else None
             verified = study_cache.runtime_compatibility(study['runtime'], admission.get('actual_runtime'),
                                                          reboot_memory_totals=totals)
             if (verified != admission or verified['compatible'] is not True
