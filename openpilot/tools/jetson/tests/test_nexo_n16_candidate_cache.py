@@ -156,3 +156,47 @@ def test_wrong_seed_binding_and_bytes(prepared, fake_worker, tmp_path):
   with pytest.raises(ValueError, match='SHA256 mismatch'):
     run_candidate(prepared, fake_worker, tmp_path / 'badbytes', seed_path=path, seed=seed)
   assert fake_worker[1] == ['cold']
+
+
+def test_reboot_memory_drift_requires_exact_other_fields_and_host_corroboration():
+  expected = dict(RUNTIME, device_memory_bytes=7990009856)
+  actual = dict(expected, device_memory_bytes=7989993472)
+  totals = (7990009856, 7989993472)
+  out = cache.runtime_compatibility(expected, actual, reboot_memory_totals=totals)
+  assert out['compatible'] and not out['exact_match']
+  assert out['reboot_memory_drift_allowed'] and out['native_cache_acceptance_required']
+  assert out['device_memory_delta_bytes'] == -16384
+  assert out['actual_runtime'] == actual and out['expected_runtime'] == expected
+  assert not cache.runtime_compatibility(expected, actual)['compatible']
+  assert not cache.runtime_compatibility(expected, actual, reboot_memory_totals=(totals[0], totals[0]))['compatible']
+  for key, value in (('cuda_driver', 12070), ('cuda_runtime', 12090), ('multiprocessors', 16),
+                     ('device_model', 'another Orin'), ('l4t_package', '36.4.7-other')):
+    assert not cache.runtime_compatibility(expected, dict(actual, **{key: value}),
+                                           reboot_memory_totals=totals)['compatible']
+  for delta in (-20480, 20480, -16385, -1, -(1 << 30)):
+    changed = dict(expected, device_memory_bytes=totals[0] + delta)
+    assert not cache.runtime_compatibility(expected, changed,
+        reboot_memory_totals=(totals[0], changed['device_memory_bytes']))['compatible']
+  assert cache.runtime_compatibility(expected, expected)['exact_match']
+
+
+def test_warm_uses_unchanged_provenance_with_measured_reboot_drift(prepared, fake_worker, tmp_path):
+  _, study = prepared
+  cold_stage = tmp_path / 'cold'
+  cold = run_candidate(prepared, fake_worker, cold_stage)
+  current = dict(RUNTIME, device_memory_bytes=RUNTIME['device_memory_bytes'] - (16 << 10))
+  totals = (RUNTIME['device_memory_bytes'], current['device_memory_bytes'])
+  with pytest.raises(ValueError, match='runtime mismatch'):
+    run_candidate(prepared, fake_worker, tmp_path / 'blocked', runtime=lambda: current,
+                  seed_path=cold_stage / cache.NAME, seed=cold['output_seed'])
+  with pytest.raises(ValueError, match='private warm seed'):
+    run_candidate(prepared, fake_worker, tmp_path / 'blocked-cold', runtime=lambda: current,
+                  reboot_memory_totals=totals)
+  warm = run_candidate(prepared, fake_worker, tmp_path / 'warm', runtime=lambda: current,
+                       seed_path=cold_stage / cache.NAME, seed=cold['output_seed'], reboot_memory_totals=totals)
+  assert fake_worker[1] == ['cold', 'warm']
+  assert warm['binding'] == cold['binding']
+  assert warm['input_seed_sha256'] == cold['output_seed']['sha256']
+  assert warm['runtime_admission']['actual_runtime'] == current
+  assert warm['runtime_admission']['reboot_memory_drift_allowed'] is True
+  assert warm['production_activation_allowed'] is False

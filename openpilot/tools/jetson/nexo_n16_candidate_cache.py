@@ -28,6 +28,7 @@ PROFILE = {'fp16': True, 'strongly_typed': False, 'optimization_level': 3,
 SHA = re.compile(r'[a-f0-9]{64}')
 MAX_MANIFEST = 256 << 10
 MAX_PLAN = 64 << 20
+MAX_REBOOT_MEMORY_DRIFT = 16 << 10  # Observed on the same Orin across a reboot.
 
 
 def valid_sha(value):
@@ -42,6 +43,33 @@ def runtime_contract(runtime):
       or any(type(runtime[k]) is not int or runtime[k] <= 0 for k in RUNTIME_FIELDS[4:])):
     raise ValueError('Incomplete or incompatible Orin runtime identity')
   return dict(runtime)
+
+
+def runtime_compatibility(expected, actual, *, reboot_memory_totals=None):
+  """Preserve the seed's identity; admit only measured, corroborated reboot drift.
+
+  Exact identity remains the default. The caller may supply host MemTotal
+  measurements only for an authenticated private checkpoint from a different
+  boot. Native TRT strict attachment remains independently mandatory.
+  """
+  expected = runtime_contract(expected)
+  actual = runtime_contract(actual)
+  differences = {key: {'expected': expected[key], 'actual': actual[key]}
+                 for key in RUNTIME_FIELDS if expected[key] != actual[key]}
+  delta = actual['device_memory_bytes'] - expected['device_memory_bytes']
+  corroborated = (isinstance(reboot_memory_totals, (tuple, list))
+      and len(reboot_memory_totals) == 2
+      and all(type(value) is int and value > 0 for value in reboot_memory_totals)
+      and tuple(reboot_memory_totals) == (expected['device_memory_bytes'], actual['device_memory_bytes']))
+  drift = (set(differences) == {'device_memory_bytes'} and corroborated
+           and 0 < abs(delta) <= MAX_REBOOT_MEMORY_DRIFT and delta % 4096 == 0)
+  return {'compatible': not differences or drift, 'exact_match': not differences,
+          'reboot_memory_drift_allowed': drift, 'differences': differences,
+          'expected_runtime': expected, 'actual_runtime': actual,
+          'device_memory_delta_bytes': delta, 'maximum_reboot_memory_delta_bytes': MAX_REBOOT_MEMORY_DRIFT,
+          'host_memtotal_corroborated': corroborated,
+          'host_memtotal_bytes': list(reboot_memory_totals) if corroborated else None,
+          'native_cache_acceptance_required': True}
 
 
 def read_inventory(directory, pin):
@@ -143,7 +171,8 @@ def exact_candidate_input(source, stage, digest):
     del sys.modules[key]
 
 
-def build_private_candidate(vendor, directory, study, stage, *, guard, sample, runtime, seed_path=None, seed=None):
+def build_private_candidate(vendor, directory, study, stage, *, guard, sample, runtime, seed_path=None, seed=None,
+                            reboot_memory_totals=None):
   """One cold OR warm build in a disposable *externally supervised* worker.
 
   No automatic repeat, engine deserialization, production cache access or
@@ -159,8 +188,11 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
   checked = prepare(directory, study['inventory_sha256'], study['candidate']['index'], study['runtime'])
   if checked != study:
     raise ValueError('Candidate selection changed')
-  if runtime_contract(runtime()) != expected['runtime']:
-    raise ValueError('Orin runtime mismatch; no cold fallback')
+  if reboot_memory_totals is not None and seed is None:
+    raise ValueError('Reboot memory exception requires a private warm seed')
+  admission = runtime_compatibility(expected['runtime'], runtime(), reboot_memory_totals=reboot_memory_totals)
+  if admission['compatible'] is not True:
+    raise ValueError('Orin runtime mismatch; no cold fallback: ' + json.dumps(admission['differences'], sort_keys=True))
   # Hash the loaded donor implementation, not merely its advertised version.
   from openpilot.tools.jetson.nexo_n16_upstream_audit import blob_id, read_bounded
   if (blob_id(read_bounded(Path(vendor.__file__))) != candidates.BUILDER
@@ -216,6 +248,7 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
     return {'binding': expected, 'mode': 'cold' if seed is None else 'warm',
             'accepted': True, 'input_seed_sha256': None if seed is None else seed['sha256'],
             'output_seed': output, 'candidate_build_completed': True,
+            'runtime_admission': admission,
             'tactic_hits_measured': False, 'build_memory_fit_proven': False,
             'production_activation_allowed': False}
   finally:
