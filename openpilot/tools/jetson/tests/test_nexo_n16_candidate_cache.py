@@ -11,8 +11,8 @@ from openpilot.tools.jetson import nexo_n16_seed_candidates as candidates
 from openpilot.tools.jetson import nexo_n16_upstream_audit as audit
 
 RUNTIME = {'device': 'Orin-sm87', 'trt_version': '10.3.0',
-           'device_model': 'test Orin', 'l4t_package': '36.4.7-test',
-           'multiprocessors': 8, 'device_memory_bytes': 7 << 30,
+           'device_model': cache.ORIN_NANO_MODEL, 'l4t_package': '36.4.7-test',
+           'multiprocessors': 8, 'device_memory_bytes': 7990009856,
            'cuda_runtime': 12060, 'cuda_driver': 12060}
 
 
@@ -173,7 +173,7 @@ def test_reboot_memory_drift_requires_exact_other_fields_and_host_corroboration(
                      ('device_model', 'another Orin'), ('l4t_package', '36.4.7-other')):
     assert not cache.runtime_compatibility(expected, dict(actual, **{key: value}),
                                            reboot_memory_totals=totals)['compatible']
-  for delta in (-20480, 20480, -16385, -1, -(1 << 30)):
+  for delta in (-(1 << 20) - 4096, (1 << 20) + 4096, -16385, -1, -(1 << 30)):
     changed = dict(expected, device_memory_bytes=totals[0] + delta)
     assert not cache.runtime_compatibility(expected, changed,
         reboot_memory_totals=(totals[0], changed['device_memory_bytes']))['compatible']
@@ -200,3 +200,48 @@ def test_warm_uses_unchanged_provenance_with_measured_reboot_drift(prepared, fak
   assert warm['runtime_admission']['actual_runtime'] == current
   assert warm['runtime_admission']['reboot_memory_drift_allowed'] is True
   assert warm['production_activation_allowed'] is False
+
+
+@pytest.mark.parametrize('delta', [-4096, -16384, -24576, -32768, -65536, -131072,
+                                  -(1 << 20), 4096, 24576, 1 << 20])
+def test_multiple_observed_and_boundary_reboot_deltas(delta):
+  current = dict(RUNTIME, device_memory_bytes=RUNTIME['device_memory_bytes'] + delta)
+  totals = (RUNTIME['device_memory_bytes'], current['device_memory_bytes'])
+  out = cache.runtime_compatibility(RUNTIME, current, reboot_memory_totals=totals)
+  assert out['compatible'] and out['reboot_memory_drift_allowed']
+  assert out['classification'] == 'corroborated_boot_memory_variation'
+  assert out['hardware_descriptors_match'] and out['software_versions_match']
+  assert out['memory_class_match'] and out['page_aligned_memory_totals']
+  assert out['native_cache_acceptance_required']
+
+
+@pytest.mark.parametrize('changes', [
+  {'device_model': 'Other Orin'}, {'multiprocessors': 16},
+  {'device_memory_bytes': 4 << 30}, {'device_memory_bytes': 16 << 30},
+  {'device_memory_bytes': 7990009857}])
+def test_boot_drift_not_admitted_on_unreviewed_hardware_or_memory_class(changes):
+  saved = dict(RUNTIME, **changes)
+  actual = dict(saved, device_memory_bytes=saved['device_memory_bytes'] - 4096)
+  out = cache.runtime_compatibility(saved, actual,
+      reboot_memory_totals=(saved['device_memory_bytes'], actual['device_memory_bytes']))
+  assert not out['compatible']
+  assert out['classification'] == 'incompatible'
+
+
+def test_native_cache_rejection_after_reboot_admission_has_no_cold_fallback(prepared, fake_worker, tmp_path, monkeypatch):
+  cold_stage = tmp_path / 'cold'
+  cold = run_candidate(prepared, fake_worker, cold_stage)
+  current = dict(RUNTIME, device_memory_bytes=RUNTIME['device_memory_bytes'] - 24576)
+  totals = (RUNTIME['device_memory_bytes'], current['device_memory_bytes'])
+  calls = []
+  def reject(vendor, source, plan, seed, sample, **kwargs):
+    calls.append(seed)
+    assert seed == cold['output_seed']
+    raise RuntimeError('TensorRT rejected the existing timing cache')
+  monkeypatch.setattr(cache, 'build_cached', reject)
+  with pytest.raises(RuntimeError, match='TensorRT rejected'):
+    run_candidate(prepared, fake_worker, tmp_path / 'warm', runtime=lambda: current,
+                  seed_path=cold_stage / cache.NAME, seed=cold['output_seed'], reboot_memory_totals=totals)
+  assert calls == [cold['output_seed']]
+  assert fake_worker[1] == ['cold']
+  assert not list(tmp_path.rglob('*.plan'))
