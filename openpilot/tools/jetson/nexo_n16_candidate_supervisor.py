@@ -66,6 +66,14 @@ def wait_for_warm_headroom(lease_ok, unchanged, disk_ok, baseline, *,
   """Bounded natural recovery; never reclaim RAM or relax comparability."""
   if type(baseline) is not int or baseline < START_MIN:
     raise ValueError('Invalid cold memory baseline')
+  return wait_for_headroom(lease_ok, unchanged, disk_ok, baseline=baseline, read=read,
+                            clock=clock, sleep=sleep, on_progress=on_progress)
+
+
+def wait_for_headroom(lease_ok, unchanged, disk_ok, *, baseline=None, read=snapshot,
+                      clock=time.monotonic, sleep=time.sleep, on_progress=None):
+  # An independent new candidate has no cold baseline yet. A warm phase always
+  # goes through wait_for_warm_headroom, including its mandatory baseline check.
   started = clock()
   deadline = started + MAX_WAIT_S
   first = last = {}
@@ -97,18 +105,19 @@ def wait_for_warm_headroom(lease_ok, unchanged, disk_ok, baseline, *,
     if current < RUNTIME_FLOOR:
       status = 'blocked_memory_runtime_floor'
       break
-    matched = current >= START_MIN and abs(current - baseline) <= MAX_BASELINE_DIFFERENCE
+    matched = current >= START_MIN and (baseline is None or abs(current - baseline) <= MAX_BASELINE_DIFFERENCE)
     stable = stable + 1 if matched else 0
     longest_stable = max(longest_stable, stable)
     now = clock()
     if on_progress is not None and now >= next_progress:
-      on_progress(f'N16 warm recovery: {now-started:.1f}s/{MAX_WAIT_S}s, '
-                  f'available={current / 1024**2:.1f} MiB, '
-                  f'cold_delta={(current-baseline) / 1024**2:+.1f} MiB, '
+      label = 'entry' if baseline is None else 'warm'
+      delta = '' if baseline is None else f'cold_delta={(current-baseline) / 1024**2:+.1f} MiB, '
+      on_progress(f'N16 {label} recovery: {now-started:.1f}s/{MAX_WAIT_S}s, '
+                  f'available={current / 1024**2:.1f} MiB, {delta}'
                   f'stable={stable}/{WARM_STABLE_SAMPLES}')
       next_progress = now + 10
     if stable >= WARM_STABLE_SAMPLES and now < deadline:
-      status = 'warm_headroom_observed'
+      status = 'entry_headroom_observed' if baseline is None else 'warm_headroom_observed'
       break
     if now >= deadline:
       status = ('blocked_memory_start_reserve' if current < START_MIN else
@@ -121,9 +130,9 @@ def wait_for_warm_headroom(lease_ok, unchanged, disk_ok, baseline, *,
           'first_sample': first, 'last_sample': last,
           'minimum_available_bytes': low, 'maximum_available_bytes': high,
           'cold_initial_available_bytes': baseline,
-          'last_delta_bytes': current-baseline if type(current) is int else None,
+          'last_delta_bytes': current-baseline if baseline is not None and type(current) is int else None,
           'start_reserve_bytes': START_MIN, 'runtime_floor_bytes': RUNTIME_FLOOR,
-          'maximum_baseline_difference_bytes': MAX_BASELINE_DIFFERENCE,
+          'maximum_baseline_difference_bytes': MAX_BASELINE_DIFFERENCE if baseline is not None else None,
           'stable_samples_required': WARM_STABLE_SAMPLES,
           'longest_stable_samples': longest_stable,
           'services_changed': False, 'cache_dropped': False, 'swap_changed': False,
@@ -500,8 +509,106 @@ def load_cold_checkpoint(base, directory, pin, index, installation, folder, rece
   return receipt
 
 
+def entry_reserve(base, result, lease_ok, unchanged, *, wait):
+  """Record both resources even if there is insufficient space for a worker."""
+  ram = available()
+  disk = shutil.disk_usage(base).free
+  entry = result['entry_reserve'] = {'initial_available_bytes': ram, 'initial_disk_free_bytes': disk,
+      'required_memory_bytes': START_MIN, 'required_disk_bytes': DISK_MIN, 'disk_free_bytes': disk,
+      'available_bytes': ram, 'wait_s': 0}
+  def disk_ok():
+    entry['disk_free_bytes'] = shutil.disk_usage(base).free
+    return entry['disk_free_bytes'] >= DISK_MIN
+  def deny(code):
+    result['failure_code'] = code
+    raise RuntimeError(f"{code}: MemAvailable={entry['available_bytes']} required={START_MIN}, "
+                       f"disk_free={entry['disk_free_bytes']} required={DISK_MIN} bytes")
+  if type(ram) is not int or ram <= 0:
+    deny('blocked_memory_sample_invalid')
+  if ram < RUNTIME_FLOOR:
+    deny('blocked_memory_runtime_floor')
+  if disk < DISK_MIN:
+    deny('blocked_disk_reserve')
+  if wait:
+    recovery = wait_for_headroom(lease_ok, unchanged, disk_ok, read=snapshot,
+        on_progress=lambda msg: print(msg, file=sys.stderr, flush=True))
+    result['entry_recovery'] = recovery
+    entry.update(wait_s=recovery['elapsed_s'], available_bytes=recovery['last_sample'].get('MemAvailable_bytes'))
+    if recovery['status'] != 'entry_headroom_observed':
+      deny(recovery['status'])
+  elif ram < START_MIN:
+    deny('blocked_memory_start_reserve')
+  if not lease_ok() or not unchanged():
+    deny('blocked_entry_guard')
+  if not disk_ok():
+    deny('blocked_disk_reserve')
+
+
+def strong_digest(suite, commit, receipt, evidence):
+  """Pin the externally reviewed console measurements, never self-approve a local file."""
+  data = [suite, commit, receipt, evidence['cases'], evidence['synchronized_run_us']]
+  return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+def reviewed_strong(base, proof, saved, receipt, installation):
+  import re
+  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
+  from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as strong
+  suite, digest = proof
+  if not re.fullmatch('[0-9a-f]{24}', suite) or not study_cache.valid_sha(digest):
+    raise ValueError('Invalid previous strong suite identity')
+  path = base / f'suite-{suite}-114.json'
+  # Previous save_json reports may be 0644 in the private 0700 DATA directory.
+  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+  with os.fdopen(fd, 'rb') as stream:
+    st = os.fstat(fd)
+    if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid()
+        or st.st_mode & 0o022 or st.st_dev != base.stat().st_dev or not 0 < st.st_size <= 256 << 10):
+      raise ValueError('Unsafe previous strong report')
+    raw = stream.read((256 << 10) + 1)
+    if len(raw) != st.st_size:
+      raise ValueError('Previous report changed')
+  prior = json.loads(raw)
+  commit = prior.get('current_source_commit')
+  study = saved['study']
+  if (commit not in ('14b618c1838daca7234c9e9a0b325b3d3a9c16f4', installation['source_commit'])
+      or prior.get('private_report') != str(path) or prior.get('state') != 'candidate_precision_probe_complete'
+      or prior.get('phase') != 'complete' or prior.get('candidate_index') != 114
+      or prior.get('input') != saved['input'] or prior.get('inventory_sha256') != parity.INVENTORY_SHA
+      or prior.get('study') != study or prior.get('cold') != saved['cold']
+      or prior.get('checkpoint_receipt_sha256') != receipt or prior.get('precision_profile') != strong.PROFILE_ID
+      or prior.get('monitors', {}).get('cold') != saved['monitor']
+      or any(prior.get(k) is not True for k in ('gpu_parity_verified', 'precision_probe_completed', 'fresh_precision_build_requested'))
+      or any(prior.get(k) is not False for k in ('production_activation_allowed', 'vehicle_control_enabled'))
+      or 'failure_code' in prior or 'reused_strong_suite' in prior):
+    raise ValueError('Previous strong report identity or status mismatch')
+  parity.require_reviewed(study)
+  probe = prior['precision_probe']
+  evidence = prior['candidate_parity']
+  monitor = prior['monitors']['precision_probe']
+  binding = study_cache.binding(study)
+  initial = monitor['initial_available_bytes']
+  if (strong_digest(suite, commit, receipt, evidence) != digest or probe['parity'] != evidence
+      or probe['binding'] != binding or probe['candidate_build_completed'] is not True or probe['accepted'] is not True
+      or monitor['binding'] != binding or monitor['mode'] != 'precision_probe'
+      or monitor['guard_passed'] is not True or monitor['complete'] is not True
+      or monitor['samples'] < 2 or initial < START_MIN or not RUNTIME_FLOOR <= monitor['minimum_available_bytes'] <= initial
+      or abs(initial - saved['monitor']['initial_available_bytes']) > MAX_BASELINE_DIFFERENCE
+      or not parity.validate_receipt(evidence)):
+    raise ValueError('Previous strong evidence or monitor mismatch')
+  strong.validate_probe_record(probe, saved['cold']['output_seed'])
+  admission = prior['precision_probe_runtime_admission']
+  totals = admission['host_memtotal_bytes']
+  if (admission != probe['runtime_admission'] or admission['compatible'] is not True or
+      study_cache.runtime_compatibility(study['runtime'], admission['actual_runtime'],
+                                        reboot_memory_totals=totals) != admission):
+    raise ValueError('Previous runtime admission mismatch')
+  return prior
+
+
 def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=False,
-             save_cold_only=False, resume_cold=None, verify_parity=False, precision_probe=False, suite=None):
+             save_cold_only=False, resume_cold=None, verify_parity=False, precision_probe=False, suite=None,
+             resume_strong=None, expected_runtime=None):
   """Default matched pair, or explicit split private cold checkpoint and warm resume."""
   import re
   from openpilot.tools.jetson.carrot_external_stage import protected_data
@@ -524,6 +631,10 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     if pin != parity.INVENTORY_SHA or index != 114:
       raise ValueError('Parity requires reviewed candidate 114')
   sibling = suite is not None and index != 114
+  if resume_strong is not None and (suite is None or not strong_probe or index != 114):
+    raise ValueError('Previous strong evidence requires a reviewed suite')
+  if expected_runtime is not None and not sibling:
+    raise ValueError('Runtime comparison requires a sibling')
   if suite is not None:
     from openpilot.tools.jetson.nexo_n16_candidate_transfer import REVIEWED_PIN, REVIEWED_INDICES
     if (not re.fullmatch(r'[0-9a-f]{24}', suite[0]) or pin != REVIEWED_PIN or index not in REVIEWED_INDICES
@@ -566,8 +677,6 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
       return (root / 'current').resolve() == release and config_path.read_bytes() == config
     def disk_ok():
       return shutil.disk_usage(base).free >= DISK_FLOOR
-    if shutil.disk_usage(base).free < DISK_MIN or available() < START_MIN:
-      raise RuntimeError('Initial memory/disk reserve not satisfied')
     # The actual runtime is discovered in the cold worker, not imported in
     # the supervisor. Cold monitor binding is completed from that receipt.
     live = getattr(guard, 'live_state', guard)
@@ -588,9 +697,11 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
               'cuda_peak_measured': False, 'memory_retention_cause_proven': False}
     if precision_probe:
       result.update(precision_profile=precision.PROFILE_ID, baseline_fp16_parity_verified=False,
-                    fresh_precision_build_requested=True, precision_probe_completed=False)
+                    fresh_precision_build_requested=resume_strong is None, precision_probe_completed=False)
     try:
       lease.start()
+      result['phase'] = 'entry_reserve'
+      entry_reserve(base, result, lease.allowed, unchanged, wait=suite is not None)
       result['phase'] = 'checkpoint_load' if resume_cold is not None else 'cold_build'
       result['host_memory_before'] = memory_attribution()
       save_json(report_path, result)
@@ -619,6 +730,15 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           if not result['same_boot']:
             reboot_saved_memtotal = checkpoint_reboot_memtotal(saved, board_status)
           modes = ('warm',)
+          if resume_strong is not None:
+            result['phase'] = 'previous_strong_evidence'
+            previous = reviewed_strong(base, resume_strong, saved, resume_cold, installation)
+            records['precision_probe'] = previous['precision_probe']
+            monitors['precision_probe'] = previous['monitors']['precision_probe']
+            result.update(reused_strong_suite=resume_strong[0], prior_report=previous['private_report'],
+                          precision_probe=records['precision_probe'], monitors=dict(monitors),
+                          precision_probe_runtime_admission=previous['precision_probe_runtime_admission'])
+            modes = ()
         for mode in modes:
           if mode == 'warm':
             result['phase'] = 'warm_recovery'
@@ -635,7 +755,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           record_key = 'precision_probe' if precision_probe else mode
           result['phase'] = 'precision_probe' if precision_probe else ('warm_parity' if verify_parity or batch_warm else mode + '_build')
           seed = records['cold']['output_seed'] if mode == 'warm' else None
-          runtime = study['runtime'] if mode == 'warm' else None
+          runtime = study['runtime'] if mode == 'warm' else expected_runtime
           permission = ctx.Event()
           permission.set()
           output = work / (mode + '.json')
@@ -656,6 +776,8 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
               result['worker_error'] = read_private_result(error_receipt)
           receipt = read_private_result(output)
           checked = study_cache.prepare(directory, pin, index, receipt['study']['runtime'])
+          if expected_runtime is not None and checked['runtime'] != expected_runtime:
+            raise ValueError('Runtime changed since the reviewed strong probe')
           if receipt['study'] != checked or (mode == 'warm' and checked != study):
             raise ValueError('Worker study identity differs')
           study = checked
@@ -705,7 +827,8 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           receipt = records['precision_probe' if precision_probe else 'warm'].get('parity')
           passed = parity.validate_receipt(receipt)
           result['candidate_parity'] = receipt
-          result['monitor_scope'] = ('fresh_precision_build_and_synthetic_cpu_gpu_execution' if precision_probe
+          result['monitor_scope'] = ('historical_strong_probe_no_new_inference' if resume_strong is not None else
+                                     'fresh_precision_build_and_synthetic_cpu_gpu_execution' if precision_probe
                                      else 'warm_build_and_synthetic_cpu_gpu_execution')
           if not passed:
             raise ValueError('Candidate numerical comparison failed; no retry or activation')
@@ -771,7 +894,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     return result
 
 
-def run_reviewed_suite(guard, root, data, folder, receipt, *, confirm_disconnected):
+def run_reviewed_suite(guard, root, data, folder, receipt, *, confirm_disconnected, resume_strong=None):
   """One explicit disconnected run. No retries or reuse of untrusted past successes."""
   from openpilot.tools.jetson.nexo_n16_candidate_transfer import REVIEWED_PIN, REVIEWED_INDICES
   from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
@@ -784,6 +907,9 @@ def run_reviewed_suite(guard, root, data, folder, receipt, *, confirm_disconnect
   summary = {'state': 'failed', 'suite': run_id, 'passed_indices': [], 'reports': {},
              'vehicle_control_enabled': False, 'production_activation_allowed': False,
              'full_model_equivalence_verified': False}
+  expected_runtime = None
+  if resume_strong is not None:
+    summary['resume_requested'] = True
   for index in (114, *(i for i in REVIEWED_INDICES if i != 114)):
     print(f'Offline candidate {index} ({len(summary["passed_indices"]) + 1}/{len(REVIEWED_INDICES)})',
           file=sys.stderr, flush=True)
@@ -791,7 +917,8 @@ def run_reviewed_suite(guard, root, data, folder, receipt, *, confirm_disconnect
     result = run_pair(guard, root, data, folder, REVIEWED_PIN, index,
                       confirm_disconnected=confirm_disconnected, resume_cold=receipt if first else None,
                       verify_parity=first, precision_probe=strong.MODE if first else False,
-                      suite=(run_id, identity))
+                      suite=(run_id, identity), resume_strong=resume_strong if first else None,
+                      expected_runtime=expected_runtime)
     summary['reports'][index] = result['private_report']
     expected = 'candidate_precision_probe_complete' if first else 'candidate_parity_complete'
     if (result['state'] != expected or result['phase'] != 'complete'
@@ -801,6 +928,8 @@ def run_reviewed_suite(guard, root, data, folder, receipt, *, confirm_disconnect
       summary.update(stopped_at=index, phase=result.get('phase'), failure_code=result.get('failure_code'),
                      error=result.get('worker_error') or result.get('error'),
                      failed_cases=result.get('candidate_parity', {}).get('failed_cases'))
+      if 'entry_reserve' in result:
+        summary['entry_reserve'] = result['entry_reserve']
       return summary
     row = result['study']['candidate']
     evidence = result['candidate_parity']
@@ -812,6 +941,12 @@ def run_reviewed_suite(guard, root, data, folder, receipt, *, confirm_disconnect
           or result['checkpoint_receipt_sha256'] != receipt or evidence != result['precision_probe']['parity']):
         raise ValueError('Missing reviewed strong probe')
       strong.validate_probe_record(result['precision_probe'], result['cold']['output_seed'])
+      if resume_strong is not None:
+        if result.get('reused_strong_suite') != resume_strong[0]:
+          raise ValueError('Previous strong probe was not revalidated')
+        expected_runtime = result['precision_probe_runtime_admission']['actual_runtime']
+        summary['reused_indices'] = [114]
+        print('114: verified prior evidence only, no new inference', file=sys.stderr, flush=True)
     summary['passed_indices'].append(index)
     print(json.dumps({'index': index, 'cases': evidence['cases'], 'synchronized_run_us': evidence['synchronized_run_us'],
                       'report': result['private_report']}), flush=True)
@@ -838,7 +973,11 @@ def main():
   parser.add_argument('--confirm-disconnected', action='store_true')
   parser.add_argument('--reviewed-suite', action='store_true',
                       help='Only after 114 strong parity, run 11 isolated cold/warm and accuracy checks')
+  parser.add_argument('--resume-strong', nargs=2, metavar=('SUITE_ID', 'EVIDENCE_SHA256'),
+                      help='Revalidate a previously observed 114 success. Never retry or rebuild on mismatch.')
   args = parser.parse_args()
+  if args.resume_strong and not args.reviewed_suite:
+    parser.error('--resume-strong requires --reviewed-suite')
   if args.reviewed_suite:
     from openpilot.tools.jetson.nexo_n16_candidate_transfer import REVIEWED_PIN
     if not (args.verify_parity and args.probe_strong_fp32 and args.resume_cold and args.index == 114
@@ -852,7 +991,8 @@ def main():
   try:
     if args.reviewed_suite:
       result = run_reviewed_suite(CommaGuard(args.comma_ssh, args.identity_file, ROOT), ROOT, DATA,
-                                  args.input, args.resume_cold, confirm_disconnected=args.confirm_disconnected)
+                                  args.input, args.resume_cold, confirm_disconnected=args.confirm_disconnected,
+                                  resume_strong=args.resume_strong)
       print(json.dumps(result, ensure_ascii=False, indent=2))
       return 0 if result['state'] == 'isolated_operator_suite_complete' else 1
     result = run_pair(CommaGuard(args.comma_ssh, args.identity_file, ROOT), ROOT, DATA,
