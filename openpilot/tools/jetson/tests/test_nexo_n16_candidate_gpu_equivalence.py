@@ -94,3 +94,29 @@ def test_cpu_and_gpu_agreeing_with_each_other_is_not_enough():
   result = parity.compare_case(**case)
   assert result['max_abs_errors']['gpu_vs_cpu'] == 0
   assert not result['passed']
+
+
+def test_worker_receipt_rejects_missing_execution_and_inconsistent_metrics():
+  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as runtime
+  result = compare(suite())
+  with pytest.raises(ValueError, match='Invalid private parity receipt'):
+    runtime.validate_receipt(result)
+  # Mock receipt only, never treated as actual hardware execution in tests.
+  result.update(gpu_execution_provenance_verified=True, gpu_inference_verified=True,
+                gpu_parity_verified=True, synthetic_only=True, plan_sha256='a' * 64)
+  assert runtime.validate_receipt(result)
+  result['cases']['ramp']['max_abs_errors']['gpu_vs_cpu'] = .01
+  with pytest.raises(ValueError, match='Inconsistent parity case'):
+    runtime.validate_receipt(result)
+
+
+def test_p0_shared_case_inputs_preserve_seed_and_order():
+  from openpilot.tools.jetson.nexo_n16_candidate_numeric import case_inputs
+  dtype = np.dtype('float16')
+  shape = (2, 3)
+  rows = dict(case_inputs(shape, dtype, 114))
+  assert tuple(rows) == parity.CASES
+  np.testing.assert_array_equal(rows['zeros'], np.zeros(shape, dtype=dtype))
+  np.testing.assert_array_equal(rows['constant'], np.full(shape, .03125, dtype=dtype))
+  np.testing.assert_array_equal(rows['ramp'], np.linspace(-.125, .125, 6, dtype=np.float32).reshape(shape).astype(dtype))
+  np.testing.assert_array_equal(rows['random'], np.random.default_rng(20261213 + 114).uniform(-.125, .125, size=shape).astype(dtype))

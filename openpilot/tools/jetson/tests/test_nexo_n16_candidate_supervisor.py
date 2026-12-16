@@ -450,3 +450,13 @@ def test_cross_boot_memory_requires_independent_saved_and_live_totals():
 def test_reviewed_checkpoint_from_second_predecessor_is_admitted(cold_checkpoint):
   saved = dict(cold_checkpoint['install'], source_commit='ae529666135676f84e5d6f060516acbd864aaf29')
   assert supervisor.checkpoint_installation_compatible(saved, cold_checkpoint['install'])
+
+
+def test_parity_requires_pinned_warm_resume_before_guard(tmp_path):
+  guard = lambda: pytest.fail('no hardware guard or worker should run')
+  with pytest.raises(ValueError, match='warm-only resume'):
+    supervisor.run_pair(guard, tmp_path, tmp_path, 'input-test', 'c' * 64, 114,
+                        confirm_disconnected=True, verify_parity=True)
+  with pytest.raises(ValueError, match='reviewed candidate 114'):
+    supervisor.run_pair(guard, tmp_path, tmp_path, 'input-test', 'c' * 64, 114,
+                        confirm_disconnected=True, verify_parity=True, resume_cold='d' * 64)

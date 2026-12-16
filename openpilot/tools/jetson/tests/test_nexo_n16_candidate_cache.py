@@ -245,3 +245,37 @@ def test_native_cache_rejection_after_reboot_admission_has_no_cold_fallback(prep
   assert calls == [cold['output_seed']]
   assert fake_worker[1] == ['cold']
   assert not list(tmp_path.rglob('*.plan'))
+
+
+def test_parity_rejects_cold_without_entering_builder(prepared, fake_worker, tmp_path):
+  with pytest.raises(ValueError, match='explicit warm seed'):
+    run_candidate(prepared, fake_worker, tmp_path / 'parity', verify_parity=True)
+  assert not fake_worker[1] and not (tmp_path / 'parity').exists()
+
+
+@pytest.mark.parametrize('fail', [False, True])
+def test_warm_parity_plan_is_disposable(prepared, fake_worker, tmp_path, monkeypatch, fail):
+  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
+  cold_stage = tmp_path / 'cold'
+  cold = run_candidate(prepared, fake_worker, cold_stage)
+  seed = (cold_stage / cache.NAME).read_bytes()
+  monkeypatch.setattr(parity, 'require_reviewed', lambda study: None)
+  calls = []
+  def inspect(study, source, plan, checkpoint):
+    assert source.is_file() and plan.is_file()
+    checkpoint()
+    calls.append(plan)
+    if fail:
+      raise ValueError('synthetic parity failure')
+    return {'synthetic_mock_only': True}
+  monkeypatch.setattr(parity, 'execute_private', inspect)
+  kwargs = dict(seed_path=cold_stage / cache.NAME, seed=cold['output_seed'], verify_parity=True)
+  if fail:
+    with pytest.raises(ValueError, match='synthetic parity failure'):
+      run_candidate(prepared, fake_worker, tmp_path / 'warm', **kwargs)
+  else:
+    result = run_candidate(prepared, fake_worker, tmp_path / 'warm', **kwargs)
+    assert result['parity'] == {'synthetic_mock_only': True}
+  assert fake_worker[1] == ['cold', 'warm']
+  assert len(calls) == 1 and not calls[0].exists()
+  assert (cold_stage / cache.NAME).read_bytes() == seed
