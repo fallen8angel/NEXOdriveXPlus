@@ -387,7 +387,9 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   pair_bytes = (base / supervisor.PAIR_REPORT).read_bytes()
   checkpoint_bytes = (base / supervisor.COLD_CHECKPOINT / supervisor.CHECKPOINT_META).read_bytes()
   seed_bytes = (base / supervisor.COLD_CHECKPOINT / supervisor.study_cache.NAME).read_bytes()
-  for fail in (False, True):
+  from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
+  for fail, probe in ((False, False), (True, False), (False, True), (True, True)):
+    parity_before = (base / supervisor.PARITY_REPORT).read_bytes() if probe else None
     def parity_worker(child, check, sample, disk_ok, expected, mode, **kwargs):
       assert mode == 'warm' and child[-1] is True
       assert child[9].read_bytes() == seed_bytes
@@ -406,19 +408,32 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
               'full_model_equivalence_verified': False, 'production_activation_allowed': False,
               'vehicle_control_enabled': False}
       record = dict(value['cold'], mode='warm', input_seed_sha256=child[10]['sha256'], parity=mock)
+      if probe:
+        assert child[-2:] == (True, True)
+        record.update(mode='precision_probe', input_seed_sha256=None, output_seed=None,
+                      baseline_seed_sha256=child[10]['sha256'], baseline_seed_used=False,
+                      initial_cache='empty', fresh_cache_retained=False, precision_evidence=dict(precision.EVIDENCE))
       child[6].write_text(json.dumps({'study': value['study'], 'result': record}))
       return dict(value['monitor'], mode=mode)
     monkeypatch.setattr(supervisor, 'supervise', parity_worker)
     out = supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 114,
-                              resume_cold=digest, verify_parity=True, **kwargs)
-    assert out['state'] == ('failed' if fail else 'candidate_parity_complete')
+                              resume_cold=digest, verify_parity=True, precision_probe=probe, **kwargs)
+    success = 'candidate_precision_probe_complete' if probe else 'candidate_parity_complete'
+    assert out['state'] == ('failed' if fail else success)
     assert out['gpu_parity_verified'] is (not fail)
     assert not out['production_activation_allowed'] and not out['vehicle_control_enabled']
     assert not out['cold_rebuilt']
     assert (base / supervisor.PAIR_REPORT).read_bytes() == pair_bytes
     assert (base / supervisor.COLD_CHECKPOINT / supervisor.CHECKPOINT_META).read_bytes() == checkpoint_bytes
     assert (base / supervisor.COLD_CHECKPOINT / supervisor.study_cache.NAME).read_bytes() == seed_bytes
-    assert json.loads((base / supervisor.PARITY_REPORT).read_text())['state'] == out['state']
+    path = base / (supervisor.PRECISION_REPORT if probe else supervisor.PARITY_REPORT)
+    assert json.loads(path.read_text())['state'] == out['state']
+    if probe:
+      assert (base / supervisor.PARITY_REPORT).read_bytes() == parity_before
+      assert out['precision_probe_completed'] is (not fail)
+      assert out['baseline_fp16_parity_verified'] is False
+      assert out['precision_probe']['baseline_seed_used'] is False
+      assert out['monitors']['precision_probe']['mode'] == 'precision_probe'
     assert not list(base.glob('pair-*'))
 
 
@@ -499,3 +514,10 @@ def test_parity_requires_pinned_warm_resume_before_guard(tmp_path):
   with pytest.raises(ValueError, match='reviewed candidate 114'):
     supervisor.run_pair(guard, tmp_path, tmp_path, 'input-test', 'c' * 64, 114,
                         confirm_disconnected=True, verify_parity=True, resume_cold='d' * 64)
+
+
+def test_precision_probe_requires_explicit_parity(tmp_path):
+  guard = lambda: pytest.fail('no hardware guard or worker should run')
+  with pytest.raises(ValueError, match='explicit private parity'):
+    supervisor.run_pair(guard, tmp_path, tmp_path, 'input-test', 'c' * 64, 114,
+                        confirm_disconnected=True, resume_cold='d' * 64, precision_probe=True)

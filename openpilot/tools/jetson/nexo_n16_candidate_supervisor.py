@@ -38,6 +38,7 @@ MAX_BASELINE_DIFFERENCE = 32 << 20
 WARM_STABLE_SAMPLES = 3
 PAIR_REPORT = 'last-candidate-pair.json'
 PARITY_REPORT = 'last-candidate-parity.json'
+PRECISION_REPORT = 'last-candidate-precision.json'
 COLD_CHECKPOINT = 'cold-checkpoint'
 CHECKPOINT_META = 'receipt.json'
 # Reviewed schema-1 predecessor: same pinned vendor/profile and seed format.
@@ -228,7 +229,7 @@ def supervise(child, check, sample, disk_ok, expected, mode, *, clock=time.monot
 
 
 def worker(parent, release, directory, pin, index, stage, output, runtime, permission, seed_path, seed,
-           reboot_memory_totals=None, verify_parity=False):
+           reboot_memory_totals=None, verify_parity=False, precision_probe=False):
   child_session(parent)
   os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
   os.nice(5)
@@ -259,7 +260,7 @@ def worker(parent, release, directory, pin, index, stage, output, runtime, permi
   try:
     result = study_cache.build_private_candidate(vendor, directory, study, stage,
       guard=allowed, sample=meminfo_bytes, runtime=lambda: actual, seed_path=seed_path, seed=seed,
-      reboot_memory_totals=totals, verify_parity=verify_parity)
+      reboot_memory_totals=totals, verify_parity=verify_parity, precision_probe=precision_probe)
     save_json(output, {'study': study, 'result': result})
   except Exception as error:
     if verify_parity:
@@ -497,7 +498,7 @@ def load_cold_checkpoint(base, directory, pin, index, installation, folder, rece
 
 
 def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=False,
-             save_cold_only=False, resume_cold=None, verify_parity=False):
+             save_cold_only=False, resume_cold=None, verify_parity=False, precision_probe=False):
   """Default matched pair, or explicit split private cold checkpoint and warm resume."""
   import re
   from openpilot.tools.jetson.carrot_external_stage import protected_data
@@ -508,6 +509,10 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     raise ValueError('Explicit cold checkpoint receipt SHA256 required')
   if type(verify_parity) is not bool or (verify_parity and (resume_cold is None or save_cold_only)):
     raise ValueError('Parity requires explicit warm-only resume')
+  if type(precision_probe) is not bool or (precision_probe and not verify_parity):
+    raise ValueError('FP32 precision probe requires explicit private parity')
+  if precision_probe:
+    from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
   if verify_parity:
     from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
     if pin != parity.INVENTORY_SHA or index != 114:
@@ -552,7 +557,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     live = getattr(guard, 'live_state', guard)
     lease = GuardLease(lambda: unchanged() and live() is True)
     ctx = multiprocessing.get_context('spawn')
-    report_path = base / (PARITY_REPORT if verify_parity else PAIR_REPORT)
+    report_path = base / (PRECISION_REPORT if precision_probe else (PARITY_REPORT if verify_parity else PAIR_REPORT))
     result = {'state': 'in_progress', 'phase': 'initial_guard', 'candidate_index': index,
               'input': folder, 'inventory_sha256': pin,
               'production_activation_allowed': False, 'vehicle_control_enabled': False,
@@ -560,6 +565,9 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
               'retry_automatically': False, 'private_report': str(report_path),
               'split_session': save_cold_only or resume_cold is not None,
               'cuda_peak_measured': False, 'memory_retention_cause_proven': False}
+    if precision_probe:
+      result.update(precision_profile=precision.PROFILE_ID, baseline_fp16_parity_verified=False,
+                    fresh_precision_build_requested=True, precision_probe_completed=False)
     try:
       lease.start()
       result['phase'] = 'checkpoint_load' if resume_cold is not None else 'cold_build'
@@ -602,7 +610,8 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
               result['failure_code'] = recovery['status']
               raise RuntimeError('Warm phase comparable headroom not observed: ' + recovery['status'])
             reboot_memory_totals = supervisor_reboot_totals(reboot_saved_memtotal, result['host_memory_before'], recovery)
-          result['phase'] = 'warm_parity' if verify_parity else mode + '_build'
+          record_key = 'precision_probe' if precision_probe else mode
+          result['phase'] = 'precision_probe' if precision_probe else ('warm_parity' if verify_parity else mode + '_build')
           seed = records['cold']['output_seed'] if mode == 'warm' else None
           runtime = study['runtime'] if mode == 'warm' else None
           permission = ctx.Event()
@@ -610,7 +619,8 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           output = work / (mode + '.json')
           child = ctx.Process(target=worker, args=(os.getpid(), release, directory, pin, index,
               work / mode, output, runtime, permission, seed_path if seed else None, seed,
-              reboot_memory_totals if mode == 'warm' else None) + ((True,) if verify_parity else ()))
+              reboot_memory_totals if mode == 'warm' else None) + ((True,) if verify_parity else ())
+              + ((True,) if precision_probe else ()))
           try:
             monitor = supervise(child, lambda: lease.allowed() and unchanged(), available, disk_ok,
                 None, mode, baseline=monitors['cold']['initial_available_bytes'] if mode == 'warm' else None)
@@ -618,7 +628,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
             permission.clear()
             diagnostic = output.with_suffix('.runtime.json')
             if diagnostic.exists() and not diagnostic.is_symlink():
-              result[mode + '_runtime_admission'] = read_private_result(diagnostic)
+              result[record_key + '_runtime_admission'] = read_private_result(diagnostic)
             error_receipt = output.with_suffix('.error.json')
             if verify_parity and error_receipt.exists() and not error_receipt.is_symlink():
               result['worker_error'] = read_private_result(error_receipt)
@@ -629,11 +639,15 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           study = checked
           monitor['binding'] = study_cache.binding(study)
           record = receipt['result']
-          if (record.get('binding') != monitor['binding'] or record.get('mode') != mode
+          if (record.get('binding') != monitor['binding'] or record.get('mode') != record_key
               or record.get('candidate_build_completed') is not True or record.get('accepted') is not True
               or record.get('production_activation_allowed') is not False):
             raise ValueError('Incomplete candidate build evidence')
-          study_cache.validate_seed(study, record.get('output_seed'))
+          if precision_probe:
+            precision.validate_probe_record(record, seed)
+            monitor['mode'] = record_key
+          else:
+            study_cache.validate_seed(study, record.get('output_seed'))
           admission = record.get('runtime_admission')
           # Old cold receipts contain only the original binding; the new
           # warm worker reports the measured runtime separately.
@@ -644,14 +658,14 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
             verified = study_cache.runtime_compatibility(study['runtime'], admission.get('actual_runtime'),
                                                          reboot_memory_totals=totals)
             if (verified != admission or verified['compatible'] is not True
-                or result.get(mode + '_runtime_admission') != admission):
+                or result.get(record_key + '_runtime_admission') != admission):
               raise ValueError('Runtime admission evidence differs from worker measurement')
-          records[mode], monitors[mode] = record, monitor
+          records[record_key], monitors[record_key] = record, monitor
           # Metadata only; the temporary directory still owns all cache/plan bytes.
           result.update(study=study, monitors=dict(monitors))
-          result[mode] = record
-          result['phase'] = mode + '_complete'
-          result[mode + '_host_memory_after_worker_exit'] = memory_attribution()
+          result[record_key] = record
+          result['phase'] = record_key + '_complete'
+          result[record_key + '_host_memory_after_worker_exit'] = memory_attribution()
           save_json(report_path, result)
         if save_cold_only:
           result['phase'] = 'checkpoint_save'
@@ -666,13 +680,14 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
                         checkpoint_receipt_sha256=digest, warm_build_attempted=False, cold_rebuilt=True)
         elif verify_parity:
           result['phase'] = 'parity_comparison'
-          receipt = records['warm'].get('parity')
+          receipt = records['precision_probe' if precision_probe else 'warm'].get('parity')
           passed = parity.validate_receipt(receipt)
           result['candidate_parity'] = receipt
-          result['monitor_scope'] = 'warm_build_and_synthetic_cpu_gpu_execution'
+          result['monitor_scope'] = ('fresh_precision_build_and_synthetic_cpu_gpu_execution' if precision_probe
+                                     else 'warm_build_and_synthetic_cpu_gpu_execution')
           if not passed:
             raise ValueError('Candidate numerical comparison failed; no retry or activation')
-          result['state'] = 'candidate_parity_complete'
+          result['state'] = 'candidate_precision_probe_complete' if precision_probe else 'candidate_parity_complete'
         else:
           result['phase'] = 'comparison'
           comparison = study_cache.compare_pair(study, records['cold'], records['warm'],
@@ -687,7 +702,8 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     finally:
       lease_valid = lease.allowed()
       stopped = lease.close()
-    if result['state'] in ('candidate_cache_pair_complete', 'candidate_cold_checkpoint_saved', 'candidate_parity_complete'):
+    if result['state'] in ('candidate_cache_pair_complete', 'candidate_cold_checkpoint_saved',
+                           'candidate_parity_complete', 'candidate_precision_probe_complete'):
       cold_saved = result['state'] == 'candidate_cold_checkpoint_saved'
       result['phase'] = 'final_guard'
       try:
@@ -697,6 +713,8 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
         result['phase'] = 'cold_checkpoint_saved' if cold_saved else 'complete'
         if verify_parity:
           result['gpu_parity_verified'] = True
+        if precision_probe:
+          result['precision_probe_completed'] = True
       except Exception as error:
         result.update(state='failed', gpu_parity_verified=False, failure_code='final_guard_failed',
                       error=f'{type(error).__name__}: {error}'[:600])
@@ -711,6 +729,8 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     try:
       save_json(report_path, result)
     except (OSError, ValueError) as error:
+      if precision_probe:
+        result['precision_probe_completed'] = False
       result.update(state='failed', gpu_parity_verified=False, report_persistence_failed=True,
                     report_error=f'{type(error).__name__}: {error}'[:600])
       result.setdefault('failure_code', 'report_persistence_failed')
@@ -729,6 +749,8 @@ def main():
   group.add_argument('--save-cold-only', action='store_true', help='Explicitly save one private cold checkpoint')
   group.add_argument('--resume-cold', metavar='RECEIPT_SHA256', help='Explicit warm-only resume of pinned local cold checkpoint')
   parser.add_argument('--verify-parity', action='store_true', help='Private candidate 114 warm-only synthetic parity')
+  parser.add_argument('--probe-fp32-matmul', action='store_true',
+                      help='Explicit fresh-cache candidate 114 FP32 MatMul precision study; requires --verify-parity')
   parser.add_argument('--confirm-disconnected', action='store_true')
   args = parser.parse_args()
   from openpilot.tools.jetson.protected_install import ROOT, DATA
@@ -740,11 +762,12 @@ def main():
     result = run_pair(CommaGuard(args.comma_ssh, args.identity_file, ROOT), ROOT, DATA,
                       args.input, args.inventory_sha256, args.index, confirm_disconnected=args.confirm_disconnected,
                       save_cold_only=args.save_cold_only, resume_cold=args.resume_cold,
-                      verify_parity=args.verify_parity)
+                      verify_parity=args.verify_parity, precision_probe=args.probe_fp32_matmul)
   finally:
     signal.signal(signal.SIGTERM, previous)
   print(json.dumps(result, ensure_ascii=False, indent=2))
-  return 0 if result['state'] in ('candidate_cache_pair_complete', 'candidate_cold_checkpoint_saved', 'candidate_parity_complete') else 1
+  return 0 if result['state'] in ('candidate_cache_pair_complete', 'candidate_cold_checkpoint_saved',
+                                  'candidate_parity_complete', 'candidate_precision_probe_complete') else 1
 
 
 if __name__ == '__main__':
