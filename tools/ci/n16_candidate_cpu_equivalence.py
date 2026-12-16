@@ -11,72 +11,9 @@ import platform
 from openpilot.tools.jetson import nexo_n16_candidate_transfer as transfer
 from openpilot.tools.jetson.carrot_light2_seed_candidates import OPS, port
 
-ATOL = 0.005
-CASES = ('zeros', 'constant', 'ramp', 'random')
-
-
-def absolute_error(expected, actual, shape, dtype):
-  import numpy as np
-  if (expected.shape != tuple(shape) or actual.shape != tuple(shape)
-      or expected.dtype != dtype or actual.dtype != dtype
-      or not np.isfinite(expected).all() or not np.isfinite(actual).all()):
-    raise ValueError('Candidate output shape, dtype or finite values differ')
-  return float(np.max(np.abs(expected.astype(np.float64) - actual.astype(np.float64))))
-
-
-def compare_values(expected, actual, shape, dtype):
-  error = absolute_error(expected, actual, shape, dtype)
-  if error > ATOL:
-    raise ValueError(f'Candidate absolute error {error} exceeds {ATOL}')
-  return error
-
-
-def precision_reference(model):
-  """Offline FP64 reference copy of one reviewed floating point operator.
-
-  Preserve the node, attributes, shapes and exact stored input/weight values.
-  Never modify the serialized candidate or either native runtime session.
-  """
-  import numpy as np
-  import onnx
-  from onnx.reference import ReferenceEvaluator
-  promoted = onnx.ModelProto()
-  promoted.CopyFrom(model)
-  graph = promoted.graph
-  for value in (*graph.input, *graph.output, *graph.value_info):
-    tensor = value.type.tensor_type
-    if tensor.elem_type not in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16):
-      raise ValueError('Unsupported diagnostic tensor type')
-    tensor.elem_type = onnx.TensorProto.DOUBLE
-  for tensor in graph.initializer:
-    if tensor.data_type not in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16):
-      raise ValueError('Unsupported diagnostic weight type')
-    weight = onnx.numpy_helper.to_array(tensor).astype(np.float64)
-    tensor.CopyFrom(onnx.numpy_helper.from_array(weight, name=tensor.name))
-  onnx.checker.check_model(promoted, full_check=True)
-  return ReferenceEvaluator(promoted)
-
-
-def rounded_reference(high, shape, dtype):
-  import numpy as np
-  if high.shape != tuple(shape) or high.dtype != np.float64 or not np.isfinite(high).all():
-    raise ValueError('Invalid FP64 reference output')
-  rounded = high.astype(dtype)
-  absolute_error(rounded, rounded, shape, dtype)
-  return rounded
-
-
-def diagnose_values(expected, actual, high, shape, dtype):
-  """Compare both native outputs against one common rounded FP64 result."""
-  import numpy as np
-  rounded = rounded_reference(high, shape, dtype)
-  reference_error = absolute_error(rounded, expected, shape, dtype)
-  runtime_error = absolute_error(rounded, actual, shape, dtype)
-  return {'reference_vs_rounded_fp64': reference_error,
-          'runtime_vs_rounded_fp64': runtime_error,
-          'reference_exact_rounded_count': int(np.count_nonzero(expected == rounded)),
-          'runtime_exact_rounded_count': int(np.count_nonzero(actual == rounded)),
-          'element_count': int(rounded.size)}
+from openpilot.tools.jetson.nexo_n16_candidate_numeric import (
+  ATOL, CASES, absolute_error, compare_values, precision_reference, rounded_reference, diagnose_values, case_inputs,
+)
 
 
 def execute_pair(before, after, row):
@@ -116,8 +53,6 @@ def execute_pair(before, after, row):
   session = ort.InferenceSession(received, sess_options=options, providers=['CPUExecutionProvider'])
   if any(s.get_providers() != ['CPUExecutionProvider'] for s in (sender_session, session)):
     raise RuntimeError('CPU provider required')
-  rng = np.random.default_rng(20261213 + row['index'])
-  count = int(np.prod(shape, dtype=np.int64))
   errors, failures, transport_errors = {}, {}, {}
   native_errors, native_discrepancies = {}, {}
   # ONNX Reference MatMul delegates directly to NumPy at the input dtype.
@@ -127,15 +62,7 @@ def execute_pair(before, after, row):
   # operator reference paths unchanged; retain every native discrepancy.
   use_fp64 = row['op'] == 'MatMul'
   diagnostic = precision_reference(model) if use_fp64 else None
-  for case in CASES:
-    if case == 'zeros':
-      data = np.zeros(shape, dtype=input_dtype)
-    elif case == 'constant':
-      data = np.full(shape, 0.03125, dtype=input_dtype)
-    elif case == 'ramp':
-      data = np.linspace(-0.125, 0.125, count, dtype=np.float32).reshape(shape).astype(input_dtype)
-    else:
-      data = rng.uniform(-0.125, 0.125, size=shape).astype(input_dtype)
+  for case, data in case_inputs(shape, input_dtype, row['index']):
     feeds = {name: data}
     expected = reference.run(None, feeds)
     actual = session.run(None, feeds)

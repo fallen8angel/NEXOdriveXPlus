@@ -197,11 +197,11 @@ def exact_candidate_input(source, stage, digest):
 
 
 def build_private_candidate(vendor, directory, study, stage, *, guard, sample, runtime, seed_path=None, seed=None,
-                            reboot_memory_totals=None):
+                            reboot_memory_totals=None, verify_parity=False):
   """One cold OR warm build in a disposable *externally supervised* worker.
 
-  No automatic repeat, engine deserialization, production cache access or
-  whole-model build. The supervisor must enforce the existing continuous
+  No automatic repeat, production cache access or whole-model build.
+  Only explicit reviewed warm parity may deserialize a disposable plan. The supervisor must enforce the existing continuous
   Offroad, 2 GiB reserve, timeout and process-group cleanup outside this
   blocking native call. This internal function is not a standalone runner.
   """
@@ -209,6 +209,11 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
     raise ValueError('A supervised worker and measured runtime are required')
   if guard() is not True:
     raise RuntimeError('Offroad supervisor denied candidate trial')
+  if type(verify_parity) is not bool or (verify_parity and seed is None):
+    raise ValueError('Parity requires explicit warm seed; no cold fallback')
+  if verify_parity:
+    from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
+    parity.require_reviewed(study)
   expected = binding(study)
   checked = prepare(directory, study['inventory_sha256'], study['candidate']['index'], study['runtime'])
   if checked != study:
@@ -270,12 +275,16 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
     if previous_seed is not None and os.path.samestat(previous_seed, (stage / NAME).stat()):
       raise RuntimeError('Warm builder did not atomically save a fresh timing cache')
     output = cache_receipt(study, stage / NAME, empty_bytes=attached['empty_cache_bytes'])
-    return {'binding': expected, 'mode': 'cold' if seed is None else 'warm',
+    result = {'binding': expected, 'mode': 'cold' if seed is None else 'warm',
             'accepted': True, 'input_seed_sha256': None if seed is None else seed['sha256'],
             'output_seed': output, 'candidate_build_completed': True,
             'runtime_admission': admission,
             'tactic_hits_measured': False, 'build_memory_fit_proven': False,
             'production_activation_allowed': False}
+    if verify_parity:
+      result['parity'] = parity.execute_private(study, source, plan, checkpoint)
+      checkpoint()
+    return result
   finally:
     plan.unlink(missing_ok=True)
     plan.with_suffix('.json').unlink(missing_ok=True)
