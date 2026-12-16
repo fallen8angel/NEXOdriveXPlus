@@ -388,8 +388,11 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   checkpoint_bytes = (base / supervisor.COLD_CHECKPOINT / supervisor.CHECKPOINT_META).read_bytes()
   seed_bytes = (base / supervisor.COLD_CHECKPOINT / supervisor.study_cache.NAME).read_bytes()
   from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
-  for fail, probe in ((False, False), (True, False), (False, True), (True, True)):
+  from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as strong
+  for fail, probe in ((False, False), (True, False), (False, True), (True, True),
+                      (False, strong.MODE), (True, strong.MODE)):
     parity_before = (base / supervisor.PARITY_REPORT).read_bytes() if probe else None
+    weak_before = (base / supervisor.PRECISION_REPORT).read_bytes() if probe == strong.MODE else None
     def parity_worker(child, check, sample, disk_ok, expected, mode, **kwargs):
       assert mode == 'warm' and child[-1] is True
       assert child[9].read_bytes() == seed_bytes
@@ -409,10 +412,20 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
               'vehicle_control_enabled': False}
       record = dict(value['cold'], mode='warm', input_seed_sha256=child[10]['sha256'], parity=mock)
       if probe:
-        assert child[-2:] == (True, True)
+        assert child[-2:] == (True, probe)
         record.update(mode='precision_probe', input_seed_sha256=None, output_seed=None,
                       baseline_seed_sha256=child[10]['sha256'], baseline_seed_used=False,
                       initial_cache='empty', fresh_cache_retained=False, precision_evidence=dict(precision.EVIDENCE))
+        if probe == strong.MODE:
+          record.update(precision_evidence=dict(strong.EVIDENCE), derived_graph_sha256='a' * 64)
+          mock['strong_diagnostics'] = {'derived_graph_sha256': 'a' * 64, 'native_accumulation_measured': False,
+              'engine': {'io': {'x': {}}, 'inspector': {'Layers': [{}]}},
+              'cases': {name: {'worst_index': [0, 0, 0, 0], 'device_input_readback_verified': True,
+                               'output_element_count': 524288, 'over_tolerance_count': int(not row['passed']),
+                               'max_abs_error': row['max_abs_errors']['gpu_vs_oracle'], 'derived_cpu_vs_oracle': 0.0,
+                               'gpu_output_sha256': 'b' * 64, 'cpu_output_sha256': 'c' * 64,
+                               'oracle_output_sha256': 'd' * 64}
+                        for name, row in rows.items()}}
       child[6].write_text(json.dumps({'study': value['study'], 'result': record}))
       return dict(value['monitor'], mode=mode)
     monkeypatch.setattr(supervisor, 'supervise', parity_worker)
@@ -426,7 +439,8 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
     assert (base / supervisor.PAIR_REPORT).read_bytes() == pair_bytes
     assert (base / supervisor.COLD_CHECKPOINT / supervisor.CHECKPOINT_META).read_bytes() == checkpoint_bytes
     assert (base / supervisor.COLD_CHECKPOINT / supervisor.study_cache.NAME).read_bytes() == seed_bytes
-    path = base / (supervisor.PRECISION_REPORT if probe else supervisor.PARITY_REPORT)
+    path = base / (supervisor.STRONG_REPORT if probe == strong.MODE else
+                   (supervisor.PRECISION_REPORT if probe else supervisor.PARITY_REPORT))
     assert json.loads(path.read_text())['state'] == out['state']
     if probe:
       assert (base / supervisor.PARITY_REPORT).read_bytes() == parity_before
@@ -434,6 +448,9 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
       assert out['baseline_fp16_parity_verified'] is False
       assert out['precision_probe']['baseline_seed_used'] is False
       assert out['monitors']['precision_probe']['mode'] == 'precision_probe'
+    if probe == strong.MODE:
+      assert (base / supervisor.PRECISION_REPORT).read_bytes() == weak_before
+      assert out['precision_profile'] == strong.PROFILE_ID
     assert not list(base.glob('pair-*'))
 
 

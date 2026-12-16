@@ -100,3 +100,18 @@ def test_error_location_and_digest():
   assert out['worst_index'] == [1, 2] and out['over_tolerance_count'] == 1
   assert out['max_abs_error'] == float(gpu[1, 2])
   assert out['gpu_output_sha256'] != out['oracle_output_sha256']
+
+
+def test_strong_native_builder_passes_creation_flag_and_requires_callback():
+  from openpilot.tools.jetson.nexo_n16_trt_memory import _BoundedBuilder, bounded_vendor_builder
+  calls = []
+  native = NS(max_threads=8, create_network=lambda flags: calls.append(flags) or object())
+  trt = NS(NetworkDefinitionCreationFlag=NS(STRONGLY_TYPED=1))
+  bounded = _BoundedBuilder(native, trt, 256 << 20, strong_precision=True)
+  bounded.create_network(0)
+  assert calls == [2]
+  with pytest.raises(ValueError, match='network flags'):
+    bounded.create_network(2)
+  with pytest.raises(ValueError, match='explicit candidate callback'):
+    with bounded_vendor_builder(NS(), 256, strong_precision=True):
+      pass
