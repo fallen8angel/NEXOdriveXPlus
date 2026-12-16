@@ -1,4 +1,4 @@
-"""Offline comparison contract for reviewed N16 candidate 114.
+"""Offline comparison contract for the pinned N16 operator inventory.
 
 Only the explicitly supervised disconnected warm worker may load a disposable plan.
 A comparison alone is not GPU execution provenance or vehicle authorization.
@@ -14,40 +14,61 @@ INPUT_SHAPE = (1, 8, 16, 1024)
 OUTPUT_SHAPE = (1, 8, 16, 4096)
 
 
-def compare_case(cpu, gpu, high, cpu_feeds, gpu_feeds):
+def reviewed_io(row):
+  """Read the static contract from the SHA-pinned inventory verified by prepare()."""
+  from openpilot.tools.jetson.nexo_n16_candidate_transfer import REVIEWED_INDICES
+  from openpilot.tools.jetson.nexo_n16_candidate_cache import valid_sha
+  from openpilot.tools.jetson.carrot_light2_seed_candidates import OPS, tensor_bytes
+  if row is None:
+    return INPUT_SHAPE, OUTPUT_SHAPE, 'float16', CANDIDATE_SHA, 114
+  index = row['index']
+  if (type(index) is not int or index not in REVIEWED_INDICES or index == 114 or row['op'] not in OPS
+      or not valid_sha(row['sha256']) or row['sha256'] == CANDIDATE_SHA):
+    raise ValueError('Unreviewed sibling candidate')
+  kind, shape, fixed = row['inputs'][0]
+  (out_kind, out_shape, out_fixed), = row['outputs']
+  if fixed is not False or out_fixed is not False or kind != out_kind or kind not in (1, 10):
+    raise ValueError('Unsupported candidate IO')
+  for dims in (shape, out_shape):
+    tensor_bytes(kind, dims)
+  return tuple(shape), tuple(out_shape), {1: 'float32', 10: 'float16'}[kind], row['sha256'], index
+
+
+def compare_case(cpu, gpu, high, cpu_feeds, gpu_feeds, *, sibling=None):
   """Use P0's rounded FP64 oracle and unchanged absolute tolerance."""
   import numpy as np
-  dtype = np.dtype('float16')
+  input_shape, output_shape, kind, _, _ = reviewed_io(sibling)
+  dtype = np.dtype(kind)
   for feeds in (cpu_feeds, gpu_feeds):
     if not isinstance(feeds, dict) or len(feeds) != 1:
       raise ValueError('Expected one candidate input')
     value = next(iter(feeds.values()))
-    if (not isinstance(value, np.ndarray) or value.shape != INPUT_SHAPE
+    if (not isinstance(value, np.ndarray) or value.shape != input_shape
         or value.dtype != dtype or not np.isfinite(value).all()):
       raise ValueError('Invalid candidate input')
   digest = input_digest(cpu_feeds)
   if digest != input_digest(gpu_feeds):
     raise ValueError('Candidate inputs differ')
-  oracle = rounded_reference(high, OUTPUT_SHAPE, dtype)
+  oracle = rounded_reference(high, output_shape, dtype)
   errors = {
-    'cpu_vs_oracle': absolute_error(oracle, cpu, OUTPUT_SHAPE, dtype),
-    'gpu_vs_oracle': absolute_error(oracle, gpu, OUTPUT_SHAPE, dtype),
-    'gpu_vs_cpu': absolute_error(cpu, gpu, OUTPUT_SHAPE, dtype),
+    'cpu_vs_oracle': absolute_error(oracle, cpu, output_shape, dtype),
+    'gpu_vs_oracle': absolute_error(oracle, gpu, output_shape, dtype),
+    'gpu_vs_cpu': absolute_error(cpu, gpu, output_shape, dtype),
   }
   return {'input_sha256': digest, 'max_abs_errors': errors,
           'passed': all(error <= ATOL for error in errors.values())}
 
 
-def compare_suite(cases, *, inventory_sha256, candidate_sha256):
+def compare_suite(cases, *, inventory_sha256, candidate_sha256, sibling=None):
   """Reject partial suites; report every numerical failure, never average."""
-  if inventory_sha256 != INVENTORY_SHA or candidate_sha256 != CANDIDATE_SHA:
+  if inventory_sha256 != INVENTORY_SHA or candidate_sha256 != reviewed_io(sibling)[3]:
     raise ValueError('Unreviewed candidate identity')
   if not isinstance(cases, dict) or set(cases) != set(CASES):
     raise ValueError('All four P0 synthetic cases required')
-  rows = {name: compare_case(**cases[name]) for name in CASES}
+  rows = {name: compare_case(**cases[name], sibling=sibling) for name in CASES}
   if len({row['input_sha256'] for row in rows.values()}) != len(CASES):
     raise ValueError('Repeated synthetic input')
-  return {'scope': 'isolated_candidate_114_output_comparison',
+  return {'scope': f'isolated_candidate_{reviewed_io(sibling)[4]}_output_comparison',
           'inventory_sha256': inventory_sha256, 'candidate_sha256': candidate_sha256,
           'absolute_tolerance': ATOL, 'relative_tolerance': 0.0,
           'cases': rows, 'case_count': len(rows),
@@ -58,14 +79,19 @@ def compare_suite(cases, *, inventory_sha256, candidate_sha256):
           'vehicle_control_enabled': False}
 
 
-def require_reviewed(study):
+def require_reviewed(study, *, batch=False):
+  if batch:
+    if study.get('inventory_sha256') != INVENTORY_SHA:
+      raise ValueError('Batch requires pinned inventory')
+    reviewed_io(study['candidate'])
+    return
   if (study.get('inventory_sha256') != INVENTORY_SHA
       or study.get('candidate', {}).get('index') != 114
       or study['candidate'].get('sha256') != CANDIDATE_SHA):
     raise ValueError('Only reviewed N16 candidate 114 is admitted for parity')
 
 
-def execute_private(study, source, plan, checkpoint, *, derived=None, derived_sha=None):
+def execute_private(study, source, plan, checkpoint, *, derived=None, derived_sha=None, batch=False):
   """Only inside the existing monitored warm worker. Never publish/load a live plan."""
   import numpy as np
   import onnx
@@ -75,9 +101,17 @@ def execute_private(study, source, plan, checkpoint, *, derived=None, derived_sh
   from openpilot.tools.jetson.nexo_n16_upstream_audit import blob_id, read_bounded, BLOBS
   from jetlink.server.backends.trt import engine as vendor_engine
 
-  require_reviewed(study)
+  from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as strong
+  from jetlink.server.backends.trt import cudart
+  require_reviewed(study, batch=batch)
+  sibling = study['candidate'] if batch else None
+  if batch and derived is not None:
+    raise ValueError('Only candidate 114 admits the reviewed derived graph')
+  input_shape, output_shape, kind, digest, index = reviewed_io(sibling)
+  dtype = np.dtype(kind)
+  elem_type = 10 if kind == 'float16' else 1
   checkpoint()
-  if source_digest(source) != CANDIDATE_SHA:
+  if source_digest(source) != digest:
     raise ValueError('Staged candidate bytes changed')
   if blob_id(read_bounded(Path(vendor_engine.__file__))) != BLOBS['server/backends/trt/engine.py']:
     raise ValueError('Unexpected loaded vendor engine')
@@ -86,12 +120,12 @@ def execute_private(study, source, plan, checkpoint, *, derived=None, derived_sh
   graph = model.graph
   if (model.functions or graph.sparse_initializer or len(graph.node) != 1
       or len(graph.input) != 1 or len(graph.output) != 1
-      or len(graph.initializer) != 1 or len(model.opset_import) != 1
+      or len(graph.initializer) != (len(sibling['inputs']) - 1 if batch else 1) or len(model.opset_import) != 1
       or model.opset_import[0].domain or graph.node[0].domain
-      or graph.node[0].op_type != 'MatMul' or getattr(graph.node[0], 'overload', '')
+      or graph.node[0].op_type != (sibling['op'] if batch else 'MatMul') or getattr(graph.node[0], 'overload', '')
       or any(t.external_data or t.data_location != 0 for t in graph.initializer)
-      or port(graph.input[0]) != (10, list(INPUT_SHAPE))
-      or port(graph.output[0]) != (10, list(OUTPUT_SHAPE))):
+      or port(graph.input[0]) != (elem_type, list(input_shape))
+      or port(graph.output[0]) != (elem_type, list(output_shape))):
     raise ValueError('Unexpected candidate operator or IO contract')
   onnx.checker.check_model(model, full_check=True)
   name, output = graph.input[0].name, graph.output[0].name
@@ -106,7 +140,6 @@ def execute_private(study, source, plan, checkpoint, *, derived=None, derived_sh
   diagnostics = None
   if derived is not None:
     from onnx.reference import ReferenceEvaluator
-    from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as strong
     if source_digest(derived) != derived_sha or derived_sha == CANDIDATE_SHA:
       raise ValueError('Derived graph digest changed')
     derived_model = onnx.load(derived, load_external_data=False)
@@ -114,9 +147,8 @@ def execute_private(study, source, plan, checkpoint, *, derived=None, derived_sh
       raise ValueError('Derived graph differs from reviewed explicit casts')
     derived_reference = ReferenceEvaluator(derived_model)
     diagnostics = {'derived_graph_sha256': derived_sha, 'native_accumulation_measured': False, 'cases': {}}
-  dtype = np.dtype('float16')
   cases = {}
-  for case, data in case_inputs(INPUT_SHAPE, dtype, 114):
+  for case, data in case_inputs(input_shape, dtype, index):
     checkpoint()
     feeds = {name: data}
     sha = input_digest(feeds)
@@ -127,7 +159,7 @@ def execute_private(study, source, plan, checkpoint, *, derived=None, derived_sh
     cases[case] = {'cpu': cpu.copy(), 'high': high.copy(), 'cpu_feeds': {name: data.copy()}}
     if diagnostics is not None:
       transformed, = derived_reference.run(None, feeds)
-      error = absolute_error(rounded_reference(high, OUTPUT_SHAPE, dtype), transformed, OUTPUT_SHAPE, dtype)
+      error = absolute_error(rounded_reference(high, output_shape, dtype), transformed, output_shape, dtype)
       if error > ATOL or input_digest(feeds) != sha:
         raise ValueError('Derived CPU graph is not equivalent to pinned oracle')
       diagnostics['cases'][case] = {'derived_cpu_vs_oracle': error}
@@ -140,41 +172,48 @@ def execute_private(study, source, plan, checkpoint, *, derived=None, derived_sh
   engine = vendor_engine.TrtEngine(str(plan))
   try:
     if (set(engine.inputs) != {name} or set(engine.outputs) != {output}
-        or tuple(engine.inputs[name].shape) != INPUT_SHAPE
-        or tuple(engine.outputs[output].shape) != OUTPUT_SHAPE
+        or tuple(engine.inputs[name].shape) != input_shape
+        or tuple(engine.outputs[output].shape) != output_shape
         or engine.inputs[name].dtype != dtype or engine.outputs[output].dtype != dtype):
       raise ValueError('TensorRT IO differs from pinned candidate')
     if diagnostics is not None:
-      from jetlink.server.backends.trt import cudart
       diagnostics['engine'] = strong.inspect_engine(engine, vendor_engine.trt)
+      io = diagnostics['engine']['io']
+    else:
+      io = strong.inspect_bindings(engine, vendor_engine.trt, dtype=kind)
+    synchronized_us = {}
     for case in CASES:
       checkpoint()
       feeds = cases[case]['cpu_feeds']
       target = engine.host_input(name)
       np.copyto(target, feeds[name], casting='no')
       cases[case]['gpu_feeds'] = {name: target.copy()}
+      engine.outputs[output].host.fill(np.nan)
       values = engine.run()
-      if set(values) != {output}:
+      synchronized_us[case] = engine.last_gpu_us
+      if set(values) != {output} or values[output] is not engine.outputs[output].host:
         raise ValueError('Unexpected TensorRT outputs')
       cases[case]['gpu'] = values[output].copy()
+      # Read device input back after synchronized execution; host copy alone is insufficient.
+      binding = engine.inputs[name]
+      target.fill(np.nan)
+      cudart.memcpy_d2h_async(binding.host_ptr, binding.device_ptr, binding.nbytes, engine.stream)
+      cudart.stream_sync(engine.stream)
+      if input_digest({name: target}) != input_digest(feeds):
+        raise ValueError('Device input readback differs')
       if diagnostics is not None:
-        # Read device input back after synchronized execution; host copy alone is insufficient.
-        binding = engine.inputs[name]
-        cudart.memcpy_d2h_async(binding.host_ptr, binding.device_ptr, binding.nbytes, engine.stream)
-        cudart.stream_sync(engine.stream)
-        if input_digest({name: target}) != input_digest(feeds):
-          raise ValueError('Device input readback differs')
         diagnostics['cases'][case].update(strong.error_detail(cases[case]['cpu'], cases[case]['gpu'], cases[case]['high']),
                                          device_input_readback_verified=True)
       checkpoint()
   finally:
     engine.close()
   checkpoint()
-  if source_digest(source) != CANDIDATE_SHA or source_digest(plan) != plan_sha:
+  if source_digest(source) != digest or source_digest(plan) != plan_sha:
     raise ValueError('Private trial source or plan changed')
-  result = compare_suite(cases, inventory_sha256=INVENTORY_SHA, candidate_sha256=CANDIDATE_SHA)
+  result = compare_suite(cases, inventory_sha256=INVENTORY_SHA, candidate_sha256=digest, sibling=sibling)
   result.update(gpu_execution_provenance_verified=True, gpu_inference_verified=True,
                 gpu_parity_verified=result['numerical_comparison_passed'],
+                io=io, synchronized_run_us=synchronized_us, device_input_readback_verified=True,
                 plan_sha256=plan_sha, cpu_backend='onnxruntime_cpu',
                 oracle_backend='onnx_reference_fp64_rounded', ort_version=ort.__version__,
                 gpu_backend='pinned_carrot_trt_synchronized', synthetic_only=True)
@@ -185,20 +224,24 @@ def execute_private(study, source, plan, checkpoint, *, derived=None, derived_sh
   return result
 
 
-def validate_receipt(result):
+def validate_receipt(result, *, sibling=None):
   """Check all bounded worker metrics independently before final guard."""
   import math
   from openpilot.tools.jetson.nexo_n16_candidate_cache import valid_sha
   if (not isinstance(result, dict)
-      or result.get('scope') != 'isolated_candidate_114_output_comparison'
+      or result.get('scope') != f'isolated_candidate_{reviewed_io(sibling)[4]}_output_comparison'
       or result.get('inventory_sha256') != INVENTORY_SHA
-      or result.get('candidate_sha256') != CANDIDATE_SHA
+      or result.get('candidate_sha256') != reviewed_io(sibling)[3]
       or not valid_sha(result.get('plan_sha256'))
       or result.get('absolute_tolerance') != ATOL or result.get('relative_tolerance') != 0.0
       or result.get('case_count') != len(CASES)
       or any(result.get(k) is not True for k in ('gpu_execution_provenance_verified', 'gpu_inference_verified', 'synthetic_only'))
       or any(result.get(k) is not False for k in ('full_model_equivalence_verified', 'production_activation_allowed', 'vehicle_control_enabled'))):
     raise ValueError('Invalid private parity receipt')
+  timings = result.get('synchronized_run_us')
+  if (result.get('device_input_readback_verified') is not True or not isinstance(timings, dict)
+      or set(timings) != set(CASES) or any(type(t) is not int or t < 0 for t in timings.values())):
+    raise ValueError('Incomplete readback or timing evidence')
   rows = result.get('cases')
   if not isinstance(rows, dict) or set(rows) != set(CASES):
     raise ValueError('Incomplete parity receipt cases')

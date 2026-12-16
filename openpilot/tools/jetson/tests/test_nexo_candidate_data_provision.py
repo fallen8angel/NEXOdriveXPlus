@@ -63,7 +63,11 @@ def test_refuse_existing_and_never_repair(layout, kind):
   elif kind == 'file':
     base.write_bytes(b'untouched')
   else:
-    base.mkdir(mode=0o755 if kind == 'world' else 0o700)
+    base.mkdir(mode=0o700)
+    if kind == 'world':
+      # mkdir is filtered by the test runner's umask, including restrictive 0077.
+      base.chmod(0o755)
+      assert stat.S_IMODE(base.stat().st_mode) == 0o755
   before = base.lstat()
   target_before = target.stat()
   uid = os.getuid() + 1 if kind == 'wrong-owner' else os.getuid()

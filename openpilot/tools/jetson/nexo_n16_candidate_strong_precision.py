@@ -109,29 +109,76 @@ def dense_strides(shape):
   return tuple(reversed(result))
 
 
+def inspect_bindings(engine, trt, *, dtype='float16'):
+  """Validate static, scalar Jetlink buffers before any H2D or enqueue."""
+  import numpy as np
+  native, context = engine.engine, engine.context
+  dtype = np.dtype(dtype)
+  scalar = {'float16': trt.float16, 'float32': trt.float32}[dtype.name]
+  names = [native.get_tensor_name(i) for i in range(native.num_io_tensors)]
+  if (len(names) != 2 or any(not isinstance(n, str) or not n for n in names)
+      or len(set(names)) != 2 or set(names) != set(engine.bindings)
+      or len(engine.inputs) != 1 or len(engine.outputs) != 1
+      or set(engine.inputs) | set(engine.outputs) != set(names)):
+    raise ValueError('Unexpected TensorRT IO names or count')
+  rows = {}
+  ranges = {'host': [], 'device': []}
+  for name in names:
+    b = engine.bindings[name]
+    is_input = name in engine.inputs
+    mode = trt.TensorIOMode.INPUT if is_input else trt.TensorIOMode.OUTPUT
+    if ((engine.inputs if is_input else engine.outputs)[name] is not b
+        or b.name != name or b.is_input is not is_input or native.get_tensor_mode(name) != mode):
+      raise ValueError(f'{name}: invalid binding direction')
+    shape = tuple(b.shape)
+    host = b.host
+    if (not shape or any(type(d) is not int or d <= 0 for d in shape)
+        or shape != tuple(native.get_tensor_shape(name)) or shape != tuple(context.get_tensor_shape(name))
+        or shape != host.shape or native.get_tensor_dtype(name) != scalar
+        or b.dtype != dtype or host.dtype != dtype):
+      raise ValueError(f'{name}: inconsistent static shape or dtype')
+    if (native.get_tensor_format(name) != trt.TensorFormat.LINEAR
+        or native.get_tensor_location(name) != trt.TensorLocation.DEVICE
+        or native.get_tensor_vectorized_dim(name) != -1):
+      raise ValueError(f'{name}: non-dense format, vectorization or location')
+    # TRT 10.3 NvInferRuntime.h also documents -1 for *unknown* names.
+    # Infer scalar storage only after positive identity, dtype and layout checks.
+    components = native.get_tensor_components_per_element(name)
+    width = native.get_tensor_bytes_per_component(name)
+    if (type(components) is not int or type(width) is not int
+        or components not in (-1, 1) or width not in (-1, dtype.itemsize)):
+      raise ValueError(f'{name}: invalid components={components}, bytes_per_component={width}')
+    strides = tuple(context.get_tensor_strides(name))
+    expected = dense_strides(shape)
+    # Strides are in elements. A singleton coordinate can only be zero.
+    if (len(strides) != len(shape) or any(type(s) is not int or s < 0 or (d > 1 and s != e)
+                                         for d, s, e in zip(shape, strides, expected, strict=True))):
+      raise ValueError(f'{name}: non-dense strides={strides}, expected={expected}, shape={shape}')
+    size = math.prod(shape) * dtype.itemsize
+    if b.nbytes != size or host.nbytes != size or not host.flags.c_contiguous or not host.flags.writeable:
+      raise ValueError(f'{name}: invalid host layout or byte count, expected={size}')
+    for kind, pointer, registered in (('device', b.device_ptr, context.get_tensor_address(name)),
+                                      ('host', b.host_ptr, host.ctypes.data)):
+      if (any(isinstance(p, bool) or not isinstance(p, (int, np.integer)) for p in (pointer, registered))
+          or not 0 < int(pointer) <= (1 << 64) - size or int(registered) != int(pointer)):
+        raise ValueError(f'{name}: invalid {kind} binding address ({type(registered).__name__})')
+      start = int(pointer)
+      if any(start < end and start + size > begin for begin, end in ranges[kind]):
+        raise ValueError(f'{name}: overlapping {kind} buffers')
+      ranges[kind].append((start, start + size))
+    rows[name] = {'shape': list(shape), 'strides': list(strides), 'format': 'LINEAR',
+                  'dtype': dtype.name, 'is_input': is_input, 'bytes': size, 'vectorized_dim': -1,
+                  'reported_components': components, 'reported_component_bytes': width,
+                  'components_per_element': 1, 'bytes_per_component': dtype.itemsize,
+                  'device_address_verified': True, 'host_address_verified': True}
+  return rows
+
+
 def inspect_engine(engine, trt):
-  """Validate the pinned vendor's dense host-buffer assumption before enqueue."""
   native, context = engine.engine, engine.context
   if native.profiling_verbosity != trt.ProfilingVerbosity.DETAILED:
     raise ValueError('Detailed native inspector unavailable')
-  if native.num_io_tensors != len(engine.bindings):
-    raise ValueError('Unexpected engine IO tensor count')
-  rows = {}
-  for name, b in engine.bindings.items():
-    shape = tuple(b.shape)
-    strides = tuple(context.get_tensor_strides(name))
-    if (native.get_tensor_format(name) != trt.TensorFormat.LINEAR
-        or native.get_tensor_vectorized_dim(name) != -1
-        or native.get_tensor_components_per_element(name) != 1
-        or native.get_tensor_bytes_per_component(name) != 2
-        or native.get_tensor_location(name) != trt.TensorLocation.DEVICE
-        or strides != dense_strides(shape) or b.nbytes != math.prod(shape) * 2
-        or int(context.get_tensor_address(name)) != b.device_ptr
-        or not b.host.flags.c_contiguous):
-      raise ValueError('Unsafe non-dense TensorRT IO or binding address')
-    rows[name] = {'shape': list(shape), 'strides': list(strides), 'format': 'LINEAR',
-                  'bytes': b.nbytes, 'vectorized_dim': -1, 'components_per_element': 1,
-                  'bytes_per_component': 2, 'device_address_verified': True}
+  rows = inspect_bindings(engine, trt)
   inspector = native.create_engine_inspector()
   inspector.execution_context = context
   raw = inspector.get_engine_information(trt.LayerInformationFormat.JSON)
@@ -184,7 +231,7 @@ def validate_probe_record(record, baseline_seed):
     error = row.get('max_abs_error')
     if (row.get('device_input_readback_verified') is not True
         or not isinstance(index, list) or len(index) != len(OUTPUT_SHAPE)
-        or any(type(i) is not int or not 0 <= i < size for i, size in zip(index, OUTPUT_SHAPE))
+        or any(type(i) is not int or not 0 <= i < size for i, size in zip(index, OUTPUT_SHAPE, strict=True))
         or row.get('output_element_count') != math.prod(OUTPUT_SHAPE)
         or type(row.get('over_tolerance_count')) is not int
         or not 0 <= row['over_tolerance_count'] <= math.prod(OUTPUT_SHAPE)

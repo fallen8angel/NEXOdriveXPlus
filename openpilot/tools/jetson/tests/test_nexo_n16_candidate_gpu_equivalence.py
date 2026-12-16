@@ -103,7 +103,8 @@ def test_worker_receipt_rejects_missing_execution_and_inconsistent_metrics():
     runtime.validate_receipt(result)
   # Mock receipt only, never treated as actual hardware execution in tests.
   result.update(gpu_execution_provenance_verified=True, gpu_inference_verified=True,
-                gpu_parity_verified=True, synthetic_only=True, plan_sha256='a' * 64)
+                gpu_parity_verified=True, synthetic_only=True, device_input_readback_verified=True,
+                synchronized_run_us=dict.fromkeys(parity.CASES, 13), plan_sha256='a' * 64)
   assert runtime.validate_receipt(result)
   result['cases']['ramp']['max_abs_errors']['gpu_vs_cpu'] = .01
   with pytest.raises(ValueError, match='Inconsistent parity case'):
@@ -120,3 +121,40 @@ def test_p0_shared_case_inputs_preserve_seed_and_order():
   np.testing.assert_array_equal(rows['constant'], np.full(shape, .03125, dtype=dtype))
   np.testing.assert_array_equal(rows['ramp'], np.linspace(-.125, .125, 6, dtype=np.float32).reshape(shape).astype(dtype))
   np.testing.assert_array_equal(rows['random'], np.random.default_rng(20261213 + 114).uniform(-.125, .125, size=shape).astype(dtype))
+
+
+@pytest.mark.parametrize('kind,dtype', [(1, np.float32), (10, np.float16)])
+def test_reviewed_siblings_use_their_own_contract(kind, dtype):
+  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
+  from openpilot.tools.jetson.nexo_n16_candidate_transfer import REVIEWED_INDICES
+  for index in REVIEWED_INDICES:
+    if index == 114:
+      continue
+    row = {'index': index, 'op': 'MatMul', 'inputs': [[kind, [2, 3], False], [kind, [3, 2], True]],
+           'outputs': [[kind, [2, 2], False]], 'sha256': f'{index:064x}'}
+    cases = {}
+    for name, data in parity.case_inputs((2, 3), dtype, index):
+      out = data[:, :2].copy()
+      cases[name] = dict(cpu=out, high=out.astype(np.float64), gpu=out.copy(),
+                         cpu_feeds={'x': data}, gpu_feeds={'x': data.copy()})
+    keys = dict(inventory_sha256=parity.INVENTORY_SHA, candidate_sha256=row['sha256'], sibling=row)
+    result = parity.compare_suite(cases, **keys)
+    assert result['numerical_comparison_passed'] and not result['gpu_parity_verified']
+    result.update(gpu_execution_provenance_verified=True, gpu_inference_verified=True,
+                  gpu_parity_verified=True, synthetic_only=True, device_input_readback_verified=True,
+                synchronized_run_us=dict.fromkeys(parity.CASES, 13), plan_sha256='b' * 64)
+    assert parity.validate_receipt(result, sibling=row)
+    with pytest.raises(ValueError):
+      parity.validate_receipt(result)
+    cases['random']['gpu'][0, 0] += .01
+    assert parity.compare_suite(cases, **keys)['failed_cases'] == ['random']
+    with pytest.raises(ValueError):
+      parity.reviewed_io(dict(row, index=114))
+    with pytest.raises(ValueError):
+      parity.reviewed_io(dict(row, outputs=[[kind, [-1], False]]))
+
+
+def test_unpinned_batch_denied():
+  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
+  with pytest.raises(ValueError, match='pinned inventory'):
+    parity.require_reviewed({'inventory_sha256': 'f' * 64}, batch=True)
