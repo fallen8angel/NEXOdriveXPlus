@@ -39,6 +39,7 @@ WARM_STABLE_SAMPLES = 3
 PAIR_REPORT = 'last-candidate-pair.json'
 PARITY_REPORT = 'last-candidate-parity.json'
 PRECISION_REPORT = 'last-candidate-precision.json'
+STRONG_REPORT = 'last-candidate-strong-precision.json'
 COLD_CHECKPOINT = 'cold-checkpoint'
 CHECKPOINT_META = 'receipt.json'
 # Reviewed schema-1 predecessor: same pinned vendor/profile and seed format.
@@ -232,6 +233,8 @@ def worker(parent, release, directory, pin, index, stage, output, runtime, permi
            reboot_memory_totals=None, verify_parity=False, precision_probe=False):
   child_session(parent)
   os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
+  if precision_probe == 'strong_explicit_fp32':
+    os.environ['NVIDIA_TF32_OVERRIDE'] = '0'
   os.nice(5)
   from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor, _vendor_builder
   from openpilot.tools.jetson.carrot_external_plan import runtime_identity
@@ -509,9 +512,12 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     raise ValueError('Explicit cold checkpoint receipt SHA256 required')
   if type(verify_parity) is not bool or (verify_parity and (resume_cold is None or save_cold_only)):
     raise ValueError('Parity requires explicit warm-only resume')
-  if type(precision_probe) is not bool or (precision_probe and not verify_parity):
+  if (type(precision_probe) is not bool and precision_probe != 'strong_explicit_fp32') or (precision_probe and not verify_parity):
     raise ValueError('FP32 precision probe requires explicit private parity')
-  if precision_probe:
+  strong_probe = precision_probe == 'strong_explicit_fp32'
+  if strong_probe:
+    from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as precision
+  elif precision_probe:
     from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
   if verify_parity:
     from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
@@ -557,7 +563,8 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     live = getattr(guard, 'live_state', guard)
     lease = GuardLease(lambda: unchanged() and live() is True)
     ctx = multiprocessing.get_context('spawn')
-    report_path = base / (PRECISION_REPORT if precision_probe else (PARITY_REPORT if verify_parity else PAIR_REPORT))
+    report_path = base / (STRONG_REPORT if strong_probe else (PRECISION_REPORT if precision_probe else
+                              (PARITY_REPORT if verify_parity else PAIR_REPORT)))
     result = {'state': 'in_progress', 'phase': 'initial_guard', 'candidate_index': index,
               'input': folder, 'inventory_sha256': pin,
               'production_activation_allowed': False, 'vehicle_control_enabled': False,
@@ -620,7 +627,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           child = ctx.Process(target=worker, args=(os.getpid(), release, directory, pin, index,
               work / mode, output, runtime, permission, seed_path if seed else None, seed,
               reboot_memory_totals if mode == 'warm' else None) + ((True,) if verify_parity else ())
-              + ((True,) if precision_probe else ()))
+              + ((precision_probe,) if precision_probe else ()))
           try:
             monitor = supervise(child, lambda: lease.allowed() and unchanged(), available, disk_ok,
                 None, mode, baseline=monitors['cold']['initial_available_bytes'] if mode == 'warm' else None)
@@ -749,7 +756,10 @@ def main():
   group.add_argument('--save-cold-only', action='store_true', help='Explicitly save one private cold checkpoint')
   group.add_argument('--resume-cold', metavar='RECEIPT_SHA256', help='Explicit warm-only resume of pinned local cold checkpoint')
   parser.add_argument('--verify-parity', action='store_true', help='Private candidate 114 warm-only synthetic parity')
-  parser.add_argument('--probe-fp32-matmul', action='store_true',
+  precision_group = parser.add_mutually_exclusive_group()
+  precision_group.add_argument('--probe-strong-fp32', action='store_true',
+                               help='Explicit strongly typed Cast/MatMul diagnostic; requires --verify-parity')
+  precision_group.add_argument('--probe-fp32-matmul', action='store_true',
                       help='Explicit fresh-cache candidate 114 FP32 MatMul precision study; requires --verify-parity')
   parser.add_argument('--confirm-disconnected', action='store_true')
   args = parser.parse_args()
@@ -762,7 +772,8 @@ def main():
     result = run_pair(CommaGuard(args.comma_ssh, args.identity_file, ROOT), ROOT, DATA,
                       args.input, args.inventory_sha256, args.index, confirm_disconnected=args.confirm_disconnected,
                       save_cold_only=args.save_cold_only, resume_cold=args.resume_cold,
-                      verify_parity=args.verify_parity, precision_probe=args.probe_fp32_matmul)
+                      verify_parity=args.verify_parity,
+                      precision_probe='strong_explicit_fp32' if args.probe_strong_fp32 else args.probe_fp32_matmul)
   finally:
     signal.signal(signal.SIGTERM, previous)
   print(json.dumps(result, ensure_ascii=False, indent=2))

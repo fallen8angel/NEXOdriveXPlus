@@ -211,12 +211,15 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
     raise RuntimeError('Offroad supervisor denied candidate trial')
   if type(verify_parity) is not bool or (verify_parity and seed is None):
     raise ValueError('Parity requires explicit warm seed; no cold fallback')
-  if type(precision_probe) is not bool or (precision_probe and not verify_parity):
+  if (type(precision_probe) is not bool and precision_probe != 'strong_explicit_fp32') or (precision_probe and not verify_parity):
     raise ValueError('FP32 precision probe requires explicit private parity')
   if verify_parity:
     from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
     parity.require_reviewed(study)
-  if precision_probe:
+  strong_probe = precision_probe == 'strong_explicit_fp32'
+  if strong_probe:
+    from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as precision
+  elif precision_probe:
     from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
   expected = binding(study)
   checked = prepare(directory, study['inventory_sha256'], study['candidate']['index'], study['runtime'])
@@ -269,6 +272,12 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
       build_seed = None
     else:
       previous_seed = target.stat()
+  build_source, build_digest = source, row['sha256']
+  if strong_probe:
+    checkpoint()
+    build_source = stage / 'explicit-fp32.onnx'
+    build_digest = precision.write_derived(source, build_source)
+    checkpoint()
   precision_evidence = []
   def record_precision(evidence):
     if precision_evidence or evidence != precision.EVIDENCE:
@@ -276,13 +285,15 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
     checkpoint()
     precision_evidence.append(evidence)
   builder_options = {'on_precision_verified': record_precision} if precision_probe else {}
+  if strong_probe:
+    builder_options['strong_precision'] = True
   from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
   try:
-    with exact_candidate_input(source, stage, row['sha256']), bounded_vendor_builder(
+    with exact_candidate_input(build_source, stage, build_digest), bounded_vendor_builder(
         vendor, 256, allow_low_memory=True, no_compilation_cache=True,
         verify_lean_level=3, on_verified=checkpoint, **builder_options):
-      build_cached(vendor, source, plan, build_seed, checkpoint, verify_workspace=True,
-                   fp16=True, optimization_level=3, workspace=WORKSPACE)
+      build_cached(vendor, build_source, plan, build_seed, checkpoint, verify_workspace=True,
+                   fp16=not strong_probe, optimization_level=3, workspace=WORKSPACE)
     checkpoint()
     attached = read_report(stage / ('timing-cold.json' if build_seed is None else 'timing-seed.json'))
     if (attached.get('accepted') is not True
@@ -306,16 +317,24 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
         raise RuntimeError('Missing effective FP32 MatMul constraint evidence')
       result.update(precision_evidence=precision_evidence[0], baseline_seed_sha256=seed['sha256'],
                     baseline_seed_used=False, initial_cache='empty', fresh_cache_retained=False)
-      precision.validate_probe_record(result, seed)
+      if strong_probe:
+        result['derived_graph_sha256'] = build_digest
+      else:
+        precision.validate_probe_record(result, seed)
     if verify_parity:
-      result['parity'] = parity.execute_private(study, source, plan, checkpoint)
+      options = {'derived': build_source, 'derived_sha': build_digest} if strong_probe else {}
+      result['parity'] = parity.execute_private(study, source, plan, checkpoint, **options)
       checkpoint()
+    if strong_probe:
+      precision.validate_probe_record(result, seed)
     return result
   finally:
     plan.unlink(missing_ok=True)
     plan.with_suffix('.json').unlink(missing_ok=True)
     if precision_probe:
       (stage / NAME).unlink(missing_ok=True)
+    if strong_probe:
+      build_source.unlink(missing_ok=True)
 
 
 def compare_pair(study, cold, warm, cold_monitor, warm_monitor):

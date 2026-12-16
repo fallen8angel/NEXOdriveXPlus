@@ -65,7 +65,7 @@ def require_reviewed(study):
     raise ValueError('Only reviewed N16 candidate 114 is admitted for parity')
 
 
-def execute_private(study, source, plan, checkpoint):
+def execute_private(study, source, plan, checkpoint, *, derived=None, derived_sha=None):
   """Only inside the existing monitored warm worker. Never publish/load a live plan."""
   import numpy as np
   import onnx
@@ -103,6 +103,17 @@ def execute_private(study, source, plan, checkpoint):
   if session.get_providers() != ['CPUExecutionProvider']:
     raise ValueError('CPUExecutionProvider required')
   reference = precision_reference(model)
+  diagnostics = None
+  if derived is not None:
+    from onnx.reference import ReferenceEvaluator
+    from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as strong
+    if source_digest(derived) != derived_sha or derived_sha == CANDIDATE_SHA:
+      raise ValueError('Derived graph digest changed')
+    derived_model = onnx.load(derived, load_external_data=False)
+    if derived_model.SerializeToString() != strong.derive_model(model).SerializeToString():
+      raise ValueError('Derived graph differs from reviewed explicit casts')
+    derived_reference = ReferenceEvaluator(derived_model)
+    diagnostics = {'derived_graph_sha256': derived_sha, 'native_accumulation_measured': False, 'cases': {}}
   dtype = np.dtype('float16')
   cases = {}
   for case, data in case_inputs(INPUT_SHAPE, dtype, 114):
@@ -114,6 +125,14 @@ def execute_private(study, source, plan, checkpoint):
     if input_digest(feeds) != sha:
       raise ValueError('CPU reference mutated input')
     cases[case] = {'cpu': cpu.copy(), 'high': high.copy(), 'cpu_feeds': {name: data.copy()}}
+    if diagnostics is not None:
+      transformed, = derived_reference.run(None, feeds)
+      error = absolute_error(rounded_reference(high, OUTPUT_SHAPE, dtype), transformed, OUTPUT_SHAPE, dtype)
+      if error > ATOL or input_digest(feeds) != sha:
+        raise ValueError('Derived CPU graph is not equivalent to pinned oracle')
+      diagnostics['cases'][case] = {'derived_cpu_vs_oracle': error}
+  if diagnostics is not None:
+    del derived_reference, derived_model
   del reference, session, model, graph
   checkpoint()
   if source_digest(plan) != plan_sha:
@@ -125,6 +144,9 @@ def execute_private(study, source, plan, checkpoint):
         or tuple(engine.outputs[output].shape) != OUTPUT_SHAPE
         or engine.inputs[name].dtype != dtype or engine.outputs[output].dtype != dtype):
       raise ValueError('TensorRT IO differs from pinned candidate')
+    if diagnostics is not None:
+      from jetlink.server.backends.trt import cudart
+      diagnostics['engine'] = strong.inspect_engine(engine, vendor_engine.trt)
     for case in CASES:
       checkpoint()
       feeds = cases[case]['cpu_feeds']
@@ -135,6 +157,15 @@ def execute_private(study, source, plan, checkpoint):
       if set(values) != {output}:
         raise ValueError('Unexpected TensorRT outputs')
       cases[case]['gpu'] = values[output].copy()
+      if diagnostics is not None:
+        # Read device input back after synchronized execution; host copy alone is insufficient.
+        binding = engine.inputs[name]
+        cudart.memcpy_d2h_async(binding.host_ptr, binding.device_ptr, binding.nbytes, engine.stream)
+        cudart.stream_sync(engine.stream)
+        if input_digest({name: target}) != input_digest(feeds):
+          raise ValueError('Device input readback differs')
+        diagnostics['cases'][case].update(strong.error_detail(cases[case]['cpu'], cases[case]['gpu'], cases[case]['high']),
+                                         device_input_readback_verified=True)
       checkpoint()
   finally:
     engine.close()
@@ -147,6 +178,10 @@ def execute_private(study, source, plan, checkpoint):
                 plan_sha256=plan_sha, cpu_backend='onnxruntime_cpu',
                 oracle_backend='onnx_reference_fp64_rounded', ort_version=ort.__version__,
                 gpu_backend='pinned_carrot_trt_synchronized', synthetic_only=True)
+  if diagnostics is not None:
+    if source_digest(derived) != derived_sha:
+      raise ValueError('Derived graph changed during inference')
+    result['strong_diagnostics'] = diagnostics
   return result
 
 

@@ -211,9 +211,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.10'
-      - run: python -m pip install 'pytest>=8,<9'
+      - run: python -m pip install 'pytest>=8,<9' numpy onnx
       - name: Verify private cache handoff and guard contracts without TensorRT
-        run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_nexo_n16_candidate_cache.py openpilot/tools/jetson/tests/test_nexo_n16_candidate_supervisor.py openpilot/tools/jetson/tests/test_nexo_n16_candidate_transfer.py openpilot/tools/jetson/tests/test_nexo_candidate_data_provision.py openpilot/tools/jetson/tests/test_nexo_n16_trt_memory.py
+        run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_nexo_n16_candidate_cache.py openpilot/tools/jetson/tests/test_nexo_n16_candidate_supervisor.py openpilot/tools/jetson/tests/test_nexo_n16_candidate_transfer.py openpilot/tools/jetson/tests/test_nexo_candidate_data_provision.py openpilot/tools/jetson/tests/test_nexo_n16_trt_memory.py openpilot/tools/jetson/tests/test_nexo_n16_candidate_strong_precision.py
 
   cruise_timing_regression:
     name: Bounded NEXO cruise timing diagnostics
