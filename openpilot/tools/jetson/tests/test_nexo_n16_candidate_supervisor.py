@@ -394,7 +394,7 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
     parity_before = (base / supervisor.PARITY_REPORT).read_bytes() if probe else None
     weak_before = (base / supervisor.PRECISION_REPORT).read_bytes() if probe == strong.MODE else None
     def parity_worker(child, check, sample, disk_ok, expected, mode, **kwargs):
-      assert mode == 'warm' and child[-1] is True
+      assert mode == 'warm' and child[-1] == (probe if probe else True)
       assert child[9].read_bytes() == seed_bytes
       rows = {}
       for i, name in enumerate(parity.CASES):
@@ -432,7 +432,7 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
     out = supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 114,
                               resume_cold=digest, verify_parity=True, precision_probe=probe, **kwargs)
     success = 'candidate_precision_probe_complete' if probe else 'candidate_parity_complete'
-    assert out['state'] == ('failed' if fail else success)
+    assert out['state'] == ('failed' if fail else success), (probe, out.get('error'))
     assert out['gpu_parity_verified'] is (not fail)
     assert not out['production_activation_allowed'] and not out['vehicle_control_enabled']
     assert not out['cold_rebuilt']
