@@ -122,3 +122,27 @@ print(hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(',', ':'), a
 - sunnypilot/sunnypilot master 042e07f4e391fbad9b16ade5e1c5908be8d35ac4와
   commaai/openpilot master 6c03e6e9c2501340804721e3d69432996ac21758의 modeld.py도
   이전 검토와 동일합니다. MIT 참고 코드를 새로 복사하지 않고 기존 NEXO 자원 감독 절차를 재사용합니다.
+
+### 보고서 권한과 이전 증거가 거부된 경우
+
+eea543a9에서 previous_strong_evidence 단계의 Unsafe previous strong report는
+기존 보고서의 파일 안전 검사에서 발생합니다. 이 단계에서는 GPU를 다시 실행하지 않습니다.
+당시 로그에는 권한과 소유자, 링크 수, 파일 종류, 장치와 크기가 없어 거부 사유를 특정할 수 없습니다.
+
+기존 저장 방식은 실행 계정의 umask가 0002일 때 0664 파일을 만들 수 있었습니다.
+새 후보 시험은 실행 계정 설정을 바꾸지 않고 매번 같은 디렉터리의 고유 임시 파일에
+0600으로 기록합니다. 쓰기를 마치고 파일을 동기화한 후 원자적으로 교체합니다.
+기존 읽기 제한인 256KiB와 소유자, 동일 장치, 일반 파일, 단일 링크 조건을 유지합니다.
+그룹 또는 기타 사용자 쓰기가 허용된 파일은 재사용하지 않습니다. 새 오류에는 거부 조건을 남깁니다.
+
+이전 보고서의 권한이나 소유자를 바꿔 승인하지 마세요. 기존 기록을 그대로 두고 기존
+콜드 체크포인트의 별도 보관 SHA256으로 --resume-cold를 유지한 채 --resume-strong과
+그 뒤의 두 인수만 제외해 114번 시험부터 다시 시작할 수 있습니다.
+새 시험의 네 사례와 마지막 안전 확인이 통과하면 콘솔의 strong_suite와
+strong_evidence_sha256을 장비 밖에 별도로 보관하세요. 이 값은 측정값 대조용이며
+전자서명이 아닙니다. 시험 실패나 보고서 쓰기 실패 시에는 새 승인값을 출력하지 않습니다.
+
+당근 carrot-wip a8506841a8ab2e49988cdd0914fded7d3495f3c3의
+third_party/jetlink/jetlink/server/backends/trt/build.py에서 검토한 원자적 교체 방식은
+유지했습니다. 기존 MIT 소스를 새로 복사하지 않았습니다. 운용 엔진이나 공용 진단 파일의
+권한은 변경하지 않습니다.
