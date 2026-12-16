@@ -26,7 +26,7 @@ import tempfile
 
 from openpilot.tools.jetson import nexo_n16_candidate_cache as study_cache
 from openpilot.tools.jetson.nexo_n16_memory_admission import START_MIN, RUNTIME_FLOOR, MAX_WAIT_S, snapshot
-from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes, save_json
+from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
 
 POLL_S = 0.2
 GUARD_INTERVAL_S = 3
@@ -264,7 +264,7 @@ def worker(parent, release, directory, pin, index, stage, output, runtime, permi
     if totals != reboot_memory_totals:
       raise ValueError('Host MemTotal changed between supervisor and worker; no cold fallback')
   admission = study_cache.runtime_compatibility(expected, actual, reboot_memory_totals=totals)
-  save_json(output.with_suffix('.runtime.json'), admission)
+  save_private_report(output.with_suffix('.runtime.json'), admission)
   if admission['compatible'] is not True:
     raise ValueError('Orin runtime mismatch; no cold fallback: ' + json.dumps(admission['differences'], sort_keys=True))
   def allowed():
@@ -273,20 +273,70 @@ def worker(parent, release, directory, pin, index, stage, output, runtime, permi
     result = study_cache.build_private_candidate(vendor, directory, study, stage,
       guard=allowed, sample=meminfo_bytes, runtime=lambda: actual, seed_path=seed_path, seed=seed,
       reboot_memory_totals=totals, verify_parity=verify_parity, precision_probe=precision_probe, batch=batch)
-    save_json(output, {'study': study, 'result': result})
+    save_private_report(output, {'study': study, 'result': result})
   except Exception as error:
     if verify_parity:
-      save_json(output.with_suffix('.error.json'), {'error': f'{type(error).__name__}: {error}'[:600]})
+      save_private_report(output.with_suffix('.error.json'), {'error': f'{type(error).__name__}: {error}'[:600]})
     raise
 
 
-def read_private_result(path):
-  if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 256 << 10:
-    raise RuntimeError('Missing bounded private worker receipt')
-  with path.open('rb') as stream:
-    raw = stream.read((256 << 10) + 1)
-  if len(raw) > 256 << 10:
-    raise RuntimeError('Oversized private worker receipt')
+REPORT_LIMIT = 256 << 10
+
+
+def save_private_report(path, value):
+  """Write research evidence with owner-only access, regardless of the SSH umask."""
+  if path.is_symlink():
+    raise ValueError('Refusing to replace a symlinked candidate report')
+  data = json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()
+  if not 0 < len(data) <= REPORT_LIMIT:
+    raise ValueError(f'Invalid private report size {len(data)} bytes, maximum {REPORT_LIMIT}')
+  fd, staged = tempfile.mkstemp(dir=path.parent, prefix='.n16-report-', suffix='.tmp')
+  try:
+    with os.fdopen(fd, 'wb') as stream:
+      os.fchmod(stream.fileno(), 0o600)
+      stream.write(data)
+      stream.flush()
+      os.fsync(stream.fileno())
+    os.replace(staged, path)
+  finally:
+    Path(staged).unlink(missing_ok=True)
+
+
+def check_report_stat(st, device):
+  """Explain every rejecting condition without publishing user IDs or file contents."""
+  errors = []
+  if not stat.S_ISREG(st.st_mode):
+    errors.append('not_regular')
+  if st.st_nlink != 1:
+    errors.append(f'links={st.st_nlink}')
+  if st.st_uid != os.getuid():
+    errors.append('owner_mismatch')
+  if st.st_mode & 0o022:
+    errors.append(f'group_or_other_writable mode={stat.S_IMODE(st.st_mode):04o}')
+  if st.st_dev != device:
+    errors.append('different_device')
+  if not 0 < st.st_size <= REPORT_LIMIT:
+    errors.append(f'size={st.st_size} limit={REPORT_LIMIT}')
+  if errors:
+    raise ValueError('Unsafe previous strong report: ' + ', '.join(errors))
+
+
+def read_private_report(path):
+  """Accept safe legacy permissions. Never chmod, repair, or follow an existing file."""
+  device = path.parent.stat().st_dev
+  before = path.lstat()
+  check_report_stat(before, device)
+  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+  with os.fdopen(fd, 'rb') as stream:
+    opened = os.fstat(stream.fileno())
+    check_report_stat(opened, device)
+    if not os.path.samestat(before, opened):
+      raise ValueError('Private report replaced during open')
+    raw = stream.read(REPORT_LIMIT + 1)
+    after = os.fstat(stream.fileno())
+    if (len(raw) != opened.st_size or opened.st_ctime_ns != after.st_ctime_ns
+        or not os.path.samestat(after, path.lstat())):
+      raise ValueError('Private report changed during read')
   return json.loads(raw)
 
 
@@ -558,17 +608,7 @@ def reviewed_strong(base, proof, saved, receipt, installation):
   if not re.fullmatch('[0-9a-f]{24}', suite) or not study_cache.valid_sha(digest):
     raise ValueError('Invalid previous strong suite identity')
   path = base / f'suite-{suite}-114.json'
-  # Previous save_json reports may be 0644 in the private 0700 DATA directory.
-  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-  with os.fdopen(fd, 'rb') as stream:
-    st = os.fstat(fd)
-    if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid()
-        or st.st_mode & 0o022 or st.st_dev != base.stat().st_dev or not 0 < st.st_size <= 256 << 10):
-      raise ValueError('Unsafe previous strong report')
-    raw = stream.read((256 << 10) + 1)
-    if len(raw) != st.st_size:
-      raise ValueError('Previous report changed')
-  prior = json.loads(raw)
+  prior = read_private_report(path)
   commit = prior.get('current_source_commit')
   study = saved['study']
   if (commit not in ('14b618c1838daca7234c9e9a0b325b3d3a9c16f4', installation['source_commit'])
@@ -704,7 +744,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
       entry_reserve(base, result, lease.allowed, unchanged, wait=suite is not None)
       result['phase'] = 'checkpoint_load' if resume_cold is not None else 'cold_build'
       result['host_memory_before'] = memory_attribution()
-      save_json(report_path, result)
+      save_private_report(report_path, result)
       with tempfile.TemporaryDirectory(prefix='pair-', dir=base) as tmp:
         work = Path(tmp)
         records, monitors = {}, {}
@@ -742,7 +782,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
         for mode in modes:
           if mode == 'warm':
             result['phase'] = 'warm_recovery'
-            save_json(report_path, result)
+            save_private_report(report_path, result)
             recovery = wait_for_warm_headroom(lease.allowed, unchanged, disk_ok,
                 monitors['cold']['initial_available_bytes'],
                 on_progress=lambda message: print(message, file=sys.stderr, flush=True))
@@ -770,11 +810,11 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
             permission.clear()
             diagnostic = output.with_suffix('.runtime.json')
             if diagnostic.exists() and not diagnostic.is_symlink():
-              result[record_key + '_runtime_admission'] = read_private_result(diagnostic)
+              result[record_key + '_runtime_admission'] = read_private_report(diagnostic)
             error_receipt = output.with_suffix('.error.json')
             if (verify_parity or batch_warm) and error_receipt.exists() and not error_receipt.is_symlink():
-              result['worker_error'] = read_private_result(error_receipt)
-          receipt = read_private_result(output)
+              result['worker_error'] = read_private_report(error_receipt)
+          receipt = read_private_report(output)
           checked = study_cache.prepare(directory, pin, index, receipt['study']['runtime'])
           if expected_runtime is not None and checked['runtime'] != expected_runtime:
             raise ValueError('Runtime changed since the reviewed strong probe')
@@ -810,7 +850,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           result[record_key] = record
           result['phase'] = record_key + '_complete'
           result[record_key + '_host_memory_after_worker_exit'] = memory_attribution()
-          save_json(report_path, result)
+          save_private_report(report_path, result)
         if save_cold_only:
           result['phase'] = 'checkpoint_save'
           if not (lease.allowed() and unchanged() and disk_ok() and available() >= RUNTIME_FLOOR
@@ -883,7 +923,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           sync_directory(base)
     result['host_memory_final'] = memory_attribution()
     try:
-      save_json(report_path, result)
+      save_private_report(report_path, result)
     except (OSError, ValueError) as error:
       if precision_probe:
         result['precision_probe_completed'] = False
@@ -941,7 +981,11 @@ def run_reviewed_suite(guard, root, data, folder, receipt, *, confirm_disconnect
           or result['checkpoint_receipt_sha256'] != receipt or evidence != result['precision_probe']['parity']):
         raise ValueError('Missing reviewed strong probe')
       strong.validate_probe_record(result['precision_probe'], result['cold']['output_seed'])
-      if resume_strong is not None:
+      if resume_strong is None:
+        # Publish a pin only after the final guard. Retain this console output independently.
+        summary['strong_evidence_sha256'] = strong_digest(run_id, identity['source_commit'], receipt, evidence)
+        print(json.dumps({'strong_suite': run_id, 'strong_evidence_sha256': summary['strong_evidence_sha256']}), flush=True)
+      else:
         if result.get('reused_strong_suite') != resume_strong[0]:
           raise ValueError('Previous strong probe was not revalidated')
         expected_runtime = result['precision_probe_runtime_admission']['actual_runtime']

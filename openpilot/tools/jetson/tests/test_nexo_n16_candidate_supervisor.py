@@ -208,7 +208,7 @@ def test_cold_metadata_survives_warm_recovery_failure(tmp_path, monkeypatch):
   monkeypatch.setattr(supervisor.study_cache, 'prepare', lambda *args: study)
   monkeypatch.setattr(supervisor.study_cache, 'binding', lambda *args: binding)
   monkeypatch.setattr(supervisor.study_cache, 'validate_seed', lambda *args: None)
-  monkeypatch.setattr(supervisor, 'read_private_result', lambda path: {'study': study, 'result': cold})
+  monkeypatch.setattr(supervisor, 'read_private_report', lambda path: {'study': study, 'result': cold})
   event = SimpleNamespace(set=lambda: None, clear=lambda: None)
   monkeypatch.setattr(supervisor.multiprocessing, 'get_context',
       lambda *args: SimpleNamespace(Event=lambda: event, Process=lambda **kwargs: object()))
@@ -366,7 +366,7 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
       assert child[9].read_bytes() == value['payload']
       assert child[10] == value['cold']['output_seed']
       record = dict(value['cold'], mode='warm', input_seed_sha256=child[10]['sha256'])
-    child[6].write_text(json.dumps({'study': value['study'], 'result': record}))
+    supervisor.save_private_report(child[6], {'study': value['study'], 'result': record})
     return dict(value['monitor'], mode=mode)
   monkeypatch.setattr(supervisor, 'supervise', supervise)
   monkeypatch.setattr(supervisor, 'wait_for_warm_headroom', lambda *args, **kwargs:
@@ -434,7 +434,7 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
                                'gpu_output_sha256': 'b' * 64, 'cpu_output_sha256': 'c' * 64,
                                'oracle_output_sha256': 'd' * 64}
                         for name, row in rows.items()}}
-      child[6].write_text(json.dumps({'study': value['study'], 'result': record}))
+      supervisor.save_private_report(child[6], {'study': value['study'], 'result': record})
       return dict(value['monitor'], mode=mode)
     monkeypatch.setattr(supervisor, 'supervise', parity_worker)
     out = supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 114,
@@ -527,7 +527,7 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
       raw['result']['parity'] = receipt
     else:
       assert len(child) == 12
-    child[6].write_text(json.dumps(raw))
+    supervisor.save_private_report(child[6], raw)
     return monitor
   monkeypatch.setattr(supervisor, 'supervise', paired_worker)
   out = supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 111,
@@ -680,6 +680,9 @@ def test_suite_uses_strong_first_and_stops_at_first_failure(tmp_path, monkeypatc
   assert [i for i, _ in calls] == order[:count+1]
   assert all(key == calls[0][1] for _, key in calls)
   assert out['passed_indices'] == order[:count]
+  assert ('strong_evidence_sha256' in out) == (fail_at != 114)
+  if fail_at != 114:
+    assert supervisor.study_cache.valid_sha(out['strong_evidence_sha256'])
   assert (out['state'] == 'isolated_operator_suite_complete') == (fail_at is None)
   assert not out['production_activation_allowed'] and not out['full_model_equivalence_verified']
 
@@ -715,3 +718,66 @@ def test_entry_failure_reports_both_reserves_and_stops(monkeypatch, tmp_path, fa
   assert result['entry_reserve']['initial_available_bytes'] == ram
   assert result['entry_reserve']['disk_free_bytes'] == free
   assert fake_monitor['clock']() == (supervisor.MAX_WAIT_S if reason == 'memory_start_reserve' else 0)
+
+
+@pytest.mark.parametrize('mask', [0, 0o002, 0o022, 0o077])
+def test_private_report_roundtrip_under_ssh_umasks(tmp_path, mask):
+  import stat
+  from openpilot.tools.jetson.nexo_n16_diagnostics import save_json
+  previous = tmp_path / 'legacy.json'
+  report = tmp_path / 'new.json'
+  original = os.umask(mask)
+  try:
+    save_json(previous, {'state': 'old'})
+    supervisor.save_private_report(report, {'state': 'new'})
+  finally:
+    os.umask(original)
+  assert stat.S_IMODE(report.stat().st_mode) == 0o600
+  assert supervisor.read_private_report(report) == {'state': 'new'}
+  mode = stat.S_IMODE(previous.stat().st_mode)
+  assert mode == (0o666 & ~mask)
+  if mode & 0o022:
+    with pytest.raises(ValueError, match=f'group_or_other_writable mode={mode:04o}'):
+      supervisor.read_private_report(previous)
+  else:
+    assert supervisor.read_private_report(previous) == {'state': 'old'}
+  assert stat.S_IMODE(previous.stat().st_mode) == mode
+
+
+@pytest.mark.parametrize('reason', ['links', 'not_regular', 'size', 'owner_mismatch', 'different_device'])
+def test_report_diagnoses_unsafe_metadata(tmp_path, reason):
+  path = tmp_path / 'report'
+  path.write_bytes(b'{}')
+  path.chmod(0o600)
+  if reason == 'links':
+    os.link(path, tmp_path / 'second')
+  elif reason == 'not_regular':
+    path.unlink()
+    os.mkfifo(path)
+  elif reason == 'size':
+    path.write_bytes(b' ' * (supervisor.REPORT_LIMIT + 1))
+  with pytest.raises(ValueError, match=reason):
+    if reason in ('owner_mismatch', 'different_device'):
+      st = list(path.stat())
+      st[4 if reason == 'owner_mismatch' else 2] += 1
+      supervisor.check_report_stat(os.stat_result(st), tmp_path.stat().st_dev)
+    else:
+      supervisor.read_private_report(path)
+
+
+def test_private_report_interruption_preserves_old_file_and_does_not_follow_links(tmp_path, monkeypatch):
+  path = tmp_path / 'evidence'
+  supervisor.save_private_report(path, {'original': True})
+  link = tmp_path / 'alias'
+  link.symlink_to(path)
+  with pytest.raises(ValueError, match='not_regular'):
+    supervisor.read_private_report(link)
+  with pytest.raises(ValueError, match='symlinked'):
+    supervisor.save_private_report(link, {'bad': True})
+  def interrupt(*args):
+    raise OSError('test interruption')
+  monkeypatch.setattr(supervisor.os, 'replace', interrupt)
+  with pytest.raises(OSError, match='test interruption'):
+    supervisor.save_private_report(path, {'bad': True})
+  assert supervisor.read_private_report(path) == {'original': True}
+  assert not list(tmp_path.glob('.n16-report-*'))
