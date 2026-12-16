@@ -67,6 +67,9 @@ def fake_worker(monkeypatch, tmp_path):
     assert v is vendor and tactic == 256 and kwargs['verify_lean_level'] == 3
     assert kwargs['no_compilation_cache'] is True
     kwargs['on_verified']()
+    if kwargs.get('on_precision_verified') is not None:
+      from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
+      kwargs['on_precision_verified'](dict(precision.EVIDENCE))
     yield
   def build(v, source, plan, receipt, sample, **kwargs):
     assert v is vendor and source.read_bytes() == b'fixture graph'
@@ -279,3 +282,111 @@ def test_warm_parity_plan_is_disposable(prepared, fake_worker, tmp_path, monkeyp
   assert fake_worker[1] == ['cold', 'warm']
   assert len(calls) == 1 and not calls[0].exists()
   assert (cold_stage / cache.NAME).read_bytes() == seed
+
+
+def test_precision_probe_fresh_cache_and_baseline_preserved(prepared, fake_worker, tmp_path, monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
+  from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
+  cold_stage = tmp_path / 'cold'
+  cold = run_candidate(prepared, fake_worker, cold_stage)
+  seed_path = cold_stage / cache.NAME
+  seed_bytes = seed_path.read_bytes()
+  monkeypatch.setattr(parity, 'require_reviewed', lambda study: None)
+  calls = []
+  def inspect(study, source, plan, checkpoint):
+    assert plan.exists() and source.exists()
+    assert not (plan.parent / 'baseline-seed.private').exists()
+    checkpoint()
+    calls.append(plan)
+    return {'synthetic_mock_only': True}
+  monkeypatch.setattr(parity, 'execute_private', inspect)
+  kwargs = dict(seed_path=seed_path, seed=cold['output_seed'], verify_parity=True, precision_probe=True)
+  out = run_candidate(prepared, fake_worker, tmp_path / 'precision', **kwargs)
+  assert fake_worker[1] == ['cold', 'cold']  # Fresh cache, not a baseline warm reuse.
+  assert out['mode'] == 'precision_probe'
+  precision.validate_probe_record(out, cold['output_seed'])
+  assert out['output_seed'] is None and out['input_seed_sha256'] is None
+  assert out['precision_evidence'] == precision.EVIDENCE
+  assert out['parity'] == {'synthetic_mock_only': True}
+  assert seed_path.read_bytes() == seed_bytes
+  assert len(calls) == 1 and not calls[0].exists()
+  assert not (tmp_path / 'precision' / cache.NAME).exists()
+  with pytest.raises(ValueError, match='precision probe receipt'):
+    precision.validate_probe_record(dict(out, baseline_seed_used=True), cold['output_seed'])
+  with pytest.raises(ValueError, match='explicit private parity'):
+    run_candidate(prepared, fake_worker, tmp_path / 'blocked', precision_probe=True)
+  with pytest.raises(ValueError, match='warm seed'):
+    run_candidate(prepared, fake_worker, tmp_path / 'blocked2', precision_probe=True, verify_parity=True)
+
+
+def fake_precision_native():
+  from openpilot.tools.jetson.nexo_n16_candidate_gpu_equivalence import INPUT_SHAPE, OUTPUT_SHAPE
+  flags = SimpleNamespace(TF32='tf32', PREFER_PRECISION_CONSTRAINTS='prefer', OBEY_PRECISION_CONSTRAINTS='obey')
+  types = SimpleNamespace(MATRIX_MULTIPLY='matmul', CONSTANT='const', SHUFFLE='shuffle', IDENTITY='identity')
+  trt = SimpleNamespace(BuilderFlag=flags, LayerType=types, float16='half', float32='float')
+  class Config:
+    def __init__(self):
+      self.flags = {'tf32', 'prefer'}
+    def clear_flag(self, value):
+      self.flags.discard(value)
+    def set_flag(self, value):
+      self.flags.add(value)
+    def get_flag(self, value):
+      return value in self.flags
+  class Layer:
+    type = types.MATRIX_MULTIPLY
+    num_inputs = 2
+    num_outputs = 1
+    precision = None
+    output = None
+    @property
+    def precision_is_set(self):
+      return self.precision is not None
+    def set_output_type(self, i, dtype):
+      self.output = dtype
+    def output_type_is_set(self, i):
+      return self.output is not None
+    def get_output_type(self, i):
+      return self.output
+  layer = Layer()
+  inp = SimpleNamespace(shape=INPUT_SHAPE, dtype=trt.float16)
+  out = SimpleNamespace(shape=OUTPUT_SHAPE, dtype=trt.float16)
+  network = SimpleNamespace(num_layers=2, num_inputs=1, num_outputs=1,
+      get_layer=lambda i: [SimpleNamespace(type=types.CONSTANT), layer][i],
+      get_input=lambda i: inp, get_output=lambda i: out)
+  return trt, Config(), network, layer
+
+
+def test_fp32_matmul_constraints_and_flags_read_back():
+  from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
+  trt, config, network, layer = fake_precision_native()
+  precision.configure(trt, config)
+  assert config.flags == {'obey'}
+  assert precision.constrain(trt, network, config) == precision.EVIDENCE
+  assert layer.precision == layer.get_output_type(0) == trt.float32
+  assert network.get_output(0).dtype == trt.float16
+
+
+@pytest.mark.parametrize('failure', ['tf32', 'obey', 'precision', 'output', 'io', 'topology'])
+def test_fp32_probe_fails_closed_on_missing_constraints(failure):
+  from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
+  trt, config, network, layer = fake_precision_native()
+  precision.configure(trt, config)
+  if failure == 'tf32':
+    config.flags.add('tf32')
+  elif failure == 'obey':
+    config.flags.remove('obey')
+  elif failure == 'precision':
+    class NoPrecision(type(layer)):
+      @property
+      def precision_is_set(self):
+        return False
+    layer.__class__ = NoPrecision
+  elif failure == 'output':
+    layer.set_output_type = lambda i, dtype: None
+  elif failure == 'io':
+    network.get_output(0).dtype = trt.float32
+  else:
+    layer.type = 'unexpected'
+  with pytest.raises((RuntimeError, ValueError)):
+    precision.constrain(trt, network, config)

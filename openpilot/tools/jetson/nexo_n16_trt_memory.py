@@ -18,7 +18,8 @@ def validate_tactic_dram_mib(value, *, allow_low_memory=False, allow_tighter_tac
 
 
 class _BoundedBuilder:
-  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False):
+  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False, on_precision_verified=None):
+    self._on_precision_verified = on_precision_verified
     self._strip_refit = strip_refit
     self._verify_lean_level = verify_lean_level
     self._on_returned = on_returned
@@ -52,6 +53,9 @@ class _BoundedBuilder:
       config.set_flag(flag)
       if not config.get_flag(flag):
         raise RuntimeError('TensorRT rejected DISABLE_COMPILATION_CACHE')
+    if self._on_precision_verified is not None:
+      from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
+      precision.configure(self._trt, config)
     return config
 
   def build_serialized_network(self, network, config):
@@ -80,6 +84,9 @@ class _BoundedBuilder:
         configure_strip(self._trt, config)
       if self._on_verified is not None:
         self._on_verified()
+    if self._on_precision_verified is not None:
+      from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
+      self._on_precision_verified(precision.constrain(self._trt, network, config))
     plan = self._native.build_serialized_network(network, config)
     if self._on_returned is not None:
       self._on_returned(plan is not None)
@@ -92,7 +99,8 @@ class _BoundedBuilder:
 class _TrtView:
   """Override only the pinned vendor module's TRT reference in this worker."""
 
-  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False):
+  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False, on_precision_verified=None):
+    self._on_precision_verified = on_precision_verified
     self._strip_refit = strip_refit
     self._verify_lean_level = verify_lean_level
     self._on_returned = on_returned
@@ -105,7 +113,8 @@ class _TrtView:
     if self.allocator is not None:
       builder.gpu_allocator = self.allocator
     return _BoundedBuilder(builder, self._module, self._limit,
-                           self._no_compilation_cache, self._on_verified, self._verify_lean_level, self._on_returned, self._strip_refit)
+                           self._no_compilation_cache, self._on_verified, self._verify_lean_level, self._on_returned, self._strip_refit,
+                           self._on_precision_verified)
 
   def __getattr__(self, name):
     return getattr(self._module, name)
@@ -114,7 +123,12 @@ class _TrtView:
 @contextmanager
 def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
                            no_compilation_cache=False, on_verified=None, allow_tighter_tactic=False,
-                           verify_lean_level=None, on_returned=None, strip_refit=False, allocator=None):
+                           verify_lean_level=None, on_returned=None, strip_refit=False, allocator=None,
+                           on_precision_verified=None):
+  if on_precision_verified is not None and (not callable(on_precision_verified)
+      or verify_lean_level != 3 or not no_compilation_cache or strip_refit or allocator is not None
+      or allow_tighter_tactic):
+    raise ValueError('Precision probe requires isolated lean Opt3 without refit or allocation tracing')
   if allocator is not None and strip_refit is not True:
     raise ValueError('Allocation tracing requires a private stripped plan')
   if type(strip_refit) is not bool or (strip_refit and (verify_lean_level != 3 or not callable(on_returned))):
@@ -145,7 +159,8 @@ def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
   if strip_refit:
     from openpilot.tools.jetson.nexo_n16_strip_refit import check_api
     check_api(original)
-  vendor.trt = _TrtView(original, limit, no_compilation_cache, on_verified, verify_lean_level, on_returned, strip_refit)
+  vendor.trt = _TrtView(original, limit, no_compilation_cache, on_verified, verify_lean_level,
+                        on_returned, strip_refit, on_precision_verified)
   vendor.trt.allocator = allocator
   try:
     yield

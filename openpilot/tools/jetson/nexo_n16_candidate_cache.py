@@ -197,7 +197,7 @@ def exact_candidate_input(source, stage, digest):
 
 
 def build_private_candidate(vendor, directory, study, stage, *, guard, sample, runtime, seed_path=None, seed=None,
-                            reboot_memory_totals=None, verify_parity=False):
+                            reboot_memory_totals=None, verify_parity=False, precision_probe=False):
   """One cold OR warm build in a disposable *externally supervised* worker.
 
   No automatic repeat, production cache access or whole-model build.
@@ -211,9 +211,13 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
     raise RuntimeError('Offroad supervisor denied candidate trial')
   if type(verify_parity) is not bool or (verify_parity and seed is None):
     raise ValueError('Parity requires explicit warm seed; no cold fallback')
+  if type(precision_probe) is not bool or (precision_probe and not verify_parity):
+    raise ValueError('FP32 precision probe requires explicit private parity')
   if verify_parity:
     from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
     parity.require_reviewed(study)
+  if precision_probe:
+    from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
   expected = binding(study)
   checked = prepare(directory, study['inventory_sha256'], study['candidate']['index'], study['runtime'])
   if checked != study:
@@ -253,34 +257,56 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
   with (directory / row['name']).open('rb') as stream:
     copy_verified(stream, source, row)
   previous_seed = None
+  build_seed = seed
   if seed is not None:
+    # A changed precision profile MUST NOT reuse the old FP16 timing cache.
+    # Authenticate it for baseline provenance, then discard the scratch copy.
+    target = stage / ('baseline-seed.private' if precision_probe else NAME)
     with seed_path.open('rb') as stream:
-      copy_verified(stream, stage / NAME, seed)
-    previous_seed = (stage / NAME).stat()
+      copy_verified(stream, target, seed)
+    if precision_probe:
+      target.unlink()
+      build_seed = None
+    else:
+      previous_seed = target.stat()
+  precision_evidence = []
+  def record_precision(evidence):
+    if precision_evidence or evidence != precision.EVIDENCE:
+      raise ValueError('Unexpected or repeated FP32 constraint evidence')
+    checkpoint()
+    precision_evidence.append(evidence)
+  builder_options = {'on_precision_verified': record_precision} if precision_probe else {}
   from openpilot.tools.jetson.nexo_n16_diagnostics import read_report
   try:
     with exact_candidate_input(source, stage, row['sha256']), bounded_vendor_builder(
         vendor, 256, allow_low_memory=True, no_compilation_cache=True,
-        verify_lean_level=3, on_verified=checkpoint):
-      build_cached(vendor, source, plan, seed, checkpoint, verify_workspace=True,
+        verify_lean_level=3, on_verified=checkpoint, **builder_options):
+      build_cached(vendor, source, plan, build_seed, checkpoint, verify_workspace=True,
                    fp16=True, optimization_level=3, workspace=WORKSPACE)
     checkpoint()
-    attached = read_report(stage / ('timing-cold.json' if seed is None else 'timing-seed.json'))
+    attached = read_report(stage / ('timing-cold.json' if build_seed is None else 'timing-seed.json'))
     if (attached.get('accepted') is not True
-        or attached.get('initial_cache') != ('empty' if seed is None else 'seeded')
+        or attached.get('initial_cache') != ('empty' if build_seed is None else 'seeded')
         or attached.get('effective_workspace_bytes') != WORKSPACE):
       raise RuntimeError('Missing strict timing-cache attachment evidence')
     if plan.is_symlink() or not plan.is_file() or not 0 < plan.stat().st_size <= MAX_PLAN:
       raise ValueError('Unexpected candidate plan')
     if previous_seed is not None and os.path.samestat(previous_seed, (stage / NAME).stat()):
       raise RuntimeError('Warm builder did not atomically save a fresh timing cache')
-    output = cache_receipt(study, stage / NAME, empty_bytes=attached['empty_cache_bytes'])
-    result = {'binding': expected, 'mode': 'cold' if seed is None else 'warm',
-            'accepted': True, 'input_seed_sha256': None if seed is None else seed['sha256'],
+    # Never issue a baseline-profile cache receipt for changed precision.
+    output = None if precision_probe else cache_receipt(study, stage / NAME, empty_bytes=attached['empty_cache_bytes'])
+    result = {'binding': expected, 'mode': 'precision_probe' if precision_probe else ('cold' if seed is None else 'warm'),
+            'accepted': True, 'input_seed_sha256': None if build_seed is None else build_seed['sha256'],
             'output_seed': output, 'candidate_build_completed': True,
             'runtime_admission': admission,
             'tactic_hits_measured': False, 'build_memory_fit_proven': False,
             'production_activation_allowed': False}
+    if precision_probe:
+      if precision_evidence != [precision.EVIDENCE]:
+        raise RuntimeError('Missing effective FP32 MatMul constraint evidence')
+      result.update(precision_evidence=precision_evidence[0], baseline_seed_sha256=seed['sha256'],
+                    baseline_seed_used=False, initial_cache='empty', fresh_cache_retained=False)
+      precision.validate_probe_record(result, seed)
     if verify_parity:
       result['parity'] = parity.execute_private(study, source, plan, checkpoint)
       checkpoint()
@@ -288,6 +314,8 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
   finally:
     plan.unlink(missing_ok=True)
     plan.with_suffix('.json').unlink(missing_ok=True)
+    if precision_probe:
+      (stage / NAME).unlink(missing_ok=True)
 
 
 def compare_pair(study, cold, warm, cold_monitor, warm_monitor):
