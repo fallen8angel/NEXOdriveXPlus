@@ -256,10 +256,15 @@ def worker(parent, release, directory, pin, index, stage, output, runtime, permi
     raise ValueError('Orin runtime mismatch; no cold fallback: ' + json.dumps(admission['differences'], sort_keys=True))
   def allowed():
     return permission.is_set() and os.getppid() == parent
-  result = study_cache.build_private_candidate(vendor, directory, study, stage,
-    guard=allowed, sample=meminfo_bytes, runtime=lambda: actual, seed_path=seed_path, seed=seed,
-    reboot_memory_totals=totals, verify_parity=verify_parity)
-  save_json(output, {'study': study, 'result': result})
+  try:
+    result = study_cache.build_private_candidate(vendor, directory, study, stage,
+      guard=allowed, sample=meminfo_bytes, runtime=lambda: actual, seed_path=seed_path, seed=seed,
+      reboot_memory_totals=totals, verify_parity=verify_parity)
+    save_json(output, {'study': study, 'result': result})
+  except Exception as error:
+    if verify_parity:
+      save_json(output.with_suffix('.error.json'), {'error': f'{type(error).__name__}: {error}'[:600]})
+    raise
 
 
 def read_private_result(path):
@@ -614,6 +619,9 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
             diagnostic = output.with_suffix('.runtime.json')
             if diagnostic.exists() and not diagnostic.is_symlink():
               result[mode + '_runtime_admission'] = read_private_result(diagnostic)
+            error_receipt = output.with_suffix('.error.json')
+            if verify_parity and error_receipt.exists() and not error_receipt.is_symlink():
+              result['worker_error'] = read_private_result(error_receipt)
           receipt = read_private_result(output)
           checked = study_cache.prepare(directory, pin, index, receipt['study']['runtime'])
           if receipt['study'] != checked or (mode == 'warm' and checked != study):

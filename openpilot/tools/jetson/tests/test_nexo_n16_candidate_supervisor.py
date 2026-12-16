@@ -382,6 +382,45 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   assert not out['production_activation_allowed'] and not out['gpu_parity_verified']
   assert not list(base.glob('pair-*'))
 
+  # Warm parity has its own report, never overwrites the successful pair or seed.
+  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
+  pair_bytes = (base / supervisor.PAIR_REPORT).read_bytes()
+  checkpoint_bytes = (base / supervisor.COLD_CHECKPOINT / supervisor.CHECKPOINT_META).read_bytes()
+  seed_bytes = (base / supervisor.COLD_CHECKPOINT / supervisor.study_cache.NAME).read_bytes()
+  for fail in (False, True):
+    def parity_worker(child, check, sample, disk_ok, expected, mode, **kwargs):
+      assert mode == 'warm' and child[-1] is True
+      assert child[9].read_bytes() == seed_bytes
+      rows = {}
+      for i, name in enumerate(parity.CASES):
+        error = .01 if fail and i == 0 else 0.0
+        rows[name] = {'input_sha256': str(i + 1) * 64,
+                      'max_abs_errors': {'cpu_vs_oracle': 0.0, 'gpu_vs_oracle': error, 'gpu_vs_cpu': error},
+                      'passed': error == 0}
+      mock = {'scope': 'isolated_candidate_114_output_comparison',
+              'inventory_sha256': parity.INVENTORY_SHA, 'candidate_sha256': parity.CANDIDATE_SHA,
+              'plan_sha256': 'e' * 64, 'absolute_tolerance': parity.ATOL, 'relative_tolerance': 0.0,
+              'case_count': len(rows), 'cases': rows, 'failed_cases': ['zeros'] if fail else [],
+              'numerical_comparison_passed': not fail, 'gpu_execution_provenance_verified': True,
+              'gpu_inference_verified': True, 'gpu_parity_verified': not fail, 'synthetic_only': True,
+              'full_model_equivalence_verified': False, 'production_activation_allowed': False,
+              'vehicle_control_enabled': False}
+      record = dict(value['cold'], mode='warm', input_seed_sha256=child[10]['sha256'], parity=mock)
+      child[6].write_text(json.dumps({'study': value['study'], 'result': record}))
+      return dict(value['monitor'], mode=mode)
+    monkeypatch.setattr(supervisor, 'supervise', parity_worker)
+    out = supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 114,
+                              resume_cold=digest, verify_parity=True, **kwargs)
+    assert out['state'] == ('failed' if fail else 'candidate_parity_complete')
+    assert out['gpu_parity_verified'] is (not fail)
+    assert not out['production_activation_allowed'] and not out['vehicle_control_enabled']
+    assert not out['cold_rebuilt']
+    assert (base / supervisor.PAIR_REPORT).read_bytes() == pair_bytes
+    assert (base / supervisor.COLD_CHECKPOINT / supervisor.CHECKPOINT_META).read_bytes() == checkpoint_bytes
+    assert (base / supervisor.COLD_CHECKPOINT / supervisor.study_cache.NAME).read_bytes() == seed_bytes
+    assert json.loads((base / supervisor.PARITY_REPORT).read_text())['state'] == out['state']
+    assert not list(base.glob('pair-*'))
+
 
 def test_reviewed_predecessor_checkpoint_reuses_original_receipt_and_seed(cold_checkpoint, monkeypatch):
   value = cold_checkpoint
