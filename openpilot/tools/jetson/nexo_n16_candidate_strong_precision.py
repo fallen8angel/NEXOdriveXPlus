@@ -1,0 +1,198 @@
+"""Private candidate 114 explicit cast/strongly typed precision study."""
+import json
+import math
+
+PROFILE_ID = 'candidate114_strong_explicit_fp32_tf32_off_fp16_io'
+MODE = 'strong_explicit_fp32'
+EVIDENCE = {'profile_id': PROFILE_ID, 'strongly_typed_network_requested': True,
+            'matmul_input_types': ['float32', 'float32'], 'matmul_output_type': 'float32',
+            'network_input_dtype': 'float16', 'network_output_dtype': 'float16',
+            'tf32_enabled': False, 'fp16_builder_flag': False,
+            'profiling_verbosity': 'detailed', 'native_accumulation_measured': False}
+MAX_INSPECTOR_BYTES = 32 << 10
+
+
+def derive_model(model):
+  """Only one FP16 MatMul with stored FP16 weights; keep original IO and values."""
+  import onnx
+  from onnx import helper, TensorProto
+  from openpilot.tools.jetson.nexo_n16_candidate_gpu_equivalence import INPUT_SHAPE, OUTPUT_SHAPE
+  from openpilot.tools.jetson.carrot_light2_seed_candidates import port
+  g = model.graph
+  if (model.functions or g.sparse_initializer or len(g.node) != 1
+      or len(g.input) != 1 or len(g.output) != 1 or len(g.initializer) != 1
+      or len(model.opset_import) != 1 or model.opset_import[0].domain
+      or model.opset_import[0].version < 13
+      or port(g.input[0]) != (10, list(INPUT_SHAPE))
+      or port(g.output[0]) != (10, list(OUTPUT_SHAPE))):
+    raise ValueError('Unexpected original candidate graph')
+  node, weight = g.node[0], g.initializer[0]
+  inp, out = g.input[0].name, g.output[0].name
+  if (node.op_type != 'MatMul' or node.domain or node.attribute or getattr(node, 'overload', '')
+      or list(node.input) != [inp, weight.name] or list(node.output) != [out]
+      or len({inp, out, weight.name}) != 3 or weight.data_type != TensorProto.FLOAT16
+      or list(weight.dims) != [1024, 4096] or weight.external_data or weight.data_location != 0):
+    raise ValueError('Unexpected original MatMul or weight')
+  onnx.checker.check_model(model, full_check=True)
+  derived = onnx.ModelProto()
+  derived.CopyFrom(model)
+  graph = derived.graph
+  names = {inp, out, weight.name, *(v.name for v in g.value_info)}
+  a, b, c = ('nexo_probe_input_fp32', 'nexo_probe_weight_fp32', 'nexo_probe_result_fp32')
+  if names.intersection((a, b, c)):
+    raise ValueError('Derived graph name collision')
+  del graph.node[:]
+  del graph.value_info[:]
+  graph.node.extend([
+      helper.make_node('Cast', [inp], [a], name='nexo_input_cast', to=TensorProto.FLOAT),
+      helper.make_node('Cast', [weight.name], [b], name='nexo_weight_cast', to=TensorProto.FLOAT),
+      helper.make_node('MatMul', [a, b], [c], name='nexo_fp32_matmul'),
+      helper.make_node('Cast', [c], [out], name='nexo_output_cast', to=TensorProto.FLOAT16)])
+  onnx.checker.check_model(derived, full_check=True)
+  return derived
+
+
+def write_derived(source, target):
+  import onnx
+  from openpilot.tools.jetson.nexo_n16_candidate_gpu_equivalence import CANDIDATE_SHA
+  from openpilot.tools.jetson.carrot_light2_seed_candidates import source_digest
+  if source_digest(source) != CANDIDATE_SHA or target.exists() or target.is_symlink():
+    raise ValueError('Unreviewed source or unsafe derived path')
+  derived = derive_model(onnx.load(source, load_external_data=False))
+  with target.open('xb') as stream:
+    stream.write(derived.SerializeToString())
+  return source_digest(target)
+
+
+def configure(trt, config):
+  for name in ('TF32', 'FP16', 'PREFER_PRECISION_CONSTRAINTS', 'OBEY_PRECISION_CONSTRAINTS'):
+    config.clear_flag(getattr(trt.BuilderFlag, name))
+  config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+  verify_flags(trt, config)
+
+
+def verify_flags(trt, config):
+  if (any(config.get_flag(getattr(trt.BuilderFlag, name)) for name in
+          ('TF32', 'FP16', 'PREFER_PRECISION_CONSTRAINTS', 'OBEY_PRECISION_CONSTRAINTS'))
+      or config.profiling_verbosity != trt.ProfilingVerbosity.DETAILED):
+    raise RuntimeError('Strong precision flags or inspector verbosity changed')
+
+
+def constrain(trt, network, config):
+  from openpilot.tools.jetson.nexo_n16_candidate_gpu_equivalence import INPUT_SHAPE, OUTPUT_SHAPE
+  verify_flags(trt, config)
+  if (network.num_inputs != 1 or network.num_outputs != 1
+      or tuple(network.get_input(0).shape) != INPUT_SHAPE
+      or tuple(network.get_output(0).shape) != OUTPUT_SHAPE
+      or network.get_input(0).dtype != trt.float16 or network.get_output(0).dtype != trt.float16
+      or not 1 <= network.num_layers <= 12):
+    raise ValueError('Strong graph IO differs')
+  layers = [network.get_layer(i) for i in range(network.num_layers)]
+  types = trt.LayerType
+  allowed = {types.MATRIX_MULTIPLY, types.CONSTANT, types.SHUFFLE, types.IDENTITY}
+  if hasattr(types, 'CAST'):
+    allowed.add(types.CAST)
+  mm = [layer for layer in layers if layer.type == types.MATRIX_MULTIPLY]
+  if (any(layer.type not in allowed for layer in layers) or len(mm) != 1
+      or mm[0].num_inputs != 2 or mm[0].num_outputs != 1
+      or any(mm[0].get_input(i).dtype != trt.float32 for i in range(2))
+      or mm[0].get_output(0).dtype != trt.float32):
+    raise ValueError('Strong parsed MatMul tensor types or topology differ')
+  return dict(EVIDENCE)
+
+
+def dense_strides(shape):
+  result, stride = [], 1
+  for size in reversed(shape):
+    result.append(stride)
+    stride *= size
+  return tuple(reversed(result))
+
+
+def inspect_engine(engine, trt):
+  """Validate the pinned vendor's dense host-buffer assumption before enqueue."""
+  native, context = engine.engine, engine.context
+  if native.profiling_verbosity != trt.ProfilingVerbosity.DETAILED:
+    raise ValueError('Detailed native inspector unavailable')
+  if native.num_io_tensors != len(engine.bindings):
+    raise ValueError('Unexpected engine IO tensor count')
+  rows = {}
+  for name, b in engine.bindings.items():
+    shape = tuple(b.shape)
+    strides = tuple(context.get_tensor_strides(name))
+    if (native.get_tensor_format(name) != trt.TensorFormat.LINEAR
+        or native.get_tensor_vectorized_dim(name) != -1
+        or native.get_tensor_components_per_element(name) != 1
+        or native.get_tensor_bytes_per_component(name) != 2
+        or native.get_tensor_location(name) != trt.TensorLocation.DEVICE
+        or strides != dense_strides(shape) or b.nbytes != math.prod(shape) * 2
+        or int(context.get_tensor_address(name)) != b.device_ptr
+        or not b.host.flags.c_contiguous):
+      raise ValueError('Unsafe non-dense TensorRT IO or binding address')
+    rows[name] = {'shape': list(shape), 'strides': list(strides), 'format': 'LINEAR',
+                  'bytes': b.nbytes, 'vectorized_dim': -1, 'components_per_element': 1,
+                  'bytes_per_component': 2, 'device_address_verified': True}
+  inspector = native.create_engine_inspector()
+  inspector.execution_context = context
+  raw = inspector.get_engine_information(trt.LayerInformationFormat.JSON)
+  if not isinstance(raw, str) or not 0 < len(raw.encode()) <= MAX_INSPECTOR_BYTES:
+    raise ValueError('Missing or oversized native inspector')
+  info = json.loads(raw)
+  layers = info.get('Layers') if isinstance(info, dict) else None
+  if not isinstance(layers, list) or not 0 < len(layers) <= 32 or any(not isinstance(x, dict) for x in layers):
+    raise ValueError('Unexpected native inspector layer evidence')
+  return {'io': rows, 'inspector': info, 'native_accumulation_measured': False}
+
+
+def error_detail(cpu, gpu, high):
+  import hashlib
+  import numpy as np
+  from openpilot.tools.jetson.nexo_n16_candidate_numeric import ATOL, rounded_reference
+  oracle = rounded_reference(high, gpu.shape, gpu.dtype)
+  diff = np.abs(gpu.astype(np.float64) - oracle.astype(np.float64))
+  flat = int(np.argmax(diff))
+  index = np.unravel_index(flat, gpu.shape)
+  digest = lambda x: hashlib.sha256(x.tobytes(order='C')).hexdigest()
+  return {'worst_index': [int(i) for i in index], 'gpu_value': float(gpu[index]),
+          'cpu_value': float(cpu[index]), 'oracle_value': float(oracle[index]),
+          'max_abs_error': float(diff[index]), 'over_tolerance_count': int(np.count_nonzero(diff > ATOL)),
+          'output_element_count': int(diff.size), 'gpu_output_sha256': digest(gpu),
+          'cpu_output_sha256': digest(cpu), 'oracle_output_sha256': digest(oracle)}
+
+
+def validate_probe_record(record, baseline_seed):
+  from openpilot.tools.jetson.nexo_n16_candidate_cache import valid_sha
+  from openpilot.tools.jetson.nexo_n16_candidate_gpu_equivalence import CANDIDATE_SHA, CASES, OUTPUT_SHAPE, ATOL
+  if (record.get('mode') != 'precision_probe' or record.get('precision_evidence') != EVIDENCE
+      or record.get('baseline_seed_sha256') != baseline_seed['sha256']
+      or record.get('baseline_seed_used') is not False or record.get('input_seed_sha256') is not None
+      or record.get('output_seed') is not None or record.get('initial_cache') != 'empty'
+      or record.get('fresh_cache_retained') is not False or record.get('production_activation_allowed') is not False
+      or not valid_sha(record.get('derived_graph_sha256')) or record['derived_graph_sha256'] == CANDIDATE_SHA):
+    raise ValueError('Invalid explicit precision probe receipt')
+  parity = record.get('parity')
+  if not isinstance(parity, dict):
+    raise ValueError('Missing strong parity evidence')
+  diag = parity.get('strong_diagnostics')
+  if (not isinstance(diag, dict) or diag.get('derived_graph_sha256') != record['derived_graph_sha256']
+      or diag.get('native_accumulation_measured') is not False
+      or not isinstance(diag.get('engine'), dict) or not diag['engine'].get('io')
+      or not diag['engine'].get('inspector') or set(diag.get('cases', {})) != set(CASES)):
+    raise ValueError('Incomplete strong engine diagnostics')
+  for name, row in diag['cases'].items():
+    index = row.get('worst_index')
+    error = row.get('max_abs_error')
+    if (row.get('device_input_readback_verified') is not True
+        or not isinstance(index, list) or len(index) != len(OUTPUT_SHAPE)
+        or any(type(i) is not int or not 0 <= i < size for i, size in zip(index, OUTPUT_SHAPE))
+        or row.get('output_element_count') != math.prod(OUTPUT_SHAPE)
+        or type(row.get('over_tolerance_count')) is not int
+        or not 0 <= row['over_tolerance_count'] <= math.prod(OUTPUT_SHAPE)
+        or type(error) not in (float, int) or not math.isfinite(error)
+        or error != parity['cases'][name]['max_abs_errors']['gpu_vs_oracle']
+        or (row['over_tolerance_count'] == 0) != (error <= ATOL)
+        or type(row.get('derived_cpu_vs_oracle')) not in (int, float)
+        or not 0 <= row['derived_cpu_vs_oracle'] <= ATOL
+        or any(not valid_sha(row.get(k)) for k in
+               ('gpu_output_sha256', 'cpu_output_sha256', 'oracle_output_sha256'))):
+      raise ValueError('Invalid strong case diagnostics')

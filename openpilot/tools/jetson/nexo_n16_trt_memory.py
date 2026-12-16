@@ -18,8 +18,9 @@ def validate_tactic_dram_mib(value, *, allow_low_memory=False, allow_tighter_tac
 
 
 class _BoundedBuilder:
-  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False, on_precision_verified=None):
+  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False, on_precision_verified=None, strong_precision=False):
     self._on_precision_verified = on_precision_verified
+    self._strong_precision = strong_precision
     self._strip_refit = strip_refit
     self._verify_lean_level = verify_lean_level
     self._on_returned = on_returned
@@ -30,6 +31,13 @@ class _BoundedBuilder:
     native.max_threads = 1
     if native.max_threads != 1:
       raise RuntimeError('TensorRT did not accept single builder thread')
+
+  def create_network(self, flags):
+    if self._strong_precision:
+      if flags != 0:
+        raise ValueError('Unexpected pinned vendor network flags')
+      flags = 1 << int(self._trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
+    return self._native.create_network(flags)
 
   def create_builder_config(self):
     config = self._native.create_builder_config()
@@ -54,7 +62,10 @@ class _BoundedBuilder:
       if not config.get_flag(flag):
         raise RuntimeError('TensorRT rejected DISABLE_COMPILATION_CACHE')
     if self._on_precision_verified is not None:
-      from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
+      if self._strong_precision:
+        from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as precision
+      else:
+        from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
       precision.configure(self._trt, config)
     return config
 
@@ -68,7 +79,7 @@ class _BoundedBuilder:
         raise RuntimeError('Timing-cache state unavailable or disabled; experiment must isolate compilation cache')
       if self._verify_lean_level is not None:
         if (config.builder_optimization_level != self._verify_lean_level
-            or not config.get_flag(self._trt.BuilderFlag.FP16)
+            or config.get_flag(self._trt.BuilderFlag.FP16) == self._strong_precision
             or config.get_memory_pool_limit(self._trt.MemoryPoolType.TACTIC_DRAM) != 256 * MIB
             or config.get_memory_pool_limit(self._trt.MemoryPoolType.WORKSPACE) != 256 * MIB
             or self._native.max_threads != 1 or config.max_aux_streams != 0):
@@ -85,7 +96,10 @@ class _BoundedBuilder:
       if self._on_verified is not None:
         self._on_verified()
     if self._on_precision_verified is not None:
-      from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
+      if self._strong_precision:
+        from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as precision
+      else:
+        from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
       self._on_precision_verified(precision.constrain(self._trt, network, config))
     plan = self._native.build_serialized_network(network, config)
     if self._on_returned is not None:
@@ -99,8 +113,9 @@ class _BoundedBuilder:
 class _TrtView:
   """Override only the pinned vendor module's TRT reference in this worker."""
 
-  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False, on_precision_verified=None):
+  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False, on_precision_verified=None, strong_precision=False):
     self._on_precision_verified = on_precision_verified
+    self._strong_precision = strong_precision
     self._strip_refit = strip_refit
     self._verify_lean_level = verify_lean_level
     self._on_returned = on_returned
@@ -114,7 +129,7 @@ class _TrtView:
       builder.gpu_allocator = self.allocator
     return _BoundedBuilder(builder, self._module, self._limit,
                            self._no_compilation_cache, self._on_verified, self._verify_lean_level, self._on_returned, self._strip_refit,
-                           self._on_precision_verified)
+                           self._on_precision_verified, self._strong_precision)
 
   def __getattr__(self, name):
     return getattr(self._module, name)
@@ -124,7 +139,9 @@ class _TrtView:
 def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
                            no_compilation_cache=False, on_verified=None, allow_tighter_tactic=False,
                            verify_lean_level=None, on_returned=None, strip_refit=False, allocator=None,
-                           on_precision_verified=None):
+                           on_precision_verified=None, strong_precision=False):
+  if type(strong_precision) is not bool or (strong_precision and on_precision_verified is None):
+    raise ValueError('Strong precision requires explicit candidate callback')
   if on_precision_verified is not None and (not callable(on_precision_verified)
       or verify_lean_level != 3 or not no_compilation_cache or strip_refit or allocator is not None
       or allow_tighter_tactic):
@@ -160,7 +177,7 @@ def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
     from openpilot.tools.jetson.nexo_n16_strip_refit import check_api
     check_api(original)
   vendor.trt = _TrtView(original, limit, no_compilation_cache, on_verified, verify_lean_level,
-                        on_returned, strip_refit, on_precision_verified)
+                        on_returned, strip_refit, on_precision_verified, strong_precision)
   vendor.trt.allocator = allocator
   try:
     yield

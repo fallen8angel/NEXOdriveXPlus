@@ -68,13 +68,18 @@ def fake_worker(monkeypatch, tmp_path):
     assert kwargs['no_compilation_cache'] is True
     kwargs['on_verified']()
     if kwargs.get('on_precision_verified') is not None:
-      from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
+      if kwargs.get('strong_precision'):
+        from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as precision
+      else:
+        from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
       kwargs['on_precision_verified'](dict(precision.EVIDENCE))
     yield
   def build(v, source, plan, receipt, sample, **kwargs):
-    assert v is vendor and source.read_bytes() == b'fixture graph'
+    assert v is vendor and source.read_bytes() == (b'fixture graph' if kwargs['fp16'] else b'derived graph')
     assert kwargs['workspace'] == cache.WORKSPACE and kwargs['optimization_level'] == 3
-    assert kwargs['fp16'] is True and kwargs['verify_workspace'] is True
+    assert kwargs['verify_workspace'] is True
+    if not kwargs['fp16']:
+      assert receipt is None
     sample()
     mode = 'cold' if receipt is None else 'warm'
     if receipt is not None:
@@ -390,3 +395,40 @@ def test_fp32_probe_fails_closed_on_missing_constraints(failure):
     layer.type = 'unexpected'
   with pytest.raises((RuntimeError, ValueError)):
     precision.constrain(trt, network, config)
+
+
+def test_strong_probe_uses_derived_graph_and_discards_it(prepared, fake_worker, tmp_path, monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
+  from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as strong
+  cold_stage = tmp_path / 'cold'
+  cold = run_candidate(prepared, fake_worker, cold_stage)
+  seed_path = cold_stage / cache.NAME
+  seed_bytes = seed_path.read_bytes()
+  monkeypatch.setattr(parity, 'require_reviewed', lambda study: None)
+  def derive(source, target):
+    assert source.read_bytes() == b'fixture graph'
+    target.write_bytes(b'derived graph')
+    return candidates.source_digest(target)
+  monkeypatch.setattr(strong, 'write_derived', derive)
+  calls = []
+  def inspect(study, source, plan, checkpoint, *, derived, derived_sha):
+    assert source.read_bytes() == b'fixture graph'
+    assert derived.read_bytes() == b'derived graph'
+    assert candidates.source_digest(derived) == derived_sha
+    checkpoint()
+    calls.append((plan, derived))
+    return {'synthetic_mock_only': True}
+  monkeypatch.setattr(parity, 'execute_private', inspect)
+  validated = []
+  monkeypatch.setattr(strong, 'validate_probe_record', lambda record, seed: validated.append((record, seed)))
+  out = run_candidate(prepared, fake_worker, tmp_path / 'strong', seed_path=seed_path,
+                     seed=cold['output_seed'], verify_parity=True, precision_probe=strong.MODE)
+  assert validated == [(out, cold['output_seed'])]
+  assert out['precision_evidence'] == strong.EVIDENCE
+  assert out['derived_graph_sha256'] == hashlib.sha256(b'derived graph').hexdigest()
+  assert out['input_seed_sha256'] is None and out['output_seed'] is None
+  assert out['baseline_seed_used'] is False
+  assert fake_worker[1] == ['cold', 'cold']
+  assert seed_path.read_bytes() == seed_bytes
+  assert len(calls) == 1 and not any(path.exists() for path in calls[0])
+  assert not (tmp_path / 'strong' / cache.NAME).exists()
