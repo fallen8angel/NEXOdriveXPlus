@@ -67,7 +67,7 @@ def test_no_worker_on_low_entry_or_unmatched_warm_baseline(fake_monitor):
       (supervisor.START_MIN, supervisor.START_MIN + (33 << 20), '32 MiB')):
     child = Child()
     with pytest.raises(RuntimeError, match=match):
-      supervisor.supervise(child, lambda: True, lambda: initial, lambda: True, {},
+      supervisor.supervise(child, lambda: True, lambda initial=initial: initial, lambda: True, {},
         'warm', baseline=baseline, **fake_monitor)
     assert not child.started
 
@@ -393,7 +393,7 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
                       (False, strong.MODE), (True, strong.MODE)):
     parity_before = (base / supervisor.PARITY_REPORT).read_bytes() if probe else None
     weak_before = (base / supervisor.PRECISION_REPORT).read_bytes() if probe == strong.MODE else None
-    def parity_worker(child, check, sample, disk_ok, expected, mode, **kwargs):
+    def parity_worker(child, check, sample, disk_ok, expected, mode, probe=probe, fail=fail, **kwargs):
       assert mode == 'warm' and child[-1] == (probe if probe else True)
       assert child[9].read_bytes() == seed_bytes
       rows = {}
@@ -405,6 +405,7 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
       mock = {'scope': 'isolated_candidate_114_output_comparison',
               'inventory_sha256': parity.INVENTORY_SHA, 'candidate_sha256': parity.CANDIDATE_SHA,
               'plan_sha256': 'e' * 64, 'absolute_tolerance': parity.ATOL, 'relative_tolerance': 0.0,
+              'device_input_readback_verified': True, 'synchronized_run_us': dict.fromkeys(parity.CASES, 13),
               'case_count': len(rows), 'cases': rows, 'failed_cases': ['zeros'] if fail else [],
               'numerical_comparison_passed': not fail, 'gpu_execution_provenance_verified': True,
               'gpu_inference_verified': True, 'gpu_parity_verified': not fail, 'synthetic_only': True,
@@ -452,6 +453,41 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
       assert (base / supervisor.PRECISION_REPORT).read_bytes() == weak_before
       assert out['precision_profile'] == strong.PROFILE_ID
     assert not list(base.glob('pair-*'))
+
+  # Exercise the batch path through the real supervisor and temporary-directory cleanup.
+  row = {'index': 111, 'sha256': '4' * 64, 'op': 'MatMul',
+         'inputs': [[10, [1, 2], False], [10, [2, 2], True]], 'outputs': [[10, [1, 2], False]]}
+  sibling = dict(value['study'], candidate=row)
+  monkeypatch.setattr(supervisor.study_cache, 'prepare', lambda *args: sibling)
+  monkeypatch.setattr(supervisor.study_cache, 'read_inventory', lambda *args: ({'candidates': [row]}, {}))
+  worker_calls = []
+  def paired_worker(child, check, sample, disk_ok, expected, mode, **options):
+    worker_calls.append(mode)
+    monitor = supervise(child, check, sample, disk_ok, expected, mode, **options)
+    raw = json.loads(child[6].read_text())
+    raw['study'] = sibling
+    if mode == 'warm':
+      assert child[12:] == (True, False, True)
+      receipt = json.loads((base / supervisor.PARITY_REPORT).read_text())['candidate_parity']
+      receipt.update(scope='isolated_candidate_111_output_comparison', candidate_sha256=row['sha256'])
+      raw['result']['parity'] = receipt
+    else:
+      assert len(child) == 12
+    child[6].write_text(json.dumps(raw))
+    return monitor
+  monkeypatch.setattr(supervisor, 'supervise', paired_worker)
+  out = supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 111,
+                            suite=('a' * 24, value['install']), **kwargs)
+  assert worker_calls == ['cold', 'warm']
+  assert out['state'] == 'failed' and out['phase'] == 'parity_comparison'
+  assert out['candidate_parity']['failed_cases'] == ['zeros']
+  assert not out['gpu_parity_verified'] and not list(base.glob('pair-*'))
+  assert (base / supervisor.COLD_CHECKPOINT / supervisor.CHECKPOINT_META).read_bytes() == checkpoint_bytes
+  assert (base / supervisor.COLD_CHECKPOINT / supervisor.study_cache.NAME).read_bytes() == seed_bytes
+  with pytest.raises(RuntimeError, match='Installation changed'):
+    supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 111,
+                        suite=('b' * 24, {}), **kwargs)
+  assert worker_calls == ['cold', 'warm']
 
 
 def test_reviewed_predecessor_checkpoint_reuses_original_receipt_and_seed(cold_checkpoint, monkeypatch):
@@ -538,3 +574,48 @@ def test_precision_probe_requires_explicit_parity(tmp_path):
   with pytest.raises(ValueError, match='explicit private parity'):
     supervisor.run_pair(guard, tmp_path, tmp_path, 'input-test', 'c' * 64, 114,
                         confirm_disconnected=True, resume_cold='d' * 64, precision_probe=True)
+
+
+@pytest.mark.parametrize('fail_at', [114, 111, 724, None])
+def test_suite_uses_strong_first_and_stops_at_first_failure(tmp_path, monkeypatch, fail_at):
+  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
+  from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as strong
+  from openpilot.tools.jetson.nexo_n16_candidate_transfer import REVIEWED_INDICES, REVIEWED_PIN
+  root = tmp_path / 'runtime'
+  (root / 'current').mkdir(parents=True)
+  (root / 'current/SOURCE_COMMIT').write_text('a' * 40)
+  (root / 'updates').mkdir()
+  (root / 'updates/nexo-ncm.json').write_text('{}')
+  calls = []
+  receipt = 'c' * 64
+  def fake_pair(guard, root, data, folder, pin, index, **kw):
+    calls.append((index, kw['suite']))
+    assert pin == REVIEWED_PIN and kw['confirm_disconnected'] is True
+    assert kw['resume_cold'] == (receipt if index == 114 else None)
+    assert kw['precision_probe'] == (strong.MODE if index == 114 else False)
+    if index == fail_at:
+      return {'state': 'failed', 'private_report': 'report', 'phase': 'final_guard'}
+    evidence = {'cases': {}, 'device_input_readback_verified': True, 'synchronized_run_us': {}}
+    return {'state': 'candidate_precision_probe_complete' if index == 114 else 'candidate_parity_complete',
+            'private_report': 'report', 'phase': 'complete', 'candidate_index': index, 'gpu_parity_verified': True,
+            'inventory_sha256': pin, 'vehicle_control_enabled': False, 'production_activation_allowed': False,
+            'study': {'candidate': {'index': index}}, 'candidate_parity': evidence, 'precision_probe_completed': True,
+            'precision_profile': strong.PROFILE_ID, 'checkpoint_receipt_sha256': receipt,
+            'precision_probe': {'parity': evidence}, 'cold': {'output_seed': {}}}
+  monkeypatch.setattr(supervisor, 'run_pair', fake_pair)
+  monkeypatch.setattr(parity, 'validate_receipt', lambda *a, **k: True)
+  monkeypatch.setattr(strong, 'validate_probe_record', lambda *a: None)
+  def run(confirmed):
+    return supervisor.run_reviewed_suite(lambda: True, root, tmp_path, 'input-test', receipt,
+                                         confirm_disconnected=confirmed)
+  with pytest.raises(ValueError, match='Disconnected'):
+    run(False)
+  assert not calls
+  out = run(True)
+  order = [114] + [i for i in REVIEWED_INDICES if i != 114]
+  count = order.index(fail_at) if fail_at else 12
+  assert [i for i, _ in calls] == order[:count+1]
+  assert all(key == calls[0][1] for _, key in calls)
+  assert out['passed_indices'] == order[:count]
+  assert (out['state'] == 'isolated_operator_suite_complete') == (fail_at is None)
+  assert not out['production_activation_allowed'] and not out['full_model_equivalence_verified']

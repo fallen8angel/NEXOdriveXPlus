@@ -1,4 +1,4 @@
-"""Explicit private single-candidate N16 research; optional guarded warm parity.
+"""Explicit private N16 operator research; optional guarded warm parity.
 
 Use the existing authenticated CommaGuard, protected DATA, shared engine
 lock and reserve thresholds. No service, CAN, HUD, DM or production-cache
@@ -39,7 +39,7 @@ WARM_STABLE_SAMPLES = 3
 PAIR_REPORT = 'last-candidate-pair.json'
 PARITY_REPORT = 'last-candidate-parity.json'
 PRECISION_REPORT = 'last-candidate-precision.json'
-STRONG_REPORT = 'last-candidate-strong-precision.json'
+STRONG_REPORT = 'last-candidate-strong-precision-v2.json'
 COLD_CHECKPOINT = 'cold-checkpoint'
 CHECKPOINT_META = 'receipt.json'
 # Reviewed schema-1 predecessor: same pinned vendor/profile and seed format.
@@ -230,7 +230,7 @@ def supervise(child, check, sample, disk_ok, expected, mode, *, clock=time.monot
 
 
 def worker(parent, release, directory, pin, index, stage, output, runtime, permission, seed_path, seed,
-           reboot_memory_totals=None, verify_parity=False, precision_probe=False):
+           reboot_memory_totals=None, verify_parity=False, precision_probe=False, batch=False):
   child_session(parent)
   os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
   if precision_probe == 'strong_explicit_fp32':
@@ -263,7 +263,7 @@ def worker(parent, release, directory, pin, index, stage, output, runtime, permi
   try:
     result = study_cache.build_private_candidate(vendor, directory, study, stage,
       guard=allowed, sample=meminfo_bytes, runtime=lambda: actual, seed_path=seed_path, seed=seed,
-      reboot_memory_totals=totals, verify_parity=verify_parity, precision_probe=precision_probe)
+      reboot_memory_totals=totals, verify_parity=verify_parity, precision_probe=precision_probe, batch=batch)
     save_json(output, {'study': study, 'result': result})
   except Exception as error:
     if verify_parity:
@@ -501,7 +501,7 @@ def load_cold_checkpoint(base, directory, pin, index, installation, folder, rece
 
 
 def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=False,
-             save_cold_only=False, resume_cold=None, verify_parity=False, precision_probe=False):
+             save_cold_only=False, resume_cold=None, verify_parity=False, precision_probe=False, suite=None):
   """Default matched pair, or explicit split private cold checkpoint and warm resume."""
   import re
   from openpilot.tools.jetson.carrot_external_stage import protected_data
@@ -523,6 +523,14 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
     if pin != parity.INVENTORY_SHA or index != 114:
       raise ValueError('Parity requires reviewed candidate 114')
+  sibling = suite is not None and index != 114
+  if suite is not None:
+    from openpilot.tools.jetson.nexo_n16_candidate_transfer import REVIEWED_PIN, REVIEWED_INDICES
+    if (not re.fullmatch(r'[0-9a-f]{24}', suite[0]) or pin != REVIEWED_PIN or index not in REVIEWED_INDICES
+        or save_cold_only or (sibling and (verify_parity or resume_cold is not None))
+        or (not sibling and not strong_probe)):
+      raise ValueError('Invalid isolated suite stage')
+    from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
   if confirm_disconnected is not True:
     raise ValueError('Explicit physically disconnected bench confirmation required')
   if not re.fullmatch(r'input-[A-Za-z0-9_-]{1,60}', folder):
@@ -547,6 +555,8 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     base, directory = research_paths(data, root, folder)
     installation = install_identity(release, config) if save_cold_only or resume_cold is not None else None
+    if suite is not None and install_identity(release, config) != suite[1]:
+      raise RuntimeError('Installation changed during suite')
     if save_cold_only and ((base / COLD_CHECKPOINT).exists() or (base / COLD_CHECKPOINT).is_symlink()):
       raise FileExistsError('Cold checkpoint already exists; do not repeat cold')
     report, _ = study_cache.read_inventory(directory, pin)
@@ -565,6 +575,10 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     ctx = multiprocessing.get_context('spawn')
     report_path = base / (STRONG_REPORT if strong_probe else (PRECISION_REPORT if precision_probe else
                               (PARITY_REPORT if verify_parity else PAIR_REPORT)))
+    if suite is not None:
+      report_path = base / f'suite-{suite[0]}-{index}.json'
+      if report_path.exists() or report_path.is_symlink():
+        raise FileExistsError('Refusing to overwrite a previous suite report')
     result = {'state': 'in_progress', 'phase': 'initial_guard', 'candidate_index': index,
               'input': folder, 'inventory_sha256': pin,
               'production_activation_allowed': False, 'vehicle_control_enabled': False,
@@ -617,8 +631,9 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
               result['failure_code'] = recovery['status']
               raise RuntimeError('Warm phase comparable headroom not observed: ' + recovery['status'])
             reboot_memory_totals = supervisor_reboot_totals(reboot_saved_memtotal, result['host_memory_before'], recovery)
+          batch_warm = sibling and mode == 'warm'
           record_key = 'precision_probe' if precision_probe else mode
-          result['phase'] = 'precision_probe' if precision_probe else ('warm_parity' if verify_parity else mode + '_build')
+          result['phase'] = 'precision_probe' if precision_probe else ('warm_parity' if verify_parity or batch_warm else mode + '_build')
           seed = records['cold']['output_seed'] if mode == 'warm' else None
           runtime = study['runtime'] if mode == 'warm' else None
           permission = ctx.Event()
@@ -627,7 +642,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
           child = ctx.Process(target=worker, args=(os.getpid(), release, directory, pin, index,
               work / mode, output, runtime, permission, seed_path if seed else None, seed,
               reboot_memory_totals if mode == 'warm' else None) + ((True,) if verify_parity else ())
-              + ((precision_probe,) if precision_probe else ()))
+              + ((precision_probe,) if precision_probe else ()) + ((True, False, True) if batch_warm else ()))
           try:
             monitor = supervise(child, lambda: lease.allowed() and unchanged(), available, disk_ok,
                 None, mode, baseline=monitors['cold']['initial_available_bytes'] if mode == 'warm' else None)
@@ -637,7 +652,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
             if diagnostic.exists() and not diagnostic.is_symlink():
               result[record_key + '_runtime_admission'] = read_private_result(diagnostic)
             error_receipt = output.with_suffix('.error.json')
-            if verify_parity and error_receipt.exists() and not error_receipt.is_symlink():
+            if (verify_parity or batch_warm) and error_receipt.exists() and not error_receipt.is_symlink():
               result['worker_error'] = read_private_result(error_receipt)
           receipt = read_private_result(output)
           checked = study_cache.prepare(directory, pin, index, receipt['study']['runtime'])
@@ -703,6 +718,17 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
             comparison.update(scope='single_candidate_split_session', same_session=False,
                               same_boot=result['same_boot'], controlled_performance_comparison=False)
           result.update(state='candidate_cache_pair_complete', comparison=comparison)
+          if sibling:
+            # Warm monitoring includes inference, so do not credit the cache for time or memory deltas.
+            result['comparison'] = {'exact_seed_accepted': True, 'controlled_performance_comparison': False,
+                                    'tactic_hits_measured': False}
+            result['phase'] = 'parity_comparison'
+            receipt = records['warm'].get('parity')
+            result['candidate_parity'] = receipt
+            if not parity.validate_receipt(receipt, sibling=study['candidate']):
+              raise ValueError('Candidate numerical comparison failed; no retry or activation')
+            result['monitor_scope'] = 'cold_build_then_warm_build_and_synthetic_cpu_gpu_execution'
+            result['state'] = 'candidate_parity_complete'
     except Exception as error:
       result.update(state='failed', error=f'{type(error).__name__}: {error}'[:600])
       result.setdefault('failure_code', result['phase'] + '_failed')
@@ -718,7 +744,7 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
                 and available() >= RUNTIME_FLOOR and disk_ok()):
           raise RuntimeError('Final live guard or resource check failed')
         result['phase'] = 'cold_checkpoint_saved' if cold_saved else 'complete'
-        if verify_parity:
+        if verify_parity or sibling:
           result['gpu_parity_verified'] = True
         if precision_probe:
           result['precision_probe_completed'] = True
@@ -745,6 +771,54 @@ def run_pair(guard, root, data, folder, pin, index, *, confirm_disconnected=Fals
     return result
 
 
+def run_reviewed_suite(guard, root, data, folder, receipt, *, confirm_disconnected):
+  """One explicit disconnected run. No retries or reuse of untrusted past successes."""
+  from openpilot.tools.jetson.nexo_n16_candidate_transfer import REVIEWED_PIN, REVIEWED_INDICES
+  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
+  from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as strong
+  if confirm_disconnected is not True or not study_cache.valid_sha(receipt):
+    raise ValueError('Disconnected confirmation and approved cold receipt SHA256 required')
+  release = (root / 'current').resolve(strict=True)
+  identity = install_identity(release, (root / 'updates/nexo-ncm.json').read_bytes())
+  run_id = os.urandom(12).hex()
+  summary = {'state': 'failed', 'suite': run_id, 'passed_indices': [], 'reports': {},
+             'vehicle_control_enabled': False, 'production_activation_allowed': False,
+             'full_model_equivalence_verified': False}
+  for index in (114, *(i for i in REVIEWED_INDICES if i != 114)):
+    print(f'Offline candidate {index} ({len(summary["passed_indices"]) + 1}/{len(REVIEWED_INDICES)})',
+          file=sys.stderr, flush=True)
+    first = index == 114
+    result = run_pair(guard, root, data, folder, REVIEWED_PIN, index,
+                      confirm_disconnected=confirm_disconnected, resume_cold=receipt if first else None,
+                      verify_parity=first, precision_probe=strong.MODE if first else False,
+                      suite=(run_id, identity))
+    summary['reports'][index] = result['private_report']
+    expected = 'candidate_precision_probe_complete' if first else 'candidate_parity_complete'
+    if (result['state'] != expected or result['phase'] != 'complete'
+        or result['candidate_index'] != index or result['gpu_parity_verified'] is not True
+        or result['inventory_sha256'] != REVIEWED_PIN or result['production_activation_allowed'] is not False
+        or result['vehicle_control_enabled'] is not False):
+      summary.update(stopped_at=index, phase=result.get('phase'), failure_code=result.get('failure_code'),
+                     error=result.get('worker_error') or result.get('error'),
+                     failed_cases=result.get('candidate_parity', {}).get('failed_cases'))
+      return summary
+    row = result['study']['candidate']
+    evidence = result['candidate_parity']
+    if (row['index'] != index or not parity.validate_receipt(evidence, sibling=None if first else row)
+        or evidence.get('device_input_readback_verified') is not True):
+      raise ValueError('Missing complete candidate evidence')
+    if first:
+      if (result['precision_probe_completed'] is not True or result['precision_profile'] != strong.PROFILE_ID
+          or result['checkpoint_receipt_sha256'] != receipt or evidence != result['precision_probe']['parity']):
+        raise ValueError('Missing reviewed strong probe')
+      strong.validate_probe_record(result['precision_probe'], result['cold']['output_seed'])
+    summary['passed_indices'].append(index)
+    print(json.dumps({'index': index, 'cases': evidence['cases'], 'synchronized_run_us': evidence['synchronized_run_us'],
+                      'report': result['private_report']}), flush=True)
+  summary['state'] = 'isolated_operator_suite_complete'
+  return summary
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--comma-ssh', required=True)
@@ -762,13 +836,25 @@ def main():
   precision_group.add_argument('--probe-fp32-matmul', action='store_true',
                       help='Explicit fresh-cache candidate 114 FP32 MatMul precision study; requires --verify-parity')
   parser.add_argument('--confirm-disconnected', action='store_true')
+  parser.add_argument('--reviewed-suite', action='store_true',
+                      help='Only after 114 strong parity, run 11 isolated cold/warm and accuracy checks')
   args = parser.parse_args()
+  if args.reviewed_suite:
+    from openpilot.tools.jetson.nexo_n16_candidate_transfer import REVIEWED_PIN
+    if not (args.verify_parity and args.probe_strong_fp32 and args.resume_cold and args.index == 114
+            and args.inventory_sha256 == REVIEWED_PIN and args.confirm_disconnected):
+      parser.error('Reviewed suite requires pinned, disconnected 114 strong parity with cold receipt')
   from openpilot.tools.jetson.protected_install import ROOT, DATA
   from openpilot.tools.jetson.ssh_preflight import CommaGuard
   def interrupt(signum, _frame):
     raise InterruptedError(f'Private candidate supervisor interrupted: {signum}')
   previous = signal.signal(signal.SIGTERM, interrupt)
   try:
+    if args.reviewed_suite:
+      result = run_reviewed_suite(CommaGuard(args.comma_ssh, args.identity_file, ROOT), ROOT, DATA,
+                                  args.input, args.resume_cold, confirm_disconnected=args.confirm_disconnected)
+      print(json.dumps(result, ensure_ascii=False, indent=2))
+      return 0 if result['state'] == 'isolated_operator_suite_complete' else 1
     result = run_pair(CommaGuard(args.comma_ssh, args.identity_file, ROOT), ROOT, DATA,
                       args.input, args.inventory_sha256, args.index, confirm_disconnected=args.confirm_disconnected,
                       save_cold_only=args.save_cold_only, resume_cold=args.resume_cold,

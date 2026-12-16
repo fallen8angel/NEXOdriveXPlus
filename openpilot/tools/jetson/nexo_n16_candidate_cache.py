@@ -197,7 +197,7 @@ def exact_candidate_input(source, stage, digest):
 
 
 def build_private_candidate(vendor, directory, study, stage, *, guard, sample, runtime, seed_path=None, seed=None,
-                            reboot_memory_totals=None, verify_parity=False, precision_probe=False):
+                            reboot_memory_totals=None, verify_parity=False, precision_probe=False, batch=False):
   """One cold OR warm build in a disposable *externally supervised* worker.
 
   No automatic repeat, production cache access or whole-model build.
@@ -213,9 +213,14 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
     raise ValueError('Parity requires explicit warm seed; no cold fallback')
   if (type(precision_probe) is not bool and precision_probe != 'strong_explicit_fp32') or (precision_probe and not verify_parity):
     raise ValueError('FP32 precision probe requires explicit private parity')
+  if batch and (not verify_parity or precision_probe or reboot_memory_totals is not None):
+    raise ValueError('Batch parity requires original same-session warm candidate')
   if verify_parity:
     from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
-    parity.require_reviewed(study)
+    if batch:
+      parity.require_reviewed(study, batch=True)
+    else:
+      parity.require_reviewed(study)
   strong_probe = precision_probe == 'strong_explicit_fp32'
   if strong_probe:
     from openpilot.tools.jetson import nexo_n16_candidate_strong_precision as precision
@@ -323,6 +328,8 @@ def build_private_candidate(vendor, directory, study, stage, *, guard, sample, r
         precision.validate_probe_record(result, seed)
     if verify_parity:
       options = {'derived': build_source, 'derived_sha': build_digest} if strong_probe else {}
+      if batch:
+        options['batch'] = True
       result['parity'] = parity.execute_private(study, source, plan, checkpoint, **options)
       checkpoint()
     if strong_probe:
