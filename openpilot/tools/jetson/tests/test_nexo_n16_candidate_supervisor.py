@@ -327,6 +327,14 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   from types import SimpleNamespace
   from openpilot.tools.jetson import carrot_external_stage, nexo_n16_trt_trial
   value = cold_checkpoint
+  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
+  value['study'].update(inventory_sha256=parity.INVENTORY_SHA,
+      candidate={'index': 114, 'sha256': parity.CANDIDATE_SHA},
+      runtime={'device': 'Orin-sm87', 'trt_version': '10.3.0',
+               'device_model': supervisor.study_cache.ORIN_NANO_MODEL, 'l4t_package': '36.4.7-test',
+               'multiprocessors': 8, 'device_memory_bytes': 7990009856,
+               'cuda_runtime': 12060, 'cuda_driver': 12060})
+  monkeypatch.setattr(supervisor, 'snapshot', lambda: memory_sample(supervisor.START_MIN))
   data = value['base']
   root = data / 'runtime'
   (root / 'current').mkdir(parents=True)
@@ -383,7 +391,6 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   assert not list(base.glob('pair-*'))
 
   # Warm parity has its own report, never overwrites the successful pair or seed.
-  from openpilot.tools.jetson import nexo_n16_candidate_gpu_equivalence as parity
   pair_bytes = (base / supervisor.PAIR_REPORT).read_bytes()
   checkpoint_bytes = (base / supervisor.COLD_CHECKPOINT / supervisor.CHECKPOINT_META).read_bytes()
   seed_bytes = (base / supervisor.COLD_CHECKPOINT / supervisor.study_cache.NAME).read_bytes()
@@ -454,6 +461,53 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
       assert out['precision_profile'] == strong.PROFILE_ID
     assert not list(base.glob('pair-*'))
 
+    if probe == strong.MODE and not fail:
+      # The operator already observed all four cases from the previous release.
+      # Revalidate that specific report with no second GPU worker, even on rejection.
+      old_suite = 'b' * 24
+      prior_path = base / f'suite-{old_suite}-114.json'
+      old_commit = '14b618c1838daca7234c9e9a0b325b3d3a9c16f4'
+      out.update(private_report=str(prior_path), current_source_commit=old_commit)
+      runtime = value['study']['runtime']
+      admission = supervisor.study_cache.runtime_compatibility(runtime, runtime)
+      out['precision_probe_runtime_admission'] = out['precision_probe']['runtime_admission'] = admission
+      prior_path.write_text(json.dumps(out))
+      prior_path.chmod(0o644)
+      observed = prior_path.read_bytes()
+      pin = supervisor.strong_digest(old_suite, old_commit, digest, out['candidate_parity'])
+      monkeypatch.setattr(supervisor, 'supervise', lambda *a, **k: pytest.fail('unexpected rebuild'))
+      def recheck(n, proof=pin, old_suite=old_suite):
+        return supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 114,
+             resume_cold=digest, verify_parity=True, precision_probe=strong.MODE, **kwargs,
+             suite=(f'{n:024x}', value['install']), resume_strong=(old_suite, proof))
+      reused = recheck(1)
+      assert reused['state'] == 'candidate_precision_probe_complete', reused.get('error')
+      assert reused['reused_strong_suite'] == old_suite and not reused['fresh_precision_build_requested']
+      assert reused['monitor_scope'] == 'historical_strong_probe_no_new_inference'
+      assert prior_path.read_bytes() == observed
+      assert recheck(2, '0' * 64)['state'] == 'failed'
+      for n, field in enumerate(('status', 'guard', 'readback', 'runtime', 'timing', 'cold'), 3):
+        changed = json.loads(observed)
+        if field == 'status':
+          changed['state'] = 'failed'
+        elif field == 'guard':
+          changed['monitors']['precision_probe']['minimum_available_bytes'] = supervisor.RUNTIME_FLOOR - 1
+        elif field == 'readback':
+          for proof in (changed['candidate_parity'], changed['precision_probe']['parity']):
+            proof['strong_diagnostics']['cases']['zeros']['device_input_readback_verified'] = False
+        elif field == 'runtime':
+          changed['precision_probe_runtime_admission']['actual_runtime']['cuda_runtime'] += 1
+        elif field == 'timing':
+          changed['candidate_parity']['synchronized_run_us']['random'] += 1
+        else:
+          changed['checkpoint_receipt_sha256'] = 'a' * 64
+        prior_path.write_text(json.dumps(changed))
+        denied = recheck(n)
+        assert denied['state'] == 'failed' and not denied['gpu_parity_verified']
+      prior_path.unlink()
+      prior_path.symlink_to(path)
+      assert recheck(9)['state'] == 'failed'
+
   # Exercise the batch path through the real supervisor and temporary-directory cleanup.
   row = {'index': 111, 'sha256': '4' * 64, 'op': 'MatMul',
          'inputs': [[10, [1, 2], False], [10, [2, 2], True]], 'outputs': [[10, [1, 2], False]]}
@@ -487,6 +541,15 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   with pytest.raises(RuntimeError, match='Installation changed'):
     supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 111,
                         suite=('b' * 24, {}), **kwargs)
+  assert worker_calls == ['cold', 'warm']
+
+  # Reproduce the old 111 entry exception and require a persisted, specific refusal.
+  monkeypatch.setattr(supervisor.shutil, 'disk_usage', lambda path: SimpleNamespace(free=supervisor.DISK_MIN - 1))
+  blocked = supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 111,
+                                suite=('c' * 24, value['install']), **kwargs)
+  assert blocked['state'] == 'failed' and blocked['failure_code'] == 'blocked_disk_reserve'
+  assert blocked['phase'] == 'entry_reserve' and not blocked['gpu_parity_verified']
+  assert json.loads((base / ('suite-' + 'c' * 24 + '-111.json')).read_text()) == blocked
   assert worker_calls == ['cold', 'warm']
 
 
@@ -619,3 +682,36 @@ def test_suite_uses_strong_first_and_stops_at_first_failure(tmp_path, monkeypatc
   assert out['passed_indices'] == order[:count]
   assert (out['state'] == 'isolated_operator_suite_complete') == (fail_at is None)
   assert not out['production_activation_allowed'] and not out['full_model_equivalence_verified']
+
+
+def test_entry_natural_recovery_resets_streak_and_keeps_warm_gate(fake_monitor):
+  start = supervisor.START_MIN
+  sequence = iter([start - 1, start, start, start - 1, start, start + (70 << 20), start])
+  recovery = supervisor.wait_for_headroom(lambda: True, lambda: True, lambda: True,
+      read=lambda: memory_sample(next(sequence)), **fake_monitor)
+  assert recovery['status'] == 'entry_headroom_observed'
+  assert recovery['samples'] == 7 and recovery['last_delta_bytes'] is None
+  assert recovery['longest_stable_samples'] == 3
+  with pytest.raises(ValueError, match='baseline'):
+    supervisor.wait_for_warm_headroom(lambda: True, lambda: True, lambda: True, None)
+
+
+@pytest.mark.parametrize('reason', ['disk_reserve', 'memory_runtime_floor', 'memory_start_reserve',
+                                    'offroad_guard', 'installation_changed', 'memory_sample_invalid'])
+def test_entry_failure_reports_both_reserves_and_stops(monkeypatch, tmp_path, fake_monitor, reason):
+  from types import SimpleNamespace
+  free = supervisor.DISK_MIN - int(reason == 'disk_reserve')
+  ram = supervisor.RUNTIME_FLOOR - 1 if reason == 'memory_runtime_floor' else supervisor.START_MIN - 1
+  monkeypatch.setattr(supervisor, 'available', lambda: ram)
+  monkeypatch.setattr(supervisor.shutil, 'disk_usage', lambda path: SimpleNamespace(free=free))
+  monkeypatch.setattr(supervisor, 'snapshot', lambda: {} if reason == 'memory_sample_invalid' else memory_sample(ram))
+  poll = supervisor.wait_for_headroom
+  monkeypatch.setattr(supervisor, 'wait_for_headroom', lambda *a, **k: poll(*a, **k, **fake_monitor))
+  result = {}
+  with pytest.raises(RuntimeError, match='MemAvailable=.*disk_free='):
+    supervisor.entry_reserve(tmp_path, result, lambda: reason != 'offroad_guard',
+                             lambda: reason != 'installation_changed', wait=True)
+  assert result['failure_code'] == 'blocked_' + reason
+  assert result['entry_reserve']['initial_available_bytes'] == ram
+  assert result['entry_reserve']['disk_free_bytes'] == free
+  assert fake_monitor['clock']() == (supervisor.MAX_WAIT_S if reason == 'memory_start_reserve' else 0)

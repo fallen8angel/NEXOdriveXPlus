@@ -57,7 +57,7 @@ P2는 차량에서 물리적으로 분리된 Offroad 장비에서만 명시적�
 캐시 승인 여부와 실제 tactic 적중 여부를 구분합니다. 웜 측정에는 추론도 포함되므로
 콜드 대비 성능 향상을 판정하지 않습니다. 실패 시 그 자리에서 중단하고 자동으로 재시도하지 않습니다.
 실행별 suite-식별자-후보번호.json 파일은 보호된 DATA의 nexo-n16-candidate-research에 저장합니다.
-개별 엔진과 임시 캐시는 폐기합니다. 부분 통과 결과는 다음 실행의 승인 근거로 사용하지 않습니다.
+개별 엔진과 임시 캐시는 폐기합니다. 부분 통과한 후보는 승인하지 않습니다. 114번 네 사례 전체가 통과한 경우에만 아래 별도 재검증 절차를 사용할 수 있습니다.
 
 | 단계 | 다음 단계 진입 근거 |
 | --- | --- |
@@ -82,3 +82,43 @@ P2는 차량에서 물리적으로 분리된 Offroad 장비에서만 명시적�
   commaai/openpilot master 5df3948e31e94c423a7402d06a19d7c3cf64383d의
   openpilot/selfdrive/modeld/modeld.py는 tinygrad 기반입니다. 이 경로는 Jetson TensorRT
   바인딩 검증에 사용하지 않습니다. 참고한 MIT 소스의 새 복사본은 포함하지 않았습니다.
+
+## 후보 사이의 자원 회복과 114번 기록 재검증
+
+14b618c1에서 실물 후보 114의 네 사례는 통과했습니다. GPU와 CPU 간 최대 절대 오차는
+0.0009765625였고, 동기화 실행 평균은 0.8125ms였습니다. 이는 단일 연산 측정입니다.
+111 진입 시 기존 코드가 RAM과 디스크를 한 조건으로 검사해 어느 자원이 부족했는지는
+확정할 수 없습니다. ONNX Runtime의 DRM 탐색 경고 이후에도 114의 네 사례가 실행됐습니다.
+
+새 통합 시험은 후보마다 진입 전 RAM과 DATA 여유 공간을 기록합니다. 4GiB 미만의 DATA,
+2GiB 미만의 가용 RAM, 잘못된 측정값, 설치 변경, 안전 확인 실패는 즉시 중단합니다.
+가용 RAM이 6.5GiB 이상인 표본 3개가 연속으로 확인될 때까지 최대 120초 기다립니다.
+이 대기는 새 엔진 빌드 전 한 번만 적용합니다. 기존 웜 빌드의 32MiB 비교 조건과
+작업자 시작 직전 검사도 유지합니다. 캐시 삭제나 시스템 서비스 종료는 하지 않습니다.
+실패 시 entry_reserve와 failure_code를 확인하세요.
+
+이전 114번 성공 기록을 사용하려면 기존 통합 명령에
+`--resume-strong SUITE_ID EVIDENCE_SHA256`을 추가하세요. 외부에 따로 보관한
+성공 당시 콘솔의 네 입력별 cases와 synchronized_run_us가 필요합니다.
+독립적으로 보관한 자료에서 다음 해시를 계산합니다.
+
+```python
+import hashlib, json
+fields = [suite_id, original_source_commit, approved_cold_receipt_sha256, cases, synchronized_run_us]
+print(hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest())
+```
+
+같은 장치의 현재 파일에서 승인값을 자동 생성하지 마세요. 이 해시는 보관한 측정값을
+대조하기 위한 것으로 보고서 전체의 전자서명 기능은 없습니다. 현재 설치와 동일 버전 또는
+검토한 14b618c1의 원본 성공 기록만 받습니다. 입력·체크포인트·감독 기록·정밀도·런타임을 재검증합니다.
+재사용한 경우 reused_indices에 114가 기록됩니다. 불일치 시 새 빌드로 대체하지 않습니다.
+111부터는 기존 114 실행 환경과 같은 런타임을 요구합니다. 이후 단계의 실사용 승인은 없습니다.
+
+### 참고 소스 재확인
+
+- ajouatom/openpilot carrot-wip a8506841a8ab2e49988cdd0914fded7d3495f3c3의 Jetlink
+  build.py와 engine.py는 앞서 검토한 61cd4b89와 같은 Git blob입니다.
+  ajouatom/carrot-jetson main d0dc96fa32410403dfb2fefff3e2909c11ec109b도 그대로입니다.
+- sunnypilot/sunnypilot master 042e07f4e391fbad9b16ade5e1c5908be8d35ac4와
+  commaai/openpilot master 6c03e6e9c2501340804721e3d69432996ac21758의 modeld.py도
+  이전 검토와 동일합니다. MIT 참고 코드를 새로 복사하지 않고 기존 NEXO 자원 감독 절차를 재사용합니다.
