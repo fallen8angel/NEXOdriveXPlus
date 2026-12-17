@@ -179,7 +179,7 @@ def frame_server(timing=False):
     return timing_summary(groups)
 
 
-def host(frames=False):
+def host(frames=False, udp=False):
   route, = json.loads(optional('ip', '-j', '-4', 'route', 'get', COMMA, 'from', JETSON))
   dev = route['dev']
   base = NET / dev
@@ -198,7 +198,10 @@ def host(frames=False):
   else:
     if not config['iperf']:
       raise RuntimeError('iperf3 missing')
-    with subprocess.Popen(['iperf3', '-s', '-1', '-B', JETSON, '-p', PORT],
+    server_args = ['iperf3', '-s', '-1', '-B', JETSON, '-p', PORT]
+    if udp:
+      server_args.append('-J')
+    with subprocess.Popen(server_args,
                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
       try:
         time.sleep(.25)
@@ -247,7 +250,7 @@ def ssh_command(identity):
   return args
 
 
-def remote(identity, frames=False):
+def remote(identity, frames=False, udp=False):
   # Send fixed, standard-library-only code through the existing trusted SSH path.
   source = 'import json, math, statistics, os, re, select, socket, struct, subprocess, time\nfrom pathlib import Path\n'
   for key in ('COMMA', 'JETSON', 'NET', 'PORT', 'COUNTERS', 'DRIVER_STATS', 'FRAME_PORT', 'FRAME_COUNT', 'REQUEST_BYTES', 'REPLY_BYTES'):
@@ -255,6 +258,8 @@ def remote(identity, frames=False):
   source += '\n'.join(inspect.getsource(f) for f in (read, optional, settings, parse_driver_stats, snapshot, timing_summary, frame_server, host))
   args = ssh_command(identity)
   entry = "host('timing')" if frames == 'timing' else 'host(True)' if frames else 'host()'
+  if udp:
+    entry = 'host(udp=True)'
   return args + ['python3 -I -B -S -c ' + shlex.quote(source + '\n' + entry)]
 
 
@@ -361,6 +366,31 @@ def paced_load(load, peer, ping, row):
       raise
   row['queue_samples'] = [f.result() for f in futures]
   return output
+
+
+def udp_metrics(data):
+  # In 3.16 -> 3.9 tests the client can report zero loss despite gaps at
+  # the server. Conversely, 3.9 server JSON may report zero received bytes.
+  server = data['server_output_json']
+  for report in (data, server):
+    start = report['start']['test_start']
+    if (start['protocol'], start['blksize'], start['num_streams'], start['duration'], start['reverse']) != ('UDP', 1400, 1, 3, 0):
+      raise ValueError('unexpected UDP test')
+  tx, rx = data['end']['sum_sent'], data['end']['sum_received']
+  summary = server['end']['sum']
+  sent, seen, lost = tx['packets'], summary['packets'], summary['lost_packets']
+  received = rx['bytes'] // 1400
+  if (not all(type(n) is int for n in (sent, seen, lost, rx['bytes'])) or not 0 <= lost < seen <= sent or
+      tx['bytes'] != sent * 1400 or not 0 < received <= sent or rx['bytes'] % 1400 or summary['sender'] or
+      data['start']['test_start']['target_bitrate'] != 30000000):
+    raise ValueError('invalid UDP counters')
+  seconds, jitter = float(summary['seconds']), float(summary['jitter_ms'])
+  if not (math.isfinite(seconds) and seconds > 0 and math.isfinite(jitter) and jitter >= 0):
+    raise ValueError('invalid UDP timing')
+  return dict(sent_datagrams=sent, received_datagrams=received, server_sequence_gaps=lost,
+              client_reported_loss=rx.get('lost_packets'), unaccounted_datagrams=sent-received,
+              sender_mbps=tx['bits_per_second']/1e6, mbps=rx['bytes']*8/seconds/1e6, jitter_ms=jitter,
+              iperf_cpu=data['end'].get('cpu_utilization_percent'))
 
 
 def metrics(data, ping):
@@ -524,7 +554,13 @@ def trial(name, options, identity, partial=None):
   require_usb_route('usb0')
   sizes = {'frame_default': 0, 'frame_tx64': 65536, 'frame_tx32': 32768, 'frame_driver': 0, 'frame_timing': 0}
   frames = name in sizes
-  cmd = remote(identity, 'timing' if name == 'frame_timing' else True) if frames else remote(identity)
+  udp = name == 'udp30'
+  if udp:
+    cmd = remote(identity, udp=True)
+  elif frames:
+    cmd = remote(identity, 'timing' if name == 'frame_timing' else True)
+  else:
+    cmd = remote(identity)
   auth = subprocess.run([*cmd[:-1], 'true'], capture_output=True, text=True, timeout=8)
   if auth.returncode:
     raise ssh.SSHFailure(ssh.classify_failure(auth.stderr, auth.returncode, direction='comma_to_jetson'))
@@ -544,6 +580,11 @@ def trial(name, options, identity, partial=None):
       if name == 'frame_driver':
         row['uether_after'] = uether_stats()
         row['uether_delta'] = uether_delta(row['uether_before'], row['uether_after'])
+    elif udp:
+      args = ['iperf3', '-c', JETSON, '-B', COMMA, '-p', PORT, '-t', '3', '-J', '-u', '-l', '1400', '-b', '30M', '--get-server-output']
+      with child(args) as load:
+        result = json.loads(wait_load(load, 3, peer))
+      row.update(case=name, **udp_metrics(result))
     else:
       args = ['iperf3', '-c', JETSON, '-B', COMMA, '-p', PORT, '-t', '6', '-J', *options]
       with child(['ping', '-n', '-I', 'usb0', '-i', '0.25', '-c', '21', '-W', '1', JETSON]) as ping, child(args) as load:
@@ -591,6 +632,8 @@ def run(args, report):
     raise RuntimeError('unverified gadget')
   modes = sum((args.frame_test, args.driver_test, args.timing_test))
   frames = modes > 0
+  if args.udp_test and (frames or args.matrix or args.repeat or args.queue_test or args.buffer_test or args.baseline):
+    raise ValueError('UDP test must run alone')
   if frames and (args.matrix or args.repeat or args.queue_test or args.buffer_test or args.baseline or modes > 1):
     raise ValueError('frame, timing or driver test must run alone')
   if args.driver_test:
@@ -606,7 +649,9 @@ def run(args, report):
       raise ValueError('incomplete baseline')
     for row in old['trials']:
       previous.setdefault(row['case'], row)
-  if args.timing_test:
+  if args.udp_test:
+    plan = [('udp30', [])]
+  elif args.timing_test:
     plan = [('frame_timing', [])]
   elif args.driver_test:
     plan = [('frame_driver', [])]
@@ -634,10 +679,12 @@ def run(args, report):
         raise RuntimeError('unverified iperf3 client buffers')
     if (args.queue_test or args.buffer_test) and not any('packets' in x for x in row['queue_samples']):
       raise RuntimeError('no readable root queue samples')
-    if (not frames and row['ping_loss_pct']) or any(row[side]['delta'][key] for side in ('comma', 'jetson')
+    if args.udp_test and (row['server_sequence_gaps'] or row['unaccounted_datagrams'] or row['client_reported_loss']):
+      raise RuntimeError('UDP loss or packet count mismatch')
+    if (not frames and not args.udp_test and row['ping_loss_pct']) or any(row[side]['delta'][key] for side in ('comma', 'jetson')
                                   for key in ('rx_errors', 'tx_errors', 'rx_dropped', 'tx_dropped')):
       raise RuntimeError('loss, errors or drops observed')
-  if not (frames or args.queue_test or args.buffer_test):
+  if not (frames or args.udp_test or args.queue_test or args.buffer_test):
     first, small = report['trials'][:2]
     report['mss700_rate_ratio'] = small['mbps'] / first['mbps']
   report['status'] = 'complete'
@@ -646,6 +693,7 @@ def run(args, report):
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--parked-no-research', required=True, action='store_true')
+  parser.add_argument('--udp-test', action='store_true')
   parser.add_argument('--timing-test', action='store_true')
   parser.add_argument('--driver-test', action='store_true')
   parser.add_argument('--frame-test', action='store_true')

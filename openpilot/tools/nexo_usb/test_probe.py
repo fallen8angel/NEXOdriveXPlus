@@ -89,7 +89,7 @@ def test_cases_and_comparison(tmp_path, monkeypatch):
   assert len(p.cases(True, 60)) == 65
   baseline = tmp_path / 'old.json'
   baseline.write_text(json.dumps(dict(status='complete', trials=[dict(case='forward', mbps=20, ping_ms={'avg': 3}, ping_loss_pct=0)])))
-  args = SimpleNamespace(timing_test=False, driver_test=False, frame_test=False, buffer_test=False, queue_test=False, matrix=False,
+  args = SimpleNamespace(udp_test=False, timing_test=False, driver_test=False, frame_test=False, buffer_test=False, queue_test=False, matrix=False,
                          repeat=0, baseline=baseline, identity=None)
   monkeypatch.setattr(p, 'guard', lambda: None)
   monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
@@ -259,7 +259,7 @@ def test_buffer_reference_and_missing_readback(tmp_path, monkeypatch):
   baseline = tmp_path / 'queue.json'
   baseline.write_text(json.dumps(dict(status='complete', trials=[
     dict(case='paced30', mbps=22.14, ping_ms={'avg': 85.28}, ping_loss_pct=0, retransmits=0)])))
-  args = SimpleNamespace(timing_test=False, driver_test=False, frame_test=False, buffer_test=True, queue_test=False, matrix=False,
+  args = SimpleNamespace(udp_test=False, timing_test=False, driver_test=False, frame_test=False, buffer_test=True, queue_test=False, matrix=False,
                          repeat=0, baseline=baseline, identity=None)
   monkeypatch.setattr(p, 'guard', lambda: None)
   monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
@@ -344,7 +344,7 @@ def test_frame_test_no_other_load(monkeypatch):
   monkeypatch.setattr(p.bench_pressure, 'driver_evidence', lambda _: {'quality': 'verified', 'interface': 'usb0'})
   side = dict(delta=dict(rx_errors=0, tx_errors=0, rx_dropped=0, tx_dropped=0))
   monkeypatch.setattr(p, 'trial', lambda name, *_: dict(case=name, comma=side, jetson=side))
-  args = SimpleNamespace(timing_test=False, driver_test=False, frame_test=True, matrix=False, queue_test=False, buffer_test=False,
+  args = SimpleNamespace(udp_test=False, timing_test=False, driver_test=False, frame_test=True, matrix=False, queue_test=False, buffer_test=False,
                          repeat=0, baseline=None, identity=None)
   report = {'trials': []}
   p.run(args, report)
@@ -357,6 +357,16 @@ def test_frame_test_no_other_load(monkeypatch):
   report = {'trials': []}
   p.run(args, report)
   assert [row['case'] for row in report['trials']] == ['frame_timing']
+  args.udp_test = True
+  with pytest.raises(ValueError, match='alone'):
+    p.run(args, {'trials': []})
+  args.timing_test = False
+  monkeypatch.setattr(p, 'trial', lambda name, *_: dict(case=name, comma=side, jetson=side, server_sequence_gaps=2,
+                                                       unaccounted_datagrams=2, client_reported_loss=0))
+  report = {'trials': []}
+  with pytest.raises(RuntimeError, match='UDP loss'):
+    p.run(args, report)
+  assert [row['case'] for row in report['trials']] == ['udp30']
   args.matrix = True
   with pytest.raises(ValueError, match='alone'):
     p.run(args, {'trials': []})
@@ -422,7 +432,7 @@ def test_driver_gate(monkeypatch):
 
   monkeypatch.setattr(p, 'trial', fake_trial)
   monkeypatch.setattr(p.Path, 'read_text', denied)
-  args = SimpleNamespace(timing_test=False, driver_test=True, frame_test=False, matrix=False, queue_test=False, buffer_test=False,
+  args = SimpleNamespace(udp_test=False, timing_test=False, driver_test=True, frame_test=False, matrix=False, queue_test=False, buffer_test=False,
                          repeat=0, baseline=None, identity=None)
   report = {'trials': []}
   with pytest.raises(RuntimeError, match='PermissionError'):
@@ -477,3 +487,20 @@ def test_timing_groups_and_reset(monkeypatch):
   assert events[0][1] == 2
   with pytest.raises(ValueError, match='reset'):
     p.tx_sample(events, prev, intervals)
+
+
+def test_udp_cross_version_loss():
+  start = dict(test_start=dict(protocol='UDP', blksize=1400, num_streams=1, duration=3, reverse=0, target_bitrate=30000000))
+  server = dict(packets=8034, lost_packets=96, sender=False, seconds=3.041252, jitter_ms=.0589, bytes=0)
+  data = dict(start=start, end=dict(sum_sent=dict(packets=8034, bytes=11247600, bits_per_second=29970432),
+                                   sum_received=dict(bytes=11113200, lost_packets=0)),
+              server_output_json=dict(start=start, end=dict(sum=server)))
+  result = p.udp_metrics(data)
+  assert result['server_sequence_gaps'] == result['unaccounted_datagrams'] == 96
+  assert result['client_reported_loss'] == 0 and result['mbps'] == pytest.approx(29.2332, abs=.001)
+  server['lost_packets'] = -1
+  with pytest.raises(ValueError, match='UDP counters'):
+    p.udp_metrics(data)
+  del data['server_output_json']
+  with pytest.raises(KeyError):
+    p.udp_metrics(data)
