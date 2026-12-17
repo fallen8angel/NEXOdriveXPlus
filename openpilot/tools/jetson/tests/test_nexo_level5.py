@@ -171,6 +171,87 @@ class Simulated:
   run_without_graph = run
 
 
+def test_pulse_history_only_changes_desire(spec):
+  import numpy as np
+  for case in range(8):
+    stress = np.zeros((1, 25, 8), np.float16)
+    stress[:, :, case] = 1
+    base = {'desire_pulse': stress, 'img': object(), 'features_buffer': object()}
+    same, quiet, edge = level5.pulse_controls(spec, base, case)
+    assert same is base and stress.sum() == 25
+    assert not quiet['desire_pulse'].any() and not edge['desire_pulse'][0, :-1].any()
+    assert edge['desire_pulse'].sum() == int(case > 0)
+    assert edge['desire_pulse'][0, -1, case] == int(case > 0)
+    for feeds in (quiet, edge):
+      assert feeds['img'] is base['img'] and feeds['features_buffer'] is base['features_buffer']
+      assert not feeds['desire_pulse'].flags.writeable
+
+
+def test_policy_trace_separates_hidden_effect_and_residual(spec, monkeypatch):
+  import numpy as np
+  contract = {'inputs': [{'name': k, 'shape': list(v), 'dtype': 'UINT8' if k in ('img', 'big_img') else 'FLOAT16'}
+                         for k, v in spec.input_shapes.items()]}
+  engine = Simulated(spec, 0)
+  def run():
+    out = Reference().run(None)
+    out['outputs'][0, 1064] = .25
+    out['outputs'][0, 2573] = engine.host_input('desire_pulse').sum() + 1
+    return out
+  def replay(feeds, output):
+    y = np.zeros(1000, np.float64)
+    y[997] = output[1064] * 4
+    return y
+  monkeypatch.setattr(engine, 'run_without_graph', run)
+  rows, digest = level5.trace_cases(spec, engine, Reference(), Reference(), contract, replay)
+  assert len(digest) == 64
+  for name, count in zip(level5.PULSES, (25, 0, 1), strict=True):
+    assert rows[name]['hidden_effect'] == 1 and rows[name]['cpu_replay_error'] == 0
+    assert rows[name]['case1_index2573']['gpu'] == count + 1
+    assert rows[name]['gpu_replay_error'] == count and rows[name]['over_limit'] == 16
+  def changed():
+    out = run()
+    out['outputs'][0, 0] = engine.host_input('desire_pulse').sum()
+    return out
+  monkeypatch.setattr(engine, 'run_without_graph', changed)
+  with pytest.raises(ValueError, match='vision'):
+    level5.trace_cases(spec, engine, Reference(), Reference(), contract, replay)
+
+
+@pytest.mark.parametrize('fault', ['ok', 'wrong_plan', 'different_cpu'])
+def test_trace_requires_retained_plans_and_never_admits(matrix, monkeypatch, fault):
+  if fault != 'wrong_plan':
+    monkeypatch.setattr(level5, 'FP32_SHA', prepare_engine.digest(matrix / level5.FP32 / 'experiment.plan'))
+  def validate(release, progress, name, identity, *, trace):
+    assert trace and fault != 'wrong_plan' and name in (level5.TRIAL, level5.FP32)
+    progress['cpu_runtime'] = {'cpu_sessions': 2}
+    point = dict(original=-1., candidate=-1., gpu=-1., cpu_replay=-1., gpu_hidden_replay=-1.)
+    row = dict(case1_index2573=point, over_limit=0, all_outputs=0., vision=0., hidden=0., plan=0., desire=0., gpu_vs_own_policy=0.,
+               cpu_replay_error=0., hidden_effect=0., gpu_replay_error=0.)
+    return {k: row.copy() for k in level5.PULSES}, name if fault == 'different_cpu' else 'a' * 64
+  monkeypatch.setattr(level5, 'validate', validate)
+  if fault != 'ok':
+    with pytest.raises(ValueError, match='plans required|CPU output changed'):
+      level5.trace_policy(matrix, {})
+    return
+  result = level5.trace_policy(matrix, {})
+  assert level5.verify_result(result, level5.TRACE)['numerical_equivalence_verified'] is False
+  with pytest.raises(ValueError):
+    level5.verify_result(result)
+  with pytest.raises(ValueError):
+    level5.verify_result(dict(result, status='synthetic_passed'), level5.TRACE)
+  stress = result['profiles'][level5.TRIAL]['stress']
+  stress['all_outputs'] = 1820.
+  with pytest.raises(ValueError, match='Invalid policy metrics'):
+    level5.verify_result(result, level5.TRACE)
+  stress['over_limit'] = 1
+  stress['case1_index2573']['gpu'] = float('nan')
+  with pytest.raises(ValueError, match='Invalid policy sample'):
+    level5.verify_result(result, level5.TRACE)
+  del result['profiles'][level5.TRIAL]['stress']
+  with pytest.raises(ValueError, match='Missing pulse'):
+    level5.verify_result(result, level5.TRACE)
+
+
 def test_compare_all_plans_without_approval(matrix, monkeypatch):
   import numpy as np
   spec = SimpleNamespace(input_shapes={'action_t': (1, 2)})
@@ -304,7 +385,7 @@ def test_offroad_block_before_ssh(monkeypatch):
     level5.client()
 
 
-@pytest.mark.parametrize('compare', [False, True])
+@pytest.mark.parametrize('compare', [False, True, level5.TRACE])
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
@@ -312,7 +393,7 @@ def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   def local(command):
     args = shlex.split(command[-1])
     assert args[1:4] == ['-I', '-B', '-c']
-    assert 'def client(' not in args[-1] and args[-1].endswith(f'host_main({compare})\n')
+    assert 'def client(' not in args[-1] and args[-1].endswith(f'host_main({compare!r})\n')
     return child([sys.executable, *args[1:]])
   monkeypatch.setattr(probe, 'guard', lambda: None)
   monkeypatch.setattr(probe, 'require_usb_route', lambda _: None)

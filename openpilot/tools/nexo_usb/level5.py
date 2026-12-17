@@ -22,6 +22,10 @@ NO_FLAG = 'native_no_fp16_flag'
 FP32 = 'fp32_compute'
 PROFILES = (TRIAL, NO_FLAG, FP32)
 LEVEL5_SHA = '041c4bde33e0ab63de6ab957e444c99e4f370bd21f3074dcbf6a2e9d365b4693'
+FP32_SHA = 'fb1db9b28c779469e26326bec3b4fc7a3fe8257b6e5f621a2775a6de7cf3be60'
+INPUTS_SHA = '347a845e303eddaf69d27f1ee70917d8f92af1c4da2033fdf1e1224bde81a2d3'
+TRACE = 'policy_boundary'
+PULSES = ('stress', 'quiet', 'edge')
 FRAMES = 140
 LIMIT = .005
 
@@ -149,23 +153,31 @@ def cpu_references(stack, original, graph, progress):
     sys.path[:] = before
 
 
-def precision_samples(engine, original, adapted, contract):
-  """Copy all outputs before a pinned buffer can be reused. Never time these checks."""
+def snapshot(outputs):
+  """A TensorRT output view expires on the next enqueue."""
   import numpy as np
-  from openpilot.tools.jetson import model_accuracy as accuracy, onnx_contract
+  from openpilot.tools.jetson import onnx_contract
+  onnx_contract.validate_outputs(outputs, {'outputs': (1, 2576)}, {'outputs': np.float16})
+  return outputs['outputs'][0].copy()
+
+
+def plain_sample(engine, feeds):
+  import numpy as np
+  engine.load_inputs(feeds)
+  require(set(feeds) == set(engine.inputs) and all(np.array_equal(engine.host_input(k), v) for k, v in feeds.items()),
+          'Pinned input mismatch')
+  return snapshot(engine.run_without_graph())
+
+
+def precision_samples(engine, original, adapted, contract):
+  from openpilot.tools.jetson import model_accuracy as accuracy
   samples = []
-  def snapshot(outputs):
-    onnx_contract.validate_outputs(outputs, {'outputs': (1, 2576)}, {'outputs': np.float16})
-    return outputs['outputs'][0].copy()
   for i in range(8):
     feeds = accuracy.feeds_for_case(contract, i)
     digest = accuracy.input_digest(feeds)
     cpu = snapshot(original.run(feeds))
     candidate = snapshot(adapted.run(feeds))
-    engine.load_inputs(feeds)
-    require(set(feeds) == set(engine.inputs) and all(np.array_equal(engine.host_input(k), v) for k, v in feeds.items()),
-            'Pinned input mismatch')
-    plain = snapshot(engine.run_without_graph())
+    plain = plain_sample(engine, feeds)
     if i == 0:
       engine.warm()
     gpu = snapshot(engine.run())
@@ -217,7 +229,103 @@ def compare_precision(release, progress):
               original_cpu=reference, numerical_equivalence_verified=False)
 
 
-def validate(release, progress, name=TRIAL, expected=None):
+def pulse_controls(spec, feeds, case):
+  """Hold every other input fixed. The last four frames contain one sustained request."""
+  import numpy as np
+  from jetlink.queues import RingQueue, sample_desire
+  stress = feeds['desire_pulse']
+  require(spec.frame_skip == 4 and stress.shape == (1, 25, 8) and stress.dtype == np.float16, 'Unexpected desire contract')
+  history = RingQueue(spec.desire_q_shape, stress.dtype)
+  quiet = sample_desire(history, spec.frame_skip)
+  previous = np.zeros(8, np.float32)
+  for _ in range(spec.frame_skip):
+    request = np.zeros_like(previous)
+    request[case] = 1
+    request[0] = 0
+    history.push(np.where(request - previous > .99, request, 0).reshape(1, 8))
+    previous = request
+  edge = sample_desire(history, spec.frame_skip)
+  require(edge.shape == stress.shape and not quiet.any() and edge.sum() == int(case != 0)
+          and edge[0, -1, case] == int(case != 0), 'Unexpected Jetlink pulse reduction')
+  quiet.setflags(write=False)
+  edge.setflags(write=False)
+  return (feeds, dict(feeds, desire_pulse=quiet), dict(feeds, desire_pulse=edge))
+
+
+def policy_reference(graph, wide):
+  """Extract the policy suffix from the verified in-memory graph. No model writes."""
+  import numpy as np
+  import onnx
+  from onnx.utils import Extractor
+  from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
+  names = ['desire_pulse', 'traffic_convention', 'action_t', 'features_buffer']
+  hidden = 'current_hidden_flat'
+  suffix = Extractor(onnx.shape_inference.infer_shapes(graph)).extract_model([hidden, *names], ['policy/outputs'])
+  session = cpu_session(suffix)
+  dtype = np.float32 if wide else np.float16
+  def replay(feeds, output):
+    values = {k: feeds[k] for k in names}
+    values[hidden] = output[None, 1064:1576].astype(dtype)
+    y, = session.run(['policy/outputs'], values)
+    require(y.shape == (1, 1000) and y.dtype == dtype, 'Unexpected policy outputs')
+    rounded = y[0].astype(np.float16)
+    require(np.isfinite(rounded).all(), 'Nonfinite policy replay')
+    return rounded.astype(np.float64)
+  return replay
+
+
+def trace_cases(spec, engine, original, adapted, contract, replay):
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  require(spec.output_slices['plan'] == slice(1576, 2566) and spec.output_slices['desire_state'] == slice(2566, 2574),
+          'Unexpected policy slices')
+  rows = {k: dict(over_limit=0) for k in PULSES}
+  inputs, outputs = hashlib.sha256(), hashlib.sha256()
+  for i in range(8):
+    base = accuracy.feeds_for_case(contract, i)
+    inputs.update(accuracy.input_digest(base).encode())
+    for label, feeds in zip(PULSES, pulse_controls(spec, base, i), strict=True):
+      digest = accuracy.input_digest(feeds)
+      cpu = snapshot(original.run(feeds))
+      candidate = snapshot(adapted.run(feeds))
+      gpu = plain_sample(engine, feeds)
+      cpu_tail, gpu_tail = replay(feeds, candidate), replay(feeds, gpu)
+      require(accuracy.input_digest(feeds) == digest, 'Modified diagnostic input')
+      if label == 'stress':
+        outputs.update(cpu.tobytes())
+        vision = np.stack([cpu[:1576], candidate[:1576], gpu[:1576]])
+      require(np.array_equal(vision, np.stack([cpu[:1576], candidate[:1576], gpu[:1576]])), 'Desire changed vision outputs')
+      delta = np.abs(gpu.astype(np.float64) - cpu)
+      row = rows[label]
+      row['over_limit'] += int(np.count_nonzero(delta > LIMIT))
+      metrics = dict(all_outputs=delta, vision=delta[:1064], hidden=delta[1064:1576], plan=delta[1576:2566],
+                     desire=delta[2566:2574], gpu_vs_own_policy=gpu[1576:].astype(np.float64) - candidate[1576:],
+                     cpu_replay_error=cpu_tail - candidate[1576:], hidden_effect=gpu_tail - cpu_tail,
+                     gpu_replay_error=gpu_tail - gpu[1576:])
+      for key, values in metrics.items():
+        row[key] = max(row.get(key, 0.), float(np.abs(values).max()))
+      if i == 1:
+        row['case1_index2573'] = dict(original=float(cpu[2573]), candidate=float(candidate[2573]), gpu=float(gpu[2573]),
+                                      cpu_replay=float(cpu_tail[997]), gpu_hidden_replay=float(gpu_tail[997]))
+  require(inputs.hexdigest() == INPUTS_SHA, 'Stress input digest changed')
+  return rows, outputs.hexdigest()
+
+
+def trace_policy(release, progress):
+  pins = {TRIAL: LEVEL5_SHA, FP32: FP32_SHA}
+  identities = {name: artifacts(ROOT, name) for name in pins}
+  require(all(identities[name][3] == sha for name, sha in pins.items()), 'Previously measured plans required')
+  profiles, hashes = {}, set()
+  for name, identity in identities.items():
+    progress['profile'] = name
+    profiles[name], digest = validate(release, progress, name, identity, trace=True)
+    hashes.add(digest)
+  require(len(hashes) == 1, 'CPU output changed between profiles')
+  return dict(status='policy_measured', cases=8, profiles=profiles, inputs_sha256=INPUTS_SHA, outputs_sha256=hashes.pop(),
+              plan_sha256=pins, cpu_runtime=progress['cpu_runtime'], numerical_equivalence_verified=False)
+
+
+def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
   from contextlib import ExitStack
   from openpilot.tools.jetson import engine_candidates, onnx_contract, prepare_engine, trt_observation
   progress['phase'] = 'archived_plan'
@@ -239,6 +347,13 @@ def validate(release, progress, name=TRIAL, expected=None):
     from openpilot.tools.jetson.engine_experiments import fp32_compute
     expected_graph = fp32_compute(expected_graph)
   require(hashlib.sha256(expected_graph.SerializeToString()).hexdigest() == graph_sha, 'Unexpected experiment graph')
+  if trace:
+    progress['phase'] = 'policy_reference'
+    before = sys.path.copy()
+    try:
+      replay = policy_reference(expected_graph, name == FP32)
+    finally:
+      sys.path[:] = before
   del expected_graph
   pair = onnx_contract.verify_pair(original, graph, MODEL, graph_sha)
   progress['phase'] = 'abi'
@@ -256,7 +371,10 @@ def validate(release, progress, name=TRIAL, expected=None):
     stack.callback(gpu.close)
     engine_candidates.check_bindings(gpu, pair['candidate'])
     progress['phase'] = 'comparison'
-    if expected is None:
+    if trace:
+      progress['phase'] = 'policy_trace'
+      result, samples = trace_cases(spec, gpu, cpu, adapted, pair['original'], replay)
+    elif expected is None:
       result = screen(spec, gpu, cpu, adapted, pair['original'])
     else:
       samples = precision_samples(gpu, cpu, adapted, pair['original'])
@@ -281,7 +399,10 @@ def worker(parent, release, out, compare):
   os.environ.update(CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
   progress = {'phase': 'imports'}
   try:
-    report = compare_precision(release, progress) if compare else validate(release, progress)
+    if compare == TRACE:
+      report = trace_policy(release, progress)
+    else:
+      report = compare_precision(release, progress) if compare else validate(release, progress)
   except Exception as exc:
     report = failure(exc, progress['phase'])
     if 'cpu_runtime' in progress:
@@ -394,6 +515,24 @@ def host_main(compare):
 
 
 def verify_result(result, compare=False):
+  if compare == TRACE and isinstance(result, dict) and result.get('status') != 'aborted':
+    require(result.get('status') == 'policy_measured' and result.get('numerical_equivalence_verified') is False
+            and result.get('cases') == 8 and result.get('inputs_sha256') == INPUTS_SHA
+            and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
+            and result.get('plan_sha256') == {TRIAL: LEVEL5_SHA, FP32: FP32_SHA}
+            and set(result.get('profiles', {})) == {TRIAL, FP32}, 'Incomplete policy trace')
+    for rows in result['profiles'].values():
+      require(set(rows) == set(PULSES), 'Missing pulse control')
+      for row in rows.values():
+        metrics = ('all_outputs', 'vision', 'hidden', 'plan', 'desire', 'gpu_vs_own_policy',
+                   'cpu_replay_error', 'hidden_effect', 'gpu_replay_error')
+        require(type(row['over_limit']) is int and 0 <= row['over_limit'] <= 8 * 2576
+                and all(type(row[k]) in (float, int) and math.isfinite(row[k]) and row[k] >= 0 for k in metrics)
+                and (row['over_limit'] > 0) == (row['all_outputs'] > LIMIT), 'Invalid policy metrics')
+        point = row.get('case1_index2573', {})
+        require(set(point) == {'original', 'candidate', 'gpu', 'cpu_replay', 'gpu_hidden_replay'}
+                and all(type(x) in (float, int) and math.isfinite(x) for x in point.values()), 'Invalid policy sample')
+    return result
   if compare and isinstance(result, dict) and result.get('status') != 'aborted':
     require(result.get('status') == 'precision_measured' and result.get('numerical_equivalence_verified') is False
             and result.get('cases') == 8 and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
@@ -425,7 +564,8 @@ def client(compare=False):
   probe.guard()
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
-  source = Path(__file__).read_text().split('\ndef client(', 1)[0] + f'\nhost_main({bool(compare)})\n'
+  mode = TRACE if compare == TRACE else bool(compare)
+  source = Path(__file__).read_text().split('\ndef client(', 1)[0] + f'\nhost_main({mode!r})\n'
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
   with probe.child(command) as peer:
@@ -439,16 +579,21 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--parked-no-research', required=True, action='store_true')
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
-  parser.add_argument('--compare-precision', action='store_true', help='Compare three retained plans without approving any')
-  compare = parser.parse_args().compare_precision
+  modes = parser.add_mutually_exclusive_group()
+  modes.add_argument('--compare-precision', action='store_true', help='Compare three retained plans without approving any')
+  modes.add_argument('--trace-policy', action='store_true', help='Measure desire pulse controls and replay the policy on CPU')
+  args = parser.parse_args()
+  compare = TRACE if args.trace_policy else args.compare_precision
   try:
     report = client(compare)
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  report.update(trial='precision_comparison' if compare else TRIAL, model_sha256=MODEL, absolute_limit=LIMIT, engine_built=False, driving_approved=False,
+  trial = TRACE if args.trace_policy else ('precision_comparison' if compare else TRIAL)
+  report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT, engine_built=False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  return int(report['status'] != ('precision_measured' if compare else 'synthetic_passed'))
+  expected = 'policy_measured' if args.trace_policy else ('precision_measured' if compare else 'synthetic_passed')
+  return int(report['status'] != expected)
 
 
 if __name__ == '__main__':
