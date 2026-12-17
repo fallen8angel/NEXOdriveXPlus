@@ -1,5 +1,6 @@
 import json
 import shlex
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -8,7 +9,9 @@ import pytest
 from openpilot.tools.nexo_usb import probe as p
 
 
-def test_remote_source():
+def test_remote_source(monkeypatch):
+  monkeypatch.setenv('NEXO_JETSON_SSH_TARGET', p.lte_share.TARGET)
+  monkeypatch.setattr(p.subprocess, 'run', lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout='hostname ' + p.JETSON))
   args = p.remote(None)
   assert 'StrictHostKeyChecking=yes' in args and 'jetlink@192.168.100.250' in args
   source = shlex.split(args[-1])[-1]
@@ -61,10 +64,11 @@ def test_large_json_does_not_block(monkeypatch):
 def test_counter_evidence():
   a = dict(state='observed', interface='usb0', carrier='1', boot_id='a', interface_index=2,
            sample_mono=1, cpu_irq={'stat/cpu0': [1, 0, 0, 1, 0], 'softirqs/NET_RX': [2]}, available_kib=42,
-           qdisc=None, totals=dict(rx_errors=1, tx_dropped=0, rx_packets=10, rx_bytes=1000), driver_stats={'totals': {'rx_ntbs': 1}})
-  b = dict(a, sample_mono=7, totals=dict(a['totals'], rx_packets=16, rx_bytes=7000),
+           qdisc='backlog 0b 0p requeues 7751', totals=dict(rx_errors=1, tx_dropped=0, rx_packets=10, rx_bytes=1000), driver_stats={'totals': {'rx_ntbs': 1}})
+  b = dict(a, sample_mono=7, qdisc='backlog 0b 0p requeues 7758', totals=dict(a['totals'], rx_packets=16, rx_bytes=7000),
            cpu_irq={'stat/cpu0': [2, 0, 0, 4, 0], 'softirqs/NET_RX': [7]}, driver_stats={'totals': {'rx_ntbs': 3}})
   row = p.summarize(a, b)
+  assert row['root_requeues_delta'] == 7
   assert row['rx_packets_per_ntb'] == 3 and row['rx_bytes_per_ntb'] == 3000
   assert row['cpu_busy_pct']['stat/cpu0'] == 25 and row['irq_delta']['softirqs/NET_RX'] == [5]
   for changed in [dict(boot_id='b'), dict(interface_index=3), dict(sample_mono=40), dict(driver_stats={'totals': {'rx_ntbs': 0}})]:
@@ -123,3 +127,43 @@ def test_ssh_loss_stops_load(monkeypatch):
   with pytest.raises(RuntimeError, match='SSH'), p.child([sys.executable, '-c', 'import time; time.sleep(5)']) as load:
     p.wait_load(load, 6, peer=SimpleNamespace(poll=lambda: 255))
   assert load.returncode is not None
+
+
+def test_trusted_management_alias(tmp_path, monkeypatch):
+  config = tmp_path / 'config'
+  config.write_text('Host nexo-jetson\n  HostName 192.168.100.250\n  User jetlink\n' +
+                    '  UserKnownHostsFile /example/trusted\n  IdentityFile /example/id\n')
+  monkeypatch.setenv('NEXO_JETSON_SSH_TARGET', 'nexo-jetson')
+  run = subprocess.run
+
+  def isolated(args, **kwargs):
+    assert '-F' not in args and '-G' in args
+    return run(['ssh', '-F', str(config), *args[1:]], **kwargs)
+  monkeypatch.setattr(p.subprocess, 'run', isolated)
+  cmd = p.ssh_command(None)
+  assert cmd[-1] == 'nexo-jetson' and 'Hostname=' + p.JETSON in cmd
+  output = isolated([*cmd[:-2], '-G', *cmd[-2:]], capture_output=True, text=True, check=True).stdout
+  assert 'userknownhostsfile /example/trusted' in output and 'identityfile /example/id' in output
+  assert 'stricthostkeychecking yes' in output or 'stricthostkeychecking true' in output
+  config.write_text('Host nexo-jetson\n  HostName 192.168.100.251\n')
+  with pytest.raises(p.ssh.SSHFailure, match='SSH_CONFIG_INVALID'):
+    p.ssh_command(None)
+
+
+@pytest.mark.parametrize(('message', 'code'), [
+  ('No ED25519 host key is known for 192.168.100.250 and you have requested strict checking.', 'SSH_HOST_KEY_UNKNOWN'),
+  ('REMOTE HOST IDENTIFICATION HAS CHANGED!', 'SSH_HOST_KEY_CHANGED'),
+  ('Permission denied (publickey)', 'SSH_AUTH_DENIED'),
+])
+def test_auth_fails_before_load(monkeypatch, message, code):
+  monkeypatch.setattr(p, 'guard', lambda: None)
+  monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
+  monkeypatch.setattr(p, 'remote', lambda _: ['ssh', 'target', 'script'])
+
+  def reject(args, **kwargs):
+    assert args == ['ssh', 'target', 'true']
+    return SimpleNamespace(returncode=255, stderr=message)
+  monkeypatch.setattr(p.subprocess, 'run', reject)
+  with pytest.raises(p.ssh.SSHFailure, match=code) as error:
+    p.trial('forward', [], None)
+  assert message not in str(error.value) and not error.value.diagnosis['settings_changed']

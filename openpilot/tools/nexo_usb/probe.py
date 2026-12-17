@@ -86,6 +86,9 @@ def summarize(a, b):
         result['cpu_busy_pct'][key] = round(100 * (1 - sum(delta[3:5])/total), 2)
     else:
       result['irq_delta'][key] = delta
+  queues = [re.search(r'\brequeues (\d+)', q or '') for q in result['qdisc']]
+  if all(queues) and int(queues[1][1]) >= int(queues[0][1]):
+    result['root_requeues_delta'] = int(queues[1][1]) - int(queues[0][1])
   ntbs = result['driver_delta'].get('rx_ntbs')
   if ntbs:
     result['rx_bytes_per_ntb'] = result['delta']['rx_bytes']/ntbs
@@ -128,15 +131,39 @@ def host():
   print(json.dumps([config, before, snapshot(dev)]))
 
 
+def ssh_command(identity):
+  # Match the 7000 management target, retaining its trusted host and identity files.
+  target = os.environ.get('NEXO_JETSON_SSH_TARGET')
+  if not target:
+    config = Path('/data/carrot/jetson-management.json')
+    try:
+      target = json.loads(config.read_text()).get('ssh_target')
+    except FileNotFoundError:
+      pass
+  target = target or lte_share.TARGET
+  if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]{0,127}', target):
+    raise ValueError('invalid management SSH target')
+  args = ssh.ssh_args(lte_share.TARGET, identity)
+  args[-1] = target
+  args[1:1] = ['-S', 'none', '-4', '-b', COMMA, '-o', 'ClearAllForwardings=yes',
+               '-o', 'UpdateHostKeys=no', '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none',
+               '-o', 'CanonicalizeHostname=no', '-o', 'PermitLocalCommand=no', '-o', 'ForwardAgent=no',
+               '-o', 'ControlMaster=no', '-o', 'RemoteCommand=none']
+  check = subprocess.run([*args[:-2], '-G', *args[-2:]], capture_output=True, text=True, timeout=4)
+  hosts = [line.split()[1] for line in check.stdout.splitlines() if line.startswith('hostname ')]
+  if check.returncode or hosts != [JETSON]:
+    raise ssh.SSHFailure(ssh.classify_failure('bad configuration option', 255, direction='comma_to_jetson'))
+  args[1:1] = ['-o', 'Hostname=' + JETSON]
+  return args
+
+
 def remote(identity):
   # Send fixed, standard-library-only code through the existing trusted SSH path.
   source = 'import json, os, re, select, subprocess, time\nfrom pathlib import Path\n'
   for key in ('COMMA', 'JETSON', 'NET', 'PORT', 'COUNTERS', 'DRIVER_STATS'):
     source += f'{key} = ' + ('Path("/sys/class/net")' if key == 'NET' else repr(globals()[key])) + '\n'
   source += '\n'.join(inspect.getsource(f) for f in (read, optional, settings, parse_driver_stats, snapshot, host))
-  args = ssh.ssh_args(lte_share.TARGET, identity)
-  args[1:1] = ['-F', '/dev/null', '-S', 'none', '-4', '-b', COMMA, '-o', 'ClearAllForwardings=yes',
-               '-o', 'UpdateHostKeys=no']
+  args = ssh_command(identity)
   return args + ['python3 -I -B -S -c ' + shlex.quote(source + '\nhost()')]
 
 
@@ -204,7 +231,13 @@ def metrics(data, ping):
 def trial(name, options, identity):
   guard()
   require_usb_route('usb0')
-  with child(remote(identity)) as peer:
+  cmd = remote(identity)
+  auth = subprocess.run([*cmd[:-1], 'true'], capture_output=True, text=True, timeout=8)
+  if auth.returncode:
+    raise ssh.SSHFailure(ssh.classify_failure(auth.stderr, auth.returncode, direction='comma_to_jetson'))
+  guard()
+  require_usb_route('usb0')
+  with child(cmd) as peer:
     if not select.select([peer.stdout], [], [], 12)[0] or peer.stdout.readline().strip() != 'ready':
       raise RuntimeError('Jetson preflight or one-shot server failed')
     before = snapshot('usb0')
@@ -277,6 +310,9 @@ def main():
   report = {'status': 'aborted', 'trials': [], 'root_cause_confirmed': False}
   try:
     run(args, report)
+  except ssh.SSHFailure as exc:
+    report['ssh'] = exc.diagnosis
+    report['error'] = str(exc)
   except (Exception, KeyboardInterrupt) as exc:
     report['error'] = f'{type(exc).__name__}: {exc}'
   print(json.dumps(report, indent=2, allow_nan=False))

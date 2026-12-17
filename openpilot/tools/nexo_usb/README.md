@@ -6,7 +6,7 @@
 
 차량을 안전하게 주차하고 시동을 끈 뒤 실제 Offroad이고 N16 시험 등 다른 연구가 진행 중이지 않을 때만 실행해 주세요. 진행 중인 연구를 중단하지 마세요. 이 도구는 모든 연구 프로세스의 실행 여부를 판별하지 못합니다. 기존 실사용 체크아웃을 전환하지 말고 별도의 연구용 소스 루트에서 실행해 주세요.
 
-콤마4에서 기존에 인증한 jetlink@192.168.100.250 공개 키 SSH 연결, 양쪽의 python3, ip, iperf3 및 콤마4의 iputils ping이 필요합니다. 기존 키가 기본 경로에 없다면 --identity 경로를 지정해 주세요. 호스트 키를 자동 등록하지 않습니다. tc 및 ethtool 권한이 없으면 해당 근거가 비어 있을 수 있습니다. Jetson은 기존 04d8:1234 및 cdc_ncm 검증을 적용합니다. 다른 식별자가 나오면 보호 조건을 완화하지 말고 장치 정보를 확인해 주세요.
+콤마4에서 기존에 인증한 Jetson 공개 키 SSH 연결, 양쪽의 python3, ip, iperf3 및 콤마4의 iputils ping이 필요합니다. 기존 키가 기본 경로에 없다면 --identity 경로를 지정해 주세요. 호스트 키를 자동 등록하지 않습니다. tc 및 ethtool 권한이 없으면 해당 근거가 비어 있을 수 있습니다. Jetson은 기존 04d8:1234 및 cdc_ncm 검증을 적용합니다. 다른 식별자가 나오면 보호 조건을 완화하지 말고 장치 정보를 확인해 주세요.
 
 ```sh
 python3 -B -m openpilot.tools.nexo_usb.probe --parked-no-research > /tmp/nexo-usb-before.json
@@ -37,3 +37,9 @@ python3 -B -m openpilot.tools.nexo_usb.probe --parked-no-research > /tmp/nexo-us
 당근 계열 tools/jetlink/setup_gadget.sh는 FunctionFS용입니다. 원본·포크 blob은 8921ca5aa146f15fa3cede16b7b2435fb9139945, Jetson은 a93f00cce137db292dc02f13a3bd81fb90a82203입니다. 세 저장소의 third_party/jetlink/jetlink/transport/tcp.py는 동일한 28c2f0aa72ea2b24a11cccb62d2df26e10b5c071입니다. sendmsg와 TCP_NODELAY는 NEXO에 이미 있습니다. 원본의 4MiB 소켓 버퍼 요청은 iperf3 자체 병목을 설명하지 못하며 자동 조정에 영향을 줄 수 있어 이식하지 않았습니다. USB 완료 스케줄링 실험도 별도 경로이므로 FIFO를 적용하지 않았습니다. 써니와 콤마의 openpilot/common/hardware/usb.py는 동일한 6658b2d4b4babfb216acfb972ba37aa5d69ff571이며 장치 감지용입니다.
 
 NEXO의 ncm_transport.require_usb_route, bench_pressure.driver_evidence, ncm_rx_diagnostics.counter_delta 및 parse_driver_stats, ssh_preflight.ssh_args, lte_share.offroad를 재사용합니다. 외부 소스 복사 없이 기존 MIT 및 Jetlink MIT 저작권 고지를 유지합니다. 써니의 LICENSE.md 별도 사용 조건과 Linux GPL-2.0 코드를 참고만 했습니다.
+
+## SSH 사전 검사 및 구간별 큐 관찰
+
+7000 관리 서버의 jetson.py와 같은 순서로 NEXO_JETSON_SSH_TARGET, /data/carrot/jetson-management.json의 ssh_target, 기본 jetlink@192.168.100.250을 확인합니다. 기존 SSH 설정과 키 경로를 사용하며 ssh -G 결과가 192.168.100.250인 경우에만 해당 주소로 직접 연결합니다. 각 구간의 서버 실행 전에 true 명령으로 인증을 확인합니다. SSH_HOST_KEY_UNKNOWN이면 신뢰할 수 있는 Jetson 로컬 콘솔에서 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub로 지문을 확인하고 기존 SSH 대상에 대해 지문을 대조해 주세요. SSH_HOST_KEY_CHANGED이면 즉시 중단하고 장치 신원을 확인해 주세요. 자동 등록, 기존 키 삭제 및 검증 우회는 수행하지 않습니다.
+
+콤마4의 보고된 4.9.103과 가까운 공개 Linux v4.9 drivers/usb/gadget/function/u_ether.c 94–103행에서 SuperSpeed와 qmult 5의 요청 수 계산값은 10입니다. 531–544행은 요청 부족 시 NETDEV_TX_BUSY 반환 또는 송신 큐 정지를 처리하고, 590–610행은 usb_ep_queue 오류 등에서 tx_dropped를 증가시킵니다. 실제 공급사 커널의 할당 수와 드롭 원인은 확인되지 않았습니다. root_requeues_delta는 구간 전후 tc의 첫 qdisc 재큐잉 횟수 차이입니다. tx_dropped와는 별개의 지표이며 두 누적값을 패킷 손실률로 환산하지 마세요.
