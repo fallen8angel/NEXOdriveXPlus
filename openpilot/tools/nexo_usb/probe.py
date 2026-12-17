@@ -1,6 +1,6 @@
 """Parked-only Comma4 NCM experiments. No installation, tuning or model calls."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import inspect
 import json
@@ -11,6 +11,8 @@ import re
 import select
 import shlex
 import socket
+import statistics
+import struct
 import sys
 import subprocess
 import time
@@ -24,6 +26,10 @@ parse_driver_stats = diag.parse_driver_stats
 UDC = Path('/sys/class/udc/a600000.dwc3')
 NET = Path('/sys/class/net')
 PORT = '55201'
+FRAME_PORT = 55202
+FRAME_COUNT = 20
+REQUEST_BYTES = 395352
+REPLY_BYTES = 10356
 
 
 def read(path):
@@ -99,7 +105,40 @@ def summarize(a, b):
   return result
 
 
-def host():
+def frame_server():
+  # Fixed-size JLNK v2 PING/PONG only. Never contact a model server or consume camera data.
+  with socket.socket() as listener:
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((JETSON, FRAME_PORT))
+    listener.listen(1)
+    print('ready', flush=True)
+    readable = select.select([listener, 0], [], [], 10)[0]
+    if 0 in readable or listener not in readable:
+      raise RuntimeError('frame controller missing')
+    conn, addr = listener.accept()
+    with conn:
+      if addr[0] != COMMA:
+        raise RuntimeError('unexpected test peer')
+      conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+      conn.settimeout(1)
+      deadline = time.monotonic() + 15
+      buf = bytearray(REQUEST_BYTES)
+      header = struct.Struct('<IHHIIIQ4x')
+      for seq in range(FRAME_COUNT):
+        pending = memoryview(buf)
+        while pending:
+          if time.monotonic() >= deadline or select.select([0], [], [], 0)[0]:
+            raise RuntimeError('frame controller disconnected or expired')
+          n = conn.recv_into(pending)
+          if not n:
+            raise RuntimeError('incomplete test frame')
+          pending = pending[n:]
+        if header.unpack_from(buf) != (0x4B4E4C4A, 2, 15, seq, 0, REQUEST_BYTES-header.size, 0):
+          raise ValueError('unexpected test frame')
+        conn.sendall(header.pack(0x4B4E4C4A, 2, 16, seq, 0, REPLY_BYTES-header.size, 0) + bytes(REPLY_BYTES-header.size))
+
+
+def host(frames=False):
   route, = json.loads(optional('ip', '-j', '-4', 'route', 'get', COMMA, 'from', JETSON))
   dev = route['dev']
   base = NET / dev
@@ -111,26 +150,29 @@ def host():
   config = settings(dev)
   config.update(dev=dev, usb_mbps=read(usb / 'speed'))
   before = snapshot(dev)
-  if not config['iperf']:
-    raise RuntimeError('iperf3 missing')
-  with subprocess.Popen(['iperf3', '-s', '-1', '-B', JETSON, '-p', PORT],
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
-    try:
-      time.sleep(.25)
-      if server.poll() is not None:
-        raise RuntimeError('server start failed')
-      print('ready', flush=True)
-      deadline = time.monotonic() + 20
-      while server.poll() is None:
-        if time.monotonic() > deadline:
-          raise TimeoutError('Jetson one-shot server deadline')
-        if select.select([0], [], [], .1)[0]:
-          raise RuntimeError('controller input closed or unexpected input')
-      if server.returncode:
-        raise RuntimeError('server failed')
-    finally:
-      if server.poll() is None:
-        server.kill()
+  if frames:
+    frame_server()
+  else:
+    if not config['iperf']:
+      raise RuntimeError('iperf3 missing')
+    with subprocess.Popen(['iperf3', '-s', '-1', '-B', JETSON, '-p', PORT],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
+      try:
+        time.sleep(.25)
+        if server.poll() is not None:
+          raise RuntimeError('server start failed')
+        print('ready', flush=True)
+        deadline = time.monotonic() + 20
+        while server.poll() is None:
+          if time.monotonic() > deadline:
+            raise TimeoutError('Jetson one-shot server deadline')
+          if select.select([0], [], [], .1)[0]:
+            raise RuntimeError('controller input closed or unexpected input')
+        if server.returncode:
+          raise RuntimeError('server failed')
+      finally:
+        if server.poll() is None:
+          server.kill()
   if float(read(usb / 'speed')) < 5000:
     raise RuntimeError('Jetson link speed changed')
   print(json.dumps([config, before, snapshot(dev)]))
@@ -162,14 +204,14 @@ def ssh_command(identity):
   return args
 
 
-def remote(identity):
+def remote(identity, frames=False):
   # Send fixed, standard-library-only code through the existing trusted SSH path.
-  source = 'import json, os, re, select, subprocess, time\nfrom pathlib import Path\n'
-  for key in ('COMMA', 'JETSON', 'NET', 'PORT', 'COUNTERS', 'DRIVER_STATS'):
+  source = 'import json, os, re, select, socket, struct, subprocess, time\nfrom pathlib import Path\n'
+  for key in ('COMMA', 'JETSON', 'NET', 'PORT', 'COUNTERS', 'DRIVER_STATS', 'FRAME_PORT', 'FRAME_COUNT', 'REQUEST_BYTES', 'REPLY_BYTES'):
     source += f'{key} = ' + ('Path("/sys/class/net")' if key == 'NET' else repr(globals()[key])) + '\n'
-  source += '\n'.join(inspect.getsource(f) for f in (read, optional, settings, parse_driver_stats, snapshot, host))
+  source += '\n'.join(inspect.getsource(f) for f in (read, optional, settings, parse_driver_stats, snapshot, frame_server, host))
   args = ssh_command(identity)
-  return args + ['python3 -I -B -S -c ' + shlex.quote(source + '\nhost()')]
+  return args + ['python3 -I -B -S -c ' + shlex.quote(source + ('\nhost(True)' if frames else '\nhost()'))]
 
 
 def guard():
@@ -324,10 +366,81 @@ def read_peer(peer, *, ready=False, timeout=7):
   return json.loads(data)
 
 
+def frame_exchange(link, seq, parts):
+  from openpilot.selfdrive.modeld.jetlink import protocol as wire
+  start = time.monotonic()
+  link.send(wire.Msg.PING, seq, parts, timeout=.5)
+  written = time.monotonic()
+  reply = link.recv(timeout=.5)
+  end = time.monotonic()
+  if (reply.msg_type != wire.Msg.PONG or reply.seq != seq or reply.flags or
+      reply.payload.nbytes + wire.HEADER_SIZE != REPLY_BYTES or link.last_send['bytes_written'] != REQUEST_BYTES):
+    raise ValueError('invalid synthetic response or frame length')
+  return (written-start)*1000, (end-start)*1000
+
+
+def frame_client(size, row):
+  from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
+  from openpilot.selfdrive.modeld.jetlink import protocol as wire
+  if size not in (0, 32768, 65536):
+    raise ValueError('unexpected buffer')
+  if ncm.comma_interface() != 'usb0':
+    raise RuntimeError('unexpected USB interface')
+  index = socket.if_nametoindex('usb0')
+  parts = (bytes(wire.INFER_REQ_SIZE), bytes(393216), bytes(2096))
+  if sum(map(len, parts)) + wire.HEADER_SIZE != REQUEST_BYTES:
+    raise ValueError('JLNK contract changed')
+  row.update(request_bytes=REQUEST_BYTES, reply_bytes=REPLY_BYTES, inference=False, requested_sndbuf=size,
+             send_ms=[], roundtrip_ms=[])
+  with socket.socket() as sock:
+    # Same unprivileged source and route checks as connect_display_ncm, separate test port.
+    if size:
+      sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, size)
+    sock.bind((COMMA, 0))
+    sock.settimeout(2)
+    sock.connect((JETSON, FRAME_PORT))
+    if sock.getsockname()[0] != COMMA or sock.getpeername() != (JETSON, FRAME_PORT) or ncm.comma_interface() != 'usb0':
+      raise RuntimeError('frame endpoints changed')
+    require_usb_route('usb0')
+    link = ncm.JetlinkNcmTcpTransport(sock)
+    row['initial_sndbuf'] = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+      try:
+        for seq in range(FRAME_COUNT):
+          guard()
+          if socket.if_nametoindex('usb0') != index:
+            raise RuntimeError('USB interface changed')
+          start = time.monotonic()
+          task = worker.submit(frame_exchange, link, seq, parts)
+          while not task.done():
+            guard()
+            if time.monotonic() - start > 1.1:
+              raise TimeoutError('frame deadline')
+            wait([task], timeout=.03)
+          sent, rtt = task.result()
+          row['send_ms'].append(round(sent, 3))
+          row['roundtrip_ms'].append(round(rtt, 3))
+          time.sleep(max(0, start + .05 - time.monotonic()))
+      except BaseException:
+        try:
+          sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+          pass
+        raise
+    row['final_sndbuf'] = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+    # Linux UAPI tcp_info: tcpi_total_retrans is the 24th u32 after 8 bytes.
+    info = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+    row['retransmits'] = struct.unpack_from('=I', info, 100)[0] if len(info) >= 104 else None
+  times = row['roundtrip_ms']
+  row.update(median_ms=statistics.median(times), p95_ms=sorted(times)[math.ceil(.95*len(times))-1],
+             over_50ms=sum(v > 50 for v in times), over_150ms=sum(v > 150 for v in times))
+
+
 def trial(name, options, identity, partial=None):
   guard()
   require_usb_route('usb0')
-  cmd = remote(identity)
+  frames = name in ('frame_default', 'frame_tx64', 'frame_tx32')
+  cmd = remote(identity, True) if frames else remote(identity)
   auth = subprocess.run([*cmd[:-1], 'true'], capture_output=True, text=True, timeout=8)
   if auth.returncode:
     raise ssh.SSHFailure(ssh.classify_failure(auth.stderr, auth.returncode, direction='comma_to_jetson'))
@@ -339,16 +452,20 @@ def trial(name, options, identity, partial=None):
     before = snapshot('usb0')
     require_usb_route('usb0')
     guard()
-    args = ['iperf3', '-c', JETSON, '-B', COMMA, '-p', PORT, '-t', '6', '-J', *options]
-    with child(['ping', '-n', '-I', 'usb0', '-i', '0.25', '-c', '21', '-W', '1', JETSON]) as ping, child(args) as load:
-      if '-b' in options:
-        data = json.loads(paced_load(load, peer, ping, row))
-      else:
-        data = json.loads(wait_load(load, 6, peer, ping))
-      output = ping.communicate(timeout=2)[0]
-      if ping.returncode:
-        raise RuntimeError('ping failed')
-    row.update(case=name, **metrics(data, output))
+    if frames:
+      row['case'] = name
+      frame_client({'frame_default': 0, 'frame_tx64': 65536, 'frame_tx32': 32768}[name], row)
+    else:
+      args = ['iperf3', '-c', JETSON, '-B', COMMA, '-p', PORT, '-t', '6', '-J', *options]
+      with child(['ping', '-n', '-I', 'usb0', '-i', '0.25', '-c', '21', '-W', '1', JETSON]) as ping, child(args) as load:
+        if '-b' in options:
+          data = json.loads(paced_load(load, peer, ping, row))
+        else:
+          data = json.loads(wait_load(load, 6, peer, ping))
+        output = ping.communicate(timeout=2)[0]
+        if ping.returncode:
+          raise RuntimeError('ping failed')
+      row.update(case=name, **metrics(data, output))
     row['comma'] = summarize(before, snapshot('usb0'))
     config, first, last = read_peer(peer)
   guard()
@@ -386,7 +503,13 @@ def run(args, report):
       raise ValueError('incomplete baseline')
     for row in old['trials']:
       previous.setdefault(row['case'], row)
-  for name, options in cases(args.matrix, args.repeat, args.queue_test, args.buffer_test):
+  if args.frame_test:
+    if args.matrix or args.repeat or args.queue_test or args.buffer_test or args.baseline:
+      raise ValueError('frame test must run alone')
+    plan = [(name, []) for name in ('frame_default', 'frame_tx64', 'frame_tx32')]
+  else:
+    plan = cases(args.matrix, args.repeat, args.queue_test, args.buffer_test)
+  for name, options in plan:
     report['partial_trial'] = {'case': name}
     row = trial(name, options, args.identity, report['partial_trial'])
     del report['partial_trial']
@@ -406,10 +529,10 @@ def run(args, report):
         raise RuntimeError('unverified iperf3 client buffers')
     if (args.queue_test or args.buffer_test) and not any('packets' in x for x in row['queue_samples']):
       raise RuntimeError('no readable root queue samples')
-    if row['ping_loss_pct'] or any(row[side]['delta'][key] for side in ('comma', 'jetson')
+    if (not args.frame_test and row['ping_loss_pct']) or any(row[side]['delta'][key] for side in ('comma', 'jetson')
                                   for key in ('rx_errors', 'tx_errors', 'rx_dropped', 'tx_dropped')):
       raise RuntimeError('loss, errors or drops observed')
-  if not (args.queue_test or args.buffer_test):
+  if not (args.frame_test or args.queue_test or args.buffer_test):
     first, small = report['trials'][:2]
     report['mss700_rate_ratio'] = small['mbps'] / first['mbps']
   report['status'] = 'complete'
@@ -418,6 +541,7 @@ def run(args, report):
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--parked-no-research', required=True, action='store_true')
+  parser.add_argument('--frame-test', action='store_true')
   parser.add_argument('--buffer-test', action='store_true')
   parser.add_argument('--queue-test', action='store_true')
   parser.add_argument('--matrix', action='store_true')
