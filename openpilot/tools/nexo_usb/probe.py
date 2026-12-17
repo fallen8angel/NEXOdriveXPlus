@@ -583,8 +583,11 @@ def trial(name, options, identity, partial=None):
     elif udp:
       args = ['iperf3', '-c', JETSON, '-B', COMMA, '-p', PORT, '-t', '3', '-J', '-u', '-l', '1400', '-b', '30M', '--get-server-output']
       with child(args) as load:
-        result = json.loads(wait_load(load, 3, peer))
-      row.update(case=name, **udp_metrics(result))
+        row['iperf_raw_stdout'] = wait_load(load, 3, peer)
+        row['iperf_exit_code'] = load.returncode
+      result = json.loads(row['iperf_raw_stdout'])
+      row['iperf_json'] = result
+      row['case'] = name
     else:
       args = ['iperf3', '-c', JETSON, '-B', COMMA, '-p', PORT, '-t', '6', '-J', *options]
       with child(['ping', '-n', '-I', 'usb0', '-i', '0.25', '-c', '21', '-W', '1', JETSON]) as ping, child(args) as load:
@@ -604,7 +607,10 @@ def trial(name, options, identity, partial=None):
         raise ValueError('incomplete receiver timings')
   guard()
   require_usb_route('usb0')
-  return dict(row, jetson=summarize(first, last), jetson_settings=config)
+  row.update(jetson=summarize(first, last), jetson_settings=config)
+  if udp:
+    row.update(udp_metrics(result))
+  return dict(row)
 
 
 def cases(matrix, repeats, queue_test=False, buffer_test=False):
