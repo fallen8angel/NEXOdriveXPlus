@@ -221,3 +221,20 @@ python3 -B -m openpilot.tools.nexo_usb.inference --parked-no-research --codec de
 ```
 
 협상이나 엔진 확인에 실패하면 추론을 시작하지 않습니다. 준비 2회 후 시험용 사진 입력 20회의 전송량, 왕복 시간, GPU 및 서버 처리 시간을 출력합니다. 결과를 차량에 게시하지 않습니다. complete는 시험 수집 완료만 뜻합니다.
+
+## HUD가 켜져 있을 때 기본 모델의 TensorRT 빌드 기록 확인
+
+`fd2873d0` 실장치에서 HUD 전용 설치와 현재 기본 모델 엔진 부재가 확인됐습니다. 기존 요약의 `conv_gelu_tactic_unavailable`만으로는 해당 모델의 실패인지 판별할 수 없습니다. 정차, 시동 OFF, Offroad, 다른 연구 미실행 상태에서만 콤마4에서 아래 명령을 사용합니다.
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.trt_evidence --parked-no-research
+```
+
+기존 USB 경로와 엄격한 SSH 인증을 사용합니다. 콤마4 원본 ONNX의 SHA를 확인하고 Jetson에서는 설치된 모델과 엔진을 열지 않고 저장된 진단 JSON만 읽습니다. HUD나 AI 소켓에 연결하지 않습니다. 서버 전환, 시험 시작, 설정 변경, 자동 재시도는 없습니다. 콤마4의 Offroad 조건이 해제되면 SSH 수집을 중단합니다. 다른 연구의 동작 여부는 자동으로 판단하지 못합니다.
+
+- `builds`의 `full_sha`는 빌드 기록의 모델 SHA 전체와 파일명 접두사가 기준에 일치합니다. `prefix_only`는 파일명만 일치하고 `sha_conflict`와 `filename_conflict`는 기록이 충돌합니다. 후자의 세 경우에는 현재 모델의 오류로 단정하지 않습니다.
+- `pair_rejection_same_line`은 한 줄에 두 노드명과 구현 선택 실패 문구가 모두 있는지 나타냅니다. 로그가 잘리거나 줄이 나뉘면 확인되지 않을 수 있습니다. 코드 10, 메모리 경고, 워크스페이스 크기만으로 원인을 확정할 수 없습니다.
+- `preparations`에는 보호 빌드 기록을, `experiment_runs`와 `trials`에는 같은 원본 모델에서 파생된 별도 시험 기록을 표시합니다. `run`은 이번 수집에서만 유효한 그룹 번호입니다. 개별 시험의 `state`를 확인하세요. 상위 `passed`는 결과 수집 완료를 뜻하며 `running`은 과거 기록일 수 있습니다. 부분 그래프나 변형된 연산의 성공은 원본 전체 모델의 성공을 보장하지 않습니다.
+- 각 디렉터리에서 최대 1,024개 항목을 살펴보고 빌드 8개, 보호 준비 8개, 독립 실험 16개까지 읽습니다. `limited`, `unreadable`, `unmatched`와 빈 목록을 구분하세요. 누락된 기록은 시험 미실시의 증거가 아닙니다. 이 결과는 기본 모델 전용이며 N16 성능이나 실제 주행 승인과 무관합니다.
+
+참고한 경로는 세 저장소의 `third_party/jetlink/jetlink/server/backends/trt/build.py`입니다. ajouatom/openpilot carrot-wip `d572736421ec8c156ba3fda195bde73468c9679a`와 fallen8angel/openpilot_Carrot carrot-wip `606506bdbf15d506b0b5d50c7359dad0a839c8c1`의 blob은 `cd750be7aa5fa4639451d03346f1797950458270`입니다. 고정된 fallen8angel/carrot-jetson main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 blob은 `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`입니다. 저장 방식 차이를 확인했으며 빌더와 정밀도 설정은 유지했습니다. Jetlink MIT 고지를 유지하고 외부 코드를 새로 복사하지 않았습니다. NEXO의 `manage.record`, `build_failure_diagnosis`, `trt_diagnostics.classify_failure`, `engine_experiments.TRIALS`와 기존 USB 진단 함수를 재사용합니다.
