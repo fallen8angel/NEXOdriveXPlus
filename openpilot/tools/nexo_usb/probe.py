@@ -378,19 +378,45 @@ def udp_metrics(data):
       raise ValueError('unexpected UDP test')
   tx, rx = data['end']['sum_sent'], data['end']['sum_received']
   summary = server['end']['sum']
-  sent, seen, lost = tx['packets'], summary['packets'], summary['lost_packets']
-  received = rx['bytes'] // 1400
-  if (not all(type(n) is int for n in (sent, seen, lost, rx['bytes'])) or not 0 <= lost < seen <= sent or
-      tx['bytes'] != sent * 1400 or not 0 < received <= sent or rx['bytes'] % 1400 or summary['sender'] or
+  # The sender sequence can advance before the corresponding write finishes.
+  # Keep the reported sequence and payload counts separate even on abort.
+  reported, seen, lost = tx['packets'], summary['packets'], summary['lost_packets']
+  counters = (reported, seen, lost, tx['bytes'], rx['bytes'], rx['lost_packets'])
+  if (not all(type(n) is int and n >= 0 for n in counters) or not 0 <= lost < seen <= reported or
+      tx['bytes'] % 1400 or rx['bytes'] % 1400 or not 0 < rx['bytes'] <= tx['bytes'] or summary['sender'] or
       data['start']['test_start']['target_bitrate'] != 30000000):
     raise ValueError('invalid UDP counters')
+  sent, received = tx['bytes'] // 1400, rx['bytes'] // 1400
   seconds, jitter = float(summary['seconds']), float(summary['jitter_ms'])
-  if not (math.isfinite(seconds) and seconds > 0 and math.isfinite(jitter) and jitter >= 0):
+  sender_seconds = float(tx['seconds'])
+  if not (math.isfinite(seconds) and seconds > 0 and math.isfinite(sender_seconds) and sender_seconds > 0 and
+          math.isfinite(jitter) and jitter >= 0):
     raise ValueError('invalid UDP timing')
-  return dict(sent_datagrams=sent, received_datagrams=received, server_sequence_gaps=lost,
-              client_reported_loss=rx.get('lost_packets'), unaccounted_datagrams=sent-received,
-              sender_mbps=tx['bits_per_second']/1e6, mbps=rx['bytes']*8/seconds/1e6, jitter_ms=jitter,
+  issues = []
+  if reported != sent:
+    issues.append('sender_packets_vs_bytes')
+  if seen - lost != received or rx.get('packets', seen) != seen:
+    issues.append('receiver_packets_vs_bytes')
+  interval_bytes = {}
+  for label, report, total in (('sender', data, tx), ('receiver', server, rx)):
+    if report.get('intervals'):
+      values = [item['sum']['bytes'] for item in report['intervals']]
+      if any(type(v) is not int or v < 0 or v % 1400 for v in values):
+        raise ValueError('invalid UDP interval bytes')
+      interval_bytes[label] = values
+      if sum(values) != total['bytes']:
+        issues.append(label + '_interval_bytes')
+  return dict(reported_sent_packets=reported, sent_datagrams=sent, received_datagrams=received,
+              server_max_sequence=seen, server_sequence_gaps=lost, client_reported_loss=rx['lost_packets'],
+              unaccounted_datagrams=sent-received, counter_issues=issues, interval_bytes=interval_bytes,
+              sender_seconds=sender_seconds, receiver_seconds=seconds,
+              sender_mbps=tx['bytes']*8/sender_seconds/1e6, mbps=rx['bytes']*8/seconds/1e6, jitter_ms=jitter,
               iperf_cpu=data['end'].get('cpu_utilization_percent'))
+
+
+def validate_udp(row):
+  if row['server_sequence_gaps'] or row['unaccounted_datagrams'] or row['client_reported_loss'] or row['counter_issues']:
+    raise RuntimeError('UDP loss or packet count mismatch')
 
 
 def metrics(data, ping):
@@ -685,8 +711,8 @@ def run(args, report):
         raise RuntimeError('unverified iperf3 client buffers')
     if (args.queue_test or args.buffer_test) and not any('packets' in x for x in row['queue_samples']):
       raise RuntimeError('no readable root queue samples')
-    if args.udp_test and (row['server_sequence_gaps'] or row['unaccounted_datagrams'] or row['client_reported_loss']):
-      raise RuntimeError('UDP loss or packet count mismatch')
+    if args.udp_test:
+      validate_udp(row)
     if (not frames and not args.udp_test and row['ping_loss_pct']) or any(row[side]['delta'][key] for side in ('comma', 'jetson')
                                   for key in ('rx_errors', 'tx_errors', 'rx_dropped', 'tx_dropped')):
       raise RuntimeError('loss, errors or drops observed')

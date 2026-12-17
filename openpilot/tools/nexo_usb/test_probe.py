@@ -492,7 +492,7 @@ def test_timing_groups_and_reset(monkeypatch):
 def test_udp_cross_version_loss():
   start = dict(test_start=dict(protocol='UDP', blksize=1400, num_streams=1, duration=3, reverse=0, target_bitrate=30000000))
   server = dict(packets=8034, lost_packets=96, sender=False, seconds=3.041252, jitter_ms=.0589, bytes=0)
-  data = dict(start=start, end=dict(sum_sent=dict(packets=8034, bytes=11247600, bits_per_second=29970432),
+  data = dict(start=start, end=dict(sum_sent=dict(packets=8034, bytes=11247600, seconds=3.002319),
                                    sum_received=dict(bytes=11113200, lost_packets=0)),
               server_output_json=dict(start=start, end=dict(sum=server)))
   result = p.udp_metrics(data)
@@ -503,4 +503,62 @@ def test_udp_cross_version_loss():
     p.udp_metrics(data)
   del data['server_output_json']
   with pytest.raises(KeyError):
+    p.udp_metrics(data)
+
+
+def udp_evidence():
+  # Reduced field values from the parked 3.16 / 3.9 report. No device IDs.
+  start = dict(test_start=dict(protocol='UDP', blksize=1400, num_streams=1, duration=3, reverse=0, target_bitrate=30000000))
+  server = dict(start=start, intervals=[dict(sum=dict(bytes=b)) for b in (2702000, 2786000, 2794400, 495600)],
+                end=dict(sum=dict(packets=6270, lost_packets=0, sender=False, seconds=3.178185, jitter_ms=.453, bytes=0)))
+  return dict(start=start, intervals=[dict(sum=dict(bytes=b)) for b in (3206000, 2797200, 2780400)],
+              end=dict(sum_sent=dict(packets=6275, bytes=8783600, seconds=3.011107),
+                       sum_received=dict(packets=6270, bytes=8778000, lost_packets=0)), server_output_json=server)
+
+
+def test_udp_offline_recovery(monkeypatch, tmp_path, capsys):
+  from openpilot.tools.nexo_usb import udp_report
+  data = udp_evidence()
+  data['start']['cookie'] = 'omit-this'
+  row = dict(case='udp30', iperf_exit_code=0, iperf_json=data, iperf_raw_stdout=json.dumps(data))
+  text = 'shell output\n' + json.dumps(dict(status='aborted', trials=[], partial_trial=row)) + '\n$'
+  path = tmp_path / 'saved.log'
+  path.write_text(text)
+  monkeypatch.setattr(sys, 'argv', ['udp_report', str(path)])
+  monkeypatch.setattr(p, 'trial', lambda *_: pytest.fail('offline replay started a trial'))
+  assert udp_report.main() == 1
+  output = capsys.readouterr().out
+  assert 'omit-this' not in output
+  report = json.loads(output)
+  assert report['source_status'] == 'aborted' and not report['counter_check_passed'] and not report['root_cause_confirmed']
+  m = report['metrics']
+  assert m['counter_issues'] == ['sender_packets_vs_bytes']
+  assert [m[k] for k in ('reported_sent_packets', 'sent_datagrams', 'received_datagrams')] == [6275, 6274, 6270]
+  assert m['unaccounted_datagrams'] == 4 and m['server_sequence_gaps'] == 0
+  assert m['sender_mbps'] == pytest.approx(23.336534) and m['mbps'] == pytest.approx(22.095630)
+  with pytest.raises(ValueError, match='single'):
+    udp_report.analyze(text + '\n' + text)
+  row['iperf_json']['end']['sum_sent']['packets'] = 6274
+  with pytest.raises(ValueError, match='inconsistent'):
+    udp_report.analyze(json.dumps(dict(status='aborted', trials=[row])))
+
+
+def test_udp_counter_mismatch_alone_still_aborts():
+  from openpilot.tools.nexo_usb import udp_report
+  data = udp_evidence()
+  tx = data['end']['sum_sent']
+  tx.update(bytes=8778000, packets=6270)
+  data['intervals'][-1]['sum']['bytes'] -= 5600
+  row = dict(case='udp30', iperf_exit_code=0, iperf_json=data, iperf_raw_stdout=json.dumps(data))
+  assert udp_report.analyze(json.dumps(dict(status='complete', trials=[row])))['counter_check_passed']
+  tx['packets'] += 1
+  with pytest.raises(RuntimeError, match='mismatch'):
+    p.validate_udp(p.udp_metrics(data))
+  tx['packets'] -= 1
+  data['server_output_json']['intervals'][-1]['sum']['bytes'] -= 1400
+  assert p.udp_metrics(data)['counter_issues'] == ['receiver_interval_bytes']
+  with pytest.raises(RuntimeError, match='mismatch'):
+    p.validate_udp(p.udp_metrics(data))
+  tx['bytes'] -= 1
+  with pytest.raises(ValueError, match='invalid UDP counters'):
     p.udp_metrics(data)
