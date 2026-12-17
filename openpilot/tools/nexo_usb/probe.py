@@ -220,6 +220,16 @@ def queue_sample(elapsed):
   match = re.search(r'backlog\s+(\S+)\s+(\d+)p\s+requeues\s+(\d+)', first)
   if match and ' root ' in first:
     row.update(backlog=match[1], packets=int(match[2]), requeues=int(match[3]))
+  # ss omits some zero counters and older kernels lack some fields. Keep missing values unknown.
+  try:
+    details = subprocess.check_output(['ss', '-tinH', 'state', 'established', 'src', COMMA, 'dst', f'{JETSON}:{PORT}'],
+                                      stderr=subprocess.DEVNULL, text=True, timeout=.25)
+  except (OSError, subprocess.SubprocessError):
+    return row
+  for key in ('notsent', 'unacked'):
+    values = re.findall(rf'\b{key}:(\d+)\b', details)
+    if values:
+      row['ss_' + key] = sum(map(int, values))
   return row
 
 
@@ -276,6 +286,7 @@ def metrics(data, ping):
     raise ValueError('missing loaded ping or TCP result')
   return dict(mbps=rate, retransmits=end['sum_sent'].get('retransmits'), ping_loss_pct=float(loss[1]),
               ping_ms=dict(zip(('min', 'avg', 'max', 'mdev'), map(float, rtt.groups()), strict=True)),
+              client_buffers={k: data['start'].get(k) for k in ('sock_bufsize', 'sndbuf_actual', 'rcvbuf_actual')},
               iperf_cpu=end.get('cpu_utilization_percent'), tcp_mss=data['start'].get('tcp_mss', data['start'].get('tcp_mss_default')),
               tcp_mss_source='requested' if 'tcp_mss' in data['start'] else 'control_default',
               tcp_samples=[{k: stream.get(k) for k in ('snd_cwnd', 'rtt', 'rttvar', 'snd_wnd', 'pmtu', 'retransmits')}
@@ -330,7 +341,7 @@ def trial(name, options, identity, partial=None):
     guard()
     args = ['iperf3', '-c', JETSON, '-B', COMMA, '-p', PORT, '-t', '6', '-J', *options]
     with child(['ping', '-n', '-I', 'usb0', '-i', '0.25', '-c', '21', '-W', '1', JETSON]) as ping, child(args) as load:
-      if name in ('paced16', 'paced30'):
+      if '-b' in options:
         data = json.loads(paced_load(load, peer, ping, row))
       else:
         data = json.loads(wait_load(load, 6, peer, ping))
@@ -345,7 +356,11 @@ def trial(name, options, identity, partial=None):
   return dict(row, jetson=summarize(first, last), jetson_settings=config)
 
 
-def cases(matrix, repeats, queue_test=False):
+def cases(matrix, repeats, queue_test=False, buffer_test=False):
+  if buffer_test:
+    if matrix or repeats or queue_test:
+      raise ValueError('buffer test must run alone')
+    return [(f'buffer{size}', ['-l', '16K', '-b', '30M', '-w', f'{size}K']) for size in (32, 64)]
   if queue_test:
     if matrix or repeats:
       raise ValueError('queue test must run alone')
@@ -371,23 +386,30 @@ def run(args, report):
       raise ValueError('incomplete baseline')
     for row in old['trials']:
       previous.setdefault(row['case'], row)
-  for name, options in cases(args.matrix, args.repeat, args.queue_test):
+  for name, options in cases(args.matrix, args.repeat, args.queue_test, args.buffer_test):
     report['partial_trial'] = {'case': name}
     row = trial(name, options, args.identity, report['partial_trial'])
     del report['partial_trial']
     report['trials'].append(row)
-    if name in previous:
-      old = previous[name]
+    reference = 'paced30' if args.buffer_test and 'paced30' in previous else name
+    if reference in previous:
+      old = previous[reference]
+      row['compared_to'] = reference
       row['change'] = {'mbps': row['mbps'] - old['mbps'], 'avg_ms': row['ping_ms']['avg'] - old['ping_ms']['avg'],
                        'loss_pct_points': row['ping_loss_pct'] - old['ping_loss_pct']}
       if all(type(r.get('retransmits')) is int for r in (row, old)):
         row['change']['retransmits'] = row['retransmits'] - old['retransmits']
-    if args.queue_test and not any('packets' in x for x in row['queue_samples']):
+    if args.buffer_test:
+      requested = int(options[-1][:-1]) * 1024
+      buffers = row['client_buffers']
+      if buffers['sock_bufsize'] != requested or any((buffers[key] or 0) < requested for key in ('sndbuf_actual', 'rcvbuf_actual')):
+        raise RuntimeError('unverified iperf3 client buffers')
+    if (args.queue_test or args.buffer_test) and not any('packets' in x for x in row['queue_samples']):
       raise RuntimeError('no readable root queue samples')
     if row['ping_loss_pct'] or any(row[side]['delta'][key] for side in ('comma', 'jetson')
                                   for key in ('rx_errors', 'tx_errors', 'rx_dropped', 'tx_dropped')):
       raise RuntimeError('loss, errors or drops observed')
-  if not args.queue_test:
+  if not (args.queue_test or args.buffer_test):
     first, small = report['trials'][:2]
     report['mss700_rate_ratio'] = small['mbps'] / first['mbps']
   report['status'] = 'complete'
@@ -396,6 +418,7 @@ def run(args, report):
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--parked-no-research', required=True, action='store_true')
+  parser.add_argument('--buffer-test', action='store_true')
   parser.add_argument('--queue-test', action='store_true')
   parser.add_argument('--matrix', action='store_true')
   parser.add_argument('--repeat', type=int, choices=range(61), default=0, metavar='0..60')

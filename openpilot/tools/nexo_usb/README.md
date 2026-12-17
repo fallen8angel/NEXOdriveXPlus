@@ -61,3 +61,19 @@ python3 -B -m openpilot.tools.nexo_usb.probe --parked-no-research --queue-test
 ```
 
 기존 MSS 시험을 건너뛰고 TCP 쓰기를 16KiB로 고정해 iperf3의 해당 송신 프로세스에만 16Mbps와 30Mbps를 각각 6초간 요청합니다. 목표 속도는 송신 요청값이며 실제 수신 속도는 mbps로 확인합니다. 약 0.5초마다 콤마4 usb0의 root qdisc backlog 및 재큐잉과 이 테스트 목적지의 연결된 IPv4 TCP 소켓 송신 대기 바이트 합계를 수집합니다. TCP 값에는 전송 후 ACK 대기 중인 데이터도 포함되므로 qdisc와 더하지 마세요. 권한 부족으로 읽지 못한 값은 누락으로 처리합니다. 짧은 대기 현상은 표본 사이에 빠질 수 있습니다. 부하를 높였을 때 지속적인 backlog와 RTT 증가가 함께 나타나는지 확인해 주세요. 이 결과만으로 DWC3 완료 지연이나 USB 요청 부족을 확정할 수 없습니다. 본 검사는 qmult, tc, sysctl 및 실제 Jetlink 송신 경로를 변경하지 않습니다.
+
+## 시험용 TCP 소켓 버퍼 비교
+
+a48fbf3의 정차 실측에서는 요청 16/30Mbps에서 수신 15.906/22.140Mbps, 평균 ping 5.398/85.280ms, 콤마4 재큐잉 증가 0/1,004회였습니다. 각 11개 표본에서 TCP 미전송 및 ACK 대기 합계의 중앙값은 16,384/485,080바이트였습니다. 30Mbps 구간의 root qdisc 대기량은 최초 세 표본 0, 이후 여덟 표본 3,028바이트였습니다. 표본 사이의 순간 최대치와 USB 요청별 완료 지연은 확인되지 않았습니다. iperf3 송신 측 CPU는 16Mbps에서 99.15%, 30Mbps에서 6.04%여서 낮은 목표 속도에서의 페이싱 비용도 비교해야 합니다.
+
+기존 정차 및 연구 보호 조건에서 아래 옵션으로 실행할 수 있습니다. 이전 JSON이 없으면 --baseline과 그 경로를 생략해 주세요.
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.probe --parked-no-research --buffer-test --baseline /tmp/nexo-usb-queue.json
+```
+
+기존 paced30과 같은 16KiB 쓰기, 30Mbps 요청, 6초 조건에서 iperf3 -w 32K 및 64K만 비교합니다. iperf3 3.16 src/iperf_tcp.c의 양단 소켓 송수신 버퍼 요청이며 단독 송신 버퍼 효과를 분리할 수 없습니다. client_buffers는 콤마4가 읽은 실제 값이며 Linux에서 요청값의 두 배로 표시될 수 있습니다. 기준 파일에 paced30이 있으면 각 change는 해당 구간 대비 차이입니다. 시험 소켓이 닫히면 설정이 사라집니다. 기존 Jetlink, 커널 및 장치 설정은 변경하지 않습니다.
+
+ss가 지원하면 해당 USB 시험 연결의 ss_notsent(미전송 바이트), ss_unacked(확인 대기 세그먼트)를 추가로 기록합니다. 누락은 0으로 해석하지 않습니다. 부하 중 처리량과 ping, 재전송, CPU를 함께 비교하세요. 이 검사는 지연 완화 가능성을 평가하며 USB 대역폭 상한의 원인을 단독으로 확정하지 않습니다. 당근 원본 carrot-wip d572736421ec8c156ba3fda195bde73468c9679a의 TCP 버퍼 요청은 기존 분석과 동일하며 외부 코드 이식은 없습니다.
+
+검증 환경은 x86_64 로컬 루프백, iperf3 3.16 클라이언트 및 3.9 서버입니다. SSH는 로컬 파이프, ping과 tc 출력은 모의했습니다. 두 버퍼 구간 각각 11개 표본 수집과 기존 paced30 기준 비교를 확인했습니다. 장치 성능 개선 여부는 실제 정차 시험에서 확인해야 합니다.

@@ -89,7 +89,7 @@ def test_cases_and_comparison(tmp_path, monkeypatch):
   assert len(p.cases(True, 60)) == 65
   baseline = tmp_path / 'old.json'
   baseline.write_text(json.dumps(dict(status='complete', trials=[dict(case='forward', mbps=20, ping_ms={'avg': 3}, ping_loss_pct=0)])))
-  args = SimpleNamespace(queue_test=False, matrix=False, repeat=0, baseline=baseline, identity=None)
+  args = SimpleNamespace(buffer_test=False, queue_test=False, matrix=False, repeat=0, baseline=baseline, identity=None)
   monkeypatch.setattr(p, 'guard', lambda: None)
   monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
   monkeypatch.setattr(p, 'settings', lambda _: {})
@@ -243,3 +243,47 @@ def test_paced_abort_cleans_up(monkeypatch):
     with pytest.raises(RuntimeError, match='onroad'):
       p.paced_load(load, None, ping, {})
     assert load.wait(timeout=1) != 0 and ping.wait(timeout=1) != 0
+
+
+def test_buffer_cases_are_isolated():
+  assert p.cases(False, 0, buffer_test=True) == [
+    ('buffer32', ['-l', '16K', '-b', '30M', '-w', '32K']),
+    ('buffer64', ['-l', '16K', '-b', '30M', '-w', '64K'])]
+  for args in [(True, 0, False), (False, 1, False), (False, 0, True)]:
+    with pytest.raises(ValueError):
+      p.cases(*args, buffer_test=True)
+
+
+def test_buffer_reference_and_missing_readback(tmp_path, monkeypatch):
+  baseline = tmp_path / 'queue.json'
+  baseline.write_text(json.dumps(dict(status='complete', trials=[
+    dict(case='paced30', mbps=22.14, ping_ms={'avg': 85.28}, ping_loss_pct=0, retransmits=0)])))
+  args = SimpleNamespace(buffer_test=True, queue_test=False, matrix=False, repeat=0, baseline=baseline, identity=None)
+  monkeypatch.setattr(p, 'guard', lambda: None)
+  monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
+  monkeypatch.setattr(p, 'settings', lambda _: {})
+  monkeypatch.setattr(p.bench_pressure, 'driver_evidence', lambda _: {'quality': 'verified', 'interface': 'usb0'})
+  side = dict(delta=dict(rx_errors=0, tx_errors=0, rx_dropped=0, tx_dropped=0))
+  valid = True
+
+  def trial(name, options, *_):
+    size = int(options[-1][:-1]) * 1024
+    return dict(case=name, mbps=21.14, ping_ms={'avg': 10.28}, ping_loss_pct=0, retransmits=0,
+                comma=side, jetson=side, queue_samples=[{'packets': 0}],
+                client_buffers=dict(sock_bufsize=size, sndbuf_actual=size*2 if valid else None, rcvbuf_actual=size*2))
+  monkeypatch.setattr(p, 'trial', trial)
+  report = {'trials': []}
+  p.run(args, report)
+  assert 'mss700_rate_ratio' not in report and report['status'] == 'complete'
+  assert [r['change']['avg_ms'] for r in report['trials']] == [-75, -75]
+  valid = False
+  report = {'trials': []}
+  with pytest.raises(RuntimeError, match='unverified'):
+    p.run(args, report)
+  assert len(report['trials']) == 1
+
+
+def test_ss_only_retains_counters(monkeypatch):
+  monkeypatch.setattr(p, 'read', lambda _: None)
+  monkeypatch.setattr(p.subprocess, 'check_output', lambda *a, **kw: 'peer unacked:4 notsent:1700\npeer unacked:1')
+  assert p.queue_sample(1) == {'elapsed_s': 1, 'ss_unacked': 5, 'ss_notsent': 1700}
