@@ -5,9 +5,8 @@ from io import BytesIO
 from pathlib import Path
 import sqlite3
 import time
+import uuid
 
-from openpilot.tools.jetson.state import finite
-from openpilot.tools.jetson.hud_ignition import START_WINDOW
 
 ASSET = Path(__file__).with_name('nexo_startup.gif')
 CLAIMS = Path('/opt/carrot-jetlink/updates/hud-startup.sqlite3')
@@ -48,28 +47,30 @@ def claim(cycle, path=CLAIMS):
 
 
 def eligible(snapshot):
-  value = (snapshot or {}).get('hud_startup') or {}
-  cycle, age = value.get('cycle'), value.get('age')
-  return (cycle if isinstance(cycle, str) and len(cycle) == 32
-          and all(c in '0123456789abcdef' for c in cycle)
-          and value.get('on') is True and value.get('safe') is True
-          and finite(age) and 0 <= age < START_WINDOW else None)
+  session = (snapshot or {}).get('hud_ncm_session')
+  return session if isinstance(session, str) and len(session) == 32 else None
+
+
+def boot_key():
+  return 'hud-boot:' + uuid.UUID(Path('/proc/sys/kernel/random/boot_id').read_text().strip()).hex
 
 
 class StartupAnimation:
-  def __init__(self, asset=ASSET, claim_cycle=claim, clock=time.monotonic):
+  def __init__(self, asset=ASSET, claim_cycle=claim, clock=time.monotonic, boot=boot_key):
+    self.boot = boot
     self.claim_cycle, self.clock = claim_cycle, clock
     self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='hud-gif')
     self.future = self.pool.submit(decode, asset)
     self.cycle = None
     self.started = None
-    self.finished = set()
+    self.finished = False
     self.cached = None
     self.cached_key = None
 
-  def cancel(self):
+  def cancel(self, reason="stale or missing data"):
     if self.cycle:
-      self.finished.add(self.cycle)
+      print('HUD startup:', reason, flush=True)
+      self.finished = True
     self.cycle = self.started = None
     self.cached = self.cached_key = None
 
@@ -78,26 +79,33 @@ class StartupAnimation:
     self.pool.shutdown(wait=False, cancel_futures=True)
 
   def compose(self, frame, source, current, *, portrait=False, flip_x=False):
-    from PIL import Image, ImageOps
-    cycle = eligible(source)
-    if cycle is None or cycle != eligible(current):
-      self.cancel()
+    if self.finished:
       return frame
-    if self.cycle and cycle != self.cycle:
-      self.cancel()
-    if cycle in self.finished or not self.future.done():
+    cycle = eligible(source)
+    if cycle is None or cycle != eligible(current) or (self.cycle and cycle != self.cycle):
+      self.cancel('interrupted: NCM session changed or lost')
       return frame
     try:
-      frames, ends = self.future.result()
-      if self.cycle is None:
-        self.finished.add(cycle)
-        if not self.claim_cycle(cycle):
+      from PIL import Image, ImageOps
+      if not self.cycle:
+        self.finished = True
+        if not self.claim_cycle(self.boot()):
+          print('HUD startup: duplicate boot claim', flush=True)
           return frame
-        self.finished.discard(cycle)
-        self.cycle, self.started = cycle, self.clock()
+        self.finished = False
+        self.cycle = cycle
+      if not all((s.get('hud_startup') or {}).get('safe') is True for s in (source, current)):
+        self.cancel('skipped: unsafe or missing vehicle/alert metadata')
+        return frame
+      if not self.future.done():
+        return frame
+      frames, ends = self.future.result()
+      if self.started is None:
+        self.started = self.clock()
+        print('HUD startup: playing', flush=True)
       elapsed = self.clock() - self.started
       if elapsed < 0 or elapsed >= ends[-1] + FADE_S:
-        self.cancel()
+        self.cancel('completed' if elapsed >= 0 else 'clock error')
         return frame
       index = next((i for i, end in enumerate(ends) if elapsed < end), len(frames) - 1)
       raw, width, height = frame
@@ -119,7 +127,7 @@ class StartupAnimation:
                             min(1., (elapsed - ends[-1]) / FADE_S))
       return layer.tobytes(), width, height
     except Exception as error:
-      self.finished.add(cycle)
-      self.cancel()
+      self.finished = True
+      self.cancel('failed')
       print('HUD startup skipped:', type(error).__name__, flush=True)
       return frame

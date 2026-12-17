@@ -10,10 +10,11 @@ import argparse
 import os
 from pathlib import Path
 import time
+import uuid
 
 from openpilot.selfdrive.modeld.jetlink.display import CAPABILITY, HUD_LIMIT
 from openpilot.selfdrive.modeld.jetlink.protocol import Msg
-from openpilot.tools.jetson.snapshot import validate_snapshot
+from openpilot.tools.jetson.snapshot import received_snapshot
 from openpilot.tools.jetson.state import RUNTIME, SNAPSHOT, atomic_json, decode_json, read_fresh
 from openpilot.common.stability import memory_observer
 from openpilot.tools.jetson.performance_history import PerformanceHistoryMonitor
@@ -30,6 +31,8 @@ def resident_backend(base):
 
 def session_class(base):
   class NexoSession(base):
+    startup_session = None
+
     def __init__(self, *args, **kwargs):
       super().__init__(*args, **kwargs)
       self.telemetry = NexoTelemetry(self.telemetry)
@@ -40,7 +43,10 @@ def session_class(base):
         obj = {**obj, CAPABILITY: True, RESIDENT_CAPABILITY: True}
       elif msg_type == Msg.STATE_RESP and callable(getattr(self.host, 'snapshot', None)):
         obj = {**obj, 'nexo_engine_preparation': self.host.snapshot()}
-      return super()._send_json(msg_type, seq, obj, flags)
+      result = super()._send_json(msg_type, seq, obj, flags)
+      if msg_type == Msg.HELLO_RESP and os.environ.get('NEXO_JETLINK_TRANSPORT') == 'ncm-tcp':
+        self.startup_session = uuid.uuid4().hex
+      return result
 
     def on_engine_req(self, msg):
       # The live connection only binds an already resident exact engine. Do
@@ -70,6 +76,7 @@ def session_class(base):
       if msg.msg_type in (Msg.UPLOAD_CHUNK, Msg.UPLOAD_DONE):
         return self._error(msg.seq, 'offroad_preparation_required', 'NEXO live sessions do not upload or build models')
       if msg.msg_type == Msg.HELLO_REQ:
+        self.startup_session = None
         SNAPSHOT.unlink(missing_ok=True)  # A client restart must expire the previous display generation.
       if msg.msg_type != Msg.HUD:
         return super().handle(msg)
@@ -77,7 +84,7 @@ def session_class(base):
         return
       self.last_seq = msg.seq
       try:
-        value = validate_snapshot(decode_json(bytes(msg.payload), HUD_LIMIT))
+        value = received_snapshot(decode_json(bytes(msg.payload), HUD_LIMIT), self.startup_session)
         session = value.get('session')
         if not isinstance(session, str) or len(session) != 32:
           return

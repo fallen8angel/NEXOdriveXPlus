@@ -1,4 +1,4 @@
-# NEXO external HUD ignition animation
+# NEXO external HUD connection animation
 
 Scope: 2019 Hyundai NEXO, Comma4 sender, protected Jetson USB HUD. Original user
 asset `nexo_startup.gif`: SHA256
@@ -8,36 +8,28 @@ aspect-fit black padding, then the existing mirror/portrait transform. The final
 frame crossfades for 300 ms to the already rendered, unchanged P scene. Production
 output remains 10 FPS, so GIF presentation is quantized to the existing HUD ticks.
 
-## Ignition identity and interruption
+## First valid NCM connection per Jetson boot
 
-`hud_ignition.py` is an isolated, receive-only, nice(10) Comma process. It observes
-fresh valid known `pandaStates.ignitionLine/ignitionCan` independently of onroad,
-HUD and USB connection state. A continuous confirmed OFF lasting at least one
-second followed by ON creates a durable UUID in `/data/nexo-hud/ignition.json`.
-Unknown/empty/stale panda data never becomes OFF. A process restart reuses history.
-Only a fresh heartbeat is forwarded as optional `hud_startup` snapshot metadata.
+Display Only and native NCM hosts stamp a local session after a successful
+HELLO response. Only accepted HUD records reach the renderer. Source and
+latest snapshots must share that session and both must have fresh carState
+and selfdriveState. The existing Comma ignition observer remains compatible
+with older releases. Its edge, age and cycle are no longer playback inputs.
+Update both endpoints for cold boots without an ignition heartbeat, since an
+older sender can discard the safety bit before transmission.
 
-The Jetson commits a claim in `/opt/carrot-jetlink/updates/hud-startup.sqlite3`
-before its first animation pixel. Service/process/USB restarts and DATA release
-switches do not erase that database. Failed claims skip decoration. A crash may
-therefore skip a partially played animation, but does not replay it. D/R/N or
-motion observed by the independent Comma process inhibits the entire opportunity.
-Admission requires fresh valid stationary P and selfdriveState, no warning,
-and enabled park scene. Only the exact informational P-gear notice is exempt.
-Animations are rejected 90 seconds after the observed ON edge. Every rendered
-frame checks both its consumed snapshot and the latest snapshot. New gear,
-warnings, blinkers or stale input cancel playback and never resume it that cycle.
-Priority means the next available normal HUD frame, not zero physical latency.
+The first fresh rendered pair claims the Jetson Linux boot ID in the existing
+/opt/carrot-jetlink/updates/hud-startup.sqlite3 before any overlay. Unsafe
+input consumes the opportunity. A changed connection, stale input, motion,
+non-P gear, blinkers or warnings cancel playback. Only the existing exact P
+notice exemption applies. Failures leave the base HUD in control. Never
+clear claims on reconnect, service restart, DATA updates or rollback.
 
-**Known limitation:** without an observed OFF, software cannot distinguish a
-new ignition cycle from a computer/link restart. On first install, corrupt/lost
-history, or power removal before OFF was observed, this implementation deliberately
-skips animation until a confirmed OFF->ON. It cannot promise playback on every
-cold start. A physical ignition latch or vehicle-backed persistent cycle counter
-would be needed to guarantee both every cold start and no restart duplicates
-when the OFF transition is unobservable. This requires vehicle evidence, not a
-guessed CAN mapping. Comma and Jetson must both be updated; an old sender simply
-continues its normal HUD without animation.
+Reviewed ajouatom/openpilot carrot-wip d572736421ec8c156ba3fda195bde73468c9679a
+tools/jetlink/hud.py and hud_protocol.py (cached snapshot and 0.5 s lease).
+Kept the existing NEXO adapter and the pinned ajouatom/carrot-jetson main
+d0dc96fa32410403dfb2fefff3e2909c11ec109b HELLO response path. No upstream
+files, assets or license changes imported.
 
 ## Existing display and model isolation
 

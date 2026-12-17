@@ -201,3 +201,15 @@ def test_actual_pinned_carrot_session_keeps_inference_output_with_hud(monkeypatc
     assert not replies
   finally:
     owner.close()
+
+
+def test_only_completed_ncm_hello_stamps_native_hud(session, monkeypatch):
+  owner, _ = session
+  monkeypatch.setenv('NEXO_JETLINK_TRANSPORT', 'ncm-tcp')
+  packet = memoryview(json.dumps(dict(snapshot(), hud_ncm_session='x'*32)).encode())
+  owner.handle(Message(P.Msg.HUD, 2, 0, packet))
+  assert 'hud_ncm_session' not in read_fresh(native_host.SNAPSHOT, now=1000.)
+  owner.handle(Message(P.Msg.HELLO_REQ, 3, 0, memoryview(b'{}')))
+  owner._send_json(P.Msg.HELLO_RESP, 3, {'protocol': 2})
+  owner.handle(Message(P.Msg.HUD, 4, 0, packet))
+  assert read_fresh(native_host.SNAPSHOT, now=1000.)['hud_ncm_session'] == owner.startup_session != 'x'*32
