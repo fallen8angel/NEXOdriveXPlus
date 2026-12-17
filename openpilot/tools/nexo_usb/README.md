@@ -1,0 +1,39 @@
+# 2019 넥쏘 FE USB NCM 독립 진단
+
+기준은 NEXO `93670bb3105ce426b145165ca4b6a9bdde0dd35d`입니다. 이 도구는 자동 실행되지 않습니다. 차량 서비스, N16 연구, DM, HUD, 7000 서버, 모델 및 커널 설정을 수정하지 않습니다.
+
+## 정차 상태에서만 실행해 주세요
+
+차량을 안전하게 주차하고 시동을 끈 뒤 실제 Offroad이고 N16 시험 등 다른 연구가 진행 중이지 않을 때만 실행해 주세요. 진행 중인 연구를 중단하지 마세요. 이 도구는 모든 연구 프로세스의 실행 여부를 판별하지 못합니다. 기존 실사용 체크아웃을 전환하지 말고 별도의 연구용 소스 루트에서 실행해 주세요.
+
+콤마4에서 기존에 인증한 jetlink@192.168.100.250 공개 키 SSH 연결, 양쪽의 python3, ip, iperf3 및 콤마4의 iputils ping이 필요합니다. 기존 키가 기본 경로에 없다면 --identity 경로를 지정해 주세요. 호스트 키를 자동 등록하지 않습니다. tc 및 ethtool 권한이 없으면 해당 근거가 비어 있을 수 있습니다. Jetson은 기존 04d8:1234 및 cdc_ncm 검증을 적용합니다. 다른 식별자가 나오면 보호 조건을 완화하지 말고 장치 정보를 확인해 주세요.
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.probe --parked-no-research > /tmp/nexo-usb-before.json
+```
+
+기본 검사는 정방향 6초와 동일 방향의 TCP MSS 700 요청 6초입니다. 후자는 해당 소켓에만 적용됩니다. 두 구간에서 부하 중 ping, 양단 통계, 큐와 CPU를 함께 수집합니다. 기존 측정에 동시 통계가 없어 대조 구간 한 번이 필요합니다. --matrix는 4개 정방향 및 1개·4개 역방향을 추가합니다. --repeat 60은 6초 정방향을 60회 추가하는 간헐 시험입니다. 연속 내구 시험과는 다릅니다. 변경 후 --baseline /tmp/nexo-usb-before.json을 추가하고 **새 파일**로 저장하면 같은 이름의 첫 구간 대비 차이를 계산합니다. 같은 장치, 버전, 부하 조건인지 확인해 주세요.
+
+콤마4의 IsOffroad=1, IsOnroad=0, Jetlink 활성화 표식 부재, SuperSpeed UDC와 carrier를 부하 중 약 50ms 간격으로 확인합니다. 통신 경로는 구간 전후에 확인합니다. Jetson에는 SSH로 일회용 서버를 USB 주소의 TCP 55201에만 열며 20초 제한을 둡니다. 로컬 중단 시 자식 프로세스를 정리하고 원격은 입력 종료 또는 제한 시간에 정리합니다. 설정 복구를 위한 쓰기 작업은 없습니다. 오류·드롭·ping 손실은 구간 종료 시 다음 구간을 차단합니다. aborted 또는 누락된 통계를 정상 수치로 간주하지 마세요. complete는 수집 완료만 뜻합니다.
+
+## 측정 해석
+
+- 사용자 측정에서 방향별 단일 스트림 비는 359/22.3 ≈ 16.1입니다. 정방향 4개는 22.6Mbps, 재전송 0회로 공통 경로 제한이 의심됩니다. ping 평균 3.555ms를 TCP RTT로 가정한 대역폭·지연 곱은 약 9.9kB입니다. 실제 창 크기나 큐 깊이를 뜻하지 않습니다.
+- Linux v5.15의 drivers/usb/gadget/function/f_ncm.c:104–117, 656–676, 1023–1101은 16KiB 기본 NTB와 호스트의 입력 크기 협상, DPE 한계 32, 300µs 집계 타이머를 정의합니다. u_ether.c:92–101, 464–466, 539, 1106은 고속 이상에서 요청 큐 깊이를 2×qmult로 계산하며 요청 소진과 완료 시 네트워크 큐를 정지·재개합니다. drivers/usb/dwc3/gadget.c의 dwc3_thread_interrupt와 dwc3_gadget_giveback이 완료 처리에 관여합니다. drivers/net/usb/cdc_ncm.c:398–425, 1827–1828은 호스트 rx_max와 URB 크기, 수신 NTB 카운터를 연결합니다. 이는 공개 커널 참조이며 두 장치의 실제 빌드 상수와 런타임 값은 미확인입니다.
+- 먼저 tc의 rate, overlimits, backlog, drop과 TCP 창·RTT·재전송 추이를 확인합니다. MSS가 실제 줄었을 때 처리량이 비례해 줄고 패킷률이 유지되면 패킷별 비용을 조사합니다. 처리량이 유지되면 바이트 단위 제한과 집계를 비교합니다. Jetson rx_bytes_per_ntb, rx_packets_per_ntb는 구간 전체 인터페이스의 근사치입니다. 다른 트래픽과 GRO가 섞일 수 있습니다. NTB가 작고 IRQ가 특정 코어에 집중되더라도 인과관계 확정에는 DWC3 요청 제출·완료 간격과 큐 고갈 시점이 추가로 필요합니다. 역방향 재전송은 별도로 분석합니다.
+- python3 -B -m openpilot.tools.nexo_usb.framing은 ONNX와 NumPy가 설치된 분석 PC에서 실행합니다. NEXO driving_supercombo.onnx의 형상과 Jetlink v2 실제 프레이밍을 사용합니다. 요청 393216+2096+8+32=395352바이트, 응답 최소 10356바이트입니다. 20Hz에 각 방향 최소 63.25632/1.65696Mbps가 필요합니다. 22.3Mbps라면 요청만 약 141.83ms입니다. 미리 할당된 합성 입력과 메모리 수신기를 사용하므로 카메라 변환, 소켓 복사, 추론, HUD, N16 실행 시간은 포함되지 않습니다.
+
+## 참고 코드와 라이선스
+
+| 저장소 | 브랜치와 커밋 |
+|---|---|
+| ajouatom/openpilot | carrot-wip d572736421ec8c156ba3fda195bde73468c9679a |
+| fallen8angel/openpilot_Carrot | carrot-wip 4f321114d8ca970b54979c416b59c01e2983bc5e |
+| fallen8angel/carrot-jetson 및 ajouatom/carrot-jetson | main d0dc96fa32410403dfb2fefff3e2909c11ec109b |
+| fallen8angel/sunnypilot | master 042e07f4e391fbad9b16ade5e1c5908be8d35ac4 |
+| fallen8angel/openpilot | master 5df3948e31e94c423a7402d06a19d7c3cf64383d |
+| countpia-a/openpilot | carrot-sidevision 5c790a1caea90d2ff49c33a452c0d3c334641d15 (HEAD만 확인) |
+
+당근 계열 tools/jetlink/setup_gadget.sh는 FunctionFS용입니다. 원본·포크 blob은 8921ca5aa146f15fa3cede16b7b2435fb9139945, Jetson은 a93f00cce137db292dc02f13a3bd81fb90a82203입니다. 세 저장소의 third_party/jetlink/jetlink/transport/tcp.py는 동일한 28c2f0aa72ea2b24a11cccb62d2df26e10b5c071입니다. sendmsg와 TCP_NODELAY는 NEXO에 이미 있습니다. 원본의 4MiB 소켓 버퍼 요청은 iperf3 자체 병목을 설명하지 못하며 자동 조정에 영향을 줄 수 있어 이식하지 않았습니다. USB 완료 스케줄링 실험도 별도 경로이므로 FIFO를 적용하지 않았습니다. 써니와 콤마의 openpilot/common/hardware/usb.py는 동일한 6658b2d4b4babfb216acfb972ba37aa5d69ff571이며 장치 감지용입니다.
+
+NEXO의 ncm_transport.require_usb_route, bench_pressure.driver_evidence, ncm_rx_diagnostics.counter_delta 및 parse_driver_stats, ssh_preflight.ssh_args, lte_share.offroad를 재사용합니다. 외부 소스 복사 없이 기존 MIT 및 Jetlink MIT 저작권 고지를 유지합니다. 써니의 LICENSE.md 별도 사용 조건과 Linux GPL-2.0 코드를 참고만 했습니다.

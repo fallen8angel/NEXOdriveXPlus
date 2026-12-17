@@ -1,0 +1,125 @@
+import json
+import shlex
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from openpilot.tools.nexo_usb import probe as p
+
+
+def test_remote_source():
+  args = p.remote(None)
+  assert 'StrictHostKeyChecking=yes' in args and 'jetlink@192.168.100.250' in args
+  source = shlex.split(args[-1])[-1]
+  env = {}
+  exec(source.removesuffix('host()'), env)
+  assert env['PORT'] == p.PORT
+  assert env['parse_driver_stats']('rx_ntbs: 7') == {'rx_ntbs': 7}
+  env['optional'] = lambda *args: '[{"dev": "lo"}]'
+  with pytest.raises(RuntimeError):
+    env['host']()
+
+
+def test_guard(monkeypatch):
+  monkeypatch.setattr(p.lte_share, 'offroad', lambda: False)
+  with pytest.raises(RuntimeError, match='Offroad'):
+    p.guard()
+  monkeypatch.setattr(p.lte_share, 'offroad', lambda: True)
+  monkeypatch.setattr(p, 'os', SimpleNamespace(lstat=lambda _: True))
+  with pytest.raises(RuntimeError, match='Jetlink'):
+    p.guard()
+
+  def missing(_):
+    raise FileNotFoundError
+  monkeypatch.setattr(p, 'os', SimpleNamespace(lstat=missing))
+  monkeypatch.setattr(p, 'read', lambda _: 'high-speed')
+  with pytest.raises(RuntimeError, match='SuperSpeed'):
+    p.guard()
+  monkeypatch.setattr(p, 'read', lambda path: {'current_speed': 'super-speed', 'state': 'configured', 'carrier': '1'}[path.name])
+  p.guard()
+
+
+def test_abort_during_load(monkeypatch):
+  states = iter([True, False])
+
+  def check():
+    if not next(states):
+      raise RuntimeError('onroad')
+  monkeypatch.setattr(p, 'guard', check)
+  with pytest.raises(RuntimeError, match='onroad'), p.child([sys.executable, '-c', 'import time; time.sleep(20)']) as load:
+    p.wait_load(load, 6)
+  assert load.poll() is not None
+
+
+def test_large_json_does_not_block(monkeypatch):
+  monkeypatch.setattr(p, 'guard', lambda: None)
+  with p.child([sys.executable, '-c', 'print("a"*200000)']) as load:
+    assert len(p.wait_load(load, 1)) == 200001
+
+
+def test_counter_evidence():
+  a = dict(state='observed', interface='usb0', carrier='1', boot_id='a', interface_index=2,
+           sample_mono=1, cpu_irq={'stat/cpu0': [1, 0, 0, 1, 0], 'softirqs/NET_RX': [2]}, available_kib=42,
+           qdisc=None, totals=dict(rx_errors=1, tx_dropped=0, rx_packets=10, rx_bytes=1000), driver_stats={'totals': {'rx_ntbs': 1}})
+  b = dict(a, sample_mono=7, totals=dict(a['totals'], rx_packets=16, rx_bytes=7000),
+           cpu_irq={'stat/cpu0': [2, 0, 0, 4, 0], 'softirqs/NET_RX': [7]}, driver_stats={'totals': {'rx_ntbs': 3}})
+  row = p.summarize(a, b)
+  assert row['rx_packets_per_ntb'] == 3 and row['rx_bytes_per_ntb'] == 3000
+  assert row['cpu_busy_pct']['stat/cpu0'] == 25 and row['irq_delta']['softirqs/NET_RX'] == [5]
+  for changed in [dict(boot_id='b'), dict(interface_index=3), dict(sample_mono=40), dict(driver_stats={'totals': {'rx_ntbs': 0}})]:
+    with pytest.raises(ValueError):
+      p.summarize(a, dict(b, **changed))
+
+
+def test_metrics():
+  data = {'start': {}, 'end': {'sum_sent': {'retransmits': 361}, 'sum_received': {'bits_per_second': 359e6}}}
+  row = p.metrics(data, '0% packet loss\nrtt min/avg/max/mdev = 1/2/3/0.1 ms')
+  assert (row['retransmits'], row['mbps'], row['ping_ms']['avg']) == (361, 359, 2)
+  with pytest.raises(ValueError):
+    p.metrics(data, '100% packet loss')
+
+
+def test_cases_and_comparison(tmp_path, monkeypatch):
+  assert p.cases(False, 0) == [('forward', []), ('mss700', ['-M', '700'])]
+  assert len(p.cases(True, 60)) == 65
+  baseline = tmp_path / 'old.json'
+  baseline.write_text(json.dumps(dict(status='complete', trials=[dict(case='forward', mbps=20, ping_ms={'avg': 3}, ping_loss_pct=0)])))
+  args = SimpleNamespace(matrix=False, repeat=0, baseline=baseline, identity=None)
+  monkeypatch.setattr(p, 'guard', lambda: None)
+  monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
+  monkeypatch.setattr(p, 'settings', lambda _: {})
+  monkeypatch.setattr(p.bench_pressure, 'driver_evidence', lambda _: {'quality': 'verified', 'interface': 'usb0'})
+  delta = dict(rx_errors=0, tx_errors=0, rx_dropped=0, tx_dropped=0)
+  monkeypatch.setattr(p, 'trial', lambda name, *_: dict(case=name, mbps=22, ping_ms={'avg': 2}, ping_loss_pct=0,
+                                                      comma={'delta': delta}, jetson={'delta': delta}))
+  report = {'trials': []}
+  p.run(args, report)
+  assert report['status'] == 'complete' and report['trials'][0]['change']['mbps'] == 2
+  delta['rx_errors'] = 1
+  report = {'trials': []}
+  with pytest.raises(RuntimeError):
+    p.run(args, report)
+  assert len(report['trials']) == 1
+
+
+def test_deadline(monkeypatch):
+  monkeypatch.setattr(p, 'guard', lambda: None)
+  with pytest.raises(TimeoutError), p.child([sys.executable, '-c', 'import time; time.sleep(5)']) as load:
+    p.wait_load(load, -5)
+  assert load.returncode is not None
+
+
+def test_framing():
+  pytest.importorskip('onnx')
+  from openpilot.tools.nexo_usb.framing import measure
+  result = measure()
+  assert (result['request_bytes'], result['response_min_bytes']) == (395352, 10356)
+  assert result['forward_mbps_20hz'] == pytest.approx(63.25632)
+
+
+def test_ssh_loss_stops_load(monkeypatch):
+  monkeypatch.setattr(p, 'guard', lambda: None)
+  with pytest.raises(RuntimeError, match='SSH'), p.child([sys.executable, '-c', 'import time; time.sleep(5)']) as load:
+    p.wait_load(load, 6, peer=SimpleNamespace(poll=lambda: 255))
+  assert load.returncode is not None

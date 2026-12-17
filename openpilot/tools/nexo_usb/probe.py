@@ -1,0 +1,287 @@
+"""Parked-only Comma4 NCM experiments. No installation, tuning or model calls."""
+import argparse
+from contextlib import contextmanager
+import inspect
+import json
+import math
+import os
+from pathlib import Path
+import re
+import select
+import shlex
+import subprocess
+import time
+
+from openpilot.selfdrive.modeld.jetlink.ncm_transport import require_usb_route
+from openpilot.tools.jetson import bench_pressure, lte_share, ncm_rx_diagnostics as diag, ssh_preflight as ssh
+
+COMMA, JETSON = ssh.COMMA, ssh.JETSON
+COUNTERS, DRIVER_STATS = diag.COUNTERS, diag.DRIVER_STATS
+parse_driver_stats = diag.parse_driver_stats
+UDC = Path('/sys/class/udc/a600000.dwc3')
+NET = Path('/sys/class/net')
+PORT = '55201'
+
+
+def read(path):
+  try:
+    return Path(path).read_text().strip()
+  except OSError:
+    return None
+
+
+def optional(*args):
+  try:
+    return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=2)[:16384].strip()
+  except (OSError, subprocess.SubprocessError):
+    return None
+
+
+def settings(dev):
+  base = NET / dev
+  files = ['net/core/' + key for key in ('rmem_max', 'wmem_max', 'netdev_max_backlog')]
+  files += ['net/ipv4/' + key for key in ('tcp_rmem', 'tcp_wmem', 'tcp_congestion_control')]
+  return {'kernel': os.uname().release, 'iperf': optional('iperf3', '--version'),
+          'sysctl': {k: read('/proc/sys/' + k) for k in files},
+          'link': {k: read(base / k) for k in ('mtu', 'tx_queue_len', 'speed', 'duplex')},
+          'ncm': {p.name: read(p) for p in (base / 'cdc_ncm').glob('*')},
+          'offload': optional('ethtool', '-k', dev), 'rings': optional('ethtool', '-g', dev),
+          'tc': {k: optional('tc', '-s', k, 'show', 'dev', dev) for k in ('qdisc', 'class', 'filter')}}
+
+
+def snapshot(dev):
+  base = NET / dev
+  rows = {}
+  for name, pattern in [('stat', r'cpu\d+ '), ('softirqs', r'\s*(NET_TX|NET_RX):'),
+                        ('interrupts', r'.*(dwc3|xhci|usb|ipa\b)')]:
+    for line in (read('/proc/' + name) or '').splitlines():
+      if re.match(pattern, line, re.I):
+        fields = line.split()
+        rows[name + '/' + fields[0]] = [int(x) for x in fields[1:] if x.isdecimal()]
+  return dict(host=os.uname().machine, interface=dev, interface_index=int(read(base / 'ifindex')),
+              boot_id=read('/proc/sys/kernel/random/boot_id'), carrier=read(base / 'carrier'),
+              sample_mono=time.monotonic(), state='observed', cpu_irq=rows,
+              available_kib=int(re.search(r'MemAvailable:\s+(\d+)', read('/proc/meminfo'))[1]),
+              totals={k: int(read(base / 'statistics' / k)) for k in COUNTERS},
+              driver_stats={'totals': parse_driver_stats(optional('ethtool', '-S', dev) or '')},
+              qdisc=optional('tc', '-s', 'qdisc', 'show', 'dev', dev))
+
+
+def summarize(a, b):
+  result = diag.counter_delta(a, b)
+  if result['state'] != 'observed' or result['driver_delta'] is None:
+    raise ValueError('device or counter discontinuity')
+  result.update(available_kib=[a['available_kib'], b['available_kib']], cpu_busy_pct={}, irq_delta={},
+                qdisc=[a['qdisc'], b['qdisc']])
+  for key, old in a['cpu_irq'].items():
+    new = b['cpu_irq'].get(key, [])
+    if len(new) != len(old):
+      continue
+    delta = [y-x for x, y in zip(old, new, strict=True)]
+    if min(delta, default=0) < 0:
+      continue
+    if key.startswith('stat/'):
+      total = sum(delta[:8])
+      if total:
+        result['cpu_busy_pct'][key] = round(100 * (1 - sum(delta[3:5])/total), 2)
+    else:
+      result['irq_delta'][key] = delta
+  ntbs = result['driver_delta'].get('rx_ntbs')
+  if ntbs:
+    result['rx_bytes_per_ntb'] = result['delta']['rx_bytes']/ntbs
+    result['rx_packets_per_ntb'] = result['delta']['rx_packets']/ntbs
+  return result
+
+
+def host():
+  route, = json.loads(optional('ip', '-j', '-4', 'route', 'get', COMMA, 'from', JETSON))
+  dev = route['dev']
+  base = NET / dev
+  usb = (base / 'device').resolve().parent
+  if (route.get('gateway') or route.get('prefsrc', route.get('src', JETSON)) != JETSON or (base / 'device/driver').resolve().name != 'cdc_ncm'
+      or read(base / 'carrier') != '1' or float(read(usb / 'speed')) < 5000
+      or (read(usb / 'idVendor'), read(usb / 'idProduct')) != ('04d8', '1234')):
+    raise RuntimeError('unverified Jetson USB path')
+  config = settings(dev)
+  config.update(dev=dev, usb_mbps=read(usb / 'speed'))
+  before = snapshot(dev)
+  if not config['iperf']:
+    raise RuntimeError('iperf3 missing')
+  with subprocess.Popen(['iperf3', '-s', '-1', '-B', JETSON, '-p', PORT],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
+    try:
+      time.sleep(.25)
+      if server.poll() is not None:
+        raise RuntimeError('server start failed')
+      print('ready', flush=True)
+      deadline = time.monotonic() + 20
+      while server.poll() is None:
+        if time.monotonic() > deadline or select.select([0], [], [], .1)[0]:
+          raise RuntimeError('server timeout or controller disconnected')
+      if server.returncode:
+        raise RuntimeError('server failed')
+    finally:
+      if server.poll() is None:
+        server.kill()
+  if float(read(usb / 'speed')) < 5000:
+    raise RuntimeError('Jetson link speed changed')
+  print(json.dumps([config, before, snapshot(dev)]))
+
+
+def remote(identity):
+  # Send fixed, standard-library-only code through the existing trusted SSH path.
+  source = 'import json, os, re, select, subprocess, time\nfrom pathlib import Path\n'
+  for key in ('COMMA', 'JETSON', 'NET', 'PORT', 'COUNTERS', 'DRIVER_STATS'):
+    source += f'{key} = ' + ('Path("/sys/class/net")' if key == 'NET' else repr(globals()[key])) + '\n'
+  source += '\n'.join(inspect.getsource(f) for f in (read, optional, settings, parse_driver_stats, snapshot, host))
+  args = ssh.ssh_args(lte_share.TARGET, identity)
+  args[1:1] = ['-F', '/dev/null', '-S', 'none', '-4', '-b', COMMA, '-o', 'ClearAllForwardings=yes',
+               '-o', 'UpdateHostKeys=no']
+  return args + ['python3 -I -B -S -c ' + shlex.quote(source + '\nhost()')]
+
+
+def guard():
+  if not lte_share.offroad():
+    raise RuntimeError('Offroad required')
+  try:
+    os.lstat('/data/nexo_jetlink_enabled')
+  except FileNotFoundError:
+    pass
+  else:
+    raise RuntimeError('Jetlink enabled')
+  if read(UDC / 'current_speed') not in ('super-speed', 'super-speed-plus') or read(UDC / 'state') != 'configured':
+    raise RuntimeError('SuperSpeed UDC required')
+  if read(NET / 'usb0/carrier') != '1':
+    raise RuntimeError('carrier lost')
+
+
+@contextmanager
+def child(args):
+  with subprocess.Popen(args, stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True,
+                        env=dict(os.environ, LC_ALL='C')) as proc:
+    try:
+      yield proc
+    finally:
+      if proc.poll() is None:
+        proc.kill()
+
+
+def wait_load(proc, seconds, peer=None, ping=None):
+  deadline = time.monotonic() + seconds + 4
+  while True:
+    guard()
+    if peer is not None and peer.poll() not in (None, 0):
+      raise RuntimeError('SSH observation lost')
+    if ping is not None and ping.poll() not in (None, 0):
+      raise RuntimeError('ping failed')
+    if time.monotonic() > deadline:
+      raise TimeoutError('load deadline')
+    try:
+      output = proc.communicate(timeout=.05)[0]
+      break
+    except subprocess.TimeoutExpired:
+      continue
+  guard()
+  if proc.returncode:
+    raise RuntimeError('iperf3 failed')
+  return output
+
+
+def metrics(data, ping):
+  end = data['end']
+  rate = float(end['sum_received']['bits_per_second']) / 1e6
+  loss = re.search(r'([\d.]+)% packet loss', ping)
+  rtt = re.search(r'= ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms', ping)
+  if not loss or not rtt or not math.isfinite(rate) or rate <= 0:
+    raise ValueError('missing loaded ping or TCP result')
+  return dict(mbps=rate, retransmits=end['sum_sent'].get('retransmits'), ping_loss_pct=float(loss[1]),
+              ping_ms=dict(zip(('min', 'avg', 'max', 'mdev'), map(float, rtt.groups()), strict=True)),
+              iperf_cpu=end.get('cpu_utilization_percent'), tcp_mss=data['start'].get('tcp_mss_default'),
+              tcp_samples=[{k: stream.get(k) for k in ('snd_cwnd', 'rtt', 'rttvar', 'snd_wnd', 'pmtu', 'retransmits')}
+                           for interval in data.get('intervals', []) for stream in interval['streams']])
+
+
+def trial(name, options, identity):
+  guard()
+  require_usb_route('usb0')
+  with child(remote(identity)) as peer:
+    if not select.select([peer.stdout], [], [], 12)[0] or peer.stdout.readline().strip() != 'ready':
+      raise RuntimeError('Jetson preflight or one-shot server failed')
+    before = snapshot('usb0')
+    require_usb_route('usb0')
+    guard()
+    args = ['iperf3', '-c', JETSON, '-B', COMMA, '-p', PORT, '-t', '6', '-J', *options]
+    with child(['ping', '-n', '-I', 'usb0', '-i', '0.25', '-c', '21', '-W', '1', JETSON]) as ping, child(args) as load:
+      data = json.loads(wait_load(load, 6, peer, ping))
+      output = ping.communicate(timeout=2)[0]
+      if ping.returncode:
+        raise RuntimeError('ping failed')
+    after = snapshot('usb0')
+    peer_output = peer.communicate(timeout=7)[0]
+    if peer.returncode:
+      raise RuntimeError('Jetson observation failed')
+    config, first, last = json.loads(peer_output)
+  guard()
+  require_usb_route('usb0')
+  return dict(case=name, **metrics(data, output), comma=summarize(before, after), jetson=summarize(first, last),
+              jetson_settings=config)
+
+
+def cases(matrix, repeats):
+  tests = [('forward', []), ('mss700', ['-M', '700'])]
+  if matrix:
+    tests.extend([('forward4', ['-P', '4']), ('reverse', ['-R']), ('reverse4', ['-R', '-P', '4'])])
+  return tests + [('forward', [])] * repeats
+
+
+def run(args, report):
+  guard()
+  require_usb_route('usb0')
+  report['comma_settings'] = settings('usb0')
+  report['udc_speed'] = read(UDC / 'current_speed')
+  report['gadget'] = bench_pressure.driver_evidence('comma')
+  if report['gadget']['quality'] != 'verified' or report['gadget']['interface'] != 'usb0':
+    raise RuntimeError('unverified gadget')
+  previous = {}
+  if args.baseline:
+    old = json.loads(args.baseline.read_text())
+    if old.get('status') != 'complete':
+      raise ValueError('incomplete baseline')
+    for row in old['trials']:
+      previous.setdefault(row['case'], row)
+  for name, options in cases(args.matrix, args.repeat):
+    row = trial(name, options, args.identity)
+    report['trials'].append(row)
+    if name in previous:
+      old = previous[name]
+      row['change'] = {'mbps': row['mbps'] - old['mbps'], 'avg_ms': row['ping_ms']['avg'] - old['ping_ms']['avg'],
+                       'loss_pct_points': row['ping_loss_pct'] - old['ping_loss_pct']}
+      if all(type(r.get('retransmits')) is int for r in (row, old)):
+        row['change']['retransmits'] = row['retransmits'] - old['retransmits']
+    if row['ping_loss_pct'] or any(row[side]['delta'][key] for side in ('comma', 'jetson')
+                                  for key in ('rx_errors', 'tx_errors', 'rx_dropped', 'tx_dropped')):
+      raise RuntimeError('loss, errors or drops observed')
+  first, small = report['trials'][:2]
+  report['mss700_rate_ratio'] = small['mbps'] / first['mbps']
+  report['status'] = 'complete'
+
+
+def main():
+  parser = argparse.ArgumentParser()
+  parser.add_argument('--parked-no-research', required=True, action='store_true')
+  parser.add_argument('--matrix', action='store_true')
+  parser.add_argument('--repeat', type=int, choices=range(61), default=0, metavar='0..60')
+  parser.add_argument('--baseline', type=Path)
+  parser.add_argument('--identity')
+  args = parser.parse_args()
+  report = {'status': 'aborted', 'trials': [], 'root_cause_confirmed': False}
+  try:
+    run(args, report)
+  except (Exception, KeyboardInterrupt) as exc:
+    report['error'] = f'{type(exc).__name__}: {exc}'
+  print(json.dumps(report, indent=2, allow_nan=False))
+  return int(report['status'] != 'complete')
+
+
+if __name__ == '__main__':
+  raise SystemExit(main())
