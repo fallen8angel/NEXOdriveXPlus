@@ -34,10 +34,15 @@ def _as_bytes(buf, expect: int, name: str) -> memoryview:
 
 
 class JetlinkClient:
-  def __init__(self, transport, deadline: float = FRAME_TIMEOUT, name: str = 'nexo-jetlink'):
+  def __init__(self, transport, deadline: float = FRAME_TIMEOUT, name: str = 'nexo-jetlink', *, input_codec: str | None = None):
     self.t = transport
     self.deadline = deadline
     self.name = name
+    self._codec = None
+    self._compressed = False
+    if input_codec is not None:
+      from openpilot.selfdrive.modeld.jetlink import block_codec
+      self._codec = block_codec.select(input_codec)
     self.nonce = secrets.token_hex(4)
     self.seq = 0
     self.spec: ModelSpec | None = None
@@ -82,10 +87,15 @@ class JetlinkClient:
 
   def hello(self, timeout: float = 5.0, progress=None):
     seq = self._next_seq()
-    self.t.send_json(P.Msg.HELLO_REQ, seq, {'client': {'nonce': self.nonce, 'name': self.name}})
+    self._compressed = False
+    request = {'client': {'nonce': self.nonce, 'name': self.name}}
+    if self._codec is not None:
+      request[self._codec.capability] = True
+    self.t.send_json(P.Msg.HELLO_REQ, seq, request)
     peer = json.loads(bytes(self._expect(P.Msg.HELLO_RESP, seq, timeout, progress).payload))
     if type(peer.get('protocol')) is not int or peer['protocol'] != P.VERSION:
       raise LinkError(f"Jetson protocol mismatch: {peer.get('protocol')}")
+    self._compressed = self._codec is not None and peer.get(self._codec.capability) is True
     return peer
 
   def ensure_engine(self, wanted: ModelSpec, timeout: float = 30.0, progress=None, resident_only=False):
@@ -145,7 +155,15 @@ class JetlinkClient:
     self._infer_started = time.monotonic()
     self._infer_frame_id = frame_id
     try:
-      self.t.send(P.Msg.INFER_REQ, seq, (P.pack_infer_req(frame_id, flags), warped_b, packed_b), timeout=self.deadline)
+      prefix = P.pack_infer_req(frame_id, flags)
+      parts = (prefix, warped_b, packed_b)
+      budget = self.deadline
+      if self._compressed:
+        parts = self._codec.encode(prefix, (warped_b, packed_b)) or parts
+        budget -= time.monotonic() - self._infer_started
+        if budget <= 0:
+          raise LinkTimeout('frame deadline elapsed during encoding')
+      self.t.send(P.Msg.INFER_REQ, seq, parts, timeout=budget)
       remain = self.deadline - (time.monotonic() - self._infer_started)
       if remain <= 0:
         raise LinkTimeout('frame deadline elapsed during send')

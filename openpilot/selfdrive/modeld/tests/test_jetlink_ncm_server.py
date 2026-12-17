@@ -3,6 +3,7 @@
 Set CARROT_JETSON to a checkout of d0dc96fa32410403dfb2fefff3e2909c11ec109b.
 Linux interface enforcement is separately tested on target hardware.
 """
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -106,18 +107,12 @@ def test_server_rejects_idle_and_oversize_without_buffer_growth(pinned):
       transport.close()
 
 
-@pytest.mark.parametrize('attempt', range(3))
-def test_real_tcp_pinned_server_inference_hud_reconnect(pinned, contract, monkeypatch, tmp_path, attempt):
-  from jetlink.queues import PolicyQueues
+@contextmanager
+def inference_session(pinned, contract, monkeypatch, tmp_path, loaded, *, compress=None, server_compress=None, deadline=2):
   from jetlink.transport.base import LinkError
   from host_reader import ReadAheadTransport
   monkeypatch.setattr(native_host, 'SNAPSHOT', tmp_path / 'hud.json')
   monkeypatch.setattr(native_host, 'RUNTIME', tmp_path)
-  local = ModelSpec.from_dict(contract.to_dict())
-  inputs = {key: np.zeros(shape, np.float32) for key, shape in contract.input_shapes.items()}
-  output = np.arange(contract.output_nelem, dtype=np.float32)
-  loaded = SimpleNamespace(sha256=contract.sha256, spec=contract, queues=PolicyQueues(contract, np.float32),
-                           host_inputs=inputs, engine=SimpleNamespace(run=lambda: {'outputs': output}, last_gpu_us=1))
   host = SimpleNamespace(telemetry=SimpleNamespace(read=dict), lock=threading.RLock(), session=None,
                          loaded=loaded, backend=SimpleNamespace(describe=lambda: {'backend': 'numpy-test'}),
                          cache=SimpleNamespace(inventory=list), sleep_after=0., loaded_sha=lambda: contract.sha256,
@@ -130,13 +125,8 @@ def test_real_tcp_pinned_server_inference_hud_reconnect(pinned, contract, monkey
   accepted, _ = listener.accept()
   listener.close()
   server_transport = ncm_server.transport_class()(accepted)
-  owner = ncm_server.session_class(native_host.session_class(pinned.CarrotSession), contract)(server_transport, host)
-  received_images = []
-  original_infer = owner._infer
-  def inspect_images(loaded, msg):
-    received_images.append(bytes(msg.payload[P.INFER_REQ_SIZE:P.INFER_REQ_SIZE + local.warped_nbytes]))
-    return original_infer(loaded, msg)
-  owner._infer = inspect_images
+  session = ncm_server.session_class(native_host.session_class(pinned.CarrotSession), contract, input_codec=server_compress)
+  owner = session(server_transport, host)
   # Exercise the same simultaneous read-ahead/send path even on Windows.
   if not isinstance(owner.t, ReadAheadTransport):
     owner.t = ReadAheadTransport(server_transport)
@@ -153,8 +143,32 @@ def test_real_tcp_pinned_server_inference_hud_reconnect(pinned, contract, monkey
       server_transport.close()
   worker = threading.Thread(target=serve)
   worker.start()
-  client = JetlinkClient(JetlinkNcmTcpTransport(peer), deadline=2)
+  client = JetlinkClient(JetlinkNcmTcpTransport(peer), deadline=deadline, input_codec=compress)
   try:
+    yield client, owner
+  finally:
+    client.close()
+    worker.join(3)
+    server_transport.close()
+  assert not worker.is_alive() and not errors
+  assert not native_host.SNAPSHOT.exists()
+
+
+@pytest.mark.parametrize('attempt', range(3))
+def test_real_tcp_pinned_server_inference_hud_reconnect(pinned, contract, monkeypatch, tmp_path, attempt):
+  from jetlink.queues import PolicyQueues
+  local = ModelSpec.from_dict(contract.to_dict())
+  inputs = {key: np.zeros(shape, np.float32) for key, shape in contract.input_shapes.items()}
+  output = np.arange(contract.output_nelem, dtype=np.float32)
+  loaded = SimpleNamespace(sha256=contract.sha256, spec=contract, queues=PolicyQueues(contract, np.float32),
+                           host_inputs=inputs, engine=SimpleNamespace(run=lambda: {'outputs': output}, last_gpu_us=1))
+  with inference_session(pinned, contract, monkeypatch, tmp_path, loaded) as (client, owner):
+    received_images = []
+    original_infer = owner._infer
+    def inspect_images(loaded, msg):
+      received_images.append(bytes(msg.payload[P.INFER_REQ_SIZE:P.INFER_REQ_SIZE + local.warped_nbytes]))
+      return original_infer(loaded, msg)
+    owner._infer = inspect_images
     from openpilot.selfdrive.modeld.jetlink.check_ncm import inspect_peer
     observation = inspect_peer(client, contract.sha256)
     assert observation['model_sha_matches'] and not observation['inference_verified']
@@ -175,12 +189,6 @@ def test_real_tcp_pinned_server_inference_hud_reconnect(pinned, contract, monkey
     with pytest.raises((OSError, RuntimeError)):
       client.ensure_engine(bad, timeout=.5)
     assert client.spec is None
-  finally:
-    client.close()
-    worker.join(3)
-    server_transport.close()
-  assert not worker.is_alive() and not errors
-  assert not native_host.SNAPSHOT.exists()
 
 
 def test_ncm_listener_rejects_other_peer_and_reuses_listener(pinned, monkeypatch):
@@ -370,3 +378,146 @@ def test_invalid_tcp_header_closes_instead_of_bulk_drain(pinned):
   finally:
     left.close()
     transport.close()
+
+
+def test_native_lossless_onnx_replay(pinned, contract, monkeypatch, tmp_path):
+  """Independent recurrent passes through actual TCP, queues and native ONNX. No Jetson or vehicle access."""
+  pytest.importorskip('onnxruntime')
+  pytest.importorskip('PIL.Image')
+  from openpilot.tools.nexo_usb.inference import photo_planes, photo_frame
+  from jetlink.queues import PolicyQueues
+  from openpilot.selfdrive.modeld.jetlink import block_codec as codec
+  from openpilot.tools.jetson.model_accuracy import CPUReference, input_digest
+  if codec.library() is None:
+    pytest.skip('requires system LZ4')
+  assert contract.sha256 == 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
+  spec = ModelSpec.from_dict(contract.to_dict())
+  photo = Path(__file__).resolve().parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg'
+  if not photo.is_file():
+    pytest.skip('requires tinygrad test photo')
+  planes = photo_planes(photo)
+  # The test photo is not a road capture. Exercise both camera slots, motion,
+  # near-flat data, hard-to-compress noise, recurrent feedback and reconnects.
+  reference = CPUReference(NATIVE_MODEL)
+  traces = {}
+  try:
+    for mode_name in (None, 'lz4', 'delta_zstd'):
+      if mode_name == 'delta_zstd':
+        pytest.importorskip('zstandard')
+      inputs = {k: np.zeros(shape, np.uint8 if k in ('img', 'big_img') else np.float16) for k, shape in contract.input_shapes.items()}
+      loaded = SimpleNamespace(sha256=contract.sha256, spec=contract, queues=PolicyQueues(contract), host_inputs=inputs,
+                               engine=SimpleNamespace(run=lambda feeds=inputs: reference.run(feeds), last_gpu_us=0))
+      rng = np.random.default_rng(2019)
+      packed = np.zeros(spec.packed_nelem, np.float32)
+      trace = []
+      # CPU-only replay may exceed the vehicle deadline. Do not change FRAME_TIMEOUT.
+      with inference_session(pinned, contract, monkeypatch, tmp_path, loaded, compress=mode_name,
+                             server_compress=mode_name, deadline=5) as (client, _):
+        peer = client.hello()
+        if mode_name:
+          assert peer[codec.select(mode_name).capability] is True
+        client.ensure_engine(spec, resident_only=True)
+        for i in range(140):
+          mode = i % 10
+          if mode == 0:
+            warped = rng.integers(0, 256, spec.warped_shape, dtype=np.uint8)
+          elif mode == 1:
+            warped = np.full(spec.warped_shape, i, dtype=np.uint8)
+          else:
+            warped = photo_frame(planes, i)
+          packed[:8] = 0
+          packed[i % 8] = 1
+          packed[8:12] = [1, 0, i / 140, -.125]
+          out = client.infer(warped, packed, i + 1, reset=i == 0, want_state=i == 139)
+          assert out.shape == (2576,) and np.all(np.isfinite(out))
+          packed[-spec.feat_dim:] = out[spec.output_slices['hidden_state']]
+          trace.append((input_digest(inputs), out, client.t.last_send['bytes_written']))
+      traces[mode_name] = trace
+  finally:
+    reference.close()
+  raw = traces.pop(None)
+  for name, compact in traces.items():
+    for (digest, expected, size), (actual_digest, actual, written) in zip(raw, compact, strict=True):
+      assert digest == actual_digest and actual.tobytes() == expected.tobytes()
+      assert written <= size == 395352
+    sizes = [item[2] for item in compact]
+    photos = [n for i, n in enumerate(sizes) if i % 10 >= 2]
+    assert min(sizes) < 395352 and max(sizes) == 395352
+    print(json.dumps(dict(codec=name, frames=len(sizes), model=spec.sha256, backend=reference.evidence,
+                          raw_bytes=395352, compressed_frames=sum(n < 395352 for n in sizes),
+                          mean_bytes=np.mean(sizes), photo_median_bytes=np.median(photos), photo_p95_bytes=np.percentile(photos, 95),
+                          p95_bytes=np.percentile(sizes, 95), absolute_error_max=0)))
+
+
+@pytest.mark.parametrize('mode', ['lz4', 'delta_zstd'])
+def test_native_corruption_never_reaches_model(pinned, contract, mode):
+  from jetlink.transport.base import LinkError, Message
+  from openpilot.selfdrive.modeld.jetlink import block_codec
+  codec = block_codec.select(mode)
+  if codec is None:
+    pytest.skip('optional codec unavailable')
+
+  class Base:
+    def on_hello(self, msg):
+      pass
+
+    def _infer(self, loaded, msg):
+      pytest.fail('invalid frame reached queues')
+
+  session = ncm_server.session_class(Base, contract, input_codec=mode)()
+  prefix = P.pack_infer_req(5, P.Flag.RESET_QUEUES)
+  raw = bytes(contract.warped_nbytes), bytes(contract.packed_nbytes)
+  encoded = b''.join(codec.encode(prefix, raw))
+  loaded = SimpleNamespace(spec=contract)
+
+  def submit(payload):
+    session._infer(loaded, Message(P.Msg.INFER_REQ, 3, 0, memoryview(payload)))
+
+  with pytest.raises(LinkError, match='unnegotiated'):
+    submit(encoded)
+  session.on_hello(Message(P.Msg.HELLO_REQ, 1, 0, memoryview(json.dumps({codec.capability: True}).encode())))
+  assert codec.decode(memoryview(encoded), block_codec.MAX_BYTES) == prefix + b''.join(raw)
+  for index in (0, 8, len(encoded) - 1):
+    damaged = bytearray(encoded)
+    damaged[index] ^= 1
+    with pytest.raises(LinkError, match='invalid native'):
+      submit(damaged)
+  for invalid in (encoded[:12], encoded[:-5], encoded + bytes(block_codec.MAX_BYTES)):
+    with pytest.raises(LinkError, match='invalid native'):
+      submit(invalid)
+  session.on_hello(Message(P.Msg.HELLO_REQ, 1, 0, memoryview(b'{}')))
+  with pytest.raises(LinkError, match='unnegotiated'):
+    submit(encoded)
+
+
+def test_parked_native_bench_guards_and_recurrent_reset(pinned, contract, monkeypatch, tmp_path):
+  from jetlink.queues import PolicyQueues
+  from openpilot.tools.nexo_usb import inference
+  from openpilot.selfdrive.modeld.jetlink import block_codec
+  pytest.importorskip('zstandard')
+  spec = inference.native_contract()
+  assert spec.to_dict() == contract.to_dict()
+  inputs = {k: np.zeros(shape, np.float32) for k, shape in contract.input_shapes.items()}
+  output = np.arange(spec.output_nelem, dtype=np.float32)
+  loaded = SimpleNamespace(sha256=contract.sha256, spec=contract, queues=PolicyQueues(contract, np.float32),
+                           host_inputs=inputs, engine=SimpleNamespace(run=lambda: {'outputs': output}, last_gpu_us=1))
+  cap = block_codec.select('delta_zstd').capability
+  with inference_session(pinned, contract, monkeypatch, tmp_path, loaded, compress='delta_zstd', server_compress='delta_zstd') as (client, owner):
+    planes = np.zeros(spec.warped_shape[1:], np.uint8)
+    report = {'status': 'aborted', 'frames': []}
+    with pytest.raises(RuntimeError, match='resident TensorRT'):
+      inference.trial(client, spec, cap, planes, lambda: None, report)
+    assert not owner.frames
+    # Fake backend only, to exercise the parked harness over the pinned session.
+    owner.host.backend.describe = lambda: {'backend': 'trt', 'runtime_version': 'test-only'}
+
+    def check():
+      if owner.frames >= 3:
+        raise RuntimeError('onroad')
+
+    with pytest.raises(RuntimeError, match='onroad'):
+      inference.trial(client, spec, cap, planes, check, report)
+    assert owner.frames == 3 and report['status'] == 'aborted'
+    inference.trial(client, spec, cap, planes, lambda: None, report)
+    assert owner.frames == 22 and len(report['frames']) == 20 and report['status'] == 'complete'
+    assert all(r['request_bytes'] < 395352 for r in report['frames'])

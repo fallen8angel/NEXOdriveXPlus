@@ -153,7 +153,9 @@ def main():
     expected = os.environ.get('NEXO_JETLINK_MODEL_SHA256', '')
     if contract.sha256 != expected:
       raise RuntimeError('NCM model SHA does not match the explicitly verified comma model')
-    module.server.Session = ncm_server.session_class(module.server.Session, contract)
+    # Explicit bench process only. Normal daemon clients never offer a codec.
+    bench_codec = os.environ.get('NEXO_JETLINK_BENCH_CODEC') or None
+    module.server.Session = ncm_server.session_class(module.server.Session, contract, input_codec=bench_codec)
     create = ncm_server.tcp_opener(os.environ.get('NEXO_JETLINK_USB_IFACE', ''))
     def tracked_opener(args):
       opener = create(args)
