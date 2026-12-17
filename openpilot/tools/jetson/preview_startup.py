@@ -49,7 +49,7 @@ def main():
                       mono={'carState': int(stamp*1e9)}, valid={'carState': True}, alive={'carState': True},
                       gear_view=dict(gear='park', sample_ns=int(stamp*1e9), can_ok=True,
                                      park_enabled=True, left=False, right=False),
-                      hud_startup=dict(on=True, cycle='a'*32, age=3.+mono[0], safe=True))
+                      hud_ncm_session='a'*32, hud_startup=dict(on=True, cycle='a'*32, age=3.+mono[0], safe=True))
         normal = ui.render_to_rgba_bytes(state)
         if tick < 2:
           continue  # existing two-sample gear validation

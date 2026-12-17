@@ -471,8 +471,8 @@ def install_adapters(native=False):
     startup = StartupAnimation()
     import atexit
     atexit.register(startup.close)
-  except (OSError, RuntimeError):
-    pass  # Optional asset worker must not block normal HUD initialization.
+  except (OSError, RuntimeError) as error:
+    print('HUD startup initialization failed:', type(error).__name__, flush=True)
   cluster_renderer.ClusterUiRenderer.render_to_rgba_buffer = guarded_capture(
     cluster_renderer.ClusterUiRenderer.render_to_rgba_buffer, lambda: _vehicle_source, startup)
   cluster_renderer.SystemStatsSampler = VehicleStats

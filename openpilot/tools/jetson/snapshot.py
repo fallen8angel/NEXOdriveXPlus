@@ -89,6 +89,15 @@ def read_snapshot():
   return _SNAPSHOT_READER.read()
 
 
+def received_snapshot(value, ncm_session):
+  # Only the receiver can attest a completed NCM HELLO. Legacy senders
+  # may have no ignition heartbeat, independently of vehicle safety.
+  value.pop('hud_ncm_session', None)
+  if ncm_session:
+    value['hud_ncm_session'] = ncm_session
+  return validate_snapshot(value)
+
+
 def validate_snapshot(value):
   if value.get('version') != 1 or not finite(value.get('sent')) or value['sent'] < 0:
     raise ValueError('invalid HUD snapshot version/time')
@@ -118,6 +127,10 @@ def validate_snapshot(value):
       value['jetlink_ai'] = status
   if 'hud_startup' in value:
     startup = value['hud_startup']
+    # The sender validates before transmission too. Missing ignition must
+    # not discard independent safety evidence or arm older HUD receivers.
+    if isinstance(startup, dict) and startup.get('on') is None:
+      startup.update(on=False, cycle=None, age=None)
     if (not isinstance(startup, dict) or type(startup.get('on')) is not bool
         or type(startup.get('safe')) is not bool
         or (startup.get('cycle') is not None and

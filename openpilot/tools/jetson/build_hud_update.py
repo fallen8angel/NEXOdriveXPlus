@@ -26,19 +26,15 @@ microSD Format 1, R2 V2 microSD 및 NVMe를 지원합니다. 부팅 복제본은
 `sudo python3 protected_install.py storage-status`를 실행하세요.
 실제 젯슨, Xorg, USB 패널 및 냉간 부팅 검증은 장치별로 필요합니다.
 
-## 넥쏘 시동 시작 애니메이션
+## 넥쏘 외장 HUD 시작 애니메이션
 
-콤마와 젯슨 양쪽을 이 커밋으로 업데이트해야 시동 주기 메타데이터를 사용할 수 있습니다.
+젯슨 부팅 후 NCM HELLO가 완료되고 유효한 HUD 데이터가 수신되면 한 번만 재생을 시도합니다.
 원본 9프레임 GIF(2.07초)를 비율 유지 표시하고 0.3초 동안 기존 P 화면으로 연결합니다.
 HUD 초기화·정상 P 화면 렌더링은 계속되며, 별도 USB 연결이나 리셋을 추가하지 않습니다.
 R/D/N, 움직임, 안전 경고, 신호 만료는 애니메이션보다 우선합니다.
 
-콤마의 수신 전용 nexo_hud_ignition 프로세스가 pandaStates의 ignitionLine/ignitionCan을 관측합니다.
-1초 이상 연속으로 확인된 OFF 다음 ON만 새 시동으로 인정합니다. 프로그램 시작, USB 재연결,
-P단 선택은 시동이 아닙니다. 최초 설치·기록 손상·전원 차단으로 OFF를 관측하지 못한 경우에는
-애니메이션을 생략합니다. 설치 후 OFF가 관측되도록 콤마 전원을 유지한 뒤 재시동하여 확인하세요.
-시동 후 90초를 넘긴 지연 연결 또는 이미 D/R/N/움직임을 관측한 시동에서는 재생하지 않습니다.
-이 보수적 생략은 중복 재생 방지를 위한 제한이며 모든 냉간 시동 재생이 실증된 것은 아닙니다.
+시동 OFF 관측은 필요하지 않습니다. 첫 유효 화면이 안전한 정차 P 상태가 아니면 생략합니다.
+같은 젯슨 부팅 주기에는 USB·TCP 재연결이나 서비스 재시작 후에도 반복하지 않습니다.
 
 콤마 /data/nexo-hud/ignition.json 및 젯슨 /opt/carrot-jetlink/updates/hud-startup.sqlite3는
 시동/재생 이력입니다. 서비스 재시작·업데이트·롤백 때 삭제하지 마세요.
@@ -153,6 +149,13 @@ def package(root, vendor, output):
     build(root, vendor, bundle, compact=True)
     report = json.loads((directory / 'nexo-hud-repair.json').read_text(encoding='utf-8'))
     with tarfile.open(bundle, 'r:gz') as archive:
+      for name in ('nexo_startup.gif', 'startup_animation.py', 'hud.py', 'ncm_display.py', 'native_host.py', 'snapshot.py'):
+        path = 'openpilot/tools/jetson/' + name
+        data = archive.extractfile(path).read()
+        if not data or data != (root / path).read_bytes():
+          raise ValueError(f'HUD package mismatch: {name}')
+        if name == 'nexo_startup.gif' and hashlib.sha256(data).hexdigest() != '5d6ced6f52d0c642ba035b4e58a17a63d868eb6cd51bc817f0bcf7fc086a2b71':
+          raise ValueError('Unexpected NEXO startup GIF')
       for name in HELPERS:
         (directory / name).write_bytes(archive.extractfile('openpilot/tools/jetson/' + name).read())
     (directory / 'INSTALL_KO.md').write_text(instructions(report['source_commit'], report['bundle_sha256']), encoding='utf-8')

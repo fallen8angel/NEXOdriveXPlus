@@ -677,3 +677,15 @@ def test_7000_delayed_state_keeps_tx_separate_from_stale_panel_receipt(tmp_path,
   assert value['hud_state_health'] == 'delayed_unconfirmed'
   assert value['hud_state_receipt_confirmed'] is False
   assert value['hud_output_reported'] is None
+
+
+def test_startup_requires_local_completed_hello(session):
+  host, _ = session
+  value = dict(snapshot(), session='a'*32, hud_ncm_session='b'*32,
+               hud_startup=dict(on=None, cycle=None, age=None, safe=True))
+  host.handle(message(Msg.HELLO_REQ, value={'client': {'name': 'nexo-ncm-display'}}))
+  wire = snapshot_packet(json.dumps(value).encode(), 'a'*32)
+  host.handle(message(Msg.HUD, 2, json.loads(wire)))
+  saved = json.loads(display.SNAPSHOT.read_text())
+  assert saved['hud_ncm_session'] == host.startup_session != 'b'*32
+  assert saved['hud_startup']['safe'] is True

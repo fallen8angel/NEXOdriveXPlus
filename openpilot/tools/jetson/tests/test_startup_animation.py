@@ -10,7 +10,7 @@ from openpilot.tools.jetson.startup_animation import StartupAnimation, claim, de
 
 
 def snapshot(cycle='a' * 32, **kw):
-  return {'hud_startup': dict(on=True, cycle=cycle, age=3., safe=True, **kw)}
+  return {'hud_ncm_session': cycle, 'hud_startup': dict(on=True, cycle=cycle, age=3., safe=True, **kw)}
 
 
 def player(tmp_path, now, **kw):
@@ -96,6 +96,9 @@ def test_restart_usb_recovery_does_not_replay_and_new_cycle_does(tmp_path):
     next_player.close()
   next_player = player(tmp_path, now)
   s = snapshot('b' * 32)
+  assert next_player.compose(FRAME, s, s) == FRAME
+  next_player.close()
+  next_player = player(tmp_path, now, boot=lambda: 'hud-boot:new')
   assert next_player.compose(FRAME, s, s) != FRAME
   next_player.close()
 
@@ -107,7 +110,7 @@ def test_claim_closes_database_handle_after_commit(tmp_path):
   path.unlink()  # Windows rejects this if sqlite's connection is still open.
 
 
-@pytest.mark.parametrize('cause', ['reverse', 'warning', 'gap', 'off', 'motion', 'neutral', 'unknown'])
+@pytest.mark.parametrize('cause', ['reverse', 'warning', 'gap', 'reconnect', 'motion', 'neutral', 'unknown'])
 def test_priority_interrupt_is_immediate_and_permanent(tmp_path, cause):
   now, s = [0.], snapshot()
   p = player(tmp_path, now)
@@ -115,8 +118,8 @@ def test_priority_interrupt_is_immediate_and_permanent(tmp_path, cause):
   current = snapshot()
   if cause == 'gap':
     current = None
-  elif cause == 'off':
-    current['hud_startup']['on'] = False
+  elif cause == 'reconnect':
+    current = snapshot('b'*32)
   else:
     current['hud_startup']['safe'] = False
   assert p.compose(FRAME, s, current) == FRAME
@@ -166,6 +169,7 @@ def test_claim_failure_and_late_join_skip_without_blocking_hud(tmp_path):
   assert p.compose(FRAME, s, s) == FRAME
   p.close()
   s['hud_startup']['age'] = 91.
+  s.pop('hud_ncm_session')
   assert eligible(s) is None
 
 
@@ -231,3 +235,19 @@ def test_receipt_cannot_renew_old_car_or_warning_messages():
   value['mono']['carState'] = 100_400_000_000
   assert not startup_input_fresh(value, 10.11)  # warning still expired
   assert not startup_input_fresh({}, 10.)
+
+
+def test_cold_boot_without_ignition_and_unsafe_first_frame(tmp_path):
+  s = snapshot()
+  s['hud_startup'].update(on=False, cycle=None, age=None)
+  p = player(tmp_path, [0.])
+  assert p.compose(FRAME, s, s) != FRAME
+  p.close()
+  s['hud_startup']['safe'] = False
+  p = player(tmp_path, [0.], boot=lambda: 'second')
+  assert p.compose(FRAME, s, s) == FRAME
+  p.close()
+  s['hud_startup']['safe'] = True
+  p = player(tmp_path, [0.], boot=lambda: 'second')
+  assert p.compose(FRAME, s, s) == FRAME
+  p.close()

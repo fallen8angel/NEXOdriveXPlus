@@ -7,13 +7,14 @@ import os
 from pathlib import Path
 import sys
 import time
+import uuid
 from types import SimpleNamespace
 
 from openpilot.selfdrive.modeld.jetlink import enabled
 from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
 from openpilot.selfdrive.modeld.jetlink.display import CAPABILITY, HUD_LIMIT, DisplayPublisher
 from openpilot.selfdrive.modeld.jetlink.protocol import Msg, VERSION
-from openpilot.tools.jetson.snapshot import validate_snapshot
+from openpilot.tools.jetson.snapshot import received_snapshot
 from openpilot.tools.jetson.state import RUNTIME, SNAPSHOT, atomic_json, decode_json, public_telemetry, read_fresh
 from openpilot.tools.jetson.transport.base import LinkTimeout
 
@@ -99,6 +100,7 @@ class DisplaySession:
     self.t, self.navi = transport, navi
     self.clock = clock
     self.last_activity = clock()
+    self.startup_session = uuid.uuid4().hex
     self.last_seq, self.hello = -1, False
     self.last_hud = self.last_hud_seq = None
     self.rx_gap = self.store_ms = None
@@ -126,17 +128,17 @@ class DisplaySession:
       request = decode_json(bytes(msg.payload), 1024)
       if request.get('client', {}).get('name') != 'nexo-ncm-display':
         raise ValueError('This host is display-only; inference clients are refused')
-      self.hello = True
       self.t.send_json(Msg.HELLO_RESP, msg.seq, {'protocol': VERSION, CAPABILITY: True,
                        DISPLAY_CAPABILITY: True, ACK_CAPABILITY: True,
                        'jetson_hello_mono': self.clock(),
                        'carrot_hud_v1': True, 'carrot_navi_v1': True})
+      self.hello = True
       self.last_activity = self.clock()
       return
     if not self.hello:
       raise ValueError('Display HELLO required')
     if msg.msg_type == Msg.HUD:
-      value = validate_snapshot(decode_json(bytes(msg.payload), HUD_LIMIT))
+      value = received_snapshot(decode_json(bytes(msg.payload), HUD_LIMIT), self.startup_session)
       if not isinstance(value.get('session'), str) or len(value['session']) != 32:
         raise ValueError('Invalid HUD generation')
       value['updated'] = self.clock()
