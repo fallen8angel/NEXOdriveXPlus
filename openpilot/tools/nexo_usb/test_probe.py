@@ -89,7 +89,7 @@ def test_cases_and_comparison(tmp_path, monkeypatch):
   assert len(p.cases(True, 60)) == 65
   baseline = tmp_path / 'old.json'
   baseline.write_text(json.dumps(dict(status='complete', trials=[dict(case='forward', mbps=20, ping_ms={'avg': 3}, ping_loss_pct=0)])))
-  args = SimpleNamespace(frame_test=False, buffer_test=False, queue_test=False, matrix=False, repeat=0, baseline=baseline, identity=None)
+  args = SimpleNamespace(driver_test=False, frame_test=False, buffer_test=False, queue_test=False, matrix=False, repeat=0, baseline=baseline, identity=None)
   monkeypatch.setattr(p, 'guard', lambda: None)
   monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
   monkeypatch.setattr(p, 'settings', lambda _: {})
@@ -258,7 +258,7 @@ def test_buffer_reference_and_missing_readback(tmp_path, monkeypatch):
   baseline = tmp_path / 'queue.json'
   baseline.write_text(json.dumps(dict(status='complete', trials=[
     dict(case='paced30', mbps=22.14, ping_ms={'avg': 85.28}, ping_loss_pct=0, retransmits=0)])))
-  args = SimpleNamespace(frame_test=False, buffer_test=True, queue_test=False, matrix=False, repeat=0, baseline=baseline, identity=None)
+  args = SimpleNamespace(driver_test=False, frame_test=False, buffer_test=True, queue_test=False, matrix=False, repeat=0, baseline=baseline, identity=None)
   monkeypatch.setattr(p, 'guard', lambda: None)
   monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
   monkeypatch.setattr(p, 'settings', lambda _: {})
@@ -331,7 +331,7 @@ def test_frame_test_no_other_load(monkeypatch):
   monkeypatch.setattr(p.bench_pressure, 'driver_evidence', lambda _: {'quality': 'verified', 'interface': 'usb0'})
   side = dict(delta=dict(rx_errors=0, tx_errors=0, rx_dropped=0, tx_dropped=0))
   monkeypatch.setattr(p, 'trial', lambda name, *_: dict(case=name, comma=side, jetson=side))
-  args = SimpleNamespace(frame_test=True, matrix=False, queue_test=False, buffer_test=False, repeat=0, baseline=None, identity=None)
+  args = SimpleNamespace(driver_test=False, frame_test=True, matrix=False, queue_test=False, buffer_test=False, repeat=0, baseline=None, identity=None)
   report = {'trials': []}
   p.run(args, report)
   assert report['status'] == 'complete'
@@ -367,3 +367,72 @@ def test_frame_offroad_transition(monkeypatch):
     with pytest.raises(RuntimeError, match='onroad'):
       p.frame_client(0, {})
   assert calls == [0]
+
+
+def test_uether_stats(monkeypatch):
+  monkeypatch.setattr(p.Path, 'read_text', lambda _: 'tx_throttle = 7\ntx_pkts_rcvd=31\nrx_throttle = 9\n')
+  first = p.uether_stats()
+  assert first == {'tx_throttle': 7, 'tx_pkts_rcvd': 31}
+  assert p.uether_delta(first, dict(tx_throttle=9, tx_pkts_rcvd=60)) == dict(tx_throttle=2, tx_pkts_rcvd=29)
+  for count, packets in [(6, 60), (7, 31), (7, 0), (12, 32)]:
+    with pytest.raises(ValueError, match='discontinuous'):
+      p.uether_delta(first, dict(tx_throttle=count, tx_pkts_rcvd=packets))
+  for bad in ['', 'tx_throttle = 0', 'tx_throttle=1\ntx_throttle=2\ntx_pkts_rcvd=5']:
+    monkeypatch.setattr(p.Path, 'read_text', lambda _, raw=bad: raw)
+    with pytest.raises(ValueError, match='ambiguous'):
+      p.uether_stats()
+
+
+def test_driver_gate(monkeypatch):
+  monkeypatch.setattr(p, 'guard', lambda: None)
+  monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
+  monkeypatch.setattr(p, 'settings', lambda _: {})
+  monkeypatch.setattr(p, 'read', lambda path: '2' if str(path).endswith('tx_qmult') else '18.4')
+  monkeypatch.setattr(p.bench_pressure, 'driver_evidence', lambda _: {'quality': 'verified', 'interface': 'usb0'})
+  calls = []
+  side = dict(delta=dict(rx_errors=0, tx_errors=0, rx_dropped=0, tx_dropped=0))
+
+  def fake_trial(name, *_):
+    calls.append(name)
+    return dict(case=name, comma=side, jetson=side)
+
+  def denied(_):
+    raise PermissionError
+
+  monkeypatch.setattr(p, 'trial', fake_trial)
+  monkeypatch.setattr(p.Path, 'read_text', denied)
+  args = SimpleNamespace(driver_test=True, frame_test=False, matrix=False, queue_test=False, buffer_test=False,
+                         repeat=0, baseline=None, identity=None)
+  report = {'trials': []}
+  with pytest.raises(RuntimeError, match='PermissionError'):
+    p.run(args, report)
+  assert not calls and report['tx_qmult'] == 2 and report['agnos'] == '18.4'
+  monkeypatch.setattr(p.Path, 'read_text', lambda _: 'tx_throttle=0\ntx_pkts_rcvd=1')
+  p.run(args, report)
+  assert calls == ['frame_driver'] and report['status'] == 'complete'
+  args.frame_test = True
+  with pytest.raises(ValueError, match='alone'):
+    p.run(args, {})
+
+
+def test_driver_trial_brackets_default_frames(monkeypatch):
+  from contextlib import nullcontext
+  events = []
+
+  def counters():
+    events.append('read')
+    return dict(tx_pkts_rcvd=len(events)*10, tx_throttle=len(events))
+
+  monkeypatch.setattr(p, 'guard', lambda: None)
+  monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
+  monkeypatch.setattr(p, 'remote', lambda *_: ['ssh', 'server'])
+  monkeypatch.setattr(p.subprocess, 'run', lambda *_a, **_kw: SimpleNamespace(returncode=0))
+  monkeypatch.setattr(p, 'child', lambda _: nullcontext())
+  monkeypatch.setattr(p, 'read_peer', lambda *_a, **_kw: ({}, {}, {}))
+  monkeypatch.setattr(p, 'snapshot', lambda _: {})
+  monkeypatch.setattr(p, 'summarize', lambda *_: {})
+  monkeypatch.setattr(p, 'uether_stats', counters)
+  monkeypatch.setattr(p, 'frame_client', lambda size, _: events.append(size))
+  row = p.trial('frame_driver', [], None)
+  assert events == ['read', 0, 'read']
+  assert row['uether_delta'] == dict(tx_pkts_rcvd=20, tx_throttle=2)

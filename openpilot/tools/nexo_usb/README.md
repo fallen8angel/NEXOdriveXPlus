@@ -42,7 +42,7 @@ NEXO의 ncm_transport.require_usb_route, bench_pressure.driver_evidence, ncm_rx_
 
 7000 관리 서버의 jetson.py와 같은 순서로 NEXO_JETSON_SSH_TARGET, /data/carrot/jetson-management.json의 ssh_target, 기본 jetlink@192.168.100.250을 확인합니다. 기존 SSH 설정과 키 경로를 사용하며 ssh -G 결과가 192.168.100.250인 경우에만 해당 주소로 직접 연결합니다. 각 구간의 서버 실행 전에 true 명령으로 인증을 확인합니다. SSH_HOST_KEY_UNKNOWN이면 신뢰할 수 있는 Jetson 로컬 콘솔에서 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub로 지문을 확인하고 기존 SSH 대상에 대해 지문을 대조해 주세요. SSH_HOST_KEY_CHANGED이면 즉시 중단하고 장치 신원을 확인해 주세요. 자동 등록, 기존 키 삭제 및 검증 우회는 수행하지 않습니다.
 
-콤마4의 보고된 4.9.103과 가까운 공개 Linux v4.9 drivers/usb/gadget/function/u_ether.c 94–103행에서 SuperSpeed와 qmult 5의 요청 수 계산값은 10입니다. 531–544행은 요청 부족 시 NETDEV_TX_BUSY 반환 또는 송신 큐 정지를 처리하고, 590–610행은 usb_ep_queue 오류 등에서 tx_dropped를 증가시킵니다. 실제 공급사 커널의 할당 수와 드롭 원인은 확인되지 않았습니다. root_requeues_delta는 구간 전후 tc의 첫 qdisc 재큐잉 횟수 차이입니다. tx_dropped와는 별개의 지표이며 두 누적값을 패킷 손실률로 환산하지 마세요.
+일반 Linux v4.9 drivers/usb/gadget/function/u_ether.c 94–103행에서 SuperSpeed와 qmult 5의 요청 수 계산값은 10입니다. AGNOS 송신에는 아래의 별도 배수가 있습니다. 531–544행은 요청 부족 시 NETDEV_TX_BUSY 반환 또는 송신 큐 정지를 처리하고, 590–610행은 usb_ep_queue 오류 등에서 tx_dropped를 증가시킵니다. 실제 공급사 커널의 할당 수와 드롭 원인은 확인되지 않았습니다. root_requeues_delta는 구간 전후 tc의 첫 qdisc 재큐잉 횟수 차이입니다. tx_dropped와는 별개의 지표이며 두 누적값을 패킷 손실률로 환산하지 마세요.
 
 ## 결과 수신 중 연결 유지
 
@@ -99,3 +99,22 @@ python3 -B -m openpilot.tools.nexo_usb.probe --parked-no-research --frame-test
 이 모드는 iperf3를 실행하지 않습니다. 전용 TCP 55202에서 기본값, 콤마4 SO_SNDBUF 요청 64KiB, 32KiB 순으로 각 20회만 시험합니다. 매 구간 새 연결을 사용하고 Jetson 수신 버퍼는 기본값으로 둡니다. 카메라 및 추론 없이 기본 NEXO v2 요청과 최소 응답 크기에 맞춘 395352바이트 PING과 10356바이트 PONG을 전송합니다. 이전 응답 수신 후 다음 요청을 시작하며 요청 시작 간격은 최소 50ms입니다. send_ms는 로컬 쓰기 함수 반환까지, roundtrip_ms는 전체 응답까지의 시간입니다. over_50ms와 over_150ms는 20Hz 주기와 기존 클라이언트 기본 기한의 초과 횟수입니다. 시험용 제한 시간은 운영 코드의 기한과 독립적입니다. complete는 수집 완료를 의미합니다.
 
 당근 원본 carrot-wip d572736421ec8c156ba3fda195bde73468c9679a tools/jetlink/bench.py(blob 2c0db092a4647530a7ef8e6f655cdc257f0cc401)의 합성 프레임 주기와 왕복 지연 분포 측정 방식을 참고했습니다. 기존 NEXO ncm_display.connect_display_ncm의 비특권 주소·경로 확인과 JetlinkNcmTcpTransport의 송수신 구현을 활용합니다. 외부 소스 복사 없이 기존 MIT 고지를 유지합니다. 시험 서버는 단일 연결에서 고정 길이와 순번만 처리하며 SSH 종료 또는 시간 제한 시 종료합니다. 운영 5599, 7000, N16, DM, HUD 및 차량 기능은 건드리지 않습니다. 합성 시험에는 실제 추론, 영상 변환, HUD 동시 부하가 포함되지 않습니다.
+
+## AGNOS 송신 요청 소진 확인
+
+e51f5a85580f3b3ecb003bd853ccd85c610c6027 정차 합성 왕복 실측입니다. 각 구간에서 송신 소켓 재전송과 양쪽 인터페이스 드롭 증가량은 0입니다.
+
+| 콤마 송신 버퍼 요청 | 왕복 중앙값(ms) | p95(ms) | 50ms 초과 | 150ms 초과 | 콤마 재큐잉 |
+|---|---:|---:|---:|---:|---:|
+| 기본 | 144.7705 | 148.257 | 20/20 | 1/20 | 60 |
+| 64KiB | 147.0525 | 149.002 | 20/20 | 0/20 | 0 |
+| 32KiB | 150.437 | 158.138 | 20/20 | 12/20 | 0 |
+
+재큐잉을 줄여도 왕복시간이 개선되지 않아 운영 버퍼를 유지합니다. 요청만 초당 20개 보내려면 63.25632Mbps가 필요합니다. 이 수치에는 헤더 외의 네트워크 비용, 응답, 처리 시간과 HUD가 빠져 있습니다.
+
+commaai/agnos-builder master 이력 c58d12b539d863edcec0f2daabda43604d7d9b38 (VERSION 18.4)의 서브모듈 commaai/agnos-kernel-sdm845 a587fa59fb034d1182bc3fb089e804a4caad4109를 참고했습니다. GPL-2.0 커널 소스는 복사하지 않았습니다. 실제 기기의 바이너리 일치 여부는 미확인입니다.
+
+- drivers/usb/gadget/function/u_ether.c 122–143, 467, 1648행에서 SuperSpeed 송신 요청 할당 목표는 2 × qmult × tx_qmult입니다. 관측한 qmult 5와 소스 기본 tx_qmult 2라면 20개입니다. 실제 할당 수는 별도 확인이 필요합니다.
+- 820–868행에서 송신 진입을 기록하고 마지막 요청을 가져가면 tx_throttle을 증가시키며 네트워크 큐를 정지합니다. NTB 집계 처리 전에 기록하므로 이 횟수만으로 정지 시간이나 DWC3 지연을 계산할 수 없습니다. f_ncm.c의 집계 타이머 설정은 300µs입니다.
+- 정차 및 연구 미실행 조건에서만 기존 명령에 --driver-test 하나를 지정합니다. /VERSION, /sys/module/u_ether/parameters/tx_qmult 및 /sys/kernel/debug/uether_rndis/status를 읽습니다. 상태 파일을 읽지 못하면 SSH와 부하 전에 중단합니다. 권한을 바꾸거나 카운터를 초기화하지 마세요.
+- 기본 버퍼 20회 한 구간에서 uether_delta.tx_throttle과 tx_pkts_rcvd를 확인합니다. 상태 파일에 인터페이스 이름이 없으므로 comma.root_packets_delta와 트래픽 규모를 대조하세요. 두 값의 측정 구간과 계층이 다르고 다른 트래픽도 포함될 수 있습니다. 패킷 증가가 없거나 카운터 역행이 관측되면 중단합니다.

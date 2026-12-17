@@ -98,6 +98,9 @@ def summarize(a, b):
   queues = [re.search(r'\brequeues (\d+)', q or '') for q in result['qdisc']]
   if all(queues) and int(queues[1][1]) >= int(queues[0][1]):
     result['root_requeues_delta'] = int(queues[1][1]) - int(queues[0][1])
+  packets = [re.search(r'\bSent \d+ bytes (\d+) pkt\b', q or '') for q in result['qdisc']]
+  if all(packets) and int(packets[1][1]) >= int(packets[0][1]):
+    result['root_packets_delta'] = int(packets[1][1]) - int(packets[0][1])
   ntbs = result['driver_delta'].get('rx_ntbs')
   if ntbs:
     result['rx_bytes_per_ntb'] = result['delta']['rx_bytes']/ntbs
@@ -436,10 +439,33 @@ def frame_client(size, row):
              over_50ms=sum(v > 50 for v in times), over_150ms=sum(v > 150 for v in times))
 
 
+def uether_stats():
+  # AGNOS exposes shared gether counters under this name even for NCM.
+  try:
+    raw = Path('/sys/kernel/debug/uether_rndis/status').read_text()
+  except OSError as exc:
+    raise RuntimeError(f'uether status unavailable ({type(exc).__name__})') from exc
+  stats = {}
+  for key in ('tx_throttle', 'tx_pkts_rcvd'):
+    values = re.findall(rf'^{key}[ \t]*=[ \t]*([0-9]+)[ \t]*$', raw, re.M)
+    if len(values) != 1:
+      raise ValueError(f'missing or ambiguous {key}')
+    stats[key] = int(values[0])
+  return stats
+
+
+def uether_delta(first, last):
+  delta = {k: last[k] - v for k, v in first.items()}
+  if not 0 <= delta['tx_throttle'] <= delta['tx_pkts_rcvd'] or not delta['tx_pkts_rcvd']:
+    raise ValueError('inactive or discontinuous uether counters')
+  return delta
+
+
 def trial(name, options, identity, partial=None):
   guard()
   require_usb_route('usb0')
-  frames = name in ('frame_default', 'frame_tx64', 'frame_tx32')
+  sizes = {'frame_default': 0, 'frame_tx64': 65536, 'frame_tx32': 32768, 'frame_driver': 0}
+  frames = name in sizes
   cmd = remote(identity, True) if frames else remote(identity)
   auth = subprocess.run([*cmd[:-1], 'true'], capture_output=True, text=True, timeout=8)
   if auth.returncode:
@@ -454,7 +480,12 @@ def trial(name, options, identity, partial=None):
     guard()
     if frames:
       row['case'] = name
-      frame_client({'frame_default': 0, 'frame_tx64': 65536, 'frame_tx32': 32768}[name], row)
+      if name == 'frame_driver':
+        row['uether_before'] = uether_stats()
+      frame_client(sizes[name], row)
+      if name == 'frame_driver':
+        row['uether_after'] = uether_stats()
+        row['uether_delta'] = uether_delta(row['uether_before'], row['uether_after'])
     else:
       args = ['iperf3', '-c', JETSON, '-B', COMMA, '-p', PORT, '-t', '6', '-J', *options]
       with child(['ping', '-n', '-I', 'usb0', '-i', '0.25', '-c', '21', '-W', '1', JETSON]) as ping, child(args) as load:
@@ -496,6 +527,15 @@ def run(args, report):
   report['gadget'] = bench_pressure.driver_evidence('comma')
   if report['gadget']['quality'] != 'verified' or report['gadget']['interface'] != 'usb0':
     raise RuntimeError('unverified gadget')
+  frames = args.frame_test or args.driver_test
+  if frames and (args.matrix or args.repeat or args.queue_test or args.buffer_test or args.baseline or (args.frame_test and args.driver_test)):
+    raise ValueError('frame or driver test must run alone')
+  if args.driver_test:
+    version = read('/VERSION') or ''
+    mult = read('/sys/module/u_ether/parameters/tx_qmult') or ''
+    report['agnos'] = version if re.fullmatch(r'[0-9.]+', version) else None
+    report['tx_qmult'] = int(mult) if mult.isdecimal() else None
+    report['uether_preflight'] = uether_stats()
   previous = {}
   if args.baseline:
     old = json.loads(args.baseline.read_text())
@@ -503,9 +543,9 @@ def run(args, report):
       raise ValueError('incomplete baseline')
     for row in old['trials']:
       previous.setdefault(row['case'], row)
-  if args.frame_test:
-    if args.matrix or args.repeat or args.queue_test or args.buffer_test or args.baseline:
-      raise ValueError('frame test must run alone')
+  if args.driver_test:
+    plan = [('frame_driver', [])]
+  elif args.frame_test:
     plan = [(name, []) for name in ('frame_default', 'frame_tx64', 'frame_tx32')]
   else:
     plan = cases(args.matrix, args.repeat, args.queue_test, args.buffer_test)
@@ -529,10 +569,10 @@ def run(args, report):
         raise RuntimeError('unverified iperf3 client buffers')
     if (args.queue_test or args.buffer_test) and not any('packets' in x for x in row['queue_samples']):
       raise RuntimeError('no readable root queue samples')
-    if (not args.frame_test and row['ping_loss_pct']) or any(row[side]['delta'][key] for side in ('comma', 'jetson')
+    if (not frames and row['ping_loss_pct']) or any(row[side]['delta'][key] for side in ('comma', 'jetson')
                                   for key in ('rx_errors', 'tx_errors', 'rx_dropped', 'tx_dropped')):
       raise RuntimeError('loss, errors or drops observed')
-  if not (args.frame_test or args.queue_test or args.buffer_test):
+  if not (frames or args.queue_test or args.buffer_test):
     first, small = report['trials'][:2]
     report['mss700_rate_ratio'] = small['mbps'] / first['mbps']
   report['status'] = 'complete'
@@ -541,6 +581,7 @@ def run(args, report):
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--parked-no-research', required=True, action='store_true')
+  parser.add_argument('--driver-test', action='store_true')
   parser.add_argument('--frame-test', action='store_true')
   parser.add_argument('--buffer-test', action='store_true')
   parser.add_argument('--queue-test', action='store_true')
