@@ -182,3 +182,42 @@ python3 -B -m openpilot.tools.nexo_usb.udp_report /tmp/nexo-udp-e44edf30-result.
 ### 기술 자문 초안
 
 SuperSpeed CDC NCM에서 Linux 4.9 DWC3 gadget → Linux 5.15 cdc_ncm 방향이 TCP와 UDP 모두 약 22Mbps이고 반대 방향 TCP는 359Mbps입니다. 정방향 UDP에서 NTB당 약 13KB, 인터페이스 드롭 증가 0, gadget 재큐잉 44회가 관측됩니다. debugfs 접근과 커널 설정 변경 없이 gadget의 송신 요청 대기와 호스트 URB 재제출 지연을 구분할 수 있는 검증된 읽기 전용 관측 지표가 있을까요? FunctionFS와 NCM에 공통으로 적용 가능한 진단 사례가 있다면 근거 소스도 부탁드립니다.
+
+## 기본 AI 추론 요청 무손실 전송 실험
+
+이 실험은 NEXO의 기존 driving_supercombo.onnx (SHA256 f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5)와 고정된 Jetlink v2 추론 계약만 대상으로 합니다. N16 엔진, 모델 그래프, 카메라 경로, 제어 출력 및 차량용 데몬은 바꾸지 않습니다.
+
+- 당근 원본 ajouatom/openpilot carrot-wip d572736421ec8c156ba3fda195bde73468c9679a의 third_party/jetlink/jetlink/block_codec.py (959782b3b854f6c128ecc890cd873e33d3683f80)에서 시스템 LZ4 호출과 크기 제한, 원본 전송 방식을 이식했습니다. 같은 디렉터리의 client.py (77f4ab2c5a15d4f2d6f41feef20fb97fb2e60c1d), server/session.py (f4480bcd1cbcbd69979851088f055f4bc07f9f20)의 협상 방식을 참고했습니다. MIT 고지는 openpilot/tools/jetson/LICENSE.jetlink에 있습니다.
+- 고정한 carrot-jetson main d0dc96fa32410403dfb2fefff3e2909c11ec109b의 server/session.py (1f2c1ba148df708c1134ef9bef4d224be4393702)는 고정 길이만 받습니다. 기존 queues.py (87095fc02fe557628f18493ac02100295a05e9c2) 호출 전에 원래 요청을 복원합니다. 원본의 stateful 계약을 가정하지 않고 NEXO 전용 HELLO 키를 양쪽이 명시한 세션에서만 사용합니다.
+- lz4는 시스템 liblz4 (BSD-2-Clause)를 사용합니다. LZ4만으로 사진 입력 전송이 50ms를 넘어 delta_zstd를 추가했습니다. 기존 프로젝트 의존성인 python-zstandard (시험 버전 0.26.0, BSD-3-Clause)를 사용합니다. 설치나 시스템 설정 변경은 수행하지 않습니다.
+- delta_zstd는 두 카메라의 393216바이트를 256열씩 독립적으로 차분한 뒤 Zstandard level 1로 압축합니다. 각 행의 첫 픽셀과 나머지 2096바이트의 상태 입력은 그대로 유지합니다. 이전 프레임에 의존하지 않습니다.
+- 압축된 INFER_REQ에는 내부 플래그 0x10과 원본 추론 헤더 및 데이터의 CRC32를 사용합니다. CRC는 오류 감지용이며 인증 기능이 없습니다. 계약 크기, 복원 길이와 CRC가 맞지 않으면 큐 갱신 전에 연결을 실패 처리합니다. 1024바이트 이상 절약되지 않으면 해당 요청만 원본으로 보냅니다. 압축에도 기존 150ms 기한을 적용합니다.
+- 기본 클라이언트는 협상을 요청하지 않습니다. Jetson 측도 기본적으로 비활성입니다. 기존 HUD, 업로드 금지, 모델 SHA 확인, 상주 엔진 제한을 유지합니다.
+
+### 개발 PC에서 검증
+
+CARROT_JETSON에 위 커밋의 로컬 체크아웃을 지정하고 ONNX, ONNX Runtime, Pillow, NumPy, liblz4, zstandard를 갖춘 테스트 환경에서 실행합니다. pytest에서 skip은 통과 근거가 될 수 없습니다.
+
+```sh
+python3 -m pytest -s -q -rs -o addopts='' --confcutdir=openpilot openpilot/selfdrive/modeld/tests/test_jetlink_ncm_server.py -k native_lossless_onnx_replay
+```
+
+실제 TCP 루프백과 기존 Carrot 세션에서 모델을 세 경로로 각각 140회 실행했습니다. 매 경로마다 큐를 새로 만들고 각 출력의 hidden_state를 독립적으로 다음 입력에 반영했습니다. 동일한 테스트 사진의 이동·반전 112회, 단색 14회, 난수 14회입니다. 원본 ONNX Runtime 1.32.0 CPU, 그래프 최적화 비활성 조건에서 매 프레임의 입력 해시와 2576개 출력의 바이트가 일치했습니다.
+
+| 경로 | 사진 요청 중앙값(B) | 사진 p95(B) | 전체 평균(B) | 전체 p95(B) |
+|---|---:|---:|---:|---:|
+| 기본 | 395352 | 395352 | 395352 | 395352 |
+| LZ4 | 162061 | 162539 | 169543 | 395352 |
+| 차분 + Zstandard | 103020.5 | 103613 | 122206 | 395352 |
+
+사진은 저장소의 tinygrad_repo/test/models/efficientnet/car.jpg 한 장입니다. 두 실제 카메라의 연속 주행 영상에 대한 예측에는 사용할 수 없습니다. 실제 20Hz, USB 처리량 개선, GPU 동등성 또는 주행 승인을 의미하지 않습니다. CPU 재생 테스트에서만 응답 기한을 5초로 설정합니다.
+
+### 별도 시험 장비에서만 실행
+
+실사용 배포는 보류합니다. 동일 소스의 별도 연구용 NCM 서버 프로세스에만 NEXO_JETLINK_BENCH_CODEC=delta_zstd 또는 lz4가 지정되고 보호된 기존 기본 TensorRT 엔진이 이미 상주해 있어야 합니다. 기존 서비스 재시작, 장치 쓰기 보호 해제, HUD 소유자 전환, 타 연구 중단은 하지 마세요. 차량이 안전하게 주차되고 시동 OFF, Offroad 확인, 다른 연구와 HUD 및 추론 클라이언트가 실행되지 않는 경우에만 연구용 콤마 체크아웃에서 실행합니다. 양쪽 코덱과 콤마의 테스트 사진 및 Pillow가 필요합니다.
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.inference --parked-no-research --codec delta_zstd
+```
+
+협상이나 엔진 확인에 실패하면 추론을 시작하지 않습니다. 준비 2회 후 시험용 사진 입력 20회의 전송량, 왕복 시간, GPU 및 서버 처리 시간을 출력합니다. 결과를 차량에 게시하지 않습니다. complete는 시험 수집 완료만 뜻합니다.

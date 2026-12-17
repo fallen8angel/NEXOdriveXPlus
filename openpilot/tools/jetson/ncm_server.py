@@ -147,12 +147,44 @@ def tcp_opener(iface):
   return create
 
 
-def session_class(base, contract):
+def session_class(base, contract, *, input_codec=None):
   """Disable upstream upload, power-off and Wi-Fi provisioning over TCP."""
   from jetlink.transport.base import LinkError
   allowed = {Msg.HELLO_REQ, Msg.ENGINE_REQ, Msg.INFER_REQ, Msg.STATE_REQ, Msg.PING, Msg.HUD, Msg.NAVI_MEDIA}
 
+  from openpilot.selfdrive.modeld.jetlink import block_codec as codec
+  selected = codec.select(input_codec)
+  if selected is not None and (contract.warped_nbytes, contract.packed_nbytes) != (codec.IMAGE_BYTES, codec.MAX_BYTES - codec.IMAGE_BYTES):
+    raise ValueError('unsupported native input contract')
+
   class NcmSession(base):
+    _compressed = False
+
+    def on_hello(self, msg):
+      self._compressed = False
+      if selected is not None and msg.payload.nbytes <= 4096:
+        request = json.loads(bytes(msg.payload))
+        self._compressed = isinstance(request, dict) and request.get(selected.capability) is True
+      return super().on_hello(msg)
+
+    def _send_json(self, msg_type, seq, obj, flags=0):
+      if msg_type == Msg.HELLO_RESP and self._compressed:
+        obj = {**obj, selected.capability: True}
+      return super()._send_json(msg_type, seq, obj, flags)
+
+    def _infer(self, loaded, msg):
+      from jetlink import protocol as wire
+      from jetlink.transport.base import Message
+      if msg.payload.nbytes >= wire.INFER_REQ_SIZE and wire.unpack_infer_req(msg.payload)[1] & codec.FLAG:
+        if not self._compressed:
+          raise LinkError('unnegotiated native compressed frame')
+        try:
+          payload = selected.decode(msg.payload, loaded.spec.infer_req_nbytes - wire.INFER_REQ_SIZE)
+        except ValueError as exc:
+          raise LinkError('invalid native compressed request') from exc
+        msg = Message(msg.msg_type, msg.seq, msg.flags, payload)
+      return super()._infer(loaded, msg)
+
     def handle(self, msg):
       if msg.msg_type not in allowed:
         raise LinkError(f'unsupported NCM operation {msg.msg_type}')
