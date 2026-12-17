@@ -84,3 +84,12 @@ def test_wrong_car_mode_readiness_is_observation_only():
   value = interpretation(raw)
   assert "wrongCarMode가 관측" in value
   assert "안전 차단을 해제하지 마십시오" in value
+
+
+def test_manager_conflict_requires_live_messages_and_keeps_observations():
+  from openpilot.selfdrive.carrot.server.features.tools.nexo_can_diag_download_base import _manager_crosscheck
+  extra = "manager: not running\n[부팅 실패 후보] manager 프로세스가 보이지 않습니다. launch/manager 시작 단계부터 확인이 필요합니다."
+  result = _manager_crosscheck("managerState: updates=16 | valid=True\n", extra)
+  assert '관측 불일치' in result and 'manager: not running' in result and '부팅 실패 후보' not in result
+  for line in ('managerState: updates=0 | valid=True', 'managerState: updates=16 | valid=False', ''):
+    assert _manager_crosscheck(line, extra) == extra

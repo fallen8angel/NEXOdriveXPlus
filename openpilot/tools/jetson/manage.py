@@ -776,6 +776,35 @@ def offroad_system_status(root, run_dir=Path('/run'), hud_dir=Path('/dev/shm/nex
           'light_speed_2': {'catalog_available': catalog['ok'], 'offline_records': light}}
 
 
+def recorded_operator_suite(root):
+  """Read-only, scalar allowlist. Never export private evidence or approval hashes."""
+  path = root / 'cache/nexo-n16-last-reviewed.json'
+  if path.is_symlink() or not path.is_file():
+    return {}
+  row = record(path, 4096)
+  if not (re.fullmatch('[a-f0-9]{40}', str(row.get('source_commit'))) and
+          re.fullmatch('[a-f0-9]{24}', str(row.get('suite'))) and type(row.get('last_index')) is int):
+    return {}
+  for key in ('passed_indices', 'reused_indices'):
+    values = row.get(key)
+    if not isinstance(values, list) or len(values) > 12 or not all(type(i) is int for i in values):
+      return {}
+  if not set(row['reused_indices']).issubset(row['passed_indices']):
+    return {}
+  out = {k: row[k] for k in ('source_commit', 'suite', 'last_index', 'passed_indices', 'reused_indices')}
+  for key in ('phase', 'failure_code'):
+    if isinstance(row.get(key), str) and re.fullmatch('[a-z0-9_]{1,80}', row[key]):
+      out[key] = row[key]
+  import math
+  errors = row.get('last_max_abs_errors')
+  if (isinstance(errors, dict) and set(errors) == {'gpu_vs_cpu', 'gpu_vs_oracle', 'cpu_vs_oracle'}
+      and all(type(v) in (float, int) and math.isfinite(v) and v >= 0 for v in errors.values())):
+    out['last_max_abs_errors'] = errors
+  commit = installed_source_commit(root)
+  out['matches_installation'] = commit == row['source_commit'] if commit else None
+  return dict(out, scope='last_recorded_isolated_operators', total=12, full_model_equivalence_verified=False)
+
+
 def n16_trial_status(root):
   """Bounded N16 trial status for 7000 ZIP; no model, CUDA, camera or HUD imports."""
   root = Path(root)
@@ -787,7 +816,7 @@ def n16_trial_status(root):
   diagnosis = value.get('diagnosis') if isinstance(value.get('diagnosis'), dict) else {}
   observer = value.get('hud_observer') if isinstance(value.get('hud_observer'), dict) else {}
   return {'ok': True, 'schema_version': 1, 'read_only': True,
-          'source': 'recorded_offroad_n16_trial', 'trial': {
+          'source': 'recorded_offroad_n16_trial', 'operator_suite': recorded_operator_suite(root), 'trial': {
             'state': state, 'phase': value.get('phase'), 'error': str(value.get('error') or '')[:300],
             'model_sha256': value.get('model_sha256'), 'workspace_mib': value.get('workspace_mib'),
             'optimization_level': value.get('optimization_level'), 'split_builder': value.get('split_builder'),
@@ -1992,9 +2021,32 @@ def handle(action):
   return {'ok': True, 'status': first}
 
 
+def encode_diagnostic(action, result):
+  def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+  raw = encode(result)
+  if action not in ('carrot_catalog_status', 'offroad_system_status') or len(raw.encode()) < 256 * 1024:
+    return raw
+  # Long-running installations accumulate many unrelated trials. Preserve
+  # identities and outcomes; the full per-trial records stay on DATA.
+  value = dict(result, omitted_details=['large_research_details'])
+  if action == 'carrot_catalog_status':
+    value['recorded_trials'] = {key: {k: v for k, v in row.items()
+        if k in ('state', 'phase', 'model_sha256', 'frames_completed', 'gpu_inference_verified',
+                 'gpu_parity_verified', 'engine_build_attempted') and not isinstance(v, (list, dict))}
+        for key, row in result.get('recorded_trials', {}).items() if isinstance(row, dict)}
+  else:
+    value.pop('comma_research', None)
+    value['omitted_details'] = ['comma_research']
+  raw = encode(value)
+  if len(raw.encode()) >= 256 * 1024:
+    return encode({'ok': False, 'error': 'Diagnostic summary exceeds 256 KiB', 'action': action})
+  return raw
+
+
 if __name__ == '__main__':
   try:
     result = handle(sys.argv[1] if len(sys.argv) > 1 else 'status')
   except Exception as error:
     result = {'ok': False, 'error': f'{type(error).__name__}: {error}'[:400]}
-  print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+  print(encode_diagnostic(sys.argv[1] if len(sys.argv) > 1 else 'status', result))

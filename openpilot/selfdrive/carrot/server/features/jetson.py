@@ -587,6 +587,26 @@ def layernorm_summary(receipt):
   return lines
 
 
+def panel_gap_context(trace):
+  """Only same-clock observations inside each completed write gap, not a cause or a physical FPS."""
+  events = trace.get('events')
+  if not isinstance(events, list):
+    return []
+  rows = [r for r in events[-128:] if isinstance(r, dict) and type(r.get('at_mono')) in (float, int)]
+  gaps = []
+  for row in rows:
+    gap = row.get('duration_s')
+    if row.get('kind') != 'panel_write_gap' or type(gap) not in (int, float) or gap <= 0:
+      continue
+    end = row['at_mono']
+    seen = sorted({e['kind'] for e in rows if end-gap <= e['at_mono'] <= end
+                   and e.get('clock_generation') == row.get('clock_generation')
+                   and e.get('kind') in ('snapshot_read_unavailable', 'gear_hold_start', 'hud_receive_delayed',
+                                         'encoder_expired', 'gear_hold_end')})
+    gaps.append({'duration_s': gap, 'end_mono': end, 'mode': row.get('mode'), 'coincident_events': seen})
+  return gaps[-8:]
+
+
 async def api_jetson_bundle(request):
   """One authenticated click: local snapshots and read-only SSH results in one ZIP."""
   check_request(request)
@@ -724,6 +744,7 @@ async def api_jetson_bundle(request):
     n16_hud = n16.get('hud_observer') if isinstance(n16.get('hud_observer'), dict) else {}
     files['12_n16_gpu_memory_and_hud_observer.txt'] = '\n'.join([
       'Carrot N16 / 2019 NEXO - read-only research result',
+      '독립 연산 후보 마지막 기록 (전체 모델 검증과 별개) ' + json.dumps(n16.get('operator_suite') or '기록 없음'),
       '단일 엔진 시험 기록 (분할 GPU 및 첫 프레임 추적은 14번 파일): ' + str(n16_trial.get('state') or 'not_run'),
       'Last stage: ' + str(n16_trial.get('phase') or 'unknown'),
       'Failure: ' + str(n16_trial.get('error') or 'none')[:300],
@@ -862,7 +883,9 @@ async def api_jetson_bundle(request):
   # The comma model SHA is measured locally, never inferred from the peer.
   comma_sha = None
   try:
-    comma_sha, _ = await asyncio.wait_for(asyncio.to_thread(comma_model), timeout=12)
+    comma_sha, _ = await asyncio.wait_for(asyncio.to_thread(comma_model, identity_only=True), timeout=12)
+    if not comma_sha:
+      raise ValueError('Missing stable model hash')
     files['10_comma_ai_model_identity.json'] = {
       'sha256': comma_sha, 'read_only': True,
       'source': 'comma_installed_driving_supercombo', 'peer_matches': None}
@@ -923,6 +946,7 @@ async def api_jetson_bundle(request):
     'can': 'see separate 8-second CAN diagnostic', 'hud_tx_recent': status.get('hud_tx_recent'),
     'panel_write_recent': pipeline.get('panel_write_recent'), 'physical_hud_verified': pipeline.get('physical_hud_verified'),
     'short_wait_recoveries': trace.get('waiting_short_count'), 'longest_short_wait_s': trace.get('waiting_short_max_s'),
+    'panel_gap_context': panel_gap_context(trace), 'panel_gap_max_s': trace.get('panel_gap_max_s'),
     'panel_gap_count': trace.get('panel_gap_count'), 'model_sha256': peer.get('installed_sha256'),
     'matching_engine_present': peer.get('engine_file_present'), 'synthetic_inference_verified': peer.get('synthetic_inference_verified'),
     'external_inference_proven': comma_ai.get('external_inference_proven'), 'lte_configured': lte.get('configured'),
@@ -938,6 +962,9 @@ async def api_jetson_bundle(request):
     'standard_onnx': {'model_sha256': peer.get('installed_sha256'), 'stage': (files.get('10_ai_root_cause.json') or {}).get('stage_code'),
                       'matching_engine_present': peer.get('engine_file_present')},
     'n16_research': {'model_sha256': stateful.get('model_sha256'), 'stateful_cpu': stateful.get('state'),
+                     'operator_suite': n16.get('operator_suite') or None,
+                     'carrot_builder_gpu': carrot_gpu.get('state'),
+                     'carrot_failed_frame_output_comparisons': carrot_gpu.get('failed_output_count'),
                      'split_gpu': split_gpu.get('state'), 'left_gpu_trace': left_trace.get('state'),
                      'failed_frame_output_comparisons': split_gpu.get('failed_output_count'),
                      'single_engine_trial_record': (n16.get('trial') or {}).get('state'),
@@ -995,8 +1022,10 @@ async def ssh_action(ssh_target, action, confirmed=False, comma_user=None, trial
     except ValueError:
       return {'ok': False, 'error': '기존 개인키의 절대 경로만 지정하세요.'}
   # A fixed dependency-free classifier travels with the stdlib-only helper.
-  # Do not import the installed runtime or install dependencies during a read.
+  # The offroad audit imports installed, versioned research helpers. SSH stdin has no package root.
   script = inspect.getsource(classify_failure).encode('utf-8') + b'\n\n' + HELPER.read_bytes()
+  if action == 'offroad_system_status':
+    script = b"import sys\nsys.path.insert(0, '/opt/carrot-jetlink/current')\n" + script
   args = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=3',
           '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=2', '--', ssh_target,
           'python3', '-c', shlex.quote(SSH_PYTHON_BOOTSTRAP), action]
@@ -1028,7 +1057,7 @@ async def ssh_action(ssh_target, action, confirmed=False, comma_user=None, trial
             raise ValueError('Jetson response exceeded limit')
           chunks.append(chunk)
         return b''.join(chunks)
-      limit = 256 * 1024 if action == 'n16_partition_parity_status' else 65536
+      limit = 256 * 1024 if action in ('n16_partition_parity_status', 'carrot_catalog_status', 'offroad_system_status') else 65536
       out, err = await asyncio.gather(bounded(proc.stdout, limit), bounded(proc.stderr, 8192))
       await proc.wait()
       if proc.returncode != 0:
@@ -1051,11 +1080,19 @@ async def ssh_action(ssh_target, action, confirmed=False, comma_user=None, trial
       await proc.wait()
 
 
-def comma_model():
+def comma_model(*, identity_only=False):
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
   from openpilot.selfdrive.modeld.jetlink import SPEC_FILE
   try:
+    if identity_only:
+      before = NATIVE_MODEL.stat()
     sha, size = sha256_file(NATIVE_MODEL)
+    if identity_only:
+      after = NATIVE_MODEL.stat()
+      if size != after.st_size or any(getattr(before, k) != getattr(after, k)
+                                      for k in ('st_dev', 'st_ino', 'st_mtime_ns', 'st_ctime_ns')):
+        raise ValueError('Model changed during hashing')
+      return sha, {}
   except OSError:
     return None, {}
   spec = read_record(SPEC_FILE)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -16,6 +17,15 @@ JETSON = "/data/openpilot/openpilot/selfdrive/carrot/server/features/tools/nexo_
 REPORT = "/data/media/nexo-8sec-diagnostic.txt"
 READY_WAIT_SECONDS = 10.0
 READY_STABLE_SECONDS = 0.25
+
+
+def _manager_crosscheck(core: str, extra: str) -> str:
+  if (re.search(r"(?m)^managerState: updates=[1-9][0-9]* [|] valid=True$", core)
+      and "manager: not running" in extra):
+    return extra.replace("[부팅 실패 후보] manager 프로세스가 보이지 않습니다. launch/manager 시작 단계부터 확인이 필요합니다.",
+                         "[관측 불일치] 유효한 managerState를 수신했으나 별도 프로세스 조회에서 manager를 찾지 못했습니다. "
+                         "조회 시점이 달라 부팅 실패 또는 현재 실행 여부를 단정할 수 없습니다.")
+  return extra
 
 
 def _publish_failure(tmp_path: str, message: str) -> None:
@@ -276,7 +286,8 @@ def _run_parallel(patched_diag: str, patched_forensic: str, tmp_path: str, warmu
 
   with open(tmp_path, "w", encoding="utf-8") as report:
     with open(diag_out, "r", encoding="utf-8", errors="replace") as src:
-      report.write(src.read().rstrip())
+      core = src.read().rstrip()
+      report.write(core)
     _write_warmup_status(report, warmup)
     report.write("\n")
     if timeline_rc == 0:
@@ -327,7 +338,7 @@ def _run_parallel(patched_diag: str, patched_forensic: str, tmp_path: str, warmu
     report.write("\n")
     if jetson_rc == 0:
       with open(jetson_out, "r", encoding="utf-8", errors="replace") as src:
-        report.write(src.read().rstrip())
+        report.write(_manager_crosscheck(core, src.read().rstrip()))
     else:
       report.write("\n[28] Jetson Orin · YOLO 연결 진단\n")
       report.write(f"Jetson 추가 진단 실패 exit_code={jetson_rc}\n")

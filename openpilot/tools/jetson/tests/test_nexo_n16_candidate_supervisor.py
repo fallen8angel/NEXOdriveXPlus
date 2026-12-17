@@ -346,6 +346,7 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   (base / 'input-test').mkdir(mode=0o700)
   monkeypatch.setattr(carrot_external_stage, 'protected_data', lambda root: None)
   monkeypatch.setattr(nexo_n16_trt_trial, 'verify_whole_vendor', lambda release: None)
+  (root / 'current/SOURCE_COMMIT').write_text(value['install']['source_commit'])
   monkeypatch.setattr(supervisor, 'install_identity', lambda *args: value['install'])
   monkeypatch.setattr(supervisor.shutil, 'disk_usage', lambda path: SimpleNamespace(free=8 << 30))
   monkeypatch.setattr(supervisor, 'available', lambda: supervisor.START_MIN)
@@ -371,7 +372,6 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   monkeypatch.setattr(supervisor, 'supervise', supervise)
   monkeypatch.setattr(supervisor, 'wait_for_warm_headroom', lambda *args, **kwargs:
       {'status': 'warm_headroom_observed'})
-  monkeypatch.setattr(supervisor.study_cache, 'compare_pair', lambda *args: {'scope': 'test'})
   kwargs = dict(confirm_disconnected=True)
   out = supervisor.run_pair(lambda: True, root, data, 'input-test', 'c' * 64, 114,
                             save_cold_only=True, **kwargs)
@@ -515,15 +515,22 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   monkeypatch.setattr(supervisor.study_cache, 'prepare', lambda *args: sibling)
   monkeypatch.setattr(supervisor.study_cache, 'read_inventory', lambda *args: ({'candidates': [row]}, {}))
   worker_calls = []
+  success = False
   def paired_worker(child, check, sample, disk_ok, expected, mode, **options):
     worker_calls.append(mode)
     monitor = supervise(child, check, sample, disk_ok, expected, mode, **options)
     raw = json.loads(child[6].read_text())
     raw['study'] = sibling
+    admission = supervisor.study_cache.runtime_compatibility(sibling['runtime'], sibling['runtime'])
+    raw['result']['runtime_admission'] = admission
+    supervisor.save_private_report(child[6].with_suffix('.runtime.json'), admission)
     if mode == 'warm':
       assert child[12:] == (True, False, True)
       receipt = json.loads((base / supervisor.PARITY_REPORT).read_text())['candidate_parity']
       receipt.update(scope='isolated_candidate_111_output_comparison', candidate_sha256=row['sha256'])
+      if success:
+        receipt.update(failed_cases=[], numerical_comparison_passed=True, gpu_parity_verified=True)
+        receipt['cases']['zeros'].update(passed=True, max_abs_errors=dict.fromkeys(('cpu_vs_oracle','gpu_vs_oracle','gpu_vs_cpu'), 0.0))
       raw['result']['parity'] = receipt
     else:
       assert len(child) == 12
@@ -538,10 +545,33 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   assert not out['gpu_parity_verified'] and not list(base.glob('pair-*'))
   assert (base / supervisor.COLD_CHECKPOINT / supervisor.CHECKPOINT_META).read_bytes() == checkpoint_bytes
   assert (base / supervisor.COLD_CHECKPOINT / supervisor.study_cache.NAME).read_bytes() == seed_bytes
+  success = True
+  def run_pair(n, proof=None):
+    return supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 111,
+        suite=(f'{n:024x}', value['install']), strong_pin='e'*64, progress=([114], [114]),
+        prior_pair=proof, expected_runtime=sibling['runtime'], **kwargs)
+  valid = run_pair(30)
+  assert valid['state'] == 'candidate_parity_complete', valid.get('error')
+  token = supervisor.pair_pin(f'{30:024x}', valid)
+  again = run_pair(31, token)
+  assert again['state'] == 'candidate_parity_complete', again.get('error')
+  assert again['monitor_scope'] == 'historical_pair_no_new_inference'
+  from openpilot.tools.jetson.manage import recorded_operator_suite
+  projection = recorded_operator_suite(root)
+  assert projection['passed_indices'] == projection['reused_indices'] == [114, 111]
+  assert projection['last_max_abs_errors'] == {'gpu_vs_cpu': 0, 'gpu_vs_oracle': 0, 'cpu_vs_oracle': 0}
+  assert projection['matches_installation'] and not projection['full_model_equivalence_verified']
+  valid['monitors']['warm']['guard_passed'] = False
+  supervisor.save_private_report(base / f'suite-{30:024x}-111.json', valid)
+  for n, proof in enumerate((token, supervisor.pair_pin(f'{30:024x}', valid)), 32):
+    refused = run_pair(n, proof)
+    assert refused['state'] == 'failed' and not refused['gpu_parity_verified']
+  assert worker_calls == ['cold', 'warm'] * 2
+  worker_calls.clear()
   with pytest.raises(RuntimeError, match='Installation changed'):
     supervisor.run_pair(lambda: True, root, data, 'input-test', parity.INVENTORY_SHA, 111,
                         suite=('b' * 24, {}), **kwargs)
-  assert worker_calls == ['cold', 'warm']
+  assert not worker_calls
 
   # Reproduce the old 111 entry exception and require a persisted, specific refusal.
   monkeypatch.setattr(supervisor.shutil, 'disk_usage', lambda path: SimpleNamespace(free=supervisor.DISK_MIN - 1))
@@ -550,7 +580,7 @@ def test_split_session_runs_cold_then_only_warm(cold_checkpoint, monkeypatch):
   assert blocked['state'] == 'failed' and blocked['failure_code'] == 'blocked_disk_reserve'
   assert blocked['phase'] == 'entry_reserve' and not blocked['gpu_parity_verified']
   assert json.loads((base / ('suite-' + 'c' * 24 + '-111.json')).read_text()) == blocked
-  assert worker_calls == ['cold', 'warm']
+  assert not worker_calls
 
 
 def test_reviewed_predecessor_checkpoint_reuses_original_receipt_and_seed(cold_checkpoint, monkeypatch):
@@ -663,6 +693,7 @@ def test_suite_uses_strong_first_and_stops_at_first_failure(tmp_path, monkeypatc
             'private_report': 'report', 'phase': 'complete', 'candidate_index': index, 'gpu_parity_verified': True,
             'inventory_sha256': pin, 'vehicle_control_enabled': False, 'production_activation_allowed': False,
             'study': {'candidate': {'index': index}}, 'candidate_parity': evidence, 'precision_probe_completed': True,
+            'precision_probe_runtime_admission': {'actual_runtime': {}},
             'precision_profile': strong.PROFILE_ID, 'checkpoint_receipt_sha256': receipt,
             'precision_probe': {'parity': evidence}, 'cold': {'output_seed': {}}}
   monkeypatch.setattr(supervisor, 'run_pair', fake_pair)
@@ -673,6 +704,10 @@ def test_suite_uses_strong_first_and_stops_at_first_failure(tmp_path, monkeypatc
                                          confirm_disconnected=confirmed)
   with pytest.raises(ValueError, match='Disconnected'):
     run(False)
+  for bad in ('', '114:'+'a'*24+':'+'b'*64, '111:../x:'+'e'*64):
+    with pytest.raises(ValueError, match='contiguous'):
+      supervisor.run_reviewed_suite(lambda: True, root, tmp_path, 'input-test', receipt,
+          confirm_disconnected=True, resume_strong=('b'*24,'c'*64), resume_passed=bad)
   assert not calls
   out = run(True)
   order = [114] + [i for i in REVIEWED_INDICES if i != 114]

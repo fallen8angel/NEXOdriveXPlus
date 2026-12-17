@@ -246,7 +246,7 @@ async def test_reverse_ssh_probe_is_read_only_and_preserves_structured_failure(r
 @pytest.mark.asyncio
 async def test_unified_zip_adds_ai_root_cause_without_jetson_ssh(request_for_bundle, monkeypatch):
   monkeypatch.setattr(api, 'target', lambda: '')
-  monkeypatch.setattr(api, 'comma_model', lambda: ('f' * 64, {}))
+  monkeypatch.setattr(api, 'comma_model', lambda identity_only=False: ('f' * 64, {}))
   response = await api.api_jetson_bundle(request_for_bundle)
   assert response.status == 200
   with ZipFile(BytesIO(response.body)) as archive:
@@ -266,7 +266,7 @@ async def test_unified_zip_adds_ai_root_cause_without_jetson_ssh(request_for_bun
 async def test_unified_zip_ai_build_failure_is_attributed_only_to_current_model(request_for_bundle, monkeypatch):
   sha = 'f' * 64
   monkeypatch.setattr(api, 'target', lambda: 'jetson-host')
-  monkeypatch.setattr(api, 'comma_model', lambda: (sha, {}))
+  monkeypatch.setattr(api, 'comma_model', lambda identity_only=False: (sha, {}))
   actions = []
   async def ssh(_target, action):
     actions.append(action)
@@ -331,7 +331,7 @@ async def test_unified_zip_includes_completed_native_gpu_trial_only_for_matching
   monkeypatch.setattr(api, '_local_jetlink_state', lambda *args: {
     'offroad': True, 'onroad': False, 'enabled': False})
   monkeypatch.setattr(api.lte_share, 'offroad', lambda: True)
-  monkeypatch.setattr(api, 'comma_model', lambda: (sha, {}))
+  monkeypatch.setattr(api, 'comma_model', lambda identity_only=False: (sha, {}))
   actions = []
   async def ssh(_target, action):
     actions.append(action)
@@ -360,10 +360,10 @@ async def test_bundle_separates_n16_receipts_and_uses_receiver_for_fuel(request_
          'frames_completed': 140, 'failed_output_count': 2252, 'gpu_inference_verified': True, 'model_sha256': TRUSTED_SHA256}
   async def ssh(_, action):
     if action == 'n16_trial_status':
-      return {'ok': True, 'trial': {'state': 'failed', 'error': 'old memory guard'}}
+      return {'ok': True, 'operator_suite': {'passed_indices': [114], 'last_index': 111}, 'trial': {'state': 'failed', 'error': 'old memory guard'}}
     if action == 'n16_partition_parity_status':
       return {'ok': True, 'state': 'cpu_parity_failed', 'stateful_cpu_validation': {'state': 'cpu_parity_passed', 'model_sha256': TRUSTED_SHA256},
-              'offline_carrot_builder_validation': {'mean_ms': 31.93, 'split_frame_ms': {'mean': 157.79}},
+              'offline_carrot_builder_validation': {'state': 'gpu_parity_failed', 'failed_output_count': 2368, 'mean_ms': 31.93, 'split_frame_ms': {'mean': 157.79}},
               'offline_carrot_precision_pair': {'first_frame_left_ms': {'build_left': {'total': 7.1}},
                                                'fp16_on_vs_off': {'add_27': {'max_abs_error': 0.125}}},
               'offline_carrot_left_trace': {'earliest_sampled_mismatch': {'producer': 'node_add_27', 'dtype': 'float32'}},
@@ -386,8 +386,20 @@ async def test_bundle_separates_n16_receipts_and_uses_receiver_for_fuel(request_
     receipt = json.loads(archive.read('14_n16_cpu_parity_summary.json'))
     assert receipt['offline_carrot_precision_pair']['fp16_on_vs_off']['add_27']['max_abs_error'] == 0.125
     assert info['n16_research_synthetic_gpu_verified'] is True and info['n16_research']['failed_frame_output_comparisons'] == 2252
+    assert info['n16_research']['operator_suite']['passed_indices'] == [114]
+    assert info['n16_research']['carrot_failed_frame_output_comparisons'] == 2368
     assert info['n16_research']['short_cpu_trial_record'] == 'cpu_parity_failed' and info['n16_research']['stateful_cpu'] == 'cpu_parity_passed'
     stages = json.loads(archive.read('13_ai_to_physical_hud_six_stage.json'))['steps']
     assert [x['passed'] for x in stages[3:]] == [True, False, False]
     h = json.loads(archive.read('05_hydrogen_gauge_source.json'))
     assert h['source_host'] == 'jetson' and h['can_4e2_bus1_byte4_raw_unverified'] == 83 and h['car_state_percent'] is None
+
+
+def test_panel_gap_only_uses_same_clock_and_interval():
+  from openpilot.selfdrive.carrot.server.features.jetson import panel_gap_context
+  rows = [{'kind': 'snapshot_read_unavailable', 'at_mono': 53.1927, 'clock_generation': 0},
+          {'kind': 'gear_hold_start', 'at_mono': 53.1942, 'clock_generation': 1},
+          {'kind': 'hud_receive_delayed', 'at_mono': 52, 'clock_generation': 0},
+          {'kind': 'panel_write_gap', 'at_mono': 53.2681, 'duration_s': .2545, 'clock_generation': 0, 'mode': 'waiting_data'}]
+  assert panel_gap_context({'events': rows}) == [{'duration_s': .2545, 'end_mono': 53.2681,
+       'mode': 'waiting_data', 'coincident_events': ['snapshot_read_unavailable']}]
