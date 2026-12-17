@@ -451,11 +451,12 @@ def test_native_poll_failure_exits_optional_session_without_ready_loop():
   assert records == [('ready', None)]
 
 
-async def test_ssh_uses_fixed_script_and_collects_chunked_output(api, monkeypatch):
+@pytest.mark.parametrize('action', ['status', 'offroad_system_status', 'carrot_catalog_status'])
+async def test_ssh_uses_fixed_script_and_collects_chunked_output(api, monkeypatch, action):
   output = asyncio.StreamReader()
   error = asyncio.StreamReader()
   output.feed_data(b'{"ok":')
-  output.feed_data(b'true}')
+  output.feed_data(b'true}' + (b' ' * 70000 if action != 'status' else b''))
   output.feed_eof()
   error.feed_eof()
   sent, arguments = [], []
@@ -469,15 +470,18 @@ async def test_ssh_uses_fixed_script_and_collects_chunked_output(api, monkeypatc
     arguments.extend(args)
     return proc
   monkeypatch.setattr(api.asyncio, 'create_subprocess_exec', create)
-  assert await api.ssh_action('registered-jetson', 'status') == {'ok': True}
+  assert await api.ssh_action('registered-jetson', action) == {'ok': True}
   assert 'StrictHostKeyChecking=yes' in arguments and 'BatchMode=yes' in arguments
   import shlex
   assert arguments[-5:-2] == ['registered-jetson', 'python3', '-c']
   assert shlex.split(arguments[-2]) == [api.SSH_PYTHON_BOOTSTRAP]
-  assert arguments[-1] == 'status'
+  assert arguments[-1] == action
+  monkeypatch.setattr(sys, 'path', sys.path.copy())
   assert len(sent) == 1 and sent[0].endswith(api.HELPER.read_bytes())
   namespace = {'__name__': 'embedded_read_only_helper'}
   exec(compile(sent[0], '<ssh-helper>', 'exec'), namespace)
+  if action == 'offroad_system_status':
+    assert sys.path[0] == '/opt/carrot-jetlink/current'
   diagnosis = namespace['build_failure_diagnosis']({'error': 'Error Code 10: Could not find any implementation for node vision/node_conv2d_1 + vision/node_gelu_1'})
   assert diagnosis['category'] == 'conv_gelu_tactic_unavailable'
   assert diagnosis['root_cause_proven'] is False
@@ -596,3 +600,38 @@ def test_jpeg_envelope_without_pillow_does_not_claim_decode(monkeypatch, tmp_pat
   assert result['decoded'] is False
   assert result['camera_rx_stream'] == 'road'
   assert 'Pillow' in result['decode_error']
+
+
+@pytest.mark.parametrize('action', ['carrot_catalog_status', 'offroad_system_status'])
+def test_bounded_diagnostic_preserves_trial_outcome(action):
+  detail = 'x' * (256 << 10)
+  result = {'ok': True, 'recorded_trials': {'3': {'state': 'failed', 'phase': 'engine_build', 'trace': detail}},
+            'comma_research': {'trace': detail} if action == 'offroad_system_status' else {}}
+  if action == 'offroad_system_status':
+    del result['recorded_trials']['3']['trace']
+  wire = manage.encode_diagnostic(action, result)
+  assert len(wire.encode()) < 256 << 10
+  reduced = json.loads(wire)
+  assert reduced['omitted_details'] and reduced['recorded_trials']['3'] == {'state': 'failed', 'phase': 'engine_build'}
+  assert detail not in wire
+
+
+def test_operator_summary_is_read_only_and_does_not_disclose_private_evidence(tmp_path):
+  cache = tmp_path / 'cache'
+  cache.mkdir()
+  path = cache / 'nexo-n16-last-reviewed.json'
+  assert not manage.n16_trial_status(tmp_path)['operator_suite']
+  row = {'source_commit': 'a' * 40, 'suite': 'b' * 24, 'passed_indices': [114], 'last_index': 111,
+         'phase': 'entry_reserve', 'failure_code': 'blocked_memory_start_reserve', 'reused_indices': [114],
+         'private_report': 'not exported'}
+  path.write_text(json.dumps(row))
+  (tmp_path / 'current').mkdir()
+  (tmp_path / 'current/SOURCE_COMMIT').write_text('c' * 40)
+  out = manage.n16_trial_status(tmp_path)
+  result = out['operator_suite']
+  assert result['matches_installation'] is False and result['failure_code'] == 'blocked_memory_start_reserve'
+  assert result['passed_indices'] == [114] and 'private_report' not in result
+  assert result['full_model_equivalence_verified'] is False and out['trial']['state'] == 'not_run'
+  path.rename(cache / 'untrusted')
+  path.symlink_to(cache / 'untrusted')
+  assert not manage.recorded_operator_suite(tmp_path)
