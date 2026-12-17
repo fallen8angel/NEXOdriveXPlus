@@ -1,5 +1,6 @@
 """Parked-only Comma4 NCM experiments. No installation, tuning or model calls."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import inspect
 import json
@@ -9,6 +10,8 @@ from pathlib import Path
 import re
 import select
 import shlex
+import socket
+import sys
 import subprocess
 import time
 
@@ -195,10 +198,38 @@ def child(args):
         proc.kill()
 
 
-def wait_load(proc, seconds, peer=None, ping=None):
-  deadline = time.monotonic() + seconds + 4
+def queue_sample(elapsed):
+  # tc may be slow. Never block the Offroad watchdog on this optional observation.
+  row = {'elapsed_s': round(elapsed, 3)}
+  # Only retain aggregate unacknowledged + unsent bytes for this USB test.
+  local = f"{int.from_bytes(socket.inet_aton(COMMA), sys.byteorder):08X}:"
+  remote = f"{int.from_bytes(socket.inet_aton(JETSON), sys.byteorder):08X}:{int(PORT):04X}"
+  queues = []
+  for line in (read('/proc/net/tcp') or '').splitlines():
+    fields = line.split()
+    if len(fields) >= 5 and fields[1].startswith(local) and fields[2] == remote and fields[3] == '01':
+      queues.append(int(fields[4].split(':')[0], 16))
+  if queues:
+    row['tcp_outstanding_bytes'] = sum(queues)
+  try:
+    text = subprocess.check_output(['tc', '-s', 'qdisc', 'show', 'dev', 'usb0'],
+                                   stderr=subprocess.DEVNULL, text=True, timeout=.35)
+  except (OSError, subprocess.SubprocessError):
+    return row
+  first = text.split('\nqdisc ', 1)[0]
+  match = re.search(r'backlog\s+(\S+)\s+(\d+)p\s+requeues\s+(\d+)', first)
+  if match and ' root ' in first:
+    row.update(backlog=match[1], packets=int(match[2]), requeues=int(match[3]))
+  return row
+
+
+def wait_load(proc, seconds, peer=None, ping=None, sampler=None):
+  started = time.monotonic()
+  deadline = started + seconds + 4
   while True:
     guard()
+    if sampler is not None:
+      sampler(time.monotonic() - started)
     if peer is not None and peer.poll() not in (None, 0):
       raise RuntimeError('SSH observation lost')
     if ping is not None and ping.poll() not in (None, 0):
@@ -213,6 +244,26 @@ def wait_load(proc, seconds, peer=None, ping=None):
   guard()
   if proc.returncode:
     raise RuntimeError('iperf3 failed')
+  return output
+
+
+def paced_load(load, peer, ping, row):
+  futures = []
+
+  def sample(elapsed):
+    if .5 * (len(futures) + 1) <= elapsed < 6 and (not futures or futures[-1].done()):
+      futures.append(worker.submit(queue_sample, elapsed))
+
+  with ThreadPoolExecutor(max_workers=1) as worker:
+    try:
+      output = wait_load(load, 6, peer, ping, sample)
+    except BaseException:
+      # Stop our traffic before waiting on any slow diagnostic subprocess.
+      for proc in (load, ping):
+        if proc.poll() is None:
+          proc.kill()
+      raise
+  row['queue_samples'] = [f.result() for f in futures]
   return output
 
 
@@ -271,6 +322,7 @@ def trial(name, options, identity, partial=None):
     raise ssh.SSHFailure(ssh.classify_failure(auth.stderr, auth.returncode, direction='comma_to_jetson'))
   guard()
   require_usb_route('usb0')
+  row = partial if partial is not None else {}
   with child(cmd) as peer:
     read_peer(peer, ready=True, timeout=12)
     before = snapshot('usb0')
@@ -278,11 +330,13 @@ def trial(name, options, identity, partial=None):
     guard()
     args = ['iperf3', '-c', JETSON, '-B', COMMA, '-p', PORT, '-t', '6', '-J', *options]
     with child(['ping', '-n', '-I', 'usb0', '-i', '0.25', '-c', '21', '-W', '1', JETSON]) as ping, child(args) as load:
-      data = json.loads(wait_load(load, 6, peer, ping))
+      if name in ('paced16', 'paced30'):
+        data = json.loads(paced_load(load, peer, ping, row))
+      else:
+        data = json.loads(wait_load(load, 6, peer, ping))
       output = ping.communicate(timeout=2)[0]
       if ping.returncode:
         raise RuntimeError('ping failed')
-    row = partial if partial is not None else {}
     row.update(case=name, **metrics(data, output))
     row['comma'] = summarize(before, snapshot('usb0'))
     config, first, last = read_peer(peer)
@@ -291,7 +345,11 @@ def trial(name, options, identity, partial=None):
   return dict(row, jetson=summarize(first, last), jetson_settings=config)
 
 
-def cases(matrix, repeats):
+def cases(matrix, repeats, queue_test=False):
+  if queue_test:
+    if matrix or repeats:
+      raise ValueError('queue test must run alone')
+    return [(f'paced{rate}', ['-l', '16K', '-b', f'{rate}M']) for rate in (16, 30)]
   tests = [('forward', []), ('mss700', ['-M', '700'])]
   if matrix:
     tests.extend([('forward4', ['-P', '4']), ('reverse', ['-R']), ('reverse4', ['-R', '-P', '4'])])
@@ -313,7 +371,7 @@ def run(args, report):
       raise ValueError('incomplete baseline')
     for row in old['trials']:
       previous.setdefault(row['case'], row)
-  for name, options in cases(args.matrix, args.repeat):
+  for name, options in cases(args.matrix, args.repeat, args.queue_test):
     report['partial_trial'] = {'case': name}
     row = trial(name, options, args.identity, report['partial_trial'])
     del report['partial_trial']
@@ -324,17 +382,21 @@ def run(args, report):
                        'loss_pct_points': row['ping_loss_pct'] - old['ping_loss_pct']}
       if all(type(r.get('retransmits')) is int for r in (row, old)):
         row['change']['retransmits'] = row['retransmits'] - old['retransmits']
+    if args.queue_test and not any('packets' in x for x in row['queue_samples']):
+      raise RuntimeError('no readable root queue samples')
     if row['ping_loss_pct'] or any(row[side]['delta'][key] for side in ('comma', 'jetson')
                                   for key in ('rx_errors', 'tx_errors', 'rx_dropped', 'tx_dropped')):
       raise RuntimeError('loss, errors or drops observed')
-  first, small = report['trials'][:2]
-  report['mss700_rate_ratio'] = small['mbps'] / first['mbps']
+  if not args.queue_test:
+    first, small = report['trials'][:2]
+    report['mss700_rate_ratio'] = small['mbps'] / first['mbps']
   report['status'] = 'complete'
 
 
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--parked-no-research', required=True, action='store_true')
+  parser.add_argument('--queue-test', action='store_true')
   parser.add_argument('--matrix', action='store_true')
   parser.add_argument('--repeat', type=int, choices=range(61), default=0, metavar='0..60')
   parser.add_argument('--baseline', type=Path)

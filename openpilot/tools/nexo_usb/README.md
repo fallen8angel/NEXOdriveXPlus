@@ -49,3 +49,15 @@ NEXO의 ncm_transport.require_usb_route, bench_pressure.driver_evidence, ncm_rx_
 이전 2fa11c2에서는 로컬 iperf3가 끝난 뒤 peer.communicate()가 SSH 입력을 닫아, 원격 서버가 종료를 확인하기 전에 연결 종료로 판정할 수 있었습니다. 이제 SSH 입력을 열어 둔 채 최대 7초 동안 출력 파이프를 비우고 종료 상태를 확인합니다. 원격의 20초 제한과 연결 종료 시 중단 동작은 유지합니다. 수신 실패 시 확보한 로컬 결과는 partial_trial에 남으며 기준 비교에는 사용할 수 없습니다. tcp_mss_source의 requested는 iperf3에 요청한 값이며 control_default는 제어 소켓의 기본값입니다. 실제 전송된 모든 세그먼트의 크기를 뜻하지 않습니다.
 
 로컬 Linux에서 iperf3 3.16의 일회용 서버와 클라이언트를 사용했습니다. SSH는 로컬 파이프로, USB 경로는 루프백으로 대체하고 ping 출력은 모의했습니다. 22Mbps로 제한한 조건에서 이전 버전의 연결 종료 오류를 재현하고 수정 후 기본 및 MSS 700 두 구간의 보고서 수신을 확인했습니다. 실제 장치의 대역폭 측정은 별도로 필요합니다.
+
+## 부하 중 송신 대기 구간 분리
+
+연구 커밋 1295b10의 실장치 로그에서 기본 MSS와 MSS 700 요청의 수신 처리량은 각각 22.182와 20.919Mbps였습니다. Jetson의 수신 패킷은 12,271개에서 24,191개로 늘었고 수신 NTB는 1,422개와 1,416개였습니다. NTB당 약 12.8kB가 전달됐습니다. 콤마4 qdisc 재큐잉은 969회와 925회 증가했고 양쪽의 오류, 드롭 및 TCP 재전송은 각 구간 0회였습니다. 부하 시 평균 ping은 85.944ms와 85.459ms였습니다. 전후 backlog가 모두 0이어도 부하 중 쌓인 양은 알 수 없습니다. Jetson의 tx_reason_timeout은 역방향 집계 통계입니다. Linux v4.9 u_ether.c의 tx_complete는 요청 완료마다 tx_packets를 증가시키므로 이 값을 Ethernet 패킷 수로 간주하지 마세요.
+
+기존 정차 및 연구 보호 조건에서만 다음 검사를 실행해 주세요.
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.probe --parked-no-research --queue-test
+```
+
+기존 MSS 시험을 건너뛰고 TCP 쓰기를 16KiB로 고정해 iperf3의 해당 송신 프로세스에만 16Mbps와 30Mbps를 각각 6초간 요청합니다. 목표 속도는 송신 요청값이며 실제 수신 속도는 mbps로 확인합니다. 약 0.5초마다 콤마4 usb0의 root qdisc backlog 및 재큐잉과 이 테스트 목적지의 연결된 IPv4 TCP 소켓 송신 대기 바이트 합계를 수집합니다. TCP 값에는 전송 후 ACK 대기 중인 데이터도 포함되므로 qdisc와 더하지 마세요. 권한 부족으로 읽지 못한 값은 누락으로 처리합니다. 짧은 대기 현상은 표본 사이에 빠질 수 있습니다. 부하를 높였을 때 지속적인 backlog와 RTT 증가가 함께 나타나는지 확인해 주세요. 이 결과만으로 DWC3 완료 지연이나 USB 요청 부족을 확정할 수 없습니다. 본 검사는 qmult, tc, sysctl 및 실제 Jetlink 송신 경로를 변경하지 않습니다.

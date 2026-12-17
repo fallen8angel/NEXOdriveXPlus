@@ -89,7 +89,7 @@ def test_cases_and_comparison(tmp_path, monkeypatch):
   assert len(p.cases(True, 60)) == 65
   baseline = tmp_path / 'old.json'
   baseline.write_text(json.dumps(dict(status='complete', trials=[dict(case='forward', mbps=20, ping_ms={'avg': 3}, ping_loss_pct=0)])))
-  args = SimpleNamespace(matrix=False, repeat=0, baseline=baseline, identity=None)
+  args = SimpleNamespace(queue_test=False, matrix=False, repeat=0, baseline=baseline, identity=None)
   monkeypatch.setattr(p, 'guard', lambda: None)
   monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
   monkeypatch.setattr(p, 'settings', lambda _: {})
@@ -213,3 +213,33 @@ def test_partial_iperf_retained_on_remote_exit(monkeypatch):
     p.trial('mss700', ['-M', '700'], None, partial)
   assert partial['tcp_mss'] == 700 and partial['tcp_mss_source'] == 'requested'
   assert partial['mbps'] == 22 and partial['comma']['root_requeues_delta'] == 7 and 'jetson' not in partial
+
+
+def test_queue_test_is_separate():
+  assert p.cases(False, 0, True) == [('paced16', ['-l', '16K', '-b', '16M']), ('paced30', ['-l', '16K', '-b', '30M'])]
+  for matrix, repeat in [(True, 0), (False, 1)]:
+    with pytest.raises(ValueError):
+      p.cases(matrix, repeat, True)
+
+
+def test_queue_sample(monkeypatch):
+  peer = f'FA64A8C0:{int(p.PORT):04X}'
+  monkeypatch.setattr(p, 'read', lambda _: f'1: 7F64A8C0:AAA1 {peer} 01 00010000:0\n2: 7F64A8C0:AAA2 {peer} 01 0000000A:0\n' +
+                      f'3: 7F64A8C0:AAA3 {peer} 06 00020000:0\n4: 7F64A8C0:AAA4 0100007F:FFFF 01 FFFFFFFF:0')
+  monkeypatch.setattr(p.subprocess, 'check_output', lambda *a, **kw: 'qdisc pfifo_fast 0: root refcnt 2\n backlog 200Kb 128p requeues 9713')
+  assert p.queue_sample(.5) == {'elapsed_s': .5, 'packets': 128, 'backlog': '200Kb', 'requeues': 9713,
+                                'tcp_outstanding_bytes': 65546}
+  monkeypatch.setattr(p, 'read', lambda _: None)
+  monkeypatch.setattr(p.subprocess, 'check_output', lambda *a, **kw: 'not available')
+  assert p.queue_sample(1) == {'elapsed_s': 1}
+
+
+def test_paced_abort_cleans_up(monkeypatch):
+  def fail():
+    raise RuntimeError('onroad')
+  monkeypatch.setattr(p, 'guard', fail)
+  args = [sys.executable, '-c', 'import time; time.sleep(5)']
+  with p.child(args) as load, p.child(args) as ping:
+    with pytest.raises(RuntimeError, match='onroad'):
+      p.paced_load(load, None, ping, {})
+    assert load.wait(timeout=1) != 0 and ping.wait(timeout=1) != 0
