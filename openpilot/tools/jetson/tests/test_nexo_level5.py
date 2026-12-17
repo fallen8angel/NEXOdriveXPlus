@@ -1,0 +1,228 @@
+"""No CUDA, vehicle, remote system, or engine builds."""
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from openpilot.tools.jetson import prepare_engine, ssh_preflight
+from openpilot.tools.nexo_usb import level5, probe
+
+
+def write(path, obj):
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps(obj))
+
+
+@pytest.fixture
+def saved(tmp_path):
+  stage = tmp_path / 'cache/nexo-experiment-2019'
+  trial = stage / level5.TRIAL
+  trial.mkdir(parents=True)
+  graph = stage / 'models/native_fp16.onnx'
+  graph.parent.mkdir()
+  graph.write_bytes(b'TEST GRAPH')
+  plan = trial / 'experiment.plan'
+  plan.write_bytes(b'TEST PLAN')
+  row = dict(name=level5.TRIAL, state='gpu_synthetic_passed', full_model=True, arithmetic_rewrite=False,
+             fp16_flag=True, optimization_level=5, measured_runs=20, production_cache_published=False,
+             vehicle_approved=False, onnx=str(graph), sha256=prepare_engine.digest(graph), plan_sha256=prepare_engine.digest(plan))
+  runtime = dict(device='Orin-sm87', trt_version='10.3.0')
+  write(stage / 'result.json', dict(runtime, state='passed', phase='experiment_matrix', trials=[row],
+                                   model_sha256=level5.MODEL, production_cache_published=False, driving_activation_performed=False))
+  write(trial / 'experiment.json', dict(runtime, source_model_sha256=level5.MODEL, backend='trt', fp16=True, experiment_only=True,
+                                       strongly_typed=False, onnx=graph.name, optimization_level=5))
+  write(trial / 'result.json', row)
+  return trial, graph, plan
+
+
+def test_shared_parser_bytes(tmp_path, saved):
+  _, graph, plan = saved
+  assert level5.artifacts(tmp_path) == (graph, plan, prepare_engine.digest(graph), prepare_engine.digest(plan))
+
+
+@pytest.mark.parametrize('kind', ['plan', 'graph', 'symlink', 'duplicate', 'old_model', 'wrong_level', 'different_device', 'trial'])
+def test_wrong_identity_never_loads(tmp_path, saved, kind):
+  trial, graph, plan = saved
+  if kind == 'plan':
+    plan.write_bytes(b'changed')
+  elif kind == 'graph':
+    graph.write_bytes(b'changed')
+  elif kind == 'symlink':
+    graph.rename(tmp_path / 'elsewhere')
+    graph.symlink_to(tmp_path / 'elsewhere')
+  elif kind == 'duplicate':
+    write(tmp_path / 'cache/nexo-experiment-2' / level5.TRIAL / plan.name, {})
+  else:
+    path = trial / ('result.json' if kind == 'trial' else 'experiment.json')
+    obj = json.loads(path.read_text())
+    obj.update({'old_model': {'source_model_sha256': 'x'}, 'wrong_level': {'optimization_level': 3},
+                'different_device': {'device': 'other'}, 'trial': {'arithmetic_rewrite': True}}[kind])
+    write(path, obj)
+  with pytest.raises(ValueError):
+    level5.artifacts(tmp_path)
+
+
+@pytest.fixture
+def spec(monkeypatch):
+  root = os.environ.get('CARROT_JETSON')
+  if not root:
+    pytest.skip('requires pinned Jetlink')
+  monkeypatch.syspath_prepend(str(Path(root) / 'third_party/jetlink'))
+  from jetlink.spec import spec_from_onnx
+  return spec_from_onnx(str(Path(__file__).resolve().parents[4] / prepare_engine.MODEL), frame_skip=4)
+
+
+class Reference:
+  evidence = {}
+  def run(self, feeds):
+    import numpy as np
+    return {'outputs': np.zeros((1, 2576), np.float16)}
+
+
+def test_feedback_is_independent_and_keeps_first_failure(spec):
+  seen = []
+  def simulated(feeds):
+    seen.append(feeds['features_buffer'].max())
+    result = Reference().run(feeds)
+    if len(seen) == 2:
+      result['outputs'][0, 1064] = .02
+    return result
+  result = level5.recurrent(spec, Reference(), simulated)
+  assert result['first_failed_frame'] == 2 and not result['passed']
+  assert result['max_abs_error']['hidden_state'] > .005 and len(seen) == 140 and max(seen) > .005
+
+
+class Simulated:
+  graph_exec = None
+  def __init__(self, spec, delta):
+    import numpy as np
+    self.inputs = {k: np.zeros(shape, np.float16) for k, shape in spec.input_shapes.items()}
+    self.delta = delta
+  def host_input(self, name):
+    return self.inputs[name]
+  def load_inputs(self, values):
+    for key, value in values.items():
+      self.inputs[key][...] = value
+  def warm(self):
+    pass
+  def run(self):
+    out = Reference().run(None)
+    out['outputs'][0, 100] = self.delta
+    return out
+  run_without_graph = run
+
+
+@pytest.mark.parametrize('delta', [0., .02])
+def test_static_gate_and_real_policy_queues(delta, spec):
+  contract = {'inputs': [{'name': k, 'shape': list(v), 'dtype': 'UINT8' if k in ('img', 'big_img') else 'FLOAT16'}
+                         for k, v in spec.input_shapes.items()]}
+  result = level5.screen(spec, Simulated(spec, delta), Reference(), Reference(), contract)
+  assert level5.verify_result(result) == result
+  if delta:
+    assert result['status'] == 'accuracy_rejected' and 'recurrent' not in result
+  else:
+    assert result['status'] == 'synthetic_passed' and result['recurrent']['frames'] == 140
+    result['recurrent']['max_abs_error']['outputs'] = .006
+    with pytest.raises(ValueError):
+      level5.verify_result(result)
+
+
+def test_cli_requires_both_confirmations(monkeypatch):
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research'])
+  monkeypatch.setattr(level5, 'client', lambda: pytest.fail('unconfirmed validation'))
+  with pytest.raises(SystemExit):
+    level5.main()
+
+
+def test_offroad_block_before_ssh(monkeypatch):
+  monkeypatch.setattr(probe, 'guard', lambda: (_ for _ in ()).throw(RuntimeError('onroad')))
+  monkeypatch.setattr(probe, 'ssh_command', lambda _: pytest.fail('unexpected command'))
+  with pytest.raises(RuntimeError, match='onroad'):
+    level5.client()
+
+
+def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch):
+  if Path('/etc/nv_tegra_release').exists():
+    pytest.skip('non-Jetson only')
+  child = probe.child
+  def local(command):
+    args = shlex.split(command[-1])
+    assert args[1:4] == ['-I', '-B', '-c']
+    assert 'def client()' not in args[-1]
+    return child([sys.executable, *args[1:]])
+  monkeypatch.setattr(probe, 'guard', lambda: None)
+  monkeypatch.setattr(probe, 'require_usb_route', lambda _: None)
+  monkeypatch.setattr(probe, 'ssh_command', lambda _: ['fake-ssh'])
+  monkeypatch.setattr(probe, 'child', local)
+  assert level5.client()['error'] == 'Jetson required'
+
+
+@pytest.mark.parametrize('mode', ['ok', 'denied', 'low_ram', 'disconnect', 'runtime_floor', 'changed_config'])
+def test_guarded_supervisor(tmp_path, mode):
+  # The Jetson SSH helper runs in a fresh Python interpreter before NumPy or CUDA imports.
+  subprocess.run([sys.executable, '-B', '-m', 'openpilot.tools.jetson.tests.test_nexo_level5', str(tmp_path), mode],
+                 check=True, timeout=30, cwd=Path(__file__).resolve().parents[4])
+
+
+def exercise_supervisor(tmp_path, monkeypatch, mode):
+  from openpilot.tools.jetson import carrot_external_stage, nexo_n16_candidate_supervisor as supervisor, nexo_n16_trt_trial
+  from openpilot.tools.jetson import nexo_n16_upstream_audit as audit
+  monkeypatch.setattr(level5, 'ROOT', tmp_path)
+  release = tmp_path / 'current'
+  release.mkdir()
+  config = tmp_path / 'config'
+  config.write_bytes(b'test')
+  monkeypatch.setattr(carrot_external_stage, 'protected_data', lambda _: None)
+  monkeypatch.setattr(nexo_n16_trt_trial, 'verify_whole_vendor', lambda _: None)
+  monkeypatch.setattr(audit, 'read_bounded', lambda path: path.name)
+  monkeypatch.setattr(audit, 'blob_id', lambda name: {'queues.py': '87095fc02fe557628f18493ac02100295a05e9c2',
+                                                     'spec.py': '97e6f48449b34fb8527df20ca5cb4b72f4520221'}[name])
+  monkeypatch.setattr(ssh_preflight, 'probe', lambda *a, **kw: dict(ok=True, offroad_allowed=mode != 'denied', client={'port': 22}))
+  monkeypatch.setattr(supervisor, 'POLL_S', .01)
+  monkeypatch.setattr(level5.shutil, 'disk_usage', lambda _: SimpleNamespace(free=10 << 30))
+  calls = []
+  def sample():
+    calls.append(1)
+    if mode == 'changed_config' and len(calls) == 3:
+      config.write_bytes(b'changed')
+    return 0 if mode == 'low_ram' or (len(calls) >= 3 and mode == 'runtime_floor') else supervisor.START_MIN
+  monkeypatch.setattr(supervisor, 'available', sample)
+  monkeypatch.setattr(level5.select, 'select', lambda *a: ([0] if mode == 'disconnect' else [], [], []))
+  monkeypatch.setattr(level5, 'validate', lambda *_: {'status': 'simulated'})
+  lockfile = tmp_path / 'lock'
+  lockfile.touch()
+  with lockfile.open('rb') as lock:
+    if mode == 'ok':
+      assert level5.watch(release, config, b'test', lock)['status'] == 'simulated'
+    else:
+      with pytest.raises((ValueError, RuntimeError)):
+        level5.watch(release, config, b'test', lock)
+
+
+def test_busy_engine_lock_preserves_other_research(tmp_path, monkeypatch):
+  import fcntl
+  real = Path.is_file
+  monkeypatch.setattr(Path, 'is_file', lambda p: str(p) == '/etc/nv_tegra_release' or real(p))
+  monkeypatch.setattr(level5, 'ROOT', tmp_path)
+  monkeypatch.setattr(sys, 'path', sys.path.copy())
+  (tmp_path / 'current').mkdir()
+  write(tmp_path / 'updates/nexo-ncm.json', {'display_only': True, 'transport': 'ncm-tcp', 'model_sha256': level5.MODEL})
+  lock = tmp_path / 'cache/nexo-engine-preparation.lock'
+  lock.parent.mkdir()
+  lock.write_text('existing lock')
+  monkeypatch.setattr(level5, 'watch', lambda *a: pytest.fail('started other worker'))
+  with lock.open('rb') as f:
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with pytest.raises(RuntimeError, match='research active'):
+      level5.host()
+  assert lock.read_text() == 'existing lock'
+
+
+if __name__ == '__main__':
+  with pytest.MonkeyPatch.context() as patch:
+    exercise_supervisor(Path(sys.argv[1]), patch, sys.argv[2])
