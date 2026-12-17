@@ -162,7 +162,49 @@ def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch):
   assert level5.client()['error'] == 'Jetson required'
 
 
-@pytest.mark.parametrize('mode', ['ok', 'denied', 'low_ram', 'disconnect', 'runtime_floor', 'changed_config'])
+def bench_identity(root):
+  key = root / 'cache/nexo-ai-ssh/id_ed25519'
+  key.parent.mkdir(parents=True)
+  key.touch(mode=0o600)
+  return key
+
+
+@pytest.mark.parametrize('kind', ['missing', 'linked', 'insecure', 'auth_denied', 'ok'])
+def test_reverse_preflight_uses_only_bench_identity(tmp_path, monkeypatch, kind):
+  monkeypatch.setattr(level5, 'ROOT', tmp_path)
+  key = bench_identity(tmp_path)
+  if kind == 'missing':
+    key.unlink()
+  elif kind == 'linked':
+    key.rename(tmp_path / 'other')
+    key.symlink_to(tmp_path / 'other')
+  elif kind == 'insecure':
+    key.chmod(0o644)
+  connections = []
+  def run(args, **kwargs):
+    assert 'StrictHostKeyChecking=yes' in args and 'IdentitiesOnly=yes' in args
+    assert args[args.index('-i') + 1] == str(key) and 'comma@192.168.100.127' in args
+    if '-G' in args:
+      return SimpleNamespace(returncode=0, stdout='hostname 192.168.100.127\nuser comma\nport 2222')
+    connections.append(args)
+    if kind == 'auth_denied':
+      return SimpleNamespace(returncode=255, stderr='Permission denied (publickey).')
+    return SimpleNamespace(returncode=0, stdout=json.dumps(dict(IsOffroad='1', IsOnroad='0', JetlinkEnabled=False)))
+  monkeypatch.setattr(ssh_preflight, 'ncm_check', lambda _: {'ok': True})
+  monkeypatch.setattr(ssh_preflight.subprocess, 'run', run)
+  if kind == 'ok':
+    assert level5.reverse_offroad() == 2222
+    assert level5.reverse_offroad(2222) == 2222
+    assert connections[1][connections[1].index('-p') + 1] == '2222'
+  else:
+    reason = {'auth_denied': 'SSH_AUTH_DENIED', 'insecure': 'SSH_KEY_UNREADABLE'}.get(kind, 'missing or linked')
+    with pytest.raises(ValueError, match=reason):
+      level5.reverse_offroad()
+    assert len(connections) == int(kind == 'auth_denied')
+  assert not (tmp_path / 'cache/nexo-comma-ssh-preflight.json').exists()
+
+
+@pytest.mark.parametrize('mode', ['ok', 'denied', 'live_denied', 'final_denied', 'low_ram', 'disconnect', 'runtime_floor', 'changed_config'])
 def test_guarded_supervisor(tmp_path, mode):
   # The Jetson SSH helper runs in a fresh Python interpreter before NumPy or CUDA imports.
   subprocess.run([sys.executable, '-B', '-m', 'openpilot.tools.jetson.tests.test_nexo_level5', str(tmp_path), mode],
@@ -182,7 +224,16 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
   monkeypatch.setattr(audit, 'read_bounded', lambda path: path.name)
   monkeypatch.setattr(audit, 'blob_id', lambda name: {'queues.py': '87095fc02fe557628f18493ac02100295a05e9c2',
                                                      'spec.py': '97e6f48449b34fb8527df20ca5cb4b72f4520221'}[name])
-  monkeypatch.setattr(ssh_preflight, 'probe', lambda *a, **kw: dict(ok=True, offroad_allowed=mode != 'denied', client={'port': 22}))
+  key = bench_identity(tmp_path)
+  ports = []
+  def reverse(target, identity_file, *, live_port):
+    assert target == 'comma@192.168.100.127' and identity_file == str(key)
+    ports.append(live_port)
+    if live_port is not None and mode in ('live_denied', 'final_denied'):
+      return dict(ok=False, code='SSH_AUTH_DENIED')
+    return dict(ok=True, offroad_allowed=mode != 'denied', client={'port': 2222})
+  monkeypatch.setattr(ssh_preflight, 'probe', reverse)
+  monkeypatch.setattr(supervisor, 'GUARD_INTERVAL_S', .01 if mode == 'live_denied' else 60)
   monkeypatch.setattr(supervisor, 'POLL_S', .01)
   monkeypatch.setattr(level5.shutil, 'disk_usage', lambda _: SimpleNamespace(free=10 << 30))
   calls = []
@@ -193,12 +244,21 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
     return 0 if mode == 'low_ram' or (len(calls) >= 3 and mode == 'runtime_floor') else supervisor.START_MIN
   monkeypatch.setattr(supervisor, 'available', sample)
   monkeypatch.setattr(level5.select, 'select', lambda *a: ([0] if mode == 'disconnect' else [], [], []))
-  monkeypatch.setattr(level5, 'validate', lambda *_: {'status': 'simulated'})
+  def simulated(*args):
+    if mode == 'live_denied':
+      level5.time.sleep(2)
+    return {'status': 'simulated'}
+  monkeypatch.setattr(level5, 'validate', simulated)
   lockfile = tmp_path / 'lock'
   lockfile.touch()
   with lockfile.open('rb') as lock:
     if mode == 'ok':
       assert level5.watch(release, config, b'test', lock)['status'] == 'simulated'
+      assert ports == [None, 2222]
+    elif mode in ('live_denied', 'final_denied'):
+      with pytest.raises(ValueError, match='SSH_AUTH_DENIED'):
+        level5.watch(release, config, b'test', lock)
+      assert ports == [None, 2222]
     else:
       with pytest.raises((ValueError, RuntimeError)):
         level5.watch(release, config, b'test', lock)

@@ -24,6 +24,23 @@ TensorRT 10.3.0, Orin-sm87에서 기본 FP16의 전체 SHA가 일치합니다. �
 python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench
 ```
 
+### 역방향 SSH 확인
+
+기존 `b738ecc1`에서 관측된 `SSH_NO_IDENTITY`는 Jetson에서 콤마4에 접속할 때 인증이 거절되고 기본 키와 SSH 에이전트를 확인하지 못했다는 뜻입니다. 당시 수준 5 검증기는 기존 시험용 키 경로를 누락했습니다. 이 결과만으로 전용 키의 유무나 GPU의 성능을 판정할 수 없습니다.
+
+수정본은 NEXO `fd2873d0`의 `nexo_n16_display_bench.py`에서 사용하는 Jetson 내부 경로 `/opt/carrot-jetlink/cache/nexo-ai-ssh/id_ed25519`를 `ssh_preflight.probe`에 지정합니다. 최초 확인, 주기적 확인, 종료 확인 모두 같은 키를 지정하고 최초 확인에서 검증한 포트를 재사용합니다. 기존 호스트 키 검증과 Offroad 및 외장 추론 비활성 조건을 유지합니다. 별도 키를 만들거나 전송하지 않으며 SSH 진단 파일을 저장하지 않습니다.
+
+| 중단 메시지 | 확인할 사항 |
+|---|---|
+| `missing or linked bench identity` | Jetson 실행 계정에서 지정한 경로가 일반 파일인지, 경로에 심볼릭 링크가 있는지 확인합니다. |
+| `SSH_KEY_UNREADABLE` | 기존 시험용 키의 읽기 권한과 그룹 및 기타 사용자 접근 권한을 확인합니다. |
+| `SSH_AUTH_DENIED` | 콤마4에 기존 시험용 공개키가 승인되어 있는지 확인합니다. |
+| `Offroad or AI state denied` | 인증 후 콤마4의 Offroad 및 외장 추론 비활성 조건을 확인합니다. |
+
+검증을 위해 보호 설정을 해제하거나 개인키를 공유하지 마십시오. 결과를 전달할 때는 출력된 JSON만 사용하십시오.
+
+### 검증 절차
+
 - 콤마4에서 기존 SSH를 통해 설치된 Jetson 가상환경에 검증 코드만 전달합니다. 카메라와 차량 제어를 사용하지 않으며 5599번 세션에 연결하지 않습니다. 엔진 생성, 설정 변경, 서비스 재시작, 운영 캐시 쓰기, 후보 등록 및 배포를 수행하지 않습니다.
 - 기존 공유 잠금이 사용 중이거나 보호 조건을 만족하지 못하면 중단합니다. 기존 감독기의 시작 가용 메모리 6.5GiB와 실행 중 하한 2GiB를 적용합니다. 별도 프로세스에서 최대 480초간 검증합니다. 세션 종료, 설치 변경, Offroad 확인 실패, 메모리 부족 시 해당 검증만 종료합니다. 기존 N16 시험을 중단하거나 임의로 메모리를 회수하지 마십시오.
 - 기존 수준 5 시험이 정확히 하나여야 합니다. 원본과 보관된 입력 변환 그래프의 동일성, 엔진 해시, 별도 시험 결과와 상위 기록의 일치, 공급사 코드와 장치 ABI, 입력·출력 규격을 검사합니다. 엔진은 기존 격리 시험 디렉터리에서만 불러옵니다.
@@ -32,6 +49,7 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 
 ## 출처 및 호환성
 
+- 당근 원본과 당근젯슨의 `docs/JETSON-SSH.md`는 동일한 blob `5cbb93ff623b3fe9f5756e53060b324e878ac56d`이며 PC에서 Jetson에 접속하는 절차를 설명합니다. Jetson에서 콤마4의 상태를 확인하는 코드는 엑스플러스의 `openpilot/tools/jetson/nexo_n16_display_bench.py`와 `ssh_preflight.py`를 참고했습니다. 설치된 모듈과 N16 소스는 변경하지 않습니다.
 - ajouatom/openpilot carrot-wip `d572736421ec8c156ba3fda195bde73468c9679a`의 third_party/jetlink/jetlink/queues.py와 server/backends/trt/build.py를 확인했습니다. 기존 NEXO 입력 계약에 맞는 PolicyQueues를 유지했습니다.
 - ajouatom/carrot-jetson 및 fallen8angel/carrot-jetson main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 설치된 Jetlink를 사용합니다. queues.py blob `87095fc02fe557628f18493ac02100295a05e9c2`, spec.py `97e6f48449b34fb8527df20ca5cb4b72f4520221`와 기존 verify_whole_vendor가 검증하는 공급사 파일을 확인합니다. 당근 원본과 해당 고정 버전 모두 빌더 설정에 builder_optimization_level을 전달합니다.
 - 기존 NEXO의 engine_candidates, model_accuracy, trt_observation, onnx_inputs, ssh_preflight와 독립 연구 감독 기능을 호출합니다. 기존 MIT 고지는 openpilot/tools/jetson/LICENSE.jetlink에 유지합니다. 공급사 소스와 엔진을 복사하거나 교체하지 않습니다.

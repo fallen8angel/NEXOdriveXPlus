@@ -180,8 +180,21 @@ def worker(parent, release, out):
   out.send_bytes(json.dumps(report, allow_nan=False).encode())
 
 
+def reverse_offroad(live_port=None):
+  """Use the same Jetson-local identity as the NEXO display bench, without saving diagnostics."""
+  from openpilot.tools.jetson import ssh_preflight
+  identity = ROOT / 'cache/nexo-ai-ssh/id_ed25519'
+  require(identity.resolve() == identity and identity.is_file(), 'Reverse Offroad check: missing or linked bench identity')
+  reply = ssh_preflight.probe('comma@192.168.100.127', str(identity), live_port=live_port)
+  require(reply.get('ok') is True, 'Reverse Offroad check: ' + str(reply.get('code')))
+  require(reply.get('offroad_allowed') is True, 'Reverse Offroad check: Offroad or AI state denied')
+  port = reply['client']['port'] if live_port is None else live_port
+  require(type(port) is int and 1 <= port <= 65535, 'Invalid reverse SSH port')
+  return port
+
+
 def watch(release, config, config_bytes, lock):
-  from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor, ssh_preflight
+  from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
   from openpilot.tools.jetson.carrot_external_stage import protected_data
   from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
   from openpilot.tools.jetson.nexo_n16_upstream_audit import VENDOR, blob_id, read_bounded
@@ -190,15 +203,19 @@ def watch(release, config, config_bytes, lock):
   for name, blob in (('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
                      ('spec.py', '97e6f48449b34fb8527df20ca5cb4b72f4520221')):
     require(blob_id(read_bounded(release / VENDOR / name)) == blob, 'Unexpected Carrot queue or contract source')
-  target = 'comma@192.168.100.127'
-  initial = ssh_preflight.probe(target)
-  require(initial.get('ok') is True and initial.get('offroad_allowed') is True, 'Reverse Offroad check: ' + str(initial.get('code')))
+  port = reverse_offroad()
   first_check = time.monotonic()
+  refresh_error = None
   def refresh():
+    nonlocal refresh_error
     if lease.thread is None:
       return time.monotonic() - first_check < 2
-    reply = ssh_preflight.probe(target, live_port=initial['client']['port'])
-    return reply.get('ok') is True and reply.get('offroad_allowed') is True
+    try:
+      reverse_offroad(port)
+      return True
+    except Exception as exc:
+      refresh_error = exc
+      return False
   lease = supervisor.GuardLease(refresh)
   # Fork the single-threaded, CUDA-free supervisor before starting its SSH refresh thread.
   require(len(os.listdir('/proc/self/task')) == 1 and 'tensorrt' not in sys.modules, 'Clean supervisor required')
@@ -225,7 +242,10 @@ def watch(release, config, config_bytes, lock):
       result = json.loads(rx.recv_bytes(4096))
     finally:
       require(lease.close(), 'Offroad monitor did not close')
-  require(refresh() and (ROOT / 'current').resolve() == release and config.read_bytes() == config_bytes,
+      if refresh_error is not None:
+        raise refresh_error
+  reverse_offroad(port)
+  require((ROOT / 'current').resolve() == release and config.read_bytes() == config_bytes,
           'Final Offroad or installation check failed')
   return dict(result, minimum_available_bytes=monitor['minimum_available_bytes'])
 
