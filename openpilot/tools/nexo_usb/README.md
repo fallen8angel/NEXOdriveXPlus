@@ -43,3 +43,9 @@ NEXO의 ncm_transport.require_usb_route, bench_pressure.driver_evidence, ncm_rx_
 7000 관리 서버의 jetson.py와 같은 순서로 NEXO_JETSON_SSH_TARGET, /data/carrot/jetson-management.json의 ssh_target, 기본 jetlink@192.168.100.250을 확인합니다. 기존 SSH 설정과 키 경로를 사용하며 ssh -G 결과가 192.168.100.250인 경우에만 해당 주소로 직접 연결합니다. 각 구간의 서버 실행 전에 true 명령으로 인증을 확인합니다. SSH_HOST_KEY_UNKNOWN이면 신뢰할 수 있는 Jetson 로컬 콘솔에서 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub로 지문을 확인하고 기존 SSH 대상에 대해 지문을 대조해 주세요. SSH_HOST_KEY_CHANGED이면 즉시 중단하고 장치 신원을 확인해 주세요. 자동 등록, 기존 키 삭제 및 검증 우회는 수행하지 않습니다.
 
 콤마4의 보고된 4.9.103과 가까운 공개 Linux v4.9 drivers/usb/gadget/function/u_ether.c 94–103행에서 SuperSpeed와 qmult 5의 요청 수 계산값은 10입니다. 531–544행은 요청 부족 시 NETDEV_TX_BUSY 반환 또는 송신 큐 정지를 처리하고, 590–610행은 usb_ep_queue 오류 등에서 tx_dropped를 증가시킵니다. 실제 공급사 커널의 할당 수와 드롭 원인은 확인되지 않았습니다. root_requeues_delta는 구간 전후 tc의 첫 qdisc 재큐잉 횟수 차이입니다. tx_dropped와는 별개의 지표이며 두 누적값을 패킷 손실률로 환산하지 마세요.
+
+## 결과 수신 중 연결 유지
+
+이전 2fa11c2에서는 로컬 iperf3가 끝난 뒤 peer.communicate()가 SSH 입력을 닫아, 원격 서버가 종료를 확인하기 전에 연결 종료로 판정할 수 있었습니다. 이제 SSH 입력을 열어 둔 채 최대 7초 동안 출력 파이프를 비우고 종료 상태를 확인합니다. 원격의 20초 제한과 연결 종료 시 중단 동작은 유지합니다. 수신 실패 시 확보한 로컬 결과는 partial_trial에 남으며 기준 비교에는 사용할 수 없습니다. tcp_mss_source의 requested는 iperf3에 요청한 값이며 control_default는 제어 소켓의 기본값입니다. 실제 전송된 모든 세그먼트의 크기를 뜻하지 않습니다.
+
+로컬 Linux에서 iperf3 3.16의 일회용 서버와 클라이언트를 사용했습니다. SSH는 로컬 파이프로, USB 경로는 루프백으로 대체하고 ping 출력은 모의했습니다. 22Mbps로 제한한 조건에서 이전 버전의 연결 종료 오류를 재현하고 수정 후 기본 및 MSS 700 두 구간의 보고서 수신을 확인했습니다. 실제 장치의 대역폭 측정은 별도로 필요합니다.

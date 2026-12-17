@@ -111,7 +111,7 @@ def host():
   if not config['iperf']:
     raise RuntimeError('iperf3 missing')
   with subprocess.Popen(['iperf3', '-s', '-1', '-B', JETSON, '-p', PORT],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
     try:
       time.sleep(.25)
       if server.poll() is not None:
@@ -119,8 +119,10 @@ def host():
       print('ready', flush=True)
       deadline = time.monotonic() + 20
       while server.poll() is None:
-        if time.monotonic() > deadline or select.select([0], [], [], .1)[0]:
-          raise RuntimeError('server timeout or controller disconnected')
+        if time.monotonic() > deadline:
+          raise TimeoutError('Jetson one-shot server deadline')
+        if select.select([0], [], [], .1)[0]:
+          raise RuntimeError('controller input closed or unexpected input')
       if server.returncode:
         raise RuntimeError('server failed')
     finally:
@@ -223,12 +225,44 @@ def metrics(data, ping):
     raise ValueError('missing loaded ping or TCP result')
   return dict(mbps=rate, retransmits=end['sum_sent'].get('retransmits'), ping_loss_pct=float(loss[1]),
               ping_ms=dict(zip(('min', 'avg', 'max', 'mdev'), map(float, rtt.groups()), strict=True)),
-              iperf_cpu=end.get('cpu_utilization_percent'), tcp_mss=data['start'].get('tcp_mss_default'),
+              iperf_cpu=end.get('cpu_utilization_percent'), tcp_mss=data['start'].get('tcp_mss', data['start'].get('tcp_mss_default')),
+              tcp_mss_source='requested' if 'tcp_mss' in data['start'] else 'control_default',
               tcp_samples=[{k: stream.get(k) for k in ('snd_cwnd', 'rtt', 'rttvar', 'snd_wnd', 'pmtu', 'retransmits')}
                            for interval in data.get('intervals', []) for stream in interval['streams']])
 
 
-def trial(name, options, identity):
+def read_peer(peer, *, ready=False, timeout=7):
+  # communicate() closes SSH stdin. The remote watchdog interprets EOF as abort.
+  # Drain stdout concurrently with the writer, including reports larger than a pipe.
+  expected = b'ready\n'
+  deadline = time.monotonic() + timeout
+  data = bytearray()
+  while True:
+    guard()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+      raise TimeoutError('Jetson readiness deadline' if ready else 'Jetson report deadline')
+    if not select.select([peer.stdout], [], [], min(.05, remaining))[0]:
+      continue
+    chunk = os.read(peer.stdout.fileno(), len(expected) - len(data) if ready else 65536)
+    if not chunk:
+      break
+    data.extend(chunk)
+    if ready:
+      if not expected.startswith(data):
+        raise RuntimeError('unexpected Jetson greeting')
+      if data == expected:
+        return None
+    elif len(data) > 512 * 1024:
+      raise ValueError('oversized Jetson report')
+  if ready:
+    raise RuntimeError('Jetson preflight or one-shot server failed')
+  if peer.wait(timeout=max(0, deadline - time.monotonic())):
+    raise RuntimeError('Jetson observation failed')
+  return json.loads(data)
+
+
+def trial(name, options, identity, partial=None):
   guard()
   require_usb_route('usb0')
   cmd = remote(identity)
@@ -238,8 +272,7 @@ def trial(name, options, identity):
   guard()
   require_usb_route('usb0')
   with child(cmd) as peer:
-    if not select.select([peer.stdout], [], [], 12)[0] or peer.stdout.readline().strip() != 'ready':
-      raise RuntimeError('Jetson preflight or one-shot server failed')
+    read_peer(peer, ready=True, timeout=12)
     before = snapshot('usb0')
     require_usb_route('usb0')
     guard()
@@ -249,15 +282,13 @@ def trial(name, options, identity):
       output = ping.communicate(timeout=2)[0]
       if ping.returncode:
         raise RuntimeError('ping failed')
-    after = snapshot('usb0')
-    peer_output = peer.communicate(timeout=7)[0]
-    if peer.returncode:
-      raise RuntimeError('Jetson observation failed')
-    config, first, last = json.loads(peer_output)
+    row = partial if partial is not None else {}
+    row.update(case=name, **metrics(data, output))
+    row['comma'] = summarize(before, snapshot('usb0'))
+    config, first, last = read_peer(peer)
   guard()
   require_usb_route('usb0')
-  return dict(case=name, **metrics(data, output), comma=summarize(before, after), jetson=summarize(first, last),
-              jetson_settings=config)
+  return dict(row, jetson=summarize(first, last), jetson_settings=config)
 
 
 def cases(matrix, repeats):
@@ -283,7 +314,9 @@ def run(args, report):
     for row in old['trials']:
       previous.setdefault(row['case'], row)
   for name, options in cases(args.matrix, args.repeat):
-    row = trial(name, options, args.identity)
+    report['partial_trial'] = {'case': name}
+    row = trial(name, options, args.identity, report['partial_trial'])
+    del report['partial_trial']
     report['trials'].append(row)
     if name in previous:
       old = previous[name]

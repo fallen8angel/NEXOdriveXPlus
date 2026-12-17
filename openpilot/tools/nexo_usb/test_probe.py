@@ -167,3 +167,49 @@ def test_auth_fails_before_load(monkeypatch, message, code):
   with pytest.raises(p.ssh.SSHFailure, match=code) as error:
     p.trial('forward', [], None)
   assert message not in str(error.value) and not error.value.diagnosis['settings_changed']
+
+
+def test_keep_controller_open_through_delayed_large_report(monkeypatch):
+  monkeypatch.setattr(p, 'guard', lambda: None)
+  script = """
+import json, select
+print('ready', flush=True)
+if select.select([0], [], [], .15)[0]:
+  raise SystemExit(2)
+print(json.dumps({'result': 'a'*200000}))
+"""
+  with p.child([sys.executable, '-c', script]) as peer:
+    p.read_peer(peer, ready=True)
+    assert p.read_peer(peer)['result'] == 'a'*200000
+    assert peer.returncode == 0 and not peer.stdin.closed
+
+
+def test_wait_for_report_stays_bounded(monkeypatch):
+  monkeypatch.setattr(p, 'guard', lambda: None)
+  with pytest.raises(TimeoutError, match='report deadline'), p.child([sys.executable, '-c', 'import time; time.sleep(5)']) as peer:
+    p.read_peer(peer, timeout=.1)
+  assert peer.returncode is not None
+
+
+def test_partial_iperf_retained_on_remote_exit(monkeypatch):
+  monkeypatch.setattr(p, 'guard', lambda: None)
+  monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
+  monkeypatch.setattr(p, 'remote', lambda _: ['sh', '-c', 'echo ready; exit 1'])
+  monkeypatch.setattr(p, 'snapshot', lambda _: {})
+  monkeypatch.setattr(p, 'summarize', lambda *_: {'root_requeues_delta': 7})
+  raw = json.dumps({'start': {'tcp_mss': 700}, 'end': {'sum_received': {'bits_per_second': 22e6}, 'sum_sent': {'retransmits': 0}}})
+  launch = p.child
+
+  def local(args):
+    if args[0] == 'iperf3':
+      return launch([sys.executable, '-c', f'print({raw!r})'])
+    if args[0] == 'ping':
+      return launch([sys.executable, '-c', "print('0% packet loss = 1/2/3/0.1 ms')"])
+    return launch(args)
+  monkeypatch.setattr(p, 'child', local)
+  monkeypatch.setattr(p, 'wait_load', lambda proc, *_: proc.communicate(timeout=2)[0])
+  partial = {}
+  with pytest.raises(RuntimeError, match='Jetson observation failed'):
+    p.trial('mss700', ['-M', '700'], None, partial)
+  assert partial['tcp_mss'] == 700 and partial['tcp_mss_source'] == 'requested'
+  assert partial['mbps'] == 22 and partial['comma']['root_requeues_delta'] == 7 and 'jetson' not in partial
