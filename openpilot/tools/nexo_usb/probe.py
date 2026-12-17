@@ -108,7 +108,39 @@ def summarize(a, b):
   return result
 
 
-def frame_server():
+def timing_summary(groups):
+  # Intervals never cross frame boundaries or clock domains.
+  gaps = [group[i][0]-group[i-1][0] for group in groups for i in range(1, len(group))]
+  units = [n for group in groups for _, n in group]
+  if len(groups) != FRAME_COUNT or not units or min(units) <= 0:
+    raise ValueError('incomplete timing observations')
+
+  def stats(values):
+    if not values:
+      return None
+    ordered = sorted(values)
+    return dict(median=round(statistics.median(values), 3), p95=round(ordered[math.ceil(.95*len(values))-1], 3),
+                maximum=round(ordered[-1], 3))
+
+  return dict(events=len(units), units=sum(units), units_per_event=stats(units),
+              gap_ms=stats([v*1000 for v in gaps]), gaps_over_10ms=sum(v > .01 for v in gaps),
+              span_ms=[round((g[-1][0]-g[0][0])*1000, 3) if len(g) > 1 else None for g in groups])
+
+
+def tx_sample(events, previous, intervals):
+  count = int((NET / 'usb0/statistics/tx_packets').read_text())
+  now = time.monotonic()
+  if previous:
+    when, old = previous
+    if count < old:
+      raise ValueError('TX counter reset')
+    intervals.append((now-when)*1000)
+    if count > old:
+      events.append((now, count-old))
+  return now, count
+
+
+def frame_server(timing=False):
   # Fixed-size JLNK v2 PING/PONG only. Never contact a model server or consume camera data.
   with socket.socket() as listener:
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -127,7 +159,9 @@ def frame_server():
       deadline = time.monotonic() + 15
       buf = bytearray(REQUEST_BYTES)
       header = struct.Struct('<IHHIIIQ4x')
+      groups = []
       for seq in range(FRAME_COUNT):
+        groups.append([])
         pending = memoryview(buf)
         while pending:
           if time.monotonic() >= deadline or select.select([0], [], [], 0)[0]:
@@ -135,10 +169,14 @@ def frame_server():
           n = conn.recv_into(pending)
           if not n:
             raise RuntimeError('incomplete test frame')
+          if timing:
+            groups[-1].append((time.monotonic(), n))
           pending = pending[n:]
         if header.unpack_from(buf) != (0x4B4E4C4A, 2, 15, seq, 0, REQUEST_BYTES-header.size, 0):
           raise ValueError('unexpected test frame')
         conn.sendall(header.pack(0x4B4E4C4A, 2, 16, seq, 0, REPLY_BYTES-header.size, 0) + bytes(REPLY_BYTES-header.size))
+  if timing:
+    return timing_summary(groups)
 
 
 def host(frames=False):
@@ -154,7 +192,9 @@ def host(frames=False):
   config.update(dev=dev, usb_mbps=read(usb / 'speed'))
   before = snapshot(dev)
   if frames:
-    frame_server()
+    timing = frame_server(frames == 'timing')
+    if timing:
+      config['recv_timing'] = timing
   else:
     if not config['iperf']:
       raise RuntimeError('iperf3 missing')
@@ -209,12 +249,13 @@ def ssh_command(identity):
 
 def remote(identity, frames=False):
   # Send fixed, standard-library-only code through the existing trusted SSH path.
-  source = 'import json, os, re, select, socket, struct, subprocess, time\nfrom pathlib import Path\n'
+  source = 'import json, math, statistics, os, re, select, socket, struct, subprocess, time\nfrom pathlib import Path\n'
   for key in ('COMMA', 'JETSON', 'NET', 'PORT', 'COUNTERS', 'DRIVER_STATS', 'FRAME_PORT', 'FRAME_COUNT', 'REQUEST_BYTES', 'REPLY_BYTES'):
     source += f'{key} = ' + ('Path("/sys/class/net")' if key == 'NET' else repr(globals()[key])) + '\n'
-  source += '\n'.join(inspect.getsource(f) for f in (read, optional, settings, parse_driver_stats, snapshot, frame_server, host))
+  source += '\n'.join(inspect.getsource(f) for f in (read, optional, settings, parse_driver_stats, snapshot, timing_summary, frame_server, host))
   args = ssh_command(identity)
-  return args + ['python3 -I -B -S -c ' + shlex.quote(source + ('\nhost(True)' if frames else '\nhost()'))]
+  entry = "host('timing')" if frames == 'timing' else 'host(True)' if frames else 'host()'
+  return args + ['python3 -I -B -S -c ' + shlex.quote(source + '\n' + entry)]
 
 
 def guard():
@@ -390,6 +431,8 @@ def frame_client(size, row):
   if ncm.comma_interface() != 'usb0':
     raise RuntimeError('unexpected USB interface')
   index = socket.if_nametoindex('usb0')
+  timing = row.get('case') == 'frame_timing'
+  groups, intervals = [], []
   parts = (bytes(wire.INFER_REQ_SIZE), bytes(393216), bytes(2096))
   if sum(map(len, parts)) + wire.HEADER_SIZE != REQUEST_BYTES:
     raise ValueError('JLNK contract changed')
@@ -413,14 +456,25 @@ def frame_client(size, row):
           guard()
           if socket.if_nametoindex('usb0') != index:
             raise RuntimeError('USB interface changed')
+          if timing:
+            groups.append([])
+            prev = tx_sample(groups[-1], None, intervals)
           start = time.monotonic()
           task = worker.submit(frame_exchange, link, seq, parts)
           while not task.done():
             guard()
             if time.monotonic() - start > 1.1:
               raise TimeoutError('frame deadline')
-            wait([task], timeout=.03)
+            if timing:
+              until = time.monotonic() + .025
+              while not task.done() and time.monotonic() < until:
+                wait([task], timeout=.001)
+                prev = tx_sample(groups[-1], prev, intervals)
+            else:
+              wait([task], timeout=.03)
           sent, rtt = task.result()
+          if timing:
+            tx_sample(groups[-1], prev, intervals)
           row['send_ms'].append(round(sent, 3))
           row['roundtrip_ms'].append(round(rtt, 3))
           time.sleep(max(0, start + .05 - time.monotonic()))
@@ -434,6 +488,10 @@ def frame_client(size, row):
     # Linux UAPI tcp_info: tcpi_total_retrans is the 24th u32 after 8 bytes.
     info = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
     row['retransmits'] = struct.unpack_from('=I', info, 100)[0] if len(info) >= 104 else None
+  if timing:
+    row['tx_timing'] = timing_summary(groups)
+    row['tx_poll_ms'] = dict(samples=len(intervals), median=round(statistics.median(intervals), 3),
+                             maximum=round(max(intervals), 3), over_3ms=sum(v > 3 for v in intervals))
   times = row['roundtrip_ms']
   row.update(median_ms=statistics.median(times), p95_ms=sorted(times)[math.ceil(.95*len(times))-1],
              over_50ms=sum(v > 50 for v in times), over_150ms=sum(v > 150 for v in times))
@@ -464,9 +522,9 @@ def uether_delta(first, last):
 def trial(name, options, identity, partial=None):
   guard()
   require_usb_route('usb0')
-  sizes = {'frame_default': 0, 'frame_tx64': 65536, 'frame_tx32': 32768, 'frame_driver': 0}
+  sizes = {'frame_default': 0, 'frame_tx64': 65536, 'frame_tx32': 32768, 'frame_driver': 0, 'frame_timing': 0}
   frames = name in sizes
-  cmd = remote(identity, True) if frames else remote(identity)
+  cmd = remote(identity, 'timing' if name == 'frame_timing' else True) if frames else remote(identity)
   auth = subprocess.run([*cmd[:-1], 'true'], capture_output=True, text=True, timeout=8)
   if auth.returncode:
     raise ssh.SSHFailure(ssh.classify_failure(auth.stderr, auth.returncode, direction='comma_to_jetson'))
@@ -499,6 +557,10 @@ def trial(name, options, identity, partial=None):
       row.update(case=name, **metrics(data, output))
     row['comma'] = summarize(before, snapshot('usb0'))
     config, first, last = read_peer(peer)
+    if name == 'frame_timing':
+      row['recv_timing'] = config.pop('recv_timing')
+      if row['recv_timing']['units'] != FRAME_COUNT * REQUEST_BYTES:
+        raise ValueError('incomplete receiver timings')
   guard()
   require_usb_route('usb0')
   return dict(row, jetson=summarize(first, last), jetson_settings=config)
@@ -527,9 +589,10 @@ def run(args, report):
   report['gadget'] = bench_pressure.driver_evidence('comma')
   if report['gadget']['quality'] != 'verified' or report['gadget']['interface'] != 'usb0':
     raise RuntimeError('unverified gadget')
-  frames = args.frame_test or args.driver_test
-  if frames and (args.matrix or args.repeat or args.queue_test or args.buffer_test or args.baseline or (args.frame_test and args.driver_test)):
-    raise ValueError('frame or driver test must run alone')
+  modes = sum((args.frame_test, args.driver_test, args.timing_test))
+  frames = modes > 0
+  if frames and (args.matrix or args.repeat or args.queue_test or args.buffer_test or args.baseline or modes > 1):
+    raise ValueError('frame, timing or driver test must run alone')
   if args.driver_test:
     version = read('/VERSION') or ''
     mult = read('/sys/module/u_ether/parameters/tx_qmult') or ''
@@ -543,7 +606,9 @@ def run(args, report):
       raise ValueError('incomplete baseline')
     for row in old['trials']:
       previous.setdefault(row['case'], row)
-  if args.driver_test:
+  if args.timing_test:
+    plan = [('frame_timing', [])]
+  elif args.driver_test:
     plan = [('frame_driver', [])]
   elif args.frame_test:
     plan = [(name, []) for name in ('frame_default', 'frame_tx64', 'frame_tx32')]
@@ -581,6 +646,7 @@ def run(args, report):
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--parked-no-research', required=True, action='store_true')
+  parser.add_argument('--timing-test', action='store_true')
   parser.add_argument('--driver-test', action='store_true')
   parser.add_argument('--frame-test', action='store_true')
   parser.add_argument('--buffer-test', action='store_true')

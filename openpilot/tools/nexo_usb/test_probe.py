@@ -89,7 +89,8 @@ def test_cases_and_comparison(tmp_path, monkeypatch):
   assert len(p.cases(True, 60)) == 65
   baseline = tmp_path / 'old.json'
   baseline.write_text(json.dumps(dict(status='complete', trials=[dict(case='forward', mbps=20, ping_ms={'avg': 3}, ping_loss_pct=0)])))
-  args = SimpleNamespace(driver_test=False, frame_test=False, buffer_test=False, queue_test=False, matrix=False, repeat=0, baseline=baseline, identity=None)
+  args = SimpleNamespace(timing_test=False, driver_test=False, frame_test=False, buffer_test=False, queue_test=False, matrix=False,
+                         repeat=0, baseline=baseline, identity=None)
   monkeypatch.setattr(p, 'guard', lambda: None)
   monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
   monkeypatch.setattr(p, 'settings', lambda _: {})
@@ -258,7 +259,8 @@ def test_buffer_reference_and_missing_readback(tmp_path, monkeypatch):
   baseline = tmp_path / 'queue.json'
   baseline.write_text(json.dumps(dict(status='complete', trials=[
     dict(case='paced30', mbps=22.14, ping_ms={'avg': 85.28}, ping_loss_pct=0, retransmits=0)])))
-  args = SimpleNamespace(driver_test=False, frame_test=False, buffer_test=True, queue_test=False, matrix=False, repeat=0, baseline=baseline, identity=None)
+  args = SimpleNamespace(timing_test=False, driver_test=False, frame_test=False, buffer_test=True, queue_test=False, matrix=False,
+                         repeat=0, baseline=baseline, identity=None)
   monkeypatch.setattr(p, 'guard', lambda: None)
   monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
   monkeypatch.setattr(p, 'settings', lambda _: {})
@@ -289,7 +291,8 @@ def test_ss_only_retains_counters(monkeypatch):
   assert p.queue_sample(1) == {'elapsed_s': 1, 'ss_unacked': 5, 'ss_notsent': 1700}
 
 
-def test_frame_probe_real_loopback(monkeypatch):
+@pytest.mark.parametrize('timing', [False, True])
+def test_frame_probe_real_loopback(monkeypatch, timing):
   from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
   monkeypatch.setattr(p, 'COMMA', '127.0.0.1')
   monkeypatch.setattr(p, 'JETSON', '127.0.0.1')
@@ -301,15 +304,25 @@ def test_frame_probe_real_loopback(monkeypatch):
   monkeypatch.setattr(p, 'require_usb_route', lambda _: None)
   monkeypatch.setattr(p.socket, 'if_nametoindex', lambda _: 1)
   monkeypatch.setattr(p, 'ssh_command', lambda _: ['sh', '-c'])
-  source = shlex.split(p.remote(None, True)[-1])[-1]
-  assert source.endswith('host(True)')
-  source = source.removesuffix('host(True)') + "frame_server()\nprint('[1]')"
-  for size in (0, 65536, 32768):
-    row = {}
+  source = shlex.split(p.remote(None, 'timing' if timing else True)[-1])[-1]
+  entry = "host('timing')" if timing else 'host(True)'
+  assert source.endswith(entry)
+  source = source.removesuffix(entry) + f"print(json.dumps(frame_server({timing})))"
+  if timing:
+    values = iter(range(100000))
+    monkeypatch.setattr(p.Path, 'read_text', lambda _: str(next(values)))
+  for size in ([0] if timing else [0, 65536, 32768]):
+    row = {'case': 'frame_timing'} if timing else {}
     with p.child([sys.executable, '-I', '-B', '-S', '-c', source]) as peer:
       p.read_peer(peer, ready=True)
       p.frame_client(size, row)
-      assert p.read_peer(peer) == [1]
+      received = p.read_peer(peer)
+      if timing:
+        assert received['units'] == 20 * 395352
+        assert len(received['span_ms']) == len(row['tx_timing']['span_ms']) == 20
+        assert row['tx_poll_ms']['samples'] >= 20
+      else:
+        assert received is None
     assert row['request_bytes'] == 395352 and row['reply_bytes'] == 10356
     assert len(row['roundtrip_ms']) == len(row['send_ms']) == 20
     assert row['initial_sndbuf'] >= size and not row['inference']
@@ -331,11 +344,19 @@ def test_frame_test_no_other_load(monkeypatch):
   monkeypatch.setattr(p.bench_pressure, 'driver_evidence', lambda _: {'quality': 'verified', 'interface': 'usb0'})
   side = dict(delta=dict(rx_errors=0, tx_errors=0, rx_dropped=0, tx_dropped=0))
   monkeypatch.setattr(p, 'trial', lambda name, *_: dict(case=name, comma=side, jetson=side))
-  args = SimpleNamespace(driver_test=False, frame_test=True, matrix=False, queue_test=False, buffer_test=False, repeat=0, baseline=None, identity=None)
+  args = SimpleNamespace(timing_test=False, driver_test=False, frame_test=True, matrix=False, queue_test=False, buffer_test=False,
+                         repeat=0, baseline=None, identity=None)
   report = {'trials': []}
   p.run(args, report)
   assert report['status'] == 'complete'
   assert [row['case'] for row in report['trials']] == ['frame_default', 'frame_tx64', 'frame_tx32']
+  args.timing_test = True
+  with pytest.raises(ValueError, match='alone'):
+    p.run(args, {'trials': []})
+  args.frame_test = False
+  report = {'trials': []}
+  p.run(args, report)
+  assert [row['case'] for row in report['trials']] == ['frame_timing']
   args.matrix = True
   with pytest.raises(ValueError, match='alone'):
     p.run(args, {'trials': []})
@@ -401,7 +422,7 @@ def test_driver_gate(monkeypatch):
 
   monkeypatch.setattr(p, 'trial', fake_trial)
   monkeypatch.setattr(p.Path, 'read_text', denied)
-  args = SimpleNamespace(driver_test=True, frame_test=False, matrix=False, queue_test=False, buffer_test=False,
+  args = SimpleNamespace(timing_test=False, driver_test=True, frame_test=False, matrix=False, queue_test=False, buffer_test=False,
                          repeat=0, baseline=None, identity=None)
   report = {'trials': []}
   with pytest.raises(RuntimeError, match='PermissionError'):
@@ -436,3 +457,23 @@ def test_driver_trial_brackets_default_frames(monkeypatch):
   row = p.trial('frame_driver', [], None)
   assert events == ['read', 0, 'read']
   assert row['uether_delta'] == dict(tx_pkts_rcvd=20, tx_throttle=2)
+
+
+def test_timing_groups_and_reset(monkeypatch):
+  monkeypatch.setattr(p, 'FRAME_COUNT', 3)
+  groups = [[(0, 2), (.004, 1)], [(2, 3)], [(4, 1), (4.012, 4)]]
+  summary = p.timing_summary(groups)
+  assert summary['span_ms'] == [4, None, 12]
+  assert summary['gap_ms'] == dict(median=8, p95=12, maximum=12)
+  assert summary['units'] == 11 and summary['gaps_over_10ms'] == 1
+  assert p.timing_summary([[(i, 1)] for i in range(3)])['gap_ms'] is None
+  with pytest.raises(ValueError, match='incomplete'):
+    p.timing_summary([[], [], []])
+  values = iter(['1', '3', '2'])
+  monkeypatch.setattr(p.Path, 'read_text', lambda _: next(values))
+  events, intervals = [], []
+  prev = p.tx_sample(events, None, intervals)
+  prev = p.tx_sample(events, prev, intervals)
+  assert events[0][1] == 2
+  with pytest.raises(ValueError, match='reset'):
+    p.tx_sample(events, prev, intervals)

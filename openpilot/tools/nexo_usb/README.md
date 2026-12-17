@@ -118,3 +118,19 @@ commaai/agnos-builder master 이력 c58d12b539d863edcec0f2daabda43604d7d9b38 (VE
 - 820–868행에서 송신 진입을 기록하고 마지막 요청을 가져가면 tx_throttle을 증가시키며 네트워크 큐를 정지합니다. NTB 집계 처리 전에 기록하므로 이 횟수만으로 정지 시간이나 DWC3 지연을 계산할 수 없습니다. f_ncm.c의 집계 타이머 설정은 300µs입니다.
 - 정차 및 연구 미실행 조건에서만 기존 명령에 --driver-test 하나를 지정합니다. /VERSION, /sys/module/u_ether/parameters/tx_qmult 및 /sys/kernel/debug/uether_rndis/status를 읽습니다. 상태 파일을 읽지 못하면 SSH와 부하 전에 중단합니다. 권한을 바꾸거나 카운터를 초기화하지 마세요.
 - 기본 버퍼 20회 한 구간에서 uether_delta.tx_throttle과 tx_pkts_rcvd를 확인합니다. 상태 파일에 인터페이스 이름이 없으므로 comma.root_packets_delta와 트래픽 규모를 대조하세요. 두 값의 측정 구간과 계층이 다르고 다른 트래픽도 포함될 수 있습니다. 패킷 증가가 없거나 카운터 역행이 관측되면 중단합니다.
+
+## 일반 권한으로 송신 완료와 수신 간격 비교
+
+dffa5e4133da65b147fd64e5a45b825bc3c6a914 실차 로그에서 AGNOS 18.4, qmult 5, tx_qmult 2를 확인했습니다. 할당 목표는 20개이며 실제 잔여 요청 수는 알 수 없습니다. debugfs 상태 파일에 PermissionError가 발생해 부하 전에 중단했습니다. 앞선 기본 버퍼 20회에서 콤마 tx_packets는 767, Jetson rx_ntbs는 763 증가했습니다. 측정 범위가 달라 일대일로 대응시키거나 차이를 손실로 해석할 수 없습니다.
+
+위 정차·시동 OFF·연구 미실행 조건에서 다음 모드 하나만 사용하세요.
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.probe --parked-no-research --timing-test
+```
+
+기존 당근 bench.py의 단조 시계 측정 방식과 NEXO 합성 PING/PONG을 활용합니다. 새 관측 코드는 표준 라이브러리만 추가로 사용합니다. 기본 소켓 설정으로 20회 한 구간만 전송합니다. debugfs를 열거나 권한을 변경하지 않습니다.
+
+- AGNOS u_ether.c 589–618행에서 tx_complete가 tx_packets를 증가시킵니다. tx_timing은 usb0의 이 값이 증가한 표본을 기록합니다. units는 관측한 증가량의 합입니다. 다른 통신도 포함될 수 있습니다. tx_poll_ms는 약 1ms를 목표로 한 실제 표본 간격입니다. 긴 간격과 묶음 증가는 관측 프로세스 스케줄링의 영향도 받습니다.
+- recv_timing은 Jetson에서 각 recv_into 반환을 기록합니다. units는 수신 바이트 합계이며 7,907,040이어야 합니다. TCP는 여러 블록을 한 번에 반환하거나 나누어 반환할 수 있습니다.
+- gap_ms는 프레임 내부 관측 간격, span_ms는 프레임별 최초부터 최종 관측까지의 시간입니다. 관측이 두 번 미만이면 해당 구간은 null입니다. 양쪽 시계는 독립적입니다. 전송 초기 대기와 응답 시간은 span_ms에 포함되지 않습니다. 두 분포만으로 tx_throttle, IRQ 지연 또는 단방향 전송 시간을 확정하지 마세요.
