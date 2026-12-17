@@ -117,9 +117,34 @@ def screen(spec, engine, original, adapted, contract):
   return result
 
 
+def cpu_references(stack, original, graph, progress):
+  """Load the existing isolated CPU dependency only in the guarded worker."""
+  progress['phase'] = 'cpu_runtime'
+  from openpilot.tools.jetson import model_accuracy, nexo_n16_partition_cpu_parity as parity
+  caches = (parity.ORT_CACHE, parity.ORT_VALIDATION_CACHE)
+  info = progress['cpu_runtime'] = dict(python=platform.python_version(), arch=platform.machine(), cpu_sessions=0,
+                                      cache_entries={p.name: (p / 'onnxruntime/__init__.py').is_file() for p in caches})
+  # The shared loader appends a DATA path when needed. Keep it out of subsequent GPU imports.
+  before = sys.path.copy()
+  try:
+    ort = parity.load_cpu_ort(parity.ORT_CACHE)
+    source = next((p.name for p in caches if Path(ort.__file__).is_relative_to(p)), 'runtime')
+    info.update(source=source, version=ort.__version__)
+    def reference(path, phase):
+      progress['phase'] = phase
+      ref = model_accuracy.CPUReference(path)
+      stack.callback(ref.close)
+      require(ref.session.get_providers() == ['CPUExecutionProvider'], 'Expected CPU-only reference session')
+      info['cpu_sessions'] += 1
+      return ref
+    return reference(original, 'cpu_reference'), reference(graph, 'cpu_adapter')
+  finally:
+    sys.path[:] = before
+
+
 def validate(release, progress):
   from contextlib import ExitStack
-  from openpilot.tools.jetson import engine_candidates, model_accuracy, onnx_contract, prepare_engine, trt_observation
+  from openpilot.tools.jetson import engine_candidates, onnx_contract, prepare_engine, trt_observation
   progress['phase'] = 'archived_plan'
   identity = artifacts(ROOT)
   graph, plan, graph_sha, plan_sha = identity
@@ -143,11 +168,7 @@ def validate(release, progress):
   require(build.device_tag() == 'Orin-sm87', 'Device mismatch')
   checked = trt_observation.engine_class(engine)
   with ExitStack() as stack:
-    progress['phase'] = 'cpu_reference'
-    cpu = model_accuracy.CPUReference(original)
-    stack.callback(cpu.close)
-    adapted = model_accuracy.CPUReference(graph)
-    stack.callback(adapted.close)
+    cpu, adapted = cpu_references(stack, original, graph, progress)
     progress['phase'] = 'gpu_load'
     require(prepare_engine.digest(plan) == plan_sha, 'Plan changed')
     gpu = checked(str(plan))
@@ -158,7 +179,7 @@ def validate(release, progress):
     result = screen(spec, gpu, cpu, adapted, pair['original'])
     progress['phase'] = 'cleanup'
   require(artifacts(ROOT) == identity and prepare_engine.digest(original) == MODEL, 'Artifact changed during validation')
-  return dict(result, plan_sha256=plan_sha, adapter_sha256=graph_sha)
+  return dict(result, plan_sha256=plan_sha, adapter_sha256=graph_sha, cpu_runtime=progress['cpu_runtime'])
 
 
 def failure(exc, phase):
@@ -177,6 +198,8 @@ def worker(parent, release, out):
     report = validate(release, progress)
   except Exception as exc:
     report = failure(exc, progress['phase'])
+    if 'cpu_runtime' in progress:
+      report['cpu_runtime'] = progress['cpu_runtime']
   out.send_bytes(json.dumps(report, allow_nan=False).encode())
 
 
@@ -283,6 +306,7 @@ def host_main():
 def verify_result(result):
   require(isinstance(result, dict) and result.get('status') in ('aborted', 'accuracy_rejected', 'synthetic_passed'), 'Invalid result')
   if result['status'] == 'synthetic_passed':
+    require(result.get('cpu_runtime', {}).get('cpu_sessions') == 2, 'Missing CPU reference sessions')
     seq = result['recurrent']
     groups = result['static_max_abs_error']
     require(seq['frames'] == FRAMES and seq['passed'] is True and seq['first_failed_frame'] is None and result['cases'] == 8

@@ -39,6 +39,23 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 
 검증을 위해 보호 설정을 해제하거나 개인키를 공유하지 마십시오. 결과를 전달할 때는 출력된 JSON만 사용하십시오.
 
+### CPU 기준값과 ONNX Runtime
+
+`831686e5`의 실기 로그에서 역방향 SSH 확인, 보관된 엔진과 입력 그래프의 해시 검사, 장치 ABI 확인을 통과했습니다. 이후 `cpu_reference`에서 기본 Python 경로에 `onnxruntime`이 없어 중단됐습니다. 이 시점에는 GPU 엔진을 불러오지 않았습니다. 이 오류만으로 검증용 캐시에도 패키지가 없다고 판단할 수 없습니다.
+
+수정본은 감독 중인 별도 프로세스에서 기존 `load_cpu_ort`를 호출합니다. 기본 환경에 패키지가 없으면 아래 두 경로를 순서대로 확인합니다. 보호된 가상환경의 패키지를 우선하며 세션 준비 후 Python 검색 경로를 복원합니다. 패키지를 내려받거나 설치하지 않습니다.
+
+1. `/opt/carrot-jetlink/cache/nexo-n16-cpu-ort`
+2. `/opt/carrot-jetlink/cache/nexo-ort-validation-deps`
+
+결과의 `cpu_runtime.cache_entries`는 각 경로에 패키지 진입 파일이 보이는지를 나타냅니다. 실제로 불러온 위치와 버전은 `source`와 `version`에서 확인합니다. `cpu_sessions`는 실행 제공자가 CPUExecutionProvider 하나인 세션의 수입니다. 원본과 입력 변환 모델 모두 이 조건을 만족해야 GPU 엔진을 불러옵니다.
+
+| 중단 단계 | 확인할 사항 |
+|---|---|
+| `cpu_runtime` | 기존 패키지의 존재 여부, Python과 시스템 아키텍처 호환성, CPU 실행 제공자를 확인합니다. |
+| `cpu_reference` | 원본 ONNX 모델의 CPU 세션 생성 여부를 확인합니다. |
+| `cpu_adapter` | 입력 변환 그래프의 CPU 세션 생성 여부를 확인합니다. |
+
 ### 검증 절차
 
 - 콤마4에서 기존 SSH를 통해 설치된 Jetson 가상환경에 검증 코드만 전달합니다. 카메라와 차량 제어를 사용하지 않으며 5599번 세션에 연결하지 않습니다. 엔진 생성, 설정 변경, 서비스 재시작, 운영 캐시 쓰기, 후보 등록 및 배포를 수행하지 않습니다.
@@ -49,6 +66,7 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 
 ## 출처 및 호환성
 
+- 당근 원본과 당근젯슨의 `third_party/jetlink/jetlink/server/backends/ort/worker.py`(blob `a8bc9962bc30f712bab5ddd415204b26c54f517b`)에서 세션의 실제 실행 제공자를 확인하는 방식을 검토했습니다. 넥쏘 FE의 CPU 기준값은 NEXO `fd2873d0bdb041bd065f44b80d7f1580f403596d`의 `nexo_n16_partition_cpu_parity.py`에 있는 의존성 로더와 `model_accuracy.py`의 CPUReference를 그대로 사용합니다. N16 모델과 출력 구간은 사용하지 않습니다.
 - 당근 원본과 당근젯슨의 `docs/JETSON-SSH.md`는 동일한 blob `5cbb93ff623b3fe9f5756e53060b324e878ac56d`이며 PC에서 Jetson에 접속하는 절차를 설명합니다. Jetson에서 콤마4의 상태를 확인하는 코드는 엑스플러스의 `openpilot/tools/jetson/nexo_n16_display_bench.py`와 `ssh_preflight.py`를 참고했습니다. 설치된 모듈과 N16 소스는 변경하지 않습니다.
 - ajouatom/openpilot carrot-wip `d572736421ec8c156ba3fda195bde73468c9679a`의 third_party/jetlink/jetlink/queues.py와 server/backends/trt/build.py를 확인했습니다. 기존 NEXO 입력 계약에 맞는 PolicyQueues를 유지했습니다.
 - ajouatom/carrot-jetson 및 fallen8angel/carrot-jetson main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 설치된 Jetlink를 사용합니다. queues.py blob `87095fc02fe557628f18493ac02100295a05e9c2`, spec.py `97e6f48449b34fb8527df20ca5cb4b72f4520221`와 기존 verify_whole_vendor가 검증하는 공급사 파일을 확인합니다. 당근 원본과 해당 고정 버전 모두 빌더 설정에 builder_optimization_level을 전달합니다.

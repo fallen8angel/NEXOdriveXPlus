@@ -1,4 +1,5 @@
 """No CUDA, vehicle, remote system, or engine builds."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -122,14 +123,64 @@ def test_static_gate_and_real_policy_queues(delta, spec):
   contract = {'inputs': [{'name': k, 'shape': list(v), 'dtype': 'UINT8' if k in ('img', 'big_img') else 'FLOAT16'}
                          for k, v in spec.input_shapes.items()]}
   result = level5.screen(spec, Simulated(spec, delta), Reference(), Reference(), contract)
-  assert level5.verify_result(result) == result
   if delta:
     assert result['status'] == 'accuracy_rejected' and 'recurrent' not in result
   else:
     assert result['status'] == 'synthetic_passed' and result['recurrent']['frames'] == 140
+    with pytest.raises(ValueError, match='Missing CPU reference'):
+      level5.verify_result(result)
+    result['cpu_runtime'] = {'cpu_sessions': 2}
+    assert level5.verify_result(result) == result
     result['recurrent']['max_abs_error']['outputs'] = .006
     with pytest.raises(ValueError):
       level5.verify_result(result)
+
+
+@pytest.mark.parametrize('mode', ['runtime', 'n16', 'legacy', 'missing', 'broken', 'no_cpu', 'mixed', 'adapter_error'])
+def test_cpu_reference_runtime_and_cleanup(monkeypatch, tmp_path, mode):
+  from openpilot.tools.jetson import model_accuracy, nexo_n16_partition_cpu_parity as parity
+  n16, legacy = tmp_path / 'nexo-n16-cpu-ort', tmp_path / 'nexo-ort-validation-deps'
+  monkeypatch.setattr(parity, 'ORT_CACHE', n16)
+  monkeypatch.setattr(parity, 'ORT_VALIDATION_CACHE', legacy)
+  for folder in (n16, legacy):
+    if mode != 'missing' and not (mode == 'legacy' and folder == n16):
+      write(folder / 'onnxruntime/__init__.py', {})
+  before = sys.path.copy()
+  def load(name):
+    assert name == 'onnxruntime'
+    folder = next((p for p in (n16, legacy) if str(p) in sys.path), None)
+    if folder is None and mode != 'runtime':
+      raise ModuleNotFoundError(name=name)
+    if mode == 'broken':
+      raise ImportError('incompatible CPU library')
+    providers = [] if mode == 'no_cpu' else ['CPUExecutionProvider']
+    return SimpleNamespace(__file__=str((folder or tmp_path) / 'onnxruntime/__init__.py'),
+                           __version__='1.23.2', get_available_providers=lambda: providers)
+  monkeypatch.setattr(parity, 'importlib', SimpleNamespace(import_module=load))
+  closed = []
+  def reference(path):
+    if path == 'adapter' and mode == 'adapter_error':
+      raise RuntimeError('bad graph')
+    providers = ['CPUExecutionProvider']
+    if mode == 'mixed' and path == 'adapter':
+      providers.insert(0, 'CUDAExecutionProvider')
+    return SimpleNamespace(close=lambda: closed.append(path), session=SimpleNamespace(get_providers=lambda: providers))
+  monkeypatch.setattr(model_accuracy, 'CPUReference', reference)
+  progress = {}
+  with ExitStack() as stack:
+    if mode in ('runtime', 'n16', 'legacy'):
+      level5.cpu_references(stack, 'original', 'adapter', progress)
+      assert progress['cpu_runtime']['source'] == {'runtime': 'runtime', 'n16': n16.name, 'legacy': legacy.name}[mode]
+      assert progress['cpu_runtime']['cpu_sessions'] == 2
+    else:
+      with pytest.raises((ValueError, RuntimeError)):
+        level5.cpu_references(stack, 'original', 'adapter', progress)
+      assert progress['phase'] == ('cpu_adapter' if mode in ('mixed', 'adapter_error') else 'cpu_runtime')
+    assert sys.path == before
+  if mode in ('missing', 'broken', 'no_cpu'):
+    assert not closed and progress['cpu_runtime']['cpu_sessions'] == 0
+  else:
+    assert closed == (['original'] if mode == 'adapter_error' else ['adapter', 'original'])
 
 
 def test_cli_requires_both_confirmations(monkeypatch):
