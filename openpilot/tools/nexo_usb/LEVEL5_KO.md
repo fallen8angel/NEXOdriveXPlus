@@ -64,7 +64,39 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 - 8가지 합성 입력으로 원본 CPU, 변환 CPU, 기존 GPU 후보의 출력과 일반 실행 및 반복 실행 오차를 비교합니다. 통과한 경우에만 두 독립 PolicyQueues로 난수와 단색 140프레임을 비교합니다. 각 경로에서 자체 hidden_state를 다음 입력에 사용합니다. 2,576개 전체 출력에 기존 검사와 절대 오차 0.005 이하를 모두 요구합니다.
 - aborted는 보호 조건 또는 실행 오류로 인한 중단, accuracy_rejected는 오차 기준 미달, synthetic_passed는 이 합성 시험 통과입니다. gpu_ms는 20회 동기화 실행의 시간으로 호스트 입력 복사와 장치 전송이 포함됩니다. USB 프레임 왕복, HUD 동시 부하, 실제 카메라 정확도, 20Hz 또는 주행 승인은 검증하지 않습니다.
 
+## 수준 5 수치 거부와 추가 비교
+
+실기에서 `9e6eb9cb`는 기존 `nexo-ort-validation-deps`의 ONNX Runtime 1.23.2로 CPU 세션 2개를 열었습니다. 수준 5 엔진 SHA-256은 `041c4bde33e0ab63de6ab957e444c99e4f370bd21f3074dcbf6a2e9d365b4693`입니다. 합성 입력 8종에서 원본 CPU와 입력 변환 CPU의 최대 절대 오차는 0이었고 GPU와 원본 CPU의 차이는 전체 1,820, plan 1,796, lead 216.703125, lead_prob 6.365234375, hidden_state 0.211669921875였습니다. 허용치 0.005를 넘어 140프레임 시험 전에 거부했습니다. 동기화 GPU 실행은 평균 7.365ms, p95 7.534ms였습니다.
+
+0번 사례에서는 일반 실행과 CUDA Graph 실행의 차이, 재실행 간 차이가 각각 0이었습니다. 기존 검사에서 두 경로를 직접 비교한 사례는 0번뿐입니다. TensorRT의 장치 간 엔진 호환성 경고와 ONNX Runtime의 DRM 장치 탐색 경고가 기록됐습니다. 실제 빌드 장치의 동일성이나 오차의 원인은 이 기록만으로 확정할 수 없습니다.
+
+위의 독립 시험대 조건에서만 다음 명령으로 원인을 비교합니다.
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --compare-precision
+```
+
+| 같은 실험 묶음의 엔진 | 입력 그래프와 빌드 조건 |
+|---|---|
+| `native_tactic_level5` | 기존 실기 엔진과 SHA 일치, 입력 변환 그래프, FP16 플래그 사용, 최적화 수준 5 |
+| `native_no_fp16_flag` | 동일한 ONNX 바이트, FP16 플래그 해제, 최적화 수준 3 |
+| `fp32_compute` | 기존 FP32 연산 변환과 동일한 그래프, 입출력 형식 유지, FP16 및 TF32 해제 실험, 최적화 수준 3 |
+
+기존 `engine_experiments`의 변환을 메모리에서 재현해 파일 해시를 검증하고 엔진을 하나씩 열고 닫습니다. 시험 기록이 없거나 일치하지 않으면 중단합니다. 입력 해시, GPU 전송 직전 호스트 버퍼 값, 원본 CPU 출력 일치 여부를 검사합니다. 8개 입력마다 일반 실행과 통상 실행 및 반복 실행을 대조합니다. `graph_captured`가 거짓이면 통상 실행도 일반 실행입니다. 엔진 간에는 최적화 수준과 정밀도 설정 등 여러 조건이 달라지므로 단일 플래그의 효과를 단정할 수 없습니다.
+
+- `candidate_cpu_vs_original`은 그래프 변환에 따른 CPU 차이, `gpu_vs_candidate_cpu`는 같은 그래프의 GPU 및 CPU 차이, `gpu_vs_level5`는 수준 5와의 GPU 출력 차이입니다.
+- `worst`는 원본 CPU 대비 최대 절대 오차가 발생한 입력 번호, 출력 위치와 세 값을 표시합니다. 번호는 0부터 시작합니다. `above_absolute_limit`은 전체 20,608개 값 중 절대 오차가 0.005를 넘은 개수입니다.
+- `precision_measured`는 진단 완료만 뜻합니다. 후보 선택이나 수치 동등성 판정, 순환 검증, 엔진 등록 또는 활성화는 수행하지 않습니다. 기존 수준 5 거부 결과를 유지합니다.
+
+### 로컬 CPU 대조 기록
+
+x86_64, Python 3.12.14, ONNX Runtime 1.23.2에서 실제 원본과 변환 그래프를 사용했습니다. GPU 실행은 CPU로 모의했습니다. 원본과 입력 변환 그래프의 최대 절대 오차는 0이었고 FP32 연산 그래프는 4.0이었습니다. 후자의 2번 사례에서 출력 위치 2026의 값은 원본 4236과 변환본 4232였습니다. 총 420개 값이 0.005를 초과했습니다. 이 결과는 Jetson GPU 측정값과 구분합니다.
+
+`original_cpu.inputs_sha256`은 `347a845e303eddaf69d27f1ee70917d8f92af1c4da2033fdf1e1224bde81a2d3`, `outputs_sha256`은 `a0644d42aa6d36637f221b35df868100115a08a8ae6a72f84476e2ae7e9771f2`였습니다. 0번 사례의 원본 출력 범위는 −19.90625부터 18.03125까지였습니다. 장치 간 입력 해시가 같더라도 CPU 출력 해시가 다르면 수치 차이의 크기와 원인을 별도로 검사해야 합니다.
+
 ## 출처 및 호환성
+
+- 당근 원본의 `third_party/jetlink/jetlink/server/backends/base.py`는 당근젯슨과 동일한 blob `57852c17e9296fbb54f743fbb7b09a5a0e5f524d`입니다. 두 저장소의 TensorRT 실행 코드와 빌더는 버전이 다릅니다. 기존 설치본과 호환되는 당근젯슨의 `trt/engine.py`와 `trt/build.py` 및 엑스플러스의 `trt_observation`을 유지했습니다.
 
 - 당근 원본과 당근젯슨의 `third_party/jetlink/jetlink/server/backends/ort/worker.py`(blob `a8bc9962bc30f712bab5ddd415204b26c54f517b`)에서 세션의 실제 실행 제공자를 확인하는 방식을 검토했습니다. 넥쏘 FE의 CPU 기준값은 NEXO `fd2873d0bdb041bd065f44b80d7f1580f403596d`의 `nexo_n16_partition_cpu_parity.py`에 있는 의존성 로더와 `model_accuracy.py`의 CPUReference를 그대로 사용합니다. N16 모델과 출력 구간은 사용하지 않습니다.
 - 당근 원본과 당근젯슨의 `docs/JETSON-SSH.md`는 동일한 blob `5cbb93ff623b3fe9f5756e53060b324e878ac56d`이며 PC에서 Jetson에 접속하는 절차를 설명합니다. Jetson에서 콤마4의 상태를 확인하는 코드는 엑스플러스의 `openpilot/tools/jetson/nexo_n16_display_bench.py`와 `ssh_preflight.py`를 참고했습니다. 설치된 모듈과 N16 소스는 변경하지 않습니다.

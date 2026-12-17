@@ -46,6 +46,59 @@ def test_shared_parser_bytes(tmp_path, saved):
   assert level5.artifacts(tmp_path) == (graph, plan, prepare_engine.digest(graph), prepare_engine.digest(plan))
 
 
+@pytest.fixture
+def matrix(saved, monkeypatch, tmp_path):
+  trial, graph, plan = saved
+  monkeypatch.setattr(level5, 'ROOT', tmp_path)
+  monkeypatch.setattr(level5, 'LEVEL5_SHA', prepare_engine.digest(plan))
+  stage = trial.parent
+  record = json.loads((stage / 'result.json').read_text())
+  meta = json.loads((trial / 'experiment.json').read_text())
+  for name in (level5.NO_FLAG, level5.FP32):
+    folder = stage / name
+    folder.mkdir()
+    model = graph.with_name(name + '.onnx')
+    model.write_bytes(graph.read_bytes() if name == level5.NO_FLAG else b'FP32')
+    engine = folder / 'experiment.plan'
+    engine.write_bytes(name.encode())
+    row = dict(record['trials'][0], name=name, onnx=str(model), fp16_flag=False, optimization_level=3,
+               strict_fp32=name == level5.FP32, arithmetic_rewrite=name == level5.FP32,
+               sha256=prepare_engine.digest(model), plan_sha256=prepare_engine.digest(engine))
+    record['trials'].append(row)
+    write(folder / 'result.json', row)
+    write(folder / 'experiment.json', dict(meta, onnx=model.name, fp16=False, optimization_level=3))
+  write(stage / 'result.json', record)
+  return stage
+
+
+@pytest.mark.parametrize('kind', ['unknown_sha', 'wrong_flag', 'wrong_optimization', 'different_input', 'duplicate_plan', 'wrong_fp32'])
+def test_comparison_refuses_unverified_matrix(matrix, kind, monkeypatch):
+  monkeypatch.setattr(level5, 'validate', lambda *a: pytest.fail('unexpected engine load'))
+  if kind == 'unknown_sha':
+    monkeypatch.setattr(level5, 'LEVEL5_SHA', '0' * 64)
+  else:
+    record = json.loads((matrix / 'result.json').read_text())
+    row = record['trials'][2 if kind == 'wrong_fp32' else 1]
+    if kind == 'wrong_flag':
+      row['fp16_flag'] = True
+    elif kind == 'wrong_optimization':
+      row['optimization_level'] = 5
+    elif kind == 'wrong_fp32':
+      row['strict_fp32'] = False
+    elif kind == 'duplicate_plan':
+      plan = matrix / level5.NO_FLAG / 'experiment.plan'
+      plan.write_bytes((matrix / level5.TRIAL / plan.name).read_bytes())
+      row['plan_sha256'] = prepare_engine.digest(plan)
+    else:
+      graph = Path(row['onnx'])
+      graph.write_bytes(b'other')
+      row['sha256'] = prepare_engine.digest(graph)
+    write(matrix / row['name'] / 'result.json', row)
+    write(matrix / 'result.json', record)
+  with pytest.raises(ValueError):
+    level5.compare_precision(matrix, {})
+
+
 @pytest.mark.parametrize('kind', ['plan', 'graph', 'symlink', 'duplicate', 'old_model', 'wrong_level', 'different_device', 'trial'])
 def test_wrong_identity_never_loads(tmp_path, saved, kind):
   trial, graph, plan = saved
@@ -116,6 +169,60 @@ class Simulated:
     out['outputs'][0, 100] = self.delta
     return out
   run_without_graph = run
+
+
+def test_compare_all_plans_without_approval(matrix, monkeypatch):
+  import numpy as np
+  spec = SimpleNamespace(input_shapes={'action_t': (1, 2)})
+  contract = {'inputs': [dict(name='action_t', dtype='FLOAT16', shape=[1, 2])]}
+  called = []
+  def measure(release, progress, name, identity):
+    called.append(name)
+    engine = Simulated(spec, 1820 if name == level5.TRIAL else 0)
+    samples = level5.precision_samples(engine, Reference(), Reference(), contract)
+    progress['cpu_runtime'] = {'cpu_sessions': 2}
+    return dict(plan_sha256=identity[3], graph_sha256=identity[2], graph_captured=False), samples
+  monkeypatch.setattr(level5, 'validate', measure)
+  report = level5.compare_precision(matrix, {})
+  assert called == list(level5.PROFILES)
+  assert level5.verify_result(report, True)['numerical_equivalence_verified'] is False
+  assert report['profiles'][level5.TRIAL]['above_absolute_limit'] == 8
+  assert report['profiles'][level5.TRIAL]['worst']['index'] == 100
+  assert report['profiles'][level5.NO_FLAG]['gpu_vs_level5'] == 1820
+  assert report['profiles'][level5.FP32]['case_max_abs_error'] == [0.] * 8
+  assert len(json.dumps(report, separators=(',', ':')).encode()) <= 4092
+  with pytest.raises(ValueError):
+    level5.verify_result(report)
+  with pytest.raises(ValueError):
+    level5.verify_result(dict(report, status='synthetic_passed'), True)
+  samples = level5.precision_samples(Simulated(spec, 0), Reference(), Reference(), contract)
+  changed = [(r[0], np.ones_like(r[1]), *r[2:]) for r in samples]
+  with pytest.raises(ValueError, match='CPU reference changed'):
+    level5.precision_report(changed, samples)
+  with pytest.raises(ValueError, match='Inputs'):
+    level5.precision_report(samples[::-1], samples)
+
+
+def test_compare_copies_pinned_outputs_and_checks_every_input():
+  import numpy as np
+  engine = Simulated(SimpleNamespace(input_shapes={'action_t': (1, 2)}), 0)
+  contract = {'inputs': [dict(name='action_t', dtype='FLOAT16', shape=[1, 2])]}
+  pinned = Reference().run(None)
+  def run():
+    pinned['outputs'][0, 1576] += 1
+    return pinned
+  engine.run = engine.run_without_graph = run
+  samples = level5.precision_samples(engine, Reference(), Reference(), contract)
+  stats = level5.precision_report(samples, samples)
+  assert stats['worst'] == dict(case=7, index=1576, original=0., candidate=0., gpu=23.)
+  assert stats['plain_vs_run'] == stats['replay'] == 1
+  assert stats['gpu_vs_original_by_slice']['plan'] == 23
+  engine.load_inputs = lambda _: engine.inputs['action_t'].fill(0)
+  with pytest.raises(ValueError, match='Pinned input mismatch'):
+    level5.precision_samples(engine, Reference(), Reference(), contract)
+  pinned['outputs'][0, 0] = np.nan
+  with pytest.raises(ValueError, match='finite'):
+    level5.precision_samples(engine, Reference(), Reference(), contract)
 
 
 @pytest.mark.parametrize('delta', [0., .02])
@@ -197,20 +304,21 @@ def test_offroad_block_before_ssh(monkeypatch):
     level5.client()
 
 
-def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch):
+@pytest.mark.parametrize('compare', [False, True])
+def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
   child = probe.child
   def local(command):
     args = shlex.split(command[-1])
     assert args[1:4] == ['-I', '-B', '-c']
-    assert 'def client()' not in args[-1]
+    assert 'def client(' not in args[-1] and args[-1].endswith(f'host_main({compare})\n')
     return child([sys.executable, *args[1:]])
   monkeypatch.setattr(probe, 'guard', lambda: None)
   monkeypatch.setattr(probe, 'require_usb_route', lambda _: None)
   monkeypatch.setattr(probe, 'ssh_command', lambda _: ['fake-ssh'])
   monkeypatch.setattr(probe, 'child', local)
-  assert level5.client()['error'] == 'Jetson required'
+  assert level5.client(compare)['error'] == 'Jetson required'
 
 
 def bench_identity(root):

@@ -1,4 +1,4 @@
-"""Disconnected Offroad bench only. Validate one archived native plan, never build or publish."""
+"""Disconnected Offroad bench only. Inspect retained plans, never build or publish."""
 import argparse
 import fcntl
 import hashlib
@@ -18,6 +18,10 @@ import time
 ROOT = Path('/opt/carrot-jetlink')
 MODEL = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
 TRIAL = 'native_tactic_level5'
+NO_FLAG = 'native_no_fp16_flag'
+FP32 = 'fp32_compute'
+PROFILES = (TRIAL, NO_FLAG, FP32)
+LEVEL5_SHA = '041c4bde33e0ab63de6ab957e444c99e4f370bd21f3074dcbf6a2e9d365b4693'
 FRAMES = 140
 LIMIT = .005
 
@@ -27,15 +31,17 @@ def require(ok, message):
     raise ValueError(message)
 
 
-def artifacts(root):
+def artifacts(root, name=TRIAL):
   """Level 5 deliberately shares native_fp16.onnx with the baseline experiment."""
   from openpilot.tools.jetson.engine_candidates import cache_directory, read_json
   from openpilot.tools.jetson.prepare_engine import digest
   stages = [p for p in (root / 'cache').glob('nexo-experiment-*') if (p / TRIAL / 'experiment.plan').exists()]
   require(len(stages) == 1, f'Expected one retained level5 plan, found {len(stages)}')
   stage = cache_directory(root, stages[0], 'nexo-experiment-')
-  trial = stage / TRIAL
-  graph = stage / 'models/native_fp16.onnx'
+  require(name in PROFILES, 'Unknown archived profile')
+  level, fp16 = (5, True) if name == TRIAL else (3, False)
+  trial = stage / name
+  graph = stage / 'models' / ('native_fp16.onnx' if name == TRIAL else name + '.onnx')
   plan = trial / 'experiment.plan'
   matrix, result, metadata = stage / 'result.json', trial / 'result.json', trial / 'experiment.json'
   for path in (graph, plan, matrix, result, metadata):
@@ -44,15 +50,16 @@ def artifacts(root):
   run, row, meta = (read_json(path) for path in (matrix, result, metadata))
   require(run.get('state') == 'passed' and run.get('phase') == 'experiment_matrix' and run.get('model_sha256') == MODEL
           and run.get('production_cache_published') is False and run.get('driving_activation_performed') is False
-          and [r for r in run['trials'] if r.get('name') == TRIAL] == [row], 'Experiment record mismatch')
-  require(row.get('state') == 'gpu_synthetic_passed' and row.get('full_model') is True and row.get('arithmetic_rewrite') is False
-          and row.get('fp16_flag') is True and row.get('optimization_level') == 5 and row.get('measured_runs', 0) >= 20
+          and [r for r in run['trials'] if r.get('name') == name] == [row], 'Experiment record mismatch')
+  require(row.get('state') == 'gpu_synthetic_passed' and row.get('full_model') is True and row.get('arithmetic_rewrite') is (name == FP32)
+          and row.get('strict_fp32', False) is (name == FP32)
+          and row.get('fp16_flag') is fp16 and row.get('optimization_level') == level and row.get('measured_runs', 0) >= 20
           and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
-          and not row.get('cleanup_error') and row.get('onnx') == str(graph), 'Unverified level5 trial')
+          and not row.get('cleanup_error') and row.get('onnx') == str(graph), 'Unverified archived trial')
   require(meta.get('source_model_sha256') == MODEL and meta.get('experiment_only') is True and meta.get('backend') == 'trt'
-          and meta.get('onnx') == graph.name and meta.get('optimization_level') == 5 and meta.get('fp16') is True
+          and meta.get('onnx') == graph.name and meta.get('optimization_level') == level and meta.get('fp16') is fp16
           and meta.get('strongly_typed') is False and run.get('device') == meta.get('device') == 'Orin-sm87'
-          and run.get('trt_version') == meta.get('trt_version') == '10.3.0', 'Level5 builder contract mismatch')
+          and run.get('trt_version') == meta.get('trt_version') == '10.3.0', 'Archived builder contract mismatch')
   require(digest(graph) == row['sha256'] and digest(plan) == row['plan_sha256'], 'Candidate hash mismatch')
   return graph, plan, row['sha256'], row['plan_sha256']
 
@@ -142,11 +149,80 @@ def cpu_references(stack, original, graph, progress):
     sys.path[:] = before
 
 
-def validate(release, progress):
+def precision_samples(engine, original, adapted, contract):
+  """Copy all outputs before a pinned buffer can be reused. Never time these checks."""
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy as accuracy, onnx_contract
+  samples = []
+  def snapshot(outputs):
+    onnx_contract.validate_outputs(outputs, {'outputs': (1, 2576)}, {'outputs': np.float16})
+    return outputs['outputs'][0].copy()
+  for i in range(8):
+    feeds = accuracy.feeds_for_case(contract, i)
+    digest = accuracy.input_digest(feeds)
+    cpu = snapshot(original.run(feeds))
+    candidate = snapshot(adapted.run(feeds))
+    engine.load_inputs(feeds)
+    require(set(feeds) == set(engine.inputs) and all(np.array_equal(engine.host_input(k), v) for k, v in feeds.items()),
+            'Pinned input mismatch')
+    plain = snapshot(engine.run_without_graph())
+    if i == 0:
+      engine.warm()
+    gpu = snapshot(engine.run())
+    replay = snapshot(engine.run())
+    require(accuracy.input_digest(feeds) == digest, 'Modified shared inputs')
+    samples.append((digest, cpu, candidate, plain, gpu, replay))
+  return samples
+
+
+def precision_report(samples, baseline):
+  import numpy as np
+  from openpilot.tools.jetson.model_accuracy import SLICES
+  require(len(samples) == len(baseline) == 8 and all(a[0] == b[0] and a[1].tobytes() == b[1].tobytes()
+          for a, b in zip(samples, baseline, strict=True)), 'Inputs or CPU reference changed between engines')
+  cpu, candidate, plain, gpu, replay = (np.stack([r[i] for r in samples]).astype(np.float64) for i in range(1, 6))
+  delta = np.abs(gpu - cpu)
+  case, index = map(int, np.unravel_index(delta.argmax(), delta.shape))
+  def maximum(values):
+    return float(np.max(np.abs(values)))
+  return dict(gpu_vs_original_by_slice={k: maximum(delta[:, a:b]) for k, (a, b) in SLICES.items()},
+              case_max_abs_error=delta.max(axis=1).tolist(), above_absolute_limit=int(np.count_nonzero(delta > LIMIT)),
+              worst=dict(case=case, index=index, original=float(cpu[case, index]), candidate=float(candidate[case, index]),
+                         gpu=float(gpu[case, index])),
+              candidate_cpu_vs_original=maximum(candidate - cpu), gpu_vs_candidate_cpu=maximum(gpu - candidate),
+              plain_vs_run=maximum(plain - gpu), replay=maximum(replay - gpu),
+              gpu_vs_level5=maximum(gpu - np.stack([r[4] for r in baseline])))
+
+
+def compare_precision(release, progress):
+  """The archived profiles differ in more than one builder setting. No candidate selection."""
+  identities = {}
+  for name in PROFILES:
+    progress['phase'] = 'archive_' + name
+    identities[name] = artifacts(ROOT, name)
+  require(identities[TRIAL][3] == LEVEL5_SHA and identities[NO_FLAG][2] == identities[TRIAL][2]
+          and len({item[1].parent.parent for item in identities.values()}) == 1
+          and len({item[3] for item in identities.values()}) == 3, 'Expected distinct plans from the reviewed level5 matrix')
+  rows, baseline = {}, None
+  for name in PROFILES:
+    progress['profile'] = name
+    result, samples = validate(release, progress, name, identities[name])
+    if baseline is None:
+      baseline = samples
+    rows[name] = dict(result, **precision_report(samples, baseline))
+  reference = dict(inputs_sha256=hashlib.sha256(''.join(r[0] for r in baseline).encode()).hexdigest(),
+                   outputs_sha256=hashlib.sha256(b''.join(r[1].tobytes() for r in baseline)).hexdigest(),
+                   case_ranges=[[float(r[1].min()), float(r[1].max())] for r in baseline])
+  return dict(status='precision_measured', cases=8, profiles=rows, cpu_runtime=progress['cpu_runtime'],
+              original_cpu=reference, numerical_equivalence_verified=False)
+
+
+def validate(release, progress, name=TRIAL, expected=None):
   from contextlib import ExitStack
   from openpilot.tools.jetson import engine_candidates, onnx_contract, prepare_engine, trt_observation
   progress['phase'] = 'archived_plan'
-  identity = artifacts(ROOT)
+  identity = artifacts(ROOT, name)
+  require(identity == expected if expected is not None else name == TRIAL, 'Experiment identity changed')
   graph, plan, graph_sha, plan_sha = identity
   progress['phase'] = 'native_model'
   import onnx
@@ -158,8 +234,12 @@ def validate(release, progress):
   spec = spec_from_onnx(str(original), frame_skip=4)
   require(spec.to_dict() == marker['model'] and spec.output_slices['hidden_state'] == slice(1064, 1576)
           and spec.packed_nelem == 524 and spec.feat_dim == 512, 'Native contract mismatch')
-  require(hashlib.sha256(adapt(onnx.load(original)).SerializeToString()).hexdigest() == graph_sha,
-          'Graph differs from the existing image adapter')
+  expected_graph = adapt(onnx.load(original))
+  if name == FP32:
+    from openpilot.tools.jetson.engine_experiments import fp32_compute
+    expected_graph = fp32_compute(expected_graph)
+  require(hashlib.sha256(expected_graph.SerializeToString()).hexdigest() == graph_sha, 'Unexpected experiment graph')
+  del expected_graph
   pair = onnx_contract.verify_pair(original, graph, MODEL, graph_sha)
   progress['phase'] = 'abi'
   import tensorrt as trt
@@ -176,9 +256,15 @@ def validate(release, progress):
     stack.callback(gpu.close)
     engine_candidates.check_bindings(gpu, pair['candidate'])
     progress['phase'] = 'comparison'
-    result = screen(spec, gpu, cpu, adapted, pair['original'])
+    if expected is None:
+      result = screen(spec, gpu, cpu, adapted, pair['original'])
+    else:
+      samples = precision_samples(gpu, cpu, adapted, pair['original'])
+      result = dict(plan_sha256=plan_sha, graph_sha256=graph_sha, graph_captured=gpu.graph_exec is not None)
     progress['phase'] = 'cleanup'
-  require(artifacts(ROOT) == identity and prepare_engine.digest(original) == MODEL, 'Artifact changed during validation')
+  require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Artifact changed during validation')
+  if expected is not None:
+    return result, samples
   return dict(result, plan_sha256=plan_sha, adapter_sha256=graph_sha, cpu_runtime=progress['cpu_runtime'])
 
 
@@ -187,7 +273,7 @@ def failure(exc, phase):
   return dict(status='aborted', phase=phase, error=message)
 
 
-def worker(parent, release, out):
+def worker(parent, release, out, compare):
   from openpilot.tools.jetson.nexo_n16_candidate_supervisor import child_session
   child_session(parent)
   os.dup2(2, 1)  # Preserve the SSH JSON channel even if a native library writes stdout.
@@ -195,12 +281,16 @@ def worker(parent, release, out):
   os.environ.update(CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
   progress = {'phase': 'imports'}
   try:
-    report = validate(release, progress)
+    report = compare_precision(release, progress) if compare else validate(release, progress)
   except Exception as exc:
     report = failure(exc, progress['phase'])
     if 'cpu_runtime' in progress:
       report['cpu_runtime'] = progress['cpu_runtime']
-  out.send_bytes(json.dumps(report, allow_nan=False).encode())
+    if 'profile' in progress:
+      report['profile'] = progress['profile']
+  payload = json.dumps(report, allow_nan=False, separators=(',', ':')).encode()
+  require(len(payload) <= 4092, 'Oversized worker report')
+  out.send_bytes(payload)
 
 
 def reverse_offroad(live_port=None):
@@ -216,7 +306,7 @@ def reverse_offroad(live_port=None):
   return port
 
 
-def watch(release, config, config_bytes, lock):
+def watch(release, config, config_bytes, lock, compare=False):
   from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
   from openpilot.tools.jetson.carrot_external_stage import protected_data
   from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
@@ -244,7 +334,7 @@ def watch(release, config, config_bytes, lock):
   require(len(os.listdir('/proc/self/task')) == 1 and 'tensorrt' not in sys.modules, 'Clean supervisor required')
   context = multiprocessing.get_context('fork')
   rx, tx = context.Pipe(duplex=False)
-  child = context.Process(target=worker, args=(os.getpid(), release, tx))
+  child = context.Process(target=worker, args=(os.getpid(), release, tx, compare))
   def check():
     if (select.select([0], [], [], 0)[0] or (ROOT / 'current').resolve() != release or config.read_bytes() != config_bytes
         or not os.path.samestat(os.fstat(lock.fileno()), os.stat(lock.name, follow_symlinks=False))):
@@ -273,7 +363,7 @@ def watch(release, config, config_bytes, lock):
   return dict(result, minimum_available_bytes=monitor['minimum_available_bytes'])
 
 
-def host():
+def host(compare=False):
   require(Path('/etc/nv_tegra_release').is_file(), 'Jetson required')
   release = (ROOT / 'current').resolve(strict=True)
   sys.path[:0] = [str(release), str(release / 'carrot-server/third_party/jetlink')]
@@ -292,18 +382,28 @@ def host():
       fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:
       raise RuntimeError('Other research active') from exc
-    return watch(release, config, original, lock)
+    return watch(release, config, original, lock, compare)
 
 
-def host_main():
+def host_main(compare):
   try:
-    result = host()
+    result = host(compare)
   except Exception as exc:
     result = failure(exc, 'preflight_or_monitor')
   print(json.dumps(result, allow_nan=False))
 
 
-def verify_result(result):
+def verify_result(result, compare=False):
+  if compare and isinstance(result, dict) and result.get('status') != 'aborted':
+    require(result.get('status') == 'precision_measured' and result.get('numerical_equivalence_verified') is False
+            and result.get('cases') == 8 and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
+            and set(result.get('profiles', {})) == set(PROFILES) and result['profiles'][TRIAL]['plan_sha256'] == LEVEL5_SHA,
+            'Incomplete precision comparison')
+    for row in result['profiles'].values():
+      errors = row['case_max_abs_error']
+      require(len(errors) == 8 and all(type(e) in (float, int) and math.isfinite(e) and e >= 0 for e in errors)
+              and max(errors) == row['gpu_vs_original_by_slice']['outputs'], 'Invalid case maxima')
+    return result
   require(isinstance(result, dict) and result.get('status') in ('aborted', 'accuracy_rejected', 'synthetic_passed'), 'Invalid result')
   if result['status'] == 'synthetic_passed':
     require(result.get('cpu_runtime', {}).get('cpu_sessions') == 2, 'Missing CPU reference sessions')
@@ -319,35 +419,36 @@ def verify_result(result):
   return result
 
 
-def client():
+def client(compare=False):
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
   from openpilot.tools.nexo_usb import probe
   probe.guard()
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
-  source = Path(__file__).read_text().split('\ndef client():', 1)[0] + '\nhost_main()\n'
+  source = Path(__file__).read_text().split('\ndef client(', 1)[0] + f'\nhost_main({bool(compare)})\n'
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
   with probe.child(command) as peer:
     result = probe.read_peer(peer, timeout=530)
   probe.guard()
   probe.require_usb_route('usb0')
-  return verify_result(result)
+  return verify_result(result, compare)
 
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--parked-no-research', required=True, action='store_true')
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
-  parser.parse_args()
+  parser.add_argument('--compare-precision', action='store_true', help='Compare three retained plans without approving any')
+  compare = parser.parse_args().compare_precision
   try:
-    report = client()
+    report = client(compare)
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  report.update(trial=TRIAL, model_sha256=MODEL, absolute_limit=LIMIT, engine_built=False, driving_approved=False,
+  report.update(trial='precision_comparison' if compare else TRIAL, model_sha256=MODEL, absolute_limit=LIMIT, engine_built=False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  return int(report['status'] != 'synthetic_passed')
+  return int(report['status'] != ('precision_measured' if compare else 'synthetic_passed'))
 
 
 if __name__ == '__main__':
