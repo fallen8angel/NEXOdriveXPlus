@@ -380,6 +380,49 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 - 로컬 x86_64 환경의 별도 기준값과 실제 모델을 사용한 실행에서는 두 계측 대조가 모두 일치했습니다. 첫 합성곱의 입력과 출력은 두 경로 사이에서 같았고 첫 GELU의 최대 차이는 약 0.00000143이었습니다. 첫 합성곱의 FP64 재계산과 각 경로의 차이는 약 0.00004126이었습니다. Jetson의 ARM CPU에서도 같은 현상이 나타나는지는 확인이 필요합니다. `cpu_trace_measured`는 진단 완료만 표시합니다. 0.005 허용 오차와 연속 140프레임 요구 조건은 유지합니다.
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`, 당근깃 사본 carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`, 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `third_party/jetlink/jetlink/server/backends/ort/engine.py`는 동일한 blob `00d69c062e350fca802fc52f6abb1a310b78f416`입니다. Jetlink의 세션 및 제공자 확인 방식을 검토하고, `onnx_patch.py`의 정적 형상 검사(당근 두 저장소 blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`, 당근젯슨 blob `d6afc28fa9cef377e2c5349082a48fa5622f2be3`)와 기존 NEXO CPU 기준 실행기를 사용합니다. 공급사 코드, MIT 고지, 원본 모델과 엔진은 변경하지 않았습니다.
 
+## ARM64 FP16 그룹 합성곱의 편향 적용 검증
+
+### 확인된 범위
+
+- `ed968fff43cde8642bf9d5d69af4505f2b25ea4b`의 Jetson 로그에서 `cpu_trace_measured`를 확인했습니다. 두 입력군 각각 8개에서 원본 및 FP32 대조 그래프의 계측 전후 출력이 일치했습니다. 두 경로 사이에 첫 합성곱의 입력과 출력은 같았습니다. 최대 절대 차이는 `vision/gelu_2`에서 0.00003052, `vision/add_3`에서 14.53896, `vision/add_11`에서 340.73334였습니다. 관측한 17개 지점의 자료형은 모두 FP32였고 그 사이에 FP16 연산이 있었습니다. 전체 최종 출력에서 38,151개가 0.005를 넘었습니다.
+- [ONNX Runtime 1.23.2의 ARM64 FP16 Conv](https://github.com/microsoft/onnxruntime/blob/a83fc4d58cb48eb68890dd689f94f28288cf2278/onnxruntime/core/providers/cpu/fp16/fp16_conv.cc#L543-L557)는 그룹별 가중치와 출력 주소를 옮길 때 편향 포인터에 그룹의 시작 위치를 더하지 않습니다. [Microsoft의 수정 af2449eb](https://github.com/microsoft/onnxruntime/commit/af2449eb21dc82cac25853f23a19e6c2b477a7f9)는 이 부분을 고칩니다. 같은 커밋에 포함된 가중치 패킹 문제는 이번 NEXO 실측에서 확인하지 않았습니다.
+- QEMU aarch64(Cortex-A76), Linux aarch64용 ONNX Runtime 1.23.2와 실제 모델로 스트레스 8개를 실행했습니다. 원본 출력 SHA-256은 `0f0c91a91d4997254e19e09cf2f94c5b037842c3b6df74c43c703b88412b5240`, 이전 17개 지점 계측 그래프의 SHA-256은 `5beb972fb4fa957567f2eec3e9a2b2867290d8b27e6a6712aea4de4d4176f67c`로 Jetson 기록과 일치했습니다. 에뮬레이션 실행 시간은 성능 지표로 사용하지 않습니다.
+- ARM 실행 그래프에서 `vision/conv2d_11`, `vision/conv2d_21`, `vision/conv2d_47`은 각각 입력 64, 128, 256채널의 FP16 그룹 합성곱입니다. 각 그룹은 입력 하나에서 출력 두 개를 만듭니다. 원본 CPU 구현은 첫 그룹의 편향값 두 개를 모든 그룹에 반복합니다. 같은 형태의 `vision/conv2d_57`은 해당 실행 그래프에서 FP32여서 수정 대상에서 제외합니다. 이 결함으로 보관된 TensorRT 엔진과 FP32 CPU 사이의 차이까지 설명할 수는 없습니다.
+
+### 실기 재현과 임시 교정 시험
+
+차량과 물리적으로 분리하고 시동을 끈 시험대에서 USB 연결을 유지한 채 실행합니다. Offroad, 보호된 Display Only 설치, 외장 AI 및 다른 연구 미실행 상태가 필요합니다. 다른 연구가 진행 중이면 중단하지 마십시오.
+
+```bash
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --test-group-bias
+```
+
+- 기존 입력 및 원본 CPU 출력 해시를 고정하고 ORT가 변환을 마친 실행 그래프에 입력과 출력 각각 3개를 추가합니다. 계측 전후 공개 출력 바이트가 전부 일치해야 합니다. 임시 복사본에서만 입력 채널 인덱스를 0, 0, 1, 1, … 순서로 복제하고 그룹 수를 두 배로 바꿔 각 출력에 고유한 편향값을 적용합니다. 가중치와 편향 배열은 그대로입니다. 두 경로의 첫 대상 연산에 전달되는 원래 입력은 바이트 단위로 대조합니다.
+- 두 그래프의 SHA-256을 검사합니다. 대조용은 `bfc073ad02a1751251e51a9d9dc67ec29868303c8366ca39463c36900359fb60`, 임시 교정용은 `f4c28729e79dcf81378d8404b4cfad33b5ae49a5d9bba29e787925de5fca2c91`입니다. 시험대에서 익명 메모리를 사용합니다. 런타임 패키지와 원본 파일은 변경하지 않으며 TensorRT를 로드하거나 빌드하지 않습니다.
+- `group_checks`는 각 경로의 실제 입력에 편향값부터 넣고 7×7 곱셈과 덧셈마다 한 번씩 FP16으로 반올림하는 독립 계산과 비교합니다. 각 쌍은 [값이 다른 원소 수, 최대 절대 차이]입니다. `original_vs_repeated`가 0이고 `original_vs_declared`가 크면 첫 두 편향의 반복 적용을 지지합니다. `expanded_vs_declared`는 교정 경로에서 각 채널에 지정된 편향을 검산합니다. 합성곱 내부 비교에는 0.005 이하의 차이도 포함합니다.
+- `rows`의 첫 열은 전체 최종 출력에서 0.005를 초과한 수입니다. `expanded_vs_original`은 기존 원본 CPU와의 차이, `expanded_vs_wide`는 FP32 CPU와의 차이입니다. `group_bias_measured`는 측정 완료를 의미합니다. 기존 CPU 기준값을 바꾸거나 어느 경로도 정답으로 승인하지 않습니다. 임시 교정과 공식 수정 런타임의 독립 대조, 원본과의 차이에 대한 판정, GPU 정확도와 140프레임 검증이 남았습니다.
+- 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`, 당근깃 사본 carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`, 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 Jetlink `server/backends/ort/worker.py`는 동일한 blob `a8bc9962bc30f712bab5ddd415204b26c54f517b`입니다. 기존 Jetlink와 NEXO의 CPU 세션 검사, 메모리 감시와 잠금을 유지했습니다. N16의 비중첩 합성곱 검산은 이 모델의 패딩과 보폭에 맞지 않아 전용 계산을 추가했습니다. ONNX Runtime과 Jetlink의 MIT 고지와 공급사 소스는 그대로입니다.
+
+### ARM 에뮬레이션 결과
+
+동일한 스트레스 입력 8개에서 각 경로가 실제로 받은 피연산자를 사용했습니다. 아래는 중간 합성곱의 수치 불일치 건수이며 각 행의 마지막 열은 임시 교정 경로 자체의 입력으로 검산한 결과입니다.
+
+| 대상 | 원소 수 | 기존 실행과 첫 편향 쌍 반복 | 기존 실행과 지정된 편향 | 임시 교정과 지정된 편향 |
+| --- | ---: | ---: | ---: | ---: |
+| vision/conv2d_11 | 524,288 | 0 | 516,096 | 0 |
+| vision/conv2d_21 | 262,144 | 0 | 260,083 | 0 |
+| vision/conv2d_47 | 131,072 | 0 | 130,427 | 0 |
+
+기존 세 연산의 지정 편향 대비 최대 차이는 각각 23.125, 16.912109375, 23.2421875였습니다. 계측한 원본 공개 출력은 기존 8개 입력 결과와 바이트 단위로 일치했습니다. 임시 교정 경로의 공개 출력 SHA-256은 `ae12440a7b585f2f9494055747bf7ad62182fa9b6a3a6b573a3f278cf5ed8be7`입니다.
+
+| 스트레스 최종 출력의 기준 | 0.005 초과 / 20,608 | 주행 계획 최대 차이 | 전체 최대 차이 |
+| --- | ---: | ---: | ---: |
+| FP32 CPU와 기존 원본 CPU | 18,821 | 500 | 500 |
+| FP32 CPU와 임시 교정 CPU | 9,715 | 4 | 7.59375 |
+| 기존 원본 CPU와 임시 교정 CPU | 18,839 | 496 | 496 |
+
+이 비교는 ARM CPU의 기준값에 큰 영향을 주는 원인을 보여 줍니다. FP32 대조군도 원본과 다른 연산 정밀도를 사용하므로 이를 정답으로 간주하지 않습니다. 기존 원본 기준 검사는 실패 상태를 유지합니다. 에뮬레이터에서는 스트레스 입력만 검산했으며 단일 펄스까지 포함하는 Jetson 실측이 필요합니다.
+
 ## 출처 및 호환성
 
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/onnx_patch.py`(blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`)에서 layernorm_in_fp32의 국소 형 변환 방식을 참고했습니다. 해당 함수는 LayerNormalization용이어서 ReduceL2 경로만 별도로 구현했습니다. 기존 MIT 고지를 유지합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `server/backends/trt/build.py`(blob `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`)와 NEXO `fd2873d0`의 nexo_n16_trt_memory, nexo_n16_integrated_precision, trt_observation을 대조했습니다. 기존 N16 연구 파일은 변경하지 않았습니다.

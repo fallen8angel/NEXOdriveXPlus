@@ -1248,6 +1248,123 @@ def cpu_trace_trial(spec, contract, original, graph, progress):
   return report
 
 
+GROUP_BIAS = 'group_bias'
+CPU_MODES = (CPU_TRACE, GROUP_BIAS)
+# Reverse graph order allows insertions without disturbing earlier nodes.
+GROUPS = (('vision/add_9', 'vision/conv2d_47', 256), ('vision/add_3', 'vision/conv2d_21', 128),
+          ('vision/add_1', 'vision/conv2d_11', 64))
+GROUP_HASHES = ('bfc073ad02a1751251e51a9d9dc67ec29868303c8366ca39463c36900359fb60',
+                'f4c28729e79dcf81378d8404b4cfad33b5ae49a5d9bba29e787925de5fca2c91')
+BIAS_CHECKS = ('original_vs_repeated', 'original_vs_declared', 'expanded_vs_declared')
+
+
+def group_graph(model, expand):
+  """On a private ORT graph only, give each output its own input channel and unchanged kernel and bias."""
+  import copy
+  import numpy as np
+  import onnx
+  graph = copy.deepcopy(model) if expand else model
+  g = graph.graph
+  positions = {y: i for i, n in enumerate(g.node) for y in n.output}
+  require([v.name for v in g.output] == ['outputs'], 'Unexpected group output')
+  for source, target, channels in GROUPS:
+    i = positions[target]
+    n = g.node[i]
+    attrs = {a.name: onnx.helper.get_attribute_value(a) for a in n.attribute}
+    require(n.op_type == 'Conv' and not n.domain and len(n.input) == 3 and n.input[0] == source
+            and attrs == dict(group=channels, pads=[3]*4, auto_pad=b'NOTSET', strides=[2, 2], dilations=[1, 1]),
+            'Unexpected group convolution: ' + target)
+    if expand:
+      prefix = target + '_expand'
+      index = prefix + '_index'
+      g.initializer.append(onnx.numpy_helper.from_array(np.repeat(np.arange(channels, dtype=np.int64), 2), index))
+      next(a for a in n.attribute if a.name == 'group').i = 2 * channels
+      n.input[0] = prefix
+      g.node.insert(i, onnx.helper.make_node('Gather', [source, index], [prefix], axis=1))
+  info = {v.name: v for v in onnx.shape_inference.infer_shapes(graph).graph.value_info}
+  shapes = {'outputs': (1, 2576)}
+  for source, target, channels in GROUPS:
+    for key, c in ((source, channels), (target, 2 * channels)):
+      tt = info[key].type.tensor_type
+      shapes[key] = (1, c, 2048 // c, 4096 // c)
+      require(tt.elem_type == onnx.TensorProto.FLOAT16 and tuple(d.dim_value for d in tt.shape.dim) == shapes[key],
+              'Unexpected ARM FP16 tensor: ' + key)
+      g.output.append(info[key])
+  onnx.checker.check_model(graph, full_check=True)
+  data = graph.SerializeToString()
+  require(hashlib.sha256(data).hexdigest() == GROUP_HASHES[int(expand)], 'Changed ARM execution graph')
+  return data, shapes
+
+
+def group_replay(x, weight, bias):
+  """Replay bias-first 7x7 FMA, rounding once per tap to half. Inputs are the actual FP16 operands."""
+  import numpy as np
+  c = x.shape[1]
+  require(x.shape == (1, c, 2048 // c, 4096 // c) and weight.shape == (2*c, 1, 7, 7) and bias.shape == (2*c,)
+          and all(v.dtype == np.float16 and np.isfinite(v).all() for v in (x, weight, bias)), 'Invalid group operands')
+  padded = np.pad(x[0].astype(np.float64), ((0, 0), (3, 3), (3, 3)))[:, None]
+  w = weight.reshape(c, 2, 7, 7).astype(np.float64)
+  y = bias.reshape(c, 2, 1, 1).astype(np.float64)
+  with np.errstate(over='raise', invalid='raise'):
+    for row in range(7):
+      for col in range(7):
+        patch = padded[:, :, row:row+x.shape[2]:2, col:col+x.shape[3]:2]
+        y = (y + patch * w[:, :, row, col, None, None]).astype(np.float16).astype(np.float64)
+  return y.reshape(1, 2*c, x.shape[2]//2, x.shape[3]//2)
+
+
+def group_errors(checks, weights, native, expanded):
+  import numpy as np
+  for source, target, channels in GROUPS:
+    w, b = weights[target]
+    repeated = np.tile(b[:2], channels)
+    for label, values, offset in zip(BIAS_CHECKS, (native, native, expanded), (repeated, b, b), strict=True):
+      delta = np.abs(group_replay(values[source], w, offset) - values[target])
+      stat = checks[target][label]
+      stat[0] += int(np.count_nonzero(delta))
+      stat[1] = max(stat[1], float(delta.max()))
+
+
+def group_trial(spec, contract, original, graph, progress):
+  from contextlib import ExitStack
+  import numpy as np
+  import onnx
+  from openpilot.tools.jetson import model_accuracy, onnx_contract
+  with ExitStack() as stack:
+    cpu, wide = cpu_references(stack, original, graph, progress)
+    samples, _ = l2_references(spec, contract, cpu, wide, keep_candidate=True)
+    options = cpu.session.get_session_options()
+  progress['phase'] = 'group_graph'
+  model = cpu_execution_graph(original, options, samples)
+  expanded, shapes = group_graph(model, True)
+  control, meta = group_graph(model, False)
+  require(meta == shapes, 'Group trace shapes changed')
+  params = {v.name: v for v in model.graph.initializer}
+  nodes = {v: n for n in model.graph.node for v in n.output}
+  weights = {k: tuple(onnx.numpy_helper.to_array(params[v]).copy() for v in nodes[k].input[1:]) for _, k, _ in GROUPS}
+  del nodes, params, model
+  checks = {k: {label: [0, 0.] for label in BIAS_CHECKS} for _, k, _ in GROUPS}
+  rows = {key: {} for key in samples}
+  with ExitStack() as stack:
+    a, b = cpu_references(stack, stack.enter_context(sealed_file(control)), stack.enter_context(sealed_file(expanded)), progress)
+    progress['phase'] = 'group_compare'
+    for key, batch in samples.items():
+      for feeds, baseline, digest, wide_out in batch:
+        native, trial = a.run(feeds), b.run(feeds)
+        for v in (native, trial):
+          onnx_contract.validate_outputs(v, shapes, dict.fromkeys(shapes, np.float16))
+        require(native['outputs'].tobytes() == baseline.tobytes(), 'Group instrumentation changed reference')
+        require(native[GROUPS[-1][0]].tobytes() == trial[GROUPS[-1][0]].tobytes(), 'Group entry changed')
+        require(model_accuracy.input_digest(feeds) == digest, 'Changed group inputs')
+        group_errors(checks, weights, native, trial)
+        layer_row(rows[key], 'wide_vs_original', wide_out, baseline)
+        layer_row(rows[key], 'expanded_vs_original', trial['outputs'][0], baseline)
+        layer_row(rows[key], 'expanded_vs_wide', trial['outputs'][0], wide_out)
+  return dict(status='group_bias_measured', engine_built=False, numerical_equivalence_verified=False, cases=8,
+              columns=list(LAYER_COLUMNS), rows=rows, total_cpu_sessions=5, cpu_runtime=progress['cpu_runtime'],
+              graph_hashes=list(GROUP_HASHES), group_checks=checks)
+
+
 def l2_plan(data, trt, build, progress):
   return bench_plan(data, trt, build, progress, layers=False)
 
@@ -1387,7 +1504,7 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
     require(name == TRIAL and plan_sha == LEVEL5_SHA, 'Expected retained level 5 baseline')
     progress['phase'] = 'l2_graph'
     data = l2_graph(expected_graph)
-  elif trace in (*LAYER_MODES, CPU_TRACE):
+  elif trace in (*LAYER_MODES, *CPU_MODES):
     require(name == FP32 and plan_sha == FP32_SHA, 'Unexpected layer profile')
   elif trace:
     progress['phase'] = 'policy_reference'
@@ -1403,8 +1520,9 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
       sys.path[:] = before
   del expected_graph, policy_graph
   pair = onnx_contract.verify_pair(original, graph, MODEL, graph_sha)
-  if trace == CPU_TRACE:
-    result = cpu_trace_trial(spec, pair['original'], original, graph, progress)
+  if trace in CPU_MODES:
+    trial = group_trial if trace == GROUP_BIAS else cpu_trace_trial
+    result = trial(spec, pair['original'], original, graph, progress)
     require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'CPU baseline changed')
     return result
   progress['phase'] = 'abi'
@@ -1465,7 +1583,7 @@ def worker(parent, release, out, compare):
   os.environ.update(CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
   progress = {'phase': 'imports'}
   try:
-    if compare in (*LAYER_MODES, CPU_TRACE):
+    if compare in (*LAYER_MODES, *CPU_MODES):
       report = validate(release, progress, FP32, artifacts(ROOT, FP32), trace=compare)
     elif compare == HEADS:
       report = trace_heads(release, progress)
@@ -1477,7 +1595,7 @@ def worker(parent, release, out, compare):
       report = compare_precision(release, progress) if compare else validate(release, progress)
   except Exception as exc:
     report = failure(exc, progress['phase'])
-    if compare in (L2, CPU_TRACE, *LAYER_MODES):
+    if compare in (L2, *CPU_MODES, *LAYER_MODES):
       report['engine_built'] = progress.get('engine_built', False)
     if compare in LAYER_MODES and 'layer_cpu_only' in progress:
       report.update(layer_cpu_only=progress['layer_cpu_only'], numerical_equivalence_verified=False)
@@ -1579,7 +1697,7 @@ def watch(release, config, config_bytes, lock, compare=False):
   port = reverse_offroad()
   first_check = time.monotonic()
   evidence = {}
-  if compare in (ALL_HEADS, CPU_TRACE):
+  if compare in (ALL_HEADS, *CPU_MODES):
     try:
       require(unchanged() and disk_ok(), 'Memory preflight guard denied')
       wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence)
@@ -1745,7 +1863,30 @@ def verify_cpu_trace(result):
   return result
 
 
+def verify_groups(result):
+  runtime = result.get('cpu_runtime', {})
+  checks = result.get('group_checks', {})
+  require(result.get('status') == 'group_bias_measured' and result.get('engine_built') is False
+          and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
+          and runtime.get('cpu_sessions') == 2 and runtime.get('arch') == 'aarch64' and runtime.get('version') == '1.23.2'
+          and result.get('total_cpu_sessions') == 5 and result.get('graph_hashes') == list(GROUP_HASHES)
+          and result.get('columns') == list(LAYER_COLUMNS) and set(result.get('rows', {})) == set(L2_BASELINES)
+          and set(checks) == {k for _, k, _ in GROUPS}, 'Incomplete group comparison')
+  for _, k, channels in GROUPS:
+    require(set(checks[k]) == set(BIAS_CHECKS), 'Missing group replay')
+    for row in checks[k].values():
+      require(isinstance(row, list) and len(row) == 2 and type(row[0]) is int and 0 <= row[0] <= 16*2*channels*(1024//channels)*(2048//channels)
+              and valid_peak(row[1]) and row[1] <= 131008 and (row[0] == 0) == (row[1] == 0), 'Invalid group replay')
+  for row in result['rows'].values():
+    require(set(row) == {'wide_vs_original', 'expanded_vs_original', 'expanded_vs_wide'}, 'Missing group control')
+    for values in row.values():
+      check_layer_row(values)
+  return result
+
+
 def verify_result(result, compare=False):
+  if compare == GROUP_BIAS and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_groups(result)
   if compare == CPU_TRACE and isinstance(result, dict) and result.get('status') != 'aborted':
     return verify_cpu_trace(result)
   if compare in LAYER_MODES and isinstance(result, dict) and result.get('status') != 'aborted':
@@ -1809,12 +1950,12 @@ def client(compare=False):
   probe.guard()
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
-  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, CPU_TRACE, *LAYER_MODES) else bool(compare)
+  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, *CPU_MODES, *LAYER_MODES) else bool(compare)
   source = Path(__file__).read_text().split('\ndef client(', 1)[0] + f'\nhost_main({mode!r})\n'
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
   with probe.child(command) as peer:
-    result = probe.read_peer(peer, timeout=530 + (HEADROOM_LIMIT_S if mode in (ALL_HEADS, CPU_TRACE) else 0))
+    result = probe.read_peer(peer, timeout=530 + (HEADROOM_LIMIT_S if mode in (ALL_HEADS, *CPU_MODES) else 0))
   probe.guard()
   probe.require_usb_route('usb0')
   return verify_result(result, compare)
@@ -1833,11 +1974,14 @@ def main():
   modes.add_argument('--trace-layers', action='store_true', help='CPU controls and one RAM-only FP32 plan with 16 added outputs')
   modes.add_argument('--trace-fp32-layers', action='store_true', help='Repeat original unchanged and trace only FP32 layers')
   modes.add_argument('--test-split-heads', action='store_true', help='Test independent output heads on three FP32 activations')
+  modes.add_argument('--test-group-bias', action='store_true', help='Check three ARM FP16 grouped convolutions using independent per-channel bias')
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
   compare = args.compare_precision
-  if args.trace_cpu_precision:
+  if args.test_group_bias:
+    compare = GROUP_BIAS
+  elif args.trace_cpu_precision:
     compare = CPU_TRACE
   elif args.test_all_heads:
     compare = ALL_HEADS
@@ -1859,12 +2003,13 @@ def main():
     report = client(compare)
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  trial = compare if compare in (HYBRID, TRACE, L2, HEADS, CPU_TRACE, *LAYER_MODES) else ('precision_comparison' if compare else TRIAL)
+  trial = compare if compare in (HYBRID, TRACE, L2, HEADS, *CPU_MODES, *LAYER_MODES) else ('precision_comparison' if compare else TRIAL)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
                 engine_built=report.get('engine_built') if compare in (L2, *LAYER_MODES) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {CPU_TRACE: 'cpu_trace_measured', ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured',
+  expected = {GROUP_BIAS: 'group_bias_measured', CPU_TRACE: 'cpu_trace_measured',
+              ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured',
               FP32_LAYERS: 'fp32_layers_measured', LAYERS: 'layers_measured',
               HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured',
               TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
