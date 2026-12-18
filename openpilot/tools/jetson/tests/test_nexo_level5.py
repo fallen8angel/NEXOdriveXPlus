@@ -2154,6 +2154,16 @@ def test_pool_real_partitions_are_pinned_and_image_only():
     assert [v.name for v in onnx.load(first).graph.output] == list(level5.BALANCED_SHAPES)
     assert [len(onnx.load(bodies[k]).graph.node) for k in ('block6', 'block9', 'view')] == [288, 267, 240]
     assert all(list(onnx.load(b).graph.output) == list(graph.graph.output) for b in bodies.values())
+  bridge = {}
+  source = level5.pool_source(usb=True, balanced=True, bridge=True)
+  assert len(shlex.quote(source).encode()) < 130000
+  exec(source, bridge)
+  with ExitStack() as files:
+    first, bodies = bridge['cadence_parts'](graph, files)
+    assert [v.name for v in onnx.load(first).graph.output] == list(level5.BRIDGE_SHAPES)
+    assert set(bodies) == {'view', 'block6'}
+    assert bridge['tail_input']('arm_first') == 'InsertedPrecisionFreeCast_vision/add_1'
+    assert bridge['tail_input']('arm_control') == level5.ARM_TAP
   assert list(tail.output) == list(graph.graph.output)
 
 
@@ -2351,15 +2361,15 @@ def test_usb_envelope_rejects_tamper_and_accepts_jlnk_padding():
     level5.usb_receive(link, key, 8, 1, 960)
 
 
-@pytest.mark.parametrize('balanced', [False, True])
-def test_usb_authenticated_feedback_loop(spec, monkeypatch, balanced):
+@pytest.mark.parametrize('balanced,bridge', [(False, False), (True, False), (True, True)])
+def test_usb_authenticated_feedback_loop(spec, monkeypatch, balanced, bridge):
   pytest.importorskip('zstandard')
   import socket
   import numpy as np
   from concurrent.futures import ThreadPoolExecutor
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
   scope = {}
-  exec(level5.pool_source(usb=True, balanced=balanced), scope)
+  exec(level5.pool_source(usb=True, balanced=balanced, bridge=bridge), scope)
   monkeypatch.setattr(level5, 'FRAMES', 4)
   scope['FRAMES'] = 4
   frames, controls, calls = [], [], []
@@ -2369,14 +2379,25 @@ def test_usb_authenticated_feedback_loop(spec, monkeypatch, balanced):
     out[1064] = len(controls)
     return out
   secret = os.urandom(32)
-  a, b = socket.socketpair()
+  if bridge:
+    with socket.socket() as server:
+      server.bind(('127.0.0.1', 0))
+      server.listen(1)
+      b = socket.create_connection(server.getsockname())
+      a, _ = server.accept()
+  else:
+    a, b = socket.socketpair()
   with a, b, scope['usb_decode']() as restore, ThreadPoolExecutor(max_workers=1) as worker:
     remote = worker.submit(scope['usb_serve'], JetlinkNcmTcpTransport(a), secret, spec, run, frames, restore)
-    times = level5.usb_stream(JetlinkNcmTcpTransport(b), secret, np.zeros((6,128,256), np.uint8), lambda: calls.append(True), balanced=balanced)
+    times = level5.usb_stream(JetlinkNcmTcpTransport(b), secret, np.zeros((6,128,256), np.uint8), lambda: calls.append(True),
+                              balanced=balanced, bridge=bridge)
     outputs, durations = remote.result(timeout=5)
   count = 9 if balanced else 5
   assert len(outputs) == len(frames) == count and len(calls) == count+1
   assert controls == list(range(count))
+  if bridge:
+    assert times['trace']['worst']['total_ms'] == times['ms']['total'][2]
+    assert times['trace']['first']['total_ms'] == times['first_ms']
   if balanced:
     assert times['steady_raw'] == 0 and times['first_request_bytes'] < 4096
   assert times['request_bytes'][2] < 4096 and 0 < durations[0] <= durations[-1]
@@ -2395,12 +2416,12 @@ def test_usb_bad_feedback_stops_before_inference(spec):
                      lambda *args: pytest.fail('bad state reached inference'), [], lambda *args: raw)
 
 
-@pytest.mark.parametrize('key', (*level5.USB_PATHS, 'native2', 'block6', 'block9'))
+@pytest.mark.parametrize('key', (*level5.USB_PATHS, 'native2', 'block6', 'block9', 'arm_first'))
 def test_usb_runner_preserves_queue_and_uses_own_feature(spec, key):
   import numpy as np
   from jetlink.queues import PolicyQueues
   scope = {}
-  exec(level5.pool_source(usb=True, balanced=key not in level5.USB_PATHS), scope)
+  exec(level5.pool_source(usb=True, balanced=key not in level5.USB_PATHS, bridge=key == 'arm_first'), scope)
   reference = PolicyQueues(spec)
   gpu_inputs = {k: np.empty(spec.input_shapes[k], np.float16) for k in level5.IMAGES}
   features = {k: np.zeros(shape, np.float32) for k, shape in scope['STAGE_SHAPES'].items()}
@@ -2417,7 +2438,7 @@ def test_usb_runner_preserves_queue_and_uses_own_feature(spec, key):
       assert np.array_equal(feeds[name], expected[name])
     if key not in ('native4', 'native2'):
       tap = scope['STAGE_TAILS'][key][0]
-      assert feeds[level5.ARM_TAP if key == 'arm_control' else tap] is features[tap]
+      assert feeds[scope['tail_input'](key)] is features[tap]
     else:
       assert feeds['img'].dtype == np.uint8
     return {'outputs': np.zeros((1, 2576), np.float16)}
@@ -2515,6 +2536,69 @@ def test_balanced_cli_never_approves(monkeypatch, capsys):
   assert report['steady_frames'] == 280 and report['threads'] == dict.fromkeys(level5.BALANCED_PATHS, 2)
   assert report['trial'] == 'usb_balanced' and report['absolute_limit'] == .005
   assert not any(report[k] for k in ('driving_approved', 'production_cache_published', 'numerical_equivalence_verified', 'live_camera'))
+
+
+def test_bridge_keeps_all_finite_half_values_and_rejects_invalid():
+  import numpy as np
+  x = np.arange(65536, dtype=np.uint16).view(np.float16)
+  finite = x[np.isfinite(x)]
+  for offset in range(0, finite.size, 2576):
+    part = np.resize(finite[offset:offset+2576], 2576)
+    packet = level5.bridge_reply(part, 420001, 9)
+    values, elapsed, tx = level5.bridge_values(packet)
+    assert (elapsed, tx, len(packet)) == (420001, 9, 5164)
+    assert values.astype(np.float16).tobytes() == part.tobytes()
+  for bad in (packet[:-1], packet+b'x', bytes(5164), packet[:-2]+b'\x00\x7c'):
+    with pytest.raises(ValueError):
+      level5.bridge_values(bad)
+  for bad in (part.astype(np.float32), part[:-1], np.full(2576, np.nan, np.float16)):
+    with pytest.raises(ValueError):
+      level5.bridge_reply(bad, 5, 0)
+
+
+def test_bridge_state_binds_hidden_and_controls():
+  import numpy as np
+  packed = level5.usb_controls(2, np.linspace(0, 1, 512))
+  baseline = level5.bridge_state(packed)
+  assert len(baseline) == 2096 and baseline[:48] == packed[:12].tobytes()
+  assert baseline[80:] == bytes(2016)
+  for index in (3, 10, 12, 523):
+    changed = packed.copy()
+    changed[index] += 1
+    assert level5.bridge_state(changed) != baseline
+
+
+def test_bridge_trace_aligns_counters_and_cold_frame():
+  # The second server counter belongs to the first response. The receipt covers the last.
+  rows = [(0, 2, 8, 100, 500, 600, 1, 0), (1, 4, 3, 200, 400, 700, 1, 2),
+          (0, 1, 3, 2_000_000, 56_000_000, 59_000_000, 3, 3)]
+  trace = level5.bridge_trace(rows, 7, 1)
+  assert trace['first']['jetson_retrans'] == 2 and trace['first']['comma_retrans'] == 1
+  assert trace['worst']['frame'] == 2 and trace['worst']['jetson_retrans'] == 4
+  assert trace['retransmits'] == dict(comma_retrans=2, jetson_retrans=5)
+  assert trace['late_with_retrans'] == trace['late_outside_service_50ms'] == 1
+  assert trace['worst']['outside_service_ms'] == 54
+  with pytest.raises(ValueError, match='sample'):
+    level5.bridge_trace(rows, 2, 1)
+  with pytest.raises(ValueError, match='sample'):
+    level5.bridge_trace(rows[::-1], 7, 1)
+
+
+def test_bridge_does_not_approve_or_accept_balanced_receipt(monkeypatch, capsys):
+  def trial(mode, *, balanced, bridge):
+    assert mode == level5.USB and bridge and balanced
+    return dict(status='usb_measured', engine_built=True)
+  monkeypatch.setattr(level5, 'client', trial)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-usb-bridge'])
+  assert level5.main() == 0
+  report = json.loads(capsys.readouterr().out)
+  assert report['trial'] == 'usb_bridge' and report['threads'] == dict.fromkeys(level5.BRIDGE_PATHS, 2)
+  assert report['steady_frames'] == 280 and report['absolute_limit'] == .005
+  assert not any(report[k] for k in ('numerical_equivalence_verified', 'driving_approved', 'production_cache_published', 'live_camera'))
+  with pytest.raises(ValueError, match='requires balanced'):
+    level5.pool_source(usb=True, bridge=True)
+  with pytest.raises(ValueError, match='Missing USB controls'):
+    level5.verify_usb(dict(report, prefix_sha256=level5.BALANCED_SHA), {}, balanced=True, bridge=True)
 
 
 if __name__ == '__main__':

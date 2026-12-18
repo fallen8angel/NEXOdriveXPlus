@@ -3054,19 +3054,43 @@ BALANCED_TAILS = {
 BALANCED_PATHS = (*BALANCED_TAILS, 'native2')
 
 
-def cadence_parts(model, stack, *, arm=False):
+USB_BRIDGE = False
+BRIDGE_SHA = '8d4417674c15c67ba57179c41d2899524e59e08794d7b871e83918a24b76954c'
+BRIDGE_BYTES = 2756608
+BRIDGE_SHAPES = {'vision/gelu_2': (1, 64, 32, 64), 'vision/add_1': (1, 64, 32, 64),
+                 'vision/add_6': (1, 256, 8, 16), POOL_TENSOR: (1, 1024)}
+BRIDGE_TAILS = {
+  'view': STAGE_TAILS['view'],
+  'block6': BALANCED_TAILS['block6'],
+  'arm_control': STAGE_TAILS['arm_control'],
+  'arm_first': ('vision/add_1', 'armrest', 'bd4c35582f88b6725614d093ef4be408a9ce98076affc69775fa2472976c9a41'),
+}
+BRIDGE_PATHS = tuple(BRIDGE_TAILS)
+
+
+def tail_input(key):
+  tap = STAGE_TAILS[key][0]
+  return 'InsertedPrecisionFreeCast_' + tap if key in ('arm_control', 'arm_first') else tap
+
+
+def cadence_parts(model, stack, *, arm=False, arm_key='arm_control'):
   """Keep immutable halves in sealed RAM. Use the exact ORT export for the native control."""
   from onnx import TensorProto, helper
   require(hashlib.sha256(model.SerializeToString()).hexdigest() == (ARM_EXPORT if arm else WIDE_GRAPH), 'Unexpected cadence model')
   images, other = model.graph.input[:2], model.graph.input[2:]
   require(tuple(v.name for v in images) == IMAGES, 'Unexpected cadence images')
-  taps = {k: helper.make_tensor_value_info(ARM_TAP if arm else k, TensorProto.FLOAT, shape)
-          for k, shape in STAGE_SHAPES.items() if not arm or k == 'vision/gelu_2'}
+  keys = [arm_key] if arm else [key for key in STAGE_TAILS if key not in ('arm_control', 'arm_first')]
+  taps = {k: helper.make_tensor_value_info(tail_input(arm_key) if arm else k, TensorProto.FLOAT, shape)
+          for k, shape in STAGE_SHAPES.items() if not arm or k == STAGE_TAILS[arm_key][0]}
   def part(name, inputs, outputs, pin):
     return stack.enter_context(sealed_file(cut_stage(model, name, inputs, outputs, pin)))
-  stage = part('armstem' if arm else 'balance' if USB_BALANCED else 'stages', images, list(taps.values()), ARM_STEM_SHA if arm else STAGE_SHA)
+  stage_name, stage_sha = ('bridge' if USB_BRIDGE else 'balance' if USB_BALANCED else 'stages'), STAGE_SHA
+  if arm:
+    stage_name, stage_sha = ('armstem', ARM_STEM_SHA) if arm_key == 'arm_control' else (
+      'armfirst', '5e016579f730febb459e2efe92f745343b9c5b877b41126a3c2cb9ea54583e8d')
+  stage = part(stage_name, images, list(taps.values()), stage_sha)
   tails = {key: part(name, [taps[tap], *other], list(model.graph.output), pin)
-           for key, (tap, name, pin) in STAGE_TAILS.items() if (key == 'arm_control') == arm}
+           for key, (tap, name, pin) in STAGE_TAILS.items() if key in keys}
   return stage, tails
 
 
@@ -3077,8 +3101,8 @@ def cadence_controls(prefix, tails, samples, progress):
     with ExitStack() as stack:
       first, last = cpu_references(stack, prefix, path, progress)
       progress['phase'] = 'cpu_control_' + key
-      native = key == 'arm_control'
-      name = ARM_TAP if native else STAGE_TAILS[key][0]
+      native = key in ('arm_control', 'arm_first')
+      name = tail_input(key)
       for batch in samples.values():
         for feeds, original, digest, wide in batch:
           vector = first.run({k: feeds[k] for k in IMAGES})[name]
@@ -3108,7 +3132,7 @@ def cadence_static(samples, gpu, tail, key):
       for attempt in range(2):
         result = gpu.run_without_graph()
         validate_outputs(result, STAGE_SHAPES)
-        args[ARM_TAP if key == 'arm_control' else tap] = result[tap]
+        args[tail_input(key)] = result[tap]
         actual = snapshot(tail.run(args))
         current = result[tap].tobytes(), actual.tobytes()
         if not attempt:
@@ -3159,7 +3183,7 @@ def cadence_sequence(spec, session, *, gpu=None, key=None, references=None):
       features = gpu.run_without_graph()
       synced = time.perf_counter_ns()
       validate_outputs(features, STAGE_SHAPES)
-      args[ARM_TAP if key == 'arm_control' else tap] = features[tap]
+      args[tail_input(key)] = features[tap]
       actual = snapshot(session.run(args))
     else:
       feeds = queue.step(frame, packed)
@@ -3208,10 +3232,13 @@ def cadence_trial(spec, original, contract, identity, vendor, build, progress, *
     progress['phase'] = 'cadence_partitions'
     prefix, tails = cadence_parts(onnx.load(graph), files)
     cadence_controls(prefix, tails, samples, progress)
-    if not USB_BALANCED:
-      stem, control = cadence_parts(cpu_execution_graph(original, options, samples), files, arm=True)
-      cadence_controls(stem, control, samples, progress)
-      tails.update(control)
+    if not USB_BALANCED or USB_BRIDGE:
+      arm_model = cpu_execution_graph(original, options, samples)
+      for key in (('arm_control', 'arm_first') if USB_BRIDGE else ('arm_control',)):
+        stem, control = cadence_parts(arm_model, files, arm=True, arm_key=key)
+        cadence_controls(stem, control, samples, progress)
+        tails.update(control)
+      del arm_model
     if not usb:
       references = {}
       for name, path in (('original', original), ('wide', graph)):
@@ -3397,9 +3424,62 @@ def usb_runner(spec, session, gpu, key):
       return snapshot(session.run(dest))
     features = gpu.run_without_graph()
     validate_outputs(features, STAGE_SHAPES)
-    args[ARM_TAP if key == 'arm_control' else tap] = features[tap]
+    args[tail_input(key)] = features[tap]
     return snapshot(session.run(args))
   return run
+
+
+def bridge_state(packed):
+  """Confirm the server retained exactly the feedback returned over this stream."""
+  raw = packed.tobytes()
+  require(len(raw) == 2096, 'Invalid bridge controls')
+  # Keep the bounded decoder layout. Zstd collapses this zero run.
+  return raw[:48] + hashlib.sha256(raw[48:]).digest() + bytes(2016)
+
+
+def tcp_retrans(link):
+  """Same Linux TCP_INFO layout as nexo_usb.probe. Read only the current test socket."""
+  import socket
+  import struct
+  info = link.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+  require(len(info) == 104, 'Missing TCP retransmit counters')
+  return struct.unpack_from('=I', info, 100)[0]
+
+
+def bridge_reply(actual, service_ns, retrans):
+  import struct
+  import numpy as np
+  require(actual.dtype == np.float16 and actual.shape == (2576,) and np.isfinite(actual).all(), 'Invalid native output')
+  return struct.pack('<QI', service_ns, retrans) + actual.tobytes()
+
+
+def bridge_values(payload):
+  import struct
+  import numpy as np
+  require(len(payload) == 5164, 'Invalid bridge reply')
+  service_ns, retrans = struct.unpack_from('<QI', payload)
+  require(0 < service_ns < 2_000_000_000, 'Invalid bridge interval')
+  values = np.frombuffer(payload, '<f2', offset=12).astype(np.float32)
+  require(np.isfinite(values).all(), 'Invalid bridge values')
+  return values, service_ns, retrans
+
+
+def bridge_trace(rows, last, worst):
+  """Align the server's *next* counter with this response. Never subtract clocks on different machines."""
+  events = []
+  for i, (wake, guard, send, service, exchange, total, tx, prior_rx) in enumerate(rows):
+    rx = rows[i+1][-1] if i+1 < len(rows) else last
+    prev_tx = rows[i-1][-2] if i else 0
+    require(tx >= prev_tx and rx >= prior_rx and 0 < service <= exchange, 'Invalid bridge sample')
+    events.append(dict(frame=i, wake_ms=round(wake*1e-6, 6), guard_ms=round(guard*1e-6, 6), send_ms=round(send*1e-6, 6),
+                       service_ms=round(service*1e-6, 6), outside_service_ms=round((exchange-service)*1e-6, 6),
+                       total_ms=round(total*1e-6, 6), comma_retrans=tx-prev_tx, jetson_retrans=rx-prior_rx))
+  steady = events[1:]
+  late = [r for r in steady if r['total_ms'] > 50]
+  return dict(first=events[0], worst=events[worst+1], slowest=sorted(late, key=lambda v: -v['total_ms'])[:3],
+              retransmits={k: sum(r[k] for r in steady) for k in ('comma_retrans', 'jetson_retrans')},
+              late_with_retrans=sum(bool(r['comma_retrans'] or r['jetson_retrans']) for r in late),
+              late_outside_service_50ms=sum(r['outside_service_ms'] > 50 for r in late))
 
 
 def usb_serve(link, secret, spec, run, frames, restore):
@@ -3408,6 +3488,8 @@ def usb_serve(link, secret, spec, run, frames, restore):
   results, durations = [], []
   prior = b''
   keep = not frames
+  if USB_BRIDGE:
+    initial_tx = tcp_retrans(link)
   hidden = np.zeros(512, np.float32)
   count = usb_count(USB_BALANCED)
   for i in range(count + 1):
@@ -3420,13 +3502,21 @@ def usb_serve(link, secret, spec, run, frames, restore):
     else:
       require(frames[i] == prior, 'Changed USB replay images')
     packed = usb_controls(i, hidden)
-    require(packed.tobytes() == raw[IMAGE_SIZE:], 'Remote feedback mismatch')
+    require((bridge_state(packed) if USB_BRIDGE else packed.tobytes()) == raw[IMAGE_SIZE:], 'Remote feedback mismatch')
     image = np.frombuffer(prior, np.uint8).reshape(spec.warped_shape)
     actual = run(image, packed)
     hidden = actual[spec.output_slices['hidden_state']]
     results.append(actual)
-    usb_send(link, secret, Msg.INFER_RESP, i+1, actual.astype(np.float32).tobytes())
+    if USB_BRIDGE:
+      response = bridge_reply(actual, time.perf_counter_ns()-start, tcp_retrans(link)-initial_tx)
+    else:
+      response = actual.astype(np.float32).tobytes()
+    usb_send(link, secret, Msg.INFER_RESP, i+1, response)
     durations.append((time.perf_counter_ns()-start)*1e-6)
+  if USB_BRIDGE:
+    # Receipt makes even the last response's retransmits observable, outside the timed interval.
+    require(usb_receive(link, secret, Msg.INFER_REQ, count+2, 3) == b'end', 'Missing bridge receipt')
+    usb_send(link, secret, Msg.INFER_RESP, count+2, (tcp_retrans(link)-initial_tx).to_bytes(4, 'little'))
   return results, timing_summary(durations[1:], count=count)
 
 
@@ -3537,7 +3627,7 @@ def usb_paths(spec, gpu, tails, original, graph, samples, progress):
     with ExitStack() as stack:
       ref, = cpu_references(stack, path, None, progress)
       progress['phase'] = 'photo_reference_' + name
-      control = usb_four_threads(original, spin=True) if USB_BALANCED and name == 'original' else None
+      control = usb_four_threads(original, spin=True) if 'native2' in records and name == 'original' else None
       usb_compare(spec, frames, ref, runs, records, name, control)
       del control
   return records
@@ -3556,7 +3646,7 @@ def usb_encode(raw, prior):
   return bytes([int(body is not raw)]) + zlib.crc32(raw).to_bytes(4, 'little') + body
 
 
-def usb_stream(link, secret, planes, guard, *, balanced=False):
+def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False):
   import numpy as np
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   from openpilot.tools.nexo_usb.inference import photo_frame
@@ -3565,7 +3655,11 @@ def usb_stream(link, secret, planes, guard, *, balanced=False):
   hidden = np.zeros(512, np.float32)
   times = {k: [] for k in ('encode', 'exchange', 'total')}
   sizes = []
+  require(not bridge or balanced, 'Bridge requires motion blocks')
   count = usb_count(balanced)
+  if bridge:
+    trace = []
+    initial_tx = tcp_retrans(link)
   if balanced:
     import zstandard as zstd
     compressor = zstd.ZstdCompressor(level=1)
@@ -3578,20 +3672,28 @@ def usb_stream(link, secret, planes, guard, *, balanced=False):
         time.sleep(left*1e-9)
     else:
       scheduled = time.perf_counter_ns()
+    awake = time.perf_counter_ns()
     guard()
     start = time.perf_counter_ns()
     packed = usb_controls(i, hidden)
     image_bytes = image.tobytes()
-    raw = image_bytes + packed.tobytes()
+    raw = image_bytes + (bridge_state(packed) if bridge else packed.tobytes())
     payload = motion_encode(raw, prior, compressor) if balanced else usb_encode(raw, prior)
     sent = time.perf_counter_ns()
     usb_send(link, secret, Msg.INFER_REQ, i+1, payload)
-    response = usb_receive(link, secret, Msg.INFER_RESP, i+1, 2576*4)
-    values = np.frombuffer(response, np.float32)
-    require(values.shape == (2576,) and np.isfinite(values).all(), 'Invalid USB inference')
+    written = time.perf_counter_ns()
+    response = usb_receive(link, secret, Msg.INFER_RESP, i+1, 5164 if bridge else 2576*4)
+    if bridge:
+      values, service, remote_tx = bridge_values(response)
+      local_tx = tcp_retrans(link)-initial_tx
+    else:
+      values = np.frombuffer(response, np.float32)
+      require(values.shape == (2576,) and np.isfinite(values).all(), 'Invalid USB inference')
     hidden = values[1064:1576].copy()
     prior = image_bytes
     end = time.perf_counter_ns()
+    if bridge:
+      trace.append((awake-scheduled, start-awake, written-sent, service, end-sent, end-scheduled, local_tx, remote_tx))
     if not i:
       first_size = link.last_send['bytes_written']
       cold = end-scheduled
@@ -3615,11 +3717,16 @@ def usb_stream(link, secret, planes, guard, *, balanced=False):
     worst = int(np.argmax(times['total']))
     result.update(first_request_bytes=first_size, steady_raw=fallbacks, p99_ms=round(float(np.percentile(times['total'], 99)), 6),
                   worst_steady_frame=worst+1, worst_ms={k: round(v[worst], 6) for k, v in times.items()})
+  if bridge:
+    usb_send(link, secret, Msg.INFER_REQ, count+2, b'end')
+    receipt = usb_receive(link, secret, Msg.INFER_RESP, count+2, 4)
+    require(len(receipt) == 4, 'Invalid bridge receipt')
+    result['trace'] = bridge_trace(trace, int.from_bytes(receipt, 'little'), worst)
   return result
 
 
-def usb_exchange(peer, planes, timeout, *, balanced=False):
-  paths = BALANCED_PATHS if balanced else USB_PATHS
+def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False):
+  paths = BRIDGE_PATHS if bridge else BALANCED_PATHS if balanced else USB_PATHS
   import socket
   from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
   from openpilot.tools.nexo_usb import probe
@@ -3647,7 +3754,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False):
       if result.get('status') == 'aborted':
         return result
       require(len(timings) == len(paths), 'Incomplete USB trial')
-      return verify_usb(result, timings, balanced=balanced)
+      return verify_usb(result, timings, balanced=balanced, bridge=bridge)
     parts = line.split()
     line.clear()
     require(len(parts) == 4 and parts[0] == b'NEXO1' and len(timings) < len(paths), 'Unexpected SSH handshake')
@@ -3665,15 +3772,18 @@ def usb_exchange(peer, planes, timeout, *, balanced=False):
       require(sock.getsockname()[0] == probe.COMMA and sock.getpeername() == (probe.JETSON, port), 'USB endpoints changed')
       probe.require_usb_route('usb0')
       try:
-        timings[key] = usb_stream(ncm.JetlinkNcmTcpTransport(sock), secret, planes, check, balanced=balanced)
+        timings[key] = usb_stream(ncm.JetlinkNcmTcpTransport(sock), secret, planes, check, balanced=balanced, bridge=bridge)
       except OSError as exc:
         raise RuntimeError(f'USB exchange failed for {key}: {type(exc).__name__}') from exc
     probe.require_usb_route('usb0')
 
 
-def verify_usb(result, timings, *, balanced=False):
+def verify_usb(result, timings, *, balanced=False, bridge=False):
   count = usb_count(balanced)
   paths, prefix, capacity = (BALANCED_PATHS, BALANCED_SHA, BALANCED_BYTES) if balanced else (USB_PATHS, STAGE_SHA, STAGE_BYTES)
+  if bridge:
+    require(balanced, 'Missing bridge length')
+    paths, prefix, capacity = BRIDGE_PATHS, BRIDGE_SHA, BRIDGE_BYTES
   pin = result.get('plan_sha256')
   require(isinstance(pin, str) and len(pin) == 64 and all(c in '0123456789abcdef' for c in pin)
           and result.get('status') == 'usb_measured' and result.get('frames') == count+1 and result.get('cases') == 24
@@ -3708,6 +3818,12 @@ def verify_usb(result, timings, *, balanced=False):
               and 1 <= data['worst_steady_frame'] <= count and data['ms']['total'][1] <= data['p99_ms'] <= data['ms']['total'][2]
               and worst['total'] == data['ms']['total'][2] and 0 < worst['encode'] + worst['exchange'] <= worst['total']+.000002,
               'Invalid balanced timing')
+    if bridge:
+      trace = data['trace']
+      require(trace['first']['total_ms'] == data['first_ms'] and trace['worst']['frame'] == data['worst_steady_frame']
+              and trace['worst']['total_ms'] == data['worst_ms']['total'] and len(trace['slowest']) == min(data['misses'], 3)
+              and 0 <= trace['late_with_retrans'] <= data['misses'] and 0 <= trace['late_outside_service_50ms'] <= data['misses'],
+              'Invalid bridge timing')
     path['usb'] = data
   return result
 
@@ -3743,7 +3859,7 @@ def verify_cadence(result):
   return result
 
 
-def pool_source(*, cadence=False, usb=False, balanced=False):
+def pool_source(*, cadence=False, usb=False, balanced=False, bridge=False):
   """Ship only the pooled trial and its normal build supervisor, below the SSH argument limit."""
   import inspect
   preamble, boundary, _ = Path(__file__).read_text().partition('\ndef recurrent(')
@@ -3759,13 +3875,20 @@ def pool_source(*, cadence=False, usb=False, balanced=False):
   require(not balanced or usb, 'Balanced mode requires USB')
   profile = dict(USB_BALANCED=True, STAGE_SHA=BALANCED_SHA, STAGE_SHAPES=BALANCED_SHAPES, STAGE_BYTES=BALANCED_BYTES,
                  STAGE_TAILS=BALANCED_TAILS, USB_PATHS=BALANCED_PATHS) if balanced else {}
+  if bridge:
+    require(usb and balanced, 'Bridge requires balanced USB')
+    profile = dict(USB_BRIDGE=True, USB_BALANCED=True, STAGE_SHA=BRIDGE_SHA, STAGE_SHAPES=BRIDGE_SHAPES,
+                   STAGE_BYTES=BRIDGE_BYTES, STAGE_TAILS=BRIDGE_TAILS, USB_PATHS=BRIDGE_PATHS)
   if cadence or usb:
-    for name in ('ARM_EXPORT', 'STAGE_SHA', 'STAGE_SHAPES', 'STAGE_TAILS', 'ARM_STEM_SHA', 'ARM_TAP', 'STAGE_BYTES', 'USB_BALANCED'):
+    for name in ('ARM_EXPORT', 'STAGE_SHA', 'STAGE_SHAPES', 'STAGE_TAILS', 'ARM_STEM_SHA', 'ARM_TAP',
+                 'STAGE_BYTES', 'USB_BALANCED', 'USB_BRIDGE'):
       preamble += f'{name} = {profile.get(name, globals()[name])!r}\n'
-    functions += (cpu_execution_graph, cadence_parts, cadence_controls, cadence_static, cadence_sequence, cadence_trial)
+    functions += (cpu_execution_graph, tail_input, cadence_parts, cadence_controls, cadence_static, cadence_sequence, cadence_trial)
   if usb:
     for name in ('USB_PATHS', 'IMAGE_SIZE', 'RAW_SIZE'):
       preamble += f'{name} = {profile.get(name, globals()[name])!r}\n'
+    if bridge:
+      functions += (tcp_retrans, bridge_state, bridge_reply)
     functions += (motion_xor, usb_count, usb_tag, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve, usb_interface, usb_listener,
                   usb_four_threads, usb_compare, usb_paths)
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
@@ -3928,7 +4051,7 @@ def verify_result(result, compare=False):
   return result
 
 
-def client(compare=False, *, read_pool=False, balanced=False):
+def client(compare=False, *, read_pool=False, balanced=False, bridge=False):
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
   from openpilot.tools.nexo_usb import probe
   probe.guard()
@@ -3939,7 +4062,7 @@ def client(compare=False, *, read_pool=False, balanced=False):
     import zstandard  # noqa: F401
     from openpilot.tools.nexo_usb.inference import photo_planes
     planes = photo_planes(NATIVE_MODEL.parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg')
-    source = pool_source(usb=True, balanced=balanced)
+    source = pool_source(usb=True, balanced=balanced, bridge=bridge)
   elif mode in (POOL, CADENCE):
     source = pool_source(cadence=mode == CADENCE)
   elif mode in (RESIDENT, MAPPED):
@@ -3951,7 +4074,7 @@ def client(compare=False, *, read_pool=False, balanced=False):
   probe.guard()
   with probe.child(command) as peer:
     timeout = 530 + (HEADROOM_LIMIT_S if mode in (*RESERVE_MODES, *CPU_MODES) else 0)
-    result = usb_exchange(peer, planes, timeout, balanced=balanced) if mode == USB else probe.read_peer(peer, timeout=timeout)
+    result = usb_exchange(peer, planes, timeout, balanced=balanced, bridge=bridge) if mode == USB else probe.read_peer(peer, timeout=timeout)
   probe.guard()
   probe.require_usb_route('usb0')
   return result if mode == USB else verify_result(result, compare)
@@ -4029,6 +4152,7 @@ def main():
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
   parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-usb-bridge', action='store_true', help='Compare two ARM boundaries with lossless state reuse and TCP diagnostics')
   modes.add_argument('--test-usb-balanced', action='store_true', help='Test lossless motion blocks, two FP32 cuts and matched native USB replay')
   modes.add_argument('--test-usb-replay', action='store_true', help='Timed synthetic USB round trips with independent feedback on a private bench socket')
   modes.add_argument('--test-vision-cadence', action='store_true', help='Replay independent 20 Hz histories with three FP32 GPU boundaries')
@@ -4054,7 +4178,7 @@ def main():
   if args.read_nvmap_with_sudo and not (args.test_resident_nvmap or args.test_resident_lines):
     parser.error('--read-nvmap-with-sudo requires a resident experiment')
   compare = args.compare_precision
-  if args.test_usb_replay or args.test_usb_balanced:
+  if args.test_usb_replay or args.test_usb_balanced or args.test_usb_bridge:
     compare = USB
   elif args.test_vision_cadence:
     compare = CADENCE
@@ -4093,7 +4217,9 @@ def main():
   elif args.trace_policy:
     compare = TRACE
   try:
-    if args.test_usb_balanced:
+    if args.test_usb_bridge:
+      report = client(compare, balanced=True, bridge=True)
+    elif args.test_usb_balanced:
       report = client(compare, balanced=True)
     else:
       report = client(compare, read_pool=True) if args.read_nvmap_with_sudo else client(compare)
@@ -4115,6 +4241,9 @@ def main():
   if args.test_usb_balanced:
     trial = 'usb_balanced'
     report.update(steady_frames=usb_count(True), threads=dict.fromkeys(BALANCED_PATHS, 2), codec='motion_xor_zstd1')
+  if args.test_usb_bridge:
+    trial = 'usb_bridge'
+    report.update(steady_frames=usb_count(True), threads=dict.fromkeys(BRIDGE_PATHS, 2), codec='motion_zstd1_state_digest_fp16')
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
                 engine_built=report.get('engine_built') if compare in (L2, LINES_NOW, *LAYER_MODES) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False,
