@@ -1576,6 +1576,12 @@ def test_offroad_block_before_ssh(monkeypatch):
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
+  if compare == level5.USB:
+    pytest.importorskip('zstandard')
+    import socket
+    from openpilot.tools.nexo_usb import inference
+    monkeypatch.setattr(inference, 'photo_planes', lambda _: None)
+    monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 1)
   child = probe.child
   def local(command):
     assert len(command[-1].encode()) < 131072
@@ -1719,7 +1725,7 @@ def test_line_memory_snapshot_is_read_only_and_can_lack_driver_counters(monkeypa
   assert level5.line_memory_snapshot()['driver_observation'] == 'unavailable'
 
 
-@pytest.mark.parametrize('mode', ['resident', 'mapped', 'pooled', 'cadence', 'denied', 'ok', 'live_denied', 'final_denied', 'low_ram', 'disconnect',
+@pytest.mark.parametrize('mode', ['resident', 'mapped', 'pooled', 'cadence', 'usb', 'denied', 'ok', 'live_denied', 'final_denied', 'low_ram', 'disconnect',
                                   'runtime_floor', 'changed_config',
                                   'ram_recovers', 'ram_dips', 'ram_unsafe', 'ram_disconnect', 'ram_ready', 'ram_cpu', 'ram_bias',
                                   'ram_line_now', 'ram_line_blocked', 'ram_line_floor', 'ram_line_drop'])
@@ -1804,10 +1810,10 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
       assert result['status'] == 'simulated' and ports == [None, 2222, 2222]
       assert result['resident_memory']['initial_available_bytes'] == 6198005760
       assert result['resident_memory']['after_worker']['available_bytes'] == 6198005760
-    elif mode in ('pooled', 'cadence'):
+    elif mode in ('pooled', 'cadence', 'usb'):
       scope = {}
-      selected = level5.CADENCE if mode == 'cadence' else level5.POOL
-      exec(level5.pool_source(cadence=mode == 'cadence'), scope)
+      selected = {'cadence': level5.CADENCE, 'usb': level5.USB, 'pooled': level5.POOL}[mode]
+      exec(level5.pool_source(cadence=mode == 'cadence', usb=mode == 'usb'), scope)
       def check_mode(*args, trace):
         assert trace == selected and args[2] == level5.FP32
         return {'status': 'simulated'}
@@ -2300,6 +2306,131 @@ def test_cadence_requires_exact_cut_before_gpu(key):
   output[0] += np.float16(.001)
   with pytest.raises(ValueError, match='Partition control changed'):
     scope['cadence_controls']('front', {key: 'back'}, samples, {})
+
+
+def test_usb_temporal_roundtrip_limits_and_dictionary():
+  pytest.importorskip('zstandard')
+  import numpy as np
+  rng = np.random.default_rng(2019)
+  prior = rng.bytes(level5.IMAGE_SIZE)
+  raw = prior + rng.bytes(2096)
+  with level5.usb_decode() as decode:
+    reset = level5.usb_encode(raw, b'')
+    assert reset[0] == 0 and decode(reset, b'') == raw
+    packet = level5.usb_encode(raw, prior)
+    assert packet[0] == 1 and decode(packet, prior) == raw
+    noisy = rng.bytes(len(raw))
+    fallback = level5.usb_encode(noisy, prior)
+    assert fallback[0] == 0 and decode(fallback, prior) == noisy
+    for body, history in [(packet, b''), (packet, prior[::-1]), (packet[:-1], prior), (packet+b'!', prior),
+                          (b'\x02'+packet[1:], prior), (bytes(5)+raw, b''), (packet[:5], prior), (reset+b'x', b'')]:
+      with pytest.raises(ValueError):
+        decode(body, history)
+
+
+def test_usb_envelope_rejects_tamper_and_accepts_jlnk_padding():
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg, Flag
+  payload = b'x'*960
+  key = bytes(32)
+  tag = level5.usb_tag(key, Msg.INFER_REQ, 1, payload)
+  msg = SimpleNamespace(payload=memoryview(tag+payload), flags=Flag.PADDED, msg_type=Msg.INFER_REQ, seq=1)
+  link = SimpleNamespace(recv=lambda timeout: msg)
+  assert level5.usb_receive(link, key, Msg.INFER_REQ, 1, 960) == payload
+  for kind, seq, limit, secret in [(9, 1, 960, key), (8, 2, 960, key), (8, 1, 959, key), (8, 1, 960, b'?')]:
+    with pytest.raises(ValueError):
+      level5.usb_receive(link, secret, kind, seq, limit)
+  msg.flags = 0
+  with pytest.raises(ValueError):
+    level5.usb_receive(link, key, 8, 1, 960)
+
+
+def test_usb_authenticated_feedback_loop(spec, monkeypatch):
+  pytest.importorskip('zstandard')
+  import socket
+  import numpy as np
+  from concurrent.futures import ThreadPoolExecutor
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
+  scope = {}
+  exec(level5.pool_source(usb=True), scope)
+  monkeypatch.setattr(level5, 'FRAMES', 4)
+  scope['FRAMES'] = 4
+  frames, controls, calls = [], [], []
+  def run(image, packed):
+    controls.append(packed[12])
+    out = np.zeros(2576, np.float16)
+    out[1064] = len(controls)
+    return out
+  secret = os.urandom(32)
+  a, b = socket.socketpair()
+  with a, b, scope['usb_decode']() as restore, ThreadPoolExecutor(max_workers=1) as worker:
+    remote = worker.submit(scope['usb_serve'], JetlinkNcmTcpTransport(a), secret, spec, run, frames, restore)
+    times = level5.usb_stream(JetlinkNcmTcpTransport(b), secret, np.zeros((6,128,256), np.uint8), lambda: calls.append(True))
+    outputs, durations = remote.result(timeout=5)
+  assert len(outputs) == len(frames) == 5 and len(calls) == 6
+  assert controls == [0, 1, 2, 3, 4]
+  assert times['request_bytes'][2] < 4096 and 0 < durations[0] <= durations[-1]
+  assert times['first_ms'] > 0 and times['ms']['total'][0] > 0
+  with pytest.raises(RuntimeError, match='offroad'):
+    level5.usb_stream(None, secret, np.zeros((6,128,256), np.uint8), lambda: (_ for _ in ()).throw(RuntimeError('offroad')))
+
+
+def test_usb_bad_feedback_stops_before_inference(spec):
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  raw = bytes(level5.RAW_SIZE)
+  tag = level5.usb_tag(b'k', Msg.INFER_REQ, 1, b'data')
+  msg = SimpleNamespace(payload=memoryview(tag+b'data'), flags=0, msg_type=Msg.INFER_REQ, seq=1)
+  with pytest.raises(ValueError, match='feedback'):
+    level5.usb_serve(SimpleNamespace(recv=lambda timeout: msg), b'k', spec,
+                     lambda *args: pytest.fail('bad state reached inference'), [], lambda *args: raw)
+
+
+@pytest.mark.parametrize('key', level5.USB_PATHS)
+def test_usb_runner_preserves_queue_and_uses_own_feature(spec, key):
+  import numpy as np
+  from jetlink.queues import PolicyQueues
+  reference = PolicyQueues(spec)
+  gpu_inputs = {k: np.empty(spec.input_shapes[k], np.float16) for k in level5.IMAGES}
+  features = {k: np.zeros(shape, np.float32) for k, shape in level5.STAGE_SHAPES.items()}
+  def forward():
+    assert key != 'native4'
+    for name in level5.IMAGES:
+      assert np.array_equal(gpu_inputs[name], expected[name])
+    return features
+  def finish(feeds):
+    for name in expected:
+      if key != 'native4' and name in level5.IMAGES:
+        assert name not in feeds
+        continue
+      assert np.array_equal(feeds[name], expected[name])
+    if key != 'native4':
+      tap = level5.STAGE_TAILS[key][0]
+      assert feeds[level5.ARM_TAP if key == 'arm_control' else tap] is features[tap]
+    else:
+      assert feeds['img'].dtype == np.uint8
+    return {'outputs': np.zeros((1, 2576), np.float16)}
+  gpu = SimpleNamespace(host_input=gpu_inputs.get, run_without_graph=forward)
+  run = level5.usb_runner(spec, SimpleNamespace(run=finish), gpu, key)
+  for i in range(6):
+    image = np.full(spec.warped_shape, i+1, np.uint8)
+    packed = level5.usb_controls(i, i)
+    expected = reference.step(image, packed)
+    assert not run(image, packed).any()
+
+
+def test_usb_report_cannot_approve_or_hide_missed_slots():
+  row = dict(absolute=0, original=[0]*6, wide=[0]*6, static_original=[0]*6, static_wide=[0]*6, service_ms=[10, 11, 12])
+  times = dict(first_ms=180., first_missed=True, request_bytes=[100, 200, 300], misses=1, skipped=1,
+               ms=dict(encode=[2, 3, 4], exchange=[11, 20, 50], total=[14, 24, 55]))
+  paths = {k: row.copy() for k in level5.USB_PATHS}
+  report = dict(status='usb_measured', frames=141, cases=24, period_ms=50, paths=paths, mapped_bytes=2363392, engine_built=True,
+                cpu_control_identical=True, prefix_sha256=level5.STAGE_SHA, plan_sha256='1'*64, numerical_equivalence_verified=False)
+  timing = {k: times.copy() for k in paths}
+  assert level5.verify_usb(report, timing) is report
+  for changes in [dict(frames=140), dict(plan_sha256=''), dict(numerical_equivalence_verified=True), dict(paths={})]:
+    with pytest.raises(ValueError):
+      level5.verify_usb(dict(report, **changes), timing)
+  with pytest.raises(ValueError, match='deadlines'):
+    level5.verify_usb(report, dict(timing, view=dict(times, misses=0, skipped=0)))
 
 
 if __name__ == '__main__':

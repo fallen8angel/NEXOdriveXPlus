@@ -37,6 +37,8 @@ RESIDENT = 'resident_nvmap'
 MAPPED = 'resident_lines'
 POOL = 'pooled_vision'
 CADENCE = 'vision_cadence'
+USB = 'usb_roundtrip'
+USB_READY = -1
 READ_POOL_WITH_SUDO = False
 RESIDENT_GRAPH = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
 RESIDENT_MIN = 5632 << 20
@@ -705,8 +707,8 @@ VISION = 'vision_precision'
 POLICY_PRECISION = 'policy_precision'
 LINES = 'vision_lines'
 LINES_NOW = 'vision_lines_if_ready'
-LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT, ALL_HEADS, VISION, POLICY_PRECISION, LINES, POOL, CADENCE)
-RESERVE_MODES = (ALL_HEADS, VISION, POLICY_PRECISION, LINES, POOL, CADENCE)
+LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT, ALL_HEADS, VISION, POLICY_PRECISION, LINES, POOL, CADENCE, USB)
+RESERVE_MODES = (ALL_HEADS, VISION, POLICY_PRECISION, LINES, POOL, CADENCE, USB)
 TAPS = ('vision/div', 'vision/conv2d', 'vision/gelu_2', 'vision/add_3', 'vision/add_11', 'vision/linear',
         'vision/linear_6', 'vision/div_1', 'vision/linear_7', 'vision/relu_9', 'vision/relu_36', 'vision/div_2',
         'policy/add_2', 'policy/select', 'policy/linear_10', 'policy/relu_3')
@@ -1998,9 +2000,9 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
   prepare_engine.runtime_preflight(marker, sys.version_info[:2], platform.machine(), trt.__version__)
   require(build.device_tag() == 'Orin-sm87', 'Device mismatch')
   checked = trt_observation.engine_class(engine)
-  if trace in (POOL, CADENCE):
-    run_pool = cadence_trial if trace == CADENCE else pool_trial
-    result = run_pool(spec, original, pair['original'], identity, engine, build, progress)
+  if trace in (POOL, CADENCE, USB):
+    args = spec, original, pair['original'], identity, engine, build, progress
+    result = pool_trial(*args) if trace == POOL else cadence_trial(*args, usb=trace == USB)
     require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Pool baseline changed')
     return result
   if trace in LAYER_MODES:
@@ -2051,6 +2053,9 @@ def failure(exc, phase):
 def worker(parent, release, out, compare):
   from openpilot.tools.jetson.nexo_n16_candidate_supervisor import child_session
   child_session(parent)
+  global USB_READY
+  if compare == USB:
+    USB_READY = os.dup(1)
   os.dup2(2, 1)  # Preserve the SSH JSON channel even if a native library writes stdout.
   os.nice(5)
   os.environ.update(CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
@@ -3173,7 +3178,7 @@ def cadence_sequence(spec, session, *, gpu=None, key=None, references=None):
   return dict(report, misses=misses, skipped=skipped, ms={k: timing_summary(v, count=FRAMES) for k, v in timing.items()})
 
 
-def cadence_trial(spec, original, contract, identity, vendor, build, progress):
+def cadence_trial(spec, original, contract, identity, vendor, build, progress, *, usb=False):
   from contextlib import ExitStack
   import onnx
   from openpilot.tools.jetson import onnx_contract, prepare_engine
@@ -3181,6 +3186,10 @@ def cadence_trial(spec, original, contract, identity, vendor, build, progress):
   require((graph_sha, plan_sha) == (WIDE_GRAPH, FP32_SHA), 'Unexpected cadence archive')
   require(prepare_engine.digest(Path(vendor.cudart.__file__)) == 'e125ce6092d4945270e2abb4beb9eb697885db18f613627c76badd813ee6f4c7',
           'Unexpected CUDA wrapper')
+  if usb:
+    progress['phase'] = 'usb_preflight'
+    with usb_decode():
+      usb_interface()
   samples, options = line_samples(spec, original, graph, contract, progress)
   with ExitStack() as files:
     progress['phase'] = 'cadence_partitions'
@@ -3189,12 +3198,13 @@ def cadence_trial(spec, original, contract, identity, vendor, build, progress):
     stem, control = cadence_parts(cpu_execution_graph(original, options, samples), files, arm=True)
     cadence_controls(stem, control, samples, progress)
     tails.update(control)
-    references = {}
-    for name, path in (('original', original), ('wide', graph)):
-      with ExitStack() as stack:
-        ref, = cpu_references(stack, path, None, progress)
-        progress['phase'] = 'sequence_' + name
-        references[name] = cadence_sequence(spec, ref)
+    if not usb:
+      references = {}
+      for name, path in (('original', original), ('wide', graph)):
+        with ExitStack() as stack:
+          ref, = cpu_references(stack, path, None, progress)
+          progress['phase'] = 'sequence_' + name
+          references[name] = cadence_sequence(spec, ref)
     progress['phase'] = 'cadence_build'
     bindings = onnx_contract.inspect_model(prefix, STAGE_SHA)
     plan = bench_plan(prefix.read_bytes(), vendor.trt, build, progress, layers=True, pooled=True, cadence=True)
@@ -3203,18 +3213,397 @@ def cadence_trial(spec, original, contract, identity, vendor, build, progress):
     paths = {}
     with sealed_file(plan) as sealed, mapped_plan(vendor, sealed, bindings, pool_digest=pin, cadence=True) as gpu:
       del plan
-      for key, path in tails.items():
-        with ExitStack() as stack:
-          tail, = cpu_references(stack, path, None, progress)
-          progress['phase'] = 'static_' + key
-          row = cadence_static(samples, gpu, tail, key)
-          progress['phase'] = 'sequence_' + key
-          row['sequence'] = cadence_sequence(spec, tail, gpu=gpu, key=key, references=references)
-          paths[key] = row
+      if usb:
+        paths = usb_paths(spec, gpu, tails, original, graph, samples, progress)
+      else:
+        for key, path in tails.items():
+          with ExitStack() as stack:
+            tail, = cpu_references(stack, path, None, progress)
+            progress['phase'] = 'static_' + key
+            row = cadence_static(samples, gpu, tail, key)
+            progress['phase'] = 'sequence_' + key
+            row['sequence'] = cadence_sequence(spec, tail, gpu=gpu, key=key, references=references)
+            paths[key] = row
       progress['phase'] = 'cadence_cleanup'
+  if usb:
+    return dict(status='usb_measured', cases=24, frames=FRAMES+1, period_ms=50, paths=paths, mapped_bytes=gpu.mapped_bytes,
+                prefix_sha256=STAGE_SHA, plan_sha256=pin, cpu_control_identical=True, engine_built=True, numerical_equivalence_verified=False)
   return dict(status='cadence_measured', cases=24, frames=FRAMES, period_ms=50, paths=paths, mapped_bytes=gpu.mapped_bytes,
               prefix_sha256=STAGE_SHA, plan_sha256=pin, cpu_control_identical=True, replay_identical=True,
               engine_built=True, numerical_equivalence_verified=False)
+
+
+# Separate disconnected-bench protocol. Never negotiate temporal dependencies on a production connection.
+USB_PATHS = ('view', 'middle', 'stem', 'arm_control', 'native4')
+IMAGE_SIZE = 393216
+RAW_SIZE = IMAGE_SIZE + 2096
+
+
+def usb_tag(secret, kind, seq, payload):
+  import hmac
+  import struct
+  return hmac.digest(secret, struct.pack('<II', kind, seq) + payload, 'sha256')
+
+
+def usb_send(link, secret, kind, seq, payload):
+  link.send(kind, seq, (usb_tag(secret, kind, seq, payload), payload), timeout=1)
+
+
+def usb_receive(link, secret, kind, seq, maximum):
+  import hmac
+  from openpilot.selfdrive.modeld.jetlink import protocol as wire
+  message = link.recv(timeout=2)
+  padded = (wire.HEADER_SIZE + message.payload.nbytes) % wire.PACKET_MULTIPLE == 0
+  require((message.msg_type, message.seq, message.flags) == (kind, seq, wire.Flag.PADDED if padded else 0)
+          and 32 < message.payload.nbytes <= maximum + 32, 'Invalid bench sequence or length')
+  payload = bytes(message.payload[32:])
+  require(hmac.compare_digest(usb_tag(secret, kind, seq, payload), message.payload[:32]), 'Invalid bench authentication')
+  return payload
+
+
+def usb_decode():
+  """Use JetPack's libzstd directly. Fixed output allocation, one context per stream, no pip installs."""
+  import ctypes as c
+  import zlib
+  from contextlib import contextmanager
+  z = c.CDLL('libzstd.so.1')
+  ptr, size = c.c_void_p, c.c_size_t
+  z.ZSTD_createDCtx.argtypes, z.ZSTD_createDCtx.restype = [], ptr
+  z.ZSTD_freeDCtx.argtypes, z.ZSTD_freeDCtx.restype = [ptr], size
+  z.ZSTD_decompress_usingDict.argtypes = [ptr, ptr, size, ptr, size, ptr, size]
+  z.ZSTD_decompress_usingDict.restype = size
+  z.ZSTD_findFrameCompressedSize.argtypes, z.ZSTD_findFrameCompressedSize.restype = [ptr, size], size
+  @contextmanager
+  def decoder():
+    dest = c.create_string_buffer(RAW_SIZE)
+    ctx = z.ZSTD_createDCtx()
+    require(ctx, 'Zstd decoder unavailable')
+    def restore(payload, prior):
+      require(5 < len(payload) <= RAW_SIZE + 5, 'Invalid bench block size')
+      flag, crc, body = payload[0], int.from_bytes(payload[1:5], 'little'), payload[5:]
+      if flag == 0:
+        raw = body
+      else:
+        require(flag == 1 and len(prior) == IMAGE_SIZE and len(body) <= RAW_SIZE-1024
+                and z.ZSTD_findFrameCompressedSize(body, len(body)) == len(body), 'Invalid temporal block')
+        n = z.ZSTD_decompress_usingDict(ctx, dest, RAW_SIZE, body, len(body), prior, len(prior))
+        require(n == RAW_SIZE, 'Temporal decode failed')
+        raw = dest.raw
+      require(len(raw) == RAW_SIZE and zlib.crc32(raw) == crc, 'Temporal checksum failed')
+      return raw
+    try:
+      yield restore
+    finally:
+      z.ZSTD_freeDCtx(ctx)
+  return decoder()
+
+
+def usb_controls(i, hidden):
+  import numpy as np
+  packed = np.zeros(524, np.float32)
+  packed[i % 8] = 1
+  packed[8:12] = [1, 0, i / FRAMES, -.125]
+  packed[12:] = hidden
+  return packed
+
+
+def usb_runner(spec, session, gpu, key):
+  """One fresh recurrent history. Keep raw UINT8 rings for the unmodified CPU model."""
+  import numpy as np
+  from jetlink.queues import PolicyQueues, RingQueue
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  queue = PolicyQueues(spec)
+  native = key == 'native4'
+  if native:
+    queue.img_q = RingQueue(spec.img_buf_shape, np.uint8)
+    queue.big_img_q = RingQueue(spec.img_buf_shape, np.uint8)
+  else:
+    tap = STAGE_TAILS[key][0]
+  dest = {k: np.empty(shape, np.float16) for k, shape in spec.input_shapes.items() if k not in IMAGES}
+  args = dest.copy()
+  for name in IMAGES:
+    dest[name] = np.empty(spec.input_shapes[name], np.uint8) if native else gpu.host_input(name)
+  def run(image, packed):
+    queue.step_into(image, packed, dest)
+    if native:
+      return snapshot(session.run(dest))
+    features = gpu.run_without_graph()
+    validate_outputs(features, STAGE_SHAPES)
+    args[ARM_TAP if key == 'arm_control' else tap] = features[tap]
+    return snapshot(session.run(args))
+  return run
+
+
+def usb_serve(link, secret, spec, run, frames, restore):
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  results, durations = [], []
+  prior = b''
+  keep = not frames
+  hidden = np.zeros(512, np.float32)
+  for i in range(FRAMES + 1):
+    payload = usb_receive(link, secret, Msg.INFER_REQ, i+1, RAW_SIZE+5)
+    start = time.perf_counter_ns()
+    raw = restore(payload, prior)
+    prior = raw[:IMAGE_SIZE]
+    if keep:
+      frames.append(prior)
+    else:
+      require(frames[i] == prior, 'Changed USB replay images')
+    packed = usb_controls(i, hidden)
+    require(packed.tobytes() == raw[IMAGE_SIZE:], 'Remote feedback mismatch')
+    image = np.frombuffer(prior, np.uint8).reshape(spec.warped_shape)
+    actual = run(image, packed)
+    hidden = actual[spec.output_slices['hidden_state']]
+    results.append(actual)
+    usb_send(link, secret, Msg.INFER_RESP, i+1, actual.astype(np.float32).tobytes())
+    durations.append((time.perf_counter_ns()-start)*1e-6)
+  return results, timing_summary(durations[1:], count=FRAMES)
+
+
+def usb_interface():
+  from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
+  iface = ncm.host_interface('enxf65282d69e40')
+  ncm.require_usb_route(iface, ncm.JETSON_ADDR, ncm.COMMA_ADDR, host=True)
+  return iface
+
+
+@contextmanager
+def usb_listener(key):
+  import socket
+  from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
+  host, peer = ncm.JETSON_ADDR, ncm.COMMA_ADDR
+  iface = usb_interface()
+  index = socket.if_nametoindex(iface)
+  secret = os.urandom(32)
+  with socket.socket() as listener:
+    ncm.bind_device(listener, iface)
+    listener.bind((host, 0))
+    listener.listen(1)
+    listener.settimeout(8)
+    port = listener.getsockname()[1]
+    # Only the verified SSH controller receives the session key. Never include it in a report.
+    line = f'NEXO1 {key} {port} {secret.hex()}\n'.encode()
+    require(os.write(USB_READY, line) == len(line), 'Controller unavailable')
+    conn, address = listener.accept()
+  with conn:
+    require(address[0] == peer and socket.if_nametoindex(iface) == index, 'Unexpected USB peer')
+    ncm.require_usb_route(iface, host, peer, host=True)
+    yield ncm.JetlinkNcmTcpTransport(conn), secret
+    require(socket.if_nametoindex(iface) == index, 'USB link changed')
+    ncm.require_usb_route(iface, host, peer, host=True)
+
+
+def usb_four_threads(path):
+  import onnxruntime as ort
+  from types import SimpleNamespace
+  opts = ort.SessionOptions()
+  opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+  opts.intra_op_num_threads = 4
+  opts.inter_op_num_threads = 1
+  opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
+  session = ort.InferenceSession(str(path), sess_options=opts, providers=['CPUExecutionProvider'])
+  require(session.get_providers() == ['CPUExecutionProvider'] and [v.name for v in session.get_outputs()] == ['outputs'],
+          'Unexpected CPU worker')
+  return SimpleNamespace(run=lambda args: {'outputs': session.run(['outputs'], args)[0]})
+
+
+def usb_compare(spec, frames, ref, runs, records, name):
+  """Independent CPU queues and feedback. Never use any candidate's hidden state as a reference."""
+  import numpy as np
+  from jetlink.queues import PolicyQueues
+  queue = PolicyQueues(spec)
+  hidden = np.zeros(512, np.float32)
+  for i, frame in enumerate(frames):
+    image = np.frombuffer(frame, np.uint8).reshape(spec.warped_shape)
+    feeds = queue.step(image, usb_controls(i, hidden))
+    for k in IMAGES:
+      feeds[k] = feeds[k].astype(np.uint8)
+    expected = snapshot(ref.run(feeds))
+    hidden = expected[spec.output_slices['hidden_state']]
+    for key, results in runs.items():
+      record = records[key]
+      layer_row(record, name, results[i], expected)
+      if record[name][0]:
+        record.setdefault(name + '_first', i+1)
+
+
+def usb_paths(spec, gpu, tails, original, graph, samples, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy
+  frames, runs, records = [], {}, {}
+  for key in USB_PATHS:
+    progress['phase'] = 'prepare_' + key
+    with ExitStack() as stack:
+      if key == 'view':
+        session, = cpu_references(stack, tails[key], None, progress)
+      else:
+        session = usb_four_threads(original if key == 'native4' else tails[key])
+      if key == 'native4':
+        fixed = {}
+        for batch in samples.values():
+          for feeds, baseline, digest, wide in batch:
+            actual = snapshot(session.run(feeds))
+            require(model_accuracy.input_digest(feeds) == digest, 'Changed native input')
+            layer_row(fixed, 'original', actual, baseline)
+            layer_row(fixed, 'wide', actual, wide)
+      else:
+        fixed = cadence_static(samples, gpu, session, key)
+      progress['phase'] = 'wire_' + key
+      run = usb_runner(spec, session, gpu, key)
+      with usb_decode() as restore, usb_listener(key) as (link, secret):
+        outputs, service = usb_serve(link, secret, spec, run, frames, restore)
+      runs[key] = outputs
+      records[key] = dict(static_original=fixed['original'], static_wide=fixed['wide'], service_ms=service)
+      del run, session
+  for name, path in (('original', original), ('wide', graph)):
+    with ExitStack() as stack:
+      ref, = cpu_references(stack, path, None, progress)
+      progress['phase'] = 'photo_reference_' + name
+      usb_compare(spec, frames, ref, runs, records, name)
+  return records
+
+
+def usb_encode(raw, prior):
+  import zlib
+  import zstandard as zstd
+  require(len(raw) == RAW_SIZE and len(prior) in (0, IMAGE_SIZE), 'Invalid sender input')
+  body = raw
+  if prior:
+    history = zstd.ZstdCompressionDict(prior, dict_type=zstd.DICT_TYPE_RAWCONTENT)
+    compressed = zstd.ZstdCompressor(level=2, dict_data=history, write_checksum=True).compress(raw)
+    if len(compressed) <= RAW_SIZE - 1024:
+      body = compressed
+  return bytes([int(body is not raw)]) + zlib.crc32(raw).to_bytes(4, 'little') + body
+
+
+def usb_stream(link, secret, planes, guard):
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.nexo_usb.inference import photo_frame
+  period = 50000000
+  prior = b''
+  hidden = np.zeros(512, np.float32)
+  times = {k: [] for k in ('encode', 'exchange', 'total')}
+  sizes = []
+  scheduled = misses = skipped = cold = 0
+  for i in range(FRAMES + 1):
+    image = photo_frame(planes, i)
+    if i:
+      left = scheduled - time.perf_counter_ns()
+      if left > 0:
+        time.sleep(left*1e-9)
+    else:
+      scheduled = time.perf_counter_ns()
+    guard()
+    start = time.perf_counter_ns()
+    packed = usb_controls(i, hidden)
+    image_bytes = image.tobytes()
+    payload = usb_encode(image_bytes + packed.tobytes(), prior)
+    sent = time.perf_counter_ns()
+    usb_send(link, secret, Msg.INFER_REQ, i+1, payload)
+    response = usb_receive(link, secret, Msg.INFER_RESP, i+1, 2576*4)
+    values = np.frombuffer(response, np.float32)
+    require(values.shape == (2576,) and np.isfinite(values).all(), 'Invalid USB inference')
+    hidden = values[1064:1576].copy()
+    prior = image_bytes
+    end = time.perf_counter_ns()
+    if not i:
+      cold = end-scheduled
+      scheduled = end + period
+      continue
+    sizes.append(link.last_send['bytes_written'])
+    for k, interval in (('encode', sent-start), ('exchange', end-sent), ('total', end-scheduled)):
+      times[k].append(interval*1e-6)
+    scheduled += period
+    if end > scheduled:
+      misses += 1
+      lost = (end-scheduled+period-1)//period
+      skipped += lost
+      scheduled += lost*period
+  guard()
+  return dict(first_ms=round(cold*1e-6, 6), first_missed=cold > period, misses=misses, skipped=skipped,
+              request_bytes=timing_summary(sizes, count=FRAMES),
+              ms={k: timing_summary(v, count=FRAMES) for k, v in times.items()})
+
+
+def usb_exchange(peer, planes, timeout):
+  import socket
+  from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
+  from openpilot.tools.nexo_usb import probe
+  deadline = time.monotonic() + timeout
+  index = socket.if_nametoindex('usb0')
+  def check():
+    probe.guard()
+    require(time.monotonic() < deadline and socket.if_nametoindex('usb0') == index, 'USB deadline or interface changed')
+  timings = {}
+  line = bytearray()
+  while True:
+    check()
+    if not select.select([peer.stdout], [], [], .05)[0]:
+      continue
+    chunk = os.read(peer.stdout.fileno(), 8192)
+    require(chunk and len(line)+len(chunk) < 65536, 'Missing or excessive SSH reply')
+    line.extend(chunk)
+    if b'\n' not in line:
+      continue
+    require(line.count(b'\n') == 1 and line.endswith(b'\n'), 'Unexpected SSH data')
+    if line.startswith(b'{'):
+      result = json.loads(line)
+      require(peer.wait(timeout=5) == 0, 'SSH controller failed')
+      check()
+      if result.get('status') == 'aborted':
+        return result
+      require(len(timings) == len(USB_PATHS), 'Incomplete USB trial')
+      return verify_usb(result, timings)
+    parts = line.split()
+    line.clear()
+    require(len(parts) == 4 and parts[0] == b'NEXO1' and len(timings) < len(USB_PATHS), 'Unexpected SSH handshake')
+    key = USB_PATHS[len(timings)]
+    require(parts[1] == key.encode() and parts[2].isdigit() and len(parts[2]) <= 5
+            and len(parts[3]) == 64 and all(v in b'0123456789abcdef' for v in parts[3]), 'Invalid USB handshake')
+    port, secret = int(parts[2]), bytes.fromhex(parts[3].decode())
+    require(1024 <= port <= 65535 and port not in (ncm.PORT, 7000), 'Unexpected USB test port')
+    probe.require_usb_route('usb0')
+    print(f'NEXO USB: {key} (1 + {FRAMES})', file=sys.stderr, flush=True)
+    with socket.socket() as sock:
+      sock.settimeout(3)
+      sock.bind((probe.COMMA, 0))
+      sock.connect((probe.JETSON, port))
+      require(sock.getsockname()[0] == probe.COMMA and sock.getpeername() == (probe.JETSON, port), 'USB endpoints changed')
+      probe.require_usb_route('usb0')
+      try:
+        timings[key] = usb_stream(ncm.JetlinkNcmTcpTransport(sock), secret, planes, check)
+      except OSError as exc:
+        raise RuntimeError(f'USB exchange failed for {key}: {type(exc).__name__}') from exc
+    probe.require_usb_route('usb0')
+
+
+def verify_usb(result, timings):
+  pin = result.get('plan_sha256')
+  require(isinstance(pin, str) and len(pin) == 64 and all(c in '0123456789abcdef' for c in pin)
+          and result.get('status') == 'usb_measured' and result.get('frames') == FRAMES+1 and result.get('cases') == 24
+          and result.get('period_ms') == 50
+          and result.get('prefix_sha256') == STAGE_SHA and result.get('mapped_bytes') == 2363392
+          and result.get('engine_built') is True and result.get('numerical_equivalence_verified') is False
+          and result.get('cpu_control_identical') is True and set(timings) == set(result['paths']) == set(USB_PATHS),
+          'Missing USB controls')
+  for k, path in result['paths'].items():
+    for name in ('original', 'wide'):
+      check_layer_row(path['static_' + name], cases=24)
+      check_layer_row(path[name], cases=FRAMES+1)
+      first = path.get(name + '_first', 0)
+      require(type(first) is int and 0 <= first <= FRAMES+1 and bool(first) == bool(path[name][0]), 'Invalid USB drift')
+    data = timings[k]
+    for values in (path['service_ms'], data['request_bytes'], *data['ms'].values()):
+      require(len(values) == 3 and all(valid_peak(v) for v in values) and 0 < values[0] <= values[1] <= values[2],
+              'Invalid USB timing')
+    require(set(data['ms']) == {'encode', 'exchange', 'total'} and valid_peak(data['first_ms']) and data['first_ms'] > 0
+            and (data['first_ms'] > 50) is data['first_missed'] and data['request_bytes'][2] <= RAW_SIZE+70
+            and type(data['misses']) is int and type(data['skipped']) is int and 0 <= data['misses'] <= FRAMES and data['skipped'] >= data['misses']
+            and (data['ms']['total'][2] > 50) == bool(data['misses']) == bool(data['skipped']), 'Invalid USB deadlines')
+    path['usb'] = data
+  return result
 
 
 def verify_cadence(result):
@@ -3248,7 +3637,7 @@ def verify_cadence(result):
   return result
 
 
-def pool_source(*, cadence=False):
+def pool_source(*, cadence=False, usb=False):
   """Ship only the pooled trial and its normal build supervisor, below the SSH argument limit."""
   import inspect
   preamble, boundary, _ = Path(__file__).read_text().partition('\ndef recurrent(')
@@ -3261,10 +3650,15 @@ def pool_source(*, cadence=False):
                cut_stage, pooled_graphs, pooled_vector, pooled_output, pool_controls, mapped_layout, mapped_plan, pool_replay,
                layer_row, head_counts, timing_summary, pool_trial, validate, failure, worker, reverse_offroad,
                take_research_lock, wait_for_all_heads, watch, host, host_main)
-  if cadence:
+  if cadence or usb:
     for name in ('ARM_EXPORT', 'STAGE_SHA', 'STAGE_SHAPES', 'STAGE_TAILS', 'ARM_STEM_SHA', 'ARM_TAP'):
       preamble += f'{name} = {globals()[name]!r}\n'
     functions += (cpu_execution_graph, cadence_parts, cadence_controls, cadence_static, cadence_sequence, cadence_trial)
+  if usb:
+    for name in ('USB_PATHS', 'IMAGE_SIZE', 'RAW_SIZE'):
+      preamble += f'{name} = {globals()[name]!r}\n'
+    functions += (usb_tag, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve, usb_interface, usb_listener,
+                  usb_four_threads, usb_compare, usb_paths)
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
 
 
@@ -3432,7 +3826,12 @@ def client(compare=False, *, read_pool=False):
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
   mode = compare if compare in (TRACE, HYBRID, L2, HEADS, LINES_NOW, RESIDENT, MAPPED, *CPU_MODES, *LAYER_MODES) else bool(compare)
-  if mode in (POOL, CADENCE):
+  if mode == USB:
+    import zstandard  # noqa: F401
+    from openpilot.tools.nexo_usb.inference import photo_planes
+    planes = photo_planes(NATIVE_MODEL.parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg')
+    source = pool_source(usb=True)
+  elif mode in (POOL, CADENCE):
     source = pool_source(cadence=mode == CADENCE)
   elif mode in (RESIDENT, MAPPED):
     source = resident_source(read_pool, mapped=mode == MAPPED)
@@ -3442,10 +3841,11 @@ def client(compare=False, *, read_pool=False):
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
   with probe.child(command) as peer:
-    result = probe.read_peer(peer, timeout=530 + (HEADROOM_LIMIT_S if mode in (*RESERVE_MODES, *CPU_MODES) else 0))
+    timeout = 530 + (HEADROOM_LIMIT_S if mode in (*RESERVE_MODES, *CPU_MODES) else 0)
+    result = usb_exchange(peer, planes, timeout) if mode == USB else probe.read_peer(peer, timeout=timeout)
   probe.guard()
   probe.require_usb_route('usb0')
-  return verify_result(result, compare)
+  return result if mode == USB else verify_result(result, compare)
 
 
 def cadence_codec(planes, check):
@@ -3520,6 +3920,7 @@ def main():
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
   parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-usb-replay', action='store_true', help='Timed synthetic USB round trips with independent feedback on a private bench socket')
   modes.add_argument('--test-vision-cadence', action='store_true', help='Replay independent 20 Hz histories with three FP32 GPU boundaries')
   modes.add_argument('--test-pooled-vision', action='store_true', help='RAM-only FP32 vision prefix and full CPU heads on synthetic images')
   modes.add_argument('--test-resident-lines', action='store_true', help='Mapped synthetic replay and four independent vision output checks')
@@ -3543,7 +3944,9 @@ def main():
   if args.read_nvmap_with_sudo and not (args.test_resident_nvmap or args.test_resident_lines):
     parser.error('--read-nvmap-with-sudo requires a resident experiment')
   compare = args.compare_precision
-  if args.test_vision_cadence:
+  if args.test_usb_replay:
+    compare = USB
+  elif args.test_vision_cadence:
     compare = CADENCE
   elif args.test_pooled_vision:
     compare = POOL
@@ -3589,15 +3992,20 @@ def main():
         report['status'] = 'aborted'
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  if compare in (RESIDENT, MAPPED, POOL, CADENCE):
+  if compare == USB:
+    report.update(synthetic_photo=True, steady_frames=FRAMES, hud_concurrency_verified=False,
+                  threads={'view': 2, **{k: 4 for k in USB_PATHS if k != 'view'}})
+  if compare in (RESIDENT, MAPPED, POOL, CADENCE, USB):
     report['numerical_equivalence_verified'] = False
   named_trials = (HYBRID, TRACE, L2, HEADS, LINES_NOW, RESIDENT, MAPPED, *CPU_MODES, *LAYER_MODES)
   trial = compare if compare in named_trials else ('precision_comparison' if compare else TRIAL)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
                 engine_built=report.get('engine_built') if compare in (L2, LINES_NOW, *LAYER_MODES) else False, driving_approved=False,
-                production_cache_published=False, live_camera=False, usb_inference_measured=False)
+                production_cache_published=False, live_camera=False,
+                usb_inference_measured=compare == USB and report['status'] == 'usb_measured')
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {CADENCE: 'cadence_measured', POOL: 'pooled_vision_measured', MAPPED: 'resident_lines_measured', RESIDENT: 'resident_measured',
+  expected = {USB: 'usb_measured', CADENCE: 'cadence_measured', POOL: 'pooled_vision_measured',
+              MAPPED: 'resident_lines_measured', RESIDENT: 'resident_measured',
               LINES: 'lines_measured', LINES_NOW: 'lines_measured',
               POLICY_PRECISION: 'policy_precision_measured', VISION: 'vision_measured',
               GROUP_BIAS: 'group_bias_measured', CPU_TRACE: 'cpu_trace_measured',
