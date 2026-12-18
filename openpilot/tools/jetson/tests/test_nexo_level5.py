@@ -481,8 +481,36 @@ def test_layer_order_rounding_and_all_public_outputs():
   assert peaks == [[3., 3.], [.25, .25]]
 
 
-@pytest.mark.parametrize('drift', [True, False])
-def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift):
+def test_affine_replay_localizes_own_input():
+  import numpy as np
+  from onnx import helper, numpy_helper
+  w = np.zeros((1024, 512), np.float32)
+  w[:, 0] = 2
+  b = np.ones(1024, np.float32)
+  params = [numpy_helper.from_array(w, 'w'), numpy_helper.from_array(b, 'b')]
+  nodes = [helper.make_node('Gemm', [source, 'w', 'b'], [target], alpha=1., beta=1., transA=0, transB=1)
+           for source, target in level5.AFFINE_TAPS]
+  model = helper.make_model(helper.make_graph(nodes, 'fixture', [], [], params))
+  weights = level5.affine_weights(model)
+  peaks, values = {}, {}
+  for i, (source, target) in enumerate(level5.AFFINE_TAPS):
+    values[source] = np.full((1, 512), i, np.float32)
+    values[target] = np.full((1, 1024), 2 * i + 1, np.float32)
+  level5.affine_errors(peaks, weights, values)
+  assert peaks == {'vision/linear_7': 0., 'policy/linear_10': 0.}
+  values['vision/linear_7'][0, 1] += .5
+  level5.affine_errors(peaks, weights, values)
+  assert peaks == {'vision/linear_7': .5, 'policy/linear_10': 0.}
+  values['policy/select'][0, 1] = np.nan
+  with pytest.raises(ValueError, match='affine replay'):
+    level5.affine_errors(peaks, weights, values)
+  model.graph.node[0].input[0] = 'different'
+  with pytest.raises(ValueError, match='affine operator'):
+    level5.affine_weights(model)
+
+
+@pytest.mark.parametrize('fp32_only,drift', [(False, False), (False, True), (True, False), (True, True), (True, 'repeat')])
+def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_only):
   import copy
   import hashlib
   import numpy as np
@@ -495,24 +523,39 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift):
   monkeypatch.setattr(level5, 'FP32_SHA', prepare_engine.digest(plan))
   import onnx
   monkeypatch.setattr(onnx, 'load', lambda path: object())
+  def fake_affine(peaks, weights, values):
+    peaks.update({target: float(values[target][0]) for _, target in level5.AFFINE_TAPS})
+  monkeypatch.setattr(level5, 'affine_weights', lambda model: {})
+  monkeypatch.setattr(level5, 'affine_errors', fake_affine)
   def layer_graph(graph, wide):
+    assert wide or not fp32_only
     return raw[wide], [dict(name=k, shape=(1,), dtype='FLOAT') for k in (level5.TAPS if wide else level5.NATIVE_TAPS)]
   monkeypatch.setattr(level5, 'layer_graph', layer_graph)
   def refs(stack, a, b, progress):
+    assert not fp32_only or a == 'original'
     progress['cpu_runtime'] = {'cpu_sessions': 2}
     def ref(wide):
       def run(feeds):
         result = Reference().run(feeds)
+        if fp32_only and not wide:
+          if drift == 'repeat':
+            result['outputs'][0, 119] = -0.
+          return result
+        if fp32_only:
+          result['outputs'][0, 10] = 5.
         result.update({k: np.ones(1, np.float32 if wide else np.float16)
                        for k in (level5.TAPS if wide else level5.NATIVE_TAPS)})
-        if drift and not wide:
-          result['outputs'][0, 119] = 1.
+        if drift and wide == fp32_only:
+          result['outputs'][0, 119] = .001 if fp32_only else 1.
         return result
       return SimpleNamespace(run=run)
     return ref(False), ref(True)
   monkeypatch.setattr(level5, 'cpu_references', refs)
   zero = np.zeros(2576, np.float16)
-  sample = ({}, zero, model_accuracy.input_digest({}), zero)
+  wide_out = zero.copy()
+  if fp32_only:
+    wide_out[10] = 5.
+  sample = ({}, zero, model_accuracy.input_digest({}), wide_out)
   monkeypatch.setattr(level5, 'l2_references', lambda *a, **kw: ({k: [sample] * 8 for k in level5.L2_BASELINES}, {}))
 
   class Engine:
@@ -538,35 +581,54 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift):
   contract = dict(inputs=[], outputs=[dict(name='outputs', shape=(1, 2576), dtype='FLOAT16')])
   identity = ('graph', plan, None, level5.FP32_SHA)
   progress = {}
-  report = level5.layer_trial(None, dict(original={}, candidate=contract), 'original', identity, None, None, Engine, progress)
+  def run():
+    return level5.layer_trial(None, dict(original={}, candidate=contract), 'original', identity, None, None, Engine, progress,
+                              fp32_only=fp32_only)
+  if drift == 'repeat':
+    with pytest.raises(ValueError, match='Unstable native CPU repeat'):
+      run()
+    assert not calls
+    return
+  report = run()
+  mode = level5.FP32_LAYERS if fp32_only else level5.LAYERS
+  prefix = 'fp32_' if fp32_only else ''
+  if fp32_only:
+    assert report['cpu_delta'] == [None] * 16
+    assert report['rows']['stress']['wide_vs_original'][:2] == [8, 5.]
+  with pytest.raises(ValueError):
+    level5.verify_result(report, level5.LAYERS if fp32_only else level5.FP32_LAYERS)
   assert len(json.dumps(report, separators=(',', ':'))) <= 4092
-  assert level5.verify_result(report, level5.LAYERS)['numerical_equivalence_verified'] is False
+  assert level5.verify_result(report, mode)['numerical_equivalence_verified'] is False
   assert report['cpu_delta'][-3:] == [None] * 3
   if drift:
-    assert not calls and report['status'] == 'layers_cpu_rejected'
+    assert not calls and report['status'] == prefix + 'layers_cpu_rejected'
   else:
     assert calls == [('open', False), ('close', False), 'build', ('open', True), ('close', True)]
-    assert set(progress['layer_cpu_only']['controls']['edge']) == {'native_control', 'wide_control'}
+    controls = {'native_repeat', 'wide_control', 'wide_vs_original'} if fp32_only else {'native_control', 'wide_control'}
+    assert set(progress['layer_cpu_only']['controls']['edge']) == controls
     assert report['gpu_delta'] == [[1., 1.]] * 16
-    assert report['status'] == 'layers_measured'
+    assert report['status'] == prefix + 'layers_measured'
   for changes in (dict(engine_built=drift), dict(archive_sha256=''), dict(cpu_delta=[]),
                   dict(numerical_equivalence_verified=True), dict(taps=list(reversed(level5.TAPS)))):
     with pytest.raises(ValueError):
-      level5.verify_result(dict(report, **changes), level5.LAYERS)
+      level5.verify_result(dict(report, **changes), mode)
   for val in (float('nan'), -1, True):
     bad = copy.deepcopy(report)
-    bad['cpu_delta'][0][0] = val
+    if fp32_only:
+      bad['cpu_affine_max']['vision/linear_7'] = val
+    else:
+      bad['cpu_delta'][0][0] = val
     with pytest.raises(ValueError):
-      level5.verify_layers(bad)
+      level5.verify_layers(bad, fp32_only=fp32_only)
   bad = copy.deepcopy(report)
   bad['cpu_delta'][-1] = [0., 0.]
   with pytest.raises(ValueError):
-    level5.verify_layers(bad)
+    level5.verify_layers(bad, fp32_only=fp32_only)
   bad = copy.deepcopy(report)
   for row in bad['rows'].values():
-    row['native_control'] = [0] * 6 if drift else [1, 1., 0., 0., 0., 0.]
+    row['wide_control' if fp32_only else 'native_control'] = [0] * 6 if drift else [1, 1., 0., 0., 0., 0.]
   with pytest.raises(ValueError, match='CPU gate'):
-    level5.verify_layers(bad)
+    level5.verify_layers(bad, fp32_only=fp32_only)
 
 
 @pytest.mark.parametrize('failure', ['parse', 'build', None])
@@ -759,7 +821,7 @@ def test_offroad_block_before_ssh(monkeypatch):
     level5.client()
 
 
-@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS, level5.LAYERS])
+@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS, *level5.LAYER_MODES])
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
