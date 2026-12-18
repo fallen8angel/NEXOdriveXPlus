@@ -312,6 +312,139 @@ def test_hybrid_reports_never_authorize_or_hide_errors(matrix, monkeypatch):
     level5.verify_result(dict(report, outputs_sha256='x' * 64), level5.HYBRID)
 
 
+def test_l2_widens_only_reviewed_nodes_and_rounds_after_sqrt():
+  import numpy as np
+  import onnx
+  from onnx import TensorProto as T, helper
+  from onnx.reference import ReferenceEvaluator
+  axis = onnx.numpy_helper.from_array(np.array([-1], np.int64), 'vision/val_123')
+  nodes = [helper.make_node('ReduceL2', [x, axis.name], [y], keepdims=1, noop_with_empty_axes=0)
+           for y, x in level5.L2_PATHS.items()]
+  inputs = [helper.make_tensor_value_info(x, T.FLOAT16, [1, 512]) for x in level5.L2_PATHS.values()]
+  outputs = [helper.make_tensor_value_info(y, T.FLOAT16, [1, 1]) for y in level5.L2_PATHS]
+  graph = helper.make_model(helper.make_graph(nodes, 'norm', inputs, outputs, [axis]), opset_imports=[helper.make_opsetid('', 20)])
+  before = graph.SerializeToString()
+  patched = onnx.load_model_from_string(level5.l2_graph(graph))
+  assert graph.SerializeToString() == before
+  assert [n.op_type for n in patched.graph.node] == ['Cast', 'Mul', 'ReduceSum', 'Sqrt', 'Cast'] * 2
+  assert graph.graph.input == patched.graph.input and graph.graph.output == patched.graph.output
+  feeds = {x.name: np.full((1, 512), value, np.float16) for x, value in zip(inputs, [12., 1.], strict=True)}
+  assert (12 ** 2) * 512 > float(np.finfo(np.float16).max)
+  for got, x in zip(ReferenceEvaluator(patched).run(None, feeds), feeds.values(), strict=True):
+    assert got.dtype == np.float16 and np.isfinite(got).all()
+    np.testing.assert_array_equal(got, np.linalg.norm(x.astype(np.float32), axis=-1, keepdims=True).astype(np.float16))
+  graph.graph.node[0].input[0] = 'unexpected'
+  with pytest.raises(ValueError, match='Unexpected L2'):
+    level5.l2_graph(graph)
+  del graph.graph.node[0]
+  with pytest.raises(ValueError, match='Missing L2'):
+    level5.l2_graph(graph)
+
+
+def test_l2_anonymous_storage_is_sealed_and_released():
+  with pytest.raises(RuntimeError, match='interrupted'):
+    with level5.sealed_file(b'isolated') as path:
+      assert path.read_bytes() == b'isolated'
+      with pytest.raises(OSError):
+        path.write_bytes(b'changed')
+      raise RuntimeError('interrupted')
+  assert not path.exists()
+
+
+def test_l2_precision_requires_all_six_layers():
+  trt = SimpleNamespace(float32=1, LayerType=SimpleNamespace(ELEMENTWISE=2, REDUCE=3, UNARY=4),
+                        BuilderFlag=SimpleNamespace(OBEY_PRECISION_CONSTRAINTS=5))
+  flags = set()
+  config = SimpleNamespace(set_flag=flags.add, get_flag=flags.__contains__)
+  layers = []
+  for y in level5.L2_PATHS:
+    for kind, end in enumerate(('_sq', '_sum', '_sqrt'), 2):
+      output = SimpleNamespace(name=y + end, dtype=1)
+      layers.append(SimpleNamespace(type=kind, num_outputs=1, get_output=lambda i, o=output: o,
+                                    precision_is_set=True, set_output_type=lambda *a: None,
+                                    output_type_is_set=lambda i: True, get_output_type=lambda i: 1))
+  network = SimpleNamespace(num_layers=len(layers), get_layer=layers.__getitem__)
+  level5.constrain_l2(network, config, trt)
+  assert flags == {5} and all(layer.precision == 1 for layer in layers)
+  layers[-1].precision_is_set = False
+  with pytest.raises(ValueError, match='FP32 request rejected'):
+    level5.constrain_l2(network, config, trt)
+  network.num_layers -= 1
+  with pytest.raises(ValueError, match='Missing L2 layers'):
+    level5.constrain_l2(network, config, trt)
+
+
+def test_l2_cpu_rejection_stops_before_builder(monkeypatch):
+  import hashlib
+  monkeypatch.setattr(level5, 'L2_SHA', hashlib.sha256(b'fixture').hexdigest())
+  monkeypatch.setattr(level5, 'cpu_references', lambda *args: (None, None))
+  monkeypatch.setattr(level5, 'l2_references', lambda *args: ({}, {'stress': .006, 'edge': 0.}))
+  monkeypatch.setattr(level5, 'l2_plan', lambda *args: pytest.fail('builder reached'))
+  def trial(data):
+    return level5.l2_trial(None, {'original': {}}, None, data, None, None, None, {'cpu_runtime': {'cpu_sessions': 2}})
+  with pytest.raises(ValueError, match='candidate hash'):
+    trial(b'changed')
+  result = trial(b'fixture')
+  assert level5.verify_result(result, level5.L2)['engine_built'] is False
+  with pytest.raises(ValueError, match='gate failed'):
+    level5.verify_result(dict(result, engine_built=True), level5.L2)
+
+
+@pytest.mark.parametrize('failure', ['parse', 'build', None])
+def test_l2_memory_builder_bounds_and_failures(monkeypatch, failure):
+  import hashlib
+  monkeypatch.setattr(level5, 'L2_SHA', hashlib.sha256(b'fixture').hexdigest())
+  flags, limits = set(), {}
+  config = SimpleNamespace(set_flag=flags.add, get_flag=flags.__contains__, max_aux_streams=2,
+                           set_memory_pool_limit=limits.__setitem__, get_memory_pool_limit=limits.get)
+  network = object()
+  def serialize(net, cfg):
+    assert net is network and cfg is config and failure != 'parse'
+    assert limits == {'tactic': 1024 << 20, 'workspace': 2510951219}
+    assert cfg.max_aux_streams == 0 and builder.max_threads == 1 and cfg.builder_optimization_level == 5
+    assert flags == {'half', 'constrained'}
+    return None if failure == 'build' else b'plan'
+  builder = SimpleNamespace(max_threads=8, create_network=lambda _: network, create_builder_config=lambda: config,
+                            build_serialized_network=serialize)
+  def logger(severity):
+    return object()
+  logger.WARNING = 1
+  parser = SimpleNamespace(parse=lambda data: data == b'fixture' and failure != 'parse')
+  trt = SimpleNamespace(__version__='10.3.0', Logger=logger, init_libnvinfer_plugins=lambda *a: None, Builder=lambda _: builder,
+                        OnnxParser=lambda *a: parser, BuilderFlag=SimpleNamespace(FP16='half'),
+                        MemoryPoolType=SimpleNamespace(TACTIC_DRAM='tactic', WORKSPACE='workspace'))
+  build = SimpleNamespace(network_flags=lambda: 0, configure_precision=lambda cfg, half: cfg.set_flag('half') if half else None)
+  monkeypatch.setattr(level5, 'constrain_l2', lambda net, cfg, api: cfg.set_flag('constrained'))
+  progress = {}
+  if failure:
+    with pytest.raises(ValueError, match=failure + ' failed'):
+      level5.l2_plan(b'fixture', trt, build, progress)
+    assert not progress.get('engine_built')
+  else:
+    assert level5.l2_plan(b'fixture', trt, build, progress) == b'plan' and progress['engine_built']
+
+
+def test_l2_counts_every_output_and_never_approves(spec):
+  import numpy as np
+  from openpilot.tools.jetson.model_accuracy import input_digest
+  gpu = Simulated(spec, .25)
+  feeds = {k: np.zeros_like(v) for k, v in gpu.inputs.items()}
+  batch = [(feeds, np.zeros(2576, np.float16), input_digest(feeds))] * 8
+  rows = level5.l2_measure(gpu, {'stress': batch, 'edge': batch})
+  assert rows['stress']['over_limit'] == 8 and rows['edge']['direct'] == .25
+  result = dict(status='l2_measured', cases=8, cpu_runtime={'cpu_sessions': 2}, engine_built=True,
+                numerical_equivalence_verified=False, cpu_max={'edge': 0., 'stress': 0.},
+                graph_sha256=level5.L2_SHA, plan_sha256='f' * 64, rows=rows)
+  assert level5.verify_result(result, level5.L2) is result
+  with pytest.raises(ValueError):
+    level5.verify_result(result)
+  with pytest.raises(ValueError):
+    level5.verify_result(dict(result, numerical_equivalence_verified=True), level5.L2)
+  rows['edge']['over_limit'] = 0
+  with pytest.raises(ValueError, match='totals'):
+    level5.verify_result(result, level5.L2)
+
+
 def test_compare_all_plans_without_approval(matrix, monkeypatch):
   import numpy as np
   spec = SimpleNamespace(input_shapes={'action_t': (1, 2)})
@@ -445,7 +578,7 @@ def test_offroad_block_before_ssh(monkeypatch):
     level5.client()
 
 
-@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID])
+@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2])
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
