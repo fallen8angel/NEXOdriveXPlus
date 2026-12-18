@@ -34,6 +34,7 @@ PULSES = ('stress', 'quiet', 'edge')
 FRAMES = 140
 LIMIT = .005
 RESIDENT = 'resident_nvmap'
+MAPPED = 'resident_lines'
 READ_POOL_WITH_SUDO = False
 RESIDENT_GRAPH = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
 RESIDENT_MIN = 5632 << 20
@@ -1123,8 +1124,8 @@ LINE_CPU = ('bridge', 'dynamic', 'fixed')
 LINE_GPU = ('probe', 'tail', 'image')
 
 
-def line_graphs(bridge):
-  """Extract only the two image heads from the ARM graph. Never read reference activations or outputs."""
+def line_graphs(bridge, *, four_only=False):
+  """Extract image heads from the ARM graph. Never read reference activations or outputs."""
   import numpy as np
   import onnx
   from onnx import TensorProto as T, helper as h, numpy_helper as nh
@@ -1144,7 +1145,8 @@ def line_graphs(bridge):
 
   def extract(index):
     tail = index == 2
-    wanted, keep = set(LINE_RANGES), []
+    ranges = FOUR_RANGES if four_only else LINE_RANGES
+    wanted, keep = set(ranges), []
     for node in reversed(g.node):
       if wanted.intersection(node.output) and not (tail and node.output[0] == LINE_ROOT):
         keep.append(node)
@@ -1162,21 +1164,21 @@ def line_graphs(bridge):
     used = {key for n in nodes for key in n.input}
     inputs = [h.make_tensor_value_info(LINE_ROOT, T.FLOAT, [1, 512])] if tail else [v for v in g.input if v.name in used]
     require({v.name for v in inputs} == ({LINE_ROOT} if tail else {'img', 'big_img'}), 'Unexpected line inputs')
-    outs = [h.make_tensor_value_info(k, T.FLOAT16, [1, s.stop-s.start]) for k, s in LINE_RANGES.items()]
+    outs = [h.make_tensor_value_info(k, T.FLOAT16, [1, s.stop-s.start]) for k, s in ranges.items()]
     graph = h.make_graph(nodes, 'nexo_lines', inputs, outs, [v for k, v in params.items() if k in used])
     model = h.make_model(graph, ir_version=arm.ir_version, opset_imports=[h.make_opsetid('', 20)])
     onnx.checker.check_model(model, full_check=True)
     data = model.SerializeToString()
-    require(hashlib.sha256(data).hexdigest() == LINE_HASHES[index], 'Changed line subgraph')
+    require(hashlib.sha256(data).hexdigest() == (FOUR_SHA if four_only else LINE_HASHES[index]), 'Changed line subgraph')
     return data
 
-  return tuple(extract(i) for i in range(3))
+  return extract(1) if four_only else tuple(extract(i) for i in range(3))
 
 
-def line_parts(session, inputs, durations=None):
+def line_parts(session, inputs, durations=None, *, ranges=LINE_RANGES):
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import validate_outputs
-  shapes = {k: (1, s.stop-s.start) for k, s in LINE_RANGES.items()}
+  shapes = {k: (1, s.stop-s.start) for k, s in ranges.items()}
   def once():
     result = session.run(inputs)
     validate_outputs(result, shapes, dict.fromkeys(shapes, np.float16))
@@ -2181,7 +2183,7 @@ def watch(release, config, config_bytes, lock, compare=False):
   port = reverse_offroad()
   first_check = time.monotonic()
   evidence = {}
-  resident = compare == RESIDENT
+  resident = compare in (RESIDENT, MAPPED)
   immediate = not resident and compare == LINES_NOW
   if immediate:
     compare = LINES
@@ -2531,7 +2533,203 @@ def resident_memory():
   return row
 
 
-def resident_samples(engine, contract):
+# The replay below is restricted to the measured engine, device and synthetic input hashes.
+COLD_OUTPUT = '67fa2a29f46379cc4d6c04754e933b5a5493558ce0e14fa0fda3ef3fb375a44b'
+WIDE_GRAPH = '67483a6034adecfcbebcdd9507078a4f24fcc88834ad7a17595ccdcfe4ea57f2'
+
+
+def mapped_layout(engine, vendor):
+  """One allocation, non-overlapping static linear buffers aligned for TensorRT."""
+  import numpy as np
+  trt = vendor.trt
+  layout, size = {}, 0
+  for index in range(engine.num_io_tensors):
+    name = engine.get_tensor_name(index)
+    shape = tuple(engine.get_tensor_shape(name))
+    require(name not in layout and shape and all(d > 0 for d in shape)
+            and engine.get_tensor_location(name) == trt.TensorLocation.DEVICE
+            and engine.get_tensor_format(name) == trt.TensorFormat.LINEAR
+            and engine.get_tensor_vectorized_dim(name) == -1, 'Unsupported mapped tensor')
+    dtype = np.dtype(vendor.TRT_TO_NP[engine.get_tensor_dtype(name)])
+    require(dtype == np.float16, 'Unexpected mapped dtype')
+    length = math.prod(shape) * dtype.itemsize
+    layout[name] = size, length, shape, dtype, engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT
+    size += (length + 255) & ~255
+  require(size == 1603840, 'Invalid mapped capacity')
+  return layout, size
+
+
+@contextmanager
+def mapped_plan(vendor, path, contract):
+  """Private Orin experiment. The CPU only touches mapped buffers between synchronized executions."""
+  from contextlib import ExitStack
+  from types import SimpleNamespace
+  from openpilot.tools.jetson.engine_candidates import check_bindings
+  from jetlink.server.backends.base import load_inputs
+  trt, cuda = vendor.trt, vendor.cudart
+  rt = cuda._rt
+  props = cuda.check(rt.cudaGetDeviceProperties(cuda.check(rt.cudaGetDevice())))
+  require(props.integrated and props.canMapHostMemory and props.unifiedAddressing, 'Mapped host access unavailable')
+  logger = trt.Logger(trt.Logger.WARNING)
+  runtime = trt.Runtime(logger)
+  data = path.read_bytes()
+  require(hashlib.sha256(data).hexdigest() == LEVEL5_SHA, 'Changed mapped plan')
+  engine = runtime.deserialize_cuda_engine(data)
+  del data
+  require(engine is not None, 'Mapped plan load failed')
+  layout, size = mapped_layout(engine, vendor)
+  with ExitStack() as cleanup:
+    # cudaHostAllocMapped is flag 2 in the CUDA Runtime API. No cudaSetDeviceFlags or device resets.
+    host = int(cuda.check(rt.cudaHostAlloc(size, 2)))
+    require(host > 0, 'Mapped host allocation failed')
+    cleanup.callback(cuda.host_free, host)
+    dev = int(cuda.check(rt.cudaHostGetDevicePointer(host, 0)))
+    require(dev > 0 and dev % 256 == host % 256 == 0, 'Invalid mapped address')
+    stream = cuda.stream_create()
+    cleanup.callback(cuda.stream_destroy, stream)
+    ctx = engine.create_execution_context()
+    require(ctx is not None, 'Mapped context failed')
+    bindings = {}
+    for name, (offset, n, shape, dtype, is_input) in layout.items():
+      view = vendor._np_from_ptr(host + offset, shape, dtype)
+      view.fill(0)
+      bindings[name] = vendor.Binding(name, shape, dtype, n, dev + offset, host + offset, view, is_input)
+      require(ctx.set_tensor_address(name, dev + offset) is True, 'Mapped tensor binding failed')
+    inputs = {k: v for k, v in bindings.items() if v.is_input}
+    outputs = {k: v for k, v in bindings.items() if not v.is_input}
+    gpu = SimpleNamespace(inputs=inputs, outputs=outputs, bindings=bindings, mapped_bytes=size,
+                          host_input=lambda k: inputs[k].host)
+    check_bindings(gpu, contract)
+    def run():
+      require(ctx.execute_async_v3(stream) is True, 'Mapped execution failed')
+      cuda.stream_sync(stream)
+      return {k: v.host for k, v in outputs.items()}
+    gpu.load_inputs = lambda feeds: load_inputs(gpu, feeds)
+    gpu.run_without_graph = run
+    try:
+      yield gpu
+    finally:
+      gpu.load_inputs = gpu.run_without_graph = None
+      inputs.clear()
+      outputs.clear()
+      bindings.clear()
+      cuda.stream_sync(stream)
+      ctx = None
+
+
+FOUR_SHA = '034e6f33abbb5071ff3203ef3d6a903417981cd44a57f26f06970d5145491c46'
+FOUR_RANGES = {**LINE_RANGES, 'vision/linear_63': slice(55, 87), 'vision/mul_14': slice(917, 1061)}
+PATTERN_SHA = '0199a8240500f931ebbc18f0d7bae915362133df560bf9df1305e419ef8b280a'
+
+
+def pattern_pair(feeds, case):
+  """Separate spatial stress inputs. No reference values are used to choose or compute corrections."""
+  import numpy as np
+  shape = (12, 128, 256)
+  c, y, x = np.indices(shape, dtype=np.int16, sparse=True)
+  result = feeds.copy()
+  rng = np.random.default_rng(20261219)
+  for _ in range(max(0, case - 5) * 2):
+    rng.integers(0, 256, shape)
+  for name, shift in (('img', 0), ('big_img', 53)):
+    if case < 5:
+      raw = (x + shift, 2*y + shift, ((x//8 + y//8 + c + shift) % 2)*255, 127 + c%2 + shift, 17*x + 7*y + c + shift)[case]
+    else:
+      raw = rng.integers(0, 256, shape)
+    result[name] = np.broadcast_to(raw, shape).astype(np.uint8)[None]
+    result[name].setflags(write=False)
+  return result
+
+
+def four_measure(report, key, path, raw, wide, original, parts=None):
+  import numpy as np
+  actual = raw
+  if parts is not None:
+    actual = raw.copy()
+    protected = np.ones(2576, dtype=bool)
+    for region, part in zip(FOUR_RANGES.values(), parts, strict=True):
+      require(part.shape == raw[region].shape and part.dtype == np.float16 and np.isfinite(part).all(), 'Invalid vision part')
+      actual[region] = part
+      protected[region] = False
+    require(raw[protected].tobytes() == actual[protected].tobytes(), 'Changed protected outputs')
+  row = report['rows'][key]
+  layer_row(row, path + '_vs_wide', actual, wide)
+  layer_row(row, path + '_vs_original', actual, original)
+  counts = report['head_over'][key].setdefault(path, [0]*4)
+  for i, region in enumerate(FOUR_RANGES.values()):
+    counts[i] += int(np.count_nonzero(abs(actual[region].astype(np.float64) - wide[region]) > LIMIT))
+
+
+def resident_cpu_lines(spec, original, contract, progress):
+  """One CPU session at a time. Share the same image pair across both policy inputs."""
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  wide_graph, _, graph_pin, plan_pin = artifacts(ROOT, FP32)
+  require(graph_pin == WIDE_GRAPH and plan_pin == FP32_SHA, 'Unexpected wide archive')
+  require(spec.output_slices['lane_lines'] == slice(117, 645) and spec.output_slices['road_edges'] == slice(653, 917)
+          and spec.output_slices['lane_lines_prob'] == slice(645, 653) and spec.output_slices['desire_pred'] == slice(55, 87)
+          and spec.output_slices['lead'] == slice(917, 1061), 'Unexpected line slices')
+  samples = {k: [] for k in (*L2_BASELINES, 'patterns')}
+  with ExitStack() as stack:
+    cpu, = cpu_references(stack, original, None, progress)
+    require(progress['cpu_runtime']['version'] == '1.23.2' and platform.machine() == 'aarch64', 'ARM CPU baseline required')
+    options = cpu.session.get_session_options()
+    for case in range(8):
+      stress, _, edge = pulse_controls(spec, accuracy.feeds_for_case(contract, case), case)
+      for key, feeds in (('stress', stress), ('edge', edge), ('patterns', pattern_pair(edge, case))):
+        digest = accuracy.input_digest(feeds)
+        samples[key].append([feeds, snapshot(cpu.run(feeds)), digest, None])
+    require(hashlib.sha256(''.join(row[2] for row in samples['patterns']).encode()).hexdigest() == PATTERN_SHA, 'Changed patterns')
+    for key, pin in (('stress', INPUTS_SHA), ('edge', EDGE_SHA)):
+      batch = samples[key]
+      require(hashlib.sha256(''.join(row[2] for row in batch).encode()).hexdigest() == pin
+              and hashlib.sha256(b''.join(row[1].tobytes() for row in batch)).hexdigest() == L2_BASELINES[key],
+              'Changed original reference')
+  with ExitStack() as stack:
+    wide, = cpu_references(stack, wide_graph, None, progress)
+    for batch in samples.values():
+      for row in batch:
+        row[3] = snapshot(wide.run(row[0]))
+  progress['phase'] = 'resident_line_graph'
+  bridge = policy_graph(vision_graph(cpu_execution_graph(original, options, samples), True), True)
+  report = dict(rows={k: {} for k in samples}, head_over={k: {} for k in samples})
+  baselines = []
+  with sealed_file(bridge) as path, ExitStack() as stack:
+    control, = cpu_references(stack, path, None, progress)
+    for key, batch in samples.items():
+      for feeds, cpu_out, _, wide_out in batch:
+        out = snapshot(control.run(feeds))
+        require(out.tobytes() == snapshot(control.run(feeds)).tobytes(), 'Unstable bridge')
+        four_measure(report, key, 'bridge', out, wide_out, cpu_out)
+        baselines.append(out)
+  fixed = line_graphs(bridge, four_only=True)
+  del bridge
+  parts, times = [], []
+  with sealed_file(fixed) as path, ExitStack() as stack:
+    session, = cpu_references(stack, path, None, progress)
+    for key in ('stress', 'patterns'):
+      for feeds, *_ in samples[key]:
+        parts.append(line_parts(session, {k: feeds[k] for k in ('img', 'big_img')}, times, ranges=FOUR_RANGES))
+  for offset, (key, batch) in enumerate(samples.items()):
+    for i, (feeds, cpu_out, digest, wide_out) in enumerate(batch):
+      if key == 'edge':
+        require(all(feeds[k] is samples['stress'][i][0][k] for k in ('img', 'big_img')), 'Mismatched line images')
+      require(accuracy.input_digest(feeds) == digest, 'Mismatched line input')
+      four_measure(report, key, 'fixed', baselines[8*offset+i], wide_out, cpu_out, parts[i + (8 if key == 'patterns' else 0)])
+  report.update(fixed_sha256=FOUR_SHA, cpu_head_ms=timing_summary(times), unique_images=16)
+  # Retain only small packed values for comparison with the measured GPU output.
+  return report, [(row[1], row[3], columns) for row, columns in zip(samples['stress'], parts[:8], strict=True)]
+
+
+def measure_mapped_lines(report, outputs, references):
+  require(len(outputs) == len(references) == 8 and hashlib.sha256(b''.join(x.tobytes() for x in outputs)).hexdigest() == COLD_OUTPUT,
+          'Mapped output differs from measured GPU baseline')
+  for raw, (original, wide, parts) in zip(outputs, references, strict=True):
+    four_measure(report, 'stress', 'gpu', raw, wide, original)
+    four_measure(report, 'stress', 'gpu_fixed', raw, wide, original, parts)
+
+
+def resident_samples(engine, contract, *, capture=None):
   from openpilot.tools.jetson import model_accuracy as accuracy
   def allocations():
     return {name: (v.host_ptr, v.device_ptr) for name, v in engine.bindings.items()}
@@ -2551,6 +2749,8 @@ def resident_samples(engine, contract):
       inputs.update(before.encode())
       value = plain_sample(engine, feeds, times=times)
       require(allocations() == buffers and accuracy.input_digest(feeds) == before, 'Buffers or inputs changed')
+      if capture is not None and not outputs:
+        capture.append(value)
       digest.update(value.tobytes())
       del feeds, value
     require(inputs.hexdigest() == INPUTS_SHA, 'Unexpected synthetic inputs')
@@ -2562,7 +2762,7 @@ def resident_samples(engine, contract):
               loaded_pass1_pass2=memory, numerical_equivalence_verified=False, engine_built=False)
 
 
-def resident_trial(release, progress):
+def resident_trial(release, progress, *, mapped=False):
   from openpilot.tools.jetson import engine_candidates, onnx_contract, prepare_engine, trt_observation
   progress['phase'] = 'resident_archive'
   identity = artifacts(ROOT)
@@ -2572,16 +2772,36 @@ def resident_trial(release, progress):
   marker = engine_candidates.read_json(release / 'NEXO_RUNTIME.json')
   pair = onnx_contract.verify_pair(original, graph, MODEL, graph_sha)
   from jetlink.spec import spec_from_onnx
-  require(spec_from_onnx(str(original), frame_skip=4).to_dict() == marker['model'], 'Native contract mismatch')
+  spec = spec_from_onnx(str(original), frame_skip=4)
+  require(spec.to_dict() == marker['model'], 'Native contract mismatch')
   progress['phase'] = 'resident_load'
   import tensorrt as trt
   from jetlink.server.backends.trt import engine, build
   prepare_engine.runtime_preflight(marker, sys.version_info[:2], platform.machine(), trt.__version__)
   require(build.device_tag() == 'Orin-sm87' and prepare_engine.digest(plan) == LEVEL5_SHA, 'Device or plan changed')
-  with layer_engine(plan, trt_observation.engine_class(engine), pair['candidate']) as gpu:
+  checked = trt_observation.engine_class(engine)  # Verify pinned vendor and TRT ABI for both modes.
+  if mapped:
+    require(prepare_engine.digest(Path(engine.cudart.__file__)) == 'e125ce6092d4945270e2abb4beb9eb697885db18f613627c76badd813ee6f4c7',
+            'Unexpected CUDA wrapper')
+  observed = [] if mapped else None
+  runner = mapped_plan(engine, plan, pair['candidate']) if mapped else layer_engine(plan, checked, pair['candidate'])
+  with runner as gpu:
     progress['phase'] = 'resident_replay'
-    result = resident_samples(gpu, pair['original'])
+    result = resident_samples(gpu, pair['original'], capture=observed)
+    if mapped:
+      require(result['outputs_sha256'] == COLD_OUTPUT, 'Mapped output differs from measured GPU baseline')
+      result['mapped_bytes'] = gpu.mapped_bytes
     progress['phase'] = 'resident_cleanup'
+  if mapped:
+    # No CPU sessions during the GPU run. Only keep the eight copied output vectors.
+    del gpu
+    progress['phase'] = 'resident_lines'
+    result['after_gpu'] = resident_memory()
+    progress['mapped_replay'] = result.copy()
+    report, references = resident_cpu_lines(spec, original, pair['original'], progress)
+    measure_mapped_lines(report, observed, references)
+    result.update(lines=report, status='resident_lines_measured' if all(row['fixed_vs_wide'][0] == 0 for row in report['rows'].values())
+                  else 'resident_lines_cpu_rejected')
   require(artifacts(ROOT) == identity and prepare_engine.digest(original) == MODEL, 'Resident artifact changed')
   return dict(result, plan_sha256=plan_sha, adapter_sha256=graph_sha)
 
@@ -2594,10 +2814,12 @@ def resident_worker(parent, release, out, mode):
   os.environ.update(CUDA_MODULE_LOADING='LAZY', CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
   progress = {'phase': 'resident_entry'}
   try:
-    require(mode == RESIDENT, 'Only pinned resident replay supported')
-    report = resident_trial(release, progress)
+    require(mode in (RESIDENT, MAPPED), 'Only pinned resident replay supported')
+    report = resident_trial(release, progress, mapped=True) if mode == MAPPED else resident_trial(release, progress)
   except Exception as exc:
     report = failure(exc, progress['phase'])
+    if 'mapped_replay' in progress:
+      report['mapped_replay'] = progress['mapped_replay']
   payload = json.dumps(report, allow_nan=False, separators=(',', ':')).encode()
   require(len(payload) <= 4092, 'Oversized resident report')
   out.send_bytes(payload)
@@ -2628,7 +2850,7 @@ def monitor_resident(supervisor, child, check, disk_ok):
     supervisor.stop_child(child)
 
 
-def resident_source(read_pool=False):
+def resident_source(read_pool=False, *, mapped=False):
   # Keep the SSH argument small and the experiment build-free. Only ship the allowlisted helpers.
   import inspect
   preamble, boundary, _ = Path(__file__).read_text().partition('\ndef recurrent(')
@@ -2636,9 +2858,49 @@ def resident_source(read_pool=False):
   functions = (snapshot, plain_sample, layer_engine, timed_inference, timing_summary, failure, reverse_offroad,
                take_research_lock, resident_memory, resident_samples, resident_trial, resident_worker,
                monitor_resident, watch, host, host_main)
+  if mapped:
+    for name in ('COLD_OUTPUT', 'WIDE_GRAPH', 'LINE_RANGES', 'LINE_HASHES', 'L2_PATHS', 'GROUPS', 'ARM_EXPORT',
+                 'PATTERN_SHA', 'FOUR_SHA', 'FOUR_RANGES',
+                 'VISION_HASHES', 'POLICY_HASHES'):
+      preamble += f'{name} = {globals()[name]!r}\n'
+    functions += (mapped_layout, mapped_plan, resident_cpu_lines, measure_mapped_lines, cpu_references, cpu_execution_graph,
+                  vision_graph, policy_graph, line_graphs, pulse_controls, sealed_file, line_parts, layer_row,
+                  pattern_pair, four_measure)
   if read_pool is True:
     preamble += '\nREAD_POOL_WITH_SUDO = True\n'
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
+
+
+def verify_mapped(result):
+  require(isinstance(result, dict) and result.get('status') in ('resident_lines_measured', 'resident_lines_cpu_rejected', 'aborted'),
+          'Invalid mapped report')
+  if result['status'] == 'aborted':
+    return result
+  verify_resident(dict(result, status='resident_measured'))
+  report = result['lines']
+  require(result['outputs_sha256'] == COLD_OUTPUT and type(result['mapped_bytes']) is int and result['mapped_bytes'] == 1603840
+          and result['after_gpu']['available_bytes'] >= result['resident_memory']['runtime_floor_bytes']
+          and report['fixed_sha256'] == FOUR_SHA and report['unique_images'] == 16 and len(report['cpu_head_ms']) == 3
+          and all(valid_peak(t) and t > 0 for t in report['cpu_head_ms']) and sorted(report['cpu_head_ms']) == report['cpu_head_ms']
+          and set(report['rows']) == set(report['head_over']) == {'stress', 'edge', 'patterns'}, 'Invalid line experiment')
+  for key, row in report['rows'].items():
+    paths = {'bridge', 'fixed'} | ({'gpu', 'gpu_fixed'} if key == 'stress' else set())
+    over = report['head_over'][key]
+    require(set(over) == paths and set(row) == {p + '_vs_' + ref for p in paths for ref in ('wide', 'original')},
+            'Missing line comparisons')
+    for values in row.values():
+      check_layer_row(values)
+    for path, counts in over.items():
+      require(len(counts) == 4 and all(type(c) is int and 0 <= c <= 8*w and (not c or row[path + '_vs_wide'][i] > LIMIT)
+              for c, w, i in zip(counts, (528, 264, 32, 144), (2, 2, 1, 2), strict=True)), 'Invalid line counts')
+    for raw, corrected in [('bridge', 'fixed')] + ([('gpu', 'gpu_fixed')] if key == 'stress' else []):
+      for ref in ('_vs_wide', '_vs_original'):
+        require(row[raw + ref][3:] == row[corrected + ref][3:], 'Changed unrelated output')
+      require(8*1608 >= row[raw + '_vs_wide'][0] - sum(over[raw]) == row[corrected + '_vs_wide'][0] - sum(over[corrected]) >= 0
+              and over[corrected] == over['fixed'], 'Line correction mismatch')
+  passed = all(row['fixed_vs_wide'][0] == 0 for row in report['rows'].values())
+  require(passed == (result['status'] == 'resident_lines_measured'), 'Changed line gate')
+  return result
 
 
 def verify_resident(result):
@@ -2666,6 +2928,8 @@ def verify_resident(result):
 
 
 def verify_result(result, compare=False):
+  if compare == MAPPED:
+    return verify_mapped(result)
   if compare == RESIDENT:
     return verify_resident(result)
   if compare in (LINES, LINES_NOW) and isinstance(result, dict) and result.get('status') != 'aborted':
@@ -2737,8 +3001,11 @@ def client(compare=False, *, read_pool=False):
   probe.guard()
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
-  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, LINES_NOW, RESIDENT, *CPU_MODES, *LAYER_MODES) else bool(compare)
-  source = resident_source(read_pool) if mode == RESIDENT else Path(__file__).read_text().split('\n# Comma-only report readers', 1)[0]
+  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, LINES_NOW, RESIDENT, MAPPED, *CPU_MODES, *LAYER_MODES) else bool(compare)
+  if mode in (RESIDENT, MAPPED):
+    source = resident_source(read_pool, mapped=mode == MAPPED)
+  else:
+    source = Path(__file__).read_text().split('\n# Comma-only report readers', 1)[0]
   source += f'\nhost_main({mode!r})\n'
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
@@ -2755,6 +3022,7 @@ def main():
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
   parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-resident-lines', action='store_true', help='Mapped synthetic replay and four independent vision output checks')
   modes.add_argument('--test-resident-nvmap', action='store_true', help='Reuse a rejected research plan for synthetic memory measurements only')
   modes.add_argument('--compare-precision', action='store_true', help='Compare three retained plans without approving any')
   modes.add_argument('--trace-policy', action='store_true', help='Measure desire pulse controls and replay the policy on CPU')
@@ -2772,10 +3040,12 @@ def main():
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
-  if args.read_nvmap_with_sudo and not args.test_resident_nvmap:
-    parser.error('--read-nvmap-with-sudo requires --test-resident-nvmap')
+  if args.read_nvmap_with_sudo and not (args.test_resident_nvmap or args.test_resident_lines):
+    parser.error('--read-nvmap-with-sudo requires a resident experiment')
   compare = args.compare_precision
-  if args.test_resident_nvmap:
+  if args.test_resident_lines:
+    compare = MAPPED
+  elif args.test_resident_nvmap:
     compare = RESIDENT
   elif args.test_vision_lines_if_ready:
     compare = LINES_NOW
@@ -2809,14 +3079,15 @@ def main():
     report = client(compare, read_pool=True) if args.read_nvmap_with_sudo else client(compare)
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  if compare == RESIDENT:
+  if compare in (RESIDENT, MAPPED):
     report['numerical_equivalence_verified'] = False
-  trial = compare if compare in (HYBRID, TRACE, L2, HEADS, LINES_NOW, RESIDENT, *CPU_MODES, *LAYER_MODES) else ('precision_comparison' if compare else TRIAL)
+  named_trials = (HYBRID, TRACE, L2, HEADS, LINES_NOW, RESIDENT, MAPPED, *CPU_MODES, *LAYER_MODES)
+  trial = compare if compare in named_trials else ('precision_comparison' if compare else TRIAL)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
                 engine_built=report.get('engine_built') if compare in (L2, LINES_NOW, *LAYER_MODES) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {RESIDENT: 'resident_measured', LINES: 'lines_measured', LINES_NOW: 'lines_measured',
+  expected = {MAPPED: 'resident_lines_measured', RESIDENT: 'resident_measured', LINES: 'lines_measured', LINES_NOW: 'lines_measured',
               POLICY_PRECISION: 'policy_precision_measured', VISION: 'vision_measured',
               GROUP_BIAS: 'group_bias_measured', CPU_TRACE: 'cpu_trace_measured',
               ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured',

@@ -990,6 +990,9 @@ def test_line_graphs_isolate_images_and_preserve_weights(monkeypatch):
   expected = tuple(fixture(k) for k in ('dynamic', 'fixed', 'tail'))
   monkeypatch.setattr(level5, 'LINE_HASHES', tuple(hashlib.sha256(x).hexdigest() for x in expected))
   assert level5.line_graphs(bridge) == expected
+  monkeypatch.setattr(level5, 'FOUR_RANGES', level5.LINE_RANGES)
+  monkeypatch.setattr(level5, 'FOUR_SHA', level5.LINE_HASHES[1])
+  assert level5.line_graphs(bridge, four_only=True) == expected[1]
 
 
 def test_line_isolation_and_replay():
@@ -1566,7 +1569,7 @@ def test_offroad_block_before_ssh(monkeypatch):
 
 
 @pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS,
-                                      level5.LINES_NOW, level5.RESIDENT, *level5.CPU_MODES, *level5.LAYER_MODES])
+                                      level5.LINES_NOW, level5.RESIDENT, level5.MAPPED, *level5.CPU_MODES, *level5.LAYER_MODES])
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
@@ -1712,7 +1715,8 @@ def test_line_memory_snapshot_is_read_only_and_can_lack_driver_counters(monkeypa
   assert level5.line_memory_snapshot()['driver_observation'] == 'unavailable'
 
 
-@pytest.mark.parametrize('mode', ['resident', 'ok', 'denied', 'live_denied', 'final_denied', 'low_ram', 'disconnect', 'runtime_floor', 'changed_config',
+@pytest.mark.parametrize('mode', ['resident', 'mapped', 'ok', 'denied', 'live_denied', 'final_denied', 'low_ram', 'disconnect', 'runtime_floor',
+                                  'changed_config',
                                   'ram_recovers', 'ram_dips', 'ram_unsafe', 'ram_disconnect', 'ram_ready', 'ram_cpu', 'ram_bias',
                                   'ram_line_now', 'ram_line_blocked', 'ram_line_floor', 'ram_line_drop'])
 def test_guarded_supervisor(tmp_path, mode):
@@ -1751,7 +1755,7 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
     calls.append(1)
     if mode == 'changed_config' and len(calls) == 3:
       config.write_bytes(b'changed')
-    if mode == 'resident':
+    if mode in ('resident', 'mapped'):
       return 6198005760
     if mode == 'ram_line_blocked' or (mode == 'ram_line_drop' and len(calls) >= 2):
       return 6196961280
@@ -1785,14 +1789,14 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
   lockfile = tmp_path / 'lock'
   lockfile.touch()
   with lockfile.open('rb') as lock:
-    if mode == 'resident':
+    if mode in ('resident', 'mapped'):
       # Exercise the actual allowlisted SSH payload in a fresh process without CUDA.
       scope = {}
-      exec(level5.resident_source(True), scope)
+      exec(level5.resident_source(True, mapped=mode == 'mapped'), scope)
       assert scope['READ_POOL_WITH_SUDO'] is True
       scope.update(ROOT=tmp_path, resident_trial=simulated, resident_memory=lambda: {'available_bytes': 6198005760})
       level5.take_research_lock(lock)
-      result = scope['watch'](release, config, b'test', lock, level5.RESIDENT)
+      result = scope['watch'](release, config, b'test', lock, level5.MAPPED if mode == 'mapped' else level5.RESIDENT)
       assert result['status'] == 'simulated' and ports == [None, 2222, 2222]
       assert result['resident_memory']['initial_available_bytes'] == 6198005760
       assert result['resident_memory']['after_worker']['available_bytes'] == 6198005760
@@ -1937,6 +1941,137 @@ def test_resident_limits(monkeypatch, fault):
     with pytest.raises(ValueError):
       monitor()
     assert events == [] if fault == 'low' else events[0] == 'start' and events[-1] == 'stop'
+
+
+@pytest.mark.parametrize('fault', ['ok', 'device', 'layout', 'address', 'binding', 'execute', 'cleanup'])
+def test_mapped_plan_one_synchronized_allocation(spec, tmp_path, monkeypatch, fault):
+  from collections import namedtuple
+  import numpy as np
+  from openpilot.tools.jetson import onnx_contract, model_accuracy
+  contract = onnx_contract.inspect_model(Path(__file__).resolve().parents[4] / prepare_engine.MODEL, level5.MODEL)
+  feeds = model_accuracy.feeds_for_case(contract, 0)
+  for entry in contract['inputs']:
+    entry['dtype'] = 'FLOAT16'
+  plan = tmp_path / 'test.plan'
+  plan.write_bytes(b'mapped test fixture')
+  monkeypatch.setattr(level5, 'LEVEL5_SHA', prepare_engine.digest(plan))
+  ns = SimpleNamespace
+  events, addresses = [], {}
+  shapes = {**spec.input_shapes, 'outputs': (1, 2576)}
+  def bind(name, address):
+    addresses[name] = address
+    return fault != 'binding'
+  def execute(stream):
+    assert stream == 91
+    events.append('execute')
+    return fault != 'execute'
+  ctx = ns(set_tensor_address=bind, execute_async_v3=execute)
+  plan_obj = ns(num_io_tensors=len(shapes), get_tensor_name=list(shapes).__getitem__, get_tensor_shape=shapes.__getitem__,
+                get_tensor_location=lambda n: 1, get_tensor_format=lambda n: 1, get_tensor_vectorized_dim=lambda n: 0 if fault == 'layout' else -1,
+                get_tensor_dtype=lambda n: 1, get_tensor_mode=lambda n: int(n != 'outputs'), create_execution_context=lambda: ctx)
+  def logger(severity):
+    return severity
+  logger.WARNING = 1
+  trt = ns(TensorLocation=ns(DEVICE=1), TensorFormat=ns(LINEAR=1), TensorIOMode=ns(INPUT=1), Logger=logger,
+           Runtime=lambda log: ns(deserialize_cuda_engine=lambda b: plan_obj))
+  def alloc(n, flag):
+    assert n == 1603840 and flag == 2
+    events.append('alloc')
+    return 4096
+  def free(ptr):
+    assert ptr == 4096
+    events.append('free')
+    if fault == 'cleanup':
+      raise RuntimeError('cleanup')
+  rt = ns(cudaGetDevice=lambda: 0, cudaGetDeviceProperties=lambda device: ns(integrated=True, canMapHostMemory=fault != 'device', unifiedAddressing=True),
+          cudaHostAlloc=alloc, cudaHostGetDevicePointer=lambda ptr, flags: 3 if fault == 'address' else 8192)
+  cuda = ns(_rt=rt, check=lambda x: x, host_free=free, stream_create=lambda: 91, stream_destroy=lambda s: events.append('destroy'),
+            stream_sync=lambda s: events.append('sync'))
+  vendor = ns(trt=trt, cudart=cuda, TRT_TO_NP={1: np.float16}, _np_from_ptr=lambda ptr, shape, dtype: np.empty(shape, dtype),
+              Binding=namedtuple('Binding', 'name shape dtype nbytes device_ptr host_ptr host is_input'))
+  def trial():
+    with level5.mapped_plan(vendor, plan, contract) as gpu:
+      assert set(addresses) == set(shapes)
+      ranges = sorted((v.device_ptr, v.device_ptr + v.nbytes) for v in gpu.bindings.values())
+      assert all(a % 256 == 0 and 8192 <= a < b <= 8192 + gpu.mapped_bytes for a, b in ranges)
+      assert all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:], strict=False))
+      assert not level5.plain_sample(gpu, feeds).any()
+      assert events == ['alloc', 'execute', 'sync']
+  if fault == 'ok':
+    trial()
+  else:
+    with pytest.raises((ValueError, RuntimeError)):
+      trial()
+  if fault in ('device', 'layout'):
+    assert events == []
+  else:
+    assert events.count('alloc') == events.count('free') == 1 and events[-1] == 'free'
+    if fault != 'address':
+      assert events[-2] == 'destroy'
+    if 'execute' in events:
+      assert events[-3] == 'sync'
+
+
+def test_measured_line_gate_and_gpu_hash(monkeypatch):
+  import hashlib
+  import numpy as np
+  samples = [np.zeros(2576, np.float16) for _ in range(8)]
+  for x in samples:
+    x[[117, 653, 1576]] = 0.5
+  target = np.zeros(2576, np.float16)
+  refs = [(target, target, tuple(target[s] for s in level5.FOUR_RANGES.values()))] * 8
+  lines = dict(rows={'stress': {}, 'edge': {}, 'patterns': {}}, head_over={'stress': {}, 'edge': {}, 'patterns': {}},
+               fixed_sha256=level5.FOUR_SHA, cpu_head_ms=[1., 2., 3.], unique_images=16)
+  for key in lines['rows']:
+    for _ in range(8):
+      level5.four_measure(lines, key, 'bridge', target, target, target)
+      level5.four_measure(lines, key, 'fixed', target, target, target)
+  with pytest.raises(ValueError, match='Mapped output differs'):
+    level5.measure_mapped_lines(lines, samples, refs)
+  digest = hashlib.sha256(b''.join(x.tobytes() for x in samples)).hexdigest()
+  monkeypatch.setattr(level5, 'COLD_OUTPUT', digest)
+  level5.measure_mapped_lines(lines, samples, refs)
+  assert lines['rows']['stress']['gpu_vs_wide'][0] == 24
+  assert lines['rows']['stress']['gpu_fixed_vs_wide'][0] == 8
+  mem = dict(available_bytes=6000000000)
+  report = dict(status='resident_lines_measured', cases=8, passes=2, lines=lines, inputs_sha256=level5.INPUTS_SHA,
+                outputs_sha256=digest, mapped_bytes=1603840, gpu_ms_p50_p95_max=[4, 5, 6], buffers_reused=True,
+                replay_identical=True, engine_built=False, numerical_equivalence_verified=False, loaded_pass1_pass2=[mem]*3,
+                plan_sha256=level5.LEVEL5_SHA, adapter_sha256=level5.RESIDENT_GRAPH, after_gpu=mem, minimum_available_bytes=6000000000,
+                resident_memory=dict(initial_available_bytes=6203572224, runtime_floor_bytes=4592959488, before_worker=mem, after_worker=mem))
+  assert level5.verify_result(report, level5.MAPPED) is report
+  for k, v in [('outputs_sha256', '1'*64), ('mapped_bytes', 0), ('numerical_equivalence_verified', True), ('status', 'resident_measured')]:
+    with pytest.raises(ValueError):
+      level5.verify_result(dict(report, **{k: v}), level5.MAPPED)
+  lines['rows']['stress']['gpu_fixed_vs_wide'][4] = 0.
+  with pytest.raises(ValueError):
+    level5.verify_result(report, level5.MAPPED)
+
+
+def test_four_head_protection_and_patterns(spec):
+  import hashlib
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy, onnx_contract
+  contract = onnx_contract.inspect_model(Path(__file__).resolve().parents[4] / prepare_engine.MODEL, level5.MODEL)
+  digest = hashlib.sha256()
+  for i in range(8):
+    edge = level5.pulse_controls(spec, model_accuracy.feeds_for_case(contract, i), i)[2]
+    feeds = level5.pattern_pair(edge, i)
+    digest.update(model_accuracy.input_digest(feeds).encode())
+    assert all(v is edge[k] for k, v in feeds.items() if k not in ('img', 'big_img'))
+  assert digest.hexdigest() == level5.PATTERN_SHA
+  raw = np.zeros(2576, np.float16)
+  raw[[55, 117, 653, 917, 1064, 1576, 2566]] = 1
+  original = raw.copy()
+  parts = [np.zeros(s.stop-s.start, np.float16) for s in level5.FOUR_RANGES.values()]
+  report = dict(rows={'a': {}}, head_over={'a': {}})
+  level5.four_measure(report, 'a', 'fixed', raw, np.zeros_like(raw), original, parts)
+  assert report['rows']['a']['fixed_vs_wide'] == [3, 0, 0, 1, 1, 1]
+  assert report['rows']['a']['fixed_vs_original'] == [4, 1, 1, 0, 0, 0]
+  assert raw.tobytes() == original.tobytes()
+  parts[3][0] = np.nan
+  with pytest.raises(ValueError, match='Invalid vision part'):
+    level5.four_measure(report, 'a', 'fixed', raw, raw, raw, parts)
 
 
 def test_busy_engine_lock_preserves_other_research(tmp_path, monkeypatch):
