@@ -2164,6 +2164,12 @@ def test_pool_real_partitions_are_pinned_and_image_only():
     assert set(bodies) == {'view', 'block6'}
     assert bridge['tail_input']('arm_first') == 'InsertedPrecisionFreeCast_vision/add_1'
     assert bridge['tail_input']('arm_control') == level5.ARM_TAP
+  paired = {}
+  exec(level5.pool_source(usb=True, balanced=True, bridge=True, paired=True), paired)
+  with ExitStack() as files:
+    first, bodies = paired['cadence_parts'](graph, files)
+    assert [v.name for v in onnx.load(first).graph.output] == list(level5.PAIRED_SHAPES)
+    assert set(bodies) == {'view', 'block6'} and paired['STAGE_BYTES'] == 1708032
   assert list(tail.output) == list(graph.graph.output)
 
 
@@ -2599,6 +2605,161 @@ def test_bridge_does_not_approve_or_accept_balanced_receipt(monkeypatch, capsys)
     level5.pool_source(usb=True, bridge=True)
   with pytest.raises(ValueError, match='Missing USB controls'):
     level5.verify_usb(dict(report, prefix_sha256=level5.BALANCED_SHA), {}, balanced=True, bridge=True)
+
+
+def test_paired_hint_still_sends_changed_pixels():
+  import numpy as np
+  zstd = pytest.importorskip('zstandard')
+  scope = {}
+  exec(level5.pool_source(usb=True, balanced=True, bridge=True, paired=True), scope)
+  prior = np.random.default_rng(19).bytes(level5.IMAGE_SIZE)
+  compressor = zstd.ZstdCompressor(level=1)
+  hint = []
+  with scope['usb_decode']() as restore:
+    for offset in (0, 2, 5*256+5, 310002):
+      raw = bytearray(prior+bytes(2096))
+      raw[offset] ^= 131
+      packet = level5.motion_encode(bytes(raw), prior, compressor, hint)
+      assert len(hint) == 1 and restore(packet, prior) == raw
+
+
+def test_paired_partial_header_does_not_block_and_fails_closed():
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  with ExitStack() as stack:
+    a, b, c, d = [Link(stack.enter_context(sock)) for _ in range(2) for sock in socketpair()]
+    receiver = level5.PairedUSB((b, d), 16)
+    tag = os.urandom(32)
+    for seq in range(2, 18):
+      body = bytes([seq])
+      # Hold the main stream for 16 slots, including a partial header.
+      if seq == 2:
+        a.sock.sendall(b'J')
+      level5.usb_send(c, tag+b'pair\x01', Msg.INFER_REQ, seq, body)
+      assert level5.usb_receive(receiver, tag, Msg.INFER_REQ, seq, 1) == body
+    assert receiver.max_pending == 16
+    # A partial stream with invalid framing must fail instead of being silently ignored.
+    a.sock.sendall(bytes(128))
+    with pytest.raises((ValueError, OSError)):
+      level5.usb_receive(receiver, tag, Msg.INFER_REQ, 18, 3)
+
+
+def test_paired_duplicate_must_match_even_on_final_receipt():
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  with ExitStack() as stack:
+    a, b, c, d = [Link(stack.enter_context(sock)) for _ in range(2) for sock in socketpair()]
+    receiver = level5.PairedUSB((b, d), 1)
+    tag = os.urandom(32)
+    level5.usb_send(c, tag+b'pair\x01', Msg.INFER_REQ, 2, b'first')
+    assert level5.usb_receive(receiver, tag, Msg.INFER_REQ, 2, 20) == b'first'
+    level5.usb_send(a, tag+b'pair\x00', Msg.INFER_REQ, 2, b'different')
+    with pytest.raises(ValueError, match='Conflicting'):
+      level5.usb_receive(receiver, tag, Msg.INFER_REQ, 3, 3)
+    with pytest.raises(ValueError, match='Oversized'):
+      level5.usb_send(receiver, tag, Msg.INFER_REQ, 2, bytes(8193))
+
+
+def test_paired_tcp_feedback_and_complete_drain(spec, monkeypatch):
+  pytest.importorskip('zstandard')
+  import socket
+  import numpy as np
+  from concurrent.futures import ThreadPoolExecutor
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  scope = {}
+  source = level5.pool_source(usb=True, balanced=True, bridge=True, paired=True)
+  assert len(shlex.quote(source).encode()) < 130000
+  exec(source, scope)
+  monkeypatch.setattr(level5, 'FRAMES', 3)
+  scope['FRAMES'] = 3
+  frames, calls = [], []
+  def run(image, packed):
+    assert packed[12] == len(calls)
+    calls.append(True)
+    out = np.zeros(2576, np.float16)
+    out[1064] = len(calls)
+    return out
+  with ExitStack() as stack:
+    server = stack.enter_context(socket.socket())
+    server.bind(('127.0.0.1', 0))
+    server.listen(2)
+    clients, peers = [], []
+    for _ in range(2):
+      clients.append(Link(stack.enter_context(socket.create_connection(server.getsockname()))))
+      peers.append(Link(stack.enter_context(server.accept()[0])))
+    tx, rx = level5.PairedUSB(clients, 6), scope['PairedUSB'](peers, 6)
+    key = os.urandom(32)
+    with ThreadPoolExecutor(max_workers=1) as worker, scope['usb_decode']() as restore:
+      remote = worker.submit(scope['usb_serve'], rx, key, spec, run, frames, restore)
+      times = level5.usb_stream(tx, key, np.zeros((6,128,256), np.uint8), lambda: None, balanced=True, bridge=True, reuse_motion=True)
+      results, _ = remote.result(timeout=5)
+    assert len(calls) == len(results) == len(frames) == 7
+    assert rx.summary()['copies_verified'] == times['response_pair']['copies_verified'] == 6
+
+
+def test_paired_native_screen_rejects_even_one_ulp(monkeypatch):
+  import numpy as np
+  from openpilot.tools.jetson.model_accuracy import input_digest
+  feeds = {'img': np.ones(1, np.uint8)}
+  target = np.zeros(2576, np.float16)
+  samples = {'fixed': [(feeds, target, input_digest(feeds), None)]*24}
+  def build(path, profile):
+    out = target.copy()
+    if profile != level5.NATIVE_PROFILES[0]:
+      out[0] = np.float16(.0001)
+    return SimpleNamespace(run=lambda _: {'outputs': out[None]})
+  monkeypatch.setattr(level5, 'native_session', build)
+  chosen, scores = level5.screen_native(None, samples, {})
+  assert chosen == 0 and scores[0][0] == 24 and all(row == [0, 0] for row in scores[1:])
+  target[1] = np.nan
+  with pytest.raises(ValueError):
+    level5.screen_native(None, samples, {})
+
+
+def test_paired_cli_keeps_gates_closed(monkeypatch, capsys):
+  def trial(mode, **kwargs):
+    assert mode == level5.USB and kwargs == dict(balanced=True, bridge=True, paired=True)
+    return dict(status='usb_measured', engine_built=True, paths=dict(native_checked=dict(selected_profile=(3, 'ENABLE_BASIC'))))
+  monkeypatch.setattr(level5, 'client', trial)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-usb-paired'])
+  assert level5.main() == 0
+  report = json.loads(capsys.readouterr().out)
+  assert report['trial'] == 'usb_paired' and report['threads']['native_checked'] == 3
+  assert report['steady_frames'] == 280 and report['absolute_limit'] == .005
+  assert not any(report[k] for k in ('numerical_equivalence_verified', 'driving_approved', 'production_cache_published', 'live_camera'))
+
+
+def test_paired_summary_separates_latency_from_accuracy():
+  def make_row(missed, peak):
+    timing = dict(first_missed=True, misses=missed, skipped=missed, ms={'total': [23, 35, peak]}, p99_ms=37, request_bytes=[3000])
+    return dict(usb=timing, static_original=[1], static_wide=[0], original=[42], wide=[0], original_first_window=20, wide_first_window=0)
+  paths = dict(view=make_row(3, 720), view_pair=make_row(0, 41))
+  result = level5.paired_comparison(paths)
+  assert result['misses_delta'] == -3 and result['max_delta_ms'] == -679
+  assert paths['view_pair']['sample_checks'] == dict(original_within_limit=False, steady_deadlines_met=True, first_deadline_met=False)
+  paths['view_pair']['wide'] = [1]
+  with pytest.raises(ValueError, match='accuracy'):
+    level5.paired_comparison(paths)
+
+
+def test_paired_late_valid_copies_are_all_checked():
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  with ExitStack() as stack:
+    a, b, c, d = [Link(stack.enter_context(sock)) for _ in range(2) for sock in socketpair()]
+    receiver = level5.PairedUSB((b, d), 14)
+    tag = os.urandom(32)
+    for seq in range(2, 16):
+      level5.usb_send(c, tag+b'pair\x01', Msg.INFER_REQ, seq, bytes([seq]))
+      assert level5.usb_receive(receiver, tag, Msg.INFER_REQ, seq, 1) == bytes([seq])
+    for seq in range(2, 16):
+      level5.usb_send(a, tag+b'pair\x00', Msg.INFER_REQ, seq, bytes([seq]))
+    level5.usb_send(a, tag, Msg.INFER_REQ, 16, b'end')
+    assert level5.usb_receive(receiver, tag, Msg.INFER_REQ, 16, 3) == b'end'
+    assert receiver.summary() == dict(secondary_first=14, max_pending=14, copies_verified=14)
 
 
 if __name__ == '__main__':
