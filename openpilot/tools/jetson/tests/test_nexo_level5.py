@@ -579,6 +579,104 @@ def test_group_comparison(monkeypatch, fault):
     level5.verify_groups(result)
 
 
+def test_policy_graph_preserves_public_half_and_history(monkeypatch):
+  import hashlib
+  import numpy as np
+  from onnx import helper as h, TensorProto as T, numpy_helper, load_from_string
+  fp = 'InsertedPrecisionFreeCast_'
+  def fixture(attention, bridge):
+    inputs = [h.make_tensor_value_info('features_buffer', T.FLOAT16, [1, 24, 512])]
+    nodes, params = [], []
+    for key in ('policy/linear_6', 'policy/matmul_1', 'vision/div_2'):
+      inputs.append(h.make_tensor_value_info(fp+key, T.FLOAT, [1, 512]))
+      dest = T.FLOAT if attention and key.startswith('policy/') else T.FLOAT16
+      nodes.append(h.make_node('Cast', [fp+key], [key], to=dest))
+    nodes.append(h.make_node('Concat', ['vision/div_2'], ['vision/outputs'], axis=1))
+    if bridge:
+      nodes.append(h.make_node('Identity', [fp+'vision/div_2'], ['current_hidden_flat']))
+    else:
+      names = ['hidden_starts', 'hidden_ends', 'hidden_axes', 'hidden_steps']
+      params.extend(numpy_helper.from_array(np.array([x], np.int64), key) for key, x in zip(names, [0, 512, 1, 1], strict=True))
+      nodes.append(h.make_node('Slice', ['vision/outputs', *names], ['current_hidden_flat']))
+    params.append(numpy_helper.from_array(np.array([1], np.int64), 'axes'))
+    nodes.append(h.make_node('Unsqueeze', ['current_hidden_flat', 'axes'], ['current_hidden']))
+    if bridge:
+      nodes.append(h.make_node('Cast', ['features_buffer'], ['history_fp32'], to=T.FLOAT))
+    nodes.append(h.make_node('Concat', ['history_fp32' if bridge else 'features_buffer', 'current_hidden'], ['series'], axis=1))
+    out = h.make_tensor_value_info('vision/outputs', T.FLOAT16, [1, 512])
+    return h.make_model(h.make_graph(nodes, 'fixture', inputs, [out], params), opset_imports=[h.make_opsetid('', 22)]).SerializeToString()
+  source = fixture(False, False)
+  expected = [fixture(True, bridge) for bridge in (False, True)]
+  with pytest.raises(ValueError, match='input graph'):
+    level5.policy_graph(source, False)
+  monkeypatch.setattr(level5, 'VISION_HASHES', ('', hashlib.sha256(source).hexdigest()))
+  with pytest.raises(ValueError, match='candidate'):
+    level5.policy_graph(source, True)
+  monkeypatch.setattr(level5, 'POLICY_HASHES', tuple(hashlib.sha256(data).hexdigest() for data in expected))
+  assert [level5.policy_graph(source, flag) for flag in (False, True)] == expected
+  changed = load_from_string(source)
+  changed.graph.node[-1].input[0] = 'unknown'
+  data = changed.SerializeToString()
+  monkeypatch.setattr(level5, 'VISION_HASHES', ('', hashlib.sha256(data).hexdigest()))
+  with pytest.raises(ValueError, match='bridge'):
+    level5.policy_graph(data, True)
+
+
+def test_policy_uses_current_unrounded_features_only():
+  import numpy as np
+  from openpilot.tools.jetson.model_accuracy import input_digest
+  raw = np.full((1, 512), 1.0001, np.float32)
+  packed = np.ones((1, 2576), np.float16)
+  data = {'outputs': packed, 'vision/div_2': raw}
+  def replay(feeds, x):
+    assert np.array_equal(raw[0], x[1064:1576])
+    return np.zeros(1000)
+  out = level5.raw_policy_output(replay, {}, data, input_digest({}))
+  assert np.all(out[:1576] == 1) and not out[1576:].any() and np.all(packed == 1)
+  with pytest.raises(ValueError, match='replay'):
+    level5.raw_policy_output(replay, {}, data, 'wrong')
+  with pytest.raises(ValueError, match='replay'):
+    level5.raw_policy_output(lambda *a: np.full(1000, np.nan), {}, data, input_digest({}))
+  raw[0, 0] = 2
+  with pytest.raises(ValueError, match='hidden feature'):
+    level5.raw_policy_output(replay, {}, data, input_digest({}))
+
+
+@pytest.mark.parametrize('fault', ['none', 'repeat', 'vision', 'input', 'reject'])
+def test_policy_replay_invariants(monkeypatch, fault):
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy
+  base = np.zeros(2576, np.float16)
+  samples = {k: [({}, base, 'pin', base)] * 8 for k in level5.L2_BASELINES}
+  monkeypatch.setattr(level5, 'cpu_execution_graph', lambda *a: object())
+  monkeypatch.setattr(level5, 'vision_graph', lambda *a: b'original')
+  monkeypatch.setattr(level5, 'policy_graph', lambda data, bridge: b'bridge' if bridge else b'attention')
+  monkeypatch.setattr(model_accuracy, 'input_digest', lambda feeds: 'changed' if fault == 'input' else 'pin')
+  def refs(stack, a, b, progress, c):
+    assert [p.read_bytes() for p in (a,b,c)] == [b'original', b'attention', b'bridge']
+    def ref(n):
+      calls = []
+      def run(feeds):
+        calls.append(True)
+        v = base.copy()
+        v[1576:1576+n] = n
+        if n == 1 and fault == 'vision':
+          v[1064] = 1
+        if n == 1 and fault == 'repeat' and len(calls) == 2:
+          v[-1] = -0.
+        return {'outputs': v[None]}
+      return SimpleNamespace(run=run)
+    return ref(3), ref(2), ref(2 if fault == 'reject' else 1)
+  monkeypatch.setattr(level5, 'cpu_references', refs)
+  if fault not in ('none', 'reject'):
+    with pytest.raises(ValueError, match='vision|inputs|bridge'):
+      level5.policy_precision_replay(None, None, samples, {})
+    return
+  rows, steps, corrected = level5.policy_precision_replay(None, None, samples, {})
+  assert len(corrected) == 16 and steps['edge']['norm_vs_wide'][3] == 24
+  assert level5.policy_improved(rows, steps) is (fault == 'none')
+
+
 def test_vision_steps_do_not_waive_adjacent_half_errors():
   import numpy as np
   a = np.zeros(2576, np.float16)
@@ -852,14 +950,16 @@ def test_split_recomputes_all_heads_and_checks_actual_operands(full):
 @pytest.mark.parametrize('fp32_only,drift', [(False, False), (False, True), (True, False), (True, True), (True, 'repeat'),
                                         ('split', False), ('split', True), ('split', 'repeat'),
                                         ('full', False), ('full', True), ('full', 'repeat'), ('full', 'pack'),
-                                        ('vision', False), ('vision', 'reject'), ('vision', 'order')])
+                                        ('vision', False), ('vision', 'reject'), ('vision', 'order'),
+                                        ('policy', False), ('policy', 'control'), ('policy', 'reject')])
 def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_only):
   import copy
   import hashlib
   import numpy as np
   from openpilot.tools.jetson import model_accuracy
   calls = []
-  vision = fp32_only == 'vision'
+  policy = fp32_only == 'policy'
+  vision = policy or fp32_only == 'vision'
   full = vision or fp32_only == 'full'
   split = full or fp32_only == 'split'
   fp32_only = bool(fp32_only)
@@ -884,9 +984,11 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
     peaks.update({target: float(values[target][0]) for _, target in level5.AFFINE_TAPS})
   monkeypatch.setattr(level5, 'affine_weights', lambda model: {})
   monkeypatch.setattr(level5, 'affine_errors', fake_affine)
+  def shape(k):
+    return (1, 512) if policy and k == 'vision/div_2' else (1,)
   def layer_graph(graph, wide, *, split=False, full=False):
     assert wide or not fp32_only
-    return raw[wide], [dict(name=k, shape=(1,), dtype='FLOAT') for k in (taps if wide else level5.NATIVE_TAPS)]
+    return raw[wide], [dict(name=k, shape=shape(k), dtype='FLOAT') for k in (taps if wide else level5.NATIVE_TAPS)]
   monkeypatch.setattr(level5, 'layer_graph', layer_graph)
   def refs(stack, a, b, progress):
     assert not fp32_only or a == 'original'
@@ -902,6 +1004,8 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
           result['outputs'][0, 10] = 5.
         result.update({k: np.ones(1, np.float32 if wide else np.float16)
                        for k in (taps if wide else level5.NATIVE_TAPS)})
+        if policy:
+          result['vision/div_2'] = np.zeros((1, 512), np.float32)
         if drift and not vision and wide == fp32_only:
           result['outputs'][0, 119] = .001 if fp32_only else 1.
         return result
@@ -930,6 +1034,26 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
         out.append((k, digest if drift != 'order' else 'wrong', y))
     return rows, out
   monkeypatch.setattr(level5, 'vision_replay', vision_replay)
+  def controls(original, options, samples, progress):
+    rows, steps, out = {}, {}, []
+    for key, batch in samples.items():
+      row, counts = {}, {}
+      for _, baseline, digest, wide in batch:
+        a, b, c = wide.copy(), wide.copy(), wide.copy()
+        a[1576:1580], b[1576:1578] = 4., 2.
+        if drift == 'reject':
+          c = b
+        for label, x, y in zip(level5.POLICY_CPU, (wide, a, b, c, c), (baseline, wide, wide, wide, baseline), strict=True):
+          level5.layer_row(row, label, x, y)
+          if label in level5.POLICY_STEPS:
+            level5.vision_steps(counts, label, x, y)
+        out.append((key, digest, c, a))
+      rows[key], steps[key] = row, counts
+    return rows, steps, out
+  monkeypatch.setattr(level5, 'policy_precision_replay', controls)
+  def suffix(feeds, packed):
+    return np.full(1000, float(drift == 'control' or packed[10] == 0))
+  monkeypatch.setattr(level5, 'policy_reference', lambda *a: suffix)
 
   class Engine:
     inputs = {}
@@ -938,7 +1062,7 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
       calls.append(('open', self.probe))
       self.outputs = {'outputs': zero[None, :]}
       if self.probe:
-        self.outputs.update({k: np.zeros(1, np.float32) for k in taps})
+        self.outputs.update({k: np.zeros(shape(k), np.float32) for k in taps})
     def load_inputs(self, values):
       assert values == {}
     def run_without_graph(self):
@@ -956,7 +1080,30 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
   progress = {}
   def run():
     return level5.layer_trial(None, dict(original={}, candidate=contract), 'original', identity, None, None, Engine, progress,
-                              fp32_only=fp32_only, split=split, full=full, vision=vision)
+                              fp32_only=fp32_only, split=split, full=full, vision=vision and not policy, policy=policy)
+  if policy:
+    if drift == 'control':
+      with pytest.raises(ValueError, match='Policy control'):
+        run()
+      assert not calls
+      return
+    report = run()
+    assert level5.verify_result(report, level5.POLICY_PRECISION) is report
+    assert len(json.dumps(report, separators=(',', ':'))) <= 4092
+    assert report['numerical_equivalence_verified'] is False
+    if drift:
+      assert not calls and report['status'] == 'policy_precision_cpu_rejected'
+    else:
+      assert calls.count('build') == 1 and report['status'] == 'policy_precision_measured'
+      assert report['rows']['edge']['hybrid_vs_wide'] == [8008, 5., 0., 0., 1., 1.]
+      assert report['rows']['edge']['probe_vs_bridge'][0] == 8
+      assert report['rows']['edge']['probe_vs_norm'][0] == 40
+    for patch in (dict(policy_hashes=[]), dict(policy_cpu_ms=[]), dict(numerical_equivalence_verified=True)):
+      with pytest.raises(ValueError):
+        level5.verify_result(dict(report, **patch), level5.POLICY_PRECISION)
+    with pytest.raises(ValueError):
+      level5.verify_result(report, level5.VISION)
+    return
   if vision:
     if drift == 'order':
       with pytest.raises(ValueError, match='sample order'):
@@ -1258,6 +1405,7 @@ def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
     pytest.skip('non-Jetson only')
   child = probe.child
   def local(command):
+    assert len(command[-1].encode()) < 131072
     args = shlex.split(command[-1])
     assert args[1:4] == ['-I', '-B', '-c']
     assert 'def client(' not in args[-1] and args[-1].endswith(f'host_main({compare!r})\n')
@@ -1268,7 +1416,7 @@ def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   monkeypatch.setattr(probe, 'child', local)
   read = probe.read_peer
   def bounded(peer, *, timeout):
-    assert timeout == (650 if compare in (level5.ALL_HEADS, level5.VISION, *level5.CPU_MODES) else 530)
+    assert timeout == (650 if compare in (level5.ALL_HEADS, level5.VISION, level5.POLICY_PRECISION, *level5.CPU_MODES) else 530)
     return read(peer, timeout=timeout)
   monkeypatch.setattr(probe, 'read_peer', bounded)
   assert level5.client(compare)['error'] == 'Jetson required'

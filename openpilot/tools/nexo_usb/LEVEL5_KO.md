@@ -463,6 +463,52 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 
 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 당근 사본 `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 Jetlink `onnx_patch.py`와 `server/backends/ort/worker.py`는 각각 아래 기재한 동일한 blob입니다. 기존 LayerNormalization 변환은 이번 ARM Conv 및 L2 경계에 적용되지 않습니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 기존 빌더와 엑스플러스의 CPUReference, 익명 메모리 파일 및 all-heads 검증기를 재사용합니다. 써니파일럿 `5e47de5df2bbd8496a3307b6b43061a626716208`과 콤마사 사본 `7b463c9ba4eef682ba179e5ac24da4110d65d573`에서 해당 Jetlink 경로는 확인되지 않았습니다. 외부 커널 코드 이식이나 패키지 교체는 없으며 기존 Jetlink MIT 고지를 유지합니다.
 
+## 정책망의 중간 반올림과 현재 프레임 은닉 상태
+
+### Jetson에서 확인한 비전 시험
+
+연구 커밋 `74a4384e8d99ab77653f1f3710cae8f53d6bc171`의 실제 `vision_measured` 기록을 기존 보고서 검증기로 확인했습니다. 메모리 여유를 59.993초 기다린 뒤 시작했고 작업 중 가용 메모리 최솟값은 4,097,982,464바이트였습니다. 임시 TensorRT 엔진 SHA-256은 `b5d42dff10bc0335274d1d13bdd72b8a761f456448aa806ae56ad981140194d1`입니다. 동기 실행 16회의 중앙값은 5.230854ms, 95백분위는 5.277786ms였습니다. USB 왕복과 카메라 처리는 포함하지 않습니다.
+
+| 비교 경로 | 0.005 초과 / 41,216 | 최대 차이 | 주행 계획 초과 |
+| --- | ---: | ---: | ---: |
+| 비전 교정 CPU와 FP32 CPU | 92 | 1 | 76 |
+| 보관 GPU와 FP32 CPU | 30,705 | 1,276 | 13,679 |
+| 임시 GPU와 FP32 CPU | 215 | 0.5 | 20 |
+| 임시 GPU와 비전 교정 CPU | 273 | 1 | 76 |
+| 임시 GPU와 원본 ARM CPU | 38,149 | 500 | 구간 개수 미수집 |
+
+임시 GPU의 출력 재조립 차이는 0이었습니다. FP32 CPU 대조군과 비교한 GPU의 215개 중 213개는 FP16의 이웃한 값에 해당했습니다. 194개가 비전 출력이고 21개가 정책 출력입니다. 그중 비전의 `linear_34`에서 102개, `linear_33`에서 72개가 초과했습니다. 정책망만 바꿔도 비전 오차는 남습니다. ONNX Runtime 장치 탐색, 보관 엔진의 기기 호환성 및 미사용 action_t 경고가 있었지만 로그에서 새 엔진 빌드와 측정 완료를 확인했습니다.
+
+### 정책망 변경과 실기 실행
+
+차량에서 물리적으로 분리한 Offroad 시험대에서만 실행합니다. 보호된 Display Only 설치, 외장 AI 및 별도 연구 미실행 조건은 같습니다. SSH로는 Jetson 실행에 필요한 부분만 전달하고 보고서 판정은 콤마4에서 수행합니다.
+
+```bash
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --test-policy-precision
+```
+
+- `norm`은 실기 검사를 마친 비전 교정 경로입니다. `attention`은 ARM 실행 그래프의 `policy/linear_6`와 `policy/matmul_1` 두 Cast에서 FP32를 유지합니다. `bridge`는 현재 프레임의 `vision/div_2`가 FP16으로 변환되기 직전의 512개 값을 정책망에 직접 전달합니다. 과거 24개 프레임은 입력 버퍼를 읽고 FP32로 올려 연결합니다. 이미 반올림된 과거 값을 복원하지는 않습니다.
+- 그래프 해시, 입력 해시, 원본 ARM CPU 출력, 세 경로의 공개 비전 1,576개 값 및 bridge 반복 출력을 확인합니다. 두 입력군 각각에서 FP32 대조군 대비 전체 및 주행 계획 초과 개수가 단계마다 줄고 bridge의 계획·의도 구간 최대 차이가 norm보다 커지지 않으며 은닉 상태 최대 차이가 0.005 이하여야 GPU 시험으로 진행합니다. 별도 FP32 정책망이 FP32 CPU 자체의 중간값을 사용했을 때도 공개 출력 바이트가 모두 일치해야 합니다.
+- `probe_vs_bridge`와 `probe_vs_norm`은 동일한 임시 GPU 출력에 두 CPU 기준을 각각 적용합니다. `hybrid_vs_wide`는 GPU가 계산한 현재 프레임의 FP32 은닉 상태를 사용해 FP32 CPU 정책망을 다시 실행하고 FP32 CPU 대조군과 비교합니다. 이때 GPU의 비전 출력은 유지합니다. `probe_vs_wide`와 비교하면 GPU 비전의 영향을 유지한 채 정책망 재계산의 효과를 볼 수 있습니다. 원본 ARM CPU와의 비교도 별도로 유지합니다.
+- `policy_cpu_ms`는 CPU 정책 재실행 및 입력·은닉 상태 검사에 걸린 16회 시간의 중앙값, 95백분위, 최댓값입니다. `sync_ms`는 GPU 측정값입니다. `over_by_slice_and_adjacent`에서 네 번째 값은 주행 계획 초과 개수입니다. 마지막 값은 5개 구간 중 FP16에서 이웃한 값의 초과 개수입니다.
+- `policy_precision_measured`는 측정 완료만 의미합니다. `policy_precision_cpu_rejected` 또는 `aborted`이면 중단 원인을 확인합니다. 모델, 운영 엔진, 공개 FP16 형식, Jetlink 큐, 0.005 기준 및 기존 보호 조건은 그대로입니다.
+
+### ARM64 로컬 검산
+
+기본 모델과 Linux aarch64용 ONNX Runtime 1.23.2를 QEMU Cortex-A76에서 실행했습니다. 각 입력군 8개를 독립적으로 계산했습니다. 아래 수치는 모두 FP32 CPU 대조군과 비교한 결과입니다.
+
+| 메모리 시험 경로 | 스트레스 초과 | 단일 펄스 초과 | 주행 계획 초과 합계 | 주행 계획 최대 차이 | 전체 최대 차이 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| norm | 56 | 36 | 76 | 1 | 1 |
+| attention | 41 | 23 | 49 | 1 | 1 |
+| bridge | 7 | 7 | 0 | 0.00390625 | 0.0625 |
+
+- 이 모델과 입력에서는 현재 프레임의 은닉 상태를 한 번 FP16으로 반올림하는 지점이 정책 오차에 기여했습니다. attention과 bridge의 공개 비전 바이트는 동일했습니다. 14개 초과는 두 입력군에서 각각 `vision/linear_34` 4개와 `vision/linear_33` 3개입니다. 최대 차이는 두 입력군 모두 입력 인덱스 4의 출력 인덱스 375에서 66.75와 66.8125였습니다. 이 두 출력에서 차이가 처음 발생한 연산은 미확정입니다.
+- bridge와 원본 ARM CPU를 직접 비교하면 여전히 38,153개가 초과하고 최대 차이는 500입니다. 기존 원본 기준, Jetson GPU 동등성, 140프레임 누적 오차와 실시간 전송은 통과로 판정하지 않습니다.
+- bridge 공개 출력 SHA-256은 스트레스 `52fd10cd8b1bafdc8e2846915f72e3a753c0125c6ad6ea11b102399fd644dafa`, 단일 펄스 `15952752be15d9ec860c16bcebf5f1925fbe4d0226a978e5f5ae6676b365d82e`입니다.
+
+당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 사본 `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 Jetlink `onnx_patch.py` 및 `queues.py`를 검토했습니다. 기존 `layernorm_in_fp32`의 대상은 LayerNormalization입니다. 이번 ARM 경로는 해당 연산이 이미 FP32이고 추가 변환이 발생하는 위치가 달라 Cast 두 곳과 현재 프레임 연결에 한정했습니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 기존 큐와 TensorRT 빌더, 엑스플러스의 `policy_reference`와 CPU 세션을 재사용합니다. MIT 고지를 유지하고 외부 소스나 N16 파일은 변경하지 않았습니다.
+
 ## 출처 및 호환성
 
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/onnx_patch.py`(blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`)에서 layernorm_in_fp32의 국소 형 변환 방식을 참고했습니다. 해당 함수는 LayerNormalization용이어서 ReduceL2 경로만 별도로 구현했습니다. 기존 MIT 고지를 유지합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `server/backends/trt/build.py`(blob `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`)와 NEXO `fd2873d0`의 nexo_n16_trt_memory, nexo_n16_integrated_precision, trt_observation을 대조했습니다. 기존 N16 연구 파일은 변경하지 않았습니다.
