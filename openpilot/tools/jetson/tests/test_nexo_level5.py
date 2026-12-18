@@ -2147,6 +2147,13 @@ def test_pool_real_partitions_are_pinned_and_image_only():
     assert set(bodies) == {'stem', 'middle', 'view'}
     assert [v.name for v in onnx.load(first).graph.output] == list(level5.STAGE_SHAPES)
     assert [len(onnx.load(bodies[k]).graph.node) for k in ('stem', 'middle', 'view')] == [343, 312, 240]
+  scope = {}
+  exec(level5.pool_source(usb=True, balanced=True), scope)
+  with ExitStack() as files:
+    first, bodies = scope['cadence_parts'](graph, files)
+    assert [v.name for v in onnx.load(first).graph.output] == list(level5.BALANCED_SHAPES)
+    assert [len(onnx.load(bodies[k]).graph.node) for k in ('block6', 'block9', 'view')] == [288, 267, 240]
+    assert all(list(onnx.load(b).graph.output) == list(graph.graph.output) for b in bodies.values())
   assert list(tail.output) == list(graph.graph.output)
 
 
@@ -2344,14 +2351,15 @@ def test_usb_envelope_rejects_tamper_and_accepts_jlnk_padding():
     level5.usb_receive(link, key, 8, 1, 960)
 
 
-def test_usb_authenticated_feedback_loop(spec, monkeypatch):
+@pytest.mark.parametrize('balanced', [False, True])
+def test_usb_authenticated_feedback_loop(spec, monkeypatch, balanced):
   pytest.importorskip('zstandard')
   import socket
   import numpy as np
   from concurrent.futures import ThreadPoolExecutor
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
   scope = {}
-  exec(level5.pool_source(usb=True), scope)
+  exec(level5.pool_source(usb=True, balanced=balanced), scope)
   monkeypatch.setattr(level5, 'FRAMES', 4)
   scope['FRAMES'] = 4
   frames, controls, calls = [], [], []
@@ -2364,10 +2372,13 @@ def test_usb_authenticated_feedback_loop(spec, monkeypatch):
   a, b = socket.socketpair()
   with a, b, scope['usb_decode']() as restore, ThreadPoolExecutor(max_workers=1) as worker:
     remote = worker.submit(scope['usb_serve'], JetlinkNcmTcpTransport(a), secret, spec, run, frames, restore)
-    times = level5.usb_stream(JetlinkNcmTcpTransport(b), secret, np.zeros((6,128,256), np.uint8), lambda: calls.append(True))
+    times = level5.usb_stream(JetlinkNcmTcpTransport(b), secret, np.zeros((6,128,256), np.uint8), lambda: calls.append(True), balanced=balanced)
     outputs, durations = remote.result(timeout=5)
-  assert len(outputs) == len(frames) == 5 and len(calls) == 6
-  assert controls == [0, 1, 2, 3, 4]
+  count = 9 if balanced else 5
+  assert len(outputs) == len(frames) == count and len(calls) == count+1
+  assert controls == list(range(count))
+  if balanced:
+    assert times['steady_raw'] == 0 and times['first_request_bytes'] < 4096
   assert times['request_bytes'][2] < 4096 and 0 < durations[0] <= durations[-1]
   assert times['first_ms'] > 0 and times['ms']['total'][0] > 0
   with pytest.raises(RuntimeError, match='offroad'):
@@ -2384,32 +2395,34 @@ def test_usb_bad_feedback_stops_before_inference(spec):
                      lambda *args: pytest.fail('bad state reached inference'), [], lambda *args: raw)
 
 
-@pytest.mark.parametrize('key', level5.USB_PATHS)
+@pytest.mark.parametrize('key', (*level5.USB_PATHS, 'native2', 'block6', 'block9'))
 def test_usb_runner_preserves_queue_and_uses_own_feature(spec, key):
   import numpy as np
   from jetlink.queues import PolicyQueues
+  scope = {}
+  exec(level5.pool_source(usb=True, balanced=key not in level5.USB_PATHS), scope)
   reference = PolicyQueues(spec)
   gpu_inputs = {k: np.empty(spec.input_shapes[k], np.float16) for k in level5.IMAGES}
-  features = {k: np.zeros(shape, np.float32) for k, shape in level5.STAGE_SHAPES.items()}
+  features = {k: np.zeros(shape, np.float32) for k, shape in scope['STAGE_SHAPES'].items()}
   def forward():
-    assert key != 'native4'
+    assert key not in ('native4', 'native2')
     for name in level5.IMAGES:
       assert np.array_equal(gpu_inputs[name], expected[name])
     return features
   def finish(feeds):
     for name in expected:
-      if key != 'native4' and name in level5.IMAGES:
+      if key not in ('native4', 'native2') and name in level5.IMAGES:
         assert name not in feeds
         continue
       assert np.array_equal(feeds[name], expected[name])
-    if key != 'native4':
-      tap = level5.STAGE_TAILS[key][0]
+    if key not in ('native4', 'native2'):
+      tap = scope['STAGE_TAILS'][key][0]
       assert feeds[level5.ARM_TAP if key == 'arm_control' else tap] is features[tap]
     else:
       assert feeds['img'].dtype == np.uint8
     return {'outputs': np.zeros((1, 2576), np.float16)}
   gpu = SimpleNamespace(host_input=gpu_inputs.get, run_without_graph=forward)
-  run = level5.usb_runner(spec, SimpleNamespace(run=finish), gpu, key)
+  run = scope['usb_runner'](spec, SimpleNamespace(run=finish), gpu, key)
   for i in range(6):
     image = np.full(spec.warped_shape, i+1, np.uint8)
     packed = level5.usb_controls(i, i)
@@ -2431,6 +2444,77 @@ def test_usb_report_cannot_approve_or_hide_missed_slots():
       level5.verify_usb(dict(report, **changes), timing)
   with pytest.raises(ValueError, match='deadlines'):
     level5.verify_usb(report, dict(timing, view=dict(times, misses=0, skipped=0)))
+
+
+def test_balanced_motion_exact_borders_noise_and_corruption():
+  import numpy as np
+  zstd = pytest.importorskip('zstandard')
+  scope = {}
+  exec(level5.pool_source(usb=True, balanced=True), scope)
+  assert len(shlex.quote(level5.pool_source(usb=True, balanced=True)).encode()) < 130000
+  with pytest.raises(ValueError, match='requires USB'):
+    level5.pool_source(balanced=True)
+  encoder = zstd.ZstdCompressor(level=1)
+  rng = np.random.default_rng(26)
+  image = rng.integers(0, 256, (2, 6, 128, 256), np.uint8)
+  prior = image.tobytes()
+  state = rng.bytes(2096)
+  with scope['usb_decode']() as restore, level5.usb_decode() as old:
+    first = np.tile(np.arange(256, dtype=np.uint8), level5.IMAGE_SIZE//256).tobytes() + state
+    reset = level5.motion_encode(first, b'', encoder)
+    assert reset[0] == 2 and restore(reset, b'') == first
+    noisy = prior + state
+    fallback = level5.motion_encode(noisy, b'', encoder)
+    assert fallback[0] == 0 and restore(fallback, b'') == noisy
+    for j in range(25):
+      dy, dx = divmod(j, 5)
+      raw = np.stack([np.roll(cam, (sign*(dy-2), sign*(dx-2)), axis=(1, 2))
+                      for cam, sign in zip(image, [1, -1], strict=True)]).tobytes() + state
+      packet = level5.motion_encode(raw, prior, encoder)
+      assert packet[0] == 3 and packet[5:7] == bytes([j, 24-j]) and restore(packet, prior) == raw
+    for block, reference in [(reset, prior), (packet, b''), (packet, bytes(len(prior))), (packet[:-1], prior),
+                             (packet + b'x', prior), (packet[:5]+b'\x19'+packet[6:], prior), (level5.usb_encode(noisy, prior), prior)]:
+      with pytest.raises(ValueError):
+        restore(block, reference)
+    with pytest.raises(ValueError):
+      old(packet, prior)
+    assert restore(packet, prior) == raw
+
+
+def test_balanced_report_windows_and_thread_control():
+  row = dict(original=[1, .01, 0, 0, 0, 0], original_first=142, original_first_window=0,
+             wide=[0]*6, wide_first_window=0, static_original=[0]*6, static_wide=[0]*6, service_ms=[10, 11, 12])
+  timing = dict(first_ms=60., first_missed=True, first_request_bytes=120, steady_raw=1, request_bytes=[100, 200, 300],
+                misses=1, skipped=1, p99_ms=27, worst_steady_frame=280, worst_ms=dict(encode=5, exchange=49, total=55),
+                ms=dict(encode=[2, 3, 5], exchange=[11, 20, 49], total=[14, 24, 55]))
+  paths = {k: row.copy() for k in level5.BALANCED_PATHS}
+  paths['native2']['same_input_4t'] = [0]*6
+  report = dict(status='usb_measured', frames=281, cases=24, period_ms=50, paths=paths, mapped_bytes=level5.BALANCED_BYTES,
+                engine_built=True, cpu_control_identical=True, prefix_sha256=level5.BALANCED_SHA,
+                plan_sha256='1'*64, numerical_equivalence_verified=False)
+  times = {k: timing.copy() for k in paths}
+  assert level5.verify_usb(report, times, balanced=True) is report
+  with pytest.raises(ValueError):
+    level5.verify_usb(report, times)
+  for changes in [dict(original_first_window=1), dict(same_input_4t=[1]+[0]*5)]:
+    with pytest.raises(ValueError):
+      level5.verify_usb(dict(report, paths=dict(paths, native2=dict(paths['native2'], **changes))), times, balanced=True)
+  for changes in [dict(steady_raw=281), dict(worst_steady_frame=0), dict(p99_ms=56), dict(misses=0, skipped=0)]:
+    with pytest.raises(ValueError):
+      level5.verify_usb(report, dict(times, view=dict(timing, **changes)), balanced=True)
+
+
+def test_balanced_cli_never_approves(monkeypatch, capsys):
+  def trial(mode, *, balanced):
+    assert balanced and mode == level5.USB
+    return dict(status='usb_measured', engine_built=True)
+  monkeypatch.setattr(level5, 'client', trial)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-usb-balanced'])
+  assert level5.main() == 0
+  report = json.loads(capsys.readouterr().out)
+  assert report['steady_frames'] == 280 and report['threads'] == dict.fromkeys(level5.BALANCED_PATHS, 2)
+  assert report['trial'] == 'usb_balanced' and report['absolute_limit'] == .005
+  assert not any(report[k] for k in ('driving_approved', 'production_cache_published', 'numerical_equivalence_verified', 'live_camera'))
 
 
 if __name__ == '__main__':
