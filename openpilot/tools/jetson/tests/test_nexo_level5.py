@@ -579,6 +579,96 @@ def test_group_comparison(monkeypatch, fault):
     level5.verify_groups(result)
 
 
+def test_vision_steps_do_not_waive_adjacent_half_errors():
+  import numpy as np
+  a = np.zeros(2576, np.float16)
+  a[[0, 117, 1064, 1576, 2566]] = [1., -64., 2., 1357., 128.]
+  b = np.nextafter(a, np.full_like(a, np.inf))
+  b[2566] = 130
+  stats = {}
+  level5.vision_steps(stats, 'probe', a, b)
+  assert stats['probe'] == [0, 1, 0, 1, 1, 2]
+  with pytest.raises(ValueError, match='FP16'):
+    level5.vision_steps(stats, 'bad', a.astype(np.float32), b)
+
+
+def test_vision_graph_isolated_precision(monkeypatch):
+  import hashlib
+  import numpy as np
+  from onnx import TensorProto as T, helper as h, numpy_helper as nh
+  def fixture(conv, norm):
+    nodes, params, inputs = [], [], []
+    for i in range(18):
+      name = f'vision/entry{i}' if i < 16 else tuple(level5.L2_PATHS)[i-16]
+      x = 'InsertedPrecisionFreeCast_' + name
+      inputs.append(h.make_tensor_value_info(x, T.FLOAT, [1, 1, 1, 1]))
+      nodes.append(h.make_node('Cast', [x], [name], to=T.FLOAT if (conv if i < 16 else norm) else T.FLOAT16))
+      if i >= 16:
+        nodes.append(h.make_node('Clip', [name, 'min'], [name + '_clipped']))
+    params.append(nh.from_array(np.array(.25, np.float32 if norm else np.float16), 'min'))
+    for i in range(44):
+      dtype = np.float32 if conv else np.float16
+      w, b = f'w{i}', f'b{i}'
+      params.extend([nh.from_array(np.ones((1, 1, 1, 1), dtype), w), nh.from_array(np.array([i], dtype), b)])
+      inp = f'vision/entry{i}' if i < 16 else f'vision/conv2d_{i-1}'
+      nodes.append(h.make_node('Conv', [inp, w, b], [f'vision/conv2d_{i}']))
+    nodes.append(h.make_node('Cast', ['vision/conv2d_43'], ['outputs'], to=T.FLOAT16))
+    out = h.make_tensor_value_info('outputs', T.FLOAT16, [1, 1, 1, 1])
+    return h.make_model(h.make_graph(nodes, 'vision', inputs, [out], params), opset_imports=[h.make_opsetid('', 22)])
+  monkeypatch.setattr(level5, 'GROUPS', (('x', 'vision/conv2d_11', 1),))
+  model = fixture(False, False)
+  original = model.SerializeToString()
+  with pytest.raises(ValueError, match='ARM export'):
+    level5.vision_graph(model, False)
+  monkeypatch.setattr(level5, 'ARM_EXPORT', hashlib.sha256(original).hexdigest())
+  with pytest.raises(ValueError, match='vision candidate'):
+    level5.vision_graph(model, True)
+  expected = [fixture(True, norm).SerializeToString() for norm in (False, True)]
+  monkeypatch.setattr(level5, 'VISION_HASHES', tuple(hashlib.sha256(x).hexdigest() for x in expected))
+  assert [level5.vision_graph(model, norm) for norm in (False, True)] == expected
+  assert model.SerializeToString() == original
+
+
+@pytest.mark.parametrize('fault', ['none', 'repeat', 'nan', 'modified', 'hidden'])
+def test_vision_cpu_controls(monkeypatch, fault):
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy
+  base = np.zeros(2576, np.float16)
+  wide = base.copy()
+  wide[:5] = 2
+  samples = {k: [({}, base, 'pin', wide)]*8 for k in level5.L2_BASELINES}
+  monkeypatch.setattr(level5, 'cpu_execution_graph', lambda *a: object())
+  monkeypatch.setattr(level5, 'vision_graph', lambda model, norm: b'b' if norm else b'a')
+  monkeypatch.setattr(model_accuracy, 'input_digest', lambda feeds: 'changed' if fault == 'modified' else 'pin')
+  def sessions(stack, a, b, progress):
+    assert a.read_bytes() == b'a' and b.read_bytes() == b'b'
+    calls = []
+    def run(feeds):
+      calls.append(1)
+      y = wide.copy()
+      y[0] += .5
+      if fault == 'repeat' and len(calls) == 2:
+        y[2] = 1
+      if fault == 'nan':
+        y[1] = np.nan
+      if fault == 'hidden':
+        y[1064] = .25
+      return {'outputs': y[None]}
+    x = wide.copy()
+    x[:3] += 1
+    return SimpleNamespace(run=lambda feeds: {'outputs': x[None]}), SimpleNamespace(run=run)
+  monkeypatch.setattr(level5, 'cpu_references', sessions)
+  if fault in ('repeat', 'nan', 'modified'):
+    with pytest.raises(ValueError, match='replay|finite|inputs'):
+      level5.vision_replay(None, None, samples, {})
+    return
+  rows, corrected = level5.vision_replay(None, None, samples, {})
+  assert len(corrected) == 16 and corrected[-1][0] == 'edge'
+  assert rows['stress']['conv_vs_wide'][0] == 24
+  assert rows['edge']['norm_vs_original'][1] == 2.5
+  assert level5.vision_improved(rows) is (fault == 'none')
+
+
 def test_cpu_first_conv_fp64_geometry():
   import numpy as np
   from onnx import helper, numpy_helper
@@ -761,14 +851,16 @@ def test_split_recomputes_all_heads_and_checks_actual_operands(full):
 
 @pytest.mark.parametrize('fp32_only,drift', [(False, False), (False, True), (True, False), (True, True), (True, 'repeat'),
                                         ('split', False), ('split', True), ('split', 'repeat'),
-                                        ('full', False), ('full', True), ('full', 'repeat'), ('full', 'pack')])
+                                        ('full', False), ('full', True), ('full', 'repeat'), ('full', 'pack'),
+                                        ('vision', False), ('vision', 'reject'), ('vision', 'order')])
 def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_only):
   import copy
   import hashlib
   import numpy as np
   from openpilot.tools.jetson import model_accuracy
   calls = []
-  full = fp32_only == 'full'
+  vision = fp32_only == 'vision'
+  full = vision or fp32_only == 'full'
   split = full or fp32_only == 'split'
   fp32_only = bool(fp32_only)
   taps = level5.ALL_TAPS if full else level5.SPLIT_TAPS if split else level5.TAPS
@@ -798,7 +890,7 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
   monkeypatch.setattr(level5, 'layer_graph', layer_graph)
   def refs(stack, a, b, progress):
     assert not fp32_only or a == 'original'
-    progress['cpu_runtime'] = {'cpu_sessions': 2}
+    progress['cpu_runtime'] = dict(cpu_sessions=2, arch='aarch64', version='1.23.2')
     def ref(wide):
       def run(feeds):
         result = Reference().run(feeds)
@@ -810,10 +902,10 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
           result['outputs'][0, 10] = 5.
         result.update({k: np.ones(1, np.float32 if wide else np.float16)
                        for k in (taps if wide else level5.NATIVE_TAPS)})
-        if drift and wide == fp32_only:
+        if drift and not vision and wide == fp32_only:
           result['outputs'][0, 119] = .001 if fp32_only else 1.
         return result
-      return SimpleNamespace(run=run)
+      return SimpleNamespace(run=run, session=SimpleNamespace(get_session_options=lambda: None))
     return ref(False), ref(True)
   monkeypatch.setattr(level5, 'cpu_references', refs)
   zero = np.zeros(2576, np.float16)
@@ -822,6 +914,22 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
     wide_out[10] = 5.
   sample = ({}, zero, model_accuracy.input_digest({}), wide_out)
   monkeypatch.setattr(level5, 'l2_references', lambda *a, **kw: ({k: [sample] * 8 for k in level5.L2_BASELINES}, {}))
+
+  def vision_replay(original, options, samples, progress):
+    out, rows = [], {}
+    for k, batch in samples.items():
+      rows[k] = {}
+      for i, (_, native, digest, ref) in enumerate(batch):
+        x, y = ref.copy(), ref.copy()
+        if i < 4 or drift == 'reject':
+          x[10] -= 1
+        if i < 2 or drift == 'reject':
+          y[10] -= .5
+        for label, left, right in zip(level5.VISION_CPU, (ref, x, x, y, y), (native, ref, native, ref, native), strict=True):
+          level5.layer_row(rows[k], label, left, right)
+        out.append((k, digest if drift != 'order' else 'wrong', y))
+    return rows, out
+  monkeypatch.setattr(level5, 'vision_replay', vision_replay)
 
   class Engine:
     inputs = {}
@@ -848,7 +956,33 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
   progress = {}
   def run():
     return level5.layer_trial(None, dict(original={}, candidate=contract), 'original', identity, None, None, Engine, progress,
-                              fp32_only=fp32_only, split=split, full=full)
+                              fp32_only=fp32_only, split=split, full=full, vision=vision)
+  if vision:
+    if drift == 'order':
+      with pytest.raises(ValueError, match='sample order'):
+        run()
+      assert not calls
+      return
+    report = run()
+    assert level5.verify_result(report, level5.VISION) is report
+    assert len(json.dumps(report, separators=(',', ':'))) <= 4092
+    assert report['numerical_equivalence_verified'] is False
+    if drift:
+      assert not calls and report['status'] == 'vision_cpu_rejected'
+    else:
+      assert calls.count('build') == 1 and report['status'] == 'vision_measured'
+      assert report['rows']['edge']['probe_vs_norm'] == [8, 5., 0., 0., 0., 0.]
+    for patch in (dict(engine_built=bool(drift)), dict(vision_hashes=[]), dict(head_over={}), dict(numerical_equivalence_verified=True)):
+      with pytest.raises(ValueError):
+        level5.verify_result(dict(report, **patch), level5.VISION)
+    bad = copy.deepcopy(report)
+    bad['over_by_slice_and_adjacent']['edge']['norm_vs_wide'][-1] = 99
+    with pytest.raises(ValueError, match='FP16 counts'):
+      level5.verify_result(bad, level5.VISION)
+    del report['rows']['stress']['norm_vs_original']
+    with pytest.raises(ValueError, match='control'):
+      level5.verify_result(report, level5.VISION)
+    return
   if drift == 'pack':
     with pytest.raises(ValueError, match='CPU assembly'):
       run()
@@ -1134,7 +1268,7 @@ def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   monkeypatch.setattr(probe, 'child', local)
   read = probe.read_peer
   def bounded(peer, *, timeout):
-    assert timeout == (650 if compare in (level5.ALL_HEADS, *level5.CPU_MODES) else 530)
+    assert timeout == (650 if compare in (level5.ALL_HEADS, level5.VISION, *level5.CPU_MODES) else 530)
     return read(peer, timeout=timeout)
   monkeypatch.setattr(probe, 'read_peer', bounded)
   assert level5.client(compare)['error'] == 'Jetson required'

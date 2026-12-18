@@ -423,6 +423,46 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 
 이 비교는 ARM CPU의 기준값에 큰 영향을 주는 원인을 보여 줍니다. FP32 대조군도 원본과 다른 연산 정밀도를 사용하므로 이를 정답으로 간주하지 않습니다. 기존 원본 기준 검사는 실패 상태를 유지합니다. 에뮬레이터에서는 스트레스 입력만 검산했으며 단일 펄스까지 포함하는 Jetson 실측이 필요합니다.
 
+## Jetson 편향 검사 후 비전 경로의 정밀도 비교
+
+### 실기에서 확인한 원인
+
+`1f46ab24d2e434d2ec8890483d5d6435cc12ce61`의 Jetson `group_bias_measured` 기록에서 스트레스와 단일 펄스 각 8개를 확인했습니다. ARM64 ONNX Runtime 1.23.2에서 앞서 지목한 그룹 합성곱 세 곳의 원소 1,835,008개가 모두 첫 그룹의 편향 두 개를 반복한 계산과 일치했습니다. 지정된 채널별 편향으로 계산하면 1,813,212개가 달랐습니다. 그룹 확장 경로는 해당 경로의 실제 입력과 지정 편향을 사용한 검산에서 불일치가 0개였습니다. 이 결함은 CPU 기준값에 영향을 줍니다. TensorRT나 USB에서 같은 결함이 발생했다는 근거는 없습니다.
+
+### 원본을 보존하는 추가 시험
+
+`--test-vision-precision`은 동일한 16개 합성 입력으로 원본 CPU, 기존 FP32 CPU 대조군, 두 가지 국소 변환과 GPU 출력을 대조합니다. 원본 입력 및 CPU 출력 해시, 공개 FP16 출력 2,576개, 절대 오차 0.005를 유지합니다. 대조군과의 차이가 작아져도 기준값을 교체하지 않습니다.
+
+1. 기존 CPU 세션이 실제로 사용한 ARM 그래프를 익명 메모리로 내보냅니다. 원본 실행과 출력 바이트 및 입력 해시가 일치해야 합니다. 두 시험 모두 이 그래프의 독립 복사본에서 시작합니다.
+2. `conv`는 세 그룹 합성곱을 포함한 FP16 비전 합성곱 44개의 가중치와 편향을 값의 손실 없이 FP32로 변환하고 입력 경계 16곳에서 FP16으로 내리지 않습니다. 그룹 수와 채널 배열은 그대로입니다. `norm`은 여기에 두 ReduceL2 결과가 Clip과 Expand를 거쳐 나눗셈에 쓰일 때까지 FP32를 유지합니다. 정책망과 공개 출력 자료형은 유지합니다.
+3. 두 입력군 모두에서 FP32 대조군과의 초과 개수가 원본, conv, norm 순서로 감소해야 합니다. 최대 차이는 conv에서 감소하고 norm에서 늘지 않아야 하며 norm의 은닉 상태 최대 차이는 0.005 이하여야 합니다. norm 반복 출력은 바이트 단위로 확인합니다. 조건을 충족하지 못하면 GPU 측정 전에 중단합니다.
+4. 조건을 충족하면 기존 보관 엔진과 12개 출력 경로를 계측하는 임시 FP32 TensorRT 엔진 한 개를 비교합니다. 기존 all-heads 검증을 수행한 뒤 `archive_vs_norm`, `probe_vs_norm`, 원본 및 FP32 대조군과의 차이를 함께 반환합니다. `over_by_slice_and_adjacent`의 앞 다섯 값은 direct, normalized, hidden, plan, desire_pad 구간별 초과 개수입니다. 마지막 값은 이 중 두 FP16 값이 서로 이웃한 개수입니다. 이웃한 값도 초과 개수에 포함합니다.
+5. 차량에서 물리적으로 분리한 Offroad 시험대에서 다른 연구와 외장 AI가 실행되지 않을 때만 사용합니다. 보호된 Display Only, 기존 메모리·디스크·SSH 감시, 단독 잠금 및 480초 작업 제한을 유지합니다. `vision_measured`는 측정 완료만 의미합니다. `vision_cpu_rejected` 또는 `aborted`는 실패입니다. 주행 승인과 운영 캐시 발행은 항상 꺼져 있습니다.
+
+```bash
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --test-vision-precision
+```
+
+### 로컬 ARM64 검산 및 해석
+
+실제 기본 모델, QEMU Cortex-A76, Linux aarch64 ONNX Runtime 1.23.2, 최적화 비활성화 및 CPU 스레드 2개로 실행했습니다. 입력군별 분모는 20,608개입니다. 앞 두 행은 이번 Jetson 로그와 에뮬레이션이 일치했습니다. 뒤 두 행은 에뮬레이션 결과입니다.
+
+| FP32 CPU 대조군과 비교한 경로 | 스트레스 초과 | 단일 펄스 초과 | 합계 | 전체 최대 차이 |
+| --- | ---: | ---: | ---: | ---: |
+| 원본 ARM CPU | 18,821 | 19,330 | 38,151 | 500 |
+| 그룹 확장 | 9,715 | 9,295 | 19,010 | 7.59375 |
+| conv | 425 | 391 | 816 | 4 |
+| norm | 56 | 36 | 92 | 1 |
+
+- norm에서 구간별 초과 개수는 0, 14, 0, 76, 2입니다. 92개 모두 FP16에서 서로 이웃한 두 값이었습니다. 스트레스 입력 인덱스 2의 출력 인덱스 1816에서 1357과 1358이 관측됐습니다. 반올림 이전에 차이가 처음 발생한 연산은 아직 확정하지 못했습니다.
+- 원본 ARM CPU와 직접 비교하면 그룹 확장 38,176개, conv 38,149개, norm 38,153개가 초과했습니다. norm의 최대 차이는 500입니다. 수치 동등성 검증은 통과하지 못했습니다.
+- 별도 로컬 실험에서 norm의 비전 출력을 고정해 정책망을 재실행한 결과, 원래 정책망은 norm 최종 출력과 바이트 단위로 일치했습니다. `policy/linear_6` 및 `policy/matmul_1`의 중간 FP16 변환 두 곳을 FP32로 유지하면 FP32 대조군 대비 초과가 41개와 23개로 감소했지만 최대 차이는 1이었습니다. 이 변경은 통합 시험에 포함하지 않았습니다.
+- norm 공개 출력 SHA-256은 스트레스 `5c7e6610e9943ac33270fea70d21b93b2c288b6b97621cd8f35dee7ab02feb91`, 단일 펄스 `cbf7294efe22a603d8c0d7123fcca176e7a9527b44c1df3b9ad78de5ea0ddd2f`입니다. 새 GPU 비교, 실기 지연시간, 140프레임 누적 오차, USB 20Hz 및 HUD 동시 동작은 미검증입니다.
+
+### 적용 근거
+
+당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 당근 사본 `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 Jetlink `onnx_patch.py`와 `server/backends/ort/worker.py`는 각각 아래 기재한 동일한 blob입니다. 기존 LayerNormalization 변환은 이번 ARM Conv 및 L2 경계에 적용되지 않습니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 기존 빌더와 엑스플러스의 CPUReference, 익명 메모리 파일 및 all-heads 검증기를 재사용합니다. 써니파일럿 `5e47de5df2bbd8496a3307b6b43061a626716208`과 콤마사 사본 `7b463c9ba4eef682ba179e5ac24da4110d65d573`에서 해당 Jetlink 경로는 확인되지 않았습니다. 외부 커널 코드 이식이나 패키지 교체는 없으며 기존 Jetlink MIT 고지를 유지합니다.
+
 ## 출처 및 호환성
 
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/onnx_patch.py`(blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`)에서 layernorm_in_fp32의 국소 형 변환 방식을 참고했습니다. 해당 함수는 LayerNormalization용이어서 ReduceL2 경로만 별도로 구현했습니다. 기존 MIT 고지를 유지합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `server/backends/trt/build.py`(blob `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`)와 NEXO `fd2873d0`의 nexo_n16_trt_memory, nexo_n16_integrated_precision, trt_observation을 대조했습니다. 기존 N16 연구 파일은 변경하지 않았습니다.

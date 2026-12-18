@@ -689,7 +689,9 @@ def split_heads(model, *, full=False):
   return replay
 
 
-LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT, ALL_HEADS)
+VISION = 'vision_precision'
+LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT, ALL_HEADS, VISION)
+RESERVE_MODES = (ALL_HEADS, VISION)
 TAPS = ('vision/div', 'vision/conv2d', 'vision/gelu_2', 'vision/add_3', 'vision/add_11', 'vision/linear',
         'vision/linear_6', 'vision/div_1', 'vision/linear_7', 'vision/relu_9', 'vision/relu_36', 'vision/div_2',
         'policy/add_2', 'policy/select', 'policy/linear_10', 'policy/relu_3')
@@ -864,6 +866,10 @@ def verify_all_heads(result, built, valid):
   if not built:
     require(not {'head_over', 'sync_ms', 'gpu_pack_max'}.intersection(result), 'Premature GPU report')
     return
+  verify_head_measurements(result, valid)
+
+
+def verify_head_measurements(result, valid):
   require(valid(result.get('gpu_pack_max')) and result['gpu_pack_max'] <= 131008, 'Invalid GPU assembly')
   for field in ('sync_ms', 'head_over'):
     require(isinstance(result.get(field), dict) and set(result[field]) == {'archive', 'probe'}, 'Missing head evidence')
@@ -889,12 +895,116 @@ def split_peaks(peaks, full=False):
   return [[float(f'{peaks[name]:.7g}') for name in branch] for branch in BRANCHES]
 
 
-def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *, fp32_only=False, split=False, full=False):
+# Pinned ORT ARM export, then Conv only and Conv + both L2 denominators.
+ARM_EXPORT = '85d346dbad0d1efb081c4597efdcb17076fccd0d8e6cd2ca63d35d179bc0f786'
+VISION_HASHES = ('a59c0eb86d09fa7d1c49fe541e6b68ff10ce26468e9f6d6b2ca9d3c12d87cd47',
+                 '70dfb3c150d280cfcff4cf70079bb69bc4d3c2852ca103fe234be519ecbef709')
+VISION_CPU = ('wide_vs_original', 'conv_vs_wide', 'conv_vs_original', 'norm_vs_wide', 'norm_vs_original')
+VISION_GPU = ('archive_vs_original', 'archive_vs_wide', 'probe_vs_original', 'probe_vs_wide', 'archive_vs_norm', 'probe_vs_norm')
+
+
+def vision_graph(model, norm):
+  """Widen only the remaining half Conv chains and optionally the two post-ReduceL2 casts."""
+  import copy
+  import numpy as np
+  import onnx
+  from onnx import TensorProto as T
+  require(hashlib.sha256(model.SerializeToString()).hexdigest() == ARM_EXPORT, 'Changed ARM export')
+  candidate = copy.deepcopy(model)
+  g = candidate.graph
+  weights = {v.name: v for v in g.initializer}
+  nodes = {y: n for n in g.node for y in n.output}
+  conv = [n for n in g.node if n.op_type == 'Conv' and n.input[1] in weights and weights[n.input[1]].data_type == T.FLOAT16]
+  constants = {key for n in conv for key in n.input[1:]}
+  # The last pair of convolutions is joined by a type-preserving Relu.
+  entries = {n.input[0] for n in conv} - {n.output[0] for n in conv} - {'vision/relu'}
+  require(len(conv) == 44 and len(constants) == 88 and len(entries) == 16
+          and all(n.output[0].startswith('vision/') for n in conv)
+          and {target for _, target, _ in GROUPS} <= {n.output[0] for n in conv}, 'Unexpected ARM convolutions')
+  if norm:
+    clips = [n for n in g.node if n.op_type == 'Clip']
+    require({n.input[0] for n in clips} == set(L2_PATHS) and len(clips) == 2, 'Unexpected L2 denominators')
+    entries.update(L2_PATHS)
+    constants.update(n.input[1] for n in clips)
+  for key in constants:
+    v = weights[key]
+    require(v.data_type == T.FLOAT16, 'Unexpected vision constant')
+    v.CopyFrom(onnx.numpy_helper.from_array(onnx.numpy_helper.to_array(v).astype(np.float32), key))
+  for key in entries:
+    node = nodes[key]
+    require(node.op_type == 'Cast' and node.input[0] == 'InsertedPrecisionFreeCast_' + key, 'Unexpected vision boundary')
+    dest = next(a for a in node.attribute if a.name == 'to')
+    require(dest.i == T.FLOAT16, 'Unexpected vision precision')
+    dest.i = T.FLOAT
+  onnx.checker.check_model(candidate, full_check=True)
+  data = candidate.SerializeToString()
+  require(hashlib.sha256(data).hexdigest() == VISION_HASHES[int(norm)], 'Changed vision candidate')
+  return data
+
+
+def vision_replay(original, options, samples, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy
+  progress['phase'] = 'vision_graph'
+  model = cpu_execution_graph(original, options, samples)
+  rows, corrected = {}, []
+  with ExitStack() as stack:
+    paths = [stack.enter_context(sealed_file(vision_graph(model, norm))) for norm in (False, True)]
+    del model
+    conv, norm = cpu_references(stack, *paths, progress)
+    progress['phase'] = 'vision_replay'
+    for key, batch in samples.items():
+      row = rows[key] = {}
+      for feeds, baseline, digest, wide in batch:
+        a, b = snapshot(conv.run(feeds)), snapshot(norm.run(feeds))
+        require(b.tobytes() == snapshot(norm.run(feeds)).tobytes(), 'Unstable vision replay')
+        require(model_accuracy.input_digest(feeds) == digest, 'Changed vision inputs')
+        for label, x, y in zip(VISION_CPU, (wide, a, a, b, b), (baseline, wide, baseline, wide, baseline), strict=True):
+          layer_row(row, label, x, y)
+        corrected.append((key, digest, b))
+  return rows, corrected
+
+
+def vision_improved(rows):
+  # This gates a diagnostic build only. It can never approve the candidate.
+  for row in rows.values():
+    a, b, c = (row[k] for k in ('wide_vs_original', 'conv_vs_wide', 'norm_vs_wide'))
+    if not (c[0] < b[0] < a[0] and max(c[1:]) <= max(b[1:]) < max(a[1:]) and c[3] <= LIMIT):
+      return False
+  return True
+
+
+def vision_steps(stats, label, left, right):
+  """For samples already over LIMIT, count adjacent half values without relaxing the gate."""
+  import numpy as np
+  require(left.shape == right.shape == (2576,) and left.dtype == right.dtype == np.float16, 'Expected packed FP16')
+  over = np.abs(left.astype(np.float64) - right) > LIMIT
+  counts = stats.setdefault(label, [0]*6)
+  for i, part in enumerate(np.split(over, (117, 1064, 1576, 2566))):
+    counts[i] += int(part.sum())
+  with np.errstate(under='ignore'):
+    counts[5] += int(np.count_nonzero(np.nextafter(left[over], right[over]) == right[over]))
+
+
+def vision_report(report, rows, steps, built):
+  result = {key: report[key] for key in ('cases', 'columns', 'graph_sha256', 'archive_sha256', 'cpu_runtime',
+                                         'numerical_equivalence_verified', 'engine_built')}
+  if built:
+    for key, row in rows.items():
+      row.update({name: report['rows'][key][name] for name in VISION_GPU[:4]})
+    result.update(plan_sha256=report['plan_sha256'], sync_ms=report['sync_ms'], head_over=report['head_over'],
+                  gpu_pack_max=report['gpu_pack_max'])
+  return dict(result, status='vision_measured' if built else 'vision_cpu_rejected', total_cpu_sessions=7,
+              vision_hashes=list(VISION_HASHES), rows=rows, over_by_slice_and_adjacent=steps)
+
+
+def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *, fp32_only=False, split=False, full=False, vision=False):
   from contextlib import ExitStack
   import numpy as np
   import onnx
   from openpilot.tools.jetson import model_accuracy, prepare_engine
   graph, plan, _, plan_sha = identity
+  full = full or vision
   split = split or full
   fp32_only = fp32_only or split
   taps = ROOTS if split else TAPS
@@ -904,6 +1014,8 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
   with ExitStack() as stack:
     cpu, wide = cpu_references(stack, original, graph, progress)
     samples, _ = l2_references(spec, pair['original'], cpu, wide, keep_candidate=True)
+    if vision:
+      options = cpu.session.get_session_options()
   progress['phase'] = 'layer_graph'
   model = onnx.load(graph)
   data, extra = layer_graph(model, True, split=split, full=full)
@@ -974,7 +1086,19 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
     report['cpu_affine_max'] = cpu_affine
   # Cross-precision drift is a measurement, never a control or a pass for numerical equivalence.
   if any(layer_control_changed(row, fp32_only) for row in rows.values()):
+    require(not vision, 'Vision reference control failed')
     return report
+  if vision:
+    controls, corrected = vision_replay(original, options, samples, progress)
+    require(len(corrected) == len(points) == 16 and all(controls[k]['wide_vs_original'] == rows[k]['wide_vs_original']
+            for k in rows), 'Vision baseline changed')
+    steps = {k: {} for k in controls}
+    for (key, _, _, digest, ref), (cohort, pin, fixed) in zip(points, corrected, strict=True):
+      require((key, digest) == (cohort, pin), 'Vision sample order changed')
+      vision_steps(steps[key], 'norm_vs_wide', fixed, ref['outputs'][0])
+    if not vision_improved(controls):
+      return vision_report(report, controls, steps, False)
+    progress['vision_cpu_only'] = {k: dict(row) for k, row in controls.items()}
   # A failed TensorRT build must not erase completed CPU measurements or imply GPU success.
   progress['layer_cpu_only'] = dict(taps=report['taps'], cpu_delta=report['cpu_delta'],
                                     controls={key: dict(row) for key, row in rows.items()})
@@ -995,6 +1119,8 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
       if full:
         layer_row(rows[key], 'archive_vs_wide', old, ref['outputs'][0])
         head_counts(counts['archive'], old, ref['outputs'][0])
+      if vision:
+        layer_row(controls[key], 'archive_vs_norm', old, corrected[len(saved)][2])
       saved.append(old)
   progress['phase'] = 'layer_parse'
   blob = bench_plan(data, trt, build, progress, layers=True, split=split, full=full)
@@ -1024,6 +1150,10 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
       elif fp32_only:
         affine_errors(gpu_affine, weights, first)
       out = first['outputs'][0]
+      if vision:
+        layer_row(controls[key], 'probe_vs_norm', out, corrected[idx][2])
+        vision_steps(steps[key], 'probe_vs_norm', out, corrected[idx][2])
+        vision_steps(steps[key], 'probe_vs_wide', out, ref['outputs'][0])
       for label, target in zip(LAYER_PAIRS[3:], (cpu_out, old, ref['outputs'][0]), strict=True):
         layer_row(rows[key], label, out, target)
   if split:
@@ -1034,6 +1164,9 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
     report['gpu_affine_max'] = gpu_affine
   report.update(status=prefix + 'layers_measured', engine_built=True, plan_sha256=hashlib.sha256(blob).hexdigest(),
                 gpu_delta=compact(gpu_peaks))
+  if vision:
+    verify_layers(report, full=True)
+    return vision_report(report, controls, steps, True)
   return report
 
 
@@ -1533,7 +1666,7 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
   checked = trt_observation.engine_class(engine)
   if trace in LAYER_MODES:
     result = layer_trial(spec, pair, original, identity, trt, build, checked, progress,
-                         fp32_only=trace == FP32_LAYERS, split=trace == SPLIT, full=trace == ALL_HEADS)
+                         fp32_only=trace == FP32_LAYERS, split=trace == SPLIT, full=trace == ALL_HEADS, vision=trace == VISION)
     require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Layer baseline changed')
     return result
   if trace == L2:
@@ -1597,7 +1730,9 @@ def worker(parent, release, out, compare):
     report = failure(exc, progress['phase'])
     if compare in (L2, *CPU_MODES, *LAYER_MODES):
       report['engine_built'] = progress.get('engine_built', False)
-    if compare in LAYER_MODES and 'layer_cpu_only' in progress:
+    if compare == VISION and 'vision_cpu_only' in progress:
+      report.update(vision_cpu_only=progress['vision_cpu_only'], numerical_equivalence_verified=False)
+    elif compare in LAYER_MODES and 'layer_cpu_only' in progress:
       report.update(layer_cpu_only=progress['layer_cpu_only'], numerical_equivalence_verified=False)
     if 'cpu_runtime' in progress:
       report['cpu_runtime'] = progress['cpu_runtime']
@@ -1697,7 +1832,7 @@ def watch(release, config, config_bytes, lock, compare=False):
   port = reverse_offroad()
   first_check = time.monotonic()
   evidence = {}
-  if compare in (ALL_HEADS, *CPU_MODES):
+  if compare in (*RESERVE_MODES, *CPU_MODES):
     try:
       require(unchanged() and disk_ok(), 'Memory preflight guard denied')
       wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence)
@@ -1884,7 +2019,43 @@ def verify_groups(result):
   return result
 
 
+def verify_vision(result):
+  built = result.get('status') == 'vision_measured'
+  runtime = result.get('cpu_runtime', {})
+  require((built or result.get('status') == 'vision_cpu_rejected') and result.get('engine_built') is built
+          and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
+          and result.get('total_cpu_sessions') == 7 and runtime.get('cpu_sessions') == 2
+          and runtime.get('arch') == 'aarch64' and runtime.get('version') == '1.23.2'
+          and result.get('graph_sha256') == ALL_SHA and result.get('archive_sha256') == FP32_SHA
+          and result.get('vision_hashes') == list(VISION_HASHES) and result.get('columns') == list(LAYER_COLUMNS)
+          and set(result.get('rows', {})) == set(L2_BASELINES), 'Incomplete vision comparison')
+  steps = result.get('over_by_slice_and_adjacent', {})
+  require(set(steps) == set(L2_BASELINES), 'Missing FP16 counts')
+  for key, row in result['rows'].items():
+    require(set(row) == set(VISION_CPU + (VISION_GPU if built else ())), 'Missing vision control')
+    for values in row.values():
+      check_layer_row(values)
+    labels = {'norm_vs_wide', 'probe_vs_wide', 'probe_vs_norm'} if built else {'norm_vs_wide'}
+    require(set(steps[key]) == labels, 'Missing FP16 pairs')
+    for label, counts in steps[key].items():
+      require(isinstance(counts, list) and len(counts) == 6 and all(type(n) is int and n >= 0 for n in counts)
+              and counts[5] <= sum(counts[:5]) == row[label][0]
+              and all(n <= 8*w and (n > 0) == (v > LIMIT)
+                      for n, w, v in zip(counts[:5], (117, 947, 512, 990, 10), row[label][1:], strict=True)),
+              'Invalid FP16 counts')
+  require(vision_improved(result['rows']) == built, 'Invalid vision CPU gate')
+  if built:
+    digest = result.get('plan_sha256')
+    require(isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest), 'Invalid vision plan')
+    verify_head_measurements(result, valid_peak)
+  else:
+    require(not {'sync_ms', 'plan_sha256', 'head_over', 'gpu_pack_max'}.intersection(result), 'Premature GPU evidence')
+  return result
+
+
 def verify_result(result, compare=False):
+  if compare == VISION and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_vision(result)
   if compare == GROUP_BIAS and isinstance(result, dict) and result.get('status') != 'aborted':
     return verify_groups(result)
   if compare == CPU_TRACE and isinstance(result, dict) and result.get('status') != 'aborted':
@@ -1955,7 +2126,7 @@ def client(compare=False):
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
   with probe.child(command) as peer:
-    result = probe.read_peer(peer, timeout=530 + (HEADROOM_LIMIT_S if mode in (ALL_HEADS, *CPU_MODES) else 0))
+    result = probe.read_peer(peer, timeout=530 + (HEADROOM_LIMIT_S if mode in (*RESERVE_MODES, *CPU_MODES) else 0))
   probe.guard()
   probe.require_usb_route('usb0')
   return verify_result(result, compare)
@@ -1974,12 +2145,15 @@ def main():
   modes.add_argument('--trace-layers', action='store_true', help='CPU controls and one RAM-only FP32 plan with 16 added outputs')
   modes.add_argument('--trace-fp32-layers', action='store_true', help='Repeat original unchanged and trace only FP32 layers')
   modes.add_argument('--test-split-heads', action='store_true', help='Test independent output heads on three FP32 activations')
+  modes.add_argument('--test-vision-precision', action='store_true', help='Compare ARM Conv and L2 precision before a RAM-only all-head GPU trial')
   modes.add_argument('--test-group-bias', action='store_true', help='Check three ARM FP16 grouped convolutions using independent per-channel bias')
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
   compare = args.compare_precision
-  if args.test_group_bias:
+  if args.test_vision_precision:
+    compare = VISION
+  elif args.test_group_bias:
     compare = GROUP_BIAS
   elif args.trace_cpu_precision:
     compare = CPU_TRACE
@@ -2008,7 +2182,7 @@ def main():
                 engine_built=report.get('engine_built') if compare in (L2, *LAYER_MODES) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {GROUP_BIAS: 'group_bias_measured', CPU_TRACE: 'cpu_trace_measured',
+  expected = {VISION: 'vision_measured', GROUP_BIAS: 'group_bias_measured', CPU_TRACE: 'cpu_trace_measured',
               ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured',
               FP32_LAYERS: 'fp32_layers_measured', LAYERS: 'layers_measured',
               HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured',
