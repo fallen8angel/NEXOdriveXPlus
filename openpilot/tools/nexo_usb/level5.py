@@ -35,6 +35,7 @@ FRAMES = 140
 LIMIT = .005
 RESIDENT = 'resident_nvmap'
 MAPPED = 'resident_lines'
+POOL = 'pooled_vision'
 READ_POOL_WITH_SUDO = False
 RESIDENT_GRAPH = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
 RESIDENT_MIN = 5632 << 20
@@ -703,8 +704,8 @@ VISION = 'vision_precision'
 POLICY_PRECISION = 'policy_precision'
 LINES = 'vision_lines'
 LINES_NOW = 'vision_lines_if_ready'
-LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT, ALL_HEADS, VISION, POLICY_PRECISION, LINES)
-RESERVE_MODES = (ALL_HEADS, VISION, POLICY_PRECISION, LINES)
+LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT, ALL_HEADS, VISION, POLICY_PRECISION, LINES, POOL)
+RESERVE_MODES = (ALL_HEADS, VISION, POLICY_PRECISION, LINES, POOL)
 TAPS = ('vision/div', 'vision/conv2d', 'vision/gelu_2', 'vision/add_3', 'vision/add_11', 'vision/linear',
         'vision/linear_6', 'vision/div_1', 'vision/linear_7', 'vision/relu_9', 'vision/relu_36', 'vision/div_2',
         'policy/add_2', 'policy/select', 'policy/linear_10', 'policy/relu_3')
@@ -859,9 +860,9 @@ def timed_inference(engine, times):
   return result
 
 
-def timing_summary(times):
+def timing_summary(times, *, count=16):
   import numpy as np
-  require(len(times) == 16 and min(times) > 0, 'Incomplete head timings')
+  require(len(times) == count and min(times) > 0, 'Incomplete head timings')
   return [round(float(v), 6) for v in np.percentile(times, (50, 95, 100))]
 
 
@@ -1832,10 +1833,11 @@ def l2_plan(data, trt, build, progress):
   return bench_plan(data, trt, build, progress, layers=False)
 
 
-def bench_plan(data, trt, build, progress, *, layers, split=False, full=False):
+def bench_plan(data, trt, build, progress, *, layers, split=False, full=False, pooled=False):
   from openpilot.tools.jetson.nexo_n16_trt_memory import _BoundedBuilder
   require((not split or layers) and (not full or split), 'Split requires layer profile')
-  pin = ALL_SHA if full else SPLIT_SHA if split else LAYER_SHAS[1] if layers else L2_SHA
+  require(not pooled or (layers and not split), 'Invalid pooled profile')
+  pin = POOL_SHA if pooled else ALL_SHA if full else SPLIT_SHA if split else LAYER_SHAS[1] if layers else L2_SHA
   require(hashlib.sha256(data).hexdigest() == pin and trt.__version__ == '10.3.0' and build.network_flags() == 0,
           'Unexpected parser input or runtime')
   logger = trt.Logger(trt.Logger.WARNING)
@@ -1994,6 +1996,10 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
   prepare_engine.runtime_preflight(marker, sys.version_info[:2], platform.machine(), trt.__version__)
   require(build.device_tag() == 'Orin-sm87', 'Device mismatch')
   checked = trt_observation.engine_class(engine)
+  if trace == POOL:
+    result = pool_trial(spec, original, pair['original'], identity, engine, build, progress)
+    require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Pool baseline changed')
+    return result
   if trace in LAYER_MODES:
     result = layer_trial(spec, pair, original, identity, trt, build, checked, progress,
                          fp32_only=trace == FP32_LAYERS, split=trace == SPLIT, full=trace == ALL_HEADS,
@@ -2538,7 +2544,7 @@ COLD_OUTPUT = '67fa2a29f46379cc4d6c04754e933b5a5493558ce0e14fa0fda3ef3fb375a44b'
 WIDE_GRAPH = '67483a6034adecfcbebcdd9507078a4f24fcc88834ad7a17595ccdcfe4ea57f2'
 
 
-def mapped_layout(engine, vendor):
+def mapped_layout(engine, vendor, *, pooled=False):
   """One allocation, non-overlapping static linear buffers aligned for TensorRT."""
   import numpy as np
   trt = vendor.trt
@@ -2551,16 +2557,16 @@ def mapped_layout(engine, vendor):
             and engine.get_tensor_format(name) == trt.TensorFormat.LINEAR
             and engine.get_tensor_vectorized_dim(name) == -1, 'Unsupported mapped tensor')
     dtype = np.dtype(vendor.TRT_TO_NP[engine.get_tensor_dtype(name)])
-    require(dtype == np.float16, 'Unexpected mapped dtype')
+    require(dtype == (np.float32 if pooled and name == 'vision/view' else np.float16), 'Unexpected mapped dtype')
     length = math.prod(shape) * dtype.itemsize
     layout[name] = size, length, shape, dtype, engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT
     size += (length + 255) & ~255
-  require(size == 1603840, 'Invalid mapped capacity')
+  require(size == (1576960 if pooled else 1603840), 'Invalid mapped capacity')
   return layout, size
 
 
 @contextmanager
-def mapped_plan(vendor, path, contract):
+def mapped_plan(vendor, path, contract, *, pool_digest=None):
   """Private Orin experiment. The CPU only touches mapped buffers between synchronized executions."""
   from contextlib import ExitStack
   from types import SimpleNamespace
@@ -2573,11 +2579,12 @@ def mapped_plan(vendor, path, contract):
   logger = trt.Logger(trt.Logger.WARNING)
   runtime = trt.Runtime(logger)
   data = path.read_bytes()
-  require(hashlib.sha256(data).hexdigest() == LEVEL5_SHA, 'Changed mapped plan')
+  pooled = pool_digest is not None
+  require(hashlib.sha256(data).hexdigest() == (pool_digest if pooled else LEVEL5_SHA), 'Changed mapped plan')
   engine = runtime.deserialize_cuda_engine(data)
   del data
   require(engine is not None, 'Mapped plan load failed')
-  layout, size = mapped_layout(engine, vendor)
+  layout, size = mapped_layout(engine, vendor, pooled=pooled)
   with ExitStack() as cleanup:
     # cudaHostAllocMapped is flag 2 in the CUDA Runtime API. No cudaSetDeviceFlags or device resets.
     host = int(cuda.check(rt.cudaHostAlloc(size, 2)))
@@ -2660,15 +2667,9 @@ def four_measure(report, key, path, raw, wide, original, parts=None):
     counts[i] += int(np.count_nonzero(abs(actual[region].astype(np.float64) - wide[region]) > LIMIT))
 
 
-def resident_cpu_lines(spec, original, contract, progress):
-  """One CPU session at a time. Share the same image pair across both policy inputs."""
+def line_samples(spec, original, wide_graph, contract, progress):
   from contextlib import ExitStack
   from openpilot.tools.jetson import model_accuracy as accuracy
-  wide_graph, _, graph_pin, plan_pin = artifacts(ROOT, FP32)
-  require(graph_pin == WIDE_GRAPH and plan_pin == FP32_SHA, 'Unexpected wide archive')
-  require(spec.output_slices['lane_lines'] == slice(117, 645) and spec.output_slices['road_edges'] == slice(653, 917)
-          and spec.output_slices['lane_lines_prob'] == slice(645, 653) and spec.output_slices['desire_pred'] == slice(55, 87)
-          and spec.output_slices['lead'] == slice(917, 1061), 'Unexpected line slices')
   samples = {k: [] for k in (*L2_BASELINES, 'patterns')}
   with ExitStack() as stack:
     cpu, = cpu_references(stack, original, None, progress)
@@ -2690,6 +2691,19 @@ def resident_cpu_lines(spec, original, contract, progress):
     for batch in samples.values():
       for row in batch:
         row[3] = snapshot(wide.run(row[0]))
+  return samples, options
+
+
+def resident_cpu_lines(spec, original, contract, progress):
+  """One CPU session at a time. Share the same image pair across both policy inputs."""
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  wide_graph, _, graph_pin, plan_pin = artifacts(ROOT, FP32)
+  require(graph_pin == WIDE_GRAPH and plan_pin == FP32_SHA, 'Unexpected wide archive')
+  require(spec.output_slices['lane_lines'] == slice(117, 645) and spec.output_slices['road_edges'] == slice(653, 917)
+          and spec.output_slices['lane_lines_prob'] == slice(645, 653) and spec.output_slices['desire_pred'] == slice(55, 87)
+          and spec.output_slices['lead'] == slice(917, 1061), 'Unexpected line slices')
+  samples, options = line_samples(spec, original, wide_graph, contract, progress)
   progress['phase'] = 'resident_line_graph'
   bridge = policy_graph(vision_graph(cpu_execution_graph(original, options, samples), True), True)
   report = dict(rows={k: {} for k in samples}, head_over={k: {} for k in samples})
@@ -2863,12 +2877,187 @@ def resident_source(read_pool=False, *, mapped=False):
                  'PATTERN_SHA', 'FOUR_SHA', 'FOUR_RANGES',
                  'VISION_HASHES', 'POLICY_HASHES'):
       preamble += f'{name} = {globals()[name]!r}\n'
-    functions += (mapped_layout, mapped_plan, resident_cpu_lines, measure_mapped_lines, cpu_references, cpu_execution_graph,
+    functions += (mapped_layout, mapped_plan, line_samples, resident_cpu_lines, measure_mapped_lines, cpu_references, cpu_execution_graph,
                   vision_graph, policy_graph, line_graphs, pulse_controls, sealed_file, line_parts, layer_row,
                   pattern_pair, four_measure)
   if read_pool is True:
     preamble += '\nREAD_POOL_WITH_SUDO = True\n'
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
+
+
+# Cut before the first dense layer. Keep the only crossing tensor in FP32.
+POOL_SHA = '3c254a2be685993c4a5e870e3158bba9fa6c74d24e18e3bcc0b5e22dd9a04a57'
+TAIL_SHA = 'c341f64ee30a1c04f68f40cadae1bcd980ceeb133be8f4fbb86a21b800229095'
+POOL_TENSOR = 'vision/view'
+IMAGES = ('img', 'big_img')
+
+
+def pooled_graphs(data):
+  """Extract both sides without changing the order of operations or the model's weights."""
+  import onnx
+  from onnx import helper as h
+  require(hashlib.sha256(data).hexdigest() == WIDE_GRAPH, 'Unexpected FP32 source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  cut = h.make_tensor_value_info(POOL_TENSOR, onnx.TensorProto.FLOAT, [1, 1024])
+  images = [v for v in g.input if v.name in IMAGES]
+  other = [v for v in g.input if v.name not in IMAGES]
+
+  def stage(name, inputs, outputs, pin):
+    stop = {v.name for v in inputs}
+    wanted = {v.name for v in outputs}
+    keep = []
+    for n in reversed(g.node):
+      if wanted.intersection(n.output) - stop:
+        keep.append(n)
+        wanted.update(n.input)
+    graph = h.make_graph(list(reversed(keep)), name, inputs, outputs, [v for v in g.initializer if v.name in wanted])
+    part = h.make_model(graph, ir_version=model.ir_version, opset_imports=list(model.opset_import))
+    onnx.checker.check_model(part, full_check=True)
+    raw = part.SerializeToString()
+    require(hashlib.sha256(raw).hexdigest() == pin, 'Unexpected pooled partition')
+    return raw
+
+  return stage('nexo_pool', images, [cut], POOL_SHA), stage('nexo_heads', [cut, *other], list(g.output), TAIL_SHA)
+
+
+def pooled_vector(values):
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  validate_outputs(values, {POOL_TENSOR: (1, 1024)})
+  return values[POOL_TENSOR].copy()
+
+
+def pooled_output(tail, feeds, feature):
+  args = {k: v for k, v in feeds.items() if k not in IMAGES}
+  args[POOL_TENSOR] = feature
+  return snapshot(tail.run(args))
+
+
+def pool_controls(samples, prefix, tail, progress):
+  """Prove the cut is byte-exact on the target before any build. No reference features reach the GPU trial."""
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy
+  with ExitStack() as stack:
+    first, last = cpu_references(stack, stack.enter_context(sealed_file(prefix)), stack.enter_context(sealed_file(tail)), progress)
+    progress['phase'] = 'pool_cpu_control'
+    for batch in samples.values():
+      for feeds, _, digest, wide in batch:
+        vector = pooled_vector(first.run({k: feeds[k] for k in IMAGES}))
+        actual = pooled_output(last, feeds, vector)
+        require(model_accuracy.input_digest(feeds) == digest and actual.tobytes() == wide.tobytes(), 'FP32 partition control changed')
+
+
+def pool_replay(samples, gpu, tail):
+  """Measure the full path twice per input. Round a separate copy only for the FP16 boundary control."""
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy
+  rows, heads = {}, {}
+  times = {'gpu': [], 'cpu': [], 'combined': []}
+  outputs = hashlib.sha256()
+  for label, batch in samples.items():
+    row, counts = {}, [0] * len(PACK_WIDTHS)
+    for feeds, original, digest, wide in batch:
+      images = {k: feeds[k] for k in IMAGES}
+      for attempt in range(2):
+        start = time.perf_counter_ns()
+        gpu.load_inputs(images)
+        require(all(np.array_equal(gpu.host_input(k), v) for k, v in images.items()), 'Changed mapped image')
+        vector = pooled_vector(gpu.run_without_graph())
+        boundary = time.perf_counter_ns()
+        actual = pooled_output(tail, feeds, vector)
+        end = time.perf_counter_ns()
+        if not attempt:
+          prior = vector.tobytes(), actual.tobytes()
+        else:
+          require(prior == (vector.tobytes(), actual.tobytes()), 'Unstable pooled replay')
+          for key, ns in (('gpu', boundary-start), ('cpu', end-boundary), ('combined', end-start)):
+            times[key].append(ns * 1e-6)
+      require(np.max(np.abs(vector)) <= 65504, 'FP16 boundary overflow')
+      rounded = pooled_output(tail, feeds, vector.astype(np.float16).astype(np.float32))
+      require(model_accuracy.input_digest(feeds) == digest, 'Changed pooled inputs')
+      layer_row(row, 'fp16_cut_vs_wide', rounded, wide)
+      layer_row(row, 'pooled_vs_wide', actual, wide)
+      layer_row(row, 'pooled_vs_original', actual, original)
+      head_counts(counts, actual, wide)
+      outputs.update(actual.tobytes())
+    rows[label], heads[label] = row, counts
+  return dict(rows=rows, head_over=heads, outputs_sha256=outputs.hexdigest(),
+              ms={k: timing_summary(v, count=24) for k, v in times.items()})
+
+
+def pool_trial(spec, original, contract, identity, vendor, build, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import onnx_contract, prepare_engine
+  graph, _, graph_sha, plan_sha = identity
+  require((graph_sha, plan_sha) == (WIDE_GRAPH, FP32_SHA), 'Unexpected FP32 archive')
+  require(prepare_engine.digest(Path(vendor.cudart.__file__)) == 'e125ce6092d4945270e2abb4beb9eb697885db18f613627c76badd813ee6f4c7',
+          'Unexpected CUDA wrapper')
+  samples, _ = line_samples(spec, original, graph, contract, progress)
+  progress['phase'] = 'pool_extract'
+  prefix, tail = pooled_graphs(graph.read_bytes())
+  pool_controls(samples, prefix, tail, progress)
+  progress['phase'] = 'pool_build'
+  with sealed_file(prefix) as path:
+    bindings = onnx_contract.inspect_model(path, POOL_SHA)
+  plan = bench_plan(prefix, vendor.trt, build, progress, layers=True, pooled=True)
+  del prefix
+  pin = hashlib.sha256(plan).hexdigest()
+  with ExitStack() as stack:
+    last, = cpu_references(stack, stack.enter_context(sealed_file(tail)), None, progress)
+    progress['phase'] = 'pool_load'
+    gpu = stack.enter_context(mapped_plan(vendor, stack.enter_context(sealed_file(plan)), bindings, pool_digest=pin))
+    del plan, tail
+    progress['phase'] = 'pool_replay'
+    result = pool_replay(samples, gpu, last)
+    progress['phase'] = 'pool_cleanup'
+  return dict(result, status='pooled_vision_measured', cases=24, passes=2, mapped_bytes=gpu.mapped_bytes,
+              prefix_sha256=POOL_SHA, suffix_sha256=TAIL_SHA, plan_sha256=pin, cpu_runtime=progress['cpu_runtime'],
+              cpu_control_identical=True, replay_identical=True, engine_built=True, numerical_equivalence_verified=False)
+
+
+def pool_source():
+  """Ship only the pooled trial and its normal build supervisor, below the SSH argument limit."""
+  import inspect
+  preamble, boundary, _ = Path(__file__).read_text().partition('\ndef recurrent(')
+  require(boundary, 'Missing pooled source boundary')
+  for name in ('POOL_SHA', 'TAIL_SHA', 'WIDE_GRAPH', 'POOL_TENSOR', 'IMAGES', 'PATTERN_SHA', 'PACK_WIDTHS',
+               'HEADROOM_LIMIT_S', 'MEMORY_FIELDS', 'LINES_NOW', 'VISION', 'POLICY_PRECISION', 'LINES',
+               'LAYER_MODES', 'CPU_MODES', 'RESERVE_MODES'):
+    preamble += f'{name} = {globals()[name]!r}\n'
+  functions = (snapshot, cpu_references, sealed_file, pulse_controls, pattern_pair, line_samples, bench_plan,
+               pooled_graphs, pooled_vector, pooled_output, pool_controls, mapped_layout, mapped_plan, pool_replay,
+               layer_row, head_counts, timing_summary, pool_trial, validate, failure, worker, reverse_offroad,
+               take_research_lock, wait_for_all_heads, watch, host, host_main)
+  return preamble + '\n'.join(inspect.getsource(f) for f in functions)
+
+
+def verify_pool(result):
+  require(isinstance(result, dict) and result.get('status') in ('aborted', 'pooled_vision_measured'), 'Invalid pooled report')
+  if result['status'] == 'aborted':
+    return result
+  runtime = result['cpu_runtime']
+  require(result['cases'] == 24 and result['passes'] == 2 and result['mapped_bytes'] == 1576960
+          and result['numerical_equivalence_verified'] is False and result['engine_built'] is True
+          and result['cpu_control_identical'] is True and result['replay_identical'] is True
+          and runtime['arch'] == 'aarch64' and runtime['version'] == '1.23.2'
+          and result['prefix_sha256'] == POOL_SHA and result['suffix_sha256'] == TAIL_SHA
+          and set(result['rows']) == set(result['head_over']) == {'stress', 'edge', 'patterns'}
+          and set(result['ms']) == {'gpu', 'cpu', 'combined'}, 'Missing pooled controls')
+  for digest in (result['outputs_sha256'], result['plan_sha256']):
+    require(isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest), 'Invalid pooled hash')
+  for times in result['ms'].values():
+    require(len(times) == 3 and all(valid_peak(t) for t in times) and 0 < times[0] <= times[1] <= times[2], 'Invalid pooled times')
+  for key, row in result['rows'].items():
+    require(set(row) == {'fp16_cut_vs_wide', 'pooled_vs_wide', 'pooled_vs_original'}, 'Missing pooled comparisons')
+    for values in row.values():
+      check_layer_row(values)
+    counts = result['head_over'][key]
+    values = row['pooled_vs_wide']
+    require(len(counts) == len(PACK_WIDTHS) and all(type(n) is int and 0 <= n <= 8*w for n, w in zip(counts, PACK_WIDTHS, strict=True))
+            and sum(counts) == values[0] and all((sum(counts[a:b]) > 0) == (peak > LIMIT)
+            for (a, b), peak in zip(((0, 5), (5, 10), (10, 11), (11, 12), (12, 14)), values[1:], strict=True)),
+            'Invalid pooled head counts')
+  return result
 
 
 def verify_mapped(result):
@@ -2928,6 +3117,8 @@ def verify_resident(result):
 
 
 def verify_result(result, compare=False):
+  if compare == POOL:
+    return verify_pool(result)
   if compare == MAPPED:
     return verify_mapped(result)
   if compare == RESIDENT:
@@ -3002,7 +3193,9 @@ def client(compare=False, *, read_pool=False):
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
   mode = compare if compare in (TRACE, HYBRID, L2, HEADS, LINES_NOW, RESIDENT, MAPPED, *CPU_MODES, *LAYER_MODES) else bool(compare)
-  if mode in (RESIDENT, MAPPED):
+  if mode == POOL:
+    source = pool_source()
+  elif mode in (RESIDENT, MAPPED):
     source = resident_source(read_pool, mapped=mode == MAPPED)
   else:
     source = Path(__file__).read_text().split('\n# Comma-only report readers', 1)[0]
@@ -3022,6 +3215,7 @@ def main():
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
   parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-pooled-vision', action='store_true', help='RAM-only FP32 vision prefix and full CPU heads on synthetic images')
   modes.add_argument('--test-resident-lines', action='store_true', help='Mapped synthetic replay and four independent vision output checks')
   modes.add_argument('--test-resident-nvmap', action='store_true', help='Reuse a rejected research plan for synthetic memory measurements only')
   modes.add_argument('--compare-precision', action='store_true', help='Compare three retained plans without approving any')
@@ -3043,7 +3237,9 @@ def main():
   if args.read_nvmap_with_sudo and not (args.test_resident_nvmap or args.test_resident_lines):
     parser.error('--read-nvmap-with-sudo requires a resident experiment')
   compare = args.compare_precision
-  if args.test_resident_lines:
+  if args.test_pooled_vision:
+    compare = POOL
+  elif args.test_resident_lines:
     compare = MAPPED
   elif args.test_resident_nvmap:
     compare = RESIDENT
@@ -3079,7 +3275,7 @@ def main():
     report = client(compare, read_pool=True) if args.read_nvmap_with_sudo else client(compare)
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  if compare in (RESIDENT, MAPPED):
+  if compare in (RESIDENT, MAPPED, POOL):
     report['numerical_equivalence_verified'] = False
   named_trials = (HYBRID, TRACE, L2, HEADS, LINES_NOW, RESIDENT, MAPPED, *CPU_MODES, *LAYER_MODES)
   trial = compare if compare in named_trials else ('precision_comparison' if compare else TRIAL)
@@ -3087,7 +3283,8 @@ def main():
                 engine_built=report.get('engine_built') if compare in (L2, LINES_NOW, *LAYER_MODES) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {MAPPED: 'resident_lines_measured', RESIDENT: 'resident_measured', LINES: 'lines_measured', LINES_NOW: 'lines_measured',
+  expected = {POOL: 'pooled_vision_measured', MAPPED: 'resident_lines_measured', RESIDENT: 'resident_measured',
+              LINES: 'lines_measured', LINES_NOW: 'lines_measured',
               POLICY_PRECISION: 'policy_precision_measured', VISION: 'vision_measured',
               GROUP_BIAS: 'group_bias_measured', CPU_TRACE: 'cpu_trace_measured',
               ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured',
