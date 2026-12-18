@@ -462,19 +462,128 @@ def test_l2_cpu_rejection_stops_before_builder(monkeypatch):
     level5.verify_result(dict(result, engine_built=True), level5.L2)
 
 
+def test_layer_order_rounding_and_all_public_outputs():
+  import numpy as np
+  row = {}
+  # A finite FP16 difference can overflow if the operands are not widened before subtraction.
+  a = np.full(2576, 65504, np.float16)
+  level5.layer_row(row, 'all', a, -a)
+  assert row['all'] == [2576, *([131008.] * 5)]
+  with pytest.raises(ValueError, match='Invalid layer output'):
+    level5.layer_row(row, 'bad', a[:-1], -a[:-1])
+  peaks = [[0., 0.], [0., 0.]]
+  left = {'a': np.array([3., 4.]), 'b': np.array([0.])}
+  right = {'b': np.array([.25]), 'a': np.array([2., 4.])}
+  level5.layer_errors(peaks, left, right, ('a', 'b'))
+  assert peaks == [[1., .25], [.25, .25]]
+  right['a'] = np.array([0., 1.])
+  level5.layer_errors(peaks, left, right, ('a', 'b'))
+  assert peaks == [[3., 3.], [.25, .25]]
+
+
+@pytest.mark.parametrize('drift', [True, False])
+def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift):
+  import copy
+  import hashlib
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy
+  calls = []
+  raw = b'cpu', b'wide'
+  monkeypatch.setattr(level5, 'LAYER_SHAS', tuple(hashlib.sha256(x).hexdigest() for x in raw))
+  plan = tmp_path / 'plan'
+  plan.write_bytes(b'archived')
+  monkeypatch.setattr(level5, 'FP32_SHA', prepare_engine.digest(plan))
+  import onnx
+  monkeypatch.setattr(onnx, 'load', lambda path: object())
+  def layer_graph(graph, wide):
+    return raw[wide], [dict(name=k, shape=(1,), dtype='FLOAT') for k in (level5.TAPS if wide else level5.NATIVE_TAPS)]
+  monkeypatch.setattr(level5, 'layer_graph', layer_graph)
+  def refs(stack, a, b, progress):
+    progress['cpu_runtime'] = {'cpu_sessions': 2}
+    def ref(wide):
+      def run(feeds):
+        result = Reference().run(feeds)
+        result.update({k: np.ones(1, np.float32 if wide else np.float16)
+                       for k in (level5.TAPS if wide else level5.NATIVE_TAPS)})
+        if drift and not wide:
+          result['outputs'][0, 119] = 1.
+        return result
+      return SimpleNamespace(run=run)
+    return ref(False), ref(True)
+  monkeypatch.setattr(level5, 'cpu_references', refs)
+  zero = np.zeros(2576, np.float16)
+  sample = ({}, zero, model_accuracy.input_digest({}), zero)
+  monkeypatch.setattr(level5, 'l2_references', lambda *a, **kw: ({k: [sample] * 8 for k in level5.L2_BASELINES}, {}))
+
+  class Engine:
+    inputs = {}
+    def __init__(self, path):
+      self.probe = Path(path) != plan
+      calls.append(('open', self.probe))
+      self.outputs = {'outputs': zero[None, :]}
+      if self.probe:
+        self.outputs.update({k: np.zeros(1, np.float32) for k in level5.TAPS})
+    def load_inputs(self, values):
+      assert values == {}
+    def run_without_graph(self):
+      return self.outputs
+    def close(self):
+      calls.append(('close', self.probe))
+
+  def build(data, *args, layers):
+    assert layers and data == b'wide'
+    calls.append('build')
+    return b'probe'
+  monkeypatch.setattr(level5, 'bench_plan', build)
+  contract = dict(inputs=[], outputs=[dict(name='outputs', shape=(1, 2576), dtype='FLOAT16')])
+  identity = ('graph', plan, None, level5.FP32_SHA)
+  progress = {}
+  report = level5.layer_trial(None, dict(original={}, candidate=contract), 'original', identity, None, None, Engine, progress)
+  assert len(json.dumps(report, separators=(',', ':'))) <= 4092
+  assert level5.verify_result(report, level5.LAYERS)['numerical_equivalence_verified'] is False
+  assert report['cpu_delta'][-3:] == [None] * 3
+  if drift:
+    assert not calls and report['status'] == 'layers_cpu_rejected'
+  else:
+    assert calls == [('open', False), ('close', False), 'build', ('open', True), ('close', True)]
+    assert set(progress['layer_cpu_only']['controls']['edge']) == {'native_control', 'wide_control'}
+    assert report['gpu_delta'] == [[1., 1.]] * 16
+    assert report['status'] == 'layers_measured'
+  for changes in (dict(engine_built=drift), dict(archive_sha256=''), dict(cpu_delta=[]),
+                  dict(numerical_equivalence_verified=True), dict(taps=list(reversed(level5.TAPS)))):
+    with pytest.raises(ValueError):
+      level5.verify_result(dict(report, **changes), level5.LAYERS)
+  for val in (float('nan'), -1, True):
+    bad = copy.deepcopy(report)
+    bad['cpu_delta'][0][0] = val
+    with pytest.raises(ValueError):
+      level5.verify_layers(bad)
+  bad = copy.deepcopy(report)
+  bad['cpu_delta'][-1] = [0., 0.]
+  with pytest.raises(ValueError):
+    level5.verify_layers(bad)
+  bad = copy.deepcopy(report)
+  for row in bad['rows'].values():
+    row['native_control'] = [0] * 6 if drift else [1, 1., 0., 0., 0., 0.]
+  with pytest.raises(ValueError, match='CPU gate'):
+    level5.verify_layers(bad)
+
+
 @pytest.mark.parametrize('failure', ['parse', 'build', None])
-def test_l2_memory_builder_bounds_and_failures(monkeypatch, failure):
+@pytest.mark.parametrize('layers', [True, False])
+def test_memory_builder_bounds_and_failures(monkeypatch, failure, layers):
   import hashlib
   monkeypatch.setattr(level5, 'L2_SHA', hashlib.sha256(b'fixture').hexdigest())
-  flags, limits = set(), {}
-  config = SimpleNamespace(set_flag=flags.add, get_flag=flags.__contains__, max_aux_streams=2,
+  monkeypatch.setattr(level5, 'LAYER_SHAS', (None, level5.L2_SHA))
+  flags, limits = ({'tf32'} if layers else set()), {}
+  config = SimpleNamespace(set_flag=flags.add, clear_flag=flags.discard, get_flag=flags.__contains__, max_aux_streams=2,
                            set_memory_pool_limit=limits.__setitem__, get_memory_pool_limit=limits.get)
   network = object()
   def serialize(net, cfg):
     assert net is network and cfg is config and failure != 'parse'
     assert limits == {'tactic': 1024 << 20, 'workspace': 2510951219}
-    assert cfg.max_aux_streams == 0 and builder.max_threads == 1 and cfg.builder_optimization_level == 5
-    assert flags == {'half', 'constrained'}
+    assert cfg.max_aux_streams == 0 and builder.max_threads == 1 and cfg.builder_optimization_level == (3 if layers else 5)
+    assert flags == (set() if layers else {'half', 'constrained'})
     return None if failure == 'build' else b'plan'
   builder = SimpleNamespace(max_threads=8, create_network=lambda _: network, create_builder_config=lambda: config,
                             build_serialized_network=serialize)
@@ -483,17 +592,17 @@ def test_l2_memory_builder_bounds_and_failures(monkeypatch, failure):
   logger.WARNING = 1
   parser = SimpleNamespace(parse=lambda data: data == b'fixture' and failure != 'parse')
   trt = SimpleNamespace(__version__='10.3.0', Logger=logger, init_libnvinfer_plugins=lambda *a: None, Builder=lambda _: builder,
-                        OnnxParser=lambda *a: parser, BuilderFlag=SimpleNamespace(FP16='half'),
+                        OnnxParser=lambda *a: parser, BuilderFlag=SimpleNamespace(FP16='half', TF32='tf32'),
                         MemoryPoolType=SimpleNamespace(TACTIC_DRAM='tactic', WORKSPACE='workspace'))
   build = SimpleNamespace(network_flags=lambda: 0, configure_precision=lambda cfg, half: cfg.set_flag('half') if half else None)
   monkeypatch.setattr(level5, 'constrain_l2', lambda net, cfg, api: cfg.set_flag('constrained'))
   progress = {}
   if failure:
     with pytest.raises(ValueError, match=failure + ' failed'):
-      level5.l2_plan(b'fixture', trt, build, progress)
+      level5.bench_plan(b'fixture', trt, build, progress, layers=layers)
     assert not progress.get('engine_built')
   else:
-    assert level5.l2_plan(b'fixture', trt, build, progress) == b'plan' and progress['engine_built']
+    assert level5.bench_plan(b'fixture', trt, build, progress, layers=layers) == b'plan' and progress['engine_built']
 
 
 def test_l2_counts_every_output_and_never_approves(spec):
@@ -650,7 +759,7 @@ def test_offroad_block_before_ssh(monkeypatch):
     level5.client()
 
 
-@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS])
+@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS, level5.LAYERS])
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')

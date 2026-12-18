@@ -225,6 +225,36 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 
 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `third_party/jetlink/jetlink/onnx_patch.py`에서 `vision_nodes` 구현의 일치를 확인했습니다. 설치본의 해당 함수, 기존 정책 그래프 추출과 CPU 검증기를 사용합니다. 기존 MIT 고지와 N16 파일을 유지합니다.
 
+## Orin의 출력 구간별 실측과 내부 연산 추적
+
+연구 커밋 `cee8dbeae07118988347d101b589e3e9cde6b8d7`의 `--trace-heads` 결과에서 입력, 모델, 보관 FP32 엔진과 보고서 형식을 확인했습니다. Jetson은 aarch64, ONNX Runtime 1.23.2, TensorRT 10.3.0입니다. 아래 표는 단일 펄스 8개 입력에서 관측한 최대 절대 오차입니다.
+
+| 비교 | 차선 | 선행차 | 은닉 값 | 주행 계획 |
+|---|---:|---:|---:|---:|
+| 보관 GPU 대 원본 CPU | 52.5 | 252.5625 | 0.2125244 | 123.261719 |
+| FP32 CPU 대 원본 CPU | 49.125 | 241.5625 | 0.2125244 | 117.46875 |
+| 보관 GPU 대 FP32 CPU | 93.765625 | 92.71875 | 0.00012207 | 53.4375 |
+| GPU 은닉 값으로 FP32 CPU 재계산 후 보관 GPU와 비교 | 93.765625 | 92.71875 | 같은 값 사용 | 53.4375 |
+| FP32 CPU 재계산에 넣는 은닉 값 출처만 변경 | 0.03125 | 0.0625 | 0.00012207 | 0.0625 |
+
+직접 출력은 은닉 값의 영향을 받지 않습니다. `hidden_effect`의 첫 117개 출력에서 관측한 29.982421875는 출처 간 원래 차이입니다. 두 재계산 경로 모두 원본 대비 전체 최대 오차가 단일 펄스 241.5625, 스트레스 500으로 남았습니다. 스트레스에서 GPU와 같은 FP32 CPU의 주행 계획 오차는 940, 의도 및 패딩 구간은 1,276입니다. 은닉 값 교차 대입만으로는 큰 차이를 설명하기 어렵습니다. GPU에서 사용한 내부 텐서와 관측 가능한 은닉 벡터가 같다고 단정할 수 없습니다.
+
+### 차이가 커지는 지점 확인
+
+차량과 물리적으로 분리한 시험대에서만 사용합니다. 콤마4와 Jetson 간 USB NCM은 유지하고, 시동 OFF, 실제 Offroad, HUD 전용 설치, 외장 추론과 다른 연구 미실행 상태를 확인합니다. 기존 연구가 실행 중이면 기다리십시오.
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --trace-layers
+```
+
+- 기존 입력 두 종류 각각 8개와 Jetson 전체 원본 CPU 결과 해시를 확인합니다. 원본과 기존 FP32 그래프를 각각 메모리에서 복사하고 선택한 중간값을 추가 출력으로 노출합니다. 가중치와 연산은 변경하지 않습니다.
+- 원본 CPU 13곳, FP32 CPU와 GPU 16곳을 관측합니다. 로컬 x86_64에서 원본에 14번째 `policy/select`를 추가하면 스트레스 검사 320개 값이 허용치를 초과했고 최대 오차는 4였습니다. 13곳에서 다시 검사해 두 입력 종류 모두 원본과 FP32의 계측 전후 최종 오차가 각각 0이었습니다. 원본에 노출하지 않는 세 지점의 `cpu_delta`는 null입니다. 기존 최종 출력 2,576개는 모두 비교합니다.
+- 원본과 FP32 각각에 대해 계측 전후 출력이 0.005를 넘게 달라지면 `layers_cpu_rejected`로 종료합니다. CPU 대조 검사를 통과해야 보관 엔진으로 기준값을 수집하고 종료한 뒤, FP32 계측용 임시 엔진 1개를 메모리에서 빌드합니다. 보관된 FP32 엔진과 동일한 최적화 수준 3과 FP16·TF32 비활성 조건을 사용합니다. 기존 제한인 1개 스레드, 전술 선택 메모리 1GiB, 작업 공간 2,510,951,219바이트와 480초 감독을 유지합니다.
+- `taps` 순서로 영상 정규화, 첫 합성곱, 중간 영상 특징, 정규화 전후 벡터, 영상 출력 경로와 정책 경로를 확인합니다. `cpu_delta`는 계측 FP32 CPU와 계측 원본 CPU, `gpu_delta`는 계측 GPU와 계측 FP32 CPU를 비교합니다. 각 쌍은 전체 사례의 최대 절대 차이와 사례별 절대 차이를 기준 텐서의 최대 절댓값과 1 중 큰 값으로 나눈 비율의 최댓값입니다. 중간값은 표시용으로 유효 숫자 7자리까지만 기록하며 최종 오차 판정에는 반올림을 적용하지 않습니다.
+- `rows`의 `archive_vs_original` 및 `probe_vs_original`은 보관 및 임시 엔진 각각의 원본 CPU 대비 결과입니다. `probe_vs_wide`는 임시 엔진과 계측 FP32 CPU를 비교합니다. `probe_vs_archive` 오차가 크면 새 출력 노출과 빌드 조건이 결과에 영향을 줬을 수 있습니다. 이러한 경우 보관 엔진의 내부 연산을 직접 관측했다고 해석할 수 없습니다. `layers_measured`는 측정 종료이며 정확성 승인이나 실차 적용을 뜻하지 않습니다.
+- 원본 계측 그래프 SHA-256은 `74ea71bccf430fc059eb1f7bb3b57379d4f744af95f49fae4c45109c6263f825`, FP32 계측 그래프는 `6d2d1b59118c8e3891fe9ae88d8d9c41ae241776a701c013d828b2bffdb4d102`입니다. 출력 버퍼는 FP32 한 번에 6,144,000바이트가 추가됩니다. 실시간 전송에 사용하지 않습니다.
+- 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886` 및 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `third_party/jetlink/jetlink/onnx_patch.py`에서 정적 형상과 영상 의존성을 확인하는 방식을 검토했습니다. 설치된 `_static_info`, `vision_nodes`, `server/backends/trt/build.py`의 설정 함수와 엑스플러스의 봉인된 메모리 파일, 제한된 빌더, 런타임 정리 및 잠금을 재사용했습니다. 기존 MIT 고지와 N16 파일을 유지합니다.
+
 ## 출처 및 호환성
 
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/onnx_patch.py`(blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`)에서 layernorm_in_fp32의 국소 형 변환 방식을 참고했습니다. 해당 함수는 LayerNormalization용이어서 ReduceL2 경로만 별도로 구현했습니다. 기존 MIT 고지를 유지합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `server/backends/trt/build.py`(blob `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`)와 NEXO `fd2873d0`의 nexo_n16_trt_memory, nexo_n16_integrated_precision, trt_observation을 대조했습니다. 기존 N16 연구 파일은 변경하지 않았습니다.

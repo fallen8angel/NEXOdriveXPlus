@@ -1,4 +1,4 @@
-"""Disconnected Offroad bench only. Only --test-l2-fp32 builds a RAM-only plan. Never publish."""
+"""Disconnected Offroad bench only. Only --test-l2-fp32 and --trace-layers build RAM-only plans. Never publish."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -572,34 +572,240 @@ def constrain_l2(network, config, trt):
   require(seen == set(targets), 'Missing L2 layers: ' + ','.join(sorted(set(targets) - seen)))
 
 
+LAYERS = 'layer_trace'
+TAPS = ('vision/div', 'vision/conv2d', 'vision/gelu_2', 'vision/add_3', 'vision/add_11', 'vision/linear',
+        'vision/linear_6', 'vision/div_1', 'vision/linear_7', 'vision/relu_9', 'vision/relu_36', 'vision/div_2',
+        'policy/add_2', 'policy/select', 'policy/linear_10', 'policy/relu_3')
+# Exposing policy/select as an extra FP16 output changed 320 public values on the stress cohort.
+# Compare these three late policy points only between the FP32 CPU and FP32 GPU.
+NATIVE_TAPS = TAPS[:13]
+
+
+def layer_graph(model, wide):
+  """Append only static outputs on a private copy. Keep every operator and initializer intact."""
+  import copy
+  import onnx
+  from jetlink.onnx_patch import _static_info, vision_nodes
+  graph = copy.deepcopy(model)
+  dims, types = _static_info(graph, set(TAPS))
+  vision = vision_nodes(graph)
+  producers = {y: n.name for n in graph.graph.node for y in n.output}
+  dtype = onnx.TensorProto.FLOAT if wide else onnx.TensorProto.FLOAT16
+  require([v.name for v in graph.graph.output] == ['outputs'] and len(set(TAPS)) == 16, 'Unexpected layer contract')
+  outputs = []
+  total = 0
+  for name in (TAPS if wide else NATIVE_TAPS):
+    shape = dims[name]
+    require((producers[name] in vision) == name.startswith('vision/') and types[name] == dtype
+            and shape and min(shape) > 0, 'Unexpected trace tensor: ' + name)
+    total += math.prod(shape) * 4
+    require(total <= 8 << 20, 'Oversized layer trace')
+    graph.graph.output.append(onnx.helper.make_tensor_value_info(name, dtype, shape))
+    outputs.append(dict(name=name, shape=shape, dtype='FLOAT' if wide else 'FLOAT16'))
+  onnx.checker.check_model(graph, full_check=True)
+  return graph.SerializeToString(), outputs
+
+
+LAYER_SHAS = ('74ea71bccf430fc059eb1f7bb3b57379d4f744af95f49fae4c45109c6263f825',
+              '6d2d1b59118c8e3891fe9ae88d8d9c41ae241776a701c013d828b2bffdb4d102')
+LAYER_COLUMNS = ('over_limit', 'direct', 'normalized', 'hidden', 'plan', 'desire_pad')
+LAYER_PAIRS = ('native_control', 'wide_control', 'archive_vs_original', 'probe_vs_original', 'probe_vs_archive', 'probe_vs_wide')
+
+
+def layer_row(row, key, left, right):
+  import numpy as np
+  delta = np.abs(left.astype(np.float64) - right)
+  require(delta.shape == (2576,) and np.isfinite(delta).all(), 'Invalid layer output')
+  values = row.setdefault(key, [0] + [0.] * 5)
+  values[0] += int(np.count_nonzero(delta > LIMIT))
+  for i, part in enumerate(np.split(delta, (117, 1064, 1576, 2566)), 1):
+    values[i] = max(values[i], float(part.max()))
+
+
+def check_layers(result, extra, dtype):
+  import numpy as np
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  shapes = {'outputs': (1, 2576), **{item['name']: item['shape'] for item in extra}}
+  validate_outputs(result, shapes, {'outputs': np.float16, **dict.fromkeys(TAPS, dtype)})
+  return result['outputs'][0]
+
+
+def layer_errors(peaks, left, right, names):
+  import numpy as np
+  for i, name in enumerate(names):
+    # Compare before any FP16 rounding. Accumulate absolute and peak-normalized error separately.
+    delta = float(np.max(np.abs(left[name].astype(np.float64) - right[name])))
+    scale = max(1., float(np.max(np.abs(right[name]))))
+    peaks[i][0] = max(peaks[i][0], delta)
+    peaks[i][1] = max(peaks[i][1], delta / scale)
+
+
+@contextmanager
+def layer_engine(path, checked, contract):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import engine_candidates, trt_observation
+  with ExitStack() as stack:
+    engine = checked(str(path))
+    stack.callback(trt_observation.verify_cleanup, engine)
+    stack.callback(engine.close)
+    engine_candidates.check_bindings(engine, contract)
+    yield engine
+
+
+def layer_trial(spec, pair, original, identity, trt, build, checked, progress):
+  from contextlib import ExitStack
+  import numpy as np
+  import onnx
+  from openpilot.tools.jetson import model_accuracy, prepare_engine
+  graph, plan, _, plan_sha = identity
+  require(plan_sha == FP32_SHA, 'Previously measured FP32 plan required')
+  progress.update(phase='layer_baseline', engine_built=False)
+  with ExitStack() as stack:
+    cpu, wide = cpu_references(stack, original, graph, progress)
+    samples, _ = l2_references(spec, pair['original'], cpu, wide, keep_candidate=True)
+  progress['phase'] = 'layer_graph'
+  native, native_meta = layer_graph(onnx.load(original), False)
+  data, extra = layer_graph(onnx.load(graph), True)
+  require((hashlib.sha256(native).hexdigest(), hashlib.sha256(data).hexdigest()) == LAYER_SHAS
+          and all(a['shape'] == b['shape'] for a, b in zip(native_meta, extra[:len(NATIVE_TAPS)], strict=True)),
+          'Changed trace graph')
+  rows = {key: {} for key in samples}
+  cpu_peaks = [[0., 0.] for _ in NATIVE_TAPS]
+  gpu_peaks = [[0., 0.] for _ in TAPS]
+  points = []
+  progress['phase'] = 'layer_cpu'
+  with ExitStack() as stack:
+    a, b = stack.enter_context(sealed_file(native)), stack.enter_context(sealed_file(data))
+    traced, traced_wide = cpu_references(stack, a, b, progress)
+    for key, batch in samples.items():
+      for feeds, cpu_out, digest, wide_out in batch:
+        x, y = traced.run(feeds), traced_wide.run(feeds)
+        layer_row(rows[key], 'native_control', check_layers(x, native_meta, np.float16), cpu_out)
+        layer_row(rows[key], 'wide_control', check_layers(y, extra, np.float32), wide_out)
+        layer_errors(cpu_peaks, y, x, NATIVE_TAPS)
+        require(model_accuracy.input_digest(feeds) == digest, 'Changed layer input')
+        points.append((key, feeds, cpu_out, digest, y))
+  del native, x, y
+  def compact(peaks):
+    return [[float(f'{v:.7g}') for v in pair] for pair in peaks]
+  report = dict(status='layers_cpu_rejected', cases=8, columns=list(LAYER_COLUMNS), taps=list(TAPS), rows=rows,
+                cpu_runtime=progress['cpu_runtime'], total_cpu_sessions=4, graph_sha256=LAYER_SHAS[1],
+                archive_sha256=plan_sha, cpu_delta=compact(cpu_peaks) + [None] * (len(TAPS) - len(NATIVE_TAPS)),
+                engine_built=False, numerical_equivalence_verified=False)
+  # Extra FP16 outputs can change CPU rounding. Never treat a changed control as a clean localization.
+  if any(values[0] for row in rows.values() for values in row.values()):
+    return report
+  # A failed TensorRT build must not erase completed CPU measurements or imply GPU success.
+  progress['layer_cpu_only'] = dict(taps=report['taps'], cpu_delta=report['cpu_delta'],
+                                    controls={key: dict(row) for key, row in rows.items()})
+  progress['phase'] = 'layer_archive'
+  require(prepare_engine.digest(plan) == plan_sha, 'Archive changed')
+  saved = []
+  with layer_engine(plan, checked, pair['candidate']) as archive:
+    for key, feeds, cpu_out, digest, _ in points:
+      old = plain_sample(archive, feeds)
+      require(np.array_equal(old, plain_sample(archive, feeds)) and model_accuracy.input_digest(feeds) == digest,
+              'Unstable archive')
+      layer_row(rows[key], 'archive_vs_original', old, cpu_out)
+      saved.append(old)
+  progress['phase'] = 'layer_parse'
+  blob = bench_plan(data, trt, build, progress, layers=True)
+  progress['phase'] = 'layer_compare'
+  contract = dict(pair['candidate'], outputs=[*pair['candidate']['outputs'], *extra])
+  with sealed_file(blob) as path, layer_engine(path, checked, contract) as engine:
+    def read(feeds):
+      engine.load_inputs(feeds)
+      require(set(feeds) == set(engine.inputs) and all(np.array_equal(engine.host_input(k), v) for k, v in feeds.items()),
+              'Layer input mismatch')
+      result = engine.run_without_graph()
+      check_layers(result, extra, np.float32)
+      return result
+    for (key, feeds, cpu_out, digest, ref), old in zip(points, saved, strict=True):
+      first = {k: v.copy() for k, v in read(feeds).items()}
+      second = read(feeds)
+      require(all(np.array_equal(first[k], second[k]) for k in first) and model_accuracy.input_digest(feeds) == digest,
+              'Unstable layer replay')
+      layer_errors(gpu_peaks, first, ref, TAPS)
+      out = first['outputs'][0]
+      for label, target in zip(LAYER_PAIRS[3:], (cpu_out, old, ref['outputs'][0]), strict=True):
+        layer_row(rows[key], label, out, target)
+  report.update(status='layers_measured', engine_built=True, plan_sha256=hashlib.sha256(blob).hexdigest(),
+                gpu_delta=compact(gpu_peaks))
+  return report
+
+
+def verify_layers(result):
+  def valid(v):
+    return type(v) in (float, int) and math.isfinite(v) and v >= 0
+  built = result.get('status') == 'layers_measured'
+  require((built or result.get('status') == 'layers_cpu_rejected') and result.get('engine_built') is built
+          and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
+          and result.get('total_cpu_sessions') == 4 and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
+          and result.get('graph_sha256') == LAYER_SHAS[1] and result.get('archive_sha256') == FP32_SHA
+          and result.get('columns') == list(LAYER_COLUMNS) and result.get('taps') == list(TAPS)
+          and set(result.get('rows', {})) == set(L2_BASELINES), 'Incomplete layer report')
+  digest = result.get('plan_sha256')
+  require((built and isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest))
+          or (not built and 'plan_sha256' not in result and 'gpu_delta' not in result), 'Invalid trace plan')
+  for key in (('cpu_delta', 'gpu_delta') if built else ('cpu_delta',)):
+    values = result.get(key)
+    require(isinstance(values, list) and len(values) == len(TAPS), 'Invalid layer count')
+    for name, p in zip(TAPS, values, strict=True):
+      if key == 'cpu_delta' and name not in NATIVE_TAPS:
+        require(p is None, 'Unobserved native tensor')
+      else:
+        require(isinstance(p, list) and len(p) == 2 and all(valid(v) for v in p) and p[1] <= p[0], 'Invalid layer errors')
+  changed = False
+  for row in result['rows'].values():
+    require(set(row) == set(LAYER_PAIRS if built else LAYER_PAIRS[:2]), 'Missing layer control')
+    for key, values in row.items():
+      require(isinstance(values, list) and len(values) == 6 and all(valid(v) and v <= 131008 for v in values[1:]),
+              'Invalid layer peaks')
+      counts = [n for n, v in zip((117, 947, 512, 990, 10), values[1:], strict=True) if v > LIMIT]
+      require(type(values[0]) is int and len(counts) <= values[0] <= 8 * sum(counts), 'Invalid layer counts')
+      changed |= key in LAYER_PAIRS[:2] and bool(values[0])
+  require(changed != built, 'Invalid layer CPU gate')
+  return result
+
+
 def l2_plan(data, trt, build, progress):
+  return bench_plan(data, trt, build, progress, layers=False)
+
+
+def bench_plan(data, trt, build, progress, *, layers):
   from openpilot.tools.jetson.nexo_n16_trt_memory import _BoundedBuilder
-  require(hashlib.sha256(data).hexdigest() == L2_SHA and trt.__version__ == '10.3.0' and build.network_flags() == 0,
-          'Unexpected L2 parser input or runtime')
+  pin = LAYER_SHAS[1] if layers else L2_SHA
+  require(hashlib.sha256(data).hexdigest() == pin and trt.__version__ == '10.3.0' and build.network_flags() == 0,
+          'Unexpected parser input or runtime')
   logger = trt.Logger(trt.Logger.WARNING)
   trt.init_libnvinfer_plugins(logger, '')
   builder = _BoundedBuilder(trt.Builder(logger), trt, 1024 << 20)
   network = builder.create_network(build.network_flags())
   parser = trt.OnnxParser(network, logger)
-  require(parser.parse(data), 'TensorRT L2 parse failed')
+  require(parser.parse(data), 'TensorRT parse failed')
   config = builder.create_builder_config()
-  build.configure_precision(config, True)
-  config.builder_optimization_level = 5
+  build.configure_precision(config, not layers)
+  if layers:
+    config.clear_flag(trt.BuilderFlag.TF32)
+    require(not config.get_flag(trt.BuilderFlag.TF32), 'TF32 active')
+  level = 3 if layers else 5
+  config.builder_optimization_level = level
   pool = trt.MemoryPoolType.WORKSPACE
   config.set_memory_pool_limit(pool, 2510951219)
-  require(config.get_flag(trt.BuilderFlag.FP16) and config.builder_optimization_level == 5
+  require(config.get_flag(trt.BuilderFlag.FP16) == (not layers) and config.builder_optimization_level == level
           and config.get_memory_pool_limit(pool) == 2510951219, 'Builder profile rejected')
-  progress['phase'] = 'l2_precision'
-  constrain_l2(network, config, trt)
-  progress['phase'] = 'l2_build'
+  if not layers:
+    progress['phase'] = 'l2_precision'
+    constrain_l2(network, config, trt)
+  progress['phase'] = 'layer_build' if layers else 'l2_build'
   plan = builder.build_serialized_network(network, config)
-  require(plan is not None, 'TensorRT L2 build failed')
+  require(plan is not None, 'TensorRT build failed')
   progress['engine_built'] = True
-  require(0 < memoryview(plan).nbytes <= 256 << 20, 'Unexpected L2 plan size')
+  require(0 < memoryview(plan).nbytes <= 256 << 20, 'Unexpected plan size')
   return bytes(plan)
 
 
-def l2_references(spec, contract, original, adapted):
+def l2_references(spec, contract, original, adapted, *, keep_candidate=False):
   import numpy as np
   from openpilot.tools.jetson import model_accuracy as accuracy
   samples = {}
@@ -616,7 +822,7 @@ def l2_references(spec, contract, original, adapted):
       inputs.update(digest.encode())
       outputs.update(cpu.tobytes())
       errors[key] = max(errors.get(key, 0.), float(np.max(np.abs(cpu.astype(np.float64) - wide))))
-      samples[key].append((feeds, cpu, digest))
+      samples[key].append((feeds, cpu, digest, wide) if keep_candidate else (feeds, cpu, digest))
     require(inputs.hexdigest() == pin and outputs.hexdigest() == L2_BASELINES[key], 'Changed Jetson baseline: ' + key)
   return samples, errors
 
@@ -700,6 +906,8 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
     require(name == TRIAL and plan_sha == LEVEL5_SHA, 'Expected retained level 5 baseline')
     progress['phase'] = 'l2_graph'
     data = l2_graph(expected_graph)
+  elif trace == LAYERS:
+    require(name == FP32 and plan_sha == FP32_SHA, 'Unexpected layer profile')
   elif trace:
     progress['phase'] = 'policy_reference'
     before = sys.path.copy()
@@ -720,6 +928,10 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
   prepare_engine.runtime_preflight(marker, sys.version_info[:2], platform.machine(), trt.__version__)
   require(build.device_tag() == 'Orin-sm87', 'Device mismatch')
   checked = trt_observation.engine_class(engine)
+  if trace == LAYERS:
+    result = layer_trial(spec, pair, original, identity, trt, build, checked, progress)
+    require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Layer baseline changed')
+    return result
   if trace == L2:
     result = l2_trial(spec, pair, original, data, trt, build, checked, progress)
     require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Baseline changed during L2 trial')
@@ -767,7 +979,9 @@ def worker(parent, release, out, compare):
   os.environ.update(CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
   progress = {'phase': 'imports'}
   try:
-    if compare == HEADS:
+    if compare == LAYERS:
+      report = validate(release, progress, FP32, artifacts(ROOT, FP32), trace=LAYERS)
+    elif compare == HEADS:
       report = trace_heads(release, progress)
     elif compare == L2:
       report = validate(release, progress, trace=L2)
@@ -777,8 +991,10 @@ def worker(parent, release, out, compare):
       report = compare_precision(release, progress) if compare else validate(release, progress)
   except Exception as exc:
     report = failure(exc, progress['phase'])
-    if compare == L2:
+    if compare in (L2, LAYERS):
       report['engine_built'] = progress.get('engine_built', False)
+    if compare == LAYERS and 'layer_cpu_only' in progress:
+      report.update(layer_cpu_only=progress['layer_cpu_only'], numerical_equivalence_verified=False)
     if 'cpu_runtime' in progress:
       report['cpu_runtime'] = progress['cpu_runtime']
     if 'profile' in progress:
@@ -936,6 +1152,8 @@ def verify_l2(result):
 
 
 def verify_result(result, compare=False):
+  if compare == LAYERS and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_layers(result)
   if compare == HEADS and isinstance(result, dict) and result.get('status') != 'aborted':
     return verify_heads(result)
   if compare == L2 and isinstance(result, dict) and result.get('status') != 'aborted':
@@ -995,7 +1213,7 @@ def client(compare=False):
   probe.guard()
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
-  mode = compare if compare in (TRACE, HYBRID, L2, HEADS) else bool(compare)
+  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, LAYERS) else bool(compare)
   source = Path(__file__).read_text().split('\ndef client(', 1)[0] + f'\nhost_main({mode!r})\n'
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
@@ -1016,9 +1234,12 @@ def main():
   modes.add_argument('--check-hybrid', action='store_true', help='Measure GPU vision with original CPU policy and history probes')
   modes.add_argument('--test-l2-fp32', action='store_true', help='CPU gate, then one temporary RAM-only TensorRT L2 trial')
   modes.add_argument('--trace-heads', action='store_true', help='Replay vision and policy from retained FP32 hidden values')
+  modes.add_argument('--trace-layers', action='store_true', help='CPU controls and one RAM-only FP32 plan with 16 added outputs')
   args = parser.parse_args()
   compare = args.compare_precision
-  if args.trace_heads:
+  if args.trace_layers:
+    compare = LAYERS
+  elif args.trace_heads:
     compare = HEADS
   elif args.test_l2_fp32:
     compare = L2
@@ -1030,13 +1251,13 @@ def main():
     report = client(compare)
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  trial = compare if compare in (HYBRID, TRACE, L2, HEADS) else ('precision_comparison' if compare else TRIAL)
+  trial = compare if compare in (HYBRID, TRACE, L2, HEADS, LAYERS) else ('precision_comparison' if compare else TRIAL)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
-                engine_built=report.get('engine_built') if compare == L2 else False, driving_approved=False,
+                engine_built=report.get('engine_built') if compare in (L2, LAYERS) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured', TRACE: 'policy_measured',
-              True: 'precision_measured', False: 'synthetic_passed'}[compare]
+  expected = {LAYERS: 'layers_measured', HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured',
+              TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
   return int(report['status'] != expected)
 
 
