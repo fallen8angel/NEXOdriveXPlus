@@ -3054,6 +3054,9 @@ BALANCED_TAILS = {
 BALANCED_PATHS = (*BALANCED_TAILS, 'native2')
 
 
+USB_SPACED = False
+SPACED_PATHS = ('view_pair', 'view_spaced', 'native_screened')
+COPY_GAP_MS = 5
 USB_PAIRED = False
 PAIRED_SHA = 'fa5e5e10836310d6f010b250d0edf15185b37d8c625b8edb57ec071452c65f33'
 PAIRED_BYTES = 1708032
@@ -3240,6 +3243,9 @@ def cadence_trial(spec, original, contract, identity, vendor, build, progress, *
     progress['phase'] = 'cadence_partitions'
     prefix, tails = cadence_parts(onnx.load(graph), files)
     cadence_controls(prefix, tails, samples, progress)
+    if USB_SPACED:
+      progress['phase'] = 'arm_partitions'
+      tails['native_screened'] = arm_files(cpu_execution_graph(original, options, samples), files)
     if not USB_PAIRED and (not USB_BALANCED or USB_BRIDGE):
       arm_model = cpu_execution_graph(original, options, samples)
       for key in (('arm_control', 'arm_first') if USB_BRIDGE else ('arm_control',)):
@@ -3296,9 +3302,14 @@ def usb_tag(secret, kind, seq, payload):
 
 class PairedUSB:
   """Two independent JLNK streams for a single synthetic feedback loop. Never enqueue a second inference."""
-  def __init__(self, links, count):
+  def __init__(self, links, count, *, gap_ms=0):
     require(len(links) == 2 and links[0].sock is not links[1].sock, 'Expected two TCP streams')
+    require(gap_ms in (0, COPY_GAP_MS), 'Unsupported copy spacing')
+    self.gap_ms = gap_ms
     self.links = links
+    self.lane_start = self.lane_last = None
+    self.gap_range = [float('inf'), 0.]
+    self.both_retrans = 0
     self.count = count
     self.next_rx = [2, 2]
     self.pending = {}
@@ -3313,6 +3324,12 @@ class PairedUSB:
       return
     require(2 <= seq <= self.count+1 and len(payload) <= 8192, 'Oversized paired frame')
     for lane, link in enumerate(self.links):
+      # Separate bursts on the shared NCM interface. No thread, delayed task or second state update.
+      if lane and self.gap_ms:
+        since = time.perf_counter_ns()
+        time.sleep(self.gap_ms / 1000)
+        gap = (time.perf_counter_ns()-since)*1e-6
+        self.gap_range = [min(gap, self.gap_range[0]), max(gap, self.gap_range[1])]
       usb_send(link, secret + b'pair' + bytes([lane]), kind, seq, payload, timeout=.02)
     self.last_send = dict(bytes_written=sum(link.last_send['bytes_written'] for link in self.links))
 
@@ -3352,9 +3369,26 @@ class PairedUSB:
     require(self.next_rx == [seq, seq], 'Incomplete paired replay')
     return usb_receive(self.links[0], secret, kind, seq, maximum)
 
+  def sample_lanes(self):
+    now = tuple(tcp_retrans(link) for link in self.links)
+    if self.lane_start is None:
+      self.lane_start = now
+    else:
+      delta = [a-b for a, b in zip(now, self.lane_last, strict=True)]
+      require(min(delta) >= 0, 'TCP counter reset')
+      self.both_retrans += int(all(delta))
+    self.lane_last = now
+    return sum(now)
+
   def summary(self):
     require(not self.pending and self.next_rx == [self.count+2]*2, 'Missing paired copies')
-    return dict(secondary_first=self.secondary_first, max_pending=self.max_pending, copies_verified=self.count)
+    result = dict(secondary_first=self.secondary_first, max_pending=self.max_pending, copies_verified=self.count)
+    if self.lane_start is not None:
+      totals = [a-b for a, b in zip(self.lane_last, self.lane_start, strict=True)]
+      result.update(lane_retrans=totals, both_retrans_intervals=self.both_retrans, gap_ms=self.gap_ms)
+    if self.gap_ms:
+      result['copy_wait_range_ms'] = [round(v, 6) for v in self.gap_range]
+    return result
 
 
 def usb_send(link, secret, kind, seq, payload, *, timeout=1):
@@ -3528,7 +3562,7 @@ def tcp_retrans(link):
   import socket
   import struct
   if hasattr(link, 'paired_receive'):
-    return sum(tcp_retrans(lane) for lane in link.links)
+    return link.sample_lanes()
   info = link.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
   require(len(info) == 104, 'Missing TCP retransmit counters')
   return struct.unpack_from('=I', info, 100)[0]
@@ -3595,12 +3629,14 @@ def usb_serve(link, secret, spec, run, frames, restore):
     actual = run(image, packed)
     hidden = actual[spec.output_slices['hidden_state']]
     results.append(actual)
+    service_ns = time.perf_counter_ns()-start
     if USB_BRIDGE:
-      response = bridge_reply(actual, time.perf_counter_ns()-start, tcp_retrans(link)-initial_tx)
+      response = bridge_reply(actual, service_ns, tcp_retrans(link)-initial_tx)
     else:
       response = actual.astype(np.float32).tobytes()
     usb_send(link, secret, Msg.INFER_RESP, i+1, response)
-    durations.append((time.perf_counter_ns()-start)*1e-6)
+    # Exclude the deliberate second write delay from service, but never from the client deadline.
+    durations.append((service_ns if USB_SPACED else time.perf_counter_ns()-start)*1e-6)
   if USB_BRIDGE:
     # Receipt makes even the last response's retransmits observable, outside the timed interval.
     require(usb_receive(link, secret, Msg.INFER_REQ, count+2, 3) == b'end', 'Missing bridge receipt')
@@ -3643,7 +3679,8 @@ def usb_listener(key):
     listener.close()
     ncm.require_usb_route(iface, host, peer, host=True)
     links = [peers[k] for k in sorted(peers)]
-    yield (PairedUSB(links, usb_count(True)) if paired else links[0]), secret
+    gap = COPY_GAP_MS if USB_SPACED and key != 'view_pair' else 0
+    yield (PairedUSB(links, usb_count(True), gap_ms=gap) if paired else links[0]), secret
     require(socket.if_nametoindex(iface) == index, 'USB link changed')
     ncm.require_usb_route(iface, host, peer, host=True)
 
@@ -3682,6 +3719,11 @@ def usb_compare(spec, frames, ref, runs, records, name, thread_control=None):
     for key, results in runs.items():
       record = records[key]
       layer_row(record, name, results[i], expected)
+      if key == 'native_screened' and name == 'original':
+        screen = record['screen']
+        screen.setdefault('first_byte_drift', 0)
+        if results[i].tobytes() != expected.tobytes() and not screen['first_byte_drift']:
+          screen['first_byte_drift'] = i+1
       if USB_BALANCED and i == FRAMES:
         record[name + '_first_window'] = record[name][0]
       if record[name][0]:
@@ -3738,6 +3780,85 @@ def screen_native(path, samples, progress):
   return selected, scores
 
 
+# Thread-sensitive FP32 intermediates were observed between the first and third residual blocks.
+# Each file is an exact cut from the pinned CPU execution graph, held only in a sealed memfd.
+ARM_CHAIN = (
+  ('armfirst', 4, '5e016579f730febb459e2efe92f745343b9c5b877b41126a3c2cb9ea54583e8d'),
+  ('armmid', 2, '1ac33028ec99705f47bdc668d9d4a6be460fbf9d242277a1657207a7b5f8ad80'),
+  ('armlate', 6, 'e84e90c5e342e6dedfb2f31d1bbd04efd242208ec8516fc8c13a7488de61e58d'),
+  ('armheads', 2, '14b3e574ffd73c0ac9ec737487f5532f65eb1b6547b07a3ea7a7538c57d86fbc'),
+)
+
+
+def arm_files(model, stack):
+  from onnx import TensorProto, helper
+  require(hashlib.sha256(model.SerializeToString()).hexdigest() == ARM_EXPORT, 'Unverified CPU graph')
+  g = model.graph
+  a, b, c = (helper.make_tensor_value_info('InsertedPrecisionFreeCast_vision/' + name, TensorProto.FLOAT, shape)
+             for name, shape in (('add_1', (1, 64, 32, 64)), ('add_3', (1, 128, 16, 32)), ('view', (1, 1024))))
+  cuts = ((g.input[:2], [a]), ([a], [b]), ([b], [c]), ([c, *g.input[2:]], g.output))
+  return [stack.enter_context(sealed_file(cut_stage(model, name, inputs, outputs, pin)))
+          for (name, _, pin), (inputs, outputs) in zip(ARM_CHAIN, cuts, strict=True)]
+
+
+def arm_chain(paths):
+  import numpy as np
+  import onnxruntime as ort
+  from types import SimpleNamespace
+  require(ort.__version__ == '1.23.2', 'Unverified ORT')
+  chain = []
+  for path, (_, threads, _) in zip(paths, ARM_CHAIN, strict=True):
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads, opts.inter_op_num_threads = threads, 1
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
+    s = ort.InferenceSession(str(path), sess_options=opts, providers=['CPUExecutionProvider'])
+    require(s.get_providers() == ['CPUExecutionProvider'] and len(s.get_outputs()) == 1, 'Invalid ARM chain')
+    chain.append((s, [v.name for v in s.get_inputs()], s.get_outputs()[0].name))
+  durations = [[] for _ in chain]
+  def run(feeds):
+    values = feeds.copy()
+    for (session, names, out), row in zip(chain, durations, strict=True):
+      start = time.perf_counter_ns()
+      values[out], = session.run([out], {k: values[k] for k in names})
+      row.append((time.perf_counter_ns()-start)*1e-6)
+      require(np.isfinite(values[out]).all(), 'Invalid ARM intermediate')
+    return {'outputs': values['outputs']}
+  return SimpleNamespace(run=run, durations=durations)
+
+
+def qualify_chain(spec, paths, original, samples, frames, progress):
+  """First 24 photo inputs include the previously missed 16th request. Never supply reference state to the candidate."""
+  import numpy as np
+  from openpilot.tools.jetson.model_accuracy import input_digest
+  require(len(frames) >= 24, 'Missing recurrent controls')
+  progress['phase'] = 'arm_chain_screen'
+  baseline = native_session(original, NATIVE_PROFILES[0])
+  candidate = arm_chain(paths)
+  evidence = dict(fixed_exact=0, photo_exact=0, selected='native2')
+  for batch in samples.values():
+    for feeds, expected, digest, _ in batch:
+      actual = snapshot(candidate.run(feeds))
+      require(input_digest(feeds) == digest, 'Changed chain inputs')
+      if actual.tobytes() != expected.tobytes():
+        return baseline, evidence
+      evidence['fixed_exact'] += 1
+  require(evidence['fixed_exact'] == 24, 'Incomplete fixed controls')
+  reference = usb_runner(spec, baseline, None, 'native2')
+  trial = usb_runner(spec, candidate, None, 'native2')
+  left, right = np.zeros((2, 512), np.float32)
+  for i, raw in enumerate(frames[:24]):
+    image = np.frombuffer(raw, np.uint8).reshape(spec.warped_shape)
+    expected = reference(image, usb_controls(i, left))
+    actual = trial(image, usb_controls(i, right))
+    if actual.tobytes() != expected.tobytes():
+      return baseline, evidence
+    left, right = (v[spec.output_slices['hidden_state']] for v in (expected, actual))
+    evidence['photo_exact'] += 1
+  evidence['selected'] = 'arm_chain'
+  return candidate, evidence
+
+
 def usb_paths(spec, gpu, tails, original, graph, samples, progress):
   from contextlib import ExitStack
   from openpilot.tools.jetson import model_accuracy
@@ -3745,10 +3866,12 @@ def usb_paths(spec, gpu, tails, original, graph, samples, progress):
   for key in USB_PATHS:
     progress['phase'] = 'prepare_' + key
     with ExitStack() as stack:
-      native = key in ('native2', 'native4', 'native_checked')
-      compute = 'view' if key == 'view_pair' else key
+      native = key in ('native2', 'native4', 'native_checked', 'native_screened')
+      compute = 'view' if key in ('view_pair', 'view_spaced') else 'native2' if key == 'native_screened' else key
       path = original if native else tails[compute]
-      if key == 'native_checked':
+      if key == 'native_screened':
+        session, screen = qualify_chain(spec, tails[key], original, samples, frames, progress)
+      elif key == 'native_checked':
         chosen, scores = screen_native(path, samples, progress)
         session = native_session(path, NATIVE_PROFILES[chosen])
       elif key == 'view' or USB_BALANCED:
@@ -3761,13 +3884,16 @@ def usb_paths(spec, gpu, tails, original, graph, samples, progress):
           for feeds, baseline, digest, wide in batch:
             actual = snapshot(session.run(feeds))
             require(model_accuracy.input_digest(feeds) == digest, 'Changed native input')
-            if key == 'native_checked':
+            if key in ('native_checked', 'native_screened'):
               require(actual.tobytes() == baseline.tobytes(), 'Selected session changed on reload')
             layer_row(fixed, 'original', actual, baseline)
             layer_row(fixed, 'wide', actual, wide)
       else:
         fixed = cadence_static(samples, gpu, session, compute)
       progress['phase'] = 'wire_' + key
+      if key == 'native_screened' and screen['selected'] == 'arm_chain':
+        for row in session.durations:
+          row.clear()
       run = usb_runner(spec, session, gpu, compute)
       with usb_decode() as restore, usb_listener(key) as (link, secret):
         outputs, service = usb_serve(link, secret, spec, run, frames, restore)
@@ -3775,10 +3901,15 @@ def usb_paths(spec, gpu, tails, original, graph, samples, progress):
       records[key] = dict(static_original=fixed['original'], static_wide=fixed['wide'], service_ms=service)
       if key == 'native_checked':
         records[key].update(profile_index=chosen, profile_scores=scores)
+      if key == 'native_screened':
+        records[key]['screen'] = screen
+        if screen['selected'] == 'arm_chain':
+          screen['stages_ms'] = [timing_summary(row[1:], count=usb_count(True)) for row in session.durations]
       if USB_PAIRED and key in DUAL_PATHS:
         records[key]['request_pair'] = link.summary()
-      if key == 'view_pair':
-        require(all(a.tobytes() == b.tobytes() for a, b in zip(outputs, runs['view'], strict=True)), 'Paired inference drift')
+      if key == ('view_spaced' if USB_SPACED else 'view_pair'):
+        control = runs['view_pair' if USB_SPACED else 'view']
+        require(all(a.tobytes() == b.tobytes() for a, b in zip(outputs, control, strict=True)), 'Paired inference drift')
         records[key]['same_outputs'] = True
       del run, session
   for name, path in (('original', original), ('wide', graph)):
@@ -3886,9 +4017,29 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
   return result
 
 
-def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=False):
+def gadget_counts():
+  """Read outside timed inference. These counters include other traffic on usb0."""
+  from openpilot.tools.nexo_usb import probe
+  counts = {}
+  for key in ('tx_dropped', 'rx_dropped', 'tx_errors', 'rx_errors'):
+    value = probe.read(probe.NET / 'usb0/statistics' / key)
+    if value and value.isdecimal():
+      counts[key] = int(value)
+  try:
+    counts.update(probe.uether_stats())
+  except (OSError, RuntimeError, ValueError):
+    pass
+  return counts
+
+
+def gadget_delta(before, after):
+  return {k: after[k]-before[k] if k in after and k in before and after[k] >= before[k] else None
+          for k in ('tx_dropped', 'rx_dropped', 'tx_errors', 'rx_errors', 'tx_pkts_rcvd', 'tx_throttle')}
+
+
+def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=False, spaced=False):
   from contextlib import ExitStack
-  paths = PAIRED_PATHS if paired else BRIDGE_PATHS if bridge else BALANCED_PATHS if balanced else USB_PATHS
+  paths = SPACED_PATHS if spaced else PAIRED_PATHS if paired else BRIDGE_PATHS if bridge else BALANCED_PATHS if balanced else USB_PATHS
   import socket
   from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
   from openpilot.tools.nexo_usb import probe
@@ -3916,7 +4067,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
       if result.get('status') == 'aborted':
         return result
       require(len(timings) == len(paths), 'Incomplete USB trial')
-      return verify_usb(result, timings, balanced=balanced, bridge=bridge, paired=paired)
+      return verify_usb(result, timings, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
     parts = line.split()
     line.clear()
     require(len(parts) == 4 and parts[0] == b'NEXO1' and len(timings) < len(paths), 'Unexpected SSH handshake')
@@ -3927,7 +4078,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     require(1024 <= port <= 65535 and port not in (ncm.PORT, 7000), 'Unexpected USB test port')
     probe.require_usb_route('usb0')
     print(f'NEXO USB: {key} (1 + {usb_count(balanced)})', file=sys.stderr, flush=True)
-    dual = paired and key in DUAL_PATHS
+    dual = spaced or (paired and key in DUAL_PATHS)
     with ExitStack() as sockets:
       peers = {}
       for _ in range(2 if dual else 1):
@@ -3938,16 +4089,21 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
         require(sock.getsockname()[0] == probe.COMMA and sock.getpeername() == (probe.JETSON, port), 'USB endpoints changed')
         peers[sock.getsockname()[1]] = ncm.JetlinkNcmTcpTransport(sock)
       links = [peers[k] for k in sorted(peers)]
-      link = PairedUSB(links, usb_count(True)) if dual else links[0]
+      gap = COPY_GAP_MS if spaced and key != 'view_pair' else 0
+      link = PairedUSB(links, usb_count(True), gap_ms=gap) if dual else links[0]
       probe.require_usb_route('usb0')
+      if spaced:
+        before = gadget_counts()
       try:
         timings[key] = usb_stream(link, secret, planes, check, balanced=balanced, bridge=bridge, reuse_motion=paired)
+        if spaced:
+          timings[key]['usb0_delta'] = gadget_delta(before, gadget_counts())
       except OSError as exc:
         raise RuntimeError(f'USB exchange failed for {key}: {type(exc).__name__}') from exc
     probe.require_usb_route('usb0')
 
 
-def verify_usb(result, timings, *, balanced=False, bridge=False, paired=False):
+def verify_usb(result, timings, *, balanced=False, bridge=False, paired=False, spaced=False):
   count = usb_count(balanced)
   paths, prefix, capacity = (BALANCED_PATHS, BALANCED_SHA, BALANCED_BYTES) if balanced else (USB_PATHS, STAGE_SHA, STAGE_BYTES)
   if bridge:
@@ -3956,6 +4112,9 @@ def verify_usb(result, timings, *, balanced=False, bridge=False, paired=False):
   if paired:
     require(bridge, 'Missing paired control')
     paths, prefix, capacity = PAIRED_PATHS, PAIRED_SHA, PAIRED_BYTES
+  if spaced:
+    require(paired, 'Spacing requires paired control')
+    paths = SPACED_PATHS
   pin = result.get('plan_sha256')
   require(isinstance(pin, str) and len(pin) == 64 and all(c in '0123456789abcdef' for c in pin)
           and result.get('status') == 'usb_measured' and result.get('frames') == count+1 and result.get('cases') == 24
@@ -3996,12 +4155,29 @@ def verify_usb(result, timings, *, balanced=False, bridge=False, paired=False):
               and trace['worst']['total_ms'] == data['worst_ms']['total'] and len(trace['slowest']) == min(data['misses'], 3)
               and 0 <= trace['late_with_retrans'] <= data['misses'] and 0 <= trace['late_outside_service_50ms'] <= data['misses'],
               'Invalid bridge timing')
-    if paired and k in DUAL_PATHS:
+    if spaced or (paired and k in DUAL_PATHS):
       for stats in (path['request_pair'], data['response_pair']):
         require(stats['copies_verified'] == count and 1 <= stats['max_pending'] <= 20
                 and 0 <= stats['secondary_first'] <= count, 'Incomplete paired trace')
+        if spaced:
+          lanes, both = stats['lane_retrans'], stats['both_retrans_intervals']
+          require(stats['gap_ms'] == (0 if k == 'view_pair' else COPY_GAP_MS) and len(lanes) == 2
+                  and all(type(n) is int and n >= 0 for n in lanes) and type(both) is int and 0 <= both <= min(*lanes, count+1),
+                  'Invalid paired retransmissions')
       require(data['request_bytes'][2] <= 2*(8192+70), 'Unbounded paired traffic')
-    if paired and k == 'view_pair':
+    if spaced and k == 'native_screened':
+      screen = path['screen']
+      fixed, photo, drift = (screen[name] for name in ('fixed_exact', 'photo_exact', 'first_byte_drift'))
+      require(all(type(n) is int for n in (fixed, photo, drift)) and 0 <= fixed <= 24 and 0 <= photo <= 24
+              and (fixed == 24 or not photo) and 0 <= drift <= count+1 and not any(path['static_original'])
+              and (not path['original'][0] or 0 < drift <= path['original_first']), 'Invalid native replay')
+      if fixed == photo == 24:
+        stages = screen['stages_ms']
+        require(screen['selected'] == 'arm_chain' and len(stages) == len(ARM_CHAIN) and
+                all(len(t) == 3 and all(valid_peak(v) for v in t) and 0 < t[0] <= t[1] <= t[2] for t in stages), 'Invalid stage timing')
+      else:
+        require(screen['selected'] == 'native2' and 'stages_ms' not in screen, 'Rejected ARM chain used')
+    if paired and k == ('view_spaced' if spaced else 'view_pair'):
       require(path.get('same_outputs') is True, 'Missing paired parity')
     if paired and k == 'native_checked':
       scores, chosen = path['profile_scores'], path['profile_index']
@@ -4012,16 +4188,18 @@ def verify_usb(result, timings, *, balanced=False, bridge=False, paired=False):
       path['selected_profile'] = NATIVE_PROFILES[chosen]
     path['usb'] = data
   if paired:
-    result['paired_minus_single'] = paired_comparison(result['paths'])
+    result['spaced_minus_immediate' if spaced else 'paired_minus_single'] = paired_comparison(result['paths'], spaced=spaced)
   return result
 
 
-def paired_comparison(paths):
-  single, dual = paths['view'], paths['view_pair']
+def paired_comparison(paths, *, spaced=False):
+  single, dual = (paths['view_pair'], paths['view_spaced']) if spaced else (paths['view'], paths['view_pair'])
   for k in ('original', 'wide', 'static_original', 'static_wide', 'original_first_window', 'wide_first_window'):
     require(single[k] == dual[k], 'Inconsistent paired accuracy')
   for row in paths.values():
     u = row['usb']
+    if spaced and 'screen' in row:
+      row['sample_byte_identical'] = row['screen']['first_byte_drift'] == 0
     row['sample_checks'] = dict(original_within_limit=row['original'][0] == row['static_original'][0] == 0,
                                 steady_deadlines_met=u['misses'] == u['skipped'] == 0, first_deadline_met=not u['first_missed'])
   a, b = single['usb'], dual['usb']
@@ -4061,7 +4239,7 @@ def verify_cadence(result):
   return result
 
 
-def pool_source(*, cadence=False, usb=False, balanced=False, bridge=False, paired=False):
+def pool_source(*, cadence=False, usb=False, balanced=False, bridge=False, paired=False, spaced=False):
   """Ship only the pooled trial and its normal build supervisor, below the SSH argument limit."""
   import inspect
   preamble, boundary, _ = Path(__file__).read_text().partition('\ndef recurrent(')
@@ -4086,9 +4264,14 @@ def pool_source(*, cadence=False, usb=False, balanced=False, bridge=False, paire
     profile.update(USB_PAIRED=True, STAGE_SHA=PAIRED_SHA, STAGE_BYTES=PAIRED_BYTES, USB_PATHS=PAIRED_PATHS,
                    STAGE_SHAPES=PAIRED_SHAPES,
                    STAGE_TAILS={k: BRIDGE_TAILS[k] for k in ('view', 'block6')})
+  if spaced:
+    require(paired, 'Spacing requires two streams')
+    profile.update(USB_SPACED=True, USB_PATHS=SPACED_PATHS)
+    preamble += f'ARM_CHAIN = {ARM_CHAIN!r}\n'
+    functions += (arm_files, arm_chain, qualify_chain)
   if cadence or usb:
     for name in ('ARM_EXPORT', 'STAGE_SHA', 'STAGE_SHAPES', 'STAGE_TAILS', 'ARM_STEM_SHA', 'ARM_TAP',
-                 'STAGE_BYTES', 'USB_BALANCED', 'USB_BRIDGE', 'USB_PAIRED'):
+                 'STAGE_BYTES', 'USB_BALANCED', 'USB_BRIDGE', 'USB_PAIRED', 'USB_SPACED', 'COPY_GAP_MS'):
       preamble += f'{name} = {profile.get(name, globals()[name])!r}\n'
     functions += (cpu_execution_graph, tail_input, cadence_parts, cadence_controls, cadence_static, cadence_sequence, cadence_trial)
   if usb:
@@ -4097,7 +4280,7 @@ def pool_source(*, cadence=False, usb=False, balanced=False, bridge=False, paire
     if bridge:
       functions += (tcp_retrans, bridge_state, bridge_reply)
     if paired:
-      preamble += f'DUAL_PATHS = {DUAL_PATHS!r}\nNATIVE_PROFILES = {NATIVE_PROFILES!r}\n'
+      preamble += f'DUAL_PATHS = {SPACED_PATHS if spaced else DUAL_PATHS!r}\nNATIVE_PROFILES = {NATIVE_PROFILES!r}\n'
       functions += (PairedUSB, native_session, screen_native)
     functions += (motion_xor, usb_count, usb_tag, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve, usb_interface, usb_listener,
                   usb_four_threads, usb_compare, usb_paths)
@@ -4261,7 +4444,7 @@ def verify_result(result, compare=False):
   return result
 
 
-def client(compare=False, *, read_pool=False, balanced=False, bridge=False, paired=False):
+def client(compare=False, *, read_pool=False, balanced=False, bridge=False, paired=False, spaced=False):
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
   from openpilot.tools.nexo_usb import probe
   probe.guard()
@@ -4272,7 +4455,7 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
     import zstandard  # noqa: F401
     from openpilot.tools.nexo_usb.inference import photo_planes
     planes = photo_planes(NATIVE_MODEL.parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg')
-    source = pool_source(usb=True, balanced=balanced, bridge=bridge, paired=paired)
+    source = pool_source(usb=True, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
   elif mode in (POOL, CADENCE):
     source = pool_source(cadence=mode == CADENCE)
   elif mode in (RESIDENT, MAPPED):
@@ -4284,7 +4467,10 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
   probe.guard()
   with probe.child(command) as peer:
     timeout = 530 + (HEADROOM_LIMIT_S if mode in (*RESERVE_MODES, *CPU_MODES) else 0)
-    result = usb_exchange(peer, planes, timeout, balanced=balanced, bridge=bridge, paired=paired) if mode == USB else probe.read_peer(peer, timeout=timeout)
+    if mode == USB:
+      result = usb_exchange(peer, planes, timeout, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
+    else:
+      result = probe.read_peer(peer, timeout=timeout)
   probe.guard()
   probe.require_usb_route('usb0')
   return result if mode == USB else verify_result(result, compare)
@@ -4362,6 +4548,7 @@ def main():
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
   parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-usb-spaced', action='store_true', help='Compare staggered TCP copies and a screened ARM session chain')
   modes.add_argument('--test-usb-paired', action='store_true', help='Compare bounded redundant USB frames and exact native session profiles')
   modes.add_argument('--test-usb-bridge', action='store_true', help='Compare two ARM boundaries with lossless state reuse and TCP diagnostics')
   modes.add_argument('--test-usb-balanced', action='store_true', help='Test lossless motion blocks, two FP32 cuts and matched native USB replay')
@@ -4389,7 +4576,7 @@ def main():
   if args.read_nvmap_with_sudo and not (args.test_resident_nvmap or args.test_resident_lines):
     parser.error('--read-nvmap-with-sudo requires a resident experiment')
   compare = args.compare_precision
-  if args.test_usb_replay or args.test_usb_balanced or args.test_usb_bridge or args.test_usb_paired:
+  if args.test_usb_replay or args.test_usb_balanced or args.test_usb_bridge or args.test_usb_paired or args.test_usb_spaced:
     compare = USB
   elif args.test_vision_cadence:
     compare = CADENCE
@@ -4428,7 +4615,9 @@ def main():
   elif args.trace_policy:
     compare = TRACE
   try:
-    if args.test_usb_paired:
+    if args.test_usb_spaced:
+      report = client(compare, balanced=True, bridge=True, paired=True, spaced=True)
+    elif args.test_usb_paired:
       report = client(compare, balanced=True, bridge=True, paired=True)
     elif args.test_usb_bridge:
       report = client(compare, balanced=True, bridge=True)
@@ -4462,6 +4651,12 @@ def main():
     threads = dict.fromkeys(PAIRED_PATHS, 2)
     threads['native_checked'] = report.get('paths', {}).get('native_checked', {}).get('selected_profile', [None])[0]
     report.update(steady_frames=usb_count(True), threads=threads, codec='motion_hint_state_digest_fp16', native_profiles=NATIVE_PROFILES)
+  if args.test_usb_spaced:
+    trial = 'usb_spaced'
+    screen = report.get('paths', {}).get('native_screened', {}).get('screen', {})
+    threads = [t for _, t, _ in ARM_CHAIN] if screen.get('selected') == 'arm_chain' else 2 if screen else None
+    report.update(steady_frames=usb_count(True), threads=dict(view_pair=2, view_spaced=2, native_screened=threads),
+                  codec='motion_hint_state_digest_fp16', copy_gap_ms=COPY_GAP_MS)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
                 engine_built=report.get('engine_built') if compare in (L2, LINES_NOW, *LAYER_MODES) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False,

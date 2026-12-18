@@ -841,3 +841,32 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 6. sample_checks의 original_within_limit, steady_deadlines_met, first_deadline_met는 각각 두 입력군의 원본 대비 오차, 연속 기한, 첫 요청 기한 판정입니다. 세 항목이 참이어도 시험 입력에만 해당합니다. 운전 승인, 운영 엔진 게시, 실시간 카메라 및 HUD 동시 운용 검증 플래그는 열리지 않습니다.
 
 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/transport/base.py`(blob `9841a523ff4ff9957b9dd5d12dbe18bf83acf7ac`), `transport/tcp.py`(blob `28c2f0aa72ea2b24a11cccb62d2df26e10b5c071`), `server/backends/ort/worker.py`(blob `a8bc9962bc30f712bab5ddd415204b26c54f517b`)를 확인했습니다. 기존 NEXO Jetlink v2의 부분 수신 유지, TCP_NODELAY 및 sendmsg와 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 큐를 재사용합니다. 두 연결의 복사본 검증과 원본 CPU 세션 선별은 시험 도구 전용 구현입니다. MIT 고지, 원본 모델, 기존 TensorRT 캐시, 커널 설정과 운영 프로토콜은 유지합니다.
+
+## 이중 TCP 실측과 5ms 간격 전송 및 ARM 구간별 스레드 시험
+
+`6ccf79f9fbe63db18cee8b6e1e9cff53bef2238f`로 정지 사진을 이동시켜 실물 USB에서 순차 측정했습니다. 첫 요청은 별도로 측정했습니다. 오차는 독립된 2스레드 ARM 원본의 첫 요청 포함 281회 × 2,576개 출력 중 절대 차이 0.005를 넘은 원소 수입니다.
+
+| 경로 | 연속 280회 중앙값 / P99 / 최대(ms) | 기한 초과 / 건너뛴 주기 | 재전송 콤마 / Jetson | 원본 대비 초과 |
+|---|---:|---:|---:|---:|
+| view | 25.28 / 298.81 / 714.30 | 9 / 44 | 28 / 9 | 682,329 |
+| view_pair | 26.59 / 43.61 / 256.06 | 3 / 7 | 28 / 34 | 682,329 |
+| block6 | 42.44 / 68.98 / 318.22 | 6 / 16 | 24 / 12 | 682,331 |
+| native_checked | 77.89 / 84.30 / 87.60 | 280 / 280 | 0 / 1 | 3,741 |
+
+- view의 166번째 연속 요청에서 전체 714.302ms, 서비스 13.785ms, 교환 중 서비스 밖 693.866ms, 콤마 재전송 4회가 관측됐습니다. 기한을 넘긴 9회 중 8회에 재전송이 있었습니다. view_pair의 94번째 연속 요청은 전체 256.061ms, 서비스 13.569ms, 두 연결 합산 콤마 재전송 8회였습니다. 같은 시점의 재전송만으로는 USB 드라이버에서 손실한 위치나 각 연결별 지연 원인을 확정할 수 없습니다.
+- 두 view 경로의 입력과 출력은 각각 동일했습니다. 이중 전송 시 요청 중앙값은 2,022에서 4,044바이트로 증가했습니다. 첫 요청은 네 경로에서 83.66~138.18ms가 걸렸습니다. 긴 지연이 줄어도 정확도와 20Hz는 별개입니다.
+- 원본 3스레드 설정은 고정 입력 24건을 통과하고도 연속 사진 16번째 요청부터 오차가 발생했습니다. plan 최대 차이는 4였습니다. ARM64 에뮬레이션에서 같은 16번째 영상과 영으로 고정한 은닉 이력으로 ORT 1.23.2의 2·3스레드 중간값을 비교했습니다. 관측한 vision/conv2d_20의 FP32 차이 중 한 원소가 FP16으로 변환했을 때도 달랐고, 최종 475개가 허용치를 넘었습니다. 이 시험은 실제 누적 이력을 재현하지 않습니다. 해당 연산이 유일한 원인인지는 확인되지 않았습니다.
+
+### 분리된 시험대에서 실행
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --test-usb-spaced
+```
+
+1. view_pair는 연속 요청과 응답의 두 사본을 즉시 보내고 view_spaced는 첫 전송을 마친 뒤 두 번째 사본에 5ms 간격을 둡니다. 짧은 공통 손실 구간을 피할 수 있는지 확인하는 실험값입니다. 두 연결의 공통 정지나 장시간 손실은 남을 수 있습니다. 실제 대기는 copy_wait_range_ms로 남기며 왕복 시간에 포함됩니다. service_ms는 이번 모드에서 응답 준비 직전까지 측정합니다. 두 경로의 추론 결과가 단 한 바이트라도 다르면 중단합니다.
+2. spaced_minus_immediate는 간격 전송에서 즉시 전송 값을 뺀 결과입니다. request_pair는 Jetson 수신 통계와 Jetson이 보낸 응답의 재전송, usb.response_pair는 콤마 수신 통계와 콤마가 보낸 요청의 재전송을 기록합니다. lane_retrans는 각 측의 연결별 송신 카운터 증가량이며 첫 요청이 포함됩니다. both_retrans_intervals는 두 카운터가 함께 증가한 관측 구간 수입니다. 같은 패킷의 동시 손실을 의미하지 않습니다. usb0_delta는 경로별 시험 전후 인터페이스 전체 증감이므로 다른 통신도 포함하며 읽기 불가나 리셋은 null입니다.
+3. native_screened는 원본 ARM 실행 그래프의 add_1, add_3, view 경계를 사용합니다. 네 구간은 4·2·6·2스레드로 순차 실행하며 가중치와 연산 순서를 유지합니다. 원본과 네 조각의 SHA를 확인하고 임시 메모리에서만 실행합니다. 에뮬레이션에서 16번째 사진과 고정 입력 두 건의 분할 출력이 각각 2스레드 대조군과 일치했습니다. Jetson 성능은 별도 측정합니다.
+4. 고정 입력 24개와 앞 24개 사진의 독립된 피드백 결과가 전부 바이트 단위로 일치해야 arm_chain을 선택합니다. 차이가 있으면 원본 native2로 측정하며 screen에 구분해 기록합니다. 분할 세션 오류나 보호 검사 실패 시 중단합니다. 새 이력으로 281회 전부 다시 실행하므로 앞 24개 사진은 선별 입력과 겹칩니다. 나머지 257개는 선별에 사용하지 않습니다. first_byte_drift는 처음 바이트가 달라진 요청 번호이고 0은 모두 일치했음을 의미합니다. stages_ms는 각 구간의 연속 실행 중앙값·P95·최댓값입니다.
+5. sample_checks에서 원본 기준, 연속 기한, 첫 기한을 각각 확인합니다. 서로 다른 경로가 따로 합격해도 종합 통과로 판단하지 않습니다. 6,656MiB 시작 여유, 2GiB 하한, 480초 제한 및 기존 보호 검사를 유지합니다. 실제 카메라, HUD 동시 구동, 주행 승인, 운영 캐시 게시를 활성화하지 않습니다.
+
+당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 Jetlink ORT worker.py(세션별 입출력 이름 연결), transport/tcp.py 및 base.py를 확인했습니다. 파일별 blob은 바로 앞 절과 같습니다. countpia-a/openpilot carrot-sidevision `742fc937e8727151daa511e4ee0f07c1143aa4fd`의 tcp.py도 같은 blob입니다. 기존 NEXO 전송·인증·진단 코드 및 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 queues.py(blob `87095fc02fe557628f18493ac02100295a05e9c2`)와 spec.py(blob `97e6f48449b34fb8527df20ca5cb4b72f4520221`)를 재사용합니다. 외부 코드나 의존성 추가 없이 MIT 고지와 운영 프로토콜을 유지합니다.

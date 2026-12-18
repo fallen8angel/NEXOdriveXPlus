@@ -2662,14 +2662,15 @@ def test_paired_duplicate_must_match_even_on_final_receipt():
       level5.usb_send(receiver, tag, Msg.INFER_REQ, 2, bytes(8193))
 
 
-def test_paired_tcp_feedback_and_complete_drain(spec, monkeypatch):
+@pytest.mark.parametrize('gap', [0, 5])
+def test_paired_tcp_feedback_and_complete_drain(spec, monkeypatch, gap):
   pytest.importorskip('zstandard')
   import socket
   import numpy as np
   from concurrent.futures import ThreadPoolExecutor
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
   scope = {}
-  source = level5.pool_source(usb=True, balanced=True, bridge=True, paired=True)
+  source = level5.pool_source(usb=True, balanced=True, bridge=True, paired=True, spaced=bool(gap))
   assert len(shlex.quote(source).encode()) < 130000
   exec(source, scope)
   monkeypatch.setattr(level5, 'FRAMES', 3)
@@ -2689,7 +2690,7 @@ def test_paired_tcp_feedback_and_complete_drain(spec, monkeypatch):
     for _ in range(2):
       clients.append(Link(stack.enter_context(socket.create_connection(server.getsockname()))))
       peers.append(Link(stack.enter_context(server.accept()[0])))
-    tx, rx = level5.PairedUSB(clients, 6), scope['PairedUSB'](peers, 6)
+    tx, rx = level5.PairedUSB(clients, 6, gap_ms=gap), scope['PairedUSB'](peers, 6, gap_ms=gap)
     key = os.urandom(32)
     with ThreadPoolExecutor(max_workers=1) as worker, scope['usb_decode']() as restore:
       remote = worker.submit(scope['usb_serve'], rx, key, spec, run, frames, restore)
@@ -2697,6 +2698,10 @@ def test_paired_tcp_feedback_and_complete_drain(spec, monkeypatch):
       results, _ = remote.result(timeout=5)
     assert len(calls) == len(results) == len(frames) == 7
     assert rx.summary()['copies_verified'] == times['response_pair']['copies_verified'] == 6
+    for stats in (rx.summary(), times['response_pair']):
+      assert stats['gap_ms'] == gap and len(stats['lane_retrans']) == 2
+      if gap:
+        assert stats['copy_wait_range_ms'][0] >= 4.9
 
 
 def test_paired_native_screen_rejects_even_one_ulp(monkeypatch):
@@ -2760,6 +2765,82 @@ def test_paired_late_valid_copies_are_all_checked():
     level5.usb_send(a, tag, Msg.INFER_REQ, 16, b'end')
     assert level5.usb_receive(receiver, tag, Msg.INFER_REQ, 16, 3) == b'end'
     assert receiver.summary() == dict(secondary_first=14, max_pending=14, copies_verified=14)
+
+
+@pytest.mark.parametrize('bad', [1, 40, None])
+def test_arm_chain_screen_includes_sixteenth_feedback(spec, monkeypatch, bad):
+  import numpy as np
+  from openpilot.tools.jetson.model_accuracy import input_digest
+  base = Reference()
+  calls = []
+  def candidate(feeds):
+    calls.append(True)
+    output = base.run(feeds)
+    if len(calls) == bad:
+      output['outputs'][0, 1064] = .0001  # Sub-limit drift must also disqualify this session.
+    return output
+  monkeypatch.setattr(level5, 'arm_chain', lambda paths: SimpleNamespace(run=candidate))
+  monkeypatch.setattr(level5, 'native_session', lambda *args: base)
+  samples = {'fixed': [({}, np.zeros(2576, np.float16), input_digest({}), None)] * 24}
+  frames = [bytes(level5.IMAGE_SIZE)]*24
+  actual, proof = level5.qualify_chain(spec, [], None, samples, frames, {})
+  assert len(calls) == (bad or 48)
+  assert proof['photo_exact'] == (0 if bad == 1 else 15 if bad else 24)
+  assert (actual is base) == bool(bad)
+  assert proof['selected'] == ('native2' if bad else 'arm_chain')
+  with pytest.raises(ValueError, match='recurrent controls'):
+    level5.qualify_chain(spec, [], None, samples, frames[:-1], {})
+
+
+def test_spaced_cli_does_not_claim_fallback_as_chain(monkeypatch, capsys):
+  def trial(mode, **kwargs):
+    assert mode == level5.USB and kwargs == dict(balanced=True, bridge=True, paired=True, spaced=True)
+    return dict(status='usb_measured', engine_built=True, paths=dict(native_screened=dict(screen=dict(selected='native2'))))
+  monkeypatch.setattr(level5, 'client', trial)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-usb-spaced'])
+  assert level5.main() == 0
+  report = json.loads(capsys.readouterr().out)
+  assert report['trial'] == 'usb_spaced' and report['threads']['native_screened'] == 2 and report['copy_gap_ms'] == 5
+  assert report['steady_frames'] == 280 and report['absolute_limit'] == .005
+  assert not any(report[k] for k in ('numerical_equivalence_verified', 'driving_approved', 'production_cache_published', 'live_camera'))
+
+
+def test_spaced_requires_both_links_and_separates_resets(monkeypatch):
+  with pytest.raises(ValueError, match='two streams'):
+    level5.pool_source(usb=True, balanced=True, bridge=True, spaced=True)
+  links = [SimpleNamespace(sock=object(), retrans=4) for _ in range(2)]
+  with pytest.raises(ValueError, match='spacing'):
+    level5.PairedUSB(links, 1, gap_ms=50)
+  rx = level5.PairedUSB(links, 1)
+  monkeypatch.setattr(level5, 'tcp_retrans', lambda lane: lane.retrans)
+  assert rx.sample_lanes() == 8
+  links[0].retrans += 1
+  assert rx.sample_lanes() == 9 and rx.both_retrans == 0
+  for link in links:
+    link.retrans += 1
+  assert rx.sample_lanes() == 11 and rx.both_retrans == 1
+  links[0].retrans -= 1
+  links[1].retrans += 1
+  with pytest.raises(ValueError, match='reset'):
+    rx.sample_lanes()
+  counts = level5.gadget_delta(dict(tx_dropped=3, rx_errors=2), dict(tx_dropped=5, rx_errors=0))
+  assert counts['tx_dropped'] == 2 and counts['rx_errors'] is None and counts['tx_throttle'] is None
+
+
+def test_spaced_comparison_keeps_accuracy_and_timing_independent():
+  def row():
+    return dict(usb=dict(first_missed=True, misses=0, skipped=0, p99_ms=32, ms=dict(total=[26, 30, 40]), request_bytes=[4044]),
+                static_original=[2], original=[8], wide=[1], static_wide=[1], original_first_window=5, wide_first_window=1)
+  paths = {k: row() for k in level5.SPACED_PATHS}
+  paths['view_pair']['usb'].update(misses=3, skipped=7, p99_ms=44, ms=dict(total=[27, 31, 256]))
+  paths['native_screened'].update(static_original=[0], original=[0], screen=dict(first_byte_drift=16))
+  diff = level5.paired_comparison(paths, spaced=True)
+  assert (diff['misses_delta'], diff['skipped_delta'], diff['max_delta_ms']) == (-3, -7, -216)
+  assert paths['view_spaced']['sample_checks']['steady_deadlines_met'] and not paths['view_spaced']['sample_checks']['original_within_limit']
+  assert not paths['native_screened']['sample_byte_identical']
+  paths['view_spaced']['wide'] = [0]
+  with pytest.raises(ValueError, match='accuracy'):
+    level5.paired_comparison(paths, spaced=True)
 
 
 if __name__ == '__main__':
