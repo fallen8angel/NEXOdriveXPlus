@@ -698,20 +698,26 @@ TAPS = ('vision/div', 'vision/conv2d', 'vision/gelu_2', 'vision/add_3', 'vision/
 NATIVE_TAPS = TAPS[:13]
 
 
-def layer_graph(model, wide, *, split=False, full=False):
+CPU_TAPS = (*TAPS[:2], 'vision/gelu', *TAPS[2:])
+CPU_TRACE_SHA = '7b1767ad7db032c53480475728a22f8af3fa83d6bf033f3c767a8ba54696216c'
+
+
+def layer_graph(model, wide, *, split=False, full=False, cpu_trace=False):
   """Append only static outputs on a private copy. Keep every operator and initializer intact."""
   import copy
   import onnx
   from jetlink.onnx_patch import _static_info, vision_nodes
   graph = copy.deepcopy(model)
   require(not full or split, 'Full trace requires split heads')
-  taps = ALL_TAPS if full else SPLIT_TAPS if split else TAPS
+  require(not cpu_trace or (wide and not split), 'CPU trace requires FP32 control')
+  taps = ALL_TAPS if full else SPLIT_TAPS if split else CPU_TAPS if cpu_trace else TAPS
   require(not split or wide, 'FP32 split required')
   dims, types = _static_info(graph, set(taps))
   vision = vision_nodes(graph)
   producers = {y: n.name for n in graph.graph.node for y in n.output}
   dtype = onnx.TensorProto.FLOAT if wide else onnx.TensorProto.FLOAT16
-  require([v.name for v in graph.graph.output] == ['outputs'] and len(set(taps)) == (102 if full else 29 if split else 16), 'Unexpected layer contract')
+  expected = 102 if full else 29 if split else 17 if cpu_trace else 16
+  require([v.name for v in graph.graph.output] == ['outputs'] and len(set(taps)) == expected, 'Unexpected layer contract')
   outputs = []
   total = 0
   for name in (taps if wide else NATIVE_TAPS):
@@ -1037,12 +1043,22 @@ def layer_control_changed(row, fp32_only):
   return bool(row['wide_control'][0] or row['native_control'][0])
 
 
+def valid_peak(v):
+  return type(v) in (float, int) and math.isfinite(v) and v >= 0
+
+
+def check_layer_row(values):
+  require(isinstance(values, list) and len(values) == 6 and all(valid_peak(v) and v <= 131008 for v in values[1:]),
+          'Invalid layer peaks')
+  counts = [n for n, v in zip((117, 947, 512, 990, 10), values[1:], strict=True) if v > LIMIT]
+  require(type(values[0]) is int and len(counts) <= values[0] <= 8 * sum(counts), 'Invalid layer counts')
+
+
 def verify_layers(result, *, fp32_only=False, split=False, full=False):
   split = split or full
   fp32_only = fp32_only or split
   taps = ROOTS if split else TAPS
-  def valid(v):
-    return type(v) in (float, int) and math.isfinite(v) and v >= 0
+  valid = valid_peak
   prefix = 'all_' if full else 'split_' if split else 'fp32_' if fp32_only else ''
   built = result.get('status') == prefix + 'layers_measured'
   require((built or result.get('status') == prefix + 'layers_cpu_rejected') and result.get('engine_built') is built
@@ -1092,10 +1108,7 @@ def verify_layers(result, *, fp32_only=False, split=False, full=False):
       controls += ('archive_vs_wide',)
     require(set(row) == set(controls + (LAYER_PAIRS[2:] if built else ())), 'Missing layer control')
     for values in row.values():
-      require(isinstance(values, list) and len(values) == 6 and all(valid(v) and v <= 131008 for v in values[1:]),
-              'Invalid layer peaks')
-      counts = [n for n, v in zip((117, 947, 512, 990, 10), values[1:], strict=True) if v > LIMIT]
-      require(type(values[0]) is int and len(counts) <= values[0] <= 8 * sum(counts), 'Invalid layer counts')
+      check_layer_row(values)
     if split:
       require(row['cpu_tail_vs_wide'][3] == 0, 'Changed CPU hidden state')
       if built:
@@ -1108,6 +1121,131 @@ def verify_layers(result, *, fp32_only=False, split=False, full=False):
   if full:
     verify_all_heads(result, built, valid)
   return result
+
+
+CPU_TRACE = 'cpu_precision'
+CPU_CONV = ('native_vs_fp64', 'wide_vs_fp64', 'input_effect_fp64')
+
+
+def cpu_execution_graph(original, options, samples):
+  """Inspect ORT's actual cast placement. Adding FP16 outputs before ORT planning changed the baseline."""
+  import onnx
+  import onnxruntime as ort
+  from openpilot.tools.jetson import model_accuracy
+  require(ort.__version__ == '1.23.2' and options.graph_optimization_level == ort.GraphOptimizationLevel.ORT_DISABLE_ALL,
+          'Unexpected CPU reference runtime')
+  with os.fdopen(os.memfd_create('nexo-cpu', os.MFD_CLOEXEC), 'rb') as stream:
+    path = Path(f'/proc/self/fd/{stream.fileno()}')
+    options.optimized_model_filepath = str(path)
+    session = ort.InferenceSession(str(original), sess_options=options, providers=['CPUExecutionProvider'])
+    require(session.get_providers() == ['CPUExecutionProvider'], 'Expected CPU-only export')
+    for batch in samples.values():
+      for feeds, cpu, digest, _ in batch:
+        outputs = snapshot({'outputs': session.run(['outputs'], feeds)[0]})
+        require(outputs.tobytes() == cpu.tobytes() and model_accuracy.input_digest(feeds) == digest, 'CPU export changed reference')
+    del session
+    require(0 < path.stat().st_size <= 128 << 20, 'Invalid CPU export size')
+    model = onnx.load(path, load_external_data=False)
+    require(not any(v.external_data for v in model.graph.initializer), 'External CPU weights')
+    return model
+
+
+def cpu_observers(model, extra):
+  import onnx
+  from jetlink.onnx_patch import _static_info
+  nodes = {v: n for n in model.graph.node for v in n.output}
+  require([v.name for v in model.graph.output] == ['outputs'] and [v['name'] for v in extra] == list(CPU_TAPS), 'CPU trace contract')
+  names = []
+  for key in CPU_TAPS:
+    # ORT may retain both a promoted operator output and its downcast. Observe the producer.
+    promoted = 'InsertedPrecisionFreeCast_' + key
+    names.append(promoted if promoted in nodes and nodes[promoted].op_type != 'Cast' else key)
+  require(all(name in nodes for name in names), 'Missing CPU execution operand')
+  conv = nodes[names[1]]
+  require(conv.op_type == 'Conv' and conv.input[0] in (CPU_TAPS[0], 'InsertedPrecisionFreeCast_' + CPU_TAPS[0]), 'Unexpected Conv input')
+  names[0] = conv.input[0]
+  dims, types = _static_info(model, set(names))
+  bits = []
+  for name, item in zip(names, extra, strict=True):
+    require(name in nodes and dims.get(name) == tuple(item['shape']) and types.get(name) in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16),
+            'Unexpected CPU operand: ' + name)
+    bits.append(32 if types[name] == onnx.TensorProto.FLOAT else 16)
+    model.graph.output.append(onnx.helper.make_tensor_value_info(name, types[name], dims[name]))
+  return model.SerializeToString(), names, bits
+
+
+def first_conv(model):
+  """Independent FP64 evaluation of every position in the first convolution with the observed input."""
+  import numpy as np
+  import onnx
+  node, = (n for n in model.graph.node if CPU_TAPS[1] in n.output)
+  attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+  require(node.op_type == 'Conv' and node.input[0] == CPU_TAPS[0] and attrs == dict(group=1, pads=[1]*4, strides=[2, 2],
+          dilations=[1, 1], auto_pad=b'NOTSET'), 'Changed stem convolution')
+  weights = {p.name: p for p in model.graph.initializer}
+  w, b = (onnx.numpy_helper.to_array(weights[k]).astype(np.float64) for k in node.input[1:])
+  require(w.shape == (64, 24, 3, 3) and b.shape == (64,), 'Changed stem weights')
+
+  def evaluate(data):
+    require(data.shape == (1, 24, 128, 256), 'Changed stem shape')
+    padded = np.pad(data[0].astype(np.float64), ((0, 0), (1, 1), (1, 1)))
+    patches = np.lib.stride_tricks.sliding_window_view(padded, (3, 3), axis=(1, 2))[:, ::2, ::2]
+    cols = patches.transpose(0, 3, 4, 1, 2).reshape(216, -1)
+    result = (w.reshape(64, 216) @ cols + b[:, None]).reshape(1, 64, 64, 128)
+    require(np.isfinite(result).all(), 'Invalid stem replay')
+    return result
+  return evaluate
+
+
+def cpu_trace_trial(spec, contract, original, graph, progress):
+  from contextlib import ExitStack
+  import numpy as np
+  import onnx
+  from openpilot.tools.jetson import model_accuracy, onnx_contract
+  with ExitStack() as stack:
+    cpu, wide = cpu_references(stack, original, graph, progress)
+    samples, _ = l2_references(spec, contract, cpu, wide, keep_candidate=True)
+    options = cpu.session.get_session_options()
+  progress['phase'] = 'cpu_execution_graph'
+  model = onnx.load(graph)
+  data, extra = layer_graph(model, True, cpu_trace=True)
+  require(hashlib.sha256(data).hexdigest() == CPU_TRACE_SHA, 'Changed FP32 control')
+  replay = first_conv(model)
+  del model
+  native, names, bits = cpu_observers(cpu_execution_graph(original, options, samples), extra)
+  rows = {key: {} for key in samples}
+  report = dict(status='cpu_trace_rejected', engine_built=False, numerical_equivalence_verified=False, cases=8,
+                columns=list(LAYER_COLUMNS), rows=rows, total_cpu_sessions=5, taps=list(CPU_TAPS), native_bits=bits,
+                observed_sha256=hashlib.sha256(native).hexdigest(), graph_sha256=CPU_TRACE_SHA)
+  peaks = [[0., 0.] for _ in CPU_TAPS]
+  errors = dict.fromkeys(CPU_CONV, 0.)
+  with ExitStack() as stack:
+    traced, traced_wide = cpu_references(stack, stack.enter_context(sealed_file(native)), stack.enter_context(sealed_file(data)), progress)
+    report['cpu_runtime'] = progress['cpu_runtime']
+    progress['phase'] = 'cpu_trace_control'
+    shapes = {'outputs': (1, 2576), **{k: v['shape'] for k, v in zip(names, extra, strict=True)}}
+    types = {'outputs': np.float16, **{k: np.float16 if v == 16 else np.float32 for k, v in zip(names, bits, strict=True)}}
+    for key, batch in samples.items():
+      for feeds, cpu_out, digest, wide_out in batch:
+        x, y = traced.run(feeds), traced_wide.run(feeds)
+        require(model_accuracy.input_digest(feeds) == digest, 'Changed CPU trace inputs')
+        onnx_contract.validate_outputs(x, shapes, types)
+        check_layers(y, extra, np.float32)
+        layer_row(rows[key], 'native_control', x['outputs'][0], cpu_out)
+        layer_row(rows[key], 'wide_control', y['outputs'][0], wide_out)
+        layer_row(rows[key], 'wide_vs_original', wide_out, cpu_out)
+        if x['outputs'].tobytes() != cpu_out.tobytes() or y['outputs'].tobytes() != wide_out.tobytes():
+          require(not (np.array_equal(x['outputs'][0], cpu_out) and np.array_equal(y['outputs'][0], wide_out)),
+                  'Changed signed zero in CPU control')
+          continue
+        observed = {tap: x[name] for tap, name in zip(CPU_TAPS, names, strict=True)}
+        layer_errors(peaks, observed, y, CPU_TAPS)
+        a, b = replay(observed[CPU_TAPS[0]]), replay(y[CPU_TAPS[0]])
+        for label, delta in zip(CPU_CONV, (a - observed[CPU_TAPS[1]], b - y[CPU_TAPS[1]], a - b), strict=True):
+          errors[label] = max(errors[label], float(np.max(np.abs(delta))))
+  if not any(any(row[k]) for row in rows.values() for k in ('native_control', 'wide_control')):
+    report.update(status='cpu_trace_measured', first_conv_max=errors, cpu_delta=peaks)
+  return report
 
 
 def l2_plan(data, trt, build, progress):
@@ -1249,7 +1387,7 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
     require(name == TRIAL and plan_sha == LEVEL5_SHA, 'Expected retained level 5 baseline')
     progress['phase'] = 'l2_graph'
     data = l2_graph(expected_graph)
-  elif trace in LAYER_MODES:
+  elif trace in (*LAYER_MODES, CPU_TRACE):
     require(name == FP32 and plan_sha == FP32_SHA, 'Unexpected layer profile')
   elif trace:
     progress['phase'] = 'policy_reference'
@@ -1265,6 +1403,10 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
       sys.path[:] = before
   del expected_graph, policy_graph
   pair = onnx_contract.verify_pair(original, graph, MODEL, graph_sha)
+  if trace == CPU_TRACE:
+    result = cpu_trace_trial(spec, pair['original'], original, graph, progress)
+    require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'CPU baseline changed')
+    return result
   progress['phase'] = 'abi'
   import tensorrt as trt
   from jetlink.server.backends.trt import engine, build
@@ -1323,7 +1465,7 @@ def worker(parent, release, out, compare):
   os.environ.update(CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
   progress = {'phase': 'imports'}
   try:
-    if compare in LAYER_MODES:
+    if compare in (*LAYER_MODES, CPU_TRACE):
       report = validate(release, progress, FP32, artifacts(ROOT, FP32), trace=compare)
     elif compare == HEADS:
       report = trace_heads(release, progress)
@@ -1335,7 +1477,7 @@ def worker(parent, release, out, compare):
       report = compare_precision(release, progress) if compare else validate(release, progress)
   except Exception as exc:
     report = failure(exc, progress['phase'])
-    if compare in (L2, *LAYER_MODES):
+    if compare in (L2, CPU_TRACE, *LAYER_MODES):
       report['engine_built'] = progress.get('engine_built', False)
     if compare in LAYER_MODES and 'layer_cpu_only' in progress:
       report.update(layer_cpu_only=progress['layer_cpu_only'], numerical_equivalence_verified=False)
@@ -1394,7 +1536,7 @@ def wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence):
     from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
     return meminfo_bytes(fields=MEMORY_FIELDS)
   def progress(message):
-    print(message.replace('N16 entry', 'NEXO all-heads'), file=sys.stderr, flush=True)
+    print(message.replace('N16 entry', 'NEXO bench'), file=sys.stderr, flush=True)
   lease = supervisor.GuardLease(refresh)
   try:
     lease.start()
@@ -1437,7 +1579,7 @@ def watch(release, config, config_bytes, lock, compare=False):
   port = reverse_offroad()
   first_check = time.monotonic()
   evidence = {}
-  if compare == ALL_HEADS:
+  if compare in (ALL_HEADS, CPU_TRACE):
     try:
       require(unchanged() and disk_ok(), 'Memory preflight guard denied')
       wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence)
@@ -1572,7 +1714,40 @@ def verify_l2(result):
   return result
 
 
+def verify_cpu_trace(result):
+  measured = result.get('status') == 'cpu_trace_measured'
+  runtime, bits = result.get('cpu_runtime', {}), result.get('native_bits')
+  digest = result.get('observed_sha256')
+  require((measured or result.get('status') == 'cpu_trace_rejected') and result.get('engine_built') is False
+          and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
+          and result.get('total_cpu_sessions') == 5 and runtime.get('cpu_sessions') == 2 and runtime.get('version') == '1.23.2'
+          and result.get('graph_sha256') == CPU_TRACE_SHA and isinstance(digest, str) and len(digest) == 64
+          and all(c in '0123456789abcdef' for c in digest) and result.get('columns') == list(LAYER_COLUMNS)
+          and result.get('taps') == list(CPU_TAPS) and isinstance(bits, list) and len(bits) == len(CPU_TAPS)
+          and all(type(b) is int and b in (16, 32) for b in bits)
+          and set(result.get('rows', {})) == set(L2_BASELINES), 'Incomplete CPU trace')
+  changed = False
+  for row in result['rows'].values():
+    require(set(row) == {'native_control', 'wide_control', 'wide_vs_original'}, 'Missing CPU trace controls')
+    for values in row.values():
+      check_layer_row(values)
+    changed |= any(row['native_control']) or any(row['wide_control'])
+  require(changed != measured, 'Invalid CPU trace gate')
+  if measured:
+    peaks = result.get('cpu_delta')
+    require(isinstance(peaks, list) and len(peaks) == len(CPU_TAPS) and
+            all(isinstance(p, list) and len(p) == 2 and all(valid_peak(v) for v in p) and p[1] <= p[0] for p in peaks),
+            'Invalid CPU trace peaks')
+    conv = result.get('first_conv_max', {})
+    require(set(conv) == set(CPU_CONV) and all(valid_peak(v) for v in conv.values()), 'Invalid CPU convolution replay')
+  else:
+    require('first_conv_max' not in result and 'cpu_delta' not in result, 'Rejected CPU measurements')
+  return result
+
+
 def verify_result(result, compare=False):
+  if compare == CPU_TRACE and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_cpu_trace(result)
   if compare in LAYER_MODES and isinstance(result, dict) and result.get('status') != 'aborted':
     return verify_layers(result, fp32_only=compare == FP32_LAYERS, split=compare == SPLIT, full=compare == ALL_HEADS)
   if compare == HEADS and isinstance(result, dict) and result.get('status') != 'aborted':
@@ -1634,12 +1809,12 @@ def client(compare=False):
   probe.guard()
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
-  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, *LAYER_MODES) else bool(compare)
+  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, CPU_TRACE, *LAYER_MODES) else bool(compare)
   source = Path(__file__).read_text().split('\ndef client(', 1)[0] + f'\nhost_main({mode!r})\n'
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
   with probe.child(command) as peer:
-    result = probe.read_peer(peer, timeout=530 + (HEADROOM_LIMIT_S if mode == ALL_HEADS else 0))
+    result = probe.read_peer(peer, timeout=530 + (HEADROOM_LIMIT_S if mode in (ALL_HEADS, CPU_TRACE) else 0))
   probe.guard()
   probe.require_usb_route('usb0')
   return verify_result(result, compare)
@@ -1658,10 +1833,13 @@ def main():
   modes.add_argument('--trace-layers', action='store_true', help='CPU controls and one RAM-only FP32 plan with 16 added outputs')
   modes.add_argument('--trace-fp32-layers', action='store_true', help='Repeat original unchanged and trace only FP32 layers')
   modes.add_argument('--test-split-heads', action='store_true', help='Test independent output heads on three FP32 activations')
+  modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
   compare = args.compare_precision
-  if args.test_all_heads:
+  if args.trace_cpu_precision:
+    compare = CPU_TRACE
+  elif args.test_all_heads:
     compare = ALL_HEADS
   elif args.test_split_heads:
     compare = SPLIT
@@ -1681,12 +1859,13 @@ def main():
     report = client(compare)
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  trial = compare if compare in (HYBRID, TRACE, L2, HEADS, *LAYER_MODES) else ('precision_comparison' if compare else TRIAL)
+  trial = compare if compare in (HYBRID, TRACE, L2, HEADS, CPU_TRACE, *LAYER_MODES) else ('precision_comparison' if compare else TRIAL)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
                 engine_built=report.get('engine_built') if compare in (L2, *LAYER_MODES) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured', FP32_LAYERS: 'fp32_layers_measured', LAYERS: 'layers_measured',
+  expected = {CPU_TRACE: 'cpu_trace_measured', ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured',
+              FP32_LAYERS: 'fp32_layers_measured', LAYERS: 'layers_measured',
               HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured',
               TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
   return int(report['status'] != expected)

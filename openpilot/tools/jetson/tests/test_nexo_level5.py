@@ -481,6 +481,91 @@ def test_layer_order_rounding_and_all_public_outputs():
   assert peaks == [[3., 3.], [.25, .25]]
 
 
+def test_cpu_first_conv_fp64_geometry():
+  import numpy as np
+  from onnx import helper, numpy_helper
+  w = np.zeros((64, 24, 3, 3), np.float32)
+  w[0, 1, 1, 1] = 2
+  w[1, 23, 0, 2] = 3
+  params = [numpy_helper.from_array(w, 'w'), numpy_helper.from_array(np.ones(64, np.float32), 'b')]
+  node = helper.make_node('Conv', ['vision/div', 'w', 'b'], ['vision/conv2d'], group=1, pads=[1]*4, strides=[2, 2],
+                          dilations=[1, 1], auto_pad='NOTSET')
+  model = helper.make_model(helper.make_graph([node], 'fixture', [], [], params))
+  replay = level5.first_conv(model)
+  x = np.zeros((1, 24, 128, 256), np.float16)
+  x[0, 1, 126, 254] = 4
+  x[0, 23, 1, 3] = -2
+  y = replay(x)
+  assert y.dtype == np.float64 and y[0, 0, 63, 127] == 9 and y[0, 1, 1, 1] == -5 and np.count_nonzero(y != 1) == 2
+  with pytest.raises(ValueError, match='shape'):
+    replay(x[0])
+  model.graph.node[0].input[0] = 'wrong'
+  with pytest.raises(ValueError, match='stem convolution'):
+    level5.first_conv(model)
+
+
+def test_cpu_observers_select_real_operands(spec):
+  from onnx import helper, TensorProto as T
+  x, y, *rest = level5.CPU_TAPS
+  px, py = ('InsertedPrecisionFreeCast_' + k for k in (x, y))
+  nodes = [helper.make_node('Div', ['a', 'b'], [x]), helper.make_node('Cast', [x], [px], to=T.FLOAT),
+           helper.make_node('Conv', [px, 'w'], [py]), helper.make_node('Cast', [py], [y], to=T.FLOAT16)]
+  nodes.extend(helper.make_node('Identity', [y], [k]) for k in rest)
+  info = [helper.make_tensor_value_info(k, T.FLOAT if k in (px, py) else T.FLOAT16, [1]) for k in (px, py, *level5.CPU_TAPS)]
+  output = helper.make_tensor_value_info('outputs', T.FLOAT16, [1, 2576])
+  graph = helper.make_graph(nodes, 'fixture', [], [output], value_info=info)
+  extra = [dict(name=k, shape=[1]) for k in level5.CPU_TAPS]
+  _, names, bits = level5.cpu_observers(helper.make_model(graph), extra)
+  assert names == [px, py, *rest] and bits == [32, 32] + [16] * len(rest)
+  graph.node[2].input[0] = x
+  assert level5.cpu_observers(helper.make_model(graph), extra)[1][0] == x
+  extra[0]['shape'] = [2]
+  with pytest.raises(ValueError, match='operand'):
+    level5.cpu_observers(helper.make_model(graph), extra)
+
+
+@pytest.mark.parametrize('fault', ['none', 'drift', 'signed_zero', 'wrong_input', 'nonfinite'])
+def test_cpu_precision_gate(monkeypatch, fault):
+  import hashlib
+  import numpy as np
+  import onnx
+  from openpilot.tools.jetson import model_accuracy
+  data = b'graph'
+  monkeypatch.setattr(level5, 'CPU_TRACE_SHA', hashlib.sha256(data).hexdigest())
+  monkeypatch.setattr(onnx, 'load', lambda p: None)
+  monkeypatch.setattr(level5, 'cpu_execution_graph', lambda *args: None)
+  monkeypatch.setattr(level5, 'layer_graph', lambda *a, **kw: (data, [dict(name=k, shape=[1]) for k in level5.CPU_TAPS]))
+  monkeypatch.setattr(level5, 'cpu_observers', lambda *args: (data, level5.CPU_TAPS, [32] * len(level5.CPU_TAPS)))
+  monkeypatch.setattr(level5, 'first_conv', lambda m: lambda x: x.astype(np.float64))
+  zero = np.zeros(2576, np.float16)
+  samples = {k: [({}, zero, 'input', zero)] * 8 for k in level5.L2_BASELINES}
+  monkeypatch.setattr(model_accuracy, 'input_digest', lambda feeds: 'bad' if fault == 'wrong_input' else 'input')
+  monkeypatch.setattr(level5, 'l2_references', lambda *a, **kw: (samples, {}))
+  def run(feeds):
+    outputs = zero.copy()
+    outputs[0] = {'drift': .001, 'signed_zero': -0., 'nonfinite': np.nan}.get(fault, 0.)
+    return dict(outputs=outputs[None], **{k: np.zeros(1, np.float32) for k in level5.CPU_TAPS})
+  ref = SimpleNamespace(run=run, session=SimpleNamespace(get_session_options=lambda: None))
+  monkeypatch.setattr(level5, 'cpu_references', lambda *a: (ref, ref))
+  def trial():
+    return level5.cpu_trace_trial(None, {}, None, None, dict(cpu_runtime=dict(cpu_sessions=2, version='1.23.2')))
+  if fault in ('wrong_input', 'signed_zero', 'nonfinite'):
+    with pytest.raises(ValueError, match='inputs|signed zero|finite'):
+      trial()
+    return
+  result = trial()
+  assert level5.verify_result(result, level5.CPU_TRACE) is result and len(json.dumps(result)) < 4092
+  assert result['engine_built'] is result['numerical_equivalence_verified'] is False
+  if fault == 'drift':
+    assert result['status'] == 'cpu_trace_rejected' and 'cpu_delta' not in result
+    result['cpu_delta'] = []
+  else:
+    assert result['status'] == 'cpu_trace_measured'
+    result['first_conv_max']['native_vs_fp64'] = float('nan')
+  with pytest.raises(ValueError):
+    level5.verify_result(result, level5.CPU_TRACE)
+
+
 def test_affine_replay_localizes_own_input():
   import numpy as np
   from onnx import helper, numpy_helper
@@ -935,7 +1020,7 @@ def test_offroad_block_before_ssh(monkeypatch):
     level5.client()
 
 
-@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS, *level5.LAYER_MODES])
+@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS, level5.CPU_TRACE, *level5.LAYER_MODES])
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
@@ -951,7 +1036,7 @@ def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   monkeypatch.setattr(probe, 'child', local)
   read = probe.read_peer
   def bounded(peer, *, timeout):
-    assert timeout == (650 if compare == level5.ALL_HEADS else 530)
+    assert timeout == (650 if compare in (level5.ALL_HEADS, level5.CPU_TRACE) else 530)
     return read(peer, timeout=timeout)
   monkeypatch.setattr(probe, 'read_peer', bounded)
   assert level5.client(compare)['error'] == 'Jetson required'
@@ -1065,7 +1150,7 @@ def test_all_heads_memory_wait(monkeypatch, tmp_path, mode):
 
 
 @pytest.mark.parametrize('mode', ['ok', 'denied', 'live_denied', 'final_denied', 'low_ram', 'disconnect', 'runtime_floor', 'changed_config',
-                                  'ram_recovers', 'ram_dips', 'ram_unsafe', 'ram_disconnect', 'ram_ready'])
+                                  'ram_recovers', 'ram_dips', 'ram_unsafe', 'ram_disconnect', 'ram_ready', 'ram_cpu'])
 def test_guarded_supervisor(tmp_path, mode):
   # The Jetson SSH helper runs in a fresh Python interpreter before NumPy or CUDA imports.
   subprocess.run([sys.executable, '-B', '-m', 'openpilot.tools.jetson.tests.test_nexo_level5', str(tmp_path), mode],
@@ -1114,9 +1199,10 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
     return {'MemTotal_bytes': 8 << 30, 'MemAvailable_bytes': supervisor.START_MIN}
   monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', forecast)
   monkeypatch.setattr(level5, 'artifacts', lambda *args: ())
+  trial = level5.CPU_TRACE if mode == 'ram_cpu' else level5.ALL_HEADS
   def simulated(*args, **kwargs):
     if mode.startswith('ram_'):
-      assert kwargs['trace'] == level5.ALL_HEADS
+      assert kwargs['trace'] == trial
       (tmp_path / 'started').touch()
     if mode == 'live_denied':
       level5.time.sleep(2)
@@ -1127,12 +1213,12 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
   with lockfile.open('rb') as lock:
     if mode.startswith('ram_'):
       level5.take_research_lock(lock)
-      result = level5.watch(release, config, b'test', lock, level5.ALL_HEADS)
+      result = level5.watch(release, config, b'test', lock, trial)
       admission = result['memory_admission']
-      if mode in ('ram_recovers', 'ram_ready'):
+      if mode in ('ram_recovers', 'ram_ready', 'ram_cpu'):
         assert result['status'] == 'simulated' and (tmp_path / 'started').exists()
-        assert admission['status'] == ('ready' if mode == 'ram_ready' else 'entry_headroom_observed')
-        assert ports == ([None, 2222] if mode == 'ram_ready' else [None, 2222, 2222, 2222])
+        assert admission['status'] == ('ready' if mode != 'ram_recovers' else 'entry_headroom_observed')
+        assert ports == ([None, 2222] if mode != 'ram_recovers' else [None, 2222, 2222, 2222])
       else:
         assert result['phase'] == 'memory_admission' and result['status'] == 'aborted'
         assert result['engine_built'] is False and not (tmp_path / 'started').exists()

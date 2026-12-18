@@ -352,6 +352,34 @@ Jetson의 `062a96e9531ff5f7bfa535d265a49a95032691ed` 실행에서 시작 직전 
 
 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`, 당근깃 사본 carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`, 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`에서 `third_party/jetlink/jetlink/server/platform.py`는 동일한 blob `9d27fcc1a30efd665c3d16f7b8f1090a7c797ab6`입니다. Linux의 MemAvailable만 사용하는 기준을 확인했습니다. 엑스플러스 NEXO `fd2873d0bdb041bd065f44b80d7f1580f403596d`의 `nexo_n16_candidate_supervisor.wait_for_headroom`, `GuardLease`, `nexo_n16_diagnostics.meminfo_bytes`와 기존 감독 한도를 재사용합니다. 설치된 N16 소스와 MIT 고지는 변경하지 않았습니다.
 
+## 12개 경로 실측과 원본 CPU 연산 정밀도 추적
+
+연구 커밋 `6f123fa6fbc3248a373cc7f8e359b86d94022e01`의 Jetson 보고서를 기존 검증기로 확인했습니다. 시작 가용량은 7,211,175,936바이트로 대기 없이 시작했고 최저 가용량은 3,970,453,504바이트였습니다. 전체 계측 엔진의 SHA-256은 `031f074883b55a190663ddc82f50e5462d8bce6053ccfb79b806044a1e7b7266`입니다. 계측 CPU와 GPU의 출력 조립 차이는 각각 0이었습니다. 계측 GPU의 98개 연산을 실제 피연산자로 독립 검산한 최대 절대 차이는 0.0003839352였습니다.
+
+| 0.005를 초과한 출력 수 | 스트레스 8개 | 단일 펄스 8개 | 합계 / 41,216 |
+| --- | ---: | ---: | ---: |
+| 보관 GPU와 FP32 CPU | 15,528 | 15,177 | 30,705 |
+| 계측 GPU와 FP32 CPU | 108 | 107 | 215 |
+| FP32 CPU와 원본 CPU | 18,821 | 19,330 | 38,151 |
+| 계측 GPU와 원본 CPU | 18,820 | 19,329 | 38,149 |
+
+계측 GPU와 FP32 CPU의 초과 건수가 보관 GPU 대비 99.30% 감소했습니다. 원본 CPU 기준으로는 두 입력군 최대 오차가 각각 500과 241.5625입니다. 중간값을 추가로 노출하는 과정이 TensorRT의 구현 선택에 영향을 줄 수 있습니다. 특정 구현의 결함이나 원본과의 동등성은 입증되지 않았습니다. 보관 및 계측 GPU의 동기 실행 시간 중앙값은 4.947337ms와 5.177068ms, 95백분위수는 4.979538ms와 5.217997ms였습니다. USB, HUD 및 실제 영상은 포함하지 않았습니다.
+
+### CPU 전용 검사
+
+시동을 끄고 차량에서 분리한 시험대에서 콤마4와 Jetson 간 USB를 유지합니다. Offroad, 보호된 Display Only 상태이며 외장 AI와 다른 연구가 실행 중이지 않을 때만 실행합니다. 기존 N16 작업을 중단하지 마십시오.
+
+```bash
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --trace-cpu-precision
+```
+
+- 기존 잠금, 역방향 Offroad 감시, 6.5GiB 시작 기준과 최대 120초의 자연 회복 대기를 재사용합니다. 기존 보관 파일의 식별 정보를 확인하며 GPU 엔진을 로드하거나 빌드하지 않습니다. 별도 패키지를 설치하지 않습니다.
+- 13개 중간 출력을 원본에 바로 추가했던 이전 시험은 최종 출력까지 바뀌었습니다. 이번에는 원본의 ONNX Runtime 1.23.2 CPU 세션과 동일한 옵션으로 실행 그래프를 익명 메모리 파일에 내보냅니다. 내보내기 세션과 원본의 출력 바이트를 전부 대조합니다. 런타임이 삽입한 변환을 반영한 뒤 중간 출력 17개를 관찰합니다. 각 지점의 자료형은 `native_bits`에 기록하며, 이 값으로 내부 누산 정밀도까지 결정할 수 없습니다. FP32 대조용 그래프 SHA-256은 `7b1767ad7db032c53480475728a22f8af3fa83d6bf033f3c767a8ba54696216c`입니다. 추가 출력은 한 번에 최대 8,241,152바이트입니다.
+- 두 입력군에서 각각 8개씩 총 16개 입력을 사용합니다. 입력 해시와 Jetson 원본 CPU 출력 해시를 유지합니다. 원본과 FP32 각각에 대해 계측 전후 최종 출력 2,576개의 바이트가 모두 일치해야 중간값을 보고합니다. 달라지면 `cpu_trace_rejected` 또는 `aborted`로 종료합니다. `wide_vs_original`에는 두 계측 전 기준값 사이의 차이가 남습니다.
+- `cpu_delta`는 `taps` 순서로 각 중간값의 최대 절대 차이와 FP32 기준으로 정규화한 차이입니다. `first_conv_max`는 첫 합성곱의 전체 공간 위치를 실제 입력과 동일한 가중치로 FP64 재계산한 값과 비교합니다. `native_vs_fp64`와 `wide_vs_fp64`는 각 경로 자체의 계산 차이이고, `input_effect_fp64`는 두 경로의 입력만 바꿨을 때의 차이입니다. 각 최댓값의 위치가 다를 수 있어 세 수를 더하거나 빼서 원인별 기여도를 계산할 수 없습니다.
+- 로컬 x86_64 환경의 별도 기준값과 실제 모델을 사용한 실행에서는 두 계측 대조가 모두 일치했습니다. 첫 합성곱의 입력과 출력은 두 경로 사이에서 같았고 첫 GELU의 최대 차이는 약 0.00000143이었습니다. 첫 합성곱의 FP64 재계산과 각 경로의 차이는 약 0.00004126이었습니다. Jetson의 ARM CPU에서도 같은 현상이 나타나는지는 확인이 필요합니다. `cpu_trace_measured`는 진단 완료만 표시합니다. 0.005 허용 오차와 연속 140프레임 요구 조건은 유지합니다.
+- 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`, 당근깃 사본 carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`, 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `third_party/jetlink/jetlink/server/backends/ort/engine.py`는 동일한 blob `00d69c062e350fca802fc52f6abb1a310b78f416`입니다. Jetlink의 세션 및 제공자 확인 방식을 검토하고, `onnx_patch.py`의 정적 형상 검사(당근 두 저장소 blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`, 당근젯슨 blob `d6afc28fa9cef377e2c5349082a48fa5622f2be3`)와 기존 NEXO CPU 기준 실행기를 사용합니다. 공급사 코드, MIT 고지, 원본 모델과 엔진은 변경하지 않았습니다.
+
 ## 출처 및 호환성
 
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/onnx_patch.py`(blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`)에서 layernorm_in_fp32의 국소 형 변환 방식을 참고했습니다. 해당 함수는 LayerNormalization용이어서 ReduceL2 경로만 별도로 구현했습니다. 기존 MIT 고지를 유지합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `server/backends/trt/build.py`(blob `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`)와 NEXO `fd2873d0`의 nexo_n16_trt_memory, nexo_n16_integrated_precision, trt_observation을 대조했습니다. 기존 N16 연구 파일은 변경하지 않았습니다.
