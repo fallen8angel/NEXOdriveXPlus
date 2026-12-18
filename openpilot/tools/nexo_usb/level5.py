@@ -158,6 +158,9 @@ def cpu_references(stack, original, graph, progress, *additional):
       require(ref.session.get_providers() == ['CPUExecutionProvider'], 'Expected CPU-only reference session')
       info['cpu_sessions'] += 1
       return ref
+    if graph is None:
+      require(not additional, 'Unexpected extra single-session graph')
+      return (reference(original, 'cpu_reference'),)
     return (reference(original, 'cpu_reference'), reference(graph, 'cpu_adapter'),
             *(reference(path, 'cpu_candidate') for path in additional))
   finally:
@@ -693,6 +696,7 @@ def split_heads(model, *, full=False):
 VISION = 'vision_precision'
 POLICY_PRECISION = 'policy_precision'
 LINES = 'vision_lines'
+LINES_NOW = 'vision_lines_if_ready'
 LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT, ALL_HEADS, VISION, POLICY_PRECISION, LINES)
 RESERVE_MODES = (ALL_HEADS, VISION, POLICY_PRECISION, LINES)
 TAPS = ('vision/div', 'vision/conv2d', 'vision/gelu_2', 'vision/add_3', 'vision/add_11', 'vision/linear',
@@ -1222,31 +1226,37 @@ def line_controls(spec, original, options, samples, points, progress):
   report = dict(status='lines_cpu_rejected', cases=8, engine_built=False, numerical_equivalence_verified=False,
                 columns=list(LAYER_COLUMNS), rows={k: {} for k in samples}, line_over={k: {} for k in samples}, line_max={},
                 bridge_sha256=POLICY_HASHES[1], line_hashes=list(LINE_HASHES), total_cpu_sessions=9)
-  images, times = [], []
-  with ExitStack() as stack:
-    control = stack.enter_context(sealed_file(bridge))
-    paths = [stack.enter_context(sealed_file(data)) for data in line_graphs(bridge)]
-    del bridge
-    base, dynamic, fixed, tail = cpu_references(stack, control, paths[0], progress, *paths[1:])
-    report['cpu_runtime'] = progress['cpu_runtime']
-    progress['phase'] = 'line_cpu'
-    for key, feeds, cpu, digest, ref in points:
-      wide = ref['outputs'][0]
-      packed = snapshot(base.run(feeds))
-      require(packed.tobytes() == snapshot(base.run(feeds)).tobytes(), 'Unstable line baseline')
-      raw = {k: feeds[k] for k in ('img', 'big_img')}
-      a = line_parts(dynamic, raw)
-      b = line_parts(fixed, raw, times)
-      images.append(b)
-      # Only a control for the suffix. No CPU feature is supplied to the GPU trial.
-      check = line_parts(tail, {LINE_ROOT: ref['vision/relu_9'].copy()})
-      require(replace_lines(wide, check).tobytes() == wide.tobytes(), 'Line suffix changed CPU control')
-      require(model_accuracy.input_digest(feeds) == digest, 'Changed line inputs')
-      line_measure(report, key, 'bridge', packed, wide, cpu)
-      line_measure(report, key, 'dynamic', replace_lines(packed, a), wide)
-      line_measure(report, key, 'fixed', replace_lines(packed, b), wide, cpu)
-    report['image_cpu_ms'] = timing_summary(times)
-    suffix = paths[-1].read_bytes()
+  # Only retain the small packed values between runs. Release each ORT arena and sealed file before the next.
+  graphs = [bridge, *line_graphs(bridge)]
+  del bridge
+  suffix = graphs[-1]
+  baselines, images, times = [], [], []
+  for stage in (*LINE_CPU, 'control'):
+    with ExitStack() as stack:
+      path = stack.enter_context(sealed_file(graphs.pop(0)))
+      session, = cpu_references(stack, path, None, progress)
+      runtime = progress['cpu_runtime']
+      require(runtime['cpu_sessions'] == 1 and runtime == report.setdefault('cpu_runtime', runtime), 'Line CPU runtime changed')
+      progress['phase'] = 'line_cpu_' + stage
+      for i, (key, feeds, cpu, digest, ref) in enumerate(points):
+        wide = ref['outputs'][0]
+        if stage == 'bridge':
+          packed = snapshot(session.run(feeds))
+          require(packed.tobytes() == snapshot(session.run(feeds)).tobytes(), 'Unstable line baseline')
+          baselines.append(packed)
+          line_measure(report, key, stage, packed, wide, cpu)
+        elif stage == 'control':
+          check = line_parts(session, {LINE_ROOT: ref['vision/relu_9'].copy()})
+          require(replace_lines(wide, check).tobytes() == wide.tobytes(), 'Line suffix changed CPU control')
+        else:
+          raw = {k: feeds[k] for k in ('img', 'big_img')}
+          parts = line_parts(session, raw, times if stage == 'fixed' else None)
+          if stage == 'fixed':
+            images.append(parts)
+          line_measure(report, key, stage, replace_lines(baselines[i], parts), wide, cpu if stage == 'fixed' else None)
+        require(model_accuracy.input_digest(feeds) == digest, 'Changed line inputs')
+  report['image_cpu_ms'] = timing_summary(times)
+  report['cpu_runtime'] = dict(runtime, cpu_sessions=len(LINE_CPU) + 1, line_sessions_at_once=1)
   return report, images, suffix
 
 
@@ -2083,7 +2093,24 @@ def take_research_lock(lock):
     raise RuntimeError('Other research active') from exc
 
 
-def wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence):
+def line_memory_snapshot():
+  # These views can overlap. Never add them to the Linux admission sample.
+  from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+  fields = MEMORY_FIELDS + ('NvMapMemUsed', 'NvMapMemFree', 'Slab', 'KernelStack', 'PageTables', 'Mlocked',
+                            'VmallocUsed', 'Dirty', 'Writeback', 'Buffers')
+  memory = meminfo_bytes(fields=fields)
+  row = dict(host={k + '_bytes': memory.get(k + '_bytes') for k in fields},
+             page_size_bytes=os.sysconf('SC_PAGE_SIZE'), root_cause_confirmed=False)
+  try:
+    from openpilot.tools.jetson import nexo_n16_driver_trace as driver
+    driver.observe_nvmap(row)
+    row['dma'] = driver.dma_inventory()
+  except (ImportError, AttributeError, OSError, ValueError):
+    row['driver_observation'] = 'unavailable'
+  return row
+
+
+def wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence, *, immediate=False):
   """Wait once, without reserving the shared research lock or starting any worker."""
   initial = supervisor.available()
   target = supervisor.START_MIN
@@ -2093,6 +2120,9 @@ def wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence):
     return
   evidence['status'] = 'blocked_memory_runtime_floor'
   require(initial >= supervisor.RUNTIME_FLOOR, 'Below existing runtime memory floor')
+  if immediate:
+    evidence.update(status='blocked_memory_start_reserve', wait_budget_s=0, samples=1)
+    raise RuntimeError(evidence['status'])
   evidence['status'] = 'waiting'
   evidence['initial_shortfall_bytes'] = target - initial
   require(0 < supervisor.MAX_WAIT_S <= HEADROOM_LIMIT_S, 'Unexpected wait budget')
@@ -2146,10 +2176,16 @@ def watch(release, config, config_bytes, lock, compare=False):
   port = reverse_offroad()
   first_check = time.monotonic()
   evidence = {}
+  immediate = compare == LINES_NOW
+  if immediate:
+    compare = LINES
   if compare in (*RESERVE_MODES, *CPU_MODES):
     try:
       require(unchanged() and disk_ok(), 'Memory preflight guard denied')
-      wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence)
+      if immediate:
+        evidence['before'] = line_memory_snapshot()
+        require(unchanged() and disk_ok(), 'Memory observation guard denied')
+      wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence, immediate=immediate)
       if evidence['status'] == 'entry_headroom_observed':
         verify_install()
         require(reverse_offroad(port) == port and unchanged() and disk_ok(), 'Final memory guard denied')
@@ -2202,6 +2238,9 @@ def watch(release, config, config_bytes, lock, compare=False):
   reverse_offroad(port)
   require((ROOT / 'current').resolve() == release and config.read_bytes() == config_bytes,
           'Final Offroad or installation check failed')
+  if immediate:
+    evidence['after_worker'] = line_memory_snapshot()
+    evidence['worker_start_bytes'] = monitor['initial_available_bytes']
   if evidence:
     result['memory_admission'] = evidence
   return dict(result, minimum_available_bytes=monitor['minimum_available_bytes'])
@@ -2398,7 +2437,8 @@ def verify_lines(result):
   require((built or result.get('status') == 'lines_cpu_rejected') and result.get('engine_built') is built
           and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
           and result.get('total_cpu_sessions') == (10 if built else 9) and isinstance(runtime, dict)
-          and runtime.get('cpu_sessions') == 4 and runtime.get('arch') == 'aarch64' and runtime.get('version') == '1.23.2'
+          and runtime.get('cpu_sessions') == 4 and runtime.get('line_sessions_at_once') == 1
+          and runtime.get('arch') == 'aarch64' and runtime.get('version') == '1.23.2'
           and result.get('bridge_sha256') == POLICY_HASHES[1] and result.get('line_hashes') == list(LINE_HASHES)
           and result.get('columns') == list(LAYER_COLUMNS) and isinstance(rows, dict) and isinstance(counts, dict)
           and set(rows) == set(counts) == set(L2_BASELINES), 'Incomplete line comparison')
@@ -2449,7 +2489,7 @@ def verify_lines(result):
 
 
 def verify_result(result, compare=False):
-  if compare == LINES and isinstance(result, dict) and result.get('status') != 'aborted':
+  if compare in (LINES, LINES_NOW) and isinstance(result, dict) and result.get('status') != 'aborted':
     return verify_lines(result)
   if compare in (VISION, POLICY_PRECISION) and isinstance(result, dict) and result.get('status') != 'aborted':
     return verify_vision(result, policy=compare == POLICY_PRECISION)
@@ -2518,7 +2558,7 @@ def client(compare=False):
   probe.guard()
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
-  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, *CPU_MODES, *LAYER_MODES) else bool(compare)
+  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, LINES_NOW, *CPU_MODES, *LAYER_MODES) else bool(compare)
   source = Path(__file__).read_text().split('\n# Comma-only report readers', 1)[0] + f'\nhost_main({mode!r})\n'
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
@@ -2542,6 +2582,7 @@ def main():
   modes.add_argument('--trace-layers', action='store_true', help='CPU controls and one RAM-only FP32 plan with 16 added outputs')
   modes.add_argument('--trace-fp32-layers', action='store_true', help='Repeat original unchanged and trace only FP32 layers')
   modes.add_argument('--test-split-heads', action='store_true', help='Test independent output heads on three FP32 activations')
+  modes.add_argument('--test-vision-lines-if-ready', action='store_true', help='Observe Jetson memory and only run the line trial if ready now')
   modes.add_argument('--test-vision-lines', action='store_true', help='Isolate lane and road-edge precision on the disconnected bench')
   modes.add_argument('--test-policy-precision', action='store_true', help='Compare attention and current feature precision on the isolated bench')
   modes.add_argument('--test-vision-precision', action='store_true', help='Compare ARM Conv and L2 precision before a RAM-only all-head GPU trial')
@@ -2550,7 +2591,9 @@ def main():
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
   compare = args.compare_precision
-  if args.test_vision_lines:
+  if args.test_vision_lines_if_ready:
+    compare = LINES_NOW
+  elif args.test_vision_lines:
     compare = LINES
   elif args.test_policy_precision:
     compare = POLICY_PRECISION
@@ -2580,12 +2623,13 @@ def main():
     report = client(compare)
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  trial = compare if compare in (HYBRID, TRACE, L2, HEADS, *CPU_MODES, *LAYER_MODES) else ('precision_comparison' if compare else TRIAL)
+  trial = compare if compare in (HYBRID, TRACE, L2, HEADS, LINES_NOW, *CPU_MODES, *LAYER_MODES) else ('precision_comparison' if compare else TRIAL)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
-                engine_built=report.get('engine_built') if compare in (L2, *LAYER_MODES) else False, driving_approved=False,
+                engine_built=report.get('engine_built') if compare in (L2, LINES_NOW, *LAYER_MODES) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {LINES: 'lines_measured', POLICY_PRECISION: 'policy_precision_measured', VISION: 'vision_measured',
+  expected = {LINES: 'lines_measured', LINES_NOW: 'lines_measured',
+              POLICY_PRECISION: 'policy_precision_measured', VISION: 'vision_measured',
               GROUP_BIAS: 'group_bias_measured', CPU_TRACE: 'cpu_trace_measured',
               ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured',
               FP32_LAYERS: 'fp32_layers_measured', LAYERS: 'layers_measured',

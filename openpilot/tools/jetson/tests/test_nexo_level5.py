@@ -1060,13 +1060,20 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
     assert wide or not fp32_only
     return raw[wide], [dict(name=k, shape=shape(k), dtype='FLOAT') for k in (taps if wide else level5.NATIVE_TAPS)]
   monkeypatch.setattr(level5, 'layer_graph', layer_graph)
-  def refs(stack, a, b, progress, *extra):
-    if extra:
-      assert lines and [x.read_bytes() for x in (a, b, *extra)] == [b'bridge', b'dynamic', b'fixed', b'tail']
-      progress['cpu_runtime'] = dict(cpu_sessions=4, arch='aarch64', version='1.23.2')
-      packed = wide_out.copy()
-      packed[[117, 653]] = 3.
-      return SimpleNamespace(run=lambda _: {'outputs': packed[None]}), Line('dynamic'), Line('fixed'), Line('control')
+  opened = []
+  def refs(stack, a, b, progress):
+    if b is None:
+      kind = a.read_bytes().decode()
+      assert lines and not opened
+      opened.append(kind)
+      stack.callback(opened.pop)
+      progress['cpu_runtime'] = dict(cpu_sessions=1, arch='aarch64', version='1.23.2')
+      if kind == 'bridge':
+        packed = wide_out.copy()
+        packed[[117, 653]] = 3.
+        return (SimpleNamespace(run=lambda _: {'outputs': packed[None]}),)
+      assert kind in ('dynamic', 'fixed', 'tail')
+      return (Line('control' if kind == 'tail' else kind),)
     assert not fp32_only or a == 'original'
     progress['cpu_runtime'] = dict(cpu_sessions=2, arch='aarch64', version='1.23.2')
     def ref(wide):
@@ -1200,6 +1207,8 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
       return
     report = run()
     assert level5.verify_result(report, level5.LINES) is report
+    assert level5.verify_result(report, level5.LINES_NOW) is report
+    assert not opened and report['cpu_runtime']['line_sessions_at_once'] == 1
     assert len(json.dumps(report, separators=(',', ':'))) <= 4092
     assert report['line_over']['edge']['bridge'] == [8, 8]
     if drift:
@@ -1536,6 +1545,19 @@ def test_cli_requires_both_confirmations(monkeypatch):
     level5.main()
 
 
+@pytest.mark.parametrize('ready', [False, True])
+def test_line_memory_cli(monkeypatch, capsys, ready):
+  def client(mode):
+    assert mode == level5.LINES_NOW
+    return dict(status='lines_measured' if ready else 'aborted', engine_built=ready, numerical_equivalence_verified=False)
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-vision-lines-if-ready'])
+  assert level5.main() == int(not ready)
+  result = json.loads(capsys.readouterr().out)
+  assert result['trial'] == level5.LINES_NOW and result['engine_built'] is ready
+  assert not any(result[k] for k in ('driving_approved', 'production_cache_published', 'live_camera', 'usb_inference_measured'))
+
+
 def test_offroad_block_before_ssh(monkeypatch):
   monkeypatch.setattr(probe, 'guard', lambda: (_ for _ in ()).throw(RuntimeError('onroad')))
   monkeypatch.setattr(probe, 'ssh_command', lambda _: pytest.fail('unexpected command'))
@@ -1543,7 +1565,8 @@ def test_offroad_block_before_ssh(monkeypatch):
     level5.client()
 
 
-@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS, *level5.CPU_MODES, *level5.LAYER_MODES])
+@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS,
+                                      level5.LINES_NOW, *level5.CPU_MODES, *level5.LAYER_MODES])
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
@@ -1673,8 +1696,25 @@ def test_all_heads_memory_wait(monkeypatch, tmp_path, mode):
         assert len(samples) <= 1
 
 
+def test_line_memory_snapshot_is_read_only_and_can_lack_driver_counters(monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_diagnostics, nexo_n16_driver_trace as driver
+  def host(*, fields):
+    assert 'NvMapMemUsed' in fields and 'MemAvailable' in fields
+    return {'MemAvailable_bytes': 6196961280, 'NvMapMemUsed_bytes': 862355456, 'unexpected': 'private'}
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', host)
+  monkeypatch.setattr(driver, 'observe_nvmap', lambda row: row.update(nvmap_clients='permission_denied'))
+  monkeypatch.setattr(driver, 'dma_inventory', lambda: dict(status='observed', nvmap_exports=2, nvmap_export_bytes=1000))
+  data = level5.line_memory_snapshot()
+  assert data['host']['MemAvailable_bytes'] == 6196961280 and data['host']['NvMapMemFree_bytes'] is None
+  assert data['nvmap_clients'] == 'permission_denied' and data['dma']['nvmap_exports'] == 2
+  assert 'private' not in json.dumps(data) and data['root_cause_confirmed'] is False
+  monkeypatch.delattr(driver, 'observe_nvmap')
+  assert level5.line_memory_snapshot()['driver_observation'] == 'unavailable'
+
+
 @pytest.mark.parametrize('mode', ['ok', 'denied', 'live_denied', 'final_denied', 'low_ram', 'disconnect', 'runtime_floor', 'changed_config',
-                                  'ram_recovers', 'ram_dips', 'ram_unsafe', 'ram_disconnect', 'ram_ready', 'ram_cpu', 'ram_bias'])
+                                  'ram_recovers', 'ram_dips', 'ram_unsafe', 'ram_disconnect', 'ram_ready', 'ram_cpu', 'ram_bias',
+                                  'ram_line_now', 'ram_line_blocked', 'ram_line_floor', 'ram_line_drop'])
 def test_guarded_supervisor(tmp_path, mode):
   # The Jetson SSH helper runs in a fresh Python interpreter before NumPy or CUDA imports.
   subprocess.run([sys.executable, '-B', '-m', 'openpilot.tools.jetson.tests.test_nexo_level5', str(tmp_path), mode],
@@ -1711,6 +1751,10 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
     calls.append(1)
     if mode == 'changed_config' and len(calls) == 3:
       config.write_bytes(b'changed')
+    if mode == 'ram_line_blocked' or (mode == 'ram_line_drop' and len(calls) >= 2):
+      return 6196961280
+    if mode == 'ram_line_floor':
+      return supervisor.RUNTIME_FLOOR - 1
     if mode in ('ram_recovers', 'ram_dips', 'ram_disconnect') and (len(calls) == 1 or mode == 'ram_dips'):
       return 6795321344
     return 0 if mode in ('low_ram', 'ram_unsafe') or (len(calls) >= 3 and mode == 'runtime_floor') else supervisor.START_MIN
@@ -1724,9 +1768,13 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
   monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', forecast)
   monkeypatch.setattr(level5, 'artifacts', lambda *args: ())
   trial = {'ram_cpu': level5.CPU_TRACE, 'ram_bias': level5.GROUP_BIAS}.get(mode, level5.ALL_HEADS)
+  if mode.startswith('ram_line_'):
+    trial = level5.LINES_NOW
+    monkeypatch.setattr(supervisor, 'wait_for_headroom', lambda *a, **kw: pytest.fail('Unexpected memory wait'))
+    monkeypatch.setattr(level5, 'line_memory_snapshot', lambda: dict(nvmap_total_bytes=1 << 30, host={'Cached_bytes': 1005051904}))
   def simulated(*args, **kwargs):
     if mode.startswith('ram_'):
-      assert kwargs['trace'] == trial
+      assert kwargs['trace'] == (level5.LINES if trial == level5.LINES_NOW else trial)
       (tmp_path / 'started').touch()
     if mode == 'live_denied':
       level5.time.sleep(2)
@@ -1737,9 +1785,23 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
   with lockfile.open('rb') as lock:
     if mode.startswith('ram_'):
       level5.take_research_lock(lock)
+      if mode == 'ram_line_drop':
+        with pytest.raises(RuntimeError, match='existing 6.5 GiB reserve'):
+          level5.watch(release, config, b'test', lock, trial)
+        assert not (tmp_path / 'started').exists()
+        return
       result = level5.watch(release, config, b'test', lock, trial)
       admission = result['memory_admission']
-      if mode in ('ram_recovers', 'ram_ready', 'ram_cpu', 'ram_bias'):
+      if mode == 'ram_line_now':
+        assert admission['worker_start_bytes'] == supervisor.START_MIN
+        assert admission['after_worker'] == admission['before']
+      if mode == 'ram_line_blocked':
+        assert admission['shortfall_bytes'] == 782360576 and admission['wait_budget_s'] == 0
+        assert admission['samples'] == 1 and admission['before']['nvmap_total_bytes'] == 1 << 30
+        assert result['error'] == 'blocked_memory_start_reserve' and len(calls) == 1
+      if mode == 'ram_line_floor':
+        assert admission['status'] == 'blocked_memory_runtime_floor'
+      if mode in ('ram_recovers', 'ram_ready', 'ram_cpu', 'ram_bias', 'ram_line_now'):
         assert result['status'] == 'simulated' and (tmp_path / 'started').exists()
         assert admission['status'] == ('ready' if mode != 'ram_recovers' else 'entry_headroom_observed')
         assert ports == ([None, 2222] if mode != 'ram_recovers' else [None, 2222, 2222, 2222])

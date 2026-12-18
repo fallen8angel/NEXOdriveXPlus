@@ -547,6 +547,20 @@ fixed의 두 구간은 wide와 바이트 단위로 일치했습니다. 전체 �
 
 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 사본 `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 Jetlink `onnx_patch.py`에서 영상 의존성 추적과 상수 변환 방식을 확인했습니다. 기존 `vision_nodes`와 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 모델 출력 계약을 유지했습니다. CoreML용 가중치 전치 코드는 이식하지 않았습니다. 신규 외부 코드나 의존성은 없으며 기존 MIT 고지를 유지합니다.
 
+## 차선·도로 경계 검사 시작 전 메모리 부족
+
+Jetson에서 `2b5e23d3ffb32d25479020ae61410073174c69c7`을 실행한 로그에 따르면 120.001초간 599회 측정한 Linux MemAvailable은 5,907.9~5,924.1MiB였습니다. 시작 기준 6,656MiB를 충족한 횟수는 0회였습니다. 가장 여유가 있을 때도 731.9MiB, 마지막에는 746.1MiB 부족했습니다. 검사 작업을 시작하기 전 차단되어 추론 오차와 속도를 측정하지 못했습니다. 스왑은 사용되지 않았고 특정 프로세스나 드라이버가 원인인지 확인되지 않았습니다.
+
+차량과 물리적으로 분리한 독립 시험대에서 Offroad와 외장 추론 비활성, 다른 연구 미실행을 확인한 후 `--parked-no-research --disconnected-bench --test-vision-lines-if-ready`를 사용합니다. 기존 `--test-vision-lines`의 최대 120초 대기 방식도 유지됩니다.
+
+- 새 옵션은 메모리 상태를 한 번 기록한 뒤 가용량이 부족하면 추가 대기 없이 종료합니다. 충분하면 기존 감독기가 시작 직전 다시 확인하고 같은 차선·도로 경계 시험을 한 번만 진행합니다. 실행 하한 2GiB와 기존 안전 감시를 유지합니다. CPU 단독 경로도 기존 시작 조건을 따릅니다.
+- `memory_admission.before`에는 읽을 수 있는 메모리와 NvMap 및 DMA 버퍼 통계를 기록합니다. `initial_available_bytes`가 시작 조건을 판단한 별도 시점의 값입니다. 정상 종료 시 `worker_start_bytes`와 `after_worker`를 추가합니다. 권한이 없거나 지원되지 않는 항목은 비워 두거나 상태만 표시합니다. 표본 간 시간차와 항목 간 중복이 있어 합산하거나 가용량에 더하지 않습니다.
+- 기존 연구를 중단하거나 HUD, 서버, 스왑, 캐시, 커널 설정을 변경하지 않습니다. 부족한 상태에서 자동 재시도하거나 재부팅하지 않습니다.
+- 시작 후 비전 교정 단계의 CPU 세션 네 개는 순차 실행합니다. 각 세션과 익명 파일을 닫은 뒤 다음 경로를 열며 입력 해시, 그래프 해시, 반복 실행과 공개 출력 보존 검사를 유지합니다. 이 조치는 시작 전 메모리 부족을 해소하지 않습니다.
+- 로컬 x86_64 Linux에서 ONNX Runtime 1.23.2로 같은 네 그래프를 메모리에 준비하고 각 입력 8개를 반복 실행했습니다. 이 구간의 별도 프로세스 최대 RSS는 동시 로딩 456,920KiB, 순차 로딩 307,388KiB였습니다. 출력 묶음 SHA-256은 양쪽 모두 `0bcb9220bfa00cf848773ea63650a352898a566930eae5d6dabfa720f1808caa`였습니다. 전체 시험의 최대 점유량과 Jetson 실기 절감량은 미확인입니다.
+
+당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`, 사본 carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`, 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 동일한 Jetlink `server/platform.py`(blob `9d27fcc1a30efd665c3d16f7b8f1090a7c797ab6`)에서 Linux 가용량 판정 근거를 확인했습니다. NEXO `fd2873d0bdb041bd065f44b80d7f1580f403596d`의 `nexo_n16_driver_trace.py`(blob `15c60f9172e133bc87789a2f095ed169089f96ac`)와 `nexo_n16_candidate_supervisor.py`(blob `4c134ddc65bafbe8653bf3922c94974ad6a7db3e`)를 재사용합니다. 기존 MIT 고지와 N16 코드는 유지합니다.
+
 ## 출처 및 호환성
 
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/onnx_patch.py`(blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`)에서 layernorm_in_fp32의 국소 형 변환 방식을 참고했습니다. 해당 함수는 LayerNormalization용이어서 ReduceL2 경로만 별도로 구현했습니다. 기존 MIT 고지를 유지합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `server/backends/trt/build.py`(blob `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`)와 NEXO `fd2873d0`의 nexo_n16_trt_memory, nexo_n16_integrated_precision, trt_observation을 대조했습니다. 기존 N16 연구 파일은 변경하지 않았습니다.
