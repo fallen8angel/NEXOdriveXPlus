@@ -280,6 +280,34 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 
 로컬 x86_64 ONNX Runtime 1.23.2에서 실제 모델과 별도 로컬 기준값으로 모의 시험을 수행했습니다. 원본 반복 및 FP32 계측 전후 차이는 두 입력군에서 0이었습니다. FP32 CPU와 원본 CPU의 0.005 초과 수는 스트레스 420개, 단일 펄스 390개였습니다. 두 선형 연산의 CPU 재계산 오차는 각각 약 0.0000030과 0.0000077이었습니다. GPU 역할에도 CPU를 사용했으며 Jetson 실측은 별도로 필요합니다. 기기용 해시를 로컬 기준으로 변경하지 않았습니다.
 
+## 영상 및 정책 출력 12개 갈래의 독립 재계산
+
+Jetson에서 `bb3afe01af6cedefe05cd0d1e3408e344a184b4a`의 `--trace-fp32-layers`를 실행한 결과는 `fp32_layers_measured`였습니다. 두 입력군의 원본 반복 검사와 FP32 CPU 계측 전후 최종 차이는 모두 0이었습니다. 임시 계측 엔진 SHA-256은 `037dfbd18923217fc119b593a117ef89bd810184ea1e075146211c34ab6aaf02`입니다.
+
+| 각 8개 사례 | 스트레스 | 단일 펄스 |
+| --- | ---: | ---: |
+| 계측 GPU와 보관 GPU의 0.005 초과 개수 | 2 | 1 |
+| 두 GPU 엔진의 최대 절대 차이 | 0.5 | 0.0078125 |
+| 계측 GPU와 FP32 CPU의 주행 계획 최대 차이 | 940 | 53.4375 |
+| 계측 GPU와 FP32 CPU의 정규화 영상 출력 최대 차이 | 93.765625 | 93.765625 |
+| 계측 GPU와 원본 CPU의 0.005 초과 개수 | 19,584 | 19,356 |
+| FP32 CPU와 원본 CPU의 0.005 초과 개수 | 18,821 | 19,330 |
+
+두 엔진의 차이는 주행 계획 구간에서 허용치를 넘었습니다. 계측 엔진이 보관 엔진과 동일하게 계산한다고 가정하지 않습니다. GPU와 FP32 CPU의 `vision/relu_36`, `vision/relu_9`, `policy/relu_3` 최대 차이는 각각 0.0003759861, 0.0002254546, 0.001098633이었습니다. 앞서 조사한 `vision/linear_7`과 `policy/linear_10`은 각 실행 환경의 입력으로 독립 검산했을 때 최대 절대 오차가 0.000009 미만이었습니다. 최종 출력의 차이가 커지는 원인은 아직 확정할 수 없습니다.
+
+차량과 분리된 시험대에서 기존 Offroad, Display Only, 연구 잠금과 메모리 조건을 모두 지키고 다음 모드를 사용합니다. 다른 연구를 중단하지 마십시오.
+
+```bash
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --test-split-heads
+```
+
+- 원본 반복 검사와 FP32 CPU 계측 전후 검사를 유지합니다. FP32 임시 복사본에 위 세 지점과 대표 경로 26개 중간값을 노출합니다. 연산과 가중치는 유지합니다. 계측용 그래프 SHA-256은 `eb172ce7faf78c9d9b823d3e2a3525bbf657737355389c2d1447d259ab4466fc`이며 추가 출력은 26,188바이트입니다. 기존 엔진을 확인하고 종료한 뒤 전용 계측 엔진 한 개를 메모리에서만 빌드합니다.
+- 각 환경에서 수집한 세 지점을 입력으로 사용해 직접 영상 출력 5개, 정규화 영상 출력 5개, 정책 출력 2개를 NumPy FP64로 별도 계산합니다. 각 갈래의 선형 연산, 편향, 활성화, 잔차 덧셈, 배율을 연산 순서에 맞춰 적용합니다. 은닉 상태 512개는 각 환경의 최종 값을 그대로 전달하며 별도 계산의 정확도 근거로 사용하지 않습니다. 두 패딩 값과 최종 순서 및 FP16 형식을 유지합니다.
+- `probe_vs_archive`에서 계측 영향을 먼저 확인합니다. `cpu_tail_vs_wide`와 `gpu_tail_vs_probe`는 각 환경의 원래 출력과 독립 재계산 결과의 차이입니다. `gpu_tail_vs_cpu_tail`은 동일한 FP64 연산에 두 환경의 입력을 넣었을 때의 차이입니다. `gpu_tail_vs_archive`와 `gpu_tail_vs_original`은 계측 GPU의 중간값에서 재계산한 결과를 보관 엔진과 원본 CPU에 각각 대조합니다.
+- `cpu_local`, `gpu_local`의 세 행은 순서대로 영상 메타 정보, 선행차, 주행 계획입니다. 열은 `stages` 순서이며 첫 행은 배율 연산이 없어 8열입니다. 각 연산의 **실제 입력**에 FP64 계산을 한 번만 적용해 측정된 해당 연산 출력과 비교합니다. 앞 단계의 오차가 누적된 재계산과 분리합니다. 표시용 중간 오차는 유효 숫자 7자리로 기록합니다.
+- x86_64 ONNX Runtime 1.23.2에서 실제 모델과 모의 GPU로 시험했습니다. FP32 CPU와 독립 재계산의 최종 차이는 두 입력군에서 각각 20,608개 중 2개가 0.005를 넘었고 최대 0.015625였습니다. 이 결과는 Jetson 실측과 분리합니다. `split_layers_measured`는 측정 완료만 뜻합니다. 수치 동등성, 연속 140프레임, USB 추론 20Hz 및 HUD 동시 작동은 별도 검증 대상입니다.
+- 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 당근깃 사본 carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 Jetlink onnx_patch.py 및 TensorRT build.py를 대조했습니다. 두 파일은 각각 동일한 blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`, `40a4efca5f87ea72b705d0a26e5b41b04e43e42a`입니다. 기존 Gemm 변환은 MatMul과 Add를 묶는 용도로 이 모델의 출력 연산 검산에 적용하지 않았습니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 설치된 형상·의존성 검사 및 빌더 설정, 기존 엑스플러스 검사기를 재사용합니다. 써니파일럿 master `5e47de5df2bbd8496a3307b6b43061a626716208`과 콤마사깃 master `7b463c9ba4eef682ba179e5ac24da4110d65d573`의 파일 목록을 확인했습니다. 외부 코드를 이식하거나 MIT 고지를 변경하지 않았습니다.
+
 ## 출처 및 호환성
 
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/onnx_patch.py`(blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`)에서 layernorm_in_fp32의 국소 형 변환 방식을 참고했습니다. 해당 함수는 LayerNormalization용이어서 ReduceL2 경로만 별도로 구현했습니다. 기존 MIT 고지를 유지합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `server/backends/trt/build.py`(blob `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`)와 NEXO `fd2873d0`의 nexo_n16_trt_memory, nexo_n16_integrated_precision, trt_observation을 대조했습니다. 기존 N16 연구 파일은 변경하지 않았습니다.
