@@ -1366,12 +1366,13 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
 
 
 @pytest.mark.parametrize('failure', ['parse', 'build', None])
-@pytest.mark.parametrize('layers,pooled', [(True, False), (False, False), (True, True)])
+@pytest.mark.parametrize('layers,pooled', [(True, False), (False, False), (True, True), (True, 'cadence')])
 def test_memory_builder_bounds_and_failures(monkeypatch, failure, layers, pooled):
   import hashlib
   monkeypatch.setattr(level5, 'L2_SHA', hashlib.sha256(b'fixture').hexdigest())
   monkeypatch.setattr(level5, 'LAYER_SHAS', (None, level5.L2_SHA))
   monkeypatch.setattr(level5, 'POOL_SHA', level5.L2_SHA)
+  monkeypatch.setattr(level5, 'STAGE_SHA', level5.L2_SHA)
   flags, limits = ({'tf32'} if layers else set()), {}
   config = SimpleNamespace(set_flag=flags.add, clear_flag=flags.discard, get_flag=flags.__contains__, max_aux_streams=2,
                            set_memory_pool_limit=limits.__setitem__, get_memory_pool_limit=limits.get)
@@ -1396,10 +1397,11 @@ def test_memory_builder_bounds_and_failures(monkeypatch, failure, layers, pooled
   progress = {}
   if failure:
     with pytest.raises(ValueError, match=failure + ' failed'):
-      level5.bench_plan(b'fixture', trt, build, progress, layers=layers, pooled=pooled)
+      level5.bench_plan(b'fixture', trt, build, progress, layers=layers, pooled=bool(pooled), cadence=pooled == 'cadence')
     assert not progress.get('engine_built')
   else:
-    assert level5.bench_plan(b'fixture', trt, build, progress, layers=layers, pooled=pooled) == b'plan' and progress['engine_built']
+    assert level5.bench_plan(b'fixture', trt, build, progress, layers=layers, pooled=bool(pooled), cadence=pooled == 'cadence') == b'plan'
+    assert progress['engine_built']
 
 
 def test_l2_counts_every_output_and_never_approves(spec):
@@ -1587,7 +1589,8 @@ def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   monkeypatch.setattr(probe, 'child', local)
   read = probe.read_peer
   def bounded(peer, *, timeout):
-    assert timeout == (650 if compare in (level5.ALL_HEADS, level5.VISION, level5.POLICY_PRECISION, level5.LINES, level5.POOL, *level5.CPU_MODES) else 530)
+    assert timeout == (650 if compare in (level5.ALL_HEADS, level5.VISION, level5.POLICY_PRECISION, level5.LINES,
+                                         level5.POOL, level5.CADENCE, *level5.CPU_MODES) else 530)
     return read(peer, timeout=timeout)
   monkeypatch.setattr(probe, 'read_peer', bounded)
   assert level5.client(compare)['error'] == 'Jetson required'
@@ -1716,8 +1719,8 @@ def test_line_memory_snapshot_is_read_only_and_can_lack_driver_counters(monkeypa
   assert level5.line_memory_snapshot()['driver_observation'] == 'unavailable'
 
 
-@pytest.mark.parametrize('mode', ['resident', 'mapped', 'pooled', 'denied', 'ok', 'live_denied', 'final_denied', 'low_ram', 'disconnect', 'runtime_floor',
-                                  'changed_config',
+@pytest.mark.parametrize('mode', ['resident', 'mapped', 'pooled', 'cadence', 'denied', 'ok', 'live_denied', 'final_denied', 'low_ram', 'disconnect',
+                                  'runtime_floor', 'changed_config',
                                   'ram_recovers', 'ram_dips', 'ram_unsafe', 'ram_disconnect', 'ram_ready', 'ram_cpu', 'ram_bias',
                                   'ram_line_now', 'ram_line_blocked', 'ram_line_floor', 'ram_line_drop'])
 def test_guarded_supervisor(tmp_path, mode):
@@ -1801,15 +1804,16 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
       assert result['status'] == 'simulated' and ports == [None, 2222, 2222]
       assert result['resident_memory']['initial_available_bytes'] == 6198005760
       assert result['resident_memory']['after_worker']['available_bytes'] == 6198005760
-    elif mode == 'pooled':
+    elif mode in ('pooled', 'cadence'):
       scope = {}
-      exec(level5.pool_source(), scope)
+      selected = level5.CADENCE if mode == 'cadence' else level5.POOL
+      exec(level5.pool_source(cadence=mode == 'cadence'), scope)
       def check_mode(*args, trace):
-        assert trace == level5.POOL and args[2] == level5.FP32
+        assert trace == selected and args[2] == level5.FP32
         return {'status': 'simulated'}
       scope.update(ROOT=tmp_path, artifacts=lambda *a: (), validate=check_mode)
       level5.take_research_lock(lock)
-      result = scope['watch'](release, config, b'test', lock, level5.POOL)
+      result = scope['watch'](release, config, b'test', lock, selected)
       assert result['status'] == 'simulated' and ports == [None, 2222]
       assert result['memory_admission']['start_reserve_bytes'] == supervisor.START_MIN
       assert 'resident_memory' not in result
@@ -1956,7 +1960,7 @@ def test_resident_limits(monkeypatch, fault):
     assert events == [] if fault == 'low' else events[0] == 'start' and events[-1] == 'stop'
 
 
-@pytest.mark.parametrize('fault', ['ok', 'device', 'layout', 'address', 'binding', 'execute', 'cleanup', 'pooled'])
+@pytest.mark.parametrize('fault', ['ok', 'device', 'layout', 'address', 'binding', 'execute', 'cleanup', 'pooled', 'cadence'])
 def test_mapped_plan_one_synchronized_allocation(spec, tmp_path, monkeypatch, fault):
   from collections import namedtuple
   import numpy as np
@@ -1970,11 +1974,13 @@ def test_mapped_plan_one_synchronized_allocation(spec, tmp_path, monkeypatch, fa
   monkeypatch.setattr(level5, 'LEVEL5_SHA', prepare_engine.digest(plan))
   ns = SimpleNamespace
   events, addresses = [], {}
-  pooled = fault == 'pooled'
+  cadence = fault == 'cadence'
+  pooled = cadence or fault == 'pooled'
   output = level5.POOL_TENSOR if pooled else 'outputs'
   if pooled:
     contract['inputs'] = [v for v in contract['inputs'] if v['name'] in level5.IMAGES]
-    contract['outputs'] = [dict(name=output, shape=[1, 1024], dtype='FLOAT')]
+    features = level5.STAGE_SHAPES if cadence else {output: (1, 1024)}
+    contract['outputs'] = [dict(name=k, shape=v, dtype='FLOAT') for k, v in features.items()]
     feeds = {k: feeds[k] for k in level5.IMAGES}
   shapes = {v['name']: tuple(v['shape']) for v in contract['inputs'] + contract['outputs']}
   def bind(name, address):
@@ -1987,14 +1993,15 @@ def test_mapped_plan_one_synchronized_allocation(spec, tmp_path, monkeypatch, fa
   ctx = ns(set_tensor_address=bind, execute_async_v3=execute)
   plan_obj = ns(num_io_tensors=len(shapes), get_tensor_name=list(shapes).__getitem__, get_tensor_shape=shapes.__getitem__,
                 get_tensor_location=lambda n: 1, get_tensor_format=lambda n: 1, get_tensor_vectorized_dim=lambda n: 0 if fault == 'layout' else -1,
-                get_tensor_dtype=lambda n: 2 if pooled and n == output else 1, get_tensor_mode=lambda n: int(n != output), create_execution_context=lambda: ctx)
+                get_tensor_dtype=lambda n: 2 if pooled and n in features else 1,
+                get_tensor_mode=lambda n: int(n in level5.IMAGES if pooled else n != output), create_execution_context=lambda: ctx)
   def logger(severity):
     return severity
   logger.WARNING = 1
   trt = ns(TensorLocation=ns(DEVICE=1), TensorFormat=ns(LINEAR=1), TensorIOMode=ns(INPUT=1), Logger=logger,
            Runtime=lambda log: ns(deserialize_cuda_engine=lambda b: plan_obj))
   def alloc(n, flag):
-    assert n == (1576960 if pooled else 1603840) and flag == 2
+    assert n == (2363392 if cadence else 1576960 if pooled else 1603840) and flag == 2
     events.append('alloc')
     return 4096
   def free(ptr):
@@ -2009,18 +2016,18 @@ def test_mapped_plan_one_synchronized_allocation(spec, tmp_path, monkeypatch, fa
   vendor = ns(trt=trt, cudart=cuda, TRT_TO_NP={1: np.float16, 2: np.float32}, _np_from_ptr=lambda ptr, shape, dtype: np.empty(shape, dtype),
               Binding=namedtuple('Binding', 'name shape dtype nbytes device_ptr host_ptr host is_input'))
   def trial():
-    with level5.mapped_plan(vendor, plan, contract, pool_digest=prepare_engine.digest(plan) if pooled else None) as gpu:
+    with level5.mapped_plan(vendor, plan, contract, pool_digest=prepare_engine.digest(plan) if pooled else None, cadence=cadence) as gpu:
       assert set(addresses) == set(shapes)
       ranges = sorted((v.device_ptr, v.device_ptr + v.nbytes) for v in gpu.bindings.values())
       assert all(a % 256 == 0 and 8192 <= a < b <= 8192 + gpu.mapped_bytes for a, b in ranges)
       assert all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:], strict=False))
       if pooled:
         gpu.load_inputs(feeds)
-        assert not level5.pooled_vector(gpu.run_without_graph()).any()
+        onnx_contract.validate_outputs(gpu.run_without_graph(), features)
       else:
         assert not level5.plain_sample(gpu, feeds).any()
       assert events == ['alloc', 'execute', 'sync']
-  if fault in ('ok', 'pooled'):
+  if fault in ('ok', 'pooled', 'cadence'):
     trial()
   else:
     with pytest.raises((ValueError, RuntimeError)):
@@ -2129,6 +2136,11 @@ def test_pool_real_partitions_are_pinned_and_image_only():
   assert len(prefix.output) == 1 and prefix.output[0] == tail.input[0]
   assert {v.name for v in tail.input} == {level5.POOL_TENSOR, 'desire_pulse', 'traffic_convention', 'action_t', 'features_buffer'}
   assert not any(n.op_type == 'Conv' for n in tail.node)
+  with ExitStack() as files:
+    first, bodies = level5.cadence_parts(graph, files)
+    assert set(bodies) == {'stem', 'middle', 'view'}
+    assert [v.name for v in onnx.load(first).graph.output] == list(level5.STAGE_SHAPES)
+    assert [len(onnx.load(bodies[k]).graph.node) for k in ('stem', 'middle', 'view')] == [343, 312, 240]
   assert list(tail.output) == list(graph.graph.output)
 
 
@@ -2185,6 +2197,109 @@ def test_pool_wire_computes_all_outputs_from_own_gpu_feature(fault):
   result['head_over']['stress'][0] = 0
   with pytest.raises(ValueError, match='head counts'):
     level5.verify_result(result, level5.POOL)
+
+
+@pytest.mark.parametrize('key', list(level5.STAGE_TAILS))
+def test_cadence_independent_history_and_missed_periods(spec, key):
+  import numpy as np
+  scope = {}
+  exec(level5.pool_source(cadence=True), scope)
+  now = 0
+  def clock():
+    nonlocal now
+    now += 1000
+    return now
+  def sleep(seconds):
+    nonlocal now
+    now += round(seconds*1e9)
+  scope['time'] = SimpleNamespace(perf_counter_ns=clock, sleep=sleep)
+  data = {k: np.zeros(spec.input_shapes[k], np.float16) for k in level5.IMAGES}
+  features = {k: np.zeros(v, np.float32) for k, v in level5.STAGE_SHAPES.items()}
+  gpu = SimpleNamespace(host_input=data.get, run_without_graph=lambda: features)
+  history = []
+  def run(feeds):
+    nonlocal now
+    assert not set(level5.IMAGES).intersection(feeds)
+    field = level5.ARM_TAP if key == 'arm_control' else level5.STAGE_TAILS[key][0]
+    assert feeds[field] is features[level5.STAGE_TAILS[key][0]]
+    history.append(feeds['features_buffer'].copy())
+    if len(history) == 3:
+      now += 111000000
+    result = np.zeros((1, 2576), np.float16)
+    result[0, 1064] = 2
+    return {'outputs': result}
+  reference = [np.zeros(2576, np.float16)]*140
+  row = scope['cadence_sequence'](spec, SimpleNamespace(run=run), gpu=gpu, key=key,
+                                  references={'original': reference, 'wide': reference})
+  assert len(history) == 140 and not history[0].any() and history[-1].max() == 2
+  assert row['misses'] == 1 and row['skipped'] == 2 and row['ms']['total'][-1] > 110.
+  assert row['original'] == row['wide'] == [140, 0, 0, 2, 0, 0, 1]
+  target = np.zeros(2576, np.float16)
+  feeds = {k: np.full(v.shape, 255, np.uint8) for k, v in data.items()}
+  from openpilot.tools.jetson.model_accuracy import input_digest
+  samples = {name: [(feeds, target, input_digest(feeds), target)]*8 for name in ('stress', 'edge', 'patterns')}
+  def suffix(args):
+    assert all(np.all(a == 255) for a in data.values())
+    out = target.copy()
+    out[[117, 653, 1576]] = .5
+    return {'outputs': out[None]}
+  fixed = scope['cadence_static'](samples, gpu, SimpleNamespace(run=suffix), key)
+  assert fixed['cohort_over'] == [24, 24, 24]
+  result = dict(status='cadence_measured', frames=140, cases=24, period_ms=50, mapped_bytes=2363392,
+                prefix_sha256=level5.STAGE_SHA, plan_sha256='e'*64, cpu_control_identical=True, replay_identical=True,
+                numerical_equivalence_verified=False, engine_built=True, paths={k: dict(fixed, sequence=row) for k in level5.STAGE_TAILS})
+  assert len(json.dumps(result, separators=(',', ':')).encode()) < 4092
+  assert level5.verify_result(result, level5.CADENCE) is result
+  for name, bad in [('frames', 139), ('paths', {}), ('numerical_equivalence_verified', True), ('replay_identical', False)]:
+    with pytest.raises(ValueError):
+      level5.verify_cadence(dict(result, **{name: bad}))
+  row['misses'] = 0
+  with pytest.raises(ValueError, match='deadlines'):
+    level5.verify_cadence(result)
+  features['vision/view'][0, 0] = np.nan
+  with pytest.raises(ValueError, match='finite'):
+    scope['cadence_static'](samples, gpu, SimpleNamespace(run=suffix), key)
+
+
+def test_cadence_codec_guard_and_fallback():
+  pytest.importorskip('zstandard')
+  import numpy as np
+  calls = []
+  planes = np.random.default_rng(7).integers(0, 256, (6, 128, 256), np.uint8)
+  result = level5.cadence_codec(planes, lambda: calls.append(True))
+  assert len(calls) == 33
+  assert [result[k]['frames'] for k in ('reset', 'photo', 'noise')] == [3, 22, 7]
+  assert result['noise']['median_p95_max'][0][:2] == [395352, 395352]
+  for source, chosen, cost in result['photo']['median_p95_max']:
+    assert 0 < chosen <= source <= 395352 and cost > 0
+  with pytest.raises(RuntimeError, match='lost'):
+    level5.cadence_codec(planes, lambda: (_ for _ in ()).throw(RuntimeError('lost')))
+
+
+@pytest.mark.parametrize('key', ['arm_control', 'middle'])
+def test_cadence_requires_exact_cut_before_gpu(key):
+  import numpy as np
+  from openpilot.tools.jetson.model_accuracy import input_digest
+  scope = {}
+  exec(level5.pool_source(cadence=True), scope)
+  feeds = dict(img=np.zeros(1, np.uint8), big_img=np.ones(1, np.uint8), action_t=np.zeros(1, np.float16))
+  wide = np.zeros(2576, np.float16)
+  original = np.ones_like(wide)
+  samples = {'stress': [(feeds, original, input_digest(feeds), wide)]}
+  name = level5.ARM_TAP if key == 'arm_control' else 'vision/add_3'
+  vector = np.zeros(1, np.float32)
+  output = (original if key == 'arm_control' else wide).copy()
+  def first(args):
+    assert set(args) == set(level5.IMAGES)
+    return {name: vector}
+  def last(args):
+    assert set(args) == {name, 'action_t'} and args[name] is vector
+    return {'outputs': output[None]}
+  scope['cpu_references'] = lambda *a: (SimpleNamespace(run=first), SimpleNamespace(run=last))
+  scope['cadence_controls']('front', {key: 'back'}, samples, {})
+  output[0] += np.float16(.001)
+  with pytest.raises(ValueError, match='Partition control changed'):
+    scope['cadence_controls']('front', {key: 'back'}, samples, {})
 
 
 if __name__ == '__main__':
