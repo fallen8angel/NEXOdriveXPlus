@@ -195,6 +195,36 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 
 로컬 x86_64 ONNX Runtime 1.23.2에서 16개 입력의 원본 CPU와 수정 CPU 전체 출력 최대 절대 오차는 0이었습니다. GPU 역할도 CPU로 대체한 모의 검사에서는 x86_64 기준 해시를 사용했습니다. Jetson용 검증기는 실기 해시만 허용합니다.
 
+## Orin 실측과 출력 구간별 재계산
+
+콤마4에서 연구 커밋 `2fa52747af16fa254c74cfa93e5fb0df3c3b9108`의 `--test-l2-fp32`를 실행한 결과입니다. 원본과 수정본의 CPU 오차는 16개 입력 모두 0이었습니다. TensorRT가 Conv+GELU를 처리하지 못한 전략 4와 2를 건너뛰었지만 임시 엔진 빌드와 추론은 성공했습니다. 엔진 SHA-256은 `2d535d6c2dc235d86571e5c4a20e4d53821d410d9d779dcf417802cde788c0b7`입니다. 이 임시 엔진은 종료 후 재사용하지 않습니다.
+
+| 원본 CPU 대비 지표 | 기존 수준 5 | L2만 FP32 |
+|---|---:|---:|
+| 단일 펄스에서 은닉 벡터가 0이 된 사례 | 7/8 | 0/8 |
+| 단일 펄스 최대 절대 오차 | 216.703125 | 251.90625 |
+| 단일 펄스에서 0.005 초과 | 19,367/20,608 | 19,360/20,608 |
+| 스트레스 입력 최대 절대 오차 | 1,820 | 1,596 |
+
+새 엔진의 은닉 벡터 길이는 0.9997568~1.0003673입니다. 개별 은닉 값의 최대 오차는 0.21160888671875이고 L2를 거치지 않는 첫 117개 출력도 28.142578125까지 달라졌습니다. 길이가 복구되어도 방향이나 출력 정확도가 보장되지 않습니다. 정규화 외의 오차가 있고 빌드 과정에서 선택된 구현도 달라질 수 있습니다. L2만 바꾼 후보는 정확도 기준 미달입니다.
+
+### 보관된 FP32 엔진으로 오차 분리
+
+차량 분리, 시동 OFF, 실제 Offroad, USB NCM 연결, HUD 전용 설치 유지, 외장 AI 및 다른 연구 미실행 조건에서만 사용합니다. 기존 시험 엔진 외에 새 엔진을 만들지 않습니다.
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --trace-heads
+```
+
+- 보관된 `fp32_compute` 엔진의 SHA-256 `fb1db9b28c779469e26326bec3b4fc7a3fe8257b6e5f621a2775a6de7cf3be60`을 확인합니다. 이 후보는 같은 FP32 CPU 대비 은닉 값 최대 오차가 0.0001220703125로 작았으나 영상 오차는 93.765625였습니다. 새 L2 엔진과 구분합니다.
+- 원본과 FP32 각각에 대해 전체 CPU 세션 1개와 영상·정책 재계산 세션 2개를 사용합니다. 입력 2종 각 8개의 입력 및 Jetson 원본 CPU 해시를 확인합니다. 각 GPU 실행은 한 차례 더 반복하여 일치 여부를 확인합니다.
+- 원본 그래프의 두 경로는 같은 영상 특징에서 같은 가중치로 정규화 벡터를 계산합니다. 외부로 노출된 `vision/div_2` 512개 값으로 `vision/div_1` 뒤의 차선·도로 경계·선행차 947개와 정책 1,000개를 다시 계산합니다. 직접 출력 117개와 은닉 512개는 입력 출처의 값을 유지하고 모든 비교에 포함합니다. 실제 내부 값의 일치 여부는 미확인입니다.
+- `columns`의 첫 값은 사례 8개를 합쳐 허용치를 넘은 개수입니다. 나머지는 구간별 최대 절대 오차입니다. `gpu_vs_original`, `fp32_vs_original`, `gpu_vs_fp32`는 전체 실행끼리 비교합니다. `original_control`과 `fp32_control`은 각 CPU 출력의 은닉 값으로 자기 출력을 재계산할 때 생기는 차이입니다.
+- `gpu_vs_replay`는 GPU 전체 출력과 GPU 은닉 값을 넣은 FP32 CPU 재계산을 비교합니다. `hidden_effect`는 같은 FP32 CPU 계산에 GPU 은닉 값과 FP32 CPU 은닉 값을 각각 넣어 비교합니다. 이 행의 직접 출력과 은닉 열은 두 입력 출처의 차이입니다. `native_replay_vs_original`과 `wide_replay_vs_original`은 같은 GPU 은닉 값에 원본 또는 FP32 계산을 적용해 원본 CPU와 비교합니다.
+- `heads_measured`는 진단 종료만 의미합니다. 증거만으로 최초 오류 연산을 단정하거나 차량 적용을 승인하지 않습니다. 로컬 x86_64 ONNX Runtime 1.23.2에서 GPU 역할도 FP32 CPU로 모의했습니다. 단일 펄스에서 FP32 자체 재계산의 오차는 최대 0.0625였습니다. 반올림과 경로 분리의 영향도 대조해야 합니다.
+
+당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `third_party/jetlink/jetlink/onnx_patch.py`에서 `vision_nodes` 구현의 일치를 확인했습니다. 설치본의 해당 함수, 기존 정책 그래프 추출과 CPU 검증기를 사용합니다. 기존 MIT 고지와 N16 파일을 유지합니다.
+
 ## 출처 및 호환성
 
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/onnx_patch.py`(blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`)에서 layernorm_in_fp32의 국소 형 변환 방식을 참고했습니다. 해당 함수는 LayerNormalization용이어서 ReduceL2 경로만 별도로 구현했습니다. 기존 MIT 고지를 유지합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `server/backends/trt/build.py`(blob `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`)와 NEXO `fd2873d0`의 nexo_n16_trt_memory, nexo_n16_integrated_precision, trt_observation을 대조했습니다. 기존 N16 연구 파일은 변경하지 않았습니다.

@@ -27,6 +27,7 @@ FP32_SHA = 'fb1db9b28c779469e26326bec3b4fc7a3fe8257b6e5f621a2775a6de7cf3be60'
 INPUTS_SHA = '347a845e303eddaf69d27f1ee70917d8f92af1c4da2033fdf1e1224bde81a2d3'
 TRACE = 'policy_boundary'
 HYBRID = 'hybrid_check'
+HEADS = 'head_replay'
 EDGE_SHA = '421c8fc58a11deab7db69d942675ae4307ab8fa03ace13982d5ca892b3acb7c3'
 HISTORY_SLOTS = 24
 PULSES = ('stress', 'quiet', 'edge')
@@ -401,6 +402,109 @@ def trace_policy(release, progress, *, hybrid=False):
               plan_sha256=pins, cpu_runtime=progress['cpu_runtime'], numerical_equivalence_verified=False)
 
 
+def head_reference(graph, wide):
+  """Recompute five normalized vision outputs and policy from the exposed hidden vector."""
+  import numpy as np
+  import onnx
+  from jetlink.onnx_patch import vision_nodes
+  from onnx.utils import Extractor
+  from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
+  # Both summarizers share their input and have byte-identical weights in this pinned model.
+  # Do not assume that the runtime computes their intermediate tensors identically.
+  names = ['vision/' + name for name in ('linear_34', 'linear_32', 'linear_33', 'mul_14', 'linear_31')]
+  concat, = [node for node in graph.graph.node if 'vision/outputs' in node.output]
+  require(concat.op_type == 'Concat' and list(concat.input[5:]) == [*names, 'vision/div_2']
+          and concat.name in vision_nodes(graph), 'Unexpected vision output order')
+  hidden = 'vision/div_1'
+  head = Extractor(onnx.shape_inference.infer_shapes(graph)).extract_model([hidden], names)
+  session = cpu_session(head)
+  policy = policy_reference(graph, wide)
+  dtype = np.float32 if wide else np.float16
+
+  def replay(feeds, output):
+    parts = session.run(names, {hidden: output[None, 1064:1576].astype(dtype)})
+    require(len(parts) == len(names) and all(v.shape == (1, n) and v.dtype == dtype
+            for v, n in zip(parts, (528, 8, 264, 144, 3), strict=True)), 'Invalid vision head outputs')
+    vision = np.concatenate(parts, axis=1)[0].astype(np.float16)
+    require(np.isfinite(vision).all(), 'Nonfinite vision replay')
+    return np.concatenate((output[:117], vision, output[1064:1576], policy(feeds, output)))
+  return replay
+
+
+HEAD_GROUPS = {'direct': (0, 117), 'lanes': (117, 645), 'lane_prob': (645, 653), 'road': (653, 917),
+               'lead': (917, 1061), 'lead_prob': (1061, 1064), 'hidden': (1064, 1576),
+               'plan': (1576, 2566), 'desire_pad': (2566, 2576)}
+HEAD_CHECKS = ('gpu_vs_original', 'fp32_vs_original', 'gpu_vs_fp32', 'original_control', 'fp32_control',
+               'gpu_vs_replay', 'hidden_effect', 'native_replay_vs_original', 'wide_replay_vs_original')
+
+
+def head_cases(spec, engine, original, adapted, contract, replays):
+  """Same CPU head with two inputs, then two CPU heads with the same input."""
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  names = ('lane_lines', 'lane_lines_prob', 'road_edges', 'lead', 'lead_prob', 'hidden_state', 'plan')
+  require(all(spec.output_slices[name] == slice(*bounds)
+              for name, bounds in zip(names, list(HEAD_GROUPS.values())[1:-1], strict=True)), 'Head contract mismatch')
+  native, wide = replays
+  rows = {}
+  for key, pulse, pin in (('edge', 2, EDGE_SHA), ('stress', 0, INPUTS_SHA)):
+    inputs, outputs = hashlib.sha256(), hashlib.sha256()
+    row = rows[key] = {}
+    for case in range(8):
+      feeds = pulse_controls(spec, accuracy.feeds_for_case(contract, case), case)[pulse]
+      digest = accuracy.input_digest(feeds)
+      cpu = snapshot(original.run(feeds))
+      fp32 = snapshot(adapted.run(feeds))
+      gpu = plain_sample(engine, feeds)
+      require(np.array_equal(gpu, plain_sample(engine, feeds)), 'Unstable head replay')
+      control, reference = native(feeds, cpu), wide(feeds, fp32)
+      first, second = native(feeds, gpu), wide(feeds, gpu)
+      require(accuracy.input_digest(feeds) == digest, 'Modified head input')
+      inputs.update(digest.encode())
+      outputs.update(cpu.tobytes())
+      pairs = ((gpu, cpu), (fp32, cpu), (gpu, fp32), (control, cpu), (reference, fp32),
+               (gpu, second), (second, reference), (first, cpu), (second, cpu))
+      for label, (left, right) in zip(HEAD_CHECKS, pairs, strict=True):
+        error = np.abs(left.astype(np.float64) - right)
+        require(error.shape == (2576,) and np.isfinite(error).all(), 'Invalid head comparison')
+        values = row.setdefault(label, [0] + [0.] * len(HEAD_GROUPS))
+        values[0] += int(np.count_nonzero(error > LIMIT))
+        for j, (lo, hi) in enumerate(HEAD_GROUPS.values(), 1):
+          values[j] = max(values[j], float(error[lo:hi].max()))
+    require(inputs.hexdigest() == pin and outputs.hexdigest() == L2_BASELINES[key], 'Changed head baseline: ' + key)
+  return rows
+
+
+def trace_heads(release, progress):
+  identity = artifacts(ROOT, FP32)
+  require(identity[3] == FP32_SHA, 'Previously measured FP32 plan required')
+  rows, _ = validate(release, progress, FP32, identity, trace=HEADS)
+  return dict(status='heads_measured', cases=8, replay_sessions=4, columns=['over_limit', *HEAD_GROUPS], rows=rows,
+              plan_sha256=FP32_SHA, cpu_runtime=progress['cpu_runtime'], numerical_equivalence_verified=False)
+
+
+def verify_heads(result):
+  require(result.get('status') == 'heads_measured' and result.get('cases') == 8 and result.get('replay_sessions') == 4
+          and result.get('plan_sha256') == FP32_SHA and result.get('numerical_equivalence_verified') is False
+          and result.get('columns') == ['over_limit', *HEAD_GROUPS] and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
+          and set(result.get('rows', {})) == set(L2_BASELINES), 'Incomplete head report')
+  for row in result['rows'].values():
+    require(isinstance(row, dict) and set(row) == set(HEAD_CHECKS), 'Missing head comparison')
+    for values in row.values():
+      require(isinstance(values, list) and len(values) == len(HEAD_GROUPS) + 1
+              and all(type(v) in (float, int) and math.isfinite(v) and 0 <= v <= 131008 for v in values[1:]),
+              'Invalid head maxima')
+      counts = [hi - lo for peak, (lo, hi) in zip(values[1:], HEAD_GROUPS.values(), strict=True) if peak > LIMIT]
+      require(type(values[0]) is int and len(counts) <= values[0] <= 8 * sum(counts), 'Invalid head count')
+    for label, values in row.items():
+      if label in ('original_control', 'fp32_control', 'gpu_vs_replay'):
+        require(values[1] == values[7] == 0, 'Unchanged head values differ')
+      if label in ('native_replay_vs_original', 'wide_replay_vs_original', 'hidden_effect'):
+        raw = row['gpu_vs_fp32' if label == 'hidden_effect' else 'gpu_vs_original']
+        require((values[1], values[7]) == (raw[1], raw[7]), 'Changed direct or hidden values')
+  return result
+
+
 def l2_graph(model):
   """Widen only the two sums of squares and roots. Retain the FP16 norm boundary."""
   import copy
@@ -587,7 +691,7 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
           and spec.packed_nelem == 524 and spec.feat_dim == 512, 'Native contract mismatch')
   expected_graph = adapt(onnx.load(original))
   # Preserve the original policy for both hybrid runs. fp32_compute makes a deep copy.
-  policy_graph = expected_graph if trace == HYBRID else None
+  policy_graph = expected_graph if trace in (HYBRID, HEADS) else None
   if name == FP32:
     from openpilot.tools.jetson.engine_experiments import fp32_compute
     expected_graph = fp32_compute(expected_graph)
@@ -600,7 +704,12 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
     progress['phase'] = 'policy_reference'
     before = sys.path.copy()
     try:
-      replay = policy_reference(policy_graph, False) if trace == HYBRID else policy_reference(expected_graph, name == FP32)
+      if trace == HEADS:
+        require(name == FP32 and plan_sha == FP32_SHA, 'Unexpected head profile')
+        progress['phase'] = 'head_reference'
+        replay = head_reference(policy_graph, False), head_reference(expected_graph, True)
+      else:
+        replay = policy_reference(policy_graph, False) if trace == HYBRID else policy_reference(expected_graph, name == FP32)
     finally:
       sys.path[:] = before
   del expected_graph, policy_graph
@@ -624,7 +733,10 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
     stack.callback(gpu.close)
     engine_candidates.check_bindings(gpu, pair['candidate'])
     progress['phase'] = 'comparison'
-    if trace == HYBRID:
+    if trace == HEADS:
+      progress['phase'] = HEADS
+      result, samples = head_cases(spec, gpu, cpu, adapted, pair['original'], replay), None
+    elif trace == HYBRID:
       progress['phase'] = HYBRID
       result, samples = hybrid_cases(spec, gpu, cpu, adapted, pair['original'], replay)
     elif trace:
@@ -655,7 +767,9 @@ def worker(parent, release, out, compare):
   os.environ.update(CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
   progress = {'phase': 'imports'}
   try:
-    if compare == L2:
+    if compare == HEADS:
+      report = trace_heads(release, progress)
+    elif compare == L2:
       report = validate(release, progress, trace=L2)
     elif compare in (TRACE, HYBRID):
       report = trace_policy(release, progress, hybrid=compare == HYBRID)
@@ -822,6 +936,8 @@ def verify_l2(result):
 
 
 def verify_result(result, compare=False):
+  if compare == HEADS and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_heads(result)
   if compare == L2 and isinstance(result, dict) and result.get('status') != 'aborted':
     return verify_l2(result)
   if compare in (TRACE, HYBRID) and isinstance(result, dict) and result.get('status') != 'aborted':
@@ -879,7 +995,7 @@ def client(compare=False):
   probe.guard()
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
-  mode = compare if compare in (TRACE, HYBRID, L2) else bool(compare)
+  mode = compare if compare in (TRACE, HYBRID, L2, HEADS) else bool(compare)
   source = Path(__file__).read_text().split('\ndef client(', 1)[0] + f'\nhost_main({mode!r})\n'
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
@@ -899,9 +1015,12 @@ def main():
   modes.add_argument('--trace-policy', action='store_true', help='Measure desire pulse controls and replay the policy on CPU')
   modes.add_argument('--check-hybrid', action='store_true', help='Measure GPU vision with original CPU policy and history probes')
   modes.add_argument('--test-l2-fp32', action='store_true', help='CPU gate, then one temporary RAM-only TensorRT L2 trial')
+  modes.add_argument('--trace-heads', action='store_true', help='Replay vision and policy from retained FP32 hidden values')
   args = parser.parse_args()
   compare = args.compare_precision
-  if args.test_l2_fp32:
+  if args.trace_heads:
+    compare = HEADS
+  elif args.test_l2_fp32:
     compare = L2
   elif args.check_hybrid:
     compare = HYBRID
@@ -911,12 +1030,13 @@ def main():
     report = client(compare)
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  trial = compare if compare in (HYBRID, TRACE, L2) else ('precision_comparison' if compare else TRIAL)
+  trial = compare if compare in (HYBRID, TRACE, L2, HEADS) else ('precision_comparison' if compare else TRIAL)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
                 engine_built=report.get('engine_built') if compare == L2 else False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {L2: 'l2_measured', HYBRID: 'hybrid_measured', TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
+  expected = {HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured', TRACE: 'policy_measured',
+              True: 'precision_measured', False: 'synthetic_passed'}[compare]
   return int(report['status'] != expected)
 
 

@@ -312,6 +312,78 @@ def test_hybrid_reports_never_authorize_or_hide_errors(matrix, monkeypatch):
     level5.verify_result(dict(report, outputs_sha256='x' * 64), level5.HYBRID)
 
 
+def test_head_replays_use_same_hidden_and_preserve_every_output(spec, monkeypatch):
+  import hashlib
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy
+  engine = Simulated(spec, 0.)
+  def gpu():
+    values = Reference().run(None)
+    for i, (lo, _) in enumerate(level5.HEAD_GROUPS.values(), 1):
+      values['outputs'][0, lo] = i
+    return values
+  monkeypatch.setattr(engine, 'run_without_graph', gpu)
+  feeds = {k: np.zeros_like(v) for k, v in engine.inputs.items()}
+  feeds.update({k: feeds[k].astype(np.uint8) for k in ('img', 'big_img')})
+  monkeypatch.setattr(model_accuracy, 'feeds_for_case', lambda contract, case: feeds)
+  seen = []
+  def replay(f, output):
+    seen.append(float(output[1064]))
+    y = output.astype(np.float64)
+    y[117:1064] = y[1064] * 2
+    y[1576:] = y[1064] * 3
+    return y
+  def sample():
+    return level5.head_cases(spec, engine, Reference(), Reference(), {}, (replay, replay))
+  with pytest.raises(ValueError, match='Changed head baseline'):
+    sample()
+  for name, pulse in (('EDGE_SHA', 2), ('INPUTS_SHA', 0)):
+    hashes = [model_accuracy.input_digest(level5.pulse_controls(spec, feeds, i)[pulse]) for i in range(8)]
+    monkeypatch.setattr(level5, name, hashlib.sha256(''.join(hashes).encode()).hexdigest())
+  digest = hashlib.sha256(np.zeros((8, 2576), np.float16).tobytes()).hexdigest()
+  monkeypatch.setattr(level5, 'L2_BASELINES', dict(stress=digest, edge=digest))
+  seen.clear()
+  rows = sample()
+  assert seen == [0., 0., 7., 7.] * 16
+  assert rows['edge'] == rows['stress']
+  row = rows['edge']
+  assert row['gpu_vs_original'] == [72, *range(1, 10)]
+  assert row['fp32_control'] == row['original_control'] == [0] * 10
+  assert row['gpu_vs_replay'][1:] == [0, 14, 14, 14, 14, 14, 0, 21, 21]
+  assert row['native_replay_vs_original'] == row['wide_replay_vs_original'] == [8 * (1947 + 2), 1, 14, 14, 14, 14, 14, 7, 21, 21]
+  counter = iter((gpu(), Reference().run(None)))
+  monkeypatch.setattr(engine, 'run_without_graph', lambda: next(counter))
+  with pytest.raises(ValueError, match='Unstable head replay'):
+    sample()
+
+
+def test_head_report_requires_fp32_and_all_controls(matrix, monkeypatch):
+  import copy
+  def validate(release, progress, name, identity, *, trace):
+    assert name == level5.FP32 and trace == level5.HEADS
+    progress['cpu_runtime'] = dict(cpu_sessions=2)
+    return {k: {label: [0] * 10 for label in level5.HEAD_CHECKS} for k in ('edge', 'stress')}, None
+  monkeypatch.setattr(level5, 'validate', validate)
+  with pytest.raises(ValueError, match='Previously measured FP32'):
+    level5.trace_heads(matrix, {})
+  monkeypatch.setattr(level5, 'FP32_SHA', prepare_engine.digest(matrix / level5.FP32 / 'experiment.plan'))
+  report = level5.trace_heads(matrix, {})
+  assert level5.verify_result(report, level5.HEADS)['numerical_equivalence_verified'] is False
+  for changes in (dict(numerical_equivalence_verified=True), dict(columns=[]), dict(status='synthetic_passed'),
+                  dict(plan_sha256='a' * 64), dict(cases=7)):
+    with pytest.raises(ValueError):
+      level5.verify_result(dict(report, **changes), level5.HEADS)
+  for key, j, v in (('gpu_vs_original', 0, 1), ('gpu_vs_fp32', 2, float('nan')), ('original_control', 7, .001),
+                    ('fp32_control', 1, .001), ('wide_replay_vs_original', 7, .001), ('gpu_vs_replay', 2, .01)):
+    bad = copy.deepcopy(report)
+    bad['rows']['edge'][key][j] = v
+    with pytest.raises(ValueError):
+      level5.verify_result(bad, level5.HEADS)
+  del report['rows']['stress']['hidden_effect']
+  with pytest.raises(ValueError):
+    level5.verify_result(report, level5.HEADS)
+
+
 def test_l2_widens_only_reviewed_nodes_and_rounds_after_sqrt():
   import numpy as np
   import onnx
@@ -578,7 +650,7 @@ def test_offroad_block_before_ssh(monkeypatch):
     level5.client()
 
 
-@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2])
+@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS])
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
