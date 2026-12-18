@@ -509,6 +509,44 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 
 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 사본 `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 Jetlink `onnx_patch.py` 및 `queues.py`를 검토했습니다. 기존 `layernorm_in_fp32`의 대상은 LayerNormalization입니다. 이번 ARM 경로는 해당 연산이 이미 FP32이고 추가 변환이 발생하는 위치가 달라 Cast 두 곳과 현재 프레임 연결에 한정했습니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 기존 큐와 TensorRT 빌더, 엑스플러스의 `policy_reference`와 CPU 세션을 재사용합니다. MIT 고지를 유지하고 외부 소스나 N16 파일은 변경하지 않았습니다.
 
+## 정책망 실측과 차선 및 도로 경계의 분리 시험
+
+Jetson에서 `fad2f70394e123c91a1d9c69c86b2881d349294e`의 정책망 검사를 실행한 결과입니다. 동일한 영상 8쌍에 스트레스와 단일 펄스 조건을 적용했습니다. 아래 수치는 FP32 CPU 대조군(wide)과 비교해 절대 오차 0.005를 넘은 출력 원소 수입니다. 16건에서 총 41,216개를 비교했습니다.
+
+| Jetson 실측 경로 | 전체 초과 | 주행 계획 초과 |
+|---|---:|---:|
+| 합성곱 및 L2 교정 CPU | 92 | 76 |
+| 어텐션까지 교정한 CPU | 64 | 49 |
+| 현재 프레임 FP32 연결까지 교정한 CPU(bridge) | 14 | 0 |
+| 임시 TensorRT 엔진(probe) | 215 | 20 |
+| GPU 은닉 상태로 CPU 정책망 재계산 | 214 | 19 |
+
+bridge의 주행 계획 최대 차이는 0.00390625입니다. 남은 14개는 모두 비전 구간에서 인접한 FP16 값으로 갈렸습니다. 원본 ARM CPU와 비교하면 38,153개가 초과하고 최대 차이는 500입니다. GPU에서 출력 조립 오차는 0이었고 차선 102개와 도로 경계 72개가 전체 초과의 80.9%였습니다. GPU 동기 실행 중앙값은 5.271018ms, 95백분위는 5.317155ms였습니다. CPU 정책망 재계산만 중앙값 7.153064ms가 들어 이 경로는 채택하지 않았습니다.
+
+### 차선과 도로 경계만 교정하는 방법
+
+차량과 분리한 독립 시험대에서 위 실행 조건을 모두 충족할 때만 `--parked-no-research --disconnected-bench --test-vision-lines`를 사용합니다. 기존 메모리 기준, 연구 잠금과 Offroad 감시를 유지합니다. 원본 모델과 저장된 엔진은 읽기만 합니다.
+
+- 고정한 ARM bridge 그래프에서 `vision/linear_34`(차선 117~644)와 `vision/linear_33`(도로 경계 653~916)에 필요한 연산만 분리합니다. 영상 두 개만 입력으로 받습니다. 19개 비전 Gelu의 전개식을 원래의 tanh 근사 Gelu로 복원한 경로가 `dynamic`입니다. 여기에 고정 FP16 상수의 FP32 변환을 미리 계산한 경로가 `fixed`입니다. 가중치의 수치와 외부 입출력 형식을 유지합니다.
+- 대조군 출력을 정답으로 복사하거나 오차를 보고 값을 선택하지 않습니다. 각 경로의 결과에서 두 구간만 바꿉니다. 차선 확률 8개를 포함한 나머지 1,784개는 매번 바이트 단위로 확인합니다. 대조군의 중간값은 분리한 뒷부분의 재현 검사에만 사용합니다.
+- 원본과 대조군 반복 검사, 두 구간 재현 검사 및 두 입력군 모두의 `fixed_vs_wide` 초과 0개가 임시 GPU 시험의 전제입니다. `lines_cpu_rejected`이면 GPU 시험 전에 종료합니다. RAM에서 만든 기존 전체 출력 관측용 엔진의 결과와 두 대안을 비교합니다. `tail`은 GPU 자체의 FP32 `vision/relu_9`만 받아 CPU에서 두 출력 갈래를 재계산합니다. `image`는 원래 영상으로 고정 상수 경로를 따로 실행한 결과를 사용합니다. 이 경로는 CPU에서 비전 연산을 상당 부분 반복합니다.
+- `line_over`는 입력군별 초과 수, `line_max`는 두 입력군 전체의 최대 절대 오차입니다. 두 배열 모두 차선, 도로 경계 순서이며 wide와 비교합니다. `rows`의 `*_vs_original`은 원본 CPU 기준입니다. `tail_cpu_ms`, `image_cpu_ms`는 각 CPU 재계산 및 결과 검사 시간의 중앙값, 95백분위, 최댓값입니다. GPU 동기 실행과 별개로 측정하며 USB 전송과 HUD는 포함하지 않습니다.
+- `lines_measured`는 측정 완료만 뜻합니다. `tail`과 `image`의 차이로 공통 비전 특징이 이미 달라진 경우와 그 뒤에 오차가 커진 경우를 구분합니다. GPU 자체의 정확도 및 원본 동등성, 누적 오차, 20Hz는 별도 검증 대상입니다.
+
+### ARM64 에뮬레이션 결과
+
+QEMU Cortex-A76과 ONNX Runtime 1.23.2에서 Jetson의 두 입력군별 bridge 집계값을 재현했습니다. 8쌍의 영상은 두 조건 간에 바이트 단위로 동일했습니다. 전체 비전망에 같은 변환을 적용한 별도 실험에서는 스트레스 조건의 주행 계획 한 원소가 0.5만큼 달라져 제외했습니다.
+
+| 두 출력만 교정한 CPU 경로 | 차선 초과 / 최대 차이 | 도로 경계 초과 / 최대 차이 | 전체 초과 |
+|---|---:|---:|---:|
+| bridge | 8 / 0.0625 | 6 / 0.015625 | 14 |
+| dynamic | 2 / 0.03125 | 0 / 0.00390625 | 2 |
+| fixed | 0 / 0 | 0 / 0 | 0 |
+
+fixed의 두 구간은 wide와 바이트 단위로 일치했습니다. 전체 최대 차이는 0.00390625였습니다. 원본 ARM CPU와 비교한 초과 수 38,153개와 최대 차이 500은 그대로입니다. 이 실험으로 ORT 내부 커널 선택이나 Jetson GPU 오차의 정확한 원인을 단정할 수 없습니다.
+
+당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 사본 `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 Jetlink `onnx_patch.py`에서 영상 의존성 추적과 상수 변환 방식을 확인했습니다. 기존 `vision_nodes`와 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 모델 출력 계약을 유지했습니다. CoreML용 가중치 전치 코드는 이식하지 않았습니다. 신규 외부 코드나 의존성은 없으며 기존 MIT 고지를 유지합니다.
+
 ## 출처 및 호환성
 
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/onnx_patch.py`(blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`)에서 layernorm_in_fp32의 국소 형 변환 방식을 참고했습니다. 해당 함수는 LayerNormalization용이어서 ReduceL2 경로만 별도로 구현했습니다. 기존 MIT 고지를 유지합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `server/backends/trt/build.py`(blob `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`)와 NEXO `fd2873d0`의 nexo_n16_trt_memory, nexo_n16_integrated_precision, trt_observation을 대조했습니다. 기존 N16 연구 파일은 변경하지 않았습니다.

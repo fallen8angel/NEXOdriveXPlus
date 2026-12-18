@@ -692,8 +692,9 @@ def split_heads(model, *, full=False):
 
 VISION = 'vision_precision'
 POLICY_PRECISION = 'policy_precision'
-LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT, ALL_HEADS, VISION, POLICY_PRECISION)
-RESERVE_MODES = (ALL_HEADS, VISION, POLICY_PRECISION)
+LINES = 'vision_lines'
+LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT, ALL_HEADS, VISION, POLICY_PRECISION, LINES)
+RESERVE_MODES = (ALL_HEADS, VISION, POLICY_PRECISION, LINES)
 TAPS = ('vision/div', 'vision/conv2d', 'vision/gelu_2', 'vision/add_3', 'vision/add_11', 'vision/linear',
         'vision/linear_6', 'vision/div_1', 'vision/linear_7', 'vision/relu_9', 'vision/relu_36', 'vision/div_2',
         'policy/add_2', 'policy/select', 'policy/linear_10', 'policy/relu_3')
@@ -1103,15 +1104,190 @@ def vision_report(report, rows, steps, built, *, policy=False, durations=None):
               rows=rows, over_by_slice_and_adjacent=steps)
 
 
+# Output intervals are pinned by both the original spec and the Concat order.
+LINE_RANGES = {'vision/linear_34': slice(117, 645), 'vision/linear_33': slice(653, 917)}
+LINE_ROOT = 'InsertedPrecisionFreeCast_vision/relu_9'
+LINE_HASHES = ('8d94d9370ebf4994d72c61aaa72ab918c819f723d7fc704f87e5a860d9c2c38e',
+               '1e30aa0dd2f20b401a1a24cf893c3300bbc28678c21e9807712e92bfd1d9055f',
+               'b58aae0d862c15a8bfdac4641391edc562f51e17e78733f1173090adcfb037d8')
+LINE_CPU = ('bridge', 'dynamic', 'fixed')
+LINE_GPU = ('probe', 'tail', 'image')
+
+
+def line_graphs(bridge):
+  """Extract only the two image heads from the ARM graph. Never read reference activations or outputs."""
+  import numpy as np
+  import onnx
+  from onnx import TensorProto as T, helper as h, numpy_helper as nh
+  require(hashlib.sha256(bridge).hexdigest() == POLICY_HASHES[1], 'Unexpected ARM bridge')
+  arm = onnx.load_from_string(bridge)
+  g = arm.graph
+  # ORT expanded each original tanh Gelu into nine operations. Restore it only in this private subgraph.
+  positions = [i for i, n in enumerate(g.node) if n.output[0].startswith('InsertedPrecisionFreeCast_vision/gelu')]
+  require(len(positions) == 19, 'Unexpected vision Gelu count')
+  for i in reversed(positions):
+    chain = g.node[i-8:i+1]
+    require([n.op_type for n in chain] == ['Mul', 'Pow', 'Mul', 'Sum', 'Sqrt', 'Mul', 'Tanh', 'Sum', 'Mul']
+            and chain[0].input[1] == chain[1].input[0], 'Unexpected vision Gelu path')
+    node = h.make_node('Gelu', [chain[0].input[1]], [chain[-1].output[0]], approximate='tanh')
+    del g.node[i-8:i+1]
+    g.node.insert(i-8, node)
+
+  def extract(index):
+    tail = index == 2
+    wanted, keep = set(LINE_RANGES), []
+    for node in reversed(g.node):
+      if wanted.intersection(node.output) and not (tail and node.output[0] == LINE_ROOT):
+        keep.append(node)
+        wanted.update(node.input)
+    params = {v.name: v for v in g.initializer if v.name in wanted}
+    nodes = []
+    for n in reversed(keep):
+      if index and n.op_type == 'Cast' and n.input[0] in params:
+        raw = nh.to_array(params[n.input[0]])
+        require(raw.dtype == np.float16 and next(a.i for a in n.attribute if a.name == 'to') == T.FLOAT,
+                'Unexpected line constant cast')
+        params[n.output[0]] = nh.from_array(raw.astype(np.float32), n.output[0])
+      else:
+        nodes.append(n)
+    used = {key for n in nodes for key in n.input}
+    inputs = [h.make_tensor_value_info(LINE_ROOT, T.FLOAT, [1, 512])] if tail else [v for v in g.input if v.name in used]
+    require({v.name for v in inputs} == ({LINE_ROOT} if tail else {'img', 'big_img'}), 'Unexpected line inputs')
+    outs = [h.make_tensor_value_info(k, T.FLOAT16, [1, s.stop-s.start]) for k, s in LINE_RANGES.items()]
+    graph = h.make_graph(nodes, 'nexo_lines', inputs, outs, [v for k, v in params.items() if k in used])
+    model = h.make_model(graph, ir_version=arm.ir_version, opset_imports=[h.make_opsetid('', 20)])
+    onnx.checker.check_model(model, full_check=True)
+    data = model.SerializeToString()
+    require(hashlib.sha256(data).hexdigest() == LINE_HASHES[index], 'Changed line subgraph')
+    return data
+
+  return tuple(extract(i) for i in range(3))
+
+
+def line_parts(session, inputs, durations=None):
+  import numpy as np
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  shapes = {k: (1, s.stop-s.start) for k, s in LINE_RANGES.items()}
+  def once():
+    result = session.run(inputs)
+    validate_outputs(result, shapes, dict.fromkeys(shapes, np.float16))
+    return tuple(result[k][0].copy() for k in shapes)
+  a = once()
+  started = time.perf_counter_ns()
+  b = once()
+  if durations is not None:
+    durations.append((time.perf_counter_ns() - started)*1e-6)
+  require(all(x.tobytes() == y.tobytes() for x, y in zip(a, b, strict=True)), 'Unstable line replay')
+  return a
+
+
+def replace_lines(base, parts):
+  import numpy as np
+  require(base.shape == (2576,) and base.dtype == np.float16 and np.isfinite(base).all(), 'Invalid packed line baseline')
+  out = base.copy()
+  for region, x in zip(LINE_RANGES.values(), parts, strict=True):
+    require(x.shape == out[region].shape and x.dtype == np.float16 and np.isfinite(x).all(), 'Invalid line replacement')
+    out[region] = x
+  for region in (slice(0, 117), slice(645, 653), slice(917, None)):
+    require(out[region].tobytes() == base[region].tobytes(), 'Non-line output changed')
+  return out
+
+
+def line_measure(report, key, path, actual, wide, original=None):
+  row = report['rows'][key]
+  layer_row(row, path + '_vs_wide', actual, wide)
+  if original is not None:
+    layer_row(row, path + '_vs_original', actual, original)
+  counts = report['line_over'][key].setdefault(path, [0, 0])
+  maxima = report['line_max'].setdefault(path, [0., 0.])
+  for i, region in enumerate(LINE_RANGES.values()):
+    delta = abs(actual[region].astype('float64') - wide[region])
+    counts[i] += int((delta > LIMIT).sum())
+    maxima[i] = max(maxima[i], float(delta.max()))
+
+
+def lines_ready(result):
+  return all(row['fixed_vs_wide'][0] == 0 and not any(result['line_over'][key]['fixed'])
+             for key, row in result['rows'].items())
+
+
+def line_controls(spec, original, options, samples, points, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy
+  require(spec.output_slices['lane_lines'] == LINE_RANGES['vision/linear_34']
+          and spec.output_slices['lane_lines_prob'] == slice(645, 653)
+          and spec.output_slices['road_edges'] == LINE_RANGES['vision/linear_33'], 'Line contract changed')
+  progress['phase'] = 'line_graphs'
+  bridge = policy_graph(vision_graph(cpu_execution_graph(original, options, samples), True), True)
+  report = dict(status='lines_cpu_rejected', cases=8, engine_built=False, numerical_equivalence_verified=False,
+                columns=list(LAYER_COLUMNS), rows={k: {} for k in samples}, line_over={k: {} for k in samples}, line_max={},
+                bridge_sha256=POLICY_HASHES[1], line_hashes=list(LINE_HASHES), total_cpu_sessions=9)
+  images, times = [], []
+  with ExitStack() as stack:
+    control = stack.enter_context(sealed_file(bridge))
+    paths = [stack.enter_context(sealed_file(data)) for data in line_graphs(bridge)]
+    del bridge
+    base, dynamic, fixed, tail = cpu_references(stack, control, paths[0], progress, *paths[1:])
+    report['cpu_runtime'] = progress['cpu_runtime']
+    progress['phase'] = 'line_cpu'
+    for key, feeds, cpu, digest, ref in points:
+      wide = ref['outputs'][0]
+      packed = snapshot(base.run(feeds))
+      require(packed.tobytes() == snapshot(base.run(feeds)).tobytes(), 'Unstable line baseline')
+      raw = {k: feeds[k] for k in ('img', 'big_img')}
+      a = line_parts(dynamic, raw)
+      b = line_parts(fixed, raw, times)
+      images.append(b)
+      # Only a control for the suffix. No CPU feature is supplied to the GPU trial.
+      check = line_parts(tail, {LINE_ROOT: ref['vision/relu_9'].copy()})
+      require(replace_lines(wide, check).tobytes() == wide.tobytes(), 'Line suffix changed CPU control')
+      require(model_accuracy.input_digest(feeds) == digest, 'Changed line inputs')
+      line_measure(report, key, 'bridge', packed, wide, cpu)
+      line_measure(report, key, 'dynamic', replace_lines(packed, a), wide)
+      line_measure(report, key, 'fixed', replace_lines(packed, b), wide, cpu)
+    report['image_cpu_ms'] = timing_summary(times)
+    suffix = paths[-1].read_bytes()
+  return report, images, suffix
+
+
+def line_finish(result, images, suffix, observed, points, report, progress):
+  from openpilot.tools.jetson import model_accuracy
+  progress['phase'] = 'line_gpu_features'
+  require(hashlib.sha256(suffix).hexdigest() == LINE_HASHES[2], 'Line suffix changed')
+  durations = []
+  with sealed_file(suffix) as path:
+    tail = model_accuracy.CPUReference(path)
+    try:
+      require(tail.session.get_providers() == ['CPUExecutionProvider'], 'Expected CPU line suffix')
+      for (key, feeds, cpu, digest, ref), (out, feature), parts in zip(points, observed, images, strict=True):
+        wide = ref['outputs'][0]
+        local = line_parts(tail, {LINE_ROOT: feature.copy()}, durations)
+        require(model_accuracy.input_digest(feeds) == digest, 'Line inputs changed')
+        line_measure(result, key, 'probe', out, wide, cpu)
+        line_measure(result, key, 'tail', replace_lines(out, local), wide, cpu)
+        line_measure(result, key, 'image', replace_lines(out, parts), wide, cpu)
+        require(result['rows'][key]['image_vs_wide'][4:] == result['rows'][key]['probe_vs_wide'][4:], 'Changed GPU policy')
+    finally:
+      tail.close()
+  for key, row in result['rows'].items():
+    require(row['probe_vs_wide'] == report['rows'][key]['probe_vs_wide'], 'Changed probe baseline')
+    row['archive_vs_wide'] = report['rows'][key]['archive_vs_wide']
+  result.update({k: report[k] for k in ('sync_ms', 'head_over', 'gpu_pack_max', 'plan_sha256', 'archive_sha256', 'graph_sha256')})
+  result.update(status='lines_measured', engine_built=True, total_cpu_sessions=10, tail_cpu_ms=timing_summary(durations))
+  return result
+
+
+
+
 def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *,
-                fp32_only=False, split=False, full=False, vision=False, policy=False):
+                fp32_only=False, split=False, full=False, vision=False, policy=False, lines=False):
   from contextlib import ExitStack
   import numpy as np
   import onnx
   from openpilot.tools.jetson import model_accuracy, prepare_engine
   graph, plan, _, plan_sha = identity
   vision = vision or policy
-  full = full or vision
+  full = full or vision or lines
   split = split or full
   fp32_only = fp32_only or split
   taps = ROOTS if split else TAPS
@@ -1121,7 +1297,7 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
   with ExitStack() as stack:
     cpu, wide = cpu_references(stack, original, graph, progress)
     samples, _ = l2_references(spec, pair['original'], cpu, wide, keep_candidate=True)
-    if vision:
+    if vision or lines:
       options = cpu.session.get_session_options()
   progress['phase'] = 'layer_graph'
   model = onnx.load(graph)
@@ -1195,7 +1371,7 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
     report['cpu_affine_max'] = cpu_affine
   # Cross-precision drift is a measurement, never a control or a pass for numerical equivalence.
   if any(layer_control_changed(row, fp32_only) for row in rows.values()):
-    require(not vision, 'Vision reference control failed')
+    require(not (vision or lines), 'Vision reference control failed')
     return report
   if vision:
     if policy:
@@ -1215,6 +1391,12 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
     if not improved:
       return vision_report(report, controls, steps, False, policy=policy)
     progress['vision_cpu_only'] = {k: dict(row) for k, row in controls.items()}
+  if lines:
+    result, images, suffix = line_controls(spec, original, options, samples, points, progress)
+    if not lines_ready(result):
+      return result
+    progress['vision_cpu_only'] = {k: dict(row) for k, row in result['rows'].items()}
+    observed = []
   # A failed TensorRT build must not erase completed CPU measurements or imply GPU success.
   progress['layer_cpu_only'] = dict(taps=report['taps'], cpu_delta=report['cpu_delta'],
                                     controls={key: dict(row) for key, row in rows.items()})
@@ -1266,6 +1448,8 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
       elif fp32_only:
         affine_errors(gpu_affine, weights, first)
       out = first['outputs'][0]
+      if lines:
+        observed.append((out.copy(), first['vision/relu_9'].copy()))
       if vision:
         if policy:
           start = time.perf_counter_ns()
@@ -1290,6 +1474,9 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
     report['gpu_affine_max'] = gpu_affine
   report.update(status=prefix + 'layers_measured', engine_built=True, plan_sha256=hashlib.sha256(blob).hexdigest(),
                 gpu_delta=compact(gpu_peaks))
+  if lines:
+    verify_layers(report, full=True)
+    return line_finish(result, images, suffix, observed, points, report, progress)
   if vision:
     verify_layers(report, full=True)
     return vision_report(report, controls, steps, True, policy=policy, durations=durations if policy else None)
@@ -1793,7 +1980,7 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
   if trace in LAYER_MODES:
     result = layer_trial(spec, pair, original, identity, trt, build, checked, progress,
                          fp32_only=trace == FP32_LAYERS, split=trace == SPLIT, full=trace == ALL_HEADS,
-                         vision=trace == VISION, policy=trace == POLICY_PRECISION)
+                         vision=trace == VISION, policy=trace == POLICY_PRECISION, lines=trace == LINES)
     require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Layer baseline changed')
     return result
   if trace == L2:
@@ -1857,7 +2044,7 @@ def worker(parent, release, out, compare):
     report = failure(exc, progress['phase'])
     if compare in (L2, *CPU_MODES, *LAYER_MODES):
       report['engine_built'] = progress.get('engine_built', False)
-    if compare in (VISION, POLICY_PRECISION) and 'vision_cpu_only' in progress:
+    if compare in (VISION, POLICY_PRECISION, LINES) and 'vision_cpu_only' in progress:
       report.update(vision_cpu_only=progress['vision_cpu_only'], numerical_equivalence_verified=False)
     elif compare in LAYER_MODES and 'layer_cpu_only' in progress:
       report.update(layer_cpu_only=progress['layer_cpu_only'], numerical_equivalence_verified=False)
@@ -2204,7 +2391,66 @@ def verify_vision(result, *, policy=False):
   return result
 
 
+def verify_lines(result):
+  built = result.get('status') == 'lines_measured'
+  runtime = result.get('cpu_runtime')
+  rows, counts = result.get('rows'), result.get('line_over')
+  require((built or result.get('status') == 'lines_cpu_rejected') and result.get('engine_built') is built
+          and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
+          and result.get('total_cpu_sessions') == (10 if built else 9) and isinstance(runtime, dict)
+          and runtime.get('cpu_sessions') == 4 and runtime.get('arch') == 'aarch64' and runtime.get('version') == '1.23.2'
+          and result.get('bridge_sha256') == POLICY_HASHES[1] and result.get('line_hashes') == list(LINE_HASHES)
+          and result.get('columns') == list(LAYER_COLUMNS) and isinstance(rows, dict) and isinstance(counts, dict)
+          and set(rows) == set(counts) == set(L2_BASELINES), 'Incomplete line comparison')
+  paths = LINE_CPU + (LINE_GPU if built else ())
+  labels = {p + '_vs_wide' for p in paths} | {p + '_vs_original' for p in paths if p != 'dynamic'}
+  if built:
+    labels.add('archive_vs_wide')
+  for key, row in rows.items():
+    require(isinstance(row, dict) and set(row) == labels and isinstance(counts[key], dict)
+            and set(counts[key]) == set(paths), 'Missing line control')
+    for values in row.values():
+      check_layer_row(values)
+    outside = {}
+    for p in paths:
+      pair = counts[key][p]
+      peaks = row[p + '_vs_wide']
+      require(isinstance(pair, list) and len(pair) == 2 and all(type(n) is int and 0 <= n <= 8*w
+              for n, w in zip(pair, (528, 264), strict=True)) and (not any(pair) or peaks[2] > LIMIT), 'Invalid line counts')
+      outside[p] = peaks[0] - sum(pair)
+      base = 'bridge' if p in LINE_CPU else 'probe'
+      require(0 <= outside[p] == outside[base] <= 8*1784, 'Changed non-line counts')
+      for ref in ('_vs_wide',) if p == 'dynamic' else ('_vs_wide', '_vs_original'):
+        a, b = row[p + ref], row[base + ref]
+        require(a[1] == b[1] and a[3:] == b[3:], 'Changed non-line peaks')
+    if built:
+      require(counts[key]['fixed'] == counts[key]['image'], 'Inconsistent image replay')
+  maxima = result.get('line_max')
+  require(isinstance(maxima, dict) and set(maxima) == set(paths), 'Missing line maxima')
+  for p, pair in maxima.items():
+    require(isinstance(pair, list) and len(pair) == 2 and all(valid_peak(v) and v <= max(r[p + '_vs_wide'][2] for r in rows.values())
+            and (v > LIMIT) == any(c[p][i] for c in counts.values()) for i, v in enumerate(pair)), 'Invalid line maxima')
+  require(lines_ready(result) == built, 'Invalid line CPU gate')
+  for field in ('image_cpu_ms', 'tail_cpu_ms') if built else ('image_cpu_ms',):
+    ms = result.get(field)
+    require(isinstance(ms, list) and len(ms) == 3 and all(valid_peak(v) for v in ms)
+            and 0 < ms[0] <= ms[1] <= ms[2] <= 480000, 'Invalid line latency')
+  if built:
+    digest = result.get('plan_sha256')
+    require(result.get('graph_sha256') == ALL_SHA and result.get('archive_sha256') == FP32_SHA
+            and isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest), 'Invalid line probe')
+    verify_head_measurements(result, valid_peak)
+    require(result['gpu_pack_max'] == 0 and all(result['head_over']['probe'][idx] == sum(c['probe'][i] for c in counts.values())
+            for i, idx in enumerate((5, 7))), 'Inconsistent line assembly')
+  else:
+    require(not {'tail_cpu_ms', 'sync_ms', 'plan_sha256', 'head_over', 'gpu_pack_max', 'graph_sha256', 'archive_sha256'}.intersection(result),
+            'Premature line probe')
+  return result
+
+
 def verify_result(result, compare=False):
+  if compare == LINES and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_lines(result)
   if compare in (VISION, POLICY_PRECISION) and isinstance(result, dict) and result.get('status') != 'aborted':
     return verify_vision(result, policy=compare == POLICY_PRECISION)
   if compare == GROUP_BIAS and isinstance(result, dict) and result.get('status') != 'aborted':
@@ -2296,6 +2542,7 @@ def main():
   modes.add_argument('--trace-layers', action='store_true', help='CPU controls and one RAM-only FP32 plan with 16 added outputs')
   modes.add_argument('--trace-fp32-layers', action='store_true', help='Repeat original unchanged and trace only FP32 layers')
   modes.add_argument('--test-split-heads', action='store_true', help='Test independent output heads on three FP32 activations')
+  modes.add_argument('--test-vision-lines', action='store_true', help='Isolate lane and road-edge precision on the disconnected bench')
   modes.add_argument('--test-policy-precision', action='store_true', help='Compare attention and current feature precision on the isolated bench')
   modes.add_argument('--test-vision-precision', action='store_true', help='Compare ARM Conv and L2 precision before a RAM-only all-head GPU trial')
   modes.add_argument('--test-group-bias', action='store_true', help='Check three ARM FP16 grouped convolutions using independent per-channel bias')
@@ -2303,7 +2550,9 @@ def main():
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
   compare = args.compare_precision
-  if args.test_policy_precision:
+  if args.test_vision_lines:
+    compare = LINES
+  elif args.test_policy_precision:
     compare = POLICY_PRECISION
   elif args.test_vision_precision:
     compare = VISION
@@ -2336,7 +2585,7 @@ def main():
                 engine_built=report.get('engine_built') if compare in (L2, *LAYER_MODES) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {POLICY_PRECISION: 'policy_precision_measured', VISION: 'vision_measured',
+  expected = {LINES: 'lines_measured', POLICY_PRECISION: 'policy_precision_measured', VISION: 'vision_measured',
               GROUP_BIAS: 'group_bias_measured', CPU_TRACE: 'cpu_trace_measured',
               ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured',
               FP32_LAYERS: 'fp32_layers_measured', LAYERS: 'layers_measured',

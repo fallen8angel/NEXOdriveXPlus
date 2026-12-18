@@ -947,11 +947,80 @@ def test_split_recomputes_all_heads_and_checks_actual_operands(full):
     level5.split_heads(model)
 
 
+def test_line_graphs_isolate_images_and_preserve_weights(monkeypatch):
+  import hashlib
+  import numpy as np
+  from onnx import TensorProto as T, helper as h, numpy_helper as nh
+  def fixture(mode):
+    inputs = [h.make_tensor_value_info(k, T.FLOAT, [1, 512]) for k in ('img', 'big_img')]
+    nodes = [h.make_node('Add', ['img', 'big_img'], ['start'])]
+    prev = 'start'
+    for i in range(19):
+      end = f'InsertedPrecisionFreeCast_vision/gelu_{i}'
+      if mode == 'bridge':
+        for j, op in enumerate(('Mul', 'Pow', 'Mul', 'Sum', 'Sqrt', 'Mul', 'Tanh', 'Sum', 'Mul')):
+          nodes.append(h.make_node(op, [prev, prev], [end if j == 8 else f'x{i}_{j}']))
+      else:
+        nodes.append(h.make_node('Gelu', [prev], [end], approximate='tanh'))
+      prev = end
+    nodes.append(h.make_node('Relu', [prev], [level5.LINE_ROOT]))
+    if mode == 'tail':
+      inputs, nodes = [h.make_tensor_value_info(level5.LINE_ROOT, T.FLOAT, [1, 512])], []
+    params, outputs = [], []
+    for k, width in zip(('vision/linear_34', 'vision/linear_33'), (528, 264), strict=True):
+      w = np.full((512, width), 0.1, np.float16)
+      if mode in ('bridge', 'dynamic'):
+        params.append(nh.from_array(w, k + '_w'))
+        nodes.append(h.make_node('Cast', [k + '_w'], [k + '_fp'], to=T.FLOAT))
+      else:
+        params.append(nh.from_array(w.astype(np.float32), k + '_fp'))
+      nodes.append(h.make_node('MatMul', [level5.LINE_ROOT, k + '_fp'], [k + '_product']))
+      nodes.append(h.make_node('Cast', [k + '_product'], [k], to=T.FLOAT16))
+      outputs.append(h.make_tensor_value_info(k, T.FLOAT16, [1, width]))
+    if mode == 'bridge':
+      inputs.append(h.make_tensor_value_info('history', T.FLOAT, [1, 512]))
+      nodes.append(h.make_node('Add', [level5.LINE_ROOT, 'history'], ['policy/output']))
+    graph = h.make_graph(nodes, 'nexo_lines', inputs, outputs, params)
+    return h.make_model(graph, opset_imports=[h.make_opsetid('', 20)]).SerializeToString()
+
+  bridge = fixture('bridge')
+  monkeypatch.setattr(level5, 'POLICY_HASHES', ('', hashlib.sha256(bridge).hexdigest()))
+  with pytest.raises(ValueError, match='Changed line subgraph'):
+    level5.line_graphs(bridge)
+  expected = tuple(fixture(k) for k in ('dynamic', 'fixed', 'tail'))
+  monkeypatch.setattr(level5, 'LINE_HASHES', tuple(hashlib.sha256(x).hexdigest() for x in expected))
+  assert level5.line_graphs(bridge) == expected
+
+
+def test_line_isolation_and_replay():
+  import numpy as np
+  base = np.arange(2576, dtype=np.float16)
+  base[645:653] = -0.
+  before = base.tobytes()
+  parts = np.ones(528, np.float16), np.ones(264, np.float16)
+  result = level5.replace_lines(base, parts)
+  assert base.tobytes() == before and np.all(result[117:645] == 1) and np.all(result[653:917] == 1)
+  mask = np.ones(2576, bool)
+  mask[117:645] = mask[653:917] = False
+  assert result[mask].tobytes() == base[mask].tobytes()
+  with pytest.raises(ValueError, match='Unexpected ARM bridge'):
+    level5.line_graphs(b'unknown')
+  with pytest.raises(ValueError, match='Invalid line replacement'):
+    level5.replace_lines(base, parts[::-1])
+  def outputs(value):
+    return {'vision/linear_34': np.full((1, 528), value, np.float16), 'vision/linear_33': parts[1][None]}
+  for a, b in ((np.nan, 1.), (0., -0.)):
+    it = iter((a, b))
+    with pytest.raises(ValueError, match='finite|Unstable'):
+      level5.line_parts(SimpleNamespace(run=lambda _, it=it: outputs(next(it))), {})
+
+
 @pytest.mark.parametrize('fp32_only,drift', [(False, False), (False, True), (True, False), (True, True), (True, 'repeat'),
                                         ('split', False), ('split', True), ('split', 'repeat'),
                                         ('full', False), ('full', True), ('full', 'repeat'), ('full', 'pack'),
                                         ('vision', False), ('vision', 'reject'), ('vision', 'order'),
-                                        ('policy', False), ('policy', 'control'), ('policy', 'reject')])
+                                        ('policy', False), ('policy', 'control'), ('policy', 'reject'),
+                                        ('lines', False), ('lines', 'reject'), ('lines', 'suffix')])
 def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_only):
   import copy
   import hashlib
@@ -960,7 +1029,8 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
   calls = []
   policy = fp32_only == 'policy'
   vision = policy or fp32_only == 'vision'
-  full = vision or fp32_only == 'full'
+  lines = fp32_only == 'lines'
+  full = vision or lines or fp32_only == 'full'
   split = full or fp32_only == 'split'
   fp32_only = bool(fp32_only)
   taps = level5.ALL_TAPS if full else level5.SPLIT_TAPS if split else level5.TAPS
@@ -985,12 +1055,18 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
   monkeypatch.setattr(level5, 'affine_weights', lambda model: {})
   monkeypatch.setattr(level5, 'affine_errors', fake_affine)
   def shape(k):
-    return (1, 512) if policy and k == 'vision/div_2' else (1,)
+    return (1, 512) if (policy and k == 'vision/div_2') or (lines and k == 'vision/relu_9') else (1,)
   def layer_graph(graph, wide, *, split=False, full=False):
     assert wide or not fp32_only
     return raw[wide], [dict(name=k, shape=shape(k), dtype='FLOAT') for k in (taps if wide else level5.NATIVE_TAPS)]
   monkeypatch.setattr(level5, 'layer_graph', layer_graph)
-  def refs(stack, a, b, progress):
+  def refs(stack, a, b, progress, *extra):
+    if extra:
+      assert lines and [x.read_bytes() for x in (a, b, *extra)] == [b'bridge', b'dynamic', b'fixed', b'tail']
+      progress['cpu_runtime'] = dict(cpu_sessions=4, arch='aarch64', version='1.23.2')
+      packed = wide_out.copy()
+      packed[[117, 653]] = 3.
+      return SimpleNamespace(run=lambda _: {'outputs': packed[None]}), Line('dynamic'), Line('fixed'), Line('control')
     assert not fp32_only or a == 'original'
     progress['cpu_runtime'] = dict(cpu_sessions=2, arch='aarch64', version='1.23.2')
     def ref(wide):
@@ -1006,7 +1082,9 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
                        for k in (taps if wide else level5.NATIVE_TAPS)})
         if policy:
           result['vision/div_2'] = np.zeros((1, 512), np.float32)
-        if drift and not vision and wide == fp32_only:
+        if lines:
+          result['vision/relu_9'] = np.ones((1, 512), np.float32)
+        if drift and not (vision or lines) and wide == fp32_only:
           result['outputs'][0, 119] = .001 if fp32_only else 1.
         return result
       return SimpleNamespace(run=run, session=SimpleNamespace(get_session_options=lambda: None))
@@ -1016,7 +1094,8 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
   wide_out = zero.copy()
   if fp32_only:
     wide_out[10] = 5.
-  sample = ({}, zero, model_accuracy.input_digest({}), wide_out)
+  feeds = {k: np.ones(1, np.uint8) for k in ('img', 'big_img')} if lines else {}
+  sample = (feeds, zero, model_accuracy.input_digest(feeds), wide_out)
   monkeypatch.setattr(level5, 'l2_references', lambda *a, **kw: ({k: [sample] * 8 for k in level5.L2_BASELINES}, {}))
 
   def vision_replay(original, options, samples, progress):
@@ -1055,16 +1134,37 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
     return np.full(1000, float(drift == 'control' or packed[10] == 0))
   monkeypatch.setattr(level5, 'policy_reference', lambda *a: suffix)
 
+  class Line:
+    session = SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'])
+    def __init__(self, kind):
+      self.kind = kind
+    def run(self, values):
+      if self.kind in ('tail', 'control'):
+        assert set(values) == {level5.LINE_ROOT}
+        assert np.all(values[level5.LINE_ROOT] == int(self.kind == 'control'))
+        error = self.kind == 'tail' or drift == 'suffix'
+      else:
+        assert set(values) == {'img', 'big_img'}
+        error = self.kind == 'dynamic' or drift == 'reject'
+      return {'vision/linear_34': np.full((1, 528), float(error), np.float16), 'vision/linear_33': np.zeros((1, 264), np.float16)}
+    def close(self):
+      calls.append('tail closed')
+
   class Engine:
-    inputs = {}
+    inputs = feeds
+    def host_input(self, k):
+      return feeds[k]
     def __init__(self, path):
       self.probe = Path(path) != plan
       calls.append(('open', self.probe))
       self.outputs = {'outputs': zero[None, :]}
       if self.probe:
         self.outputs.update({k: np.zeros(shape(k), np.float32) for k in taps})
+        if lines:
+          self.outputs['outputs'] = zero[None, :].copy()
+          self.outputs['outputs'][0, [117, 653, 1576]] = 1.
     def load_inputs(self, values):
-      assert values == {}
+      assert values is feeds
     def run_without_graph(self):
       return self.outputs
     def close(self):
@@ -1076,11 +1176,55 @@ def test_layer_probe_guard_replay_and_report(monkeypatch, tmp_path, drift, fp32_
     return b'probe'
   monkeypatch.setattr(level5, 'bench_plan', build)
   contract = dict(inputs=[], outputs=[dict(name='outputs', shape=(1, 2576), dtype='FLOAT16')])
+  spec = None
+  if lines:
+    spec = SimpleNamespace(output_slices=dict(lane_lines=slice(117, 645), lane_lines_prob=slice(645, 653), road_edges=slice(653, 917)))
+    contract['inputs'] = [dict(name=k, shape=(1,), dtype='UINT8') for k in feeds]
+    monkeypatch.setattr(level5, 'cpu_execution_graph', lambda *a: None)
+    monkeypatch.setattr(level5, 'vision_graph', lambda *a: None)
+    monkeypatch.setattr(level5, 'policy_graph', lambda *a: b'bridge')
+    raw_lines = (b'dynamic', b'fixed', b'tail')
+    monkeypatch.setattr(level5, 'line_graphs', lambda data: raw_lines)
+    monkeypatch.setattr(level5, 'LINE_HASHES', tuple(hashlib.sha256(x).hexdigest() for x in raw_lines))
+    monkeypatch.setattr(model_accuracy, 'CPUReference', lambda path: Line(path.read_bytes().decode()))
   identity = ('graph', plan, None, level5.FP32_SHA)
   progress = {}
   def run():
-    return level5.layer_trial(None, dict(original={}, candidate=contract), 'original', identity, None, None, Engine, progress,
-                              fp32_only=fp32_only, split=split, full=full, vision=vision and not policy, policy=policy)
+    return level5.layer_trial(spec, dict(original={}, candidate=contract), 'original', identity, None, None, Engine, progress,
+                              fp32_only=fp32_only, split=split, full=full, vision=vision and not policy, policy=policy, lines=lines)
+  if lines:
+    if drift == 'suffix':
+      with pytest.raises(ValueError, match='suffix changed CPU'):
+        run()
+      assert not calls
+      return
+    report = run()
+    assert level5.verify_result(report, level5.LINES) is report
+    assert len(json.dumps(report, separators=(',', ':'))) <= 4092
+    assert report['line_over']['edge']['bridge'] == [8, 8]
+    if drift:
+      assert not calls and report['status'] == 'lines_cpu_rejected'
+    else:
+      assert calls.count('build') == 1 and calls[-1] == 'tail closed'
+      assert report['status'] == 'lines_measured'
+      row = report['rows']['stress']
+      assert [row[x + '_vs_wide'][0] for x in level5.LINE_GPU] == [32, 4240, 16]
+      assert report['line_over']['edge']['image'] == [0, 0]
+      for field in ('head_over', 'rows', 'line_over'):
+        bad = copy.deepcopy(report)
+        if field == 'head_over':
+          bad[field]['probe'][5] -= 1
+          bad[field]['probe'][7] += 1
+        elif field == 'rows':
+          bad[field]['edge']['image_vs_wide'][4] = 2.
+        else:
+          bad[field]['edge']['probe'][1] -= 1
+        with pytest.raises(ValueError):
+          level5.verify_result(bad, level5.LINES)
+    for patch in (dict(line_hashes=[]), dict(line_max={}), dict(tail_cpu_ms=[]), dict(numerical_equivalence_verified=True)):
+      with pytest.raises(ValueError):
+        level5.verify_result(dict(report, **patch), level5.LINES)
+    return
   if policy:
     if drift == 'control':
       with pytest.raises(ValueError, match='Policy control'):
@@ -1416,7 +1560,7 @@ def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   monkeypatch.setattr(probe, 'child', local)
   read = probe.read_peer
   def bounded(peer, *, timeout):
-    assert timeout == (650 if compare in (level5.ALL_HEADS, level5.VISION, level5.POLICY_PRECISION, *level5.CPU_MODES) else 530)
+    assert timeout == (650 if compare in (level5.ALL_HEADS, level5.VISION, level5.POLICY_PRECISION, level5.LINES, *level5.CPU_MODES) else 530)
     return read(peer, timeout=timeout)
   monkeypatch.setattr(probe, 'read_peer', bounded)
   assert level5.client(compare)['error'] == 'Jetson required'
