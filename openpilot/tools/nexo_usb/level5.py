@@ -25,6 +25,9 @@ LEVEL5_SHA = '041c4bde33e0ab63de6ab957e444c99e4f370bd21f3074dcbf6a2e9d365b4693'
 FP32_SHA = 'fb1db9b28c779469e26326bec3b4fc7a3fe8257b6e5f621a2775a6de7cf3be60'
 INPUTS_SHA = '347a845e303eddaf69d27f1ee70917d8f92af1c4da2033fdf1e1224bde81a2d3'
 TRACE = 'policy_boundary'
+HYBRID = 'hybrid_check'
+EDGE_SHA = '421c8fc58a11deab7db69d942675ae4307ab8fa03ace13982d5ca892b3acb7c3'
+HISTORY_SLOTS = 24
 PULSES = ('stress', 'quiet', 'edge')
 FRAMES = 140
 LIMIT = .005
@@ -311,17 +314,84 @@ def trace_cases(spec, engine, original, adapted, contract, replay):
   return rows, outputs.hexdigest()
 
 
-def trace_policy(release, progress):
+def history_response(engine, feeds, replay):
+  """Change one history row at a time. Report even an unexpected dependency."""
+  import numpy as np
+  history = feeds['features_buffer']
+  require(history.shape == (1, HISTORY_SLOTS, 512) and history.dtype == np.float16, 'Unexpected feature history')
+  blank = np.zeros_like(history)
+  base = dict(feeds, features_buffer=blank)
+  gpu = plain_sample(engine, base)
+  cpu = replay(base, gpu)
+  slots = {'cpu_slots': [], 'gpu_slots': []}
+  # The same unit-length pulse at every position isolates the row index.
+  for i in range(HISTORY_SLOTS):
+    pulse = blank.copy()
+    pulse[0, i, 0] = 1
+    test = dict(feeds, features_buffer=pulse)
+    observed = plain_sample(engine, test)
+    require(np.array_equal(gpu[:1576], observed[:1576]), 'History changed vision outputs')
+    if not np.array_equal(cpu, replay(test, gpu)):
+      slots['cpu_slots'].append(i)
+    if not np.array_equal(gpu[1576:], observed[1576:]):
+      slots['gpu_slots'].append(i)
+  require(np.array_equal(gpu, plain_sample(engine, base)), 'History baseline changed on repeat')
+  return slots
+
+
+def hybrid_cases(spec, engine, original, adapted, contract, replay):
+  """Use the original policy on each retained engine's vision result. Never publish."""
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  inputs, outputs = hashlib.sha256(), hashlib.sha256()
+  row = dict(gpu_over_limit=0, hybrid_over_limit=0, original_l2=[], candidate_l2=[], gpu_l2=[])
+  durations = []
+  for i in range(8):
+    base = accuracy.feeds_for_case(contract, i)
+    feeds = pulse_controls(spec, base, i)[2]
+    digest = accuracy.input_digest(feeds)
+    inputs.update(digest.encode())
+    cpu = snapshot(original.run(feeds))
+    candidate = snapshot(adapted.run(feeds))
+    gpu = plain_sample(engine, feeds)
+    outputs.update(cpu.tobytes())
+    for key, values in (('original_l2', cpu), ('candidate_l2', candidate), ('gpu_l2', gpu)):
+      row[key].append(round(float(np.linalg.norm(values[1064:1576].astype(np.float64))), 7))
+    control = replay(feeds, cpu)
+    started = time.monotonic()
+    policy = replay(feeds, gpu)
+    durations.append(1000 * (time.monotonic() - started))
+    hybrid = np.concatenate((gpu[:1576], policy))
+    raw = gpu.astype(np.float64) - cpu
+    diff = hybrid - cpu
+    own = gpu.astype(np.float64) - candidate
+    metrics = dict(gpu_max=raw, hybrid_max=diff, vision=diff[:1064], hidden=diff[1064:1576],
+                   own_vision=own[:1064], own_hidden=own[1064:1576], gpu_policy=raw[1576:],
+                   hybrid_policy=diff[1576:], hybrid_plan=diff[1576:2566], control=control - cpu[1576:])
+    for key, values in metrics.items():
+      row[key] = max(row.get(key, 0.), float(np.abs(values).max()))
+    row['gpu_over_limit'] += int(np.count_nonzero(np.abs(raw) > LIMIT))
+    row['hybrid_over_limit'] += int(np.count_nonzero(np.abs(diff) > LIMIT))
+    if i == 1:
+      row.update(history_response(engine, feeds, replay))
+    require(accuracy.input_digest(feeds) == digest, 'Modified hybrid input')
+  require(inputs.hexdigest() == EDGE_SHA, 'Hybrid input digest changed')
+  row['policy_median_ms'] = round(float(np.median(durations)), 4)
+  return row, outputs.hexdigest()
+
+
+def trace_policy(release, progress, *, hybrid=False):
   pins = {TRIAL: LEVEL5_SHA, FP32: FP32_SHA}
   identities = {name: artifacts(ROOT, name) for name in pins}
   require(all(identities[name][3] == sha for name, sha in pins.items()), 'Previously measured plans required')
   profiles, hashes = {}, set()
   for name, identity in identities.items():
     progress['profile'] = name
-    profiles[name], digest = validate(release, progress, name, identity, trace=True)
+    profiles[name], digest = validate(release, progress, name, identity, trace=HYBRID if hybrid else True)
     hashes.add(digest)
   require(len(hashes) == 1, 'CPU output changed between profiles')
-  return dict(status='policy_measured', cases=8, profiles=profiles, inputs_sha256=INPUTS_SHA, outputs_sha256=hashes.pop(),
+  return dict(status='hybrid_measured' if hybrid else 'policy_measured', cases=8, profiles=profiles,
+              inputs_sha256=EDGE_SHA if hybrid else INPUTS_SHA, outputs_sha256=hashes.pop(),
               plan_sha256=pins, cpu_runtime=progress['cpu_runtime'], numerical_equivalence_verified=False)
 
 
@@ -343,6 +413,8 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
   require(spec.to_dict() == marker['model'] and spec.output_slices['hidden_state'] == slice(1064, 1576)
           and spec.packed_nelem == 524 and spec.feat_dim == 512, 'Native contract mismatch')
   expected_graph = adapt(onnx.load(original))
+  # Preserve the original policy for both hybrid runs. fp32_compute makes a deep copy.
+  policy_graph = expected_graph if trace == HYBRID else None
   if name == FP32:
     from openpilot.tools.jetson.engine_experiments import fp32_compute
     expected_graph = fp32_compute(expected_graph)
@@ -351,10 +423,10 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
     progress['phase'] = 'policy_reference'
     before = sys.path.copy()
     try:
-      replay = policy_reference(expected_graph, name == FP32)
+      replay = policy_reference(policy_graph, False) if trace == HYBRID else policy_reference(expected_graph, name == FP32)
     finally:
       sys.path[:] = before
-  del expected_graph
+  del expected_graph, policy_graph
   pair = onnx_contract.verify_pair(original, graph, MODEL, graph_sha)
   progress['phase'] = 'abi'
   import tensorrt as trt
@@ -371,7 +443,10 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
     stack.callback(gpu.close)
     engine_candidates.check_bindings(gpu, pair['candidate'])
     progress['phase'] = 'comparison'
-    if trace:
+    if trace == HYBRID:
+      progress['phase'] = HYBRID
+      result, samples = hybrid_cases(spec, gpu, cpu, adapted, pair['original'], replay)
+    elif trace:
       progress['phase'] = 'policy_trace'
       result, samples = trace_cases(spec, gpu, cpu, adapted, pair['original'], replay)
     elif expected is None:
@@ -399,8 +474,8 @@ def worker(parent, release, out, compare):
   os.environ.update(CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
   progress = {'phase': 'imports'}
   try:
-    if compare == TRACE:
-      report = trace_policy(release, progress)
+    if compare in (TRACE, HYBRID):
+      report = trace_policy(release, progress, hybrid=compare == HYBRID)
     else:
       report = compare_precision(release, progress) if compare else validate(release, progress)
   except Exception as exc:
@@ -514,14 +589,40 @@ def host_main(compare):
   print(json.dumps(result, allow_nan=False))
 
 
+def verify_hybrid(row):
+  def valid(value):
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+  metrics = ('gpu_max', 'hybrid_max', 'vision', 'hidden', 'own_vision', 'own_hidden', 'gpu_policy',
+             'hybrid_policy', 'hybrid_plan', 'control', 'policy_median_ms')
+  require(all(valid(row.get(k)) for k in metrics) and row['hybrid_plan'] <= row['hybrid_policy'], 'Invalid hybrid metrics')
+  for key in ('original_l2', 'candidate_l2', 'gpu_l2'):
+    values = row.get(key)
+    require(isinstance(values, list) and len(values) == 8 and all(valid(v) for v in values), 'Invalid hidden norms')
+  for key in ('cpu_slots', 'gpu_slots'):
+    slots = row.get(key)
+    require(isinstance(slots, list) and all(type(i) is int and 0 <= i < HISTORY_SLOTS for i in slots)
+            and slots == sorted(set(slots)), 'Invalid history positions')
+  for k in ('gpu', 'hybrid'):
+    count = row.get(k + '_over_limit')
+    peak = row[k + '_max']
+    require(type(count) is int and 0 <= count <= 8 * 2576 and (count > 0) == (peak > LIMIT)
+            and peak == max(row['vision'], row['hidden'], row[k + '_policy']), 'Invalid hybrid totals')
+
+
 def verify_result(result, compare=False):
-  if compare == TRACE and isinstance(result, dict) and result.get('status') != 'aborted':
-    require(result.get('status') == 'policy_measured' and result.get('numerical_equivalence_verified') is False
-            and result.get('cases') == 8 and result.get('inputs_sha256') == INPUTS_SHA
+  if compare in (TRACE, HYBRID) and isinstance(result, dict) and result.get('status') != 'aborted':
+    status = 'hybrid_measured' if compare == HYBRID else 'policy_measured'
+    require(result.get('status') == status and result.get('numerical_equivalence_verified') is False
+            and result.get('cases') == 8 and result.get('inputs_sha256') == (EDGE_SHA if compare == HYBRID else INPUTS_SHA)
+            and isinstance(result.get('outputs_sha256'), str) and len(result['outputs_sha256']) == 64
+            and all(c in '0123456789abcdef' for c in result['outputs_sha256'])
             and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
             and result.get('plan_sha256') == {TRIAL: LEVEL5_SHA, FP32: FP32_SHA}
             and set(result.get('profiles', {})) == {TRIAL, FP32}, 'Incomplete policy trace')
     for rows in result['profiles'].values():
+      if compare == HYBRID:
+        verify_hybrid(rows)
+        continue
       require(set(rows) == set(PULSES), 'Missing pulse control')
       for row in rows.values():
         metrics = ('all_outputs', 'vision', 'hidden', 'plan', 'desire', 'gpu_vs_own_policy',
@@ -564,7 +665,7 @@ def client(compare=False):
   probe.guard()
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
-  mode = TRACE if compare == TRACE else bool(compare)
+  mode = compare if compare in (TRACE, HYBRID) else bool(compare)
   source = Path(__file__).read_text().split('\ndef client(', 1)[0] + f'\nhost_main({mode!r})\n'
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
@@ -582,17 +683,18 @@ def main():
   modes = parser.add_mutually_exclusive_group()
   modes.add_argument('--compare-precision', action='store_true', help='Compare three retained plans without approving any')
   modes.add_argument('--trace-policy', action='store_true', help='Measure desire pulse controls and replay the policy on CPU')
+  modes.add_argument('--check-hybrid', action='store_true', help='Measure GPU vision with original CPU policy and history probes')
   args = parser.parse_args()
-  compare = TRACE if args.trace_policy else args.compare_precision
+  compare = HYBRID if args.check_hybrid else TRACE if args.trace_policy else args.compare_precision
   try:
     report = client(compare)
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  trial = TRACE if args.trace_policy else ('precision_comparison' if compare else TRIAL)
+  trial = compare if compare in (HYBRID, TRACE) else ('precision_comparison' if compare else TRIAL)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT, engine_built=False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = 'policy_measured' if args.trace_policy else ('precision_measured' if compare else 'synthetic_passed')
+  expected = {HYBRID: 'hybrid_measured', TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
   return int(report['status'] != expected)
 
 

@@ -252,6 +252,66 @@ def test_trace_requires_retained_plans_and_never_admits(matrix, monkeypatch, fau
     level5.verify_result(result, level5.TRACE)
 
 
+def test_hybrid_keeps_gpu_vision_and_counts_policy_errors(spec, monkeypatch):
+  import numpy as np
+  contract = {'inputs': [{'name': k, 'shape': list(v), 'dtype': 'UINT8' if k in ('img', 'big_img') else 'FLOAT16'}
+                         for k, v in spec.input_shapes.items()]}
+  engine = Simulated(spec, 0)
+  def run():
+    out = Reference().run(None)
+    out['outputs'][0, 0] = 2
+    out['outputs'][0, 1064] = .5
+    out['outputs'][0, 2573] = 5 + engine.host_input('features_buffer')[0, :8, 0].sum()
+    return out
+  def replay(feeds, output):
+    y = np.zeros(1000, np.float64)
+    y[0] = output[1064]
+    y[1] = feeds['features_buffer'][0, 16:, 0].sum()
+    return y
+  monkeypatch.setattr(engine, 'run_without_graph', run)
+  row, digest = level5.hybrid_cases(spec, engine, Reference(), Reference(), contract, replay)
+  assert len(digest) == 64
+  assert row['gpu_slots'] == list(range(8)) and row['cpu_slots'] == list(range(16, 24))
+  assert row['gpu_l2'] == [.5] * 8 and row['original_l2'] == [0.] * 8
+  assert row['hybrid_over_limit'] >= 24 and row['gpu_over_limit'] >= 16
+  assert row['vision'] == row['own_vision'] == 2
+  assert row['hidden'] == row['own_hidden'] == .5
+  assert row['hybrid_plan'] == row['hybrid_policy'] and row['control'] > 0
+  level5.verify_hybrid(row)
+  def changed():
+    out = run()
+    out['outputs'][0, 0] = engine.host_input('features_buffer').sum()
+    return out
+  monkeypatch.setattr(engine, 'run_without_graph', changed)
+  with pytest.raises(ValueError, match='History changed vision'):
+    level5.history_response(engine, {k: np.zeros_like(v) for k, v in engine.inputs.items()}, replay)
+
+
+def test_hybrid_reports_never_authorize_or_hide_errors(matrix, monkeypatch):
+  monkeypatch.setattr(level5, 'FP32_SHA', prepare_engine.digest(matrix / level5.FP32 / 'experiment.plan'))
+  def validate(release, progress, name, identity, *, trace):
+    assert trace == level5.HYBRID
+    progress['cpu_runtime'] = {'cpu_sessions': 2}
+    return dict(gpu_max=1., hybrid_max=0., vision=0., hidden=0., own_vision=0., own_hidden=0., gpu_policy=1.,
+                hybrid_policy=0., hybrid_plan=0., control=0., policy_median_ms=1., gpu_over_limit=1, hybrid_over_limit=0,
+                original_l2=[1.] * 8, candidate_l2=[1.] * 8, gpu_l2=[1.] * 8, gpu_slots=[], cpu_slots=list(range(16, 24))), 'f' * 64
+  monkeypatch.setattr(level5, 'validate', validate)
+  report = level5.trace_policy(matrix, {}, hybrid=True)
+  assert level5.verify_result(report, level5.HYBRID)['numerical_equivalence_verified'] is False
+  for mode in (False, True, level5.TRACE):
+    with pytest.raises(ValueError):
+      level5.verify_result(report, mode)
+  row = report['profiles'][level5.FP32]
+  for fault in (dict(vision=2.), dict(gpu_over_limit=0), dict(gpu_slots=[0, 24]), dict(cpu_slots=[5, 5]),
+                dict(candidate_l2=[0.]), dict(gpu_l2=[float('inf')] * 8), dict(policy_median_ms=float('nan'))):
+    with pytest.raises(ValueError):
+      level5.verify_hybrid(dict(row, **fault))
+  with pytest.raises(ValueError):
+    level5.verify_result(dict(report, status='synthetic_passed'), level5.HYBRID)
+  with pytest.raises(ValueError):
+    level5.verify_result(dict(report, outputs_sha256='x' * 64), level5.HYBRID)
+
+
 def test_compare_all_plans_without_approval(matrix, monkeypatch):
   import numpy as np
   spec = SimpleNamespace(input_shapes={'action_t': (1, 2)})
@@ -385,7 +445,7 @@ def test_offroad_block_before_ssh(monkeypatch):
     level5.client()
 
 
-@pytest.mark.parametrize('compare', [False, True, level5.TRACE])
+@pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID])
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
