@@ -308,6 +308,36 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 - x86_64 ONNX Runtime 1.23.2에서 실제 모델과 모의 GPU로 시험했습니다. FP32 CPU와 독립 재계산의 최종 차이는 두 입력군에서 각각 20,608개 중 2개가 0.005를 넘었고 최대 0.015625였습니다. 이 결과는 Jetson 실측과 분리합니다. `split_layers_measured`는 측정 완료만 뜻합니다. 수치 동등성, 연속 140프레임, USB 추론 20Hz 및 HUD 동시 작동은 별도 검증 대상입니다.
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 당근깃 사본 carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 Jetlink onnx_patch.py 및 TensorRT build.py를 대조했습니다. 두 파일은 각각 동일한 blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`, `40a4efca5f87ea72b705d0a26e5b41b04e43e42a`입니다. 기존 Gemm 변환은 MatMul과 Add를 묶는 용도로 이 모델의 출력 연산 검산에 적용하지 않았습니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 설치된 형상·의존성 검사 및 빌더 설정, 기존 엑스플러스 검사기를 재사용합니다. 써니파일럿 master `5e47de5df2bbd8496a3307b6b43061a626716208`과 콤마사깃 master `7b463c9ba4eef682ba179e5ac24da4110d65d573`의 파일 목록을 확인했습니다. 외부 코드를 이식하거나 MIT 고지를 변경하지 않았습니다.
 
+## 12개 경로 전체의 출력을 노출하는 TensorRT 시험
+
+Jetson에서 `2419f6ec2fee0244efa9c5370c2d6206551540c2`의 `--test-split-heads` 실행을 확인했습니다. 임시 엔진 SHA-256은 `f930cdd271398e70df6e556fc87e284490c233c0b7d9b6b02af09229971662d7`입니다. 세 입력의 GPU 대 FP32 CPU 최대 차이는 0.0009460449 이하였고, 각 연산의 실제 입력으로 검산한 대표 26개 연산의 최대 차이는 GPU 0.0003148942, CPU 0.0005715034였습니다. 원본 반복과 FP32 CPU 계측 전후 차이는 모두 0이었습니다.
+
+| 같은 계측 GPU 입력에서 FP64로 재계산한 결과와의 비교 | 스트레스 | 단일 펄스 |
+| --- | ---: | ---: |
+| 보관 엔진의 주행 계획 최대 차이 | 940 | 53.4375 |
+| 세 갈래 계측 엔진의 주행 계획 최대 차이 | 0.0009765625 | 0.001953125 |
+| 보관 엔진에서 0.005를 초과한 값 | 15,529 | 15,178 |
+| 세 갈래 계측 엔진에서 0.005를 초과한 값 | 6,928 | 6,928 |
+| 세 갈래 계측 엔진의 정규화 영상 출력 최대 차이 | 93.765625 | 93.765625 |
+| 세 갈래 계측 엔진의 의도 및 패딩 구간 최대 차이 | 1,276 | 22.453125 |
+
+계측 엔진과 원본 CPU의 차이는 여전히 스트레스 18,844개, 단일 펄스 19,353개가 기준을 넘었습니다. 보관 엔진의 내부 입력은 측정하지 않았습니다. 중간 출력 노출이 TensorRT의 연산 결합이나 구현 선택을 바꿨을 수 있지만 특정 최적화의 결함으로 확정할 수 없습니다. 원본과 FP32 CPU 사이의 차이도 별도로 남습니다.
+
+차량을 분리하고 시동을 끈 시험대에서 콤마4와 Jetson의 USB 연결을 유지하고 실행합니다. 보호된 Display Only 상태, Offroad, 다른 연구가 실행 중이지 않은 조건을 유지합니다. 진행 중인 N16 연구를 중단하지 마십시오.
+
+```bash
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --test-all-heads
+```
+
+- 기존 측정 경로를 12개 갈래로 확대합니다. 입력 3개, 연산 결과 98개, 은닉 상태 1개를 추가로 노출한 FP32 복사본을 사용합니다. 추가 버퍼는 39,792바이트이며 ONNX SHA-256은 `6734ade64bbe9d53b0077e8f1031fb1b28f0e79af44ffc00353e288c58e09af1`입니다. 원본 모델과 기존 엔진은 저장하거나 교체하지 않습니다. 보관 엔진을 측정하고 닫은 뒤 기존 제한 안에서 메모리 전용 계측 엔진 한 개를 빌드합니다.
+- `archive_vs_wide`와 `probe_vs_wide`는 동일한 FP32 CPU 기준으로 보관 엔진과 새 계측 엔진을 비교합니다. `probe_vs_original`은 원본 CPU와의 차이입니다. 은닉 상태나 패딩도 제외하지 않습니다. 모든 출력에 기존 허용 오차 0.005를 적용합니다.
+- `head_over`는 두 입력군을 합한 16회에서 FP32 CPU 대비 기준을 초과한 수입니다. 열 순서는 직접 영상 출력 5개, 정규화 영상 출력 5개, 은닉 상태, 주행 계획, 의도, 패딩입니다. 각 열의 너비는 순서대로 55, 32, 12, 6, 12, 528, 8, 264, 144, 3, 512, 990, 8, 2입니다. 합계와 두 입력군의 전체 초과 수를 대조합니다.
+- `cpu_local`과 `gpu_local`은 이 모드에서 `stages` 순서로 각 단계의 최대 오차가 나온 [갈래 번호, 최대 절대 오차]를 기록합니다. 갈래 번호는 0부터 시작하고 은닉 상태와 패딩은 따로 취급합니다. 0~4는 직접 영상, 5~9는 정규화 영상, 10은 주행 계획, 11은 의도입니다. 같은 최댓값이 여러 곳에서 나오면 가장 큰 번호를 기록합니다. `scale`은 8과 10에만 있습니다.
+- `cpu_pack_max`와 `gpu_pack_max`는 각 갈래의 실제 끝값, 관측한 은닉 상태와 패딩을 모델 순서로 조립하고 FP16으로 변환한 뒤 공개 출력과 비교한 최대 차이입니다. CPU에서 차이가 있으면 빌드 전에 중단합니다. GPU 차이는 측정값으로만 보고합니다.
+- `sync_ms`는 엔진별 16개 입력의 두 번째 실행을 측정한 [중앙값, 95백분위수, 최댓값]입니다. GPU로 입력을 복사하고 추론을 실행한 뒤 모든 출력을 호스트로 복사하고 동기화하는 시간을 포함합니다. 보관 엔진은 먼저 측정하며 계측 엔진은 추가 출력을 복사합니다. CUDA Graph, FP64 검산, 콤마4 직렬화, USB 왕복, HUD 부하는 포함하지 않습니다.
+- 로컬 x86_64의 ONNX Runtime 1.23.2에서 실제 모델과 모의 GPU를 사용했습니다. CPU 출력 조립 오차는 0이었고 FP64 독립 재계산과 FP32 CPU의 최종 차이는 입력군마다 2개 값이 허용치를 초과했으며 최대 0.015625였습니다. `all_layers_measured`는 측정 완료만 표시합니다. Jetson 수치 동등성, 연속 140프레임, 실제 USB 20Hz 및 HUD 20fps 동시 검증이 남았습니다.
+- 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 당근깃 사본 carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 `third_party/jetlink/jetlink/server/backends/trt/engine.py`는 동일한 blob `8a2c71a5e8e2ca5dfe2dbdf99f65d835d7ea5b48`입니다. 신규 상태 피드백 코드는 이식하지 않았습니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 설치된 engine.py(blob `1734bca964c72ba70cd6e4a7f839cd893baca106`)에서 출력별 복사를 확인했습니다. 기존 Jetlink 형상 검사와 엑스플러스의 trt_observation.run_without_graph를 재사용합니다. MIT 고지와 기존 모델 인터페이스를 유지합니다.
+
 ## 출처 및 호환성
 
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/onnx_patch.py`(blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`)에서 layernorm_in_fp32의 국소 형 변환 방식을 참고했습니다. 해당 함수는 LayerNormalization용이어서 ReduceL2 경로만 별도로 구현했습니다. 기존 MIT 고지를 유지합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `server/backends/trt/build.py`(blob `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`)와 NEXO `fd2873d0`의 nexo_n16_trt_memory, nexo_n16_integrated_precision, trt_observation을 대조했습니다. 기존 N16 연구 파일은 변경하지 않았습니다.

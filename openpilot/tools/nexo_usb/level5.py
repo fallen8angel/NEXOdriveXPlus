@@ -171,12 +171,12 @@ def snapshot(outputs):
   return outputs['outputs'][0].copy()
 
 
-def plain_sample(engine, feeds):
+def plain_sample(engine, feeds, *, times=None):
   import numpy as np
   engine.load_inputs(feeds)
   require(set(feeds) == set(engine.inputs) and all(np.array_equal(engine.host_input(k), v) for k, v in feeds.items()),
           'Pinned input mismatch')
-  return snapshot(engine.run_without_graph())
+  return snapshot(timed_inference(engine, times))
 
 
 def precision_samples(engine, original, adapted, contract):
@@ -577,18 +577,32 @@ FP32_LAYERS = 'fp32_layer_trace'
 SPLIT = 'split_heads'
 SPLIT_SHA = 'eb172ce7faf78c9d9b823d3e2a3525bbf657737355389c2d1447d259ab4466fc'
 ROOTS = ('vision/relu_36', 'vision/relu_9', 'policy/relu_3')
-# One representative branch per input, in Gemm, Relu, Gemm, Relu, Gemm, Add, Relu, Gemm, [Mul] order.
+# Output order is the model's Concat order, not node numbering.
+ALL_HEADS = 'all_heads'
+ALL_SHA = '6734ade64bbe9d53b0077e8f1031fb1b28f0e79af44ffc00353e288c58e09af1'
+WIDTHS = (55, 32, 12, 6, 12, 528, 8, 264, 144, 3, 990, 8)
 STAGES = ('project', 'relu', 'inner', 'relu_inner', 'residual', 'add', 'relu_out', 'final', 'scale')
-BRANCHES = (
-  tuple('vision/' + x for x in 'linear_44 relu_37 linear_50 relu_43 linear_51 add_26 relu_44 linear_62'.split()),
-  tuple('vision/' + x for x in 'linear_12 relu_11 linear_19 relu_18 linear_20 add_17 relu_19 linear_30 mul_14'.split()),
-  tuple('policy/' + x for x in 'linear_14 relu_4 linear_16 relu_6 linear_17 add_7 relu_7 linear_20 mul_1'.split()),
-)
+ALL_BRANCHES = tuple(tuple(('vision/' if i < 10 else 'policy/') + name for name in row.split()) for i, row in enumerate((
+  'linear_44 relu_37 linear_50 relu_43 linear_51 add_26 relu_44 linear_62',
+  'linear_45 relu_38 linear_52 relu_45 linear_53 add_27 relu_46 linear_63',
+  'linear_47 relu_40 linear_56 relu_49 linear_57 add_29 relu_50 linear_65',
+  'linear_48 relu_41 linear_58 relu_51 linear_59 add_30 relu_52 linear_66',
+  'linear_46 relu_39 linear_54 relu_47 linear_55 add_28 relu_48 linear_64',
+  'linear_16 relu_15 linear_27 relu_26 linear_28 add_21 relu_27 linear_34',
+  'linear_14 relu_13 linear_23 relu_22 linear_24 add_19 relu_23 linear_32',
+  'linear_15 relu_14 linear_25 relu_24 linear_26 add_20 relu_25 linear_33',
+  'linear_12 relu_11 linear_19 relu_18 linear_20 add_17 relu_19 linear_30 mul_14',
+  'linear_13 relu_12 linear_21 relu_20 linear_22 add_18 relu_21 linear_31',
+  'linear_14 relu_4 linear_16 relu_6 linear_17 add_7 relu_7 linear_20 mul_1',
+  'linear_15 relu_5 linear_18 relu_8 linear_19 add_8 relu_9 linear_21',
+)))
+ALL_TAPS = ROOTS + sum(ALL_BRANCHES, ()) + ('vision/div_2',)
+BRANCHES = tuple(ALL_BRANCHES[i] for i in (0, 8, 10))
 SPLIT_TAPS = ROOTS + sum(BRANCHES, ())
 SPLIT_PAIRS = ('cpu_tail_vs_wide', 'gpu_tail_vs_probe', 'gpu_tail_vs_archive', 'gpu_tail_vs_cpu_tail', 'gpu_tail_vs_original')
 
 
-def split_heads(model):
+def split_heads(model, *, full=False):
   """Compile just the twelve dense branches of the pinned graph into independent NumPy operations."""
   import numpy as np
   import onnx
@@ -614,14 +628,13 @@ def split_heads(model):
   policy = inputs('policy/outputs', 'Concat', 3)
   pad = constant(policy[-1])
   require(vision[-1] == 'vision/div_2' and pad.shape == (1, 2) and not pad.any(), 'Unexpected hidden or padding')
-  widths = (55, 32, 12, 6, 12, 528, 8, 264, 144, 3, 990, 8)
   compiled = []
   for i, end in enumerate(vision[:-1] + policy[:-1]):
     root = ROOTS[0 if i < 5 else 1 if i < 10 else 2]
     scaled = end in ('vision/mul_14', 'policy/mul_1')
     final, scale = inputs(end, 'Mul', 2) if scaled else (end, None)
     out, d = gemm(final)
-    require(len(d[1]) == widths[i], 'Unexpected head width')
+    require(len(d[1]) == WIDTHS[i], 'Unexpected head width')
     add, = inputs(out, 'Relu', 1)
     skip, residual = inputs(add, 'Add', 2)
     active, c = gemm(residual)
@@ -632,7 +645,9 @@ def split_heads(model):
     start, a = gemm(project)
     names = (project, skip, inner, active, residual, add, out, final) + ((end,) if scaled else ())
     require(start == root, 'Unexpected head residual path')
-    if end in (branch[-1] for branch in BRANCHES):
+    if full:
+      require(names == ALL_BRANCHES[i], 'Unexpected full branch order')
+    elif end in (branch[-1] for branch in BRANCHES):
       require(names == BRANCHES[ROOTS.index(root)], 'Unexpected sampled branch')
     compiled.append((root, names, (a, None, b, None, c, None, None, d, constant(scale) if scaled else None)))
   require({entry[1] for entry in compiled}.issuperset(BRANCHES), 'Missing sampled branch')
@@ -648,7 +663,7 @@ def split_heads(model):
     return np.maximum(x, 0.)
 
   def replay(values, peaks):
-    require(set(values) == {'outputs', *SPLIT_TAPS}, 'Incomplete split operands')
+    require(set(values) == {'outputs', *(ALL_TAPS if full else SPLIT_TAPS)}, 'Incomplete split operands')
     parts = []
     for root, names, args in compiled:
       x = values[root].astype(np.float64)
@@ -674,7 +689,7 @@ def split_heads(model):
   return replay
 
 
-LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT)
+LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT, ALL_HEADS)
 TAPS = ('vision/div', 'vision/conv2d', 'vision/gelu_2', 'vision/add_3', 'vision/add_11', 'vision/linear',
         'vision/linear_6', 'vision/div_1', 'vision/linear_7', 'vision/relu_9', 'vision/relu_36', 'vision/div_2',
         'policy/add_2', 'policy/select', 'policy/linear_10', 'policy/relu_3')
@@ -683,19 +698,20 @@ TAPS = ('vision/div', 'vision/conv2d', 'vision/gelu_2', 'vision/add_3', 'vision/
 NATIVE_TAPS = TAPS[:13]
 
 
-def layer_graph(model, wide, *, split=False):
+def layer_graph(model, wide, *, split=False, full=False):
   """Append only static outputs on a private copy. Keep every operator and initializer intact."""
   import copy
   import onnx
   from jetlink.onnx_patch import _static_info, vision_nodes
   graph = copy.deepcopy(model)
-  taps = SPLIT_TAPS if split else TAPS
+  require(not full or split, 'Full trace requires split heads')
+  taps = ALL_TAPS if full else SPLIT_TAPS if split else TAPS
   require(not split or wide, 'FP32 split required')
   dims, types = _static_info(graph, set(taps))
   vision = vision_nodes(graph)
   producers = {y: n.name for n in graph.graph.node for y in n.output}
   dtype = onnx.TensorProto.FLOAT if wide else onnx.TensorProto.FLOAT16
-  require([v.name for v in graph.graph.output] == ['outputs'] and len(set(taps)) == (29 if split else 16), 'Unexpected layer contract')
+  require([v.name for v in graph.graph.output] == ['outputs'] and len(set(taps)) == (102 if full else 29 if split else 16), 'Unexpected layer contract')
   outputs = []
   total = 0
   for name in (taps if wide else NATIVE_TAPS):
@@ -789,19 +805,94 @@ def affine_errors(peaks, weights, values):
     peaks[target] = max(peaks.get(target, 0.), error)
 
 
-def split_peaks(peaks):
+def check_assembly(values):
+  """Compare the twelve observed endpoints, hidden state and pad to the public FP16 vector."""
+  import numpy as np
+  ends = [values[branch[-1]] for branch in ALL_BRANCHES]
+  raw = np.concatenate([*ends[:10], values['vision/div_2'], *ends[10:], np.zeros((1, 2), np.float32)], axis=1)
+  require(raw.shape == (1, 2576) and np.isfinite(raw).all() and np.max(np.abs(raw)) <= 65504., 'Invalid head assembly')
+  delta = np.abs(raw.astype(np.float16).astype(np.float64) - values['outputs'])
+  require(np.isfinite(delta).all(), 'Nonfinite packed output')
+  return float(delta.max())
+
+
+PACK_WIDTHS = (*WIDTHS[:10], 512, *WIDTHS[10:], 2)
+
+
+def head_counts(counts, actual, reference):
+  import numpy as np
+  delta = np.abs(actual.astype(np.float64) - reference)
+  require(delta.shape == (2576,) and np.isfinite(delta).all(), 'Invalid head comparison')
+  start = 0
+  for i, width in enumerate(PACK_WIDTHS):
+    counts[i] += int(np.count_nonzero(delta[start:start+width] > LIMIT))
+    start += width
+
+
+def timed_inference(engine, times):
+  if times is None:
+    return engine.run_without_graph()
+  start = time.perf_counter_ns()
+  result = engine.run_without_graph()
+  times.append((time.perf_counter_ns() - start) * 1e-6)
+  return result
+
+
+def timing_summary(times):
+  import numpy as np
+  require(len(times) == 16 and min(times) > 0, 'Incomplete head timings')
+  return [round(float(v), 6) for v in np.percentile(times, (50, 95, 100))]
+
+
+def verify_all_heads(result, built, valid):
+  for key in ('cpu_local', 'gpu_local'):
+    if not built and key == 'gpu_local':
+      require(key not in result, 'Unexpected GPU operands')
+      continue
+    values = result.get(key)
+    require(isinstance(values, list) and len(values) == len(STAGES), 'Incomplete stage peaks')
+    for i, pair in enumerate(values):
+      require(isinstance(pair, list) and len(pair) == 2 and type(pair[0]) is int and 0 <= pair[0] < len(ALL_BRANCHES)
+              and i < len(ALL_BRANCHES[pair[0]]) and valid(pair[1]), 'Invalid stage peak')
+  require(valid(result.get('cpu_pack_max')) and result['cpu_pack_max'] == 0, 'Inconsistent CPU assembly')
+  if not built:
+    require(not {'head_over', 'sync_ms', 'gpu_pack_max'}.intersection(result), 'Premature GPU report')
+    return
+  require(valid(result.get('gpu_pack_max')) and result['gpu_pack_max'] <= 131008, 'Invalid GPU assembly')
+  for field in ('sync_ms', 'head_over'):
+    require(isinstance(result.get(field), dict) and set(result[field]) == {'archive', 'probe'}, 'Missing head evidence')
+  for kind in ('archive', 'probe'):
+    times = result['sync_ms'][kind]
+    require(isinstance(times, list) and len(times) == 3 and all(valid(v) for v in times)
+            and 0 < times[0] <= times[1] <= times[2] <= 480000, 'Invalid synchronized timings')
+    counts = result['head_over'][kind]
+    require(isinstance(counts, list) and len(counts) == len(PACK_WIDTHS)
+            and all(type(n) is int and 0 <= n <= 16*w for n, w in zip(counts, PACK_WIDTHS, strict=True))
+            and sum(counts) == sum(row[kind + '_vs_wide'][0] for row in result['rows'].values()), 'Invalid head counts')
+
+
+def split_peaks(peaks, full=False):
+  if full:
+    # Worst branch per stage. Keep unrounded comparisons for the 0.005 output limit.
+    require(set(peaks) == set(ALL_TAPS[3:-1]), 'Incomplete head operations')
+    worst = []
+    for stage in range(len(STAGES)):
+      peak, index = max((peaks[b[stage]], i) for i, b in enumerate(ALL_BRANCHES) if stage < len(b))
+      worst.append([index, float(f'{peak:.7g}')])
+    return worst
   return [[float(f'{peaks[name]:.7g}') for name in branch] for branch in BRANCHES]
 
 
-def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *, fp32_only=False, split=False):
+def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *, fp32_only=False, split=False, full=False):
   from contextlib import ExitStack
   import numpy as np
   import onnx
   from openpilot.tools.jetson import model_accuracy, prepare_engine
   graph, plan, _, plan_sha = identity
+  split = split or full
   fp32_only = fp32_only or split
   taps = ROOTS if split else TAPS
-  graph_pin = SPLIT_SHA if split else LAYER_SHAS[1]
+  graph_pin = ALL_SHA if full else SPLIT_SHA if split else LAYER_SHAS[1]
   require(plan_sha == FP32_SHA, 'Previously measured FP32 plan required')
   progress.update(phase='layer_baseline', engine_built=False)
   with ExitStack() as stack:
@@ -809,10 +900,14 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
     samples, _ = l2_references(spec, pair['original'], cpu, wide, keep_candidate=True)
   progress['phase'] = 'layer_graph'
   model = onnx.load(graph)
-  data, extra = layer_graph(model, True, split=split)
+  data, extra = layer_graph(model, True, split=split, full=full)
   require(hashlib.sha256(data).hexdigest() == graph_pin, 'Changed trace graph')
   if split:
-    replay = split_heads(model)
+    replay = split_heads(model, full=full)
+    if full:
+      cpu_pack = gpu_pack = 0.
+      times = {'archive': [], 'probe': []}
+      counts = {kind: [0] * len(PACK_WIDTHS) for kind in times}
     cpu_local, gpu_local, tails = {}, {}, []
   elif fp32_only:
     weights = affine_weights(model)
@@ -842,6 +937,9 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
           layer_row(rows[key], 'native_repeat', repeat, cpu_out)
           layer_row(rows[key], 'wide_vs_original', wide_out, cpu_out)
           if split:
+            if full:
+              cpu_pack = max(cpu_pack, check_assembly(y))
+              require(cpu_pack == 0., 'Inconsistent CPU assembly')
             tail = replay(y, cpu_local)
             tails.append(tail)
             layer_row(rows[key], 'cpu_tail_vs_wide', tail, y['outputs'][0])
@@ -855,7 +953,7 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
   del x, y
   if not fp32_only:
     del native
-  prefix = 'split_' if split else 'fp32_' if fp32_only else ''
+  prefix = 'all_' if full else 'split_' if split else 'fp32_' if fp32_only else ''
   def compact(peaks):
     return [[float(f'{v:.7g}') for v in pair] for pair in peaks]
   report = dict(status=prefix + 'layers_cpu_rejected', cases=8, columns=list(LAYER_COLUMNS), taps=list(taps), rows=rows,
@@ -863,7 +961,9 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
                 archive_sha256=plan_sha, cpu_delta=compact(cpu_peaks) + [None] * (len(taps) - len(cpu_peaks)),
                 engine_built=False, numerical_equivalence_verified=False)
   if split:
-    report.update(stages=list(STAGES), cpu_local=split_peaks(cpu_local))
+    report.update(stages=list(STAGES), cpu_local=split_peaks(cpu_local, full))
+    if full:
+      report['cpu_pack_max'] = cpu_pack
   elif fp32_only:
     report['cpu_affine_max'] = cpu_affine
   # Cross-precision drift is a measurement, never a control or a pass for numerical equivalence.
@@ -880,31 +980,38 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
   require(prepare_engine.digest(plan) == plan_sha, 'Archive changed')
   saved = []
   with layer_engine(plan, checked, pair['candidate']) as archive:
-    for key, feeds, cpu_out, digest, _ in points:
+    for key, feeds, cpu_out, digest, ref in points:
       old = plain_sample(archive, feeds)
-      require(np.array_equal(old, plain_sample(archive, feeds)) and model_accuracy.input_digest(feeds) == digest,
+      repeat = plain_sample(archive, feeds, times=times['archive'] if full else None)
+      require(np.array_equal(old, repeat) and model_accuracy.input_digest(feeds) == digest,
               'Unstable archive')
       layer_row(rows[key], 'archive_vs_original', old, cpu_out)
+      if full:
+        layer_row(rows[key], 'archive_vs_wide', old, ref['outputs'][0])
+        head_counts(counts['archive'], old, ref['outputs'][0])
       saved.append(old)
   progress['phase'] = 'layer_parse'
-  blob = bench_plan(data, trt, build, progress, layers=True, split=split)
+  blob = bench_plan(data, trt, build, progress, layers=True, split=split, full=full)
   progress['phase'] = 'layer_compare'
   contract = dict(pair['candidate'], outputs=[*pair['candidate']['outputs'], *extra])
   with sealed_file(blob) as path, layer_engine(path, checked, contract) as engine:
-    def read(feeds):
+    def read(feeds, durations=None):
       engine.load_inputs(feeds)
       require(set(feeds) == set(engine.inputs) and all(np.array_equal(engine.host_input(k), v) for k, v in feeds.items()),
               'Layer input mismatch')
-      result = engine.run_without_graph()
+      result = timed_inference(engine, durations)
       check_layers(result, extra, np.float32)
       return result
     for idx, ((key, feeds, cpu_out, digest, ref), old) in enumerate(zip(points, saved, strict=True)):
       first = {k: v.copy() for k, v in read(feeds).items()}
-      second = read(feeds)
+      second = read(feeds, times['probe'] if full else None)
       require(all(np.array_equal(first[k], second[k]) for k in first) and model_accuracy.input_digest(feeds) == digest,
               'Unstable layer replay')
       layer_errors(gpu_peaks, first, ref, taps)
       if split:
+        if full:
+          gpu_pack = max(gpu_pack, check_assembly(first))
+          head_counts(counts['probe'], first['outputs'][0], ref['outputs'][0])
         candidate = replay(first, gpu_local)
         for label, target in zip(SPLIT_PAIRS[1:], (first['outputs'][0], old, tails[idx], cpu_out), strict=True):
           layer_row(rows[key], label, candidate, target)
@@ -914,7 +1021,9 @@ def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *
       for label, target in zip(LAYER_PAIRS[3:], (cpu_out, old, ref['outputs'][0]), strict=True):
         layer_row(rows[key], label, out, target)
   if split:
-    report['gpu_local'] = split_peaks(gpu_local)
+    report['gpu_local'] = split_peaks(gpu_local, full)
+    if full:
+      report.update(gpu_pack_max=gpu_pack, head_over=counts, sync_ms={k: timing_summary(v) for k, v in times.items()})
   elif fp32_only:
     report['gpu_affine_max'] = gpu_affine
   report.update(status=prefix + 'layers_measured', engine_built=True, plan_sha256=hashlib.sha256(blob).hexdigest(),
@@ -928,17 +1037,18 @@ def layer_control_changed(row, fp32_only):
   return bool(row['wide_control'][0] or row['native_control'][0])
 
 
-def verify_layers(result, *, fp32_only=False, split=False):
+def verify_layers(result, *, fp32_only=False, split=False, full=False):
+  split = split or full
   fp32_only = fp32_only or split
   taps = ROOTS if split else TAPS
   def valid(v):
     return type(v) in (float, int) and math.isfinite(v) and v >= 0
-  prefix = 'split_' if split else 'fp32_' if fp32_only else ''
+  prefix = 'all_' if full else 'split_' if split else 'fp32_' if fp32_only else ''
   built = result.get('status') == prefix + 'layers_measured'
   require((built or result.get('status') == prefix + 'layers_cpu_rejected') and result.get('engine_built') is built
           and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
           and result.get('total_cpu_sessions') == 4 and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
-          and result.get('graph_sha256') == (SPLIT_SHA if split else LAYER_SHAS[1]) and result.get('archive_sha256') == FP32_SHA
+          and result.get('graph_sha256') == (ALL_SHA if full else SPLIT_SHA if split else LAYER_SHAS[1]) and result.get('archive_sha256') == FP32_SHA
           and result.get('columns') == list(LAYER_COLUMNS) and result.get('taps') == list(taps)
           and set(result.get('rows', {})) == set(L2_BASELINES), 'Incomplete layer report')
   digest = result.get('plan_sha256')
@@ -948,7 +1058,9 @@ def verify_layers(result, *, fp32_only=False, split=False):
     require(result.get('stages') == list(STAGES), 'Invalid head stages')
   else:
     require('stages' not in result, 'Unexpected head stages')
-  for key in ('cpu_local', 'gpu_local'):
+  if not full:
+    require(not {'sync_ms', 'head_over', 'cpu_pack_max', 'gpu_pack_max'}.intersection(result), 'Unexpected full report')
+  for key in (() if full else ('cpu_local', 'gpu_local')):
     if split and (built or key == 'cpu_local'):
       peaks = result.get(key)
       require(isinstance(peaks, list) and len(peaks) == len(BRANCHES)
@@ -976,6 +1088,8 @@ def verify_layers(result, *, fp32_only=False, split=False):
     controls = ('native_repeat', 'wide_control', 'wide_vs_original') if fp32_only else LAYER_PAIRS[:2]
     if split:
       controls += SPLIT_PAIRS if built else SPLIT_PAIRS[:1]
+    if full and built:
+      controls += ('archive_vs_wide',)
     require(set(row) == set(controls + (LAYER_PAIRS[2:] if built else ())), 'Missing layer control')
     for values in row.values():
       require(isinstance(values, list) and len(values) == 6 and all(valid(v) and v <= 131008 for v in values[1:]),
@@ -991,6 +1105,8 @@ def verify_layers(result, *, fp32_only=False, split=False):
       require(not any(row['native_repeat']), 'Unstable native CPU repeat')
     changed |= layer_control_changed(row, fp32_only)
   require(changed != built, 'Invalid layer CPU gate')
+  if full:
+    verify_all_heads(result, built, valid)
   return result
 
 
@@ -998,10 +1114,10 @@ def l2_plan(data, trt, build, progress):
   return bench_plan(data, trt, build, progress, layers=False)
 
 
-def bench_plan(data, trt, build, progress, *, layers, split=False):
+def bench_plan(data, trt, build, progress, *, layers, split=False, full=False):
   from openpilot.tools.jetson.nexo_n16_trt_memory import _BoundedBuilder
-  require(not split or layers, 'Split requires layer profile')
-  pin = SPLIT_SHA if split else LAYER_SHAS[1] if layers else L2_SHA
+  require((not split or layers) and (not full or split), 'Split requires layer profile')
+  pin = ALL_SHA if full else SPLIT_SHA if split else LAYER_SHAS[1] if layers else L2_SHA
   require(hashlib.sha256(data).hexdigest() == pin and trt.__version__ == '10.3.0' and build.network_flags() == 0,
           'Unexpected parser input or runtime')
   logger = trt.Logger(trt.Logger.WARNING)
@@ -1156,7 +1272,8 @@ def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
   require(build.device_tag() == 'Orin-sm87', 'Device mismatch')
   checked = trt_observation.engine_class(engine)
   if trace in LAYER_MODES:
-    result = layer_trial(spec, pair, original, identity, trt, build, checked, progress, fp32_only=trace == FP32_LAYERS, split=trace == SPLIT)
+    result = layer_trial(spec, pair, original, identity, trt, build, checked, progress,
+                         fp32_only=trace == FP32_LAYERS, split=trace == SPLIT, full=trace == ALL_HEADS)
     require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Layer baseline changed')
     return result
   if trace == L2:
@@ -1380,7 +1497,7 @@ def verify_l2(result):
 
 def verify_result(result, compare=False):
   if compare in LAYER_MODES and isinstance(result, dict) and result.get('status') != 'aborted':
-    return verify_layers(result, fp32_only=compare == FP32_LAYERS, split=compare == SPLIT)
+    return verify_layers(result, fp32_only=compare == FP32_LAYERS, split=compare == SPLIT, full=compare == ALL_HEADS)
   if compare == HEADS and isinstance(result, dict) and result.get('status') != 'aborted':
     return verify_heads(result)
   if compare == L2 and isinstance(result, dict) and result.get('status') != 'aborted':
@@ -1464,9 +1581,12 @@ def main():
   modes.add_argument('--trace-layers', action='store_true', help='CPU controls and one RAM-only FP32 plan with 16 added outputs')
   modes.add_argument('--trace-fp32-layers', action='store_true', help='Repeat original unchanged and trace only FP32 layers')
   modes.add_argument('--test-split-heads', action='store_true', help='Test independent output heads on three FP32 activations')
+  modes.add_argument('--test-all-heads', action='store_true', help='Expose all twelve FP32 output paths and validate their assembly')
   args = parser.parse_args()
   compare = args.compare_precision
-  if args.test_split_heads:
+  if args.test_all_heads:
+    compare = ALL_HEADS
+  elif args.test_split_heads:
     compare = SPLIT
   elif args.trace_fp32_layers:
     compare = FP32_LAYERS
@@ -1489,8 +1609,8 @@ def main():
                 engine_built=report.get('engine_built') if compare in (L2, *LAYER_MODES) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {SPLIT: 'split_layers_measured', FP32_LAYERS: 'fp32_layers_measured', LAYERS: 'layers_measured', HEADS: 'heads_measured',
-              L2: 'l2_measured', HYBRID: 'hybrid_measured',
+  expected = {ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured', FP32_LAYERS: 'fp32_layers_measured', LAYERS: 'layers_measured',
+              HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured',
               TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
   return int(report['status'] != expected)
 
