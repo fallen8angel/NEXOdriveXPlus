@@ -1361,18 +1361,101 @@ def reverse_offroad(live_port=None):
   return port
 
 
+# Bound the read-only preflight separately from the 480 s TensorRT supervisor.
+HEADROOM_LIMIT_S = 120
+MEMORY_FIELDS = ('MemAvailable', 'MemTotal', 'MemFree', 'AnonPages', 'Shmem', 'Cached', 'SReclaimable',
+                 'SUnreclaim', 'Unevictable', 'CmaTotal', 'CmaFree', 'SwapTotal', 'SwapFree')
+
+
+def take_research_lock(lock):
+  try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  except BlockingIOError as exc:
+    raise RuntimeError('Other research active') from exc
+
+
+def wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence):
+  """Wait once, without reserving the shared research lock or starting any worker."""
+  initial = supervisor.available()
+  target = supervisor.START_MIN
+  evidence.update(initial_available_bytes=initial, start_reserve_bytes=target, runtime_floor_bytes=supervisor.RUNTIME_FLOOR,
+                  shortfall_bytes=max(0, target - initial), elapsed_s=0, status='ready')
+  if initial >= target:
+    return
+  evidence['status'] = 'blocked_memory_runtime_floor'
+  require(initial >= supervisor.RUNTIME_FLOOR, 'Below existing runtime memory floor')
+  evidence['status'] = 'waiting'
+  evidence['initial_shortfall_bytes'] = target - initial
+  require(0 < supervisor.MAX_WAIT_S <= HEADROOM_LIMIT_S, 'Unexpected wait budget')
+  fcntl.flock(lock, fcntl.LOCK_UN)
+  def refresh():
+    return unchanged() and reverse_offroad(port) == port
+  def read_memory():
+    from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+    return meminfo_bytes(fields=MEMORY_FIELDS)
+  def progress(message):
+    print(message.replace('N16 entry', 'NEXO all-heads'), file=sys.stderr, flush=True)
+  lease = supervisor.GuardLease(refresh)
+  try:
+    lease.start()
+    result = supervisor.wait_for_headroom(lease.allowed, unchanged, disk_ok, read=read_memory, on_progress=progress)
+    evidence.update({k: result[k] for k in ('status', 'wait_budget_s', 'elapsed_s', 'samples', 'minimum_available_bytes',
+                                             'maximum_available_bytes', 'stable_samples_required', 'longest_stable_samples')})
+    last = result['last_sample'].get('MemAvailable_bytes')
+    if type(last) is int and last > 0:
+      evidence.update(last_available_bytes=last, shortfall_bytes=max(0, target - last))
+    # Only aggregate counters. Never add cache, swap or driver pools to MemAvailable.
+    if result['status'] != 'entry_headroom_observed':
+      for key in ('first_sample', 'last_sample'):
+        evidence[key] = {k: v for k, v in result[key].items() if type(v) is int and v >= 0}
+      raise RuntimeError(result['status'])
+    require(lease.allowed() and unchanged() and disk_ok(), 'Entry guard changed during memory wait')
+  finally:
+    require(lease.close(), 'Memory wait guard did not close')
+  # Another trial may have acquired the lock while we waited. Never queue behind it.
+  take_research_lock(lock)
+  require(unchanged() and disk_ok(), 'Entry guard changed after memory wait')
+
+
 def watch(release, config, config_bytes, lock, compare=False):
   from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
   from openpilot.tools.jetson.carrot_external_stage import protected_data
   from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
   from openpilot.tools.jetson.nexo_n16_upstream_audit import VENDOR, blob_id, read_bounded
-  protected_data(ROOT)
-  verify_whole_vendor(release)
-  for name, blob in (('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
-                     ('spec.py', '97e6f48449b34fb8527df20ca5cb4b72f4520221')):
-    require(blob_id(read_bounded(release / VENDOR / name)) == blob, 'Unexpected Carrot queue or contract source')
+  def unchanged():
+    return (not select.select([0], [], [], 0)[0] and (ROOT / 'current').resolve() == release and config.read_bytes() == config_bytes
+            and os.path.samestat(os.fstat(lock.fileno()), os.stat(lock.name, follow_symlinks=False)))
+  def disk_ok():
+    return shutil.disk_usage(ROOT).free >= supervisor.DISK_FLOOR
+  def verify_install():
+    protected_data(ROOT)
+    verify_whole_vendor(release)
+    for name, blob in (('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
+                       ('spec.py', '97e6f48449b34fb8527df20ca5cb4b72f4520221')):
+      require(blob_id(read_bounded(release / VENDOR / name)) == blob, 'Unexpected Carrot queue or contract source')
+  verify_install()
   port = reverse_offroad()
   first_check = time.monotonic()
+  evidence = {}
+  if compare == ALL_HEADS:
+    try:
+      require(unchanged() and disk_ok(), 'Memory preflight guard denied')
+      wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence)
+      if evidence['status'] == 'entry_headroom_observed':
+        verify_install()
+        require(reverse_offroad(port) == port and unchanged() and disk_ok(), 'Final memory guard denied')
+        first_check = time.monotonic()
+        current = supervisor.available()
+        evidence.update(rechecked_available_bytes=current, shortfall_bytes=max(0, supervisor.START_MIN - current))
+        require(current >= supervisor.START_MIN, 'Start reserve lost after memory wait')
+    except Exception as exc:
+      if not evidence.get('status', '').startswith('blocked_'):
+        evidence['status'] = 'blocked_recheck'
+      return dict(failure(exc, 'memory_admission'), engine_built=False, numerical_equivalence_verified=False,
+                  memory_admission=evidence)
+  else:
+    available = supervisor.available()
+    require(available >= supervisor.START_MIN, f'Available bytes {available}, start reserve {supervisor.START_MIN}')
   refresh_error = None
   def refresh():
     nonlocal refresh_error
@@ -1391,18 +1474,13 @@ def watch(release, config, config_bytes, lock, compare=False):
   rx, tx = context.Pipe(duplex=False)
   child = context.Process(target=worker, args=(os.getpid(), release, tx, compare))
   def check():
-    if (select.select([0], [], [], 0)[0] or (ROOT / 'current').resolve() != release or config.read_bytes() != config_bytes
-        or not os.path.samestat(os.fstat(lock.fileno()), os.stat(lock.name, follow_symlinks=False))):
+    if not unchanged():
       return False
     if child.pid is None:
       return time.monotonic() - first_check < 2
     if lease.thread is None:
       lease.start()
     return lease.allowed()
-  def disk_ok():
-    return shutil.disk_usage(ROOT).free >= supervisor.DISK_FLOOR
-  available = supervisor.available()
-  require(available >= supervisor.START_MIN, f'Available bytes {available}, start reserve {supervisor.START_MIN}')
   with rx, tx:
     try:
       monitor = supervisor.supervise(child, check, supervisor.available, disk_ok, MODEL, TRIAL, timeout=480)
@@ -1415,6 +1493,8 @@ def watch(release, config, config_bytes, lock, compare=False):
   reverse_offroad(port)
   require((ROOT / 'current').resolve() == release and config.read_bytes() == config_bytes,
           'Final Offroad or installation check failed')
+  if evidence:
+    result['memory_admission'] = evidence
   return dict(result, minimum_available_bytes=monitor['minimum_available_bytes'])
 
 
@@ -1433,10 +1513,7 @@ def host(compare=False):
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
   with open(cache / 'nexo-engine-preparation.lock', 'rb', opener=open_lock) as lock:
     require(stat.S_ISREG(os.fstat(lock.fileno()).st_mode) and not Path(lock.name).is_symlink(), 'Invalid shared lock')
-    try:
-      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError as exc:
-      raise RuntimeError('Other research active') from exc
+    take_research_lock(lock)
     return watch(release, config, original, lock, compare)
 
 
@@ -1562,7 +1639,7 @@ def client(compare=False):
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
   with probe.child(command) as peer:
-    result = probe.read_peer(peer, timeout=530)
+    result = probe.read_peer(peer, timeout=530 + (HEADROOM_LIMIT_S if mode == ALL_HEADS else 0))
   probe.guard()
   probe.require_usb_route('usb0')
   return verify_result(result, compare)
@@ -1581,7 +1658,7 @@ def main():
   modes.add_argument('--trace-layers', action='store_true', help='CPU controls and one RAM-only FP32 plan with 16 added outputs')
   modes.add_argument('--trace-fp32-layers', action='store_true', help='Repeat original unchanged and trace only FP32 layers')
   modes.add_argument('--test-split-heads', action='store_true', help='Test independent output heads on three FP32 activations')
-  modes.add_argument('--test-all-heads', action='store_true', help='Expose all twelve FP32 output paths and validate their assembly')
+  modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
   compare = args.compare_precision
   if args.test_all_heads:

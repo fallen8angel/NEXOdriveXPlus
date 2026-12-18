@@ -949,6 +949,11 @@ def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   monkeypatch.setattr(probe, 'require_usb_route', lambda _: None)
   monkeypatch.setattr(probe, 'ssh_command', lambda _: ['fake-ssh'])
   monkeypatch.setattr(probe, 'child', local)
+  read = probe.read_peer
+  def bounded(peer, *, timeout):
+    assert timeout == (650 if compare == level5.ALL_HEADS else 530)
+    return read(peer, timeout=timeout)
+  monkeypatch.setattr(probe, 'read_peer', bounded)
   assert level5.client(compare)['error'] == 'Jetson required'
 
 
@@ -994,7 +999,73 @@ def test_reverse_preflight_uses_only_bench_identity(tmp_path, monkeypatch, kind)
   assert not (tmp_path / 'cache/nexo-comma-ssh-preflight.json').exists()
 
 
-@pytest.mark.parametrize('mode', ['ok', 'denied', 'live_denied', 'final_denied', 'low_ram', 'disconnect', 'runtime_floor', 'changed_config'])
+@pytest.mark.parametrize('mode', ['recovered', 'timeout', 'invalid', 'runtime_floor', 'config', 'disk', 'disconnect', 'busy', 'denied'])
+def test_all_heads_memory_wait(monkeypatch, tmp_path, mode):
+  import fcntl
+  from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
+  target, low = supervisor.START_MIN, 6795321344
+  assert target == 6979321856
+  monkeypatch.setattr(supervisor, 'available', lambda: low)
+  # Real admission logic and real file locks. Only the 120-second clock and memory samples are synthetic.
+  now, samples = [0.], []
+  wait = supervisor.wait_for_headroom
+  def bounded(*args, **kwargs):
+    def advance(seconds):
+      now[0] += seconds
+    return wait(*args, **kwargs, clock=lambda: now[0], sleep=advance)
+  monkeypatch.setattr(supervisor, 'wait_for_headroom', bounded)
+  monkeypatch.setattr(level5, 'reverse_offroad', lambda port: None if mode == 'denied' else port)
+  sequence = [target, target, low, target, target, target]
+  path = tmp_path / 'lock'
+  path.touch()
+  with path.open('rb') as lock, path.open('rb') as other:
+    level5.take_research_lock(lock)
+    from openpilot.tools.jetson import nexo_n16_diagnostics
+    def snapshot(*, fields):
+      assert fields == level5.MEMORY_FIELDS
+      if not samples:
+        level5.take_research_lock(other)
+        if mode != 'busy':
+          fcntl.flock(other, fcntl.LOCK_UN)
+      samples.append(1)
+      current = low if mode == 'timeout' else sequence[len(samples)-1]
+      if mode == 'invalid':
+        current = True
+      if mode == 'runtime_floor':
+        current = supervisor.RUNTIME_FLOOR - 1
+      return {'MemAvailable_bytes': current, 'MemTotal_bytes': 8 << 30, 'SwapFree_bytes': 16 << 30}
+    monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', snapshot)
+    evidence = {}
+    def run():
+      level5.wait_for_all_heads(supervisor, lock, 2222,
+                                lambda: not samples or mode not in ('config', 'disconnect'),
+                                lambda: not samples or mode != 'disk', evidence)
+    if mode == 'recovered':
+      run()
+      assert evidence['samples'] == 6 and evidence['longest_stable_samples'] == 3
+      assert evidence['shortfall_bytes'] == 0 and evidence['initial_shortfall_bytes'] == 184000512
+      with pytest.raises(RuntimeError, match='Other research active'):
+        level5.take_research_lock(other)
+    else:
+      error = {'timeout': 'blocked_memory_start_reserve', 'invalid': 'blocked_memory_sample_invalid',
+               'runtime_floor': 'blocked_memory_runtime_floor', 'config': 'blocked_installation_changed',
+               'disconnect': 'blocked_installation_changed', 'disk': 'blocked_disk_reserve',
+               'busy': 'Other research active', 'denied': 'Offroad guard denied'}
+      with pytest.raises(RuntimeError, match=error[mode]):
+        run()
+      if mode == 'timeout':
+        assert evidence['first_sample'] == evidence['last_sample']
+        assert evidence['elapsed_s'] == 120 and evidence['shortfall_bytes'] == 184000512
+        assert evidence['maximum_available_bytes'] == low and evidence['last_sample']['SwapFree_bytes'] == 16 << 30
+      elif mode == 'busy':
+        with pytest.raises(RuntimeError, match='Other research active'):
+          level5.take_research_lock(lock)
+      else:
+        assert len(samples) <= 1
+
+
+@pytest.mark.parametrize('mode', ['ok', 'denied', 'live_denied', 'final_denied', 'low_ram', 'disconnect', 'runtime_floor', 'changed_config',
+                                  'ram_recovers', 'ram_dips', 'ram_unsafe', 'ram_disconnect', 'ram_ready'])
 def test_guarded_supervisor(tmp_path, mode):
   # The Jetson SSH helper runs in a fresh Python interpreter before NumPy or CUDA imports.
   subprocess.run([sys.executable, '-B', '-m', 'openpilot.tools.jetson.tests.test_nexo_level5', str(tmp_path), mode],
@@ -1031,10 +1102,22 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
     calls.append(1)
     if mode == 'changed_config' and len(calls) == 3:
       config.write_bytes(b'changed')
-    return 0 if mode == 'low_ram' or (len(calls) >= 3 and mode == 'runtime_floor') else supervisor.START_MIN
+    if mode in ('ram_recovers', 'ram_dips', 'ram_disconnect') and (len(calls) == 1 or mode == 'ram_dips'):
+      return 6795321344
+    return 0 if mode in ('low_ram', 'ram_unsafe') or (len(calls) >= 3 and mode == 'runtime_floor') else supervisor.START_MIN
   monkeypatch.setattr(supervisor, 'available', sample)
   monkeypatch.setattr(level5.select, 'select', lambda *a: ([0] if mode == 'disconnect' else [], [], []))
-  def simulated(*args):
+  from openpilot.tools.jetson import nexo_n16_diagnostics
+  def forecast(*, fields):
+    if mode == 'ram_disconnect':
+      monkeypatch.setattr(level5.select, 'select', lambda *a: ([0], [], []))
+    return {'MemTotal_bytes': 8 << 30, 'MemAvailable_bytes': supervisor.START_MIN}
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', forecast)
+  monkeypatch.setattr(level5, 'artifacts', lambda *args: ())
+  def simulated(*args, **kwargs):
+    if mode.startswith('ram_'):
+      assert kwargs['trace'] == level5.ALL_HEADS
+      (tmp_path / 'started').touch()
     if mode == 'live_denied':
       level5.time.sleep(2)
     return {'status': 'simulated'}
@@ -1042,7 +1125,20 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
   lockfile = tmp_path / 'lock'
   lockfile.touch()
   with lockfile.open('rb') as lock:
-    if mode == 'ok':
+    if mode.startswith('ram_'):
+      level5.take_research_lock(lock)
+      result = level5.watch(release, config, b'test', lock, level5.ALL_HEADS)
+      admission = result['memory_admission']
+      if mode in ('ram_recovers', 'ram_ready'):
+        assert result['status'] == 'simulated' and (tmp_path / 'started').exists()
+        assert admission['status'] == ('ready' if mode == 'ram_ready' else 'entry_headroom_observed')
+        assert ports == ([None, 2222] if mode == 'ram_ready' else [None, 2222, 2222, 2222])
+      else:
+        assert result['phase'] == 'memory_admission' and result['status'] == 'aborted'
+        assert result['engine_built'] is False and not (tmp_path / 'started').exists()
+        if mode == 'ram_dips':
+          assert admission['shortfall_bytes'] == 184000512 and 'reserve lost' in result['error']
+    elif mode == 'ok':
       assert level5.watch(release, config, b'test', lock)['status'] == 'simulated'
       assert ports == [None, 2222]
     elif mode in ('live_denied', 'final_denied'):

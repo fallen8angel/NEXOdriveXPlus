@@ -338,6 +338,20 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 - 로컬 x86_64의 ONNX Runtime 1.23.2에서 실제 모델과 모의 GPU를 사용했습니다. CPU 출력 조립 오차는 0이었고 FP64 독립 재계산과 FP32 CPU의 최종 차이는 입력군마다 2개 값이 허용치를 초과했으며 최대 0.015625였습니다. `all_layers_measured`는 측정 완료만 표시합니다. Jetson 수치 동등성, 연속 140프레임, 실제 USB 20Hz 및 HUD 20fps 동시 검증이 남았습니다.
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 당근깃 사본 carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 `third_party/jetlink/jetlink/server/backends/trt/engine.py`는 동일한 blob `8a2c71a5e8e2ca5dfe2dbdf99f65d835d7ea5b48`입니다. 신규 상태 피드백 코드는 이식하지 않았습니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 설치된 engine.py(blob `1734bca964c72ba70cd6e4a7f839cd893baca106`)에서 출력별 복사를 확인했습니다. 기존 Jetlink 형상 검사와 엑스플러스의 trt_observation.run_without_graph를 재사용합니다. MIT 고지와 기존 모델 인터페이스를 유지합니다.
 
+## 전체 출력 시험의 시작 메모리 부족 대응
+
+Jetson의 `062a96e9531ff5f7bfa535d265a49a95032691ed` 실행에서 시작 직전 `MemAvailable`은 6,795,321,344바이트였고 시작 기준 6,979,321,856바이트보다 184,000,512바이트(175.48MiB) 부족했습니다. 이 시점에는 시험 프로세스 생성, TensorRT 빌드와 추론을 시작하지 않았습니다. 이 한 번의 측정으로 메모리 부족의 원인이나 지속 여부를 확정할 수 없습니다.
+
+`--test-all-heads`를 사용할 때만 다음 절차를 적용합니다. 차량에서 분리한 시험대의 보호된 Display Only 구성, 양쪽 Offroad 상태와 연구 잠금 조건을 유지합니다. 다른 연구를 중단하거나 서비스를 재시작하지 마십시오.
+
+1. 시작 기준을 이미 충족하면 기존과 같이 진행합니다. 최초에 다른 연구가 잠금을 사용 중이거나 가용 메모리가 실행 하한 2GiB 미만이면 대기하지 않고 중단합니다.
+2. 시작 기준에 미달하고 실행 하한 이상이면 공유 잠금을 풀고 최대 120초 동안 한 번만 자연 회복을 기다립니다. 콤마4 연결과 역방향 Offroad, 설치 경로, 설정 내용, 잠금 파일의 동일성, 디스크 여유를 확인합니다. 시작 기준을 3회 연속 충족해야 대기를 종료합니다. 진행 상황은 약 10초 간격으로 표준 오류에 기록합니다.
+3. 대기 감시 스레드를 종료하고 공유 잠금을 즉시 다시 획득할 수 있어야 합니다. 다른 연구가 사용 중이면 이번 시험을 취소합니다. 보호된 설치와 공급사 파일, Offroad 및 메모리를 재검사한 뒤 기존 감독기가 6.5GiB 기준을 다시 검사합니다. 대기 도중이나 빌드 실패 후에 자동으로 재시도하지 않습니다.
+4. `memory_admission`에는 초기 가용량 및 부족량, 대기한 경우 최저·최고 가용량, 연속 충족 수와 경과 시간을 기록합니다. 대기 시한이 지나면 `status=aborted`, `phase=memory_admission`, `engine_built=false`로 반환합니다. 처음과 마지막의 익명 메모리, 공유 메모리, 캐시, 커널 메모리, CMA와 스왑 등 사용 가능한 집계값을 함께 확인합니다. 이 항목은 서로 겹칠 수 있으며 특정 프로세스나 GPU의 점유량을 확정할 수 없습니다. 캐시와 스왑을 가용량에 더하지 않습니다.
+5. 시험 프로세스의 480초 제한과 2GiB 실행 하한, 원본 대비 허용 오차 0.005를 유지합니다. 이 모드의 콤마4 응답 제한만 530초에서 650초로 늘렸습니다. 캐시 삭제·스왑 변경·서비스 종료·저장장치 쓰기·실사용 배포는 수행하지 않습니다.
+
+당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`, 당근깃 사본 carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`, 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`에서 `third_party/jetlink/jetlink/server/platform.py`는 동일한 blob `9d27fcc1a30efd665c3d16f7b8f1090a7c797ab6`입니다. Linux의 MemAvailable만 사용하는 기준을 확인했습니다. 엑스플러스 NEXO `fd2873d0bdb041bd065f44b80d7f1580f403596d`의 `nexo_n16_candidate_supervisor.wait_for_headroom`, `GuardLease`, `nexo_n16_diagnostics.meminfo_bytes`와 기존 감독 한도를 재사용합니다. 설치된 N16 소스와 MIT 고지는 변경하지 않았습니다.
+
 ## 출처 및 호환성
 
 - 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 `third_party/jetlink/jetlink/onnx_patch.py`(blob `9fdd469b27b4dc4595d3cccb79aa817c8c07a156`)에서 layernorm_in_fp32의 국소 형 변환 방식을 참고했습니다. 해당 함수는 LayerNormalization용이어서 ReduceL2 경로만 별도로 구현했습니다. 기존 MIT 고지를 유지합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 `server/backends/trt/build.py`(blob `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef`)와 NEXO `fd2873d0`의 nexo_n16_trt_memory, nexo_n16_integrated_precision, trt_observation을 대조했습니다. 기존 N16 연구 파일은 변경하지 않았습니다.
