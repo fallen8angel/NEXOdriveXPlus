@@ -576,3 +576,23 @@ Jetson에서 `2b5e23d3ffb32d25479020ae61410073174c69c7`을 실행한 로그에 �
 - ajouatom/openpilot carrot-wip `d572736421ec8c156ba3fda195bde73468c9679a`의 third_party/jetlink/jetlink/queues.py와 server/backends/trt/build.py를 확인했습니다. 기존 NEXO 입력 계약에 맞는 PolicyQueues를 유지했습니다.
 - ajouatom/carrot-jetson 및 fallen8angel/carrot-jetson main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 설치된 Jetlink를 사용합니다. queues.py blob `87095fc02fe557628f18493ac02100295a05e9c2`, spec.py `97e6f48449b34fb8527df20ca5cb4b72f4520221`와 기존 verify_whole_vendor가 검증하는 공급사 파일을 확인합니다. 당근 원본과 해당 고정 버전 모두 빌더 설정에 builder_optimization_level을 전달합니다.
 - 기존 NEXO의 engine_candidates, model_accuracy, trt_observation, onnx_inputs, ssh_preflight와 독립 연구 감독 기능을 호출합니다. 기존 MIT 고지는 openpilot/tools/jetson/LICENSE.jetlink에 유지합니다. 공급사 소스와 엔진을 복사하거나 교체하지 않습니다.
+
+## 재부팅 없이 보관 엔진의 메모리 사용량 측정
+
+운영자가 재부팅 후 수집한 로그에서 시험 직전 가용량은 6,083,564KiB였습니다. 시험 시작 판정에서는 6,198,005,760바이트로, 6,656MiB에 745.12MiB 부족했습니다. 차선 시험은 작업 프로세스를 만들기 전에 중단됐습니다. 두 기록 모두 NvMap 풀이 243,835페이지(4KiB 기준 952.48MiB)였습니다. 재부팅 전후의 부팅 식별자와 부팅 직후부터의 시계열은 없습니다. 누수, 풀 재충전 시점, 실제 회수량은 미확인입니다.
+
+NVIDIA 드라이버 참고 소스 [nvmap_pp.c](https://github.com/OE4T/linux-nv-oot/blob/b27a1a79eec1176d50c66646de2e49e6e770408c/drivers/video/tegra/nvmap/nvmap_pp.c) (blob `15b3f307adb0765c798788620a82dba6344db8b2`, GPL-2.0-only)는 풀 카운터 및 메모리 압박 시 회수 함수를 제공합니다. 큰 페이지 집계는 풀에 포함되며 합산하지 않습니다. 설치된 커널과 정확한 소스 일치는 미확인입니다. 커널 코드를 가져오거나 변경하지 않습니다. 풀 바이트를 Linux 가용량에 더하지 않으며 강제 회수, 서비스 중단, swap 변경 및 자동 재시도를 하지 않습니다.
+
+위의 독립 시험대 조건을 모두 충족할 때만 콤마4에서 실행하십시오. 차량 연결, 주행 및 다른 연구와 동시 실행을 금지합니다.
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --test-resident-nvmap --read-nvmap-with-sudo
+```
+
+- 이 모드는 과거 최대 절대 오차 1,820으로 거부된 수준 5 시험 엔진의 메모리 특성만 조사합니다. 원본 모델, 변환 그래프, 엔진 SHA-256 및 장치·버전·입출력을 검증합니다. 실기에는 로컬에서 만든 원래의 시험 기록이 있어야 합니다. 없으면 종료합니다. 빌드와 CPU 기준 세션을 실행하지 않습니다.
+- 독립된 소규모 실험에만 가용량 5,632MiB 이상을 요구합니다. 기존 시험 도구의 5GiB 하한에 512MiB 여유를 둔 가설입니다. 시작 후 감소 허용량은 1,536MiB로 제한하여 4GiB 이상을 남기며, 60초 안에 작업이 끝나야 합니다. 감독기가 약 0.2초마다 검사하지만 표본 사이의 순간 피크까지 제한하는 장치는 아닙니다. 기존 모든 정확도·빌드 시험의 6,656MiB 시작 기준과 2GiB 실행 하한은 그대로입니다.
+- 엔진·컨텍스트와 고정 입출력 버퍼를 한 번 준비하고, 8개 합성 입력을 같은 순서로 두 번 실행합니다. 매회 입력과 버퍼 주소, 두 묶음 전체 출력의 바이트 해시를 검사합니다. 종료할 때 CUDA 자원 정리를 확인합니다. `gpu_ms_p50_p95_max`는 첫 실행을 포함한 동기화된 전송·실행 시간으로, USB·영상 처리·HUD 지연은 포함하지 않습니다.
+- `resident_memory.before_worker`, `loaded_pass1_pass2`의 세 표본(로드 직후와 각 묶음 종료 시), `resident_memory.after_worker` 순으로 비교하십시오. `minimum_available_bytes`는 감독기 표본 최솟값입니다. 별도 옵션 `--read-nvmap-with-sudo`를 지정했을 때만 일반 읽기가 안 되는 고정 경로 `/sys/kernel/debug/nvmap/pagepool/page_pool_available_pages` 한 항목을 `sudo -n /usr/bin/cat`으로 읽습니다. 비밀번호를 요청하지 않습니다. 읽을 수 없으면 `page_pool_bytes`는 null입니다. 이 수치와 CUDA 할당량은 일대일 대응하지 않습니다.
+- `resident_measured`는 단일 프로세스의 반복 측정 완료만 뜻합니다. 실기에서의 절감량, 장시간 안정성 및 USB 20Hz는 미확인입니다. 숫자 동등성 검증과 차선·도로 경계 시험은 별도로 필요합니다. 주행 승인, 모델·엔진 게시, HUD 전용 설정 변경이 없습니다.
+
+당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`과 사본 carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 `third_party/jetlink/jetlink/server/backends/trt/engine.py`(blob `8a2c71a5e8e2ca5dfe2dbdf99f65d835d7ea5b48`)에서 버퍼 재사용을 확인했습니다. 설치 호환성을 위해 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 같은 파일(blob `1734bca964c72ba70cd6e4a7f839cd893baca106`) 및 NEXO `fd2873d0bdb041bd065f44b80d7f1580f403596d`의 `trt_observation.py`(blob `6754bc26945371b7cb3ce46edb5dfc41df32f4fb`)를 사용합니다. 기존 MIT 고지를 유지하고 외부 의존성을 추가하지 않습니다.

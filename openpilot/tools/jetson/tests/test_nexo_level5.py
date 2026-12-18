@@ -1566,7 +1566,7 @@ def test_offroad_block_before_ssh(monkeypatch):
 
 
 @pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS,
-                                      level5.LINES_NOW, *level5.CPU_MODES, *level5.LAYER_MODES])
+                                      level5.LINES_NOW, level5.RESIDENT, *level5.CPU_MODES, *level5.LAYER_MODES])
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
@@ -1712,7 +1712,7 @@ def test_line_memory_snapshot_is_read_only_and_can_lack_driver_counters(monkeypa
   assert level5.line_memory_snapshot()['driver_observation'] == 'unavailable'
 
 
-@pytest.mark.parametrize('mode', ['ok', 'denied', 'live_denied', 'final_denied', 'low_ram', 'disconnect', 'runtime_floor', 'changed_config',
+@pytest.mark.parametrize('mode', ['resident', 'ok', 'denied', 'live_denied', 'final_denied', 'low_ram', 'disconnect', 'runtime_floor', 'changed_config',
                                   'ram_recovers', 'ram_dips', 'ram_unsafe', 'ram_disconnect', 'ram_ready', 'ram_cpu', 'ram_bias',
                                   'ram_line_now', 'ram_line_blocked', 'ram_line_floor', 'ram_line_drop'])
 def test_guarded_supervisor(tmp_path, mode):
@@ -1751,6 +1751,8 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
     calls.append(1)
     if mode == 'changed_config' and len(calls) == 3:
       config.write_bytes(b'changed')
+    if mode == 'resident':
+      return 6198005760
     if mode == 'ram_line_blocked' or (mode == 'ram_line_drop' and len(calls) >= 2):
       return 6196961280
     if mode == 'ram_line_floor':
@@ -1783,7 +1785,18 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
   lockfile = tmp_path / 'lock'
   lockfile.touch()
   with lockfile.open('rb') as lock:
-    if mode.startswith('ram_'):
+    if mode == 'resident':
+      # Exercise the actual allowlisted SSH payload in a fresh process without CUDA.
+      scope = {}
+      exec(level5.resident_source(True), scope)
+      assert scope['READ_POOL_WITH_SUDO'] is True
+      scope.update(ROOT=tmp_path, resident_trial=simulated, resident_memory=lambda: {'available_bytes': 6198005760})
+      level5.take_research_lock(lock)
+      result = scope['watch'](release, config, b'test', lock, level5.RESIDENT)
+      assert result['status'] == 'simulated' and ports == [None, 2222, 2222]
+      assert result['resident_memory']['initial_available_bytes'] == 6198005760
+      assert result['resident_memory']['after_worker']['available_bytes'] == 6198005760
+    elif mode.startswith('ram_'):
       level5.take_research_lock(lock)
       if mode == 'ram_line_drop':
         with pytest.raises(RuntimeError, match='existing 6.5 GiB reserve'):
@@ -1820,6 +1833,110 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
     else:
       with pytest.raises((ValueError, RuntimeError)):
         level5.watch(release, config, b'test', lock)
+
+
+
+@pytest.mark.parametrize('fault', ['ok', 'buffer', 'output', 'input'])
+def test_resident_replays_single_set_of_bindings(spec, monkeypatch, fault):
+  from openpilot.tools.jetson import onnx_contract
+  contract = onnx_contract.inspect_model(Path(__file__).resolve().parents[4] / prepare_engine.MODEL, level5.MODEL)
+  engine = Simulated(spec, 0)
+  engine.bindings = {'img': SimpleNamespace(host_ptr=1, device_ptr=2)}
+  start = 6198005760
+  calls = []
+  def run():
+    calls.append(1)
+    if len(calls) == 9:
+      if fault == 'buffer':
+        engine.bindings['img'].device_ptr = 3
+      if fault == 'output':
+        engine.delta = 1
+    return engine.run()
+  engine.run_without_graph = run
+  monkeypatch.setattr(level5, 'resident_memory', lambda: dict(available_bytes=start))
+  if fault == 'input':
+    monkeypatch.setattr(level5, 'INPUTS_SHA', '0' * 64)
+  if fault != 'ok':
+    with pytest.raises(ValueError, match='Buffers or inputs|GPU output|Unexpected synthetic inputs'):
+      level5.resident_samples(engine, contract)
+    return
+  result = level5.resident_samples(engine, contract)
+  assert len(calls) == 16 and result['replay_identical'] and result['buffers_reused']
+  result.update(plan_sha256=level5.LEVEL5_SHA, adapter_sha256=level5.RESIDENT_GRAPH,
+                minimum_available_bytes=start, resident_memory=dict(initial_available_bytes=start,
+                runtime_floor_bytes=start - level5.RESIDENT_BUDGET, before_worker=level5.resident_memory(), after_worker=level5.resident_memory()))
+  assert level5.verify_result(result, level5.RESIDENT) is result
+  for key, value in (('engine_built', True), ('numerical_equivalence_verified', True), ('passes', 1),
+                     ('plan_sha256', level5.FP32_SHA), ('status', 'synthetic_passed'), ('minimum_available_bytes', 0)):
+    with pytest.raises(ValueError):
+      level5.verify_result(dict(result, **{key: value}), level5.RESIDENT)
+
+
+def test_resident_explicit_opt_in(monkeypatch, capsys):
+  monkeypatch.setattr(sys, 'argv', ['bench', '--parked-no-research', '--disconnected-bench', '--read-nvmap-with-sudo'])
+  with pytest.raises(SystemExit):
+    level5.main()
+  def client(mode, *, read_pool):
+    assert mode == level5.RESIDENT and read_pool is True
+    return {'status': 'resident_measured'}
+  monkeypatch.setattr(level5, 'client', client)
+  sys.argv.append('--test-resident-nvmap')
+  assert level5.main() == 0
+  result = json.loads(capsys.readouterr().out)
+  assert result['trial'] == level5.RESIDENT
+  for key in ('engine_built', 'driving_approved', 'production_cache_published', 'live_camera',
+              'usb_inference_measured', 'numerical_equivalence_verified'):
+    assert result[key] is False
+
+
+def test_resident_pinned_archive_only(saved, tmp_path, monkeypatch):
+  monkeypatch.setattr(level5, 'ROOT', tmp_path)
+  with pytest.raises(ValueError, match='Unexpected resident artifacts'):
+    level5.resident_trial(tmp_path, {})
+  remote = level5.resident_source()
+  for excluded in ('def bench_plan', 'def validate(', 'def worker(', 'def cpu_references', 'def client(', 'build_serialized_network'):
+    assert excluded not in remote
+
+
+@pytest.mark.parametrize('reply', [None, b'243835\n', b'-9', b'1 2', b'9999999999999999999', 'denied'])
+def test_resident_bounded_observation(monkeypatch, reply):
+  from openpilot.tools.jetson import nexo_n16_driver_trace as driver, nexo_n16_candidate_supervisor as supervisor
+  monkeypatch.setattr(supervisor, 'available', lambda: 6198005760)
+  monkeypatch.setattr(driver, 'observe_nvmap', lambda row: row.update(nvmap_clients='permission_denied'))
+  monkeypatch.setattr(level5, 'READ_POOL_WITH_SUDO', reply is not None)
+  def read(cmd, **kwargs):
+    assert reply is not None and kwargs['stdin'] == subprocess.DEVNULL and kwargs['timeout'] == 1
+    assert cmd == ['/usr/bin/sudo', '-n', '/usr/bin/cat', '/sys/kernel/debug/nvmap/pagepool/page_pool_available_pages']
+    if reply == 'denied':
+      raise subprocess.CalledProcessError(1, cmd)
+    return SimpleNamespace(stdout=reply)
+  monkeypatch.setattr(subprocess, 'run', read)
+  row = level5.resident_memory()
+  assert row['available_bytes'] == 6198005760
+  assert row['page_pool_bytes'] == (243835 * os.sysconf('SC_PAGE_SIZE') if reply == b'243835\n' else None)
+
+
+@pytest.mark.parametrize('fault', ['ok', 'low', 'drop', 'guard', 'disk', 'timeout', 'exit'])
+def test_resident_limits(monkeypatch, fault):
+  start = 6198005760
+  events = []
+  def available():
+    if not events:
+      return level5.RESIDENT_MIN - 1 if fault == 'low' else start
+    return start - level5.RESIDENT_BUDGET - int(fault == 'drop')
+  supervisor = SimpleNamespace(available=available, RUNTIME_FLOOR=2 << 30, stop_child=lambda c: events.append('stop'))
+  child = SimpleNamespace(start=lambda: events.append('start'), is_alive=lambda: False, join=lambda: events.append('join'),
+                          exitcode=int(fault == 'exit'))
+  monkeypatch.setattr(level5.time, 'monotonic', lambda: 61 if events and fault == 'timeout' else 0)
+  def monitor():
+    return level5.monitor_resident(supervisor, child, lambda: not events or fault != 'guard', lambda: not events or fault != 'disk')
+  if fault == 'ok':
+    assert monitor()['minimum_available_bytes'] == start - level5.RESIDENT_BUDGET
+    assert events == ['start', 'join', 'stop']
+  else:
+    with pytest.raises(ValueError):
+      monitor()
+    assert events == [] if fault == 'low' else events[0] == 'start' and events[-1] == 'stop'
 
 
 def test_busy_engine_lock_preserves_other_research(tmp_path, monkeypatch):

@@ -33,6 +33,11 @@ HISTORY_SLOTS = 24
 PULSES = ('stress', 'quiet', 'edge')
 FRAMES = 140
 LIMIT = .005
+RESIDENT = 'resident_nvmap'
+READ_POOL_WITH_SUDO = False
+RESIDENT_GRAPH = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
+RESIDENT_MIN = 5632 << 20
+RESIDENT_BUDGET = 1536 << 20
 L2 = 'l2_fp32'
 L2_SHA = '17951fa25a2ac0b813c0f426867eb0445ffa96de21aaa1d5d4e39edae44e3bc0'
 L2_PATHS = {'vision/linalg_vector_norm': 'vision/linear_6', 'vision/linalg_vector_norm_1': 'vision/linear_73'}
@@ -2176,10 +2181,19 @@ def watch(release, config, config_bytes, lock, compare=False):
   port = reverse_offroad()
   first_check = time.monotonic()
   evidence = {}
-  immediate = compare == LINES_NOW
+  resident = compare == RESIDENT
+  immediate = not resident and compare == LINES_NOW
   if immediate:
     compare = LINES
-  if compare in (*RESERVE_MODES, *CPU_MODES):
+  if resident:
+    require(unchanged() and disk_ok(), 'Resident preflight denied')
+    before = resident_memory()
+    if before['available_bytes'] < RESIDENT_MIN:
+      return dict(status='aborted', phase='resident_entry', error='Resident start reserve unavailable',
+                  resident_memory=dict(before_worker=before, start_reserve_bytes=RESIDENT_MIN))
+    require(reverse_offroad(port) == port, 'Resident reverse guard lost')
+    first_check = time.monotonic()
+  elif compare in (*RESERVE_MODES, *CPU_MODES):
     try:
       require(unchanged() and disk_ok(), 'Memory preflight guard denied')
       if immediate:
@@ -2217,7 +2231,7 @@ def watch(release, config, config_bytes, lock, compare=False):
   require(len(os.listdir('/proc/self/task')) == 1 and 'tensorrt' not in sys.modules, 'Clean supervisor required')
   context = multiprocessing.get_context('fork')
   rx, tx = context.Pipe(duplex=False)
-  child = context.Process(target=worker, args=(os.getpid(), release, tx, compare))
+  child = context.Process(target=resident_worker if resident else worker, args=(os.getpid(), release, tx, compare))
   def check():
     if not unchanged():
       return False
@@ -2228,7 +2242,10 @@ def watch(release, config, config_bytes, lock, compare=False):
     return lease.allowed()
   with rx, tx:
     try:
-      monitor = supervisor.supervise(child, check, supervisor.available, disk_ok, MODEL, TRIAL, timeout=480)
+      if resident:
+        monitor = monitor_resident(supervisor, child, check, disk_ok)
+      else:
+        monitor = supervisor.supervise(child, check, supervisor.available, disk_ok, MODEL, TRIAL, timeout=480)
       require(check() and rx.poll(1), 'Offroad check or result unavailable')
       result = json.loads(rx.recv_bytes(4096))
     finally:
@@ -2238,6 +2255,10 @@ def watch(release, config, config_bytes, lock, compare=False):
   reverse_offroad(port)
   require((ROOT / 'current').resolve() == release and config.read_bytes() == config_bytes,
           'Final Offroad or installation check failed')
+  if resident:
+    require(unchanged() and disk_ok(), 'Resident final guard denied')
+    result['resident_memory'] = dict(monitor, before_worker=before, after_worker=resident_memory())
+    require(unchanged() and disk_ok(), 'Resident observation guard lost')
   if immediate:
     evidence['after_worker'] = line_memory_snapshot()
     evidence['worker_start_bytes'] = monitor['initial_available_bytes']
@@ -2488,7 +2509,165 @@ def verify_lines(result):
   return result
 
 
+# Resident-only helpers. Sent separately so no builder or CPU reference runs in this mode.
+def resident_memory():
+  from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
+  from openpilot.tools.jetson.nexo_n16_driver_trace import observe_nvmap
+  row = {'available_bytes': supervisor.available()}
+  observe_nvmap(row)
+  # A single optional fixed counter, never a privileged Python or shell command.
+  key = 'page_pool_available_pages'
+  if key not in row and READ_POOL_WITH_SUDO:
+    import subprocess
+    try:
+      data = subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/cat', '/sys/kernel/debug/nvmap/pagepool/page_pool_available_pages'],
+                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=1).stdout.strip()
+      if len(data) <= 10 and data.isdigit():
+        row[key] = int(data)
+    except (OSError, subprocess.SubprocessError):
+      pass
+  row['page_size_bytes'] = os.sysconf('SC_PAGE_SIZE')
+  row['page_pool_bytes'] = row[key] * row['page_size_bytes'] if key in row else None
+  return row
+
+
+def resident_samples(engine, contract):
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  def allocations():
+    return {name: (v.host_ptr, v.device_ptr) for name, v in engine.bindings.items()}
+  buffers = allocations()
+  require(buffers and all(h and d for h, d in buffers.values()), 'Missing pinned bindings')
+  def sample():
+    row = resident_memory()
+    require(row['available_bytes'] >= RESIDENT_MIN - RESIDENT_BUDGET, 'Resident sample below 4 GiB')
+    return row
+  memory = [sample()]
+  outputs, times = [], []
+  for _ in range(2):
+    inputs, digest = hashlib.sha256(), hashlib.sha256()
+    for case in range(8):
+      feeds = accuracy.feeds_for_case(contract, case)
+      before = accuracy.input_digest(feeds)
+      inputs.update(before.encode())
+      value = plain_sample(engine, feeds, times=times)
+      require(allocations() == buffers and accuracy.input_digest(feeds) == before, 'Buffers or inputs changed')
+      digest.update(value.tobytes())
+      del feeds, value
+    require(inputs.hexdigest() == INPUTS_SHA, 'Unexpected synthetic inputs')
+    outputs.append(digest.hexdigest())
+    memory.append(sample())
+  require(outputs[0] == outputs[1], 'GPU output changed on replay')
+  return dict(status='resident_measured', cases=8, passes=2, inputs_sha256=INPUTS_SHA, outputs_sha256=outputs[0],
+              gpu_ms_p50_p95_max=timing_summary(times), buffers_reused=True, replay_identical=True,
+              loaded_pass1_pass2=memory, numerical_equivalence_verified=False, engine_built=False)
+
+
+def resident_trial(release, progress):
+  from openpilot.tools.jetson import engine_candidates, onnx_contract, prepare_engine, trt_observation
+  progress['phase'] = 'resident_archive'
+  identity = artifacts(ROOT)
+  graph, plan, graph_sha, plan_sha = identity
+  require((graph_sha, plan_sha) == (RESIDENT_GRAPH, LEVEL5_SHA), 'Unexpected resident artifacts')
+  original = release / prepare_engine.MODEL
+  marker = engine_candidates.read_json(release / 'NEXO_RUNTIME.json')
+  pair = onnx_contract.verify_pair(original, graph, MODEL, graph_sha)
+  from jetlink.spec import spec_from_onnx
+  require(spec_from_onnx(str(original), frame_skip=4).to_dict() == marker['model'], 'Native contract mismatch')
+  progress['phase'] = 'resident_load'
+  import tensorrt as trt
+  from jetlink.server.backends.trt import engine, build
+  prepare_engine.runtime_preflight(marker, sys.version_info[:2], platform.machine(), trt.__version__)
+  require(build.device_tag() == 'Orin-sm87' and prepare_engine.digest(plan) == LEVEL5_SHA, 'Device or plan changed')
+  with layer_engine(plan, trt_observation.engine_class(engine), pair['candidate']) as gpu:
+    progress['phase'] = 'resident_replay'
+    result = resident_samples(gpu, pair['original'])
+    progress['phase'] = 'resident_cleanup'
+  require(artifacts(ROOT) == identity and prepare_engine.digest(original) == MODEL, 'Resident artifact changed')
+  return dict(result, plan_sha256=plan_sha, adapter_sha256=graph_sha)
+
+
+def resident_worker(parent, release, out, mode):
+  from openpilot.tools.jetson.nexo_n16_candidate_supervisor import child_session
+  child_session(parent)
+  os.dup2(2, 1)
+  os.nice(5)
+  os.environ.update(CUDA_MODULE_LOADING='LAZY', CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
+  progress = {'phase': 'resident_entry'}
+  try:
+    require(mode == RESIDENT, 'Only pinned resident replay supported')
+    report = resident_trial(release, progress)
+  except Exception as exc:
+    report = failure(exc, progress['phase'])
+  payload = json.dumps(report, allow_nan=False, separators=(',', ':')).encode()
+  require(len(payload) <= 4092, 'Oversized resident report')
+  out.send_bytes(payload)
+
+
+def monitor_resident(supervisor, child, check, disk_ok):
+  """Fixed no-build workload only. Count only actual Linux headroom, never NvMap pages."""
+  from openpilot.tools.jetson.nexo_n16_trt_trial import MEMORY_MIN, MEMORY_FLOOR
+  require(check() and disk_ok(), 'Resident entry guard denied')
+  initial = supervisor.available()
+  require(type(initial) is int and initial >= max(MEMORY_MIN, RESIDENT_MIN), f'Resident start reserve unavailable: {initial} bytes')
+  floor = max(MEMORY_FLOOR, supervisor.RUNTIME_FLOOR, initial - RESIDENT_BUDGET)
+  deadline = time.monotonic() + 60
+  minimum = initial
+  try:
+    child.start()
+    while True:
+      current = supervisor.available()
+      require(type(current) is int and current >= floor, f'Resident memory budget exceeded: {current} bytes, floor {floor}')
+      minimum = min(current, minimum)
+      require(check() and disk_ok() and time.monotonic() < deadline, 'Resident guard or deadline lost')
+      if not child.is_alive():
+        child.join()
+        require(child.exitcode == 0, 'Resident worker failed')
+        return dict(initial_available_bytes=initial, runtime_floor_bytes=floor, minimum_available_bytes=minimum)
+      time.sleep(supervisor.POLL_S)
+  finally:
+    supervisor.stop_child(child)
+
+
+def resident_source(read_pool=False):
+  # Keep the SSH argument small and the experiment build-free. Only ship the allowlisted helpers.
+  import inspect
+  preamble, boundary, _ = Path(__file__).read_text().partition('\ndef recurrent(')
+  require(boundary, 'Missing resident source boundary')
+  functions = (snapshot, plain_sample, layer_engine, timed_inference, timing_summary, failure, reverse_offroad,
+               take_research_lock, resident_memory, resident_samples, resident_trial, resident_worker,
+               monitor_resident, watch, host, host_main)
+  if read_pool is True:
+    preamble += '\nREAD_POOL_WITH_SUDO = True\n'
+  return preamble + '\n'.join(inspect.getsource(f) for f in functions)
+
+
+def verify_resident(result):
+  require(isinstance(result, dict) and result.get('status') in ('resident_measured', 'aborted'), 'Invalid resident result')
+  if result['status'] == 'aborted':
+    return result
+  output = result.get('outputs_sha256')
+  times = result.get('gpu_ms_p50_p95_max')
+  monitor = result['resident_memory']
+  initial, floor = monitor['initial_available_bytes'], monitor['runtime_floor_bytes']
+  samples = result['loaded_pass1_pass2']
+  require(result.get('numerical_equivalence_verified') is False and result.get('engine_built') is False
+          and result.get('plan_sha256') == LEVEL5_SHA and result.get('adapter_sha256') == RESIDENT_GRAPH
+          and result.get('inputs_sha256') == INPUTS_SHA and result.get('cases') == 8 and result.get('passes') == 2
+          and result.get('buffers_reused') is True and result.get('replay_identical') is True
+          and isinstance(output, str) and len(output) == 64 and all(c in '0123456789abcdef' for c in output)
+          and isinstance(times, list) and len(times) == 3 and all(type(t) in (int, float) and math.isfinite(t) for t in times)
+          and 0 < times[0] <= times[1] <= times[2] and type(initial) is int and initial >= RESIDENT_MIN
+          and type(floor) is int and floor >= initial - RESIDENT_BUDGET
+          and initial >= result['minimum_available_bytes'] >= floor and len(samples) == 3
+          and type(monitor['before_worker']['available_bytes']) is int and monitor['before_worker']['available_bytes'] >= RESIDENT_MIN
+          and all(type(r.get('available_bytes')) is int and r['available_bytes'] >= floor
+                  for r in [*samples, monitor['after_worker']]), 'Incomplete resident evidence')
+  return result
+
+
 def verify_result(result, compare=False):
+  if compare == RESIDENT:
+    return verify_resident(result)
   if compare in (LINES, LINES_NOW) and isinstance(result, dict) and result.get('status') != 'aborted':
     return verify_lines(result)
   if compare in (VISION, POLICY_PRECISION) and isinstance(result, dict) and result.get('status') != 'aborted':
@@ -2552,14 +2731,15 @@ def verify_result(result, compare=False):
   return result
 
 
-def client(compare=False):
+def client(compare=False, *, read_pool=False):
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
   from openpilot.tools.nexo_usb import probe
   probe.guard()
   probe.require_usb_route('usb0')
   require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
-  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, LINES_NOW, *CPU_MODES, *LAYER_MODES) else bool(compare)
-  source = Path(__file__).read_text().split('\n# Comma-only report readers', 1)[0] + f'\nhost_main({mode!r})\n'
+  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, LINES_NOW, RESIDENT, *CPU_MODES, *LAYER_MODES) else bool(compare)
+  source = resident_source(read_pool) if mode == RESIDENT else Path(__file__).read_text().split('\n# Comma-only report readers', 1)[0]
+  source += f'\nhost_main({mode!r})\n'
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
   probe.guard()
   with probe.child(command) as peer:
@@ -2574,6 +2754,8 @@ def main():
   parser.add_argument('--parked-no-research', required=True, action='store_true')
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
+  parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-resident-nvmap', action='store_true', help='Reuse a rejected research plan for synthetic memory measurements only')
   modes.add_argument('--compare-precision', action='store_true', help='Compare three retained plans without approving any')
   modes.add_argument('--trace-policy', action='store_true', help='Measure desire pulse controls and replay the policy on CPU')
   modes.add_argument('--check-hybrid', action='store_true', help='Measure GPU vision with original CPU policy and history probes')
@@ -2590,8 +2772,12 @@ def main():
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
+  if args.read_nvmap_with_sudo and not args.test_resident_nvmap:
+    parser.error('--read-nvmap-with-sudo requires --test-resident-nvmap')
   compare = args.compare_precision
-  if args.test_vision_lines_if_ready:
+  if args.test_resident_nvmap:
+    compare = RESIDENT
+  elif args.test_vision_lines_if_ready:
     compare = LINES_NOW
   elif args.test_vision_lines:
     compare = LINES
@@ -2620,15 +2806,17 @@ def main():
   elif args.trace_policy:
     compare = TRACE
   try:
-    report = client(compare)
+    report = client(compare, read_pool=True) if args.read_nvmap_with_sudo else client(compare)
   except (Exception, KeyboardInterrupt) as exc:
     report = failure(exc, 'comma')
-  trial = compare if compare in (HYBRID, TRACE, L2, HEADS, LINES_NOW, *CPU_MODES, *LAYER_MODES) else ('precision_comparison' if compare else TRIAL)
+  if compare == RESIDENT:
+    report['numerical_equivalence_verified'] = False
+  trial = compare if compare in (HYBRID, TRACE, L2, HEADS, LINES_NOW, RESIDENT, *CPU_MODES, *LAYER_MODES) else ('precision_comparison' if compare else TRIAL)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
                 engine_built=report.get('engine_built') if compare in (L2, LINES_NOW, *LAYER_MODES) else False, driving_approved=False,
                 production_cache_published=False, live_camera=False, usb_inference_measured=False)
   print(json.dumps(report, indent=2, allow_nan=False))
-  expected = {LINES: 'lines_measured', LINES_NOW: 'lines_measured',
+  expected = {RESIDENT: 'resident_measured', LINES: 'lines_measured', LINES_NOW: 'lines_measured',
               POLICY_PRECISION: 'policy_precision_measured', VISION: 'vision_measured',
               GROUP_BIAS: 'group_bias_measured', CPU_TRACE: 'cpu_trace_measured',
               ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured',
