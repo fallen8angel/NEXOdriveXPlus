@@ -3229,6 +3229,18 @@ def test_native_usb_report(fault):
           timings['native_tuned']['verified_predictions'] = bad
           with pytest.raises(ValueError, match='encoder evidence'):
             level5.verify_native_usb(report, timings, **args)
+        args['fused'] = True
+        with pytest.raises(ValueError, match='GPU bundle'):
+          level5.verify_native_usb(report, timings, **args)
+        tested['cuda_bundle']['graphs'] = 1
+        timings['native_tuned'].update(verified_predictions=0, first_encode_ms=3.5)
+        for bad in (None, [51000], [51000, 51001], [50990, 51010], [True, 101999]):
+          timings['native_tuned']['first_lanes'] = bad
+          with pytest.raises(ValueError, match='split evidence'):
+            level5.verify_native_usb(report, timings, **args)
+        timings['native_tuned']['first_lanes'] = [51000, 51000]
+        assert level5.verify_native_usb(report, timings, **args)['gpu_inference_measured']
+        assert not tested['sample_20hz_exact']
         return
       if fault == 'tuned_stem_late':
         args = dict(tuned=True, stem=True, late_gpu=True)
@@ -5127,6 +5139,7 @@ def test_middle_exact_encoder(monkeypatch):
   state = bytes(level5.RAW_SIZE-level5.IMAGE_SIZE)
   raw = pair.tobytes()+state
   packet = enc.initial(raw)
+  assert enc.initial(memoryview(pair).cast('B'), state) == packet
   assert packet[0] == 7 and len(packet) < len(raw)*.6
   with level5.usb_decode(strips=True, reuse=False) as legacy, level5.usb_decode(strips=True, reuse=True) as read:
     with pytest.raises(ValueError, match='temporal block'):
@@ -5138,6 +5151,7 @@ def test_middle_exact_encoder(monkeypatch):
       read(packet, raw[:level5.IMAGE_SIZE])
     pair[1, 5, 60, 88] ^= 1
     other = enc.initial(pair.tobytes()+state)
+    assert enc.initial(memoryview(pair).cast('B'), state) == other
     assert other[0] != 7 and read(other, b'') == pair.tobytes()+state
     prior = pair.tobytes()
     for i in range(4):
@@ -5174,3 +5188,107 @@ def test_middle_runs_reference_only_during_checks():
       assert seen[-1] == (None if i == 24 else [1, 2, 3, 4], i == 0)
   assert region.checked == 192 and region.frames == 50
   assert [row[1] for row in calls] == [4, 6, 2, 6, 2]*2
+
+
+def test_fused_worker_and_command(monkeypatch, capsys):
+  opts = dict(tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, fused=True)
+  with pytest.raises(ValueError, match='requires middle'):
+    level5.native_usb_source(**opts)
+  opts['middle'] = True
+  source = level5.native_usb_source(**opts)
+  worker = level5.bundle_source(source)
+  assert len(shlex.quote(worker)) < 130000 and 'build_serialized_network' not in source
+  scope = {}
+  exec(worker, scope)
+  assert scope['JETLINK_FUSED'] and scope['PairedUSB'].NEXT_REQUEST_MS == 32
+  assert 'atomicOr(bad, 1u)' in scope['BUNDLE_KERNEL']
+  with pytest.raises(ValueError, match='transition source'):
+    scope['late_transitions'](b'changed')
+
+  def client(mode, **kw):
+    assert mode == level5.NATIVE_USB and kw == opts
+    return dict(status='native_usb_measured', gpu_inference_measured=True)
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-fused'])
+  assert level5.main() == 0
+  report = json.loads(capsys.readouterr().out)
+  assert report['trial'] == 'jetlink_cuda_fused' and report['outage_limit_ms'] == 250
+  assert report['request_silence_ms'] == 36 and report['next_request_ms'] == 32
+  assert not any(report[k] for k in ('driving_approved', 'full_gpu_inference', 'engine_built', 'production_cache_published'))
+
+
+@pytest.mark.parametrize('mode', ['valid', 'swapped', 'expired', 'uneven'])
+def test_split_first_authentication_and_budget(monkeypatch, mode):
+  import time
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    client = level5.PairedUSB((a, c), 1, reserve=e, duplex=True, recovery=True)
+    assert not client.split_first
+    client.split_first = True
+    monkeypatch.setattr(level5, 'JETLINK_FUSED', True)
+    server = level5.PairedUSB((b, d), 1, reserve=f, duplex=True, eager=True, recovery=True, receive_reserve=True)
+    key, kind = os.urandom(32), Msg.INFER_REQ
+    data = os.urandom(47205)
+    if mode == 'expired':
+      with pytest.raises(ValueError, match='Expired split'):
+        client.paired_send(key, kind, 1, data, until=time.monotonic()-1)
+      return
+    if mode == 'uneven':
+      for j, lane in enumerate((a, c)):
+        level5.usb_send(lane, key+b'first'+bytes([j]), kind, 1, bytes(10+j*4))
+      with pytest.raises(ValueError, match='split lengths'):
+        server.paired_receive(key, kind, 1, level5.RAW_SIZE+5)
+      return
+    client.paired_send(key, kind, 1, data, until=time.monotonic()+.25)
+    assert client.last_send['bytes_written'] == sum(client.last_send['first_lanes']) == 47333
+    if mode == 'swapped':
+      server.links = (d, b)
+      with pytest.raises(ValueError, match='authentication'):
+        server.paired_receive(key, kind, 1, level5.RAW_SIZE+5)
+      return
+    assert server.paired_receive(key, kind, 1, level5.RAW_SIZE+5) == data
+    server.paired_send(key, Msg.INFER_RESP, 1, b'first')
+    assert client.paired_receive(key, Msg.INFER_RESP, 1, 5) == b'first'
+    client.paired_send(key, kind, 2, b'next')
+    assert server.paired_receive(key, kind, 2, 4) == b'next'
+    assert server.next_rx == [3, 3] and not server.pending
+
+
+def test_fused_transition_checks(monkeypatch):
+  import numpy as np
+  owners = []
+  def buffers(shape, dtype):
+    v = np.zeros(shape, dtype)
+    owners.append(v)
+    return v, len(owners), len(owners)
+  scans = []
+  def launch(src, width, out, stream, grid, *, kernel, **kw):
+    if kernel == 'finite':
+      assert grid[0]*grid[2] == (32768 if width == 4 else scans_expected[len(scans)%3])
+      scans.append(width)
+      if corrupt:
+        owners[out-1][0] = 1
+  corrupt = False
+  scans_expected = (32768, 32768, 16384)
+  monkeypatch.setattr(level5, 'capture_launch', lambda cuda, stack, stream, enqueue: enqueue)
+  cuda = SimpleNamespace(stream_sync=lambda *_: None, memcpy_h2d_async=lambda *_: None, memcpy_d2h_async=lambda *_: None,
+                         graph_launch=lambda fn, _: fn())
+  with ExitStack() as stack:
+    gpu = SimpleNamespace(stack=stack, buffers=buffers, stream=1)
+    blocks = [[np.zeros(1)]*5]*8
+    with pytest.raises(ValueError, match='fused layout'):
+      level5.bundle_graph(gpu, cuda, launch, blocks, 256, 8, fused={})
+    run = level5.bundle_graph(gpu, cuda, launch, blocks, 256, 8, fused={k: [np.zeros(1)]*2 for k in (0, 6)})
+    x = np.zeros((1, 128, 16, 32), np.float32)
+    controls = [np.zeros((1, 256, 8, 16) if j < 6 else (1, 512, 4, 8), np.float32) for j in range(8)]
+    assert run(x, controls, True).tobytes() == controls[-1].tobytes()
+    assert scans == [2, 4, 2]*3
+    controls[5].flat[0] = -0.
+    with pytest.raises(ValueError, match='Bundle drift'):
+      run(x, controls, False)
+    corrupt = True
+    with pytest.raises(ValueError, match='Invalid bundle output'):
+      run(x, None, False)
