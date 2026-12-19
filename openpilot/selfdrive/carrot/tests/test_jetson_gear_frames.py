@@ -81,7 +81,10 @@ def test_gear_framebuffer_and_original_driving_renderer(monkeypatch):
   ui._reverse_camera.factory = lambda: RemoteCamera(driver=True)
   driver_frame = [None]
   monkeypatch.setattr(jetson_snapshot, 'read_snapshot', lambda: driver_frame[0])
-  state = replace(ClusterSimulator().update(SimulatorInput(), .1), onroad=True)
+  # Keep the system gauges identical across both renders. The live sampler
+  # can refresh between the gear hook and the original renderer.
+  state = replace(ClusterSimulator().update(SimulatorInput(), .1), onroad=True,
+                  cpu_usage_percent=42., memory_used_percent=30., disk_used_percent=27.)
   tick = 0
   def draw(gear, expected, *, enabled=True, left=False, right=False):
     nonlocal tick

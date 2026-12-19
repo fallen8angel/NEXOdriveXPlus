@@ -1,0 +1,8469 @@
+"""Disconnected Offroad bench only. L2 and layer experiments build RAM-only plans. Never publish."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import math
+import multiprocessing
+import os
+from pathlib import Path
+import platform
+import select
+import shlex
+import shutil
+import stat
+import sys
+import time
+
+ROOT = Path('/opt/carrot-jetlink')
+MODEL = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
+TRIAL = 'native_tactic_level5'
+NO_FLAG = 'native_no_fp16_flag'
+FP32 = 'fp32_compute'
+PROFILES = (TRIAL, NO_FLAG, FP32)
+LEVEL5_SHA = '041c4bde33e0ab63de6ab957e444c99e4f370bd21f3074dcbf6a2e9d365b4693'
+FP32_SHA = 'fb1db9b28c779469e26326bec3b4fc7a3fe8257b6e5f621a2775a6de7cf3be60'
+INPUTS_SHA = '347a845e303eddaf69d27f1ee70917d8f92af1c4da2033fdf1e1224bde81a2d3'
+TRACE = 'policy_boundary'
+HYBRID = 'hybrid_check'
+HEADS = 'head_replay'
+EDGE_SHA = '421c8fc58a11deab7db69d942675ae4307ab8fa03ace13982d5ca892b3acb7c3'
+HISTORY_SLOTS = 24
+PULSES = ('stress', 'quiet', 'edge')
+FRAMES = 140
+LIMIT = .005
+RESIDENT = 'resident_nvmap'
+MAPPED = 'resident_lines'
+POOL = 'pooled_vision'
+CADENCE = 'vision_cadence'
+USB = 'usb_roundtrip'
+NATIVE_USB = 'native_usb'
+USB_READY = -1
+JETLINK_STEM = False
+JETLINK_LATE = False
+JETLINK_POLICY = False
+JETLINK_FRONT = False
+JETLINK_BUNDLE = False
+JETLINK_MIDDLE = False
+JETLINK_FUSED = False
+JETLINK_SOAK = False
+JETLINK_PANEL = False
+SOAK_FRAMES = 6000
+INTAKE_MS = 14
+MIDDLE_SILENCE_MS = 41
+MIDDLE_REPLY_MS = 6
+MIDDLE_RETRY_MS = 42
+MIDDLE_GRACE_MS = 4
+FUSED_SILENCE_MS = 36
+FUSED_RETRY_MS = 32
+READ_POOL_WITH_SUDO = False
+RESIDENT_GRAPH = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
+RESIDENT_MIN = 5632 << 20
+RESIDENT_BUDGET = 1536 << 20
+L2 = 'l2_fp32'
+L2_SHA = '17951fa25a2ac0b813c0f426867eb0445ffa96de21aaa1d5d4e39edae44e3bc0'
+L2_PATHS = {'vision/linalg_vector_norm': 'vision/linear_6', 'vision/linalg_vector_norm_1': 'vision/linear_73'}
+L2_BASELINES = {'stress': '0f0c91a91d4997254e19e09cf2f94c5b037842c3b6df74c43c703b88412b5240',
+                'edge': 'f4314dbeffc22cfbc9139e4657c1f736c0fa79e05350b27f13b68d6779fb2be8'}
+
+
+def require(ok, message):
+  if not ok:
+    raise ValueError(message)
+
+
+def artifacts(root, name=TRIAL):
+  """Level 5 deliberately shares native_fp16.onnx with the baseline experiment."""
+  from openpilot.tools.jetson.engine_candidates import cache_directory, read_json
+  from openpilot.tools.jetson.prepare_engine import digest
+  stages = [p for p in (root / 'cache').glob('nexo-experiment-*') if (p / TRIAL / 'experiment.plan').exists()]
+  require(len(stages) == 1, f'Expected one retained level5 plan, found {len(stages)}')
+  stage = cache_directory(root, stages[0], 'nexo-experiment-')
+  require(name in PROFILES, 'Unknown archived profile')
+  level, fp16 = (5, True) if name == TRIAL else (3, False)
+  trial = stage / name
+  graph = stage / 'models' / ('native_fp16.onnx' if name == TRIAL else name + '.onnx')
+  plan = trial / 'experiment.plan'
+  matrix, result, metadata = stage / 'result.json', trial / 'result.json', trial / 'experiment.json'
+  for path in (graph, plan, matrix, result, metadata):
+    require(path.resolve(strict=True) == path and path.is_file() and path.stat().st_nlink == 1, 'Linked or invalid artifact')
+  require(0 < plan.stat().st_size <= 2 << 30 and 0 < graph.stat().st_size <= 128 << 20, 'Unexpected artifact size')
+  run, row, meta = (read_json(path) for path in (matrix, result, metadata))
+  require(run.get('state') == 'passed' and run.get('phase') == 'experiment_matrix' and run.get('model_sha256') == MODEL
+          and run.get('production_cache_published') is False and run.get('driving_activation_performed') is False
+          and [r for r in run['trials'] if r.get('name') == name] == [row], 'Experiment record mismatch')
+  require(row.get('state') == 'gpu_synthetic_passed' and row.get('full_model') is True and row.get('arithmetic_rewrite') is (name == FP32)
+          and row.get('strict_fp32', False) is (name == FP32)
+          and row.get('fp16_flag') is fp16 and row.get('optimization_level') == level and row.get('measured_runs', 0) >= 20
+          and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
+          and not row.get('cleanup_error') and row.get('onnx') == str(graph), 'Unverified archived trial')
+  require(meta.get('source_model_sha256') == MODEL and meta.get('experiment_only') is True and meta.get('backend') == 'trt'
+          and meta.get('onnx') == graph.name and meta.get('optimization_level') == level and meta.get('fp16') is fp16
+          and meta.get('strongly_typed') is False and run.get('device') == meta.get('device') == 'Orin-sm87'
+          and run.get('trt_version') == meta.get('trt_version') == '10.3.0', 'Archived builder contract mismatch')
+  require(digest(graph) == row['sha256'] and digest(plan) == row['plan_sha256'], 'Candidate hash mismatch')
+  return graph, plan, row['sha256'], row['plan_sha256']
+
+
+def recurrent(spec, cpu, gpu):
+  """Independent client feedback and server queues. Never feed reference features to GPU."""
+  import numpy as np
+  from jetlink.queues import PolicyQueues
+  from openpilot.tools.jetson.model_accuracy import comparison
+  queues = [PolicyQueues(spec), PolicyQueues(spec)]
+  states = np.zeros((2, spec.packed_nelem), np.float32)
+  rng = np.random.default_rng(2019)
+  worst = {}
+  first = None
+  for i in range(FRAMES):
+    frame = rng.integers(0, 256, spec.warped_shape, dtype=np.uint8)
+    if i % 5 == 0:
+      frame.fill((i * 17) % 256)
+    states[:, :8] = 0
+    states[:, i % 8] = 1
+    states[:, 8:12] = [1, 0, i / FRAMES, -.125]
+    results = []
+    for k, run in enumerate((cpu.run, gpu)):
+      feeds = queues[k].step(frame, states[k])
+      if k == 0:
+        for key in ('img', 'big_img'):
+          feeds[key] = feeds[key].astype(np.uint8)
+      values = run(feeds)
+      results.append(values)
+      states[k, -spec.feat_dim:] = values['outputs'][0, spec.output_slices['hidden_state']]
+    for name, metrics in comparison(results[1], results[0]).items():
+      err = metrics['max_abs_error']
+      worst[name] = max(worst.get(name, 0.), err)
+      if first is None and (not metrics['passed'] or err > LIMIT):
+        first = i + 1
+  return dict(frames=FRAMES, first_failed_frame=first, max_abs_error=worst, passed=first is None)
+
+
+def screen(spec, engine, original, adapted, contract):
+  from openpilot.tools.jetson import engine_candidates as candidates, model_accuracy as accuracy
+  check = candidates.diagnose_gpu_execution(engine, original, adapted, accuracy.feeds_for_case(contract, 0))
+  def gpu(feeds):
+    engine.load_inputs(feeds)
+    return engine.run()
+  validation = accuracy.validate_cases(original, adapted, gpu, contract, samples=20)
+  errors = {name: groups['outputs']['max_abs_error'] for name, groups in validation['worst_by_slice'].items()}
+  by_output = validation['worst_by_slice']['candidate_gpu_vs_original_cpu']
+  result = dict(status='accuracy_rejected', cases=validation['case_count'], static_max_abs_error=errors,
+                gpu_vs_original_by_slice={k: v['max_abs_error'] for k, v in by_output.items()},
+                plain_gpu_vs_adapter=check['plain_gpu_vs_candidate_cpu']['outputs']['max_abs_error'],
+                plain_gpu_max_abs_error=check['plain_gpu_vs_original_cpu']['outputs']['max_abs_error'],
+                replay_max_abs_error=check['replay_max_abs_error'], plain_vs_graph_max_abs_error=check['plain_vs_graph_max_abs_error'],
+                graph_captured=check['cuda_graph_captured'], gpu_ms=validation['timing']['synchronized_inference_ms'])
+  if (validation['numerical_validation_passed'] is not True or validation['case_count'] != 8
+      or check['plain_vs_graph_within_tolerance'] is not True or check['replay_within_tolerance'] is not True
+      or max(*errors.values(), result['plain_gpu_max_abs_error'], result['plain_gpu_vs_adapter'], result['replay_max_abs_error'],
+             result['plain_vs_graph_max_abs_error']) > LIMIT):
+    return result
+  result['recurrent'] = recurrent(spec, original, gpu)
+  if result['recurrent']['passed']:
+    result['status'] = 'synthetic_passed'
+  return result
+
+
+def cpu_references(stack, original, graph, progress, *additional):
+  """Load the existing isolated CPU dependency only in the guarded worker."""
+  progress['phase'] = 'cpu_runtime'
+  from openpilot.tools.jetson import model_accuracy, nexo_n16_partition_cpu_parity as parity
+  caches = (parity.ORT_CACHE, parity.ORT_VALIDATION_CACHE)
+  info = progress['cpu_runtime'] = dict(python=platform.python_version(), arch=platform.machine(), cpu_sessions=0,
+                                      cache_entries={p.name: (p / 'onnxruntime/__init__.py').is_file() for p in caches})
+  # The shared loader appends a DATA path when needed. Keep it out of subsequent GPU imports.
+  before = sys.path.copy()
+  try:
+    ort = parity.load_cpu_ort(parity.ORT_CACHE)
+    source = next((p.name for p in caches if Path(ort.__file__).is_relative_to(p)), 'runtime')
+    info.update(source=source, version=ort.__version__)
+    def reference(path, phase):
+      progress['phase'] = phase
+      ref = model_accuracy.CPUReference(path)
+      stack.callback(ref.close)
+      require(ref.session.get_providers() == ['CPUExecutionProvider'], 'Expected CPU-only reference session')
+      info['cpu_sessions'] += 1
+      return ref
+    if graph is None:
+      require(not additional, 'Unexpected extra single-session graph')
+      return (reference(original, 'cpu_reference'),)
+    return (reference(original, 'cpu_reference'), reference(graph, 'cpu_adapter'),
+            *(reference(path, 'cpu_candidate') for path in additional))
+  finally:
+    sys.path[:] = before
+
+
+def snapshot(outputs):
+  """A TensorRT output view expires on the next enqueue."""
+  import numpy as np
+  from openpilot.tools.jetson import onnx_contract
+  onnx_contract.validate_outputs(outputs, {'outputs': (1, 2576)}, {'outputs': np.float16})
+  return outputs['outputs'][0].copy()
+
+
+def plain_sample(engine, feeds, *, times=None):
+  import numpy as np
+  engine.load_inputs(feeds)
+  require(set(feeds) == set(engine.inputs) and all(np.array_equal(engine.host_input(k), v) for k, v in feeds.items()),
+          'Pinned input mismatch')
+  return snapshot(timed_inference(engine, times))
+
+
+def precision_samples(engine, original, adapted, contract):
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  samples = []
+  for i in range(8):
+    feeds = accuracy.feeds_for_case(contract, i)
+    digest = accuracy.input_digest(feeds)
+    cpu = snapshot(original.run(feeds))
+    candidate = snapshot(adapted.run(feeds))
+    plain = plain_sample(engine, feeds)
+    if i == 0:
+      engine.warm()
+    gpu = snapshot(engine.run())
+    replay = snapshot(engine.run())
+    require(accuracy.input_digest(feeds) == digest, 'Modified shared inputs')
+    samples.append((digest, cpu, candidate, plain, gpu, replay))
+  return samples
+
+
+def precision_report(samples, baseline):
+  import numpy as np
+  from openpilot.tools.jetson.model_accuracy import SLICES
+  require(len(samples) == len(baseline) == 8 and all(a[0] == b[0] and a[1].tobytes() == b[1].tobytes()
+          for a, b in zip(samples, baseline, strict=True)), 'Inputs or CPU reference changed between engines')
+  cpu, candidate, plain, gpu, replay = (np.stack([r[i] for r in samples]).astype(np.float64) for i in range(1, 6))
+  delta = np.abs(gpu - cpu)
+  case, index = map(int, np.unravel_index(delta.argmax(), delta.shape))
+  def maximum(values):
+    return float(np.max(np.abs(values)))
+  return dict(gpu_vs_original_by_slice={k: maximum(delta[:, a:b]) for k, (a, b) in SLICES.items()},
+              case_max_abs_error=delta.max(axis=1).tolist(), above_absolute_limit=int(np.count_nonzero(delta > LIMIT)),
+              worst=dict(case=case, index=index, original=float(cpu[case, index]), candidate=float(candidate[case, index]),
+                         gpu=float(gpu[case, index])),
+              candidate_cpu_vs_original=maximum(candidate - cpu), gpu_vs_candidate_cpu=maximum(gpu - candidate),
+              plain_vs_run=maximum(plain - gpu), replay=maximum(replay - gpu),
+              gpu_vs_level5=maximum(gpu - np.stack([r[4] for r in baseline])))
+
+
+def compare_precision(release, progress):
+  """The archived profiles differ in more than one builder setting. No candidate selection."""
+  identities = {}
+  for name in PROFILES:
+    progress['phase'] = 'archive_' + name
+    identities[name] = artifacts(ROOT, name)
+  require(identities[TRIAL][3] == LEVEL5_SHA and identities[NO_FLAG][2] == identities[TRIAL][2]
+          and len({item[1].parent.parent for item in identities.values()}) == 1
+          and len({item[3] for item in identities.values()}) == 3, 'Expected distinct plans from the reviewed level5 matrix')
+  rows, baseline = {}, None
+  for name in PROFILES:
+    progress['profile'] = name
+    result, samples = validate(release, progress, name, identities[name])
+    if baseline is None:
+      baseline = samples
+    rows[name] = dict(result, **precision_report(samples, baseline))
+  reference = dict(inputs_sha256=hashlib.sha256(''.join(r[0] for r in baseline).encode()).hexdigest(),
+                   outputs_sha256=hashlib.sha256(b''.join(r[1].tobytes() for r in baseline)).hexdigest(),
+                   case_ranges=[[float(r[1].min()), float(r[1].max())] for r in baseline])
+  return dict(status='precision_measured', cases=8, profiles=rows, cpu_runtime=progress['cpu_runtime'],
+              original_cpu=reference, numerical_equivalence_verified=False)
+
+
+def pulse_controls(spec, feeds, case):
+  """Hold every other input fixed. The last four frames contain one sustained request."""
+  import numpy as np
+  from jetlink.queues import RingQueue, sample_desire
+  stress = feeds['desire_pulse']
+  require(spec.frame_skip == 4 and stress.shape == (1, 25, 8) and stress.dtype == np.float16, 'Unexpected desire contract')
+  history = RingQueue(spec.desire_q_shape, stress.dtype)
+  quiet = sample_desire(history, spec.frame_skip)
+  previous = np.zeros(8, np.float32)
+  for _ in range(spec.frame_skip):
+    request = np.zeros_like(previous)
+    request[case] = 1
+    request[0] = 0
+    history.push(np.where(request - previous > .99, request, 0).reshape(1, 8))
+    previous = request
+  edge = sample_desire(history, spec.frame_skip)
+  require(edge.shape == stress.shape and not quiet.any() and edge.sum() == int(case != 0)
+          and edge[0, -1, case] == int(case != 0), 'Unexpected Jetlink pulse reduction')
+  quiet.setflags(write=False)
+  edge.setflags(write=False)
+  return (feeds, dict(feeds, desire_pulse=quiet), dict(feeds, desire_pulse=edge))
+
+
+def policy_reference(graph, wide):
+  """Extract the policy suffix from the verified in-memory graph. No model writes."""
+  import numpy as np
+  import onnx
+  from onnx.utils import Extractor
+  from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
+  names = ['desire_pulse', 'traffic_convention', 'action_t', 'features_buffer']
+  hidden = 'current_hidden_flat'
+  suffix = Extractor(onnx.shape_inference.infer_shapes(graph)).extract_model([hidden, *names], ['policy/outputs'])
+  session = cpu_session(suffix)
+  dtype = np.float32 if wide else np.float16
+  def replay(feeds, output):
+    values = {k: feeds[k] for k in names}
+    values[hidden] = output[None, 1064:1576].astype(dtype)
+    y, = session.run(['policy/outputs'], values)
+    require(y.shape == (1, 1000) and y.dtype == dtype, 'Unexpected policy outputs')
+    rounded = y[0].astype(np.float16)
+    require(np.isfinite(rounded).all(), 'Nonfinite policy replay')
+    return rounded.astype(np.float64)
+  return replay
+
+
+def trace_cases(spec, engine, original, adapted, contract, replay):
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  require(spec.output_slices['plan'] == slice(1576, 2566) and spec.output_slices['desire_state'] == slice(2566, 2574),
+          'Unexpected policy slices')
+  rows = {k: dict(over_limit=0) for k in PULSES}
+  inputs, outputs = hashlib.sha256(), hashlib.sha256()
+  for i in range(8):
+    base = accuracy.feeds_for_case(contract, i)
+    inputs.update(accuracy.input_digest(base).encode())
+    for label, feeds in zip(PULSES, pulse_controls(spec, base, i), strict=True):
+      digest = accuracy.input_digest(feeds)
+      cpu = snapshot(original.run(feeds))
+      candidate = snapshot(adapted.run(feeds))
+      gpu = plain_sample(engine, feeds)
+      cpu_tail, gpu_tail = replay(feeds, candidate), replay(feeds, gpu)
+      require(accuracy.input_digest(feeds) == digest, 'Modified diagnostic input')
+      if label == 'stress':
+        outputs.update(cpu.tobytes())
+        vision = np.stack([cpu[:1576], candidate[:1576], gpu[:1576]])
+      require(np.array_equal(vision, np.stack([cpu[:1576], candidate[:1576], gpu[:1576]])), 'Desire changed vision outputs')
+      delta = np.abs(gpu.astype(np.float64) - cpu)
+      row = rows[label]
+      row['over_limit'] += int(np.count_nonzero(delta > LIMIT))
+      metrics = dict(all_outputs=delta, vision=delta[:1064], hidden=delta[1064:1576], plan=delta[1576:2566],
+                     desire=delta[2566:2574], gpu_vs_own_policy=gpu[1576:].astype(np.float64) - candidate[1576:],
+                     cpu_replay_error=cpu_tail - candidate[1576:], hidden_effect=gpu_tail - cpu_tail,
+                     gpu_replay_error=gpu_tail - gpu[1576:])
+      for key, values in metrics.items():
+        row[key] = max(row.get(key, 0.), float(np.abs(values).max()))
+      if i == 1:
+        row['case1_index2573'] = dict(original=float(cpu[2573]), candidate=float(candidate[2573]), gpu=float(gpu[2573]),
+                                      cpu_replay=float(cpu_tail[997]), gpu_hidden_replay=float(gpu_tail[997]))
+  require(inputs.hexdigest() == INPUTS_SHA, 'Stress input digest changed')
+  return rows, outputs.hexdigest()
+
+
+def history_response(engine, feeds, replay):
+  """Change one history row at a time. Report even an unexpected dependency."""
+  import numpy as np
+  history = feeds['features_buffer']
+  require(history.shape == (1, HISTORY_SLOTS, 512) and history.dtype == np.float16, 'Unexpected feature history')
+  blank = np.zeros_like(history)
+  base = dict(feeds, features_buffer=blank)
+  gpu = plain_sample(engine, base)
+  cpu = replay(base, gpu)
+  slots = {'cpu_slots': [], 'gpu_slots': []}
+  # The same unit-length pulse at every position isolates the row index.
+  for i in range(HISTORY_SLOTS):
+    pulse = blank.copy()
+    pulse[0, i, 0] = 1
+    test = dict(feeds, features_buffer=pulse)
+    observed = plain_sample(engine, test)
+    require(np.array_equal(gpu[:1576], observed[:1576]), 'History changed vision outputs')
+    if not np.array_equal(cpu, replay(test, gpu)):
+      slots['cpu_slots'].append(i)
+    if not np.array_equal(gpu[1576:], observed[1576:]):
+      slots['gpu_slots'].append(i)
+  require(np.array_equal(gpu, plain_sample(engine, base)), 'History baseline changed on repeat')
+  return slots
+
+
+def hybrid_cases(spec, engine, original, adapted, contract, replay):
+  """Use the original policy on each retained engine's vision result. Never publish."""
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  inputs, outputs = hashlib.sha256(), hashlib.sha256()
+  row = dict(gpu_over_limit=0, hybrid_over_limit=0, original_l2=[], candidate_l2=[], gpu_l2=[])
+  durations = []
+  for i in range(8):
+    base = accuracy.feeds_for_case(contract, i)
+    feeds = pulse_controls(spec, base, i)[2]
+    digest = accuracy.input_digest(feeds)
+    inputs.update(digest.encode())
+    cpu = snapshot(original.run(feeds))
+    candidate = snapshot(adapted.run(feeds))
+    gpu = plain_sample(engine, feeds)
+    outputs.update(cpu.tobytes())
+    for key, values in (('original_l2', cpu), ('candidate_l2', candidate), ('gpu_l2', gpu)):
+      row[key].append(round(float(np.linalg.norm(values[1064:1576].astype(np.float64))), 7))
+    control = replay(feeds, cpu)
+    started = time.monotonic()
+    policy = replay(feeds, gpu)
+    durations.append(1000 * (time.monotonic() - started))
+    hybrid = np.concatenate((gpu[:1576], policy))
+    raw = gpu.astype(np.float64) - cpu
+    diff = hybrid - cpu
+    own = gpu.astype(np.float64) - candidate
+    metrics = dict(gpu_max=raw, hybrid_max=diff, vision=diff[:1064], hidden=diff[1064:1576],
+                   own_vision=own[:1064], own_hidden=own[1064:1576], gpu_policy=raw[1576:],
+                   hybrid_policy=diff[1576:], hybrid_plan=diff[1576:2566], control=control - cpu[1576:])
+    for key, values in metrics.items():
+      row[key] = max(row.get(key, 0.), float(np.abs(values).max()))
+    row['gpu_over_limit'] += int(np.count_nonzero(np.abs(raw) > LIMIT))
+    row['hybrid_over_limit'] += int(np.count_nonzero(np.abs(diff) > LIMIT))
+    if i == 1:
+      row.update(history_response(engine, feeds, replay))
+    require(accuracy.input_digest(feeds) == digest, 'Modified hybrid input')
+  require(inputs.hexdigest() == EDGE_SHA, 'Hybrid input digest changed')
+  row['policy_median_ms'] = round(float(np.median(durations)), 4)
+  return row, outputs.hexdigest()
+
+
+def trace_policy(release, progress, *, hybrid=False):
+  pins = {TRIAL: LEVEL5_SHA, FP32: FP32_SHA}
+  identities = {name: artifacts(ROOT, name) for name in pins}
+  require(all(identities[name][3] == sha for name, sha in pins.items()), 'Previously measured plans required')
+  profiles, hashes = {}, set()
+  for name, identity in identities.items():
+    progress['profile'] = name
+    profiles[name], digest = validate(release, progress, name, identity, trace=HYBRID if hybrid else True)
+    hashes.add(digest)
+  require(len(hashes) == 1, 'CPU output changed between profiles')
+  return dict(status='hybrid_measured' if hybrid else 'policy_measured', cases=8, profiles=profiles,
+              inputs_sha256=EDGE_SHA if hybrid else INPUTS_SHA, outputs_sha256=hashes.pop(),
+              plan_sha256=pins, cpu_runtime=progress['cpu_runtime'], numerical_equivalence_verified=False)
+
+
+def head_reference(graph, wide):
+  """Recompute five normalized vision outputs and policy from the exposed hidden vector."""
+  import numpy as np
+  import onnx
+  from jetlink.onnx_patch import vision_nodes
+  from onnx.utils import Extractor
+  from openpilot.tools.jetson.nexo_n16_cpu_precision import cpu_session
+  # Both summarizers share their input and have byte-identical weights in this pinned model.
+  # Do not assume that the runtime computes their intermediate tensors identically.
+  names = ['vision/' + name for name in ('linear_34', 'linear_32', 'linear_33', 'mul_14', 'linear_31')]
+  concat, = [node for node in graph.graph.node if 'vision/outputs' in node.output]
+  require(concat.op_type == 'Concat' and list(concat.input[5:]) == [*names, 'vision/div_2']
+          and concat.name in vision_nodes(graph), 'Unexpected vision output order')
+  hidden = 'vision/div_1'
+  head = Extractor(onnx.shape_inference.infer_shapes(graph)).extract_model([hidden], names)
+  session = cpu_session(head)
+  policy = policy_reference(graph, wide)
+  dtype = np.float32 if wide else np.float16
+
+  def replay(feeds, output):
+    parts = session.run(names, {hidden: output[None, 1064:1576].astype(dtype)})
+    require(len(parts) == len(names) and all(v.shape == (1, n) and v.dtype == dtype
+            for v, n in zip(parts, (528, 8, 264, 144, 3), strict=True)), 'Invalid vision head outputs')
+    vision = np.concatenate(parts, axis=1)[0].astype(np.float16)
+    require(np.isfinite(vision).all(), 'Nonfinite vision replay')
+    return np.concatenate((output[:117], vision, output[1064:1576], policy(feeds, output)))
+  return replay
+
+
+HEAD_GROUPS = {'direct': (0, 117), 'lanes': (117, 645), 'lane_prob': (645, 653), 'road': (653, 917),
+               'lead': (917, 1061), 'lead_prob': (1061, 1064), 'hidden': (1064, 1576),
+               'plan': (1576, 2566), 'desire_pad': (2566, 2576)}
+HEAD_CHECKS = ('gpu_vs_original', 'fp32_vs_original', 'gpu_vs_fp32', 'original_control', 'fp32_control',
+               'gpu_vs_replay', 'hidden_effect', 'native_replay_vs_original', 'wide_replay_vs_original')
+
+
+def head_cases(spec, engine, original, adapted, contract, replays):
+  """Same CPU head with two inputs, then two CPU heads with the same input."""
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  names = ('lane_lines', 'lane_lines_prob', 'road_edges', 'lead', 'lead_prob', 'hidden_state', 'plan')
+  require(all(spec.output_slices[name] == slice(*bounds)
+              for name, bounds in zip(names, list(HEAD_GROUPS.values())[1:-1], strict=True)), 'Head contract mismatch')
+  native, wide = replays
+  rows = {}
+  for key, pulse, pin in (('edge', 2, EDGE_SHA), ('stress', 0, INPUTS_SHA)):
+    inputs, outputs = hashlib.sha256(), hashlib.sha256()
+    row = rows[key] = {}
+    for case in range(8):
+      feeds = pulse_controls(spec, accuracy.feeds_for_case(contract, case), case)[pulse]
+      digest = accuracy.input_digest(feeds)
+      cpu = snapshot(original.run(feeds))
+      fp32 = snapshot(adapted.run(feeds))
+      gpu = plain_sample(engine, feeds)
+      require(np.array_equal(gpu, plain_sample(engine, feeds)), 'Unstable head replay')
+      control, reference = native(feeds, cpu), wide(feeds, fp32)
+      first, second = native(feeds, gpu), wide(feeds, gpu)
+      require(accuracy.input_digest(feeds) == digest, 'Modified head input')
+      inputs.update(digest.encode())
+      outputs.update(cpu.tobytes())
+      pairs = ((gpu, cpu), (fp32, cpu), (gpu, fp32), (control, cpu), (reference, fp32),
+               (gpu, second), (second, reference), (first, cpu), (second, cpu))
+      for label, (left, right) in zip(HEAD_CHECKS, pairs, strict=True):
+        error = np.abs(left.astype(np.float64) - right)
+        require(error.shape == (2576,) and np.isfinite(error).all(), 'Invalid head comparison')
+        values = row.setdefault(label, [0] + [0.] * len(HEAD_GROUPS))
+        values[0] += int(np.count_nonzero(error > LIMIT))
+        for j, (lo, hi) in enumerate(HEAD_GROUPS.values(), 1):
+          values[j] = max(values[j], float(error[lo:hi].max()))
+    require(inputs.hexdigest() == pin and outputs.hexdigest() == L2_BASELINES[key], 'Changed head baseline: ' + key)
+  return rows
+
+
+def trace_heads(release, progress):
+  identity = artifacts(ROOT, FP32)
+  require(identity[3] == FP32_SHA, 'Previously measured FP32 plan required')
+  rows, _ = validate(release, progress, FP32, identity, trace=HEADS)
+  return dict(status='heads_measured', cases=8, replay_sessions=4, columns=['over_limit', *HEAD_GROUPS], rows=rows,
+              plan_sha256=FP32_SHA, cpu_runtime=progress['cpu_runtime'], numerical_equivalence_verified=False)
+
+
+def verify_heads(result):
+  require(result.get('status') == 'heads_measured' and result.get('cases') == 8 and result.get('replay_sessions') == 4
+          and result.get('plan_sha256') == FP32_SHA and result.get('numerical_equivalence_verified') is False
+          and result.get('columns') == ['over_limit', *HEAD_GROUPS] and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
+          and set(result.get('rows', {})) == set(L2_BASELINES), 'Incomplete head report')
+  for row in result['rows'].values():
+    require(isinstance(row, dict) and set(row) == set(HEAD_CHECKS), 'Missing head comparison')
+    for values in row.values():
+      require(isinstance(values, list) and len(values) == len(HEAD_GROUPS) + 1
+              and all(type(v) in (float, int) and math.isfinite(v) and 0 <= v <= 131008 for v in values[1:]),
+              'Invalid head maxima')
+      counts = [hi - lo for peak, (lo, hi) in zip(values[1:], HEAD_GROUPS.values(), strict=True) if peak > LIMIT]
+      require(type(values[0]) is int and len(counts) <= values[0] <= 8 * sum(counts), 'Invalid head count')
+    for label, values in row.items():
+      if label in ('original_control', 'fp32_control', 'gpu_vs_replay'):
+        require(values[1] == values[7] == 0, 'Unchanged head values differ')
+      if label in ('native_replay_vs_original', 'wide_replay_vs_original', 'hidden_effect'):
+        raw = row['gpu_vs_fp32' if label == 'hidden_effect' else 'gpu_vs_original']
+        require((values[1], values[7]) == (raw[1], raw[7]), 'Changed direct or hidden values')
+  return result
+
+
+def l2_graph(model):
+  """Widen only the two sums of squares and roots. Retain the FP16 norm boundary."""
+  import copy
+  import onnx
+  from onnx import TensorProto as T, helper
+  graph = copy.deepcopy(model)
+  nodes, seen = [], set()
+  for node in graph.graph.node:
+    if node.op_type != 'ReduceL2':
+      nodes.append(node)
+      continue
+    x, axis = node.input
+    y, = node.output
+    require(not node.domain and y not in seen and L2_PATHS.get(y) == x and axis == 'vision/val_123'
+            and {a.name: helper.get_attribute_value(a) for a in node.attribute} == {'noop_with_empty_axes': 0, 'keepdims': 1},
+            'Unexpected L2 node')
+    seen.add(y)
+    nodes.extend([helper.make_node('Cast', [x], [y + '_in'], to=T.FLOAT),
+                  helper.make_node('Mul', [y + '_in'] * 2, [y + '_sq']),
+                  helper.make_node('ReduceSum', [y + '_sq', axis], [y + '_sum'], keepdims=1),
+                  helper.make_node('Sqrt', [y + '_sum'], [y + '_sqrt']),
+                  helper.make_node('Cast', [y + '_sqrt'], [y], to=T.FLOAT16)])
+  require(seen == set(L2_PATHS), 'Missing L2 path')
+  del graph.graph.node[:]
+  graph.graph.node.extend(nodes)
+  onnx.checker.check_model(graph, full_check=True)
+  return graph.SerializeToString()
+
+
+@contextmanager
+def sealed_file(data):
+  """Read-only anonymous bytes for path-based ORT and pinned Carrot loaders."""
+  fd = os.memfd_create('nexo-l2', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+  with os.fdopen(fd, 'wb', buffering=0) as stream:
+    os.fchmod(fd, 0o600)
+    require(stream.write(data) == len(data), 'Short anonymous file write')
+    # Linux UAPI linux/fcntl.h. Some Python builds omit the named constants.
+    seals = 0x0f  # SEAL | SHRINK | GROW | WRITE
+    fcntl.fcntl(fd, getattr(fcntl, 'F_ADD_SEALS', 1033), seals)
+    actual = fcntl.fcntl(fd, getattr(fcntl, 'F_GET_SEALS', 1034))
+    require(actual & seals == seals, 'Unsealed candidate')
+    yield Path(f'/proc/self/fd/{fd}')
+
+
+def constrain_l2(network, config, trt):
+  types = {'_sq': trt.LayerType.ELEMENTWISE, '_sum': trt.LayerType.REDUCE, '_sqrt': trt.LayerType.UNARY}
+  targets = {y + suffix: kind for y in L2_PATHS for suffix, kind in types.items()}
+  config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
+  require(config.get_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS), 'Mandatory precision unavailable')
+  seen = set()
+  for i in range(network.num_layers):
+    layer = network.get_layer(i)
+    if layer.num_outputs != 1 or layer.get_output(0) is None:
+      continue
+    name = layer.get_output(0).name
+    if name not in targets:
+      continue
+    require(name not in seen and layer.type == targets[name] and layer.get_output(0).dtype == trt.float32,
+            'Unexpected L2 layer: ' + name)
+    layer.precision = trt.float32
+    layer.set_output_type(0, trt.float32)
+    require(layer.precision_is_set and layer.precision == trt.float32 and layer.output_type_is_set(0)
+            and layer.get_output_type(0) == trt.float32, 'FP32 request rejected: ' + name)
+    seen.add(name)
+  require(seen == set(targets), 'Missing L2 layers: ' + ','.join(sorted(set(targets) - seen)))
+
+
+LAYERS = 'layer_trace'
+FP32_LAYERS = 'fp32_layer_trace'
+SPLIT = 'split_heads'
+SPLIT_SHA = 'eb172ce7faf78c9d9b823d3e2a3525bbf657737355389c2d1447d259ab4466fc'
+ROOTS = ('vision/relu_36', 'vision/relu_9', 'policy/relu_3')
+# Output order is the model's Concat order, not node numbering.
+ALL_HEADS = 'all_heads'
+ALL_SHA = '6734ade64bbe9d53b0077e8f1031fb1b28f0e79af44ffc00353e288c58e09af1'
+WIDTHS = (55, 32, 12, 6, 12, 528, 8, 264, 144, 3, 990, 8)
+STAGES = ('project', 'relu', 'inner', 'relu_inner', 'residual', 'add', 'relu_out', 'final', 'scale')
+ALL_BRANCHES = tuple(tuple(('vision/' if i < 10 else 'policy/') + name for name in row.split()) for i, row in enumerate((
+  'linear_44 relu_37 linear_50 relu_43 linear_51 add_26 relu_44 linear_62',
+  'linear_45 relu_38 linear_52 relu_45 linear_53 add_27 relu_46 linear_63',
+  'linear_47 relu_40 linear_56 relu_49 linear_57 add_29 relu_50 linear_65',
+  'linear_48 relu_41 linear_58 relu_51 linear_59 add_30 relu_52 linear_66',
+  'linear_46 relu_39 linear_54 relu_47 linear_55 add_28 relu_48 linear_64',
+  'linear_16 relu_15 linear_27 relu_26 linear_28 add_21 relu_27 linear_34',
+  'linear_14 relu_13 linear_23 relu_22 linear_24 add_19 relu_23 linear_32',
+  'linear_15 relu_14 linear_25 relu_24 linear_26 add_20 relu_25 linear_33',
+  'linear_12 relu_11 linear_19 relu_18 linear_20 add_17 relu_19 linear_30 mul_14',
+  'linear_13 relu_12 linear_21 relu_20 linear_22 add_18 relu_21 linear_31',
+  'linear_14 relu_4 linear_16 relu_6 linear_17 add_7 relu_7 linear_20 mul_1',
+  'linear_15 relu_5 linear_18 relu_8 linear_19 add_8 relu_9 linear_21',
+)))
+ALL_TAPS = ROOTS + sum(ALL_BRANCHES, ()) + ('vision/div_2',)
+BRANCHES = tuple(ALL_BRANCHES[i] for i in (0, 8, 10))
+SPLIT_TAPS = ROOTS + sum(BRANCHES, ())
+SPLIT_PAIRS = ('cpu_tail_vs_wide', 'gpu_tail_vs_probe', 'gpu_tail_vs_archive', 'gpu_tail_vs_cpu_tail', 'gpu_tail_vs_original')
+
+
+def split_heads(model, *, full=False):
+  """Compile just the twelve dense branches of the pinned graph into independent NumPy operations."""
+  import numpy as np
+  import onnx
+  nodes = {y: n for n in model.graph.node for y in n.output}
+  params = {p.name: p for p in model.graph.initializer}
+  def constant(name):
+    a = onnx.numpy_helper.to_array(params[name])
+    require(a.dtype == np.float32 and np.isfinite(a).all(), 'Invalid head constant')
+    return a.astype(np.float64)
+  def inputs(name, op, count):
+    n = nodes[name]
+    require(not n.domain and n.op_type == op and len(n.input) == count, 'Unexpected head operator: ' + name)
+    attrs = {a.name: onnx.helper.get_attribute_value(a) for a in n.attribute}
+    expected = {'Gemm': dict(alpha=1., beta=1., transA=0, transB=1), 'Concat': dict(axis=1)}
+    require(attrs == expected.get(op, {}), 'Unexpected head attributes: ' + name)
+    return tuple(n.input)
+  def gemm(name):
+    x, w, b = inputs(name, 'Gemm', 3)
+    w, b = constant(w), constant(b)
+    require(w.ndim == 2 and b.shape == (len(w),), 'Invalid head weights')
+    return x, (w, b)
+  vision = inputs('vision/outputs', 'Concat', 11)
+  policy = inputs('policy/outputs', 'Concat', 3)
+  pad = constant(policy[-1])
+  require(vision[-1] == 'vision/div_2' and pad.shape == (1, 2) and not pad.any(), 'Unexpected hidden or padding')
+  compiled = []
+  for i, end in enumerate(vision[:-1] + policy[:-1]):
+    root = ROOTS[0 if i < 5 else 1 if i < 10 else 2]
+    scaled = end in ('vision/mul_14', 'policy/mul_1')
+    final, scale = inputs(end, 'Mul', 2) if scaled else (end, None)
+    out, d = gemm(final)
+    require(len(d[1]) == WIDTHS[i], 'Unexpected head width')
+    add, = inputs(out, 'Relu', 1)
+    skip, residual = inputs(add, 'Add', 2)
+    active, c = gemm(residual)
+    inner, = inputs(active, 'Relu', 1)
+    shared, b = gemm(inner)
+    require(shared == skip, 'Unexpected head residual path')
+    project, = inputs(skip, 'Relu', 1)
+    start, a = gemm(project)
+    names = (project, skip, inner, active, residual, add, out, final) + ((end,) if scaled else ())
+    require(start == root, 'Unexpected head residual path')
+    if full:
+      require(names == ALL_BRANCHES[i], 'Unexpected full branch order')
+    elif end in (branch[-1] for branch in BRANCHES):
+      require(names == BRANCHES[ROOTS.index(root)], 'Unexpected sampled branch')
+    compiled.append((root, names, (a, None, b, None, c, None, None, d, constant(scale) if scaled else None)))
+  require({entry[1] for entry in compiled}.issuperset(BRANCHES), 'Missing sampled branch')
+
+  def step(index, x, skip, arg):
+    if index in (0, 2, 4, 7):
+      w, b = arg
+      return np.einsum('bi,oi->bo', x, w, dtype=np.float64) + b
+    if index == 5:
+      return x + skip
+    if index == 8:
+      return x * arg
+    return np.maximum(x, 0.)
+
+  def replay(values, peaks):
+    require(set(values) == {'outputs', *(ALL_TAPS if full else SPLIT_TAPS)}, 'Incomplete split operands')
+    parts = []
+    for root, names, args in compiled:
+      x = values[root].astype(np.float64)
+      skip = None
+      for i, name in enumerate(names):
+        x = step(i, x, skip, args[i])
+        if i == 1:
+          skip = x
+        if name in values:
+          # Re-evaluate this operation with the actual operands, independently of accumulated error.
+          prev = values[names[i - 1] if i else root].astype(np.float64)
+          actual_skip = values[names[1]].astype(np.float64) if i == 5 else None
+          local = step(i, prev, actual_skip, args[i])
+          require(local.shape == values[name].shape and np.isfinite(local).all(), 'Invalid head operation')
+          error = float(np.max(np.abs(local - values[name])))
+          require(math.isfinite(error), 'Nonfinite head operation')
+          peaks[name] = max(peaks.get(name, 0.), error)
+      parts.append(x)
+    # The exposed hidden vector is passed through. It is not an input to these twelve branches.
+    raw = np.concatenate([*parts[:10], values['outputs'][:, 1064:1576], *parts[10:], pad], axis=1)
+    require(raw.shape == (1, 2576) and np.isfinite(raw).all() and np.max(np.abs(raw)) <= 65504., 'Invalid split outputs')
+    return raw[0].astype(np.float16)
+  return replay
+
+
+VISION = 'vision_precision'
+POLICY_PRECISION = 'policy_precision'
+LINES = 'vision_lines'
+LINES_NOW = 'vision_lines_if_ready'
+LAYER_MODES = (LAYERS, FP32_LAYERS, SPLIT, ALL_HEADS, VISION, POLICY_PRECISION, LINES, POOL, CADENCE, USB)
+RESERVE_MODES = (ALL_HEADS, VISION, POLICY_PRECISION, LINES, POOL, CADENCE, USB)
+TAPS = ('vision/div', 'vision/conv2d', 'vision/gelu_2', 'vision/add_3', 'vision/add_11', 'vision/linear',
+        'vision/linear_6', 'vision/div_1', 'vision/linear_7', 'vision/relu_9', 'vision/relu_36', 'vision/div_2',
+        'policy/add_2', 'policy/select', 'policy/linear_10', 'policy/relu_3')
+# Exposing policy/select as an extra FP16 output changed 320 public values on the stress cohort.
+# Compare these three late policy points only between the FP32 CPU and FP32 GPU.
+NATIVE_TAPS = TAPS[:13]
+
+
+CPU_TAPS = (*TAPS[:2], 'vision/gelu', *TAPS[2:])
+CPU_TRACE_SHA = '7b1767ad7db032c53480475728a22f8af3fa83d6bf033f3c767a8ba54696216c'
+
+
+def layer_graph(model, wide, *, split=False, full=False, cpu_trace=False):
+  """Append only static outputs on a private copy. Keep every operator and initializer intact."""
+  import copy
+  import onnx
+  from jetlink.onnx_patch import _static_info, vision_nodes
+  graph = copy.deepcopy(model)
+  require(not full or split, 'Full trace requires split heads')
+  require(not cpu_trace or (wide and not split), 'CPU trace requires FP32 control')
+  taps = ALL_TAPS if full else SPLIT_TAPS if split else CPU_TAPS if cpu_trace else TAPS
+  require(not split or wide, 'FP32 split required')
+  dims, types = _static_info(graph, set(taps))
+  vision = vision_nodes(graph)
+  producers = {y: n.name for n in graph.graph.node for y in n.output}
+  dtype = onnx.TensorProto.FLOAT if wide else onnx.TensorProto.FLOAT16
+  expected = 102 if full else 29 if split else 17 if cpu_trace else 16
+  require([v.name for v in graph.graph.output] == ['outputs'] and len(set(taps)) == expected, 'Unexpected layer contract')
+  outputs = []
+  total = 0
+  for name in (taps if wide else NATIVE_TAPS):
+    shape = dims[name]
+    require((producers[name] in vision) == name.startswith('vision/') and types[name] == dtype
+            and shape and min(shape) > 0, 'Unexpected trace tensor: ' + name)
+    total += math.prod(shape) * 4
+    require(total <= 8 << 20, 'Oversized layer trace')
+    graph.graph.output.append(onnx.helper.make_tensor_value_info(name, dtype, shape))
+    outputs.append(dict(name=name, shape=shape, dtype='FLOAT' if wide else 'FLOAT16'))
+  onnx.checker.check_model(graph, full_check=True)
+  return graph.SerializeToString(), outputs
+
+
+LAYER_SHAS = ('74ea71bccf430fc059eb1f7bb3b57379d4f744af95f49fae4c45109c6263f825',
+              '6d2d1b59118c8e3891fe9ae88d8d9c41ae241776a701c013d828b2bffdb4d102')
+LAYER_COLUMNS = ('over_limit', 'direct', 'normalized', 'hidden', 'plan', 'desire_pad')
+LAYER_PAIRS = ('native_control', 'wide_control', 'archive_vs_original', 'probe_vs_original', 'probe_vs_archive', 'probe_vs_wide')
+
+
+def layer_row(row, key, left, right):
+  import numpy as np
+  delta = np.abs(left.astype(np.float64) - right)
+  require(delta.shape == (2576,) and np.isfinite(delta).all(), 'Invalid layer output')
+  values = row.setdefault(key, [0] + [0.] * 5)
+  values[0] += int(np.count_nonzero(delta > LIMIT))
+  for i, part in enumerate(np.split(delta, (117, 1064, 1576, 2566)), 1):
+    values[i] = max(values[i], float(part.max()))
+
+
+def check_layers(result, extra, dtype):
+  import numpy as np
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  shapes = {'outputs': (1, 2576), **{item['name']: item['shape'] for item in extra}}
+  validate_outputs(result, shapes, {'outputs': np.float16, **{item['name']: dtype for item in extra}})
+  return result['outputs'][0]
+
+
+def layer_errors(peaks, left, right, names):
+  import numpy as np
+  for i, name in enumerate(names):
+    # Compare before any FP16 rounding. Accumulate absolute and peak-normalized error separately.
+    delta = float(np.max(np.abs(left[name].astype(np.float64) - right[name])))
+    scale = max(1., float(np.max(np.abs(right[name]))))
+    peaks[i][0] = max(peaks[i][0], delta)
+    peaks[i][1] = max(peaks[i][1], delta / scale)
+
+
+@contextmanager
+def layer_engine(path, checked, contract):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import engine_candidates, trt_observation
+  with ExitStack() as stack:
+    engine = checked(str(path))
+    stack.callback(trt_observation.verify_cleanup, engine)
+    stack.callback(engine.close)
+    engine_candidates.check_bindings(engine, contract)
+    yield engine
+
+
+AFFINE_TAPS = (('vision/div_1', 'vision/linear_7'), ('policy/select', 'policy/linear_10'))
+
+
+def affine_weights(model):
+  """Only the two Gemms whose exact operands are already visible in the pinned FP32 graph."""
+  import numpy as np
+  import onnx
+  nodes = {y: n for n in model.graph.node for y in n.output}
+  params = {p.name: p for p in model.graph.initializer}
+  weights = {}
+  for source, target in AFFINE_TAPS:
+    node = nodes[target]
+    attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+    require(node.op_type == 'Gemm' and len(node.input) == 3 and node.input[0] == source
+            and attrs == dict(alpha=1., beta=1., transA=0, transB=1), 'Unexpected affine operator')
+    w, b = (onnx.numpy_helper.to_array(params[k]) for k in node.input[1:])
+    require(w.shape == (1024, 512) and b.shape == (1024,) and w.dtype == b.dtype == np.float32
+            and np.isfinite(w).all() and np.isfinite(b).all(), 'Unexpected affine parameters')
+    weights[target] = w.astype(np.float64), b.astype(np.float64)
+  return weights
+
+
+def affine_errors(peaks, weights, values):
+  import numpy as np
+  for source, target in AFFINE_TAPS:
+    w, b = weights[target]
+    expected = np.einsum('bi,oi->bo', values[source].astype(np.float64), w) + b
+    require(expected.shape == values[target].shape and np.isfinite(expected).all(), 'Invalid affine replay')
+    error = float(np.max(np.abs(expected - values[target])))
+    require(math.isfinite(error), 'Nonfinite affine error')
+    peaks[target] = max(peaks.get(target, 0.), error)
+
+
+def check_assembly(values):
+  """Compare the twelve observed endpoints, hidden state and pad to the public FP16 vector."""
+  import numpy as np
+  ends = [values[branch[-1]] for branch in ALL_BRANCHES]
+  raw = np.concatenate([*ends[:10], values['vision/div_2'], *ends[10:], np.zeros((1, 2), np.float32)], axis=1)
+  require(raw.shape == (1, 2576) and np.isfinite(raw).all() and np.max(np.abs(raw)) <= 65504., 'Invalid head assembly')
+  delta = np.abs(raw.astype(np.float16).astype(np.float64) - values['outputs'])
+  require(np.isfinite(delta).all(), 'Nonfinite packed output')
+  return float(delta.max())
+
+
+PACK_WIDTHS = (*WIDTHS[:10], 512, *WIDTHS[10:], 2)
+
+
+def head_counts(counts, actual, reference):
+  import numpy as np
+  delta = np.abs(actual.astype(np.float64) - reference)
+  require(delta.shape == (2576,) and np.isfinite(delta).all(), 'Invalid head comparison')
+  start = 0
+  for i, width in enumerate(PACK_WIDTHS):
+    counts[i] += int(np.count_nonzero(delta[start:start+width] > LIMIT))
+    start += width
+
+
+def timed_inference(engine, times):
+  if times is None:
+    return engine.run_without_graph()
+  start = time.perf_counter_ns()
+  result = engine.run_without_graph()
+  times.append((time.perf_counter_ns() - start) * 1e-6)
+  return result
+
+
+def timing_summary(times, *, count=16):
+  import numpy as np
+  require(len(times) == count and min(times) > 0, 'Incomplete head timings')
+  return [round(float(v), 6) for v in np.percentile(times, (50, 95, 100))]
+
+
+def verify_all_heads(result, built, valid):
+  for key in ('cpu_local', 'gpu_local'):
+    if not built and key == 'gpu_local':
+      require(key not in result, 'Unexpected GPU operands')
+      continue
+    values = result.get(key)
+    require(isinstance(values, list) and len(values) == len(STAGES), 'Incomplete stage peaks')
+    for i, pair in enumerate(values):
+      require(isinstance(pair, list) and len(pair) == 2 and type(pair[0]) is int and 0 <= pair[0] < len(ALL_BRANCHES)
+              and i < len(ALL_BRANCHES[pair[0]]) and valid(pair[1]), 'Invalid stage peak')
+  require(valid(result.get('cpu_pack_max')) and result['cpu_pack_max'] == 0, 'Inconsistent CPU assembly')
+  if not built:
+    require(not {'head_over', 'sync_ms', 'gpu_pack_max'}.intersection(result), 'Premature GPU report')
+    return
+  verify_head_measurements(result, valid)
+
+
+def verify_head_measurements(result, valid):
+  require(valid(result.get('gpu_pack_max')) and result['gpu_pack_max'] <= 131008, 'Invalid GPU assembly')
+  for field in ('sync_ms', 'head_over'):
+    require(isinstance(result.get(field), dict) and set(result[field]) == {'archive', 'probe'}, 'Missing head evidence')
+  for kind in ('archive', 'probe'):
+    times = result['sync_ms'][kind]
+    require(isinstance(times, list) and len(times) == 3 and all(valid(v) for v in times)
+            and 0 < times[0] <= times[1] <= times[2] <= 480000, 'Invalid synchronized timings')
+    counts = result['head_over'][kind]
+    require(isinstance(counts, list) and len(counts) == len(PACK_WIDTHS)
+            and all(type(n) is int and 0 <= n <= 16*w for n, w in zip(counts, PACK_WIDTHS, strict=True))
+            and sum(counts) == sum(row[kind + '_vs_wide'][0] for row in result['rows'].values()), 'Invalid head counts')
+
+
+def split_peaks(peaks, full=False):
+  if full:
+    # Worst branch per stage. Keep unrounded comparisons for the 0.005 output limit.
+    require(set(peaks) == set(ALL_TAPS[3:-1]), 'Incomplete head operations')
+    worst = []
+    for stage in range(len(STAGES)):
+      peak, index = max((peaks[b[stage]], i) for i, b in enumerate(ALL_BRANCHES) if stage < len(b))
+      worst.append([index, float(f'{peak:.7g}')])
+    return worst
+  return [[float(f'{peaks[name]:.7g}') for name in branch] for branch in BRANCHES]
+
+
+# Pinned ORT ARM export, then Conv only and Conv + both L2 denominators.
+ARM_EXPORT = '85d346dbad0d1efb081c4597efdcb17076fccd0d8e6cd2ca63d35d179bc0f786'
+VISION_HASHES = ('a59c0eb86d09fa7d1c49fe541e6b68ff10ce26468e9f6d6b2ca9d3c12d87cd47',
+                 '70dfb3c150d280cfcff4cf70079bb69bc4d3c2852ca103fe234be519ecbef709')
+VISION_CPU = ('wide_vs_original', 'conv_vs_wide', 'conv_vs_original', 'norm_vs_wide', 'norm_vs_original')
+VISION_GPU = ('archive_vs_original', 'archive_vs_wide', 'probe_vs_original', 'probe_vs_wide', 'archive_vs_norm', 'probe_vs_norm')
+
+
+def vision_graph(model, norm):
+  """Widen only the remaining half Conv chains and optionally the two post-ReduceL2 casts."""
+  import copy
+  import numpy as np
+  import onnx
+  from onnx import TensorProto as T
+  require(hashlib.sha256(model.SerializeToString()).hexdigest() == ARM_EXPORT, 'Changed ARM export')
+  candidate = copy.deepcopy(model)
+  g = candidate.graph
+  weights = {v.name: v for v in g.initializer}
+  nodes = {y: n for n in g.node for y in n.output}
+  conv = [n for n in g.node if n.op_type == 'Conv' and n.input[1] in weights and weights[n.input[1]].data_type == T.FLOAT16]
+  constants = {key for n in conv for key in n.input[1:]}
+  # The last pair of convolutions is joined by a type-preserving Relu.
+  entries = {n.input[0] for n in conv} - {n.output[0] for n in conv} - {'vision/relu'}
+  require(len(conv) == 44 and len(constants) == 88 and len(entries) == 16
+          and all(n.output[0].startswith('vision/') for n in conv)
+          and {target for _, target, _ in GROUPS} <= {n.output[0] for n in conv}, 'Unexpected ARM convolutions')
+  if norm:
+    clips = [n for n in g.node if n.op_type == 'Clip']
+    require({n.input[0] for n in clips} == set(L2_PATHS) and len(clips) == 2, 'Unexpected L2 denominators')
+    entries.update(L2_PATHS)
+    constants.update(n.input[1] for n in clips)
+  for key in constants:
+    v = weights[key]
+    require(v.data_type == T.FLOAT16, 'Unexpected vision constant')
+    v.CopyFrom(onnx.numpy_helper.from_array(onnx.numpy_helper.to_array(v).astype(np.float32), key))
+  for key in entries:
+    node = nodes[key]
+    require(node.op_type == 'Cast' and node.input[0] == 'InsertedPrecisionFreeCast_' + key, 'Unexpected vision boundary')
+    dest = next(a for a in node.attribute if a.name == 'to')
+    require(dest.i == T.FLOAT16, 'Unexpected vision precision')
+    dest.i = T.FLOAT
+  onnx.checker.check_model(candidate, full_check=True)
+  data = candidate.SerializeToString()
+  require(hashlib.sha256(data).hexdigest() == VISION_HASHES[int(norm)], 'Changed vision candidate')
+  return data
+
+
+def vision_replay(original, options, samples, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy
+  progress['phase'] = 'vision_graph'
+  model = cpu_execution_graph(original, options, samples)
+  rows, corrected = {}, []
+  with ExitStack() as stack:
+    paths = [stack.enter_context(sealed_file(vision_graph(model, norm))) for norm in (False, True)]
+    del model
+    conv, norm = cpu_references(stack, *paths, progress)
+    progress['phase'] = 'vision_replay'
+    for key, batch in samples.items():
+      row = rows[key] = {}
+      for feeds, baseline, digest, wide in batch:
+        a, b = snapshot(conv.run(feeds)), snapshot(norm.run(feeds))
+        require(b.tobytes() == snapshot(norm.run(feeds)).tobytes(), 'Unstable vision replay')
+        require(model_accuracy.input_digest(feeds) == digest, 'Changed vision inputs')
+        for label, x, y in zip(VISION_CPU, (wide, a, a, b, b), (baseline, wide, baseline, wide, baseline), strict=True):
+          layer_row(row, label, x, y)
+        corrected.append((key, digest, b))
+  return rows, corrected
+
+
+def vision_improved(rows):
+  # This gates a diagnostic build only. It can never approve the candidate.
+  for row in rows.values():
+    a, b, c = (row[k] for k in ('wide_vs_original', 'conv_vs_wide', 'norm_vs_wide'))
+    if not (c[0] < b[0] < a[0] and max(c[1:]) <= max(b[1:]) < max(a[1:]) and c[3] <= LIMIT):
+      return False
+  return True
+
+
+def vision_steps(stats, label, left, right):
+  """For samples already over LIMIT, count adjacent half values without relaxing the gate."""
+  import numpy as np
+  require(left.shape == right.shape == (2576,) and left.dtype == right.dtype == np.float16, 'Expected packed FP16')
+  over = np.abs(left.astype(np.float64) - right) > LIMIT
+  counts = stats.setdefault(label, [0]*6)
+  for i, part in enumerate(np.split(over, (117, 1064, 1576, 2566))):
+    counts[i] += int(part.sum())
+  with np.errstate(under='ignore'):
+    counts[5] += int(np.count_nonzero(np.nextafter(left[over], right[over]) == right[over]))
+
+
+POLICY_HASHES = ('e44cbba25cccb9ba9ddf5f456cca4903339c0e3580bb35c0972080331d9f2641',
+                 '4e71fab002b79d6cb50c6436bd87e759c1f1d9c5cbd2be0514ada6678859898d')
+POLICY_CPU = ('wide_vs_original', 'norm_vs_wide', 'attention_vs_wide', 'bridge_vs_wide', 'bridge_vs_original')
+POLICY_GPU = ('probe_vs_original', 'probe_vs_wide', 'archive_vs_wide', 'probe_vs_bridge', 'probe_vs_norm',
+              'hybrid_vs_wide', 'hybrid_vs_original')
+POLICY_STEPS = ('norm_vs_wide', 'attention_vs_wide', 'bridge_vs_wide')
+
+
+def policy_graph(data, bridge):
+  """Keep attention in float, then optionally feed the unsliced FP32 current feature to policy only."""
+  import onnx
+  from onnx import TensorProto as T, helper
+  require(hashlib.sha256(data).hexdigest() == VISION_HASHES[1], 'Unexpected policy input graph')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  positions = {v: i for i, n in enumerate(g.node) for v in n.output}
+  for name in ('policy/linear_6', 'policy/matmul_1'):
+    n = g.node[positions[name]]
+    require(n.op_type == 'Cast' and list(n.input) == ['InsertedPrecisionFreeCast_' + name], 'Changed attention boundary')
+    to = next(a for a in n.attribute if a.name == 'to')
+    require(to.i == T.FLOAT16, 'Changed attention precision')
+    to.i = T.FLOAT
+  if bridge:
+    i = positions['current_hidden_flat']
+    source = 'InsertedPrecisionFreeCast_vision/div_2'
+    bounds = ['hidden_starts', 'hidden_ends', 'hidden_axes', 'hidden_steps']
+    require(g.node[i].op_type == 'Slice' and list(g.node[i].input) == ['vision/outputs', *bounds]
+            and g.node[positions['vision/outputs']].input[-1] == 'vision/div_2'
+            and g.node[positions['vision/div_2']].input[0] == source
+            and g.node[i+1].op_type == 'Unsqueeze' and g.node[i+2].op_type == 'Concat'
+            and list(g.node[i+2].input) == ['features_buffer', 'current_hidden'], 'Unexpected feature bridge')
+    g.node[i].CopyFrom(helper.make_node('Identity', [source], ['current_hidden_flat']))
+    g.node[i+2].input[0] = 'history_fp32'
+    g.node.insert(i+2, helper.make_node('Cast', ['features_buffer'], ['history_fp32'], to=T.FLOAT))
+    for v in list(g.initializer):
+      if v.name in bounds:
+        g.initializer.remove(v)
+  onnx.checker.check_model(model, full_check=True)
+  result = model.SerializeToString()
+  require(hashlib.sha256(result).hexdigest() == POLICY_HASHES[int(bridge)], 'Changed policy candidate')
+  return result
+
+
+def policy_precision_replay(original, options, samples, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy
+  progress['phase'] = 'policy_graph'
+  data = vision_graph(cpu_execution_graph(original, options, samples), True)
+  rows, steps, corrected = {}, {}, []
+  with ExitStack() as stack:
+    control = stack.enter_context(sealed_file(data))
+    paths = [stack.enter_context(sealed_file(policy_graph(data, bridge))) for bridge in (False, True)]
+    del data
+    norm, attention, bridge = cpu_references(stack, control, paths[0], progress, paths[1])
+    progress['phase'] = 'policy_precision_replay'
+    for key, batch in samples.items():
+      row, counts = {}, {}
+      rows[key], steps[key] = row, counts
+      for feeds, baseline, digest, wide in batch:
+        a, b, c = (snapshot(ref.run(feeds)) for ref in (norm, attention, bridge))
+        require(a[:1576].tobytes() == b[:1576].tobytes() == c[:1576].tobytes(), 'Policy changed packed vision')
+        require(c.tobytes() == snapshot(bridge.run(feeds)).tobytes(), 'Unstable policy bridge')
+        require(model_accuracy.input_digest(feeds) == digest, 'Changed policy inputs')
+        for label, x, y in zip(POLICY_CPU, (wide, a, b, c, c), (baseline, wide, wide, wide, baseline), strict=True):
+          layer_row(row, label, x, y)
+          if label in POLICY_STEPS:
+            vision_steps(counts, label, x, y)
+        corrected.append((key, digest, c, a))
+  return rows, steps, corrected
+
+
+def policy_improved(rows, steps):
+  for key, row in rows.items():
+    before, attention, bridge = (row[name] for name in POLICY_STEPS)
+    plans = [steps[key][name][3] for name in POLICY_STEPS]
+    if not (bridge[0] < attention[0] < before[0] and plans[2] < plans[1] < plans[0]
+            and bridge[4] <= before[4] and bridge[5] <= before[5] and bridge[3] <= LIMIT):
+      return False
+  return True
+
+
+def raw_policy_output(replay, feeds, tensors, digest):
+  """Consume only this execution's own pre-cast hidden feature. Preserve all public vision bytes."""
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy
+  out = tensors['outputs'][0].copy()
+  raw = tensors['vision/div_2']
+  require(raw.dtype == np.float32 and raw.shape == (1, 512) and np.isfinite(raw).all()
+          and raw.astype(np.float16).tobytes() == out[1064:1576].tobytes(), 'Mismatched policy hidden feature')
+  packed = out.astype(np.float32)
+  packed[1064:1576] = raw[0]
+  tail = replay(feeds, packed)
+  require(tail.shape == (1000,) and np.isfinite(tail).all() and (np.abs(tail) <= 65504).all()
+          and model_accuracy.input_digest(feeds) == digest, 'Invalid policy replay')
+  out[1576:] = tail
+  return out
+
+
+def vision_report(report, rows, steps, built, *, policy=False, durations=None):
+  result = {key: report[key] for key in ('cases', 'columns', 'graph_sha256', 'archive_sha256', 'cpu_runtime',
+                                         'numerical_equivalence_verified', 'engine_built')}
+  if built:
+    if policy:
+      result['policy_cpu_ms'] = timing_summary(durations)
+    for key, row in rows.items():
+      row.update({name: report['rows'][key][name] for name in (POLICY_GPU[:3] if policy else VISION_GPU[:4])})
+    result.update(plan_sha256=report['plan_sha256'], sync_ms=report['sync_ms'], head_over=report['head_over'],
+                  gpu_pack_max=report['gpu_pack_max'])
+  if policy:
+    result['policy_hashes'] = list(POLICY_HASHES)
+  status = ('policy_precision' if policy else 'vision') + ('_measured' if built else '_cpu_rejected')
+  return dict(result, status=status, total_cpu_sessions=9 if policy else 7, vision_hashes=list(VISION_HASHES),
+              rows=rows, over_by_slice_and_adjacent=steps)
+
+
+# Output intervals are pinned by both the original spec and the Concat order.
+LINE_RANGES = {'vision/linear_34': slice(117, 645), 'vision/linear_33': slice(653, 917)}
+LINE_ROOT = 'InsertedPrecisionFreeCast_vision/relu_9'
+LINE_HASHES = ('8d94d9370ebf4994d72c61aaa72ab918c819f723d7fc704f87e5a860d9c2c38e',
+               '1e30aa0dd2f20b401a1a24cf893c3300bbc28678c21e9807712e92bfd1d9055f',
+               'b58aae0d862c15a8bfdac4641391edc562f51e17e78733f1173090adcfb037d8')
+LINE_CPU = ('bridge', 'dynamic', 'fixed')
+LINE_GPU = ('probe', 'tail', 'image')
+
+
+def line_graphs(bridge, *, four_only=False):
+  """Extract image heads from the ARM graph. Never read reference activations or outputs."""
+  import numpy as np
+  import onnx
+  from onnx import TensorProto as T, helper as h, numpy_helper as nh
+  require(hashlib.sha256(bridge).hexdigest() == POLICY_HASHES[1], 'Unexpected ARM bridge')
+  arm = onnx.load_from_string(bridge)
+  g = arm.graph
+  # ORT expanded each original tanh Gelu into nine operations. Restore it only in this private subgraph.
+  positions = [i for i, n in enumerate(g.node) if n.output[0].startswith('InsertedPrecisionFreeCast_vision/gelu')]
+  require(len(positions) == 19, 'Unexpected vision Gelu count')
+  for i in reversed(positions):
+    chain = g.node[i-8:i+1]
+    require([n.op_type for n in chain] == ['Mul', 'Pow', 'Mul', 'Sum', 'Sqrt', 'Mul', 'Tanh', 'Sum', 'Mul']
+            and chain[0].input[1] == chain[1].input[0], 'Unexpected vision Gelu path')
+    node = h.make_node('Gelu', [chain[0].input[1]], [chain[-1].output[0]], approximate='tanh')
+    del g.node[i-8:i+1]
+    g.node.insert(i-8, node)
+
+  def extract(index):
+    tail = index == 2
+    ranges = FOUR_RANGES if four_only else LINE_RANGES
+    wanted, keep = set(ranges), []
+    for node in reversed(g.node):
+      if wanted.intersection(node.output) and not (tail and node.output[0] == LINE_ROOT):
+        keep.append(node)
+        wanted.update(node.input)
+    params = {v.name: v for v in g.initializer if v.name in wanted}
+    nodes = []
+    for n in reversed(keep):
+      if index and n.op_type == 'Cast' and n.input[0] in params:
+        raw = nh.to_array(params[n.input[0]])
+        require(raw.dtype == np.float16 and next(a.i for a in n.attribute if a.name == 'to') == T.FLOAT,
+                'Unexpected line constant cast')
+        params[n.output[0]] = nh.from_array(raw.astype(np.float32), n.output[0])
+      else:
+        nodes.append(n)
+    used = {key for n in nodes for key in n.input}
+    inputs = [h.make_tensor_value_info(LINE_ROOT, T.FLOAT, [1, 512])] if tail else [v for v in g.input if v.name in used]
+    require({v.name for v in inputs} == ({LINE_ROOT} if tail else {'img', 'big_img'}), 'Unexpected line inputs')
+    outs = [h.make_tensor_value_info(k, T.FLOAT16, [1, s.stop-s.start]) for k, s in ranges.items()]
+    graph = h.make_graph(nodes, 'nexo_lines', inputs, outs, [v for k, v in params.items() if k in used])
+    model = h.make_model(graph, ir_version=arm.ir_version, opset_imports=[h.make_opsetid('', 20)])
+    onnx.checker.check_model(model, full_check=True)
+    data = model.SerializeToString()
+    require(hashlib.sha256(data).hexdigest() == (FOUR_SHA if four_only else LINE_HASHES[index]), 'Changed line subgraph')
+    return data
+
+  return extract(1) if four_only else tuple(extract(i) for i in range(3))
+
+
+def line_parts(session, inputs, durations=None, *, ranges=LINE_RANGES):
+  import numpy as np
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  shapes = {k: (1, s.stop-s.start) for k, s in ranges.items()}
+  def once():
+    result = session.run(inputs)
+    validate_outputs(result, shapes, dict.fromkeys(shapes, np.float16))
+    return tuple(result[k][0].copy() for k in shapes)
+  a = once()
+  started = time.perf_counter_ns()
+  b = once()
+  if durations is not None:
+    durations.append((time.perf_counter_ns() - started)*1e-6)
+  require(all(x.tobytes() == y.tobytes() for x, y in zip(a, b, strict=True)), 'Unstable line replay')
+  return a
+
+
+def replace_lines(base, parts):
+  import numpy as np
+  require(base.shape == (2576,) and base.dtype == np.float16 and np.isfinite(base).all(), 'Invalid packed line baseline')
+  out = base.copy()
+  for region, x in zip(LINE_RANGES.values(), parts, strict=True):
+    require(x.shape == out[region].shape and x.dtype == np.float16 and np.isfinite(x).all(), 'Invalid line replacement')
+    out[region] = x
+  for region in (slice(0, 117), slice(645, 653), slice(917, None)):
+    require(out[region].tobytes() == base[region].tobytes(), 'Non-line output changed')
+  return out
+
+
+def line_measure(report, key, path, actual, wide, original=None):
+  row = report['rows'][key]
+  layer_row(row, path + '_vs_wide', actual, wide)
+  if original is not None:
+    layer_row(row, path + '_vs_original', actual, original)
+  counts = report['line_over'][key].setdefault(path, [0, 0])
+  maxima = report['line_max'].setdefault(path, [0., 0.])
+  for i, region in enumerate(LINE_RANGES.values()):
+    delta = abs(actual[region].astype('float64') - wide[region])
+    counts[i] += int((delta > LIMIT).sum())
+    maxima[i] = max(maxima[i], float(delta.max()))
+
+
+def lines_ready(result):
+  return all(row['fixed_vs_wide'][0] == 0 and not any(result['line_over'][key]['fixed'])
+             for key, row in result['rows'].items())
+
+
+def line_controls(spec, original, options, samples, points, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy
+  require(spec.output_slices['lane_lines'] == LINE_RANGES['vision/linear_34']
+          and spec.output_slices['lane_lines_prob'] == slice(645, 653)
+          and spec.output_slices['road_edges'] == LINE_RANGES['vision/linear_33'], 'Line contract changed')
+  progress['phase'] = 'line_graphs'
+  bridge = policy_graph(vision_graph(cpu_execution_graph(original, options, samples), True), True)
+  report = dict(status='lines_cpu_rejected', cases=8, engine_built=False, numerical_equivalence_verified=False,
+                columns=list(LAYER_COLUMNS), rows={k: {} for k in samples}, line_over={k: {} for k in samples}, line_max={},
+                bridge_sha256=POLICY_HASHES[1], line_hashes=list(LINE_HASHES), total_cpu_sessions=9)
+  # Only retain the small packed values between runs. Release each ORT arena and sealed file before the next.
+  graphs = [bridge, *line_graphs(bridge)]
+  del bridge
+  suffix = graphs[-1]
+  baselines, images, times = [], [], []
+  for stage in (*LINE_CPU, 'control'):
+    with ExitStack() as stack:
+      path = stack.enter_context(sealed_file(graphs.pop(0)))
+      session, = cpu_references(stack, path, None, progress)
+      runtime = progress['cpu_runtime']
+      require(runtime['cpu_sessions'] == 1 and runtime == report.setdefault('cpu_runtime', runtime), 'Line CPU runtime changed')
+      progress['phase'] = 'line_cpu_' + stage
+      for i, (key, feeds, cpu, digest, ref) in enumerate(points):
+        wide = ref['outputs'][0]
+        if stage == 'bridge':
+          packed = snapshot(session.run(feeds))
+          require(packed.tobytes() == snapshot(session.run(feeds)).tobytes(), 'Unstable line baseline')
+          baselines.append(packed)
+          line_measure(report, key, stage, packed, wide, cpu)
+        elif stage == 'control':
+          check = line_parts(session, {LINE_ROOT: ref['vision/relu_9'].copy()})
+          require(replace_lines(wide, check).tobytes() == wide.tobytes(), 'Line suffix changed CPU control')
+        else:
+          raw = {k: feeds[k] for k in ('img', 'big_img')}
+          parts = line_parts(session, raw, times if stage == 'fixed' else None)
+          if stage == 'fixed':
+            images.append(parts)
+          line_measure(report, key, stage, replace_lines(baselines[i], parts), wide, cpu if stage == 'fixed' else None)
+        require(model_accuracy.input_digest(feeds) == digest, 'Changed line inputs')
+  report['image_cpu_ms'] = timing_summary(times)
+  report['cpu_runtime'] = dict(runtime, cpu_sessions=len(LINE_CPU) + 1, line_sessions_at_once=1)
+  return report, images, suffix
+
+
+def line_finish(result, images, suffix, observed, points, report, progress):
+  from openpilot.tools.jetson import model_accuracy
+  progress['phase'] = 'line_gpu_features'
+  require(hashlib.sha256(suffix).hexdigest() == LINE_HASHES[2], 'Line suffix changed')
+  durations = []
+  with sealed_file(suffix) as path:
+    tail = model_accuracy.CPUReference(path)
+    try:
+      require(tail.session.get_providers() == ['CPUExecutionProvider'], 'Expected CPU line suffix')
+      for (key, feeds, cpu, digest, ref), (out, feature), parts in zip(points, observed, images, strict=True):
+        wide = ref['outputs'][0]
+        local = line_parts(tail, {LINE_ROOT: feature.copy()}, durations)
+        require(model_accuracy.input_digest(feeds) == digest, 'Line inputs changed')
+        line_measure(result, key, 'probe', out, wide, cpu)
+        line_measure(result, key, 'tail', replace_lines(out, local), wide, cpu)
+        line_measure(result, key, 'image', replace_lines(out, parts), wide, cpu)
+        require(result['rows'][key]['image_vs_wide'][4:] == result['rows'][key]['probe_vs_wide'][4:], 'Changed GPU policy')
+    finally:
+      tail.close()
+  for key, row in result['rows'].items():
+    require(row['probe_vs_wide'] == report['rows'][key]['probe_vs_wide'], 'Changed probe baseline')
+    row['archive_vs_wide'] = report['rows'][key]['archive_vs_wide']
+  result.update({k: report[k] for k in ('sync_ms', 'head_over', 'gpu_pack_max', 'plan_sha256', 'archive_sha256', 'graph_sha256')})
+  result.update(status='lines_measured', engine_built=True, total_cpu_sessions=10, tail_cpu_ms=timing_summary(durations))
+  return result
+
+
+
+
+def layer_trial(spec, pair, original, identity, trt, build, checked, progress, *,
+                fp32_only=False, split=False, full=False, vision=False, policy=False, lines=False):
+  from contextlib import ExitStack
+  import numpy as np
+  import onnx
+  from openpilot.tools.jetson import model_accuracy, prepare_engine
+  graph, plan, _, plan_sha = identity
+  vision = vision or policy
+  full = full or vision or lines
+  split = split or full
+  fp32_only = fp32_only or split
+  taps = ROOTS if split else TAPS
+  graph_pin = ALL_SHA if full else SPLIT_SHA if split else LAYER_SHAS[1]
+  require(plan_sha == FP32_SHA, 'Previously measured FP32 plan required')
+  progress.update(phase='layer_baseline', engine_built=False)
+  with ExitStack() as stack:
+    cpu, wide = cpu_references(stack, original, graph, progress)
+    samples, _ = l2_references(spec, pair['original'], cpu, wide, keep_candidate=True)
+    if vision or lines:
+      options = cpu.session.get_session_options()
+  progress['phase'] = 'layer_graph'
+  model = onnx.load(graph)
+  data, extra = layer_graph(model, True, split=split, full=full)
+  require(hashlib.sha256(data).hexdigest() == graph_pin, 'Changed trace graph')
+  if policy:
+    suffix, durations = policy_reference(model, True), []
+  if split:
+    replay = split_heads(model, full=full)
+    if full:
+      cpu_pack = gpu_pack = 0.
+      times = {'archive': [], 'probe': []}
+      counts = {kind: [0] * len(PACK_WIDTHS) for kind in times}
+    cpu_local, gpu_local, tails = {}, {}, []
+  elif fp32_only:
+    weights = affine_weights(model)
+    cpu_affine, gpu_affine = {}, {}
+  else:
+    native, native_meta = layer_graph(onnx.load(original), False)
+    require(hashlib.sha256(native).hexdigest() == LAYER_SHAS[0]
+            and all(a['shape'] == b['shape'] for a, b in zip(native_meta, extra[:len(NATIVE_TAPS)], strict=True)),
+            'Changed trace graph')
+  del model
+  rows = {key: {} for key in samples}
+  cpu_peaks = [] if fp32_only else [[0., 0.] for _ in NATIVE_TAPS]
+  gpu_peaks = [[0., 0.] for _ in taps]
+  points = []
+  progress['phase'] = 'layer_cpu'
+  with ExitStack() as stack:
+    a = original if fp32_only else stack.enter_context(sealed_file(native))
+    b = stack.enter_context(sealed_file(data))
+    traced, traced_wide = cpu_references(stack, a, b, progress)
+    for key, batch in samples.items():
+      for feeds, cpu_out, digest, wide_out in batch:
+        x, y = traced.run(feeds), traced_wide.run(feeds)
+        layer_row(rows[key], 'wide_control', check_layers(y, extra, np.float32), wide_out)
+        if fp32_only:
+          repeat = snapshot(x)
+          require(repeat.tobytes() == cpu_out.tobytes(), 'Unstable native CPU repeat')
+          layer_row(rows[key], 'native_repeat', repeat, cpu_out)
+          layer_row(rows[key], 'wide_vs_original', wide_out, cpu_out)
+          if split:
+            if full:
+              cpu_pack = max(cpu_pack, check_assembly(y))
+              require(cpu_pack == 0., 'Inconsistent CPU assembly')
+            tail = replay(y, cpu_local)
+            tails.append(tail)
+            layer_row(rows[key], 'cpu_tail_vs_wide', tail, y['outputs'][0])
+          else:
+            affine_errors(cpu_affine, weights, y)
+        else:
+          layer_row(rows[key], 'native_control', check_layers(x, native_meta, np.float16), cpu_out)
+          layer_errors(cpu_peaks, y, x, NATIVE_TAPS)
+        require(model_accuracy.input_digest(feeds) == digest, 'Changed layer input')
+        points.append((key, feeds, cpu_out, digest, y))
+  del x, y
+  if not fp32_only:
+    del native
+  prefix = 'all_' if full else 'split_' if split else 'fp32_' if fp32_only else ''
+  def compact(peaks):
+    return [[float(f'{v:.7g}') for v in pair] for pair in peaks]
+  report = dict(status=prefix + 'layers_cpu_rejected', cases=8, columns=list(LAYER_COLUMNS), taps=list(taps), rows=rows,
+                cpu_runtime=progress['cpu_runtime'], total_cpu_sessions=4, graph_sha256=graph_pin,
+                archive_sha256=plan_sha, cpu_delta=compact(cpu_peaks) + [None] * (len(taps) - len(cpu_peaks)),
+                engine_built=False, numerical_equivalence_verified=False)
+  if split:
+    report.update(stages=list(STAGES), cpu_local=split_peaks(cpu_local, full))
+    if full:
+      report['cpu_pack_max'] = cpu_pack
+  elif fp32_only:
+    report['cpu_affine_max'] = cpu_affine
+  # Cross-precision drift is a measurement, never a control or a pass for numerical equivalence.
+  if any(layer_control_changed(row, fp32_only) for row in rows.values()):
+    require(not (vision or lines), 'Vision reference control failed')
+    return report
+  if vision:
+    if policy:
+      controls, steps, corrected = policy_precision_replay(original, options, samples, progress)
+    else:
+      controls, corrected = vision_replay(original, options, samples, progress)
+      steps = {k: {} for k in controls}
+    require(len(corrected) == len(points) == 16 and all(controls[k]['wide_vs_original'] == rows[k]['wide_vs_original']
+            for k in rows), 'Vision baseline changed')
+    for (key, feeds, _, digest, ref), sample in zip(points, corrected, strict=True):
+      require((key, digest) == sample[:2], 'Vision sample order changed')
+      if policy:
+        require(raw_policy_output(suffix, feeds, ref, digest).tobytes() == ref['outputs'][0].tobytes(), 'Policy control changed')
+      else:
+        vision_steps(steps[key], 'norm_vs_wide', sample[2], ref['outputs'][0])
+    improved = policy_improved(controls, steps) if policy else vision_improved(controls)
+    if not improved:
+      return vision_report(report, controls, steps, False, policy=policy)
+    progress['vision_cpu_only'] = {k: dict(row) for k, row in controls.items()}
+  if lines:
+    result, images, suffix = line_controls(spec, original, options, samples, points, progress)
+    if not lines_ready(result):
+      return result
+    progress['vision_cpu_only'] = {k: dict(row) for k, row in result['rows'].items()}
+    observed = []
+  # A failed TensorRT build must not erase completed CPU measurements or imply GPU success.
+  progress['layer_cpu_only'] = dict(taps=report['taps'], cpu_delta=report['cpu_delta'],
+                                    controls={key: dict(row) for key, row in rows.items()})
+  if split:
+    progress['layer_cpu_only'].update(stages=list(STAGES), cpu_local=report['cpu_local'])
+  elif fp32_only:
+    progress['layer_cpu_only']['cpu_affine_max'] = cpu_affine
+  progress['phase'] = 'layer_archive'
+  require(prepare_engine.digest(plan) == plan_sha, 'Archive changed')
+  saved = []
+  with layer_engine(plan, checked, pair['candidate']) as archive:
+    for key, feeds, cpu_out, digest, ref in points:
+      old = plain_sample(archive, feeds)
+      repeat = plain_sample(archive, feeds, times=times['archive'] if full else None)
+      require(np.array_equal(old, repeat) and model_accuracy.input_digest(feeds) == digest,
+              'Unstable archive')
+      layer_row(rows[key], 'archive_vs_original', old, cpu_out)
+      if full:
+        layer_row(rows[key], 'archive_vs_wide', old, ref['outputs'][0])
+        head_counts(counts['archive'], old, ref['outputs'][0])
+      if vision and not policy:
+        layer_row(controls[key], 'archive_vs_norm', old, corrected[len(saved)][2])
+      saved.append(old)
+  progress['phase'] = 'layer_parse'
+  blob = bench_plan(data, trt, build, progress, layers=True, split=split, full=full)
+  progress['phase'] = 'layer_compare'
+  contract = dict(pair['candidate'], outputs=[*pair['candidate']['outputs'], *extra])
+  with sealed_file(blob) as path, layer_engine(path, checked, contract) as engine:
+    def read(feeds, durations=None):
+      engine.load_inputs(feeds)
+      require(set(feeds) == set(engine.inputs) and all(np.array_equal(engine.host_input(k), v) for k, v in feeds.items()),
+              'Layer input mismatch')
+      result = timed_inference(engine, durations)
+      check_layers(result, extra, np.float32)
+      return result
+    for idx, ((key, feeds, cpu_out, digest, ref), old) in enumerate(zip(points, saved, strict=True)):
+      first = {k: v.copy() for k, v in read(feeds).items()}
+      second = read(feeds, times['probe'] if full else None)
+      require(all(np.array_equal(first[k], second[k]) for k in first) and model_accuracy.input_digest(feeds) == digest,
+              'Unstable layer replay')
+      layer_errors(gpu_peaks, first, ref, taps)
+      if split:
+        if full:
+          gpu_pack = max(gpu_pack, check_assembly(first))
+          head_counts(counts['probe'], first['outputs'][0], ref['outputs'][0])
+        candidate = replay(first, gpu_local)
+        for label, target in zip(SPLIT_PAIRS[1:], (first['outputs'][0], old, tails[idx], cpu_out), strict=True):
+          layer_row(rows[key], label, candidate, target)
+      elif fp32_only:
+        affine_errors(gpu_affine, weights, first)
+      out = first['outputs'][0]
+      if lines:
+        observed.append((out.copy(), first['vision/relu_9'].copy()))
+      if vision:
+        if policy:
+          start = time.perf_counter_ns()
+          hybrid = raw_policy_output(suffix, feeds, first, digest)
+          durations.append((time.perf_counter_ns() - start) * 1e-6)
+          require(raw_policy_output(suffix, feeds, second, digest).tobytes() == hybrid.tobytes(), 'Unstable policy suffix')
+          layer_row(controls[key], 'probe_vs_bridge', out, corrected[idx][2])
+          layer_row(controls[key], 'hybrid_vs_wide', hybrid, ref['outputs'][0])
+          layer_row(controls[key], 'hybrid_vs_original', hybrid, cpu_out)
+          vision_steps(steps[key], 'probe_vs_bridge', out, corrected[idx][2])
+          vision_steps(steps[key], 'hybrid_vs_wide', hybrid, ref['outputs'][0])
+        layer_row(controls[key], 'probe_vs_norm', out, corrected[idx][-1])
+        vision_steps(steps[key], 'probe_vs_norm', out, corrected[idx][-1])
+        vision_steps(steps[key], 'probe_vs_wide', out, ref['outputs'][0])
+      for label, target in zip(LAYER_PAIRS[3:], (cpu_out, old, ref['outputs'][0]), strict=True):
+        layer_row(rows[key], label, out, target)
+  if split:
+    report['gpu_local'] = split_peaks(gpu_local, full)
+    if full:
+      report.update(gpu_pack_max=gpu_pack, head_over=counts, sync_ms={k: timing_summary(v) for k, v in times.items()})
+  elif fp32_only:
+    report['gpu_affine_max'] = gpu_affine
+  report.update(status=prefix + 'layers_measured', engine_built=True, plan_sha256=hashlib.sha256(blob).hexdigest(),
+                gpu_delta=compact(gpu_peaks))
+  if lines:
+    verify_layers(report, full=True)
+    return line_finish(result, images, suffix, observed, points, report, progress)
+  if vision:
+    verify_layers(report, full=True)
+    return vision_report(report, controls, steps, True, policy=policy, durations=durations if policy else None)
+  return report
+
+
+def layer_control_changed(row, fp32_only):
+  if fp32_only:
+    return any(row['wide_control'][1:]) or any(row['native_repeat'][1:])
+  return bool(row['wide_control'][0] or row['native_control'][0])
+
+
+def valid_peak(v):
+  return type(v) in (float, int) and math.isfinite(v) and v >= 0
+
+
+def check_layer_row(values, *, cases=8):
+  require(isinstance(values, list) and len(values) == 6 and all(valid_peak(v) and v <= 131008 for v in values[1:]),
+          'Invalid layer peaks')
+  counts = [n for n, v in zip((117, 947, 512, 990, 10), values[1:], strict=True) if v > LIMIT]
+  require(type(values[0]) is int and len(counts) <= values[0] <= cases * sum(counts), 'Invalid layer counts')
+
+
+def verify_layers(result, *, fp32_only=False, split=False, full=False):
+  split = split or full
+  fp32_only = fp32_only or split
+  taps = ROOTS if split else TAPS
+  valid = valid_peak
+  prefix = 'all_' if full else 'split_' if split else 'fp32_' if fp32_only else ''
+  built = result.get('status') == prefix + 'layers_measured'
+  require((built or result.get('status') == prefix + 'layers_cpu_rejected') and result.get('engine_built') is built
+          and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
+          and result.get('total_cpu_sessions') == 4 and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
+          and result.get('graph_sha256') == (ALL_SHA if full else SPLIT_SHA if split else LAYER_SHAS[1]) and result.get('archive_sha256') == FP32_SHA
+          and result.get('columns') == list(LAYER_COLUMNS) and result.get('taps') == list(taps)
+          and set(result.get('rows', {})) == set(L2_BASELINES), 'Incomplete layer report')
+  digest = result.get('plan_sha256')
+  require((built and isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest))
+          or (not built and 'plan_sha256' not in result and 'gpu_delta' not in result), 'Invalid trace plan')
+  if split:
+    require(result.get('stages') == list(STAGES), 'Invalid head stages')
+  else:
+    require('stages' not in result, 'Unexpected head stages')
+  if not full:
+    require(not {'sync_ms', 'head_over', 'cpu_pack_max', 'gpu_pack_max'}.intersection(result), 'Unexpected full report')
+  for key in (() if full else ('cpu_local', 'gpu_local')):
+    if split and (built or key == 'cpu_local'):
+      peaks = result.get(key)
+      require(isinstance(peaks, list) and len(peaks) == len(BRANCHES)
+              and all(isinstance(row, list) and len(row) == len(branch) and all(valid(v) for v in row)
+                      for branch, row in zip(BRANCHES, peaks, strict=True)), 'Invalid local replay')
+    else:
+      require(key not in result, 'Unexpected local replay')
+  for key in ('cpu_affine_max', 'gpu_affine_max'):
+    if not split and fp32_only and (built or key == 'cpu_affine_max'):
+      peaks = result.get(key)
+      require(isinstance(peaks, dict) and set(peaks) == {target for _, target in AFFINE_TAPS}
+              and all(valid(v) for v in peaks.values()), 'Invalid affine errors')
+    else:
+      require(key not in result, 'Unexpected affine errors')
+  for key in (('cpu_delta', 'gpu_delta') if built else ('cpu_delta',)):
+    values = result.get(key)
+    require(isinstance(values, list) and len(values) == len(taps), 'Invalid layer count')
+    for name, p in zip(taps, values, strict=True):
+      if key == 'cpu_delta' and (fp32_only or name not in NATIVE_TAPS):
+        require(p is None, 'Unobserved native tensor')
+      else:
+        require(isinstance(p, list) and len(p) == 2 and all(valid(v) for v in p) and p[1] <= p[0], 'Invalid layer errors')
+  changed = False
+  for row in result['rows'].values():
+    controls = ('native_repeat', 'wide_control', 'wide_vs_original') if fp32_only else LAYER_PAIRS[:2]
+    if split:
+      controls += SPLIT_PAIRS if built else SPLIT_PAIRS[:1]
+    if full and built:
+      controls += ('archive_vs_wide',)
+    require(set(row) == set(controls + (LAYER_PAIRS[2:] if built else ())), 'Missing layer control')
+    for values in row.values():
+      check_layer_row(values)
+    if split:
+      require(row['cpu_tail_vs_wide'][3] == 0, 'Changed CPU hidden state')
+      if built:
+        for lhs, rhs in zip(SPLIT_PAIRS[1:], (None, 'probe_vs_archive', 'probe_vs_wide', 'probe_vs_original'), strict=True):
+          require(row[lhs][3] == (row[rhs][3] if rhs else 0), 'Changed GPU hidden state')
+    if fp32_only:
+      require(not any(row['native_repeat']), 'Unstable native CPU repeat')
+    changed |= layer_control_changed(row, fp32_only)
+  require(changed != built, 'Invalid layer CPU gate')
+  if full:
+    verify_all_heads(result, built, valid)
+  return result
+
+
+CPU_TRACE = 'cpu_precision'
+CPU_CONV = ('native_vs_fp64', 'wide_vs_fp64', 'input_effect_fp64')
+
+
+def cpu_execution_graph(original, options, samples):
+  """Inspect ORT's actual cast placement. Adding FP16 outputs before ORT planning changed the baseline."""
+  import onnx
+  import onnxruntime as ort
+  from openpilot.tools.jetson import model_accuracy
+  require(ort.__version__ == '1.23.2' and options.graph_optimization_level == ort.GraphOptimizationLevel.ORT_DISABLE_ALL,
+          'Unexpected CPU reference runtime')
+  with os.fdopen(os.memfd_create('nexo-cpu', os.MFD_CLOEXEC), 'rb') as stream:
+    path = Path(f'/proc/self/fd/{stream.fileno()}')
+    options.optimized_model_filepath = str(path)
+    session = ort.InferenceSession(str(original), sess_options=options, providers=['CPUExecutionProvider'])
+    require(session.get_providers() == ['CPUExecutionProvider'], 'Expected CPU-only export')
+    for batch in samples.values():
+      for feeds, cpu, digest, _ in batch:
+        outputs = snapshot({'outputs': session.run(['outputs'], feeds)[0]})
+        require(outputs.tobytes() == cpu.tobytes() and model_accuracy.input_digest(feeds) == digest, 'CPU export changed reference')
+    del session
+    require(0 < path.stat().st_size <= 128 << 20, 'Invalid CPU export size')
+    model = onnx.load(path, load_external_data=False)
+    require(not any(v.external_data for v in model.graph.initializer), 'External CPU weights')
+    return model
+
+
+def cpu_observers(model, extra):
+  import onnx
+  from jetlink.onnx_patch import _static_info
+  nodes = {v: n for n in model.graph.node for v in n.output}
+  require([v.name for v in model.graph.output] == ['outputs'] and [v['name'] for v in extra] == list(CPU_TAPS), 'CPU trace contract')
+  names = []
+  for key in CPU_TAPS:
+    # ORT may retain both a promoted operator output and its downcast. Observe the producer.
+    promoted = 'InsertedPrecisionFreeCast_' + key
+    names.append(promoted if promoted in nodes and nodes[promoted].op_type != 'Cast' else key)
+  require(all(name in nodes for name in names), 'Missing CPU execution operand')
+  conv = nodes[names[1]]
+  require(conv.op_type == 'Conv' and conv.input[0] in (CPU_TAPS[0], 'InsertedPrecisionFreeCast_' + CPU_TAPS[0]), 'Unexpected Conv input')
+  names[0] = conv.input[0]
+  dims, types = _static_info(model, set(names))
+  bits = []
+  for name, item in zip(names, extra, strict=True):
+    require(name in nodes and dims.get(name) == tuple(item['shape']) and types.get(name) in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16),
+            'Unexpected CPU operand: ' + name)
+    bits.append(32 if types[name] == onnx.TensorProto.FLOAT else 16)
+    model.graph.output.append(onnx.helper.make_tensor_value_info(name, types[name], dims[name]))
+  return model.SerializeToString(), names, bits
+
+
+def first_conv(model):
+  """Independent FP64 evaluation of every position in the first convolution with the observed input."""
+  import numpy as np
+  import onnx
+  node, = (n for n in model.graph.node if CPU_TAPS[1] in n.output)
+  attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+  require(node.op_type == 'Conv' and node.input[0] == CPU_TAPS[0] and attrs == dict(group=1, pads=[1]*4, strides=[2, 2],
+          dilations=[1, 1], auto_pad=b'NOTSET'), 'Changed stem convolution')
+  weights = {p.name: p for p in model.graph.initializer}
+  w, b = (onnx.numpy_helper.to_array(weights[k]).astype(np.float64) for k in node.input[1:])
+  require(w.shape == (64, 24, 3, 3) and b.shape == (64,), 'Changed stem weights')
+
+  def evaluate(data):
+    require(data.shape == (1, 24, 128, 256), 'Changed stem shape')
+    padded = np.pad(data[0].astype(np.float64), ((0, 0), (1, 1), (1, 1)))
+    patches = np.lib.stride_tricks.sliding_window_view(padded, (3, 3), axis=(1, 2))[:, ::2, ::2]
+    cols = patches.transpose(0, 3, 4, 1, 2).reshape(216, -1)
+    result = (w.reshape(64, 216) @ cols + b[:, None]).reshape(1, 64, 64, 128)
+    require(np.isfinite(result).all(), 'Invalid stem replay')
+    return result
+  return evaluate
+
+
+def cpu_trace_trial(spec, contract, original, graph, progress):
+  from contextlib import ExitStack
+  import numpy as np
+  import onnx
+  from openpilot.tools.jetson import model_accuracy, onnx_contract
+  with ExitStack() as stack:
+    cpu, wide = cpu_references(stack, original, graph, progress)
+    samples, _ = l2_references(spec, contract, cpu, wide, keep_candidate=True)
+    options = cpu.session.get_session_options()
+  progress['phase'] = 'cpu_execution_graph'
+  model = onnx.load(graph)
+  data, extra = layer_graph(model, True, cpu_trace=True)
+  require(hashlib.sha256(data).hexdigest() == CPU_TRACE_SHA, 'Changed FP32 control')
+  replay = first_conv(model)
+  del model
+  native, names, bits = cpu_observers(cpu_execution_graph(original, options, samples), extra)
+  rows = {key: {} for key in samples}
+  report = dict(status='cpu_trace_rejected', engine_built=False, numerical_equivalence_verified=False, cases=8,
+                columns=list(LAYER_COLUMNS), rows=rows, total_cpu_sessions=5, taps=list(CPU_TAPS), native_bits=bits,
+                observed_sha256=hashlib.sha256(native).hexdigest(), graph_sha256=CPU_TRACE_SHA)
+  peaks = [[0., 0.] for _ in CPU_TAPS]
+  errors = dict.fromkeys(CPU_CONV, 0.)
+  with ExitStack() as stack:
+    traced, traced_wide = cpu_references(stack, stack.enter_context(sealed_file(native)), stack.enter_context(sealed_file(data)), progress)
+    report['cpu_runtime'] = progress['cpu_runtime']
+    progress['phase'] = 'cpu_trace_control'
+    shapes = {'outputs': (1, 2576), **{k: v['shape'] for k, v in zip(names, extra, strict=True)}}
+    types = {'outputs': np.float16, **{k: np.float16 if v == 16 else np.float32 for k, v in zip(names, bits, strict=True)}}
+    for key, batch in samples.items():
+      for feeds, cpu_out, digest, wide_out in batch:
+        x, y = traced.run(feeds), traced_wide.run(feeds)
+        require(model_accuracy.input_digest(feeds) == digest, 'Changed CPU trace inputs')
+        onnx_contract.validate_outputs(x, shapes, types)
+        check_layers(y, extra, np.float32)
+        layer_row(rows[key], 'native_control', x['outputs'][0], cpu_out)
+        layer_row(rows[key], 'wide_control', y['outputs'][0], wide_out)
+        layer_row(rows[key], 'wide_vs_original', wide_out, cpu_out)
+        if x['outputs'].tobytes() != cpu_out.tobytes() or y['outputs'].tobytes() != wide_out.tobytes():
+          require(not (np.array_equal(x['outputs'][0], cpu_out) and np.array_equal(y['outputs'][0], wide_out)),
+                  'Changed signed zero in CPU control')
+          continue
+        observed = {tap: x[name] for tap, name in zip(CPU_TAPS, names, strict=True)}
+        layer_errors(peaks, observed, y, CPU_TAPS)
+        a, b = replay(observed[CPU_TAPS[0]]), replay(y[CPU_TAPS[0]])
+        for label, delta in zip(CPU_CONV, (a - observed[CPU_TAPS[1]], b - y[CPU_TAPS[1]], a - b), strict=True):
+          errors[label] = max(errors[label], float(np.max(np.abs(delta))))
+  if not any(any(row[k]) for row in rows.values() for k in ('native_control', 'wide_control')):
+    report.update(status='cpu_trace_measured', first_conv_max=errors, cpu_delta=peaks)
+  return report
+
+
+GROUP_BIAS = 'group_bias'
+CPU_MODES = (CPU_TRACE, GROUP_BIAS)
+# Reverse graph order allows insertions without disturbing earlier nodes.
+GROUPS = (('vision/add_9', 'vision/conv2d_47', 256), ('vision/add_3', 'vision/conv2d_21', 128),
+          ('vision/add_1', 'vision/conv2d_11', 64))
+GROUP_HASHES = ('bfc073ad02a1751251e51a9d9dc67ec29868303c8366ca39463c36900359fb60',
+                'f4c28729e79dcf81378d8404b4cfad33b5ae49a5d9bba29e787925de5fca2c91')
+BIAS_CHECKS = ('original_vs_repeated', 'original_vs_declared', 'expanded_vs_declared')
+
+
+def group_graph(model, expand):
+  """On a private ORT graph only, give each output its own input channel and unchanged kernel and bias."""
+  import copy
+  import numpy as np
+  import onnx
+  graph = copy.deepcopy(model) if expand else model
+  g = graph.graph
+  positions = {y: i for i, n in enumerate(g.node) for y in n.output}
+  require([v.name for v in g.output] == ['outputs'], 'Unexpected group output')
+  for source, target, channels in GROUPS:
+    i = positions[target]
+    n = g.node[i]
+    attrs = {a.name: onnx.helper.get_attribute_value(a) for a in n.attribute}
+    require(n.op_type == 'Conv' and not n.domain and len(n.input) == 3 and n.input[0] == source
+            and attrs == dict(group=channels, pads=[3]*4, auto_pad=b'NOTSET', strides=[2, 2], dilations=[1, 1]),
+            'Unexpected group convolution: ' + target)
+    if expand:
+      prefix = target + '_expand'
+      index = prefix + '_index'
+      g.initializer.append(onnx.numpy_helper.from_array(np.repeat(np.arange(channels, dtype=np.int64), 2), index))
+      next(a for a in n.attribute if a.name == 'group').i = 2 * channels
+      n.input[0] = prefix
+      g.node.insert(i, onnx.helper.make_node('Gather', [source, index], [prefix], axis=1))
+  info = {v.name: v for v in onnx.shape_inference.infer_shapes(graph).graph.value_info}
+  shapes = {'outputs': (1, 2576)}
+  for source, target, channels in GROUPS:
+    for key, c in ((source, channels), (target, 2 * channels)):
+      tt = info[key].type.tensor_type
+      shapes[key] = (1, c, 2048 // c, 4096 // c)
+      require(tt.elem_type == onnx.TensorProto.FLOAT16 and tuple(d.dim_value for d in tt.shape.dim) == shapes[key],
+              'Unexpected ARM FP16 tensor: ' + key)
+      g.output.append(info[key])
+  onnx.checker.check_model(graph, full_check=True)
+  data = graph.SerializeToString()
+  require(hashlib.sha256(data).hexdigest() == GROUP_HASHES[int(expand)], 'Changed ARM execution graph')
+  return data, shapes
+
+
+def group_replay(x, weight, bias):
+  """Replay bias-first 7x7 FMA, rounding once per tap to half. Inputs are the actual FP16 operands."""
+  import numpy as np
+  c = x.shape[1]
+  require(x.shape == (1, c, 2048 // c, 4096 // c) and weight.shape == (2*c, 1, 7, 7) and bias.shape == (2*c,)
+          and all(v.dtype == np.float16 and np.isfinite(v).all() for v in (x, weight, bias)), 'Invalid group operands')
+  padded = np.pad(x[0].astype(np.float64), ((0, 0), (3, 3), (3, 3)))[:, None]
+  w = weight.reshape(c, 2, 7, 7).astype(np.float64)
+  y = bias.reshape(c, 2, 1, 1).astype(np.float64)
+  with np.errstate(over='raise', invalid='raise'):
+    for row in range(7):
+      for col in range(7):
+        patch = padded[:, :, row:row+x.shape[2]:2, col:col+x.shape[3]:2]
+        y = (y + patch * w[:, :, row, col, None, None]).astype(np.float16).astype(np.float64)
+  return y.reshape(1, 2*c, x.shape[2]//2, x.shape[3]//2)
+
+
+def group_errors(checks, weights, native, expanded):
+  import numpy as np
+  for source, target, channels in GROUPS:
+    w, b = weights[target]
+    repeated = np.tile(b[:2], channels)
+    for label, values, offset in zip(BIAS_CHECKS, (native, native, expanded), (repeated, b, b), strict=True):
+      delta = np.abs(group_replay(values[source], w, offset) - values[target])
+      stat = checks[target][label]
+      stat[0] += int(np.count_nonzero(delta))
+      stat[1] = max(stat[1], float(delta.max()))
+
+
+def group_trial(spec, contract, original, graph, progress):
+  from contextlib import ExitStack
+  import numpy as np
+  import onnx
+  from openpilot.tools.jetson import model_accuracy, onnx_contract
+  with ExitStack() as stack:
+    cpu, wide = cpu_references(stack, original, graph, progress)
+    samples, _ = l2_references(spec, contract, cpu, wide, keep_candidate=True)
+    options = cpu.session.get_session_options()
+  progress['phase'] = 'group_graph'
+  model = cpu_execution_graph(original, options, samples)
+  expanded, shapes = group_graph(model, True)
+  control, meta = group_graph(model, False)
+  require(meta == shapes, 'Group trace shapes changed')
+  params = {v.name: v for v in model.graph.initializer}
+  nodes = {v: n for n in model.graph.node for v in n.output}
+  weights = {k: tuple(onnx.numpy_helper.to_array(params[v]).copy() for v in nodes[k].input[1:]) for _, k, _ in GROUPS}
+  del nodes, params, model
+  checks = {k: {label: [0, 0.] for label in BIAS_CHECKS} for _, k, _ in GROUPS}
+  rows = {key: {} for key in samples}
+  with ExitStack() as stack:
+    a, b = cpu_references(stack, stack.enter_context(sealed_file(control)), stack.enter_context(sealed_file(expanded)), progress)
+    progress['phase'] = 'group_compare'
+    for key, batch in samples.items():
+      for feeds, baseline, digest, wide_out in batch:
+        native, trial = a.run(feeds), b.run(feeds)
+        for v in (native, trial):
+          onnx_contract.validate_outputs(v, shapes, dict.fromkeys(shapes, np.float16))
+        require(native['outputs'].tobytes() == baseline.tobytes(), 'Group instrumentation changed reference')
+        require(native[GROUPS[-1][0]].tobytes() == trial[GROUPS[-1][0]].tobytes(), 'Group entry changed')
+        require(model_accuracy.input_digest(feeds) == digest, 'Changed group inputs')
+        group_errors(checks, weights, native, trial)
+        layer_row(rows[key], 'wide_vs_original', wide_out, baseline)
+        layer_row(rows[key], 'expanded_vs_original', trial['outputs'][0], baseline)
+        layer_row(rows[key], 'expanded_vs_wide', trial['outputs'][0], wide_out)
+  return dict(status='group_bias_measured', engine_built=False, numerical_equivalence_verified=False, cases=8,
+              columns=list(LAYER_COLUMNS), rows=rows, total_cpu_sessions=5, cpu_runtime=progress['cpu_runtime'],
+              graph_hashes=list(GROUP_HASHES), group_checks=checks)
+
+
+def l2_plan(data, trt, build, progress):
+  return bench_plan(data, trt, build, progress, layers=False)
+
+
+def bench_plan(data, trt, build, progress, *, layers, split=False, full=False, pooled=False, cadence=False):
+  from openpilot.tools.jetson.nexo_n16_trt_memory import _BoundedBuilder
+  require((not split or layers) and (not full or split), 'Split requires layer profile')
+  require(not pooled or (layers and not split), 'Invalid pooled profile')
+  require(not cadence or pooled, 'Invalid cadence profile')
+  pin = STAGE_SHA if cadence else POOL_SHA if pooled else ALL_SHA if full else SPLIT_SHA if split else LAYER_SHAS[1] if layers else L2_SHA
+  require(hashlib.sha256(data).hexdigest() == pin and trt.__version__ == '10.3.0' and build.network_flags() == 0,
+          'Unexpected parser input or runtime')
+  logger = trt.Logger(trt.Logger.WARNING)
+  trt.init_libnvinfer_plugins(logger, '')
+  builder = _BoundedBuilder(trt.Builder(logger), trt, 1024 << 20)
+  network = builder.create_network(build.network_flags())
+  parser = trt.OnnxParser(network, logger)
+  require(parser.parse(data), 'TensorRT parse failed')
+  config = builder.create_builder_config()
+  build.configure_precision(config, not layers)
+  if layers:
+    config.clear_flag(trt.BuilderFlag.TF32)
+    require(not config.get_flag(trt.BuilderFlag.TF32), 'TF32 active')
+  level = 3 if layers else 5
+  config.builder_optimization_level = level
+  pool = trt.MemoryPoolType.WORKSPACE
+  config.set_memory_pool_limit(pool, 2510951219)
+  require(config.get_flag(trt.BuilderFlag.FP16) == (not layers) and config.builder_optimization_level == level
+          and config.get_memory_pool_limit(pool) == 2510951219, 'Builder profile rejected')
+  if not layers:
+    progress['phase'] = 'l2_precision'
+    constrain_l2(network, config, trt)
+  progress['phase'] = 'layer_build' if layers else 'l2_build'
+  plan = builder.build_serialized_network(network, config)
+  require(plan is not None, 'TensorRT build failed')
+  progress['engine_built'] = True
+  require(0 < memoryview(plan).nbytes <= 256 << 20, 'Unexpected plan size')
+  return bytes(plan)
+
+
+def l2_references(spec, contract, original, adapted, *, keep_candidate=False):
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  samples = {}
+  errors = {}
+  for key, pulse, pin in (('stress', 0, INPUTS_SHA), ('edge', 2, EDGE_SHA)):
+    inputs, outputs = hashlib.sha256(), hashlib.sha256()
+    samples[key] = []
+    for i in range(8):
+      feeds = pulse_controls(spec, accuracy.feeds_for_case(contract, i), i)[pulse]
+      digest = accuracy.input_digest(feeds)
+      cpu = snapshot(original.run(feeds))
+      wide = snapshot(adapted.run(feeds))
+      require(accuracy.input_digest(feeds) == digest, 'Modified L2 input')
+      inputs.update(digest.encode())
+      outputs.update(cpu.tobytes())
+      errors[key] = max(errors.get(key, 0.), float(np.max(np.abs(cpu.astype(np.float64) - wide))))
+      samples[key].append((feeds, cpu, digest, wide) if keep_candidate else (feeds, cpu, digest))
+    require(inputs.hexdigest() == pin and outputs.hexdigest() == L2_BASELINES[key], 'Changed Jetson baseline: ' + key)
+  return samples, errors
+
+
+def l2_measure(engine, samples):
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  groups = {'direct': (0, 117), 'normalized': (117, 1064), 'hidden': (1064, 1576),
+            'plan': (1576, 2566), 'desire_pad': (2566, 2576)}
+  rows = {}
+  for key, batch in samples.items():
+    row = rows[key] = dict(over_limit=0, gpu_l2=[], case_max=[])
+    for feeds, cpu, digest in batch:
+      gpu = plain_sample(engine, feeds)
+      require(np.array_equal(gpu, plain_sample(engine, feeds)) and accuracy.input_digest(feeds) == digest,
+              'Unstable L2 replay or input')
+      delta = np.abs(gpu.astype(np.float64) - cpu)
+      row['gpu_l2'].append(round(float(np.linalg.norm(gpu[1064:1576].astype(np.float64))), 7))
+      row['case_max'].append(float(delta.max()))
+      row['over_limit'] += int(np.count_nonzero(delta > LIMIT))
+      for name, (lo, hi) in groups.items():
+        row[name] = max(row.get(name, 0.), float(delta[lo:hi].max()))
+  return rows
+
+
+def l2_trial(spec, pair, original, data, trt, build, checked, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import engine_candidates, trt_observation
+  require(hashlib.sha256(data).hexdigest() == L2_SHA, 'Unexpected L2 candidate hash')
+  progress['engine_built'] = False
+  with ExitStack() as stack:
+    graph = stack.enter_context(sealed_file(data))
+    cpu, adapted = cpu_references(stack, original, graph, progress)
+    progress['phase'] = 'l2_cpu'
+    samples, errors = l2_references(spec, pair['original'], cpu, adapted)
+  report = dict(status='l2_cpu_rejected', cases=8, cpu_max=errors, graph_sha256=L2_SHA, cpu_runtime=progress['cpu_runtime'],
+                numerical_equivalence_verified=False, engine_built=False)
+  if max(errors.values()) > LIMIT:
+    return report
+  progress['phase'] = 'l2_parse'
+  plan = l2_plan(data, trt, build, progress)
+  progress['phase'] = 'l2_load'
+  with ExitStack() as stack:
+    path = stack.enter_context(sealed_file(plan))
+    gpu = checked(str(path))
+    stack.callback(trt_observation.verify_cleanup, gpu)
+    stack.callback(gpu.close)
+    engine_candidates.check_bindings(gpu, pair['candidate'])
+    progress['phase'] = 'l2_comparison'
+    rows = l2_measure(gpu, samples)
+    progress['phase'] = 'l2_cleanup'
+  report.update(status='l2_measured', engine_built=True, plan_sha256=hashlib.sha256(plan).hexdigest(), rows=rows)
+  return report
+
+
+def validate(release, progress, name=TRIAL, expected=None, *, trace=False):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import engine_candidates, onnx_contract, prepare_engine, trt_observation
+  progress['phase'] = 'archived_plan'
+  identity = artifacts(ROOT, name)
+  require(identity == expected if expected is not None else name == TRIAL, 'Experiment identity changed')
+  graph, plan, graph_sha, plan_sha = identity
+  progress['phase'] = 'native_model'
+  import onnx
+  from openpilot.tools.jetson.onnx_inputs import adapt
+  from jetlink.spec import spec_from_onnx
+  original = release / prepare_engine.MODEL
+  marker = engine_candidates.read_json(release / 'NEXO_RUNTIME.json')
+  require(prepare_engine.digest(original) == MODEL, 'Installed model mismatch')
+  spec = spec_from_onnx(str(original), frame_skip=4)
+  require(spec.to_dict() == marker['model'] and spec.output_slices['hidden_state'] == slice(1064, 1576)
+          and spec.packed_nelem == 524 and spec.feat_dim == 512, 'Native contract mismatch')
+  expected_graph = adapt(onnx.load(original))
+  # Preserve the original policy for both hybrid runs. fp32_compute makes a deep copy.
+  policy_graph = expected_graph if trace in (HYBRID, HEADS) else None
+  if name == FP32:
+    from openpilot.tools.jetson.engine_experiments import fp32_compute
+    expected_graph = fp32_compute(expected_graph)
+  require(hashlib.sha256(expected_graph.SerializeToString()).hexdigest() == graph_sha, 'Unexpected experiment graph')
+  if trace == L2:
+    require(name == TRIAL and plan_sha == LEVEL5_SHA, 'Expected retained level 5 baseline')
+    progress['phase'] = 'l2_graph'
+    data = l2_graph(expected_graph)
+  elif trace in (*LAYER_MODES, *CPU_MODES):
+    require(name == FP32 and plan_sha == FP32_SHA, 'Unexpected layer profile')
+  elif trace:
+    progress['phase'] = 'policy_reference'
+    before = sys.path.copy()
+    try:
+      if trace == HEADS:
+        require(name == FP32 and plan_sha == FP32_SHA, 'Unexpected head profile')
+        progress['phase'] = 'head_reference'
+        replay = head_reference(policy_graph, False), head_reference(expected_graph, True)
+      else:
+        replay = policy_reference(policy_graph, False) if trace == HYBRID else policy_reference(expected_graph, name == FP32)
+    finally:
+      sys.path[:] = before
+  del expected_graph, policy_graph
+  pair = onnx_contract.verify_pair(original, graph, MODEL, graph_sha)
+  if trace in CPU_MODES:
+    trial = group_trial if trace == GROUP_BIAS else cpu_trace_trial
+    result = trial(spec, pair['original'], original, graph, progress)
+    require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'CPU baseline changed')
+    return result
+  progress['phase'] = 'abi'
+  import tensorrt as trt
+  from jetlink.server.backends.trt import engine, build
+  prepare_engine.runtime_preflight(marker, sys.version_info[:2], platform.machine(), trt.__version__)
+  require(build.device_tag() == 'Orin-sm87', 'Device mismatch')
+  checked = trt_observation.engine_class(engine)
+  if trace in (POOL, CADENCE, USB):
+    args = spec, original, pair['original'], identity, engine, build, progress
+    result = pool_trial(*args) if trace == POOL else cadence_trial(*args, usb=trace == USB)
+    require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Pool baseline changed')
+    return result
+  if trace in LAYER_MODES:
+    result = layer_trial(spec, pair, original, identity, trt, build, checked, progress,
+                         fp32_only=trace == FP32_LAYERS, split=trace == SPLIT, full=trace == ALL_HEADS,
+                         vision=trace == VISION, policy=trace == POLICY_PRECISION, lines=trace == LINES)
+    require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Layer baseline changed')
+    return result
+  if trace == L2:
+    result = l2_trial(spec, pair, original, data, trt, build, checked, progress)
+    require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Baseline changed during L2 trial')
+    return result
+  with ExitStack() as stack:
+    cpu, adapted = cpu_references(stack, original, graph, progress)
+    progress['phase'] = 'gpu_load'
+    require(prepare_engine.digest(plan) == plan_sha, 'Plan changed')
+    gpu = checked(str(plan))
+    stack.callback(trt_observation.verify_cleanup, gpu)
+    stack.callback(gpu.close)
+    engine_candidates.check_bindings(gpu, pair['candidate'])
+    progress['phase'] = 'comparison'
+    if trace == HEADS:
+      progress['phase'] = HEADS
+      result, samples = head_cases(spec, gpu, cpu, adapted, pair['original'], replay), None
+    elif trace == HYBRID:
+      progress['phase'] = HYBRID
+      result, samples = hybrid_cases(spec, gpu, cpu, adapted, pair['original'], replay)
+    elif trace:
+      progress['phase'] = 'policy_trace'
+      result, samples = trace_cases(spec, gpu, cpu, adapted, pair['original'], replay)
+    elif expected is None:
+      result = screen(spec, gpu, cpu, adapted, pair['original'])
+    else:
+      samples = precision_samples(gpu, cpu, adapted, pair['original'])
+      result = dict(plan_sha256=plan_sha, graph_sha256=graph_sha, graph_captured=gpu.graph_exec is not None)
+    progress['phase'] = 'cleanup'
+  require(artifacts(ROOT, name) == identity and prepare_engine.digest(original) == MODEL, 'Artifact changed during validation')
+  if expected is not None:
+    return result, samples
+  return dict(result, plan_sha256=plan_sha, adapter_sha256=graph_sha, cpu_runtime=progress['cpu_runtime'])
+
+
+def failure(exc, phase):
+  message = str(exc)[:200] if isinstance(exc, (ValueError, RuntimeError, ModuleNotFoundError)) else type(exc).__name__
+  return dict(status='aborted', phase=phase, error=message)
+
+
+def worker(parent, release, out, compare):
+  from openpilot.tools.jetson.nexo_n16_candidate_supervisor import child_session
+  child_session(parent)
+  global USB_READY
+  if compare == USB:
+    USB_READY = os.dup(1)
+  os.dup2(2, 1)  # Preserve the SSH JSON channel even if a native library writes stdout.
+  os.nice(5)
+  os.environ.update(CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
+  progress = {'phase': 'imports'}
+  try:
+    if compare in (*LAYER_MODES, *CPU_MODES):
+      report = validate(release, progress, FP32, artifacts(ROOT, FP32), trace=compare)
+    elif compare == HEADS:
+      report = trace_heads(release, progress)
+    elif compare == L2:
+      report = validate(release, progress, trace=L2)
+    elif compare in (TRACE, HYBRID):
+      report = trace_policy(release, progress, hybrid=compare == HYBRID)
+    else:
+      report = compare_precision(release, progress) if compare else validate(release, progress)
+  except Exception as exc:
+    report = failure(exc, progress['phase'])
+    if compare in (L2, *CPU_MODES, *LAYER_MODES):
+      report['engine_built'] = progress.get('engine_built', False)
+    if compare in (VISION, POLICY_PRECISION, LINES) and 'vision_cpu_only' in progress:
+      report.update(vision_cpu_only=progress['vision_cpu_only'], numerical_equivalence_verified=False)
+    elif compare in LAYER_MODES and 'layer_cpu_only' in progress:
+      report.update(layer_cpu_only=progress['layer_cpu_only'], numerical_equivalence_verified=False)
+    if 'cpu_runtime' in progress:
+      report['cpu_runtime'] = progress['cpu_runtime']
+    if 'profile' in progress:
+      report['profile'] = progress['profile']
+  payload = json.dumps(report, allow_nan=False, separators=(',', ':')).encode()
+  require(len(payload) <= 4092, 'Oversized worker report')
+  out.send_bytes(payload)
+
+
+def reverse_offroad(live_port=None):
+  """Use the same Jetson-local identity as the NEXO display bench, without saving diagnostics."""
+  from openpilot.tools.jetson import ssh_preflight
+  identity = ROOT / 'cache/nexo-ai-ssh/id_ed25519'
+  require(identity.resolve() == identity and identity.is_file(), 'Reverse Offroad check: missing or linked bench identity')
+  reply = ssh_preflight.probe('comma@192.168.100.127', str(identity), live_port=live_port)
+  require(reply.get('ok') is True, 'Reverse Offroad check: ' + str(reply.get('code')))
+  require(reply.get('offroad_allowed') is True, 'Reverse Offroad check: Offroad or AI state denied')
+  port = reply['client']['port'] if live_port is None else live_port
+  require(type(port) is int and 1 <= port <= 65535, 'Invalid reverse SSH port')
+  return port
+
+
+# Bound the read-only preflight separately from the 480 s TensorRT supervisor.
+HEADROOM_LIMIT_S = 120
+MEMORY_FIELDS = ('MemAvailable', 'MemTotal', 'MemFree', 'AnonPages', 'Shmem', 'Cached', 'SReclaimable',
+                 'SUnreclaim', 'Unevictable', 'CmaTotal', 'CmaFree', 'SwapTotal', 'SwapFree')
+
+
+def take_research_lock(lock):
+  try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  except BlockingIOError as exc:
+    raise RuntimeError('Other research active') from exc
+
+
+def line_memory_snapshot():
+  # These views can overlap. Never add them to the Linux admission sample.
+  from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+  fields = MEMORY_FIELDS + ('NvMapMemUsed', 'NvMapMemFree', 'Slab', 'KernelStack', 'PageTables', 'Mlocked',
+                            'VmallocUsed', 'Dirty', 'Writeback', 'Buffers')
+  memory = meminfo_bytes(fields=fields)
+  row = dict(host={k + '_bytes': memory.get(k + '_bytes') for k in fields},
+             page_size_bytes=os.sysconf('SC_PAGE_SIZE'), root_cause_confirmed=False)
+  try:
+    from openpilot.tools.jetson import nexo_n16_driver_trace as driver
+    driver.observe_nvmap(row)
+    row['dma'] = driver.dma_inventory()
+  except (ImportError, AttributeError, OSError, ValueError):
+    row['driver_observation'] = 'unavailable'
+  return row
+
+
+def wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence, *, immediate=False):
+  """Wait once, without reserving the shared research lock or starting any worker."""
+  initial = supervisor.available()
+  target = supervisor.START_MIN
+  evidence.update(initial_available_bytes=initial, start_reserve_bytes=target, runtime_floor_bytes=supervisor.RUNTIME_FLOOR,
+                  shortfall_bytes=max(0, target - initial), elapsed_s=0, status='ready')
+  if initial >= target:
+    return
+  evidence['status'] = 'blocked_memory_runtime_floor'
+  require(initial >= supervisor.RUNTIME_FLOOR, 'Below existing runtime memory floor')
+  if immediate:
+    evidence.update(status='blocked_memory_start_reserve', wait_budget_s=0, samples=1)
+    raise RuntimeError(evidence['status'])
+  evidence['status'] = 'waiting'
+  evidence['initial_shortfall_bytes'] = target - initial
+  require(0 < supervisor.MAX_WAIT_S <= HEADROOM_LIMIT_S, 'Unexpected wait budget')
+  fcntl.flock(lock, fcntl.LOCK_UN)
+  def refresh():
+    return unchanged() and reverse_offroad(port) == port
+  def read_memory():
+    from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+    return meminfo_bytes(fields=MEMORY_FIELDS)
+  def progress(message):
+    print(message.replace('N16 entry', 'NEXO bench'), file=sys.stderr, flush=True)
+  lease = supervisor.GuardLease(refresh)
+  try:
+    lease.start()
+    result = supervisor.wait_for_headroom(lease.allowed, unchanged, disk_ok, read=read_memory, on_progress=progress)
+    evidence.update({k: result[k] for k in ('status', 'wait_budget_s', 'elapsed_s', 'samples', 'minimum_available_bytes',
+                                             'maximum_available_bytes', 'stable_samples_required', 'longest_stable_samples')})
+    last = result['last_sample'].get('MemAvailable_bytes')
+    if type(last) is int and last > 0:
+      evidence.update(last_available_bytes=last, shortfall_bytes=max(0, target - last))
+    # Only aggregate counters. Never add cache, swap or driver pools to MemAvailable.
+    if result['status'] != 'entry_headroom_observed':
+      for key in ('first_sample', 'last_sample'):
+        evidence[key] = {k: v for k, v in result[key].items() if type(v) is int and v >= 0}
+      raise RuntimeError(result['status'])
+    require(lease.allowed() and unchanged() and disk_ok(), 'Entry guard changed during memory wait')
+  finally:
+    require(lease.close(), 'Memory wait guard did not close')
+  # Another trial may have acquired the lock while we waited. Never queue behind it.
+  take_research_lock(lock)
+  require(unchanged() and disk_ok(), 'Entry guard changed after memory wait')
+
+
+def watch(release, config, config_bytes, lock, compare=False):
+  from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
+  from openpilot.tools.jetson.carrot_external_stage import protected_data
+  from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import VENDOR, blob_id, read_bounded
+  def unchanged():
+    return (not select.select([0], [], [], 0)[0] and (ROOT / 'current').resolve() == release and config.read_bytes() == config_bytes
+            and os.path.samestat(os.fstat(lock.fileno()), os.stat(lock.name, follow_symlinks=False)))
+  def disk_ok():
+    return shutil.disk_usage(ROOT).free >= supervisor.DISK_FLOOR
+  def verify_install():
+    protected_data(ROOT)
+    verify_whole_vendor(release)
+    for name, blob in (('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
+                       ('spec.py', '97e6f48449b34fb8527df20ca5cb4b72f4520221')):
+      require(blob_id(read_bounded(release / VENDOR / name)) == blob, 'Unexpected Carrot queue or contract source')
+  verify_install()
+  port = reverse_offroad()
+  first_check = time.monotonic()
+  evidence = {}
+  resident = compare in (RESIDENT, MAPPED, NATIVE_USB)
+  immediate = not resident and compare == LINES_NOW
+  if immediate:
+    compare = LINES
+  if resident:
+    require(unchanged() and disk_ok(), 'Resident preflight denied')
+    before = resident_memory()
+    if before['available_bytes'] < RESIDENT_MIN:
+      return dict(status='aborted', phase='resident_entry', error='Resident start reserve unavailable',
+                  resident_memory=dict(before_worker=before, start_reserve_bytes=RESIDENT_MIN))
+    require(reverse_offroad(port) == port, 'Resident reverse guard lost')
+    first_check = time.monotonic()
+  elif compare in (*RESERVE_MODES, *CPU_MODES):
+    try:
+      require(unchanged() and disk_ok(), 'Memory preflight guard denied')
+      if immediate:
+        evidence['before'] = line_memory_snapshot()
+        require(unchanged() and disk_ok(), 'Memory observation guard denied')
+      wait_for_all_heads(supervisor, lock, port, unchanged, disk_ok, evidence, immediate=immediate)
+      if evidence['status'] == 'entry_headroom_observed':
+        verify_install()
+        require(reverse_offroad(port) == port and unchanged() and disk_ok(), 'Final memory guard denied')
+        first_check = time.monotonic()
+        current = supervisor.available()
+        evidence.update(rechecked_available_bytes=current, shortfall_bytes=max(0, supervisor.START_MIN - current))
+        require(current >= supervisor.START_MIN, 'Start reserve lost after memory wait')
+    except Exception as exc:
+      if not evidence.get('status', '').startswith('blocked_'):
+        evidence['status'] = 'blocked_recheck'
+      return dict(failure(exc, 'memory_admission'), engine_built=False, numerical_equivalence_verified=False,
+                  memory_admission=evidence)
+  else:
+    available = supervisor.available()
+    require(available >= supervisor.START_MIN, f'Available bytes {available}, start reserve {supervisor.START_MIN}')
+  refresh_error = None
+  def refresh():
+    nonlocal refresh_error
+    if lease.thread is None:
+      return time.monotonic() - first_check < 2
+    try:
+      reverse_offroad(port)
+      return True
+    except Exception as exc:
+      refresh_error = exc
+      return False
+  lease = supervisor.GuardLease(refresh)
+  # Fork the single-threaded, CUDA-free supervisor before starting its SSH refresh thread.
+  require(len(os.listdir('/proc/self/task')) == 1 and 'tensorrt' not in sys.modules, 'Clean supervisor required')
+  context = multiprocessing.get_context('fork')
+  rx, tx = context.Pipe(duplex=False)
+  child = context.Process(target=resident_worker if resident else worker, args=(os.getpid(), release, tx, compare))
+  def check():
+    if not unchanged():
+      return False
+    if child.pid is None:
+      return time.monotonic() - first_check < 2
+    if lease.thread is None:
+      lease.start()
+    return lease.allowed()
+  with rx, tx:
+    try:
+      if resident:
+        monitor = monitor_resident(supervisor, child, check, disk_ok, native_usb=compare == NATIVE_USB)
+      else:
+        monitor = supervisor.supervise(child, check, supervisor.available, disk_ok, MODEL, TRIAL, timeout=480)
+      require(check() and rx.poll(1), 'Offroad check or result unavailable')
+      data = rx.recv_bytes(4096)
+      if JETLINK_PANEL:
+        import zlib
+        decoder = zlib.decompressobj()
+        data = decoder.decompress(data, 8193)
+        require(decoder.eof and not decoder.unused_data and len(data) <= 8192, 'Invalid panel report')
+      result = json.loads(data)
+    finally:
+      require(lease.close(), 'Offroad monitor did not close')
+      if refresh_error is not None:
+        raise refresh_error
+  reverse_offroad(port)
+  require((ROOT / 'current').resolve() == release and config.read_bytes() == config_bytes,
+          'Final Offroad or installation check failed')
+  if resident:
+    require(unchanged() and disk_ok(), 'Resident final guard denied')
+    result['resident_memory'] = dict(monitor, before_worker=before, after_worker=resident_memory())
+    require(unchanged() and disk_ok(), 'Resident observation guard lost')
+  if immediate:
+    evidence['after_worker'] = line_memory_snapshot()
+    evidence['worker_start_bytes'] = monitor['initial_available_bytes']
+  if evidence:
+    result['memory_admission'] = evidence
+  return dict(result, minimum_available_bytes=monitor['minimum_available_bytes'])
+
+
+def host(compare=False):
+  require(Path('/etc/nv_tegra_release').is_file(), 'Jetson required')
+  release = (ROOT / 'current').resolve(strict=True)
+  sys.path[:0] = [str(release), str(release / 'carrot-server/third_party/jetlink')]
+  config = ROOT / 'updates/nexo-ncm.json'
+  original = config.read_bytes()
+  settings = json.loads(original)
+  require(settings.get('display_only') is True and settings.get('transport') == 'ncm-tcp'
+          and settings.get('model_sha256') == MODEL, 'Protected native Display Only required')
+  cache = ROOT / 'cache'
+  require(not cache.is_symlink() and cache.stat().st_dev == ROOT.stat().st_dev, 'Unsafe cache')
+  def open_lock(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+  with open(cache / 'nexo-engine-preparation.lock', 'rb', opener=open_lock) as lock:
+    require(stat.S_ISREG(os.fstat(lock.fileno()).st_mode) and not Path(lock.name).is_symlink(), 'Invalid shared lock')
+    take_research_lock(lock)
+    return watch(release, config, original, lock, compare)
+
+
+def host_main(compare):
+  try:
+    result = host(compare)
+  except Exception as exc:
+    result = failure(exc, 'preflight_or_monitor')
+  print(json.dumps(result, allow_nan=False))
+
+
+# Comma-only report readers follow. Do not include them in the SSH command.
+def verify_hybrid(row):
+  def valid(value):
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+  metrics = ('gpu_max', 'hybrid_max', 'vision', 'hidden', 'own_vision', 'own_hidden', 'gpu_policy',
+             'hybrid_policy', 'hybrid_plan', 'control', 'policy_median_ms')
+  require(all(valid(row.get(k)) for k in metrics) and row['hybrid_plan'] <= row['hybrid_policy'], 'Invalid hybrid metrics')
+  for key in ('original_l2', 'candidate_l2', 'gpu_l2'):
+    values = row.get(key)
+    require(isinstance(values, list) and len(values) == 8 and all(valid(v) for v in values), 'Invalid hidden norms')
+  for key in ('cpu_slots', 'gpu_slots'):
+    slots = row.get(key)
+    require(isinstance(slots, list) and all(type(i) is int and 0 <= i < HISTORY_SLOTS for i in slots)
+            and slots == sorted(set(slots)), 'Invalid history positions')
+  for k in ('gpu', 'hybrid'):
+    count = row.get(k + '_over_limit')
+    peak = row[k + '_max']
+    require(type(count) is int and 0 <= count <= 8 * 2576 and (count > 0) == (peak > LIMIT)
+            and peak == max(row['vision'], row['hidden'], row[k + '_policy']), 'Invalid hybrid totals')
+
+
+def verify_l2(result):
+  def valid(value):
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+  errors = result.get('cpu_max', {})
+  require(result.get('graph_sha256') == L2_SHA and result.get('cases') == 8
+          and result.get('numerical_equivalence_verified') is False and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
+          and set(errors) == set(L2_BASELINES) and all(valid(v) for v in errors.values()), 'Invalid L2 CPU evidence')
+  if max(errors.values()) > LIMIT:
+    require(result.get('status') == 'l2_cpu_rejected' and result.get('engine_built') is False
+            and 'rows' not in result and 'plan_sha256' not in result, 'L2 CPU gate failed')
+    return result
+  digest = result.get('plan_sha256')
+  require(result.get('status') == 'l2_measured' and result.get('engine_built') is True
+          and isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest)
+          and set(result.get('rows', {})) == set(L2_BASELINES), 'Incomplete L2 report')
+  for row in result['rows'].values():
+    for key in ('gpu_l2', 'case_max'):
+      values = row.get(key)
+      require(isinstance(values, list) and len(values) == 8 and all(valid(v) for v in values), 'Invalid L2 samples')
+    maxima = [row.get(k) for k in ('direct', 'normalized', 'hidden', 'plan', 'desire_pad')]
+    count = row.get('over_limit')
+    failed = sum(x > LIMIT for x in row['case_max'])
+    require(all(valid(v) for v in maxima) and max(maxima) == max(row['case_max'])
+            and type(count) is int and failed <= count <= failed * 2576, 'Invalid L2 totals')
+  return result
+
+
+def verify_cpu_trace(result):
+  measured = result.get('status') == 'cpu_trace_measured'
+  runtime, bits = result.get('cpu_runtime', {}), result.get('native_bits')
+  digest = result.get('observed_sha256')
+  require((measured or result.get('status') == 'cpu_trace_rejected') and result.get('engine_built') is False
+          and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
+          and result.get('total_cpu_sessions') == 5 and runtime.get('cpu_sessions') == 2 and runtime.get('version') == '1.23.2'
+          and result.get('graph_sha256') == CPU_TRACE_SHA and isinstance(digest, str) and len(digest) == 64
+          and all(c in '0123456789abcdef' for c in digest) and result.get('columns') == list(LAYER_COLUMNS)
+          and result.get('taps') == list(CPU_TAPS) and isinstance(bits, list) and len(bits) == len(CPU_TAPS)
+          and all(type(b) is int and b in (16, 32) for b in bits)
+          and set(result.get('rows', {})) == set(L2_BASELINES), 'Incomplete CPU trace')
+  changed = False
+  for row in result['rows'].values():
+    require(set(row) == {'native_control', 'wide_control', 'wide_vs_original'}, 'Missing CPU trace controls')
+    for values in row.values():
+      check_layer_row(values)
+    changed |= any(row['native_control']) or any(row['wide_control'])
+  require(changed != measured, 'Invalid CPU trace gate')
+  if measured:
+    peaks = result.get('cpu_delta')
+    require(isinstance(peaks, list) and len(peaks) == len(CPU_TAPS) and
+            all(isinstance(p, list) and len(p) == 2 and all(valid_peak(v) for v in p) and p[1] <= p[0] for p in peaks),
+            'Invalid CPU trace peaks')
+    conv = result.get('first_conv_max', {})
+    require(set(conv) == set(CPU_CONV) and all(valid_peak(v) for v in conv.values()), 'Invalid CPU convolution replay')
+  else:
+    require('first_conv_max' not in result and 'cpu_delta' not in result, 'Rejected CPU measurements')
+  return result
+
+
+def verify_groups(result):
+  runtime = result.get('cpu_runtime', {})
+  checks = result.get('group_checks', {})
+  require(result.get('status') == 'group_bias_measured' and result.get('engine_built') is False
+          and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
+          and runtime.get('cpu_sessions') == 2 and runtime.get('arch') == 'aarch64' and runtime.get('version') == '1.23.2'
+          and result.get('total_cpu_sessions') == 5 and result.get('graph_hashes') == list(GROUP_HASHES)
+          and result.get('columns') == list(LAYER_COLUMNS) and set(result.get('rows', {})) == set(L2_BASELINES)
+          and set(checks) == {k for _, k, _ in GROUPS}, 'Incomplete group comparison')
+  for _, k, channels in GROUPS:
+    require(set(checks[k]) == set(BIAS_CHECKS), 'Missing group replay')
+    for row in checks[k].values():
+      require(isinstance(row, list) and len(row) == 2 and type(row[0]) is int and 0 <= row[0] <= 16*2*channels*(1024//channels)*(2048//channels)
+              and valid_peak(row[1]) and row[1] <= 131008 and (row[0] == 0) == (row[1] == 0), 'Invalid group replay')
+  for row in result['rows'].values():
+    require(set(row) == {'wide_vs_original', 'expanded_vs_original', 'expanded_vs_wide'}, 'Missing group control')
+    for values in row.values():
+      check_layer_row(values)
+  return result
+
+
+def verify_vision(result, *, policy=False):
+  prefix = 'policy_precision' if policy else 'vision'
+  built = result.get('status') == prefix + '_measured'
+  cpu, gpu = (POLICY_CPU, POLICY_GPU) if policy else (VISION_CPU, VISION_GPU)
+  runtime = result.get('cpu_runtime', {})
+  require((built or result.get('status') == prefix + '_cpu_rejected') and result.get('engine_built') is built
+          and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
+          and result.get('total_cpu_sessions') == (9 if policy else 7) and runtime.get('cpu_sessions') == 2
+          and runtime.get('arch') == 'aarch64' and runtime.get('version') == '1.23.2'
+          and result.get('graph_sha256') == ALL_SHA and result.get('archive_sha256') == FP32_SHA
+          and result.get('vision_hashes') == list(VISION_HASHES) and result.get('columns') == list(LAYER_COLUMNS)
+          and set(result.get('rows', {})) == set(L2_BASELINES), 'Incomplete vision comparison')
+  if policy:
+    require(result.get('policy_hashes') == list(POLICY_HASHES), 'Missing policy graphs')
+    if built:
+      ms = result.get('policy_cpu_ms')
+      require(isinstance(ms, list) and len(ms) == 3 and all(valid_peak(v) for v in ms)
+              and 0 < ms[0] <= ms[1] <= ms[2] <= 480000, 'Invalid policy latency')
+  if not (policy and built):
+    require('policy_cpu_ms' not in result, 'Unexpected policy latency')
+  steps = result.get('over_by_slice_and_adjacent', {})
+  require(set(steps) == set(L2_BASELINES), 'Missing FP16 counts')
+  for key, row in result['rows'].items():
+    require(set(row) == set(cpu + (gpu if built else ())), 'Missing vision control')
+    for values in row.values():
+      check_layer_row(values)
+    labels = {'norm_vs_wide', 'probe_vs_wide', 'probe_vs_norm'} if built else {'norm_vs_wide'}
+    if policy:
+      labels.update(POLICY_STEPS)
+      if built:
+        labels.update(('probe_vs_bridge', 'hybrid_vs_wide'))
+    require(set(steps[key]) == labels, 'Missing FP16 pairs')
+    for label, counts in steps[key].items():
+      require(isinstance(counts, list) and len(counts) == 6 and all(type(n) is int and n >= 0 for n in counts)
+              and counts[5] <= sum(counts[:5]) == row[label][0]
+              and all(n <= 8*w and (n > 0) == (v > LIMIT)
+                      for n, w, v in zip(counts[:5], (117, 947, 512, 990, 10), row[label][1:], strict=True)),
+              'Invalid FP16 counts')
+    if policy:
+      pairs = [('attention_vs_wide', 'norm_vs_wide'), ('bridge_vs_wide', 'norm_vs_wide')]
+      if built:
+        pairs.extend([('probe_vs_bridge', 'probe_vs_norm'), ('hybrid_vs_wide', 'probe_vs_wide'),
+                      ('hybrid_vs_original', 'probe_vs_original')])
+      for lhs, rhs in pairs:
+        require(row[lhs][1:4] == row[rhs][1:4] and (lhs not in labels or steps[key][lhs][:3] == steps[key][rhs][:3]),
+                'Policy changed vision metrics')
+  improved = policy_improved(result['rows'], steps) if policy else vision_improved(result['rows'])
+  require(improved == built, 'Invalid vision CPU gate')
+  if built:
+    digest = result.get('plan_sha256')
+    require(isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest), 'Invalid vision plan')
+    verify_head_measurements(result, valid_peak)
+  else:
+    require(not {'sync_ms', 'plan_sha256', 'head_over', 'gpu_pack_max'}.intersection(result), 'Premature GPU evidence')
+  return result
+
+
+def verify_lines(result):
+  built = result.get('status') == 'lines_measured'
+  runtime = result.get('cpu_runtime')
+  rows, counts = result.get('rows'), result.get('line_over')
+  require((built or result.get('status') == 'lines_cpu_rejected') and result.get('engine_built') is built
+          and result.get('numerical_equivalence_verified') is False and result.get('cases') == 8
+          and result.get('total_cpu_sessions') == (10 if built else 9) and isinstance(runtime, dict)
+          and runtime.get('cpu_sessions') == 4 and runtime.get('line_sessions_at_once') == 1
+          and runtime.get('arch') == 'aarch64' and runtime.get('version') == '1.23.2'
+          and result.get('bridge_sha256') == POLICY_HASHES[1] and result.get('line_hashes') == list(LINE_HASHES)
+          and result.get('columns') == list(LAYER_COLUMNS) and isinstance(rows, dict) and isinstance(counts, dict)
+          and set(rows) == set(counts) == set(L2_BASELINES), 'Incomplete line comparison')
+  paths = LINE_CPU + (LINE_GPU if built else ())
+  labels = {p + '_vs_wide' for p in paths} | {p + '_vs_original' for p in paths if p != 'dynamic'}
+  if built:
+    labels.add('archive_vs_wide')
+  for key, row in rows.items():
+    require(isinstance(row, dict) and set(row) == labels and isinstance(counts[key], dict)
+            and set(counts[key]) == set(paths), 'Missing line control')
+    for values in row.values():
+      check_layer_row(values)
+    outside = {}
+    for p in paths:
+      pair = counts[key][p]
+      peaks = row[p + '_vs_wide']
+      require(isinstance(pair, list) and len(pair) == 2 and all(type(n) is int and 0 <= n <= 8*w
+              for n, w in zip(pair, (528, 264), strict=True)) and (not any(pair) or peaks[2] > LIMIT), 'Invalid line counts')
+      outside[p] = peaks[0] - sum(pair)
+      base = 'bridge' if p in LINE_CPU else 'probe'
+      require(0 <= outside[p] == outside[base] <= 8*1784, 'Changed non-line counts')
+      for ref in ('_vs_wide',) if p == 'dynamic' else ('_vs_wide', '_vs_original'):
+        a, b = row[p + ref], row[base + ref]
+        require(a[1] == b[1] and a[3:] == b[3:], 'Changed non-line peaks')
+    if built:
+      require(counts[key]['fixed'] == counts[key]['image'], 'Inconsistent image replay')
+  maxima = result.get('line_max')
+  require(isinstance(maxima, dict) and set(maxima) == set(paths), 'Missing line maxima')
+  for p, pair in maxima.items():
+    require(isinstance(pair, list) and len(pair) == 2 and all(valid_peak(v) and v <= max(r[p + '_vs_wide'][2] for r in rows.values())
+            and (v > LIMIT) == any(c[p][i] for c in counts.values()) for i, v in enumerate(pair)), 'Invalid line maxima')
+  require(lines_ready(result) == built, 'Invalid line CPU gate')
+  for field in ('image_cpu_ms', 'tail_cpu_ms') if built else ('image_cpu_ms',):
+    ms = result.get(field)
+    require(isinstance(ms, list) and len(ms) == 3 and all(valid_peak(v) for v in ms)
+            and 0 < ms[0] <= ms[1] <= ms[2] <= 480000, 'Invalid line latency')
+  if built:
+    digest = result.get('plan_sha256')
+    require(result.get('graph_sha256') == ALL_SHA and result.get('archive_sha256') == FP32_SHA
+            and isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest), 'Invalid line probe')
+    verify_head_measurements(result, valid_peak)
+    require(result['gpu_pack_max'] == 0 and all(result['head_over']['probe'][idx] == sum(c['probe'][i] for c in counts.values())
+            for i, idx in enumerate((5, 7))), 'Inconsistent line assembly')
+  else:
+    require(not {'tail_cpu_ms', 'sync_ms', 'plan_sha256', 'head_over', 'gpu_pack_max', 'graph_sha256', 'archive_sha256'}.intersection(result),
+            'Premature line probe')
+  return result
+
+
+# Resident-only helpers. Sent separately so no builder or CPU reference runs in this mode.
+def resident_memory():
+  from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
+  from openpilot.tools.jetson.nexo_n16_driver_trace import observe_nvmap
+  row = {'available_bytes': supervisor.available()}
+  observe_nvmap(row)
+  # A single optional fixed counter, never a privileged Python or shell command.
+  key = 'page_pool_available_pages'
+  if key not in row and READ_POOL_WITH_SUDO:
+    import subprocess
+    try:
+      data = subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/cat', '/sys/kernel/debug/nvmap/pagepool/page_pool_available_pages'],
+                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=1).stdout.strip()
+      if len(data) <= 10 and data.isdigit():
+        row[key] = int(data)
+    except (OSError, subprocess.SubprocessError):
+      pass
+  row['page_size_bytes'] = os.sysconf('SC_PAGE_SIZE')
+  row['page_pool_bytes'] = row[key] * row['page_size_bytes'] if key in row else None
+  return row
+
+
+# The replay below is restricted to the measured engine, device and synthetic input hashes.
+COLD_OUTPUT = '67fa2a29f46379cc4d6c04754e933b5a5493558ce0e14fa0fda3ef3fb375a44b'
+WIDE_GRAPH = '67483a6034adecfcbebcdd9507078a4f24fcc88834ad7a17595ccdcfe4ea57f2'
+
+
+def mapped_layout(engine, vendor, *, pooled=False, cadence=False):
+  """One allocation, non-overlapping static linear buffers aligned for TensorRT."""
+  import numpy as np
+  trt = vendor.trt
+  layout, size = {}, 0
+  for index in range(engine.num_io_tensors):
+    name = engine.get_tensor_name(index)
+    shape = tuple(engine.get_tensor_shape(name))
+    require(name not in layout and shape and all(d > 0 for d in shape)
+            and engine.get_tensor_location(name) == trt.TensorLocation.DEVICE
+            and engine.get_tensor_format(name) == trt.TensorFormat.LINEAR
+            and engine.get_tensor_vectorized_dim(name) == -1, 'Unsupported mapped tensor')
+    dtype = np.dtype(vendor.TRT_TO_NP[engine.get_tensor_dtype(name)])
+    feature = name in STAGE_SHAPES if cadence else pooled and name == 'vision/view'
+    require(dtype == (np.float32 if feature else np.float16), 'Unexpected mapped dtype')
+    length = math.prod(shape) * dtype.itemsize
+    layout[name] = size, length, shape, dtype, engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT
+    size += (length + 255) & ~255
+  require(size == (STAGE_BYTES if cadence else 1576960 if pooled else 1603840), 'Invalid mapped capacity')
+  return layout, size
+
+
+@contextmanager
+def mapped_plan(vendor, path, contract, *, pool_digest=None, cadence=False):
+  """Private Orin experiment. The CPU only touches mapped buffers between synchronized executions."""
+  from contextlib import ExitStack
+  from types import SimpleNamespace
+  from openpilot.tools.jetson.engine_candidates import check_bindings
+  from jetlink.server.backends.base import load_inputs
+  trt, cuda = vendor.trt, vendor.cudart
+  rt = cuda._rt
+  props = cuda.check(rt.cudaGetDeviceProperties(cuda.check(rt.cudaGetDevice())))
+  require(props.integrated and props.canMapHostMemory and props.unifiedAddressing, 'Mapped host access unavailable')
+  logger = trt.Logger(trt.Logger.WARNING)
+  runtime = trt.Runtime(logger)
+  data = path.read_bytes()
+  pooled = pool_digest is not None
+  require(hashlib.sha256(data).hexdigest() == (pool_digest if pooled else LEVEL5_SHA), 'Changed mapped plan')
+  engine = runtime.deserialize_cuda_engine(data)
+  del data
+  require(engine is not None, 'Mapped plan load failed')
+  layout, size = mapped_layout(engine, vendor, pooled=pooled, cadence=cadence)
+  with ExitStack() as cleanup:
+    # cudaHostAllocMapped is flag 2 in the CUDA Runtime API. No cudaSetDeviceFlags or device resets.
+    host = int(cuda.check(rt.cudaHostAlloc(size, 2)))
+    require(host > 0, 'Mapped host allocation failed')
+    cleanup.callback(cuda.host_free, host)
+    dev = int(cuda.check(rt.cudaHostGetDevicePointer(host, 0)))
+    require(dev > 0 and dev % 256 == host % 256 == 0, 'Invalid mapped address')
+    stream = cuda.stream_create()
+    cleanup.callback(cuda.stream_destroy, stream)
+    ctx = engine.create_execution_context()
+    require(ctx is not None, 'Mapped context failed')
+    bindings = {}
+    for name, (offset, n, shape, dtype, is_input) in layout.items():
+      view = vendor._np_from_ptr(host + offset, shape, dtype)
+      view.fill(0)
+      bindings[name] = vendor.Binding(name, shape, dtype, n, dev + offset, host + offset, view, is_input)
+      require(ctx.set_tensor_address(name, dev + offset) is True, 'Mapped tensor binding failed')
+    inputs = {k: v for k, v in bindings.items() if v.is_input}
+    outputs = {k: v for k, v in bindings.items() if not v.is_input}
+    gpu = SimpleNamespace(inputs=inputs, outputs=outputs, bindings=bindings, mapped_bytes=size,
+                          host_input=lambda k: inputs[k].host)
+    check_bindings(gpu, contract)
+    def run():
+      require(ctx.execute_async_v3(stream) is True, 'Mapped execution failed')
+      cuda.stream_sync(stream)
+      return {k: v.host for k, v in outputs.items()}
+    gpu.load_inputs = lambda feeds: load_inputs(gpu, feeds)
+    gpu.run_without_graph = run
+    try:
+      yield gpu
+    finally:
+      gpu.load_inputs = gpu.run_without_graph = None
+      inputs.clear()
+      outputs.clear()
+      bindings.clear()
+      cuda.stream_sync(stream)
+      ctx = None
+
+
+FOUR_SHA = '034e6f33abbb5071ff3203ef3d6a903417981cd44a57f26f06970d5145491c46'
+FOUR_RANGES = {**LINE_RANGES, 'vision/linear_63': slice(55, 87), 'vision/mul_14': slice(917, 1061)}
+PATTERN_SHA = '0199a8240500f931ebbc18f0d7bae915362133df560bf9df1305e419ef8b280a'
+
+
+def pattern_pair(feeds, case):
+  """Separate spatial stress inputs. No reference values are used to choose or compute corrections."""
+  import numpy as np
+  shape = (12, 128, 256)
+  c, y, x = np.indices(shape, dtype=np.int16, sparse=True)
+  result = feeds.copy()
+  rng = np.random.default_rng(20261219)
+  for _ in range(max(0, case - 5) * 2):
+    rng.integers(0, 256, shape)
+  for name, shift in (('img', 0), ('big_img', 53)):
+    if case < 5:
+      raw = (x + shift, 2*y + shift, ((x//8 + y//8 + c + shift) % 2)*255, 127 + c%2 + shift, 17*x + 7*y + c + shift)[case]
+    else:
+      raw = rng.integers(0, 256, shape)
+    result[name] = np.broadcast_to(raw, shape).astype(np.uint8)[None]
+    result[name].setflags(write=False)
+  return result
+
+
+def four_measure(report, key, path, raw, wide, original, parts=None):
+  import numpy as np
+  actual = raw
+  if parts is not None:
+    actual = raw.copy()
+    protected = np.ones(2576, dtype=bool)
+    for region, part in zip(FOUR_RANGES.values(), parts, strict=True):
+      require(part.shape == raw[region].shape and part.dtype == np.float16 and np.isfinite(part).all(), 'Invalid vision part')
+      actual[region] = part
+      protected[region] = False
+    require(raw[protected].tobytes() == actual[protected].tobytes(), 'Changed protected outputs')
+  row = report['rows'][key]
+  layer_row(row, path + '_vs_wide', actual, wide)
+  layer_row(row, path + '_vs_original', actual, original)
+  counts = report['head_over'][key].setdefault(path, [0]*4)
+  for i, region in enumerate(FOUR_RANGES.values()):
+    counts[i] += int(np.count_nonzero(abs(actual[region].astype(np.float64) - wide[region]) > LIMIT))
+
+
+def line_samples(spec, original, wide_graph, contract, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  samples = {k: [] for k in (*L2_BASELINES, 'patterns')}
+  with ExitStack() as stack:
+    cpu, = cpu_references(stack, original, None, progress)
+    require(progress['cpu_runtime']['version'] == '1.23.2' and platform.machine() == 'aarch64', 'ARM CPU baseline required')
+    options = cpu.session.get_session_options()
+    for case in range(8):
+      stress, _, edge = pulse_controls(spec, accuracy.feeds_for_case(contract, case), case)
+      for key, feeds in (('stress', stress), ('edge', edge), ('patterns', pattern_pair(edge, case))):
+        digest = accuracy.input_digest(feeds)
+        samples[key].append([feeds, snapshot(cpu.run(feeds)), digest, None])
+    require(hashlib.sha256(''.join(row[2] for row in samples['patterns']).encode()).hexdigest() == PATTERN_SHA, 'Changed patterns')
+    for key, pin in (('stress', INPUTS_SHA), ('edge', EDGE_SHA)):
+      batch = samples[key]
+      require(hashlib.sha256(''.join(row[2] for row in batch).encode()).hexdigest() == pin
+              and hashlib.sha256(b''.join(row[1].tobytes() for row in batch)).hexdigest() == L2_BASELINES[key],
+              'Changed original reference')
+  if wide_graph is None:
+    return samples, options
+  with ExitStack() as stack:
+    wide, = cpu_references(stack, wide_graph, None, progress)
+    for batch in samples.values():
+      for row in batch:
+        row[3] = snapshot(wide.run(row[0]))
+  return samples, options
+
+
+def resident_cpu_lines(spec, original, contract, progress):
+  """One CPU session at a time. Share the same image pair across both policy inputs."""
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  wide_graph, _, graph_pin, plan_pin = artifacts(ROOT, FP32)
+  require(graph_pin == WIDE_GRAPH and plan_pin == FP32_SHA, 'Unexpected wide archive')
+  require(spec.output_slices['lane_lines'] == slice(117, 645) and spec.output_slices['road_edges'] == slice(653, 917)
+          and spec.output_slices['lane_lines_prob'] == slice(645, 653) and spec.output_slices['desire_pred'] == slice(55, 87)
+          and spec.output_slices['lead'] == slice(917, 1061), 'Unexpected line slices')
+  samples, options = line_samples(spec, original, wide_graph, contract, progress)
+  progress['phase'] = 'resident_line_graph'
+  bridge = policy_graph(vision_graph(cpu_execution_graph(original, options, samples), True), True)
+  report = dict(rows={k: {} for k in samples}, head_over={k: {} for k in samples})
+  baselines = []
+  with sealed_file(bridge) as path, ExitStack() as stack:
+    control, = cpu_references(stack, path, None, progress)
+    for key, batch in samples.items():
+      for feeds, cpu_out, _, wide_out in batch:
+        out = snapshot(control.run(feeds))
+        require(out.tobytes() == snapshot(control.run(feeds)).tobytes(), 'Unstable bridge')
+        four_measure(report, key, 'bridge', out, wide_out, cpu_out)
+        baselines.append(out)
+  fixed = line_graphs(bridge, four_only=True)
+  del bridge
+  parts, times = [], []
+  with sealed_file(fixed) as path, ExitStack() as stack:
+    session, = cpu_references(stack, path, None, progress)
+    for key in ('stress', 'patterns'):
+      for feeds, *_ in samples[key]:
+        parts.append(line_parts(session, {k: feeds[k] for k in ('img', 'big_img')}, times, ranges=FOUR_RANGES))
+  for offset, (key, batch) in enumerate(samples.items()):
+    for i, (feeds, cpu_out, digest, wide_out) in enumerate(batch):
+      if key == 'edge':
+        require(all(feeds[k] is samples['stress'][i][0][k] for k in ('img', 'big_img')), 'Mismatched line images')
+      require(accuracy.input_digest(feeds) == digest, 'Mismatched line input')
+      four_measure(report, key, 'fixed', baselines[8*offset+i], wide_out, cpu_out, parts[i + (8 if key == 'patterns' else 0)])
+  report.update(fixed_sha256=FOUR_SHA, cpu_head_ms=timing_summary(times), unique_images=16)
+  # Retain only small packed values for comparison with the measured GPU output.
+  return report, [(row[1], row[3], columns) for row, columns in zip(samples['stress'], parts[:8], strict=True)]
+
+
+def measure_mapped_lines(report, outputs, references):
+  require(len(outputs) == len(references) == 8 and hashlib.sha256(b''.join(x.tobytes() for x in outputs)).hexdigest() == COLD_OUTPUT,
+          'Mapped output differs from measured GPU baseline')
+  for raw, (original, wide, parts) in zip(outputs, references, strict=True):
+    four_measure(report, 'stress', 'gpu', raw, wide, original)
+    four_measure(report, 'stress', 'gpu_fixed', raw, wide, original, parts)
+
+
+def resident_samples(engine, contract, *, capture=None):
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  def allocations():
+    return {name: (v.host_ptr, v.device_ptr) for name, v in engine.bindings.items()}
+  buffers = allocations()
+  require(buffers and all(h and d for h, d in buffers.values()), 'Missing pinned bindings')
+  def sample():
+    row = resident_memory()
+    require(row['available_bytes'] >= RESIDENT_MIN - RESIDENT_BUDGET, 'Resident sample below 4 GiB')
+    return row
+  memory = [sample()]
+  outputs, times = [], []
+  for _ in range(2):
+    inputs, digest = hashlib.sha256(), hashlib.sha256()
+    for case in range(8):
+      feeds = accuracy.feeds_for_case(contract, case)
+      before = accuracy.input_digest(feeds)
+      inputs.update(before.encode())
+      value = plain_sample(engine, feeds, times=times)
+      require(allocations() == buffers and accuracy.input_digest(feeds) == before, 'Buffers or inputs changed')
+      if capture is not None and not outputs:
+        capture.append(value)
+      digest.update(value.tobytes())
+      del feeds, value
+    require(inputs.hexdigest() == INPUTS_SHA, 'Unexpected synthetic inputs')
+    outputs.append(digest.hexdigest())
+    memory.append(sample())
+  require(outputs[0] == outputs[1], 'GPU output changed on replay')
+  return dict(status='resident_measured', cases=8, passes=2, inputs_sha256=INPUTS_SHA, outputs_sha256=outputs[0],
+              gpu_ms_p50_p95_max=timing_summary(times), buffers_reused=True, replay_identical=True,
+              loaded_pass1_pass2=memory, numerical_equivalence_verified=False, engine_built=False)
+
+
+def resident_trial(release, progress, *, mapped=False):
+  from openpilot.tools.jetson import engine_candidates, onnx_contract, prepare_engine, trt_observation
+  progress['phase'] = 'resident_archive'
+  identity = artifacts(ROOT)
+  graph, plan, graph_sha, plan_sha = identity
+  require((graph_sha, plan_sha) == (RESIDENT_GRAPH, LEVEL5_SHA), 'Unexpected resident artifacts')
+  original = release / prepare_engine.MODEL
+  marker = engine_candidates.read_json(release / 'NEXO_RUNTIME.json')
+  pair = onnx_contract.verify_pair(original, graph, MODEL, graph_sha)
+  from jetlink.spec import spec_from_onnx
+  spec = spec_from_onnx(str(original), frame_skip=4)
+  require(spec.to_dict() == marker['model'], 'Native contract mismatch')
+  progress['phase'] = 'resident_load'
+  import tensorrt as trt
+  from jetlink.server.backends.trt import engine, build
+  prepare_engine.runtime_preflight(marker, sys.version_info[:2], platform.machine(), trt.__version__)
+  require(build.device_tag() == 'Orin-sm87' and prepare_engine.digest(plan) == LEVEL5_SHA, 'Device or plan changed')
+  checked = trt_observation.engine_class(engine)  # Verify pinned vendor and TRT ABI for both modes.
+  if mapped:
+    require(prepare_engine.digest(Path(engine.cudart.__file__)) == 'e125ce6092d4945270e2abb4beb9eb697885db18f613627c76badd813ee6f4c7',
+            'Unexpected CUDA wrapper')
+  observed = [] if mapped else None
+  runner = mapped_plan(engine, plan, pair['candidate']) if mapped else layer_engine(plan, checked, pair['candidate'])
+  with runner as gpu:
+    progress['phase'] = 'resident_replay'
+    result = resident_samples(gpu, pair['original'], capture=observed)
+    if mapped:
+      require(result['outputs_sha256'] == COLD_OUTPUT, 'Mapped output differs from measured GPU baseline')
+      result['mapped_bytes'] = gpu.mapped_bytes
+    progress['phase'] = 'resident_cleanup'
+  if mapped:
+    # No CPU sessions during the GPU run. Only keep the eight copied output vectors.
+    del gpu
+    progress['phase'] = 'resident_lines'
+    result['after_gpu'] = resident_memory()
+    progress['mapped_replay'] = result.copy()
+    report, references = resident_cpu_lines(spec, original, pair['original'], progress)
+    measure_mapped_lines(report, observed, references)
+    result.update(lines=report, status='resident_lines_measured' if all(row['fixed_vs_wide'][0] == 0 for row in report['rows'].values())
+                  else 'resident_lines_cpu_rejected')
+  require(artifacts(ROOT) == identity and prepare_engine.digest(original) == MODEL, 'Resident artifact changed')
+  return dict(result, plan_sha256=plan_sha, adapter_sha256=graph_sha)
+
+
+def resident_worker(parent, release, out, mode):
+  from openpilot.tools.jetson.nexo_n16_candidate_supervisor import child_session
+  child_session(parent)
+  global USB_READY
+  if mode == NATIVE_USB:
+    USB_READY = os.dup(1)
+  os.dup2(2, 1)
+  os.nice(5)
+  os.environ.update(CUDA_MODULE_LOADING='LAZY', CUDA_CACHE_DISABLE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
+  progress = {'phase': 'resident_entry'}
+  try:
+    if mode == NATIVE_USB:
+      report = native_usb_trial(release, progress)
+    else:
+      require(mode in (RESIDENT, MAPPED), 'Only pinned resident replay supported')
+      report = resident_trial(release, progress, mapped=True) if mode == MAPPED else resident_trial(release, progress)
+  except Exception as exc:
+    report = failure(exc, progress['phase'])
+    if 'mapped_replay' in progress:
+      report['mapped_replay'] = progress['mapped_replay']
+  payload = json.dumps(report, allow_nan=False, separators=(',', ':')).encode()
+  if JETLINK_PANEL:
+    import zlib
+    require(len(payload) <= 8192, 'Oversized panel report')
+    payload = zlib.compress(payload)
+  require(len(payload) <= 4092, 'Oversized resident report')
+  out.send_bytes(payload)
+
+
+def monitor_resident(supervisor, child, check, disk_ok, *, native_usb=False):
+  """Fixed no-build workload only. Count only actual Linux headroom, never NvMap pages."""
+  from openpilot.tools.jetson.nexo_n16_trt_trial import MEMORY_MIN, MEMORY_FLOOR
+  require(check() and disk_ok(), 'Resident entry guard denied')
+  initial = supervisor.available()
+  require(type(initial) is int and initial >= max(MEMORY_MIN, RESIDENT_MIN), f'Resident start reserve unavailable: {initial} bytes')
+  floor = max(MEMORY_FLOOR, supervisor.RUNTIME_FLOOR, initial - RESIDENT_BUDGET)
+  # Only the explicit 6001 + 6001 trial needs the longer ceiling. All guard checks stay active.
+  deadline = time.monotonic() + (1500 if native_usb and JETLINK_SOAK else 300 if native_usb else 60)
+  minimum = initial
+  try:
+    child.start()
+    while True:
+      current = supervisor.available()
+      require(type(current) is int and current >= floor, f'Resident memory budget exceeded: {current} bytes, floor {floor}')
+      minimum = min(current, minimum)
+      require(check() and disk_ok() and time.monotonic() < deadline, 'Resident guard or deadline lost')
+      if not child.is_alive():
+        child.join()
+        require(child.exitcode == 0, 'Resident worker failed')
+        return dict(initial_available_bytes=initial, runtime_floor_bytes=floor, minimum_available_bytes=minimum)
+      time.sleep(supervisor.POLL_S)
+  finally:
+    supervisor.stop_child(child)
+
+
+def resident_source(read_pool=False, *, mapped=False):
+  # Keep the SSH argument small and the experiment build-free. Only ship the allowlisted helpers.
+  import inspect
+  preamble, boundary, _ = Path(__file__).read_text().partition('\ndef recurrent(')
+  require(boundary, 'Missing resident source boundary')
+  functions = (snapshot, plain_sample, layer_engine, timed_inference, timing_summary, failure, reverse_offroad,
+               take_research_lock, resident_memory, resident_samples, resident_trial, resident_worker,
+               monitor_resident, watch, host, host_main)
+  if mapped:
+    for name in ('COLD_OUTPUT', 'WIDE_GRAPH', 'LINE_RANGES', 'LINE_HASHES', 'L2_PATHS', 'GROUPS', 'ARM_EXPORT',
+                 'PATTERN_SHA', 'FOUR_SHA', 'FOUR_RANGES',
+                 'VISION_HASHES', 'POLICY_HASHES'):
+      preamble += f'{name} = {globals()[name]!r}\n'
+    functions += (mapped_layout, mapped_plan, line_samples, resident_cpu_lines, measure_mapped_lines, cpu_references, cpu_execution_graph,
+                  vision_graph, policy_graph, line_graphs, pulse_controls, sealed_file, line_parts, layer_row,
+                  pattern_pair, four_measure)
+  if read_pool is True:
+    preamble += '\nREAD_POOL_WITH_SUDO = True\n'
+  return preamble + '\n'.join(inspect.getsource(f) for f in functions)
+
+
+# Cut before the first dense layer. Keep the only crossing tensor in FP32.
+POOL_SHA = '3c254a2be685993c4a5e870e3158bba9fa6c74d24e18e3bcc0b5e22dd9a04a57'
+TAIL_SHA = 'c341f64ee30a1c04f68f40cadae1bcd980ceeb133be8f4fbb86a21b800229095'
+POOL_TENSOR = 'vision/view'
+IMAGES = ('img', 'big_img')
+
+
+def partition_bytes(model, name, inputs, outputs):
+  import onnx
+  from onnx import helper as h
+  g = model.graph
+  stop = {v.name for v in inputs}
+  wanted = {v.name for v in outputs}
+  keep = []
+  for n in reversed(g.node):
+    if wanted.intersection(n.output) - stop:
+      keep.append(n)
+      wanted.update(n.input)
+  graph = h.make_graph(list(reversed(keep)), name, inputs, outputs, [v for v in g.initializer if v.name in wanted])
+  part = h.make_model(graph, ir_version=model.ir_version, opset_imports=list(model.opset_import))
+  onnx.checker.check_model(part, full_check=True)
+  return part.SerializeToString()
+
+
+def cut_stage(model, name, inputs, outputs, pin):
+  raw = partition_bytes(model, name, inputs, outputs)
+  require(hashlib.sha256(raw).hexdigest() == pin, 'Unexpected pooled partition')
+  return raw
+
+
+def pooled_graphs(data):
+  """Extract both sides without changing the order of operations or the model's weights."""
+  import onnx
+  from onnx import helper as h
+  require(hashlib.sha256(data).hexdigest() == WIDE_GRAPH, 'Unexpected FP32 source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  cut = h.make_tensor_value_info(POOL_TENSOR, onnx.TensorProto.FLOAT, [1, 1024])
+  images = [v for v in g.input if v.name in IMAGES]
+  other = [v for v in g.input if v.name not in IMAGES]
+
+  return cut_stage(model, 'nexo_pool', images, [cut], POOL_SHA), cut_stage(model, 'nexo_heads', [cut, *other], list(g.output), TAIL_SHA)
+
+
+def pooled_vector(values):
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  validate_outputs(values, {POOL_TENSOR: (1, 1024)})
+  return values[POOL_TENSOR].copy()
+
+
+def pooled_output(tail, feeds, feature):
+  args = {k: v for k, v in feeds.items() if k not in IMAGES}
+  args[POOL_TENSOR] = feature
+  return snapshot(tail.run(args))
+
+
+def pool_controls(samples, prefix, tail, progress):
+  """Prove the cut is byte-exact on the target before any build. No reference features reach the GPU trial."""
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy
+  with ExitStack() as stack:
+    first, last = cpu_references(stack, stack.enter_context(sealed_file(prefix)), stack.enter_context(sealed_file(tail)), progress)
+    progress['phase'] = 'pool_cpu_control'
+    for batch in samples.values():
+      for feeds, _, digest, wide in batch:
+        vector = pooled_vector(first.run({k: feeds[k] for k in IMAGES}))
+        actual = pooled_output(last, feeds, vector)
+        require(model_accuracy.input_digest(feeds) == digest and actual.tobytes() == wide.tobytes(), 'FP32 partition control changed')
+
+
+def pool_replay(samples, gpu, tail):
+  """Measure the full path twice per input. Round a separate copy only for the FP16 boundary control."""
+  import numpy as np
+  from openpilot.tools.jetson import model_accuracy
+  rows, heads = {}, {}
+  times = {'gpu': [], 'cpu': [], 'combined': []}
+  outputs = hashlib.sha256()
+  for label, batch in samples.items():
+    row, counts = {}, [0] * len(PACK_WIDTHS)
+    for feeds, original, digest, wide in batch:
+      images = {k: feeds[k] for k in IMAGES}
+      for attempt in range(2):
+        start = time.perf_counter_ns()
+        gpu.load_inputs(images)
+        require(all(np.array_equal(gpu.host_input(k), v) for k, v in images.items()), 'Changed mapped image')
+        vector = pooled_vector(gpu.run_without_graph())
+        boundary = time.perf_counter_ns()
+        actual = pooled_output(tail, feeds, vector)
+        end = time.perf_counter_ns()
+        if not attempt:
+          prior = vector.tobytes(), actual.tobytes()
+        else:
+          require(prior == (vector.tobytes(), actual.tobytes()), 'Unstable pooled replay')
+          for key, ns in (('gpu', boundary-start), ('cpu', end-boundary), ('combined', end-start)):
+            times[key].append(ns * 1e-6)
+      require(np.max(np.abs(vector)) <= 65504, 'FP16 boundary overflow')
+      rounded = pooled_output(tail, feeds, vector.astype(np.float16).astype(np.float32))
+      require(model_accuracy.input_digest(feeds) == digest, 'Changed pooled inputs')
+      layer_row(row, 'fp16_cut_vs_wide', rounded, wide)
+      layer_row(row, 'pooled_vs_wide', actual, wide)
+      layer_row(row, 'pooled_vs_original', actual, original)
+      head_counts(counts, actual, wide)
+      outputs.update(actual.tobytes())
+    rows[label], heads[label] = row, counts
+  return dict(rows=rows, head_over=heads, outputs_sha256=outputs.hexdigest(),
+              ms={k: timing_summary(v, count=24) for k, v in times.items()})
+
+
+def pool_trial(spec, original, contract, identity, vendor, build, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import onnx_contract, prepare_engine
+  graph, _, graph_sha, plan_sha = identity
+  require((graph_sha, plan_sha) == (WIDE_GRAPH, FP32_SHA), 'Unexpected FP32 archive')
+  require(prepare_engine.digest(Path(vendor.cudart.__file__)) == 'e125ce6092d4945270e2abb4beb9eb697885db18f613627c76badd813ee6f4c7',
+          'Unexpected CUDA wrapper')
+  samples, _ = line_samples(spec, original, graph, contract, progress)
+  progress['phase'] = 'pool_extract'
+  prefix, tail = pooled_graphs(graph.read_bytes())
+  pool_controls(samples, prefix, tail, progress)
+  progress['phase'] = 'pool_build'
+  with sealed_file(prefix) as path:
+    bindings = onnx_contract.inspect_model(path, POOL_SHA)
+  plan = bench_plan(prefix, vendor.trt, build, progress, layers=True, pooled=True)
+  del prefix
+  pin = hashlib.sha256(plan).hexdigest()
+  with ExitStack() as stack:
+    last, = cpu_references(stack, stack.enter_context(sealed_file(tail)), None, progress)
+    progress['phase'] = 'pool_load'
+    gpu = stack.enter_context(mapped_plan(vendor, stack.enter_context(sealed_file(plan)), bindings, pool_digest=pin))
+    del plan, tail
+    progress['phase'] = 'pool_replay'
+    result = pool_replay(samples, gpu, last)
+    progress['phase'] = 'pool_cleanup'
+  return dict(result, status='pooled_vision_measured', cases=24, passes=2, mapped_bytes=gpu.mapped_bytes,
+              prefix_sha256=POOL_SHA, suffix_sha256=TAIL_SHA, plan_sha256=pin, cpu_runtime=progress['cpu_runtime'],
+              cpu_control_identical=True, replay_identical=True, engine_built=True, numerical_equivalence_verified=False)
+
+
+# One temporary FP32 engine exposes all cuts. The ARM suffix is a control for the original runtime only.
+STAGE_BYTES = 2363392
+USB_BALANCED = False
+STAGE_SHA = 'cd78934050b9c234ab852bbc78f9634407ff60457682dff429454d43bfb38147'
+ARM_STEM_SHA = 'b9e49b82f1d0b7020e1256c20f6a339e7ea01cc2d9b7d29449c25b67bba8ed17'
+ARM_TAP = 'InsertedPrecisionFreeCast_vision/gelu_2'
+STAGE_SHAPES = {'vision/gelu_2': (1, 64, 32, 64), 'vision/add_3': (1, 128, 16, 32), POOL_TENSOR: (1, 1024)}
+STAGE_TAILS = {
+  'view': (POOL_TENSOR, 'nexo_heads', TAIL_SHA),
+  'middle': ('vision/add_3', 'middle', '5c0f2eeeb37b954a62a63b734fb537dd1dc6d1db5a4c9db17519f97527417aa6'),
+  'stem': ('vision/gelu_2', 'stem', '5e7e868710fdf5e810abe10c0829689ae8775b82775d466ebaaf53aeb3b269bb'),
+  'arm_control': ('vision/gelu_2', 'armbody', '79b312625ad2e4aad32b549de41b857c201580300ceab0cf9f398a80e76d66bb'),
+}
+
+
+BALANCED_SHA = '137884b6d0a3f924838063b1a30a5e7c89d18e113001f543d0c6328dc2d18bc2'
+BALANCED_BYTES = 1839104
+BALANCED_SHAPES = {'vision/add_6': (1, 256, 8, 16), 'vision/add_9': (1, 256, 8, 16), POOL_TENSOR: (1, 1024)}
+BALANCED_TAILS = {
+  'view': STAGE_TAILS['view'],
+  'block9': ('vision/add_9', 'block9', '057846b4e9e0b67224607157073c43beab032b657e12e272c67a2c7f7fc64a22'),
+  'block6': ('vision/add_6', 'block6', 'dc1162e80946a10778bb5fd2a51c76bffc52157233290b5d5060da822859f37e'),
+}
+BALANCED_PATHS = (*BALANCED_TAILS, 'native2')
+
+
+USB_SPACED = False
+SPACED_PATHS = ('view_pair', 'view_spaced', 'native_screened')
+COPY_GAP_MS = 5
+USB_PAIRED = False
+PAIRED_SHA = 'fa5e5e10836310d6f010b250d0edf15185b37d8c625b8edb57ec071452c65f33'
+PAIRED_BYTES = 1708032
+PAIRED_PATHS = ('view', 'view_pair', 'block6', 'native_checked')
+DUAL_PATHS = ('view_pair', 'block6')
+USB_BRIDGE = False
+BRIDGE_SHA = '8d4417674c15c67ba57179c41d2899524e59e08794d7b871e83918a24b76954c'
+BRIDGE_BYTES = 2756608
+BRIDGE_SHAPES = {'vision/gelu_2': (1, 64, 32, 64), 'vision/add_1': (1, 64, 32, 64),
+                 'vision/add_6': (1, 256, 8, 16), POOL_TENSOR: (1, 1024)}
+PAIRED_SHAPES = {k: BRIDGE_SHAPES[k] for k in ('vision/add_6', POOL_TENSOR)}
+BRIDGE_TAILS = {
+  'view': STAGE_TAILS['view'],
+  'block6': BALANCED_TAILS['block6'],
+  'arm_control': STAGE_TAILS['arm_control'],
+  'arm_first': ('vision/add_1', 'armrest', 'bd4c35582f88b6725614d093ef4be408a9ce98076affc69775fa2472976c9a41'),
+}
+BRIDGE_PATHS = tuple(BRIDGE_TAILS)
+
+
+def tail_input(key):
+  tap = STAGE_TAILS[key][0]
+  return 'InsertedPrecisionFreeCast_' + tap if key in ('arm_control', 'arm_first') else tap
+
+
+def cadence_parts(model, stack, *, arm=False, arm_key='arm_control'):
+  """Keep immutable halves in sealed RAM. Use the exact ORT export for the native control."""
+  from onnx import TensorProto, helper
+  require(hashlib.sha256(model.SerializeToString()).hexdigest() == (ARM_EXPORT if arm else WIDE_GRAPH), 'Unexpected cadence model')
+  images, other = model.graph.input[:2], model.graph.input[2:]
+  require(tuple(v.name for v in images) == IMAGES, 'Unexpected cadence images')
+  keys = [arm_key] if arm else [key for key in STAGE_TAILS if key not in ('arm_control', 'arm_first')]
+  taps = {k: helper.make_tensor_value_info(tail_input(arm_key) if arm else k, TensorProto.FLOAT, shape)
+          for k, shape in STAGE_SHAPES.items() if not arm or k == STAGE_TAILS[arm_key][0]}
+  def part(name, inputs, outputs, pin):
+    return stack.enter_context(sealed_file(cut_stage(model, name, inputs, outputs, pin)))
+  stage_name, stage_sha = ('bridge' if USB_BRIDGE else 'balance' if USB_BALANCED else 'stages'), STAGE_SHA
+  if USB_PAIRED:
+    stage_name = 'paired'
+  if arm:
+    stage_name, stage_sha = ('armstem', ARM_STEM_SHA) if arm_key == 'arm_control' else (
+      'armfirst', '5e016579f730febb459e2efe92f745343b9c5b877b41126a3c2cb9ea54583e8d')
+  stage = part(stage_name, images, list(taps.values()), stage_sha)
+  tails = {key: part(name, [taps[tap], *other], list(model.graph.output), pin)
+           for key, (tap, name, pin) in STAGE_TAILS.items() if key in keys}
+  return stage, tails
+
+
+def cadence_controls(prefix, tails, samples, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy
+  for key, path in tails.items():
+    with ExitStack() as stack:
+      first, last = cpu_references(stack, prefix, path, progress)
+      progress['phase'] = 'cpu_control_' + key
+      native = key in ('arm_control', 'arm_first')
+      name = tail_input(key)
+      for batch in samples.values():
+        for feeds, original, digest, wide in batch:
+          vector = first.run({k: feeds[k] for k in IMAGES})[name]
+          args = {k: v for k, v in feeds.items() if k not in IMAGES}
+          args[name] = vector
+          actual = snapshot(last.run(args))
+          require(actual.tobytes() == (original if native else wide).tobytes()
+                  and model_accuracy.input_digest(feeds) == digest, 'Partition control changed: ' + key)
+
+
+def cadence_static(samples, gpu, tail, key):
+  import numpy as np
+  from jetlink.queues import _U8_TO_F16_BITS
+  from openpilot.tools.jetson import model_accuracy
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  tap = STAGE_TAILS[key][0]
+  counts, rows, per_set = [0]*len(PACK_WIDTHS), {}, []
+  for batch in samples.values():
+    before = sum(counts)
+    for feeds, original, digest, wide in batch:
+      args = {k: v for k, v in feeds.items() if k not in IMAGES}
+      for name in IMAGES:
+        src, dst = feeds[name], gpu.host_input(name)
+        require(src.dtype == np.uint8 and dst.dtype == np.float16 and src.shape == dst.shape, 'Unexpected image contract')
+        np.take(_U8_TO_F16_BITS, src, out=dst.view(np.uint16), mode='clip')
+        require(dst.tobytes() == src.astype(np.float16).tobytes(), 'Image conversion changed')
+      for attempt in range(2):
+        result = gpu.run_without_graph()
+        validate_outputs(result, STAGE_SHAPES)
+        args[tail_input(key)] = result[tap]
+        actual = snapshot(tail.run(args))
+        current = result[tap].tobytes(), actual.tobytes()
+        if not attempt:
+          prior = current
+        else:
+          require(prior == current, 'Unstable boundary or output')
+      require(model_accuracy.input_digest(feeds) == digest, 'Changed cadence input')
+      layer_row(rows, 'wide', actual, wide)
+      layer_row(rows, 'original', actual, original)
+      head_counts(counts, actual, wide)
+    per_set.append(sum(counts) - before)
+  return dict(rows, head_over=counts, cohort_over=per_set)
+
+
+def cadence_sequence(spec, session, *, gpu=None, key=None, references=None):
+  """Fresh independent feedback per run. Measure delivery from release time, including wakeup jitter."""
+  import numpy as np
+  from jetlink.queues import PolicyQueues
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  queue = PolicyQueues(spec)
+  packed = np.zeros(spec.packed_nelem, np.float32)
+  rng = np.random.default_rng(2019)
+  measured = gpu is not None
+  results = []
+  if measured:
+    tap = STAGE_TAILS[key][0]
+    dest = {k: gpu.host_input(k) if k in IMAGES else np.empty(shape, np.float16) for k, shape in spec.input_shapes.items()}
+    args = {k: v for k, v in dest.items() if k not in IMAGES}
+    timing = {k: [] for k in ('queue', 'gpu', 'tail', 'total')}
+    period, misses, skipped = 50000000, 0, 0
+    deadline = None
+  for i in range(FRAMES):
+    frame = rng.integers(0, 256, spec.warped_shape, dtype=np.uint8)
+    if i % 5 == 0:
+      frame.fill((i*17) % 256)
+    packed[:8] = 0
+    packed[i % 8] = 1
+    packed[8:12] = [1, 0, i/FRAMES, -.125]
+    if measured:
+      if deadline is None:
+        deadline = time.perf_counter_ns()
+      left = deadline - time.perf_counter_ns()
+      if left > 0:
+        time.sleep(left * 1e-9)
+      start = time.perf_counter_ns()
+      queue.step_into(frame, packed, dest)
+      prepared = time.perf_counter_ns()
+      features = gpu.run_without_graph()
+      synced = time.perf_counter_ns()
+      validate_outputs(features, STAGE_SHAPES)
+      args[tail_input(key)] = features[tap]
+      actual = snapshot(session.run(args))
+    else:
+      feeds = queue.step(frame, packed)
+      for name in IMAGES:
+        feeds[name] = feeds[name].astype(np.uint8)
+      actual = snapshot(session.run(feeds))
+    packed[-spec.feat_dim:] = actual[spec.output_slices['hidden_state']]
+    results.append(actual)
+    if measured:
+      end = time.perf_counter_ns()
+      for name, ns in (('queue', prepared-start), ('gpu', synced-prepared), ('tail', end-synced), ('total', end-deadline)):
+        timing[name].append(ns * 1e-6)
+      deadline += period
+      if end > deadline:
+        misses += 1
+        lost = (end-deadline + period-1)//period
+        skipped += lost
+        deadline += lost*period
+  if not measured:
+    return results
+  report = {}
+  for name, baseline in references.items():
+    first = 0
+    for i, (actual, expected) in enumerate(zip(results, baseline, strict=True), 1):
+      layer_row(report, name, actual, expected)
+      if not first and report[name][0]:
+        first = i
+    report[name].append(first)
+  return dict(report, misses=misses, skipped=skipped, ms={k: timing_summary(v, count=FRAMES) for k, v in timing.items()})
+
+
+def cadence_trial(spec, original, contract, identity, vendor, build, progress, *, usb=False):
+  from contextlib import ExitStack
+  import onnx
+  from openpilot.tools.jetson import onnx_contract, prepare_engine
+  graph, _, graph_sha, plan_sha = identity
+  require((graph_sha, plan_sha) == (WIDE_GRAPH, FP32_SHA), 'Unexpected cadence archive')
+  require(prepare_engine.digest(Path(vendor.cudart.__file__)) == 'e125ce6092d4945270e2abb4beb9eb697885db18f613627c76badd813ee6f4c7',
+          'Unexpected CUDA wrapper')
+  if usb:
+    progress['phase'] = 'usb_preflight'
+    with usb_decode():
+      usb_interface()
+  samples, options = line_samples(spec, original, graph, contract, progress)
+  with ExitStack() as files:
+    progress['phase'] = 'cadence_partitions'
+    prefix, tails = cadence_parts(onnx.load(graph), files)
+    cadence_controls(prefix, tails, samples, progress)
+    if USB_SPACED:
+      progress['phase'] = 'arm_partitions'
+      tails['native_screened'] = arm_files(cpu_execution_graph(original, options, samples), files)
+    if not USB_PAIRED and (not USB_BALANCED or USB_BRIDGE):
+      arm_model = cpu_execution_graph(original, options, samples)
+      for key in (('arm_control', 'arm_first') if USB_BRIDGE else ('arm_control',)):
+        stem, control = cadence_parts(arm_model, files, arm=True, arm_key=key)
+        cadence_controls(stem, control, samples, progress)
+        tails.update(control)
+      del arm_model
+    if not usb:
+      references = {}
+      for name, path in (('original', original), ('wide', graph)):
+        with ExitStack() as stack:
+          ref, = cpu_references(stack, path, None, progress)
+          progress['phase'] = 'sequence_' + name
+          references[name] = cadence_sequence(spec, ref)
+    progress['phase'] = 'cadence_build'
+    bindings = onnx_contract.inspect_model(prefix, STAGE_SHA)
+    plan = bench_plan(prefix.read_bytes(), vendor.trt, build, progress, layers=True, pooled=True, cadence=True)
+    pin = hashlib.sha256(plan).hexdigest()
+    progress['phase'] = 'cadence_load'
+    paths = {}
+    with sealed_file(plan) as sealed, mapped_plan(vendor, sealed, bindings, pool_digest=pin, cadence=True) as gpu:
+      del plan
+      if usb:
+        paths = usb_paths(spec, gpu, tails, original, graph, samples, progress)
+      else:
+        for key, path in tails.items():
+          with ExitStack() as stack:
+            tail, = cpu_references(stack, path, None, progress)
+            progress['phase'] = 'static_' + key
+            row = cadence_static(samples, gpu, tail, key)
+            progress['phase'] = 'sequence_' + key
+            row['sequence'] = cadence_sequence(spec, tail, gpu=gpu, key=key, references=references)
+            paths[key] = row
+      progress['phase'] = 'cadence_cleanup'
+  if usb:
+    return dict(status='usb_measured', cases=24, frames=usb_count(USB_BALANCED)+1, period_ms=50, paths=paths, mapped_bytes=gpu.mapped_bytes,
+                prefix_sha256=STAGE_SHA, plan_sha256=pin, cpu_control_identical=True, engine_built=True, numerical_equivalence_verified=False)
+  return dict(status='cadence_measured', cases=24, frames=FRAMES, period_ms=50, paths=paths, mapped_bytes=gpu.mapped_bytes,
+              prefix_sha256=STAGE_SHA, plan_sha256=pin, cpu_control_identical=True, replay_identical=True,
+              engine_built=True, numerical_equivalence_verified=False)
+
+
+# Separate disconnected-bench protocol. Never negotiate temporal dependencies on a production connection.
+USB_PATHS = ('view', 'middle', 'stem', 'arm_control', 'native4')
+IMAGE_SIZE = 393216
+RAW_SIZE = IMAGE_SIZE + 2096
+
+
+def usb_tag(secret, kind, seq, payload):
+  import hmac
+  import struct
+  return hmac.digest(secret, struct.pack('<II', kind, seq) + payload, 'sha256')
+
+
+class PairedUSB:
+  """Two independent JLNK streams for a single synthetic feedback loop. Never enqueue a second inference."""
+  @staticmethod
+  def options(key, spaced, *, request=False, immediate=False):
+    eager = key in ('native_eager', 'native_control', 'native_tuned')
+    gap = COPY_GAP_MS if spaced and not eager and key not in ('view_pair', 'transport_pair') else 0
+    # Separate the two gadget writes while Jetson can already run the first copy.
+    if request and key in ('native_control', 'native_tuned') and not (immediate and key == 'native_tuned'):
+      gap = COPY_GAP_MS
+    return dict(gap_ms=gap, eager=eager, recovery=key == 'native_tuned')
+
+  RESCUED_QUEUE_MS = 3
+  QUEUE_CHECK_MS = 9
+  RECHECK_MS = 16
+  FRONT_REPLY_MS = MIDDLE_REPLY_MS if JETLINK_MIDDLE else 4
+  REPLY_CHECK_MS = 7
+  RESCUED_CHECK_MS = 2
+  LATE_CHECK_MS = 12
+  # Last resort for missed TCP_INFO samples. Neither deadline replaces the 250 ms cutoff.
+  REQUEST_SILENCE_MS = 110
+  FOLLOWUP_MS = 12
+  NEXT_REQUEST_MS = FUSED_RETRY_MS if JETLINK_FUSED else MIDDLE_RETRY_MS if JETLINK_MIDDLE else 120
+  REPLY_SILENCE_MS = MIDDLE_GRACE_MS if JETLINK_MIDDLE else 15
+
+  def __init__(self, links, count, *, gap_ms=0, eager=False, reserve=None, receive_reserve=False, duplex=False, recovery=False):
+    require(len(links) == 2 and links[0].sock is not links[1].sock, 'Expected two TCP streams')
+    require(gap_ms in (0, COPY_GAP_MS), 'Unsupported copy spacing')
+    self.eager = eager
+    self.early_copies = 0
+    self.gap_ms = gap_ms
+    self.links = links
+    self.lane_start = self.lane_last = None
+    self.gap_range = [float('inf'), 0.]
+    self.both_retrans = 0
+    self.count = count
+    self.next_rx = [2, 2]
+    self.pending = {}
+    self.next_frame = 2
+    self.secondary_first = self.max_pending = 0
+    require(not (receive_reserve or duplex) or reserve is not None, 'Missing request reserve')
+    require(reserve is None or all(reserve.sock is not lane.sock for lane in links), 'Reserve must be independent')
+    self.reserve = reserve
+    self.receive_reserve = receive_reserve
+    self.duplex = duplex
+    require(not recovery or duplex, 'Recovery requires paired reserve')
+    self.recovery = recovery
+    self.split_first = JETLINK_FUSED and recovery and receive_reserve
+    self.intake = JETLINK_SOAK and recovery
+    self.three_way = JETLINK_PANEL and recovery
+    self.receipts, self.last_intake = 0, 1
+    self.intake_retries = 0
+    self.quick_ack = recovery
+    self.ack_hints = self.followups = self.followup_seq = self.recheck_copies = 0
+    self.outq_copies = self.fast_outq = self.queue_seq = 0
+    self.front_rescues = self.partial_acks = 0
+    self.unknown_pair = False
+    self.last_aux_sent = self.early_aux = 0
+    self.request_started = None
+    self.silence_copies = 0
+    self.reply_due = None
+    self.primary_received = None
+    self.reply_count = self.reply_bytes = 0
+    self.reply_retrans = None
+    self.reply_frames = {}  # Comma only, keyed by zero-based frame, including late copies.
+    self.reserve_done = not (receive_reserve or duplex)
+    self.rescue_count = self.rescue_first = self.rescue_bytes = 0
+    self.last_rescue = 1
+    self.history = {}  # hashes only, one entry per steady request
+    self.last_probe = None
+
+  def read_reserve(self, secret, kind, seq):
+    # The auxiliary stream has a contiguous authenticated sequence of its own.
+    # Include the original request ID inside the authenticated payload.
+    count = self.rescue_count if self.receive_reserve else self.reply_count+self.receipts
+    packet = usb_receive(self.reserve, secret+b'reserve', kind, count+1, 8196, timeout=.0008)
+    if packet == b'end':
+      require(seq == self.count+2, 'Early reserve receipt')
+      self.reserve_done = True
+      return None
+    frame = int.from_bytes(packet[:4], 'little')
+    if len(packet) == 4 and self.intake and not self.receive_reserve:
+      require(self.last_intake < frame <= min(seq, self.count+1), 'Invalid intake receipt')
+      self.last_intake = frame
+      self.receipts += 1
+      return None
+    require(len(packet) > 4 and self.last_rescue < frame <= min(seq, self.count+1), 'Invalid reserve frame')
+    self.last_rescue = frame
+    if self.receive_reserve:
+      self.rescue_count += 1
+    else:
+      self.reply_count += 1
+      self.reply_frames[frame-1] = frame == seq
+    data = packet[4:]
+    digest = hashlib.sha256(data).digest()
+    if frame < seq:
+      require(self.history.get(frame) == digest, 'Conflicting reserve copy')
+      return None
+    require(len(self.pending) < 20, 'Reserve backlog exceeded')
+    self.history[seq] = self.pending[seq] = digest
+    self.max_pending = max(self.max_pending, len(self.pending))
+    self.primary_received = None
+    self.rescue_first += 1
+    self.next_frame += 1
+    return data
+
+  def send_aux(self, secret, kind, seq, payload, until=None):
+    require(self.last_aux_sent < seq and 2 <= seq <= self.count+1 and 0 < len(payload) <= 8192,
+            'Invalid reserve transmission')
+    timeout = .02 if until is None else min(.02, until-time.monotonic())
+    require(timeout > 0, 'Expired before reserve write')
+    count = self.reply_count+self.receipts if self.receive_reserve else self.rescue_count
+    usb_send(self.reserve, secret+b'reserve', kind, count+1, seq.to_bytes(4, 'little')+payload, timeout=timeout)
+    self.last_aux_sent = seq
+    if self.receive_reserve:
+      self.reply_bytes += self.reserve.last_send['bytes_written']
+      self.reply_count += 1
+    else:
+      self.rescue_count += 1
+      self.rescue_bytes += self.reserve.last_send['bytes_written']
+      self.last_probe['rescued'] = True
+
+  def silence_copy(self, secret, kind, seq, payload, deadline):
+    # Called only while still awaiting the current reply (Comma) or the next request (Jetson).
+    # One identical copy, sharing the ordinary reserve sequence and quota with ACK-based recovery.
+    if self.duplex and not self.reserve_done and self.last_aux_sent < seq:
+      self.send_aux(secret, kind, seq, payload, deadline)
+      self.silence_copies += 1
+
+  def acknowledge(self, link):
+    # A transient hint on this accepted bench socket only. It does not prove delivery.
+    if self.quick_ack:
+      import socket
+      try:
+        link.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
+      except (AttributeError, OSError):
+        self.quick_ack = False
+      else:
+        self.ack_hints += 1
+
+  def request_timer(self, secret, kind, seq, payload, until, start):
+    # Without TCP_INFO, one slow silence rescue earns at most one earlier follow-up.
+    # Never rearm on that follow-up, a known ACK state, or an unrelated sequence.
+    blind = self.recovery and self.last_probe.get('after_pair') == [None, None]
+    fast = blind and self.followup_seq == seq
+    def retry():
+      if self.last_aux_sent < seq and not self.reserve_done:
+        self.silence_copy(secret, kind, seq, payload, until)
+        if fast:
+          self.followups += 1
+        elif blind:
+          self.followup_seq = seq+1
+    delay = self.FOLLOWUP_MS if fast else self.REQUEST_SILENCE_MS
+    return start+delay*.001, retry
+
+  @staticmethod
+  def queued_bytes(lane):
+    # Linux TCP SIOCOUTQ includes unacknowledged and unsent bytes. Sample only our own test connections.
+    import socket
+    import struct
+    import termios
+    try:
+      if lane.sock.family == socket.AF_INET:
+        queued, = struct.unpack('=i', fcntl.ioctl(lane.sock, termios.TIOCOUTQ, bytes(4)))
+        return max(0, queued)
+    except (AttributeError, ValueError, OSError, struct.error):
+      pass
+    return None
+
+  def check_front_reply(self, secret, kind, seq, payload, deadline, sent_at):
+    # A fast reply can precede the second request. Do not mistake the intentional copy gap for a stall.
+    if self.primary_received is None or sent_at-self.primary_received < COPY_GAP_MS*.001:
+      return
+    if self.last_aux_sent >= seq or self.reserve_done:
+      return
+    pending = tcp_outage(self)
+    if len(pending) != 2 or not all(row and row['unacked'] for row in pending):
+      return
+    queued = [self.queued_bytes(lane) for lane in self.links]
+    if all(queued):
+      # SIOCOUTQ covers unsent and unacknowledged bytes. A short tail suggests progress.
+      # Preserve the 7 ms recheck and all later recovery timers.
+      if JETLINK_BUNDLE and min(queued) < len(payload):
+        self.partial_acks += 1
+        return
+      self.send_aux(secret, kind, seq, payload, deadline)
+      self.front_rescues += 1
+
+  def early_queue(self, secret, kind, seq, payload, deadline):
+    # Both TCP_INFO samples were missing. Only act if they are still missing and BOTH queues are nonempty.
+    # Leave the 16 ms check armed for ambiguous samples. send_aux shares one quota with every other timer.
+    if self.last_aux_sent >= seq or self.reserve_done:
+      return
+    if all(self.queued_bytes(lane) for lane in self.links) and not any(tcp_outage(self)):
+      self.send_aux(secret, kind, seq, payload, deadline)
+      self.queue_seq = seq
+      self.fast_outq += 1
+      self.outq_copies += 1
+      self.recheck_copies += 1
+
+  def recover_outstanding(self, secret, kind, seq, payload, deadline, *, recheck=False):
+    # Timers expire inside the receive loop. Never repeat an early or silence copy.
+    if self.last_aux_sent >= seq or self.reserve_done:
+      return False
+    pending = [row['unacked'] if row else None for row in tcp_outage(self)]
+    self.unknown_pair = pending == [None, None]
+    use_queue = recheck and None in pending and 0 not in pending
+    if use_queue:
+      # Never override a known ACK. Both primary queues need positive evidence.
+      pending = [self.queued_bytes(lane) for lane in self.links]
+    if not all(pending):
+      return pending != [0, 0]
+    self.send_aux(secret, kind, seq, payload, deadline)
+    if recheck:
+      self.recheck_copies += 1
+      self.outq_copies += int(use_queue)
+      if use_queue:
+        self.queue_seq = seq
+    return False
+
+  def paired_send(self, secret, kind, seq, payload, *, until=None):
+    if seq == 1 and self.split_first and not self.receive_reserve:
+      return split_send(self, secret, kind, payload, until)
+    # Startup replies and final receipts stay on one connection.
+    if seq in (1, self.count+2):
+      timeout = 1 if until is None else until-time.monotonic()
+      require(timeout > 0, 'Expired before initial transfer')
+      usb_send(self.links[0], secret, kind, seq, payload, timeout=timeout)
+      self.last_send = self.links[0].last_send
+      if self.duplex and self.receive_reserve and seq == self.count+2:
+        usb_send(self.reserve, secret+b'reserve', kind, self.reply_count+self.receipts+1, b'end', timeout=.02)
+        # native_usb_trial builds its report after usb_listener closes the sockets.
+        self.reply_retrans = tcp_retrans(self.reserve)
+      return
+    require(2 <= seq <= self.count+1 and len(payload) <= 8192, 'Oversized paired frame')
+    if self.duplex and not self.receive_reserve:
+      self.request_started = (seq, time.monotonic())
+    # A previous reserve winner can expose a two-lane stall even without TCP_INFO.
+    # Stop following the reserve as soon as one primary catches up.
+    # Still send and authenticate both ordinary copies. Do not retry the model or reuse a stale result.
+    if self.intake and self.receive_reserve and self.last_rescue == seq:
+      # Both primaries lost the request race. Do not wait on those same queues for the response.
+      self.send_aux(secret, kind, seq, payload, until)
+    if self.duplex and self.last_aux_sent == seq-1:
+      previous = [row['unacked'] if row else None for row in tcp_outage(self)]
+      # The server has already read this request. The client has read the prior reply.
+      received = seq if self.receive_reserve else seq-1
+      behind = (self.last_rescue == received and received in self.pending and
+                all(n <= received for n in self.next_rx))
+      # On Comma, unread primary replies may already be queued after recovery.
+      # Let them catch up instead of creating a self-sustaining reserve loop.
+      if behind and not self.receive_reserve:
+        behind = not select.select([lane.sock for lane in self.links], [], [], 0)[0]
+      # A request-only stall leaves no missing replies. Reconfirm both queues on every frame.
+      queued = (self.recovery and not self.receive_reserve and not self.reserve_done and self.queue_seq == seq-1
+                and previous == [None, None] and all(self.queued_bytes(lane) for lane in self.links))
+      if behind or queued or (len(previous) == 2 and all(previous)):
+        if not self.receive_reserve:
+          self.last_probe = dict(frame=seq-1, before_pair=previous, missing_pair=behind, rescued=False)
+        self.send_aux(secret, kind, seq, payload, until)
+        if queued:
+          self.queue_seq = seq
+        self.early_aux += 1
+    immediate = self.three_way and not self.receive_reserve and not self.gap_ms
+    first_done = 0
+    for lane, link in enumerate(self.links):
+      if lane and immediate:
+        self.copy_gap_ns = time.perf_counter_ns()-first_done
+      if lane and self.gap_ms:
+        since = time.perf_counter_ns()
+        time.sleep(self.gap_ms / 1000)
+        gap = (time.perf_counter_ns()-since)*1e-6
+        self.gap_range = [min(gap, self.gap_range[0]), max(gap, self.gap_range[1])]
+      timeout = .02 if until is None else min(.02, until-time.monotonic())
+      require(timeout > 0, 'Expired before paired send')
+      usb_send(link, secret + b'pair' + bytes([lane]), kind, seq, payload, timeout=timeout)
+      if not lane and immediate:
+        first_done = time.perf_counter_ns()
+    self.last_send = dict(bytes_written=sum(link.last_send['bytes_written'] for link in self.links))
+    if self.duplex and self.receive_reserve and self.last_aux_sent != seq:
+      # Reuse the exact encoded response. Never start another inference or delay a ready request.
+      now = time.monotonic()
+      delay = self.REPLY_CHECK_MS
+      if self.primary_received is None or now-self.primary_received >= .200:
+        # Both primary lanes may still be stalled, or the 250 ms outage limit is approaching.
+        delay = self.RESCUED_CHECK_MS
+      elif now-self.primary_received >= .050:
+        # Already over budget. Allow delayed ACKs before adding a third copy.
+        delay = self.LATE_CHECK_MS
+      self.reply_due = (now+delay*.001, kind, seq, payload, delay)
+
+  def paired_receive(self, secret, kind, seq, maximum, *, until=None, observations=None):
+    from openpilot.tools.jetson.transport.base import LinkTimeout
+    if seq == 1:
+      timeout = 2 if until is None else until-time.monotonic()
+      require(timeout > 0, 'Expired before initial reply')
+      if self.split_first and self.receive_reserve:
+        links = (*self.links, self.reserve) if self.three_way else self.links
+        return split_receive(links, secret, kind, maximum, time.monotonic()+timeout)
+      return usb_receive(self.links[0], secret, kind, seq, maximum, timeout=timeout)
+    require(seq == self.next_frame and seq <= self.count+2, 'Invalid paired sequence')
+    final = seq == self.count+2
+    deadline = time.monotonic() + 2 if until is None else until
+    retry_reply = None
+    if self.reply_due is not None:
+      when, response_kind, previous, payload, delay = self.reply_due
+      self.reply_due = None
+      require(previous == seq-1 and observations is None, 'Invalid reply recovery sequence')
+      def check_reply():
+        unclear = self.recover_outstanding(secret, response_kind, previous, payload, deadline)
+        if self.recovery and unclear:
+          second = when + (self.RECHECK_MS-delay)*.001
+          if second < retry:
+            observations.insert(0, (second, lambda: self.recover_outstanding(
+              secret, response_kind, previous, payload, deadline, recheck=True)))
+          # A reserve-first request has already spent a recovery interval on the same USB link.
+          queue_ms = self.RESCUED_QUEUE_MS if self.primary_received is None else self.QUEUE_CHECK_MS
+          early = when + (queue_ms-delay)*.001
+          if self.unknown_pair and when < early < min(second, retry):
+            observations.insert(0, (early, lambda: self.early_queue(secret, response_kind, previous, payload, deadline)))
+      observations = [(when, check_reply)]
+      if JETLINK_FRONT and self.recovery and delay == self.REPLY_CHECK_MS:
+        early_at = when - (delay-self.FRONT_REPLY_MS)*.001
+        observations.insert(0, (early_at, lambda: self.check_front_reply(secret, response_kind, previous, payload, deadline, when-delay*.001)))
+      # A lost ACK observation used to leave no further chance to rescue the reply.
+      # Allow the normal two-slot interval for the next request. An auxiliary winner
+      # may already have spent 110 ms waiting, so count from the reply in that case.
+      retry = time.monotonic() + self.REPLY_SILENCE_MS*.001
+      if self.primary_received is not None:
+        retry = max(retry, self.primary_received + self.NEXT_REQUEST_MS*.001)
+      def retry_reply():
+        # A 150 ms slot gap is normal after a >100 ms frame. Require the authenticated
+        # duplicate of this exact request before treating silence as a missing response.
+        if self.last_rescue == previous and time.monotonic() >= retry:
+          self.silence_copy(secret, response_kind, previous, payload, deadline)
+      observations.append((retry, retry_reply))
+    while self.pending or not final or not self.reserve_done:
+      # TCP transport reads exactly one message and keeps partial data on timeout.
+      # Give the other connection a turn even if only a header reached the first.
+      lanes = sorted((j for j in (0, 1) if self.next_rx[j] < seq or not final), key=self.next_rx.__getitem__)
+      left = deadline - time.monotonic()
+      sockets = [self.links[j].sock for j in lanes]
+      if not self.reserve_done:
+        sockets.append(self.reserve.sock)
+      require(sockets and left > 0, 'Paired USB receive expired')
+      if observations:
+        when, capture = observations[0]
+        left = min(left, when-time.monotonic())
+        if left <= 0:
+          observations.pop(0)
+          capture()
+          continue
+      ready, _, _ = select.select(sockets, [], [], left)
+      if not self.reserve_done and self.reserve.sock in ready:
+        try:
+          rescued = self.read_reserve(secret, kind, seq)
+        except LinkTimeout:
+          rescued = None
+        else:
+          # The authenticated copy can arrive after the timer has already fired.
+          if rescued is None and retry_reply is not None:
+            retry_reply()
+        if rescued is not None:
+          require(len(rescued) <= maximum, 'Oversized reserve request')
+          return rescued
+      for j in lanes:
+        link, expected = self.links[j], self.next_rx[j]
+        if link.sock not in ready:
+          continue
+        try:
+          data = usb_receive(link, secret + b'pair' + bytes([j]), kind, expected, 8192, timeout=.0008)
+        except LinkTimeout:
+          continue
+        self.acknowledge(link)
+        self.next_rx[j] += 1
+        digest = hashlib.sha256(data).digest()
+        if expected < seq:
+          require(self.pending.get(expected) == digest, 'Conflicting paired copy')
+          # A reserve winner still owes BOTH normal copies.
+          if min(self.next_rx) > expected:
+            del self.pending[expected]
+          continue
+        require(len(data) <= maximum and len(self.pending) < 20, 'Paired USB backlog or length exceeded')
+        if self.receive_reserve or self.duplex:
+          self.history[seq] = digest
+        self.pending[seq] = digest
+        self.max_pending = max(self.max_pending, len(self.pending))
+        if self.duplex and self.receive_reserve:
+          self.primary_received = time.monotonic()
+        self.secondary_first += j
+        self.next_frame += 1
+        # Consume an already readable duplicate before a long compute interval. Never wait for readiness.
+        other = 1-j
+        if self.eager and self.next_rx[other] == seq and select.select([self.links[other].sock], [], [], 0)[0]:
+          try:
+            copy = usb_receive(self.links[other], secret + b'pair' + bytes([other]), kind, seq, maximum, timeout=.0008)
+          except LinkTimeout:
+            return data  # resumable framing, normal digest check on the next request
+          require(self.pending.pop(seq) == hashlib.sha256(copy).digest(), 'Conflicting paired copy')
+          self.acknowledge(self.links[other])
+          self.next_rx[other] += 1
+          self.early_copies += 1
+        return data
+    require(self.next_rx == [seq, seq], 'Incomplete paired replay')
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, 'Paired USB receipt expired')
+    return usb_receive(self.links[0], secret, kind, seq, maximum, timeout=remaining)
+
+  def drain_idle(self, secret, kind, scheduled):
+    """Verify delayed copies in the existing inter-frame slack. Never consume a new frame."""
+    from openpilot.tools.jetson.transport.base import LinkTimeout
+    verified = 0
+    while self.pending:
+      if scheduled-time.perf_counter_ns() <= 2_000_000:
+        break
+      lane = self.next_rx.index(min(self.next_rx))
+      seq = self.next_rx[lane]
+      require(seq < self.next_frame and seq in self.pending, 'Invalid idle duplicate sequence')
+      link = self.links[lane]
+      # Never wait for a redundant response. Leave the next wake-up to the normal frame clock.
+      if not select.select([link.sock], [], [], 0)[0] or scheduled-time.perf_counter_ns() <= 2_000_000:
+        break
+      try:
+        data = usb_receive(link, secret + b'pair' + bytes([lane]), kind, seq, 8192, timeout=.0008)
+      except LinkTimeout:
+        break  # leave the buffered prefix for the normal receive path
+      require(self.pending[seq] == hashlib.sha256(data).digest(), 'Conflicting paired copy')
+      self.acknowledge(link)
+      self.next_rx[lane] += 1
+      if min(self.next_rx) > seq:
+        del self.pending[seq]
+      verified += 1
+    return verified
+
+  def sample_lanes(self):
+    now = tuple(tcp_retrans(link) for link in self.links)
+    if self.lane_start is None:
+      self.lane_start = now
+    else:
+      delta = [a-b for a, b in zip(now, self.lane_last, strict=True)]
+      require(min(delta) >= 0, 'TCP counter reset')
+      self.both_retrans += int(all(delta))
+    self.lane_last = now
+    return sum(now)
+
+  def summary(self):
+    require(not self.pending and self.next_rx == [self.count+2]*2, 'Missing paired copies')
+    result = dict(secondary_first=self.secondary_first, max_pending=self.max_pending, copies_verified=self.count)
+    if self.recovery:
+      if JETLINK_FRONT and self.receive_reserve:
+        result['front_rescues'] = self.front_rescues
+        if JETLINK_BUNDLE:
+          result['partial_acks'] = self.partial_acks
+      if self.intake:
+        result['receipts'] = self.receipts
+      result.update(ack_hints=self.ack_hints, quick_ack_supported=self.quick_ack, followups=self.followups,
+                    recheck_copies=self.recheck_copies, outq_copies=self.outq_copies, fast_outq=self.fast_outq)
+    if self.reserve is not None:
+      require(self.reserve_done, 'Unverified reserve stream')
+      result.update(rescue_count=self.rescue_count)
+      if self.duplex:
+        result.update(reply_rescues=self.reply_count, early_aux=self.early_aux, silence_copies=self.silence_copies)
+        if self.receive_reserve:
+          require(self.reply_retrans is not None, 'Missing reserve receipt counters')
+          result.update(reply_rescue_bytes=self.reply_bytes, reserve_retrans=self.reply_retrans)
+        else:
+          result.update(reply_rescue_first=self.rescue_first)
+      if self.receive_reserve:
+        result.update(rescue_first=self.rescue_first)
+      else:
+        result.update(rescue_bytes=self.rescue_bytes, reserve_retrans=tcp_retrans(self.reserve))
+    if self.eager:
+      result['early_copies'] = self.early_copies
+    if self.lane_start is not None:
+      totals = [a-b for a, b in zip(self.lane_last, self.lane_start, strict=True)]
+      result.update(lane_retrans=totals, both_retrans_intervals=self.both_retrans, gap_ms=self.gap_ms)
+    if self.gap_ms:
+      result['copy_wait_range_ms'] = [round(v, 6) for v in self.gap_range]
+    return result
+
+
+class OpeningBlocks:
+  """One lossless Zstd frame. Queue a complete first block before compressing the remaining rows."""
+  def __init__(self, raw, state, compressor, *, three_way=False):
+    import numpy as np
+    import zlib
+    import zstandard as zstd
+    data = bytearray(raw[:IMAGE_SIZE//2])
+    data.extend(state)
+    planes = np.frombuffer(data, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
+    planes[3] -= planes[2]
+    planes[2] -= planes[0]
+    planes[1] -= planes[0]
+    rows = planes.reshape(-1, 256)
+    cut = 206 if three_way else 320
+    self.tail = memoryview(data)[cut*256:]
+    self.rows = rows[cut:]
+    self.ctx = compressor.compressobj(size=len(data))
+    head = rows[:cut]
+    np.subtract(head[:, 1:], head[:, :-1], out=head[:, 1:])
+    crc = zlib.crc32(state, zlib.crc32(raw))
+    self.first = b'\x07'+crc.to_bytes(4, 'little')+self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
+
+  def finish(self):
+    import numpy as np
+    np.subtract(self.rows[:, 1:], self.rows[:, :-1], out=self.rows[:, 1:])
+    return self.ctx.compress(self.tail)+self.ctx.flush()
+
+
+def split_send(link, secret, kind, payload, until):
+  """Use independent initial windows. Sequence and authentication domains are separate from retries."""
+  streamed = isinstance(payload, OpeningBlocks)
+  require(until is not None and (streamed or 5 < len(payload) <= RAW_SIZE+5), 'Invalid split request')
+  sizes = []
+  extra_ns = 0
+  links = (*link.links, link.reserve) if getattr(link, 'three_way', False) else link.links
+  pieces = [payload.first] if streamed else [payload[j*len(payload)//len(links):(j+1)*len(payload)//len(links)] for j in range(len(links))]
+  for j, lane in enumerate(links):
+    if streamed and j == 1:
+      started = time.perf_counter_ns()
+      tail = payload.finish()
+      require(len(payload.first)+len(tail) <= RAW_SIZE+5, 'Oversized opening')
+      pieces.extend((tail[:len(tail)//2], tail[len(tail)//2:]) if len(links) == 3 else (tail,))
+      extra_ns = time.perf_counter_ns()-started
+    piece = pieces[j]
+    require(0 < len(piece) <= (RAW_SIZE+5+j)//2, 'Oversized split piece')
+    remaining = until-time.monotonic()
+    require(remaining > 0, 'Expired split request')
+    usb_send(lane, secret+b'first'+bytes([j]), kind, 1, piece, timeout=remaining)
+    sizes.append(lane.last_send['bytes_written'])
+  link.last_send = dict(bytes_written=sum(sizes), first_lanes=sizes, tail_encode_ns=extra_ns)
+
+
+def split_receive(links, secret, kind, maximum, deadline):
+  pieces = []
+  for j, lane in enumerate(links):
+    remaining = deadline-time.monotonic()
+    require(remaining > 0, 'Expired split reception')
+    pieces.append(usb_receive(lane, secret+b'first'+bytes([j]), kind, 1, (maximum+j)//2, timeout=remaining))
+  if len(pieces) == 3:
+    a, b, c = pieces
+    require(JETLINK_PANEL and len(c)-len(b) in (0, 1) and 5 < len(a)+len(b)+len(c) <= maximum
+            and (a[:1] == b'\x07' or max(map(len, pieces))-min(map(len, pieces)) <= 1), 'Invalid triple split')
+    return a+b+c
+  a, b = pieces
+  require(((JETLINK_SOAK and a[:1] == b'\x07') or len(b)-len(a) in (0, 1)) and 5 < len(a)+len(b) <= maximum, 'Invalid split lengths')
+  return a+b
+
+
+def usb_send(link, secret, kind, seq, payload, *, timeout=1):
+  if hasattr(link, 'paired_send'):
+    return link.paired_send(secret, kind, seq, payload)
+  link.send(kind, seq, (usb_tag(secret, kind, seq, payload), payload), timeout=timeout)
+
+
+def usb_receive(link, secret, kind, seq, maximum, *, timeout=2):
+  if hasattr(link, 'paired_receive'):
+    return link.paired_receive(secret, kind, seq, maximum)
+  import hmac
+  from openpilot.selfdrive.modeld.jetlink import protocol as wire
+  message = link.recv(timeout=timeout)
+  padded = (wire.HEADER_SIZE + message.payload.nbytes) % wire.PACKET_MULTIPLE == 0
+  require((message.msg_type, message.seq, message.flags) == (kind, seq, wire.Flag.PADDED if padded else 0)
+          and 32 < message.payload.nbytes <= maximum + 32, 'Invalid bench sequence or length')
+  payload = bytes(message.payload[32:])
+  require(hmac.compare_digest(usb_tag(secret, kind, seq, payload), message.payload[:32]), 'Invalid bench authentication')
+  return payload
+
+
+def motion_xor(raw, prior, shifts):
+  """Predict overlapping pixels only. Borders and recurrent controls stay literal."""
+  import numpy as np
+  require(len(prior) == IMAGE_SIZE and len(shifts) == 2 and max(shifts) < 25, 'Invalid motion reference')
+  data = bytearray(raw)
+  target = np.frombuffer(data, np.uint8, IMAGE_SIZE).reshape(2, 6, 128, 256)
+  source = np.frombuffer(prior, np.uint8).reshape(target.shape)
+  for j, index in enumerate(shifts):
+    dy, dx = divmod(index, 5)
+    y, x = dy-2, dx-2
+    dst = target[j, :, max(0, y):128+min(0, y), max(0, x):256+min(0, x)]
+    src = source[j, :, max(0, -y):128-max(0, y), max(0, -x):256-max(0, x)]
+    np.bitwise_xor(dst, src, out=dst)
+  return data
+
+
+def strip_sizes(shifts):
+  require(len(shifts) == 2 and max(shifts) < 25, 'Invalid strip vectors')
+  return [6*(128*256-(128-abs(v//5-2))*(256-abs(v%5-2))) for v in shifts]
+
+
+def motion_strips(raw, prior, shifts, *, restore=False, compact=False, state=None, dest=None, workspace=None):
+  """Compact form may omit a zero residual only after comparing every overlapping pixel."""
+  import numpy as np
+  sizes = strip_sizes(shifts)
+  controls = RAW_SIZE-IMAGE_SIZE
+  size = sum(sizes)+controls if compact else RAW_SIZE
+  if state is not None:
+    require(not restore and len(state) == controls and len(raw) == IMAGE_SIZE, 'Invalid detached state')
+  else:
+    require(len(raw) == (size if restore else RAW_SIZE), 'Invalid strip reference')
+  require(len(prior) == IMAGE_SIZE, 'Invalid strip reference')
+  if dest is not None:
+    require(restore and isinstance(dest, bytearray) and len(dest) == RAW_SIZE
+            and memoryview(prior).obj is not dest and memoryview(raw).obj is not dest, 'Invalid strip destination')
+  if workspace is not None:
+    require(compact and not restore and dest is None and size <= len(workspace.scratch), 'Invalid encoder scratch')
+    result = memoryview(workspace.scratch)[:size]
+  else:
+    result = dest if dest is not None else bytearray(RAW_SIZE if restore else size)
+  result[-controls:] = raw[-controls:] if state is None else state
+  images, packed = (result, raw) if restore else (raw, result)
+  views, prev = (np.frombuffer(buf, np.uint8, IMAGE_SIZE).reshape(2, 6, 128, 256) for buf in (images, prior))
+  stream = np.frombuffer(packed, np.uint8, size-controls)
+  for j, index in enumerate(shifts):
+    y, x = index//5-2, index%5-2
+    y0, y1 = max(0, y), 128+min(0, y)
+    x0, x1 = max(0, x), 256+min(0, x)
+    pixels = views[j]
+    overlap = pixels[:, y0:y1, x0:x1]
+    reference = prev[j, :, y0-y:y1-y, x0-x:x1-x]
+    if compact:
+      if restore:
+        overlap[:] = reference
+      elif workspace is not None:
+        equal = workspace.matches[:overlap.size].reshape(overlap.shape)
+        np.equal(overlap, reference, out=equal)
+        if not equal.all():
+          return None
+      elif not np.array_equal(overlap, reference):
+        return None
+    edges = []
+    if y:
+      edges.append(pixels[:, :y0] if y > 0 else pixels[:, y1:])
+    if x:
+      columns = pixels[:, y0:y1, :x0] if x > 0 else pixels[:, y0:y1, x1:]
+      edges.append(columns.transpose(0, 2, 1))
+    for edge in edges:
+      block = stream[:edge.size].reshape(edge.shape)
+      stream = stream[edge.size:]
+      if restore:
+        if compact:
+          block = block.copy()
+          block[1] += block[0]
+          block[2] += block[0]
+          block[3] += block[2]
+        np.cumsum(block, axis=-1, dtype=np.uint8, out=edge)
+      else:
+        block[..., 0] = edge[..., 0]
+        np.subtract(edge[..., 1:], edge[..., :-1], out=block[..., 1:])
+        if compact:
+          block[3] -= block[2]
+          block[2] -= block[0]
+          block[1] -= block[0]
+    if not compact:
+      residual = stream[:overlap.size].reshape(overlap.shape)
+      stream = stream[overlap.size:]
+      np.bitwise_xor(residual if restore else overlap, reference, out=overlap if restore else residual)
+  require(not stream.size, 'Trailing strip bytes')
+  return result
+
+
+def motion_encode(raw, prior, compressor, prediction=None, *, strips=False, state=None):
+  """Private bench frames. Estimate two shifts from sparse luma samples without knowing the synthetic trajectory."""
+  import numpy as np
+  if state is not None:
+    require(strips and len(prior) == len(raw) == IMAGE_SIZE and len(state) == RAW_SIZE-IMAGE_SIZE, 'Invalid separate image')
+  else:
+    require(len(raw) == RAW_SIZE and len(prior) in (0, IMAGE_SIZE), 'Invalid sender input')
+  if prior:
+    curr, prev = (np.frombuffer(v, np.uint8, IMAGE_SIZE).reshape(2, 6, 128, 256) for v in (raw, prior))
+    yy, xx = np.arange(5, 124, 14), np.arange(5, 252, 14)
+    if prediction:
+      # Skip only the vector search here. motion_packet still checks every overlap pixel.
+      vectors = prediction[0]
+      if all(np.array_equal(curr[j, 0, yy[:, None], xx], prev[j, 0, yy[:, None]+2-index//5, xx+2-index%5])
+             for j, index in enumerate(vectors)):
+        return motion_packet(raw, prior, vectors, compressor, strips=strips, state=state)
+    shifts = np.arange(-2, 3)
+    a = curr[:, 0, yy[:, None], xx].astype(np.int16)
+    b = prev[:, 0, yy[None, None, :, None]-shifts[:, None, None, None], xx[None, None, None, :]-shifts[None, :, None, None]]
+    cost = np.abs(b-a[:, None, None]).sum(axis=(-2, -1), dtype=np.int32)
+    cost[:, 2, 2] -= 1  # Prefer no motion on ties.
+    vectors = bytes(cost.reshape(2, -1).argmin(axis=1).astype(np.uint8))
+    if prediction is not None:
+      prediction[:] = [vectors]
+    return motion_packet(raw, prior, vectors, compressor, strips=strips, state=state)
+  data = bytearray(raw)
+  rows = np.frombuffer(data, np.uint8, IMAGE_SIZE).reshape(-1, 256)
+  if strips:
+    # Predict the four interleaved luma planes within each view, without a previous image.
+    planes = rows.reshape(2, 6, 128, 256)
+    planes[:, 3] -= planes[:, 2]
+    planes[:, 2] -= planes[:, 0]
+    planes[:, 1] -= planes[:, 0]
+  np.subtract(rows[:, 1:], rows[:, :-1], out=rows[:, 1:])
+  return motion_packet(raw, prior, b'', compressor, initial=data, strips=strips)
+
+
+class StreamEncoder:
+  """Private bench only. Check the whole overlap before dropping any bytes."""
+  def __init__(self, compressor):
+    import numpy as np
+    self.compressor = compressor
+    self.prediction = []
+    self.scratch = bytearray(sum(strip_sizes(bytes(2))) + RAW_SIZE-IMAGE_SIZE)
+    self.matches = np.empty(IMAGE_SIZE//2, np.bool_)
+    self.hits = 0
+
+  def initial(self, raw, state=None, *, pipeline=False, three_way=False):
+    import numpy as np
+    import zlib
+    separate = state is not None
+    require((len(raw) == IMAGE_SIZE and len(state) == RAW_SIZE-IMAGE_SIZE) if separate else len(raw) == RAW_SIZE, 'Invalid initial frame')
+    frames = np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(2, 6, 128, 256)
+    # Only for genuinely reflected pairs. Independent cameras always have the full fallback.
+    if not np.array_equal(frames[0], frames[1, :, :, ::-1]):
+      return motion_encode(bytes(raw)+state if separate else raw, b'', self.compressor, strips=True)
+    if pipeline:
+      require(separate, 'Opening needs separate state')
+      return OpeningBlocks(raw, state, self.compressor.fast, three_way=three_way)
+    data = bytearray(raw[:IMAGE_SIZE//2])
+    data.extend(state if separate else raw[IMAGE_SIZE:])
+    rows = np.frombuffer(data, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
+    rows[3] -= rows[2]
+    rows[2] -= rows[0]
+    rows[1] -= rows[0]
+    np.subtract(rows[..., 1:], rows[..., :-1], out=rows[..., 1:])
+    body = self.compressor.compress(data)
+    if len(body) > RAW_SIZE-1024:
+      return motion_encode(bytes(raw)+state if separate else raw, b'', self.compressor, strips=True)
+    checksum = zlib.crc32(raw)
+    if separate:
+      checksum = zlib.crc32(state, checksum)
+    return bytes([7]) + checksum.to_bytes(4, 'little') + body
+
+  def encode(self, image, prior, state):
+    if self.prediction:
+      vectors = self.prediction[0]
+      block = motion_strips(image, prior, vectors, compact=True, state=state, workspace=self)
+      if block is not None:
+        self.hits += 1
+        return motion_packet(image, prior, vectors, self.compressor, initial=block, strips=True, state=state)
+      self.prediction.clear()
+    return motion_encode(image, prior, self.compressor, self.prediction, strips=True, state=state)
+
+
+def restore_reflected(dest):
+  import numpy as np
+  data = bytearray(RAW_SIZE)
+  data[IMAGE_SIZE:] = dest[IMAGE_SIZE//2:RAW_SIZE-IMAGE_SIZE//2]
+  views = np.frombuffer(data, np.uint8, IMAGE_SIZE).reshape(2, 6, 128, 256)
+  source = np.frombuffer(dest, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
+  np.cumsum(source, axis=-1, dtype=np.uint8, out=views[0])
+  views[0, 1] += views[0, 0]
+  views[0, 2] += views[0, 0]
+  views[0, 3] += views[0, 2]
+  views[1] = views[0, :, :, ::-1]
+  return data
+
+
+def motion_packet(raw, prior, vectors, compressor, *, initial=None, strips=False, state=None):
+  import zlib
+  data, kind = initial, (5 if strips else 2)
+  if vectors and strips:
+    data, kind = (initial if initial is not None else motion_strips(raw, prior, vectors, compact=True, state=state)), 6
+    if data is None:
+      data, kind = motion_strips(raw, prior, vectors, state=state), 4
+  elif vectors:
+    data, kind = motion_xor(raw, prior, vectors), 3
+  body = vectors + compressor.compress(data)
+  if len(body) > RAW_SIZE-1024:
+    body, kind = raw if state is None else bytes(raw)+state, 0
+  crc = zlib.crc32(raw)
+  if state is not None:
+    crc = zlib.crc32(state, crc)
+  return bytes([kind]) + crc.to_bytes(4, 'little') + body
+
+
+def usb_count(balanced, *, soak=False):
+  if balanced and (JETLINK_SOAK or soak):
+    return SOAK_FRAMES
+  return FRAMES * (2 if balanced else 1)
+
+
+def usb_decode(*, strips=False, reuse=False):
+  """Use JetPack's libzstd directly. Fixed output allocation, one context per stream, no pip installs."""
+  import ctypes as c
+  import zlib
+  from contextlib import contextmanager
+  z = c.CDLL('libzstd.so.1')
+  ptr, size = c.c_void_p, c.c_size_t
+  z.ZSTD_createDCtx.argtypes, z.ZSTD_createDCtx.restype = [], ptr
+  z.ZSTD_freeDCtx.argtypes, z.ZSTD_freeDCtx.restype = [ptr], size
+  z.ZSTD_decompress_usingDict.argtypes = [ptr, ptr, size, ptr, size, ptr, size]
+  z.ZSTD_decompress_usingDict.restype = size
+  z.ZSTD_findFrameCompressedSize.argtypes, z.ZSTD_findFrameCompressedSize.restype = [ptr, size], size
+  @contextmanager
+  def decoder():
+    # Only on the second pass. The original replay must own its entire image history.
+    require(not reuse or strips, 'Buffer reuse requires strips')
+    images = [bytearray(RAW_SIZE), bytearray(RAW_SIZE)] if reuse else None
+    dest = c.create_string_buffer(RAW_SIZE)
+    ctx = z.ZSTD_createDCtx()
+    require(ctx, 'Zstd decoder unavailable')
+    def restore(payload, prior):
+      require(5 < len(payload) <= RAW_SIZE + 5, 'Invalid bench block size')
+      flag, crc, body = payload[0], int.from_bytes(payload[1:5], 'little'), payload[5:]
+      if flag == 0:
+        raw = body
+      else:
+        allowed = ((4, 6) if strips else (3,)) if prior else ((5,) if strips else (2,))
+        if not prior and strips and reuse and JETLINK_MIDDLE:
+          allowed = (*allowed, 7)
+        require(flag in (allowed if USB_BALANCED else (1,)) and len(body) <= RAW_SIZE-1024
+                and (flag in (2, 5, 7) or len(prior) == IMAGE_SIZE), 'Invalid temporal block')
+        if flag in (3, 4, 6):
+          vectors, body = body[:2], body[2:]
+        require(body and z.ZSTD_findFrameCompressedSize(body, len(body)) == len(body), 'Invalid temporal block')
+        history = prior if flag == 1 else b''
+        size = sum(strip_sizes(vectors))+RAW_SIZE-IMAGE_SIZE if flag == 6 else RAW_SIZE
+        if flag == 7:
+          size -= IMAGE_SIZE//2
+        n = z.ZSTD_decompress_usingDict(ctx, dest, size, body, len(body), history, len(history))
+        require(n == size, 'Temporal decode failed')
+        if flag in (2, 5):
+          import numpy as np
+          rows = np.frombuffer(dest, np.uint8, IMAGE_SIZE).reshape(-1, 256)
+          np.cumsum(rows, axis=1, dtype=np.uint8, out=rows)
+          if flag == 5:
+            planes = rows.reshape(2, 6, 128, 256)
+            planes[:, 1] += planes[:, 0]
+            planes[:, 2] += planes[:, 0]
+            planes[:, 3] += planes[:, 2]
+        if flag == 7:
+          raw = restore_reflected(dest)
+        elif flag in (4, 6):
+          if images is not None:
+            target = images[int(memoryview(prior).obj is images[0])]
+            raw = motion_strips(memoryview(dest).cast('B')[:size], prior, vectors, restore=True, compact=flag == 6, dest=target)
+          else:
+            raw = bytes(motion_strips(dest[:size], prior, vectors, restore=True, compact=flag == 6))
+        else:
+          raw = bytes(motion_xor(dest.raw, prior, vectors)) if flag == 3 else dest.raw
+      require(len(raw) == RAW_SIZE and zlib.crc32(raw) == crc, 'Temporal checksum failed')
+      return raw
+    try:
+      yield restore
+    finally:
+      z.ZSTD_freeDCtx(ctx)
+  return decoder()
+
+
+def usb_controls(i, hidden):
+  import numpy as np
+  packed = np.zeros(524, np.float32)
+  packed[i % 8] = 1
+  packed[8:12] = [1, 0, ((i-1) % FRAMES + 1 if i else 0) / FRAMES, -.125]
+  packed[12:] = hidden
+  return packed
+
+
+def usb_runner(spec, session, gpu, key):
+  """One fresh recurrent history. Keep raw UINT8 rings for the unmodified CPU model."""
+  import numpy as np
+  from jetlink.queues import PolicyQueues, RingQueue
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  queue = PolicyQueues(spec)
+  native = key in ('native2', 'native4', 'native_checked')
+  if native:
+    queue.img_q = RingQueue(spec.img_buf_shape, np.uint8)
+    queue.big_img_q = RingQueue(spec.img_buf_shape, np.uint8)
+  else:
+    tap = STAGE_TAILS[key][0]
+  dest = {k: np.empty(shape, np.float16) for k, shape in spec.input_shapes.items() if k not in IMAGES}
+  args = dest.copy()
+  for name in IMAGES:
+    dest[name] = np.empty(spec.input_shapes[name], np.uint8) if native else gpu.host_input(name)
+  def run(image, packed):
+    queue.step_into(image, packed, dest)
+    if native:
+      return snapshot(session.run(dest))
+    features = gpu.run_without_graph()
+    validate_outputs(features, STAGE_SHAPES)
+    args[tail_input(key)] = features[tap]
+    return snapshot(session.run(args))
+  return run
+
+
+def bridge_state(packed):
+  """Confirm the server retained exactly the feedback returned over this stream."""
+  raw = packed.tobytes()
+  require(len(raw) == 2096, 'Invalid bridge controls')
+  # Keep the bounded decoder layout. Zstd collapses this zero run.
+  return raw[:48] + hashlib.sha256(raw[48:]).digest() + bytes(2016)
+
+
+def tcp_retrans(link):
+  """Same Linux TCP_INFO layout as nexo_usb.probe. Read only the current test socket."""
+  import socket
+  import struct
+  if hasattr(link, 'paired_receive'):
+    return link.sample_lanes()
+  info = link.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+  require(len(info) == 104, 'Missing TCP retransmit counters')
+  return struct.unpack_from('=I', info, 100)[0]
+
+
+def encode_reply_delta(current, previous):
+  """Shorter replies contain a lossless byte-plane XOR against the last locally computed output."""
+  import zlib
+  require(len(current) == len(previous) == 5152, 'Invalid reply history')
+  delta = (int.from_bytes(current, 'little') ^ int.from_bytes(previous, 'little')).to_bytes(5152, 'little')
+  packed = b'X' + zlib.crc32(current).to_bytes(4, 'little') + zlib.compress(delta[::2] + delta[1::2], 1)
+  return packed if len(packed) < len(current) else current
+
+
+def restore_reply_delta(payload, previous):
+  """Authenticate both copies upstream. Bound expansion, then verify the reconstructed FP16 bytes."""
+  import zlib
+  require(17 < len(payload) < 5164 and payload[12:13] == b'X' and len(previous) == 5152, 'Invalid compressed reply')
+  stream = zlib.decompressobj()
+  try:
+    planes = stream.decompress(payload[17:], 5153)
+  except zlib.error as exc:
+    raise ValueError('Damaged reply delta') from exc
+  require(len(planes) == 5152 and stream.eof and not stream.unused_data and not stream.unconsumed_tail, 'Invalid reply size')
+  delta = bytearray(5152)
+  delta[::2], delta[1::2] = planes[:2576], planes[2576:]
+  raw = (int.from_bytes(delta, 'little') ^ int.from_bytes(previous, 'little')).to_bytes(5152, 'little')
+  require(zlib.crc32(raw) == int.from_bytes(payload[13:17], 'little'), 'Reply history mismatch')
+  return payload[:12] + raw
+
+
+def bridge_reply(actual, service_ns, retrans, *, encoded=None):
+  import struct
+  import numpy as np
+  require(actual.dtype == np.float16 and actual.shape == (2576,) and np.isfinite(actual).all(), 'Invalid native output')
+  return struct.pack('<QI', service_ns, retrans) + (actual.tobytes() if encoded is None else encoded)
+
+
+def bridge_values(payload):
+  import struct
+  import numpy as np
+  require(len(payload) == 5164, 'Invalid bridge reply')
+  service_ns, retrans = struct.unpack_from('<QI', payload)
+  require(0 < service_ns < 2_000_000_000, 'Invalid bridge interval')
+  values = np.frombuffer(payload, '<f2', offset=12).astype(np.float32)
+  require(np.isfinite(values).all(), 'Invalid bridge values')
+  return values, service_ns, retrans
+
+
+def bridge_trace(rows, last, worst):
+  """Align the server's *next* counter with this response. Never subtract clocks on different machines."""
+  events = []
+  for i, (wake, guard, send, service, exchange, total, tx, prior_rx) in enumerate(rows):
+    rx = rows[i+1][-1] if i+1 < len(rows) else last
+    prev_tx = rows[i-1][-2] if i else 0
+    require(tx >= prev_tx and rx >= prior_rx and 0 < service <= exchange, 'Invalid bridge sample')
+    events.append(dict(frame=i, wake_ms=round(wake*1e-6, 6), guard_ms=round(guard*1e-6, 6), send_ms=round(send*1e-6, 6),
+                       service_ms=round(service*1e-6, 6), outside_service_ms=round((exchange-service)*1e-6, 6),
+                       total_ms=round(total*1e-6, 6), comma_retrans=tx-prev_tx, jetson_retrans=rx-prior_rx))
+  steady = events[1:]
+  late = [r for r in steady if r['total_ms'] > 50]
+  return dict(first=events[0], worst=events[worst+1], peak_outside_service=max(steady, key=lambda v: v['outside_service_ms']),
+              slowest=sorted(late, key=lambda v: -v['total_ms'])[:3],
+              retransmits={k: sum(r[k] for r in steady) for k in ('comma_retrans', 'jetson_retrans')},
+              late_with_retrans=sum(bool(r['comma_retrans'] or r['jetson_retrans']) for r in late),
+              late_outside_service_50ms=sum(r['outside_service_ms'] > 50 for r in late))
+
+
+class HudWindow:
+  """Read Jetson renderer counters after replies. A completed write is not optical proof."""
+  def __init__(self):
+    self.first = self.last = self.identity = None
+    self.samples = self.faults = self.updates = 0
+    self.reason = ''
+    self.start = self.end = None
+    self.max_period = self.lag = self.max_lag = 0.
+    self.connection = None
+
+  def observe(self):
+    from openpilot.tools.jetson.state import RUNTIME, read_fresh
+    try:
+      panel = read_fresh(RUNTIME / 'hud-status.json', 1.25, limit=65536)
+      link = read_fresh(RUNTIME / 'ncm-display.json', 1., limit=65536)
+    except (OSError, ValueError, TypeError, OverflowError):
+      panel = link = None
+    self.record(time.monotonic(), panel, link)
+
+  def record(self, now, panel, link):
+    self.samples += 1
+    self.start = now if self.start is None else self.start
+    self.end = now
+    def fresh(t, limit):
+      return type(t) in (int, float) and 0 <= now-t < limit
+
+    try:
+      require(isinstance(link, dict) and link.get('state') == 'connected' and link.get('hello_complete') is True
+              and link.get('transport') == 'ncm-tcp' and fresh(link.get('updated'), 1.)
+              and fresh(link.get('last_hud_rx'), .5), 'hud_link_stale')
+      require(isinstance(panel, dict) and fresh(panel.get('updated'), 1.25), 'hud_status_missing_or_stale')
+      require(panel.get('display_mode') == 'vehicle', 'hud_not_vehicle')
+      require(panel.get('output_final_chunk') is True, 'hud_not_final_chunk')
+      trace = panel['hud_pipeline_trace']
+      stamp = panel['last_panel_send_mono']
+      require(fresh(stamp, 1.25) and stamp == panel['updated'] == trace['updated'] == trace['last_vehicle_write_mono']
+              and trace['input_mode'] == 'vehicle' and trace['version'] == 2, 'hud_stale')
+      connection = link['hud_link']['connection_id']
+      require(isinstance(connection, str) and len(connection) == 32 and link['hud_clock_recovery_pending'] is False, 'hud_session')
+      identity = (panel['pid'], link['pid'], link['connection_anomalies'], trace['panel_gap_count'],
+                  trace['encoder_expired_count'], trace['waiting_episodes'], link['hud_clock_reject_count'], panel.get('encoder_queue_skips', 0))
+      count = trace['encoder_sent_count']
+      require(all(type(v) is int and 0 <= v < 2**63 for v in (*identity, count)) and min(identity[:2]) > 0, 'hud_counters')
+      if self.identity is None:
+        self.connection, self.identity, self.first = connection, identity, (stamp, count)
+      else:
+        require(identity == self.identity and connection == self.connection, 'hud_restart_gap_or_expiry')
+        t, n = self.last
+        if stamp == t:
+          require(count == n, 'hud_counter_changed')
+          return
+        require(t < stamp <= t+1.25 and count > n, 'hud_discontinuity')
+        # Count missed writes across any series of snapshots. A burst cannot erase an earlier deficit.
+        self.lag = max(0., self.lag+20*(stamp-t)-(count-n))
+        self.max_lag = max(self.max_lag, self.lag)
+        self.max_period = max(self.max_period, (stamp-t)/(count-n))
+      self.last = stamp, count
+      self.updates += 1
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+      self.faults += 1
+      self.reason = self.reason or (str(exc) if type(exc) is ValueError else 'hud_schema')
+
+  def result(self):
+    start, before = self.first or (0., 0)
+    end, after = self.last or (0., 0)
+    return dict(samples=self.samples, updates=self.updates, faults=self.faults, reason=self.reason,
+                observed_s=round(self.end-self.start, 6), span_s=round(end-start, 6), writes=after-before,
+                max_deficit_frames=round(self.max_lag, 6), worst_interval_mean_ms=round(1000*self.max_period, 6))
+
+
+def soak_verdict(path, count):
+  """Use timestamps in each device's clock domain. Never extrapolate from a requested FPS."""
+  row = path['hud_window']
+  usb = path['usb']
+  require(count == SOAK_FRAMES and type(count) is int and count % 5 == 0, 'Invalid soak length')
+  require(all(type(row[k]) is int and 0 <= row[k] < 2**31 for k in ('samples', 'updates', 'faults', 'writes'))
+          and row['samples'] == count//5+1 and row['updates']+row['faults'] <= row['samples']
+          and isinstance(row['reason'], str) and bool(row['faults']) == bool(row['reason'])
+          and all(valid_peak(row[k]) for k in ('span_s', 'observed_s', 'max_deficit_frames', 'worst_interval_mean_ms'))
+          and row['span_s'] <= row['observed_s']+1.25, 'Invalid HUD window')
+  acks = path['request_pair']['receipts']
+  require(type(acks) is int and type(usb['response_pair']['receipts']) is int
+          and acks == usb['response_pair']['receipts'] == count-path['request_pair']['rescue_first'], 'Missing intake receipts')
+  duration = usb['steady_elapsed_s']
+  require(valid_peak(duration) and duration >= (count-1)*.05 and abs(duration-row['observed_s']) < 1, 'Invalid soak interval')
+  fps = row['writes']/row['span_s'] if row['span_s'] else 0.
+  covered = (row['faults'] == 0 and row['updates'] > 1 and row['span_s'] >= duration-1.5 and
+             row['updates'] >= row['span_s']/1.25 and 0 < row['worst_interval_mean_ms'] <= 100)
+  # Allow only the one frame of endpoint quantization over the entire observation.
+  hud = covered and row['writes'] >= 20*row['span_s']-1 and fps <= 21 and row['max_deficit_frames'] <= 1
+  ai = path['sample_20hz_exact'] and path['sample_byte_identical'] and usb['steady_slot_hz'] == 20 and usb['service_over_50ms'] == 0
+  return dict(ai_20hz_exact=ai, intake_wire_bytes=acks*68, hud_stream_continuous=covered, hud_write_fps=round(fps, 4) if row['span_s'] else None,
+              hud_20fps_writes=hud, simultaneous_pass=ai and hud, physical_hud_verified=False)
+
+
+def panel_session(snapshot):
+  """Only an idle, fresh, Offroad NCM snapshot can lend the standby display."""
+  import base64
+  from openpilot.tools.jetson.hud import hud_requested
+  require(isinstance(snapshot, dict) and isinstance(snapshot.get('params'), dict), 'missing_snapshot')
+  params = snapshot['params']
+  require(base64.b64decode(params.get('IsOnroad', ''), validate=True) in (b'0', b'False')
+          and base64.b64decode(params.get('ClusterHudDebug', ''), validate=True) in (b'', b'0', b'False')
+          and not hud_requested(snapshot), 'display_requested_or_unknown')
+  session = snapshot.get('hud_ncm_session')
+  require(isinstance(session, str) and len(session) == 32, 'no_ncm_session')
+  return session
+
+
+class PanelClock:
+  """Record only completed access units, with a deadline for every submitted test frame."""
+  def __init__(self):
+    self.rows = []
+    self.missing = 0
+    self.start = self.end = None
+    self.frame = 0
+
+  def summary(self):
+    period = 50_000_000
+    require(self.end > self.start, 'Missing HUD timing window')
+    rows = [(at, done) for at, done in self.rows if self.start <= done <= self.end]
+    require(rows and all(done >= at for at, done in rows), 'No completed diagnostic HUD writes')
+    gaps = [b-a for a, b in zip([self.start]+[v for _, v in rows], [v for _, v in rows]+[self.end], strict=True)]
+    require(min(gaps) >= 0, 'Invalid HUD write order')
+    return dict(state='measured', writes=len(rows), duration_ns=self.end-self.start, max_gap_ns=max(gaps),
+                missed=sum(done-at > period for at, done in rows), skipped=self.missing,
+                peak_ns=max(done-at for at, done in rows))
+
+
+def panel_score(row, elapsed, exact):
+  require(isinstance(row, dict), 'Missing diagnostic panel report')
+  if row.get('state') != 'measured':
+    require(row.get('state') in ('no_standby', 'active_renderer', 'missing_snapshot', 'display_requested_or_unknown',
+                                 'no_ncm_session', 'no_lease', 'unsupported_panel', 'invalid_snapshot', 'missing_adapter', 'missing_ffmpeg'),
+            'Unknown diagnostic panel status')
+    return dict(state=row['state'], write_fps=None, writes_20fps=False, simultaneous_pass=False)
+  duration, writes, gap, late, skipped, peak = (row[k] for k in ('duration_ns', 'writes', 'max_gap_ns', 'missed', 'skipped', 'peak_ns'))
+  require(all(type(n) is int and 0 <= n < 2**60 for n in (duration, writes, gap, late, skipped, peak))
+          and abs(duration*1e-9-elapsed) < .5 and 0 < gap <= duration and 0 < peak and 0 <= late <= writes
+          and (peak > 50_000_000) == bool(late) and writes > 0 and gap*(writes+1) >= duration, 'Invalid panel timing')
+  passed = not late and not skipped and gap <= 100_000_000 and abs(writes*50_000_000-duration) <= 50_000_000
+  return dict(state='measured', write_fps=round(writes*1e9/duration, 4), writes_20fps=passed,
+              simultaneous_pass=passed and exact is True)
+
+
+def panel_picture(width, height, mirror):
+  """Offroad status only. No vehicle pixels, signals, predictions or changes to Params."""
+  from PIL import Image, ImageDraw, ImageFont
+  from openpilot.tools.jetson.boot_display import panel_frame
+  face = str(ROOT / 'current/openpilot/selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf')
+  font = ImageFont.truetype(face, 40)
+  canvas = Image.new('RGB', (width, height), '#101821')
+  draw = ImageDraw.Draw(canvas)
+  draw.text((64, 46), 'NEXO FE    /    JETLINK USB    /    OFFROAD', font=font, fill='#65d7bb')
+  draw.text((64, 134), 'AI 추론 및 HUD 동시 전송 시험 중', font=font, fill='white')
+  draw.text((64, 213), '주행 불가    ·    진단 전용 화면', font=font, fill='#ffbf75')
+  draw.rectangle((64, 334, width-65, 365), fill='#26394a')
+  import numpy as np
+  pixels = np.array(panel_frame(canvas, mirror).convert('RGBA'))
+  view = memoryview(pixels).cast('B')
+  # Portrait upload. Reuse the buffer once FFmpeg's synchronous stdin write has consumed it.
+  bar = pixels[64:width-64, height-366:height-334, :3]
+  if not mirror & 1:
+    bar = bar[::-1]
+  def render(tick, frame):
+    y = round(len(bar)*min(frame, SOAK_FRAMES)/SOAK_FRAMES)
+    bar[:y] = (101, 215, 187)
+    bar[y:] = (38, 57, 74)
+    mark = (tick*12)%(len(bar)-15)
+    bar[mark:mark+15] = 255
+    return view
+  return render
+
+
+@contextmanager
+def run_panel_clock(clock, pipeline, timing, render, check):
+  import threading
+  stop, ready = threading.Event(), threading.Event()
+  errors = []
+  def drive():
+    try:
+      period = 50_000_000
+      due = time.monotonic_ns()
+      tick = 0
+      while not stop.wait(max(0., (due-time.monotonic_ns())*1e-9)):
+        check()
+        now = time.monotonic_ns()
+        lost = max(0, (now-due)//period)
+        if clock.start is not None and clock.end is None:
+          clock.missing += lost
+        due += lost*period
+        timing.update(capture_mono=due*1e-9, display_mode='bench')
+        clock.pending.append(due)
+        pipeline.submit_rgba(render(tick, clock.frame), pipeline.width, pipeline.height)
+        require(not timing.get('encoder_queue_skips') and len(clock.pending) <= 4, 'HUD encoder backlog')
+        if clock.rows:
+          require(now-clock.rows[-1][1] < 250_000_000, 'HUD output stalled')
+          ready.set()
+        tick += 1
+        due += period
+    except Exception as exc:
+      errors.append(exc)
+      ready.set()
+  def healthy():
+    if errors:
+      raise RuntimeError('Diagnostic HUD stopped') from errors[0]
+    pipeline.check_error()
+    require(clock.rows and time.monotonic_ns()-clock.rows[-1][1] < 250_000_000, 'No current panel write')
+  thread = threading.Thread(target=drive, daemon=True)
+  thread.start()
+  try:
+    require(ready.wait(4), 'HUD startup timeout')
+    healthy()
+    clock.check = healthy
+    yield clock
+    healthy()
+  finally:
+    stop.set()
+    thread.join(1)
+    require(not thread.is_alive(), 'HUD submit did not stop')
+
+
+@contextmanager
+def diagnostic_hud():
+  """Temporary protected standby lease, only for the explicit detached-panel test."""
+  from collections import deque
+  from contextlib import ExitStack
+  from openpilot.tools.jetson.state import RUNTIME, read_fresh
+  try:
+    from openpilot.tools.jetson import display_owner, boot_display, hud_encoder
+    from openpilot.tools.jetson.snapshot import read_snapshot
+    session = panel_session(read_snapshot())
+  except ImportError:
+    yield dict(state='missing_adapter')
+    return
+  except (ValueError, TypeError) as exc:
+    reason = str(exc)
+    yield dict(state=reason if reason in ('missing_snapshot', 'display_requested_or_unknown', 'no_ncm_session') else 'invalid_snapshot')
+    return
+  if display_owner.hud_requested() or read_fresh(RUNTIME / 'hud-status.json', 2):
+    yield dict(state='active_renderer')
+    return
+  import subprocess
+  try:
+    muxers = subprocess.run(['/usr/bin/ffmpeg', '-hide_banner', '-muxers'], capture_output=True, timeout=4, check=True)
+    encoders = subprocess.run(['/usr/bin/ffmpeg', '-hide_banner', '-encoders'], capture_output=True, timeout=4, check=True)
+    if b'avi' not in muxers.stdout.split() or b'libx264' not in encoders.stdout.split():
+      raise ValueError('Missing AVI or libx264')
+  except (ValueError, OSError, subprocess.SubprocessError):
+    yield dict(state='missing_ffmpeg')
+    return
+  directory = display_owner.DIRECTORY
+  if (not read_fresh(RUNTIME / 'boot-panel-write.json', 8.) or directory.is_symlink() or not directory.is_dir()
+      or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077):
+    yield dict(state='no_standby')
+    return
+
+  def check():
+    require(panel_session(read_snapshot()) == session, 'NCM display owner changed')
+  clock = PanelClock()
+  clock.pending = deque()
+  timing = {}
+  with ExitStack() as stack:
+    # Reuse the protected boot path, including the no-reset panel adapter and RAM bus lock.
+    boot_display.prepare()
+    import cluster_usb_display as usb
+    from cluster_h264_pipeline import H264UsbPipeline
+    if usb.find_supported_usb_product(0x0092) != 0x0092:
+      yield dict(state='unsupported_panel')
+      return
+    check()
+    if not stack.enter_context(display_owner.panel_owner(hud=True, timeout=4.)):
+      yield dict(state='no_lease')
+      return
+    check()
+    stack.callback(setattr, usb, '_set_cluster_hud_connected', usb._set_cluster_hud_connected)
+    usb._set_cluster_hud_connected = lambda _: None  # Same private diagnostic policy as Carrot boot_display.
+    class Panel(usb.TuringUsbDisplay):
+      def _reset_and_reconnect(self):
+        raise RuntimeError('Diagnostic USB reset prohibited')
+
+      def close(self):
+        self._disconnected = True  # Preserve the last status until the normal boot display resumes.
+        super().close()
+
+    class Pipeline(hud_encoder.pipeline_class(H264UsbPipeline, timing)):
+      def _hud_access_unit(self, raw):
+        check()
+        super()._hud_access_unit(raw)
+        require(timing.get('output_final_chunk') is True and timing.get('last_encoded_mode') == 'bench', 'Missing final panel chunk')
+        clock.rows.append((clock.pending.popleft(), time.monotonic_ns()))
+
+    panel = Panel(brightness=65, display_fps=20, expected_product_id=0x0092)
+    stack.callback(panel.close)
+    panel.open()
+    width, height = panel.landscape_width, panel.landscape_height
+    require(width == 1920 and height in (462, 480), 'Unsupported diagnostic size')
+    snapshot = read_snapshot()
+    check()
+    import base64
+    mirror = int(base64.b64decode(snapshot['params'].get('ClusterHudMirror', ''), validate=True) or b'0')
+    render = panel_picture(width, height, mirror)
+    pipe = Pipeline(panel, height, width, 1, 20, '2333k', 1, 'ffmpeg', '', '/usr/bin/ffmpeg', 'libx264',
+                    '', 'nv12', 0, 'vbr-cfr', False, 0, False, False, '', False, ffmpeg_threads=1)
+    stack.callback(pipe.close)
+    check()
+    pipe.start()
+    yield stack.enter_context(run_panel_clock(clock, pipe, timing, render, check))
+
+
+def send_intake(link, secret, kind, seq):
+  # A four-byte authenticated frame number carries no model output and cannot complete a request.
+  require(link.intake and link.receive_reserve and link.last_intake < seq <= link.count+1, 'Invalid intake')
+  usb_send(link.reserve, secret+b'reserve', kind, link.reply_count+link.receipts+1, seq.to_bytes(4, 'little'), timeout=.02)
+  link.receipts += 1
+  link.last_intake = seq
+
+
+def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False):
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  results, durations = [], []
+  prior = b''
+  keep = not frames
+  hud = HudWindow() if JETLINK_SOAK and delta_replies else None
+  active = getattr(link, 'panel_clock', None)
+  if USB_BRIDGE:
+    initial_tx = tcp_retrans(link)
+  hidden = np.zeros(512, np.float32)
+  count = usb_count(USB_BALANCED)
+  for i in range(count + 1):
+    payload = usb_receive(link, secret, Msg.INFER_REQ, i+1, RAW_SIZE+5)
+    if hud and i and link.primary_received is not None:
+      send_intake(link, secret, Msg.INFER_RESP, i+1)
+    start = time.perf_counter_ns()
+    raw = restore(payload, prior)
+    if keep:
+      if JETLINK_SOAK and i >= 256:
+        # The synthetic shifts repeat every 256 images. Never reset recurrent state.
+        prior = frames[i % 256]
+        require(raw.startswith(prior), 'Nonperiodic photo input')
+      else:
+        prior = raw[:IMAGE_SIZE]
+      frames.append(prior)
+    else:
+      # Compare every byte before queue feedback. Hold just a view until the next decode.
+      require(len(frames[i]) == IMAGE_SIZE and raw.startswith(frames[i]), 'Changed USB replay images')
+      prior = memoryview(raw)[:IMAGE_SIZE].toreadonly() if delta_replies else raw[:IMAGE_SIZE]
+    packed = usb_controls(i, hidden)
+    require((bridge_state(packed) if USB_BRIDGE else packed.tobytes()) == raw[IMAGE_SIZE:], 'Remote feedback mismatch')
+    image = np.frombuffer(prior, np.uint8).reshape(spec.warped_shape)
+    actual = run(image, packed)
+    hidden = actual[spec.output_slices['hidden_state']]
+    results.append(actual)
+    encoded = encode_reply_delta(actual.tobytes(), results[-2].tobytes()) if delta_replies and i else None
+    service_ns = time.perf_counter_ns()-start
+    if USB_BRIDGE:
+      response = bridge_reply(actual, service_ns, tcp_retrans(link)-initial_tx, encoded=encoded)
+    else:
+      response = actual.astype(np.float32).tobytes()
+    usb_send(link, secret, Msg.INFER_RESP, i+1, response)
+    # Exclude the deliberate second write delay from service, but never from the client deadline.
+    durations.append((service_ns if USB_SPACED else time.perf_counter_ns()-start)*1e-6)
+    if active is not None:
+      if i == 0:
+        active.start = time.monotonic_ns()
+      if i == count:
+        active.end = time.monotonic_ns()
+      active.frame = i
+      active.check()
+    if hud and i % 5 == 0:
+      hud.observe()
+      if i == count:
+        link.hud_window = hud.result()
+  if USB_BRIDGE:
+    # Receipt makes even the last response's retransmits observable, outside the timed interval.
+    require(usb_receive(link, secret, Msg.INFER_REQ, count+2, 3) == b'end', 'Missing bridge receipt')
+    usb_send(link, secret, Msg.INFER_RESP, count+2, (tcp_retrans(link)-initial_tx).to_bytes(4, 'little'))
+  return results, timing_summary(durations[1:], count=count)
+
+
+def usb_interface():
+  from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
+  iface = ncm.host_interface('enxf65282d69e40')
+  ncm.require_usb_route(iface, ncm.JETSON_ADDR, ncm.COMMA_ADDR, host=True)
+  return iface
+
+
+@contextmanager
+def usb_listener(key, *, schedule=None):
+  import socket
+  from contextlib import ExitStack
+  from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
+  host, peer = ncm.JETSON_ADDR, ncm.COMMA_ADDR
+  iface = usb_interface()
+  index = socket.if_nametoindex(iface)
+  secret = os.urandom(32)
+  paired = USB_PAIRED and key in DUAL_PATHS
+  with ExitStack() as sockets, socket.socket() as listener:
+    ncm.bind_device(listener, iface)
+    listener.bind((host, 0))
+    connections = 3 if paired and key in ('native_control', 'native_tuned') else 2 if paired else 1
+    listener.listen(connections)
+    listener.settimeout(8)
+    port = listener.getsockname()[1]
+    # Only the verified SSH controller receives the session key. Never include it in a report.
+    extra = '' if schedule is None else ' ' + json.dumps(schedule, separators=(',', ':'), allow_nan=False)
+    line = f'NEXO1 {key} {port} {secret.hex()}{extra}\n'.encode()
+    require(os.write(USB_READY, line) == len(line), 'Controller unavailable')
+    peers = {}
+    for _ in range(connections):
+      conn, address = listener.accept()
+      sockets.enter_context(conn)
+      require(address[0] == peer and socket.if_nametoindex(iface) == index, 'Unexpected USB peer')
+      peers[address[1]] = ncm.JetlinkNcmTcpTransport(conn)
+    listener.close()
+    ncm.require_usb_route(iface, host, peer, host=True)
+    links = [peers[k] for k in sorted(peers)]
+    require(len(links) == connections, 'Missing USB connection')
+    reserve = dict(reserve=links[2], receive_reserve=True, duplex=True) if connections == 3 else {}
+    yield (PairedUSB(links[:2], usb_count(True), **reserve, **PairedUSB.options(key, USB_SPACED)) if paired else links[0]), secret
+    require(socket.if_nametoindex(iface) == index, 'USB link changed')
+    ncm.require_usb_route(iface, host, peer, host=True)
+
+
+def usb_four_threads(path, *, spin=False):
+  import onnxruntime as ort
+  from types import SimpleNamespace
+  opts = ort.SessionOptions()
+  opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+  opts.intra_op_num_threads = 4
+  opts.inter_op_num_threads = 1
+  if not spin:
+    opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
+  session = ort.InferenceSession(str(path), sess_options=opts, providers=['CPUExecutionProvider'])
+  require(session.get_providers() == ['CPUExecutionProvider'] and [v.name for v in session.get_outputs()] == ['outputs'],
+          'Unexpected CPU worker')
+  return SimpleNamespace(run=lambda args: {'outputs': session.run(['outputs'], args)[0]})
+
+
+def usb_compare(spec, frames, ref, runs, records, name, thread_control=None):
+  """Independent CPU queues and feedback. Never use any candidate's hidden state as a reference."""
+  import numpy as np
+  from jetlink.queues import PolicyQueues
+  queue = PolicyQueues(spec)
+  hidden = np.zeros(512, np.float32)
+  for i, frame in enumerate(frames):
+    image = np.frombuffer(frame, np.uint8).reshape(spec.warped_shape)
+    feeds = queue.step(image, usb_controls(i, hidden))
+    for k in IMAGES:
+      feeds[k] = feeds[k].astype(np.uint8)
+    expected = snapshot(ref.run(feeds))
+    hidden = expected[spec.output_slices['hidden_state']]
+    if thread_control is not None:
+      # Identical feeds, original graph, default spin, change only intra-op thread count.
+      layer_row(records['native2'], 'same_input_4t', snapshot(thread_control.run(feeds)), expected)
+    for key, results in runs.items():
+      compare_photo(records[key], key, name, i, results[i], expected)
+
+
+def compare_photo(record, key, name, i, actual, expected):
+  layer_row(record, name, actual, expected)
+  if key == 'native_screened' and name == 'original':
+    screen = record['screen']
+    screen.setdefault('first_byte_drift', 0)
+    if actual.tobytes() != expected.tobytes() and not screen['first_byte_drift']:
+      screen['first_byte_drift'] = i+1
+  if USB_BALANCED and i == FRAMES:
+    record[name + '_first_window'] = record[name][0]
+  if record[name][0]:
+    record.setdefault(name + '_first', i+1)
+
+
+# ORT session-local settings only. Preserve the installed graph, original outputs and independent reference sessions.
+NATIVE_PROFILES = ((2, 'DISABLE_ALL'), (3, 'DISABLE_ALL'), (2, 'ENABLE_BASIC'), (3, 'ENABLE_BASIC'),
+                   (4, 'ENABLE_BASIC'), (2, 'ENABLE_EXTENDED'), (2, 'ENABLE_ALL'), (4, 'ENABLE_ALL'))
+
+
+def native_session(path, profile):
+  import onnxruntime as ort
+  from types import SimpleNamespace
+  require(profile in NATIVE_PROFILES and ort.__version__ == '1.23.2', 'Unexpected native profile')
+  opts = ort.SessionOptions()
+  opts.intra_op_num_threads, level = profile
+  opts.inter_op_num_threads = 1
+  opts.graph_optimization_level = getattr(ort.GraphOptimizationLevel, 'ORT_' + level)
+  session = ort.InferenceSession(str(path), sess_options=opts, providers=['CPUExecutionProvider'])
+  require(session.get_providers() == ['CPUExecutionProvider'] and [v.name for v in session.get_outputs()] == ['outputs'],
+          'Unexpected native session')
+  return SimpleNamespace(run=lambda feeds: {'outputs': session.run(['outputs'], feeds)[0]})
+
+
+def screen_native(path, samples, progress):
+  """Use the fastest exact session on the fixed set. The recurrent photo sequence is held out."""
+  from openpilot.tools.jetson.model_accuracy import input_digest
+  rows = [row for batch in samples.values() for row in batch]
+  require(len(rows) == 24, 'Missing native controls')
+  scores = []
+  for index, profile in enumerate(NATIVE_PROFILES):
+    progress['phase'] = 'native_profile_' + str(index)
+    try:
+      session = native_session(path, profile)
+    except (RuntimeError, ValueError):
+      if not index:
+        raise
+      scores.append([-1, 0])
+      continue
+    durations = []
+    for feeds, baseline, digest, _ in rows:
+      start = time.perf_counter_ns()
+      actual = snapshot(session.run(feeds))
+      elapsed = time.perf_counter_ns()-start
+      require(input_digest(feeds) == digest, 'Changed native input')
+      if actual.tobytes() != baseline.tobytes():
+        break
+      durations.append(elapsed*1e-6)
+    del session
+    scores.append([len(durations), timing_summary(durations, count=24)[1] if len(durations) == 24 else 0])
+    require(scores[0][0] == 24, 'Native profile changed original')
+  selected = min((i for i, (n, _) in enumerate(scores) if n == 24), key=lambda i: scores[i][1])
+  return selected, scores
+
+
+# Thread-sensitive FP32 intermediates were observed between the first and third residual blocks.
+# Each file is an exact cut from the pinned CPU execution graph, held only in a sealed memfd.
+ARM_CHAIN = (
+  ('armfirst', 4, '5e016579f730febb459e2efe92f745343b9c5b877b41126a3c2cb9ea54583e8d'),
+  ('armmid', 2, '1ac33028ec99705f47bdc668d9d4a6be460fbf9d242277a1657207a7b5f8ad80'),
+  ('armlate', 6, 'e84e90c5e342e6dedfb2f31d1bbd04efd242208ec8516fc8c13a7488de61e58d'),
+  ('armheads', 2, '14b3e574ffd73c0ac9ec737487f5532f65eb1b6547b07a3ea7a7538c57d86fbc'),
+)
+
+
+def arm_files(model, stack):
+  from onnx import TensorProto, helper
+  require(hashlib.sha256(model.SerializeToString()).hexdigest() == ARM_EXPORT, 'Unverified CPU graph')
+  g = model.graph
+  a, b, c = (helper.make_tensor_value_info('InsertedPrecisionFreeCast_vision/' + name, TensorProto.FLOAT, shape)
+             for name, shape in (('add_1', (1, 64, 32, 64)), ('add_3', (1, 128, 16, 32)), ('view', (1, 1024))))
+  cuts = ((g.input[:2], [a]), ([a], [b]), ([b], [c]), ([c, *g.input[2:]], g.output))
+  return [stack.enter_context(sealed_file(cut_stage(model, name, inputs, outputs, pin)))
+          for (name, _, pin), (inputs, outputs) in zip(ARM_CHAIN, cuts, strict=True)]
+
+
+class ChainFinite:
+  """One synchronous chain. Adapted from Jetlink StatefulQueues._all_finite (see ../jetson/LICENSE.jetlink)."""
+  def __init__(self):
+    import numpy as np
+    self.bits = np.empty(32768 if JETLINK_BUNDLE else 2576, np.uint16)
+    self.flags = np.empty(384*16*32, np.bool_)
+
+  def check(self, value):
+    import numpy as np
+    if value.size > self.flags.size:
+      return np.isfinite(value).all()
+    flags = self.flags[:value.size].reshape(value.shape)
+    if value.dtype == np.float16 and value.size <= self.bits.size:
+      bits = self.bits[:value.size].reshape(value.shape)
+      np.bitwise_and(value.view(np.uint16), 0x7c00, out=bits)
+      np.equal(bits, 0x7c00, out=flags)
+      return not flags.any()
+    return np.isfinite(value, out=flags).all()
+
+
+class BoundCPU:
+  """Reuse CPU tensors only within one synchronous chain. The caller snapshots the final result."""
+  def __init__(self, session):
+    import numpy as np
+    import onnxruntime as ort
+    self.session = session
+    self.io = session.io_binding()
+    self.inputs = {}
+    self.outputs = []
+    self.owners = []
+    types = {'tensor(float)': np.float32, 'tensor(float16)': np.float16}
+    for desc in session.get_outputs():
+      require(desc.type in types and desc.shape and all(type(d) is int and d > 0 for d in desc.shape)
+              and (math.prod(desc.shape) <= 384*16*32 or
+                   (getattr(desc, 'name', None) == 'InsertedPrecisionFreeCast_vision/conv2d'
+                    and desc.type == 'tensor(float)' and list(desc.shape) == [1, 64, 64, 128])), 'Unexpected bound tensor')
+      data = np.empty(desc.shape, types[desc.type])
+      owner = ort.OrtValue.ortvalue_from_numpy(data)
+      self.owners.append(owner)
+      self.io.bind_ortvalue_output(desc.name, owner)
+      self.outputs.append(data)
+
+  def run(self, feeds):
+    import numpy as np
+    for name, value in feeds.items():
+      # Rebind fixed test cases and fresh feedback queues. Never cache an implicit contiguous copy by source identity.
+      if self.inputs.get(name) is not value:
+        contiguous = np.ascontiguousarray(value)
+        self.io.bind_cpu_input(name, contiguous)
+        self.inputs[name] = contiguous
+    self.session.run_with_iobinding(self.io)
+    return self.outputs
+
+
+def arm_chain(paths, *, folded=False, schedule=None, gpu=None):
+  import numpy as np
+  import onnxruntime as ort
+  from types import SimpleNamespace
+  require(ort.__version__ == '1.23.2', 'Unverified ORT')
+  import resource
+  def create(path, threads, spin, *, unpack=False, outputs=1, inter=1, block_base=0):
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads, opts.inter_op_num_threads = threads, inter
+    if inter > 1:
+      # Schedule independent head operators inside this one inference only.
+      opts.execution_mode = ort.ExecutionMode.ORT_PARALLEL
+      opts.add_session_config_entry('session.inter_op.allow_spinning', '0')
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    opts.add_session_config_entry('session.intra_op.allow_spinning', '1' if spin else '0')
+    if spin:
+      # Only the active session can spin.
+      opts.add_session_config_entry('session.force_spinning_stop', '1')
+    if block_base:
+      # Finer partitions can change Tanh rounding. Never apply to middle or policy sessions.
+      require((threads == 4 and block_base in (1, 2)) or (threads == 6 and block_base == 1), 'Unexpected ARM partition')
+      opts.add_session_config_entry('session.dynamic_block_base', str(block_base))
+    if unpack:
+      # Static Gemm weights otherwise select a different accumulation path on ARM.
+      opts.add_session_config_entry('session.disable_prepacking', '1')
+    s = ort.InferenceSession(str(path), sess_options=opts, providers=['CPUExecutionProvider'])
+    require(s.get_providers() == ['CPUExecutionProvider'] and len(s.get_outputs()) == outputs, 'Invalid ARM chain')
+    return s, [v.name for v in s.get_inputs()], [v.name for v in s.get_outputs()]
+
+  if gpu is not None:
+    require(schedule == ARM_SCHEDULES[0] and not folded, 'Unsupported GPU suffix')
+  policy_run = middle_run = None
+  project = getattr(gpu, 'late', None)
+  bundle = getattr(gpu, 'bundle', None)
+  reference = None
+  lookup = pixel_normalizer() if schedule is not None and schedule[0] == 'lut' else None
+  chain = []
+  bindings = {}
+  for path, (stage, threads, _) in zip(paths, ARM_CHAIN, strict=True):
+    spin = False
+    inter = 1
+    block_base = 0
+    if schedule is not None:
+      require(not folded and schedule in ARM_SCHEDULES, 'Unexpected ARM schedule')
+      _, _, split, head_threads, head_inter, head_spin, late, _, bound, cached, middle_spin, stem, _, _, _, _, late_spin, front, late_base = schedule
+      spin = stage != 'armlate' or late_spin
+      if stage == 'armlate' and not late:
+        block_base = late_base
+      if stage == 'armfirst':
+        spin, block_base = front
+      if getattr(gpu, 'middle', None) is not None and stage in ('armfirst', 'armmid'):
+        if stage == 'armmid':
+          middle_run = middle_runner(gpu.middle, path, create)
+        chain.append([])
+        continue
+      if stage == 'armfirst' and stem:
+        # Tanh can change at a parallel chunk boundary. Keep GELU and both residuals on the proven path.
+        prefix, suffix = path
+        chain.append([create(prefix, *stem), create(suffix, threads, spin)])
+        continue
+      if stage == 'armheads':
+        threads, inter, spin = head_threads, head_inter, head_spin
+        if cached:
+          require(bound and isinstance(path, tuple) and len(path) == 2, 'Missing policy bindings')
+          graph, constants = path
+          if getattr(gpu, 'policy', None) is not None:
+            policy_run = policy_runner(gpu.policy, constants, create)
+            chain.append([])
+            continue
+          session, names, outputs = create(graph, threads, spin, inter=inter)
+          live = [name for name in names if name not in constants]
+          require(len(live) == 5 and names == live + list(constants) and len(constants) == 43, 'Changed policy inputs')
+          runner = BoundCPU(session)
+          for name, weight in constants.items():
+            runner.io.bind_cpu_input(name, weight)
+          bindings[session] = runner
+          chain.append([(session, live, outputs)])
+          continue
+      if stage == 'armmid' and split:
+        chain.append([create(part, n, middle_spin, outputs=2 if i % 2 == 0 else 1)
+                      for i, (part, n) in enumerate(zip(path, (6, 2, 6, 2), strict=True))])
+        continue
+      if stage == 'armlate' and bundle is not None:
+        require(threads == 6 and not spin and not late and not block_base and len(bundle.parts) == (1 if JETLINK_FUSED else 3), 'Unexpected bundle schedule')
+        reference = create(bundle.reference, threads, False, outputs=9)[0]
+        chain.append([create(part, threads, False) for part in bundle.parts])
+        continue
+      if stage == 'armlate' and project is not None:
+        require(len(project.parts) == 9 and threads == 6 and not spin and not late, 'Unexpected GPU chain')
+        reference = create(project.reference, threads, False, outputs=9)[0]
+        chain.append([create(part, threads, False, outputs=2 if i < 8 else 1) for i, part in enumerate(project.parts)])
+        continue
+      if stage == 'armlate' and late:
+        chain.append([create(part, n, active) for part, (n, active) in zip(path, late, strict=True)])
+        continue
+    chain.append([create(path, threads, spin, inter=inter, unpack=folded and stage == 'armheads', block_base=block_base)])
+  durations = [[] for _ in chain]
+  finite = ChainFinite() if schedule is not None else None
+  front_cpu = []
+  def run(feeds):
+    nonlocal reference
+    values = feeds.copy()
+    for index, (stage, row) in enumerate(zip(chain, durations, strict=True)):
+      start = time.perf_counter_ns()
+      if index == 0 and schedule is not None:
+        before = resource.getrusage(resource.RUSAGE_SELF)
+      if index == 0 and gpu is not None:
+        values['InsertedPrecisionFreeCast_vision/gelu_2' if middle_run else stage[0][1][0]] = gpu.run(feeds)
+      if index == 1 and middle_run:
+        values['InsertedPrecisionFreeCast_vision/add_3'] = middle_run(values['InsertedPrecisionFreeCast_vision/gelu_2'])
+      if index == 0 and lookup is not None:
+        values['InsertedPrecisionFreeCast_vision/div'] = lookup(feeds)
+      controls = None
+      if index == 3 and policy_run is not None:
+        values['outputs'] = policy_run(values)
+        require(finite.check(values['outputs']), 'Invalid policy output')
+      if index == 2 and JETLINK_FUSED and bundle is not None:
+        key = 'InsertedPrecisionFreeCast_vision/add_3'
+        if reference is not None:
+          controls = reference.run(None, {key: values[key]})
+        values[stage[0][1][0]] = bundle.run(0, values[key], controls)
+      elif index == 2 and reference is not None:
+        controls = reference.run(None, {k: values[k] for k in stage[0][1]})
+      for block, (session, names, outputs) in enumerate(stage):
+        inputs = {k: values[k] for k in names}
+        if schedule is not None and schedule[8]:
+          if session not in bindings:
+            bindings[session] = BoundCPU(session)
+          results = bindings[session].run(inputs)
+        else:
+          results = session.run(outputs, inputs)
+        for out, value in zip(outputs, results, strict=True):
+          require(finite.check(value) if finite else np.isfinite(value).all(), 'Invalid ARM intermediate')
+          values[out] = value
+        if index == 2 and bundle is not None and not JETLINK_FUSED and block < 2:
+          values[stage[block+1][1][0]] = bundle.run(block, results[0], controls)
+        if index == 2 and project is not None and block < 8:
+          # Next CPU part consumes this projection and the unchanged FP32 residual.
+          key = stage[block+1][1][0]
+          values[key] = project.run(block, results[0], None if controls is None else controls[block+1])
+      if controls is not None:
+        require(results[0].tobytes() == controls[0].tobytes(), 'Late vision boundary drift')
+        if len(row) == 23:
+          reference = None
+      row.append((time.perf_counter_ns()-start)*1e-6)
+      if index == 0 and schedule is not None:
+        after = resource.getrusage(resource.RUSAGE_SELF)
+        cpu = (after.ru_utime-before.ru_utime) + (after.ru_stime-before.ru_stime)
+        front_cpu.append([round(1000*cpu, 3), after.ru_nivcsw-before.ru_nivcsw, after.ru_majflt-before.ru_majflt])
+    return {'outputs': values['outputs']}
+  return SimpleNamespace(run=run, durations=durations, front_cpu=front_cpu)
+
+
+def qualify_chain(spec, paths, original, samples, frames, progress, *, folded=False, schedule=None, targets=None, gpu=None):
+  """First 24 photo inputs include the previously missed 16th request. Never supply reference state to the candidate."""
+  import numpy as np
+  from openpilot.tools.jetson.model_accuracy import input_digest
+  require(len(frames) >= 24, 'Missing recurrent controls')
+  progress['phase'] = 'arm_chain_screen'
+  if schedule is None:
+    baseline = native_session(original, NATIVE_PROFILES[0])
+    candidate = arm_chain(paths, folded=True) if folded else arm_chain(paths)
+  else:
+    require(not folded and len(targets) == len(frames), 'Missing original photo outputs')
+    baseline = None
+    candidate = arm_chain(paths, schedule=schedule, gpu=gpu) if gpu is not None else arm_chain(paths, schedule=schedule)
+  evidence = dict(fixed_exact=0, photo_exact=0, selected='native2')
+  for batch in samples.values():
+    for feeds, expected, digest, _ in batch:
+      actual = snapshot(candidate.run(feeds))
+      require(input_digest(feeds) == digest, 'Changed chain inputs')
+      if actual.tobytes() != expected.tobytes():
+        return baseline, evidence
+      evidence['fixed_exact'] += 1
+  require(evidence['fixed_exact'] == 24, 'Incomplete fixed controls')
+  reference = usb_runner(spec, baseline, None, 'native2') if baseline is not None else None
+  trial = usb_runner(spec, candidate, None, 'native2')
+  left, right = np.zeros((2, 512), np.float32)
+  for i, raw in enumerate(frames[:24]):
+    image = np.frombuffer(raw, np.uint8).reshape(spec.warped_shape)
+    expected = reference(image, usb_controls(i, left)) if reference is not None else targets[i]
+    started = time.perf_counter_ns()
+    actual = trial(image, usb_controls(i, right))
+    if schedule is not None:
+      evidence.setdefault('busy_ms', []).append((time.perf_counter_ns()-started)*1e-6)
+    if actual.tobytes() != expected.tobytes():
+      return baseline, evidence
+    if reference is not None:
+      left = expected[spec.output_slices['hidden_state']]
+    right = actual[spec.output_slices['hidden_state']]
+    evidence['photo_exact'] += 1
+  evidence['selected'] = 'arm_chain'
+  return candidate, evidence
+
+
+def usb_paths(spec, gpu, tails, original, graph, samples, progress):
+  from contextlib import ExitStack
+  from openpilot.tools.jetson import model_accuracy
+  frames, runs, records = [], {}, {}
+  for key in USB_PATHS:
+    progress['phase'] = 'prepare_' + key
+    with ExitStack() as stack:
+      native = key in ('native2', 'native4', 'native_checked', 'native_screened')
+      compute = 'view' if key in ('view_pair', 'view_spaced') else 'native2' if key == 'native_screened' else key
+      path = original if native else tails[compute]
+      if key == 'native_screened':
+        session, screen = qualify_chain(spec, tails[key], original, samples, frames, progress)
+      elif key == 'native_checked':
+        chosen, scores = screen_native(path, samples, progress)
+        session = native_session(path, NATIVE_PROFILES[chosen])
+      elif key == 'view' or USB_BALANCED:
+        session, = cpu_references(stack, path, None, progress)
+      else:
+        session = usb_four_threads(path)
+      if native:
+        fixed = {}
+        for batch in samples.values():
+          for feeds, baseline, digest, wide in batch:
+            actual = snapshot(session.run(feeds))
+            require(model_accuracy.input_digest(feeds) == digest, 'Changed native input')
+            if key in ('native_checked', 'native_screened'):
+              require(actual.tobytes() == baseline.tobytes(), 'Selected session changed on reload')
+            layer_row(fixed, 'original', actual, baseline)
+            layer_row(fixed, 'wide', actual, wide)
+      else:
+        fixed = cadence_static(samples, gpu, session, compute)
+      progress['phase'] = 'wire_' + key
+      if key == 'native_screened' and screen['selected'] == 'arm_chain':
+        for row in session.durations:
+          row.clear()
+      run = usb_runner(spec, session, gpu, compute)
+      with usb_decode() as restore, usb_listener(key) as (link, secret):
+        outputs, service = usb_serve(link, secret, spec, run, frames, restore)
+      runs[key] = outputs
+      records[key] = dict(static_original=fixed['original'], static_wide=fixed['wide'], service_ms=service)
+      if key == 'native_checked':
+        records[key].update(profile_index=chosen, profile_scores=scores)
+      if key == 'native_screened':
+        records[key]['screen'] = screen
+        if screen['selected'] == 'arm_chain':
+          screen['stages_ms'] = [timing_summary(row[1:], count=usb_count(True)) for row in session.durations]
+      if USB_PAIRED and key in DUAL_PATHS:
+        records[key]['request_pair'] = link.summary()
+      if key == ('view_spaced' if USB_SPACED else 'view_pair'):
+        control = runs['view_pair' if USB_SPACED else 'view']
+        require(all(a.tobytes() == b.tobytes() for a, b in zip(outputs, control, strict=True)), 'Paired inference drift')
+        records[key]['same_outputs'] = True
+      del run, session
+  for name, path in (('original', original), ('wide', graph)):
+    with ExitStack() as stack:
+      ref, = cpu_references(stack, path, None, progress)
+      progress['phase'] = 'photo_reference_' + name
+      control = usb_four_threads(original, spin=True) if 'native2' in records and name == 'original' else None
+      usb_compare(spec, frames, ref, runs, records, name, control)
+      del control
+  return records
+
+
+def usb_encode(raw, prior):
+  import zlib
+  import zstandard as zstd
+  require(len(raw) == RAW_SIZE and len(prior) in (0, IMAGE_SIZE), 'Invalid sender input')
+  body = raw
+  if prior:
+    history = zstd.ZstdCompressionDict(prior, dict_type=zstd.DICT_TYPE_RAWCONTENT)
+    compressed = zstd.ZstdCompressor(level=2, dict_data=history, write_checksum=True).compress(raw)
+    if len(compressed) <= RAW_SIZE - 1024:
+      body = compressed
+  return bytes([int(body is not raw)]) + zlib.crc32(raw).to_bytes(4, 'little') + body
+
+
+# Limit a dual-stream outage to five periods. Keep the actual 50 ms pass criterion separate.
+OUTAGE_MS = 250
+RESCUE_WAIT_MS = 2
+
+
+def reserve_request(link, secret, kind, seq, payload, until):
+  """Comma only. Try once before Linux RTO, only while both primary sockets still have unacked data."""
+  if seq == 1:
+    return
+  final = seq == link.count+2
+  if not final:
+    if link.last_aux_sent == seq:
+      return
+    def outstanding():
+      return [row['unacked'] if row else None for row in tcp_outage(link)]
+    probe = link.last_probe = dict(frame=seq-1, after_pair=outstanding(), rescued=False)
+    if not all(probe['after_pair']):
+      return
+    if getattr(link, 'three_way', False) and link.intake and not link.gap_ms:
+      # Poll the response and the authenticated receipt immediately. Recheck both queues
+      # from the receive loop at the old 5+2 ms deadline, never sleep between the writes.
+      require(link.request_started[0] == seq, 'Stale ACK budget')
+      def recheck_pair():
+        if 'after_wait' in probe or link.last_intake >= seq or link.last_aux_sent >= seq or link.reserve_done:
+          return
+        probe['after_wait'] = outstanding()
+        if all(probe['after_wait']):
+          link.send_aux(secret, kind, seq, payload, until)
+      return link.request_started[1]+(COPY_GAP_MS+RESCUE_WAIT_MS)*.001, recheck_pair
+    now = time.monotonic()
+    require(until > now, 'Expired before ACK check')
+    left = min(RESCUE_WAIT_MS*.001, until-now)
+    # Charge the first write, actual spacing and the second write to one ACK budget.
+    # Even if preempted past it, poll current replies and recheck both ACKs before sending.
+    if link.request_started is not None:
+      started_seq, start = link.request_started
+      require(started_seq == seq, 'Stale ACK budget')
+      left = min(left, max(0., start+(link.gap_ms+RESCUE_WAIT_MS)*.001-now))
+    # A readable duplicate of an older reply cannot confirm delivery of this request.
+    current = [lane.sock for lane, expected in zip(link.links, link.next_rx, strict=True) if expected == seq]
+    if select.select(current, [], [], left)[0]:
+      return
+    probe['after_wait'] = outstanding()
+    if not all(probe['after_wait']):
+      return
+    link.send_aux(secret, kind, seq, payload, until)
+    return
+  timeout = min(.02, until-time.monotonic())
+  require(timeout > 0, 'Expired before reserve write')
+  usb_send(link.reserve, secret+b'reserve', kind, link.rescue_count+1, b'end', timeout=timeout)
+
+
+def stall_observations(link, seq, scheduled, until):
+  # Sample only *after* a missed steady deadline, before and after the observed 210 ms RTO.
+  def capture():
+    from openpilot.tools.nexo_usb import probe
+    drops = probe.read(probe.NET / 'usb0/statistics/tx_dropped')
+    link.last_probe.setdefault('stalls', []).append(dict(
+      frame=seq-1, elapsed_ms=round((time.perf_counter_ns()-scheduled)*1e-6, 3),
+      tx_dropped_total=int(drops) if drops and drops.isdecimal() else None, lanes=tcp_outage(link)))
+  return [(until-(OUTAGE_MS-ms)*.001, capture) for ms in (120, 230)]
+
+
+def bounded_exchange(link, secret, seq, payload, scheduled):
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  limit = scheduled + OUTAGE_MS*1000000
+  until = time.monotonic() + (limit-time.perf_counter_ns())*1e-9
+  phase = 'send'
+  try:
+    options = {}
+    link.paired_send(secret, Msg.INFER_REQ, seq, payload, until=until)
+    if getattr(link, 'reserve', None) is not None:
+      phase = 'reserve'
+      ack_check = reserve_request(link, secret, Msg.INFER_REQ, seq, payload, until)
+      if 2 <= seq <= link.count+1:
+        timers = options['observations'] = stall_observations(link, seq, scheduled, until)
+        if link.duplex and link.last_aux_sent < seq:
+          first = link.request_timer(secret, Msg.INFER_REQ, seq, payload, until, until-OUTAGE_MS*.001)
+          timers.insert(0, first)
+          # If a lane was acknowledged or TCP_INFO was unavailable, recheck once before silence recovery.
+          if link.recovery and link.last_probe.get('after_wait', link.last_probe['after_pair']) != [0, 0]:
+            check_at = link.request_started[1] + link.RECHECK_MS*.001
+            if check_at < first[0]:
+              timers.insert(0, (check_at, lambda: link.recover_outstanding(
+                secret, Msg.INFER_REQ, seq, payload, until, recheck=True)))
+              early = link.request_started[1] + link.QUEUE_CHECK_MS*.001
+              if link.last_probe['after_pair'] == [None, None] and early < check_at:
+                timers.insert(0, (early, lambda: link.early_queue(secret, Msg.INFER_REQ, seq, payload, until)))
+          if getattr(link, 'intake', False):
+            def check_intake():
+              if link.last_intake < seq and link.last_aux_sent < seq:
+                link.silence_copy(secret, Msg.INFER_REQ, seq, payload, until)
+                link.intake_retries += 1
+            due = until-(OUTAGE_MS-INTAKE_MS)*.001
+            if link.three_way:
+              # Encoding and guard time are not time on the wire. Still leave 30 ms for recovery.
+              due = min(until-(OUTAGE_MS-20)*.001, max(due, link.request_started[1]+.010))
+            if ack_check is not None:
+              timers.append(ack_check)
+            timers.append((due, check_intake))
+            timers.sort(key=lambda item: item[0])
+    written = time.perf_counter_ns()
+    phase = 'reply'
+    reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=until, **options)
+    require(time.perf_counter_ns() <= limit, 'Late reply')
+    return written, reply
+  except (ValueError, OSError) as exc:
+    elapsed = (time.perf_counter_ns()-scheduled)*1e-6
+    # Local counters only. A missing response provides no Jetson-side service timing.
+    delta = None
+    if getattr(link, 'lane_last', None) is not None:
+      try:
+        delta = [tcp_retrans(sock)-old for sock, old in zip(link.links, link.lane_last, strict=True)]
+      except (OSError, ValueError):
+        pass
+    raise ValueError(f'USB frame {seq-1} {phase} aborted at {elapsed:.2f} ms, limit {OUTAGE_MS} ms, comma_retrans={delta}, {exc}') from exc
+
+
+def tcp_outage(link):
+  """Best effort, local Linux TCP_INFO only. Counters may cover a previous outstanding duplicate."""
+  import socket
+  import struct
+  lanes = []
+  for lane in link.links:
+    try:
+      raw = lane.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+      rto, _, _, _, unacked, _, lost, retrans = struct.unpack_from('=8I', raw, 8)
+      lanes.append(dict(rto_us=rto, unacked=unacked, lost=lost, retrans_out=retrans, buffered=lane.rx.available))
+    except (AttributeError, OSError, struct.error):
+      lanes.append(None)
+  return lanes
+
+
+def send_evidence(link, frame):
+  """Keep lane-local write evidence even if the transport closed a partially written socket."""
+  lanes = []
+  for lane in link.links:
+    info = getattr(lane, 'last_send', None)
+    if not info or info.get('seq') != frame+1:
+      lanes.append(None)
+      continue
+    lanes.append({key: info.get(key) for key in ('bytes_written', 'elapsed_s', 'budget_s', 'failed')})
+  result = dict(frame=frame, lanes=lanes)
+  probe = getattr(link, 'last_probe', None)
+  if probe and probe['frame'] == frame:
+    result['ack_probe'] = probe
+  return result
+
+
+def request_mss(link):
+  import socket
+  try:
+    mss = [lane.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG) for lane in link.links]
+    return mss if len(mss) == 2 and min(mss) > 0 else None
+  except (AttributeError, OSError):
+    return None
+
+
+class StripCompressor:
+  """Retry only small, verified compact strips which would span multiple TCP segments."""
+  def __init__(self, fast, mss):
+    import zstandard as zstd
+    self.fast = fast
+    self.target = min(mss) if mss else None
+    self.dense = zstd.ZstdCompressor(level=16, write_content_size=False) if mss else None
+    self.retries = self.fitted = self.saved = 0
+
+  def compress(self, data):
+    from openpilot.selfdrive.modeld.jetlink import protocol as wire
+    result = self.fast.compress(data)
+    # Initial and nonzero-residual packets use the full input, never the slower encoder.
+    if self.dense is None or len(data) > RAW_SIZE-IMAGE_SIZE+sum(strip_sizes(b'\0\0')):
+      return result
+    def length(body):
+      size = wire.HEADER_SIZE + 32 + 5 + 2 + len(body)  # authentication, kind/CRC, two vectors
+      return size + int(size % wire.PACKET_MULTIPLE == 0)
+    before = length(result)
+    if before > self.target:
+      self.retries += 1
+      alternative = self.dense.compress(data)
+      after = length(alternative)
+      if after < before:
+        self.saved += before-after
+        self.fitted += int(after <= self.target)
+        return alternative
+    return result
+
+
+def request_volume(link, sizes):
+  """Steady JLNK bytes on both connections. A single MSS sample estimates size, not packet loss."""
+  require(sizes and all(n > 0 and n % 2 == 0 for n in sizes), 'Invalid paired lengths')
+  mss = request_mss(link)
+  return dict(paired_bytes=sum(sizes), end_mss=mss,
+              copies_over_mss=[sum(n > 2*m for n in sizes) for m in mss] if mss else None)
+
+
+def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reuse_motion=False, hash_outputs=False, bounded=False,
+               journal=None, reference=None, candidate=False, middle=False, soak=False):
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.nexo_usb.inference import photo_frame
+  period = 50000000
+  prior = b''
+  received = hashlib.sha256() if hash_outputs else None
+  hidden = np.zeros(512, np.float32)
+  times = {k: [] for k in ('encode', 'exchange', 'total')}
+  sizes = []
+  require(not bridge or balanced, 'Bridge requires motion blocks')
+  count = usb_count(balanced, soak=soak)
+  if bridge:
+    trace = []
+    initial_tx = tcp_retrans(link)
+  if balanced:
+    import zstandard as zstd
+    compressor = zstd.ZstdCompressor(level=1)
+    if bounded:
+      compressor = StripCompressor(compressor, request_mss(link))
+  require(not middle or (candidate and bounded and balanced and bridge and reuse_motion), 'Invalid middle stream')
+  accelerated = middle and getattr(link, 'three_way', False)
+  if accelerated:
+    # Keep all pixel checks and CRCs. No level-16 re-encoding in the 50 ms slot.
+    compressor.dense = None
+    enc_samples = []
+    peak_gap = (0, 0)
+  encoder = StreamEncoder(compressor) if middle else None
+  split = middle and link.split_first
+  if split:
+    # Allocate the Zstd workspace before timing, with no photo, history or inference state.
+    compressor.fast.compress(bytes(RAW_SIZE))
+  prediction = [] if reuse_motion else None
+  scheduled = misses = skipped = cold = fallbacks = compact_frames = 0
+  previous_reply = b''
+  delta_frames = reply_bytes = idle_verified = 0
+  peak_write = slow_probe = None
+  image_digest = hashlib.sha256() if bounded else None
+  if journal is not None:
+    require(bounded and bridge and hash_outputs and len(reference) == (count+1 if candidate else 0), 'Missing original replies')
+    journal.update(completed=0, matched=0 if candidate else None, misses=0, skipped=0, service_over_50ms=0, steady_ns=[])
+  for i in range(count + 1):
+    image = photo_frame(planes, i)
+    if bounded:
+      image_digest.update(image)
+    if i:
+      if bounded and link.pending:
+        idle_verified += link.drain_idle(secret, Msg.INFER_RESP, scheduled)
+      left = scheduled - time.perf_counter_ns()
+      if left > 0:
+        time.sleep(left*1e-9)
+    else:
+      scheduled = time.perf_counter_ns()
+    awake = time.perf_counter_ns()
+    guard()
+    start = time.perf_counter_ns()
+    if accelerated:
+      cpu_start = time.thread_time_ns()
+    packed = usb_controls(i, hidden)
+    if split and not i:
+      image_bytes = memoryview(np.ascontiguousarray(image)).cast('B').toreadonly()
+      payload = encoder.initial(image_bytes, bridge_state(packed), pipeline=link.intake, three_way=link.three_way)
+      reflected = isinstance(payload, OpeningBlocks) or payload[0] == 7
+    elif bounded and i:
+      # photo_frame owns a fresh pair. Retain it through the next overlap check without two full-image copies.
+      image_bytes = memoryview(np.ascontiguousarray(image)).cast('B').toreadonly()
+      state = bridge_state(packed)
+      payload = encoder.encode(image_bytes, prior, state) if encoder else motion_encode(image_bytes, prior, compressor, prediction, strips=True, state=state)
+    else:
+      image_bytes = image.tobytes()
+      raw = image_bytes + (bridge_state(packed) if bridge else packed.tobytes())
+      if encoder:
+        payload = encoder.initial(raw)
+        reflected = payload[0] == 7
+      else:
+        payload = motion_encode(raw, prior, compressor, prediction, strips=bounded) if balanced else usb_encode(raw, prior)
+    sent = time.perf_counter_ns()
+    if accelerated and i:
+      enc_samples.append((sent-start, time.thread_time_ns()-cpu_start, i, len(payload)))
+    if journal is not None:
+      journal['in_flight'] = dict(frame=i, wake_ms=round((awake-scheduled)*1e-6, 6), guard_ms=round((start-awake)*1e-6, 6),
+                                  encode_ms=round((sent-start)*1e-6, 6), request_payload_bytes=None if isinstance(payload, OpeningBlocks) else len(payload))
+    if bounded:
+      written, response = bounded_exchange(link, secret, i+1, payload, scheduled)
+      if accelerated and i:
+        peak_gap = max(peak_gap, (link.copy_gap_ns, i))
+    else:
+      usb_send(link, secret, Msg.INFER_REQ, i+1, payload)
+      written = time.perf_counter_ns()
+      response = usb_receive(link, secret, Msg.INFER_RESP, i+1, 5164 if bridge else 2576*4)
+    if bridge:
+      if bounded and i:
+        reply_bytes += 2*len(response)
+        if candidate and len(response) < 5164:
+          response = restore_reply_delta(response, previous_reply)
+          delta_frames += 1
+      values, service, remote_tx = bridge_values(response)
+      if candidate:
+        previous_reply = response[12:]
+      if received is not None:
+        received.update(response[12:])
+      local_tx = tcp_retrans(link)-initial_tx
+    else:
+      values = np.frombuffer(response, np.float32)
+      require(values.shape == (2576,) and np.isfinite(values).all(), 'Invalid USB inference')
+    if journal is not None:
+      # The reference bytes stay on Comma, never sent as feedback to the candidate.
+      if candidate:
+        require(response[12:] == reference[i], f'Original output drift at frame {i}')
+      else:
+        reference.append(response[12:])
+    hidden = values[1064:1576].copy()
+    prior = image_bytes
+    end = time.perf_counter_ns()
+    if bounded:
+      require(end-scheduled <= OUTAGE_MS*1000000, f'USB frame {i} expired during decode')
+    if bridge:
+      trace.append((awake-scheduled, start-awake, written-sent, service, end-sent, end-scheduled, local_tx, remote_tx))
+    if journal is not None:
+      if i and (peak_write is None or written-sent > peak_write['pair_ns']):
+        peak_write = dict(send_evidence(link, i), pair_ns=written-sent, total_ns=end-scheduled,
+                          service_ns=service, comma_retrans=local_tx-trace[-2][6])
+      if i and link.last_probe and 'stalls' in link.last_probe and (slow_probe is None or end-scheduled > slow_probe['total_ns']):
+        slow_probe = dict(link.last_probe, total_ns=end-scheduled, service_ns=service)
+        journal['slow_probe'] = slow_probe
+      journal.pop('in_flight')
+      journal.update(completed=i+1, matched=i+1 if candidate else None, last_frame=i,
+                     last_total_ms=round((end-scheduled)*1e-6, 6), last_service_ms=round(service*1e-6, 6))
+      if not i:
+        journal['first_ms'] = journal['last_total_ms']
+    if not i:
+      if split:
+        first_lanes = link.last_send['first_lanes']
+        tail_ns = link.last_send['tail_encode_ns']
+        first_encode_ms = round((sent-start+tail_ns)*1e-6, 6)
+      first_size = link.last_send['bytes_written']
+      first_end = end
+      cold = end-scheduled
+      scheduled = end + period
+      continue
+    fallbacks += payload[0] == 0
+    compact_frames += payload[0] == 6
+    sizes.append(link.last_send['bytes_written'])
+    for k, interval in (('encode', sent-start), ('exchange', end-sent), ('total', end-scheduled)):
+      times[k].append(interval*1e-6)
+    scheduled += period
+    if end > scheduled:
+      misses += 1
+      lost = (end-scheduled+period-1)//period
+      skipped += lost
+      scheduled += lost*period
+    if journal is not None:
+      if count == SOAK_FRAMES and i % 600 == 0:
+        print(f"NEXO {'candidate' if candidate else 'reference'} {i}/{count} misses={misses} skipped={skipped}", file=sys.stderr, flush=True)
+      journal.update(misses=misses, skipped=skipped)
+      journal['steady_ns'].append((trace[-1][5], service))
+      journal['service_over_50ms'] += int(service > period)
+  guard()
+  result = dict(first_ms=round(cold*1e-6, 6), first_missed=cold > period, misses=misses, skipped=skipped,
+                request_bytes=timing_summary(sizes, count=count),
+                ms={k: timing_summary(v, count=count) for k, v in times.items()})
+  if accelerated:
+    result['peak_encodes'] = [dict(frame=i, payload_bytes=n, wall_ms=wall*1e-6, thread_ms=cpu*1e-6)
+                              for wall, cpu, i, n in sorted(enc_samples, reverse=True)[:5]]
+    result['intake_retries'] = link.intake_retries
+    result['peak_copy_gap'] = dict(ns=peak_gap[0], frame=peak_gap[1])
+  if encoder:
+    result.update(verified_predictions=encoder.hits, reflected_first=reflected)
+    if split:
+      result.update(first_lanes=first_lanes, first_encode_ms=first_encode_ms)
+      if link.intake:
+        result.update(tail_encode_ms=round(tail_ns*1e-6, 6), steady_elapsed_s=round((end-first_end)*1e-9, 6))
+  if balanced:
+    worst = int(np.argmax(times['total']))
+    result.update(first_request_bytes=first_size, steady_raw=fallbacks, p99_ms=round(float(np.percentile(times['total'], 99)), 6),
+                  worst_steady_frame=worst+1, worst_ms={k: round(v[worst], 6) for k, v in times.items()})
+  if bridge:
+    if bounded:
+      # Flushing outstanding dual copies and reading the receipt share one outage budget.
+      _, receipt = bounded_exchange(link, secret, count+2, b'end', time.perf_counter_ns())
+    else:
+      usb_send(link, secret, Msg.INFER_REQ, count+2, b'end')
+      receipt = usb_receive(link, secret, Msg.INFER_RESP, count+2, 4)
+    require(len(receipt) == 4, 'Invalid bridge receipt')
+    if received is not None:
+      result['received_sha256'] = received.hexdigest()
+    result['trace'] = bridge_trace(trace, int.from_bytes(receipt, 'little'), worst)
+    if bounded:
+      # Each duration is local to one device. No synchronized clocks required.
+      residual = [(total-service)*1e-6 for _, _, _, service, _, total, _, _ in trace[1:]]
+      result['outside_service_total_ms'] = timing_summary(residual, count=count)
+      result['service_over_50ms'] = sum(row[3] > period for row in trace[1:])
+      if link.duplex:
+        result['slow_reserve_replies'] = reply_evidence(link, trace)
+      result['request_volume'] = request_volume(link, sizes)
+      result['image_sha256'] = image_digest.hexdigest()
+      result['request_volume']['with_reserve_bytes'] = sum(sizes) + link.rescue_bytes
+      if slow_probe:
+        result['slow_probe'] = slow_probe
+      if peak_write is not None:
+        # Jetson samples before each reply. Its next sample (or the final receipt) covers this response.
+        frame = peak_write['frame']
+        following = trace[frame+1][-1] if frame < count else int.from_bytes(receipt, 'little')
+        peak_write['jetson_retrans'] = following-trace[frame][-1]
+        result['peak_pair_write'] = peak_write
+      result['idle_verified_replies'] = idle_verified
+      result['request_volume'].update(target_mss=compressor.target, compact_retries=compressor.retries,
+                                      fitted_frames=compressor.fitted, paired_bytes_saved=2*compressor.saved)
+      result['compact_frames'] = compact_frames
+      result.update(delta_replies=delta_frames, paired_reply_payload_bytes=reply_bytes)
+    if hasattr(link, 'paired_receive'):
+      result['response_pair'] = link.summary()
+  return result
+
+
+def reply_evidence(link, trace):
+  """Join authenticated reserve frame numbers to client timings, even after a late duplicate."""
+  require(len(link.reply_frames) == link.reply_count and sum(link.reply_frames.values()) == link.rescue_first,
+          'Incomplete reply history')
+  events = []
+  for frame, first in link.reply_frames.items():
+    require(1 <= frame < len(trace), 'Invalid reply history')
+    service, total = trace[frame][3], trace[frame][5]
+    events.append(dict(frame=frame, first=first, service_ms=round(service*1e-6, 6),
+                       total_ms=round(total*1e-6, 6), missed=total > 50_000_000))
+  return sorted(events, key=lambda row: -row['total_ms'])[:3]
+
+
+def gadget_counts():
+  """Read outside timed inference. These counters include other traffic on usb0."""
+  from openpilot.tools.nexo_usb import probe
+  counts = {}
+  for key in ('tx_dropped', 'rx_dropped', 'tx_errors', 'rx_errors'):
+    value = probe.read(probe.NET / 'usb0/statistics' / key)
+    if value and value.isdecimal():
+      counts[key] = int(value)
+  try:
+    counts.update(probe.uether_stats())
+  except (OSError, RuntimeError, ValueError):
+    pass
+  return counts
+
+
+def gadget_delta(before, after):
+  return {k: after[k]-before[k] if k in after and k in before and after[k] >= before[k] else None
+          for k in ('tx_dropped', 'rx_dropped', 'tx_errors', 'rx_errors', 'tx_pkts_rcvd', 'tx_throttle')}
+
+
+def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=False, spaced=False, native=False, folded=False,
+                 tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
+  from contextlib import ExitStack
+  paths = SPACED_PATHS if spaced else PAIRED_PATHS if paired else BRIDGE_PATHS if bridge else BALANCED_PATHS if balanced else USB_PATHS
+  if native:
+    require(spaced and paired and bridge and balanced, 'Native USB requires guarded paired streams')
+    paths = TUNED_PATHS if tuned else FOLDED_PATHS if folded else NATIVE_PATHS
+  import socket
+  from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
+  from openpilot.tools.nexo_usb import probe
+  deadline = time.monotonic() + timeout
+  index = socket.if_nametoindex('usb0')
+  def check():
+    probe.guard()
+    require(time.monotonic() < deadline and socket.if_nametoindex('usb0') == index, 'USB deadline or interface changed')
+  timings = {}
+  reference = []
+  selection = {}
+  line = bytearray()
+  while True:
+    check()
+    if not select.select([peer.stdout], [], [], .05)[0]:
+      continue
+    chunk = os.read(peer.stdout.fileno(), 8192)
+    require(chunk and len(line)+len(chunk) < 65536, 'Missing or excessive SSH reply')
+    line.extend(chunk)
+    if b'\n' not in line:
+      continue
+    require(line.count(b'\n') == 1 and line.endswith(b'\n'), 'Unexpected SSH data')
+    if line.startswith(b'{'):
+      result = json.loads(line)
+      require(peer.wait(timeout=5) == 0, 'SSH controller failed')
+      check()
+      if result.get('status') == 'aborted':
+        return result
+      require(len(timings) == len(paths), 'Incomplete USB trial')
+      if native:
+        if tuned:
+          proof = result['paths']['native_tuned']['screen']
+          require(all(selection[k] == proof[k] for k in ('scores', 'rematch', 'schedule_index')), 'Changed schedule evidence')
+        return verify_native_usb(result, timings, folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu,
+                                 policy_gpu=policy_gpu, front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak, panel=panel)
+      return verify_usb(result, timings, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
+    parts = line.split()
+    line.clear()
+    candidate = tuned and len(timings) == 1
+    require(len(parts) == (5 if candidate else 4) and parts[0] == b'NEXO1' and len(timings) < len(paths), 'Unexpected SSH handshake')
+    key = paths[len(timings)]
+    require(parts[1] == key.encode() and parts[2].isdigit() and len(parts[2]) <= 5
+            and len(parts[3]) == 64 and all(v in b'0123456789abcdef' for v in parts[3]), 'Invalid USB handshake')
+    port, secret = int(parts[2]), bytes.fromhex(parts[3].decode())
+    require(1024 <= port <= 65535 and port not in (ncm.PORT, 7000), 'Unexpected USB test port')
+    if candidate:
+      selection = read_schedule(parts[4], stem=stem)
+      label = 'CUDA stem + policy + CPU' if policy_gpu else 'CUDA stem + 8 projections + CPU' if late_gpu else 'CUDA stem + CPU' if stem else 'CPU'
+      if front_gpu:
+        label = 'CUDA front + 6+2 residuals + policy + CPU' if bundle else 'CUDA front + policy + CPU'
+      if fused:
+        label = 'CUDA front + middle + fused late + policy + CPU'
+      elif middle:
+        label = 'CUDA front + middle + 6+2 residuals + policy + CPU'
+      print(f'NEXO {label}: {json.dumps(selection)}', file=sys.stderr, flush=True)
+    probe.require_usb_route('usb0')
+    print(f'NEXO USB: {key} (1 + {usb_count(balanced, soak=soak)})', file=sys.stderr, flush=True)
+    dual = spaced or (paired and key in DUAL_PATHS)
+    with ExitStack() as sockets:
+      peers = {}
+      connections = 3 if tuned else 2 if dual else 1
+      for _ in range(connections):
+        sock = sockets.enter_context(socket.socket())
+        sock.settimeout(3)
+        sock.bind((probe.COMMA, 0))
+        sock.connect((probe.JETSON, port))
+        require(sock.getsockname()[0] == probe.COMMA and sock.getpeername() == (probe.JETSON, port), 'USB endpoints changed')
+        peers[sock.getsockname()[1]] = ncm.JetlinkNcmTcpTransport(sock)
+      links = [peers[k] for k in sorted(peers)]
+      require(len(links) == connections, 'Missing USB connection')
+      reserve = links[2] if tuned else None
+      link = PairedUSB(links[:2], usb_count(True, soak=soak), reserve=reserve,
+                        duplex=tuned, **PairedUSB.options(key, spaced, request=True, immediate=panel)) if dual else links[0]
+      probe.require_usb_route('usb0')
+      if spaced:
+        before = gadget_counts()
+      if middle and candidate:
+        link.split_first = fused
+        link.intake = soak
+        link.three_way = panel
+        link.REQUEST_SILENCE_MS = FUSED_SILENCE_MS if fused else MIDDLE_SILENCE_MS
+      journal = {} if tuned else None
+      try:
+        timings[key] = usb_stream(link, secret, planes, check, balanced=balanced, bridge=bridge, reuse_motion=paired, hash_outputs=native,
+                                  bounded=tuned, journal=journal, reference=reference, candidate=candidate,
+                                  **({'middle': True} if middle and candidate else {}), **({'soak': True} if soak else {}))
+        if spaced:
+          timings[key]['usb0_delta'] = gadget_delta(before, gadget_counts())
+      except (ValueError, OSError, RuntimeError) as exc:
+        if tuned:
+          failed = failure(exc, 'comma')
+          failed['error'] = f"{key}: {failed['error']}"
+          journal.update(tcp_info=tcp_outage(link), usb0_delta=gadget_delta(before, gadget_counts()))
+          if 'in_flight' in journal:
+            journal['in_flight']['request_write'] = send_evidence(link, journal['in_flight']['frame'])
+          rows = journal.pop('steady_ns', [])
+          if rows:
+            journal['steady_ms'] = {k: timing_summary([r[j]*1e-6 for r in rows], count=len(rows))
+                                    for j, k in enumerate(('total', 'service'))}
+          return dict(failed, partial=dict(path=key, selection=selection, completed_paths=timings, current=journal),
+                      sample_20hz_exact=False)
+        if isinstance(exc, OSError):
+          raise RuntimeError(f'USB exchange failed for {key}: {type(exc).__name__}') from exc
+        raise
+    probe.require_usb_route('usb0')
+
+
+def verify_usb_timing(k, path, data, count, *, balanced, bridge, paired, spaced, immediate=False):
+  for values in (path['service_ms'], data['request_bytes'], *data['ms'].values()):
+    require(len(values) == 3 and all(valid_peak(v) for v in values) and 0 < values[0] <= values[1] <= values[2],
+            'Invalid USB timing')
+  require(set(data['ms']) == {'encode', 'exchange', 'total'} and valid_peak(data['first_ms']) and data['first_ms'] > 0
+          and (data['first_ms'] > 50) is data['first_missed'] and data['request_bytes'][2] <= RAW_SIZE+70
+          and type(data['misses']) is int and type(data['skipped']) is int and 0 <= data['misses'] <= count and data['skipped'] >= data['misses']
+          and (data['ms']['total'][2] > 50) == bool(data['misses']) == bool(data['skipped']), 'Invalid USB deadlines')
+  if balanced:
+    worst = data['worst_ms']
+    lanes = data.get('first_lanes')
+    overhead = 200 if isinstance(lanes, list) and len(lanes) == 3 else 135 if 'first_lanes' in data else 70
+    require(0 < data['first_request_bytes'] <= RAW_SIZE+overhead and 0 <= data['steady_raw'] <= count
+            and 1 <= data['worst_steady_frame'] <= count and data['ms']['total'][1] <= data['p99_ms'] <= data['ms']['total'][2]
+            and worst['total'] == data['ms']['total'][2] and 0 < worst['encode'] + worst['exchange'] <= worst['total']+.000002,
+            'Invalid balanced timing')
+  if bridge:
+    trace = data['trace']
+    require(trace['first']['total_ms'] == data['first_ms'] and trace['worst']['frame'] == data['worst_steady_frame']
+            and trace['worst']['total_ms'] == data['worst_ms']['total'] and len(trace['slowest']) == min(data['misses'], 3)
+            and 0 <= trace['late_with_retrans'] <= data['misses'] and 0 <= trace['late_outside_service_50ms'] <= data['misses'],
+            'Invalid bridge timing')
+  if spaced or (paired and k in DUAL_PATHS):
+    # Pair names describe receives. Send pacing and TCP counters belong to the opposite direction.
+    for request, stats in ((False, path['request_pair']), (True, data['response_pair'])):
+      require(stats['copies_verified'] == count and 1 <= stats['max_pending'] <= 20
+              and 0 <= stats['secondary_first'] <= count, 'Incomplete paired trace')
+      if spaced:
+        if request and immediate and k == 'native_tuned':
+          gap = data.get('peak_copy_gap')
+          require('copy_wait_range_ms' not in stats and isinstance(gap, dict)
+                  and type(gap.get('ns')) is int and 0 <= gap['ns'] <= OUTAGE_MS*1000000
+                  and type(gap.get('frame')) is int and 1 <= gap['frame'] <= count, 'Invalid immediate copy evidence')
+        elif request and k in TUNED_PATHS:
+          low, high = stats.get('copy_wait_range_ms', (None, None))
+          require(valid_peak(low) and valid_peak(high) and COPY_GAP_MS <= low <= high <= OUTAGE_MS, 'Invalid request spacing')
+        lanes, both = stats['lane_retrans'], stats['both_retrans_intervals']
+        require(stats['gap_ms'] == PairedUSB.options(k, spaced, request=request, immediate=immediate)['gap_ms'] and len(lanes) == 2
+                and all(type(n) is int and n >= 0 for n in lanes) and type(both) is int and 0 <= both <= min(*lanes, count+1),
+                'Invalid paired retransmissions')
+    require(data['request_bytes'][2] <= 2*(8192+70), 'Unbounded paired traffic')
+
+
+def verify_screen(path, count):
+  screen = path['screen']
+  fixed, photo, drift = (screen[name] for name in ('fixed_exact', 'photo_exact', 'first_byte_drift'))
+  require(all(type(n) is int for n in (fixed, photo, drift)) and 0 <= fixed <= 24 and 0 <= photo <= 24
+          and (fixed == 24 or not photo) and 0 <= drift <= count+1 and not any(path['static_original'])
+          and (not path['original'][0] or 0 < drift <= path['original_first']), 'Invalid native replay')
+  if fixed == photo == 24:
+    stages = screen['stages_ms']
+    require(screen['selected'] == 'arm_chain' and len(stages) == len(ARM_CHAIN) and
+            all(len(t) == 3 and all(valid_peak(v) for v in t) and 0 < t[0] <= t[1] <= t[2] for t in stages), 'Invalid stage timing')
+  else:
+    require(screen['selected'] == 'native2' and 'stages_ms' not in screen, 'Rejected ARM chain used')
+
+
+def verify_usb(result, timings, *, balanced=False, bridge=False, paired=False, spaced=False):
+  count = usb_count(balanced)
+  paths, prefix, capacity = (BALANCED_PATHS, BALANCED_SHA, BALANCED_BYTES) if balanced else (USB_PATHS, STAGE_SHA, STAGE_BYTES)
+  if bridge:
+    require(balanced, 'Missing bridge length')
+    paths, prefix, capacity = BRIDGE_PATHS, BRIDGE_SHA, BRIDGE_BYTES
+  if paired:
+    require(bridge, 'Missing paired control')
+    paths, prefix, capacity = PAIRED_PATHS, PAIRED_SHA, PAIRED_BYTES
+  if spaced:
+    require(paired, 'Spacing requires paired control')
+    paths = SPACED_PATHS
+  pin = result.get('plan_sha256')
+  require(isinstance(pin, str) and len(pin) == 64 and all(c in '0123456789abcdef' for c in pin)
+          and result.get('status') == 'usb_measured' and result.get('frames') == count+1 and result.get('cases') == 24
+          and result.get('period_ms') == 50
+          and result.get('prefix_sha256') == prefix and result.get('mapped_bytes') == capacity
+          and result.get('engine_built') is True and result.get('numerical_equivalence_verified') is False
+          and result.get('cpu_control_identical') is True and set(timings) == set(result['paths']) == set(paths),
+          'Missing USB controls')
+  for k, path in result['paths'].items():
+    for name in ('original', 'wide'):
+      check_layer_row(path['static_' + name], cases=24)
+      check_layer_row(path[name], cases=count+1)
+      first = path.get(name + '_first', 0)
+      require(type(first) is int and 0 <= first <= count+1 and bool(first) == bool(path[name][0]), 'Invalid USB drift')
+      if balanced:
+        window = path[name + '_first_window']
+        require(type(window) is int and 0 <= window <= min(path[name][0], (FRAMES+1)*2576)
+                and bool(window) == (0 < first <= FRAMES+1), 'Invalid comparison window')
+    if balanced and k == 'native2':
+      check_layer_row(path['same_input_4t'], cases=count+1)
+    data = timings[k]
+    verify_usb_timing(k, path, data, count, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
+    if spaced and k == 'native_screened':
+      verify_screen(path, count)
+    if paired and k == ('view_spaced' if spaced else 'view_pair'):
+      require(path.get('same_outputs') is True, 'Missing paired parity')
+    if paired and k == 'native_checked':
+      scores, chosen = path['profile_scores'], path['profile_index']
+      require(len(scores) == len(NATIVE_PROFILES) and type(chosen) is int and 0 <= chosen < len(scores)
+              and all(type(n) is int and -1 <= n <= 24 and valid_peak(ms) and (ms > 0) == (n == 24) for n, ms in scores)
+              and scores[0][0] == 24 and chosen == min((i for i, (n, _) in enumerate(scores) if n == 24), key=lambda i: scores[i][1])
+              and not any(path['static_original']), 'Invalid native selection')
+      path['selected_profile'] = NATIVE_PROFILES[chosen]
+    path['usb'] = data
+  if paired:
+    result['spaced_minus_immediate' if spaced else 'paired_minus_single'] = paired_comparison(result['paths'], spaced=spaced)
+  return result
+
+
+def paired_comparison(paths, *, spaced=False):
+  single, dual = (paths['view_pair'], paths['view_spaced']) if spaced else (paths['view'], paths['view_pair'])
+  for k in ('original', 'wide', 'static_original', 'static_wide', 'original_first_window', 'wide_first_window'):
+    require(single[k] == dual[k], 'Inconsistent paired accuracy')
+  for row in paths.values():
+    u = row['usb']
+    if spaced and 'screen' in row:
+      row['sample_byte_identical'] = row['screen']['first_byte_drift'] == 0
+    row['sample_checks'] = dict(original_within_limit=row['original'][0] == row['static_original'][0] == 0,
+                                steady_deadlines_met=u['misses'] == u['skipped'] == 0, first_deadline_met=not u['first_missed'])
+  return timing_delta(single['usb'], dual['usb'])
+
+
+def timing_delta(a, b):
+  return dict(misses_delta=b['misses']-a['misses'], skipped_delta=b['skipped']-a['skipped'],
+              p99_delta_ms=round(b['p99_ms']-a['p99_ms'], 6), max_delta_ms=round(b['ms']['total'][2]-a['ms']['total'][2], 6),
+              request_median_delta_bytes=b['request_bytes'][0]-a['request_bytes'][0])
+
+
+def verify_cadence(result):
+  require(isinstance(result, dict) and result.get('status') in ('cadence_measured', 'aborted'), 'Invalid cadence report')
+  if result['status'] == 'aborted':
+    return result
+  pin = result['plan_sha256']
+  require(result['cases'] == 24 and result['frames'] == FRAMES and result['period_ms'] == 50
+          and result['mapped_bytes'] == 2363392 and set(result['paths']) == set(STAGE_TAILS)
+          and result['prefix_sha256'] == STAGE_SHA and isinstance(pin, str) and len(pin) == 64
+          and all(c in '0123456789abcdef' for c in pin) and result['engine_built'] is True
+          and result['replay_identical'] is True and result['cpu_control_identical'] is True
+          and result['numerical_equivalence_verified'] is False, 'Missing cadence controls')
+  for row in result['paths'].values():
+    seq = row['sequence']
+    for name in ('original', 'wide'):
+      check_layer_row(row[name], cases=24)
+      check_layer_row(seq[name][:-1], cases=FRAMES)
+      first = seq[name][-1]
+      require(type(first) is int and 0 <= first <= FRAMES and bool(first) == bool(seq[name][0]), 'Invalid recurrent drift')
+    heads, groups = row['head_over'], row['cohort_over']
+    require(len(heads) == 14 and len(groups) == 3 and sum(groups) == sum(heads) == row['wide'][0]
+            and all(type(v) is int and 0 <= v <= 24*w for v, w in zip(heads, PACK_WIDTHS, strict=True))
+            and all(type(v) is int and 0 <= v <= 8*2576 for v in groups), 'Invalid cadence counts')
+    require(set(seq['ms']) == {'queue', 'gpu', 'tail', 'total'} and type(seq['misses']) is int and type(seq['skipped']) is int
+            and 0 <= seq['misses'] <= FRAMES and seq['skipped'] >= seq['misses']
+            and bool(seq['misses']) == bool(seq['skipped']), 'Invalid deadlines')
+    for times in seq['ms'].values():
+      require(len(times) == 3 and all(valid_peak(t) for t in times) and 0 < times[0] <= times[1] <= times[2], 'Invalid cadence timing')
+    require((seq['ms']['total'][2] > 50) == bool(seq['misses']), 'Inconsistent deadline count')
+  return result
+
+
+def pool_source(*, cadence=False, usb=False, balanced=False, bridge=False, paired=False, spaced=False):
+  """Ship only the pooled trial and its normal build supervisor, below the SSH argument limit."""
+  import inspect
+  preamble, boundary, _ = Path(__file__).read_text().partition('\ndef recurrent(')
+  require(boundary, 'Missing pooled source boundary')
+  for name in ('POOL_SHA', 'TAIL_SHA', 'WIDE_GRAPH', 'POOL_TENSOR', 'IMAGES', 'PATTERN_SHA', 'PACK_WIDTHS',
+               'HEADROOM_LIMIT_S', 'MEMORY_FIELDS', 'LINES_NOW', 'VISION', 'POLICY_PRECISION', 'LINES',
+               'LAYER_MODES', 'CPU_MODES', 'RESERVE_MODES'):
+    preamble += f'{name} = {globals()[name]!r}\n'
+  functions = (snapshot, cpu_references, sealed_file, pulse_controls, pattern_pair, line_samples, bench_plan,
+               partition_bytes, cut_stage, pooled_graphs, pooled_vector, pooled_output, pool_controls, mapped_layout, mapped_plan, pool_replay,
+               layer_row, head_counts, timing_summary, pool_trial, validate, failure, worker, reverse_offroad,
+               take_research_lock, wait_for_all_heads, watch, host, host_main)
+  require(not balanced or usb, 'Balanced mode requires USB')
+  profile = dict(USB_BALANCED=True, STAGE_SHA=BALANCED_SHA, STAGE_SHAPES=BALANCED_SHAPES, STAGE_BYTES=BALANCED_BYTES,
+                 STAGE_TAILS=BALANCED_TAILS, USB_PATHS=BALANCED_PATHS) if balanced else {}
+  if bridge:
+    require(usb and balanced, 'Bridge requires balanced USB')
+    profile = dict(USB_BRIDGE=True, USB_BALANCED=True, STAGE_SHA=BRIDGE_SHA, STAGE_SHAPES=BRIDGE_SHAPES,
+                   STAGE_BYTES=BRIDGE_BYTES, STAGE_TAILS=BRIDGE_TAILS, USB_PATHS=BRIDGE_PATHS)
+  if paired:
+    require(bridge, 'Paired mode requires bridge')
+    profile.update(USB_PAIRED=True, STAGE_SHA=PAIRED_SHA, STAGE_BYTES=PAIRED_BYTES, USB_PATHS=PAIRED_PATHS,
+                   STAGE_SHAPES=PAIRED_SHAPES,
+                   STAGE_TAILS={k: BRIDGE_TAILS[k] for k in ('view', 'block6')})
+  if spaced:
+    require(paired, 'Spacing requires two streams')
+    profile.update(USB_SPACED=True, USB_PATHS=SPACED_PATHS)
+    preamble += f'ARM_CHAIN = {ARM_CHAIN!r}\n'
+    functions += (arm_files, arm_chain, qualify_chain)
+  if cadence or usb:
+    for name in ('ARM_EXPORT', 'STAGE_SHA', 'STAGE_SHAPES', 'STAGE_TAILS', 'ARM_STEM_SHA', 'ARM_TAP',
+                 'STAGE_BYTES', 'USB_BALANCED', 'USB_BRIDGE', 'USB_PAIRED', 'USB_SPACED', 'COPY_GAP_MS'):
+      preamble += f'{name} = {profile.get(name, globals()[name])!r}\n'
+    functions += (cpu_execution_graph, tail_input, cadence_parts, cadence_controls, cadence_static, cadence_sequence, cadence_trial)
+  if usb:
+    for name in ('USB_PATHS', 'IMAGE_SIZE', 'RAW_SIZE'):
+      preamble += f'{name} = {profile.get(name, globals()[name])!r}\n'
+    if bridge:
+      functions += (tcp_retrans, bridge_state, bridge_reply)
+    if paired:
+      preamble += f'DUAL_PATHS = {SPACED_PATHS if spaced else DUAL_PATHS!r}\nNATIVE_PROFILES = {NATIVE_PROFILES!r}\n'
+      functions += (PairedUSB, native_session, screen_native)
+    functions += (motion_xor, usb_count, usb_tag, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve, usb_interface, usb_listener,
+                  usb_four_threads, compare_photo, usb_compare, usb_paths)
+  return preamble + '\n'.join(inspect.getsource(f) for f in functions)
+
+
+def verify_pool(result):
+  require(isinstance(result, dict) and result.get('status') in ('aborted', 'pooled_vision_measured'), 'Invalid pooled report')
+  if result['status'] == 'aborted':
+    return result
+  runtime = result['cpu_runtime']
+  require(result['cases'] == 24 and result['passes'] == 2 and result['mapped_bytes'] == 1576960
+          and result['numerical_equivalence_verified'] is False and result['engine_built'] is True
+          and result['cpu_control_identical'] is True and result['replay_identical'] is True
+          and runtime['arch'] == 'aarch64' and runtime['version'] == '1.23.2'
+          and result['prefix_sha256'] == POOL_SHA and result['suffix_sha256'] == TAIL_SHA
+          and set(result['rows']) == set(result['head_over']) == {'stress', 'edge', 'patterns'}
+          and set(result['ms']) == {'gpu', 'cpu', 'combined'}, 'Missing pooled controls')
+  for digest in (result['outputs_sha256'], result['plan_sha256']):
+    require(isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest), 'Invalid pooled hash')
+  for times in result['ms'].values():
+    require(len(times) == 3 and all(valid_peak(t) for t in times) and 0 < times[0] <= times[1] <= times[2], 'Invalid pooled times')
+  for key, row in result['rows'].items():
+    require(set(row) == {'fp16_cut_vs_wide', 'pooled_vs_wide', 'pooled_vs_original'}, 'Missing pooled comparisons')
+    for values in row.values():
+      check_layer_row(values)
+    counts = result['head_over'][key]
+    values = row['pooled_vs_wide']
+    require(len(counts) == len(PACK_WIDTHS) and all(type(n) is int and 0 <= n <= 8*w for n, w in zip(counts, PACK_WIDTHS, strict=True))
+            and sum(counts) == values[0] and all((sum(counts[a:b]) > 0) == (peak > LIMIT)
+            for (a, b), peak in zip(((0, 5), (5, 10), (10, 11), (11, 12), (12, 14)), values[1:], strict=True)),
+            'Invalid pooled head counts')
+  return result
+
+
+def verify_mapped(result):
+  require(isinstance(result, dict) and result.get('status') in ('resident_lines_measured', 'resident_lines_cpu_rejected', 'aborted'),
+          'Invalid mapped report')
+  if result['status'] == 'aborted':
+    return result
+  verify_resident(dict(result, status='resident_measured'))
+  report = result['lines']
+  require(result['outputs_sha256'] == COLD_OUTPUT and type(result['mapped_bytes']) is int and result['mapped_bytes'] == 1603840
+          and result['after_gpu']['available_bytes'] >= result['resident_memory']['runtime_floor_bytes']
+          and report['fixed_sha256'] == FOUR_SHA and report['unique_images'] == 16 and len(report['cpu_head_ms']) == 3
+          and all(valid_peak(t) and t > 0 for t in report['cpu_head_ms']) and sorted(report['cpu_head_ms']) == report['cpu_head_ms']
+          and set(report['rows']) == set(report['head_over']) == {'stress', 'edge', 'patterns'}, 'Invalid line experiment')
+  for key, row in report['rows'].items():
+    paths = {'bridge', 'fixed'} | ({'gpu', 'gpu_fixed'} if key == 'stress' else set())
+    over = report['head_over'][key]
+    require(set(over) == paths and set(row) == {p + '_vs_' + ref for p in paths for ref in ('wide', 'original')},
+            'Missing line comparisons')
+    for values in row.values():
+      check_layer_row(values)
+    for path, counts in over.items():
+      require(len(counts) == 4 and all(type(c) is int and 0 <= c <= 8*w and (not c or row[path + '_vs_wide'][i] > LIMIT)
+              for c, w, i in zip(counts, (528, 264, 32, 144), (2, 2, 1, 2), strict=True)), 'Invalid line counts')
+    for raw, corrected in [('bridge', 'fixed')] + ([('gpu', 'gpu_fixed')] if key == 'stress' else []):
+      for ref in ('_vs_wide', '_vs_original'):
+        require(row[raw + ref][3:] == row[corrected + ref][3:], 'Changed unrelated output')
+      require(8*1608 >= row[raw + '_vs_wide'][0] - sum(over[raw]) == row[corrected + '_vs_wide'][0] - sum(over[corrected]) >= 0
+              and over[corrected] == over['fixed'], 'Line correction mismatch')
+  passed = all(row['fixed_vs_wide'][0] == 0 for row in report['rows'].values())
+  require(passed == (result['status'] == 'resident_lines_measured'), 'Changed line gate')
+  return result
+
+
+def verify_resident(result):
+  require(isinstance(result, dict) and result.get('status') in ('resident_measured', 'aborted'), 'Invalid resident result')
+  if result['status'] == 'aborted':
+    return result
+  output = result.get('outputs_sha256')
+  times = result.get('gpu_ms_p50_p95_max')
+  monitor = result['resident_memory']
+  initial, floor = monitor['initial_available_bytes'], monitor['runtime_floor_bytes']
+  samples = result['loaded_pass1_pass2']
+  require(result.get('numerical_equivalence_verified') is False and result.get('engine_built') is False
+          and result.get('plan_sha256') == LEVEL5_SHA and result.get('adapter_sha256') == RESIDENT_GRAPH
+          and result.get('inputs_sha256') == INPUTS_SHA and result.get('cases') == 8 and result.get('passes') == 2
+          and result.get('buffers_reused') is True and result.get('replay_identical') is True
+          and isinstance(output, str) and len(output) == 64 and all(c in '0123456789abcdef' for c in output)
+          and isinstance(times, list) and len(times) == 3 and all(type(t) in (int, float) and math.isfinite(t) for t in times)
+          and 0 < times[0] <= times[1] <= times[2] and type(initial) is int and initial >= RESIDENT_MIN
+          and type(floor) is int and floor >= initial - RESIDENT_BUDGET
+          and initial >= result['minimum_available_bytes'] >= floor and len(samples) == 3
+          and type(monitor['before_worker']['available_bytes']) is int and monitor['before_worker']['available_bytes'] >= RESIDENT_MIN
+          and all(type(r.get('available_bytes')) is int and r['available_bytes'] >= floor
+                  for r in [*samples, monitor['after_worker']]), 'Incomplete resident evidence')
+  return result
+
+
+def verify_result(result, compare=False):
+  if compare == CADENCE:
+    return verify_cadence(result)
+  if compare == POOL:
+    return verify_pool(result)
+  if compare == MAPPED:
+    return verify_mapped(result)
+  if compare == RESIDENT:
+    return verify_resident(result)
+  if compare in (LINES, LINES_NOW) and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_lines(result)
+  if compare in (VISION, POLICY_PRECISION) and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_vision(result, policy=compare == POLICY_PRECISION)
+  if compare == GROUP_BIAS and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_groups(result)
+  if compare == CPU_TRACE and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_cpu_trace(result)
+  if compare in LAYER_MODES and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_layers(result, fp32_only=compare == FP32_LAYERS, split=compare == SPLIT, full=compare == ALL_HEADS)
+  if compare == HEADS and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_heads(result)
+  if compare == L2 and isinstance(result, dict) and result.get('status') != 'aborted':
+    return verify_l2(result)
+  if compare in (TRACE, HYBRID) and isinstance(result, dict) and result.get('status') != 'aborted':
+    status = 'hybrid_measured' if compare == HYBRID else 'policy_measured'
+    require(result.get('status') == status and result.get('numerical_equivalence_verified') is False
+            and result.get('cases') == 8 and result.get('inputs_sha256') == (EDGE_SHA if compare == HYBRID else INPUTS_SHA)
+            and isinstance(result.get('outputs_sha256'), str) and len(result['outputs_sha256']) == 64
+            and all(c in '0123456789abcdef' for c in result['outputs_sha256'])
+            and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
+            and result.get('plan_sha256') == {TRIAL: LEVEL5_SHA, FP32: FP32_SHA}
+            and set(result.get('profiles', {})) == {TRIAL, FP32}, 'Incomplete policy trace')
+    for rows in result['profiles'].values():
+      if compare == HYBRID:
+        verify_hybrid(rows)
+        continue
+      require(set(rows) == set(PULSES), 'Missing pulse control')
+      for row in rows.values():
+        metrics = ('all_outputs', 'vision', 'hidden', 'plan', 'desire', 'gpu_vs_own_policy',
+                   'cpu_replay_error', 'hidden_effect', 'gpu_replay_error')
+        require(type(row['over_limit']) is int and 0 <= row['over_limit'] <= 8 * 2576
+                and all(type(row[k]) in (float, int) and math.isfinite(row[k]) and row[k] >= 0 for k in metrics)
+                and (row['over_limit'] > 0) == (row['all_outputs'] > LIMIT), 'Invalid policy metrics')
+        point = row.get('case1_index2573', {})
+        require(set(point) == {'original', 'candidate', 'gpu', 'cpu_replay', 'gpu_hidden_replay'}
+                and all(type(x) in (float, int) and math.isfinite(x) for x in point.values()), 'Invalid policy sample')
+    return result
+  if compare and isinstance(result, dict) and result.get('status') != 'aborted':
+    require(result.get('status') == 'precision_measured' and result.get('numerical_equivalence_verified') is False
+            and result.get('cases') == 8 and result.get('cpu_runtime', {}).get('cpu_sessions') == 2
+            and set(result.get('profiles', {})) == set(PROFILES) and result['profiles'][TRIAL]['plan_sha256'] == LEVEL5_SHA,
+            'Incomplete precision comparison')
+    for row in result['profiles'].values():
+      errors = row['case_max_abs_error']
+      require(len(errors) == 8 and all(type(e) in (float, int) and math.isfinite(e) and e >= 0 for e in errors)
+              and max(errors) == row['gpu_vs_original_by_slice']['outputs'], 'Invalid case maxima')
+    return result
+  require(isinstance(result, dict) and result.get('status') in ('aborted', 'accuracy_rejected', 'synthetic_passed'), 'Invalid result')
+  if result['status'] == 'synthetic_passed':
+    require(result.get('cpu_runtime', {}).get('cpu_sessions') == 2, 'Missing CPU reference sessions')
+    seq = result['recurrent']
+    groups = result['static_max_abs_error']
+    require(seq['frames'] == FRAMES and seq['passed'] is True and seq['first_failed_frame'] is None and result['cases'] == 8
+            and set(seq['max_abs_error']) == {'outputs', 'plan', 'lead', 'lead_prob', 'hidden_state'}
+            and set(groups) == {'candidate_cpu_vs_original_cpu', 'candidate_gpu_vs_original_cpu', 'candidate_gpu_vs_candidate_cpu'},
+            'Incomplete validation')
+    for error in (*groups.values(), *seq['max_abs_error'].values(), result['plain_gpu_max_abs_error'],
+                  result['plain_gpu_vs_adapter'], result['replay_max_abs_error'], result['plain_vs_graph_max_abs_error']):
+      require(type(error) in (int, float) and math.isfinite(error) and 0 <= error <= LIMIT, 'Invalid numeric result')
+  return result
+
+
+# Fixed CPU experiment. The two timed replays are transport controls, never inference results.
+NATIVE_PATHS = ('native2', 'native_screened', 'transport_pair', 'transport_spaced')
+
+
+FOLDED_PATHS = ('native2', 'native_screened', 'native_eager')
+FOLDED_PARTS = (
+  (14, '4fa58cb0f8c55e7ecd79db849b0891be9bb041cc75c484e5f58e6c67dbae299c'),
+  (6, '15a8c5048c54b10fb29ab84f8d8f9afd3fc5b979992c677ad7cdf8e1d0262db1'),
+  (26, '3d613b9e82158592d7d517d2165baae404bd68d23077983e3d92f99901202878'),
+  (178, 'e68554229eb8b90347a765e588d973e3b8e56f3c8b0d8c3980f0675cd3bb7fec'),
+)
+
+
+def fold_arm_constants(data, index):
+  """Only precompute immutable, finite FP16 -> FP32 casts. Keep the attention mask and live values intact."""
+  import numpy as np
+  import onnx
+  from onnx import numpy_helper as nh
+  require(hashlib.sha256(data).hexdigest() == ARM_CHAIN[index][2], 'Changed ARM source')
+  count, pin = FOLDED_PARTS[index]
+  model = onnx.load_from_string(data)
+  graph = model.graph
+  weights = {w.name: w for w in graph.initializer}
+  casts = [n for n in graph.node if n.op_type == 'Cast' and n.input[0] in weights and n.input[0] != 'policy/val_51']
+  require(len(casts) == count, 'Unexpected static cast count')
+  for node in casts:
+    weight = weights[node.input[0]]
+    raw = nh.to_array(weight)
+    require(raw.dtype == np.float16 and next(a.i for a in node.attribute if a.name == 'to') == onnx.TensorProto.FLOAT
+            and np.isfinite(raw).all(), 'Invalid ARM constant')
+    weight.CopyFrom(nh.from_array(raw.astype(np.float32), node.output[0]))
+    graph.node.remove(node)
+  onnx.checker.check_model(model, full_check=True)
+  result = model.SerializeToString()
+  require(hashlib.sha256(result).hexdigest() == pin, 'Changed folded ARM graph')
+  return result
+
+
+TUNED_PATHS = ('native_control', 'native_tuned')
+# Input path, binary Add, split middle, head intra-op, head inter-op, head intra-op spinning.
+# Then late parts (threads, spinning), exact cubing of widened FP16 values, CPU I/O binding.
+# Then prebound policy matrices, middle spinning, and optional first convolution (threads, spinning).
+# NHWC, depthwise, temporal rows, FP32 projection blocks, late intra-op spinning.
+# 0 is the Jetson winner. 4 is the historical split without the depthwise or policy changes.
+# Last two fields are front (spin, dynamic block base) and unsplit late dynamic block base.
+# 6 and 7 share the same six-thread late graph and differ only in front partitioning.
+ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, False, late, False, True, bool(depth), True, None, (), depth, 9, blocks, False, (True, base), tail_base)
+                      for late, depth, blocks, base, tail_base in (
+                        (None, (1, 2), 0, 0, 0),
+                        (((6, True), (4, False)), (1, 2), 0, 0, 0),
+                        (((6, True), (4, False)), (1, 2), 8, 0, 0),
+                        (None, (1, 2), 0, 2, 0),
+                        (((6, False), (4, True)), (), 0, 0, 0),
+                        (None, (1, 2), 0, 1, 0),
+                        (None, (1, 2), 0, 0, 1),
+                        (None, (1, 2), 0, 2, 1)))
+ARM_STEM = (
+  'b6e13c31971584abc36b6ca57413309b86123a4e9c94cc525e234e49d9192309',
+  '992d4829682d59584ae3aae1c12b447688cfbd2a792611fa5d45f002863a55cf',
+)
+ARM_LATE = (
+  'aeb8131cede2c0a908c2a6a8d1af8ce3c3b53cf9b6ba0e4a8627876548570ddf',
+  '9656ea795acb6b6a167e75b8bee6371d9a3293884de127892318c3ca238de7eb',
+)
+VISION_PINS = {
+  (0, 'ref', True): '0eda53d67518241a15864d85cfa6801677113e34c75a3991dc814b04b17d75a3',
+  (0, 'u8', False): '5fc8cce40c897425f4ecd6f825752b7c60e2f123efa52b74a780fcf7a3ea2b81',
+  (0, 'u8', True): 'ed2aac9c0e10f248e14efa6e6b09d89b5437f92ab1082b9f5d3345521ed3ea12',
+  (0, 'lut', False): '76249f88de9095380df3038ac8d379a28e47e7a3c57c4545b6aaeac8fb808678',
+  (0, 'lut', True): 'e4371f9e244e75eef4b8899c2aaf5449cba8a767b4e4397bfc9742f8e8787e80',
+  (1, 'ref', True): '748e6b8455d194a96c1f6afacbdcffd921a34069eefcf0a99d7d1c909dfee1dc',
+  (2, 'ref', True): '2211a71cc9d44db9382fd58baec621f5daa198662bf077e626a07b0db87665cd',
+}
+
+
+def pixel_table():
+  import numpy as np
+  return (np.arange(256, dtype=np.float32)-np.float32(127.5))/np.float32(63.75)
+
+
+def pixel_normalizer():
+  """Use the pinned stem's FP32 Sub then Div for each possible uint8 value, without a reciprocal approximation."""
+  import numpy as np
+  table = pixel_table()
+  dest = np.empty((1, 24, 128, 256), np.float32)
+  def normalize(feeds):
+    for i, key in enumerate(('img', 'big_img')):
+      image = feeds[key]
+      require(image.dtype == np.uint8 and image.shape == (1, 12, 128, 256), 'Invalid raw vision input')
+      np.take(table, image, out=dest[:, 12*i:12*(i+1)], mode='clip')
+    return dest
+  return normalize
+
+
+def vision_variant(data, index, mode, add):
+  import onnx
+  from onnx import TensorProto, helper
+  pin = VISION_PINS.get((index, mode, add))
+  require(pin and hashlib.sha256(data).hexdigest() == FOLDED_PARTS[index][1], 'Unexpected vision source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  if add:
+    sums = [n for n in g.node if n.op_type == 'Sum']
+    require(len(sums) == (10, 6, 22)[index] and all(len(n.input) == 2 for n in sums), 'Unexpected vision sums')
+    for node in sums:
+      node.op_type = 'Add'
+  if mode != 'ref':
+    require([n.op_type for n in g.node[:8]] == ['Identity', 'Cast', 'Identity', 'Cast', 'Concat', 'Cast', 'Sub', 'Div'],
+            'Changed vision normalization')
+    if mode == 'u8':
+      # Every integer from 0 to 255 is exactly representable in both FP16 and FP32.
+      del g.node[:4]
+      g.node[0].input[:] = ['img', 'big_img']
+    else:
+      div = g.node[7].output[0]
+      del g.node[:8]
+      del g.input[:]
+      g.input.append(helper.make_tensor_value_info(div, TensorProto.FLOAT, [1, 24, 128, 256]))
+      for weight in list(g.initializer):
+        if weight.name.endswith(('._mean', '._std')):
+          g.initializer.remove(weight)
+  onnx.checker.check_model(model, full_check=True)
+  raw = model.SerializeToString()
+  require(hashlib.sha256(raw).hexdigest() == pin, 'Changed temporary vision graph')
+  return raw
+
+
+def vision_cubes(data):
+  """Only rewrite pinned FP16 -> FP32 -> Pow(x, 3) sites. A binary16 square fits exactly in binary32."""
+  import onnx
+  pins = {
+    VISION_PINS[0, 'u8', False]: (2, '857ffba3759e3dcb816d52e0e3061f5c4faa31b89a712322d6a8567f52c7f933'),
+    ARM_RESIDUAL[0]: (1, '6a8493b6547456a5da791be3f09e0f2482b498f5a6ea4636b0c58ac2aa28f5ac'),
+    ARM_RESIDUAL[1]: (1, '378115991f5b60e3b7ac1ebd8be0f0d8f332ec37de2dbd33730c71163d2cc7ad'),
+    ARM_RESIDUAL[3]: (1, 'd79300110c02e418efb3a6b4796ba2f9fa40a8a57ef28f3cf20f9894cf11b39c'),
+    FOLDED_PARTS[2][1]: (10, '2fb40d63f4649725655b2bdcfb93b3008112e1d5c60fc4069bfabbdbcbbe3215'),
+    ARM_LATE[0]: (7, '5247407b87eb04623bc02858f11ccfe2c09e4000f0e40871a4ec4fa7935dec56'),
+    ARM_LATE[1]: (3, '76fa84da16b4aa5a1924627e446a54cc25b22c0d0404588a1997b3e7c09e9c6b'),
+  }
+  digest = hashlib.sha256(data).hexdigest()
+  require(digest in pins, 'Unexpected cube source')
+  expected, pin = pins[digest]
+  model = onnx.load_from_string(data)
+  g = model.graph
+  init = {v.name: v for v in g.initializer}
+  casts = {n.output[0] for n in g.node if n.op_type == 'Cast' and next(a.i for a in n.attribute if a.name == 'to') == onnx.TensorProto.FLOAT}
+  # These two casts occur at the end of the preceding pinned middle fragments.
+  casts.update(('InsertedPrecisionFreeCast_vision/conv2d_15', 'InsertedPrecisionFreeCast_vision/conv2d_19'))
+  count = 0
+  for node in list(g.node):
+    if node.op_type != 'Pow' or node.input[0] not in casts:
+      continue
+    x, power = node.input
+    require(onnx.numpy_helper.to_array(init[power]).item() == 3.0, 'Unexpected exponent')
+    square = node.output[0]+'_square'
+    g.node.insert(list(g.node).index(node), onnx.helper.make_node('Mul', [x, x], [square]))
+    node.op_type = 'Mul'
+    node.input[:] = [square, x]
+    count += 1
+  used = {name for node in g.node for name in node.input}
+  for weight in list(g.initializer):
+    if weight.name not in used:
+      g.initializer.remove(weight)
+  onnx.checker.check_model(model, full_check=True)
+  raw = model.SerializeToString()
+  require(count == expected and hashlib.sha256(raw).hexdigest() == pin, 'Changed cube graph')
+  return raw
+
+
+BOUND_POLICY_SHA = 'a4223ce5932de41272ab582486f5a926b68f29be671c65907c4daa7466ccd68b'
+TAIL_PINS = {
+  2: '4bb16ddc3193d263701e2b6202059c798d417ba4a404c9481300bcc7e5a101ac',
+  4: '64de2bba7bcc26b16d82822d667278611b2638e54c9547f4c0d0c7ccba8d9c88',
+}
+
+
+def policy_tail(data, rows):
+  """Keep all nine attention inputs. Only the final row survives the row-local projection and MLP."""
+  import onnx
+  from onnx import TensorProto as T, helper as h
+  require(type(rows) is int and rows in TAIL_PINS and hashlib.sha256(data).hexdigest() == BOUND_POLICY_SHA,
+          'Unexpected policy tail source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  nodes = list(g.node)
+  # One row selects a different ARM matrix kernel and failed the output comparison.
+  for name, value in [('row_start', 9-rows), ('row_end', 9), ('row_axis', 1)]:
+    g.initializer.append(h.make_tensor(name, T.INT64, [1], [value]))
+  slices = []
+  by_name = {node.name: node for node in nodes}
+  projection = by_name['policy/node_MatMul_56']
+  offset = nodes.index(projection)
+  for src, dst in (('view_2', projection), ('add_2', by_name['policy/node_add_3'])):
+    x = 'InsertedPrecisionFreeCast_policy/' + src
+    require(dst.input[0] == x, 'Changed temporal branch')
+    slices.append(h.make_node('Slice', [x, 'row_start', 'row_end', 'row_axis'], [x+'_tail']))
+    dst.input[0] = x+'_tail'
+  index = next(w for w in g.initializer if w.name == 'policy/val_65')
+  select_row = by_name['policy/node_select']
+  require(select_row.op_type == 'Gather' and select_row.input[1] == index.name
+          and onnx.numpy_helper.to_array(index).item() == 8, 'Changed temporal selection')
+  index.CopyFrom(h.make_tensor(index.name, T.INT64, [], [rows-1]))
+  del g.node[:]
+  g.node.extend(nodes[:offset]+slices+nodes[offset:])
+  onnx.checker.check_model(model, full_check=True)
+  result = model.SerializeToString()
+  require(hashlib.sha256(result).hexdigest() == TAIL_PINS[rows], 'Changed policy tail')
+  return result
+
+
+def policy_bindings(data):
+  """Feed immutable large casts once via I/O binding, not initializers that change ARM prepacking."""
+  import numpy as np
+  import onnx
+  require(hashlib.sha256(data).hexdigest() == ARM_CHAIN[3][2], 'Unexpected policy source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  weights = {v.name: v for v in g.initializer}
+  constants = {}
+  for node in list(g.node):
+    if node.op_type != 'Cast' or node.input[0] not in weights:
+      continue
+    weight = weights[node.input[0]]
+    if math.prod(weight.dims) < 65536:
+      continue
+    raw = onnx.numpy_helper.to_array(weight)
+    require(raw.dtype == np.float16 and np.isfinite(raw).all()
+            and next(a.i for a in node.attribute if a.name == 'to') == onnx.TensorProto.FLOAT, 'Invalid policy weight')
+    name = node.output[0]
+    constants[name] = raw.astype(np.float32)
+    constants[name].setflags(write=False)
+    g.input.append(onnx.helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, list(weight.dims)))
+    g.node.remove(node)
+    g.initializer.remove(weight)
+  require(len(constants) == 43 and sum(v.nbytes for v in constants.values()) == 92649472, 'Invalid policy storage')
+  onnx.checker.check_model(model, full_check=True)
+  blob = model.SerializeToString()
+  require(hashlib.sha256(blob).hexdigest() == BOUND_POLICY_SHA,
+          'Changed policy graph')
+  return blob, constants
+
+
+def split_stem(data, files):
+  import onnx
+  require(hashlib.sha256(data).hexdigest() == VISION_PINS[0, 'u8', False], 'Unexpected stem source')
+  model = onnx.load_from_string(data)
+  cut = onnx.helper.make_tensor_value_info('InsertedPrecisionFreeCast_vision/conv2d', onnx.TensorProto.FLOAT, [1, 64, 64, 128])
+  cuts = (model.graph.input, [cut], model.graph.output)
+  return tuple(files.enter_context(sealed_file(cut_stage(model, f'stem{i}', cuts[i], cuts[i+1], pin)))
+               for i, pin in enumerate(ARM_STEM))
+
+
+def arm_nhwc(data):
+  """Leave the FP32 path and residual tap order intact. Only change storage between pinned FP16 convolutions."""
+  import onnx
+  source = hashlib.sha256(data).hexdigest()
+  require(source in NHWC_PINS, 'Unexpected NHWC source')
+  count, pin = NHWC_PINS[source]
+  model = onnx.load_from_string(data)
+  graph = model.graph
+  nodes = list(graph.node)
+  del graph.node[:]
+  weights = {w.name for w in graph.initializer if w.data_type == onnx.TensorProto.FLOAT16}
+  converted, restored = {}, set()
+  for node in nodes:
+    # The two isolated convolutions after spatial pooling have no layout to share.
+    if node.op_type == 'Conv' and node.input[1] in weights and node.output[0] not in ('vision/conv2d_58', 'vision/conv2d_59'):
+      name = node.input[0]
+      if name not in converted:
+        graph.node.append(onnx.helper.make_node('Transpose', [name], [name+'.nhwc'], perm=[0, 2, 3, 1]))
+      node.input[0] = name+'.nhwc'
+      node.op_type, node.domain = 'NhwcFusedConv', 'com.microsoft'
+      converted[node.output[0]] = node.output[0]+'.nhwc'
+      node.output[0] += '.nhwc'
+    else:
+      for name in node.input:
+        # A residual Cast and a subsequent Conv can consume the same tensor in different layouts.
+        if name in converted and name not in restored:
+          graph.node.append(onnx.helper.make_node('Transpose', [converted[name]], [name], perm=[0, 3, 1, 2]))
+          restored.add(name)
+    graph.node.append(node)
+  onnx.checker.check_model(model, full_check=True)
+  raw = model.SerializeToString()
+  require(len(converted) == count and hashlib.sha256(raw).hexdigest() == pin, 'Changed NHWC graph')
+  return raw
+
+
+def arm_depthwise(data):
+  """Bench only. Reproduce ARM ORT 1.23.2 grouped bias indexing, not portable ONNX semantics."""
+  import numpy as np
+  import onnx
+  sha = hashlib.sha256(data).hexdigest()
+  require(sha in DEPTH_PINS, 'Unexpected depthwise source')
+  start, end, nhwc, pin = DEPTH_PINS[sha]
+  model = onnx.load_from_string(data)
+  g = model.graph
+  positions = {v: i for i, n in enumerate(g.node) for v in n.output}
+  suffix = '.nhwc' if nhwc else ''
+  # GROUPS is in reverse order. Earlier indices remain valid after each insertion.
+  for source, target, channels in GROUPS[start:end]:
+    i = positions[target+suffix]
+    node = g.node[i]
+    group = next(a for a in node.attribute if a.name == 'group')
+    require(node.input[0] == source+suffix and group.i == channels and len(node.input) == 3
+            and node.op_type == ('NhwcFusedConv' if nhwc else 'Conv'), 'Unexpected depthwise target')
+    name = target+'_depth'
+    # Each pair uses one input plane. Keep output order and weights. Native HalfGemm
+    # starts at Bdata for every group, as independently checked by group_replay.
+    g.initializer.append(onnx.numpy_helper.from_array(np.repeat(np.arange(channels, dtype=np.int64), 2), name+'_index'))
+    g.initializer.append(onnx.numpy_helper.from_array(np.tile(np.arange(2, dtype=np.int64), channels), name+'_pair'))
+    expand = onnx.helper.make_node('Gather', [node.input[0], name+'_index'], [name], axis=3 if nhwc else 1)
+    bias = onnx.helper.make_node('Gather', [node.input[2], name+'_pair'], [name+'_bias'], axis=0)
+    group.i = 2*channels
+    node.input[0], node.input[2] = name, name+'_bias'
+    g.node.insert(i, expand)
+    g.node.insert(i+1, bias)
+  onnx.checker.check_model(model, full_check=True)
+  raw = model.SerializeToString()
+  require(hashlib.sha256(raw).hexdigest() == pin, 'Changed depthwise graph')
+  return raw
+
+
+PROJECTION_PINS = {
+  8: '5c5089481bbb55ccf100870a16a0d298c98e9a91007d2af4847e917da266d398',
+  16: '22456934f82d38673f5b240bdc0ef51d1cfcd7af38c659449dc448e997490232',
+}
+
+
+def late_projections(data, blocks):
+  """Batch independent output channels. Never partition the reduction or transpose the operands."""
+  import onnx
+  from onnx import TensorProto as T, helper as h
+  require(type(blocks) is int and blocks in PROJECTION_PINS
+          and hashlib.sha256(data).hexdigest() == DEPTH_PINS[FOLDED_PARTS[2][1]][3], 'Unexpected late projection source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  weights = {v.name: v for v in g.initializer}
+  nodes = list(g.node)
+  del g.node[:]
+  def reshape(value, key, dims, out):
+    g.initializer.append(h.make_tensor(key, T.INT64, [len(dims)], dims))
+    g.node.append(h.make_node('Reshape', [value, key], [out]))
+  widths = []
+  for node in nodes:
+    if node.op_type != 'Conv' or not node.input[1].endswith('mlp.fc2.weight'):
+      g.node.append(node)
+      continue
+    x, w, b = node.input
+    y = node.output[0]
+    weight, bias = weights[w], weights[b]
+    c, k = weight.dims[:2]
+    require(c in (256, 512) and list(weight.dims) == [c, 3*c, 1, 1] and list(bias.dims) == [c]
+            and weight.data_type == bias.data_type == T.FLOAT, 'Unexpected projection shape')
+    widths.append(c)
+    height = 8 if c == 256 else 4
+    weight.dims[:] = [blocks, c//blocks, k]
+    bias.dims[:] = [1, c, 1, 1]
+    reshape(x, y+'_in', [k, 2*height*height], y+'_flat')
+    g.node.append(h.make_node('MatMul', [w, y+'_flat'], [y+'_product']))
+    reshape(y+'_product', y+'_out', [1, c, height, 2*height], y+'_image')
+    g.node.append(h.make_node('Add', [y+'_image', b], [y]))
+  require(widths == [256]*6+[512]*2, 'Unexpected projection count')
+  onnx.checker.check_model(model, full_check=True)
+  blob = model.SerializeToString()
+  require(hashlib.sha256(blob).hexdigest() == PROJECTION_PINS[blocks], 'Changed late projections')
+  return blob
+
+
+def vision_candidates(paths, files, *, stem_only=False):
+  """Keep the winning vision path and share one immutable set of prebound weights."""
+  first, middle, late, heads = paths
+  first = files.enter_context(sealed_file(vision_variant(first.read_bytes(), 0, 'u8', False)))
+  parts = split_middle(middle.read_bytes(), files)
+  late_parts = None if stem_only else split_late(late.read_bytes(), files)
+  blob, constants = policy_bindings(heads.read_bytes())
+  policies = {9: (files.enter_context(sealed_file(blob)), constants)}
+  for rows in {profile[14] for profile in ARM_SCHEDULES} - {9}:
+    policies[rows] = (files.enter_context(sealed_file(policy_tail(blob, rows))), constants)
+  def transform(fn, path):
+    return files.enter_context(sealed_file(fn(path.read_bytes())))
+  middle_depth = [transform(arm_depthwise, parts[0]), *parts[1:]]
+  last = transform(arm_depthwise, late)
+  if stem_only:
+    return {ARM_SCHEDULES[0]: (first, middle_depth, last, policies[9])}
+  # Share a single 4x8 tail. It still uses native Conv, even with the 8-block 8x16 prefix.
+  optimized = split_late(last.read_bytes(), files)
+  batched = split_late(late_projections(last.read_bytes(), 8), files)
+  candidates = {}
+  for profile in ARM_SCHEDULES:
+    layout, depth, rows, blocks = profile[12:16]
+    split = profile[6]
+    require(not layout and not profile[11] and depth in ((), (1, 2)) and bool(depth) == profile[9]
+            and (depth or split) and (not blocks or (blocks == 8 and split and depth)), 'Unexpected late schedule')
+    tail = last
+    if split:
+      tail = (batched[0] if blocks else optimized[0], optimized[1]) if depth else late_parts
+    candidates[profile] = (first, middle_depth if depth else parts, tail, policies[rows] if profile[9] else heads)
+  return candidates
+
+
+ARM_RESIDUAL = (
+  '5d4fda33dea3c7def95fae6b2640d81fcdc1aff55b184e6e4b3343c1acd8dd2b',
+  'cc0b625c419a0eed7210f700404fd15c8d6fd881d98d5661fd484a7914ada076',
+  'bddd4296627dfa01d4638f5d352f1f819a53314b61f14697a9f764764acfd618',
+  '0c09bcfbadc5bb08be6f6ea203720f5f6f127a8d0137c0fb8aaaecffa0e97c77',
+)
+
+
+NHWC_PINS = {
+  VISION_PINS[0, 'u8', False]: (6, 'b1f4e9189b1f397a4f1128a72825723f7747233b06e58f23e2d8e24b1eb1ac3e'),
+  ARM_RESIDUAL[0]: (5, '77163d3dc208e22857619d0fbedc1cf40a84f7ef1763d910f49117b0e929a60a'),
+  ARM_RESIDUAL[2]: (3, '902917ed3dfaffeca8b2069f0f7017cdd77c2e65d11893f8839998453884ba2d'),
+  FOLDED_PARTS[2][1]: (28, '28cf51d07564205a2aee798ed1ce642a15f49331f6effd8e032bf785bb83c8dc'),
+}
+
+
+DEPTH_PINS = {
+  ARM_RESIDUAL[0]: (2, 3, False, 'b418ca690ce35707440394f5f8abb0584e1d14146da4a396163d5d8f567804d7'),
+  FOLDED_PARTS[2][1]: (0, 2, False, 'd412fa1895011482602bba84afe14919a37472563edce744f486d8e6ace3fa04'),
+  NHWC_PINS[FOLDED_PARTS[2][1]][1]: (0, 2, True, '486c4b86b8e48d43757c76e8b79e61f44d25e6eed65ac92db63cc8617ae71288'),
+}
+
+
+def split_middle(data, files):
+  """Keep the residual addition and its preceding GELU on the original two-thread path."""
+  import onnx
+  require(hashlib.sha256(data).hexdigest() == FOLDED_PARTS[1][1], 'Unexpected middle vision source')
+  model = onnx.load_from_string(data)
+  def tap(name, channels=128):
+    return onnx.helper.make_tensor_value_info('InsertedPrecisionFreeCast_vision/'+name, onnx.TensorProto.FLOAT, [1, channels, 16, 32])
+  cuts = (model.graph.input, [tap('conv2d_15', 384), tap('conv2d_13')], [tap('add_2')],
+          [tap('conv2d_19', 384), tap('conv2d_17')], model.graph.output)
+  return [files.enter_context(sealed_file(cut_stage(model, f'armres{i}', cuts[i], cuts[i+1], pin)))
+          for i, pin in enumerate(ARM_RESIDUAL)]
+
+
+def split_late(data, files):
+  """Keep the 8x16 residual stack intact. Pass its FP32 output directly into the downsampling stage."""
+  import onnx
+  pins = {
+    FOLDED_PARTS[2][1]: ARM_LATE,
+    DEPTH_PINS[FOLDED_PARTS[2][1]][3]: ('3fec862b7cfc58a6f366eeaf5f61d4047d2ace5b5194172ca9226444bba78764',
+                                      '609447487e66e8066f5fb2599bf92a3e232dfb9766434f8f85a66d35e75a67b3'),
+    # Only retain the first six projections. The last two run on the shared native tail.
+    PROJECTION_PINS[8]: ('20019ed34188f03bacf6d8c2ce503b0ee07975041ca2bb765bada867aff572ff',),
+  }.get(hashlib.sha256(data).hexdigest())
+  require(pins, 'Unexpected late vision source')
+  model = onnx.load_from_string(data)
+  cut = onnx.helper.make_tensor_value_info('InsertedPrecisionFreeCast_vision/add_9', onnx.TensorProto.FLOAT, [1, 256, 8, 16])
+  cuts = (model.graph.input, [cut], model.graph.output)
+  return [files.enter_context(sealed_file(cut_stage(model, f'armlate{i}', cuts[i], cuts[i+1], pin)))
+          for i, pin in enumerate(pins)]
+
+
+def schedule_details(index):
+  (mode, add, split, heads, inter, spin, late, cubes, bound, cached, mid_spin, stem, layout, depth, rows, blocks,
+   active_late, front, late_base) = ARM_SCHEDULES[index]
+  return dict(threads=[[stem[0], 4] if stem else 4, [6, 2, 6, 2] if split else 2, [n for n, _ in late] if late else 6, heads],
+              run_spin=[[stem[1], front[0]] if stem else front[0], mid_spin, [active for _, active in late] if late else active_late, spin],
+              head_inter_op=inter, front_block_base=front[1], late_block_base=late_base,
+              folded_casts=46, input_path=mode, binary_adds=38 if add else 0, widened_cubes=15 if cubes else 0, cpu_binding=bound,
+              projection_blocks=blocks, projected_convs=6 if blocks else 0, policy_tail_rows=rows, depthwise_groups=sum((0, 1, 2)[i] for i in depth),
+              nhwc_convs=sum((6, 8, 28)[i] for i in layout),
+              policy_bound_casts=43 if cached else 0, policy_bound_bytes=92649472 if cached else 0)
+
+
+def read_schedule(raw, *, stem=False):
+  require(len(raw) <= 1024, 'Excessive scheduling data')
+  try:
+    proof = json.loads(raw)
+    require(isinstance(proof, dict) and set(proof) == {'scores', 'rematch'}, 'Invalid score rows')
+    index = confirmed_schedule(proof['scores'], proof['rematch'], stem=stem)
+  except (ValueError, TypeError, OverflowError) as exc:
+    raise ValueError('Invalid CPU schedule announcement') from exc
+  return dict(schedule_index=index, **proof, **schedule_details(index))
+
+
+def select_schedule(scores, *, finalists=False, stem=False):
+  """Break near ties in the worse P95 by the slowest screened frame. Never rank on held-out frames."""
+  require(len(scores) == (1 if stem else 2 if finalists else len(ARM_SCHEDULES)), 'Missing scheduling evidence')
+  eligible = []
+  for i, row in enumerate(scores):
+    require(isinstance(row, list) and len(row) == 5, 'Missing timing pair or peak')
+    fixed, photo, busy, paced, peak = row
+    exact = fixed == 24 and photo == 48
+    require(type(fixed) is type(photo) is int and 0 <= fixed <= 24 and 0 <= photo <= 48 and (fixed == 24 or photo == 0)
+            and all(type(v) in (float, int) and math.isfinite(v) and v >= 0 and (v > 0) == exact for v in (busy, paced, peak))
+            and peak >= max(busy, paced),
+            'Invalid scheduling evidence')
+    if exact:
+      eligible.append((max(busy, paced), peak, paced, i))
+  require(eligible, 'No exact ARM schedule')
+  if eligible[0][-1] == 0:
+    # Do not trade away paced latency for a noisy win on back-to-back inputs.
+    ref, worst, paced_ref, _ = eligible[0]
+    eligible = [row for row in eligible if row[3] == 0 or
+                (row[2] <= paced_ref+1 and row[1] <= worst+1 and
+                 (row[0] <= ref-1 or row[1] <= worst-2))]
+  cutoff = min(eligible)[0] + 1.0
+  return min((peak, p95, paced, i) for p95, peak, paced, i in eligible if p95 <= cutoff)[-1]
+
+
+def confirmed_schedule(scores, rematch, *, stem=False):
+  """Recheck the screening winner against a freshly loaded reference under the same late-run conditions."""
+  require(isinstance(scores, list) and isinstance(rematch, list), 'Invalid scheduling evidence')
+  winner = select_schedule(scores, stem=stem)
+  if not winner or scores[0][:2] != [24, 48]:
+    require(not rematch, 'Unexpected schedule rematch')
+    return winner
+  require(len(rematch) == 2 and all(isinstance(r, list) and r[:2] == [24, 48] for r in rematch), 'Missing exact rematch')
+  # Run identical validation and thresholds, with only the two finalists eligible.
+  return winner if select_schedule(rematch, finalists=True) else 0
+
+
+def paced_profile(spec, session, frames, expected):
+  """Fresh feedback at the observed two-slot cadence. Only the final USB trial awards deadlines."""
+  import numpy as np
+  trial = usb_runner(spec, session, None, 'native2')
+  hidden = np.zeros(512, np.float32)
+  ms = []
+  due = 0
+  for i, raw in enumerate(frames[:24]):
+    image = np.frombuffer(raw, np.uint8).reshape(spec.warped_shape)
+    left = due-time.perf_counter_ns()
+    if left > 0:
+      time.sleep(left*1e-9)
+    start = time.perf_counter_ns()
+    actual = trial(image, usb_controls(i, hidden))
+    elapsed = time.perf_counter_ns()-start
+    if actual.tobytes() != expected[i].tobytes():
+      break
+    ms.append(elapsed*1e-6)
+    hidden = actual[spec.output_slices['hidden_state']]
+    due = start+100_000_000
+  return ms
+
+
+def tune_chain(spec, vision_paths, original, samples, frames, progress, expected, *, gpu=None):
+  def measure(profile):
+    session, screen = qualify_chain(spec, vision_paths[profile], original, samples, frames, progress, schedule=profile,
+                                    targets=expected, **({'gpu': gpu} if gpu is not None else {}))
+    if gpu is not None:
+      require(session is not None, f"GPU suffix drift after {screen['fixed_exact']} fixed, {screen['photo_exact']} recurrent")
+    busy = screen.pop('busy_ms', [])
+    paced = paced_profile(spec, session, frames, expected) if session is not None else []
+    score = [screen['fixed_exact'], screen['photo_exact']+len(paced), 0, 0, 0]
+    if len(paced) != 24:
+      return None, screen, score
+    busy_ms, paced_ms = (timing_summary(ms, count=24) for ms in (busy, paced))
+    score[2:] = [busy_ms[1], paced_ms[1], max(busy_ms[2], paced_ms[2])]
+    return session, screen, score
+
+  scores, stages, front_tail, late_tail = [], [], [], []
+  for profile in (ARM_SCHEDULES[:1] if gpu is not None else ARM_SCHEDULES):
+    trial, _, score = measure(profile)
+    scores.append(score)
+    # Last 24 samples are the paced run only. Do not retain another session or rank on these medians.
+    stages.append(None if trial is None else [timing_summary(row[-24:], count=24)[0] for row in trial.durations])
+    front_tail.append(None if trial is None else timing_summary(trial.durations[0][-24:], count=24)[1:])
+    late_tail.append(None if trial is None else timing_summary(trial.durations[2][-24:], count=24)[1:])
+    del trial
+  winner = select_schedule(scores, stem=gpu is not None)
+  rematch = []
+  if winner and scores[0][:2] == [24, 48]:
+    reference, _, reference_score = measure(ARM_SCHEDULES[0])
+    require(reference is not None, 'ARM reference drift after reload')
+    del reference
+    rematch.append(reference_score)
+  session, screen, repeat = measure(ARM_SCHEDULES[winner])
+  require(session is not None, 'ARM schedule drift after reload')
+  if rematch:
+    rematch.append(repeat)
+  selected = confirmed_schedule(scores, rematch, stem=gpu is not None)
+  if selected != winner:
+    del session
+    session, screen, repeat = measure(ARM_SCHEDULES[selected])
+    require(session is not None, 'ARM fallback drift after reload')
+  screen.update(schedule_index=selected, scores=scores, rematch=rematch, reload_score=repeat,
+                paced_stage_median_ms=stages, paced_front_p95_max_ms=front_tail, paced_late_p95_max_ms=late_tail)
+  return session, screen
+
+
+def observe_cpu(run, samples):
+  """Read only this worker's CPU accounting. Process CPU includes all ORT threads."""
+  import resource
+  def measured(image, packed):
+    before = resource.getrusage(resource.RUSAGE_SELF)
+    cpu = time.process_time_ns()
+    calling = time.thread_time_ns()
+    output = run(image, packed)
+    caller_ms = (time.thread_time_ns()-calling)*1e-6
+    cpu_ms = (time.process_time_ns()-cpu)*1e-6
+    after = resource.getrusage(resource.RUSAGE_SELF)
+    samples.append([round(cpu_ms, 6), round(caller_ms, 6), after.ru_nivcsw-before.ru_nivcsw, after.ru_majflt-before.ru_majflt])
+    return output
+  return measured
+
+
+# Adapted from Jetlink trt/device_state.py (NVRTC and Driver API) and trt/engine.py
+# (fixed buffers and CUDA graph replay). Copyright (c) 2026 Zeph Leggett, MIT, see ../jetson/LICENSE.jetlink.
+STEM_KERNEL = r"""
+extern "C" __global__ void nexo_stem(const unsigned char *image, const float *params, float *out) {
+  const int x = threadIdx.x, y = blockIdx.x, group = blockIdx.y;
+  const float *weight = params + 256 + group * 8 * 216;
+  const float *bias = params + 256 + 64 * 216 + group * 8;
+  float sum[8] = {};
+  // Match the ARM CPU tile boundary. No reassociation, TF32 or approximate division.
+  for (int base = 0; base < 216; base += 128) {
+    float acc[8] = {};
+    for (int k = base; k < 216 && k < base + 128; ++k) {
+      int iy = y * 2 + (k / 3) % 3 - 1, ix = x * 2 + k % 3 - 1;
+      float pixel = (ix < 0 || iy < 0) ? 0.f : params[image[((k / 9) * 128 + iy) * 256 + ix]];
+      #pragma unroll
+      for (int j = 0; j < 8; ++j)
+        acc[j] = __fmaf_rn(weight[j * 216 + k], pixel, acc[j]);
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) sum[j] = __fadd_rn(sum[j], acc[j]);
+  }
+  #pragma unroll
+  for (int j = 0; j < 8; ++j)
+    out[((group * 8 + j) * 64 + y) * 128 + x] = __fadd_rn(sum[j], bias[j]);
+}
+"""
+
+
+# Reproduce the two reduction widths observed on the pinned ARM64 ORT path.
+LATE_KERNEL = r"""
+extern "C" __global__ void nexo_project(const float *x, const float *params, float *out) {
+  const int p = blockDim.x * gridDim.y, k = gridDim.x * 12, tile = p == 32 ? 512 : 128;
+  const int row = 4 * blockIdx.x, q = blockIdx.y * blockDim.x + threadIdx.x;
+  float sum[4] = {};
+  for (int start = 0; start < k; start += tile) {
+    float acc[4] = {};
+    #pragma unroll 4
+    for (int i = start; i < start + tile && i < k; ++i) {
+      const float pixel = x[i * p + q];
+      #pragma unroll
+      for (int j = 0; j < 4; ++j)
+        acc[j] = __fmaf_rn(params[(row + j) * k + i], pixel, acc[j]);
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) sum[j] = __fadd_rn(sum[j], acc[j]);
+  }
+  #pragma unroll
+  for (int j = 0; j < 4; ++j)
+    out[(row + j) * p + q] = __fadd_rn(sum[j], params[(k / 3) * k + row + j]);
+}
+"""
+LATE_PIN = 'ad67deb7b1d8bd1a55f69941301953af94c28069bb91bb4daad9f52e8f325bb7'
+
+
+# Rational Tanh coefficients adapted from ORT 1.23.2 mlas/lib/tanh.cpp.
+# Copyright (c) Microsoft Corporation. MIT, see LICENSE.onnxruntime.
+FRONT_PIN = 'c10595189d638ed1f7a19a7bb76fb90978916411d411e027cee62824ba97e3c7'
+FRONT_KERNEL = r"""
+__device__ float panel(float p, float t, float c, bool tail) {
+  return tail ? __fmaf_rn(p, t, c) : __fadd_rn(__fmul_rn(p, t), c);
+}
+
+__device__ float gelu(float x, bool tail) {
+  float cube = __fmul_rn(__fmul_rn(x, x), x);
+  float v = __fmul_rn(0.7978845f, __fadd_rn(x, __fmul_rn(0.044715f, cube)));
+  v = v < -9.f ? -9.f : (v > 9.f ? 9.f : v);
+  float t = __fmul_rn(v, v);
+  float p = panel(-2.76076847742355e-16f, t, 2.00018790482477e-13f, tail);
+  p = panel(p, t, -8.60467152213735e-11f, tail);
+  p = panel(p, t, 5.12229709037114e-08f, tail);
+  p = panel(p, t, 1.48572235717979e-05f, tail);
+  p = panel(p, t, 6.37261928875436e-04f, tail);
+  p = panel(p, t, 4.89352455891786e-03f, tail);
+  float q = panel(1.19825839466702e-06f, t, 1.18534705686654e-04f, tail);
+  q = panel(q, t, 2.26843463243900e-03f, tail);
+  q = panel(q, t, 4.89352518554385e-03f, tail);
+  return __fmul_rn(__fmul_rn(0.5f, x), __fadd_rn(1.f, __fdiv_rn(__fmul_rn(p, v), q)));
+}
+
+// ORT 1.23.2 ARM64, four threads, fixed partition. The last two positions
+// of each 16842-element group and the shortened final group use scalar Tanh.
+extern "C" __global__ void nexo_front(const float *x, const float *w, float *out, unsigned long long stage) {
+  const int i = blockIdx.x * 128 + threadIdx.x;
+  if (!stage) {
+    out[i] = gelu(x[i], false);
+    return;
+  }
+  const int ch = i / 2048, s = i % 2048;
+  float a = 0.f;
+  if (stage == 1) {
+    #pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      int y = (s / 64) * 2 + k / 3 - 1, col = (s % 64) * 2 + k % 3 - 1;
+      float pixel = y < 0 || col < 0 ? 0.f : x[(ch * 64 + y) * 128 + col];
+      a = __fmaf_rn(pixel, w[ch * 9 + k], a);
+    }
+    a = __fadd_rn(a, w[576 + ch]);
+  } else {
+    #pragma unroll 4
+    for (int k = 0; k < 64; ++k) a = __fmaf_rn(x[k * 2048 + s], w[640 + ch * 64 + k], a);
+    a = __fadd_rn(a, w[4736 + ch]);
+  }
+  out[i] = gelu(a, i % 16842 >= 16840 || i >= 131070);
+}
+"""
+
+
+BUNDLE_PIN = '9f2b0d5b4988ba8a6278db7677b62ca43c9788e6424ae1e312a2f1e4b23e71fe'
+BUNDLE_KERNEL = r"""
+typedef unsigned short Half;
+__device__ Half narrow(float v) {
+  Half h;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v));
+  return h;
+}
+__device__ float widen(Half h) {
+  float v;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(v) : "h"(h));
+  return v;
+}
+__device__ Half mac(Half a, Half b, Half c) {
+  Half h;
+  asm("fma.rn.f16 %0, %1, %2, %3;" : "=h"(h) : "h"(a), "h"(b), "h"(c));
+  return h;
+}
+
+// ARM FP16 depthwise and pointwise paths accumulate starting with the bias.
+extern "C" __global__ void nexo_depth(const Half *x, const Half *w, Half *out, unsigned long long side) {
+  int ch = blockIdx.x, p = blockDim.x*gridDim.y, s = blockIdx.y*blockDim.x + threadIdx.x;
+  int cols = p == 2048 ? 64 : p == 512 ? 32 : p == 128 ? 16 : 8;
+  int k = side ? int(side) : 7, stride = side ? 1 : 2, width = cols*stride;
+  int plane = side ? ch : ch/2;
+  Half a = w[gridDim.x*k*k + ch];
+  for (int j = 0; j < k*k; ++j) {
+    int y = (s/cols)*stride + j/k - k/2, col = (s%cols)*stride + j%k - k/2;
+    Half v = y < 0 || y >= width/2 || col < 0 || col >= width ? 0 : x[(plane*(width/2)+y)*width + col];
+    a = mac(v, w[ch*k*k+j], a);
+  }
+  out[ch*p+s] = a;
+}
+
+extern "C" __global__ void nexo_expand(const Half *x, const Half *w, float *out) {
+  int p = blockDim.x*gridDim.y, s = blockIdx.y*blockDim.x + threadIdx.x, row = blockIdx.x*4;
+  int c = p == 2048 ? 64 : p == 512 ? 128 : p == 128 ? 256 : 512;
+  Half a[4];
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) a[j] = w[gridDim.x*4*c + row+j];
+  #pragma unroll 4
+  for (int i = 0; i < c; ++i) {
+    Half pixel = x[i*p+s];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) a[j] = mac(pixel, w[(row+j)*c+i], a[j]);
+  }
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    int i = (row+j)*p+s;
+    // Six-thread ORT Tanh has 12 scalar positions at 98304, none at 49152.
+    out[i] = gelu(widen(a[j]), p == 128 && gridDim.x == 192 && (i % 16842 >= 16840 || i >= 98302));
+  }
+}
+
+extern "C" __global__ void nexo_skip(const float *x, const float *gamma, float *out, const Half *skip, Half *next) {
+  int i = (blockIdx.x * gridDim.y + blockIdx.y) * blockDim.x + threadIdx.x;
+  float a = __fadd_rn(widen(skip[i]), __fmul_rn(x[i], gamma[blockIdx.x]));
+  out[i] = a;
+  next[i] = narrow(a);
+}
+
+// Adapted from Carrot Jetlink device_state.py FINITE_SOURCE (../jetson/LICENSE.jetlink).
+extern "C" __global__ void nexo_finite(const void *data, unsigned long long width, unsigned int *bad) {
+  unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+  unsigned int bits = width == 2 ? ((const unsigned short *)data)[i] : ((const unsigned int *)data)[i];
+  unsigned int mask = width == 2 ? 0x7c00u : 0x7f800000u;
+  if ((bits & mask) == mask) atomicOr(bad, 1u);
+}
+
+extern "C" __global__ void nexo_cast(const float *x, const Half *, Half *y) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  y[i] = narrow(x[i]);
+}
+"""
+
+
+def bundle_parts(data):
+  """Keep the two downsamplers and final SE/pooling in their original six-thread sessions."""
+  import numpy as np
+  import onnx
+  require(hashlib.sha256(data).hexdigest() == DEPTH_PINS[FOLDED_PARTS[2][1]][3], 'Changed bundle source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  shapes = {v.name: v for v in onnx.shape_inference.infer_shapes(model).graph.value_info}
+  params = {v.name: onnx.numpy_helper.to_array(v) for v in g.initializer}
+  inputs = list(g.input)
+  parts, taps, groups = [], [], []
+  for start, count, c in ((16, 6, 256), (139, 2, 512)):
+    first = shapes[g.node[start].input[0]]
+    parts.append(partition_bytes(model, 'bundle'+str(start), inputs, [first]))
+    blocks = []
+    for i in range(start, start+count*18, 18):
+      block = []
+      for offset, size in ((0, 9*c), (2, 49*c), (3, 3*c*c), (14, 3*c*c), (15, c)):
+        node = g.node[i+offset]
+        values = [params[k].ravel() for k in node.input[1:]]
+        dtype = np.float16 if offset < 14 else np.float32
+        require([v.size for v in values] == ([size] if offset == 15 else [size, 3*c if offset == 3 else c])
+                and all(v.dtype == dtype and np.isfinite(v).all() for v in values), 'Invalid bundle weights')
+        block.append(np.concatenate(values))
+      blocks.append(block)
+      taps.append(shapes[g.node[i+16].output[0]])
+    groups.append(blocks)
+    inputs = [taps[-1]]
+  parts.append(partition_bytes(model, 'bundle_pool', inputs, g.output))
+  g.output.extend(taps)
+  ref = model.SerializeToString()
+  pin = hashlib.sha256(b''.join(hashlib.sha256(b).digest() for b in [*parts, ref])).hexdigest()
+  require(pin == BUNDLE_PIN, 'Changed bundle cuts '+pin)
+  return parts, groups, ref
+
+
+MIDDLE_PIN = '4c74bc2624885fc4e67ad31e8852321f771278419213c605687d704a2f898c2a'
+
+
+def middle_parameters(blobs):
+  """Pinned ORT 1.23.2 graphs from gelu_2 through add_3. No model or plan writes."""
+  import numpy as np
+  import onnx
+  pin = hashlib.sha256(b''.join(hashlib.sha256(b).digest() for b in blobs)).hexdigest()
+  require(pin == MIDDLE_PIN, 'Changed middle source')
+  graphs = [onnx.load_from_string(b).graph for b in blobs]
+  tables = [{v.name: onnx.numpy_helper.to_array(v) for v in g.initializer} for g in graphs]
+
+  def pack(part, index, size, dtype):
+    node = graphs[part].node[index]
+    table = tables[part]
+    if (part, index) == (1, 3):
+      # Use the pinned Gather indices, including the ARM grouped bias convention.
+      ix, pair = graphs[1].node[1:3]
+      require(np.array_equal(table[ix.input[1]], np.arange(128)//2), 'Unexpected depth indexing')
+      values = [table[node.input[1]], table[pair.input[0]][table[pair.input[1]]]]
+    else:
+      values = [table[v] for v in node.input[1:]]
+    data = np.concatenate([v.ravel() for v in values])
+    require(data.size == size and data.dtype == dtype and np.isfinite(data).all(), 'Invalid middle weights')
+    return data
+
+  blocks = []
+  for a, i, b, j, c in ((0, 1, 0, 15, 64), (0, 19, 0, 33, 64), (1, 16, 2, 9, 128), (3, 1, 4, 9, 128)):
+    blocks.append([pack(a, i, 10*c, np.float16), pack(a, i+2, 50*c, np.float16), pack(a, i+3, 3*c*(c+1), np.float16),
+                   pack(b, j, c*(3*c+1), np.float32), pack(b, j+1, c, np.float32)])
+  transition = [pack(1, 3, 50*128, np.float16), pack(1, 4, 129*128, np.float16)]
+  graphs[0].output.append(onnx.helper.make_tensor_value_info(graphs[0].node[17].output[0], onnx.TensorProto.FLOAT, [1, 64, 32, 64]))
+  first = onnx.load_from_string(blobs[0])
+  first.graph.CopyFrom(graphs[0])
+  return blocks, transition, first.SerializeToString()
+
+
+def prepare_middle(suffix, paths, files, gpu):
+  from types import SimpleNamespace
+  from jetlink.server.backends.trt import cudart as cuda
+  blocks, transition, reference = middle_parameters([p.read_bytes() for p in (suffix, *paths)])
+  graph = bundle_graph(gpu, cuda, gpu.bundle.launch, blocks, 64, 32, transition=transition)
+  return SimpleNamespace(graph=graph, checked=0, frames=0, reference=files.enter_context(sealed_file(reference)))
+
+
+def middle_runner(middle, paths, create):
+  # During qualification feed the CPU chain only its own residuals.
+  front = create(middle.reference, 4, True, outputs=2)
+  parts = [create(p, n, True, outputs=count) for p, n, count in zip(paths, (6, 2, 6, 2), (2, 1, 2, 1), strict=True)]
+  remaining = 24
+
+  def run(source):
+    nonlocal remaining, front, parts
+    controls = None
+    if remaining:
+      session, names, _ = front
+      second, first = session.run(None, {names[0]: source})
+      controls = [first, second]
+      inputs = [second]
+      for session, names, _ in parts:
+        inputs = session.run(None, dict(zip(names, inputs, strict=True)))
+        if len(inputs) == 1:
+          controls.append(inputs[0])
+    result = middle.graph(source, controls, remaining == 24)
+    if remaining:
+      middle.checked += 4
+      remaining -= 1
+      if not remaining:
+        front = parts = None
+    middle.frames += 1
+    return result
+  return run
+
+
+def late_transitions(data):
+  """Pinned ARM depth-index and pair-bias gathers at the 256/512 channel boundaries."""
+  import numpy as np
+  import onnx
+  require(hashlib.sha256(data).hexdigest() == DEPTH_PINS[FOLDED_PARTS[2][1]][3], 'Changed transition source')
+  graph = onnx.load_from_string(data).graph
+  params = {v.name: onnx.numpy_helper.to_array(v) for v in graph.initializer}
+  bridges = {}
+  for block, start, c in ((0, 1, 256), (6, 124, 512)):
+    ix, pair, depth, point = graph.node[start:start+4]
+    require(np.array_equal(params[ix.input[1]], np.arange(c)//2), 'Invalid transition channels')
+    bias = params[pair.input[0]][params[pair.input[1]]]
+    weights = [np.concatenate((params[depth.input[1]].ravel(), bias)),
+               np.concatenate([params[k].ravel() for k in point.input[1:]])]
+    require([v.size for v in weights] == [50*c, c*(c+1)] and
+            all(v.dtype == np.float16 and np.isfinite(v).all() for v in weights), 'Invalid transition weights')
+    bridges[block] = weights
+  return bridges
+
+
+def bundle_graph(gpu, cuda, launch, blocks, c, h, *, transition=None, fused=None):
+  import numpy as np
+  shape = (1, c, h, h*2)
+  middle = transition is not None
+  require(not middle or (c == 64 and h == 32 and len(blocks) == 4 and len(transition) == 2), 'Invalid middle layout')
+  joined = fused is not None
+  require(not joined or (not middle and (c, h, len(blocks)) == (256, 8, 8) and set(fused) == {0, 6}), 'Invalid fused layout')
+  initial = (1, 128, 16, 32) if joined else shape
+  x, hx, dx = gpu.buffers(initial, np.float32 if middle or joined else np.float16)
+  work = gpu.buffers(initial, np.float16)[2] if middle or joined else dx
+  if joined:
+    bad, hbad, dbad = gpu.buffers((1,), np.uint32)
+  skip, temp = (gpu.buffers(shape, np.float16)[2] for _ in range(2))
+  expanded = gpu.buffers((3, *shape), np.float32)[2]
+  projected = gpu.buffers(shape, np.float32)[2]
+  def layout(i):
+    if joined and i >= 6:
+      return (1, 512, 4, 8)
+    return (1, 128, 16, 32) if middle and i >= 2 else shape
+  taps = [gpu.buffers(layout(i), np.float32) for i in range(len(blocks))]
+  y, hy, dy = taps[-1]
+  params = []
+  transitions = {2: transition} if middle else fused or {}
+  for block in [*blocks, *transitions.values()]:
+    params.append([])
+    for data in block:
+      host, src, dst = gpu.buffers(data.shape, data.dtype)
+      np.copyto(host, data)
+      cuda.memcpy_h2d_async(dst, src, data.nbytes, gpu.stream)
+      cuda.stream_sync(gpu.stream)
+      params[-1].append(dst)
+  bridges = dict(zip(transitions, params[len(blocks):], strict=True))
+  del params[len(blocks):]
+  gpu.stack.callback(cuda.stream_sync, gpu.stream)
+
+  def enqueue():
+    cuda.memcpy_h2d_async(dx, hx, x.nbytes, gpu.stream)
+    if joined:
+      cuda.memcpy_h2d_async(dbad, hbad, bad.nbytes, gpu.stream)
+    if middle or joined:
+      launch(dx, work, work, gpu.stream, (x.size//128, 1, 128), kernel='cast')
+    for i, ((tap, _, out), (a, b, up, down, gamma)) in enumerate(zip(taps, params, strict=True)):
+      width = tap.shape[1]
+      p = tap.size//width
+      grid = (max(1, p//128), min(128, p))
+      if i in bridges:
+        depth, point = bridges[i]
+        launch(work, depth, temp, gpu.stream, (width, *grid), kernel='depth', extra=(0,))
+        launch(temp, point, expanded, gpu.stream, (width//4, *grid), kernel='expand')
+        launch(expanded, work, work, gpu.stream, (tap.size//128, 1, 128), kernel='cast')
+        if joined:
+          launch(work, 2, dbad, gpu.stream, (tap.size//128, 1, 128), kernel='finite')
+      launch(work, a, skip, gpu.stream, (width, *grid), kernel='depth', extra=(3,))
+      launch(skip, b, temp, gpu.stream, (width, *grid), kernel='depth', extra=(7,))
+      launch(temp, up, expanded, gpu.stream, (3*width//4, *grid), kernel='expand')
+      launch(expanded, down, projected, gpu.stream, (width//4, *grid), kernel='project')
+      launch(projected, gamma, out, gpu.stream, (width, *grid), kernel='skip', extra=(skip, work))
+      if joined and i == 5:
+        launch(out, 4, dbad, gpu.stream, (tap.size//128, 1, 128), kernel='finite')
+    if joined:
+      cuda.memcpy_d2h_async(hbad, dbad, bad.nbytes, gpu.stream)
+    cuda.memcpy_d2h_async(hy, dy, y.nbytes, gpu.stream)
+
+  if joined:
+    bad.fill(0)
+  x.fill(0)
+  enqueue()
+  cuda.stream_sync(gpu.stream)
+  graph = capture_launch(cuda, gpu.stack, gpu.stream, enqueue)
+
+  def run(source, controls, first):
+    if joined:
+      bad.fill(0)
+    require(source.shape == x.shape and source.dtype == x.dtype, 'Unexpected bundle input')
+    np.copyto(x, source)
+    if first:
+      enqueue()
+      cuda.stream_sync(gpu.stream)
+      require(not joined or bad[0] == 0, 'Invalid plain transition')
+      plain = y.tobytes()
+    cuda.graph_launch(graph, gpu.stream)
+    if controls is not None:
+      for v, host, dev in taps[:-1]:
+        cuda.memcpy_d2h_async(host, dev, v.nbytes, gpu.stream)
+    cuda.stream_sync(gpu.stream)
+    require((not joined or bad[0] == 0) and np.isfinite(y).all(), 'Invalid bundle output')
+    if first:
+      require(plain == y.tobytes(), 'Bundle graph replay drift')
+    if controls is not None:
+      for i, ((v, _, _), expected) in enumerate(zip(taps, controls, strict=True)):
+        require(v.shape == expected.shape and v.dtype == expected.dtype and v.tobytes() == expected.tobytes(),
+                f'Bundle drift channels={c} block={i}')
+    return y
+  return run
+
+
+def prepare_bundle(path, files, gpu):
+  from types import SimpleNamespace
+  from jetlink.server.backends.trt import cudart as cuda
+  parts, groups, ref = bundle_parts(path.read_bytes())
+  launch = compile_stem(gpu.stack, cuda, bundle=True)
+  if JETLINK_FUSED:
+    graphs = [bundle_graph(gpu, cuda, launch, groups[0]+groups[1], 256, 8, fused=late_transitions(path.read_bytes()))]
+    parts = parts[-1:]
+  else:
+    graphs = [bundle_graph(gpu, cuda, launch, group, c, h) for group, c, h in zip(groups, (256, 512), (8, 4), strict=True)]
+  region = SimpleNamespace(times=[], checked=0, parts=[files.enter_context(sealed_file(b)) for b in parts],
+                           reference=files.enter_context(sealed_file(ref)))
+
+  def run(index, source, controls):
+    start = time.perf_counter_ns()
+    window = slice(1, 9) if JETLINK_FUSED else slice(1, 7) if index == 0 else slice(7, 9)
+    output = graphs[index](source, None if controls is None else controls[window], region.checked < 8)
+    if controls is not None:
+      region.checked += window.stop-window.start
+    region.times.append((time.perf_counter_ns()-start)*1e-6)
+    return output
+  region.run = run
+  region.launch = launch
+  return region
+
+
+def front_parts(data):
+  import numpy as np
+  import onnx
+  require(hashlib.sha256(data).hexdigest() == ARM_STEM[1], 'Changed front source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  init = {v.name: onnx.numpy_helper.to_array(v) for v in g.initializer}
+  weights = [init[name] for i in (9, 19) for name in g.node[i].input[1:]]
+  require([v.shape for v in weights] == [(64, 1, 3, 3), (64,), (64, 64, 1, 1), (64,)]
+          and all(v.dtype == np.float32 and np.isfinite(v).all() for v in weights), 'Changed front weights')
+  taps = [onnx.helper.make_tensor_value_info(g.node[i].output[0], onnx.TensorProto.FLOAT, [1, 64, h, 2*h])
+          for i, h in ((8, 64), (18, 32), (28, 32))]
+  ref = partition_bytes(model, 'front_reference', g.input, taps)
+  suffix = partition_bytes(model, 'front_cpu', taps[-1:], g.output)
+  pin = hashlib.sha256(hashlib.sha256(ref).digest()+hashlib.sha256(suffix).digest()).hexdigest()
+  require(pin == FRONT_PIN, 'Changed front cuts '+pin)
+  return np.concatenate([v.ravel() for v in weights]), ref, suffix
+
+
+POLICY_PIN = '741e16076a13d257609bf174dd5cc693325418917e8722aa86a8bf8f9d0f5ca3'
+POLICY_KERNEL = r"""
+extern "C" __global__ void nexo_policy(const float *x, const float *params, float *y,
+                                      const float *skip, unsigned long long relu) {
+  // One warp per ARM K panel. Preserve the sequential FMA order inside each panel.
+  __shared__ float sums[16][32];
+  const int row = blockIdx.x * 32 + threadIdx.x, width = gridDim.x * 32;
+  const int panel = threadIdx.y;
+  float part = 0.f;
+  #pragma unroll 4
+  for (int j = panel * 128; j < (panel + 1) * 128; ++j)
+    part = __fmaf_rn(x[j], params[(j + 1) * width + row], part);
+  sums[panel][threadIdx.x] = part;
+  __syncthreads();
+  if (panel == 0) {
+    float value = params[row];
+    for (int i = 0; i < blockDim.y; ++i) value = __fadd_rn(value, sums[i][threadIdx.x]);
+    if (skip) value = __fadd_rn(skip[row], value);
+    y[row] = relu && value < 0.f ? 0.f : value;
+  }
+}
+"""
+
+
+def policy_parts(data, constants):
+  """Cut only the two single-row FP32 regions of the pinned ARM policy graph."""
+  import numpy as np
+  import onnx
+  require(hashlib.sha256(data).hexdigest() == BOUND_POLICY_SHA, 'Changed policy source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  require(list(constants) == [v.name for v in g.input[5:]], 'Changed policy bindings')
+  values = {v.name: v for v in onnx.shape_inference.infer_shapes(model).graph.value_info}
+  init = {v.name: v for v in g.initializer}
+  casts = {n.output[0]: n.input[0] for n in g.node if n.op_type == 'Cast'}
+  ends = (42, 44, 46, 49, 51, 54, 55, 169, 171, 174, 176, 179, 181, 184, 186, 189, 268, 270, 273, 275, 278, 279, 373, 375, 378, 380, 383)
+  taps = [values[g.node[i].output[0]] for i in ends]
+  layers = []
+  for end in ends:
+    if end == 373:  # temporal selection stays on the CPU
+      continue
+    relu = g.node[end].op_type == 'Relu'
+    i = end - int(relu)
+    skip = None
+    if g.node[i].op_type == 'Add':
+      skip = g.node[i].input[0]
+      i -= 1
+    n = g.node[i]
+    x, w, b = n.input
+    weight = constants[w]
+    bias = onnx.numpy_helper.to_array(init[casts[b]]).astype(np.float32)
+    m, k = weight.shape
+    require(n.op_type == 'Gemm' and weight.dtype == np.float32 and m in (512, 1024, 2048)
+            and k in (512, 1024, 2048) and bias.shape == (m,) and np.isfinite(bias).all(), 'Invalid policy layer')
+    layers.append((x, weight, bias, skip, relu, g.node[end].output[0]))
+  vision = values['vision/outputs']
+  middle = partition_bytes(model, 'policy_history', [taps[6], taps[15], taps[21], *g.input[1:5], *g.input[9:19], *g.input[41:44]],
+                           [vision, taps[22]])
+  tail = partition_bytes(model, 'policy_output', [vision, taps[-1], *g.input[44:]], g.output)
+  g.output.extend(taps)
+  parts = (model.SerializeToString(), middle, tail)
+  pin = hashlib.sha256(b''.join(hashlib.sha256(v).digest() for v in parts)).hexdigest()
+  require(pin == POLICY_PIN, 'Changed policy cuts '+pin)
+  return layers, parts
+
+
+def cuda_policy_graph(gpu, cuda, launch, layers):
+  """Upload once. Make one synchronous host crossing for the whole dependent region."""
+  import numpy as np
+  x, hx, dx = gpu.buffers((1, layers[0][1].shape[1]), np.float32)
+  packed, hp, dp = gpu.buffers((sum(w.size+b.size for _, w, b, *_ in layers),), np.float32)
+  y, hy, dy = gpu.buffers((sum(b.size for _, _, b, *_ in layers),), np.float32)
+  gpu.stack.callback(cuda.stream_sync, gpu.stream)
+  pointers = {layers[0][0]: (dx, x.size)}
+  commands, views = [], []
+  p = offset = 0
+  for name, weight, bias, skip, relu, out in layers:
+    m, k = weight.shape
+    require(pointers[name][1] == k and (skip is None or pointers[skip][1] == m), 'Invalid policy dependency')
+    packed[p:p+m] = bias
+    packed[p+m:p+m+weight.size].reshape(k, m)[:] = weight.T
+    dst = dy + offset*4
+    pointers[out] = (dst, m)
+    commands.append((pointers[name][0], dp + p*4, dst, m, k, 0 if skip is None else pointers[skip][0], int(relu)))
+    views.append(y[offset:offset+m].reshape(1, m))
+    offset += m
+    p += m + weight.size
+  cuda.memcpy_h2d_async(dp, hp, packed.nbytes, gpu.stream)
+  cuda.stream_sync(gpu.stream)
+
+  def enqueue():
+    cuda.memcpy_h2d_async(dx, hx, x.nbytes, gpu.stream)
+    for src, params, dest, width, size, residual, active in commands:
+      launch(src, params, dest, gpu.stream, grid=(width//32, 1, 32), rows=size//128, extra=(residual, active))
+    cuda.memcpy_d2h_async(hy, dy, y.nbytes, gpu.stream)
+  x.fill(0)
+  enqueue()
+  cuda.stream_sync(gpu.stream)
+  graph = capture_launch(cuda, gpu.stack, gpu.stream, enqueue)
+  first = True
+  def run(value):
+    nonlocal first
+    require(value.shape == x.shape and value.dtype == x.dtype, 'Invalid policy input')
+    np.copyto(x, value)
+    if first:
+      enqueue()
+      cuda.stream_sync(gpu.stream)
+      plain = y.tobytes()
+    cuda.graph_launch(graph, gpu.stream)
+    cuda.stream_sync(gpu.stream)
+    require(np.isfinite(y).all(), 'Invalid GPU policy result')
+    if first:
+      require(y.tobytes() == plain, 'GPU policy replay drift')
+      first = False
+    return views
+  return run
+
+
+def prepare_policy(path, files, gpu):
+  from types import SimpleNamespace
+  from jetlink.server.backends.trt import cudart as cuda
+  model, constants = path
+  layers, parts = policy_parts(model.read_bytes(), constants)
+  launch = compile_stem(gpu.stack, cuda, policy=True)
+  return SimpleNamespace(parts=[files.enter_context(sealed_file(v)) for v in parts], times=[], checked=0,
+                         vision=cuda_policy_graph(gpu, cuda, launch, layers[:22]), temporal=cuda_policy_graph(gpu, cuda, launch, layers[22:]))
+
+
+def policy_runner(policy, constants, create):
+  import numpy as np
+  def bind(path, count):
+    session, names, _ = create(path, 4, False, outputs=count)
+    runner = BoundCPU(session)
+    for k in names:
+      if k in constants:
+        runner.io.bind_cpu_input(k, constants[k])
+    live = [k for k in names if k not in constants]
+    return lambda values: runner.run({k: values[k] for k in live})
+
+  ref, middle, tail = (bind(path, count) for path, count in zip(policy.parts, (28, 2, 1), strict=True))
+  remaining = 24
+  def run(values):
+    nonlocal remaining, ref
+    start = time.perf_counter_ns()
+    vision = policy.vision(values['InsertedPrecisionFreeCast_vision/view'])
+    elapsed = time.perf_counter_ns()-start
+    for i, name in ((6, 'linear_6'), (15, 'relu_36'), (21, 'linear_73')):
+      values['InsertedPrecisionFreeCast_vision/'+name] = vision[i]
+    heads, selected = middle(values)
+    require(np.isfinite(heads).all() and np.isfinite(selected).all(), 'Invalid policy history')
+    start = time.perf_counter_ns()
+    temporal = policy.temporal(selected)
+    policy.times.append((elapsed + (time.perf_counter_ns()-start))*1e-6)
+    result, = tail({'vision/outputs': heads, 'InsertedPrecisionFreeCast_policy/relu_3': temporal[-1]})
+    if remaining:
+      expected = ref(values)
+      for i, (a, b) in enumerate(zip([result, *vision, selected, *temporal], expected, strict=True)):
+        require(a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes(),
+                f'Policy boundary drift at case {24-remaining}, output {i}')
+      policy.checked += 26
+      remaining -= 1
+      if not remaining:
+        ref = None
+    return result
+  return run
+
+
+def projection_parts(data):
+  """Keep GELU, gamma, skips and grouped convolutions on the original six-thread path."""
+  import numpy as np
+  import onnx
+  from onnx import helper as h
+  require(hashlib.sha256(data).hexdigest() == DEPTH_PINS[FOLDED_PARTS[2][1]][3], 'Changed projection source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  weights = {v.name: v for v in g.initializer}
+  inputs = list(g.input)
+  parts, params, taps = [], [], []
+  for i, n in enumerate(g.node):
+    if n.op_type != 'Conv' or not n.input[1].endswith('mlp.fc2.weight'):
+      continue
+    w, b = (onnx.numpy_helper.to_array(weights[k]) for k in n.input[1:])
+    c, height = (256, 8) if len(parts) < 6 else (512, 4)
+    require(w.shape == (c, 3*c, 1, 1) and b.shape == (c,) and w.dtype == b.dtype == np.float32
+            and g.node[i+2].op_type == 'Add', 'Changed projection weights')
+    params.append(np.concatenate((w.ravel(), b)))
+    def tensor(name, width, height=height):
+      return h.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1, width, height, 2*height])
+    skip = tensor(g.node[i+2].input[0], c)
+    tap = tensor(n.output[0], c)
+    parts.append(partition_bytes(model, f'late{len(parts)}', inputs, [tensor(n.input[0], 3*c), skip]))
+    inputs = [tap, skip]
+    taps.append(tap)
+  parts.append(partition_bytes(model, 'late8', inputs, g.output))
+  g.output.extend(taps)
+  reference = model.SerializeToString()
+  pin = hashlib.sha256(b''.join(hashlib.sha256(b).digest() for b in [*parts, reference])).hexdigest()
+  require(len(params) == 8 and pin == LATE_PIN, 'Changed projection cuts '+pin)
+  return parts, params, reference
+
+
+def prepare_late(path, files, gpu):
+  from types import SimpleNamespace
+  import numpy as np
+  from jetlink.server.backends.trt import cudart as cuda
+  parts, params, ref = projection_parts(path.read_bytes())
+  kernels = []
+  launch = compile_stem(gpu.stack, cuda, projection=True)
+  for i, weights in enumerate(params):
+    c, h = (256, 8) if i < 6 else (512, 4)
+    x, host_x, dev_x = gpu.buffers((1, 3*c, h, 2*h), np.float32)
+    y, host_y, dev_y = gpu.buffers((1, c, h, 2*h), np.float32)
+    w, host_w, dev_w = gpu.buffers(weights.shape, np.float32)
+    gpu.stack.callback(cuda.stream_sync, gpu.stream)
+    np.copyto(w, weights)
+    cuda.memcpy_h2d_async(dev_w, host_w, w.nbytes, gpu.stream)
+    cuda.stream_sync(gpu.stream)
+    def enqueue(x=x, y=y, host_x=host_x, dev_x=dev_x, dev_w=dev_w, host_y=host_y, dev_y=dev_y, c=c, h=h):
+      cuda.memcpy_h2d_async(dev_x, host_x, x.nbytes, gpu.stream)
+      launch(dev_x, dev_w, dev_y, gpu.stream, grid=(c//4, 1, 2*h*h))
+      cuda.memcpy_d2h_async(host_y, dev_y, y.nbytes, gpu.stream)
+    x.fill(0)
+    enqueue()
+    cuda.stream_sync(gpu.stream)
+    graph = capture_launch(cuda, gpu.stack, gpu.stream, enqueue)
+    kernels.append((x, y, graph, enqueue))
+  late = SimpleNamespace(times=[], checked=0, parts=[files.enter_context(sealed_file(b)) for b in parts],
+                         reference=files.enter_context(sealed_file(ref)))
+  def project(index, source, expected):
+    start = time.perf_counter_ns()
+    x, y, graph, plain = kernels[index]
+    require(source.shape == x.shape and source.dtype == x.dtype, 'Unexpected projection input')
+    np.copyto(x, source)
+    if late.checked < 8:
+      plain()
+      cuda.stream_sync(gpu.stream)
+      baseline = y.copy()
+    cuda.graph_launch(graph, gpu.stream)
+    cuda.stream_sync(gpu.stream)
+    require(np.isfinite(y).all(), 'Invalid GPU projection')
+    if late.checked < 8:
+      require(baseline.tobytes() == y.tobytes(), 'GPU projection replay drift')
+    if expected is not None:
+      check_projection(late.checked, index, y, expected)
+      late.checked += 1
+    late.times.append((time.perf_counter_ns()-start)*1e-6)
+    return y
+  late.run = project
+  return late
+
+
+def check_projection(count, index, actual, expected):
+  import numpy as np
+  require(count % 8 == index and actual.shape == expected.shape and actual.dtype == expected.dtype == np.float32,
+          'Invalid projection boundary')
+  diff = int(np.count_nonzero(actual.view(np.uint32) != expected.view(np.uint32)))
+  if diff:
+    raise ValueError(f'Projection drift frame={count//8} block={index} changed={diff} max_abs={np.abs(actual-expected).max()}')
+
+
+def stem_parameters(data):
+  import numpy as np
+  import onnx
+  from onnx import numpy_helper
+  require(hashlib.sha256(data).hexdigest() == ARM_STEM[0], 'Changed CUDA stem source')
+  g = onnx.load_from_string(data).graph
+  weights = {w.name: numpy_helper.to_array(w) for w in g.initializer}
+  mean, std, kernel = (weights[n.input[1]] for n in g.node[2:5])
+  bias = weights[g.node[4].input[2]]
+  require([v.name for v in g.input] == list(IMAGES) and np.all(mean == 127.5) and np.all(std == 63.75)
+          and kernel.shape == (64, 24, 3, 3) and bias.shape == (64,)
+          and all(a.dtype == np.float32 and np.isfinite(a).all() for a in (mean, std, kernel, bias)), 'Changed stem constants')
+  return np.concatenate((pixel_table(), kernel.ravel(), bias))
+
+
+def compile_stem(stack, cuda, *, projection=False, policy=False, front=False, bundle=False):
+  import ctypes as c
+  try:
+    from cuda.bindings import driver, nvrtc
+  except ImportError:
+    from cuda import cuda as driver, nvrtc
+
+  def checked(result):
+    error, *values = result
+    require(int(error) == 0, f'Jetlink CUDA stem failed: {error}')
+    return values[0] if len(values) == 1 else tuple(values)
+
+  device = cuda.check(cuda._rt.cudaGetDevice())
+  _, major, minor = cuda.device_name(device)
+  require((major, minor) == (8, 7) and cuda.check(cuda._rt.cudaGetDeviceProperties(device)).integrated, 'Expected Orin GPU')
+  source = FRONT_KERNEL if front else POLICY_KERNEL if policy else LATE_KERNEL if projection else STEM_KERNEL
+  if bundle:
+    source = FRONT_KERNEL + LATE_KERNEL + BUNDLE_KERNEL
+  program = checked(nvrtc.nvrtcCreateProgram(source.encode(), b'nexo_stem.cu', 0, [], []))
+  try:
+    options = [b'--gpu-architecture=compute_87', b'--fmad=false', b'--ftz=false']
+    checked(nvrtc.nvrtcCompileProgram(program, len(options), options))
+    size = checked(nvrtc.nvrtcGetPTXSize(program))
+    require(0 < size <= 1 << 20, 'Invalid stem PTX size')
+    ptx = bytes(size)
+    checked(nvrtc.nvrtcGetPTX(program, ptx))
+  finally:
+    checked(nvrtc.nvrtcDestroyProgram(program))
+  module = checked(driver.cuModuleLoadData(ptx))
+  stack.callback(lambda: checked(driver.cuModuleUnload(module)))
+  name = b'nexo_front' if front else b'nexo_policy' if policy else b'nexo_project' if projection else b'nexo_stem'
+  names = {k: ('nexo_'+k).encode() for k in ('depth', 'expand', 'project', 'skip', 'cast', 'finite')} if bundle else {None: name}
+  functions = {k: checked(driver.cuModuleGetFunction(module, symbol)) for k, symbol in names.items()}
+
+  def launch(image, weights, output, stream, grid=(64, 8, 128), *, rows=1, extra=(), kernel=None):
+    args = tuple(c.c_uint64(v) for v in (image, weights, output, *extra))
+    pointers = (c.c_void_p * len(args))(*(c.addressof(a) for a in args))
+    checked(driver.cuLaunchKernel(functions[kernel], grid[0], grid[1], 1, grid[2], rows, 1, 0, stream, c.addressof(pointers), 0))
+  return launch
+
+
+def capture_launch(cuda, stack, stream, enqueue):
+  cuda.stream_begin_capture(stream)
+  try:
+    enqueue()
+  except BaseException:
+    try:
+      cuda.graph_destroy(cuda.stream_end_capture(stream))
+    finally:
+      raise
+  graph = cuda.stream_end_capture(stream)
+  try:
+    graph_exec = cuda.graph_instantiate(graph)
+    require(graph_exec is not None, 'Missing CUDA graph')
+    stack.callback(cuda.graph_exec_destroy, graph_exec)
+  finally:
+    cuda.graph_destroy(graph)
+  return graph_exec
+
+
+@contextmanager
+def jetlink_stem(prefix, samples, progress, *, front=None):
+  import ctypes as c
+  from contextlib import ExitStack
+  from types import SimpleNamespace
+  import numpy as np
+  import onnxruntime as ort
+  from jetlink.server.backends.trt import cudart as cuda
+  params = stem_parameters(prefix.read_bytes())
+  with ExitStack() as stack:
+    progress['phase'] = 'stem_nvrtc'
+    stream = cuda.stream_create()
+    stack.callback(cuda.stream_destroy, stream)
+    launch = compile_stem(stack, cuda)
+
+    def buffers(shape, dtype):
+      size = math.prod(shape)*np.dtype(dtype).itemsize
+      host = cuda.host_alloc(size)
+      stack.callback(cuda.host_free, host)
+      dev = cuda.malloc(size)
+      stack.callback(cuda.free, dev)
+      require(int(host) > 0 and int(dev) > 0, 'Invalid CUDA stem buffers')
+      view = np.frombuffer((c.c_ubyte*size).from_address(int(host)), dtype=dtype).reshape(shape)
+      return view, int(host), int(dev)
+
+    image, ih, idata = buffers((2, 12, 128, 256), np.uint8)
+    stages = [buffers((1, 64, 64, 128), np.float32)]
+    if front is not None:
+      extra, reference = front
+      activate = compile_stem(stack, cuda, front=True)
+      stages.extend(buffers((1, 64, h, 2*h), np.float32) for h in (64, 32, 32))
+      params = np.concatenate((params, extra))
+    weights, wh, wdata = buffers(params.shape, np.float32)
+    output, oh, odata = stages[-1]
+    stack.callback(cuda.stream_sync, stream)
+    np.copyto(weights, params, casting='no')
+    cuda.memcpy_h2d_async(wdata, wh, weights.nbytes, stream)
+    cuda.stream_sync(stream)
+    times = []
+    graph_exec = None
+
+    def enqueue():
+      cuda.memcpy_h2d_async(idata, ih, image.nbytes, stream)
+      launch(idata, wdata, stages[0][2], stream)
+      if front is not None:
+        for i in range(3):
+          target, _, ptr = stages[i+1]
+          activate(stages[i][2], wdata + (params.size-extra.size)*4, ptr, stream, grid=(target.size//128, 1, 128), extra=(i,))
+      cuda.memcpy_d2h_async(oh, odata, output.nbytes, stream)
+
+    def run(feeds):
+      start = time.perf_counter_ns()
+      for i, name in enumerate(IMAGES):
+        a = feeds[name]
+        require(a.shape == (1, 12, 128, 256) and a.dtype == np.uint8, 'Invalid GPU camera tensor')
+        np.copyto(image[i], a[0], casting='no')
+      if graph_exec is None:
+        enqueue()
+      else:
+        cuda.graph_launch(graph_exec, stream)
+      cuda.stream_sync(stream)
+      require(np.isfinite(output).all(), 'Nonfinite GPU stem')
+      times.append((time.perf_counter_ns()-start)*1e-6)
+      return output
+
+    def controls(feeds):
+      run(feeds)
+      if front is not None:
+        # Inspect intermediate tensors only during qualification. Timed replay returns the last activation.
+        for a, host, dev in stages[:-1]:
+          cuda.memcpy_d2h_async(host, dev, a.nbytes, stream)
+        cuda.stream_sync(stream)
+      return [a for a, _, _ in stages]
+
+    progress['phase'] = 'stem_capture'
+    first = next(iter(samples.values()))[0][0]
+    plain = [a.tobytes() for a in controls(first)]
+    graph_exec = capture_launch(cuda, stack, stream, enqueue)
+    require(plain == [a.tobytes() for a in controls(first)], 'CUDA graph replay drift')
+    del plain
+    progress['phase'] = 'stem_boundary'
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    options.intra_op_num_threads, options.inter_op_num_threads = 4, 1
+    ref = ort.InferenceSession(str(prefix), sess_options=options, providers=['CPUExecutionProvider'])
+    check = None if front is None else ort.InferenceSession(str(reference), sess_options=options, providers=['CPUExecutionProvider'])
+    count = 0
+    for batch in samples.values():
+      for feeds, *_ in batch:
+        targets = list(ref.run(None, {k: feeds[k] for k in IMAGES}))
+        if check is not None:
+          targets.extend(check.run(None, {'InsertedPrecisionFreeCast_vision/conv2d': targets[0]}))
+        for i, (expected, actual) in enumerate(zip(targets, controls(feeds), strict=True)):
+          require(expected.shape == actual.shape and expected.dtype == actual.dtype, 'Changed ARM stem shape')
+          diff = int(np.count_nonzero(expected.view(np.uint32) != actual.view(np.uint32)))
+          if diff:
+            raise ValueError(f'Stem mismatch case={count}, tap={i}, mismatched_elements={diff}, max_abs={np.abs(expected-actual).max()}')
+        count += 1
+    require(count == 24, 'Missing ARM stem controls')
+    del ref, check, targets
+    yield SimpleNamespace(run=run, times=times, checked=count, stack=stack, buffers=buffers, stream=stream,
+                          front_checks=count*(len(stages)-1))
+
+
+def native_usb_trial(release, progress):
+  from contextlib import ExitStack
+  from jetlink.queues import PolicyQueues
+  from jetlink.spec import spec_from_onnx
+  import numpy as np
+  from openpilot.tools.jetson import engine_candidates, model_accuracy, onnx_contract, prepare_engine
+  progress['phase'] = 'native_contract'
+  usb_interface()
+  original = release / prepare_engine.MODEL
+  contract = onnx_contract.inspect_model(original, MODEL)
+  marker = engine_candidates.read_json(release / 'NEXO_RUNTIME.json')
+  spec = spec_from_onnx(str(original), frame_skip=4)
+  require(spec.to_dict() == marker['model'], 'Native contract mismatch')
+  samples, options = line_samples(spec, original, None, contract, progress)
+  frames, records = [], {}
+  folded = NATIVE_PATHS == FOLDED_PATHS
+  tuned = NATIVE_PATHS == TUNED_PATHS
+  require(not JETLINK_STEM or tuned, 'GPU stem requires tuned trial')
+  gpu = None
+  def exchange(key, run, schedule=None, panel=None):
+    progress['phase'] = 'wire_' + key
+    listener = usb_listener(key) if schedule is None else usb_listener(key, schedule=schedule)
+    with ExitStack() as scope:
+      restore = scope.enter_context(usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned'))
+      link, secret = scope.enter_context(listener)
+      if panel is not None and not isinstance(panel, dict):
+        link.panel_clock = panel
+      outputs, service = usb_serve(link, secret, spec, run, frames, restore, delta_replies=tuned and key == 'native_tuned')
+    require(len(outputs) == len(frames) == usb_count(True)+1, 'Missing native frames')
+    records[key] = dict(service_ms=service, request_pair=link.summary(),
+                        output_sha256=hashlib.sha256(b''.join(v.tobytes() for v in outputs)).hexdigest())
+    if JETLINK_SOAK and key == 'native_tuned':
+      records[key]['hud_window'] = link.hud_window
+      if JETLINK_PANEL:
+        panel_scope.close()
+        records[key]['panel20'] = panel if isinstance(panel, dict) else panel.summary()
+    if tuned:
+      digest = hashlib.sha256()
+      for image in frames:
+        digest.update(image)
+      records[key]['image_sha256'] = digest.hexdigest()
+    return outputs
+
+  # Export before retaining any photo history. Never load a plan or keep two inference backends.
+  with ExitStack() as files:
+    progress['phase'] = 'native_parts'
+    with ExitStack() as source:
+      paths = arm_files(cpu_execution_graph(original, options, samples), source if folded else files)
+      if folded:
+        progress['phase'] = 'fold_constants'
+        paths = [files.enter_context(sealed_file(fold_arm_constants(path.read_bytes(), i))) for i, path in enumerate(paths)]
+    with ExitStack() as stack:
+      ref, = cpu_references(stack, original, None, progress)
+      queue = PolicyQueues(spec)
+      def reference(image, packed):
+        feeds = queue.step(image, packed)
+        for name in IMAGES:
+          feeds[name] = feeds[name].astype(np.uint8)
+        return snapshot(ref.run(feeds))
+      expected = exchange(NATIVE_PATHS[0], reference)
+    del reference
+    if tuned:
+      progress['phase'] = 'vision_constants'
+      vision_paths = [files.enter_context(sealed_file(fold_arm_constants(path.read_bytes(), i))) for i, path in enumerate(paths[:3])]
+      vision_paths.append(paths[3])
+      candidates = vision_candidates(vision_paths, files, stem_only=JETLINK_STEM)
+      if JETLINK_STEM:
+        progress['phase'] = 'stem_prepare'
+        first, *rest = candidates[ARM_SCHEDULES[0]]
+        prefix, suffix = split_stem(first.read_bytes(), files)
+        opts = {}
+        if JETLINK_FRONT:
+          weights, ref_data, cpu_data = front_parts(suffix.read_bytes())
+          suffix = files.enter_context(sealed_file(cpu_data))
+          opts['front'] = (weights, files.enter_context(sealed_file(ref_data)))
+        gpu = files.enter_context(jetlink_stem(prefix, samples, progress, **opts))
+        if JETLINK_BUNDLE:
+          progress['phase'] = 'cuda_bundle'
+          gpu.bundle = prepare_bundle(rest[1], files, gpu)
+        if JETLINK_MIDDLE:
+          progress['phase'] = 'cuda_middle'
+          gpu.middle = prepare_middle(suffix, rest[0], files, gpu)
+        if JETLINK_LATE:
+          progress['phase'] = 'cuda_projections'
+          gpu.late = prepare_late(rest[1], files, gpu)
+        if JETLINK_POLICY:
+          progress['phase'] = 'cuda_policy'
+          gpu.policy = prepare_policy(rest[2], files, gpu)
+        candidates[ARM_SCHEDULES[0]] = (suffix, *rest)
+      session, screen = tune_chain(spec, candidates, original, samples, frames, progress, expected, gpu=gpu)
+    else:
+      session, screen = qualify_chain(spec, paths, original, samples, frames, progress, folded=folded)
+    require(not folded or screen['selected'] == 'arm_chain', f'Folded candidate rejected: {screen}')
+    # Finish panel setup before the 24 mandatory exact checks, so opening the
+    # display cannot leave the GPU idle between validation and the first request.
+    panel = None
+    if JETLINK_PANEL:
+      progress['phase'] = 'diagnostic_panel'
+      panel_scope = files.enter_context(ExitStack())
+      panel = panel_scope.enter_context(diagnostic_hud())
+      print('NEXO HUD:', panel['state'] if isinstance(panel, dict) else 'diagnostic 20 FPS', file=sys.stderr, flush=True)
+    progress['phase'] = 'native_fixed'
+    fixed = {}
+    for batch in samples.values():
+      for feeds, baseline, digest, _ in batch:
+        if panel is not None and not isinstance(panel, dict):
+          panel.check()
+        actual = snapshot(session.run(feeds))
+        require(model_accuracy.input_digest(feeds) == digest and actual.tobytes() == baseline.tobytes(), 'Native control drift')
+        layer_row(fixed, 'static_original', actual, baseline)
+    del samples
+    for key in NATIVE_PATHS[1:] if folded else NATIVE_PATHS[1:2]:
+      if screen['selected'] == 'arm_chain':
+        for row in session.durations:
+          row.clear()
+      run = usb_runner(spec, session, None, 'native2')
+      samples_cpu = []
+      if tuned:
+        session.front_cpu.clear()
+      announcement = {k: screen[k] for k in ('scores', 'rematch')} if tuned else None
+      if gpu is not None:
+        gpu.times.clear()
+        if JETLINK_BUNDLE:
+          require(gpu.bundle.checked == 384, 'Missing bundle controls')
+          gpu.bundle.times.clear()
+        if JETLINK_MIDDLE:
+          require(gpu.middle.checked == 192, 'Missing middle controls')
+          gpu.middle.frames = 0
+        if JETLINK_LATE:
+          require(gpu.late.checked == 2*24*8, 'Missing GPU projection controls')
+          gpu.late.times.clear()
+        if JETLINK_POLICY:
+          require(gpu.policy.checked == 2*24*26, 'Missing GPU policy controls')
+          gpu.policy.times.clear()
+      candidate = exchange(key, observe_cpu(run, samples_cpu) if tuned else run, announcement, panel)
+      del run
+      tested = records[key]
+      if gpu is not None:
+        require(len(gpu.times) == len(candidate), 'Missing GPU stem execution')
+        tested['cuda_stem'] = dict(prefix=ARM_STEM[0], fixed_exact=gpu.checked, graph_replay_equal=True,
+                                   frames=len(gpu.times), ms=timing_summary(gpu.times[1:], count=usb_count(True)))
+        if JETLINK_FRONT:
+          require(gpu.front_checks == 72, 'Missing front checks')
+          tested['cuda_front'] = dict(pin=FRONT_PIN, checked=gpu.front_checks, frames=len(gpu.times),
+                                      activations=3, transfer_bytes=524288)
+        if JETLINK_MIDDLE:
+          require(gpu.middle.frames == len(candidate), 'Missing middle frames')
+          tested['cuda_middle'] = dict(pin=MIDDLE_PIN, checked=gpu.middle.checked, frames=gpu.middle.frames,
+                                       convs=18, graph_replay_equal=True)
+        if JETLINK_BUNDLE:
+          times = gpu.bundle.times
+          graphs = 1 if JETLINK_FUSED else 2
+          require(len(times) == len(candidate)*graphs, 'Incomplete GPU bundles')
+          elapsed = times[1:] if JETLINK_FUSED else [a+b for a, b in zip(times[2::2], times[3::2], strict=True)]
+          tested['cuda_bundle'] = dict(pin=BUNDLE_PIN, checked=gpu.bundle.checked, graphs=graphs, blocks=8, frames=len(candidate),
+                                       graph_replay_equal=True, ms=timing_summary(elapsed, count=usb_count(True)))
+        if JETLINK_LATE:
+          require(len(gpu.late.times) == len(candidate)*8, 'Incomplete GPU projections')
+          elapsed = [sum(gpu.late.times[i:i+8]) for i in range(8, len(gpu.late.times), 8)]
+          tested['cuda_late'] = dict(pin=LATE_PIN, blocks=8, checked=gpu.late.checked, frames=len(candidate),
+                                     graph_replay_equal=True, ms=timing_summary(elapsed, count=usb_count(True)))
+        if JETLINK_POLICY:
+          require(len(gpu.policy.times) == len(candidate), 'Incomplete GPU policy')
+          tested['cuda_policy'] = dict(pin=POLICY_PIN, blocks=26, graphs=2, checked=gpu.policy.checked, frames=len(candidate),
+                                       graph_replay_equal=True, ms=timing_summary(gpu.policy.times[1:], count=usb_count(True)))
+      tested.update(fixed, screen=dict(screen, first_byte_drift=0))
+      if screen['selected'] == 'arm_chain':
+        tested['screen']['stages_ms'] = [timing_summary(row[1:], count=usb_count(True)) for row in session.durations]
+        if tuned:
+          # Match actual frame IDs. A sum of marginal percentiles is not a frame duration.
+          rows = list(zip(*session.durations, strict=True))
+          slow = sorted(range(1, len(rows)), key=lambda i: -sum(rows[i]))[:3]
+          tested['screen']['slow_stage_frames_ms'] = [[i, *[round(v, 6) for v in rows[i]]] for i in slow]
+          require(len(samples_cpu) == len(rows), 'Missing CPU samples')
+          require(len(session.front_cpu) == len(rows), 'Missing front CPU samples')
+          front = sorted(range(1, len(rows)), key=lambda i: -rows[i][0])[:3]
+          tested['screen']['front_slow'] = [[i, round(rows[i][0], 6), *session.front_cpu[i]] for i in front]
+          if JETLINK_PANEL:
+            tested['screen']['first_stages_ms'] = [round(v, 6) for v in rows[0]]
+          tested['screen']['cpu_median'] = np.median(samples_cpu[1:], axis=0).tolist()
+          tested['screen']['slow_cpu'] = [[i, *samples_cpu[i]] for i in slow]
+      for i, (value, target) in enumerate(zip(candidate, expected, strict=True)):
+        compare_photo(tested, 'native_screened', 'original', i, value, target)
+      del candidate
+    del session
+  if not (folded or tuned):
+    # Same images and feedback. Neither transport control executes inference.
+    for key in NATIVE_PATHS[2:]:
+      replies = iter(expected)
+      exchange(key, lambda image, packed, it=replies: next(it))
+      require(records[key]['output_sha256'] == records['native2']['output_sha256'], 'USB control changed')
+  # The Jetlink cudart package imports TensorRT in its __init__. No plan is built or loaded.
+  require(prepare_engine.digest(original) == MODEL and (gpu is not None or 'tensorrt' not in sys.modules), 'Native model or runtime changed')
+  return dict(status='native_usb_measured', engine_built=False, gpu_inference_measured=gpu is not None,
+              numerical_equivalence_verified=False, model_sha256=MODEL, cases=24, frames=len(frames), period_ms=50,
+              paths=records, cpu_runtime=progress['cpu_runtime'])
+
+
+def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, policy_gpu=False,
+                      front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
+  """CUDA kernel only by explicit bench opt-in. Never ship plan discovery or build workers."""
+  require(not late_gpu or stem, 'Late GPU requires stem')
+  require(not policy_gpu or (stem and not late_gpu), 'Policy GPU requires stem alone')
+  require(not panel or soak, 'Panel requires soak')
+  require(not soak or fused, 'Soak requires fused')
+  require(not fused or middle, 'Fused requires middle')
+  require(not middle or bundle, 'Middle requires bundle')
+  require(not bundle or front_gpu, 'Bundle requires front')
+  require(not front_gpu or policy_gpu, 'Front GPU requires policy')
+  require(not stem or tuned, 'GPU stem requires tuned trial')
+  import inspect
+  preamble, boundary, _ = Path(__file__).read_text().partition('\ndef artifacts(')
+  require(boundary, 'Missing native source boundary')
+  for name in ('PATTERN_SHA', 'ARM_EXPORT', 'ARM_CHAIN', 'IMAGES', 'NATIVE_PROFILES', 'IMAGE_SIZE', 'RAW_SIZE',
+               'COPY_GAP_MS', 'FOLDED_PATHS', 'FOLDED_PARTS', 'NATIVE_PATHS', 'TUNED_PATHS', 'ARM_SCHEDULES', 'ARM_RESIDUAL', 'ARM_LATE',
+               'BOUND_POLICY_SHA', 'TAIL_PINS', 'PROJECTION_PINS', 'ARM_STEM', 'VISION_PINS', 'NHWC_PINS', 'GROUPS', 'DEPTH_PINS'):
+    if front_gpu and name in ('ARM_LATE', 'TAIL_PINS', 'PROJECTION_PINS', 'NHWC_PINS', 'NATIVE_PROFILES'):
+      continue
+    value = ARM_SCHEDULES[:1] if front_gpu and name == 'ARM_SCHEDULES' else globals()[name]
+    preamble += f'{name} = {value!r}\n'
+  require(not (folded and tuned), 'Conflicting CPU trials')
+  if stem:
+    preamble += f'JETLINK_STEM = True\nSTEM_KERNEL = {STEM_KERNEL!r}\n'
+  if middle:
+    preamble += f'JETLINK_MIDDLE = True\nMIDDLE_PIN = {MIDDLE_PIN!r}\n'
+  if bundle:
+    preamble += f'JETLINK_BUNDLE = True\nLATE_KERNEL = {LATE_KERNEL!r}\nBUNDLE_KERNEL = {BUNDLE_KERNEL!r}\nBUNDLE_PIN = {BUNDLE_PIN!r}\n'
+  if front_gpu:
+    preamble += f'JETLINK_FRONT = True\nFRONT_KERNEL = {FRONT_KERNEL!r}\nFRONT_PIN = {FRONT_PIN!r}\n'
+  if policy_gpu:
+    preamble += f'JETLINK_POLICY = True\nPOLICY_KERNEL = {POLICY_KERNEL!r}\nPOLICY_PIN = {POLICY_PIN!r}\n'
+  if late_gpu:
+    preamble += f'JETLINK_LATE = True\nLATE_KERNEL = {LATE_KERNEL!r}\nLATE_PIN = {LATE_PIN!r}\n'
+  if tuned:
+    preamble += 'NATIVE_PATHS = TUNED_PATHS\n'
+  if folded:
+    preamble += 'NATIVE_PATHS = FOLDED_PATHS\n'
+  preamble += 'USB_BALANCED = USB_BRIDGE = USB_PAIRED = USB_SPACED = True\nDUAL_PATHS = NATIVE_PATHS\n'
+  functions = (snapshot, cpu_references, sealed_file, pulse_controls, pattern_pair, line_samples, cpu_execution_graph,
+               partition_bytes, cut_stage, arm_files, native_session, ChainFinite, BoundCPU, arm_chain, qualify_chain, layer_row, compare_photo, timing_summary,
+               failure, reverse_offroad, take_research_lock, resident_memory, resident_worker, monitor_resident, watch, host, host_main,
+               motion_xor, strip_sizes, motion_strips, usb_count, usb_tag, PairedUSB, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve,
+               tcp_retrans, tcp_outage, bridge_state, encode_reply_delta, bridge_reply, usb_interface, usb_listener, fold_arm_constants,
+               split_stem, split_middle, split_late, arm_nhwc, arm_depthwise, pixel_table, pixel_normalizer, vision_variant, vision_cubes, policy_bindings,
+               policy_tail, late_projections, vision_candidates,
+               select_schedule, confirmed_schedule, paced_profile, tune_chain,
+               observe_cpu, native_usb_trial)
+  if stem:
+    functions += (stem_parameters, compile_stem, capture_launch, jetlink_stem)
+    functions = tuple(f for f in functions if f not in (vision_cubes, native_session, pixel_normalizer))
+  if soak:
+    preamble += 'JETLINK_SOAK = True\n'
+    functions += (HudWindow, send_intake)
+  if panel:
+    preamble += 'JETLINK_PANEL = True\n'
+    functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud)
+  if fused:
+    preamble += 'JETLINK_FUSED = True\n'
+    functions += (late_transitions, split_receive)
+  if middle:
+    functions += (middle_parameters, prepare_middle, middle_runner, restore_reflected)
+  if bundle:
+    functions += (bundle_parts, bundle_graph, prepare_bundle)
+  if front_gpu:
+    functions = tuple(f for f in functions if f is not policy_tail) + (front_parts,)
+  if late_gpu or policy_gpu:
+    # Only profile zero is eligible. Keep the SSH argument within Linux MAX_ARG_STRLEN.
+    functions = tuple(f for f in functions if f not in (split_late, arm_nhwc, late_projections))
+    functions += (policy_parts, cuda_policy_graph, prepare_policy, policy_runner) if policy_gpu else (projection_parts, prepare_late, check_projection)
+  body = '\n'.join(inspect.getsource(f) for f in functions)
+  if bundle or not stem:
+    return preamble + body
+  # Leave kernel literals in the preamble intact. Keep older uncompressed SSH workers below MAX_ARG_STRLEN.
+  return preamble + '\n'.join(line for line in body.splitlines() if not line.lstrip().startswith('# ')) + '\n'
+
+
+def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False, late_gpu=False, policy_gpu=False,
+                      front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
+  require(not late_gpu or stem, 'Late GPU requires stem')
+  require(not policy_gpu or (stem and not late_gpu), 'Policy GPU requires stem alone')
+  require(not panel or soak, 'Panel requires soak')
+  require(not soak or fused, 'Soak requires fused')
+  require(not fused or middle, 'Fused requires middle')
+  require(not middle or bundle, 'Middle requires bundle')
+  require(not bundle or front_gpu, 'Bundle requires front')
+  require(not front_gpu or policy_gpu, 'Front GPU requires policy')
+  require(not stem or tuned, 'GPU stem requires tuned trial')
+  require(not (folded and tuned), 'Conflicting CPU trials')
+  keys = TUNED_PATHS if tuned else FOLDED_PATHS if folded else NATIVE_PATHS
+  paths = result['paths']
+  memory = result['resident_memory']
+  initial, floor = memory['initial_available_bytes'], memory['runtime_floor_bytes']
+  runtime = result['cpu_runtime']
+  count = usb_count(True, soak=soak)
+  require(result['status'] == 'native_usb_measured' and result['engine_built'] is False and result['gpu_inference_measured'] is stem
+          and result['numerical_equivalence_verified'] is False and result['model_sha256'] == MODEL and result['cases'] == 24
+          and result['frames'] == count+1 and result['period_ms'] == 50 and runtime['version'] == '1.23.2' and runtime['arch'] == 'aarch64'
+          and set(paths) == set(timings) == set(keys), 'Incomplete native report')
+  require(type(initial) is int and initial >= RESIDENT_MIN and type(floor) is int and floor >= initial - RESIDENT_BUDGET
+          and floor <= memory['minimum_available_bytes'] == result['minimum_available_bytes'] <= initial
+          and memory['before_worker']['available_bytes'] >= RESIDENT_MIN and memory['after_worker']['available_bytes'] >= floor,
+          'Invalid no-build memory evidence')
+  digest = paths[keys[0]]['output_sha256']
+  for key, row in paths.items():
+    data = timings[key]
+    verify_usb_timing(key, row, data, count, balanced=True, bridge=True, paired=True, spaced=True, immediate=panel)
+    pin = row['output_sha256']
+    require(len(pin) == 64 and all(c in '0123456789abcdef' for c in pin) and pin == data['received_sha256']
+            and (key in ('native_screened', 'native_eager', 'native_tuned') or pin == digest), 'Changed output stream')
+    if tuned:
+      times = data['outside_service_total_ms']
+      images = row['image_sha256']
+      require(images == data['image_sha256'] == paths[keys[0]]['image_sha256'] and isinstance(images, str)
+              and len(images) == 64 and all(ch in '0123456789abcdef' for ch in images), 'Changed USB images')
+      rx, tx = row['request_pair'], data['response_pair']
+      sent, wins, size = tx['rescue_count'], rx['rescue_first'], tx['rescue_bytes']
+      require(all(type(n) is int for n in (sent, wins, size, rx['rescue_count'], tx['reserve_retrans']))
+              and 0 <= wins <= sent == rx['rescue_count'] <= count and wins+rx['early_copies'] <= count
+              and wins+rx['secondary_first'] <= count and tx['reserve_retrans'] >= 0
+              and 69*sent <= size <= 8261*sent, 'Invalid reserve evidence')
+      replies, first, reply_bytes = rx['reply_rescues'], tx['reply_rescue_first'], rx['reply_rescue_bytes']
+      require(all(type(n) is int for n in (replies, first, reply_bytes, tx['reply_rescues'], rx['reserve_retrans']))
+              and 0 <= first <= replies == tx['reply_rescues'] <= count and rx['reserve_retrans'] >= 0
+              and first+tx['secondary_first'] <= count and first+tx['early_copies'] <= count
+              and 69*replies <= reply_bytes <= 5233*replies, 'Invalid reply reserve evidence')
+      for side, copies in ((tx, sent), (rx, replies)):
+        require(type(side['silence_copies']) is int and 0 <= side['silence_copies'] <= copies,
+                'Invalid silence recovery count')
+        require(type(side['early_aux']) is int and 0 <= side['early_aux'] <= min(max(0, copies-1), copies-side['silence_copies']),
+                'Invalid early reserve count')
+      if key == 'native_tuned':
+        for side, copies in ((rx, replies), (tx, sent)):
+          require(type(side['recheck_copies']) is int and
+                  0 <= side['recheck_copies'] <= copies-side['silence_copies']-side['early_aux'], 'Invalid ACK recheck count')
+          require(type(side['outq_copies']) is int and 0 <= side['outq_copies'] <= side['recheck_copies'], 'Invalid queue recovery count')
+          require(type(side['fast_outq']) is int and 0 <= side['fast_outq'] <= side['outq_copies'], 'Invalid early queue evidence')
+          require(type(side['ack_hints']) is int and 0 <= side['ack_hints'] <= 2*count and
+                  side['quick_ack_supported'] is (side['ack_hints'] == 2*count) and type(side['followups']) is int and
+                  0 <= side['followups'] <= (side['silence_copies']//2 if side is tx else 0), 'Invalid recovery evidence')
+      events = data['slow_reserve_replies']
+      require(isinstance(events, list) and len(events) == min(3, replies)
+              and all(type(e['frame']) is int and 1 <= e['frame'] <= count and type(e['first']) is bool
+                      and valid_peak(e['service_ms']) and valid_peak(e['total_ms'])
+                      and 0 < e['service_ms'] <= e['total_ms'] <= data['ms']['total'][2]
+                      and e['missed'] is (e['total_ms'] > 50) for e in events)
+              and len({e['frame'] for e in events}) == len(events)
+              and sum(e['first'] for e in events) <= first <= sum(e['first'] for e in events)+replies-len(events),
+              'Invalid reply history')
+      require(type(data['compact_frames']) is int and 0 <= data['compact_frames'] <= count-data['steady_raw'],
+              'Invalid compact frame count')
+      delta, volume = data['delta_replies'], data['paired_reply_payload_bytes']
+      require(type(delta) is int and 0 <= delta <= (count if key == 'native_tuned' else 0)
+              and type(volume) is int and volume % 2 == 0 and 18*delta <= volume//2 - (count-delta)*5164 <= 5163*delta,
+              'Invalid reply volume')
+      require(len(times) == 3 and all(valid_peak(x) for x in times) and 0 < times[0] <= times[1] <= times[2] <= data['ms']['total'][2]
+              and max(data['first_ms'], data['ms']['total'][2]) <= OUTAGE_MS
+              and type(data['service_over_50ms']) is int and 0 <= data['service_over_50ms'] <= data['misses'], 'Invalid tuned timing')
+      # Include all skipped 50 ms slots, never infer throughput from median latency.
+      data['steady_slot_hz'] = round(20*count/(count+data['skipped']), 4)
+    row.update(usb=data, inference_executed=tuned or folded or key in NATIVE_PATHS[:2], steady_deadlines_met=data['misses'] == data['skipped'] == 0,
+               first_deadline_met=not data['first_missed'])
+  for key in keys[1:] if folded else keys[1:2]:
+    row = paths[key]
+    check_layer_row(row['static_original'], cases=24)
+    check_layer_row(row['original'], cases=count+1)
+    first, window = row.get('original_first', 0), row['original_first_window']
+    require(type(first) is int and 0 <= first <= count+1 and bool(first) == bool(row['original'][0])
+            and type(window) is int and 0 <= window <= min(row['original'][0], (FRAMES+1)*2576)
+            and bool(window) == (0 < first <= FRAMES+1), 'Invalid native drift')
+    verify_screen(row, count)
+    exact = row['screen']['first_byte_drift'] == 0
+    require(exact == (row['output_sha256'] == digest) and (not exact or not any(row['original'])), 'Inconsistent native digest')
+    row.update(sample_byte_identical=exact, original_within_limit=row['original'][0] == 0)
+    if tuned:
+      require(exact, 'Tuned run diverged from original')
+    if folded or tuned:
+      require(row['screen']['selected'] == 'arm_chain', 'ARM path fell back')
+      row['sample_20hz_exact'] = exact and row['first_deadline_met'] and row['steady_deadlines_met']
+  for name in keys:
+    if name not in (*TUNED_PATHS, 'native_eager'):
+      continue
+    eager = paths[name]
+    for stats in (eager['request_pair'], eager['usb']['response_pair']):
+      require(type(stats.get('early_copies')) is int and 0 <= stats['early_copies'] <= count, 'Missing eager receipt count')
+  if tuned:
+    proof = paths['native_tuned']['screen']
+    require('cuda_stem' not in paths['native_control'] and ('cuda_stem' in paths['native_tuned']) == stem, 'Unexpected GPU evidence')
+    if stem:
+      evidence = paths['native_tuned']['cuda_stem']
+      times = evidence.get('ms')
+      require(evidence.get('prefix') == ARM_STEM[0] and evidence.get('graph_replay_equal') is True
+              and type(evidence.get('fixed_exact')) is int and evidence['fixed_exact'] == 24
+              and type(evidence.get('frames')) is int and evidence['frames'] == count+1
+              and isinstance(times, list) and len(times) == 3 and all(valid_peak(t) and t > 0 for t in times)
+              and times == sorted(times) and times[2] <= proof['stages_ms'][0][2], 'Invalid GPU stem evidence')
+    index = confirmed_schedule(proof['scores'], proof['rematch'], stem=stem)
+    require('cuda_late' not in paths['native_control'] and ('cuda_late' in paths['native_tuned']) == late_gpu,
+            'Unexpected GPU projections')
+    if late_gpu:
+      evidence = paths['native_tuned']['cuda_late']
+      times = evidence.get('ms')
+      require(evidence.get('pin') == LATE_PIN and evidence.get('graph_replay_equal') is True
+              and all(type(evidence.get(k)) is int and evidence[k] == value
+                      for k, value in (('frames', count+1), ('checked', 384), ('blocks', 8)))
+              and isinstance(times, list) and len(times) == 3 and all(valid_peak(t) and t > 0 for t in times)
+              and times == sorted(times) and times[2] <= proof['stages_ms'][2][2], 'Invalid GPU projection evidence')
+    require('cuda_policy' not in paths['native_control'] and ('cuda_policy' in paths['native_tuned']) == policy_gpu,
+            'Unexpected GPU policy')
+    if policy_gpu:
+      evidence = paths['native_tuned']['cuda_policy']
+      times = evidence.get('ms')
+      require(evidence.get('pin') == POLICY_PIN and evidence.get('graph_replay_equal') is True
+              and all(type(evidence.get(k)) is int and evidence[k] == value
+                      for k, value in (('frames', count+1), ('checked', 1248), ('blocks', 26), ('graphs', 2)))
+              and isinstance(times, list) and len(times) == 3 and all(valid_peak(t) and t > 0 for t in times)
+              and times == sorted(times) and times[2] <= proof['stages_ms'][3][2], 'Invalid GPU policy evidence')
+    require('cuda_front' not in paths['native_control'] and ('cuda_front' in paths['native_tuned']) == front_gpu,
+            'Unexpected GPU front')
+    if front_gpu:
+      pair = paths['native_tuned']['request_pair']
+      rescues = pair.get('front_rescues')
+      require(type(rescues) is int and 0 <= rescues <= pair['reply_rescues']-pair['early_aux']-pair['silence_copies']-pair['recheck_copies'],
+              'Invalid front reply count')
+      evidence = paths['native_tuned']['cuda_front']
+      require(evidence.get('pin') == FRONT_PIN and all(type(evidence.get(k)) is int and evidence[k] == value
+              for k, value in (('frames', count+1), ('checked', 72), ('activations', 3), ('transfer_bytes', 524288))),
+              'Invalid GPU front evidence')
+    require('cuda_bundle' not in paths['native_control'] and ('cuda_bundle' in paths['native_tuned']) == bundle,
+            'Unexpected GPU bundle')
+    if bundle:
+      deferred = pair.get('partial_acks')
+      require(type(deferred) is int and 0 <= deferred <= count-rescues, 'Invalid partial ACK count')
+      evidence = paths['native_tuned']['cuda_bundle']
+      times = evidence.get('ms')
+      require(evidence.get('pin') == BUNDLE_PIN and evidence.get('graph_replay_equal') is True
+              and all(type(evidence.get(k)) is int and evidence[k] == value
+                      for k, value in (('frames', count+1), ('checked', 384), ('blocks', 8), ('graphs', 1 if fused else 2)))
+              and isinstance(times, list) and len(times) == 3 and all(valid_peak(t) and t > 0 for t in times)
+              and times == sorted(times) and times[2] <= proof['stages_ms'][2][2], 'Invalid GPU bundle evidence')
+    require('cuda_middle' not in paths['native_control'] and ('cuda_middle' in paths['native_tuned']) == middle, 'Unexpected GPU middle')
+    if middle:
+      evidence = paths['native_tuned']['cuda_middle']
+      require(evidence.get('pin') == MIDDLE_PIN and evidence.get('graph_replay_equal') is True
+              and all(type(evidence.get(k)) is int and evidence[k] == value
+                      for k, value in (('frames', count+1), ('checked', 192), ('convs', 18))), 'Invalid GPU middle evidence')
+      data = timings['native_tuned']
+      require(('first_lanes' in data) == fused and 'first_lanes' not in timings['native_control'], 'Unexpected split evidence')
+      if fused:
+        lanes = data['first_lanes']
+        require(isinstance(lanes, list) and len(lanes) == (3 if panel else 2) and all(type(n) is int and n >= 67 for n in lanes)
+                and (soak or abs(lanes[0]-lanes[1]) <= 2) and sum(lanes) == data['first_request_bytes']
+                and valid_peak(data.get('first_encode_ms')) and 0 < data['first_encode_ms'] < data['first_ms'], 'Invalid split evidence')
+        if soak:
+          require(valid_peak(data.get('tail_encode_ms')) and data['tail_encode_ms'] < data['first_encode_ms']
+                  and max(lanes) <= (RAW_SIZE+6)//2+65, 'Invalid streaming tail')
+      hits = data.get('verified_predictions')
+      require(type(data.get('reflected_first')) is bool and type(hits) is int and 0 <= hits <= min(count-1, data['compact_frames']),
+              'Invalid encoder evidence')
+    if index and proof['rematch']:
+      require(proof['reload_score'] == proof['rematch'][1], 'Changed finalist score')
+    require(type(proof['schedule_index']) is int and proof['schedule_index'] == index, 'Wrong scheduling selection')
+    stages = proof['paced_stage_median_ms']
+    require(isinstance(stages, list) and len(stages) == (1 if stem else len(ARM_SCHEDULES))
+            and all((isinstance(row, list) and len(row) == 4 and all(valid_peak(v) and v > 0 for v in row))
+                    if score[:2] == [24, 48] else row is None
+                    for row, score in zip(stages, proof['scores'], strict=True)), 'Invalid paced stage timings')
+    for stage, field in ((0, 'paced_front_p95_max_ms'), (2, 'paced_late_p95_max_ms')):
+      tails = proof[field]
+      require(isinstance(tails, list) and len(tails) == len(stages)
+              and all((isinstance(pair, list) and len(pair) == 2 and all(valid_peak(v) for v in pair)
+                       and row[stage] <= pair[0] <= pair[1]) if row is not None else pair is None
+                      for pair, row in zip(tails, stages, strict=True)), 'Invalid paced stage peaks')
+    front = proof['front_slow']
+    require(len(front) == 3 and all(len(row) == 5 and type(row[0]) is int and 1 <= row[0] <= count
+            and all(valid_peak(v) for v in row[1:]) and row[1] > 0 and all(type(n) is int for n in row[3:]) for row in front)
+            and len({row[0] for row in front}) == 3 and front[0][1] == proof['stages_ms'][0][2] >= front[1][1] >= front[2][1],
+            'Invalid front CPU evidence')
+    repeat = proof['reload_score']
+    require(isinstance(repeat, list) and len(repeat) == 5 and repeat[:2] == [24, 48]
+            and all(type(n) is int for n in repeat[:2]) and all(valid_peak(v) and v > 0 for v in repeat[2:])
+            and repeat[4] >= max(repeat[2:4]), 'Invalid reload proof')
+    slow = proof['slow_stage_frames_ms']
+    require(len(slow) == 3 and all(len(row) == 5 and type(row[0]) is int and 1 <= row[0] <= count
+            and all(valid_peak(v) and 0 < v <= stage[2] for v, stage in zip(row[1:], proof['stages_ms'], strict=True))
+            for row in slow) and len({row[0] for row in slow}) == 3, 'Invalid stage samples')
+    cpu = proof['slow_cpu']
+    require(len(proof['cpu_median']) == 4 and all(valid_peak(v) for v in proof['cpu_median']) and len(cpu) == 3
+            and all(len(row) == 5 and type(row[0]) is int and row[0] == stage[0] and all(valid_peak(v) for v in row[1:])
+                    and all(type(n) is int for n in row[3:]) for row, stage in zip(cpu, slow, strict=True)), 'Invalid CPU timing')
+    if soak:
+      result['soak'] = soak_verdict(paths['native_tuned'], count)
+      if panel:
+        data = timings['native_tuned']
+        first_stages = paths['native_tuned']['screen'].get('first_stages_ms')
+        require(isinstance(first_stages, list) and len(first_stages) == 4 and all(valid_peak(v) for v in first_stages)
+                and sum(first_stages) <= data['trace']['first']['service_ms']+.000003, 'Invalid first stage timing')
+        require(data['request_volume']['compact_retries'] == 0 and 0 <= data['intake_retries'] <= data['response_pair']['silence_copies'],
+                'Invalid panel transport evidence')
+        result['diagnostic_panel'] = panel_score(paths['native_tuned']['panel20'], data['steady_elapsed_s'], result['soak']['ai_20hz_exact'])
+    result.update(tuned_minus_control=timing_delta(timings['native_control'], timings['native_tuned']),
+                  folded_casts=46, vision_profiles=ARM_SCHEDULES[:1] if stem else ARM_SCHEDULES, screening_gap_ms=100)
+  elif folded:
+    result['folded_casts'] = sum(n for n, _ in FOLDED_PARTS)
+    result['eager_minus_spaced'] = timing_delta(timings['native_screened'], timings['native_eager'])
+  else:
+    result['transport_only_spaced_minus_pair'] = timing_delta(timings['transport_pair'], timings['transport_spaced'])
+  return result
+
+
+def bundle_source(source):
+  # Only the locally assembled, pinned bench code. Never unpack input from the peer.
+  import base64
+  import zlib
+  packed = base64.b64encode(zlib.compress(source.encode(), 6))
+  require(len(packed) < 120000, 'Oversized bundle worker')
+  return f'import base64,zlib;exec(zlib.decompress(base64.b64decode({packed!r},validate=True)))'
+
+
+def client(compare=False, *, read_pool=False, balanced=False, bridge=False, paired=False, spaced=False, folded=False,
+           tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
+  from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
+  from openpilot.tools.nexo_usb import probe
+  probe.guard()
+  probe.require_usb_route('usb0')
+  require(sha256_file(NATIVE_MODEL)[0] == MODEL, 'Comma model mismatch')
+  mode = compare if compare in (TRACE, HYBRID, L2, HEADS, LINES_NOW, RESIDENT, MAPPED, NATIVE_USB, *CPU_MODES, *LAYER_MODES) else bool(compare)
+  if mode in (USB, NATIVE_USB):
+    import zstandard  # noqa: F401
+    from openpilot.tools.nexo_usb.inference import photo_planes
+    planes = photo_planes(NATIVE_MODEL.parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg')
+    if mode == NATIVE_USB:
+      source = native_usb_source(folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu, policy_gpu=policy_gpu,
+                                 front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak, panel=panel)
+    else:
+      source = pool_source(usb=True, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
+  elif mode in (POOL, CADENCE):
+    source = pool_source(cadence=mode == CADENCE)
+  elif mode in (RESIDENT, MAPPED):
+    source = resident_source(read_pool, mapped=mode == MAPPED)
+  else:
+    source = Path(__file__).read_text().split('\n# Comma-only report readers', 1)[0]
+    # Preserve the executable script while staying within the remote single-argument limit.
+    source = '\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('# '))
+  source += f'\nhost_main({mode!r})\n'
+  if bundle:
+    source = bundle_source(source)
+  command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
+  probe.guard()
+  with probe.child(command) as peer:
+    timeout = 530 + (HEADROOM_LIMIT_S if mode in (*RESERVE_MODES, *CPU_MODES) else 0)
+    if mode == NATIVE_USB:
+      result = usb_exchange(peer, planes, 1530 if soak else 330, balanced=True, bridge=True, paired=True, spaced=True, native=True,
+                            folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu, policy_gpu=policy_gpu,
+                            front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak, panel=panel)
+    elif mode == USB:
+      result = usb_exchange(peer, planes, timeout, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
+    else:
+      result = probe.read_peer(peer, timeout=timeout)
+  probe.guard()
+  probe.require_usb_route('usb0')
+  return result if mode in (USB, NATIVE_USB) else verify_result(result, compare)
+
+
+def cadence_codec(planes, check):
+  """Local size and codec costs only. Never send dependent blocks using an existing capability."""
+  import numpy as np
+  import zstandard as zstd
+  from openpilot.selfdrive.modeld.jetlink import block_codec, protocol
+  from openpilot.tools.nexo_usb.inference import photo_frame
+
+  independent = block_codec.select('delta_zstd')
+  require(independent is not None, 'Missing native codec')
+  rng = np.random.default_rng(20191219)
+  totals = {}
+  prior = received = None
+  for i in range(32):
+    check()
+    image = photo_frame(planes, i) if i < 24 else rng.integers(0, 256, (2, 6, 128, 256), dtype=np.uint8)
+    raw = image.tobytes() + rng.uniform(-1, 1, 524).astype(np.float32).tobytes()
+    header = protocol.pack_infer_req(i+1)
+    overhead = protocol.HEADER_SIZE + len(header)
+    require(overhead + len(raw) == 395352, 'Unexpected native request')
+    start = time.perf_counter_ns()
+    packet = independent.encode(header, (raw[:393216], raw[393216:]))
+    encoded = time.perf_counter_ns()
+    restored = bytes(independent.decode(b''.join(packet), len(raw))) if packet else header + raw
+    require(restored == header + raw, 'Changed independent block')
+    baseline = protocol.HEADER_SIZE + sum(map(len, packet)) if packet else overhead + len(raw)
+    group = 'reset' if i in (0, 12, 24) else 'photo' if i < 24 else 'noise'
+    # A reset forces an independently decodable frame. Never reference a failed or incomplete decode.
+    chosen, spent = baseline, encoded - start
+    if group != 'reset':
+      start = time.perf_counter_ns()
+      history = zstd.ZstdCompressionDict(prior, dict_type=zstd.DICT_TYPE_RAWCONTENT)
+      block = zstd.ZstdCompressor(level=2, dict_data=history, write_checksum=True).compress(raw)
+      spent += time.perf_counter_ns() - start
+      # Budget eight extra bytes for the reference id and CRC. No on-wire format is enabled here.
+      if overhead + 8 + len(block) + 1024 <= baseline:
+        history = zstd.ZstdCompressionDict(received, dict_type=zstd.DICT_TYPE_RAWCONTENT)
+        decoded = zstd.ZstdDecompressor(dict_data=history).decompress(block, max_output_size=len(raw), allow_extra_data=False)
+        require(decoded == raw, 'Changed temporal block')
+        chosen, received = overhead + 8 + len(block), decoded[:393216]
+      else:
+        received = restored[len(header):len(header)+393216]
+    else:
+      received = restored[len(header):len(header)+393216]
+    prior = raw[:393216]
+    totals.setdefault(group, []).append((baseline, chosen, spent * 1e-6))
+  check()
+  return {k: dict(frames=len(rows), median_p95_max=np.percentile(rows, (50, 95, 100), axis=0).round(4).tolist())
+          for k, rows in totals.items()}
+
+
+def comma_codec_report():
+  from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL
+  from openpilot.tools.nexo_usb import probe
+  def check():
+    probe.guard()
+    probe.require_usb_route('usb0')
+  check()
+  try:
+    import zstandard  # noqa: F401
+    from openpilot.tools.nexo_usb.inference import photo_planes
+    planes = photo_planes(NATIVE_MODEL.parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg')
+  except (ImportError, OSError):
+    return {'status': 'codec_or_photo_unavailable'}
+  return dict(status='offline_only', groups=cadence_codec(planes, check))
+
+
+def main():
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument('--parked-no-research', required=True, action='store_true')
+  parser.add_argument('--disconnected-bench', required=True, action='store_true')
+  modes = parser.add_mutually_exclusive_group()
+  parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-jetlink-panel20', action='store_true', help='Detached only. Lend idle boot display to the 20 FPS diagnostic during soak')
+  modes.add_argument('--test-jetlink-soak', action='store_true', help='Bench only. Continuous 6000 slots with passive HUD evidence')
+  modes.add_argument('--test-jetlink-fused', action='store_true', help='Bench only. Join late transitions and split the first USB request')
+  modes.add_argument('--test-jetlink-middle', action='store_true', help='Bench only. CUDA residuals, verified strips and USB recovery')
+  modes.add_argument('--test-jetlink-bundle', action='store_true', help='Bench only. CUDA front, six plus two residual blocks and policy via USB')
+  modes.add_argument('--test-jetlink-front', action='store_true', help='Bench only. Verify three CUDA stem activations and policy via USB')
+  modes.add_argument('--test-jetlink-policy', action='store_true', help='Bench only. CUDA stem and 26 FP32 head and policy layers via USB')
+  modes.add_argument('--test-jetlink-late', action='store_true', help='Bench only. GPU stem and eight late vision projections via USB')
+  modes.add_argument('--test-jetlink-stem', action='store_true', help='Bench only. CUDA graph first convolution and exact ARM suffix via USB')
+  modes.add_argument('--test-native-tuned', action='store_true', help='Select exact ARM scheduling under bounded paired USB on a disconnected bench')
+  modes.add_argument('--test-native-folded', action='store_true', help='Fold fixed ARM casts and compare spaced versus eager USB on a disconnected bench')
+  modes.add_argument('--test-native-usb', action='store_true', help='CPU-only USB inference with separate transport replays, no engine build')
+  modes.add_argument('--test-usb-spaced', action='store_true', help='Compare staggered TCP copies and a screened ARM session chain')
+  modes.add_argument('--test-usb-paired', action='store_true', help='Compare bounded redundant USB frames and exact native session profiles')
+  modes.add_argument('--test-usb-bridge', action='store_true', help='Compare two ARM boundaries with lossless state reuse and TCP diagnostics')
+  modes.add_argument('--test-usb-balanced', action='store_true', help='Test lossless motion blocks, two FP32 cuts and matched native USB replay')
+  modes.add_argument('--test-usb-replay', action='store_true', help='Timed synthetic USB round trips with independent feedback on a private bench socket')
+  modes.add_argument('--test-vision-cadence', action='store_true', help='Replay independent 20 Hz histories with three FP32 GPU boundaries')
+  modes.add_argument('--test-pooled-vision', action='store_true', help='RAM-only FP32 vision prefix and full CPU heads on synthetic images')
+  modes.add_argument('--test-resident-lines', action='store_true', help='Mapped synthetic replay and four independent vision output checks')
+  modes.add_argument('--test-resident-nvmap', action='store_true', help='Reuse a rejected research plan for synthetic memory measurements only')
+  modes.add_argument('--compare-precision', action='store_true', help='Compare three retained plans without approving any')
+  modes.add_argument('--trace-policy', action='store_true', help='Measure desire pulse controls and replay the policy on CPU')
+  modes.add_argument('--check-hybrid', action='store_true', help='Measure GPU vision with original CPU policy and history probes')
+  modes.add_argument('--test-l2-fp32', action='store_true', help='CPU gate, then one temporary RAM-only TensorRT L2 trial')
+  modes.add_argument('--trace-heads', action='store_true', help='Replay vision and policy from retained FP32 hidden values')
+  modes.add_argument('--trace-layers', action='store_true', help='CPU controls and one RAM-only FP32 plan with 16 added outputs')
+  modes.add_argument('--trace-fp32-layers', action='store_true', help='Repeat original unchanged and trace only FP32 layers')
+  modes.add_argument('--test-split-heads', action='store_true', help='Test independent output heads on three FP32 activations')
+  modes.add_argument('--test-vision-lines-if-ready', action='store_true', help='Observe Jetson memory and only run the line trial if ready now')
+  modes.add_argument('--test-vision-lines', action='store_true', help='Isolate lane and road-edge precision on the disconnected bench')
+  modes.add_argument('--test-policy-precision', action='store_true', help='Compare attention and current feature precision on the isolated bench')
+  modes.add_argument('--test-vision-precision', action='store_true', help='Compare ARM Conv and L2 precision before a RAM-only all-head GPU trial')
+  modes.add_argument('--test-group-bias', action='store_true', help='Check three ARM FP16 grouped convolutions using independent per-channel bias')
+  modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
+  modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
+  args = parser.parse_args()
+  if args.test_jetlink_panel20:
+    args.test_jetlink_soak = True
+  if args.read_nvmap_with_sudo and not (args.test_resident_nvmap or args.test_resident_lines):
+    parser.error('--read-nvmap-with-sudo requires a resident experiment')
+  compare = args.compare_precision
+  cuda_trial = (args.test_jetlink_stem or args.test_jetlink_late or args.test_jetlink_policy or args.test_jetlink_front
+                or args.test_jetlink_bundle or args.test_jetlink_middle or args.test_jetlink_fused or args.test_jetlink_soak)
+  if args.test_native_usb or args.test_native_folded or args.test_native_tuned or cuda_trial:
+    compare = NATIVE_USB
+  elif args.test_usb_replay or args.test_usb_balanced or args.test_usb_bridge or args.test_usb_paired or args.test_usb_spaced:
+    compare = USB
+  elif args.test_vision_cadence:
+    compare = CADENCE
+  elif args.test_pooled_vision:
+    compare = POOL
+  elif args.test_resident_lines:
+    compare = MAPPED
+  elif args.test_resident_nvmap:
+    compare = RESIDENT
+  elif args.test_vision_lines_if_ready:
+    compare = LINES_NOW
+  elif args.test_vision_lines:
+    compare = LINES
+  elif args.test_policy_precision:
+    compare = POLICY_PRECISION
+  elif args.test_vision_precision:
+    compare = VISION
+  elif args.test_group_bias:
+    compare = GROUP_BIAS
+  elif args.trace_cpu_precision:
+    compare = CPU_TRACE
+  elif args.test_all_heads:
+    compare = ALL_HEADS
+  elif args.test_split_heads:
+    compare = SPLIT
+  elif args.trace_fp32_layers:
+    compare = FP32_LAYERS
+  elif args.trace_layers:
+    compare = LAYERS
+  elif args.trace_heads:
+    compare = HEADS
+  elif args.test_l2_fp32:
+    compare = L2
+  elif args.check_hybrid:
+    compare = HYBRID
+  elif args.trace_policy:
+    compare = TRACE
+  try:
+    if args.test_jetlink_soak:
+      report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True, soak=True,
+                      **({'panel': True} if args.test_jetlink_panel20 else {}))
+    elif args.test_jetlink_fused:
+      report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True)
+    elif args.test_jetlink_middle:
+      report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True)
+    elif args.test_jetlink_bundle:
+      report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True)
+    elif args.test_jetlink_front:
+      report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True)
+    elif args.test_jetlink_policy:
+      report = client(compare, tuned=True, stem=True, policy_gpu=True)
+    elif args.test_jetlink_late:
+      report = client(compare, tuned=True, stem=True, late_gpu=True)
+    elif args.test_jetlink_stem:
+      report = client(compare, tuned=True, stem=True)
+    elif args.test_native_tuned:
+      report = client(compare, tuned=True)
+    elif args.test_native_folded:
+      report = client(compare, folded=True)
+    elif args.test_usb_spaced:
+      report = client(compare, balanced=True, bridge=True, paired=True, spaced=True)
+    elif args.test_usb_paired:
+      report = client(compare, balanced=True, bridge=True, paired=True)
+    elif args.test_usb_bridge:
+      report = client(compare, balanced=True, bridge=True)
+    elif args.test_usb_balanced:
+      report = client(compare, balanced=True)
+    else:
+      report = client(compare, read_pool=True) if args.read_nvmap_with_sudo else client(compare)
+    if compare == CADENCE and report['status'] == 'cadence_measured':
+      try:
+        report['comma_codec'] = comma_codec_report()
+      except Exception as exc:
+        report['comma_codec'] = failure(exc, 'comma_codec')
+        report['status'] = 'aborted'
+  except (Exception, KeyboardInterrupt) as exc:
+    report = failure(exc, 'comma')
+  if compare == USB:
+    report.update(synthetic_photo=True, steady_frames=FRAMES, hud_concurrency_verified=False,
+                  threads={'view': 2, **{k: 4 for k in USB_PATHS if k != 'view'}})
+  if compare in (RESIDENT, MAPPED, POOL, CADENCE, USB, NATIVE_USB):
+    report['numerical_equivalence_verified'] = False
+  named_trials = (HYBRID, TRACE, L2, HEADS, LINES_NOW, RESIDENT, MAPPED, NATIVE_USB, *CPU_MODES, *LAYER_MODES)
+  trial = compare if compare in named_trials else ('precision_comparison' if compare else TRIAL)
+  if args.test_usb_balanced:
+    trial = 'usb_balanced'
+    report.update(steady_frames=usb_count(True), threads=dict.fromkeys(BALANCED_PATHS, 2), codec='motion_xor_zstd1')
+  if args.test_usb_bridge:
+    trial = 'usb_bridge'
+    report.update(steady_frames=usb_count(True), threads=dict.fromkeys(BRIDGE_PATHS, 2), codec='motion_zstd1_state_digest_fp16')
+  if args.test_usb_paired:
+    trial = 'usb_paired'
+    threads = dict.fromkeys(PAIRED_PATHS, 2)
+    threads['native_checked'] = report.get('paths', {}).get('native_checked', {}).get('selected_profile', [None])[0]
+    report.update(steady_frames=usb_count(True), threads=threads, codec='motion_hint_state_digest_fp16', native_profiles=NATIVE_PROFILES)
+  if args.test_usb_spaced or args.test_native_usb or args.test_native_folded:
+    trial = NATIVE_USB if args.test_native_usb else 'usb_spaced'
+    screen = report.get('paths', {}).get('native_screened', {}).get('screen', {})
+    threads = [t for _, t, _ in ARM_CHAIN] if screen.get('selected') == 'arm_chain' else 2 if screen else None
+    report.update(steady_frames=usb_count(True), threads=dict(view_pair=2, view_spaced=2, native_screened=threads),
+                  codec='motion_hint_state_digest_fp16', copy_gap_ms=COPY_GAP_MS)
+    if args.test_native_usb:
+      report.update(threads=dict(native2=2, native_screened=threads), synthetic_photo=True, hud_concurrency_verified=False,
+                    transport_only=list(NATIVE_PATHS[2:]), gpu_inference_measured=False)
+    if args.test_native_folded:
+      trial = 'native_folded'
+      report.update(threads=dict(native2=2, native_screened=threads, native_eager=threads), synthetic_photo=True,
+                    copy_gap_ms=dict(native2=COPY_GAP_MS, native_screened=COPY_GAP_MS, native_eager=0),
+                    hud_concurrency_verified=False, transport_only=[], gpu_inference_measured=False)
+  if args.test_native_tuned or cuda_trial:
+    trial = 'jetlink_cuda_stem' if args.test_jetlink_stem else 'native_tuned'
+    index = report.get('paths', {}).get('native_tuned', {}).get('screen', {}).get('schedule_index')
+    if index is None:
+      index = report.get('partial', {}).get('selection', {}).get('schedule_index')
+    selected = schedule_details(index) if index is not None else {}
+    report.update(steady_frames=usb_count(True), threads=dict(native_control=2, native_tuned=selected.get('threads')),
+                  run_spin=selected.get('run_spin'), head_inter_op=selected.get('head_inter_op'),
+                  input_path=selected.get('input_path'), binary_adds=selected.get('binary_adds'),
+                  widened_cubes=selected.get('widened_cubes'), cpu_binding=selected.get('cpu_binding'),
+                  front_block_base=selected.get('front_block_base'), late_block_base=selected.get('late_block_base'),
+                  projection_blocks=selected.get('projection_blocks'),
+                  projected_convs=selected.get('projected_convs'), policy_tail_rows=selected.get('policy_tail_rows'),
+                  policy_bound_casts=selected.get('policy_bound_casts'), policy_bound_bytes=selected.get('policy_bound_bytes'),
+                  outage_limit_ms=OUTAGE_MS,
+                  codec=dict(native_control='verified_zero_residual_fp16', native_tuned='verified_zero_residual_xor_fp16'),
+                  request_silence_ms=PairedUSB.REQUEST_SILENCE_MS, followup_ms=PairedUSB.FOLLOWUP_MS, next_request_ms=PairedUSB.NEXT_REQUEST_MS,
+                  reply_silence_ms=PairedUSB.REPLY_SILENCE_MS, recheck_ms=PairedUSB.RECHECK_MS,
+                  queue_check_ms=PairedUSB.QUEUE_CHECK_MS, rescued_queue_ms=PairedUSB.RESCUED_QUEUE_MS,
+                  reserve_wait_ms=RESCUE_WAIT_MS, reply_check_ms=PairedUSB.REPLY_CHECK_MS,
+                  rescued_check_ms=PairedUSB.RESCUED_CHECK_MS, late_check_ms=PairedUSB.LATE_CHECK_MS,
+                  nhwc_convs=selected.get('nhwc_convs'), depthwise_groups=selected.get('depthwise_groups'),
+                  request_gap_ms=COPY_GAP_MS, response_gap_ms=0, synthetic_photo=True,
+                  hud_concurrency_verified=False, transport_only=[], gpu_inference_measured=report.get('gpu_inference_measured', False))
+    if args.test_jetlink_soak or args.test_jetlink_fused:
+      trial = 'jetlink_cuda_soak' if args.test_jetlink_soak else 'jetlink_cuda_fused'
+      report['codec']['native_tuned'] = 'split_verified_pair_strips_xor_fp16'
+      report.update(gpu_scope='front_middle_18_late_36_22_vision_4_temporal', full_gpu_inference=False,
+                    front_reply_ms=MIDDLE_REPLY_MS, request_silence_ms=FUSED_SILENCE_MS,
+                    next_request_ms=FUSED_RETRY_MS, reply_silence_ms=MIDDLE_GRACE_MS)
+      if args.test_jetlink_soak:
+        report['codec']['native_tuned'] = 'pipelined_pair_strips_xor_fp16'
+        report.update(steady_frames=SOAK_FRAMES, intake_ms=INTAKE_MS, physical_hud_verified=False,
+                      hud_concurrency_verified=report.get('soak', {}).get('simultaneous_pass') is True)
+        if args.test_jetlink_panel20:
+          trial = 'jetlink_panel20'
+          report.update(diagnostic_only=True, intake_after_send_ms=10, intake_latest_ms=20,
+                        request_gap_ms=dict(native_control=COPY_GAP_MS, native_tuned=0),
+                        candidate_ack_check_ms=COPY_GAP_MS+RESCUE_WAIT_MS, panel_before_fixed=True)
+          report['codec']['native_tuned'] = 'triple_open_fast_strips_xor_fp16'
+    elif args.test_jetlink_middle:
+      trial = 'jetlink_cuda_middle'
+      report['codec']['native_tuned'] = 'verified_pair_strips_xor_fp16'
+      report.update(gpu_scope='front_middle_18_convs_6_plus_2_residuals_22_vision_4_temporal', full_gpu_inference=False,
+                    front_reply_ms=MIDDLE_REPLY_MS, request_silence_ms=MIDDLE_SILENCE_MS,
+                    next_request_ms=MIDDLE_RETRY_MS, reply_silence_ms=MIDDLE_GRACE_MS)
+    elif args.test_jetlink_bundle:
+      trial = 'jetlink_cuda_bundle'
+      report.update(gpu_scope='front_6_plus_2_residuals_22_vision_4_temporal', front_reply_ms=PairedUSB.FRONT_REPLY_MS, full_gpu_inference=False)
+    elif args.test_jetlink_front:
+      trial = 'jetlink_cuda_front'
+      report.update(gpu_scope='three_conv_gelu_and_22_vision_4_temporal', front_reply_ms=PairedUSB.FRONT_REPLY_MS, full_gpu_inference=False)
+    elif args.test_jetlink_policy:
+      trial = 'jetlink_cuda_policy'
+      report.update(gpu_scope='first_conv_and_22_vision_4_temporal', full_gpu_inference=False)
+    elif args.test_jetlink_late:
+      trial = 'jetlink_cuda_late'
+      report.update(gpu_scope='first_conv_and_eight_projections', full_gpu_inference=False)
+    elif args.test_jetlink_stem:
+      report.update(gpu_scope='first_conv_only', full_gpu_inference=False)
+  report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
+                engine_built=report.get('engine_built') if compare in (L2, LINES_NOW, *LAYER_MODES) else False, driving_approved=False,
+                production_cache_published=False, live_camera=False,
+                usb_inference_measured=(compare == USB and report['status'] == 'usb_measured') or
+                                       (compare == NATIVE_USB and report['status'] == 'native_usb_measured'))
+  print(json.dumps(report, indent=2, allow_nan=False))
+  expected = {NATIVE_USB: 'native_usb_measured', USB: 'usb_measured', CADENCE: 'cadence_measured', POOL: 'pooled_vision_measured',
+              MAPPED: 'resident_lines_measured', RESIDENT: 'resident_measured',
+              LINES: 'lines_measured', LINES_NOW: 'lines_measured',
+              POLICY_PRECISION: 'policy_precision_measured', VISION: 'vision_measured',
+              GROUP_BIAS: 'group_bias_measured', CPU_TRACE: 'cpu_trace_measured',
+              ALL_HEADS: 'all_layers_measured', SPLIT: 'split_layers_measured',
+              FP32_LAYERS: 'fp32_layers_measured', LAYERS: 'layers_measured',
+              HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured',
+              TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
+  if args.test_jetlink_panel20:
+    return int(report['status'] != expected or report.get('diagnostic_panel', {}).get('simultaneous_pass') is not True)
+  if args.test_jetlink_soak and not report['hud_concurrency_verified']:
+    return 1
+  return int(report['status'] != expected)
+
+
+if __name__ == '__main__':
+  raise SystemExit(main())
