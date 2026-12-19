@@ -3344,11 +3344,11 @@ def usb_tag(secret, kind, seq, payload):
 class PairedUSB:
   """Two independent JLNK streams for a single synthetic feedback loop. Never enqueue a second inference."""
   @staticmethod
-  def options(key, spaced, *, request=False):
+  def options(key, spaced, *, request=False, immediate=False):
     eager = key in ('native_eager', 'native_control', 'native_tuned')
     gap = COPY_GAP_MS if spaced and not eager and key not in ('view_pair', 'transport_pair') else 0
     # Separate the two gadget writes while Jetson can already run the first copy.
-    if request and key in ('native_control', 'native_tuned'):
+    if request and key in ('native_control', 'native_tuned') and not (immediate and key == 'native_tuned'):
       gap = COPY_GAP_MS
     return dict(gap_ms=gap, eager=eager, recovery=key == 'native_tuned')
 
@@ -3603,8 +3603,11 @@ class PairedUSB:
         if queued:
           self.queue_seq = seq
         self.early_aux += 1
+    immediate = self.three_way and not self.receive_reserve and not self.gap_ms
+    first_done = 0
     for lane, link in enumerate(self.links):
-      # Separate bursts on the shared NCM interface. No thread, delayed task or second state update.
+      if lane and immediate:
+        self.copy_gap_ns = time.perf_counter_ns()-first_done
       if lane and self.gap_ms:
         since = time.perf_counter_ns()
         time.sleep(self.gap_ms / 1000)
@@ -3613,6 +3616,8 @@ class PairedUSB:
       timeout = .02 if until is None else min(.02, until-time.monotonic())
       require(timeout > 0, 'Expired before paired send')
       usb_send(link, secret + b'pair' + bytes([lane]), kind, seq, payload, timeout=timeout)
+      if not lane and immediate:
+        first_done = time.perf_counter_ns()
     self.last_send = dict(bytes_written=sum(link.last_send['bytes_written'] for link in self.links))
     if self.duplex and self.receive_reserve and self.last_aux_sent != seq:
       # Reuse the exact encoded response. Never start another inference or delay a ready request.
@@ -5192,6 +5197,17 @@ def reserve_request(link, secret, kind, seq, payload, until):
     probe = link.last_probe = dict(frame=seq-1, after_pair=outstanding(), rescued=False)
     if not all(probe['after_pair']):
       return
+    if getattr(link, 'three_way', False) and link.intake and not link.gap_ms:
+      # Poll the response and the authenticated receipt immediately. Recheck both queues
+      # from the receive loop at the old 5+2 ms deadline, never sleep between the writes.
+      require(link.request_started[0] == seq, 'Stale ACK budget')
+      def recheck_pair():
+        if 'after_wait' in probe or link.last_intake >= seq or link.last_aux_sent >= seq or link.reserve_done:
+          return
+        probe['after_wait'] = outstanding()
+        if all(probe['after_wait']):
+          link.send_aux(secret, kind, seq, payload, until)
+      return link.request_started[1]+(COPY_GAP_MS+RESCUE_WAIT_MS)*.001, recheck_pair
     now = time.monotonic()
     require(until > now, 'Expired before ACK check')
     left = min(RESCUE_WAIT_MS*.001, until-now)
@@ -5236,7 +5252,7 @@ def bounded_exchange(link, secret, seq, payload, scheduled):
     link.paired_send(secret, Msg.INFER_REQ, seq, payload, until=until)
     if getattr(link, 'reserve', None) is not None:
       phase = 'reserve'
-      reserve_request(link, secret, Msg.INFER_REQ, seq, payload, until)
+      ack_check = reserve_request(link, secret, Msg.INFER_REQ, seq, payload, until)
       if 2 <= seq <= link.count+1:
         timers = options['observations'] = stall_observations(link, seq, scheduled, until)
         if link.duplex and link.last_aux_sent < seq:
@@ -5260,6 +5276,8 @@ def bounded_exchange(link, secret, seq, payload, scheduled):
             if link.three_way:
               # Encoding and guard time are not time on the wire. Still leave 30 ms for recovery.
               due = min(until-(OUTAGE_MS-20)*.001, max(due, link.request_started[1]+.010))
+            if ack_check is not None:
+              timers.append(ack_check)
             timers.append((due, check_intake))
             timers.sort(key=lambda item: item[0])
     written = time.perf_counter_ns()
@@ -5384,6 +5402,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     # Keep all pixel checks and CRCs. No level-16 re-encoding in the 50 ms slot.
     compressor.dense = None
     enc_samples = []
+    peak_gap = (0, 0)
   encoder = StreamEncoder(compressor) if middle else None
   split = middle and link.split_first
   if split:
@@ -5441,6 +5460,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
                                   encode_ms=round((sent-start)*1e-6, 6), request_payload_bytes=None if isinstance(payload, OpeningBlocks) else len(payload))
     if bounded:
       written, response = bounded_exchange(link, secret, i+1, payload, scheduled)
+      if accelerated and i:
+        peak_gap = max(peak_gap, (link.copy_gap_ns, i))
     else:
       usb_send(link, secret, Msg.INFER_REQ, i+1, payload)
       written = time.perf_counter_ns()
@@ -5520,6 +5541,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     result['peak_encodes'] = [dict(frame=i, payload_bytes=n, wall_ms=wall*1e-6, thread_ms=cpu*1e-6)
                               for wall, cpu, i, n in sorted(enc_samples, reverse=True)[:5]]
     result['intake_retries'] = link.intake_retries
+    result['peak_copy_gap'] = dict(ns=peak_gap[0], frame=peak_gap[1])
   if encoder:
     result.update(verified_predictions=encoder.hits, reflected_first=reflected)
     if split:
@@ -5681,7 +5703,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
       require(len(links) == connections, 'Missing USB connection')
       reserve = links[2] if tuned else None
       link = PairedUSB(links[:2], usb_count(True, soak=soak), reserve=reserve,
-                        duplex=tuned, **PairedUSB.options(key, spaced, request=True)) if dual else links[0]
+                        duplex=tuned, **PairedUSB.options(key, spaced, request=True, immediate=panel)) if dual else links[0]
       probe.require_usb_route('usb0')
       if spaced:
         before = gadget_counts()
@@ -5716,7 +5738,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     probe.require_usb_route('usb0')
 
 
-def verify_usb_timing(k, path, data, count, *, balanced, bridge, paired, spaced):
+def verify_usb_timing(k, path, data, count, *, balanced, bridge, paired, spaced, immediate=False):
   for values in (path['service_ms'], data['request_bytes'], *data['ms'].values()):
     require(len(values) == 3 and all(valid_peak(v) for v in values) and 0 < values[0] <= values[1] <= values[2],
             'Invalid USB timing')
@@ -5744,11 +5766,16 @@ def verify_usb_timing(k, path, data, count, *, balanced, bridge, paired, spaced)
       require(stats['copies_verified'] == count and 1 <= stats['max_pending'] <= 20
               and 0 <= stats['secondary_first'] <= count, 'Incomplete paired trace')
       if spaced:
-        if request and k in TUNED_PATHS:
+        if request and immediate and k == 'native_tuned':
+          gap = data.get('peak_copy_gap')
+          require('copy_wait_range_ms' not in stats and isinstance(gap, dict)
+                  and type(gap.get('ns')) is int and 0 <= gap['ns'] <= OUTAGE_MS*1000000
+                  and type(gap.get('frame')) is int and 1 <= gap['frame'] <= count, 'Invalid immediate copy evidence')
+        elif request and k in TUNED_PATHS:
           low, high = stats.get('copy_wait_range_ms', (None, None))
           require(valid_peak(low) and valid_peak(high) and COPY_GAP_MS <= low <= high <= OUTAGE_MS, 'Invalid request spacing')
         lanes, both = stats['lane_retrans'], stats['both_retrans_intervals']
-        require(stats['gap_ms'] == PairedUSB.options(k, spaced, request=request)['gap_ms'] and len(lanes) == 2
+        require(stats['gap_ms'] == PairedUSB.options(k, spaced, request=request, immediate=immediate)['gap_ms'] and len(lanes) == 2
                 and all(type(n) is int and n >= 0 for n in lanes) and type(both) is int and 0 <= both <= min(*lanes, count+1),
                 'Invalid paired retransmissions')
     require(data['request_bytes'][2] <= 2*(8192+70), 'Unbounded paired traffic')
@@ -7584,16 +7611,10 @@ def native_usb_trial(release, progress):
   tuned = NATIVE_PATHS == TUNED_PATHS
   require(not JETLINK_STEM or tuned, 'GPU stem requires tuned trial')
   gpu = None
-  def exchange(key, run, schedule=None):
+  def exchange(key, run, schedule=None, panel=None):
     progress['phase'] = 'wire_' + key
     listener = usb_listener(key) if schedule is None else usb_listener(key, schedule=schedule)
     with ExitStack() as scope:
-      panel = None
-      if JETLINK_PANEL and key == 'native_tuned':
-        progress['phase'] = 'diagnostic_panel'
-        panel = scope.enter_context(diagnostic_hud())
-        print('NEXO HUD:', panel['state'] if isinstance(panel, dict) else 'diagnostic 20 FPS', file=sys.stderr, flush=True)
-        progress['phase'] = 'wire_' + key
       restore = scope.enter_context(usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned'))
       link, secret = scope.enter_context(listener)
       if panel is not None and not isinstance(panel, dict):
@@ -7605,6 +7626,7 @@ def native_usb_trial(release, progress):
     if JETLINK_SOAK and key == 'native_tuned':
       records[key]['hud_window'] = link.hud_window
       if JETLINK_PANEL:
+        panel_scope.close()
         records[key]['panel20'] = panel if isinstance(panel, dict) else panel.summary()
     if tuned:
       digest = hashlib.sha256()
@@ -7663,10 +7685,20 @@ def native_usb_trial(release, progress):
     else:
       session, screen = qualify_chain(spec, paths, original, samples, frames, progress, folded=folded)
     require(not folded or screen['selected'] == 'arm_chain', f'Folded candidate rejected: {screen}')
+    # Finish panel setup before the 24 mandatory exact checks, so opening the
+    # display cannot leave the GPU idle between validation and the first request.
+    panel = None
+    if JETLINK_PANEL:
+      progress['phase'] = 'diagnostic_panel'
+      panel_scope = files.enter_context(ExitStack())
+      panel = panel_scope.enter_context(diagnostic_hud())
+      print('NEXO HUD:', panel['state'] if isinstance(panel, dict) else 'diagnostic 20 FPS', file=sys.stderr, flush=True)
     progress['phase'] = 'native_fixed'
     fixed = {}
     for batch in samples.values():
       for feeds, baseline, digest, _ in batch:
+        if panel is not None and not isinstance(panel, dict):
+          panel.check()
         actual = snapshot(session.run(feeds))
         require(model_accuracy.input_digest(feeds) == digest and actual.tobytes() == baseline.tobytes(), 'Native control drift')
         layer_row(fixed, 'static_original', actual, baseline)
@@ -7694,7 +7726,7 @@ def native_usb_trial(release, progress):
         if JETLINK_POLICY:
           require(gpu.policy.checked == 2*24*26, 'Missing GPU policy controls')
           gpu.policy.times.clear()
-      candidate = exchange(key, observe_cpu(run, samples_cpu) if tuned else run, announcement)
+      candidate = exchange(key, observe_cpu(run, samples_cpu) if tuned else run, announcement, panel)
       del run
       tested = records[key]
       if gpu is not None:
@@ -7737,6 +7769,8 @@ def native_usb_trial(release, progress):
           require(len(session.front_cpu) == len(rows), 'Missing front CPU samples')
           front = sorted(range(1, len(rows)), key=lambda i: -rows[i][0])[:3]
           tested['screen']['front_slow'] = [[i, round(rows[i][0], 6), *session.front_cpu[i]] for i in front]
+          if JETLINK_PANEL:
+            tested['screen']['first_stages_ms'] = [round(v, 6) for v in rows[0]]
           tested['screen']['cpu_median'] = np.median(samples_cpu[1:], axis=0).tolist()
           tested['screen']['slow_cpu'] = [[i, *samples_cpu[i]] for i in slow]
       for i, (value, target) in enumerate(zip(candidate, expected, strict=True)):
@@ -7863,7 +7897,7 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
   digest = paths[keys[0]]['output_sha256']
   for key, row in paths.items():
     data = timings[key]
-    verify_usb_timing(key, row, data, count, balanced=True, bridge=True, paired=True, spaced=True)
+    verify_usb_timing(key, row, data, count, balanced=True, bridge=True, paired=True, spaced=True, immediate=panel)
     pin = row['output_sha256']
     require(len(pin) == 64 and all(c in '0123456789abcdef' for c in pin) and pin == data['received_sha256']
             and (key in ('native_screened', 'native_eager', 'native_tuned') or pin == digest), 'Changed output stream')
@@ -8051,6 +8085,9 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
       result['soak'] = soak_verdict(paths['native_tuned'], count)
       if panel:
         data = timings['native_tuned']
+        first_stages = paths['native_tuned']['screen'].get('first_stages_ms')
+        require(isinstance(first_stages, list) and len(first_stages) == 4 and all(valid_peak(v) for v in first_stages)
+                and sum(first_stages) <= data['trace']['first']['service_ms']+.000003, 'Invalid first stage timing')
         require(data['request_volume']['compact_retries'] == 0 and 0 <= data['intake_retries'] <= data['response_pair']['silence_copies'],
                 'Invalid panel transport evidence')
         result['diagnostic_panel'] = panel_score(paths['native_tuned']['panel20'], data['steady_elapsed_s'], result['soak']['ai_20hz_exact'])
@@ -8382,7 +8419,9 @@ def main():
                       hud_concurrency_verified=report.get('soak', {}).get('simultaneous_pass') is True)
         if args.test_jetlink_panel20:
           trial = 'jetlink_panel20'
-          report.update(diagnostic_only=True, intake_after_send_ms=10, intake_latest_ms=20)
+          report.update(diagnostic_only=True, intake_after_send_ms=10, intake_latest_ms=20,
+                        request_gap_ms=dict(native_control=COPY_GAP_MS, native_tuned=0),
+                        candidate_ack_check_ms=COPY_GAP_MS+RESCUE_WAIT_MS, panel_before_fixed=True)
           report['codec']['native_tuned'] = 'triple_open_fast_strips_xor_fp16'
     elif args.test_jetlink_middle:
       trial = 'jetlink_cuda_middle'

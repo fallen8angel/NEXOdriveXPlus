@@ -5479,6 +5479,7 @@ def test_panel20_cli_and_shipping(monkeypatch, capsys, result):
   assert level5.main() == int(result != 'measured')
   data = json.loads(capsys.readouterr().out)
   assert data['diagnostic_only'] and data['trial'] == 'jetlink_panel20'
+  assert data['request_gap_ms'] == dict(native_control=5, native_tuned=0) and data['candidate_ack_check_ms'] == 7
   assert data['outage_limit_ms'] == 250 and data['steady_frames'] == 6000
   assert not any(data[k] for k in ('physical_hud_verified', 'hud_concurrency_verified', 'driving_approved', 'production_cache_published'))
 
@@ -5655,3 +5656,106 @@ def test_panel20_guard_lost_during_render():
         time.sleep(.01)
         clock.check()
   assert events == ['write']
+
+
+@pytest.mark.parametrize('ack,receipt,earlier,expected', [
+  ([1, 1], False, False, 1), ([0, 1], False, False, 0),
+  ([1, 1], True, False, 0), ([1, 1], False, True, 1), ([None, None], False, False, 0)])
+def test_panel20_immediate_pair_and_deferred_ack(monkeypatch, ack, receipt, earlier, expected):
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
+  options = level5.PairedUSB.options('native_tuned', True, request=True, immediate=True)
+  assert options['gap_ms'] == 0
+  assert level5.PairedUSB.options('native_control', True, request=True, immediate=True)['gap_ms'] == 5
+  assert level5.PairedUSB.options('native_tuned', True, request=True)['gap_ms'] == 5
+  tx = level5.PairedUSB(lanes[:2], 1, reserve=lanes[2], duplex=True, **options)
+  tx.intake = tx.three_way = True
+  tx.REQUEST_SILENCE_MS = 36
+  calls = []
+  samples = iter(([1, 1], ack))
+  def send(lane, secret, kind, seq, payload, *, timeout):
+    lane.last_send = dict(bytes_written=len(payload)+64)
+    calls.append(lane.sock)
+  def receive(secret, kind, seq, maximum, *, until, observations):
+    assert calls == [lanes[0].sock, lanes[1].sock]
+    assert tx.copy_gap_ns >= 0 and tx.rescue_count == 0
+    assert observations[0][0] == pytest.approx(tx.request_started[1]+.007, abs=1e-6, rel=0)
+    assert [when for when, _ in observations] == sorted(when for when, _ in observations)
+    if receipt:
+      tx.last_intake = seq
+    if earlier:
+      tx.silence_copy(secret, Msg.INFER_REQ, seq, b'input', until)
+    observations[0][1]()
+    observations[0][1]()
+    assert tx.rescue_count == expected
+    return b'output'
+  monkeypatch.setattr(level5, 'usb_send', send)
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=v) if v is not None else None for v in next(samples)])
+  monkeypatch.setattr(level5, 'select', SimpleNamespace(select=lambda *_: pytest.fail('blocked before receiving')))
+  monkeypatch.setattr(tx, 'paired_receive', receive)
+  assert level5.bounded_exchange(tx, bytes(32), 2, b'input', level5.time.perf_counter_ns())[1] == b'output'
+  assert calls.count(lanes[2].sock) == expected
+
+
+def test_panel20_all_lanes_silent(monkeypatch):
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  with ExitStack() as sockets:
+    a, _, c, _, e, _ = [Link(sockets.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    tx = level5.PairedUSB((a, c), 1, reserve=e, duplex=True, recovery=True)
+    tx.three_way = tx.intake = True
+    tx.REQUEST_SILENCE_MS = 36
+    monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=1)]*2)
+    monkeypatch.setattr(probe, 'read', lambda _: None)
+    with pytest.raises(ValueError, match=r'frame 1 reply aborted .*limit 250 ms'):
+      level5.bounded_exchange(tx, bytes(32), 2, b'input', level5.time.perf_counter_ns())
+    assert tx.rescue_count == 1 and tx.next_frame == 2
+    assert len(tx.last_probe['stalls']) == 2
+
+
+def test_panel20_two_way_blackout_then_validate_every_copy(monkeypatch):
+  # 14 consecutive slots = 700 ms at 20 Hz. Keep both directions parked until the reserve has carried every slot.
+  from concurrent.futures import ThreadPoolExecutor
+  from socket import socketpair
+  from threading import Event
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    tx = level5.PairedUSB((a, c), 14, reserve=e, duplex=True, recovery=True)
+    rx = level5.PairedUSB((b, d), 14, reserve=f, receive_reserve=True, duplex=True, recovery=True)
+    for pair in (tx, rx):
+      pair.three_way = pair.intake = True
+      pair.REQUEST_SILENCE_MS = 36
+    monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=1)]*2)
+    monkeypatch.setattr(level5, 'tcp_retrans', lambda _: 0)
+    held = []
+    for lane in (a, b, c, d):
+      def hold(*args, dest=lane, **kwargs):
+        held.append((dest, args, kwargs))
+        dest.last_send = dict(bytes_written=65)
+      lane.send = hold
+    key = os.urandom(32)
+    flushed = Event()
+    def serve():
+      for seq in range(2, 16):
+        assert rx.paired_receive(key, Msg.INFER_REQ, seq, 1) == bytes([seq])
+        rx.paired_send(key, Msg.INFER_RESP, seq, bytes([seq+1]))
+      flushed.set()
+      assert rx.paired_receive(key, Msg.INFER_REQ, 16, 3) == b'end'
+      rx.paired_send(key, Msg.INFER_RESP, 16, b'done')
+    with ThreadPoolExecutor(1) as worker:
+      job = worker.submit(serve)
+      for seq in range(2, 16):
+        assert level5.bounded_exchange(tx, key, seq, bytes([seq]), level5.time.perf_counter_ns())[1] == bytes([seq+1])
+      assert flushed.wait(2) and len(held) == 56
+      assert tx.rescue_first == rx.rescue_first == 14
+      for lane in (a, b, c, d):
+        del lane.send
+      for lane, args, kwargs in held:
+        lane.send(*args, **kwargs)
+      assert level5.bounded_exchange(tx, key, 16, b'end', level5.time.perf_counter_ns())[1] == b'done'
+      job.result(timeout=2)
+    for pair in (tx, rx):
+      assert pair.summary()['copies_verified'] == 14 and not pair.pending
+    assert tx.rescue_count == rx.reply_count == 14
