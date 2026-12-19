@@ -2768,13 +2768,14 @@ def test_paired_summary_separates_latency_from_accuracy():
     level5.paired_comparison(paths)
 
 
-def test_paired_late_valid_copies_are_all_checked():
+@pytest.mark.parametrize('eager', [False, True])
+def test_paired_late_valid_copies_are_all_checked(eager):
   from socket import socketpair
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   with ExitStack() as stack:
     a, b, c, d = [Link(stack.enter_context(sock)) for _ in range(2) for sock in socketpair()]
-    receiver = level5.PairedUSB((b, d), 14)
+    receiver = level5.PairedUSB((b, d), 14, eager=eager)
     tag = os.urandom(32)
     for seq in range(2, 16):
       level5.usb_send(c, tag+b'pair\x01', Msg.INFER_REQ, seq, bytes([seq]))
@@ -2783,7 +2784,10 @@ def test_paired_late_valid_copies_are_all_checked():
       level5.usb_send(a, tag+b'pair\x00', Msg.INFER_REQ, seq, bytes([seq]))
     level5.usb_send(a, tag, Msg.INFER_REQ, 16, b'end')
     assert level5.usb_receive(receiver, tag, Msg.INFER_REQ, 16, 3) == b'end'
-    assert receiver.summary() == dict(secondary_first=14, max_pending=14, copies_verified=14)
+    stats = receiver.summary()
+    if eager:
+      assert stats.pop('early_copies') == 0
+    assert stats == dict(secondary_first=14, max_pending=14, copies_verified=14)
 
 
 @pytest.mark.parametrize('bad', [1, 40, None])
@@ -2908,7 +2912,8 @@ def test_native_usb_no_build_source():
   assert scope['RESIDENT_MIN'] == 5632 << 20 and scope['RESIDENT_BUDGET'] == 1536 << 20
 
 
-@pytest.mark.parametrize('fault', ['none', 'engine', 'floor', 'missing', 'gap', 'checksum', 'replay', 'screen', 'drift'])
+@pytest.mark.parametrize('fault', ['none', 'engine', 'floor', 'missing', 'gap', 'checksum', 'replay', 'screen', 'drift',
+                                   'folded', 'folded_late', 'folded_missing', 'folded_drift'])
 def test_native_usb_report(fault):
   init = 6210568192
   monitor = dict(initial_available_bytes=init, runtime_floor_bytes=init-level5.RESIDENT_BUDGET, minimum_available_bytes=init-1000000000,
@@ -2929,6 +2934,30 @@ def test_native_usb_report(fault):
   tested = report['paths']['native_screened']
   tested.update(static_original=[0]*6, original=[0]*6, original_first_window=0,
                 screen=dict(first_byte_drift=0, selected='arm_chain', fixed_exact=24, photo_exact=24, stages_ms=[[1, 2, 3]]*4))
+  if fault.startswith('folded'):
+    from copy import deepcopy
+    for key in level5.NATIVE_PATHS[2:]:
+      del report['paths'][key], timings[key]
+    eager = report['paths']['native_eager'] = deepcopy(tested)
+    data = timings['native_eager'] = deepcopy(timings['native_screened'])
+    for stats in (eager['request_pair'], data['response_pair']):
+      stats.update(early_copies=3, gap_ms=0)
+    if fault == 'folded_missing':
+      del eager['request_pair']['early_copies']
+      with pytest.raises(ValueError, match='eager'):
+        level5.verify_native_usb(report, timings, folded=True)
+      return
+    if fault != 'folded_late':
+      data.update(first_ms=40, first_missed=False)
+      data['trace']['first']['total_ms'] = 40
+    if fault == 'folded_drift':
+      eager['screen']['first_byte_drift'] = 281
+      eager['output_sha256'] = data['received_sha256'] = '2'*64
+    result = level5.verify_native_usb(report, timings, folded=True)
+    assert eager['inference_executed'] and result['folded_casts'] == 224
+    assert eager['sample_20hz_exact'] is (fault == 'folded')
+    assert not tested['sample_20hz_exact']
+    return
   if fault == 'none':
     result = level5.verify_native_usb(report, timings)
     assert result['paths']['native_screened']['sample_byte_identical']
@@ -2954,6 +2983,97 @@ def test_native_usb_report(fault):
     tested['screen']['first_byte_drift'] = 16
   with pytest.raises(ValueError):
     level5.verify_native_usb(report, timings)
+
+
+def test_folded_source_and_command(monkeypatch, capsys):
+  scope = {}
+  src = level5.native_usb_source(folded=True)
+  exec(src, scope)
+  assert scope['NATIVE_PATHS'] == scope['DUAL_PATHS'] == level5.FOLDED_PATHS
+  assert 'import tensorrt' not in src and len(shlex.quote(src).encode()) < 130000
+  assert sum(n for n, _ in scope['FOLDED_PARTS']) == 224
+  with pytest.raises(ValueError, match='Changed ARM source'):
+    scope['fold_arm_constants'](b'changed', 0)
+
+  def client(mode, **kwargs):
+    assert mode == level5.NATIVE_USB and kwargs == {'folded': True}
+    return dict(status='native_usb_measured', paths={'native_screened': {'screen': {'selected': 'arm_chain'}}})
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-native-folded'])
+  assert not level5.main()
+  data = json.loads(capsys.readouterr().out)
+  assert data['trial'] == 'native_folded' and data['transport_only'] == []
+  assert data['copy_gap_ms'] == {'native2': 5, 'native_screened': 5, 'native_eager': 0}
+  assert data['threads']['native_eager'] == [4, 2, 6, 2]
+  assert not any(data[k] for k in ('driving_approved', 'production_cache_published', 'engine_built', 'gpu_inference_measured',
+                                    'numerical_equivalence_verified', 'hud_concurrency_verified'))
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--test-native-folded'])
+  with pytest.raises(SystemExit):
+    level5.main()
+
+
+@pytest.mark.parametrize('conflict', [False, True])
+def test_eager_authenticates_both_ready_copies(conflict):
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  with ExitStack() as stack:
+    a, b, c, d = [Link(stack.enter_context(sock)) for _ in range(2) for sock in socketpair()]
+    tag = os.urandom(32)
+    rx = level5.PairedUSB((b, d), 1, eager=True)
+    level5.usb_send(a, tag+b'pair\x00', Msg.INFER_REQ, 2, b'one')
+    level5.usb_send(c, tag+b'pair\x01', Msg.INFER_REQ, 2, b'two' if conflict else b'one')
+    if conflict:
+      with pytest.raises(ValueError, match='Conflicting'):
+        level5.usb_receive(rx, tag, Msg.INFER_REQ, 2, 3)
+      return
+    assert level5.usb_receive(rx, tag, Msg.INFER_REQ, 2, 3) == b'one'
+    assert not rx.pending and rx.summary()['early_copies'] == 1
+
+
+@pytest.mark.parametrize('folded', [False, True])
+def test_only_folded_output_session_disables_prepacking(monkeypatch, folded):
+  options = []
+  class Options:
+    def add_session_config_entry(self, key, value):
+      setattr(self, key, value)
+
+  def create(path, sess_options, providers):
+    options.append(sess_options)
+    return SimpleNamespace(get_providers=lambda: providers, get_inputs=list, get_outputs=lambda: [SimpleNamespace(name='outputs')])
+
+  module = SimpleNamespace(__version__='1.23.2', SessionOptions=Options, InferenceSession=create,
+                           GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL=0))
+  monkeypatch.setitem(sys.modules, 'onnxruntime', module)
+  level5.arm_chain(range(4), folded=folded)
+  assert [getattr(o, 'session.disable_prepacking', None) for o in options] == [None, None, None, '1' if folded else None]
+  assert [o.intra_op_num_threads for o in options] == [4, 2, 6, 2]
+
+
+def test_fold_constants_preserves_mask_and_dynamic_cast(monkeypatch):
+  import hashlib
+  import numpy as np
+  from onnx import TensorProto as T, helper as h, numpy_helper as nh
+  original = np.array([1.5, -0., .25], np.float16)
+  mask = nh.from_array(np.array(-np.inf, np.float16), 'policy/val_51')
+  def cast(src, dst):
+    return h.make_node('Cast', [src], [dst], to=T.FLOAT)
+
+  def encode(folded):
+    weight = nh.from_array(original.astype(np.float32), 'w32') if folded else nh.from_array(original, 'w')
+    nodes = [] if folded else [cast('w', 'w32')]
+    nodes += [cast('policy/val_51', 'mask'), cast('x', 'x32'), h.make_node('Add', ['x32', 'w32'], ['y'])]
+    graph = h.make_graph(nodes, 'test', [h.make_tensor_value_info('x', T.FLOAT16, [3])],
+                         [h.make_tensor_value_info('y', T.FLOAT, [3])], [weight, mask])
+    return h.make_model(graph, opset_imports=[h.make_opsetid('', 20)]).SerializeToString()
+
+  raw, expected = encode(False), encode(True)
+  monkeypatch.setattr(level5, 'ARM_CHAIN', [('test', 2, hashlib.sha256(raw).hexdigest())])
+  monkeypatch.setattr(level5, 'FOLDED_PARTS', [(1, hashlib.sha256(expected).hexdigest())])
+  assert level5.fold_arm_constants(raw, 0) == expected
+  monkeypatch.setattr(level5, 'FOLDED_PARTS', [(1, '0'*64)])
+  with pytest.raises(ValueError, match='Changed folded ARM'):
+    level5.fold_arm_constants(raw, 0)
 
 
 if __name__ == '__main__':
