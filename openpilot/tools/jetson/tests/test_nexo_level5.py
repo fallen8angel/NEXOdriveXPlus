@@ -5759,3 +5759,142 @@ def test_panel20_two_way_blackout_then_validate_every_copy(monkeypatch):
     for pair in (tx, rx):
       assert pair.summary()['copies_verified'] == 14 and not pair.pending
     assert tx.rescue_count == rx.reply_count == 14
+
+
+@pytest.mark.parametrize('case', ['noise', 'edges', 'zero', 'changed_pixel', 'checksum', 'late', 'nonpanel'])
+def test_panel_raster_exact_and_isolated(monkeypatch, case):
+  import numpy as np
+  import zstandard as zstd
+  rng = np.random.default_rng(81)
+  plane = rng.integers(0, 256, (6, 128, 256), np.uint8)
+  if case == 'zero':
+    plane.fill(0)
+  if case == 'edges':
+    plane[..., ::2] = 255
+    plane[..., 1::2] = 0
+  image = np.stack((plane, plane[..., ::-1]))
+  if case == 'changed_pixel':
+    image[1, -1, -1, -1] ^= 1
+  raw = image.tobytes()
+  state = rng.bytes(level5.RAW_SIZE-level5.IMAGE_SIZE)
+  for k in ('JETLINK_PANEL', 'JETLINK_MIDDLE', 'USB_BALANCED'):
+    monkeypatch.setattr(level5, k, True)
+  enc = level5.StreamEncoder(level5.StripCompressor(zstd.ZstdCompressor(level=1), None))
+  enc.prepare_opening()
+  blocks = enc.initial(raw, state, pipeline=True, three_way=True)
+  if case == 'changed_pixel':
+    assert isinstance(blocks, bytes) and blocks[0] in (0, 5)
+    packet = blocks
+  else:
+    assert blocks.first[0] == 8 and enc.opening is None
+    packet = blocks.first+blocks.finish()
+  with level5.usb_decode(strips=True, reuse=True) as decode:
+    if case == 'checksum':
+      with pytest.raises(ValueError, match='checksum'):
+        decode(packet[:1]+bytes([packet[1]^1])+packet[2:], b'')
+    elif case in ('late', 'nonpanel'):
+      monkeypatch.setattr(level5, 'JETLINK_PANEL', case != 'nonpanel')
+      with pytest.raises(ValueError, match='Invalid temporal block'):
+        decode(packet, raw if case == 'late' else b'')
+    else:
+      assert decode(packet, b'') == raw+state
+
+
+@pytest.mark.parametrize('case', ['none', 'exact', 'short', 'wrong', 'missing', 'negative', 'duplicate', 'extra', 'overflow', 'ack'])
+def test_panel_window_and_late_accounting(case):
+  import struct
+  import numpy as np
+  def info(*args):
+    buf = bytearray(104)
+    struct.pack_into('=I', buf, 16, 1448)
+    struct.pack_into('=I', buf, 80, 10)
+    return buf
+  lane = SimpleNamespace(sock=SimpleNamespace(getsockopt=info))
+  windows = level5.opening_windows(SimpleNamespace(links=[lane, lane], reserve=SimpleNamespace()))
+  assert windows == [dict(mss=1448, cwnd=10)]*2+[None]
+  trace = [(1, 2, 3, 4, 10, 15, 0, 0)]
+  for i in range(1, 20):
+    trace.append((1, 2, 3, 4, 10, (50_000_000 if case == 'none' else 50_000_000+i), i, i-1))
+  lanes = [14480, 14481, 11000]
+  evidence = level5.panel_observations(trace, np.zeros((20, 6), dtype=np.int64), windows, lanes, 19)
+  assert evidence['above_initial_cwnd'] == [False, True, None]
+  report = dict(misses=0 if case == 'none' else 19, trace=level5.bridge_trace(trace, 19, 18), panel_timing=evidence, first_lanes=lanes,
+                response_pair=dict(reply_rescues=1, receipts=19, reserve_ack_hints=20, reserve_quick_ack_supported=True))
+  level5.verify_panel_observations(report)
+  if case == 'none':
+    assert len(evidence['slots']) == 1 and evidence['omitted'] == 0
+    return
+  assert len(evidence['slots']) == 17 and evidence['omitted'] == 3
+  assert evidence['slots'][1]['frame'] == 19 and evidence['slots'][1]['jetson_retrans'] == 1
+  if case == 'exact':
+    return
+  if case == 'short':
+    evidence['initial_tcp'].pop()
+  if case == 'wrong':
+    evidence['above_initial_cwnd'][0] = True
+  if case == 'missing':
+    evidence['slots'].pop()
+  if case == 'negative':
+    evidence['slots'][0]['guard_cpu_ns'] = -1
+  if case == 'duplicate':
+    evidence['slots'][2]['frame'] = 19
+  if case == 'extra':
+    evidence['omitted'] = 0
+  if case == 'ack':
+    report['response_pair']['reserve_ack_hints'] = 19
+  if case == 'overflow':
+    evidence['slots'][1]['probe_ns'] = 3
+  with pytest.raises(ValueError):
+    level5.verify_panel_observations(report)
+
+
+@pytest.mark.parametrize('case', ['valid', 'stale', 'short', 'nan', 'inf', 'disconnect', 'timeout'])
+def test_nexo_local_jetlink_reply_guard(case):
+  """Exercise the installed IPC contract without modeld, USB, camera or a fault file."""
+  import socket
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink import link
+  with ExitStack() as stack:
+    a, b = [stack.enter_context(s) for s in socket.socketpair()]
+    client = link.Client.__new__(link.Client)
+    client.spec = SimpleNamespace(warped_shape=(2,), packed_nelem=1, output_nelem=1, output_nbytes=4)
+    client.sock = a
+    client.timeout = .03
+    client.reader = link.PacketReader(link.REPLY.size+4)
+    if case == 'disconnect':
+      b.shutdown(socket.SHUT_WR)
+    elif case != 'timeout':
+      out = np.array([float(case) if case in ('nan', 'inf') else 1], np.float32)
+      link.send_parts(b, link.REPLY.pack(6 if case == 'stale' else 7, 1, 2, 3), b'' if case == 'short' else out)
+    args = np.zeros(2, np.uint8), np.zeros(1, np.float32), 7
+    if case == 'valid':
+      assert client.infer(*args).tolist() == [1.]
+    else:
+      with pytest.raises({'timeout': TimeoutError, 'disconnect': ConnectionError}.get(case, ValueError)):
+        client.infer(*args)
+
+
+@pytest.mark.parametrize('panel, supported', [(True, True), (True, False), (False, True)])
+def test_panel_reserve_ack_is_independent(monkeypatch, panel, supported):
+  import socket
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  monkeypatch.setattr(socket, 'TCP_QUICKACK', 12, raising=False)
+  calls = []
+  def hint(*args):
+    calls.append(args)
+    if not supported:
+      raise OSError('unavailable')
+  lanes = [SimpleNamespace(sock=object()) for _ in range(2)]
+  aux = SimpleNamespace(sock=SimpleNamespace(setsockopt=hint))
+  client = level5.PairedUSB(lanes, 2, reserve=aux, duplex=True, recovery=True)
+  client.three_way, client.intake = panel, True
+  packet = (2).to_bytes(4, 'little')
+  packets = iter([packet, packet+b'answer', b'end'])
+  monkeypatch.setattr(level5, 'usb_receive', lambda *a, **kw: next(packets))
+  assert client.read_reserve(b's', Msg.INFER_RESP, 2) is None
+  assert client.read_reserve(b's', Msg.INFER_RESP, 2) == b'answer'
+  assert client.read_reserve(b's', Msg.INFER_RESP, 4) is None
+  assert len(calls) == (2 if supported else 1) * panel
+  assert client.quick_ack and client.ack_hints == 0
+  assert client.reserve_ack_hints == (2 if supported and panel else 0)
+  assert client.reserve_quick_ack is (supported or not panel)

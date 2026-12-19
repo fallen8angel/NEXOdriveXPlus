@@ -3393,6 +3393,8 @@ class PairedUSB:
     self.receipts, self.last_intake = 0, 1
     self.intake_retries = 0
     self.quick_ack = recovery
+    self.reserve_quick_ack = recovery
+    self.reserve_ack_hints = 0
     self.ack_hints = self.followups = self.followup_seq = self.recheck_copies = 0
     self.outq_copies = self.fast_outq = self.queue_seq = 0
     self.front_rescues = self.partial_acks = 0
@@ -3423,6 +3425,8 @@ class PairedUSB:
     frame = int.from_bytes(packet[:4], 'little')
     if len(packet) == 4 and self.intake and not self.receive_reserve:
       require(self.last_intake < frame <= min(seq, self.count+1), 'Invalid intake receipt')
+      if self.three_way:
+        self.acknowledge(self.reserve, auxiliary=True)
       self.last_intake = frame
       self.receipts += 1
       return None
@@ -3432,6 +3436,8 @@ class PairedUSB:
       self.rescue_count += 1
     else:
       self.reply_count += 1
+      if self.three_way:
+        self.acknowledge(self.reserve, auxiliary=True)
       self.reply_frames[frame-1] = frame == seq
     data = packet[4:]
     digest = hashlib.sha256(data).digest()
@@ -3469,14 +3475,21 @@ class PairedUSB:
       self.send_aux(secret, kind, seq, payload, deadline)
       self.silence_copies += 1
 
-  def acknowledge(self, link):
-    # A transient hint on this accepted bench socket only. It does not prove delivery.
-    if self.quick_ack:
-      import socket
-      try:
-        link.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
-      except (AttributeError, OSError):
+  def acknowledge(self, link, *, auxiliary=False):
+    # A transient hint on this bench socket only. Never let reserve support affect primary ACKs.
+    import socket
+    if not (self.reserve_quick_ack if auxiliary else self.quick_ack):
+      return
+    try:
+      link.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
+    except (AttributeError, OSError):
+      if auxiliary:
+        self.reserve_quick_ack = False
+      else:
         self.quick_ack = False
+    else:
+      if auxiliary:
+        self.reserve_ack_hints += 1
       else:
         self.ack_hints += 1
 
@@ -3807,6 +3820,8 @@ class PairedUSB:
           result.update(reply_rescue_bytes=self.reply_bytes, reserve_retrans=self.reply_retrans)
         else:
           result.update(reply_rescue_first=self.rescue_first)
+          if self.three_way:
+            result.update(reserve_ack_hints=self.reserve_ack_hints, reserve_quick_ack_supported=self.reserve_quick_ack)
       if self.receive_reserve:
         result.update(rescue_first=self.rescue_first)
       else:
@@ -3827,6 +3842,9 @@ class OpeningBlocks:
     import numpy as np
     import zlib
     import zstandard as zstd
+    if three_way:
+      self.raster(raw, state, compressor)
+      return
     data = bytearray(raw[:IMAGE_SIZE//2])
     data.extend(state)
     planes = np.frombuffer(data, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
@@ -3834,7 +3852,7 @@ class OpeningBlocks:
     planes[2] -= planes[0]
     planes[1] -= planes[0]
     rows = planes.reshape(-1, 256)
-    cut = 206 if three_way else 320
+    cut = 320
     self.tail = memoryview(data)[cut*256:]
     self.rows = rows[cut:]
     self.ctx = compressor.compressobj(size=len(data))
@@ -3843,8 +3861,33 @@ class OpeningBlocks:
     crc = zlib.crc32(state, zlib.crc32(raw))
     self.first = b'\x07'+crc.to_bytes(4, 'little')+self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
 
+  def raster(self, raw, state, workspace):
+    """Keep adjacent luma samples together. Send the first rows before transforming chroma."""
+    import numpy as np
+    import zlib
+    import zstandard as zstd
+    data, codec = workspace
+    source = np.frombuffer(raw, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
+    y = np.frombuffer(data, np.uint8, 256*512).reshape(256, 512)
+    # photo_planes stores the four luma phases in (row parity, column parity) order.
+    y.reshape(128, 2, 256, 2)[:] = source[:4].reshape(2, 2, 128, 256).transpose(2, 0, 3, 1)
+    head = y[:136]
+    self.rows = y[136:]
+    self.chroma = np.frombuffer(data, np.uint8, 2*128*256, y.size).reshape(2, 128, 256)
+    self.chroma[:] = source[4:]
+    data[IMAGE_SIZE//2:] = state
+    self.tail = memoryview(data)[head.size:]
+    self.ctx = codec.compressobj(size=len(data))
+    np.subtract(head[:, 1:], head[:, :-1], out=head[:, 1:])
+    crc = zlib.crc32(state, zlib.crc32(raw))
+    self.first = b'\x08'+crc.to_bytes(4, 'little')+self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
+
   def finish(self):
     import numpy as np
+    if hasattr(self, 'chroma'):
+      uv = self.chroma
+      np.subtract(uv[:, :, 1:], uv[:, :, :-1], out=uv[:, :, 1:])
+      np.subtract(uv[:, 1:], uv[:, :-1], out=uv[:, 1:])
     np.subtract(self.rows[:, 1:], self.rows[:, :-1], out=self.rows[:, 1:])
     return self.ctx.compress(self.tail)+self.ctx.flush()
 
@@ -3882,7 +3925,7 @@ def split_receive(links, secret, kind, maximum, deadline):
   if len(pieces) == 3:
     a, b, c = pieces
     require(JETLINK_PANEL and len(c)-len(b) in (0, 1) and 5 < len(a)+len(b)+len(c) <= maximum
-            and (a[:1] == b'\x07' or max(map(len, pieces))-min(map(len, pieces)) <= 1), 'Invalid triple split')
+            and (a[:1] in (b'\x07', b'\x08') or max(map(len, pieces))-min(map(len, pieces)) <= 1), 'Invalid triple split')
     return a+b+c
   a, b = pieces
   require(((JETLINK_SOAK and a[:1] == b'\x07') or len(b)-len(a) in (0, 1)) and 5 < len(a)+len(b) <= maximum, 'Invalid split lengths')
@@ -4047,6 +4090,15 @@ class StreamEncoder:
     self.scratch = bytearray(sum(strip_sizes(bytes(2))) + RAW_SIZE-IMAGE_SIZE)
     self.matches = np.empty(IMAGE_SIZE//2, np.bool_)
     self.hits = 0
+    self.opening = None
+
+  def prepare_opening(self):
+    import zstandard as zstd
+    params = zstd.ZstdCompressionParameters.from_level(1, strategy=zstd.STRATEGY_DFAST, min_match=7, window_log=16)
+    codec = zstd.ZstdCompressor(compression_params=params)
+    data = bytearray(RAW_SIZE-IMAGE_SIZE//2)
+    codec.compress(data)  # Zeroed workspace only. No photo or recurrent inputs.
+    self.opening = data, codec
 
   def initial(self, raw, state=None, *, pipeline=False, three_way=False):
     import numpy as np
@@ -4059,7 +4111,12 @@ class StreamEncoder:
       return motion_encode(bytes(raw)+state if separate else raw, b'', self.compressor, strips=True)
     if pipeline:
       require(separate, 'Opening needs separate state')
-      return OpeningBlocks(raw, state, self.compressor.fast, three_way=three_way)
+      if three_way:
+        if self.opening is None:
+          self.prepare_opening()
+        workspace, self.opening = self.opening, None
+        return OpeningBlocks(raw, state, workspace, three_way=True)
+      return OpeningBlocks(raw, state, self.compressor.fast)
     data = bytearray(raw[:IMAGE_SIZE//2])
     data.extend(state if separate else raw[IMAGE_SIZE:])
     rows = np.frombuffer(data, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
@@ -4086,16 +4143,25 @@ class StreamEncoder:
     return motion_encode(image, prior, self.compressor, self.prediction, strips=True, state=state)
 
 
-def restore_reflected(dest):
+def restore_reflected(dest, *, raster=False, target=None):
   import numpy as np
-  data = bytearray(RAW_SIZE)
+  data = bytearray(RAW_SIZE) if target is None else target
   data[IMAGE_SIZE:] = dest[IMAGE_SIZE//2:RAW_SIZE-IMAGE_SIZE//2]
   views = np.frombuffer(data, np.uint8, IMAGE_SIZE).reshape(2, 6, 128, 256)
   source = np.frombuffer(dest, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
-  np.cumsum(source, axis=-1, dtype=np.uint8, out=views[0])
-  views[0, 1] += views[0, 0]
-  views[0, 2] += views[0, 0]
-  views[0, 3] += views[0, 2]
+  if raster:
+    # The decoder owns dest until the next packet. Undo both modulo-256 differences in place.
+    y = source[:4].reshape(256, 512)
+    np.cumsum(y, axis=1, dtype=np.uint8, out=y)
+    views[0, :4].reshape(2, 2, 128, 256)[:] = y.reshape(128, 2, 256, 2).transpose(1, 3, 0, 2)
+    uv = source[4:]
+    np.cumsum(uv, axis=1, dtype=np.uint8, out=uv)
+    np.cumsum(uv, axis=2, dtype=np.uint8, out=views[0, 4:])
+  else:
+    np.cumsum(source, axis=-1, dtype=np.uint8, out=views[0])
+    views[0, 1] += views[0, 0]
+    views[0, 2] += views[0, 0]
+    views[0, 3] += views[0, 2]
   views[1] = views[0, :, :, ::-1]
   return data
 
@@ -4153,14 +4219,16 @@ def usb_decode(*, strips=False, reuse=False):
         allowed = ((4, 6) if strips else (3,)) if prior else ((5,) if strips else (2,))
         if not prior and strips and reuse and JETLINK_MIDDLE:
           allowed = (*allowed, 7)
+          if JETLINK_PANEL:
+            allowed = (*allowed, 8)
         require(flag in (allowed if USB_BALANCED else (1,)) and len(body) <= RAW_SIZE-1024
-                and (flag in (2, 5, 7) or len(prior) == IMAGE_SIZE), 'Invalid temporal block')
+                and (flag in (2, 5, 7, 8) or len(prior) == IMAGE_SIZE), 'Invalid temporal block')
         if flag in (3, 4, 6):
           vectors, body = body[:2], body[2:]
         require(body and z.ZSTD_findFrameCompressedSize(body, len(body)) == len(body), 'Invalid temporal block')
         history = prior if flag == 1 else b''
         size = sum(strip_sizes(vectors))+RAW_SIZE-IMAGE_SIZE if flag == 6 else RAW_SIZE
-        if flag == 7:
+        if flag in (7, 8):
           size -= IMAGE_SIZE//2
         n = z.ZSTD_decompress_usingDict(ctx, dest, size, body, len(body), history, len(history))
         require(n == size, 'Temporal decode failed')
@@ -4173,8 +4241,8 @@ def usb_decode(*, strips=False, reuse=False):
             planes[:, 1] += planes[:, 0]
             planes[:, 2] += planes[:, 0]
             planes[:, 3] += planes[:, 2]
-        if flag == 7:
-          raw = restore_reflected(dest)
+        if flag in (7, 8):
+          raw = restore_reflected(dest, raster=flag == 8, target=images[0] if flag == 8 else None)
         elif flag in (4, 6):
           if images is not None:
             target = images[int(memoryview(prior).obj is images[0])]
@@ -5328,6 +5396,73 @@ def send_evidence(link, frame):
   return result
 
 
+def opening_windows(link):
+  """Linux TCP_INFO before the timed request. The congestion window is not a throughput guarantee."""
+  import socket
+  import struct
+  result = []
+  for lane in (*link.links, link.reserve):
+    try:
+      info = lane.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+      mss, = struct.unpack_from('=I', info, 16)
+      cwnd, = struct.unpack_from('=I', info, 80)
+      result.append(dict(mss=mss, cwnd=cwnd) if mss and cwnd else None)
+    except (AttributeError, OSError, struct.error):
+      result.append(None)
+  return result
+
+
+def panel_observations(trace, metrics, windows, first_lanes, last):
+  """Keep the first slot and up to 16 slowest misses. Times on Comma share one monotonic clock."""
+  late = sorted((i for i in range(1, len(trace)) if trace[i][5] > 50_000_000), key=lambda i: -trace[i][5])
+  slots = []
+  for i in [0, *late[:16]]:
+    wake, guard, write, service, exchange, total, tx, prev_rx = trace[i]
+    cpu, check, encode_cpu, payload, voluntary, forced = map(int, metrics[i])
+    rx = trace[i+1][-1] if i+1 < len(trace) else last
+    slots.append(dict(frame=i, total_ns=total, wake_ns=wake, guard_ns=guard, guard_cpu_ns=cpu,
+                      probe_ns=check, encode_ns=total-wake-guard-exchange, encode_cpu_ns=encode_cpu,
+                      send_ns=write, exchange_ns=exchange, service_ns=service,
+                      voluntary_switches=voluntary, involuntary_switches=forced,
+                      comma_retrans=tx-(trace[i-1][-2] if i else 0), jetson_retrans=rx-prev_rx))
+  return dict(slots=slots, omitted=max(0, len(late)-16), initial_tcp=windows,
+              above_initial_cwnd=[n > w['mss']*w['cwnd'] if w else None for w, n in zip(windows, first_lanes, strict=True)])
+
+
+def verify_panel_observations(data):
+  pair = data['response_pair']
+  hints = pair.get('reserve_ack_hints')
+  received = pair['reply_rescues']+pair['receipts']
+  require(type(hints) is int and 0 <= hints <= received and pair.get('reserve_quick_ack_supported') is (hints == received),
+          'Invalid reserve ACK evidence')
+  report = data.get('panel_timing')
+  require(isinstance(report, dict), 'Missing panel timing')
+  slots, windows = report.get('slots'), report.get('initial_tcp')
+  require(isinstance(windows, list) and len(windows) == 3 and all(w is None or
+          (isinstance(w, dict) and all(type(w.get(k)) is int and 0 < w[k] < 2**32 for k in ('mss', 'cwnd'))) for w in windows),
+          'Invalid opening TCP evidence')
+  above = report.get('above_initial_cwnd')
+  require(isinstance(above, list) and len(above) == 3 and all(flag is (n > w['mss']*w['cwnd'] if w else None)
+          for flag, n, w in zip(above, data['first_lanes'], windows, strict=True)), 'Invalid opening window comparison')
+  require(isinstance(slots, list) and len(slots) == 1+min(data['misses'], 16) and type(report.get('omitted')) is int
+          and report['omitted'] == max(0, data['misses']-16), 'Incomplete panel timing')
+  seen = set()
+  for j, row in enumerate(slots):
+    fields = ('frame', 'wake_ns', 'guard_ns', 'guard_cpu_ns', 'probe_ns', 'encode_ns', 'encode_cpu_ns', 'send_ns', 'exchange_ns',
+              'service_ns', 'total_ns', 'voluntary_switches', 'involuntary_switches', 'comma_retrans', 'jetson_retrans')
+    require(isinstance(row, dict) and all(type(row.get(k)) is int and row[k] >= 0 for k in fields), 'Invalid panel counters')
+    i, total = row['frame'], row['total_ns']
+    require((i == 0 if not j else 1 <= i <= SOAK_FRAMES and total > 50_000_000) and i not in seen
+            and total <= OUTAGE_MS*1_000_000 and row['probe_ns'] <= row['guard_ns']
+            and 0 < row['service_ns'] <= row['exchange_ns'] and row['send_ns'] <= row['exchange_ns']
+            and total == sum(row[k] for k in ('wake_ns', 'guard_ns', 'encode_ns', 'exchange_ns'))
+            and (j <= 1 or total <= slots[j-1]['total_ns']), 'Inconsistent panel timing')
+    seen.add(i)
+    if j < 2:
+      source = data['trace']['worst' if j else 'first']
+      require(i == source['frame'] and round(total*1e-6, 6) == source['total_ms'], 'Changed panel frame')
+
+
 def request_mss(link):
   import socket
   try:
@@ -5401,13 +5536,18 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
   if accelerated:
     # Keep all pixel checks and CRCs. No level-16 re-encoding in the 50 ms slot.
     compressor.dense = None
-    enc_samples = []
+    import resource
+    # One fixed array instead of retaining a Python tuple and integer objects for every encode.
+    metrics = np.zeros((count+1, 6), dtype=np.int64)
+    windows = opening_windows(link)
     peak_gap = (0, 0)
   encoder = StreamEncoder(compressor) if middle else None
   split = middle and link.split_first
   if split:
     # Allocate the Zstd workspace before timing, with no photo, history or inference state.
     compressor.fast.compress(bytes(RAW_SIZE))
+    if accelerated:
+      encoder.prepare_opening()
   prediction = [] if reuse_motion else None
   scheduled = misses = skipped = cold = fallbacks = compact_frames = 0
   previous_reply = b''
@@ -5430,7 +5570,12 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     else:
       scheduled = time.perf_counter_ns()
     awake = time.perf_counter_ns()
-    guard()
+    if accelerated:
+      before = resource.getrusage(resource.RUSAGE_THREAD)
+      guard_cpu = time.thread_time_ns()
+    checked = guard()
+    if accelerated:
+      guard_cpu = time.thread_time_ns()-guard_cpu
     start = time.perf_counter_ns()
     if accelerated:
       cpu_start = time.thread_time_ns()
@@ -5453,8 +5598,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       else:
         payload = motion_encode(raw, prior, compressor, prediction, strips=bounded) if balanced else usb_encode(raw, prior)
     sent = time.perf_counter_ns()
-    if accelerated and i:
-      enc_samples.append((sent-start, time.thread_time_ns()-cpu_start, i, len(payload)))
+    if accelerated:
+      encode_cpu = time.thread_time_ns()-cpu_start
     if journal is not None:
       journal['in_flight'] = dict(frame=i, wake_ms=round((awake-scheduled)*1e-6, 6), guard_ms=round((start-awake)*1e-6, 6),
                                   encode_ms=round((sent-start)*1e-6, 6), request_payload_bytes=None if isinstance(payload, OpeningBlocks) else len(payload))
@@ -5490,6 +5635,10 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     hidden = values[1064:1576].copy()
     prior = image_bytes
     end = time.perf_counter_ns()
+    if accelerated:
+      after = resource.getrusage(resource.RUSAGE_THREAD)
+      metrics[i] = (guard_cpu, checked or 0, encode_cpu, len(payload) if i else 0,
+                    after.ru_nvcsw-before.ru_nvcsw, after.ru_nivcsw-before.ru_nivcsw)
     if bounded:
       require(end-scheduled <= OUTAGE_MS*1000000, f'USB frame {i} expired during decode')
     if bridge:
@@ -5538,8 +5687,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
                 request_bytes=timing_summary(sizes, count=count),
                 ms={k: timing_summary(v, count=count) for k, v in times.items()})
   if accelerated:
-    result['peak_encodes'] = [dict(frame=i, payload_bytes=n, wall_ms=wall*1e-6, thread_ms=cpu*1e-6)
-                              for wall, cpu, i, n in sorted(enc_samples, reverse=True)[:5]]
+    result['peak_encodes'] = [dict(frame=i+1, payload_bytes=int(metrics[i+1, 3]), wall_ms=times['encode'][i],
+                                   thread_ms=int(metrics[i+1, 2])*1e-6)
+                              for i in sorted(range(count), key=times['encode'].__getitem__, reverse=True)[:5]]
     result['intake_retries'] = link.intake_retries
     result['peak_copy_gap'] = dict(ns=peak_gap[0], frame=peak_gap[1])
   if encoder:
@@ -5563,6 +5713,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if received is not None:
       result['received_sha256'] = received.hexdigest()
     result['trace'] = bridge_trace(trace, int.from_bytes(receipt, 'little'), worst)
+    if accelerated:
+      result['panel_timing'] = panel_observations(trace, metrics, windows, first_lanes, int.from_bytes(receipt, 'little'))
     if bounded:
       # Each duration is local to one device. No synchronized clocks required.
       residual = [(total-service)*1e-6 for _, _, _, service, _, total, _, _ in trace[1:]]
@@ -5637,8 +5789,13 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
   deadline = time.monotonic() + timeout
   index = socket.if_nametoindex('usb0')
   def check():
+    if panel:
+      start = time.perf_counter_ns()
     probe.guard()
+    if panel:
+      elapsed = time.perf_counter_ns()-start
     require(time.monotonic() < deadline and socket.if_nametoindex('usb0') == index, 'USB deadline or interface changed')
+    return elapsed if panel else None
   timings = {}
   reference = []
   selection = {}
@@ -8085,6 +8242,7 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
       result['soak'] = soak_verdict(paths['native_tuned'], count)
       if panel:
         data = timings['native_tuned']
+        verify_panel_observations(data)
         first_stages = paths['native_tuned']['screen'].get('first_stages_ms')
         require(isinstance(first_stages, list) and len(first_stages) == 4 and all(valid_peak(v) for v in first_stages)
                 and sum(first_stages) <= data['trace']['first']['service_ms']+.000003, 'Invalid first stage timing')
@@ -8422,7 +8580,7 @@ def main():
           report.update(diagnostic_only=True, intake_after_send_ms=10, intake_latest_ms=20,
                         request_gap_ms=dict(native_control=COPY_GAP_MS, native_tuned=0),
                         candidate_ack_check_ms=COPY_GAP_MS+RESCUE_WAIT_MS, panel_before_fixed=True)
-          report['codec']['native_tuned'] = 'triple_open_fast_strips_xor_fp16'
+          report['codec']['native_tuned'] = 'triple_raster_fast_strips_xor_fp16'
     elif args.test_jetlink_middle:
       trial = 'jetlink_cuda_middle'
       report['codec']['native_tuned'] = 'verified_pair_strips_xor_fp16'
