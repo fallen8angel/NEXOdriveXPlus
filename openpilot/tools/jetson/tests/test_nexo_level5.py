@@ -2785,6 +2785,21 @@ def test_paired_partial_header_does_not_block_and_fails_closed():
       level5.usb_receive(receiver, tag, Msg.INFER_REQ, 18, 3)
 
 
+def test_tuned_idle_duplicate_never_waits_for_readiness(monkeypatch):
+  sock = object()
+  pair = level5.PairedUSB([SimpleNamespace(sock=sock), SimpleNamespace(sock=object())], 2, eager=True)
+  pair.next_rx, pair.next_frame = [2, 3], 3
+  pair.pending[2] = level5.hashlib.sha256(b'copy').digest()
+  polls = []
+  def ready(read, write, error, timeout):
+    polls.append((read, timeout))
+    return [], [], []
+  monkeypatch.setattr(level5.select, 'select', ready)
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(perf_counter_ns=lambda: 0))
+  assert pair.drain_idle(bytes(32), 9, 50_000_000) == 0
+  assert polls == [([sock], 0)] and pair.next_rx == [2, 3] and 2 in pair.pending
+
+
 @pytest.mark.parametrize('fault', ['none', 'conflict', 'partial'])
 def test_tuned_idle_drain_preserves_deadline_and_checks_duplicate(fault):
   import time

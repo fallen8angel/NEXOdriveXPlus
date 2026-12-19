@@ -3413,14 +3413,14 @@ class PairedUSB:
     from openpilot.tools.jetson.transport.base import LinkTimeout
     verified = 0
     while self.pending:
-      left = (scheduled-time.perf_counter_ns())*1e-9 - .002
-      if left <= 0:
+      if scheduled-time.perf_counter_ns() <= 2_000_000:
         break
       lane = self.next_rx.index(min(self.next_rx))
       seq = self.next_rx[lane]
       require(seq < self.next_frame and seq in self.pending, 'Invalid idle duplicate sequence')
       link = self.links[lane]
-      if not select.select([link.sock], [], [], left)[0] or scheduled-time.perf_counter_ns() < 2_000_000:
+      # Never wait for a redundant response. Leave the next wake-up to the normal frame clock.
+      if not select.select([link.sock], [], [], 0)[0] or scheduled-time.perf_counter_ns() <= 2_000_000:
         break
       try:
         data = usb_receive(link, secret + b'pair' + bytes([lane]), kind, seq, 8192, timeout=.0008)
