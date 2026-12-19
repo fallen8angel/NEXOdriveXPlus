@@ -3319,17 +3319,18 @@ class PairedUSB:
     # Separate the two gadget writes while Jetson can already run the first copy.
     if request and key in ('native_control', 'native_tuned'):
       gap = COPY_GAP_MS
-    return dict(gap_ms=gap, eager=eager)
+    return dict(gap_ms=gap, eager=eager, recovery=key == 'native_tuned')
 
   REPLY_CHECK_MS = 7
   RESCUED_CHECK_MS = 2
   LATE_CHECK_MS = 12
   # Last resort for missed TCP_INFO samples. Neither deadline replaces the 250 ms cutoff.
   REQUEST_SILENCE_MS = 110
+  FOLLOWUP_MS = 12
   NEXT_REQUEST_MS = 120
   REPLY_SILENCE_MS = 15
 
-  def __init__(self, links, count, *, gap_ms=0, eager=False, reserve=None, receive_reserve=False, duplex=False):
+  def __init__(self, links, count, *, gap_ms=0, eager=False, reserve=None, receive_reserve=False, duplex=False, recovery=False):
     require(len(links) == 2 and links[0].sock is not links[1].sock, 'Expected two TCP streams')
     require(gap_ms in (0, COPY_GAP_MS), 'Unsupported copy spacing')
     self.eager = eager
@@ -3349,6 +3350,10 @@ class PairedUSB:
     self.reserve = reserve
     self.receive_reserve = receive_reserve
     self.duplex = duplex
+    require(not recovery or duplex, 'Recovery requires paired reserve')
+    self.recovery = recovery
+    self.quick_ack = recovery
+    self.ack_hints = self.followups = self.followup_seq = 0
     self.last_aux_sent = self.early_aux = 0
     self.request_started = None
     self.silence_copies = 0
@@ -3415,6 +3420,32 @@ class PairedUSB:
     if self.duplex and not self.reserve_done and self.last_aux_sent < seq:
       self.send_aux(secret, kind, seq, payload, deadline)
       self.silence_copies += 1
+
+  def acknowledge(self, link):
+    # A transient hint on this accepted bench socket only. It does not prove delivery.
+    if self.quick_ack:
+      import socket
+      try:
+        link.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
+      except (AttributeError, OSError):
+        self.quick_ack = False
+      else:
+        self.ack_hints += 1
+
+  def request_timer(self, secret, kind, seq, payload, until, start):
+    # Without TCP_INFO, one slow silence rescue earns at most one earlier follow-up.
+    # Never rearm on that follow-up, a known ACK state, or an unrelated sequence.
+    blind = self.recovery and self.last_probe.get('after_pair') == [None, None]
+    fast = blind and self.followup_seq == seq
+    def retry():
+      if self.last_aux_sent < seq and not self.reserve_done:
+        self.silence_copy(secret, kind, seq, payload, until)
+        if fast:
+          self.followups += 1
+        elif blind:
+          self.followup_seq = seq+1
+    delay = self.FOLLOWUP_MS if fast else self.REQUEST_SILENCE_MS
+    return start+delay*.001, retry
 
   def recover_reply(self, secret, kind, seq, payload):
     # The next request proves delivery. Until it arrives, sample both sockets once in the receive loop.
@@ -3542,6 +3573,7 @@ class PairedUSB:
           data = usb_receive(link, secret + b'pair' + bytes([j]), kind, expected, 8192, timeout=.0008)
         except LinkTimeout:
           continue
+        self.acknowledge(link)
         self.next_rx[j] += 1
         digest = hashlib.sha256(data).digest()
         if expected < seq:
@@ -3567,6 +3599,7 @@ class PairedUSB:
           except LinkTimeout:
             return data  # resumable framing, normal digest check on the next request
           require(self.pending.pop(seq) == hashlib.sha256(copy).digest(), 'Conflicting paired copy')
+          self.acknowledge(self.links[other])
           self.next_rx[other] += 1
           self.early_copies += 1
         return data
@@ -3594,6 +3627,7 @@ class PairedUSB:
       except LinkTimeout:
         break  # leave the buffered prefix for the normal receive path
       require(self.pending[seq] == hashlib.sha256(data).digest(), 'Conflicting paired copy')
+      self.acknowledge(link)
       self.next_rx[lane] += 1
       if min(self.next_rx) > seq:
         del self.pending[seq]
@@ -3614,6 +3648,8 @@ class PairedUSB:
   def summary(self):
     require(not self.pending and self.next_rx == [self.count+2]*2, 'Missing paired copies')
     result = dict(secondary_first=self.secondary_first, max_pending=self.max_pending, copies_verified=self.count)
+    if self.recovery:
+      result.update(ack_hints=self.ack_hints, quick_ack_supported=self.quick_ack, followups=self.followups)
     if self.reserve is not None:
       require(self.reserve_done, 'Unverified reserve stream')
       result.update(rescue_count=self.rescue_count)
@@ -4491,8 +4527,7 @@ def bounded_exchange(link, secret, seq, payload, scheduled):
       if 2 <= seq <= link.count+1:
         timers = options['observations'] = stall_observations(link, seq, scheduled, until)
         if link.duplex and link.last_aux_sent < seq:
-          when = until-(OUTAGE_MS-link.REQUEST_SILENCE_MS)*.001
-          timers.insert(0, (when, lambda: link.silence_copy(secret, Msg.INFER_REQ, seq, payload, until)))
+          timers.insert(0, link.request_timer(secret, Msg.INFER_REQ, seq, payload, until, until-OUTAGE_MS*.001))
     written = time.perf_counter_ns()
     phase = 'reply'
     reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=until, **options)
@@ -5289,18 +5324,18 @@ TUNED_PATHS = ('native_control', 'native_tuned')
 # Then late parts (threads, spinning), exact cubing of widened FP16 values, CPU I/O binding.
 # Then prebound policy matrices, middle spinning, and optional first convolution (threads, spinning).
 # NHWC, depthwise, temporal rows, FP32 projection blocks, late intra-op spinning.
-# Final pair is (front spin, dynamic block base). Keep the Jetson winner and its
-# first-round challenger at 0 and 2. 4 remains the independent late split control.
-ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, False, late, False, True, not late, True, None, (), depth, 9, blocks, False, front)
-                      for late, depth, blocks, front in (
-                        (None, (1, 2), 0, (True, 0)),
-                        (None, (1, 2), 0, (False, 0)),
-                        (None, (1, 2), 8, (True, 0)),
-                        (None, (1, 2), 0, (True, 2)),
-                        (((6, False), (4, True)), (), 0, (True, 0)),
-                        (None, (1, 2), 0, (True, 1)),
-                        (None, (1, 2), 0, (False, 2)),
-                        (None, (1, 2), 8, (True, 2))))
+# 0 is the Jetson winner. 4 is the historical split without the depthwise or policy changes.
+# Compare 6+4 and 6+2 with identical policy bindings. Only the 8x16 stack may use batched projections.
+ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, False, late, False, True, bool(depth), True, None, (), depth, 9, blocks, False, (True, base))
+                      for late, depth, blocks, base in (
+                        (None, (1, 2), 0, 0),
+                        (((6, True), (4, False)), (1, 2), 0, 0),
+                        (((6, True), (4, False)), (1, 2), 8, 0),
+                        (None, (1, 2), 0, 2),
+                        (((6, False), (4, True)), (), 0, 0),
+                        (None, (1, 2), 0, 1),
+                        (((6, True), (2, False)), (1, 2), 0, 0),
+                        (((6, True), (2, False)), (1, 2), 8, 0)))
 ARM_STEM = (
   'b6e13c31971584abc36b6ca57413309b86123a4e9c94cc525e234e49d9192309',
   '992d4829682d59584ae3aae1c12b447688cfbd2a792611fa5d45f002863a55cf',
@@ -5622,15 +5657,19 @@ def vision_candidates(paths, files):
     return files.enter_context(sealed_file(fn(path.read_bytes())))
   middle_depth = [transform(arm_depthwise, parts[0]), *parts[1:]]
   last = transform(arm_depthwise, late)
-  projections = {0: last}
-  for blocks in {profile[15] for profile in ARM_SCHEDULES} - {0}:
-    projections[blocks] = files.enter_context(sealed_file(late_projections(last.read_bytes(), blocks)))
+  # Share a single 4x8 tail. It still uses native Conv, even with the 8-block 8x16 prefix.
+  optimized = split_late(last.read_bytes(), files)
+  batched = split_late(late_projections(last.read_bytes(), 8), files)
   candidates = {}
   for profile in ARM_SCHEDULES:
     layout, depth, rows, blocks = profile[12:16]
-    require(not layout and not profile[11] and depth == (() if profile[6] else (1, 2)), 'Unexpected late schedule')
-    candidates[profile] = (first, middle_depth if depth else parts, late_parts if profile[6] else projections[blocks],
-                           policies[rows] if profile[9] else heads)
+    split = profile[6]
+    require(not layout and not profile[11] and depth in ((), (1, 2)) and bool(depth) == profile[9]
+            and (depth or split) and (not blocks or (blocks == 8 and split and depth)), 'Unexpected late schedule')
+    tail = last
+    if split:
+      tail = (batched[0] if blocks else optimized[0], optimized[1]) if depth else late_parts
+    candidates[profile] = (first, middle_depth if depth else parts, tail, policies[rows] if profile[9] else heads)
   return candidates
 
 
@@ -5673,12 +5712,19 @@ def split_middle(data, files):
 def split_late(data, files):
   """Keep the 8x16 residual stack intact. Pass its FP32 output directly into the downsampling stage."""
   import onnx
-  require(hashlib.sha256(data).hexdigest() == FOLDED_PARTS[2][1], 'Unexpected late vision source')
+  pins = {
+    FOLDED_PARTS[2][1]: ARM_LATE,
+    DEPTH_PINS[FOLDED_PARTS[2][1]][3]: ('3fec862b7cfc58a6f366eeaf5f61d4047d2ace5b5194172ca9226444bba78764',
+                                      '609447487e66e8066f5fb2599bf92a3e232dfb9766434f8f85a66d35e75a67b3'),
+    # Only retain the first six projections. The last two run on the shared native tail.
+    PROJECTION_PINS[8]: ('20019ed34188f03bacf6d8c2ce503b0ee07975041ca2bb765bada867aff572ff',),
+  }.get(hashlib.sha256(data).hexdigest())
+  require(pins, 'Unexpected late vision source')
   model = onnx.load_from_string(data)
   cut = onnx.helper.make_tensor_value_info('InsertedPrecisionFreeCast_vision/add_9', onnx.TensorProto.FLOAT, [1, 256, 8, 16])
   cuts = (model.graph.input, [cut], model.graph.output)
   return [files.enter_context(sealed_file(cut_stage(model, f'armlate{i}', cuts[i], cuts[i+1], pin)))
-          for i, pin in enumerate(ARM_LATE)]
+          for i, pin in enumerate(pins)]
 
 
 def schedule_details(index):
@@ -5687,7 +5733,7 @@ def schedule_details(index):
               run_spin=[[stem[1], front[0]] if stem else front[0], mid_spin, [active for _, active in late] if late else active_late, spin],
               head_inter_op=inter, front_block_base=front[1],
               folded_casts=46, input_path=mode, binary_adds=38 if add else 0, widened_cubes=15 if cubes else 0, cpu_binding=bound,
-              projection_blocks=blocks, policy_tail_rows=rows, depthwise_groups=sum((0, 1, 2)[i] for i in depth),
+              projection_blocks=blocks, projected_convs=6 if blocks else 0, policy_tail_rows=rows, depthwise_groups=sum((0, 1, 2)[i] for i in depth),
               nhwc_convs=sum((6, 8, 28)[i] for i in layout),
               policy_bound_casts=43 if cached else 0, policy_bound_bytes=92649472 if cached else 0)
 
@@ -5775,13 +5821,14 @@ def tune_chain(spec, vision_paths, original, samples, frames, progress, expected
     score[2:] = [busy_ms[1], paced_ms[1], max(busy_ms[2], paced_ms[2])]
     return session, screen, score
 
-  scores, stages, front_tail = [], [], []
+  scores, stages, front_tail, late_tail = [], [], [], []
   for profile in ARM_SCHEDULES:
     trial, _, score = measure(profile)
     scores.append(score)
     # Last 24 samples are the paced run only. Do not retain another session or rank on these medians.
     stages.append(None if trial is None else [timing_summary(row[-24:], count=24)[0] for row in trial.durations])
     front_tail.append(None if trial is None else timing_summary(trial.durations[0][-24:], count=24)[1:])
+    late_tail.append(None if trial is None else timing_summary(trial.durations[2][-24:], count=24)[1:])
     del trial
   winner = select_schedule(scores)
   rematch = []
@@ -5800,7 +5847,7 @@ def tune_chain(spec, vision_paths, original, samples, frames, progress, expected
     session, screen, repeat = measure(ARM_SCHEDULES[selected])
     require(session is not None, 'ARM fallback drift after reload')
   screen.update(schedule_index=selected, scores=scores, rematch=rematch, reload_score=repeat,
-                paced_stage_median_ms=stages, paced_front_p95_max_ms=front_tail)
+                paced_stage_median_ms=stages, paced_front_p95_max_ms=front_tail, paced_late_p95_max_ms=late_tail)
   return session, screen
 
 
@@ -6000,6 +6047,11 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False):
                 'Invalid silence recovery count')
         require(type(side['early_aux']) is int and 0 <= side['early_aux'] <= min(max(0, copies-1), copies-side['silence_copies']),
                 'Invalid early reserve count')
+      if key == 'native_tuned':
+        for side in (rx, tx):
+          require(type(side['ack_hints']) is int and 0 <= side['ack_hints'] <= 2*count and
+                  side['quick_ack_supported'] is (side['ack_hints'] == 2*count) and type(side['followups']) is int and
+                  0 <= side['followups'] <= (side['silence_copies']//2 if side is tx else 0), 'Invalid recovery evidence')
       events = data['slow_reserve_replies']
       require(isinstance(events, list) and len(events) == min(3, replies)
               and all(type(e['frame']) is int and 1 <= e['frame'] <= count and type(e['first']) is bool
@@ -6056,11 +6108,12 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False):
             and all((isinstance(row, list) and len(row) == 4 and all(valid_peak(v) and v > 0 for v in row))
                     if score[:2] == [24, 48] else row is None
                     for row, score in zip(stages, proof['scores'], strict=True)), 'Invalid paced stage timings')
-    tails = proof['paced_front_p95_max_ms']
-    require(isinstance(tails, list) and len(tails) == len(stages)
-            and all((isinstance(pair, list) and len(pair) == 2 and all(valid_peak(v) for v in pair)
-                     and row[0] <= pair[0] <= pair[1]) if row is not None else pair is None
-                    for pair, row in zip(tails, stages, strict=True)), 'Invalid paced front timings')
+    for stage, field in ((0, 'paced_front_p95_max_ms'), (2, 'paced_late_p95_max_ms')):
+      tails = proof[field]
+      require(isinstance(tails, list) and len(tails) == len(stages)
+              and all((isinstance(pair, list) and len(pair) == 2 and all(valid_peak(v) for v in pair)
+                       and row[stage] <= pair[0] <= pair[1]) if row is not None else pair is None
+                      for pair, row in zip(tails, stages, strict=True)), 'Invalid paced stage peaks')
     front = proof['front_slow']
     require(len(front) == 3 and all(len(row) == 5 and type(row[0]) is int and 1 <= row[0] <= count
             and all(valid_peak(v) for v in row[1:]) and row[1] > 0 and all(type(n) is int for n in row[3:]) for row in front)
@@ -6334,11 +6387,11 @@ def main():
                   input_path=selected.get('input_path'), binary_adds=selected.get('binary_adds'),
                   widened_cubes=selected.get('widened_cubes'), cpu_binding=selected.get('cpu_binding'),
                   front_block_base=selected.get('front_block_base'), projection_blocks=selected.get('projection_blocks'),
-                  policy_tail_rows=selected.get('policy_tail_rows'),
+                  projected_convs=selected.get('projected_convs'), policy_tail_rows=selected.get('policy_tail_rows'),
                   policy_bound_casts=selected.get('policy_bound_casts'), policy_bound_bytes=selected.get('policy_bound_bytes'),
                   outage_limit_ms=OUTAGE_MS,
                   codec=dict(native_control='verified_zero_residual_fp16', native_tuned='verified_zero_residual_xor_fp16'),
-                  request_silence_ms=PairedUSB.REQUEST_SILENCE_MS, next_request_ms=PairedUSB.NEXT_REQUEST_MS,
+                  request_silence_ms=PairedUSB.REQUEST_SILENCE_MS, followup_ms=PairedUSB.FOLLOWUP_MS, next_request_ms=PairedUSB.NEXT_REQUEST_MS,
                   reply_silence_ms=PairedUSB.REPLY_SILENCE_MS,
                   reserve_wait_ms=RESCUE_WAIT_MS, reply_check_ms=PairedUSB.REPLY_CHECK_MS,
                   rescued_check_ms=PairedUSB.RESCUED_CHECK_MS, late_check_ms=PairedUSB.LATE_CHECK_MS,

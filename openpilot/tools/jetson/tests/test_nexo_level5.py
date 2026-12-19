@@ -3084,6 +3084,7 @@ def test_native_usb_no_build_source():
                                    'tuned', 'tuned_rank', 'tuned_aux', 'tuned_late', 'tuned_count', 'tuned_gap', 'tuned_server_gap', 'tuned_vision',
                                    'tuned_reload', 'tuned_duplicate', 'tuned_stage', 'tuned_cpu', 'tuned_compact', 'tuned_counter',
                                    'tuned_volume', 'tuned_delta_control', 'tuned_images', 'tuned_rescue', 'tuned_wins', 'tuned_bytes',
+                                   'tuned_late_peak', 'tuned_hints', 'tuned_followups',
                                    'tuned_paced_stage', 'tuned_reply_count', 'tuned_silence', 'tuned_front_peak', 'tuned_front_frame',
                                    'tuned_reply_size', 'tuned_reply_wins', 'tuned_reply_frame', 'tuned_reply_time', 'tuned_reply_missing'])
 def test_native_usb_report(fault):
@@ -3120,6 +3121,12 @@ def test_native_usb_report(fault):
       v['response_pair'].update(gap_ms=5, copy_wait_range_ms=[5.01, 5.13], rescue_count=1, rescue_bytes=512, reserve_retrans=0)
       v['response_pair'].update(reply_rescues=2, reply_rescue_first=1)
       v['slow_reserve_replies'] = [dict(frame=i, first=i == 1, service_ms=8, total_ms=20-i, missed=False) for i in (1, 2)]
+    for side in (tested['request_pair'], timings['native_tuned']['response_pair']):
+      side.update(ack_hints=560, quick_ack_supported=True, followups=0)
+    if fault == 'tuned_hints':
+      tested['request_pair']['ack_hints'] = 559
+    if fault == 'tuned_followups':
+      timings['native_tuned']['response_pair']['followups'] = 1
     if fault == 'tuned_silence':
       v['response_pair']['silence_copies'] = 2
     if fault == 'tuned_reply_frame':
@@ -3145,9 +3152,12 @@ def test_native_usb_report(fault):
     scores = [[24, 48, 10+i, 10+i, 12+i] for i in range(len(level5.ARM_SCHEDULES))]
     tested['screen'].update(schedule_index=0, scores=scores, rematch=[], reload_score=[24, 48, 12, 12, 14],
                             paced_stage_median_ms=[[1, 1, 2, 1] for _ in scores], paced_front_p95_max_ms=[[1, 2] for _ in scores],
+                            paced_late_p95_max_ms=[[2, 3] for _ in scores],
                             front_slow=[[i, ms, 2, 0, 0] for i, ms in [(2, 3), (8, 2), (12, 1)]],
                             cpu_median=[3, 1, 1, 0], slow_cpu=[[i, 2, 1, 0, 0] for i in (7, 2, 51)],
                             slow_stage_frames_ms=[[i, 1, 1, 1, 1] for i in (7, 2, 51)])
+    if fault == 'tuned_late_peak':
+      tested['screen']['paced_late_p95_max_ms'][2] = [1, 3]
     if fault == 'tuned_front_peak':
       tested['screen']['paced_front_p95_max_ms'][2] = [2, 1]
     if fault == 'tuned_front_frame':
@@ -3483,8 +3493,8 @@ def test_tuned_command_and_source(monkeypatch, capsys):
   assert scope['NATIVE_PATHS'] == scope['DUAL_PATHS'] == ('native_control', 'native_tuned')
   assert 'import tensorrt' not in source and len(shlex.quote(source).encode()) < 130000
   for name in scope['NATIVE_PATHS']:
-    assert scope['PairedUSB'].options(name, True) == dict(gap_ms=0, eager=True)
-    assert level5.PairedUSB.options(name, True, request=True) == dict(gap_ms=5, eager=True)
+    assert scope['PairedUSB'].options(name, True) == dict(gap_ms=0, eager=True, recovery=name == 'native_tuned')
+    assert level5.PairedUSB.options(name, True, request=True) == dict(gap_ms=5, eager=True, recovery=name == 'native_tuned')
   with pytest.raises(ValueError, match='Conflicting'):
     level5.native_usb_source(tuned=True, folded=True)
 
@@ -3505,9 +3515,11 @@ def test_tuned_command_and_source(monkeypatch, capsys):
   assert [level5.schedule_details(i)['depthwise_groups'] for i in range(8)] == [3, 3, 3, 3, 0, 3, 3, 3]
   assert [level5.schedule_details(i)['policy_tail_rows'] for i in range(8)] == [9]*8
   assert [level5.schedule_details(i)['projection_blocks'] for i in range(8)] == [0, 0, 8, 0, 0, 0, 0, 8]
-  assert [level5.schedule_details(i)['front_block_base'] for i in range(8)] == [0, 0, 0, 2, 0, 1, 2, 2]
-  assert [level5.schedule_details(i)['run_spin'][0] for i in range(8)] == [True, False, True, True, True, True, False, True]
-  assert result['front_block_base'] == 0
+  assert [level5.schedule_details(i)['front_block_base'] for i in range(8)] == [0, 0, 0, 2, 0, 1, 0, 0]
+  assert [level5.schedule_details(i)['run_spin'][0] for i in range(8)] == [True]*8
+  assert [level5.schedule_details(i)['projected_convs'] for i in range(8)] == [0, 0, 6, 0, 0, 0, 0, 6]
+  assert [level5.schedule_details(i)['threads'][2] for i in (1, 2, 6, 7)] == [[6, 4], [6, 4], [6, 2], [6, 2]]
+  assert result['front_block_base'] == 0 and result['followup_ms'] == 12
   assert result['projection_blocks'] == 0
   assert (result['request_silence_ms'], result['next_request_ms'], result['reply_silence_ms']) == (110, 120, 15)
   with pytest.raises(ValueError, match='projection source'):
@@ -3573,6 +3585,7 @@ def test_schedule_rechecks_fastest_exact_chain(monkeypatch, reload_drift):
   _, screen = level5.tune_chain(*args)
   assert screen['scores'][1] == [24, 15, 0, 0, 0] and screen['scores'][2] == [24, 47, 0, 0, 0]
   assert screen['paced_stage_median_ms'][1:4] == [None, None, [4]*4]
+  assert screen['paced_late_p95_max_ms'][1:4] == [None, None, [4, 4]]
   assert screen['scores'][4] == screen['reload_score'] == [24, 48, 5, 4, 5]
   assert screen['schedule_index'] == 4 and order == [*level5.ARM_SCHEDULES, level5.ARM_SCHEDULES[0], level5.ARM_SCHEDULES[4]]
   assert screen['rematch'] == [screen['scores'][0], screen['scores'][4]]
@@ -4398,3 +4411,68 @@ def test_early_reserve_uses_two_missing_copies_only(monkeypatch, server, lagging
   early = lagging and not ready
   assert sent == [lanes[i].sock for i in ([2, 0, 1] if early else [0, 1])]
   assert link.early_aux == int(early)
+
+
+@pytest.mark.parametrize('supported', [True, False])
+def test_transient_ack_hint_is_candidate_only(supported, monkeypatch):
+  import socket
+  calls = []
+  def hint(*args):
+    calls.append(args)
+    if not supported:
+      raise OSError('not available')
+  monkeypatch.setattr(socket, 'TCP_QUICKACK', 12, raising=False)
+  links = [SimpleNamespace(sock=SimpleNamespace(setsockopt=hint)) for _ in range(3)]
+  for mode in ('native_control', 'native_tuned'):
+    link = level5.PairedUSB(links[:2], 2, reserve=links[2], duplex=True, **level5.PairedUSB.options(mode, True))
+    for lane in links[:2]:
+      link.acknowledge(lane)
+    assert link.ack_hints == (2 if supported and mode == 'native_tuned' else 0)
+    if mode == 'native_control':
+      assert not calls
+  assert calls == [(socket.IPPROTO_TCP, 12, 1)]*(2 if supported else 1)
+
+
+@pytest.mark.parametrize('recovery,ack,delays', [(True, None, [110, 12, 110, 12]), (True, 0, [110]*4), (False, None, [110]*4)])
+def test_blind_followup_cannot_self_rearm(monkeypatch, recovery, ack, delays):
+  lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
+  pair = level5.PairedUSB(lanes[:2], 4, reserve=lanes[2], duplex=True, recovery=recovery)
+  sent = []
+  def record(lane, key, kind, seq, payload, **kwargs):
+    sent.append((seq, payload))
+    lane.last_send = dict(bytes_written=72)
+  monkeypatch.setattr(level5, 'usb_send', record)
+  monkeypatch.setattr(level5.time, 'monotonic', lambda: 10.)
+  for seq, delay in enumerate(delays, 2):
+    pair.last_probe = dict(after_pair=[ack, ack])
+    when, retry = pair.request_timer(bytes(32), 1, seq, b'image', 10.25, 10.)
+    assert when == pytest.approx(10.+delay*.001)
+    retry()
+    retry()
+  assert pair.followups == delays.count(12) and pair.silence_copies == 4
+  assert sent == [(i, (i+1).to_bytes(4, 'little')+b'image') for i in range(1, 5)]
+
+
+def test_late_candidates_share_native_tail_and_policy():
+  class Graph:
+    def __init__(self, data):
+      self.read_bytes = lambda: data
+
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  def split(data, stack):
+    return [Graph(data+b'8x16'), Graph(data+b'4x8')]
+  scope.update(vision_variant=lambda data, *args: data, split_middle=lambda data, stack: [Graph(data)],
+               arm_depthwise=lambda data: b'depth'+data, policy_bindings=lambda data: (data, {}),
+               split_late=split, late_projections=lambda data, blocks: b'batch'+data)
+  class Files:
+    def enter_context(self, data):
+      return data
+  scope['sealed_file'] = Graph
+  candidates = scope['vision_candidates']([Graph(a) for a in (b'first', b'middle', b'late', b'policy')], Files())
+  control = candidates[level5.ARM_SCHEDULES[0]]
+  for i in (1, 2, 6, 7):
+    first, middle, (prefix, tail), policy = candidates[level5.ARM_SCHEDULES[i]]
+    assert first is control[0] and middle is control[1] and policy is control[3]
+    assert prefix.read_bytes() == (b'batch' if i in (2, 7) else b'')+b'depthlate8x16'
+    assert tail is candidates[level5.ARM_SCHEDULES[1]][2][1] and tail.read_bytes() == b'depthlate4x8'
