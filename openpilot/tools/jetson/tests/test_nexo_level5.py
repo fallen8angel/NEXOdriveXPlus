@@ -1572,11 +1572,11 @@ def test_offroad_block_before_ssh(monkeypatch):
 
 
 @pytest.mark.parametrize('compare', [False, True, level5.TRACE, level5.HYBRID, level5.L2, level5.HEADS,
-                                      level5.LINES_NOW, level5.RESIDENT, level5.MAPPED, *level5.CPU_MODES, *level5.LAYER_MODES])
+                                      level5.LINES_NOW, level5.RESIDENT, level5.MAPPED, level5.NATIVE_USB, *level5.CPU_MODES, *level5.LAYER_MODES])
 def test_remote_script_isolated_and_aborts_on_non_jetson(monkeypatch, compare):
   if Path('/etc/nv_tegra_release').exists():
     pytest.skip('non-Jetson only')
-  if compare == level5.USB:
+  if compare in (level5.USB, level5.NATIVE_USB):
     pytest.importorskip('zstandard')
     import socket
     from openpilot.tools.nexo_usb import inference
@@ -1725,8 +1725,8 @@ def test_line_memory_snapshot_is_read_only_and_can_lack_driver_counters(monkeypa
   assert level5.line_memory_snapshot()['driver_observation'] == 'unavailable'
 
 
-@pytest.mark.parametrize('mode', ['resident', 'mapped', 'pooled', 'cadence', 'usb', 'denied', 'ok', 'live_denied', 'final_denied', 'low_ram', 'disconnect',
-                                  'runtime_floor', 'changed_config',
+@pytest.mark.parametrize('mode', ['native_usb', 'native_low', 'resident', 'mapped', 'pooled', 'cadence', 'usb', 'denied', 'ok', 'live_denied', 'final_denied',
+                                  'low_ram', 'disconnect', 'runtime_floor', 'changed_config',
                                   'ram_recovers', 'ram_dips', 'ram_unsafe', 'ram_disconnect', 'ram_ready', 'ram_cpu', 'ram_bias',
                                   'ram_line_now', 'ram_line_blocked', 'ram_line_floor', 'ram_line_drop'])
 def test_guarded_supervisor(tmp_path, mode):
@@ -1765,6 +1765,10 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
     calls.append(1)
     if mode == 'changed_config' and len(calls) == 3:
       config.write_bytes(b'changed')
+    if mode == 'native_low':
+      return level5.RESIDENT_MIN-1
+    if mode == 'native_usb':
+      return 6210568192
     if mode in ('resident', 'mapped'):
       return 6198005760
     if mode == 'ram_line_blocked' or (mode == 'ram_line_drop' and len(calls) >= 2):
@@ -1799,7 +1803,22 @@ def exercise_supervisor(tmp_path, monkeypatch, mode):
   lockfile = tmp_path / 'lock'
   lockfile.touch()
   with lockfile.open('rb') as lock:
-    if mode in ('resident', 'mapped'):
+    if mode in ('native_usb', 'native_low'):
+      scope = {}
+      exec(level5.native_usb_source(), scope)
+      def cpu(*args):
+        assert scope['USB_READY'] >= 0
+        return dict(status='cpu_executed')
+      scope.update(ROOT=tmp_path, native_usb_trial=cpu,
+                   resident_memory=lambda: dict(available_bytes=sample(), page_pool_bytes=998748160))
+      level5.take_research_lock(lock)
+      result = scope['watch'](release, config, b'test', lock, level5.NATIVE_USB)
+      if mode == 'native_low':
+        assert result['status'] == 'aborted' and result['phase'] == 'resident_entry' and ports == [None]
+      else:
+        assert result['status'] == 'cpu_executed' and ports == [None, 2222, 2222]
+        assert result['resident_memory']['runtime_floor_bytes'] == 6210568192-level5.RESIDENT_BUDGET
+    elif mode in ('resident', 'mapped'):
       # Exercise the actual allowlisted SSH payload in a fresh process without CUDA.
       scope = {}
       exec(level5.resident_source(True, mapped=mode == 'mapped'), scope)
@@ -2841,6 +2860,100 @@ def test_spaced_comparison_keeps_accuracy_and_timing_independent():
   paths['view_spaced']['wide'] = [0]
   with pytest.raises(ValueError, match='accuracy'):
     level5.paired_comparison(paths, spaced=True)
+
+
+def test_native_usb_command(monkeypatch, capsys):
+  def trial(mode):
+    assert mode == level5.NATIVE_USB
+    return dict(status='native_usb_measured', paths={'native_screened': {'screen': {'selected': 'arm_chain'}}})
+  monkeypatch.setattr(level5, 'client', trial)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-native-usb'])
+  assert level5.main() == 0
+  result = json.loads(capsys.readouterr().out)
+  assert result['threads'] == {'native2': 2, 'native_screened': [4, 2, 6, 2]}
+  assert result['transport_only'] == ['transport_pair', 'transport_spaced']
+  assert result['usb_inference_measured'] and result['absolute_limit'] == .005 and result['steady_frames'] == 280
+  assert not any(result[k] for k in ('engine_built', 'gpu_inference_measured', 'production_cache_published', 'driving_approved',
+                                    'numerical_equivalence_verified', 'live_camera', 'hud_concurrency_verified'))
+  monkeypatch.setattr(level5, 'client', lambda mode: dict(status='aborted', phase='resident_entry'))
+  assert level5.main() == 1
+  failed = json.loads(capsys.readouterr().out)
+  assert not failed['usb_inference_measured'] and failed['threads']['native_screened'] is None
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--test-native-usb'])
+  with pytest.raises(SystemExit):
+    level5.main()
+
+
+def test_native_usb_guarded_deadline(monkeypatch):
+  now = [0]
+  child = SimpleNamespace(start=lambda: now.append(301), is_alive=lambda: False, exitcode=0, join=lambda: None)
+  stopped = []
+  supervisor = SimpleNamespace(available=lambda: 6210568192, RUNTIME_FLOOR=2 << 30, stop_child=stopped.append)
+  monkeypatch.setattr(level5.time, 'monotonic', lambda: now[-1])
+  with pytest.raises(ValueError, match='deadline'):
+    level5.monitor_resident(supervisor, child, lambda: True, lambda: True, native_usb=True)
+  assert stopped == [child]
+
+
+def test_native_usb_no_build_source():
+  src = level5.native_usb_source()
+  assert len(shlex.quote(src).encode()) < 130000
+  for excluded in ('def artifacts(', 'def worker(', 'def resident_trial(', 'def validate(', 'def bench_plan(', 'import tensorrt',
+                   'build_serialized_network', 'def mapped_plan(', 'def client('):
+    assert excluded not in src
+  scope = {}
+  exec(src, scope)
+  assert not scope['READ_POOL_WITH_SUDO']
+  assert scope['DUAL_PATHS'] == level5.NATIVE_PATHS
+  assert scope['RESIDENT_MIN'] == 5632 << 20 and scope['RESIDENT_BUDGET'] == 1536 << 20
+
+
+@pytest.mark.parametrize('fault', ['none', 'engine', 'floor', 'missing', 'gap', 'checksum', 'replay', 'screen', 'drift'])
+def test_native_usb_report(fault):
+  init = 6210568192
+  monitor = dict(initial_available_bytes=init, runtime_floor_bytes=init-level5.RESIDENT_BUDGET, minimum_available_bytes=init-1000000000,
+                 before_worker={'available_bytes': init}, after_worker={'available_bytes': init})
+  report = dict(status='native_usb_measured', frames=281, cases=24, period_ms=50, model_sha256=level5.MODEL, engine_built=False,
+                gpu_inference_measured=False, numerical_equivalence_verified=False, cpu_runtime=dict(arch='aarch64', version='1.23.2'),
+                resident_memory=monitor, minimum_available_bytes=monitor['minimum_available_bytes'], paths={})
+  timings = {}
+  for key in level5.NATIVE_PATHS:
+    stats = dict(copies_verified=280, max_pending=1, secondary_first=3, gap_ms=0 if key == 'transport_pair' else 5,
+                 lane_retrans=[1, 2], both_retrans_intervals=0)
+    report['paths'][key] = dict(request_pair=stats.copy(), service_ms=[8, 9, 10], output_sha256='1'*64)
+    timings[key] = dict(received_sha256='1'*64, response_pair=stats, first_ms=80, first_missed=True, request_bytes=[4000, 5000, 6000],
+                        first_request_bytes=102000, steady_raw=0, misses=0, skipped=0, p99_ms=40, worst_steady_frame=2,
+                        ms={'total': [25, 33, 41], 'encode': [2, 3, 4], 'exchange': [18, 25, 35]},
+                        worst_ms=dict(total=41, encode=2, exchange=35),
+                        trace=dict(first=dict(total_ms=80), worst=dict(frame=2, total_ms=41), slowest=[], late_with_retrans=0, late_outside_service_50ms=0))
+  tested = report['paths']['native_screened']
+  tested.update(static_original=[0]*6, original=[0]*6, original_first_window=0,
+                screen=dict(first_byte_drift=0, selected='arm_chain', fixed_exact=24, photo_exact=24, stages_ms=[[1, 2, 3]]*4))
+  if fault == 'none':
+    result = level5.verify_native_usb(report, timings)
+    assert result['paths']['native_screened']['sample_byte_identical']
+    assert result['paths']['native2']['inference_executed']
+    for key in ('transport_pair', 'transport_spaced'):
+      assert not result['paths'][key]['inference_executed'] and 'original_within_limit' not in result['paths'][key]
+    return
+  if fault == 'engine':
+    report['engine_built'] = True
+  if fault == 'floor':
+    monitor['runtime_floor_bytes'] -= 1
+  if fault == 'missing':
+    timings.pop('transport_spaced')
+  if fault == 'gap':
+    timings['transport_pair']['response_pair']['gap_ms'] = 5
+  if fault == 'checksum':
+    timings['native_screened']['received_sha256'] = '2'*64
+  if fault == 'replay':
+    report['paths']['transport_pair']['output_sha256'] = timings['transport_pair']['received_sha256'] = '2'*64
+  if fault == 'screen':
+    tested['screen']['photo_exact'] = 15
+  if fault == 'drift':
+    tested['screen']['first_byte_drift'] = 16
+  with pytest.raises(ValueError):
+    level5.verify_native_usb(report, timings)
 
 
 if __name__ == '__main__':

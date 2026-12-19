@@ -870,3 +870,23 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 5. sample_checks에서 원본 기준, 연속 기한, 첫 기한을 각각 확인합니다. 서로 다른 경로가 따로 합격해도 종합 통과로 판단하지 않습니다. 6,656MiB 시작 여유, 2GiB 하한, 480초 제한 및 기존 보호 검사를 유지합니다. 실제 카메라, HUD 동시 구동, 주행 승인, 운영 캐시 게시를 활성화하지 않습니다.
 
 당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 Jetlink ORT worker.py(세션별 입출력 이름 연결), transport/tcp.py 및 base.py를 확인했습니다. 파일별 blob은 바로 앞 절과 같습니다. countpia-a/openpilot carrot-sidevision `742fc937e8727151daa511e4ee0f07c1143aa4fd`의 tcp.py도 같은 blob입니다. 기존 NEXO 전송·인증·진단 코드 및 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 queues.py(blob `87095fc02fe557628f18493ac02100295a05e9c2`)와 spec.py(blob `97e6f48449b34fb8527df20ca5cb4b72f4520221`)를 재사용합니다. 외부 코드나 의존성 추가 없이 MIT 고지와 운영 프로토콜을 유지합니다.
+
+## 빌드용 메모리가 부족할 때의 원본 ARM USB 검사
+
+`ede45c11b9c1915ddb511b3116fcd82aed2e445c`의 usb_spaced 실기에서 120초 동안 600회 읽은 MemAvailable은 5,914.70~5,925.71MiB였습니다. 마지막 값은 5,922.86MiB로 빌드 시작 기준 6,656MiB보다 733.14MiB 부족했습니다. 기준에 도달한 표본이 없어 엔진 생성과 USB 추론 모두 시작되지 않았습니다. 이 기록만으로 NvMap의 점유 원인이나 메모리 누수를 확정할 수 없습니다.
+
+차량에서 분리한 정차 시험대에서 다른 연구가 실행 중이지 않을 때 다음 명령으로 검사합니다.
+
+```sh
+python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnected-bench --test-native-usb
+```
+
+- CPU 전용 SSH 코드에는 TensorRT 빌더, 엔진 검색 및 로더를 넣지 않습니다. 운영 모델과 설치 계약, ORT 1.23.2, ARM 실행 그래프와 분할 조각의 SHA를 확인합니다. 네 조각은 봉인한 임시 메모리 파일로만 사용합니다. 커널 설정, 저장장치, 프로세스 상태와 GPU 캐시를 변경하지 않습니다.
+- 기존 빌드 경로의 시작 여유 6,656MiB와 실행 하한 2GiB를 유지합니다. 새 경로에서는 빌드 없는 검사에 사용하던 시작 여유 5,632MiB와 가용 메모리 감소 상한 1,536MiB를 적용합니다. 시작 시점의 실제 MemAvailable에서 1,536MiB를 뺀 값과 기존 하한 중 더 큰 값을 사용합니다. NvMap 페이지를 여유 메모리에 더하지 않습니다. 위 마지막 값으로 시작한다면 실행 하한은 4,386.86MiB입니다.
+- 공유 연구 잠금과 양측 Offroad 검사, 설치·디스크·메모리 감시를 유지합니다. 시작 기준이 부족하면 즉시 중단합니다. 새 CPU 작업은 네 경로 281회씩을 합쳐 최대 300초, 콤마 측 통신은 최대 330초입니다. 기존 보관 엔진 검사의 60초 및 빌드 시험의 480초는 그대로입니다.
+- native2는 원본 CPU 2스레드 추론이며 native_screened는 별도 이력으로 실행한 4·2·6·2스레드 분할 후보 또는 원본 2스레드입니다. 둘 다 두 번째 전송에 5ms 간격을 둡니다. 고정 입력 24개와 연속 사진 앞 24개가 완전히 일치해야 분할 후보를 선택합니다. screen.selected를 확인합니다. native2로 돌아간 경우 오차가 0이어도 분할 성공으로 해석하지 않습니다.
+- 원본 대비 281회 × 2,576개 전체 출력에서 original[0]은 절대 차이 0.005 초과 개수입니다. screen.first_byte_drift는 첫 바이트 불일치 요청이며 0이면 전부 일치합니다. 콤마가 받은 전체 FP16 응답의 해시도 Jetson 측과 대조합니다. 첫 요청과 연속 280회의 기한 초과 및 건너뛴 주기를 분리합니다.
+- transport_pair와 transport_spaced는 같은 사진과 방금 측정한 원본 응답을 사용해 즉시 이중 전송과 5ms 간격 전송을 비교합니다. 모델을 실행하지 않으며 inference_executed가 false입니다. transport_only_spaced_minus_pair와 연결별 재전송은 통신 비교 전용입니다. 이 구간이 50ms 안에 끝나도 외장 AI 20Hz 달성으로 집계하지 않습니다.
+- native_usb_measured는 측정 완료만 표시합니다. 실제 GPU 추론, 카메라, HUD 동시 사용과 주행 승인은 이 시험의 범위 밖입니다. 기존 usb_spaced와 다른 경로이므로 GPU 지연 개선 여부를 직접 비교할 수 없습니다.
+
+당근 원본 carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 Jetlink ORT worker.py와 transport/tcp.py 및 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 queues.py와 spec.py는 앞 절의 동일한 파일을 확인했습니다. countpia-a/openpilot carrot-sidevision `1625f1adffbaa7c692a572e737f1157382b4ae4e`의 tcp.py도 같은 blob입니다. 기존 전송·큐·모델 검증·메모리 감시를 재사용하며 새 외부 라이브러리나 코드 이식 없이 MIT 고지를 유지합니다.
