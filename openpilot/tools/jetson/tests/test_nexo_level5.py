@@ -3213,6 +3213,22 @@ def test_native_usb_report(fault):
           tested['request_pair']['partial_acks'] = invalid
           with pytest.raises(ValueError, match='partial ACK'):
             level5.verify_native_usb(report, timings, **args)
+        tested['request_pair']['partial_acks'] = 0
+        args['middle'] = True
+        with pytest.raises(ValueError, match='Unexpected GPU middle'):
+          level5.verify_native_usb(report, timings, **args)
+        mid = dict(pin=level5.MIDDLE_PIN, checked=192, convs=18, frames=281, graph_replay_equal=True)
+        for bad in (dict(pin='0'*64), dict(checked=191), dict(convs=17), dict(frames=280), dict(graph_replay_equal=False)):
+          tested['cuda_middle'] = mid | bad
+          with pytest.raises(ValueError, match='GPU middle'):
+            level5.verify_native_usb(report, timings, **args)
+        tested['cuda_middle'] = mid
+        timings['native_tuned'].update(reflected_first=False, verified_predictions=0)
+        assert level5.verify_native_usb(report, timings, **args)['gpu_inference_measured']
+        for bad in (True, -1, 280):
+          timings['native_tuned']['verified_predictions'] = bad
+          with pytest.raises(ValueError, match='encoder evidence'):
+            level5.verify_native_usb(report, timings, **args)
         return
       if fault == 'tuned_stem_late':
         args = dict(tuned=True, stem=True, late_gpu=True)
@@ -5071,3 +5087,90 @@ def test_bundle_graph_keeps_intermediate_checks(monkeypatch):
       run(x, [wrong, y], False)
     with pytest.raises(ValueError, match='bundle input'):
       run(y, None, False)
+
+
+def test_jetlink_middle_command(monkeypatch, capsys):
+  opts = dict(tuned=True, stem=True, policy_gpu=True, front_gpu=True, middle=True)
+  with pytest.raises(ValueError, match='requires bundle'):
+    level5.native_usb_source(**opts)
+  opts['bundle'] = True
+  src = level5.native_usb_source(**opts)
+  assert 'build_serialized_network' not in src
+  worker = level5.bundle_source(src)
+  assert len(shlex.quote(worker)) < 130000
+  ns = {}
+  exec(worker, ns)
+  assert ns['JETLINK_MIDDLE'] and ns['JETLINK_BUNDLE'] and ns['MIDDLE_PIN'] == level5.MIDDLE_PIN
+  assert ns['PairedUSB'].FRONT_REPLY_MS == 6 and level5.PairedUSB.FRONT_REPLY_MS == 4
+  assert ns['PairedUSB'].NEXT_REQUEST_MS == 42 and ns['PairedUSB'].REPLY_SILENCE_MS == 4
+  with pytest.raises(ValueError, match='middle source'):
+    ns['middle_parameters']([b'bad'])
+  def client(mode, **kw):
+    assert mode == level5.NATIVE_USB and kw == opts
+    return dict(status='native_usb_measured', gpu_inference_measured=True)
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-middle'])
+  assert level5.main() == 0
+  report = json.loads(capsys.readouterr().out)
+  assert report['trial'] == 'jetlink_cuda_middle' and report['outage_limit_ms'] == 250 and report['request_silence_ms'] == 41
+  assert not any(report[k] for k in ('driving_approved', 'full_gpu_inference', 'engine_built', 'production_cache_published'))
+
+
+def test_middle_exact_encoder(monkeypatch):
+  import numpy as np
+  import zstandard as zstd
+  monkeypatch.setattr(level5, 'USB_BALANCED', True)
+  monkeypatch.setattr(level5, 'JETLINK_MIDDLE', True)
+  enc = level5.StreamEncoder(zstd.ZstdCompressor(level=1))
+  left = np.random.default_rng(42).integers(0, 256, (6, 128, 256), np.uint8)
+  pair = np.stack((left, left[..., ::-1]))
+  state = bytes(level5.RAW_SIZE-level5.IMAGE_SIZE)
+  raw = pair.tobytes()+state
+  packet = enc.initial(raw)
+  assert packet[0] == 7 and len(packet) < len(raw)*.6
+  with level5.usb_decode(strips=True, reuse=False) as legacy, level5.usb_decode(strips=True, reuse=True) as read:
+    with pytest.raises(ValueError, match='temporal block'):
+      legacy(packet, b'')
+    with pytest.raises(ValueError, match='checksum'):
+      read(packet[:1]+bytes([packet[1]^1])+packet[2:], b'')
+    assert read(packet, b'') == raw
+    with pytest.raises(ValueError, match='temporal block'):
+      read(packet, raw[:level5.IMAGE_SIZE])
+    pair[1, 5, 60, 88] ^= 1
+    other = enc.initial(pair.tobytes()+state)
+    assert other[0] != 7 and read(other, b'') == pair.tobytes()+state
+    prior = pair.tobytes()
+    for i in range(4):
+      pair[0] = np.roll(pair[0], 1, axis=2)
+      pair[1] = np.roll(pair[1], -1, axis=1)
+      if i == 3:
+        pair[0, 5, 91, 84] ^= 1
+      image = pair.tobytes()
+      encoded = enc.encode(image, prior, state)
+      assert read(encoded, prior) == image+state
+      assert (encoded[0] == 6) is (i != 3)
+      prior = image
+    assert enc.hits == 2
+
+
+def test_middle_runs_reference_only_during_checks():
+  calls = []
+  def create(path, threads, spin, outputs):
+    calls.append((path, threads, spin, outputs))
+    def run(_, inputs):
+      if path == 'front':
+        return [2, 1]
+      return [3, 4] if path in (0, 2) else [3 if path == 1 else 4]
+    return SimpleNamespace(run=run), list(range(2 if path in (1, 3) else 1)), None
+  seen = []
+  def graph(value, controls, first):
+    seen.append((controls, first))
+    return value
+  region = SimpleNamespace(graph=graph, reference='front', checked=0, frames=0)
+  for _ in range(2):
+    run = level5.middle_runner(region, range(4), create)
+    for i in range(25):
+      assert run(i) == i
+      assert seen[-1] == (None if i == 24 else [1, 2, 3, 4], i == 0)
+  assert region.checked == 192 and region.frames == 50
+  assert [row[1] for row in calls] == [4, 6, 2, 6, 2]*2
