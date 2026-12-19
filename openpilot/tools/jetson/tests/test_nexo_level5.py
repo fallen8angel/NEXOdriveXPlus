@@ -5455,3 +5455,203 @@ def test_soak_request_intake_timer_shares_reserve_quota(monkeypatch, receipt):
   link.paired_receive = receive
   assert level5.bounded_exchange(link, bytes(32), 2, b'current', level5.time.perf_counter_ns())[1] == b'actual'
   assert link.rescue_count == link.silence_copies == 1
+
+
+@pytest.mark.parametrize('result', ['measured', 'missing', 'abort'])
+def test_panel20_cli_and_shipping(monkeypatch, capsys, result):
+  options = dict(tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True, soak=True, panel=True)
+  with pytest.raises(ValueError, match='requires soak'):
+    level5.native_usb_source(panel=True)
+  src = level5.native_usb_source(**options)
+  assert 'build_serialized_network' not in src
+  scope = {}
+  exec(level5.bundle_source(src), scope)
+  assert scope['JETLINK_PANEL'] and scope['JETLINK_SOAK'] and scope['usb_count'](True) == 6000
+  assert all(k in scope for k in ('diagnostic_hud', 'run_panel_clock', 'panel_session', 'panel_picture', 'PanelClock'))
+  assert 'def diagnostic_hud(' not in level5.native_usb_source(**dict(options, panel=False))
+  def trial(mode, **kw):
+    assert mode == level5.NATIVE_USB and kw == options
+    if result == 'abort':
+      raise RuntimeError('guard lost')
+    return dict(status='native_usb_measured', diagnostic_panel=dict(simultaneous_pass=result == 'measured'))
+  monkeypatch.setattr(level5, 'client', trial)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-panel20'])
+  assert level5.main() == int(result != 'measured')
+  data = json.loads(capsys.readouterr().out)
+  assert data['diagnostic_only'] and data['trial'] == 'jetlink_panel20'
+  assert data['outage_limit_ms'] == 250 and data['steady_frames'] == 6000
+  assert not any(data[k] for k in ('physical_hud_verified', 'hud_concurrency_verified', 'driving_approved', 'production_cache_published'))
+
+
+def panel20_idle():
+  return dict(params=dict(IsOnroad='MA==', ClusterHudDebug='MA=='), hud_ncm_session='a'*32)
+
+
+@pytest.mark.parametrize('mode', ['stale', 'unknown', 'onroad', 'debug', 'missing', 'invalid', 'live', 'no_boot', 'busy', 'unsupported'])
+def test_panel20_respects_owners(monkeypatch, tmp_path, mode):
+  from contextlib import contextmanager
+  from openpilot.tools.jetson import boot_display, display_owner, snapshot, state
+  sample = panel20_idle()
+  if mode == 'unknown':
+    del sample['params']['IsOnroad']
+  if mode == 'onroad':
+    sample['params']['IsOnroad'] = 'MQ=='
+  if mode == 'debug':
+    sample['params']['ClusterHudDebug'] = 'MQ=='
+  if mode == 'missing':
+    sample.pop('hud_ncm_session')
+  if mode == 'invalid':
+    sample['params']['IsOnroad'] = '?'
+  opened = []
+  @contextmanager
+  def owner(**kwargs):
+    assert mode == 'busy' and kwargs['hud']
+    opened.append('intent')
+    yield False
+  monkeypatch.setattr(snapshot, 'read_snapshot', lambda: None if mode == 'stale' else sample)
+  monkeypatch.setattr(display_owner, 'hud_requested', lambda: mode == 'live')
+  monkeypatch.setattr(display_owner, 'panel_owner', owner)
+  monkeypatch.setattr(display_owner, 'DIRECTORY', tmp_path)
+  tmp_path.chmod(0o700)
+  monkeypatch.setattr(state, 'read_fresh', lambda path, *_: {'updated': 1} if path.name == 'boot-panel-write.json' and mode != 'no_boot' else None)
+  monkeypatch.setattr(boot_display, 'prepare', lambda: None)
+  monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: SimpleNamespace(stdout=b'avi libx264'))
+  monkeypatch.setitem(sys.modules, 'cluster_usb_display', SimpleNamespace(find_supported_usb_product=lambda n: n if mode == 'busy' else None))
+  monkeypatch.setitem(sys.modules, 'cluster_h264_pipeline', SimpleNamespace(H264UsbPipeline=object))
+  with level5.diagnostic_hud() as evidence:
+    assert not level5.panel_score(evidence, 300, True)['simultaneous_pass']
+  assert opened == (['intent'] if mode == 'busy' else [])
+
+
+@pytest.mark.parametrize('case', ['ok', 'slip', 'late', 'missing', 'short', 'skipped', 'ai_failed', 'forged'])
+def test_panel20_completed_writes(case):
+  clock = level5.PanelClock()
+  clock.start, clock.end = 0, 300_000_000_000
+  clock.rows = [(t, t+10_000_000) for t in range(0, clock.end, 50_000_000)]
+  if case == 'slip':
+    del clock.rows[300:304]
+  if case == 'late':
+    clock.rows[99] = (clock.rows[99][0], 5_000_000_001)
+  if case == 'skipped':
+    clock.missing += 1
+  if case == 'missing':
+    clock.rows.clear()
+    with pytest.raises(ValueError, match='No completed'):
+      clock.summary()
+    return
+  data = clock.summary()
+  if case in ('short', 'forged'):
+    if case == 'short':
+      data['duration_ns'] -= 1_000_000_000
+    else:
+      data['writes'] = True
+    with pytest.raises(ValueError, match='Invalid panel timing'):
+      level5.panel_score(data, 300., True)
+    return
+  proof = level5.panel_score(data, 300., case != 'ai_failed')
+  assert proof['writes_20fps'] is (case in ('ok', 'ai_failed'))
+  assert proof['simultaneous_pass'] is (case == 'ok')
+
+
+@pytest.mark.parametrize('mode', ['reflected', 'independent', 'bad_lane', 'missing'])
+def test_panel20_triple_opening(monkeypatch, mode):
+  from socket import socketpair
+  import time
+  import numpy as np
+  import zstandard as zstd
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  monkeypatch.setattr(level5, 'JETLINK_PANEL', True)
+  monkeypatch.setattr(level5, 'JETLINK_SOAK', True)
+  monkeypatch.setattr(level5, 'JETLINK_MIDDLE', True)
+  monkeypatch.setattr(level5, 'USB_BALANCED', True)
+  monkeypatch.setattr(level5, 'JETLINK_FUSED', True)
+  enc = level5.StreamEncoder(level5.StripCompressor(zstd.ZstdCompressor(level=1), None))
+  x = np.random.default_rng(79).integers(0, 16, (6, 128, 256), np.uint8)
+  raw = np.stack((x, x if mode == 'independent' else x[..., ::-1])).tobytes()
+  state = os.urandom(level5.RAW_SIZE-level5.IMAGE_SIZE)
+  payload = enc.initial(raw, state, pipeline=True, three_way=True)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    tx = level5.PairedUSB((a, c), 2, reserve=e, duplex=True, recovery=True)
+    rx = level5.PairedUSB((b, d), 2, reserve=f, duplex=True, recovery=True, receive_reserve=True)
+    tx.split_first = True
+    key = os.urandom(32)
+    if mode == 'missing':
+      with pytest.raises(ValueError, match='Expired split reception'):
+        level5.split_receive([b, d, f], key, Msg.INFER_REQ, level5.RAW_SIZE+5, time.monotonic()-1)
+      return
+    tx.paired_send(key, Msg.INFER_REQ, 1, payload, until=time.monotonic()+1)
+    assert len(tx.last_send['first_lanes']) == 3 and tx.rescue_count == 0
+    if mode == 'bad_lane':
+      rx.links, rx.reserve = (b, f), d
+      with pytest.raises(ValueError, match='authentication'):
+        rx.paired_receive(key, Msg.INFER_REQ, 1, level5.RAW_SIZE+5)
+      return
+    packet = rx.paired_receive(key, Msg.INFER_REQ, 1, level5.RAW_SIZE+5)
+    with level5.usb_decode(strips=True, reuse=True) as read:
+      assert read(packet, b'') == raw+state
+    level5.send_intake(rx, key, Msg.INFER_RESP, 2)
+    assert tx.read_reserve(key, Msg.INFER_RESP, 2) is None and tx.receipts == 1
+
+
+@pytest.mark.parametrize('after', [0., .008, .019])
+def test_panel20_intake_budget(monkeypatch, after):
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
+  link = level5.PairedUSB(lanes[:2], 1, reserve=lanes[2], duplex=True, recovery=True)
+  link.three_way = link.intake = True
+  link.REQUEST_SILENCE_MS = 36
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=0)]*2)
+  def sent(secret, kind, seq, payload, *, until):
+    link.request_started = (seq, until-.25+after)
+  def receive(secret, kind, seq, maximum, *, until, observations):
+    assert kind == Msg.INFER_RESP
+    due = round(250-(until-observations[0][0])*1000)
+    assert due == min(20, max(14, round(after*1000)+10))
+    return b'response'
+  link.paired_send, link.paired_receive = sent, receive
+  assert level5.bounded_exchange(link, bytes(32), 2, b'test', level5.time.perf_counter_ns())[1] == b'response'
+
+
+def test_panel20_resident_report_preserves_pipe_budget(monkeypatch):
+  import zlib
+  from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
+  record = dict(status='native_usb_measured', paths={'native_tuned': {'panel20': {'state': 'measured'}}},
+                trace='12345678'*600)
+  sent = []
+  monkeypatch.setattr(level5, 'JETLINK_PANEL', True)
+  monkeypatch.setattr(supervisor, 'child_session', lambda _: None)
+  monkeypatch.setattr(level5, 'USB_READY', None, raising=False)
+  monkeypatch.setattr(level5, 'os', SimpleNamespace(dup=lambda _: 11, dup2=lambda *_: None, nice=lambda _: None, environ={}))
+  monkeypatch.setattr(level5, 'native_usb_trial', lambda *_: record)
+  out = SimpleNamespace(send_bytes=sent.append)
+  level5.resident_worker(1, None, out, level5.NATIVE_USB)
+  assert len(sent) == 1 and len(sent[0]) <= 4092
+  assert json.loads(zlib.decompress(sent[0])) == record
+  record['trace'] *= 2
+  with pytest.raises(ValueError, match='Oversized panel report'):
+    level5.resident_worker(1, None, out, level5.NATIVE_USB)
+  assert len(sent) == 1
+
+
+def test_panel20_guard_lost_during_render():
+  from collections import deque
+  import time
+  clock = level5.PanelClock()
+  clock.pending = deque()
+  events = []
+  def check():
+    if events:
+      raise ValueError('NCM display owner changed')
+  def submit(*args):
+    events.append('write')
+    clock.rows.append((clock.pending.popleft(), time.monotonic_ns()))
+  pipe = SimpleNamespace(width=462, height=1920, submit_rgba=submit, check_error=lambda: None)
+  with pytest.raises(RuntimeError, match='Diagnostic HUD stopped'):
+    with level5.run_panel_clock(clock, pipe, {}, lambda *_: None, check):
+      deadline = time.monotonic()+2.
+      while time.monotonic() < deadline:
+        time.sleep(.01)
+        clock.check()
+  assert events == ['write']

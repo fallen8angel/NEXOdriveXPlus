@@ -48,6 +48,7 @@ JETLINK_BUNDLE = False
 JETLINK_MIDDLE = False
 JETLINK_FUSED = False
 JETLINK_SOAK = False
+JETLINK_PANEL = False
 SOAK_FRAMES = 6000
 INTAKE_MS = 14
 MIDDLE_SILENCE_MS = 41
@@ -2280,7 +2281,13 @@ def watch(release, config, config_bytes, lock, compare=False):
       else:
         monitor = supervisor.supervise(child, check, supervisor.available, disk_ok, MODEL, TRIAL, timeout=480)
       require(check() and rx.poll(1), 'Offroad check or result unavailable')
-      result = json.loads(rx.recv_bytes(4096))
+      data = rx.recv_bytes(4096)
+      if JETLINK_PANEL:
+        import zlib
+        decoder = zlib.decompressobj()
+        data = decoder.decompress(data, 8193)
+        require(decoder.eof and not decoder.unused_data and len(data) <= 8192, 'Invalid panel report')
+      result = json.loads(data)
     finally:
       require(lease.close(), 'Offroad monitor did not close')
       if refresh_error is not None:
@@ -2869,6 +2876,10 @@ def resident_worker(parent, release, out, mode):
     if 'mapped_replay' in progress:
       report['mapped_replay'] = progress['mapped_replay']
   payload = json.dumps(report, allow_nan=False, separators=(',', ':')).encode()
+  if JETLINK_PANEL:
+    import zlib
+    require(len(payload) <= 8192, 'Oversized panel report')
+    payload = zlib.compress(payload)
   require(len(payload) <= 4092, 'Oversized resident report')
   out.send_bytes(payload)
 
@@ -3378,7 +3389,9 @@ class PairedUSB:
     self.recovery = recovery
     self.split_first = JETLINK_FUSED and recovery and receive_reserve
     self.intake = JETLINK_SOAK and recovery
+    self.three_way = JETLINK_PANEL and recovery
     self.receipts, self.last_intake = 0, 1
+    self.intake_retries = 0
     self.quick_ack = recovery
     self.ack_hints = self.followups = self.followup_seq = self.recheck_copies = 0
     self.outq_copies = self.fast_outq = self.queue_seq = 0
@@ -3619,7 +3632,8 @@ class PairedUSB:
       timeout = 2 if until is None else until-time.monotonic()
       require(timeout > 0, 'Expired before initial reply')
       if self.split_first and self.receive_reserve:
-        return split_receive(self.links, secret, kind, maximum, time.monotonic()+timeout)
+        links = (*self.links, self.reserve) if self.three_way else self.links
+        return split_receive(links, secret, kind, maximum, time.monotonic()+timeout)
       return usb_receive(self.links[0], secret, kind, seq, maximum, timeout=timeout)
     require(seq == self.next_frame and seq <= self.count+2, 'Invalid paired sequence')
     final = seq == self.count+2
@@ -3804,7 +3818,7 @@ class PairedUSB:
 
 class OpeningBlocks:
   """One lossless Zstd frame. Queue a complete first block before compressing the remaining rows."""
-  def __init__(self, raw, state, compressor):
+  def __init__(self, raw, state, compressor, *, three_way=False):
     import numpy as np
     import zlib
     import zstandard as zstd
@@ -3815,10 +3829,11 @@ class OpeningBlocks:
     planes[2] -= planes[0]
     planes[1] -= planes[0]
     rows = planes.reshape(-1, 256)
-    self.tail = memoryview(data)[320*256:]
-    self.rows = rows[320:]
+    cut = 206 if three_way else 320
+    self.tail = memoryview(data)[cut*256:]
+    self.rows = rows[cut:]
     self.ctx = compressor.compressobj(size=len(data))
-    head = rows[:320]
+    head = rows[:cut]
     np.subtract(head[:, 1:], head[:, :-1], out=head[:, 1:])
     crc = zlib.crc32(state, zlib.crc32(raw))
     self.first = b'\x07'+crc.to_bytes(4, 'little')+self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
@@ -3830,23 +3845,21 @@ class OpeningBlocks:
 
 
 def split_send(link, secret, kind, payload, until):
-  """Use both TCP windows for the large first request. The reserve stays independent."""
+  """Use independent initial windows. Sequence and authentication domains are separate from retries."""
   streamed = isinstance(payload, OpeningBlocks)
   require(until is not None and (streamed or 5 < len(payload) <= RAW_SIZE+5), 'Invalid split request')
   sizes = []
   extra_ns = 0
-  if not streamed:
-    mid = len(payload)//2
-  for j, lane in enumerate(link.links):
-    if streamed and j:
+  links = (*link.links, link.reserve) if getattr(link, 'three_way', False) else link.links
+  pieces = [payload.first] if streamed else [payload[j*len(payload)//len(links):(j+1)*len(payload)//len(links)] for j in range(len(links))]
+  for j, lane in enumerate(links):
+    if streamed and j == 1:
       started = time.perf_counter_ns()
-      piece = payload.finish()
+      tail = payload.finish()
+      require(len(payload.first)+len(tail) <= RAW_SIZE+5, 'Oversized opening')
+      pieces.extend((tail[:len(tail)//2], tail[len(tail)//2:]) if len(links) == 3 else (tail,))
       extra_ns = time.perf_counter_ns()-started
-      require(len(payload.first)+len(piece) <= RAW_SIZE+5, 'Oversized opening')
-    elif streamed:
-      piece = payload.first
-    else:
-      piece = payload[mid:] if j else payload[:mid]
+    piece = pieces[j]
     require(0 < len(piece) <= (RAW_SIZE+5+j)//2, 'Oversized split piece')
     remaining = until-time.monotonic()
     require(remaining > 0, 'Expired split request')
@@ -3861,6 +3874,11 @@ def split_receive(links, secret, kind, maximum, deadline):
     remaining = deadline-time.monotonic()
     require(remaining > 0, 'Expired split reception')
     pieces.append(usb_receive(lane, secret+b'first'+bytes([j]), kind, 1, (maximum+j)//2, timeout=remaining))
+  if len(pieces) == 3:
+    a, b, c = pieces
+    require(JETLINK_PANEL and len(c)-len(b) in (0, 1) and 5 < len(a)+len(b)+len(c) <= maximum
+            and (a[:1] == b'\x07' or max(map(len, pieces))-min(map(len, pieces)) <= 1), 'Invalid triple split')
+    return a+b+c
   a, b = pieces
   require(((JETLINK_SOAK and a[:1] == b'\x07') or len(b)-len(a) in (0, 1)) and 5 < len(a)+len(b) <= maximum, 'Invalid split lengths')
   return a+b
@@ -4025,7 +4043,7 @@ class StreamEncoder:
     self.matches = np.empty(IMAGE_SIZE//2, np.bool_)
     self.hits = 0
 
-  def initial(self, raw, state=None, *, pipeline=False):
+  def initial(self, raw, state=None, *, pipeline=False, three_way=False):
     import numpy as np
     import zlib
     separate = state is not None
@@ -4036,7 +4054,7 @@ class StreamEncoder:
       return motion_encode(bytes(raw)+state if separate else raw, b'', self.compressor, strips=True)
     if pipeline:
       require(separate, 'Opening needs separate state')
-      return OpeningBlocks(raw, state, self.compressor.fast)
+      return OpeningBlocks(raw, state, self.compressor.fast, three_way=three_way)
     data = bytearray(raw[:IMAGE_SIZE//2])
     data.extend(state if separate else raw[IMAGE_SIZE:])
     rows = np.frombuffer(data, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
@@ -4317,8 +4335,9 @@ class HudWindow:
       require(isinstance(link, dict) and link.get('state') == 'connected' and link.get('hello_complete') is True
               and link.get('transport') == 'ncm-tcp' and fresh(link.get('updated'), 1.)
               and fresh(link.get('last_hud_rx'), .5), 'hud_link_stale')
-      require(isinstance(panel, dict) and fresh(panel.get('updated'), 1.25) and panel.get('display_mode') == 'vehicle'
-              and panel.get('output_final_chunk') is True, 'hud_not_streaming')
+      require(isinstance(panel, dict) and fresh(panel.get('updated'), 1.25), 'hud_status_missing_or_stale')
+      require(panel.get('display_mode') == 'vehicle', 'hud_not_vehicle')
+      require(panel.get('output_final_chunk') is True, 'hud_not_final_chunk')
       trace = panel['hud_pipeline_trace']
       stamp = panel['last_panel_send_mono']
       require(fresh(stamp, 1.25) and stamp == panel['updated'] == trace['updated'] == trace['last_vehicle_write_mono']
@@ -4381,6 +4400,221 @@ def soak_verdict(path, count):
               hud_20fps_writes=hud, simultaneous_pass=ai and hud, physical_hud_verified=False)
 
 
+def panel_session(snapshot):
+  """Only an idle, fresh, Offroad NCM snapshot can lend the standby display."""
+  import base64
+  from openpilot.tools.jetson.hud import hud_requested
+  require(isinstance(snapshot, dict) and isinstance(snapshot.get('params'), dict), 'missing_snapshot')
+  params = snapshot['params']
+  require(base64.b64decode(params.get('IsOnroad', ''), validate=True) in (b'0', b'False')
+          and base64.b64decode(params.get('ClusterHudDebug', ''), validate=True) in (b'', b'0', b'False')
+          and not hud_requested(snapshot), 'display_requested_or_unknown')
+  session = snapshot.get('hud_ncm_session')
+  require(isinstance(session, str) and len(session) == 32, 'no_ncm_session')
+  return session
+
+
+class PanelClock:
+  """Record only completed access units, with a deadline for every submitted test frame."""
+  def __init__(self):
+    self.rows = []
+    self.missing = 0
+    self.start = self.end = None
+    self.frame = 0
+
+  def summary(self):
+    period = 50_000_000
+    require(self.end > self.start, 'Missing HUD timing window')
+    rows = [(at, done) for at, done in self.rows if self.start <= done <= self.end]
+    require(rows and all(done >= at for at, done in rows), 'No completed diagnostic HUD writes')
+    gaps = [b-a for a, b in zip([self.start]+[v for _, v in rows], [v for _, v in rows]+[self.end], strict=True)]
+    require(min(gaps) >= 0, 'Invalid HUD write order')
+    return dict(state='measured', writes=len(rows), duration_ns=self.end-self.start, max_gap_ns=max(gaps),
+                missed=sum(done-at > period for at, done in rows), skipped=self.missing,
+                peak_ns=max(done-at for at, done in rows))
+
+
+def panel_score(row, elapsed, exact):
+  require(isinstance(row, dict), 'Missing diagnostic panel report')
+  if row.get('state') != 'measured':
+    require(row.get('state') in ('no_standby', 'active_renderer', 'missing_snapshot', 'display_requested_or_unknown',
+                                 'no_ncm_session', 'no_lease', 'unsupported_panel', 'invalid_snapshot', 'missing_adapter', 'missing_ffmpeg'),
+            'Unknown diagnostic panel status')
+    return dict(state=row['state'], write_fps=None, writes_20fps=False, simultaneous_pass=False)
+  duration, writes, gap, late, skipped, peak = (row[k] for k in ('duration_ns', 'writes', 'max_gap_ns', 'missed', 'skipped', 'peak_ns'))
+  require(all(type(n) is int and 0 <= n < 2**60 for n in (duration, writes, gap, late, skipped, peak))
+          and abs(duration*1e-9-elapsed) < .5 and 0 < gap <= duration and 0 < peak and 0 <= late <= writes
+          and (peak > 50_000_000) == bool(late) and writes > 0 and gap*(writes+1) >= duration, 'Invalid panel timing')
+  passed = not late and not skipped and gap <= 100_000_000 and abs(writes*50_000_000-duration) <= 50_000_000
+  return dict(state='measured', write_fps=round(writes*1e9/duration, 4), writes_20fps=passed,
+              simultaneous_pass=passed and exact is True)
+
+
+def panel_picture(width, height, mirror):
+  """Offroad status only. No vehicle pixels, signals, predictions or changes to Params."""
+  from PIL import Image, ImageDraw, ImageFont
+  from openpilot.tools.jetson.boot_display import panel_frame
+  face = str(ROOT / 'current/openpilot/selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf')
+  font = ImageFont.truetype(face, 40)
+  canvas = Image.new('RGB', (width, height), '#101821')
+  draw = ImageDraw.Draw(canvas)
+  draw.text((64, 46), 'NEXO FE    /    JETLINK USB    /    OFFROAD', font=font, fill='#65d7bb')
+  draw.text((64, 134), 'AI 추론 및 HUD 동시 전송 시험 중', font=font, fill='white')
+  draw.text((64, 213), '주행 불가    ·    진단 전용 화면', font=font, fill='#ffbf75')
+  draw.rectangle((64, 334, width-65, 365), fill='#26394a')
+  import numpy as np
+  pixels = np.array(panel_frame(canvas, mirror).convert('RGBA'))
+  view = memoryview(pixels).cast('B')
+  # Portrait upload. Reuse the buffer once FFmpeg's synchronous stdin write has consumed it.
+  bar = pixels[64:width-64, height-366:height-334, :3]
+  if not mirror & 1:
+    bar = bar[::-1]
+  def render(tick, frame):
+    y = round(len(bar)*min(frame, SOAK_FRAMES)/SOAK_FRAMES)
+    bar[:y] = (101, 215, 187)
+    bar[y:] = (38, 57, 74)
+    mark = (tick*12)%(len(bar)-15)
+    bar[mark:mark+15] = 255
+    return view
+  return render
+
+
+@contextmanager
+def run_panel_clock(clock, pipeline, timing, render, check):
+  import threading
+  stop, ready = threading.Event(), threading.Event()
+  errors = []
+  def drive():
+    try:
+      period = 50_000_000
+      due = time.monotonic_ns()
+      tick = 0
+      while not stop.wait(max(0., (due-time.monotonic_ns())*1e-9)):
+        check()
+        now = time.monotonic_ns()
+        lost = max(0, (now-due)//period)
+        if clock.start is not None and clock.end is None:
+          clock.missing += lost
+        due += lost*period
+        timing.update(capture_mono=due*1e-9, display_mode='bench')
+        clock.pending.append(due)
+        pipeline.submit_rgba(render(tick, clock.frame), pipeline.width, pipeline.height)
+        require(not timing.get('encoder_queue_skips') and len(clock.pending) <= 4, 'HUD encoder backlog')
+        if clock.rows:
+          require(now-clock.rows[-1][1] < 250_000_000, 'HUD output stalled')
+          ready.set()
+        tick += 1
+        due += period
+    except Exception as exc:
+      errors.append(exc)
+      ready.set()
+  def healthy():
+    if errors:
+      raise RuntimeError('Diagnostic HUD stopped') from errors[0]
+    pipeline.check_error()
+    require(clock.rows and time.monotonic_ns()-clock.rows[-1][1] < 250_000_000, 'No current panel write')
+  thread = threading.Thread(target=drive, daemon=True)
+  thread.start()
+  try:
+    require(ready.wait(4), 'HUD startup timeout')
+    healthy()
+    clock.check = healthy
+    yield clock
+    healthy()
+  finally:
+    stop.set()
+    thread.join(1)
+    require(not thread.is_alive(), 'HUD submit did not stop')
+
+
+@contextmanager
+def diagnostic_hud():
+  """Temporary protected standby lease, only for the explicit detached-panel test."""
+  from collections import deque
+  from contextlib import ExitStack
+  from openpilot.tools.jetson.state import RUNTIME, read_fresh
+  try:
+    from openpilot.tools.jetson import display_owner, boot_display, hud_encoder
+    from openpilot.tools.jetson.snapshot import read_snapshot
+    session = panel_session(read_snapshot())
+  except ImportError:
+    yield dict(state='missing_adapter')
+    return
+  except (ValueError, TypeError) as exc:
+    reason = str(exc)
+    yield dict(state=reason if reason in ('missing_snapshot', 'display_requested_or_unknown', 'no_ncm_session') else 'invalid_snapshot')
+    return
+  if display_owner.hud_requested() or read_fresh(RUNTIME / 'hud-status.json', 2):
+    yield dict(state='active_renderer')
+    return
+  import subprocess
+  try:
+    muxers = subprocess.run(['/usr/bin/ffmpeg', '-hide_banner', '-muxers'], capture_output=True, timeout=4, check=True)
+    encoders = subprocess.run(['/usr/bin/ffmpeg', '-hide_banner', '-encoders'], capture_output=True, timeout=4, check=True)
+    if b'avi' not in muxers.stdout.split() or b'libx264' not in encoders.stdout.split():
+      raise ValueError('Missing AVI or libx264')
+  except (ValueError, OSError, subprocess.SubprocessError):
+    yield dict(state='missing_ffmpeg')
+    return
+  directory = display_owner.DIRECTORY
+  if (not read_fresh(RUNTIME / 'boot-panel-write.json', 8.) or directory.is_symlink() or not directory.is_dir()
+      or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077):
+    yield dict(state='no_standby')
+    return
+
+  def check():
+    require(panel_session(read_snapshot()) == session, 'NCM display owner changed')
+  clock = PanelClock()
+  clock.pending = deque()
+  timing = {}
+  with ExitStack() as stack:
+    # Reuse the protected boot path, including the no-reset panel adapter and RAM bus lock.
+    boot_display.prepare()
+    import cluster_usb_display as usb
+    from cluster_h264_pipeline import H264UsbPipeline
+    if usb.find_supported_usb_product(0x0092) != 0x0092:
+      yield dict(state='unsupported_panel')
+      return
+    check()
+    if not stack.enter_context(display_owner.panel_owner(hud=True, timeout=4.)):
+      yield dict(state='no_lease')
+      return
+    check()
+    stack.callback(setattr, usb, '_set_cluster_hud_connected', usb._set_cluster_hud_connected)
+    usb._set_cluster_hud_connected = lambda _: None  # Same private diagnostic policy as Carrot boot_display.
+    class Panel(usb.TuringUsbDisplay):
+      def _reset_and_reconnect(self):
+        raise RuntimeError('Diagnostic USB reset prohibited')
+
+      def close(self):
+        self._disconnected = True  # Preserve the last status until the normal boot display resumes.
+        super().close()
+
+    class Pipeline(hud_encoder.pipeline_class(H264UsbPipeline, timing)):
+      def _hud_access_unit(self, raw):
+        check()
+        super()._hud_access_unit(raw)
+        require(timing.get('output_final_chunk') is True and timing.get('last_encoded_mode') == 'bench', 'Missing final panel chunk')
+        clock.rows.append((clock.pending.popleft(), time.monotonic_ns()))
+
+    panel = Panel(brightness=65, display_fps=20, expected_product_id=0x0092)
+    stack.callback(panel.close)
+    panel.open()
+    width, height = panel.landscape_width, panel.landscape_height
+    require(width == 1920 and height in (462, 480), 'Unsupported diagnostic size')
+    snapshot = read_snapshot()
+    check()
+    import base64
+    mirror = int(base64.b64decode(snapshot['params'].get('ClusterHudMirror', ''), validate=True) or b'0')
+    render = panel_picture(width, height, mirror)
+    pipe = Pipeline(panel, height, width, 1, 20, '2333k', 1, 'ffmpeg', '', '/usr/bin/ffmpeg', 'libx264',
+                    '', 'nv12', 0, 'vbr-cfr', False, 0, False, False, '', False, ffmpeg_threads=1)
+    stack.callback(pipe.close)
+    check()
+    pipe.start()
+    yield stack.enter_context(run_panel_clock(clock, pipe, timing, render, check))
+
+
 def send_intake(link, secret, kind, seq):
   # A four-byte authenticated frame number carries no model output and cannot complete a request.
   require(link.intake and link.receive_reserve and link.last_intake < seq <= link.count+1, 'Invalid intake')
@@ -4396,6 +4630,7 @@ def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False):
   prior = b''
   keep = not frames
   hud = HudWindow() if JETLINK_SOAK and delta_replies else None
+  active = getattr(link, 'panel_clock', None)
   if USB_BRIDGE:
     initial_tx = tcp_retrans(link)
   hidden = np.zeros(512, np.float32)
@@ -4433,6 +4668,13 @@ def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False):
     usb_send(link, secret, Msg.INFER_RESP, i+1, response)
     # Exclude the deliberate second write delay from service, but never from the client deadline.
     durations.append((service_ns if USB_SPACED else time.perf_counter_ns()-start)*1e-6)
+    if active is not None:
+      if i == 0:
+        active.start = time.monotonic_ns()
+      if i == count:
+        active.end = time.monotonic_ns()
+      active.frame = i
+      active.check()
     if hud and i % 5 == 0:
       hud.observe()
       if i == count:
@@ -5011,9 +5253,14 @@ def bounded_exchange(link, secret, seq, payload, scheduled):
                 timers.insert(0, (early, lambda: link.early_queue(secret, Msg.INFER_REQ, seq, payload, until)))
           if getattr(link, 'intake', False):
             def check_intake():
-              if link.last_intake < seq:
+              if link.last_intake < seq and link.last_aux_sent < seq:
                 link.silence_copy(secret, Msg.INFER_REQ, seq, payload, until)
-            timers.append((until-(OUTAGE_MS-INTAKE_MS)*.001, check_intake))
+                link.intake_retries += 1
+            due = until-(OUTAGE_MS-INTAKE_MS)*.001
+            if link.three_way:
+              # Encoding and guard time are not time on the wire. Still leave 30 ms for recovery.
+              due = min(until-(OUTAGE_MS-20)*.001, max(due, link.request_started[1]+.010))
+            timers.append((due, check_intake))
             timers.sort(key=lambda item: item[0])
     written = time.perf_counter_ns()
     phase = 'reply'
@@ -5085,7 +5332,7 @@ class StripCompressor:
     from openpilot.selfdrive.modeld.jetlink import protocol as wire
     result = self.fast.compress(data)
     # Initial and nonzero-residual packets use the full input, never the slower encoder.
-    if self.target is None or len(data) > RAW_SIZE-IMAGE_SIZE+sum(strip_sizes(b'\0\0')):
+    if self.dense is None or len(data) > RAW_SIZE-IMAGE_SIZE+sum(strip_sizes(b'\0\0')):
       return result
     def length(body):
       size = wire.HEADER_SIZE + 32 + 5 + 2 + len(body)  # authentication, kind/CRC, two vectors
@@ -5132,6 +5379,11 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if bounded:
       compressor = StripCompressor(compressor, request_mss(link))
   require(not middle or (candidate and bounded and balanced and bridge and reuse_motion), 'Invalid middle stream')
+  accelerated = middle and getattr(link, 'three_way', False)
+  if accelerated:
+    # Keep all pixel checks and CRCs. No level-16 re-encoding in the 50 ms slot.
+    compressor.dense = None
+    enc_samples = []
   encoder = StreamEncoder(compressor) if middle else None
   split = middle and link.split_first
   if split:
@@ -5161,10 +5413,12 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     awake = time.perf_counter_ns()
     guard()
     start = time.perf_counter_ns()
+    if accelerated:
+      cpu_start = time.thread_time_ns()
     packed = usb_controls(i, hidden)
     if split and not i:
       image_bytes = memoryview(np.ascontiguousarray(image)).cast('B').toreadonly()
-      payload = encoder.initial(image_bytes, bridge_state(packed), pipeline=link.intake)
+      payload = encoder.initial(image_bytes, bridge_state(packed), pipeline=link.intake, three_way=link.three_way)
       reflected = isinstance(payload, OpeningBlocks) or payload[0] == 7
     elif bounded and i:
       # photo_frame owns a fresh pair. Retain it through the next overlap check without two full-image copies.
@@ -5180,6 +5434,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       else:
         payload = motion_encode(raw, prior, compressor, prediction, strips=bounded) if balanced else usb_encode(raw, prior)
     sent = time.perf_counter_ns()
+    if accelerated and i:
+      enc_samples.append((sent-start, time.thread_time_ns()-cpu_start, i, len(payload)))
     if journal is not None:
       journal['in_flight'] = dict(frame=i, wake_ms=round((awake-scheduled)*1e-6, 6), guard_ms=round((start-awake)*1e-6, 6),
                                   encode_ms=round((sent-start)*1e-6, 6), request_payload_bytes=None if isinstance(payload, OpeningBlocks) else len(payload))
@@ -5260,6 +5516,10 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
   result = dict(first_ms=round(cold*1e-6, 6), first_missed=cold > period, misses=misses, skipped=skipped,
                 request_bytes=timing_summary(sizes, count=count),
                 ms={k: timing_summary(v, count=count) for k, v in times.items()})
+  if accelerated:
+    result['peak_encodes'] = [dict(frame=i, payload_bytes=n, wall_ms=wall*1e-6, thread_ms=cpu*1e-6)
+                              for wall, cpu, i, n in sorted(enc_samples, reverse=True)[:5]]
+    result['intake_retries'] = link.intake_retries
   if encoder:
     result.update(verified_predictions=encoder.hits, reflected_first=reflected)
     if split:
@@ -5343,7 +5603,7 @@ def gadget_delta(before, after):
 
 
 def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=False, spaced=False, native=False, folded=False,
-                 tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False):
+                 tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
   from contextlib import ExitStack
   paths = SPACED_PATHS if spaced else PAIRED_PATHS if paired else BRIDGE_PATHS if bridge else BALANCED_PATHS if balanced else USB_PATHS
   if native:
@@ -5383,7 +5643,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           proof = result['paths']['native_tuned']['screen']
           require(all(selection[k] == proof[k] for k in ('scores', 'rematch', 'schedule_index')), 'Changed schedule evidence')
         return verify_native_usb(result, timings, folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu,
-                                 policy_gpu=policy_gpu, front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak)
+                                 policy_gpu=policy_gpu, front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak, panel=panel)
       return verify_usb(result, timings, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
     parts = line.split()
     line.clear()
@@ -5428,6 +5688,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
       if middle and candidate:
         link.split_first = fused
         link.intake = soak
+        link.three_way = panel
         link.REQUEST_SILENCE_MS = FUSED_SILENCE_MS if fused else MIDDLE_SILENCE_MS
       journal = {} if tuned else None
       try:
@@ -5465,7 +5726,9 @@ def verify_usb_timing(k, path, data, count, *, balanced, bridge, paired, spaced)
           and (data['ms']['total'][2] > 50) == bool(data['misses']) == bool(data['skipped']), 'Invalid USB deadlines')
   if balanced:
     worst = data['worst_ms']
-    require(0 < data['first_request_bytes'] <= RAW_SIZE+(135 if 'first_lanes' in data else 70) and 0 <= data['steady_raw'] <= count
+    lanes = data.get('first_lanes')
+    overhead = 200 if isinstance(lanes, list) and len(lanes) == 3 else 135 if 'first_lanes' in data else 70
+    require(0 < data['first_request_bytes'] <= RAW_SIZE+overhead and 0 <= data['steady_raw'] <= count
             and 1 <= data['worst_steady_frame'] <= count and data['ms']['total'][1] <= data['p99_ms'] <= data['ms']['total'][2]
             and worst['total'] == data['ms']['total'][2] and 0 < worst['encode'] + worst['exchange'] <= worst['total']+.000002,
             'Invalid balanced timing')
@@ -7324,13 +7587,25 @@ def native_usb_trial(release, progress):
   def exchange(key, run, schedule=None):
     progress['phase'] = 'wire_' + key
     listener = usb_listener(key) if schedule is None else usb_listener(key, schedule=schedule)
-    with usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned') as restore, listener as (link, secret):
+    with ExitStack() as scope:
+      panel = None
+      if JETLINK_PANEL and key == 'native_tuned':
+        progress['phase'] = 'diagnostic_panel'
+        panel = scope.enter_context(diagnostic_hud())
+        print('NEXO HUD:', panel['state'] if isinstance(panel, dict) else 'diagnostic 20 FPS', file=sys.stderr, flush=True)
+        progress['phase'] = 'wire_' + key
+      restore = scope.enter_context(usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned'))
+      link, secret = scope.enter_context(listener)
+      if panel is not None and not isinstance(panel, dict):
+        link.panel_clock = panel
       outputs, service = usb_serve(link, secret, spec, run, frames, restore, delta_replies=tuned and key == 'native_tuned')
     require(len(outputs) == len(frames) == usb_count(True)+1, 'Missing native frames')
     records[key] = dict(service_ms=service, request_pair=link.summary(),
                         output_sha256=hashlib.sha256(b''.join(v.tobytes() for v in outputs)).hexdigest())
     if JETLINK_SOAK and key == 'native_tuned':
       records[key]['hud_window'] = link.hud_window
+      if JETLINK_PANEL:
+        records[key]['panel20'] = panel if isinstance(panel, dict) else panel.summary()
     if tuned:
       digest = hashlib.sha256()
       for image in frames:
@@ -7482,10 +7757,11 @@ def native_usb_trial(release, progress):
 
 
 def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, policy_gpu=False,
-                      front_gpu=False, bundle=False, middle=False, fused=False, soak=False):
+                      front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
   """CUDA kernel only by explicit bench opt-in. Never ship plan discovery or build workers."""
   require(not late_gpu or stem, 'Late GPU requires stem')
   require(not policy_gpu or (stem and not late_gpu), 'Policy GPU requires stem alone')
+  require(not panel or soak, 'Panel requires soak')
   require(not soak or fused, 'Soak requires fused')
   require(not fused or middle, 'Fused requires middle')
   require(not middle or bundle, 'Middle requires bundle')
@@ -7535,6 +7811,9 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
   if soak:
     preamble += 'JETLINK_SOAK = True\n'
     functions += (HudWindow, send_intake)
+  if panel:
+    preamble += 'JETLINK_PANEL = True\n'
+    functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud)
   if fused:
     preamble += 'JETLINK_FUSED = True\n'
     functions += (late_transitions, split_receive)
@@ -7549,16 +7828,17 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions = tuple(f for f in functions if f not in (split_late, arm_nhwc, late_projections))
     functions += (policy_parts, cuda_policy_graph, prepare_policy, policy_runner) if policy_gpu else (projection_parts, prepare_late, check_projection)
   body = '\n'.join(inspect.getsource(f) for f in functions)
-  if bundle or not (late_gpu or policy_gpu):
+  if bundle or not stem:
     return preamble + body
   # Leave kernel literals in the preamble intact. Keep older uncompressed SSH workers below MAX_ARG_STRLEN.
   return preamble + '\n'.join(line for line in body.splitlines() if not line.lstrip().startswith('# ')) + '\n'
 
 
 def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False, late_gpu=False, policy_gpu=False,
-                      front_gpu=False, bundle=False, middle=False, fused=False, soak=False):
+                      front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
   require(not late_gpu or stem, 'Late GPU requires stem')
   require(not policy_gpu or (stem and not late_gpu), 'Policy GPU requires stem alone')
+  require(not panel or soak, 'Panel requires soak')
   require(not soak or fused, 'Soak requires fused')
   require(not fused or middle, 'Fused requires middle')
   require(not middle or bundle, 'Middle requires bundle')
@@ -7727,7 +8007,7 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
       require(('first_lanes' in data) == fused and 'first_lanes' not in timings['native_control'], 'Unexpected split evidence')
       if fused:
         lanes = data['first_lanes']
-        require(isinstance(lanes, list) and len(lanes) == 2 and all(type(n) is int and n >= 67 for n in lanes)
+        require(isinstance(lanes, list) and len(lanes) == (3 if panel else 2) and all(type(n) is int and n >= 67 for n in lanes)
                 and (soak or abs(lanes[0]-lanes[1]) <= 2) and sum(lanes) == data['first_request_bytes']
                 and valid_peak(data.get('first_encode_ms')) and 0 < data['first_encode_ms'] < data['first_ms'], 'Invalid split evidence')
         if soak:
@@ -7769,6 +8049,11 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
                     and all(type(n) is int for n in row[3:]) for row, stage in zip(cpu, slow, strict=True)), 'Invalid CPU timing')
     if soak:
       result['soak'] = soak_verdict(paths['native_tuned'], count)
+      if panel:
+        data = timings['native_tuned']
+        require(data['request_volume']['compact_retries'] == 0 and 0 <= data['intake_retries'] <= data['response_pair']['silence_copies'],
+                'Invalid panel transport evidence')
+        result['diagnostic_panel'] = panel_score(paths['native_tuned']['panel20'], data['steady_elapsed_s'], result['soak']['ai_20hz_exact'])
     result.update(tuned_minus_control=timing_delta(timings['native_control'], timings['native_tuned']),
                   folded_casts=46, vision_profiles=ARM_SCHEDULES[:1] if stem else ARM_SCHEDULES, screening_gap_ms=100)
   elif folded:
@@ -7789,7 +8074,7 @@ def bundle_source(source):
 
 
 def client(compare=False, *, read_pool=False, balanced=False, bridge=False, paired=False, spaced=False, folded=False,
-           tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False):
+           tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
   from openpilot.tools.nexo_usb import probe
   probe.guard()
@@ -7802,7 +8087,7 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
     planes = photo_planes(NATIVE_MODEL.parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg')
     if mode == NATIVE_USB:
       source = native_usb_source(folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu, policy_gpu=policy_gpu,
-                                 front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak)
+                                 front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak, panel=panel)
     else:
       source = pool_source(usb=True, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
   elif mode in (POOL, CADENCE):
@@ -7811,6 +8096,8 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
     source = resident_source(read_pool, mapped=mode == MAPPED)
   else:
     source = Path(__file__).read_text().split('\n# Comma-only report readers', 1)[0]
+    # Preserve the executable script while staying within the remote single-argument limit.
+    source = '\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('# '))
   source += f'\nhost_main({mode!r})\n'
   if bundle:
     source = bundle_source(source)
@@ -7821,7 +8108,7 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
     if mode == NATIVE_USB:
       result = usb_exchange(peer, planes, 1530 if soak else 330, balanced=True, bridge=True, paired=True, spaced=True, native=True,
                             folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu, policy_gpu=policy_gpu,
-                            front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak)
+                            front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak, panel=panel)
     elif mode == USB:
       result = usb_exchange(peer, planes, timeout, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
     else:
@@ -7903,6 +8190,7 @@ def main():
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
   parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-jetlink-panel20', action='store_true', help='Detached only. Lend idle boot display to the 20 FPS diagnostic during soak')
   modes.add_argument('--test-jetlink-soak', action='store_true', help='Bench only. Continuous 6000 slots with passive HUD evidence')
   modes.add_argument('--test-jetlink-fused', action='store_true', help='Bench only. Join late transitions and split the first USB request')
   modes.add_argument('--test-jetlink-middle', action='store_true', help='Bench only. CUDA residuals, verified strips and USB recovery')
@@ -7939,6 +8227,8 @@ def main():
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
+  if args.test_jetlink_panel20:
+    args.test_jetlink_soak = True
   if args.read_nvmap_with_sudo and not (args.test_resident_nvmap or args.test_resident_lines):
     parser.error('--read-nvmap-with-sudo requires a resident experiment')
   compare = args.compare_precision
@@ -7986,7 +8276,8 @@ def main():
     compare = TRACE
   try:
     if args.test_jetlink_soak:
-      report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True, soak=True)
+      report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True, soak=True,
+                      **({'panel': True} if args.test_jetlink_panel20 else {}))
     elif args.test_jetlink_fused:
       report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True)
     elif args.test_jetlink_middle:
@@ -8089,6 +8380,10 @@ def main():
         report['codec']['native_tuned'] = 'pipelined_pair_strips_xor_fp16'
         report.update(steady_frames=SOAK_FRAMES, intake_ms=INTAKE_MS, physical_hud_verified=False,
                       hud_concurrency_verified=report.get('soak', {}).get('simultaneous_pass') is True)
+        if args.test_jetlink_panel20:
+          trial = 'jetlink_panel20'
+          report.update(diagnostic_only=True, intake_after_send_ms=10, intake_latest_ms=20)
+          report['codec']['native_tuned'] = 'triple_open_fast_strips_xor_fp16'
     elif args.test_jetlink_middle:
       trial = 'jetlink_cuda_middle'
       report['codec']['native_tuned'] = 'verified_pair_strips_xor_fp16'
@@ -8124,6 +8419,8 @@ def main():
               FP32_LAYERS: 'fp32_layers_measured', LAYERS: 'layers_measured',
               HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured',
               TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
+  if args.test_jetlink_panel20:
+    return int(report['status'] != expected or report.get('diagnostic_panel', {}).get('simultaneous_pass') is not True)
   if args.test_jetlink_soak and not report['hud_concurrency_verified']:
     return 1
   return int(report['status'] != expected)
