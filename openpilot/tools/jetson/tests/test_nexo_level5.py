@@ -3197,6 +3197,22 @@ def test_native_usb_report(fault):
             level5.verify_native_usb(report, timings, **args)
         tested['request_pair']['front_rescues'] = 1
         assert level5.verify_native_usb(report, timings, **args)['gpu_inference_measured']
+        args['bundle'] = True
+        with pytest.raises(ValueError, match='Unexpected GPU bundle'):
+          level5.verify_native_usb(report, timings, **args)
+        tested['request_pair']['partial_acks'] = 12
+        bundle = dict(pin=level5.BUNDLE_PIN, graphs=2, checked=384, frames=281, blocks=8, ms=[.1, .2, .3], graph_replay_equal=True)
+        for bad in (dict(pin='0'*64), dict(checked=383), dict(graphs=1), dict(blocks=7), dict(frames=280),
+                    dict(ms=[.1, .2, 100]), dict(ms=[.1, .3, .2]), dict(graph_replay_equal=False)):
+          tested['cuda_bundle'] = bundle | bad
+          with pytest.raises(ValueError, match='GPU bundle'):
+            level5.verify_native_usb(report, timings, **args)
+        tested['cuda_bundle'] = bundle
+        assert level5.verify_native_usb(report, timings, **args)['gpu_inference_measured']
+        for invalid in (-1, True, 280):
+          tested['request_pair']['partial_acks'] = invalid
+          with pytest.raises(ValueError, match='partial ACK'):
+            level5.verify_native_usb(report, timings, **args)
         return
       if fault == 'tuned_stem_late':
         args = dict(tuned=True, stem=True, late_gpu=True)
@@ -4984,3 +5000,74 @@ def test_early_front_reply_requires_tcp_and_queue_evidence(monkeypatch, pending,
   pair.recover_outstanding(*args)
   pair.silence_copy(*args)
   assert pair.reply_count == 1
+
+
+def test_cuda_bundle_command(monkeypatch, capsys):
+  with pytest.raises(ValueError, match='requires front'):
+    level5.native_usb_source(tuned=True, stem=True, policy_gpu=True, bundle=True)
+  opts = dict(tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True)
+  src = level5.native_usb_source(**opts)
+  assert 'build_serialized_network' not in src
+  wrapped = level5.bundle_source(src)
+  assert len(shlex.quote(wrapped)) < 130000
+  scope = {}
+  exec(wrapped, scope)
+  assert scope['JETLINK_BUNDLE'] and scope['JETLINK_FRONT'] and scope['JETLINK_POLICY'] and not scope['JETLINK_LATE']
+  assert scope['BUNDLE_KERNEL'] == level5.BUNDLE_KERNEL and scope['LATE_KERNEL'] == level5.LATE_KERNEL
+  assert scope['BUNDLE_PIN'] == level5.BUNDLE_PIN
+  with pytest.raises(ValueError, match='bundle source'):
+    scope['bundle_parts'](b'bad')
+  def client(mode, **kw):
+    assert mode == level5.NATIVE_USB and kw == opts
+    return dict(status='native_usb_measured', gpu_inference_measured=True)
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-bundle'])
+  assert level5.main() == 0
+  report = json.loads(capsys.readouterr().out)
+  assert report['trial'] == 'jetlink_cuda_bundle' and report['outage_limit_ms'] == 250
+  assert not any(report[k] for k in ('driving_approved', 'full_gpu_inference', 'engine_built', 'production_cache_published'))
+
+
+@pytest.mark.parametrize('queued,early,deferred', [([3700, 3700], 1, 0), ([3700, 900], 0, 1), ([0, 3700], 0, 0), ([None, 3700], 0, 0)])
+def test_bundle_keeps_recovery_after_tail_ack(monkeypatch, queued, early, deferred):
+  lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
+  pair = level5.PairedUSB(lanes[:2], 1, reserve=lanes[2], receive_reserve=True, duplex=True, recovery=True)
+  monkeypatch.setattr(level5, 'JETLINK_BUNDLE', True)
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=1)]*2)
+  monkeypatch.setattr(pair, 'queued_bytes', lambda lane: queued[lanes.index(lane)])
+  monkeypatch.setattr(level5, 'usb_send', lambda lane, *args, **kw: setattr(lane, 'last_send', dict(bytes_written=3764)))
+  args = (bytes(32), 2, 2, bytes(3700), level5.time.monotonic()+1)
+  pair.primary_received = 1.
+  pair.check_front_reply(*args, sent_at=1.030)
+  assert (pair.front_rescues, pair.partial_acks) == (early, deferred)
+  pair.recover_outstanding(*args)
+  assert pair.reply_count == 1
+
+
+def test_bundle_graph_keeps_intermediate_checks(monkeypatch):
+  from contextlib import ExitStack
+  import numpy as np
+  owners = []
+  def buffers(shape, dtype):
+    v = np.zeros(shape, dtype)
+    owners.append(v)
+    return v, len(owners), len(owners)
+  launches = []
+  def launch(*a, kernel, **kw):
+    launches.append(kernel)
+  monkeypatch.setattr(level5, 'capture_launch', lambda cuda, stack, stream, enqueue: enqueue)
+  cuda = SimpleNamespace(stream_sync=lambda *_: None, memcpy_h2d_async=lambda *_: None, memcpy_d2h_async=lambda *_: None,
+                         graph_launch=lambda fn, _: fn())
+  with ExitStack() as stack:
+    gpu = SimpleNamespace(stack=stack, buffers=buffers, stream=1)
+    run = level5.bundle_graph(gpu, cuda, launch, [[np.zeros(1)]*5]*2, 512, 4)
+    x = np.zeros((1, 512, 4, 8), np.float16)
+    y = np.zeros_like(x, dtype=np.float32)
+    assert run(x, [y, y], True).tobytes() == y.tobytes()
+    assert launches == ['depth', 'depth', 'expand', 'project', 'skip']*6
+    wrong = y.copy()
+    wrong.flat[0] = -0.
+    with pytest.raises(ValueError, match='Bundle drift'):
+      run(x, [wrong, y], False)
+    with pytest.raises(ValueError, match='bundle input'):
+      run(y, None, False)
