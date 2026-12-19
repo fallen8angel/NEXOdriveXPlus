@@ -2913,7 +2913,8 @@ def test_native_usb_no_build_source():
 
 
 @pytest.mark.parametrize('fault', ['none', 'engine', 'floor', 'missing', 'gap', 'checksum', 'replay', 'screen', 'drift',
-                                   'folded', 'folded_late', 'folded_missing', 'folded_drift'])
+                                   'folded', 'folded_late', 'folded_missing', 'folded_drift',
+                                   'tuned', 'tuned_rank', 'tuned_late', 'tuned_count'])
 def test_native_usb_report(fault):
   init = 6210568192
   monitor = dict(initial_available_bytes=init, runtime_floor_bytes=init-level5.RESIDENT_BUDGET, minimum_available_bytes=init-1000000000,
@@ -2934,6 +2935,29 @@ def test_native_usb_report(fault):
   tested = report['paths']['native_screened']
   tested.update(static_original=[0]*6, original=[0]*6, original_first_window=0,
                 screen=dict(first_byte_drift=0, selected='arm_chain', fixed_exact=24, photo_exact=24, stages_ms=[[1, 2, 3]]*4))
+  if fault.startswith('tuned'):
+    report['paths'] = dict(zip(level5.TUNED_PATHS, list(report['paths'].values())[:2], strict=True))
+    timings = dict(zip(level5.TUNED_PATHS, list(timings.values())[:2], strict=True))
+    for k, v in timings.items():
+      v.update(service_over_50ms=0, outside_service_total_ms=[9, 10, 12])
+      for stats in (v['response_pair'], report['paths'][k]['request_pair']):
+        stats.update(early_copies=5, gap_ms=0)
+    scores = [[24, 24, 10+i] for i in range(len(level5.ARM_SCHEDULES))]
+    tested['screen'].update(schedule_index=0, scores=scores)
+    if fault == 'tuned':
+      result = level5.verify_native_usb(report, timings, tuned=True)
+      assert result['folded_casts'] == 0 and not tested['sample_20hz_exact']
+      assert tested['sample_byte_identical'] and all(p['inference_executed'] for p in report['paths'].values())
+      return
+    if fault == 'tuned_rank':
+      tested['screen']['schedule_index'] = 1
+    if fault == 'tuned_late':
+      timings['native_tuned']['first_ms'] = timings['native_tuned']['trace']['first']['total_ms'] = 700
+    if fault == 'tuned_count':
+      timings['native_tuned']['service_over_50ms'] = 1
+    with pytest.raises(ValueError):
+      level5.verify_native_usb(report, timings, tuned=True)
+    return
   if fault.startswith('folded'):
     from copy import deepcopy
     for key in level5.NATIVE_PATHS[2:]:
@@ -3048,6 +3072,14 @@ def test_only_folded_output_session_disables_prepacking(monkeypatch, folded):
   level5.arm_chain(range(4), folded=folded)
   assert [getattr(o, 'session.disable_prepacking', None) for o in options] == [None, None, None, '1' if folded else None]
   assert [o.intra_op_num_threads for o in options] == [4, 2, 6, 2]
+  for schedule in level5.ARM_SCHEDULES:
+    options.clear()
+    level5.arm_chain(range(4), schedule=schedule)
+    assert [o.intra_op_num_threads for o in options] == [4, 2, 6, schedule[0]]
+    for o in options:
+      assert getattr(o, 'session.intra_op.allow_spinning') == str(int(schedule[1]))
+      assert getattr(o, 'session.force_spinning_stop', None) == ('1' if schedule[1] else None)
+      assert not hasattr(o, 'session.disable_prepacking')
 
 
 def test_fold_constants_preserves_mask_and_dynamic_cast(monkeypatch):
@@ -3074,6 +3106,98 @@ def test_fold_constants_preserves_mask_and_dynamic_cast(monkeypatch):
   monkeypatch.setattr(level5, 'FOLDED_PARTS', [(1, '0'*64)])
   with pytest.raises(ValueError, match='Changed folded ARM'):
     level5.fold_arm_constants(raw, 0)
+
+
+def test_tuned_command_and_source(monkeypatch, capsys):
+  scope = {}
+  source = level5.native_usb_source(tuned=True)
+  exec(source, scope)
+  assert scope['NATIVE_PATHS'] == scope['DUAL_PATHS'] == ('native_control', 'native_tuned')
+  assert 'import tensorrt' not in source and len(shlex.quote(source).encode()) < 130000
+  for name in scope['NATIVE_PATHS']:
+    assert scope['PairedUSB'].options(name, True) == dict(gap_ms=0, eager=True)
+  with pytest.raises(ValueError, match='Conflicting'):
+    level5.native_usb_source(tuned=True, folded=True)
+
+  def client(mode, **options):
+    assert mode == level5.NATIVE_USB and options == {'tuned': True}
+    return dict(status='native_usb_measured', paths={'native_tuned': {'screen': {'schedule_index': 4}}})
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-native-tuned'])
+  assert level5.main() == 0
+  result = json.loads(capsys.readouterr().out)
+  assert result['trial'] == 'native_tuned' and result['run_spin'] and result['threads']['native_tuned'] == [4, 2, 6, 4]
+  assert result['outage_limit_ms'] == 250 and result['absolute_limit'] == .005 and result['steady_frames'] == 280
+  assert not any(result[k] for k in ('driving_approved', 'engine_built', 'numerical_equivalence_verified', 'live_camera',
+                                     'hud_concurrency_verified', 'production_cache_published', 'gpu_inference_measured'))
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--test-native-tuned'])
+  with pytest.raises(SystemExit):
+    level5.main()
+
+
+@pytest.mark.parametrize('bad', [[], [[24, 23, 0]], [[24, 23, 2]], [[0, 1, 0]], [[24, 24, float('nan')]], [[24, 24, 0]]])
+def test_schedule_rejects_missing_or_inexact_scores(bad):
+  with pytest.raises(ValueError):
+    level5.select_schedule(bad * len(level5.ARM_SCHEDULES))
+
+
+@pytest.mark.parametrize('reload_drift', [False, True])
+def test_schedule_rechecks_fastest_exact_chain(monkeypatch, reload_drift):
+  order = []
+  def qualify(*args, schedule, targets):
+    order.append(schedule)
+    i = level5.ARM_SCHEDULES.index(schedule)
+    if i == 1 or (reload_drift and len(order) > len(level5.ARM_SCHEDULES)):
+      return None, dict(fixed_exact=24, photo_exact=15)
+    # Deliberate outliers in the first 24 fixed runs must stay out of the photo score.
+    times = [1000]*24 + [abs(i-4)+1]*24
+    return SimpleNamespace(durations=[times]*4), dict(fixed_exact=24, photo_exact=24, selected='arm_chain')
+  monkeypatch.setattr(level5, 'qualify_chain', qualify)
+  if reload_drift:
+    with pytest.raises(ValueError, match='after reload'):
+      level5.tune_chain(None, [], None, {}, [], {}, [])
+    return
+  _, screen = level5.tune_chain(None, [], None, {}, [], {}, [])
+  assert screen['scores'][1] == [24, 15, 0] and screen['scores'][4] == [24, 24, 4]
+  assert screen['schedule_index'] == 4 and order == [*level5.ARM_SCHEDULES, (4, True)]
+
+
+@pytest.mark.parametrize('seq', [1, 2])
+def test_bounded_exchange_never_returns_stale_data(monkeypatch, seq):
+  now = [0]
+  deadlines = []
+  def send(*args, until):
+    deadlines.append(until)
+    now[0] += 5_000_000
+  def receive(*args, until):
+    deadlines.append(until)
+    now[0] += 700_000_000
+    return b'late'
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: now[0]/1e9, perf_counter_ns=lambda: now[0]))
+  link = SimpleNamespace(paired_send=send, paired_receive=receive, lane_last=(1, 2), links=(1, 5))
+  monkeypatch.setattr(level5, 'tcp_retrans', lambda socket: socket)
+  with pytest.raises(ValueError, match=r'reply aborted.*comma_retrans=\[0, 3\].*Late reply'):
+    level5.bounded_exchange(link, bytes(32), seq, b'request', 0)
+  assert deadlines == [.25, .25]
+
+
+def test_partial_copy_cannot_restart_shared_receive_deadline(monkeypatch):
+  from openpilot.tools.jetson.transport.base import LinkTimeout
+  times = [10.]
+  budgets = []
+  def ready(reads, writes, errors, timeout):
+    budgets.append(timeout)
+    times[0] += .1
+    return reads, [], []
+  def receive(timeout):
+    raise LinkTimeout('partial')
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: times[0]))
+  monkeypatch.setattr(level5, 'select', SimpleNamespace(select=ready))
+  links = [SimpleNamespace(sock=object(), recv=receive) for _ in range(2)]
+  pair = level5.PairedUSB(links, 10, eager=True)
+  with pytest.raises(ValueError, match='expired'):
+    pair.paired_receive(bytes(32), 9, 2, 5164, until=10.25)
+  assert budgets == pytest.approx([.25, .15, .05])
 
 
 if __name__ == '__main__':
