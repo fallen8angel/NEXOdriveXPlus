@@ -3322,6 +3322,8 @@ class PairedUSB:
     return dict(gap_ms=gap, eager=eager)
 
   REPLY_CHECK_MS = 7
+  RESCUED_CHECK_MS = 4
+  LATE_CHECK_MS = 12
 
   def __init__(self, links, count, *, gap_ms=0, eager=False, reserve=None, receive_reserve=False, duplex=False):
     require(len(links) == 2 and links[0].sock is not links[1].sock, 'Expected two TCP streams')
@@ -3344,6 +3346,7 @@ class PairedUSB:
     self.receive_reserve = receive_reserve
     self.duplex = duplex
     self.reply_due = None
+    self.primary_received = None
     self.reply_count = self.reply_bytes = 0
     self.reply_retrans = None
     self.reply_frames = {}  # Comma only, keyed by zero-based frame, including late copies.
@@ -3378,6 +3381,7 @@ class PairedUSB:
     require(len(self.pending) < 20, 'Reserve backlog exceeded')
     self.history[seq] = self.pending[seq] = digest
     self.max_pending = max(self.max_pending, len(self.pending))
+    self.primary_received = None
     self.rescue_first += 1
     self.next_frame += 1
     return data
@@ -3416,7 +3420,15 @@ class PairedUSB:
     self.last_send = dict(bytes_written=sum(link.last_send['bytes_written'] for link in self.links))
     if self.duplex and self.receive_reserve:
       # Reuse the exact encoded response. Never start another inference or delay a ready request.
-      self.reply_due = (time.monotonic()+self.REPLY_CHECK_MS*.001, kind, seq, payload)
+      now = time.monotonic()
+      delay = self.REPLY_CHECK_MS
+      if self.primary_received is None or now-self.primary_received >= .200:
+        # Both primary lanes may still be stalled, or the 250 ms outage limit is approaching.
+        delay = self.RESCUED_CHECK_MS
+      elif now-self.primary_received >= .050:
+        # Already over budget. Allow delayed ACKs before adding a third copy.
+        delay = self.LATE_CHECK_MS
+      self.reply_due = (now+delay*.001, kind, seq, payload)
 
   def paired_receive(self, secret, kind, seq, maximum, *, until=None, observations=None):
     from openpilot.tools.jetson.transport.base import LinkTimeout
@@ -3478,6 +3490,8 @@ class PairedUSB:
           self.history[seq] = digest
         self.pending[seq] = digest
         self.max_pending = max(self.max_pending, len(self.pending))
+        if self.duplex and self.receive_reserve:
+          self.primary_received = time.monotonic()
         self.secondary_first += j
         self.next_frame += 1
         # Consume an already readable duplicate before a long compute interval. Never wait for readiness.
@@ -4161,7 +4175,7 @@ def arm_chain(paths, *, folded=False, schedule=None):
     inter = 1
     if schedule is not None:
       require(not folded and schedule in ARM_SCHEDULES, 'Unexpected ARM schedule')
-      _, _, split, head_threads, head_inter, head_spin, late, _, bound, cached, middle_spin, stem = schedule
+      _, _, split, head_threads, head_inter, head_spin, late, _, bound, cached, middle_spin, stem, _ = schedule
       spin = stage != 'armlate'
       if stage == 'armfirst' and stem:
         # Tanh can change at a parallel chunk boundary. Keep GELU and both residuals on the proven path.
@@ -5184,13 +5198,14 @@ TUNED_PATHS = ('native_control', 'native_tuned')
 # Input path, binary Add, split middle, head intra-op, head inter-op, head intra-op spinning.
 # Then late parts (threads, spinning), exact cubing of widened FP16 values, CPU I/O binding.
 # Then prebound policy matrices, middle spinning, and optional first convolution (threads, spinning).
-# Profile zero reproduces the last selected hardware configuration.
-ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, False, late, False, True, cached, True, stem)
-                      for cached, late, stem in (
-                        (True, None, None), (False, None, None),
-                        (True, None, (6, True)), (False, None, (6, True)),
-                        (False, ((6, False), (4, True)), None), (True, None, (6, False)),
-                        (True, None, (5, True)), (False, None, (5, True))))
+# The last field lists stages that keep contiguous FP16 convolutions in NHWC.
+# Keep the unsplit reference at zero and the previous hardware winner at five.
+ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, False, late, False, True, cached, True, stem, layout)
+                      for cached, late, stem, layout in (
+                        (True, None, None, ()), (False, None, None, ()),
+                        (True, None, None, (2,)), (True, None, None, (0, 1)),
+                        (False, ((6, False), (4, True)), None, ()), (True, None, (6, False), ()),
+                        (True, None, None, (0, 1, 2)), (False, None, None, (0, 1, 2))))
 ARM_STEM = (
   'b6e13c31971584abc36b6ca57413309b86123a4e9c94cc525e234e49d9192309',
   '992d4829682d59584ae3aae1c12b447688cfbd2a792611fa5d45f002863a55cf',
@@ -5341,6 +5356,41 @@ def split_stem(data, files):
                for i, pin in enumerate(ARM_STEM))
 
 
+def arm_nhwc(data):
+  """Leave the FP32 path and residual tap order intact. Only change storage between pinned FP16 convolutions."""
+  import onnx
+  source = hashlib.sha256(data).hexdigest()
+  require(source in NHWC_PINS, 'Unexpected NHWC source')
+  count, pin = NHWC_PINS[source]
+  model = onnx.load_from_string(data)
+  graph = model.graph
+  nodes = list(graph.node)
+  del graph.node[:]
+  weights = {w.name for w in graph.initializer if w.data_type == onnx.TensorProto.FLOAT16}
+  converted, restored = {}, set()
+  for node in nodes:
+    # The two isolated convolutions after spatial pooling have no layout to share.
+    if node.op_type == 'Conv' and node.input[1] in weights and node.output[0] not in ('vision/conv2d_58', 'vision/conv2d_59'):
+      name = node.input[0]
+      if name not in converted:
+        graph.node.append(onnx.helper.make_node('Transpose', [name], [name+'.nhwc'], perm=[0, 2, 3, 1]))
+      node.input[0] = name+'.nhwc'
+      node.op_type, node.domain = 'NhwcFusedConv', 'com.microsoft'
+      converted[node.output[0]] = node.output[0]+'.nhwc'
+      node.output[0] += '.nhwc'
+    else:
+      for name in node.input:
+        # A residual Cast and a subsequent Conv can consume the same tensor in different layouts.
+        if name in converted and name not in restored:
+          graph.node.append(onnx.helper.make_node('Transpose', [converted[name]], [name], perm=[0, 3, 1, 2]))
+          restored.add(name)
+    graph.node.append(node)
+  onnx.checker.check_model(model, full_check=True)
+  raw = model.SerializeToString()
+  require(len(converted) == count and hashlib.sha256(raw).hexdigest() == pin, 'Changed NHWC graph')
+  return raw
+
+
 def vision_candidates(paths, files):
   """Keep the winning vision path and share one immutable set of prebound weights."""
   first, middle, late, heads = paths
@@ -5350,8 +5400,16 @@ def vision_candidates(paths, files):
   late_parts = split_late(late.read_bytes(), files)
   blob, constants = policy_bindings(heads.read_bytes())
   cached = (files.enter_context(sealed_file(blob)), constants)
-  return {profile: (stem if profile[11] else first, parts, late_parts if profile[6] else late, cached if profile[9] else heads)
-          for profile in ARM_SCHEDULES}
+  def channels_last(path):
+    return files.enter_context(sealed_file(arm_nhwc(path.read_bytes())))
+  nhwc = (channels_last(first), [channels_last(p) if i in (0, 2) else p for i, p in enumerate(parts)], channels_last(late))
+  candidates = {}
+  for profile in ARM_SCHEDULES:
+    stages = [stem if profile[11] else first, parts, late_parts if profile[6] else late]
+    for i in profile[12]:
+      stages[i] = nhwc[i]
+    candidates[profile] = (*stages, cached if profile[9] else heads)
+  return candidates
 
 
 ARM_RESIDUAL = (
@@ -5360,6 +5418,14 @@ ARM_RESIDUAL = (
   'bddd4296627dfa01d4638f5d352f1f819a53314b61f14697a9f764764acfd618',
   '0c09bcfbadc5bb08be6f6ea203720f5f6f127a8d0137c0fb8aaaecffa0e97c77',
 )
+
+
+NHWC_PINS = {
+  VISION_PINS[0, 'u8', False]: (6, 'b1f4e9189b1f397a4f1128a72825723f7747233b06e58f23e2d8e24b1eb1ac3e'),
+  ARM_RESIDUAL[0]: (5, '77163d3dc208e22857619d0fbedc1cf40a84f7ef1763d910f49117b0e929a60a'),
+  ARM_RESIDUAL[2]: (3, '902917ed3dfaffeca8b2069f0f7017cdd77c2e65d11893f8839998453884ba2d'),
+  FOLDED_PARTS[2][1]: (28, '28cf51d07564205a2aee798ed1ce642a15f49331f6effd8e032bf785bb83c8dc'),
+}
 
 
 def split_middle(data, files):
@@ -5387,10 +5453,11 @@ def split_late(data, files):
 
 
 def schedule_details(index):
-  mode, add, split, heads, inter, spin, late, cubes, bound, cached, mid_spin, stem = ARM_SCHEDULES[index]
+  mode, add, split, heads, inter, spin, late, cubes, bound, cached, mid_spin, stem, layout = ARM_SCHEDULES[index]
   return dict(threads=[[stem[0], 4] if stem else 4, [6, 2, 6, 2] if split else 2, [n for n, _ in late] if late else 6, heads],
               run_spin=[[stem[1], True] if stem else True, mid_spin, [active for _, active in late] if late else False, spin], head_inter_op=inter,
               folded_casts=46, input_path=mode, binary_adds=38 if add else 0, widened_cubes=15 if cubes else 0, cpu_binding=bound,
+              nhwc_convs=sum((6, 8, 28)[i] for i in layout),
               policy_bound_casts=43 if cached else 0, policy_bound_bytes=92649472 if cached else 0)
 
 
@@ -5420,6 +5487,12 @@ def select_schedule(scores):
     if exact:
       eligible.append((max(busy, paced), peak, paced, i))
   require(eligible, 'No exact ARM schedule')
+  if eligible[0][-1] == 0:
+    # Do not trade away paced latency for a noisy win on back-to-back inputs.
+    ref, worst, paced_ref, _ = eligible[0]
+    eligible = [row for row in eligible if row[3] == 0 or
+                (row[2] <= paced_ref+1 and row[1] <= worst+1 and
+                 (row[0] <= ref-1 or row[1] <= worst-2))]
   cutoff = min(eligible)[0] + 1.0
   return min((peak, p95, paced, i) for p95, peak, paced, i in eligible if p95 <= cutoff)[-1]
 
@@ -5599,7 +5672,7 @@ def native_usb_source(*, folded=False, tuned=False):
   require(boundary, 'Missing native source boundary')
   for name in ('PATTERN_SHA', 'ARM_EXPORT', 'ARM_CHAIN', 'IMAGES', 'NATIVE_PROFILES', 'IMAGE_SIZE', 'RAW_SIZE',
                'COPY_GAP_MS', 'FOLDED_PATHS', 'FOLDED_PARTS', 'NATIVE_PATHS', 'TUNED_PATHS', 'ARM_SCHEDULES', 'ARM_RESIDUAL', 'ARM_LATE',
-               'ARM_STEM', 'VISION_PINS'):
+               'ARM_STEM', 'VISION_PINS', 'NHWC_PINS'):
     preamble += f'{name} = {globals()[name]!r}\n'
   require(not (folded and tuned), 'Conflicting CPU trials')
   if tuned:
@@ -5612,7 +5685,7 @@ def native_usb_source(*, folded=False, tuned=False):
                failure, reverse_offroad, take_research_lock, resident_memory, resident_worker, monitor_resident, watch, host, host_main,
                motion_xor, strip_sizes, motion_strips, usb_count, usb_tag, PairedUSB, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve,
                tcp_retrans, tcp_outage, bridge_state, encode_reply_delta, bridge_reply, usb_interface, usb_listener, fold_arm_constants,
-               split_stem, split_middle, split_late, pixel_normalizer, vision_variant, vision_cubes, policy_bindings, vision_candidates,
+               split_stem, split_middle, split_late, arm_nhwc, pixel_normalizer, vision_variant, vision_cubes, policy_bindings, vision_candidates,
                select_schedule, paced_profile, tune_chain,
                observe_cpu, native_usb_trial)
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
@@ -5982,6 +6055,8 @@ def main():
                   outage_limit_ms=OUTAGE_MS,
                   codec=dict(native_control='verified_zero_residual_fp16', native_tuned='verified_zero_residual_xor_fp16'),
                   reserve_wait_ms=RESCUE_WAIT_MS, reply_check_ms=PairedUSB.REPLY_CHECK_MS,
+                  rescued_check_ms=PairedUSB.RESCUED_CHECK_MS, late_check_ms=PairedUSB.LATE_CHECK_MS,
+                  nhwc_convs=selected.get('nhwc_convs'),
                   request_gap_ms=COPY_GAP_MS, response_gap_ms=0, synthetic_photo=True,
                   hud_concurrency_verified=False, transport_only=[], gpu_inference_measured=False)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,

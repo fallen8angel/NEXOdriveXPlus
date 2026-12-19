@@ -3161,7 +3161,7 @@ def test_native_usb_report(fault):
       scores[2][2:] = [9, 9, 11]
       tested['screen']['schedule_index'] = 2
       result = level5.verify_native_usb(report, timings, tuned=True)
-      assert result['folded_casts'] == 46 and result['vision_profiles'][2] == ('u8', False, True, 4, 1, False, None, False, True, True, True, (6, True))
+      assert result['folded_casts'] == 46 and result['vision_profiles'][2] == ('u8', False, True, 4, 1, False, None, False, True, True, True, None, (2,))
       return
     if fault == 'tuned_reload':
       tested['screen']['reload_score'][1] = 47
@@ -3488,8 +3488,10 @@ def test_tuned_command_and_source(monkeypatch, capsys):
   assert result['reply_check_ms'] == 7 and result['reserve_wait_ms'] == 4
   assert level5.schedule_details(0)['policy_bound_casts'] == 43
   assert level5.schedule_details(0)['run_spin'] == [True, True, False, False]
-  assert level5.schedule_details(2)['threads'][0] == [6, 4]
-  assert level5.schedule_details(6)['threads'][0] == [5, 4]
+  assert [level5.schedule_details(i)['nhwc_convs'] for i in range(8)] == [0, 0, 28, 14, 0, 0, 42, 42]
+  assert result['nhwc_convs'] == 0 and result['rescued_check_ms'] == 4 and result['late_check_ms'] == 12
+  with pytest.raises(ValueError, match='NHWC source'):
+    scope['arm_nhwc'](b'untrusted')
   assert level5.schedule_details(5)['policy_bound_bytes'] == 92649472
   assert level5.schedule_details(5)['run_spin'] == [[False, True], True, False, False]
   with pytest.raises(ValueError, match='policy source'):
@@ -3512,7 +3514,7 @@ def test_schedule_rejects_missing_or_inexact_scores(bad):
 
 
 def test_schedule_prefers_lower_peak_only_within_one_ms():
-  scores = [[24, 48, 55, 54, 93], [24, 48, 55, 56, 60], [24, 48, 55, 56.01, 57]]
+  scores = [[24, 48, 55, 55, 93], [24, 48, 55, 56, 60], [24, 48, 55, 56.01, 57]]
   scores += [[24, 47, 0, 0, 0]]*(len(level5.ARM_SCHEDULES)-len(scores))
   assert level5.select_schedule(scores) == 1
   assert level5.read_schedule(json.dumps(scores).encode())['schedule_index'] == 1
@@ -3987,6 +3989,75 @@ def test_reply_history_keeps_actual_frame_and_checks_deadline():
   link.reply_count = 3
   with pytest.raises(ValueError, match='Incomplete reply history'):
     level5.reply_evidence(link, trace)
+
+
+def test_schedule_avoids_noisy_split_when_paced_p95_regresses():
+  scores = [[24, 47, 0, 0, 0] for _ in level5.ARM_SCHEDULES]
+  scores[0] = [24, 48, 58.542407, 54.368888, 65.493369]
+  scores[5] = [24, 48, 57.798802, 58.391814, 65.335635]
+  assert level5.select_schedule(scores) == 0
+  scores[5][3] = 54
+  assert level5.select_schedule(scores) == 0
+  scores[5][2:] = [54, 53, 71]
+  assert level5.select_schedule(scores) == 0
+  scores[5][4] = 61
+  assert level5.select_schedule(scores) == 5
+  scores[0] = [24, 44, 0, 0, 0]
+  assert level5.select_schedule(scores) == 5
+
+
+def test_arm_layout_keeps_both_residual_consumers():
+  import hashlib
+  onnx = pytest.importorskip('onnx')
+  h, half = onnx.helper, onnx.TensorProto.FLOAT16
+  def desc(name):
+    return h.make_tensor_value_info(name, half, [1, 2, 4, 6])
+  def conv(x, y, nhwc=False):
+    return h.make_node('NhwcFusedConv' if nhwc else 'Conv', [x, 'w', 'b'], [y], group=2,
+                       **({'domain': 'com.microsoft'} if nhwc else {}))
+  def model(nodes):
+    graph = h.make_graph(nodes, 'arm', [desc('x')], [desc('skip'), desc('y')],
+                         [h.make_tensor('w', half, [2, 1, 1, 1], [1, 2]), h.make_tensor('b', half, [2], [3, 4])])
+    return h.make_model(graph, opset_imports=[h.make_opsetid('', 20), h.make_opsetid('com.microsoft', 1)]).SerializeToString()
+
+  skip = h.make_node('Identity', ['a'], ['skip'])
+  out = h.make_node('Identity', ['c'], ['y'])
+  source = model([conv('x', 'a'), skip, conv('a', 'b1'), conv('b1', 'c'), out])
+  expected = model([h.make_node('Transpose', ['x'], ['x.nhwc'], perm=[0, 2, 3, 1]),
+                    conv('x.nhwc', 'a.nhwc', True), h.make_node('Transpose', ['a.nhwc'], ['a'], perm=[0, 3, 1, 2]),
+                    skip, conv('a.nhwc', 'b1.nhwc', True), conv('b1.nhwc', 'c.nhwc', True),
+                    h.make_node('Transpose', ['c.nhwc'], ['c'], perm=[0, 3, 1, 2]), out])
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  source_sha = hashlib.sha256(source).hexdigest()
+  scope['NHWC_PINS'] = {source_sha: (3, '0'*64)}
+  with pytest.raises(ValueError, match='Changed NHWC'):
+    scope['arm_nhwc'](source)
+  scope['NHWC_PINS'][source_sha] = (3, hashlib.sha256(expected).hexdigest())
+  assert scope['arm_nhwc'](source) == expected
+
+
+@pytest.mark.parametrize('route,ms', [('primary', 7), ('late', 12), ('near_cutoff', 4), ('reserve', 4)])
+def test_reply_timer_tracks_delivering_lane_and_elapsed_time(route, ms):
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  key = os.urandom(32)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    server = scope['PairedUSB']((b, d), 2, reserve=f, receive_reserve=True, duplex=True)
+    if route == 'reserve':
+      level5.usb_send(e, key+b'reserve', Msg.INFER_REQ, 1, (2).to_bytes(4, 'little')+b'input')
+    else:
+      level5.usb_send(a, key+b'pair'+bytes([0]), Msg.INFER_REQ, 2, b'input')
+    assert server.paired_receive(key, Msg.INFER_REQ, 2, 8) == b'input'
+    assert (server.primary_received is None) == (route == 'reserve')
+    start = (server.primary_received or 1.) + {'late': .06, 'near_cutoff': .21}.get(route, .03)
+    scope['time'] = SimpleNamespace(monotonic=lambda: start)
+    server.paired_send(key, Msg.INFER_RESP, 2, b'encoded')
+    assert (server.reply_due[0]-start)*1000 == pytest.approx(ms)
 
 
 if __name__ == '__main__':
