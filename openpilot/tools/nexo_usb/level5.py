@@ -3496,15 +3496,19 @@ def strip_sizes(shifts):
   return [6*(128*256-(128-abs(v//5-2))*(256-abs(v%5-2))) for v in shifts]
 
 
-def motion_strips(raw, prior, shifts, *, restore=False, compact=False):
+def motion_strips(raw, prior, shifts, *, restore=False, compact=False, state=None):
   """Compact form may omit a zero residual only after comparing every overlapping pixel."""
   import numpy as np
   sizes = strip_sizes(shifts)
   controls = RAW_SIZE-IMAGE_SIZE
   size = sum(sizes)+controls if compact else RAW_SIZE
-  require(len(raw) == (size if restore else RAW_SIZE) and len(prior) == IMAGE_SIZE, 'Invalid strip reference')
+  if state is not None:
+    require(not restore and len(state) == controls and len(raw) == IMAGE_SIZE, 'Invalid detached state')
+  else:
+    require(len(raw) == (size if restore else RAW_SIZE), 'Invalid strip reference')
+  require(len(prior) == IMAGE_SIZE, 'Invalid strip reference')
   result = bytearray(RAW_SIZE if restore else size)
-  result[-controls:] = raw[-controls:]
+  result[-controls:] = raw[-controls:] if state is None else state
   images, packed = (result, raw) if restore else (raw, result)
   views, prev = (np.frombuffer(buf, np.uint8, IMAGE_SIZE).reshape(2, 6, 128, 256) for buf in (images, prior))
   stream = np.frombuffer(packed, np.uint8, size-controls)
@@ -3551,10 +3555,13 @@ def motion_strips(raw, prior, shifts, *, restore=False, compact=False):
   return result
 
 
-def motion_encode(raw, prior, compressor, prediction=None, *, strips=False):
+def motion_encode(raw, prior, compressor, prediction=None, *, strips=False, state=None):
   """Private bench frames. Estimate two shifts from sparse luma samples without knowing the synthetic trajectory."""
   import numpy as np
-  require(len(raw) == RAW_SIZE and len(prior) in (0, IMAGE_SIZE), 'Invalid sender input')
+  if state is not None:
+    require(strips and len(prior) == len(raw) == IMAGE_SIZE and len(state) == RAW_SIZE-IMAGE_SIZE, 'Invalid separate image')
+  else:
+    require(len(raw) == RAW_SIZE and len(prior) in (0, IMAGE_SIZE), 'Invalid sender input')
   if prior:
     curr, prev = (np.frombuffer(v, np.uint8, IMAGE_SIZE).reshape(2, 6, 128, 256) for v in (raw, prior))
     yy, xx = np.arange(5, 124, 14), np.arange(5, 252, 14)
@@ -3563,7 +3570,7 @@ def motion_encode(raw, prior, compressor, prediction=None, *, strips=False):
       vectors = prediction[0]
       if all(np.array_equal(curr[j, 0, yy[:, None], xx], prev[j, 0, yy[:, None]+2-index//5, xx+2-index%5])
              for j, index in enumerate(vectors)):
-        return motion_packet(raw, prior, vectors, compressor, strips=strips)
+        return motion_packet(raw, prior, vectors, compressor, strips=strips, state=state)
     shifts = np.arange(-2, 3)
     a = curr[:, 0, yy[:, None], xx].astype(np.int16)
     b = prev[:, 0, yy[None, None, :, None]-shifts[:, None, None, None], xx[None, None, None, :]-shifts[None, :, None, None]]
@@ -3572,7 +3579,7 @@ def motion_encode(raw, prior, compressor, prediction=None, *, strips=False):
     vectors = bytes(cost.reshape(2, -1).argmin(axis=1).astype(np.uint8))
     if prediction is not None:
       prediction[:] = [vectors]
-    return motion_packet(raw, prior, vectors, compressor, strips=strips)
+    return motion_packet(raw, prior, vectors, compressor, strips=strips, state=state)
   data = bytearray(raw)
   rows = np.frombuffer(data, np.uint8, IMAGE_SIZE).reshape(-1, 256)
   if strips:
@@ -3585,19 +3592,22 @@ def motion_encode(raw, prior, compressor, prediction=None, *, strips=False):
   return motion_packet(raw, prior, b'', compressor, initial=data, strips=strips)
 
 
-def motion_packet(raw, prior, vectors, compressor, *, initial=None, strips=False):
+def motion_packet(raw, prior, vectors, compressor, *, initial=None, strips=False, state=None):
   import zlib
   data, kind = initial, (5 if strips else 2)
   if vectors and strips:
-    data, kind = motion_strips(raw, prior, vectors, compact=True), 6
+    data, kind = motion_strips(raw, prior, vectors, compact=True, state=state), 6
     if data is None:
-      data, kind = motion_strips(raw, prior, vectors), 4
+      data, kind = motion_strips(raw, prior, vectors, state=state), 4
   elif vectors:
     data, kind = motion_xor(raw, prior, vectors), 3
   body = vectors + compressor.compress(data)
   if len(body) > RAW_SIZE-1024:
-    body, kind = raw, 0
-  return bytes([kind]) + zlib.crc32(raw).to_bytes(4, 'little') + body
+    body, kind = raw if state is None else bytes(raw)+state, 0
+  crc = zlib.crc32(raw)
+  if state is not None:
+    crc = zlib.crc32(state, crc)
+  return bytes([kind]) + crc.to_bytes(4, 'little') + body
 
 
 def usb_count(balanced):
@@ -3978,6 +3988,38 @@ def arm_files(model, stack):
           for (name, _, pin), (inputs, outputs) in zip(ARM_CHAIN, cuts, strict=True)]
 
 
+class BoundCPU:
+  """Reuse CPU tensors only within one synchronous chain. The caller snapshots the final result."""
+  def __init__(self, session):
+    import numpy as np
+    import onnxruntime as ort
+    self.session = session
+    self.io = session.io_binding()
+    self.inputs = {}
+    self.outputs = []
+    self.owners = []
+    types = {'tensor(float)': np.float32, 'tensor(float16)': np.float16}
+    for desc in session.get_outputs():
+      require(desc.type in types and desc.shape and all(type(d) is int and d > 0 for d in desc.shape)
+              and math.prod(desc.shape) <= 384*16*32, 'Unexpected bound tensor')
+      data = np.empty(desc.shape, types[desc.type])
+      owner = ort.OrtValue.ortvalue_from_numpy(data)
+      self.owners.append(owner)
+      self.io.bind_ortvalue_output(desc.name, owner)
+      self.outputs.append(data)
+
+  def run(self, feeds):
+    import numpy as np
+    for name, value in feeds.items():
+      # Rebind fixed test cases and fresh feedback queues. Never cache an implicit contiguous copy by source identity.
+      if self.inputs.get(name) is not value:
+        contiguous = np.ascontiguousarray(value)
+        self.io.bind_cpu_input(name, contiguous)
+        self.inputs[name] = contiguous
+    self.session.run_with_iobinding(self.io)
+    return self.outputs
+
+
 def arm_chain(paths, *, folded=False, schedule=None):
   import numpy as np
   import onnxruntime as ort
@@ -4009,7 +4051,7 @@ def arm_chain(paths, *, folded=False, schedule=None):
     inter = 1
     if schedule is not None:
       require(not folded and schedule in ARM_SCHEDULES, 'Unexpected ARM schedule')
-      _, _, split, head_threads, head_inter, head_spin, late = schedule
+      _, _, split, head_threads, head_inter, head_spin, late, _, _ = schedule
       spin = stage != 'armlate'
       if stage == 'armheads':
         threads, inter, spin = head_threads, head_inter, head_spin
@@ -4022,6 +4064,7 @@ def arm_chain(paths, *, folded=False, schedule=None):
         continue
     chain.append([create(path, threads, spin, inter=inter, unpack=folded and stage == 'armheads')])
   durations = [[] for _ in chain]
+  bindings = {}
   def run(feeds):
     values = feeds.copy()
     for index, (stage, row) in enumerate(zip(chain, durations, strict=True)):
@@ -4029,7 +4072,13 @@ def arm_chain(paths, *, folded=False, schedule=None):
       if index == 0 and lookup is not None:
         values['InsertedPrecisionFreeCast_vision/div'] = lookup(feeds)
       for session, names, outputs in stage:
-        results = session.run(outputs, {k: values[k] for k in names})
+        inputs = {k: values[k] for k in names}
+        if schedule is not None and schedule[-1]:
+          if session not in bindings:
+            bindings[session] = BoundCPU(session)
+          results = bindings[session].run(inputs)
+        else:
+          results = session.run(outputs, inputs)
         for out, value in zip(outputs, results, strict=True):
           require(np.isfinite(value).all(), 'Invalid ARM intermediate')
           values[out] = value
@@ -4199,6 +4248,18 @@ def tcp_outage(link):
   return lanes
 
 
+def send_evidence(link, frame):
+  """Keep lane-local write evidence even if the transport closed a partially written socket."""
+  lanes = []
+  for lane in link.links:
+    info = getattr(lane, 'last_send', None)
+    if not info or info.get('seq') != frame+1:
+      lanes.append(None)
+      continue
+    lanes.append({key: info.get(key) for key in ('bytes_written', 'elapsed_s', 'budget_s', 'failed')})
+  return dict(frame=frame, lanes=lanes)
+
+
 def request_mss(link):
   import socket
   try:
@@ -4271,6 +4332,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
   scheduled = misses = skipped = cold = fallbacks = compact_frames = 0
   previous_reply = b''
   delta_frames = reply_bytes = idle_verified = 0
+  peak_write = None
   if journal is not None:
     require(bounded and bridge and hash_outputs and len(reference) == (count+1 if candidate else 0), 'Missing original replies')
     journal.update(completed=0, matched=0 if candidate else None, misses=0, skipped=0, service_over_50ms=0, steady_ns=[])
@@ -4288,9 +4350,14 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     guard()
     start = time.perf_counter_ns()
     packed = usb_controls(i, hidden)
-    image_bytes = image.tobytes()
-    raw = image_bytes + (bridge_state(packed) if bridge else packed.tobytes())
-    payload = motion_encode(raw, prior, compressor, prediction, strips=candidate) if balanced else usb_encode(raw, prior)
+    if candidate and i:
+      # photo_frame owns a fresh pair. Retain it through the next overlap check without two full-image copies.
+      image_bytes = memoryview(np.ascontiguousarray(image)).cast('B').toreadonly()
+      payload = motion_encode(image_bytes, prior, compressor, prediction, strips=True, state=bridge_state(packed))
+    else:
+      image_bytes = image.tobytes()
+      raw = image_bytes + (bridge_state(packed) if bridge else packed.tobytes())
+      payload = motion_encode(raw, prior, compressor, prediction, strips=candidate) if balanced else usb_encode(raw, prior)
     sent = time.perf_counter_ns()
     if journal is not None:
       journal['in_flight'] = dict(frame=i, wake_ms=round((awake-scheduled)*1e-6, 6), guard_ms=round((start-awake)*1e-6, 6),
@@ -4330,6 +4397,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if bridge:
       trace.append((awake-scheduled, start-awake, written-sent, service, end-sent, end-scheduled, local_tx, remote_tx))
     if journal is not None:
+      if i and (peak_write is None or written-sent > peak_write['pair_ns']):
+        peak_write = dict(send_evidence(link, i), pair_ns=written-sent, total_ns=end-scheduled,
+                          service_ns=service, comma_retrans=local_tx-trace[-2][6])
       journal.pop('in_flight')
       journal.update(completed=i+1, matched=i+1 if candidate else None, last_frame=i,
                      last_total_ms=round((end-scheduled)*1e-6, 6), last_service_ms=round(service*1e-6, 6))
@@ -4380,6 +4450,12 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       result['outside_service_total_ms'] = timing_summary(residual, count=count)
       result['service_over_50ms'] = sum(row[3] > period for row in trace[1:])
       result['request_volume'] = request_volume(link, sizes)
+      if peak_write is not None:
+        # Jetson samples before each reply. Its next sample (or the final receipt) covers this response.
+        frame = peak_write['frame']
+        following = trace[frame+1][-1] if frame < count else int.from_bytes(receipt, 'little')
+        peak_write['jetson_retrans'] = following-trace[frame][-1]
+        result['peak_pair_write'] = peak_write
       if candidate:
         result['idle_verified_replies'] = idle_verified
         result['request_volume'].update(target_mss=compressor.target, compact_retries=compressor.retries,
@@ -4491,6 +4567,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           failed = failure(exc, 'comma')
           failed['error'] = f"{key}: {failed['error']}"
           journal.update(tcp_info=tcp_outage(link), usb0_delta=gadget_delta(before, gadget_counts()))
+          if 'in_flight' in journal:
+            journal['in_flight']['request_write'] = send_evidence(link, journal['in_flight']['frame'])
           rows = journal.pop('steady_ns', [])
           if rows:
             journal['steady_ms'] = {k: timing_summary([r[j]*1e-6 for r in rows], count=len(rows))
@@ -4899,10 +4977,9 @@ def fold_arm_constants(data, index):
 
 TUNED_PATHS = ('native_control', 'native_tuned')
 # Input path, binary Add, split middle, head intra-op, head inter-op, head intra-op spinning.
-# Last field is optional per-part (intra-op threads, spinning) after splitting late vision at add_9.
-ARM_SCHEDULES = (
-  ('u8', False, True, 4, 1, True, None), ('u8', True, False, 4, 1, True, None), ('lut', False, True, 4, 1, True, None),
-) + tuple(('u8', False, True, 4, 1, True, ((6, first), (n, not first))) for first in (True, False) for n in (6, 4, 2))
+# Then late parts (threads, spinning), exact cubing of widened FP16 values, CPU I/O binding.
+ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, True, late, cubes, bound)
+                      for late in (None, ((6, False), (4, True))) for cubes in (False, True) for bound in (False, True))
 ARM_LATE = (
   'aeb8131cede2c0a908c2a6a8d1af8ce3c3b53cf9b6ba0e4a8627876548570ddf',
   '9656ea795acb6b6a167e75b8bee6371d9a3293884de127892318c3ca238de7eb',
@@ -4965,18 +5042,67 @@ def vision_variant(data, index, mode, add):
   return raw
 
 
+def vision_cubes(data):
+  """Only rewrite pinned FP16 -> FP32 -> Pow(x, 3) sites. A binary16 square fits exactly in binary32."""
+  import onnx
+  pins = {
+    VISION_PINS[0, 'u8', False]: (2, '857ffba3759e3dcb816d52e0e3061f5c4faa31b89a712322d6a8567f52c7f933'),
+    ARM_RESIDUAL[0]: (1, '6a8493b6547456a5da791be3f09e0f2482b498f5a6ea4636b0c58ac2aa28f5ac'),
+    ARM_RESIDUAL[1]: (1, '378115991f5b60e3b7ac1ebd8be0f0d8f332ec37de2dbd33730c71163d2cc7ad'),
+    ARM_RESIDUAL[3]: (1, 'd79300110c02e418efb3a6b4796ba2f9fa40a8a57ef28f3cf20f9894cf11b39c'),
+    FOLDED_PARTS[2][1]: (10, '2fb40d63f4649725655b2bdcfb93b3008112e1d5c60fc4069bfabbdbcbbe3215'),
+    ARM_LATE[0]: (7, '5247407b87eb04623bc02858f11ccfe2c09e4000f0e40871a4ec4fa7935dec56'),
+    ARM_LATE[1]: (3, '76fa84da16b4aa5a1924627e446a54cc25b22c0d0404588a1997b3e7c09e9c6b'),
+  }
+  digest = hashlib.sha256(data).hexdigest()
+  require(digest in pins, 'Unexpected cube source')
+  expected, pin = pins[digest]
+  model = onnx.load_from_string(data)
+  g = model.graph
+  init = {v.name: v for v in g.initializer}
+  casts = {n.output[0] for n in g.node if n.op_type == 'Cast' and next(a.i for a in n.attribute if a.name == 'to') == onnx.TensorProto.FLOAT}
+  # These two casts occur at the end of the preceding pinned middle fragments.
+  casts.update(('InsertedPrecisionFreeCast_vision/conv2d_15', 'InsertedPrecisionFreeCast_vision/conv2d_19'))
+  count = 0
+  for node in list(g.node):
+    if node.op_type != 'Pow' or node.input[0] not in casts:
+      continue
+    x, power = node.input
+    require(onnx.numpy_helper.to_array(init[power]).item() == 3.0, 'Unexpected exponent')
+    square = node.output[0]+'_square'
+    g.node.insert(list(g.node).index(node), onnx.helper.make_node('Mul', [x, x], [square]))
+    node.op_type = 'Mul'
+    node.input[:] = [square, x]
+    count += 1
+  used = {name for node in g.node for name in node.input}
+  for weight in list(g.initializer):
+    if weight.name not in used:
+      g.initializer.remove(weight)
+  onnx.checker.check_model(model, full_check=True)
+  raw = model.SerializeToString()
+  require(count == expected and hashlib.sha256(raw).hexdigest() == pin, 'Changed cube graph')
+  return raw
+
+
 def vision_candidates(paths, files):
   """Share sealed fragments across trials. Never keep more than one inference chain loaded."""
-  _, middle, late, heads = paths
-  needed = {(0, mode, add) for mode, add, *_ in ARM_SCHEDULES} | {(1, 'ref', True), (2, 'ref', True)}
-  variants = {key: files.enter_context(sealed_file(vision_variant(paths[key[0]].read_bytes(), *key))) for key in sorted(needed)}
+  first, middle, late, heads = paths
+  first = files.enter_context(sealed_file(vision_variant(first.read_bytes(), 0, 'u8', False)))
   parts = split_middle(middle.read_bytes(), files)
   late_parts = split_late(late.read_bytes(), files)
+  def cubes(path):
+    return files.enter_context(sealed_file(vision_cubes(path.read_bytes())))
+  cubed_first = cubes(first)
+  cubed_middle = [cubes(path) if i != 2 else path for i, path in enumerate(parts)]
+  cubed_late = cubes(late)
+  cubed_split = [cubes(path) for path in late_parts]
   candidates = {}
   for profile in ARM_SCHEDULES:
-    mode, add, split = profile[:3]
-    candidates[profile] = (variants[(0, mode, add)], parts if split else variants.get((1, 'ref', add), middle),
-                           late_parts if profile[-1] else variants.get((2, 'ref', add), late), heads)
+    split, rewrite = profile[6:8]
+    if rewrite:
+      candidates[profile] = (cubed_first, cubed_middle, cubed_split if split else cubed_late, heads)
+    else:
+      candidates[profile] = (first, parts, late_parts if split else late, heads)
   return candidates
 
 
@@ -5013,10 +5139,10 @@ def split_late(data, files):
 
 
 def schedule_details(index):
-  mode, add, split, heads, inter, spin, late = ARM_SCHEDULES[index]
+  mode, add, split, heads, inter, spin, late, cubes, bound = ARM_SCHEDULES[index]
   return dict(threads=[4, [6, 2, 6, 2] if split else 2, [n for n, _ in late] if late else 6, heads],
               run_spin=[True, True, [active for _, active in late] if late else False, spin], head_inter_op=inter,
-              folded_casts=46, input_path=mode, binary_adds=38 if add else 0)
+              folded_casts=46, input_path=mode, binary_adds=38 if add else 0, widened_cubes=15 if cubes else 0, cpu_binding=bound)
 
 
 def read_schedule(raw):
@@ -5221,11 +5347,11 @@ def native_usb_source(*, folded=False, tuned=False):
     preamble += 'NATIVE_PATHS = FOLDED_PATHS\n'
   preamble += 'USB_BALANCED = USB_BRIDGE = USB_PAIRED = USB_SPACED = True\nDUAL_PATHS = NATIVE_PATHS\n'
   functions = (snapshot, cpu_references, sealed_file, pulse_controls, pattern_pair, line_samples, cpu_execution_graph,
-               cut_stage, arm_files, native_session, arm_chain, qualify_chain, layer_row, compare_photo, timing_summary,
+               cut_stage, arm_files, native_session, BoundCPU, arm_chain, qualify_chain, layer_row, compare_photo, timing_summary,
                failure, reverse_offroad, take_research_lock, resident_memory, resident_worker, monitor_resident, watch, host, host_main,
                motion_xor, strip_sizes, motion_strips, usb_count, usb_tag, PairedUSB, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve,
                tcp_retrans, bridge_state, encode_reply_delta, bridge_reply, usb_interface, usb_listener, fold_arm_constants,
-               split_middle, split_late, pixel_normalizer, vision_variant, vision_candidates, select_schedule, paced_profile, tune_chain,
+               split_middle, split_late, pixel_normalizer, vision_variant, vision_cubes, vision_candidates, select_schedule, paced_profile, tune_chain,
                observe_cpu, native_usb_trial)
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
 
@@ -5561,6 +5687,7 @@ def main():
     report.update(steady_frames=usb_count(True), threads=dict(native_control=2, native_tuned=selected.get('threads')),
                   run_spin=selected.get('run_spin'), head_inter_op=selected.get('head_inter_op'),
                   input_path=selected.get('input_path'), binary_adds=selected.get('binary_adds'),
+                  widened_cubes=selected.get('widened_cubes'), cpu_binding=selected.get('cpu_binding'),
                   outage_limit_ms=OUTAGE_MS,
                   codec=dict(native_control='motion_hint_state_digest_fp16', native_tuned='verified_zero_residual_xor_fp16'),
                   request_gap_ms=COPY_GAP_MS, response_gap_ms=0, synthetic_photo=True,
