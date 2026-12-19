@@ -3408,6 +3408,29 @@ class PairedUSB:
     require(remaining > 0, 'Paired USB receipt expired')
     return usb_receive(self.links[0], secret, kind, seq, maximum, timeout=remaining)
 
+  def drain_idle(self, secret, kind, scheduled):
+    """Verify delayed copies in the existing inter-frame slack. Never consume a new frame."""
+    from openpilot.tools.jetson.transport.base import LinkTimeout
+    verified = 0
+    while self.pending:
+      left = (scheduled-time.perf_counter_ns())*1e-9 - .002
+      if left <= 0:
+        break
+      lane = self.next_rx.index(min(self.next_rx))
+      seq = self.next_rx[lane]
+      require(seq < self.next_frame and seq in self.pending, 'Invalid idle duplicate sequence')
+      link = self.links[lane]
+      if not select.select([link.sock], [], [], left)[0] or scheduled-time.perf_counter_ns() < 2_000_000:
+        break
+      try:
+        data = usb_receive(link, secret + b'pair' + bytes([lane]), kind, seq, 8192, timeout=.0008)
+      except LinkTimeout:
+        break  # leave the buffered prefix for the normal receive path
+      require(self.pending.pop(seq) == hashlib.sha256(data).digest(), 'Conflicting paired copy')
+      self.next_rx[lane] += 1
+      verified += 1
+    return verified
+
   def sample_lanes(self):
     now = tuple(tcp_retrans(link) for link in self.links)
     if self.lane_start is None:
@@ -3986,13 +4009,16 @@ def arm_chain(paths, *, folded=False, schedule=None):
     inter = 1
     if schedule is not None:
       require(not folded and schedule in ARM_SCHEDULES, 'Unexpected ARM schedule')
-      _, _, split, head_threads, head_inter, head_spin = schedule
+      _, _, split, head_threads, head_inter, head_spin, late = schedule
       spin = stage != 'armlate'
       if stage == 'armheads':
         threads, inter, spin = head_threads, head_inter, head_spin
       if stage == 'armmid' and split:
         chain.append([create(part, n, True, outputs=2 if i % 2 == 0 else 1)
                       for i, (part, n) in enumerate(zip(path, (6, 2, 6, 2), strict=True))])
+        continue
+      if stage == 'armlate' and late:
+        chain.append([create(part, n, active) for part, (n, active) in zip(path, late, strict=True)])
         continue
     chain.append([create(path, threads, spin, inter=inter, unpack=folded and stage == 'armheads')])
   durations = [[] for _ in chain]
@@ -4173,16 +4199,49 @@ def tcp_outage(link):
   return lanes
 
 
-def request_volume(link, sizes):
-  """Steady JLNK bytes on both connections. A single MSS sample estimates size, not packet loss."""
+def request_mss(link):
   import socket
-  require(sizes and all(n > 0 and n % 2 == 0 for n in sizes), 'Invalid paired lengths')
   try:
     mss = [lane.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG) for lane in link.links]
-    if min(mss) <= 0:
-      mss = None
+    return mss if len(mss) == 2 and min(mss) > 0 else None
   except (AttributeError, OSError):
-    mss = None
+    return None
+
+
+class StripCompressor:
+  """Retry only small, verified compact strips which would span multiple TCP segments."""
+  def __init__(self, fast, mss):
+    import zstandard as zstd
+    self.fast = fast
+    self.target = min(mss) if mss else None
+    self.dense = zstd.ZstdCompressor(level=16, write_content_size=False) if mss else None
+    self.retries = self.fitted = self.saved = 0
+
+  def compress(self, data):
+    from openpilot.selfdrive.modeld.jetlink import protocol as wire
+    result = self.fast.compress(data)
+    # Initial and nonzero-residual packets use the full input, never the slower encoder.
+    if self.target is None or len(data) > RAW_SIZE-IMAGE_SIZE+sum(strip_sizes(b'\0\0')):
+      return result
+    def length(body):
+      size = wire.HEADER_SIZE + 32 + 5 + 2 + len(body)  # authentication, kind/CRC, two vectors
+      return size + int(size % wire.PACKET_MULTIPLE == 0)
+    before = length(result)
+    if before > self.target:
+      self.retries += 1
+      alternative = self.dense.compress(data)
+      after = length(alternative)
+      if after < before:
+        self.saved += before-after
+        self.fitted += int(after <= self.target)
+        return alternative
+    return result
+
+
+def request_volume(link, sizes):
+  """Steady JLNK bytes on both connections. A single MSS sample estimates size, not packet loss."""
+  require(sizes and all(n > 0 and n % 2 == 0 for n in sizes), 'Invalid paired lengths')
+  mss = request_mss(link)
   return dict(paired_bytes=sum(sizes), end_mss=mss,
               copies_over_mss=[sum(n > 2*m for n in sizes) for m in mss] if mss else None)
 
@@ -4206,16 +4265,20 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
   if balanced:
     import zstandard as zstd
     compressor = zstd.ZstdCompressor(level=1)
+    if candidate:
+      compressor = StripCompressor(compressor, request_mss(link))
   prediction = [] if reuse_motion else None
   scheduled = misses = skipped = cold = fallbacks = compact_frames = 0
   previous_reply = b''
-  delta_frames = reply_bytes = 0
+  delta_frames = reply_bytes = idle_verified = 0
   if journal is not None:
     require(bounded and bridge and hash_outputs and len(reference) == (count+1 if candidate else 0), 'Missing original replies')
     journal.update(completed=0, matched=0 if candidate else None, misses=0, skipped=0, service_over_50ms=0, steady_ns=[])
   for i in range(count + 1):
     image = photo_frame(planes, i)
     if i:
+      if candidate and link.pending:
+        idle_verified += link.drain_idle(secret, Msg.INFER_RESP, scheduled)
       left = scheduled - time.perf_counter_ns()
       if left > 0:
         time.sleep(left*1e-9)
@@ -4317,6 +4380,10 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       result['outside_service_total_ms'] = timing_summary(residual, count=count)
       result['service_over_50ms'] = sum(row[3] > period for row in trace[1:])
       result['request_volume'] = request_volume(link, sizes)
+      if candidate:
+        result['idle_verified_replies'] = idle_verified
+        result['request_volume'].update(target_mss=compressor.target, compact_retries=compressor.retries,
+                                        fitted_frames=compressor.fitted, paired_bytes_saved=2*compressor.saved)
       result['compact_frames'] = compact_frames
       result.update(delta_replies=delta_frames, paired_reply_payload_bytes=reply_bytes)
     if hasattr(link, 'paired_receive'):
@@ -4832,10 +4899,14 @@ def fold_arm_constants(data, index):
 
 TUNED_PATHS = ('native_control', 'native_tuned')
 # Input path, binary Add, split middle, head intra-op, head inter-op, head intra-op spinning.
-# Retain the three closest measured profiles (6, 4, 7) before varying only output scheduling.
+# Last field is optional per-part (intra-op threads, spinning) after splitting late vision at add_9.
 ARM_SCHEDULES = (
-  ('u8', False, True, 4, 1, True), ('u8', True, False, 4, 1, True), ('lut', False, True, 4, 1, True),
-) + tuple(('u8', False, True, n, inter, spin) for spin in (True, False) for n, inter in ((2, 3), (3, 2), (4, 2)))
+  ('u8', False, True, 4, 1, True, None), ('u8', True, False, 4, 1, True, None), ('lut', False, True, 4, 1, True, None),
+) + tuple(('u8', False, True, 4, 1, True, ((6, first), (n, not first))) for first in (True, False) for n in (6, 4, 2))
+ARM_LATE = (
+  'aeb8131cede2c0a908c2a6a8d1af8ce3c3b53cf9b6ba0e4a8627876548570ddf',
+  '9656ea795acb6b6a167e75b8bee6371d9a3293884de127892318c3ca238de7eb',
+)
 VISION_PINS = {
   (0, 'ref', True): '0eda53d67518241a15864d85cfa6801677113e34c75a3991dc814b04b17d75a3',
   (0, 'u8', False): '5fc8cce40c897425f4ecd6f825752b7c60e2f123efa52b74a780fcf7a3ea2b81',
@@ -4900,11 +4971,12 @@ def vision_candidates(paths, files):
   needed = {(0, mode, add) for mode, add, *_ in ARM_SCHEDULES} | {(1, 'ref', True), (2, 'ref', True)}
   variants = {key: files.enter_context(sealed_file(vision_variant(paths[key[0]].read_bytes(), *key))) for key in sorted(needed)}
   parts = split_middle(middle.read_bytes(), files)
+  late_parts = split_late(late.read_bytes(), files)
   candidates = {}
   for profile in ARM_SCHEDULES:
     mode, add, split = profile[:3]
     candidates[profile] = (variants[(0, mode, add)], parts if split else variants.get((1, 'ref', add), middle),
-                           variants.get((2, 'ref', add), late), heads)
+                           late_parts if profile[-1] else variants.get((2, 'ref', add), late), heads)
   return candidates
 
 
@@ -4929,9 +5001,21 @@ def split_middle(data, files):
           for i, pin in enumerate(ARM_RESIDUAL)]
 
 
+def split_late(data, files):
+  """Keep the 8x16 residual stack intact. Pass its FP32 output directly into the downsampling stage."""
+  import onnx
+  require(hashlib.sha256(data).hexdigest() == FOLDED_PARTS[2][1], 'Unexpected late vision source')
+  model = onnx.load_from_string(data)
+  cut = onnx.helper.make_tensor_value_info('InsertedPrecisionFreeCast_vision/add_9', onnx.TensorProto.FLOAT, [1, 256, 8, 16])
+  cuts = (model.graph.input, [cut], model.graph.output)
+  return [files.enter_context(sealed_file(cut_stage(model, f'armlate{i}', cuts[i], cuts[i+1], pin)))
+          for i, pin in enumerate(ARM_LATE)]
+
+
 def schedule_details(index):
-  mode, add, split, heads, inter, spin = ARM_SCHEDULES[index]
-  return dict(threads=[4, [6, 2, 6, 2] if split else 2, 6, heads], run_spin=[True, True, False, spin], head_inter_op=inter,
+  mode, add, split, heads, inter, spin, late = ARM_SCHEDULES[index]
+  return dict(threads=[4, [6, 2, 6, 2] if split else 2, [n for n, _ in late] if late else 6, heads],
+              run_spin=[True, True, [active for _, active in late] if late else False, spin], head_inter_op=inter,
               folded_casts=46, input_path=mode, binary_adds=38 if add else 0)
 
 
@@ -5128,7 +5212,7 @@ def native_usb_source(*, folded=False, tuned=False):
   preamble, boundary, _ = Path(__file__).read_text().partition('\ndef artifacts(')
   require(boundary, 'Missing native source boundary')
   for name in ('PATTERN_SHA', 'ARM_EXPORT', 'ARM_CHAIN', 'IMAGES', 'NATIVE_PROFILES', 'IMAGE_SIZE', 'RAW_SIZE',
-               'COPY_GAP_MS', 'FOLDED_PATHS', 'FOLDED_PARTS', 'NATIVE_PATHS', 'TUNED_PATHS', 'ARM_SCHEDULES', 'ARM_RESIDUAL', 'VISION_PINS'):
+               'COPY_GAP_MS', 'FOLDED_PATHS', 'FOLDED_PARTS', 'NATIVE_PATHS', 'TUNED_PATHS', 'ARM_SCHEDULES', 'ARM_RESIDUAL', 'ARM_LATE', 'VISION_PINS'):
     preamble += f'{name} = {globals()[name]!r}\n'
   require(not (folded and tuned), 'Conflicting CPU trials')
   if tuned:
@@ -5141,7 +5225,8 @@ def native_usb_source(*, folded=False, tuned=False):
                failure, reverse_offroad, take_research_lock, resident_memory, resident_worker, monitor_resident, watch, host, host_main,
                motion_xor, strip_sizes, motion_strips, usb_count, usb_tag, PairedUSB, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve,
                tcp_retrans, bridge_state, encode_reply_delta, bridge_reply, usb_interface, usb_listener, fold_arm_constants,
-               split_middle, pixel_normalizer, vision_variant, vision_candidates, select_schedule, paced_profile, tune_chain, observe_cpu, native_usb_trial)
+               split_middle, split_late, pixel_normalizer, vision_variant, vision_candidates, select_schedule, paced_profile, tune_chain,
+               observe_cpu, native_usb_trial)
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
 
 
