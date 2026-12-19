@@ -3181,6 +3181,22 @@ def test_native_usb_report(fault):
         with pytest.raises(ValueError, match='Unexpected GPU policy'):
           level5.verify_native_usb(report, timings, tuned=True, stem=True)
         assert level5.verify_native_usb(report, timings, **args)['gpu_inference_measured']
+        args['front_gpu'] = True
+        with pytest.raises(ValueError, match='Unexpected GPU front'):
+          level5.verify_native_usb(report, timings, **args)
+        front = dict(pin=level5.FRONT_PIN, checked=72, activations=3, frames=281, transfer_bytes=524288)
+        tested['request_pair']['front_rescues'] = 1
+        for bad in (dict(pin='0'*64), dict(checked=71), dict(activations=2), dict(frames=280), dict(transfer_bytes=2097152)):
+          tested['cuda_front'] = front | bad
+          with pytest.raises(ValueError, match='Invalid GPU front'):
+            level5.verify_native_usb(report, timings, **args)
+        tested['cuda_front'] = front
+        for invalid in (True, -1, 3, None):
+          tested['request_pair']['front_rescues'] = invalid
+          with pytest.raises(ValueError, match='front reply count'):
+            level5.verify_native_usb(report, timings, **args)
+        tested['request_pair']['front_rescues'] = 1
+        assert level5.verify_native_usb(report, timings, **args)['gpu_inference_measured']
         return
       if fault == 'tuned_stem_late':
         args = dict(tuned=True, stem=True, late_gpu=True)
@@ -4664,12 +4680,14 @@ def test_cuda_stem_is_opt_in_and_isolated(monkeypatch, capsys):
   assert not any(report[k] for k in ('driving_approved', 'full_gpu_inference', 'engine_built', 'production_cache_published', 'numerical_equivalence_verified'))
 
 
-@pytest.mark.parametrize('fault', ['none', 'capture', 'replay', 'drift', 'input', 'short'])
+@pytest.mark.parametrize('fault', ['none', 'front', 'front_drift', 'capture', 'replay', 'drift', 'input', 'short'])
 def test_cuda_stem_buffers_and_fail_closed(monkeypatch, fault):
   import ctypes as c
   import numpy as np
   scope = {}
-  exec(level5.native_usb_source(tuned=True, stem=True), scope)
+  extended = fault.startswith('front')
+  exec(level5.native_usb_source(tuned=True, stem=True, policy_gpu=extended, front_gpu=extended), scope)
+  sizes = []
   allocated, events = {}, []
   def alloc(n):
     block = c.create_string_buffer(n)
@@ -4677,12 +4695,22 @@ def test_cuda_stem_buffers_and_fail_closed(monkeypatch, fault):
     return c.addressof(block)
   def copy(dst, src, n, stream):
     assert stream == 7
+    sizes.append(n)
     c.memmove(dst, src, n)
   def enqueue(image, weights, output, stream):
     assert all(k in allocated for k in (image, weights, output))
     events.append('kernel')
     if fault == 'capture' and len(events) == 2:
       raise RuntimeError('bad capture')
+  def activate(src, weights, dst, stream, grid, extra):
+    assert src in allocated and dst in allocated and stream == 7
+    assert c.sizeof(allocated[weights-14144*4]) == 18944*4
+    assert grid == (4096 if extra == (0,) else 1024, 1, 128)
+    events.append(extra)
+  def end_capture(stream):
+    if extended:
+      assert sizes == [786432, 524288]
+    return 8
   def replay(graph, stream):
     assert (graph, stream) == (9, 7)
     events.append('replay')
@@ -4690,25 +4718,34 @@ def test_cuda_stem_buffers_and_fail_closed(monkeypatch, fault):
       raise RuntimeError('bad replay')
   cuda = SimpleNamespace(host_alloc=alloc, malloc=alloc, host_free=allocated.pop, free=allocated.pop,
                          stream_create=lambda: 7, stream_sync=lambda _: None, stream_destroy=lambda _: events.append('closed'),
-                         memcpy_h2d_async=copy, memcpy_d2h_async=copy, stream_begin_capture=lambda _: None,
-                         stream_end_capture=lambda _: 8, graph_instantiate=lambda _: 9, graph_launch=replay,
+                         memcpy_h2d_async=copy, memcpy_d2h_async=copy, stream_begin_capture=lambda _: sizes.clear(),
+                         stream_end_capture=end_capture, graph_instantiate=lambda _: 9, graph_launch=replay,
                          graph_destroy=lambda _: events.append('graph'), graph_exec_destroy=lambda _: events.append('exec'))
   monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(cudart=cuda))
   expected = np.zeros((1, 64, 64, 128), np.float32)
   if fault == 'drift':
     expected.flat[-1] = -0.
+  taps = [np.zeros((1, 64, h, 2*h), np.float32) for h in (64, 32, 32)]
+  if fault == 'front_drift':
+    taps[1].flat[-1] = -0.
   ort = SimpleNamespace(SessionOptions=SimpleNamespace, GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL=0),
-                        InferenceSession=lambda *args, **kwargs: SimpleNamespace(run=lambda *a: [expected]))
+                        InferenceSession=lambda path, **kwargs: SimpleNamespace(run=lambda *a: taps if path == 'reference' else [expected]))
   monkeypatch.setitem(sys.modules, 'onnxruntime', ort)
-  scope.update(stem_parameters=lambda _: np.ones(14144, np.float32), compile_stem=lambda *_: enqueue)
+  scope.update(stem_parameters=lambda _: np.ones(14144, np.float32), compile_stem=lambda *_, front=False: activate if front else enqueue)
   feeds = {name: np.zeros((1, 12, 128, 256), np.uint8)[:, :, :, ::-1] for name in level5.IMAGES}
   if fault == 'input':
     feeds['img'] = feeds['img'].astype(np.float32)
   def attempt():
-    with scope['jetlink_stem'](SimpleNamespace(read_bytes=lambda: b'pin'), {'fixed': [(feeds,)]*(23 if fault == 'short' else 24)}, {}) as gpu:
+    samples = {'fixed': [(feeds,)]*(23 if fault == 'short' else 24)}
+    front = (np.ones(4800, np.float32), 'reference') if extended else None
+    with scope['jetlink_stem'](SimpleNamespace(read_bytes=lambda: b'pin'), samples, {}, front=front) as gpu:
       assert gpu.checked == 24 and len(gpu.times) == 26
+      sizes.clear()
       assert gpu.run(feeds) is gpu.run(feeds)
-  if fault == 'none':
+      if extended:
+        assert gpu.front_checks == 72 and not sizes  # replay has no extra host copies
+        assert [v for v in events if isinstance(v, tuple)] == [(0,), (1,), (2,)]*2
+  if fault in ('none', 'front'):
     attempt()
     assert events.count('kernel') == 2 and events.count('replay') == 27
   else:
@@ -4902,3 +4939,48 @@ def test_policy_graph_reuse_and_replay(monkeypatch):
     assert run(data*2)[0] is out and (out == 3).all() and len(owners) == 6
     with pytest.raises(ValueError, match='policy input'):
       run(data.astype(np.float16))
+
+
+def test_cuda_front_command(monkeypatch, capsys):
+  with pytest.raises(ValueError, match='requires policy'):
+    level5.native_usb_source(tuned=True, stem=True, front_gpu=True)
+  opts = dict(tuned=True, stem=True, policy_gpu=True)
+  assert 'void nexo_front' not in level5.native_usb_source(**opts)
+  opts['front_gpu'] = True
+  src = level5.native_usb_source(**opts)
+  assert len(shlex.quote(src).encode()) < 130000 and 'build_serialized_network' not in src
+  scope = {}
+  exec(src, scope)
+  assert scope['JETLINK_FRONT'] and scope['JETLINK_POLICY'] and not scope['JETLINK_LATE']
+  assert scope['FRONT_KERNEL'] == level5.FRONT_KERNEL and scope['FRONT_PIN'] == level5.FRONT_PIN
+  with pytest.raises(ValueError, match='front source'):
+    scope['front_parts'](b'untrusted')
+  def client(mode, **kw):
+    assert mode == level5.NATIVE_USB and kw == opts
+    return dict(status='native_usb_measured', gpu_inference_measured=True)
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-front'])
+  assert level5.main() == 0
+  report = json.loads(capsys.readouterr().out)
+  assert report['trial'] == 'jetlink_cuda_front' and report['front_reply_ms'] == 4
+  assert not any(report[k] for k in ('driving_approved', 'full_gpu_inference', 'engine_built', 'production_cache_published'))
+
+
+@pytest.mark.parametrize('pending,queued,expected', [([1, 1], [1, 1], 1), ([1, 0], [1, 1], 0),
+                                                     ([1, None], [1, 1], 0), ([1, 1], [1, None], 0), ([1, 1], [0, 1], 0)])
+def test_early_front_reply_requires_tcp_and_queue_evidence(monkeypatch, pending, queued, expected):
+  lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
+  pair = level5.PairedUSB(lanes[:2], 1, reserve=lanes[2], receive_reserve=True, duplex=True, recovery=True)
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [None if n is None else dict(unacked=n) for n in pending])
+  monkeypatch.setattr(pair, 'queued_bytes', lambda lane: queued[lanes.index(lane)])
+  monkeypatch.setattr(level5, 'usb_send', lambda lane, *args, **kw: setattr(lane, 'last_send', dict(bytes_written=72)))
+  args = (bytes(32), 2, 2, b'output', level5.time.monotonic()+1)
+  pair.primary_received = 1.
+  pair.check_front_reply(*args, sent_at=1.003)
+  assert pair.reply_count == 0
+  pair.check_front_reply(*args, sent_at=1.030)
+  pair.check_front_reply(*args, sent_at=1.030)
+  assert pair.reply_count == pair.front_rescues == expected
+  pair.recover_outstanding(*args)
+  pair.silence_copy(*args)
+  assert pair.reply_count == 1
