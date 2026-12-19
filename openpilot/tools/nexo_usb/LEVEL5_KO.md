@@ -1209,3 +1209,27 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 - 로컬 인코더 교차 검사에서 요청 281건의 전송 바이트가 같고 구·신 수신기에서 모두 원본으로 복원됐습니다. 연속 입력의 인코딩 스레드 CPU 시간 중앙값은 0.351→0.294ms, P95는 1.028→0.877ms, 최대는 2.324→2.829ms였습니다. 실제 콤마4에서의 효과는 미확인입니다.
 - ajouatom/openpilot carrot-wip `3f8d2fefaf92d6d31c787bc1c916b2d10701383e`, fallen8angel/openpilot_Carrot carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`, fallen8angel/carrot-jetson main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`에서 third_party/jetlink/jetlink/server/backends/ort/worker.py(블롭 `a8bc9962bc30f712bab5ddd415204b26c54f517b`)와 transport/tcp.py(블롭 `28c2f0aa72ea2b24a11cccb62d2df26e10b5c071`)를 대조했습니다. 세션 입출력 이름 연결, 당근젯슨의 queues.py(블롭 `87095fc02fe557628f18493ac02100295a05e9c2`) 및 기존 전송 코드를 유지합니다. 써니파일럿과 콤마 미러의 master, countpia-a/openpilot과 ajouatom/carrot-jetson의 기본 브랜치 SHA는 앞 절의 기록과 같습니다. 외부 코드나 패키지 추가 없이 기존 Jetlink·ORT의 MIT 고지를 유지했습니다.
 - 차량에서 물리적으로 분리한 벤치에서만 시동 OFF, Offroad, 다른 연구 및 외장 AI 미실행을 확인한 뒤 `--parked-no-research --disconnected-bench --test-native-tuned`를 실행합니다. 모델·엔진, N16, DM, HUD, 7000번 관리 서버, 커널과 운영 설정은 변경하지 않습니다. 새 버전의 Jetson 실측, 실제 카메라, HUD 동시 동작 및 주행 안전 검증은 남아 있습니다.
+
+## 원본 대조군의 동시 재전송과 조건부 보조 요청
+
+### 장치에서 확인한 범위
+
+- 콤마4와 Jetson에서 `f4efe9cc2f2e20fb3e08a1e5f6201e997f21fc27` 검사는 native_control의 0~8번만 완료하고 9번에서 중단됐습니다. 첫 응답은 162.95ms, 연속 8건의 전체 중앙값 / P95 / 최대는 94.65 / 100.65 / 103.69ms, Jetson 처리만 83.63 / 87.32 / 89.26ms였습니다. 8건 모두 50ms 초과입니다. 세제곱 15곳과 CPU 버퍼 재사용의 장치 성능 및 오차는 아직 측정되지 않았습니다.
+- 9번은 기상 0.16ms, 보호 검사 1.59ms, 인코딩 6.56ms, 양쪽 송신 호출은 1,441바이트씩 1.45 / 0.29ms에 성공했습니다. 송신 호출 성공은 상대편 수신 완료를 보장하지 않습니다. 직전 표본 이후 두 TCP 소켓의 누적 재전송이 각각 1회 증가했습니다. 검사 구간의 usb0 전체 tx_dropped 증가량은 11건입니다. 특정 요청의 손실 개수로 해석할 수 없습니다.
+- 250.43ms 중단 시 두 소켓의 RTO가 210ms였고 미확인·유실·재전송 중인 세그먼트 수는 0이었습니다. 요청이 210ms 늦게 도착했다면 원본 처리 중앙값을 더해 한도를 넘길 수 있습니다. 해당 프레임의 Jetson 수신 시각과 처리시간은 없습니다. ACK 지연, 이전 복사본, 요청 또는 응답 손실, 연산 지연을 분리하지 못했습니다. 과거 700ms 지연과 같은 원인인지도 미확인입니다.
+
+### 분리 벤치용 변경
+
+- 기존 원본 CPU 세션과 독립 피드백, 무압축 원본 응답을 유지합니다. 대조군의 요청도 기존 무손실 영상 압축과 MSS 초과 시 재압축을 사용합니다. 양쪽에서 전체 영상열의 SHA-256을 대조합니다. 후보의 매 프레임 응답과 원본은 다음 피드백 전에 바이트 단위로 대조합니다. 검사 형식이 달라졌으므로 이전 대조군의 통신 시간과 직접 비교할 때 주의가 필요합니다.
+- 두 기본 TCP 요청의 5ms 간격을 유지합니다. 두 번째 송신 직후와 추가 대기 9ms 뒤 모두 두 소켓에 미확인 데이터가 있고 현재 응답이 보이지 않을 때만, 미리 연결한 같은 USB 경로의 세 번째 소켓에 같은 요청을 1회 더 보냅니다. 미확인 데이터에는 지연 ACK도 포함될 수 있습니다. 이는 손실을 확정하는 검사가 아닙니다. 첫 영상은 기존 단일 경로입니다.
+- 보조 요청의 순번 및 원래 프레임 번호를 별도로 인증합니다. 처음 받은 유효 요청만 연산하고 원래 두 요청과 보조 요청의 내용이 모두 일치해야 완료합니다. 오래된 복사본은 다음 요청의 수신 근거에서 제외합니다. 미확인 프레임 20개 한도와 250ms 중단 조건을 유지합니다. 기본 요청 두 개가 모두 밀려도 보조 요청이 먼저 도착할 수 있으나 경로 전체 장애, 응답 두 개 동시 지연, Jetson 과부하에는 이 효과를 기대할 수 없습니다.
+- request_pair.rescue_first는 보조 요청을 먼저 채택한 횟수입니다. response_pair.rescue_count와 rescue_bytes는 콤마 송신 횟수와 JLNK 바이트입니다. request_volume.with_reserve_bytes는 연속 기본 및 보조 요청의 합계입니다. 첫 영상과 종료 확인, TCP/IP 헤더는 제외합니다. 기본 두 소켓의 재전송과 보조 소켓의 reserve_retrans를 분리합니다.
+- 응답이 늦을 때 예정 시각 기준 약 120ms 및 230ms에 TCP_INFO와 usb0 누적 송신 드롭을 조회합니다. 정상 완료 시 slow_probe, 중단 시 partial.current.in_flight.request_write.ack_probe.stalls에서 확인합니다. 조회가 늦거나 생략될 수 있습니다. 쓰기 구간에는 조건부 대기와 보조 전송도 포함됩니다.
+
+### 출처와 검증 한계
+
+- 당근 원본 ajouatom/openpilot carrot-wip `3f8d2fefaf92d6d31c787bc1c916b2d10701383e`, fallen8angel/openpilot_Carrot carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`, fallen8angel/carrot-jetson main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 third_party/jetlink/jetlink/transport/tcp.py 및 server/backends/ort/worker.py 블롭은 직전 절과 동일합니다. 보조 저장소 fallen8angel/sunnypilot master `5e47de5df2bbd8496a3307b6b43061a626716208`와 fallen8angel/openpilot master `7b463c9ba4eef682ba179e5ac24da4110d65d573`의 HEAD를 확인했습니다.
+- 기존 Jetlink 송수신, 메시지 인증, ORT 연산을 재사용합니다. 조건부 보조 연결은 양쪽에서 같은 연구 스크립트를 사용할 때만 작동하는 자체 실험입니다. 외부 소스 이식, 패키지 추가 및 MIT 고지 변경은 없습니다. N16, 운행 모델과 엔진, DM, 차량 안전, HUD, 관리 서버, 읽기 전용 보호와 커널 설정은 변경하지 않습니다.
+- 로컬 TCP에서 두 기본 요청의 전달을 700ms 보류하고 TCP 미확인 상태를 모의했습니다. 첫 구현에서는 이전 응답 복사본 때문에 두 번째 프레임의 보조 송신이 생략됐습니다. 수정 후 20건씩 6회에서 84건을 보조 연결로 먼저 전달하고 120건 모두 정상 대조했습니다. P95 18.90ms, 최대 26.95ms였습니다. 보조 연결 없이 250.74ms, 두 응답을 모두 지연시키면 250.19ms에 중단했습니다. 저장된 출력과 모의 상태를 사용한 결과이며 물리 USB, 실제 패킷 손실 및 Jetson 연산은 포함하지 않습니다.
+- 시동 OFF, Offroad, 차량과 물리적으로 분리된 벤치, 다른 AI와 연구 미실행 조건에서만 기존 `--parked-no-research --disconnected-bench --test-native-tuned` 검사를 실행합니다. 고정 입력 24건과 연속 281건의 무오차, 첫 프레임 및 280개 연속 슬롯의 50ms 기한과 누락 여부를 각각 확인합니다. 실기와 장시간 HUD 동시 검증 전에는 병합과 실사용 배포를 보류합니다.
+- 파일을 고정한 최종 로컬 회귀 검사 743건과 Ruff 및 git diff --check를 통과했습니다. 별도 저장 응답의 TCP 재생에서 대조군과 후보 각각 영상 및 출력 해시, 복사본 280쌍이 일치했습니다. 후보의 50ms 초과는 2건, 최대 92.82ms였습니다. 로컬 x86에서 실제 CPU 연산까지 연결한 추가 실험은 대조군 1번에서 250.15ms로 중단됐습니다. 계측 재실행에서는 첫 연산만 297.31ms가 소요됐습니다. 250ms 한도를 바꾸지 않았으며 이 결과를 Jetson의 실측으로 사용하지 않습니다.

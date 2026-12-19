@@ -3083,7 +3083,7 @@ def test_native_usb_no_build_source():
                                    'folded', 'folded_late', 'folded_missing', 'folded_drift',
                                    'tuned', 'tuned_rank', 'tuned_late', 'tuned_count', 'tuned_gap', 'tuned_server_gap', 'tuned_vision',
                                    'tuned_reload', 'tuned_duplicate', 'tuned_stage', 'tuned_cpu', 'tuned_compact', 'tuned_counter',
-                                   'tuned_volume', 'tuned_delta_control'])
+                                   'tuned_volume', 'tuned_delta_control', 'tuned_images', 'tuned_rescue', 'tuned_wins', 'tuned_bytes'])
 def test_native_usb_report(fault):
   init = 6210568192
   monitor = dict(initial_available_bytes=init, runtime_floor_bytes=init-level5.RESIDENT_BUDGET, minimum_available_bytes=init-1000000000,
@@ -3113,7 +3113,17 @@ def test_native_usb_report(fault):
                paired_reply_payload_bytes=2*(280*5164-delta*500))
       for stats in (v['response_pair'], report['paths'][k]['request_pair']):
         stats.update(early_copies=5, gap_ms=0)
-      v['response_pair'].update(gap_ms=5, copy_wait_range_ms=[5.01, 5.13])
+      report['paths'][k]['image_sha256'] = v['image_sha256'] = '2'*64
+      report['paths'][k]['request_pair'].update(rescue_count=1, rescue_first=1)
+      v['response_pair'].update(gap_ms=5, copy_wait_range_ms=[5.01, 5.13], rescue_count=1, rescue_bytes=512, reserve_retrans=0)
+    if fault == 'tuned_images':
+      timings['native_control']['image_sha256'] = '3'*64
+    if fault == 'tuned_rescue':
+      tested['request_pair']['rescue_count'] = 2
+    if fault == 'tuned_wins':
+      tested['request_pair']['rescue_first'] = 2
+    if fault == 'tuned_bytes':
+      timings['native_tuned']['response_pair']['rescue_bytes'] = 0
     scores = [[24, 48, 10+i, 10+i, 12+i] for i in range(len(level5.ARM_SCHEDULES))]
     tested['screen'].update(schedule_index=0, scores=scores, reload_score=[24, 48, 12, 12, 14],
                             cpu_median=[3, 1, 1, 0], slow_cpu=[[i, 2, 1, 0, 0] for i in (7, 2, 51)],
@@ -3709,7 +3719,7 @@ def test_tuned_aborted_prefix_and_schedule(spec, monkeypatch, capsys, fault):
             out[0] = np.float16(-0.)  # numerically equal, different output bytes
         return out
       try:
-        with scope['usb_listener'](key, schedule=scores if i else None) as (peer, secret), scope['usb_decode'](strips=bool(i)) as restore:
+        with scope['usb_listener'](key, schedule=scores if i else None) as (peer, secret), scope['usb_decode'](strips=True) as restore:
           scope['usb_serve'](peer, secret, spec, infer, frames, restore, delta_replies=bool(i))
       except LinkError:
         assert i == 1
@@ -3742,10 +3752,103 @@ def test_tuned_aborted_prefix_and_schedule(spec, monkeypatch, capsys, fault):
   assert proof['current']['matched'] == proof['current']['completed'] == 2 and proof['current']['last_frame'] == 1
   assert proof['current']['in_flight']['frame'] == 2 and proof['current']['in_flight']['request_payload_bytes'] > 0
   assert all(lane['bytes_written'] > 0 for lane in proof['current']['in_flight']['request_write']['lanes'])
+  if fault == 'late':
+    stalls = proof['current']['in_flight']['request_write']['ack_probe']['stalls']
+    assert stalls[0]['elapsed_ms'] >= 119 and len(stalls[0]['lanes']) == 2
   assert proof['current']['usb0_delta']['tx_errors'] == 0
   assert proof['current']['steady_ms']['total'] == [proof['current']['last_total_ms']]*3
   assert proof['current']['steady_ms']['service'] == [proof['current']['last_service_ms']]*3
   assert len(proof['current']['tcp_info']) == 2 and all(row['rto_us'] > 0 for row in proof['current']['tcp_info'])
+
+
+
+@pytest.mark.parametrize('fault', ['none', 'first', 'second', 'late', 'repeat', 'future', 'auth', 'missing'])
+def test_reserve_delayed_primary_copies(fault):
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    rx = scope['PairedUSB']((b, d), 2, reserve=f, receive_reserve=True)
+    key, kind = os.urandom(32), Msg.INFER_REQ
+    def spare(n, seq, data):
+      level5.usb_send(e, key+(b'wrong' if fault == 'auth' else b'reserve'), kind, n, seq.to_bytes(4, 'little')+data)
+    spare(1, 3 if fault == 'future' else 2, b'A')
+    if fault in ('future', 'auth'):
+      with pytest.raises(ValueError):
+        rx.paired_receive(key, kind, 2, 1)
+      return
+    assert rx.paired_receive(key, kind, 2, 1) == b'A'
+    for j, lane in enumerate((a, c)):
+      level5.usb_send(lane, key+b'pair'+bytes([j]), kind, 2, b'X' if fault == ('first', 'second')[j] else b'A')
+      level5.usb_send(lane, key+b'pair'+bytes([j]), kind, 3, b'B')
+    level5.usb_send(a, key, kind, 4, b'end')
+    def finish():
+      assert rx.paired_receive(key, kind, 3, 1) == b'B'
+      spare(2, 2 if fault == 'repeat' else 3, b'C' if fault == 'late' else b'B')
+      if fault != 'missing':
+        level5.usb_send(e, key+b'reserve', kind, 3, b'end')
+      assert rx.paired_receive(key, kind, 4, 3, until=level5.time.monotonic()+.1) == b'end'
+    if fault != 'none':
+      with pytest.raises(ValueError, match='expired' if fault == 'missing' else 'Conflicting|Invalid reserve'):
+        finish()
+      return
+    finish()
+    assert rx.summary()['rescue_first'] == 1 and rx.summary()['rescue_count'] == 2
+
+
+def test_reserve_fourteen_slots_then_drain():
+  # 700 ms at 20 Hz. Delay both regular streams and deliver their copies only after all reserve requests.
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    rx = level5.PairedUSB((b, d), 14, reserve=f, receive_reserve=True)
+    key, kind = os.urandom(32), Msg.INFER_REQ
+    for seq in range(2, 16):
+      level5.usb_send(e, key+b'reserve', kind, seq-1, seq.to_bytes(4, 'little')+bytes([seq]))
+      assert rx.paired_receive(key, kind, seq, 1) == bytes([seq])
+    assert len(rx.pending) == 14
+    for j, lane in enumerate((a, c)):
+      for seq in range(2, 16):
+        level5.usb_send(lane, key+b'pair'+bytes([j]), kind, seq, bytes([seq]))
+    level5.usb_send(a, key, kind, 16, b'end')
+    level5.usb_send(e, key+b'reserve', kind, 15, b'end')
+    assert rx.paired_receive(key, kind, 16, 3) == b'end'
+    assert rx.summary()['rescue_first'] == 14 and not rx.pending
+
+
+@pytest.mark.parametrize('state', ['both', 'acked', 'unknown', 'recovered', 'reply', 'stale', 'expired'])
+def test_reserve_decision(monkeypatch, state):
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  with ExitStack() as stack:
+    a, b, c, _, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    seq = 3 if state == 'stale' else 2
+    tx = level5.PairedUSB((a, c), seq-1, reserve=e)
+    counters = iter(([None, 1] if state == 'unknown' else [int(state != 'acked'), 1], [1, int(state != 'recovered')]))
+    monkeypatch.setattr(level5, 'tcp_outage', lambda _: [None if n is None else dict(unacked=n) for n in next(counters)])
+    if state in ('reply', 'stale'):
+      b.sock.sendall(b'J')
+    if state == 'stale':
+      tx.next_rx = [2, 3]
+    deadline = level5.time.monotonic() + (-1 if state == 'expired' else 1)
+    key, kind = os.urandom(32), Msg.INFER_REQ
+    if state == 'expired':
+      with pytest.raises(ValueError, match='Expired'):
+        level5.reserve_request(tx, key, kind, 2, b'A', deadline)
+      return
+    level5.reserve_request(tx, key, kind, seq, b'A', deadline)
+    rescued = state in ('both', 'stale')
+    assert tx.last_probe['rescued'] is rescued
+    if rescued:
+      assert level5.usb_receive(f, key+b'reserve', kind, 1, 5) == seq.to_bytes(4, 'little')+b'A'
+    level5.reserve_request(tx, key, kind, seq+1, b'end', deadline)
+    assert level5.usb_receive(f, key+b'reserve', kind, 1+int(rescued), 3) == b'end'
 
 
 if __name__ == '__main__':

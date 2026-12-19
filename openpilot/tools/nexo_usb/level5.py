@@ -3321,7 +3321,7 @@ class PairedUSB:
       gap = COPY_GAP_MS
     return dict(gap_ms=gap, eager=eager)
 
-  def __init__(self, links, count, *, gap_ms=0, eager=False):
+  def __init__(self, links, count, *, gap_ms=0, eager=False, reserve=None, receive_reserve=False):
     require(len(links) == 2 and links[0].sock is not links[1].sock, 'Expected two TCP streams')
     require(gap_ms in (0, COPY_GAP_MS), 'Unsupported copy spacing')
     self.eager = eager
@@ -3336,6 +3336,39 @@ class PairedUSB:
     self.pending = {}
     self.next_frame = 2
     self.secondary_first = self.max_pending = 0
+    require(not receive_reserve or reserve is not None, 'Missing request reserve')
+    require(reserve is None or all(reserve.sock is not lane.sock for lane in links), 'Reserve must be independent')
+    self.reserve = reserve
+    self.receive_reserve = receive_reserve
+    self.reserve_done = not receive_reserve
+    self.rescue_count = self.rescue_first = self.rescue_bytes = 0
+    self.last_rescue = 1
+    self.history = {}  # hashes only, one entry per steady request
+    self.last_probe = None
+
+  def read_reserve(self, secret, kind, seq):
+    # The auxiliary stream has a contiguous authenticated sequence of its own.
+    # Include the original request ID inside the authenticated payload.
+    packet = usb_receive(self.reserve, secret+b'reserve', kind, self.rescue_count+1, 8196, timeout=.0008)
+    if packet == b'end':
+      require(seq == self.count+2, 'Early reserve receipt')
+      self.reserve_done = True
+      return None
+    frame = int.from_bytes(packet[:4], 'little')
+    require(len(packet) > 4 and self.last_rescue < frame <= min(seq, self.count+1), 'Invalid reserve frame')
+    self.last_rescue = frame
+    self.rescue_count += 1
+    data = packet[4:]
+    digest = hashlib.sha256(data).digest()
+    if frame < seq:
+      require(self.history.get(frame) == digest, 'Conflicting reserve copy')
+      return None
+    require(len(self.pending) < 20, 'Reserve backlog exceeded')
+    self.history[seq] = self.pending[seq] = digest
+    self.max_pending = max(self.max_pending, len(self.pending))
+    self.rescue_first += 1
+    self.next_frame += 1
+    return data
 
   def paired_send(self, secret, kind, seq, payload, *, until=None):
     # Keep startup and the final receipt on one connection. Bound redundant traffic to small frames.
@@ -3358,7 +3391,7 @@ class PairedUSB:
       usb_send(link, secret + b'pair' + bytes([lane]), kind, seq, payload, timeout=timeout)
     self.last_send = dict(bytes_written=sum(link.last_send['bytes_written'] for link in self.links))
 
-  def paired_receive(self, secret, kind, seq, maximum, *, until=None):
+  def paired_receive(self, secret, kind, seq, maximum, *, until=None, observations=None):
     from openpilot.tools.jetson.transport.base import LinkTimeout
     if seq == 1:
       timeout = 2 if until is None else until-time.monotonic()
@@ -3367,13 +3400,31 @@ class PairedUSB:
     require(seq == self.next_frame and seq <= self.count+2, 'Invalid paired sequence')
     final = seq == self.count+2
     deadline = time.monotonic() + 2 if until is None else until
-    while self.pending or not final:
+    while self.pending or not final or not self.reserve_done:
       # TCP transport reads exactly one message and keeps partial data on timeout.
       # Give the other connection a turn even if only a header reached the first.
       lanes = sorted((j for j in (0, 1) if self.next_rx[j] < seq or not final), key=self.next_rx.__getitem__)
       left = deadline - time.monotonic()
-      require(lanes and left > 0, 'Paired USB receive expired')
-      ready, _, _ = select.select([self.links[j].sock for j in lanes], [], [], left)
+      sockets = [self.links[j].sock for j in lanes]
+      if not self.reserve_done:
+        sockets.append(self.reserve.sock)
+      require(sockets and left > 0, 'Paired USB receive expired')
+      if observations:
+        when, capture = observations[0]
+        left = min(left, when-time.monotonic())
+        if left <= 0:
+          observations.pop(0)
+          capture()
+          continue
+      ready, _, _ = select.select(sockets, [], [], left)
+      if not self.reserve_done and self.reserve.sock in ready:
+        try:
+          rescued = self.read_reserve(secret, kind, seq)
+        except LinkTimeout:
+          rescued = None
+        if rescued is not None:
+          require(len(rescued) <= maximum, 'Oversized reserve request')
+          return rescued
       for j in lanes:
         link, expected = self.links[j], self.next_rx[j]
         if link.sock not in ready:
@@ -3385,9 +3436,14 @@ class PairedUSB:
         self.next_rx[j] += 1
         digest = hashlib.sha256(data).digest()
         if expected < seq:
-          require(self.pending.pop(expected, None) == digest, 'Conflicting paired copy')
+          require(self.pending.get(expected) == digest, 'Conflicting paired copy')
+          # A reserve winner still owes BOTH normal copies.
+          if min(self.next_rx) > expected:
+            del self.pending[expected]
           continue
         require(len(data) <= maximum and len(self.pending) < 20, 'Paired USB backlog or length exceeded')
+        if self.receive_reserve:
+          self.history[seq] = digest
         self.pending[seq] = digest
         self.max_pending = max(self.max_pending, len(self.pending))
         self.secondary_first += j
@@ -3445,6 +3501,13 @@ class PairedUSB:
   def summary(self):
     require(not self.pending and self.next_rx == [self.count+2]*2, 'Missing paired copies')
     result = dict(secondary_first=self.secondary_first, max_pending=self.max_pending, copies_verified=self.count)
+    if self.reserve is not None:
+      require(self.reserve_done, 'Unverified reserve stream')
+      result.update(rescue_count=self.rescue_count)
+      if self.receive_reserve:
+        result.update(rescue_first=self.rescue_first)
+      else:
+        result.update(rescue_bytes=self.rescue_bytes, reserve_retrans=tcp_retrans(self.reserve))
     if self.eager:
       result['early_copies'] = self.early_copies
     if self.lane_start is not None:
@@ -3848,7 +3911,8 @@ def usb_listener(key, *, schedule=None):
   with ExitStack() as sockets, socket.socket() as listener:
     ncm.bind_device(listener, iface)
     listener.bind((host, 0))
-    listener.listen(2 if paired else 1)
+    connections = 3 if paired and key in ('native_control', 'native_tuned') else 2 if paired else 1
+    listener.listen(connections)
     listener.settimeout(8)
     port = listener.getsockname()[1]
     # Only the verified SSH controller receives the session key. Never include it in a report.
@@ -3856,7 +3920,7 @@ def usb_listener(key, *, schedule=None):
     line = f'NEXO1 {key} {port} {secret.hex()}{extra}\n'.encode()
     require(os.write(USB_READY, line) == len(line), 'Controller unavailable')
     peers = {}
-    for _ in range(2 if paired else 1):
+    for _ in range(connections):
       conn, address = listener.accept()
       sockets.enter_context(conn)
       require(address[0] == peer and socket.if_nametoindex(iface) == index, 'Unexpected USB peer')
@@ -3864,7 +3928,9 @@ def usb_listener(key, *, schedule=None):
     listener.close()
     ncm.require_usb_route(iface, host, peer, host=True)
     links = [peers[k] for k in sorted(peers)]
-    yield (PairedUSB(links, usb_count(True), **PairedUSB.options(key, USB_SPACED)) if paired else links[0]), secret
+    require(len(links) == connections, 'Missing USB connection')
+    reserve = dict(reserve=links[2], receive_reserve=True) if connections == 3 else {}
+    yield (PairedUSB(links[:2], usb_count(True), **reserve, **PairedUSB.options(key, USB_SPACED)) if paired else links[0]), secret
     require(socket.if_nametoindex(iface) == index, 'USB link changed')
     ncm.require_usb_route(iface, host, peer, host=True)
 
@@ -4207,6 +4273,48 @@ def usb_encode(raw, prior):
 
 # Limit a dual-stream outage to five periods. Keep the actual 50 ms pass criterion separate.
 OUTAGE_MS = 250
+RESCUE_WAIT_MS = 9
+
+
+def reserve_request(link, secret, kind, seq, payload, until):
+  """Comma only. Try once before Linux RTO, only while both primary sockets still have unacked data."""
+  if seq == 1:
+    return
+  final = seq == link.count+2
+  if not final:
+    def outstanding():
+      return [row['unacked'] if row else None for row in tcp_outage(link)]
+    probe = link.last_probe = dict(frame=seq-1, after_pair=outstanding(), rescued=False)
+    if not all(probe['after_pair']):
+      return
+    left = min(RESCUE_WAIT_MS*.001, until-time.monotonic())
+    require(left > 0, 'Expired before ACK check')
+    # A readable duplicate of an older reply cannot confirm delivery of this request.
+    current = [lane.sock for lane, expected in zip(link.links, link.next_rx, strict=True) if expected == seq]
+    if select.select(current, [], [], left)[0]:
+      return
+    probe['after_wait'] = outstanding()
+    if not all(probe['after_wait']):
+      return
+  timeout = min(.02, until-time.monotonic())
+  require(timeout > 0, 'Expired before reserve write')
+  data = b'end' if final else seq.to_bytes(4, 'little') + payload
+  usb_send(link.reserve, secret+b'reserve', kind, link.rescue_count+1, data, timeout=timeout)
+  if not final:
+    link.rescue_count += 1
+    link.rescue_bytes += link.reserve.last_send['bytes_written']
+    probe['rescued'] = True
+
+
+def stall_observations(link, seq, scheduled, until):
+  # Sample only *after* a missed steady deadline, before and after the observed 210 ms RTO.
+  def capture():
+    from openpilot.tools.nexo_usb import probe
+    drops = probe.read(probe.NET / 'usb0/statistics/tx_dropped')
+    link.last_probe.setdefault('stalls', []).append(dict(
+      frame=seq-1, elapsed_ms=round((time.perf_counter_ns()-scheduled)*1e-6, 3),
+      tx_dropped_total=int(drops) if drops and drops.isdecimal() else None, lanes=tcp_outage(link)))
+  return [(until-(OUTAGE_MS-ms)*.001, capture) for ms in (120, 230)]
 
 
 def bounded_exchange(link, secret, seq, payload, scheduled):
@@ -4215,10 +4323,16 @@ def bounded_exchange(link, secret, seq, payload, scheduled):
   until = time.monotonic() + (limit-time.perf_counter_ns())*1e-9
   phase = 'send'
   try:
+    options = {}
     link.paired_send(secret, Msg.INFER_REQ, seq, payload, until=until)
+    if getattr(link, 'reserve', None) is not None:
+      phase = 'reserve'
+      reserve_request(link, secret, Msg.INFER_REQ, seq, payload, until)
+      if 2 <= seq <= link.count+1:
+        options['observations'] = stall_observations(link, seq, scheduled, until)
     written = time.perf_counter_ns()
     phase = 'reply'
-    reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=until)
+    reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=until, **options)
     require(time.perf_counter_ns() <= limit, 'Late reply')
     return written, reply
   except (ValueError, OSError) as exc:
@@ -4257,7 +4371,11 @@ def send_evidence(link, frame):
       lanes.append(None)
       continue
     lanes.append({key: info.get(key) for key in ('bytes_written', 'elapsed_s', 'budget_s', 'failed')})
-  return dict(frame=frame, lanes=lanes)
+  result = dict(frame=frame, lanes=lanes)
+  probe = getattr(link, 'last_probe', None)
+  if probe and probe['frame'] == frame:
+    result['ack_probe'] = probe
+  return result
 
 
 def request_mss(link):
@@ -4326,20 +4444,23 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
   if balanced:
     import zstandard as zstd
     compressor = zstd.ZstdCompressor(level=1)
-    if candidate:
+    if bounded:
       compressor = StripCompressor(compressor, request_mss(link))
   prediction = [] if reuse_motion else None
   scheduled = misses = skipped = cold = fallbacks = compact_frames = 0
   previous_reply = b''
   delta_frames = reply_bytes = idle_verified = 0
-  peak_write = None
+  peak_write = slow_probe = None
+  image_digest = hashlib.sha256() if bounded else None
   if journal is not None:
     require(bounded and bridge and hash_outputs and len(reference) == (count+1 if candidate else 0), 'Missing original replies')
     journal.update(completed=0, matched=0 if candidate else None, misses=0, skipped=0, service_over_50ms=0, steady_ns=[])
   for i in range(count + 1):
     image = photo_frame(planes, i)
+    if bounded:
+      image_digest.update(image)
     if i:
-      if candidate and link.pending:
+      if bounded and link.pending:
         idle_verified += link.drain_idle(secret, Msg.INFER_RESP, scheduled)
       left = scheduled - time.perf_counter_ns()
       if left > 0:
@@ -4350,14 +4471,14 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     guard()
     start = time.perf_counter_ns()
     packed = usb_controls(i, hidden)
-    if candidate and i:
+    if bounded and i:
       # photo_frame owns a fresh pair. Retain it through the next overlap check without two full-image copies.
       image_bytes = memoryview(np.ascontiguousarray(image)).cast('B').toreadonly()
       payload = motion_encode(image_bytes, prior, compressor, prediction, strips=True, state=bridge_state(packed))
     else:
       image_bytes = image.tobytes()
       raw = image_bytes + (bridge_state(packed) if bridge else packed.tobytes())
-      payload = motion_encode(raw, prior, compressor, prediction, strips=candidate) if balanced else usb_encode(raw, prior)
+      payload = motion_encode(raw, prior, compressor, prediction, strips=bounded) if balanced else usb_encode(raw, prior)
     sent = time.perf_counter_ns()
     if journal is not None:
       journal['in_flight'] = dict(frame=i, wake_ms=round((awake-scheduled)*1e-6, 6), guard_ms=round((start-awake)*1e-6, 6),
@@ -4400,6 +4521,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       if i and (peak_write is None or written-sent > peak_write['pair_ns']):
         peak_write = dict(send_evidence(link, i), pair_ns=written-sent, total_ns=end-scheduled,
                           service_ns=service, comma_retrans=local_tx-trace[-2][6])
+      if i and link.last_probe and 'stalls' in link.last_probe and (slow_probe is None or end-scheduled > slow_probe['total_ns']):
+        slow_probe = dict(link.last_probe, total_ns=end-scheduled, service_ns=service)
+        journal['slow_probe'] = slow_probe
       journal.pop('in_flight')
       journal.update(completed=i+1, matched=i+1 if candidate else None, last_frame=i,
                      last_total_ms=round((end-scheduled)*1e-6, 6), last_service_ms=round(service*1e-6, 6))
@@ -4450,16 +4574,19 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       result['outside_service_total_ms'] = timing_summary(residual, count=count)
       result['service_over_50ms'] = sum(row[3] > period for row in trace[1:])
       result['request_volume'] = request_volume(link, sizes)
+      result['image_sha256'] = image_digest.hexdigest()
+      result['request_volume']['with_reserve_bytes'] = sum(sizes) + link.rescue_bytes
+      if slow_probe:
+        result['slow_probe'] = slow_probe
       if peak_write is not None:
         # Jetson samples before each reply. Its next sample (or the final receipt) covers this response.
         frame = peak_write['frame']
         following = trace[frame+1][-1] if frame < count else int.from_bytes(receipt, 'little')
         peak_write['jetson_retrans'] = following-trace[frame][-1]
         result['peak_pair_write'] = peak_write
-      if candidate:
-        result['idle_verified_replies'] = idle_verified
-        result['request_volume'].update(target_mss=compressor.target, compact_retries=compressor.retries,
-                                        fitted_frames=compressor.fitted, paired_bytes_saved=2*compressor.saved)
+      result['idle_verified_replies'] = idle_verified
+      result['request_volume'].update(target_mss=compressor.target, compact_retries=compressor.retries,
+                                      fitted_frames=compressor.fitted, paired_bytes_saved=2*compressor.saved)
       result['compact_frames'] = compact_frames
       result.update(delta_replies=delta_frames, paired_reply_payload_bytes=reply_bytes)
     if hasattr(link, 'paired_receive'):
@@ -4544,7 +4671,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     dual = spaced or (paired and key in DUAL_PATHS)
     with ExitStack() as sockets:
       peers = {}
-      for _ in range(2 if dual else 1):
+      connections = 3 if tuned else 2 if dual else 1
+      for _ in range(connections):
         sock = sockets.enter_context(socket.socket())
         sock.settimeout(3)
         sock.bind((probe.COMMA, 0))
@@ -4552,7 +4680,9 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
         require(sock.getsockname()[0] == probe.COMMA and sock.getpeername() == (probe.JETSON, port), 'USB endpoints changed')
         peers[sock.getsockname()[1]] = ncm.JetlinkNcmTcpTransport(sock)
       links = [peers[k] for k in sorted(peers)]
-      link = PairedUSB(links, usb_count(True), **PairedUSB.options(key, spaced, request=True)) if dual else links[0]
+      require(len(links) == connections, 'Missing USB connection')
+      reserve = links[2] if tuned else None
+      link = PairedUSB(links[:2], usb_count(True), reserve=reserve, **PairedUSB.options(key, spaced, request=True)) if dual else links[0]
       probe.require_usb_route('usb0')
       if spaced:
         before = gadget_counts()
@@ -5254,11 +5384,16 @@ def native_usb_trial(release, progress):
   def exchange(key, run, schedule=None):
     progress['phase'] = 'wire_' + key
     listener = usb_listener(key) if schedule is None else usb_listener(key, schedule=schedule)
-    with usb_decode(strips=tuned and key == 'native_tuned') as restore, listener as (link, secret):
+    with usb_decode(strips=tuned) as restore, listener as (link, secret):
       outputs, service = usb_serve(link, secret, spec, run, frames, restore, delta_replies=tuned and key == 'native_tuned')
     require(len(outputs) == len(frames) == usb_count(True)+1, 'Missing native frames')
     records[key] = dict(service_ms=service, request_pair=link.summary(),
                         output_sha256=hashlib.sha256(b''.join(v.tobytes() for v in outputs)).hexdigest())
+    if tuned:
+      digest = hashlib.sha256()
+      for image in frames:
+        digest.update(image)
+      records[key]['image_sha256'] = digest.hexdigest()
     return outputs
 
   # Export before retaining any photo history. Never load a plan or keep two inference backends.
@@ -5381,7 +5516,16 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False):
             and (key in ('native_screened', 'native_eager', 'native_tuned') or pin == digest), 'Changed output stream')
     if tuned:
       times = data['outside_service_total_ms']
-      require(type(data['compact_frames']) is int and 0 <= data['compact_frames'] <= (count-data['steady_raw'] if key == 'native_tuned' else 0),
+      images = row['image_sha256']
+      require(images == data['image_sha256'] == paths[keys[0]]['image_sha256'] and isinstance(images, str)
+              and len(images) == 64 and all(ch in '0123456789abcdef' for ch in images), 'Changed USB images')
+      rx, tx = row['request_pair'], data['response_pair']
+      sent, wins, size = tx['rescue_count'], rx['rescue_first'], tx['rescue_bytes']
+      require(all(type(n) is int for n in (sent, wins, size, rx['rescue_count'], tx['reserve_retrans']))
+              and 0 <= wins <= sent == rx['rescue_count'] <= count and wins+rx['early_copies'] <= count
+              and wins+rx['secondary_first'] <= count and tx['reserve_retrans'] >= 0
+              and 69*sent <= size <= 8261*sent, 'Invalid reserve evidence')
+      require(type(data['compact_frames']) is int and 0 <= data['compact_frames'] <= count-data['steady_raw'],
               'Invalid compact frame count')
       delta, volume = data['delta_replies'], data['paired_reply_payload_bytes']
       require(type(delta) is int and 0 <= delta <= (count if key == 'native_tuned' else 0)
@@ -5689,7 +5833,8 @@ def main():
                   input_path=selected.get('input_path'), binary_adds=selected.get('binary_adds'),
                   widened_cubes=selected.get('widened_cubes'), cpu_binding=selected.get('cpu_binding'),
                   outage_limit_ms=OUTAGE_MS,
-                  codec=dict(native_control='motion_hint_state_digest_fp16', native_tuned='verified_zero_residual_xor_fp16'),
+                  codec=dict(native_control='verified_zero_residual_fp16', native_tuned='verified_zero_residual_xor_fp16'),
+                  reserve_wait_ms=RESCUE_WAIT_MS,
                   request_gap_ms=COPY_GAP_MS, response_gap_ms=0, synthetic_photo=True,
                   hud_concurrency_verified=False, transport_only=[], gpu_inference_measured=False)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
