@@ -3437,13 +3437,22 @@ class PairedUSB:
     require(2 <= seq <= self.count+1 and len(payload) <= 8192, 'Oversized paired frame')
     if self.duplex and not self.receive_reserve:
       self.request_started = (seq, time.monotonic())
-    # Only a consecutive rescue with outstanding data *before* both writes can go first.
+    # A previous reserve winner can expose a two-lane stall even without TCP_INFO.
+    # Stop following the reserve as soon as one primary catches up.
     # Still send and authenticate both ordinary copies. Do not retry the model or reuse a stale result.
     if self.duplex and self.last_aux_sent == seq-1:
       previous = [row['unacked'] if row else None for row in tcp_outage(self)]
-      if len(previous) == 2 and all(previous):
+      # The server has already read this request. The client has read the prior reply.
+      received = seq if self.receive_reserve else seq-1
+      behind = (self.last_rescue == received and received in self.pending and
+                all(n <= received for n in self.next_rx))
+      # On Comma, unread primary replies may already be queued after recovery.
+      # Let them catch up instead of creating a self-sustaining reserve loop.
+      if behind and not self.receive_reserve:
+        behind = not select.select([lane.sock for lane in self.links], [], [], 0)[0]
+      if behind or (len(previous) == 2 and all(previous)):
         if not self.receive_reserve:
-          self.last_probe = dict(frame=seq-1, before_pair=previous, rescued=False)
+          self.last_probe = dict(frame=seq-1, before_pair=previous, missing_pair=behind, rescued=False)
         self.send_aux(secret, kind, seq, payload, until)
         self.early_aux += 1
     for lane, link in enumerate(self.links):
@@ -3478,6 +3487,7 @@ class PairedUSB:
     require(seq == self.next_frame and seq <= self.count+2, 'Invalid paired sequence')
     final = seq == self.count+2
     deadline = time.monotonic() + 2 if until is None else until
+    retry_reply = None
     if self.reply_due is not None:
       when, response_kind, previous, payload = self.reply_due
       self.reply_due = None
@@ -3489,7 +3499,12 @@ class PairedUSB:
       retry = time.monotonic() + self.REPLY_SILENCE_MS*.001
       if self.primary_received is not None:
         retry = max(retry, self.primary_received + self.NEXT_REQUEST_MS*.001)
-      observations.append((retry, lambda: self.silence_copy(secret, response_kind, previous, payload, deadline)))
+      def retry_reply():
+        # A 150 ms slot gap is normal after a >100 ms frame. Require the authenticated
+        # duplicate of this exact request before treating silence as a missing response.
+        if self.last_rescue == previous and time.monotonic() >= retry:
+          self.silence_copy(secret, response_kind, previous, payload, deadline)
+      observations.append((retry, retry_reply))
     while self.pending or not final or not self.reserve_done:
       # TCP transport reads exactly one message and keeps partial data on timeout.
       # Give the other connection a turn even if only a header reached the first.
@@ -3512,6 +3527,10 @@ class PairedUSB:
           rescued = self.read_reserve(secret, kind, seq)
         except LinkTimeout:
           rescued = None
+        else:
+          # The authenticated copy can arrive after the timer has already fired.
+          if rescued is None and retry_reply is not None:
+            retry_reply()
         if rescued is not None:
           require(len(rescued) <= maximum, 'Oversized reserve request')
           return rescued
@@ -4194,7 +4213,8 @@ def arm_chain(paths, *, folded=False, schedule=None):
   import onnxruntime as ort
   from types import SimpleNamespace
   require(ort.__version__ == '1.23.2', 'Unverified ORT')
-  def create(path, threads, spin, *, unpack=False, outputs=1, inter=1):
+  import resource
+  def create(path, threads, spin, *, unpack=False, outputs=1, inter=1, block_base=0):
     opts = ort.SessionOptions()
     opts.intra_op_num_threads, opts.inter_op_num_threads = threads, inter
     if inter > 1:
@@ -4206,6 +4226,10 @@ def arm_chain(paths, *, folded=False, schedule=None):
     if spin:
       # Only the active session can spin.
       opts.add_session_config_entry('session.force_spinning_stop', '1')
+    if block_base:
+      # Only the four-thread front session. Finer partitions can change Tanh rounding.
+      require(threads == 4 and block_base in (1, 2), 'Unexpected front partition')
+      opts.add_session_config_entry('session.dynamic_block_base', str(block_base))
     if unpack:
       # Static Gemm weights otherwise select a different accumulation path on ARM.
       opts.add_session_config_entry('session.disable_prepacking', '1')
@@ -4219,10 +4243,13 @@ def arm_chain(paths, *, folded=False, schedule=None):
   for path, (stage, threads, _) in zip(paths, ARM_CHAIN, strict=True):
     spin = False
     inter = 1
+    block_base = 0
     if schedule is not None:
       require(not folded and schedule in ARM_SCHEDULES, 'Unexpected ARM schedule')
-      _, _, split, head_threads, head_inter, head_spin, late, _, bound, cached, middle_spin, stem, _, _, _, _, late_spin = schedule
+      _, _, split, head_threads, head_inter, head_spin, late, _, bound, cached, middle_spin, stem, _, _, _, _, late_spin, front = schedule
       spin = stage != 'armlate' or late_spin
+      if stage == 'armfirst':
+        spin, block_base = front
       if stage == 'armfirst' and stem:
         # Tanh can change at a parallel chunk boundary. Keep GELU and both residuals on the proven path.
         prefix, suffix = path
@@ -4249,12 +4276,15 @@ def arm_chain(paths, *, folded=False, schedule=None):
       if stage == 'armlate' and late:
         chain.append([create(part, n, active) for part, (n, active) in zip(path, late, strict=True)])
         continue
-    chain.append([create(path, threads, spin, inter=inter, unpack=folded and stage == 'armheads')])
+    chain.append([create(path, threads, spin, inter=inter, unpack=folded and stage == 'armheads', block_base=block_base)])
   durations = [[] for _ in chain]
+  front_cpu = []
   def run(feeds):
     values = feeds.copy()
     for index, (stage, row) in enumerate(zip(chain, durations, strict=True)):
       start = time.perf_counter_ns()
+      if index == 0 and schedule is not None:
+        before = resource.getrusage(resource.RUSAGE_SELF)
       if index == 0 and lookup is not None:
         values['InsertedPrecisionFreeCast_vision/div'] = lookup(feeds)
       for session, names, outputs in stage:
@@ -4269,8 +4299,12 @@ def arm_chain(paths, *, folded=False, schedule=None):
           require(np.isfinite(value).all(), 'Invalid ARM intermediate')
           values[out] = value
       row.append((time.perf_counter_ns()-start)*1e-6)
+      if index == 0 and schedule is not None:
+        after = resource.getrusage(resource.RUSAGE_SELF)
+        cpu = (after.ru_utime-before.ru_utime) + (after.ru_stime-before.ru_stime)
+        front_cpu.append([round(1000*cpu, 3), after.ru_nivcsw-before.ru_nivcsw, after.ru_majflt-before.ru_majflt])
     return {'outputs': values['outputs']}
-  return SimpleNamespace(run=run, durations=durations)
+  return SimpleNamespace(run=run, durations=durations, front_cpu=front_cpu)
 
 
 def qualify_chain(spec, paths, original, samples, frames, progress, *, folded=False, schedule=None, targets=None):
@@ -5255,17 +5289,18 @@ TUNED_PATHS = ('native_control', 'native_tuned')
 # Then late parts (threads, spinning), exact cubing of widened FP16 values, CPU I/O binding.
 # Then prebound policy matrices, middle spinning, and optional first convolution (threads, spinning).
 # NHWC, depthwise, temporal rows, FP32 projection blocks, late intra-op spinning.
-# 0 is the Jetson winner from 8700e9cd. Change one variable at a time around that baseline.
-ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, spin, late, False, True, not late, True, None, (), depth, rows, blocks, active)
-                      for late, depth, rows, spin, blocks, active in (
-                        (None, (1, 2), 9, False, 0, False),
-                        (None, (1, 2), 9, False, 0, True),
-                        (None, (1, 2), 9, False, 8, False),
-                        (None, (1, 2), 9, False, 8, True),
-                        (((6, False), (4, True)), (), 9, False, 0, False),
-                        (None, (1, 2), 9, False, 16, False),
-                        (None, (1, 2), 9, False, 16, True),
-                        (None, (1, 2), 2, True, 8, True)))
+# Final pair is (front spin, dynamic block base). Keep the Jetson winner and its
+# first-round challenger at 0 and 2. 4 remains the independent late split control.
+ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, False, late, False, True, not late, True, None, (), depth, 9, blocks, False, front)
+                      for late, depth, blocks, front in (
+                        (None, (1, 2), 0, (True, 0)),
+                        (None, (1, 2), 0, (False, 0)),
+                        (None, (1, 2), 8, (True, 0)),
+                        (None, (1, 2), 0, (True, 2)),
+                        (((6, False), (4, True)), (), 0, (True, 0)),
+                        (None, (1, 2), 0, (True, 1)),
+                        (None, (1, 2), 0, (False, 2)),
+                        (None, (1, 2), 8, (True, 2))))
 ARM_STEM = (
   'b6e13c31971584abc36b6ca57413309b86123a4e9c94cc525e234e49d9192309',
   '992d4829682d59584ae3aae1c12b447688cfbd2a792611fa5d45f002863a55cf',
@@ -5588,11 +5623,11 @@ def vision_candidates(paths, files):
   middle_depth = [transform(arm_depthwise, parts[0]), *parts[1:]]
   last = transform(arm_depthwise, late)
   projections = {0: last}
-  for blocks in PROJECTION_PINS:
+  for blocks in {profile[15] for profile in ARM_SCHEDULES} - {0}:
     projections[blocks] = files.enter_context(sealed_file(late_projections(last.read_bytes(), blocks)))
   candidates = {}
   for profile in ARM_SCHEDULES:
-    layout, depth, rows, blocks, _ = profile[12:]
+    layout, depth, rows, blocks = profile[12:16]
     require(not layout and not profile[11] and depth == (() if profile[6] else (1, 2)), 'Unexpected late schedule')
     candidates[profile] = (first, middle_depth if depth else parts, late_parts if profile[6] else projections[blocks],
                            policies[rows] if profile[9] else heads)
@@ -5647,9 +5682,10 @@ def split_late(data, files):
 
 
 def schedule_details(index):
-  mode, add, split, heads, inter, spin, late, cubes, bound, cached, mid_spin, stem, layout, depth, rows, blocks, active_late = ARM_SCHEDULES[index]
+  mode, add, split, heads, inter, spin, late, cubes, bound, cached, mid_spin, stem, layout, depth, rows, blocks, active_late, front = ARM_SCHEDULES[index]
   return dict(threads=[[stem[0], 4] if stem else 4, [6, 2, 6, 2] if split else 2, [n for n, _ in late] if late else 6, heads],
-              run_spin=[[stem[1], True] if stem else True, mid_spin, [active for _, active in late] if late else active_late, spin], head_inter_op=inter,
+              run_spin=[[stem[1], front[0]] if stem else front[0], mid_spin, [active for _, active in late] if late else active_late, spin],
+              head_inter_op=inter, front_block_base=front[1],
               folded_casts=46, input_path=mode, binary_adds=38 if add else 0, widened_cubes=15 if cubes else 0, cpu_binding=bound,
               projection_blocks=blocks, policy_tail_rows=rows, depthwise_groups=sum((0, 1, 2)[i] for i in depth),
               nhwc_convs=sum((6, 8, 28)[i] for i in layout),
@@ -5739,12 +5775,13 @@ def tune_chain(spec, vision_paths, original, samples, frames, progress, expected
     score[2:] = [busy_ms[1], paced_ms[1], max(busy_ms[2], paced_ms[2])]
     return session, screen, score
 
-  scores, stages = [], []
+  scores, stages, front_tail = [], [], []
   for profile in ARM_SCHEDULES:
     trial, _, score = measure(profile)
     scores.append(score)
     # Last 24 samples are the paced run only. Do not retain another session or rank on these medians.
     stages.append(None if trial is None else [timing_summary(row[-24:], count=24)[0] for row in trial.durations])
+    front_tail.append(None if trial is None else timing_summary(trial.durations[0][-24:], count=24)[1:])
     del trial
   winner = select_schedule(scores)
   rematch = []
@@ -5762,7 +5799,8 @@ def tune_chain(spec, vision_paths, original, samples, frames, progress, expected
     del session
     session, screen, repeat = measure(ARM_SCHEDULES[selected])
     require(session is not None, 'ARM fallback drift after reload')
-  screen.update(schedule_index=selected, scores=scores, rematch=rematch, reload_score=repeat, paced_stage_median_ms=stages)
+  screen.update(schedule_index=selected, scores=scores, rematch=rematch, reload_score=repeat,
+                paced_stage_median_ms=stages, paced_front_p95_max_ms=front_tail)
   return session, screen
 
 
@@ -5855,6 +5893,8 @@ def native_usb_trial(release, progress):
           row.clear()
       run = usb_runner(spec, session, None, 'native2')
       samples_cpu = []
+      if tuned:
+        session.front_cpu.clear()
       announcement = {k: screen[k] for k in ('scores', 'rematch')} if tuned else None
       candidate = exchange(key, observe_cpu(run, samples_cpu) if tuned else run, announcement)
       del run
@@ -5868,6 +5908,9 @@ def native_usb_trial(release, progress):
           slow = sorted(range(1, len(rows)), key=lambda i: -sum(rows[i]))[:3]
           tested['screen']['slow_stage_frames_ms'] = [[i, *[round(v, 6) for v in rows[i]]] for i in slow]
           require(len(samples_cpu) == len(rows), 'Missing CPU samples')
+          require(len(session.front_cpu) == len(rows), 'Missing front CPU samples')
+          front = sorted(range(1, len(rows)), key=lambda i: -rows[i][0])[:3]
+          tested['screen']['front_slow'] = [[i, round(rows[i][0], 6), *session.front_cpu[i]] for i in front]
           tested['screen']['cpu_median'] = np.median(samples_cpu[1:], axis=0).tolist()
           tested['screen']['slow_cpu'] = [[i, *samples_cpu[i]] for i in slow]
       for i, (value, target) in enumerate(zip(candidate, expected, strict=True)):
@@ -6013,6 +6056,16 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False):
             and all((isinstance(row, list) and len(row) == 4 and all(valid_peak(v) and v > 0 for v in row))
                     if score[:2] == [24, 48] else row is None
                     for row, score in zip(stages, proof['scores'], strict=True)), 'Invalid paced stage timings')
+    tails = proof['paced_front_p95_max_ms']
+    require(isinstance(tails, list) and len(tails) == len(stages)
+            and all((isinstance(pair, list) and len(pair) == 2 and all(valid_peak(v) for v in pair)
+                     and row[0] <= pair[0] <= pair[1]) if row is not None else pair is None
+                    for pair, row in zip(tails, stages, strict=True)), 'Invalid paced front timings')
+    front = proof['front_slow']
+    require(len(front) == 3 and all(len(row) == 5 and type(row[0]) is int and 1 <= row[0] <= count
+            and all(valid_peak(v) for v in row[1:]) and row[1] > 0 and all(type(n) is int for n in row[3:]) for row in front)
+            and len({row[0] for row in front}) == 3 and front[0][1] == proof['stages_ms'][0][2] >= front[1][1] >= front[2][1],
+            'Invalid front CPU evidence')
     repeat = proof['reload_score']
     require(isinstance(repeat, list) and len(repeat) == 5 and repeat[:2] == [24, 48]
             and all(type(n) is int for n in repeat[:2]) and all(valid_peak(v) and v > 0 for v in repeat[2:])
@@ -6280,7 +6333,7 @@ def main():
                   run_spin=selected.get('run_spin'), head_inter_op=selected.get('head_inter_op'),
                   input_path=selected.get('input_path'), binary_adds=selected.get('binary_adds'),
                   widened_cubes=selected.get('widened_cubes'), cpu_binding=selected.get('cpu_binding'),
-                  projection_blocks=selected.get('projection_blocks'),
+                  front_block_base=selected.get('front_block_base'), projection_blocks=selected.get('projection_blocks'),
                   policy_tail_rows=selected.get('policy_tail_rows'),
                   policy_bound_casts=selected.get('policy_bound_casts'), policy_bound_bytes=selected.get('policy_bound_bytes'),
                   outage_limit_ms=OUTAGE_MS,

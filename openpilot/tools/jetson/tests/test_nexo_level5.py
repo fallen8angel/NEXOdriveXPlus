@@ -3084,7 +3084,7 @@ def test_native_usb_no_build_source():
                                    'tuned', 'tuned_rank', 'tuned_aux', 'tuned_late', 'tuned_count', 'tuned_gap', 'tuned_server_gap', 'tuned_vision',
                                    'tuned_reload', 'tuned_duplicate', 'tuned_stage', 'tuned_cpu', 'tuned_compact', 'tuned_counter',
                                    'tuned_volume', 'tuned_delta_control', 'tuned_images', 'tuned_rescue', 'tuned_wins', 'tuned_bytes',
-                                   'tuned_paced_stage', 'tuned_reply_count', 'tuned_silence',
+                                   'tuned_paced_stage', 'tuned_reply_count', 'tuned_silence', 'tuned_front_peak', 'tuned_front_frame',
                                    'tuned_reply_size', 'tuned_reply_wins', 'tuned_reply_frame', 'tuned_reply_time', 'tuned_reply_missing'])
 def test_native_usb_report(fault):
   init = 6210568192
@@ -3144,9 +3144,14 @@ def test_native_usb_report(fault):
       timings['native_tuned']['response_pair']['rescue_bytes'] = 0
     scores = [[24, 48, 10+i, 10+i, 12+i] for i in range(len(level5.ARM_SCHEDULES))]
     tested['screen'].update(schedule_index=0, scores=scores, rematch=[], reload_score=[24, 48, 12, 12, 14],
-                            paced_stage_median_ms=[[1, 1, 2, 1] for _ in scores],
+                            paced_stage_median_ms=[[1, 1, 2, 1] for _ in scores], paced_front_p95_max_ms=[[1, 2] for _ in scores],
+                            front_slow=[[i, ms, 2, 0, 0] for i, ms in [(2, 3), (8, 2), (12, 1)]],
                             cpu_median=[3, 1, 1, 0], slow_cpu=[[i, 2, 1, 0, 0] for i in (7, 2, 51)],
                             slow_stage_frames_ms=[[i, 1, 1, 1, 1] for i in (7, 2, 51)])
+    if fault == 'tuned_front_peak':
+      tested['screen']['paced_front_p95_max_ms'][2] = [2, 1]
+    if fault == 'tuned_front_frame':
+      tested['screen']['front_slow'][1][0] = 2
     if fault == 'tuned_paced_stage':
       tested['screen']['paced_stage_median_ms'][0] = None
     if fault == 'tuned_cpu':
@@ -3163,7 +3168,7 @@ def test_native_usb_report(fault):
       scores[2][2:] = [9, 9, 11]
       tested['screen'].update(schedule_index=2, rematch=[scores[0], scores[2]], reload_score=scores[2])
       result = level5.verify_native_usb(report, timings, tuned=True)
-      assert result['folded_casts'] == 46 and result['vision_profiles'][2][12:] == ((), (1, 2), 9, 8, False)
+      assert result['folded_casts'] == 46 and result['vision_profiles'][2][12:] == ((), (1, 2), 9, 8, False, (True, 0))
       return
     if fault == 'tuned_reload':
       tested['screen']['reload_score'][1] = 47
@@ -3333,7 +3338,10 @@ def test_only_folded_output_session_disables_prepacking(monkeypatch, folded):
     assert all(not hasattr(o, 'execution_mode') for o in options[:-1])
     assert getattr(options[-1], 'execution_mode', None) == (1 if inter > 1 else None)
     assert getattr(options[-1], 'session.inter_op.allow_spinning', None) == ('0' if inter > 1 else None)
-    expected = [*([stem[1]] if stem else []), True, *[schedule[10]]*len(middle), *spins, active]
+    front_spin, block_base = schedule[17]
+    assert getattr(options[0], 'session.dynamic_block_base', None) == (str(block_base) if block_base else None)
+    assert all(not hasattr(o, 'session.dynamic_block_base') for o in options[1:])
+    expected = [*([stem[1]] if stem else []), front_spin, *[schedule[10]]*len(middle), *spins, active]
     for o, spin in zip(options, expected, strict=True):
       assert getattr(o, 'session.intra_op.allow_spinning') == str(int(spin))
       assert getattr(o, 'session.force_spinning_stop', None) == ('1' if spin else None)
@@ -3376,6 +3384,7 @@ def test_tuned_split_preserves_residual_branches(monkeypatch, corrupt):
   else:
     assert [chain.run({'x': np.array(v)})['outputs'] for v in (1., 2.)] == [7., 11.]
     assert [len(row) for row in chain.durations] == [2]*4
+    assert len(chain.front_cpu) == 2 and all(len(row) == 3 and min(row) >= 0 for row in chain.front_cpu)
   with pytest.raises(ValueError, match='stem source'):
     scope['split_stem'](b'untrusted', None)
   with pytest.raises(ValueError, match='middle vision source'):
@@ -3494,8 +3503,11 @@ def test_tuned_command_and_source(monkeypatch, capsys):
   assert level5.schedule_details(0)['run_spin'] == [True, True, False, False]
   assert [level5.schedule_details(i)['nhwc_convs'] for i in range(8)] == [0]*8
   assert [level5.schedule_details(i)['depthwise_groups'] for i in range(8)] == [3, 3, 3, 3, 0, 3, 3, 3]
-  assert [level5.schedule_details(i)['policy_tail_rows'] for i in range(8)] == [9]*7+[2]
-  assert [level5.schedule_details(i)['projection_blocks'] for i in range(8)] == [0, 0, 8, 8, 0, 16, 16, 8]
+  assert [level5.schedule_details(i)['policy_tail_rows'] for i in range(8)] == [9]*8
+  assert [level5.schedule_details(i)['projection_blocks'] for i in range(8)] == [0, 0, 8, 0, 0, 0, 0, 8]
+  assert [level5.schedule_details(i)['front_block_base'] for i in range(8)] == [0, 0, 0, 2, 0, 1, 2, 2]
+  assert [level5.schedule_details(i)['run_spin'][0] for i in range(8)] == [True, False, True, True, True, True, False, True]
+  assert result['front_block_base'] == 0
   assert result['projection_blocks'] == 0
   assert (result['request_silence_ms'], result['next_request_ms'], result['reply_silence_ms']) == (110, 120, 15)
   with pytest.raises(ValueError, match='projection source'):
@@ -4324,3 +4336,65 @@ def test_silent_primary_recovery_without_tcp_info(monkeypatch, delay):
     assert client.summary()['silence_copies'] == server.rescue_count == 1
     assert server.summary()['silence_copies'] == client.reply_count == int(delay != 'requests')
     assert client.rescue_first == int(delay != 'requests') and server.rescue_first == int(delay != 'responses')
+
+
+@pytest.mark.parametrize('scenario', ['gap', 'late', 'conflict'])
+def test_silence_requires_authenticated_duplicate(scenario):
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  scope['tcp_outage'] = lambda _: [None, None]
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    server = scope['PairedUSB']((b, d), 2, reserve=f, receive_reserve=True, duplex=True)
+    key = bytes(32)
+    for j, lane in enumerate((a, c)):
+      level5.usb_send(lane, key+b'pair'+bytes([j]), Msg.INFER_REQ, 2, b'image')
+    assert server.paired_receive(key, Msg.INFER_REQ, 2, 5) == b'image'
+    server.paired_send(key, Msg.INFER_RESP, 2, b'encoded')
+    # Both timers have already elapsed before the next receive. A normal skipped
+    # slot must not cause a third reply. A late duplicate still has to match.
+    server.REPLY_SILENCE_MS = 0
+    server.primary_received -= .2
+    server.reply_due = (0., *server.reply_due[1:])
+    if scenario != 'gap':
+      repeat = b'other' if scenario == 'conflict' else b'image'
+      level5.usb_send(e, key+b'reserve', Msg.INFER_REQ, 1, (2).to_bytes(4, 'little')+repeat)
+    level5.usb_send(a, key+b'pair\x00', Msg.INFER_REQ, 3, b'next')
+    if scenario == 'conflict':
+      with pytest.raises(ValueError, match='Conflicting reserve'):
+        server.paired_receive(key, Msg.INFER_REQ, 3, 5)
+    else:
+      assert server.paired_receive(key, Msg.INFER_REQ, 3, 5) == b'next'
+    assert server.reply_count == server.silence_copies == int(scenario == 'late')
+    if scenario == 'late':
+      data = level5.usb_receive(e, key+b'reserve', Msg.INFER_RESP, 1, 11)
+      assert data == (2).to_bytes(4, 'little')+b'encoded'
+
+
+@pytest.mark.parametrize('server,lagging,ready', [(False, False, False), (False, True, False), (False, True, True),
+                                                  (True, False, False), (True, True, False)])
+def test_early_reserve_uses_two_missing_copies_only(monkeypatch, server, lagging, ready):
+  lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
+  link = level5.PairedUSB(lanes[:2], 2, reserve=lanes[2], duplex=True, receive_reserve=server)
+  link.last_aux_sent = 2
+  frame = 3 if server else 2
+  link.last_rescue = frame
+  link.pending[frame] = bytes(32)
+  link.next_rx = [frame, frame if lagging else frame+1]
+  sent = []
+  def record(lane, *args, **kwargs):
+    sent.append(lane.sock)
+    lane.last_send = dict(bytes_written=72)
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [None, None])
+  monkeypatch.setattr(level5, 'usb_send', record)
+  def poll(readers, _, __, timeout):
+    assert not server and timeout == 0 and readers == [lanes[0].sock, lanes[1].sock]
+    return (readers[:1] if ready else [], [], [])
+  monkeypatch.setattr(level5.select, 'select', poll)
+  link.paired_send(bytes(32), 1, 3, b'data')
+  early = lagging and not ready
+  assert sent == [lanes[i].sock for i in ([2, 0, 1] if early else [0, 1])]
+  assert link.early_aux == int(early)
