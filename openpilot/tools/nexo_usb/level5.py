@@ -47,6 +47,9 @@ JETLINK_FRONT = False
 JETLINK_BUNDLE = False
 JETLINK_MIDDLE = False
 JETLINK_FUSED = False
+JETLINK_SOAK = False
+SOAK_FRAMES = 6000
+INTAKE_MS = 14
 MIDDLE_SILENCE_MS = 41
 MIDDLE_REPLY_MS = 6
 MIDDLE_RETRY_MS = 42
@@ -2877,8 +2880,8 @@ def monitor_resident(supervisor, child, check, disk_ok, *, native_usb=False):
   initial = supervisor.available()
   require(type(initial) is int and initial >= max(MEMORY_MIN, RESIDENT_MIN), f'Resident start reserve unavailable: {initial} bytes')
   floor = max(MEMORY_FLOOR, supervisor.RUNTIME_FLOOR, initial - RESIDENT_BUDGET)
-  # The CPU-only trials run up to four 281-request streams. Keep the 60s archive limit unchanged.
-  deadline = time.monotonic() + (300 if native_usb else 60)
+  # Only the explicit 6001 + 6001 trial needs the longer ceiling. All guard checks stay active.
+  deadline = time.monotonic() + (1500 if native_usb and JETLINK_SOAK else 300 if native_usb else 60)
   minimum = initial
   try:
     child.start()
@@ -3374,6 +3377,8 @@ class PairedUSB:
     require(not recovery or duplex, 'Recovery requires paired reserve')
     self.recovery = recovery
     self.split_first = JETLINK_FUSED and recovery and receive_reserve
+    self.intake = JETLINK_SOAK and recovery
+    self.receipts, self.last_intake = 0, 1
     self.quick_ack = recovery
     self.ack_hints = self.followups = self.followup_seq = self.recheck_copies = 0
     self.outq_copies = self.fast_outq = self.queue_seq = 0
@@ -3396,13 +3401,18 @@ class PairedUSB:
   def read_reserve(self, secret, kind, seq):
     # The auxiliary stream has a contiguous authenticated sequence of its own.
     # Include the original request ID inside the authenticated payload.
-    count = self.rescue_count if self.receive_reserve else self.reply_count
+    count = self.rescue_count if self.receive_reserve else self.reply_count+self.receipts
     packet = usb_receive(self.reserve, secret+b'reserve', kind, count+1, 8196, timeout=.0008)
     if packet == b'end':
       require(seq == self.count+2, 'Early reserve receipt')
       self.reserve_done = True
       return None
     frame = int.from_bytes(packet[:4], 'little')
+    if len(packet) == 4 and self.intake and not self.receive_reserve:
+      require(self.last_intake < frame <= min(seq, self.count+1), 'Invalid intake receipt')
+      self.last_intake = frame
+      self.receipts += 1
+      return None
     require(len(packet) > 4 and self.last_rescue < frame <= min(seq, self.count+1), 'Invalid reserve frame')
     self.last_rescue = frame
     if self.receive_reserve:
@@ -3428,7 +3438,7 @@ class PairedUSB:
             'Invalid reserve transmission')
     timeout = .02 if until is None else min(.02, until-time.monotonic())
     require(timeout > 0, 'Expired before reserve write')
-    count = self.reply_count if self.receive_reserve else self.rescue_count
+    count = self.reply_count+self.receipts if self.receive_reserve else self.rescue_count
     usb_send(self.reserve, secret+b'reserve', kind, count+1, seq.to_bytes(4, 'little')+payload, timeout=timeout)
     self.last_aux_sent = seq
     if self.receive_reserve:
@@ -3547,7 +3557,7 @@ class PairedUSB:
       usb_send(self.links[0], secret, kind, seq, payload, timeout=timeout)
       self.last_send = self.links[0].last_send
       if self.duplex and self.receive_reserve and seq == self.count+2:
-        usb_send(self.reserve, secret+b'reserve', kind, self.reply_count+1, b'end', timeout=.02)
+        usb_send(self.reserve, secret+b'reserve', kind, self.reply_count+self.receipts+1, b'end', timeout=.02)
         # native_usb_trial builds its report after usb_listener closes the sockets.
         self.reply_retrans = tcp_retrans(self.reserve)
       return
@@ -3557,6 +3567,9 @@ class PairedUSB:
     # A previous reserve winner can expose a two-lane stall even without TCP_INFO.
     # Stop following the reserve as soon as one primary catches up.
     # Still send and authenticate both ordinary copies. Do not retry the model or reuse a stale result.
+    if self.intake and self.receive_reserve and self.last_rescue == seq:
+      # Both primaries lost the request race. Do not wait on those same queues for the response.
+      self.send_aux(secret, kind, seq, payload, until)
     if self.duplex and self.last_aux_sent == seq-1:
       previous = [row['unacked'] if row else None for row in tcp_outage(self)]
       # The server has already read this request. The client has read the prior reply.
@@ -3761,6 +3774,8 @@ class PairedUSB:
         result['front_rescues'] = self.front_rescues
         if JETLINK_BUNDLE:
           result['partial_acks'] = self.partial_acks
+      if self.intake:
+        result['receipts'] = self.receipts
       result.update(ack_hints=self.ack_hints, quick_ack_supported=self.quick_ack, followups=self.followups,
                     recheck_copies=self.recheck_copies, outq_copies=self.outq_copies, fast_outq=self.fast_outq)
     if self.reserve is not None:
@@ -3787,17 +3802,57 @@ class PairedUSB:
     return result
 
 
+class OpeningBlocks:
+  """One lossless Zstd frame. Queue a complete first block before compressing the remaining rows."""
+  def __init__(self, raw, state, compressor):
+    import numpy as np
+    import zlib
+    import zstandard as zstd
+    data = bytearray(raw[:IMAGE_SIZE//2])
+    data.extend(state)
+    planes = np.frombuffer(data, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
+    planes[3] -= planes[2]
+    planes[2] -= planes[0]
+    planes[1] -= planes[0]
+    rows = planes.reshape(-1, 256)
+    self.tail = memoryview(data)[320*256:]
+    self.rows = rows[320:]
+    self.ctx = compressor.compressobj(size=len(data))
+    head = rows[:320]
+    np.subtract(head[:, 1:], head[:, :-1], out=head[:, 1:])
+    crc = zlib.crc32(state, zlib.crc32(raw))
+    self.first = b'\x07'+crc.to_bytes(4, 'little')+self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
+
+  def finish(self):
+    import numpy as np
+    np.subtract(self.rows[:, 1:], self.rows[:, :-1], out=self.rows[:, 1:])
+    return self.ctx.compress(self.tail)+self.ctx.flush()
+
+
 def split_send(link, secret, kind, payload, until):
   """Use both TCP windows for the large first request. The reserve stays independent."""
-  require(until is not None and 5 < len(payload) <= RAW_SIZE+5, 'Invalid split request')
-  mid = len(payload)//2
+  streamed = isinstance(payload, OpeningBlocks)
+  require(until is not None and (streamed or 5 < len(payload) <= RAW_SIZE+5), 'Invalid split request')
   sizes = []
-  for j, (lane, piece) in enumerate(zip(link.links, (payload[:mid], payload[mid:]), strict=True)):
+  extra_ns = 0
+  if not streamed:
+    mid = len(payload)//2
+  for j, lane in enumerate(link.links):
+    if streamed and j:
+      started = time.perf_counter_ns()
+      piece = payload.finish()
+      extra_ns = time.perf_counter_ns()-started
+      require(len(payload.first)+len(piece) <= RAW_SIZE+5, 'Oversized opening')
+    elif streamed:
+      piece = payload.first
+    else:
+      piece = payload[mid:] if j else payload[:mid]
+    require(0 < len(piece) <= (RAW_SIZE+5+j)//2, 'Oversized split piece')
     remaining = until-time.monotonic()
     require(remaining > 0, 'Expired split request')
     usb_send(lane, secret+b'first'+bytes([j]), kind, 1, piece, timeout=remaining)
     sizes.append(lane.last_send['bytes_written'])
-  link.last_send = dict(bytes_written=sum(sizes), first_lanes=sizes)
+  link.last_send = dict(bytes_written=sum(sizes), first_lanes=sizes, tail_encode_ns=extra_ns)
 
 
 def split_receive(links, secret, kind, maximum, deadline):
@@ -3807,7 +3862,7 @@ def split_receive(links, secret, kind, maximum, deadline):
     require(remaining > 0, 'Expired split reception')
     pieces.append(usb_receive(lane, secret+b'first'+bytes([j]), kind, 1, (maximum+j)//2, timeout=remaining))
   a, b = pieces
-  require(len(b)-len(a) in (0, 1) and 5 < len(a)+len(b) <= maximum, 'Invalid split lengths')
+  require(((JETLINK_SOAK and a[:1] == b'\x07') or len(b)-len(a) in (0, 1)) and 5 < len(a)+len(b) <= maximum, 'Invalid split lengths')
   return a+b
 
 
@@ -3970,7 +4025,7 @@ class StreamEncoder:
     self.matches = np.empty(IMAGE_SIZE//2, np.bool_)
     self.hits = 0
 
-  def initial(self, raw, state=None):
+  def initial(self, raw, state=None, *, pipeline=False):
     import numpy as np
     import zlib
     separate = state is not None
@@ -3979,6 +4034,9 @@ class StreamEncoder:
     # Only for genuinely reflected pairs. Independent cameras always have the full fallback.
     if not np.array_equal(frames[0], frames[1, :, :, ::-1]):
       return motion_encode(bytes(raw)+state if separate else raw, b'', self.compressor, strips=True)
+    if pipeline:
+      require(separate, 'Opening needs separate state')
+      return OpeningBlocks(raw, state, self.compressor.fast)
     data = bytearray(raw[:IMAGE_SIZE//2])
     data.extend(state if separate else raw[IMAGE_SIZE:])
     rows = np.frombuffer(data, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
@@ -4037,7 +4095,9 @@ def motion_packet(raw, prior, vectors, compressor, *, initial=None, strips=False
   return bytes([kind]) + crc.to_bytes(4, 'little') + body
 
 
-def usb_count(balanced):
+def usb_count(balanced, *, soak=False):
+  if balanced and (JETLINK_SOAK or soak):
+    return SOAK_FRAMES
   return FRAMES * (2 if balanced else 1)
 
 
@@ -4113,7 +4173,7 @@ def usb_controls(i, hidden):
   import numpy as np
   packed = np.zeros(524, np.float32)
   packed[i % 8] = 1
-  packed[8:12] = [1, 0, (i if i <= FRAMES else i-FRAMES) / FRAMES, -.125]
+  packed[8:12] = [1, 0, ((i-1) % FRAMES + 1 if i else 0) / FRAMES, -.125]
   packed[12:] = hidden
   return packed
 
@@ -4227,22 +4287,132 @@ def bridge_trace(rows, last, worst):
               late_outside_service_50ms=sum(r['outside_service_ms'] > 50 for r in late))
 
 
+class HudWindow:
+  """Read Jetson renderer counters after replies. A completed write is not optical proof."""
+  def __init__(self):
+    self.first = self.last = self.identity = None
+    self.samples = self.faults = self.updates = 0
+    self.reason = ''
+    self.start = self.end = None
+    self.max_period = self.lag = self.max_lag = 0.
+    self.connection = None
+
+  def observe(self):
+    from openpilot.tools.jetson.state import RUNTIME, read_fresh
+    try:
+      panel = read_fresh(RUNTIME / 'hud-status.json', 1.25, limit=65536)
+      link = read_fresh(RUNTIME / 'ncm-display.json', 1., limit=65536)
+    except (OSError, ValueError, TypeError, OverflowError):
+      panel = link = None
+    self.record(time.monotonic(), panel, link)
+
+  def record(self, now, panel, link):
+    self.samples += 1
+    self.start = now if self.start is None else self.start
+    self.end = now
+    def fresh(t, limit):
+      return type(t) in (int, float) and 0 <= now-t < limit
+
+    try:
+      require(isinstance(link, dict) and link.get('state') == 'connected' and link.get('hello_complete') is True
+              and link.get('transport') == 'ncm-tcp' and fresh(link.get('updated'), 1.)
+              and fresh(link.get('last_hud_rx'), .5), 'hud_link_stale')
+      require(isinstance(panel, dict) and fresh(panel.get('updated'), 1.25) and panel.get('display_mode') == 'vehicle'
+              and panel.get('output_final_chunk') is True, 'hud_not_streaming')
+      trace = panel['hud_pipeline_trace']
+      stamp = panel['last_panel_send_mono']
+      require(fresh(stamp, 1.25) and stamp == panel['updated'] == trace['updated'] == trace['last_vehicle_write_mono']
+              and trace['input_mode'] == 'vehicle' and trace['version'] == 2, 'hud_stale')
+      connection = link['hud_link']['connection_id']
+      require(isinstance(connection, str) and len(connection) == 32 and link['hud_clock_recovery_pending'] is False, 'hud_session')
+      identity = (panel['pid'], link['pid'], link['connection_anomalies'], trace['panel_gap_count'],
+                  trace['encoder_expired_count'], trace['waiting_episodes'], link['hud_clock_reject_count'], panel.get('encoder_queue_skips', 0))
+      count = trace['encoder_sent_count']
+      require(all(type(v) is int and 0 <= v < 2**63 for v in (*identity, count)) and min(identity[:2]) > 0, 'hud_counters')
+      if self.identity is None:
+        self.connection, self.identity, self.first = connection, identity, (stamp, count)
+      else:
+        require(identity == self.identity and connection == self.connection, 'hud_restart_gap_or_expiry')
+        t, n = self.last
+        if stamp == t:
+          require(count == n, 'hud_counter_changed')
+          return
+        require(t < stamp <= t+1.25 and count > n, 'hud_discontinuity')
+        # Count missed writes across any series of snapshots. A burst cannot erase an earlier deficit.
+        self.lag = max(0., self.lag+20*(stamp-t)-(count-n))
+        self.max_lag = max(self.max_lag, self.lag)
+        self.max_period = max(self.max_period, (stamp-t)/(count-n))
+      self.last = stamp, count
+      self.updates += 1
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+      self.faults += 1
+      self.reason = self.reason or (str(exc) if type(exc) is ValueError else 'hud_schema')
+
+  def result(self):
+    start, before = self.first or (0., 0)
+    end, after = self.last or (0., 0)
+    return dict(samples=self.samples, updates=self.updates, faults=self.faults, reason=self.reason,
+                observed_s=round(self.end-self.start, 6), span_s=round(end-start, 6), writes=after-before,
+                max_deficit_frames=round(self.max_lag, 6), worst_interval_mean_ms=round(1000*self.max_period, 6))
+
+
+def soak_verdict(path, count):
+  """Use timestamps in each device's clock domain. Never extrapolate from a requested FPS."""
+  row = path['hud_window']
+  usb = path['usb']
+  require(count == SOAK_FRAMES and type(count) is int and count % 5 == 0, 'Invalid soak length')
+  require(all(type(row[k]) is int and 0 <= row[k] < 2**31 for k in ('samples', 'updates', 'faults', 'writes'))
+          and row['samples'] == count//5+1 and row['updates']+row['faults'] <= row['samples']
+          and isinstance(row['reason'], str) and bool(row['faults']) == bool(row['reason'])
+          and all(valid_peak(row[k]) for k in ('span_s', 'observed_s', 'max_deficit_frames', 'worst_interval_mean_ms'))
+          and row['span_s'] <= row['observed_s']+1.25, 'Invalid HUD window')
+  acks = path['request_pair']['receipts']
+  require(type(acks) is int and type(usb['response_pair']['receipts']) is int
+          and acks == usb['response_pair']['receipts'] == count-path['request_pair']['rescue_first'], 'Missing intake receipts')
+  duration = usb['steady_elapsed_s']
+  require(valid_peak(duration) and duration >= (count-1)*.05 and abs(duration-row['observed_s']) < 1, 'Invalid soak interval')
+  fps = row['writes']/row['span_s'] if row['span_s'] else 0.
+  covered = (row['faults'] == 0 and row['updates'] > 1 and row['span_s'] >= duration-1.5 and
+             row['updates'] >= row['span_s']/1.25 and 0 < row['worst_interval_mean_ms'] <= 100)
+  # Allow only the one frame of endpoint quantization over the entire observation.
+  hud = covered and row['writes'] >= 20*row['span_s']-1 and fps <= 21 and row['max_deficit_frames'] <= 1
+  ai = path['sample_20hz_exact'] and path['sample_byte_identical'] and usb['steady_slot_hz'] == 20 and usb['service_over_50ms'] == 0
+  return dict(ai_20hz_exact=ai, intake_wire_bytes=acks*68, hud_stream_continuous=covered, hud_write_fps=round(fps, 4) if row['span_s'] else None,
+              hud_20fps_writes=hud, simultaneous_pass=ai and hud, physical_hud_verified=False)
+
+
+def send_intake(link, secret, kind, seq):
+  # A four-byte authenticated frame number carries no model output and cannot complete a request.
+  require(link.intake and link.receive_reserve and link.last_intake < seq <= link.count+1, 'Invalid intake')
+  usb_send(link.reserve, secret+b'reserve', kind, link.reply_count+link.receipts+1, seq.to_bytes(4, 'little'), timeout=.02)
+  link.receipts += 1
+  link.last_intake = seq
+
+
 def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False):
   import numpy as np
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   results, durations = [], []
   prior = b''
   keep = not frames
+  hud = HudWindow() if JETLINK_SOAK and delta_replies else None
   if USB_BRIDGE:
     initial_tx = tcp_retrans(link)
   hidden = np.zeros(512, np.float32)
   count = usb_count(USB_BALANCED)
   for i in range(count + 1):
     payload = usb_receive(link, secret, Msg.INFER_REQ, i+1, RAW_SIZE+5)
+    if hud and i and link.primary_received is not None:
+      send_intake(link, secret, Msg.INFER_RESP, i+1)
     start = time.perf_counter_ns()
     raw = restore(payload, prior)
     if keep:
-      prior = raw[:IMAGE_SIZE]
+      if JETLINK_SOAK and i >= 256:
+        # The synthetic shifts repeat every 256 images. Never reset recurrent state.
+        prior = frames[i % 256]
+        require(raw.startswith(prior), 'Nonperiodic photo input')
+      else:
+        prior = raw[:IMAGE_SIZE]
       frames.append(prior)
     else:
       # Compare every byte before queue feedback. Hold just a view until the next decode.
@@ -4263,6 +4433,10 @@ def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False):
     usb_send(link, secret, Msg.INFER_RESP, i+1, response)
     # Exclude the deliberate second write delay from service, but never from the client deadline.
     durations.append((service_ns if USB_SPACED else time.perf_counter_ns()-start)*1e-6)
+    if hud and i % 5 == 0:
+      hud.observe()
+      if i == count:
+        link.hud_window = hud.result()
   if USB_BRIDGE:
     # Receipt makes even the last response's retransmits observable, outside the timed interval.
     require(usb_receive(link, secret, Msg.INFER_REQ, count+2, 3) == b'end', 'Missing bridge receipt')
@@ -4835,6 +5009,12 @@ def bounded_exchange(link, secret, seq, payload, scheduled):
               early = link.request_started[1] + link.QUEUE_CHECK_MS*.001
               if link.last_probe['after_pair'] == [None, None] and early < check_at:
                 timers.insert(0, (early, lambda: link.early_queue(secret, Msg.INFER_REQ, seq, payload, until)))
+          if getattr(link, 'intake', False):
+            def check_intake():
+              if link.last_intake < seq:
+                link.silence_copy(secret, Msg.INFER_REQ, seq, payload, until)
+            timers.append((until-(OUTAGE_MS-INTAKE_MS)*.001, check_intake))
+            timers.sort(key=lambda item: item[0])
     written = time.perf_counter_ns()
     phase = 'reply'
     reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=until, **options)
@@ -4931,7 +5111,7 @@ def request_volume(link, sizes):
 
 
 def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reuse_motion=False, hash_outputs=False, bounded=False,
-               journal=None, reference=None, candidate=False, middle=False):
+               journal=None, reference=None, candidate=False, middle=False, soak=False):
   import numpy as np
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   from openpilot.tools.nexo_usb.inference import photo_frame
@@ -4942,7 +5122,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
   times = {k: [] for k in ('encode', 'exchange', 'total')}
   sizes = []
   require(not bridge or balanced, 'Bridge requires motion blocks')
-  count = usb_count(balanced)
+  count = usb_count(balanced, soak=soak)
   if bridge:
     trace = []
     initial_tx = tcp_retrans(link)
@@ -4984,8 +5164,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     packed = usb_controls(i, hidden)
     if split and not i:
       image_bytes = memoryview(np.ascontiguousarray(image)).cast('B').toreadonly()
-      payload = encoder.initial(image_bytes, bridge_state(packed))
-      reflected = payload[0] == 7
+      payload = encoder.initial(image_bytes, bridge_state(packed), pipeline=link.intake)
+      reflected = isinstance(payload, OpeningBlocks) or payload[0] == 7
     elif bounded and i:
       # photo_frame owns a fresh pair. Retain it through the next overlap check without two full-image copies.
       image_bytes = memoryview(np.ascontiguousarray(image)).cast('B').toreadonly()
@@ -5002,7 +5182,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     sent = time.perf_counter_ns()
     if journal is not None:
       journal['in_flight'] = dict(frame=i, wake_ms=round((awake-scheduled)*1e-6, 6), guard_ms=round((start-awake)*1e-6, 6),
-                                  encode_ms=round((sent-start)*1e-6, 6), request_payload_bytes=len(payload))
+                                  encode_ms=round((sent-start)*1e-6, 6), request_payload_bytes=None if isinstance(payload, OpeningBlocks) else len(payload))
     if bounded:
       written, response = bounded_exchange(link, secret, i+1, payload, scheduled)
     else:
@@ -5052,8 +5232,10 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if not i:
       if split:
         first_lanes = link.last_send['first_lanes']
-        first_encode_ms = round((sent-start)*1e-6, 6)
+        tail_ns = link.last_send['tail_encode_ns']
+        first_encode_ms = round((sent-start+tail_ns)*1e-6, 6)
       first_size = link.last_send['bytes_written']
+      first_end = end
       cold = end-scheduled
       scheduled = end + period
       continue
@@ -5069,6 +5251,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       skipped += lost
       scheduled += lost*period
     if journal is not None:
+      if count == SOAK_FRAMES and i % 600 == 0:
+        print(f"NEXO {'candidate' if candidate else 'reference'} {i}/{count} misses={misses} skipped={skipped}", file=sys.stderr, flush=True)
       journal.update(misses=misses, skipped=skipped)
       journal['steady_ns'].append((trace[-1][5], service))
       journal['service_over_50ms'] += int(service > period)
@@ -5080,6 +5264,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     result.update(verified_predictions=encoder.hits, reflected_first=reflected)
     if split:
       result.update(first_lanes=first_lanes, first_encode_ms=first_encode_ms)
+      if link.intake:
+        result.update(tail_encode_ms=round(tail_ns*1e-6, 6), steady_elapsed_s=round((end-first_end)*1e-9, 6))
   if balanced:
     worst = int(np.argmax(times['total']))
     result.update(first_request_bytes=first_size, steady_raw=fallbacks, p99_ms=round(float(np.percentile(times['total'], 99)), 6),
@@ -5157,7 +5343,7 @@ def gadget_delta(before, after):
 
 
 def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=False, spaced=False, native=False, folded=False,
-                 tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False):
+                 tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False):
   from contextlib import ExitStack
   paths = SPACED_PATHS if spaced else PAIRED_PATHS if paired else BRIDGE_PATHS if bridge else BALANCED_PATHS if balanced else USB_PATHS
   if native:
@@ -5197,7 +5383,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           proof = result['paths']['native_tuned']['screen']
           require(all(selection[k] == proof[k] for k in ('scores', 'rematch', 'schedule_index')), 'Changed schedule evidence')
         return verify_native_usb(result, timings, folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu,
-                                 policy_gpu=policy_gpu, front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused)
+                                 policy_gpu=policy_gpu, front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak)
       return verify_usb(result, timings, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
     parts = line.split()
     line.clear()
@@ -5219,7 +5405,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
         label = 'CUDA front + middle + 6+2 residuals + policy + CPU'
       print(f'NEXO {label}: {json.dumps(selection)}', file=sys.stderr, flush=True)
     probe.require_usb_route('usb0')
-    print(f'NEXO USB: {key} (1 + {usb_count(balanced)})', file=sys.stderr, flush=True)
+    print(f'NEXO USB: {key} (1 + {usb_count(balanced, soak=soak)})', file=sys.stderr, flush=True)
     dual = spaced or (paired and key in DUAL_PATHS)
     with ExitStack() as sockets:
       peers = {}
@@ -5234,18 +5420,20 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
       links = [peers[k] for k in sorted(peers)]
       require(len(links) == connections, 'Missing USB connection')
       reserve = links[2] if tuned else None
-      link = PairedUSB(links[:2], usb_count(True), reserve=reserve, duplex=tuned, **PairedUSB.options(key, spaced, request=True)) if dual else links[0]
+      link = PairedUSB(links[:2], usb_count(True, soak=soak), reserve=reserve,
+                        duplex=tuned, **PairedUSB.options(key, spaced, request=True)) if dual else links[0]
       probe.require_usb_route('usb0')
       if spaced:
         before = gadget_counts()
       if middle and candidate:
         link.split_first = fused
+        link.intake = soak
         link.REQUEST_SILENCE_MS = FUSED_SILENCE_MS if fused else MIDDLE_SILENCE_MS
       journal = {} if tuned else None
       try:
         timings[key] = usb_stream(link, secret, planes, check, balanced=balanced, bridge=bridge, reuse_motion=paired, hash_outputs=native,
                                   bounded=tuned, journal=journal, reference=reference, candidate=candidate,
-                                  **({'middle': True} if middle and candidate else {}))
+                                  **({'middle': True} if middle and candidate else {}), **({'soak': True} if soak else {}))
         if spaced:
           timings[key]['usb0_delta'] = gadget_delta(before, gadget_counts())
       except (ValueError, OSError, RuntimeError) as exc:
@@ -7141,6 +7329,8 @@ def native_usb_trial(release, progress):
     require(len(outputs) == len(frames) == usb_count(True)+1, 'Missing native frames')
     records[key] = dict(service_ms=service, request_pair=link.summary(),
                         output_sha256=hashlib.sha256(b''.join(v.tobytes() for v in outputs)).hexdigest())
+    if JETLINK_SOAK and key == 'native_tuned':
+      records[key]['hud_window'] = link.hud_window
     if tuned:
       digest = hashlib.sha256()
       for image in frames:
@@ -7291,10 +7481,12 @@ def native_usb_trial(release, progress):
               paths=records, cpu_runtime=progress['cpu_runtime'])
 
 
-def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False):
+def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, policy_gpu=False,
+                      front_gpu=False, bundle=False, middle=False, fused=False, soak=False):
   """CUDA kernel only by explicit bench opt-in. Never ship plan discovery or build workers."""
   require(not late_gpu or stem, 'Late GPU requires stem')
   require(not policy_gpu or (stem and not late_gpu), 'Policy GPU requires stem alone')
+  require(not soak or fused, 'Soak requires fused')
   require(not fused or middle, 'Fused requires middle')
   require(not middle or bundle, 'Middle requires bundle')
   require(not bundle or front_gpu, 'Bundle requires front')
@@ -7340,6 +7532,9 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
   if stem:
     functions += (stem_parameters, compile_stem, capture_launch, jetlink_stem)
     functions = tuple(f for f in functions if f not in (vision_cubes, native_session, pixel_normalizer))
+  if soak:
+    preamble += 'JETLINK_SOAK = True\n'
+    functions += (HudWindow, send_intake)
   if fused:
     preamble += 'JETLINK_FUSED = True\n'
     functions += (late_transitions, split_receive)
@@ -7361,9 +7556,10 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
 
 
 def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False, late_gpu=False, policy_gpu=False,
-                      front_gpu=False, bundle=False, middle=False, fused=False):
+                      front_gpu=False, bundle=False, middle=False, fused=False, soak=False):
   require(not late_gpu or stem, 'Late GPU requires stem')
   require(not policy_gpu or (stem and not late_gpu), 'Policy GPU requires stem alone')
+  require(not soak or fused, 'Soak requires fused')
   require(not fused or middle, 'Fused requires middle')
   require(not middle or bundle, 'Middle requires bundle')
   require(not bundle or front_gpu, 'Bundle requires front')
@@ -7375,7 +7571,7 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
   memory = result['resident_memory']
   initial, floor = memory['initial_available_bytes'], memory['runtime_floor_bytes']
   runtime = result['cpu_runtime']
-  count = usb_count(True)
+  count = usb_count(True, soak=soak)
   require(result['status'] == 'native_usb_measured' and result['engine_built'] is False and result['gpu_inference_measured'] is stem
           and result['numerical_equivalence_verified'] is False and result['model_sha256'] == MODEL and result['cases'] == 24
           and result['frames'] == count+1 and result['period_ms'] == 50 and runtime['version'] == '1.23.2' and runtime['arch'] == 'aarch64'
@@ -7532,8 +7728,11 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
       if fused:
         lanes = data['first_lanes']
         require(isinstance(lanes, list) and len(lanes) == 2 and all(type(n) is int and n >= 67 for n in lanes)
-                and abs(lanes[0]-lanes[1]) <= 2 and sum(lanes) == data['first_request_bytes']
+                and (soak or abs(lanes[0]-lanes[1]) <= 2) and sum(lanes) == data['first_request_bytes']
                 and valid_peak(data.get('first_encode_ms')) and 0 < data['first_encode_ms'] < data['first_ms'], 'Invalid split evidence')
+        if soak:
+          require(valid_peak(data.get('tail_encode_ms')) and data['tail_encode_ms'] < data['first_encode_ms']
+                  and max(lanes) <= (RAW_SIZE+6)//2+65, 'Invalid streaming tail')
       hits = data.get('verified_predictions')
       require(type(data.get('reflected_first')) is bool and type(hits) is int and 0 <= hits <= min(count-1, data['compact_frames']),
               'Invalid encoder evidence')
@@ -7568,6 +7767,8 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
     require(len(proof['cpu_median']) == 4 and all(valid_peak(v) for v in proof['cpu_median']) and len(cpu) == 3
             and all(len(row) == 5 and type(row[0]) is int and row[0] == stage[0] and all(valid_peak(v) for v in row[1:])
                     and all(type(n) is int for n in row[3:]) for row, stage in zip(cpu, slow, strict=True)), 'Invalid CPU timing')
+    if soak:
+      result['soak'] = soak_verdict(paths['native_tuned'], count)
     result.update(tuned_minus_control=timing_delta(timings['native_control'], timings['native_tuned']),
                   folded_casts=46, vision_profiles=ARM_SCHEDULES[:1] if stem else ARM_SCHEDULES, screening_gap_ms=100)
   elif folded:
@@ -7588,7 +7789,7 @@ def bundle_source(source):
 
 
 def client(compare=False, *, read_pool=False, balanced=False, bridge=False, paired=False, spaced=False, folded=False,
-           tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False):
+           tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False):
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
   from openpilot.tools.nexo_usb import probe
   probe.guard()
@@ -7601,7 +7802,7 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
     planes = photo_planes(NATIVE_MODEL.parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg')
     if mode == NATIVE_USB:
       source = native_usb_source(folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu, policy_gpu=policy_gpu,
-                                 front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused)
+                                 front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak)
     else:
       source = pool_source(usb=True, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
   elif mode in (POOL, CADENCE):
@@ -7618,9 +7819,9 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
   with probe.child(command) as peer:
     timeout = 530 + (HEADROOM_LIMIT_S if mode in (*RESERVE_MODES, *CPU_MODES) else 0)
     if mode == NATIVE_USB:
-      result = usb_exchange(peer, planes, 330, balanced=True, bridge=True, paired=True, spaced=True, native=True,
+      result = usb_exchange(peer, planes, 1530 if soak else 330, balanced=True, bridge=True, paired=True, spaced=True, native=True,
                             folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu, policy_gpu=policy_gpu,
-                            front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused)
+                            front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak)
     elif mode == USB:
       result = usb_exchange(peer, planes, timeout, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
     else:
@@ -7702,6 +7903,7 @@ def main():
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
   parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-jetlink-soak', action='store_true', help='Bench only. Continuous 6000 slots with passive HUD evidence')
   modes.add_argument('--test-jetlink-fused', action='store_true', help='Bench only. Join late transitions and split the first USB request')
   modes.add_argument('--test-jetlink-middle', action='store_true', help='Bench only. CUDA residuals, verified strips and USB recovery')
   modes.add_argument('--test-jetlink-bundle', action='store_true', help='Bench only. CUDA front, six plus two residual blocks and policy via USB')
@@ -7741,7 +7943,7 @@ def main():
     parser.error('--read-nvmap-with-sudo requires a resident experiment')
   compare = args.compare_precision
   cuda_trial = (args.test_jetlink_stem or args.test_jetlink_late or args.test_jetlink_policy or args.test_jetlink_front
-                or args.test_jetlink_bundle or args.test_jetlink_middle or args.test_jetlink_fused)
+                or args.test_jetlink_bundle or args.test_jetlink_middle or args.test_jetlink_fused or args.test_jetlink_soak)
   if args.test_native_usb or args.test_native_folded or args.test_native_tuned or cuda_trial:
     compare = NATIVE_USB
   elif args.test_usb_replay or args.test_usb_balanced or args.test_usb_bridge or args.test_usb_paired or args.test_usb_spaced:
@@ -7783,7 +7985,9 @@ def main():
   elif args.trace_policy:
     compare = TRACE
   try:
-    if args.test_jetlink_fused:
+    if args.test_jetlink_soak:
+      report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True, soak=True)
+    elif args.test_jetlink_fused:
       report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True)
     elif args.test_jetlink_middle:
       report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True)
@@ -7875,12 +8079,16 @@ def main():
                   nhwc_convs=selected.get('nhwc_convs'), depthwise_groups=selected.get('depthwise_groups'),
                   request_gap_ms=COPY_GAP_MS, response_gap_ms=0, synthetic_photo=True,
                   hud_concurrency_verified=False, transport_only=[], gpu_inference_measured=report.get('gpu_inference_measured', False))
-    if args.test_jetlink_fused:
-      trial = 'jetlink_cuda_fused'
+    if args.test_jetlink_soak or args.test_jetlink_fused:
+      trial = 'jetlink_cuda_soak' if args.test_jetlink_soak else 'jetlink_cuda_fused'
       report['codec']['native_tuned'] = 'split_verified_pair_strips_xor_fp16'
       report.update(gpu_scope='front_middle_18_late_36_22_vision_4_temporal', full_gpu_inference=False,
                     front_reply_ms=MIDDLE_REPLY_MS, request_silence_ms=FUSED_SILENCE_MS,
                     next_request_ms=FUSED_RETRY_MS, reply_silence_ms=MIDDLE_GRACE_MS)
+      if args.test_jetlink_soak:
+        report['codec']['native_tuned'] = 'pipelined_pair_strips_xor_fp16'
+        report.update(steady_frames=SOAK_FRAMES, intake_ms=INTAKE_MS, physical_hud_verified=False,
+                      hud_concurrency_verified=report.get('soak', {}).get('simultaneous_pass') is True)
     elif args.test_jetlink_middle:
       trial = 'jetlink_cuda_middle'
       report['codec']['native_tuned'] = 'verified_pair_strips_xor_fp16'
@@ -7916,6 +8124,8 @@ def main():
               FP32_LAYERS: 'fp32_layers_measured', LAYERS: 'layers_measured',
               HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured',
               TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
+  if args.test_jetlink_soak and not report['hud_concurrency_verified']:
+    return 1
   return int(report['status'] != expected)
 
 

@@ -5292,3 +5292,166 @@ def test_fused_transition_checks(monkeypatch):
     corrupt = True
     with pytest.raises(ValueError, match='Invalid bundle output'):
       run(x, None, False)
+
+
+@pytest.mark.parametrize('passed', [False, True])
+def test_soak_command(monkeypatch, capsys, passed):
+  opts = dict(tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True, soak=True)
+  with pytest.raises(ValueError, match='requires fused'):
+    level5.native_usb_source(soak=True)
+  source = level5.bundle_source(level5.native_usb_source(**opts))
+  scope = {}
+  exec(source, scope)
+  assert len(shlex.quote(source)) < 130000
+  assert scope['JETLINK_SOAK'] and scope['usb_count'](True) == level5.usb_count(True, soak=True) == 6000
+  assert level5.usb_count(True) == 280 and 'HudWindow' in scope and 'send_intake' in scope
+
+  def client(mode, **kw):
+    assert mode == level5.NATIVE_USB and kw == opts
+    return dict(status='native_usb_measured', gpu_inference_measured=True, soak=dict(simultaneous_pass=passed))
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-soak'])
+  assert level5.main() == int(not passed)
+  report = json.loads(capsys.readouterr().out)
+  assert report['trial'] == 'jetlink_cuda_soak' and report['steady_frames'] == 6000
+  assert report['hud_concurrency_verified'] is passed and report['intake_ms'] == 14 and report['outage_limit_ms'] == 250
+  assert not any(report[k] for k in ('physical_hud_verified', 'driving_approved', 'live_camera', 'engine_built', 'production_cache_published'))
+
+
+@pytest.mark.parametrize('noise', [True, False])
+def test_soak_opening_blocks(monkeypatch, noise):
+  import time
+  from socket import socketpair
+  import numpy as np
+  import zstandard as zstd
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  monkeypatch.setattr(level5, 'JETLINK_MIDDLE', True)
+  monkeypatch.setattr(level5, 'JETLINK_SOAK', True)
+  monkeypatch.setattr(level5, 'USB_BALANCED', True)
+  enc = level5.StreamEncoder(level5.StripCompressor(zstd.ZstdCompressor(level=1), None))
+  left = np.random.default_rng(78).integers(0, 256 if noise else 1, (6, 128, 256), np.uint8)
+  raw = np.stack((left, left[..., ::-1])).tobytes()
+  state = os.urandom(level5.RAW_SIZE-level5.IMAGE_SIZE)
+  blocks = enc.initial(raw, state, pipeline=True)
+  assert isinstance(blocks, level5.OpeningBlocks)
+  with ExitStack() as stack:
+    a, b, c, d = [Link(stack.enter_context(sock)) for _ in range(2) for sock in socketpair()]
+    client = SimpleNamespace(links=[a, c])
+    key = os.urandom(32)
+    deadline = time.monotonic()+1
+    level5.split_send(client, key, Msg.INFER_REQ, blocks, deadline)
+    assert client.last_send['tail_encode_ns'] > 0
+    packet = level5.split_receive([b, d], key, Msg.INFER_REQ, level5.RAW_SIZE+5, deadline)
+    assert packet.startswith(blocks.first)
+    with level5.usb_decode(strips=True, reuse=True) as read:
+      assert read(packet, b'') == raw+state
+      independent = raw[:-1]+bytes([raw[-1]^1])
+      full = enc.initial(independent, state, pipeline=True)
+      assert isinstance(full, bytes) and read(full, b'') == independent+state
+
+
+def test_soak_intake_is_not_a_prediction(monkeypatch):
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  monkeypatch.setattr(level5, 'JETLINK_SOAK', True)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    tx = level5.PairedUSB((a, c), 2, reserve=e, duplex=True, recovery=True)
+    rx = level5.PairedUSB((b, d), 2, reserve=f, duplex=True, recovery=True, receive_reserve=True)
+    key, kind = os.urandom(32), Msg.INFER_RESP
+    level5.send_intake(rx, key, kind, 2)
+    assert tx.read_reserve(key, kind, 2) is None
+    assert tx.last_intake == 2 and tx.next_frame == 2 and tx.reply_count == 0 and not tx.pending
+    assert f.last_send['bytes_written'] == 68
+    with pytest.raises(ValueError, match='Invalid intake'):
+      level5.send_intake(rx, key, kind, 2)
+    rx.last_rescue = 3
+    rx.paired_send(key, kind, 3, b'fresh')
+    assert tx.read_reserve(key, kind, 3) == b'fresh'
+    assert tx.receipts == rx.receipts == tx.reply_count == rx.reply_count == 1
+    level5.usb_send(f, key+b'reserve', kind, 3, (4).to_bytes(4, 'little'))
+    with pytest.raises(ValueError, match='intake receipt'):
+      tx.read_reserve(key, kind, 3)
+
+
+@pytest.mark.parametrize('mode', ['ok', '10fps', 'burst', 'stale', 'restart', 'gap', 'waiting', 'missing', 'no_ai', 'lost_ack', 'nan'])
+def test_soak_hud_counters(mode):
+  window = level5.HudWindow()
+  for i in range(1201):
+    now = 100.+i*.25
+    t = now-i%2*.25
+    n = i//2*(5 if mode == '10fps' else 10)
+    if mode == 'burst' and i in (600, 601):
+      n -= 2
+    trace = dict(updated=t, input_mode='vehicle', version=2, last_vehicle_write_mono=t, panel_gap_count=0,
+                 encoder_expired_count=0, waiting_episodes=0, encoder_sent_count=n)
+    panel = dict(updated=t, display_mode='vehicle', output_final_chunk=True, last_panel_send_mono=t, hud_pipeline_trace=trace, pid=10)
+    link = dict(state='connected', hello_complete=True, transport='ncm-tcp', updated=now, last_hud_rx=now, pid=11,
+                connection_anomalies=0, hud_link=dict(connection_id='a'*32), hud_clock_recovery_pending=False, hud_clock_reject_count=0)
+    if i == 600:
+      if mode == 'restart':
+        link['hud_link']['connection_id'] = 'b'*32
+      if mode == 'stale':
+        link['last_hud_rx'] -= .6
+      if mode == 'gap':
+        trace['panel_gap_count'] += 1
+      if mode == 'waiting':
+        panel['display_mode'] = 'waiting_data'
+    window.record(now, None if mode == 'missing' else panel, link)
+  data = window.result()
+  path = dict(hud_window=data, usb=dict(response_pair=dict(receipts=5999), steady_elapsed_s=300.04,
+                                      steady_slot_hz=20, service_over_50ms=0),
+              request_pair=dict(receipts=5999, rescue_first=1), sample_20hz_exact=mode != 'no_ai', sample_byte_identical=True)
+  if mode in ('lost_ack', 'nan'):
+    if mode == 'lost_ack':
+      path['request_pair']['receipts'] -= 1
+    else:
+      data['span_s'] = float('nan')
+    with pytest.raises(ValueError, match='intake|HUD'):
+      level5.soak_verdict(path, 6000)
+    return
+  verdict = level5.soak_verdict(path, 6000)
+  assert verdict['simultaneous_pass'] is (mode == 'ok') and verdict['physical_hud_verified'] is False
+  assert verdict['hud_20fps_writes'] is (mode in ('ok', 'no_ai'))
+  if mode == '10fps':
+    assert verdict['hud_write_fps'] == 10
+
+
+def test_soak_controls_continue_past_second_cycle():
+  import numpy as np
+  state = np.arange(512, dtype=np.float32)
+  for i in (0, 140, 141, 280, 281, 5999, 6000):
+    actual = level5.usb_controls(i, state)
+    assert np.array_equal(actual[12:], state) and actual[i%8] == 1.
+    assert actual[10] == np.float32((i % 140 or (140 if i else 0))/140)
+
+
+@pytest.mark.parametrize('receipt', [False, True])
+def test_soak_request_intake_timer_shares_reserve_quota(monkeypatch, receipt):
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
+  link = level5.PairedUSB(lanes[:2], 1, reserve=lanes[2], duplex=True, recovery=True)
+  link.intake = True
+  link.REQUEST_SILENCE_MS = 36
+  sent = []
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=0)]*2)
+  def send(lane, secret, kind, seq, payload, *, timeout):
+    lane.last_send = dict(bytes_written=len(payload)+64)
+    if lane is link.reserve:
+      sent.append((seq, payload))
+  monkeypatch.setattr(level5, 'usb_send', send)
+  def receive(secret, kind, seq, length, *, until, observations):
+    assert kind == Msg.INFER_RESP
+    if receipt:
+      link.last_intake = seq
+    assert [round(250-(until-t)*1000) for t, _ in observations] == [14, 36, 120, 230]
+    observations[0][1]()
+    assert len(sent) == int(not receipt)
+    observations[1][1]()
+    assert sent == [(1, seq.to_bytes(4, 'little')+b'current')]
+    return b'actual'
+  link.paired_receive = receive
+  assert level5.bounded_exchange(link, bytes(32), 2, b'current', level5.time.perf_counter_ns())[1] == b'actual'
+  assert link.rescue_count == link.silence_copies == 1
