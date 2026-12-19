@@ -3321,7 +3321,9 @@ class PairedUSB:
       gap = COPY_GAP_MS
     return dict(gap_ms=gap, eager=eager)
 
-  def __init__(self, links, count, *, gap_ms=0, eager=False, reserve=None, receive_reserve=False):
+  REPLY_CHECK_MS = 12
+
+  def __init__(self, links, count, *, gap_ms=0, eager=False, reserve=None, receive_reserve=False, duplex=False):
     require(len(links) == 2 and links[0].sock is not links[1].sock, 'Expected two TCP streams')
     require(gap_ms in (0, COPY_GAP_MS), 'Unsupported copy spacing')
     self.eager = eager
@@ -3336,11 +3338,14 @@ class PairedUSB:
     self.pending = {}
     self.next_frame = 2
     self.secondary_first = self.max_pending = 0
-    require(not receive_reserve or reserve is not None, 'Missing request reserve')
+    require(not (receive_reserve or duplex) or reserve is not None, 'Missing request reserve')
     require(reserve is None or all(reserve.sock is not lane.sock for lane in links), 'Reserve must be independent')
     self.reserve = reserve
     self.receive_reserve = receive_reserve
-    self.reserve_done = not receive_reserve
+    self.duplex = duplex
+    self.reply_due = None
+    self.reply_count = self.reply_bytes = 0
+    self.reserve_done = not (receive_reserve or duplex)
     self.rescue_count = self.rescue_first = self.rescue_bytes = 0
     self.last_rescue = 1
     self.history = {}  # hashes only, one entry per steady request
@@ -3349,7 +3354,8 @@ class PairedUSB:
   def read_reserve(self, secret, kind, seq):
     # The auxiliary stream has a contiguous authenticated sequence of its own.
     # Include the original request ID inside the authenticated payload.
-    packet = usb_receive(self.reserve, secret+b'reserve', kind, self.rescue_count+1, 8196, timeout=.0008)
+    count = self.rescue_count if self.receive_reserve else self.reply_count
+    packet = usb_receive(self.reserve, secret+b'reserve', kind, count+1, 8196, timeout=.0008)
     if packet == b'end':
       require(seq == self.count+2, 'Early reserve receipt')
       self.reserve_done = True
@@ -3357,7 +3363,10 @@ class PairedUSB:
     frame = int.from_bytes(packet[:4], 'little')
     require(len(packet) > 4 and self.last_rescue < frame <= min(seq, self.count+1), 'Invalid reserve frame')
     self.last_rescue = frame
-    self.rescue_count += 1
+    if self.receive_reserve:
+      self.rescue_count += 1
+    else:
+      self.reply_count += 1
     data = packet[4:]
     digest = hashlib.sha256(data).digest()
     if frame < seq:
@@ -3370,6 +3379,14 @@ class PairedUSB:
     self.next_frame += 1
     return data
 
+  def recover_reply(self, secret, kind, seq, payload):
+    # The next request proves delivery. Until it arrives, sample both sockets once in the receive loop.
+    if not all(row and row['unacked'] for row in tcp_outage(self)):
+      return
+    usb_send(self.reserve, secret+b'reserve', kind, self.reply_count+1, seq.to_bytes(4, 'little')+payload, timeout=.02)
+    self.reply_bytes += self.reserve.last_send['bytes_written']
+    self.reply_count += 1
+
   def paired_send(self, secret, kind, seq, payload, *, until=None):
     # Keep startup and the final receipt on one connection. Bound redundant traffic to small frames.
     if seq in (1, self.count+2):
@@ -3377,6 +3394,8 @@ class PairedUSB:
       require(timeout > 0, 'Expired before initial transfer')
       usb_send(self.links[0], secret, kind, seq, payload, timeout=timeout)
       self.last_send = self.links[0].last_send
+      if self.duplex and self.receive_reserve and seq == self.count+2:
+        usb_send(self.reserve, secret+b'reserve', kind, self.reply_count+1, b'end', timeout=.02)
       return
     require(2 <= seq <= self.count+1 and len(payload) <= 8192, 'Oversized paired frame')
     for lane, link in enumerate(self.links):
@@ -3390,6 +3409,9 @@ class PairedUSB:
       require(timeout > 0, 'Expired before paired send')
       usb_send(link, secret + b'pair' + bytes([lane]), kind, seq, payload, timeout=timeout)
     self.last_send = dict(bytes_written=sum(link.last_send['bytes_written'] for link in self.links))
+    if self.duplex and self.receive_reserve:
+      # Reuse the exact encoded response. Never start another inference or delay a ready request.
+      self.reply_due = (time.monotonic()+self.REPLY_CHECK_MS*.001, kind, seq, payload)
 
   def paired_receive(self, secret, kind, seq, maximum, *, until=None, observations=None):
     from openpilot.tools.jetson.transport.base import LinkTimeout
@@ -3400,6 +3422,11 @@ class PairedUSB:
     require(seq == self.next_frame and seq <= self.count+2, 'Invalid paired sequence')
     final = seq == self.count+2
     deadline = time.monotonic() + 2 if until is None else until
+    if self.reply_due is not None:
+      when, response_kind, previous, payload = self.reply_due
+      self.reply_due = None
+      require(previous == seq-1 and observations is None, 'Invalid reply recovery sequence')
+      observations = [(when, lambda: self.recover_reply(secret, response_kind, previous, payload))]
     while self.pending or not final or not self.reserve_done:
       # TCP transport reads exactly one message and keeps partial data on timeout.
       # Give the other connection a turn even if only a header reached the first.
@@ -3442,7 +3469,7 @@ class PairedUSB:
             del self.pending[expected]
           continue
         require(len(data) <= maximum and len(self.pending) < 20, 'Paired USB backlog or length exceeded')
-        if self.receive_reserve:
+        if self.receive_reserve or self.duplex:
           self.history[seq] = digest
         self.pending[seq] = digest
         self.max_pending = max(self.max_pending, len(self.pending))
@@ -3482,8 +3509,10 @@ class PairedUSB:
         data = usb_receive(link, secret + b'pair' + bytes([lane]), kind, seq, 8192, timeout=.0008)
       except LinkTimeout:
         break  # leave the buffered prefix for the normal receive path
-      require(self.pending.pop(seq) == hashlib.sha256(data).digest(), 'Conflicting paired copy')
+      require(self.pending[seq] == hashlib.sha256(data).digest(), 'Conflicting paired copy')
       self.next_rx[lane] += 1
+      if min(self.next_rx) > seq:
+        del self.pending[seq]
       verified += 1
     return verified
 
@@ -3504,6 +3533,12 @@ class PairedUSB:
     if self.reserve is not None:
       require(self.reserve_done, 'Unverified reserve stream')
       result.update(rescue_count=self.rescue_count)
+      if self.duplex:
+        result.update(reply_rescues=self.reply_count)
+        if self.receive_reserve:
+          result.update(reply_rescue_bytes=self.reply_bytes, reserve_retrans=tcp_retrans(self.reserve))
+        else:
+          result.update(reply_rescue_first=self.rescue_first)
       if self.receive_reserve:
         result.update(rescue_first=self.rescue_first)
       else:
@@ -3929,7 +3964,7 @@ def usb_listener(key, *, schedule=None):
     ncm.require_usb_route(iface, host, peer, host=True)
     links = [peers[k] for k in sorted(peers)]
     require(len(links) == connections, 'Missing USB connection')
-    reserve = dict(reserve=links[2], receive_reserve=True) if connections == 3 else {}
+    reserve = dict(reserve=links[2], receive_reserve=True, duplex=True) if connections == 3 else {}
     yield (PairedUSB(links[:2], usb_count(True), **reserve, **PairedUSB.options(key, USB_SPACED)) if paired else links[0]), secret
     require(socket.if_nametoindex(iface) == index, 'USB link changed')
     ncm.require_usb_route(iface, host, peer, host=True)
@@ -4112,17 +4147,30 @@ def arm_chain(paths, *, folded=False, schedule=None):
 
   lookup = pixel_normalizer() if schedule is not None and schedule[0] == 'lut' else None
   chain = []
+  bindings = {}
   for path, (stage, threads, _) in zip(paths, ARM_CHAIN, strict=True):
     spin = False
     inter = 1
     if schedule is not None:
       require(not folded and schedule in ARM_SCHEDULES, 'Unexpected ARM schedule')
-      _, _, split, head_threads, head_inter, head_spin, late, _, _ = schedule
+      _, _, split, head_threads, head_inter, head_spin, late, _, bound, cached, middle_spin = schedule
       spin = stage != 'armlate'
       if stage == 'armheads':
         threads, inter, spin = head_threads, head_inter, head_spin
+        if cached:
+          require(bound and isinstance(path, tuple) and len(path) == 2, 'Missing policy bindings')
+          graph, constants = path
+          session, names, outputs = create(graph, threads, spin, inter=inter)
+          live = [name for name in names if name not in constants]
+          require(len(live) == 5 and names == live + list(constants) and len(constants) == 43, 'Changed policy inputs')
+          runner = BoundCPU(session)
+          for name, weight in constants.items():
+            runner.io.bind_cpu_input(name, weight)
+          bindings[session] = runner
+          chain.append([(session, live, outputs)])
+          continue
       if stage == 'armmid' and split:
-        chain.append([create(part, n, True, outputs=2 if i % 2 == 0 else 1)
+        chain.append([create(part, n, middle_spin, outputs=2 if i % 2 == 0 else 1)
                       for i, (part, n) in enumerate(zip(path, (6, 2, 6, 2), strict=True))])
         continue
       if stage == 'armlate' and late:
@@ -4130,7 +4178,6 @@ def arm_chain(paths, *, folded=False, schedule=None):
         continue
     chain.append([create(path, threads, spin, inter=inter, unpack=folded and stage == 'armheads')])
   durations = [[] for _ in chain]
-  bindings = {}
   def run(feeds):
     values = feeds.copy()
     for index, (stage, row) in enumerate(zip(chain, durations, strict=True)):
@@ -4139,7 +4186,7 @@ def arm_chain(paths, *, folded=False, schedule=None):
         values['InsertedPrecisionFreeCast_vision/div'] = lookup(feeds)
       for session, names, outputs in stage:
         inputs = {k: values[k] for k in names}
-        if schedule is not None and schedule[-1]:
+        if schedule is not None and schedule[8]:
           if session not in bindings:
             bindings[session] = BoundCPU(session)
           results = bindings[session].run(inputs)
@@ -4682,7 +4729,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
       links = [peers[k] for k in sorted(peers)]
       require(len(links) == connections, 'Missing USB connection')
       reserve = links[2] if tuned else None
-      link = PairedUSB(links[:2], usb_count(True), reserve=reserve, **PairedUSB.options(key, spaced, request=True)) if dual else links[0]
+      link = PairedUSB(links[:2], usb_count(True), reserve=reserve, duplex=tuned, **PairedUSB.options(key, spaced, request=True)) if dual else links[0]
       probe.require_usb_route('usb0')
       if spaced:
         before = gadget_counts()
@@ -5108,8 +5155,10 @@ def fold_arm_constants(data, index):
 TUNED_PATHS = ('native_control', 'native_tuned')
 # Input path, binary Add, split middle, head intra-op, head inter-op, head intra-op spinning.
 # Then late parts (threads, spinning), exact cubing of widened FP16 values, CPU I/O binding.
-ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, True, late, cubes, bound)
-                      for late in (None, ((6, False), (4, True))) for cubes in (False, True) for bound in (False, True))
+# Final two fields select prebound policy matrices and spinning in the four middle sessions.
+ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, head_spin, late, False, True, cached, mid_spin)
+                      for late in (None, ((6, False), (4, True)))
+                      for cached, head_spin, mid_spin in ((False, True, True), (True, True, True), (True, False, True), (True, True, False)))
 ARM_LATE = (
   'aeb8131cede2c0a908c2a6a8d1af8ce3c3b53cf9b6ba0e4a8627876548570ddf',
   '9656ea795acb6b6a167e75b8bee6371d9a3293884de127892318c3ca238de7eb',
@@ -5214,26 +5263,48 @@ def vision_cubes(data):
   return raw
 
 
+def policy_bindings(data):
+  """Feed immutable large casts once via I/O binding, not initializers that change ARM prepacking."""
+  import numpy as np
+  import onnx
+  require(hashlib.sha256(data).hexdigest() == ARM_CHAIN[3][2], 'Unexpected policy source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  weights = {v.name: v for v in g.initializer}
+  constants = {}
+  for node in list(g.node):
+    if node.op_type != 'Cast' or node.input[0] not in weights:
+      continue
+    weight = weights[node.input[0]]
+    if math.prod(weight.dims) < 65536:
+      continue
+    raw = onnx.numpy_helper.to_array(weight)
+    require(raw.dtype == np.float16 and np.isfinite(raw).all()
+            and next(a.i for a in node.attribute if a.name == 'to') == onnx.TensorProto.FLOAT, 'Invalid policy weight')
+    name = node.output[0]
+    constants[name] = raw.astype(np.float32)
+    constants[name].setflags(write=False)
+    g.input.append(onnx.helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, list(weight.dims)))
+    g.node.remove(node)
+    g.initializer.remove(weight)
+  require(len(constants) == 43 and sum(v.nbytes for v in constants.values()) == 92649472, 'Invalid policy storage')
+  onnx.checker.check_model(model, full_check=True)
+  blob = model.SerializeToString()
+  require(hashlib.sha256(blob).hexdigest() == 'a4223ce5932de41272ab582486f5a926b68f29be671c65907c4daa7466ccd68b',
+          'Changed policy graph')
+  return blob, constants
+
+
 def vision_candidates(paths, files):
-  """Share sealed fragments across trials. Never keep more than one inference chain loaded."""
+  """Keep the winning vision path and share one immutable set of prebound weights."""
   first, middle, late, heads = paths
   first = files.enter_context(sealed_file(vision_variant(first.read_bytes(), 0, 'u8', False)))
   parts = split_middle(middle.read_bytes(), files)
   late_parts = split_late(late.read_bytes(), files)
-  def cubes(path):
-    return files.enter_context(sealed_file(vision_cubes(path.read_bytes())))
-  cubed_first = cubes(first)
-  cubed_middle = [cubes(path) if i != 2 else path for i, path in enumerate(parts)]
-  cubed_late = cubes(late)
-  cubed_split = [cubes(path) for path in late_parts]
-  candidates = {}
-  for profile in ARM_SCHEDULES:
-    split, rewrite = profile[6:8]
-    if rewrite:
-      candidates[profile] = (cubed_first, cubed_middle, cubed_split if split else cubed_late, heads)
-    else:
-      candidates[profile] = (first, parts, late_parts if split else late, heads)
-  return candidates
+  blob, constants = policy_bindings(heads.read_bytes())
+  cached = (files.enter_context(sealed_file(blob)), constants)
+  return {profile: (first, parts, late_parts if profile[6] else late, cached if profile[9] else heads)
+          for profile in ARM_SCHEDULES}
 
 
 ARM_RESIDUAL = (
@@ -5269,10 +5340,11 @@ def split_late(data, files):
 
 
 def schedule_details(index):
-  mode, add, split, heads, inter, spin, late, cubes, bound = ARM_SCHEDULES[index]
+  mode, add, split, heads, inter, spin, late, cubes, bound, cached, mid_spin = ARM_SCHEDULES[index]
   return dict(threads=[4, [6, 2, 6, 2] if split else 2, [n for n, _ in late] if late else 6, heads],
-              run_spin=[True, True, [active for _, active in late] if late else False, spin], head_inter_op=inter,
-              folded_casts=46, input_path=mode, binary_adds=38 if add else 0, widened_cubes=15 if cubes else 0, cpu_binding=bound)
+              run_spin=[True, mid_spin, [active for _, active in late] if late else False, spin], head_inter_op=inter,
+              folded_casts=46, input_path=mode, binary_adds=38 if add else 0, widened_cubes=15 if cubes else 0, cpu_binding=bound,
+              policy_bound_casts=43 if cached else 0, policy_bound_bytes=92649472 if cached else 0)
 
 
 def read_schedule(raw):
@@ -5485,8 +5557,9 @@ def native_usb_source(*, folded=False, tuned=False):
                cut_stage, arm_files, native_session, BoundCPU, arm_chain, qualify_chain, layer_row, compare_photo, timing_summary,
                failure, reverse_offroad, take_research_lock, resident_memory, resident_worker, monitor_resident, watch, host, host_main,
                motion_xor, strip_sizes, motion_strips, usb_count, usb_tag, PairedUSB, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve,
-               tcp_retrans, bridge_state, encode_reply_delta, bridge_reply, usb_interface, usb_listener, fold_arm_constants,
-               split_middle, split_late, pixel_normalizer, vision_variant, vision_cubes, vision_candidates, select_schedule, paced_profile, tune_chain,
+               tcp_retrans, tcp_outage, bridge_state, encode_reply_delta, bridge_reply, usb_interface, usb_listener, fold_arm_constants,
+               split_middle, split_late, pixel_normalizer, vision_variant, vision_cubes, policy_bindings, vision_candidates,
+               select_schedule, paced_profile, tune_chain,
                observe_cpu, native_usb_trial)
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
 
@@ -5525,6 +5598,11 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False):
               and 0 <= wins <= sent == rx['rescue_count'] <= count and wins+rx['early_copies'] <= count
               and wins+rx['secondary_first'] <= count and tx['reserve_retrans'] >= 0
               and 69*sent <= size <= 8261*sent, 'Invalid reserve evidence')
+      replies, first, reply_bytes = rx['reply_rescues'], tx['reply_rescue_first'], rx['reply_rescue_bytes']
+      require(all(type(n) is int for n in (replies, first, reply_bytes, tx['reply_rescues'], rx['reserve_retrans']))
+              and 0 <= first <= replies == tx['reply_rescues'] <= count and rx['reserve_retrans'] >= 0
+              and first+tx['secondary_first'] <= count and first+tx['early_copies'] <= count
+              and 69*replies <= reply_bytes <= 5233*replies, 'Invalid reply reserve evidence')
       require(type(data['compact_frames']) is int and 0 <= data['compact_frames'] <= count-data['steady_raw'],
               'Invalid compact frame count')
       delta, volume = data['delta_replies'], data['paired_reply_payload_bytes']
@@ -5832,9 +5910,10 @@ def main():
                   run_spin=selected.get('run_spin'), head_inter_op=selected.get('head_inter_op'),
                   input_path=selected.get('input_path'), binary_adds=selected.get('binary_adds'),
                   widened_cubes=selected.get('widened_cubes'), cpu_binding=selected.get('cpu_binding'),
+                  policy_bound_casts=selected.get('policy_bound_casts'), policy_bound_bytes=selected.get('policy_bound_bytes'),
                   outage_limit_ms=OUTAGE_MS,
                   codec=dict(native_control='verified_zero_residual_fp16', native_tuned='verified_zero_residual_xor_fp16'),
-                  reserve_wait_ms=RESCUE_WAIT_MS,
+                  reserve_wait_ms=RESCUE_WAIT_MS, reply_check_ms=PairedUSB.REPLY_CHECK_MS,
                   request_gap_ms=COPY_GAP_MS, response_gap_ms=0, synthetic_photo=True,
                   hud_concurrency_verified=False, transport_only=[], gpu_inference_measured=False)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,

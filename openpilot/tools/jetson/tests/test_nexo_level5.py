@@ -3083,7 +3083,8 @@ def test_native_usb_no_build_source():
                                    'folded', 'folded_late', 'folded_missing', 'folded_drift',
                                    'tuned', 'tuned_rank', 'tuned_late', 'tuned_count', 'tuned_gap', 'tuned_server_gap', 'tuned_vision',
                                    'tuned_reload', 'tuned_duplicate', 'tuned_stage', 'tuned_cpu', 'tuned_compact', 'tuned_counter',
-                                   'tuned_volume', 'tuned_delta_control', 'tuned_images', 'tuned_rescue', 'tuned_wins', 'tuned_bytes'])
+                                   'tuned_volume', 'tuned_delta_control', 'tuned_images', 'tuned_rescue', 'tuned_wins', 'tuned_bytes',
+                                   'tuned_reply_count', 'tuned_reply_size', 'tuned_reply_wins'])
 def test_native_usb_report(fault):
   init = 6210568192
   monitor = dict(initial_available_bytes=init, runtime_floor_bytes=init-level5.RESIDENT_BUDGET, minimum_available_bytes=init-1000000000,
@@ -3114,8 +3115,15 @@ def test_native_usb_report(fault):
       for stats in (v['response_pair'], report['paths'][k]['request_pair']):
         stats.update(early_copies=5, gap_ms=0)
       report['paths'][k]['image_sha256'] = v['image_sha256'] = '2'*64
-      report['paths'][k]['request_pair'].update(rescue_count=1, rescue_first=1)
+      report['paths'][k]['request_pair'].update(rescue_count=1, rescue_first=1, reply_rescues=2, reply_rescue_bytes=5500, reserve_retrans=0)
       v['response_pair'].update(gap_ms=5, copy_wait_range_ms=[5.01, 5.13], rescue_count=1, rescue_bytes=512, reserve_retrans=0)
+      v['response_pair'].update(reply_rescues=2, reply_rescue_first=1)
+    if fault == 'tuned_reply_count':
+      tested['request_pair']['reply_rescues'] = 1
+    if fault == 'tuned_reply_size':
+      tested['request_pair']['reply_rescue_bytes'] = 11000
+    if fault == 'tuned_reply_wins':
+      timings['native_tuned']['response_pair']['reply_rescue_first'] = 3
     if fault == 'tuned_images':
       timings['native_control']['image_sha256'] = '3'*64
     if fault == 'tuned_rescue':
@@ -3142,7 +3150,7 @@ def test_native_usb_report(fault):
       scores[2][2:] = [9, 9, 11]
       tested['screen']['schedule_index'] = 2
       result = level5.verify_native_usb(report, timings, tuned=True)
-      assert result['folded_casts'] == 46 and result['vision_profiles'][2] == ('u8', False, True, 4, 1, True, None, True, False)
+      assert result['folded_casts'] == 46 and result['vision_profiles'][2] == ('u8', False, True, 4, 1, False, None, False, True, True, True)
       return
     if fault == 'tuned_reload':
       tested['screen']['reload_score'][1] = 47
@@ -3268,6 +3276,7 @@ def test_eager_authenticates_both_ready_copies(conflict):
 @pytest.mark.parametrize('folded', [False, True])
 def test_only_folded_output_session_disables_prepacking(monkeypatch, folded):
   options = []
+  weights = {str(i): None for i in range(43)}
   class Options:
     def add_session_config_entry(self, key, value):
       setattr(self, key, value)
@@ -3275,7 +3284,14 @@ def test_only_folded_output_session_disables_prepacking(monkeypatch, folded):
   def create(path, sess_options, providers):
     options.append(sess_options)
     count = 2 if path in ('p0', 'p2') else 1
-    return SimpleNamespace(get_providers=lambda: providers, get_inputs=list, get_outputs=lambda: [SimpleNamespace(name='outputs')]*count)
+    class Session:
+      def get_inputs(self):
+        return [SimpleNamespace(name=k) for k in [*range(5), *weights]] if path == '3' else []
+      def get_outputs(self):
+        return [SimpleNamespace(name='outputs')]*count
+      def get_providers(self):
+        return providers
+    return Session()
 
   module = SimpleNamespace(__version__='1.23.2', SessionOptions=Options, InferenceSession=create,
                            GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL=0))
@@ -3284,11 +3300,16 @@ def test_only_folded_output_session_disables_prepacking(monkeypatch, folded):
   module.ExecutionMode = SimpleNamespace(ORT_PARALLEL=1)
   assert [getattr(o, 'session.disable_prepacking', None) for o in options] == [None, None, None, '1' if folded else None]
   assert [o.intra_op_num_threads for o in options] == [4, 2, 6, 2]
+  class FakeBinding:
+    def __init__(self, session):
+      self.io = SimpleNamespace(bind_cpu_input=lambda *args: None)
+  monkeypatch.setattr(level5, 'BoundCPU', FakeBinding)
   for schedule in level5.ARM_SCHEDULES:
     options.clear()
     split = schedule[2]
     heads, inter, active, late = schedule[3:7]
-    level5.arm_chain([0, ('p0', 'p1', 'p2', 'p3') if split else 1, ('l0', 'l1') if late else 2, 3], schedule=schedule)
+    final = (3, weights) if schedule[9] else 3
+    level5.arm_chain([0, ('p0', 'p1', 'p2', 'p3') if split else 1, ('l0', 'l1') if late else 2, final], schedule=schedule)
     middle = [6, 2, 6, 2] if split else [2]
     widths, spins = zip(*(late or [(6, False)]), strict=True)
     assert [o.intra_op_num_threads for o in options] == [4, *middle, *widths, heads]
@@ -3296,7 +3317,7 @@ def test_only_folded_output_session_disables_prepacking(monkeypatch, folded):
     assert all(not hasattr(o, 'execution_mode') for o in options[:-1])
     assert getattr(options[-1], 'execution_mode', None) == (1 if inter > 1 else None)
     assert getattr(options[-1], 'session.inter_op.allow_spinning', None) == ('0' if inter > 1 else None)
-    for o, spin in zip(options, [True, *[True]*len(middle), *spins, active], strict=True):
+    for o, spin in zip(options, [True, *[schedule[10]]*len(middle), *spins, active], strict=True):
       assert getattr(o, 'session.intra_op.allow_spinning') == str(int(spin))
       assert getattr(o, 'session.force_spinning_stop', None) == ('1' if spin else None)
       assert not hasattr(o, 'session.disable_prepacking')
@@ -3318,13 +3339,18 @@ def test_tuned_split_preserves_residual_branches(monkeypatch, corrupt):
       if path == corrupt:
         return [total]*(len(outs)-1) + [np.array(np.inf)]
       return [total+i for i in range(len(outs))]
-    return SimpleNamespace(get_providers=lambda: providers, get_inputs=lambda: [SimpleNamespace(name=n) for n in names],
-                           get_outputs=lambda: [SimpleNamespace(name=n) for n in outs], run=run)
+    session = type('Session', (), {})()
+    session.get_providers = lambda: providers
+    session.get_inputs = lambda: [SimpleNamespace(name=n) for n in names]
+    session.get_outputs = lambda: [SimpleNamespace(name=n) for n in outs]
+    session.run = run
+    return session
   module = SimpleNamespace(__version__='1.23.2', SessionOptions=Options, InferenceSession=create,
                            GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL=0))
   monkeypatch.setitem(sys.modules, 'onnxruntime', module)
   scope = {}
   exec(level5.native_usb_source(tuned=True), scope)
+  scope['BoundCPU'] = lambda session: SimpleNamespace(run=lambda feeds: session.run([out.name for out in session.get_outputs()], feeds))
   paths = ['first', ['p0', 'p1', 'p2', 'p3'], ['l0', 'l1'], 'heads']
   chain = scope['arm_chain'](paths, schedule=level5.ARM_SCHEDULES[4])
   if corrupt:
@@ -3442,7 +3468,14 @@ def test_tuned_command_and_source(monkeypatch, capsys):
   assert level5.main() == 0
   result = json.loads(capsys.readouterr().out)
   assert result['trial'] == 'native_tuned' and result['run_spin'] == [True, True, [False, True], True]
-  assert result['widened_cubes'] == 0 and result['cpu_binding'] is False
+  assert result['widened_cubes'] == 0 and result['cpu_binding'] is True
+  assert result['policy_bound_casts'] == result['policy_bound_bytes'] == 0
+  assert result['reply_check_ms'] == 12
+  assert level5.schedule_details(1)['policy_bound_casts'] == 43
+  assert level5.schedule_details(5)['policy_bound_bytes'] == 92649472
+  assert level5.schedule_details(3)['run_spin'] == [True, False, False, True]
+  with pytest.raises(ValueError, match='policy source'):
+    scope['policy_bindings'](b'wrong')
   assert result['threads']['native_tuned'] == [4, [6, 2, 6, 2], [6, 4], 4] and result['head_inter_op'] == 1
   assert result['input_path'] == 'u8' and result['binary_adds'] == 0
   assert result['outage_limit_ms'] == 250 and result['absolute_limit'] == .005 and result['steady_frames'] == 280
@@ -3494,7 +3527,7 @@ def test_schedule_rechecks_fastest_exact_chain(monkeypatch, reload_drift):
   _, screen = level5.tune_chain(*args)
   assert screen['scores'][1] == [24, 15, 0, 0, 0] and screen['scores'][2] == [24, 47, 0, 0, 0]
   assert screen['scores'][4] == screen['reload_score'] == [24, 48, 5, 4, 5]
-  assert screen['schedule_index'] == 4 and order == [*level5.ARM_SCHEDULES, ('u8', False, True, 4, 1, True, ((6, False), (4, True)), False, False)]
+  assert screen['schedule_index'] == 4 and order == [*level5.ARM_SCHEDULES, level5.ARM_SCHEDULES[4]]
 
 
 def test_paced_profile_independent_feedback_and_no_catchup(spec, monkeypatch):
@@ -3704,7 +3737,7 @@ def test_tuned_aborted_prefix_and_schedule(spec, monkeypatch, capsys, fault):
     for i, key in enumerate(level5.TUNED_PATHS):
       calls.append([])
       # First baseline, then pre-response samples for frames 0..4 and the final receipt.
-      counters = iter((0, 0, 1, 3, 6, 10, 15))
+      counters = iter((0, 0, 1, 3, 6, 10, 15, 0))  # Last value is the server reserve socket.
       scope['tcp_retrans'] = lambda _, values=counters: next(values)
       def infer(image, packed, candidate=i):
         n = len(calls[-1])
@@ -3849,6 +3882,71 @@ def test_reserve_decision(monkeypatch, state):
       assert level5.usb_receive(f, key+b'reserve', kind, 1, 5) == seq.to_bytes(4, 'little')+b'A'
     level5.reserve_request(tx, key, kind, seq+1, b'end', deadline)
     assert level5.usb_receive(f, key+b'reserve', kind, 1+int(rescued), 3) == b'end'
+
+
+
+@pytest.mark.parametrize('state', ['recover', 'acked', 'unknown', 'ready', 'conflict', 'missing'])
+def test_reserve_reply_reuses_encoded_output_once(state):
+  import time
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  key = os.urandom(32)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    client = level5.PairedUSB((a, c), 1, reserve=e, duplex=True)
+    server = scope['PairedUSB']((b, d), 1, reserve=f, receive_reserve=True, duplex=True)
+    scope['tcp_retrans'] = lambda _: 0
+    scope['tcp_outage'] = lambda _: [dict(unacked=1), None if state == 'unknown' else dict(unacked=int(state != 'acked'))]
+    # Hold the primary responses until after the timer. Do not run the model again.
+    held = []
+    for link in (b, d):
+      def enqueue(*args, lane=link, **kwargs):
+        held.append((lane, args, kwargs))
+        lane.last_send = dict(bytes_written=72)
+      link.send = enqueue
+    client.paired_send(key, Msg.INFER_REQ, 2, b'input')
+    assert server.paired_receive(key, Msg.INFER_REQ, 2, 8) == b'input'
+    server.paired_send(key, Msg.INFER_RESP, 2, b'encoded')
+    assert len(held) == 2
+    if state == 'ready':
+      # Simulate receipt of the next request before the retry timer fires.
+      server.REPLY_CHECK_MS = 1000
+      server.reply_due = (time.monotonic()+1, *server.reply_due[1:])
+      level5.usb_send(e, key+b'reserve', Msg.INFER_REQ, 1, b'end')
+      level5.usb_send(a, key, Msg.INFER_REQ, 3, b'end')
+      assert server.paired_receive(key, Msg.INFER_REQ, 3, 3) == b'end'
+      assert server.reply_count == 0
+      return
+    with pytest.raises(ValueError, match='expired'):
+      server.paired_receive(key, Msg.INFER_REQ, 3, 3, until=time.monotonic()+.08)
+    if state in ('acked', 'unknown'):
+      assert server.reply_count == 0
+      return
+    assert client.paired_receive(key, Msg.INFER_RESP, 2, 8) == b'encoded'
+    assert client.reply_count == client.rescue_first == server.reply_count == 1
+    for lane, args, kwargs in held:
+      del lane.send
+      if lane is d and state == 'missing':
+        continue
+      if lane is d and state == 'conflict':
+        level5.usb_send(lane, key+b'pair\x01', Msg.INFER_RESP, 2, b'changed')
+      else:
+        lane.send(*args, **kwargs)
+    if state == 'conflict':
+      with pytest.raises(ValueError, match='Conflicting'):
+        client.drain_idle(key, Msg.INFER_RESP, time.perf_counter_ns()+1000000000)
+      return
+    client.drain_idle(key, Msg.INFER_RESP, time.perf_counter_ns()+1000000000)
+    server.paired_send(key, Msg.INFER_RESP, 3, b'end')
+    if state == 'missing':
+      with pytest.raises(ValueError, match='expired'):
+        client.paired_receive(key, Msg.INFER_RESP, 3, 3, until=time.monotonic()+.08)
+    else:
+      assert client.paired_receive(key, Msg.INFER_RESP, 3, 3) == b'end'
+      assert not client.pending and client.reserve_done
 
 
 if __name__ == '__main__':
