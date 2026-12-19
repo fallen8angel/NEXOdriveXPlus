@@ -3345,6 +3345,7 @@ class PairedUSB:
     self.duplex = duplex
     self.reply_due = None
     self.reply_count = self.reply_bytes = 0
+    self.reply_retrans = None
     self.reserve_done = not (receive_reserve or duplex)
     self.rescue_count = self.rescue_first = self.rescue_bytes = 0
     self.last_rescue = 1
@@ -3396,6 +3397,8 @@ class PairedUSB:
       self.last_send = self.links[0].last_send
       if self.duplex and self.receive_reserve and seq == self.count+2:
         usb_send(self.reserve, secret+b'reserve', kind, self.reply_count+1, b'end', timeout=.02)
+        # native_usb_trial builds its report after usb_listener closes the sockets.
+        self.reply_retrans = tcp_retrans(self.reserve)
       return
     require(2 <= seq <= self.count+1 and len(payload) <= 8192, 'Oversized paired frame')
     for lane, link in enumerate(self.links):
@@ -3536,7 +3539,8 @@ class PairedUSB:
       if self.duplex:
         result.update(reply_rescues=self.reply_count)
         if self.receive_reserve:
-          result.update(reply_rescue_bytes=self.reply_bytes, reserve_retrans=tcp_retrans(self.reserve))
+          require(self.reply_retrans is not None, 'Missing reserve receipt counters')
+          result.update(reply_rescue_bytes=self.reply_bytes, reserve_retrans=self.reply_retrans)
         else:
           result.update(reply_rescue_first=self.rescue_first)
       if self.receive_reserve:

@@ -3940,6 +3940,11 @@ def test_reserve_reply_reuses_encoded_output_once(state):
         client.drain_idle(key, Msg.INFER_RESP, time.perf_counter_ns()+1000000000)
       return
     client.drain_idle(key, Msg.INFER_RESP, time.perf_counter_ns()+1000000000)
+    if state == 'recover':
+      level5.usb_send(e, key+b'reserve', Msg.INFER_REQ, 1, b'end')
+      level5.usb_send(a, key, Msg.INFER_REQ, 3, b'end')
+      assert server.paired_receive(key, Msg.INFER_REQ, 3, 3) == b'end'
+      scope['tcp_retrans'] = lambda link: 7 if link.sock.fileno() >= 0 else pytest.fail('Closed reserve socket')
     server.paired_send(key, Msg.INFER_RESP, 3, b'end')
     if state == 'missing':
       with pytest.raises(ValueError, match='expired'):
@@ -3947,6 +3952,8 @@ def test_reserve_reply_reuses_encoded_output_once(state):
     else:
       assert client.paired_receive(key, Msg.INFER_RESP, 3, 3) == b'end'
       assert not client.pending and client.reserve_done
+      f.sock.close()
+      assert server.summary()['reserve_retrans'] == 7
 
 
 if __name__ == '__main__':
