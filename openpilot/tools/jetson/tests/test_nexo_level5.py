@@ -3084,7 +3084,8 @@ def test_native_usb_no_build_source():
                                    'tuned', 'tuned_rank', 'tuned_aux', 'tuned_late', 'tuned_count', 'tuned_gap', 'tuned_server_gap', 'tuned_vision',
                                    'tuned_reload', 'tuned_duplicate', 'tuned_stage', 'tuned_cpu', 'tuned_compact', 'tuned_counter',
                                    'tuned_volume', 'tuned_delta_control', 'tuned_images', 'tuned_rescue', 'tuned_wins', 'tuned_bytes',
-                                   'tuned_late_peak', 'tuned_hints', 'tuned_followups',
+                                   'tuned_late_peak', 'tuned_hints', 'tuned_followups', 'tuned_outq',
+                                   'tuned_stem', 'tuned_stem_short', 'tuned_stem_false', 'tuned_stem_peak', 'tuned_stem_pin',
                                    'tuned_paced_stage', 'tuned_reply_count', 'tuned_silence', 'tuned_recheck', 'tuned_front_peak', 'tuned_front_frame',
                                    'tuned_reply_size', 'tuned_reply_wins', 'tuned_reply_frame', 'tuned_reply_time', 'tuned_reply_missing'])
 def test_native_usb_report(fault):
@@ -3122,7 +3123,9 @@ def test_native_usb_report(fault):
       v['response_pair'].update(reply_rescues=2, reply_rescue_first=1)
       v['slow_reserve_replies'] = [dict(frame=i, first=i == 1, service_ms=8, total_ms=20-i, missed=False) for i in (1, 2)]
     for side in (tested['request_pair'], timings['native_tuned']['response_pair']):
-      side.update(ack_hints=560, quick_ack_supported=True, followups=0, recheck_copies=0)
+      side.update(ack_hints=560, quick_ack_supported=True, followups=0, recheck_copies=0, outq_copies=0)
+    if fault == 'tuned_outq':
+      tested['request_pair']['outq_copies'] = 1
     if fault == 'tuned_hints':
       tested['request_pair']['ack_hints'] = 559
     if fault == 'tuned_followups':
@@ -3158,6 +3161,28 @@ def test_native_usb_report(fault):
                             front_slow=[[i, ms, 2, 0, 0] for i, ms in [(2, 3), (8, 2), (12, 1)]],
                             cpu_median=[3, 1, 1, 0], slow_cpu=[[i, 2, 1, 0, 0] for i in (7, 2, 51)],
                             slow_stage_frames_ms=[[i, 1, 1, 1, 1] for i in (7, 2, 51)])
+    if fault.startswith('tuned_stem'):
+      report['gpu_inference_measured'] = True
+      for name in ('scores', 'paced_stage_median_ms', 'paced_front_p95_max_ms', 'paced_late_p95_max_ms'):
+        tested['screen'][name] = tested['screen'][name][:1]
+      gpu = tested['cuda_stem'] = dict(prefix=level5.ARM_STEM[0], fixed_exact=24, graph_replay_equal=True, frames=281, ms=[.5, 1., 1.5])
+      if fault == 'tuned_stem':
+        with pytest.raises(ValueError):
+          level5.verify_native_usb(report, timings, tuned=True)
+        result = level5.verify_native_usb(report, timings, tuned=True, stem=True)
+        assert result['gpu_inference_measured'] and len(result['vision_profiles']) == 1 and not tested['sample_20hz_exact']
+        return
+      if fault == 'tuned_stem_short':
+        gpu['frames'] -= 1
+      if fault == 'tuned_stem_false':
+        gpu['graph_replay_equal'] = False
+      if fault == 'tuned_stem_peak':
+        gpu['ms'][-1] = 3.1
+      if fault == 'tuned_stem_pin':
+        gpu['prefix'] = '0'*64
+      with pytest.raises(ValueError, match='GPU stem'):
+        level5.verify_native_usb(report, timings, tuned=True, stem=True)
+      return
     if fault == 'tuned_late_peak':
       tested['screen']['paced_late_p95_max_ms'][2] = [1, 3]
     if fault == 'tuned_front_peak':
@@ -4579,3 +4604,115 @@ def test_delayed_tcp_info_rechecks_once_before_silence(monkeypatch, direction):
     assert len(seen) == 2 and client.silence_copies == server.silence_copies == 0
     assert client.summary()['recheck_copies'] == server.rescue_count == int(direction == 'requests')
     assert server.summary()['recheck_copies'] == client.reply_count == int(direction == 'responses')
+
+
+def test_cuda_stem_is_opt_in_and_isolated(monkeypatch, capsys):
+  with pytest.raises(ValueError, match='requires tuned'):
+    level5.native_usb_source(stem=True)
+  assert 'cuLaunchKernel' not in level5.native_usb_source(tuned=True)
+  src = level5.native_usb_source(tuned=True, stem=True)
+  assert len(shlex.quote(src).encode()) < 130000 and 'build_serialized_network' not in src
+  scope = {}
+  exec(src, scope)
+  assert scope['JETLINK_STEM'] and scope['STEM_KERNEL'] == level5.STEM_KERNEL
+  with pytest.raises(ValueError, match='source'):
+    scope['stem_parameters'](b'wrong')
+  raw = b'{"scores":[[24,48,12,13,14]],"rematch":[]}'
+  assert level5.read_schedule(raw, stem=True)['schedule_index'] == 0
+  with pytest.raises(ValueError):
+    level5.read_schedule(raw)
+  with pytest.raises(ValueError):
+    level5.read_schedule(raw.replace(b'48', b'47'), stem=True)
+  def client(mode, **options):
+    assert mode == level5.NATIVE_USB and options == {'tuned': True, 'stem': True}
+    return dict(status='native_usb_measured', gpu_inference_measured=True)
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-stem'])
+  assert level5.main() == 0
+  report = json.loads(capsys.readouterr().out)
+  assert report['gpu_scope'] == 'first_conv_only' and report['gpu_inference_measured']
+  assert not any(report[k] for k in ('driving_approved', 'full_gpu_inference', 'engine_built', 'production_cache_published', 'numerical_equivalence_verified'))
+
+
+@pytest.mark.parametrize('fault', ['none', 'capture', 'replay', 'drift', 'input', 'short'])
+def test_cuda_stem_buffers_and_fail_closed(monkeypatch, fault):
+  import ctypes as c
+  import numpy as np
+  scope = {}
+  exec(level5.native_usb_source(tuned=True, stem=True), scope)
+  allocated, events = {}, []
+  def alloc(n):
+    block = c.create_string_buffer(n)
+    allocated[c.addressof(block)] = block
+    return c.addressof(block)
+  def copy(dst, src, n, stream):
+    assert stream == 7
+    c.memmove(dst, src, n)
+  def enqueue(image, weights, output, stream):
+    assert all(k in allocated for k in (image, weights, output))
+    events.append('kernel')
+    if fault == 'capture' and len(events) == 2:
+      raise RuntimeError('bad capture')
+  def replay(graph, stream):
+    assert (graph, stream) == (9, 7)
+    events.append('replay')
+    if fault == 'replay':
+      raise RuntimeError('bad replay')
+  cuda = SimpleNamespace(host_alloc=alloc, malloc=alloc, host_free=allocated.pop, free=allocated.pop,
+                         stream_create=lambda: 7, stream_sync=lambda _: None, stream_destroy=lambda _: events.append('closed'),
+                         memcpy_h2d_async=copy, memcpy_d2h_async=copy, stream_begin_capture=lambda _: None,
+                         stream_end_capture=lambda _: 8, graph_instantiate=lambda _: 9, graph_launch=replay,
+                         graph_destroy=lambda _: events.append('graph'), graph_exec_destroy=lambda _: events.append('exec'))
+  monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(cudart=cuda))
+  expected = np.zeros((1, 64, 64, 128), np.float32)
+  if fault == 'drift':
+    expected.flat[-1] = -0.
+  ort = SimpleNamespace(SessionOptions=SimpleNamespace, GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL=0),
+                        InferenceSession=lambda *args, **kwargs: SimpleNamespace(run=lambda *a: [expected]))
+  monkeypatch.setitem(sys.modules, 'onnxruntime', ort)
+  scope.update(stem_parameters=lambda _: np.ones(14144, np.float32), compile_stem=lambda *_: enqueue)
+  feeds = {name: np.zeros((1, 12, 128, 256), np.uint8)[:, :, :, ::-1] for name in level5.IMAGES}
+  if fault == 'input':
+    feeds['img'] = feeds['img'].astype(np.float32)
+  def attempt():
+    with scope['jetlink_stem'](SimpleNamespace(read_bytes=lambda: b'pin'), {'fixed': [(feeds,)]*(23 if fault == 'short' else 24)}, {}) as gpu:
+      assert gpu.checked == 24 and len(gpu.times) == 26
+      assert gpu.run(feeds) is gpu.run(feeds)
+  if fault == 'none':
+    attempt()
+    assert events.count('kernel') == 2 and events.count('replay') == 27
+  else:
+    with pytest.raises((ValueError, RuntimeError), match='bad capture|bad replay|Stem mismatch|camera tensor|Missing ARM'):
+      attempt()
+  assert not allocated and events[-1] == 'closed'
+  assert events.count('exec') == int(fault not in ('capture', 'input'))
+
+
+@pytest.mark.parametrize('ack,queue,expected', [([None, None], [1, 2], 1), ([1, None], [1, 0], 0),
+                                             ([0, None], [1, 2], 0), ([None, None], [None, 1], 0)])
+def test_queue_probe_requires_two_positive_queues(monkeypatch, ack, queue, expected):
+  lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
+  pair = level5.PairedUSB(lanes[:2], 1, reserve=lanes[2], duplex=True, recovery=True)
+  pair.last_probe = dict(frame=1, after_pair=ack, rescued=False)
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=n) if n is not None else None for n in ack])
+  monkeypatch.setattr(pair, 'queued_bytes', lambda lane: queue[lanes.index(lane)])
+  monkeypatch.setattr(level5, 'usb_send', lambda lane, *args, **kw: setattr(lane, 'last_send', dict(bytes_written=72)))
+  for recheck in (False, True, True):
+    pair.recover_outstanding(bytes(32), 1, 2, b'input', level5.time.monotonic()+1, recheck=recheck)
+  assert pair.outq_copies == pair.recheck_copies == pair.rescue_count == expected
+
+
+def test_tuned_queue_probe_reads_own_inet_socket(monkeypatch):
+  import socket
+  import struct
+  import termios
+  calls = []
+  def ioctl(sock, code, size):
+    calls.append((sock, code, size))
+    return struct.pack('=i', 1441)
+  monkeypatch.setattr(level5.fcntl, 'ioctl', ioctl)
+  lane = SimpleNamespace(sock=SimpleNamespace(family=socket.AF_INET))
+  assert level5.PairedUSB.queued_bytes(lane) == 1441
+  assert calls == [(lane.sock, termios.TIOCOUTQ, bytes(4))]
+  lane.sock.family = socket.AF_UNIX
+  assert level5.PairedUSB.queued_bytes(lane) is None and len(calls) == 1
