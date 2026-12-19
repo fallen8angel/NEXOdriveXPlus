@@ -2639,6 +2639,28 @@ def test_strips_full_shift_grid_is_lossless():
     level5.motion_strips(raw, prior, bytes([0, 25]))
 
 
+def test_strip_initial_luma_reversible_distinct_views():
+  import numpy as np
+  zstd = pytest.importorskip('zstandard')
+  rng = np.random.default_rng(54)
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  planes = rng.integers(0, 256, (2, 6, 128, 1), np.uint8)
+  raw = (planes + np.arange(256, dtype=np.uint8)).tobytes() + rng.bytes(2096)
+  compressor = zstd.ZstdCompressor(level=1)
+  packet = level5.motion_encode(raw, b'', compressor, strips=True)
+  assert packet[0] == 5
+  with scope['usb_decode'](strips=True) as decode, scope['usb_decode']() as original:
+    assert decode(packet, b'') == raw
+    for receiver, data, history in ((original, packet, b''), (decode, packet, raw[:level5.IMAGE_SIZE]),
+                                    (decode, packet[:-1], b''), (decode, packet[:1]+bytes(4)+packet[5:], b'')):
+      with pytest.raises(ValueError):
+        receiver(data, history)
+    noise = rng.bytes(level5.RAW_SIZE)
+    fallback = level5.motion_encode(noise, b'', compressor, strips=True)
+    assert fallback[0] == 0 and decode(fallback, b'') == noise
+
+
 def test_strip_codec_authenticates_borders_and_history():
   from openpilot.tools.nexo_usb.inference import photo_frame
   import numpy as np
@@ -2992,7 +3014,7 @@ def test_native_usb_report(fault):
       scores[2][2:] = [9, 9]
       tested['screen']['schedule_index'] = 2
       result = level5.verify_native_usb(report, timings, tuned=True)
-      assert result['folded_casts'] == 46 and result['late_profiles'][2] == (4, True)
+      assert result['folded_casts'] == 46 and result['residual_profiles'][2] == (False, 6, False)
       return
     if fault == 'tuned_reload':
       tested['screen']['reload_score'][1] = 47
@@ -3124,7 +3146,8 @@ def test_only_folded_output_session_disables_prepacking(monkeypatch, folded):
 
   def create(path, sess_options, providers):
     options.append(sess_options)
-    return SimpleNamespace(get_providers=lambda: providers, get_inputs=list, get_outputs=lambda: [SimpleNamespace(name='outputs')])
+    count = 2 if path in ('p0', 'p2') else 1
+    return SimpleNamespace(get_providers=lambda: providers, get_inputs=list, get_outputs=lambda: [SimpleNamespace(name='outputs')]*count)
 
   module = SimpleNamespace(__version__='1.23.2', SessionOptions=Options, InferenceSession=create,
                            GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL=0))
@@ -3134,12 +3157,49 @@ def test_only_folded_output_session_disables_prepacking(monkeypatch, folded):
   assert [o.intra_op_num_threads for o in options] == [4, 2, 6, 2]
   for schedule in level5.ARM_SCHEDULES:
     options.clear()
-    level5.arm_chain(range(4), schedule=schedule)
-    assert [o.intra_op_num_threads for o in options] == [4, 2, schedule[0], 4]
-    for o, spin in zip(options, (True, True, schedule[1], True), strict=True):
+    level5.arm_chain([0, (1, ('p0', 'p1', 'p2', 'p3')), 2, 3], schedule=schedule)
+    split, heads, active = schedule
+    middle = [6, 2, 6, 2] if split else [2]
+    assert [o.intra_op_num_threads for o in options] == [4, *middle, 6, heads]
+    for o, spin in zip(options, [True, *[True]*len(middle), False, active], strict=True):
       assert getattr(o, 'session.intra_op.allow_spinning') == str(int(spin))
       assert getattr(o, 'session.force_spinning_stop', None) == ('1' if spin else None)
       assert not hasattr(o, 'session.disable_prepacking')
+
+
+@pytest.mark.parametrize('corrupt', [False, True])
+def test_tuned_split_preserves_residual_branches(monkeypatch, corrupt):
+  import numpy as np
+  class Options:
+    def add_session_config_entry(self, key, value):
+      pass
+  routes = {'first': ('x', 'a'), 'p0': ('a', 'bc'), 'p1': ('bc', 'd'), 'p2': ('d', 'ef'),
+            'p3': ('ef', 'g'), 'late': ('g', 'h'), 'heads': ('h', ['outputs'])}
+  def create(path, sess_options, providers):
+    names, outs = routes[path]
+    def run(outputs, feeds):
+      assert outputs == list(outs) and list(feeds) == list(names)
+      total = sum(feeds.values())
+      if path == 'p0' and corrupt:
+        return [total, np.array(np.inf)]
+      return [total+i for i in range(len(outs))]
+    return SimpleNamespace(get_providers=lambda: providers, get_inputs=lambda: [SimpleNamespace(name=n) for n in names],
+                           get_outputs=lambda: [SimpleNamespace(name=n) for n in outs], run=run)
+  module = SimpleNamespace(__version__='1.23.2', SessionOptions=Options, InferenceSession=create,
+                           GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL=0))
+  monkeypatch.setitem(sys.modules, 'onnxruntime', module)
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  paths = ['first', ('unused', ['p0', 'p1', 'p2', 'p3']), 'late', 'heads']
+  chain = scope['arm_chain'](paths, schedule=(True, 4, False))
+  if corrupt:
+    with pytest.raises(ValueError, match='Invalid ARM intermediate'):
+      chain.run({'x': np.array(1.)})
+  else:
+    assert [chain.run({'x': np.array(v)})['outputs'] for v in (1., 2.)] == [7., 11.]
+    assert [len(row) for row in chain.durations] == [2]*4
+  with pytest.raises(ValueError, match='middle vision source'):
+    scope['split_middle'](b'untrusted', None)
 
 
 def test_fold_constants_preserves_mask_and_dynamic_cast(monkeypatch):
@@ -3187,8 +3247,8 @@ def test_tuned_command_and_source(monkeypatch, capsys):
   monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-native-tuned'])
   assert level5.main() == 0
   result = json.loads(capsys.readouterr().out)
-  assert result['trial'] == 'native_tuned' and result['run_spin'] == [True, True, False, True]
-  assert result['threads']['native_tuned'] == [4, 2, 5, 4]
+  assert result['trial'] == 'native_tuned' and result['run_spin'] == [True, True, False, False]
+  assert result['threads']['native_tuned'] == [4, [6, 2, 6, 2], 6, 4]
   assert result['outage_limit_ms'] == 250 and result['absolute_limit'] == .005 and result['steady_frames'] == 280
   assert not any(result[k] for k in ('driving_approved', 'engine_built', 'numerical_equivalence_verified', 'live_camera',
                                      'hud_concurrency_verified', 'production_cache_published', 'gpu_inference_measured'))
@@ -3228,7 +3288,7 @@ def test_schedule_rechecks_fastest_exact_chain(monkeypatch, reload_drift):
   _, screen = level5.tune_chain(*args)
   assert screen['scores'][1] == [24, 15, 0, 0] and screen['scores'][2] == [24, 47, 0, 0]
   assert screen['scores'][4] == screen['reload_score'] == [24, 48, 5, 4]
-  assert screen['schedule_index'] == 4 and order == [*level5.ARM_SCHEDULES, (5, False)]
+  assert screen['schedule_index'] == 4 and order == [*level5.ARM_SCHEDULES, (True, 4, False)]
 
 
 def test_paced_profile_independent_feedback_and_no_catchup(spec, monkeypatch):
@@ -3272,6 +3332,28 @@ def test_bounded_exchange_never_returns_stale_data(monkeypatch, seq):
   with pytest.raises(ValueError, match=r'reply aborted.*comma_retrans=\[0, 3\].*Late reply'):
     level5.bounded_exchange(link, bytes(32), seq, b'request', 0)
   assert deadlines == [.25, .25]
+
+
+def test_receipt_drain_cannot_restart_outage_budget(monkeypatch):
+  now = [10.]
+  sock = object()
+  pair = level5.PairedUSB([SimpleNamespace(sock=sock), SimpleNamespace(sock=object())], 1)
+  pair.next_rx = [2, 3]
+  pair.next_frame = 3
+  pair.pending = {2: level5.hashlib.sha256(b'copy').digest()}
+  def ready(*args):
+    now[0] += .2
+    return [sock], [], []
+  def receive(link, key, kind, seq, maximum, *, timeout):
+    if seq == 2:
+      return b'copy'
+    assert timeout == pytest.approx(.05)
+    return b'done'
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(level5.select, 'select', ready)
+  monkeypatch.setattr(level5, 'usb_receive', receive)
+  assert pair.paired_receive(bytes(32), 9, 3, 4, until=10.25) == b'done'
+  assert not pair.pending
 
 
 def test_partial_copy_cannot_restart_shared_receive_deadline(monkeypatch):
@@ -3381,7 +3463,7 @@ def test_tuned_aborted_prefix_and_schedule(spec, monkeypatch, capsys, fault):
   assert report['status'] == 'aborted' and not report['sample_20hz_exact'] and not report['usb_inference_measured']
   assert ('expired' if fault == 'late' else 'drift at frame 2') in report['error']
   assert calls == [list(range(5)), [0, 1, 2]]
-  assert report['threads']['native_tuned'] == [4, 2, 5, 4] and report['run_spin'] == [True, True, False, True]
+  assert report['threads']['native_tuned'] == [4, [6, 2, 6, 2], 6, 4] and report['run_spin'] == [True, True, False, False]
   proof = report['partial']
   assert proof['selection']['folded_casts'] == 46 and proof['selection']['scores'] == scores
   assert proof['completed_paths']['native_control']['response_pair']['copies_verified'] == 4

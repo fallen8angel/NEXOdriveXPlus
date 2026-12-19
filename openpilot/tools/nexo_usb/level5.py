@@ -3404,7 +3404,9 @@ class PairedUSB:
           self.early_copies += 1
         return data
     require(self.next_rx == [seq, seq], 'Incomplete paired replay')
-    return usb_receive(self.links[0], secret, kind, seq, maximum)
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, 'Paired USB receipt expired')
+    return usb_receive(self.links[0], secret, kind, seq, maximum, timeout=remaining)
 
   def sample_lanes(self):
     now = tuple(tcp_retrans(link) for link in self.links)
@@ -3523,15 +3525,21 @@ def motion_encode(raw, prior, compressor, prediction=None, *, strips=False):
     return motion_packet(raw, prior, vectors, compressor, strips=strips)
   data = bytearray(raw)
   rows = np.frombuffer(data, np.uint8, IMAGE_SIZE).reshape(-1, 256)
+  if strips:
+    # Predict the four interleaved luma planes within each view, without a previous image.
+    planes = rows.reshape(2, 6, 128, 256)
+    planes[:, 3] -= planes[:, 2]
+    planes[:, 2] -= planes[:, 0]
+    planes[:, 1] -= planes[:, 0]
   np.subtract(rows[:, 1:], rows[:, :-1], out=rows[:, 1:])
-  return motion_packet(raw, prior, b'', compressor, initial=data)
+  return motion_packet(raw, prior, b'', compressor, initial=data, strips=strips)
 
 
 def motion_packet(raw, prior, vectors, compressor, *, initial=None, strips=False):
   import zlib
   transform = motion_strips if strips else motion_xor
   body = vectors + compressor.compress(transform(raw, prior, vectors) if vectors else initial)
-  kind = (4 if strips else 3) if vectors else 2
+  kind = (4 if strips else 3) if vectors else (5 if strips else 2)
   if len(body) > RAW_SIZE-1024:
     body, kind = raw, 0
   return bytes([kind]) + zlib.crc32(raw).to_bytes(4, 'little') + body
@@ -3564,18 +3572,23 @@ def usb_decode(*, strips=False):
       if flag == 0:
         raw = body
       else:
-        expected = ((4 if strips else 3) if prior else 2) if USB_BALANCED else 1
-        require(flag == expected and len(body) <= RAW_SIZE-1024 and (flag == 2 or len(prior) == IMAGE_SIZE), 'Invalid temporal block')
+        expected = ((4 if strips else 3) if prior else (5 if strips else 2)) if USB_BALANCED else 1
+        require(flag == expected and len(body) <= RAW_SIZE-1024 and (flag in (2, 5) or len(prior) == IMAGE_SIZE), 'Invalid temporal block')
         if flag in (3, 4):
           vectors, body = body[:2], body[2:]
         require(body and z.ZSTD_findFrameCompressedSize(body, len(body)) == len(body), 'Invalid temporal block')
         history = prior if flag == 1 else b''
         n = z.ZSTD_decompress_usingDict(ctx, dest, RAW_SIZE, body, len(body), history, len(history))
         require(n == RAW_SIZE, 'Temporal decode failed')
-        if flag == 2:
+        if flag in (2, 5):
           import numpy as np
           rows = np.frombuffer(dest, np.uint8, IMAGE_SIZE).reshape(-1, 256)
           np.cumsum(rows, axis=1, dtype=np.uint8, out=rows)
+          if flag == 5:
+            planes = rows.reshape(2, 6, 128, 256)
+            planes[:, 1] += planes[:, 0]
+            planes[:, 2] += planes[:, 0]
+            planes[:, 3] += planes[:, 2]
         if flag == 4:
           raw = bytes(motion_strips(dest.raw, prior, vectors, restore=True))
         else:
@@ -3885,38 +3898,49 @@ def arm_chain(paths, *, folded=False, schedule=None):
   import onnxruntime as ort
   from types import SimpleNamespace
   require(ort.__version__ == '1.23.2', 'Unverified ORT')
-  chain = []
-  for path, (stage, threads, _) in zip(paths, ARM_CHAIN, strict=True):
+  def create(path, threads, spin, *, unpack=False, outputs=1):
     opts = ort.SessionOptions()
-    spin = False
-    if schedule is not None:
-      require(not folded and schedule in ARM_SCHEDULES, 'Unexpected ARM schedule')
-      # Keep the measured 4/2/6/4 reference except for the late vision worker pool.
-      spin = True
-      if stage == 'armlate':
-        threads, spin = schedule
-      elif stage == 'armheads':
-        threads = 4
     opts.intra_op_num_threads, opts.inter_op_num_threads = threads, 1
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
     opts.add_session_config_entry('session.intra_op.allow_spinning', '1' if spin else '0')
     if spin:
-      # Only the active stage can spin. The four session pools must not compete between Run calls.
+      # Only the active session can spin.
       opts.add_session_config_entry('session.force_spinning_stop', '1')
-    if folded and stage == 'armheads':
+    if unpack:
       # Static Gemm weights otherwise select a different accumulation path on ARM.
       opts.add_session_config_entry('session.disable_prepacking', '1')
     s = ort.InferenceSession(str(path), sess_options=opts, providers=['CPUExecutionProvider'])
-    require(s.get_providers() == ['CPUExecutionProvider'] and len(s.get_outputs()) == 1, 'Invalid ARM chain')
-    chain.append((s, [v.name for v in s.get_inputs()], s.get_outputs()[0].name))
+    require(s.get_providers() == ['CPUExecutionProvider'] and len(s.get_outputs()) == outputs, 'Invalid ARM chain')
+    return s, [v.name for v in s.get_inputs()], [v.name for v in s.get_outputs()]
+
+  chain = []
+  for path, (stage, threads, _) in zip(paths, ARM_CHAIN, strict=True):
+    spin = False
+    if schedule is not None:
+      require(not folded and schedule in ARM_SCHEDULES, 'Unexpected ARM schedule')
+      split, heads, head_spin = schedule
+      spin = stage != 'armlate'
+      if stage == 'armheads':
+        threads, spin = heads, head_spin
+      if stage == 'armmid':
+        base, parts = path
+        if split:
+          chain.append([create(part, n, True, outputs=2 if i % 2 == 0 else 1)
+                        for i, (part, n) in enumerate(zip(parts, (6, 2, 6, 2), strict=True))])
+          continue
+        path = base
+    chain.append([create(path, threads, spin, unpack=folded and stage == 'armheads')])
   durations = [[] for _ in chain]
   def run(feeds):
     values = feeds.copy()
-    for (session, names, out), row in zip(chain, durations, strict=True):
+    for stage, row in zip(chain, durations, strict=True):
       start = time.perf_counter_ns()
-      values[out], = session.run([out], {k: values[k] for k in names})
+      for session, names, outputs in stage:
+        results = session.run(outputs, {k: values[k] for k in names})
+        for out, value in zip(outputs, results, strict=True):
+          require(np.isfinite(value).all(), 'Invalid ARM intermediate')
+          values[out] = value
       row.append((time.perf_counter_ns()-start)*1e-6)
-      require(np.isfinite(values[out]).all(), 'Invalid ARM intermediate')
     return {'outputs': values['outputs']}
   return SimpleNamespace(run=run, durations=durations)
 
@@ -4052,7 +4076,7 @@ def bounded_exchange(link, secret, seq, payload, scheduled):
     link.paired_send(secret, Msg.INFER_REQ, seq, payload, until=until)
     written = time.perf_counter_ns()
     phase = 'reply'
-    reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 5164, until=until)
+    reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=until)
     require(time.perf_counter_ns() <= limit, 'Late reply')
     return written, reply
   except (ValueError, OSError) as exc:
@@ -4196,8 +4220,12 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     result.update(first_request_bytes=first_size, steady_raw=fallbacks, p99_ms=round(float(np.percentile(times['total'], 99)), 6),
                   worst_steady_frame=worst+1, worst_ms={k: round(v[worst], 6) for k, v in times.items()})
   if bridge:
-    usb_send(link, secret, Msg.INFER_REQ, count+2, b'end')
-    receipt = usb_receive(link, secret, Msg.INFER_RESP, count+2, 4)
+    if bounded:
+      # Flushing outstanding dual copies and reading the receipt share one outage budget.
+      _, receipt = bounded_exchange(link, secret, count+2, b'end', time.perf_counter_ns())
+    else:
+      usb_send(link, secret, Msg.INFER_REQ, count+2, b'end')
+      receipt = usb_receive(link, secret, Msg.INFER_RESP, count+2, 4)
     require(len(receipt) == 4, 'Invalid bridge receipt')
     if received is not None:
       result['received_sha256'] = received.hexdigest()
@@ -4720,8 +4748,32 @@ def fold_arm_constants(data, index):
 
 
 TUNED_PATHS = ('native_control', 'native_tuned')
-# Late vision threads and active waiting during Run. Other stages retain profile 10 from 69f078aa.
-ARM_SCHEDULES = tuple((n, spin) for spin in (True, False) for n in (6, 5, 4))
+# Keep the last exact late vision profile. Compare split middle vision and output pool waiting.
+ARM_SCHEDULES = tuple((split, n, spin) for split in (False, True) for n, spin in ((4, True), (4, False), (6, False)))
+ARM_RESIDUAL = (
+  '5d4fda33dea3c7def95fae6b2640d81fcdc1aff55b184e6e4b3343c1acd8dd2b',
+  'cc0b625c419a0eed7210f700404fd15c8d6fd881d98d5661fd484a7914ada076',
+  'bddd4296627dfa01d4638f5d352f1f819a53314b61f14697a9f764764acfd618',
+  '0c09bcfbadc5bb08be6f6ea203720f5f6f127a8d0137c0fb8aaaecffa0e97c77',
+)
+
+
+def split_middle(data, files):
+  """Keep the residual addition and its preceding GELU on the original two-thread path."""
+  import onnx
+  require(hashlib.sha256(data).hexdigest() == FOLDED_PARTS[1][1], 'Unexpected middle vision source')
+  model = onnx.load_from_string(data)
+  def tap(name, channels=128):
+    return onnx.helper.make_tensor_value_info('InsertedPrecisionFreeCast_vision/'+name, onnx.TensorProto.FLOAT, [1, channels, 16, 32])
+  cuts = (model.graph.input, [tap('conv2d_15', 384), tap('conv2d_13')], [tap('add_2')],
+          [tap('conv2d_19', 384), tap('conv2d_17')], model.graph.output)
+  return [files.enter_context(sealed_file(cut_stage(model, f'armres{i}', cuts[i], cuts[i+1], pin)))
+          for i, pin in enumerate(ARM_RESIDUAL)]
+
+
+def schedule_details(index):
+  split, heads, spin = ARM_SCHEDULES[index]
+  return dict(threads=[4, [6, 2, 6, 2] if split else 2, 6, heads], run_spin=[True, True, False, spin], folded_casts=46)
 
 
 def read_schedule(raw):
@@ -4732,8 +4784,7 @@ def read_schedule(raw):
     index = select_schedule(scores)
   except (ValueError, TypeError, OverflowError) as exc:
     raise ValueError('Invalid CPU schedule announcement') from exc
-  threads, spin = ARM_SCHEDULES[index]
-  return dict(schedule_index=index, scores=scores, threads=[4, 2, threads, 4], run_spin=[True, True, spin, True], folded_casts=46)
+  return dict(schedule_index=index, scores=scores, **schedule_details(index))
 
 
 def select_schedule(scores):
@@ -4843,6 +4894,7 @@ def native_usb_trial(release, progress):
     if tuned:
       progress['phase'] = 'vision_constants'
       vision_paths = [files.enter_context(sealed_file(fold_arm_constants(path.read_bytes(), i))) for i, path in enumerate(paths[:3])]
+      vision_paths[1] = (vision_paths[1], split_middle(vision_paths[1].read_bytes(), files))
       vision_paths.append(paths[3])
       session, screen = tune_chain(spec, vision_paths, original, samples, frames, progress, expected)
     else:
@@ -4892,7 +4944,7 @@ def native_usb_source(*, folded=False, tuned=False):
   preamble, boundary, _ = Path(__file__).read_text().partition('\ndef artifacts(')
   require(boundary, 'Missing native source boundary')
   for name in ('PATTERN_SHA', 'ARM_EXPORT', 'ARM_CHAIN', 'IMAGES', 'NATIVE_PROFILES', 'IMAGE_SIZE', 'RAW_SIZE',
-               'COPY_GAP_MS', 'FOLDED_PATHS', 'FOLDED_PARTS', 'NATIVE_PATHS', 'TUNED_PATHS', 'ARM_SCHEDULES'):
+               'COPY_GAP_MS', 'FOLDED_PATHS', 'FOLDED_PARTS', 'NATIVE_PATHS', 'TUNED_PATHS', 'ARM_SCHEDULES', 'ARM_RESIDUAL'):
     preamble += f'{name} = {globals()[name]!r}\n'
   require(not (folded and tuned), 'Conflicting CPU trials')
   if tuned:
@@ -4905,7 +4957,7 @@ def native_usb_source(*, folded=False, tuned=False):
                failure, reverse_offroad, take_research_lock, resident_memory, resident_worker, monitor_resident, watch, host, host_main,
                motion_xor, motion_strips, usb_count, usb_tag, PairedUSB, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve,
                tcp_retrans, bridge_state, bridge_reply, usb_interface, usb_listener, fold_arm_constants,
-               select_schedule, paced_profile, tune_chain, native_usb_trial)
+               split_middle, select_schedule, paced_profile, tune_chain, native_usb_trial)
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
 
 
@@ -4937,6 +4989,8 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False):
       require(len(times) == 3 and all(valid_peak(x) for x in times) and 0 < times[0] <= times[1] <= times[2] <= data['ms']['total'][2]
               and max(data['first_ms'], data['ms']['total'][2]) <= OUTAGE_MS
               and type(data['service_over_50ms']) is int and 0 <= data['service_over_50ms'] <= data['misses'], 'Invalid tuned timing')
+      # Include all skipped 50 ms slots, never infer throughput from median latency.
+      data['steady_slot_hz'] = round(20*count/(count+data['skipped']), 4)
     row.update(usb=data, inference_executed=tuned or folded or key in NATIVE_PATHS[:2], steady_deadlines_met=data['misses'] == data['skipped'] == 0,
                first_deadline_met=not data['first_missed'])
   for key in keys[1:] if folded else keys[1:2]:
@@ -4974,7 +5028,7 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False):
             and all(valid_peak(v) and 0 < v <= stage[2] for v, stage in zip(row[1:], proof['stages_ms'], strict=True))
             for row in slow) and len({row[0] for row in slow}) == 3, 'Invalid stage samples')
     result.update(tuned_minus_control=timing_delta(timings['native_control'], timings['native_tuned']),
-                  folded_casts=46, late_profiles=ARM_SCHEDULES, screening_gap_ms=100)
+                  folded_casts=46, residual_profiles=ARM_SCHEDULES, screening_gap_ms=100)
   elif folded:
     result['folded_casts'] = sum(n for n, _ in FOLDED_PARTS)
     result['eager_minus_spaced'] = timing_delta(timings['native_screened'], timings['native_eager'])
@@ -5223,10 +5277,10 @@ def main():
     index = report.get('paths', {}).get('native_tuned', {}).get('screen', {}).get('schedule_index')
     if index is None:
       index = report.get('partial', {}).get('selection', {}).get('schedule_index')
-    threads = [4, 2, ARM_SCHEDULES[index][0], 4] if index is not None else None
-    report.update(steady_frames=usb_count(True), threads=dict(native_control=2, native_tuned=threads),
-                  run_spin=[True, True, ARM_SCHEDULES[index][1], True] if index is not None else None, outage_limit_ms=OUTAGE_MS,
-                  codec=dict(native_control='motion_hint_state_digest_fp16', native_tuned='motion_strips_state_digest_fp16'),
+    selected = schedule_details(index) if index is not None else {}
+    report.update(steady_frames=usb_count(True), threads=dict(native_control=2, native_tuned=selected.get('threads')),
+                  run_spin=selected.get('run_spin'), outage_limit_ms=OUTAGE_MS,
+                  codec=dict(native_control='motion_hint_state_digest_fp16', native_tuned='luma_motion_strips_state_digest_fp16'),
                   request_gap_ms=COPY_GAP_MS, response_gap_ms=0, synthetic_photo=True,
                   hud_concurrency_verified=False, transport_only=[], gpu_inference_measured=False)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
