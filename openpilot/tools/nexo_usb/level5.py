@@ -3322,7 +3322,7 @@ class PairedUSB:
     return dict(gap_ms=gap, eager=eager)
 
   REPLY_CHECK_MS = 7
-  RESCUED_CHECK_MS = 4
+  RESCUED_CHECK_MS = 2
   LATE_CHECK_MS = 12
 
   def __init__(self, links, count, *, gap_ms=0, eager=False, reserve=None, receive_reserve=False, duplex=False):
@@ -3346,6 +3346,7 @@ class PairedUSB:
     self.receive_reserve = receive_reserve
     self.duplex = duplex
     self.last_aux_sent = self.early_aux = 0
+    self.request_started = None
     self.reply_due = None
     self.primary_received = None
     self.reply_count = self.reply_bytes = 0
@@ -3422,6 +3423,8 @@ class PairedUSB:
         self.reply_retrans = tcp_retrans(self.reserve)
       return
     require(2 <= seq <= self.count+1 and len(payload) <= 8192, 'Oversized paired frame')
+    if self.duplex and not self.receive_reserve:
+      self.request_started = (seq, time.monotonic())
     # Only a consecutive rescue with outstanding data *before* both writes can go first.
     # Still send and authenticate both ordinary copies. Do not retry the model or reuse a stale result.
     if self.duplex and self.last_aux_sent == seq-1:
@@ -4199,7 +4202,7 @@ def arm_chain(paths, *, folded=False, schedule=None):
     inter = 1
     if schedule is not None:
       require(not folded and schedule in ARM_SCHEDULES, 'Unexpected ARM schedule')
-      _, _, split, head_threads, head_inter, head_spin, late, _, bound, cached, middle_spin, stem, _, _ = schedule
+      _, _, split, head_threads, head_inter, head_spin, late, _, bound, cached, middle_spin, stem, _, _, _ = schedule
       spin = stage != 'armlate'
       if stage == 'armfirst' and stem:
         # Tanh can change at a parallel chunk boundary. Keep GELU and both residuals on the proven path.
@@ -4371,7 +4374,7 @@ def usb_encode(raw, prior):
 
 # Limit a dual-stream outage to five periods. Keep the actual 50 ms pass criterion separate.
 OUTAGE_MS = 250
-RESCUE_WAIT_MS = 4
+RESCUE_WAIT_MS = 2
 
 
 def reserve_request(link, secret, kind, seq, payload, until):
@@ -4387,8 +4390,15 @@ def reserve_request(link, secret, kind, seq, payload, until):
     probe = link.last_probe = dict(frame=seq-1, after_pair=outstanding(), rescued=False)
     if not all(probe['after_pair']):
       return
-    left = min(RESCUE_WAIT_MS*.001, until-time.monotonic())
-    require(left > 0, 'Expired before ACK check')
+    now = time.monotonic()
+    require(until > now, 'Expired before ACK check')
+    left = min(RESCUE_WAIT_MS*.001, until-now)
+    # Charge the first write, actual spacing and the second write to one ACK budget.
+    # Even if preempted past it, poll current replies and recheck both ACKs before sending.
+    if link.request_started is not None:
+      started_seq, start = link.request_started
+      require(started_seq == seq, 'Stale ACK budget')
+      left = min(left, max(0., start+(link.gap_ms+RESCUE_WAIT_MS)*.001-now))
     # A readable duplicate of an older reply cannot confirm delivery of this request.
     current = [lane.sock for lane, expected in zip(link.links, link.next_rx, strict=True) if expected == seq]
     if select.select(current, [], [], left)[0]:
@@ -5222,14 +5232,18 @@ TUNED_PATHS = ('native_control', 'native_tuned')
 # Input path, binary Add, split middle, head intra-op, head inter-op, head intra-op spinning.
 # Then late parts (threads, spinning), exact cubing of widened FP16 values, CPU I/O binding.
 # Then prebound policy matrices, middle spinning, and optional first convolution (threads, spinning).
-# Last two fields identify NHWC stages and ARM 1.23.2 depthwise replay stages.
-# 0 is the unchanged reference schedule. 2 is the previous Jetson winner.
-ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, False, late, False, True, cached, True, stem, layout, depth)
-                      for cached, late, stem, layout, depth in (
-                        (True, None, None, (), ()), (True, None, None, (), (1,)),
-                        (True, None, None, (2,), ()), (True, None, None, (), (2,)),
-                        (False, ((6, False), (4, True)), None, (), ()), (True, None, (6, False), (), ()),
-                        (True, None, None, (), (1, 2)), (True, None, None, (2,), (1, 2))))
+# NHWC stages, depthwise stages and rows retained AFTER temporal attention.
+# 0 reproduces the winning schedule from c664db23. Keep the two split controls.
+ARM_SCHEDULES = tuple(('u8', False, True, threads, 1, spin, late, False, True, cached, True, stem, layout, depth, rows)
+                      for threads, spin, cached, late, stem, layout, depth, rows in (
+                        (4, False, True, None, None, (), (1, 2), 9),
+                        (4, False, True, None, None, (), (1, 2), 2),
+                        (4, False, True, None, None, (2,), (1, 2), 2),
+                        (4, False, True, None, None, (), (1, 2), 4),
+                        (4, False, False, ((6, False), (4, True)), None, (), (), 9),
+                        (4, False, True, None, (6, False), (), (1, 2), 2),
+                        (4, True, True, None, None, (), (1, 2), 2),
+                        (6, False, True, None, None, (), (1, 2), 2)))
 ARM_STEM = (
   'b6e13c31971584abc36b6ca57413309b86123a4e9c94cc525e234e49d9192309',
   '992d4829682d59584ae3aae1c12b447688cfbd2a792611fa5d45f002863a55cf',
@@ -5338,6 +5352,47 @@ def vision_cubes(data):
   return raw
 
 
+BOUND_POLICY_SHA = 'a4223ce5932de41272ab582486f5a926b68f29be671c65907c4daa7466ccd68b'
+TAIL_PINS = {
+  2: '4bb16ddc3193d263701e2b6202059c798d417ba4a404c9481300bcc7e5a101ac',
+  4: '64de2bba7bcc26b16d82822d667278611b2638e54c9547f4c0d0c7ccba8d9c88',
+}
+
+
+def policy_tail(data, rows):
+  """Keep all nine attention inputs. Only the final row survives the row-local projection and MLP."""
+  import onnx
+  from onnx import TensorProto as T, helper as h
+  require(type(rows) is int and rows in TAIL_PINS and hashlib.sha256(data).hexdigest() == BOUND_POLICY_SHA,
+          'Unexpected policy tail source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  nodes = list(g.node)
+  # One row selects a different ARM matrix kernel and failed the output comparison.
+  for name, value in [('row_start', 9-rows), ('row_end', 9), ('row_axis', 1)]:
+    g.initializer.append(h.make_tensor(name, T.INT64, [1], [value]))
+  slices = []
+  by_name = {node.name: node for node in nodes}
+  projection = by_name['policy/node_MatMul_56']
+  offset = nodes.index(projection)
+  for src, dst in (('view_2', projection), ('add_2', by_name['policy/node_add_3'])):
+    x = 'InsertedPrecisionFreeCast_policy/' + src
+    require(dst.input[0] == x, 'Changed temporal branch')
+    slices.append(h.make_node('Slice', [x, 'row_start', 'row_end', 'row_axis'], [x+'_tail']))
+    dst.input[0] = x+'_tail'
+  index = next(w for w in g.initializer if w.name == 'policy/val_65')
+  select_row = by_name['policy/node_select']
+  require(select_row.op_type == 'Gather' and select_row.input[1] == index.name
+          and onnx.numpy_helper.to_array(index).item() == 8, 'Changed temporal selection')
+  index.CopyFrom(h.make_tensor(index.name, T.INT64, [], [rows-1]))
+  del g.node[:]
+  g.node.extend(nodes[:offset]+slices+nodes[offset:])
+  onnx.checker.check_model(model, full_check=True)
+  result = model.SerializeToString()
+  require(hashlib.sha256(result).hexdigest() == TAIL_PINS[rows], 'Changed policy tail')
+  return result
+
+
 def policy_bindings(data):
   """Feed immutable large casts once via I/O binding, not initializers that change ARM prepacking."""
   import numpy as np
@@ -5365,7 +5420,7 @@ def policy_bindings(data):
   require(len(constants) == 43 and sum(v.nbytes for v in constants.values()) == 92649472, 'Invalid policy storage')
   onnx.checker.check_model(model, full_check=True)
   blob = model.SerializeToString()
-  require(hashlib.sha256(blob).hexdigest() == 'a4223ce5932de41272ab582486f5a926b68f29be671c65907c4daa7466ccd68b',
+  require(hashlib.sha256(blob).hexdigest() == BOUND_POLICY_SHA,
           'Changed policy graph')
   return blob, constants
 
@@ -5458,7 +5513,9 @@ def vision_candidates(paths, files):
   parts = split_middle(middle.read_bytes(), files)
   late_parts = split_late(late.read_bytes(), files)
   blob, constants = policy_bindings(heads.read_bytes())
-  cached = (files.enter_context(sealed_file(blob)), constants)
+  policies = {9: (files.enter_context(sealed_file(blob)), constants)}
+  for rows in TAIL_PINS:
+    policies[rows] = (files.enter_context(sealed_file(policy_tail(blob, rows))), constants)
   def transform(fn, path):
     return files.enter_context(sealed_file(fn(path.read_bytes())))
   nhwc = transform(arm_nhwc, late)
@@ -5466,12 +5523,12 @@ def vision_candidates(paths, files):
   late_depth = {path: transform(arm_depthwise, path) for path in (late, nhwc)}
   candidates = {}
   for profile in ARM_SCHEDULES:
-    layout, depth = profile[12:]
+    layout, depth, rows = profile[12:]
     last = nhwc if 2 in layout else late
     if 2 in depth:
       last = late_depth[last]
     candidates[profile] = (stem if profile[11] else first, middle_depth if 1 in depth else parts,
-                           late_parts if profile[6] else last, cached if profile[9] else heads)
+                           late_parts if profile[6] else last, policies[rows] if profile[9] else heads)
   return candidates
 
 
@@ -5523,11 +5580,11 @@ def split_late(data, files):
 
 
 def schedule_details(index):
-  mode, add, split, heads, inter, spin, late, cubes, bound, cached, mid_spin, stem, layout, depth = ARM_SCHEDULES[index]
+  mode, add, split, heads, inter, spin, late, cubes, bound, cached, mid_spin, stem, layout, depth, rows = ARM_SCHEDULES[index]
   return dict(threads=[[stem[0], 4] if stem else 4, [6, 2, 6, 2] if split else 2, [n for n, _ in late] if late else 6, heads],
               run_spin=[[stem[1], True] if stem else True, mid_spin, [active for _, active in late] if late else False, spin], head_inter_op=inter,
               folded_casts=46, input_path=mode, binary_adds=38 if add else 0, widened_cubes=15 if cubes else 0, cpu_binding=bound,
-              depthwise_groups=sum((0, 1, 2)[i] for i in depth),
+              policy_tail_rows=rows, depthwise_groups=sum((0, 1, 2)[i] for i in depth),
               nhwc_convs=sum((6, 8, 28)[i] for i in layout),
               policy_bound_casts=43 if cached else 0, policy_bound_bytes=92649472 if cached else 0)
 
@@ -5769,7 +5826,7 @@ def native_usb_source(*, folded=False, tuned=False):
   require(boundary, 'Missing native source boundary')
   for name in ('PATTERN_SHA', 'ARM_EXPORT', 'ARM_CHAIN', 'IMAGES', 'NATIVE_PROFILES', 'IMAGE_SIZE', 'RAW_SIZE',
                'COPY_GAP_MS', 'FOLDED_PATHS', 'FOLDED_PARTS', 'NATIVE_PATHS', 'TUNED_PATHS', 'ARM_SCHEDULES', 'ARM_RESIDUAL', 'ARM_LATE',
-               'ARM_STEM', 'VISION_PINS', 'NHWC_PINS', 'GROUPS', 'DEPTH_PINS'):
+               'BOUND_POLICY_SHA', 'TAIL_PINS', 'ARM_STEM', 'VISION_PINS', 'NHWC_PINS', 'GROUPS', 'DEPTH_PINS'):
     preamble += f'{name} = {globals()[name]!r}\n'
   require(not (folded and tuned), 'Conflicting CPU trials')
   if tuned:
@@ -5783,7 +5840,7 @@ def native_usb_source(*, folded=False, tuned=False):
                motion_xor, strip_sizes, motion_strips, usb_count, usb_tag, PairedUSB, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve,
                tcp_retrans, tcp_outage, bridge_state, encode_reply_delta, bridge_reply, usb_interface, usb_listener, fold_arm_constants,
                split_stem, split_middle, split_late, arm_nhwc, arm_depthwise, pixel_normalizer, vision_variant, vision_cubes, policy_bindings,
-               vision_candidates,
+               policy_tail, vision_candidates,
                select_schedule, confirmed_schedule, paced_profile, tune_chain,
                observe_cpu, native_usb_trial)
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
@@ -6153,6 +6210,7 @@ def main():
                   run_spin=selected.get('run_spin'), head_inter_op=selected.get('head_inter_op'),
                   input_path=selected.get('input_path'), binary_adds=selected.get('binary_adds'),
                   widened_cubes=selected.get('widened_cubes'), cpu_binding=selected.get('cpu_binding'),
+                  policy_tail_rows=selected.get('policy_tail_rows'),
                   policy_bound_casts=selected.get('policy_bound_casts'), policy_bound_bytes=selected.get('policy_bound_bytes'),
                   outage_limit_ms=OUTAGE_MS,
                   codec=dict(native_control='verified_zero_residual_fp16', native_tuned='verified_zero_residual_xor_fp16'),
