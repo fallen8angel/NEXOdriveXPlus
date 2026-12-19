@@ -3081,7 +3081,7 @@ def test_native_usb_no_build_source():
 
 @pytest.mark.parametrize('fault', ['none', 'engine', 'floor', 'missing', 'gap', 'checksum', 'replay', 'screen', 'drift',
                                    'folded', 'folded_late', 'folded_missing', 'folded_drift',
-                                   'tuned', 'tuned_rank', 'tuned_late', 'tuned_count', 'tuned_gap', 'tuned_server_gap', 'tuned_vision',
+                                   'tuned', 'tuned_rank', 'tuned_aux', 'tuned_late', 'tuned_count', 'tuned_gap', 'tuned_server_gap', 'tuned_vision',
                                    'tuned_reload', 'tuned_duplicate', 'tuned_stage', 'tuned_cpu', 'tuned_compact', 'tuned_counter',
                                    'tuned_volume', 'tuned_delta_control', 'tuned_images', 'tuned_rescue', 'tuned_wins', 'tuned_bytes',
                                    'tuned_paced_stage', 'tuned_reply_count',
@@ -3114,7 +3114,7 @@ def test_native_usb_report(fault):
       v.update(service_over_50ms=0, outside_service_total_ms=[9, 10, 12], compact_frames=delta, delta_replies=delta,
                paired_reply_payload_bytes=2*(280*5164-delta*500))
       for stats in (v['response_pair'], report['paths'][k]['request_pair']):
-        stats.update(early_copies=5, gap_ms=0)
+        stats.update(early_copies=5, early_aux=0, gap_ms=0)
       report['paths'][k]['image_sha256'] = v['image_sha256'] = '2'*64
       report['paths'][k]['request_pair'].update(rescue_count=1, rescue_first=1, reply_rescues=2, reply_rescue_bytes=5500, reserve_retrans=0)
       v['response_pair'].update(gap_ms=5, copy_wait_range_ms=[5.01, 5.13], rescue_count=1, rescue_bytes=512, reserve_retrans=0)
@@ -3141,7 +3141,7 @@ def test_native_usb_report(fault):
     if fault == 'tuned_bytes':
       timings['native_tuned']['response_pair']['rescue_bytes'] = 0
     scores = [[24, 48, 10+i, 10+i, 12+i] for i in range(len(level5.ARM_SCHEDULES))]
-    tested['screen'].update(schedule_index=0, scores=scores, reload_score=[24, 48, 12, 12, 14],
+    tested['screen'].update(schedule_index=0, scores=scores, rematch=[], reload_score=[24, 48, 12, 12, 14],
                             paced_stage_median_ms=[[1, 1, 2, 1] for _ in scores],
                             cpu_median=[3, 1, 1, 0], slow_cpu=[[i, 2, 1, 0, 0] for i in (7, 2, 51)],
                             slow_stage_frames_ms=[[i, 1, 1, 1, 1] for i in (7, 2, 51)])
@@ -3159,9 +3159,9 @@ def test_native_usb_report(fault):
       timings['native_tuned']['paired_reply_payload_bytes'] = 2*280*5164
     if fault == 'tuned_vision':
       scores[2][2:] = [9, 9, 11]
-      tested['screen']['schedule_index'] = 2
+      tested['screen'].update(schedule_index=2, rematch=[scores[0], scores[2]], reload_score=scores[2])
       result = level5.verify_native_usb(report, timings, tuned=True)
-      assert result['folded_casts'] == 46 and result['vision_profiles'][2] == ('u8', False, True, 4, 1, False, None, False, True, True, True, None, (2,))
+      assert result['folded_casts'] == 46 and result['vision_profiles'][2][12:] == ((2,), ())
       return
     if fault == 'tuned_reload':
       tested['screen']['reload_score'][1] = 47
@@ -3178,6 +3178,8 @@ def test_native_usb_report(fault):
       assert result['folded_casts'] == 46 and not tested['sample_20hz_exact']
       assert tested['sample_byte_identical'] and all(p['inference_executed'] for p in report['paths'].values())
       return
+    if fault == 'tuned_aux':
+      timings['native_tuned']['response_pair']['early_aux'] = 1
     if fault == 'tuned_rank':
       tested['screen']['schedule_index'] = 1
     if fault == 'tuned_late':
@@ -3488,7 +3490,8 @@ def test_tuned_command_and_source(monkeypatch, capsys):
   assert result['reply_check_ms'] == 7 and result['reserve_wait_ms'] == 4
   assert level5.schedule_details(0)['policy_bound_casts'] == 43
   assert level5.schedule_details(0)['run_spin'] == [True, True, False, False]
-  assert [level5.schedule_details(i)['nhwc_convs'] for i in range(8)] == [0, 0, 28, 14, 0, 0, 42, 42]
+  assert [level5.schedule_details(i)['nhwc_convs'] for i in range(8)] == [0, 0, 28, 0, 0, 0, 0, 28]
+  assert [level5.schedule_details(i)['depthwise_groups'] for i in range(8)] == [0, 1, 0, 2, 0, 0, 3, 3]
   assert result['nhwc_convs'] == 0 and result['rescued_check_ms'] == 4 and result['late_check_ms'] == 12
   with pytest.raises(ValueError, match='NHWC source'):
     scope['arm_nhwc'](b'untrusted')
@@ -3517,7 +3520,7 @@ def test_schedule_prefers_lower_peak_only_within_one_ms():
   scores = [[24, 48, 55, 55, 93], [24, 48, 55, 56, 60], [24, 48, 55, 56.01, 57]]
   scores += [[24, 47, 0, 0, 0]]*(len(level5.ARM_SCHEDULES)-len(scores))
   assert level5.select_schedule(scores) == 1
-  assert level5.read_schedule(json.dumps(scores).encode())['schedule_index'] == 1
+  assert level5.read_schedule(json.dumps(dict(scores=scores, rematch=scores[:2])).encode())['schedule_index'] == 1
   scores[0][-1] = 60
   assert level5.select_schedule(scores) == 0
 
@@ -3548,7 +3551,8 @@ def test_schedule_rechecks_fastest_exact_chain(monkeypatch, reload_drift):
   assert screen['scores'][1] == [24, 15, 0, 0, 0] and screen['scores'][2] == [24, 47, 0, 0, 0]
   assert screen['paced_stage_median_ms'][1:4] == [None, None, [4]*4]
   assert screen['scores'][4] == screen['reload_score'] == [24, 48, 5, 4, 5]
-  assert screen['schedule_index'] == 4 and order == [*level5.ARM_SCHEDULES, level5.ARM_SCHEDULES[4]]
+  assert screen['schedule_index'] == 4 and order == [*level5.ARM_SCHEDULES, level5.ARM_SCHEDULES[0], level5.ARM_SCHEDULES[4]]
+  assert screen['rematch'] == [screen['scores'][0], screen['scores'][4]]
 
 
 def test_paced_profile_independent_feedback_and_no_catchup(spec, monkeypatch):
@@ -3773,7 +3777,8 @@ def test_tuned_aborted_prefix_and_schedule(spec, monkeypatch, capsys, fault):
             out[0] = np.float16(-0.)  # numerically equal, different output bytes
         return out
       try:
-        with scope['usb_listener'](key, schedule=scores if i else None) as (peer, secret), scope['usb_decode'](strips=True) as restore:
+        schedule = dict(scores=scores, rematch=[scores[0], scores[4]]) if i else None
+        with scope['usb_listener'](key, schedule=schedule) as (peer, secret), scope['usb_decode'](strips=True) as restore:
           scope['usb_serve'](peer, secret, spec, infer, frames, restore, delta_replies=bool(i))
       except LinkError:
         assert i == 1
@@ -4058,6 +4063,102 @@ def test_reply_timer_tracks_delivering_lane_and_elapsed_time(route, ms):
     scope['time'] = SimpleNamespace(monotonic=lambda: start)
     server.paired_send(key, Msg.INFER_RESP, 2, b'encoded')
     assert (server.reply_due[0]-start)*1000 == pytest.approx(ms)
+
+
+def test_rematch_rejects_transient_winner_and_reloads_control(monkeypatch):
+  scores = [[24, 47, 0, 0, 0] for _ in level5.ARM_SCHEDULES]
+  scores[0] = [24, 48, 58.759003, 53.323065, 61.171379]
+  scores[2] = [24, 48, 53.129757, 53.07754, 56.813144]
+  repeat = [24, 48, 55.417701, 60.615815, 63.093857]
+  assert level5.select_schedule(scores) == 2
+  for invalid in [[], [scores[0]], [scores[0], scores[1]], [scores[0], [24, 48, 0, 1, 2]]]:
+    with pytest.raises(ValueError):
+      level5.confirmed_schedule(scores, invalid)
+  assert level5.confirmed_schedule(scores, [scores[0], repeat]) == 0
+  # Use controlled timings to exercise the actual reload branch, including the last fresh session.
+  order = []
+  def qualify(*args, schedule, targets):
+    i = level5.ARM_SCHEDULES.index(schedule)
+    order.append(i)
+    if i not in (0, 2):
+      return None, dict(fixed_exact=24, photo_exact=0)
+    ms = 60 if i == 0 else 53 if order.count(i) == 1 else 65
+    return SimpleNamespace(index=i, ms=ms, durations=[[ms]*24]*4), dict(fixed_exact=24, photo_exact=24, busy_ms=[ms]*24)
+  monkeypatch.setattr(level5, 'qualify_chain', qualify)
+  monkeypatch.setattr(level5, 'paced_profile', lambda spec, session, *args: [session.ms]*24)
+  session, screen = level5.tune_chain(None, dict.fromkeys(level5.ARM_SCHEDULES), None, {}, [], {}, [])
+  assert session.index == screen['schedule_index'] == 0 and order[-3:] == [0, 2, 0]
+  assert screen['rematch'][1][-1] == 65 and screen['reload_score'][-1] == 60
+
+
+@pytest.mark.parametrize('nhwc', [False, True])
+def test_depthwise_replays_arm_bias_pairs_and_preserves_weights(nhwc):
+  import hashlib
+  import numpy as np
+  onnx = pytest.importorskip('onnx')
+  h, nh = onnx.helper, onnx.numpy_helper
+  suffix = '.nhwc' if nhwc else ''
+  def desc(name, channels):
+    return h.make_tensor_value_info(name+suffix, onnx.TensorProto.FLOAT16, [1, 3, 5, channels] if nhwc else [1, channels, 3, 5])
+  w = nh.from_array(np.arange(6, dtype=np.float16).reshape(6, 1, 1, 1), 'w')
+  b = nh.from_array(np.arange(10, 16, dtype=np.float16), 'b')
+  def model(expand):
+    args = dict(domain='com.microsoft') if nhwc else {}
+    op = 'NhwcFusedConv' if nhwc else 'Conv'
+    nodes, init = [], [w, b]
+    if expand:
+      init.extend([nh.from_array(np.array([0, 0, 1, 1, 2, 2], np.int64), 'y_depth_index'),
+                   nh.from_array(np.array([0, 1, 0, 1, 0, 1], np.int64), 'y_depth_pair')])
+      nodes.extend([h.make_node('Gather', ['x'+suffix, 'y_depth_index'], ['y_depth'], axis=3 if nhwc else 1),
+                    h.make_node('Gather', ['b', 'y_depth_pair'], ['y_depth_bias'], axis=0)])
+    feed = ['y_depth', 'w', 'y_depth_bias'] if expand else ['x'+suffix, 'w', 'b']
+    nodes.append(h.make_node(op, feed, ['y'+suffix], group=6 if expand else 3, **args))
+    graph = h.make_graph(nodes, 'test', [desc('x', 3)], [desc('y', 6)], init)
+    return h.make_model(graph, opset_imports=[h.make_opsetid('', 20), h.make_opsetid('com.microsoft', 1)]).SerializeToString()
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  source, expected = model(False), model(True)
+  with pytest.raises(ValueError, match='depthwise source'):
+    scope['arm_depthwise'](source)
+  scope['GROUPS'] = [('x', 'y', 3)]
+  sha = hashlib.sha256(source).hexdigest()
+  scope['DEPTH_PINS'] = {sha: (0, 1, nhwc, '0'*64)}
+  with pytest.raises(ValueError, match='Changed depthwise'):
+    scope['arm_depthwise'](source)
+  scope['DEPTH_PINS'][sha] = (0, 1, nhwc, hashlib.sha256(expected).hexdigest())
+  assert scope['arm_depthwise'](source) == expected
+
+
+@pytest.mark.parametrize('server', [False, True])
+@pytest.mark.parametrize('previous,unacked,early', [(2, [1, 1], True), (2, [0, 1], False), (2, [1, None], False), (0, [1, 1], False)])
+def test_sustained_outage_reserves_before_pair_once(monkeypatch, server, previous, unacked, early):
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  order = []
+  def record(lane, secret, kind, seq, payload, **kwargs):
+    order.append((lane.name, seq, payload))
+    lane.last_send = dict(bytes_written=70)
+  def lane(index):
+    return SimpleNamespace(name=index, sock=object())
+  tx = level5.PairedUSB([lane(0), lane(1)], 2, reserve=lane(2), duplex=True, receive_reserve=server)
+  tx.last_aux_sent = previous
+  if previous:
+    if server:
+      tx.reply_count = 1
+    else:
+      tx.rescue_count = 1
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [None if v is None else dict(unacked=v) for v in unacked])
+  monkeypatch.setattr(level5, 'usb_send', record)
+  kind = Msg.INFER_RESP if server else Msg.INFER_REQ
+  tx.paired_send(bytes(32), kind, 3, b'frame')
+  expected = [(0, 3, b'frame'), (1, 3, b'frame')]
+  if early:
+    expected.insert(0, (2, 2, (3).to_bytes(4, 'little')+b'frame'))
+    if not server:
+      level5.reserve_request(tx, bytes(32), kind, 3, b'frame', level5.time.monotonic()+.25)
+    with pytest.raises(ValueError, match='reserve transmission'):
+      tx.send_aux(bytes(32), kind, 3, b'frame')
+  assert order == expected and tx.early_aux == int(early)
+  assert (tx.reply_due is not None) == (server and not early)
 
 
 if __name__ == '__main__':

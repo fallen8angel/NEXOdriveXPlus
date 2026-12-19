@@ -3345,6 +3345,7 @@ class PairedUSB:
     self.reserve = reserve
     self.receive_reserve = receive_reserve
     self.duplex = duplex
+    self.last_aux_sent = self.early_aux = 0
     self.reply_due = None
     self.primary_received = None
     self.reply_count = self.reply_bytes = 0
@@ -3386,13 +3387,27 @@ class PairedUSB:
     self.next_frame += 1
     return data
 
+  def send_aux(self, secret, kind, seq, payload, until=None):
+    require(self.last_aux_sent < seq and 2 <= seq <= self.count+1 and 0 < len(payload) <= 8192,
+            'Invalid reserve transmission')
+    timeout = .02 if until is None else min(.02, until-time.monotonic())
+    require(timeout > 0, 'Expired before reserve write')
+    count = self.reply_count if self.receive_reserve else self.rescue_count
+    usb_send(self.reserve, secret+b'reserve', kind, count+1, seq.to_bytes(4, 'little')+payload, timeout=timeout)
+    self.last_aux_sent = seq
+    if self.receive_reserve:
+      self.reply_bytes += self.reserve.last_send['bytes_written']
+      self.reply_count += 1
+    else:
+      self.rescue_count += 1
+      self.rescue_bytes += self.reserve.last_send['bytes_written']
+      self.last_probe['rescued'] = True
+
   def recover_reply(self, secret, kind, seq, payload):
     # The next request proves delivery. Until it arrives, sample both sockets once in the receive loop.
     if not all(row and row['unacked'] for row in tcp_outage(self)):
       return
-    usb_send(self.reserve, secret+b'reserve', kind, self.reply_count+1, seq.to_bytes(4, 'little')+payload, timeout=.02)
-    self.reply_bytes += self.reserve.last_send['bytes_written']
-    self.reply_count += 1
+    self.send_aux(secret, kind, seq, payload)
 
   def paired_send(self, secret, kind, seq, payload, *, until=None):
     # Keep startup and the final receipt on one connection. Bound redundant traffic to small frames.
@@ -3407,6 +3422,15 @@ class PairedUSB:
         self.reply_retrans = tcp_retrans(self.reserve)
       return
     require(2 <= seq <= self.count+1 and len(payload) <= 8192, 'Oversized paired frame')
+    # Only a consecutive rescue with outstanding data *before* both writes can go first.
+    # Still send and authenticate both ordinary copies. Do not retry the model or reuse a stale result.
+    if self.duplex and self.last_aux_sent == seq-1:
+      previous = [row['unacked'] if row else None for row in tcp_outage(self)]
+      if len(previous) == 2 and all(previous):
+        if not self.receive_reserve:
+          self.last_probe = dict(frame=seq-1, before_pair=previous, rescued=False)
+        self.send_aux(secret, kind, seq, payload, until)
+        self.early_aux += 1
     for lane, link in enumerate(self.links):
       # Separate bursts on the shared NCM interface. No thread, delayed task or second state update.
       if lane and self.gap_ms:
@@ -3418,7 +3442,7 @@ class PairedUSB:
       require(timeout > 0, 'Expired before paired send')
       usb_send(link, secret + b'pair' + bytes([lane]), kind, seq, payload, timeout=timeout)
     self.last_send = dict(bytes_written=sum(link.last_send['bytes_written'] for link in self.links))
-    if self.duplex and self.receive_reserve:
+    if self.duplex and self.receive_reserve and self.last_aux_sent != seq:
       # Reuse the exact encoded response. Never start another inference or delay a ready request.
       now = time.monotonic()
       delay = self.REPLY_CHECK_MS
@@ -3553,7 +3577,7 @@ class PairedUSB:
       require(self.reserve_done, 'Unverified reserve stream')
       result.update(rescue_count=self.rescue_count)
       if self.duplex:
-        result.update(reply_rescues=self.reply_count)
+        result.update(reply_rescues=self.reply_count, early_aux=self.early_aux)
         if self.receive_reserve:
           require(self.reply_retrans is not None, 'Missing reserve receipt counters')
           result.update(reply_rescue_bytes=self.reply_bytes, reserve_retrans=self.reply_retrans)
@@ -4175,7 +4199,7 @@ def arm_chain(paths, *, folded=False, schedule=None):
     inter = 1
     if schedule is not None:
       require(not folded and schedule in ARM_SCHEDULES, 'Unexpected ARM schedule')
-      _, _, split, head_threads, head_inter, head_spin, late, _, bound, cached, middle_spin, stem, _ = schedule
+      _, _, split, head_threads, head_inter, head_spin, late, _, bound, cached, middle_spin, stem, _, _ = schedule
       spin = stage != 'armlate'
       if stage == 'armfirst' and stem:
         # Tanh can change at a parallel chunk boundary. Keep GELU and both residuals on the proven path.
@@ -4356,6 +4380,8 @@ def reserve_request(link, secret, kind, seq, payload, until):
     return
   final = seq == link.count+2
   if not final:
+    if link.last_aux_sent == seq:
+      return
     def outstanding():
       return [row['unacked'] if row else None for row in tcp_outage(link)]
     probe = link.last_probe = dict(frame=seq-1, after_pair=outstanding(), rescued=False)
@@ -4370,14 +4396,11 @@ def reserve_request(link, secret, kind, seq, payload, until):
     probe['after_wait'] = outstanding()
     if not all(probe['after_wait']):
       return
+    link.send_aux(secret, kind, seq, payload, until)
+    return
   timeout = min(.02, until-time.monotonic())
   require(timeout > 0, 'Expired before reserve write')
-  data = b'end' if final else seq.to_bytes(4, 'little') + payload
-  usb_send(link.reserve, secret+b'reserve', kind, link.rescue_count+1, data, timeout=timeout)
-  if not final:
-    link.rescue_count += 1
-    link.rescue_bytes += link.reserve.last_send['bytes_written']
-    probe['rescued'] = True
+  usb_send(link.reserve, secret+b'reserve', kind, link.rescue_count+1, b'end', timeout=timeout)
 
 
 def stall_observations(link, seq, scheduled, until):
@@ -4740,7 +4763,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
       require(len(timings) == len(paths), 'Incomplete USB trial')
       if native:
         if tuned:
-          require(selection.get('scores') == result['paths']['native_tuned']['screen']['scores'], 'Changed schedule evidence')
+          proof = result['paths']['native_tuned']['screen']
+          require(all(selection[k] == proof[k] for k in ('scores', 'rematch', 'schedule_index')), 'Changed schedule evidence')
         return verify_native_usb(result, timings, folded=folded, tuned=tuned)
       return verify_usb(result, timings, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
     parts = line.split()
@@ -5198,14 +5222,14 @@ TUNED_PATHS = ('native_control', 'native_tuned')
 # Input path, binary Add, split middle, head intra-op, head inter-op, head intra-op spinning.
 # Then late parts (threads, spinning), exact cubing of widened FP16 values, CPU I/O binding.
 # Then prebound policy matrices, middle spinning, and optional first convolution (threads, spinning).
-# The last field lists stages that keep contiguous FP16 convolutions in NHWC.
-# Keep the unsplit reference at zero and the previous hardware winner at five.
-ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, False, late, False, True, cached, True, stem, layout)
-                      for cached, late, stem, layout in (
-                        (True, None, None, ()), (False, None, None, ()),
-                        (True, None, None, (2,)), (True, None, None, (0, 1)),
-                        (False, ((6, False), (4, True)), None, ()), (True, None, (6, False), ()),
-                        (True, None, None, (0, 1, 2)), (False, None, None, (0, 1, 2))))
+# Last two fields identify NHWC stages and ARM 1.23.2 depthwise replay stages.
+# 0 is the unchanged reference schedule. 2 is the previous Jetson winner.
+ARM_SCHEDULES = tuple(('u8', False, True, 4, 1, False, late, False, True, cached, True, stem, layout, depth)
+                      for cached, late, stem, layout, depth in (
+                        (True, None, None, (), ()), (True, None, None, (), (1,)),
+                        (True, None, None, (2,), ()), (True, None, None, (), (2,)),
+                        (False, ((6, False), (4, True)), None, (), ()), (True, None, (6, False), (), ()),
+                        (True, None, None, (), (1, 2)), (True, None, None, (2,), (1, 2))))
 ARM_STEM = (
   'b6e13c31971584abc36b6ca57413309b86123a4e9c94cc525e234e49d9192309',
   '992d4829682d59584ae3aae1c12b447688cfbd2a792611fa5d45f002863a55cf',
@@ -5391,6 +5415,41 @@ def arm_nhwc(data):
   return raw
 
 
+def arm_depthwise(data):
+  """Bench only. Reproduce ARM ORT 1.23.2 grouped bias indexing, not portable ONNX semantics."""
+  import numpy as np
+  import onnx
+  sha = hashlib.sha256(data).hexdigest()
+  require(sha in DEPTH_PINS, 'Unexpected depthwise source')
+  start, end, nhwc, pin = DEPTH_PINS[sha]
+  model = onnx.load_from_string(data)
+  g = model.graph
+  positions = {v: i for i, n in enumerate(g.node) for v in n.output}
+  suffix = '.nhwc' if nhwc else ''
+  # GROUPS is in reverse order. Earlier indices remain valid after each insertion.
+  for source, target, channels in GROUPS[start:end]:
+    i = positions[target+suffix]
+    node = g.node[i]
+    group = next(a for a in node.attribute if a.name == 'group')
+    require(node.input[0] == source+suffix and group.i == channels and len(node.input) == 3
+            and node.op_type == ('NhwcFusedConv' if nhwc else 'Conv'), 'Unexpected depthwise target')
+    name = target+'_depth'
+    # Each pair uses one input plane. Keep output order and weights. Native HalfGemm
+    # starts at Bdata for every group, as independently checked by group_replay.
+    g.initializer.append(onnx.numpy_helper.from_array(np.repeat(np.arange(channels, dtype=np.int64), 2), name+'_index'))
+    g.initializer.append(onnx.numpy_helper.from_array(np.tile(np.arange(2, dtype=np.int64), channels), name+'_pair'))
+    expand = onnx.helper.make_node('Gather', [node.input[0], name+'_index'], [name], axis=3 if nhwc else 1)
+    bias = onnx.helper.make_node('Gather', [node.input[2], name+'_pair'], [name+'_bias'], axis=0)
+    group.i = 2*channels
+    node.input[0], node.input[2] = name, name+'_bias'
+    g.node.insert(i, expand)
+    g.node.insert(i+1, bias)
+  onnx.checker.check_model(model, full_check=True)
+  raw = model.SerializeToString()
+  require(hashlib.sha256(raw).hexdigest() == pin, 'Changed depthwise graph')
+  return raw
+
+
 def vision_candidates(paths, files):
   """Keep the winning vision path and share one immutable set of prebound weights."""
   first, middle, late, heads = paths
@@ -5400,15 +5459,19 @@ def vision_candidates(paths, files):
   late_parts = split_late(late.read_bytes(), files)
   blob, constants = policy_bindings(heads.read_bytes())
   cached = (files.enter_context(sealed_file(blob)), constants)
-  def channels_last(path):
-    return files.enter_context(sealed_file(arm_nhwc(path.read_bytes())))
-  nhwc = (channels_last(first), [channels_last(p) if i in (0, 2) else p for i, p in enumerate(parts)], channels_last(late))
+  def transform(fn, path):
+    return files.enter_context(sealed_file(fn(path.read_bytes())))
+  nhwc = transform(arm_nhwc, late)
+  middle_depth = [transform(arm_depthwise, parts[0]), *parts[1:]]
+  late_depth = {path: transform(arm_depthwise, path) for path in (late, nhwc)}
   candidates = {}
   for profile in ARM_SCHEDULES:
-    stages = [stem if profile[11] else first, parts, late_parts if profile[6] else late]
-    for i in profile[12]:
-      stages[i] = nhwc[i]
-    candidates[profile] = (*stages, cached if profile[9] else heads)
+    layout, depth = profile[12:]
+    last = nhwc if 2 in layout else late
+    if 2 in depth:
+      last = late_depth[last]
+    candidates[profile] = (stem if profile[11] else first, middle_depth if 1 in depth else parts,
+                           late_parts if profile[6] else last, cached if profile[9] else heads)
   return candidates
 
 
@@ -5425,6 +5488,13 @@ NHWC_PINS = {
   ARM_RESIDUAL[0]: (5, '77163d3dc208e22857619d0fbedc1cf40a84f7ef1763d910f49117b0e929a60a'),
   ARM_RESIDUAL[2]: (3, '902917ed3dfaffeca8b2069f0f7017cdd77c2e65d11893f8839998453884ba2d'),
   FOLDED_PARTS[2][1]: (28, '28cf51d07564205a2aee798ed1ce642a15f49331f6effd8e032bf785bb83c8dc'),
+}
+
+
+DEPTH_PINS = {
+  ARM_RESIDUAL[0]: (2, 3, False, 'b418ca690ce35707440394f5f8abb0584e1d14146da4a396163d5d8f567804d7'),
+  FOLDED_PARTS[2][1]: (0, 2, False, 'd412fa1895011482602bba84afe14919a37472563edce744f486d8e6ace3fa04'),
+  NHWC_PINS[FOLDED_PARTS[2][1]][1]: (0, 2, True, '486c4b86b8e48d43757c76e8b79e61f44d25e6eed65ac92db63cc8617ae71288'),
 }
 
 
@@ -5453,10 +5523,11 @@ def split_late(data, files):
 
 
 def schedule_details(index):
-  mode, add, split, heads, inter, spin, late, cubes, bound, cached, mid_spin, stem, layout = ARM_SCHEDULES[index]
+  mode, add, split, heads, inter, spin, late, cubes, bound, cached, mid_spin, stem, layout, depth = ARM_SCHEDULES[index]
   return dict(threads=[[stem[0], 4] if stem else 4, [6, 2, 6, 2] if split else 2, [n for n, _ in late] if late else 6, heads],
               run_spin=[[stem[1], True] if stem else True, mid_spin, [active for _, active in late] if late else False, spin], head_inter_op=inter,
               folded_casts=46, input_path=mode, binary_adds=38 if add else 0, widened_cubes=15 if cubes else 0, cpu_binding=bound,
+              depthwise_groups=sum((0, 1, 2)[i] for i in depth),
               nhwc_convs=sum((6, 8, 28)[i] for i in layout),
               policy_bound_casts=43 if cached else 0, policy_bound_bytes=92649472 if cached else 0)
 
@@ -5464,17 +5535,17 @@ def schedule_details(index):
 def read_schedule(raw):
   require(len(raw) <= 1024, 'Excessive scheduling data')
   try:
-    scores = json.loads(raw)
-    require(isinstance(scores, list), 'Invalid score rows')
-    index = select_schedule(scores)
+    proof = json.loads(raw)
+    require(isinstance(proof, dict) and set(proof) == {'scores', 'rematch'}, 'Invalid score rows')
+    index = confirmed_schedule(proof['scores'], proof['rematch'])
   except (ValueError, TypeError, OverflowError) as exc:
     raise ValueError('Invalid CPU schedule announcement') from exc
-  return dict(schedule_index=index, scores=scores, **schedule_details(index))
+  return dict(schedule_index=index, **proof, **schedule_details(index))
 
 
-def select_schedule(scores):
+def select_schedule(scores, *, finalists=False):
   """Break near ties in the worse P95 by the slowest screened frame. Never rank on held-out frames."""
-  require(len(scores) == len(ARM_SCHEDULES), 'Missing scheduling evidence')
+  require(len(scores) == (2 if finalists else len(ARM_SCHEDULES)), 'Missing scheduling evidence')
   eligible = []
   for i, row in enumerate(scores):
     require(isinstance(row, list) and len(row) == 5, 'Missing timing pair or peak')
@@ -5495,6 +5566,18 @@ def select_schedule(scores):
                  (row[0] <= ref-1 or row[1] <= worst-2))]
   cutoff = min(eligible)[0] + 1.0
   return min((peak, p95, paced, i) for p95, peak, paced, i in eligible if p95 <= cutoff)[-1]
+
+
+def confirmed_schedule(scores, rematch):
+  """Recheck the screening winner against a freshly loaded reference under the same late-run conditions."""
+  require(isinstance(scores, list) and isinstance(rematch, list), 'Invalid scheduling evidence')
+  winner = select_schedule(scores)
+  if not winner or scores[0][:2] != [24, 48]:
+    require(not rematch, 'Unexpected schedule rematch')
+    return winner
+  require(len(rematch) == 2 and all(isinstance(r, list) and r[:2] == [24, 48] for r in rematch), 'Missing exact rematch')
+  # Run identical validation and thresholds, with only the two finalists eligible.
+  return winner if select_schedule(rematch, finalists=True) else 0
 
 
 def paced_profile(spec, session, frames, expected):
@@ -5539,10 +5622,23 @@ def tune_chain(spec, vision_paths, original, samples, frames, progress, expected
     # Last 24 samples are the paced run only. Do not retain another session or rank on these medians.
     stages.append(None if trial is None else [timing_summary(row[-24:], count=24)[0] for row in trial.durations])
     del trial
-  selected = select_schedule(scores)
-  session, screen, repeat = measure(ARM_SCHEDULES[selected])
+  winner = select_schedule(scores)
+  rematch = []
+  if winner and scores[0][:2] == [24, 48]:
+    reference, _, reference_score = measure(ARM_SCHEDULES[0])
+    require(reference is not None, 'ARM reference drift after reload')
+    del reference
+    rematch.append(reference_score)
+  session, screen, repeat = measure(ARM_SCHEDULES[winner])
   require(session is not None, 'ARM schedule drift after reload')
-  screen.update(schedule_index=selected, scores=scores, reload_score=repeat, paced_stage_median_ms=stages)
+  if rematch:
+    rematch.append(repeat)
+  selected = confirmed_schedule(scores, rematch)
+  if selected != winner:
+    del session
+    session, screen, repeat = measure(ARM_SCHEDULES[selected])
+    require(session is not None, 'ARM fallback drift after reload')
+  screen.update(schedule_index=selected, scores=scores, rematch=rematch, reload_score=repeat, paced_stage_median_ms=stages)
   return session, screen
 
 
@@ -5635,7 +5731,8 @@ def native_usb_trial(release, progress):
           row.clear()
       run = usb_runner(spec, session, None, 'native2')
       samples_cpu = []
-      candidate = exchange(key, observe_cpu(run, samples_cpu) if tuned else run, screen['scores'] if tuned else None)
+      announcement = {k: screen[k] for k in ('scores', 'rematch')} if tuned else None
+      candidate = exchange(key, observe_cpu(run, samples_cpu) if tuned else run, announcement)
       del run
       tested = records[key]
       tested.update(fixed, screen=dict(screen, first_byte_drift=0))
@@ -5672,7 +5769,7 @@ def native_usb_source(*, folded=False, tuned=False):
   require(boundary, 'Missing native source boundary')
   for name in ('PATTERN_SHA', 'ARM_EXPORT', 'ARM_CHAIN', 'IMAGES', 'NATIVE_PROFILES', 'IMAGE_SIZE', 'RAW_SIZE',
                'COPY_GAP_MS', 'FOLDED_PATHS', 'FOLDED_PARTS', 'NATIVE_PATHS', 'TUNED_PATHS', 'ARM_SCHEDULES', 'ARM_RESIDUAL', 'ARM_LATE',
-               'ARM_STEM', 'VISION_PINS', 'NHWC_PINS'):
+               'ARM_STEM', 'VISION_PINS', 'NHWC_PINS', 'GROUPS', 'DEPTH_PINS'):
     preamble += f'{name} = {globals()[name]!r}\n'
   require(not (folded and tuned), 'Conflicting CPU trials')
   if tuned:
@@ -5685,8 +5782,9 @@ def native_usb_source(*, folded=False, tuned=False):
                failure, reverse_offroad, take_research_lock, resident_memory, resident_worker, monitor_resident, watch, host, host_main,
                motion_xor, strip_sizes, motion_strips, usb_count, usb_tag, PairedUSB, usb_send, usb_receive, usb_decode, usb_controls, usb_runner, usb_serve,
                tcp_retrans, tcp_outage, bridge_state, encode_reply_delta, bridge_reply, usb_interface, usb_listener, fold_arm_constants,
-               split_stem, split_middle, split_late, arm_nhwc, pixel_normalizer, vision_variant, vision_cubes, policy_bindings, vision_candidates,
-               select_schedule, paced_profile, tune_chain,
+               split_stem, split_middle, split_late, arm_nhwc, arm_depthwise, pixel_normalizer, vision_variant, vision_cubes, policy_bindings,
+               vision_candidates,
+               select_schedule, confirmed_schedule, paced_profile, tune_chain,
                observe_cpu, native_usb_trial)
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
 
@@ -5730,6 +5828,8 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False):
               and 0 <= first <= replies == tx['reply_rescues'] <= count and rx['reserve_retrans'] >= 0
               and first+tx['secondary_first'] <= count and first+tx['early_copies'] <= count
               and 69*replies <= reply_bytes <= 5233*replies, 'Invalid reply reserve evidence')
+      for side, copies in ((tx, sent), (rx, replies)):
+        require(type(side['early_aux']) is int and 0 <= side['early_aux'] <= max(0, copies-1), 'Invalid early reserve count')
       events = data['slow_reserve_replies']
       require(isinstance(events, list) and len(events) == min(3, replies)
               and all(type(e['frame']) is int and 1 <= e['frame'] <= count and type(e['first']) is bool
@@ -5777,7 +5877,9 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False):
       require(type(stats.get('early_copies')) is int and 0 <= stats['early_copies'] <= count, 'Missing eager receipt count')
   if tuned:
     proof = paths['native_tuned']['screen']
-    index = select_schedule(proof['scores'])
+    index = confirmed_schedule(proof['scores'], proof['rematch'])
+    if index and proof['rematch']:
+      require(proof['reload_score'] == proof['rematch'][1], 'Changed finalist score')
     require(type(proof['schedule_index']) is int and proof['schedule_index'] == index, 'Wrong scheduling selection')
     stages = proof['paced_stage_median_ms']
     require(isinstance(stages, list) and len(stages) == len(ARM_SCHEDULES)
@@ -6056,7 +6158,7 @@ def main():
                   codec=dict(native_control='verified_zero_residual_fp16', native_tuned='verified_zero_residual_xor_fp16'),
                   reserve_wait_ms=RESCUE_WAIT_MS, reply_check_ms=PairedUSB.REPLY_CHECK_MS,
                   rescued_check_ms=PairedUSB.RESCUED_CHECK_MS, late_check_ms=PairedUSB.LATE_CHECK_MS,
-                  nhwc_convs=selected.get('nhwc_convs'),
+                  nhwc_convs=selected.get('nhwc_convs'), depthwise_groups=selected.get('depthwise_groups'),
                   request_gap_ms=COPY_GAP_MS, response_gap_ms=0, synthetic_photo=True,
                   hud_concurrency_verified=False, transport_only=[], gpu_inference_measured=False)
   report.update(trial=trial, model_sha256=MODEL, absolute_limit=LIMIT,
