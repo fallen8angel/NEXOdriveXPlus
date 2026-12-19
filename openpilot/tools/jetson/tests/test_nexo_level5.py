@@ -3084,7 +3084,8 @@ def test_native_usb_no_build_source():
                                    'tuned', 'tuned_rank', 'tuned_late', 'tuned_count', 'tuned_gap', 'tuned_server_gap', 'tuned_vision',
                                    'tuned_reload', 'tuned_duplicate', 'tuned_stage', 'tuned_cpu', 'tuned_compact', 'tuned_counter',
                                    'tuned_volume', 'tuned_delta_control', 'tuned_images', 'tuned_rescue', 'tuned_wins', 'tuned_bytes',
-                                   'tuned_reply_count', 'tuned_reply_size', 'tuned_reply_wins'])
+                                   'tuned_paced_stage', 'tuned_reply_count',
+                                   'tuned_reply_size', 'tuned_reply_wins', 'tuned_reply_frame', 'tuned_reply_time', 'tuned_reply_missing'])
 def test_native_usb_report(fault):
   init = 6210568192
   monitor = dict(initial_available_bytes=init, runtime_floor_bytes=init-level5.RESIDENT_BUDGET, minimum_available_bytes=init-1000000000,
@@ -3118,6 +3119,13 @@ def test_native_usb_report(fault):
       report['paths'][k]['request_pair'].update(rescue_count=1, rescue_first=1, reply_rescues=2, reply_rescue_bytes=5500, reserve_retrans=0)
       v['response_pair'].update(gap_ms=5, copy_wait_range_ms=[5.01, 5.13], rescue_count=1, rescue_bytes=512, reserve_retrans=0)
       v['response_pair'].update(reply_rescues=2, reply_rescue_first=1)
+      v['slow_reserve_replies'] = [dict(frame=i, first=i == 1, service_ms=8, total_ms=20-i, missed=False) for i in (1, 2)]
+    if fault == 'tuned_reply_frame':
+      v['slow_reserve_replies'][0]['frame'] = 2
+    if fault == 'tuned_reply_time':
+      v['slow_reserve_replies'][0]['service_ms'] = 20
+    if fault == 'tuned_reply_missing':
+      v['slow_reserve_replies'].pop()
     if fault == 'tuned_reply_count':
       tested['request_pair']['reply_rescues'] = 1
     if fault == 'tuned_reply_size':
@@ -3134,8 +3142,11 @@ def test_native_usb_report(fault):
       timings['native_tuned']['response_pair']['rescue_bytes'] = 0
     scores = [[24, 48, 10+i, 10+i, 12+i] for i in range(len(level5.ARM_SCHEDULES))]
     tested['screen'].update(schedule_index=0, scores=scores, reload_score=[24, 48, 12, 12, 14],
+                            paced_stage_median_ms=[[1, 1, 2, 1] for _ in scores],
                             cpu_median=[3, 1, 1, 0], slow_cpu=[[i, 2, 1, 0, 0] for i in (7, 2, 51)],
                             slow_stage_frames_ms=[[i, 1, 1, 1, 1] for i in (7, 2, 51)])
+    if fault == 'tuned_paced_stage':
+      tested['screen']['paced_stage_median_ms'][0] = None
     if fault == 'tuned_cpu':
       tested['screen']['slow_cpu'][0][0] = 4
     if fault == 'tuned_counter':
@@ -3150,7 +3161,7 @@ def test_native_usb_report(fault):
       scores[2][2:] = [9, 9, 11]
       tested['screen']['schedule_index'] = 2
       result = level5.verify_native_usb(report, timings, tuned=True)
-      assert result['folded_casts'] == 46 and result['vision_profiles'][2] == ('u8', False, True, 4, 1, False, None, False, True, True, True)
+      assert result['folded_casts'] == 46 and result['vision_profiles'][2] == ('u8', False, True, 4, 1, False, None, False, True, True, True, (6, True))
       return
     if fault == 'tuned_reload':
       tested['screen']['reload_score'][1] = 47
@@ -3309,15 +3320,17 @@ def test_only_folded_output_session_disables_prepacking(monkeypatch, folded):
     split = schedule[2]
     heads, inter, active, late = schedule[3:7]
     final = (3, weights) if schedule[9] else 3
-    level5.arm_chain([0, ('p0', 'p1', 'p2', 'p3') if split else 1, ('l0', 'l1') if late else 2, final], schedule=schedule)
+    stem = schedule[11]
+    level5.arm_chain([('s0', 's1') if stem else 0, ('p0', 'p1', 'p2', 'p3') if split else 1, ('l0', 'l1') if late else 2, final], schedule=schedule)
     middle = [6, 2, 6, 2] if split else [2]
     widths, spins = zip(*(late or [(6, False)]), strict=True)
-    assert [o.intra_op_num_threads for o in options] == [4, *middle, *widths, heads]
+    assert [o.intra_op_num_threads for o in options] == [*([stem[0]] if stem else []), 4, *middle, *widths, heads]
     assert [o.inter_op_num_threads for o in options] == [1]*(len(options)-1)+[inter]
     assert all(not hasattr(o, 'execution_mode') for o in options[:-1])
     assert getattr(options[-1], 'execution_mode', None) == (1 if inter > 1 else None)
     assert getattr(options[-1], 'session.inter_op.allow_spinning', None) == ('0' if inter > 1 else None)
-    for o, spin in zip(options, [True, *[schedule[10]]*len(middle), *spins, active], strict=True):
+    expected = [*([stem[1]] if stem else []), True, *[schedule[10]]*len(middle), *spins, active]
+    for o, spin in zip(options, expected, strict=True):
       assert getattr(o, 'session.intra_op.allow_spinning') == str(int(spin))
       assert getattr(o, 'session.force_spinning_stop', None) == ('1' if spin else None)
       assert not hasattr(o, 'session.disable_prepacking')
@@ -3359,6 +3372,8 @@ def test_tuned_split_preserves_residual_branches(monkeypatch, corrupt):
   else:
     assert [chain.run({'x': np.array(v)})['outputs'] for v in (1., 2.)] == [7., 11.]
     assert [len(row) for row in chain.durations] == [2]*4
+  with pytest.raises(ValueError, match='stem source'):
+    scope['split_stem'](b'untrusted', None)
   with pytest.raises(ValueError, match='middle vision source'):
     scope['split_middle'](b'untrusted', None)
   with pytest.raises(ValueError, match='late vision source'):
@@ -3467,13 +3482,16 @@ def test_tuned_command_and_source(monkeypatch, capsys):
   monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-native-tuned'])
   assert level5.main() == 0
   result = json.loads(capsys.readouterr().out)
-  assert result['trial'] == 'native_tuned' and result['run_spin'] == [True, True, [False, True], True]
+  assert result['trial'] == 'native_tuned' and result['run_spin'] == [True, True, [False, True], False]
   assert result['widened_cubes'] == 0 and result['cpu_binding'] is True
   assert result['policy_bound_casts'] == result['policy_bound_bytes'] == 0
-  assert result['reply_check_ms'] == 12
-  assert level5.schedule_details(1)['policy_bound_casts'] == 43
+  assert result['reply_check_ms'] == 7 and result['reserve_wait_ms'] == 4
+  assert level5.schedule_details(0)['policy_bound_casts'] == 43
+  assert level5.schedule_details(0)['run_spin'] == [True, True, False, False]
+  assert level5.schedule_details(2)['threads'][0] == [6, 4]
+  assert level5.schedule_details(6)['threads'][0] == [5, 4]
   assert level5.schedule_details(5)['policy_bound_bytes'] == 92649472
-  assert level5.schedule_details(3)['run_spin'] == [True, False, False, True]
+  assert level5.schedule_details(5)['run_spin'] == [[False, True], True, False, False]
   with pytest.raises(ValueError, match='policy source'):
     scope['policy_bindings'](b'wrong')
   assert result['threads']['native_tuned'] == [4, [6, 2, 6, 2], [6, 4], 4] and result['head_inter_op'] == 1
@@ -3511,12 +3529,12 @@ def test_schedule_rechecks_fastest_exact_chain(monkeypatch, reload_drift):
     i = level5.ARM_SCHEDULES.index(schedule)
     if i == 1:
       return None, dict(fixed_exact=24, photo_exact=15)
-    return i, dict(fixed_exact=24, photo_exact=24, selected='arm_chain', busy_ms=[i+1]*24)
+    return SimpleNamespace(index=i, durations=[[777]*48+[i+1]*24]*4), dict(fixed_exact=24, photo_exact=24, selected='arm_chain', busy_ms=[i+1]*24)
 
   def paced(spec, session, frames, expected):
-    if session == 2 or (reload_drift and len(order) > len(level5.ARM_SCHEDULES)):
+    if session.index == 2 or (reload_drift and len(order) > len(level5.ARM_SCHEDULES)):
       return [1]*23
-    return [abs(session-4)*3+4]*24
+    return [abs(session.index-4)*3+4]*24
   monkeypatch.setattr(level5, 'qualify_chain', qualify)
   monkeypatch.setattr(level5, 'paced_profile', paced)
   args = (None, dict.fromkeys(level5.ARM_SCHEDULES, 'vision'), None, {}, [], {}, [])
@@ -3526,6 +3544,7 @@ def test_schedule_rechecks_fastest_exact_chain(monkeypatch, reload_drift):
     return
   _, screen = level5.tune_chain(*args)
   assert screen['scores'][1] == [24, 15, 0, 0, 0] and screen['scores'][2] == [24, 47, 0, 0, 0]
+  assert screen['paced_stage_median_ms'][1:4] == [None, None, [4]*4]
   assert screen['scores'][4] == screen['reload_score'] == [24, 48, 5, 4, 5]
   assert screen['schedule_index'] == 4 and order == [*level5.ARM_SCHEDULES, level5.ARM_SCHEDULES[4]]
 
@@ -3775,7 +3794,7 @@ def test_tuned_aborted_prefix_and_schedule(spec, monkeypatch, capsys, fault):
   assert report['status'] == 'aborted' and not report['sample_20hz_exact'] and not report['usb_inference_measured']
   assert ('expired' if fault == 'late' else 'drift at frame 2') in report['error']
   assert calls == [list(range(5)), [0, 1, 2]]
-  assert report['threads']['native_tuned'] == [4, [6, 2, 6, 2], [6, 4], 4] and report['run_spin'] == [True, True, [False, True], True]
+  assert report['threads']['native_tuned'] == [4, [6, 2, 6, 2], [6, 4], 4] and report['run_spin'] == [True, True, [False, True], False]
   assert report['input_path'] == 'u8' and report['binary_adds'] == 0 and report['head_inter_op'] == 1
   proof = report['partial']
   assert proof['selection']['folded_casts'] == 46 and proof['selection']['scores'] == scores
@@ -3927,6 +3946,7 @@ def test_reserve_reply_reuses_encoded_output_once(state):
       return
     assert client.paired_receive(key, Msg.INFER_RESP, 2, 8) == b'encoded'
     assert client.reply_count == client.rescue_first == server.reply_count == 1
+    assert client.reply_frames == {1: True}
     for lane, args, kwargs in held:
       del lane.send
       if lane is d and state == 'missing':
@@ -3954,6 +3974,19 @@ def test_reserve_reply_reuses_encoded_output_once(state):
       assert not client.pending and client.reserve_done
       f.sock.close()
       assert server.summary()['reserve_retrans'] == 7
+
+
+def test_reply_history_keeps_actual_frame_and_checks_deadline():
+  link = SimpleNamespace(reply_count=4, rescue_first=2, reply_frames={1: True, 2: False, 3: True, 4: False})
+  trace = [(0, 0, 0, 20_000_000, 0, total) for total in (0, 50_000_000, 50_000_001, 42_000_000, 81_000_000)]
+  rows = level5.reply_evidence(link, trace)
+  assert [(row['frame'], row['first'], row['missed']) for row in rows] == [(4, False, True), (2, False, True), (1, True, False)]
+  assert rows[1]['total_ms'] == 50.000001 and rows[1]['service_ms'] == 20
+  with pytest.raises(ValueError, match='Invalid reply history'):
+    level5.reply_evidence(link, trace[:-1])
+  link.reply_count = 3
+  with pytest.raises(ValueError, match='Incomplete reply history'):
+    level5.reply_evidence(link, trace)
 
 
 if __name__ == '__main__':
