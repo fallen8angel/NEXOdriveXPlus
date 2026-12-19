@@ -3085,7 +3085,7 @@ def test_native_usb_no_build_source():
                                    'tuned_reload', 'tuned_duplicate', 'tuned_stage', 'tuned_cpu', 'tuned_compact', 'tuned_counter',
                                    'tuned_volume', 'tuned_delta_control', 'tuned_images', 'tuned_rescue', 'tuned_wins', 'tuned_bytes',
                                    'tuned_late_peak', 'tuned_hints', 'tuned_followups',
-                                   'tuned_paced_stage', 'tuned_reply_count', 'tuned_silence', 'tuned_front_peak', 'tuned_front_frame',
+                                   'tuned_paced_stage', 'tuned_reply_count', 'tuned_silence', 'tuned_recheck', 'tuned_front_peak', 'tuned_front_frame',
                                    'tuned_reply_size', 'tuned_reply_wins', 'tuned_reply_frame', 'tuned_reply_time', 'tuned_reply_missing'])
 def test_native_usb_report(fault):
   init = 6210568192
@@ -3122,11 +3122,13 @@ def test_native_usb_report(fault):
       v['response_pair'].update(reply_rescues=2, reply_rescue_first=1)
       v['slow_reserve_replies'] = [dict(frame=i, first=i == 1, service_ms=8, total_ms=20-i, missed=False) for i in (1, 2)]
     for side in (tested['request_pair'], timings['native_tuned']['response_pair']):
-      side.update(ack_hints=560, quick_ack_supported=True, followups=0)
+      side.update(ack_hints=560, quick_ack_supported=True, followups=0, recheck_copies=0)
     if fault == 'tuned_hints':
       tested['request_pair']['ack_hints'] = 559
     if fault == 'tuned_followups':
       timings['native_tuned']['response_pair']['followups'] = 1
+    if fault == 'tuned_recheck':
+      v['response_pair']['recheck_copies'] = 2
     if fault == 'tuned_silence':
       v['response_pair']['silence_copies'] = 2
     if fault == 'tuned_reply_frame':
@@ -3178,7 +3180,7 @@ def test_native_usb_report(fault):
       scores[2][2:] = [9, 9, 11]
       tested['screen'].update(schedule_index=2, rematch=[scores[0], scores[2]], reload_score=scores[2])
       result = level5.verify_native_usb(report, timings, tuned=True)
-      assert result['folded_casts'] == 46 and result['vision_profiles'][2][12:] == ((), (1, 2), 9, 8, False, (True, 0))
+      assert result['folded_casts'] == 46 and result['vision_profiles'][2][12:] == ((), (1, 2), 9, 8, False, (True, 0), 0)
       return
     if fault == 'tuned_reload':
       tested['screen']['reload_score'][1] = 47
@@ -3350,7 +3352,9 @@ def test_only_folded_output_session_disables_prepacking(monkeypatch, folded):
     assert getattr(options[-1], 'session.inter_op.allow_spinning', None) == ('0' if inter > 1 else None)
     front_spin, block_base = schedule[17]
     assert getattr(options[0], 'session.dynamic_block_base', None) == (str(block_base) if block_base else None)
-    assert all(not hasattr(o, 'session.dynamic_block_base') for o in options[1:])
+    for i, o in enumerate(options[1:], 1):
+      base = schedule[18] if i == len(options)-2 else 0
+      assert getattr(o, 'session.dynamic_block_base', None) == (str(base) if base else None)
     expected = [*([stem[1]] if stem else []), front_spin, *[schedule[10]]*len(middle), *spins, active]
     for o, spin in zip(options, expected, strict=True):
       assert getattr(o, 'session.intra_op.allow_spinning') == str(int(spin))
@@ -3514,11 +3518,13 @@ def test_tuned_command_and_source(monkeypatch, capsys):
   assert [level5.schedule_details(i)['nhwc_convs'] for i in range(8)] == [0]*8
   assert [level5.schedule_details(i)['depthwise_groups'] for i in range(8)] == [3, 3, 3, 3, 0, 3, 3, 3]
   assert [level5.schedule_details(i)['policy_tail_rows'] for i in range(8)] == [9]*8
-  assert [level5.schedule_details(i)['projection_blocks'] for i in range(8)] == [0, 0, 8, 0, 0, 0, 0, 8]
-  assert [level5.schedule_details(i)['front_block_base'] for i in range(8)] == [0, 0, 0, 2, 0, 1, 0, 0]
+  assert [level5.schedule_details(i)['projection_blocks'] for i in range(8)] == [0, 0, 8, 0, 0, 0, 0, 0]
+  assert [level5.schedule_details(i)['front_block_base'] for i in range(8)] == [0, 0, 0, 2, 0, 1, 0, 2]
   assert [level5.schedule_details(i)['run_spin'][0] for i in range(8)] == [True]*8
-  assert [level5.schedule_details(i)['projected_convs'] for i in range(8)] == [0, 0, 6, 0, 0, 0, 0, 6]
-  assert [level5.schedule_details(i)['threads'][2] for i in (1, 2, 6, 7)] == [[6, 4], [6, 4], [6, 2], [6, 2]]
+  assert [level5.schedule_details(i)['projected_convs'] for i in range(8)] == [0, 0, 6, 0, 0, 0, 0, 0]
+  assert [level5.schedule_details(i)['threads'][2] for i in (1, 2, 6, 7)] == [[6, 4], [6, 4], 6, 6]
+  assert [level5.schedule_details(i)['late_block_base'] for i in range(8)] == [0]*6+[1, 1]
+  assert result['late_block_base'] == 0 and result['recheck_ms'] == 16
   assert result['front_block_base'] == 0 and result['followup_ms'] == 12
   assert result['projection_blocks'] == 0
   assert (result['request_silence_ms'], result['next_request_ms'], result['reply_silence_ms']) == (110, 120, 15)
@@ -4471,8 +4477,105 @@ def test_late_candidates_share_native_tail_and_policy():
   scope['sealed_file'] = Graph
   candidates = scope['vision_candidates']([Graph(a) for a in (b'first', b'middle', b'late', b'policy')], Files())
   control = candidates[level5.ARM_SCHEDULES[0]]
-  for i in (1, 2, 6, 7):
+  for i in (6, 7):
+    assert candidates[level5.ARM_SCHEDULES[i]] == control
+  for i in (1, 2):
     first, middle, (prefix, tail), policy = candidates[level5.ARM_SCHEDULES[i]]
     assert first is control[0] and middle is control[1] and policy is control[3]
-    assert prefix.read_bytes() == (b'batch' if i in (2, 7) else b'')+b'depthlate8x16'
+    assert prefix.read_bytes() == (b'batch' if i == 2 else b'')+b'depthlate8x16'
     assert tail is candidates[level5.ARM_SCHEDULES[1]][2][1] and tail.read_bytes() == b'depthlate4x8'
+
+
+def test_chain_finite_preserves_all_half_patterns_and_nested_shapes():
+  import numpy as np
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  finite = scope['ChainFinite']()
+  values = np.arange(65536, dtype=np.uint16).view(np.float16)
+  for chunk in values.reshape(-1, 1, 256):
+    assert finite.check(chunk) == np.isfinite(chunk).all()
+  bad = values[~np.isfinite(values)]
+  buf = np.zeros((1, 2576), np.float16)
+  for v in bad:
+    buf[0, -1] = v
+    assert not finite.check(buf)
+  buf.fill(-0.)
+  assert finite.check(buf)
+  for size in (384*16*32, 64*64*128):
+    x = np.zeros((1, size), np.float32)
+    x[0, -1] = -np.inf
+    assert not finite.check(x)
+    assert finite.check(x[:, :-1])
+
+
+def test_tuned_decoder_reuses_two_disjoint_images():
+  zstd = pytest.importorskip('zstandard')
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  prior = bytes(level5.IMAGE_SIZE)
+  compressor = zstd.ZstdCompressor(level=1)
+  ids = []
+  with scope['usb_decode'](strips=True, reuse=True) as restore:
+    for i in range(8):
+      data = bytearray(prior)
+      data[137] ^= i % 2
+      raw = bytes(data)+bytes([i])*2096
+      packet = level5.motion_encode(raw, prior, compressor, strips=True)
+      assert packet[0] == (4 if i % 2 else 6)
+      baseline = bytes(prior)
+      current = restore(packet, prior)
+      assert current == raw and bytes(prior) == baseline
+      ids.append(id(current))
+      prior = memoryview(current)[:level5.IMAGE_SIZE].toreadonly()
+    assert ids[0] != ids[1] and ids == ids[:2]*4
+    with pytest.raises(ValueError, match='destination'):
+      level5.motion_strips(raw, prior, bytes([12, 12]), restore=True, dest=current)
+    with pytest.raises(ValueError, match='checksum'):
+      restore(packet[:1]+bytes([packet[1]^1])+packet[2:], prior)
+
+
+@pytest.mark.parametrize('direction', ['requests', 'responses'])
+def test_delayed_tcp_info_rechecks_once_before_silence(monkeypatch, direction):
+  from concurrent.futures import ThreadPoolExecutor
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    client = level5.PairedUSB((a, c), 1, reserve=e, duplex=True, recovery=True)
+    server = scope['PairedUSB']((b, d), 1, reserve=f, receive_reserve=True, duplex=True, recovery=True)
+    seen = []
+    def info(link):
+      if (link is server) == (direction == 'responses'):
+        seen.append(link)
+        return [None, None] if len(seen) == 1 else [dict(unacked=1)]*2
+      return [dict(unacked=0)]*2
+    monkeypatch.setattr(level5, 'tcp_outage', info)
+    scope['tcp_outage'] = info
+    monkeypatch.setattr(level5, 'tcp_retrans', lambda _: 0)
+    scope['tcp_retrans'] = lambda _: 0
+    held = []
+    for lane in ((a, c) if direction == 'requests' else (b, d)):
+      def hold(*args, dst=lane, **kwargs):
+        held.append((dst, args, kwargs))
+        dst.last_send = dict(bytes_written=72)
+      lane.send = hold
+    key = bytes(32)
+    def serve():
+      assert server.paired_receive(key, Msg.INFER_REQ, 2, 8) == b'input'
+      server.paired_send(key, Msg.INFER_RESP, 2, b'encoded')
+      assert server.paired_receive(key, Msg.INFER_REQ, 3, 3) == b'end'
+      server.paired_send(key, Msg.INFER_RESP, 3, b'done')
+    with ThreadPoolExecutor(1) as pool:
+      task = pool.submit(serve)
+      assert level5.bounded_exchange(client, key, 2, b'input', level5.time.perf_counter_ns())[1] == b'encoded'
+      for lane, args, kwargs in held:
+        del lane.send
+        lane.send(*args, **kwargs)
+      assert level5.bounded_exchange(client, key, 3, b'end', level5.time.perf_counter_ns())[1] == b'done'
+      task.result(timeout=2)
+    assert len(seen) == 2 and client.silence_copies == server.silence_copies == 0
+    assert client.summary()['recheck_copies'] == server.rescue_count == int(direction == 'requests')
+    assert server.summary()['recheck_copies'] == client.reply_count == int(direction == 'responses')
