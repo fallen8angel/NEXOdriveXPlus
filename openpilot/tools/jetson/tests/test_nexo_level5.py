@@ -3085,7 +3085,8 @@ def test_native_usb_no_build_source():
                                    'tuned_reload', 'tuned_duplicate', 'tuned_stage', 'tuned_cpu', 'tuned_compact', 'tuned_counter',
                                    'tuned_volume', 'tuned_delta_control', 'tuned_images', 'tuned_rescue', 'tuned_wins', 'tuned_bytes',
                                    'tuned_late_peak', 'tuned_hints', 'tuned_followups', 'tuned_outq',
-                                   'tuned_stem_late', 'tuned_stem', 'tuned_stem_short', 'tuned_stem_false', 'tuned_stem_peak', 'tuned_stem_pin',
+                                   'tuned_stem_policy', 'tuned_stem_late',
+                                   'tuned_stem', 'tuned_stem_short', 'tuned_stem_false', 'tuned_stem_peak', 'tuned_stem_pin',
                                    'tuned_paced_stage', 'tuned_reply_count', 'tuned_silence', 'tuned_recheck', 'tuned_front_peak', 'tuned_front_frame',
                                    'tuned_reply_size', 'tuned_reply_wins', 'tuned_reply_frame', 'tuned_reply_time', 'tuned_reply_missing'])
 def test_native_usb_report(fault):
@@ -3166,6 +3167,21 @@ def test_native_usb_report(fault):
       for name in ('scores', 'paced_stage_median_ms', 'paced_front_p95_max_ms', 'paced_late_p95_max_ms'):
         tested['screen'][name] = tested['screen'][name][:1]
       gpu = tested['cuda_stem'] = dict(prefix=level5.ARM_STEM[0], fixed_exact=24, graph_replay_equal=True, frames=281, ms=[.5, 1., 1.5])
+      if fault == 'tuned_stem_policy':
+        args = dict(tuned=True, stem=True, policy_gpu=True)
+        with pytest.raises(ValueError, match='Unexpected GPU policy'):
+          level5.verify_native_usb(report, timings, **args)
+        evidence = dict(pin=level5.POLICY_PIN, checked=1248, graphs=2, blocks=26, frames=281, graph_replay_equal=True, ms=[1., 2., 3.])
+        for bad in (dict(pin='0'*64), dict(checked=1247), dict(graphs=1), dict(blocks=22), dict(frames=280),
+                    dict(ms=[1, 2, 4]), dict(graph_replay_equal=False)):
+          tested['cuda_policy'] = evidence | bad
+          with pytest.raises(ValueError, match='GPU policy'):
+            level5.verify_native_usb(report, timings, **args)
+        tested['cuda_policy'] = evidence
+        with pytest.raises(ValueError, match='Unexpected GPU policy'):
+          level5.verify_native_usb(report, timings, tuned=True, stem=True)
+        assert level5.verify_native_usb(report, timings, **args)['gpu_inference_measured']
+        return
       if fault == 'tuned_stem_late':
         args = dict(tuned=True, stem=True, late_gpu=True)
         with pytest.raises(ValueError, match='Unexpected GPU projections'):
@@ -4777,3 +4793,112 @@ def test_fast_queue_single_copy(monkeypatch, ack, queues, expected):
   pair.early_queue(*args)
   pair.recover_outstanding(*args, recheck=True)
   assert pair.fast_outq == pair.outq_copies == pair.recheck_copies == pair.rescue_count == expected
+
+
+def test_cuda_policy_command(monkeypatch, capsys):
+  for opts in ({}, dict(stem=True, late_gpu=True)):
+    with pytest.raises(ValueError, match='requires stem alone'):
+      level5.native_usb_source(tuned=True, policy_gpu=True, **opts)
+  assert 'void nexo_policy' not in level5.native_usb_source(tuned=True, stem=True, late_gpu=True)
+  src = level5.native_usb_source(tuned=True, stem=True, policy_gpu=True)
+  assert len(shlex.quote(src).encode()) < 130000 and 'build_serialized_network' not in src and 'void nexo_project' not in src
+  scope = {}
+  exec(src, scope)
+  assert scope['JETLINK_POLICY'] and scope['JETLINK_STEM'] and not scope['JETLINK_LATE']
+  assert scope['POLICY_KERNEL'] == level5.POLICY_KERNEL and scope['POLICY_PIN'] == level5.POLICY_PIN
+  with pytest.raises(ValueError, match='policy source'):
+    scope['policy_parts'](b'untrusted', {})
+  def client(mode, **opts):
+    assert mode == level5.NATIVE_USB and opts == dict(tuned=True, stem=True, policy_gpu=True)
+    return dict(status='native_usb_measured', gpu_inference_measured=True)
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-policy'])
+  assert level5.main() == 0
+  report = json.loads(capsys.readouterr().out)
+  assert report['gpu_scope'] == 'first_conv_and_22_vision_4_temporal' and report['trial'] == 'jetlink_cuda_policy'
+  assert not any(report[k] for k in ('driving_approved', 'full_gpu_inference', 'engine_built', 'production_cache_published'))
+
+
+def test_policy_runner_exact_boundaries(monkeypatch):
+  import numpy as np
+  def zeros(n):
+    return [np.zeros((1, 2), np.float32) for _ in range(n)]
+  temporal = zeros(4)
+  p = SimpleNamespace(parts=[28, 2, 1], times=[], checked=0, vision=lambda _: zeros(22), temporal=lambda _: temporal)
+  calls = []
+  def create(path, threads, spin, *, outputs):
+    assert path == outputs and threads == 4 and not spin
+    return SimpleNamespace(run=lambda _: calls.append(path) or zeros(path)), [], []
+  monkeypatch.setattr(level5, 'BoundCPU', lambda session: session)
+  run = level5.policy_runner(p, {}, create)
+  for _ in range(25):
+    run({'InsertedPrecisionFreeCast_vision/view': None})
+  assert calls.count(28) == 24 and p.checked == 624 and len(p.times) == 25
+  temporal[2][0, 1] = -0.
+  with pytest.raises(ValueError, match='case 0, output 26'):
+    level5.policy_runner(p, {}, create)({'InsertedPrecisionFreeCast_vision/view': None})
+  assert p.checked == 624
+
+
+@pytest.mark.parametrize('ack,queues,prior,early', [([None, None], [1, 2], 2, True), ([None, None], [1, 2], 0, False),
+                                                   ([None, None], [0, 2], 2, False), ([None, None], [1, None], 2, False),
+                                                   ([0, None], [1, 2], 2, False)])
+def test_queue_followup_requires_prior_copy_and_fresh_evidence(monkeypatch, ack, queues, prior, early):
+  lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
+  pair = level5.PairedUSB(lanes[:2], 4, reserve=lanes[2], duplex=True, recovery=True)
+  pair.last_aux_sent = 2
+  pair.queue_seq = prior
+  sent = []
+  def send(link, *args, **kwargs):
+    sent.append(link)
+    link.last_send = dict(bytes_written=72)
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=n) if n is not None else None for n in ack])
+  monkeypatch.setattr(pair, 'queued_bytes', lambda link: queues[lanes.index(link)])
+  monkeypatch.setattr(level5, 'usb_send', send)
+  pair.paired_send(bytes(32), 1, 3, b'input')
+  assert sent == ([lanes[2]] if early else []) + lanes[:2]
+  queues[0] = 0
+  pair.paired_send(bytes(32), 1, 4, b'input')
+  assert pair.early_aux == pair.rescue_count == int(early)
+
+
+def test_policy_graph_reuse_and_replay(monkeypatch):
+  import ctypes as c
+  import numpy as np
+  owners = []
+  def buffers(shape, dtype):
+    host = np.empty(shape, dtype)
+    dev = np.empty_like(host)
+    owners.extend([host, dev])
+    return host, host.ctypes.data, dev.ctypes.data
+  def copy(dst, src, size, stream):
+    assert stream == 3
+    c.memmove(dst, src, size)
+  def launch(src, params, dst, stream, grid, rows, extra):
+    assert stream == 3 and grid == (4, 1, 32) and rows == 1
+    x, y = owners[1], owners[5]
+    assert src == x.ctypes.data and dst == y.ctypes.data and extra == (0, 1)
+    assert params == owners[3].ctypes.data
+    np.testing.assert_array_equal(owners[3][128:].reshape(128, 128), weight.T)
+    y[:] = x[0]+owners[3][:128]
+  def replay(graph, stream):
+    graph()
+    if corrupt:
+      owners[4][0] += 1
+  monkeypatch.setattr(level5, 'capture_launch', lambda cuda, stack, stream, enqueue: enqueue)
+  cuda = SimpleNamespace(stream_sync=lambda _: None, graph_launch=replay, memcpy_h2d_async=copy, memcpy_d2h_async=copy)
+  weight = np.arange(128*128, dtype=np.float32).reshape(128, 128)
+  layers = [('x', weight, np.ones(128, np.float32), None, True, 'y')]
+  data = np.ones((1, 128), np.float32)
+  with ExitStack() as stack:
+    gpu = SimpleNamespace(stack=stack, buffers=buffers, stream=3)
+    run = level5.cuda_policy_graph(gpu, cuda, launch, layers)
+    corrupt = True
+    with pytest.raises(ValueError, match='replay drift'):
+      run(data)
+    corrupt = False
+    out, = run(data)
+    assert (out == 2).all()
+    assert run(data*2)[0] is out and (out == 3).all() and len(owners) == 6
+    with pytest.raises(ValueError, match='policy input'):
+      run(data.astype(np.float16))

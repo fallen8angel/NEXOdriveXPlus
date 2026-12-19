@@ -42,6 +42,7 @@ NATIVE_USB = 'native_usb'
 USB_READY = -1
 JETLINK_STEM = False
 JETLINK_LATE = False
+JETLINK_POLICY = False
 READ_POOL_WITH_SUDO = False
 RESIDENT_GRAPH = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
 RESIDENT_MIN = 5632 << 20
@@ -3363,7 +3364,7 @@ class PairedUSB:
     self.recovery = recovery
     self.quick_ack = recovery
     self.ack_hints = self.followups = self.followup_seq = self.recheck_copies = 0
-    self.outq_copies = self.fast_outq = 0
+    self.outq_copies = self.fast_outq = self.queue_seq = 0
     self.unknown_pair = False
     self.last_aux_sent = self.early_aux = 0
     self.request_started = None
@@ -3479,6 +3480,7 @@ class PairedUSB:
       return
     if all(self.queued_bytes(lane) for lane in self.links) and not any(tcp_outage(self)):
       self.send_aux(secret, kind, seq, payload, deadline)
+      self.queue_seq = seq
       self.fast_outq += 1
       self.outq_copies += 1
       self.recheck_copies += 1
@@ -3499,6 +3501,8 @@ class PairedUSB:
     if recheck:
       self.recheck_copies += 1
       self.outq_copies += int(use_queue)
+      if use_queue:
+        self.queue_seq = seq
     return False
 
   def paired_send(self, secret, kind, seq, payload, *, until=None):
@@ -3529,10 +3533,15 @@ class PairedUSB:
       # Let them catch up instead of creating a self-sustaining reserve loop.
       if behind and not self.receive_reserve:
         behind = not select.select([lane.sock for lane in self.links], [], [], 0)[0]
-      if behind or (len(previous) == 2 and all(previous)):
+      # A request-only stall leaves no missing replies. Reconfirm both queues on every frame.
+      queued = (self.recovery and not self.receive_reserve and not self.reserve_done and self.queue_seq == seq-1
+                and previous == [None, None] and all(self.queued_bytes(lane) for lane in self.links))
+      if behind or queued or (len(previous) == 2 and all(previous)):
         if not self.receive_reserve:
           self.last_probe = dict(frame=seq-1, before_pair=previous, missing_pair=behind, rescued=False)
         self.send_aux(secret, kind, seq, payload, until)
+        if queued:
+          self.queue_seq = seq
         self.early_aux += 1
     for lane, link in enumerate(self.links):
       # Separate bursts on the shared NCM interface. No thread, delayed task or second state update.
@@ -4368,6 +4377,7 @@ def arm_chain(paths, *, folded=False, schedule=None, gpu=None):
 
   if gpu is not None:
     require(schedule == ARM_SCHEDULES[0] and not folded, 'Unsupported GPU suffix')
+  policy_run = None
   project = getattr(gpu, 'late', None)
   reference = None
   lookup = pixel_normalizer() if schedule is not None and schedule[0] == 'lut' else None
@@ -4395,6 +4405,10 @@ def arm_chain(paths, *, folded=False, schedule=None, gpu=None):
         if cached:
           require(bound and isinstance(path, tuple) and len(path) == 2, 'Missing policy bindings')
           graph, constants = path
+          if getattr(gpu, 'policy', None) is not None:
+            policy_run = policy_runner(gpu.policy, constants, create)
+            chain.append([])
+            continue
           session, names, outputs = create(graph, threads, spin, inter=inter)
           live = [name for name in names if name not in constants]
           require(len(live) == 5 and names == live + list(constants) and len(constants) == 43, 'Changed policy inputs')
@@ -4432,6 +4446,9 @@ def arm_chain(paths, *, folded=False, schedule=None, gpu=None):
       if index == 0 and lookup is not None:
         values['InsertedPrecisionFreeCast_vision/div'] = lookup(feeds)
       controls = None
+      if index == 3 and policy_run is not None:
+        values['outputs'] = policy_run(values)
+        require(finite.check(values['outputs']), 'Invalid policy output')
       if index == 2 and reference is not None:
         controls = reference.run(None, {k: values[k] for k in stage[0][1]})
       for block, (session, names, outputs) in enumerate(stage):
@@ -4957,7 +4974,7 @@ def gadget_delta(before, after):
 
 
 def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=False, spaced=False, native=False, folded=False,
-                 tuned=False, stem=False, late_gpu=False):
+                 tuned=False, stem=False, late_gpu=False, policy_gpu=False):
   from contextlib import ExitStack
   paths = SPACED_PATHS if spaced else PAIRED_PATHS if paired else BRIDGE_PATHS if bridge else BALANCED_PATHS if balanced else USB_PATHS
   if native:
@@ -4996,7 +5013,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
         if tuned:
           proof = result['paths']['native_tuned']['screen']
           require(all(selection[k] == proof[k] for k in ('scores', 'rematch', 'schedule_index')), 'Changed schedule evidence')
-        return verify_native_usb(result, timings, folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu)
+        return verify_native_usb(result, timings, folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu, policy_gpu=policy_gpu)
       return verify_usb(result, timings, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
     parts = line.split()
     line.clear()
@@ -5009,7 +5026,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     require(1024 <= port <= 65535 and port not in (ncm.PORT, 7000), 'Unexpected USB test port')
     if candidate:
       selection = read_schedule(parts[4], stem=stem)
-      label = 'CUDA stem + 8 projections + CPU' if late_gpu else 'CUDA stem + CPU' if stem else 'CPU'
+      label = 'CUDA stem + policy + CPU' if policy_gpu else 'CUDA stem + 8 projections + CPU' if late_gpu else 'CUDA stem + CPU' if stem else 'CPU'
       print(f'NEXO {label}: {json.dumps(selection)}', file=sys.stderr, flush=True)
     probe.require_usb_route('usb0')
     print(f'NEXO USB: {key} (1 + {usb_count(balanced)})', file=sys.stderr, flush=True)
@@ -6064,6 +6081,173 @@ extern "C" __global__ void nexo_project(const float *x, const float *params, flo
 LATE_PIN = 'ad67deb7b1d8bd1a55f69941301953af94c28069bb91bb4daad9f52e8f325bb7'
 
 
+POLICY_PIN = '741e16076a13d257609bf174dd5cc693325418917e8722aa86a8bf8f9d0f5ca3'
+POLICY_KERNEL = r"""
+extern "C" __global__ void nexo_policy(const float *x, const float *params, float *y,
+                                      const float *skip, unsigned long long relu) {
+  // One warp per ARM K panel. Preserve the sequential FMA order inside each panel.
+  __shared__ float sums[16][32];
+  const int row = blockIdx.x * 32 + threadIdx.x, width = gridDim.x * 32;
+  const int panel = threadIdx.y;
+  float part = 0.f;
+  #pragma unroll 4
+  for (int j = panel * 128; j < (panel + 1) * 128; ++j)
+    part = __fmaf_rn(x[j], params[(j + 1) * width + row], part);
+  sums[panel][threadIdx.x] = part;
+  __syncthreads();
+  if (panel == 0) {
+    float value = params[row];
+    for (int i = 0; i < blockDim.y; ++i) value = __fadd_rn(value, sums[i][threadIdx.x]);
+    if (skip) value = __fadd_rn(skip[row], value);
+    y[row] = relu && value < 0.f ? 0.f : value;
+  }
+}
+"""
+
+
+def policy_parts(data, constants):
+  """Cut only the two single-row FP32 regions of the pinned ARM policy graph."""
+  import numpy as np
+  import onnx
+  require(hashlib.sha256(data).hexdigest() == BOUND_POLICY_SHA, 'Changed policy source')
+  model = onnx.load_from_string(data)
+  g = model.graph
+  require(list(constants) == [v.name for v in g.input[5:]], 'Changed policy bindings')
+  values = {v.name: v for v in onnx.shape_inference.infer_shapes(model).graph.value_info}
+  init = {v.name: v for v in g.initializer}
+  casts = {n.output[0]: n.input[0] for n in g.node if n.op_type == 'Cast'}
+  ends = (42, 44, 46, 49, 51, 54, 55, 169, 171, 174, 176, 179, 181, 184, 186, 189, 268, 270, 273, 275, 278, 279, 373, 375, 378, 380, 383)
+  taps = [values[g.node[i].output[0]] for i in ends]
+  layers = []
+  for end in ends:
+    if end == 373:  # temporal selection stays on the CPU
+      continue
+    relu = g.node[end].op_type == 'Relu'
+    i = end - int(relu)
+    skip = None
+    if g.node[i].op_type == 'Add':
+      skip = g.node[i].input[0]
+      i -= 1
+    n = g.node[i]
+    x, w, b = n.input
+    weight = constants[w]
+    bias = onnx.numpy_helper.to_array(init[casts[b]]).astype(np.float32)
+    m, k = weight.shape
+    require(n.op_type == 'Gemm' and weight.dtype == np.float32 and m in (512, 1024, 2048)
+            and k in (512, 1024, 2048) and bias.shape == (m,) and np.isfinite(bias).all(), 'Invalid policy layer')
+    layers.append((x, weight, bias, skip, relu, g.node[end].output[0]))
+  vision = values['vision/outputs']
+  middle = partition_bytes(model, 'policy_history', [taps[6], taps[15], taps[21], *g.input[1:5], *g.input[9:19], *g.input[41:44]],
+                           [vision, taps[22]])
+  tail = partition_bytes(model, 'policy_output', [vision, taps[-1], *g.input[44:]], g.output)
+  g.output.extend(taps)
+  parts = (model.SerializeToString(), middle, tail)
+  pin = hashlib.sha256(b''.join(hashlib.sha256(v).digest() for v in parts)).hexdigest()
+  require(pin == POLICY_PIN, 'Changed policy cuts '+pin)
+  return layers, parts
+
+
+def cuda_policy_graph(gpu, cuda, launch, layers):
+  """Upload once. Make one synchronous host crossing for the whole dependent region."""
+  import numpy as np
+  x, hx, dx = gpu.buffers((1, layers[0][1].shape[1]), np.float32)
+  packed, hp, dp = gpu.buffers((sum(w.size+b.size for _, w, b, *_ in layers),), np.float32)
+  y, hy, dy = gpu.buffers((sum(b.size for _, _, b, *_ in layers),), np.float32)
+  gpu.stack.callback(cuda.stream_sync, gpu.stream)
+  pointers = {layers[0][0]: (dx, x.size)}
+  commands, views = [], []
+  p = offset = 0
+  for name, weight, bias, skip, relu, out in layers:
+    m, k = weight.shape
+    require(pointers[name][1] == k and (skip is None or pointers[skip][1] == m), 'Invalid policy dependency')
+    packed[p:p+m] = bias
+    packed[p+m:p+m+weight.size].reshape(k, m)[:] = weight.T
+    dst = dy + offset*4
+    pointers[out] = (dst, m)
+    commands.append((pointers[name][0], dp + p*4, dst, m, k, 0 if skip is None else pointers[skip][0], int(relu)))
+    views.append(y[offset:offset+m].reshape(1, m))
+    offset += m
+    p += m + weight.size
+  cuda.memcpy_h2d_async(dp, hp, packed.nbytes, gpu.stream)
+  cuda.stream_sync(gpu.stream)
+
+  def enqueue():
+    cuda.memcpy_h2d_async(dx, hx, x.nbytes, gpu.stream)
+    for src, params, dest, width, size, residual, active in commands:
+      launch(src, params, dest, gpu.stream, grid=(width//32, 1, 32), rows=size//128, extra=(residual, active))
+    cuda.memcpy_d2h_async(hy, dy, y.nbytes, gpu.stream)
+  x.fill(0)
+  enqueue()
+  cuda.stream_sync(gpu.stream)
+  graph = capture_launch(cuda, gpu.stack, gpu.stream, enqueue)
+  first = True
+  def run(value):
+    nonlocal first
+    require(value.shape == x.shape and value.dtype == x.dtype, 'Invalid policy input')
+    np.copyto(x, value)
+    if first:
+      enqueue()
+      cuda.stream_sync(gpu.stream)
+      plain = y.tobytes()
+    cuda.graph_launch(graph, gpu.stream)
+    cuda.stream_sync(gpu.stream)
+    require(np.isfinite(y).all(), 'Invalid GPU policy result')
+    if first:
+      require(y.tobytes() == plain, 'GPU policy replay drift')
+      first = False
+    return views
+  return run
+
+
+def prepare_policy(path, files, gpu):
+  from types import SimpleNamespace
+  from jetlink.server.backends.trt import cudart as cuda
+  model, constants = path
+  layers, parts = policy_parts(model.read_bytes(), constants)
+  launch = compile_stem(gpu.stack, cuda, policy=True)
+  return SimpleNamespace(parts=[files.enter_context(sealed_file(v)) for v in parts], times=[], checked=0,
+                         vision=cuda_policy_graph(gpu, cuda, launch, layers[:22]), temporal=cuda_policy_graph(gpu, cuda, launch, layers[22:]))
+
+
+def policy_runner(policy, constants, create):
+  import numpy as np
+  def bind(path, count):
+    session, names, _ = create(path, 4, False, outputs=count)
+    runner = BoundCPU(session)
+    for k in names:
+      if k in constants:
+        runner.io.bind_cpu_input(k, constants[k])
+    live = [k for k in names if k not in constants]
+    return lambda values: runner.run({k: values[k] for k in live})
+
+  ref, middle, tail = (bind(path, count) for path, count in zip(policy.parts, (28, 2, 1), strict=True))
+  remaining = 24
+  def run(values):
+    nonlocal remaining, ref
+    start = time.perf_counter_ns()
+    vision = policy.vision(values['InsertedPrecisionFreeCast_vision/view'])
+    elapsed = time.perf_counter_ns()-start
+    for i, name in ((6, 'linear_6'), (15, 'relu_36'), (21, 'linear_73')):
+      values['InsertedPrecisionFreeCast_vision/'+name] = vision[i]
+    heads, selected = middle(values)
+    require(np.isfinite(heads).all() and np.isfinite(selected).all(), 'Invalid policy history')
+    start = time.perf_counter_ns()
+    temporal = policy.temporal(selected)
+    policy.times.append((elapsed + (time.perf_counter_ns()-start))*1e-6)
+    result, = tail({'vision/outputs': heads, 'InsertedPrecisionFreeCast_policy/relu_3': temporal[-1]})
+    if remaining:
+      expected = ref(values)
+      for i, (a, b) in enumerate(zip([result, *vision, selected, *temporal], expected, strict=True)):
+        require(a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes(),
+                f'Policy boundary drift at case {24-remaining}, output {i}')
+      policy.checked += 26
+      remaining -= 1
+      if not remaining:
+        ref = None
+    return result
+  return run
+
+
 def projection_parts(data):
   """Keep GELU, gamma, skips and grouped convolutions on the original six-thread path."""
   import numpy as np
@@ -6172,7 +6356,7 @@ def stem_parameters(data):
   return np.concatenate((pixel_table(), kernel.ravel(), bias))
 
 
-def compile_stem(stack, cuda, *, projection=False):
+def compile_stem(stack, cuda, *, projection=False, policy=False):
   import ctypes as c
   try:
     from cuda.bindings import driver, nvrtc
@@ -6187,7 +6371,7 @@ def compile_stem(stack, cuda, *, projection=False):
   device = cuda.check(cuda._rt.cudaGetDevice())
   _, major, minor = cuda.device_name(device)
   require((major, minor) == (8, 7) and cuda.check(cuda._rt.cudaGetDeviceProperties(device)).integrated, 'Expected Orin GPU')
-  source = LATE_KERNEL if projection else STEM_KERNEL
+  source = POLICY_KERNEL if policy else LATE_KERNEL if projection else STEM_KERNEL
   program = checked(nvrtc.nvrtcCreateProgram(source.encode(), b'nexo_stem.cu', 0, [], []))
   try:
     options = [b'--gpu-architecture=compute_87', b'--fmad=false', b'--ftz=false']
@@ -6200,12 +6384,13 @@ def compile_stem(stack, cuda, *, projection=False):
     checked(nvrtc.nvrtcDestroyProgram(program))
   module = checked(driver.cuModuleLoadData(ptx))
   stack.callback(lambda: checked(driver.cuModuleUnload(module)))
-  function = checked(driver.cuModuleGetFunction(module, b'nexo_project' if projection else b'nexo_stem'))
+  name = b'nexo_policy' if policy else b'nexo_project' if projection else b'nexo_stem'
+  function = checked(driver.cuModuleGetFunction(module, name))
 
-  def launch(image, weights, output, stream, grid=(64, 8, 128)):
-    args = tuple(c.c_uint64(v) for v in (image, weights, output))
-    pointers = (c.c_void_p * 3)(*(c.addressof(a) for a in args))
-    checked(driver.cuLaunchKernel(function, grid[0], grid[1], 1, grid[2], 1, 1, 0, stream, c.addressof(pointers), 0))
+  def launch(image, weights, output, stream, grid=(64, 8, 128), *, rows=1, extra=()):
+    args = tuple(c.c_uint64(v) for v in (image, weights, output, *extra))
+    pointers = (c.c_void_p * len(args))(*(c.addressof(a) for a in args))
+    checked(driver.cuLaunchKernel(function, grid[0], grid[1], 1, grid[2], rows, 1, 0, stream, c.addressof(pointers), 0))
   return launch
 
 
@@ -6373,6 +6558,9 @@ def native_usb_trial(release, progress):
         if JETLINK_LATE:
           progress['phase'] = 'cuda_projections'
           gpu.late = prepare_late(rest[1], files, gpu)
+        if JETLINK_POLICY:
+          progress['phase'] = 'cuda_policy'
+          gpu.policy = prepare_policy(rest[2], files, gpu)
         candidates[ARM_SCHEDULES[0]] = (suffix, *rest)
       session, screen = tune_chain(spec, candidates, original, samples, frames, progress, expected, gpu=gpu)
     else:
@@ -6400,6 +6588,9 @@ def native_usb_trial(release, progress):
         if JETLINK_LATE:
           require(gpu.late.checked == 2*24*8, 'Missing GPU projection controls')
           gpu.late.times.clear()
+        if JETLINK_POLICY:
+          require(gpu.policy.checked == 2*24*26, 'Missing GPU policy controls')
+          gpu.policy.times.clear()
       candidate = exchange(key, observe_cpu(run, samples_cpu) if tuned else run, announcement)
       del run
       tested = records[key]
@@ -6412,6 +6603,10 @@ def native_usb_trial(release, progress):
           elapsed = [sum(gpu.late.times[i:i+8]) for i in range(8, len(gpu.late.times), 8)]
           tested['cuda_late'] = dict(pin=LATE_PIN, blocks=8, checked=gpu.late.checked, frames=len(candidate),
                                      graph_replay_equal=True, ms=timing_summary(elapsed, count=usb_count(True)))
+        if JETLINK_POLICY:
+          require(len(gpu.policy.times) == len(candidate), 'Incomplete GPU policy')
+          tested['cuda_policy'] = dict(pin=POLICY_PIN, blocks=26, graphs=2, checked=gpu.policy.checked, frames=len(candidate),
+                                       graph_replay_equal=True, ms=timing_summary(gpu.policy.times[1:], count=usb_count(True)))
       tested.update(fixed, screen=dict(screen, first_byte_drift=0))
       if screen['selected'] == 'arm_chain':
         tested['screen']['stages_ms'] = [timing_summary(row[1:], count=usb_count(True)) for row in session.durations]
@@ -6443,9 +6638,10 @@ def native_usb_trial(release, progress):
               paths=records, cpu_runtime=progress['cpu_runtime'])
 
 
-def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False):
+def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, policy_gpu=False):
   """CUDA kernel only by explicit bench opt-in. Never ship plan discovery or build workers."""
   require(not late_gpu or stem, 'Late GPU requires stem')
+  require(not policy_gpu or (stem and not late_gpu), 'Policy GPU requires stem alone')
   require(not stem or tuned, 'GPU stem requires tuned trial')
   import inspect
   preamble, boundary, _ = Path(__file__).read_text().partition('\ndef artifacts(')
@@ -6457,6 +6653,8 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False):
   require(not (folded and tuned), 'Conflicting CPU trials')
   if stem:
     preamble += f'JETLINK_STEM = True\nSTEM_KERNEL = {STEM_KERNEL!r}\n'
+  if policy_gpu:
+    preamble += f'JETLINK_POLICY = True\nPOLICY_KERNEL = {POLICY_KERNEL!r}\nPOLICY_PIN = {POLICY_PIN!r}\n'
   if late_gpu:
     preamble += f'JETLINK_LATE = True\nLATE_KERNEL = {LATE_KERNEL!r}\nLATE_PIN = {LATE_PIN!r}\n'
   if tuned:
@@ -6475,15 +6673,16 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False):
                observe_cpu, native_usb_trial)
   if stem:
     functions += (stem_parameters, compile_stem, capture_launch, jetlink_stem)
-  if late_gpu:
+  if late_gpu or policy_gpu:
     # Only profile zero is eligible. Keep the SSH argument within Linux MAX_ARG_STRLEN.
     functions = tuple(f for f in functions if f not in (split_late, arm_nhwc, late_projections))
-    functions += (projection_parts, prepare_late, check_projection)
+    functions += (policy_parts, cuda_policy_graph, prepare_policy, policy_runner) if policy_gpu else (projection_parts, prepare_late, check_projection)
   return preamble + '\n'.join(inspect.getsource(f) for f in functions)
 
 
-def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False, late_gpu=False):
+def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False, late_gpu=False, policy_gpu=False):
   require(not late_gpu or stem, 'Late GPU requires stem')
+  require(not policy_gpu or (stem and not late_gpu), 'Policy GPU requires stem alone')
   require(not stem or tuned, 'GPU stem requires tuned trial')
   require(not (folded and tuned), 'Conflicting CPU trials')
   keys = TUNED_PATHS if tuned else FOLDED_PATHS if folded else NATIVE_PATHS
@@ -6604,6 +6803,16 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
                       for k, value in (('frames', count+1), ('checked', 384), ('blocks', 8)))
               and isinstance(times, list) and len(times) == 3 and all(valid_peak(t) and t > 0 for t in times)
               and times == sorted(times) and times[2] <= proof['stages_ms'][2][2], 'Invalid GPU projection evidence')
+    require('cuda_policy' not in paths['native_control'] and ('cuda_policy' in paths['native_tuned']) == policy_gpu,
+            'Unexpected GPU policy')
+    if policy_gpu:
+      evidence = paths['native_tuned']['cuda_policy']
+      times = evidence.get('ms')
+      require(evidence.get('pin') == POLICY_PIN and evidence.get('graph_replay_equal') is True
+              and all(type(evidence.get(k)) is int and evidence[k] == value
+                      for k, value in (('frames', count+1), ('checked', 1248), ('blocks', 26), ('graphs', 2)))
+              and isinstance(times, list) and len(times) == 3 and all(valid_peak(t) and t > 0 for t in times)
+              and times == sorted(times) and times[2] <= proof['stages_ms'][3][2], 'Invalid GPU policy evidence')
     if index and proof['rematch']:
       require(proof['reload_score'] == proof['rematch'][1], 'Changed finalist score')
     require(type(proof['schedule_index']) is int and proof['schedule_index'] == index, 'Wrong scheduling selection')
@@ -6645,7 +6854,8 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
   return result
 
 
-def client(compare=False, *, read_pool=False, balanced=False, bridge=False, paired=False, spaced=False, folded=False, tuned=False, stem=False, late_gpu=False):
+def client(compare=False, *, read_pool=False, balanced=False, bridge=False, paired=False, spaced=False, folded=False,
+           tuned=False, stem=False, late_gpu=False, policy_gpu=False):
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
   from openpilot.tools.nexo_usb import probe
   probe.guard()
@@ -6657,7 +6867,7 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
     from openpilot.tools.nexo_usb.inference import photo_planes
     planes = photo_planes(NATIVE_MODEL.parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg')
     if mode == NATIVE_USB:
-      source = native_usb_source(folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu)
+      source = native_usb_source(folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu, policy_gpu=policy_gpu)
     else:
       source = pool_source(usb=True, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
   elif mode in (POOL, CADENCE):
@@ -6673,7 +6883,7 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
     timeout = 530 + (HEADROOM_LIMIT_S if mode in (*RESERVE_MODES, *CPU_MODES) else 0)
     if mode == NATIVE_USB:
       result = usb_exchange(peer, planes, 330, balanced=True, bridge=True, paired=True, spaced=True, native=True,
-                            folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu)
+                            folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu, policy_gpu=policy_gpu)
     elif mode == USB:
       result = usb_exchange(peer, planes, timeout, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
     else:
@@ -6755,6 +6965,7 @@ def main():
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
   parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-jetlink-policy', action='store_true', help='Bench only. CUDA stem and 26 FP32 head and policy layers via USB')
   modes.add_argument('--test-jetlink-late', action='store_true', help='Bench only. GPU stem and eight late vision projections via USB')
   modes.add_argument('--test-jetlink-stem', action='store_true', help='Bench only. CUDA graph first convolution and exact ARM suffix via USB')
   modes.add_argument('--test-native-tuned', action='store_true', help='Select exact ARM scheduling under bounded paired USB on a disconnected bench')
@@ -6788,7 +6999,7 @@ def main():
   if args.read_nvmap_with_sudo and not (args.test_resident_nvmap or args.test_resident_lines):
     parser.error('--read-nvmap-with-sudo requires a resident experiment')
   compare = args.compare_precision
-  if args.test_native_usb or args.test_native_folded or args.test_native_tuned or args.test_jetlink_stem or args.test_jetlink_late:
+  if args.test_native_usb or args.test_native_folded or args.test_native_tuned or args.test_jetlink_stem or args.test_jetlink_late or args.test_jetlink_policy:
     compare = NATIVE_USB
   elif args.test_usb_replay or args.test_usb_balanced or args.test_usb_bridge or args.test_usb_paired or args.test_usb_spaced:
     compare = USB
@@ -6829,7 +7040,9 @@ def main():
   elif args.trace_policy:
     compare = TRACE
   try:
-    if args.test_jetlink_late:
+    if args.test_jetlink_policy:
+      report = client(compare, tuned=True, stem=True, policy_gpu=True)
+    elif args.test_jetlink_late:
       report = client(compare, tuned=True, stem=True, late_gpu=True)
     elif args.test_jetlink_stem:
       report = client(compare, tuned=True, stem=True)
@@ -6887,7 +7100,7 @@ def main():
       report.update(threads=dict(native2=2, native_screened=threads, native_eager=threads), synthetic_photo=True,
                     copy_gap_ms=dict(native2=COPY_GAP_MS, native_screened=COPY_GAP_MS, native_eager=0),
                     hud_concurrency_verified=False, transport_only=[], gpu_inference_measured=False)
-  if args.test_native_tuned or args.test_jetlink_stem or args.test_jetlink_late:
+  if args.test_native_tuned or args.test_jetlink_stem or args.test_jetlink_late or args.test_jetlink_policy:
     trial = 'jetlink_cuda_stem' if args.test_jetlink_stem else 'native_tuned'
     index = report.get('paths', {}).get('native_tuned', {}).get('screen', {}).get('schedule_index')
     if index is None:
@@ -6911,7 +7124,10 @@ def main():
                   nhwc_convs=selected.get('nhwc_convs'), depthwise_groups=selected.get('depthwise_groups'),
                   request_gap_ms=COPY_GAP_MS, response_gap_ms=0, synthetic_photo=True,
                   hud_concurrency_verified=False, transport_only=[], gpu_inference_measured=report.get('gpu_inference_measured', False))
-    if args.test_jetlink_late:
+    if args.test_jetlink_policy:
+      trial = 'jetlink_cuda_policy'
+      report.update(gpu_scope='first_conv_and_22_vision_4_temporal', full_gpu_inference=False)
+    elif args.test_jetlink_late:
       trial = 'jetlink_cuda_late'
       report.update(gpu_scope='first_conv_and_eight_projections', full_gpu_inference=False)
     elif args.test_jetlink_stem:
