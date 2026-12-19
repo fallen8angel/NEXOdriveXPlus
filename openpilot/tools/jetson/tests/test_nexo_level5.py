@@ -3085,7 +3085,7 @@ def test_native_usb_no_build_source():
                                    'tuned_reload', 'tuned_duplicate', 'tuned_stage', 'tuned_cpu', 'tuned_compact', 'tuned_counter',
                                    'tuned_volume', 'tuned_delta_control', 'tuned_images', 'tuned_rescue', 'tuned_wins', 'tuned_bytes',
                                    'tuned_late_peak', 'tuned_hints', 'tuned_followups', 'tuned_outq',
-                                   'tuned_stem', 'tuned_stem_short', 'tuned_stem_false', 'tuned_stem_peak', 'tuned_stem_pin',
+                                   'tuned_stem_late', 'tuned_stem', 'tuned_stem_short', 'tuned_stem_false', 'tuned_stem_peak', 'tuned_stem_pin',
                                    'tuned_paced_stage', 'tuned_reply_count', 'tuned_silence', 'tuned_recheck', 'tuned_front_peak', 'tuned_front_frame',
                                    'tuned_reply_size', 'tuned_reply_wins', 'tuned_reply_frame', 'tuned_reply_time', 'tuned_reply_missing'])
 def test_native_usb_report(fault):
@@ -3123,7 +3123,7 @@ def test_native_usb_report(fault):
       v['response_pair'].update(reply_rescues=2, reply_rescue_first=1)
       v['slow_reserve_replies'] = [dict(frame=i, first=i == 1, service_ms=8, total_ms=20-i, missed=False) for i in (1, 2)]
     for side in (tested['request_pair'], timings['native_tuned']['response_pair']):
-      side.update(ack_hints=560, quick_ack_supported=True, followups=0, recheck_copies=0, outq_copies=0)
+      side.update(ack_hints=560, quick_ack_supported=True, followups=0, recheck_copies=0, outq_copies=0, fast_outq=0)
     if fault == 'tuned_outq':
       tested['request_pair']['outq_copies'] = 1
     if fault == 'tuned_hints':
@@ -3166,6 +3166,20 @@ def test_native_usb_report(fault):
       for name in ('scores', 'paced_stage_median_ms', 'paced_front_p95_max_ms', 'paced_late_p95_max_ms'):
         tested['screen'][name] = tested['screen'][name][:1]
       gpu = tested['cuda_stem'] = dict(prefix=level5.ARM_STEM[0], fixed_exact=24, graph_replay_equal=True, frames=281, ms=[.5, 1., 1.5])
+      if fault == 'tuned_stem_late':
+        args = dict(tuned=True, stem=True, late_gpu=True)
+        with pytest.raises(ValueError, match='Unexpected GPU projections'):
+          level5.verify_native_usb(report, timings, **args)
+        evidence = dict(pin=level5.LATE_PIN, checked=384, blocks=8, frames=281, graph_replay_equal=True, ms=[1., 2., 3.])
+        for bad in (dict(pin='0'*64), dict(checked=383), dict(blocks=7), dict(frames=280), dict(ms=[1, 2, 4]), dict(graph_replay_equal=False)):
+          tested['cuda_late'] = evidence | bad
+          with pytest.raises(ValueError, match='GPU projection'):
+            level5.verify_native_usb(report, timings, **args)
+        tested['cuda_late'] = evidence
+        with pytest.raises(ValueError, match='Unexpected GPU projections'):
+          level5.verify_native_usb(report, timings, tuned=True, stem=True)
+        assert level5.verify_native_usb(report, timings, **args)['gpu_inference_measured']
+        return
       if fault == 'tuned_stem':
         with pytest.raises(ValueError):
           level5.verify_native_usb(report, timings, tuned=True)
@@ -4716,3 +4730,50 @@ def test_tuned_queue_probe_reads_own_inet_socket(monkeypatch):
   assert calls == [(lane.sock, termios.TIOCOUTQ, bytes(4))]
   lane.sock.family = socket.AF_UNIX
   assert level5.PairedUSB.queued_bytes(lane) is None and len(calls) == 1
+
+
+def test_cuda_late_command_and_boundaries(monkeypatch, capsys):
+  import numpy as np
+  with pytest.raises(ValueError, match='requires stem'):
+    level5.native_usb_source(tuned=True, late_gpu=True)
+  assert '__global__ void nexo_project' not in level5.native_usb_source(tuned=True, stem=True)
+  src = level5.native_usb_source(tuned=True, stem=True, late_gpu=True)
+  assert len(shlex.quote(src).encode()) < 130000 and 'build_serialized_network' not in src
+  scope = {}
+  exec(src, scope)
+  assert scope['JETLINK_LATE'] and scope['JETLINK_STEM'] and scope['LATE_KERNEL'] == level5.LATE_KERNEL
+  with pytest.raises(ValueError, match='projection source'):
+    scope['projection_parts'](b'untrusted')
+  check = scope['check_projection']
+  a = np.zeros((1, 256, 8, 16), np.float32)
+  check(383, 7, a, a)
+  for b in (-a, a.astype(np.float16), a.ravel(), a+1e-9):
+    with pytest.raises(ValueError):
+      check(0, 0, a, b)
+  with pytest.raises(ValueError):
+    check(7, 1, a, a)
+  def client(mode, **opts):
+    assert mode == level5.NATIVE_USB and opts == dict(tuned=True, stem=True, late_gpu=True)
+    return dict(status='native_usb_measured', gpu_inference_measured=True)
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-late'])
+  assert level5.main() == 0
+  report = json.loads(capsys.readouterr().out)
+  assert report['gpu_scope'] == 'first_conv_and_eight_projections' and report['trial'] == 'jetlink_cuda_late'
+  assert not any(report[k] for k in ('driving_approved', 'full_gpu_inference', 'engine_built', 'production_cache_published'))
+
+
+@pytest.mark.parametrize('ack,queues,expected', [([None, None], [1, 2], 1), ([0, None], [1, 2], 0),
+                                                ([None, None], [1, 0], 0), ([None, None], [None, 2], 0)])
+def test_fast_queue_single_copy(monkeypatch, ack, queues, expected):
+  lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
+  pair = level5.PairedUSB(lanes[:2], 1, reserve=lanes[2], duplex=True, recovery=True)
+  pair.last_probe = dict(frame=1, after_pair=[None, None], rescued=False)
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=n) if n is not None else None for n in ack])
+  monkeypatch.setattr(pair, 'queued_bytes', lambda lane: queues[lanes.index(lane)])
+  monkeypatch.setattr(level5, 'usb_send', lambda lane, *args, **kw: setattr(lane, 'last_send', dict(bytes_written=72)))
+  args = (bytes(32), 1, 2, b'input', level5.time.monotonic()+1)
+  pair.early_queue(*args)
+  pair.early_queue(*args)
+  pair.recover_outstanding(*args, recheck=True)
+  assert pair.fast_outq == pair.outq_copies == pair.recheck_copies == pair.rescue_count == expected
