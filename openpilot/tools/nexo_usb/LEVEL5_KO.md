@@ -952,3 +952,21 @@ python3 -B -m openpilot.tools.nexo_usb.level5 --parked-no-research --disconnecte
 6. 새 시험의 콤마 측 중단 기준은 예약 시각부터 250ms입니다. 송수신과 부분 수신이 같은 기한을 사용하며, 늦은 응답을 다음 프레임에 반영하지 않습니다. 오류에는 요청 번호(첫 요청은 0), 송신 또는 응답 단계, 경과 시간과 읽을 수 있는 콤마 측 연결별 재전송 증가량이 표시됩니다. 운영체제 스케줄링에 따라 중단 시각은 늦어질 수 있습니다. 양쪽 연결이 함께 멈춘 경우 검사를 종료하며 해당 시도를 20Hz 성공으로 집계하지 않습니다. 이 제한은 공통 USB 경로의 장애를 복구하지 않습니다.
 
 당근 원본 ajouatom/openpilot carrot-wip `562c031a688d388746ce153f3e4f6cffdd7e1886`의 third_party/jetlink/jetlink 아래 server/backends/ort/worker.py와 transport/tcp.py(앞 절과 같은 blob), transport/base.py(blob `9841a523ff4ff9957b9dd5d12dbe18bf83acf7ac`)의 세션 연결, 부분 수신과 기한 처리를 확인했습니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 기존 큐와 명세를 재사용합니다. microsoft/onnxruntime v1.23.2 `a83fc4d58cb48eb68890dd689f94f28288cf2278`의 include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h에서 두 세션 옵션을 확인했습니다. 외부 소스와 의존성을 추가하지 않고 기존 MIT 고지와 운영 Jetlink 프로토콜을 유지했습니다.
+
+## 동시 재전송 후 비전 가중치 46개와 요청 간격 검증
+
+이 절은 위의 `--test-native-tuned` 실행 방법을 그대로 사용하는 후속 버전입니다. 이전 측정 도구는 `d311023b831f0d4712154e78bd4b8513fa251030`에 보존했습니다.
+
+### 실기 중단 원인과 판정 범위
+
+원본 2스레드 제어 경로를 마치고 후보 경로의 53번 요청에서 응답 대기가 250.42ms에 종료됐습니다. 첫 요청은 0번입니다. 직전 TCP_INFO 표본 이후 콤마의 두 연결에서 누적 재전송이 각각 3씩 증가했습니다. 이 구간은 이전 복사본의 재전송도 포함할 수 있습니다. 카운터만으로 53번 요청의 손실 위치나 Jetson 도착 여부, 714ms 지연과 같은 원인인지 판정할 수 없습니다. 출력과 선택 설정은 당시 종료 보고서에 없었습니다. CPU 전용 시험이며 ORT의 GPU 탐색 경고와 이번 중단 사이에 인과관계는 확인되지 않았습니다.
+
+### 변경된 측정 방식
+
+1. 두 경로 모두 첫 요청은 단일 TCP로 전송합니다. 연속 280회는 콤마가 첫 요청 복사본을 보내고 5ms 뒤 두 번째 복사본을 보냅니다. 두 연결이 같은 USB 전송 묶음에 들어갈 가능성을 줄이기 위한 가설입니다. Jetson은 먼저 도착한 유효 요청으로 한 번만 계산하고 응답 두 개는 바로 전송합니다. 최종 수신 확인과 지연 복사본의 인증을 유지합니다. request_pair는 Jetson 수신 통계이며 그 안의 gap_ms는 Jetson이 응답을 보내는 간격입니다. usb.response_pair의 gap_ms와 copy_wait_range_ms가 콤마에서 요청을 보낸 간격을 나타냅니다.
+2. 이전 6개 실행 설정과 비전 구간의 14·6·26개 고정 변환만 사전 계산한 6개 설정을 비교합니다. 전부 임시 봉인 메모리를 사용합니다. 178개 출력부 변환은 건드리지 않고 원래 가중치 전처리를 유지합니다. 12개 설정의 각각에 대해 고정 24건과 독립 피드백 24건의 바이트 일치 및 시간 순위, 선택 후 재실행 조건을 유지합니다. schedule_profiles의 세 번째 값은 사전 변환 개수입니다. 46개 변환을 사용한 세 구간은 QEMU Cortex-A76의 ARM64 ORT 1.23.2에서 기존 중간 입력 세 건씩으로 비교했고 9건 모두 원래 구간의 출력과 바이트 단위로 일치했습니다.
+3. 후보 시작 전에 SSH 제어 채널로 선별 점수만 추가 전송합니다. 콤마가 점수표를 검증해 선택 설정을 출력하고 완주하면 최종 보고서와 다시 대조합니다. 콤마는 원본 281회 출력 1,447,712바이트를 실행 중 메모리에 보관합니다. 후보의 FP16 출력이 한 바이트라도 다르면 다음 피드백 전에 중단합니다. 원본 출력을 후보 입력에 주입하지 않습니다.
+4. 전송 중 중단 시 partial.completed_paths는 완료한 경로의 콤마 측 관측값입니다. partial.selection은 선별 결과이며 후보 시작 전에는 비어 있습니다. partial.current의 completed와 matched는 첫 요청을 포함하며 실패한 요청은 제외합니다. steady_ms는 완료된 연속 표본의 중앙값·P95·최댓값입니다. tcp_info는 종료 시점의 두 소켓 재전송 타이머(μs), 미확인·손실·재전송 중 세그먼트 및 사용자 공간의 미완성 수신 바이트입니다. usb0_delta는 다른 통신도 포함합니다. 중단 시 검증이 끝나지 않은 중복 응답이 있을 수 있어 부분 일치를 완주로 판정하지 않습니다.
+5. 원본 파일·엔진·커널·운영 Jetlink는 변경하지 않습니다. 메모리 하한과 감시 시간, 250ms 중단 및 첫 요청 포함 50ms 합격 조건은 동일합니다. 20Hz는 sample_20hz_exact가 참인 시험 표본에서만 판정하며 실제 카메라나 HUD 동시 운용 성능은 별도로 확인해야 합니다.
+
+당근 원본 ajouatom/openpilot carrot-wip `3f8d2fefaf92d6d31c787bc1c916b2d10701383e`와 fallen8angel/openpilot_Carrot carrot-wip `58689e026e5bb966d59fe3f4a6e7f0cd2c0f4038`의 third_party/jetlink/jetlink에서 transport/tcp.py, transport/base.py, server/backends/ort/worker.py를 대조했습니다. 세 파일의 blob은 앞 절과 동일합니다. 당근젯슨 main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 queues.py와 spec.py를 계속 사용합니다. 새 전송 간격과 선별 보고는 엑스플러스 시험 도구에만 적용하며 MIT 고지를 유지하고 외부 코드나 의존성을 추가하지 않았습니다.

@@ -2914,7 +2914,7 @@ def test_native_usb_no_build_source():
 
 @pytest.mark.parametrize('fault', ['none', 'engine', 'floor', 'missing', 'gap', 'checksum', 'replay', 'screen', 'drift',
                                    'folded', 'folded_late', 'folded_missing', 'folded_drift',
-                                   'tuned', 'tuned_rank', 'tuned_late', 'tuned_count'])
+                                   'tuned', 'tuned_rank', 'tuned_late', 'tuned_count', 'tuned_gap', 'tuned_server_gap', 'tuned_vision'])
 def test_native_usb_report(fault):
   init = 6210568192
   monitor = dict(initial_available_bytes=init, runtime_floor_bytes=init-level5.RESIDENT_BUDGET, minimum_available_bytes=init-1000000000,
@@ -2942,8 +2942,19 @@ def test_native_usb_report(fault):
       v.update(service_over_50ms=0, outside_service_total_ms=[9, 10, 12])
       for stats in (v['response_pair'], report['paths'][k]['request_pair']):
         stats.update(early_copies=5, gap_ms=0)
+      v['response_pair'].update(gap_ms=5, copy_wait_range_ms=[5.01, 5.13])
     scores = [[24, 24, 10+i] for i in range(len(level5.ARM_SCHEDULES))]
     tested['screen'].update(schedule_index=0, scores=scores)
+    if fault == 'tuned_vision':
+      scores[7][-1] = 9
+      tested['screen']['schedule_index'] = 7
+      result = level5.verify_native_usb(report, timings, tuned=True)
+      assert result['folded_casts'] == 46 and result['schedule_profiles'][7] == (4, False, 46)
+      return
+    if fault == 'tuned_gap':
+      timings['native_tuned']['response_pair']['copy_wait_range_ms'] = [0, 1]
+    if fault == 'tuned_server_gap':
+      tested['request_pair']['gap_ms'] = 5
     if fault == 'tuned':
       result = level5.verify_native_usb(report, timings, tuned=True)
       assert result['folded_casts'] == 0 and not tested['sample_20hz_exact']
@@ -3116,6 +3127,7 @@ def test_tuned_command_and_source(monkeypatch, capsys):
   assert 'import tensorrt' not in source and len(shlex.quote(source).encode()) < 130000
   for name in scope['NATIVE_PATHS']:
     assert scope['PairedUSB'].options(name, True) == dict(gap_ms=0, eager=True)
+    assert level5.PairedUSB.options(name, True, request=True) == dict(gap_ms=5, eager=True)
   with pytest.raises(ValueError, match='Conflicting'):
     level5.native_usb_source(tuned=True, folded=True)
 
@@ -3145,6 +3157,7 @@ def test_schedule_rejects_missing_or_inexact_scores(bad):
 def test_schedule_rechecks_fastest_exact_chain(monkeypatch, reload_drift):
   order = []
   def qualify(*args, schedule, targets):
+    assert args[1] == ('vision' if schedule[2] else 'baseline')
     order.append(schedule)
     i = level5.ARM_SCHEDULES.index(schedule)
     if i == 1 or (reload_drift and len(order) > len(level5.ARM_SCHEDULES)):
@@ -3155,11 +3168,11 @@ def test_schedule_rechecks_fastest_exact_chain(monkeypatch, reload_drift):
   monkeypatch.setattr(level5, 'qualify_chain', qualify)
   if reload_drift:
     with pytest.raises(ValueError, match='after reload'):
-      level5.tune_chain(None, [], None, {}, [], {}, [])
+      level5.tune_chain(None, 'baseline', None, {}, [], {}, [], 'vision')
     return
-  _, screen = level5.tune_chain(None, [], None, {}, [], {}, [])
+  _, screen = level5.tune_chain(None, 'baseline', None, {}, [], {}, [], 'vision')
   assert screen['scores'][1] == [24, 15, 0] and screen['scores'][4] == [24, 24, 4]
-  assert screen['schedule_index'] == 4 and order == [*level5.ARM_SCHEDULES, (4, True)]
+  assert screen['schedule_index'] == 4 and order == [*level5.ARM_SCHEDULES, (4, True, 0)]
 
 
 @pytest.mark.parametrize('seq', [1, 2])
@@ -3198,6 +3211,94 @@ def test_partial_copy_cannot_restart_shared_receive_deadline(monkeypatch):
   with pytest.raises(ValueError, match='expired'):
     pair.paired_receive(bytes(32), 9, 2, 5164, until=10.25)
   assert budgets == pytest.approx([.25, .15, .05])
+
+
+@pytest.mark.parametrize('raw', [b'{}', b'[]', b'0'*1025, b'invalid', b'[[24,24,NaN]]', b'[1,2]'])
+def test_reject_malformed_cpu_announcement(raw):
+  with pytest.raises(ValueError):
+    level5.read_schedule(raw)
+
+
+def test_outage_counters_are_optional():
+  import struct
+  raw = bytearray(104)
+  struct.pack_into('=8I', raw, 8, 206000, 1, 1448, 1448, 3, 0, 2, 1)
+  a = SimpleNamespace(sock=SimpleNamespace(getsockopt=lambda *args: raw), rx=SimpleNamespace(available=127))
+  assert level5.tcp_outage(SimpleNamespace(links=[a, None])) == [
+    dict(rto_us=206000, unacked=3, lost=2, retrans_out=1, buffered=127), None]
+
+
+@pytest.mark.parametrize('fault', ['late', 'drift'])
+def test_tuned_aborted_prefix_and_schedule(spec, monkeypatch, capsys, fault):
+  pytest.importorskip('zstandard')
+  import socket
+  import time
+  import numpy as np
+  from concurrent.futures import ThreadPoolExecutor
+  from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
+  from openpilot.tools.jetson.transport.base import LinkError
+  scope = {}
+  exec(level5.native_usb_source(tuned=True), scope)
+  monkeypatch.setattr(level5, 'FRAMES', 2)
+  scope['FRAMES'] = 2
+  for obj, name in ((ncm, 'JETSON_ADDR'), (ncm, 'COMMA_ADDR'), (probe, 'COMMA'), (probe, 'JETSON')):
+    monkeypatch.setattr(obj, name, '127.0.0.1')
+  for obj, name in ((ncm, 'require_usb_route'), (ncm, 'bind_device'), (probe, 'guard'), (probe, 'require_usb_route')):
+    monkeypatch.setattr(obj, name, lambda *args, **kwargs: None)
+  monkeypatch.setattr(level5, 'gadget_counts', lambda: {'tx_errors': 0})
+  monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 1)
+  scope['usb_interface'] = lambda: 'lo'
+  scores = [[24, 24, abs(i-9)+1] for i in range(12)]
+  calls = []
+  def serve():
+    frames = []
+    for i, key in enumerate(level5.TUNED_PATHS):
+      calls.append([])
+      def infer(image, packed, candidate=i):
+        n = len(calls[-1])
+        calls[-1].append(n)
+        assert packed[12] == n
+        out = np.zeros(2576, np.float16)
+        out[1064] = n+1
+        if candidate and n == 2:
+          if fault == 'late':
+            time.sleep(.7)
+          else:
+            out[0] = np.float16(-0.)  # numerically equal, different output bytes
+        return out
+      try:
+        with scope['usb_listener'](key, schedule=scores if i else None) as (peer, secret), scope['usb_decode']() as restore:
+          scope['usb_serve'](peer, secret, spec, infer, frames, restore)
+      except LinkError:
+        assert i == 1
+        return
+    pytest.fail('Expected disconnect before the third candidate feedback')
+
+  def client(mode, **options):
+    return level5.usb_exchange(reader, np.zeros((6, 128, 256), np.uint8), 10, native=True, tuned=True, bridge=True, balanced=True,
+                               paired=True, spaced=True)
+  monkeypatch.setattr(level5, 'client', client)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-native-tuned'])
+  r, w = os.pipe()
+  scope['USB_READY'] = w
+  with os.fdopen(r, 'rb') as stream, os.fdopen(w, 'wb'), ThreadPoolExecutor(max_workers=1) as worker:
+    reader = SimpleNamespace(stdout=stream)
+    task = worker.submit(serve)
+    assert level5.main() == 1
+    task.result(timeout=4)
+  report = json.loads(capsys.readouterr().out)
+  assert report['status'] == 'aborted' and not report['sample_20hz_exact'] and not report['usb_inference_measured']
+  assert ('expired' if fault == 'late' else 'drift at frame 2') in report['error']
+  assert calls == [list(range(5)), [0, 1, 2]]
+  assert report['threads']['native_tuned'] == [4, 2, 6, 2] and report['run_spin']
+  proof = report['partial']
+  assert proof['selection']['folded_casts'] == 46 and proof['selection']['scores'] == scores
+  assert proof['completed_paths']['native_control']['response_pair']['copies_verified'] == 4
+  assert proof['current']['matched'] == proof['current']['completed'] == 2 and proof['current']['last_frame'] == 1
+  assert proof['current']['usb0_delta']['tx_errors'] == 0
+  assert proof['current']['steady_ms']['total'] == [proof['current']['last_total_ms']]*3
+  assert proof['current']['steady_ms']['service'] == [proof['current']['last_service_ms']]*3
+  assert len(proof['current']['tcp_info']) == 2 and all(row['rto_us'] > 0 for row in proof['current']['tcp_info'])
 
 
 if __name__ == '__main__':
