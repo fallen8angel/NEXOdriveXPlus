@@ -3868,12 +3868,12 @@ class PairedUSB:
 
 class OpeningBlocks:
   """One lossless Zstd frame. Queue a complete first block before compressing the remaining rows."""
-  def __init__(self, raw, state, compressor, *, three_way=False):
+  def __init__(self, raw, state, compressor, *, three_way=False, early=False):
     import numpy as np
     import zlib
     import zstandard as zstd
     if three_way:
-      self.raster(raw, state, compressor)
+      self.raster(raw, state, compressor, early)
       return
     data = bytearray(raw[:IMAGE_SIZE//2])
     data.extend(state)
@@ -3891,7 +3891,7 @@ class OpeningBlocks:
     crc = zlib.crc32(state, zlib.crc32(raw))
     self.first = b'\x07'+crc.to_bytes(4, 'little')+self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
 
-  def raster(self, raw, state, workspace):
+  def raster(self, raw, state, workspace, early):
     """Keep adjacent luma samples together. Send the first rows before transforming chroma."""
     import numpy as np
     import zlib
@@ -3899,8 +3899,10 @@ class OpeningBlocks:
     data, codec = workspace
     source = np.frombuffer(raw, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
     y = np.frombuffer(data, np.uint8, 256*512).reshape(256, 512)
-    head = y[:136]
-    self.rows = y[136:]
+    # On a primed home link, let USB start while the rest of the luma is still being encoded.
+    cut = 96 if early else 136
+    head = y[:cut]
+    self.rows = y[cut:]
     self.source = source
     self.chroma = np.frombuffer(data, np.uint8, 2*128*256, y.size).reshape(2, 128, 256)
     data[IMAGE_SIZE//2:] = state
@@ -4131,6 +4133,7 @@ class StreamEncoder:
     self.matches = np.empty(IMAGE_SIZE//16, np.bool_)
     self.hits = 0
     self.opening = None
+    self.early = False
 
   def overlap_equal(self, pixels, previous):
     # uint8 rows have 254..256 columns. Compare eight bytes per flag, including
@@ -4169,7 +4172,7 @@ class StreamEncoder:
         if self.opening is None:
           self.prepare_opening()
         workspace, self.opening = self.opening, None
-        return OpeningBlocks(raw, state, workspace, three_way=True)
+        return OpeningBlocks(raw, state, workspace, three_way=True, early=self.early)
       return OpeningBlocks(raw, state, self.compressor.fast)
     data = bytearray(raw[:IMAGE_SIZE//2])
     data.extend(state if separate else raw[IMAGE_SIZE:])
@@ -4534,6 +4537,10 @@ def panel_session(snapshot):
   import base64
   from openpilot.tools.jetson.hud import hud_requested
   require(isinstance(snapshot, dict) and isinstance(snapshot.get('params'), dict), 'missing_snapshot')
+  if HOME_HUD:
+    gear = snapshot.get('gear_view') or {}
+    require(not gear.get('can_ok') and gear.get('gear') in (None, 'unknown')
+            and not (snapshot.get('alive') or {}).get('can'), 'Vehicle signal present during home simulation')
   params = snapshot['params']
   require(base64.b64decode(params.get('IsOnroad', ''), validate=True) in (b'0', b'False')
           and base64.b64decode(params.get('ClusterHudDebug', ''), validate=True) in (b'', b'0', b'False')
@@ -4580,9 +4587,37 @@ def panel_score(row, elapsed, exact):
 
 
 JETLINK_RENDERER = False
+HOME_HUD = False
 RENDERER_CODE = None
 RENDERER_AUTH = '/run/carrot-jetlink-xorg/Xauthority'
 RENDERER_BASELINE = 'db52a029e527326ae2e1bc7e1134578aad5120c3fc97499c593346f88f8195b3'
+
+
+def home_verdict(report):
+  """Strict detached result, independent of service status and driving approval."""
+  paths = report.get('paths', {})
+  recovery = paths.get('native_control', {}).get('recovery', {})
+  tuned = paths.get('native_tuned', {})
+  renderer = report.get('renderer_bench', {})
+  checks = dict(complete=report.get('status') == 'native_usb_measured' and report.get('frames') == 9001,
+                exact=tuned.get('sample_byte_identical') is True and report.get('previous_6001_identical') is True
+                      and report.get('previous_9001_identical') is True,
+                ai_20hz=tuned.get('sample_20hz_exact') is True,
+                sim_20fps=renderer.get('source') == 'cluster_sim_drive' and renderer.get('writes_20fps') is True
+                          and renderer.get('render_and_output_within_50ms') is True,
+                together=renderer.get('simultaneous_pass') is True,
+                recovery=recovery.get('before_237ms') is True and recovery.get('before_700ms') is True)
+  return dict(checks, passed=all(checks.values()))
+
+
+def validate_home_scene(row):
+  low, high = row['speed_range_centi_kph']
+  late, peak = row['late_total'], row['peak_ns']
+  encode, output = row['peak_encode_wait_ns'], row['peak_output_ns']
+  require(all(type(v) is int for v in (low, high, late, encode, output)) and 0 <= low < high < 40000
+          and 0 < max(encode, output) <= peak <= encode+output and min(encode, output) >= 0
+          and row['missed'] <= late <= row['writes'] and bool(late) == (row['peak_render_and_output_ns'] > 50_000_000),
+          'Invalid home HUD evidence')
 
 
 class RendererPacer:
@@ -4609,9 +4644,24 @@ def start_panel(scope):
   panel = scope.enter_context(diagnostic_hud())
   if JETLINK_RENDERER:
     require(isinstance(panel, RendererClock), f'Live renderer unavailable: {panel}')
-  label = 'live cluster 20 FPS' if JETLINK_RENDERER else 'diagnostic 20 FPS'
+  label = 'SIM driving 20 FPS' if HOME_HUD else 'live cluster 20 FPS' if JETLINK_RENDERER else 'diagnostic 20 FPS'
   print('NEXO HUD:', panel['state'] if isinstance(panel, dict) else label, file=sys.stderr, flush=True)
   return panel
+
+
+def home_renderer(base, draw, simulator, commands, evidence):
+  """Private display subclass. No synthetic events, parameters, gear samples or model inputs."""
+  class HomeCluster(base):
+    def render(self, state, signal_lights=None):
+      scene = simulator.update(commands.update(.05), .05)
+      require(scene.gear_text == 'D' and scene.lanes and not scene.onroad and 0 <= scene.speed_kph < 400,
+              'Invalid home simulation')
+      self.set_screen_mode(0)  # Local default 3D scene even if the device's saved view is navigation.
+      draw(self, scene)
+      self._draw_text('모의 주행  /  SIM', 960., 40., 30, (255, 185, 44), anchor='center')
+      evidence['seq'] += 1
+      evidence['speed'] = round(scene.speed_kph*100)
+  return HomeCluster
 
 
 def renderer_worker():
@@ -4641,8 +4691,19 @@ def renderer_worker():
   usb._set_cluster_hud_connected = lambda _: None
   # No operating status/connection markers from the experimental renderer.
   hud.atomic_json = lambda *args: None
+  if HOME_HUD:
+    # Capture the standard D scene before the live-specific gear dispatcher is installed.
+    import cluster_renderer
+    draw = cluster_renderer.ClusterUiRenderer.render
   hud.install_adapters(native=True)
   import main as cluster
+  evidence = dict(seq=0, speed=0)
+  if HOME_HUD:
+    from cluster_simulator import ClusterSimulator, RandomInputSource
+    simulator = ClusterSimulator()
+    simulator.speed_kph = 45.
+    cluster.ClusterUiRenderer = home_renderer(cluster.ClusterUiRenderer, draw, simulator, RandomInputSource(), evidence)
+    print('NEXO HUD: SIM only, no vehicle signals published', file=sys.stderr, flush=True)
   timing = hud.RENDER_TIMING
   render_times = {}
   def find(_):
@@ -4668,13 +4729,14 @@ def renderer_worker():
       require(self.fps == 20 and self.gop == 1, 'Unexpected renderer format')
       stamp = timing['capture_mono']
       before = timing.get('encoder_queue_skips', 0)
-      render_times[stamp] = round(timing['render_ms']*1e6)
+      render_times[stamp] = (round(timing['render_ms']*1e6), evidence['seq'], evidence['speed'])
       super().submit_rgba(*args, **kwargs)
       if timing.get('encoder_queue_skips', 0) != before:
         render_times.pop(stamp)
       require(len(render_times) <= 6, 'Unbounded renderer queue')
 
     def _hud_access_unit(self, raw):
+      encoded = time.monotonic_ns()
       check()
       with self._hud_lock:
         frame = self._hud_frames[0]
@@ -4685,8 +4747,11 @@ def renderer_worker():
       require(timing.get('output_final_chunk') is True and timing.get('last_encoded_mode') == 'vehicle'
               and frame['display_mode'] == 'vehicle' and done*1e-9 < frame['frame_expires_mono'], 'Missing fresh vehicle write')
       # No pixels or vehicle data cross the private receipt channel.
-      receipts.send(struct.pack('!QQQQ', round(frame['capture_mono']*1e9), done, timing.get('encoder_queue_skips', 0),
-                                render_times.pop(frame['capture_mono'])))
+      render, seq, speed = render_times.pop(frame['capture_mono'])
+      receipt = struct.pack('!QQQQ', round(frame['capture_mono']*1e9), done, timing.get('encoder_queue_skips', 0), render)
+      if HOME_HUD:
+        receipt += struct.pack('!QII', encoded, seq, speed)
+      receipts.send(receipt)
 
   cluster.time = RendererPacer()
   cluster.find_supported_usb_product = find
@@ -4695,7 +4760,7 @@ def renderer_worker():
   cluster.current_wall_clock_text = hud.hud_clock_text
   cluster.H264UsbPipeline = Pipeline
   sys.argv = ['nexo-renderer-bench', '--input', 'live', '--output', 'usb', '--fps', '20', '--usb-codec', 'h264',
-              '--usb-h264-backend', 'ffmpeg', '--usb-h264-ffmpeg-encoder', 'libx264', '--usb-h264-ffmpeg-threads', '1',
+              '--usb-h264-backend', 'ffmpeg', '--usb-h264-ffmpeg-encoder', 'libx264', '--usb-h264-ffmpeg-threads', '2' if HOME_HUD else '1',
               '--usb-h264-gop', '1', '--usb-h264-ffmpeg', '/usr/bin/ffmpeg']
   check()
   cluster.main(exit_on_error=False)
@@ -4719,30 +4784,46 @@ class RendererClock(PanelClock):
     self.channel, self.process = channel, process
     self.skips = 0
     self.peak_render = self.peak_total = 0
+    self.last_scene = self.peak_encoder = self.peak_output = self.late_total = 0
+    self.low, self.high = 40000, 0
 
   def check(self):
     import struct
     require(self.process.poll() is None, 'Renderer process exited')
     for _ in range(64):
       try:
-        data = self.channel.recv(33)
+        data = self.channel.recv(49)
       except BlockingIOError:
         break
-      require(len(data) == 32, 'Bad renderer receipt')
-      capture, done, skips, render = struct.unpack('!QQQQ', data)
+      require(len(data) == (48 if HOME_HUD else 32), 'Bad renderer receipt')
+      capture, done, skips, render = struct.unpack_from('!QQQQ', data)
+      if HOME_HUD:
+        encoded, seq, speed = struct.unpack_from('!QII', data, 32)
+        require(capture <= encoded <= done and seq == self.last_scene+1+skips-self.skips and speed < 40000,
+                'Unverified simulated driving scene')
+        self.last_scene = seq
       require(0 < capture <= done <= time.monotonic_ns() and skips >= self.skips and render < 500_000_000
               and (not self.rows or (self.rows[-1][0] < capture and self.rows[-1][1] < done)), 'Stale renderer receipt')
       if self.start is not None and self.start <= done and (self.end is None or done <= self.end):
         self.missing += skips-self.skips
         self.peak_render = max(self.peak_render, render)
         self.peak_total = max(self.peak_total, done-capture+render)
+        if HOME_HUD:
+          self.low, self.high = min(self.low, speed), max(self.high, speed)
+          self.peak_encoder = max(self.peak_encoder, encoded-capture)
+          self.peak_output = max(self.peak_output, done-encoded)
+          self.late_total += int(done-capture+render > 50_000_000)
       self.skips = skips
       self.rows.append((capture, done))
     require(self.rows and time.monotonic_ns()-self.rows[-1][1] < 250_000_000, 'Renderer stalled')
 
   def summary(self):
-    return dict(super().summary(), source='cluster_live_offroad', target_fps=20, clock='capture_to_last_chunk',
-                peak_render_ns=self.peak_render, peak_render_and_output_ns=self.peak_total)
+    row = dict(super().summary(), source='cluster_live_offroad', target_fps=20, clock='capture_to_last_chunk',
+               peak_render_ns=self.peak_render, peak_render_and_output_ns=self.peak_total)
+    if HOME_HUD:
+      row.update(source='cluster_sim_drive', speed_range_centi_kph=[self.low, self.high], late_total=self.late_total,
+                 peak_encode_wait_ns=self.peak_encoder, peak_output_ns=self.peak_output)
+    return row
 
 
 @contextmanager
@@ -5927,6 +6008,9 @@ def request_volume(link, sizes):
 def panel_idle(link, secret, kind, scheduled):
   """Use the absolute slot wait to verify stragglers. Never accept a response to an unsent request."""
   from openpilot.tools.jetson.transport.base import LinkTimeout
+  # Leave time for a second scheduler wake-up before the slot. Never send a frame early.
+  if HOME_HUD:
+    scheduled -= 3_000_000
   primary = 0
   replies, receipts = link.reply_count, link.receipts
   for _ in range(4):
@@ -5996,6 +6080,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     link.reserve_arrivals = {}
     late_transport = []
     windows = opening_windows(link)
+    if HOME_HUD:
+      encoder.early = all(w and w['mss']*w['cwnd'] >= 20480 for w in windows)
     peak_gap = (0, 0)
   split = middle and link.split_first
   if split:
@@ -6030,7 +6116,11 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
         idle_verified += link.drain_idle(secret, Msg.INFER_RESP, scheduled)
       left = scheduled - time.perf_counter_ns()
       if left > 0:
-        time.sleep(left*1e-9)
+        if accelerated and HOME_HUD and left > 6_000_000:
+          time.sleep((left-3_000_000)*1e-9)
+          left = scheduled-time.perf_counter_ns()
+        if left > 0:
+          time.sleep(left*1e-9)
     else:
       scheduled = time.perf_counter_ns()
     awake = time.perf_counter_ns()
@@ -8516,7 +8606,8 @@ def recovery_step(link, secret, seq, state, local):
     return local(seq, False)
   require(link is not None, 'No fresh replay connection')
   try:
-    data = usb_receive(link, secret, Msg.INFER_RESP, seq, 5164, timeout=.15)
+    # Fault injection only. Stop waiting after one missed slot in the home exercise.
+    data = usb_receive(link, secret, Msg.INFER_RESP, seq, 5164, timeout=.05 if HOME_HUD else .15)
     bridge_values(data)
   except (LinkError, ValueError) as exc:
     link.close()
@@ -8638,13 +8729,14 @@ def panel_recovery(expected, replay):
       usb_send(peer, secret, Msg.INFER_RESP, 4, bridge_reply(expected[3], 1, 0))
       require(recovery_step(client, secret, 4, state, None) == expected[3].tobytes() and state['active'], 'Fresh recovery link failed')
       extra.update(attempt_ms=attempts, prepared_cpu=True, rejoin_frame=3, rejoin_sha256=hashlib.sha256(expected[3].tobytes()).hexdigest())
-  return dict(scope='jetson_cpu_socketpair', deadline_ms=150, cooldown_ms=5000, delayed_ms=700, **extra,
+  return dict(scope='jetson_cpu_socketpair', deadline_ms=50 if HOME_HUD else 150, cooldown_ms=5000, delayed_ms=700, **extra,
               elapsed_ms=timings, same_frame_sha256=digest.hexdigest(), vehicle_fallback_verified=False)
 
 
 def verify_recovery(row, reference):
+  deadline = 50 if HOME_HUD else 150
   require(isinstance(row, dict) and row.get('scope') == 'jetson_cpu_socketpair'
-          and row.get('vehicle_fallback_verified') is False and row.get('deadline_ms') == 150
+          and row.get('vehicle_fallback_verified') is False and row.get('deadline_ms') == deadline
           and row.get('cooldown_ms') == 5000 and row.get('delayed_ms') == 700, 'Invalid recovery scope')
   times = row.get('elapsed_ms')
   cases = {'late', 'closed', 'stale', 'short', 'nan', 'auth'}
@@ -8656,11 +8748,13 @@ def verify_recovery(row, reference):
             'Invalid recovery delays')
     require(len(reference) >= 4 and row.get('prepared_cpu') is True and row.get('rejoin_frame') == 3
             and row.get('rejoin_sha256') == hashlib.sha256(reference[3]).hexdigest(), 'Invalid recovery rejoin')
-  require(isinstance(times, dict) and set(times) == cases and (not JETLINK_RENDERER or (valid_peak(times['late237']) and times['late237'] >= 150))
-          and all(valid_peak(v) and 0 < v < 5000 for v in times.values()) and times['late'] >= 150,
+  require(isinstance(times, dict) and set(times) == cases and (not JETLINK_RENDERER or (valid_peak(times['late237']) and times['late237'] >= deadline))
+          and all(valid_peak(v) and 0 < v < 5000 for v in times.values()) and times['late'] >= deadline,
           'Invalid recovery times')
   require(len(reference) >= 3 and len(reference[1]) == 5152
           and row.get('same_frame_sha256') == hashlib.sha256(reference[1]*len(times)).hexdigest(), 'Recovery reference drift')
+  if HOME_HUD:
+    row['before_237ms'] = max(times.values()) < 237
   return max(times.values()) < 700
 
 
@@ -8929,8 +9023,11 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
   if panel:
     from textwrap import indent
     preamble += f'SOAK_FRAMES = {SOAK_FRAMES}\nJETLINK_RENDERER = {JETLINK_RENDERER}\n'
+    preamble += f'HOME_HUD = {HOME_HUD}\n'
     if JETLINK_RENDERER:
-      entry = 'import os, sys, time\nfrom pathlib import Path\n'
+      entry = f'import os, sys, time\nfrom pathlib import Path\nHOME_HUD = {HOME_HUD}\n'
+      if HOME_HUD:
+        entry += inspect.getsource(home_renderer)
       entry += '\n'.join(inspect.getsource(f) for f in (require, panel_session, RendererPacer, renderer_worker)) + '\nrenderer_worker()\n'
       preamble += f'RENDERER_CODE = {entry!r}\nRENDERER_AUTH = {RENDERER_AUTH!r}\n'
     for name in ('PANEL_RISK_MS', 'PANEL_SERVICE_MS', 'PANEL_WARMUPS', 'PANEL_REQUEST_MS', 'PANEL_RESPONSE_MS'):
@@ -9201,11 +9298,14 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
         display = paths['native_tuned']['panel20']
         score = panel_score(display, data['steady_elapsed_s'], result['soak']['ai_20hz_exact'])
         if JETLINK_RENDERER:
-          require(display.get('source') == 'cluster_live_offroad' and display.get('target_fps') == 20
+          source = 'cluster_sim_drive' if HOME_HUD else 'cluster_live_offroad'
+          require(display.get('source') == source and display.get('target_fps') == 20
                   and display.get('clock') == 'capture_to_last_chunk' and score['state'] == 'measured', 'Missing live HUD receipts')
           render, total = display.get('peak_render_ns'), display.get('peak_render_and_output_ns')
           require(type(render) is int and type(total) is int and 0 < render <= total and display['peak_ns'] <= total <= render+display['peak_ns'],
                   'Invalid live HUD timing')
+          if HOME_HUD:
+            validate_home_scene(display)
           result['renderer_bench'] = dict(score, source=display['source'], service_verified=False, physical_hud_verified=False,
                                           render_and_output_within_50ms=total <= 50_000_000)
           result['renderer_bench']['simultaneous_pass'] = score['simultaneous_pass'] and total <= 50_000_000
@@ -9351,6 +9451,7 @@ def main():
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
   parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-jetlink-home-hud', action='store_true', help='Detached only. Marked simulated drive on the idle standby panel')
   modes.add_argument('--test-jetlink-live-hud', action='store_true', help='Detached only. Isolated live cluster renderer on idle standby panel')
   modes.add_argument('--test-jetlink-panel-endurance', action='store_true', help='Detached panel trial with 9000 steady slots and prefix verification')
   modes.add_argument('--test-jetlink-panel20', action='store_true', help='Detached only. Lend idle boot display to the 20 FPS diagnostic during soak')
@@ -9390,18 +9491,19 @@ def main():
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
-  global SOAK_FRAMES, JETLINK_RENDERER
-  if not (args.test_jetlink_panel_endurance or args.test_jetlink_live_hud):
+  global SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD
+  if not (args.test_jetlink_panel_endurance or args.test_jetlink_live_hud or args.test_jetlink_home_hud):
     return run_cli(args, parser)
-  previous = SOAK_FRAMES, JETLINK_RENDERER
+  previous = SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD
   try:
-    JETLINK_RENDERER = args.test_jetlink_live_hud
+    HOME_HUD = args.test_jetlink_home_hud
+    JETLINK_RENDERER = args.test_jetlink_live_hud or HOME_HUD
     args.test_jetlink_panel_endurance = True
     args.test_jetlink_panel20 = True
     SOAK_FRAMES = 9000
     return run_cli(args, parser)
   finally:
-    SOAK_FRAMES, JETLINK_RENDERER = previous
+    SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD = previous
 
 
 def run_cli(args, parser):
@@ -9564,7 +9666,9 @@ def run_cli(args, parser):
             usb = report.get('paths', {}).get('native_tuned', {}).get('usb', {})
             report['previous_6001_identical'] = usb.get('prefix_6001_sha256') == PANEL_BASELINE_SHA
             if JETLINK_RENDERER:
-              trial = 'jetlink_live_hud'
+              trial = 'jetlink_home_hud' if HOME_HUD else 'jetlink_live_hud'
+              if HOME_HUD:
+                report.update(simulated_drive=True, vehicle_data_published=False, hud_ffmpeg_threads=2)
               report['previous_9001_identical'] = usb.get('received_sha256') == RENDERER_BASELINE
               report.update(operating_service_changed=False, renderer_target_fps=20, prime_bytes_per_lane=12288)
           report['vehicle_fallback_verified'] = False
@@ -9600,6 +9704,10 @@ def run_cli(args, parser):
                 production_cache_published=False, live_camera=False,
                 usb_inference_measured=(compare == USB and report['status'] == 'usb_measured') or
                                        (compare == NATIVE_USB and report['status'] == 'native_usb_measured'))
+  if HOME_HUD:
+    report['home_bench'] = home_verdict(report)
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return int(not report['home_bench']['passed'])
   print(json.dumps(report, indent=2, allow_nan=False))
   expected = {NATIVE_USB: 'native_usb_measured', USB: 'usb_measured', CADENCE: 'cadence_measured', POOL: 'pooled_vision_measured',
               MAPPED: 'resident_lines_measured', RESIDENT: 'resident_measured',

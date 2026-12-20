@@ -5788,7 +5788,8 @@ def test_panel20_two_way_blackout_then_validate_every_copy(monkeypatch):
 
 
 @pytest.mark.parametrize('case', ['noise', 'edges', 'zero', 'changed_pixel', 'checksum', 'late', 'nonpanel'])
-def test_panel_raster_exact_and_isolated(monkeypatch, case):
+@pytest.mark.parametrize('early', [False, True])
+def test_panel_raster_exact_and_isolated(monkeypatch, case, early):
   import numpy as np
   import zstandard as zstd
   rng = np.random.default_rng(81)
@@ -5806,6 +5807,7 @@ def test_panel_raster_exact_and_isolated(monkeypatch, case):
   for k in ('JETLINK_PANEL', 'JETLINK_MIDDLE', 'USB_BALANCED'):
     monkeypatch.setattr(level5, k, True)
   enc = level5.StreamEncoder(level5.StripCompressor(zstd.ZstdCompressor(level=1), None))
+  enc.early = early
   enc.prepare_opening()
   blocks = enc.initial(raw, state, pipeline=True, three_way=True)
   if case == 'changed_pixel':
@@ -5813,6 +5815,7 @@ def test_panel_raster_exact_and_isolated(monkeypatch, case):
     packet = blocks
   else:
     assert blocks.first[0] == 8 and enc.opening is None
+    assert blocks.rows.shape == (160 if early else 120, 512)
     packet = blocks.first+blocks.finish()
   with level5.usb_decode(strips=True, reuse=True) as decode:
     if case == 'checksum':
@@ -6718,3 +6721,134 @@ def test_panel_live_renderer_preflight(monkeypatch, mode):
   else:
     with pytest.raises(ValueError):
       level5.renderer_preflight()
+
+
+@pytest.mark.parametrize('vehicle', [dict(gear_view=dict(gear='drive')), dict(gear_view=dict(gear='park')),
+                                     dict(gear_view=dict(can_ok=True)), dict(alive=dict(can=True))])
+def test_panel_home_vehicle_veto(monkeypatch, vehicle):
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  idle = panel20_idle()
+  assert level5.panel_session(idle) == idle['hud_ncm_session']
+  with pytest.raises(ValueError, match='Vehicle signal'):
+    level5.panel_session(dict(idle, **vehicle))
+  with pytest.raises(ValueError, match='display_requested'):
+    level5.panel_session(dict(idle, params=dict(IsOnroad='MQ==')))
+
+
+def test_panel_home_draw_only(monkeypatch):
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / 'selfdrive/carrot/cluster'))
+  from openpilot.selfdrive.carrot.cluster import cluster_simulator
+  scenes, labels, modes = [], [], []
+  class Renderer:
+    def _draw_text(self, text, *_args, **_kwargs):
+      labels.append(text)
+
+    def set_screen_mode(self, mode):
+      modes.append(mode)
+  evidence = dict(seq=0)
+  def draw(ui, state):
+    assert modes[-1] == 0
+    scenes.append(state)
+  ui = level5.home_renderer(Renderer, draw, cluster_simulator.ClusterSimulator(), cluster_simulator.RandomInputSource(), evidence)()
+  source = dict(onroad=False, gear='unknown')
+  for _ in range(160):
+    ui.render(source)
+  assert source == dict(onroad=False, gear='unknown') and not hasattr(Renderer, 'render')
+  assert len(scenes) == evidence['seq'] == 160 and labels == ['모의 주행  /  SIM']*160
+  assert all(not frame.onroad and frame.gear_text == 'D' and frame.lanes for frame in scenes)
+  assert evidence['speed'] > 0 and any(frame.left_signal for frame in scenes)
+
+
+@pytest.mark.parametrize('fault', ['ok', 'sequence', 'wrong_source', 'stuck', 'encode', 'range', 'late', 'peak'])
+def test_panel_home_scene_receipts(monkeypatch, fault):
+  import socket
+  import struct
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5.time, 'monotonic_ns', lambda: 1_000_000_000)
+  with ExitStack() as stack:
+    read, write = [stack.enter_context(sock) for sock in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)]
+    read.setblocking(False)
+    clock = level5.RendererClock(read, SimpleNamespace(poll=lambda: None))
+    clock.start, clock.end = 900_000_000, 1_000_000_000
+    for i in range(2):
+      at = clock.start + i*50_000_000
+      receipt = struct.pack('!QQQQ', at, at+20_000_000, 0, 9_000_000)
+      if fault != 'wrong_source':
+        receipt += struct.pack('!QII', at+(25_000_000 if fault == 'encode' else 12_000_000),
+                               1 if fault == 'sequence' else i+1, 5000 if fault == 'stuck' else 5000+i)
+      write.send(receipt)
+    if fault in ('sequence', 'wrong_source', 'encode'):
+      with pytest.raises(ValueError):
+        clock.check()
+      return
+    clock.check()
+    row = clock.summary()
+    assert row['source'] == 'cluster_sim_drive' and row['peak_output_ns'] == 8_000_000
+    assert row['peak_encode_wait_ns'] == 12_000_000 and row['late_total'] == 0
+    if fault == 'ok':
+      level5.validate_home_scene(row)
+      return
+    if fault == 'range':
+      row['speed_range_centi_kph'][0] = -1
+    if fault == 'late':
+      row['late_total'] = 1
+    if fault == 'peak':
+      row['peak_encode_wait_ns'] = 1
+    with pytest.raises(ValueError):
+      level5.validate_home_scene(row)
+
+
+@pytest.mark.parametrize('case', ['pass', 'delay', 'old', 'drift', 'renderer', 'abort', 'slow', 'wrong', 'offroad_view', 'partial'])
+def test_panel_home_cli(monkeypatch, capsys, case):
+  def trial(mode, **options):
+    assert mode == level5.NATIVE_USB and options['panel'] and level5.HOME_HUD and level5.JETLINK_RENDERER
+    assert level5.SOAK_FRAMES == 9000
+    if case == 'abort':
+      raise ValueError('Offroad lost')
+    usb = dict(prefix_6001_sha256='0'*64 if case == 'old' else level5.PANEL_BASELINE_SHA,
+               received_sha256='0'*64 if case == 'drift' else level5.RENDERER_BASELINE)
+    renderer = dict(source='cluster_live_offroad' if case == 'offroad_view' else 'cluster_sim_drive', writes_20fps=True,
+                    render_and_output_within_50ms=True, simultaneous_pass=case != 'renderer')
+    tuned = dict(usb=usb, sample_20hz_exact=case != 'slow', sample_byte_identical=case != 'wrong')
+    return dict(status='native_usb_measured', frames=9000 if case == 'partial' else 9001, renderer_bench=renderer,
+                paths=dict(native_control=dict(recovery=dict(before_700ms=True, before_237ms=case != 'delay')), native_tuned=tuned))
+  monkeypatch.setattr(level5, 'client', trial)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-home-hud'])
+  assert level5.main() == int(case != 'pass')
+  report = json.loads(capsys.readouterr().out)
+  assert report['home_bench']['passed'] is (case == 'pass')
+  assert report['simulated_drive'] and report['trial'] == 'jetlink_home_hud'
+  assert not any(report[k] for k in ('operating_service_changed', 'vehicle_data_published', 'driving_approved',
+                                      'physical_hud_verified', 'vehicle_fallback_verified', 'hud_concurrency_verified'))
+  assert not level5.HOME_HUD and not level5.JETLINK_RENDERER and level5.SOAK_FRAMES == 6000
+
+
+def test_panel_home_worker(monkeypatch):
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', True)
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  scope = {}
+  raw = level5.native_usb_source(tuned=True, stem=True, front_gpu=True, policy_gpu=True, bundle=True, middle=True,
+                                fused=True, soak=True, panel=True)
+  worker = level5.bundle_source(raw)
+  assert len(shlex.quote(worker).encode()) < 130000
+  exec(worker, scope)
+  code = scope['RENDERER_CODE']
+  compile(code, 'home', 'exec')
+  assert scope['HOME_HUD'] and 'HOME_HUD = True' in code and 'def home_renderer(' in code
+  assert 'ClusterSimulator()' in code and 'RandomInputSource()' in code and 'panel_session(read_snapshot())' in code
+  assert not any(word in code for word in ('systemctl', 'PubMaster', 'put_bool', 'setparam', 'IsOnroad ='))
+
+
+def test_panel_home_recovery_deadline(monkeypatch):
+  import numpy as np
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', True)
+  items = [np.full(2576, i, np.float16) for i in range(4)]
+  reference = [v.tobytes() for v in items]
+  row = level5.panel_recovery(items, lambda i, reset: items[i])
+  assert level5.verify_recovery(row, reference) and row['deadline_ms'] == 50
+  assert row['before_237ms'] and set(row['attempt_ms']) == {'late', 'late237'}
+  row['elapsed_ms']['late'] = 237
+  assert level5.verify_recovery(row, reference) and not row['before_237ms']
+  with pytest.raises(ValueError):
+    level5.verify_recovery(dict(row, deadline_ms=150), reference)
