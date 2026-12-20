@@ -4019,6 +4019,8 @@ def split_receive(links, secret, kind, maximum, deadline):
 def usb_send(link, secret, kind, seq, payload, *, timeout=1):
   if hasattr(link, 'paired_send'):
     return link.paired_send(secret, kind, seq, payload)
+  if tagged := getattr(link, 'send_tagged', None):
+    return tagged(secret, kind, seq, payload, timeout)
   link.send(kind, seq, (usb_tag(secret, kind, seq, payload), payload), timeout=timeout)
 
 
@@ -5926,6 +5928,9 @@ def usb_encode(raw, prior):
 
 # Limit a dual-stream outage to five periods. Keep the actual 50 ms pass criterion separate.
 OUTAGE_MS = 250
+# The last select can wake late. Leave time for up to three 0.8 ms partial
+# reads and scheduling. This never extends the frame or retimes recovery probes.
+HOME_ABORT_RESERVE_NS = 4_000_000
 RESCUE_WAIT_MS = 2
 
 
@@ -6051,7 +6056,8 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None, se
     if send_start is not None:
       evidence['write_cost'] = home_write_cost(send_start, written, cpu, queued)
     phase = 'reply'
-    reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=until, **options)
+    wait_until = until-HOME_ABORT_RESERVE_NS*1e-9 if HOME_HUD else until
+    reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=wait_until, **options)
     arrived = time.perf_counter_ns()
     if HOME_HUD and evidence is not None:
       evidence['reply_ns'] = arrived-written
@@ -6074,7 +6080,8 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None, se
     elapsed = (stopped-scheduled)*1e-6
     if HOME_HUD and evidence is not None:
       # Stop timing before TCP_INFO, formatting the error or unwinding the stack.
-      evidence.update(failed_phase=phase, stopped_ns=stopped, stopped_cpu_ns=time.thread_time_ns())
+      evidence.update(failed_phase=phase, stopped_ns=stopped, stopped_cpu_ns=time.thread_time_ns(),
+                      frame_to_abort_ns=stopped-scheduled, outage_overrun_ns=max(0, stopped-limit))
       if phase == 'reply':
         evidence['through_write_ns'] = written-scheduled
       fd = getattr(link, 'queue_fd', None)
@@ -6117,7 +6124,7 @@ def send_evidence(link, frame):
   """Keep lane-local write evidence even if the transport closed a partially written socket."""
   def observation(info):
     row = {key: info.get(key) for key in ('bytes_written', 'elapsed_s', 'budget_s', 'failed')}
-    row.update({k: info[k] for k in ('cpu_ns', 'sendmsg_ns', 'late_stage', 'overrun_ns') if k in info})
+    row.update({k: info[k] for k in ('cpu_ns', 'auth_ns', 'sendmsg_ns', 'late_stage', 'overrun_ns') if k in info})
     return row
 
   lanes = []
@@ -6208,19 +6215,27 @@ def verify_warmup(row, digest):
 
 def valid_home_reply_event(row, count, *, failed):
   keys = {'lane', 'seq', 'frame', 'bytes_written', 'wall_ns', 'budget_ns', 'cpu_ns', 'runqueue_ns', 'sendmsg_ns'}
-  if not isinstance(row, dict) or set(row) != (keys | {'stage'} if failed else keys):
+  if not isinstance(row, dict):
+    return False
+  if 'auth_ns' in row:
+    keys.add('auth_ns')
+  if set(row) != (keys | {'stage'} if failed else keys):
     return False
   for key in keys:
     if key == 'runqueue_ns' and row[key] is None:
       continue
     if type(row[key]) is not int or not 0 <= row[key] <= 2**63-1:
       return False
+  if row.get('auth_ns', 0) > row['wall_ns']:
+    return False
   if not (row['lane'] <= 2 and 1 <= row['seq'] <= 2*count+2 and row['frame'] <= count+1
           and (row['lane'] == 2 or row['frame'] == row['seq']-1) and row['bytes_written'] <= 8192
           and 0 < row['budget_ns'] <= 1_000_000_000):
     return False
   if not failed:
     return row['bytes_written'] > 0 and 10_000_000 < row['wall_ns'] <= row['budget_ns']
+  if row['stage'] == 'auth':
+    return 'auth_ns' in row and row['bytes_written'] == row['sendmsg_ns'] == 0 and row['wall_ns'] >= row['budget_ns']
   return row['stage'] == 'io' or (row['stage'] in ('framing', 'before_write', 'writable_wait', 'partial', 'complete', 'finish')
                                   and row['wall_ns'] >= row['budget_ns'])
 
@@ -6623,7 +6638,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
           after = resource.getrusage(resource.RUSAGE_THREAD)
           stopped = evidence.pop('stopped_ns', None)
           if stopped is not None:
-            link.fault_until_ns = scheduled+OUTAGE_MS*1_000_000
+            # Do not spend the stop margin waiting for an optional diagnostic.
+            link.fault_until_ns = scheduled+OUTAGE_MS*1_000_000-HOME_ABORT_RESERVE_NS
             split_at_error = home_queue_split(queue_start, queue_send, evidence.pop('stopped_queue_ns', None))
             if split_at_error:
               evidence.update(idle_to_send_runqueue_ns=split_at_error['idle_to_send_ns'],
@@ -8918,6 +8934,8 @@ def home_reply_event(lane, parts, queued):
   event = dict(lane=index, seq=seq, frame=frame, bytes_written=info['bytes_written'],
                wall_ns=round(info['elapsed_s']*1e9), budget_ns=round(info['budget_s']*1e9),
                cpu_ns=info['cpu_ns'], runqueue_ns=delta, sendmsg_ns=info.get('sendmsg_ns', 0))
+  if 'auth_ns' in info:
+    event['auth_ns'] = info['auth_ns']
   if not info['failed']:
     if event['wall_ns'] <= 10_000_000:
       return
@@ -8967,20 +8985,49 @@ def bench_tcp(sock):
       self.direct_reads += 1
       return n
 
-    def send(self, msg_type, seq, parts=(), flags=0, timeout=None):
-      if not HOME_HUD:
+    if HOME_HUD:
+      def send_tagged(self, secret, kind, seq, payload, timeout):
+        return self.send(kind, seq, (None, payload), timeout=timeout, tag_key=secret)
+
+    def send(self, msg_type, seq, parts=(), flags=0, timeout=None, *, tag_key=None):
+      if not HOME_HUD and tag_key is None:
         return super().send(msg_type, seq, parts, flags, timeout)
       started = time.monotonic()
       cpu = time.thread_time_ns()
-      self.write_end = started + (.5 if timeout is None else timeout)
-      self.write_stage = 'framing'
+      budget = .5 if timeout is None else timeout
+      self.write_end = started + budget
+      self.write_stage = 'before_write'
       fd = getattr(self, 'reply_fd', None)
       queued = home_runqueue_ns(fd) if fd is not None else None
+      auth_ns = None
       try:
+        if tag_key is not None:
+          # Do not restart the lane budget after authentication. A late intake
+          # must fail before usb_serve can run the model or advance feedback.
+          before = time.monotonic()
+          try:
+            if before >= self.write_end:
+              raise self.error_type('NCM send expired before authentication')
+            self.write_stage = 'auth'
+            parts = (usb_tag(tag_key, msg_type, seq, parts[1]), parts[1])
+            after = time.monotonic()
+            auth_ns = round((after-before)*1e9)
+            if after >= self.write_end:
+              raise self.error_type('NCM authentication finished after deadline')
+          except Exception:
+            if self.write_stage == 'auth' and auth_ns is None:
+              auth_ns = round((time.monotonic()-before)*1e9)
+            # The base sender has not initialized the record for this sequence.
+            self.last_send = dict(kind=int(msg_type), seq=seq, budget_s=budget, bytes_written=0, failed=True)
+            self.close()
+            raise
+        self.write_stage = 'framing'
         super().send(msg_type, seq, parts, flags, timeout)
       finally:
-        # The inherited sender closes on write exceptions. Include framing and
-        # final buffer advancement in the same budget, even on a full write.
+        # _write caps the inherited deadline. Account for final buffer
+        # advancement as well, even if all bytes reached the socket.
+        if auth_ns is not None:
+          self.last_send['auth_ns'] = auth_ns
         self.last_send['cpu_ns'] = time.thread_time_ns()-cpu
         finished = time.monotonic()
         self.last_send['elapsed_s'] = finished-started

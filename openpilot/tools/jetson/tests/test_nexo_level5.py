@@ -7463,6 +7463,43 @@ def test_home_receive_timeout_preserves_partial_frame_and_auth(monkeypatch):
       level5.usb_receive(b, b'other', Msg.INFER_RESP, 1, 4)
 
 
+@pytest.mark.parametrize('home, oversleep_ns, overrun_ns', [
+  (True, 368_512, 0), (True, 4_000_000, 0), (True, 6_000_000, 2_000_000), (False, 0, None),
+])
+def test_home_silent_pair_keeps_stop_margin(monkeypatch, home, oversleep_ns, overrun_ns):
+  scheduled = 10_000_000_000
+  now = [scheduled+2_185_313]
+  clock = SimpleNamespace(monotonic=lambda: now[0]*1e-9, perf_counter_ns=lambda: now[0], thread_time_ns=lambda: 0)
+  monkeypatch.setattr(level5, 'time', clock)
+  monkeypatch.setattr(level5, 'HOME_HUD', home)
+  waits = []
+  def silent(sockets, w, x, left):
+    assert len(sockets) == 2 and not waits
+    waits.append(round(left*1e9))
+    now[0] += waits[-1]+oversleep_ns
+    return [], [], []
+  monkeypatch.setattr(level5, 'select', SimpleNamespace(select=silent))
+
+  def send(*args, until):
+    assert until == pytest.approx(10.250)
+    now[0] = scheduled+5_456_278
+  link = level5.PairedUSB([SimpleNamespace(sock=object()) for _ in range(2)], 2)
+  link.paired_send = send
+  record = {}
+  with pytest.raises(ValueError, match='Paired USB receive expired'):
+    level5.bounded_exchange(link, b'k', 2, b'data', scheduled, evidence=record)
+  deadline = 246_000_000 if home else 250_000_000
+  assert waits == [deadline-5_456_278]
+  assert link.next_frame == 2 and not link.pending
+  if home:
+    assert record['frame_to_abort_ns'] == deadline+oversleep_ns
+    assert record['outage_overrun_ns'] == overrun_ns
+    assert record['through_write_ns'] == 5_456_278 and record['failed_phase'] == 'reply'
+    assert level5.home_reply_failure(None, lambda: pytest.fail('waited after abort'), scheduled+deadline) is None
+  else:
+    assert not record
+
+
 @pytest.mark.parametrize('stage', ['send', 'reply', 'late', 'normal'])
 def test_home_exchange_timing_stops_before_diagnostics(monkeypatch, stage):
   now = [0]
@@ -7497,6 +7534,8 @@ def test_home_exchange_timing_stops_before_diagnostics(monkeypatch, stage):
     level5.bounded_exchange(link, b'k', 2, b'data', 0, evidence=evidence)
   assert evidence['failed_phase'] == ('send' if stage == 'send' else 'reply')
   assert evidence['stopped_ns'] == now[0]-20_000_000
+  assert evidence['frame_to_abort_ns'] == evidence['stopped_ns']
+  assert evidence['outage_overrun_ns'] == (0 if stage == 'send' else 35_000_000)
   assert evidence['stopped_cpu_ns'] == evidence['stopped_ns']//2 and evidence['stopped_queue_ns'] == 13
   assert ('through_write_ns' in evidence) == (stage != 'send')
   assert ('reply_ns' in evidence) == (stage == 'late')
@@ -7623,7 +7662,8 @@ def test_home_write_deadline(monkeypatch, mode, written, stage, calls):
 
 
 @pytest.mark.parametrize('delay', [83_933_739, 237_000_000, 700_000_000])
-def test_home_send_late_lane_quarantined(monkeypatch, delay):
+@pytest.mark.parametrize('where', ['auth', 'complete'])
+def test_home_send_late_lane_quarantined(monkeypatch, delay, where):
   import socket
   import time
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
@@ -7635,8 +7675,17 @@ def test_home_send_late_lane_quarantined(monkeypatch, delay):
   monkeypatch.setattr(time, 'thread_time_ns', lambda: now[0]//100)
   monkeypatch.setattr(level5, 'home_runqueue_ns', lambda fd: now[0]//2)
 
+  original = level5.usb_tag
+  def delayed(*args):
+    tag = original(*args)
+    if where == 'auth' and args[2] == 2:
+      now[0] += delay
+    return tag
+  monkeypatch.setattr(level5, 'usb_tag', delayed)
+
   class Late(socket.socket):
     def sendmsg(self, parts):
+      assert where == 'complete'
       n = super().sendmsg(parts)
       now[0] += delay
       return n
@@ -7654,7 +7703,10 @@ def test_home_send_late_lane_quarantined(monkeypatch, delay):
       level5.bounded_exchange(pair, b'k', 2, b'data', 0, evidence=evidence, send_start=(0, 0, 0))
     assert evidence['failed_phase'] == 'send' and evidence['stopped_ns'] == delay
     assert evidence['write_cost'] == dict(cpu_ns=delay//100, wall_ns=delay, runqueue_ns=delay//2)
-    assert level5.send_evidence(pair, 1)['lanes'][1] is None and pair.next_frame == 2
+    record, unused = level5.send_evidence(pair, 1)['lanes']
+    assert unused is None and pair.next_frame == 2
+    assert record['auth_ns'] == (delay if where == 'auth' else 0)
+    assert record['late_stage'] == where and record['bytes_written'] == (0 if where == 'auth' else 68)
     assert failed.sock.fileno() == -1 and not level5.select.select([peer.sock], [], [], 0)[0]
     # Only a fresh stream can carry the next authenticated exchange.
     a, b = [level5.bench_tcp(stack.enter_context(s)) for s in socket.socketpair()]
@@ -7792,8 +7844,120 @@ def test_home_jetson_write_evidence(monkeypatch, mode, lane, frame):
     assert 'private' not in json.dumps(row)
 
 
+@pytest.mark.parametrize('tag_ms, write_ms, partial, stage, size', [
+  (4, 2, False, None, 68), (19, 0, False, None, 68),
+  (20, 0, False, 'auth', 0), (61.7, 0, False, 'auth', 0),
+  (237, 0, False, 'auth', 0), (700, 0, False, 'auth', 0),
+  (19, 2, True, 'partial', 3), (19, 2, False, 'complete', 68),
+])
+def test_home_jetson_intake_one_budget(monkeypatch, tag_ms, write_ms, partial, stage, size):
+  import socket
+  import time
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport.base import LinkError
+
+  now = [0]
+  original = level5.usb_tag
+  def delayed(*args):
+    tag = original(*args)
+    now[0] += round(tag_ms*1e6)
+    return tag
+
+  class Writer(socket.socket):
+    attempts = 0
+
+    def sendmsg(self, parts):
+      self.attempts += 1
+      now[0] += write_ms*1_000_000
+      return super().sendmsg([parts[0][:3]] if partial else parts)
+
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5, 'SOAK_FRAMES', 9000)
+  monkeypatch.setattr(level5, 'usb_tag', delayed)
+  monkeypatch.setattr(time, 'monotonic', lambda: now[0]*1e-9)
+  monkeypatch.setattr(time, 'perf_counter_ns', lambda: now[0])
+  monkeypatch.setattr(time, 'thread_time_ns', lambda: now[0]//4)
+  monkeypatch.setattr(level5, 'home_runqueue_ns', lambda fd: 1+now[0]//3)
+  with ExitStack() as stack:
+    r, w = os.pipe()
+    reader = stack.enter_context(os.fdopen(r, 'rb'))
+    stack.enter_context(os.fdopen(w, 'wb'))
+    monkeypatch.setattr(level5, 'USB_READY', w)
+    a, b = socket.socketpair()
+    peer = level5.bench_tcp(stack.enter_context(b))
+    lane = level5.bench_tcp(stack.enter_context(Writer(fileno=a.detach())))
+    lane.last_send = dict(seq=70, bytes_written=68, failed=False)
+    rx = SimpleNamespace(links=(SimpleNamespace(), SimpleNamespace()), reserve=lane, last_intake=69, count=9000,
+                         intake=True, receive_reserve=True, reply_count=2, receipts=68)
+    level5.watch_home_replies(rx, 12)
+    key = b'private'
+    if stage:
+      with pytest.raises(LinkError, match='deadline'):
+        level5.send_intake(rx, key, Msg.INFER_RESP, 70)
+      assert lane.sock.fileno() == -1 and len(peer.sock.recv(128)) == size
+      assert (rx.last_intake, rx.receipts, rx.reply_count) == (69, 68, 2)
+      event = level5.home_reply_failure(SimpleNamespace(stdout=reader), lambda: None, now[0]+1_000_000)
+      assert (event['lane'], event['frame'], event['seq'], event['stage']) == (2, 69, 71, stage)
+      assert event['auth_ns'] == round(tag_ms*1e6) and event['wall_ns'] == now[0]
+      assert event['cpu_ns'] == now[0]//4 and event['runqueue_ns'] == now[0]//3
+      assert event['sendmsg_ns'] == write_ms*1_000_000 and event['bytes_written'] == size
+    else:
+      assert level5.send_intake(rx, key, Msg.INFER_RESP, 70) is None
+      assert (rx.last_intake, rx.receipts, rx.reply_count) == (70, 69, 2)
+      monkeypatch.setattr(level5, 'usb_tag', original)
+      assert level5.usb_receive(peer, key+b'reserve', Msg.INFER_RESP, 71, 4) == (70).to_bytes(4, 'little')
+      assert not level5.select.select([reader], [], [], 0)[0]
+    assert lane.sock.attempts == int(size != 0)
+    assert lane.last_send['failed'] is bool(stage)
+    assert lane.last_send['budget_s'] == .02 and lane.last_send['elapsed_s'] == pytest.approx(now[0]*1e-9)
+
+
+def test_home_jetson_late_intake_blocks_feedback(monkeypatch):
+  import socket
+  import time
+  import numpy as np
+  from openpilot.tools.jetson.transport.base import LinkError
+
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', True)
+  worker = {}
+  exec(level5.bundle_source(level5.native_usb_source(tuned=True, stem=True, front_gpu=True, policy_gpu=True,
+                                                    bundle=True, middle=True, fused=True, soak=True, panel=True)), worker)
+  now = [0.]
+  monkeypatch.setattr(time, 'monotonic', lambda: now[0])
+  original = worker['usb_tag']
+  def late(*args):
+    tag = original(*args)
+    now[0] += .237
+    return tag
+
+  calls = []
+  image = bytes(level5.IMAGE_SIZE)
+  raw = image + level5.usb_controls(0, np.zeros(512, np.float32)).tobytes()
+  def restore(*_):
+    calls.append('restore')
+    return raw
+  def run(*_):
+    calls.append('inference')
+    return np.zeros(2576, np.float16)
+  spec = SimpleNamespace(warped_shape=(2, 6, 128, 256), output_slices={'hidden_state': slice(1064, 1576)})
+  worker.update(usb_count=lambda _: 1, USB_BRIDGE=False, usb_tag=late, usb_receive=lambda *_: b'request',
+                HudWindow=lambda: SimpleNamespace(observe=lambda: None))
+  a, b = socket.socketpair()
+  with a, b:
+    lane = worker['bench_tcp'](a)
+    link = SimpleNamespace(reserve=lane, primary_received=0., last_intake=0, count=1, intake=True, receive_reserve=True,
+                           reply_count=0, receipts=0, paired_send=lambda *_: calls.append('reply'))
+    with pytest.raises(LinkError, match='authentication'):
+      worker['usb_serve'](link, b'key', spec, run, [image, image], restore, delta_replies=True)
+    assert calls == ['restore', 'inference', 'reply']
+    assert link.receipts == link.last_intake == 0 and b.recv(128) == b''
+
+
 @pytest.mark.parametrize('change', [dict(lane=3), dict(frame=4), dict(seq=True), dict(bytes_written=-1), dict(wall_ns=19_000_000),
-                                    dict(stage='unknown'), dict(secret='unexpected'), dict(runqueue_ns=-5), dict(sendmsg_ns=1.5)])
+                                    dict(stage='unknown'), dict(secret='unexpected'), dict(runqueue_ns=-5), dict(sendmsg_ns=1.5),
+                                    dict(auth_ns=-1), dict(auth_ns=True), dict(auth_ns=23_000_001), dict(stage='auth'),
+                                    dict(stage='auth', auth_ns=21_000_000, bytes_written=1), dict(stage='auth', auth_ns=1, sendmsg_ns=1)])
 def test_home_jetson_fault_rejects_untrusted_fields(change):
   row = dict(lane=1, seq=4, frame=3, bytes_written=0, budget_ns=20_000_000, cpu_ns=1100, wall_ns=23_000_000,
              runqueue_ns=None, sendmsg_ns=0, stage='before_write')
