@@ -4658,6 +4658,10 @@ def validate_home_scene(row):
   require(isinstance(worst, list) and len(worst) == 4 and all(type(v) is int and v >= 0 for v in worst)
           and worst[0] > 0 and sum(worst[1:]) == row['peak_render_and_output_ns']
           and worst[1] <= row['peak_render_ns'] and worst[2] <= encode and worst[3] <= output, 'Invalid SIM stage timing')
+  write, peak_send = row.get('worst_scene_write'), row.get('peak_send_ns')
+  require(isinstance(write, dict) and type(peak_send) is int and type(write.get('send_ns')) is int
+          and type(write.get('send_bytes')) is int and write['send_bytes'] > 0
+          and 0 < write['send_ns'] <= min(worst[3], peak_send) and peak_send <= output, 'Invalid SIM write timing')
   require(all(type(v) is int for v in (low, high, late, encode, output)) and 0 <= low < high < 40000
           and 0 < max(encode, output) <= peak <= encode+output and min(encode, output) >= 0
           and row['missed'] <= late <= row['writes'] and bool(late) == (row['peak_render_and_output_ns'] > 50_000_000),
@@ -4734,9 +4738,12 @@ def home_nv12_pipeline(base):
   class NV12Pipeline(base):
     def _ffmpeg_command(self, ffmpeg, encoder, output_muxer):
       cmd = super()._ffmpeg_command(ffmpeg, encoder, output_muxer)
-      index = cmd.index('-pix_fmt')+1
-      require(cmd[index] == 'rgba' and index < cmd.index('-i'), 'Unexpected SIM encoder input')
-      cmd[index] = 'nv12'
+      formats = [i+1 for i, arg in enumerate(cmd) if arg == '-pix_fmt']
+      require(encoder == 'libx264' and len(formats) == 2 and formats[0] < cmd.index('-i') < formats[1] < len(cmd)
+              and [cmd[i] for i in formats] == ['rgba', 'yuv420p'], 'Unexpected SIM encoder layout')
+      # libx264 accepts interleaved UV directly. Keep the existing baseline H.264 stream.
+      for index in formats:
+        cmd[index] = 'nv12'
       return cmd
 
     def _write_all(self, fd, data, byte_count):
@@ -4838,8 +4845,16 @@ def renderer_worker():
         render_times.pop(stamp)
       require(len(render_times) <= 6, 'Unbounded renderer queue')
 
+    def _record_h264_send(self, source, byte_count, milliseconds):
+      # Reuse the pipeline's measurement around each display.send_h264_chunk call.
+      if HOME_HUD:
+        self._sim_send_ns += round(milliseconds*1e6)
+        self._sim_send_bytes += byte_count
+      super()._record_h264_send(source, byte_count, milliseconds)
+
     def _hud_access_unit(self, raw):
       encoded = time.monotonic_ns()
+      self._sim_send_ns = self._sim_send_bytes = 0
       check()
       with self._hud_lock:
         frame = self._hud_frames[0]
@@ -4853,7 +4868,7 @@ def renderer_worker():
       render, seq, speed = render_times.pop(frame['capture_mono'])
       receipt = struct.pack('!QQQQ', round(frame['capture_mono']*1e9), done, timing.get('encoder_queue_skips', 0), render)
       if HOME_HUD:
-        receipt += struct.pack('!QII', encoded, seq-1, speed)
+        receipt += struct.pack('!QIIQI', encoded, seq-1, speed, self._sim_send_ns, self._sim_send_bytes)
       receipts.send(receipt)
 
   cluster.time = RendererPacer()
@@ -4889,20 +4904,22 @@ class RendererClock(PanelClock):
     self.peak_render = self.peak_total = 0
     self.last_scene = self.peak_encoder = self.peak_output = self.late_total = 0
     self.low, self.high = 40000, 0
-    self.worst_stages = None
+    self.worst_stages = self.worst_write = None
+    self.peak_send = 0
 
   def check(self):
     import struct
     require(self.process.poll() is None, 'Renderer process exited')
     for _ in range(64):
       try:
-        data = self.channel.recv(49)
+        data = self.channel.recv(61)
       except BlockingIOError:
         break
-      require(len(data) == (48 if HOME_HUD else 32), 'Bad renderer receipt')
+      require(len(data) == (60 if HOME_HUD else 32), 'Bad renderer receipt')
       capture, done, skips, render = struct.unpack_from('!QQQQ', data)
       if HOME_HUD:
-        encoded, seq, speed = struct.unpack_from('!QII', data, 32)
+        encoded, seq, speed, send_ns, send_bytes = struct.unpack_from('!QIIQI', data, 32)
+        require(0 < send_ns <= done-encoded and send_bytes > 0, 'Invalid SIM panel write')
         require(capture <= encoded <= done and seq == self.last_scene+1+skips-self.skips and speed < 40000,
                 'Unverified simulated driving scene')
         self.last_scene = seq
@@ -4916,9 +4933,11 @@ class RendererClock(PanelClock):
           self.low, self.high = min(self.low, speed), max(self.high, speed)
           self.peak_encoder = max(self.peak_encoder, encoded-capture)
           self.peak_output = max(self.peak_output, done-encoded)
+          self.peak_send = max(self.peak_send, send_ns)
           self.late_total += int(done-capture+render > 50_000_000)
           if done-capture+render == self.peak_total:
             self.worst_stages = [seq, render, encoded-capture, done-encoded]
+            self.worst_write = dict(send_ns=send_ns, send_bytes=send_bytes)
       self.skips = skips
       self.rows.append((capture, done))
     require(self.rows and time.monotonic_ns()-self.rows[-1][1] < 250_000_000, 'Renderer stalled')
@@ -4929,7 +4948,8 @@ class RendererClock(PanelClock):
     if HOME_HUD:
       row.update(source='cluster_sim_drive', speed_range_centi_kph=[self.low, self.high], late_total=self.late_total,
                  peak_encode_wait_ns=self.peak_encoder, peak_output_ns=self.peak_output,
-                 worst_scene_render_encode_output_ns=self.worst_stages)
+                 worst_scene_render_encode_output_ns=self.worst_stages, worst_scene_write=self.worst_write,
+                 peak_send_ns=self.peak_send)
     return row
 
 
@@ -6115,30 +6135,12 @@ def request_volume(link, sizes):
               copies_over_mss=[sum(n > 2*m for n in sizes) for m in mss] if mss else None)
 
 
-@contextmanager
-def home_sender_window():
-  """Detached Comma only. Leave UI (0), pandad (3), isolated and offline cores alone."""
-  info = dict(mode='inherited')
-  previous = None
+def home_sender_status():
+  """Observe the inherited Comma mask without changing the scheduler."""
   try:
-    if platform.machine() == 'aarch64' and os.sched_getscheduler(0) == os.SCHED_OTHER:
-      mask = os.sched_getaffinity(0)
-      info['inherited'] = sorted(mask)
-      if mask == {0, 1, 2, 3}:
-        os.sched_setaffinity(0, {1, 2})
-        previous = mask
+    return dict(mode='inherited', active=sorted(os.sched_getaffinity(0)))
   except (AttributeError, OSError):
-    info['mode'] = 'unavailable'
-  try:
-    if previous is not None:
-      require(os.sched_getaffinity(0) == {1, 2}, 'Unexpected Comma sender affinity')
-      info.update(mode='offroad_pair', active=[1, 2])
-    yield info
-  finally:
-    if previous is not None:
-      os.sched_setaffinity(0, previous)
-      require(os.sched_getaffinity(0) == previous, 'Comma sender affinity not restored')
-      info['restored'] = True
+    return dict(mode='unavailable')
 
 
 def home_runqueue_ns():
@@ -6152,17 +6154,10 @@ def home_runqueue_ns():
   return None
 
 
-HOME_WAKE_NS = 500_000
-
-
 def home_wait(scheduled):
-  """Keep the same absolute release. Bound the final active wait to 1% of one 50 ms slot."""
-  left = scheduled-time.perf_counter_ns()
-  while left > HOME_WAKE_NS:
-    time.sleep((left-HOME_WAKE_NS)*1e-9)
-    left = scheduled-time.perf_counter_ns()
-  while time.perf_counter_ns() < scheduled:
-    pass
+  """Sleep to the original release without spinning or shifting the deadline."""
+  while (left := scheduled-time.perf_counter_ns()) > 0:
+    time.sleep(left*1e-9)
 
 
 def panel_idle(link, secret, kind, scheduled):
@@ -6648,7 +6643,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
         if panel:
           journal['phase'] = 'panel_warmup'
           if HOME_HUD:
-            journal['comma_sender'] = sockets.enter_context(home_sender_window())
+            journal['comma_sender'] = home_sender_status()
           warm = warm_candidate(link, secret, check)
           print(f'NEXO USB warm-up: {PANEL_WARMUPS} zero resets, max={max(warm["roundtrip_ms"]):.2f} ms', file=sys.stderr, flush=True)
           journal.update(phase='measured', warmup=warm)
@@ -8609,9 +8604,23 @@ def warm_candidate(link, secret, guard):
     elapsed = (time.monotonic()-start)*1000
     require(0 < elapsed <= OUTAGE_MS, 'Expired warm-up reply')
     durations.append(round(elapsed, 6))
+  report = dict(reset_frames=len(durations), output_sha256=digest, roundtrip_ms=durations)
   guard()
+  if HOME_HUD:
+    # Zeros scarcely exercise the match finder. Prime it locally without sending an
+    # eleventh request, accessing the photograph or carrying a dictionary across frames.
+    start = time.monotonic()
+    noise = np.random.default_rng(0).integers(0, 8, (6, 128, 256), dtype=np.uint8)
+    dummy = noise.tobytes()+noise[..., ::-1].tobytes()
+    block = encoder.initial(dummy, state, pipeline=True, three_way=True)
+    block.middle_block()
+    block.finish()
+    encoder.opening = workspace
+    report['local_codec_warmup_ms'] = round((time.monotonic()-start)*1000, 6)
+    require(0 < report['local_codec_warmup_ms'] <= OUTAGE_MS, 'Expired local codec warm-up')
+    guard()
   link.warm_encoder = encoder
-  return dict(reset_frames=len(durations), output_sha256=digest, roundtrip_ms=durations)
+  return report
 
 
 def serve_warmup(link, secret, restore, spec, session, gpu, run):
@@ -9851,7 +9860,7 @@ def run_cli(args, parser):
               if HOME_HUD:
                 report.update(simulated_drive=True, vehicle_data_published=False, hud_ffmpeg_threads=2,
                               hud_encoder_input='nv12', opening_luma_rows=[136, 48, 72], normal_reply_probe_ms=4,
-                              delayed_request_stagger_ms=1, opening_crc_lane=3, final_wait_us=HOME_WAKE_NS//1000)
+                              delayed_request_stagger_ms=1, opening_crc_lane=3, final_wait_us=0)
               report['previous_9001_identical'] = usb.get('received_sha256') == RENDERER_BASELINE
               report.update(operating_service_changed=False, renderer_target_fps=20, prime_bytes_per_lane=12288)
           report['vehicle_fallback_verified'] = False

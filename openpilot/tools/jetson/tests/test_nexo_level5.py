@@ -6303,7 +6303,10 @@ def test_seed_abort_before_send_and_reject_short():
       level5.panel_seed(b, b'key')
 
 
-def test_panel_reset_trip_then_first_real_frame(spec, monkeypatch):
+@pytest.mark.parametrize('home', [False, True])
+def test_panel_reset_trip_then_first_real_frame(spec, monkeypatch, home):
+  monkeypatch.setattr(level5, 'HOME_HUD', home)
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', home)
   from concurrent.futures import ThreadPoolExecutor
   import socket
   import time
@@ -6343,7 +6346,10 @@ def test_panel_reset_trip_then_first_real_frame(spec, monkeypatch):
     record = level5.warm_candidate(tx, key, lambda: checks.append(True))
     digest = worker.result(timeout=2)
     level5.verify_warmup(record, digest)
-    assert len(calls) == 10 and len(set(calls)) == 1 and len(checks) == 11 and resets == list(range(11))
+    assert ('local_codec_warmup_ms' in record) == home
+    if home:
+      assert 0 < record['local_codec_warmup_ms'] <= level5.OUTAGE_MS
+    assert len(calls) == 10 and len(set(calls)) == 1 and len(checks) == 11+home and resets == list(range(11))
     assert not gpu.middle.frames and not any((*session.durations, session.front_cpu, gpu.times, gpu.policy.times, gpu.bundle.times))
     assert tx.next_frame == rx.next_frame == 2 and not tx.pending and not rx.pending
     assert tx.last_aux_sent == rx.last_aux_sent == 0
@@ -6761,7 +6767,7 @@ def test_panel_home_draw_only(monkeypatch):
   assert evidence['speed'] > 0 and any(frame.left_signal for frame in scenes)
 
 
-@pytest.mark.parametrize('fault', ['ok', 'sequence', 'wrong_source', 'stuck', 'encode', 'range', 'late', 'peak'])
+@pytest.mark.parametrize('fault', ['ok', 'sequence', 'wrong_source', 'stuck', 'encode', 'range', 'late', 'peak', 'write', 'empty', 'drift', 'missing'])
 def test_panel_home_scene_receipts(monkeypatch, fault):
   import socket
   import struct
@@ -6776,10 +6782,11 @@ def test_panel_home_scene_receipts(monkeypatch, fault):
       at = clock.start + i*50_000_000
       receipt = struct.pack('!QQQQ', at, at+20_000_000, 0, 9_000_000)
       if fault != 'wrong_source':
-        receipt += struct.pack('!QII', at+(25_000_000 if fault == 'encode' else 12_000_000),
-                               1 if fault == 'sequence' else i+1, 5000 if fault == 'stuck' else 5000+i)
+        receipt += struct.pack('!QIIQI', at+(25_000_000 if fault == 'encode' else 12_000_000),
+                               1 if fault == 'sequence' else i+1, 5000 if fault == 'stuck' else 5000+i,
+                               8_000_001 if fault == 'write' else 5_000_000+i, 0 if fault == 'empty' else 23400+i)
       write.send(receipt)
-    if fault in ('sequence', 'wrong_source', 'encode'):
+    if fault in ('sequence', 'wrong_source', 'encode', 'write', 'empty'):
       with pytest.raises(ValueError):
         clock.check()
       return
@@ -6787,6 +6794,12 @@ def test_panel_home_scene_receipts(monkeypatch, fault):
     row = clock.summary()
     assert row['source'] == 'cluster_sim_drive' and row['peak_output_ns'] == 8_000_000
     assert row['peak_encode_wait_ns'] == 12_000_000 and row['late_total'] == 0
+    assert row['worst_scene_write'] == dict(send_ns=5_000_001, send_bytes=23401)
+    assert row['peak_send_ns'] == 5_000_001
+    if fault == 'drift':
+      row['peak_send_ns'] = 5_000_000
+    if fault == 'missing':
+      del row['worst_scene_write']
     if fault == 'ok':
       level5.validate_home_scene(row)
       return
@@ -6942,7 +6955,9 @@ def test_home_nv12_encoder_layout():
     def _write_all(self, fd, data, size):
       assert size == len(data) == 462*1920*3//2
   pipe = level5.home_nv12_pipeline(Pipeline)()
-  assert pipe._ffmpeg_command('ffmpeg', 'libx264', 'avi')[2:] == ['nv12', '-i', 'pipe:0', '-pix_fmt', 'yuv420p', '-g', '1']
+  assert pipe._ffmpeg_command('ffmpeg', 'libx264', 'avi')[2:] == ['nv12', '-i', 'pipe:0', '-pix_fmt', 'nv12', '-g', '1']
+  with pytest.raises(ValueError, match='encoder layout'):
+    pipe._ffmpeg_command('ffmpeg', 'other', 'avi')
   pipe._write_all(1, bytes(462*1920*3//2), 462*1920*4)
   with pytest.raises(ValueError, match='Incomplete'):
     pipe._write_all(1, b'x', 462*1920*4)
@@ -6962,38 +6977,17 @@ def test_home_copy_budget(monkeypatch, server, remaining, expected):
     assert link.FRONT_REPLY_MS == pytest.approx(2)
 
 
-@pytest.mark.parametrize('case', ['ok', 'abort', 'narrow', 'denied', 'other_arch', 'rt', 'changed', 'restore_fail'])
-def test_home_sender_private_affinity(monkeypatch, case):
-  initial = {0, 1} if case == 'narrow' else {0, 1, 2, 3}
-  changes = []
-  def change(tid, mask):
-    assert tid == 0
-    if case == 'denied':
-      raise PermissionError
-    changes.append(mask)
+@pytest.mark.parametrize('mask', [{0, 1, 2, 3}, {0}, {1, 2}, None])
+def test_home_sender_inherits_affinity(monkeypatch, mask):
   def read(tid):
     assert tid == 0
-    if (case == 'changed' and len(changes) == 1) or (case == 'restore_fail' and len(changes) == 2):
-      return {1}
-    return changes[-1] if changes else initial
-  monkeypatch.setattr(level5.platform, 'machine', lambda: 'x86_64' if case == 'other_arch' else 'aarch64')
-  monkeypatch.setattr(os, 'sched_getscheduler', lambda _: os.SCHED_FIFO if case == 'rt' else os.SCHED_OTHER)
-  monkeypatch.setattr(os, 'sched_setaffinity', change)
+    if mask is None:
+      raise PermissionError
+    return mask
+  monkeypatch.setattr(os, 'sched_setaffinity', lambda *_: pytest.fail('sender changed affinity'))
   monkeypatch.setattr(os, 'sched_getaffinity', read)
-  with ExitStack() as stack:
-    if case in ('changed', 'restore_fail'):
-      stack.enter_context(pytest.raises(ValueError, match='affinity'))
-    if case == 'abort':
-      stack.enter_context(pytest.raises(RuntimeError, match='lost'))
-    with level5.home_sender_window() as report:
-      if case == 'abort':
-        raise RuntimeError('Offroad lost')
-  if case in ('ok', 'abort', 'changed', 'restore_fail'):
-    assert changes == [{1, 2}, initial]
-    if case in ('ok', 'abort'):
-      assert report['restored'] and report['active'] == [1, 2]
-  else:
-    assert not changes and report['mode'] == ('unavailable' if case == 'denied' else 'inherited')
+  expected = dict(mode='unavailable') if mask is None else dict(mode='inherited', active=sorted(mask))
+  assert level5.home_sender_status() == expected
 
 
 @pytest.mark.parametrize('delay', [0, 18_133_619, -100_000])
@@ -7010,10 +7004,10 @@ def test_home_wake_preserves_target(monkeypatch, delay):
   monkeypatch.setattr(level5.time, 'perf_counter_ns', now)
   monkeypatch.setattr(level5.time, 'sleep', sleep)
   level5.home_wait(target)
-  assert sleeps[0] == target-10_000-500_000 and clock[0] >= target
+  assert sleeps[0] == target-10_000 and clock[0] >= target
   assert len(sleeps) == (2 if delay < 0 else 1)
   if delay > 0:
-    assert clock[0] >= target+delay-500_000
+    assert clock[0] >= target+delay
   level5.home_wait(target)
   assert len(sleeps) == (2 if delay < 0 else 1)
 
