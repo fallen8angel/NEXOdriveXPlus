@@ -4390,9 +4390,11 @@ def usb_runner(spec, session, gpu, key):
     validate_outputs(features, STAGE_SHAPES)
     args[tail_input(key)] = features[tap]
     return snapshot(session.run(args))
-  if not JETLINK_PANEL:
-    return run
+  return panel_history(run, queue, spec) if JETLINK_PANEL else run
 
+
+def panel_history(run, queue, spec):
+  import numpy as np
   # As in Carrot's StatefulQueues, discard recurrent history on a failed
   # step. This bench owns four PolicyQueues rings, not device state taps.
   # Never resume at the next frame with stale or silently zeroed history.
@@ -9367,7 +9369,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     # Ship the identical image generator without requiring the Comma tools package on Jetson.
     preamble += f'OUTAGE_MS = {OUTAGE_MS}\nJETLINK_PANEL = True\ndef panel_generator():\n  import numpy as np\n'
     preamble += indent(inspect.getsource(panel_generator()), '  ') + '  return photo_frame\n'
-    functions += (bench_tcp, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed, panel_reference, panel_cpu_trial, send_reference)
+    functions += (panel_history, bench_tcp, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed, panel_reference, panel_cpu_trial, send_reference)
     if HOME_HUD:
       functions += (home_output_token, home_reference_packet, home_reference_error, send_home_reference)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window, start_panel,
