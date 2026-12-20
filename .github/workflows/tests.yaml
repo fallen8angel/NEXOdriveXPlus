@@ -362,6 +362,13 @@ jobs:
         if: steps.scope.outputs.fast != 'true'
         with:
           submodules: true
+      - name: Pin the build runner's uv for the locked capnproto wheel
+        if: steps.scope.outputs.fast != 'true'
+        run: |
+          # uv 0.14 rejects capnproto 1.0.1's capnpc-c++ entry point.
+          # The pip distribution stays pinned across setup's optional self-update.
+          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/build-uv" uv==0.13.17
+          echo "$RUNNER_TEMP/build-uv/bin" >> "$GITHUB_PATH"
       - run: ./tools/op.sh setup
         if: steps.scope.outputs.fast != 'true'
       - name: Install optional Jetson test dependency
@@ -379,6 +386,9 @@ jobs:
         if: steps.scope.outputs.fast != 'true'
         id: build
         run: scons
+      - name: Test NEXO FE cruise button compatibility
+        if: steps.scope.outputs.fast != 'true'
+        run: PARAMS_ROOT="$RUNNER_TEMP/fe-test-params" python3 -m pytest -q --noconftest -o addopts= opendbc_repo/opendbc/car/hyundai/tests/test_nexo_ai_cruise.py
       - name: Test Hyundai forwarding timer safety hooks
         if: steps.scope.outputs.fast != 'true'
         run: pytest -q -ra -o addopts='' --confcutdir=opendbc_repo/opendbc/safety/tests opendbc_repo/opendbc/safety/tests/test_hyundai_forwarding_timer.py --junitxml=regression-safety.xml

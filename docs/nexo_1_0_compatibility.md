@@ -11,7 +11,7 @@ AI 연구 브랜치, 운영 버전, 모델, DM, 안전 로직, HUD, 7000 서버,
 | 저장소와 브랜치 | 확인한 커밋 | COMMA_VERSION | 콤마4의 AGNOS 기본값 |
 |---|---|---|---|
 | fallen8angel/NEXOdriveXPlus NEXO | fd2873d0 | 0.11.1 | 18.4 |
-| ajouatom/openpilot carrot-wip | db28363f | 0.11.1 | 20.8-carrot-bt1 |
+| ajouatom/openpilot carrot-wip | 5737c130 | 0.11.1 | 20.8-carrot-bt1 |
 | fallen8angel/openpilot_Carrot carrot-wip | 3b139fab | 0.11.1 | 20.8-carrot-bt1 |
 | fallen8angel/carrot-jetson main | d0dc96fa | 0.11.1 | Jetson 서버만 비교 |
 | fallen8angel/sunnypilot master | 5e47de5d | 1.0 | 20.8-sunnypilot.1 |
@@ -66,3 +66,22 @@ python3 -B openpilot/tools/nexo_upgrade/compat.py .. --check > /tmp/nexo-compat.
 비교기는 고정된 커밋의 선택된 코드만 확인합니다. 새 브랜치를 자동 승인하지 않습니다.
 실제 차기 이식 전에는 기준 SHA를 갱신하고 스키마, 장치별 OS와 복원, 벤치 추론과 HUD의 장시간 동시 동작,
 장애 복귀 및 FE 실차 안전 회귀를 각각 검증해야 합니다.
+
+## 모의 메시지 교차 해석
+
+`capnp` CLI가 있는 환경에서 `python3 -B openpilot/tools/nexo_upgrade/wire.py ..`로 실행합니다.
+각 저장소의 log, deprecated, custom 스키마에 공통으로 NEXO의 car.capnp를 연결합니다.
+차량 하위 모듈을 바꾸지 않고 이벤트 번호 차이만 분리해서 확인합니다. 값이나 이벤트가 달라지면 종료 코드 2입니다.
+
+NEXO에서 만든 3개 입력을 7개 소스에서 읽었습니다. modelV2.frameId 42는 모두 유지했습니다.
+carrotMan은 콤마 1.0과 1.0.1에서 customReserved0, 써니에서 selfdriveStateSP로 해석됐습니다.
+youtubeRoadEncodeIdx는 세 경우 모두 chestnutGpuState로 해석됐습니다. 21개 중 6개가 불일치합니다.
+이는 선택한 필드의 결과이며 전체 통신 규격과 차량 제어 동등성은 검증하지 않았습니다.
+
+최신 당근 5737c130의 parallax_wire.py는 8프레임 간격에 맞춰 연결 식별자에 grid8을 추가했습니다.
+db28363f의 이전 식별자를 재사용하면 안 됩니다. NEXO에서 이 모델을 활성화하지 않았습니다.
+
+빌드 시험은 AI 연구 브랜치의 189b47f415854b08714b8caea9b3c853532d5ee0에서 확인한
+uv 0.13.17 고정을 재사용합니다. uv 0.14가 기존 capnpc-c++ 진입점을 거부하기 때문입니다.
+넥쏘 버튼 시험의 모의 열거형과 GAP 매핑은 현행 car.capnp 및 현대 values.py와 맞췄습니다.
+차량 입력 처리나 안전 설정은 변경하지 않습니다.

@@ -7,12 +7,13 @@ from nexo_ai_cruise import NexoAICruiseStateManager, NexoExperimentalModeControl
 
 class ButtonType:
   unknown = 0
-  accelCruise = 1
-  decelCruise = 2
-  cancel = 3
+  accelCruise = 3
+  decelCruise = 4
+  cancel = 5
+  gapAdjustCruise = 11
 
 
-BUTTONS = {1: ButtonType.accelCruise, 2: ButtonType.decelCruise, 4: ButtonType.cancel}
+BUTTONS = {1: ButtonType.accelCruise, 2: ButtonType.decelCruise, 3: ButtonType.gapAdjustCruise, 4: ButtonType.cancel}
 
 
 @dataclass

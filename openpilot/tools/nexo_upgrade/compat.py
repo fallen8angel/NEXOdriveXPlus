@@ -17,7 +17,7 @@ FILES = {
   'hud': 'openpilot/tools/jetson/ncm_display.py', 'api': SERVER+'features/jetson.py',
   'updater': SERVER+'services/auto_update.py', 'system_update': 'openpilot/system/updated/updated.py',
   'platform': 'opendbc_repo/opendbc/car/hyundai/values.py', 'controller': 'opendbc_repo/opendbc/car/hyundai/carcontroller.py',
-  'queues': TRT+'queues.py', 'engine': TRT+'server/backends/trt/engine.py', 'license': 'LICENSE',
+  'parallax_wire': TRT+'parallax_wire.py', 'queues': TRT+'queues.py', 'engine': TRT+'server/backends/trt/engine.py', 'license': 'LICENSE',
   'additional_license': 'LICENSE.md', 'jetlink_license': 'third_party/jetlink/LICENSE',
 }
 PROCESSES = {'nexo_jetson_usb', 'nexo_jetlink_network', 'nexo_hud_ignition', 'nexo_jetson_ncm_hud'}
@@ -153,10 +153,10 @@ def evaluate(snapshots):
       or not base['nexo_fe'] or base['missing_processes'] or not base['usb_param'] or None in base['events'].values()
       or base['model_state']['run'] != ['bufs', 'transforms', 'inputs', 'prepare_only']
       or base['events']['107'] != 'carrotMan:Custom.CarrotMan' or base['events']['153'] != 'youtubeRoadEncodeIdx:EncodeIndex'
-      or any(not blob for key, blob in base['blobs'].items() if key not in ('additional_license', 'jetlink_license', 'engine', 'queues'))):
+      or any(not blob for key, blob in base['blobs'].items() if key not in ('additional_license', 'jetlink_license', 'engine', 'queues', 'parallax_wire'))):
     raise ValueError('Incomplete NEXO baseline')
   issues = {key: compare(base, row) for key, row in snapshots.items() if key not in ('nexo', 'jetson')}
-  issues['jetson_runtime'] = [key for key in ('queues', 'engine')
+  issues['jetson_runtime'] = [key for key in ('queues', 'engine', 'parallax_wire')
                               if snapshots['jetson']['blobs'][key] != snapshots['carrot']['blobs'][key]]
   # A slot can conflict between donors even if unused on NEXO.
   slot = {key: row['model_v2_27'] for key, row in snapshots.items() if row.get('model_v2_27')}
