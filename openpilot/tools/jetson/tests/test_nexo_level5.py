@@ -5467,10 +5467,10 @@ def test_panel20_cli_and_shipping(monkeypatch, capsys, result):
   scope = {}
   exec(level5.bundle_source(src), scope)
   assert scope['JETLINK_PANEL'] and scope['JETLINK_SOAK'] and scope['usb_count'](True) == 6000
-  assert scope['PairedUSB'].FRONT_REPLY_MS == 2 and scope['OUTAGE_MS'] == 250 and scope['PANEL_WARMUPS'] == 10
+  assert scope['PairedUSB'].FRONT_REPLY_MS == 6 and scope['OUTAGE_MS'] == 250 and scope['PANEL_WARMUPS'] == 10
   assert all(k in scope for k in ('diagnostic_hud', 'run_panel_clock', 'panel_session', 'panel_picture', 'PanelClock'))
   plain = level5.native_usb_source(**dict(options, panel=False))
-  for helper in ('diagnostic_hud', 'bench_tcp', 'serve_warmup', 'panel_seed', 'panel_cpu_trial', 'panel_reference', 'send_reference'):
+  for helper in ('diagnostic_hud', 'bench_tcp', 'panel_reply_window', 'serve_warmup', 'panel_seed', 'panel_cpu_trial', 'panel_reference', 'send_reference'):
     assert callable(scope[helper]) and f'def {helper}(' not in plain
   def trial(mode, **kw):
     assert mode == level5.NATIVE_USB and kw == options
@@ -5484,6 +5484,7 @@ def test_panel20_cli_and_shipping(monkeypatch, capsys, result):
   assert level5.main() == int(result != 'measured')
   data = json.loads(capsys.readouterr().out)
   assert data['diagnostic_only'] and data['trial'] == 'jetlink_panel20'
+  assert (data['front_reply_ms'], data['risk_front_reply_ms'], data['risk_service_ms']) == (6, 2, 23)
   assert data['request_gap_ms'] == dict(native_control=None, native_tuned=0) and data['candidate_ack_check_ms'] == 7
   assert data['outage_limit_ms'] == 250 and data['steady_frames'] == 6000
   assert not any(data[k] for k in ('physical_hud_verified', 'hud_concurrency_verified', 'driving_approved', 'production_cache_published'))
@@ -5807,7 +5808,7 @@ def test_panel_raster_exact_and_isolated(monkeypatch, case):
       assert decode(packet, b'') == raw+state
 
 
-@pytest.mark.parametrize('case', ['none', 'exact', 'short', 'wrong', 'missing', 'negative', 'duplicate', 'extra', 'overflow', 'ack'])
+@pytest.mark.parametrize('case', ['none', 'exact', 'short', 'wrong', 'missing', 'negative', 'duplicate', 'extra', 'overflow', 'ack', 'idle', 'wake', 'switch'])
 def test_panel_window_and_late_accounting(case):
   import struct
   import numpy as np
@@ -5823,10 +5824,11 @@ def test_panel_window_and_late_accounting(case):
   for i in range(1, 20):
     trace.append((1, 2, 3, 4, 10, (50_000_000 if case == 'none' else 50_000_000+i), i, i-1))
   lanes = [14480, 14481, 11000]
-  evidence = level5.panel_observations(trace, np.zeros((20, 6), dtype=np.int64), windows, lanes, 19)
+  evidence = level5.panel_observations(trace, np.zeros((20, 9), dtype=np.int64), windows, lanes, 19)
   assert evidence['above_initial_cwnd'] == [False, True, None]
   report = dict(misses=0 if case == 'none' else 19, trace=level5.bridge_trace(trace, 19, 18), panel_timing=evidence, first_lanes=lanes,
-                response_pair=dict(reply_rescues=1, receipts=19, reserve_ack_hints=20, reserve_quick_ack_supported=True))
+                idle_reserve_replies=1, idle_intake_receipts=0,
+                response_pair=dict(reply_rescues=1, reply_rescue_first=0, receipts=19, reserve_ack_hints=20, reserve_quick_ack_supported=True))
   level5.verify_panel_observations(report)
   if case == 'none':
     assert len(evidence['slots']) == 1 and evidence['omitted'] == 0
@@ -5849,6 +5851,12 @@ def test_panel_window_and_late_accounting(case):
     evidence['omitted'] = 0
   if case == 'ack':
     report['response_pair']['reserve_ack_hints'] = 19
+  if case == 'wake':
+    evidence['slots'][1]['prep_late_ns'] += 1
+  if case == 'switch':
+    evidence['slots'][1]['encode_preemptions'] += 1
+  if case == 'idle':
+    report['response_pair']['reply_rescue_first'] = 1
   if case == 'overflow':
     evidence['slots'][1]['probe_ns'] = 3
   with pytest.raises(ValueError):
@@ -6355,3 +6363,66 @@ def test_panel_warmup_aborts_before_live_stream(monkeypatch, fault):
     level5.warm_candidate(link, b'key', guard)
   assert len(tags) == len(set(tags)) == (2 if fault == 'drift' else 1)
   assert not hasattr(link, 'warm_encoder')
+
+
+def test_panel_reply_window_reverts_after_pressure():
+  link = SimpleNamespace(both_retrans=0)
+  for frame, (service, both, expected) in enumerate([(22_999_999, 0, 6), (23_000_000, 0, 2), (19, 0, 6),
+                                                     (23_000_000, 1, 2), (19, 1, 6), (19, 2, 2)], 1):
+    link.both_retrans = both
+    level5.panel_reply_window(link, frame, service)
+    assert link.FRONT_REPLY_MS == expected
+  assert link.reply_windows == dict(normal=3, slow_service=1, paired_retrans=2)
+  path = dict(reply_windows=link.reply_windows, request_pair=dict(both_retrans_intervals=2))
+  level5.verify_reply_windows(path, 6)
+  with pytest.raises(ValueError, match='window counts'):
+    level5.verify_reply_windows(path, 7)
+  path['request_pair']['both_retrans_intervals'] = 1
+  with pytest.raises(ValueError, match='window counts'):
+    level5.verify_reply_windows(path, 6)
+
+
+@pytest.mark.parametrize('case', ['copy', 'conflict', 'future', 'intake', 'future_intake', 'partial', 'deadline', 'end'])
+def test_panel_idle_verifies_old_frames_only(case):
+  import time
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [Link(stack.enter_context(s)) for _ in range(3) for s in socketpair()]
+    rx = level5.PairedUSB((b, d), 2, eager=True, reserve=f, duplex=True, recovery=True)
+    rx.three_way = rx.intake = True
+    key, kind = os.urandom(32), Msg.INFER_RESP
+    level5.usb_send(a, key+b'pair\x00', kind, 2, b'body')
+    assert level5.usb_receive(rx, key, kind, 2, 4) == b'body'
+    level5.usb_send(c, key+b'pair\x01', kind, 2, b'body')
+    frame = 3 if case.startswith('future') else 2
+    data = frame.to_bytes(4, 'little')+(b'' if case.endswith('intake') else b'bad' if case == 'conflict' else b'body')
+    if case == 'partial':
+      e.sock.sendall(b'J')
+    else:
+      level5.usb_send(e, key+b'reserve', kind, 1, b'end' if case == 'end' else data)
+    deadline = time.perf_counter_ns() + (0 if case == 'deadline' else 25_000_000)
+    if case in ('conflict', 'future', 'future_intake', 'end'):
+      with pytest.raises(ValueError, match='Conflicting reserve|Unsolicited idle|Early reserve'):
+        level5.panel_idle(rx, key, kind, deadline)
+      return
+    counts = level5.panel_idle(rx, key, kind, deadline)
+    assert rx.next_frame == 3 and rx.rescue_first == 0
+    if case in ('partial', 'deadline'):
+      assert counts == (0, 0, 0) and 2 in rx.pending and f.rx.available == int(case == 'partial')
+    else:
+      assert counts == (1, int(case == 'copy'), int(case == 'intake'))
+      assert not rx.pending and rx.next_rx == [3, 3]
+
+
+@pytest.mark.parametrize('rows', [60, 68])
+def test_panel_direct_luma_matches_interleaved_predictor(rows):
+  import numpy as np
+  source = np.random.default_rng(22).integers(0, 256, (6, rows, 256), dtype=np.uint8)
+  raster = source[:4].reshape(2, 2, rows, 256).transpose(2, 0, 3, 1).reshape(rows*2, 512)
+  expected = raster.copy()
+  expected[:, 1:] = raster[:, 1:]-raster[:, :-1]
+  actual = np.empty_like(expected)
+  level5.OpeningBlocks.luma(source, actual)
+  assert actual.tobytes() == expected.tobytes()

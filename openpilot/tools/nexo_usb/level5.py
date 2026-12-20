@@ -57,7 +57,8 @@ MIDDLE_RETRY_MS = 42
 MIDDLE_GRACE_MS = 4
 FUSED_SILENCE_MS = 36
 FUSED_RETRY_MS = 32
-PANEL_REPLY_MS = 2
+PANEL_RISK_MS = 2
+PANEL_SERVICE_MS = 23
 PANEL_WARMUPS = 10
 READ_POOL_WITH_SUDO = False
 RESIDENT_GRAPH = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
@@ -3357,7 +3358,7 @@ class PairedUSB:
   RESCUED_QUEUE_MS = 3
   QUEUE_CHECK_MS = 9
   RECHECK_MS = 16
-  FRONT_REPLY_MS = PANEL_REPLY_MS if JETLINK_PANEL else MIDDLE_REPLY_MS if JETLINK_MIDDLE else 4
+  FRONT_REPLY_MS = MIDDLE_REPLY_MS if JETLINK_MIDDLE else 4
   REPLY_CHECK_MS = 7
   RESCUED_CHECK_MS = 2
   LATE_CHECK_MS = 12
@@ -3898,26 +3899,38 @@ class OpeningBlocks:
     data, codec = workspace
     source = np.frombuffer(raw, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
     y = np.frombuffer(data, np.uint8, 256*512).reshape(256, 512)
-    # photo_planes stores the four luma phases in (row parity, column parity) order.
-    y.reshape(128, 2, 256, 2)[:] = source[:4].reshape(2, 2, 128, 256).transpose(2, 0, 3, 1)
     head = y[:136]
     self.rows = y[136:]
+    self.source = source
     self.chroma = np.frombuffer(data, np.uint8, 2*128*256, y.size).reshape(2, 128, 256)
-    self.chroma[:] = source[4:]
     data[IMAGE_SIZE//2:] = state
     self.tail = memoryview(data)[head.size:]
     self.ctx = codec.compressobj(size=len(data))
-    np.subtract(head[:, 1:], head[:, :-1], out=head[:, 1:])
+    self.luma(source[:, :len(head)//2], head)
     crc = zlib.crc32(state, zlib.crc32(raw))
     self.first = b'\x08'+crc.to_bytes(4, 'little')+self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
+
+  @staticmethod
+  def luma(source, target):
+    """Emit adjacent pixel differences directly from the four row/column parity planes."""
+    import numpy as np
+    for j in (0, 1):
+      a, b = source[j*2], source[j*2+1]
+      rows = target[j::2]
+      rows[:, 0] = a[:, 0]
+      np.subtract(b, a, out=rows[:, 1::2])
+      np.subtract(a[:, 1:], b[:, :-1], out=rows[:, 2::2])
 
   def finish(self):
     import numpy as np
     if hasattr(self, 'chroma'):
       uv = self.chroma
-      np.subtract(uv[:, :, 1:], uv[:, :, :-1], out=uv[:, :, 1:])
+      uv[:, :, 0] = self.source[4:, :, 0]
+      np.subtract(self.source[4:, :, 1:], self.source[4:, :, :-1], out=uv[:, :, 1:])
       np.subtract(uv[:, 1:], uv[:, :-1], out=uv[:, 1:])
-    np.subtract(self.rows[:, 1:], self.rows[:, :-1], out=self.rows[:, 1:])
+      self.luma(self.source[:, -len(self.rows)//2:], self.rows)
+    else:
+      np.subtract(self.rows[:, 1:], self.rows[:, :-1], out=self.rows[:, 1:])
     return self.ctx.compress(self.tail)+self.ctx.flush()
 
 
@@ -4727,6 +4740,21 @@ def send_intake(link, secret, kind, seq):
   link.last_intake = seq
 
 
+def panel_reply_window(link, frame, service_ns):
+  """Select the first queue probe, never a blind third write. Current TCP samples cover the preceding reply."""
+  if frame == 1:
+    link.reply_windows = dict(normal=0, slow_service=0, paired_retrans=0)
+    link.previous_both = 0
+  reason = 'normal'
+  if link.both_retrans > link.previous_both:
+    reason = 'paired_retrans'
+  elif service_ns >= PANEL_SERVICE_MS*1_000_000:
+    reason = 'slow_service'
+  link.previous_both = link.both_retrans
+  link.reply_windows[reason] += 1
+  link.FRONT_REPLY_MS = MIDDLE_REPLY_MS if reason == 'normal' else PANEL_RISK_MS
+
+
 def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False):
   import numpy as np
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
@@ -4769,6 +4797,8 @@ def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False):
       response = bridge_reply(actual, service_ns, tcp_retrans(link)-initial_tx, encoded=encoded)
     else:
       response = actual.astype(np.float32).tobytes()
+    if JETLINK_PANEL and i:
+      panel_reply_window(link, i, service_ns)
     usb_send(link, secret, Msg.INFER_RESP, i+1, response)
     # Exclude the deliberate second write delay from service, but never from the client deadline.
     durations.append((service_ns if USB_SPACED else time.perf_counter_ns()-start)*1e-6)
@@ -5472,11 +5502,13 @@ def panel_observations(trace, metrics, windows, first_lanes, last):
   slots = []
   for i in [0, *late[:16]]:
     wake, guard, write, service, exchange, total, tx, prev_rx = trace[i]
-    cpu, check, encode_cpu, payload, voluntary, forced = map(int, metrics[i])
+    cpu, check, encode_cpu, payload, voluntary, forced, prep_late, guard_switches, encode_switches = map(int, metrics[i])
     rx = trace[i+1][-1] if i+1 < len(trace) else last
     slots.append(dict(frame=i, total_ns=total, wake_ns=wake, guard_ns=guard, guard_cpu_ns=cpu,
                       probe_ns=check, encode_ns=total-wake-guard-exchange, encode_cpu_ns=encode_cpu,
                       send_ns=write, exchange_ns=exchange, service_ns=service,
+                      prep_late_ns=prep_late, wait_late_ns=wake-prep_late,
+                      guard_preemptions=guard_switches, encode_preemptions=encode_switches,
                       voluntary_switches=voluntary, involuntary_switches=forced,
                       comma_retrans=tx-(trace[i-1][-2] if i else 0), jetson_retrans=rx-prev_rx))
   return dict(slots=slots, omitted=max(0, len(late)-16), initial_tcp=windows,
@@ -5490,12 +5522,21 @@ def verify_warmup(row, digest):
           and all(valid_peak(t) and 0 < t <= OUTAGE_MS for t in row['roundtrip_ms']), 'Invalid reset warm-up')
 
 
+def verify_reply_windows(path, count):
+  windows = path.get('reply_windows')
+  require(isinstance(windows, dict) and set(windows) == {'normal', 'slow_service', 'paired_retrans'}
+          and all(type(n) is int and n >= 0 for n in windows.values()) and sum(windows.values()) == count
+          and windows['paired_retrans'] <= path['request_pair']['both_retrans_intervals'], 'Invalid reply window counts')
+
+
 def verify_panel_observations(data):
   pair = data['response_pair']
   hints = pair.get('reserve_ack_hints')
   received = pair['reply_rescues']+pair['receipts']
   require(type(hints) is int and 0 <= hints <= received and pair.get('reserve_quick_ack_supported') is (hints == received),
           'Invalid reserve ACK evidence')
+  for key, limit in (('idle_reserve_replies', pair['reply_rescues']-pair['reply_rescue_first']), ('idle_intake_receipts', pair['receipts'])):
+    require(type(data.get(key)) is int and 0 <= data[key] <= limit, 'Invalid idle receipt counts')
   report = data.get('panel_timing')
   require(isinstance(report, dict), 'Missing panel timing')
   slots, windows = report.get('slots'), report.get('initial_tcp')
@@ -5509,11 +5550,14 @@ def verify_panel_observations(data):
           and report['omitted'] == max(0, data['misses']-16), 'Incomplete panel timing')
   seen = set()
   for j, row in enumerate(slots):
-    fields = ('frame', 'wake_ns', 'guard_ns', 'guard_cpu_ns', 'probe_ns', 'encode_ns', 'encode_cpu_ns', 'send_ns', 'exchange_ns',
+    fields = ('prep_late_ns', 'wait_late_ns', 'guard_preemptions', 'encode_preemptions',
+              'frame', 'wake_ns', 'guard_ns', 'guard_cpu_ns', 'probe_ns', 'encode_ns', 'encode_cpu_ns', 'send_ns', 'exchange_ns',
               'service_ns', 'total_ns', 'voluntary_switches', 'involuntary_switches', 'comma_retrans', 'jetson_retrans')
     require(isinstance(row, dict) and all(type(row.get(k)) is int and row[k] >= 0 for k in fields), 'Invalid panel counters')
     i, total = row['frame'], row['total_ns']
     require((i == 0 if not j else 1 <= i <= SOAK_FRAMES and total > 50_000_000) and i not in seen
+            and row['prep_late_ns']+row['wait_late_ns'] == row['wake_ns']
+            and row['guard_preemptions']+row['encode_preemptions'] <= row['involuntary_switches']
             and total <= OUTAGE_MS*1_000_000 and row['probe_ns'] <= row['guard_ns']
             and 0 < row['service_ns'] <= row['exchange_ns'] and row['send_ns'] <= row['exchange_ns']
             and total == sum(row[k] for k in ('wake_ns', 'guard_ns', 'encode_ns', 'exchange_ns'))
@@ -5571,6 +5615,36 @@ def request_volume(link, sizes):
               copies_over_mss=[sum(n > 2*m for n in sizes) for m in mss] if mss else None)
 
 
+def panel_idle(link, secret, kind, scheduled):
+  """Use the absolute slot wait to verify stragglers. Never accept a response to an unsent request."""
+  from openpilot.tools.jetson.transport.base import LinkTimeout
+  primary = 0
+  replies, receipts = link.reply_count, link.receipts
+  for _ in range(4):
+    left = scheduled-time.perf_counter_ns()
+    if left <= 2_000_000:
+      break
+    sockets = [link.reserve.sock]
+    if link.pending:
+      sockets.append(link.links[link.next_rx.index(min(link.next_rx))].sock)
+    ready = select.select(sockets, [], [], left*1e-9)[0]
+    if not ready or scheduled-time.perf_counter_ns() <= 2_000_000:
+      break
+    if link.reserve.sock in ready:
+      seq = link.next_frame
+      try:
+        data = link.read_reserve(secret, kind, seq)
+      except LinkTimeout:
+        break  # Framing retains a partial message for the next normal receive.
+      require(data is None and link.last_intake < seq and not link.reserve_done, 'Unsolicited idle response')
+    if len(sockets) == 2 and sockets[1] in ready:
+      drained = link.drain_idle(secret, kind, scheduled)
+      primary += drained
+      if not drained:
+        break
+  return primary, link.reply_count-replies, link.receipts-receipts
+
+
 def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reuse_motion=False, hash_outputs=False, bounded=False,
                journal=None, reference=None, candidate=False, middle=False, soak=False):
   import numpy as np
@@ -5604,7 +5678,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     compressor.dense = None
     import resource
     # One fixed array instead of retaining a Python tuple and integer objects for every encode.
-    metrics = np.zeros((count+1, 6), dtype=np.int64)
+    metrics = np.zeros((count+1, 9), dtype=np.int64)
+    idle_responses = idle_receipts = 0
     link.reserve_arrivals = {}
     windows = opening_windows(link)
     peak_gap = (0, 0)
@@ -5628,7 +5703,14 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if bounded:
       image_digest.update(image)
     if i:
-      if bounded and link.pending:
+      if accelerated:
+        metrics[i, 6] = max(0, time.perf_counter_ns()-scheduled)
+      if accelerated and i > 1:
+        primary, auxiliary, receipts = panel_idle(link, secret, Msg.INFER_RESP, scheduled)
+        idle_verified += primary
+        idle_responses += auxiliary
+        idle_receipts += receipts
+      elif bounded and link.pending:
         idle_verified += link.drain_idle(secret, Msg.INFER_RESP, scheduled)
       left = scheduled - time.perf_counter_ns()
       if left > 0:
@@ -5644,6 +5726,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       guard_cpu = time.thread_time_ns()-guard_cpu
     start = time.perf_counter_ns()
     if accelerated:
+      guard_switches = resource.getrusage(resource.RUSAGE_THREAD).ru_nivcsw
       cpu_start = time.thread_time_ns()
     packed = usb_controls(i, hidden)
     if split and not i:
@@ -5666,6 +5749,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     sent = time.perf_counter_ns()
     if accelerated:
       encode_cpu = time.thread_time_ns()-cpu_start
+      metrics[i, 7:] = (guard_switches-before.ru_nivcsw, resource.getrusage(resource.RUSAGE_THREAD).ru_nivcsw-guard_switches)
     if journal is not None:
       journal['in_flight'] = dict(frame=i, wake_ms=round((awake-scheduled)*1e-6, 6), guard_ms=round((start-awake)*1e-6, 6),
                                   encode_ms=round((sent-start)*1e-6, 6), request_payload_bytes=None if isinstance(payload, OpeningBlocks) else len(payload))
@@ -5713,8 +5797,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     end = time.perf_counter_ns()
     if accelerated:
       after = resource.getrusage(resource.RUSAGE_THREAD)
-      metrics[i] = (guard_cpu, checked or 0, encode_cpu, len(payload) if i else 0,
-                    after.ru_nvcsw-before.ru_nvcsw, after.ru_nivcsw-before.ru_nivcsw)
+      metrics[i, :6] = (guard_cpu, checked or 0, encode_cpu, len(payload) if i else 0,
+                        after.ru_nvcsw-before.ru_nvcsw, after.ru_nivcsw-before.ru_nivcsw)
     if bounded:
       require(end-scheduled <= OUTAGE_MS*1000000, f'USB frame {i} expired during decode')
     if bridge:
@@ -5791,6 +5875,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       result['received_sha256'] = received.hexdigest()
     result['trace'] = bridge_trace(trace, int.from_bytes(receipt, 'little'), worst)
     if accelerated:
+      result.update(idle_reserve_replies=idle_responses, idle_intake_receipts=idle_receipts)
       result['panel_timing'] = panel_observations(trace, metrics, windows, first_lanes, int.from_bytes(receipt, 'little'))
     if bounded:
       # Each duration is local to one device. No synchronized clocks required.
@@ -8229,7 +8314,7 @@ def native_usb_trial(release, progress):
       records[key]['hud_window'] = link.hud_window
       if JETLINK_PANEL:
         panel_scope.close()
-        records[key]['warmup_sha256'] = warm_digest
+        records[key].update(warmup_sha256=warm_digest, reply_windows=link.reply_windows)
         records[key]['panel20'] = panel if isinstance(panel, dict) else panel.summary()
     if tuned:
       digest = hashlib.sha256()
@@ -8460,7 +8545,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     # Ship the identical image generator without requiring the Comma tools package on Jetson.
     preamble += f'OUTAGE_MS = {OUTAGE_MS}\nJETLINK_PANEL = True\ndef panel_generator():\n  import numpy as np\n'
     preamble += indent(inspect.getsource(panel_generator()), '  ') + '  return photo_frame\n'
-    functions += (bench_tcp, serve_warmup, panel_seed, panel_reference, panel_cpu_trial, send_reference)
+    functions += (bench_tcp, panel_reply_window, serve_warmup, panel_seed, panel_reference, panel_cpu_trial, send_reference)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
   if fused:
@@ -8480,7 +8565,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
   if bundle or not stem:
     return preamble + body
   # Leave kernel literals in the preamble intact. Keep older uncompressed SSH workers below MAX_ARG_STRLEN.
-  return preamble + '\n'.join(line for line in body.splitlines() if not line.lstrip().startswith('# ')) + '\n'
+  return preamble + '\n'.join(line for line in body.splitlines() if line.strip() and not line.lstrip().startswith('# ')) + '\n'
 
 
 def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False, late_gpu=False, policy_gpu=False,
@@ -8708,6 +8793,7 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
         data = timings['native_tuned']
         verify_warmup(data.get('warmup'), paths['native_tuned'].get('warmup_sha256'))
         verify_panel_observations(data)
+        verify_reply_windows(paths['native_tuned'], count)
         for side in (paths['native_tuned']['request_pair'], data['response_pair']):
           require(type(side.get('partial_deferred')) is int and 0 <= side['partial_deferred'] <= count-side['early_copies'],
                   'Invalid deferred copy count')
@@ -9051,7 +9137,8 @@ def main():
           trial = 'jetlink_panel20'
           report['vehicle_fallback_verified'] = False
           report['codec']['native_control'] = 'local_cpu_seed_fp16_reference'
-          report.update(diagnostic_only=True, front_reply_ms=PANEL_REPLY_MS, intake_after_send_ms=10, intake_latest_ms=20,
+          report.update(diagnostic_only=True, risk_front_reply_ms=PANEL_RISK_MS, risk_service_ms=PANEL_SERVICE_MS,
+                        intake_after_send_ms=10, intake_latest_ms=20,
                         request_gap_ms=dict(native_control=None, native_tuned=0),
                         candidate_ack_check_ms=COPY_GAP_MS+RESCUE_WAIT_MS, panel_before_fixed=True)
           report['codec']['native_tuned'] = 'triple_raster_fast_strips_xor_fp16'
