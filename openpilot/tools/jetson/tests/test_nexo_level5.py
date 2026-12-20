@@ -5832,7 +5832,7 @@ def test_panel_raster_exact_and_isolated(monkeypatch, case, early):
 
 
 @pytest.mark.parametrize('case', ['none', 'exact', 'short', 'wrong', 'missing', 'negative', 'duplicate', 'extra', 'overflow', 'ack', 'idle', 'wake',
-                                  'switch', 'stale', 'long_gap', 'no_probe'])
+                                  'switch', 'stale', 'long_gap', 'no_probe', 'sum', 'finish', 'reply'])
 def test_panel_window_and_late_accounting(case):
   import struct
   import numpy as np
@@ -5856,6 +5856,7 @@ def test_panel_window_and_late_accounting(case):
   report = dict(misses=0 if case == 'none' else 19, trace=level5.bridge_trace(trace, 19, 0 if case == 'none' else 18), panel_timing=evidence, first_lanes=lanes,
                 idle_reserve_replies=1, idle_intake_receipts=0,
                 response_pair=dict(reply_rescues=1, reply_rescue_first=0, receipts=19, reserve_ack_hints=20, reserve_quick_ack_supported=True))
+  evidence['slots'][0].update(reply_ns=6, finish_ns=1)
   level5.verify_panel_observations(report)
   if case == 'none':
     assert len(evidence['slots']) == 1 and evidence['omitted'] == 0
@@ -5890,6 +5891,10 @@ def test_panel_window_and_late_accounting(case):
     evidence['slots'][1]['encode_preemptions'] += 1
   if case == 'idle':
     report['response_pair']['reply_rescue_first'] = 1
+  if case == 'sum':
+    evidence['slots'][0]['finish_ns'] += 1
+  if case in ('finish', 'reply'):
+    evidence['slots'][0].pop(case+'_ns')
   if case == 'overflow':
     evidence['slots'][1]['probe_ns'] = 3
   with pytest.raises(ValueError):
@@ -7362,3 +7367,130 @@ def test_home_runqueue_preopened_split(monkeypatch):
   assert level5.home_runqueue_ns(8) is None
   for values in ((1, None, 3), (10, 9, 11), (0, 0, 0), (None, 4, 5), (4, 5, 3), (4, 5, None)):
     assert level5.home_queue_split(*values) is None
+
+
+@pytest.mark.parametrize('mode', ['ready', 'short', 'again', 'interrupt', 'closed', 'io_error', 'legacy'])
+def test_home_direct_receive_preserves_boundaries(monkeypatch, mode):
+  import socket
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport.base import LinkError
+
+  class Receiver(socket.socket):
+    calls = 0
+
+    def recv_into(self, dest, n):
+      self.calls += 1
+      if self.calls == 1:
+        if mode == 'short':
+          n = 3
+        if mode == 'again':
+          raise BlockingIOError
+        if mode == 'interrupt':
+          raise InterruptedError
+        if mode == 'io_error':
+          raise ConnectionResetError
+      return super().recv_into(dest, n)
+
+  monkeypatch.setattr(level5, 'HOME_HUD', mode != 'legacy')
+  with ExitStack() as stack:
+    left, right = socket.socketpair()
+    a = level5.bench_tcp(stack.enter_context(left))
+    b = level5.bench_tcp(stack.enter_context(Receiver(fileno=right.detach())))
+    if mode == 'closed':
+      a.sock.close()
+    else:
+      for seq in (1, 2):
+        level5.usb_send(a, b'key', Msg.INFER_RESP, seq, bytes([seq])*20)
+    if mode in ('closed', 'io_error'):
+      with pytest.raises(LinkError, match='disconnected|receive failed'):
+        level5.usb_receive(b, b'key', Msg.INFER_RESP, 1, 20)
+      return
+    for seq in (1, 2):
+      assert level5.usb_receive(b, b'key', Msg.INFER_RESP, seq, 20) == bytes([seq])*20
+    assert not b.sock.getblocking() and not b.rx.available
+    assert b.wait_reads == int(mode in ('again', 'interrupt'))
+    assert b.direct_reads == (0 if mode == 'legacy' else 4+int(mode == 'short')-b.wait_reads)
+
+
+@pytest.mark.parametrize('timeout,expected', [(None, None), (.02, .012), (.005, 0), (0, 0)])
+def test_home_receive_fallback_spends_one_deadline(monkeypatch, timeout, expected):
+  import socket
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  clock = iter((10., 10.008))
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
+  waits = []
+
+  def fallback(self, dest, left):
+    waits.append(left)
+    return 0
+
+  monkeypatch.setattr(JetlinkNcmTcpTransport, '_read_into', fallback)
+  left, right = socket.socketpair()
+  with left, right:
+    receiver = level5.bench_tcp(left)
+    assert receiver._read_into(memoryview(bytearray(8)), timeout) == 0
+    assert waits == ([] if expected == 0 else [None] if expected is None else [pytest.approx(expected)])
+    assert receiver.wait_reads == int(timeout != 0)
+
+
+def test_home_receive_timeout_preserves_partial_frame_and_auth(monkeypatch):
+  import socket
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport.base import LinkTimeout
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  with ExitStack() as stack:
+    a, relay, peer, b = [level5.bench_tcp(stack.enter_context(sock)) for _ in range(2) for sock in socket.socketpair()]
+    level5.usb_send(a, b'key', Msg.INFER_RESP, 1, b'body')
+    frame = relay.sock.recv(1024)
+    assert len(frame) == 68
+    peer.sock.sendall(frame[:7])
+    with pytest.raises(LinkTimeout):
+      level5.usb_receive(b, b'key', Msg.INFER_RESP, 1, 4, timeout=.005)
+    assert b.rx.available == 7 and b.wait_reads == 1
+    peer.sock.sendall(frame[7:])
+    assert level5.usb_receive(b, b'key', Msg.INFER_RESP, 1, 4) == b'body'
+    peer.sock.sendall(frame)
+    with pytest.raises(ValueError, match='authentication'):
+      level5.usb_receive(b, b'other', Msg.INFER_RESP, 1, 4)
+
+
+@pytest.mark.parametrize('stage', ['send', 'reply', 'late', 'normal'])
+def test_home_exchange_timing_stops_before_diagnostics(monkeypatch, stage):
+  now = [0]
+  clock = SimpleNamespace(monotonic=lambda: now[0]*1e-9, perf_counter_ns=lambda: now[0], thread_time_ns=lambda: now[0]//2)
+  monkeypatch.setattr(level5, 'time', clock)
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5, 'home_runqueue_ns', lambda fd: 13 if fd == 7 else None)
+
+  def send(*args, until):
+    now[0] = 3_000_000
+    if stage == 'send':
+      raise OSError('send failed')
+
+  def receive(*args, until):
+    now[0] = 26_000_000 if stage == 'normal' else 285_000_000
+    if stage == 'reply':
+      raise ValueError('expired')
+    return bytes(5164)
+
+  def counters(sock):
+    now[0] += 10_000_000
+    return 0
+
+  monkeypatch.setattr(level5, 'tcp_retrans', counters)
+  link = SimpleNamespace(paired_send=send, paired_receive=receive, lane_last=[0, 0], links=[None]*2, queue_fd=7)
+  evidence = {}
+  if stage == 'normal':
+    assert level5.bounded_exchange(link, b'k', 2, b'data', 0, evidence=evidence) == (3_000_000, bytes(5164))
+    assert evidence == dict(reply_ns=23_000_000)
+    return
+  with pytest.raises(ValueError, match='aborted'):
+    level5.bounded_exchange(link, b'k', 2, b'data', 0, evidence=evidence)
+  assert evidence['failed_phase'] == ('send' if stage == 'send' else 'reply')
+  assert evidence['stopped_ns'] == now[0]-20_000_000
+  assert evidence['stopped_cpu_ns'] == evidence['stopped_ns']//2 and evidence['stopped_queue_ns'] == 13
+  assert ('through_write_ns' in evidence) == (stage != 'send')
+  assert ('reply_ns' in evidence) == (stage == 'late')
+  if stage == 'late':
+    assert evidence['late_reply'] == dict(accepted=False, after_write_ns=282_000_000, overrun_ns=35_000_000)

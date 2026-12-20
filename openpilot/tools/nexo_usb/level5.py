@@ -5330,7 +5330,7 @@ def panel_copy_slot(link, seq, until):
     # A pending receipt or recovery must take priority. Only the authenticated reader can consume it.
     select.select([link.reserve.sock], [], [], remaining)
   if link.receive_reserve:
-    # Count the stagger against the first queue probe (4 ms in SIM, 6 ms otherwise).
+    # Count the stagger against the first queue probe (3 ms in SIM, 6 ms otherwise).
     elapsed = (time.monotonic()-start)*1000
     # In SIM only, inspect BOTH queues at +3ms. The existing full-queue and ACK gates still apply.
     link.FRONT_REPLY_MS = max(1 if HOME_HUD else PANEL_RISK_MS, (3 if HOME_HUD else MIDDLE_REPLY_MS)-elapsed)
@@ -6027,6 +6027,8 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None):
     phase = 'reply'
     reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=until, **options)
     arrived = time.perf_counter_ns()
+    if HOME_HUD and evidence is not None:
+      evidence['reply_ns'] = arrived-written
     if arrived > limit:
       if evidence is not None:
         # The authenticated full and XOR replies share a 12-byte timing header.
@@ -6042,7 +6044,16 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None):
       link.reserve_arrivals[seq-1] = round((time.monotonic()-link.request_started[1])*1000, 6)
     return written, reply
   except (ValueError, OSError) as exc:
-    elapsed = (time.perf_counter_ns()-scheduled)*1e-6
+    stopped = time.perf_counter_ns()
+    elapsed = (stopped-scheduled)*1e-6
+    if HOME_HUD and evidence is not None:
+      # Stop timing before TCP_INFO, formatting the error or unwinding the stack.
+      evidence.update(failed_phase=phase, stopped_ns=stopped, stopped_cpu_ns=time.thread_time_ns())
+      if phase == 'reply':
+        evidence['through_write_ns'] = written-scheduled
+      fd = getattr(link, 'queue_fd', None)
+      if fd is not None:
+        evidence['stopped_queue_ns'] = home_runqueue_ns(fd)
     # Local counters only. A missing response provides no Jetson-side service timing.
     delta = None
     if getattr(link, 'lane_last', None) is not None:
@@ -6205,6 +6216,9 @@ def verify_panel_observations(data):
             and 0 < row['service_ns'] <= row['exchange_ns'] and row['send_ns'] <= row['exchange_ns']
             and total == sum(row[k] for k in ('wake_ns', 'guard_ns', 'encode_ns', 'exchange_ns'))
             and (j <= 1 or total <= ordered[j-1]['total_ns']), 'Inconsistent panel timing')
+    if 'reply_ns' in row or 'finish_ns' in row:
+      require(all(type(row.get(k)) is int and row[k] >= 0 for k in ('reply_ns', 'finish_ns'))
+              and row['send_ns']+row['reply_ns']+row['finish_ns'] == row['exchange_ns'], 'Invalid reply breakdown')
     if 0 < j < len(slots):
       event = row.get('transport')
       require(isinstance(event, dict) and event.get('frame') == i and event.get('total_ns') == total
@@ -6507,8 +6521,14 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       except (ValueError, OSError, RuntimeError):
         if evidence is not None:
           after = resource.getrusage(resource.RUSAGE_THREAD)
-          evidence.update(exchange_wall_ns=time.perf_counter_ns()-sent,
-                          exchange_cpu_ns=time.thread_time_ns()-cpu_start-encode_cpu,
+          stopped = evidence.pop('stopped_ns', None)
+          if stopped is not None:
+            split_at_error = home_queue_split(queue_start, queue_send, evidence.pop('stopped_queue_ns', None))
+            if split_at_error:
+              evidence.update(idle_to_send_runqueue_ns=split_at_error['idle_to_send_ns'],
+                              send_to_abort_runqueue_ns=split_at_error['send_to_reply_ns'])
+          evidence.update(exchange_wall_ns=(stopped if stopped is not None else time.perf_counter_ns())-sent,
+                          exchange_cpu_ns=(evidence.pop('stopped_cpu_ns') if stopped is not None else time.thread_time_ns())-cpu_start-encode_cpu,
                           frame_voluntary_switches=after.ru_nvcsw-before.ru_nvcsw,
                           frame_involuntary_switches=after.ru_nivcsw-before.ru_nivcsw)
         raise
@@ -6548,7 +6568,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       if HOME_HUD and (not i or end-scheduled >= 45_000_000):
         queue_end = home_runqueue_ns(queue_fd)
         total = queue_end-queue_start if queue_start is not None and queue_end is not None and queue_end > queue_start else None
-        runqueue[i] = (total, home_queue_split(queue_start, queue_send, queue_end))
+        # The receive interval includes remote service. It is not a USB-only measurement.
+        reply_ns = evidence.get('reply_ns') if evidence is not None else None
+        runqueue[i] = (total, home_queue_split(queue_start, queue_send, queue_end), reply_ns)
       if i == 6000 and received is not None:
         prefix = received.copy().hexdigest()
       metrics[i, :6] = (guard_cpu, checked or 0, encode_cpu, len(payload) if i else 0,
@@ -6642,8 +6664,12 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
         result['prefix_6001_sha256'] = prefix
       result['panel_timing'] = panel_observations(trace, metrics, windows, first_lanes, int.from_bytes(receipt, 'little'))
       if HOME_HUD:
+        result['recv_into'] = home_read_counts(link)
         for slot in result['panel_timing']['slots'] + result['panel_timing']['tight_slots']:
-          slot['idle_through_reply_runqueue_ns'], slot['runqueue_split'] = runqueue.get(slot['frame'], (None, None))
+          slot['idle_through_reply_runqueue_ns'], slot['runqueue_split'], reply_ns = runqueue[slot['frame']]
+          if reply_ns is not None:
+            slot['reply_ns'] = reply_ns
+            slot['finish_ns'] = slot['exchange_ns']-slot['send_ns']-reply_ns
           slot['sender_gaps_ns'] = home_sender_gaps(slot)
       for slot, event in zip(result['panel_timing']['slots'][1:], late_transport, strict=True):
         require(event['frame'] == slot['frame'] and event['total_ns'] == slot['total_ns'], 'Changed late frame')
@@ -8746,11 +8772,35 @@ def panel_gc_window():
 
 
 def bench_tcp(sock):
-  """Use Carrot's sendmsg path on private nonblocking sockets. Preserve the original deadline on backpressure."""
+  """Carrot-style direct I/O confined to private, nonblocking bench sockets."""
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
 
   class Direct(JetlinkNcmTcpTransport):
     direct_writes = wait_writes = 0
+    direct_reads = wait_reads = 0
+
+    def _read_into(self, dest, timeout):
+      # The lane selector has usually observed a readable socket. Read only
+      # the missing bytes requested by _fill, including after a partial header.
+      if not HOME_HUD or self.sock.getblocking():
+        return super()._read_into(dest, timeout)
+      end = None if timeout is None else time.monotonic()+timeout
+      if timeout is not None and timeout <= 0:
+        return 0
+      try:
+        n = self.sock.recv_into(dest, dest.nbytes)
+      except (BlockingIOError, InterruptedError):
+        self.wait_reads += 1
+        left = None if end is None else end-time.monotonic()
+        if left is not None and left <= 0:
+          return 0
+        return super()._read_into(dest, left)
+      except (OSError, ValueError) as exc:
+        raise self.error_type(f'NCM receive failed: {exc}') from exc
+      if not n:
+        raise self.error_type('NCM peer disconnected')
+      self.direct_reads += 1
+      return n
 
     def _write(self, bufs):
       if hasattr(self.sock, 'sendmsg') and not self.sock.getblocking():
@@ -8769,6 +8819,19 @@ def bench_tcp(sock):
       return super()._write(bufs)
 
   return Direct(sock)
+
+
+def panel_statistics(link, panel, warm_digest):
+  stats = dict(warmup_sha256=warm_digest, reply_windows=link.reply_windows,
+               panel20=panel if isinstance(panel, dict) else panel.summary())
+  if HOME_HUD:
+    stats['recv_into'] = home_read_counts(link)
+  return stats
+
+
+def home_read_counts(link):
+  # Counts include warm-up. These are read calls, not packets or delivered frames.
+  return [dict(direct=lane.direct_reads, fallback=lane.wait_reads) for lane in (*link.links, link.reserve)]
 
 
 def prepare_home_codec(guard):
@@ -9311,8 +9374,7 @@ def native_usb_trial(release, progress):
       records[key]['hud_window'] = link.hud_window
       if JETLINK_PANEL:
         panel_scope.close()
-        records[key].update(warmup_sha256=warm_digest, reply_windows=link.reply_windows)
-        records[key]['panel20'] = panel if isinstance(panel, dict) else panel.summary()
+        records[key].update(panel_statistics(link, panel, warm_digest))
     if tuned:
       digest = hashlib.sha256()
       for image in frames:
@@ -9547,9 +9609,9 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     # Ship the identical image generator without requiring the Comma tools package on Jetson.
     preamble += f'OUTAGE_MS = {OUTAGE_MS}\nJETLINK_PANEL = True\ndef panel_generator():\n  import numpy as np\n'
     preamble += indent(inspect.getsource(panel_generator()), '  ') + '  return photo_frame\n'
-    functions += (panel_history, bench_tcp, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed, panel_reference, panel_cpu_trial, send_reference)
+    functions += (panel_history, bench_tcp, panel_statistics, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed, panel_reference, panel_cpu_trial, send_reference)
     if HOME_HUD:
-      functions += (home_output_token, home_reference_packet, home_reference_error, send_home_reference)
+      functions += (home_output_token, home_reference_packet, home_reference_error, send_home_reference, home_read_counts)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window, start_panel,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
     if JETLINK_RENDERER:
