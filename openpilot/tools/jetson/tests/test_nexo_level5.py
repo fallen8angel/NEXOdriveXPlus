@@ -5481,7 +5481,7 @@ def test_panel20_cli_and_shipping(monkeypatch, capsys, result):
   assert level5.main() == int(result != 'measured')
   data = json.loads(capsys.readouterr().out)
   assert data['diagnostic_only'] and data['trial'] == 'jetlink_panel20'
-  assert data['request_gap_ms'] == dict(native_control=5, native_tuned=0) and data['candidate_ack_check_ms'] == 7
+  assert data['request_gap_ms'] == dict(native_control=None, native_tuned=0) and data['candidate_ack_check_ms'] == 7
   assert data['outage_limit_ms'] == 250 and data['steady_frames'] == 6000
   assert not any(data[k] for k in ('physical_hud_verified', 'hud_concurrency_verified', 'driving_approved', 'production_cache_published'))
 
@@ -5713,6 +5713,8 @@ def test_panel20_all_lanes_silent(monkeypatch):
       level5.bounded_exchange(tx, bytes(32), 2, b'input', level5.time.perf_counter_ns())
     assert tx.rescue_count == 1 and tx.next_frame == 2
     assert len(tx.last_probe['stalls']) == 2
+    for sample in tx.last_probe['stalls']:
+      assert sample['reserve_tcp_info'] == {'unacked': 1} and sample['aux_sent'] and not sample['intake_seen']
 
 
 def test_panel20_two_way_blackout_then_validate_every_copy(monkeypatch):
@@ -6126,3 +6128,132 @@ def test_immediate_request_releases_unused_reply_timer_without_collection():
       assert held() is not None
       assert level5.usb_receive(rx, tag, Msg.INFER_REQ, 2, 7) == b'current'
       assert held() is None
+
+
+def test_panel_cpu_rebuilds_images_not_recurrent_state(spec, monkeypatch):
+  import hashlib
+  import numpy as np
+  from openpilot.tools.nexo_usb.inference import photo_frame
+  planes = np.random.default_rng(13).integers(256, size=(6, 128, 256), dtype=np.uint8)
+  frames, counter = [], []
+  def run(image, packed):
+    i = len(counter)
+    assert image.tobytes() == photo_frame(planes, i).tobytes()
+    assert np.all(packed[12:] == i)
+    counter.append(i)
+    return np.full(2576, i+1, np.float16)
+  monkeypatch.setattr(level5, 'SOAK_FRAMES', 260)
+  outputs, row = level5.panel_reference(planes, spec, frames, run)
+  assert row['frames'] == len(counter) == len(frames) == len(outputs) == 261
+  assert frames[256] is frames[0] and outputs[0][0] != outputs[256][0]
+  assert row['output_sha256'] == hashlib.sha256(b''.join(x.tobytes() for x in outputs)).hexdigest()
+  digest = hashlib.sha256()
+  for frame in frames:
+    digest.update(frame)
+  assert row['image_sha256'] == digest.hexdigest()
+
+
+@pytest.mark.parametrize('count', [3, 4, 5, 51])
+def test_panel_seed_then_reference_roundtrip(monkeypatch, count):
+  from concurrent.futures import ThreadPoolExecutor
+  import hashlib
+  import socket
+  import numpy as np
+  monkeypatch.setattr(level5, 'SOAK_FRAMES', count-1)
+  key = os.urandom(32)
+  checks, reference = [], []
+  planes = np.arange(6*128*256, dtype=np.uint8).reshape(6, 128, 256)
+  expected = [np.full(2576, i, np.float16) for i in range(count)]
+  raw = [x.tobytes() for x in expected]
+  with ExitStack() as stack:
+    pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+    a, b, c, d = [level5.bench_tcp(stack.enter_context(sock)) for _ in range(2) for sock in socket.socketpair()]
+    worker = pool.submit(level5.panel_seed, a, key)
+    seed = level5.panel_seed(b, key, planes)
+    assert np.array_equal(worker.result(timeout=2), planes)
+    assert seed == hashlib.sha256(planes).hexdigest() and b.direct_writes >= 12
+    recovery = dict(scope='jetson_cpu_socketpair', deadline_ms=150, cooldown_ms=5000, delayed_ms=700,
+                    elapsed_ms=dict(late=300, closed=10, stale=20, short=20, nan=20, auth=20),
+                    same_frame_sha256=hashlib.sha256(raw[1]*6).hexdigest(), vehicle_fallback_verified=False)
+    row = dict(mode='local_cpu', frames=count, seed_sha256=seed, recovery=recovery,
+               output_sha256=hashlib.sha256(b''.join(raw)).hexdigest())
+    worker = pool.submit(level5.send_reference, c, key, expected, row)
+    verified = level5.receive_reference(d, key, seed, reference, lambda: checks.append(True))
+    worker.result(timeout=2)
+    assert verified['recovery']['before_700ms'] and reference == raw
+    assert len(checks) >= (count+47)//48 + 1
+
+
+@pytest.mark.parametrize('fault', ['count', 'seed', 'size', 'changed', 'guard', 'auth', 'order'])
+def test_reject_panel_reference_before_candidate(monkeypatch, fault):
+  import hashlib
+  import socket
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  monkeypatch.setattr(level5, 'SOAK_FRAMES', 2)
+  key = os.urandom(32)
+  body = bytes(5152*3)
+  row = dict(mode='local_cpu', frames=4 if fault == 'count' else 3, seed_sha256='expected',
+             output_sha256=hashlib.sha256(body).hexdigest())
+  def check():
+    if fault == 'guard':
+      raise ValueError('Offroad lost')
+  with ExitStack() as stack:
+    a, b = [level5.bench_tcp(stack.enter_context(sock)) for sock in socket.socketpair()]
+    level5.usb_send(a, key, Msg.INFER_RESP, 1, json.dumps(row).encode())
+    data = body[:-1] if fault == 'size' else body[:-1]+b'x' if fault == 'changed' else body
+    level5.usb_send(a, b'other' if fault == 'auth' else key, Msg.INFER_RESP, 3 if fault == 'order' else 2, data)
+    with pytest.raises(ValueError, match='session|block|drift|Offroad|authentication|sequence'):
+      level5.receive_reference(b, key, 'wrong' if fault == 'seed' else 'expected', [], check)
+    with pytest.raises(BlockingIOError):
+      a.sock.recv(1)
+
+
+@pytest.mark.parametrize('failure', [None, 'partial', 'busy', 'interrupt', 'broken'])
+def test_direct_panel_send_preserves_deadline_and_framing(failure):
+  import socket
+  from openpilot.tools.jetson.transport.base import LinkError
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  class Sender(socket.socket):
+    calls = 0
+    def sendmsg(self, parts):
+      self.calls += 1
+      if self.calls == 1:
+        if failure == 'partial':
+          return super().sendmsg([parts[0][:4]])
+        if failure == 'busy':
+          raise BlockingIOError
+        if failure == 'interrupt':
+          raise InterruptedError
+        if failure == 'broken':
+          raise BrokenPipeError
+      return super().sendmsg(parts)
+  with ExitStack() as stack:
+    left, right = socket.socketpair()
+    a = level5.bench_tcp(stack.enter_context(Sender(fileno=left.detach())))
+    b = level5.bench_tcp(stack.enter_context(right))
+    if failure == 'broken':
+      with pytest.raises(LinkError):
+        level5.usb_send(a, b'key', Msg.INFER_REQ, 4, b'payload', timeout=.02)
+      assert a.sock.fileno() == -1 and a.last_send['failed']
+      return
+    level5.usb_send(a, b'key', Msg.INFER_REQ, 4, b'payload', timeout=.02)
+    assert level5.usb_receive(b, b'key', Msg.INFER_REQ, 4, 7) == b'payload'
+    assert a.last_send['bytes_written'] == 71 and a.last_send['budget_s'] == .02
+    assert a.wait_writes == int(failure in ('busy', 'interrupt'))
+    assert a.direct_writes == (2 if failure == 'partial' else 1-a.wait_writes)
+
+
+def test_seed_abort_before_send_and_reject_short():
+  import numpy as np
+  import socket
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  def denied():
+    raise ValueError('Offroad lost')
+  with ExitStack() as stack:
+    a, b = [level5.bench_tcp(stack.enter_context(sock)) for sock in socket.socketpair()]
+    with pytest.raises(ValueError, match='Offroad lost'):
+      level5.panel_seed(a, b'key', np.zeros((6, 128, 256), np.uint8), check=denied)
+    assert not a.direct_writes
+    level5.usb_send(a, b'key', Msg.INFER_REQ, 1, b'bad')
+    with pytest.raises(ValueError, match='Short panel seed'):
+      level5.panel_seed(b, b'key')

@@ -3852,6 +3852,9 @@ class PairedUSB:
       result['early_copies'] = self.early_copies
       if self.three_way:
         result['partial_deferred'] = self.partial_deferred
+        if self.reserve is not None and hasattr(self.reserve, 'direct_writes'):
+          lanes = (*self.links, self.reserve)
+          result['sendmsg'] = dict(direct=sum(x.direct_writes for x in lanes), waited=sum(x.wait_writes for x in lanes))
     if self.lane_start is not None:
       totals = [a-b for a, b in zip(self.lane_last, self.lane_start, strict=True)]
       result.update(lane_retrans=totals, both_retrans_intervals=self.both_retrans, gap_ms=self.gap_ms)
@@ -4816,7 +4819,7 @@ def usb_listener(key, *, schedule=None):
       conn, address = listener.accept()
       sockets.enter_context(conn)
       require(address[0] == peer and socket.if_nametoindex(iface) == index, 'Unexpected USB peer')
-      peers[address[1]] = ncm.JetlinkNcmTcpTransport(conn)
+      peers[address[1]] = bench_tcp(conn) if JETLINK_PANEL else ncm.JetlinkNcmTcpTransport(conn)
     listener.close()
     ncm.require_usb_route(iface, host, peer, host=True)
     links = [peers[k] for k in sorted(peers)]
@@ -5328,9 +5331,11 @@ def stall_observations(link, seq, scheduled, until):
   def capture():
     from openpilot.tools.nexo_usb import probe
     drops = probe.read(probe.NET / 'usb0/statistics/tx_dropped')
-    link.last_probe.setdefault('stalls', []).append(dict(
-      frame=seq-1, elapsed_ms=round((time.perf_counter_ns()-scheduled)*1e-6, 3),
-      tx_dropped_total=int(drops) if drops and drops.isdecimal() else None, lanes=tcp_outage(link)))
+    sample = dict(frame=seq-1, elapsed_ms=round((time.perf_counter_ns()-scheduled)*1e-6, 3),
+                  tx_dropped_total=int(drops) if drops and drops.isdecimal() else None, lanes=tcp_outage(link))
+    if getattr(link, 'three_way', False):
+      sample.update(reserve_evidence(link, seq-1))
+    link.last_probe.setdefault('stalls', []).append(sample)
   return [(until-(OUTAGE_MS-ms)*.001, capture) for ms in (120, 230)]
 
 
@@ -5415,6 +5420,12 @@ def tcp_outage(link):
   return lanes
 
 
+def reserve_evidence(link, frame):
+  from types import SimpleNamespace
+  return dict(reserve_tcp_info=tcp_outage(SimpleNamespace(links=[link.reserve]))[0],
+              intake_seen=link.last_intake == frame+1, aux_sent=link.last_aux_sent == frame+1)
+
+
 def send_evidence(link, frame):
   """Keep lane-local write evidence even if the transport closed a partially written socket."""
   lanes = []
@@ -5428,6 +5439,8 @@ def send_evidence(link, frame):
   probe = getattr(link, 'last_probe', None)
   if probe and probe['frame'] == frame:
     result['ack_probe'] = probe
+  if getattr(link, 'three_way', False) and link.reserve is not None:
+    result.update(reserve_evidence(link, frame))
   return result
 
 
@@ -5844,6 +5857,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     return elapsed if panel else None
   timings = {}
   reference = []
+  seed = None
   selection = {}
   line = bytearray()
   while True:
@@ -5869,7 +5883,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           require(all(selection[k] == proof[k] for k in ('scores', 'rematch', 'schedule_index')), 'Changed schedule evidence')
         if panel:
           evidence = result['paths']['native_control'].get('recovery')
-          evidence['before_700ms'] = verify_recovery(evidence, reference)
+          require(verify_recovery(evidence, reference), 'Isolated recovery exceeded 700ms')
+          evidence['before_700ms'] = True
         return verify_native_usb(result, timings, folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu,
                                  policy_gpu=policy_gpu, front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak, panel=panel)
       return verify_usb(result, timings, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
@@ -5877,7 +5892,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     line.clear()
     candidate = tuned and len(timings) == 1
     require(len(parts) == (5 if candidate else 4) and parts[0] == b'NEXO1' and len(timings) < len(paths), 'Unexpected SSH handshake')
-    key = paths[len(timings)]
+    setup = panel and not candidate
+    key = ('panel_seed' if seed is None else 'panel_reference') if setup else paths[len(timings)]
     require(parts[1] == key.encode() and parts[2].isdigit() and len(parts[2]) <= 5
             and len(parts[3]) == 64 and all(v in b'0123456789abcdef' for v in parts[3]), 'Invalid USB handshake')
     port, secret = int(parts[2]), bytes.fromhex(parts[3].decode())
@@ -5893,22 +5909,34 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
         label = 'CUDA front + middle + 6+2 residuals + policy + CPU'
       print(f'NEXO {label}: {json.dumps(selection)}', file=sys.stderr, flush=True)
     probe.require_usb_route('usb0')
-    print(f'NEXO USB: {key} (1 + {usb_count(balanced, soak=soak)})', file=sys.stderr, flush=True)
+    label = key if setup else f'{key} (1 + {usb_count(balanced, soak=soak)})'
+    print(f'NEXO USB: {label}', file=sys.stderr, flush=True)
     dual = spaced or (paired and key in DUAL_PATHS)
     with ExitStack() as sockets:
       if panel and candidate:
         sockets.enter_context(panel_gc_window())
       peers = {}
-      connections = 3 if tuned else 2 if dual else 1
+      connections = 1 if setup else 3 if tuned else 2 if dual else 1
       for _ in range(connections):
         sock = sockets.enter_context(socket.socket())
         sock.settimeout(3)
         sock.bind((probe.COMMA, 0))
         sock.connect((probe.JETSON, port))
         require(sock.getsockname()[0] == probe.COMMA and sock.getpeername() == (probe.JETSON, port), 'USB endpoints changed')
-        peers[sock.getsockname()[1]] = ncm.JetlinkNcmTcpTransport(sock)
+        peers[sock.getsockname()[1]] = bench_tcp(sock) if panel else ncm.JetlinkNcmTcpTransport(sock)
       links = [peers[k] for k in sorted(peers)]
       require(len(links) == connections, 'Missing USB connection')
+      if setup:
+        check()
+        if seed is None:
+          seed = panel_seed(links[0], secret, planes, check=check)
+          print('NEXO Jetson CPU reference running locally (no timed USB requests)', file=sys.stderr, flush=True)
+        else:
+          timings['native_control'] = receive_reference(links[0], secret, seed, reference, check)
+          print(f'NEXO verified reference bytes: {len(reference)} frames, 6 recovery checks', file=sys.stderr, flush=True)
+        check()
+        probe.require_usb_route('usb0')
+        continue
       reserve = links[2] if tuned else None
       link = PairedUSB(links[:2], usb_count(True, soak=soak), reserve=reserve,
                         duplex=tuned, **PairedUSB.options(key, spaced, request=True, immediate=panel)) if dual else links[0]
@@ -7814,6 +7842,129 @@ def panel_gc_window():
       gc.enable()
 
 
+def bench_tcp(sock):
+  """Use Carrot's sendmsg path on private nonblocking sockets. Preserve the original deadline on backpressure."""
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
+
+  class Direct(JetlinkNcmTcpTransport):
+    direct_writes = wait_writes = 0
+
+    def _write(self, bufs):
+      if hasattr(self.sock, 'sendmsg') and not self.sock.getblocking():
+        self._write_timeout()
+        try:
+          count = self.sock.sendmsg(bufs)
+        except (BlockingIOError, InterruptedError):
+          pass
+        except (OSError, ValueError) as exc:
+          raise self.error_type(f'NCM send failed: {exc}') from exc
+        else:
+          self.last_send['bytes_written'] += count
+          self.direct_writes += 1
+          return count
+      self.wait_writes += 1
+      return super()._write(bufs)
+
+  return Direct(sock)
+
+
+def panel_generator():
+  from openpilot.tools.nexo_usb.inference import photo_frame
+  return photo_frame
+
+
+def panel_seed(link, key, planes=None, *, check=None):
+  """Transfer a single fixed-size six-plane fixture before any CPU requests."""
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  import numpy as np
+  sending = planes is not None
+  if sending:
+    require(planes.dtype == np.uint8 and planes.shape == (6, 128, 256), 'Invalid panel planes')
+    raw = planes.tobytes()
+  else:
+    raw = bytearray()
+  for i in range(12):
+    if check is not None:
+      check()
+    if sending:
+      usb_send(link, key, Msg.INFER_REQ, i+1, raw[i*16384:(i+1)*16384], timeout=.25)
+    else:
+      chunk = usb_receive(link, key, Msg.INFER_REQ, i+1, 16384, timeout=.25)
+      require(len(chunk) == 16384, 'Short panel seed')
+      raw.extend(chunk)
+  digest = hashlib.sha256(raw).digest()
+  if sending:
+    require(usb_receive(link, key, Msg.INFER_RESP, 1, 32, timeout=.25) == digest, 'Panel seed mismatch')
+    return digest.hex()
+  usb_send(link, key, Msg.INFER_RESP, 1, digest, timeout=.25)
+  return np.frombuffer(bytes(raw), np.uint8).reshape(6, 128, 256)
+
+
+def panel_reference(planes, spec, frames, run):
+  """Same sequential CPU reference. Only the images are periodic. Never recycle outputs or feedback."""
+  import numpy as np
+  photo = panel_generator()
+  count = usb_count(True, soak=True)
+  results, service = [], []
+  hidden = np.zeros(512, np.float32)
+  images, outputs = hashlib.sha256(), hashlib.sha256()
+  require(not frames and count >= 2, 'Invalid panel reference history')
+  for i in range(count+1):
+    raw = photo(planes, i).tobytes() if i < 256 else frames[i % 256]
+    require(len(raw) == IMAGE_SIZE, 'Invalid panel image')
+    frames.append(raw)
+    images.update(raw)
+    started = time.perf_counter_ns()
+    actual = run(np.frombuffer(raw, np.uint8).reshape(spec.warped_shape), usb_controls(i, hidden))
+    hidden = actual[spec.output_slices['hidden_state']]
+    results.append(actual)
+    service.append((time.perf_counter_ns()-started)*1e-6)
+    outputs.update(actual.tobytes())
+    if i and i % 600 == 0:
+      print(f'NEXO Jetson CPU reference {i}/{count} (local, accuracy only)', file=sys.stderr, flush=True)
+  record = dict(mode='local_cpu', frames=len(results), service_ms=timing_summary(service[1:], count=count),
+                image_sha256=images.hexdigest(), output_sha256=outputs.hexdigest(),
+                seed_sha256=hashlib.sha256(planes.tobytes()).hexdigest())
+  return results, record
+
+
+def send_reference(link, key, expected, record):
+  """Send the original FP16 bytes after CPU inference, with bounded 3-frame messages and one final receipt."""
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  usb_send(link, key, Msg.INFER_RESP, 1, json.dumps(record, allow_nan=False, separators=(',', ':')).encode(), timeout=.25)
+  for pos in range(0, len(expected), 3):
+    payload = b''.join(v.tobytes() for v in expected[pos:pos+3])
+    usb_send(link, key, Msg.INFER_RESP, 2+pos//3, payload, timeout=.25)
+  receipt = usb_receive(link, key, Msg.INFER_REQ, 1, 32, timeout=.25)
+  require(receipt.hex() == record['output_sha256'], 'Reference receipt mismatch')
+
+
+def receive_reference(link, key, seed, reference, check):
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  count = usb_count(True, soak=True)+1
+  record = json.loads(usb_receive(link, key, Msg.INFER_RESP, 1, 2048, timeout=.25))
+  require(not reference and isinstance(record, dict) and record.get('mode') == 'local_cpu'
+          and record.get('frames') == count and record.get('seed_sha256') == seed, 'Wrong reference session')
+  digest = hashlib.sha256()
+  next_check = 0.
+  for pos in range(0, count, 3):
+    if pos % 48 == 0 or time.monotonic() >= next_check:
+      check()
+      next_check = time.monotonic()+.05
+    size = min(3, count-pos)*5152
+    raw = usb_receive(link, key, Msg.INFER_RESP, 2+pos//3, size, timeout=.25)
+    require(len(raw) == size, 'Short reference block')
+    digest.update(raw)
+    reference.extend(raw[j:j+5152] for j in range(0, size, 5152))
+  check()
+  require(len(reference) == count and digest.hexdigest() == record.get('output_sha256'), 'Reference output drift')
+  recovery = record.get('recovery')
+  require(verify_recovery(recovery, reference), 'Isolated recovery exceeded 700ms')
+  recovery['before_700ms'] = True
+  usb_send(link, key, Msg.INFER_REQ, 1, digest.digest(), timeout=.25)
+  return record
+
+
 def recovery_step(link, secret, seq, state, local):
   """Detached replay only. Quarantine a failed stream before resetting and running the same input."""
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
@@ -7985,13 +8136,23 @@ def native_usb_trial(release, progress):
         for name in IMAGES:
           feeds[name] = feeds[name].astype(np.uint8)
         return snapshot(ref.run(feeds))
-      expected = exchange(NATIVE_PATHS[0], reference)
       if JETLINK_PANEL:
+        progress['phase'] = 'panel_seed'
+        with usb_listener('panel_seed') as (seed_link, key):
+          planes = panel_seed(seed_link, key)
+        progress['phase'] = 'local_reference'
+        expected, control = panel_reference(planes, spec, frames, reference)
+        records[NATIVE_PATHS[0]] = control
         # Rebuild the independent queue from frame zero. Never substitute a saved output for inference.
         progress['phase'] = 'isolated_recovery'
         replay = recovery_replay(spec, frames, expected, reference)
         records[NATIVE_PATHS[0]]['recovery'] = panel_recovery(expected, replay)
         del replay
+        progress['phase'] = 'panel_reference_transfer'
+        with usb_listener('panel_reference') as (output_link, key):
+          send_reference(output_link, key, expected, control)
+      else:
+        expected = exchange(NATIVE_PATHS[0], reference)
     del reference
     if tuned:
       progress['phase'] = 'vision_constants'
@@ -8190,7 +8351,11 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     preamble += 'JETLINK_SOAK = True\n'
     functions += (HudWindow, send_intake)
   if panel:
-    preamble += 'JETLINK_PANEL = True\n'
+    from textwrap import indent
+    # Ship the identical image generator without requiring the Comma tools package on Jetson.
+    preamble += 'JETLINK_PANEL = True\ndef panel_generator():\n  import numpy as np\n'
+    preamble += indent(inspect.getsource(panel_generator()), '  ') + '  return photo_frame\n'
+    functions += (bench_tcp, panel_seed, panel_reference, send_reference)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
   if fused:
@@ -8242,6 +8407,12 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
   digest = paths[keys[0]]['output_sha256']
   for key, row in paths.items():
     data = timings[key]
+    if panel and key == 'native_control':
+      require(row == data and row['mode'] == 'local_cpu' and row['frames'] == count+1
+              and row['recovery']['before_700ms'] is True and len(row['service_ms']) == 3
+              and all(valid_peak(v) for v in row['service_ms']) and 0 < row['service_ms'][0] <= row['service_ms'][1] <= row['service_ms'][2],
+              'Inconsistent offline CPU evidence')
+      continue
     verify_usb_timing(key, row, data, count, balanced=True, bridge=True, paired=True, spaced=True, immediate=panel)
     pin = row['output_sha256']
     require(len(pin) == 64 and all(c in '0123456789abcdef' for c in pin) and pin == data['received_sha256']
@@ -8316,7 +8487,7 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
       require(row['screen']['selected'] == 'arm_chain', 'ARM path fell back')
       row['sample_20hz_exact'] = exact and row['first_deadline_met'] and row['steady_deadlines_met']
   for name in keys:
-    if name not in (*TUNED_PATHS, 'native_eager'):
+    if name not in (*TUNED_PATHS, 'native_eager') or (panel and name == 'native_control'):
       continue
     eager = paths[name]
     for stats in (eager['request_pair'], eager['usb']['response_pair']):
@@ -8440,7 +8611,7 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
         require(data['request_volume']['compact_retries'] == 0 and 0 <= data['intake_retries'] <= data['response_pair']['silence_copies'],
                 'Invalid panel transport evidence')
         result['diagnostic_panel'] = panel_score(paths['native_tuned']['panel20'], data['steady_elapsed_s'], result['soak']['ai_20hz_exact'])
-    result.update(tuned_minus_control=timing_delta(timings['native_control'], timings['native_tuned']),
+    result.update(tuned_minus_control=None if panel else timing_delta(timings['native_control'], timings['native_tuned']),
                   folded_casts=46, vision_profiles=ARM_SCHEDULES[:1] if stem else ARM_SCHEDULES, screening_gap_ms=100)
   elif folded:
     result['folded_casts'] = sum(n for n, _ in FOLDED_PARTS)
@@ -8773,8 +8944,9 @@ def main():
         if args.test_jetlink_panel20:
           trial = 'jetlink_panel20'
           report['vehicle_fallback_verified'] = False
+          report['codec']['native_control'] = 'local_cpu_seed_fp16_reference'
           report.update(diagnostic_only=True, intake_after_send_ms=10, intake_latest_ms=20,
-                        request_gap_ms=dict(native_control=COPY_GAP_MS, native_tuned=0),
+                        request_gap_ms=dict(native_control=None, native_tuned=0),
                         candidate_ack_check_ms=COPY_GAP_MS+RESCUE_WAIT_MS, panel_before_fixed=True)
           report['codec']['native_tuned'] = 'triple_raster_fast_strips_xor_fp16'
     elif args.test_jetlink_middle:
