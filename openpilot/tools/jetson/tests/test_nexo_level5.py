@@ -6836,6 +6836,7 @@ def test_panel_home_worker(monkeypatch):
   compile(code, 'home', 'exec')
   assert scope['HOME_HUD'] and 'HOME_HUD = True' in code and 'def home_renderer(' in code
   assert 'ClusterSimulator()' in code and 'RandomInputSource()' in code and 'panel_session(read_snapshot())' in code
+  assert code.index("evidence['seq'] == 1") < code.index('super().submit_rgba') and 'seq-1, speed' in code
   assert not any(word in code for word in ('systemctl', 'PubMaster', 'put_bool', 'setparam', 'IsOnroad ='))
 
 

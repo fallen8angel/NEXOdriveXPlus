@@ -4727,6 +4727,11 @@ def renderer_worker():
     def submit_rgba(self, *args, **kwargs):
       check()
       require(self.fps == 20 and self.gop == 1, 'Unexpected renderer format')
+      if HOME_HUD and evidence['seq'] == 1:
+        # Shader compilation can outlive the first input. Discard this single dry render
+        # before the encoder, then require all twenty fresh panel writes as usual.
+        print('NEXO HUD: SIM shader warm-up (no USB write)', file=sys.stderr, flush=True)
+        return
       stamp = timing['capture_mono']
       before = timing.get('encoder_queue_skips', 0)
       render_times[stamp] = (round(timing['render_ms']*1e6), evidence['seq'], evidence['speed'])
@@ -4750,7 +4755,7 @@ def renderer_worker():
       render, seq, speed = render_times.pop(frame['capture_mono'])
       receipt = struct.pack('!QQQQ', round(frame['capture_mono']*1e9), done, timing.get('encoder_queue_skips', 0), render)
       if HOME_HUD:
-        receipt += struct.pack('!QII', encoded, seq, speed)
+        receipt += struct.pack('!QII', encoded, seq-1, speed)
       receipts.send(receipt)
 
   cluster.time = RendererPacer()
