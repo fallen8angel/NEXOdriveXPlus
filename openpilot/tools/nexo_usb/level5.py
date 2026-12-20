@@ -57,9 +57,6 @@ MIDDLE_RETRY_MS = 42
 MIDDLE_GRACE_MS = 4
 FUSED_SILENCE_MS = 36
 FUSED_RETRY_MS = 32
-PANEL_RISK_MS = 2
-PANEL_SERVICE_MS = 23
-PANEL_WARMUPS = 10
 READ_POOL_WITH_SUDO = False
 RESIDENT_GRAPH = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
 RESIDENT_MIN = 5632 << 20
@@ -3355,6 +3352,7 @@ class PairedUSB:
       gap = COPY_GAP_MS
     return dict(gap_ms=gap, eager=eager, recovery=key == 'native_tuned')
 
+  pace_copy = None
   RESCUED_QUEUE_MS = 3
   QUEUE_CHECK_MS = 9
   RECHECK_MS = 16
@@ -3623,6 +3621,8 @@ class PairedUSB:
     immediate = self.three_way and not self.receive_reserve and not self.gap_ms
     first_done = 0
     for lane, link in enumerate(self.links):
+      if lane and self.pace_copy:
+        self.pace_copy(self, seq, until)
       if lane and immediate:
         self.copy_gap_ns = time.perf_counter_ns()-first_done
       if lane and self.gap_ms:
@@ -4740,6 +4740,38 @@ def send_intake(link, secret, kind, seq):
   link.last_intake = seq
 
 
+# Private to the panel trial. Other SSH workers do not use these delays.
+PANEL_RISK_MS = 2
+PANEL_SERVICE_MS = 23
+PANEL_WARMUPS = 10
+PANEL_REQUEST_MS = 3
+PANEL_RESPONSE_MS = 2
+PANEL_ACK_MS = 15
+PANEL_ACK_CAP_MS = 18
+
+
+def panel_copy_slot(link, seq, until):
+  """Separate writes on the shared gadget without adding a fixed sleep after a slow first write."""
+  if link.last_aux_sent == seq:
+    return
+  if link.receive_reserve:
+    start = link.reply_start
+    gap = PANEL_RESPONSE_MS
+  else:
+    frame, start = link.request_started
+    require(frame == seq, 'Stale copy slot')
+    gap = PANEL_REQUEST_MS
+  due = start + gap*.001
+  remaining = (due if until is None else min(due, until))-time.monotonic()
+  if remaining > 0:
+    # A pending receipt or recovery must take priority. Only the authenticated reader can consume it.
+    select.select([link.reserve.sock], [], [], remaining)
+  if link.receive_reserve:
+    # Count the split against the normal 6 ms queue probe, not in addition to it.
+    elapsed = (time.monotonic()-start)*1000
+    link.FRONT_REPLY_MS = max(PANEL_RISK_MS, MIDDLE_REPLY_MS-elapsed)
+
+
 def panel_reply_window(link, frame, service_ns):
   """Select the first queue probe, never a blind third write. Current TCP samples cover the preceding reply."""
   if frame == 1:
@@ -4753,6 +4785,8 @@ def panel_reply_window(link, frame, service_ns):
   link.previous_both = link.both_retrans
   link.reply_windows[reason] += 1
   link.FRONT_REPLY_MS = MIDDLE_REPLY_MS if reason == 'normal' else PANEL_RISK_MS
+  link.pace_copy = panel_copy_slot if reason == 'normal' else None
+  link.reply_start = time.monotonic()
 
 
 def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False):
@@ -5313,6 +5347,12 @@ OUTAGE_MS = 250
 RESCUE_WAIT_MS = 2
 
 
+def panel_ack_deadline(link, until):
+  # The last hardware P95 exchange was 30.28 ms. Schedule by slot +18 ms
+  # even after a late encoder, leaving a nominal 32 ms for the recovery path.
+  return min(link.request_started[1]+PANEL_ACK_MS*.001, until-(OUTAGE_MS-PANEL_ACK_CAP_MS)*.001)
+
+
 def reserve_request(link, secret, kind, seq, payload, until):
   """Comma only. Try once before Linux RTO, only while both primary sockets still have unacked data."""
   if seq == 1:
@@ -5327,16 +5367,17 @@ def reserve_request(link, secret, kind, seq, payload, until):
     if not all(probe['after_pair']):
       return
     if getattr(link, 'three_way', False) and link.intake and not link.gap_ms:
-      # Poll the response and the authenticated receipt immediately. Recheck both queues
-      # from the receive loop at the old 5+2 ms deadline, never sleep between the writes.
+      # A short shared outage can swallow both primary copies and a 7 ms rescue.
+      # Keep the auxiliary request separate and cancel it on an authenticated intake.
       require(link.request_started[0] == seq, 'Stale ACK budget')
       def recheck_pair():
         if 'after_wait' in probe or link.last_intake >= seq or link.last_aux_sent >= seq or link.reserve_done:
           return
         probe['after_wait'] = outstanding()
         if all(probe['after_wait']):
+          probe['aux_start_ms'] = round((time.monotonic()-link.request_started[1])*1000, 6)
           link.send_aux(secret, kind, seq, payload, until)
-      return link.request_started[1]+(COPY_GAP_MS+RESCUE_WAIT_MS)*.001, recheck_pair
+      return panel_ack_deadline(link, until), recheck_pair
     now = time.monotonic()
     require(until > now, 'Expired before ACK check')
     left = min(RESCUE_WAIT_MS*.001, until-now)
@@ -5370,7 +5411,8 @@ def stall_observations(link, seq, scheduled, until):
     if getattr(link, 'three_way', False):
       sample.update(reserve_evidence(link, seq-1))
     link.last_probe.setdefault('stalls', []).append(sample)
-  return [(until-(OUTAGE_MS-ms)*.001, capture) for ms in (120, 230)]
+  times = (50, 120, 230) if getattr(link, 'pace_copy', None) else (120, 230)
+  return [(until-(OUTAGE_MS-ms)*.001, capture) for ms in times]
 
 
 def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None):
@@ -5401,12 +5443,13 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None):
           if getattr(link, 'intake', False):
             def check_intake():
               if link.last_intake < seq and link.last_aux_sent < seq:
+                if link.three_way:
+                  link.last_probe['aux_start_ms'] = round((time.monotonic()-link.request_started[1])*1000, 6)
                 link.silence_copy(secret, Msg.INFER_REQ, seq, payload, until)
                 link.intake_retries += 1
             due = until-(OUTAGE_MS-INTAKE_MS)*.001
             if link.three_way:
-              # Encoding and guard time are not time on the wire. Still leave 30 ms for recovery.
-              due = min(until-(OUTAGE_MS-20)*.001, max(due, link.request_started[1]+.010))
+              due = panel_ack_deadline(link, until)
             if ack_check is not None:
               timers.append(ack_check)
             timers.append((due, check_intake))
@@ -5562,6 +5605,15 @@ def verify_panel_observations(data):
             and 0 < row['service_ns'] <= row['exchange_ns'] and row['send_ns'] <= row['exchange_ns']
             and total == sum(row[k] for k in ('wake_ns', 'guard_ns', 'encode_ns', 'exchange_ns'))
             and (j <= 1 or total <= slots[j-1]['total_ns']), 'Inconsistent panel timing')
+    if j:
+      event = row.get('transport')
+      require(isinstance(event, dict) and event.get('frame') == i and event.get('total_ns') == total
+              and type(event.get('copy_gap_ns')) is int and 0 <= event['copy_gap_ns'] <= row['send_ns']
+              and type(event.get('request_bytes')) is int and 0 < event['request_bytes'] <= 8192
+              and type(event.get('intake_seen')) is bool and type(event.get('aux_sent')) is bool
+              and isinstance(event.get('primary_after_reply'), list) and len(event['primary_after_reply']) == 2
+              and isinstance(event.get('ack_probe'), dict) and event['ack_probe'].get('frame') == i,
+              'Invalid late transport evidence')
     seen.add(i)
     if j < 2:
       source = data['trace']['worst' if j else 'first']
@@ -5680,7 +5732,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     # One fixed array instead of retaining a Python tuple and integer objects for every encode.
     metrics = np.zeros((count+1, 9), dtype=np.int64)
     idle_responses = idle_receipts = 0
+    link.pace_copy = panel_copy_slot
     link.reserve_arrivals = {}
+    late_transport = []
     windows = opening_windows(link)
     peak_gap = (0, 0)
   split = middle and link.split_first
@@ -5803,6 +5857,14 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       require(end-scheduled <= OUTAGE_MS*1000000, f'USB frame {i} expired during decode')
     if bridge:
       trace.append((awake-scheduled, start-awake, written-sent, service, end-sent, end-scheduled, local_tx, remote_tx))
+    if accelerated and i and end-scheduled > period:
+      # Bounded even when every frame is late. Take socket snapshots only on misses.
+      if len(late_transport) < 16 or end-scheduled > late_transport[-1]['total_ns']:
+        event = dict(send_evidence(link, i), total_ns=end-scheduled, copy_gap_ns=link.copy_gap_ns,
+                     request_bytes=len(payload), primary_after_reply=tcp_outage(link))
+        late_transport.append(event)
+        late_transport.sort(key=lambda row: -row['total_ns'])
+        del late_transport[16:]
     if journal is not None:
       if i and (peak_write is None or written-sent > peak_write['pair_ns']):
         peak_write = dict(send_evidence(link, i), pair_ns=written-sent, total_ns=end-scheduled,
@@ -5877,6 +5939,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if accelerated:
       result.update(idle_reserve_replies=idle_responses, idle_intake_receipts=idle_receipts)
       result['panel_timing'] = panel_observations(trace, metrics, windows, first_lanes, int.from_bytes(receipt, 'little'))
+      for slot, event in zip(result['panel_timing']['slots'][1:], late_transport, strict=True):
+        require(event['frame'] == slot['frame'] and event['total_ns'] == slot['total_ns'], 'Changed late frame')
+        slot['transport'] = event
     if bounded:
       # Each duration is local to one device. No synchronized clocks required.
       residual = [(total-service)*1e-6 for _, _, _, service, _, total, _, _ in trace[1:]]
@@ -8542,10 +8607,12 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions += (HudWindow, send_intake)
   if panel:
     from textwrap import indent
+    for name in ('PANEL_RISK_MS', 'PANEL_SERVICE_MS', 'PANEL_WARMUPS', 'PANEL_REQUEST_MS', 'PANEL_RESPONSE_MS'):
+      preamble += f'{name} = {globals()[name]}\n'
     # Ship the identical image generator without requiring the Comma tools package on Jetson.
     preamble += f'OUTAGE_MS = {OUTAGE_MS}\nJETLINK_PANEL = True\ndef panel_generator():\n  import numpy as np\n'
     preamble += indent(inspect.getsource(panel_generator()), '  ') + '  return photo_frame\n'
-    functions += (bench_tcp, panel_reply_window, serve_warmup, panel_seed, panel_reference, panel_cpu_trial, send_reference)
+    functions += (bench_tcp, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed, panel_reference, panel_cpu_trial, send_reference)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
   if fused:
@@ -9138,9 +9205,10 @@ def main():
           report['vehicle_fallback_verified'] = False
           report['codec']['native_control'] = 'local_cpu_seed_fp16_reference'
           report.update(diagnostic_only=True, risk_front_reply_ms=PANEL_RISK_MS, risk_service_ms=PANEL_SERVICE_MS,
-                        intake_after_send_ms=10, intake_latest_ms=20,
+                        intake_after_send_ms=PANEL_ACK_MS, intake_latest_ms=PANEL_ACK_CAP_MS,
+                        request_stagger_target_ms=PANEL_REQUEST_MS, normal_reply_stagger_target_ms=PANEL_RESPONSE_MS,
                         request_gap_ms=dict(native_control=None, native_tuned=0),
-                        candidate_ack_check_ms=COPY_GAP_MS+RESCUE_WAIT_MS, panel_before_fixed=True)
+                        candidate_ack_check_ms=PANEL_ACK_MS, panel_before_fixed=True)
           report['codec']['native_tuned'] = 'triple_raster_fast_strips_xor_fp16'
     elif args.test_jetlink_middle:
       trial = 'jetlink_cuda_middle'

@@ -5470,7 +5470,8 @@ def test_panel20_cli_and_shipping(monkeypatch, capsys, result):
   assert scope['PairedUSB'].FRONT_REPLY_MS == 6 and scope['OUTAGE_MS'] == 250 and scope['PANEL_WARMUPS'] == 10
   assert all(k in scope for k in ('diagnostic_hud', 'run_panel_clock', 'panel_session', 'panel_picture', 'PanelClock'))
   plain = level5.native_usb_source(**dict(options, panel=False))
-  for helper in ('diagnostic_hud', 'bench_tcp', 'panel_reply_window', 'serve_warmup', 'panel_seed', 'panel_cpu_trial', 'panel_reference', 'send_reference'):
+  for helper in ('diagnostic_hud', 'bench_tcp', 'panel_copy_slot', 'panel_reply_window', 'serve_warmup',
+                 'panel_seed', 'panel_cpu_trial', 'panel_reference', 'send_reference'):
     assert callable(scope[helper]) and f'def {helper}(' not in plain
   def trial(mode, **kw):
     assert mode == level5.NATIVE_USB and kw == options
@@ -5485,7 +5486,8 @@ def test_panel20_cli_and_shipping(monkeypatch, capsys, result):
   data = json.loads(capsys.readouterr().out)
   assert data['diagnostic_only'] and data['trial'] == 'jetlink_panel20'
   assert (data['front_reply_ms'], data['risk_front_reply_ms'], data['risk_service_ms']) == (6, 2, 23)
-  assert data['request_gap_ms'] == dict(native_control=None, native_tuned=0) and data['candidate_ack_check_ms'] == 7
+  assert data['request_gap_ms'] == dict(native_control=None, native_tuned=0) and data['candidate_ack_check_ms'] == 15 and data['intake_latest_ms'] == 18
+  assert data['request_stagger_target_ms'] == 3 and data['normal_reply_stagger_target_ms'] == 2
   assert data['outage_limit_ms'] == 250 and data['steady_frames'] == 6000
   assert not any(data[k] for k in ('physical_hud_verified', 'hud_concurrency_verified', 'driving_approved', 'production_cache_published'))
 
@@ -5615,7 +5617,7 @@ def test_panel20_intake_budget(monkeypatch, after):
   def receive(secret, kind, seq, maximum, *, until, observations):
     assert kind == Msg.INFER_RESP
     due = round(250-(until-observations[0][0])*1000)
-    assert due == min(20, max(14, round(after*1000)+10))
+    assert due == min(18, round(after*1000)+15)
     return b'response'
   link.paired_send, link.paired_receive = sent, receive
   assert level5.bounded_exchange(link, bytes(32), 2, b'test', level5.time.perf_counter_ns())[1] == b'response'
@@ -5685,7 +5687,7 @@ def test_panel20_immediate_pair_and_deferred_ack(monkeypatch, ack, receipt, earl
   def receive(secret, kind, seq, maximum, *, until, observations):
     assert calls == [lanes[0].sock, lanes[1].sock]
     assert tx.copy_gap_ns >= 0 and tx.rescue_count == 0
-    assert observations[0][0] == pytest.approx(tx.request_started[1]+.007, abs=1e-6, rel=0)
+    assert observations[0][0] == pytest.approx(min(tx.request_started[1]+.015, until-.232), abs=1e-6, rel=0)
     assert [when for when, _ in observations] == sorted(when for when, _ in observations)
     if receipt:
       tx.last_intake = seq
@@ -5694,6 +5696,7 @@ def test_panel20_immediate_pair_and_deferred_ack(monkeypatch, ack, receipt, earl
     observations[0][1]()
     observations[0][1]()
     assert tx.rescue_count == expected
+    assert ('aux_start_ms' in tx.last_probe) == (expected == 1 and not earlier)
     return b'output'
   monkeypatch.setattr(level5, 'usb_send', send)
   monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=v) if v is not None else None for v in next(samples)])
@@ -5703,7 +5706,8 @@ def test_panel20_immediate_pair_and_deferred_ack(monkeypatch, ack, receipt, earl
   assert calls.count(lanes[2].sock) == expected
 
 
-def test_panel20_all_lanes_silent(monkeypatch):
+@pytest.mark.parametrize('paced', [False, True])
+def test_panel20_all_lanes_silent(monkeypatch, paced):
   from socket import socketpair
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
   with ExitStack() as sockets:
@@ -5711,12 +5715,25 @@ def test_panel20_all_lanes_silent(monkeypatch):
     tx = level5.PairedUSB((a, c), 1, reserve=e, duplex=True, recovery=True)
     tx.three_way = tx.intake = True
     tx.REQUEST_SILENCE_MS = 36
+    if paced:
+      # Drive only the panel timers deterministically. A descheduled test process can
+      # wake past 250 ms and must then abort instead of sampling a late 230 ms probe.
+      tx.pace_copy = level5.panel_copy_slot
+      clock = [10.]
+      def expire(read, write, errors, timeout):
+        clock[0] += timeout
+        return [], [], []
+      monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: clock[0], perf_counter_ns=lambda: round(clock[0]*1e9)))
+      monkeypatch.setattr(level5, 'select', SimpleNamespace(select=expire))
     monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=1)]*2)
     monkeypatch.setattr(probe, 'read', lambda _: None)
     with pytest.raises(ValueError, match=r'frame 1 reply aborted .*limit 250 ms'):
       level5.bounded_exchange(tx, bytes(32), 2, b'input', level5.time.perf_counter_ns())
     assert tx.rescue_count == 1 and tx.next_frame == 2
-    assert len(tx.last_probe['stalls']) == 2
+    assert len(tx.last_probe['stalls']) == (3 if paced else 2)
+    if paced:
+      assert [row['elapsed_ms'] for row in tx.last_probe['stalls']] == [50, 120, 230]
+      assert tx.last_probe['aux_start_ms'] == 15 and clock[0] == pytest.approx(10.25)
     for sample in tx.last_probe['stalls']:
       assert sample['reserve_tcp_info'] == {'unacked': 1} and sample['aux_sent'] and not sample['intake_seen']
 
@@ -5732,6 +5749,7 @@ def test_panel20_two_way_blackout_then_validate_every_copy(monkeypatch):
     a, b, c, d, e, f = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
     tx = level5.PairedUSB((a, c), 14, reserve=e, duplex=True, recovery=True)
     rx = level5.PairedUSB((b, d), 14, reserve=f, receive_reserve=True, duplex=True, recovery=True)
+    tx.pace_copy = level5.panel_copy_slot
     for pair in (tx, rx):
       pair.three_way = pair.intake = True
       pair.REQUEST_SILENCE_MS = 36
@@ -5808,7 +5826,8 @@ def test_panel_raster_exact_and_isolated(monkeypatch, case):
       assert decode(packet, b'') == raw+state
 
 
-@pytest.mark.parametrize('case', ['none', 'exact', 'short', 'wrong', 'missing', 'negative', 'duplicate', 'extra', 'overflow', 'ack', 'idle', 'wake', 'switch'])
+@pytest.mark.parametrize('case', ['none', 'exact', 'short', 'wrong', 'missing', 'negative', 'duplicate', 'extra', 'overflow', 'ack', 'idle', 'wake',
+                                  'switch', 'stale', 'long_gap', 'no_probe'])
 def test_panel_window_and_late_accounting(case):
   import struct
   import numpy as np
@@ -5826,6 +5845,9 @@ def test_panel_window_and_late_accounting(case):
   lanes = [14480, 14481, 11000]
   evidence = level5.panel_observations(trace, np.zeros((20, 9), dtype=np.int64), windows, lanes, 19)
   assert evidence['above_initial_cwnd'] == [False, True, None]
+  for slot in evidence['slots'][1:]:
+    slot['transport'] = dict(frame=slot['frame'], total_ns=slot['total_ns'], copy_gap_ns=1, request_bytes=700,
+                             aux_sent=True, intake_seen=False, primary_after_reply=[None, None], ack_probe=dict(frame=slot['frame']))
   report = dict(misses=0 if case == 'none' else 19, trace=level5.bridge_trace(trace, 19, 18), panel_timing=evidence, first_lanes=lanes,
                 idle_reserve_replies=1, idle_intake_receipts=0,
                 response_pair=dict(reply_rescues=1, reply_rescue_first=0, receipts=19, reserve_ack_hints=20, reserve_quick_ack_supported=True))
@@ -5851,6 +5873,12 @@ def test_panel_window_and_late_accounting(case):
     evidence['omitted'] = 0
   if case == 'ack':
     report['response_pair']['reserve_ack_hints'] = 19
+  if case == 'stale':
+    evidence['slots'][1]['transport']['ack_probe']['frame'] -= 1
+  if case == 'long_gap':
+    evidence['slots'][1]['transport']['copy_gap_ns'] = 4
+  if case == 'no_probe':
+    evidence['slots'][1]['transport'].pop('ack_probe')
   if case == 'wake':
     evidence['slots'][1]['prep_late_ns'] += 1
   if case == 'switch':
@@ -6372,6 +6400,7 @@ def test_panel_reply_window_reverts_after_pressure():
     link.both_retrans = both
     level5.panel_reply_window(link, frame, service)
     assert link.FRONT_REPLY_MS == expected
+    assert link.pace_copy is (level5.panel_copy_slot if expected == 6 else None)
   assert link.reply_windows == dict(normal=3, slow_service=1, paired_retrans=2)
   path = dict(reply_windows=link.reply_windows, request_pair=dict(both_retrans_intervals=2))
   level5.verify_reply_windows(path, 6)
@@ -6426,3 +6455,36 @@ def test_panel_direct_luma_matches_interleaved_predictor(rows):
   actual = np.empty_like(expected)
   level5.OpeningBlocks.luma(source, actual)
   assert actual.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize('server,elapsed,budget,readable,wait,front', [
+  (False, .0004, .2, False, .0026, None),
+  (False, .004, .2, False, 0., None),
+  (False, .001, .0015, True, .0005, None),
+  (True, .0003, None, False, .0017, 4),
+  (True, .0005, None, True, .0015, 5.5),
+  (True, .006, None, False, 0., 2)])
+def test_panel_copy_slot_includes_first_write(monkeypatch, server, elapsed, budget, readable, wait, front):
+  clock = [100.+elapsed]
+  lane = object()
+  link = SimpleNamespace(last_aux_sent=1, receive_reserve=server, request_started=(2, 100.), reply_start=100.,
+                         reserve=SimpleNamespace(sock=lane))
+  calls = []
+  def select(read, write, errors, timeout):
+    assert read == [lane] and not write and not errors
+    calls.append(timeout)
+    if not readable:
+      clock[0] += timeout
+    return (read if readable else []), [], []
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(level5, 'select', SimpleNamespace(select=select))
+  level5.panel_copy_slot(link, 2, None if budget is None else 100.+budget)
+  assert calls == pytest.approx([wait] if wait else [])
+  if server:
+    assert link.FRONT_REPLY_MS == pytest.approx(front)
+  else:
+    with pytest.raises(ValueError, match='Stale copy slot'):
+      level5.panel_copy_slot(link, 3, None)
+  link.last_aux_sent = 2
+  level5.panel_copy_slot(link, 2, None)
+  assert calls == pytest.approx([wait] if wait else [])
