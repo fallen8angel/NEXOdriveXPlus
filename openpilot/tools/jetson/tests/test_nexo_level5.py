@@ -5467,9 +5467,10 @@ def test_panel20_cli_and_shipping(monkeypatch, capsys, result):
   scope = {}
   exec(level5.bundle_source(src), scope)
   assert scope['JETLINK_PANEL'] and scope['JETLINK_SOAK'] and scope['usb_count'](True) == 6000
+  assert scope['PairedUSB'].FRONT_REPLY_MS == 2 and scope['OUTAGE_MS'] == 250 and scope['PANEL_WARMUPS'] == 10
   assert all(k in scope for k in ('diagnostic_hud', 'run_panel_clock', 'panel_session', 'panel_picture', 'PanelClock'))
   plain = level5.native_usb_source(**dict(options, panel=False))
-  for helper in ('diagnostic_hud', 'bench_tcp', 'panel_seed', 'panel_cpu_trial', 'panel_reference', 'send_reference'):
+  for helper in ('diagnostic_hud', 'bench_tcp', 'serve_warmup', 'panel_seed', 'panel_cpu_trial', 'panel_reference', 'send_reference'):
     assert callable(scope[helper]) and f'def {helper}(' not in plain
   def trial(mode, **kw):
     assert mode == level5.NATIVE_USB and kw == options
@@ -6259,3 +6260,98 @@ def test_seed_abort_before_send_and_reject_short():
     level5.usb_send(a, b'key', Msg.INFER_REQ, 1, b'bad')
     with pytest.raises(ValueError, match='Short panel seed'):
       level5.panel_seed(b, b'key')
+
+
+def test_panel_reset_trip_then_first_real_frame(spec, monkeypatch):
+  from concurrent.futures import ThreadPoolExecutor
+  import socket
+  import time
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.nexo_usb.inference import photo_frame
+  for flag in ('JETLINK_PANEL', 'JETLINK_MIDDLE', 'USB_BALANCED'):
+    monkeypatch.setattr(level5, flag, True)
+  checks, calls = [], []
+  gpu = SimpleNamespace(times=[], middle=SimpleNamespace(frames=0), policy=SimpleNamespace(times=[]), bundle=SimpleNamespace(times=[]))
+  session = SimpleNamespace(durations=[[] for _ in range(4)], front_cpu=[])
+
+  def forward(feeds):
+    assert not any(np.any(x) for x in feeds.values())
+    calls.append(tuple(id(v) for v in feeds.values()))
+    for row in (*session.durations, session.front_cpu, gpu.times, gpu.policy.times, gpu.bundle.times):
+      row.append(1.)
+    gpu.middle.frames += 1
+    return {'outputs': np.ones((1, 2576), np.float16)}
+
+  session.run = forward
+  run = level5.usb_runner(spec, session, None, 'native2')
+  reset = run.reset
+  resets = []
+  def clear():
+    resets.append(len(calls))
+    reset()
+  run.reset = clear
+  with ExitStack() as stack:
+    pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+    a, b, c, d, e, f = [level5.bench_tcp(stack.enter_context(sock)) for _ in range(3) for sock in socket.socketpair()]
+    tx = level5.PairedUSB((a, c), 2, reserve=e, duplex=True, recovery=True)
+    rx = level5.PairedUSB((b, d), 2, reserve=f, duplex=True, recovery=True, receive_reserve=True)
+    restore = stack.enter_context(level5.usb_decode(strips=True, reuse=True))
+    key = os.urandom(32)
+    worker = pool.submit(level5.serve_warmup, rx, key, restore, spec, session, gpu, run)
+    record = level5.warm_candidate(tx, key, lambda: checks.append(True))
+    digest = worker.result(timeout=2)
+    level5.verify_warmup(record, digest)
+    assert len(calls) == 10 and len(set(calls)) == 1 and len(checks) == 11 and resets == list(range(11))
+    assert not gpu.middle.frames and not any((*session.durations, session.front_cpu, gpu.times, gpu.policy.times, gpu.bundle.times))
+    assert tx.next_frame == rx.next_frame == 2 and not tx.pending and not rx.pending
+    assert tx.last_aux_sent == rx.last_aux_sent == 0
+    raw = photo_frame(np.arange(6*128*256, dtype=np.uint8).reshape(6, 128, 256), 0).tobytes()
+    state = level5.bridge_state(level5.usb_controls(0, np.zeros(512, np.float32)))
+    block = tx.warm_encoder.initial(raw, state, pipeline=True, three_way=True)
+    level5.split_send(tx, key, Msg.INFER_REQ, block, time.monotonic()+1)
+    assert restore(level5.split_receive((b, d, f), key, Msg.INFER_REQ, level5.RAW_SIZE+5, time.monotonic()+1), b'') == raw+state
+
+
+@pytest.mark.parametrize('fault', ['digest', 'count', 'short', 'overdue', 'nan', 'missing'])
+def test_panel_warmup_rejects_incomplete_proof(fault):
+  digest = 'a'*64
+  row = dict(reset_frames=10, output_sha256=digest, roundtrip_ms=[22.]*10)
+  if fault == 'digest':
+    row['output_sha256'] = 'b'*64
+  if fault == 'count':
+    row['reset_frames'] = 9
+  if fault == 'short':
+    row['roundtrip_ms'].pop()
+  if fault == 'overdue':
+    row['roundtrip_ms'][-1] = 250.01
+  if fault == 'nan':
+    row['roundtrip_ms'][0] = float('nan')
+  with pytest.raises(ValueError, match='reset warm-up'):
+    level5.verify_warmup(None if fault == 'missing' else row, digest)
+
+
+@pytest.mark.parametrize('fault', ['guard', 'drift', 'invalid', 'late'])
+def test_panel_warmup_aborts_before_live_stream(monkeypatch, fault):
+  import numpy as np
+  link = SimpleNamespace(links=[None, None])
+  monkeypatch.setattr(level5, 'request_mss', lambda link: None)
+  tags = []
+  def send(link, key, kind, block, until):
+    block.finish()
+    tags.append(key)
+  def guard():
+    if fault == 'guard' and tags:
+      raise ValueError('guard')
+  def read(*args, **kwargs):
+    if fault == 'invalid':
+      return bytes(5164)
+    if fault == 'late':
+      monkeypatch.setattr(level5, 'OUTAGE_MS', 0)
+    return level5.bridge_reply(np.full(2576, len(tags), np.float16), 1, 0)
+  monkeypatch.setattr(level5, 'split_send', send)
+  monkeypatch.setattr(level5, 'usb_receive', read)
+  with pytest.raises(ValueError, match={'guard': 'guard', 'drift': 'output drift', 'invalid': 'bridge interval', 'late': 'Expired warm-up'}[fault]):
+    level5.warm_candidate(link, b'key', guard)
+  assert len(tags) == len(set(tags)) == (2 if fault == 'drift' else 1)
+  assert not hasattr(link, 'warm_encoder')
