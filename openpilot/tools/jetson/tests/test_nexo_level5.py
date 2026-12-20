@@ -6078,3 +6078,51 @@ def test_late_response_keeps_only_timing_and_never_feeds_back(monkeypatch, case)
   if case in ('full', 'xor'):
     expected['reported_service_ns'] = 23_000_000
   assert evidence == dict(late_reply=expected)
+
+
+@pytest.mark.parametrize('initially_enabled', [True, False])
+@pytest.mark.parametrize('fail', [False, True])
+def test_panel_gc_scope_is_nested_and_reversible(initially_enabled, fail):
+  import gc
+  original = gc.isenabled()
+  thresholds = gc.get_threshold()
+  try:
+    (gc.enable if initially_enabled else gc.disable)()
+    with ExitStack() as stack:
+      if fail:
+        stack.enter_context(pytest.raises(ValueError, match='panel failure'))
+      with level5.panel_gc_window():
+        with level5.panel_gc_window():
+          assert not gc.isenabled()
+        assert not gc.isenabled()
+        if fail:
+          raise ValueError('panel failure')
+    assert gc.isenabled() == initially_enabled and gc.get_threshold() == thresholds
+  finally:
+    (gc.enable if original else gc.disable)()
+
+
+def test_immediate_request_releases_unused_reply_timer_without_collection():
+  import socket
+  import time
+  import weakref
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+
+  class Marker:
+    pass
+
+  with ExitStack() as stack:
+    a, b, c, d = [Link(stack.enter_context(sock)) for _ in range(2) for sock in socket.socketpair()]
+    rx = level5.PairedUSB((b, d), 1, eager=True)
+    tag = os.urandom(32)
+    for i, sender in enumerate((a, c)):
+      level5.usb_send(sender, tag+b'pair'+bytes([i]), Msg.INFER_REQ, 2, b'current')
+    with level5.panel_gc_window():
+      prior = Marker()
+      held = weakref.ref(prior)
+      rx.reply_due = (time.monotonic()+1., Msg.INFER_RESP, 1, prior, 7)
+      del prior
+      assert held() is not None
+      assert level5.usb_receive(rx, tag, Msg.INFER_REQ, 2, 7) == b'current'
+      assert held() is None

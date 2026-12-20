@@ -3670,23 +3670,24 @@ class PairedUSB:
     require(seq == self.next_frame and seq <= self.count+2, 'Invalid paired sequence')
     final = seq == self.count+2
     deadline = time.monotonic() + 2 if until is None else until
-    retry_reply = None
+    check_reply = retry_reply = None
     if self.reply_due is not None:
       when, response_kind, previous, payload, delay = self.reply_due
       self.reply_due = None
       require(previous == seq-1 and observations is None, 'Invalid reply recovery sequence')
-      def check_reply():
+      # Taking the timer list as an argument avoids a cycle that retains early replies.
+      def check_reply(remaining):
         unclear = self.recover_outstanding(secret, response_kind, previous, payload, deadline)
         if self.recovery and unclear:
           second = when + (self.RECHECK_MS-delay)*.001
           if second < retry:
-            observations.insert(0, (second, lambda: self.recover_outstanding(
+            remaining.insert(0, (second, lambda: self.recover_outstanding(
               secret, response_kind, previous, payload, deadline, recheck=True)))
           # A reserve-first request has already spent a recovery interval on the same USB link.
           queue_ms = self.RESCUED_QUEUE_MS if self.primary_received is None else self.QUEUE_CHECK_MS
           early = when + (queue_ms-delay)*.001
           if self.unknown_pair and when < early < min(second, retry):
-            observations.insert(0, (early, lambda: self.early_queue(secret, response_kind, previous, payload, deadline)))
+            remaining.insert(0, (early, lambda: self.early_queue(secret, response_kind, previous, payload, deadline)))
       observations = [(when, check_reply)]
       if JETLINK_FRONT and self.recovery and delay == self.REPLY_CHECK_MS:
         early_at = when - (delay-self.FRONT_REPLY_MS)*.001
@@ -3717,7 +3718,10 @@ class PairedUSB:
         left = min(left, when-time.monotonic())
         if left <= 0:
           observations.pop(0)
-          capture()
+          if capture is check_reply:
+            capture(observations)
+          else:
+            capture()
           continue
       ready, _, _ = select.select(sockets, [], [], left)
       if not self.reserve_done and self.reserve.sock in ready:
@@ -5892,6 +5896,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     print(f'NEXO USB: {key} (1 + {usb_count(balanced, soak=soak)})', file=sys.stderr, flush=True)
     dual = spaced or (paired and key in DUAL_PATHS)
     with ExitStack() as sockets:
+      if panel and candidate:
+        sockets.enter_context(panel_gc_window())
       peers = {}
       connections = 3 if tuned else 2 if dual else 1
       for _ in range(connections):
@@ -7794,6 +7800,20 @@ def jetlink_stem(prefix, samples, progress, *, front=None):
                           front_checks=count*(len(stages)-1))
 
 
+@contextmanager
+def panel_gc_window():
+  """Carrot daemon policy scoped to a single bounded bench session in a private process."""
+  import gc
+  enabled = gc.isenabled()
+  if enabled:
+    gc.disable()
+  try:
+    yield
+  finally:
+    if enabled:
+      gc.enable()
+
+
 def recovery_step(link, secret, seq, state, local):
   """Detached replay only. Quarantine a failed stream before resetting and running the same input."""
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
@@ -8010,7 +8030,11 @@ def native_usb_trial(release, progress):
     panel = None
     if JETLINK_PANEL:
       progress['phase'] = 'diagnostic_panel'
+      import gc
       panel_scope = files.enter_context(ExitStack())
+      if gc.isenabled():
+        gc.collect()  # Before the panel starts, with no frame outstanding.
+      panel_scope.enter_context(panel_gc_window())
       panel = panel_scope.enter_context(diagnostic_hud())
       print('NEXO HUD:', panel['state'] if isinstance(panel, dict) else 'diagnostic 20 FPS', file=sys.stderr, flush=True)
     progress['phase'] = 'native_fixed'
@@ -8167,7 +8191,8 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions += (HudWindow, send_intake)
   if panel:
     preamble += 'JETLINK_PANEL = True\n'
-    functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, recovery_step, recovery_replay, panel_recovery, bridge_values)
+    functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window,
+                  recovery_step, recovery_replay, panel_recovery, bridge_values)
   if fused:
     preamble += 'JETLINK_FUSED = True\n'
     functions += (late_transitions, split_receive)
@@ -8463,6 +8488,10 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
   if bundle:
     source = bundle_source(source)
   command = probe.ssh_command(None) + [str(ROOT / 'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
+  if panel:
+    import gc
+    if gc.isenabled():
+      gc.collect()  # No peer or timed socket exists yet.
   probe.guard()
   with probe.child(command) as peer:
     timeout = 530 + (HEADROOM_LIMIT_S if mode in (*RESERVE_MODES, *CPU_MODES) else 0)
