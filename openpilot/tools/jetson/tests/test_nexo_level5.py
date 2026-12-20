@@ -5563,7 +5563,9 @@ def test_panel20_completed_writes(case):
 
 
 @pytest.mark.parametrize('mode', ['reflected', 'independent', 'bad_lane', 'missing'])
-def test_panel20_triple_opening(monkeypatch, mode):
+@pytest.mark.parametrize('home', [True, False])
+def test_panel20_triple_opening(monkeypatch, mode, home):
+  monkeypatch.setattr(level5, 'HOME_HUD', home)
   from socket import socketpair
   import time
   import numpy as np
@@ -6849,7 +6851,109 @@ def test_panel_home_recovery_deadline(monkeypatch):
   row = level5.panel_recovery(items, lambda i, reset: items[i])
   assert level5.verify_recovery(row, reference) and row['deadline_ms'] == 50
   assert row['before_237ms'] and set(row['attempt_ms']) == {'late', 'late237'}
+  assert set(row['recompute_ms']) == set(row['quarantine_ms']) == set(row['elapsed_ms'])
+  with pytest.raises(ValueError, match='recovery stages'):
+    level5.verify_recovery(dict(row, recompute_ms=dict(row['recompute_ms'], late=999)), reference)
   row['elapsed_ms']['late'] = 237
+  row['recompute_ms']['late'] = 237-row['quarantine_ms']['late']
   assert level5.verify_recovery(row, reference) and not row['before_237ms']
   with pytest.raises(ValueError):
     level5.verify_recovery(dict(row, deadline_ms=150), reference)
+
+
+@pytest.mark.parametrize('fault', ['length', 'short', 'outside_home', 'body', 'ok'])
+def test_home_three_block_raster(monkeypatch, fault):
+  import time
+  import zstandard as zstd
+  from openpilot.tools.nexo_usb.inference import photo_planes, photo_frame
+  for name in ('HOME_HUD', 'JETLINK_RENDERER', 'JETLINK_PANEL', 'JETLINK_MIDDLE', 'USB_BALANCED'):
+    monkeypatch.setattr(level5, name, True)
+  photo = photo_frame(photo_planes(Path(__file__).resolve().parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg'), 0).tobytes()
+  state = bytes(level5.RAW_SIZE-level5.IMAGE_SIZE)
+  encoder = level5.StreamEncoder(zstd.ZstdCompressor(level=1))
+  blocks = encoder.initial(photo, state, pipeline=True, three_way=True)
+  pieces = []
+  def send(lane, secret, kind, seq, payload, timeout):
+    # The next stage is not transformed until the preceding write.
+    assert len(blocks.rows) == (120 if not pieces else 72)
+    pieces.append(payload)
+    lane.last_send = dict(bytes_written=len(payload)+64)
+  monkeypatch.setattr(level5, 'usb_send', send)
+  monkeypatch.setattr(level5, 'usb_receive', lambda *args, **kw: pieces.pop(0))
+  lanes = [SimpleNamespace() for _ in range(3)]
+  link = SimpleNamespace(links=lanes[:2], reserve=lanes[2], three_way=True)
+  level5.split_send(link, b'key', 1, blocks, time.monotonic()+1)
+  assert pieces[0][0] == 9 and link.last_send['tail_encode_ns'] > 0
+  if fault == 'short':
+    pieces[2] = pieces[2][:8]
+  if fault == 'length':
+    pieces[1] += b'x'
+  if fault == 'outside_home':
+    monkeypatch.setattr(level5, 'HOME_HUD', False)
+  if fault == 'body':
+    pieces[0] = pieces[0][:1]+bytes([pieces[0][1]^1])+pieces[0][2:]
+  def restore():
+    packet = level5.split_receive(lanes, b'key', 1, level5.RAW_SIZE+5, time.monotonic()+1)
+    with level5.usb_decode(strips=True, reuse=True) as decode:
+      return decode(packet, b'')
+  if fault == 'ok':
+    assert restore() == photo+state
+  else:
+    with pytest.raises(ValueError, match='checksum' if fault == 'body' else 'Invalid staged raster'):
+      restore()
+
+
+@pytest.mark.parametrize('mirror', [True, False])
+def test_home_gpu_pack_mirror_and_padding(mirror):
+  from contextlib import contextmanager
+  import numpy as np
+  data = np.zeros((2880, 464), np.uint8)
+  data[:, 462:] = 255
+  data[1920:, :462] = 128
+  class UI:
+    @contextmanager
+    def render_to_nv12_buffer(self, state, *layout, flip_x):
+      assert layout == (462, 1920, 464, 1920, 960, 464*1920, data.size)
+      assert flip_x is not mirror
+      yield data
+  source = object()
+  def guard(fn, current):
+    assert current() is source
+    return fn
+  level5.home_nv12_capture(UI, SimpleNamespace(guarded_capture=guard, _vehicle_source=source))
+  ui = UI()
+  for _ in range(2):
+    with ui.render_to_rgba_buffer(None, portrait_upload=True, output_width=462, output_height=1920, flip_x=mirror) as (raw, w, h):
+      assert len(raw) == w*h*3//2 and raw.obj is ui._sim_planes
+      assert raw == data[:, :462].tobytes()
+  with pytest.raises(ValueError, match='panel layout'), ui.render_to_rgba_buffer(
+      None, portrait_upload=False, output_width=1920, output_height=462, flip_x=mirror):
+    pass
+
+
+def test_home_nv12_encoder_layout():
+  class Pipeline:
+    encoder_width, encoder_height = 462, 1920
+    def _ffmpeg_command(self, ffmpeg, encoder, output_muxer):
+      return [ffmpeg, '-pix_fmt', 'rgba', '-i', 'pipe:0', '-pix_fmt', 'yuv420p', '-g', '1']
+    def _write_all(self, fd, data, size):
+      assert size == len(data) == 462*1920*3//2
+  pipe = level5.home_nv12_pipeline(Pipeline)()
+  assert pipe._ffmpeg_command('ffmpeg', 'libx264', 'avi')[2:] == ['nv12', '-i', 'pipe:0', '-pix_fmt', 'yuv420p', '-g', '1']
+  pipe._write_all(1, bytes(462*1920*3//2), 462*1920*4)
+  with pytest.raises(ValueError, match='Incomplete'):
+    pipe._write_all(1, b'x', 462*1920*4)
+
+
+@pytest.mark.parametrize('server,remaining,expected', [(True, .24, .002), (False, .23, .001), (False, .245, .003)])
+def test_home_copy_budget(monkeypatch, server, remaining, expected):
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  link = SimpleNamespace(last_aux_sent=0, receive_reserve=server, request_started=(2, 100.), reply_start=100.,
+                         reserve=SimpleNamespace(sock=object()))
+  waits = []
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: 100.+sum(waits)))
+  monkeypatch.setattr(level5, 'select', SimpleNamespace(select=lambda *args: waits.append(args[-1])))
+  level5.panel_copy_slot(link, 2, 100.+remaining)
+  assert waits == pytest.approx([expected])
+  if server:
+    assert link.FRONT_REPLY_MS == pytest.approx(2)
