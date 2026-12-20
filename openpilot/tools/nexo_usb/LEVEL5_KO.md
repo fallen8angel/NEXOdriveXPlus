@@ -2404,3 +2404,14 @@ Jetlink의 MIT 고지와 기존 XPlus NCM 프레임 처리를 유지했습니다
 ### 검증 범위
 
 개발 환경에서 집중 검사 24건이 통과했습니다. 정상 9,001개 기준값 왕복, 부호만 다른 0, 잘못된 인증과 순서, 부분 블록, 해시 불일치, 연결 종료, 시간 초과, 보호 조건 상실을 포함합니다. 별도 로컬 TCP 모의 응답 141건과 원본 CPU 추론 140프레임 대조도 일치했습니다. 동시 부하가 있던 개발 환경의 복귀 시간은 최대 569.980ms로 237ms 기준을 초과했습니다. Jetson 실기에서 다시 확인하기 전 메인 병합과 배포를 보류합니다.
+
+### 패널 벤치의 추론 실패 처리
+
+당근깃 `ajouatom/openpilot`의 `carrot-wip` 커밋 `db28363f14d73f9e84f8652bdc7793fe283dd9d4`에서
+`third_party/jetlink/jetlink/queues.py`의 StatefulQueues 오류 처리와
+`tools/jetlink/test_device_state.py`의 초기화 순서를 확인했다.
+Jetlink는 MIT 라이선스다. 새 모델의 입력 구조와 GPU 전용 상태 복사는 이식하지 않았다.
+기존 `fallen8angel/carrot-jetson` main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의
+PolicyQueues를 유지하고 패널 시험에서만 잘못된 입력, 비정상 출력 또는 실행 예외가 발생하면
+네 개의 이력 버퍼를 초기화하고 예외를 전달한다. 명시적인 초기화 전에는 다음 호출을 거부한다.
+실패한 시험을 자동 재개하거나 프레임을 건너뛰지 않는다. 장치와 주행 중 복귀는 별도의 검증 대상이다.

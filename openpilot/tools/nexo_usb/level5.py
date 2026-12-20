@@ -4390,9 +4390,35 @@ def usb_runner(spec, session, gpu, key):
     validate_outputs(features, STAGE_SHAPES)
     args[tail_input(key)] = features[tap]
     return snapshot(session.run(args))
-  if JETLINK_PANEL:
-    run.reset = queue.reset
-  return run
+  if not JETLINK_PANEL:
+    return run
+
+  # As in Carrot's StatefulQueues, discard recurrent history on a failed
+  # step. This bench owns four PolicyQueues rings, not device state taps.
+  # Never resume at the next frame with stale or silently zeroed history.
+  ready = True
+  def reset():
+    nonlocal ready
+    ready = False
+    queue.reset()
+    ready = True
+
+  def checked(image, packed):
+    nonlocal ready
+    require(ready, 'Panel history requires explicit reset')
+    ready = False
+    try:
+      require(image.dtype == np.uint8 and packed.dtype == np.float32 and packed.shape == (spec.packed_nelem,)
+              and np.isfinite(packed).all(), 'Invalid panel image or feedback')
+      result = run(image, packed)
+    except Exception:
+      queue.reset()
+      raise
+    ready = True
+    return result
+
+  checked.reset = reset
+  return checked
 
 
 def bridge_state(packed):

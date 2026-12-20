@@ -7154,3 +7154,48 @@ def test_home_sender_failure_diagnostic(monkeypatch, capsys, cause, code):
   with pytest.raises(RuntimeError, match='block 1: '+code):
     level5.send_home_reference(None, b'private', b'data', {})
   assert capsys.readouterr().err.strip() == 'Jetson panel_reference block 1: '+code
+
+
+@pytest.mark.parametrize('failure', ['scalar', 'shape', 'nan', 'exception'])
+def test_panel_recurrent_fault_blocks_continuation_until_clean_reset(spec, monkeypatch, failure):
+  import numpy as np
+  from jetlink.queues import PolicyQueues
+
+  monkeypatch.setattr(level5, 'JETLINK_PANEL', True)
+  resets = []
+  reset = PolicyQueues.reset
+  def observe(queue):
+    reset(queue)
+    for ring in (queue.img_q, queue.big_img_q, queue.feat_q, queue.desire_q):
+      assert ring.head == 0 and not ring.buf.any()
+    resets.append(True)
+  monkeypatch.setattr(PolicyQueues, 'reset', observe)
+
+  calls = []
+  def forward(feeds):
+    calls.append(tuple(id(value) for value in feeds.values()))
+    if len(calls) == 6 and not resets:
+      if failure == 'exception':
+        raise RuntimeError('injected')
+      return {'outputs': np.full((1, 2576), np.nan, np.float16)}
+    if resets:
+      assert not any(x.any() for x in feeds.values())
+    return Reference().run(feeds)
+
+  run = level5.usb_runner(spec, SimpleNamespace(run=forward), None, 'native2')
+  image = np.ones(spec.warped_shape, np.uint8)
+  packed = np.ones(spec.packed_nelem, np.float32)
+  for _ in range(5):
+    run(image, packed)
+  if failure == 'scalar':
+    packed[-1] = np.inf
+  with pytest.raises((ValueError, RuntimeError), match='Invalid panel|injected|finite contract'):
+    run(image, packed[:-1] if failure == 'shape' else packed)
+  assert resets == [True] and len(calls) == (5 if failure in ('scalar', 'shape') else 6)
+  image.fill(0)
+  packed.fill(0)
+  with pytest.raises(ValueError, match='explicit reset'):
+    run(image, packed)
+  run.reset()
+  assert not run(image, packed).any()
+  assert resets == [True, True] and len(set(calls)) == 1
