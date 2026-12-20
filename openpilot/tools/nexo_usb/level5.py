@@ -7928,6 +7928,23 @@ def panel_reference(planes, spec, frames, run):
   return results, record
 
 
+def panel_cpu_trial(spec, frames, reference, progress):
+  progress['phase'] = 'panel_seed'
+  with usb_listener('panel_seed') as (seed_link, key):
+    planes = panel_seed(seed_link, key)
+  progress['phase'] = 'local_reference'
+  expected, control = panel_reference(planes, spec, frames, reference)
+  # Rebuild the independent queue from frame zero. Never substitute a saved output for inference.
+  progress['phase'] = 'isolated_recovery'
+  replay = recovery_replay(spec, frames, expected, reference)
+  control['recovery'] = panel_recovery(expected, replay)
+  del replay
+  progress['phase'] = 'panel_reference_transfer'
+  with usb_listener('panel_reference') as (output_link, key):
+    send_reference(output_link, key, expected, control)
+  return expected, control
+
+
 def send_reference(link, key, expected, record):
   """Send the original FP16 bytes after CPU inference, with bounded 3-frame messages and one final receipt."""
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
@@ -8137,20 +8154,7 @@ def native_usb_trial(release, progress):
           feeds[name] = feeds[name].astype(np.uint8)
         return snapshot(ref.run(feeds))
       if JETLINK_PANEL:
-        progress['phase'] = 'panel_seed'
-        with usb_listener('panel_seed') as (seed_link, key):
-          planes = panel_seed(seed_link, key)
-        progress['phase'] = 'local_reference'
-        expected, control = panel_reference(planes, spec, frames, reference)
-        records[NATIVE_PATHS[0]] = control
-        # Rebuild the independent queue from frame zero. Never substitute a saved output for inference.
-        progress['phase'] = 'isolated_recovery'
-        replay = recovery_replay(spec, frames, expected, reference)
-        records[NATIVE_PATHS[0]]['recovery'] = panel_recovery(expected, replay)
-        del replay
-        progress['phase'] = 'panel_reference_transfer'
-        with usb_listener('panel_reference') as (output_link, key):
-          send_reference(output_link, key, expected, control)
+        expected, records[NATIVE_PATHS[0]] = panel_cpu_trial(spec, frames, reference, progress)
       else:
         expected = exchange(NATIVE_PATHS[0], reference)
     del reference
@@ -8355,7 +8359,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     # Ship the identical image generator without requiring the Comma tools package on Jetson.
     preamble += 'JETLINK_PANEL = True\ndef panel_generator():\n  import numpy as np\n'
     preamble += indent(inspect.getsource(panel_generator()), '  ') + '  return photo_frame\n'
-    functions += (bench_tcp, panel_seed, panel_reference, send_reference)
+    functions += (bench_tcp, panel_seed, panel_reference, panel_cpu_trial, send_reference)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
   if fused:

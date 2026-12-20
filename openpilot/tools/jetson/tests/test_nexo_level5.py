@@ -5468,7 +5468,9 @@ def test_panel20_cli_and_shipping(monkeypatch, capsys, result):
   exec(level5.bundle_source(src), scope)
   assert scope['JETLINK_PANEL'] and scope['JETLINK_SOAK'] and scope['usb_count'](True) == 6000
   assert all(k in scope for k in ('diagnostic_hud', 'run_panel_clock', 'panel_session', 'panel_picture', 'PanelClock'))
-  assert 'def diagnostic_hud(' not in level5.native_usb_source(**dict(options, panel=False))
+  plain = level5.native_usb_source(**dict(options, panel=False))
+  for helper in ('diagnostic_hud', 'bench_tcp', 'panel_seed', 'panel_cpu_trial', 'panel_reference', 'send_reference'):
+    assert callable(scope[helper]) and f'def {helper}(' not in plain
   def trial(mode, **kw):
     assert mode == level5.NATIVE_USB and kw == options
     if result == 'abort':
