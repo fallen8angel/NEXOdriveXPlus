@@ -7021,3 +7021,136 @@ def test_home_scheduler_evidence(monkeypatch, value, expected):
     return value
   monkeypatch.setattr(Path, 'read_bytes', read)
   assert level5.home_runqueue_ns() == expected
+
+
+@pytest.fixture
+def home_index(monkeypatch):
+  import hashlib
+  import numpy as np
+  for flag in ('HOME_HUD', 'JETLINK_RENDERER'):
+    monkeypatch.setattr(level5, flag, True)
+  monkeypatch.setattr(level5, 'SOAK_FRAMES', 9000)
+  rows = [np.full(2576, i % 251, np.float16) for i in range(9001)]
+  digest = hashlib.sha256()
+  for v in rows:
+    digest.update(v)
+  monkeypatch.setattr(level5, 'RENDERER_BASELINE', digest.hexdigest())
+  times = dict(late=130, late237=130, closed=80, stale=80, short=80, nan=80, auth=80)
+  recovery = dict(scope='jetson_cpu_socketpair', deadline_ms=50, cooldown_ms=5000, delayed_ms=700,
+                  elapsed_ms=times, rejoin_sha256=hashlib.sha256(rows[3]).hexdigest(), rejoin_frame=3,
+                  prepared_cpu=True, attempt_ms=dict(late=700, late237=237), vehicle_fallback_verified=False,
+                  quarantine_ms={k: t-80 for k, t in times.items()}, recompute_ms=dict.fromkeys(times, 80),
+                  same_frame_sha256=hashlib.sha256(rows[1].tobytes()*7).hexdigest())
+  return rows, dict(mode='local_cpu', frames=len(rows), seed_sha256='seed', recovery=recovery, output_sha256=digest.hexdigest())
+
+
+def test_home_index_round_trip_with_shipped_worker(home_index):
+  from concurrent.futures import ThreadPoolExecutor
+  import hashlib
+  import socket
+  rows, record = home_index
+  scope = {}
+  exec(level5.bundle_source(level5.native_usb_source(tuned=True, stem=True, policy_gpu=True, front_gpu=True,
+                                                    bundle=True, middle=True, fused=True, soak=True, panel=True)), scope)
+  packet = scope['home_reference_packet'](rows, record)
+  assert len(packet) == 308512 and record['reference_transfer']['blocks'] == 19
+  results, checks = [], []
+  with ExitStack() as stack:
+    pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+    a, b = [level5.bench_tcp(stack.enter_context(sock)) for sock in socket.socketpair()]
+    key = os.urandom(32)
+    task = pool.submit(scope['send_home_reference'], a, key, packet, record)
+    output = level5.receive_home_reference(b, key, 'seed', results, lambda: checks.append(1))
+    task.result(timeout=2)
+    assert output['recovery']['before_237ms'] and output['recovery']['before_700ms']
+    assert len(checks) == 21
+    assert results[:4] == [v.tobytes() for v in rows[:4]]
+    assert results[4:] == [hashlib.sha256(v).digest() for v in rows[4:]]
+    assert all(level5.home_output_token(i, row.tobytes()) == results[i] for i, row in enumerate(rows))
+    rows[251][0] = -0.
+    assert rows[251][0] == 0 and level5.home_output_token(251, rows[251].tobytes()) != results[251]
+    with pytest.raises(ValueError, match='history'):
+      scope['home_reference_packet'](rows, record)
+
+
+@pytest.mark.parametrize('fault', ['header', 'disconnect', 'timeout', 'receipt', 'digest', 'short', 'count',
+                                  'seed', 'guard', 'layout', 'baseline', 'recovery', 'auth', 'sequence'])
+def test_home_index_failure_is_atomic(monkeypatch, home_index, fault):
+  from openpilot.tools.jetson.transport.base import LinkError, LinkTimeout
+  rows, record = home_index
+  payload = level5.home_reference_packet(rows, record)
+  if fault == 'count':
+    record['frames'] -= 1
+  if fault == 'seed':
+    record['seed_sha256'] = 'other'
+  if fault == 'layout':
+    record['reference_transfer']['blocks'] -= 1
+  if fault == 'baseline':
+    record['output_sha256'] = 'a'*64
+  if fault == 'recovery':
+    record['recovery']['rejoin_sha256'] = 'a'*64
+  if fault == 'digest':
+    payload = payload[:-1]+bytes([payload[-1]^1])
+  key = os.urandom(32)
+  sent, results = [], []
+  def check():
+    if fault == 'guard':
+      raise RuntimeError('Offroad lost')
+  def recv(timeout):
+    assert timeout == .25
+    seq = len(sent)+1
+    sent.append(seq)
+    if (fault == 'header' and seq == 1) or (fault == 'disconnect' and seq == 3):
+      raise LinkError('private data')
+    if fault == 'timeout' and seq == 3:
+      raise LinkTimeout('private data')
+    body = json.dumps(record).encode() if seq == 1 else payload[(seq-2)*16384:(seq-1)*16384]
+    if fault == 'short' and seq == 20:
+      body = body[:-1]
+    from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+    if fault == 'sequence' and seq == 2:
+      seq += 1
+    tag = level5.usb_tag(b'wrong' if fault == 'auth' and seq == 2 else key, Msg.INFER_RESP, seq, body)
+    return SimpleNamespace(msg_type=Msg.INFER_RESP, seq=seq, payload=memoryview(tag+body), flags=0)
+  def send(*args, **kwargs):
+    assert fault == 'receipt'
+    raise LinkError('private data')
+  with pytest.raises((ValueError, RuntimeError)) as exc:
+    level5.receive_home_reference(SimpleNamespace(recv=recv, send=send), key, 'seed', results, check)
+  assert results == [] and 'private data' not in str(exc.value)
+  if fault in ('disconnect', 'timeout'):
+    assert 'block 2/19' in str(exc.value) and 'received=16384/308512' in str(exc.value)
+  if fault in ('receipt', 'header'):
+    assert fault in str(exc.value)
+  if fault in ('digest', 'short', 'recovery', 'receipt'):
+    assert sent[-1] == 20
+
+
+def test_home_jetson_rejects_byte_drift_before_feedback(monkeypatch):
+  import numpy as np
+  spec = SimpleNamespace(warped_shape=(2, 6, 128, 256), output_slices={'hidden_state': slice(1064, 1576)})
+  expected = np.zeros(2576, np.float16)
+  changed = expected.copy()
+  changed[0] = -0.
+  image = bytes(level5.IMAGE_SIZE)
+  raw = image+level5.usb_controls(0, np.zeros(512, np.float32)).tobytes()
+  monkeypatch.setattr(level5, 'usb_receive', lambda *args: b'data')
+  monkeypatch.setattr(level5, 'usb_send', lambda *args: pytest.fail('sent a changed result'))
+  monkeypatch.setattr(level5, 'usb_count', lambda _: 0)
+  with pytest.raises(ValueError, match='Jetson original output drift at frame 0'):
+    level5.usb_serve(None, b'key', spec, lambda *_: changed, [image], lambda *_: raw, original=[expected])
+
+
+@pytest.mark.parametrize('cause,code', [('timeout', 'timeout'), ('socket', 'errno=104'), ('closed', 'peer_closed')])
+def test_home_sender_failure_diagnostic(monkeypatch, capsys, cause, code):
+  from openpilot.tools.jetson.transport.base import LinkError
+  def send(link, key, kind, seq, payload, *, timeout):
+    assert timeout == .25
+    if seq == 2:
+      errors = {'timeout': LinkError('NCM message send deadline expired'), 'socket': ConnectionResetError(104, 'private'),
+                'closed': LinkError('NCM peer disconnected')}
+      raise LinkError('private') from errors[cause]
+  monkeypatch.setattr(level5, 'usb_send', send)
+  with pytest.raises(RuntimeError, match='block 1: '+code):
+    level5.send_home_reference(None, b'private', b'data', {})
+  assert capsys.readouterr().err.strip() == 'Jetson panel_reference block 1: '+code

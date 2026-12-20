@@ -5224,7 +5224,7 @@ def panel_reply_window(link, frame, service_ns):
   link.reply_start = time.monotonic()
 
 
-def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False):
+def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False, original=None):
   import numpy as np
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   results, durations = [], []
@@ -5236,6 +5236,8 @@ def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False):
     initial_tx = tcp_retrans(link)
   hidden = np.zeros(512, np.float32)
   count = usb_count(USB_BALANCED)
+  if original is not None:
+    require(len(original) == count+1, 'Incomplete Jetson reference')
   for i in range(count + 1):
     payload = usb_receive(link, secret, Msg.INFER_REQ, i+1, RAW_SIZE+5)
     if hud and i and link.primary_received is not None:
@@ -5258,6 +5260,9 @@ def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False):
     require((bridge_state(packed) if USB_BRIDGE else packed.tobytes()) == raw[IMAGE_SIZE:], 'Remote feedback mismatch')
     image = np.frombuffer(prior, np.uint8).reshape(spec.warped_shape)
     actual = run(image, packed)
+    if original is not None:
+      # Compare before returning any candidate result or using its recurrent state.
+      require(actual.tobytes() == original[i].tobytes(), f'Jetson original output drift at frame {i}')
     hidden = actual[spec.output_slices['hidden_state']]
     results.append(actual)
     encoded = encode_reply_delta(actual.tobytes(), results[-2].tobytes()) if delta_replies and i else None
@@ -6349,9 +6354,10 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       values = np.frombuffer(response, np.float32)
       require(values.shape == (2576,) and np.isfinite(values).all(), 'Invalid USB inference')
     if journal is not None:
-      # The reference bytes stay on Comma, never sent as feedback to the candidate.
+      # Compare the reconstructed output independently before advancing the Comma history.
       if candidate:
-        require(response[12:] == reference[i], f'Original output drift at frame {i}')
+        observed = home_output_token(i, previous_reply) if HOME_HUD else previous_reply
+        require(observed == reference[i], f'Original output drift at frame {i}')
       else:
         reference.append(response[12:])
     hidden = values[1064:1576].copy()
@@ -6621,9 +6627,16 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           seed = panel_seed(links[0], secret, planes, check=check)
           print('NEXO Jetson CPU reference running locally (no timed USB requests)', file=sys.stderr, flush=True)
         else:
-          timings['native_control'] = receive_reference(links[0], secret, seed, reference, check)
+          if HOME_HUD:
+            try:
+              timings['native_control'] = receive_home_reference(links[0], secret, seed, reference, check)
+            except (OSError, ValueError, RuntimeError) as exc:
+              return failure(exc, 'panel_reference_transfer')
+          else:
+            timings['native_control'] = receive_reference(links[0], secret, seed, reference, check)
           checks = len(timings['native_control']['recovery']['elapsed_ms'])
-          print(f'NEXO verified reference bytes: {len(reference)} frames, {checks} recovery checks', file=sys.stderr, flush=True)
+          label = 'reference index' if HOME_HUD else 'reference bytes'
+          print(f'NEXO verified {label}: {len(reference)} frames, {checks} recovery checks', file=sys.stderr, flush=True)
         check()
         probe.require_usb_route('usb0')
         continue
@@ -8737,9 +8750,110 @@ def panel_cpu_trial(spec, frames, reference, progress):
   control['recovery'] = panel_recovery(expected, replay)
   del replay
   progress['phase'] = 'panel_reference_transfer'
+  # Prepare before opening the socket so CPU work cannot consume a transfer deadline.
+  packet = home_reference_packet(expected, control) if HOME_HUD else None
   with usb_listener('panel_reference') as (output_link, key):
-    send_reference(output_link, key, expected, control)
+    if HOME_HUD:
+      send_home_reference(output_link, key, packet, control)
+    else:
+      send_reference(output_link, key, expected, control)
   return expected, control
+
+
+def home_output_token(i, raw):
+  require(len(raw) == 5152, 'Invalid home output size')
+  return raw if i < 4 else hashlib.sha256(raw).digest()
+
+
+def home_reference_packet(expected, record):
+  """Keep all CPU bytes on Jetson. Transfer four recovery frames and ordered digests for the rest."""
+  require(len(expected) == record['frames'] == usb_count(True, soak=True)+1 and len(expected) >= 4,
+          'Invalid home reference count')
+  packet = bytearray()
+  full = hashlib.sha256()
+  for i, output in enumerate(expected):
+    raw = output.tobytes()
+    packet.extend(home_output_token(i, raw))
+    full.update(raw)
+  require(full.hexdigest() == record['output_sha256'], 'Changed CPU reference history')
+  record['reference_transfer'] = dict(format='fp16_4_sha256_v1', payload_bytes=len(packet),
+                                      blocks=(len(packet)+16383)//16384, sha256=hashlib.sha256(packet).hexdigest())
+  return bytes(packet)
+
+
+def home_reference_error(exc):
+  """Report only transport categories and OS error numbers, never raw socket text."""
+  from openpilot.tools.jetson.transport.base import LinkTimeout
+  reason = type(exc).__name__
+  for _ in range(4):
+    if isinstance(exc, (LinkTimeout, TimeoutError)) or str(exc) in ('NCM message send deadline expired', 'send timed out; link abandoned'):
+      return 'timeout'
+    if str(exc) == 'NCM peer disconnected':
+      return 'peer_closed'
+    if isinstance(exc, OSError) and type(exc.errno) is int:
+      return f'errno={exc.errno}'
+    exc = exc.__cause__
+    if exc is None:
+      break
+  return reason
+
+
+def send_home_reference(link, key, packet, record):
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  header = json.dumps(record, allow_nan=False, separators=(',', ':')).encode()
+  require(len(header) <= 2048, 'Oversized reference header')
+  stage = 'header'
+  try:
+    usb_send(link, key, Msg.INFER_RESP, 1, header, timeout=.25)
+    for i, offset in enumerate(range(0, len(packet), 16384)):
+      stage = f'block {i+1}'
+      usb_send(link, key, Msg.INFER_RESP, i+2, packet[offset:offset+16384], timeout=.25)
+    stage = 'receipt'
+    receipt = usb_receive(link, key, Msg.INFER_REQ, 1, 32, timeout=.25)
+    require(receipt.hex() == record['reference_transfer']['sha256'], 'Home reference receipt mismatch')
+  except OSError as exc:
+    message = f'Jetson panel_reference {stage}: {home_reference_error(exc)}'
+    print(message, file=sys.stderr, flush=True)
+    raise RuntimeError(message) from exc
+
+
+def receive_home_reference(link, key, seed, reference, check):
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  count = usb_count(True, soak=True)+1
+  size = 4*5152 + (count-4)*32
+  blocks = (size+16383)//16384
+  require(count >= 4 and not reference, 'Invalid home reference history')
+  stage = 'header'
+  packet = bytearray()
+  try:
+    record = json.loads(usb_receive(link, key, Msg.INFER_RESP, 1, 2048, timeout=.25))
+    require(isinstance(record, dict) and record.get('mode') == 'local_cpu' and record.get('frames') == count
+            and record.get('seed_sha256') == seed and record.get('output_sha256') == RENDERER_BASELINE,
+            'Wrong home reference session or CPU baseline')
+    meta = record.get('reference_transfer')
+    require(isinstance(meta, dict) and meta.get('format') == 'fp16_4_sha256_v1'
+            and meta.get('payload_bytes') == size and meta.get('blocks') == blocks, 'Invalid home reference layout')
+    for i in range(blocks):
+      check()
+      stage = f'block {i+1}/{blocks}'
+      limit = min(16384, size-len(packet))
+      chunk = usb_receive(link, key, Msg.INFER_RESP, i+2, limit, timeout=.25)
+      require(len(chunk) == limit, 'Short home reference block')
+      packet.extend(chunk)
+    check()
+    digest = hashlib.sha256(packet)
+    require(digest.hexdigest() == meta.get('sha256'), 'Changed home reference packet')
+    rows = [bytes(packet[i:i+5152]) for i in range(0, 4*5152, 5152)]
+    rows.extend(bytes(packet[i:i+32]) for i in range(4*5152, size, 32))
+    require(len(rows) == count and verify_recovery(record.get('recovery'), rows), 'Invalid home recovery proof')
+    record['recovery']['before_700ms'] = True
+    check()
+    stage = 'receipt'
+    usb_send(link, key, Msg.INFER_REQ, 1, digest.digest(), timeout=.25)
+  except OSError as exc:
+    raise RuntimeError(f'Comma panel_reference {stage}: {home_reference_error(exc)}, received={len(packet)}/{size}') from exc
+  reference.extend(rows)
+  return record
 
 
 def send_reference(link, key, expected, record):
@@ -8981,7 +9095,9 @@ def native_usb_trial(release, progress):
         progress['phase'] = 'wire_' + key
       if cpu_samples is not None:
         run = observe_cpu(run, cpu_samples)
-      outputs, service = usb_serve(link, secret, spec, run, frames, restore, delta_replies=tuned and key == 'native_tuned')
+      original_rows = expected if JETLINK_PANEL and HOME_HUD else None
+      outputs, service = usb_serve(link, secret, spec, run, frames, restore, delta_replies=tuned and key == 'native_tuned',
+                                   original=original_rows)
     require(len(outputs) == len(frames) == usb_count(True)+1, 'Missing native frames')
     records[key] = dict(service_ms=service, request_pair=link.summary(),
                         output_sha256=hashlib.sha256(b''.join(v.tobytes() for v in outputs)).hexdigest())
@@ -9226,6 +9342,8 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     preamble += f'OUTAGE_MS = {OUTAGE_MS}\nJETLINK_PANEL = True\ndef panel_generator():\n  import numpy as np\n'
     preamble += indent(inspect.getsource(panel_generator()), '  ') + '  return photo_frame\n'
     functions += (bench_tcp, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed, panel_reference, panel_cpu_trial, send_reference)
+    if HOME_HUD:
+      functions += (home_output_token, home_reference_packet, home_reference_error, send_home_reference)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window, start_panel,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
     if JETLINK_RENDERER:
