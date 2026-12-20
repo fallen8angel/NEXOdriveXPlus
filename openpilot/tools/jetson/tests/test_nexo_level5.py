@@ -6547,7 +6547,7 @@ def test_panel_overlap_every_row_boundary(direct):
         a[-1, -1, column] ^= 1
 
 
-@pytest.mark.parametrize('case', ['ok', 'missing', 'order', 'fast', 'duplicate'])
+@pytest.mark.parametrize('case', ['ok', 'missing', 'order', 'fast', 'duplicate', 'wall', 'cpu', 'queue'])
 def test_panel_tight_slots(case):
   import numpy as np
   times = [49_000_000, 44_999_999, 45_000_000, 48_000_000, 50_000_000, 47_000_000]
@@ -6559,6 +6559,13 @@ def test_panel_tight_slots(case):
   rows = evidence['tight_slots']
   assert evidence['tight_count'] == 4 and [r['frame'] for r in rows] == [4, 3, 5]
   assert len(evidence['slots']) == 1
+  cost = rows[0]['write_cost'] = dict(wall_ns=3, cpu_ns=2, runqueue_ns=None)
+  if case == 'wall':
+    cost.update(wall_ns=4)
+  if case == 'cpu':
+    cost.update(cpu_ns=True)
+  if case == 'queue':
+    cost.update(runqueue_ns=-1)
   if case == 'ok':
     level5.verify_panel_observations(report)
     return
@@ -7549,3 +7556,160 @@ def test_home_fast_strip_roundtrip_and_changed_overlap(monkeypatch, changed):
     assert restore(packet, old.tobytes()) == shifted.tobytes()+state
     with pytest.raises(ValueError, match='checksum'):
       restore(packet[:1]+bytes([packet[1]^1])+packet[2:], old.tobytes())
+
+
+@pytest.mark.parametrize('mode, written, stage, calls', [
+  ('full', 673, 'complete', 1), ('partial', 4, 'partial', 1), ('two', 673, 'complete', 2),
+  ('wait', 0, 'writable_wait', 1), ('finish', 673, 'finish', 1), ('fast_partial', 673, None, 2),
+  ('busy', 673, None, 2), ('interrupt', 673, None, 2), ('exact', 673, 'complete', 1),
+])
+def test_home_write_deadline(monkeypatch, mode, written, stage, calls):
+  import socket
+  import time
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport import base
+
+  now = [0]
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(time, 'monotonic', lambda: now[0]*1e-9)
+  monkeypatch.setattr(time, 'perf_counter_ns', lambda: now[0])
+
+  class Sender(socket.socket):
+    attempts = 0
+
+    def sendmsg(self, parts):
+      self.attempts += 1
+      if self.attempts == 1:
+        if mode in ('busy', 'wait'):
+          raise BlockingIOError
+        if mode == 'interrupt':
+          raise InterruptedError
+        if mode in ('partial', 'two', 'fast_partial'):
+          now[0] += 83_933_739 if mode == 'partial' else 12_000_000
+          return super().sendmsg([parts[0][:4]])
+      n = super().sendmsg(parts)
+      now[0] += dict(full=83_933_739, two=9_000_000, exact=20_000_000).get(mode, 1_000_000)
+      return n
+
+  if mode == 'wait':
+    def oversleep(readers, writers, errors, timeout):
+      assert timeout == pytest.approx(.02)
+      now[0] += 237_000_000
+      return [], writers, []
+    monkeypatch.setattr(level5.select, 'select', oversleep)
+  if mode == 'finish':
+    advance = base.advance
+    def delayed(parts, n):
+      now[0] += 700_000_000
+      return advance(parts, n)
+    monkeypatch.setattr(base, 'advance', delayed)
+  left, right = socket.socketpair()
+  with Sender(fileno=left.detach()) as sock, right:
+    tx, rx = level5.bench_tcp(sock), level5.bench_tcp(right)
+    if stage:
+      with pytest.raises(base.LinkError):
+        level5.usb_send(tx, b'k', Msg.INFER_REQ, 5999, bytes(609), timeout=.02)
+      assert sock.fileno() == -1 and len(right.recv(1024)) == written and right.recv(1) == b''
+    else:
+      level5.usb_send(tx, b'k', Msg.INFER_REQ, 5999, bytes(609), timeout=.02)
+      assert level5.usb_receive(rx, b'k', Msg.INFER_REQ, 5999, 609) == bytes(609)
+    info = level5.send_evidence(SimpleNamespace(links=[tx]), 5998)['lanes'][0]
+    assert sock.attempts == calls and info['bytes_written'] == written
+    assert info['failed'] is bool(stage) and info.get('late_stage') == stage
+    assert info['elapsed_s'] == pytest.approx(now[0]*1e-9) and info['budget_s'] == .02
+    assert info['cpu_ns'] >= 0 and info['sendmsg_ns'] == dict(wait=0, finish=1_000_000).get(mode, now[0])
+    if stage:
+      assert info['overrun_ns'] == now[0]-20_000_000
+
+
+@pytest.mark.parametrize('delay', [83_933_739, 237_000_000, 700_000_000])
+def test_home_send_late_lane_quarantined(monkeypatch, delay):
+  import socket
+  import time
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+
+  now = [0]
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(time, 'monotonic', lambda: now[0]*1e-9)
+  monkeypatch.setattr(time, 'perf_counter_ns', lambda: now[0])
+  monkeypatch.setattr(time, 'thread_time_ns', lambda: now[0]//100)
+  monkeypatch.setattr(level5, 'home_runqueue_ns', lambda fd: now[0]//2)
+
+  class Late(socket.socket):
+    def sendmsg(self, parts):
+      n = super().sendmsg(parts)
+      now[0] += delay
+      return n
+
+  with ExitStack() as stack:
+    first, second = socket.socketpair()
+    stack.enter_context(second)
+    failed = level5.bench_tcp(stack.enter_context(Late(fileno=first.detach())))
+    spare, peer = [level5.bench_tcp(stack.enter_context(s)) for s in socket.socketpair()]
+    pair = level5.PairedUSB([failed, spare], 1)
+    pair.queue_fd = 42
+    pair.paired_receive = lambda *a, **kw: pytest.fail('No response may advance the failed exchange')
+    evidence = {}
+    with pytest.raises(ValueError, match='frame 1 send aborted'):
+      level5.bounded_exchange(pair, b'k', 2, b'data', 0, evidence=evidence, send_start=(0, 0, 0))
+    assert evidence['failed_phase'] == 'send' and evidence['stopped_ns'] == delay
+    assert evidence['write_cost'] == dict(cpu_ns=delay//100, wall_ns=delay, runqueue_ns=delay//2)
+    assert level5.send_evidence(pair, 1)['lanes'][1] is None and pair.next_frame == 2
+    assert failed.sock.fileno() == -1 and not level5.select.select([peer.sock], [], [], 0)[0]
+    # Only a fresh stream can carry the next authenticated exchange.
+    a, b = [level5.bench_tcp(stack.enter_context(s)) for s in socket.socketpair()]
+    level5.usb_send(a, b'k', Msg.INFER_REQ, 3, b'fresh', timeout=.02)
+    assert level5.usb_receive(b, b'k', Msg.INFER_REQ, 3, 5) == b'fresh'
+
+
+@pytest.mark.parametrize('before,after,expected', [(1, 8, 7), (None, 8, None), (8, 7, None), (0, 0, None), (8, 8, 0)])
+def test_home_write_cost_excludes_reply_wait(monkeypatch, before, after, expected):
+  now = [0]
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: now[0]*1e-9, perf_counter_ns=lambda: now[0],
+                                                      thread_time_ns=lambda: now[0]//3))
+  monkeypatch.setattr(level5, 'home_runqueue_ns', lambda fd: after if now[0] == 12 else 500)
+
+  def receive(*args, **kwargs):
+    now[0] = 100
+    return b'reply'
+
+  link = SimpleNamespace(queue_fd=7, paired_send=lambda *a, **kw: now.__setitem__(0, 12), paired_receive=receive)
+  evidence = {}
+  assert level5.bounded_exchange(link, b'k', 2, b'data', 0, evidence=evidence, send_start=(0, 0, before)) == (12, b'reply')
+  assert evidence == dict(reply_ns=88, write_cost=dict(cpu_ns=4, wall_ns=12, runqueue_ns=expected))
+
+
+def test_home_send_reserve_aborts_without_advancing(monkeypatch):
+  import socket
+  import time
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport.base import LinkError
+
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', True)
+  worker = {}
+  exec(level5.bundle_source(level5.native_usb_source(tuned=True, stem=True, front_gpu=True, policy_gpu=True,
+                                                    bundle=True, middle=True, fused=True, soak=True, panel=True)), worker)
+  now = [0.]
+  monkeypatch.setattr(time, 'monotonic', lambda: now[0])
+
+  class Late(socket.socket):
+    def sendmsg(self, parts):
+      now[0] += .021
+      return super().sendmsg([parts[0][:5]])
+
+  with ExitStack() as stack:
+    a, b = socket.socketpair()
+    stack.enter_context(b)
+    reserve = worker['bench_tcp'](stack.enter_context(Late(fileno=a.detach())))
+    lanes = [level5.bench_tcp(stack.enter_context(s)) for s in socket.socketpair()]
+    pair = level5.PairedUSB(lanes, 20, reserve=reserve, duplex=True, recovery=True)
+    pair.three_way = True
+    with pytest.raises(LinkError):
+      pair.send_aux(b'k', Msg.INFER_REQ, 12, b'current')
+    assert not pair.rescue_count and pair.last_aux_sent < 12 and reserve.sock.fileno() == -1
+    failed = level5.send_evidence(pair, 11)['failed_reserve_write']
+    assert failed['bytes_written'] == 5 and failed['late_stage'] == 'partial' and failed['failed']
+    reserve.last_send['seq'] = 11
+    assert 'failed_reserve_write' not in level5.send_evidence(pair, 11)

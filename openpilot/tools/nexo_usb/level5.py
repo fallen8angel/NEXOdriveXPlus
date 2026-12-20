@@ -5997,7 +5997,14 @@ def stall_observations(link, seq, scheduled, until):
   return [(until-(OUTAGE_MS-ms)*.001, capture) for ms in times]
 
 
-def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None):
+def home_write_cost(start, wall, cpu, queued):
+  # schedstat counts runnable wait only. Never equate wall minus CPU with network delay.
+  sent, cpu_start, queue_send = start
+  delta = queued-queue_send if queued and queue_send is not None and queued >= queue_send else None
+  return dict(wall_ns=wall-sent, cpu_ns=cpu-cpu_start, runqueue_ns=delta)
+
+
+def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None, send_start=None):
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   limit = scheduled + OUTAGE_MS*1000000
   until = time.monotonic() + (limit-time.perf_counter_ns())*1e-9
@@ -6036,7 +6043,13 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None):
               timers.append(ack_check)
             timers.append((due, check_intake))
             timers.sort(key=lambda item: item[0])
+    if send_start is not None:
+      fd = getattr(link, 'queue_fd', None)
+      queued = home_runqueue_ns(fd) if fd is not None else None
+      cpu = time.thread_time_ns()
     written = time.perf_counter_ns()
+    if send_start is not None:
+      evidence['write_cost'] = home_write_cost(send_start, written, cpu, queued)
     phase = 'reply'
     reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=until, **options)
     arrived = time.perf_counter_ns()
@@ -6067,6 +6080,8 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None):
       fd = getattr(link, 'queue_fd', None)
       if fd is not None:
         evidence['stopped_queue_ns'] = home_runqueue_ns(fd)
+      if send_start is not None and phase != 'reply':
+        evidence['write_cost'] = home_write_cost(send_start, stopped, evidence['stopped_cpu_ns'], evidence.get('stopped_queue_ns'))
     # Local counters only. A missing response provides no Jetson-side service timing.
     delta = None
     if getattr(link, 'lane_last', None) is not None:
@@ -6100,19 +6115,26 @@ def reserve_evidence(link, frame):
 
 def send_evidence(link, frame):
   """Keep lane-local write evidence even if the transport closed a partially written socket."""
+  def observation(info):
+    row = {key: info.get(key) for key in ('bytes_written', 'elapsed_s', 'budget_s', 'failed')}
+    row.update({k: info[k] for k in ('cpu_ns', 'sendmsg_ns', 'late_stage', 'overrun_ns') if k in info})
+    return row
+
   lanes = []
   for lane in link.links:
     info = getattr(lane, 'last_send', None)
-    if not info or info.get('seq') != frame+1:
-      lanes.append(None)
-      continue
-    lanes.append({key: info.get(key) for key in ('bytes_written', 'elapsed_s', 'budget_s', 'failed')})
+    lanes.append(observation(info) if info and info.get('seq') == frame+1 else None)
   result = dict(frame=frame, lanes=lanes)
   probe = getattr(link, 'last_probe', None)
   if probe and probe['frame'] == frame:
     result['ack_probe'] = probe
   if getattr(link, 'three_way', False) and link.reserve is not None:
     result.update(reserve_evidence(link, frame))
+    # Auxiliary numbering is independent. A failed write terminates this session
+    # before rescue_count can advance. Never use an older successful reserve write.
+    aux = getattr(link.reserve, 'last_send', None)
+    if HOME_HUD and aux and aux.get('failed') and aux.get('seq') == link.rescue_count+1:
+      result['failed_reserve_write'] = observation(aux)
   return result
 
 
@@ -6233,6 +6255,12 @@ def verify_panel_observations(data):
             and 0 < row['service_ns'] <= row['exchange_ns'] and row['send_ns'] <= row['exchange_ns']
             and total == sum(row[k] for k in ('wake_ns', 'guard_ns', 'encode_ns', 'exchange_ns'))
             and (j <= 1 or total <= ordered[j-1]['total_ns']), 'Inconsistent panel timing')
+    if 'write_cost' in row:
+      cost = row['write_cost']
+      require(isinstance(cost, dict) and all(type(cost.get(k)) is int and cost[k] >= 0 for k in ('wall_ns', 'cpu_ns'))
+              and cost['wall_ns'] == row['send_ns'] and 'runqueue_ns' in cost
+              and (cost['runqueue_ns'] is None or type(cost['runqueue_ns']) is int and cost['runqueue_ns'] >= 0),
+              'Invalid request write timing')
     if 'reply_ns' in row or 'finish_ns' in row:
       require(all(type(row.get(k)) is int and row[k] >= 0 for k in ('reply_ns', 'finish_ns'))
               and row['send_ns']+row['reply_ns']+row['finish_ns'] == row['exchange_ns'], 'Invalid reply breakdown')
@@ -6534,7 +6562,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if bounded:
       evidence = journal['in_flight'] if accelerated and journal is not None else None
       try:
-        written, response = bounded_exchange(link, secret, i+1, payload, scheduled, evidence=evidence)
+        send_start = (sent, cpu_start+encode_cpu, queue_send) if HOME_HUD and evidence is not None else None
+        written, response = bounded_exchange(link, secret, i+1, payload, scheduled, evidence=evidence, send_start=send_start)
       except (ValueError, OSError, RuntimeError):
         if evidence is not None:
           after = resource.getrusage(resource.RUSAGE_THREAD)
@@ -6587,7 +6616,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
         total = queue_end-queue_start if queue_start is not None and queue_end is not None and queue_end > queue_start else None
         # The receive interval includes remote service. It is not a USB-only measurement.
         reply_ns = evidence.get('reply_ns') if evidence is not None else None
-        runqueue[i] = (total, home_queue_split(queue_start, queue_send, queue_end), reply_ns)
+        cost = evidence.get('write_cost') if evidence is not None else None
+        runqueue[i] = (total, home_queue_split(queue_start, queue_send, queue_end), reply_ns, cost)
       if i == 6000 and received is not None:
         prefix = received.copy().hexdigest()
       metrics[i, :6] = (guard_cpu, checked or 0, encode_cpu, len(payload) if i else 0,
@@ -6608,6 +6638,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       if i and (peak_write is None or written-sent > peak_write['pair_ns']):
         peak_write = dict(send_evidence(link, i), pair_ns=written-sent, total_ns=end-scheduled,
                           service_ns=service, comma_retrans=local_tx-trace[-2][6])
+        if HOME_HUD and accelerated and evidence is not None:
+          peak_write['write_cost'] = evidence['write_cost']
       if i and link.last_probe and 'stalls' in link.last_probe and (slow_probe is None or end-scheduled > slow_probe['total_ns']):
         slow_probe = dict(link.last_probe, total_ns=end-scheduled, service_ns=service)
         journal['slow_probe'] = slow_probe
@@ -6683,7 +6715,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       if HOME_HUD:
         result['recv_into'] = home_read_counts(link)
         for slot in result['panel_timing']['slots'] + result['panel_timing']['tight_slots']:
-          slot['idle_through_reply_runqueue_ns'], slot['runqueue_split'], reply_ns = runqueue[slot['frame']]
+          slot['idle_through_reply_runqueue_ns'], slot['runqueue_split'], reply_ns, cost = runqueue[slot['frame']]
+          if cost is not None:
+            slot['write_cost'] = cost
           if reply_ns is not None:
             slot['reply_ns'] = reply_ns
             slot['finish_ns'] = slot['exchange_ns']-slot['send_ns']-reply_ns
@@ -8819,19 +8853,69 @@ def bench_tcp(sock):
       self.direct_reads += 1
       return n
 
+    def send(self, msg_type, seq, parts=(), flags=0, timeout=None):
+      if not HOME_HUD:
+        return super().send(msg_type, seq, parts, flags, timeout)
+      started = time.monotonic()
+      cpu = time.thread_time_ns()
+      self.write_end = started + (.5 if timeout is None else timeout)
+      self.write_stage = 'framing'
+      try:
+        super().send(msg_type, seq, parts, flags, timeout)
+      finally:
+        # The inherited sender closes on write exceptions. Include framing and
+        # final buffer advancement in the same budget, even on a full write.
+        self.last_send['cpu_ns'] = time.thread_time_ns()-cpu
+        finished = time.monotonic()
+        self.last_send['elapsed_s'] = finished-started
+        if finished >= self.write_end:
+          self.last_send.update(late_stage=self.write_stage, overrun_ns=round((finished-self.write_end)*1e9))
+      if finished >= self.write_end:
+        self.last_send['failed'] = True
+        self.close()
+        raise self.error_type('NCM send finished after deadline')
+
     def _write(self, bufs):
+      if not HOME_HUD:
+        return self._write_once(bufs)
+      self._send_deadline = min(self._send_deadline, self.write_end)
+      self.write_stage = 'before_write'
+      count = self._write_once(bufs)
+      self.write_stage = 'finish'
+      if time.monotonic() >= self.write_end:
+        self.write_stage = 'partial' if count < sum(b.nbytes for b in bufs) else 'complete'
+        raise self.error_type('NCM write returned after deadline')
+      return count
+
+    def _write_once(self, bufs):
       if hasattr(self.sock, 'sendmsg') and not self.sock.getblocking():
-        self._write_timeout()
-        try:
-          count = self.sock.sendmsg(bufs)
-        except (BlockingIOError, InterruptedError):
-          pass
-        except (OSError, ValueError) as exc:
-          raise self.error_type(f'NCM send failed: {exc}') from exc
-        else:
-          self.last_send['bytes_written'] += count
-          self.direct_writes += 1
-          return count
+        waited = False
+        while True:
+          self._write_timeout()
+          if HOME_HUD:
+            start = time.perf_counter_ns()
+          try:
+            count = self.sock.sendmsg(bufs)
+          except (BlockingIOError, InterruptedError):
+            if not HOME_HUD:
+              break
+            count = None
+          except (OSError, ValueError) as exc:
+            raise self.error_type(f'NCM send failed: {exc}') from exc
+          finally:
+            if HOME_HUD:
+              info = self.last_send
+              info['sendmsg_ns'] = info.get('sendmsg_ns', 0) + time.perf_counter_ns()-start
+          if count is not None:
+            self.last_send['bytes_written'] += count
+            self.direct_writes += int(not waited)
+            return count
+          # A writable notification may itself arrive late. Recheck before retrying.
+          self.wait_writes += 1
+          waited = True
+          self.write_stage = 'writable_wait'
+          if not select.select([], [self.sock], [], self._write_timeout())[1]:
+            raise self.error_type('NCM send wait expired')
       self.wait_writes += 1
       return super()._write(bufs)
 
@@ -9637,7 +9721,8 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     # Ship the identical image generator without requiring the Comma tools package on Jetson.
     preamble += f'OUTAGE_MS = {OUTAGE_MS}\nJETLINK_PANEL = True\ndef panel_generator():\n  import numpy as np\n'
     preamble += indent(inspect.getsource(panel_generator()), '  ') + '  return photo_frame\n'
-    functions += (panel_history, bench_tcp, panel_statistics, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed, panel_reference, panel_cpu_trial, send_reference)
+    functions += (panel_history, bench_tcp, panel_statistics, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed,
+                  panel_reference, panel_cpu_trial, send_reference)
     if HOME_HUD:
       functions += (home_output_token, home_reference_packet, home_reference_error, send_home_reference, home_read_counts)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window, start_panel,
