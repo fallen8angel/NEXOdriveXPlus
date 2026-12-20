@@ -6051,3 +6051,30 @@ def test_existing_joining_model_failure_boundary(tmp_path, monkeypatch, active, 
     assert a.fileno() == -1 and model.client is None and not model.active and model.next_join == 106.
     clock.monotonic = lambda: 106.
     assert not link.fault_active()
+
+
+@pytest.mark.parametrize('case', ['full', 'xor', 'wrong_tag', 'short', 'invalid_time', 'on_time'])
+def test_late_response_keeps_only_timing_and_never_feeds_back(monkeypatch, case):
+  import struct
+  now = [0]
+  clock = SimpleNamespace(monotonic=lambda: now[0]/1e9, perf_counter_ns=lambda: now[0])
+  monkeypatch.setattr(level5, 'time', clock)
+  header = struct.pack('<QI', 0 if case == 'invalid_time' else 23_000_000, 3)
+  body = b'Xprivate' if case == 'xor' else b'?'*10 if case == 'wrong_tag' else b'' if case == 'short' else bytes(5152)
+  def send(*args, until):
+    now[0] = 1_000_000
+  def receive(*args, until):
+    now[0] = 25_000_000 if case == 'on_time' else 700_000_000
+    return header + body
+  link = SimpleNamespace(paired_send=send, paired_receive=receive)
+  evidence = {}
+  if case == 'on_time':
+    assert level5.bounded_exchange(link, b'', 2, b'current', 0, evidence=evidence) == (1_000_000, header+body)
+    assert not evidence
+    return
+  with pytest.raises(ValueError, match='Late reply'):
+    level5.bounded_exchange(link, b'', 2, b'current', 0, evidence=evidence)
+  expected = dict(after_write_ns=699_000_000, overrun_ns=450_000_000, accepted=False)
+  if case in ('full', 'xor'):
+    expected['reported_service_ns'] = 23_000_000
+  assert evidence == dict(late_reply=expected)

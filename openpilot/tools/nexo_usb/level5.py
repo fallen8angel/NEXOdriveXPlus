@@ -5330,7 +5330,7 @@ def stall_observations(link, seq, scheduled, until):
   return [(until-(OUTAGE_MS-ms)*.001, capture) for ms in (120, 230)]
 
 
-def bounded_exchange(link, secret, seq, payload, scheduled):
+def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None):
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   limit = scheduled + OUTAGE_MS*1000000
   until = time.monotonic() + (limit-time.perf_counter_ns())*1e-9
@@ -5371,7 +5371,18 @@ def bounded_exchange(link, secret, seq, payload, scheduled):
     written = time.perf_counter_ns()
     phase = 'reply'
     reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=until, **options)
-    require(time.perf_counter_ns() <= limit, 'Late reply')
+    arrived = time.perf_counter_ns()
+    if arrived > limit:
+      if evidence is not None:
+        # The authenticated full and XOR replies share a 12-byte timing header.
+        # Do not decode predictions, advance recurrent state or retain any tensor.
+        late = dict(after_write_ns=arrived-written, overrun_ns=arrived-limit, accepted=False)
+        if len(reply) == 5164 or (17 < len(reply) < 5164 and reply[12:13] == b'X'):
+          service_ns = int.from_bytes(reply[:8], 'little')
+          if 0 < service_ns < 2_000_000_000:
+            late['reported_service_ns'] = service_ns
+        evidence['late_reply'] = late
+      raise ValueError('Late reply')
     return written, reply
   except (ValueError, OSError) as exc:
     elapsed = (time.perf_counter_ns()-scheduled)*1e-6
@@ -5624,7 +5635,17 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       journal['in_flight'] = dict(frame=i, wake_ms=round((awake-scheduled)*1e-6, 6), guard_ms=round((start-awake)*1e-6, 6),
                                   encode_ms=round((sent-start)*1e-6, 6), request_payload_bytes=None if isinstance(payload, OpeningBlocks) else len(payload))
     if bounded:
-      written, response = bounded_exchange(link, secret, i+1, payload, scheduled)
+      evidence = journal['in_flight'] if accelerated and journal is not None else None
+      try:
+        written, response = bounded_exchange(link, secret, i+1, payload, scheduled, evidence=evidence)
+      except (ValueError, OSError, RuntimeError):
+        if evidence is not None:
+          after = resource.getrusage(resource.RUSAGE_THREAD)
+          evidence.update(exchange_wall_ns=time.perf_counter_ns()-sent,
+                          exchange_cpu_ns=time.thread_time_ns()-cpu_start-encode_cpu,
+                          frame_voluntary_switches=after.ru_nvcsw-before.ru_nvcsw,
+                          frame_involuntary_switches=after.ru_nivcsw-before.ru_nivcsw)
+        raise
       if accelerated and i:
         peak_gap = max(peak_gap, (link.copy_gap_ns, i))
     else:
