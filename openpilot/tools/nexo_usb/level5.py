@@ -4224,7 +4224,7 @@ class StreamEncoder:
     self.prediction = []
     self.scratch = bytearray(sum(strip_sizes(bytes(2))) + RAW_SIZE-IMAGE_SIZE)
     self.matches = np.empty(IMAGE_SIZE//16, np.bool_)
-    self.byte_flags = self.native_equal = None
+    self.byte_flags = self.native_equal = self.strip_codec = None
     self.hits = 0
     self.opening = None
     self.early = False
@@ -4327,7 +4327,8 @@ class StreamEncoder:
       block = motion_strips(image, prior, vectors, compact=True, state=state, workspace=self)
       if block is not None:
         self.hits += 1
-        return motion_packet(image, prior, vectors, self.compressor, initial=block, strips=True, state=state)
+        codec = self.compressor if self.strip_codec is None else self.strip_codec
+        return motion_packet(image, prior, vectors, codec, initial=block, strips=True, state=state)
       self.prediction.clear()
     return motion_encode(image, prior, self.compressor, self.prediction, strips=True, state=state)
 
@@ -5330,10 +5331,11 @@ def panel_copy_slot(link, seq, until):
     # A pending receipt or recovery must take priority. Only the authenticated reader can consume it.
     select.select([link.reserve.sock], [], [], remaining)
   if link.receive_reserve:
-    # Count the stagger against the first queue probe (3 ms in SIM, 6 ms otherwise).
+    # Count the stagger against the first probe. A probe still requires both
+    # complete queues and outstanding ACKs before sending an auxiliary copy.
     elapsed = (time.monotonic()-start)*1000
-    # In SIM only, inspect BOTH queues at +3ms. The existing full-queue and ACK gates still apply.
-    link.FRONT_REPLY_MS = max(1 if HOME_HUD else PANEL_RISK_MS, (3 if HOME_HUD else MIDDLE_REPLY_MS)-elapsed)
+    target = link.home_probe_ms if HOME_HUD else MIDDLE_REPLY_MS
+    link.FRONT_REPLY_MS = max(1 if HOME_HUD else PANEL_RISK_MS, target-elapsed)
 
 
 def panel_reply_window(link, frame, service_ns):
@@ -5346,6 +5348,17 @@ def panel_reply_window(link, frame, service_ns):
     reason = 'paired_retrans'
   elif service_ns >= PANEL_SERVICE_MS*1_000_000:
     reason = 'slow_service'
+  if HOME_HUD:
+    # Reuse the TCP_INFO snapshots already taken for this reply. A single
+    # increase affects just this window. Two-lane loss and slow service keep
+    # their existing immediate pair and earlier risk probe.
+    if frame == 1:
+      link.previous_tx = link.lane_start
+      link.single_retrans_windows = 0
+    single = reason == 'normal' and link.lane_last != link.previous_tx
+    link.home_probe_ms = 3 if single else 4
+    link.single_retrans_windows += int(single)
+    link.previous_tx = link.lane_last
   link.previous_both = link.both_retrans
   link.reply_windows[reason] += 1
   link.FRONT_REPLY_MS = MIDDLE_REPLY_MS if reason == 'normal' else PANEL_RISK_MS
@@ -6176,6 +6189,10 @@ def verify_reply_windows(path, count):
   require(isinstance(windows, dict) and set(windows) == {'normal', 'slow_service', 'paired_retrans'}
           and all(type(n) is int and n >= 0 for n in windows.values()) and sum(windows.values()) == count
           and windows['paired_retrans'] <= path['request_pair']['both_retrans_intervals'], 'Invalid reply window counts')
+  if 'single_retrans_windows' in path:
+    single = path['single_retrans_windows']
+    require(type(single) is int and 0 <= single <= min(windows['normal'], sum(path['request_pair']['lane_retrans'])),
+            'Invalid single-lane reply window count')
 
 
 def verify_panel_observations(data):
@@ -8826,6 +8843,7 @@ def panel_statistics(link, panel, warm_digest):
                panel20=panel if isinstance(panel, dict) else panel.summary())
   if HOME_HUD:
     stats['recv_into'] = home_read_counts(link)
+    stats['single_retrans_windows'] = link.single_retrans_windows
   return stats
 
 
@@ -8848,6 +8866,13 @@ def prepare_home_codec(guard):
   start = time.monotonic()
   noise = np.random.default_rng(0).integers(0, 8, (6, 128, 256), dtype=np.uint8)
   overlap = encoder.tune_overlap(noise, native)
+  # Use the existing fast raster match length on verified compact strips only.
+  # One compression pass, no per-frame trial, no change to the fallback codec.
+  params = zstd.ZstdCompressionParameters.from_level(1, strategy=zstd.STRATEGY_FAST, min_match=7, write_content_size=0)
+  encoder.strip_codec = zstd.ZstdCompressor(compression_params=params)
+  sample = memoryview(noise).cast('B')[:len(encoder.scratch)]
+  test = encoder.strip_codec.compress(sample)
+  require(zstd.ZstdDecompressor().decompress(test, max_output_size=len(sample)) == sample, 'Strip codec self-check failed')
   dummy = noise.tobytes()+noise[..., ::-1].tobytes()
   block = encoder.initial(dummy, bridge_state(np.zeros(524, np.float32)), pipeline=True, three_way=True)
   block.middle_block()
@@ -8856,7 +8881,8 @@ def prepare_home_codec(guard):
   elapsed = round((time.monotonic()-start)*1000, 6)
   require(0 < elapsed <= OUTAGE_MS, 'Expired local codec warm-up')
   guard()
-  return encoder, dict(overlap=overlap, local_codec_warmup_ms=elapsed, prepared_before_resets=True)
+  return encoder, dict(overlap=overlap, local_codec_warmup_ms=elapsed, prepared_before_resets=True,
+                       strip_zstd_min_match=7, strip_self_check=True)
 
 
 def warm_candidate(link, secret, guard, *, prepared=None):
@@ -8867,6 +8893,8 @@ def warm_candidate(link, secret, guard, *, prepared=None):
   if HOME_HUD:
     require(prepared is not None, 'Missing home codec preparation')
     encoder, report = prepared
+    mss = request_mss(link)
+    encoder.compressor.target = min(mss) if mss else None
   else:
     encoder = StreamEncoder(StripCompressor(zstd.ZstdCompressor(level=1), request_mss(link)))
     encoder.compressor.dense = None
@@ -10245,7 +10273,8 @@ def run_cli(args, parser):
               trial = 'jetlink_home_hud' if HOME_HUD else 'jetlink_live_hud'
               if HOME_HUD:
                 report.update(simulated_drive=True, vehicle_data_published=False, hud_ffmpeg_threads=2,
-                              hud_encoder_input='nv12', opening_luma_rows=[136, 48, 72], normal_reply_probe_ms=3,
+                              hud_encoder_input='nv12', opening_luma_rows=[136, 48, 72], normal_reply_probe_ms=4,
+                              single_retrans_reply_probe_ms=3,
                               delayed_request_stagger_ms=1, immediate_request_after_ms=20, opening_crc_lane=3, final_wait_us=0)
               report['previous_9001_identical'] = usb.get('received_sha256') == RENDERER_BASELINE
               report.update(operating_service_changed=False, renderer_target_fps=20, prime_bytes_per_lane=12288)

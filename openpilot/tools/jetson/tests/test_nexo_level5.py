@@ -6355,6 +6355,7 @@ def test_panel_reset_trip_then_first_real_frame(spec, monkeypatch, home):
     level5.verify_warmup(record, digest)
     assert ('local_codec_warmup_ms' in record) == home
     if home:
+      assert record['strip_zstd_min_match'] == 7 and record['strip_self_check'] is True
       assert record['prepared_before_resets'] and record['overlap']['mode'] in ('bytes', 'native', 'words')
       assert 0 < record['local_codec_warmup_ms'] <= level5.OUTAGE_MS
     assert len(calls) == 10 and len(set(calls)) == 1 and len(checks) == 11+3*home and resets == list(range(11))
@@ -6984,14 +6985,14 @@ def test_home_nv12_encoder_layout():
 def test_home_copy_budget(monkeypatch, server, remaining, expected):
   monkeypatch.setattr(level5, 'HOME_HUD', True)
   link = SimpleNamespace(last_aux_sent=0, receive_reserve=server, request_started=(2, 100.), reply_start=100.,
-                         reserve=SimpleNamespace(sock=object()))
+                         home_probe_ms=4, reserve=SimpleNamespace(sock=object()))
   waits = []
   monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: 100.+sum(waits)))
   monkeypatch.setattr(level5, 'select', SimpleNamespace(select=lambda *args: waits.append(args[-1])))
   level5.panel_copy_slot(link, 2, 100.+remaining)
   assert waits == pytest.approx([expected] if expected else [])
   if server:
-    assert link.FRONT_REPLY_MS == pytest.approx(1)
+    assert link.FRONT_REPLY_MS == pytest.approx(2)
 
 
 @pytest.mark.parametrize('mask', [{0, 1, 2, 3}, {0}, {1, 2}, None])
@@ -7494,3 +7495,57 @@ def test_home_exchange_timing_stops_before_diagnostics(monkeypatch, stage):
   assert ('reply_ns' in evidence) == (stage == 'late')
   if stage == 'late':
     assert evidence['late_reply'] == dict(accepted=False, after_write_ns=282_000_000, overrun_ns=35_000_000)
+
+
+def test_home_reply_probe_uses_only_preceding_tcp_sample(monkeypatch):
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  now = [100.]
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(level5, 'select', SimpleNamespace(select=lambda *args: now.__setitem__(0, now[0]+args[-1])))
+  link = SimpleNamespace(lane_start=(8, 11), both_retrans=0, last_aux_sent=0, receive_reserve=True, reserve=SimpleNamespace(sock=object()))
+  # First probe target, in ms from reply start, including spacing on the normal path.
+  rows = [((8, 11), 0, 20, 4), ((9, 11), 0, 21, 3), ((9, 11), 0, 21, 4), ((10, 12), 1, 19, 2),
+          ((10, 13), 1, 23, 2), ((10, 13), 1, 20, 4), ((10, 15), 1, 19, 3)]
+  for frame, (link.lane_last, link.both_retrans, service, target) in enumerate(rows, 1):
+    level5.panel_reply_window(link, frame, service*1_000_000)
+    if link.pace_copy:
+      link.pace_copy(link, frame+1, None)
+    assert (now[0]-link.reply_start)*1000 + link.FRONT_REPLY_MS == pytest.approx(target)
+  assert link.single_retrans_windows == 2
+  path = dict(reply_windows=link.reply_windows, request_pair=dict(both_retrans_intervals=1, lane_retrans=[2, 4]),
+              single_retrans_windows=link.single_retrans_windows)
+  level5.verify_reply_windows(path, len(rows))
+  for invalid in (-1, True, 6):
+    with pytest.raises(ValueError, match='single-lane'):
+      level5.verify_reply_windows(dict(path, single_retrans_windows=invalid), len(rows))
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_home_fast_strip_roundtrip_and_changed_overlap(monkeypatch, changed):
+  import numpy as np
+  for option in ('HOME_HUD', 'JETLINK_RENDERER', 'USB_BALANCED'):
+    monkeypatch.setattr(level5, option, True)
+  monkeypatch.setattr(level5, 'home_native_overlap', lambda: None)
+  encoder, _ = level5.prepare_home_codec(lambda: None)
+  rng = np.random.default_rng(64)
+  old = rng.integers(0, 8, (2, 6, 128, 256), dtype=np.uint8)
+  shifted = np.stack((np.roll(old[0], 1, axis=-1), np.roll(old[1], -1, axis=-2)))
+  if changed:
+    shifted[1, -1, 125, -1] ^= 1
+  state = level5.bridge_state(level5.usb_controls(1, rng.standard_normal(512).astype(np.float32)))
+  encoder.prediction[:] = [bytes((13, 7))]
+  calls = []
+  impl = encoder.strip_codec
+
+  def compact(data):
+    calls.append(len(data))
+    return impl.compress(data)
+
+  encoder.strip_codec = SimpleNamespace(compress=compact)
+  packet = encoder.encode(shifted.tobytes(), old.tobytes(), state)
+  assert len(calls) == encoder.hits == int(not changed)
+  assert packet[0] == (4 if changed else 6)
+  with level5.usb_decode(strips=True, reuse=True) as restore:
+    assert restore(packet, old.tobytes()) == shifted.tobytes()+state
+    with pytest.raises(ValueError, match='checksum'):
+      restore(packet[:1]+bytes([packet[1]^1])+packet[2:], old.tobytes())
