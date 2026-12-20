@@ -3650,7 +3650,7 @@ class PairedUSB:
 
   @staticmethod
   def duplicate_available(lane, payload_size):
-    """Only eagerly consume a redundant NCM copy when the whole expected frame is queued."""
+    # Only eagerly consume a redundant NCM copy when the whole expected frame is queued.
     import struct
     from openpilot.selfdrive.modeld.jetlink import protocol as wire
     size = wire.HEADER_SIZE + 32 + payload_size
@@ -3661,7 +3661,7 @@ class PairedUSB:
     except (AttributeError, ImportError, OSError, ValueError, struct.error):
       return True  # Preserve the bounded receive path where the queue hint is unavailable.
 
-  def paired_receive(self, secret, kind, seq, maximum, *, until=None, observations=None):
+  def paired_receive(self, secret, kind, seq, maximum, *, until=None, observations=None, poll_at=()):
     from openpilot.tools.jetson.transport.base import LinkTimeout
     if seq == 1:
       timeout = 2 if until is None else until-time.monotonic()
@@ -3673,7 +3673,7 @@ class PairedUSB:
     require(seq == self.next_frame and seq <= self.count+2, 'Invalid paired sequence')
     final = seq == self.count+2
     deadline = time.monotonic() + 2 if until is None else until
-    check_reply = retry_reply = None
+    check_reply = retry_reply = polled = None
     if self.reply_due is not None:
       when, response_kind, previous, payload, delay = self.reply_due
       self.reply_due = None
@@ -3719,7 +3719,11 @@ class PairedUSB:
       if observations:
         when, capture = observations[0]
         left = min(left, when-time.monotonic())
-        if left <= 0:
+        # When Comma wakes late, service an already queued reply before sending a redundant request.
+        # One nonblocking poll per due time. A fragment, old copy or missing reply cannot starve recovery.
+        if left <= 0 and when != polled and when in poll_at:
+          polled, left = when, 0
+        elif left <= 0:
           observations.pop(0)
           if capture is check_reply:
             capture(observations)
@@ -3787,7 +3791,7 @@ class PairedUSB:
     return usb_receive(self.links[0], secret, kind, seq, maximum, timeout=remaining)
 
   def drain_idle(self, secret, kind, scheduled):
-    """Verify delayed copies in the existing inter-frame slack. Never consume a new frame."""
+    # Verify delayed copies in the existing inter-frame slack. Never consume a new frame.
     from openpilot.tools.jetson.transport.base import LinkTimeout
     verified = 0
     while self.pending:
@@ -3868,12 +3872,12 @@ class PairedUSB:
 
 class OpeningBlocks:
   """One lossless Zstd frame. Queue a complete first block before compressing the remaining rows."""
-  def __init__(self, raw, state, compressor, *, three_way=False, early=False):
+  def __init__(self, raw, state, compressor, *, three_way=False, early=False, packed_head=False):
     import numpy as np
     import zlib
     import zstandard as zstd
     if three_way:
-      self.raster(raw, state, compressor, early)
+      self.raster(raw, state, compressor, early, packed_head)
       return
     data = bytearray(raw[:IMAGE_SIZE//2])
     data.extend(state)
@@ -3891,7 +3895,7 @@ class OpeningBlocks:
     crc = zlib.crc32(state, zlib.crc32(raw))
     self.first = b'\x07'+crc.to_bytes(4, 'little')+self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
 
-  def raster(self, raw, state, workspace, early):
+  def raster(self, raw, state, workspace, early, packed_head):
     """Keep adjacent luma samples together. Send the first rows before transforming chroma."""
     import numpy as np
     import zlib
@@ -3908,7 +3912,8 @@ class OpeningBlocks:
     data[IMAGE_SIZE//2:] = state
     self.tail = memoryview(data)[head.size:]
     self.ctx = codec.compressobj(size=len(data))
-    self.luma(source[:, :len(head)//2], head)
+    if not packed_head:
+      self.luma(source[:, :len(head)//2], head)
     body = self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
     if HOME_HUD and not early:
       # The third lane authenticates the original checksum, after both earlier writes.
@@ -4176,6 +4181,7 @@ def home_native_overlap():
     return None
   # Both crops are views into six 128 x 256 uint8 planes. Never compare padding.
   source = b"""
+#include <stdint.h>
 #include <string.h>
 int same_rows(const unsigned char *a, const unsigned char *b, int rows, int cols) {
   for (int p = 0; p < 6; ++p)
@@ -4185,13 +4191,67 @@ int same_rows(const unsigned char *a, const unsigned char *b, int rows, int cols
     }
   return 1;
 }
+
+// 13 and 7 encode one column to the right and one row up, respectively.
+// Compare every retained pixel before emitting either edge. Never accept a sampled match.
+int pack_edges(const unsigned char *a, const unsigned char *b, unsigned char *out) {
+  const int plane = 128 * 256;
+  if (!same_rows(a + 1, b, 128, 255)) return 0;
+  for (int p = 6; p < 12; ++p)
+    if (memcmp(a + p*plane, b + p*plane + 256, plane - 256)) return 0;
+  for (int view = 0; view < 2; ++view) {
+    int width = view ? 256 : 128;
+    int step = view ? 1 : 256;
+    for (int p = 0; p < 6; ++p) {
+      const unsigned char *src = a + (view*6+p)*plane + (view ? plane-256 : 0);
+      unsigned char *dst = out + p*width;
+      dst[0] = src[0];
+      for (int i = 1; i < width; ++i) dst[i] = src[i*step] - src[(i-1)*step];
+    }
+    for (int i = 0; i < width; ++i) {
+      out[3*width+i] -= out[2*width+i];
+      out[2*width+i] -= out[i];
+      out[width+i] -= out[i];
+    }
+    out += 6*width;
+  }
+  return 1;
+}
+
+// Check both views before using the reflected opening. Pack only the first
+// 136 luma rows so lane zero can leave before the two later blocks are ready.
+int first_rows(const unsigned char *restrict src, unsigned char *restrict out) {
+  for (int base = 0; base < 6*128*256; base += 256)
+    for (int x = 0; x < 256; x += 8) {
+      uint64_t a, b;
+      memcpy(&a, src+base+x, 8);
+      memcpy(&b, src+6*128*256+base+248-x, 8);
+      if (a != __builtin_bswap64(b)) return 0;
+    }
+  for (int y = 0; y < 136; ++y) {
+    const unsigned char *a = src + (y%2)*2*128*256 + (y/2)*256;
+    const unsigned char *b = a + 128*256;
+    out[0] = a[0];
+    out[1] = b[0] - a[0];
+    for (int x = 1; x < 256; ++x) {
+      out[2*x] = a[x] - b[x-1];
+      out[2*x+1] = b[x] - a[x];
+    }
+    out += 512;
+  }
+  return 1;
+}
 """
   try:
     with tempfile.TemporaryDirectory(prefix='nexo-overlap-', dir='/tmp') as directory:
       library = Path(directory)/'overlap.so'
       subprocess.run([compiler, '-O3', '-shared', '-fPIC', '-x', 'c', '-', '-o', str(library)], input=source,
                      capture_output=True, check=True, timeout=2)
-      compare = ctypes.CDLL(str(library)).same_rows
+      lib = ctypes.CDLL(str(library))
+      compare = lib.same_rows
+    lib.pack_edges.argtypes = (ctypes.c_void_p,)*3
+    lib.first_rows.argtypes = (ctypes.c_void_p,)*2
+    lib.pack_edges.restype = lib.first_rows.restype = ctypes.c_int
     compare.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int)
     compare.restype = ctypes.c_int
   except (OSError, AttributeError, subprocess.SubprocessError):
@@ -4215,6 +4275,19 @@ int same_rows(const unsigned char *a, const unsigned char *b, int rows, int cols
         b[pos] ^= 1
         require(not equal(a, b), 'Native overlap accepted changed bytes')
         b[pos] ^= 1
+  def pack(image, prior, dest):
+    # Keep the exported buffers alive through the call, including read-only views.
+    a = np.frombuffer(image, np.uint8)
+    b = np.frombuffer(prior, np.uint8) if prior is not None else None
+    dst = np.frombuffer(dest, np.uint8)
+    require(a.size == IMAGE_SIZE and dst.flags.writeable and not np.shares_memory(a, dst), 'Invalid packing buffers')
+    if b is None:
+      require(dst.size >= 136*512, 'Short opening buffer')
+      return bool(lib.first_rows(a.ctypes.data, dst.ctypes.data))
+    require(b.size == IMAGE_SIZE and dst.size >= 6*(128+256) and not np.shares_memory(b, dst), 'Invalid edge buffers')
+    return bool(lib.pack_edges(a.ctypes.data, b.ctypes.data, dst.ctypes.data))
+
+  equal.pack = pack
   return equal
 
 
@@ -4228,6 +4301,8 @@ class StreamEncoder:
     self.matches = np.empty(IMAGE_SIZE//16, np.bool_)
     self.byte_flags = self.native_equal = self.strip_codec = None
     self.hits = 0
+    self.pack = self.head_pack = None
+    self.packed_hits = 0
     self.opening = None
     self.early = False
 
@@ -4297,8 +4372,13 @@ class StreamEncoder:
     frames = np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(2, 6, 128, 256)
     # Only for genuinely reflected pairs. Independent cameras always have the full fallback.
     # Reverse both word order and byte order without allocating a reflected image.
-    np.equal(frames[0].view('<u8'), frames[1].view('>u8')[..., ::-1], out=self.matches.reshape(6, 128, 32))
-    if not self.matches.all():
+    packed_head = self.head_pack is not None and separate and pipeline and three_way and not self.early and self.opening is not None
+    if packed_head:
+      reflected = self.head_pack(raw, None, self.opening[0])
+    else:
+      np.equal(frames[0].view('<u8'), frames[1].view('>u8')[..., ::-1], out=self.matches.reshape(6, 128, 32))
+      reflected = self.matches.all()
+    if not reflected:
       return motion_encode(bytes(raw)+state if separate else raw, b'', self.compressor, strips=True)
     if pipeline:
       require(separate, 'Opening needs separate state')
@@ -4306,7 +4386,7 @@ class StreamEncoder:
         if self.opening is None:
           self.prepare_opening()
         workspace, self.opening = self.opening, None
-        return OpeningBlocks(raw, state, workspace, three_way=True, early=self.early)
+        return OpeningBlocks(raw, state, workspace, three_way=True, early=self.early, packed_head=packed_head)
       return OpeningBlocks(raw, state, self.compressor.fast)
     data = bytearray(raw[:IMAGE_SIZE//2])
     data.extend(state if separate else raw[IMAGE_SIZE:])
@@ -4326,7 +4406,16 @@ class StreamEncoder:
   def encode(self, image, prior, state):
     if self.prediction:
       vectors = self.prediction[0]
-      block = motion_strips(image, prior, vectors, compact=True, state=state, workspace=self)
+      if self.pack is not None and vectors == b'\x0d\x07':
+        require(len(state) == RAW_SIZE-IMAGE_SIZE and prior is not None, 'Invalid compact state')
+        block = memoryview(self.scratch)[:6*(128+256)+len(state)]
+        if self.pack(image, prior, block):
+          block[-len(state):] = state
+          self.packed_hits += 1
+        else:
+          block = None
+      else:
+        block = motion_strips(image, prior, vectors, compact=True, state=state, workspace=self)
       if block is not None:
         self.hits += 1
         codec = self.compressor if self.strip_codec is None else self.strip_codec
@@ -5963,7 +6052,7 @@ def reserve_request(link, secret, kind, seq, payload, until):
         probe['after_wait'] = outstanding()
         if all(probe['after_wait']):
           probe['aux_start_ms'] = round((time.monotonic()-link.request_started[1])*1000, 6)
-          link.send_aux(secret, kind, seq, payload, until)
+          link.send_aux(secret, kind, seq, payload, until-HOME_ABORT_RESERVE_NS*1e-9 if HOME_HUD else until)
       return panel_ack_deadline(link, until), recheck_pair
     now = time.monotonic()
     require(until > now, 'Expired before ACK check')
@@ -6009,6 +6098,38 @@ def home_write_cost(start, wall, cpu, queued):
   return dict(wall_ns=wall-sent, cpu_ns=cpu-cpu_start, runqueue_ns=delta)
 
 
+def home_request_probe(link, seq, timer, silence, evidence):
+  """Charge a Comma recovery attempt separately from Jetson service and the initial pair."""
+  due, check = timer
+
+  def fire():
+    # A verified intake cancels request delivery probes only. It is not a prediction.
+    # The later silence probe still needs to prompt a missing response on the reserve lane.
+    if link.last_aux_sent >= seq or link.reserve_done or (not silence and link.last_intake >= seq):
+      return
+    fd = getattr(link, 'queue_fd', None)
+    start = time.monotonic()
+    cpu = time.thread_time_ns()
+    queued = home_runqueue_ns(fd) if fd is not None else None
+    completed = False
+    try:
+      check()
+      completed = True
+    finally:
+      if not completed or link.last_aux_sent == seq:
+        end = time.monotonic()
+        end_cpu = time.thread_time_ns()
+        end_queue = home_runqueue_ns(fd) if fd is not None else None
+        cost = home_write_cost((0, cpu, queued), round((end-start)*1e9), end_cpu, end_queue)
+        cost.update(silence=silence, completed=completed, late_start_ns=max(0, round((start-due)*1e9)),
+                    since_request_ns=round((start-link.request_started[1])*1e9))
+        link.last_probe['aux_attempt'] = cost
+        if evidence is not None:
+          evidence['aux_attempt'] = cost
+
+  return due, fire
+
+
 def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None, send_start=None):
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   limit = scheduled + OUTAGE_MS*1000000
@@ -6016,30 +6137,32 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None, se
   phase = 'send'
   try:
     options = {}
+    wait_until = until-HOME_ABORT_RESERVE_NS*1e-9 if HOME_HUD else until
     link.paired_send(secret, Msg.INFER_REQ, seq, payload, until=until)
     if getattr(link, 'reserve', None) is not None:
       phase = 'reserve'
       ack_check = reserve_request(link, secret, Msg.INFER_REQ, seq, payload, until)
       if 2 <= seq <= link.count+1:
-        timers = options['observations'] = stall_observations(link, seq, scheduled, until)
+        stalls = stall_observations(link, seq, scheduled, until)
+        timers = options['observations'] = []
         if link.duplex and link.last_aux_sent < seq:
-          first = link.request_timer(secret, Msg.INFER_REQ, seq, payload, until, until-OUTAGE_MS*.001)
+          first = link.request_timer(secret, Msg.INFER_REQ, seq, payload, wait_until, until-OUTAGE_MS*.001)
           timers.insert(0, first)
           # If a lane was acknowledged or TCP_INFO was unavailable, recheck once before silence recovery.
           if link.recovery and link.last_probe.get('after_wait', link.last_probe['after_pair']) != [0, 0]:
             check_at = link.request_started[1] + link.RECHECK_MS*.001
             if check_at < first[0]:
               timers.insert(0, (check_at, lambda: link.recover_outstanding(
-                secret, Msg.INFER_REQ, seq, payload, until, recheck=True)))
+                secret, Msg.INFER_REQ, seq, payload, wait_until, recheck=True)))
               early = link.request_started[1] + link.QUEUE_CHECK_MS*.001
               if link.last_probe['after_pair'] == [None, None] and early < check_at:
-                timers.insert(0, (early, lambda: link.early_queue(secret, Msg.INFER_REQ, seq, payload, until)))
+                timers.insert(0, (early, lambda: link.early_queue(secret, Msg.INFER_REQ, seq, payload, wait_until)))
           if getattr(link, 'intake', False):
             def check_intake():
               if link.last_intake < seq and link.last_aux_sent < seq:
                 if link.three_way:
                   link.last_probe['aux_start_ms'] = round((time.monotonic()-link.request_started[1])*1000, 6)
-                link.silence_copy(secret, Msg.INFER_REQ, seq, payload, until)
+                link.silence_copy(secret, Msg.INFER_REQ, seq, payload, wait_until)
                 link.intake_retries += 1
             due = until-(OUTAGE_MS-INTAKE_MS)*.001
             if link.three_way:
@@ -6047,7 +6170,11 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None, se
             if ack_check is not None:
               timers.append(ack_check)
             timers.append((due, check_intake))
-            timers.sort(key=lambda item: item[0])
+            if HOME_HUD and link.three_way:
+              options['poll_at'] = tuple(when for when, _ in timers)
+              timers[:] = [home_request_probe(link, seq, timer, timer is first, evidence) for timer in timers]
+        timers.extend(stalls)
+        timers.sort(key=lambda item: item[0])
     if send_start is not None:
       fd = getattr(link, 'queue_fd', None)
       queued = home_runqueue_ns(fd) if fd is not None else None
@@ -6056,7 +6183,6 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None, se
     if send_start is not None:
       evidence['write_cost'] = home_write_cost(send_start, written, cpu, queued)
     phase = 'reply'
-    wait_until = until-HOME_ABORT_RESERVE_NS*1e-9 if HOME_HUD else until
     reply = link.paired_receive(secret, Msg.INFER_RESP, seq, 4 if payload == b'end' else 5164, until=wait_until, **options)
     arrived = time.perf_counter_ns()
     if HOME_HUD and evidence is not None:
@@ -6072,6 +6198,10 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None, se
             late['reported_service_ns'] = service_ns
         evidence['late_reply'] = late
       raise ValueError('Late reply')
+    if HOME_HUD and evidence is not None and getattr(link, 'queue_fd', None) is not None:
+      # The older send_to_reply counter runs through output verification. Sample the
+      # arrival boundary too, to isolate preemption during reconstruction and comparison.
+      evidence['arrived_queue_ns'] = home_runqueue_ns(link.queue_fd)
     if hasattr(link, 'reserve_arrivals') and link.reply_frames.get(seq-1) and link.request_started[0] == seq:
       link.reserve_arrivals[seq-1] = round((time.monotonic()-link.request_started[1])*1000, 6)
     return written, reply
@@ -6324,6 +6454,10 @@ def verify_panel_observations(data):
             and 0 < row['service_ns'] <= row['exchange_ns'] and row['send_ns'] <= row['exchange_ns']
             and total == sum(row[k] for k in ('wake_ns', 'guard_ns', 'encode_ns', 'exchange_ns'))
             and (j <= 1 or total <= ordered[j-1]['total_ns']), 'Inconsistent panel timing')
+    split = row.get('runqueue_split')
+    if isinstance(split, dict) and ('send_to_arrival_ns' in split or 'finish_ns' in split):
+      require(all(type(split.get(k)) is int and split[k] >= 0 for k in ('send_to_arrival_ns', 'finish_ns', 'send_to_reply_ns'))
+              and split['send_to_arrival_ns']+split['finish_ns'] == split['send_to_reply_ns'], 'Invalid arrival queue timing')
     if 'write_cost' in row:
       cost = row['write_cost']
       require(isinstance(cost, dict) and all(type(cost.get(k)) is int and cost[k] >= 0 for k in ('wall_ns', 'cpu_ns'))
@@ -6688,7 +6822,12 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
         # The receive interval includes remote service. It is not a USB-only measurement.
         reply_ns = evidence.get('reply_ns') if evidence is not None else None
         cost = evidence.get('write_cost') if evidence is not None else None
-        runqueue[i] = (total, home_queue_split(queue_start, queue_send, queue_end), reply_ns, cost)
+        split_queue = home_queue_split(queue_start, queue_send, queue_end)
+        if split_queue and evidence is not None:
+          arrival = evidence.get('arrived_queue_ns')
+          if arrival is not None and queue_send <= arrival <= queue_end:
+            split_queue.update(send_to_arrival_ns=arrival-queue_send, finish_ns=queue_end-arrival)
+        runqueue[i] = (total, split_queue, reply_ns, cost)
       if i == 6000 and received is not None:
         prefix = received.copy().hexdigest()
       metrics[i, :6] = (guard_cpu, checked or 0, encode_cpu, len(payload) if i else 0,
@@ -6759,6 +6898,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     result['peak_copy_gap'] = dict(ns=peak_gap[0], frame=peak_gap[1])
   if encoder:
     result.update(verified_predictions=encoder.hits, reflected_first=reflected)
+    if HOME_HUD and accelerated:
+      result['native_packed_frames'] = encoder.packed_hits
     if split:
       result.update(first_lanes=first_lanes, first_encode_ms=first_encode_ms)
       if link.intake:
@@ -9129,6 +9270,38 @@ def prepare_home_codec(guard):
   test = encoder.strip_codec.compress(sample)
   require(zstd.ZstdDecompressor().decompress(test, max_output_size=len(sample)) == sample, 'Strip codec self-check failed')
   dummy = noise.tobytes()+noise[..., ::-1].tobytes()
+  if encoder.native_equal is not None:
+    # Compare both new representations with the existing transform on warm-up noise.
+    pack = encoder.native_equal.pack
+    head = np.empty((136, 512), np.uint8)
+    OpeningBlocks.luma(noise[:, :68], head)
+    require(pack(dummy, None, workspace[0]) and head.tobytes() == workspace[0][:head.size], 'Opening transform mismatch')
+    shifted = np.roll(noise, 1, axis=2).tobytes()+np.roll(noise, -1, axis=1).tobytes()
+    prior = noise.tobytes()*2
+    baseline = motion_strips(shifted, prior, bytes((13, 7)), compact=True, state=bytes(RAW_SIZE-IMAGE_SIZE))
+    size = len(baseline)-(RAW_SIZE-IMAGE_SIZE)
+    require(pack(shifted, prior, encoder.scratch) and encoder.scratch[:size] == baseline[:size], 'Edge transform mismatch')
+    require(not pack(prior, None, workspace[0]) and not pack(dummy, prior, encoder.scratch), 'Changed input accepted')
+    # Time only the transforms, on this CPU. The two decisions are independent.
+    views = np.frombuffer(dummy, np.uint8).reshape(2, 6, 128, 256)
+    def original_head():
+      np.equal(views[0].view('<u8'), views[1].view('>u8')[..., ::-1], out=encoder.matches.reshape(6, 128, 32))
+      if encoder.matches.all():
+        OpeningBlocks.luma(views[0, :, :68], head)
+    def original_edges():
+      motion_strips(shifted, prior, bytes((13, 7)), compact=True, state=empty, workspace=encoder)
+    empty = bytes(RAW_SIZE-IMAGE_SIZE)
+    costs = [[], [], [], []]
+    compare = (original_head, lambda: pack(dummy, None, workspace[0]), original_edges, lambda: pack(shifted, prior, encoder.scratch))
+    for order in ((0, 1, 2, 3), (3, 2, 1, 0), (2, 3, 0, 1)):
+      for j in order:
+        begin = time.thread_time_ns()
+        compare[j]()
+        costs[j].append(time.thread_time_ns()-begin)
+    a, b, c, d = (sorted(samples)[1] for samples in costs)
+    encoder.head_pack = pack if b*100 < a*95 else None
+    encoder.pack = pack if d*100 < c*95 else None
+    overlap.update(head_cpu_ns=[a, b], edges_cpu_ns=[c, d])
   block = encoder.initial(dummy, bridge_state(np.zeros(524, np.float32)), pipeline=True, three_way=True)
   block.middle_block()
   block.finish()
@@ -9137,7 +9310,8 @@ def prepare_home_codec(guard):
   require(0 < elapsed <= OUTAGE_MS, 'Expired local codec warm-up')
   guard()
   return encoder, dict(overlap=overlap, local_codec_warmup_ms=elapsed, prepared_before_resets=True,
-                       strip_zstd_min_match=7, strip_self_check=True)
+                       strip_zstd_min_match=7, strip_self_check=True,
+                       native_opening=encoder.head_pack is not None, native_packing=encoder.pack is not None)
 
 
 def warm_candidate(link, secret, guard, *, prepared=None):
@@ -10150,6 +10324,14 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
       if panel:
         data = timings['native_tuned']
         verify_warmup(data.get('warmup'), paths['native_tuned'].get('warmup_sha256'))
+        if HOME_HUD and ('native_packed_frames' in data or 'native_packing' in data['warmup']):
+          hits = data.get('native_packed_frames')
+          settings = data['warmup']
+          require(type(hits) is int and 0 <= hits <= data['verified_predictions']
+                  and all(type(settings.get(k)) is bool for k in ('native_opening', 'native_packing'))
+                  and (not hits or settings['native_packing'])
+                  and (not (settings['native_opening'] or settings['native_packing']) or settings['overlap']['mode'] == 'native'),
+                  'Invalid native packing evidence')
         verify_panel_observations(data)
         verify_reply_windows(paths['native_tuned'], count)
         for side in (paths['native_tuned']['request_pair'], data['response_pair']):

@@ -6547,7 +6547,7 @@ def test_panel_overlap_every_row_boundary(direct):
         a[-1, -1, column] ^= 1
 
 
-@pytest.mark.parametrize('case', ['ok', 'missing', 'order', 'fast', 'duplicate', 'wall', 'cpu', 'queue'])
+@pytest.mark.parametrize('case', ['ok', 'missing', 'order', 'fast', 'duplicate', 'wall', 'cpu', 'queue', 'arrival', 'finish'])
 def test_panel_tight_slots(case):
   import numpy as np
   times = [49_000_000, 44_999_999, 45_000_000, 48_000_000, 50_000_000, 47_000_000]
@@ -6560,6 +6560,8 @@ def test_panel_tight_slots(case):
   assert evidence['tight_count'] == 4 and [r['frame'] for r in rows] == [4, 3, 5]
   assert len(evidence['slots']) == 1
   cost = rows[0]['write_cost'] = dict(wall_ns=3, cpu_ns=2, runqueue_ns=None)
+  rows[0]['runqueue_split'] = dict(send_to_reply_ns=6, send_to_arrival_ns=2 if case == 'arrival' else 4,
+                                  finish_ns=True if case == 'finish' else 2)
   if case == 'wall':
     cost.update(wall_ns=4)
   if case == 'cpu':
@@ -7528,7 +7530,7 @@ def test_home_exchange_timing_stops_before_diagnostics(monkeypatch, stage):
   evidence = {}
   if stage == 'normal':
     assert level5.bounded_exchange(link, b'k', 2, b'data', 0, evidence=evidence) == (3_000_000, bytes(5164))
-    assert evidence == dict(reply_ns=23_000_000)
+    assert evidence == dict(reply_ns=23_000_000, arrived_queue_ns=13)
     return
   with pytest.raises(ValueError, match='aborted'):
     level5.bounded_exchange(link, b'k', 2, b'data', 0, evidence=evidence)
@@ -7729,7 +7731,7 @@ def test_home_write_cost_excludes_reply_wait(monkeypatch, before, after, expecte
   link = SimpleNamespace(queue_fd=7, paired_send=lambda *a, **kw: now.__setitem__(0, 12), paired_receive=receive)
   evidence = {}
   assert level5.bounded_exchange(link, b'k', 2, b'data', 0, evidence=evidence, send_start=(0, 0, before)) == (12, b'reply')
-  assert evidence == dict(reply_ns=88, write_cost=dict(cpu_ns=4, wall_ns=12, runqueue_ns=expected))
+  assert evidence == dict(reply_ns=88, arrived_queue_ns=500, write_cost=dict(cpu_ns=4, wall_ns=12, runqueue_ns=expected))
 
 
 def test_home_send_reserve_aborts_without_advancing(monkeypatch):
@@ -8064,3 +8066,210 @@ def test_home_jetson_fault_crosses_worker_pipe(monkeypatch, receipt):
       current = report['partial']['current']
       assert current['matched'] == current['in_flight']['frame'] == 222 and 'local connection reset' in report['error']
       assert current['jetson_write_failure']['frame'] == 221 and current['jetson_write_failure']['wall_ns'] == 23_592_168
+
+
+@pytest.mark.parametrize('case', ['primary', 'reserve', 'intake', 'intake_only', 'fragment', 'bad_seq', 'wrong_key', 'silent'])
+def test_home_overdue_probe_checks_ready_reply_once(monkeypatch, case):
+  """A late wake must not pay for an unnecessary third write or suppress real recovery."""
+  import select
+  import socket
+  import time
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+
+  now = [0]
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(time, 'monotonic', lambda: now[0]*1e-9)
+  monkeypatch.setattr(time, 'perf_counter_ns', lambda: now[0])
+  monkeypatch.setattr(time, 'thread_time_ns', lambda: now[0]//10)
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=1)]*2)
+  tag, current, reply = os.urandom(32), (2).to_bytes(4, 'little'), b'prediction'
+  with ExitStack() as stack:
+    a, p, b, q, reserve, other = [level5.bench_tcp(stack.enter_context(s)) for _ in range(3) for s in socket.socketpair()]
+    pair = level5.PairedUSB([a, b], 2, reserve=reserve, duplex=True, recovery=True)
+    pair.intake = pair.three_way = True
+    pair.REQUEST_SILENCE_MS = 36
+    polls = []
+    if case == 'fragment':
+      read_into = a._read_into
+      def partial(dest, timeout):
+        n = read_into(dest, timeout)
+        if not n:
+          # Also advance the fake monotonic clock when the real socket read times out.
+          now[0] += round(timeout*1e9)+1
+        return n
+      monkeypatch.setattr(a, '_read_into', partial)
+
+    def ready(read, write, exc, left):
+      if left == 0:
+        polls.append(now[0])
+        assert len(polls) <= 3
+      elif now[0] == 0:
+        # select timed out, then the Comma thread was descheduled before dispatching the timer.
+        now[0] = 19_000_000
+        if case in ('primary', 'bad_seq', 'wrong_key'):
+          key = b'wrong' if case == 'wrong_key' else tag
+          level5.usb_send(p, key+b'pair\x00', Msg.INFER_RESP, 3 if case == 'bad_seq' else 2, reply)
+        elif case in ('reserve', 'intake', 'intake_only'):
+          level5.usb_send(other, tag+b'reserve', Msg.INFER_RESP, 1, current+(reply if case == 'reserve' else b''))
+        elif case == 'fragment':
+          p.sock.sendall(b'J')
+        return [], [], []
+      elif case == 'intake_only' and not pair.rescue_count:
+        assert now[0]+round(left*1e9) == 36_000_000
+        now[0] = 36_000_000
+        return [], [], []
+      else:
+        now[0] += 2_000_000
+        level5.usb_send(q, tag+b'pair\x01', Msg.INFER_RESP, 2, reply)
+      return select.select(read, write, exc, 0)
+
+    monkeypatch.setattr(level5, 'select', SimpleNamespace(select=ready))
+    evidence = {}
+    if case in ('bad_seq', 'wrong_key'):
+      with pytest.raises(ValueError, match='Invalid bench (sequence|authentication)'):
+        level5.bounded_exchange(pair, tag, 2, b'input', 0, evidence=evidence)
+      assert pair.next_frame == 2 and not pair.rescue_count and not pair.receipts
+      return
+    assert level5.bounded_exchange(pair, tag, 2, b'input', 0, evidence=evidence)[1] == reply
+    assert polls and pair.next_frame == 3 and pair.receipts == int(case.startswith('intake'))
+    assert pair.reply_count == int(case == 'reserve')
+    if case in ('fragment', 'intake_only', 'silent'):
+      assert pair.rescue_count == 1
+      assert level5.usb_receive(other, tag+b'reserve', Msg.INFER_REQ, 1, 32) == current+b'input'
+      attempt = evidence['aux_attempt']
+      assert attempt['completed'] and attempt['silence'] == (case == 'intake_only')
+      start = {'fragment': 19_800_001, 'intake_only': 36_000_000}.get(case, 19_000_000)
+      assert attempt['since_request_ns'] == start
+      assert attempt['late_start_ns'] == (0 if case == 'intake_only' else start-15_000_000)
+    else:
+      assert 'aux_attempt' not in evidence and not pair.rescue_count
+    assert not select.select([other.sock], [], [], 0)[0]
+
+
+@pytest.mark.parametrize('wake_ms,delay_ms', [(19, 106), (19, 237), (19, 700), (244, 3)])
+def test_home_auxiliary_time_during_reply_is_local(monkeypatch, wake_ms, delay_ms):
+  import socket
+  import time
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+
+  now = [0]
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(time, 'monotonic', lambda: now[0]*1e-9)
+  monkeypatch.setattr(time, 'perf_counter_ns', lambda: now[0])
+  monkeypatch.setattr(time, 'thread_time_ns', lambda: now[0]//10)
+  monkeypatch.setattr(level5, 'home_runqueue_ns', lambda _: now[0]//4)
+  monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=1)]*2)
+  original = level5.usb_tag
+  def pause(key, kind, seq, data):
+    result = original(key, kind, seq, data)
+    if kind == Msg.INFER_REQ and key == b'kreserve':
+      now[0] += delay_ms*1_000_000
+    return result
+  monkeypatch.setattr(level5, 'usb_tag', pause)
+  def oversleep(*args):
+    now[0] = wake_ms*1_000_000
+    return [], [], []
+  monkeypatch.setattr(level5, 'select', SimpleNamespace(select=oversleep))
+  with ExitStack() as stack:
+    a, _, b, _, reserve, peer = [level5.bench_tcp(stack.enter_context(s)) for _ in range(3) for s in socket.socketpair()]
+    pair = level5.PairedUSB([a, b], 2, reserve=reserve, duplex=True, recovery=True)
+    pair.intake = pair.three_way = True
+    pair.queue_fd = 42
+    evidence = {}
+    with pytest.raises(ValueError, match='frame 1 reply aborted'):
+      level5.bounded_exchange(pair, b'k', 2, b'input', 0, evidence=evidence, send_start=(0, 0, 0))
+    cost = evidence['aux_attempt']
+    assert not cost['completed'] and not cost['silence']
+    assert cost['wall_ns'] == delay_ms*1_000_000 and cost['cpu_ns'] == delay_ms*100_000
+    assert cost['runqueue_ns'] == delay_ms*250_000 and cost['late_start_ns'] == (wake_ms-15)*1_000_000
+    assert evidence['write_cost']['wall_ns'] == 0 and evidence['frame_to_abort_ns'] == (wake_ms+delay_ms)*1_000_000
+    assert evidence['outage_overrun_ns'] == max(0, wake_ms+delay_ms-250)*1_000_000
+    assert pair.next_frame == 2 and not pair.rescue_count and peer.sock.recv(1) == b''
+    failed = level5.send_evidence(pair, 1)['failed_reserve_write']
+    assert failed['late_stage'] == 'auth' and failed['auth_ns'] == cost['wall_ns'] and failed['bytes_written'] == 0
+    assert failed['budget_s'] == pytest.approx(.002 if wake_ms == 244 else .020)
+
+
+def test_home_native_packing_bounds_and_byte_exactness(monkeypatch):
+  import numpy as np
+  import zstandard as zstd
+  native = level5.home_native_overlap()
+  if native is None:
+    pytest.skip('Host compiler or executable temp storage unavailable')
+  rng = np.random.default_rng(108)
+  for option in ('HOME_HUD', 'JETLINK_RENDERER', 'USB_BALANCED', 'JETLINK_PANEL', 'JETLINK_MIDDLE'):
+    monkeypatch.setattr(level5, option, True)
+  src = rng.integers(0, 256, (6, 128, 256), np.uint8)
+  state = rng.bytes(level5.RAW_SIZE-level5.IMAGE_SIZE)
+  enc = level5.StreamEncoder(level5.StripCompressor(zstd.ZstdCompressor(level=1), None))
+  image = src.tobytes()+src[..., ::-1].tobytes()
+  def opening(raw, pack):
+    enc.head_pack = pack
+    enc.prepare_opening()
+    blocks = enc.initial(raw, state, pipeline=True, three_way=True)
+    if isinstance(blocks, bytes):
+      return blocks
+    return blocks.first, blocks.middle_block(), blocks.finish()
+  assert opening(image, native.pack) == opening(image, None)
+  dst = bytearray(136*512+1)
+  off = memoryview(b'!'+image)[1:]
+  assert native.pack(off, None, dst) and not dst[-1]
+  for pos in (0, 7, 255, 256, len(image)//2-1, len(image)//2, -1):
+    invalid = bytearray(image)
+    invalid[pos] ^= 1
+    assert not native.pack(invalid, None, dst)
+  assert opening(invalid, native.pack) == opening(invalid, None)
+  prior = src.tobytes()*2
+  shifted = np.stack([np.roll(src, 1, axis=2), np.roll(src, -1, axis=1)])
+  size = 6*(128+256)
+  for b, out in [(None, dst[:-2]), (prior, bytes(size)), (prior, bytearray(size-1)), (prior[:-1], dst)]:
+    with pytest.raises(ValueError):
+      native.pack(image, b, out)
+  shared = bytearray(image)
+  for a, b in ((shared, None), (shared, prior), (image, shared)):
+    with pytest.raises(ValueError):
+      native.pack(a, b, shared)
+
+  with level5.usb_decode(strips=True, reuse=True) as restore:
+    for pos in [None, (0, 0, 0, 1), (0, 5, 127, 255), (1, 0, 0, 0), (1, 5, 126, 255), (0, 2, 0, 0), (1, 3, 127, 255)]:
+      test = shifted.copy()
+      if pos:
+        test[pos] ^= 1
+      packets = []
+      for pack in (None, native.pack):
+        enc.pack = pack
+        enc.prediction[:] = [bytes((13, 7))]
+        packets.append(enc.encode(test.tobytes(), prior, state))
+      assert packets[0] == packets[1] and restore(packets[1], prior) == test.tobytes()+state
+  assert enc.packed_hits == 3  # unchanged, changed new column, changed new row
+
+
+@pytest.mark.parametrize('conflict', [False, True])
+def test_home_overdue_with_deferred_duplicate(monkeypatch, conflict):
+  import socket
+  import time
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport.base import LinkTimeout
+
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  with ExitStack() as stack:
+    a, p, b, q, reserve, _ = [level5.bench_tcp(stack.enter_context(s)) for _ in range(3) for s in socket.socketpair()]
+    pair = level5.PairedUSB([a, b], 1, reserve=reserve, eager=True, duplex=True, recovery=True)
+    pair.three_way = pair.intake = True
+    tag = os.urandom(32)
+    level5.usb_send(p, tag+b'pair\x00', Msg.INFER_RESP, 2, b'first')
+    level5.usb_send(q, tag+b'pair\x01', Msg.INFER_RESP, 2, b'other' if conflict else b'first')
+    due = time.monotonic()-.005
+    with monkeypatch.context() as patch:
+      def pause(*args, **kwargs):
+        raise LinkTimeout('deferred duplicate')
+      patch.setattr(b, 'recv', pause)
+      alarm = (due, lambda: pytest.fail('Ready response bypassed'))
+      assert pair.paired_receive(tag, Msg.INFER_RESP, 2, 5, observations=[alarm], poll_at=(due,)) == b'first'
+    assert pair.next_rx == [3, 2] and 2 in pair.pending and not pair.rescue_count
+    if conflict:
+      with pytest.raises(ValueError, match='Conflicting paired copy'):
+        pair.drain_idle(tag, Msg.INFER_RESP, time.perf_counter_ns()+100_000_000)
+    else:
+      assert pair.drain_idle(tag, Msg.INFER_RESP, time.perf_counter_ns()+100_000_000) == 1
+      assert not pair.pending and pair.next_rx == [3, 3]
