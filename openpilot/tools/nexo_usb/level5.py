@@ -3872,6 +3872,8 @@ class PairedUSB:
 
 class OpeningBlocks:
   """One lossless Zstd frame. Queue a complete first block before compressing the remaining rows."""
+  pack_rest = image_crc = None
+
   def __init__(self, raw, state, compressor, *, three_way=False, early=False, packed_head=False):
     import numpy as np
     import zlib
@@ -3939,19 +3941,29 @@ class OpeningBlocks:
     import zstandard as zstd
     require(len(self.rows) == 120, 'Invalid opening boundary')
     rows = self.rows[:48]
-    self.luma(self.source[:, 68:92], rows)
+    if self.pack_rest:
+      self.pack_rest(self.source, rows, False)
+    else:
+      self.luma(self.source[:, 68:92], rows)
     self.rows = self.rows[48:]
     self.tail = self.tail[rows.size:]
     return self.ctx.compress(rows)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
 
+  @staticmethod
+  def last_rows(source, rows, uv):
+    import numpy as np
+    uv[:, :, 0] = source[4:, :, 0]
+    np.subtract(source[4:, :, 1:], source[4:, :, :-1], out=uv[:, :, 1:])
+    np.subtract(uv[:, 1:], uv[:, :-1], out=uv[:, 1:])
+    OpeningBlocks.luma(source[:, -len(rows)//2:], rows)
+
   def finish(self):
     import numpy as np
-    if hasattr(self, 'chroma'):
-      uv = self.chroma
-      uv[:, :, 0] = self.source[4:, :, 0]
-      np.subtract(self.source[4:, :, 1:], self.source[4:, :, :-1], out=uv[:, :, 1:])
-      np.subtract(uv[:, 1:], uv[:, :-1], out=uv[:, 1:])
-      self.luma(self.source[:, -len(self.rows)//2:], self.rows)
+    if self.pack_rest:
+      require(len(self.rows) == 72, 'Missing middle block')
+      self.pack_rest(self.source, self.tail, True)
+    elif hasattr(self, 'chroma'):
+      self.last_rows(self.source, self.rows, self.chroma)
     else:
       np.subtract(self.rows[:, 1:], self.rows[:, :-1], out=self.rows[:, 1:])
     return self.ctx.compress(self.tail)+self.ctx.flush()
@@ -3978,7 +3990,7 @@ def split_send(link, secret, kind, payload, until):
         sizes_ab = b''.join(len(part).to_bytes(4, 'little') for part in pieces)
         import zlib
         raw, state = payload.checksum_input
-        checksum = zlib.crc32(state, zlib.crc32(raw))
+        checksum = zlib.crc32(state, (payload.image_crc or zlib.crc32)(raw))
         pieces.append(sizes_ab+checksum.to_bytes(4, 'little')+payload.finish())
         require(sum(map(len, pieces)) <= RAW_SIZE+5, 'Oversized opening')
       extra_ns += time.perf_counter_ns()-started
@@ -4170,6 +4182,19 @@ def motion_encode(raw, prior, compressor, prediction=None, *, strips=False, stat
   return motion_packet(raw, prior, b'', compressor, initial=data, strips=strips)
 
 
+def home_crc_capable():
+  """Linux arm64 AT_HWCAP.HWCAP_CRC32. Do not infer CRC support from the board name."""
+  import ctypes
+  if sys.platform != 'linux' or sys.byteorder != 'little' or os.uname().machine != 'aarch64':
+    return False
+  try:
+    aux = ctypes.CDLL(None).getauxval
+    aux.argtypes, aux.restype = [ctypes.c_ulong], ctypes.c_ulong
+    return bool(aux(16) & (1 << 7))
+  except (OSError, AttributeError):
+    return False
+
+
 def home_native_overlap():
   """Carrot input_cast load-time pattern, adapted for fixed-pitch C4 crops. No model inputs or output buffers."""
   import ctypes
@@ -4218,17 +4243,8 @@ int pack_edges(const unsigned char *a, const unsigned char *b, unsigned char *ou
   return 1;
 }
 
-// Check both views before using the reflected opening. Pack only the first
-// 136 luma rows so lane zero can leave before the two later blocks are ready.
-int first_rows(const unsigned char *restrict src, unsigned char *restrict out) {
-  for (int base = 0; base < 6*128*256; base += 256)
-    for (int x = 0; x < 256; x += 8) {
-      uint64_t a, b;
-      memcpy(&a, src+base+x, 8);
-      memcpy(&b, src+6*128*256+base+248-x, 8);
-      if (a != __builtin_bswap64(b)) return 0;
-    }
-  for (int y = 0; y < 136; ++y) {
+static void luma(const unsigned char *restrict src, unsigned char *restrict out, int start, int end) {
+  for (int y = start; y < end; ++y) {
     const unsigned char *a = src + (y%2)*2*128*256 + (y/2)*256;
     const unsigned char *b = a + 128*256;
     out[0] = a[0];
@@ -4239,18 +4255,72 @@ int first_rows(const unsigned char *restrict src, unsigned char *restrict out) {
     }
     out += 512;
   }
+}
+
+int first_rows(const unsigned char *restrict src, unsigned char *restrict out) {
+  for (int base = 0; base < 6*128*256; base += 256)
+    for (int x = 0; x < 256; x += 8) {
+      uint64_t a, b;
+      memcpy(&a, src+base+x, 8);
+      memcpy(&b, src+6*128*256+base+248-x, 8);
+      if (a != __builtin_bswap64(b)) return 0;
+    }
+  luma(src, out, 0, 136);
   return 1;
 }
+
+// Only transform a block after the previous authenticated lane has been sent.
+void rest_rows(const unsigned char *restrict src, unsigned char *restrict out, int last) {
+  if (!last) {
+    luma(src, out, 136, 184);
+    return;
+  }
+  luma(src, out, 184, 256);
+  out += 72*512;
+  for (int p = 4; p < 6; ++p)
+    for (int y = 0; y < 128; ++y) {
+      const unsigned char *row = src + (p*128+y)*256;
+      const unsigned char *up = y ? row-256 : NULL;
+      out[0] = row[0] - (up ? up[0] : 0);
+      for (int x = 1; x < 256; ++x)
+        out[x] = row[x] - row[x-1] - (up ? up[x] - up[x-1] : 0);
+      out += 256;
+    }
+}
+
+#ifdef NEXO_CRC
+#include <arm_acle.h>
+uint32_t image_crc(const unsigned char *src) {
+  uint32_t crc = UINT32_MAX;
+  for (int i = 0; i < 12*128*256; i += 8) {
+    uint64_t word;
+    memcpy(&word, src+i, sizeof word);
+    crc = __crc32d(crc, word);  // IEEE, not CRC32C.
+  }
+  return ~crc;
+}
+#endif
 """
   try:
     with tempfile.TemporaryDirectory(prefix='nexo-overlap-', dir='/tmp') as directory:
       library = Path(directory)/'overlap.so'
-      subprocess.run([compiler, '-O3', '-shared', '-fPIC', '-x', 'c', '-', '-o', str(library)], input=source,
-                     capture_output=True, check=True, timeout=2)
+      flags = ['-march=armv8-a+crc', '-DNEXO_CRC'] if home_crc_capable() else []
+      build = [compiler, '-O3', '-shared', '-fPIC', '-x', 'c', '-', '-o', str(library)]
+      try:
+        subprocess.run(build+flags, input=source, capture_output=True, check=True, timeout=2)
+      except subprocess.CalledProcessError:
+        if not flags:
+          raise
+        flags = []
+        subprocess.run(build, input=source, capture_output=True, check=True, timeout=2)
       lib = ctypes.CDLL(str(library))
       compare = lib.same_rows
     lib.pack_edges.argtypes = (ctypes.c_void_p,)*3
     lib.first_rows.argtypes = (ctypes.c_void_p,)*2
+    lib.rest_rows.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
+    lib.rest_rows.restype = None
+    if flags:
+      lib.image_crc.argtypes, lib.image_crc.restype = [ctypes.c_void_p], ctypes.c_uint32
     lib.pack_edges.restype = lib.first_rows.restype = ctypes.c_int
     compare.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int)
     compare.restype = ctypes.c_int
@@ -4287,7 +4357,18 @@ int first_rows(const unsigned char *restrict src, unsigned char *restrict out) {
     require(b.size == IMAGE_SIZE and dst.size >= 6*(128+256) and not np.shares_memory(b, dst), 'Invalid edge buffers')
     return bool(lib.pack_edges(a.ctypes.data, b.ctypes.data, dst.ctypes.data))
 
-  equal.pack = pack
+  def rest(image, dest, last):
+    src, dst = np.frombuffer(image, np.uint8), np.frombuffer(dest, np.uint8)
+    require(type(last) is bool and src.size == IMAGE_SIZE//2 and dst.flags.writeable and not np.shares_memory(src, dst)
+            and dst.size >= (72*512+2*128*256 if last else 48*512), 'Invalid opening tail')
+    lib.rest_rows(src.ctypes.data, dst.ctypes.data, last)
+
+  def crc(image):
+    src = np.frombuffer(image, np.uint8)
+    require(src.size == IMAGE_SIZE, 'Invalid CRC image')
+    return lib.image_crc(src.ctypes.data)
+
+  equal.pack, equal.rest, equal.crc = pack, rest, crc if flags else None
   return equal
 
 
@@ -4302,6 +4383,7 @@ class StreamEncoder:
     self.byte_flags = self.native_equal = self.strip_codec = None
     self.hits = 0
     self.pack = self.head_pack = None
+    self.pack_rest = self.image_crc = None
     self.packed_hits = 0
     self.opening = None
     self.early = False
@@ -4386,7 +4468,10 @@ class StreamEncoder:
         if self.opening is None:
           self.prepare_opening()
         workspace, self.opening = self.opening, None
-        return OpeningBlocks(raw, state, workspace, three_way=True, early=self.early, packed_head=packed_head)
+        blocks = OpeningBlocks(raw, state, workspace, three_way=True, early=self.early, packed_head=packed_head)
+        if HOME_HUD and not self.early:
+          blocks.pack_rest, blocks.image_crc = self.pack_rest, self.image_crc
+        return blocks
       return OpeningBlocks(raw, state, self.compressor.fast)
     data = bytearray(raw[:IMAGE_SIZE//2])
     data.extend(state if separate else raw[IMAGE_SIZE:])
@@ -4419,7 +4504,7 @@ class StreamEncoder:
       if block is not None:
         self.hits += 1
         codec = self.compressor if self.strip_codec is None else self.strip_codec
-        return motion_packet(image, prior, vectors, codec, initial=block, strips=True, state=state)
+        return motion_packet(image, prior, vectors, codec, initial=block, strips=True, state=state, image_crc=self.image_crc)
       self.prediction.clear()
     return motion_encode(image, prior, self.compressor, self.prediction, strips=True, state=state)
 
@@ -4447,7 +4532,7 @@ def restore_reflected(dest, *, raster=False, target=None):
   return data
 
 
-def motion_packet(raw, prior, vectors, compressor, *, initial=None, strips=False, state=None):
+def motion_packet(raw, prior, vectors, compressor, *, initial=None, strips=False, state=None, image_crc=None):
   import zlib
   data, kind = initial, (5 if strips else 2)
   if vectors and strips:
@@ -4459,7 +4544,7 @@ def motion_packet(raw, prior, vectors, compressor, *, initial=None, strips=False
   body = vectors + compressor.compress(data)
   if len(body) > RAW_SIZE-1024:
     body, kind = raw if state is None else bytes(raw)+state, 0
-  crc = zlib.crc32(raw)
+  crc = (image_crc or zlib.crc32)(raw)
   if state is not None:
     crc = zlib.crc32(state, crc)
   return bytes([kind]) + crc.to_bytes(4, 'little') + body
@@ -6370,7 +6455,7 @@ def valid_home_reply_event(row, count, *, failed):
                                   and row['wall_ns'] >= row['budget_ns'])
 
 
-def home_reply_failure(peer, check, until_ns, initial=b''):
+def home_reply_failure(peer, check, until_ns, initial=b'', *, last_sent=None):
   """Read at most one fault record. Never wait beyond the failed frame or interpret a handshake as evidence."""
   line = bytearray(initial)
   end = min(until_ns, time.perf_counter_ns()+20_000_000)
@@ -6394,7 +6479,7 @@ def home_reply_failure(peer, check, until_ns, initial=b''):
     marker, sep, _ = line.partition(b'\n')
     if sep and len(marker) < 512 and marker.startswith(b'NEXO_TX1 '):
       row = json.loads(marker[9:])
-      if valid_home_reply_event(row, SOAK_FRAMES, failed=True):
+      if valid_home_reply_event(row, SOAK_FRAMES, failed=True) and (last_sent is None or row['frame'] <= last_sent):
         return row
   except ValueError:
     pass
@@ -6455,6 +6540,9 @@ def verify_panel_observations(data):
             and total == sum(row[k] for k in ('wake_ns', 'guard_ns', 'encode_ns', 'exchange_ns'))
             and (j <= 1 or total <= ordered[j-1]['total_ns']), 'Inconsistent panel timing')
     split = row.get('runqueue_split')
+    if isinstance(split, dict) and ('idle_through_guard_ns' in split or 'guard_to_send_ns' in split):
+      require(all(type(split.get(k)) is int and split[k] >= 0 for k in ('idle_through_guard_ns', 'guard_to_send_ns', 'idle_to_send_ns'))
+              and split['idle_through_guard_ns']+split['guard_to_send_ns'] == split['idle_to_send_ns'], 'Invalid guard queue timing')
     if isinstance(split, dict) and ('send_to_arrival_ns' in split or 'finish_ns' in split):
       require(all(type(split.get(k)) is int and split[k] >= 0 for k in ('send_to_arrival_ns', 'finish_ns', 'send_to_reply_ns'))
               and split['send_to_arrival_ns']+split['finish_ns'] == split['send_to_reply_ns'], 'Invalid arrival queue timing')
@@ -6583,10 +6671,13 @@ def home_runqueue_ns(fd=None):
   return None
 
 
-def home_queue_split(start, send, end):
+def home_queue_split(start, send, end, *, guarded=None):
   if start is None or send is None or end is None or not start <= send <= end or not end:
     return None
-  return dict(idle_to_send_ns=send-start, send_to_reply_ns=end-send)
+  split = dict(idle_to_send_ns=send-start, send_to_reply_ns=end-send)
+  if guarded is not None and start <= guarded <= send:
+    split.update(idle_through_guard_ns=guarded-start, guard_to_send_ns=send-guarded)
+  return split
 
 
 def home_sender_gaps(slot):
@@ -6601,6 +6692,20 @@ def home_wait(scheduled):
   """Sleep to the original release without spinning or shifting the deadline."""
   while (left := scheduled-time.perf_counter_ns()) > 0:
     time.sleep(left*1e-9)
+
+
+def home_idle(link, secret, kind, scheduled, previous_release, journal):
+  """The peer can close after a complete reply and before the next request exists."""
+  try:
+    return panel_idle(link, secret, kind, scheduled)
+  except (OSError, ValueError, RuntimeError):
+    if journal is not None:
+      now = time.perf_counter_ns()
+      journal['idle_failure'] = dict(last_sent=journal['last_frame'], since_release_ns=now-previous_release,
+                                     until_next_ns=scheduled-now)
+      # Never borrow time from the next, unsent frame for a diagnostic.
+      link.fault_until_ns = previous_release+OUTAGE_MS*1_000_000-HOME_ABORT_RESERVE_NS
+    raise
 
 
 def panel_idle(link, secret, kind, scheduled):
@@ -6699,6 +6804,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     journal.update(completed=0, matched=0 if candidate else None, misses=0, skipped=0, service_over_50ms=0, steady_ns=[])
   prefix = None
   photos = PanelFrames(planes) if accelerated else None
+  previous_release = 0
   for i in range(count + 1):
     image = photos(i) if accelerated else photo_frame(planes, i)
     if bounded:
@@ -6710,7 +6816,10 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       if accelerated:
         metrics[i, 6] = max(0, time.perf_counter_ns()-scheduled)
       if accelerated and i > 1:
-        primary, auxiliary, receipts = panel_idle(link, secret, Msg.INFER_RESP, scheduled)
+        if HOME_HUD:
+          primary, auxiliary, receipts = home_idle(link, secret, Msg.INFER_RESP, scheduled, previous_release, journal)
+        else:
+          primary, auxiliary, receipts = panel_idle(link, secret, Msg.INFER_RESP, scheduled)
         idle_verified += primary
         idle_responses += auxiliary
         idle_receipts += receipts
@@ -6725,11 +6834,14 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     else:
       scheduled = time.perf_counter_ns()
     awake = time.perf_counter_ns()
+    previous_release = scheduled
     if accelerated:
       before = resource.getrusage(resource.RUSAGE_THREAD)
       guard_cpu = time.thread_time_ns()
     checked = guard()
     if accelerated:
+      if HOME_HUD:
+        queue_guard = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       guard_cpu = time.thread_time_ns()-guard_cpu
     start = time.perf_counter_ns()
     if accelerated:
@@ -6774,10 +6886,12 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
           if stopped is not None:
             # Do not spend the stop margin waiting for an optional diagnostic.
             link.fault_until_ns = scheduled+OUTAGE_MS*1_000_000-HOME_ABORT_RESERVE_NS
-            split_at_error = home_queue_split(queue_start, queue_send, evidence.pop('stopped_queue_ns', None))
+            split_at_error = home_queue_split(queue_start, queue_send, evidence.pop('stopped_queue_ns', None), guarded=queue_guard)
             if split_at_error:
               evidence.update(idle_to_send_runqueue_ns=split_at_error['idle_to_send_ns'],
                               send_to_abort_runqueue_ns=split_at_error['send_to_reply_ns'])
+              if 'guard_to_send_ns' in split_at_error:
+                evidence['guard_to_send_runqueue_ns'] = split_at_error['guard_to_send_ns']
           evidence.update(exchange_wall_ns=(stopped if stopped is not None else time.perf_counter_ns())-sent,
                           exchange_cpu_ns=(evidence.pop('stopped_cpu_ns') if stopped is not None else time.thread_time_ns())-cpu_start-encode_cpu,
                           frame_voluntary_switches=after.ru_nvcsw-before.ru_nvcsw,
@@ -6822,7 +6936,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
         # The receive interval includes remote service. It is not a USB-only measurement.
         reply_ns = evidence.get('reply_ns') if evidence is not None else None
         cost = evidence.get('write_cost') if evidence is not None else None
-        split_queue = home_queue_split(queue_start, queue_send, queue_end)
+        split_queue = home_queue_split(queue_start, queue_send, queue_end, guarded=queue_guard)
         if split_queue and evidence is not None:
           arrival = evidence.get('arrived_queue_ns')
           if arrival is not None and queue_send <= arrival <= queue_end:
@@ -7160,10 +7274,11 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           journal.update(tcp_info=tcp_outage(link), usb0_delta=gadget_delta(before, gadget_counts()))
           if 'in_flight' in journal:
             journal['in_flight']['request_write'] = send_evidence(link, journal['in_flight']['frame'])
-            if panel and HOME_HUD and hasattr(link, 'fault_until_ns'):
-              fault = home_reply_failure(peer, check, link.fault_until_ns)
-              if fault is not None:
-                journal['jetson_write_failure'] = fault
+          if panel and HOME_HUD and hasattr(link, 'fault_until_ns'):
+            last_sent = journal.get('idle_failure', {}).get('last_sent')
+            fault = home_reply_failure(peer, check, link.fault_until_ns, last_sent=last_sent)
+            if fault is not None:
+              journal['jetson_write_failure'] = fault
           rows = journal.pop('steady_ns', [])
           if rows:
             journal['steady_ms'] = {k: timing_summary([r[j]*1e-6 for r in rows], count=len(rows))
@@ -9248,6 +9363,52 @@ def home_read_counts(link):
   return [dict(direct=lane.direct_reads, fallback=lane.wait_reads) for lane in (*link.links, link.reserve)]
 
 
+def tune_home_tail(encoder, native, dummy):
+  """Compare both later blocks with the original row predictor before enabling either."""
+  import numpy as np
+  import zlib
+  source = np.frombuffer(dummy, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
+  original = np.empty(120*512+2*128*256, np.uint8)
+  y = original[:120*512].reshape(120, 512)
+  uv = original[y.size:].reshape(2, 128, 256)
+  result = np.empty_like(original)
+  mid, end = result[:48*512], result[48*512:]
+
+  def numpy_rows():
+    OpeningBlocks.luma(source[:, 68:92], y[:48])
+    OpeningBlocks.last_rows(source, y[48:], uv)
+
+  def native_rows():
+    native.rest(source, mid, False)
+    native.rest(source, end, True)
+
+  def compare(a, b):
+    costs = [[], []]
+    for j in (0, 1, 1, 0, 0, 1):
+      start = time.thread_time_ns()
+      (a, b)[j]()
+      costs[j].append(time.thread_time_ns()-start)
+    return [sorted(values)[1] for values in costs]
+
+  numpy_rows()
+  np.bitwise_not(original, out=result)
+  native_rows()
+  require(np.array_equal(result, original), 'Opening tail mismatch')
+  costs = compare(numpy_rows, native_rows)
+  if costs[1]*100 < costs[0]*95:
+    encoder.pack_rest = native.rest
+  details = dict(tail_cpu_ns=costs)
+  if native.crc is not None:
+    # Test unequal views and an unaligned start, independent of the timed photograph.
+    for image in (dummy, bytes(IMAGE_SIZE), memoryview(b'!'+dummy[:-1]+b'\xff')[1:]):
+      require(native.crc(image) == zlib.crc32(image), 'Image CRC mismatch')
+    crc_cost = compare(lambda: zlib.crc32(dummy), lambda: native.crc(dummy))
+    details['crc_cpu_ns'] = crc_cost
+    if crc_cost[1]*100 < crc_cost[0]*95:
+      encoder.image_crc = native.crc
+  return details
+
+
 def prepare_home_codec(guard):
   """Overlap local preparation with the independent Jetson reference, before any reset or timed request."""
   import numpy as np
@@ -9270,6 +9431,8 @@ def prepare_home_codec(guard):
   test = encoder.strip_codec.compress(sample)
   require(zstd.ZstdDecompressor().decompress(test, max_output_size=len(sample)) == sample, 'Strip codec self-check failed')
   dummy = noise.tobytes()+noise[..., ::-1].tobytes()
+  if native is not None:
+    overlap.update(tune_home_tail(encoder, native, dummy))
   if encoder.native_equal is not None:
     # Compare both new representations with the existing transform on warm-up noise.
     pack = encoder.native_equal.pack
@@ -9311,6 +9474,7 @@ def prepare_home_codec(guard):
   guard()
   return encoder, dict(overlap=overlap, local_codec_warmup_ms=elapsed, prepared_before_resets=True,
                        strip_zstd_min_match=7, strip_self_check=True,
+                       native_opening_tail=encoder.pack_rest is not None, native_image_crc=encoder.image_crc is not None,
                        native_opening=encoder.head_pack is not None, native_packing=encoder.pack is not None)
 
 

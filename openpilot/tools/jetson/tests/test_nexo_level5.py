@@ -6547,7 +6547,8 @@ def test_panel_overlap_every_row_boundary(direct):
         a[-1, -1, column] ^= 1
 
 
-@pytest.mark.parametrize('case', ['ok', 'missing', 'order', 'fast', 'duplicate', 'wall', 'cpu', 'queue', 'arrival', 'finish'])
+@pytest.mark.parametrize('case', ['ok', 'missing', 'order', 'fast', 'duplicate', 'wall', 'cpu', 'queue', 'arrival', 'finish',
+                                  'guard_sum', 'guard_bool', 'guard_missing'])
 def test_panel_tight_slots(case):
   import numpy as np
   times = [49_000_000, 44_999_999, 45_000_000, 48_000_000, 50_000_000, 47_000_000]
@@ -6562,6 +6563,14 @@ def test_panel_tight_slots(case):
   cost = rows[0]['write_cost'] = dict(wall_ns=3, cpu_ns=2, runqueue_ns=None)
   rows[0]['runqueue_split'] = dict(send_to_reply_ns=6, send_to_arrival_ns=2 if case == 'arrival' else 4,
                                   finish_ns=True if case == 'finish' else 2)
+  split = rows[0]['runqueue_split']
+  split.update(idle_to_send_ns=5, idle_through_guard_ns=3, guard_to_send_ns=2)
+  if case == 'guard_sum':
+    split.update(guard_to_send_ns=1)
+  if case == 'guard_bool':
+    split.update(idle_through_guard_ns=4, guard_to_send_ns=True)
+  if case == 'guard_missing':
+    del split['idle_through_guard_ns']
   if case == 'wall':
     cost.update(wall_ns=4)
   if case == 'cpu':
@@ -8205,12 +8214,27 @@ def test_home_native_packing_bounds_and_byte_exactness(monkeypatch):
   image = src.tobytes()+src[..., ::-1].tobytes()
   def opening(raw, pack):
     enc.head_pack = pack
+    enc.pack_rest = native.rest if pack else None
     enc.prepare_opening()
     blocks = enc.initial(raw, state, pipeline=True, three_way=True)
     if isinstance(blocks, bytes):
       return blocks
     return blocks.first, blocks.middle_block(), blocks.finish()
   assert opening(image, native.pack) == opening(image, None)
+  for last, length in ((False, 48*512), (True, 72*512+2*128*256)):
+    buf = bytearray(length+2)
+    source = memoryview(b'!'+src.tobytes())[1:]
+    native.rest(source, memoryview(buf)[1:-1], last)
+    assert buf[0] == buf[-1] == 0
+    alias = bytearray(source)
+    for a, b in [(source[:-1], buf), (source, bytes(length)), (source, buf[:length-1]), (alias, alias)]:
+      with pytest.raises(ValueError, match='Invalid opening tail'):
+        native.rest(a, b, last)
+  if native.crc is not None:
+    import zlib
+    assert native.crc(image) == zlib.crc32(image)
+    with pytest.raises(ValueError, match='Invalid CRC image'):
+      native.crc(image[:-1])
   dst = bytearray(136*512+1)
   off = memoryview(b'!'+image)[1:]
   assert native.pack(off, None, dst) and not dst[-1]
@@ -8273,3 +8297,117 @@ def test_home_overdue_with_deferred_duplicate(monkeypatch, conflict):
     else:
       assert pair.drain_idle(tag, Msg.INFER_RESP, time.perf_counter_ns()+100_000_000) == 1
       assert not pair.pending and pair.next_rx == [3, 3]
+
+
+@pytest.mark.parametrize('feature, supported', [(0, False), (64, False), (128, True), (255, True)])
+def test_home_arm_crc_feature(monkeypatch, feature, supported):
+  import ctypes
+  def aux(key):
+    assert key == 16
+    return feature
+  monkeypatch.setattr(level5.sys, 'platform', 'linux')
+  monkeypatch.setattr(level5.os, 'uname', lambda: SimpleNamespace(machine='aarch64'))
+  monkeypatch.setattr(ctypes, 'CDLL', lambda _: SimpleNamespace(getauxval=aux))
+  assert level5.home_crc_capable() is supported
+  monkeypatch.setattr(ctypes, 'CDLL', lambda _: SimpleNamespace())
+  assert not level5.home_crc_capable()
+
+
+@pytest.mark.parametrize('mode', ['fast', 'slow_crc', 'slow_rows', 'bad_crc', 'bad_rows'])
+def test_home_tail_and_crc_independent_selection(monkeypatch, mode):
+  import numpy as np
+  import zlib
+  raw = np.random.default_rng(847).bytes(level5.IMAGE_SIZE)
+  clock = [0]
+  def rows(image, result, last):
+    clock[0] += 2 if mode == 'slow_rows' else 0
+    if last:
+      level5.OpeningBlocks.last_rows(image, result[:72*512].reshape(72, 512), result[72*512:].reshape(2, 128, 256))
+    else:
+      level5.OpeningBlocks.luma(image[:, 68:92], result.reshape(48, 512))
+    if mode == 'bad_rows':
+      result[-1] ^= 1
+
+  def crc(image):
+    clock[0] += 5 if mode == 'slow_crc' else 0
+    return zlib.crc32(image) ^ int(mode == 'bad_crc')
+
+  # Give both reference paths a fixed cost outside the candidate clock.
+  times = iter([0, 12, 20, 30, 40, 50, 60, 72, 80, 92, 100, 110]*2)
+  monkeypatch.setattr(level5.time, 'thread_time_ns', lambda: next(times)+clock[0])
+  encoder = SimpleNamespace(pack_rest=None, image_crc=None)
+  native = SimpleNamespace(rest=rows, crc=crc)
+  if mode.startswith('bad'):
+    with pytest.raises(ValueError, match='mismatch'):
+      level5.tune_home_tail(encoder, native, raw)
+    return
+  level5.tune_home_tail(encoder, native, raw)
+  assert (encoder.pack_rest is rows) == (mode != 'slow_rows')
+  assert (encoder.image_crc is crc) == (mode != 'slow_crc')
+
+
+@pytest.mark.parametrize('bad', [False, True])
+def test_home_crc_covers_image_and_feedback(monkeypatch, bad):
+  import numpy as np
+  import zlib
+  import zstandard as zstd
+  for flag in ('HOME_HUD', 'JETLINK_MIDDLE', 'JETLINK_PANEL', 'USB_BALANCED', 'JETLINK_RENDERER'):
+    monkeypatch.setattr(level5, flag, True)
+  enc = level5.StreamEncoder(level5.StripCompressor(zstd.ZstdCompressor(level=1), None))
+  calls = []
+  def crc(image):
+    calls.append(len(image))
+    return zlib.crc32(image) ^ int(bad)
+  enc.image_crc = crc
+  enc.prediction[:] = [bytes((13, 7))]
+  planes = np.random.default_rng(12).integers(0, 8, (6, 128, 256), np.uint8)
+  photos = level5.PanelFrames(planes)
+  prior, raw = photos(0).tobytes(), photos(1).tobytes()
+  state = os.urandom(level5.RAW_SIZE-level5.IMAGE_SIZE)
+  packet = enc.encode(raw, prior, state)
+  assert calls == [level5.IMAGE_SIZE]
+  with level5.usb_decode(strips=True, reuse=True) as restore:
+    if bad:
+      with pytest.raises(ValueError, match='checksum'):
+        restore(packet, prior)
+    else:
+      assert restore(packet, prior) == raw+state
+      assert int.from_bytes(packet[1:5], 'little') == zlib.crc32(raw+state)
+
+
+@pytest.mark.parametrize('guarded', [None, 4, 5, 8, 17, 18])
+def test_home_guard_queue_evidence(guarded):
+  split = level5.home_queue_split(5, 17, 20, guarded=guarded)
+  assert split['idle_to_send_ns'] == 12 and split['send_to_reply_ns'] == 3
+  if guarded in (5, 8, 17):
+    assert split['idle_through_guard_ns'] == guarded-5 and split['guard_to_send_ns'] == 17-guarded
+  else:
+    assert len(split) == 2
+
+
+@pytest.mark.parametrize('delay_ms', [55, 237, 700])
+def test_home_peer_lost_between_requests(monkeypatch, delay_ms):
+  import socket
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  journal = dict(last_frame=69, matched=70)
+  release = 1_000_000_000
+  now = release+delay_ms*1_000_000
+  monkeypatch.setattr(level5.time, 'perf_counter_ns', lambda: now)
+  with ExitStack() as stack:
+    a, b, c, d, reserve, peer = [level5.bench_tcp(stack.enter_context(s)) for _ in range(3) for s in socket.socketpair()]
+    link = level5.PairedUSB([a, c], 90, reserve=reserve, duplex=True, recovery=True)
+    link.three_way = link.intake = True
+    peer.close()
+    with pytest.raises(OSError):
+      level5.home_idle(link, b'k', Msg.INFER_RESP, now+30_000_000, release, journal)
+    assert journal['idle_failure'] == dict(last_sent=69, since_release_ns=delay_ms*1_000_000, until_next_ns=30_000_000)
+    assert journal['matched'] == 70 and 'in_flight' not in journal
+    assert link.fault_until_ns == release+level5.OUTAGE_MS*1_000_000-level5.HOME_ABORT_RESERVE_NS
+    if delay_ms == 700:
+      assert level5.home_reply_failure(None, lambda: pytest.fail('waited'), link.fault_until_ns, last_sent=69) is None
+    for frame in (69, 70):
+      event = dict(lane=0, frame=frame, seq=frame+1, stage='complete', bytes_written=5008, wall_ns=delay_ms*1_000_000,
+                   budget_ns=20_000_000, cpu_ns=20, runqueue_ns=10, sendmsg_ns=delay_ms*1_000_000-30)
+      line = b'NEXO_TX1 '+json.dumps(event).encode()+b'\n'
+      assert level5.home_reply_failure(None, None, 0, line, last_sent=69) == (event if frame == 69 else None)
