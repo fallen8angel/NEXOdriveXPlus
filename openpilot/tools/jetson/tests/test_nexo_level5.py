@@ -6578,3 +6578,143 @@ def test_panel_endurance_worker(monkeypatch):
   assert scope['usb_count'](True) == level5.usb_count(True, soak=True) == 9000
   assert scope['PANEL_WARMUPS'] == 10 and scope['OUTAGE_MS'] == 250
   assert 'PanelFrames' not in scope and 'PANEL_BASELINE_SHA' not in scope
+
+
+def test_panel_renderer_worker_opt_in(monkeypatch):
+  options = dict(tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True, soak=True, panel=True)
+  assert 'renderer_worker' not in level5.native_usb_source(**options)
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', True)
+  monkeypatch.setattr(level5, 'SOAK_FRAMES', 9000)
+  scope = {}
+  exec(level5.bundle_source(level5.native_usb_source(**options)), scope)
+  assert scope['JETLINK_RENDERER'] and scope['SOAK_FRAMES'] == 9000
+  assert scope['RENDERER_AUTH'] == level5.RENDERER_AUTH
+  code = scope['RENDERER_CODE']
+  compile(code, 'renderer', 'exec')
+  assert 'hud.install_adapters(native=True)' in code and 'cluster.main(exit_on_error=False)' in code
+  assert 'systemctl' not in code and 'setparam' not in code and 'panel_picture' not in code
+  assert scope['RendererClock'].__base__ is scope['PanelClock']
+  assert callable(scope['renderer_process']) and callable(scope['renderer_preflight'])
+
+
+@pytest.mark.parametrize('fault', ['ok', 'stale', 'short', 'future', 'duplicate', 'exit', 'skip', 'regression', 'expired'])
+def test_panel_renderer_receipts(monkeypatch, fault):
+  import socket
+  import struct
+  monkeypatch.setattr(level5.time, 'monotonic_ns', lambda: 1_000_000_000)
+  a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+  with a, b:
+    a.setblocking(False)
+    clock = level5.RendererClock(a, SimpleNamespace(poll=lambda: 1 if fault == 'exit' else None))
+    clock.start, clock.end = 880_000_000, 980_000_000
+    b.send(struct.pack('!QQQQ', 850_000_000, 870_000_000, 1, 1))
+    b.send(struct.pack('!QQQQ', 900_000_000, 915_000_000, 1, 11_000_000))
+    last = (950_000_000, 965_000_000, 1, 14_000_000)
+    if fault == 'skip':
+      last = (*last[:2], 2, last[3])
+    if fault == 'regression':
+      last = (*last[:2], 0, last[3])
+    if fault == 'future':
+      last = (last[0], 1_000_000_001, *last[2:])
+    if fault == 'expired':
+      last = (*last[:3], 500_000_000)
+    if fault == 'duplicate':
+      last = (900_000_000, 915_000_000, 1, 11_000_000)
+    b.send(b'x' if fault == 'short' else struct.pack('!QQQQ', *last))
+    if fault == 'stale':
+      monkeypatch.setattr(level5.time, 'monotonic_ns', lambda: 1_215_000_000)
+    if fault not in ('ok', 'skip'):
+      with pytest.raises(ValueError):
+        clock.check()
+      return
+    clock.check()
+    summary = clock.summary()
+    assert summary['writes'] == 2 and summary['peak_render_and_output_ns'] == 29_000_000
+    assert level5.panel_score(summary, .1, True)['simultaneous_pass'] is (fault == 'ok')
+
+
+def test_panel_renderer_pacer_preserves_absolute_slots(monkeypatch):
+  now = [10.]
+  sleeps = []
+  monkeypatch.setattr(level5.time, 'monotonic', lambda: now[0])
+  monkeypatch.setattr(level5.time, 'sleep', sleeps.append)
+  pacer = level5.RendererPacer()
+  pacer.sleep(.02)
+  now[0] += .053
+  pacer.sleep(.02)
+  now[0] += .2
+  pacer.sleep(.02)
+  assert sleeps == pytest.approx([.02, .017, .02])
+
+
+@pytest.mark.parametrize('fault', ['ok', 'old', 'new', 'panel', 'recovery', 'abort'])
+def test_panel_live_hud_command(monkeypatch, capsys, fault):
+  def trial(mode, **options):
+    assert mode == level5.NATIVE_USB and options['panel'] and level5.JETLINK_RENDERER and level5.SOAK_FRAMES == 9000
+    if fault == 'abort':
+      raise ValueError('Offroad lost')
+    usb = dict(prefix_6001_sha256='0'*64 if fault == 'old' else level5.PANEL_BASELINE_SHA,
+               received_sha256='0'*64 if fault == 'new' else level5.RENDERER_BASELINE)
+    return dict(status='native_usb_measured', renderer_bench=dict(simultaneous_pass=fault != 'panel'),
+                diagnostic_panel=dict(simultaneous_pass=True), paths=dict(native_control=dict(recovery=dict(before_700ms=fault != 'recovery')),
+                                                                          native_tuned=dict(usb=usb)))
+  monkeypatch.setattr(level5, 'client', trial)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-live-hud'])
+  assert level5.main() == int(fault != 'ok')
+  result = json.loads(capsys.readouterr().out)
+  assert result['trial'] == 'jetlink_live_hud' and result['diagnostic_only'] and not result['operating_service_changed']
+  assert not result['physical_hud_verified'] and not result['vehicle_fallback_verified'] and not result['driving_approved']
+  assert not level5.JETLINK_RENDERER and level5.SOAK_FRAMES == 6000
+
+
+def test_panel_live_recovery_and_rejoin(monkeypatch):
+  import numpy as np
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', True)
+  items = [np.full(2576, i, np.float16) for i in range(4)]
+  reference = [v.tobytes() for v in items]
+  calls = []
+  def replay(i, reset):
+    calls.append((i, reset))
+    return items[i]
+  row = level5.panel_recovery(items, replay)
+  assert calls == [(0, True), (1, False), (2, False)]*7
+  assert level5.verify_recovery(row, reference)
+  for bad in (dict(rejoin_sha256=''), dict(prepared_cpu=False), dict(attempt_ms={'late': 700, 'late237': 100}),
+              dict(elapsed_ms=dict(row['elapsed_ms'], late237=149))):
+    with pytest.raises(ValueError, match='Invalid recovery'):
+      level5.verify_recovery(dict(row, **bad), reference)
+
+
+def test_panel_renderer_prime_before_last_zero(monkeypatch):
+  import numpy as np
+  link = SimpleNamespace(links=[0, 1], reserve=2)
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', True)
+  monkeypatch.setattr(level5, 'request_mss', lambda _: None)
+  sends = []
+  def send(lane, key, kind, seq, payload, *, timeout):
+    assert 0 < timeout <= .25 and seq == 1
+    sends.append((lane, key, payload))
+  monkeypatch.setattr(level5, 'usb_send', send)
+  monkeypatch.setattr(level5, 'split_send', lambda *args: sends.append('warm'))
+  monkeypatch.setattr(level5, 'usb_receive', lambda *a, **kw: level5.bridge_reply(np.zeros(2576, np.float16), 100, 0))
+  result = level5.warm_candidate(link, b'key', lambda: None)
+  assert result['reset_frames'] == 10
+  assert sends == ['warm']*9+[(i, b'keyprime'+bytes([i]), bytes(12288)) for i in range(3)]+['warm']
+
+
+@pytest.mark.parametrize('mode', ['ok', 'requested', 'active', 'standby', 'auth', 'socket', 'onroad'])
+def test_panel_live_renderer_preflight(monkeypatch, mode):
+  from openpilot.tools.jetson import display_owner, snapshot, state
+  sample = panel20_idle()
+  if mode == 'onroad':
+    sample['params']['IsOnroad'] = 'MQ=='
+  monkeypatch.setattr(snapshot, 'read_snapshot', lambda: sample)
+  monkeypatch.setattr(display_owner, 'hud_requested', lambda: mode == 'requested')
+  monkeypatch.setattr(state, 'read_fresh', lambda path, *_: mode == 'active' if path.name == 'hud-status.json' else mode != 'standby')
+  monkeypatch.setattr(os, 'access', lambda path, flag: path == level5.RENDERER_AUTH and flag == os.R_OK and mode != 'auth')
+  monkeypatch.setattr(Path, 'is_socket', lambda path: mode != 'socket')
+  if mode == 'ok':
+    assert level5.renderer_preflight() == sample['hud_ncm_session']
+  else:
+    with pytest.raises(ValueError):
+      level5.renderer_preflight()

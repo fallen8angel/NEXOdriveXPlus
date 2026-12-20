@@ -4145,7 +4145,8 @@ class StreamEncoder:
 
   def prepare_opening(self):
     import zstandard as zstd
-    params = zstd.ZstdCompressionParameters.from_level(1, strategy=zstd.STRATEGY_DFAST, min_match=7, window_log=16)
+    params = zstd.ZstdCompressionParameters.from_level(1, strategy=zstd.STRATEGY_FAST if JETLINK_RENDERER else zstd.STRATEGY_DFAST,
+                                                        min_match=7, window_log=15 if JETLINK_RENDERER else 16)
     codec = zstd.ZstdCompressor(compression_params=params)
     data = bytearray(RAW_SIZE-IMAGE_SIZE//2)
     codec.compress(data)  # Zeroed workspace only. No photo or recurrent inputs.
@@ -4578,6 +4579,214 @@ def panel_score(row, elapsed, exact):
               simultaneous_pass=passed and exact is True)
 
 
+JETLINK_RENDERER = False
+RENDERER_CODE = None
+RENDERER_AUTH = '/run/carrot-jetlink-xorg/Xauthority'
+RENDERER_BASELINE = 'db52a029e527326ae2e1bc7e1134578aad5120c3fc97499c593346f88f8195b3'
+
+
+class RendererPacer:
+  """Local to cluster.main's one frame sleep, with real clocks and no catch-up bursts."""
+  def __init__(self):
+    self.due = None
+
+  def __getattr__(self, name):
+    return getattr(time, name)
+
+  def sleep(self, remaining):
+    now = time.monotonic()
+    if self.due is None or self.due <= now or self.due > now+.05:
+      self.due = now+remaining
+    time.sleep(max(0., self.due-now))
+    self.due += .05
+
+
+def start_panel(scope):
+  import gc
+  if gc.isenabled():
+    gc.collect()
+  scope.enter_context(panel_gc_window())
+  panel = scope.enter_context(diagnostic_hud())
+  if JETLINK_RENDERER:
+    require(isinstance(panel, RendererClock), f'Live renderer unavailable: {panel}')
+  label = 'live cluster 20 FPS' if JETLINK_RENDERER else 'diagnostic 20 FPS'
+  print('NEXO HUD:', panel['state'] if isinstance(panel, dict) else label, file=sys.stderr, flush=True)
+  return panel
+
+
+def renderer_worker():
+  """Isolate real cluster adapters and raylib in a fresh process under the detached standby lease."""
+  import ctypes
+  import signal
+  import socket
+  import struct
+  import sys
+  parent, fd, session = sys.argv[1:]
+  require(ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) == 0 and os.getppid() == int(parent), 'Lost renderer parent')
+  def stop(*_):
+    raise SystemExit(0)
+  signal.signal(signal.SIGTERM, stop)
+  receipts = socket.socket(fileno=int(fd))
+  receipts.setblocking(False)
+  root = Path('/opt/carrot-jetlink/current').resolve(strict=True)
+  sys.path[:0] = [str(root), str(root / 'carrot-server/third_party/jetlink')]
+  os.environ['CARROT_JETSON'] = str(root / 'carrot-server')
+  from openpilot.tools.jetson import boot_display, hud, hud_encoder
+  from openpilot.tools.jetson.snapshot import read_snapshot
+  def check():
+    require(panel_session(read_snapshot()) == session and os.getppid() == int(parent), 'Lost renderer session')
+  check()
+  boot_display.prepare()
+  import cluster_usb_display as usb
+  usb._set_cluster_hud_connected = lambda _: None
+  # No operating status/connection markers from the experimental renderer.
+  hud.atomic_json = lambda *args: None
+  hud.install_adapters(native=True)
+  import main as cluster
+  timing = hud.RENDER_TIMING
+  render_times = {}
+  def find(_):
+    require(usb.find_supported_usb_product(0x0092) == 0x0092, 'Unsupported HUD panel')
+    return 0x0092
+
+  class Panel(usb.TuringUsbDisplay):
+    def __init__(self, *args, **kwargs):
+      check()
+      kwargs['expected_product_id'] = find(None)
+      super().__init__(*args, **kwargs)
+
+    def _reset_and_reconnect(self):
+      raise RuntimeError('Renderer USB reset prohibited')
+
+    def close(self):
+      self._disconnected = True
+      super().close()
+
+  class Pipeline(hud_encoder.pipeline_class(cluster.H264UsbPipeline, timing)):
+    def submit_rgba(self, *args, **kwargs):
+      check()
+      require(self.fps == 20 and self.gop == 1, 'Unexpected renderer format')
+      stamp = timing['capture_mono']
+      before = timing.get('encoder_queue_skips', 0)
+      render_times[stamp] = round(timing['render_ms']*1e6)
+      super().submit_rgba(*args, **kwargs)
+      if timing.get('encoder_queue_skips', 0) != before:
+        render_times.pop(stamp)
+      require(len(render_times) <= 6, 'Unbounded renderer queue')
+
+    def _hud_access_unit(self, raw):
+      check()
+      with self._hud_lock:
+        frame = self._hud_frames[0]
+      super()._hud_access_unit(raw)
+      if frame.get('prime'):
+        return
+      done = time.monotonic_ns()
+      require(timing.get('output_final_chunk') is True and timing.get('last_encoded_mode') == 'vehicle'
+              and frame['display_mode'] == 'vehicle' and done*1e-9 < frame['frame_expires_mono'], 'Missing fresh vehicle write')
+      # No pixels or vehicle data cross the private receipt channel.
+      receipts.send(struct.pack('!QQQQ', round(frame['capture_mono']*1e9), done, timing.get('encoder_queue_skips', 0),
+                                render_times.pop(frame['capture_mono'])))
+
+  cluster.time = RendererPacer()
+  cluster.find_supported_usb_product = find
+  cluster.TuringUsbDisplay = Panel
+  cluster.resolved_usb_brightness = hud.hud_brightness(cluster.resolved_usb_brightness)
+  cluster.current_wall_clock_text = hud.hud_clock_text
+  cluster.H264UsbPipeline = Pipeline
+  sys.argv = ['nexo-renderer-bench', '--input', 'live', '--output', 'usb', '--fps', '20', '--usb-codec', 'h264',
+              '--usb-h264-backend', 'ffmpeg', '--usb-h264-ffmpeg-encoder', 'libx264', '--usb-h264-ffmpeg-threads', '1',
+              '--usb-h264-gop', '1', '--usb-h264-ffmpeg', '/usr/bin/ffmpeg']
+  check()
+  cluster.main(exit_on_error=False)
+  require(receipts.recv(8) == b'stop', 'Renderer exited early')
+
+
+def renderer_preflight():
+  from openpilot.tools.jetson import display_owner
+  from openpilot.tools.jetson.snapshot import read_snapshot
+  from openpilot.tools.jetson.state import RUNTIME, read_fresh
+  session = panel_session(read_snapshot())
+  require(not display_owner.hud_requested() and not read_fresh(RUNTIME / 'hud-status.json', 2), 'HUD already active')
+  require(read_fresh(RUNTIME / 'boot-panel-write.json', 8.), 'Standby panel not ready')
+  require(os.access(RENDERER_AUTH, os.R_OK) and Path('/tmp/.X11-unix/X1').is_socket(), 'Protected Xorg unavailable')
+  return session
+
+
+class RendererClock(PanelClock):
+  def __init__(self, channel, process):
+    super().__init__()
+    self.channel, self.process = channel, process
+    self.skips = 0
+    self.peak_render = self.peak_total = 0
+
+  def check(self):
+    import struct
+    require(self.process.poll() is None, 'Renderer process exited')
+    for _ in range(64):
+      try:
+        data = self.channel.recv(33)
+      except BlockingIOError:
+        break
+      require(len(data) == 32, 'Bad renderer receipt')
+      capture, done, skips, render = struct.unpack('!QQQQ', data)
+      require(0 < capture <= done <= time.monotonic_ns() and skips >= self.skips and render < 500_000_000
+              and (not self.rows or (self.rows[-1][0] < capture and self.rows[-1][1] < done)), 'Stale renderer receipt')
+      if self.start is not None and self.start <= done and (self.end is None or done <= self.end):
+        self.missing += skips-self.skips
+        self.peak_render = max(self.peak_render, render)
+        self.peak_total = max(self.peak_total, done-capture+render)
+      self.skips = skips
+      self.rows.append((capture, done))
+    require(self.rows and time.monotonic_ns()-self.rows[-1][1] < 250_000_000, 'Renderer stalled')
+
+  def summary(self):
+    return dict(super().summary(), source='cluster_live_offroad', target_fps=20, clock='capture_to_last_chunk',
+                peak_render_ns=self.peak_render, peak_render_and_output_ns=self.peak_total)
+
+
+@contextmanager
+def renderer_process(session, auth):
+  import socket
+  import subprocess
+  env = dict(os.environ, DISPLAY=':1', XAUTHORITY=auth, NEXO_PANEL_OWNER='1', XDG_CACHE_HOME='/dev/null',
+             MESA_SHADER_CACHE_DISABLE='true', __GL_SHADER_DISK_CACHE='0')
+  reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+  with reader, writer:
+    reader.setblocking(False)
+    cmd = [sys.executable, '-I', '-B', '-c', RENDERER_CODE, str(os.getpid()), str(writer.fileno()), session]
+    child = subprocess.Popen(cmd, pass_fds=(writer.fileno(),), env=env, cwd='/run/carrot-jetlink-display',
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    writer.close()
+    try:
+      clock = RendererClock(reader, child)
+      deadline = time.monotonic()+15
+      # Prime one second of real rendering, including first shader compilation, before AI qualification.
+      while len(clock.rows) < 20:
+        left = deadline-time.monotonic()
+        require(left > 0 and select.select([reader], [], [], min(left, .25) if clock.rows else left)[0], 'Renderer startup timeout')
+        clock.check()
+      yield clock
+      clock.check()
+    finally:
+      if child.poll() is None:
+        try:
+          stop_sent = reader.send(b'stop') == 4
+        except OSError:
+          stop_sent = False
+        child.terminate()
+      else:
+        stop_sent = False
+      try:
+        child.wait(timeout=3)
+      except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+        raise RuntimeError('Renderer shutdown timeout') from None
+      if sys.exc_info()[0] is None:
+        require(stop_sent and child.returncode == 0, f'Renderer exit {child.returncode}')
+
+
 def panel_picture(width, height, mirror):
   """Offroad status only. No vehicle pixels, signals, predictions or changes to Params."""
   from PIL import Image, ImageDraw, ImageFont
@@ -4708,6 +4917,10 @@ def diagnostic_hud():
       yield dict(state='no_lease')
       return
     check()
+    if JETLINK_RENDERER:
+      with renderer_process(session, RENDERER_AUTH) as clock:
+        yield clock
+      return
     stack.callback(setattr, usb, '_set_cluster_hud_connected', usb._set_cluster_hud_connected)
     usb._set_cluster_hud_connected = lambda _: None  # Same private diagnostic policy as Carrot boot_display.
     class Panel(usb.TuringUsbDisplay):
@@ -5774,6 +5987,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     compressor.dense = None
     import resource
     # One fixed array instead of retaining a Python tuple and integer objects for every encode.
+    if JETLINK_RENDERER:
+      # Initial motion hint only. The encoder still checks every pixel and falls back on any mismatch.
+      encoder.prediction[:] = [bytes((13, 7))]
     metrics = np.zeros((count+1, 9), dtype=np.int64)
     idle_responses = idle_receipts = 0
     link.pace_copy = panel_copy_slot
@@ -6153,7 +6369,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           print('NEXO Jetson CPU reference running locally (no timed USB requests)', file=sys.stderr, flush=True)
         else:
           timings['native_control'] = receive_reference(links[0], secret, seed, reference, check)
-          print(f'NEXO verified reference bytes: {len(reference)} frames, 6 recovery checks', file=sys.stderr, flush=True)
+          checks = len(timings['native_control']['recovery']['elapsed_ms'])
+          print(f'NEXO verified reference bytes: {len(reference)} frames, {checks} recovery checks', file=sys.stderr, flush=True)
         check()
         probe.require_usb_route('usb0')
         continue
@@ -8110,6 +8327,12 @@ def warm_candidate(link, secret, guard):
     guard()
     start = time.monotonic()
     deadline = start + OUTAGE_MS*.001
+    if JETLINK_RENDERER and i == PANEL_WARMUPS-1:
+      # Prime three separate TCP windows without sending any model input or advancing the queue.
+      for lane, sock in enumerate((*link.links, link.reserve)):
+        remaining = deadline-time.monotonic()
+        require(remaining > 0, 'Expired window prime')
+        usb_send(sock, secret+b'prime'+bytes([lane]), Msg.INFER_REQ, 1, bytes(12288), timeout=remaining)
     key = secret+b'warm'+bytes([i])
     payload = encoder.initial(image, state, pipeline=True, three_way=True)
     split_send(link, key, Msg.INFER_REQ, payload, deadline)
@@ -8141,6 +8364,12 @@ def serve_warmup(link, secret, restore, spec, session, gpu, run):
       link.panel_clock.check()
     key = secret+b'warm'+bytes([i])
     deadline = time.monotonic()+OUTAGE_MS*.001
+    if JETLINK_RENDERER and i == PANEL_WARMUPS-1:
+      for lane, sock in enumerate(lanes):
+        remaining = deadline-time.monotonic()
+        require(remaining > 0, 'Expired window prime')
+        require(usb_receive(sock, secret+b'prime'+bytes([lane]), Msg.INFER_REQ, 1, 12288, timeout=remaining) == bytes(12288),
+                'Invalid window prime')
     packet = split_receive(lanes, key, Msg.INFER_REQ, RAW_SIZE+5, deadline)
     raw = restore(packet, b'')
     require(raw == expected, 'Nonzero warm-up input')
@@ -8223,6 +8452,9 @@ def panel_reference(planes, spec, frames, run):
 
 
 def panel_cpu_trial(spec, frames, reference, progress):
+  if JETLINK_RENDERER:
+    progress['phase'] = 'renderer_preflight'
+    renderer_preflight()
   progress['phase'] = 'panel_seed'
   with usb_listener('panel_seed') as (seed_link, key):
     planes = panel_seed(seed_link, key)
@@ -8304,7 +8536,8 @@ def recovery_replay(spec, frames, expected, reference):
   queue = hidden = None
   def replay(i, reset):
     nonlocal queue, hidden
-    require((i, reset) in ((1, True), (2, False)), 'Unexpected recovery frame')
+    allowed = ((0, True), (1, False), (2, False)) if JETLINK_RENDERER else ((1, True), (2, False))
+    require((i, reset) in allowed, 'Unexpected recovery frame')
     if reset:
       queue = PolicyQueues(spec)
       hidden = np.zeros(512, np.float32)
@@ -8330,7 +8563,12 @@ def panel_recovery(expected, replay):
   require(len(expected) >= 3, 'Missing recovery inputs')
   first, current, following = [v.tobytes() for v in expected[:3]]
   require(len({first, current, following}) == 3, 'Indistinguishable recovery inputs')
+  attempts = {}
+  if JETLINK_RENDERER:
+    faults['late237'] = 'timeout'
   for case, reason in faults.items():
+    if JETLINK_RENDERER:
+      require(replay(0, True).tobytes() == first, 'Recovery warm state drift')
     state = dict(active=False, fault=False, next_join=0.)
     secret = os.urandom(32)
     left, right = socket.socketpair()
@@ -8341,7 +8579,7 @@ def panel_recovery(expected, replay):
       packet = bridge_reply(expected[1], 1, 0)
       if case == 'closed':
         peer.close()
-      elif case != 'late':
+      elif case not in ('late', 'late237'):
         payload = packet
         if case == 'short':
           payload = packet[:-1]
@@ -8352,26 +8590,55 @@ def panel_recovery(expected, replay):
       def fallback(seq, reset, state=state, left=left, calls=calls):
         require(state['fault'] and not state['active'] and left.fileno() == -1, 'Unsafe recovery order')
         calls.append((seq, reset))
-        return replay(seq-1, reset).tobytes()
+        return replay(seq-1, reset and not JETLINK_RENDERER).tobytes()
+      delay = .237 if case == 'late237' else .7 if case == 'late' else None
       started = time.monotonic()
-      result = recovery_step(client, secret, 2, state, fallback)
-      finished = time.monotonic()
+      if JETLINK_RENDERER and delay:
+        from concurrent.futures import ThreadPoolExecutor
+        def deliver(at=started+delay, peer=peer, secret=secret, packet=packet, origin=started):
+          time.sleep(max(0., at-time.monotonic()))
+          elapsed = (time.monotonic()-origin)*1000
+          try:
+            usb_send(peer, secret, Msg.INFER_RESP, 2, packet, timeout=.05)
+          except LinkError:
+            return round(elapsed, 6)
+          raise ValueError('Delayed reply reached an open socket')
+        with ThreadPoolExecutor(max_workers=1) as pool:
+          delivery = pool.submit(deliver)
+          result = recovery_step(client, secret, 2, state, fallback)
+          finished = time.monotonic()
+          attempts[case] = delivery.result()
+      else:
+        result = recovery_step(client, secret, 2, state, fallback)
+        finished = time.monotonic()
       require(state.get('reason') == reason and result == current, 'Wrong recovery result')
       require(started+5 <= state['next_join'] <= finished+5 and finished < state['next_join'], 'Invalid recovery cooldown')
       require(recovery_step(None, secret, 3, state, fallback) == following and calls == [(2, True), (3, False)],
               'Recovery cooldown or feedback drift')
       digest.update(result)
       timings[case] = round((finished-started)*1e3, 6)
-      if case == 'late':
-        # Simulate the delayed producer only after measuring the recovery, outside the timed USB run.
-        time.sleep(max(0., started+.7-time.monotonic()))
+      if case == 'late' and not JETLINK_RENDERER:
+        # Keep the original cold-start replay for comparison.
+        time.sleep(max(0., started+delay-time.monotonic()))
         try:
           usb_send(peer, secret, Msg.INFER_RESP, 2, packet, timeout=.05)
         except LinkError:
           pass
         else:
           raise ValueError('Expired response accepted')
-  return dict(scope='jetson_cpu_socketpair', deadline_ms=150, cooldown_ms=5000, delayed_ms=700,
+  extra = {}
+  if JETLINK_RENDERER:
+    # A fresh authenticated connection after the full cooldown, never the delayed socket.
+    time.sleep(max(0., state['next_join']-time.monotonic()))
+    secret = os.urandom(32)
+    left, right = socket.socketpair()
+    with left, right:
+      client, peer = Link(left), Link(right)
+      require(len(expected) >= 4 and time.monotonic() >= state['next_join'], 'Recovery cooldown unfinished')
+      usb_send(peer, secret, Msg.INFER_RESP, 4, bridge_reply(expected[3], 1, 0))
+      require(recovery_step(client, secret, 4, state, None) == expected[3].tobytes() and state['active'], 'Fresh recovery link failed')
+      extra.update(attempt_ms=attempts, prepared_cpu=True, rejoin_frame=3, rejoin_sha256=hashlib.sha256(expected[3].tobytes()).hexdigest())
+  return dict(scope='jetson_cpu_socketpair', deadline_ms=150, cooldown_ms=5000, delayed_ms=700, **extra,
               elapsed_ms=timings, same_frame_sha256=digest.hexdigest(), vehicle_fallback_verified=False)
 
 
@@ -8380,7 +8647,16 @@ def verify_recovery(row, reference):
           and row.get('vehicle_fallback_verified') is False and row.get('deadline_ms') == 150
           and row.get('cooldown_ms') == 5000 and row.get('delayed_ms') == 700, 'Invalid recovery scope')
   times = row.get('elapsed_ms')
-  require(isinstance(times, dict) and set(times) == {'late', 'closed', 'stale', 'short', 'nan', 'auth'}
+  cases = {'late', 'closed', 'stale', 'short', 'nan', 'auth'}
+  if JETLINK_RENDERER:
+    cases.add('late237')
+    delays = row.get('attempt_ms')
+    require(isinstance(delays, dict) and set(delays) == {'late', 'late237'}
+            and all(valid_peak(delays[k]) and ms <= delays[k] < ms+100 for k, ms in (('late', 700), ('late237', 237))),
+            'Invalid recovery delays')
+    require(len(reference) >= 4 and row.get('prepared_cpu') is True and row.get('rejoin_frame') == 3
+            and row.get('rejoin_sha256') == hashlib.sha256(reference[3]).hexdigest(), 'Invalid recovery rejoin')
+  require(isinstance(times, dict) and set(times) == cases and (not JETLINK_RENDERER or (valid_peak(times['late237']) and times['late237'] >= 150))
           and all(valid_peak(v) and 0 < v < 5000 for v in times.values()) and times['late'] >= 150,
           'Invalid recovery times')
   require(len(reference) >= 3 and len(reference[1]) == 5152
@@ -8496,13 +8772,8 @@ def native_usb_trial(release, progress):
     panel = None
     if JETLINK_PANEL:
       progress['phase'] = 'diagnostic_panel'
-      import gc
       panel_scope = files.enter_context(ExitStack())
-      if gc.isenabled():
-        gc.collect()  # Before the panel starts, with no frame outstanding.
-      panel_scope.enter_context(panel_gc_window())
-      panel = panel_scope.enter_context(diagnostic_hud())
-      print('NEXO HUD:', panel['state'] if isinstance(panel, dict) else 'diagnostic 20 FPS', file=sys.stderr, flush=True)
+      panel = start_panel(panel_scope)
     progress['phase'] = 'native_fixed'
     fixed = {}
     for batch in samples.values():
@@ -8657,15 +8928,21 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions += (HudWindow, send_intake)
   if panel:
     from textwrap import indent
-    preamble += f'SOAK_FRAMES = {SOAK_FRAMES}\n'
+    preamble += f'SOAK_FRAMES = {SOAK_FRAMES}\nJETLINK_RENDERER = {JETLINK_RENDERER}\n'
+    if JETLINK_RENDERER:
+      entry = 'import os, sys, time\nfrom pathlib import Path\n'
+      entry += '\n'.join(inspect.getsource(f) for f in (require, panel_session, RendererPacer, renderer_worker)) + '\nrenderer_worker()\n'
+      preamble += f'RENDERER_CODE = {entry!r}\nRENDERER_AUTH = {RENDERER_AUTH!r}\n'
     for name in ('PANEL_RISK_MS', 'PANEL_SERVICE_MS', 'PANEL_WARMUPS', 'PANEL_REQUEST_MS', 'PANEL_RESPONSE_MS'):
       preamble += f'{name} = {globals()[name]}\n'
     # Ship the identical image generator without requiring the Comma tools package on Jetson.
     preamble += f'OUTAGE_MS = {OUTAGE_MS}\nJETLINK_PANEL = True\ndef panel_generator():\n  import numpy as np\n'
     preamble += indent(inspect.getsource(panel_generator()), '  ') + '  return photo_frame\n'
     functions += (bench_tcp, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed, panel_reference, panel_cpu_trial, send_reference)
-    functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window,
+    functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window, start_panel,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
+    if JETLINK_RENDERER:
+      functions += (renderer_preflight, RendererClock, renderer_process)
   if fused:
     preamble += 'JETLINK_FUSED = True\n'
     functions += (late_transitions, split_receive)
@@ -8872,7 +9149,8 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
           require(valid_peak(data.get('tail_encode_ms')) and data['tail_encode_ms'] < data['first_encode_ms']
                   and max(lanes) <= (RAW_SIZE+6)//2+65, 'Invalid streaming tail')
       hits = data.get('verified_predictions')
-      require(type(data.get('reflected_first')) is bool and type(hits) is int and 0 <= hits <= min(count-1, data['compact_frames']),
+      limit = count if panel and JETLINK_RENDERER else count-1
+      require(type(data.get('reflected_first')) is bool and type(hits) is int and 0 <= hits <= min(limit, data['compact_frames']),
               'Invalid encoder evidence')
     if index and proof['rematch']:
       require(proof['reload_score'] == proof['rematch'][1], 'Changed finalist score')
@@ -8920,7 +9198,19 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
                 and sum(first_stages) <= data['trace']['first']['service_ms']+.000003, 'Invalid first stage timing')
         require(data['request_volume']['compact_retries'] == 0 and 0 <= data['intake_retries'] <= data['response_pair']['silence_copies'],
                 'Invalid panel transport evidence')
-        result['diagnostic_panel'] = panel_score(paths['native_tuned']['panel20'], data['steady_elapsed_s'], result['soak']['ai_20hz_exact'])
+        display = paths['native_tuned']['panel20']
+        score = panel_score(display, data['steady_elapsed_s'], result['soak']['ai_20hz_exact'])
+        if JETLINK_RENDERER:
+          require(display.get('source') == 'cluster_live_offroad' and display.get('target_fps') == 20
+                  and display.get('clock') == 'capture_to_last_chunk' and score['state'] == 'measured', 'Missing live HUD receipts')
+          render, total = display.get('peak_render_ns'), display.get('peak_render_and_output_ns')
+          require(type(render) is int and type(total) is int and 0 < render <= total and display['peak_ns'] <= total <= render+display['peak_ns'],
+                  'Invalid live HUD timing')
+          result['renderer_bench'] = dict(score, source=display['source'], service_verified=False, physical_hud_verified=False,
+                                          render_and_output_within_50ms=total <= 50_000_000)
+          result['renderer_bench']['simultaneous_pass'] = score['simultaneous_pass'] and total <= 50_000_000
+        else:
+          result['diagnostic_panel'] = score
     result.update(tuned_minus_control=None if panel else timing_delta(timings['native_control'], timings['native_tuned']),
                   folded_casts=46, vision_profiles=ARM_SCHEDULES[:1] if stem else ARM_SCHEDULES, screening_gap_ms=100)
   elif folded:
@@ -9061,6 +9351,7 @@ def main():
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
   parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-jetlink-live-hud', action='store_true', help='Detached only. Isolated live cluster renderer on idle standby panel')
   modes.add_argument('--test-jetlink-panel-endurance', action='store_true', help='Detached panel trial with 9000 steady slots and prefix verification')
   modes.add_argument('--test-jetlink-panel20', action='store_true', help='Detached only. Lend idle boot display to the 20 FPS diagnostic during soak')
   modes.add_argument('--test-jetlink-soak', action='store_true', help='Bench only. Continuous 6000 slots with passive HUD evidence')
@@ -9099,16 +9390,18 @@ def main():
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
-  if not args.test_jetlink_panel_endurance:
+  global SOAK_FRAMES, JETLINK_RENDERER
+  if not (args.test_jetlink_panel_endurance or args.test_jetlink_live_hud):
     return run_cli(args, parser)
-  global SOAK_FRAMES
-  previous = SOAK_FRAMES
+  previous = SOAK_FRAMES, JETLINK_RENDERER
   try:
+    JETLINK_RENDERER = args.test_jetlink_live_hud
+    args.test_jetlink_panel_endurance = True
     args.test_jetlink_panel20 = True
     SOAK_FRAMES = 9000
     return run_cli(args, parser)
   finally:
-    SOAK_FRAMES = previous
+    SOAK_FRAMES, JETLINK_RENDERER = previous
 
 
 def run_cli(args, parser):
@@ -9270,6 +9563,10 @@ def run_cli(args, parser):
           if args.test_jetlink_panel_endurance:
             usb = report.get('paths', {}).get('native_tuned', {}).get('usb', {})
             report['previous_6001_identical'] = usb.get('prefix_6001_sha256') == PANEL_BASELINE_SHA
+            if JETLINK_RENDERER:
+              trial = 'jetlink_live_hud'
+              report['previous_9001_identical'] = usb.get('received_sha256') == RENDERER_BASELINE
+              report.update(operating_service_changed=False, renderer_target_fps=20, prime_bytes_per_lane=12288)
           report['vehicle_fallback_verified'] = False
           report['codec']['native_control'] = 'local_cpu_seed_fp16_reference'
           report.update(diagnostic_only=True, risk_front_reply_ms=PANEL_RISK_MS, risk_service_ms=PANEL_SERVICE_MS,
@@ -9314,8 +9611,10 @@ def run_cli(args, parser):
               HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured',
               TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
   if args.test_jetlink_panel20:
+    score = 'renderer_bench' if JETLINK_RENDERER else 'diagnostic_panel'
     return int(report['status'] != expected or (args.test_jetlink_panel_endurance and not report['previous_6001_identical'])
-               or report.get('diagnostic_panel', {}).get('simultaneous_pass') is not True
+               or (JETLINK_RENDERER and not report['previous_9001_identical'])
+               or report.get(score, {}).get('simultaneous_pass') is not True
                or report.get('paths', {}).get('native_control', {}).get('recovery', {}).get('before_700ms') is not True)
   if args.test_jetlink_soak and not report['hud_concurrency_verified']:
     return 1
