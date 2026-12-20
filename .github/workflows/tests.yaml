@@ -342,6 +342,8 @@ jobs:
           else
             echo "### Full build and regression required." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Test NEXO source contracts without fetching donors
+        run: python3 -m unittest discover -s openpilot/tools/nexo_upgrade -p test_compat.py
       - name: Test conservative PR scope policy
         run: python3 -m unittest discover -s tools/ci -p test_nexo_pr_scope.py
       - uses: actions/setup-python@v6

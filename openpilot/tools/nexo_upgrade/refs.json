@@ -1,0 +1,42 @@
+{
+  "nexo": [
+    "fallen8angel/NEXOdriveXPlus",
+    "NEXO",
+    "fd2873d0bdb041bd065f44b80d7f1580f403596d"
+  ],
+  "carrot": [
+    "ajouatom/openpilot",
+    "carrot-wip",
+    "db28363f14d73f9e84f8652bdc7793fe283dd9d4"
+  ],
+  "mirror": [
+    "fallen8angel/openpilot_Carrot",
+    "carrot-wip",
+    "3b139fab382ad5a8917295a8ebdcca2bf3488648"
+  ],
+  "jetson": [
+    "fallen8angel/carrot-jetson",
+    "main",
+    "d0dc96fa32410403dfb2fefff3e2909c11ec109b"
+  ],
+  "sunny": [
+    "fallen8angel/sunnypilot",
+    "master",
+    "5e47de5df2bbd8496a3307b6b43061a626716208"
+  ],
+  "comma": [
+    "fallen8angel/openpilot",
+    "master",
+    "1b90e806774cb4e1e00b6621da6e5e890a5c3748"
+  ],
+  "countpia": [
+    "countpia-a/openpilot",
+    "carrot-wip",
+    "65a43b0b82b7a70ea560d8d6807230f5a4c7fb4a"
+  ],
+  "comma10": [
+    "fallen8angel/openpilot",
+    "master",
+    "5df3948e31e94c423a7402d06a19d7c3cf64383d"
+  ]
+}
