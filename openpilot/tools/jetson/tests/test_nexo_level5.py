@@ -6518,11 +6518,14 @@ def test_panel_frames_alternate_without_mutating_prior():
     level5.PanelFrames(seed[..., :-1])
 
 
-def test_panel_overlap_every_row_boundary():
+@pytest.mark.parametrize('direct', [False, True])
+def test_panel_overlap_every_row_boundary(direct):
   import numpy as np
   encoder = level5.StreamEncoder(None)
   seed = np.random.default_rng(21).integers(0, 256, (6, 128, 256), dtype=np.uint8)
   assert encoder.matches.nbytes == 24576
+  if direct:
+    encoder.byte_flags = np.empty(seed.size, np.bool_)
   for x in range(-2, 3):
     for y in range(-2, 3):
       current = np.roll(seed, (y, x), axis=(1, 2))
@@ -6813,7 +6816,8 @@ def test_panel_home_scene_receipts(monkeypatch, fault):
       level5.validate_home_scene(row)
 
 
-@pytest.mark.parametrize('case', ['pass', 'delay', 'old', 'drift', 'renderer', 'abort', 'slow', 'wrong', 'offroad_view', 'partial'])
+@pytest.mark.parametrize('case', ['pass', 'delay', 'old', 'drift', 'renderer', 'abort', 'slow', 'wrong', 'offroad_view', 'partial',
+                                  'peak', 'first', 'skip', 'service', 'late_panel', 'short_panel', 'static', 'original'])
 def test_panel_home_cli(monkeypatch, capsys, case):
   def trial(mode, **options):
     assert mode == level5.NATIVE_USB and options['panel'] and level5.HOME_HUD and level5.JETLINK_RENDERER
@@ -6824,7 +6828,12 @@ def test_panel_home_cli(monkeypatch, capsys, case):
                received_sha256='0'*64 if case == 'drift' else level5.RENDERER_BASELINE)
     renderer = dict(source='cluster_live_offroad' if case == 'offroad_view' else 'cluster_sim_drive', writes_20fps=True,
                     render_and_output_within_50ms=True, simultaneous_pass=case != 'renderer')
-    tuned = dict(usb=usb, sample_20hz_exact=case != 'slow', sample_byte_identical=case != 'wrong')
+    usb.update(steady_slot_hz=20, misses=0, skipped=int(case == 'skip'), service_over_50ms=int(case == 'service'),
+               first_ms=50.000001 if case == 'first' else 50, worst_ms=dict(total=50.000001 if case == 'peak' else 50))
+    panel = dict(missed=0, skipped=0, late_total=0, writes=8999 if case == 'short_panel' else 9000,
+                 peak_render_and_output_ns=50_000_000+int(case == 'late_panel'))
+    tuned = dict(usb=usb, panel20=panel, sample_20hz_exact=case != 'slow', sample_byte_identical=case != 'wrong',
+                 original=[int(case == 'original')]+[0]*5, static_original=[int(case == 'static')]+[0]*5)
     return dict(status='native_usb_measured', frames=9000 if case == 'partial' else 9001, renderer_bench=renderer,
                 paths=dict(native_control=dict(recovery=dict(before_700ms=True, before_237ms=case != 'delay')), native_tuned=tuned))
   monkeypatch.setattr(level5, 'client', trial)
@@ -7199,3 +7208,79 @@ def test_panel_recurrent_fault_blocks_continuation_until_clean_reset(spec, monke
   run.reset()
   assert not run(image, packed).any()
   assert resets == [True, True] and len(set(calls)) == 1
+
+
+@pytest.mark.parametrize(('relative', 'mode'), [(80, 'bytes'), (95, 'words'), (110, 'words')])
+def test_home_overlap_selection(monkeypatch, relative, mode):
+  import numpy as np
+  enc = level5.StreamEncoder(None)
+  clock = iter(v for i in range(8) for j in (i % 2, 1-i % 2) for v in (0, relative if j else 100))
+  monkeypatch.setattr(level5.time, 'thread_time_ns', lambda: next(clock))
+  noise = np.random.default_rng(3).integers(0, 256, (6, 128, 256), dtype=np.uint8)
+  assert enc.tune_overlap(noise) == dict(mode=mode, words_cpu_ns=100, bytes_cpu_ns=relative)
+  assert (enc.byte_flags is not None) == (mode == 'bytes')
+  assert not enc.hits and not enc.prediction
+
+
+@pytest.mark.parametrize(('home', 'ready_ns', 'expected'), [(True, None, 50), (False, None, 50),
+                                                           (True, 46, 46), (True, 45, 45)])
+def test_home_idle_single_release(monkeypatch, home, ready_ns, expected):
+  monkeypatch.setattr(level5, 'HOME_HUD', home)
+  now, calls = [0], []
+  link = SimpleNamespace(reply_count=0, receipts=0, reserve=SimpleNamespace(sock=object()), pending={})
+  def poll(sockets, _, unused, seconds):
+    calls.append(round(seconds*1e9))
+    now[0] += ready_ns*1_000_000 if ready_ns else calls[-1]
+    return (sockets if ready_ns else [], [], [])
+  monkeypatch.setattr(level5.select, 'select', poll)
+  monkeypatch.setattr(level5.time, 'perf_counter_ns', lambda: now[0])
+  monkeypatch.setattr(level5.time, 'sleep', lambda seconds: now.__setitem__(0, now[0]+round(seconds*1e9)))
+  assert level5.panel_idle(link, None, None, 50_000_000) == (0, 0, 0)
+  assert calls == [50_000_000] and now[0] == expected*1_000_000
+  level5.home_wait(50_000_000)
+  assert now[0] == 50_000_000
+
+
+@pytest.mark.parametrize('case', ['limited', 'root', 'rt', 'deny', 'boost', 'abort', 'restore_error'])
+def test_home_sender_restores_ordinary_priority(monkeypatch, case):
+  import resource
+  writes = []
+  def set_nice(kind, pid, value):
+    assert (kind, pid) == (os.PRIO_PROCESS, 0)
+    if case == 'deny':
+      raise PermissionError
+    writes.append(value)
+  monkeypatch.setattr(resource, 'getrlimit', lambda _: (23 if case == 'limited' else 24, 24))
+  monkeypatch.setattr(os, 'geteuid', lambda: 0 if case == 'root' else 1000)
+  monkeypatch.setattr(os, 'sched_getscheduler', lambda pid: os.SCHED_FIFO if case == 'rt' else os.SCHED_OTHER)
+  monkeypatch.setattr(os, 'setpriority', set_nice)
+  monkeypatch.setattr(os, 'getpriority', lambda *_: -4 if case == 'restore_error' and len(writes) == 2 else (writes or [0])[-1])
+  status = {}
+  def run():
+    with level5.home_sender_window(status):
+      if case == 'abort':
+        raise RuntimeError('Offroad lost')
+  if case == 'abort':
+    with pytest.raises(RuntimeError, match='Offroad lost'):
+      run()
+  elif case == 'restore_error':
+    with pytest.raises(ValueError, match='restore failed'):
+      run()
+  else:
+    run()
+  if case in ('boost', 'abort', 'restore_error'):
+    assert writes == [-4, 0]
+    assert ('restored_nice' in status) == (case != 'restore_error')
+  else:
+    assert not writes and status['priority'] == ('denied' if case == 'deny' else 'inherited')
+
+
+@pytest.mark.parametrize(('frame', 'wake', 'guard', 'encode', 'phase'),
+                         [(1727, 102374, 863412, 19886381, 'encode'), (2360, 3259089, 14171947, 10049942, 'guard'),
+                          (8333, 43281727, 134513, 66125, 'wake')])
+def test_home_sender_gaps(frame, wake, guard, encode, phase):
+  gaps = level5.home_sender_gaps(dict(frame=frame, prep_late_ns=0, wait_late_ns=wake, guard_ns=guard+100,
+                                     encode_ns=encode+200, guard_cpu_ns=100, encode_cpu_ns=200,
+                                     idle_through_reply_runqueue_ns=45_185_103))
+  assert gaps == dict(prep=0, wake=wake, guard=guard, encode=encode)
+  assert max(gaps, key=gaps.get) == phase

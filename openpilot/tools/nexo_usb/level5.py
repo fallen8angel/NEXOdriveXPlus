@@ -4171,6 +4171,7 @@ class StreamEncoder:
     self.prediction = []
     self.scratch = bytearray(sum(strip_sizes(bytes(2))) + RAW_SIZE-IMAGE_SIZE)
     self.matches = np.empty(IMAGE_SIZE//16, np.bool_)
+    self.byte_flags = None
     self.hits = 0
     self.opening = None
     self.early = False
@@ -4180,11 +4181,39 @@ class StreamEncoder:
     # the last full word again for a ragged row. No padding or sampled pixels.
     import numpy as np
     width = pixels.shape[-1]
+    if self.byte_flags is not None and width != 256:
+      flags = self.byte_flags[:pixels.size].reshape(pixels.shape)
+      return np.equal(pixels, previous, out=flags).all()
     end = width - width % 8
     words = pixels[..., :end].view(np.uint64)
     flags = self.matches[:words.size].reshape(words.shape)
     np.equal(words, previous[..., :end].view(np.uint64), out=flags)
     return flags.all() and (end == width or np.array_equal(pixels[..., -8:].view(np.uint64), previous[..., -8:].view(np.uint64)))
+
+  def tune_overlap(self, noise):
+    """Compare strided bytes vs unaligned words on this CPU, using warm-up data only."""
+    import numpy as np
+    flags = np.empty(noise.size, np.bool_)
+    flags.fill(False)
+    # Horizontal shifts in either direction, including both possible ragged widths.
+    pairs = []
+    for shift in (1, 2):
+      left, right = noise[..., shift:], np.roll(noise, -shift, axis=-1)[..., :-shift]
+      pairs.extend(((left, right), (right, left)))
+    samples = [[], []]
+    for i in range(8):
+      for mode in (i % 2, 1-i % 2):
+        self.byte_flags = flags if mode else None
+        start = time.thread_time_ns()
+        for a, b in pairs:
+          require(self.overlap_equal(a, b), 'Overlap warm-up mismatch')
+        elapsed = time.thread_time_ns()-start
+        if i:
+          samples[mode].append(elapsed)
+    words, direct = (sorted(row)[3] for row in samples)
+    use_bytes = direct*100 < words*95
+    self.byte_flags = flags if use_bytes else None
+    return dict(mode='bytes' if use_bytes else 'words', words_cpu_ns=words, bytes_cpu_ns=direct)
 
   def prepare_opening(self):
     import zstandard as zstd
@@ -4667,12 +4696,20 @@ def home_verdict(report):
   recovery = paths.get('native_control', {}).get('recovery', {})
   tuned = paths.get('native_tuned', {})
   renderer = report.get('renderer_bench', {})
+  usb, panel = tuned.get('usb', {}), tuned.get('panel20', {})
+  # A success flag cannot override a missed deadline or a nonzero difference.
+  peaks = (usb.get('first_ms'), usb.get('worst_ms', {}).get('total'))
+  clean = all(tuned.get(k) == [0]*6 for k in ('static_original', 'original'))
   checks = dict(complete=report.get('status') == 'native_usb_measured' and report.get('frames') == 9001,
-                exact=tuned.get('sample_byte_identical') is True and report.get('previous_6001_identical') is True
+                exact=clean and tuned.get('sample_byte_identical') is True and report.get('previous_6001_identical') is True
                       and report.get('previous_9001_identical') is True,
-                ai_20hz=tuned.get('sample_20hz_exact') is True,
+                ai_20hz=tuned.get('sample_20hz_exact') is True and usb.get('steady_slot_hz') == 20
+                        and all(usb.get(k) == 0 for k in ('misses', 'skipped', 'service_over_50ms'))
+                        and all(valid_peak(t) and 0 < t <= 50 for t in peaks),
                 sim_20fps=renderer.get('source') == 'cluster_sim_drive' and renderer.get('writes_20fps') is True
-                          and renderer.get('render_and_output_within_50ms') is True,
+                          and renderer.get('render_and_output_within_50ms') is True
+                          and all(panel.get(k) == 0 for k in ('missed', 'skipped', 'late_total'))
+                          and panel.get('writes', 0) >= 9000 and 0 < panel.get('peak_render_and_output_ns', 0) <= 50_000_000,
                 together=renderer.get('simultaneous_pass') is True,
                 recovery=recovery.get('before_237ms') is True and recovery.get('before_700ms') is True)
   return dict(checks, passed=all(checks.values()))
@@ -6176,6 +6213,38 @@ def home_sender_status():
     return dict(mode='unavailable')
 
 
+@contextmanager
+def home_sender_window(status):
+  """Only a detached sender under its existing Linux nice allowance. Never change RT policy or limits."""
+  import resource
+  status['priority'] = 'inherited'
+  try:
+    soft = resource.getrlimit(resource.RLIMIT_NICE)[0]
+    original = os.getpriority(os.PRIO_PROCESS, 0)
+    status.update(nice=original, nice_limit=soft)
+    eligible = (os.geteuid() != 0 and os.sched_getscheduler(0) == os.SCHED_OTHER and original == 0
+                and (soft == resource.RLIM_INFINITY or soft >= 24))
+  except (AttributeError, OSError, ValueError):
+    eligible = False
+  changed = False
+  try:
+    if eligible:
+      try:
+        os.setpriority(os.PRIO_PROCESS, 0, -4)
+        changed = True
+      except PermissionError:
+        status['priority'] = 'denied'
+      if changed:
+        require(os.getpriority(os.PRIO_PROCESS, 0) == -4, 'Unexpected sender priority')
+        status.update(priority='normal_boost', nice=-4)
+    yield
+  finally:
+    if changed:
+      os.setpriority(os.PRIO_PROCESS, 0, original)
+      require(os.getpriority(os.PRIO_PROCESS, 0) == original, 'Sender priority restore failed')
+      status['restored_nice'] = original
+
+
 def home_runqueue_ns():
   """Linux scheduler statistics can be absent or disabled. Never enable them here."""
   try:
@@ -6187,6 +6256,14 @@ def home_runqueue_ns():
   return None
 
 
+def home_sender_gaps(slot):
+  # Wall minus thread CPU includes blocking and clock overhead. schedstat spans
+  # the whole slot and must not be added to, or attributed to, these intervals.
+  return dict(prep=slot['prep_late_ns'], wake=slot['wait_late_ns'],
+              guard=max(0, slot['guard_ns']-slot['guard_cpu_ns']),
+              encode=max(0, slot['encode_ns']-slot['encode_cpu_ns']))
+
+
 def home_wait(scheduled):
   """Sleep to the original release without spinning or shifting the deadline."""
   while (left := scheduled-time.perf_counter_ns()) > 0:
@@ -6196,20 +6273,21 @@ def home_wait(scheduled):
 def panel_idle(link, secret, kind, scheduled):
   """Use the absolute slot wait to verify stragglers. Never accept a response to an unsent request."""
   from openpilot.tools.jetson.transport.base import LinkTimeout
-  # Leave time for a second scheduler wake-up before the slot. Never send a frame early.
-  if HOME_HUD:
-    scheduled -= 3_000_000
+  # Keep the quiet window for duplicate processing, but let an idle select
+  # sleep to release instead of waking the sender twice on every empty slot.
+  drain_until = scheduled - (3_000_000 if HOME_HUD else 0)
   primary = 0
   replies, receipts = link.reply_count, link.receipts
   for _ in range(4):
-    left = scheduled-time.perf_counter_ns()
-    if left <= 2_000_000:
+    now = time.perf_counter_ns()
+    if drain_until-now <= 2_000_000:
       break
+    left = scheduled-now
     sockets = [link.reserve.sock]
     if link.pending:
       sockets.append(link.links[link.next_rx.index(min(link.next_rx))].sock)
     ready = select.select(sockets, [], [], left*1e-9)[0]
-    if not ready or scheduled-time.perf_counter_ns() <= 2_000_000:
+    if not ready or drain_until-time.perf_counter_ns() <= 2_000_000:
       break
     if link.reserve.sock in ready:
       seq = link.next_frame
@@ -6219,7 +6297,7 @@ def panel_idle(link, secret, kind, scheduled):
         break  # Framing retains a partial message for the next normal receive.
       require(data is None and link.last_intake < seq and not link.reserve_done, 'Unsolicited idle response')
     if len(sockets) == 2 and sockets[1] in ready:
-      drained = link.drain_idle(secret, kind, scheduled)
+      drained = link.drain_idle(secret, kind, drain_until)
       primary += drained
       if not drained:
         break
@@ -6492,6 +6570,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       if HOME_HUD:
         for slot in result['panel_timing']['slots'] + result['panel_timing']['tight_slots']:
           slot['idle_through_reply_runqueue_ns'] = runqueue.get(slot['frame'])
+          slot['sender_gaps_ns'] = home_sender_gaps(slot)
       for slot, event in zip(result['panel_timing']['slots'][1:], late_transport, strict=True):
         require(event['frame'] == slot['frame'] and event['total_ns'] == slot['total_ns'], 'Changed late frame')
         slot['transport'] = event
@@ -6684,7 +6763,9 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
         if panel:
           journal['phase'] = 'panel_warmup'
           if HOME_HUD:
+            check()
             journal['comma_sender'] = home_sender_status()
+            sockets.enter_context(home_sender_window(journal['comma_sender']))
           warm = warm_candidate(link, secret, check)
           print(f'NEXO USB warm-up: {PANEL_WARMUPS} zero resets, max={max(warm["roundtrip_ms"]):.2f} ms', file=sys.stderr, flush=True)
           journal.update(phase='measured', warmup=warm)
@@ -8652,6 +8733,7 @@ def warm_candidate(link, secret, guard):
     # eleventh request, accessing the photograph or carrying a dictionary across frames.
     start = time.monotonic()
     noise = np.random.default_rng(0).integers(0, 8, (6, 128, 256), dtype=np.uint8)
+    report['overlap'] = encoder.tune_overlap(noise)
     dummy = noise.tobytes()+noise[..., ::-1].tobytes()
     block = encoder.initial(dummy, state, pipeline=True, three_way=True)
     block.middle_block()
