@@ -6342,14 +6342,17 @@ def test_panel_reset_trip_then_first_real_frame(spec, monkeypatch, home):
     rx = level5.PairedUSB((b, d), 2, reserve=f, duplex=True, recovery=True, receive_reserve=True)
     restore = stack.enter_context(level5.usb_decode(strips=True, reuse=True))
     key = os.urandom(32)
+    prepared = level5.prepare_home_codec(lambda: checks.append(True)) if home else None
+    assert not calls and len(checks) == 3*home
     worker = pool.submit(level5.serve_warmup, rx, key, restore, spec, session, gpu, run)
-    record = level5.warm_candidate(tx, key, lambda: checks.append(True))
+    record = level5.warm_candidate(tx, key, lambda: checks.append(True), prepared=prepared)
     digest = worker.result(timeout=2)
     level5.verify_warmup(record, digest)
     assert ('local_codec_warmup_ms' in record) == home
     if home:
+      assert record['prepared_before_resets'] and record['overlap']['mode'] in ('bytes', 'native', 'words')
       assert 0 < record['local_codec_warmup_ms'] <= level5.OUTAGE_MS
-    assert len(calls) == 10 and len(set(calls)) == 1 and len(checks) == 11+home and resets == list(range(11))
+    assert len(calls) == 10 and len(set(calls)) == 1 and len(checks) == 11+3*home and resets == list(range(11))
     assert not gpu.middle.frames and not any((*session.durations, session.front_cpu, gpu.times, gpu.policy.times, gpu.bundle.times))
     assert tx.next_frame == rx.next_frame == 2 and not tx.pending and not rx.pending
     assert tx.last_aux_sent == rx.last_aux_sent == 0
@@ -6972,7 +6975,7 @@ def test_home_nv12_encoder_layout():
     pipe._write_all(1, b'x', 462*1920*4)
 
 
-@pytest.mark.parametrize('server,remaining,expected', [(True, .24, .002), (False, .23, .001), (False, .245, .003)])
+@pytest.mark.parametrize('server,remaining,expected', [(True, .24, .002), (False, .231, .001), (False, .245, .003), (False, .2275, 0)])
 def test_home_copy_budget(monkeypatch, server, remaining, expected):
   monkeypatch.setattr(level5, 'HOME_HUD', True)
   link = SimpleNamespace(last_aux_sent=0, receive_reserve=server, request_started=(2, 100.), reply_start=100.,
@@ -6981,9 +6984,9 @@ def test_home_copy_budget(monkeypatch, server, remaining, expected):
   monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: 100.+sum(waits)))
   monkeypatch.setattr(level5, 'select', SimpleNamespace(select=lambda *args: waits.append(args[-1])))
   level5.panel_copy_slot(link, 2, 100.+remaining)
-  assert waits == pytest.approx([expected])
+  assert waits == pytest.approx([expected] if expected else [])
   if server:
-    assert link.FRONT_REPLY_MS == pytest.approx(2)
+    assert link.FRONT_REPLY_MS == pytest.approx(1)
 
 
 @pytest.mark.parametrize('mask', [{0, 1, 2, 3}, {0}, {1, 2}, None])
@@ -7241,7 +7244,7 @@ def test_home_idle_single_release(monkeypatch, home, ready_ns, expected):
   assert now[0] == 50_000_000
 
 
-@pytest.mark.parametrize('case', ['limited', 'root', 'rt', 'deny', 'boost', 'abort', 'restore_error'])
+@pytest.mark.parametrize('case', ['limited', 'root', 'rt', 'deny', 'boost', 'limit30', 'abort', 'restore_error'])
 def test_home_sender_restores_ordinary_priority(monkeypatch, case):
   import resource
   writes = []
@@ -7250,7 +7253,7 @@ def test_home_sender_restores_ordinary_priority(monkeypatch, case):
     if case == 'deny':
       raise PermissionError
     writes.append(value)
-  monkeypatch.setattr(resource, 'getrlimit', lambda _: (23 if case == 'limited' else 24, 24))
+  monkeypatch.setattr(resource, 'getrlimit', lambda _: (30, 30) if case == 'limit30' else (23 if case == 'limited' else 24, 24))
   monkeypatch.setattr(os, 'geteuid', lambda: 0 if case == 'root' else 1000)
   monkeypatch.setattr(os, 'sched_getscheduler', lambda pid: os.SCHED_FIFO if case == 'rt' else os.SCHED_OTHER)
   monkeypatch.setattr(os, 'setpriority', set_nice)
@@ -7268,8 +7271,8 @@ def test_home_sender_restores_ordinary_priority(monkeypatch, case):
       run()
   else:
     run()
-  if case in ('boost', 'abort', 'restore_error'):
-    assert writes == [-4, 0]
+  if case in ('boost', 'limit30', 'abort', 'restore_error'):
+    assert writes == [-8 if case == 'limit30' else -4, 0]
     assert ('restored_nice' in status) == (case != 'restore_error')
   else:
     assert not writes and status['priority'] == ('denied' if case == 'deny' else 'inherited')
@@ -7284,3 +7287,78 @@ def test_home_sender_gaps(frame, wake, guard, encode, phase):
                                      idle_through_reply_runqueue_ns=45_185_103))
   assert gaps == dict(prep=0, wake=wake, guard=guard, encode=encode)
   assert max(gaps, key=gaps.get) == phase
+
+
+def test_home_native_crop_validation():
+  import numpy as np
+  compare = level5.home_native_overlap()
+  if compare is None:
+    pytest.skip('Host compiler or executable temp storage unavailable')
+  seed = np.random.default_rng(102).integers(0, 256, (6, 128, 256), dtype=np.uint8)
+  readonly = np.frombuffer(seed.tobytes(), np.uint8).reshape(seed.shape)
+  for x in range(-2, 3):
+    for y in range(-2, 3):
+      shifted = np.roll(seed, (y, x), axis=(1, 2))
+      a = shifted[:, max(y, 0):128+min(y, 0), max(x, 0):256+min(x, 0)]
+      b = readonly[:, max(-y, 0):128-max(y, 0), max(-x, 0):256-max(x, 0)]
+      assert compare(a, b) and compare(b, a)
+      for idx in [(0, 0, 0), (3, 61, 128), (5, -1, -1)]:
+        a[idx] ^= 1
+        assert not compare(a, b)
+        a[idx] ^= 1
+  for bad in (seed[1:], seed[:, :-3], seed[:, :, :-3], seed[:, ::-1], seed.astype(np.int8), seed.ravel()):
+    with pytest.raises(ValueError, match='layout'):
+      compare(bad, bad)
+
+
+@pytest.mark.parametrize(('speed', 'mode'), [(70, 'native'), (79, 'bytes'), (105, 'bytes')])
+def test_home_native_requires_measured_win(monkeypatch, speed, mode):
+  import numpy as np
+  enc = level5.StreamEncoder(None)
+  clock = iter(v for i in range(8) for j in range(i, i+3) for v in (0, (100, 80, speed)[j%3]))
+  monkeypatch.setattr(level5.time, 'thread_time_ns', lambda: next(clock))
+  noise = np.random.default_rng(10).integers(0, 256, (6, 128, 256), dtype=np.uint8)
+  result = enc.tune_overlap(noise, np.array_equal)
+  assert result['mode'] == mode and result['native_cpu_ns'] == speed
+  assert (enc.native_equal is not None) == (mode == 'native')
+  assert (enc.byte_flags is not None) == (mode == 'bytes')
+
+
+def test_home_codec_absent_compiler_or_incorrect_overlap(monkeypatch):
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', True)
+  monkeypatch.setattr(level5.shutil, 'which', lambda _: None)
+  enc, report = level5.prepare_home_codec(lambda: None)
+  assert report['overlap']['mode'] in ('bytes', 'words') and enc.native_equal is None
+  monkeypatch.setattr(level5, 'home_native_overlap', lambda: lambda *_: False)
+  with pytest.raises(ValueError, match='Overlap warm-up mismatch'):
+    level5.prepare_home_codec(lambda: None)
+  with pytest.raises(ValueError, match='Missing home codec'):
+    level5.warm_candidate(None, None, lambda: None)
+
+
+@pytest.mark.parametrize('lost', [1, 2, 3])
+def test_home_codec_protection_loss(monkeypatch, lost):
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', True)
+  monkeypatch.setattr(level5, 'home_native_overlap', lambda: None)
+  calls = []
+  def guard():
+    calls.append(True)
+    if len(calls) == lost:
+      raise RuntimeError('Offroad lost')
+  with pytest.raises(RuntimeError, match='Offroad lost'):
+    level5.prepare_home_codec(guard)
+  assert len(calls) == lost
+
+
+def test_home_runqueue_preopened_split(monkeypatch):
+  rows = iter([b'1 500 1', b'2 700 2', b'3 1700 3', b'4 bad 4'])
+  def read(fd, n, offset):
+    assert (fd, n, offset) == (8, 128, 0)
+    return next(rows)
+  monkeypatch.setattr(os, 'pread', read)
+  assert level5.home_queue_split(*(level5.home_runqueue_ns(8) for _ in range(3))) == dict(idle_to_send_ns=200, send_to_reply_ns=1000)
+  assert level5.home_runqueue_ns(8) is None
+  for values in ((1, None, 3), (10, 9, 11), (0, 0, 0), (None, 4, 5), (4, 5, 3), (4, 5, None)):
+    assert level5.home_queue_split(*values) is None

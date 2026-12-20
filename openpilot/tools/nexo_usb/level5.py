@@ -4163,6 +4163,59 @@ def motion_encode(raw, prior, compressor, prediction=None, *, strips=False, stat
   return motion_packet(raw, prior, b'', compressor, initial=data, strips=strips)
 
 
+def home_native_overlap():
+  """Carrot input_cast load-time pattern, adapted for fixed-pitch C4 crops. No model inputs or output buffers."""
+  import ctypes
+  import subprocess
+  import tempfile
+  import numpy as np
+  compiler = shutil.which('cc') or shutil.which('clang')
+  if not compiler or sys.platform != 'linux':
+    return None
+  # Both crops are views into six 128 x 256 uint8 planes. Never compare padding.
+  source = b"""
+#include <string.h>
+int same_rows(const unsigned char *a, const unsigned char *b, int rows, int cols) {
+  for (int p = 0; p < 6; ++p)
+    for (int y = 0; y < rows; ++y) {
+      int i = (p * 128 + y) * 256;
+      if (memcmp(a+i, b+i, cols)) return 0;
+    }
+  return 1;
+}
+"""
+  try:
+    with tempfile.TemporaryDirectory(prefix='nexo-overlap-', dir='/tmp') as directory:
+      library = Path(directory)/'overlap.so'
+      subprocess.run([compiler, '-O3', '-shared', '-fPIC', '-x', 'c', '-', '-o', str(library)], input=source,
+                     capture_output=True, check=True, timeout=2)
+      compare = ctypes.CDLL(str(library)).same_rows
+    compare.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int)
+    compare.restype = ctypes.c_int
+  except (OSError, AttributeError, subprocess.SubprocessError):
+    return None
+
+  def equal(a, b):
+    require(a.dtype == b.dtype == np.uint8 and a.shape == b.shape and a.ndim == 3 and a.shape[0] == 6
+            and 126 <= a.shape[1] <= 128 and 254 <= a.shape[2] <= 256
+            and a.strides == b.strides == (32768, 256, 1), 'Invalid overlap layout')
+    return bool(compare(a.ctypes.data, b.ctypes.data, a.shape[1], a.shape[2]))
+  # Check every shift, offset and last byte against the existing exact implementation.
+  seed = np.arange(6*128*256, dtype=np.uint8).reshape(6, 128, 256)
+  for y in range(-2, 3):
+    for x in range(-2, 3):
+      a = seed[:, max(y, 0):128+min(y, 0), max(x, 0):256+min(x, 0)]
+      b = np.empty_like(seed)[:, max(-y, 0):128-max(y, 0), max(-x, 0):256-max(x, 0)]
+      b.fill(0)
+      b[:] = a
+      require(equal(a, b), 'Native overlap rejected equal bytes')
+      for pos in ((0, 0, 0), (3, 64, 127), (-1, -1, -1)):
+        b[pos] ^= 1
+        require(not equal(a, b), 'Native overlap accepted changed bytes')
+        b[pos] ^= 1
+  return equal
+
+
 class StreamEncoder:
   """Private bench only. Check the whole overlap before dropping any bytes."""
   def __init__(self, compressor):
@@ -4171,7 +4224,7 @@ class StreamEncoder:
     self.prediction = []
     self.scratch = bytearray(sum(strip_sizes(bytes(2))) + RAW_SIZE-IMAGE_SIZE)
     self.matches = np.empty(IMAGE_SIZE//16, np.bool_)
-    self.byte_flags = None
+    self.byte_flags = self.native_equal = None
     self.hits = 0
     self.opening = None
     self.early = False
@@ -4180,6 +4233,8 @@ class StreamEncoder:
     # uint8 rows have 254..256 columns. Compare eight bytes per flag, including
     # the last full word again for a ragged row. No padding or sampled pixels.
     import numpy as np
+    if self.native_equal is not None:
+      return self.native_equal(pixels, previous)
     width = pixels.shape[-1]
     if self.byte_flags is not None and width != 256:
       flags = self.byte_flags[:pixels.size].reshape(pixels.shape)
@@ -4190,7 +4245,7 @@ class StreamEncoder:
     np.equal(words, previous[..., :end].view(np.uint64), out=flags)
     return flags.all() and (end == width or np.array_equal(pixels[..., -8:].view(np.uint64), previous[..., -8:].view(np.uint64)))
 
-  def tune_overlap(self, noise):
+  def tune_overlap(self, noise, native=None):
     """Compare strided bytes vs unaligned words on this CPU, using warm-up data only."""
     import numpy as np
     flags = np.empty(noise.size, np.bool_)
@@ -4200,20 +4255,28 @@ class StreamEncoder:
     for shift in (1, 2):
       left, right = noise[..., shift:], np.roll(noise, -shift, axis=-1)[..., :-shift]
       pairs.extend(((left, right), (right, left)))
-    samples = [[], []]
+    order = (0, 1, 2) if native is not None else (0, 1)
+    samples = [[] for _ in order]
     for i in range(8):
-      for mode in (i % 2, 1-i % 2):
-        self.byte_flags = flags if mode else None
+      offset = i % len(order)
+      for mode in order[offset:]+order[:offset]:
+        self.native_equal = native if mode == 2 else None
+        self.byte_flags = flags if mode == 1 else None
         start = time.thread_time_ns()
         for a, b in pairs:
           require(self.overlap_equal(a, b), 'Overlap warm-up mismatch')
         elapsed = time.thread_time_ns()-start
         if i:
           samples[mode].append(elapsed)
-    words, direct = (sorted(row)[3] for row in samples)
-    use_bytes = direct*100 < words*95
+    words, direct, *compiled = (sorted(row)[3] for row in samples)
+    use_native = bool(compiled and compiled[0]*100 < min(words, direct)*95)
+    use_bytes = not use_native and direct*100 < words*95
+    self.native_equal = native if use_native else None
     self.byte_flags = flags if use_bytes else None
-    return dict(mode='bytes' if use_bytes else 'words', words_cpu_ns=words, bytes_cpu_ns=direct)
+    report = dict(mode='native' if use_native else 'bytes' if use_bytes else 'words', words_cpu_ns=words, bytes_cpu_ns=direct)
+    if compiled:
+      report['native_cpu_ns'] = compiled[0]
+    return report
 
   def prepare_opening(self):
     import zstandard as zstd
@@ -5260,7 +5323,7 @@ def panel_copy_slot(link, seq, until):
     gap = PANEL_REQUEST_MS
     if HOME_HUD and until is not None and until-start < (OUTAGE_MS-12)*.001:
       # A delayed wake or preempted encoder has already spent a quarter of the slot.
-      gap = 1
+      gap = 0 if until-start < (OUTAGE_MS-20)*.001 else 1
   due = start + gap*.001
   remaining = (due if until is None else min(due, until))-time.monotonic()
   if remaining > 0:
@@ -5269,7 +5332,8 @@ def panel_copy_slot(link, seq, until):
   if link.receive_reserve:
     # Count the stagger against the first queue probe (4 ms in SIM, 6 ms otherwise).
     elapsed = (time.monotonic()-start)*1000
-    link.FRONT_REPLY_MS = max(PANEL_RISK_MS, (4 if HOME_HUD else MIDDLE_REPLY_MS)-elapsed)
+    # In SIM only, inspect BOTH queues at +3ms. The existing full-queue and ACK gates still apply.
+    link.FRONT_REPLY_MS = max(1 if HOME_HUD else PANEL_RISK_MS, (3 if HOME_HUD else MIDDLE_REPLY_MS)-elapsed)
 
 
 def panel_reply_window(link, frame, service_ns):
@@ -6222,6 +6286,7 @@ def home_sender_window(status):
     soft = resource.getrlimit(resource.RLIMIT_NICE)[0]
     original = os.getpriority(os.PRIO_PROCESS, 0)
     status.update(nice=original, nice_limit=soft)
+    target = -8 if soft == resource.RLIM_INFINITY or soft >= 28 else -4
     eligible = (os.geteuid() != 0 and os.sched_getscheduler(0) == os.SCHED_OTHER and original == 0
                 and (soft == resource.RLIM_INFINITY or soft >= 24))
   except (AttributeError, OSError, ValueError):
@@ -6230,13 +6295,13 @@ def home_sender_window(status):
   try:
     if eligible:
       try:
-        os.setpriority(os.PRIO_PROCESS, 0, -4)
+        os.setpriority(os.PRIO_PROCESS, 0, target)
         changed = True
       except PermissionError:
         status['priority'] = 'denied'
       if changed:
-        require(os.getpriority(os.PRIO_PROCESS, 0) == -4, 'Unexpected sender priority')
-        status.update(priority='normal_boost', nice=-4)
+        require(os.getpriority(os.PRIO_PROCESS, 0) == target, 'Unexpected sender priority')
+        status.update(priority='normal_boost', nice=target)
     yield
   finally:
     if changed:
@@ -6245,15 +6310,21 @@ def home_sender_window(status):
       status['restored_nice'] = original
 
 
-def home_runqueue_ns():
+def home_runqueue_ns(fd=None):
   """Linux scheduler statistics can be absent or disabled. Never enable them here."""
   try:
-    counters = Path('/proc/thread-self/schedstat').read_bytes().split()
+    counters = (Path('/proc/thread-self/schedstat').read_bytes() if fd is None else os.pread(fd, 128, 0)).split()
     if len(counters) == 3 and counters[1].isdigit():
       return int(counters[1])
   except OSError:
     pass
   return None
+
+
+def home_queue_split(start, send, end):
+  if start is None or send is None or end is None or not start <= send <= end or not end:
+    return None
+  return dict(idle_to_send_ns=send-start, send_to_reply_ns=end-send)
 
 
 def home_sender_gaps(slot):
@@ -6346,6 +6417,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     link.reserve_arrivals = {}
     late_transport = []
     runqueue = {} if HOME_HUD else None
+    queue_fd = getattr(link, 'queue_fd', None)
     windows = opening_windows(link)
     peak_gap = (0, 0)
   split = middle and link.split_first
@@ -6371,7 +6443,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       image_digest.update(image)
     if accelerated and HOME_HUD:
       # Include waiting for dispatch at release. Only take the second sample after a tight or late slot.
-      queue_start = home_runqueue_ns()
+      queue_start = home_runqueue_ns(queue_fd)
     if i:
       if accelerated:
         metrics[i, 6] = max(0, time.perf_counter_ns()-scheduled)
@@ -6419,6 +6491,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
         reflected = payload[0] == 7
       else:
         payload = motion_encode(raw, prior, compressor, prediction, strips=bounded) if balanced else usb_encode(raw, prior)
+    if accelerated and HOME_HUD:
+      queue_send = home_runqueue_ns(queue_fd) if queue_fd is not None else None
     sent = time.perf_counter_ns()
     if accelerated:
       encode_cpu = time.thread_time_ns()-cpu_start
@@ -6472,9 +6546,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if accelerated:
       after = resource.getrusage(resource.RUSAGE_THREAD)
       if HOME_HUD and (not i or end-scheduled >= 45_000_000):
-        queue_end = home_runqueue_ns()
-        if queue_start is not None and queue_end is not None and queue_end > queue_start:
-          runqueue[i] = queue_end-queue_start
+        queue_end = home_runqueue_ns(queue_fd)
+        total = queue_end-queue_start if queue_start is not None and queue_end is not None and queue_end > queue_start else None
+        runqueue[i] = (total, home_queue_split(queue_start, queue_send, queue_end))
       if i == 6000 and received is not None:
         prefix = received.copy().hexdigest()
       metrics[i, :6] = (guard_cpu, checked or 0, encode_cpu, len(payload) if i else 0,
@@ -6569,7 +6643,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       result['panel_timing'] = panel_observations(trace, metrics, windows, first_lanes, int.from_bytes(receipt, 'little'))
       if HOME_HUD:
         for slot in result['panel_timing']['slots'] + result['panel_timing']['tight_slots']:
-          slot['idle_through_reply_runqueue_ns'] = runqueue.get(slot['frame'])
+          slot['idle_through_reply_runqueue_ns'], slot['runqueue_split'] = runqueue.get(slot['frame'], (None, None))
           slot['sender_gaps_ns'] = home_sender_gaps(slot)
       for slot, event in zip(result['panel_timing']['slots'][1:], late_transport, strict=True):
         require(event['frame'] == slot['frame'] and event['total_ns'] == slot['total_ns'], 'Changed late frame')
@@ -6659,7 +6733,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     return elapsed if panel else None
   timings = {}
   reference = []
-  seed = None
+  seed = prepared = None
   selection = {}
   line = bytearray()
   while True:
@@ -6732,6 +6806,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
         check()
         if seed is None:
           seed = panel_seed(links[0], secret, planes, check=check)
+          if HOME_HUD:
+            prepared = prepare_home_codec(check)
           print('NEXO Jetson CPU reference running locally (no timed USB requests)', file=sys.stderr, flush=True)
         else:
           if HOME_HUD:
@@ -6766,7 +6842,11 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
             check()
             journal['comma_sender'] = home_sender_status()
             sockets.enter_context(home_sender_window(journal['comma_sender']))
-          warm = warm_candidate(link, secret, check)
+            try:
+              link.queue_fd = sockets.enter_context(open('/proc/thread-self/schedstat', 'rb', buffering=0)).fileno()
+            except OSError:
+              link.queue_fd = None
+          warm = warm_candidate(link, secret, check, prepared=prepared)
           print(f'NEXO USB warm-up: {PANEL_WARMUPS} zero resets, max={max(warm["roundtrip_ms"]):.2f} ms', file=sys.stderr, flush=True)
           journal.update(phase='measured', warmup=warm)
         timings[key] = usb_stream(link, secret, planes, check, balanced=balanced, bridge=bridge, reuse_motion=paired, hash_outputs=native,
@@ -8691,14 +8771,44 @@ def bench_tcp(sock):
   return Direct(sock)
 
 
-def warm_candidate(link, secret, guard):
+def prepare_home_codec(guard):
+  """Overlap local preparation with the independent Jetson reference, before any reset or timed request."""
+  import numpy as np
+  import zstandard as zstd
+  require(HOME_HUD and JETLINK_RENDERER, 'Detached codec preparation only')
+  guard()
+  native = home_native_overlap()
+  guard()
+  encoder = StreamEncoder(StripCompressor(zstd.ZstdCompressor(level=1), None))
+  encoder.prepare_opening()
+  workspace = encoder.opening
+  start = time.monotonic()
+  noise = np.random.default_rng(0).integers(0, 8, (6, 128, 256), dtype=np.uint8)
+  overlap = encoder.tune_overlap(noise, native)
+  dummy = noise.tobytes()+noise[..., ::-1].tobytes()
+  block = encoder.initial(dummy, bridge_state(np.zeros(524, np.float32)), pipeline=True, three_way=True)
+  block.middle_block()
+  block.finish()
+  encoder.opening = workspace
+  elapsed = round((time.monotonic()-start)*1000, 6)
+  require(0 < elapsed <= OUTAGE_MS, 'Expired local codec warm-up')
+  guard()
+  return encoder, dict(overlap=overlap, local_codec_warmup_ms=elapsed, prepared_before_resets=True)
+
+
+def warm_candidate(link, secret, guard, *, prepared=None):
   """Carrot's reset warm-up. Never supply the timed photograph or reference output."""
   import numpy as np
   import zstandard as zstd
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
-  encoder = StreamEncoder(StripCompressor(zstd.ZstdCompressor(level=1), request_mss(link)))
-  encoder.compressor.dense = None
-  encoder.prepare_opening()
+  if HOME_HUD:
+    require(prepared is not None, 'Missing home codec preparation')
+    encoder, report = prepared
+  else:
+    encoder = StreamEncoder(StripCompressor(zstd.ZstdCompressor(level=1), request_mss(link)))
+    encoder.compressor.dense = None
+    encoder.prepare_opening()
+    report = {}
   workspace = encoder.opening
   image, state = bytes(IMAGE_SIZE), bridge_state(np.zeros(524, np.float32))
   durations, digest = [], None
@@ -8726,22 +8836,8 @@ def warm_candidate(link, secret, guard):
     elapsed = (time.monotonic()-start)*1000
     require(0 < elapsed <= OUTAGE_MS, 'Expired warm-up reply')
     durations.append(round(elapsed, 6))
-  report = dict(reset_frames=len(durations), output_sha256=digest, roundtrip_ms=durations)
+  report.update(reset_frames=len(durations), output_sha256=digest, roundtrip_ms=durations)
   guard()
-  if HOME_HUD:
-    # Zeros scarcely exercise the match finder. Prime it locally without sending an
-    # eleventh request, accessing the photograph or carrying a dictionary across frames.
-    start = time.monotonic()
-    noise = np.random.default_rng(0).integers(0, 8, (6, 128, 256), dtype=np.uint8)
-    report['overlap'] = encoder.tune_overlap(noise)
-    dummy = noise.tobytes()+noise[..., ::-1].tobytes()
-    block = encoder.initial(dummy, state, pipeline=True, three_way=True)
-    block.middle_block()
-    block.finish()
-    encoder.opening = workspace
-    report['local_codec_warmup_ms'] = round((time.monotonic()-start)*1000, 6)
-    require(0 < report['local_codec_warmup_ms'] <= OUTAGE_MS, 'Expired local codec warm-up')
-    guard()
   link.warm_encoder = encoder
   return report
 
@@ -10087,8 +10183,8 @@ def run_cli(args, parser):
               trial = 'jetlink_home_hud' if HOME_HUD else 'jetlink_live_hud'
               if HOME_HUD:
                 report.update(simulated_drive=True, vehicle_data_published=False, hud_ffmpeg_threads=2,
-                              hud_encoder_input='nv12', opening_luma_rows=[136, 48, 72], normal_reply_probe_ms=4,
-                              delayed_request_stagger_ms=1, opening_crc_lane=3, final_wait_us=0)
+                              hud_encoder_input='nv12', opening_luma_rows=[136, 48, 72], normal_reply_probe_ms=3,
+                              delayed_request_stagger_ms=1, immediate_request_after_ms=20, opening_crc_lane=3, final_wait_us=0)
               report['previous_9001_identical'] = usb.get('received_sha256') == RENDERER_BASELINE
               report.update(operating_service_changed=False, renderer_target_fps=20, prime_bytes_per_lane=12288)
           report['vehicle_fallback_verified'] = False
