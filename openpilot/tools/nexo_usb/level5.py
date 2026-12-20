@@ -3409,7 +3409,6 @@ class PairedUSB:
     self.primary_received = None
     self.reply_count = self.reply_bytes = 0
     self.reply_retrans = None
-    self.reserve_arrivals = {}
     self.reply_frames = {}  # Comma only, keyed by zero-based frame, including late copies.
     self.reserve_done = not (receive_reserve or duplex)
     self.rescue_count = self.rescue_first = self.rescue_bytes = 0
@@ -3442,8 +3441,6 @@ class PairedUSB:
       self.reply_count += 1
       if self.three_way:
         self.acknowledge(self.reserve, auxiliary=True)
-        if frame == seq and self.request_started and self.request_started[0] == seq:
-          self.reserve_arrivals[frame-1] = round((time.monotonic()-self.request_started[1])*1000, 6)
       self.reply_frames[frame-1] = frame == seq
     data = packet[4:]
     digest = hashlib.sha256(data).digest()
@@ -5399,6 +5396,8 @@ def bounded_exchange(link, secret, seq, payload, scheduled, *, evidence=None):
             late['reported_service_ns'] = service_ns
         evidence['late_reply'] = late
       raise ValueError('Late reply')
+    if hasattr(link, 'reserve_arrivals') and link.reply_frames.get(seq-1) and link.request_started[0] == seq:
+      link.reserve_arrivals[seq-1] = round((time.monotonic()-link.request_started[1])*1000, 6)
     return written, reply
   except (ValueError, OSError) as exc:
     elapsed = (time.perf_counter_ns()-scheduled)*1e-6
@@ -5606,6 +5605,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     import resource
     # One fixed array instead of retaining a Python tuple and integer objects for every encode.
     metrics = np.zeros((count+1, 6), dtype=np.int64)
+    link.reserve_arrivals = {}
     windows = opening_windows(link)
     peak_gap = (0, 0)
   split = middle and link.split_first
