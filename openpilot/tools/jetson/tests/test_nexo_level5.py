@@ -6861,7 +6861,7 @@ def test_panel_home_recovery_deadline(monkeypatch):
     level5.verify_recovery(dict(row, deadline_ms=150), reference)
 
 
-@pytest.mark.parametrize('fault', ['length', 'short', 'outside_home', 'body', 'ok'])
+@pytest.mark.parametrize('fault', ['length', 'short', 'outside_home', 'body', 'legacy', 'ok'])
 def test_home_three_block_raster(monkeypatch, fault):
   import time
   import zstandard as zstd
@@ -6883,7 +6883,10 @@ def test_home_three_block_raster(monkeypatch, fault):
   lanes = [SimpleNamespace() for _ in range(3)]
   link = SimpleNamespace(links=lanes[:2], reserve=lanes[2], three_way=True)
   level5.split_send(link, b'key', 1, blocks, time.monotonic()+1)
-  assert pieces[0][0] == 9 and link.last_send['tail_encode_ns'] > 0
+  assert pieces[0][0] == 10 and link.last_send['tail_encode_ns'] > 0
+  if fault == 'legacy':
+    pieces[0] = b'\x09'+pieces[2][8:12]+pieces[0][1:]
+    pieces[2] = len(pieces[0]).to_bytes(4, 'little')+pieces[2][4:8]+pieces[2][12:]
   if fault == 'short':
     pieces[2] = pieces[2][:8]
   if fault == 'length':
@@ -6891,12 +6894,12 @@ def test_home_three_block_raster(monkeypatch, fault):
   if fault == 'outside_home':
     monkeypatch.setattr(level5, 'HOME_HUD', False)
   if fault == 'body':
-    pieces[0] = pieces[0][:1]+bytes([pieces[0][1]^1])+pieces[0][2:]
+    pieces[2] = pieces[2][:8]+bytes([pieces[2][8]^1])+pieces[2][9:]
   def restore():
     packet = level5.split_receive(lanes, b'key', 1, level5.RAW_SIZE+5, time.monotonic()+1)
     with level5.usb_decode(strips=True, reuse=True) as decode:
       return decode(packet, b'')
-  if fault == 'ok':
+  if fault in ('ok', 'legacy'):
     assert restore() == photo+state
   else:
     with pytest.raises(ValueError, match='checksum' if fault == 'body' else 'Invalid staged raster'):
@@ -6957,3 +6960,70 @@ def test_home_copy_budget(monkeypatch, server, remaining, expected):
   assert waits == pytest.approx([expected])
   if server:
     assert link.FRONT_REPLY_MS == pytest.approx(2)
+
+
+@pytest.mark.parametrize('case', ['ok', 'abort', 'narrow', 'denied', 'other_arch', 'rt', 'changed', 'restore_fail'])
+def test_home_sender_private_affinity(monkeypatch, case):
+  initial = {0, 1} if case == 'narrow' else {0, 1, 2, 3}
+  changes = []
+  def change(tid, mask):
+    assert tid == 0
+    if case == 'denied':
+      raise PermissionError
+    changes.append(mask)
+  def read(tid):
+    assert tid == 0
+    if (case == 'changed' and len(changes) == 1) or (case == 'restore_fail' and len(changes) == 2):
+      return {1}
+    return changes[-1] if changes else initial
+  monkeypatch.setattr(level5.platform, 'machine', lambda: 'x86_64' if case == 'other_arch' else 'aarch64')
+  monkeypatch.setattr(os, 'sched_getscheduler', lambda _: os.SCHED_FIFO if case == 'rt' else os.SCHED_OTHER)
+  monkeypatch.setattr(os, 'sched_setaffinity', change)
+  monkeypatch.setattr(os, 'sched_getaffinity', read)
+  with ExitStack() as stack:
+    if case in ('changed', 'restore_fail'):
+      stack.enter_context(pytest.raises(ValueError, match='affinity'))
+    if case == 'abort':
+      stack.enter_context(pytest.raises(RuntimeError, match='lost'))
+    with level5.home_sender_window() as report:
+      if case == 'abort':
+        raise RuntimeError('Offroad lost')
+  if case in ('ok', 'abort', 'changed', 'restore_fail'):
+    assert changes == [{1, 2}, initial]
+    if case in ('ok', 'abort'):
+      assert report['restored'] and report['active'] == [1, 2]
+  else:
+    assert not changes and report['mode'] == ('unavailable' if case == 'denied' else 'inherited')
+
+
+@pytest.mark.parametrize('delay', [0, 18_133_619, -100_000])
+def test_home_wake_preserves_target(monkeypatch, delay):
+  target = 50_000_000
+  clock = [0]
+  sleeps = []
+  def sleep(seconds):
+    sleeps.append(round(seconds*1e9))
+    clock[0] += sleeps[-1]+(delay if len(sleeps) == 1 else 0)
+  def now():
+    clock[0] += 10_000
+    return clock[0]
+  monkeypatch.setattr(level5.time, 'perf_counter_ns', now)
+  monkeypatch.setattr(level5.time, 'sleep', sleep)
+  level5.home_wait(target)
+  assert sleeps[0] == target-10_000-500_000 and clock[0] >= target
+  assert len(sleeps) == (2 if delay < 0 else 1)
+  if delay > 0:
+    assert clock[0] >= target+delay-500_000
+  level5.home_wait(target)
+  assert len(sleeps) == (2 if delay < 0 else 1)
+
+
+@pytest.mark.parametrize(('value', 'expected'), [(b'438 800 20\n', 800), (b'3 0 9', 0), (b'3 bad 8', None), (b'', None), (None, None)])
+def test_home_scheduler_evidence(monkeypatch, value, expected):
+  def read(path):
+    assert str(path) == '/proc/thread-self/schedstat'
+    if value is None:
+      raise PermissionError
+    return value
+  monkeypatch.setattr(Path, 'read_bytes', read)
+  assert level5.home_runqueue_ns() == expected

@@ -3909,8 +3909,14 @@ class OpeningBlocks:
     self.tail = memoryview(data)[head.size:]
     self.ctx = codec.compressobj(size=len(data))
     self.luma(source[:, :len(head)//2], head)
-    crc = zlib.crc32(state, zlib.crc32(raw))
-    self.first = b'\x08'+crc.to_bytes(4, 'little')+self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
+    body = self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
+    if HOME_HUD and not early:
+      # The third lane authenticates the original checksum, after both earlier writes.
+      self.checksum_input = raw, state
+      self.first = b'\x0a'+body
+    else:
+      crc = zlib.crc32(state, zlib.crc32(raw))
+      self.first = b'\x08'+crc.to_bytes(4, 'little')+body
 
   @staticmethod
   def luma(source, target):
@@ -3956,7 +3962,7 @@ def split_send(link, secret, kind, payload, until):
   pieces = [payload.first] if streamed else [payload[j*len(payload)//len(links):(j+1)*len(payload)//len(links)] for j in range(len(links))]
   staged = streamed and len(links) == 3 and HOME_HUD and hasattr(payload, 'chroma') and len(payload.rows) == 120
   if staged:
-    pieces[0] = bytes([9])+pieces[0][1:]  # Private three-block raster envelope, only on the detached bench.
+    require(pieces[0][:1] == b'\x0a', 'Invalid home opening')
   for j, lane in enumerate(links):
     if staged and j:
       started = time.perf_counter_ns()
@@ -3965,7 +3971,10 @@ def split_send(link, secret, kind, payload, until):
       else:
         # Bind both earlier boundaries into the final authenticated lane.
         sizes_ab = b''.join(len(part).to_bytes(4, 'little') for part in pieces)
-        pieces.append(sizes_ab+payload.finish())
+        import zlib
+        raw, state = payload.checksum_input
+        checksum = zlib.crc32(state, zlib.crc32(raw))
+        pieces.append(sizes_ab+checksum.to_bytes(4, 'little')+payload.finish())
         require(sum(map(len, pieces)) <= RAW_SIZE+5, 'Oversized opening')
       extra_ns += time.perf_counter_ns()-started
     elif streamed and j == 1:
@@ -3991,10 +4000,13 @@ def split_receive(links, secret, kind, maximum, deadline):
     pieces.append(usb_receive(lane, secret+b'first'+bytes([j]), kind, 1, (maximum+j)//2, timeout=remaining))
   if len(pieces) == 3:
     a, b, c = pieces
-    if a[:1] == bytes([9]):
-      require(JETLINK_PANEL and HOME_HUD and len(a) > 5 and len(b) > 0 and len(c) > 8
+    if a[:1] in (b'\x09', b'\x0a'):
+      deferred = a[0] == 10
+      require(JETLINK_PANEL and HOME_HUD and len(a) > (1 if deferred else 5) and len(b) > 0 and len(c) > (12 if deferred else 8)
               and len(a)+len(b)+len(c) <= maximum
               and c[:8] == len(a).to_bytes(4, 'little')+len(b).to_bytes(4, 'little'), 'Invalid staged raster')
+      if deferred:
+        return b'\x08'+c[8:12]+a[1:]+b+c[12:]
       return bytes([8])+a[1:]+b+c[8:]
     require(JETLINK_PANEL and len(c)-len(b) in (0, 1) and 5 < len(a)+len(b)+len(c) <= maximum
             and (a[:1] in (b'\x07', b'\x08') or max(map(len, pieces))-min(map(len, pieces)) <= 1), 'Invalid triple split')
@@ -6103,6 +6115,56 @@ def request_volume(link, sizes):
               copies_over_mss=[sum(n > 2*m for n in sizes) for m in mss] if mss else None)
 
 
+@contextmanager
+def home_sender_window():
+  """Detached Comma only. Leave UI (0), pandad (3), isolated and offline cores alone."""
+  info = dict(mode='inherited')
+  previous = None
+  try:
+    if platform.machine() == 'aarch64' and os.sched_getscheduler(0) == os.SCHED_OTHER:
+      mask = os.sched_getaffinity(0)
+      info['inherited'] = sorted(mask)
+      if mask == {0, 1, 2, 3}:
+        os.sched_setaffinity(0, {1, 2})
+        previous = mask
+  except (AttributeError, OSError):
+    info['mode'] = 'unavailable'
+  try:
+    if previous is not None:
+      require(os.sched_getaffinity(0) == {1, 2}, 'Unexpected Comma sender affinity')
+      info.update(mode='offroad_pair', active=[1, 2])
+    yield info
+  finally:
+    if previous is not None:
+      os.sched_setaffinity(0, previous)
+      require(os.sched_getaffinity(0) == previous, 'Comma sender affinity not restored')
+      info['restored'] = True
+
+
+def home_runqueue_ns():
+  """Linux scheduler statistics can be absent or disabled. Never enable them here."""
+  try:
+    counters = Path('/proc/thread-self/schedstat').read_bytes().split()
+    if len(counters) == 3 and counters[1].isdigit():
+      return int(counters[1])
+  except OSError:
+    pass
+  return None
+
+
+HOME_WAKE_NS = 500_000
+
+
+def home_wait(scheduled):
+  """Keep the same absolute release. Bound the final active wait to 1% of one 50 ms slot."""
+  left = scheduled-time.perf_counter_ns()
+  while left > HOME_WAKE_NS:
+    time.sleep((left-HOME_WAKE_NS)*1e-9)
+    left = scheduled-time.perf_counter_ns()
+  while time.perf_counter_ns() < scheduled:
+    pass
+
+
 def panel_idle(link, secret, kind, scheduled):
   """Use the absolute slot wait to verify stragglers. Never accept a response to an unsent request."""
   from openpilot.tools.jetson.transport.base import LinkTimeout
@@ -6177,6 +6239,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     link.pace_copy = panel_copy_slot
     link.reserve_arrivals = {}
     late_transport = []
+    runqueue = {} if HOME_HUD else None
     windows = opening_windows(link)
     peak_gap = (0, 0)
   split = middle and link.split_first
@@ -6200,6 +6263,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     image = photos(i) if accelerated else photo_frame(planes, i)
     if bounded:
       image_digest.update(image)
+    if accelerated and HOME_HUD:
+      # Include waiting for dispatch at release. Only take the second sample after a tight or late slot.
+      queue_start = home_runqueue_ns()
     if i:
       if accelerated:
         metrics[i, 6] = max(0, time.perf_counter_ns()-scheduled)
@@ -6210,11 +6276,10 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
         idle_receipts += receipts
       elif bounded and link.pending:
         idle_verified += link.drain_idle(secret, Msg.INFER_RESP, scheduled)
-      left = scheduled - time.perf_counter_ns()
-      if left > 0:
-        if accelerated and HOME_HUD and left > 6_000_000:
-          time.sleep((left-3_000_000)*1e-9)
-          left = scheduled-time.perf_counter_ns()
+      if accelerated and HOME_HUD:
+        home_wait(scheduled)
+      else:
+        left = scheduled - time.perf_counter_ns()
         if left > 0:
           time.sleep(left*1e-9)
     else:
@@ -6299,6 +6364,10 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     end = time.perf_counter_ns()
     if accelerated:
       after = resource.getrusage(resource.RUSAGE_THREAD)
+      if HOME_HUD and (not i or end-scheduled >= 45_000_000):
+        queue_end = home_runqueue_ns()
+        if queue_start is not None and queue_end is not None and queue_end > queue_start:
+          runqueue[i] = queue_end-queue_start
       if i == 6000 and received is not None:
         prefix = received.copy().hexdigest()
       metrics[i, :6] = (guard_cpu, checked or 0, encode_cpu, len(payload) if i else 0,
@@ -6391,6 +6460,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       if prefix is not None:
         result['prefix_6001_sha256'] = prefix
       result['panel_timing'] = panel_observations(trace, metrics, windows, first_lanes, int.from_bytes(receipt, 'little'))
+      if HOME_HUD:
+        for slot in result['panel_timing']['slots'] + result['panel_timing']['tight_slots']:
+          slot['idle_through_reply_runqueue_ns'] = runqueue.get(slot['frame'])
       for slot, event in zip(result['panel_timing']['slots'][1:], late_transport, strict=True):
         require(event['frame'] == slot['frame'] and event['total_ns'] == slot['total_ns'], 'Changed late frame')
         slot['transport'] = event
@@ -6575,6 +6647,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
       try:
         if panel:
           journal['phase'] = 'panel_warmup'
+          if HOME_HUD:
+            journal['comma_sender'] = sockets.enter_context(home_sender_window())
           warm = warm_candidate(link, secret, check)
           print(f'NEXO USB warm-up: {PANEL_WARMUPS} zero resets, max={max(warm["roundtrip_ms"]):.2f} ms', file=sys.stderr, flush=True)
           journal.update(phase='measured', warmup=warm)
@@ -6583,6 +6657,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
                                   **({'middle': True} if middle and candidate else {}), **({'soak': True} if soak else {}))
         if panel:
           timings[key]['warmup'] = warm
+          if HOME_HUD:
+            timings[key]['comma_sender'] = journal['comma_sender']
         if spaced:
           timings[key]['usb0_delta'] = gadget_delta(before, gadget_counts())
       except (ValueError, OSError, RuntimeError) as exc:
@@ -9775,7 +9851,7 @@ def run_cli(args, parser):
               if HOME_HUD:
                 report.update(simulated_drive=True, vehicle_data_published=False, hud_ffmpeg_threads=2,
                               hud_encoder_input='nv12', opening_luma_rows=[136, 48, 72], normal_reply_probe_ms=4,
-                              delayed_request_stagger_ms=1)
+                              delayed_request_stagger_ms=1, opening_crc_lane=3, final_wait_us=HOME_WAKE_NS//1000)
               report['previous_9001_identical'] = usb.get('received_sha256') == RENDERER_BASELINE
               report.update(operating_service_changed=False, renderer_target_fps=20, prime_bytes_per_lane=12288)
           report['vehicle_fallback_verified'] = False
