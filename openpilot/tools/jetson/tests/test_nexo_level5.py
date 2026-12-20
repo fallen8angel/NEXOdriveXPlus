@@ -5848,7 +5848,7 @@ def test_panel_window_and_late_accounting(case):
   for slot in evidence['slots'][1:]:
     slot['transport'] = dict(frame=slot['frame'], total_ns=slot['total_ns'], copy_gap_ns=1, request_bytes=700,
                              aux_sent=True, intake_seen=False, primary_after_reply=[None, None], ack_probe=dict(frame=slot['frame']))
-  report = dict(misses=0 if case == 'none' else 19, trace=level5.bridge_trace(trace, 19, 18), panel_timing=evidence, first_lanes=lanes,
+  report = dict(misses=0 if case == 'none' else 19, trace=level5.bridge_trace(trace, 19, 0 if case == 'none' else 18), panel_timing=evidence, first_lanes=lanes,
                 idle_reserve_replies=1, idle_intake_receipts=0,
                 response_pair=dict(reply_rescues=1, reply_rescue_first=0, receipts=19, reserve_ack_hints=20, reserve_quick_ack_supported=True))
   level5.verify_panel_observations(report)
@@ -6488,3 +6488,93 @@ def test_panel_copy_slot_includes_first_write(monkeypatch, server, elapsed, budg
   link.last_aux_sent = 2
   level5.panel_copy_slot(link, 2, None)
   assert calls == pytest.approx([wait] if wait else [])
+
+
+def test_panel_frames_alternate_without_mutating_prior():
+  import numpy as np
+  from openpilot.tools.nexo_usb.inference import photo_frame
+  seed = np.random.default_rng(20).integers(0, 256, (6, 128, 256), dtype=np.uint8)
+  photos = level5.PanelFrames(seed)
+  prior = expected = None
+  for i in [*range(258), 5998, 5999, 6000, 8999, 9000]:
+    current = photos(i)
+    if prior is not None:
+      assert not np.shares_memory(current, prior) and np.array_equal(prior, expected)
+    expected = photo_frame(seed, i)
+    assert current.flags.c_contiguous and np.array_equal(current, expected)
+    prior = current
+  with pytest.raises(ValueError, match='fixture'):
+    level5.PanelFrames(seed[..., :-1])
+
+
+def test_panel_overlap_every_row_boundary():
+  import numpy as np
+  encoder = level5.StreamEncoder(None)
+  seed = np.random.default_rng(21).integers(0, 256, (6, 128, 256), dtype=np.uint8)
+  assert encoder.matches.nbytes == 24576
+  for x in range(-2, 3):
+    for y in range(-2, 3):
+      current = np.roll(seed, (y, x), axis=(1, 2))
+      a = current[:, max(0, y):128+min(0, y), max(0, x):256+min(0, x)]
+      b = seed[:, max(0, -y):128-max(0, y), max(0, -x):256-max(0, x)]
+      assert encoder.overlap_equal(a, b)
+      for column in (0, 7, 8, 127, 247, 248, -2, -1):
+        a[-1, -1, column] ^= 1
+        assert not encoder.overlap_equal(a, b)
+        a[-1, -1, column] ^= 1
+
+
+@pytest.mark.parametrize('case', ['ok', 'missing', 'order', 'fast', 'duplicate'])
+def test_panel_tight_slots(case):
+  import numpy as np
+  times = [49_000_000, 44_999_999, 45_000_000, 48_000_000, 50_000_000, 47_000_000]
+  trace = [(1, 2, 3, 4, 10, ns, 0, 0) for ns in times]
+  evidence = level5.panel_observations(trace, np.zeros((6, 9), dtype=int), [None]*3, [70]*3, 0)
+  report = dict(misses=0, trace=level5.bridge_trace(trace, 0, 3), panel_timing=evidence, first_lanes=[70]*3,
+                idle_reserve_replies=0, idle_intake_receipts=0,
+                response_pair=dict(reply_rescues=0, reply_rescue_first=0, receipts=5, reserve_ack_hints=5, reserve_quick_ack_supported=True))
+  rows = evidence['tight_slots']
+  assert evidence['tight_count'] == 4 and [r['frame'] for r in rows] == [4, 3, 5]
+  assert len(evidence['slots']) == 1
+  if case == 'ok':
+    level5.verify_panel_observations(report)
+    return
+  if case == 'missing':
+    evidence.update(tight_count=0, tight_slots=[])
+  if case == 'order':
+    rows.reverse()
+  if case == 'fast':
+    rows[-1].update(total_ns=44_999_999, encode_ns=44_999_986)
+  if case == 'duplicate':
+    rows[2] = rows[1]
+  with pytest.raises(ValueError):
+    level5.verify_panel_observations(report)
+
+
+@pytest.mark.parametrize('result', ['ok', 'changed', 'missing', 'aborted'])
+def test_panel_endurance_command(monkeypatch, capsys, result):
+  def trial(mode, **options):
+    assert mode == level5.NATIVE_USB and options['panel'] and options['soak']
+    if result == 'aborted':
+      raise RuntimeError('guard lost')
+    usb = {} if result == 'missing' else dict(prefix_6001_sha256='0'*64 if result == 'changed' else level5.PANEL_BASELINE_SHA)
+    return dict(status='native_usb_measured', diagnostic_panel=dict(simultaneous_pass=True),
+                paths=dict(native_control=dict(recovery=dict(before_700ms=True)), native_tuned=dict(usb=usb)))
+  monkeypatch.setattr(level5, 'client', trial)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-panel-endurance'])
+  assert level5.main() == int(result != 'ok')
+  data = json.loads(capsys.readouterr().out)
+  assert data['trial'] == 'jetlink_panel_endurance' and data['steady_frames'] == 9000
+  assert data['previous_6001_identical'] is (result == 'ok')
+  assert data['diagnostic_only'] and not data['driving_approved'] and level5.SOAK_FRAMES == 6000
+
+
+def test_panel_endurance_worker(monkeypatch):
+  monkeypatch.setattr(level5, 'SOAK_FRAMES', 9000)
+  src = level5.native_usb_source(tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True,
+                                 fused=True, soak=True, panel=True)
+  scope = {}
+  exec(level5.bundle_source(src), scope)
+  assert scope['usb_count'](True) == level5.usb_count(True, soak=True) == 9000
+  assert scope['PANEL_WARMUPS'] == 10 and scope['OUTAGE_MS'] == 250
+  assert 'PanelFrames' not in scope and 'PANEL_BASELINE_SHA' not in scope

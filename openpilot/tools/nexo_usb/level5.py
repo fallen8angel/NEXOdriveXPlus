@@ -2891,7 +2891,7 @@ def monitor_resident(supervisor, child, check, disk_ok, *, native_usb=False):
   initial = supervisor.available()
   require(type(initial) is int and initial >= max(MEMORY_MIN, RESIDENT_MIN), f'Resident start reserve unavailable: {initial} bytes')
   floor = max(MEMORY_FLOOR, supervisor.RUNTIME_FLOOR, initial - RESIDENT_BUDGET)
-  # Only the explicit 6001 + 6001 trial needs the longer ceiling. All guard checks stay active.
+  # Only the explicit long trial needs the longer ceiling. All guard checks stay active.
   deadline = time.monotonic() + (1500 if native_usb and JETLINK_SOAK else 300 if native_usb else 60)
   minimum = initial
   try:
@@ -4049,9 +4049,7 @@ def motion_strips(raw, prior, shifts, *, restore=False, compact=False, state=Non
       if restore:
         overlap[:] = reference
       elif workspace is not None:
-        equal = workspace.matches[:overlap.size].reshape(overlap.shape)
-        np.equal(overlap, reference, out=equal)
-        if not equal.all():
+        if not workspace.overlap_equal(overlap, reference):
           return None
       elif not np.array_equal(overlap, reference):
         return None
@@ -4130,9 +4128,20 @@ class StreamEncoder:
     self.compressor = compressor
     self.prediction = []
     self.scratch = bytearray(sum(strip_sizes(bytes(2))) + RAW_SIZE-IMAGE_SIZE)
-    self.matches = np.empty(IMAGE_SIZE//2, np.bool_)
+    self.matches = np.empty(IMAGE_SIZE//16, np.bool_)
     self.hits = 0
     self.opening = None
+
+  def overlap_equal(self, pixels, previous):
+    # uint8 rows have 254..256 columns. Compare eight bytes per flag, including
+    # the last full word again for a ragged row. No padding or sampled pixels.
+    import numpy as np
+    width = pixels.shape[-1]
+    end = width - width % 8
+    words = pixels[..., :end].view(np.uint64)
+    flags = self.matches[:words.size].reshape(words.shape)
+    np.equal(words, previous[..., :end].view(np.uint64), out=flags)
+    return flags.all() and (end == width or np.array_equal(pixels[..., -8:].view(np.uint64), previous[..., -8:].view(np.uint64)))
 
   def prepare_opening(self):
     import zstandard as zstd
@@ -4149,7 +4158,9 @@ class StreamEncoder:
     require((len(raw) == IMAGE_SIZE and len(state) == RAW_SIZE-IMAGE_SIZE) if separate else len(raw) == RAW_SIZE, 'Invalid initial frame')
     frames = np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(2, 6, 128, 256)
     # Only for genuinely reflected pairs. Independent cameras always have the full fallback.
-    if not np.array_equal(frames[0], frames[1, :, :, ::-1]):
+    # Reverse both word order and byte order without allocating a reflected image.
+    np.equal(frames[0].view('<u8'), frames[1].view('>u8')[..., ::-1], out=self.matches.reshape(6, 128, 32))
+    if not self.matches.all():
       return motion_encode(bytes(raw)+state if separate else raw, b'', self.compressor, strips=True)
     if pipeline:
       require(separate, 'Opening needs separate state')
@@ -5539,11 +5550,35 @@ def opening_windows(link):
   return result
 
 
+# dc89d66, detached bench, all 6001 received FP16 outputs matched the original.
+PANEL_BASELINE_SHA = 'b7d3b78c0746cc739bc83967fe1bc27bd13a0be5c7e0d12ea790f16f65324058'
+
+
+class PanelFrames:
+  """Two Comma fixture buffers. Jetson independently generates the reference with photo_frame."""
+  def __init__(self, planes):
+    import numpy as np
+    require(planes.shape == (6, 128, 256) and planes.dtype == np.uint8, 'Invalid fixture shape')
+    self.planes = planes
+    self.reverse = planes[..., ::-1].copy()
+    self.pairs = np.empty((2, 2, 6, 128, 256), np.uint8)
+
+  def __call__(self, index):
+    pair = self.pairs[index % 2]
+    x, y = index % 256, index % 128
+    pair[0, ..., :x] = self.planes[..., 256-x:]
+    pair[0, ..., x:] = self.planes[..., :256-x]
+    pair[1, :, :128-y] = self.reverse[:, y:]
+    pair[1, :, 128-y:] = self.reverse[:, :y]
+    return pair
+
+
 def panel_observations(trace, metrics, windows, first_lanes, last):
-  """Keep the first slot and up to 16 slowest misses. Times on Comma share one monotonic clock."""
+  """Summarize slack after the run, without extra socket or clock reads on the hot path."""
   late = sorted((i for i in range(1, len(trace)) if trace[i][5] > 50_000_000), key=lambda i: -trace[i][5])
+  tight = sorted((i for i in range(1, len(trace)) if 45_000_000 <= trace[i][5] <= 50_000_000), key=lambda i: -trace[i][5])
   slots = []
-  for i in [0, *late[:16]]:
+  for i in [0, *late[:16], *tight[:3]]:
     wake, guard, write, service, exchange, total, tx, prev_rx = trace[i]
     cpu, check, encode_cpu, payload, voluntary, forced, prep_late, guard_switches, encode_switches = map(int, metrics[i])
     rx = trace[i+1][-1] if i+1 < len(trace) else last
@@ -5554,7 +5589,9 @@ def panel_observations(trace, metrics, windows, first_lanes, last):
                       guard_preemptions=guard_switches, encode_preemptions=encode_switches,
                       voluntary_switches=voluntary, involuntary_switches=forced,
                       comma_retrans=tx-(trace[i-1][-2] if i else 0), jetson_retrans=rx-prev_rx))
-  return dict(slots=slots, omitted=max(0, len(late)-16), initial_tcp=windows,
+  split = 1+min(16, len(late))
+  return dict(slots=slots[:split], omitted=max(0, len(late)-16), initial_tcp=windows,
+              tight_count=len(tight), tight_slots=slots[split:],
               above_initial_cwnd=[n > w['mss']*w['cwnd'] if w else None for w, n in zip(windows, first_lanes, strict=True)])
 
 
@@ -5591,21 +5628,26 @@ def verify_panel_observations(data):
           for flag, n, w in zip(above, data['first_lanes'], windows, strict=True)), 'Invalid opening window comparison')
   require(isinstance(slots, list) and len(slots) == 1+min(data['misses'], 16) and type(report.get('omitted')) is int
           and report['omitted'] == max(0, data['misses']-16), 'Incomplete panel timing')
+  tight, count = report.get('tight_slots'), report.get('tight_count')
+  require(type(count) is int and 0 <= count <= SOAK_FRAMES-data['misses'] and isinstance(tight, list)
+          and len(tight) == min(count, 3), 'Invalid tight slot count')
   seen = set()
-  for j, row in enumerate(slots):
+  ordered = slots+tight
+  for j, row in enumerate(ordered):
     fields = ('prep_late_ns', 'wait_late_ns', 'guard_preemptions', 'encode_preemptions',
               'frame', 'wake_ns', 'guard_ns', 'guard_cpu_ns', 'probe_ns', 'encode_ns', 'encode_cpu_ns', 'send_ns', 'exchange_ns',
               'service_ns', 'total_ns', 'voluntary_switches', 'involuntary_switches', 'comma_retrans', 'jetson_retrans')
     require(isinstance(row, dict) and all(type(row.get(k)) is int and row[k] >= 0 for k in fields), 'Invalid panel counters')
     i, total = row['frame'], row['total_ns']
-    require((i == 0 if not j else 1 <= i <= SOAK_FRAMES and total > 50_000_000) and i not in seen
+    duration_ok = total > 50_000_000 if j < len(slots) else 45_000_000 <= total <= 50_000_000
+    require((i == 0 if not j else 1 <= i <= SOAK_FRAMES and duration_ok) and i not in seen
             and row['prep_late_ns']+row['wait_late_ns'] == row['wake_ns']
             and row['guard_preemptions']+row['encode_preemptions'] <= row['involuntary_switches']
             and total <= OUTAGE_MS*1_000_000 and row['probe_ns'] <= row['guard_ns']
             and 0 < row['service_ns'] <= row['exchange_ns'] and row['send_ns'] <= row['exchange_ns']
             and total == sum(row[k] for k in ('wake_ns', 'guard_ns', 'encode_ns', 'exchange_ns'))
-            and (j <= 1 or total <= slots[j-1]['total_ns']), 'Inconsistent panel timing')
-    if j:
+            and (j <= 1 or total <= ordered[j-1]['total_ns']), 'Inconsistent panel timing')
+    if 0 < j < len(slots):
       event = row.get('transport')
       require(isinstance(event, dict) and event.get('frame') == i and event.get('total_ns') == total
               and type(event.get('copy_gap_ns')) is int and 0 <= event['copy_gap_ns'] <= row['send_ns']
@@ -5618,6 +5660,8 @@ def verify_panel_observations(data):
     if j < 2:
       source = data['trace']['worst' if j else 'first']
       require(i == source['frame'] and round(total*1e-6, 6) == source['total_ms'], 'Changed panel frame')
+  if not data['misses']:
+    require(bool(count) == (data['trace']['worst']['total_ms'] >= 45), 'Missing tight slot evidence')
 
 
 def request_mss(link):
@@ -5752,8 +5796,10 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
   if journal is not None:
     require(bounded and bridge and hash_outputs and len(reference) == (count+1 if candidate else 0), 'Missing original replies')
     journal.update(completed=0, matched=0 if candidate else None, misses=0, skipped=0, service_over_50ms=0, steady_ns=[])
+  prefix = None
+  photos = PanelFrames(planes) if accelerated else None
   for i in range(count + 1):
-    image = photo_frame(planes, i)
+    image = photos(i) if accelerated else photo_frame(planes, i)
     if bounded:
       image_digest.update(image)
     if i:
@@ -5788,7 +5834,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       payload = encoder.initial(image_bytes, bridge_state(packed), pipeline=link.intake, three_way=link.three_way)
       reflected = isinstance(payload, OpeningBlocks) or payload[0] == 7
     elif bounded and i:
-      # photo_frame owns a fresh pair. Retain it through the next overlap check without two full-image copies.
+      # Retain the previous pair through the overlap check. Only overwrite the older buffer.
       image_bytes = memoryview(np.ascontiguousarray(image)).cast('B').toreadonly()
       state = bridge_state(packed)
       payload = encoder.encode(image_bytes, prior, state) if encoder else motion_encode(image_bytes, prior, compressor, prediction, strips=True, state=state)
@@ -5851,6 +5897,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     end = time.perf_counter_ns()
     if accelerated:
       after = resource.getrusage(resource.RUSAGE_THREAD)
+      if i == 6000 and received is not None:
+        prefix = received.copy().hexdigest()
       metrics[i, :6] = (guard_cpu, checked or 0, encode_cpu, len(payload) if i else 0,
                         after.ru_nvcsw-before.ru_nvcsw, after.ru_nivcsw-before.ru_nivcsw)
     if bounded:
@@ -5938,6 +5986,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     result['trace'] = bridge_trace(trace, int.from_bytes(receipt, 'little'), worst)
     if accelerated:
       result.update(idle_reserve_replies=idle_responses, idle_intake_receipts=idle_receipts)
+      if prefix is not None:
+        result['prefix_6001_sha256'] = prefix
       result['panel_timing'] = panel_observations(trace, metrics, windows, first_lanes, int.from_bytes(receipt, 'little'))
       for slot, event in zip(result['panel_timing']['slots'][1:], late_transport, strict=True):
         require(event['frame'] == slot['frame'] and event['total_ns'] == slot['total_ns'], 'Changed late frame')
@@ -8607,6 +8657,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions += (HudWindow, send_intake)
   if panel:
     from textwrap import indent
+    preamble += f'SOAK_FRAMES = {SOAK_FRAMES}\n'
     for name in ('PANEL_RISK_MS', 'PANEL_SERVICE_MS', 'PANEL_WARMUPS', 'PANEL_REQUEST_MS', 'PANEL_RESPONSE_MS'):
       preamble += f'{name} = {globals()[name]}\n'
     # Ship the identical image generator without requiring the Comma tools package on Jetson.
@@ -9010,6 +9061,7 @@ def main():
   parser.add_argument('--disconnected-bench', required=True, action='store_true')
   modes = parser.add_mutually_exclusive_group()
   parser.add_argument('--read-nvmap-with-sudo', action='store_true', help='Allow sudo -n cat of page_pool_available_pages only during resident replay')
+  modes.add_argument('--test-jetlink-panel-endurance', action='store_true', help='Detached panel trial with 9000 steady slots and prefix verification')
   modes.add_argument('--test-jetlink-panel20', action='store_true', help='Detached only. Lend idle boot display to the 20 FPS diagnostic during soak')
   modes.add_argument('--test-jetlink-soak', action='store_true', help='Bench only. Continuous 6000 slots with passive HUD evidence')
   modes.add_argument('--test-jetlink-fused', action='store_true', help='Bench only. Join late transitions and split the first USB request')
@@ -9047,6 +9099,19 @@ def main():
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   args = parser.parse_args()
+  if not args.test_jetlink_panel_endurance:
+    return run_cli(args, parser)
+  global SOAK_FRAMES
+  previous = SOAK_FRAMES
+  try:
+    args.test_jetlink_panel20 = True
+    SOAK_FRAMES = 9000
+    return run_cli(args, parser)
+  finally:
+    SOAK_FRAMES = previous
+
+
+def run_cli(args, parser):
   if args.test_jetlink_panel20:
     args.test_jetlink_soak = True
   if args.read_nvmap_with_sudo and not (args.test_resident_nvmap or args.test_resident_lines):
@@ -9201,7 +9266,10 @@ def main():
         report.update(steady_frames=SOAK_FRAMES, intake_ms=INTAKE_MS, physical_hud_verified=False,
                       hud_concurrency_verified=report.get('soak', {}).get('simultaneous_pass') is True)
         if args.test_jetlink_panel20:
-          trial = 'jetlink_panel20'
+          trial = 'jetlink_panel_endurance' if args.test_jetlink_panel_endurance else 'jetlink_panel20'
+          if args.test_jetlink_panel_endurance:
+            usb = report.get('paths', {}).get('native_tuned', {}).get('usb', {})
+            report['previous_6001_identical'] = usb.get('prefix_6001_sha256') == PANEL_BASELINE_SHA
           report['vehicle_fallback_verified'] = False
           report['codec']['native_control'] = 'local_cpu_seed_fp16_reference'
           report.update(diagnostic_only=True, risk_front_reply_ms=PANEL_RISK_MS, risk_service_ms=PANEL_SERVICE_MS,
@@ -9246,7 +9314,8 @@ def main():
               HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured',
               TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
   if args.test_jetlink_panel20:
-    return int(report['status'] != expected or report.get('diagnostic_panel', {}).get('simultaneous_pass') is not True
+    return int(report['status'] != expected or (args.test_jetlink_panel_endurance and not report['previous_6001_identical'])
+               or report.get('diagnostic_panel', {}).get('simultaneous_pass') is not True
                or report.get('paths', {}).get('native_control', {}).get('recovery', {}).get('before_700ms') is not True)
   if args.test_jetlink_soak and not report['hud_concurrency_verified']:
     return 1
