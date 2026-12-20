@@ -6206,7 +6206,61 @@ def verify_warmup(row, digest):
           and all(valid_peak(t) and 0 < t <= OUTAGE_MS for t in row['roundtrip_ms']), 'Invalid reset warm-up')
 
 
+def valid_home_reply_event(row, count, *, failed):
+  keys = {'lane', 'seq', 'frame', 'bytes_written', 'wall_ns', 'budget_ns', 'cpu_ns', 'runqueue_ns', 'sendmsg_ns'}
+  if not isinstance(row, dict) or set(row) != (keys | {'stage'} if failed else keys):
+    return False
+  for key in keys:
+    if key == 'runqueue_ns' and row[key] is None:
+      continue
+    if type(row[key]) is not int or not 0 <= row[key] <= 2**63-1:
+      return False
+  if not (row['lane'] <= 2 and 1 <= row['seq'] <= 2*count+2 and row['frame'] <= count+1
+          and (row['lane'] == 2 or row['frame'] == row['seq']-1) and row['bytes_written'] <= 8192
+          and 0 < row['budget_ns'] <= 1_000_000_000):
+    return False
+  if not failed:
+    return row['bytes_written'] > 0 and 10_000_000 < row['wall_ns'] <= row['budget_ns']
+  return row['stage'] == 'io' or (row['stage'] in ('framing', 'before_write', 'writable_wait', 'partial', 'complete', 'finish')
+                                  and row['wall_ns'] >= row['budget_ns'])
+
+
+def home_reply_failure(peer, check, until_ns, initial=b''):
+  """Read at most one fault record. Never wait beyond the failed frame or interpret a handshake as evidence."""
+  line = bytearray(initial)
+  end = min(until_ns, time.perf_counter_ns()+20_000_000)
+  while b'\n' not in line and len(line) < 512:
+    if time.perf_counter_ns() >= end:
+      return None
+    check()
+    try:
+      left = end-time.perf_counter_ns()
+      if left <= 0 or not select.select([peer.stdout], [], [], left*1e-9)[0]:
+        return None
+      if time.perf_counter_ns() >= end:
+        return None
+      chunk = os.read(peer.stdout.fileno(), 512-len(line))
+      if not chunk:
+        return None
+      line.extend(chunk)
+    except (OSError, ValueError):
+      return None
+  try:
+    marker, sep, _ = line.partition(b'\n')
+    if sep and len(marker) < 512 and marker.startswith(b'NEXO_TX1 '):
+      row = json.loads(marker[9:])
+      if valid_home_reply_event(row, SOAK_FRAMES, failed=True):
+        return row
+  except ValueError:
+    pass
+  return None
+
+
 def verify_reply_windows(path, count):
+  if 'writes_over_10ms' in path or 'peak_reply_write' in path:
+    slow = path.get('writes_over_10ms')
+    require(type(slow) is int and 0 <= slow <= 4*(count+2) and ('peak_reply_write' in path) == bool(slow)
+            and (not slow or valid_home_reply_event(path['peak_reply_write'], count, failed=False)), 'Invalid Jetson write evidence')
   windows = path.get('reply_windows')
   require(isinstance(windows, dict) and set(windows) == {'normal', 'slow_service', 'paired_retrans'}
           and all(type(n) is int and n >= 0 for n in windows.values()) and sum(windows.values()) == count
@@ -6569,6 +6623,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
           after = resource.getrusage(resource.RUSAGE_THREAD)
           stopped = evidence.pop('stopped_ns', None)
           if stopped is not None:
+            link.fault_until_ns = scheduled+OUTAGE_MS*1_000_000
             split_at_error = home_queue_split(queue_start, queue_send, evidence.pop('stopped_queue_ns', None))
             if split_at_error:
               evidence.update(idle_to_send_runqueue_ns=split_at_error['idle_to_send_ns'],
@@ -6822,6 +6877,12 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     line.extend(chunk)
     if b'\n' not in line:
       continue
+    if panel and HOME_HUD and len(timings) == len(paths) and line.startswith(b'NEXO_TX1 '):
+      # Even a late failure on the final receipt must veto the entire run.
+      fault = home_reply_failure(peer, check, 0, line)
+      require(fault is not None, 'Invalid Jetson write fault')
+      return dict(status='aborted', phase='jetson_send', error='Jetson reply write failed',
+                  jetson_write_failure=fault, sample_20hz_exact=False)
     require(line.count(b'\n') == 1 and line.endswith(b'\n'), 'Unexpected SSH data')
     if line.startswith(b'{'):
       result = json.loads(line)
@@ -6942,6 +7003,10 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           journal.update(tcp_info=tcp_outage(link), usb0_delta=gadget_delta(before, gadget_counts()))
           if 'in_flight' in journal:
             journal['in_flight']['request_write'] = send_evidence(link, journal['in_flight']['frame'])
+            if panel and HOME_HUD and hasattr(link, 'fault_until_ns'):
+              fault = home_reply_failure(peer, check, link.fault_until_ns)
+              if fault is not None:
+                journal['jetson_write_failure'] = fault
           rows = journal.pop('steady_ns', [])
           if rows:
             journal['steady_ms'] = {k: timing_summary([r[j]*1e-6 for r in rows], count=len(rows))
@@ -8822,6 +8887,55 @@ def panel_gc_window():
       gc.enable()
 
 
+def home_reply_fd(scope):
+  """Open before warm-up, so file setup never delays the first measured request."""
+  try:
+    return scope.enter_context(open('/proc/thread-self/schedstat', 'rb', buffering=0)).fileno()
+  except OSError:
+    return None
+
+
+def watch_home_replies(link, fd):
+  for index, lane in enumerate((*link.links, link.reserve)):
+    lane.reply_lane = index
+    lane.reply_fd = fd
+    lane.slow_writes = 0
+    lane.slowest = None
+
+
+def home_reply_event(lane, parts, queued):
+  """Carrot session.py logs slow sends after the reply. Keep only the peak per lane until teardown."""
+  info = lane.last_send
+  index, seq = lane.reply_lane, info['seq']
+  # The reserve has its own sequence. Its body starts with the original
+  # frame sequence, except for the final receipt. Never serialize the body.
+  frame = seq-1
+  if index == 2:
+    body = parts[1]
+    frame = SOAK_FRAMES+1 if body == b'end' else int.from_bytes(body[:4], 'little')-1
+  end = home_runqueue_ns(lane.reply_fd) if queued is not None else None
+  delta = end-queued if end and end >= queued else None
+  event = dict(lane=index, seq=seq, frame=frame, bytes_written=info['bytes_written'],
+               wall_ns=round(info['elapsed_s']*1e9), budget_ns=round(info['budget_s']*1e9),
+               cpu_ns=info['cpu_ns'], runqueue_ns=delta, sendmsg_ns=info.get('sendmsg_ns', 0))
+  if not info['failed']:
+    if event['wall_ns'] <= 10_000_000:
+      return
+    lane.slow_writes += 1
+    if lane.slowest is None or event['wall_ns'] > lane.slowest['wall_ns']:
+      lane.slowest = event
+    return
+  # A TCP reset can reach the controller before the worker report. Use the
+  # existing SSH readiness pipe only on failure, before unwinding the listener.
+  event['stage'] = info.get('late_stage', 'io')
+  line = b'NEXO_TX1 ' + json.dumps(event, separators=(',', ':')).encode() + b'\n'
+  try:
+    if len(line) <= 512 and select.select([], [USB_READY], [], 0)[1]:
+      os.write(USB_READY, line)
+  except (OSError, ValueError):
+    pass  # Lost diagnostics must not replace the original exception.
+
+
 def bench_tcp(sock):
   """Carrot-style direct I/O confined to private, nonblocking bench sockets."""
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
@@ -8860,6 +8974,8 @@ def bench_tcp(sock):
       cpu = time.thread_time_ns()
       self.write_end = started + (.5 if timeout is None else timeout)
       self.write_stage = 'framing'
+      fd = getattr(self, 'reply_fd', None)
+      queued = home_runqueue_ns(fd) if fd is not None else None
       try:
         super().send(msg_type, seq, parts, flags, timeout)
       finally:
@@ -8870,9 +8986,12 @@ def bench_tcp(sock):
         self.last_send['elapsed_s'] = finished-started
         if finished >= self.write_end:
           self.last_send.update(late_stage=self.write_stage, overrun_ns=round((finished-self.write_end)*1e9))
+          if not self.last_send['failed']:
+            self.last_send['failed'] = True
+            self.close()
+        if (self.last_send['failed'] or finished-started > .010) and hasattr(self, 'reply_lane'):
+          home_reply_event(self, parts, queued)
       if finished >= self.write_end:
-        self.last_send['failed'] = True
-        self.close()
         raise self.error_type('NCM send finished after deadline')
 
     def _write(self, bufs):
@@ -8928,6 +9047,11 @@ def panel_statistics(link, panel, warm_digest):
   if HOME_HUD:
     stats['recv_into'] = home_read_counts(link)
     stats['single_retrans_windows'] = link.single_retrans_windows
+    lanes = (*link.links, link.reserve)
+    if hasattr(lanes[0], 'slow_writes'):
+      stats['writes_over_10ms'] = sum(lane.slow_writes for lane in lanes)
+      if stats['writes_over_10ms']:
+        stats['peak_reply_write'] = max((lane.slowest for lane in lanes if lane.slowest), key=lambda row: row['wall_ns'])
   return stats
 
 
@@ -9017,13 +9141,15 @@ def warm_candidate(link, secret, guard, *, prepared=None):
   return report
 
 
-def serve_warmup(link, secret, restore, spec, session, gpu, run):
+def serve_warmup(link, secret, restore, spec, session, gpu, run, *, scope=None):
   """Reuse GPU buffers and reset all four Jetlink queues before each request and the first timed photo."""
   import numpy as np
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   zero = np.zeros(524, np.float32)
   expected = bytes(IMAGE_SIZE)+bridge_state(zero)
   lanes = (*link.links, link.reserve)
+  if HOME_HUD and scope is not None:
+    reply_fd = home_reply_fd(scope)
   for i in range(PANEL_WARMUPS):
     if hasattr(link, 'panel_clock'):
       link.panel_clock.check()
@@ -9053,6 +9179,8 @@ def serve_warmup(link, secret, restore, spec, session, gpu, run):
     require(len(row) == PANEL_WARMUPS, 'Incomplete warm-up profile')
     row.clear()
   gpu.middle.frames = 0
+  if HOME_HUD and scope is not None:
+    watch_home_replies(link, reply_fd)
   return hashlib.sha256(reply[12:]).hexdigest()
 
 
@@ -9472,7 +9600,7 @@ def native_usb_trial(release, progress):
         link.panel_clock = panel
       if JETLINK_PANEL:
         progress['phase'] = 'panel_warmup'
-        warm_digest = serve_warmup(link, secret, restore, spec, session, gpu, run)
+        warm_digest = serve_warmup(link, secret, restore, spec, session, gpu, run, scope=scope)
         progress['phase'] = 'wire_' + key
       if cpu_samples is not None:
         run = observe_cpu(run, cpu_samples)
@@ -9724,7 +9852,8 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions += (panel_history, bench_tcp, panel_statistics, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed,
                   panel_reference, panel_cpu_trial, send_reference)
     if HOME_HUD:
-      functions += (home_output_token, home_reference_packet, home_reference_error, send_home_reference, home_read_counts)
+      functions += (home_output_token, home_reference_packet, home_reference_error, send_home_reference, home_read_counts,
+                    home_runqueue_ns, home_reply_fd, watch_home_replies, home_reply_event)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window, start_panel,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
     if JETLINK_RENDERER:

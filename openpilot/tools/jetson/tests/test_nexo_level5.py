@@ -7713,3 +7713,190 @@ def test_home_send_reserve_aborts_without_advancing(monkeypatch):
     assert failed['bytes_written'] == 5 and failed['late_stage'] == 'partial' and failed['failed']
     reserve.last_send['seq'] = 11
     assert 'failed_reserve_write' not in level5.send_evidence(pair, 11)
+
+
+@pytest.mark.parametrize('mode,lane,frame', [('before', 1, 221), ('partial', 2, 1184), ('complete', 0, 1184),
+                                            ('slow', 2, 1184), ('missing_fd', 0, 1184), ('no_reader', 1, 221)])
+def test_home_jetson_write_evidence(monkeypatch, mode, lane, frame):
+  import socket
+  import time
+  from openpilot.tools.jetson.transport.base import LinkError
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5, 'SOAK_FRAMES', 9000)
+  now = [0]
+  monkeypatch.setattr(time, 'monotonic', lambda: now[0]*1e-9)
+  monkeypatch.setattr(time, 'perf_counter_ns', lambda: now[0])
+  monkeypatch.setattr(time, 'thread_time_ns', lambda: now[0]//3)
+
+  def sample(fd):
+    if mode == 'before' and not now[0]:
+      now[0] += 23_592_168
+      return 1
+    return now[0]//4+1
+  monkeypatch.setattr(level5, 'home_runqueue_ns', sample)
+
+  class Writer(socket.socket):
+    def sendmsg(self, parts):
+      now[0] += 12_000_000 if mode == 'slow' else 58_475_328
+      return super().sendmsg([parts[0][:3]] if mode == 'partial' else parts)
+
+  with ExitStack() as scope:
+    r, w = os.pipe()
+    reader = scope.enter_context(os.fdopen(r, 'rb'))
+    scope.enter_context(os.fdopen(w, 'wb'))
+    monkeypatch.setattr(level5, 'USB_READY', w, raising=False)
+    if mode == 'no_reader':
+      reader.close()
+    links = []
+    for _ in range(3):
+      a, b = socket.socketpair()
+      scope.enter_context(b)
+      links.append(level5.bench_tcp(scope.enter_context(Writer(fileno=a.detach()))))
+    pair = level5.PairedUSB(links[:2], 9000, reserve=links[2], duplex=True, receive_reserve=True)
+    level5.watch_home_replies(pair, level5.home_reply_fd(scope))
+    tx = links[lane]
+    if mode == 'missing_fd':
+      tx.reply_fd = None
+    seq = 14 if lane == 2 else frame+1
+    body = ((frame+1).to_bytes(4, 'little') if lane == 2 else b'') + b'private result'
+    def send():
+      level5.usb_send(tx, b'private key', Msg.INFER_RESP, seq, body, timeout=.02)
+    if mode == 'slow':
+      send()
+      assert not level5.select.select([reader], [], [], 0)[0]
+      pair.reply_windows = dict(normal=1, slow_service=0, paired_retrans=0)
+      pair.single_retrans_windows = 0
+      stats = level5.panel_statistics(pair, {}, 'warm')
+      assert stats['writes_over_10ms'] == 1 and stats['peak_reply_write']['frame'] == frame
+      stats['request_pair'] = dict(both_retrans_intervals=0, lane_retrans=[0, 0])
+      stats['reply_windows']['normal'] = 9000
+      level5.verify_reply_windows(stats, 9000)
+      stats['peak_reply_write']['wall_ns'] = 25_000_000
+      with pytest.raises(ValueError, match='Jetson write'):
+        level5.verify_reply_windows(stats, 9000)
+      return
+    with pytest.raises(LinkError):
+      send()
+    assert tx.sock.fileno() == -1
+    if mode == 'no_reader':
+      return
+    row = level5.home_reply_failure(SimpleNamespace(stdout=reader), lambda: None, now[0]+1_000_000)
+    assert (row['lane'], row['seq'], row['frame']) == (lane, seq, frame)
+    assert row['budget_ns'] == 20_000_000 and row['wall_ns'] == now[0] and row['cpu_ns'] == now[0]//3
+    assert row['runqueue_ns'] == (None if mode == 'missing_fd' else now[0]//4)
+    assert row['bytes_written'] == {'partial': 3, 'before': 0}.get(mode, len(body)+64)
+    assert row['stage'] == {'before': 'before_write', 'partial': 'partial'}.get(mode, 'complete')
+    assert row['sendmsg_ns'] == (0 if mode == 'before' else now[0])
+    assert 'private' not in json.dumps(row)
+
+
+@pytest.mark.parametrize('change', [dict(lane=3), dict(frame=4), dict(seq=True), dict(bytes_written=-1), dict(wall_ns=19_000_000),
+                                    dict(stage='unknown'), dict(secret='unexpected'), dict(runqueue_ns=-5), dict(sendmsg_ns=1.5)])
+def test_home_jetson_fault_rejects_untrusted_fields(change):
+  row = dict(lane=1, seq=4, frame=3, bytes_written=0, budget_ns=20_000_000, cpu_ns=1100, wall_ns=23_000_000,
+             runqueue_ns=None, sendmsg_ns=0, stage='before_write')
+  row.update(change)
+  packet = b'NEXO_TX1 ' + json.dumps(row).encode() + b'\n'
+  assert level5.home_reply_failure(None, None, 0, packet) is None
+
+
+@pytest.mark.parametrize('case', ['expired', 'truncated', 'split', 'guard', 'oversized', 'handshake'])
+def test_home_jetson_fault_respects_abort_window(monkeypatch, case):
+  now = [0]
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(perf_counter_ns=lambda: now[0]))
+  waits = []
+  def check():
+    if case == 'guard':
+      raise RuntimeError('Offroad lost')
+    now[0] += 200_000
+  def ready(r, w, x, remaining):
+    waits.append(remaining)
+    now[0] += 300_000
+    return r, [], []
+
+  row = dict(lane=1, seq=4, frame=3, bytes_written=0, budget_ns=20_000_000, cpu_ns=1100, wall_ns=23_000_000,
+             runqueue_ns=None, sendmsg_ns=0, stage='before_write')
+  chunks = iter([b'NEXO_', b'TX1 '+json.dumps(row).encode()+b'\n{"status":"aborted"}\n'])
+  def read(fd, n):
+    if case == 'split':
+      return next(chunks)
+    if case == 'oversized':
+      return b'x'*n
+    return b'NEXO1 key\n' if case == 'handshake' else b'x'
+  monkeypatch.setattr(level5, 'select', SimpleNamespace(select=ready))
+  monkeypatch.setattr(level5, 'os', SimpleNamespace(read=read))
+  peer = SimpleNamespace(stdout=SimpleNamespace(fileno=lambda: 1))
+  if case == 'guard':
+    with pytest.raises(RuntimeError, match='Offroad lost'):
+      level5.home_reply_failure(peer, check, 5_000_000)
+    return
+  end = 0 if case == 'expired' else 50_000_000 if case == 'oversized' else 2_000_000
+  result = level5.home_reply_failure(peer, check, end)
+  assert result == (row if case == 'split' else None)
+  assert all(0 < v <= min(end*1e-9, .02) for v in waits)
+  assert now[0] <= min(end, 20_000_000) and len(waits) == (4 if case == 'truncated' else 2 if case == 'split' else int(case != 'expired'))
+
+
+@pytest.mark.parametrize('receipt', [False, True])
+def test_home_jetson_fault_crosses_worker_pipe(monkeypatch, receipt):
+  import socket
+  import time
+  from contextlib import nullcontext
+
+  for name in ('HOME_HUD', 'JETLINK_RENDERER'):
+    monkeypatch.setattr(level5, name, True)
+  monkeypatch.setattr(level5, 'SOAK_FRAMES', 9000)
+  worker = {}
+  exec(level5.bundle_source(level5.native_usb_source(tuned=True, stem=True, front_gpu=True, policy_gpu=True,
+                                                    bundle=True, middle=True, fused=True, soak=True, panel=True)), worker)
+  for name in ('COMMA', 'JETSON'):
+    monkeypatch.setattr(probe, name, '127.0.0.1')
+  monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 1)
+  monkeypatch.setattr(probe, 'guard', lambda: None)
+  monkeypatch.setattr(probe, 'require_usb_route', lambda _: None)
+  monkeypatch.setattr(level5, 'gadget_counts', dict)
+  monkeypatch.setattr(level5, 'home_sender_window', lambda status: nullcontext())
+  monkeypatch.setattr(level5, 'prepare_home_codec', lambda check: None)
+  monkeypatch.setattr(level5, 'warm_candidate', lambda *a, **kw: {'roundtrip_ms': [1]})
+  with ExitStack() as scope:
+    listener = scope.enter_context(socket.socket())
+    listener.bind(('127.0.0.1', 0))
+    listener.listen(8)
+    port = listener.getsockname()[1]
+    r, w = os.pipe()
+    peer = SimpleNamespace(stdout=scope.enter_context(os.fdopen(r, 'rb')))
+    scope.enter_context(os.fdopen(w, 'wb'))
+    worker['USB_READY'] = w
+    def announce(name, schedule=''):
+      os.write(w, f'NEXO1 {name} {port} {bytes(32).hex()}{schedule}\n'.encode())
+      return 'seed'
+    def reference(*a):
+      scores = [[24, 48, abs(i-4)+1, 1, abs(i-4)+2] for i in range(len(level5.ARM_SCHEDULES))]
+      announce('native_tuned', ' '+json.dumps(dict(scores=scores, rematch=[scores[0], scores[4]]), separators=(',', ':')))
+      return dict(recovery=dict(elapsed_ms={}))
+    def fail(link, *args, journal, **kwargs):
+      lane = SimpleNamespace(reply_lane=1, last_send=dict(failed=True, seq=9002 if receipt else 222, bytes_written=0,
+                             elapsed_s=.023592168, budget_s=.02, cpu_ns=23_587_978, late_stage='before_write'))
+      worker['home_reply_event'](lane, (b'session-key', b'tensor'), None)
+      os.write(w, b'{"status":"aborted"}\n')
+      if receipt:
+        return {}
+      link.fault_until_ns = time.perf_counter_ns()+250_000_000
+      journal.update(matched=222, in_flight=dict(frame=222))
+      raise ValueError('local connection reset')
+    announce('panel_seed')
+    monkeypatch.setattr(level5, 'panel_seed', lambda *a, **kw: announce('panel_reference'))
+    monkeypatch.setattr(level5, 'receive_home_reference', reference)
+    monkeypatch.setattr(level5, 'usb_stream', fail)
+    report = level5.usb_exchange(peer, None, 5, balanced=True, bridge=True, paired=True, spaced=True,
+                                 native=True, tuned=True, middle=True, soak=True, panel=True)
+    assert report['status'] == 'aborted' and not report['sample_20hz_exact'] and not level5.home_verdict(report)['passed']
+    assert 'session-key' not in json.dumps(report) and 'tensor' not in json.dumps(report)
+    if receipt:
+      assert report['phase'] == 'jetson_send' and report['jetson_write_failure']['frame'] == 9001
+    else:
+      current = report['partial']['current']
+      assert current['matched'] == current['in_flight']['frame'] == 222 and 'local connection reset' in report['error']
+      assert current['jetson_write_failure']['frame'] == 221 and current['jetson_write_failure']['wall_ns'] == 23_592_168
