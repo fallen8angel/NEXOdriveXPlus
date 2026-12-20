@@ -5457,7 +5457,7 @@ def test_soak_request_intake_timer_shares_reserve_quota(monkeypatch, receipt):
   assert link.rescue_count == link.silence_copies == 1
 
 
-@pytest.mark.parametrize('result', ['measured', 'missing', 'abort'])
+@pytest.mark.parametrize('result', ['measured', 'missing', 'abort', 'unverified', 'late'])
 def test_panel20_cli_and_shipping(monkeypatch, capsys, result):
   options = dict(tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True, soak=True, panel=True)
   with pytest.raises(ValueError, match='requires soak'):
@@ -5473,7 +5473,9 @@ def test_panel20_cli_and_shipping(monkeypatch, capsys, result):
     assert mode == level5.NATIVE_USB and kw == options
     if result == 'abort':
       raise RuntimeError('guard lost')
-    return dict(status='native_usb_measured', diagnostic_panel=dict(simultaneous_pass=result == 'measured'))
+    proof = {} if result == 'unverified' else {'recovery': {'before_700ms': result != 'late'}}
+    return dict(status='native_usb_measured', diagnostic_panel=dict(simultaneous_pass=result != 'missing'),
+                paths=dict(native_control=proof))
   monkeypatch.setattr(level5, 'client', trial)
   monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench', '--test-jetlink-panel20'])
   assert level5.main() == int(result != 'measured')
@@ -5898,3 +5900,154 @@ def test_panel_reserve_ack_is_independent(monkeypatch, panel, supported):
   assert client.quick_ack and client.ack_hints == 0
   assert client.reserve_ack_hints == (2 if supported and panel else 0)
   assert client.reserve_quick_ack is (supported or not panel)
+
+
+@pytest.mark.parametrize('conflict', [False, True])
+def test_panel_incomplete_duplicate_remains_authenticated(conflict):
+  import time
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  with ExitStack() as stack:
+    a, b, c, d, src, dst = [Link(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    tag = os.urandom(32)
+    rx = level5.PairedUSB((b, d), 1, eager=True)
+    rx.three_way = True
+    level5.usb_send(a, tag+b'pair\0', Msg.INFER_REQ, 2, b'one')
+    level5.usb_send(src, tag+b'pair\1', Msg.INFER_REQ, 2, b'two' if conflict else b'one')
+    packet = dst.sock.recv(4096)
+    c.sock.sendall(packet[:1])
+    assert level5.usb_receive(rx, tag, Msg.INFER_REQ, 2, 3) == b'one'
+    assert rx.partial_deferred == 1 and rx.early_copies == 0 and 2 in rx.pending
+    assert not d.rx.available
+    c.sock.sendall(packet[1:])
+    if conflict:
+      with pytest.raises(ValueError, match='Conflicting'):
+        rx.drain_idle(tag, Msg.INFER_REQ, time.perf_counter_ns()+100_000_000)
+    else:
+      assert rx.drain_idle(tag, Msg.INFER_REQ, time.perf_counter_ns()+100_000_000) == 1
+      assert not rx.pending
+
+
+def test_panel_duplicate_padding_and_missing_hint(monkeypatch):
+  import struct
+  from openpilot.selfdrive.modeld.jetlink import protocol as wire
+  size = wire.PACKET_MULTIPLE - wire.HEADER_SIZE - 32
+  lane = SimpleNamespace(sock=None, rx=SimpleNamespace(available=0))
+  monkeypatch.setattr(level5.fcntl, 'ioctl', lambda *_: struct.pack('=i', wire.PACKET_MULTIPLE))
+  assert not level5.PairedUSB.duplicate_available(lane, size)
+  lane.rx.available = 1
+  assert level5.PairedUSB.duplicate_available(lane, size)
+  def unavailable(*_):
+    raise OSError
+  monkeypatch.setattr(level5.fcntl, 'ioctl', unavailable)
+  assert level5.PairedUSB.duplicate_available(lane, size)
+
+
+def test_panel_recovery_six_faults_and_cross_check():
+  import numpy as np
+  items = [np.full(2576, i, np.float16) for i in range(3)]
+  reference = [v.tobytes() for v in items]
+  calls = []
+  def replay(i, reset):
+    calls.append((i, reset))
+    return items[i]
+  row = level5.panel_recovery(items, replay)
+  assert calls == [(1, True), (2, False)] * 6
+  assert level5.verify_recovery(row, reference) == (max(row['elapsed_ms'].values()) < 700)
+  assert not level5.verify_recovery(dict(row, elapsed_ms=dict(row['elapsed_ms'], stale=700)), reference)
+  with pytest.raises(ValueError, match='reference drift'):
+    level5.verify_recovery(row, [reference[0], reference[0], reference[2]])
+  for bad in (dict(vehicle_fallback_verified=True), dict(deadline_ms=151), dict(cooldown_ms=0), dict(elapsed_ms={}),
+              dict(elapsed_ms=dict(row['elapsed_ms'], late=149.99)), dict(elapsed_ms=dict(row['elapsed_ms'], closed=float('inf')))):
+    with pytest.raises(ValueError, match='Invalid recovery'):
+      level5.verify_recovery(dict(row, **bad), reference)
+  with pytest.raises(ValueError, match='Indistinguishable'):
+    level5.panel_recovery(items[:1]*3, replay)
+
+
+def test_panel_recovery_requires_fresh_link_after_cooldown(monkeypatch):
+  state = dict(next_join=5., active=False, fault=True)
+  monkeypatch.setattr(level5.time, 'monotonic', lambda: 4.999)
+  assert level5.recovery_step(None, b'', 3, state, lambda seq, reset: (seq, reset)) == (3, False)
+  monkeypatch.setattr(level5.time, 'monotonic', lambda: 5.)
+  with pytest.raises(ValueError, match='fresh replay'):
+    level5.recovery_step(None, b'', 4, state, None)
+
+
+def test_panel_replay_checks_each_recomputed_output(spec):
+  import numpy as np
+  expected = [np.full(2576, i, np.float16) for i in range(3)]
+  frames = [bytes(level5.IMAGE_SIZE)]*3
+  history = []
+  def run(image, packed, queue):
+    history.append(queue)
+    return expected[(len(history)-1) % 3]
+  replay = level5.recovery_replay(spec, frames, expected, run)
+  for _ in range(2):
+    assert replay(1, True) is expected[1]
+    assert replay(2, False) is expected[2]
+  assert history[0] is history[2] and history[2] is not history[3]
+  bad = level5.recovery_replay(spec, frames, expected, lambda *_: expected[2])
+  with pytest.raises(ValueError, match='feedback drift'):
+    bad(1, True)
+
+
+@pytest.mark.parametrize('active', [False, True])
+@pytest.mark.parametrize('failure', ['timeout', 'stale', 'disconnect', 'fault_write_denied'])
+def test_existing_joining_model_failure_boundary(tmp_path, monkeypatch, active, failure):
+  """Execute NEXO's current run/reset code with a private fault path and no messaging, cameras or publications."""
+  import ast
+  import socket
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink import link
+  source = Path(link.__file__).with_name('model.py')
+  tree = ast.parse(source.read_text())
+  node = next(item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == 'JoiningModel')
+  clock = SimpleNamespace(monotonic=lambda: 101.)
+  fault = tmp_path / 'marker'
+  if failure == 'fault_write_denied':
+    fault.mkdir()
+  monkeypatch.setattr(link, 'FAULT', fault)
+  monkeypatch.setattr(link, 'time', clock)
+  scope = dict(np=np, time=clock, FAULT=fault, cloudlog=SimpleNamespace(warning=lambda *_: None))
+  exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), 'exec'), scope)
+  joined = scope['JoiningModel']
+  model = joined.__new__(joined)
+  calls = []
+  def small_run(*args):
+    calls.append(args)
+    return 'local'
+  model.sm = SimpleNamespace(update=lambda _: None)
+  model._write_status = lambda: None
+  model.small = SimpleNamespace(run=small_run, prev_desire=np.ones(1), npy={'state': np.ones(2)}, input_queues={})
+  model.small_runs = 3
+  model.active, model.frame, model.reset = active, 6, False
+  model.packed, model.prev_desire = np.zeros(1, np.float32), np.zeros(1, np.float32)
+  model.views = {k: np.zeros(1) for k in ('desire', 'traffic_convention', 'action_t')}
+  model.warp = lambda *_: np.zeros(2, np.uint8)
+  args = object(), object(), dict(desire_pulse=np.ones(1), traffic_convention=np.ones(1), action_t=np.ones(1)), False
+  with ExitStack() as stack:
+    a, b = [stack.enter_context(s) for s in socket.socketpair()]
+    model.client = client = link.Client.__new__(link.Client)
+    client.spec = SimpleNamespace(warped_shape=(2,), packed_nelem=1, output_nelem=1, output_nbytes=4)
+    client.sock, client.timeout = a, .03
+    client.reader = link.PacketReader(link.REPLY.size+4)
+    if failure == 'disconnect':
+      b.shutdown(socket.SHUT_WR)
+    elif failure != 'timeout':
+      link.send_parts(b, link.REPLY.pack(6, 1, 2, 3), np.ones(1, np.float32))
+    if active:
+      with pytest.raises(RuntimeError, match='forcing safe modeld restart') as exc:
+        model.run(*args)
+      assert isinstance(exc.value.__cause__, {'timeout': TimeoutError, 'disconnect': ConnectionError}.get(failure, ValueError))
+      assert not calls
+      assert not model.small.prev_desire.any() and not model.small.npy['state'].any()
+      assert link.fault_active() == (failure != 'fault_write_denied')
+    else:
+      assert model.run(*args) == 'local'
+      assert calls == [args]
+      assert model.small_runs == 4 and not link.fault_active() and model.small.npy['state'].all()
+    assert a.fileno() == -1 and model.client is None and not model.active and model.next_join == 106.
+    clock.monotonic = lambda: 106.
+    assert not link.fault_active()

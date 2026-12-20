@@ -3370,6 +3370,7 @@ class PairedUSB:
     require(gap_ms in (0, COPY_GAP_MS), 'Unsupported copy spacing')
     self.eager = eager
     self.early_copies = 0
+    self.partial_deferred = 0
     self.gap_ms = gap_ms
     self.links = links
     self.lane_start = self.lane_last = None
@@ -3644,6 +3645,19 @@ class PairedUSB:
         delay = self.LATE_CHECK_MS
       self.reply_due = (now+delay*.001, kind, seq, payload, delay)
 
+  @staticmethod
+  def duplicate_available(lane, payload_size):
+    """Only eagerly consume a redundant NCM copy when the whole expected frame is queued."""
+    import struct
+    from openpilot.selfdrive.modeld.jetlink import protocol as wire
+    size = wire.HEADER_SIZE + 32 + payload_size
+    try:
+      import termios
+      queued, = struct.unpack('=i', fcntl.ioctl(lane.sock, termios.FIONREAD, bytes(4)))
+      return queued + lane.rx.available >= size + int(size % wire.PACKET_MULTIPLE == 0)
+    except (AttributeError, ImportError, OSError, ValueError, struct.error):
+      return True  # Preserve the bounded receive path where the queue hint is unavailable.
+
   def paired_receive(self, secret, kind, seq, maximum, *, until=None, observations=None):
     from openpilot.tools.jetson.transport.base import LinkTimeout
     if seq == 1:
@@ -3747,6 +3761,10 @@ class PairedUSB:
         # Consume an already readable duplicate before a long compute interval. Never wait for readiness.
         other = 1-j
         if self.eager and self.next_rx[other] == seq and select.select([self.links[other].sock], [], [], 0)[0]:
+          if self.three_way and not self.duplicate_available(self.links[other], len(data)):
+            # Keep its pending digest. The idle drain, next request or final receipt must still verify it.
+            self.partial_deferred += 1
+            return data
           try:
             copy = usb_receive(self.links[other], secret + b'pair' + bytes([other]), kind, seq, maximum, timeout=.0008)
           except LinkTimeout:
@@ -3828,6 +3846,8 @@ class PairedUSB:
         result.update(rescue_bytes=self.rescue_bytes, reserve_retrans=tcp_retrans(self.reserve))
     if self.eager:
       result['early_copies'] = self.early_copies
+      if self.three_way:
+        result['partial_deferred'] = self.partial_deferred
     if self.lane_start is not None:
       totals = [a-b for a, b in zip(self.lane_last, self.lane_start, strict=True)]
       result.update(lane_retrans=totals, both_retrans_intervals=self.both_retrans, gap_ms=self.gap_ms)
@@ -5678,7 +5698,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       scheduled += lost*period
     if journal is not None:
       if count == SOAK_FRAMES and i % 600 == 0:
-        print(f"NEXO {'candidate' if candidate else 'reference'} {i}/{count} misses={misses} skipped={skipped}", file=sys.stderr, flush=True)
+        status = f'candidate {i}/{count} misses={misses} skipped={skipped}' if candidate else f'CPU reference {i}/{count} (accuracy only)'
+        print(f'NEXO {status}', file=sys.stderr, flush=True)
       journal.update(misses=misses, skipped=skipped)
       journal['steady_ns'].append((trace[-1][5], service))
       journal['service_over_50ms'] += int(service > period)
@@ -5821,6 +5842,9 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
         if tuned:
           proof = result['paths']['native_tuned']['screen']
           require(all(selection[k] == proof[k] for k in ('scores', 'rematch', 'schedule_index')), 'Changed schedule evidence')
+        if panel:
+          evidence = result['paths']['native_control'].get('recovery')
+          evidence['before_700ms'] = verify_recovery(evidence, reference)
         return verify_native_usb(result, timings, folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu,
                                  policy_gpu=policy_gpu, front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak, panel=panel)
       return verify_usb(result, timings, balanced=balanced, bridge=bridge, paired=paired, spaced=spaced)
@@ -7749,6 +7773,118 @@ def jetlink_stem(prefix, samples, progress, *, front=None):
                           front_checks=count*(len(stages)-1))
 
 
+def recovery_step(link, secret, seq, state, local):
+  """Detached replay only. Quarantine a failed stream before resetting and running the same input."""
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport.base import LinkError, LinkTimeout
+  if time.monotonic() < state['next_join']:
+    return local(seq, False)
+  require(link is not None, 'No fresh replay connection')
+  try:
+    data = usb_receive(link, secret, Msg.INFER_RESP, seq, 5164, timeout=.15)
+    bridge_values(data)
+  except (LinkError, ValueError) as exc:
+    link.close()
+    if not state['active']:
+      raise
+    state.update(active=False, fault=True, next_join=time.monotonic()+5,
+                 reason='timeout' if isinstance(exc, LinkTimeout) else 'disconnect' if isinstance(exc, LinkError) else str(exc))
+    return local(seq, True)
+  state['active'] = True
+  return data[12:]
+
+
+def recovery_replay(spec, frames, expected, reference):
+  """Bounded restart from the beginning of this three-frame fixture, never feed reference outputs."""
+  import numpy as np
+  from jetlink.queues import PolicyQueues
+  queue = hidden = None
+  def replay(i, reset):
+    nonlocal queue, hidden
+    require((i, reset) in ((1, True), (2, False)), 'Unexpected recovery frame')
+    if reset:
+      queue = PolicyQueues(spec)
+      hidden = np.zeros(512, np.float32)
+    for frame in range(0 if reset else i, i+1):
+      image = np.frombuffer(frames[frame], np.uint8).reshape(spec.warped_shape)
+      value = reference(image, usb_controls(frame, hidden), queue)
+      require(value.tobytes() == expected[frame].tobytes(), 'Recovery feedback drift')
+      hidden = value[spec.output_slices['hidden_state']]
+    return value
+  return replay
+
+
+def panel_recovery(expected, replay):
+  """Use isolated Jetson sockets and the already open original ORT session, never a vehicle publisher."""
+  import socket
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport.base import LinkError
+  faults = {'late': 'timeout', 'closed': 'disconnect', 'stale': 'Invalid bench sequence or length',
+            'short': 'Invalid bridge reply', 'nan': 'Invalid bridge values', 'auth': 'Invalid bench authentication'}
+  timings = {}
+  digest = hashlib.sha256()
+  require(len(expected) >= 3, 'Missing recovery inputs')
+  first, current, following = [v.tobytes() for v in expected[:3]]
+  require(len({first, current, following}) == 3, 'Indistinguishable recovery inputs')
+  for case, reason in faults.items():
+    state = dict(active=False, fault=False, next_join=0.)
+    secret = os.urandom(32)
+    left, right = socket.socketpair()
+    with left, right:
+      client, peer = Link(left), Link(right)
+      usb_send(peer, secret, Msg.INFER_RESP, 1, bridge_reply(expected[0], 1, 0))
+      require(recovery_step(client, secret, 1, state, None) == first and state['active'], 'Recovery activation failed')
+      packet = bridge_reply(expected[1], 1, 0)
+      if case == 'closed':
+        peer.close()
+      elif case != 'late':
+        payload = packet
+        if case == 'short':
+          payload = packet[:-1]
+        if case == 'nan':
+          payload = packet[:-2]+bytes((0, 126))
+        usb_send(peer, b'wrong' if case == 'auth' else secret, Msg.INFER_RESP, 1 if case == 'stale' else 2, payload)
+      calls = []
+      def fallback(seq, reset, state=state, left=left, calls=calls):
+        require(state['fault'] and not state['active'] and left.fileno() == -1, 'Unsafe recovery order')
+        calls.append((seq, reset))
+        return replay(seq-1, reset).tobytes()
+      started = time.monotonic()
+      result = recovery_step(client, secret, 2, state, fallback)
+      finished = time.monotonic()
+      require(state.get('reason') == reason and result == current, 'Wrong recovery result')
+      require(started+5 <= state['next_join'] <= finished+5 and finished < state['next_join'], 'Invalid recovery cooldown')
+      require(recovery_step(None, secret, 3, state, fallback) == following and calls == [(2, True), (3, False)],
+              'Recovery cooldown or feedback drift')
+      digest.update(result)
+      timings[case] = round((finished-started)*1e3, 6)
+      if case == 'late':
+        # Simulate the delayed producer only after measuring the recovery, outside the timed USB run.
+        time.sleep(max(0., started+.7-time.monotonic()))
+        try:
+          usb_send(peer, secret, Msg.INFER_RESP, 2, packet, timeout=.05)
+        except LinkError:
+          pass
+        else:
+          raise ValueError('Expired response accepted')
+  return dict(scope='jetson_cpu_socketpair', deadline_ms=150, cooldown_ms=5000, delayed_ms=700,
+              elapsed_ms=timings, same_frame_sha256=digest.hexdigest(), vehicle_fallback_verified=False)
+
+
+def verify_recovery(row, reference):
+  require(isinstance(row, dict) and row.get('scope') == 'jetson_cpu_socketpair'
+          and row.get('vehicle_fallback_verified') is False and row.get('deadline_ms') == 150
+          and row.get('cooldown_ms') == 5000 and row.get('delayed_ms') == 700, 'Invalid recovery scope')
+  times = row.get('elapsed_ms')
+  require(isinstance(times, dict) and set(times) == {'late', 'closed', 'stale', 'short', 'nan', 'auth'}
+          and all(valid_peak(v) and 0 < v < 5000 for v in times.values()) and times['late'] >= 150,
+          'Invalid recovery times')
+  require(len(reference) >= 3 and len(reference[1]) == 5152
+          and row.get('same_frame_sha256') == hashlib.sha256(reference[1]*len(times)).hexdigest(), 'Recovery reference drift')
+  return max(times.values()) < 700
+
+
 def native_usb_trial(release, progress):
   from contextlib import ExitStack
   from jetlink.queues import PolicyQueues
@@ -7803,12 +7939,18 @@ def native_usb_trial(release, progress):
     with ExitStack() as stack:
       ref, = cpu_references(stack, original, None, progress)
       queue = PolicyQueues(spec)
-      def reference(image, packed):
-        feeds = queue.step(image, packed)
+      def reference(image, packed, history=queue):
+        feeds = history.step(image, packed)
         for name in IMAGES:
           feeds[name] = feeds[name].astype(np.uint8)
         return snapshot(ref.run(feeds))
       expected = exchange(NATIVE_PATHS[0], reference)
+      if JETLINK_PANEL:
+        # Rebuild the independent queue from frame zero. Never substitute a saved output for inference.
+        progress['phase'] = 'isolated_recovery'
+        replay = recovery_replay(spec, frames, expected, reference)
+        records[NATIVE_PATHS[0]]['recovery'] = panel_recovery(expected, replay)
+        del replay
     del reference
     if tuned:
       progress['phase'] = 'vision_constants'
@@ -8004,7 +8146,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions += (HudWindow, send_intake)
   if panel:
     preamble += 'JETLINK_PANEL = True\n'
-    functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud)
+    functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, recovery_step, recovery_replay, panel_recovery, bridge_values)
   if fused:
     preamble += 'JETLINK_FUSED = True\n'
     functions += (late_transitions, split_receive)
@@ -8243,6 +8385,9 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
       if panel:
         data = timings['native_tuned']
         verify_panel_observations(data)
+        for side in (paths['native_tuned']['request_pair'], data['response_pair']):
+          require(type(side.get('partial_deferred')) is int and 0 <= side['partial_deferred'] <= count-side['early_copies'],
+                  'Invalid deferred copy count')
         first_stages = paths['native_tuned']['screen'].get('first_stages_ms')
         require(isinstance(first_stages, list) and len(first_stages) == 4 and all(valid_peak(v) for v in first_stages)
                 and sum(first_stages) <= data['trace']['first']['service_ms']+.000003, 'Invalid first stage timing')
@@ -8577,6 +8722,7 @@ def main():
                       hud_concurrency_verified=report.get('soak', {}).get('simultaneous_pass') is True)
         if args.test_jetlink_panel20:
           trial = 'jetlink_panel20'
+          report['vehicle_fallback_verified'] = False
           report.update(diagnostic_only=True, intake_after_send_ms=10, intake_latest_ms=20,
                         request_gap_ms=dict(native_control=COPY_GAP_MS, native_tuned=0),
                         candidate_ack_check_ms=COPY_GAP_MS+RESCUE_WAIT_MS, panel_before_fixed=True)
@@ -8617,7 +8763,8 @@ def main():
               HEADS: 'heads_measured', L2: 'l2_measured', HYBRID: 'hybrid_measured',
               TRACE: 'policy_measured', True: 'precision_measured', False: 'synthetic_passed'}[compare]
   if args.test_jetlink_panel20:
-    return int(report['status'] != expected or report.get('diagnostic_panel', {}).get('simultaneous_pass') is not True)
+    return int(report['status'] != expected or report.get('diagnostic_panel', {}).get('simultaneous_pass') is not True
+               or report.get('paths', {}).get('native_control', {}).get('recovery', {}).get('before_700ms') is not True)
   if args.test_jetlink_soak and not report['hud_concurrency_verified']:
     return 1
   return int(report['status'] != expected)
