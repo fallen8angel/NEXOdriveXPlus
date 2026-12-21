@@ -162,3 +162,83 @@ def test_verify_exact_mount_id(tmp_path, monkeypatch, value):
   else:
     with pytest.raises(RuntimeError):
       hook._mount_id()
+
+
+@pytest.fixture
+def agnos(gadget, monkeypatch):
+  g = gadget
+  g.config = g.config.rename(g.config.with_name('c.1'))
+  g.link = g.config / 'ffs.nexo-ai'
+  ncm = g.g1 / 'functions' / 'ncm.usb0'
+  (g.config / ncm.name).unlink()
+  ncm = ncm.rename(ncm.with_name('ncm.0'))
+  (g.config / ncm.name).symlink_to(ncm)
+  for name, value in (('idVendor', '0x04d8'), ('idProduct', '0x1234')):
+    (g.g1 / name).write_text(value)
+  monkeypatch.setattr(hook, '_ALIAS', g.g1)
+  g.profile = dict(setup='18.4', version='18.4', bind_sequence='set_adb_after_adbd')
+  monkeypatch.setattr(level5, 'agnos_profile', lambda: g.profile)
+  probe = level5.bulk_gadget
+  monkeypatch.setattr(level5, 'bulk_gadget', lambda: probe(g.g1, g.mount, g.mounts, g.controllers))
+  return g
+
+
+@pytest.mark.parametrize('version', ['18.4', '20.8'])
+@pytest.mark.parametrize('fault', ['none', 'wrong_interface', 'not_ready', 'wrong_mount', 'replace_ncm', 'invalid'])
+def test_agnos_retains_control_endpoint(agnos, version, fault, monkeypatch):
+  g = agnos
+  if version == '20.8':
+    g.profile.update(setup=version, version=version, bind_sequence='adbd_restart')
+  owner = hook.prepare_agnos_before_bind(disconnected_bench=True, exclusive_owner=True)
+  assert g.link.is_symlink() and g.calls == ['/bin/mount'] and not g.bind.read_text()
+  g.bind.write_text('a600000.dwc3')
+  calls = []
+  def ioctl(fd, command, interface):
+    calls.append((fd, command, interface))
+    return 1 if fault == 'wrong_interface' else 0
+  monkeypatch.setattr(hook.fcntl, 'ioctl', ioctl)
+  if fault == 'wrong_mount':
+    g.mount_id += 1
+  if fault == 'not_ready':
+    (g.controllers / 'a600000.dwc3' / 'state').write_text('suspended')
+  if fault == 'replace_ncm':
+    old = g.config / 'ncm.0'
+    old.rename(g.config.parent / 'prior')
+    old.symlink_to(g.g1 / 'functions' / 'ncm.0')
+  if fault == 'none':
+    assert owner.confirm_agnos(3) == dict(profile=version, interface=3, mapped=True)
+  else:
+    with pytest.raises((RuntimeError, ValueError)):
+      owner.confirm_agnos(True if fault == 'invalid' else 3)
+  assert calls == ([(owner.ep0, 0x6780, 3)] if fault in ('none', 'wrong_interface') else [])
+  with pytest.raises(RuntimeError, match='bound'):
+    owner.release_after_unbind()
+  assert owner.ep0 is not None and g.bind.read_text() == 'a600000.dwc3'
+  if fault == 'wrong_mount':
+    g.mount_id -= 1
+  g.bind.write_text('')
+  owner.release_after_unbind()
+  assert g.calls == ['/bin/mount', '/bin/umount']
+  assert (g.config / 'ncm.0').is_symlink() and (g.config / 'ffs.adb').is_symlink()
+  with pytest.raises(RuntimeError, match='prepared'):
+    owner.confirm_agnos(3)
+
+
+@pytest.mark.parametrize('fault', ['version', 'layout', 'alias', 'identity', 'unknown', 'live'])
+def test_agnos_unknown_owner_does_not_touch_gadget(agnos, fault, monkeypatch):
+  g = agnos
+  if fault == 'version':
+    g.profile.update(version='unknown')
+  if fault == 'unknown':
+    g.profile.update(bind_sequence='unknown')
+  if fault == 'layout':
+    (g.config / 'ffs.adb').rename(g.config / 'adb')
+  if fault == 'alias':
+    monkeypatch.setattr(hook, '_ALIAS', g.config)
+  if fault == 'identity':
+    (g.g1 / 'idProduct').write_text('0x0001')
+  if fault == 'live':
+    g.bind.write_text('a600000.dwc3')
+  with pytest.raises(RuntimeError):
+    hook.prepare_agnos_before_bind(disconnected_bench=True, exclusive_owner=True)
+  assert g.calls == [] and not g.function.exists() and not g.link.is_symlink()

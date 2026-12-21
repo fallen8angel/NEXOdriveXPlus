@@ -6551,7 +6551,8 @@ def test_panel_overlap_every_row_boundary(direct):
 
 
 @pytest.mark.parametrize('case', ['ok', 'missing', 'order', 'fast', 'duplicate', 'wall', 'cpu', 'queue', 'arrival', 'finish',
-                                  'guard_sum', 'guard_bool', 'guard_missing', 'wake_sum', 'wake_bool', 'wake_missing'])
+                                  'guard_sum', 'guard_bool', 'guard_missing', 'wake_sum', 'wake_bool', 'wake_missing',
+                                  'split_sum', 'split_bool', 'split_missing'])
 def test_panel_tight_slots(case):
   import numpy as np
   times = [49_000_000, 44_999_999, 45_000_000, 48_000_000, 50_000_000, 47_000_000]
@@ -6569,6 +6570,13 @@ def test_panel_tight_slots(case):
   split = rows[0]['runqueue_split']
   split.update(idle_to_send_ns=5, idle_through_guard_ns=3, guard_to_send_ns=2)
   split.update(idle_to_wake_ns=2, wake_to_guard_ns=1)
+  split.update(wait_entry_late_ns=0, final_wake_late_ns=rows[0]['wake_ns'])
+  if case == 'split_sum':
+    split['wait_entry_late_ns'] = 1
+  if case == 'split_bool':
+    split['wait_entry_late_ns'] = False
+  if case == 'split_missing':
+    del split['final_wake_late_ns']
   if case == 'wake_sum':
     split.update(idle_to_wake_ns=3)
   if case == 'wake_bool':
@@ -6807,7 +6815,8 @@ def test_panel_home_draw_only(monkeypatch):
   assert evidence['speed'] > 0 and any(frame.left_signal for frame in scenes)
 
 
-@pytest.mark.parametrize('fault', ['ok', 'sequence', 'wrong_source', 'stuck', 'encode', 'range', 'late', 'peak', 'write', 'empty', 'drift', 'missing'])
+@pytest.mark.parametrize('fault', ['ok', 'sequence', 'wrong_source', 'stuck', 'encode', 'range', 'late', 'peak', 'write', 'empty',
+                                   'drift', 'missing', 'cpu', 'cpu_report', 'old_size'])
 def test_panel_home_scene_receipts(monkeypatch, fault):
   import socket
   import struct
@@ -6822,11 +6831,12 @@ def test_panel_home_scene_receipts(monkeypatch, fault):
       at = clock.start + i*50_000_000
       receipt = struct.pack('!QQQQ', at, at+20_000_000, 0, 9_000_000)
       if fault != 'wrong_source':
-        receipt += struct.pack('!QIIQI', at+(25_000_000 if fault == 'encode' else 12_000_000),
+        receipt += struct.pack('!QIIQII', at+(25_000_000 if fault == 'encode' else 12_000_000),
                                1 if fault == 'sequence' else i+1, 5000 if fault == 'stuck' else 5000+i,
-                               8_000_001 if fault == 'write' else 5_000_000+i, 0 if fault == 'empty' else 23400+i)
-      write.send(receipt)
-    if fault in ('sequence', 'wrong_source', 'encode', 'write', 'empty'):
+                               8_000_001 if fault == 'write' else 5_000_000+i, 0 if fault == 'empty' else 23400+i,
+                               9_000_000 if fault == 'cpu' else 300000+i)
+      write.send(receipt[:-4] if fault == 'old_size' else receipt)
+    if fault in ('sequence', 'wrong_source', 'encode', 'write', 'empty', 'cpu', 'old_size'):
       with pytest.raises(ValueError):
         clock.check()
       return
@@ -6834,8 +6844,10 @@ def test_panel_home_scene_receipts(monkeypatch, fault):
     row = clock.summary()
     assert row['source'] == 'cluster_sim_drive' and row['peak_output_ns'] == 8_000_000
     assert row['peak_encode_wait_ns'] == 12_000_000 and row['late_total'] == 0
-    assert row['worst_scene_write'] == dict(send_ns=5_000_001, send_bytes=23401)
+    assert row['worst_scene_write'] == dict(send_ns=5_000_001, send_bytes=23401, output_cpu_ns=300001)
     assert row['peak_send_ns'] == 5_000_001
+    if fault == 'cpu_report':
+      row['worst_scene_write']['output_cpu_ns'] = True
     if fault == 'drift':
       row['peak_send_ns'] = 5_000_000
     if fault == 'missing':

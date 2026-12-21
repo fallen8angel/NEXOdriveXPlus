@@ -3470,3 +3470,52 @@ Jetlink MIT 고지 `openpilot/tools/jetson/LICENSE.jetlink`가 원본과 동일�
 (`2186c1120213f8760cf2eab22e113f70eea44c16`). 가젯 교체, 자동 ADB 인계, UDC 재연결은 이식하지 않았습니다.
 보조 기준은 countpia-a/openpilot `carrot-wip`의 `24b59d2c87490718f139d58973ed8294d743b3ab`와
 ajouatom/carrot-jetson `main`의 `d0dc96fa32410403dfb2fefff3e2909c11ec109b`입니다.
+
+### AGNOS 부팅 순서와 분리 시험대의 전용 인터페이스
+
+기준 `fa37eb0232445a04f47f7c58566a134fd0f0079d`의 실기 로그는 같은 결과 두 벌을 한 번만 집계했습니다.
+가젯은 SuperSpeed 상태였고 `ncm.0`과 `ffs.adb`만 연결되어 있었습니다. AI는 NCM TCP를 사용했습니다.
+usb0과 7000번 수신 소켓은 시작과 종료 시점에 같았습니다. 중간 시간의 HTTP 가용성은 측정하지 않았습니다.
+
+- 원본 9,001개 일치, 첫 프레임 47.493103ms, 정상 구간 P99 38.542398ms입니다.
+  497번은 50.404634ms로 한 슬롯을 놓쳤습니다. 기상 지연 20.909755ms 중 실행 대기 계측 구간이 겹칩니다.
+  실행 대기 20.704011ms를 합산해서는 안 됩니다. 요청 쓰기 0.921509ms와 원격 처리 19.684068ms는
+  교환 26.864558ms에 포함됩니다. 어느 프로세스가 CPU를 점유했는지는 알 수 없습니다.
+- 모의 HUD는 평균 20.0003fps로 기록됐으나 8,586번의 렌더링 25.678728ms, 인코딩 대기 5.341736ms,
+  출력 24.249979ms 합계가 55.270443ms였습니다. 이 중 패널 전송이 24.058806ms입니다.
+  7종 복귀는 Jetson CPU 소켓 모의 시험에서 확인했습니다. 동시 판정은 실패했습니다.
+
+`commaai/agnos-builder`의 다음 두 커밋에서 구성 파일을 읽기 전용으로 비교했습니다.
+원본 OS 스크립트 및 서비스 코드는 가져오지 않았습니다.
+
+| 버전 및 커밋 | 대조한 소스 | 원래 관리자가 연결하는 순서 |
+|---|---|---|
+| 18.4 · `c58d12b539d863edcec0f2daabda43604d7d9b38` | `userspace/usr/comma/set_adb.sh`와 `userspace/files/` 아래 두 서비스 | setup 후 adbd를 시작하고 스크립트가 UDC에 연결 |
+| 20.8 · `65b6cbf5e23514a2fed1c1ee79687364fda1e150` | `userspace/root/usr/comma/set_adb.sh`와 `userspace/root/usr/lib/systemd/system/` 아래 두 서비스 | setup 후 재시작되는 adbd가 연결 |
+
+`launch_env.sh`는 18.4를 지정합니다. 이것만으로 설치 버전은 알 수 없습니다. 새 `agnos` 항목은
+`/VERSION`과 set_adb.sh, adb-param-watcher.service, adbd.service의 일치 여부를 구분합니다.
+파일 내용은 전송하지 않습니다. 단위 파일 대조만으로 서비스의 실제 실행 상태나 override 적용 여부는 알 수 없습니다.
+
+분리 시험대의 **기존 상주 관리자**만 setup 직후, adbd 시작 전 독점 구간에서
+`bulk_prebind.prepare_agnos_before_bind(disconnected_bench=True, exclusive_owner=True)`를 사용합니다.
+버전, 구성 파일, 가젯 별칭, VID/PID, NCM과 ADB 구성이 확인되어야 합니다. 기존 관리자가 ep0를 보유한 채
+원래 절차로 최초 연결을 마치면 Jetson 측에서 확인한 인터페이스 번호를 `owner.confirm_agnos(interface)`에
+전달해 같은 ep0의 로컬 0번 인터페이스인지 확인할 수 있습니다. 제어 엔드포인트는 상주 관리자 소유입니다.
+확인 실패 시에도 기존 관리자가 정상적으로 연결을 종료하기 전에는 닫지 않습니다. 종료 후에만
+`owner.release_after_unbind()`를 사용합니다. 이 저장소의 검사 명령은 부팅 관리자를 설치하거나 호출하지 않습니다.
+이미 연결된 장치에서 설정 스크립트를 재실행하거나 ADB를 전환하지 마십시오.
+
+당근 원본 `ajouatom/openpilot`의 `carrot-wip` 커밋 `51cfacd933742babe149fa453fa8396f95d38216`에서
+앞서 기록한 setup_gadget.sh, setup_mobile.sh, ffs.py, usbbulk.py의 Git blob 및 기존 Jetlink MIT 고지가 동일함을 확인했습니다.
+`transport/ffs.py`의 전송 중 신호 차단을 전용 I/O 스레드에만 적용합니다. 제어 스레드의 신호,
+UDC, 커널 및 운영 우선순위 설정은 변경하지 않습니다. 전용 Bulk의 요청 배정, 쓰기, 읽기, 완료 처리와
+기상 지연을 따로 기록합니다. 서비스 시간은 교환 시간과 겹칩니다. NCM 경로에서도 마지막 3ms를
+분리해 대기하고 원래 절대 시각 및 50ms 판정을 유지합니다. SIM HUD는 정렬된 464·480폭의 읽기 버퍼를
+동기 쓰기가 끝날 때까지 빌려 쓰고 462폭의 패딩은 제거합니다. 최악 장면의 출력 스레드 CPU 시간을 함께 기록합니다.
+
+`home_bench.sh`는 검사 대상의 전체 커밋과 전송 옵션을 받아 같은 Git 객체에서 추출한 파일을 검증합니다.
+`--require-home-bulk`는 전용 인터페이스가 없으면 SSH 전에 중단합니다. `--prefer-home-bulk`는
+미구성 시 NCM으로 검사하며 Bulk 실증으로 집계하지 않습니다. 전용 인터페이스 선택 후 실패하면 NCM으로 바꾸지 않습니다.
+검사 합격과 전용 Bulk 실증은 각각 `home_bench.passed`와 `ai_path_measured == "ffs_bulk"`로 확인하십시오.
+실차 복귀와 운영 배포는 승인하지 않습니다.

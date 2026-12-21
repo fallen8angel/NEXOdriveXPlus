@@ -204,10 +204,11 @@ def test_unusable_bulk_session_never_retries(monkeypatch, fault):
   assert closed.wait(1) and calls == [1]
 
 
-@pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage'])
+@pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch', 'partial', 'wake'])
 def test_bulk_evidence_cannot_mask_misses(fault):
   def event(i):
-    return dict(frame=i, wake_ns=100, guard_ns=100, pack_ns=100, exchange_ns=9_999_700, service_ns=1_000_000, total_ns=10_000_000)
+    return dict(frame=i, wake_ns=100, guard_ns=100, pack_ns=100, exchange_ns=9_999_700, service_ns=1_000_000, total_ns=10_000_000,
+                wait_entry_late_ns=20, final_wake_late_ns=80, dispatch_ns=200, write_ns=500_000, read_ns=9_499_000, finish_ns=500)
   sha = 'a'*64
   control = dict(image_sha256=sha, output_sha256=sha)
   path = dict(control, bulk=dict(interface=3, frames=9001), service_ms=[1.0]*3)
@@ -230,6 +231,12 @@ def test_bulk_evidence_cannot_mask_misses(fault):
     data['response_pair'] = {}
   if fault == 'peak':
     data['worst_ms']['total'] = 51.
+  if fault == 'dispatch':
+    data['trace']['first']['dispatch_ns'] += 1
+  if fault == 'partial':
+    del data['trace']['first']['read_ns']
+  if fault == 'wake':
+    data['trace']['worst']['final_wake_late_ns'] = 100
   if fault == 'stage':
     data['trace']['worst']['wake_ns'] = 200
   with pytest.raises(ValueError):
@@ -696,3 +703,77 @@ def test_close_on_each_lane(monkeypatch, index, blocking):
       lanes[index].recv(timeout=.1)
     evidence = bench.home_tcp_close(SimpleNamespace(links=lanes[:2], reserve=lanes[2]))
     assert [r['eof'] for r in evidence] == [i == index for i in range(3)]
+
+
+@pytest.mark.parametrize('width', [464, 480])
+@pytest.mark.parametrize('outcome', ['ok', 'short', 'failure'])
+def test_aligned_nv12_borrow_only_inside_encoder(width, outcome):
+  pixels = bytearray(width*2880-int(outcome == 'short'))
+  alive = []
+  class UI:
+    @contextmanager
+    def render_to_nv12_buffer(self, state, *layout, flip_x):
+      assert layout == (width, 1920, width, 1920, 960, width*1920, width*2880) and flip_x
+      alive.append(True)
+      try:
+        yield pixels
+      finally:
+        alive.pop()
+  bench.home_nv12_capture(UI, SimpleNamespace(guarded_capture=lambda f, _: f))
+  manager = UI().render_to_rgba_buffer(None, portrait_upload=True, output_width=width, output_height=1920, flip_x=False)
+  if outcome == 'short':
+    with pytest.raises(ValueError, match='packed SIM'), manager:
+      pytest.fail('short frame reached encoder')
+  else:
+    with ExitStack() as stack:
+      if outcome == 'failure':
+        stack.enter_context(pytest.raises(OSError))
+      with manager as (raw, w, h):
+        assert alive and raw.readonly and raw.obj is pixels and raw.nbytes == w*h*3//2
+        if outcome == 'failure':
+          raise OSError('pipe')
+    with pytest.raises(ValueError):
+      raw.tobytes()
+  assert not alive
+
+
+@pytest.mark.parametrize('late', [0, 2_000_000, 20_909_755])
+def test_home_wakes_without_moving_slot(monkeypatch, late):
+  now = [0]
+  def wait(*args):
+    timeout = round(args[3]*1e9)
+    assert timeout == 47_000_000
+    now[0] += timeout+late
+    return [], [], []
+  monkeypatch.setattr(bench, 'HOME_HUD', True)
+  monkeypatch.setattr(bench.select, 'select', wait)
+  monkeypatch.setattr(bench.time, 'perf_counter_ns', lambda: now[0])
+  monkeypatch.setattr(bench.time, 'sleep', lambda left: now.__setitem__(0, now[0]+round(left*1e9)))
+  reserve = SimpleNamespace(sock=object())
+  link = SimpleNamespace(reply_count=0, receipts=0, reserve=reserve, links=[], pending={})
+  assert bench.home_idle(link, None, None, 50_000_000, 0, {}) == (0, 0, 0)
+  bench.home_wait(50_000_000)
+  assert now[0] == max(50_000_000, 47_000_000+late) and not reserve.idle_probe
+
+
+def test_bulk_signals_only_blocked_in_endpoint_worker():
+  import signal
+  def current():
+    return signal.pthread_sigmask(signal.SIG_BLOCK, [])
+  before = current()
+  seen = []
+  @contextmanager
+  def opener(ids):
+    seen.append(current())
+    raise OSError('failed open')
+    yield
+  with pytest.raises(RuntimeError, match='failed open'), bench.bulk_io((1, 1), bytes(32), opener) as exchange:
+    exchange(1, b'packet', time.perf_counter_ns()+500_000_000)
+  assert len(seen) == 1 and signal.SIGUSR2 in seen[0] and current() == before
+
+
+def test_unknown_agnos_never_runs_installed_setup(tmp_path):
+  files(tmp_path, VERSION='18.4')
+  files(tmp_path / 'usr/comma', **{'set_adb.sh': 'private unrecognized bytes'})
+  result = bench.agnos_profile(tmp_path)
+  assert result == dict(version='18.4', setup='different', watcher='unavailable', adbd='unavailable', bind_sequence='unknown')
