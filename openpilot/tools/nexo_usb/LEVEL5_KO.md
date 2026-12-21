@@ -3647,3 +3647,37 @@ p99 38.252398ms, 7,043번 53.165854ms로 1회 초과 및 1슬롯 누락입니다
   종료 코드 1, 대기 중인 감시 경로, 실행 프로세스와 예약 작업 부재를 요구합니다.
   준비 중 실행 ID가 달라지거나 이외 오류가 있으면 중단합니다. ADB를 다시 켜면 새 실행 ID를 요구합니다.
   Offroad, USB 분리, 기존 서비스 해시, 연결 뒤 usb0과 실제 Bulk 증명 기준은 유지합니다.
+
+## AGNOS 18.4에서 인터페이스 3만 점유하는 분리 시험
+
+실기 `0d54af1a6984ed3cf0f9ee579adba52ad5777686`에서 이전의 ADB 종료 기록 검사와 NCM 연결을 통과했습니다.
+콤마4에 전용 인터페이스 3이 매핑됐고 usb0 인덱스 18, 7000번 수신 소켓 69448이 검사 전후에 같았습니다.
+자동 인계 때 FETCH_HEAD는 NEXO `fd2873d0`로 바뀌었습니다. 이전 실행기는 이 참조로 연구 커밋의 조상을
+다시 검사하다가 안내 없이 종료될 수 있었습니다. 두 실행기는 origin의 연구 브랜치를 우선 확인하고, 해당
+원격 추적 참조가 없는 단일 브랜치 환경에서만 FETCH_HEAD를 확인합니다. 고정 커밋과 파일 검증은 유지합니다.
+
+연결 상태에서 다시 시작한 검사는 panel_seed의 bulk_challenge에서 LinkError로 종료됐습니다. Jetson의
+`04d8:1234` usbfs 노드는 0664, 소유자와 그룹은 root, 검사 계정의 읽기·쓰기 확인은 실패했습니다.
+libusb로 직접 열 수 없는 조건입니다. 당시 Jetson 예외 번호는 남아 있지 않습니다. 이제 Jetson이
+AI 인터페이스를 열고 점유한 후 제어 채널을 알립니다. 그 전에 실패하면 bulk_host_open으로 보고합니다.
+점유 성공, 인증 왕복 성공, 9,001회 전체 통과는 각각 별도로 확인합니다.
+
+- 당근 원본 `ajouatom/openpilot`의 `carrot-wip` 커밋 `f2924293ea019c41c49ae1fa6e6943dbab6e6451`에서
+  `tools/jetlink/install_server.sh` (Git 객체 `7b26e53c75fb6ae1d2f2d97bb049cace540c8cf5`)의 udev 설정은
+  전용 장치 1209:0001용입니다. `third_party/jetlink/jetlink/transport/usbbulk.py`
+  (`bccd1de3777188ec18f4a4efa4126806c9ae9375`)의 libusb 인터페이스 점유 방식과 기존 XPlus
+  UsbBulkTransport를 유지합니다. 새 외부 코드 복사는 없으며 기존 Jetlink MIT 고지를 유지합니다.
+- 차량과 분리된 Offroad 시험대에서만 사용합니다. 이미 매핑된 상태에서는 고정 커밋에서 검증한
+  `home_bench.sh`에 커밋 SHA, `--require-home-bulk --jetson-ai-fd`를 전달합니다. 처음부터 분리 상태인 경우에만
+  `home_session.sh`에 SHA, `--arm-and-test-disconnected --jetson-ai-fd`를 전달할 수 있습니다.
+  이 추가 옵션이 없으면 기존 계정의 직접 열기 방식만 사용합니다. 보호된 Jetson 시스템의 sudo 정책은 변경하지 않습니다.
+- 명시적으로 선택한 경우 인증 왕복과 본 검사에 각각 한 번, Jetson에서 `sudo -n /usr/bin/python3 -I -S -B`로
+  표준 라이브러리만 사용하는 임시 도우미를 실행합니다. NCM과 같은 장치의 속도·식별자·활성 구성 1·전용
+  인터페이스 3·양방향 엔드포인트·장치 번호를 확인합니다. Linux usbfs의 `USBDEVFS_DROP_PRIVILEGES`로
+  이 파일 기술자의 인터페이스 점유 범위를 비트 3으로 제한한 뒤 익명 소켓으로 전달합니다. 이 제한은
+  USB 제어 요청 전반을 격리하는 샌드박스가 아닙니다. 검증된 코드에서만 사용합니다. 일반 계정의
+  `USBContext.wrapSysDevice`가 이를 받아 장치와 구성을 재확인합니다. 점유 해제와 핸들 종료 후 기술자를 닫습니다.
+- sudo 거부, 제한 미지원, 교체, 중복 기술자, 점유 실패 시 중단합니다. 기한을 늘리거나 NCM 추론으로
+  재시도하지 않습니다. chmod, udev 등록, 재연결, 드라이버 분리, 커널 설정, 모델·엔진·DM·운영 HUD 변경은 없습니다.
+  250ms 인증 왕복 제한과 첫 프레임 포함 50ms, 원본 전부 일치, 슬롯 누락 0, 모의 HUD 20fps, 복귀 7종,
+  관리망 보호 기준을 모두 유지합니다. 이 실험으로 실차 사용이 승인되지는 않습니다.

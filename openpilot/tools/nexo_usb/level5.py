@@ -5004,6 +5004,8 @@ def panel_score(row, elapsed, exact):
 JETLINK_RENDERER = False
 HOME_HUD = False
 HOME_BULK = None
+JETSON_AI_FD = False
+AI_FD_SOURCE = None  # Only the explicitly selected, isolated worker receives this source.
 RENDERER_CODE = None
 RENDERER_AUTH = '/run/carrot-jetlink-xorg/Xauthority'
 RENDERER_BASELINE = 'db52a029e527326ae2e1bc7e1134578aad5120c3fc97499c593346f88f8195b3'
@@ -6760,6 +6762,75 @@ def bulk_target(net, ids):
           int((device / 'bConfigurationValue').read_text()), number(target / 'bInterfaceNumber'), in_addr, out_addr)
 
 
+def send_ai_fd():
+  """Short-lived isolated system Python. No model, venv, persistent files or USB configuration writes."""
+  import fcntl
+  import os
+  import re
+  import socket
+  import stat
+  import struct
+  import sys
+  require(os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site and len(sys.argv) == 8,
+          'Invalid AI descriptor helper')
+  iface = sys.argv[1]
+  require(re.fullmatch(r'[a-zA-Z0-9_-]{1,15}', iface), 'Invalid NCM name')
+  net = Path('/sys/class/net') / iface / 'device'
+  target = tuple(map(int, sys.argv[2:]))
+  bus, address, config, interface, _, _ = target
+  ids = (0x04d8, 0x1234)
+  require(1 <= bus <= 255 and 1 <= address <= 127 and (config, interface) == (1, 3)
+          and bulk_target(net, ids) == target, 'Invalid AGNOS AI target')
+  with socket.socket(fileno=1) as channel:
+    require(channel.family == socket.AF_UNIX and channel.type == socket.SOCK_SEQPACKET, 'Invalid descriptor channel')
+    fd = os.open(f'/dev/bus/usb/{bus:03d}/{address:03d}', os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+      node = os.fstat(fd)
+      require(stat.S_ISCHR(node.st_mode) and node.st_rdev == os.makedev(189, (bus-1)*128 + address-1),
+              'Unexpected usbfs node')
+      # Linux arm64 USBDEVFS_DROP_PRIVILEGES = _IOW("U", 30, __u32). Only AI can be claimed.
+      fcntl.ioctl(fd, 0x4004551e, struct.pack('=I', 1 << interface))
+      require(bulk_target(net, ids) == target, 'USB changed before handoff')
+      try:
+        if socket.send_fds(channel, [b'AI3'], [fd]) != 3:
+          raise SystemExit(73)
+      except OSError:
+        raise SystemExit(73) from None
+    finally:
+      os.close(fd)
+
+
+@contextmanager
+def ai_usb_fd(iface, target):
+  import socket
+  import subprocess
+  require(JETSON_AI_FD and HOME_HUD and HOME_BULK == (0x04d8, 0x1234) and target[2:4] == (1, 3),
+          'Restricted USB access requires AGNOS AI interface 3')
+  # No named socket, file permissions, shell or inherited SSH descriptors. Never retry unrestricted.
+  rx, tx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+  with rx:
+    with tx:
+      try:
+        result = subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/python3', '-I', '-S', '-B', '-c', AI_FD_SOURCE,
+                                 iface, *map(str, target)], stdin=subprocess.DEVNULL, stdout=tx, stderr=subprocess.DEVNULL,
+                                timeout=3, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
+      except subprocess.TimeoutExpired:
+        raise RuntimeError('AI descriptor helper timeout') from None
+      if result.returncode:
+        stage = {71: 'USB identity or descriptor channel', 72: 'usbfs open or privilege mask', 73: 'descriptor handoff'}
+        reason = stage.get(result.returncode, 'sudo policy or isolated Python')
+        raise RuntimeError(f'Restricted usbfs helper failed: {reason} (exit {result.returncode})')
+    rx.settimeout(.2)
+    msg, fds, flags, _ = socket.recv_fds(rx, 4, 2)
+    try:
+      require(msg == b'AI3' and len(fds) == 1 and not flags, 'Invalid AI descriptor receipt')
+      os.set_inheritable(fds[0], False)
+      yield fds[0]
+    finally:
+      for fd in fds:
+        os.close(fd)
+
+
 @contextmanager
 def bulk_host(ids):
   import usb1
@@ -6768,12 +6839,23 @@ def bulk_host(ids):
   net = Path('/sys/class/net') / usb_interface() / 'device'
   target = bulk_target(net, ids)
   bus, address, config, interface, ep_in, ep_out = target
-  with usb1.USBContext() as context:
+  from contextlib import ExitStack
+  with usb1.USBContext() as context, ExitStack() as scope:
     devices = [d for d in context.getDeviceIterator(skip_on_error=True)
                if (d.getBusNumber(), d.getDeviceAddress(), d.getVendorID(), d.getProductID()) == (bus, address, *ids)]
     require(len(devices) == 1 and devices[0].getDeviceSpeed() >= usb1.SPEED_SUPER, 'Bulk device changed')
-    handle = devices[0].open()
+    if JETSON_AI_FD:
+      require(ids == (0x04d8, 0x1234) and callable(getattr(context, 'wrapSysDevice', None)),
+              'AGNOS requires libusb1 wrapSysDevice')
+      fd = scope.enter_context(ai_usb_fd(net.parent.name, target))
+      handle = context.wrapSysDevice(fd)
+    else:
+      handle = devices[0].open()
     try:
+      if JETSON_AI_FD:
+        dev = handle.getDevice()
+        require((dev.getVendorID(), dev.getProductID(), dev.getDeviceAddress()) == (*ids, address)
+                and dev.getBusNumber() in (0, bus), 'Wrapped USB identity changed')
       require(handle.getConfiguration() == config and bulk_target(net, ids) == target, 'Changed USB configuration')
       handle.claimInterface(interface)
       try:
@@ -6928,17 +7010,34 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
   require(not thread.is_alive() and results.empty(), 'Unconfirmed bulk cleanup')
 
 
-def bulk_hello_host(control, secret):
+@contextmanager
+def bulk_ready(progress):
+  """Open before advertising the NCM port so SSH delivers host failures instead of a TCP EOF."""
+  from contextlib import ExitStack
+  with ExitStack() as scope:
+    stream = None
+    if HOME_BULK:
+      progress['phase'] = 'bulk_host_open'
+      try:
+        stream = scope.enter_context(bulk_host(HOME_BULK))
+      except Exception as exc:
+        code = getattr(exc, 'value', None) or getattr(exc, 'errno', None)
+        reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+        raise RuntimeError(f'Jetson USB open/claim: {reason[:120]} (code {code})') from None
+      print(f'NEXO Jetson AI interface {stream.interface} claimed, restricted_fd={JETSON_AI_FD}', file=sys.stderr, flush=True)
+    yield stream
+
+
+def bulk_hello_host(control, secret, stream):
   """Claim only the co-resident AI interface. No seed or inference on this domain."""
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
-  with bulk_host(HOME_BULK) as stream:
-    usb_send(control, secret, Msg.HELLO_RESP, 0, b'ffs1'+bytes([stream.interface]))
-    until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
-    domain = secret+b'ffs-test'
-    packet = usb_receive(stream, domain, Msg.INFER_REQ, 1, 16319, timeout=bulk_remaining(until))
-    require(len(packet) == 16319, 'Short bulk challenge')
-    usb_send(stream, domain, Msg.INFER_RESP, 1, hashlib.sha256(packet).digest(), timeout=bulk_remaining(until))
-    bulk_remaining(until)
+  usb_send(control, secret, Msg.HELLO_RESP, 0, b'ffs1'+bytes([stream.interface]))
+  until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+  domain = secret+b'ffs-test'
+  packet = usb_receive(stream, domain, Msg.INFER_REQ, 1, 16319, timeout=bulk_remaining(until))
+  require(len(packet) == 16319, 'Short bulk challenge')
+  usb_send(stream, domain, Msg.INFER_RESP, 1, hashlib.sha256(packet).digest(), timeout=bulk_remaining(until))
+  bulk_remaining(until)
 
 
 def bulk_hello(control, secret, check):
@@ -6966,7 +7065,7 @@ def valid_bulk_hello(usb, interface):
           and 0 < hello['elapsed_ns'] <= OUTAGE_MS*1_000_000)
 
 
-def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, samples, panel, panel_scope, records):
+def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, samples, panel, panel_scope, records, stream):
   """NCM setup only. All resets, recurrent images, controls and results travel on bulk."""
   import numpy as np
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
@@ -6978,52 +7077,51 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
   warm = bytes(IMAGE_SIZE) + bridge_state(zero)
   hidden = zero[12:]
   hud = HudWindow()
-  with bulk_host(HOME_BULK) as stream:
-    usb_send(control.links[0], secret, Msg.HELLO_RESP, 0, b'bulk-1', timeout=.15)
-    for i in range(-PANEL_WARMUPS, count+1):
+  usb_send(control.links[0], secret, Msg.HELLO_RESP, 0, b'bulk-1', timeout=.15)
+  for i in range(-PANEL_WARMUPS, count+1):
+    panel.check()
+    seq = i + PANEL_WARMUPS + 1
+    raw = usb_receive(stream, secret, Msg.INFER_REQ, seq, RAW_SIZE, timeout=OUTAGE_MS*.001)
+    arrived = time.perf_counter_ns()
+    require(len(raw) == RAW_SIZE, 'Invalid bulk length')
+    if i < 0:
+      require(raw == warm, 'Invalid bulk warm-up')
+      run.reset()
+      controls = zero
+    else:
+      require(raw.startswith(frames[i]), f'Bulk photo drift at {i}')
+      controls = usb_controls(i, hidden)
+      require(raw[IMAGE_SIZE:] == bridge_state(controls), f'Bulk feedback drift at {i}')
+      images.update(memoryview(raw)[:IMAGE_SIZE])
+    actual = run(np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(spec.warped_shape), controls)
+    if i >= 0:
+      require(actual.tobytes() == expected[i].tobytes(), f'Jetson original output drift at frame {i}')
+      hidden = actual[spec.output_slices['hidden_state']]
+      outputs.append(actual)
+      results.update(actual.tobytes())
+    service = time.perf_counter_ns()-arrived
+    reply = bridge_reply(actual, service, 0)
+    until = arrived+OUTAGE_MS*1_000_000
+    usb_send(stream, secret, Msg.INFER_RESP, seq, reply, timeout=bulk_remaining(until))
+    bulk_remaining(until)
+    if i == -1:
+      warm_digest = hashlib.sha256(reply[12:]).hexdigest()
+      reset_warm_session(run, session, gpu)
+      run = observe_cpu(run, samples)
+    if i >= 0:
+      durations.append(service*1e-6)
+      if i == 0:
+        panel.start = time.monotonic_ns()
+      if i == count:
+        panel.end = time.monotonic_ns()
+      panel.frame = i
       panel.check()
-      seq = i + PANEL_WARMUPS + 1
-      raw = usb_receive(stream, secret, Msg.INFER_REQ, seq, RAW_SIZE, timeout=OUTAGE_MS*.001)
-      arrived = time.perf_counter_ns()
-      require(len(raw) == RAW_SIZE, 'Invalid bulk length')
-      if i < 0:
-        require(raw == warm, 'Invalid bulk warm-up')
-        run.reset()
-        controls = zero
-      else:
-        require(raw.startswith(frames[i]), f'Bulk photo drift at {i}')
-        controls = usb_controls(i, hidden)
-        require(raw[IMAGE_SIZE:] == bridge_state(controls), f'Bulk feedback drift at {i}')
-        images.update(memoryview(raw)[:IMAGE_SIZE])
-      actual = run(np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(spec.warped_shape), controls)
-      if i >= 0:
-        require(actual.tobytes() == expected[i].tobytes(), f'Jetson original output drift at frame {i}')
-        hidden = actual[spec.output_slices['hidden_state']]
-        outputs.append(actual)
-        results.update(actual.tobytes())
-      service = time.perf_counter_ns()-arrived
-      reply = bridge_reply(actual, service, 0)
-      until = arrived+OUTAGE_MS*1_000_000
-      usb_send(stream, secret, Msg.INFER_RESP, seq, reply, timeout=bulk_remaining(until))
-      bulk_remaining(until)
-      if i == -1:
-        warm_digest = hashlib.sha256(reply[12:]).hexdigest()
-        reset_warm_session(run, session, gpu)
-        run = observe_cpu(run, samples)
-      if i >= 0:
-        durations.append(service*1e-6)
-        if i == 0:
-          panel.start = time.monotonic_ns()
-        if i == count:
-          panel.end = time.monotonic_ns()
-        panel.frame = i
-        panel.check()
-        if i % 5 == 0:
-          hud.observe()
-    require(usb_receive(stream, secret, Msg.INFER_REQ, seq+1, 32, timeout=OUTAGE_MS*.001) == results.digest(),
-            'Unconfirmed bulk result stream')
-    usb_send(stream, secret, Msg.INFER_RESP, seq+1, images.digest(), timeout=OUTAGE_MS*.001)
-    interface = stream.interface
+      if i % 5 == 0:
+        hud.observe()
+  require(usb_receive(stream, secret, Msg.INFER_REQ, seq+1, 32, timeout=OUTAGE_MS*.001) == results.digest(),
+          'Unconfirmed bulk result stream')
+  usb_send(stream, secret, Msg.INFER_RESP, seq+1, images.digest(), timeout=OUTAGE_MS*.001)
+  interface = stream.interface
   panel_scope.close()
   records['native_tuned'] = dict(bulk=dict(interface=interface, frames=len(outputs)), service_ms=timing_summary(durations[1:], count=count),
                                  output_sha256=results.hexdigest(), image_sha256=images.hexdigest(), hud_window=hud.result(),
@@ -10741,11 +10839,11 @@ def panel_cpu_trial(spec, reference, progress):
   if JETLINK_RENDERER:
     progress['phase'] = 'renderer_preflight'
     renderer_preflight()
-  progress['phase'] = 'panel_seed'
-  with usb_listener('panel_seed') as (seed_link, key):
+  with bulk_ready(progress) as stream, usb_listener('panel_seed') as (seed_link, key):
+    progress['phase'] = 'panel_seed'
     if HOME_HUD and HOME_BULK:
       progress['phase'] = 'bulk_challenge'
-      bulk_hello_host(seed_link, key)
+      bulk_hello_host(seed_link, key, stream)
       progress['phase'] = 'panel_seed'
     planes = panel_seed(seed_link, key)
   progress['phase'] = 'local_reference'
@@ -11094,13 +11192,16 @@ def native_usb_trial(release, progress):
     with ExitStack() as scope:
       checksum, crc_report = home_receiver_crc() if JETLINK_PANEL and HOME_HUD and key == 'native_tuned' else (None, None)
       restore = scope.enter_context(usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned', checksum=checksum))
+      if JETLINK_PANEL and HOME_BULK:
+        stream = scope.enter_context(bulk_ready(progress))
+        progress['phase'] = 'wire_' + key
       link, secret = scope.enter_context(listener)
       if panel is not None and not isinstance(panel, dict):
         link.panel_clock = panel
       if JETLINK_PANEL:
         progress['phase'] = 'panel_warmup'
         if HOME_BULK:
-          return bulk_serve(link, secret, spec, run, frames, expected, session, gpu, cpu_samples, panel, panel_scope, records)
+          return bulk_serve(link, secret, spec, run, frames, expected, session, gpu, cpu_samples, panel, panel_scope, records, stream)
         warm_digest = serve_warmup(link, secret, restore, spec, session, gpu, run, scope=scope)
         progress['phase'] = 'wire_' + key
       if cpu_samples is not None:
@@ -11350,9 +11451,16 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     preamble += f'SOAK_FRAMES = {SOAK_FRAMES}\nJETLINK_RENDERER = {JETLINK_RENDERER}\n'
     preamble += f'HOME_HUD = {HOME_HUD}\n'
     preamble += f'HOME_BULK = {HOME_BULK!r}\n'
-    functions += (reset_warm_session,)
+    preamble += f'JETSON_AI_FD = {JETSON_AI_FD}\n'
+    functions += (reset_warm_session, bulk_ready)
     if HOME_BULK:
       require(HOME_HUD and JETLINK_RENDERER and SOAK_FRAMES == 9000, 'Bulk requires disconnected home HUD trial')
+      if JETSON_AI_FD:
+        require(HOME_BULK == (0x04d8, 0x1234), 'Invalid AGNOS descriptor request')
+        helper = 'from pathlib import Path\n' + '\n'.join(inspect.getsource(f) for f in (require, bulk_target, send_ai_fd))
+        helper += '\ntry:\n  send_ai_fd()\nexcept ValueError:\n  raise SystemExit(71)\nexcept OSError:\n  raise SystemExit(72)\n'
+        preamble += 'AI_FD_SOURCE = ' + repr(helper) + '\n'
+        functions += (ai_usb_fd,)
       functions += (bulk_target, bulk_host, bulk_remaining, bulk_hello_host, bulk_serve)
     if JETLINK_RENDERER:
       entry = f'import os, sys, time\nfrom pathlib import Path\nHOME_HUD = {HOME_HUD}\n'
@@ -11391,8 +11499,10 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
   body = '\n'.join(inspect.getsource(f) for f in functions)
   if bundle or not stem:
     return preamble + body
-  # Leave kernel literals in the preamble intact. Keep older uncompressed SSH workers below MAX_ARG_STRLEN.
-  return preamble + '\n'.join(line for line in body.splitlines() if line.strip() and not line.lstrip().startswith('# ')) + '\n'
+  # Preserve kernel literals. Exclude only standalone function documentation from the legacy SSH argument.
+  lines = (line for line in body.splitlines() if line.strip() and not line.lstrip().startswith('# '))
+  return preamble + '\n'.join(line for line in lines if not (line.startswith('  """') and line.endswith('"""'))) + '\n'
+
 
 
 def verify_receiver_crc(proof, count):
@@ -11867,17 +11977,21 @@ def main():
   modes.add_argument('--test-group-bias', action='store_true', help='Check three ARM FP16 grouped convolutions using independent per-channel bias')
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
+  parser.add_argument('--jetson-ai-fd', action='store_true', help='Allow sudo -n for a temporary Jetson USB fd limited to AI interface 3')
   bulk = parser.add_mutually_exclusive_group()
   bulk.add_argument('--prefer-home-bulk', action='store_true', help='Use existing AI FunctionFS if provisioned, otherwise NCM')
   bulk.add_argument('--require-home-bulk', action='store_true', help='Stop before SSH if a dedicated FunctionFS path is unavailable')
   args = parser.parse_args()
-  global SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK
+  global SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK, JETSON_AI_FD
+  if args.jetson_ai_fd and not args.require_home_bulk:
+    parser.error('--jetson-ai-fd requires --require-home-bulk')
   if (args.prefer_home_bulk or args.require_home_bulk) and not args.test_jetlink_home_hud:
     parser.error('Bulk requires --test-jetlink-home-hud')
   if not (args.test_jetlink_panel_endurance or args.test_jetlink_live_hud or args.test_jetlink_home_hud):
     return run_cli(args, parser)
-  previous = SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK
+  previous = SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK, JETSON_AI_FD
   try:
+    JETSON_AI_FD = args.jetson_ai_fd
     HOME_HUD = args.test_jetlink_home_hud
     JETLINK_RENDERER = args.test_jetlink_live_hud or HOME_HUD
     args.test_jetlink_panel_endurance = True
@@ -11888,6 +12002,8 @@ def main():
       args.agnos = agnos_profile()
       try:
         HOME_BULK = bulk_gadget()
+        if JETSON_AI_FD and HOME_BULK != (0x04d8, 0x1234):
+          parser.error('--jetson-ai-fd requires the dedicated AGNOS 18.4 composite')
         reason = 'dedicated function present' if HOME_BULK else 'ffs.nexo-ai absent'
         if HOME_BULK == (0x04d8, 0x1234):
           require(args.agnos['version'] == args.agnos['setup'] == '18.4' and args.agnos['bind_sequence'] == 'set_adb_after_adbd',
@@ -11909,7 +12025,7 @@ def main():
       print(f'NEXO {reason}, AI path = {"bulk (pending Jetson check)" if HOME_BULK else "NCM"}', file=sys.stderr, flush=True)
     return run_cli(args, parser)
   finally:
-    SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK = previous
+    SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK, JETSON_AI_FD = previous
 
 
 def run_cli(args, parser):
@@ -12126,6 +12242,7 @@ def run_cli(args, parser):
       report['bulk_probe'] = args.bulk_probe
       report['agnos'] = args.agnos
       report['agnos_owner_required'] = HOME_BULK == (0x04d8, 0x1234)
+      report['jetson_ai_fd_requested'] = JETSON_AI_FD
       report['ncm_preservation'] = home_preservation(before_ncm, home_ncm_snapshot())
     if HOME_BULK:
       report['codec']['native_tuned'] = 'raw_uint8_state_digest_fp16'

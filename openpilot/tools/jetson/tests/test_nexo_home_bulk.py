@@ -320,12 +320,13 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes):
     monkeypatch.setattr(bench, 'bulk_io', lambda ids, key, start=bench.bulk_io: start(ids, key, comma))
     key = bytes(32)
     pool = sockets.enter_context(ThreadPoolExecutor(max_workers=1))
-    trial = pool.submit(worker['bulk_hello_host'], Control(d), key)
+    stream = sockets.enter_context(worker['bulk_ready']({}))
+    trial = pool.submit(worker['bulk_hello_host'], Control(d), key, stream)
     hello = bench.bulk_hello(Control(c), key, lambda: None)
     trial.result(timeout=2)
     assert bench.valid_bulk_hello({'bulk_hello': hello}, 4)
     task = pool.submit(worker['bulk_serve'], SimpleNamespace(links=[Control(d)]), key, spec, Run(), bench.HomeReplay(planes, 6), expected,
-                       session, gpu, samples, panel, ExitStack(), records)
+                       session, gpu, samples, panel, ExitStack(), records, stream)
     data = bench.bulk_stream(Control(c), key, planes, lambda: None, reference, {})
     assert len(task.result(timeout=2)) == len(samples) == 6
   row = records['native_tuned']

@@ -2,15 +2,23 @@
 # AGNOS 18.4 one-shot, detached bench only. No ADB param, UDC or persistent changes.
 set -euo pipefail
 umask 077
-if [[ $# != 2 || ! $1 =~ ^[0-9a-f]{40}$ ]]; then exit 64; fi
+if [[ ($# != 2 && $# != 3) || ! $1 =~ ^[0-9a-f]{40}$ ]]; then exit 64; fi
 rev=$1
 mode=$2
+shift 2
+if (( $# )) && [[ $mode != --arm-and-test-disconnected || $1 != --jetson-ai-fd ]]; then exit 64; fi
 case "$mode" in
   --verify-only|--check|--arm-and-test-disconnected) ;;
   *) exit 64 ;;
 esac
 cd /data/openpilot
-git merge-base --is-ancestor "$rev" FETCH_HEAD
+# A background updater can replace FETCH_HEAD during the manual ADB / USB handoff.
+ref=refs/remotes/origin/research/nexo-overnight-validation
+if ! git show-ref --verify --quiet "$ref"; then ref=FETCH_HEAD; fi
+if ! git merge-base --is-ancestor "$rev" "$ref"; then
+  printf '연구 커밋을 확인하지 못했습니다. %s (%s)\n' "$rev" "$ref" >&2
+  exit 65
+fi
 tmp=$(mktemp -d /tmp/nexo-fe-bench-XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 tool=openpilot/tools/nexo_usb
@@ -107,4 +115,9 @@ while time.monotonic()<deadline:
 else:
   sys.exit('USB readiness timeout: '+reason)
 PY
-bash "$tmp/$tool/home_bench.sh" "$rev" --require-home-bulk
+echo '콤마4 매핑 확인 완료. Jetson Bulk 왕복 검사를 시작합니다.'
+bash "$tmp/$tool/home_bench.sh" "$rev" --require-home-bulk "$@" || {
+  rc=$?
+  printf '통합 검사 중단 (종료 코드 %s). USB 재설정 없이 검사 로그를 확인해 주세요.\n' "$rc" >&2
+  exit "$rc"
+}
