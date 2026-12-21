@@ -1,5 +1,6 @@
 """Offline tests of the one-shot dependency. All service commands, mounts and gadget files are simulated."""
 
+import errno
 import hashlib
 import io
 from pathlib import Path
@@ -252,6 +253,57 @@ def test_only_stock_enable_can_consume_ticket(bench, monkeypatch, fault):
   assert b.commands.count(('daemon-reload',)) == 2
   assert not b.drop.exists() and not (b.stage / 'ticket').exists()
   assert (b.config / 'ncm.0').is_symlink() and (b.config / 'ffs.adb').is_symlink()
+
+
+@pytest.mark.parametrize('after', ['usb0', 'usb1', 'usb%d', 'enodev', 'denied'])
+def test_agnos_ifname_only_after_stock_bind(bench, monkeypatch, after):
+  # AGNOS 18.4 u_ether_configfs.h returns ENODEV until f_ncm registers its netdev.
+  b = bench
+  read = Path.read_text
+  names = []
+
+  def attribute(path, *args, **kwargs):
+    if path.name == 'ifname':
+      names.append(b.bind.read_text())
+      if not names[-1] or after == 'enodev':
+        raise OSError(errno.ENODEV, 'No such device')
+      if after == 'denied':
+        raise PermissionError(errno.EACCES, 'Denied')
+      return after
+    return read(path, *args, **kwargs)
+
+  monkeypatch.setattr(Path, 'read_text', attribute)
+
+  def enable():
+    owner.ADB.write_text('1')
+    b.activated = True
+    b.ep = session.handoff()
+    assert b.link.is_symlink() and not names
+    b.bind.write_text('a600000.dwc3')
+    b.bound = True
+
+  b.on_wait = enable
+  if after == 'usb0':
+    arm()
+  else:
+    with pytest.raises((RuntimeError, OSError)):
+      arm()
+  assert names and set(names) == {'a600000.dwc3'}
+  assert b.bound and b.ep.ep0 is not None and b.link.is_symlink()
+  assert not b.drop.exists() and not (b.stage / 'ticket').exists()
+  b.bind.write_text('')
+  b.ep.release_after_unbind()
+
+
+@pytest.mark.parametrize('fault', ['missing', 'symlink'])
+def test_idle_requires_real_ncm_attribute(bench, fault):
+  path = bench.g1 / 'functions/ncm.0/ifname'
+  path.unlink()
+  if fault == 'symlink':
+    path.symlink_to(bench.params / 'IsOnroad')
+  with pytest.raises((OSError, RuntimeError)):
+    arm()
+  assert not bench.calls and not bench.stage.exists() and not bench.drop.exists()
 
 
 @pytest.mark.parametrize('fault', ['ok', 'ncm', 'port', 'ep0', 'reader'])

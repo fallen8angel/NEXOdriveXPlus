@@ -3611,3 +3611,21 @@ p99 38.252398ms, 7,043번 53.165854ms로 1회 초과 및 1슬롯 누락입니다
    송수신 경과 시간과 스레드 CPU 시간, 제공되는 경우 실행 큐 대기 시간을 구분합니다.
    원본 출력 전체 일치, 첫 프레임 포함 50ms 초과와 슬롯 누락 0, 모의 주행 HUD 20fps 동시 통과와
    CPU 소켓 장애 7종을 모두 요구합니다. 차량 복귀와 실사용은 별도 검증 대상입니다.
+
+### AGNOS 18.4에서 UDC 연결 전 ifname 오류 처리
+
+`988bbede`의 실기 기록에서 ADB가 꺼지고 UDC가 비어 있는 동안 `ncm.0/ifname` 읽기가
+`ENODEV`로 중단됐습니다. 이 시점은 임시 서비스 등록 전이며 AI 성능 측정은 시작되지 않았습니다.
+
+- 당근 원본 `ajouatom/openpilot`의 `carrot-wip` 커밋 `f2924293ea019c41c49ae1fa6e6943dbab6e6451`에서
+  `tools/jetlink/setup_mobile.sh`(`c02f51cc08b11b34cb7c1d29d65dc61d835d0c0e`)의 gadget 단계와
+  net 단계를 대조했습니다. 구성과 실제 네트워크 이름 확인 순서를 적용합니다.
+- AGNOS 18.4 빌더 `c58d12b539d863edcec0f2daabda43604d7d9b38`가 지정한 `commaai/agnos-kernel-sdm845`
+  커밋 `a587fa59fb034d1182bc3fb089e804a4caad4109`의 `drivers/usb/gadget/function/u_ether_configfs.h`
+  170~189행에서 bound가 거짓이면 ifname 읽기에 ENODEV를 반환합니다. 같은 경로의 `f_ncm.c`
+  1429~1444행과 1702~1721행에서 네트워크 장치 등록과 해제 시점을 확인했습니다.
+  커널과 설정은 변경하지 않으며 외부 코드 복사나 라이선스 변경은 없습니다. 기존 Jetlink MIT 고지를 유지합니다.
+- 분리 상태에서는 기존 NCM·ADB 링크와 함수, 정규 ifname 속성의 존재를 확인하고 이름을 읽지 않습니다.
+  이 처리는 AGNOS 소유자 경로에 한정합니다. AGNOS가 UDC를 연결한 뒤에는 케이블 연결 안내 전과 ep0 확인 때
+  실제 이름이 usb0이어야 합니다. 다른 이름, 읽기 오류, 누락된 속성은 허용하지 않습니다.
+  이후의 SuperSpeed, 경로, 7000번 수신 소켓 및 Jetson 왕복 확인도 그대로 요구합니다.

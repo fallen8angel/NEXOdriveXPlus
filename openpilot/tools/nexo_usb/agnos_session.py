@@ -100,7 +100,7 @@ def field(unit, key):
 def idle():
   require(small(owner.ADB)[0] == '0', 'Use only after stock ADB is off on the unplugged bench')
   g1 = hook._guard()
-  hook._agnos_base(g1, published=False)
+  hook._agnos_base(g1, published=False, bound=False)
   require(not os.path.lexists(hook._MOUNT) and not (g1 / 'functions' / hook._FUNCTION).exists(), 'Unexpected AI owner')
   require(small(hook._CONTROLLERS / 'a600000.dwc3/state')[0] == 'not attached', 'Unplug the bench USB cable first')
   require(field('adbd.service', 'ActiveState') == field('adb-param-watcher.service', 'ActiveState') == 'inactive'
@@ -204,6 +204,7 @@ def handoff():
 def arm(app, unit, order):
   stock()
   idle()
+  print('USB 분리 상태와 NCM 구성을 확인했습니다. Offroad 상태 갱신을 기다립니다.', flush=True)
   ids, tick = current_manager()
   idle()
   ticket = dict(state=ids, tick=tick, issued=time.monotonic())
@@ -216,8 +217,9 @@ def arm(app, unit, order):
       if (STAGE / 'claimed').exists() and field(SERVICE, 'ActiveState') == 'active':
         g1 = hook._ROOT / 'g1'
         if small(g1 / 'UDC')[0] == 'a600000.dwc3':
-          hook._agnos_base(g1, published=True)
+          hook._agnos_base(g1, published=True, bound=True)
           require(field('adbd.service', 'ActiveState') == 'active', 'Stock ADB startup failed')
+          print('AGNOS 연결 후 NCM 이름 usb0을 확인했습니다.', flush=True)
           return
       if field(SERVICE, 'ActiveState') == 'failed':
         raise RuntimeError('Bench owner refused startup')

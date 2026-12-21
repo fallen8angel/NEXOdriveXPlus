@@ -28,7 +28,7 @@ sys.path.insert(0,sys.argv[1])
 from openpilot.tools.nexo_usb import agnos_image
 (Path(sys.argv[1])/'app').write_bytes(agnos_image.archive(session=True))
 PY
-digest=9f6c18795d156b368aec311a393a532cee1b0762bed67ab3e7caed58b065b663
+digest=e7d4052fdc721088056201e63841752d66137fb0c9882fe761d745ae59345386
 printf '%s  %s\n' "$digest" "$tmp/app" | sha256sum -c -
 printf 'verified_commit=%s\nverified_owner_sha256=%s\n' "$rev" "$digest"
 if [[ $mode == --verify-only ]]; then exit 0; fi
