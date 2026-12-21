@@ -5003,6 +5003,7 @@ def panel_score(row, elapsed, exact):
 
 JETLINK_RENDERER = False
 HOME_HUD = False
+SIM_BULK_RATE = '3800k'
 HOME_BULK = None
 JETSON_AI_FD = False
 AI_FD_SOURCE = None  # Only the explicitly selected, isolated worker receives this source.
@@ -5073,6 +5074,7 @@ def home_bulk_monitor(proof, frame_check, evidence):
   before = home_ncm_snapshot()
   require(before['carrier'] and before['port7000_listeners'], 'No active NCM/7000 baseline')
   stop = threading.Event()
+  due = threading.Event()
   errors = []
   last = time.monotonic_ns()
   evidence.update(samples=0, max_gap_ns=0, passed=False)
@@ -5088,8 +5090,13 @@ def home_bulk_monitor(proof, frame_check, evidence):
     require(evidence['max_gap_ns'] <= 3_000_000_000, 'NCM monitor stalled')
   def monitor():
     try:
-      while not stop.wait(1):
-        sample()
+      while not stop.is_set():
+        # Prefer the Jetson compute window. Continue checking on a wall clock
+        # even when no request is submitted or the endpoint stops returning.
+        due.wait(1)
+        due.clear()
+        if not stop.is_set():
+          sample()
     except Exception as exc:
       errors.append(exc)
   def checked():
@@ -5097,6 +5104,7 @@ def home_bulk_monitor(proof, frame_check, evidence):
       raise RuntimeError(str(errors[0])) from errors[0]
     require(time.monotonic_ns()-last <= 3_000_000_000, 'NCM monitor stalled')
     return frame_check()
+  checked.request_sample = due.set
   sample()
   thread = threading.Thread(target=monitor, daemon=True)
   thread.start()
@@ -5104,6 +5112,7 @@ def home_bulk_monitor(proof, frame_check, evidence):
     yield checked
   finally:
     stop.set()
+    due.set()
     thread.join(2)
   require(not thread.is_alive(), 'Unconfirmed NCM monitor cleanup')
   checked()
@@ -5171,6 +5180,10 @@ def validate_home_scene(row):
     require(all(type(write.get(k)) is int and write[k] >= 0 for k in ('chunks', 'drain_ns', 'payload_write_ns'))
             and 0 < write['chunks'] <= write['send_bytes'] and write['drain_ns']+write['payload_write_ns'] <= write['send_ns'],
             'Invalid SIM transfer timing')
+  if 'encoded_bytes' in row or 'largest_unit_bytes' in row:
+    require(all(type(row.get(k)) is int for k in ('encoded_bytes', 'largest_unit_bytes', 'writes'))
+            and write['send_bytes'] <= row['largest_unit_bytes'] <= row['encoded_bytes'] <= row['largest_unit_bytes']*row['writes'],
+            'Invalid SIM encoded volume')
   if 'output_cpu_ns' in write:  # Older offline reports have no per-thread clock.
     require(type(write['output_cpu_ns']) is int and 0 <= write['output_cpu_ns'] <= worst[3]+100_000, 'Invalid SIM CPU evidence')
   require(all(type(v) is int for v in (low, high, late, encode, output)) and 0 <= low < high < 40000
@@ -5251,7 +5264,7 @@ def home_nv12_capture(ui, hud):
   ui.render_to_rgba_buffer = hud.guarded_capture(capture, lambda: hud._vehicle_source)
 
 
-def home_nv12_pipeline(base):
+def home_nv12_pipeline(base, *, bulk_rate=None):
   """Keep the HUD expiry queue, neutral IDR, H264 framing and USB writes in the original pipeline."""
   class NV12Pipeline(base):
     def _ffmpeg_command(self, ffmpeg, encoder, output_muxer):
@@ -5262,6 +5275,14 @@ def home_nv12_pipeline(base):
       # libx264 accepts interleaved UV directly. Keep the existing baseline H.264 stream.
       for index in formats:
         cmd[index] = 'nv12'
+      if bulk_rate is not None:
+        # Spend more work on independent intra pictures to reduce panel OUT
+        # traffic. Never use a predictive frame or change the expiry policy.
+        flags = (('-b:v', bulk_rate), ('-maxrate', bulk_rate), ('-bufsize', bulk_rate),
+                 ('-g', '1'), ('-bf', '0'), ('-profile:v', 'baseline'), ('-preset', 'ultrafast'))
+        require(all(cmd.count(k) == 1 and cmd[cmd.index(k)+1:cmd.index(k)+2] == [v] for k, v in flags),
+                'Unexpected SIM Bulk encoder settings')
+        cmd[cmd.index('-preset')+1] = 'superfast'
       return cmd
 
     def _write_all(self, fd, data, byte_count):
@@ -5355,7 +5376,7 @@ def renderer_worker():
     simulator.speed_kph = 45.
     cluster.ClusterUiRenderer = home_renderer(cluster.ClusterUiRenderer, draw, simulator, RandomInputSource(), evidence)
     home_nv12_capture(cluster.ClusterUiRenderer, hud)
-    cluster.H264UsbPipeline = home_nv12_pipeline(cluster.H264UsbPipeline)
+    cluster.H264UsbPipeline = home_nv12_pipeline(cluster.H264UsbPipeline, bulk_rate=SIM_BULK_RATE)
     print('NEXO HUD: SIM only, no vehicle signals published', file=sys.stderr, flush=True)
   timing = hud.RENDER_TIMING
   render_times = {}
@@ -5440,6 +5461,8 @@ def renderer_worker():
   sys.argv = ['nexo-renderer-bench', '--input', 'live', '--output', 'usb', '--fps', '20', '--usb-codec', 'h264',
               '--usb-h264-backend', 'ffmpeg', '--usb-h264-ffmpeg-encoder', 'libx264', '--usb-h264-ffmpeg-threads', '2' if HOME_HUD else '1',
               '--usb-h264-gop', '1', '--usb-h264-ffmpeg', '/usr/bin/ffmpeg']
+  if HOME_HUD and SIM_BULK_RATE is not None:
+    sys.argv.extend(['--usb-h264-bitrate', SIM_BULK_RATE])
   check()
   cluster.main(exit_on_error=False)
   require(receipts.recv(8) == b'stop', 'Renderer exited early')
@@ -5465,7 +5488,7 @@ class RendererClock(PanelClock):
     self.last_scene = self.peak_encoder = self.peak_output = self.late_total = 0
     self.low, self.high = 40000, 0
     self.worst_stages = self.worst_write = None
-    self.peak_send = 0
+    self.peak_send = self.sent_bytes = self.largest_unit = 0
 
   def check(self):
     import struct
@@ -5497,6 +5520,8 @@ class RendererClock(PanelClock):
           self.peak_encoder = max(self.peak_encoder, encoded-capture)
           self.peak_output = max(self.peak_output, done-encoded)
           self.peak_send = max(self.peak_send, send_ns)
+          self.sent_bytes += send_bytes
+          self.largest_unit = max(self.largest_unit, send_bytes)
           self.late_total += int(done-capture+render > 50_000_000)
           if done-capture+render == self.peak_total:
             self.worst_stages = [seq, render, encoded-capture, done-encoded]
@@ -5513,7 +5538,7 @@ class RendererClock(PanelClock):
       row.update(source='cluster_sim_drive', speed_range_centi_kph=[self.low, self.high], late_total=self.late_total,
                  peak_encode_wait_ns=self.peak_encoder, peak_output_ns=self.peak_output,
                  worst_scene_render_encode_output_ns=self.worst_stages, worst_scene_write=self.worst_write,
-                 peak_send_ns=self.peak_send)
+                 peak_send_ns=self.peak_send, encoded_bytes=self.sent_bytes, largest_unit_bytes=self.largest_unit)
     return row
 
 
@@ -7000,7 +7025,7 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
       with opener(ids) as stream, ExitStack() as scope:
         fd = home_reply_fd(scope)
 
-        def transfer(seq, packet, until):
+        def transfer(seq, packet, until, after_write=None):
           nonlocal deadline
           entered = time.perf_counter_ns()
           require(not stop.is_set() and entered < deadline, 'Abandoned bulk session')
@@ -7011,11 +7036,19 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           write_cpu = time.thread_time_ns()
           usb_send(stream, secret, Msg.INFER_REQ, seq, packet, timeout=bulk_remaining(until))
           written = time.perf_counter_ns()
-          transfer.stage = roundtrip.stage = 'read'
           read_cpu = time.thread_time_ns()
           read_queue = home_runqueue_ns(fd) if fd is not None else None
+          transfer.after_write_ns = 0
+          if after_write is not None:
+            transfer.stage = roundtrip.stage = 'image_digest'
+            require(not stop.is_set(), 'Abandoned bulk session')
+            bulk_remaining(until)
+            after_write()
+            transfer.after_write_ns = time.perf_counter_ns()-written
           require(not stop.is_set(), 'Abandoned bulk session')
-          reply = usb_receive(stream, secret, Msg.INFER_RESP, seq, 5164, timeout=bulk_remaining(until))
+          timeout = bulk_remaining(until)
+          transfer.stage = roundtrip.stage = 'read'
+          reply = usb_receive(stream, secret, Msg.INFER_RESP, seq, 5164, timeout=timeout)
           received = time.perf_counter_ns()
           finish_cpu = time.thread_time_ns()
           finish_queue = home_runqueue_ns(fd) if fd is not None else None
@@ -7217,6 +7250,15 @@ def bulk_stream(control, secret, planes, check, reference, journal):
 
   def replay(exchange, queue_fd):
     hidden = zero[12:]
+    request_sample = getattr(check, 'request_sample', None)
+
+    def after_write():
+      # writev is complete, so this exact slot stays immutable until the
+      # authenticated response. Hash it while the host performs inference.
+      if request_sample is not None and i % 18 == 1:
+        request_sample()
+      images.update(image)
+
     first = worst = None
     missed = skipped = slow = 0
     for i in range(-PANEL_WARMUPS, count+1):
@@ -7239,8 +7281,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       journal.update(phase='bulk', frame=i, completed=max(0, i), matched=max(0, i), misses=missed, skipped=skipped,
                      wake_ns=awake-released, guard_ns=checked-awake)
       if i >= 0:
-        image = memoryview(photo(i)).cast('B')
-        images.update(image)
+        image = memoryview(photo(i)).cast('B').toreadonly()
         packet = packets[i % 2]
         packet[IMAGE_SIZE:] = bridge_state(usb_controls(i, hidden))
       else:
@@ -7249,7 +7290,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       send_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       sent = time.perf_counter_ns()
       try:
-        reply = exchange(seq, packet, until)
+        reply = exchange(seq, packet, until, after_write if i >= 0 else None)
       except Exception:
         journal.update(io_stage=getattr(exchange, 'stage', 'unknown'), exchange_ns=time.perf_counter_ns()-sent)
         raise
@@ -7279,7 +7320,8 @@ def bulk_stream(control, secret, planes, check, reference, journal):
         rec = dict(frame=i, wake_ns=awake-released, guard_ns=checked-awake, pack_ns=sent-checked,
                    wait_entry_late_ns=max(0, wait_entry-released), final_wake_late_ns=awake-max(wait_entry, released),
                    dispatch_ns=entered-sent, write_ns=written-entered, read_ns=received-written, finish_ns=end-received,
-                   verify_ns=end-validating, finish_cpu_ns=end_cpu-finish_cpu, guard_cpu_ns=guard_cpu, pack_cpu_ns=pack_cpu,
+                   post_write_ns=exchange.after_write_ns, verify_ns=end-validating, finish_cpu_ns=end_cpu-finish_cpu,
+                   guard_cpu_ns=guard_cpu, pack_cpu_ns=pack_cpu,
                    write_cpu_ns=read_cpu-write_cpu, read_cpu_ns=finish_cpu-read_cpu,
                    exchange_ns=end-sent, service_ns=service, total_ns=total)
         if None not in (guard_queue, pack_queue, send_queue) and guard_queue <= pack_queue <= send_queue:
@@ -7335,6 +7377,8 @@ def verify_bulk(row, data, control, count):
     require(all(type(v) is int and v >= 0 for v in rec.values()) and 0 < rec['service_ns'] <= rec['exchange_ns']
             and rec['total_ns'] == sum(rec[k] for k in ('wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns'))
             and rec['total_ns'] <= OUTAGE_MS*1_000_000, 'Invalid bulk timing')
+    if 'post_write_ns' in rec:
+      require(rec['post_write_ns'] <= rec['read_ns'], 'Invalid bulk post-write timing')
     if 'verify_ns' in rec:
       require(rec['verify_ns'] <= rec['finish_ns'] and 'finish_cpu_ns' in rec, 'Invalid bulk validation timing')
     # The remote service overlaps this interval. Never count it twice.
@@ -8385,21 +8429,22 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           if HOME_HUD:
             check()
             journal['comma_sender'] = home_sender_status()
-            sockets.enter_context(home_sender_window(journal['comma_sender']))
-            try:
-              link.queue_fd = sockets.enter_context(open('/proc/thread-self/schedstat', 'rb', buffering=0)).fileno()
-            except OSError:
-              link.queue_fd = None
+            if not HOME_BULK:
+              sockets.enter_context(home_sender_window(journal['comma_sender']))
+              link.queue_fd = home_reply_fd(sockets)
           if HOME_HUD and HOME_BULK:
             require(hello is not None, 'Missing bulk challenge')
             journal['bulk_hello'] = hello
             if 'agnos_owner' in hello:
               evidence = journal['ncm_monitor'] = {}
-              with home_bulk_monitor(hello['agnos_owner'], frame_check, evidence) as monitored:
+              # Start the monitor before the temporary sender boost so the
+              # background reader does not inherit the frame worker's nice.
+              with home_bulk_monitor(hello['agnos_owner'], frame_check, evidence) as monitored, home_sender_window(journal['comma_sender']):
                 timings[key] = bulk_stream(links[0], secret, planes, monitored, reference, journal)
               timings[key]['ncm_monitor'] = evidence
             else:
-              timings[key] = bulk_stream(links[0], secret, planes, frame_check, reference, journal)
+              with home_sender_window(journal['comma_sender']):
+                timings[key] = bulk_stream(links[0], secret, planes, frame_check, reference, journal)
             timings[key]['bulk_hello'] = hello
             timings[key].update(comma_sender=journal['comma_sender'], usb0_delta=gadget_delta(before, gadget_counts()))
             probe.require_usb_route('usb0')
@@ -11553,6 +11598,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     if JETLINK_RENDERER:
       entry = f'import os, sys, time\nfrom pathlib import Path\nHOME_HUD = {HOME_HUD}\n'
       if HOME_HUD:
+        entry += f'SIM_BULK_RATE = {SIM_BULK_RATE if HOME_BULK else None!r}\n'
         entry += ''.join(inspect.getsource(f) for f in (home_renderer, home_nv12_capture, home_nv12_pipeline, home_panel))
       entry += '\n'.join(inspect.getsource(f) for f in (require, panel_session, RendererPacer, renderer_worker)) + '\nrenderer_worker()\n'
       preamble += f'RENDERER_CODE = {entry!r}\nRENDERER_AUTH = {RENDERER_AUTH!r}\n'
@@ -12285,6 +12331,8 @@ def run_cli(args, parser):
                               single_retrans_reply_probe_ms=3,
                               delayed_request_stagger_ms=1, delayed_request_after_ms=9, immediate_request_after_ms=14,
                               opening_crc_lane=3, final_wait_us=0)
+              if HOME_HUD and HOME_BULK:
+                report.update(sim_h264_target=SIM_BULK_RATE, sim_h264_preset='superfast')
               report['previous_9001_identical'] = usb.get('received_sha256') == RENDERER_BASELINE
               report.update(operating_service_changed=False, renderer_target_fps=20)
               if not HOME_BULK:

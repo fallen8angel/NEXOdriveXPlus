@@ -393,7 +393,8 @@ def test_double_disable_requires_matching_failed_invocation(bench, monkeypatch, 
 
 
 @pytest.mark.parametrize('fault', ['ok', 'ncm', 'port', 'ep0', 'reader'])
-def test_monitor_vetoes_loss_between_equal_endpoints(monkeypatch, fault):
+@pytest.mark.parametrize('signal', [False, True])
+def test_monitor_vetoes_loss_between_equal_endpoints(monkeypatch, fault, signal):
   done = threading.Event()
   samples = []
 
@@ -411,7 +412,9 @@ def test_monitor_vetoes_loss_between_equal_endpoints(monkeypatch, fault):
   evidence = {}
 
   def observe():
-    with level5.home_bulk_monitor({'id': 1}, lambda: None, evidence):
+    with level5.home_bulk_monitor({'id': 1}, lambda: None, evidence) as guard:
+      if signal:
+        guard.request_sample()
       assert done.wait(2)
 
   if fault == 'ok':

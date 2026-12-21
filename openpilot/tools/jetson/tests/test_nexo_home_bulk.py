@@ -204,7 +204,8 @@ def test_unusable_bulk_session_never_retries(monkeypatch, fault):
   assert closed.wait(1) and calls == [1]
 
 
-@pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch', 'partial', 'wake', 'verify'])
+@pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch',
+                                   'partial', 'wake', 'verify', 'overlap'])
 def test_bulk_evidence_cannot_mask_misses(fault):
   def event(i):
     return dict(frame=i, wake_ns=100, guard_ns=100, pack_ns=100, exchange_ns=9_999_700, service_ns=1_000_000, total_ns=10_000_000,
@@ -231,6 +232,8 @@ def test_bulk_evidence_cannot_mask_misses(fault):
     data['response_pair'] = {}
   if fault == 'peak':
     data['worst_ms']['total'] = 51.
+  if fault == 'overlap':
+    data['trace']['first']['post_write_ns'] = 9_499_001
   if fault == 'verify':
     data['trace']['worst'].update(verify_ns=501, finish_cpu_ns=100)
   if fault == 'dispatch':
@@ -274,7 +277,7 @@ class Control(StreamTransport):
     self.sock.close()
 
 
-@pytest.mark.parametrize('delay_frame', [None, 0, 3])
+@pytest.mark.parametrize('delay_frame', [None, 0, 3, 'overlap'])
 def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_frame):
   # The worker ships only for a 9001-frame home trial. Use six frames for the socket test.
   for flag in ('HOME_HUD', 'JETLINK_RENDERER'):
@@ -340,11 +343,24 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_fram
       return call
     for fn in (bench.usb_send, bench.bridge_values, bench.home_output_token):
       monkeypatch.setattr(bench, fn.__name__, capture(fn))
-    data = bench.bulk_stream(Control(c), key, planes, lambda: None, reference, {})
+    checks, triggers = [], []
+    def guard():
+      checks.append(threading.get_ident())
+    def request_sample():
+      triggers.append(len(checks))
+      if delay_frame == 'overlap':
+        time.sleep(.055)
+    guard.request_sample = request_sample
+    data = bench.bulk_stream(Control(c), key, planes, guard, reference, {})
+    assert len(checks) == 18 and triggers == [13]  # setup, 10 resets, frames 0 and 1
+    assert 0 < data['trace']['first']['post_write_ns'] <= data['trace']['first']['read_ns']
     assert {name for name, _ in stages} == {'usb_send', 'bridge_values', 'home_output_token'}
     owners = {tid for _, tid in stages}
     assert len(owners) == 1 and threading.get_ident() not in owners
-    if delay_frame is not None:
+    if delay_frame == 'overlap':
+      assert data['misses'] >= 1 and data['skipped'] >= 1
+      assert data['trace']['worst']['post_write_ns'] >= 55_000_000
+    elif delay_frame is not None:
       trace = data['trace']['first' if not delay_frame else 'worst']
       assert trace['finish_ns'] >= trace['verify_ns'] >= 55_000_000 and trace['finish_cpu_ns'] >= 0
       if not delay_frame:
@@ -870,3 +886,31 @@ def test_sim_display_shortens_only_optional_drain(monkeypatch, mode):
   assert writes == [(panel._build_h264_chunk_payload(raw, is_last=True), usb.USB_FRAME_TIMEOUT_MS)]
   panel._drain_input(1, 2)
   assert reads[-1] == 2
+
+
+def test_bulk_stalled_post_write_never_reaches_read():
+  release, closed = threading.Event(), threading.Event()
+  stages = []
+  class Endpoint:
+    def send(self, *args, **kwargs):
+      stages.append('send')
+    def recv(self, **kwargs):
+      stages.append('recv')
+
+  @contextmanager
+  def opener(ids):
+    try:
+      yield Endpoint()
+    finally:
+      closed.set()
+
+  def work(transfer, fd):
+    transfer(1, b'frame', until, lambda: release.wait(2))
+
+  try:
+    with pytest.raises(TimeoutError), bench.bulk_io((1, 1), bytes(32), opener) as exchange:
+      until = time.perf_counter_ns()+150_000_000
+      exchange.run(work, until)
+  finally:
+    release.set()
+  assert closed.wait(1) and stages == ['send'] and exchange.stage == 'image_digest'

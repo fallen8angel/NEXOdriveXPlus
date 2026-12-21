@@ -6816,7 +6816,7 @@ def test_panel_home_draw_only(monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['ok', 'sequence', 'wrong_source', 'stuck', 'encode', 'range', 'late', 'peak', 'write', 'empty',
-                                   'drift', 'missing', 'cpu', 'cpu_report', 'old_size', 'drain', 'chunks', 'partial_write'])
+                                   'drift', 'missing', 'cpu', 'cpu_report', 'old_size', 'drain', 'chunks', 'partial_write', 'volume', 'unit'])
 def test_panel_home_scene_receipts(monkeypatch, fault):
   import socket
   import struct
@@ -6848,6 +6848,11 @@ def test_panel_home_scene_receipts(monkeypatch, fault):
     assert row['peak_encode_wait_ns'] == 12_000_000 and row['late_total'] == 0
     assert row['worst_scene_write'] == dict(send_ns=5_000_001, send_bytes=23401, output_cpu_ns=300001,
                                             chunks=1, drain_ns=1_000_000, payload_write_ns=3_000_000)
+    assert (row['encoded_bytes'], row['largest_unit_bytes']) == (46801, 23401)
+    if fault == 'volume':
+      row['encoded_bytes'] = 23400
+    if fault == 'unit':
+      del row['largest_unit_bytes']
     if fault == 'partial_write':
       del row['worst_scene_write']['drain_ns']
     assert row['peak_send_ns'] == 5_000_001
@@ -8675,3 +8680,53 @@ def test_home_receiver_crc_evidence(change):
   level5.verify_receiver_crc(valid, 9000)
   with pytest.raises(ValueError, match='receiver CRC'):
     level5.verify_receiver_crc({**valid, **change}, 9000)
+
+
+@pytest.mark.parametrize('bad', [None, '-profile:v', '-g', '-bf', '-preset', '-maxrate', '-b:v', '-bufsize'])
+def test_bulk_sim_encoder_budget(monkeypatch, bad):
+  from pathlib import Path
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / 'selfdrive/carrot/cluster'))
+  from cluster_h264_pipeline import H264UsbPipeline
+  from openpilot.tools.jetson.hud_encoder import pipeline_class
+
+  class Base(H264UsbPipeline):
+    def _ffmpeg_command(self, *args):
+      cmd = super()._ffmpeg_command(*args)
+      if bad:
+        cmd[cmd.index(bad)+1] = 'invalid'
+      return cmd
+
+  def command(target):
+    cls = pipeline_class(level5.home_nv12_pipeline(Base, bulk_rate=target), {})
+    pipe = cls(None, 462, 1920, 16, 20, target or '4667k', 1, 'ffmpeg', '', 'ffmpeg', 'libx264', '', '', 0, '', False, 0,
+               False, False, '', False, ffmpeg_threads=2)
+    return pipe._ffmpeg_command('ffmpeg', 'libx264', 'avi')
+
+  if bad:
+    with pytest.raises(ValueError, match='SIM Bulk encoder'):
+      command(level5.SIM_BULK_RATE)
+    return
+  old = command(None)
+  new = command(level5.SIM_BULK_RATE)
+  assert level5.SIM_BULK_RATE == '3800k'
+  assert new == [{'4667k': '3800k', 'ultrafast': 'superfast'}.get(arg, arg) for arg in old]
+  assert all(new[new.index(arg)+1] == val for arg, val in [('-framerate', '20'), ('-preset', 'superfast'), ('-g', '1'),
+                                                           ('-threads:v', '2'), ('-profile:v', 'baseline'), ('-bf', '0')])
+  assert 'repeat-headers=1' in new[new.index('-x264-params')+1]
+
+
+@pytest.mark.parametrize('bulk', [None, (0x04d8, 0x1234)])
+def test_home_encoder_settings_scoped_to_bulk(monkeypatch, bulk):
+  monkeypatch.setattr(level5, 'HOME_BULK', bulk)
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', True)
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5, 'SOAK_FRAMES', 9000)
+  scope = {}
+  worker = level5.native_usb_source(tuned=True, stem=True, front_gpu=True, policy_gpu=True, bundle=True,
+                                    middle=True, fused=True, soak=True, panel=True)
+  exec(level5.bundle_source(worker), scope)
+  code = scope['RENDERER_CODE']
+  compile(code, 'sim-renderer', 'exec')
+  assert f'SIM_BULK_RATE = {level5.SIM_BULK_RATE if bulk else None!r}' in code.splitlines()
+  assert "if HOME_HUD and SIM_BULK_RATE is not None:" in code
+  assert "['--usb-h264-bitrate', SIM_BULK_RATE]" in code
