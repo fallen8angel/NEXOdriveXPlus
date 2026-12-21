@@ -4883,6 +4883,9 @@ def test_cuda_policy_command(monkeypatch, capsys):
   assert 'void nexo_policy' not in level5.native_usb_source(tuned=True, stem=True, late_gpu=True)
   src = level5.native_usb_source(tuned=True, stem=True, policy_gpu=True)
   assert len(shlex.quote(src).encode()) < 130000 and 'build_serialized_network' not in src and 'void nexo_project' not in src
+  assert 'NHWC_PINS' not in src and 'def arm_nhwc(' not in src
+  cpu = level5.native_usb_source(tuned=True, stem=True)
+  assert 'NHWC_PINS = ' in cpu and 'def arm_nhwc(' in cpu
   scope = {}
   exec(src, scope)
   assert scope['JETLINK_POLICY'] and scope['JETLINK_STEM'] and not scope['JETLINK_LATE']
@@ -6910,8 +6913,9 @@ def test_panel_home_recovery_deadline(monkeypatch):
     level5.verify_recovery(dict(row, deadline_ms=150), reference)
 
 
+@pytest.mark.parametrize('short_head', [False, True])
 @pytest.mark.parametrize('fault', ['length', 'short', 'outside_home', 'body', 'legacy', 'ok'])
-def test_home_three_block_raster(monkeypatch, fault):
+def test_home_three_block_raster(monkeypatch, fault, short_head):
   import time
   import zstandard as zstd
   from openpilot.tools.nexo_usb.inference import photo_planes, photo_frame
@@ -6920,7 +6924,9 @@ def test_home_three_block_raster(monkeypatch, fault):
   photo = photo_frame(photo_planes(Path(__file__).resolve().parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg'), 0).tobytes()
   state = bytes(level5.RAW_SIZE-level5.IMAGE_SIZE)
   encoder = level5.StreamEncoder(zstd.ZstdCompressor(level=1))
+  encoder.short_head = short_head
   blocks = encoder.initial(photo, state, pipeline=True, three_way=True)
+  blocks.release_ns = time.perf_counter_ns()
   pieces = []
   def send(lane, secret, kind, seq, payload, timeout):
     # The next stage is not transformed until the preceding write.
@@ -6933,6 +6939,11 @@ def test_home_three_block_raster(monkeypatch, fault):
   link = SimpleNamespace(links=lanes[:2], reserve=lanes[2], three_way=True)
   level5.split_send(link, b'key', 1, blocks, time.monotonic()+1)
   assert pieces[0][0] == 10 and link.last_send['tail_encode_ns'] > 0
+  writes = link.last_send['opening_write_ns']
+  assert 0 < writes[0] < writes[1] < writes[2]
+  decoder = zstd.ZstdDecompressor().decompressobj()
+  assert len(decoder.decompress(pieces[0][1:])) == (104 if short_head else 136)*512
+  assert len(decoder.decompress(pieces[1])) == (80 if short_head else 48)*512
   if fault == 'legacy':
     pieces[0] = b'\x09'+pieces[2][8:12]+pieces[0][1:]
     pieces[2] = len(pieces[0]).to_bytes(4, 'little')+pieces[2][4:8]+pieces[2][12:]
@@ -6946,8 +6957,11 @@ def test_home_three_block_raster(monkeypatch, fault):
     pieces[2] = pieces[2][:8]+bytes([pieces[2][8]^1])+pieces[2][9:]
   def restore():
     packet = level5.split_receive(lanes, b'key', 1, level5.RAW_SIZE+5, time.monotonic()+1)
-    with level5.usb_decode(strips=True, reuse=True) as decode:
-      return decode(packet, b'')
+    checksum, proof = level5.home_receiver_crc()
+    with level5.usb_decode(strips=True, reuse=True, checksum=checksum) as decode:
+      raw = decode(packet, b'')
+      assert proof['checked'] == 1 and proof['accelerated'] == int(proof['backend'] == 'libdeflate')
+      return raw
   if fault in ('ok', 'legacy'):
     assert restore() == photo+state
   else:
@@ -8215,7 +8229,8 @@ def test_home_auxiliary_time_during_reply_is_local(monkeypatch, wake_ms, delay_m
     assert failed['budget_s'] == pytest.approx(.002 if wake_ms == 244 else .020)
 
 
-def test_home_native_packing_bounds_and_byte_exactness(monkeypatch):
+@pytest.mark.parametrize('short_head', [False, True])
+def test_home_native_packing_bounds_and_byte_exactness(monkeypatch, short_head):
   import numpy as np
   import zstandard as zstd
   native = level5.home_native_overlap()
@@ -8227,6 +8242,7 @@ def test_home_native_packing_bounds_and_byte_exactness(monkeypatch):
   src = rng.integers(0, 256, (6, 128, 256), np.uint8)
   state = rng.bytes(level5.RAW_SIZE-level5.IMAGE_SIZE)
   enc = level5.StreamEncoder(level5.StripCompressor(zstd.ZstdCompressor(level=1), None))
+  enc.short_head = short_head
   image = src.tobytes()+src[..., ::-1].tobytes()
   def opening(raw, pack):
     enc.head_pack = pack
@@ -8527,3 +8543,80 @@ def test_home_small_send_identical_across_partial_writes(monkeypatch, size):
     assert fast.sock.attempts == 2 and fast._send_deadline is None
     assert fast.last_send['bytes_written'] == slow.last_send['bytes_written']
     assert b.recv(10000) == d.recv(10000)
+
+
+@pytest.mark.parametrize('weak', [0, 1, 2])
+@pytest.mark.parametrize('window', [None, 23, 24, 25])
+def test_home_opening_window_floor(weak, window):
+  windows = [dict(mss=1448, cwnd=20) for _ in range(3)]
+  windows[weak] = dict(mss=1024, cwnd=window) if window else None
+  assert level5.home_opening_rows(windows) == ([104, 80, 72] if window and window >= 24 else [136, 48, 72])
+
+
+@pytest.mark.parametrize('fault', ['none', 'order', 'early', 'late', 'missing', 'window', 'mode', 'fallback', 'bool', 'fraction'])
+def test_home_opening_timing_cannot_hide_latency(monkeypatch, fault):
+  import numpy as np
+  monkeypatch.setattr(level5, 'HOME_HUD', fault != 'mode')
+  windows = [dict(mss=1448, cwnd=20) for _ in range(3)]
+  trace = [(1, 2, 5, 2, 9, 15, 0, 0)] * 2
+  lanes = [6803, 21714, 14489]
+  panel = level5.panel_observations(trace, np.zeros((2, 9), dtype=int), windows, lanes, 0)
+  report = dict(misses=0, trace=level5.bridge_trace(trace, 0, 0), panel_timing=panel, first_lanes=lanes,
+                idle_reserve_replies=0, idle_intake_receipts=0, reflected_first=fault != 'fallback',
+                opening_luma_rows=[104, 80, 72], opening_write_ns=[7, 9, 11],
+                response_pair=dict(reply_rescues=0, reply_rescue_first=0, receipts=0, reserve_ack_hints=0, reserve_quick_ack_supported=True))
+  if fault == 'none':
+    level5.verify_panel_observations(report)
+    return
+  if fault == 'window':
+    windows[0]['cwnd'] = 10
+  if fault == 'fraction':
+    report['opening_luma_rows'][0] = 104.0
+  if fault == 'missing':
+    del report['opening_write_ns']
+  if fault in ('order', 'early', 'late', 'bool'):
+    report['opening_write_ns'] = {'order': [7, 7, 9], 'early': [5, 9, 11], 'late': [7, 9, 12], 'bool': [True, 9, 11]}[fault]
+  with pytest.raises(ValueError, match='opening dispatch|Opening writes'):
+    level5.verify_panel_observations(report)
+
+
+@pytest.mark.parametrize('reason', ['unavailable', 'probe_mismatch', 'clock_unavailable', 'no_gain', 'faster'])
+def test_home_receiver_crc_choice(monkeypatch, reason):
+  import ctypes
+  import zlib
+  class Library:
+    def __call__(self, seed, data, size):
+      assert seed == 0
+      return zlib.crc32(ctypes.string_at(data, size)) ^ int(reason == 'probe_mismatch')
+
+  def load(name):
+    assert name == 'libdeflate.so.0'
+    if reason == 'unavailable':
+      raise OSError
+    return SimpleNamespace(libdeflate_crc32=Library())
+
+  with monkeypatch.context() as patch:
+    patch.setattr(ctypes, 'CDLL', load)
+    native = {'clock_unavailable': 0, 'no_gain': 95}.get(reason, 94)
+    times = iter([tick for cost in (100, native, native, 100, 100, native) for tick in (0, cost)])
+    patch.setattr(level5, 'time', SimpleNamespace(thread_time_ns=lambda: next(times)))
+    check, report = level5.home_receiver_crc()
+  assert report['reason'] == reason
+  assert report['backend'] == ('libdeflate' if reason == 'faster' else 'zlib')
+  raw = bytearray(level5.RAW_SIZE)
+  for i in range(level5.PANEL_WARMUPS+1):
+    raw[-1] = i
+    assert check(raw) == zlib.crc32(raw)
+  assert check(bytes(raw)) == zlib.crc32(raw)
+  assert report['accelerated'] == ((level5.PANEL_WARMUPS+1) if reason == 'faster' else 0)
+  level5.verify_receiver_crc(report, 1)
+
+
+@pytest.mark.parametrize('change', [dict(checked=9001), dict(checked=True), dict(accelerated=-1), dict(accelerated=9012),
+                                    dict(backend='zlib'), dict(reason='no_gain'), dict(four_calls_cpu_ns=[100, 95]),
+                                    dict(four_calls_cpu_ns=[True, 1]), dict(four_calls_cpu_ns=None)])
+def test_home_receiver_crc_evidence(change):
+  valid = dict(backend='libdeflate', reason='faster', checked=9011, accelerated=9011, four_calls_cpu_ns=[100, 94])
+  level5.verify_receiver_crc(valid, 9000)
+  with pytest.raises(ValueError, match='receiver CRC'):
+    level5.verify_receiver_crc({**valid, **change}, 9000)

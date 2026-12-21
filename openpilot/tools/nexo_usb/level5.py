@@ -3874,11 +3874,12 @@ class OpeningBlocks:
   """One lossless Zstd frame. Queue a complete first block before compressing the remaining rows."""
   pack_rest = image_crc = None
 
-  def __init__(self, raw, state, compressor, *, three_way=False, early=False, packed_head=False):
+  def __init__(self, raw, state, compressor, *, three_way=False, early=False, packed_head=False, short_head=False):
     import numpy as np
     import zlib
     import zstandard as zstd
     if three_way:
+      self.short_head = short_head
       self.raster(raw, state, compressor, early, packed_head)
       return
     data = bytearray(raw[:IMAGE_SIZE//2])
@@ -3905,9 +3906,12 @@ class OpeningBlocks:
     data, codec = workspace
     source = np.frombuffer(raw, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
     y = np.frombuffer(data, np.uint8, 256*512).reshape(256, 512)
-    # Keep the 96-row cut for replay of older tests. Staged home requests use 136/48/72.
+    # Keep the original transform boundaries. Only the Zstd flush point moves.
     cut = 96 if early else 136
     head = y[:cut]
+    if self.short_head:
+      require(HOME_HUD and not early, 'Invalid short opening')
+      self.middle = y[104:184]
     self.rows = y[cut:]
     self.source = source
     self.chroma = np.frombuffer(data, np.uint8, 2*128*256, y.size).reshape(2, 128, 256)
@@ -3916,7 +3920,7 @@ class OpeningBlocks:
     self.ctx = codec.compressobj(size=len(data))
     if not packed_head:
       self.luma(source[:, :len(head)//2], head)
-    body = self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
+    body = self.ctx.compress(head[:104] if self.short_head else head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
     if HOME_HUD and not early:
       # The third lane authenticates the original checksum, after both earlier writes.
       self.checksum_input = raw, state
@@ -3947,7 +3951,8 @@ class OpeningBlocks:
       self.luma(self.source[:, 68:92], rows)
     self.rows = self.rows[48:]
     self.tail = self.tail[rows.size:]
-    return self.ctx.compress(rows)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
+    # Include the 32 already packed rows deferred from the first write.
+    return self.ctx.compress(self.middle if self.short_head else rows)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
 
   @staticmethod
   def last_rows(source, rows, uv):
@@ -3978,6 +3983,7 @@ def split_send(link, secret, kind, payload, until):
   links = (*link.links, link.reserve) if getattr(link, 'three_way', False) else link.links
   pieces = [payload.first] if streamed else [payload[j*len(payload)//len(links):(j+1)*len(payload)//len(links)] for j in range(len(links))]
   staged = streamed and len(links) == 3 and HOME_HUD and hasattr(payload, 'chroma') and len(payload.rows) == 120
+  writes = [] if staged and hasattr(payload, 'release_ns') else None
   if staged:
     require(pieces[0][:1] == b'\x0a', 'Invalid home opening')
   for j, lane in enumerate(links):
@@ -4006,7 +4012,11 @@ def split_send(link, secret, kind, payload, until):
     require(remaining > 0, 'Expired split request')
     usb_send(lane, secret+b'first'+bytes([j]), kind, 1, piece, timeout=remaining)
     sizes.append(lane.last_send['bytes_written'])
+    if writes is not None:
+      writes.append(time.perf_counter_ns()-payload.release_ns)
   link.last_send = dict(bytes_written=sum(sizes), first_lanes=sizes, tail_encode_ns=extra_ns)
+  if writes:
+    link.last_send['opening_write_ns'] = writes
 
 
 def split_receive(links, secret, kind, maximum, deadline):
@@ -4387,6 +4397,7 @@ class StreamEncoder:
     self.packed_hits = 0
     self.opening = None
     self.early = False
+    self.short_head = False
 
   def overlap_equal(self, pixels, previous):
     # uint8 rows have 254..256 columns. Compare eight bytes per flag, including
@@ -4468,7 +4479,8 @@ class StreamEncoder:
         if self.opening is None:
           self.prepare_opening()
         workspace, self.opening = self.opening, None
-        blocks = OpeningBlocks(raw, state, workspace, three_way=True, early=self.early, packed_head=packed_head)
+        blocks = OpeningBlocks(raw, state, workspace, three_way=True, early=self.early, packed_head=packed_head,
+                               short_head=self.short_head)
         if HOME_HUD and not self.early:
           blocks.pack_rest, blocks.image_crc = self.pack_rest, self.image_crc
         return blocks
@@ -4556,10 +4568,59 @@ def usb_count(balanced, *, soak=False):
   return FRAMES * (2 if balanced else 1)
 
 
-def usb_decode(*, strips=False, reuse=False):
+def home_receiver_crc():
+  """Carrot request_chunks receiver CRC, adapted for owned Jetson buffers. See tools/jetson/LICENSE.jetlink."""
+  import ctypes as c
+  import zlib
+  report = dict(backend='zlib', reason='unavailable', checked=0, accelerated=0)
+  method = zlib.crc32
+  try:
+    crc = c.CDLL('libdeflate.so.0').libdeflate_crc32
+    crc.argtypes = c.c_uint32, c.c_void_p, c.c_size_t
+    crc.restype = c.c_uint32
+  except (OSError, AttributeError):
+    pass
+  else:
+    def fast(buf):
+      return crc(0, c.byref(c.c_ubyte.from_buffer(buf)), len(buf))
+
+    sample = bytearray(range(256))*(RAW_SIZE//256+1)
+    sample = sample[:RAW_SIZE]
+    if all(fast(buf) == zlib.crc32(buf) for buf in (bytearray(range(255)), bytearray(RAW_SIZE), sample)):
+      costs = [[], []]
+      for j in (0, 1, 1, 0, 0, 1):
+        start = time.thread_time_ns()
+        for _ in range(4):
+          (zlib.crc32, fast)[j](sample)
+        costs[j].append(time.thread_time_ns()-start)
+      base, native = [sorted(row)[1] for row in costs]
+      if min(base, native) <= 0:
+        report['reason'] = 'clock_unavailable'
+      elif native*100 < base*95:
+        method = fast
+        report.update(backend='libdeflate', reason='faster')
+      else:
+        report['reason'] = 'no_gain'
+      if min(base, native) > 0:
+        report['four_calls_cpu_ns'] = [base, native]
+    else:
+      report['reason'] = 'probe_mismatch'
+
+  def checksum(raw):
+    report['checked'] += 1
+    if method is not zlib.crc32 and isinstance(raw, bytearray):
+      report['accelerated'] += 1
+      return method(raw)
+    return zlib.crc32(raw)
+  return checksum, report
+
+
+def usb_decode(*, strips=False, reuse=False, checksum=None):
   """Use JetPack's libzstd directly. Fixed output allocation, one context per stream, no pip installs."""
   import ctypes as c
   import zlib
+  if checksum is None:
+    checksum = zlib.crc32
   from contextlib import contextmanager
   z = c.CDLL('libzstd.so.1')
   ptr, size = c.c_void_p, c.c_size_t
@@ -4617,7 +4678,7 @@ def usb_decode(*, strips=False, reuse=False):
             raw = bytes(motion_strips(dest[:size], prior, vectors, restore=True, compact=flag == 6))
         else:
           raw = bytes(motion_xor(dest.raw, prior, vectors)) if flag == 3 else dest.raw
-      require(len(raw) == RAW_SIZE and zlib.crc32(raw) == crc, 'Temporal checksum failed')
+      require(len(raw) == RAW_SIZE and checksum(raw) == crc, 'Temporal checksum failed')
       return raw
     try:
       yield restore
@@ -6403,6 +6464,13 @@ class PanelFrames:
     return pair
 
 
+def home_opening_rows(windows):
+  """Launch sooner only when the middle lane has headroom for the larger second block."""
+  if len(windows) == 3 and all(w and w['mss']*w['cwnd'] >= 24*1024 for w in windows):
+    return [104, 80, 72]
+  return [136, 48, 72]
+
+
 def panel_observations(trace, metrics, windows, first_lanes, last):
   """Summarize slack after the run, without extra socket or clock reads on the hot path."""
   late = sorted((i for i in range(1, len(trace)) if trace[i][5] > 50_000_000), key=lambda i: -trace[i][5])
@@ -6548,6 +6616,12 @@ def verify_panel_observations(data):
   require(isinstance(windows, list) and len(windows) == 3 and all(w is None or
           (isinstance(w, dict) and all(type(w.get(k)) is int and 0 < w[k] < 2**32 for k in ('mss', 'cwnd'))) for w in windows),
           'Invalid opening TCP evidence')
+  if 'opening_luma_rows' in data or 'opening_write_ns' in data:
+    writes = data.get('opening_write_ns')
+    require(HOME_HUD and data.get('reflected_first') is True and data.get('opening_luma_rows') == home_opening_rows(windows)
+            and all(type(n) is int for n in data['opening_luma_rows'])
+            and isinstance(writes, list) and len(writes) == 3 and all(type(v) is int for v in writes)
+            and 0 < writes[0] < writes[1] < writes[2], 'Invalid opening dispatch')
   above = report.get('above_initial_cwnd')
   require(isinstance(above, list) and len(above) == 3 and all(flag is (n > w['mss']*w['cwnd'] if w else None)
           for flag, n, w in zip(above, data['first_lanes'], windows, strict=True)), 'Invalid opening window comparison')
@@ -6564,6 +6638,9 @@ def verify_panel_observations(data):
               'service_ns', 'total_ns', 'voluntary_switches', 'involuntary_switches', 'comma_retrans', 'jetson_retrans')
     require(isinstance(row, dict) and all(type(row.get(k)) is int and row[k] >= 0 for k in fields), 'Invalid panel counters')
     i, total = row['frame'], row['total_ns']
+    if not j and 'opening_write_ns' in data:
+      before = row['wake_ns']+row['guard_ns']+row['encode_ns']
+      require(before <= writes[0] and writes[2] <= before+row['send_ns'], 'Opening writes outside send interval')
     duration_ok = total > 50_000_000 if j < len(slots) else 45_000_000 <= total <= 50_000_000
     require((i == 0 if not j else 1 <= i <= SOAK_FRAMES and duration_ok) and i not in seen
             and row['prep_late_ns']+row['wait_late_ns'] == row['wake_ns']
@@ -6838,6 +6915,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     runqueue = {} if HOME_HUD else None
     queue_fd = getattr(link, 'queue_fd', None)
     windows = opening_windows(link)
+    if HOME_HUD and link.split_first and link.intake:
+      encoder.short_head = home_opening_rows(windows)[0] == 104
     peak_gap = (0, 0)
   split = middle and link.split_first
   if split:
@@ -6903,6 +6982,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if split and not i:
       image_bytes = memoryview(np.ascontiguousarray(image)).cast('B').toreadonly()
       payload = encoder.initial(image_bytes, bridge_state(packed), pipeline=link.intake, three_way=link.three_way)
+      if HOME_HUD and accelerated and isinstance(payload, OpeningBlocks):
+        payload.release_ns = scheduled
       reflected = isinstance(payload, OpeningBlocks) or payload[0] == 7
     elif bounded and i:
       # Retain the previous pair through the overlap check. Only overwrite the older buffer.
@@ -7038,6 +7119,10 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if not i:
       if split:
         first_lanes = link.last_send['first_lanes']
+        if HOME_HUD and accelerated and reflected:
+          first_writes = link.last_send['opening_write_ns']
+          if journal is not None:
+            journal.update(opening_luma_rows=home_opening_rows(windows), opening_write_ns=first_writes)
         tail_ns = link.last_send['tail_encode_ns']
         first_encode_ms = round((sent-start+tail_ns)*1e-6, 6)
       first_size = link.last_send['bytes_written']
@@ -7080,6 +7165,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       result['native_steady_crc_frames'] = encoder.hits if encoder.image_crc is not None else 0
     if split:
       result.update(first_lanes=first_lanes, first_encode_ms=first_encode_ms)
+      if HOME_HUD and accelerated and reflected:
+        result.update(opening_luma_rows=home_opening_rows(windows), opening_write_ns=first_writes)
       if link.intake:
         result.update(tail_encode_ms=round(tail_ns*1e-6, 6), steady_elapsed_s=round((end-first_end)*1e-9, 6))
   if balanced:
@@ -10111,7 +10198,8 @@ def native_usb_trial(release, progress):
     progress['phase'] = 'wire_' + key
     listener = usb_listener(key) if schedule is None else usb_listener(key, schedule=schedule)
     with ExitStack() as scope:
-      restore = scope.enter_context(usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned'))
+      checksum, crc_report = home_receiver_crc() if JETLINK_PANEL and HOME_HUD and key == 'native_tuned' else (None, None)
+      restore = scope.enter_context(usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned', checksum=checksum))
       link, secret = scope.enter_context(listener)
       if panel is not None and not isinstance(panel, dict):
         link.panel_clock = panel
@@ -10132,6 +10220,8 @@ def native_usb_trial(release, progress):
       if JETLINK_PANEL:
         panel_scope.close()
         records[key].update(panel_statistics(link, panel, warm_digest))
+        if crc_report is not None:
+          records[key]['receiver_crc'] = crc_report
     if tuned:
       digest = hashlib.sha256()
       for image in frames:
@@ -10316,7 +10406,9 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
                'BOUND_POLICY_SHA', 'TAIL_PINS', 'PROJECTION_PINS', 'ARM_STEM', 'VISION_PINS', 'NHWC_PINS', 'GROUPS', 'DEPTH_PINS'):
     if name == 'NATIVE_PATHS' and (folded or tuned):
       continue  # Assigned below. Avoid shipping an overwritten literal in the legacy SSH argument.
-    if front_gpu and name in ('ARM_LATE', 'TAIL_PINS', 'PROJECTION_PINS', 'NHWC_PINS', 'NATIVE_PROFILES'):
+    if (late_gpu or policy_gpu) and name == 'NHWC_PINS':
+      continue  # These workers omit arm_nhwc below. Keep its digest table with its consumer.
+    if front_gpu and name in ('ARM_LATE', 'TAIL_PINS', 'PROJECTION_PINS', 'NATIVE_PROFILES'):
       continue
     value = ARM_SCHEDULES[:1] if front_gpu and name == 'ARM_SCHEDULES' else globals()[name]
     preamble += f'{name} = {value!r}\n'
@@ -10371,7 +10463,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions += (panel_history, bench_tcp, panel_statistics, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed,
                   panel_reference, panel_cpu_trial, send_reference)
     if HOME_HUD:
-      functions += (home_output_token, home_reference_packet, home_reference_error, send_home_reference, home_read_counts,
+      functions += (home_receiver_crc, home_output_token, home_reference_packet, home_reference_error, send_home_reference, home_read_counts,
                     home_runqueue_ns, home_reply_fd, watch_home_replies, home_reply_event, home_fault_line, home_stop_observer)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window, start_panel,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
@@ -10395,6 +10487,22 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     return preamble + body
   # Leave kernel literals in the preamble intact. Keep older uncompressed SSH workers below MAX_ARG_STRLEN.
   return preamble + '\n'.join(line for line in body.splitlines() if line.strip() and not line.lstrip().startswith('# ')) + '\n'
+
+
+def verify_receiver_crc(proof, count):
+  require(isinstance(proof, dict) and all(type(proof.get(k)) is int for k in ('checked', 'accelerated'))
+          and proof['checked'] == PANEL_WARMUPS+count+1 and 0 <= proof['accelerated'] <= proof['checked'],
+          'Invalid receiver CRC counts')
+  costs = proof.get('four_calls_cpu_ns')
+  if costs is None:
+    require(proof.get('reason') in ('unavailable', 'probe_mismatch', 'clock_unavailable'), 'Missing receiver CRC probe')
+    selected = False
+  else:
+    require(isinstance(costs, list) and len(costs) == 2 and all(type(n) is int and n > 0 for n in costs), 'Invalid receiver CRC costs')
+    selected = costs[1]*100 < costs[0]*95
+    require(proof.get('reason') == ('faster' if selected else 'no_gain'), 'Inconsistent receiver CRC probe')
+  require(proof.get('backend') == ('libdeflate' if selected else 'zlib') and (selected or not proof['accelerated']),
+          'Inconsistent receiver CRC selection')
 
 
 def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False, late_gpu=False, policy_gpu=False,
@@ -10636,6 +10744,8 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
                     and crc_frames == (data['verified_predictions'] if settings['native_image_crc'] else 0),
                     'Invalid native CRC frame count')
         verify_panel_observations(data)
+        if HOME_HUD and ('opening_luma_rows' in data or 'receiver_crc' in paths['native_tuned']):
+          verify_receiver_crc(paths['native_tuned'].get('receiver_crc'), count)
         verify_reply_windows(paths['native_tuned'], count)
         for side in (paths['native_tuned']['request_pair'], data['response_pair']):
           require(type(side.get('partial_deferred')) is int and 0 <= side['partial_deferred'] <= count-side['early_copies'],
@@ -11019,7 +11129,7 @@ def run_cli(args, parser):
               trial = 'jetlink_home_hud' if HOME_HUD else 'jetlink_live_hud'
               if HOME_HUD:
                 report.update(simulated_drive=True, vehicle_data_published=False, hud_ffmpeg_threads=2,
-                              hud_encoder_input='nv12', opening_luma_rows=[136, 48, 72], normal_reply_probe_ms=4,
+                              hud_encoder_input='nv12', opening_luma_rows=usb.get('opening_luma_rows'), normal_reply_probe_ms=4,
                               single_retrans_reply_probe_ms=3,
                               delayed_request_stagger_ms=1, immediate_request_after_ms=20, opening_crc_lane=3, final_wait_us=0)
               report['previous_9001_identical'] = usb.get('received_sha256') == RENDERER_BASELINE
