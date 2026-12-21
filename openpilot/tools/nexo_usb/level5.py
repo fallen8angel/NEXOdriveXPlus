@@ -4915,9 +4915,13 @@ def soak_verdict(path, count):
           and isinstance(row['reason'], str) and bool(row['faults']) == bool(row['reason'])
           and all(valid_peak(row[k]) for k in ('span_s', 'observed_s', 'max_deficit_frames', 'worst_interval_mean_ms'))
           and row['span_s'] <= row['observed_s']+1.25, 'Invalid HUD window')
-  acks = path['request_pair']['receipts']
-  require(type(acks) is int and type(usb['response_pair']['receipts']) is int
-          and acks == usb['response_pair']['receipts'] == count-path['request_pair']['rescue_first'], 'Missing intake receipts')
+  acks = 0
+  if HOME_BULK:
+    require(usb.get('transport') == 'ffs_bulk' and path['bulk']['frames'] == count+1, 'Missing bulk receipt')
+  else:
+    acks = path['request_pair']['receipts']
+    require(type(acks) is int and type(usb['response_pair']['receipts']) is int
+            and acks == usb['response_pair']['receipts'] == count-path['request_pair']['rescue_first'], 'Missing intake receipts')
   duration = usb['steady_elapsed_s']
   require(valid_peak(duration) and duration >= (count-1)*.05 and abs(duration-row['observed_s']) < 1, 'Invalid soak interval')
   fps = row['writes']/row['span_s'] if row['span_s'] else 0.
@@ -4986,6 +4990,7 @@ def panel_score(row, elapsed, exact):
 
 JETLINK_RENDERER = False
 HOME_HUD = False
+HOME_BULK = None
 RENDERER_CODE = None
 RENDERER_AUTH = '/run/carrot-jetlink-xorg/Xauthority'
 RENDERER_BASELINE = 'db52a029e527326ae2e1bc7e1134578aad5120c3fc97499c593346f88f8195b3'
@@ -5638,7 +5643,8 @@ def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False, 
       frames.append(prior)
     else:
       # Compare every byte before queue feedback. Hold just a view until the next decode.
-      require(len(frames[i]) == IMAGE_SIZE and raw.startswith(frames[i]), 'Changed USB replay images')
+      fixture = frames[i]
+      require(len(fixture) == IMAGE_SIZE and raw.startswith(fixture), 'Changed USB replay images')
       prior = memoryview(raw)[:IMAGE_SIZE].toreadonly() if delta_replies else raw[:IMAGE_SIZE]
     packed = usb_controls(i, hidden)
     require((bridge_state(packed) if USB_BRIDGE else packed.tobytes()) == raw[IMAGE_SIZE:], 'Remote feedback mismatch')
@@ -6465,6 +6471,380 @@ class PanelFrames:
     pair[1, :, :128-y] = self.reverse[:, y:]
     pair[1, :, 128-y:] = self.reverse[:, :y]
     return pair
+
+
+class HomeReplay:
+  """Generate a bounded fixture instead of ever allocating the 96 MiB photo history."""
+  def __init__(self, planes, count):
+    self.count = count
+    seed = planes.copy()
+    self.photo = PanelFrames(seed)
+    self.retained = seed.nbytes + self.photo.reverse.nbytes + self.photo.pairs.nbytes
+
+  def __len__(self):
+    return self.count
+
+  def __getitem__(self, index):
+    if isinstance(index, slice):
+      # Qualification keeps its batch. Individual frames are consumed before the next read.
+      return [bytes(self[i]) for i in range(*index.indices(self.count))]
+    if not 0 <= index < self.count:
+      raise IndexError(index)
+    return memoryview(self.photo(index)).cast('B').toreadonly()
+
+
+def bulk_gadget(root=Path('/sys/kernel/config/usb_gadget/g1'), mount=Path('/dev/ffs-nexo-ai'),
+                mounts=Path('/proc/self/mountinfo'), udc=Path('/sys/class/udc')):
+  """Inspect a provisioned composite. Never open ep0 or change the active gadget."""
+  name = (root / 'UDC').read_text().strip()
+  require(name == 'a600000.dwc3' and (udc / name / 'state').read_text().strip() == 'configured'
+          and (udc / name / 'current_speed').read_text().strip() in ('super-speed', 'super-speed-plus'),
+          'No active SuperSpeed g1')
+  configs = list((root / 'configs').iterdir())
+  require(len(configs) == 1, 'Ambiguous g1 configuration')
+  targets = [p.resolve(strict=True) for p in configs[0].iterdir() if p.is_symlink()]
+  functions = (root / 'functions').resolve(strict=True)
+  require(any(p.parent == functions and p.name.startswith('ncm.') and (p / 'ifname').read_text().strip() == 'usb0'
+              for p in targets), 'Missing co-resident usb0')
+  if functions / 'ffs.nexo-ai' not in targets:
+    return None
+  records = [line.split(' - ', 1)[1].split()[:2] for line in mounts.read_text().splitlines()
+             if line.split()[4] == str(mount)]
+  require(not mount.is_symlink() and records == [['functionfs', 'nexo-ai']], 'Untrusted FunctionFS mount')
+  require(all((mount / ep).is_file() and not (mount / ep).is_symlink() for ep in ('ep0', 'ep1', 'ep2')),
+          'Missing dedicated FunctionFS endpoints')
+  ids = tuple(int((root / field).read_text(), 16) for field in ('idVendor', 'idProduct'))
+  require(all(0 < v <= 65535 for v in ids), 'Invalid gadget identity')
+  return ids
+
+
+def bulk_target(net, ids):
+  """Select only the unclaimed AI interface on the same physical device as cdc_ncm."""
+  ncm = net.resolve(strict=True)
+  device = ncm.parent
+  def number(path):
+    return int(path.read_text().strip(), 16)
+  require((ncm / 'driver').resolve(strict=True).name == 'cdc_ncm' and float((device / 'speed').read_text()) >= 5000
+          and tuple(number(device / field) for field in ('idVendor', 'idProduct')) == ids, 'Unexpected NCM parent')
+  choices = [p for p in device.glob(device.name + ':*') if (p / 'interface').is_file()
+             and (p / 'interface').read_text().strip() == 'NEXO FE AI bench']
+  require(len(choices) == 1, 'Missing or ambiguous dedicated AI interface')
+  target, = choices
+  require(target != ncm and target.parent == device and not target.is_symlink()
+          and not (target / 'driver').is_symlink() and not (target / 'driver').exists()
+          and all(number(target / field) == 255 for field in ('bInterfaceClass', 'bInterfaceSubClass', 'bInterfaceProtocol'))
+          and number(target / 'bAlternateSetting') == 0, 'Reserved or active interface')
+  endpoints = list(target.glob('ep_*'))
+  require(len(endpoints) == 2 and all(number(p / 'bmAttributes') == 2 and number(p / 'wMaxPacketSize') == 1024
+                                     for p in endpoints), 'Invalid SS bulk endpoints')
+  out_addr, in_addr = sorted(number(p / 'bEndpointAddress') for p in endpoints)
+  require(1 <= out_addr <= 15 and 129 <= in_addr <= 143, 'Invalid bulk directions')
+  return (int((device / 'busnum').read_text()), int((device / 'devnum').read_text()),
+          int((device / 'bConfigurationValue').read_text()), number(target / 'bInterfaceNumber'), in_addr, out_addr)
+
+
+@contextmanager
+def bulk_host(ids):
+  import usb1
+  from openpilot.selfdrive.modeld.jetlink import protocol as wire
+  from openpilot.tools.jetson.transport.usbbulk import UsbBulkTransport
+  net = Path('/sys/class/net') / usb_interface() / 'device'
+  target = bulk_target(net, ids)
+  bus, address, config, interface, ep_in, ep_out = target
+  with usb1.USBContext() as context:
+    devices = [d for d in context.getDeviceIterator(skip_on_error=True)
+               if (d.getBusNumber(), d.getDeviceAddress(), d.getVendorID(), d.getProductID()) == (bus, address, *ids)]
+    require(len(devices) == 1 and devices[0].getDeviceSpeed() >= usb1.SPEED_SUPER, 'Bulk device changed')
+    handle = devices[0].open()
+    try:
+      require(handle.getConfiguration() == config and bulk_target(net, ids) == target, 'Changed USB configuration')
+      handle.claimInterface(interface)
+      try:
+        link = UsbBulkTransport(handle, timeout_ms=OUTAGE_MS, interface=interface, ep_in=ep_in, ep_out=ep_out)
+        link.wire_protocol = wire
+        yield link
+      finally:
+        handle.releaseInterface(interface)
+    finally:
+      handle.close()
+  require(bulk_target(net, ids) == target, 'USB changed during AI replay')
+  usb_interface()
+
+
+def bulk_ffs(reader, writer):
+  from openpilot.tools.jetson.transport.base import StreamTransport
+  from openpilot.selfdrive.modeld.jetlink import protocol as wire
+
+  class BorrowedEndpoints(StreamTransport):
+    wire_protocol = wire
+    read_chunk = read_slack = 16384
+    write_chunk = 512 * 1024
+    tx_align = wire.GADGET_TX_ALIGN
+
+    def _read_limit(self, missing):
+      return self.read_chunk
+
+    def _read_into(self, dest, timeout):
+      n = os.readv(reader, [dest])
+      require(n > 0, 'Bulk disconnected')
+      return n
+
+    def _write(self, bufs):
+      n = os.writev(writer, bufs)
+      require(n == sum(b.nbytes for b in bufs), 'Short FunctionFS transfer')
+      return n
+
+    def close(self):
+      # The I/O thread owns the two data descriptors. No UDC watchdog or ep0 access.
+      pass
+
+  return BorrowedEndpoints(rx_size=32768)
+
+
+@contextmanager
+def bulk_endpoints(ids):
+  """Keep data fd ownership in the worker even if a FunctionFS syscall ignores O_NONBLOCK."""
+  from contextlib import ExitStack
+  require(bulk_gadget() == ids, 'Changed g1 identity')
+  with ExitStack() as stack:
+    def endpoint(name, mode):
+      fd = os.open('/dev/ffs-nexo-ai/' + name, mode | os.O_NOFOLLOW | os.O_CLOEXEC)
+      stack.callback(os.close, fd)
+      fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      return fd
+    stream = bulk_ffs(endpoint('ep1', os.O_RDONLY), endpoint('ep2', os.O_WRONLY))
+    require(bulk_gadget() == ids, 'Changed FunctionFS mount')
+    yield stream
+
+
+def bulk_remaining(until):
+  remaining = (until-time.perf_counter_ns())*1e-9
+  require(remaining > 0, 'Bulk deadline exceeded')
+  return remaining
+
+
+@contextmanager
+def bulk_io(ids, secret, opener=bulk_endpoints):
+  """One in-flight request. A stuck endpoint ends the bench without detaching g1."""
+  import queue
+  import threading
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  jobs, results = queue.Queue(1), queue.Queue(1)
+  stop = threading.Event()
+
+  def pump():
+    try:
+      with opener(ids) as stream:
+        while not stop.is_set():
+          job = jobs.get()
+          if job is None or stop.is_set():
+            return
+          seq, packet, until = job
+          usb_send(stream, secret, Msg.INFER_REQ, seq, packet, timeout=bulk_remaining(until))
+          reply = usb_receive(stream, secret, Msg.INFER_RESP, seq, 5164, timeout=bulk_remaining(until))
+          bulk_remaining(until)
+          results.put_nowait(reply)
+    except Exception as exc:
+      results.put_nowait(exc)
+
+  def roundtrip(seq, packet, until):
+    require(not stop.is_set(), 'Abandoned bulk session')
+    jobs.put_nowait((seq, packet, until))
+    try:
+      reply = results.get(timeout=bulk_remaining(until))
+      if isinstance(reply, Exception):
+        raise RuntimeError(f'Bulk worker stopped: {reply}') from reply
+      bulk_remaining(until)
+      return reply
+    except queue.Empty as exc:
+      stop.set()
+      raise TimeoutError('FunctionFS data endpoint timeout') from exc
+    except Exception:
+      stop.set()
+      raise
+
+  thread = threading.Thread(target=pump, daemon=True)
+  thread.start()
+  try:
+    yield roundtrip
+  finally:
+    stop.set()
+    try:
+      jobs.put_nowait(None)
+    except queue.Full:
+      pass
+    thread.join(.02)
+  require(not thread.is_alive() and results.empty(), 'Unconfirmed bulk cleanup')
+
+
+def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, samples, panel, panel_scope, records):
+  """NCM setup only. All resets, recurrent images, controls and results travel on bulk."""
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  count = usb_count(True)
+  require(len(frames) == len(expected) == count+1 and panel is not None, 'Incomplete bulk trial')
+  outputs, durations = [], []
+  images, results = hashlib.sha256(), hashlib.sha256()
+  zero = np.zeros(524, np.float32)
+  warm = bytes(IMAGE_SIZE) + bridge_state(zero)
+  hidden = zero[12:]
+  hud = HudWindow()
+  with bulk_host(HOME_BULK) as stream:
+    usb_send(control.links[0], secret, Msg.HELLO_RESP, 0, b'bulk-1', timeout=.15)
+    for i in range(-PANEL_WARMUPS, count+1):
+      panel.check()
+      seq = i + PANEL_WARMUPS + 1
+      raw = usb_receive(stream, secret, Msg.INFER_REQ, seq, RAW_SIZE, timeout=OUTAGE_MS*.001)
+      arrived = time.perf_counter_ns()
+      require(len(raw) == RAW_SIZE, 'Invalid bulk length')
+      if i < 0:
+        require(raw == warm, 'Invalid bulk warm-up')
+        run.reset()
+        controls = zero
+      else:
+        require(raw.startswith(frames[i]), f'Bulk photo drift at {i}')
+        controls = usb_controls(i, hidden)
+        require(raw[IMAGE_SIZE:] == bridge_state(controls), f'Bulk feedback drift at {i}')
+        images.update(memoryview(raw)[:IMAGE_SIZE])
+      actual = run(np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(spec.warped_shape), controls)
+      if i >= 0:
+        require(actual.tobytes() == expected[i].tobytes(), f'Jetson original output drift at frame {i}')
+        hidden = actual[spec.output_slices['hidden_state']]
+        outputs.append(actual)
+        results.update(actual.tobytes())
+      service = time.perf_counter_ns()-arrived
+      reply = bridge_reply(actual, service, 0)
+      until = arrived+OUTAGE_MS*1_000_000
+      usb_send(stream, secret, Msg.INFER_RESP, seq, reply, timeout=bulk_remaining(until))
+      bulk_remaining(until)
+      if i == -1:
+        warm_digest = hashlib.sha256(reply[12:]).hexdigest()
+        reset_warm_session(run, session, gpu)
+        run = observe_cpu(run, samples)
+      if i >= 0:
+        durations.append(service*1e-6)
+        if i == 0:
+          panel.start = time.monotonic_ns()
+        if i == count:
+          panel.end = time.monotonic_ns()
+        panel.frame = i
+        panel.check()
+        if i % 5 == 0:
+          hud.observe()
+    require(usb_receive(stream, secret, Msg.INFER_REQ, seq+1, 32, timeout=OUTAGE_MS*.001) == results.digest(),
+            'Unconfirmed bulk result stream')
+    usb_send(stream, secret, Msg.INFER_RESP, seq+1, images.digest(), timeout=OUTAGE_MS*.001)
+    interface = stream.interface
+  panel_scope.close()
+  records['native_tuned'] = dict(bulk=dict(interface=interface, frames=len(outputs)), service_ms=timing_summary(durations[1:], count=count),
+                                 output_sha256=results.hexdigest(), image_sha256=images.hexdigest(), hud_window=hud.result(),
+                                 warmup_sha256=warm_digest, panel20=panel.summary())
+  return outputs
+
+
+def bulk_stream(control, secret, planes, check, reference, journal):
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  count = usb_count(True, soak=True)
+  require(len(reference) == count+1, 'Missing bulk references')
+  photo = PanelFrames(planes)
+  zero = np.zeros(524, np.float32)
+  warm = bytes(IMAGE_SIZE) + bridge_state(zero)
+  hidden = zero[12:]
+  images, results = hashlib.sha256(), hashlib.sha256()
+  resets, times, stages = [], [], []
+  period = 50_000_000
+  missed = skipped = slow = 0
+  journal.update(phase='bulk_ready')
+  check()
+  require(usb_receive(control, secret, Msg.HELLO_RESP, 0, 6, timeout=2) == b'bulk-1', 'Missing bulk ready')
+  with bulk_io(HOME_BULK, secret) as exchange:
+    for i in range(-PANEL_WARMUPS, count+1):
+      seq = i + PANEL_WARMUPS + 1
+      if i <= 0:
+        released = time.perf_counter_ns()
+      else:
+        home_wait(released)
+      awake = time.perf_counter_ns()
+      check()
+      checked = time.perf_counter_ns()
+      until = released + OUTAGE_MS*1_000_000
+      journal.update(phase='bulk', frame=i)
+      if i >= 0:
+        image = memoryview(photo(i)).cast('B')
+        images.update(image)
+        packet = b''.join((image, bridge_state(usb_controls(i, hidden))))
+      else:
+        packet = warm
+      sent = time.perf_counter_ns()
+      reply = exchange(seq, packet, until)
+      values, service, reserved = bridge_values(reply)
+      require(reserved == 0, 'Unexpected bulk metadata')
+      if i < 0:
+        resets.append((time.perf_counter_ns()-released)*1e-6)
+        warm_digest = hashlib.sha256(reply[12:]).hexdigest()
+        bulk_remaining(until)
+        continue
+      require(home_output_token(i, reply[12:]) == reference[i], f'Original output drift at frame {i}')
+      results.update(reply[12:])
+      if i == min(6000, count):
+        prefix = results.hexdigest()
+      hidden = values[1064:1576].copy()
+      end = time.perf_counter_ns()
+      require(end <= until and service <= end-sent, 'Bulk transaction exceeded budget')
+      total = end-released
+      stages.append(dict(frame=i, wake_ns=awake-released, guard_ns=checked-awake, pack_ns=sent-checked,
+                         exchange_ns=end-sent, service_ns=service, total_ns=total))
+      if not i:
+        started = end
+        released = end+period
+        continue
+      times.append(total)
+      slow += int(service > period)
+      released += period
+      if end > released:
+        missed += 1
+        lost = (end-released+period-1)//period
+        skipped += lost
+        released += lost*period
+      if i % 600 == 0:
+        print(f'NEXO Bulk {i}/{count} misses={missed} skipped={skipped}', file=sys.stderr, flush=True)
+    require(exchange(seq+1, results.digest(), end+OUTAGE_MS*1_000_000) == images.digest(), 'Unconfirmed bulk images')
+  check()
+  return dict(transport='ffs_bulk', frames=count+1, first_ms=stages[0]['total_ns']*1e-6, first_missed=stages[0]['total_ns'] > period,
+              misses=missed, skipped=skipped, service_over_50ms=slow, steady_elapsed_s=(end-started)*1e-9,
+              steady_slot_hz=round(20*count/(count+skipped), 4), worst_ms=dict(total=max(times)*1e-6),
+              trace=dict(first=stages[0], worst=max(stages[1:], key=lambda s: s['total_ns'])),
+              received_sha256=results.hexdigest(), prefix_6001_sha256=prefix, image_sha256=images.hexdigest(),
+              warmup=dict(reset_frames=len(resets), roundtrip_ms=resets, output_sha256=warm_digest))
+
+
+def verify_bulk(row, data, control, count):
+  require(count == 9000 and data['transport'] == 'ffs_bulk' and data['frames'] == row['bulk']['frames'] == count+1
+          and type(row['bulk']['interface']) is int and 0 <= row['bulk']['interface'] <= 255
+          and 'request_pair' not in row and 'response_pair' not in data, 'Mixed USB evidence')
+  for name, source in (('image_sha256', 'image_sha256'), ('output_sha256', 'received_sha256')):
+    digest = row[name]
+    require(digest == control[name] == data[source] and isinstance(digest, str) and len(digest) == 64
+            and all(c in '0123456789abcdef' for c in digest), 'Changed bulk digest')
+  first, worst = data['trace']['first'], data['trace']['worst']
+  for rec in (first, worst):
+    require(all(type(v) is int and v >= 0 for v in rec.values()) and 0 < rec['service_ns'] <= rec['exchange_ns']
+            and rec['total_ns'] == sum(rec[k] for k in ('wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns'))
+            and rec['total_ns'] <= OUTAGE_MS*1_000_000, 'Invalid bulk timing')
+  service = row['service_ms']
+  require(first['frame'] == 0 and 1 <= worst['frame'] <= count and first['total_ns']*1e-6 == data['first_ms']
+          and worst['total_ns']*1e-6 == data['worst_ms']['total'] and data['first_missed'] is (first['total_ns'] > 50_000_000)
+          and len(service) == 3 and all(valid_peak(v) for v in service) and 0 < service[0] <= service[1] <= service[2]
+          and service[2] <= data['worst_ms']['total']+.000001, 'Invalid bulk peaks')
+  require(all(type(data[k]) is int and data[k] >= 0 for k in ('misses', 'skipped', 'service_over_50ms'))
+          and data['service_over_50ms'] <= data['misses'] <= count and data['misses'] <= data['skipped'] <= 4*data['misses']
+          and bool(data['misses']) == (worst['total_ns'] > 50_000_000)
+          and data['steady_slot_hz'] == round(20*count/(count+data['skipped']), 4)
+          and (count+data['skipped'])*.05 <= data['steady_elapsed_s']+.05 <= (count+data['skipped']+2)*.05,
+          'Inconsistent bulk slot evidence')
+  row.update(usb=data, inference_executed=True, first_deadline_met=not data['first_missed'],
+             steady_deadlines_met=data['misses'] == data['skipped'] == 0)
 
 
 def home_opening_rows(windows):
@@ -7382,7 +7762,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
         check()
         if seed is None:
           seed = panel_seed(links[0], secret, planes, check=check)
-          if HOME_HUD:
+          if HOME_HUD and not HOME_BULK:
             prepared = prepare_home_codec(check)
           print('NEXO Jetson CPU reference running locally (no timed USB requests)', file=sys.stderr, flush=True)
         else:
@@ -7422,6 +7802,11 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
               link.queue_fd = sockets.enter_context(open('/proc/thread-self/schedstat', 'rb', buffering=0)).fileno()
             except OSError:
               link.queue_fd = None
+          if HOME_HUD and HOME_BULK:
+            timings[key] = bulk_stream(links[0], secret, planes, check, reference, journal)
+            timings[key].update(comma_sender=journal['comma_sender'], usb0_delta=gadget_delta(before, gadget_counts()))
+            probe.require_usb_route('usb0')
+            continue
           warm = warm_candidate(link, secret, check, prepared=prepared)
           print(f'NEXO USB warm-up: {PANEL_WARMUPS} zero resets, max={max(warm["roundtrip_ms"]):.2f} ms', file=sys.stderr, flush=True)
           journal.update(phase='measured', warmup=warm)
@@ -9419,9 +9804,16 @@ def bench_tcp(sock):
     direct_reads = wait_reads = 0
     idle_probe = False
 
+    def _read_limit(self, missing):
+      # Only authenticated home duplicates. Read no further than one minimum
+      # message (JLNK header, SHA-256 tag, one byte) even with a partial header.
+      # A scheduling pause after recv_into cannot strand an already queued prefix.
+      if HOME_HUD and self.idle_probe and self.rx.available < self.wire_protocol.HEADER_SIZE:
+        return self.wire_protocol.HEADER_SIZE+33-self.rx.available
+      return super()._read_limit(missing)
+
     def _read_into(self, dest, timeout):
-      # The lane selector has usually observed a readable socket. Read only
-      # the missing bytes requested by _fill, including after a partial header.
+      # No second wait for an incomplete idle duplicate.
       if not HOME_HUD or self.sock.getblocking():
         return super()._read_into(dest, timeout)
       end = None if timeout is None else time.monotonic()+timeout
@@ -9792,6 +10184,14 @@ def serve_warmup(link, secret, restore, spec, session, gpu, run, *, scope=None):
     remaining = deadline-time.monotonic()
     require(remaining > 0, 'Expired warm-up inference')
     usb_send(lanes[0], key, Msg.INFER_RESP, 1, reply, timeout=remaining)
+  reset_warm_session(run, session, gpu)
+  if HOME_HUD and scope is not None:
+    watch_home_replies(link, reply_fd)
+    scope.push(home_stop_observer(link))
+  return hashlib.sha256(reply[12:]).hexdigest()
+
+
+def reset_warm_session(run, session, gpu):
   run.reset()
   require(len(gpu.times) == gpu.middle.frames == len(gpu.policy.times) == len(gpu.bundle.times) == PANEL_WARMUPS,
           'Incomplete GPU warm-up')
@@ -9799,10 +10199,6 @@ def serve_warmup(link, secret, restore, spec, session, gpu, run, *, scope=None):
     require(len(row) == PANEL_WARMUPS, 'Incomplete warm-up profile')
     row.clear()
   gpu.middle.frames = 0
-  if HOME_HUD and scope is not None:
-    watch_home_replies(link, reply_fd)
-    scope.push(home_stop_observer(link))
-  return hashlib.sha256(reply[12:]).hexdigest()
 
 
 def panel_generator():
@@ -9845,11 +10241,15 @@ def panel_reference(planes, spec, frames, run):
   results, service = [], []
   hidden = np.zeros(512, np.float32)
   images, outputs = hashlib.sha256(), hashlib.sha256()
-  require(not frames and count >= 2, 'Invalid panel reference history')
+  compact = HOME_HUD and isinstance(frames, HomeReplay)
+  require((len(frames) == count+1 if compact else not frames) and count >= 2, 'Invalid panel reference history')
   for i in range(count+1):
-    raw = photo(planes, i).tobytes() if i < 256 else frames[i % 256]
+    raw = photo(planes, i).tobytes() if compact or i < 256 else frames[i % 256]
     require(len(raw) == IMAGE_SIZE, 'Invalid panel image')
-    frames.append(raw)
+    if compact:
+      require(frames[i] == raw, f'Home fixture drift at {i}')
+    else:
+      frames.append(raw)
     images.update(raw)
     started = time.perf_counter_ns()
     actual = run(np.frombuffer(raw, np.uint8).reshape(spec.warped_shape), usb_controls(i, hidden))
@@ -9865,7 +10265,12 @@ def panel_reference(planes, spec, frames, run):
   return results, record
 
 
-def panel_cpu_trial(spec, frames, reference, progress):
+def panel_cpu_trial(spec, reference, progress):
+  if HOME_BULK:
+    progress['phase'] = 'bulk_preflight'
+    from openpilot.tools.jetson.transport.usbbulk import UsbBulkTransport  # noqa: F401
+    bulk_target(Path('/sys/class/net') / usb_interface() / 'device', HOME_BULK)
+    import usb1  # noqa: F401
   if JETLINK_RENDERER:
     progress['phase'] = 'renderer_preflight'
     renderer_preflight()
@@ -9873,6 +10278,7 @@ def panel_cpu_trial(spec, frames, reference, progress):
   with usb_listener('panel_seed') as (seed_link, key):
     planes = panel_seed(seed_link, key)
   progress['phase'] = 'local_reference'
+  frames = HomeReplay(planes, usb_count(True, soak=True)+1) if HOME_HUD else []
   expected, control = panel_reference(planes, spec, frames, reference)
   # Rebuild the independent queue from frame zero. Never substitute a saved output for inference.
   progress['phase'] = 'isolated_recovery'
@@ -9887,7 +10293,7 @@ def panel_cpu_trial(spec, frames, reference, progress):
       send_home_reference(output_link, key, packet, control)
     else:
       send_reference(output_link, key, expected, control)
-  return expected, control
+  return expected, control, frames
 
 
 def home_output_token(i, raw):
@@ -10222,6 +10628,8 @@ def native_usb_trial(release, progress):
         link.panel_clock = panel
       if JETLINK_PANEL:
         progress['phase'] = 'panel_warmup'
+        if HOME_BULK:
+          return bulk_serve(link, secret, spec, run, frames, expected, session, gpu, cpu_samples, panel, panel_scope, records)
         warm_digest = serve_warmup(link, secret, restore, spec, session, gpu, run, scope=scope)
         progress['phase'] = 'wire_' + key
       if cpu_samples is not None:
@@ -10230,8 +10638,10 @@ def native_usb_trial(release, progress):
       outputs, service = usb_serve(link, secret, spec, run, frames, restore, delta_replies=tuned and key == 'native_tuned',
                                    original=original_rows)
     require(len(outputs) == len(frames) == usb_count(True)+1, 'Missing native frames')
-    records[key] = dict(service_ms=service, request_pair=link.summary(),
-                        output_sha256=hashlib.sha256(b''.join(v.tobytes() for v in outputs)).hexdigest())
+    out_hash = hashlib.sha256()
+    for v in outputs:
+      out_hash.update(v.tobytes())
+    records[key] = dict(service_ms=service, request_pair=link.summary(), output_sha256=out_hash.hexdigest())
     if JETLINK_SOAK and key == 'native_tuned':
       records[key]['hud_window'] = link.hud_window
       if JETLINK_PANEL:
@@ -10263,7 +10673,7 @@ def native_usb_trial(release, progress):
           feeds[name] = feeds[name].astype(np.uint8)
         return snapshot(ref.run(feeds))
       if JETLINK_PANEL:
-        expected, records[NATIVE_PATHS[0]] = panel_cpu_trial(spec, frames, reference, progress)
+        expected, records[NATIVE_PATHS[0]], frames = panel_cpu_trial(spec, reference, progress)
       else:
         expected = exchange(NATIVE_PATHS[0], reference)
     del reference
@@ -10342,6 +10752,8 @@ def native_usb_trial(release, progress):
       candidate = exchange(key, run, announcement, panel, session, samples_cpu if tuned else None)
       del run
       tested = records[key]
+      if JETLINK_PANEL and HOME_HUD:
+        tested['fixture_bytes'] = frames.retained
       if gpu is not None:
         require(len(gpu.times) == len(candidate), 'Missing GPU stem execution')
         tested['cuda_stem'] = dict(prefix=ARM_STEM[0], fixed_exact=gpu.checked, graph_replay_equal=True,
@@ -10466,6 +10878,11 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     from textwrap import indent
     preamble += f'SOAK_FRAMES = {SOAK_FRAMES}\nJETLINK_RENDERER = {JETLINK_RENDERER}\n'
     preamble += f'HOME_HUD = {HOME_HUD}\n'
+    preamble += f'HOME_BULK = {HOME_BULK!r}\n'
+    functions += (reset_warm_session,)
+    if HOME_BULK:
+      require(HOME_HUD and JETLINK_RENDERER and SOAK_FRAMES == 9000, 'Bulk requires disconnected home HUD trial')
+      functions += (bulk_target, bulk_host, bulk_remaining, bulk_serve)
     if JETLINK_RENDERER:
       entry = f'import os, sys, time\nfrom pathlib import Path\nHOME_HUD = {HOME_HUD}\n'
       if HOME_HUD:
@@ -10480,7 +10897,8 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions += (panel_history, bench_tcp, panel_statistics, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed,
                   panel_reference, panel_cpu_trial, send_reference)
     if HOME_HUD:
-      functions += (home_receiver_crc, home_output_token, home_reference_packet, home_reference_error, send_home_reference, home_read_counts,
+      functions += (PanelFrames, HomeReplay, home_receiver_crc, home_output_token, home_reference_packet, home_reference_error,
+                    send_home_reference, home_read_counts,
                     home_runqueue_ns, home_reply_fd, watch_home_replies, home_reply_event, home_fault_line, home_stop_observer)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window, start_panel,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
@@ -10557,6 +10975,10 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
               and all(valid_peak(v) for v in row['service_ms']) and 0 < row['service_ms'][0] <= row['service_ms'][1] <= row['service_ms'][2],
               'Inconsistent offline CPU evidence')
       continue
+    if HOME_BULK:
+      require(panel and HOME_HUD and key == 'native_tuned', 'Unexpected bulk trial')
+      verify_bulk(row, data, paths[keys[0]], count)
+      continue
     verify_usb_timing(key, row, data, count, balanced=True, bridge=True, paired=True, spaced=True, immediate=panel)
     pin = row['output_sha256']
     require(len(pin) == 64 and all(c in '0123456789abcdef' for c in pin) and pin == data['received_sha256']
@@ -10631,7 +11053,7 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
       require(row['screen']['selected'] == 'arm_chain', 'ARM path fell back')
       row['sample_20hz_exact'] = exact and row['first_deadline_met'] and row['steady_deadlines_met']
   for name in keys:
-    if name not in (*TUNED_PATHS, 'native_eager') or (panel and name == 'native_control'):
+    if HOME_BULK or name not in (*TUNED_PATHS, 'native_eager') or (panel and name == 'native_control'):
       continue
     eager = paths[name]
     for stats in (eager['request_pair'], eager['usb']['response_pair']):
@@ -10671,10 +11093,11 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
     require('cuda_front' not in paths['native_control'] and ('cuda_front' in paths['native_tuned']) == front_gpu,
             'Unexpected GPU front')
     if front_gpu:
-      pair = paths['native_tuned']['request_pair']
-      rescues = pair.get('front_rescues')
-      require(type(rescues) is int and 0 <= rescues <= pair['reply_rescues']-pair['early_aux']-pair['silence_copies']-pair['recheck_copies'],
-              'Invalid front reply count')
+      if not HOME_BULK:
+        pair = paths['native_tuned']['request_pair']
+        rescues = pair.get('front_rescues')
+        require(type(rescues) is int and 0 <= rescues <= pair['reply_rescues']-pair['early_aux']-pair['silence_copies']-pair['recheck_copies'],
+                'Invalid front reply count')
       evidence = paths['native_tuned']['cuda_front']
       require(evidence.get('pin') == FRONT_PIN and all(type(evidence.get(k)) is int and evidence[k] == value
               for k, value in (('frames', count+1), ('checked', 72), ('activations', 3), ('transfer_bytes', 524288))),
@@ -10682,8 +11105,9 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
     require('cuda_bundle' not in paths['native_control'] and ('cuda_bundle' in paths['native_tuned']) == bundle,
             'Unexpected GPU bundle')
     if bundle:
-      deferred = pair.get('partial_acks')
-      require(type(deferred) is int and 0 <= deferred <= count-rescues, 'Invalid partial ACK count')
+      if not HOME_BULK:
+        deferred = pair.get('partial_acks')
+        require(type(deferred) is int and 0 <= deferred <= count-rescues, 'Invalid partial ACK count')
       evidence = paths['native_tuned']['cuda_bundle']
       times = evidence.get('ms')
       require(evidence.get('pin') == BUNDLE_PIN and evidence.get('graph_replay_equal') is True
@@ -10697,20 +11121,21 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
       require(evidence.get('pin') == MIDDLE_PIN and evidence.get('graph_replay_equal') is True
               and all(type(evidence.get(k)) is int and evidence[k] == value
                       for k, value in (('frames', count+1), ('checked', 192), ('convs', 18))), 'Invalid GPU middle evidence')
-      data = timings['native_tuned']
-      require(('first_lanes' in data) == fused and 'first_lanes' not in timings['native_control'], 'Unexpected split evidence')
-      if fused:
-        lanes = data['first_lanes']
-        require(isinstance(lanes, list) and len(lanes) == (3 if panel else 2) and all(type(n) is int and n >= 67 for n in lanes)
-                and (soak or abs(lanes[0]-lanes[1]) <= 2) and sum(lanes) == data['first_request_bytes']
-                and valid_peak(data.get('first_encode_ms')) and 0 < data['first_encode_ms'] < data['first_ms'], 'Invalid split evidence')
-        if soak:
-          require(valid_peak(data.get('tail_encode_ms')) and data['tail_encode_ms'] < data['first_encode_ms']
-                  and max(lanes) <= (RAW_SIZE+6)//2+65, 'Invalid streaming tail')
-      hits = data.get('verified_predictions')
-      limit = count if panel and JETLINK_RENDERER else count-1
-      require(type(data.get('reflected_first')) is bool and type(hits) is int and 0 <= hits <= min(limit, data['compact_frames']),
-              'Invalid encoder evidence')
+      if not HOME_BULK:
+        data = timings['native_tuned']
+        require(('first_lanes' in data) == fused and 'first_lanes' not in timings['native_control'], 'Unexpected split evidence')
+        if fused:
+          lanes = data['first_lanes']
+          require(isinstance(lanes, list) and len(lanes) == (3 if panel else 2) and all(type(n) is int and n >= 67 for n in lanes)
+                  and (soak or abs(lanes[0]-lanes[1]) <= 2) and sum(lanes) == data['first_request_bytes']
+                  and valid_peak(data.get('first_encode_ms')) and 0 < data['first_encode_ms'] < data['first_ms'], 'Invalid split evidence')
+          if soak:
+            require(valid_peak(data.get('tail_encode_ms')) and data['tail_encode_ms'] < data['first_encode_ms']
+                    and max(lanes) <= (RAW_SIZE+6)//2+65, 'Invalid streaming tail')
+        hits = data.get('verified_predictions')
+        limit = count if panel and JETLINK_RENDERER else count-1
+        require(type(data.get('reflected_first')) is bool and type(hits) is int and 0 <= hits <= min(limit, data['compact_frames']),
+                'Invalid encoder evidence')
     if index and proof['rematch']:
       require(proof['reload_score'] == proof['rematch'][1], 'Changed finalist score')
     require(type(proof['schedule_index']) is int and proof['schedule_index'] == index, 'Wrong scheduling selection')
@@ -10747,31 +11172,35 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
       if panel:
         data = timings['native_tuned']
         verify_warmup(data.get('warmup'), paths['native_tuned'].get('warmup_sha256'))
-        if HOME_HUD and ('native_packed_frames' in data or 'native_packing' in data['warmup']):
-          hits = data.get('native_packed_frames')
-          settings = data['warmup']
-          require(type(hits) is int and 0 <= hits <= data['verified_predictions']
-                  and all(type(settings.get(k)) is bool for k in ('native_opening', 'native_packing'))
-                  and (not hits or settings['native_packing'])
-                  and (not (settings['native_opening'] or settings['native_packing']) or settings['overlap']['mode'] == 'native'),
-                  'Invalid native packing evidence')
-          if 'native_steady_crc_frames' in data:
-            crc_frames = data['native_steady_crc_frames']
-            require(type(crc_frames) is int and type(settings.get('native_image_crc')) is bool
-                    and crc_frames == (data['verified_predictions'] if settings['native_image_crc'] else 0),
-                    'Invalid native CRC frame count')
-        verify_panel_observations(data)
-        if HOME_HUD and ('opening_luma_rows' in data or 'receiver_crc' in paths['native_tuned']):
-          verify_receiver_crc(paths['native_tuned'].get('receiver_crc'), count)
-        verify_reply_windows(paths['native_tuned'], count)
-        for side in (paths['native_tuned']['request_pair'], data['response_pair']):
-          require(type(side.get('partial_deferred')) is int and 0 <= side['partial_deferred'] <= count-side['early_copies'],
-                  'Invalid deferred copy count')
+        if not HOME_BULK:
+          if HOME_HUD and ('native_packed_frames' in data or 'native_packing' in data['warmup']):
+            hits = data.get('native_packed_frames')
+            settings = data['warmup']
+            require(type(hits) is int and 0 <= hits <= data['verified_predictions']
+                    and all(type(settings.get(k)) is bool for k in ('native_opening', 'native_packing'))
+                    and (not hits or settings['native_packing'])
+                    and (not (settings['native_opening'] or settings['native_packing']) or settings['overlap']['mode'] == 'native'),
+                    'Invalid native packing evidence')
+            if 'native_steady_crc_frames' in data:
+              crc_frames = data['native_steady_crc_frames']
+              require(type(crc_frames) is int and type(settings.get('native_image_crc')) is bool
+                      and crc_frames == (data['verified_predictions'] if settings['native_image_crc'] else 0),
+                      'Invalid native CRC frame count')
+          verify_panel_observations(data)
+          if HOME_HUD and ('opening_luma_rows' in data or 'receiver_crc' in paths['native_tuned']):
+            verify_receiver_crc(paths['native_tuned'].get('receiver_crc'), count)
+          verify_reply_windows(paths['native_tuned'], count)
+          for side in (paths['native_tuned']['request_pair'], data['response_pair']):
+            require(type(side.get('partial_deferred')) is int and 0 <= side['partial_deferred'] <= count-side['early_copies'],
+                    'Invalid deferred copy count')
         first_stages = paths['native_tuned']['screen'].get('first_stages_ms')
+        first = data['trace']['first']
+        first_service = first['service_ns']*1e-6 if HOME_BULK else first['service_ms']
         require(isinstance(first_stages, list) and len(first_stages) == 4 and all(valid_peak(v) for v in first_stages)
-                and sum(first_stages) <= data['trace']['first']['service_ms']+.000003, 'Invalid first stage timing')
-        require(data['request_volume']['compact_retries'] == 0 and 0 <= data['intake_retries'] <= data['response_pair']['silence_copies'],
-                'Invalid panel transport evidence')
+                and sum(first_stages) <= first_service+.000003, 'Invalid first stage timing')
+        if not HOME_BULK:
+          require(data['request_volume']['compact_retries'] == 0 and 0 <= data['intake_retries'] <= data['response_pair']['silence_copies'],
+                  'Invalid panel transport evidence')
         display = paths['native_tuned']['panel20']
         score = panel_score(display, data['steady_elapsed_s'], result['soak']['ai_20hz_exact'])
         if JETLINK_RENDERER:
@@ -10967,20 +11396,32 @@ def main():
   modes.add_argument('--test-group-bias', action='store_true', help='Check three ARM FP16 grouped convolutions using independent per-channel bias')
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
+  parser.add_argument('--prefer-home-bulk', action='store_true', help='Use existing AI FunctionFS if provisioned, otherwise NCM')
   args = parser.parse_args()
-  global SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD
+  global SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK
+  if args.prefer_home_bulk and not args.test_jetlink_home_hud:
+    parser.error('--prefer-home-bulk requires --test-jetlink-home-hud')
   if not (args.test_jetlink_panel_endurance or args.test_jetlink_live_hud or args.test_jetlink_home_hud):
     return run_cli(args, parser)
-  previous = SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD
+  previous = SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK
   try:
     HOME_HUD = args.test_jetlink_home_hud
     JETLINK_RENDERER = args.test_jetlink_live_hud or HOME_HUD
     args.test_jetlink_panel_endurance = True
     args.test_jetlink_panel20 = True
     SOAK_FRAMES = 9000
+    HOME_BULK = None
+    if args.prefer_home_bulk:
+      try:
+        HOME_BULK = bulk_gadget()
+        reason = 'dedicated function present' if HOME_BULK else 'ffs.nexo-ai absent'
+      except (OSError, ValueError) as exc:
+        reason = f'cannot verify composite: {exc}'
+      args.bulk_probe = reason
+      print(f'NEXO {reason}, AI path = {"bulk (pending Jetson check)" if HOME_BULK else "NCM"}', file=sys.stderr, flush=True)
     return run_cli(args, parser)
   finally:
-    SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD = previous
+    SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK = previous
 
 
 def run_cli(args, parser):
@@ -11186,6 +11627,20 @@ def run_cli(args, parser):
                 usb_inference_measured=(compare == USB and report['status'] == 'usb_measured') or
                                        (compare == NATIVE_USB and report['status'] == 'native_usb_measured'))
   if HOME_HUD:
+    report['ai_path_requested'] = 'ffs_bulk' if HOME_BULK else 'ncm_tcp'
+    if hasattr(args, 'bulk_probe'):
+      report['bulk_probe'] = args.bulk_probe
+    if HOME_BULK:
+      report['codec']['native_tuned'] = 'raw_uint8_state_digest_fp16'
+      # These are TCP configuration fields, never measured bulk latencies.
+      for name in ('request_silence', 'followup', 'next_request', 'reply_silence', 'recheck', 'queue_check', 'rescued_queue',
+                   'reserve_wait', 'reply_check', 'rescued_check', 'late_check', 'request_gap', 'response_gap', 'front_reply',
+                   'intake', 'normal_reply_probe', 'single_retrans_reply_probe', 'delayed_request_stagger', 'delayed_request_after',
+                   'immediate_request_after', 'risk_front_reply', 'risk_service', 'intake_after_send', 'intake_latest',
+                   'request_stagger_target', 'normal_reply_stagger_target', 'candidate_ack_check'):
+        report.pop(name+'_ms', None)
+      for name in ('opening_crc_lane', 'final_wait_us', 'prime_bytes_per_lane', 'opening_luma_rows'):
+        report.pop(name, None)
     report['home_bench'] = home_verdict(report)
     print(json.dumps(report, indent=2, allow_nan=False))
     return int(not report['home_bench']['passed'])
