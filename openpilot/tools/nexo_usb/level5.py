@@ -2885,7 +2885,7 @@ def resident_worker(parent, release, out, mode):
 
 
 def monitor_resident(supervisor, child, check, disk_ok, *, native_usb=False):
-  """Fixed no-build workload only. Count only actual Linux headroom, never NvMap pages."""
+  # Fixed no-build trials only. Never add NvMap pages to Linux headroom.
   from openpilot.tools.jetson.nexo_n16_trt_trial import MEMORY_MIN, MEMORY_FLOOR
   require(check() and disk_ok(), 'Resident entry guard denied')
   initial = supervisor.available()
@@ -2900,12 +2900,18 @@ def monitor_resident(supervisor, child, check, disk_ok, *, native_usb=False):
       current = supervisor.available()
       require(type(current) is int and current >= floor, f'Resident memory budget exceeded: {current} bytes, floor {floor}')
       minimum = min(current, minimum)
-      require(check() and disk_ok() and time.monotonic() < deadline, 'Resident guard or deadline lost')
+      require(check(), 'Resident guard lost')
+      require(disk_ok(), 'Resident disk lost')
+      require(time.monotonic() < deadline, 'Resident deadline lost')
       if not child.is_alive():
         child.join()
         require(child.exitcode == 0, 'Resident worker failed')
         return dict(initial_available_bytes=initial, runtime_floor_bytes=floor, minimum_available_bytes=minimum)
       time.sleep(supervisor.POLL_S)
+  except Exception as exc:
+    if native_usb and JETLINK_PANEL and HOME_HUD:
+      home_monitor_stop(exc, child)
+    raise
   finally:
     supervisor.stop_child(child)
 
@@ -3874,12 +3880,13 @@ class OpeningBlocks:
   """One lossless Zstd frame. Queue a complete first block before compressing the remaining rows."""
   pack_rest = image_crc = None
 
-  def __init__(self, raw, state, compressor, *, three_way=False, early=False, packed_head=False, short_head=False):
+  def __init__(self, raw, state, compressor, *, three_way=False, early=False, packed_head=False, short_head=False, medium_head=False):
     import numpy as np
     import zlib
     import zstandard as zstd
     if three_way:
       self.short_head = short_head
+      self.medium_head = medium_head
       self.raster(raw, state, compressor, early, packed_head)
       return
     data = bytearray(raw[:IMAGE_SIZE//2])
@@ -3921,6 +3928,11 @@ class OpeningBlocks:
     self.ctx = codec.compressobj(size=len(data))
     if not packed_head:
       self.luma(source[:, :len(head)//2], head)
+    if self.medium_head:
+      # Keep the C packer's 136-row layout. Only move the streaming Zstd boundary.
+      require(HOME_HUD and not early and not self.short_head, 'Invalid medium opening')
+      self.middle = y[124:184]
+      head = head[:124]
     body = self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
     if HOME_HUD and not early:
       # The third lane authenticates the original checksum, after both earlier writes.
@@ -3952,7 +3964,7 @@ class OpeningBlocks:
       self.luma(self.source[:, 52 if self.short_head else 68:92], rows)
     self.rows = self.rows[48:]
     self.tail = self.tail[48*512:]
-    return self.ctx.compress(rows)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
+    return self.ctx.compress(self.middle if self.medium_head else rows)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
 
   @staticmethod
   def last_rows(source, rows, uv):
@@ -4398,6 +4410,7 @@ class StreamEncoder:
     self.opening = None
     self.early = False
     self.short_head = False
+    self.medium_head = False
 
   def overlap_equal(self, pixels, previous):
     # uint8 rows have 254..256 columns. Compare eight bytes per flag, including
@@ -4480,7 +4493,7 @@ class StreamEncoder:
           self.prepare_opening()
         workspace, self.opening = self.opening, None
         blocks = OpeningBlocks(raw, state, workspace, three_way=True, early=self.early, packed_head=packed_head,
-                               short_head=self.short_head)
+                               short_head=self.short_head, medium_head=self.medium_head)
         if HOME_HUD and not self.early:
           blocks.pack_rest, blocks.image_crc = self.pack_rest, self.image_crc
         return blocks
@@ -5007,7 +5020,7 @@ def home_ai_path(report):
   if 'bulk' in row or 'transport' in usb:
     bulk = row.get('bulk', {})
     if (usb.get('transport') == 'ffs_bulk' and bulk.get('frames') == usb.get('frames') == 9001
-        and type(bulk.get('interface')) is int and 0 <= bulk['interface'] <= 255
+        and type(bulk.get('interface')) is int and 0 <= bulk['interface'] <= 255 and valid_bulk_hello(usb, bulk['interface'])
         and 'request_pair' not in row and 'response_pair' not in usb and 'first_lanes' not in usb):
       return 'ffs_bulk'
   else:
@@ -6467,6 +6480,19 @@ def tcp_outage(link):
   return lanes
 
 
+def home_tcp_close(link):
+  # Snapshot only on failure. SO_ERROR would consume the pending socket error.
+  import socket
+  rows = []
+  for lane in (*link.links, getattr(link, 'reserve', None)):
+    try:
+      state = lane.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)[0]
+    except (AttributeError, OSError, IndexError):
+      state = None
+    rows.append(dict(eof=getattr(lane, 'peer_eof', False), tcp_state=state))
+  return rows
+
+
 def reserve_evidence(link, frame):
   from types import SimpleNamespace
   return dict(reserve_tcp_info=tcp_outage(SimpleNamespace(links=[link.reserve]))[0],
@@ -6741,6 +6767,44 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
   require(not thread.is_alive() and results.empty(), 'Unconfirmed bulk cleanup')
 
 
+def bulk_hello_host(control, secret):
+  """Claim only the co-resident AI interface. No seed or inference on this domain."""
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  with bulk_host(HOME_BULK) as stream:
+    usb_send(control, secret, Msg.HELLO_RESP, 0, b'ffs1'+bytes([stream.interface]))
+    until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+    domain = secret+b'ffs-test'
+    packet = usb_receive(stream, domain, Msg.INFER_REQ, 1, 16319, timeout=bulk_remaining(until))
+    require(len(packet) == 16319, 'Short bulk challenge')
+    usb_send(stream, domain, Msg.INFER_RESP, 1, hashlib.sha256(packet).digest(), timeout=bulk_remaining(until))
+    bulk_remaining(until)
+
+
+def bulk_hello(control, secret, check):
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  check()
+  packet = os.urandom(16319)  # JLNK header + tag + one alignment byte = one SS burst.
+  ready = usb_receive(control, secret, Msg.HELLO_RESP, 0, 5, timeout=2)
+  require(len(ready) == 5 and ready[:4] == b'ffs1', 'Missing dedicated AI interface')
+  start = time.perf_counter_ns()
+  until = start+OUTAGE_MS*1_000_000
+  with bulk_io(HOME_BULK, secret+b'ffs-test') as exchange:
+    reply = exchange(1, packet, until)
+    require(reply == hashlib.sha256(packet).digest(), 'Bulk challenge mismatch')
+    bulk_remaining(until)
+    elapsed = time.perf_counter_ns()-start
+  check()
+  require(0 < elapsed <= OUTAGE_MS*1_000_000, 'Late bulk challenge')
+  return dict(interface=ready[4], request_wire_bytes=16384, elapsed_ns=elapsed)
+
+
+def valid_bulk_hello(usb, interface):
+  hello = usb.get('bulk_hello')
+  return (type(hello) is dict and type(hello.get('interface')) is int and hello['interface'] == interface
+          and hello.get('request_wire_bytes') == 16384 and type(hello.get('elapsed_ns')) is int
+          and 0 < hello['elapsed_ns'] <= OUTAGE_MS*1_000_000)
+
+
 def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, samples, panel, panel_scope, records):
   """NCM setup only. All resets, recurrent images, controls and results travel on bulk."""
   import numpy as np
@@ -6886,6 +6950,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
 def verify_bulk(row, data, control, count):
   require(count == 9000 and data['transport'] == 'ffs_bulk' and data['frames'] == row['bulk']['frames'] == count+1
           and type(row['bulk']['interface']) is int and 0 <= row['bulk']['interface'] <= 255
+          and valid_bulk_hello(data, row['bulk']['interface'])
           and 'request_pair' not in row and 'response_pair' not in data, 'Mixed USB evidence')
   for name, source in (('image_sha256', 'image_sha256'), ('output_sha256', 'received_sha256')):
     digest = row[name]
@@ -6915,6 +6980,8 @@ def home_opening_rows(windows):
   """Launch sooner only when the middle lane has headroom for the larger second block."""
   if len(windows) == 3 and all(w and w['mss']*w['cwnd'] >= 24*1024 for w in windows):
     return [104, 80, 72]
+  if len(windows) == 3 and all(w and w['mss']*w['cwnd'] >= 18*1024 for w in windows):
+    return [124, 60, 72]
   return [136, 48, 72]
 
 
@@ -7018,9 +7085,18 @@ def home_reply_failure(peer, check, until_ns, initial=b'', *, last_sent=None):
         reason = 'supervisor'
         if row['error'].startswith('Resident memory budget exceeded:'):
           reason = 'memory_floor'
+        elif row['error'] in ('Resident guard lost', 'Resident disk lost', 'Resident deadline lost'):
+          reason = row['error'].split()[1]
         elif row['error'] == 'Resident guard or deadline lost':
           reason = 'guard_or_deadline'
         return dict(reason=reason)
+    if sep and len(marker) < 512 and marker.startswith(b'NEXO_MON1 '):
+      row = json.loads(marker[10:])
+      if (type(row) is dict and set(row) == {'reason', 'exitcode'}
+          and row['reason'] in ('monitor', 'guard', 'disk', 'deadline', 'memory_floor', 'worker')
+          and (row['exitcode'] is None or (type(row['exitcode']) is int and -127 <= row['exitcode'] <= 255))):
+        return dict(source='supervisor', **row)
+      return None
     if sep and len(marker) < 512 and marker.startswith(b'NEXO_STOP1 '):
       row = json.loads(marker[11:])
       if valid_home_stop(row, last_sent):
@@ -7381,7 +7457,9 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     queue_fd = getattr(link, 'queue_fd', None)
     windows = opening_windows(link)
     if HOME_HUD and link.split_first and link.intake:
-      encoder.short_head = home_opening_rows(windows)[0] == 104
+      head_rows = home_opening_rows(windows)[0]
+      encoder.short_head = head_rows == 104
+      encoder.medium_head = head_rows == 124
     peak_gap = (0, 0)
   split = middle and link.split_first
   if split:
@@ -7757,7 +7835,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     return elapsed if panel else None
   timings = {}
   reference = []
-  seed = prepared = None
+  seed = prepared = hello = None
   selection = {}
   line = bytearray()
   while True:
@@ -7769,7 +7847,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     line.extend(chunk)
     if b'\n' not in line:
       continue
-    if panel and HOME_HUD and len(timings) == len(paths) and line.startswith((b'NEXO_TX1 ', b'NEXO_STOP1 ')):
+    if panel and HOME_HUD and line.startswith((b'NEXO_TX1 ', b'NEXO_STOP1 ', b'NEXO_MON1 ')):
       # Even a late failure on the final receipt must veto the entire run.
       fault = home_reply_failure(peer, check, 0, line)
       require(fault is not None, 'Invalid Jetson write fault')
@@ -7838,6 +7916,12 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
       if setup:
         check()
         if seed is None:
+          if HOME_HUD and HOME_BULK:
+            try:
+              hello = bulk_hello(links[0], secret, check)
+            except (OSError, ValueError, RuntimeError) as exc:
+              return failure(exc, 'bulk_challenge')
+            print(f'NEXO dedicated Bulk round trip confirmed {hello}', file=sys.stderr, flush=True)
           seed = panel_seed(links[0], secret, planes, check=check)
           if HOME_HUD and not HOME_BULK:
             prepared = prepare_home_codec(check)
@@ -7880,7 +7964,10 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
             except OSError:
               link.queue_fd = None
           if HOME_HUD and HOME_BULK:
+            require(hello is not None, 'Missing bulk challenge')
+            journal['bulk_hello'] = hello
             timings[key] = bulk_stream(links[0], secret, planes, check, reference, journal)
+            timings[key]['bulk_hello'] = hello
             timings[key].update(comma_sender=journal['comma_sender'], usb0_delta=gadget_delta(before, gadget_counts()))
             probe.require_usb_route('usb0')
             continue
@@ -7905,7 +7992,11 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
             journal['in_flight']['request_write'] = send_evidence(link, journal['in_flight']['frame'])
           if panel and HOME_HUD and hasattr(link, 'fault_until_ns'):
             last_sent = journal.get('idle_failure', {}).get('last_sent', journal.get('in_flight', {}).get('frame'))
+            if not HOME_BULK:
+              journal['ncm_close'] = home_tcp_close(link)
             fault = home_reply_failure(peer, check, link.fault_until_ns, last_sent=last_sent)
+            if fault is None:
+              journal['stop_evidence'] = 'not_received'
             if fault is not None:
               journal['jetson_stop' if 'reason' in fault else 'jetson_write_failure'] = fault
           rows = journal.pop('steady_ns', [])
@@ -9804,14 +9895,24 @@ def watch_home_replies(link, fd):
     lane.slowest = None
 
 
-def home_fault_line(prefix, event):
+def home_fault_line(prefix, event, *, fd=None):
   # Leave the SSH readiness pipe untouched during normal inference.
   line = prefix + json.dumps(event, separators=(',', ':')).encode() + b'\n'
   try:
-    if len(line) <= 512 and select.select([], [USB_READY], [], 0)[1]:
-      os.write(USB_READY, line)
+    target = USB_READY if fd is None else fd
+    if len(line) <= 512 and select.select([], [target], [], 0)[1]:
+      os.write(target, line)
   except (OSError, ValueError):
     pass
+
+
+def home_monitor_stop(exc, child):
+  """Report a sanitized reason before stop_child can bypass the worker's socket hooks."""
+  reason = {'Resident guard lost': 'guard', 'Resident disk lost': 'disk', 'Resident deadline lost': 'deadline',
+            'Resident worker failed': 'worker'}.get(str(exc), 'monitor')
+  if str(exc).startswith('Resident memory budget exceeded:'):
+    reason = 'memory_floor'
+  home_fault_line(b'NEXO_MON1 ', dict(reason=reason, exitcode=getattr(child, 'exitcode', None)), fd=1)
 
 
 def home_stop_observer(link):
@@ -9889,10 +9990,17 @@ def bench_tcp(sock):
         return self.wire_protocol.HEADER_SIZE+33-self.rx.available
       return super()._read_limit(missing)
 
+    def _wait_read(self, dest, timeout):
+      try:
+        return super()._read_into(dest, timeout)
+      except self.error_type as exc:
+        self.peer_eof = str(exc) == 'NCM peer disconnected' or str(exc.__cause__) == 'NCM peer disconnected'
+        raise
+
     def _read_into(self, dest, timeout):
       # No second wait for an incomplete idle duplicate.
       if not HOME_HUD or self.sock.getblocking():
-        return super()._read_into(dest, timeout)
+        return self._wait_read(dest, timeout)
       end = None if timeout is None else time.monotonic()+timeout
       if timeout is not None and timeout <= 0:
         return 0
@@ -9907,10 +10015,11 @@ def bench_tcp(sock):
         left = None if end is None else end-time.monotonic()
         if left is not None and left <= 0:
           return 0
-        return super()._read_into(dest, left)
+        return self._wait_read(dest, left)
       except (OSError, ValueError) as exc:
         raise self.error_type(f'NCM receive failed: {exc}') from exc
       if not n:
+        self.peer_eof = True
         raise self.error_type('NCM peer disconnected')
       self.direct_reads += 1
       return n
@@ -10226,9 +10335,10 @@ def warm_candidate(link, secret, guard, *, prepared=None):
     if size:
       if HOME_HUD:
         sample = dict(reset=i+1, bytes_per_lane=size, before=opening_windows(link))
-        # Exercise both legal first-block boundaries with zeros. usb_stream
+        # Exercise both adaptive first-block boundaries with zeros. usb_stream
         # independently re-reads TCP_INFO before choosing the real boundary.
         encoder.short_head = i == PANEL_WARMUPS-1
+        encoder.medium_head = i == PANEL_WARMUPS-2
       for lane, sock in enumerate((*link.links, link.reserve)):
         remaining = deadline-time.monotonic()
         require(remaining > 0, 'Expired window prime')
@@ -10252,6 +10362,7 @@ def warm_candidate(link, secret, guard, *, prepared=None):
       sample['after'] = opening_windows(link)
       report.setdefault('window_primes', []).append(sample)
       encoder.short_head = False
+      encoder.medium_head = False
   report.update(reset_frames=len(durations), output_sha256=digest, roundtrip_ms=durations)
   guard()
   link.warm_encoder = encoder
@@ -10383,6 +10494,10 @@ def panel_cpu_trial(spec, reference, progress):
     renderer_preflight()
   progress['phase'] = 'panel_seed'
   with usb_listener('panel_seed') as (seed_link, key):
+    if HOME_HUD and HOME_BULK:
+      progress['phase'] = 'bulk_challenge'
+      bulk_hello_host(seed_link, key)
+      progress['phase'] = 'panel_seed'
     planes = panel_seed(seed_link, key)
   progress['phase'] = 'local_reference'
   frames = HomeReplay(planes, usb_count(True, soak=True)+1) if HOME_HUD else []
@@ -10989,7 +11104,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions += (reset_warm_session,)
     if HOME_BULK:
       require(HOME_HUD and JETLINK_RENDERER and SOAK_FRAMES == 9000, 'Bulk requires disconnected home HUD trial')
-      functions += (bulk_target, bulk_host, bulk_remaining, bulk_serve)
+      functions += (bulk_target, bulk_host, bulk_remaining, bulk_hello_host, bulk_serve)
     if JETLINK_RENDERER:
       entry = f'import os, sys, time\nfrom pathlib import Path\nHOME_HUD = {HOME_HUD}\n'
       if HOME_HUD:
@@ -11006,7 +11121,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     if HOME_HUD:
       functions += (PanelFrames, HomeReplay, home_receiver_crc, home_output_token, home_reference_packet, home_reference_error,
                     send_home_reference, home_read_counts,
-                    home_runqueue_ns, home_reply_fd, watch_home_replies, home_reply_event, home_fault_line, home_stop_observer)
+                    home_runqueue_ns, home_reply_fd, watch_home_replies, home_reply_event, home_fault_line, home_monitor_stop, home_stop_observer)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window, start_panel,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
     if JETLINK_RENDERER:
@@ -11503,11 +11618,13 @@ def main():
   modes.add_argument('--test-group-bias', action='store_true', help='Check three ARM FP16 grouped convolutions using independent per-channel bias')
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
-  parser.add_argument('--prefer-home-bulk', action='store_true', help='Use existing AI FunctionFS if provisioned, otherwise NCM')
+  bulk = parser.add_mutually_exclusive_group()
+  bulk.add_argument('--prefer-home-bulk', action='store_true', help='Use existing AI FunctionFS if provisioned, otherwise NCM')
+  bulk.add_argument('--require-home-bulk', action='store_true', help='Stop before SSH if a dedicated FunctionFS path is unavailable')
   args = parser.parse_args()
   global SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK
-  if args.prefer_home_bulk and not args.test_jetlink_home_hud:
-    parser.error('--prefer-home-bulk requires --test-jetlink-home-hud')
+  if (args.prefer_home_bulk or args.require_home_bulk) and not args.test_jetlink_home_hud:
+    parser.error('Bulk requires --test-jetlink-home-hud')
   if not (args.test_jetlink_panel_endurance or args.test_jetlink_live_hud or args.test_jetlink_home_hud):
     return run_cli(args, parser)
   previous = SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK
@@ -11518,12 +11635,17 @@ def main():
     args.test_jetlink_panel20 = True
     SOAK_FRAMES = 9000
     HOME_BULK = None
-    if args.prefer_home_bulk:
+    if args.prefer_home_bulk or args.require_home_bulk:
       try:
         HOME_BULK = bulk_gadget()
         reason = 'dedicated function present' if HOME_BULK else 'ffs.nexo-ai absent'
       except (OSError, ValueError) as exc:
         reason = f'cannot verify composite: {exc}'
+      if args.require_home_bulk and not HOME_BULK:
+        print(json.dumps(dict(status='aborted', phase='bulk_preflight', error=reason, ai_path_requested='ffs_bulk',
+                              ai_path_measured=None, usb_inference_measured=False, driving_approved=False,
+                              production_cache_published=False, home_bench=dict(passed=False))))
+        return 1
       args.bulk_probe = reason
       print(f'NEXO {reason}, AI path = {"bulk (pending Jetson check)" if HOME_BULK else "NCM"}', file=sys.stderr, flush=True)
     return run_cli(args, parser)

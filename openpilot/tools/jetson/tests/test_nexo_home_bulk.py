@@ -214,6 +214,7 @@ def test_bulk_evidence_cannot_mask_misses(fault):
   data = dict(transport='ffs_bulk', frames=9001, first_ms=10., first_missed=False, trace=dict(first=event(0), worst=event(10)),
               misses=0, skipped=0, service_over_50ms=0, steady_elapsed_s=450.01, steady_slot_hz=20,
               worst_ms=dict(total=10.), image_sha256=sha, received_sha256=sha)
+  data['bulk_hello'] = dict(interface=3, elapsed_ns=100, request_wire_bytes=16384)
   bench.verify_bulk(path, data, control, 9000)
   if fault == 'slot':
     data['skipped'] = 1
@@ -312,6 +313,10 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes):
     monkeypatch.setattr(bench, 'bulk_io', lambda ids, key, start=bench.bulk_io: start(ids, key, comma))
     key = bytes(32)
     pool = sockets.enter_context(ThreadPoolExecutor(max_workers=1))
+    trial = pool.submit(worker['bulk_hello_host'], Control(d), key)
+    hello = bench.bulk_hello(Control(c), key, lambda: None)
+    trial.result(timeout=2)
+    assert bench.valid_bulk_hello({'bulk_hello': hello}, 4)
     task = pool.submit(worker['bulk_serve'], SimpleNamespace(links=[Control(d)]), key, spec, Run(), bench.HomeReplay(planes, 6), expected,
                        session, gpu, samples, panel, ExitStack(), records)
     data = bench.bulk_stream(Control(c), key, planes, lambda: None, reference, {})
@@ -448,7 +453,8 @@ def test_home_measured_transport_requires_receipts(mode):
                 bulk_probe='dedicated function present', ai_path_requested='ffs_bulk')
   if mode in ('bulk', 'mixed', 'iface', 'partial', 'stale'):
     row['bulk'] = dict(interface=True if mode == 'iface' else 4, frames=9001)
-    usb.update(transport='ffs_bulk', frames=9000 if mode == 'partial' else 9001)
+    usb.update(transport='ffs_bulk', frames=9000 if mode == 'partial' else 9001,
+               bulk_hello=dict(interface=4, elapsed_ns=100, request_wire_bytes=16384))
   if mode not in ('bulk', 'iface', 'partial', 'missing', 'stale'):
     row['request_pair'] = dict(copies_verified=9000, receipts=8999, rescue_first=1)
     usb.update(response_pair=dict(copies_verified=8999 if mode == 'copies' else 9000, receipts=9000 if mode == 'receipts' else 8999),
@@ -577,7 +583,7 @@ def test_preferred_home_cli_requires_measured_path_and_preservation(monkeypatch,
     tuned = dict(usb=usb, output_sha256=bench.RENDERER_BASELINE, panel20=panel,
                  sample_20hz_exact=True, sample_byte_identical=True, original=[0]*6, static_original=[0]*6)
     if mode == 'bulk':
-      usb.update(transport='ffs_bulk', frames=9001)
+      usb.update(transport='ffs_bulk', frames=9001, bulk_hello=dict(interface=4, elapsed_ns=100, request_wire_bytes=16384))
       tuned['bulk'] = dict(frames=9001, interface=4)
     else:
       primes = [dict(reset=i, bytes_per_lane=n, before=[None]*3, after=[None]*3) for i, n in [(9, 16384), (10, 24576)]]
@@ -597,3 +603,96 @@ def test_preferred_home_cli_requires_measured_path_and_preservation(monkeypatch,
   assert result['ai_path_measured'] == ('ffs_bulk' if mode == 'bulk' else 'ncm_tcp')
   assert ('prime_bytes_per_lane' in result) is not use_bulk
   assert not result['driving_approved'] and not result['vehicle_fallback_verified']
+
+
+@pytest.mark.parametrize('mode', ['absent', 'invalid', 'other', 'mixed'])
+def test_strict_bulk_stops_before_ssh(monkeypatch, capsys, mode):
+  import json
+  def unavailable():
+    if mode == 'invalid':
+      raise ValueError('Changed UDC')
+  monkeypatch.setattr(bench, 'bulk_gadget', unavailable)
+  monkeypatch.setattr(bench, 'run_cli', lambda *args: pytest.fail('unexpected connection'))
+  args = ['level5.py', '--parked-no-research', '--disconnected-bench', '--require-home-bulk']
+  if mode != 'other':
+    args.append('--test-jetlink-home-hud')
+  if mode == 'mixed':
+    args.append('--prefer-home-bulk')
+  monkeypatch.setattr(sys, 'argv', args)
+  if mode in ('mixed', 'other'):
+    with pytest.raises(SystemExit):
+      bench.main()
+  else:
+    assert bench.main() == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result['phase'] == 'bulk_preflight' and result['ai_path_measured'] is None and not result['home_bench']['passed']
+  assert bench.HOME_BULK is None
+
+
+@pytest.mark.parametrize('bad', [None, {}, dict(interface=4), dict(interface=3), dict(interface=True),
+                                 dict(elapsed_ns=0), dict(elapsed_ns=True), dict(elapsed_ns=250000001), dict(request_wire_bytes=0)])
+def test_bulk_challenge_invalid_receipt(bad):
+  row = dict(interface=1, elapsed_ns=200000, request_wire_bytes=16384)
+  assert bench.valid_bulk_hello(dict(bulk_hello=row), 1)
+  assert not bench.valid_bulk_hello(dict(bulk_hello=dict(row, **bad) if bad else bad), 1)
+
+
+@pytest.mark.parametrize('failure', ['prefix', 'digest', 'late'])
+def test_bulk_handshake_does_not_fall_back(monkeypatch, failure):
+  clock = [10]
+  monkeypatch.setattr(bench, 'usb_receive', lambda *a, **k: b'bad' if failure == 'prefix' else b'ffs1\x03')
+  monkeypatch.setattr(bench.time, 'perf_counter_ns', lambda: clock[0])
+  @contextmanager
+  def opener(ids, secret):
+    assert failure != 'prefix' and secret == bytes(32)+b'ffs-test'
+    def exchange(seq, packet, until):
+      assert len(packet) == 16319 and seq == 1
+      if failure == 'late':
+        clock[0] = until+1
+      return bytes(32) if failure == 'digest' else hashlib.sha256(packet).digest()
+    yield exchange
+  monkeypatch.setattr(bench, 'bulk_io', opener)
+  with pytest.raises(ValueError, match='Missing dedicated|mismatch|deadline'):
+    bench.bulk_hello(None, bytes(32), lambda: None)
+
+
+@pytest.mark.parametrize('fault', ['guard', 'worker', 'disk', 'deadline', 'memory_floor'])
+def test_monitor_evidence_precedes_cleanup(monkeypatch, fault):
+  calls = []
+  monkeypatch.setattr(bench, 'HOME_HUD', True)
+  monkeypatch.setattr(bench, 'JETLINK_PANEL', True)
+  monkeypatch.setattr(bench.time, 'monotonic', lambda: 1600 if calls and fault == 'deadline' else 0)
+  def write(fd, line):
+    assert fd == 1
+    calls.append(bench.home_reply_failure(None, None, 0, line))
+    return len(line)
+  monkeypatch.setattr(bench.os, 'write', write)
+  monkeypatch.setattr(bench.select, 'select', lambda *a: ([], [1], []))
+  supervisor = SimpleNamespace(available=lambda: 0 if calls and fault == 'memory_floor' else 7 << 30,
+                               RUNTIME_FLOOR=2 << 30, stop_child=lambda c: calls.append('stop'))
+  code = -9 if fault == 'worker' else None
+  child = SimpleNamespace(start=lambda: calls.append('start'), is_alive=lambda: False, join=lambda: None, exitcode=code)
+  with pytest.raises(ValueError):
+    bench.monitor_resident(supervisor, child, lambda: not calls or fault != 'guard', lambda: not calls or fault != 'disk', native_usb=True)
+  assert calls == ['start', dict(source='supervisor', reason=fault, exitcode=code), 'stop']
+
+
+@pytest.mark.parametrize('line', [b'{}', b'{"reason":"worker","exitcode":true}', b'{"reason":"guard","exitcode":3,"extra":2}',
+                                  b'{"reason":"bad","exitcode":0}', b'{"reason":"worker","exitcode":256}'])
+def test_monitor_evidence_invalid(line):
+  assert bench.home_reply_failure(None, None, 0, b'NEXO_MON1 '+line+b'\n') is None
+
+
+@pytest.mark.parametrize('index', [0, 1, 2])
+@pytest.mark.parametrize('blocking', [True, False])
+def test_close_on_each_lane(monkeypatch, index, blocking):
+  monkeypatch.setattr(bench, 'HOME_HUD', True)
+  with ExitStack() as scope:
+    sockets = [[scope.enter_context(s) for s in socket.socketpair()] for _ in range(3)]
+    lanes = [bench.bench_tcp(a) for a, _ in sockets]
+    sockets[index][0].setblocking(blocking)
+    sockets[index][1].shutdown(socket.SHUT_WR)
+    with pytest.raises(OSError, match='peer disconnected'):
+      lanes[index].recv(timeout=.1)
+    evidence = bench.home_tcp_close(SimpleNamespace(links=lanes[:2], reserve=lanes[2]))
+    assert [r['eof'] for r in evidence] == [i == index for i in range(3)]

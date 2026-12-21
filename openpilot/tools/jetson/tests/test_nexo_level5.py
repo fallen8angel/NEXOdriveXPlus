@@ -6920,9 +6920,9 @@ def test_panel_home_recovery_deadline(monkeypatch):
     level5.verify_recovery(dict(row, deadline_ms=150), reference)
 
 
-@pytest.mark.parametrize('short_head', [False, True])
+@pytest.mark.parametrize('head', [136, 124, 104])
 @pytest.mark.parametrize('fault', ['length', 'short', 'outside_home', 'body', 'legacy', 'ok'])
-def test_home_three_block_raster(monkeypatch, fault, short_head):
+def test_home_three_block_raster(monkeypatch, fault, head):
   import time
   import zstandard as zstd
   from openpilot.tools.nexo_usb.inference import photo_planes, photo_frame
@@ -6931,7 +6931,8 @@ def test_home_three_block_raster(monkeypatch, fault, short_head):
   photo = photo_frame(photo_planes(Path(__file__).resolve().parents[4] / 'tinygrad_repo/test/models/efficientnet/car.jpg'), 0).tobytes()
   state = bytes(level5.RAW_SIZE-level5.IMAGE_SIZE)
   encoder = level5.StreamEncoder(zstd.ZstdCompressor(level=1))
-  encoder.short_head = short_head
+  encoder.short_head = head == 104
+  encoder.medium_head = head == 124
   blocks = encoder.initial(photo, state, pipeline=True, three_way=True)
   blocks.release_ns = time.perf_counter_ns()
   pieces = []
@@ -6949,8 +6950,8 @@ def test_home_three_block_raster(monkeypatch, fault, short_head):
   writes = link.last_send['opening_write_ns']
   assert 0 < writes[0] < writes[1] < writes[2]
   decoder = zstd.ZstdDecompressor().decompressobj()
-  assert len(decoder.decompress(pieces[0][1:])) == (104 if short_head else 136)*512
-  assert len(decoder.decompress(pieces[1])) == (80 if short_head else 48)*512
+  assert len(decoder.decompress(pieces[0][1:])) == head*512
+  assert len(decoder.decompress(pieces[1])) == (184-head)*512
   if fault == 'legacy':
     pieces[0] = b'\x09'+pieces[2][8:12]+pieces[0][1:]
     pieces[2] = len(pieces[0]).to_bytes(4, 'little')+pieces[2][4:8]+pieces[2][12:]
@@ -8582,11 +8583,12 @@ def test_home_complete_small_send_skips_partial_advance(monkeypatch):
 
 
 @pytest.mark.parametrize('weak', [0, 1, 2])
-@pytest.mark.parametrize('window', [None, 23, 24, 25])
+@pytest.mark.parametrize('window', [None, 17, 18, 23, 24, 25])
 def test_home_opening_window_floor(weak, window):
   windows = [dict(mss=1448, cwnd=20) for _ in range(3)]
   windows[weak] = dict(mss=1024, cwnd=window) if window else None
-  assert level5.home_opening_rows(windows) == ([104, 80, 72] if window and window >= 24 else [136, 48, 72])
+  head = 104 if (window or 0) >= 24 else 124 if (window or 0) >= 18 else 136
+  assert level5.home_opening_rows(windows) == [head, 184-head, 72]
 
 
 @pytest.mark.parametrize('fault', ['none', 'order', 'early', 'late', 'missing', 'window', 'mode', 'fallback', 'bool', 'fraction'])
