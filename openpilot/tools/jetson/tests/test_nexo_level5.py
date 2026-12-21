@@ -6551,7 +6551,7 @@ def test_panel_overlap_every_row_boundary(direct):
 
 
 @pytest.mark.parametrize('case', ['ok', 'missing', 'order', 'fast', 'duplicate', 'wall', 'cpu', 'queue', 'arrival', 'finish',
-                                  'guard_sum', 'guard_bool', 'guard_missing'])
+                                  'guard_sum', 'guard_bool', 'guard_missing', 'wake_sum', 'wake_bool', 'wake_missing'])
 def test_panel_tight_slots(case):
   import numpy as np
   times = [49_000_000, 44_999_999, 45_000_000, 48_000_000, 50_000_000, 47_000_000]
@@ -6568,6 +6568,13 @@ def test_panel_tight_slots(case):
                                   finish_ns=True if case == 'finish' else 2)
   split = rows[0]['runqueue_split']
   split.update(idle_to_send_ns=5, idle_through_guard_ns=3, guard_to_send_ns=2)
+  split.update(idle_to_wake_ns=2, wake_to_guard_ns=1)
+  if case == 'wake_sum':
+    split.update(idle_to_wake_ns=3)
+  if case == 'wake_bool':
+    split.update(wake_to_guard_ns=True)
+  if case == 'wake_missing':
+    del split['idle_to_wake_ns']
   if case == 'guard_sum':
     split.update(guard_to_send_ns=1)
   if case == 'guard_bool':
@@ -7013,7 +7020,11 @@ def test_home_nv12_encoder_layout():
     pipe._write_all(1, b'x', 462*1920*4)
 
 
-@pytest.mark.parametrize('server,remaining,expected', [(True, .24, .002), (False, .231, .001), (False, .245, .003), (False, .2275, 0)])
+@pytest.mark.parametrize('server,remaining,expected', [
+  (True, .24, .002), (True, .231, .002), (False, .245, .003), (False, .241000001, .003),
+  (False, .241, .001), (False, .236000001, .001), (False, .236, 0), (False, .231, 0), (False, .2275, 0),
+  (False, .234895753, 0), (False, .225751753, 0),  # 1284a3b2 frames 4970 and 8413
+])
 def test_home_copy_budget(monkeypatch, server, remaining, expected):
   monkeypatch.setattr(level5, 'HOME_HUD', True)
   link = SimpleNamespace(last_aux_sent=0, receive_reserve=server, request_started=(2, 100.), reply_start=100.,
@@ -7282,7 +7293,7 @@ def test_home_idle_single_release(monkeypatch, home, ready_ns, expected):
   assert now[0] == 50_000_000
 
 
-@pytest.mark.parametrize('case', ['limited', 'root', 'rt', 'deny', 'boost', 'limit30', 'abort', 'restore_error'])
+@pytest.mark.parametrize('case', ['limited', 'root', 'rt', 'deny', 'boost', 'limit28', 'limit29', 'limit30', 'unlimited', 'abort', 'restore_error'])
 def test_home_sender_restores_ordinary_priority(monkeypatch, case):
   import resource
   writes = []
@@ -7291,7 +7302,8 @@ def test_home_sender_restores_ordinary_priority(monkeypatch, case):
     if case == 'deny':
       raise PermissionError
     writes.append(value)
-  monkeypatch.setattr(resource, 'getrlimit', lambda _: (30, 30) if case == 'limit30' else (23 if case == 'limited' else 24, 24))
+  limit = {'limited': 23, 'limit28': 28, 'limit29': 29, 'limit30': 30, 'unlimited': resource.RLIM_INFINITY}.get(case, 24)
+  monkeypatch.setattr(resource, 'getrlimit', lambda _: (limit, limit))
   monkeypatch.setattr(os, 'geteuid', lambda: 0 if case == 'root' else 1000)
   monkeypatch.setattr(os, 'sched_getscheduler', lambda pid: os.SCHED_FIFO if case == 'rt' else os.SCHED_OTHER)
   monkeypatch.setattr(os, 'setpriority', set_nice)
@@ -7309,8 +7321,8 @@ def test_home_sender_restores_ordinary_priority(monkeypatch, case):
       run()
   else:
     run()
-  if case in ('boost', 'limit30', 'abort', 'restore_error'):
-    assert writes == [-8 if case == 'limit30' else -4, 0]
+  if case in ('boost', 'limit28', 'limit29', 'limit30', 'unlimited', 'abort', 'restore_error'):
+    assert writes == [{'limit28': -8, 'limit29': -8, 'limit30': -10, 'unlimited': -10}.get(case, -4), 0]
     assert ('restored_nice' in status) == (case != 'restore_error')
   else:
     assert not writes and status['priority'] == ('denied' if case == 'deny' else 'inherited')
@@ -7661,15 +7673,18 @@ def test_home_write_deadline(monkeypatch, mode, written, stage, calls):
       now[0] += 237_000_000
       return [], writers, []
     monkeypatch.setattr(level5.select, 'select', oversleep)
-  if mode == 'finish':
-    advance = base.advance
-    def delayed(parts, n):
-      now[0] += 700_000_000
-      return advance(parts, n)
-    monkeypatch.setattr(base, 'advance', delayed)
   left, right = socket.socketpair()
   with Sender(fileno=left.detach()) as sock, right:
     tx, rx = level5.bench_tcp(sock), level5.bench_tcp(right)
+    if mode == 'finish':
+      # A complete small send no longer needs base.advance. Preempt after the
+      # socket deadline check, before the enclosing send can report success.
+      write = tx._write
+      def delayed(parts):
+        n = write(parts)
+        now[0] += 700_000_000
+        return n
+      monkeypatch.setattr(tx, '_write', delayed)
     if stage:
       with pytest.raises(base.LinkError):
         level5.usb_send(tx, b'k', Msg.INFER_REQ, 5999, bytes(609), timeout=.02)
@@ -8408,11 +8423,16 @@ def test_home_crc_covers_image_and_feedback(monkeypatch, bad):
 
 
 @pytest.mark.parametrize('guarded', [None, 4, 5, 8, 17, 18])
-def test_home_guard_queue_evidence(guarded):
-  split = level5.home_queue_split(5, 17, 20, guarded=guarded)
+@pytest.mark.parametrize('awake', [None, 4, 5, 6, 8, 18])
+def test_home_guard_queue_evidence(guarded, awake):
+  split = level5.home_queue_split(5, 17, 20, guarded=guarded, awake=awake)
   assert split['idle_to_send_ns'] == 12 and split['send_to_reply_ns'] == 3
   if guarded in (5, 8, 17):
     assert split['idle_through_guard_ns'] == guarded-5 and split['guard_to_send_ns'] == 17-guarded
+    if awake is not None and 5 <= awake <= guarded:
+      assert split['idle_to_wake_ns'] == awake-5 and split['wake_to_guard_ns'] == guarded-awake
+    else:
+      assert len(split) == 4
   else:
     assert len(split) == 2
 
@@ -8523,7 +8543,8 @@ def test_home_idle_fragment_never_waits_or_discards(monkeypatch, lane, cut):
 
 
 @pytest.mark.parametrize('size', [4, 960, 961, 1377, 5164, 8192, 8193])
-def test_home_small_send_identical_across_partial_writes(monkeypatch, size):
+@pytest.mark.parametrize('cut', [3, 31, 32, 33, 63, 64, 65])
+def test_home_small_send_identical_across_partial_writes(monkeypatch, size, cut):
   import socket
   from openpilot.selfdrive.modeld.jetlink import protocol as wire
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
@@ -8531,7 +8552,7 @@ def test_home_small_send_identical_across_partial_writes(monkeypatch, size):
     attempts = 0
     def sendmsg(self, parts):
       self.attempts += 1
-      return super().sendmsg([parts[0][:3]] if self.attempts == 1 else parts)
+      return super().sendmsg([b''.join(parts)[:cut]] if self.attempts == 1 else parts)
   monkeypatch.setattr(level5, 'HOME_HUD', True)
   with ExitStack() as stack:
     a, b, c, d = [stack.enter_context(s) for _ in range(2) for s in socket.socketpair()]
@@ -8543,6 +8564,21 @@ def test_home_small_send_identical_across_partial_writes(monkeypatch, size):
     assert fast.sock.attempts == 2 and fast._send_deadline is None
     assert fast.last_send['bytes_written'] == slow.last_send['bytes_written']
     assert b.recv(10000) == d.recv(10000)
+
+
+def test_home_complete_small_send_skips_partial_advance(monkeypatch):
+  import socket
+  from openpilot.selfdrive.modeld.jetlink import protocol as wire
+  from openpilot.tools.jetson.transport import base
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(base, 'advance', lambda *_: pytest.fail('unexpected partial send'))
+  with ExitStack() as stack:
+    a, b = [stack.enter_context(s) for s in socket.socketpair()]
+    lane = level5.bench_tcp(a)
+    payload = bytes(1377)
+    level5.usb_send(lane, b'k', wire.Msg.INFER_REQ, 3, payload)
+    assert not lane.last_send['failed'] and lane._send_deadline is None
+    assert b.recv(2048)[64:] == payload
 
 
 @pytest.mark.parametrize('weak', [0, 1, 2])

@@ -5559,9 +5559,12 @@ def panel_copy_slot(link, seq, until):
     frame, start = link.request_started
     require(frame == seq, 'Stale copy slot')
     gap = PANEL_REQUEST_MS
-    if HOME_HUD and until is not None and until-start < (OUTAGE_MS-12)*.001:
-      # A delayed wake or preempted encoder has already spent a quarter of the slot.
-      gap = 0 if until-start < (OUTAGE_MS-20)*.001 else 1
+    if HOME_HUD and until is not None:
+      # Charge wake, safety checks and encoding to the original release.
+      # Only shorten the second copy's stagger, never extend a lane deadline.
+      spent_ns = OUTAGE_MS*1_000_000 - round((until-start)*1e9)
+      if spent_ns >= 9_000_000:
+        gap = 0 if spent_ns >= 14_000_000 else 1
   due = start + gap*.001
   remaining = (due if until is None else min(due, until))-time.monotonic()
   if remaining > 0:
@@ -6650,6 +6653,9 @@ def verify_panel_observations(data):
             and total == sum(row[k] for k in ('wake_ns', 'guard_ns', 'encode_ns', 'exchange_ns'))
             and (j <= 1 or total <= ordered[j-1]['total_ns']), 'Inconsistent panel timing')
     split = row.get('runqueue_split')
+    if isinstance(split, dict) and ('idle_to_wake_ns' in split or 'wake_to_guard_ns' in split):
+      require(all(type(split.get(k)) is int and split[k] >= 0 for k in ('idle_to_wake_ns', 'wake_to_guard_ns', 'idle_through_guard_ns'))
+              and split['idle_to_wake_ns']+split['wake_to_guard_ns'] == split['idle_through_guard_ns'], 'Invalid wake queue timing')
     if isinstance(split, dict) and ('idle_through_guard_ns' in split or 'guard_to_send_ns' in split):
       require(all(type(split.get(k)) is int and split[k] >= 0 for k in ('idle_through_guard_ns', 'guard_to_send_ns', 'idle_to_send_ns'))
               and split['idle_through_guard_ns']+split['guard_to_send_ns'] == split['idle_to_send_ns'], 'Invalid guard queue timing')
@@ -6746,7 +6752,7 @@ def home_sender_window(status):
     soft = resource.getrlimit(resource.RLIMIT_NICE)[0]
     original = os.getpriority(os.PRIO_PROCESS, 0)
     status.update(nice=original, nice_limit=soft)
-    target = -8 if soft == resource.RLIM_INFINITY or soft >= 28 else -4
+    target = -10 if soft == resource.RLIM_INFINITY or soft >= 30 else (-8 if soft >= 28 else -4)
     eligible = (os.geteuid() != 0 and os.sched_getscheduler(0) == os.SCHED_OTHER and original == 0
                 and (soft == resource.RLIM_INFINITY or soft >= 24))
   except (AttributeError, OSError, ValueError):
@@ -6781,12 +6787,14 @@ def home_runqueue_ns(fd=None):
   return None
 
 
-def home_queue_split(start, send, end, *, guarded=None):
+def home_queue_split(start, send, end, *, guarded=None, awake=None):
   if start is None or send is None or end is None or not start <= send <= end or not end:
     return None
   split = dict(idle_to_send_ns=send-start, send_to_reply_ns=end-send)
   if guarded is not None and start <= guarded <= send:
     split.update(idle_through_guard_ns=guarded-start, guard_to_send_ns=send-guarded)
+    if awake is not None and start <= awake <= guarded:
+      split.update(idle_to_wake_ns=awake-start, wake_to_guard_ns=guarded-awake)
   return split
 
 
@@ -6941,7 +6949,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if bounded:
       image_digest.update(image)
     if accelerated and HOME_HUD:
-      # Include waiting for dispatch at release. Only take the second sample after a tight or late slot.
+      # Include waiting for dispatch at release. Split late wakes from guard contention.
       queue_start = home_runqueue_ns(queue_fd)
     if i:
       if accelerated:
@@ -6969,6 +6977,8 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     if accelerated:
       before = resource.getrusage(resource.RUSAGE_THREAD)
       guard_cpu = time.thread_time_ns()
+      if HOME_HUD:
+        queue_wake = home_runqueue_ns(queue_fd) if queue_fd is not None and awake-scheduled >= 1_000_000 else None
     checked = guard()
     if accelerated:
       if HOME_HUD:
@@ -7019,12 +7029,15 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
           if stopped is not None:
             # Do not spend the stop margin waiting for an optional diagnostic.
             link.fault_until_ns = scheduled+OUTAGE_MS*1_000_000-HOME_ABORT_RESERVE_NS
-            split_at_error = home_queue_split(queue_start, queue_send, evidence.pop('stopped_queue_ns', None), guarded=queue_guard)
+            split_at_error = home_queue_split(queue_start, queue_send, evidence.pop('stopped_queue_ns', None), guarded=queue_guard, awake=queue_wake)
             if split_at_error:
               evidence.update(idle_to_send_runqueue_ns=split_at_error['idle_to_send_ns'],
                               send_to_abort_runqueue_ns=split_at_error['send_to_reply_ns'])
               if 'guard_to_send_ns' in split_at_error:
                 evidence['guard_to_send_runqueue_ns'] = split_at_error['guard_to_send_ns']
+              if 'idle_to_wake_ns' in split_at_error:
+                evidence['idle_to_wake_runqueue_ns'] = split_at_error['idle_to_wake_ns']
+                evidence['wake_to_guard_runqueue_ns'] = split_at_error['wake_to_guard_ns']
           evidence.update(exchange_wall_ns=(stopped if stopped is not None else time.perf_counter_ns())-sent,
                           exchange_cpu_ns=(evidence.pop('stopped_cpu_ns') if stopped is not None else time.thread_time_ns())-cpu_start-encode_cpu,
                           frame_voluntary_switches=after.ru_nvcsw-before.ru_nvcsw,
@@ -7069,7 +7082,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
         # The receive interval includes remote service. It is not a USB-only measurement.
         reply_ns = evidence.get('reply_ns') if evidence is not None else None
         cost = evidence.get('write_cost') if evidence is not None else None
-        split_queue = home_queue_split(queue_start, queue_send, queue_end, guarded=queue_guard)
+        split_queue = home_queue_split(queue_start, queue_send, queue_end, guarded=queue_guard, awake=queue_wake)
         if split_queue and evidence is not None:
           arrival = evidence.get('arrived_queue_ns')
           if arrival is not None and queue_send <= arrival <= queue_end:
@@ -9444,11 +9457,15 @@ def bench_tcp(sock):
         self._send_deadline = self.write_end
         try:
           header = self.wire_protocol.pack_header(kind, seq, len(tag)+len(payload), 0)
-          bufs = [memoryview(header), memoryview(tag), memoryview(payload)]
+          prefix = header+tag
+          size = len(prefix)+len(payload)
+          bufs = [memoryview(prefix), memoryview(payload)]
           while bufs:
             count = self._write(bufs)
             if count <= 0:
               raise self.error_type('peer went away during send')
+            if self.last_send['bytes_written'] == size:
+              return
             bufs = base.advance(bufs, count)
         except Exception:
           self.last_send['failed'] = True
@@ -11131,7 +11148,8 @@ def run_cli(args, parser):
                 report.update(simulated_drive=True, vehicle_data_published=False, hud_ffmpeg_threads=2,
                               hud_encoder_input='nv12', opening_luma_rows=usb.get('opening_luma_rows'), normal_reply_probe_ms=4,
                               single_retrans_reply_probe_ms=3,
-                              delayed_request_stagger_ms=1, immediate_request_after_ms=20, opening_crc_lane=3, final_wait_us=0)
+                              delayed_request_stagger_ms=1, delayed_request_after_ms=9, immediate_request_after_ms=14,
+                              opening_crc_lane=3, final_wait_us=0)
               report['previous_9001_identical'] = usb.get('received_sha256') == RENDERER_BASELINE
               report.update(operating_service_changed=False, renderer_target_fps=20, prime_bytes_per_lane=12288)
           report['vehicle_fallback_verified'] = False
