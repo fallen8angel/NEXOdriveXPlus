@@ -5558,6 +5558,8 @@ def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False, 
     require(len(original) == count+1, 'Incomplete Jetson reference')
   for i in range(count + 1):
     payload = usb_receive(link, secret, Msg.INFER_REQ, i+1, RAW_SIZE+5)
+    if JETLINK_PANEL:
+      link.received = i+1
     if hud and i and link.primary_received is not None:
       send_intake(link, secret, Msg.INFER_RESP, i+1)
     start = time.perf_counter_ns()
@@ -5592,6 +5594,8 @@ def usb_serve(link, secret, spec, run, frames, restore, *, delta_replies=False, 
     if JETLINK_PANEL and i:
       panel_reply_window(link, i, service_ns)
     usb_send(link, secret, Msg.INFER_RESP, i+1, response)
+    if JETLINK_PANEL:
+      link.replied = i+1
     # Exclude the deliberate second write delay from service, but never from the client deadline.
     durations.append((service_ns if USB_SPACED else time.perf_counter_ns()-start)*1e-6)
     if active is not None:
@@ -6455,6 +6459,20 @@ def valid_home_reply_event(row, count, *, failed):
                                   and row['wall_ns'] >= row['budget_ns'])
 
 
+def valid_home_stop(row, last_sent):
+  keys = {'received', 'replied', 'pending', 'rows', 'skipped', 'late', 'errno'}
+  if not isinstance(row, dict) or set(row) != keys | {'reason'}:
+    return False
+  if any(type(row[k]) is not int or not 0 <= row[k] <= 2**31-1 for k in keys):
+    return False
+  limit = SOAK_FRAMES+1 if last_sent is None else min(last_sent+1, SOAK_FRAMES+1)
+  return (row['replied'] <= row['received'] <= limit and row['received']-row['replied'] <= 1
+          and row['pending'] <= 20 and row['late'] <= row['rows'] and row['errno'] <= 4095
+          and row['reason'] in ('timeout', 'peer_closed', 'io', 'renderer_exit', 'renderer_stall', 'renderer_receipt',
+                                'authentication', 'sequence', 'output_drift', 'validation', 'worker')
+          and (not row['errno'] or row['reason'] == 'io'))
+
+
 def home_reply_failure(peer, check, until_ns, initial=b'', *, last_sent=None):
   """Read at most one fault record. Never wait beyond the failed frame or interpret a handshake as evidence."""
   line = bytearray(initial)
@@ -6477,6 +6495,21 @@ def home_reply_failure(peer, check, until_ns, initial=b'', *, last_sent=None):
       return None
   try:
     marker, sep, _ = line.partition(b'\n')
+    if sep and len(marker) < 512 and marker.startswith(b'{'):
+      # A supervisor can stop the worker without running its ExitStack.
+      row = json.loads(marker)
+      if (isinstance(row, dict) and row.get('status') == 'aborted' and row.get('phase') == 'preflight_or_monitor'
+          and isinstance(row.get('error'), str)):
+        reason = 'supervisor'
+        if row['error'].startswith('Resident memory budget exceeded:'):
+          reason = 'memory_floor'
+        elif row['error'] == 'Resident guard or deadline lost':
+          reason = 'guard_or_deadline'
+        return dict(reason=reason)
+    if sep and len(marker) < 512 and marker.startswith(b'NEXO_STOP1 '):
+      row = json.loads(marker[11:])
+      if valid_home_stop(row, last_sent):
+        return row
     if sep and len(marker) < 512 and marker.startswith(b'NEXO_TX1 '):
       row = json.loads(marker[9:])
       if valid_home_reply_event(row, SOAK_FRAMES, failed=True) and (last_sent is None or row['frame'] <= last_sent):
@@ -6696,16 +6729,29 @@ def home_wait(scheduled):
 
 def home_idle(link, secret, kind, scheduled, previous_release, journal):
   """The peer can close after a complete reply and before the next request exists."""
+  lanes = (*link.links, link.reserve)
+  for lane in lanes:
+    lane.idle_probe = True
+  link.idle_stage = 'select'
   try:
     return panel_idle(link, secret, kind, scheduled)
-  except (OSError, ValueError, RuntimeError):
+  except (OSError, ValueError, RuntimeError) as exc:
     if journal is not None:
       now = time.perf_counter_ns()
       journal['idle_failure'] = dict(last_sent=journal['last_frame'], since_release_ns=now-previous_release,
                                      until_next_ns=scheduled-now)
       # Never borrow time from the next, unsent frame for a diagnostic.
       link.fault_until_ns = previous_release+OUTAGE_MS*1_000_000-HOME_ABORT_RESERVE_NS
+      lane = 2 if link.idle_stage == 'reserve' else None
+      if link.idle_stage == 'primary':
+        lane = link.next_rx.index(min(link.next_rx))
+      journal['idle_receive'] = dict(reason=home_reference_error(exc), stage=link.idle_stage, lane=lane,
+                                     pending=len(link.pending), next_rx=list(link.next_rx), last_intake=link.last_intake,
+                                     buffered=[s.rx.available for s in lanes], **reserve_evidence(link, journal['last_frame']))
     raise
+  finally:
+    for lane in lanes:
+      lane.idle_probe = False
 
 
 def panel_idle(link, secret, kind, scheduled):
@@ -6724,10 +6770,14 @@ def panel_idle(link, secret, kind, scheduled):
     sockets = [link.reserve.sock]
     if link.pending:
       sockets.append(link.links[link.next_rx.index(min(link.next_rx))].sock)
+    if HOME_HUD:
+      link.idle_stage = 'select'
     ready = select.select(sockets, [], [], left*1e-9)[0]
     if not ready or drain_until-time.perf_counter_ns() <= 2_000_000:
       break
     if link.reserve.sock in ready:
+      if HOME_HUD:
+        link.idle_stage = 'reserve'
       seq = link.next_frame
       try:
         data = link.read_reserve(secret, kind, seq)
@@ -6735,6 +6785,8 @@ def panel_idle(link, secret, kind, scheduled):
         break  # Framing retains a partial message for the next normal receive.
       require(data is None and link.last_intake < seq and not link.reserve_done, 'Unsolicited idle response')
     if len(sockets) == 2 and sockets[1] in ready:
+      if HOME_HUD:
+        link.idle_stage = 'primary'
       drained = link.drain_idle(secret, kind, drain_until)
       primary += drained
       if not drained:
@@ -6942,6 +6994,13 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
           if arrival is not None and queue_send <= arrival <= queue_end:
             split_queue.update(send_to_arrival_ns=arrival-queue_send, finish_ns=queue_end-arrival)
         runqueue[i] = (total, split_queue, reply_ns, cost)
+        if journal is not None and (not i or end-scheduled > journal.get('peak_steady_ns', 0)):
+          if i:
+            journal['peak_steady_ns'] = end-scheduled
+          journal['tight_steady' if i else 'opening'] = dict(
+            frame=i, total_ns=end-scheduled, wake_ns=awake-scheduled, guard_ns=start-awake, guard_cpu_ns=guard_cpu,
+            encode_ns=sent-start, encode_cpu_ns=encode_cpu, service_ns=service, exchange_ns=end-sent,
+            send_ns=written-sent, runqueue_split=split_queue, write_cost=cost)
       if i == 6000 and received is not None:
         prefix = received.copy().hexdigest()
       metrics[i, :6] = (guard_cpu, checked or 0, encode_cpu, len(payload) if i else 0,
@@ -6964,12 +7023,16 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
                           service_ns=service, comma_retrans=local_tx-trace[-2][6])
         if HOME_HUD and accelerated and evidence is not None:
           peak_write['write_cost'] = evidence['write_cost']
+          journal['peak_pair_write'] = peak_write
       if i and link.last_probe and 'stalls' in link.last_probe and (slow_probe is None or end-scheduled > slow_probe['total_ns']):
         slow_probe = dict(link.last_probe, total_ns=end-scheduled, service_ns=service)
         journal['slow_probe'] = slow_probe
       journal.pop('in_flight')
       journal.update(completed=i+1, matched=i+1 if candidate else None, last_frame=i,
                      last_total_ms=round((end-scheduled)*1e-6, 6), last_service_ms=round(service*1e-6, 6))
+      if HOME_HUD and accelerated and encoder:
+        journal['native_packed_frames'] = encoder.packed_hits
+        journal['native_steady_crc_frames'] = encoder.hits if encoder.image_crc is not None else 0
       if not i:
         journal['first_ms'] = journal['last_total_ms']
     if not i:
@@ -7014,6 +7077,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
     result.update(verified_predictions=encoder.hits, reflected_first=reflected)
     if HOME_HUD and accelerated:
       result['native_packed_frames'] = encoder.packed_hits
+      result['native_steady_crc_frames'] = encoder.hits if encoder.image_crc is not None else 0
     if split:
       result.update(first_lanes=first_lanes, first_encode_ms=first_encode_ms)
       if link.intake:
@@ -7148,10 +7212,13 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
     line.extend(chunk)
     if b'\n' not in line:
       continue
-    if panel and HOME_HUD and len(timings) == len(paths) and line.startswith(b'NEXO_TX1 '):
+    if panel and HOME_HUD and len(timings) == len(paths) and line.startswith((b'NEXO_TX1 ', b'NEXO_STOP1 ')):
       # Even a late failure on the final receipt must veto the entire run.
       fault = home_reply_failure(peer, check, 0, line)
       require(fault is not None, 'Invalid Jetson write fault')
+      if 'reason' in fault:
+        return dict(status='aborted', phase='jetson_worker', error='Jetson worker stopped',
+                    jetson_stop=fault, sample_20hz_exact=False)
       return dict(status='aborted', phase='jetson_send', error='Jetson reply write failed',
                   jetson_write_failure=fault, sample_20hz_exact=False)
     require(line.count(b'\n') == 1 and line.endswith(b'\n'), 'Unexpected SSH data')
@@ -7275,10 +7342,10 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           if 'in_flight' in journal:
             journal['in_flight']['request_write'] = send_evidence(link, journal['in_flight']['frame'])
           if panel and HOME_HUD and hasattr(link, 'fault_until_ns'):
-            last_sent = journal.get('idle_failure', {}).get('last_sent')
+            last_sent = journal.get('idle_failure', {}).get('last_sent', journal.get('in_flight', {}).get('frame'))
             fault = home_reply_failure(peer, check, link.fault_until_ns, last_sent=last_sent)
             if fault is not None:
-              journal['jetson_write_failure'] = fault
+              journal['jetson_stop' if 'reason' in fault else 'jetson_write_failure'] = fault
           rows = journal.pop('steady_ns', [])
           if rows:
             journal['steady_ms'] = {k: timing_summary([r[j]*1e-6 for r in rows], count=len(rows))
@@ -9175,6 +9242,43 @@ def watch_home_replies(link, fd):
     lane.slowest = None
 
 
+def home_fault_line(prefix, event):
+  # Leave the SSH readiness pipe untouched during normal inference.
+  line = prefix + json.dumps(event, separators=(',', ':')).encode() + b'\n'
+  try:
+    if len(line) <= 512 and select.select([], [USB_READY], [], 0)[1]:
+      os.write(USB_READY, line)
+  except (OSError, ValueError):
+    pass
+
+
+def home_stop_observer(link):
+  """ExitStack hook. Emit progress before closing sockets, without swallowing the original exception."""
+  def report(_, exc, tb):
+    if exc is None or any((getattr(lane, 'last_send', None) or {}).get('failed') for lane in (*link.links, link.reserve)):
+      return  # The failing writer has already attempted a more precise TX1 record.
+    panel = getattr(link, 'panel_clock', None)
+    io = home_reference_error(exc)
+    code = int(io[6:]) if io.startswith('errno=') else 0
+    if io in ('timeout', 'peer_closed'):
+      reason = io
+    elif isinstance(exc, OSError):
+      reason = 'io'
+    elif str(exc).startswith('Jetson original output drift at frame '):
+      reason = 'output_drift'
+    else:
+      reason = {'Renderer process exited': 'renderer_exit', 'Renderer stalled': 'renderer_stall',
+                'Invalid bench authentication': 'authentication', 'Invalid bench sequence or length': 'sequence',
+                'Bad renderer receipt': 'renderer_receipt', 'Stale renderer receipt': 'renderer_receipt',
+                'Invalid SIM panel write': 'renderer_receipt'}.get(str(exc), 'validation' if isinstance(exc, ValueError) else 'worker')
+    # Count only authenticated requests and fully returned send calls, including the split opening.
+    received, replied = getattr(link, 'received', 0), getattr(link, 'replied', 0)
+    home_fault_line(b'NEXO_STOP1 ', dict(reason=reason, errno=code, received=received, replied=replied, pending=len(link.pending),
+                                        rows=len(getattr(panel, 'rows', ())), skipped=getattr(panel, 'missing', 0),
+                                        late=getattr(panel, 'late_total', 0)))
+  return report
+
+
 def home_reply_event(lane, parts, queued):
   """Carrot session.py logs slow sends after the reply. Keep only the peak per lane until teardown."""
   info = lane.last_send
@@ -9202,21 +9306,18 @@ def home_reply_event(lane, parts, queued):
   # A TCP reset can reach the controller before the worker report. Use the
   # existing SSH readiness pipe only on failure, before unwinding the listener.
   event['stage'] = info.get('late_stage', 'io')
-  line = b'NEXO_TX1 ' + json.dumps(event, separators=(',', ':')).encode() + b'\n'
-  try:
-    if len(line) <= 512 and select.select([], [USB_READY], [], 0)[1]:
-      os.write(USB_READY, line)
-  except (OSError, ValueError):
-    pass  # Lost diagnostics must not replace the original exception.
+  home_fault_line(b'NEXO_TX1 ', event)
 
 
 def bench_tcp(sock):
   """Carrot-style direct I/O confined to private, nonblocking bench sockets."""
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
+  from openpilot.tools.jetson.transport import base
 
   class Direct(JetlinkNcmTcpTransport):
     direct_writes = wait_writes = 0
     direct_reads = wait_reads = 0
+    idle_probe = False
 
     def _read_into(self, dest, timeout):
       # The lane selector has usually observed a readable socket. Read only
@@ -9229,6 +9330,10 @@ def bench_tcp(sock):
       try:
         n = self.sock.recv_into(dest, dest.nbytes)
       except (BlockingIOError, InterruptedError):
+        if self.idle_probe:
+          # _fill keeps the committed prefix. A redundant read must not
+          # enter another select or spin into the next scheduled release.
+          raise base.LinkTimeout('Incomplete idle duplicate') from None
         self.wait_reads += 1
         left = None if end is None else end-time.monotonic()
         if left is not None and left <= 0:
@@ -9244,6 +9349,26 @@ def bench_tcp(sock):
     if HOME_HUD:
       def send_tagged(self, secret, kind, seq, payload, timeout):
         return self.send(kind, seq, (None, payload), timeout=timeout, tag_key=secret)
+
+      def _send_small(self, kind, seq, tag, payload, budget):
+        # Fixed, unpadded Jetlink v2 messages only. Reuse the same deadline,
+        # sendmsg path and partial-write advancement as the general sender.
+        self.last_send = dict(kind=int(kind), seq=seq, budget_s=budget, bytes_written=0, failed=False)
+        self._send_deadline = self.write_end
+        try:
+          header = self.wire_protocol.pack_header(kind, seq, len(tag)+len(payload), 0)
+          bufs = [memoryview(header), memoryview(tag), memoryview(payload)]
+          while bufs:
+            count = self._write(bufs)
+            if count <= 0:
+              raise self.error_type('peer went away during send')
+            bufs = base.advance(bufs, count)
+        except Exception:
+          self.last_send['failed'] = True
+          self.close()
+          raise
+        finally:
+          self._send_deadline = None
 
     def send(self, msg_type, seq, parts=(), flags=0, timeout=None, *, tag_key=None):
       if not HOME_HUD and tag_key is None:
@@ -9278,7 +9403,13 @@ def bench_tcp(sock):
             self.close()
             raise
         self.write_stage = 'framing'
-        super().send(msg_type, seq, parts, flags, timeout)
+        wire = self.wire_protocol
+        if (tag_key is not None and not flags and not self.write_chunk and not self.tx_align
+            and type(parts[1]) is bytes and 0 < len(parts[1]) <= 8192 and len(parts[0])+len(parts[1]) <= base.MAX_MESSAGE
+            and (wire.HEADER_SIZE+len(parts[0])+len(parts[1])) % wire.PACKET_MULTIPLE):
+          self._send_small(msg_type, seq, *parts, budget)
+        else:
+          super().send(msg_type, seq, parts, flags, timeout)
       finally:
         # _write caps the inherited deadline. Account for final buffer
         # advancement as well, even if all bytes reached the socket.
@@ -9566,6 +9697,7 @@ def serve_warmup(link, secret, restore, spec, session, gpu, run, *, scope=None):
   gpu.middle.frames = 0
   if HOME_HUD and scope is not None:
     watch_home_replies(link, reply_fd)
+    scope.push(home_stop_observer(link))
   return hashlib.sha256(reply[12:]).hexdigest()
 
 
@@ -10182,6 +10314,8 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
   for name in ('PATTERN_SHA', 'ARM_EXPORT', 'ARM_CHAIN', 'IMAGES', 'NATIVE_PROFILES', 'IMAGE_SIZE', 'RAW_SIZE',
                'COPY_GAP_MS', 'FOLDED_PATHS', 'FOLDED_PARTS', 'NATIVE_PATHS', 'TUNED_PATHS', 'ARM_SCHEDULES', 'ARM_RESIDUAL', 'ARM_LATE',
                'BOUND_POLICY_SHA', 'TAIL_PINS', 'PROJECTION_PINS', 'ARM_STEM', 'VISION_PINS', 'NHWC_PINS', 'GROUPS', 'DEPTH_PINS'):
+    if name == 'NATIVE_PATHS' and (folded or tuned):
+      continue  # Assigned below. Avoid shipping an overwritten literal in the legacy SSH argument.
     if front_gpu and name in ('ARM_LATE', 'TAIL_PINS', 'PROJECTION_PINS', 'NHWC_PINS', 'NATIVE_PROFILES'):
       continue
     value = ARM_SCHEDULES[:1] if front_gpu and name == 'ARM_SCHEDULES' else globals()[name]
@@ -10238,7 +10372,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
                   panel_reference, panel_cpu_trial, send_reference)
     if HOME_HUD:
       functions += (home_output_token, home_reference_packet, home_reference_error, send_home_reference, home_read_counts,
-                    home_runqueue_ns, home_reply_fd, watch_home_replies, home_reply_event)
+                    home_runqueue_ns, home_reply_fd, watch_home_replies, home_reply_event, home_fault_line, home_stop_observer)
     functions += (panel_session, PanelClock, panel_picture, run_panel_clock, diagnostic_hud, panel_gc_window, start_panel,
                   recovery_step, recovery_replay, panel_recovery, bridge_values)
     if JETLINK_RENDERER:
@@ -10496,6 +10630,11 @@ def verify_native_usb(result, timings, *, folded=False, tuned=False, stem=False,
                   and (not hits or settings['native_packing'])
                   and (not (settings['native_opening'] or settings['native_packing']) or settings['overlap']['mode'] == 'native'),
                   'Invalid native packing evidence')
+          if 'native_steady_crc_frames' in data:
+            crc_frames = data['native_steady_crc_frames']
+            require(type(crc_frames) is int and type(settings.get('native_image_crc')) is bool
+                    and crc_frames == (data['verified_predictions'] if settings['native_image_crc'] else 0),
+                    'Invalid native CRC frame count')
         verify_panel_observations(data)
         verify_reply_windows(paths['native_tuned'], count)
         for side in (paths['native_tuned']['request_pair'], data['response_pair']):

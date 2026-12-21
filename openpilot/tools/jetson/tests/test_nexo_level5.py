@@ -8015,7 +8015,8 @@ def test_home_jetson_fault_respects_abort_window(monkeypatch, case):
 
 
 @pytest.mark.parametrize('receipt', [False, True])
-def test_home_jetson_fault_crosses_worker_pipe(monkeypatch, receipt):
+@pytest.mark.parametrize('stop', [False, True])
+def test_home_jetson_fault_crosses_worker_pipe(monkeypatch, receipt, stop):
   import socket
   import time
   from contextlib import nullcontext
@@ -8054,7 +8055,15 @@ def test_home_jetson_fault_crosses_worker_pipe(monkeypatch, receipt):
     def fail(link, *args, journal, **kwargs):
       lane = SimpleNamespace(reply_lane=1, last_send=dict(failed=True, seq=9002 if receipt else 222, bytes_written=0,
                              elapsed_s=.023592168, budget_s=.02, cpu_ns=23_587_978, late_stage='before_write'))
-      worker['home_reply_event'](lane, (b'session-key', b'tensor'), None)
+      if stop:
+        count = 9001 if receipt else 222
+        link.received = link.replied = count
+        link.panel_clock = SimpleNamespace(rows=[None]*count, missing=1, late_total=2)
+        with pytest.raises(ValueError, match='Renderer stalled'), ExitStack() as stack:
+          stack.push(worker['home_stop_observer'](link))
+          raise ValueError('Renderer stalled')
+      else:
+        worker['home_reply_event'](lane, (b'session-key', b'tensor'), None)
       os.write(w, b'{"status":"aborted"}\n')
       if receipt:
         return {}
@@ -8069,7 +8078,14 @@ def test_home_jetson_fault_crosses_worker_pipe(monkeypatch, receipt):
                                  native=True, tuned=True, middle=True, soak=True, panel=True)
     assert report['status'] == 'aborted' and not report['sample_20hz_exact'] and not level5.home_verdict(report)['passed']
     assert 'session-key' not in json.dumps(report) and 'tensor' not in json.dumps(report)
-    if receipt:
+    if stop:
+      record = report if receipt else report['partial']['current']
+      assert 'jetson_write_failure' not in record
+      count = 9001 if receipt else 222
+      assert record['jetson_stop'] == dict(reason='renderer_stall', received=count, replied=count, rows=count,
+                                           pending=0, skipped=1, late=2, errno=0)
+      assert report['phase'] == ('jetson_worker' if receipt else 'comma')
+    elif receipt:
       assert report['phase'] == 'jetson_send' and report['jetson_write_failure']['frame'] == 9001
     else:
       current = report['partial']['current']
@@ -8402,6 +8418,9 @@ def test_home_peer_lost_between_requests(monkeypatch, delay_ms):
     with pytest.raises(OSError):
       level5.home_idle(link, b'k', Msg.INFER_RESP, now+30_000_000, release, journal)
     assert journal['idle_failure'] == dict(last_sent=69, since_release_ns=delay_ms*1_000_000, until_next_ns=30_000_000)
+    detail = journal['idle_receive']
+    assert (detail['stage'], detail['lane'], detail['reason']) == ('reserve', 2, 'peer_closed')
+    assert not any(s.idle_probe for s in (a, c, reserve))
     assert journal['matched'] == 70 and 'in_flight' not in journal
     assert link.fault_until_ns == release+level5.OUTAGE_MS*1_000_000-level5.HOME_ABORT_RESERVE_NS
     if delay_ms == 700:
@@ -8411,3 +8430,100 @@ def test_home_peer_lost_between_requests(monkeypatch, delay_ms):
                    budget_ns=20_000_000, cpu_ns=20, runqueue_ns=10, sendmsg_ns=delay_ms*1_000_000-30)
       line = b'NEXO_TX1 '+json.dumps(event).encode()+b'\n'
       assert level5.home_reply_failure(None, None, 0, line, last_sent=69) == (event if frame == 69 else None)
+
+
+@pytest.mark.parametrize('change', [dict(replied=71), dict(received=71), dict(received=True), dict(replied=68),
+                                    dict(pending=-1), dict(late=71), dict(errno=104), dict(reason='unknown'),
+                                    dict(reason=['io']), dict(payload='secret')])
+def test_home_stop_rejects_untrusted_progress(change):
+  row = dict(reason='renderer_stall', received=70, replied=70, pending=1, rows=70, skipped=0, late=0, errno=0)
+  line = b'NEXO_STOP1 '+json.dumps(row | change).encode()+b'\n'
+  assert level5.home_reply_failure(None, None, 0, line, last_sent=69) is None
+
+
+@pytest.mark.parametrize(('error', 'reason'), [('Resident memory budget exceeded: 5 bytes', 'memory_floor'),
+                                               ('Resident guard or deadline lost', 'guard_or_deadline'),
+                                               ('sensitive', 'supervisor')])
+def test_home_supervisor_abort_is_distinct_from_tx(error, reason):
+  row = dict(status='aborted', phase='preflight_or_monitor', error=error)
+  def parse(record):
+    return level5.home_reply_failure(None, None, 0, json.dumps(record).encode()+b'\n')
+  assert parse(row) == dict(reason=reason)
+  assert parse(dict(row, status='ok')) is None
+  assert parse(dict(row, phase='unknown')) is None
+  assert parse(dict(row, error='x'*512)) is None
+
+
+@pytest.mark.parametrize('sent', [False, True])
+def test_home_stop_preserves_original_exception(monkeypatch, sent):
+  from openpilot.tools.jetson.transport.base import LinkError
+  lane = SimpleNamespace(last_send=dict(failed=sent))
+  link = SimpleNamespace(links=[lane, lane], reserve=lane, received=70, replied=69, pending={})
+  lines = []
+  monkeypatch.setattr(level5, 'home_fault_line', lambda marker, event: lines.append(marker+json.dumps(event).encode()+b'\n'))
+  with pytest.raises(LinkError, match='private'), ExitStack() as stack:
+    stack.push(level5.home_stop_observer(link))
+    raise LinkError('private') from ConnectionResetError(104, 'sensitive')
+  if sent:
+    assert not lines
+  else:
+    assert b'private' not in lines[0] and b'sensitive' not in lines[0]
+    assert level5.home_reply_failure(None, None, 0, lines[0], last_sent=69) == dict(
+      reason='io', errno=104, received=70, replied=69, pending=0, rows=0, skipped=0, late=0)
+
+
+@pytest.mark.parametrize('lane', [0, 1, 2])
+@pytest.mark.parametrize('cut', [1, 35, 65])
+def test_home_idle_fragment_never_waits_or_discards(monkeypatch, lane, cut):
+  import hashlib
+  import socket
+  import time
+  from openpilot.selfdrive.modeld.jetlink import protocol as wire
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import NonblockingSocketIO
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(NonblockingSocketIO, '_read_into', lambda *_: pytest.fail('waited on a redundant fragment'))
+  with ExitStack() as stack:
+    a, p, b, q, reserve, r = [level5.bench_tcp(stack.enter_context(s)) for _ in range(3) for s in socket.socketpair()]
+    link = level5.PairedUSB([a, b], 90, reserve=reserve, duplex=True, recovery=True)
+    link.three_way = link.intake = True
+    link.next_frame, link.next_rx = 71, [71, 71]
+    key, kind, payload = b'test', wire.Msg.INFER_RESP, b'validated response'
+    if lane == 2:
+      seq, auth, body = 1, key+b'reserve', (70).to_bytes(4, 'little')
+    else:
+      link.next_rx[lane] = 70
+      link.pending[70] = hashlib.sha256(payload).digest()
+      seq, auth, body = 70, key+b'pair'+bytes([lane]), payload
+    packet = wire.pack_header(kind, seq, len(body)+32, 0)+level5.usb_tag(auth, kind, seq, body)+body
+    sender = [p, q, r][lane].sock
+    receiver = [a, b, reserve][lane]
+    sender.sendall(packet[:cut])
+    now = time.perf_counter_ns()
+    journal = dict(last_frame=69)
+    assert level5.home_idle(link, key, kind, now+50_000_000, now, journal) == (0, 0, 0)
+    assert receiver.rx.available == cut and not receiver.idle_probe and link.next_frame == 71
+    sender.sendall(packet[cut:])
+    assert level5.usb_receive(receiver, auth, kind, seq, 1024) == body and not receiver.rx.available
+
+
+@pytest.mark.parametrize('size', [4, 960, 961, 1377, 5164, 8192, 8193])
+def test_home_small_send_identical_across_partial_writes(monkeypatch, size):
+  import socket
+  from openpilot.selfdrive.modeld.jetlink import protocol as wire
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
+  class Split(socket.socket):
+    attempts = 0
+    def sendmsg(self, parts):
+      self.attempts += 1
+      return super().sendmsg([parts[0][:3]] if self.attempts == 1 else parts)
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  with ExitStack() as stack:
+    a, b, c, d = [stack.enter_context(s) for _ in range(2) for s in socket.socketpair()]
+    fast = level5.bench_tcp(stack.enter_context(Split(fileno=a.detach())))
+    slow = JetlinkNcmTcpTransport(c)
+    payload = bytes(size)
+    for lane in (fast, slow):
+      level5.usb_send(lane, b'k', wire.Msg.INFER_REQ, 3, payload)
+    assert fast.sock.attempts == 2 and fast._send_deadline is None
+    assert fast.last_send['bytes_written'] == slow.last_send['bytes_written']
+    assert b.recv(10000) == d.recv(10000)
