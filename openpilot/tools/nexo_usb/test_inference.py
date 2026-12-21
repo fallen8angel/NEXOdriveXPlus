@@ -6,6 +6,36 @@ import pytest
 from openpilot.selfdrive.modeld.jetlink import block_codec as codec, client, protocol as P
 
 
+def test_retry_excludes_interrupted_samples_and_stale_summary(monkeypatch):
+  from openpilot.tools.nexo_usb import inference
+  spec = SimpleNamespace(sha256='fixture', packed_nelem=10, warped_shape=(2, 1, 1, 1),
+                         feat_dim=1, output_slices={'hidden_state': slice(0, 1)})
+  peer = {inference.RESIDENT_CAPABILITY: True, 'test_codec': True, 'backend': 'trt', 'loaded': spec.sha256}
+  fake = SimpleNamespace(hello=lambda **kw: peer, state=lambda **kw: peer, ensure_engine=lambda *a, **kw: None,
+                         infer=lambda *a, **kw: np.zeros(1), last_timings=(1, 2, 3),
+                         t=SimpleNamespace(last_send={'bytes_written': 42}))
+  monkeypatch.setattr(inference, 'time', SimpleNamespace(monotonic=lambda: 0., sleep=lambda _: None))
+  report = dict(status='aborted', frames=[], codec='test_codec', driving_approved=False)
+  def interrupt():
+    if report['frames']:
+      raise RuntimeError('onroad')
+  def attempt(check):
+    inference.trial(fake, spec, 'test_codec', np.zeros((1, 1, 1), np.uint8), check, report)
+  with pytest.raises(RuntimeError, match='onroad'):
+    attempt(interrupt)
+  previous = report['frames']
+  assert len(previous) == 1
+  previous[0]['roundtrip_ms'] = 999
+  attempt(lambda: None)
+  assert report['status'] == 'complete' and len(report['frames']) == 20 and report['over_50ms'] == 0
+  assert previous[0]['roundtrip_ms'] == 999
+  with pytest.raises(RuntimeError, match='onroad'):
+    attempt(interrupt)
+  assert report['status'] == 'aborted' and len(report['frames']) == 1
+  assert report['codec'] == 'test_codec' and report['driving_approved'] is False
+  assert not {'p95_ms', 'over_50ms', 'model_sha256'} & report.keys()
+
+
 def test_codec_unavailable_and_no_shrink(monkeypatch):
   monkeypatch.setattr(codec, 'library', lambda: None)
   assert codec.select('lz4') is None
