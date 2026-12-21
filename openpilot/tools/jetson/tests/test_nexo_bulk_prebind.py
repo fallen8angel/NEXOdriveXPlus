@@ -242,3 +242,104 @@ def test_agnos_unknown_owner_does_not_touch_gadget(agnos, fault, monkeypatch):
   with pytest.raises(RuntimeError):
     hook.prepare_agnos_before_bind(disconnected_bench=True, exclusive_owner=True)
   assert g.calls == [] and not g.function.exists() and not g.link.is_symlink()
+
+
+@pytest.mark.parametrize('fault', ['normal', 'setup', 'wrong_version', 'not_requested', 'live', 'opt_out',
+                                   'signal_before_ready', 'notify', 'suspend', 'proof_denied'])
+def test_stock_manager_owns_the_only_bind(agnos, tmp_path, monkeypatch, fault):
+  """A local sequencer stands in for systemd and set_adb.sh. No real mounts or controller."""
+  from openpilot.tools.nexo_usb import agnos_owner as daemon
+  import json
+  import os
+  from pathlib import Path
+
+  g = agnos
+  run = tmp_path / 'control'
+  run.mkdir(mode=0o755)
+  adb, marker = run / 'AdbEnabled', run / 'detached'
+  adb.write_text('0' if fault == 'not_requested' else '1')
+  marker.write_text('no' if fault == 'opt_out' else 'NEXO FE detached bench\n')
+  g.profile.update(daemon.PROFILE)
+  if fault == 'wrong_version':
+    g.profile.update(version='20.8')
+  if fault == 'live':
+    g.bind.write_text('a600000.dwc3')
+  if fault == 'setup':
+    g.stage = 'mount'
+  monkeypatch.setattr(daemon, 'RUN', run)
+  monkeypatch.setattr(daemon, 'MARKER', marker)
+  monkeypatch.setattr(daemon, 'ADB', adb)
+  monkeypatch.setattr(daemon, 'agnos_profile', lambda: g.profile)
+  monkeypatch.setattr(os, 'getppid', lambda: 1)
+  monkeypatch.setenv('NOTIFY_SOCKET', '/run/systemd/notify')
+  original = Path.lstat
+  def trusted(path):
+    st = original(path)
+    if path in (run, marker, run / 'mapped.json'):
+      return SimpleNamespace(st_uid=0, st_mode=st.st_mode & ~0o022, st_size=st.st_size)
+    return st
+  monkeypatch.setattr(Path, 'lstat', trusted)
+  handlers = {}
+  monkeypatch.setattr(daemon.signal, 'signal', lambda sig, fn: handlers.update({sig: fn}))
+  def ioctl(fd, op, number):
+    assert op == 0x6780 and number == 3 and os.fstat(fd).st_ino == (g.mount / 'ep0').stat().st_ino
+    if fault == 'proof_denied':
+      raise OSError('unmapped')
+    return 0
+  monkeypatch.setattr(hook.fcntl, 'ioctl', ioctl)
+  events = []
+  init = daemon.prepare
+  def prepare_owner():
+    obj = init()
+    if fault == 'signal_before_ready':
+      handlers[daemon.signal.SIGTERM]()
+    return obj
+  monkeypatch.setattr(daemon, 'prepare', prepare_owner)
+  def stock_start(address):
+    assert address == '/run/systemd/notify' and not g.bind.read_text()
+    assert g.link.is_symlink() and g.calls == ['/bin/mount']
+    assert (g.mount / 'ep0').read_bytes() == build_descriptors()+build_strings('NEXO FE AI bench')
+    assert not (run / 'mapped.json').exists()
+    if fault == 'notify':
+      raise OSError('notify rejected')
+    events.append('stock_bind')
+    g.bind.write_text('a600000.dwc3')
+  monkeypatch.setattr(daemon, 'ready', stock_start)
+  state = g.controllers / 'a600000.dwc3/state'
+  proofs = []
+  def step(seconds):
+    assert seconds == .25 and g.link.is_symlink() and g.bind.read_text() == 'a600000.dwc3'
+    assert (g.config / 'ncm.0').is_symlink() and (g.config / 'ffs.adb').is_symlink()
+    path = run / 'mapped.json'
+    if fault == 'proof_denied' or state.read_text() == 'suspended':
+      assert not path.exists()
+    else:
+      info = json.loads(path.read_text())
+      assert level5.agnos_owner_proof(3, run, g.mount, g.mounts) == info
+      proofs.append(info)
+    if len(events) == 1:
+      events.append('hold')
+      handlers[daemon.signal.SIGTERM]()
+      if fault == 'suspend':
+        state.write_text('suspended')
+    elif fault == 'suspend' and len(events) == 2:
+      state.write_text('configured')
+      events.append('resume')
+    else:
+      events.append('stock_unbind')
+      g.bind.write_text('')
+  monkeypatch.setattr(daemon.time, 'sleep', step)
+  if fault in ('normal', 'suspend', 'proof_denied'):
+    daemon.main()
+    assert events == ['stock_bind', 'hold'] + (['resume'] if fault == 'suspend' else []) + ['stock_unbind']
+    if fault == 'proof_denied':
+      assert not proofs
+    else:
+      assert len(proofs) == 2 and (proofs[0] != proofs[1]) is (fault == 'suspend')
+  else:
+    with pytest.raises((RuntimeError, OSError)):
+      daemon.main()
+    assert not events
+  assert not g.link.is_symlink() and not (run / 'mapped.json').exists()
+  assert g.bind.read_text() == ('a600000.dwc3' if fault == 'live' else '')
+  assert (g.config / 'ncm.0').is_symlink() and (g.config / 'ffs.adb').is_symlink()

@@ -5088,6 +5088,13 @@ def home_verdict(report):
                 recovery=recovery.get('before_237ms') is True and recovery.get('before_700ms') is True)
   if 'bulk_probe' in report:
     path = home_ai_path(report)
+    if report.get('agnos_owner_required'):
+      hello = usb.get('bulk_hello')
+      proof = hello.get('agnos_owner') if isinstance(hello, dict) else None
+      checks['boot_mapping'] = (path == 'ffs_bulk' and isinstance(proof, dict) and proof.get('mapped') is True
+                                and proof.get('profile') == '18.4' and type(proof.get('mapped_since_ns')) is int
+                                and proof['mapped_since_ns'] > 0 and type(proof.get('interface')) is int
+                                and proof.get('interface') == tuned.get('bulk', {}).get('interface') == 3)
     keep = report.get('ncm_preservation', {})
     checks.update(transport=path is not None and report.get('ai_path_measured') == report.get('ai_path_requested') == path,
                   ncm=keep.get('same_usb0') is True, listener_7000=keep.get('same_listener') is True)
@@ -6560,12 +6567,15 @@ PANEL_BASELINE_SHA = 'b7d3b78c0746cc739bc83967fe1bc27bd13a0be5c7e0d12ea790f16f65
 
 class PanelFrames:
   """Two Comma fixture buffers. Jetson independently generates the reference with photo_frame."""
-  def __init__(self, planes):
+  def __init__(self, planes, *, wire=None):
     import numpy as np
     require(planes.shape == (6, 128, 256) and planes.dtype == np.uint8, 'Invalid fixture shape')
     self.planes = planes
     self.reverse = planes[..., ::-1].copy()
-    self.pairs = np.empty((2, 2, 6, 128, 256), np.uint8)
+    shape = (2, 2, 6, 128, 256)
+    self.pairs = np.empty(shape, np.uint8) if wire is None else wire[:, :2*planes.size].reshape(shape)
+    if wire is not None:
+      require(np.shares_memory(self.pairs, wire), 'Bulk frame storage copied')
 
   def __call__(self, index):
     pair = self.pairs[index % 2]
@@ -6656,6 +6666,26 @@ def bulk_gadget(root=Path('/sys/kernel/config/usb_gadget/g1'), mount=Path('/dev/
   return ids
 
 
+def agnos_owner_proof(interface, run=Path('/run/nexo-fe-bulk'), mount=Path('/dev/ffs-nexo-ai'), mounts=Path('/proc/self/mountinfo')):
+  """Correlate the resident owner's EP0 mapping with the host challenge, never write to EP0 here."""
+  record = run / 'mapped.json'
+  for path in (run, record):
+    info = path.lstat()
+    require(info.st_uid == 0 and not info.st_mode & 0o022 and not path.is_symlink(), 'Untrusted AGNOS holder')
+  require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 512, 'Invalid AGNOS mapping record')
+  data = json.loads(record.read_bytes())
+  control = (mount / 'ep0').lstat()
+  ids = [int(row.split()[0]) for row in mounts.read_text().splitlines() if row.split()[4] == str(mount)
+         and row.split(' - ', 1)[1].split()[:2] == ['functionfs', 'nexo-ai']]
+  require(isinstance(data, dict) and data.get('profile') == '18.4' and data.get('mapped') is True
+          and type(data.get('interface')) is int and data['interface'] == interface == 3
+          and type(data.get('mapped_since_ns')) is int and 0 < data['mapped_since_ns'] <= time.monotonic_ns()
+          and type(data.get('pid')) is int and data['pid'] > 1 and Path(f"/proc/{data['pid']}").is_dir()
+          and ids == [data.get('mount_id')] and data.get('ep0') == [control.st_dev, control.st_ino],
+          'Stale or mismatched AGNOS mapping')
+  return data
+
+
 def bulk_target(net, ids):
   """Select only the unclaimed AI interface on the same physical device as cdc_ncm."""
   ncm = net.resolve(strict=True)
@@ -6718,6 +6748,14 @@ def bulk_ffs(reader, writer):
     read_chunk = read_slack = 16384
     write_chunk = 512 * 1024
     tx_align = wire.GADGET_TX_ALIGN
+
+    def send_tagged(self, secret, kind, seq, payload, timeout):
+      # Feed the existing JLNK tag domain in two parts. Do not duplicate the full image.
+      import hmac
+      import struct
+      signer = hmac.new(secret, struct.pack('<II', kind, seq), 'sha256')
+      signer.update(payload)
+      self.send(kind, seq, (signer.digest(), payload), timeout=timeout)
 
     def _read_limit(self, missing):
       return self.read_chunk
@@ -6936,9 +6974,13 @@ def bulk_stream(control, secret, planes, check, reference, journal):
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   count = usb_count(True, soak=True)
   require(len(reference) == count+1, 'Missing bulk references')
-  photo = PanelFrames(planes)
   zero = np.zeros(524, np.float32)
   warm = bytes(IMAGE_SIZE) + bridge_state(zero)
+  # Only one transaction is in flight. Render directly into alternating wire buffers.
+  buffers = np.empty((2, len(warm)), dtype=np.uint8)
+  photo = PanelFrames(planes, wire=buffers)
+  packets = tuple(memoryview(row) for row in buffers)
+  queue_fd = None
   hidden = zero[12:]
   images, results = hashlib.sha256(), hashlib.sha256()
   resets, times, stages = [], [], []
@@ -6947,7 +6989,12 @@ def bulk_stream(control, secret, planes, check, reference, journal):
   journal.update(phase='bulk_ready')
   check()
   require(usb_receive(control, secret, Msg.HELLO_RESP, 0, 6, timeout=2) == b'bulk-1', 'Missing bulk ready')
-  with bulk_io(HOME_BULK, secret) as exchange:
+  from contextlib import ExitStack
+  with ExitStack() as scope, bulk_io(HOME_BULK, secret) as exchange:
+    try:
+      queue_fd = scope.enter_context(open('/proc/thread-self/schedstat', 'rb', buffering=0)).fileno()
+    except OSError:
+      pass
     for i in range(-PANEL_WARMUPS, count+1):
       seq = i + PANEL_WARMUPS + 1
       if i <= 0:
@@ -6957,17 +7004,25 @@ def bulk_stream(control, secret, planes, check, reference, journal):
         wait_entry = time.perf_counter_ns()
         home_wait(released)
       awake = time.perf_counter_ns()
+      guard_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
+      cpu = time.thread_time_ns()
       check()
+      guard_cpu = time.thread_time_ns()-cpu
       checked = time.perf_counter_ns()
+      pack_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
+      cpu = time.thread_time_ns()
       until = released + OUTAGE_MS*1_000_000
       journal.update(phase='bulk', frame=i, completed=len(stages), matched=len(stages), misses=missed, skipped=skipped,
                      wake_ns=awake-released, guard_ns=checked-awake)
       if i >= 0:
         image = memoryview(photo(i)).cast('B')
         images.update(image)
-        packet = b''.join((image, bridge_state(usb_controls(i, hidden))))
+        packet = packets[i % 2]
+        packet[IMAGE_SIZE:] = bridge_state(usb_controls(i, hidden))
       else:
         packet = warm
+      pack_cpu = time.thread_time_ns()-cpu
+      send_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       sent = time.perf_counter_ns()
       try:
         reply = exchange(seq, packet, until)
@@ -6994,6 +7049,9 @@ def bulk_stream(control, secret, planes, check, reference, journal):
                          wait_entry_late_ns=max(0, wait_entry-released), final_wake_late_ns=awake-max(wait_entry, released),
                          dispatch_ns=dispatch, write_ns=write, read_ns=read, finish_ns=end-sent-dispatch-write-read,
                          exchange_ns=end-sent, service_ns=service, total_ns=total))
+      stages[-1].update(guard_cpu_ns=guard_cpu, pack_cpu_ns=pack_cpu)
+      if None not in (guard_queue, pack_queue, send_queue) and guard_queue <= pack_queue <= send_queue:
+        stages[-1].update(guard_queue_ns=pack_queue-guard_queue, pack_queue_ns=send_queue-pack_queue)
       if not i:
         started = end
         released = end+period
@@ -7389,6 +7447,40 @@ def home_sender_window(status):
       status['restored_nice'] = original
 
 
+def home_frame_guard(probe, index, deadline, *, params='/data/params/d', enabled='/data/nexo_jetlink_enabled'):
+  """Fresh per-frame checks on the detached bench. Do not retain a value or fd across atomic parameter changes."""
+  import socket
+  off, on = (os.path.join(params, k) for k in ('IsOffroad', 'IsOnroad'))
+  speed, state, carrier = map(os.fspath, (probe.UDC / 'current_speed', probe.UDC / 'state', probe.NET / 'usb0/carrier'))
+
+  def read(path):
+    # No buffered text conversion or persistent sysfs descriptors. Reject short/oversized evidence.
+    with open(path, 'rb', buffering=0) as stream:
+      data = stream.read(64)
+      if len(data) >= 64 or stream.read(1):
+        raise RuntimeError('Invalid frame guard value')
+      return data.strip()
+
+  def check():
+    start = time.perf_counter_ns()
+    if read(off) != b'1' or read(on) != b'0':
+      raise RuntimeError('Offroad required')
+    try:
+      os.lstat(enabled)
+    except FileNotFoundError:
+      pass
+    else:
+      raise RuntimeError('Jetlink enabled')
+    if read(speed) not in (b'super-speed', b'super-speed-plus') or read(state) != b'configured':
+      raise RuntimeError('SuperSpeed UDC required')
+    if read(carrier) != b'1':
+      raise RuntimeError('carrier lost')
+    elapsed = time.perf_counter_ns()-start
+    require(socket.if_nametoindex('usb0') == index and time.monotonic() < deadline, 'USB deadline or interface changed')
+    return elapsed
+  return check
+
+
 def home_runqueue_ns(fd=None):
   """Linux scheduler statistics can be absent or disabled. Never enable them here."""
   try:
@@ -7594,7 +7686,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
       before = resource.getrusage(resource.RUSAGE_THREAD)
       guard_cpu = time.thread_time_ns()
       if HOME_HUD:
-        queue_wake = home_runqueue_ns(queue_fd) if queue_fd is not None and awake-scheduled >= 1_000_000 else None
+        queue_wake = home_runqueue_ns(queue_fd) if queue_fd is not None else None
     checked = guard()
     if accelerated:
       if HOME_HUD:
@@ -7699,7 +7791,7 @@ def usb_stream(link, secret, planes, guard, *, balanced=False, bridge=False, reu
         reply_ns = evidence.get('reply_ns') if evidence is not None else None
         cost = evidence.get('write_cost') if evidence is not None else None
         split_queue = home_queue_split(queue_start, queue_send, queue_end, guarded=queue_guard, awake=queue_wake)
-        if split_queue and i and queue_wake is not None:
+        if split_queue and i and 'idle_to_wake_ns' in split_queue:
           # Partition wake latency only. Scheduler counters can overlap both intervals.
           split_queue['wait_entry_late_ns'] = max(0, wait_entry-scheduled)
           split_queue['final_wake_late_ns'] = awake-max(wait_entry, scheduled)
@@ -7918,6 +8010,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
       elapsed = time.perf_counter_ns()-start
     require(time.monotonic() < deadline and socket.if_nametoindex('usb0') == index, 'USB deadline or interface changed')
     return elapsed if panel else None
+  # Retain probe.guard at setup, warm-up and every control-plane check.
+  frame_check = home_frame_guard(probe, index, deadline) if panel and HOME_HUD else check
   timings = {}
   reference = []
   seed = prepared = hello = None
@@ -8004,6 +8098,8 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           if HOME_HUD and HOME_BULK:
             try:
               hello = bulk_hello(links[0], secret, check)
+              if HOME_BULK == (0x04d8, 0x1234):
+                hello['agnos_owner'] = agnos_owner_proof(hello['interface'])
             except (OSError, ValueError, RuntimeError) as exc:
               return failure(exc, 'bulk_challenge')
             print(f'NEXO dedicated Bulk round trip confirmed {hello}', file=sys.stderr, flush=True)
@@ -8051,7 +8147,9 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           if HOME_HUD and HOME_BULK:
             require(hello is not None, 'Missing bulk challenge')
             journal['bulk_hello'] = hello
-            timings[key] = bulk_stream(links[0], secret, planes, check, reference, journal)
+            timings[key] = bulk_stream(links[0], secret, planes, frame_check, reference, journal)
+            if 'agnos_owner' in hello:
+              require(agnos_owner_proof(hello['interface']) == hello['agnos_owner'], 'AGNOS holder changed')
             timings[key]['bulk_hello'] = hello
             timings[key].update(comma_sender=journal['comma_sender'], usb0_delta=gadget_delta(before, gadget_counts()))
             probe.require_usb_route('usb0')
@@ -8059,7 +8157,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           warm = warm_candidate(link, secret, check, prepared=prepared)
           print(f'NEXO USB warm-up: {PANEL_WARMUPS} zero resets, max={max(warm["roundtrip_ms"]):.2f} ms', file=sys.stderr, flush=True)
           journal.update(phase='measured', warmup=warm)
-        timings[key] = usb_stream(link, secret, planes, check, balanced=balanced, bridge=bridge, reuse_motion=paired, hash_outputs=native,
+        timings[key] = usb_stream(link, secret, planes, frame_check, balanced=balanced, bridge=bridge, reuse_motion=paired, hash_outputs=native,
                                   bounded=tuned, journal=journal, reference=reference, candidate=candidate,
                                   **({'middle': True} if middle and candidate else {}), **({'soak': True} if soak else {}))
         if panel:
@@ -11725,8 +11823,17 @@ def main():
       try:
         HOME_BULK = bulk_gadget()
         reason = 'dedicated function present' if HOME_BULK else 'ffs.nexo-ai absent'
+        if HOME_BULK == (0x04d8, 0x1234):
+          require(args.agnos['version'] == args.agnos['setup'] == '18.4' and args.agnos['bind_sequence'] == 'set_adb_after_adbd',
+                  'Unexpected AGNOS boot profile')
+          agnos_owner_proof(3)
       except (OSError, ValueError) as exc:
         reason = f'cannot verify composite: {exc}'
+        if HOME_BULK is not None:
+          print(json.dumps(dict(status='aborted', phase='agnos_owner', error=reason, agnos=args.agnos,
+                                ai_path_measured=None, usb_inference_measured=False, driving_approved=False,
+                                production_cache_published=False, home_bench=dict(passed=False))))
+          return 1
       if args.require_home_bulk and not HOME_BULK:
         print(json.dumps(dict(status='aborted', phase='bulk_preflight', error=reason, agnos=args.agnos, ai_path_requested='ffs_bulk',
                               ai_path_measured=None, usb_inference_measured=False, driving_approved=False,
@@ -11952,6 +12059,7 @@ def run_cli(args, parser):
     if hasattr(args, 'bulk_probe'):
       report['bulk_probe'] = args.bulk_probe
       report['agnos'] = args.agnos
+      report['agnos_owner_required'] = HOME_BULK == (0x04d8, 0x1234)
       report['ncm_preservation'] = home_preservation(before_ncm, home_ncm_snapshot())
     if HOME_BULK:
       report['codec']['native_tuned'] = 'raw_uint8_state_digest_fp16'
