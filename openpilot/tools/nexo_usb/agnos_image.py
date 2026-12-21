@@ -41,7 +41,7 @@ After={OWNER}
 """
 
 
-def archive():
+def archive(*, session=False):
   """Bundle only reviewed code and static Jetlink descriptor data. No /data Python imports as root."""
   result = io.BytesIO()
   with zipfile.ZipFile(result, 'w') as z:
@@ -57,7 +57,16 @@ def archive():
     add('openpilot/tools/nexo_usb/level5.py', 'from pathlib import Path\nimport hashlib\n'+
         '\n'.join(inspect.getsource(f) for f in (level5.require, level5.agnos_profile, level5.bulk_gadget)))
     add('openpilot/tools/nexo_usb/bulk_prebind.py', inspect.getsource(bulk_prebind))
-    add('__main__.py', inspect.getsource(agnos_owner))
+    if session:
+      from openpilot.tools.nexo_usb import agnos_session
+      add('LICENSE.jetlink', (Path(__file__).resolve().parent.parent / 'jetson/LICENSE.jetlink').read_bytes())
+      add('openpilot/tools/nexo_usb/agnos_owner.py', inspect.getsource(agnos_owner))
+      add('openpilot/tools/nexo_usb/agnos_session.py', inspect.getsource(agnos_session))
+      unit = (UNIT.replace('/etc/nexo-fe-bench/detached', '/run/nexo-fe-session/ticket')
+              .replace('/usr/lib/nexo-fe-bench/owner.pyz', '/run/nexo-fe-session/owner.pyz --stock-owner'))
+      add('__main__.py', f'from openpilot.tools.nexo_usb.agnos_session import main\nmain({unit!r}, {ORDER!r})\n')
+    else:
+      add('__main__.py', inspect.getsource(agnos_owner))
   return result.getvalue()
 
 

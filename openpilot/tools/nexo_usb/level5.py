@@ -5064,6 +5064,51 @@ def home_preservation(before, after):
               same_listener=bool(set(before['port7000_listeners']).intersection(after['port7000_listeners'])))
 
 
+@contextmanager
+def home_bulk_monitor(proof, frame_check, evidence):
+  """Sample the original NCM listener and EP0 out of the frame loop. Never probe HTTP or write USB."""
+  import threading
+  before = home_ncm_snapshot()
+  require(before['carrier'] and before['port7000_listeners'], 'No active NCM/7000 baseline')
+  stop = threading.Event()
+  errors = []
+  last = time.monotonic_ns()
+  evidence.update(samples=0, max_gap_ns=0, passed=False)
+  def sample():
+    nonlocal last
+    status = home_preservation(before, home_ncm_snapshot())
+    require(status['same_usb0'] and status['same_listener'], 'NCM or 7000 listener changed')
+    require(agnos_owner_proof(3) == proof, 'AGNOS holder changed')
+    now = time.monotonic_ns()
+    evidence['max_gap_ns'] = max(evidence['max_gap_ns'], now-last)
+    evidence['samples'] += 1
+    last = now
+    require(evidence['max_gap_ns'] <= 3_000_000_000, 'NCM monitor stalled')
+  def monitor():
+    try:
+      while not stop.wait(1):
+        sample()
+    except Exception as exc:
+      errors.append(exc)
+  def checked():
+    if errors:
+      raise RuntimeError(str(errors[0])) from errors[0]
+    require(time.monotonic_ns()-last <= 3_000_000_000, 'NCM monitor stalled')
+    return frame_check()
+  sample()
+  thread = threading.Thread(target=monitor, daemon=True)
+  thread.start()
+  try:
+    yield checked
+  finally:
+    stop.set()
+    thread.join(2)
+  require(not thread.is_alive(), 'Unconfirmed NCM monitor cleanup')
+  checked()
+  sample()
+  evidence['passed'] = True
+
+
 def home_verdict(report):
   """Strict detached result, independent of service status and driving approval."""
   paths = report.get('paths', {})
@@ -5089,6 +5134,10 @@ def home_verdict(report):
   if 'bulk_probe' in report:
     path = home_ai_path(report)
     if report.get('agnos_owner_required'):
+      continuity = usb.get('ncm_monitor')
+      checks['ncm_during_bulk'] = (isinstance(continuity, dict) and continuity.get('passed') is True
+                                   and type(continuity.get('samples')) is int and continuity['samples'] >= 151
+                                   and type(continuity.get('max_gap_ns')) is int and 0 < continuity['max_gap_ns'] <= 3_000_000_000)
       hello = usb.get('bulk_hello')
       proof = hello.get('agnos_owner') if isinstance(hello, dict) else None
       checks['boot_mapping'] = (path == 'ffs_bulk' and isinstance(proof, dict) and proof.get('mapped') is True
@@ -6814,7 +6863,12 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
       # As in Jetlink FFS, avoid EINTR replaying an already submitted writev.
       # Only this short-lived I/O thread blocks signals. The controller retains its mask.
       signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
-      with opener(ids) as stream:
+      from contextlib import ExitStack
+      with opener(ids) as stream, ExitStack() as scope:
+        try:
+          fd = scope.enter_context(open('/proc/thread-self/schedstat', 'rb', buffering=0)).fileno()
+        except OSError:
+          fd = None
         while not stop.is_set():
           job = jobs.get()
           if job is None or stop.is_set():
@@ -6822,14 +6876,22 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           seq, packet, until, queued = job
           entered = time.perf_counter_ns()
           roundtrip.stage = 'write'
+          write_queue = home_runqueue_ns(fd) if fd is not None else None
+          write_cpu = time.thread_time_ns()
           usb_send(stream, secret, Msg.INFER_REQ, seq, packet, timeout=bulk_remaining(until))
           written = time.perf_counter_ns()
           roundtrip.stage = 'read'
+          read_cpu = time.thread_time_ns()
+          read_queue = home_runqueue_ns(fd) if fd is not None else None
           reply = usb_receive(stream, secret, Msg.INFER_RESP, seq, 5164, timeout=bulk_remaining(until))
           received = time.perf_counter_ns()
+          cost = dict(write_cpu_ns=read_cpu-write_cpu, read_cpu_ns=time.thread_time_ns()-read_cpu)
+          finish_queue = home_runqueue_ns(fd) if fd is not None else None
+          if None not in (write_queue, read_queue, finish_queue) and write_queue <= read_queue <= finish_queue:
+            cost.update(write_queue_ns=read_queue-write_queue, read_queue_ns=finish_queue-read_queue)
           bulk_remaining(until)
           roundtrip.stage = 'return'
-          results.put_nowait((reply, entered-queued, written-entered, received-written))
+          results.put_nowait((reply, entered-queued, written-entered, received-written, cost))
     except Exception as exc:
       results.put_nowait(exc)
 
@@ -6842,7 +6904,7 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
       if isinstance(reply, Exception):
         raise RuntimeError(f'Bulk worker stopped: {reply}') from reply
       bulk_remaining(until)
-      payload, dispatch, write, read = reply
+      payload, dispatch, write, read, roundtrip.cost = reply
       roundtrip.times = (dispatch, write, read)
       return payload
     except queue.Empty as exc:
@@ -7049,7 +7111,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
                          wait_entry_late_ns=max(0, wait_entry-released), final_wake_late_ns=awake-max(wait_entry, released),
                          dispatch_ns=dispatch, write_ns=write, read_ns=read, finish_ns=end-sent-dispatch-write-read,
                          exchange_ns=end-sent, service_ns=service, total_ns=total))
-      stages[-1].update(guard_cpu_ns=guard_cpu, pack_cpu_ns=pack_cpu)
+      stages[-1].update(guard_cpu_ns=guard_cpu, pack_cpu_ns=pack_cpu, **exchange.cost)
       if None not in (guard_queue, pack_queue, send_queue) and guard_queue <= pack_queue <= send_queue:
         stages[-1].update(guard_queue_ns=pack_queue-guard_queue, pack_queue_ns=send_queue-pack_queue)
       if not i:
@@ -8147,9 +8209,13 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           if HOME_HUD and HOME_BULK:
             require(hello is not None, 'Missing bulk challenge')
             journal['bulk_hello'] = hello
-            timings[key] = bulk_stream(links[0], secret, planes, frame_check, reference, journal)
             if 'agnos_owner' in hello:
-              require(agnos_owner_proof(hello['interface']) == hello['agnos_owner'], 'AGNOS holder changed')
+              evidence = journal['ncm_monitor'] = {}
+              with home_bulk_monitor(hello['agnos_owner'], frame_check, evidence) as monitored:
+                timings[key] = bulk_stream(links[0], secret, planes, monitored, reference, journal)
+              timings[key]['ncm_monitor'] = evidence
+            else:
+              timings[key] = bulk_stream(links[0], secret, planes, frame_check, reference, journal)
             timings[key]['bulk_hello'] = hello
             timings[key].update(comma_sender=journal['comma_sender'], usb0_delta=gadget_delta(before, gadget_counts()))
             probe.require_usb_route('usb0')

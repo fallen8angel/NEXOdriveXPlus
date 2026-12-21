@@ -186,6 +186,12 @@ def test_boot_verdict_requires_kernel_and_host(change):
                 bulk_probe='dedicated function present', ai_path_requested='ffs_bulk', ai_path_measured='ffs_bulk', agnos_owner_required=True)
   verdict = level5.home_verdict(report)
   assert verdict['transport'] and verdict['boot_mapping'] is (change == {}) and not verdict['passed']
+  assert not verdict['ncm_during_bulk']
+  usb['ncm_monitor'] = dict(samples=451, max_gap_ns=1_050_000_000, passed=True)
+  assert level5.home_verdict(report)['ncm_during_bulk']
+  for bad in (dict(samples=1), dict(passed=False), dict(max_gap_ns=3_000_000_001)):
+    usb['ncm_monitor'] = dict(dict(samples=451, max_gap_ns=1_050_000_000, passed=True), **bad)
+    assert not level5.home_verdict(report)['ncm_during_bulk']
   hello['interface'] = 2
   verdict = level5.home_verdict(report)
   assert not verdict['boot_mapping'] and not verdict['transport']

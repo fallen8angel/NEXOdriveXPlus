@@ -75,7 +75,7 @@ def prepare():
   return hook.prepare_agnos_before_bind(disconnected_bench=True, exclusive_owner=True)
 
 
-def main():
+def main(*, session_hook=None):
   address = os.environ['NOTIFY_SOCKET']
   hook._require(os.geteuid() == 0 and os.getppid() == 1 and address in ('/run/systemd/notify', '@/org/freedesktop/systemd1/notify'),
                 'Only the system boot owner may run this helper')
@@ -87,13 +87,13 @@ def main():
 
   for sig in (signal.SIGINT, signal.SIGTERM):
     signal.signal(sig, stop)
-  for path in (RUN, MARKER):
+  for path in ((RUN, MARKER) if session_hook is None else (RUN,)):
     info = path.lstat()
     hook._require(info.st_uid == 0 and info.st_mode & 0o022 == 0 and not path.is_symlink(), 'Untrusted bench image')
   with (RUN / 'owner.lock').open('a') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     (RUN / 'mapped.json').unlink(missing_ok=True)
-    owner = prepare()
+    owner = prepare() if session_hook is None else session_hook()
     try:
       hook._guard()
       hook._require(not stopped, 'Owner stopping')
