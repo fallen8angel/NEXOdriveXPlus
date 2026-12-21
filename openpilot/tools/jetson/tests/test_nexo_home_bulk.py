@@ -410,3 +410,190 @@ def test_unpaced_silence_never_collects_after_cutoff(monkeypatch, resume_ms, sam
     assert tx.rescue_count == 1 and tx.next_frame == 2
     assert [item['elapsed_ms'] for item in tx.last_probe['stalls']] == sample_ms
     assert now[0] == 10_000_000_000 + max(250, resume_ms)*1_000_000
+
+
+@pytest.mark.parametrize('change', ['none', 'carrier', 'index', 'new_listener', 'closed', 'loopback', 'no_table', 'ipv6'])
+def test_passive_management_samples(tmp_path, change):
+  net, proc = tmp_path/'usb0', tmp_path/'proc'
+  files(net, carrier=1, ifindex=11)
+  line = '0: 00000000:1B58 00000000:0000 0A 0:0 0:0 0 0 0 233'
+  files(proc, tcp=line)
+  before = bench.home_ncm_snapshot(net, proc)
+  assert before['port7000_listeners'] == [233]
+  if change == 'carrier':
+    files(net, carrier=0)
+  if change == 'index':
+    files(net, ifindex=12)
+  if change == 'new_listener':
+    files(proc, tcp=line.replace('233', '234'))
+  if change == 'closed':
+    files(proc, tcp=line.replace(' 0A ', ' 01 '))
+  if change == 'loopback':
+    files(proc, tcp=line.replace('00000000:', '0100007F:'))
+  if change == 'no_table':
+    proc = tmp_path/'none'
+  if change == 'ipv6':
+    files(proc, tcp='', tcp6=line.replace('00000000:', '0'*32+':'))
+  keep = bench.home_preservation(before, bench.home_ncm_snapshot(net, proc))
+  assert keep['same_usb0'] is (change not in ('carrier', 'index'))
+  assert keep['same_listener'] is (change in ('none', 'index', 'carrier', 'ipv6'))
+
+
+@pytest.mark.parametrize('mode', ['bulk', 'ncm', 'aborted', 'partial', 'mixed', 'digest', 'missing', 'iface', 'copies', 'receipts', 'stale'])
+def test_home_measured_transport_requires_receipts(mode):
+  digest = bench.RENDERER_BASELINE
+  usb = dict(received_sha256=digest)
+  row = dict(output_sha256=digest, usb=usb)
+  report = dict(status='native_usb_measured', frames=9001, usb_inference_measured=True, paths=dict(native_tuned=row),
+                bulk_probe='dedicated function present', ai_path_requested='ffs_bulk')
+  if mode in ('bulk', 'mixed', 'iface', 'partial', 'stale'):
+    row['bulk'] = dict(interface=True if mode == 'iface' else 4, frames=9001)
+    usb.update(transport='ffs_bulk', frames=9000 if mode == 'partial' else 9001)
+  if mode not in ('bulk', 'iface', 'partial', 'missing', 'stale'):
+    row['request_pair'] = dict(copies_verified=9000, receipts=8999, rescue_first=1)
+    usb.update(response_pair=dict(copies_verified=8999 if mode == 'copies' else 9000, receipts=9000 if mode == 'receipts' else 8999),
+               first_lanes=[14424, 14058, 14472])
+  if mode == 'aborted':
+    report['status'] = 'aborted'
+  if mode == 'digest':
+    usb['received_sha256'] = '0'*64
+  if mode == 'stale':
+    report['usb_inference_measured'] = False
+  measured = bench.home_ai_path(report)
+  assert measured == {'bulk': 'ffs_bulk', 'ncm': 'ncm_tcp'}.get(mode)
+  report['ai_path_measured'] = measured
+  assert bench.home_verdict(report)['transport'] is (mode == 'bulk')
+  if mode == 'ncm':
+    report['ai_path_requested'] = 'ncm_tcp'
+    assert bench.home_verdict(report)['transport'] and not bench.home_verdict(report)['opening']
+
+
+def test_home_priming_round_trip(monkeypatch):
+  import zstandard as zstd
+  for flag in ('HOME_HUD', 'JETLINK_RENDERER'):
+    monkeypatch.setattr(bench, flag, True)
+  monkeypatch.setattr(bench, 'SOAK_FRAMES', 9000)
+  worker = {}
+  source = bench.native_usb_source(tuned=True, stem=True, policy_gpu=True, front_gpu=True,
+                                   bundle=True, middle=True, fused=True, soak=True, panel=True)
+  exec(bench.bundle_source(source), worker)
+  session = SimpleNamespace(durations=[[] for _ in range(4)], front_cpu=[])
+  gpu = SimpleNamespace(times=[], middle=SimpleNamespace(frames=0), policy=SimpleNamespace(times=[]), bundle=SimpleNamespace(times=[]))
+  resets = []
+  class Run:
+    def reset(self):
+      resets.append(1)
+
+    def __call__(self, image, packed):
+      assert not packed.any() and not image.any()
+      for row in (*session.durations, session.front_cpu, gpu.times, gpu.policy.times, gpu.bundle.times):
+        row.append(1)
+      gpu.middle.frames += 1
+      return np.ones(2576, np.float16)
+
+  key = bytes(32)
+  encoder = bench.StreamEncoder(bench.StripCompressor(zstd.ZstdCompressor(level=1), None))
+  encoder.prepare_opening()
+  spec = SimpleNamespace(warped_shape=(2, 6, 128, 256))
+  with ExitStack() as stack, worker['usb_decode'](strips=True, reuse=True) as restore, ThreadPoolExecutor(max_workers=1) as pool:
+    endpoints = [socket.socketpair() for _ in range(3)]
+    client, host = [SimpleNamespace(links=lanes[:2], reserve=lanes[2], three_way=True) for lanes in
+                    zip(*[(bench.bench_tcp(stack.enter_context(a)), worker['bench_tcp'](stack.enter_context(b))) for a, b in endpoints], strict=True)]
+    task = pool.submit(worker['serve_warmup'], host, key, restore, spec, session, gpu, Run())
+    proof = bench.warm_candidate(client, key, lambda: None, prepared=(encoder, {}))
+    bench.verify_warmup(proof, task.result())
+  assert len(resets) == 11 and not gpu.times and not gpu.middle.frames and not encoder.short_head
+  samples = proof['window_primes']
+  assert [(p['reset'], p['bytes_per_lane']) for p in samples] == [(9, 16384), (10, 24576)]
+  assert bench.valid_window_primes(samples)
+  assert not bench.valid_window_primes(samples[::-1])
+  samples[1]['after'] = [dict(cwnd=True, mss=1448)]*3
+  assert not bench.valid_window_primes(samples)
+
+
+@pytest.mark.parametrize('fault', ['late', 'different_round', 'wrong_lane', 'content', 'short'])
+def test_authenticated_window_prime_rejects_faults(monkeypatch, fault):
+  for flag in ('HOME_HUD', 'JETLINK_RENDERER'):
+    monkeypatch.setattr(bench, flag, True)
+  monkeypatch.setattr(bench, 'PANEL_WARMUPS', 2)
+  size, domain = bench.window_prime(0, b'key')
+  other = bench.window_prime(1, b'key')[1]
+  tick = [1.]
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(monotonic=lambda: tick[0]))
+  with ExitStack() as stack:
+    a, b = [Control(stack.enter_context(s)) for s in socket.socketpair()]
+    for i in range(3):
+      secret = (other if fault == 'different_round' else domain)+bytes([(i+1)%3 if fault == 'wrong_lane' else i])
+      payload = bytearray(size-int(fault == 'short'))
+      payload[-1] = int(fault == 'content')
+      bench.usb_send(a, secret, wire.Msg.INFER_REQ, 1, bytes(payload))
+    def receive(*args, **kwargs):
+      result = original(*args, **kwargs)
+      if fault == 'late':
+        tick[0] += .09
+      return result
+    original = bench.usb_receive
+    monkeypatch.setattr(bench, 'usb_receive', receive)
+    expected = 'Late window prime' if fault == 'late' else 'authentication' if fault in ('different_round', 'wrong_lane') else 'Invalid window prime'
+    with pytest.raises(ValueError, match=expected):
+      bench.serve_warmup(SimpleNamespace(links=[b, b], reserve=b), b'key', None, None, None, None, None)
+
+
+def test_short_opening_defers_32_rows_and_checks_both_views():
+  native = bench.home_native_overlap()
+  if native is None:
+    pytest.skip('No native helper')
+  src = np.random.default_rng(116).integers(0, 256, (6, 128, 256), np.uint8)
+  image = bytearray(src.tobytes()+src[..., ::-1].tobytes())
+  expected = np.empty((184, 512), np.uint8)
+  bench.OpeningBlocks.luma(src[:, :92], expected)
+  scratch = np.bitwise_not(expected)
+  assert native.pack(image, None, scratch, short=True)
+  assert np.array_equal(scratch[:104], expected[:104]) and np.all(scratch[104:] != expected[104:])
+  native.rest(src, scratch[104:], False, short=True)
+  assert np.array_equal(scratch, expected)
+  image[-1] ^= 1
+  assert not native.pack(image, None, scratch, short=True)
+  with pytest.raises(ValueError, match='Short opening buffer'):
+    native.pack(image, None, scratch[:103], short=True)
+  with pytest.raises(ValueError, match='Invalid opening tail'):
+    native.rest(src, scratch[105:], False, short=True)
+
+
+@pytest.mark.parametrize('mode', ['tcp', 'bulk', 'wrong_link', 'lost_listener', 'lost_usb', 'missing_prime', 'late_first'])
+def test_preferred_home_cli_requires_measured_path_and_preservation(monkeypatch, capsys, mode):
+  import json
+  use_bulk = mode in ('bulk', 'wrong_link')
+  samples = iter([dict(usb0_ifindex=11, carrier=True, port7000_listeners=[123]),
+                  dict(usb0_ifindex=11, carrier=mode != 'lost_usb', port7000_listeners=[] if mode == 'lost_listener' else [123])])
+  monkeypatch.setattr(bench, 'home_ncm_snapshot', lambda: next(samples))
+  monkeypatch.setattr(bench, 'bulk_gadget', lambda: (0x1209, 1) if use_bulk else None)
+
+  def trial(*args, **kwargs):
+    usb = dict(prefix_6001_sha256=bench.PANEL_BASELINE_SHA, received_sha256=bench.RENDERER_BASELINE,
+               steady_slot_hz=20, misses=0, skipped=0, service_over_50ms=0, first_ms=50.586915 if mode == 'late_first' else 40,
+               worst_ms=dict(total=49))
+    panel = dict(missed=0, skipped=0, late_total=0, writes=9001, peak_render_and_output_ns=48_000_000)
+    tuned = dict(usb=usb, output_sha256=bench.RENDERER_BASELINE, panel20=panel,
+                 sample_20hz_exact=True, sample_byte_identical=True, original=[0]*6, static_original=[0]*6)
+    if mode == 'bulk':
+      usb.update(transport='ffs_bulk', frames=9001)
+      tuned['bulk'] = dict(frames=9001, interface=4)
+    else:
+      primes = [dict(reset=i, bytes_per_lane=n, before=[None]*3, after=[None]*3) for i, n in [(9, 16384), (10, 24576)]]
+      tuned['request_pair'] = dict(copies_verified=9000, receipts=9000, rescue_first=0)
+      usb.update(first_lanes=[14424, 14058, 14472], response_pair=dict(copies_verified=9000, receipts=9000),
+                 warmup=dict(window_primes=primes[:1] if mode == 'missing_prime' else primes))
+    renderer = dict(source='cluster_sim_drive', writes_20fps=True, render_and_output_within_50ms=True, simultaneous_pass=True)
+    control = dict(recovery=dict(before_700ms=True, before_237ms=True))
+    return dict(status='native_usb_measured', frames=9001, renderer_bench=renderer, paths=dict(native_control=control, native_tuned=tuned))
+  monkeypatch.setattr(bench, 'client', trial)
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench',
+                                   '--test-jetlink-home-hud', '--prefer-home-bulk'])
+  passed = mode in ('tcp', 'bulk')
+  assert bench.main() == int(not passed)
+  result = json.loads(capsys.readouterr().out)
+  assert result['home_bench']['passed'] is passed
+  assert result['ai_path_measured'] == ('ffs_bulk' if mode == 'bulk' else 'ncm_tcp')
+  assert ('prime_bytes_per_lane' in result) is not use_bulk
+  assert not result['driving_approved'] and not result['vehicle_fallback_verified']

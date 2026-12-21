@@ -3906,9 +3906,10 @@ class OpeningBlocks:
     data, codec = workspace
     source = np.frombuffer(raw, np.uint8, IMAGE_SIZE//2).reshape(6, 128, 256)
     y = np.frombuffer(data, np.uint8, 256*512).reshape(256, 512)
-    # Keep the original transform boundaries. Only the Zstd flush point moves.
+    # Keep the tail view fixed. For a wide TCP window defer packing 32 rows
+    # until the first authenticated write, including on the NumPy path.
     cut = 96 if early else 136
-    head = y[:cut]
+    head = y[:104 if self.short_head else cut]
     if self.short_head:
       require(HOME_HUD and not early, 'Invalid short opening')
       self.middle = y[104:184]
@@ -3916,11 +3917,11 @@ class OpeningBlocks:
     self.source = source
     self.chroma = np.frombuffer(data, np.uint8, 2*128*256, y.size).reshape(2, 128, 256)
     data[IMAGE_SIZE//2:] = state
-    self.tail = memoryview(data)[head.size:]
+    self.tail = memoryview(data)[cut*512:]
     self.ctx = codec.compressobj(size=len(data))
     if not packed_head:
       self.luma(source[:, :len(head)//2], head)
-    body = self.ctx.compress(head[:104] if self.short_head else head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
+    body = self.ctx.compress(head)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
     if HOME_HUD and not early:
       # The third lane authenticates the original checksum, after both earlier writes.
       self.checksum_input = raw, state
@@ -3944,15 +3945,14 @@ class OpeningBlocks:
     # Two complete luma blocks can already be on the wire during chroma compression.
     import zstandard as zstd
     require(len(self.rows) == 120, 'Invalid opening boundary')
-    rows = self.rows[:48]
+    rows = self.middle if self.short_head else self.rows[:48]
     if self.pack_rest:
-      self.pack_rest(self.source, rows, False)
+      self.pack_rest(self.source, rows, False, short=self.short_head)
     else:
-      self.luma(self.source[:, 68:92], rows)
+      self.luma(self.source[:, 52 if self.short_head else 68:92], rows)
     self.rows = self.rows[48:]
-    self.tail = self.tail[rows.size:]
-    # Include the 32 already packed rows deferred from the first write.
-    return self.ctx.compress(self.middle if self.short_head else rows)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
+    self.tail = self.tail[48*512:]
+    return self.ctx.compress(rows)+self.ctx.flush(zstd.COMPRESSOBJ_FLUSH_BLOCK)
 
   @staticmethod
   def last_rows(source, rows, uv):
@@ -4267,7 +4267,7 @@ static void luma(const unsigned char *restrict src, unsigned char *restrict out,
   }
 }
 
-int first_rows(const unsigned char *restrict src, unsigned char *restrict out) {
+int first_rows(const unsigned char *restrict src, unsigned char *restrict out, int early) {
   for (int base = 0; base < 6*128*256; base += 256)
     for (int x = 0; x < 256; x += 8) {
       uint64_t a, b;
@@ -4275,14 +4275,14 @@ int first_rows(const unsigned char *restrict src, unsigned char *restrict out) {
       memcpy(&b, src+6*128*256+base+248-x, 8);
       if (a != __builtin_bswap64(b)) return 0;
     }
-  luma(src, out, 0, 136);
+  luma(src, out, 0, early ? 104 : 136);
   return 1;
 }
 
 // Only transform a block after the previous authenticated lane has been sent.
-void rest_rows(const unsigned char *restrict src, unsigned char *restrict out, int last) {
+void rest_rows(const unsigned char *restrict src, unsigned char *restrict out, int last, int early) {
   if (!last) {
-    luma(src, out, 136, 184);
+    luma(src, out, early ? 104 : 136, 184);
     return;
   }
   luma(src, out, 184, 256);
@@ -4326,8 +4326,8 @@ uint32_t image_crc(const unsigned char *src) {
       lib = ctypes.CDLL(str(library))
       compare = lib.same_rows
     lib.pack_edges.argtypes = (ctypes.c_void_p,)*3
-    lib.first_rows.argtypes = (ctypes.c_void_p,)*2
-    lib.rest_rows.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
+    lib.first_rows.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
+    lib.rest_rows.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int)
     lib.rest_rows.restype = None
     if flags:
       lib.image_crc.argtypes, lib.image_crc.restype = [ctypes.c_void_p], ctypes.c_uint32
@@ -4355,23 +4355,23 @@ uint32_t image_crc(const unsigned char *src) {
         b[pos] ^= 1
         require(not equal(a, b), 'Native overlap accepted changed bytes')
         b[pos] ^= 1
-  def pack(image, prior, dest):
+  def pack(image, prior, dest, *, short=False):
     # Keep the exported buffers alive through the call, including read-only views.
     a = np.frombuffer(image, np.uint8)
     b = np.frombuffer(prior, np.uint8) if prior is not None else None
     dst = np.frombuffer(dest, np.uint8)
     require(a.size == IMAGE_SIZE and dst.flags.writeable and not np.shares_memory(a, dst), 'Invalid packing buffers')
     if b is None:
-      require(dst.size >= 136*512, 'Short opening buffer')
-      return bool(lib.first_rows(a.ctypes.data, dst.ctypes.data))
+      require(type(short) is bool and dst.size >= (104 if short else 136)*512, 'Short opening buffer')
+      return bool(lib.first_rows(a.ctypes.data, dst.ctypes.data, short))
     require(b.size == IMAGE_SIZE and dst.size >= 6*(128+256) and not np.shares_memory(b, dst), 'Invalid edge buffers')
     return bool(lib.pack_edges(a.ctypes.data, b.ctypes.data, dst.ctypes.data))
 
-  def rest(image, dest, last):
+  def rest(image, dest, last, *, short=False):
     src, dst = np.frombuffer(image, np.uint8), np.frombuffer(dest, np.uint8)
-    require(type(last) is bool and src.size == IMAGE_SIZE//2 and dst.flags.writeable and not np.shares_memory(src, dst)
-            and dst.size >= (72*512+2*128*256 if last else 48*512), 'Invalid opening tail')
-    lib.rest_rows(src.ctypes.data, dst.ctypes.data, last)
+    require(type(last) is bool and type(short) is bool and src.size == IMAGE_SIZE//2 and dst.flags.writeable and not np.shares_memory(src, dst)
+            and dst.size >= (72*512+2*128*256 if last else (80 if short else 48)*512), 'Invalid opening tail')
+    lib.rest_rows(src.ctypes.data, dst.ctypes.data, last, short)
 
   def crc(image):
     src = np.frombuffer(image, np.uint8)
@@ -4467,7 +4467,7 @@ class StreamEncoder:
     # Reverse both word order and byte order without allocating a reflected image.
     packed_head = self.head_pack is not None and separate and pipeline and three_way and not self.early and self.opening is not None
     if packed_head:
-      reflected = self.head_pack(raw, None, self.opening[0])
+      reflected = self.head_pack(raw, None, self.opening[0], short=self.short_head)
     else:
       np.equal(frames[0].view('<u8'), frames[1].view('>u8')[..., ::-1], out=self.matches.reshape(6, 128, 32))
       reflected = self.matches.all()
@@ -4996,6 +4996,61 @@ RENDERER_AUTH = '/run/carrot-jetlink-xorg/Xauthority'
 RENDERER_BASELINE = 'db52a029e527326ae2e1bc7e1134578aad5120c3fc97499c593346f88f8195b3'
 
 
+def home_ai_path(report):
+  """Classify completed, verified transactions, never the preference or enumeration alone."""
+  if report.get('status') != 'native_usb_measured' or report.get('frames') != 9001 or report.get('usb_inference_measured') is not True:
+    return None
+  row = report.get('paths', {}).get('native_tuned', {})
+  usb = row.get('usb', {})
+  if not row.get('output_sha256') or row['output_sha256'] != usb.get('received_sha256'):
+    return None
+  if 'bulk' in row or 'transport' in usb:
+    bulk = row.get('bulk', {})
+    if (usb.get('transport') == 'ffs_bulk' and bulk.get('frames') == usb.get('frames') == 9001
+        and type(bulk.get('interface')) is int and 0 <= bulk['interface'] <= 255
+        and 'request_pair' not in row and 'response_pair' not in usb and 'first_lanes' not in usb):
+      return 'ffs_bulk'
+  else:
+    tx, rx = row.get('request_pair', {}), usb.get('response_pair', {})
+    if (len(usb.get('first_lanes', [])) == 3 and tx.get('copies_verified') == rx.get('copies_verified') == 9000
+        and type(tx.get('rescue_first')) is int and 0 <= tx['rescue_first'] <= 9000
+        and tx.get('receipts') == rx.get('receipts') == 9000-tx['rescue_first']):
+      return 'ncm_tcp'
+  return None
+
+
+def home_ncm_snapshot(net=Path('/sys/class/net/usb0'), proc=Path('/proc/net')):
+  """Passive endpoint samples only. No connection, service restart, or claim about HTTP health."""
+  import socket
+  from openpilot.tools.nexo_usb.probe import COMMA
+  try:
+    index = int((net / 'ifindex').read_text())
+    carrier = (net / 'carrier').read_text().strip() == '1'
+  except (OSError, ValueError):
+    index = carrier = None
+  local = f'{int.from_bytes(socket.inet_aton(COMMA), sys.byteorder):08X}'
+  listeners = set()
+  observed = []
+  for name, hosts in (('tcp', ('00000000', local)), ('tcp6', ('0'*32,))):
+    try:
+      rows = (proc / name).read_text().splitlines()
+    except OSError:
+      continue
+    observed.append(name)
+    for row in rows:
+      cols = row.split()
+      if len(cols) > 9 and cols[3] == '0A' and cols[1] in (f'{addr}:1B58' for addr in hosts) and cols[9].isdigit() and int(cols[9]) > 0:
+        listeners.add(int(cols[9]))
+  return dict(usb0_ifindex=index, carrier=carrier, tables=observed, port7000_listeners=sorted(listeners))
+
+
+def home_preservation(before, after):
+  index = before['usb0_ifindex']
+  return dict(before=before, after=after, scope='boundary_samples_only',
+              same_usb0=type(index) is int and index > 0 and index == after['usb0_ifindex'] and before['carrier'] is after['carrier'] is True,
+              same_listener=bool(set(before['port7000_listeners']).intersection(after['port7000_listeners'])))
+
+
 def home_verdict(report):
   """Strict detached result, independent of service status and driving approval."""
   paths = report.get('paths', {})
@@ -5018,6 +5073,14 @@ def home_verdict(report):
                           and panel.get('writes', 0) >= 9000 and 0 < panel.get('peak_render_and_output_ns', 0) <= 50_000_000,
                 together=renderer.get('simultaneous_pass') is True,
                 recovery=recovery.get('before_237ms') is True and recovery.get('before_700ms') is True)
+  if 'bulk_probe' in report:
+    path = home_ai_path(report)
+    keep = report.get('ncm_preservation', {})
+    checks.update(transport=path is not None and report.get('ai_path_measured') == report.get('ai_path_requested') == path,
+                  ncm=keep.get('same_usb0') is True, listener_7000=keep.get('same_listener') is True)
+    if path == 'ncm_tcp':
+      checks['opening'] = (valid_window_primes(usb.get('warmup', {}).get('window_primes'))
+                           and report.get('prime_bytes_per_lane') == sum(HOME_PRIMES))
   return dict(checks, passed=all(checks.values()))
 
 
@@ -5547,6 +5610,7 @@ def send_intake(link, secret, kind, seq):
 PANEL_RISK_MS = 2
 PANEL_SERVICE_MS = 23
 PANEL_WARMUPS = 10
+HOME_PRIMES = (16*1024, 24*1024)
 PANEL_REQUEST_MS = 3
 PANEL_RESPONSE_MS = 2
 PANEL_ACK_MS = 15
@@ -6985,6 +7049,19 @@ def verify_reply_windows(path, count):
             'Invalid single-lane reply window count')
 
 
+def valid_windows(windows):
+  return isinstance(windows, list) and len(windows) == 3 and all(w is None or
+          (isinstance(w, dict) and all(type(w.get(k)) is int and 0 < w[k] < 2**32 for k in ('mss', 'cwnd'))) for w in windows)
+
+
+def valid_window_primes(samples):
+  return (isinstance(samples, list) and len(samples) == 2
+          and all(isinstance(sample, dict) and sample.get('reset') == i+1
+                  and sample.get('bytes_per_lane') == HOME_PRIMES[i-PANEL_WARMUPS]
+                  and valid_windows(sample.get('before')) and valid_windows(sample.get('after'))
+                  for i, sample in enumerate(samples, PANEL_WARMUPS-2)))
+
+
 def verify_panel_observations(data):
   pair = data['response_pair']
   hints = pair.get('reserve_ack_hints')
@@ -6996,9 +7073,9 @@ def verify_panel_observations(data):
   report = data.get('panel_timing')
   require(isinstance(report, dict), 'Missing panel timing')
   slots, windows = report.get('slots'), report.get('initial_tcp')
-  require(isinstance(windows, list) and len(windows) == 3 and all(w is None or
-          (isinstance(w, dict) and all(type(w.get(k)) is int and 0 < w[k] < 2**32 for k in ('mss', 'cwnd'))) for w in windows),
-          'Invalid opening TCP evidence')
+  require(valid_windows(windows), 'Invalid opening TCP evidence')
+  if 'window_primes' in data.get('warmup', {}):
+    require(HOME_HUD and valid_window_primes(data['warmup']['window_primes']), 'Invalid home window primes')
   if 'opening_luma_rows' in data or 'opening_write_ns' in data:
     writes = data.get('opening_write_ns')
     require(HOME_HUD and data.get('reflected_first') is True and data.get('opening_luma_rows') == home_opening_rows(windows)
@@ -10060,6 +10137,14 @@ def prepare_home_codec(guard):
   dummy = noise.tobytes()+noise[..., ::-1].tobytes()
   if native is not None:
     overlap.update(tune_home_tail(encoder, native, dummy))
+    # Prove the alternate boundary on this compiler before either native
+    # transform can be selected. The actual camera pair is never sampled here.
+    expected = np.empty((184, 512), np.uint8)
+    OpeningBlocks.luma(noise[:, :92], expected)
+    scratch = np.bitwise_not(expected)
+    require(native.pack(dummy, None, scratch[:104], short=True), 'Short opening rejected')
+    native.rest(noise, scratch[104:], False, short=True)
+    require(np.array_equal(scratch, expected), 'Short opening transform mismatch')
   if encoder.native_equal is not None:
     # Compare both new representations with the existing transform on warm-up noise.
     pack = encoder.native_equal.pack
@@ -10105,6 +10190,16 @@ def prepare_home_codec(guard):
                        native_opening=encoder.head_pack is not None, native_packing=encoder.pack is not None)
 
 
+def window_prime(i, secret):
+  """Authenticated zeros on the existing sockets only, never a photo or a state transition."""
+  remaining = PANEL_WARMUPS - i
+  if JETLINK_RENDERER and HOME_HUD and remaining in (2, 1):
+    return HOME_PRIMES[-remaining], secret+b'home-prime'+bytes([i])
+  if JETLINK_RENDERER and remaining == 1:
+    return 12288, secret+b'prime'
+  return 0, None
+
+
 def warm_candidate(link, secret, guard, *, prepared=None):
   """Carrot's reset warm-up. Never supply the timed photograph or reference output."""
   import numpy as np
@@ -10127,12 +10222,18 @@ def warm_candidate(link, secret, guard, *, prepared=None):
     guard()
     start = time.monotonic()
     deadline = start + OUTAGE_MS*.001
-    if JETLINK_RENDERER and i == PANEL_WARMUPS-1:
-      # Prime three separate TCP windows without sending any model input or advancing the queue.
+    size, domain = window_prime(i, secret)
+    if size:
+      if HOME_HUD:
+        sample = dict(reset=i+1, bytes_per_lane=size, before=opening_windows(link))
+        # Exercise both legal first-block boundaries with zeros. usb_stream
+        # independently re-reads TCP_INFO before choosing the real boundary.
+        encoder.short_head = i == PANEL_WARMUPS-1
       for lane, sock in enumerate((*link.links, link.reserve)):
         remaining = deadline-time.monotonic()
         require(remaining > 0, 'Expired window prime')
-        usb_send(sock, secret+b'prime'+bytes([lane]), Msg.INFER_REQ, 1, bytes(12288), timeout=remaining)
+        usb_send(sock, domain+bytes([lane]), Msg.INFER_REQ, 1, bytes(size), timeout=remaining)
+      require(time.monotonic() < deadline, 'Late window prime')
     key = secret+b'warm'+bytes([i])
     payload = encoder.initial(image, state, pipeline=True, three_way=True)
     split_send(link, key, Msg.INFER_REQ, payload, deadline)
@@ -10147,6 +10248,10 @@ def warm_candidate(link, secret, guard, *, prepared=None):
     elapsed = (time.monotonic()-start)*1000
     require(0 < elapsed <= OUTAGE_MS, 'Expired warm-up reply')
     durations.append(round(elapsed, 6))
+    if size and HOME_HUD:
+      sample['after'] = opening_windows(link)
+      report.setdefault('window_primes', []).append(sample)
+      encoder.short_head = False
   report.update(reset_frames=len(durations), output_sha256=digest, roundtrip_ms=durations)
   guard()
   link.warm_encoder = encoder
@@ -10167,12 +10272,14 @@ def serve_warmup(link, secret, restore, spec, session, gpu, run, *, scope=None):
       link.panel_clock.check()
     key = secret+b'warm'+bytes([i])
     deadline = time.monotonic()+OUTAGE_MS*.001
-    if JETLINK_RENDERER and i == PANEL_WARMUPS-1:
+    size, domain = window_prime(i, secret)
+    if size:
       for lane, sock in enumerate(lanes):
         remaining = deadline-time.monotonic()
         require(remaining > 0, 'Expired window prime')
-        require(usb_receive(sock, secret+b'prime'+bytes([lane]), Msg.INFER_REQ, 1, 12288, timeout=remaining) == bytes(12288),
+        require(usb_receive(sock, domain+bytes([lane]), Msg.INFER_REQ, 1, size, timeout=remaining) == bytes(size),
                 'Invalid window prime')
+      require(time.monotonic() < deadline, 'Late window prime')
     packet = split_receive(lanes, key, Msg.INFER_REQ, RAW_SIZE+5, deadline)
     raw = restore(packet, b'')
     require(raw == expected, 'Nonzero warm-up input')
@@ -10889,12 +10996,12 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
         entry += ''.join(inspect.getsource(f) for f in (home_renderer, home_nv12_capture, home_nv12_pipeline))
       entry += '\n'.join(inspect.getsource(f) for f in (require, panel_session, RendererPacer, renderer_worker)) + '\nrenderer_worker()\n'
       preamble += f'RENDERER_CODE = {entry!r}\nRENDERER_AUTH = {RENDERER_AUTH!r}\n'
-    for name in ('PANEL_RISK_MS', 'PANEL_SERVICE_MS', 'PANEL_WARMUPS', 'PANEL_REQUEST_MS', 'PANEL_RESPONSE_MS'):
+    for name in ('PANEL_RISK_MS', 'PANEL_SERVICE_MS', 'PANEL_WARMUPS', 'HOME_PRIMES', 'PANEL_REQUEST_MS', 'PANEL_RESPONSE_MS'):
       preamble += f'{name} = {globals()[name]}\n'
     # Ship the identical image generator without requiring the Comma tools package on Jetson.
     preamble += f'OUTAGE_MS = {OUTAGE_MS}\nJETLINK_PANEL = True\ndef panel_generator():\n  import numpy as np\n'
     preamble += indent(inspect.getsource(panel_generator()), '  ') + '  return photo_frame\n'
-    functions += (panel_history, bench_tcp, panel_statistics, panel_copy_slot, panel_reply_window, serve_warmup, panel_seed,
+    functions += (panel_history, bench_tcp, panel_statistics, panel_copy_slot, panel_reply_window, window_prime, serve_warmup, panel_seed,
                   panel_reference, panel_cpu_trial, send_reference)
     if HOME_HUD:
       functions += (PanelFrames, HomeReplay, home_receiver_crc, home_output_token, home_reference_packet, home_reference_error,
@@ -11425,6 +11532,8 @@ def main():
 
 
 def run_cli(args, parser):
+  if HOME_HUD and hasattr(args, 'bulk_probe'):
+    before_ncm = home_ncm_snapshot()
   if args.test_jetlink_panel20:
     args.test_jetlink_soak = True
   if args.read_nvmap_with_sudo and not (args.test_resident_nvmap or args.test_resident_lines):
@@ -11592,7 +11701,10 @@ def run_cli(args, parser):
                               delayed_request_stagger_ms=1, delayed_request_after_ms=9, immediate_request_after_ms=14,
                               opening_crc_lane=3, final_wait_us=0)
               report['previous_9001_identical'] = usb.get('received_sha256') == RENDERER_BASELINE
-              report.update(operating_service_changed=False, renderer_target_fps=20, prime_bytes_per_lane=12288)
+              report.update(operating_service_changed=False, renderer_target_fps=20)
+              if not HOME_BULK:
+                report['prime_bytes_per_lane'] = (sum(row['bytes_per_lane'] for row in usb.get('warmup', {}).get('window_primes', []))
+                                                  if HOME_HUD else 12288)
           report['vehicle_fallback_verified'] = False
           report['codec']['native_control'] = 'local_cpu_seed_fp16_reference'
           report.update(diagnostic_only=True, risk_front_reply_ms=PANEL_RISK_MS, risk_service_ms=PANEL_SERVICE_MS,
@@ -11628,8 +11740,10 @@ def run_cli(args, parser):
                                        (compare == NATIVE_USB and report['status'] == 'native_usb_measured'))
   if HOME_HUD:
     report['ai_path_requested'] = 'ffs_bulk' if HOME_BULK else 'ncm_tcp'
+    report['ai_path_measured'] = home_ai_path(report)
     if hasattr(args, 'bulk_probe'):
       report['bulk_probe'] = args.bulk_probe
+      report['ncm_preservation'] = home_preservation(before_ncm, home_ncm_snapshot())
     if HOME_BULK:
       report['codec']['native_tuned'] = 'raw_uint8_state_digest_fp16'
       # These are TCP configuration fields, never measured bulk latencies.
