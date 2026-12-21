@@ -306,6 +306,92 @@ def test_idle_requires_real_ncm_attribute(bench, fault):
   assert not bench.calls and not bench.stage.exists() and not bench.drop.exists()
 
 
+@pytest.mark.parametrize('fault', [
+  'ok', 'not_empty', 'wrong_status', 'wrong_code', 'missing_id', 'invalid_id', 'running', 'pending', 'path', 'daemon',
+  'unknown', 'not_disable', 'reversed', 'missing', 'other_error', 'unreadable', 'replaced', 'same_activation',
+])
+def test_double_disable_requires_matching_failed_invocation(bench, monkeypatch, fault):
+  b = bench
+  previous, new = '4d' * 16, '73' * 16
+  sw = 'adb-param-watcher.service'
+  path = 'adb-param-watcher.path'
+  original = session.systemctl
+  queries = []
+  disabled = dict(ActiveState='failed', SubState='failed', Result='exit-code', Job='', MainPID='0', ExecMainCode='1',
+                  ExecMainStatus='1', InvocationID=previous, TriggeredBy=path)
+  if fault == 'not_empty':
+    b.bind.write_text('a600000.dwc3')
+  changes = dict(wrong_status=dict(ExecMainStatus='2'), wrong_code=dict(ExecMainCode='2'), missing_id=dict(InvocationID=''),
+                 invalid_id=dict(InvocationID='not-an-invocation'), running=dict(MainPID='55'), pending=dict(Job='99'),
+                 unknown=dict(Result='timeout'))
+  disabled.update(changes.get(fault, {}))
+
+  def systemctl(*args):
+    name = args[-1]
+    if args[:2] == ('show', '--all'):
+      if name == sw:
+        fields = disabled
+      elif name == path:
+        fields = dict(ActiveState='active', SubState='waiting', Result='success', Job='', Triggers=sw)
+        if fault == 'path':
+          fields['Job'] = '200'
+      else:
+        assert name == 'adbd.service'
+        fields = dict(ActiveState='inactive', SubState='dead', Result='success', Job='', MainPID='64' if fault == 'daemon' else '0')
+      return '\n'.join(f'{k}={v}' for k, v in fields.items() if k in args[2].split('=')[1].split(','))
+    if name == sw:
+      if args[2] == '--property=InvocationID':
+        return new if b.activated and fault != 'same_activation' else previous
+      if args[2] == '--property=ActiveState' and not b.activated:
+        return 'failed'
+    return original(*args)
+
+  def journal(args, **kw):
+    assert args[0] == '/usr/bin/journalctl' and '-b' in args and '--no-pager' in args
+    assert {'_UID=0', '_TRANSPORT=stdout', '_SYSTEMD_UNIT='+sw, '_SYSTEMD_INVOCATION_ID='+disabled['InvocationID']} <= set(args)
+    assert 0 < kw['timeout'] <= 6 and kw['stdin'] == subprocess.DEVNULL
+    queries.append(args)
+    if fault == 'unreadable':
+      raise subprocess.CalledProcessError(1, args)
+    lines = ['Disabling ADB', 'tee: UDC: No such device']
+    if fault == 'not_disable':
+      lines[0] = 'Enabling ADB'
+    if fault == 'reversed':
+      lines.reverse()
+    if fault == 'missing':
+      lines.pop()
+    if fault == 'other_error':
+      lines.append('permission denied')
+    if fault == 'replaced':
+      disabled['InvocationID'] = new
+    return '\n'.join(session.json.dumps({'MESSAGE': v}) for v in lines)
+
+  def enable():
+    assert fault in ('ok', 'same_activation')
+    owner.ADB.write_text('1')
+    b.activated = True
+    b.ep = session.handoff()
+    b.bind.write_text('a600000.dwc3')
+    b.bound = True
+
+  b.on_wait = enable
+  monkeypatch.setattr(session, 'systemctl', systemctl)
+  monkeypatch.setattr(subprocess, 'check_output', journal)
+  if fault == 'ok':
+    arm()
+    assert queries and b.bound and b.link.is_symlink()
+    b.bind.write_text('')
+    b.ep.release_after_unbind()
+  else:
+    with pytest.raises((RuntimeError, subprocess.CalledProcessError)):
+      arm()
+    assert not b.bound and not b.link.exists() and not b.calls
+    if fault != 'same_activation':
+      assert not b.stage.exists()
+  assert not b.drop.exists() and not (b.stage / 'ticket').exists()
+  assert all(args[0] in ('show', 'daemon-reload') for args in b.commands)
+
+
 @pytest.mark.parametrize('fault', ['ok', 'ncm', 'port', 'ep0', 'reader'])
 def test_monitor_vetoes_loss_between_equal_endpoints(monkeypatch, fault):
   done = threading.Event()

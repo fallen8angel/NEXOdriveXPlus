@@ -3629,3 +3629,21 @@ p99 38.252398ms, 7,043번 53.165854ms로 1회 초과 및 1슬롯 누락입니다
   이 처리는 AGNOS 소유자 경로에 한정합니다. AGNOS가 UDC를 연결한 뒤에는 케이블 연결 안내 전과 ep0 확인 때
   실제 이름이 usb0이어야 합니다. 다른 이름, 읽기 오류, 누락된 속성은 허용하지 않습니다.
   이후의 SuperSpeed, 경로, 7000번 수신 소켓 및 Jetson 왕복 확인도 그대로 요구합니다.
+
+### ADB를 끈 뒤 AGNOS 감시 작업이 실패 상태로 남는 경우
+
+`cf580231` 실기에서 이전 ifname 검사를 통과한 뒤 `adb-param-watcher.service`가 exit-code로 남아
+준비 단계에서 중단됐습니다. 감시 경로는 active/waiting, adbd는 inactive/dead, UDC는 비어 있었고,
+같은 실행 ID의 루트 표준 출력에서 `Disabling ADB`와 `tee: UDC: No such device`를 확인했습니다.
+
+- 위 AGNOS 18.4의 `set_adb.sh`는 adbd 종료 후 UDC에 빈 값을 씁니다.
+  같은 커널의 `drivers/usb/gadget/function/f_fs.c` 4420~4465행은 연결된 FunctionFS 종료 시 가젯 등록을 해제할 수 있습니다.
+  `drivers/usb/gadget/configfs.c` 283~321행은 이미 연결이 해제된 가젯에 다시 해제를 요청하면 ENODEV를 반환합니다.
+  사용자 로그와 부합하는 순서입니다. 커널 내부 호출은 실기에서 직접 추적하지 않았습니다.
+- 당근 원본 `f2924293ea019c41c49ae1fa6e6943dbab6e6451`의 `tools/jetlink/adb_handoff.py`도 대조했습니다.
+  직접 가젯을 해제하는 동작을 가져오지 않고 AGNOS 18.4의 종료 기록을 엄격하게 검사합니다.
+  서비스 재시작, 실패 기록 초기화, UDC 쓰기 및 OS 변경은 수행하지 않습니다.
+- 해당 종료 상태에서만 현재 부팅의 같은 감시 작업 실행 ID·루트 표준 출력과 정확한 메시지 순서,
+  종료 코드 1, 대기 중인 감시 경로, 실행 프로세스와 예약 작업 부재를 요구합니다.
+  준비 중 실행 ID가 달라지거나 이외 오류가 있으면 중단합니다. ADB를 다시 켜면 새 실행 ID를 요구합니다.
+  Offroad, USB 분리, 기존 서비스 해시, 연결 뒤 usb0과 실제 Bulk 증명 기준은 유지합니다.

@@ -97,14 +97,52 @@ def field(unit, key):
     raise
 
 
+def verify_properties(unit, expected, *, with_id=False):
+  keys = list(expected) + (['InvocationID'] if with_id else [])
+  output = systemctl('show', '--all', '--property='+','.join(keys), unit)
+  values = dict(row.split('=', 1) for row in output.splitlines())
+  require(set(values) == set(keys) and all(values[k] == v for k, v in expected.items()),
+          'Unexpected state, result or queued job for '+unit)
+  return values.get('InvocationID')
+
+
+def valid_invocation(value):
+  return len(value) == 32 and value != '0'*32 and all(c in '0123456789abcdef' for c in value)
+
+
+def verify_double_disable():
+  # Stock set_adb.sh stops adbd, then clears UDC. Closing ADB ep0 can
+  # already have released g1. Never reset failed units or accept exit 1 alone.
+  service, path = 'adb-param-watcher.service', 'adb-param-watcher.path'
+  verify_properties('adbd.service', dict(ActiveState='inactive', SubState='dead', Result='success', Job='', MainPID='0'))
+  verify_properties(path, dict(ActiveState='active', SubState='waiting', Result='success', Job='', Triggers=service))
+  invocation = verify_properties(service, dict(ActiveState='failed', SubState='failed', Result='exit-code', Job='', MainPID='0',
+                                                ExecMainCode='1', ExecMainStatus='1', TriggeredBy=path), with_id=True)
+  require(valid_invocation(invocation), 'Missing ADB disable invocation')
+  records = subprocess.check_output(
+    ['/usr/bin/journalctl', '-q', '-b', '--no-pager', '-n', '8', '-o', 'json', '--output-fields=MESSAGE',
+     '_SYSTEMD_UNIT='+service, '_SYSTEMD_INVOCATION_ID='+invocation, '_UID=0', '_TRANSPORT=stdout'],
+    stdin=subprocess.DEVNULL, timeout=5, text=True, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
+  messages = [json.loads(row)['MESSAGE'] for row in records.splitlines()]
+  require([m for m in messages if m != ''] == ['Disabling ADB', 'tee: UDC: No such device'],
+          'Unexpected or missing ADB disable evidence. No retry or reset attempted')
+  require(field(service, 'InvocationID') == invocation and small(owner.ADB)[0] == '0', 'ADB request changed')
+  hook._guard()
+  return invocation
+
+
 def idle():
   require(small(owner.ADB)[0] == '0', 'Use only after stock ADB is off on the unplugged bench')
   g1 = hook._guard()
   hook._agnos_base(g1, published=False, bound=False)
   require(not os.path.lexists(hook._MOUNT) and not (g1 / 'functions' / hook._FUNCTION).exists(), 'Unexpected AI owner')
   require(small(hook._CONTROLLERS / 'a600000.dwc3/state')[0] == 'not attached', 'Unplug the bench USB cable first')
-  require(field('adbd.service', 'ActiveState') == field('adb-param-watcher.service', 'ActiveState') == 'inactive'
-          and field('adb-param-watcher.path', 'SubState') == 'waiting', 'Stock manager is not idle')
+  daemon = field('adbd.service', 'ActiveState')
+  watcher = field('adb-param-watcher.service', 'ActiveState')
+  listener = field('adb-param-watcher.path', 'SubState')
+  require(daemon == 'inactive' and watcher in ('inactive', 'failed') and listener == 'waiting',
+          f'Stock manager is not idle (adbd={daemon}, watcher={watcher}, path={listener})')
+  return verify_double_disable() if watcher == 'failed' else None
 
 
 def trusted_dir(path):
@@ -183,6 +221,9 @@ def claim():
   validate(ticket)
   require(small(owner.ADB)[0] == '1' and field('adb-param-watcher.service', 'ActiveState') == 'activating',
           'Not the stock ADB request')
+  if ticket.get('prior_disable'):
+    current = field('adb-param-watcher.service', 'InvocationID')
+    require(valid_invocation(current) and current != ticket['prior_disable'], 'Expected a fresh stock ADB enable request')
   require(small(hook._CONTROLLERS / 'a600000.dwc3/state')[0] == 'not attached', 'USB attached too soon')
   return ticket
 
@@ -203,14 +244,16 @@ def handoff():
 
 def arm(app, unit, order):
   stock()
-  idle()
+  prior = idle()
+  if prior:
+    print('직전 ADB 종료 시 이미 해제된 UDC를 다시 해제한 기록을 확인했습니다.', flush=True)
   print('USB 분리 상태와 NCM 구성을 확인했습니다. Offroad 상태 갱신을 기다립니다.', flush=True)
   ids, tick = current_manager()
-  idle()
-  ticket = dict(state=ids, tick=tick, issued=time.monotonic())
+  require(idle() == prior, 'Stock watcher changed during admission')
+  ticket = dict(state=ids, tick=tick, issued=time.monotonic(), prior_disable=prior)
   with temporary_dependency(app, unit, order, ticket):
     validate(ticket)
-    idle()
+    require(idle() == prior, 'Stock watcher changed during staging')
     print('준비 완료. USB는 분리한 채 120초 이내에 콤마 화면에서 ADB를 켜 주세요.', flush=True)
     while True:
       validate(ticket)
