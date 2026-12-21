@@ -5167,6 +5167,10 @@ def validate_home_scene(row):
   require(isinstance(write, dict) and type(peak_send) is int and type(write.get('send_ns')) is int
           and type(write.get('send_bytes')) is int and write['send_bytes'] > 0
           and 0 < write['send_ns'] <= min(worst[3], peak_send) and peak_send <= output, 'Invalid SIM write timing')
+  if any(k in write for k in ('chunks', 'drain_ns', 'payload_write_ns')):
+    require(all(type(write.get(k)) is int and write[k] >= 0 for k in ('chunks', 'drain_ns', 'payload_write_ns'))
+            and 0 < write['chunks'] <= write['send_bytes'] and write['drain_ns']+write['payload_write_ns'] <= write['send_ns'],
+            'Invalid SIM transfer timing')
   if 'output_cpu_ns' in write:  # Older offline reports have no per-thread clock.
     require(type(write['output_cpu_ns']) is int and 0 <= write['output_cpu_ns'] <= worst[3]+100_000, 'Invalid SIM CPU evidence')
   require(all(type(v) is int for v in (low, high, late, encode, output)) and 0 <= low < high < 40000
@@ -5278,6 +5282,39 @@ def home_nv12_pipeline(base):
   return NV12Pipeline
 
 
+def home_panel(base):
+  """Time only SIM H.264 transfers. Keep command replies, chunk boundaries and write checks intact."""
+  import threading
+  class SimPanel(base):
+    _sim_owner = None
+
+    def send_h264_chunk(self, *args, **kwargs):
+      self.sim_drain_ns = self.sim_write_ns = 0
+      self._sim_owner = threading.get_ident()
+      try:
+        return super().send_h264_chunk(*args, **kwargs)
+      finally:
+        self._sim_owner = None
+
+    def _drain_input(self, attempts=3, timeout_ms=20):
+      if self._sim_owner != threading.get_ident():
+        return super()._drain_input(attempts, timeout_ms)
+      # Only the optional no-ACK IN drain uses this wait. Never set a zero
+      # libusb timeout (unbounded), change the OUT timeout or drop attempts.
+      start = time.monotonic_ns()
+      result = super()._drain_input(attempts, 1 if timeout_ms == 2 else timeout_ms)
+      self.sim_drain_ns += time.monotonic_ns()-start
+      return result
+
+    def _write_h264_payload(self, payload):
+      start = time.monotonic_ns()
+      result = super()._write_h264_payload(payload)
+      if self._sim_owner == threading.get_ident():
+        self.sim_write_ns += time.monotonic_ns()-start
+      return result
+  return SimPanel
+
+
 def renderer_worker():
   """Isolate real cluster adapters and raylib in a fresh process under the detached standby lease."""
   import ctypes
@@ -5364,12 +5401,16 @@ def renderer_worker():
       if HOME_HUD:
         self._sim_send_ns += round(milliseconds*1e6)
         self._sim_send_bytes += byte_count
+        self._sim_chunks += 1
+        self._sim_drain_ns += self.usb_display.sim_drain_ns
+        self._sim_write_ns += self.usb_display.sim_write_ns
       super()._record_h264_send(source, byte_count, milliseconds)
 
     def _hud_access_unit(self, raw):
       encoded = time.monotonic_ns()
       if HOME_HUD:
         cpu_start = time.thread_time_ns()
+        self._sim_chunks = self._sim_drain_ns = self._sim_write_ns = 0
       self._sim_send_ns = self._sim_send_bytes = 0
       check()
       with self._hud_lock:
@@ -5387,11 +5428,12 @@ def renderer_worker():
       receipt = struct.pack('!QQQQ', round(frame['capture_mono']*1e9), done, timing.get('encoder_queue_skips', 0), render)
       if HOME_HUD:
         receipt += struct.pack('!QIIQII', encoded, seq-1, speed, self._sim_send_ns, self._sim_send_bytes, cpu_ns)
+        receipt += struct.pack('!IQQ', self._sim_chunks, self._sim_drain_ns, self._sim_write_ns)
       receipts.send(receipt)
 
   cluster.time = RendererPacer()
   cluster.find_supported_usb_product = find
-  cluster.TuringUsbDisplay = Panel
+  cluster.TuringUsbDisplay = home_panel(Panel) if HOME_HUD else Panel
   cluster.resolved_usb_brightness = hud.hud_brightness(cluster.resolved_usb_brightness)
   cluster.current_wall_clock_text = hud.hud_clock_text
   cluster.H264UsbPipeline = Pipeline
@@ -5430,13 +5472,15 @@ class RendererClock(PanelClock):
     require(self.process.poll() is None, 'Renderer process exited')
     for _ in range(64):
       try:
-        data = self.channel.recv(65)
+        data = self.channel.recv(85)
       except BlockingIOError:
         break
-      require(len(data) == (64 if HOME_HUD else 32), 'Bad renderer receipt')
+      require(len(data) == (84 if HOME_HUD else 32), 'Bad renderer receipt')
       capture, done, skips, render = struct.unpack_from('!QQQQ', data)
       if HOME_HUD:
         encoded, seq, speed, send_ns, send_bytes, cpu_ns = struct.unpack_from('!QIIQII', data, 32)
+        chunks, drain_ns, write_ns = struct.unpack_from('!IQQ', data, 64)
+        require(0 < chunks <= send_bytes and drain_ns+write_ns <= send_ns, 'Invalid SIM transfer breakdown')
         require(cpu_ns <= done-encoded+100_000, 'Invalid SIM output CPU time')
         require(0 < send_ns <= done-encoded and send_bytes > 0, 'Invalid SIM panel write')
         require(capture <= encoded <= done and seq == self.last_scene+1+skips-self.skips and speed < 40000,
@@ -5456,7 +5500,8 @@ class RendererClock(PanelClock):
           self.late_total += int(done-capture+render > 50_000_000)
           if done-capture+render == self.peak_total:
             self.worst_stages = [seq, render, encoded-capture, done-encoded]
-            self.worst_write = dict(send_ns=send_ns, send_bytes=send_bytes, output_cpu_ns=cpu_ns)
+            self.worst_write = dict(send_ns=send_ns, send_bytes=send_bytes, output_cpu_ns=cpu_ns,
+                                    chunks=chunks, drain_ns=drain_ns, payload_write_ns=write_ns)
       self.skips = skips
       self.rows.append((capture, done))
     require(self.rows and time.monotonic_ns()-self.rows[-1][1] < 250_000_000, 'Renderer stalled')
@@ -6944,63 +6989,79 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
   jobs, results = queue.Queue(1), queue.Queue(1)
   stop = threading.Event()
 
+  deadline = 0
+
   def pump():
     import signal
+    from contextlib import ExitStack
     try:
-      # As in Jetlink FFS, avoid EINTR replaying an already submitted writev.
-      # Only this short-lived I/O thread blocks signals. The controller retains its mask.
+      # Keep the signal mask, endpoint fds and recurrent state in one worker.
       signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
-      from contextlib import ExitStack
       with opener(ids) as stream, ExitStack() as scope:
-        try:
-          fd = scope.enter_context(open('/proc/thread-self/schedstat', 'rb', buffering=0)).fileno()
-        except OSError:
-          fd = None
-        while not stop.is_set():
-          job = jobs.get()
-          if job is None or stop.is_set():
-            return
-          seq, packet, until, queued = job
+        fd = home_reply_fd(scope)
+
+        def transfer(seq, packet, until):
+          nonlocal deadline
           entered = time.perf_counter_ns()
-          roundtrip.stage = 'write'
+          require(not stop.is_set() and entered < deadline, 'Abandoned bulk session')
+          deadline = until
+          roundtrip.started_ns = entered
+          transfer.stage = roundtrip.stage = 'write'
           write_queue = home_runqueue_ns(fd) if fd is not None else None
           write_cpu = time.thread_time_ns()
           usb_send(stream, secret, Msg.INFER_REQ, seq, packet, timeout=bulk_remaining(until))
           written = time.perf_counter_ns()
-          roundtrip.stage = 'read'
+          transfer.stage = roundtrip.stage = 'read'
           read_cpu = time.thread_time_ns()
           read_queue = home_runqueue_ns(fd) if fd is not None else None
+          require(not stop.is_set(), 'Abandoned bulk session')
           reply = usb_receive(stream, secret, Msg.INFER_RESP, seq, 5164, timeout=bulk_remaining(until))
           received = time.perf_counter_ns()
-          cost = dict(write_cpu_ns=read_cpu-write_cpu, read_cpu_ns=time.thread_time_ns()-read_cpu)
+          finish_cpu = time.thread_time_ns()
           finish_queue = home_runqueue_ns(fd) if fd is not None else None
-          if None not in (write_queue, read_queue, finish_queue) and write_queue <= read_queue <= finish_queue:
-            cost.update(write_queue_ns=read_queue-write_queue, read_queue_ns=finish_queue-read_queue)
           bulk_remaining(until)
-          roundtrip.stage = 'return'
-          results.put_nowait((reply, entered-queued, written-entered, received-written, cost))
+          transfer.stage = roundtrip.stage = 'verify'
+          transfer.timing = (entered, written, received, write_cpu, read_cpu, finish_cpu, write_queue, read_queue, finish_queue)
+          return reply
+
+        while not stop.is_set():
+          job = jobs.get()
+          if job is None or stop.is_set():
+            return
+          results.put_nowait(job(transfer, fd))
     except Exception as exc:
       results.put_nowait(exc)
 
-  def roundtrip(seq, packet, until):
+  def run(job, until):
+    # Only the final result crosses threads. The controller still enforces an
+    # absolute per-frame deadline even if a FunctionFS syscall never returns.
+    nonlocal deadline
     require(not stop.is_set(), 'Abandoned bulk session')
-    roundtrip.stage = 'dispatch'
-    jobs.put_nowait((seq, packet, until, time.perf_counter_ns()))
+    deadline = until
+    jobs.put_nowait(job)
     try:
-      reply = results.get(timeout=bulk_remaining(until))
+      while True:
+        observed = deadline
+        try:
+          reply = results.get(timeout=bulk_remaining(observed))
+          break
+        except queue.Empty as exc:
+          if deadline == observed:
+            raise TimeoutError('FunctionFS data endpoint timeout') from exc
       if isinstance(reply, Exception):
         raise RuntimeError(f'Bulk worker stopped: {reply}') from reply
-      bulk_remaining(until)
-      payload, dispatch, write, read, roundtrip.cost = reply
-      roundtrip.times = (dispatch, write, read)
-      return payload
-    except queue.Empty as exc:
-      stop.set()
-      raise TimeoutError('FunctionFS data endpoint timeout') from exc
-    except Exception:
+      bulk_remaining(deadline)
+      return reply
+    except BaseException:
       stop.set()
       raise
 
+  def roundtrip(seq, packet, until):
+    return run(lambda transfer, fd: transfer(seq, packet, until), until)
+
+  roundtrip.run = run
+  roundtrip.stage = 'open'
+  roundtrip.started_ns = time.perf_counter_ns()
   thread = threading.Thread(target=pump, daemon=True)
   thread.start()
   try:
@@ -7147,21 +7208,17 @@ def bulk_stream(control, secret, planes, check, reference, journal):
   buffers = np.empty((2, len(warm)), dtype=np.uint8)
   photo = PanelFrames(planes, wire=buffers)
   packets = tuple(memoryview(row) for row in buffers)
-  queue_fd = None
-  hidden = zero[12:]
   images, results = hashlib.sha256(), hashlib.sha256()
-  resets, times, stages = [], [], []
+  resets = []
   period = 50_000_000
-  missed = skipped = slow = 0
   journal.update(phase='bulk_ready')
   check()
   require(usb_receive(control, secret, Msg.HELLO_RESP, 0, 6, timeout=2) == b'bulk-1', 'Missing bulk ready')
-  from contextlib import ExitStack
-  with ExitStack() as scope, bulk_io(HOME_BULK, secret) as exchange:
-    try:
-      queue_fd = scope.enter_context(open('/proc/thread-self/schedstat', 'rb', buffering=0)).fileno()
-    except OSError:
-      pass
+
+  def replay(exchange, queue_fd):
+    hidden = zero[12:]
+    first = worst = None
+    missed = skipped = slow = 0
     for i in range(-PANEL_WARMUPS, count+1):
       seq = i + PANEL_WARMUPS + 1
       if i <= 0:
@@ -7179,7 +7236,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       pack_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       cpu = time.thread_time_ns()
       until = released + OUTAGE_MS*1_000_000
-      journal.update(phase='bulk', frame=i, completed=len(stages), matched=len(stages), misses=missed, skipped=skipped,
+      journal.update(phase='bulk', frame=i, completed=max(0, i), matched=max(0, i), misses=missed, skipped=skipped,
                      wake_ns=awake-released, guard_ns=checked-awake)
       if i >= 0:
         image = memoryview(photo(i)).cast('B')
@@ -7196,34 +7253,45 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       except Exception:
         journal.update(io_stage=getattr(exchange, 'stage', 'unknown'), exchange_ns=time.perf_counter_ns()-sent)
         raise
+      validating = time.perf_counter_ns()
       values, service, reserved = bridge_values(reply)
       require(reserved == 0, 'Unexpected bulk metadata')
+      raw = memoryview(reply)[12:]
       if i < 0:
         resets.append((time.perf_counter_ns()-released)*1e-6)
-        warm_digest = hashlib.sha256(reply[12:]).hexdigest()
+        warm_digest = hashlib.sha256(raw).hexdigest()
         bulk_remaining(until)
         continue
-      require(home_output_token(i, reply[12:]) == reference[i], f'Original output drift at frame {i}')
-      results.update(reply[12:])
+      require(home_output_token(i, raw) == reference[i], f'Original output drift at frame {i}')
+      results.update(raw)
       if i == min(6000, count):
         prefix = results.hexdigest()
       hidden = values[1064:1576].copy()
       end = time.perf_counter_ns()
+      end_cpu = time.thread_time_ns()
       require(end <= until and service <= end-sent, 'Bulk transaction exceeded budget')
       total = end-released
-      dispatch, write, read = exchange.times
-      stages.append(dict(frame=i, wake_ns=awake-released, guard_ns=checked-awake, pack_ns=sent-checked,
-                         wait_entry_late_ns=max(0, wait_entry-released), final_wake_late_ns=awake-max(wait_entry, released),
-                         dispatch_ns=dispatch, write_ns=write, read_ns=read, finish_ns=end-sent-dispatch-write-read,
-                         exchange_ns=end-sent, service_ns=service, total_ns=total))
-      stages[-1].update(guard_cpu_ns=guard_cpu, pack_cpu_ns=pack_cpu, **exchange.cost)
-      if None not in (guard_queue, pack_queue, send_queue) and guard_queue <= pack_queue <= send_queue:
-        stages[-1].update(guard_queue_ns=pack_queue-guard_queue, pack_queue_ns=send_queue-pack_queue)
-      if not i:
-        started = end
-        released = end+period
-        continue
-      times.append(total)
+      # Bound retained measurements independently of the run length. Every
+      # frame still goes through the same validation, digest and deadline gates.
+      if not i or worst is None or total > worst['total_ns']:
+        entered, written, received, write_cpu, read_cpu, finish_cpu, write_q, read_q, finish_q = exchange.timing
+        end_q = home_runqueue_ns(queue_fd) if queue_fd is not None else None
+        rec = dict(frame=i, wake_ns=awake-released, guard_ns=checked-awake, pack_ns=sent-checked,
+                   wait_entry_late_ns=max(0, wait_entry-released), final_wake_late_ns=awake-max(wait_entry, released),
+                   dispatch_ns=entered-sent, write_ns=written-entered, read_ns=received-written, finish_ns=end-received,
+                   verify_ns=end-validating, finish_cpu_ns=end_cpu-finish_cpu, guard_cpu_ns=guard_cpu, pack_cpu_ns=pack_cpu,
+                   write_cpu_ns=read_cpu-write_cpu, read_cpu_ns=finish_cpu-read_cpu,
+                   exchange_ns=end-sent, service_ns=service, total_ns=total)
+        if None not in (guard_queue, pack_queue, send_queue) and guard_queue <= pack_queue <= send_queue:
+          rec.update(guard_queue_ns=pack_queue-guard_queue, pack_queue_ns=send_queue-pack_queue)
+        if None not in (write_q, read_q, finish_q, end_q) and write_q <= read_q <= finish_q <= end_q:
+          rec.update(write_queue_ns=read_q-write_q, read_queue_ns=finish_q-read_q, finish_queue_ns=end_q-finish_q)
+        if not i:
+          first = rec
+          started = end
+          released = end+period
+          continue
+        worst = rec
       slow += int(service > period)
       released += period
       if end > released:
@@ -7233,15 +7301,24 @@ def bulk_stream(control, secret, planes, check, reference, journal):
         released += lost*period
       if i % 600 == 0:
         print(f'NEXO Bulk {i}/{count} misses={missed} skipped={skipped}', file=sys.stderr, flush=True)
-    journal.update(phase='bulk_digest', completed=len(stages), matched=len(stages), misses=missed, skipped=skipped)
+    journal.update(phase='bulk_digest', completed=count+1, matched=count+1, misses=missed, skipped=skipped)
     require(exchange(seq+1, results.digest(), end+OUTAGE_MS*1_000_000) == images.digest(), 'Unconfirmed bulk images')
+    return dict(transport='ffs_bulk', frames=count+1, first_ms=first['total_ns']*1e-6, first_missed=first['total_ns'] > period,
+                misses=missed, skipped=skipped, service_over_50ms=slow, steady_elapsed_s=(end-started)*1e-9,
+                steady_slot_hz=round(20*count/(count+skipped), 4), worst_ms=dict(total=worst['total_ns']*1e-6),
+                trace=dict(first=first, worst=worst), received_sha256=results.hexdigest(), prefix_6001_sha256=prefix,
+                image_sha256=images.hexdigest(), warmup=dict(reset_frames=len(resets), roundtrip_ms=resets, output_sha256=warm_digest))
+
+  until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+  with bulk_io(HOME_BULK, secret) as exchange:
+    try:
+      result = exchange.run(replay, until)
+    except TimeoutError:
+      # A wedged syscall cannot update its own journal before the watchdog fires.
+      journal.update(io_stage=exchange.stage, exchange_ns=time.perf_counter_ns()-exchange.started_ns)
+      raise
   check()
-  return dict(transport='ffs_bulk', frames=count+1, first_ms=stages[0]['total_ns']*1e-6, first_missed=stages[0]['total_ns'] > period,
-              misses=missed, skipped=skipped, service_over_50ms=slow, steady_elapsed_s=(end-started)*1e-9,
-              steady_slot_hz=round(20*count/(count+skipped), 4), worst_ms=dict(total=max(times)*1e-6),
-              trace=dict(first=stages[0], worst=max(stages[1:], key=lambda s: s['total_ns'])),
-              received_sha256=results.hexdigest(), prefix_6001_sha256=prefix, image_sha256=images.hexdigest(),
-              warmup=dict(reset_frames=len(resets), roundtrip_ms=resets, output_sha256=warm_digest))
+  return result
 
 
 def verify_bulk(row, data, control, count):
@@ -7258,6 +7335,8 @@ def verify_bulk(row, data, control, count):
     require(all(type(v) is int and v >= 0 for v in rec.values()) and 0 < rec['service_ns'] <= rec['exchange_ns']
             and rec['total_ns'] == sum(rec[k] for k in ('wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns'))
             and rec['total_ns'] <= OUTAGE_MS*1_000_000, 'Invalid bulk timing')
+    if 'verify_ns' in rec:
+      require(rec['verify_ns'] <= rec['finish_ns'] and 'finish_cpu_ns' in rec, 'Invalid bulk validation timing')
     # The remote service overlaps this interval. Never count it twice.
     io = ('dispatch_ns', 'write_ns', 'read_ns', 'finish_ns')
     require(all(k in rec for k in (*io, 'wait_entry_late_ns', 'final_wake_late_ns'))
@@ -11474,7 +11553,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     if JETLINK_RENDERER:
       entry = f'import os, sys, time\nfrom pathlib import Path\nHOME_HUD = {HOME_HUD}\n'
       if HOME_HUD:
-        entry += ''.join(inspect.getsource(f) for f in (home_renderer, home_nv12_capture, home_nv12_pipeline))
+        entry += ''.join(inspect.getsource(f) for f in (home_renderer, home_nv12_capture, home_nv12_pipeline, home_panel))
       entry += '\n'.join(inspect.getsource(f) for f in (require, panel_session, RendererPacer, renderer_worker)) + '\nrenderer_worker()\n'
       preamble += f'RENDERER_CODE = {entry!r}\nRENDERER_AUTH = {RENDERER_AUTH!r}\n'
     for name in ('PANEL_RISK_MS', 'PANEL_SERVICE_MS', 'PANEL_WARMUPS', 'HOME_PRIMES', 'PANEL_REQUEST_MS', 'PANEL_RESPONSE_MS'):

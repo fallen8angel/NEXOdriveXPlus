@@ -6816,7 +6816,7 @@ def test_panel_home_draw_only(monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['ok', 'sequence', 'wrong_source', 'stuck', 'encode', 'range', 'late', 'peak', 'write', 'empty',
-                                   'drift', 'missing', 'cpu', 'cpu_report', 'old_size'])
+                                   'drift', 'missing', 'cpu', 'cpu_report', 'old_size', 'drain', 'chunks', 'partial_write'])
 def test_panel_home_scene_receipts(monkeypatch, fault):
   import socket
   import struct
@@ -6835,8 +6835,10 @@ def test_panel_home_scene_receipts(monkeypatch, fault):
                                1 if fault == 'sequence' else i+1, 5000 if fault == 'stuck' else 5000+i,
                                8_000_001 if fault == 'write' else 5_000_000+i, 0 if fault == 'empty' else 23400+i,
                                9_000_000 if fault == 'cpu' else 300000+i)
-      write.send(receipt[:-4] if fault == 'old_size' else receipt)
-    if fault in ('sequence', 'wrong_source', 'encode', 'write', 'empty', 'cpu', 'old_size'):
+        if fault != 'old_size':
+          receipt += struct.pack('!IQQ', 0 if fault == 'chunks' else 1, 4_000_000 if fault == 'drain' else 1_000_000, 3_000_000)
+      write.send(receipt)
+    if fault in ('sequence', 'wrong_source', 'encode', 'write', 'empty', 'cpu', 'old_size', 'drain', 'chunks'):
       with pytest.raises(ValueError):
         clock.check()
       return
@@ -6844,7 +6846,10 @@ def test_panel_home_scene_receipts(monkeypatch, fault):
     row = clock.summary()
     assert row['source'] == 'cluster_sim_drive' and row['peak_output_ns'] == 8_000_000
     assert row['peak_encode_wait_ns'] == 12_000_000 and row['late_total'] == 0
-    assert row['worst_scene_write'] == dict(send_ns=5_000_001, send_bytes=23401, output_cpu_ns=300001)
+    assert row['worst_scene_write'] == dict(send_ns=5_000_001, send_bytes=23401, output_cpu_ns=300001,
+                                            chunks=1, drain_ns=1_000_000, payload_write_ns=3_000_000)
+    if fault == 'partial_write':
+      del row['worst_scene_write']['drain_ns']
     assert row['peak_send_ns'] == 5_000_001
     if fault == 'cpu_report':
       row['worst_scene_write']['output_cpu_ns'] = True

@@ -204,7 +204,7 @@ def test_unusable_bulk_session_never_retries(monkeypatch, fault):
   assert closed.wait(1) and calls == [1]
 
 
-@pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch', 'partial', 'wake'])
+@pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch', 'partial', 'wake', 'verify'])
 def test_bulk_evidence_cannot_mask_misses(fault):
   def event(i):
     return dict(frame=i, wake_ns=100, guard_ns=100, pack_ns=100, exchange_ns=9_999_700, service_ns=1_000_000, total_ns=10_000_000,
@@ -231,6 +231,8 @@ def test_bulk_evidence_cannot_mask_misses(fault):
     data['response_pair'] = {}
   if fault == 'peak':
     data['worst_ms']['total'] = 51.
+  if fault == 'verify':
+    data['trace']['worst'].update(verify_ns=501, finish_cpu_ns=100)
   if fault == 'dispatch':
     data['trace']['first']['dispatch_ns'] += 1
   if fault == 'partial':
@@ -272,7 +274,8 @@ class Control(StreamTransport):
     self.sock.close()
 
 
-def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes):
+@pytest.mark.parametrize('delay_frame', [None, 0, 3])
+def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_frame):
   # The worker ships only for a 9001-frame home trial. Use six frames for the socket test.
   for flag in ('HOME_HUD', 'JETLINK_RENDERER'):
     monkeypatch.setattr(bench, flag, True)
@@ -327,7 +330,27 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes):
     assert bench.valid_bulk_hello({'bulk_hello': hello}, 4)
     task = pool.submit(worker['bulk_serve'], SimpleNamespace(links=[Control(d)]), key, spec, Run(), bench.HomeReplay(planes, 6), expected,
                        session, gpu, samples, panel, ExitStack(), records, stream)
+    stages = []
+    def capture(fn):
+      def call(*args, **kwargs):
+        stages.append((fn.__name__, threading.get_ident()))
+        if fn.__name__ == 'home_output_token' and args[0] == delay_frame:
+          time.sleep(.055)
+        return fn(*args, **kwargs)
+      return call
+    for fn in (bench.usb_send, bench.bridge_values, bench.home_output_token):
+      monkeypatch.setattr(bench, fn.__name__, capture(fn))
     data = bench.bulk_stream(Control(c), key, planes, lambda: None, reference, {})
+    assert {name for name, _ in stages} == {'usb_send', 'bridge_values', 'home_output_token'}
+    owners = {tid for _, tid in stages}
+    assert len(owners) == 1 and threading.get_ident() not in owners
+    if delay_frame is not None:
+      trace = data['trace']['first' if not delay_frame else 'worst']
+      assert trace['finish_ns'] >= trace['verify_ns'] >= 55_000_000 and trace['finish_cpu_ns'] >= 0
+      if not delay_frame:
+        assert data['first_missed']
+      else:
+        assert data['misses'] >= 1 and data['skipped'] >= 1
     assert len(task.result(timeout=2)) == len(samples) == 6
   row = records['native_tuned']
   bench.verify_warmup(data['warmup'], row['warmup_sha256'])
@@ -778,3 +801,72 @@ def test_unknown_agnos_never_runs_installed_setup(tmp_path):
   files(tmp_path / 'usr/comma', **{'set_adb.sh': 'private unrecognized bytes'})
   result = bench.agnos_profile(tmp_path)
   assert result == dict(version='18.4', setup='different', watcher='unavailable', adbd='unavailable', bind_sequence='unknown')
+
+
+def test_bulk_abandoned_replay_does_not_submit_again():
+  release, closed = threading.Event(), threading.Event()
+  sent = []
+  key = bytes(32)
+  class Endpoint:
+    def send(self, kind, seq, parts, **kwargs):
+      sent.append(seq)
+
+    def recv(self, **kwargs):
+      tag = bench.usb_tag(key, wire.Msg.INFER_RESP, 1, b'ok')
+      return SimpleNamespace(msg_type=wire.Msg.INFER_RESP, seq=1, flags=0, payload=memoryview(tag+b'ok'))
+
+  @contextmanager
+  def opener(ids):
+    try:
+      yield Endpoint()
+    finally:
+      closed.set()
+
+  def blocked(transfer, fd):
+    assert transfer(1, b'one', until) == b'ok'
+    release.wait(2)
+    transfer(2, b'two', time.perf_counter_ns()+250_000_000)
+
+  try:
+    with pytest.raises(TimeoutError), bench.bulk_io((1, 1), key, opener) as exchange:
+      until = time.perf_counter_ns()+150_000_000
+      exchange.run(blocked, until)
+  finally:
+    release.set()
+  assert closed.wait(1) and sent == [1]
+
+
+@pytest.mark.parametrize('mode', ['normal', 'fast', 'ack', 'short'])
+def test_sim_display_shortens_only_optional_drain(monkeypatch, mode):
+  from pathlib import Path
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / 'selfdrive/carrot/cluster'))
+  import cluster_usb_display as usb
+  reads, writes = [], []
+  panel = bench.home_panel(usb.TuringUsbDisplay)(fast_write=mode == 'fast')
+  panel.dev = object()
+  panel._build_command_packet_header = lambda _: bytearray(16)
+  panel._encrypt_command_packet = bytes
+
+  def read(size, timeout):
+    reads.append(timeout)
+    return b'ok'
+
+  def write(data, timeout):
+    writes.append((data, timeout))
+    return len(data)-int(mode == 'short')
+
+  panel._ep_in = SimpleNamespace(read=read)
+  panel._ep_out = SimpleNamespace(write=write)
+  raw = b'picture'
+  if mode == 'short':
+    with pytest.raises(RuntimeError, match='chunk write failed') as error:
+      panel.send_h264_chunk(raw, is_last=True, wait_for_ack=False)
+    assert 'Short TURZX H264 transfer' in str(error.value.__cause__.__cause__)
+  else:
+    panel.send_h264_chunk(raw, is_last=True, wait_for_ack=mode == 'ack')
+    assert panel.sim_write_ns > 0
+    assert (panel.sim_drain_ns > 0) is (mode != 'ack')
+  assert reads == ([usb.USB_FRAME_TIMEOUT_MS] if mode == 'ack' else [1]*(3 if mode == 'fast' else 2))
+  assert writes == [(panel._build_h264_chunk_payload(raw, is_last=True), usb.USB_FRAME_TIMEOUT_MS)]
+  panel._drain_input(1, 2)
+  assert reads[-1] == 2
