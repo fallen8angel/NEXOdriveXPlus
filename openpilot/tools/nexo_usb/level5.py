@@ -4700,9 +4700,11 @@ def usb_decode(*, strips=False, reuse=False, checksum=None):
   return decoder()
 
 
-def usb_controls(i, hidden):
+def usb_controls(i, hidden, *, out=None):
   import numpy as np
-  packed = np.zeros(524, np.float32)
+  packed = np.zeros(524, np.float32) if out is None else out
+  if out is not None:
+    packed[:8] = 0
   packed[i % 8] = 1
   packed[8:12] = [1, 0, ((i-1) % FRAMES + 1 if i else 0) / FRAMES, -.125]
   packed[12:] = hidden
@@ -6708,6 +6710,34 @@ class PanelFrames:
     return pair
 
 
+class BulkInputs:
+  """Comma only. Bind two packet destinations and wrap the fixed source, never cache an input frame."""
+  def __init__(self, planes):
+    import numpy as np
+    require(planes.shape == (6, 128, 256) and planes.dtype == np.uint8, 'Invalid bulk fixture')
+    horizontal = np.concatenate((planes, planes), axis=2)
+    reverse = planes[..., ::-1]
+    vertical = np.concatenate((reverse, reverse), axis=1)
+    horizontal.flags.writeable = vertical.flags.writeable = False
+    self.views = tuple((horizontal[..., 256-x:512-x], vertical[:, x%128:x%128+128]) for x in range(256))
+    self.controls = np.empty(524, np.float32)
+    self.slots = []
+    for _ in range(2):
+      packet = memoryview(bytearray(RAW_SIZE))
+      pixels = packet[:IMAGE_SIZE]
+      a, b = np.frombuffer(pixels, np.uint8).reshape(2, 6, 128, 256)
+      self.slots.append((a, b, packet[IMAGE_SIZE:], pixels.toreadonly(), packet.toreadonly()))
+
+  def fill(self, i, hidden):
+    a, b, state, pixels, packet = self.slots[i % 2]
+    left, right = self.views[i % 256]
+    # Fill both views and all recurrent bytes after this slot's fresh Offroad check.
+    a[:] = left
+    b[:] = right
+    state[:] = bridge_state(usb_controls(i, hidden, out=self.controls))
+    return pixels, packet
+
+
 class HomeReplay:
   """Generate a bounded fixture instead of ever allocating the 96 MiB photo history."""
   def __init__(self, planes, count):
@@ -6954,14 +6984,21 @@ def bulk_ffs(reader, writer):
     read_chunk = read_slack = 16384
     write_chunk = 512 * 1024
     tx_align = wire.GADGET_TX_ALIGN
+    frame_until = None
+    writev_ns = 0
 
     def send_tagged(self, secret, kind, seq, payload, timeout):
       # Feed the existing JLNK tag domain in two parts. Do not duplicate the full image.
       import hmac
       import struct
+      started = time.perf_counter_ns()
+      until = self.frame_until if self.frame_until is not None else started + int(timeout*1e9)
       signer = hmac.new(secret, struct.pack('<II', kind, seq), 'sha256')
       signer.update(payload)
-      self.send(kind, seq, (signer.digest(), payload), timeout=timeout)
+      tag = signer.digest()
+      self.auth_ns = time.perf_counter_ns()-started
+      self.writev_ns = 0
+      self.send(kind, seq, (tag, payload), timeout=bulk_remaining(until))
 
     def _read_limit(self, missing):
       return self.read_chunk
@@ -6972,7 +7009,11 @@ def bulk_ffs(reader, writer):
       return n
 
     def _write(self, bufs):
+      if self.frame_until is not None:
+        bulk_remaining(self.frame_until)
+      started = time.perf_counter_ns()
       n = os.writev(writer, bufs)
+      self.writev_ns += time.perf_counter_ns()-started
       require(n == sum(b.nbytes for b in bufs), 'Short FunctionFS transfer')
       return n
 
@@ -7025,17 +7066,25 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
       with opener(ids) as stream, ExitStack() as scope:
         fd = home_reply_fd(scope)
 
+        def progress(stage, started):
+          # A timeout between frames belongs to the new slot, not the last reply.
+          roundtrip.started_ns = started
+          transfer.stage = roundtrip.stage = stage
+
         def transfer(seq, packet, until, after_write=None):
           nonlocal deadline
           entered = time.perf_counter_ns()
+          progress('dispatch', entered)
           require(not stop.is_set() and entered < deadline, 'Abandoned bulk session')
           deadline = until
-          roundtrip.started_ns = entered
           transfer.stage = roundtrip.stage = 'write'
           write_queue = home_runqueue_ns(fd) if fd is not None else None
           write_cpu = time.thread_time_ns()
+          if hasattr(stream, 'frame_until'):
+            stream.frame_until = until
           usb_send(stream, secret, Msg.INFER_REQ, seq, packet, timeout=bulk_remaining(until))
           written = time.perf_counter_ns()
+          transfer.write_parts = (stream.auth_ns, stream.writev_ns) if hasattr(stream, 'auth_ns') else None
           read_cpu = time.thread_time_ns()
           read_queue = home_runqueue_ns(fd) if fd is not None else None
           transfer.after_write_ns = 0
@@ -7057,6 +7106,18 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           transfer.timing = (entered, written, received, write_cpu, read_cpu, finish_cpu, write_queue, read_queue, finish_queue)
           return reply
 
+        def verified(end):
+          # A fully matched response ends its own watchdog. Bound the idle
+          # interval separately, without changing either request's absolute limit.
+          nonlocal deadline
+          now = time.perf_counter_ns()
+          require(transfer.stage == 'verify' and not stop.is_set() and end <= now < deadline,
+                  'Abandoned bulk session')
+          deadline = end + OUTAGE_MS*1_000_000
+          progress('idle', end)
+
+        transfer.verified = verified
+        transfer.progress = progress
         while not stop.is_set():
           job = jobs.get()
           if job is None or stop.is_set():
@@ -7237,10 +7298,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
   require(len(reference) == count+1, 'Missing bulk references')
   zero = np.zeros(524, np.float32)
   warm = bytes(IMAGE_SIZE) + bridge_state(zero)
-  # Only one transaction is in flight. Render directly into alternating wire buffers.
-  buffers = np.empty((2, len(warm)), dtype=np.uint8)
-  photo = PanelFrames(planes, wire=buffers)
-  packets = tuple(memoryview(row) for row in buffers)
+  inputs = BulkInputs(planes)
   images, results = hashlib.sha256(), hashlib.sha256()
   resets = []
   period = 50_000_000
@@ -7251,6 +7309,11 @@ def bulk_stream(control, secret, planes, check, reference, journal):
   def replay(exchange, queue_fd):
     hidden = zero[12:]
     request_sample = getattr(check, 'request_sample', None)
+    worker = home_sender_status()
+    try:
+      worker.update(nice=os.getpriority(os.PRIO_PROCESS, 0), policy=os.sched_getscheduler(0))
+    except (AttributeError, OSError):
+      pass
 
     def after_write():
       # writev is complete, so this exact slot stays immutable until the
@@ -7266,24 +7329,26 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       if i <= 0:
         wait_entry = released = time.perf_counter_ns()
       else:
-        home_wait(released-3_000_000)
+        # No intermediate wake-up. Keep the original absolute release and count
+        # the entire oversleep against this frame, even after a skipped slot.
         wait_entry = time.perf_counter_ns()
+        exchange.progress('wait', wait_entry)
         home_wait(released)
       awake = time.perf_counter_ns()
+      exchange.progress('guard', awake)
       guard_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       cpu = time.thread_time_ns()
       check()
       guard_cpu = time.thread_time_ns()-cpu
       checked = time.perf_counter_ns()
+      exchange.progress('pack', checked)
       pack_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       cpu = time.thread_time_ns()
       until = released + OUTAGE_MS*1_000_000
       journal.update(phase='bulk', frame=i, completed=max(0, i), matched=max(0, i), misses=missed, skipped=skipped,
                      wake_ns=awake-released, guard_ns=checked-awake)
       if i >= 0:
-        image = memoryview(photo(i)).cast('B').toreadonly()
-        packet = packets[i % 2]
-        packet[IMAGE_SIZE:] = bridge_state(usb_controls(i, hidden))
+        image, packet = inputs.fill(i, hidden)
       else:
         packet = warm
       pack_cpu = time.thread_time_ns()-cpu
@@ -7311,6 +7376,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       end = time.perf_counter_ns()
       end_cpu = time.thread_time_ns()
       require(end <= until and service <= end-sent, 'Bulk transaction exceeded budget')
+      exchange.verified(end)
       total = end-released
       # Bound retained measurements independently of the run length. Every
       # frame still goes through the same validation, digest and deadline gates.
@@ -7324,6 +7390,8 @@ def bulk_stream(control, secret, planes, check, reference, journal):
                    guard_cpu_ns=guard_cpu, pack_cpu_ns=pack_cpu,
                    write_cpu_ns=read_cpu-write_cpu, read_cpu_ns=finish_cpu-read_cpu,
                    exchange_ns=end-sent, service_ns=service, total_ns=total)
+        if exchange.write_parts is not None:
+          rec['auth_ns'], rec['writev_ns'] = exchange.write_parts
         if None not in (guard_queue, pack_queue, send_queue) and guard_queue <= pack_queue <= send_queue:
           rec.update(guard_queue_ns=pack_queue-guard_queue, pack_queue_ns=send_queue-pack_queue)
         if None not in (write_q, read_q, finish_q, end_q) and write_q <= read_q <= finish_q <= end_q:
@@ -7345,7 +7413,8 @@ def bulk_stream(control, secret, planes, check, reference, journal):
         print(f'NEXO Bulk {i}/{count} misses={missed} skipped={skipped}', file=sys.stderr, flush=True)
     journal.update(phase='bulk_digest', completed=count+1, matched=count+1, misses=missed, skipped=skipped)
     require(exchange(seq+1, results.digest(), end+OUTAGE_MS*1_000_000) == images.digest(), 'Unconfirmed bulk images')
-    return dict(transport='ffs_bulk', frames=count+1, first_ms=first['total_ns']*1e-6, first_missed=first['total_ns'] > period,
+    return dict(transport='ffs_bulk', frames=count+1, endpoint_worker=worker,
+                first_ms=first['total_ns']*1e-6, first_missed=first['total_ns'] > period,
                 misses=missed, skipped=skipped, service_over_50ms=slow, steady_elapsed_s=(end-started)*1e-9,
                 steady_slot_hz=round(20*count/(count+skipped), 4), worst_ms=dict(total=worst['total_ns']*1e-6),
                 trace=dict(first=first, worst=worst), received_sha256=results.hexdigest(), prefix_6001_sha256=prefix,
@@ -7377,6 +7446,9 @@ def verify_bulk(row, data, control, count):
     require(all(type(v) is int and v >= 0 for v in rec.values()) and 0 < rec['service_ns'] <= rec['exchange_ns']
             and rec['total_ns'] == sum(rec[k] for k in ('wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns'))
             and rec['total_ns'] <= OUTAGE_MS*1_000_000, 'Invalid bulk timing')
+    if 'auth_ns' in rec or 'writev_ns' in rec:
+      require('auth_ns' in rec and 'writev_ns' in rec and rec['auth_ns']+rec['writev_ns'] <= rec.get('write_ns', -1),
+              'Invalid bulk send timing')
     if 'post_write_ns' in rec:
       require(rec['post_write_ns'] <= rec['read_ns'], 'Invalid bulk post-write timing')
     if 'verify_ns' in rec:
@@ -7745,11 +7817,14 @@ def home_frame_guard(probe, index, deadline, *, params='/data/params/d', enabled
 
   def read(path):
     # No buffered text conversion or persistent sysfs descriptors. Reject short/oversized evidence.
-    with open(path, 'rb', buffering=0) as stream:
-      data = stream.read(64)
-      if len(data) >= 64 or stream.read(1):
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+      data = os.read(fd, 64)
+      if len(data) >= 64 or os.read(fd, 1):
         raise RuntimeError('Invalid frame guard value')
       return data.strip()
+    finally:
+      os.close(fd)
 
   def check():
     start = time.perf_counter_ns()

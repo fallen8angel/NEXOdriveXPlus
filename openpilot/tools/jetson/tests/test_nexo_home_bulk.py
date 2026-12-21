@@ -160,6 +160,64 @@ def test_bounded_fixture_preserves_independent_reference(monkeypatch, planes):
     bench.panel_reference(planes, None, frames, None)
 
 
+def test_bulk_bound_inputs_preserve_views_and_recurrent_wire(planes):
+  inputs = bench.BulkInputs(planes)
+  rng = np.random.default_rng(445)
+  owners = {}
+  saved = {}
+  for i in [*range(258), 445, 1826, 8999, 9000]:
+    hidden = rng.normal(size=512).astype(np.float16)
+    hidden[0] = -0.
+    pixels, packet = inputs.fill(i, hidden)
+    assert packet.readonly and pixels.readonly and pixels.obj is packet.obj
+    assert owners.setdefault(i % 2, packet.obj) is packet.obj
+    original = photo_frame(planes, i).tobytes()
+    assert pixels == original
+    assert packet == original + bench.bridge_state(bench.usb_controls(i, hidden))
+    other = (i + 1) % 2
+    if other in owners:
+      assert owners[other] is not packet.obj and owners[other] == saved[other]
+    saved[i % 2] = bytes(packet)
+  assert len(owners) == 2
+  with pytest.raises(ValueError, match='fixture'):
+    bench.BulkInputs(planes[..., :-1])
+
+
+@pytest.mark.parametrize('delay', ['tag', 'write', 'expire'])
+def test_bulk_send_cost_and_deadline(monkeypatch, delay):
+  import hmac
+  import struct
+  stream = bench.bulk_ffs(1, 2)
+  key = bytes(range(32))
+  packet = memoryview(bytes(bench.RAW_SIZE))
+  kind = wire.Msg.INFER_REQ
+  expected = hmac.digest(key, struct.pack('<II', kind, 445)+bytes(packet), 'sha256')
+  now = [0]
+  called = []
+  stream.frame_until = 250_000_000
+  original = hmac.new
+  def auth(*args):
+    now[0] += {'tag': 15_788_958, 'write': 0, 'expire': stream.frame_until}[delay]
+    return original(*args)
+  def write(fd, bufs):
+    called.append(fd)
+    assert bufs[1] == expected and bufs[2] == packet
+    now[0] += 127_192_780 if delay == 'write' else 1
+    return sum(part.nbytes for part in bufs)
+  monkeypatch.setattr(hmac, 'new', auth)
+  monkeypatch.setattr(bench.time, 'perf_counter_ns', lambda: now[0])
+  monkeypatch.setattr(bench.os, 'writev', write)
+  if delay == 'expire':
+    with pytest.raises(ValueError, match='deadline'):
+      bench.usb_send(stream, key, kind, 445, packet, timeout=.25)
+    assert not called
+  else:
+    bench.usb_send(stream, key, kind, 445, packet, timeout=.25)
+    assert called == [2]
+    assert stream.auth_ns == (15_788_958 if delay == 'tag' else 0)
+    assert stream.writev_ns == (127_192_780 if delay == 'write' else 1)
+
+
 def test_short_write_fails_closed(monkeypatch):
   stream = bench.bulk_ffs(1, 2)
   def short_write(fd, bufs):
@@ -205,7 +263,7 @@ def test_unusable_bulk_session_never_retries(monkeypatch, fault):
 
 
 @pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch',
-                                   'partial', 'wake', 'verify', 'overlap'])
+                                   'partial', 'wake', 'verify', 'overlap', 'auth', 'send_sum'])
 def test_bulk_evidence_cannot_mask_misses(fault):
   def event(i):
     return dict(frame=i, wake_ns=100, guard_ns=100, pack_ns=100, exchange_ns=9_999_700, service_ns=1_000_000, total_ns=10_000_000,
@@ -232,6 +290,10 @@ def test_bulk_evidence_cannot_mask_misses(fault):
     data['response_pair'] = {}
   if fault == 'peak':
     data['worst_ms']['total'] = 51.
+  if fault == 'auth':
+    data['trace']['worst'].update(auth_ns=100)
+  if fault == 'send_sum':
+    data['trace']['first'].update(auth_ns=200_001, writev_ns=300_000)
   if fault == 'overlap':
     data['trace']['first']['post_write_ns'] = 9_499_001
   if fault == 'verify':
@@ -353,6 +415,8 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_fram
     guard.request_sample = request_sample
     data = bench.bulk_stream(Control(c), key, planes, guard, reference, {})
     assert len(checks) == 18 and triggers == [13]  # setup, 10 resets, frames 0 and 1
+    for rec in data['trace'].values():
+      assert 0 < rec['auth_ns']+rec['writev_ns'] <= rec['write_ns']
     assert 0 < data['trace']['first']['post_write_ns'] <= data['trace']['first']['read_ns']
     assert {name for name, _ in stages} == {'usb_send', 'bridge_values', 'home_output_token'}
     owners = {tid for _, tid in stages}
@@ -914,3 +978,47 @@ def test_bulk_stalled_post_write_never_reaches_read():
   finally:
     release.set()
   assert closed.wait(1) and stages == ['send'] and exchange.stage == 'image_digest'
+
+
+@pytest.mark.parametrize('case', ['unverified', 'verified', 'expired', 'idle', 'duplicate', 'late_send'])
+def test_bulk_watchdog_between_slots(monkeypatch, case):
+  now, sent = [0], []
+  key = bytes(32)
+  class Endpoint:
+    def send(self, kind, seq, parts, **kwargs):
+      sent.append(seq)
+
+    def recv(self, **kwargs):
+      seq = sent[-1]
+      tag = bench.usb_tag(key, wire.Msg.INFER_RESP, seq, b'ok')
+      return SimpleNamespace(msg_type=wire.Msg.INFER_RESP, seq=seq, flags=0, payload=memoryview(tag+b'ok'))
+
+  @contextmanager
+  def opener(ids):
+    yield Endpoint()
+
+  def late(transfer, fd):
+    assert transfer(1, b'first', until) == b'ok'
+    assert transfer.stage == 'verify'
+    now[0] = until if case == 'expired' else 237_000_000
+    if case != 'unverified':
+      transfer.verified(now[0])
+      if case == 'duplicate':
+        transfer.verified(now[0])
+    transfer.progress('pack', now[0])
+    assert transfer.stage == 'pack'
+    now[0] = now[0]+until if case == 'idle' else until
+    transfer(2, b'next', until if case == 'late_send' else until*2)
+
+  until = 250_000_000
+  monkeypatch.setattr(bench.time, 'perf_counter_ns', lambda: now[0])
+  if case == 'verified':
+    with bench.bulk_io((1, 1), key, opener) as exchange:
+      exchange.run(late, until)
+    assert sent == [1, 2]
+  else:
+    with pytest.raises(RuntimeError, match='Abandoned bulk session|Bulk deadline exceeded'), bench.bulk_io((1, 1), key, opener) as exchange:
+      exchange.run(late, until)
+    assert sent == [1]
+    if case in ('unverified', 'idle'):
+      assert exchange.stage == 'dispatch'
