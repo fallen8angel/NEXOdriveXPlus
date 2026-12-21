@@ -9,6 +9,7 @@ import stat
 import struct
 import subprocess
 import sys
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -94,7 +95,8 @@ def test_only_ai_can_be_claimed(worker, monkeypatch, fault):
       assert ('closed', 99) in events if 'open' in events else not events
 
 
-@pytest.mark.parametrize('fault', ['ok', 'busy', 'wrong_device', 'no_sudo', 'timeout', 'empty', 'wrong_tag', 'extra', 'no_wrap', 'interrupted'])
+@pytest.mark.parametrize('fault', ['ok', 'busy', 'wrong_device', 'no_sudo', 'timeout', 'empty', 'wrong_tag', 'extra', 'no_wrap', 'interrupted',
+                                   'release_error', 'close_error'])
 def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
   events, passed = [], []
   def helper(cmd, **kw):
@@ -126,10 +128,30 @@ def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
       events.append(('claim', interface))
       if fault == 'busy':
         raise OSError(16, 'busy')
-    def releaseInterface(self, interface): events.append(('release', interface))
-    def close(self):
-      os.fstat(passed[0])
-      events.append('close')
+    def releaseInterface(self, interface):
+      events.append(('release', interface))
+      if fault == 'release_error':
+        raise OSError('release')
+
+  def close_handle(device):
+    device.close()
+    os.fstat(passed[0])
+    events.append('close')
+    if fault == 'close_error':
+      raise OSError('close')
+
+  def close_device():
+    # Model python-libusb1 3.3.1: the owning device waits for every child callback to return.
+    for callback in list(children):
+      callback()
+      assert callback not in children
+
+  children = []
+  def retire(device):
+    try:
+      close_handle(device)
+    finally:
+      children.clear()
 
   def wrap(fd):
     assert passed == [fd] and not os.get_inheritable(fd)
@@ -137,7 +159,12 @@ def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
     device = Device()
     if fault == 'wrong_device':
       device.getVendorID = lambda: 0
-    return device
+    wrapped = SimpleNamespace(getDevice=lambda: device, getConfiguration=device.getConfiguration,
+                              claimInterface=device.claimInterface, releaseInterface=device.releaseInterface)
+    device.close = weakref.finalize(device, close_device)
+    wrapped.close = weakref.finalize(device, retire, device)
+    children.append(wrapped.close)
+    return wrapped
 
   @contextmanager
   def context():
@@ -155,12 +182,17 @@ def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
       events.append('ready')
       if fault == 'interrupted':
         raise InterruptedError('cancel')
-  if fault in ('ok', 'interrupted'):
+  if fault in ('ok', 'interrupted', 'release_error', 'close_error'):
     if fault == 'ok':
       run()
-    else:
+    elif fault == 'interrupted':
       with pytest.raises(InterruptedError):
         run()
+    else:
+      with pytest.raises(OSError, match=fault.split('_')[0]):
+        run()
+      assert progress['phase'] == 'bulk_host_release'
+    assert not children
     assert events == ['helper', 'wrap', ('claim', 3), 'ready', ('release', 3), 'close']
   else:
     with pytest.raises(RuntimeError, match='Jetson USB open/claim') as failure:

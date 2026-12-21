@@ -6865,7 +6865,12 @@ def bulk_host(ids):
       finally:
         handle.releaseInterface(interface)
     finally:
-      handle.close()
+      if JETSON_AI_FD:
+        # wrapSysDevice creates a device that owns the handle. In python-libusb1 3.3.1,
+        # closing the handle first re-enters the device's still-pending handle finalizer.
+        handle.getDevice().close()
+      else:
+        handle.close()
   require(bulk_target(net, ids) == target, 'USB changed during AI replay')
   usb_interface()
 
@@ -7026,6 +7031,8 @@ def bulk_ready(progress):
         raise RuntimeError(f'Jetson USB open/claim: {reason[:120]} (code {code})') from None
       print(f'NEXO Jetson AI interface {stream.interface} claimed, restricted_fd={JETSON_AI_FD}', file=sys.stderr, flush=True)
     yield stream
+    if stream is not None:
+      progress['phase'] = 'bulk_host_release'
 
 
 def bulk_hello_host(control, secret, stream):
@@ -8266,7 +8273,7 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           seed = panel_seed(links[0], secret, planes, check=check)
           if HOME_HUD and not HOME_BULK:
             prepared = prepare_home_codec(check)
-          print('NEXO Jetson CPU reference running locally (no timed USB requests)', file=sys.stderr, flush=True)
+          print('NEXO seed confirmed, awaiting Jetson CPU reference (no timed USB requests)', file=sys.stderr, flush=True)
         else:
           if HOME_HUD:
             try:
@@ -10847,6 +10854,8 @@ def panel_cpu_trial(spec, reference, progress):
       progress['phase'] = 'panel_seed'
     planes = panel_seed(seed_link, key)
   progress['phase'] = 'local_reference'
+  if HOME_BULK:
+    print('NEXO Jetson Bulk released after seed, starting CPU reference', file=sys.stderr, flush=True)
   frames = HomeReplay(planes, usb_count(True, soak=True)+1) if HOME_HUD else []
   expected, control = panel_reference(planes, spec, frames, reference)
   # Rebuild the independent queue from frame zero. Never substitute a saved output for inference.
