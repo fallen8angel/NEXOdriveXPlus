@@ -1,5 +1,5 @@
 import copy
-import unittest
+import unittest  # noqa: TID251 - this preflight runs before CI installs project dependencies
 from pathlib import Path
 
 from openpilot.tools.nexo_upgrade import compat
@@ -67,3 +67,15 @@ class ModelState:
     self.assertEqual(compat.lfs_model(pointer)['evidence'], 'lfs_pointer_only')
     with self.assertRaises(ValueError):
       compat.lfs_model(pointer.replace('sha256:', 'sha256:x'))
+
+  def test_velocity_and_custom_slots_block_replacement(self):
+    donor = copy.deepcopy(self.base)
+    donor['action'].pop(3)
+    donor['driving_model_8'] = 'big:Bool'
+    donor['events'].update({'108': 'customReserved1:Custom.CustomReserved1', '109': 'customReserved2:Custom.CustomReserved2',
+                            '152': 'chestnutState:ChestnutState'})
+    self.assertCountEqual(compat.compare(self.base, donor),
+                          ['ModelDataV2.Action@3', 'DrivingModelData@8', 'Event@108', 'Event@109', 'Event@152'])
+    for key in ('events', 'action', 'driving_model_8'):
+      with self.subTest(key=key), self.assertRaises(ValueError):
+        compat.evaluate({'nexo': {**self.base, key: donor[key]}})

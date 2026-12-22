@@ -21,7 +21,10 @@ FILES = {
   'additional_license': 'LICENSE.md', 'jetlink_license': 'third_party/jetlink/LICENSE',
 }
 PROCESSES = {'nexo_jetson_usb', 'nexo_jetlink_network', 'nexo_hud_ignition', 'nexo_jetson_ncm_hud'}
-EVENTS = {63, 75, 107, 128, 153}
+FE_EVENTS = {63: 'cameraOdometry:CameraOdometry', 75: 'modelV2:ModelDataV2', 107: 'carrotMan:Custom.CarrotMan',
+             108: 'carrotNavi:Custom.CarrotNaviState', 109: 'carrotNaviMedia:Custom.CarrotNaviMedia', 128: 'drivingModelData:DrivingModelData',
+             152: 'youtubeRoadEncodeData:EncodeData', 153: 'youtubeRoadEncodeIdx:EncodeIndex'}
+FE_ACTION = {0: 'desiredCurvature:Float32', 1: 'desiredAcceleration:Float32', 2: 'shouldStop:Bool', 3: 'desiredVelocity:Float32'}
 
 
 def fields(text, struct):
@@ -49,6 +52,12 @@ def fields(text, struct):
       elif '@' in line:
         raise ValueError(f'Unsupported field in {struct}')
   raise ValueError(f'Unterminated {struct}')
+
+
+def action_fields(schema):
+  body, = re.findall(r'^struct ModelDataV2\s*\{(.*?)^\}', re.sub(r'#.*', '', schema), re.M | re.S)
+  action, = re.findall(r'^  struct Action\s*\{(.*?)^  \}', body, re.M | re.S)
+  return fields('struct Action {' + action + '\n}', 'Action')
 
 
 def model_api(source):
@@ -114,7 +123,8 @@ def snapshot(repo, pin, base=None):
            and n.func.id in ('PythonProcess', 'NativeProcess') and n.args and isinstance(n.args[0], ast.Constant)}
   api = model_api(read(FILES['local' if blobs['local'] else 'wrapper']))
   return {'repository': name, 'branch': branch, 'sha': sha, 'version': version, 'model_id': model, 'c4_agnos': c4, 'model_state': api,
-          'events': {str(i): events.get(i) for i in sorted(EVENTS)}, 'model_v2_27': fields(schema, 'ModelDataV2').get(27),
+          'events': {str(i): events.get(i) for i in sorted(FE_EVENTS)}, 'model_v2_27': fields(schema, 'ModelDataV2').get(27),
+          'driving_model_8': fields(schema, 'DrivingModelData').get(8), 'action': action_fields(schema),
           'missing_processes': sorted(PROCESSES-names), 'usb_param': '"NexoJetsonUsb"' in read('openpilot/common/params_keys.h'),
           'opendbc_gitlink': tree.get('opendbc_repo'),
           'nexo_fe': bool(re.search(r'^\s*HYUNDAI_NEXO_1ST_GEN\s*=', read(FILES['platform']), re.MULTILINE)) if blobs['platform'] else None,
@@ -128,6 +138,11 @@ def compare(base, other):
   for key in ('model_state', 'c4_agnos', 'usb_param', 'missing_processes', 'nexo_fe'):
     if base[key] != other[key]:
       issues.append(key)
+  for i in sorted(set(base['action']) | set(other['action'])):
+    if base['action'].get(i) != other['action'].get(i):
+      issues.append(f'ModelDataV2.Action@{i}')
+  if base['driving_model_8'] != other['driving_model_8']:
+    issues.append('DrivingModelData@8')
   for i, field in base['events'].items():
     if other['events'][i] != field:
       issues.append('Event@'+i)
@@ -152,7 +167,8 @@ def evaluate(snapshots):
   if (base['model_id']['sha256'] != 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
       or not base['nexo_fe'] or base['missing_processes'] or not base['usb_param'] or None in base['events'].values()
       or base['model_state']['run'] != ['bufs', 'transforms', 'inputs', 'prepare_only']
-      or base['events']['107'] != 'carrotMan:Custom.CarrotMan' or base['events']['153'] != 'youtubeRoadEncodeIdx:EncodeIndex'
+      or base['events'] != {str(i): field for i, field in FE_EVENTS.items()} or base['action'] != FE_ACTION
+      or base['model_v2_27'] is not None or base['driving_model_8'] is not None
       or any(not blob for key, blob in base['blobs'].items() if key not in ('additional_license', 'jetlink_license', 'engine', 'queues', 'parallax_wire'))):
     raise ValueError('Incomplete NEXO baseline')
   issues = {key: compare(base, row) for key, row in snapshots.items() if key not in ('nexo', 'jetson')}

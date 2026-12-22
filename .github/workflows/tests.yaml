@@ -386,9 +386,13 @@ jobs:
         if: steps.scope.outputs.fast != 'true'
         id: build
         run: scons
-      - name: Test NEXO FE cruise button compatibility
+      - name: Test NEXO FE buttons, offline model interface and message compatibility
         if: steps.scope.outputs.fast != 'true'
-        run: PARAMS_ROOT="$RUNNER_TEMP/fe-test-params" python3 -m pytest -q --noconftest -o addopts= openpilot/tools/nexo_upgrade/test_fe_buttons.py
+        env:
+          PARAMS_ROOT: ${{ runner.temp }}/fe-test-params
+        run: |
+          python3 -m pytest -q --noconftest -o addopts= openpilot/tools/nexo_upgrade/test_fe_buttons.py \
+            openpilot/tools/nexo_upgrade/test_model10.py openpilot/tools/nexo_upgrade/test_profile.py
       - name: Test Hyundai forwarding timer safety hooks
         if: steps.scope.outputs.fast != 'true'
         run: pytest -q -ra -o addopts='' --confcutdir=opendbc_repo/opendbc/safety/tests opendbc_repo/opendbc/safety/tests/test_hyundai_forwarding_timer.py --junitxml=regression-safety.xml
