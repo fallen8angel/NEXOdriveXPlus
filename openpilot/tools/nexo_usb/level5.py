@@ -49,6 +49,7 @@ JETLINK_MIDDLE = False
 JETLINK_FUSED = False
 JETLINK_SOAK = False
 JETLINK_PANEL = False
+PARKED_REPLAY = None  # Only the separate Offroad replay worker supplies this adapter.
 SOAK_FRAMES = 6000
 INTAKE_MS = 14
 MIDDLE_SILENCE_MS = 41
@@ -2323,6 +2324,12 @@ def host(compare=False):
   with open(cache / 'nexo-engine-preparation.lock', 'rb', opener=open_lock) as lock:
     require(stat.S_ISREG(os.fstat(lock.fileno()).st_mode) and not Path(lock.name).is_symlink(), 'Invalid shared lock')
     take_research_lock(lock)
+    if PARKED_REPLAY is not None:
+      require(compare == NATIVE_USB and not JETLINK_PANEL and JETLINK_FUSED, 'Invalid replay mode')
+      usb_interface()
+      port = reverse_offroad()
+      PARKED_REPLAY.receive()
+      reverse_offroad(port)
     return watch(release, config, original, lock, compare)
 
 
@@ -11452,7 +11459,10 @@ def native_usb_trial(release, progress):
         for name in IMAGES:
           feeds[name] = feeds[name].astype(np.uint8)
         return snapshot(ref.run(feeds))
-      if JETLINK_PANEL:
+      if PARKED_REPLAY is not None:
+        require(tuned and not JETLINK_PANEL and JETLINK_FUSED, 'Invalid parked trial')
+        frames, expected = PARKED_REPLAY.reference(spec, reference, queue.reset, usb_controls)
+      elif JETLINK_PANEL:
         expected, records[NATIVE_PATHS[0]], frames = panel_cpu_trial(spec, reference, progress)
       else:
         expected = exchange(NATIVE_PATHS[0], reference)
@@ -11529,6 +11539,9 @@ def native_usb_trial(release, progress):
         if JETLINK_POLICY:
           require(gpu.policy.checked == 2*24*26, 'Missing GPU policy controls')
           gpu.policy.times.clear()
+      if PARKED_REPLAY is not None:
+        progress['phase'] = 'parked_replay'
+        return PARKED_REPLAY.measure(spec, run, gpu, screen)
       candidate = exchange(key, run, announcement, panel, session, samples_cpu if tuned else None)
       del run
       tested = records[key]
@@ -11706,7 +11719,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions = tuple(f for f in functions if f not in (split_late, arm_nhwc, late_projections))
     functions += (policy_parts, cuda_policy_graph, prepare_policy, policy_runner) if policy_gpu else (projection_parts, prepare_late, check_projection)
   body = '\n'.join(inspect.getsource(f) for f in functions)
-  if bundle or not stem:
+  if bundle:
     return preamble + body
   # Preserve kernel literals. Exclude only standalone function documentation from the legacy SSH argument.
   lines = (line for line in body.splitlines() if line.strip() and not line.lstrip().startswith('# '))
