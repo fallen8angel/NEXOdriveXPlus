@@ -46,7 +46,7 @@ ajouatom/carrot-jetson main도 d0dc96fa였습니다. AGNOS 값은 launch_env.sh�
    포인터만 읽었으며 가중치나 엔진을 설치하거나 실행하지 않았습니다.
 4. 넥쏘 전용 네 프로세스 등록과 NexoJetsonUsb 설정, NCM 전송, HUD, 7000 관리 API 및 업데이트 파일은
    참조 브랜치와 구성이 다릅니다. 파일 차이는 검토 대상이며 그 자체가 장애를 의미하지 않습니다.
-   1.0 계열의 opendbc_repo는 별도 Git 커밋을 가리키므로 FE 지원과 CAN 동등성은 미확인입니다.
+   1.0 계열의 opendbc_repo는 별도 Git 커밋을 가리키므로 아래와 같이 FE 식별값과 버튼 정의를 별도로 검사합니다. CAN 동등성은 미확인입니다.
 5. 최신 당근의 third_party/jetlink/jetlink/queues.py 및 server/backends/trt/engine.py는
    고정된 당근젯슨과 다릅니다. StatefulQueues와 GPU 상태 입력 복사 순서를 확인했습니다.
    NEXO의 PolicyQueues와 동일한 모델 계약으로 간주하지 않습니다.
@@ -69,6 +69,26 @@ ajouatom/carrot-jetson main도 d0dc96fa였습니다. AGNOS 값은 launch_env.sh�
   자체 처리하고 활성화 후에는 FAULT 기록과 초기화 후 재시작을 요청하는 예외가 발생하는지 확인합니다.
   이 결과로 실기 추론 정확도, 20Hz, HUD 동시 작동 또는 실차 복귀를 판정할 수 없습니다.
 
+## 1.0 차량 라이브러리와 FE 식별 검사
+
+콤마 1.0과 1.0.1의 `opendbc_repo`는 모두 [commaai/opendbc](https://github.com/commaai/opendbc/tree/66b4002800e30b0ca28f91f73e7dd872da147c76)의
+`66b4002800e30b0ca28f91f73e7dd872da147c76`을 가리킵니다. MIT 라이선스이며 비교 목적으로만 읽었습니다.
+두 커밋의 하위 모듈 포인터를 확인한 후 `opendbc/car/car.capnp`와 `hyundai/fingerprints.py`를 대조합니다.
+
+- 공통 버튼 열거값 12개를 누름·해제 두 상태로 양방향 직렬화한 48건은 일치했습니다.
+  넥쏘 스키마에 추가된 `lfaButton`, `paddleLeft`, `paddleRight`는 상대 정의가 없어 6건이 불일치했습니다.
+  이 결과는 스키마 범위이며 모든 버튼이 해당 차량에 장착됐다는 뜻은 아닙니다.
+- 넥쏘의 펌웨어 식별값 6개 중 4개가 일치했습니다. 전방 카메라와 전동식 조향장치 각 1개가 콤마 쪽에 없습니다.
+  `hyundai/values.py` 양쪽 모두 넥쏘 1세대가 등록돼 있지만 이것만으로 2019년식 FE의 인식 성공을 보장할 수 없습니다.
+  넥쏘의 `carstate.py` CLU11 처리와 `carcontroller.py` 버튼 제한은 그대로 유지합니다.
+- `test_fe_car.py`는 기존 `test_nexo_action_curvature.py`의 모의 궤적과 넥쏘 제어 목표 계산 함수를 재사용합니다.
+  속도 13종, 횡가속도 입력 4종, 평활화 설정 2종을 조합한 104건에서 `fill_driving_model_data`를 거쳐 원본 스키마로 읽은
+  목표 속도, 가속도, 곡률 및 정지 판단이 임시 FE 스키마와 일치했습니다. 차량으로 데이터를 보내지 않습니다.
+
+로컬에 참조 저장소들과 `../commaai_opendbc`의 고정 커밋을 준비한 후
+`python3 -B openpilot/tools/nexo_upgrade/fe_car.py ..`로 재현합니다. 불일치가 남으면 종료 코드 2를 반환합니다.
+빌드 후의 자체 시험에는 외부 복제본이 필요하지 않습니다.
+
 ## 재현 방법
 
 저장소 루트에서 실행합니다. 첫 검사는 현재 커밋만 사용합니다. 두 번째 검사는 저장소 빌드 환경에서 실행합니다. 세 번째 검사는 refs.json의 커밋과
@@ -77,7 +97,7 @@ ajouatom/carrot-jetson main도 d0dc96fa였습니다. AGNOS 값은 launch_env.sh�
 
 ```bash
 python3 -B -m unittest discover -s openpilot/tools/nexo_upgrade -p test_compat.py
-PARAMS_ROOT="$(mktemp -d)" python3 -B -m pytest -q --noconftest -o addopts= openpilot/tools/nexo_upgrade/{test_fe_buttons,test_model10,test_profile}.py
+PARAMS_ROOT="$(mktemp -d)" python3 -B -m pytest -q --noconftest -o addopts= openpilot/tools/nexo_upgrade/{test_fe_buttons,test_model10,test_profile,test_fe_car}.py
 python3 -B openpilot/tools/nexo_upgrade/compat.py .. --check > /tmp/nexo-compat.json
 ```
 
