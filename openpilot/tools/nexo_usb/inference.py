@@ -39,6 +39,10 @@ def photo_frame(planes, i):
 
 
 def trial(client, spec, capability, planes, check, report):
+  # A retry can reuse a report after a guard interrupted a partially sampled run.
+  report.update(status='aborted', frames=[])
+  for key in ('error', 'model_sha256', 'p95_ms', 'over_50ms'):
+    report.pop(key, None)
   check()
   peer = client.hello(timeout=2)
   if (peer.get(RESIDENT_CAPABILITY) is not True or peer.get(capability) is not True or peer.get('backend') != 'trt'
