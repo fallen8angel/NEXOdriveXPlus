@@ -28,7 +28,8 @@ class SM(dict):
                      managerState=NS(processes=[NS(name='modeld', running=True, shouldBeRunning=True)]),
                      deviceState=NS(started=True),
                      pandaStates=[NS(pandaType='redPanda', controlsAllowed=False, ignitionLine=True, ignitionCan=False)],
-                     liveCalibration=NS(calStatus='calibrated'), modelV2=NS(frameId=400), roadCameraState=NS(frameId=401))
+                     liveCalibration=NS(calStatus='calibrated', calPerc=100, validBlocks=5, rpyCalib=[0., 0., 0.]),
+                     modelV2=NS(frameId=400), roadCameraState=NS(frameId=401))
     self.recv_time = dict.fromkeys(p.SERVICES, 2.)
     self.logMonoTime = dict.fromkeys(p.SERVICES, 2_000_000_000)
     self.seen = dict.fromkeys(p.SERVICES, True)
@@ -58,7 +59,8 @@ def test_stale_rejected(field, service):
   ('carState', 'vEgo', -.1), ('selfdriveState', 'active', True), ('selfdriveState', 'enabled', True),
   ('controlsState', 'deprecated', NS(enabled=True)), ('carControl', 'latActive', True), ('carControl', 'longActive', True),
   ('managerState', 'processes', []), ('deviceState', 'started', False),
-  ('carControl', 'enabled', True), ('liveCalibration', 'calStatus', 'uncalibrated')])
+  ('carControl', 'enabled', True), ('liveCalibration', 'calStatus', 'uncalibrated'),
+  ('liveCalibration', 'rpyCalib', []), ('liveCalibration', 'rpyCalib', [0., float('inf'), 0.])])
 def test_control_loss(name, attr, value):
   sm = SM()
   setattr(sm[name], attr, value)
@@ -520,7 +522,81 @@ def test_camera_barrier(monkeypatch, stage, fault):
     assert ticks == {'never': 400, 'frozen': 5}.get(fault, 1)
 
 
-@pytest.mark.parametrize('fault', ['ok', 'eof', 'extra', 'invalid', 'controls', 'stale_camera', 'setup_backlog'])
+@pytest.mark.parametrize('stage', ['startup', 'after_setup'])
+@pytest.mark.parametrize('fault', ['recover', 'never', 'uncalibrated', 'recalibrating', 'invalid_status', 'gear', 'panda',
+                                   'can', 'stale', 'clock', 'stale_rx', 'one', 'duplicate', 'angles', 'interrupted'])
+def test_calibration_barrier(monkeypatch, stage, fault):
+  sm = SM()
+  trace = dict(stage=stage)
+  ticks = 0
+  clock = 10.
+  key = 'liveCalibration'
+  params = NS(get_bool=lambda k: k == 'IsOnroad')
+  def update(wait):
+    nonlocal ticks, clock
+    ticks += 1
+    assert ticks <= 400 and wait == 30
+    clock = 10 + ticks/100
+    for k in (*p.SERVICES, 'cameraOdometry'):
+      if k != key:
+        sm.recv_time[k], sm.logMonoTime[k] = clock, round(clock*1e9)
+    sm.seen['cameraOdometry'] = True
+    sm.valid['cameraOdometry'] = ticks > 1
+    sm.updated['cameraOdometry'] = True
+    sm['modelV2'].frameId += 1
+    sm['roadCameraState'].frameId += 1
+    sm.updated[key] = ticks % 25 == 0
+    if ticks == 1:
+      # c4cf263f log. The device did not report the calibration payload status.
+      sm.recv_time[key] = clock-.006232
+      sm.logMonoTime[key] = round(clock*1e9)-179_996_000
+      sm.valid[key] = False
+      if fault in ('uncalibrated', 'recalibrating', 'invalid_status'):
+        sm[key].calStatus = 'invalid' if fault == 'invalid_status' else fault
+      if fault in ('stale', 'clock'):
+        sm.logMonoTime[key] = round(clock*1e9) + (1 if fault == 'clock' else -1_000_000_001)
+      if fault == 'stale_rx':
+        sm.recv_time[key] = clock-1.01
+      if fault == 'gear':
+        sm['carState'].gearShifter = 'drive'
+      if fault == 'panda':
+        sm['pandaStates'][0].controlsAllowed = True
+      if fault == 'can':
+        sm['carState'].canValid = False
+    if sm.updated[key]:
+      if fault == 'one' and ticks > 25:
+        sm.updated[key] = False
+        return
+      sm.valid[key] = fault != 'never' and not (fault == 'interrupted' and ticks == 50)
+      sm.recv_time[key] = clock
+      if fault != 'duplicate' or ticks == 25:
+        sm.logMonoTime[key] = round(clock*1e9)
+      if fault == 'angles':
+        sm[key].rpyCalib[0] = float('nan')
+  monkeypatch.setattr(sm, 'update', update)
+  monkeypatch.setattr(p.time, 'monotonic', lambda: clock)
+  monkeypatch.setattr(p, 'no_external', lambda: None)
+  if fault in ('recover', 'interrupted'):
+    p.await_model(params, sm, trace)
+    assert ticks == (50 if fault == 'recover' else 100)
+    first = trace[stage]['first_rejected'][key]
+    assert not first['valid'] and not first['updated'] and first['reason'] == 'invalid'
+    assert first['recv_age_ms'] == 6.232 and first['publish_age_ms'] == 179.996
+    assert first['calibration']['observer_inputs']['cameraOdometry']['valid'] is False
+    assert not trace['last_rejected_calibration']['valid'] and trace[stage]['accepted_calibration']['valid']
+    assert trace[stage]['accepted_calibration']['status'] == 'calibrated'
+    assert trace[stage]['calibration_updates'] == 2
+    json.dumps(trace, allow_nan=False)
+  else:
+    match = {'never':'timeout', 'one':'receive_stale', 'duplicate':'advance', 'angles':'angles', 'gear':'P단',
+             'can':'CAN', 'panda':'Panda', 'uncalibrated':'Calibration', 'recalibrating':'Calibration', 'invalid_status':'Calibration'}
+    with pytest.raises(ValueError, match=match.get(fault, 'liveCalibration')):
+      p.await_model(params, sm, trace)
+    assert ticks == {'never':400, 'one':126, 'duplicate':50, 'angles':25}.get(fault, 1)
+
+
+@pytest.mark.parametrize('fault', ['ok', 'eof', 'extra', 'invalid', 'controls', 'stale_camera', 'setup_backlog',
+                                  'calibration_recovered', 'stable_invalid', 'capture_invalid', 'capture_angle'])
 def test_capture_matches_published_main_extra_and_eof(monkeypatch, fault):
   sm = SM()
   camera = Camera()
@@ -536,6 +612,11 @@ def test_capture_matches_published_main_extra_and_eof(monkeypatch, fault):
     if trace['stage'] in ('startup', 'after_setup', 'stable_park'):
       fid = sm['modelV2'].frameId+1
     sm['roadCameraState'].frameId = fid
+    sm.valid['liveCalibration'] = not (
+      (fault == 'calibration_recovered' and trace['stage'] == 'startup' and 'first_rejected' not in trace['startup'])
+      or (fault == 'stable_invalid' and trace['stage'] == 'stable_park') or (fault == 'capture_invalid' and fid == 10))
+    if fault == 'capture_angle' and fid == 10:
+      sm['liveCalibration'].rpyCalib = [0., float('nan'), 0.]
     if fault == 'setup_backlog' and trace['stage'] == 'after_setup' and 'first_rejected' not in trace['after_setup']:
       sm.recv_time['roadCameraState'] -= .000322
       sm.logMonoTime['roadCameraState'] -= 790_674_000
@@ -556,14 +637,19 @@ def test_capture_matches_published_main_extra_and_eof(monkeypatch, fault):
   monkeypatch.setattr(p, 'ram_buffer', lambda *a: raw)
   monkeypatch.setattr(p, 'no_external', lambda: None)
   params = NS(get_bool=lambda k: k == 'IsOnroad')
-  if fault in ('ok', 'setup_backlog'):
+  if fault in ('ok', 'setup_backlog', 'calibration_recovered'):
     record, *_ = p.capture(params, sm, None, trace)
+    if fault == 'calibration_recovered':
+      assert trace['startup']['blocked_polls'] == 1 and trace['startup']['calibration_updates'] == 2
     if fault == 'setup_backlog':
       assert trace['after_setup']['blocked_polls'] == 1 and trace['last_issue']['publish_age_ms'] == 790.674
     assert set(trace['setup_ms']) == {'geometry', 'vision_ipc', 'ram', 'layout'}
     assert record['local_model_advance'] == 25 and trace['matched_camera_frames'] == 24 and any(raw)
     return
-  with pytest.raises(ValueError, match={'controls':'braking', 'invalid':'invalid', 'stale_camera':'publish_stale'}.get(fault, 'alignment')):
+  errors = {'controls':'braking', 'invalid':'invalid', 'stale_camera':'publish_stale',
+            'capture_angle':'angles',
+            'stable_invalid':'liveCalibration: invalid', 'capture_invalid':'liveCalibration: invalid'}
+  with pytest.raises(ValueError, match=errors.get(fault, 'alignment')):
     p.capture(params, sm, None, trace)
   assert not any(raw)
   if fault in ('extra', 'eof'):
@@ -721,7 +807,7 @@ print(json.dumps(dict(status='parked_replayed', receive_to_end_ns=time.monotonic
 
 @pytest.mark.parametrize('fault', ['ok', 'late', 'stale', 'short', 'overlap', 'lost', 'nan', 'signed_zero', 'duplicate', 'disconnect'])
 def test_bulk_shadow_receipt(monkeypatch, fault):
-  slot = bytearray(p.PIXELS+4*p.OUTPUTS)
+  slot = bytearray(p.level5.RAW_SIZE+4*p.OUTPUTS)
   stamps = iter([10, 40, 60 if fault == 'late' else 50])
   monkeypatch.setattr(p, 'time', NS(perf_counter_ns=lambda: next(stamps)))
   monkeypatch.setattr(p.level5, 'bulk_remaining', lambda _: .01)
@@ -730,10 +816,13 @@ def test_bulk_shadow_receipt(monkeypatch, fault):
   pipe = NS(poll=lambda _: fault != 'lost', recv_bytes=lambda _: receipt[:5] if fault == 'short' else receipt,
             send_bytes=lambda data: None)
   observer = p.BulkShadow(slot, pipe, stats)
-  observer.submit(0, bytes(p.level5.RAW_SIZE), 60)
+  observer.prepare(np.zeros((6,128,256), np.uint8))
+  _, packet = observer.submit(0, np.zeros(512, np.float32), 60)
+  assert packet.readonly and packet.obj is slot
   if fault == 'duplicate':
     with pytest.raises(ValueError, match='dispatch'):
-      observer.submit(0, bytes(p.level5.RAW_SIZE), 60)
+      observer.submit(0, np.ones(512, np.float32), 60)
+    assert not any(packet[p.PIXELS+80:])
     return
   if fault == 'disconnect':
     def disconnect(size):
@@ -754,20 +843,32 @@ def test_bulk_shadow_receipt(monkeypatch, fault):
     assert stats['different_values'] == int(fault == 'signed_zero')
 
 
+def test_shared_slot_no_write_on_expired_dispatch():
+  slot = bytearray(p.level5.RAW_SIZE+4*p.OUTPUTS)
+  observer = p.BulkShadow(slot, None, {})
+  planes = np.ones((6,128,256), np.uint8)
+  observer.prepare(planes)
+  with pytest.raises(ValueError, match='already bound'):
+    observer.prepare(planes)
+  with pytest.raises(ValueError, match='deadline'):
+    observer.submit(0, np.ones(512, np.float32), time.perf_counter_ns()-1)
+  assert observer.pending is None and not any(slot)
+
+
 @pytest.mark.parametrize('fault', ['ok', 'feedback', 'offroad'])
 def test_parallel_synthetic_slots(monkeypatch, fault):
   # Stress the real shared slot and pipe, not a simulated clock or hardware speed claim.
   from concurrent.futures import ThreadPoolExecutor
   ctx = p.multiprocessing.get_context('spawn')
-  slot = ctx.RawArray('B', p.PIXELS+4*p.OUTPUTS)
+  slot = ctx.RawArray('B', p.level5.RAW_SIZE+4*p.OUTPUTS)
   sender, worker = ctx.Pipe()
   spec = NS(warped_shape=(2, 6, 128, 256), output_slices={'hidden_state': slice(1064, 1576)})
   inputs = dict(prev_feat=np.zeros((1, 512), np.float32), desire=np.zeros(8, np.float32),
                 traffic_convention=np.zeros((1, 2), np.float32), action_t=np.zeros((1, 2), np.float32))
   planes = np.broadcast_to(np.arange(256, dtype=np.uint8), (6, 128, 256))
-  packets = p.level5.BulkInputs(planes)
   stats = {}
   observer = p.BulkShadow(slot, sender, stats)
+  observer.prepare(planes)
   calls = 0
   def guard():
     if fault == 'offroad' and calls == 2:
@@ -790,8 +891,9 @@ def test_parallel_synthetic_slots(monkeypatch, fault):
       hidden = np.full(512, i, np.float32)
       if i == 1 and fault == 'feedback':
         hidden[511] = -1.
-      _, packet = packets.fill(i, hidden)
-      observer.submit(i, packet, time.perf_counter_ns()+5_000_000_000)
+      image, packet = observer.submit(i, hidden, time.perf_counter_ns()+5_000_000_000)
+      assert image.readonly and packet.readonly and packet.obj is image.obj is slot
+      assert bytes(packet[p.PIXELS:]) == p.level5.bridge_state(p.level5.usb_controls(i, hidden))
       if i == 1 and fault != 'ok':
         with pytest.raises(ValueError, match='input drift' if fault == 'feedback' else 'Offroad lost'):
           task.result(timeout=2)
@@ -821,6 +923,7 @@ def test_parallel_verdict_requires_9001_complete_overlaps_and_recovery():
   proof = dict(profile='18.4', mapped=True, mapped_since_ns=1, interface=3)
   hello = dict(interface=3, elapsed_ns=100, request_wire_bytes=16384, agnos_owner=proof)
   usb = dict(received_sha256=p.level5.RENDERER_BASELINE, transport='ffs_bulk', frames=9001, bulk_hello=hello,
+             wake=dict(clock='absolute_timerfd', samples=9000, expirations=9000, late_before_guard=0),
              ncm_monitor=dict(samples=451, max_gap_ns=1_050_000_000, passed=True), first_ms=35, worst_ms=dict(total=47),
              steady_slot_hz=20, misses=0, skipped=0, service_over_50ms=0)
   row = dict(output_sha256=p.level5.RENDERER_BASELINE, usb=usb, bulk=dict(interface=3, frames=9001),
@@ -840,6 +943,8 @@ def test_parallel_verdict_requires_9001_complete_overlaps_and_recovery():
                        ('clean_exit', False), ('warmup_ns', None), ('peak_policy_ns', 50_000_001)]:
     assert not p.level5.home_verdict(dict(report, parallel_qcom=dict(shadow, **{field: value})))['passed']
   for record, key, bad in [(usb, 'first_ms', 50.000001), (usb, 'skipped', 1), (row['panel20'], 'missed', 1),
+                           (usb, 'wake', None), (usb['wake'], 'samples', 8999), (usb['wake'], 'clock', 'sleep'),
+                           (usb['wake'], 'expirations', 9001), (usb['wake'], 'late_before_guard', 1),
                            (control['recovery'], 'before_237ms', False), (usb['ncm_monitor'], 'passed', False),
                            (report['ncm_preservation'], 'same_listener', False)]:
     original = record[key]

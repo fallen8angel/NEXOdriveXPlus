@@ -241,19 +241,50 @@ def message_issue(sm, k, now):
               recv_age_ms=age(rx), publish_age_ms=age(pub), limit_ms=int(limit*1000))
 
 
+def calibration_evidence(sm, now):
+  # calibrationd checks its own cameraOdometry-polled subscriptions. These are
+  # independent observations from our carState-polled subscriber, never a waiver.
+  data = sm['liveCalibration']
+  inputs = {}
+  for name in ('cameraOdometry', 'carState'):
+    seen = sm.seen.get(name, False)
+    inputs[name] = dict(seen=seen, valid=sm.valid.get(name), updated=sm.updated.get(name),
+                        alive=getattr(sm, 'alive', {}).get(name), freq_ok=getattr(sm, 'freq_ok', {}).get(name),
+                        publish_age_ms=round((round(now*1e9)-sm.logMonoTime[name])/1e6, 3) if seen else None)
+  return dict(status=str(data.calStatus), percent=data.calPerc, valid_blocks=data.validBlocks, valid=sm.valid['liveCalibration'],
+              observer_inputs=inputs)
+
+
 def fresh(sm, now, trace=None, *, admission=False):
-  # Only pre-capture frame streams can resynchronise. Never retry safety failures.
+  # Only the two pre-capture barriers may discard transient publications.
   pending = None
   for k in SERVICES:
     issue = message_issue(sm, k, now)
+    if k == 'liveCalibration' and sm.seen[k]:
+      calibrated = str(sm[k].calStatus) == 'calibrated'
+      if trace is not None and (issue or not calibrated):
+        trace['last_rejected_calibration'] = calibration_evidence(sm, now)
+        if issue:
+          issue['calibration'] = trace['last_rejected_calibration']
+          trace['last_issue'] = issue
+      require(calibrated, 'Calibration required')
+      if not issue:
+        angles = sm[k].rpyCalib
+        require(len(angles) == 3 and all(math.isfinite(v) for v in angles), 'Missing calibration angles')
     if issue:
       if trace is not None:
         trace['last_issue'] = issue
         if k in FRAME_SERVICES:
           issue.update(frame=sm[k].frameId if sm.seen[k] else None, calibration=str(sm['liveCalibration'].calStatus))
-          if admission:
-            trace[trace['stage']].setdefault('first_rejected', {}).setdefault(k, issue)
-      require(admission and k in FRAME_SERVICES and issue['reason'] != 'clock', f"{k}: {issue['reason']}")
+        if admission:
+          trace[trace['stage']].setdefault('first_rejected', {}).setdefault(k, issue)
+      retry = k in FRAME_SERVICES and issue['reason'] != 'clock'
+      if k == 'liveCalibration':
+        # Only an in-date, already calibrated but invalid envelope may be
+        # discarded. No old calibration or invalid angles can authorise capture.
+        retry = (issue['reason'] == 'invalid' and 0 <= now-sm.recv_time[k] <= 1.
+                 and sm.logMonoTime[k] > 0 and 0 <= round(now*1e9)-sm.logMonoTime[k] <= 1_000_000_000)
+      require(admission and retry, f"{k}: {issue['reason']}")
       pending = issue
   require(model_state(sm, True), 'Expected ignition, local modeld and inactive Panda controls')
   cs, sd, controls = (sm[k] for k in park.SERVICES)
@@ -262,7 +293,6 @@ def fresh(sm, now, trace=None, *, admission=False):
   cc = sm['carControl']
   require(cs.canValid is True and sd.active is False and cc.enabled is False and cc.latActive is False
           and cc.longActive is False, 'CAN, steering or braking guard')
-  require(str(sm['liveCalibration'].calStatus) == 'calibrated', 'Calibration required')
   return pending
 
 
@@ -289,28 +319,39 @@ def await_model(params, sm, trace):
   start = time.monotonic()
   previous = {}
   counters = {'modelV2': 'new_frames', 'roadCameraState': 'camera_frames'}
-  stats = dict(new_frames=0, camera_frames=0, blocked_polls=0)
+  stats = dict(new_frames=0, camera_frames=0, calibration_updates=0, blocked_polls=0)
   trace[trace['stage']] = stats
+  barrier = round(start*1e9)
+  last_calibration = None
   while True:
     issue = parked(params, sm, 30, trace, admission=True)
     elapsed = time.monotonic()-start
     stats['elapsed_ms'] = round(elapsed*1000, 3)
-    require(elapsed < 4, 'Camera/modelV2 admission timeout')
+    require(elapsed < 4, 'Camera/modelV2/liveCalibration admission timeout')
     if issue:
       stats['blocked_polls'] += 1
       previous.clear()
-      stats['new_frames'] = stats['camera_frames'] = 0
+      stats['new_frames'] = stats['camera_frames'] = stats['calibration_updates'] = 0
+      last_calibration = None
+      barrier = round((start+elapsed)*1e9)
       continue
+    if sm.updated['liveCalibration']:
+      stamp = sm.logMonoTime['liveCalibration']
+      require(last_calibration is None or stamp > last_calibration, 'liveCalibration did not advance')
+      if stamp > barrier:
+        last_calibration = stamp
+        stats['calibration_updates'] = min(2, stats['calibration_updates']+1)
     for k, counter in counters.items():
       if not sm.updated[k]:
         continue
       stamp, fid = sm.logMonoTime[k], sm[k].frameId
       if k in previous:
         require(stamp > previous[k][0] and fid > previous[k][1], f'{k} did not advance')
-      if stamp > round(start*1e9):
+      if stamp > barrier:
         previous[k] = stamp, fid
         stats[counter] = min(2, stats[counter]+1)
-    if stats['new_frames'] == stats['camera_frames'] == 2:
+    if stats['new_frames'] == stats['camera_frames'] == stats['calibration_updates'] == 2:
+      stats['accepted_calibration'] = calibration_evidence(sm, time.monotonic())
       return
 
 
@@ -597,7 +638,7 @@ def bench_qcom_worker(parent, slot, pipe):
 
 def bench_qcom_loop(slot, pipe, spec, jits, args, inputs, tensor):
   pixels = np.frombuffer(slot, np.uint8, PIXELS).reshape(spec.warped_shape)
-  output = np.frombuffer(slot, '<f4', OUTPUTS, offset=PIXELS)
+  output = np.frombuffer(slot, '<f4', OUTPUTS, offset=level5.RAW_SIZE)
   idle = time.monotonic()+1600
   for i in range(9001):
     while not pipe.poll(.1):
@@ -626,13 +667,22 @@ class BulkShadow:
   """One synthetic input slot. Both outputs must finish inside the same Bulk frame budget."""
   def __init__(self, slot, pipe, stats):
     self.slot, self.pipe, self.stats = memoryview(slot).cast('B'), pipe, stats
+    require(len(self.slot) == level5.RAW_SIZE+4*OUTPUTS and PIXELS == level5.IMAGE_SIZE, 'Invalid QCOM slot')
+    self.inputs = None
     self.pending = None
     stats.update(frames=0, overlaps=0, different_values=0, peak_policy_ns=0, peak_wait_ns=0)
 
-  def submit(self, i, packet, until):
-    require(self.pending is None and i == self.stats['frames'] and 0 <= i < 9001 and
-            len(packet) == level5.RAW_SIZE, 'Invalid QCOM dispatch')
-    self.slot[:PIXELS] = packet[:PIXELS]
+  def prepare(self, planes):
+    require(self.inputs is None, 'QCOM slot already bound')
+    self.inputs = level5.BulkInputs(planes, shared=self.slot[:level5.RAW_SIZE])
+
+  def submit(self, i, hidden, until):
+    require(self.inputs is not None and self.pending is None and i == self.stats['frames'] and 0 <= i < 9001,
+            'Invalid QCOM dispatch')
+    # Fill once after the sender guard. The worker writes only past the wire
+    # packet. Never reuse it until both the Bulk reply and QCOM receipt match.
+    level5.bulk_remaining(until)
+    image, packet = self.inputs.fill(i, hidden)
     sent = time.perf_counter_ns()
     level5.bulk_remaining(until)
     self.pending = i, sent, until
@@ -640,6 +690,7 @@ class BulkShadow:
       self.pipe.send_bytes(struct.pack('<I', i)+bytes(packet[PIXELS:PIXELS+80]))
     except (EOFError, OSError) as exc:
       raise ValueError(f'QCOM worker unavailable at {i}') from exc
+    return image, packet
 
   def compare(self, values, timing):
     i, sent, until = self.pending
@@ -655,7 +706,7 @@ class BulkShadow:
     now = time.perf_counter_ns()
     require(i == frame and sent <= started < finished <= now < until and sent <= entered < received <= waiting,
             f'Invalid QCOM receipt at {i}')
-    local = np.frombuffer(self.slot, '<u4', OUTPUTS, offset=PIXELS)
+    local = np.frombuffer(self.slot, '<u4', OUTPUTS, offset=level5.RAW_SIZE)
     require(values.shape == (OUTPUTS,) and values.dtype == np.float32 and np.isfinite(values).all(), 'Invalid Bulk output')
     changed = int(np.count_nonzero(local != values.view(np.uint32)))
     stats = self.stats
@@ -678,7 +729,7 @@ def bench_qcom(stats):
   require(not Params().get_bool('NexoJetsonUsb'), 'Local model required')
   ctx = multiprocessing.get_context('spawn')
   with shadow_lock():
-    slot = ram_buffer(ctx, PIXELS+4*OUTPUTS)
+    slot = ram_buffer(ctx, level5.RAW_SIZE+4*OUTPUTS)
     parent, worker = ctx.Pipe()
     with parent, worker:
       child = ctx.Process(target=bench_qcom_worker, args=(os.getpid(), slot, worker))
@@ -957,7 +1008,7 @@ def main():
       try:
         from openpilot.cereal import messaging
         from openpilot.common.params import Params
-        observe(report, batch, ctx, Params(), messaging.SubMaster(list(SERVICES), poll='carState'))
+        observe(report, batch, ctx, Params(), messaging.SubMaster([*SERVICES, 'cameraOdometry'], poll='carState'))
       finally:
         np.frombuffer(batch, np.uint8).fill(0)
   except (Exception, KeyboardInterrupt) as exc:

@@ -5172,6 +5172,10 @@ def home_verdict(report):
                            and report.get('prime_bytes_per_lane') == sum(HOME_PRIMES))
   if report.get('parallel_qcom_requested') or 'parallel_qcom' in report:
     q = report.get('parallel_qcom', {})
+    wake = usb.get('wake')
+    checks['parallel_clock'] = (type(wake) is dict and wake.get('clock') == 'absolute_timerfd'
+                                and all(type(wake.get(k)) is int and wake[k] == n for k, n in
+                                        (('samples', 9000), ('expirations', 9000), ('late_before_guard', 0))))
     checks['parallel_qcom'] = (report.get('parallel_qcom_requested') is True and report.get('agnos_owner_required') is True
                                and report.get('ai_path_measured') == 'ffs_bulk' and checks.get('ncm_during_bulk') is True
                                and type(q) is dict and q.get('clean_exit') is True
@@ -6727,8 +6731,8 @@ class PanelFrames:
 
 
 class BulkInputs:
-  """Comma only. Bind two packet destinations and wrap the fixed source, never cache an input frame."""
-  def __init__(self, planes):
+  """Bind packet destinations once. A shared slot belongs to one strictly serial request at a time."""
+  def __init__(self, planes, *, shared=None):
     import numpy as np
     require(planes.shape == (6, 128, 256) and planes.dtype == np.uint8, 'Invalid bulk fixture')
     horizontal = np.concatenate((planes, planes), axis=2)
@@ -6738,14 +6742,15 @@ class BulkInputs:
     self.views = tuple((horizontal[..., 256-x:512-x], vertical[:, x%128:x%128+128]) for x in range(256))
     self.controls = np.empty(524, np.float32)
     self.slots = []
-    for _ in range(2):
-      packet = memoryview(bytearray(RAW_SIZE))
+    for packet in ((shared,) if shared is not None else (memoryview(bytearray(RAW_SIZE)) for _ in range(2))):
+      require(not packet.readonly and packet.format == 'B' and packet.ndim == 1
+              and packet.c_contiguous and len(packet) == RAW_SIZE, 'Invalid bulk destination')
       pixels = packet[:IMAGE_SIZE]
       a, b = np.frombuffer(pixels, np.uint8).reshape(2, 6, 128, 256)
       self.slots.append((a, b, packet[IMAGE_SIZE:], pixels.toreadonly(), packet.toreadonly()))
 
   def fill(self, i, hidden):
-    a, b, state, pixels, packet = self.slots[i % 2]
+    a, b, state, pixels, packet = self.slots[i % len(self.slots)]
     left, right = self.views[i % 256]
     # Fill both views and all recurrent bytes after this slot's fresh Offroad check.
     a[:] = left
@@ -7093,7 +7098,7 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           progress('dispatch', entered)
           require(not stop.is_set() and entered < deadline, 'Abandoned bulk session')
           deadline = until
-          transfer.stage = roundtrip.stage = 'write'
+          progress('write', entered)
           write_queue = home_runqueue_ns(fd) if fd is not None else None
           write_cpu = time.thread_time_ns()
           if hasattr(stream, 'frame_until'):
@@ -7105,20 +7110,20 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           read_queue = home_runqueue_ns(fd) if fd is not None else None
           transfer.after_write_ns = 0
           if after_write is not None:
-            transfer.stage = roundtrip.stage = 'image_digest'
+            progress('image_digest', written)
             require(not stop.is_set(), 'Abandoned bulk session')
             bulk_remaining(until)
             after_write()
             transfer.after_write_ns = time.perf_counter_ns()-written
           require(not stop.is_set(), 'Abandoned bulk session')
           timeout = bulk_remaining(until)
-          transfer.stage = roundtrip.stage = 'read'
+          progress('read', time.perf_counter_ns())
           reply = usb_receive(stream, secret, Msg.INFER_RESP, seq, 5164, timeout=timeout)
           received = time.perf_counter_ns()
           finish_cpu = time.thread_time_ns()
           finish_queue = home_runqueue_ns(fd) if fd is not None else None
           bulk_remaining(until)
-          transfer.stage = roundtrip.stage = 'verify'
+          progress('verify', received)
           transfer.timing = (entered, written, received, write_cpu, read_cpu, finish_cpu, write_queue, read_queue, finish_queue)
           return reply
 
@@ -7307,6 +7312,51 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
   return outputs
 
 
+@contextmanager
+def bulk_clock(enabled, period):
+  """Arm one absolute periodic wake for the detached parallel sender. No priority or system timer changes."""
+  if not enabled:
+    yield None
+    return
+  import ctypes
+  # Comma 4 uses 64-bit Linux and Python 3.12 (before os.timerfd_create).
+  libc = ctypes.CDLL(None, use_errno=True)
+  require(sys.platform == 'linux' and ctypes.sizeof(ctypes.c_long) == 8
+          and time.get_clock_info('perf_counter').implementation == 'clock_gettime(CLOCK_MONOTONIC)',
+          'Bulk cadence needs a monotonic clock')
+  create, settime = libc.timerfd_create, libc.timerfd_settime
+  create.argtypes = [ctypes.c_int, ctypes.c_int]
+  settime.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+  fd = create(time.CLOCK_MONOTONIC, os.O_CLOEXEC | os.O_NONBLOCK)
+  if fd < 0:
+    raise OSError(ctypes.get_errno(), 'Bulk timer unavailable')
+  tick = None
+  def wait(target):
+    nonlocal tick
+    if tick is None:
+      # struct itimerspec = interval, initial expiration. TFD_TIMER_ABSTIME = 1.
+      spec = (ctypes.c_long * 4)(*divmod(period, 10**9), *divmod(target, 10**9))
+      if settime(fd, 1, ctypes.byref(spec), None) != 0:
+        raise OSError(ctypes.get_errno(), 'Bulk timer arm failed')
+      tick = target-period
+    require(tick < target and (target-tick) % period == 0, 'Bulk release sequence changed')
+    until = target+OUTAGE_MS*1_000_000
+    expirations = 0
+    while tick < target:
+      require(select.select([fd], [], [], bulk_remaining(until))[0], 'Bulk wake timeout')
+      raw = os.read(fd, 8)
+      n = int.from_bytes(raw, sys.byteorder)
+      require(len(raw) == 8 and n > 0, 'Invalid Bulk timer receipt')
+      tick += n*period
+      expirations += n
+    require(target <= tick <= time.perf_counter_ns(), 'Early Bulk wake')
+    return expirations
+  try:
+    yield wait
+  finally:
+    os.close(fd)
+
+
 def bulk_stream(control, secret, planes, check, reference, journal, *, shadow=None):
   import numpy as np
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
@@ -7314,7 +7364,10 @@ def bulk_stream(control, secret, planes, check, reference, journal, *, shadow=No
   require(len(reference) == count+1, 'Missing bulk references')
   zero = np.zeros(524, np.float32)
   warm = bytes(IMAGE_SIZE) + bridge_state(zero)
-  inputs = BulkInputs(planes)
+  if shadow is None:
+    inputs = BulkInputs(planes)
+  else:
+    shadow.prepare(planes)
   images, results = hashlib.sha256(), hashlib.sha256()
   resets = []
   period = 50_000_000
@@ -7323,6 +7376,10 @@ def bulk_stream(control, secret, planes, check, reference, journal, *, shadow=No
   require(usb_receive(control, secret, Msg.HELLO_RESP, 0, 6, timeout=2) == b'bulk-1', 'Missing bulk ready')
 
   def replay(exchange, queue_fd):
+    with bulk_clock(shadow is not None, period) as wait:
+      return timed_replay(exchange, queue_fd, wait)
+
+  def timed_replay(exchange, queue_fd, wait):
     hidden = zero[12:]
     request_sample = getattr(check, 'request_sample', None)
     worker = home_sender_status()
@@ -7340,19 +7397,43 @@ def bulk_stream(control, secret, planes, check, reference, journal, *, shadow=No
 
     first = worst = None
     missed = skipped = slow = 0
+    wake = dict(clock='absolute_timerfd' if wait else 'sleep', samples=0, late_before_guard=0,
+                queue_samples=0, max_queue_ns=0, expirations=0, worst=None)
+    journal['wake'] = wake
     for i in range(-PANEL_WARMUPS, count+1):
       seq = i + PANEL_WARMUPS + 1
+      journal.update(phase='bulk', frame=i, completed=max(0, i), matched=max(0, i), misses=missed, skipped=skipped,
+                     wake_ns=None, guard_ns=None, pack_ns=None)
+      wait_queue = None
       if i <= 0:
         wait_entry = released = time.perf_counter_ns()
       else:
-        # No intermediate wake-up. Keep the original absolute release and count
-        # the entire oversleep against this frame, even after a skipped slot.
+        # Never move the release forward to the wake time, even on overrun.
+        wait_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
         wait_entry = time.perf_counter_ns()
         exchange.progress('wait', wait_entry)
-        home_wait(released)
+        if wait is None:
+          home_wait(released)
+        else:
+          wake['expirations'] += wait(released)
       awake = time.perf_counter_ns()
+      until = released + OUTAGE_MS*1_000_000
+      journal['wake_ns'] = awake-released
+      bulk_remaining(until)
       exchange.progress('guard', awake)
       guard_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
+      if i > 0:
+        delay = awake-released
+        queue = None
+        if wait_queue is not None and guard_queue is not None and guard_queue >= wait_queue:
+          queue = guard_queue-wait_queue
+          wake['queue_samples'] += 1
+          wake['max_queue_ns'] = max(wake['max_queue_ns'], queue)
+        wake['samples'] += 1
+        wake['late_before_guard'] += int(delay >= period)
+        if wake['worst'] is None or delay > wake['worst']['wake_ns']:
+          wake['worst'] = dict(frame=i, wake_ns=delay, entry_late_ns=max(0, wait_entry-released),
+                               resume_late_ns=awake-max(wait_entry, released), wait_queue_ns=queue)
       cpu = time.thread_time_ns()
       check()
       guard_cpu = time.thread_time_ns()-cpu
@@ -7360,18 +7441,16 @@ def bulk_stream(control, secret, planes, check, reference, journal, *, shadow=No
       exchange.progress('pack', checked)
       pack_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       cpu = time.thread_time_ns()
-      until = released + OUTAGE_MS*1_000_000
-      journal.update(phase='bulk', frame=i, completed=max(0, i), matched=max(0, i), misses=missed, skipped=skipped,
-                     wake_ns=awake-released, guard_ns=checked-awake)
+      journal['guard_ns'] = checked-awake
+      bulk_remaining(until)
       if i >= 0:
-        image, packet = inputs.fill(i, hidden)
-        if shadow is not None:
-          shadow.submit(i, packet, until)
+        image, packet = inputs.fill(i, hidden) if shadow is None else shadow.submit(i, hidden, until)
       else:
         packet = warm
       pack_cpu = time.thread_time_ns()-cpu
       send_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       sent = time.perf_counter_ns()
+      journal['pack_ns'] = sent-checked
       try:
         reply = exchange(seq, packet, until, after_write if i >= 0 else None)
       except Exception:
@@ -7389,7 +7468,9 @@ def bulk_stream(control, secret, planes, check, reference, journal, *, shadow=No
       require(home_output_token(i, raw) == reference[i], f'Original output drift at frame {i}')
       if shadow is not None:
         # The independent local output, comparison and any wait count against this same frame.
+        exchange.progress('qcom_compare', time.perf_counter_ns())
         shadow.compare(values, exchange.timing)
+        exchange.progress('verify', time.perf_counter_ns())
       results.update(raw)
       if i == min(6000, count):
         prefix = results.hexdigest()
@@ -7434,7 +7515,7 @@ def bulk_stream(control, secret, planes, check, reference, journal, *, shadow=No
         print(f'NEXO Bulk {i}/{count} misses={missed} skipped={skipped}', file=sys.stderr, flush=True)
     journal.update(phase='bulk_digest', completed=count+1, matched=count+1, misses=missed, skipped=skipped)
     require(exchange(seq+1, results.digest(), end+OUTAGE_MS*1_000_000) == images.digest(), 'Unconfirmed bulk images')
-    return dict(transport='ffs_bulk', frames=count+1, endpoint_worker=worker,
+    return dict(transport='ffs_bulk', frames=count+1, endpoint_worker=worker, wake=wake,
                 first_ms=first['total_ns']*1e-6, first_missed=first['total_ns'] > period,
                 misses=missed, skipped=skipped, service_over_50ms=slow, steady_elapsed_s=(end-started)*1e-9,
                 steady_slot_hz=round(20*count/(count+skipped), 4), worst_ms=dict(total=worst['total_ns']*1e-6),
@@ -7445,9 +7526,9 @@ def bulk_stream(control, secret, planes, check, reference, journal, *, shadow=No
   with bulk_io(HOME_BULK, secret) as exchange:
     try:
       result = exchange.run(replay, until)
-    except TimeoutError:
+    except Exception:
       # A wedged syscall cannot update its own journal before the watchdog fires.
-      journal.update(io_stage=exchange.stage, exchange_ns=time.perf_counter_ns()-exchange.started_ns)
+      journal.update(io_stage=exchange.stage, stage_elapsed_ns=time.perf_counter_ns()-exchange.started_ns)
       raise
   check()
   return result
@@ -7463,6 +7544,20 @@ def verify_bulk(row, data, control, count):
     require(digest == control[name] == data[source] and isinstance(digest, str) and len(digest) == 64
             and all(c in '0123456789abcdef' for c in digest), 'Changed bulk digest')
   first, worst = data['trace']['first'], data['trace']['worst']
+  if 'wake' in data:
+    wake = data['wake']
+    peak = wake['worst']
+    require(all(type(wake[k]) is int and wake[k] >= 0 for k in
+                ('samples', 'late_before_guard', 'queue_samples', 'max_queue_ns', 'expirations'))
+            and wake['samples'] == count and wake['queue_samples'] <= count and wake['late_before_guard'] <= data['misses']
+            and ((wake['clock'] == 'absolute_timerfd' and count <= wake['expirations'] <= count+data['skipped'])
+                 or (wake['clock'] == 'sleep' and wake['expirations'] == 0))
+            and all(type(peak[k]) is int and peak[k] >= 0 for k in ('frame', 'wake_ns', 'entry_late_ns', 'resume_late_ns'))
+            and 1 <= peak['frame'] <= count and peak['wake_ns'] == peak['entry_late_ns']+peak['resume_late_ns']
+            and worst['wake_ns'] <= peak['wake_ns'] <= worst['total_ns']
+            and bool(wake['late_before_guard']) == (peak['wake_ns'] >= 50_000_000)
+            and (peak['wait_queue_ns'] is None or (type(peak['wait_queue_ns']) is int and wake['queue_samples'] > 0
+                 and 0 <= peak['wait_queue_ns'] <= wake['max_queue_ns'])), 'Invalid bulk wake evidence')
   for rec in (first, worst):
     require(all(type(v) is int and v >= 0 for v in rec.values()) and 0 < rec['service_ns'] <= rec['exchange_ns']
             and rec['total_ns'] == sum(rec[k] for k in ('wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns'))
