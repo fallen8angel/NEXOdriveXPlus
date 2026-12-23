@@ -273,7 +273,7 @@ def test_unusable_bulk_session_never_retries(monkeypatch, fault):
 
 @pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch',
                                    'partial', 'wake', 'verify', 'overlap', 'auth', 'send_sum', 'late', 'queue',
-                                   'samples', 'expirations', 'resume', 'clock', 'early'])
+                                   'samples', 'expirations', 'resume', 'clock', 'early', 'read_cost', 'first_read', 'fixture', 'over_release'])
 def test_bulk_evidence_cannot_mask_misses(fault):
   def event(i):
     return dict(frame=i, wake_ns=100, guard_ns=100, pack_ns=100, exchange_ns=9_999_700, service_ns=1_000_000, total_ns=10_000_000,
@@ -334,6 +334,11 @@ def test_bulk_evidence_cannot_mask_misses(fault):
     data['trace']['worst']['final_wake_late_ns'] = 100
   if fault == 'stage':
     data['trace']['worst']['wake_ns'] = 200
+  if fault in ('fixture', 'over_release'):
+    data['fixture_staging'] = dict(frames=9001 if fault == 'fixture' else 50, max_ns=300, over_release=51)
+  if fault in ('read_cost', 'first_read'):
+    data['trace']['worst'].update(read_calls=1, readv_ns=9_499_001 if fault == 'read_cost' else 0,
+                                  after_first_read_ns=9_499_001 if fault == 'first_read' else 0)
   with pytest.raises(ValueError):
     bench.verify_bulk(path, data, control, 9000)
 
@@ -343,10 +348,65 @@ class HostStream(UsbBulkTransport):
 
   def _read_into(self, dest, timeout):
     self.handle.settimeout(timeout)
-    return self.handle.recv_into(dest)
+    return self.handle.recv_into(dest, self._clamp_read(dest))
 
   def _write(self, bufs):
     return self.handle.sendmsg(bufs)
+
+
+@pytest.mark.parametrize('fault', ['ok', 'fragment', 'truncated', 'tag', 'sequence', 'length', 'layout', 'expired'])
+def test_fixed_bulk_request_keeps_auth_and_deadline(monkeypatch, fault):
+  key, packet, frame = bytes(32), bytes(range(256))*(bench.RAW_SIZE//256)+bytes(bench.RAW_SIZE%256), bytearray()
+  def write(fd, bufs):
+    frame.extend(b''.join(bufs))
+    return len(frame)
+  monkeypatch.setattr(bench.os, 'writev', write)
+  bench.usb_send(bench.bulk_ffs(1, 2), key, wire.Msg.INFER_REQ, 7, packet)
+  assert len(frame) == 409600
+  now = 0
+  class Reader(HostStream):
+    def __init__(self):
+      super().__init__(None)
+      self.calls = []
+      self.pos = 0
+
+    def _read_into(self, dest, timeout):
+      nonlocal now
+      assert 0 < timeout <= .25
+      n = self._clamp_read(dest)
+      self.calls.append(n)
+      if fault == 'expired':
+        now += 260_000_000
+      if fault == 'fragment':
+        n = min(n, 16384)
+      if self.pos >= len(frame):
+        raise EOFError
+      n = min(n, len(frame)-self.pos)
+      dest[:n] = frame[self.pos:self.pos+n]
+      self.pos += n
+      return n
+  reader = Reader()
+  if fault == 'ok':
+    old = Reader()
+    assert bench.usb_receive(old, key, wire.Msg.INFER_REQ, 7, bench.RAW_SIZE, timeout=.25) == packet
+    assert old.calls == [1024, 262144, 146432]
+  if fault == 'expired':
+    monkeypatch.setattr(bench.time, 'perf_counter_ns', lambda: now)
+  if fault == 'truncated':
+    del frame[-1024:]
+  if fault == 'length':
+    frame[:wire.HEADER_SIZE] = wire.pack_header(wire.Msg.INFER_REQ, 7, len(frame)+8192)
+  if fault == 'tag':
+    frame[wire.HEADER_SIZE] ^= 1
+  if fault == 'layout':
+    reader.read_chunk = 4096
+  if fault in ('ok', 'fragment'):
+    assert bench.bulk_request(reader, key, 7) == packet and not reader.rx.available
+    assert reader.calls == [262144, 147456] if fault == 'ok' else len(reader.calls) == 25
+  else:
+    with pytest.raises(EOFError if fault == 'truncated' else ValueError):
+      bench.bulk_request(reader, key, 8 if fault == 'sequence' else 7)
+    assert reader.calls == ([] if fault == 'layout' else [262144, 147456, 1024] if fault == 'truncated' else [262144, 147456])
 
 
 class Control(StreamTransport):
@@ -381,19 +441,21 @@ def test_bulk_cadence_counts_expirations_and_rejects_drift():
       wait(target+1)
 
 
-@pytest.mark.parametrize('fault', ['timeout', 'zero', 'short', 'expired'])
+@pytest.mark.parametrize('fault', ['timeout', 'zero', 'short', 'expired', 'future'])
 def test_bulk_cadence_closes_on_failure(monkeypatch, fault):
   import os
   fds = []
-  def poll(readers, writers, errors, timeout):
-    fds.extend(readers)
-    return ([] if fault == 'timeout' else readers), [], []
-  monkeypatch.setattr(bench.select, 'select', poll)
-  monkeypatch.setattr(bench, 'os', SimpleNamespace(O_CLOEXEC=os.O_CLOEXEC, O_NONBLOCK=os.O_NONBLOCK, close=os.close,
-                                                  read=lambda fd, size: bytes(size-int(fault == 'short'))))
-  with pytest.raises(ValueError, match='receipt|wake timeout|deadline'), bench.bulk_clock(True, 50_000_000) as wait:
-    wait(time.perf_counter_ns()-(300_000_000 if fault == 'expired' else 0))
-  assert len(fds) == int(fault != 'expired')
+  now = time.perf_counter_ns()
+  def read(fd, size):
+    fds.append(fd)
+    if fault == 'timeout':
+      monkeypatch.setattr(bench.time, 'perf_counter_ns', lambda: now+250_000_000)
+      return (1).to_bytes(8, sys.byteorder)
+    return bytes(size-int(fault == 'short'))
+  monkeypatch.setattr(bench, 'os', SimpleNamespace(O_CLOEXEC=os.O_CLOEXEC, close=os.close, read=read))
+  with pytest.raises(ValueError, match='receipt|too far|deadline'), bench.bulk_clock(True, 50_000_000) as wait:
+    wait(now+{'expired': -300_000_000, 'future': 500_000_000}.get(fault, 0))
+  assert len(fds) == int(fault not in ('expired', 'future'))
   for fd in fds:
     with pytest.raises(OSError):
       os.fstat(fd)
@@ -513,9 +575,15 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_fram
     assert wake['worst']['wake_ns'] == wake['worst']['entry_late_ns'] + wake['worst']['resume_late_ns']
     assert wake['clock'] == ('absolute_timerfd' if shadow else 'sleep')
     assert (6 <= wake['expirations'] <= 5+data['skipped']) if shadow else wake['expirations'] == 0
-    assert len(checks) == 18 and triggers == [13]  # setup, 10 resets, frames 0 and 1
+    staged = data['fixture_staging']['frames']
+    assert 0 <= staged <= 5 and (shadow is not None or staged == 0)
+    assert len(checks) == 18+staged and triggers in ([13], [14])
+    if staged in (0, 5):
+      assert triggers == [13+int(staged == 5)]
     for rec in data['trace'].values():
       assert 0 < rec['auth_ns']+rec['writev_ns'] <= rec['write_ns']
+      assert 1 <= rec['read_calls'] and 0 < rec['readv_ns'] <= rec['read_ns']
+      assert 0 < rec['after_first_read_ns'] <= rec['read_ns']
     assert 0 < data['trace']['first']['post_write_ns'] <= data['trace']['first']['read_ns']
     assert {name for name, _ in stages} == {'usb_send', 'bridge_values', 'home_output_token'}
     owners = {tid for _, tid in stages}
@@ -1056,6 +1124,37 @@ def test_sim_display_shortens_only_optional_drain(monkeypatch, mode):
   assert writes == [(panel._build_h264_chunk_payload(raw, is_last=True), usb.USB_FRAME_TIMEOUT_MS)]
   panel._drain_input(1, 2)
   assert reads[-1] == 2
+
+
+@pytest.mark.parametrize('prefix', [0, 16])
+def test_bulk_watchdog_distinguishes_waiting_for_first_and_remaining_bytes(monkeypatch, prefix):
+  release, closed = threading.Event(), threading.Event()
+  def read(fd, bufs):
+    nonlocal delivered
+    if prefix and not delivered:
+      delivered = True
+      bufs[0][:prefix] = bytes(prefix)
+      return prefix
+    release.wait(2)
+    return 0
+  delivered = False
+  monkeypatch.setattr(bench, 'os', SimpleNamespace(readv=read, writev=lambda fd, bufs: sum(b.nbytes for b in bufs),
+                                                  pread=bench.os.pread))
+  @contextmanager
+  def opener(ids):
+    try:
+      yield bench.bulk_ffs(1, 2)
+    finally:
+      closed.set()
+  try:
+    with pytest.raises(TimeoutError), bench.bulk_io((1, 1), bytes(32), opener) as exchange:
+      exchange(1, b'frame', time.perf_counter_ns()+150_000_000)
+    progress = exchange.read_status()
+    assert progress['completed_calls'] == int(bool(prefix)) and progress['received_bytes'] == prefix
+    assert progress['pending_readv_ns'] > 0
+  finally:
+    release.set()
+  assert closed.wait(1)
 
 
 def test_bulk_stalled_post_write_never_reaches_read():

@@ -29,7 +29,7 @@ class SM(dict):
                      deviceState=NS(started=True),
                      pandaStates=[NS(pandaType='redPanda', controlsAllowed=False, ignitionLine=True, ignitionCan=False)],
                      liveCalibration=NS(calStatus='calibrated', calPerc=100, validBlocks=5, rpyCalib=[0., 0., 0.]),
-                     modelV2=NS(frameId=400), roadCameraState=NS(frameId=401))
+                     modelV2=NS(frameId=400), roadCameraState=NS(frameId=401), cameraOdometry=NS(frameId=400))
     self.recv_time = dict.fromkeys(p.SERVICES, 2.)
     self.logMonoTime = dict.fromkeys(p.SERVICES, 2_000_000_000)
     self.seen = dict.fromkeys(p.SERVICES, True)
@@ -595,6 +595,74 @@ def test_calibration_barrier(monkeypatch, stage, fault):
     assert ticks == {'never':400, 'one':126, 'duplicate':50, 'angles':25}.get(fault, 1)
 
 
+@pytest.mark.parametrize('fault', ['recover', 'silent', 'drive', 'partial', 'after_setup', 'uncalibrated', 'stale', 'second_gear',
+                                  'frozen_road', 'old_road'])
+def test_missing_model_outputs(monkeypatch, fault):
+  observed, trace, ticks = [], {}, 0
+  params = NS(get_bool=lambda k: k == 'IsOnroad')
+  def subscriber():
+    sm = SM()
+    sm.seen.update(dict.fromkeys(p.OBSERVED, False))
+    sm['wideRoadCameraState'] = NS(frameId=12)
+    sm.seen['wideRoadCameraState'] = True
+    sm.seen['drivingModelData'] = fault == 'partial'
+    sm['liveCalibration'].validBlocks = 50
+    sm.seen['modelV2'] = sm.valid['liveCalibration'] = bool(observed) and fault != 'silent'
+    if fault == 'uncalibrated':
+      sm['liveCalibration'].calStatus = 'uncalibrated'
+    def update(wait):
+      nonlocal ticks
+      ticks += 1
+      assert wait == 30 and ticks < 804
+      now = 2+ticks/100
+      sm['managerState'].processes[0].pid = 15 if ticks < 123 else 17
+      for k in sm.seen:
+        sm.recv_time[k], sm.logMonoTime[k] = now, round(now*1e9)
+        sm.valid.setdefault(k, True)
+        sm.updated[k] = sm.seen[k]
+      if not sm.valid['liveCalibration']:
+        sm.logMonoTime['liveCalibration'] -= 1_000_000_001 if fault == 'stale' else 165_336_000
+      for k in (*p.FRAME_SERVICES, 'wideRoadCameraState'):
+        sm[k].frameId += int(k != 'roadCameraState' or fault != 'frozen_road')
+      if fault == 'old_road':
+        sm.logMonoTime['roadCameraState'] -= 207_830_000
+      if (fault == 'drive' and ticks == 401) or (fault == 'second_gear' and ticks == 402):
+        sm['carState'].gearShifter = 'drive'
+    sm.update = update
+    return sm
+  def capture(params, sm, ctx, trace):
+    observed.append(sm)
+    trace['stage'] = 'after_setup' if fault == 'after_setup' else 'startup'
+    p.await_model(params, sm, trace)
+    return 'accepted'
+  monkeypatch.setattr(p, 'park_observer', subscriber)
+  monkeypatch.setattr(p, 'capture', capture)
+  monkeypatch.setattr(p, 'no_external', lambda: None)
+  monkeypatch.setattr(p.time, 'monotonic', lambda: 2+ticks/100)
+  if fault == 'recover':
+    result, final = p.capture_once_or_resubscribe(params, subscriber(), None, trace)
+    assert result == 'accepted' and final is observed[1] and trace['startup']['calibration_updates'] == 2
+  else:
+    expected = {'silent':'No modelV2', 'drive':'P단', 'second_gear':'P단', 'uncalibrated':'Calibration', 'stale':'liveCalibration'}
+    with pytest.raises((p.MissingModelOutputs, ValueError), match=expected.get(fault, 'admission timeout')):
+      p.capture_once_or_resubscribe(params, subscriber(), None, trace)
+  json.dumps(trace, allow_nan=False)
+  assert len(observed) == (2 if fault in ('silent', 'second_gear', 'recover') else 1)
+  if fault == 'frozen_road':
+    assert not trace['startup']['road_advanced'] and trace['startup']['publishers']['roadCameraState']['non_advancing'] == 399
+  if fault == 'old_road':
+    assert trace['startup']['first_rejected']['roadCameraState']['publish_age_ms'] == 207.83
+  if len(observed) == 2:
+    assert observed[0] is not observed[1] and trace['resubscribed']
+    first = trace['first_startup']
+    assert first['road_advanced'] and first['new_frames'] == first['camera_frames'] == 0
+    assert first['publishers']['wideRoadCameraState']['updates'] == 400
+    assert first['processes']['modeld'] == dict(first_pid=15, pid=17, changes=1, running=True, expected=True)
+    assert first['publishers']['liveCalibration']['valid_updates'] == 0
+    assert first['first_rejected']['modelV2']['reason'] == 'missing'
+    assert first['first_rejected']['liveCalibration']['calibration']['valid_blocks'] == 50
+
+
 @pytest.mark.parametrize('fault', ['ok', 'eof', 'extra', 'invalid', 'controls', 'stale_camera', 'setup_backlog',
                                   'calibration_recovered', 'stable_invalid', 'capture_invalid', 'capture_angle'])
 def test_capture_matches_published_main_extra_and_eof(monkeypatch, fault):
@@ -891,7 +959,14 @@ def test_parallel_synthetic_slots(monkeypatch, fault):
       hidden = np.full(512, i, np.float32)
       if i == 1 and fault == 'feedback':
         hidden[511] = -1.
+      if i % 2:
+        observer.stage_image(i)
+        with pytest.raises(ValueError, match='fixture order'):
+          observer.stage_image(i)
       image, packet = observer.submit(i, hidden, time.perf_counter_ns()+5_000_000_000)
+      if i == 0:
+        with pytest.raises(ValueError, match='fixture order'):
+          observer.stage_image(1)
       assert image.readonly and packet.readonly and packet.obj is image.obj is slot
       assert bytes(packet[p.PIXELS:]) == p.level5.bridge_state(p.level5.usb_controls(i, hidden))
       if i == 1 and fault != 'ok':

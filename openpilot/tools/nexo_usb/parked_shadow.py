@@ -36,6 +36,7 @@ OUTPUTS = 2576
 BATCH = COUNT * (PIXELS + 4 * OUTPUTS)
 SERVICES = (*park.SERVICES, 'carControl', 'modelV2', 'roadCameraState', 'deviceState', 'liveCalibration', 'managerState', 'pandaStates')
 FRAME_SERVICES = ('modelV2', 'roadCameraState')
+OBSERVED = ('cameraOdometry', 'drivingModelData', 'wideRoadCameraState')
 MARKER = Path('/data/nexo_jetlink_enabled')
 SHADOW_LOCK = Path('/dev/shm/nexo-fe-parked-shadow.lock')
 
@@ -314,26 +315,81 @@ def parked(params, sm, wait=0, trace=None, *, admission=False):
   return fresh(sm, time.monotonic(), trace, admission=admission)
 
 
+class MissingModelOutputs(TimeoutError):
+  """The initial subscriber observed no modeld output at all, before any camera was opened."""
+
+
+def park_observer():
+  from openpilot.cereal import messaging
+  return messaging.SubMaster([*SERVICES, *OBSERVED], poll='carState')
+
+
+def publisher_sample(sm, now, stats):
+  # Count observed publications independently of admission resets. A conflated
+  # reader cannot measure every publication or diagnose a daemon from its PID.
+  samples = stats['publishers']
+  for name in (*FRAME_SERVICES, *OBSERVED, 'liveCalibration'):
+    if name not in sm.seen:
+      continue
+    row = samples.setdefault(name, dict(updates=0, valid_updates=0))
+    row['seen'] = sm.seen[name]
+    if not row['seen']:
+      continue
+    row['valid'] = sm.valid[name]
+    row['age_ms'] = round((round(now*1e9)-sm.logMonoTime[name])/1e6, 3)
+    if sm.updated[name]:
+      row['updates'] += 1
+      row['valid_updates'] += int(sm.valid[name])
+      if name in (*FRAME_SERVICES, 'wideRoadCameraState', 'cameraOdometry'):
+        fid = sm[name].frameId
+        row.setdefault('first_id', fid)
+        if 'last_id' in row:
+          step = fid - row['last_id']
+          row['max_step'] = max(row.get('max_step', 0), step)
+          row['non_advancing'] = row.get('non_advancing', 0) + int(step <= 0)
+        row['last_id'] = fid
+  if sm.updated['managerState'] or 'processes' not in stats:
+    processes = stats.setdefault('processes', {})
+    for proc in sm['managerState'].processes:
+      if proc.name in ('camerad', 'modeld', 'calibrationd'):
+        pid = getattr(proc, 'pid', None)
+        row = processes.setdefault(proc.name, dict(first_pid=pid, changes=0))
+        row['changes'] += int(row.get('pid', pid) != pid)
+        row.update(pid=pid, running=proc.running, expected=proc.shouldBeRunning)
+  if sm.updated['deviceState'] or 'device' not in stats:
+    dev = sm['deviceState']
+    stats['device'] = dict(thermal=str(getattr(dev, 'thermalStatus', 'unknown')),
+                           memory_pct=getattr(dev, 'memoryUsagePercent', None), cpu_pct=list(getattr(dev, 'cpuUsagePercent', [])))
+
+
 def await_model(params, sm, trace):
   """Discard pre-setup publications. Camera and model may publish on different polls."""
   start = time.monotonic()
   previous = {}
   counters = {'modelV2': 'new_frames', 'roadCameraState': 'camera_frames'}
-  stats = dict(new_frames=0, camera_frames=0, calibration_updates=0, blocked_polls=0)
+  stats = dict(new_frames=0, camera_frames=0, calibration_updates=0, blocked_polls=0, publishers={})
   trace[trace['stage']] = stats
   barrier = round(start*1e9)
   last_calibration = None
   while True:
     issue = parked(params, sm, 30, trace, admission=True)
-    elapsed = time.monotonic()-start
+    now = time.monotonic()
+    elapsed = now-start
+    publisher_sample(sm, now, stats)
     stats['elapsed_ms'] = round(elapsed*1000, 3)
+    if elapsed >= 4 and trace['stage'] == 'startup' and sm.seen['roadCameraState'] and all(
+        sm.seen.get(k) is False for k in ('modelV2', 'cameraOdometry', 'drivingModelData')):
+      road = stats['publishers']['roadCameraState']
+      stats['road_advanced'] = road.get('first_id') is not None and road['last_id'] > road['first_id']
+      if stats['road_advanced'] and message_issue(sm, 'roadCameraState', now) is None:
+        raise MissingModelOutputs('No modelV2, drivingModelData or cameraOdometry during startup')
     require(elapsed < 4, 'Camera/modelV2/liveCalibration admission timeout')
     if issue:
       stats['blocked_polls'] += 1
       previous.clear()
       stats['new_frames'] = stats['camera_frames'] = stats['calibration_updates'] = 0
       last_calibration = None
-      barrier = round((start+elapsed)*1e9)
+      barrier = round(now*1e9)
       continue
     if sm.updated['liveCalibration']:
       stamp = sm.logMonoTime['liveCalibration']
@@ -670,19 +726,28 @@ class BulkShadow:
     require(len(self.slot) == level5.RAW_SIZE+4*OUTPUTS and PIXELS == level5.IMAGE_SIZE, 'Invalid QCOM slot')
     self.inputs = None
     self.pending = None
+    self.prepared = None
     stats.update(frames=0, overlaps=0, different_values=0, peak_policy_ns=0, peak_wait_ns=0)
 
   def prepare(self, planes):
     require(self.inputs is None, 'QCOM slot already bound')
     self.inputs = level5.BulkInputs(planes, shared=self.slot[:level5.RAW_SIZE])
 
+  def stage_image(self, i):
+    require(self.inputs is not None and self.pending is None and self.prepared is None and
+            0 < i < 9001 and i == self.stats['frames'], 'Invalid QCOM fixture order')
+    self.inputs.fill_image(i)
+    self.prepared = i
+
   def submit(self, i, hidden, until):
-    require(self.inputs is not None and self.pending is None and i == self.stats['frames'] and 0 <= i < 9001,
+    require(self.inputs is not None and self.pending is None and self.prepared in (None, i)
+            and i == self.stats['frames'] and 0 <= i < 9001,
             'Invalid QCOM dispatch')
-    # Fill once after the sender guard. The worker writes only past the wire
+    # Finalise after the sender guard. The worker writes only past the wire
     # packet. Never reuse it until both the Bulk reply and QCOM receipt match.
     level5.bulk_remaining(until)
-    image, packet = self.inputs.fill(i, hidden)
+    image, packet = self.inputs.fill(i, hidden, prepared=self.prepared is not None)
+    self.prepared = None
     sent = time.perf_counter_ns()
     level5.bulk_remaining(until)
     self.pending = i, sent, until
@@ -939,6 +1004,25 @@ def remote(batch, digest, ctx, sm):
   return result
 
 
+def capture_once_or_resubscribe(params, sm, ctx, trace):
+  try:
+    return capture(params, sm, ctx, trace), sm
+  except MissingModelOutputs:
+    # The only retry is before setup, never after opening VisionIPC or
+    # observing a vehicle, timing, calibration status or control failure.
+    require(trace['stage'] == 'startup', 'Unexpected camera retry')
+    parked(params, sm, 30, trace, admission=True)
+    trace['first_startup'] = trace.pop('startup')
+    if 'last_issue' in trace:
+      trace['first_startup']['last_issue'] = trace.pop('last_issue')
+    trace['resubscribed'] = True
+    print('자체 모델 출력이 수신되지 않아 검사 도구만 한 번 다시 연결합니다. P단을 유지해 주세요.', file=sys.stderr, flush=True)
+  # Begin a completely fresh park proof. No frame, timestamp or eligibility
+  # from the abandoned subscriber can authorise capture or Offroad replay.
+  sm = park_observer()
+  return capture(params, sm, ctx, trace), sm
+
+
 def observe(report, batch, ctx, params, sm):
   no_external()
   before = level5.home_ncm_snapshot()
@@ -946,7 +1030,7 @@ def observe(report, batch, ctx, params, sm):
   probe.require_usb_route('usb0')
   report['phase'] = 'parked_capture'
   report['capture_trace'] = {}
-  report['capture'], raw, layout, transforms = capture(params, sm, ctx, report['capture_trace'])
+  (report['capture'], raw, layout, transforms), sm = capture_once_or_resubscribe(params, sm, ctx, report['capture_trace'])
   try:
     report['phase'] = 'wait_offroad'
     wait_offroad(params, sm)
@@ -1006,9 +1090,8 @@ def main():
       ctx = multiprocessing.get_context('spawn')
       batch = ram_buffer(ctx, BATCH)
       try:
-        from openpilot.cereal import messaging
         from openpilot.common.params import Params
-        observe(report, batch, ctx, Params(), messaging.SubMaster([*SERVICES, 'cameraOdometry'], poll='carState'))
+        observe(report, batch, ctx, Params(), park_observer())
       finally:
         np.frombuffer(batch, np.uint8).fill(0)
   except (Exception, KeyboardInterrupt) as exc:
