@@ -5170,6 +5170,15 @@ def home_verdict(report):
     if path == 'ncm_tcp':
       checks['opening'] = (valid_window_primes(usb.get('warmup', {}).get('window_primes'))
                            and report.get('prime_bytes_per_lane') == sum(HOME_PRIMES))
+  if report.get('parallel_qcom_requested') or 'parallel_qcom' in report:
+    q = report.get('parallel_qcom', {})
+    checks['parallel_qcom'] = (report.get('parallel_qcom_requested') is True and report.get('agnos_owner_required') is True
+                               and report.get('ai_path_measured') == 'ffs_bulk' and checks.get('ncm_during_bulk') is True
+                               and type(q) is dict and q.get('clean_exit') is True
+                               and all(type(q.get(k)) is int and q[k] == n for k, n in
+                                       (('frames', 9001), ('overlaps', 9001), ('different_values', 0)))
+                               and type(q.get('warmup_ns')) is int and q['warmup_ns'] > 0
+                               and all(type(q.get(k)) is int and 0 < q[k] <= 50_000_000 for k in ('peak_policy_ns', 'peak_wait_ns')))
   return dict(checks, passed=all(checks.values()))
 
 
@@ -7298,7 +7307,7 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
   return outputs
 
 
-def bulk_stream(control, secret, planes, check, reference, journal):
+def bulk_stream(control, secret, planes, check, reference, journal, *, shadow=None):
   import numpy as np
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   count = usb_count(True, soak=True)
@@ -7356,6 +7365,8 @@ def bulk_stream(control, secret, planes, check, reference, journal):
                      wake_ns=awake-released, guard_ns=checked-awake)
       if i >= 0:
         image, packet = inputs.fill(i, hidden)
+        if shadow is not None:
+          shadow.submit(i, packet, until)
       else:
         packet = warm
       pack_cpu = time.thread_time_ns()-cpu
@@ -7376,6 +7387,9 @@ def bulk_stream(control, secret, planes, check, reference, journal):
         bulk_remaining(until)
         continue
       require(home_output_token(i, raw) == reference[i], f'Original output drift at frame {i}')
+      if shadow is not None:
+        # The independent local output, comparison and any wait count against this same frame.
+        shadow.compare(values, exchange.timing)
       results.update(raw)
       if i == min(6000, count):
         prefix = results.hexdigest()
@@ -8362,7 +8376,7 @@ def gadget_delta(before, after):
           for k in ('tx_dropped', 'rx_dropped', 'tx_errors', 'rx_errors', 'tx_pkts_rcvd', 'tx_throttle')}
 
 
-def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=False, spaced=False, native=False, folded=False,
+def usb_exchange(peer, planes, timeout, *, shadow=None, balanced=False, bridge=False, paired=False, spaced=False, native=False, folded=False,
                  tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
   from contextlib import ExitStack
   paths = SPACED_PATHS if spaced else PAIRED_PATHS if paired else BRIDGE_PATHS if bridge else BALANCED_PATHS if balanced else USB_PATHS
@@ -8517,12 +8531,13 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           if HOME_HUD and HOME_BULK:
             require(hello is not None, 'Missing bulk challenge')
             journal['bulk_hello'] = hello
+            require(shadow is None or 'agnos_owner' in hello, 'Parallel QCOM requires monitored AGNOS Bulk')
             if 'agnos_owner' in hello:
               evidence = journal['ncm_monitor'] = {}
               # Start the monitor before the temporary sender boost so the
               # background reader does not inherit the frame worker's nice.
               with home_bulk_monitor(hello['agnos_owner'], frame_check, evidence) as monitored, home_sender_window(journal['comma_sender']):
-                timings[key] = bulk_stream(links[0], secret, planes, monitored, reference, journal)
+                timings[key] = bulk_stream(links[0], secret, planes, monitored, reference, journal, shadow=shadow)
               timings[key]['ncm_monitor'] = evidence
             else:
               with home_sender_window(journal['comma_sender']):
@@ -12041,7 +12056,7 @@ def bundle_source(source):
   return f'import base64,zlib;exec(zlib.decompress(base64.b64decode({packed!r},validate=True)))'
 
 
-def client(compare=False, *, read_pool=False, balanced=False, bridge=False, paired=False, spaced=False, folded=False,
+def client(compare=False, *, shadow=None, read_pool=False, balanced=False, bridge=False, paired=False, spaced=False, folded=False,
            tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
   from openpilot.tools.nexo_usb import probe
@@ -12078,7 +12093,7 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
   with probe.child(command) as peer:
     timeout = 530 + (HEADROOM_LIMIT_S if mode in (*RESERVE_MODES, *CPU_MODES) else 0)
     if mode == NATIVE_USB:
-      result = usb_exchange(peer, planes, 1530 if soak else 330, balanced=True, bridge=True, paired=True, spaced=True, native=True,
+      result = usb_exchange(peer, planes, 1530 if soak else 330, shadow=shadow, balanced=True, bridge=True, paired=True, spaced=True, native=True,
                             folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu, policy_gpu=policy_gpu,
                             front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak, panel=panel)
     elif mode == USB:
@@ -12202,6 +12217,7 @@ def main():
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   parser.add_argument('--jetson-ai-fd', action='store_true', help='Allow sudo -n for a temporary Jetson USB fd limited to AI interface 3')
+  parser.add_argument('--parallel-qcom', action='store_true', help='Detached AGNOS Bulk only. Compare installed QCOM policy in every home HUD slot')
   bulk = parser.add_mutually_exclusive_group()
   bulk.add_argument('--prefer-home-bulk', action='store_true', help='Use existing AI FunctionFS if provisioned, otherwise NCM')
   bulk.add_argument('--require-home-bulk', action='store_true', help='Stop before SSH if a dedicated FunctionFS path is unavailable')
@@ -12209,6 +12225,8 @@ def main():
   global SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK, JETSON_AI_FD
   if args.jetson_ai_fd and not args.require_home_bulk:
     parser.error('--jetson-ai-fd requires --require-home-bulk')
+  if args.parallel_qcom and not (args.test_jetlink_home_hud and args.require_home_bulk):
+    parser.error('--parallel-qcom requires --test-jetlink-home-hud --require-home-bulk')
   if (args.prefer_home_bulk or args.require_home_bulk) and not args.test_jetlink_home_hud:
     parser.error('Bulk requires --test-jetlink-home-hud')
   if not (args.test_jetlink_panel_endurance or args.test_jetlink_live_hud or args.test_jetlink_home_hud):
@@ -12226,6 +12244,8 @@ def main():
       args.agnos = agnos_profile()
       try:
         HOME_BULK = bulk_gadget()
+        if args.parallel_qcom:
+          require(HOME_BULK == (0x04d8, 0x1234), 'Parallel QCOM requires the AGNOS 18.4 composite')
         if JETSON_AI_FD and HOME_BULK != (0x04d8, 0x1234):
           parser.error('--jetson-ai-fd requires the dedicated AGNOS 18.4 composite')
         reason = 'dedicated function present' if HOME_BULK else 'ffs.nexo-ai absent'
@@ -12302,8 +12322,18 @@ def run_cli(args, parser):
     compare = HYBRID
   elif args.trace_policy:
     compare = TRACE
+  qcom = {}
   try:
-    if args.test_jetlink_soak:
+    if args.parallel_qcom:
+      if __package__:
+        from . import parked_shadow
+      else:
+        import parked_shadow
+      require(args.test_jetlink_soak and HOME_HUD and HOME_BULK == (0x04d8, 0x1234), 'Missing home Bulk guard')
+      with parked_shadow.bench_qcom(qcom) as shadow:
+        report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True,
+                        fused=True, soak=True, panel=True, shadow=shadow)
+    elif args.test_jetlink_soak:
       report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True, soak=True,
                       **({'panel': True} if args.test_jetlink_panel20 else {}))
     elif args.test_jetlink_fused:
@@ -12462,6 +12492,8 @@ def run_cli(args, parser):
                 usb_inference_measured=(compare == USB and report['status'] == 'usb_measured') or
                                        (compare == NATIVE_USB and report['status'] == 'native_usb_measured'))
   if HOME_HUD:
+    if args.parallel_qcom:
+      report.update(parallel_qcom_requested=True, parallel_qcom=qcom)
     report['ai_path_requested'] = 'ffs_bulk' if HOME_BULK else 'ncm_tcp'
     report['ai_path_measured'] = home_ai_path(report)
     if hasattr(args, 'bulk_probe'):

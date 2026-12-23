@@ -339,7 +339,7 @@ class Control(StreamTransport):
     self.sock.close()
 
 
-@pytest.mark.parametrize('delay_frame', [None, 0, 3, 'overlap'])
+@pytest.mark.parametrize('delay_frame', [None, 0, 3, 'overlap', 'qcom'])
 def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_frame):
   # The worker ships only for a 9001-frame home trial. Use six frames for the socket test.
   for flag in ('HOME_HUD', 'JETLINK_RENDERER'):
@@ -413,7 +413,29 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_fram
       if delay_frame == 'overlap':
         time.sleep(.055)
     guard.request_sample = request_sample
-    data = bench.bulk_stream(Control(c), key, planes, guard, reference, {})
+    shadow = None
+    if delay_frame == 'qcom':
+      import struct
+      from openpilot.tools.nexo_usb import parked_shadow
+      slot = bytearray(parked_shadow.PIXELS+4*parked_shadow.OUTPUTS)
+      local = np.frombuffer(slot, np.float32, offset=parked_shadow.PIXELS)
+      stats = {}
+      class Local:
+        def send_bytes(self, data):
+          self.frame, = struct.unpack_from('<I', data)
+          self.start = time.perf_counter_ns()
+          assert slot[:parked_shadow.PIXELS] == photo_frame(planes, self.frame).tobytes()
+          local.fill(self.frame+1)
+
+        def poll(self, timeout):
+          if self.frame == 3:
+            time.sleep(.055)
+          return True
+
+        def recv_bytes(self, size):
+          return struct.pack('<IQQ', self.frame, self.start, time.perf_counter_ns())
+      shadow = parked_shadow.BulkShadow(slot, Local(), stats)
+    data = bench.bulk_stream(Control(c), key, planes, guard, reference, {}, shadow=shadow)
     assert len(checks) == 18 and triggers == [13]  # setup, 10 resets, frames 0 and 1
     for rec in data['trace'].values():
       assert 0 < rec['auth_ns']+rec['writev_ns'] <= rec['write_ns']
@@ -421,7 +443,10 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_fram
     assert {name for name, _ in stages} == {'usb_send', 'bridge_values', 'home_output_token'}
     owners = {tid for _, tid in stages}
     assert len(owners) == 1 and threading.get_ident() not in owners
-    if delay_frame == 'overlap':
+    if delay_frame == 'qcom':
+      assert stats['frames'] == stats['overlaps'] == 6 and stats['different_values'] == 0
+      assert stats['peak_wait_ns'] >= 55_000_000 and data['misses'] >= 1 and data['skipped'] >= 1
+    elif delay_frame == 'overlap':
       assert data['misses'] >= 1 and data['skipped'] >= 1
       assert data['trace']['worst']['post_write_ns'] >= 55_000_000
     elif delay_frame is not None:

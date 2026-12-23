@@ -1,13 +1,16 @@
 """Read-only FE observation and isolated replay. No vehicle, device or attached Camera required."""
 import ast
 import base64
+from contextlib import contextmanager
 import hashlib
 import inspect
 import json
 import os
 import shlex
+import struct
 import sys
 import threading
+import time
 from types import SimpleNamespace as NS
 import zlib
 
@@ -25,7 +28,7 @@ class SM(dict):
                      managerState=NS(processes=[NS(name='modeld', running=True, shouldBeRunning=True)]),
                      deviceState=NS(started=True),
                      pandaStates=[NS(pandaType='redPanda', controlsAllowed=False, ignitionLine=True, ignitionCan=False)],
-                     liveCalibration=NS(calStatus='calibrated'), modelV2=NS(frameId=400))
+                     liveCalibration=NS(calStatus='calibrated'), modelV2=NS(frameId=400), roadCameraState=NS(frameId=401))
     self.recv_time = dict.fromkeys(p.SERVICES, 2.)
     self.logMonoTime = dict.fromkeys(p.SERVICES, 2_000_000_000)
     self.seen = dict.fromkeys(p.SERVICES, True)
@@ -435,6 +438,7 @@ def test_model_admission(monkeypatch, fault):
       sm.recv_time[k] = now
       sm.logMonoTime[k] = int(now*1e9)
     sm['modelV2'].frameId += int(fault != 'frozen')
+    sm['roadCameraState'].frameId += 1
     sm.seen['modelV2'] = not (fault == 'missing' and ticks == 1)
     sm.valid['modelV2'] = fault != 'never' and not (fault in ('invalid', 'drive') and ticks == 1)
     sm.updated['modelV2'] = fault != 'cached'
@@ -462,7 +466,61 @@ def test_model_admission(monkeypatch, fault):
   assert trace['last_issue']['reason'] == 'invalid'
 
 
-@pytest.mark.parametrize('fault', ['ok', 'eof', 'extra', 'invalid', 'controls'])
+@pytest.mark.parametrize('stage', ['startup', 'after_setup'])
+@pytest.mark.parametrize('fault', ['recover', 'pre_barrier', 'never', 'frozen', 'future', 'gear', 'can', 'panda', 'controls'])
+def test_camera_barrier(monkeypatch, stage, fault):
+  sm = SM()
+  trace = dict(stage=stage)
+  clock = 2.
+  ticks = 0
+  def update(wait):
+    nonlocal clock, ticks
+    ticks += 1
+    assert ticks <= 400 and wait == 30
+    clock = 2 + ticks/100
+    for k in p.SERVICES:
+      sm.updated[k] = k not in p.FRAME_SERVICES or ticks == 1 or (k == 'modelV2') == (ticks%2 == 0)
+      if sm.updated[k]:
+        sm.recv_time[k], sm.logMonoTime[k] = clock-.000322, round(clock*1e9)
+        if k in p.FRAME_SERVICES and not (fault == 'frozen' and k == 'roadCameraState'):
+          sm[k].frameId += 1
+    if ticks == 1 or fault == 'never':
+      sm.logMonoTime['roadCameraState'] += 1 if fault == 'future' else -790_674_000
+      if fault == 'pre_barrier':
+        sm.logMonoTime['roadCameraState'] = 1_999_999_999
+      if fault == 'gear':
+        sm['carState'].gearShifter = 'reverse'
+      if fault == 'can':
+        sm['carState'].canValid = False
+      if fault == 'panda':
+        sm['pandaStates'][0].controlsAllowed = True
+      if fault == 'controls':
+        sm.valid['carControl'] = False
+  monkeypatch.setattr(sm, 'update', update)
+  monkeypatch.setattr(p.time, 'monotonic', lambda: clock)
+  monkeypatch.setattr(p, 'no_external', lambda: None)
+  params = NS(get_bool=lambda k: k == 'IsOnroad')
+  if fault in ('recover', 'pre_barrier'):
+    p.await_model(params, sm, trace)
+    assert trace[stage]['new_frames'] == trace[stage]['camera_frames'] == 2
+    if fault == 'recover':
+      assert ticks == 6 and trace[stage]['blocked_polls'] == 2
+      first = trace[stage]['first_rejected']['roadCameraState']
+      assert first['reason'] == 'publish_stale' and first['limit_ms'] == 200
+      assert first['updated'] and first['recv_age_ms'] == .322 and first['publish_age_ms'] == 790.674
+    else:
+      assert ticks == 5
+    sm.logMonoTime['roadCameraState'] = round(clock*1e9)-200_000_001
+    with pytest.raises(ValueError, match='roadCameraState: publish_stale'):
+      p.fresh(sm, clock, trace)
+  else:
+    with pytest.raises(ValueError, match={'never':'timeout', 'frozen':'advance', 'future':'clock', 'gear':'P단',
+                                         'can':'CAN', 'panda':'Panda', 'controls':'carControl'}[fault]):
+      p.await_model(params, sm, trace)
+    assert ticks == {'never': 400, 'frozen': 5}.get(fault, 1)
+
+
+@pytest.mark.parametrize('fault', ['ok', 'eof', 'extra', 'invalid', 'controls', 'stale_camera', 'setup_backlog'])
 def test_capture_matches_published_main_extra_and_eof(monkeypatch, fault):
   sm = SM()
   camera = Camera()
@@ -477,6 +535,12 @@ def test_capture_matches_published_main_extra_and_eof(monkeypatch, fault):
     fid = camera.i if camera.i else 0
     if trace['stage'] in ('startup', 'after_setup', 'stable_park'):
       fid = sm['modelV2'].frameId+1
+    sm['roadCameraState'].frameId = fid
+    if fault == 'setup_backlog' and trace['stage'] == 'after_setup' and 'first_rejected' not in trace['after_setup']:
+      sm.recv_time['roadCameraState'] -= .000322
+      sm.logMonoTime['roadCameraState'] -= 790_674_000
+    if fault == 'stale_camera' and fid == 10:
+      sm.logMonoTime['roadCameraState'] -= 790_674_000
     sm['modelV2'] = NS(frameId=fid, frameIdExtra=fid+int(fid == 10 and fault == 'extra'),
                        timestampEof=fid*50_000_000+1_000_000+int(fid == 10 and fault == 'eof'))
     sm.valid['modelV2'] = not (fault == 'invalid' and fid == 10)
@@ -492,11 +556,14 @@ def test_capture_matches_published_main_extra_and_eof(monkeypatch, fault):
   monkeypatch.setattr(p, 'ram_buffer', lambda *a: raw)
   monkeypatch.setattr(p, 'no_external', lambda: None)
   params = NS(get_bool=lambda k: k == 'IsOnroad')
-  if fault == 'ok':
+  if fault in ('ok', 'setup_backlog'):
     record, *_ = p.capture(params, sm, None, trace)
+    if fault == 'setup_backlog':
+      assert trace['after_setup']['blocked_polls'] == 1 and trace['last_issue']['publish_age_ms'] == 790.674
+    assert set(trace['setup_ms']) == {'geometry', 'vision_ipc', 'ram', 'layout'}
     assert record['local_model_advance'] == 25 and trace['matched_camera_frames'] == 24 and any(raw)
     return
-  with pytest.raises(ValueError, match={'controls':'braking', 'invalid':'invalid'}.get(fault, 'alignment')):
+  with pytest.raises(ValueError, match={'controls':'braking', 'invalid':'invalid', 'stale_camera':'publish_stale'}.get(fault, 'alignment')):
     p.capture(params, sm, None, trace)
   assert not any(raw)
   if fault in ('extra', 'eof'):
@@ -650,3 +717,192 @@ print(json.dumps(dict(status='parked_replayed', receive_to_end_ns=time.monotonic
     row, parallel = p.remote(batch, '', ctx, None)
     assert row['status'] == 'parked_replayed' and parallel['local_completions_during_replies'] > 0
   assert not ({c.pid for c in p.multiprocessing.active_children()} - original)
+
+
+@pytest.mark.parametrize('fault', ['ok', 'late', 'stale', 'short', 'overlap', 'lost', 'nan', 'signed_zero', 'duplicate', 'disconnect'])
+def test_bulk_shadow_receipt(monkeypatch, fault):
+  slot = bytearray(p.PIXELS+4*p.OUTPUTS)
+  stamps = iter([10, 40, 60 if fault == 'late' else 50])
+  monkeypatch.setattr(p, 'time', NS(perf_counter_ns=lambda: next(stamps)))
+  monkeypatch.setattr(p.level5, 'bulk_remaining', lambda _: .01)
+  stats = {}
+  receipt = struct.pack('<IQQ', int(fault == 'stale'), 35 if fault == 'overlap' else 12, 36)
+  pipe = NS(poll=lambda _: fault != 'lost', recv_bytes=lambda _: receipt[:5] if fault == 'short' else receipt,
+            send_bytes=lambda data: None)
+  observer = p.BulkShadow(slot, pipe, stats)
+  observer.submit(0, bytes(p.level5.RAW_SIZE), 60)
+  if fault == 'duplicate':
+    with pytest.raises(ValueError, match='dispatch'):
+      observer.submit(0, bytes(p.level5.RAW_SIZE), 60)
+    return
+  if fault == 'disconnect':
+    def disconnect(size):
+      raise EOFError
+    pipe.recv_bytes = disconnect
+    with pytest.raises(ValueError, match='disconnected'):
+      observer.compare(np.zeros(p.OUTPUTS, np.float32), (11, 13, 33))
+    return
+  values = np.zeros(p.OUTPUTS, np.float32)
+  if fault in ('nan', 'signed_zero'):
+    values[0] = np.nan if fault == 'nan' else -0.
+  if fault in ('ok', 'overlap'):
+    observer.compare(values, (11, 13, 33))
+    assert stats['frames'] == 1 and stats['overlaps'] == int(fault == 'ok')
+  else:
+    with pytest.raises(ValueError, match={'lost':'timeout', 'nan':'output', 'signed_zero':'differ'}.get(fault, 'receipt')):
+      observer.compare(values, (11, 13, 33))
+    assert stats['different_values'] == int(fault == 'signed_zero')
+
+
+@pytest.mark.parametrize('fault', ['ok', 'feedback', 'offroad'])
+def test_parallel_synthetic_slots(monkeypatch, fault):
+  # Stress the real shared slot and pipe, not a simulated clock or hardware speed claim.
+  from concurrent.futures import ThreadPoolExecutor
+  ctx = p.multiprocessing.get_context('spawn')
+  slot = ctx.RawArray('B', p.PIXELS+4*p.OUTPUTS)
+  sender, worker = ctx.Pipe()
+  spec = NS(warped_shape=(2, 6, 128, 256), output_slices={'hidden_state': slice(1064, 1576)})
+  inputs = dict(prev_feat=np.zeros((1, 512), np.float32), desire=np.zeros(8, np.float32),
+                traffic_convention=np.zeros((1, 2), np.float32), action_t=np.zeros((1, 2), np.float32))
+  planes = np.broadcast_to(np.arange(256, dtype=np.uint8), (6, 128, 256))
+  packets = p.level5.BulkInputs(planes)
+  stats = {}
+  observer = p.BulkShadow(slot, sender, stats)
+  calls = 0
+  def guard():
+    if fault == 'offroad' and calls == 2:
+      raise ValueError('Offroad lost')
+  monkeypatch.setattr(p, 'guard_offroad', guard)
+  monkeypatch.setattr(p, 'memory_floor', lambda _: None)
+  def policy(warped):
+    nonlocal calls
+    assert warped[0, 0, 0, 0] == (-calls)%256
+    assert inputs['desire'][calls%8] == 1 and inputs['traffic_convention'][0, 0] == 1
+    assert inputs['action_t'][0, 1] == -.125 and inputs['prev_feat'][0, 0] == calls
+    calls += 1
+    return NS(numpy=lambda: np.full((1, p.OUTPUTS), calls, np.float32)),
+  def tensor(data, device):
+    assert device == 'QCOM'
+    return NS(realize=lambda: data)
+  with ThreadPoolExecutor(max_workers=1) as pool, sender, worker:
+    task = pool.submit(p.bench_qcom_loop, slot, worker, spec, dict(run_policy=policy), {}, inputs, tensor)
+    for i in range(9001):
+      hidden = np.full(512, i, np.float32)
+      if i == 1 and fault == 'feedback':
+        hidden[511] = -1.
+      _, packet = packets.fill(i, hidden)
+      observer.submit(i, packet, time.perf_counter_ns()+5_000_000_000)
+      if i == 1 and fault != 'ok':
+        with pytest.raises(ValueError, match='input drift' if fault == 'feedback' else 'Offroad lost'):
+          task.result(timeout=2)
+        assert stats['frames'] == 1
+        return
+      tick = time.perf_counter_ns()
+      observer.compare(np.full(p.OUTPUTS, i+1, np.float32), (tick, tick, tick+1))
+    task.result(timeout=2)
+    assert calls == stats['frames'] == 9001 and stats['different_values'] == 0
+
+
+@pytest.mark.parametrize('flags', [[], ['--prefer-home-bulk'], ['--require-home-bulk']])
+def test_parallel_cli_fails_without_proven_composite(monkeypatch, flags):
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench',
+                                   '--test-jetlink-home-hud', '--parallel-qcom', *flags])
+  monkeypatch.setattr(p.level5, 'agnos_profile', dict)
+  monkeypatch.setattr(p.level5, 'bulk_gadget', lambda: (0x1209, 1))
+  monkeypatch.setattr(p.level5, 'run_cli', lambda *a: pytest.fail('Reached worker'))
+  if flags == ['--require-home-bulk']:
+    assert p.level5.main() == 1
+  else:
+    with pytest.raises(SystemExit):
+      p.level5.main()
+
+
+def test_parallel_verdict_requires_9001_complete_overlaps_and_recovery():
+  proof = dict(profile='18.4', mapped=True, mapped_since_ns=1, interface=3)
+  hello = dict(interface=3, elapsed_ns=100, request_wire_bytes=16384, agnos_owner=proof)
+  usb = dict(received_sha256=p.level5.RENDERER_BASELINE, transport='ffs_bulk', frames=9001, bulk_hello=hello,
+             ncm_monitor=dict(samples=451, max_gap_ns=1_050_000_000, passed=True), first_ms=35, worst_ms=dict(total=47),
+             steady_slot_hz=20, misses=0, skipped=0, service_over_50ms=0)
+  row = dict(output_sha256=p.level5.RENDERER_BASELINE, usb=usb, bulk=dict(interface=3, frames=9001),
+             sample_byte_identical=True, sample_20hz_exact=True, static_original=[0]*6, original=[0]*6,
+             panel20=dict(missed=0, skipped=0, late_total=0, writes=9000, peak_render_and_output_ns=50_000_000))
+  control = dict(recovery=dict(before_237ms=True, before_700ms=True))
+  shadow = dict(frames=9001, overlaps=9001, different_values=0, clean_exit=True, warmup_ns=200_000_000,
+                peak_policy_ns=27_000_000, peak_wait_ns=1_000_000)
+  report = dict(status='native_usb_measured', frames=9001, usb_inference_measured=True,
+                paths=dict(native_tuned=row, native_control=control), previous_6001_identical=True, previous_9001_identical=True,
+                bulk_probe='present', ai_path_requested='ffs_bulk', ai_path_measured='ffs_bulk', agnos_owner_required=True,
+                ncm_preservation=dict(same_usb0=True, same_listener=True), parallel_qcom_requested=True, parallel_qcom=shadow,
+                renderer_bench=dict(source='cluster_sim_drive', writes_20fps=True, render_and_output_within_50ms=True,
+                                    simultaneous_pass=True))
+  assert p.level5.home_verdict(report)['passed']
+  for field, value in [('overlaps', 9000), ('frames', 9000), ('different_values', 1), ('different_values', False),
+                       ('clean_exit', False), ('warmup_ns', None), ('peak_policy_ns', 50_000_001)]:
+    assert not p.level5.home_verdict(dict(report, parallel_qcom=dict(shadow, **{field: value})))['passed']
+  for record, key, bad in [(usb, 'first_ms', 50.000001), (usb, 'skipped', 1), (row['panel20'], 'missed', 1),
+                           (control['recovery'], 'before_237ms', False), (usb['ncm_monitor'], 'passed', False),
+                           (report['ncm_preservation'], 'same_listener', False)]:
+    original = record[key]
+    record[key] = bad
+    assert not p.level5.home_verdict(report)['passed']
+    record[key] = original
+
+
+@pytest.mark.parametrize('fault', ['ok', 'missing_receipts', 'startup', 'exit'])
+def test_parallel_cli_requires_worker_and_clean_shutdown(monkeypatch, capsys, fault):
+  monkeypatch.setattr(sys, 'argv', ['level5.py', '--parked-no-research', '--disconnected-bench',
+                                   '--test-jetlink-home-hud', '--parallel-qcom', '--require-home-bulk'])
+  monkeypatch.setattr(p.level5, 'agnos_profile', lambda: dict(version='18.4', setup='18.4', bind_sequence='set_adb_after_adbd'))
+  monkeypatch.setattr(p.level5, 'bulk_gadget', lambda: (0x04d8, 0x1234))
+  proof = dict(profile='18.4', mapped=True, mapped_since_ns=1, interface=3)
+  monkeypatch.setattr(p.level5, 'agnos_owner_proof', lambda iface: proof)
+  monkeypatch.setattr(p.level5, 'home_ncm_snapshot', lambda: dict(usb0_ifindex=11, carrier=True, port7000_listeners=[123]))
+  sentinel = object()
+  @contextmanager
+  def shadow(stats):
+    if fault == 'startup':
+      raise ValueError('Missing installed model')
+    yield sentinel
+    if fault == 'exit':
+      raise ValueError('Shutdown error')
+    if fault == 'ok':
+      stats.update(frames=9001, overlaps=9001, peak_policy_ns=10, peak_wait_ns=10, different_values=0, warmup_ns=5, clean_exit=True)
+  def client(mode, **kwargs):
+    assert mode == p.level5.NATIVE_USB and kwargs['shadow'] is sentinel and kwargs['soak'] and kwargs['panel']
+    usb = dict(ncm_monitor=dict(samples=451, max_gap_ns=1_050_000_000, passed=True))
+    return dict(status='aborted', paths=dict(native_tuned=dict(usb=usb)))
+  monkeypatch.setattr(p, 'bench_qcom', shadow)
+  monkeypatch.setattr(p.level5, 'client', client)
+  assert p.level5.main() == 1
+  row = json.loads(capsys.readouterr().out)
+  assert row['parallel_qcom_requested'] is True and not row['home_bench']['passed']
+  assert bool(row['parallel_qcom']) is (fault == 'ok')
+  assert not row['driving_approved'] and not row['vehicle_fallback_verified']
+
+
+def _blocked_qcom(parent, slot, worker):
+  with worker:
+    assert parent == os.getppid()
+    slot[0] = 1
+    worker.send_bytes(struct.pack('<Q', 123))
+    worker.poll(10)
+
+
+def test_parallel_abort_cleans_slot_and_child(monkeypatch, tmp_path):
+  monkeypatch.setattr(p, 'SHADOW_LOCK', tmp_path/'shadow.lock')
+  children = {c.pid for c in p.multiprocessing.active_children()}
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', NS(Params=lambda: NS(get_bool=lambda _: False)))
+  monkeypatch.setattr(p, 'guard_offroad', lambda: None)
+  monkeypatch.setattr(p, 'memory_floor', lambda _: None)
+  monkeypatch.setattr(p.probe, 'require_usb_route', lambda _: None)
+  monkeypatch.setattr(p, 'bench_qcom_worker', _blocked_qcom)
+  monkeypatch.setattr(p, 'ram_buffer', lambda ctx, size: ctx.RawArray('B', size))
+  stats = {}
+  with pytest.raises(ValueError, match='lost'):
+    with p.bench_qcom(stats) as shadow:
+      assert shadow.slot[0] == 1 and stats['warmup_ns'] == 123
+      with pytest.raises(BlockingIOError), p.shadow_lock():
+        pytest.fail('Concurrent parked capture admitted')
+      raise ValueError('Offroad lost')
+  assert not any(shadow.slot) and not stats.get('clean_exit')
+  assert not ({c.pid for c in p.multiprocessing.active_children()} - children)

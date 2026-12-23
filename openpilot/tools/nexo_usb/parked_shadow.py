@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import inspect
@@ -13,6 +14,7 @@ from pathlib import Path
 import resource
 import select
 import shlex
+import struct
 import sys
 import time
 
@@ -33,7 +35,16 @@ PIXELS = 2 * 6 * 128 * 256
 OUTPUTS = 2576
 BATCH = COUNT * (PIXELS + 4 * OUTPUTS)
 SERVICES = (*park.SERVICES, 'carControl', 'modelV2', 'roadCameraState', 'deviceState', 'liveCalibration', 'managerState', 'pandaStates')
+FRAME_SERVICES = ('modelV2', 'roadCameraState')
 MARKER = Path('/data/nexo_jetlink_enabled')
+SHADOW_LOCK = Path('/dev/shm/nexo-fe-parked-shadow.lock')
+
+
+@contextmanager
+def shadow_lock():
+  with open(SHADOW_LOCK, 'a', opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)) as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    yield
 
 
 class ParkedReplay:
@@ -231,17 +242,19 @@ def message_issue(sm, k, now):
 
 
 def fresh(sm, now, trace=None, *, admission=False):
-  # Only modelV2 may still be starting. Never wait through a safety failure.
-  model_issue = None
+  # Only pre-capture frame streams can resynchronise. Never retry safety failures.
+  pending = None
   for k in SERVICES:
     issue = message_issue(sm, k, now)
     if issue:
       if trace is not None:
         trace['last_issue'] = issue
-        if k == 'modelV2':
+        if k in FRAME_SERVICES:
           issue.update(frame=sm[k].frameId if sm.seen[k] else None, calibration=str(sm['liveCalibration'].calStatus))
-      require(admission and k == 'modelV2' and issue['reason'] != 'clock', f"{k}: {issue['reason']}")
-      model_issue = issue
+          if admission:
+            trace[trace['stage']].setdefault('first_rejected', {}).setdefault(k, issue)
+      require(admission and k in FRAME_SERVICES and issue['reason'] != 'clock', f"{k}: {issue['reason']}")
+      pending = issue
   require(model_state(sm, True), 'Expected ignition, local modeld and inactive Panda controls')
   cs, sd, controls = (sm[k] for k in park.SERVICES)
   reason = park._evaluate_park(cs, sd, controls)
@@ -250,7 +263,7 @@ def fresh(sm, now, trace=None, *, admission=False):
   require(cs.canValid is True and sd.active is False and cc.enabled is False and cc.latActive is False
           and cc.longActive is False, 'CAN, steering or braking guard')
   require(str(sm['liveCalibration'].calStatus) == 'calibrated', 'Calibration required')
-  return model_issue
+  return pending
 
 
 def no_external():
@@ -272,29 +285,33 @@ def parked(params, sm, wait=0, trace=None, *, admission=False):
 
 
 def await_model(params, sm, trace):
-  """Discard queued startup data. Require two new publications, never two polls of one frame."""
+  """Discard pre-setup publications. Camera and model may publish on different polls."""
   start = time.monotonic()
-  previous = None
-  stats = dict(new_frames=0, blocked_polls=0)
+  previous = {}
+  counters = {'modelV2': 'new_frames', 'roadCameraState': 'camera_frames'}
+  stats = dict(new_frames=0, camera_frames=0, blocked_polls=0)
   trace[trace['stage']] = stats
   while True:
     issue = parked(params, sm, 30, trace, admission=True)
     elapsed = time.monotonic()-start
     stats['elapsed_ms'] = round(elapsed*1000, 3)
-    require(elapsed < 4, 'modelV2 admission timeout')
-    stamp = sm.logMonoTime['modelV2']
-    if issue or stamp <= start*1e9:
+    require(elapsed < 4, 'Camera/modelV2 admission timeout')
+    if issue:
       stats['blocked_polls'] += 1
-      previous = None
-      stats['new_frames'] = 0
-    elif sm.updated['modelV2']:
-      fid = sm['modelV2'].frameId
-      if previous is not None:
-        require(stamp > previous[0] and fid > previous[1], 'modelV2 did not advance')
-        stats['new_frames'] = 2
-        return
-      previous = stamp, fid
-      stats['new_frames'] = 1
+      previous.clear()
+      stats['new_frames'] = stats['camera_frames'] = 0
+      continue
+    for k, counter in counters.items():
+      if not sm.updated[k]:
+        continue
+      stamp, fid = sm.logMonoTime[k], sm[k].frameId
+      if k in previous:
+        require(stamp > previous[k][0] and fid > previous[k][1], f'{k} did not advance')
+      if stamp > round(start*1e9):
+        previous[k] = stamp, fid
+        stats[counter] = min(2, stats[counter]+1)
+    if stats['new_frames'] == stats['camera_frames'] == 2:
+      return
 
 
 def vehicle(params):
@@ -407,16 +424,24 @@ def capture(params, sm, ctx, trace):
   # Require a complete second sample window in our own subscriber after the initial proof.
   trace['stage'] = 'vehicle_messages'
   until = time.monotonic()+4
-  while missing := [k for k in SERVICES if k != 'modelV2' and not sm.seen[k]]:
+  while missing := [k for k in SERVICES if k not in FRAME_SERVICES and not sm.seen[k]]:
     require(time.monotonic() < until, f'Missing messages: {missing}')
     sm.update(50)
   trace['stage'] = 'startup'
   await_model(params, sm, trace)
   trace['stage'] = 'camera_setup'
-  streams = connect_cameras(params)
-  transforms = geometry(params, sm, streams)
-  layout = camera_layout(streams)
-  raw = ram_buffer(ctx, COUNT*layout[3]*layout[2])
+  setup = trace['setup_ms'] = {}
+  def timed(name, fn, *args):
+    start = time.perf_counter_ns()
+    try:
+      return fn(*args)
+    finally:
+      setup[name] = round((time.perf_counter_ns()-start)/1e6, 3)
+  streams = timed('vision_ipc', connect_cameras, params)
+  layout = timed('layout', camera_layout, streams)
+  # Warm lazy imports before the second barrier. Only use post-barrier calibration.
+  timed('geometry', geometry, params, sm, streams)
+  raw = timed('ram', ram_buffer, ctx, COUNT*layout[3]*layout[2])
   trace['stage'] = 'after_setup'
   await_model(params, sm, trace)
   trace['stage'] = 'stable_park'
@@ -425,6 +450,7 @@ def capture(params, sm, ctx, trace):
   while time.monotonic()-start < park.STABLE_PARK_S:
     parked(params, sm, 30, trace)
   require(sm['modelV2'].frameId > last_model, 'Local model is not advancing')
+  transforms = geometry(params, sm, streams)
   def hud():
     status = read_fresh(RUNTIME/'ncm-display.json', age=2)
     return bool(status and status.get('state') == 'connected' and status.get('hello_complete') is True
@@ -498,26 +524,33 @@ def wait_offroad(params, sm):
   raise TimeoutError('Offroad, ignition or modeld shutdown timeout')
 
 
-def local_replay(parent, raw, layout, transforms, batch, sync=None):
-  """Run the installed local policy only in a short-lived, supervised Offroad process."""
+def local_policy(parent):
+  """Load the installed policy only in a supervised Offroad child."""
   import ctypes
   import signal
   require(ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) == 0 and os.getppid() == parent, 'Parent guard')
   guard_offroad()
   from types import SimpleNamespace
   from openpilot.common.file_chunker import open_file_chunked
-  from openpilot.selfdrive.modeld.compile_modeld import make_input_queues, POLICY_INPUTS, WARP_INPUTS
-  from openpilot.selfdrive.modeld.helpers import get_tg_input_devices, load_oob, modeld_pkl_path
+  from openpilot.selfdrive.modeld.compile_modeld import make_input_queues
+  from openpilot.selfdrive.modeld.helpers import get_tg_input_devices, load_oob, modeld_pkl_path, usbgpu_enabled
   from openpilot.selfdrive.modeld.jetlink.spec import native_spec
   from tinygrad import Device, Tensor
   devices = get_tg_input_devices('openpilot.selfdrive.modeld.modeld', False)
-  require(Device.DEFAULT == 'QCOM' and devices['WARP_DEV'] == devices['QUEUE_DEV'] == 'QCOM', 'Local QCOM required')
+  require(not usbgpu_enabled() and Device.DEFAULT == 'QCOM' and devices['WARP_DEV'] == devices['QUEUE_DEV'] == 'QCOM',
+          'Local QCOM required')
   require(sha256_file(NATIVE_MODEL)[0] == level5.MODEL, 'Changed local ONNX')
   guard_offroad()
   jits = load_oob(open_file_chunked(modeld_pkl_path(False)))
   meta = jits['metadata']
   spec = native_spec(SimpleNamespace(input_shapes=meta['input_shapes'], output_slices=meta['output_slices'], frame_skip=4))
   require(spec.sha256 == level5.MODEL and spec.output_nelem == OUTPUTS, 'Unexpected local model')
+  return spec, jits, Tensor, make_input_queues
+
+
+def local_replay(parent, raw, layout, transforms, batch, sync=None):
+  spec, jits, Tensor, make_input_queues = local_policy(parent)
+  from openpilot.selfdrive.modeld.compile_modeld import POLICY_INPUTS, WARP_INPUTS
   queues, inputs = make_input_queues(spec.input_shapes, 4, device='QCOM')
   args = {k: queues[k] for k in POLICY_INPUTS}
   if sync is not None:
@@ -540,6 +573,140 @@ def policy_step(warped, spec, jits, args, inputs):
   require(values.shape == (1, OUTPUTS) and values.dtype == np.float32 and np.isfinite(values).all(), 'Bad local output')
   inputs['prev_feat'][:] = values[0, spec.output_slices['hidden_state']]
   return values[0]
+
+
+def bench_qcom_worker(parent, slot, pipe):
+  """Detached synthetic Bulk trial only. The child cannot submit a USB request."""
+  spec, jits, Tensor, make_input_queues = local_policy(parent)
+  from openpilot.selfdrive.modeld.compile_modeld import POLICY_INPUTS
+  def new_history():
+    queues, inputs = make_input_queues(spec.input_shapes, 4, device='QCOM')
+    return {k: queues[k] for k in POLICY_INPUTS}, inputs
+  guard_offroad()
+  start = time.perf_counter_ns()
+  blank = Tensor(np.zeros(spec.warped_shape, np.uint8), device='QCOM').realize()
+  policy_step(blank, spec, jits, *new_history())
+  warm_ns = time.perf_counter_ns()-start
+  # The warm-up must never supply feedback to frame zero.
+  args, inputs = new_history()
+  guard_offroad()
+  with pipe:
+    pipe.send_bytes(struct.pack('<Q', warm_ns))
+    bench_qcom_loop(slot, pipe, spec, jits, args, inputs, Tensor)
+
+
+def bench_qcom_loop(slot, pipe, spec, jits, args, inputs, tensor):
+  pixels = np.frombuffer(slot, np.uint8, PIXELS).reshape(spec.warped_shape)
+  output = np.frombuffer(slot, '<f4', OUTPUTS, offset=PIXELS)
+  idle = time.monotonic()+1600
+  for i in range(9001):
+    while not pipe.poll(.1):
+      guard_offroad()
+      memory_floor(512)
+      require(time.monotonic() < idle, 'QCOM request deadline')
+    request = pipe.recv_bytes(84)
+    guard_offroad()
+    memory_floor(512)
+    # The recurrent state comes from this QCOM process. Never substitute Jetson feedback.
+    control = level5.usb_controls(i, inputs['prev_feat'].reshape(-1))
+    require(request == struct.pack('<I', i)+level5.bridge_state(control)[:80], f'QCOM input drift at {i}')
+    inputs['desire'][:] = control[:8]
+    inputs['traffic_convention'][:] = control[8:10]
+    inputs['action_t'][:] = control[10:12]
+    started = time.perf_counter_ns()
+    warped = tensor(pixels.copy(), device='QCOM').realize()
+    output[:] = policy_step(warped, spec, jits, args, inputs)
+    finished = time.perf_counter_ns()
+    guard_offroad()
+    pipe.send_bytes(struct.pack('<IQQ', i, started, finished))
+    idle = time.monotonic()+1
+
+
+class BulkShadow:
+  """One synthetic input slot. Both outputs must finish inside the same Bulk frame budget."""
+  def __init__(self, slot, pipe, stats):
+    self.slot, self.pipe, self.stats = memoryview(slot).cast('B'), pipe, stats
+    self.pending = None
+    stats.update(frames=0, overlaps=0, different_values=0, peak_policy_ns=0, peak_wait_ns=0)
+
+  def submit(self, i, packet, until):
+    require(self.pending is None and i == self.stats['frames'] and 0 <= i < 9001 and
+            len(packet) == level5.RAW_SIZE, 'Invalid QCOM dispatch')
+    self.slot[:PIXELS] = packet[:PIXELS]
+    sent = time.perf_counter_ns()
+    level5.bulk_remaining(until)
+    self.pending = i, sent, until
+    try:
+      self.pipe.send_bytes(struct.pack('<I', i)+bytes(packet[PIXELS:PIXELS+80]))
+    except (EOFError, OSError) as exc:
+      raise ValueError(f'QCOM worker unavailable at {i}') from exc
+
+  def compare(self, values, timing):
+    i, sent, until = self.pending
+    entered, _, received = timing[:3]
+    waiting = time.perf_counter_ns()
+    require(self.pipe.poll(level5.bulk_remaining(until)), f'QCOM reply timeout at {i}')
+    try:
+      data = self.pipe.recv_bytes(20)
+    except (EOFError, OSError) as exc:
+      raise ValueError(f'QCOM worker disconnected at {i}') from exc
+    require(len(data) == 20, 'Incomplete QCOM receipt')
+    frame, started, finished = struct.unpack('<IQQ', data)
+    now = time.perf_counter_ns()
+    require(i == frame and sent <= started < finished <= now < until and sent <= entered < received <= waiting,
+            f'Invalid QCOM receipt at {i}')
+    local = np.frombuffer(self.slot, '<u4', OUTPUTS, offset=PIXELS)
+    require(values.shape == (OUTPUTS,) and values.dtype == np.float32 and np.isfinite(values).all(), 'Invalid Bulk output')
+    changed = int(np.count_nonzero(local != values.view(np.uint32)))
+    stats = self.stats
+    stats['different_values'] += changed
+    stats['frames'] += 1
+    stats['overlaps'] += int(started < received and finished > entered)
+    if stats['overlaps'] != stats['frames']:
+      stats.setdefault('first_serial_frame', i)
+    stats['peak_policy_ns'] = max(stats['peak_policy_ns'], finished-started)
+    stats['peak_wait_ns'] = max(stats['peak_wait_ns'], now-waiting)
+    require(not changed, f'QCOM and verified Bulk output differ at {i} ({changed} values)')
+    self.pending = None
+
+
+@contextmanager
+def bench_qcom(stats):
+  from openpilot.common.params import Params
+  guard_offroad()
+  probe.require_usb_route('usb0')
+  require(not Params().get_bool('NexoJetsonUsb'), 'Local model required')
+  ctx = multiprocessing.get_context('spawn')
+  with shadow_lock():
+    slot = ram_buffer(ctx, PIXELS+4*OUTPUTS)
+    parent, worker = ctx.Pipe()
+    with parent, worker:
+      child = ctx.Process(target=bench_qcom_worker, args=(os.getpid(), slot, worker))
+      child.start()
+      worker.close()
+      try:
+        deadline = time.monotonic()+60
+        while not parent.poll(.05):
+          guard_offroad()
+          memory_floor(512)
+          require(time.monotonic() < deadline, 'QCOM startup deadline')
+        ready = parent.recv_bytes(8)
+        require(len(ready) == 8, 'Invalid QCOM startup')
+        stats['warmup_ns'], = struct.unpack('<Q', ready)
+        guard_offroad()
+        yield BulkShadow(slot, parent, stats)
+        if stats['frames'] == 9001:
+          child.join(2)
+          require(child.exitcode == 0, 'QCOM worker shutdown failed')
+          guard_offroad()
+          require(sha256_file(NATIVE_MODEL)[0] == level5.MODEL, 'Native model changed')
+          stats['clean_exit'] = True
+      finally:
+        if child.is_alive():
+          child.kill()
+        child.join()
+        child.close()
+        np.frombuffer(slot, np.uint8).fill(0)
 
 
 def repeat_policy(batch, spec, jits, args, inputs, tensor):
@@ -784,9 +951,7 @@ def main():
   try:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.nice(5)
-    with open(Path('/dev/shm')/'nexo-fe-parked-shadow.lock', 'a', opener=lambda path, flags:
-              os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)) as lock:
-      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with shadow_lock():
       ctx = multiprocessing.get_context('spawn')
       batch = ram_buffer(ctx, BATCH)
       try:
