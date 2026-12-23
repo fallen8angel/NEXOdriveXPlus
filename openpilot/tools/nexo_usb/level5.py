@@ -11222,7 +11222,7 @@ def recovery_step(link, secret, seq, state, local):
   require(link is not None, 'No fresh replay connection')
   try:
     # Fault injection only. Stop waiting after one missed slot in the home exercise.
-    data = usb_receive(link, secret, Msg.INFER_RESP, seq, 5164, timeout=.05 if HOME_HUD else .15)
+    data = usb_receive(link, secret, Msg.INFER_RESP, seq, 5164, timeout=.05 if state.get('parked') or HOME_HUD else .15)
     bridge_values(data)
   except (LinkError, ValueError) as exc:
     link.close()
@@ -11256,7 +11256,7 @@ def recovery_replay(spec, frames, expected, reference):
   return replay
 
 
-def panel_recovery(expected, replay):
+def panel_recovery(expected, replay, *, parked=False):
   """Use isolated Jetson sockets and the already open original ORT session, never a vehicle publisher."""
   import socket
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
@@ -11264,18 +11264,19 @@ def panel_recovery(expected, replay):
   from openpilot.tools.jetson.transport.base import LinkError
   faults = {'late': 'timeout', 'closed': 'disconnect', 'stale': 'Invalid bench sequence or length',
             'short': 'Invalid bridge reply', 'nan': 'Invalid bridge values', 'auth': 'Invalid bench authentication'}
+  prepared, short_wait = parked or JETLINK_RENDERER, parked or HOME_HUD
   timings = {}
   digest = hashlib.sha256()
   require(len(expected) >= 3, 'Missing recovery inputs')
   first, current, following = [v.tobytes() for v in expected[:3]]
   require(len({first, current, following}) == 3, 'Indistinguishable recovery inputs')
   attempts, quarantine = {}, {}
-  if JETLINK_RENDERER:
+  if prepared:
     faults['late237'] = 'timeout'
   for case, reason in faults.items():
-    if JETLINK_RENDERER:
+    if prepared:
       require(replay(0, True).tobytes() == first, 'Recovery warm state drift')
-    state = dict(active=False, fault=False, next_join=0.)
+    state = dict(active=False, fault=False, next_join=0., parked=parked)
     secret = os.urandom(32)
     left, right = socket.socketpair()
     with left, right:
@@ -11297,11 +11298,11 @@ def panel_recovery(expected, replay):
       calls = []
       def fallback(seq, reset, state=state, left=left, calls=calls, case=case, started=started):
         require(state['fault'] and not state['active'] and left.fileno() == -1, 'Unsafe recovery order')
-        if HOME_HUD and seq == 2:
+        if short_wait and seq == 2:
           quarantine[case] = round((time.monotonic()-started)*1000, 6)
         calls.append((seq, reset))
-        return replay(seq-1, reset and not JETLINK_RENDERER).tobytes()
-      if JETLINK_RENDERER and delay:
+        return replay(seq-1, reset and not prepared).tobytes()
+      if prepared and delay:
         from concurrent.futures import ThreadPoolExecutor
         def deliver(at=started+delay, peer=peer, secret=secret, packet=packet, origin=started):
           time.sleep(max(0., at-time.monotonic()))
@@ -11325,7 +11326,7 @@ def panel_recovery(expected, replay):
               'Recovery cooldown or feedback drift')
       digest.update(result)
       timings[case] = round((finished-started)*1e3, 6)
-      if case == 'late' and not JETLINK_RENDERER:
+      if case == 'late' and not prepared:
         # Keep the original cold-start replay for comparison.
         time.sleep(max(0., started+delay-time.monotonic()))
         try:
@@ -11335,7 +11336,7 @@ def panel_recovery(expected, replay):
         else:
           raise ValueError('Expired response accepted')
   extra = {}
-  if JETLINK_RENDERER:
+  if prepared:
     # A fresh authenticated connection after the full cooldown, never the delayed socket.
     time.sleep(max(0., state['next_join']-time.monotonic()))
     secret = os.urandom(32)
@@ -11346,21 +11347,22 @@ def panel_recovery(expected, replay):
       usb_send(peer, secret, Msg.INFER_RESP, 4, bridge_reply(expected[3], 1, 0))
       require(recovery_step(client, secret, 4, state, None) == expected[3].tobytes() and state['active'], 'Fresh recovery link failed')
       extra.update(attempt_ms=attempts, prepared_cpu=True, rejoin_frame=3, rejoin_sha256=hashlib.sha256(expected[3].tobytes()).hexdigest())
-  if HOME_HUD:
+  if short_wait:
     # Split the measured wall time at socket quarantine, never subtract it from acceptance.
     extra.update(quarantine_ms=quarantine, recompute_ms={k: round(v-quarantine[k], 6) for k, v in timings.items()})
-  return dict(scope='jetson_cpu_socketpair', deadline_ms=50 if HOME_HUD else 150, cooldown_ms=5000, delayed_ms=700, **extra,
+  return dict(scope='jetson_cpu_socketpair', deadline_ms=50 if short_wait else 150, cooldown_ms=5000, delayed_ms=700, **extra,
               elapsed_ms=timings, same_frame_sha256=digest.hexdigest(), vehicle_fallback_verified=False)
 
 
-def verify_recovery(row, reference):
-  deadline = 50 if HOME_HUD else 150
+def verify_recovery(row, reference, *, parked=False):
+  prepared, short_wait = parked or JETLINK_RENDERER, parked or HOME_HUD
+  deadline = 50 if short_wait else 150
   require(isinstance(row, dict) and row.get('scope') == 'jetson_cpu_socketpair'
           and row.get('vehicle_fallback_verified') is False and row.get('deadline_ms') == deadline
           and row.get('cooldown_ms') == 5000 and row.get('delayed_ms') == 700, 'Invalid recovery scope')
   times = row.get('elapsed_ms')
   cases = {'late', 'closed', 'stale', 'short', 'nan', 'auth'}
-  if JETLINK_RENDERER:
+  if prepared:
     cases.add('late237')
     delays = row.get('attempt_ms')
     require(isinstance(delays, dict) and set(delays) == {'late', 'late237'}
@@ -11368,12 +11370,12 @@ def verify_recovery(row, reference):
             'Invalid recovery delays')
     require(len(reference) >= 4 and row.get('prepared_cpu') is True and row.get('rejoin_frame') == 3
             and row.get('rejoin_sha256') == hashlib.sha256(reference[3]).hexdigest(), 'Invalid recovery rejoin')
-  require(isinstance(times, dict) and set(times) == cases and (not JETLINK_RENDERER or (valid_peak(times['late237']) and times['late237'] >= deadline))
+  require(isinstance(times, dict) and set(times) == cases and (not prepared or (valid_peak(times['late237']) and times['late237'] >= deadline))
           and all(valid_peak(v) and 0 < v < 5000 for v in times.values()) and times['late'] >= deadline,
           'Invalid recovery times')
   require(len(reference) >= 3 and len(reference[1]) == 5152
           and row.get('same_frame_sha256') == hashlib.sha256(reference[1]*len(times)).hexdigest(), 'Recovery reference drift')
-  if HOME_HUD:
+  if short_wait:
     wait, cpu = row.get('quarantine_ms'), row.get('recompute_ms')
     require(isinstance(wait, dict) and isinstance(cpu, dict) and set(wait) == set(cpu) == cases
             and all(valid_peak(wait[k]) and valid_peak(cpu[k]) and abs(wait[k]+cpu[k]-times[k]) <= .000002
@@ -11461,7 +11463,7 @@ def native_usb_trial(release, progress):
         return snapshot(ref.run(feeds))
       if PARKED_REPLAY is not None:
         require(tuned and not JETLINK_PANEL and JETLINK_FUSED, 'Invalid parked trial')
-        frames, expected = PARKED_REPLAY.reference(spec, reference, queue.reset, usb_controls)
+        frames, expected = PARKED_REPLAY.reference(spec, reference, queue.reset, usb_controls, inject=panel_recovery)
       elif JETLINK_PANEL:
         expected, records[NATIVE_PATHS[0]], frames = panel_cpu_trial(spec, reference, progress)
       else:
@@ -11541,7 +11543,7 @@ def native_usb_trial(release, progress):
           gpu.policy.times.clear()
       if PARKED_REPLAY is not None:
         progress['phase'] = 'parked_replay'
-        return PARKED_REPLAY.measure(spec, run, gpu, screen)
+        return PARKED_REPLAY.measure(spec, run, gpu, screen, progress_fd=USB_READY)
       candidate = exchange(key, run, announcement, panel, session, samples_cpu if tuned else None)
       del run
       tested = records[key]

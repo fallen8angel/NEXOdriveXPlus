@@ -40,6 +40,9 @@ class ParkedReplay:
   """Sent as source only to the authenticated Jetson. No device writes or live model clients."""
   def __init__(self, digest):
     self.digest = digest
+    self.recovery = None
+    self.received_ns = None
+    self.receive_to_end_ns = None
 
   def receive(self):
     # Consume exactly one bounded batch before the supervisor reserves stdin for disconnect detection.
@@ -56,9 +59,10 @@ class ParkedReplay:
       require(chunk, 'Truncated camera transfer')
       self.data[offset:offset+len(chunk)] = chunk
       offset += len(chunk)
+    self.received_ns = time.monotonic_ns()
     require(time.monotonic() < end and hashlib.sha256(self.data).hexdigest() == self.digest, 'Camera transfer mismatch')
 
-  def reference(self, spec, run, reset, controls):
+  def reference(self, spec, run, reset, controls, *, inject=None):
     import numpy as np
     require(spec.warped_shape == (2, 6, 128, 256) and len(self.data) == BATCH, 'Invalid camera batch')
     self.frames = [memoryview(self.data)[i*PIXELS:(i+1)*PIXELS].toreadonly() for i in range(COUNT)]
@@ -71,26 +75,53 @@ class ParkedReplay:
       # Diagnostic only. Keep the independent histories for every acceptance check.
       reset()
       self.conditioned = self.sequence(spec, run, None, local_feedback=True)
+    if inject is not None:
+      # Reuse this ORT session before it closes. Never load two Jetson engines.
+      self.recovery = self.exercise(spec, run, reset, inject)
     reset()
     return self.frames, self.sequence(spec, run, controls)
 
-  def sequence(self, spec, run, controls, *, local_feedback=False):
+  @staticmethod
+  def neutral(hidden):
+    import numpy as np
+    packed = np.zeros(524, np.float32)
+    packed[8] = 1
+    packed[12:] = hidden
+    return packed
+
+  def exercise(self, spec, run, reset, inject):
+    import numpy as np
+    # Seed frame 0 independently for each fault, then recompute frames 1 and 2.
+    hidden = None
+    def replay(i, restart):
+      nonlocal hidden
+      if restart:
+        reset()
+        hidden = np.zeros(512, np.float32)
+      image = np.frombuffer(self.frames[i], np.uint8).reshape(spec.warped_shape)
+      out = run(image, self.neutral(hidden))
+      require(out.dtype == np.float16 and out.shape == (OUTPUTS,) and out.tobytes() == self.expected[i].tobytes(),
+              'Parked recovery drift')
+      hidden = out[spec.output_slices['hidden_state']].copy()
+      return out
+    return inject(self.expected, replay, parked=True)
+
+  def sequence(self, spec, run, controls, *, local_feedback=False, progress_fd=None):
     import numpy as np
     hidden = np.zeros(512, np.float32)
     rows = []
     for i, frame in enumerate(self.frames):
-      if controls is None:
-        packed = np.zeros(524, np.float32)
-        packed[8] = 1  # Zero desire and action time, left-hand drive, no vehicle commands.
-        packed[12:] = hidden
-      else:
-        packed = controls(i, hidden)
+      packed = self.neutral(hidden) if controls is None else controls(i, hidden)
       image = np.frombuffer(frame, np.uint8).reshape(spec.warped_shape)
       out = run(image, packed)
       require(out.shape == (OUTPUTS,) and out.dtype == np.float16 and np.isfinite(out).all(), 'Invalid replay output')
       rows.append(out.copy())
       previous = self.local[i] if local_feedback else rows[-1]
       hidden = previous[spec.output_slices['hidden_state']]
+      if progress_fd is not None:
+        if i+1 == COUNT and self.received_ns is not None:
+          self.receive_to_end_ns = time.monotonic_ns()-self.received_ns
+        require(os.write(progress_fd, bytes([i+1])) == 1, 'Parked progress channel failed')
     return rows
 
   @staticmethod
@@ -107,11 +138,11 @@ class ParkedReplay:
                 tiny_to_zero=int(tiny.sum()), sign_only=int((changed & (delta == 0)).sum()),
                 over_limit=int((delta > .005).sum()), max_abs=float(delta.max()))
 
-  def measure(self, spec, run, gpu, screen):
+  def measure(self, spec, run, gpu, screen, *, progress_fd=None):
     import numpy as np
     require(screen['selected'] == 'arm_chain' and screen['fixed_exact'] == screen['photo_exact'] == COUNT,
             'Incomplete candidate screening')
-    actual = self.sequence(spec, run, None)
+    actual = self.sequence(spec, run, None, progress_fd=progress_fd)
     require(len(gpu.times) == gpu.middle.frames == len(gpu.bundle.times) == len(gpu.policy.times) == COUNT,
             'Incomplete hybrid replay')
     require(hashlib.sha256(self.data).hexdigest() == self.digest, 'Replay input changed')
@@ -123,13 +154,15 @@ class ParkedReplay:
     diagnostic = None if self.conditioned is None else self.difference(self.local, np.stack(self.conditioned).astype(np.float32), spec)
     return dict(status='parked_replayed', frames=COUNT, batch_sha256=self.digest, fixed_exact=screen['fixed_exact'],
                 screen_exact=screen['photo_exact'], comparisons=comparison, gpu_frames=len(gpu.times),
-                diagnostic_cpu_with_comma_history=diagnostic)
+                diagnostic_cpu_with_comma_history=diagnostic, recovery=self.recovery, receive_to_end_ns=self.receive_to_end_ns)
 
 
 def replay_source(digest):
   require(len(digest) == 64 and bytes.fromhex(digest).hex() == digest, 'Invalid batch hash')
   code = level5.native_usb_source(tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True)
   code += f'\nCOUNT, PIXELS, OUTPUTS, BATCH = {COUNT}, {PIXELS}, {OUTPUTS}, {BATCH}\n'
+  for function in (level5.bridge_values, level5.recovery_step, level5.panel_recovery):
+    code += inspect.getsource(function) + '\n'
   code += inspect.getsource(ParkedReplay)
   code += f'\nPARKED_REPLAY = ParkedReplay({digest!r})\nhost_main(NATIVE_USB)\n'
   return level5.bundle_source(code)
@@ -182,11 +215,33 @@ def model_state(sm, running):
           and sm['deviceState'].started is running)
 
 
-def fresh(sm, now):
+def message_issue(sm, k, now):
+  limit = {'liveCalibration': 1., 'deviceState': 2., 'managerState': 2., 'pandaStates': .5}.get(k, .20)
+  rx = now - sm.recv_time[k]
+  pub = (round(now*1e9) - sm.logMonoTime[k]) / 1e9
+  if sm.seen[k] and sm.valid[k] and sm.logMonoTime[k] > 0 and 0 <= rx <= limit and 0 <= pub <= limit:
+    return None
+  reason = ('missing' if not sm.seen[k] else 'invalid' if not sm.valid[k] else
+            'clock' if sm.logMonoTime[k] <= 0 or not (rx >= 0 and pub >= 0) else
+            'receive_stale' if rx > limit else 'publish_stale')
+  def age(value):
+    return round(value*1000, 3) if sm.seen[k] and math.isfinite(value) else None
+  return dict(service=k, reason=reason, seen=sm.seen[k], valid=sm.valid[k], updated=sm.updated[k],
+              recv_age_ms=age(rx), publish_age_ms=age(pub), limit_ms=int(limit*1000))
+
+
+def fresh(sm, now, trace=None, *, admission=False):
+  # Only modelV2 may still be starting. Never wait through a safety failure.
+  model_issue = None
   for k in SERVICES:
-    limit = {'liveCalibration': 1., 'deviceState': 2., 'managerState': 2., 'pandaStates': .5}.get(k, .20)
-    require(sm.seen[k] and sm.valid[k] and sm.logMonoTime[k] > 0 and 0 <= now - sm.recv_time[k] <= limit
-            and 0 <= now - sm.logMonoTime[k] * 1e-9 <= limit, f'Stale or invalid {k}')
+    issue = message_issue(sm, k, now)
+    if issue:
+      if trace is not None:
+        trace['last_issue'] = issue
+        if k == 'modelV2':
+          issue.update(frame=sm[k].frameId if sm.seen[k] else None, calibration=str(sm['liveCalibration'].calStatus))
+      require(admission and k == 'modelV2' and issue['reason'] != 'clock', f"{k}: {issue['reason']}")
+      model_issue = issue
   require(model_state(sm, True), 'Expected ignition, local modeld and inactive Panda controls')
   cs, sd, controls = (sm[k] for k in park.SERVICES)
   reason = park._evaluate_park(cs, sd, controls)
@@ -195,6 +250,7 @@ def fresh(sm, now):
   require(cs.canValid is True and sd.active is False and cc.enabled is False and cc.latActive is False
           and cc.longActive is False, 'CAN, steering or braking guard')
   require(str(sm['liveCalibration'].calStatus) == 'calibrated', 'Calibration required')
+  return model_issue
 
 
 def no_external():
@@ -207,12 +263,38 @@ def no_external():
   require(os.getenv('SIMULATION', '0') == '0' and os.getenv('REPLAY', '0') == '0', 'External AI or replay active')
 
 
-def parked(params, sm, wait=0):
+def parked(params, sm, wait=0, trace=None, *, admission=False):
   no_external()
   require(params.get_bool('IsOnroad') and not params.get_bool('IsOffroad') and
           not params.get_bool('NexoJetsonUsb'), 'Expected parked onroad NEXO with local model')
   sm.update(wait)
-  fresh(sm, time.monotonic())
+  return fresh(sm, time.monotonic(), trace, admission=admission)
+
+
+def await_model(params, sm, trace):
+  """Discard queued startup data. Require two new publications, never two polls of one frame."""
+  start = time.monotonic()
+  previous = None
+  stats = dict(new_frames=0, blocked_polls=0)
+  trace[trace['stage']] = stats
+  while True:
+    issue = parked(params, sm, 30, trace, admission=True)
+    elapsed = time.monotonic()-start
+    stats['elapsed_ms'] = round(elapsed*1000, 3)
+    require(elapsed < 4, 'modelV2 admission timeout')
+    stamp = sm.logMonoTime['modelV2']
+    if issue or stamp <= start*1e9:
+      stats['blocked_polls'] += 1
+      previous = None
+      stats['new_frames'] = 0
+    elif sm.updated['modelV2']:
+      fid = sm['modelV2'].frameId
+      if previous is not None:
+        require(stamp > previous[0] and fid > previous[1], 'modelV2 did not advance')
+        stats['new_frames'] = 2
+        return
+      previous = stamp, fid
+      stats['new_frames'] = 1
 
 
 def vehicle(params):
@@ -288,7 +370,7 @@ def pair(streams, check):
   return a, b
 
 
-def collect(streams, layout, check, raw):
+def collect(streams, layout, check, raw, stamps=None):
   previous = [None, None]
   start = time.monotonic()
   images = np.frombuffer(raw, np.uint8).reshape(COUNT, layout[3], layout[2])
@@ -307,6 +389,8 @@ def collect(streams, layout, check, raw):
       require(buf.frame_id == fid, 'Camera buffer replaced')
       dst[j] = np.frombuffer(buf.data, np.uint8)
       require(buf.frame_id == fid, 'Camera buffer changed during copy')
+    if stamps is not None:
+      stamps.append((views[0][1], views[1][1], views[0][3]))
     check()
     require(time.monotonic()-start < 3, 'Capture deadline')
   require(all(any(not np.array_equal(img, view[0]) for img in view[1:]) for view in images.swapaxes(0, 1)),
@@ -314,25 +398,32 @@ def collect(streams, layout, check, raw):
   return dict(frames=COUNT, elapsed_s=round(time.monotonic()-start, 4), wide=streams[0][0] is not streams[1][0])
 
 
-def capture(params, sm, ctx):
+def capture(params, sm, ctx, trace):
   from openpilot.tools.jetson.state import read_fresh, RUNTIME
+  trace['stage'] = 'park_proof'
   vehicle(params)
   allowed, reason = park.live_park_proof()
   require(allowed, reason)
   # Require a complete second sample window in our own subscriber after the initial proof.
+  trace['stage'] = 'vehicle_messages'
   until = time.monotonic()+4
-  while not all(sm.seen[k] for k in SERVICES):
-    require(time.monotonic() < until, 'Missing vehicle or camera messages')
+  while missing := [k for k in SERVICES if k != 'modelV2' and not sm.seen[k]]:
+    require(time.monotonic() < until, f'Missing messages: {missing}')
     sm.update(50)
-  parked(params, sm)
+  trace['stage'] = 'startup'
+  await_model(params, sm, trace)
+  trace['stage'] = 'camera_setup'
   streams = connect_cameras(params)
   transforms = geometry(params, sm, streams)
   layout = camera_layout(streams)
   raw = ram_buffer(ctx, COUNT*layout[3]*layout[2])
+  trace['stage'] = 'after_setup'
+  await_model(params, sm, trace)
+  trace['stage'] = 'stable_park'
   start = time.monotonic()
   last_model = sm['modelV2'].frameId
   while time.monotonic()-start < park.STABLE_PARK_S:
-    parked(params, sm, 30)
+    parked(params, sm, 30, trace)
   require(sm['modelV2'].frameId > last_model, 'Local model is not advancing')
   def hud():
     status = read_fresh(RUNTIME/'ncm-display.json', age=2)
@@ -340,14 +431,29 @@ def capture(params, sm, ctx):
                 and status.get('inference_enabled') is False)
   hud_before = hud()
   # Drop any frame queued during admission. Never use a VisionIPC buffer after a later recv.
-  pair(streams, lambda: parked(params, sm))
+  trace['stage'] = 'camera_sync'
+  pair(streams, lambda: parked(params, sm, trace=trace))
   first_model = sm['modelV2'].frameId
+  models, stamps = set(), []
+  def check(wait=0):
+    parked(params, sm, wait, trace)
+    m = sm['modelV2']
+    models.add((m.frameId, m.frameIdExtra, m.timestampEof))
   try:
-    record = collect(streams, layout, lambda: parked(params, sm), raw)
-    parked(params, sm)
+    trace['stage'] = 'collect'
+    record = collect(streams, layout, check, raw, stamps)
+    trace['stage'] = 'local_alignment'
+    deadline = time.monotonic()+.2
+    while sm['modelV2'].frameId < stamps[-1][0] and time.monotonic() < deadline:
+      check(10)
+    check()
     vehicle(params)
     advance = sm['modelV2'].frameId - first_model
     require(0 < advance <= COUNT+5, 'Local model continuity lost')
+    trace['matched_camera_frames'] = sum(stamp in models for stamp in stamps)
+    trace['missing_indices'] = [i for i, stamp in enumerate(stamps) if stamp not in models]
+    require(trace['matched_camera_frames'] == COUNT, 'Incomplete camera and modelV2 alignment')
+    trace['stage'] = 'complete'
     record.update(local_model_advance=advance, hud_connected_before=hud_before, hud_connected_after=hud())
     return record, raw, layout, transforms
   except BaseException:
@@ -392,7 +498,7 @@ def wait_offroad(params, sm):
   raise TimeoutError('Offroad, ignition or modeld shutdown timeout')
 
 
-def local_replay(parent, raw, layout, transforms, batch):
+def local_replay(parent, raw, layout, transforms, batch, sync=None):
   """Run the installed local policy only in a short-lived, supervised Offroad process."""
   import ctypes
   import signal
@@ -414,8 +520,43 @@ def local_replay(parent, raw, layout, transforms, batch):
   require(spec.sha256 == level5.MODEL and spec.output_nelem == OUTPUTS, 'Unexpected local model')
   queues, inputs = make_input_queues(spec.input_shapes, 4, device='QCOM')
   args = {k: queues[k] for k in POLICY_INPUTS}
+  if sync is not None:
+    with sync:
+      sync.send_bytes(b'ready')
+      deadline = time.monotonic()+390
+      while not sync.poll(.05):
+        guard_offroad()
+        require(time.monotonic() < deadline, 'Shadow start deadline')
+      require(sync.recv_bytes(8) == b'start', 'Unexpected shadow request')
+      sync.send_bytes(json.dumps(repeat_policy(batch, spec, jits, args, inputs, Tensor)).encode())
+    return
   warp_args = {k: queues[k] for k in WARP_INPUTS}
   replay_local_frames(raw, layout, transforms, batch, spec, jits, args, warp_args, inputs, Tensor)
+
+
+def policy_step(warped, spec, jits, args, inputs):
+  output, = jits['run_policy'](**args, warped=warped)
+  values = output.numpy()
+  require(values.shape == (1, OUTPUTS) and values.dtype == np.float32 and np.isfinite(values).all(), 'Bad local output')
+  inputs['prev_feat'][:] = values[0, spec.output_slices['hidden_state']]
+  return values[0]
+
+
+def repeat_policy(batch, spec, jits, args, inputs, tensor):
+  # A fresh QCOM process with its own queues. The first pass is only a comparator.
+  view = memoryview(batch).toreadonly()
+  images = np.frombuffer(view, np.uint8, COUNT*PIXELS).reshape(COUNT, *spec.warped_shape)
+  expected = np.frombuffer(view, '<f4', COUNT*OUTPUTS, offset=COUNT*PIXELS).reshape(COUNT, OUTPUTS)
+  inputs['traffic_convention'][:] = [1, 0]
+  completed, mismatches = [], 0
+  for image, target in zip(images, expected, strict=True):
+    guard_offroad()
+    warped = tensor(image.copy(), device='QCOM').realize()
+    actual = policy_step(warped, spec, jits, args, inputs)
+    completed.append(time.monotonic_ns())
+    mismatches += int(np.count_nonzero(actual.view(np.uint32) != target.view(np.uint32)))
+  guard_offroad()
+  return dict(completed=completed, different_values=mismatches)
 
 
 def replay_local_frames(raw, layout, transforms, batch, spec, jits, args, warp_args, inputs, tensor):
@@ -434,11 +575,7 @@ def replay_local_frames(raw, layout, transforms, batch, spec, jits, args, warp_a
     pixels = warped.numpy()
     require(pixels.dtype == np.uint8 and pixels.shape == spec.warped_shape, 'Invalid native warp')
     image[:] = pixels
-    output, = jits['run_policy'](**args, warped=warped)
-    values = output.numpy()
-    require(values.shape == (1, OUTPUTS) and values.dtype == np.float32 and np.isfinite(values).all(), 'Bad local output')
-    dst[:] = values[0]
-    inputs['prev_feat'][:] = dst[spec.output_slices['hidden_state']]
+    dst[:] = policy_step(warped, spec, jits, args, inputs)
   guard_offroad()
 
 
@@ -474,6 +611,7 @@ def local_checked(ctx, raw, layout, transforms, batch, sm):
 def upload(fd, data, guard):
   end = time.monotonic()+18
   view = memoryview(data).cast('B')
+  require(len(view) > 0, 'Empty camera upload')
   os.set_blocking(fd, False)
   offset = 0
   while offset < len(view):
@@ -481,6 +619,7 @@ def upload(fd, data, guard):
     require(time.monotonic() < end, 'Upload deadline')
     if select.select([], [fd], [], .05)[1]:
       try:
+        started = time.monotonic_ns()
         n = os.write(fd, view[offset:offset+65536])
       except BlockingIOError:
         continue
@@ -488,19 +627,95 @@ def upload(fd, data, guard):
       offset += n
   guard()
   require(time.monotonic() < end, 'Late camera transfer')
+  return started
 
 
-def remote(batch, digest):
+def parallel_report(peer, sync, check, last_write_ns):
+  # One ordered byte per completed hybrid frame, followed by the original SSH JSON.
+  # Measure both streams on Comma's monotonic clock. Do not subtract device clocks.
+  end = time.monotonic()+330
+  local_end = end
+  markers, payload = [], bytearray()
+  while True:
+    check()
+    require(time.monotonic() < end, 'Parked report deadline')
+    require(time.monotonic() < local_end or sync.poll(0), 'Parallel QCOM deadline')
+    if not select.select([peer.stdout], [], [], .05)[0]:
+      continue
+    chunk = os.read(peer.stdout.fileno(), 65536)
+    if not chunk:
+      break
+    now = time.monotonic_ns()
+    while not payload and chunk and chunk[0] != ord('{'):
+      require(len(markers) < COUNT and chunk[0] == len(markers)+1, 'Invalid hybrid progress')
+      markers.append(now)
+      if len(markers) == 1:
+        local_end = min(end, time.monotonic()+60)
+        sync.send_bytes(b'start')
+      chunk = chunk[1:]
+    payload.extend(chunk)
+    require(len(payload) <= 512*1024, 'Oversized parked report')
+  require(peer.wait(timeout=1) == 0, 'Jetson observation failed')
+  row = json.loads(payload)
+  if row.get('status') == 'aborted':
+    raise RuntimeError(f"Jetson {row.get('phase')}: {str(row.get('error'))[:180]}")
+  require(len(markers) == COUNT, 'Missing hybrid progress')
+  while not sync.poll(.05):
+    check()
+    require(time.monotonic() < local_end, 'Parallel replay deadline')
+  local = json.loads(sync.recv_bytes(2048))
+  stamps, changed = local['completed'], local['different_values']
+  require(len(stamps) == COUNT and all(type(t) is int for t in stamps)
+          and all(a < b for a, b in zip([markers[0], *stamps], [*stamps, time.monotonic_ns()], strict=True))
+          and type(changed) is int and 0 <= changed <= COUNT*OUTPUTS, 'Invalid local replay receipt')
+  # The last write begins before the Jetson has the complete batch. Bound the
+  # overlap using durations as well, so a buffered final marker cannot grant it.
+  elapsed = row.get('receive_to_end_ns')
+  require(type(elapsed) is int and 0 < elapsed <= 330_000_000_000 and 0 < last_write_ns < markers[0],
+          'Missing hybrid duration')
+  return row, dict(scope='offroad_qcom_and_hybrid_receipts', local_frames=len(stamps), hybrid_frames=len(markers),
+                   different_values=changed, local_completions_during_replies=sum(
+                     t < markers[-1] and t-last_write_ns < elapsed for t in stamps),
+                   first_local_from_write_ms=round((stamps[0]-last_write_ns)/1e6, 3),
+                   jetson_receive_to_end_ms=round(elapsed/1e6, 3),
+                   reply_span_ms=round((markers[-1]-markers[0])/1e6, 3))
+
+
+def remote(batch, digest, ctx, sm):
   guard_offroad()
   probe.require_usb_route('usb0')
   source = replay_source(digest)
   command = probe.ssh_command(None) + [str(level5.ROOT/'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
-  guard_offroad()
-  with probe.child(command) as peer:
-    probe.read_peer(peer, ready=True, timeout=25)
-    probe.require_usb_route('usb0')
-    upload(peer.stdin.fileno(), batch, guard_offroad)
-    result = probe.read_peer(peer, timeout=330)
+  check_stopped(sm)
+  memory_floor(1024)
+  sync, worker = ctx.Pipe()
+  child = ctx.Process(target=local_replay, args=(os.getpid(), None, None, None, batch, worker))
+  def check():
+    check_stopped(sm)
+    memory_floor(512)
+    require(child.exitcode in (None, 0), 'Parallel QCOM worker failed')
+  with sync, worker:
+    child.start()
+    worker.close()
+    try:
+      deadline = time.monotonic()+60
+      while not sync.poll(.05):
+        check()
+        require(time.monotonic() < deadline, 'Parallel QCOM startup deadline')
+      require(sync.recv_bytes(8) == b'ready', 'Parallel QCOM not ready')
+      check()
+      with probe.child(command) as peer:
+        probe.read_peer(peer, ready=True, timeout=25)
+        probe.require_usb_route('usb0')
+        last_write_ns = upload(peer.stdin.fileno(), batch, check)
+        result = parallel_report(peer, sync, check, last_write_ns)
+      child.join(2)
+      require(child.exitcode == 0, 'Parallel QCOM did not exit cleanly')
+    finally:
+      if child.is_alive():
+        child.kill()
+      child.join()
+      child.close()
   guard_offroad()
   probe.require_usb_route('usb0')
   return result
@@ -512,7 +727,8 @@ def observe(report, batch, ctx, params, sm):
   require(before['carrier'] is True and before['port7000_listeners'], 'NCM and port 7000 required')
   probe.require_usb_route('usb0')
   report['phase'] = 'parked_capture'
-  report['capture'], raw, layout, transforms = capture(params, sm, ctx)
+  report['capture_trace'] = {}
+  report['capture'], raw, layout, transforms = capture(params, sm, ctx, report['capture_trace'])
   try:
     report['phase'] = 'wait_offroad'
     wait_offroad(params, sm)
@@ -526,19 +742,33 @@ def observe(report, batch, ctx, params, sm):
   report['phase'] = 'jetson_replay'
   print('기존 USB NCM 연결로 Jetson 원본 CPU와 혼합 추론을 비교합니다.', file=sys.stderr, flush=True)
   check_stopped(sm)
-  result = remote(batch, digest)
+  result, parallel = remote(batch, digest, ctx, sm)
   check_stopped(sm)
+  require(hashlib.sha256(batch).hexdigest() == digest, 'Local replay input changed')
   exact = validate_result(result, digest)
   report.update(comparisons=result['comparisons'], diagnostic_cpu_with_comma_history=result['diagnostic_cpu_with_comma_history'],
                 gpu_frames=result['gpu_frames'], fixed_exact=result['fixed_exact'],
-                screen_exact=result['screen_exact'])
+                screen_exact=result['screen_exact'], parallel=parallel, recovery=result['recovery'])
+  exact = exact and parallel['different_values'] == 0
+  report['comparison_exact'] = exact
   report['phase'] = 'final_checks'
   guard_offroad()
   keep = level5.home_preservation(before, level5.home_ncm_snapshot())
   require(keep['same_usb0'] and keep['same_listener'], 'NCM or 7000 listener changed')
+  report['ncm_boundaries_verified'] = True
   require(sha256_file(NATIVE_MODEL)[0] == level5.MODEL, 'Native model changed')
+  if exact:
+    report['phase'] = 'isolated_recovery'
+    local = np.frombuffer(batch, '<f4', 4*OUTPUTS, offset=COUNT*PIXELS).reshape(4, OUTPUTS)
+    reference = [row.astype('<f2').tobytes() for row in local]
+    require(level5.verify_recovery(result['recovery'], reference, parked=True) and result['recovery']['before_237ms'],
+            'Incomplete isolated recovery')
+    report['isolated_recovery_verified'] = True
+    report['phase'] = 'parallel_replay'
+    require(parallel['local_completions_during_replies'] > 0, 'No observed parallel replay window')
+    report['parallel_replay_observed'] = True
   guard_offroad()
-  report.update(status='parked_replay_exact' if exact else 'accuracy_rejected', exact=exact, ncm_boundaries_verified=True)
+  report.update(phase='complete', status='parked_replay_exact' if exact else 'accuracy_rejected', exact=exact)
 
 
 def main():
@@ -549,6 +779,7 @@ def main():
   report = dict(status='aborted', phase='preflight', exact=False, model_sha256=level5.MODEL, absolute_limit=level5.LIMIT,
                 transport='ssh_over_usb_ncm', policy='neutral_lhd_reset', bulk_measured=False, live_inference_measured=False,
                 physical_hud_verified=False, vehicle_fallback_verified=False, vehicle_data_published=False,
+                isolated_recovery_verified=False, parallel_replay_observed=False,
                 driving_approved=False, production_cache_published=False)
   try:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
