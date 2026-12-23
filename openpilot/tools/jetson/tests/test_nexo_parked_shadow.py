@@ -89,7 +89,7 @@ def test_wait_does_not_switch_after_drive(monkeypatch):
   sm = SM()
   sm['carState'].gearShifter = 'drive'
   with pytest.raises(ValueError, match='Park lost'):
-    p.wait_offroad(NS(get_bool=lambda _: False), sm)
+    p.wait_offroad(NS(get_bool=lambda _: False), sm, {}, 7)
 
 
 class Camera:
@@ -252,14 +252,23 @@ def test_remote_upload(fault, monkeypatch):
       replay.receive()
 
 
-def test_flags_are_required(monkeypatch):
-  monkeypatch.setattr(sys, 'argv', ['parked_shadow.py'])
+@pytest.mark.parametrize('flags', [[], ['--parked-fe-no-research'], ['--check-offroad-link-only'],
+                                   ['--parked-fe-no-research', '--check-offroad-link-only', '--allow-offroad-camera-replay-to-jetson']])
+def test_flags_are_required(monkeypatch, flags):
+  monkeypatch.setattr(sys, 'argv', ['parked_shadow.py', *flags])
   with pytest.raises(SystemExit):
     p.main()
 
 
+@pytest.fixture
+def usb(monkeypatch):
+  values = dict(state='configured', current_speed='super-speed', carrier='1', ifindex='7')
+  monkeypatch.setattr(p.probe, 'read', lambda path: values[path.name])
+  return values
+
+
 @pytest.mark.parametrize('fault', ['ok', 'old', 'manager', 'device', 'duplicate', 'restart', 'should_run', 'ignition', 'controls', 'unknown'])
-def test_shutdown_needs_fresh_manager_and_device(monkeypatch, fault):
+def test_shutdown_needs_fresh_manager_and_device(monkeypatch, fault, usb):
   sm = SM()
   seen = []
   def update(ms):
@@ -281,12 +290,133 @@ def test_shutdown_needs_fresh_manager_and_device(monkeypatch, fault):
   monkeypatch.setattr(p, 'no_external', lambda: None)
   monkeypatch.setattr(p, 'guard_offroad', lambda: None)
   params = NS(get_bool=lambda k: k == 'IsOffroad' and (fault != 'restart' or len(seen) == 1))
+  trace = {}
   if fault == 'ok':
-    p.wait_offroad(params, sm)
-    assert len(seen) == 2
+    p.wait_offroad(params, sm, trace, 7)
+    assert len(seen) == 2 and not trace['pending_messages'] and trace['modeld_running'] is False
   else:
     with pytest.raises((ValueError, TimeoutError)):
-      p.wait_offroad(params, sm)
+      p.wait_offroad(params, sm, trace, 7)
+    if fault == 'old':
+      assert trace['pending_messages'] == ['deviceState.before_offroad']
+    if fault == 'ignition':
+      assert trace['ignition_can'] and not trace['ignition_line']
+
+
+@pytest.mark.parametrize('fault', ['onroad', 'line', 'late', 'invalid', 'stale', 'future', 'missing_panda'])
+def test_shutdown_deadline_and_reason(monkeypatch, fault, usb):
+  sm, trace, tick = SM(), {}, [0]
+  monkeypatch.setattr(p, 'no_external', lambda: None)
+  monkeypatch.setattr(p, 'guard_offroad', lambda: None)
+  monkeypatch.setattr(p.time, 'monotonic_ns', lambda: tick[0])
+  def update(ms):
+    tick[0] += 45_000_000_000
+    sm.logMonoTime = dict.fromkeys(sm, tick[0])
+    sm['deviceState'].started = False
+    sm['managerState'].processes = [NS(name='modeld', running=False, shouldBeRunning=False)]
+    sm['pandaStates'] = [] if fault == 'missing_panda' else [NS(pandaType='redPanda', ignitionLine=fault == 'line',
+                                                               controlsAllowed=False, ignitionCan=False)]
+    sm.valid['deviceState'] = fault != 'invalid'
+    sm.logMonoTime['managerState'] += {'stale': -1_000_000_001, 'future': 1}.get(fault, 0)
+  sm.update = update
+  params = NS(get_bool=lambda k: k == ('IsOnroad' if fault == 'onroad' else 'IsOffroad'))
+  with pytest.raises(TimeoutError):
+    p.wait_offroad(params, sm, trace, 7)
+  assert trace['timed_out'] and trace['elapsed_ms'] == 90000
+  assert trace['is_onroad'] == (fault == 'onroad') and ('offroad_at_ms' in trace) == (fault != 'onroad')
+  assert trace['pandas_known'] == (fault != 'missing_panda') and trace['ignition_line'] == (fault == 'line')
+  assert trace['pending_messages'] == {'invalid': ['deviceState.invalid'], 'stale': ['managerState.stale'],
+                                       'future': ['managerState.clock']}.get(fault, [])
+  json.dumps(trace, allow_nan=False)
+
+
+@pytest.mark.parametrize('changed', [('state', 'not attached'), ('carrier', '0'), ('ifindex', '8'), ('current_speed', None)])
+def test_shutdown_link_loss_before_offroad_erases_camera(monkeypatch, usb, changed):
+  raw = bytearray(b'private')
+  sm, report = SM(), {'exact': False}
+  monkeypatch.setattr(p, 'ncm_baseline', lambda: dict(usb0_ifindex=7))
+  monkeypatch.setattr(p, 'capture_once_or_resubscribe', lambda *a: (({}, raw, (), ()), sm))
+  monkeypatch.setattr(p, 'no_external', lambda: None)
+  monkeypatch.setattr(p, 'local_checked', lambda *a: pytest.fail('no replay on link loss'))
+  usb[changed[0]] = changed[1]
+  with pytest.raises(ValueError, match='USB NCM lost'):
+    p.observe(report, None, None, NS(get_bool=lambda key: key == 'IsOnroad'), sm)
+  assert not any(raw) and report['phase'] == 'wait_offroad'
+  assert report['shutdown_trace']['ignition_line'] and 'usb' in report['shutdown_trace']
+
+
+@pytest.mark.parametrize('fault', ['ok', 'early_loss', 'offroad_loss', 'restart', 'old_peer', 'future', 'old_record',
+                                   'inference', 'changed_listener', 'missing', 'park', 'no_peer', 'reboot', 'frozen', 'legacy'])
+def test_offroad_link_cli_no_capture(monkeypatch, tmp_path, capsys, usb, fault):
+  from openpilot.tools.jetson import jetlink_ai_indicator as indicator
+  sm, tick = SM(), [10.]
+  params = NS(get_bool=lambda k: k == ('IsOnroad' if tick[0] < 10.4 else 'IsOffroad'))
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', NS(Params=lambda: params))
+  monkeypatch.setattr(sys, 'argv', ['parked_shadow.py', '--parked-fe-no-research', '--check-offroad-link-only'])
+  monkeypatch.setattr(p.resource, 'setrlimit', lambda *a: None)
+  monkeypatch.setattr(p.os, 'nice', lambda *a: None)
+  monkeypatch.setattr(p, 'SHADOW_LOCK', tmp_path/'lock')
+  monkeypatch.setattr(p, 'MARKER', tmp_path/'marker')
+  monkeypatch.setattr(p, 'park_observer', lambda: sm)
+  monkeypatch.setattr(p, 'vehicle', lambda params: None)
+  monkeypatch.setattr(p.park, 'live_park_proof', lambda: (fault != 'park', 'not parked'))
+  monkeypatch.setattr(p, 'await_model', lambda *a: None)
+  monkeypatch.setattr(p.probe, 'require_usb_route', lambda iface: None)
+  monkeypatch.setattr(p.probe, 'guard', lambda: None)
+  for func in ('connect_cameras', 'ram_buffer', 'capture', 'local_checked', 'remote'):
+    monkeypatch.setattr(p, func, lambda *a: pytest.fail('camera or inference in passive test'))
+  monkeypatch.setattr(p, 'time', NS(monotonic=lambda: tick[0], monotonic_ns=lambda: round(tick[0]*1e9),
+                                    sleep=lambda duration: tick.__setitem__(0, tick[0]+duration)))
+  def update(ms):
+    if ms:
+      tick[0] += .25
+      if tick[0] == 10.25:
+        indicator.DISPLAY_STATUS.unlink()
+        if fault != 'missing':
+          peer = {} if fault == 'legacy' else dict(jetson_boot_id='other' if fault == 'reboot' else 'private_boot',
+                                                   jetson_state_mono=20 if fault == 'frozen' else 25)
+          indicator.DISPLAY_STATUS.write_text(json.dumps(dict(state='connected', hello_complete=True, inference_enabled=fault == 'inference',
+                                                             updated=10 if fault == 'old_record' else 15, peer=peer,
+                                                             last_peer_rx_mono={'old_peer': 10, 'future': 25}.get(fault, 15))))
+    sm.logMonoTime = dict.fromkeys(sm, round(tick[0]*1e9))
+    if tick[0] > 10.4:
+      sm['pandaStates'][0].ignitionLine = fault == 'restart' and tick[0] > 12
+      sm['managerState'].processes = [NS(name='modeld', running=False, shouldBeRunning=False)]
+      sm['deviceState'].started = False
+    if fault == 'early_loss' or (fault == 'offroad_loss' and tick[0] > 12):
+      usb['carrier'] = '0'
+  sm.update = update
+  def snapshot():
+    return dict(carrier=True, usb0_ifindex=7, port7000_listeners=[99 if fault == 'changed_listener' and tick[0] > 12 else 8])
+  monkeypatch.setattr(p.level5, 'home_ncm_snapshot', snapshot)
+  monkeypatch.setattr(indicator, 'DISPLAY_STATUS', tmp_path/'display')
+  if fault != 'no_peer':
+    indicator.DISPLAY_STATUS.write_text(json.dumps(dict(state='connected', hello_complete=True, inference_enabled=False,
+                                                       updated=10, last_peer_rx_mono=9, peer=dict(jetson_boot_id='private_boot',
+                                                                                                  jetson_state_mono=20))))
+  success = fault in ('ok', 'legacy')
+  assert p.main() == (0 if success else 1)
+  out = capsys.readouterr()
+  row = json.loads(out.out)
+  assert row['link_only'] and row['camera_frames'] == 0 and row['transport'] == 'passive_ncm'
+  assert not row['exact'] and not row['isolated_recovery_verified'] and not row['driving_approved']
+  assert '메모리에 확보' not in out.err
+  assert 'private_boot' not in out.out + out.err
+  if success:
+    assert row['status'] == 'offroad_link_observed' and row['shutdown_trace']['fresh_display_reply']
+    assert row['shutdown_trace']['same_jetson_boot'] is (None if fault == 'legacy' else True)
+    assert row['shutdown_trace']['peer_clock_advanced'] is (None if fault == 'legacy' else True)
+    assert row['shutdown_trace']['same_usb0'] and row['shutdown_trace']['same_listener'] and tick[0] >= 15.75
+  else:
+    assert row['status'] == 'aborted'
+    assert row['phase'] == {'early_loss': 'wait_offroad', 'park': 'park_proof', 'no_peer': 'park_proof'}.get(fault, 'offroad_link')
+    assert row['error'] == {'early_loss': 'USB NCM lost or changed during shutdown',
+                            'offroad_loss': 'USB NCM lost or changed during shutdown',
+                            'no_peer': 'No fresh Jetson Display Only reply before shutdown',
+                            'reboot': 'Jetson boot changed during shutdown', 'frozen': 'Jetson display state did not advance',
+                            'restart': 'Ignition, modeld or shutdown evidence changed',
+                            'park': 'not parked', 'changed_listener': 'NCM or 7000 listener changed'}.get(
+                              fault, 'No fresh Jetson Display Only reply after Offroad')
 
 
 @pytest.mark.parametrize('fault', ['ok', 'nan', 'shape', 'restart'])

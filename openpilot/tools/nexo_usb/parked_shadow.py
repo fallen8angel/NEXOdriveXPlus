@@ -512,8 +512,8 @@ def collect(streams, layout, check, raw, stamps=None):
   return dict(frames=COUNT, elapsed_s=round(time.monotonic()-start, 4), wide=streams[0][0] is not streams[1][0])
 
 
-def capture(params, sm, ctx, trace):
-  from openpilot.tools.jetson.state import read_fresh, RUNTIME
+def prepare_park(params, sm, trace):
+  """Prove park from service metadata before opening any camera streams."""
   trace['stage'] = 'park_proof'
   vehicle(params)
   allowed, reason = park.live_park_proof()
@@ -526,6 +526,11 @@ def capture(params, sm, ctx, trace):
     sm.update(50)
   trace['stage'] = 'startup'
   await_model(params, sm, trace)
+
+
+def capture(params, sm, ctx, trace):
+  from openpilot.tools.jetson.state import read_fresh, RUNTIME
+  prepare_park(params, sm, trace)
   trace['stage'] = 'camera_setup'
   setup = trace['setup_ms'] = {}
   def timed(name, fn, *args):
@@ -589,15 +594,48 @@ def guard_offroad():
   probe.guard()
 
 
-def wait_offroad(params, sm):
-  print('도로 영상 입력 24개를 메모리에 확보했습니다. 안전하게 주차한 상태에서 차량 시동을 꺼 주세요. 기어는 P단을 유지해 주세요.',
-        file=sys.stderr, flush=True)
-  end = time.monotonic()+90
+def shutdown_link(trace, index):
+  """A dropped carrier alone does not identify a power failure."""
+  usb = trace['usb'] = dict(state=probe.read(probe.UDC/'state'), speed=probe.read(probe.UDC/'current_speed'),
+                            carrier=probe.read(probe.NET/'usb0/carrier'), ifindex=probe.read(probe.NET/'usb0/ifindex'))
+  require(usb['state'] == 'configured' and usb['speed'] in ('super-speed', 'super-speed-plus')
+          and usb['carrier'] == '1' and usb['ifindex'] == str(index), 'USB NCM lost or changed during shutdown')
+
+
+def shutdown_status(sm, transition, now):
+  missing = []
+  for k in ('managerState', 'deviceState', 'pandaStates'):
+    stamp = sm.logMonoTime[k]
+    reason = ('invalid' if not sm.valid[k] else 'clock' if not 0 < stamp <= now else
+              'before_offroad' if transition is not None and stamp <= transition else
+              'stale' if now-stamp > 1_000_000_000 else None)
+    if reason:
+      missing.append(f'{k}.{reason}')
+  models = [proc for proc in sm['managerState'].processes if proc.name == 'modeld']
+  pandas = sm['pandaStates']
+  return dict(pending_messages=missing, started=sm['deviceState'].started, modeld_count=len(models),
+              modeld_running=models[0].running if len(models) == 1 else None,
+              modeld_expected=models[0].shouldBeRunning if len(models) == 1 else None,
+              pandas_known=bool(len(pandas)) and all(str(ps.pandaType) != 'unknown' for ps in pandas),
+              ignition_line=any(ps.ignitionLine for ps in pandas), ignition_can=any(ps.ignitionCan for ps in pandas),
+              controls_allowed=any(ps.controlsAllowed for ps in pandas))
+
+
+def wait_offroad(params, sm, trace, index, *, link_only=False):
+  intro = '영상 수집 없는 연결 검사입니다.' if link_only else '도로 영상 입력 24개를 메모리에 확보했습니다.'
+  print(f'{intro} P단과 주차 브레이크를 유지하고 지금 차량 시동만 완전히 꺼 주세요.',
+        '콤마4와 Jetson 전원 및 USB 연결이 필요합니다. 종료 확인 기한은 90초입니다.', file=sys.stderr, flush=True)
+  start = time.monotonic_ns()
+  end = start + 90_000_000_000
+  next_link = next_notice = start
   transition = None
-  while time.monotonic() < end:
+  while time.monotonic_ns() < end:
     no_external()
     sm.update(30)
-    off = params.get_bool('IsOffroad') and not params.get_bool('IsOnroad')
+    offroad, onroad = params.get_bool('IsOffroad'), params.get_bool('IsOnroad')
+    off = offroad and not onroad
+    now = time.monotonic_ns()
+    trace.update(elapsed_ms=round((now-start)/1e6, 3), is_offroad=offroad, is_onroad=onroad)
     require(transition is None or off, 'Offroad lost during shutdown')
     # CAN may stop before hardwared publishes Offroad. A stale sample never grants permission.
     if sm.updated['carState'] and sm.valid['carState']:
@@ -607,17 +645,35 @@ def wait_offroad(params, sm):
     require(not (sm['carControl'].enabled or sm['carControl'].latActive or sm['carControl'].longActive
                  or sm['selfdriveState'].active or sm['selfdriveState'].enabled or sm['controlsState'].deprecated.enabled),
             'Control active before Offroad')
+    first_off = off and transition is None
+    if not off and now < min(next_link, next_notice):
+      continue
+    trace.update(shutdown_status(sm, transition, now))
+    if first_off or now >= next_link or now >= next_notice:
+      shutdown_link(trace, index)
+      next_link = now + 200_000_000
+    # manager writes Params before stopping modeld. Require all three publishers
+    # to provide valid, fresh evidence strictly after observing that transition.
     if off:
       guard_offroad()
-      # manager writes the params before ensure_running stops modeld. Wait for new
-      # evidence from all three publishers, including when CAN has already gone quiet.
-      now = time.monotonic_ns()
-      if transition is None:
-        transition = now
-      if all(sm.valid[k] and transition < sm.logMonoTime[k] <= now and now-sm.logMonoTime[k] <= 1_000_000_000
-             for k in ('managerState', 'deviceState', 'pandaStates')) and model_state(sm, False):
-        guard_offroad()
+      if first_off:
+        transition = time.monotonic_ns()
+        trace['offroad_at_ms'] = trace['elapsed_ms']
+    if first_off or now >= next_notice:
+      print(f"종료 확인 {trace['elapsed_ms']/1000:.1f}/90초  Offroad={off}  시동선={trace['ignition_line']}",
+            f"CAN 시동={trace['ignition_can']}  modeld={trace['modeld_running']}  USB 연결 확인",
+            file=sys.stderr, flush=True)
+      next_notice = now + 5_000_000_000
+    if off and not first_off and not trace['pending_messages'] and model_state(sm, False):
+      shutdown_link(trace, index)
+      guard_offroad()
+      finished = time.monotonic_ns()
+      if finished < end and not shutdown_status(sm, transition, finished)['pending_messages']:
         return
+      if finished >= end:
+        break
+  trace.update(shutdown_status(sm, transition, time.monotonic_ns()))
+  trace['timed_out'] = True
   raise TimeoutError('Offroad, ignition or modeld shutdown timeout')
 
 
@@ -1023,17 +1079,74 @@ def capture_once_or_resubscribe(params, sm, ctx, trace):
   return capture(params, sm, ctx, trace), sm
 
 
-def observe(report, batch, ctx, params, sm):
+def ncm_baseline():
   no_external()
   before = level5.home_ncm_snapshot()
-  require(before['carrier'] is True and before['port7000_listeners'], 'NCM and port 7000 required')
+  require(before['carrier'] is True and before['port7000_listeners'] and before['usb0_ifindex'] > 0, 'NCM and port 7000 required')
   probe.require_usb_route('usb0')
+  return before
+
+
+def display_reply(since):
+  from openpilot.tools.jetson import jetlink_ai_indicator as indicator
+  # A newly written status file can still describe a stale peer.
+  display = indicator._read(indicator.DISPLAY_STATUS, time.monotonic())
+  if (not indicator._display_live(display, time.monotonic()) or display.get('inference_enabled') is not False
+      or display['last_peer_rx_mono'] <= since):
+    return None
+  peer = display.get('peer')
+  return peer if isinstance(peer, dict) else {}
+
+
+def check_link_only(report, params, sm):
+  """No VisionIPC, frame buffers, SSH, model execution or uploads."""
+  before = ncm_baseline()
+  report.update(phase='park_proof', park_trace={}, shutdown_trace={})
+  prepare_park(params, sm, report['park_trace'])
+  trace = report['shutdown_trace']
+  index = before['usb0_ifindex']
+  shutdown_link(trace, index)
+  initial = display_reply(0)
+  trace['display_before'] = initial is not None
+  require(trace['display_before'], 'No fresh Jetson Display Only reply before shutdown')
+  report['phase'] = 'wait_offroad'
+  wait_offroad(params, sm, trace, index, link_only=True)
+  report['phase'] = 'offroad_link'
+  print('시동 종료를 확인했습니다. 5초간 USB 연결과 기존 Jetson 응답을 확인합니다.', file=sys.stderr, flush=True)
+  start = time.monotonic()
+  while True:
+    shutdown_link(trace, index)
+    check_stopped(sm)
+    now = time.monotonic()
+    if now-start >= 5:
+      break
+    time.sleep(.2)
+  final = display_reply(start)
+  trace['fresh_display_reply'] = final is not None
+  keep = level5.home_preservation(before, level5.home_ncm_snapshot())
+  trace.update(same_usb0=keep['same_usb0'], same_listener=keep['same_listener'])
+  require(keep['same_usb0'] and keep['same_listener'], 'NCM or 7000 listener changed')
+  require(trace['fresh_display_reply'], 'No fresh Jetson Display Only reply after Offroad')
+  # Older HUD versions may omit boot identity. Never log either identifier.
+  ids = (initial.get('jetson_boot_id'), final.get('jetson_boot_id'))
+  trace['same_jetson_boot'] = ids[0] == ids[1] if all(isinstance(i, str) and i for i in ids) else None
+  require(trace['same_jetson_boot'] is not False, 'Jetson boot changed during shutdown')
+  stamps = (initial.get('jetson_state_mono'), final.get('jetson_state_mono'))
+  trace['peer_clock_advanced'] = stamps[1] > stamps[0] if all(type(t) in (int, float) and math.isfinite(t) for t in stamps) else None
+  require(trace['peer_clock_advanced'] is not False, 'Jetson display state did not advance')
+  probe.require_usb_route('usb0')
+  check_stopped(sm)
+  report.update(phase='complete', status='offroad_link_observed')
+
+
+def observe(report, batch, ctx, params, sm):
+  before = ncm_baseline()
   report['phase'] = 'parked_capture'
   report['capture_trace'] = {}
   (report['capture'], raw, layout, transforms), sm = capture_once_or_resubscribe(params, sm, ctx, report['capture_trace'])
   try:
     report['phase'] = 'wait_offroad'
-    wait_offroad(params, sm)
+    wait_offroad(params, sm, report.setdefault('shutdown_trace', {}), before['usb0_ifindex'])
     report['phase'] = 'local_replay'
     print('Offroad가 확인됐습니다. 콤마4 자체 모델을 분리 실행합니다.', file=sys.stderr, flush=True)
     local_checked(ctx, raw, layout, transforms, batch, sm)
@@ -1076,28 +1189,35 @@ def observe(report, batch, ctx, params, sm):
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--parked-fe-no-research', required=True, action='store_true')
-  parser.add_argument('--allow-offroad-camera-replay-to-jetson', required=True, action='store_true')
-  parser.parse_args()
+  mode = parser.add_mutually_exclusive_group(required=True)
+  mode.add_argument('--allow-offroad-camera-replay-to-jetson', action='store_true')
+  mode.add_argument('--check-offroad-link-only', action='store_true', help='Check shutdown and the existing link without camera capture or replay')
+  args = parser.parse_args()
   report = dict(status='aborted', phase='preflight', exact=False, model_sha256=level5.MODEL, absolute_limit=level5.LIMIT,
                 transport='ssh_over_usb_ncm', policy='neutral_lhd_reset', bulk_measured=False, live_inference_measured=False,
                 physical_hud_verified=False, vehicle_fallback_verified=False, vehicle_data_published=False,
                 isolated_recovery_verified=False, parallel_replay_observed=False,
                 driving_approved=False, production_cache_published=False)
+  if args.check_offroad_link_only:
+    report.update(link_only=True, transport='passive_ncm', policy=None, camera_frames=0)
   try:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.nice(5)
     with shadow_lock():
-      ctx = multiprocessing.get_context('spawn')
-      batch = ram_buffer(ctx, BATCH)
-      try:
-        from openpilot.common.params import Params
-        observe(report, batch, ctx, Params(), park_observer())
-      finally:
-        np.frombuffer(batch, np.uint8).fill(0)
+      from openpilot.common.params import Params
+      if args.check_offroad_link_only:
+        check_link_only(report, Params(), park_observer())
+      else:
+        ctx = multiprocessing.get_context('spawn')
+        batch = ram_buffer(ctx, BATCH)
+        try:
+          observe(report, batch, ctx, Params(), park_observer())
+        finally:
+          np.frombuffer(batch, np.uint8).fill(0)
   except (Exception, KeyboardInterrupt) as exc:
     report.update(status='aborted', exact=False, error=level5.failure(exc, report['phase'])['error'])
   print(json.dumps(report, indent=2, allow_nan=False))
-  return 0 if report['exact'] else 1
+  return 0 if report['exact'] or (args.check_offroad_link_only and report['status'] == 'offroad_link_observed') else 1
 
 
 if __name__ == '__main__':
