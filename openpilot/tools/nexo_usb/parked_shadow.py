@@ -106,8 +106,12 @@ class ParkedReplay:
     import numpy as np
     # Seed frame 0 independently for each fault, then recompute frames 1 and 2.
     hidden = None
+    next_frames = hashlib.sha256()
+    steps = 0
     def replay(i, restart):
-      nonlocal hidden
+      nonlocal hidden, steps
+      require(i == steps % 3 and restart == (i == 0), 'Invalid parked recovery order')
+      steps += 1
       if restart:
         reset()
         hidden = np.zeros(512, np.float32)
@@ -115,9 +119,14 @@ class ParkedReplay:
       out = run(image, self.neutral(hidden))
       require(out.dtype == np.float16 and out.shape == (OUTPUTS,) and out.tobytes() == self.expected[i].tobytes(),
               'Parked recovery drift')
+      if i == 2:
+        next_frames.update(out.tobytes())
       hidden = out[spec.output_slices['hidden_state']].copy()
       return out
-    return inject(self.expected, replay, parked=True)
+    result = inject(self.expected, replay, parked=True)
+    require(steps == 7*3, 'Incomplete parked recovery sequence')
+    result['next_frame_sha256'] = next_frames.hexdigest()
+    return result
 
   def sequence(self, spec, run, controls, *, local_feedback=False, progress_fd=None):
     import numpy as np
@@ -161,11 +170,14 @@ class ParkedReplay:
     require(hashlib.sha256(self.data).hexdigest() == self.digest, 'Replay input changed')
     values = np.stack(actual)
     original = np.stack(self.expected)
+    # The Comma independently checks these receipts over all 24 rows, including signed zeros.
+    outputs = {name: hashlib.sha256(rows.astype('<f4', copy=False).tobytes()).hexdigest()
+               for name, rows in (('comma', self.local), ('cpu', original), ('hybrid', values))}
     comparison = dict(hybrid_vs_cpu=self.difference(values, original, spec),
                       comma_vs_cpu=self.difference(self.local, original.astype(np.float32), spec),
                       comma_vs_hybrid=self.difference(self.local, values.astype(np.float32), spec))
     diagnostic = None if self.conditioned is None else self.difference(self.local, np.stack(self.conditioned).astype(np.float32), spec)
-    return dict(status='parked_replayed', frames=COUNT, batch_sha256=self.digest, fixed_exact=screen['fixed_exact'],
+    return dict(status='parked_replayed', frames=COUNT, batch_sha256=self.digest, outputs_sha256=outputs, fixed_exact=screen['fixed_exact'],
                 screen_exact=screen['photo_exact'], comparisons=comparison, gpu_frames=len(gpu.times),
                 diagnostic_cpu_with_comma_history=diagnostic, recovery=self.recovery, receive_to_end_ns=self.receive_to_end_ns)
 
@@ -181,6 +193,10 @@ def replay_source(digest):
   return level5.bundle_source(code)
 
 
+def valid_digest(value):
+  return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+
 def validate_result(row, digest):
   if row.get('status') == 'aborted':
     raise RuntimeError(f"Jetson {row.get('phase')}: {str(row.get('error'))[:180]}")
@@ -188,6 +204,12 @@ def validate_result(row, digest):
           all(type(row.get(k)) is int and row[k] == COUNT for k in ('frames', 'gpu_frames', 'fixed_exact', 'screen_exact')),
           'Unverified replay receipt')
   require(set(row['comparisons']) == {'hybrid_vs_cpu', 'comma_vs_cpu', 'comma_vs_hybrid'}, 'Incomplete comparisons')
+  outputs = row.get('outputs_sha256')
+  require(isinstance(outputs, dict) and set(outputs) == {'comma', 'cpu', 'hybrid'} and all(map(valid_digest, outputs.values())),
+          'Missing output receipts')
+  for key, comparison in row['comparisons'].items():
+    a, b = key.split('_vs_')
+    require((outputs[a] == outputs[b]) == (comparison['different_values'] == 0), 'Inconsistent output receipts')
   diagnostic = row['diagnostic_cpu_with_comma_history']
   require((diagnostic is None) == (row['comparisons']['comma_vs_cpu']['different_frames'] == 0),
           'Inconsistent history diagnostic')
@@ -841,18 +863,20 @@ def local_policy(parent):
 def local_replay(parent, raw, layout, transforms, batch, sync=None):
   spec, jits, Tensor, make_input_queues = local_policy(parent)
   from openpilot.selfdrive.modeld.compile_modeld import POLICY_INPUTS, WARP_INPUTS
-  queues, inputs = make_input_queues(spec.input_shapes, 4, device='QCOM')
-  args = {k: queues[k] for k in POLICY_INPUTS}
   if sync is not None:
     with sync:
+      args, inputs, warm_ns = warm_qcom(spec, jits, Tensor, make_input_queues, POLICY_INPUTS)
       sync.send_bytes(b'ready')
       deadline = time.monotonic()+390
       while not sync.poll(.05):
         guard_offroad()
         require(time.monotonic() < deadline, 'Shadow start deadline')
       require(sync.recv_bytes(8) == b'start', 'Unexpected shadow request')
-      sync.send_bytes(json.dumps(repeat_policy(batch, spec, jits, args, inputs, Tensor)).encode())
+      receipt = repeat_policy(batch, spec, jits, args, inputs, Tensor)
+      sync.send_bytes(json.dumps(dict(receipt, warm_ns=warm_ns)).encode())
     return
+  queues, inputs = make_input_queues(spec.input_shapes, 4, device='QCOM')
+  args = {k: queues[k] for k in POLICY_INPUTS}
   warp_args = {k: queues[k] for k in WARP_INPUTS}
   replay_local_frames(raw, layout, transforms, batch, spec, jits, args, warp_args, inputs, Tensor)
 
@@ -865,21 +889,27 @@ def policy_step(warped, spec, jits, args, inputs):
   return values[0]
 
 
-def bench_qcom_worker(parent, slot, pipe):
-  """Detached synthetic Bulk trial only. The child cannot submit a USB request."""
-  spec, jits, Tensor, make_input_queues = local_policy(parent)
-  from openpilot.selfdrive.modeld.compile_modeld import POLICY_INPUTS
+def warm_qcom(spec, jits, tensor, make_input_queues, policy_inputs):
+  """Pay first-use costs before readiness and discard all warm-up history."""
   def new_history():
     queues, inputs = make_input_queues(spec.input_shapes, 4, device='QCOM')
-    return {k: queues[k] for k in POLICY_INPUTS}, inputs
+    return {k: queues[k] for k in policy_inputs}, inputs
   guard_offroad()
   start = time.perf_counter_ns()
-  blank = Tensor(np.zeros(spec.warped_shape, np.uint8), device='QCOM').realize()
+  blank = tensor(np.zeros(spec.warped_shape, np.uint8), device='QCOM').realize()
   policy_step(blank, spec, jits, *new_history())
   warm_ns = time.perf_counter_ns()-start
   # The warm-up must never supply feedback to frame zero.
   args, inputs = new_history()
   guard_offroad()
+  return args, inputs, warm_ns
+
+
+def bench_qcom_worker(parent, slot, pipe):
+  """Detached synthetic Bulk trial only. The child cannot submit a USB request."""
+  spec, jits, Tensor, make_input_queues = local_policy(parent)
+  from openpilot.selfdrive.modeld.compile_modeld import POLICY_INPUTS
+  args, inputs, warm_ns = warm_qcom(spec, jits, Tensor, make_input_queues, POLICY_INPUTS)
   with pipe:
     pipe.send_bytes(struct.pack('<Q', warm_ns))
     bench_qcom_loop(slot, pipe, spec, jits, args, inputs, Tensor)
@@ -1025,14 +1055,16 @@ def repeat_policy(batch, spec, jits, args, inputs, tensor):
   expected = np.frombuffer(view, '<f4', COUNT*OUTPUTS, offset=COUNT*PIXELS).reshape(COUNT, OUTPUTS)
   inputs['traffic_convention'][:] = [1, 0]
   completed, mismatches = [], 0
+  outputs = hashlib.sha256()
   for image, target in zip(images, expected, strict=True):
     guard_offroad()
     warped = tensor(image.copy(), device='QCOM').realize()
     actual = policy_step(warped, spec, jits, args, inputs)
     completed.append(time.monotonic_ns())
+    outputs.update(actual.astype('<f4', copy=False).tobytes())
     mismatches += int(np.count_nonzero(actual.view(np.uint32) != target.view(np.uint32)))
   guard_offroad()
-  return dict(completed=completed, different_values=mismatches)
+  return dict(completed=completed, different_values=mismatches, output_sha256=outputs.hexdigest())
 
 
 def replay_local_frames(raw, layout, transforms, batch, spec, jits, args, warp_args, inputs, tensor):
@@ -1063,15 +1095,15 @@ def check_stopped(sm):
           and model_state(sm, False), 'Ignition, modeld or shutdown evidence changed')
 
 
-def local_checked(ctx, raw, layout, transforms, batch, sm):
-  check_stopped(sm)
+def local_checked(ctx, raw, layout, transforms, batch, check):
+  check()
   memory_floor(1024)
   child = ctx.Process(target=local_replay, args=(os.getpid(), raw, layout, transforms, batch))
   deadline = time.monotonic()+60
   child.start()
   try:
     while child.is_alive():
-      check_stopped(sm)
+      check()
       memory_floor(512)
       require(time.monotonic() < deadline, 'Local policy deadline')
       child.join(.05)
@@ -1145,15 +1177,18 @@ def parallel_report(peer, sync, check, last_write_ns):
     require(time.monotonic() < local_end, 'Parallel replay deadline')
   local = json.loads(sync.recv_bytes(2048))
   stamps, changed = local['completed'], local['different_values']
-  require(len(stamps) == COUNT and all(type(t) is int for t in stamps)
+  require(len(stamps) == COUNT and all(type(t) is int for t in stamps) and stamps[-1]-markers[0] < 60_000_000_000
           and all(a < b for a, b in zip([markers[0], *stamps], [*stamps, time.monotonic_ns()], strict=True))
           and type(changed) is int and 0 <= changed <= COUNT*OUTPUTS, 'Invalid local replay receipt')
+  require(valid_digest(local.get('output_sha256')) and type(local.get('warm_ns')) is int and 0 < local['warm_ns'] < 60_000_000_000,
+          'Missing QCOM output or warm-up receipt')
   # The last write begins before the Jetson has the complete batch. Bound the
   # overlap using durations as well, so a buffered final marker cannot grant it.
   elapsed = row.get('receive_to_end_ns')
   require(type(elapsed) is int and 0 < elapsed <= 330_000_000_000 and 0 < last_write_ns < markers[0],
           'Missing hybrid duration')
   return row, dict(scope='offroad_qcom_and_hybrid_receipts', local_frames=len(stamps), hybrid_frames=len(markers),
+                   warm_ms=round(local['warm_ns']/1e6, 3), output_sha256=local['output_sha256'],
                    different_values=changed, local_completions_during_replies=sum(
                      t < markers[-1] and t-last_write_ns < elapsed for t in stamps),
                    first_local_from_write_ms=round((stamps[0]-last_write_ns)/1e6, 3),
@@ -1161,17 +1196,17 @@ def parallel_report(peer, sync, check, last_write_ns):
                    reply_span_ms=round((markers[-1]-markers[0])/1e6, 3))
 
 
-def remote(batch, digest, ctx, sm, check_link):
+def remote(batch, digest, ctx, check_link):
   guard_offroad()
   probe.require_usb_route('usb0')
   source = replay_source(digest)
   command = probe.ssh_command(None) + [str(level5.ROOT/'venv/bin/python') + ' -I -B -c ' + shlex.quote(source)]
-  check_stopped(sm)
+  check_link()
   memory_floor(1024)
   sync, worker = ctx.Pipe()
   child = ctx.Process(target=local_replay, args=(os.getpid(), None, None, None, batch, worker))
   def check():
-    check_stopped(sm)
+    check_link()
     memory_floor(512)
     require(child.exitcode in (None, 0), 'Parallel QCOM worker failed')
   with sync, worker:
@@ -1183,12 +1218,22 @@ def remote(batch, digest, ctx, sm, check_link):
         check()
         require(time.monotonic() < deadline, 'Parallel QCOM startup deadline')
       require(sync.recv_bytes(8) == b'ready', 'Parallel QCOM not ready')
+      require(time.monotonic() < deadline, 'Parallel QCOM startup deadline')
       check()
+      print('콤마4 병행 추론 예열 완료. Jetson 수신 준비를 확인합니다.', file=sys.stderr, flush=True)
       with probe.child(command) as peer:
-        probe.read_peer(peer, ready=True, timeout=25)
+        # Poll through SSH startup as well. The installed probe still checks the exact greeting.
+        deadline = time.monotonic()+25
+        while not select.select([peer.stdout], [], [], .05)[0]:
+          check()
+          require(time.monotonic() < deadline, 'Jetson readiness deadline')
+        probe.read_peer(peer, ready=True, timeout=deadline-time.monotonic())
+        require(time.monotonic() < deadline, 'Jetson readiness deadline')
         probe.require_usb_route('usb0')
-        check_link()
+        check_link(force=True)
         last_write_ns = upload(peer.stdin.fileno(), batch, check)
+        print('24프레임 전송 완료. 원본 비교와 격리 복귀 7종을 확인하는 동안 차량 전원을 꺼 둔 채 기다려 주세요.',
+              file=sys.stderr, flush=True)
         result = parallel_report(peer, sync, check, last_write_ns)
       child.join(2)
       require(child.exitcode == 0, 'Parallel QCOM did not exit cleanly')
@@ -1310,6 +1355,47 @@ def verify_shutdown_link(report, params, sm, before, *, link_only):
   report['offroad_link_observed'] = True
 
 
+def replay_guard(report, sm, before):
+  """Keep checking the source and NCM while local inference and the SSH peer are busy."""
+  trace = report['shutdown_trace']
+  stats = report['replay_monitor'] = dict(usb_checks=0, listener_checks=0)
+  next_usb = next_listener = 0
+  def check(*, force=False):
+    nonlocal next_usb, next_listener
+    check_stopped(sm)
+    check_panda_source(sm['pandaStates'], trace)
+    now = time.monotonic()
+    if force or now >= next_usb:
+      shutdown_link(trace, before['usb0_ifindex'])
+      stats['usb_checks'] += 1
+      next_usb = now+.2
+    if force or now >= next_listener:
+      keep = level5.home_preservation(before, level5.home_ncm_snapshot())
+      require(keep['same_usb0'] and keep['same_listener'], 'NCM or 7000 listener changed')
+      stats['listener_checks'] += 1
+      next_listener = now+1
+  return check
+
+
+def verify_outputs(batch, result, parallel):
+  """Verify the Jetson's local copy and the second QCOM run against the actual first pass."""
+  outputs = memoryview(batch).cast('B')[COUNT*PIXELS:]
+  require(len(outputs) == COUNT*OUTPUTS*4, 'Incomplete local outputs')
+  first = hashlib.sha256(outputs).hexdigest()
+  require(first == result['outputs_sha256']['comma'], 'Returned local output receipt changed')
+  require(valid_digest(parallel.get('output_sha256')) and
+          (first == parallel['output_sha256']) == (parallel['different_values'] == 0), 'Inconsistent QCOM repeat receipt')
+  return parallel['different_values'] == 0
+
+
+def verify_parked_recovery(recovery, reference):
+  require(level5.verify_recovery(recovery, reference, parked=True) and recovery['before_237ms'],
+          'Incomplete isolated recovery')
+  require(recovery.get('next_frame_sha256') == hashlib.sha256(reference[2]*7).hexdigest(),
+          'Recovery next-frame drift')
+  return len(recovery['elapsed_ms'])
+
+
 def observe(report, batch, ctx, params, sm):
   before = ncm_baseline()
   report['phase'] = 'parked_capture'
@@ -1320,41 +1406,35 @@ def observe(report, batch, ctx, params, sm):
     verify_shutdown_link(report, params, sm, before, link_only=False)
     report['phase'] = 'local_replay'
     print('Offroad가 확인됐습니다. 콤마4 자체 모델을 분리 실행합니다.', file=sys.stderr, flush=True)
-    local_checked(ctx, raw, layout, transforms, batch, sm)
+    check_link = replay_guard(report, sm, before)
+    local_checked(ctx, raw, layout, transforms, batch, check_link)
   finally:
     np.frombuffer(raw, np.uint8).fill(0)
     del raw
   digest = hashlib.sha256(batch).hexdigest()
   report['phase'] = 'pre_upload'
-  def check_link():
-    check_stopped(sm)
-    check_panda_source(sm['pandaStates'], report['shutdown_trace'])
-    shutdown_link(report['shutdown_trace'], before['usb0_ifindex'])
-    keep = level5.home_preservation(before, level5.home_ncm_snapshot())
-    require(keep['same_usb0'] and keep['same_listener'], 'NCM or 7000 listener changed')
-  check_link()
+  check_link(force=True)
   report['phase'] = 'jetson_replay'
   print('기존 USB NCM 연결로 Jetson 원본 CPU와 혼합 추론을 비교합니다.', file=sys.stderr, flush=True)
-  check_stopped(sm)
-  result, parallel = remote(batch, digest, ctx, sm, check_link)
-  check_stopped(sm)
+  result, parallel = remote(batch, digest, ctx, check_link)
+  check_link()
   require(hashlib.sha256(batch).hexdigest() == digest, 'Local replay input changed')
   exact = validate_result(result, digest)
   report.update(comparisons=result['comparisons'], diagnostic_cpu_with_comma_history=result['diagnostic_cpu_with_comma_history'],
                 gpu_frames=result['gpu_frames'], fixed_exact=result['fixed_exact'],
                 screen_exact=result['screen_exact'], parallel=parallel, recovery=result['recovery'])
-  exact = exact and parallel['different_values'] == 0
+  exact = verify_outputs(batch, result, parallel) and exact
   report['comparison_exact'] = exact
+  report['values_per_comparison'] = COUNT*OUTPUTS
   report['phase'] = 'final_checks'
-  check_link()
-  report['ncm_boundaries_verified'] = True
   require(sha256_file(NATIVE_MODEL)[0] == level5.MODEL, 'Native model changed')
+  check_link(force=True)
+  report['ncm_boundaries_verified'] = True
   if exact:
     report['phase'] = 'isolated_recovery'
     local = np.frombuffer(batch, '<f4', 4*OUTPUTS, offset=COUNT*PIXELS).reshape(4, OUTPUTS)
     reference = [row.astype('<f2').tobytes() for row in local]
-    require(level5.verify_recovery(result['recovery'], reference, parked=True) and result['recovery']['before_237ms'],
-            'Incomplete isolated recovery')
+    report['verified_recovery_cases'] = verify_parked_recovery(result['recovery'], reference)
     report['isolated_recovery_verified'] = True
     report['phase'] = 'parallel_replay'
     require(parallel['local_completions_during_replies'] > 0, 'No observed parallel replay window')
@@ -1363,9 +1443,21 @@ def observe(report, batch, ctx, params, sm):
   report.update(phase='complete', status='parked_replay_exact' if exact else 'accuracy_rejected', exact=exact)
 
 
+def confirm_shutdown_ready():
+  """Operator readiness only. Never use terminal input as evidence of ignition or Park."""
+  print('현장에서 시동과 ACC를 모두 끌 수 있을 때만 시작하세요. 지금은 시동을 켜 두세요.',
+        '종료 안내가 나오면 직접 차량 전원을 끌 준비가 되셨을 때 60초 안에 READY를 입력하고 Enter를 눌러 주세요.',
+        '그 외 입력은 검사를 취소합니다.', sep='\n', file=sys.stderr, flush=True)
+  require(sys.stdin.isatty(), 'Interactive terminal required')
+  end = time.monotonic()+60
+  require(select.select([sys.stdin], [], [], 60)[0] and sys.stdin.readline(16).strip() == 'READY'
+          and time.monotonic() < end, 'Shutdown readiness not confirmed')
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--parked-fe-no-research', required=True, action='store_true')
+  parser.add_argument('--guide-shutdown', action='store_true', help='Confirm readiness at the terminal before starting the parked check')
   mode = parser.add_mutually_exclusive_group(required=True)
   mode.add_argument('--allow-offroad-camera-replay-to-jetson', action='store_true')
   mode.add_argument('--check-offroad-link-only', action='store_true', help='Check shutdown and the existing link without camera capture or replay')
@@ -1382,6 +1474,10 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.nice(5)
     with shadow_lock():
+      if args.guide_shutdown:
+        report['phase'] = 'operator_ready'
+        confirm_shutdown_ready()
+        report['phase'] = 'preflight'
       from openpilot.common.params import Params
       print('현장에서 P단과 주차 브레이크를 유지해 주세요. 차량 전원은 종료 안내가 나올 때까지 켜 두세요.',
             file=sys.stderr, flush=True)
@@ -1396,13 +1492,16 @@ def main():
           np.frombuffer(batch, np.uint8).fill(0)
   except (Exception, KeyboardInterrupt) as exc:
     report.update(status='aborted', exact=False, error=level5.failure(exc, report['phase'])['error'])
+    if report['phase'] == 'operator_ready':
+      print('준비 확인을 마치지 않아 촬영과 전송 없이 종료했습니다.', file=sys.stderr, flush=True)
     if report['phase'] == 'wait_offroad' and report['shutdown_trace'].get('timed_out'):
       report['error'] = 'Offroad timeout: ' + report['shutdown_trace']['stage']
       if report['shutdown_trace']['stage'] == 'ignition_line':
         print('90초 동안 시동선 해제를 확인하지 못했습니다. 영상 재생과 전송은 진행하지 않았습니다.',
               '이미 ACC까지 끄셨다면 반복 검사 전에 하네스와 전원 구성을 점검해 주세요.', file=sys.stderr, flush=True)
-  if not args.check_offroad_link_only and report['status'] == 'parked_replay_exact':
-    print('정차 영상 24개 출력 일치 및 격리 장애 복귀 7종 확인. 실차 주행용 추론은 비활성 상태입니다.', file=sys.stderr, flush=True)
+  if report['status'] == 'parked_replay_exact':
+    print('Offroad·USB 확인, 24프레임 출력 일치, 병행 재생 및 격리 장애 복귀 7종 통과. 주행용 외장 추론은 비활성 상태입니다.',
+          file=sys.stderr, flush=True)
   print(json.dumps(report, indent=2, allow_nan=False))
   return 0 if report['exact'] or (args.check_offroad_link_only and report['status'] == 'offroad_link_observed') else 1
 

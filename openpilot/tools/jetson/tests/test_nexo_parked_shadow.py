@@ -156,8 +156,9 @@ def test_jetson_worker_isolated(source):
     assert s not in inspect.getsource(p)
 
 
-def sample(fault='ok', cls=p.ParkedReplay):
-  payload = bytearray(p.BATCH)
+def sample(fault='ok', cls=p.ParkedReplay, payload=None):
+  if payload is None:
+    payload = bytearray(p.BATCH)
   frames = np.frombuffer(payload, np.uint8, p.COUNT*p.PIXELS).reshape(p.COUNT, -1)
   frames[:, 0] = np.arange(1, 25)
   local = np.frombuffer(payload, '<f4', p.COUNT*p.OUTPUTS, offset=p.COUNT*p.PIXELS).reshape(p.COUNT, p.OUTPUTS)
@@ -203,12 +204,32 @@ def test_independent_recurrent_and_output_checks(fault, source):
   assert len(json.dumps(report)) < 3000
 
 
-@pytest.mark.parametrize('field', ['frames', 'screen_exact', 'fixed_exact', 'gpu_frames', 'batch_sha256', 'comparisons'])
+@pytest.mark.parametrize('field', ['frames', 'screen_exact', 'fixed_exact', 'gpu_frames', 'batch_sha256', 'comparisons', 'outputs_sha256'])
 def test_forged_receipt(field):
   report, digest = sample()
   report[field] = {} if field == 'comparisons' else 0
   with pytest.raises(ValueError):
     p.validate_result(report, digest)
+
+
+@pytest.mark.parametrize('fault', ['comma', 'cpu', 'hybrid', 'all', 'repeat', 'missing', 'fake_mismatch'])
+def test_independent_output_receipts(fault):
+  batch = bytearray(p.BATCH)
+  row, digest = sample(payload=batch)
+  outputs = row['outputs_sha256']
+  parallel = dict(different_values=0, output_sha256=outputs['comma'])
+  assert p.validate_result(row, digest) and p.verify_outputs(batch, row, parallel)
+  if fault in outputs:
+    outputs[fault] = '0'*64
+  if fault == 'all':
+    row['outputs_sha256'] = dict.fromkeys(outputs, '0'*64)
+  if fault in ('repeat', 'missing'):
+    parallel['output_sha256'] = 'a'*64 if fault == 'repeat' else None
+  if fault == 'fake_mismatch':
+    parallel['different_values'] = 1
+  with pytest.raises(ValueError):
+    p.validate_result(row, digest)
+    p.verify_outputs(batch, row, parallel)
 
 
 def test_partial_upload_and_loss(monkeypatch):
@@ -282,6 +303,40 @@ def usb(monkeypatch):
   values = dict(state='configured', current_speed='super-speed', carrier='1', ifindex='7', carrier_changes='4')
   monkeypatch.setattr(p.probe, 'read', lambda path: values[path.name])
   return values
+
+
+@pytest.mark.parametrize('case', ['ok', 'no_tty', 'empty', 'wrong', 'expired', 'silent'])
+def test_guidance_before_any_camera_or_link(monkeypatch, case):
+  lines = {'empty': '', 'wrong': 'OFF\n'}
+  monkeypatch.setattr(sys, 'stdin', NS(isatty=lambda: case != 'no_tty', readline=lambda n: lines.get(case, 'READY\n')))
+  monkeypatch.setattr(p.select, 'select', lambda *a: ([] if case == 'silent' else [sys.stdin], [], []))
+  monkeypatch.setattr(p, 'time', NS(monotonic=iter([10, 70 if case == 'expired' else 11]).__next__))
+  if case == 'ok':
+    p.confirm_shutdown_ready()
+  else:
+    with pytest.raises(ValueError):
+      p.confirm_shutdown_ready()
+
+
+@pytest.mark.parametrize('phase', ['camera', 'passive'])
+def test_cancel_guided_run(monkeypatch, tmp_path, capsys, phase):
+  mode = '--check-offroad-link-only' if phase == 'passive' else '--allow-offroad-camera-replay-to-jetson'
+  monkeypatch.setattr(sys, 'argv', ['parked_shadow.py', '--parked-fe-no-research', '--guide-shutdown', mode])
+  monkeypatch.setattr(sys, 'stdin', NS(isatty=lambda: False))
+  monkeypatch.setattr(p.resource, 'setrlimit', lambda *a: None)
+  monkeypatch.setattr(p.os, 'nice', lambda *a: None)
+  monkeypatch.setattr(p, 'SHADOW_LOCK', tmp_path/'lock')
+  for action in ('ram_buffer', 'observe', 'check_link_only', 'park_observer'):
+    monkeypatch.setattr(p, action, lambda *a: pytest.fail('unexpected access'))
+  assert p.main() == 1
+  row = json.loads(capsys.readouterr().out)
+  assert row['phase'] == 'operator_ready' and row['status'] == 'aborted' and not row['offroad_link_observed']
+
+
+def recovery_fixture(batch, fast=True):
+  third = np.frombuffer(batch, '<f4', p.OUTPUTS, offset=p.COUNT*p.PIXELS+8*p.OUTPUTS)
+  return dict(before_237ms=fast, next_frame_sha256=hashlib.sha256(third.astype('<f2').tobytes()*7).hexdigest(),
+              elapsed_ms=dict.fromkeys(('late', 'closed', 'stale', 'short', 'nan', 'auth', 'late237'), 100))
 
 
 @pytest.mark.parametrize('fault', ['ok', 'old', 'manager', 'device', 'duplicate', 'restart', 'should_run', 'ignition', 'controls', 'unknown'])
@@ -425,12 +480,16 @@ def test_combined_parked_shutdown_and_replay(monkeypatch, usb, fault, stage, cap
   def qcom(*args):
     assert tick[0] >= 22 and any(raw)
     calls.append('qcom')
-  def remote(data, digest, ctx, observer, check_link):
+  def remote(data, digest, ctx, check_link):
     assert not any(raw)
-    check_link()
+    check_link(force=True)
     calls.append('jetson')
-    return (dict(sample('ok')[0], batch_sha256=digest, recovery={'before_237ms': True}),
-            dict(different_values=0, local_completions_during_replies=15))
+    row, actual = sample(payload=data)
+    assert actual == digest
+    return (dict(row, recovery=recovery_fixture(data)),
+            dict(different_values=0, output_sha256=row['outputs_sha256']['comma'], local_completions_during_replies=15))
+  if fault == 'ok':
+    sample(payload=batch)
   monkeypatch.setattr(p, 'local_checked', qcom)
   monkeypatch.setattr(p, 'remote', remote)
   monkeypatch.setattr(p.level5, 'verify_recovery', lambda row, reference, parked: parked and len(reference) == 4)
@@ -444,6 +503,7 @@ def test_combined_parked_shutdown_and_replay(monkeypatch, usb, fault, stage, cap
   assert not row['driving_approved'] and not row['vehicle_fallback_verified']
   if fault == 'ok':
     assert calls == ['before', 'after', 'after', 'qcom', 'jetson']
+    assert row['verified_recovery_cases'] == 7 and row['values_per_comparison'] == 61824
     assert out.err.count('[지금 차량 전원 OFF]') == 1 and '두 시동 신호' in out.err and '2/2회' in out.err
     assert trace['offroad_replies_ms'] == [2500, 5000] and trace['carrier_changes']['unchanged']
     assert trace['both_clear_at_ms'] == 15100 and trace['offroad_at_ms'] == 16000 and trace['verified_at_ms'] == 17000
@@ -643,7 +703,8 @@ def test_local_warp_and_independent_feedback(fault, monkeypatch):
 @pytest.mark.parametrize('fault', ['ok', 'offroad', 'qcom', 'listener', 'iface', 'remote', 'mismatch', 'repeat', 'serial', 'slow', 'pre_upload'])
 def test_phase_order_and_erasure(monkeypatch, fault, usb):
   raw, order = bytearray(b'private'), []
-  result, _ = sample('comma' if fault == 'mismatch' else 'ok')
+  payload = bytearray(p.BATCH)
+  result, _ = sample('comma' if fault == 'mismatch' else 'ok', payload=payload)
   before = dict(carrier=True, usb0_ifindex=7, port7000_listeners=[8])
   after = dict(before, usb0_ifindex=5 if fault == 'iface' else 7, port7000_listeners=[0] if fault == 'listener' else [8])
   check = dict(before, port7000_listeners=[]) if fault == 'pre_upload' else before
@@ -658,17 +719,17 @@ def test_phase_order_and_erasure(monkeypatch, fault, usb):
     order.append(phase)
     if phase == fault:
       raise ValueError(phase)
-  def remote(batch, digest, ctx, sm, check_link):
+  def remote(batch, digest, ctx, check_link):
     assert not any(raw)
     step('remote')
-    return (dict(result, batch_sha256=digest, recovery={'before_237ms': fault != 'slow'}),
-            dict(different_values=int(fault == 'repeat'), local_completions_during_replies=int(fault != 'serial')))
+    repeat_hash = '0'*64 if fault == 'repeat' else result['outputs_sha256']['comma']
+    return (dict(result, batch_sha256=digest, recovery=recovery_fixture(batch, fault != 'slow')),
+            dict(different_values=int(fault == 'repeat'), output_sha256=repeat_hash, local_completions_during_replies=int(fault != 'serial')))
   monkeypatch.setattr(p.level5, 'verify_recovery', lambda row, reference, parked: parked and len(reference) == 4)
   monkeypatch.setattr(p, 'verify_shutdown_link', lambda *a, link_only: step('wrong' if link_only else 'offroad'))
   monkeypatch.setattr(p, 'local_checked', lambda *a: step('qcom'))
   monkeypatch.setattr(p, 'remote', remote)
   report = {'exact': False, 'shutdown_trace': {}}
-  payload = bytearray(p.BATCH)
   if fault in ('ok', 'mismatch', 'repeat'):
     p.observe(report, payload, None, None, SM())
     assert report['exact'] == (fault == 'ok')
@@ -682,6 +743,61 @@ def test_phase_order_and_erasure(monkeypatch, fault, usb):
   assert not any(raw)
 
 
+@pytest.mark.parametrize('fault', ['ok', 'transient', 'listener', 'changed', 'early', 'restart'])
+def test_monitored_replay(monkeypatch, usb, fault):
+  sm = SM()
+  board = sm['pandaStates'][0]
+  board.pandaType, board.harnessStatus, board.uptime = 'cuatro', 'normal', 300
+  report = dict(shutdown_trace=dict(parked_cuatro=dict(harness='normal', uptime_s=300)))
+  clock = [10.]
+  before = dict(usb0_ifindex=7, carrier=True, port7000_listeners=[123])
+  after = before.copy()
+  monkeypatch.setattr(p, 'check_stopped', lambda sm: None)
+  monkeypatch.setattr(p, 'time', NS(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(p.level5, 'home_ncm_snapshot', lambda: after)
+  check = p.replay_guard(report, sm, before)
+  check()
+  clock[0] += .05
+  check()
+  assert report['replay_monitor'] == dict(usb_checks=1, listener_checks=1)
+  if fault == 'ok':
+    clock[0] += .2
+    check()
+    assert report['replay_monitor'] == dict(usb_checks=2, listener_checks=1)
+    check(force=True)
+    assert report['replay_monitor'] == dict(usb_checks=3, listener_checks=2)
+    return
+  if fault == 'restart':
+    board.uptime = 1
+  elif fault == 'changed':
+    board.harnessStatus = 'flipped'
+  elif fault == 'listener':
+    after['port7000_listeners'] = [321]
+    clock[0] += 1
+  else:
+    usb['carrier_changes'] = '6'
+    clock[0] += .2 if fault == 'transient' else 0
+  with pytest.raises(ValueError, match='Panda|harness|7000|carrier'):
+    check(force=fault == 'early')
+
+
+def test_qcom_warmup_discards_state(monkeypatch):
+  calls, histories = [], []
+  def queues(shapes, skip, device):
+    assert skip == 4 and device == 'QCOM'
+    state = dict(prev_feat=np.zeros(512, np.float32), traffic_convention=np.zeros(2, np.float32))
+    histories.append(state)
+    return dict(history=state['prev_feat'], unused=None), state
+  def run(warped, history):
+    assert not warped.any() and not history.any()
+    return NS(numpy=lambda: np.ones((1, p.OUTPUTS), np.float32)),
+  monkeypatch.setattr(p, 'guard_offroad', lambda: calls.append(True))
+  spec = NS(input_shapes={}, warped_shape=(2, 6, 128, 256), output_slices={'hidden_state': slice(-512, None)})
+  args, inputs, ns = p.warm_qcom(spec, {'run_policy': run}, lambda a, device: NS(realize=lambda: a), queues, ('history',))
+  assert ns > 0 and len(calls) == len(histories) == 2 and histories[0]['prev_feat'].all()
+  assert inputs is histories[1] and args['history'] is inputs['prev_feat'] and not args['history'].any()
+
+
 def test_worker_killed_when_state_changes(monkeypatch):
   events = []
   child = NS(start=lambda: events.append('started'), is_alive=lambda: True, kill=lambda: events.append('killed'),
@@ -689,10 +805,9 @@ def test_worker_killed_when_state_changes(monkeypatch):
   def check():
     if events:
       raise ValueError('Onroad')
-  monkeypatch.setattr(p, 'check_stopped', lambda _: check())
   monkeypatch.setattr(p, 'memory_floor', lambda _: None)
   with pytest.raises(ValueError, match='Onroad'):
-    p.local_checked(NS(Process=lambda **kw: child), None, None, None, None, None)
+    p.local_checked(NS(Process=lambda **kw: child), None, None, None, None, check)
   assert events == ['started', 'killed', 'joined', 'closed']
 
 
@@ -1072,7 +1187,8 @@ def test_repeat_policy_independent_history(monkeypatch, fault):
   assert batch == original
 
 
-@pytest.mark.parametrize('fault', ['ok', 'lost', 'duplicate', 'early_abort', 'exit', 'bad_stamp', 'stopped', 'serial', 'buffered', 'no_clock'])
+@pytest.mark.parametrize('fault', ['ok', 'lost', 'duplicate', 'early_abort', 'exit', 'bad_stamp', 'stopped', 'serial', 'buffered',
+                                   'no_clock', 'cold', 'no_digest', 'expired'])
 def test_ssh_parallel_evidence(monkeypatch, fault):
   ticks = iter([100, 120, 160, 200, 250])
   monkeypatch.setattr(p.time, 'monotonic_ns', lambda: next(ticks))
@@ -1091,8 +1207,13 @@ def test_ssh_parallel_evidence(monkeypatch, fault):
   stamps = list(range(121, 145)) if fault == 'serial' else list(range(101, 125))
   if fault == 'bad_stamp':
     stamps[-1] = stamps[0]
+  if fault == 'expired':
+    stamps[-1] = 60_000_000_100
+    ticks = iter([100, 120, 160, 60_000_000_200])
+  receipt = dict(completed=stamps, different_values=0, warm_ns=0 if fault == 'cold' else 10,
+                 output_sha256=None if fault == 'no_digest' else 'c'*64)
   sync = NS(send_bytes=sent.append, poll=lambda wait: True,
-            recv_bytes=lambda n: json.dumps(dict(completed=stamps, different_values=0)).encode())
+            recv_bytes=lambda n: json.dumps(receipt).encode())
   def check():
     if fault == 'stopped':
       raise ValueError('Offroad lost')
@@ -1131,11 +1252,11 @@ def test_shipped_worker_real_socket_recovery(source):
     assert reader.read(24) == bytes(range(1, 25))
   assert len(json.dumps(row)) < 4092 and p.validate_result(row, replay.digest)
   assert 0 < row['receive_to_end_ns'] < p.time.monotonic_ns()-replay.received_ns
-  assert p.level5.verify_recovery(row['recovery'], reference, parked=True)
+  assert p.verify_parked_recovery(row['recovery'], reference) == 7
   assert row['recovery']['before_237ms'] and len(row['recovery']['elapsed_ms']) == 7
-  for field in ('attempt_ms', 'same_frame_sha256', 'rejoin_sha256', 'quarantine_ms'):
+  for field in ('attempt_ms', 'same_frame_sha256', 'rejoin_sha256', 'quarantine_ms', 'next_frame_sha256'):
     with pytest.raises(ValueError):
-      p.level5.verify_recovery(dict(row['recovery'], **{field: None}), reference, parked=True)
+      p.verify_parked_recovery(dict(row['recovery'], **{field: None}), reference)
 
 
 def _spawn_shadow(parent, raw, layout, transforms, batch, sync):
@@ -1148,10 +1269,10 @@ def _spawn_shadow(parent, raw, layout, transforms, batch, sync):
     for _ in range(p.COUNT):
       times.append(time.monotonic_ns())
       time.sleep(.001)
-    sync.send_bytes(json.dumps(dict(completed=times, different_values=0)).encode())
+    sync.send_bytes(json.dumps(dict(completed=times, different_values=0, output_sha256='a'*64, warm_ns=1234)).encode())
 
 
-@pytest.mark.parametrize('interrupt', [False, True, 'ready_loss'])
+@pytest.mark.parametrize('interrupt', [False, True, 'ready_loss', 'startup_loss', 'late_ready'])
 def test_parallel_worker_over_private_pipes(monkeypatch, interrupt):
   ctx = p.multiprocessing.get_context('spawn')
   original = {c.pid for c in p.multiprocessing.active_children()}
@@ -1167,6 +1288,8 @@ for i in range(24):
   time.sleep(.012)
 print(json.dumps(dict(status='parked_replayed', receive_to_end_ns=time.monotonic_ns()-start)))
 """
+  if interrupt == 'startup_loss':
+    peer = "import time; time.sleep(4)"
   monkeypatch.setattr(p, 'guard_offroad', lambda: None)
   monkeypatch.setattr(p.probe, 'guard', lambda: None)
   monkeypatch.setattr(p.probe, 'require_usb_route', lambda iface: None)
@@ -1175,22 +1298,46 @@ print(json.dumps(dict(status='parked_replayed', receive_to_end_ns=time.monotonic
   monkeypatch.setattr(p, 'local_replay', _spawn_shadow)
   monkeypatch.setattr(p, 'memory_floor', lambda _: None)
   checks = []
-  def check(sm):
+  def check(*, force=False):
     checks.append(True)
     if interrupt is True and len(checks) == 2:
       raise ValueError('Ignition changed')
-  monkeypatch.setattr(p, 'check_stopped', check)
-  if interrupt == 'ready_loss':
-    def disconnected():
+    if interrupt == 'ready_loss' and force:
       raise ValueError('USB changed at ready')
+    if interrupt == 'startup_loss' and peer_started:
+      raise ValueError('Listener lost during startup')
+  peer_started = []
+  if interrupt == 'late_ready':
+    offset = [0]
+    monkeypatch.setattr(p, 'time', NS(monotonic=lambda: time.monotonic()+offset[0]))
+    read_peer = p.probe.read_peer
+    def delayed(*args, **kwargs):
+      read_peer(*args, **kwargs)
+      offset[0] = 25
+    monkeypatch.setattr(p.probe, 'read_peer', delayed)
+    monkeypatch.setattr(p, 'upload', lambda *a: pytest.fail('no upload after readiness deadline'))
+    with pytest.raises(ValueError, match='readiness deadline'):
+      p.remote(batch, '', ctx, check)
+  elif interrupt == 'startup_loss':
+    child = p.probe.child
+    @contextmanager
+    def waiting(cmd):
+      with child(cmd) as proc:
+        peer_started.append(True)
+        yield proc
+    monkeypatch.setattr(p.probe, 'child', waiting)
+    monkeypatch.setattr(p, 'upload', lambda *a: pytest.fail('no upload before ready'))
+    with pytest.raises(ValueError, match='Listener lost during startup'):
+      p.remote(batch, '', ctx, check)
+  elif interrupt == 'ready_loss':
     monkeypatch.setattr(p, 'upload', lambda *a: pytest.fail('No camera writes on loss'))
     with pytest.raises(ValueError, match='USB changed at ready'):
-      p.remote(batch, '', ctx, None, disconnected)
+      p.remote(batch, '', ctx, check)
   elif interrupt:
     with pytest.raises(ValueError, match='Ignition changed'):
-      p.remote(batch, '', ctx, None, lambda: None)
+      p.remote(batch, '', ctx, check)
   else:
-    row, parallel = p.remote(batch, '', ctx, None, lambda: None)
+    row, parallel = p.remote(batch, '', ctx, check)
     assert row['status'] == 'parked_replayed' and parallel['local_completions_during_replies'] > 0
   assert not ({c.pid for c in p.multiprocessing.active_children()} - original)
 
