@@ -230,11 +230,12 @@ def memory_floor(mib):
   require(available >= mib*1024, 'Comma memory headroom lost')
 
 
-def ram_buffer(ctx, size):
+def ram_buffer(ctx, size, *, reserve=None):
   # Python can fall back to /tmp for a large multiprocessing arena. Never put camera data there.
+  reserve = size if reserve is None else reserve
   space = os.statvfs('/dev/shm')
-  require(0 < size <= 256 << 20 and space.f_bavail * space.f_frsize >= size + (64 << 20), 'Camera RAM reserve')
-  memory_floor(1024 + (size >> 20))
+  require(0 < size <= reserve <= 256 << 20 and space.f_bavail * space.f_frsize >= reserve + (64 << 20), 'Camera RAM reserve')
+  memory_floor(1024 + (reserve >> 20))
   raw = ctx.RawArray('B', size)
   arena = raw._wrapper._state[0][0]
   require(os.fstat(arena.fd).st_dev == os.stat('/dev/shm').st_dev, 'Shared memory unavailable')
@@ -512,13 +513,16 @@ def pair(streams, check):
   return a, b
 
 
-def collect(streams, layout, check, raw, stamps=None):
+def collect(streams, layout, check, raw, stamps=None, *, indices=None):
   previous = [None, None]
   start = time.monotonic()
-  images = np.frombuffer(raw, np.uint8).reshape(COUNT, layout[3], layout[2])
+  view_bytes = layout[2] if indices is None else PIXELS//2
+  images = np.frombuffer(raw, np.uint8).reshape(COUNT, layout[3], view_bytes)
+  max_copy_ns = 0
   for i, dst in enumerate(images):
     views = pair(streams, check)
     check()
+    copy_start = time.perf_counter_ns()
     for j, (buf, fid, sof, eof) in enumerate(views[:layout[3]]):
       c = streams[j][0]
       require((buf.width, buf.height, buf.stride, buf.uv_offset, len(buf.data)) ==
@@ -529,15 +533,27 @@ def collect(streams, layout, check, raw, stamps=None):
         require(fid == old+1 and 25_000_000 < sof-stamp < 75_000_000, f'Camera discontinuity at {i}')
       previous[j] = (fid, sof)
       require(buf.frame_id == fid, 'Camera buffer replaced')
-      dst[j] = np.frombuffer(buf.data, np.uint8)
+      source = np.frombuffer(buf.data, np.uint8)
+      if indices is None:
+        dst[j] = source
+      else:
+        # Checked indices, gathered while VisionIPC still owns this frame.
+        # Never retain the source across recv or send a partial projection.
+        np.take(source, indices[j], out=dst[j], mode='clip')
+      del source
       require(buf.frame_id == fid, 'Camera buffer changed during copy')
+    if indices is not None:
+      now = time.monotonic_ns()
+      require(all(0 <= now-view[3] < 150_000_000 for view in views), 'Camera pair expired during projection')
+    max_copy_ns = max(max_copy_ns, time.perf_counter_ns()-copy_start)
     if stamps is not None:
       stamps.append((views[0][1], views[1][1], views[0][3]))
     check()
     require(time.monotonic()-start < 3, 'Capture deadline')
   require(all(any(not np.array_equal(img, view[0]) for img in view[1:]) for view in images.swapaxes(0, 1)),
           'Frozen road image')
-  return dict(frames=COUNT, elapsed_s=round(time.monotonic()-start, 4), wide=streams[0][0] is not streams[1][0])
+  return dict(frames=COUNT, elapsed_s=round(time.monotonic()-start, 4), wide=streams[0][0] is not streams[1][0],
+              max_pair_copy_ms=round(max_copy_ns/1e6, 3))
 
 
 def prepare_park(params, sm, trace):
@@ -556,7 +572,7 @@ def prepare_park(params, sm, trace):
   await_model(params, sm, trace)
 
 
-def capture(params, sm, ctx, trace):
+def capture(params, sm, ctx, trace, *, projection=None):
   from openpilot.tools.jetson.state import read_fresh, RUNTIME
   prepare_park(params, sm, trace)
   trace['stage'] = 'camera_setup'
@@ -571,7 +587,13 @@ def capture(params, sm, ctx, trace):
   layout = timed('layout', camera_layout, streams)
   # Warm lazy imports before the second barrier. Only use post-barrier calibration.
   timed('geometry', geometry, params, sm, streams)
-  raw = timed('ram', ram_buffer, ctx, COUNT*layout[3]*layout[2])
+  full = COUNT*layout[3]*layout[2]
+  if projection is None:
+    raw = timed('ram', ram_buffer, ctx, full)
+  else:
+    require(layout[3] == 2, 'Both road cameras required')
+    trace['buffer'] = dict(mode='direct_nv12_gather', bytes=COUNT*PIXELS, full_batch_bytes=full)
+    raw = timed('ram', lambda: ram_buffer(ctx, COUNT*PIXELS, reserve=full))
   trace['stage'] = 'after_setup'
   await_model(params, sm, trace)
   trace['stage'] = 'stable_park'
@@ -581,6 +603,10 @@ def capture(params, sm, ctx, trace):
     parked(params, sm, 30, trace)
   require(sm['modelV2'].frameId > last_model, 'Local model is not advancing')
   transforms = geometry(params, sm, streams)
+  indices = None
+  if projection is not None:
+    trace['stage'] = 'projection_setup'
+    indices = timed('projection', projection, layout, transforms, lambda: parked(params, sm, trace=trace))
   def hud():
     status = read_fresh(RUNTIME/'ncm-display.json', age=2)
     return bool(status and status.get('state') == 'connected' and status.get('hello_complete') is True
@@ -597,7 +623,7 @@ def capture(params, sm, ctx, trace):
     models.add((m.frameId, m.frameIdExtra, m.timestampEof))
   try:
     trace['stage'] = 'collect'
-    record = collect(streams, layout, check, raw, stamps)
+    record = collect(streams, layout, check, raw, stamps, indices=indices)
     trace['stage'] = 'local_alignment'
     deadline = time.monotonic()+.2
     while sm['modelV2'].frameId < stamps[-1][0] and time.monotonic() < deadline:

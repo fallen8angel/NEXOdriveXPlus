@@ -14,7 +14,7 @@ import pytest
 
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.tools.nexo_usb import parked_cpu as c
-from openpilot.tools.jetson.tests.test_nexo_parked_shadow import SM
+from openpilot.tools.jetson.tests.test_nexo_parked_shadow import Camera as SmallCamera, SM
 
 
 def test_road_devices_have_independent_workers():
@@ -41,7 +41,7 @@ def test_source_pins_original_only():
     c.worker_source('bad')
 
 
-def test_padded_nv12_and_ties():
+def test_padded_nv12_and_ties(monkeypatch):
   w, h = 514, 274
   stride, rows, _, size = get_nv12_info(w, h)
   layout = (w, h, size, 2)
@@ -49,7 +49,23 @@ def test_padded_nv12_and_ties():
   src = np.frombuffer(raw, np.uint8).reshape(24, 2, size)
   src[:] = np.random.default_rng(41).integers(0, 256, src.shape, np.uint8)
   identity = np.eye(3, dtype=np.float32)
-  data = c.prepare_batch(raw, layout, [identity]*2, lambda: None)
+  class Camera:
+    def __init__(self, view):
+      self.width, self.height, self.stride, self.uv_offset, self.buffer_len = w, h, stride, rows*stride, size
+      self.frames = iter(view)
+      self.frame_id = 0
+
+    def recv(self, ms):
+      self.frame_id += 1
+      self.timestamp_sof = self.frame_id*50_000_000
+      self.timestamp_eof = self.timestamp_sof+11_000_000
+      self.data = memoryview(next(self.frames))
+      return self
+  cameras = [(Camera(src[:, i]), bool(i)) for i in range(2)]
+  monkeypatch.setattr(c.p.time, 'monotonic_ns', lambda: cameras[0][0].timestamp_eof)
+  data = bytearray(c.BATCH)
+  indices = c.projection_indices(layout, [identity]*2, lambda: None)
+  c.p.collect(cameras, layout, lambda: None, data, indices=indices)
   result = np.frombuffer(data, np.uint8).reshape(24, 2, 6, 128, 256)
   for i, (row, col) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
     np.testing.assert_array_equal(result[:, :, i], src[:, :, :256*stride].reshape(24, 2, 256, stride)[:, :, row::2, col:512:2])
@@ -59,9 +75,38 @@ def test_padded_nv12_and_ties():
   identity[0, 2] = .5
   assert c.warp_indices(w, h, identity)[:4, 0, 0].tolist() == [0, stride, 2, stride+2]
   with pytest.raises(ValueError):
-    c.prepare_batch(raw, (*layout[:3], 1), [identity], lambda: None)
+    c.projection_indices((*layout[:3], 1), [identity], lambda: None)
   with pytest.raises(FloatingPointError):
     c.warp_indices(w, h, np.zeros_like(identity))
+
+
+@pytest.mark.parametrize('fault', ['frozen_projection', 'replaced', 'expired', 'lost_park'])
+def test_direct_projection_rejects_bad_pairs(monkeypatch, fault):
+  first, second = SmallCamera(), SmallCamera()
+  maps = [np.full(c.PIXELS//2, i, dtype=np.intp) for i in (1, int(fault != 'frozen_projection'))]
+  clock = [0]
+  take = np.take
+  def gather(*args, **kwargs):
+    take(*args, **kwargs)
+    if second.i == 5 and args[1] is maps[1]:
+      if fault == 'replaced':
+        # Mutate the same VisionBuf immediately before the post-copy check.
+        second.current.frame_id += 1
+      elif fault == 'expired':
+        clock[0] = 150_000_000
+  recv = second.recv
+  def remember(ms):
+    second.current = recv(ms)
+    return second.current
+  def check():
+    if fault == 'lost_park' and first.i == 6:
+      raise ValueError('Lost park')
+  monkeypatch.setattr(second, 'recv', remember)
+  monkeypatch.setattr(c.p.np, 'take', gather)
+  monkeypatch.setattr(c.time, 'monotonic_ns', lambda: first.timestamp_eof + clock[0])
+  errors = {'frozen_projection': 'Frozen', 'replaced': 'changed during copy', 'expired': 'expired', 'lost_park': 'Lost park'}
+  with pytest.raises(ValueError, match=errors[fault]):
+    c.p.collect([(first, False), (second, True)], (4, 2, 12, 2), check, bytearray(c.BATCH), indices=maps)
 
 
 def camera_state():
@@ -119,7 +164,7 @@ def test_continuous_park_and_camera_veto(fault, monkeypatch):
   monkeypatch.setattr(c.time, 'monotonic', lambda: 2.01)
   if fault == 'ok':
     c.p.parked(params, watch)
-    assert watch.stats['timing']['wideRoadCameraState']['max_processing_ms'] == 30.
+    assert watch.stats['timing']['wideRoadCameraState']['max_sof_to_eof_ms'] == 30.
   else:
     with pytest.raises(ValueError):
       c.p.parked(params, watch)
@@ -139,6 +184,37 @@ def test_stopped_cameras_block_before_upload(monkeypatch):
     watch.admit(None)
   assert watch.stats['alerts'] == ['cameraMalfunction']
   assert watch.stats['publishers']['wideRoadCameraState']['updates'] == 0
+
+
+@pytest.mark.parametrize('blind', [False, True])
+def test_sof_gap_vs_blind_poll_and_setup_veto(monkeypatch, blind):
+  sm = camera_state()
+  watch = c.RoadWatch(sm, {'phase': 'parked_capture', 'capture_trace': {'stage': 'after_setup'}})
+  frame = sm['roadCameraState']
+  frame.requestId, frame.processingTime = 200, .017
+  now = 2.
+  monkeypatch.setattr(c.time, 'monotonic', lambda: now)
+  watch.update(0)
+  if not blind:
+    sm.updated['roadCameraState'] = False
+    for i in range(1, 25):
+      now = 2+i*.05
+      watch.update(0)
+  now = 3.25233
+  sm.updated['roadCameraState'] = True
+  sm.logMonoTime['roadCameraState'] += 1_252_330_000
+  frame.timestampSof += 1_252_330_000
+  frame.timestampEof += 1_252_330_000
+  frame.requestId += 25
+  frame.frameId += 25
+  sm['onroadEvents'] = [NS(name='cameraMalfunction')]
+  with pytest.raises(ValueError, match='cameraMalfunction'):
+    watch.update(0)
+  timing = watch.stats['timing']['roadCameraState']
+  assert timing['largest_interval'] == dict(stage='after_setup', from_id=401, to_id=426, requests=[200, 225],
+                                            max_poll_gap_ms=1252.33 if blind else 52.33, publish_gap_ms=1252.33)
+  assert timing['max_sof_gap_ms'] == 1252.33 and timing['max_processing_ms'] == 17.
+  assert watch.stats['first_alert']['stage'] == 'after_setup'
 
 
 @pytest.mark.parametrize('fault', ['signed_zero', 'drift', 'nan', 'wrong_provider', 'wrong_model', 'truncated', 'no_overlap', 'ok'])

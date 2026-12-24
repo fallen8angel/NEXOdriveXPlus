@@ -53,22 +53,15 @@ def warp_indices(width, height, matrix):
   return idx
 
 
-def prepare_batch(raw, layout, transforms, check):
-  w, h, size, streams = layout
+def projection_indices(layout, transforms, check):
+  w, h, _, streams = layout
   require(streams == len(transforms) == 2, 'Both road cameras required')
-  frames = np.frombuffer(raw, np.uint8).reshape(COUNT, 2, size)
-  indices = [warp_indices(w, h, matrix) for matrix in transforms]
-  batch = bytearray(BATCH)
-  try:
-    for src, dst in zip(frames, np.frombuffer(batch, np.uint8).reshape(COUNT, 2, 6, 128, 256), strict=True):
-      check()
-      for image, dest, idx in zip(src, dst, indices, strict=True):
-        np.take(image, idx, out=dest, mode='clip')
+  maps = []
+  for matrix in transforms:
     check()
-    return batch
-  except BaseException:
-    np.frombuffer(batch, np.uint8).fill(0)
-    raise
+    maps.append(warp_indices(w, h, matrix).reshape(PIXELS//2))
+  check()
+  return maps
 
 
 def cpu_compare(replay, spec, reference, progress, final_gate):
@@ -278,6 +271,8 @@ class RoadWatch:
     self.sm, self.report = sm, report
     self.stats = report['road_health'] = dict(publishers={}, alerts=[], timing={})
     self.previous = {}
+    self.last_poll = None
+    self.camera_meta = {}
     self.pids = None
     self.strict = False
 
@@ -291,17 +286,37 @@ class RoadWatch:
     self.sm.update(wait)
     now = time.monotonic()
     p.publisher_sample(self.sm, now, self.stats)
-    if self.report.get('capture_trace', {}).get('stage') == 'stable_park':
+    stage = self.report.get('phase', 'camera_health')
+    if stage == 'parked_capture':
+      stage = self.report['capture_trace']['stage']
+    gap = round((now-self.last_poll)*1000, 3) if self.last_poll is not None else 0.
+    self.last_poll = now
+    polls = self.stats.setdefault('max_poll_gap_ms', {})
+    polls[stage] = max(polls.get(stage, 0.), gap)
+    if stage == 'stable_park':
       self.strict = True
     for k in ('roadCameraState', 'wideRoadCameraState'):
+      prev = self.camera_meta.get(k)
+      if prev:
+        prev['poll_gap'] = max(prev['poll_gap'], gap)
       if self.updated[k]:
         frame = self[k]
-        row = self.stats['timing'].setdefault(k, dict(max_sof_gap_ms=0., max_publish_age_ms=0., max_processing_ms=0.))
+        row = self.stats['timing'].setdefault(k, dict(max_sof_gap_ms=0., max_publish_age_ms=0., max_sof_to_eof_ms=0.))
         sof, eof = frame.timestampSof, frame.timestampEof
-        if k in self.previous:
-          row['max_sof_gap_ms'] = max(row['max_sof_gap_ms'], round((sof-self.previous[k])/1e6, 3))
+        pub, request = self.logMonoTime[k], getattr(frame, 'requestId', None)
+        if prev:
+          delta = round((sof-self.previous[k])/1e6, 3)
+          if delta > row['max_sof_gap_ms']:
+            row['max_sof_gap_ms'] = delta
+            row['largest_interval'] = dict(stage=stage, from_id=prev['fid'], to_id=frame.frameId,
+                                           requests=[prev['request'], request], max_poll_gap_ms=prev['poll_gap'],
+                                           publish_gap_ms=round((pub-prev['pub'])/1e6, 3))
+        self.camera_meta[k] = dict(fid=frame.frameId, request=request, pub=pub, poll_gap=0.)
         row['max_publish_age_ms'] = max(row['max_publish_age_ms'], round(now*1000-self.logMonoTime[k]/1e6, 3))
-        row['max_processing_ms'] = max(row['max_processing_ms'], round((eof-sof)/1e6, 3))
+        # EOF is SOF plus sensor readout. camerad reports processingTime separately in seconds.
+        row['max_sof_to_eof_ms'] = max(row['max_sof_to_eof_ms'], round((eof-sof)/1e6, 3))
+        if hasattr(frame, 'processingTime') and np.isfinite(frame.processingTime):
+          row['max_processing_ms'] = max(row.get('max_processing_ms', 0.), round(frame.processingTime*1000, 3))
         if self.strict:
           require(0 < sof <= eof and sof > self.previous.get(k, 0) and 0 <= round(now*1e9)-eof < 200_000_000,
                   'Invalid or stalled '+k)
@@ -312,14 +327,18 @@ class RoadWatch:
         if name in ('cameraMalfunction', 'cameraFrameRate', 'modeldLagging', 'selfdrivedLagging', 'processNotRunning'):
           if name not in self.stats['alerts']:
             self.stats['alerts'].append(name)
+            ages = {key: self.stats['publishers'][key].get('age_ms') for key in (*p.FRAME_SERVICES, *p.OBSERVED)}
+            self.stats.setdefault('first_alert', dict(stage=stage, name=name, poll_gap_ms=gap, publish_age_ms=ages))
+    if self.stats['alerts'] and stage != 'camera_health':
+      raise ValueError('Camera/model warning: '+self.stats['alerts'][0])
     if self.strict:
       self.validate(now)
 
   def validate(self, now):
     # onroadEvents is emitted once per second or on change without setting
     # Event.valid. It can veto but never authorize the test.
-    require(self.seen['onroadEvents'] and 0 <= now-self.logMonoTime['onroadEvents']/1e9 < 2 and not self.stats['alerts'],
-            'Missing event stream or camera/model warning')
+    require(self.seen['onroadEvents'] and 0 <= now-self.logMonoTime['onroadEvents']/1e9 < 2, 'Missing or stale event stream')
+    require(not self.stats['alerts'], 'Camera/model warning: '+', '.join(self.stats['alerts']))
     for k in p.OBSERVED:
       require(p.message_issue(self.sm, k, now) is None, 'Missing or stale '+k)
     procs = {proc.name: proc.pid for proc in self['managerState'].processes
@@ -437,18 +456,14 @@ def run(report, params, sm):
   report['phase'] = 'parked_capture'
   ctx = p.multiprocessing.get_context('spawn')
   trace = report['capture_trace'] = {}
-  record, raw, layout, transforms = p.capture(params, sm, ctx, trace)
+  record, batch, _, _ = p.capture(params, sm, ctx, trace, projection=projection_indices)
   try:
     report['capture'] = record
     require(record['wide'] and record['hud_connected_before'] and record['hud_connected_after']
             and record['frames'] == trace['matched_camera_frames'] == COUNT, 'Incomplete dual-camera capture or HUD link')
     sm.strict = True
-    report['phase'] = 'camera_projection'
-    batch = prepare_batch(raw, layout, transforms, check)
-  finally:
-    np.frombuffer(raw, np.uint8).fill(0)
-    del raw
-  try:
+    require(len(batch) == BATCH, 'Incomplete projected batch')
+    check()
     print('주·광각 24쌍 확보. 시동과 P단을 유지해 주세요. 원본 CPU 비교와 격리 복귀 7종을 검사합니다.', flush=True)
     digest = hashlib.sha256(batch).hexdigest()
     report['phase'] = 'cpu_preflight'
