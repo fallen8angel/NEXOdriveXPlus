@@ -184,6 +184,7 @@ def supervised(release, replay, supervisor, check):
       require(time.monotonic() < deadline, 'Parked worker deadline')
       seq += 1
       renew(seq, min(COUNT, len(data)))
+      require(time.monotonic() < deadline, 'Parked worker deadline')
       if not granted and len(data) == COUNT-1:
         require(data == bytes(range(1, COUNT)), 'Unexpected progress sequence')
         require(os.write(grant, b'G') == 1, 'Final grant failed')
@@ -198,6 +199,7 @@ def supervised(release, replay, supervisor, check):
     require(granted and status == 0 and data[:COUNT] == bytes(range(1, COUNT+1)) and len(data) > COUNT+2*ROW_BYTES,
             'Incomplete CPU comparison')
     check()
+    require(time.monotonic() < deadline, 'Parked worker deadline')
     return data[COUNT:]
   finally:
     os.close(r)
@@ -544,7 +546,14 @@ def read_exact(fd, n, check, deadline):
   return result
 
 
+def receipt_fields(pairs):
+  fields = dict(pairs)
+  require(len(fields) == len(pairs), 'Duplicate CPU receipt field')
+  return fields
+
+
 def receive(peer, check, sm, report):
+  from subprocess import TimeoutExpired
   fd = peer.stdout.fileno()
   deadline = time.monotonic()+65
   seq = done = observed = 0
@@ -557,16 +566,21 @@ def receive(peer, check, sm, report):
       break
     require(tag == b'P', 'Unknown CPU status')
     challenge = read_exact(fd, 5, check, deadline)
-    require(challenge[:4] == seq.to_bytes(4, 'little') and done <= challenge[4] <= COUNT, 'Out of order CPU progress')
+    # The supervisor issues two zero-progress challenges before reading the worker pipe.
+    require(challenge[:4] == seq.to_bytes(4, 'little') and done <= challenge[4] <= COUNT
+            and (seq >= 2 or challenge[4] == 0), 'Out of order CPU progress')
     done = challenge[4]
     check()
-    if 0 < done < COUNT:
+    # The first grant at 23 releases the last inference. A repeated 23 may
+    # arrive after that inference finished, so it cannot establish overlap.
+    if 0 < done < COUNT and not seen_gate:
       if first is None:
         first, first_id = time.monotonic_ns(), sm['modelV2'].frameId
       elif sm['modelV2'].frameId > first_id and first < sm['modelV2'].timestampEof <= sm.logMonoTime['modelV2']:
         observed = sm['modelV2'].frameId
       if done == COUNT-1:
         seen_gate = True
+    require(time.monotonic() < deadline, 'Jetson response deadline')
     require(os.write(peer.stdin.fileno(), challenge[:4]) == 4, 'Park response write failed')
     seq += 1
   report.update(park_checks=seq, cpu_frames=done, parallel_model_frame=observed or None)
@@ -581,8 +595,37 @@ def receive(peer, check, sm, report):
         break
       info.extend(data)
       require(len(info) <= 8192, 'Oversized receipt')
-  require(peer.wait(timeout=2) == 0 and info, 'Jetson CPU audit failed')
-  return result, json.loads(info)
+  # EOF alone does not establish successful worker exit. Keep checking park
+  # through shutdown without extending either the receipt or exit budget.
+  stop = min(deadline, time.monotonic()+2)
+  while True:
+    check()
+    left = stop-time.monotonic()
+    require(left > 0, 'CPU receipt deadline')
+    try:
+      status = peer.wait(timeout=min(.03, left))
+      break
+    except TimeoutExpired:
+      continue
+  check()
+  require(time.monotonic() < stop, 'CPU receipt deadline')
+  require(status == 0 and info, 'Jetson CPU audit failed')
+  return result, json.loads(info, object_pairs_hook=receipt_fields)
+
+
+def verify_cpu_recovery(row, reference):
+  require(isinstance(row, dict) and row.get('input_path') == 'verified_native_uint8_bound'
+          and type(row.get('fresh_steps')) is int and row['fresh_steps'] == 7*3, 'Missing bound CPU recovery evidence')
+  count = p.verify_parked_recovery(row, reference)
+  timings = row.get('inference_ms')
+  require(type(row.get('available_cpus')) is int and row['available_cpus'] > 0
+          and isinstance(timings, dict) and timings.keys() == row['elapsed_ms'].keys(), 'Missing CPU recovery timing')
+  for case, timing in timings.items():
+    # Wall time is rounded to microseconds. CPU time sums all ORT threads.
+    require(isinstance(timing, dict) and v.valid_peak(timing.get('process_cpu_ms')) and v.valid_peak(timing.get('wall_ms'))
+            and timing['wall_ms'] <= row['recompute_ms'][case]+.001, 'Inconsistent CPU recovery timing')
+  require(all(row['quarantine_ms'][k] >= row['deadline_ms'] for k in ('late', 'late237')), 'Premature socket quarantine')
+  return count
 
 
 def verify(report, result, info, digest):
@@ -592,12 +635,12 @@ def verify(report, result, info, digest):
   expected, actual = np.frombuffer(result, '<f2').reshape(2, COUNT, OUTPUTS)
   require(np.isfinite(expected).all() and np.isfinite(actual).all(), 'Invalid original inference values')
   comparison = ParkedReplay.difference(actual, expected, SimpleNamespace(output_slices={'hidden_state': slice(1064, 1576)}))
+  # Never copy non-finite receipt values into the strict JSON failure report.
+  json.dumps(info['recovery'], allow_nan=False)
   report.update(cpu_comparison=comparison, compared_values=expected.size, recovery=info['recovery'])
   require(comparison['different_values'] == 0, 'CPU output drift')
   report['cpu_bit_exact'] = True
-  require(isinstance(info['recovery'], dict) and info['recovery'].get('input_path') == 'verified_native_uint8_bound'
-          and info['recovery'].get('fresh_steps') == 7*3, 'Missing bound CPU recovery evidence')
-  report['verified_recovery_cases'] = p.verify_parked_recovery(info['recovery'], [row.tobytes() for row in expected[:4]])
+  report['verified_recovery_cases'] = verify_cpu_recovery(info['recovery'], [row.tobytes() for row in expected[:4]])
   report['isolated_recovery_verified'] = True
   require(report.get('parallel_model_frame') and report['cpu_frames'] == COUNT, 'No concurrent local model frame observed')
   report['local_model_overlap_observed'] = True

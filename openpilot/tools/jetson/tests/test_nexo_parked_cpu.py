@@ -1,6 +1,7 @@
 """No physical devices. Exercise the actual FE CPU worker interface over anonymous pipes."""
 import hashlib
 import inspect
+import json
 import os
 from pathlib import Path
 import select
@@ -599,18 +600,39 @@ def test_sof_gap_vs_blind_poll_and_setup_veto(monkeypatch, blind):
 
 
 @pytest.mark.parametrize('fault', ['signed_zero', 'drift', 'nan', 'wrong_provider', 'wrong_model', 'truncated',
-                                   'missing_path', 'missing_step', 'no_overlap', 'ok'])
-def test_full_cpu_receipt(fault, monkeypatch):
-  original = np.zeros((24, 2576), '<f2')
+                                   'missing_path', 'missing_step', 'no_overlap', 'no_cpu', 'missing_time', 'nan_time',
+                                   'wall_overrun', 'late', 'late237', 'wrong_next', 'over_budget', 'ok'])
+def test_full_cpu_receipt(fault):
+  original = np.zeros((c.COUNT, c.OUTPUTS), '<f2')
+  original[:, 0] = np.arange(c.COUNT)
   observed = original.copy()
   if fault in ('signed_zero', 'drift', 'nan'):
     observed[-1, -1] = {'signed_zero': -0., 'drift': 1e-5, 'nan': np.nan}[fault]
   data = original.tobytes()+observed.tobytes()
+  cases = ('late', 'closed', 'stale', 'short', 'nan', 'auth', 'late237')
+  wait = {k: 50 if k.startswith('late') and k != fault else 1 for k in cases}
+  cpu = dict.fromkeys(cases, 65)
+  if fault == 'over_budget':
+    cpu['closed'] = 236
   recovery = dict(input_path=None if fault == 'missing_path' else 'verified_native_uint8_bound',
-                  fresh_steps=20 if fault == 'missing_step' else 21)
+                  fresh_steps=20 if fault == 'missing_step' else 21, available_cpus=0 if fault == 'no_cpu' else 2,
+                  scope='jetson_cpu_socketpair', vehicle_fallback_verified=False, deadline_ms=50, cooldown_ms=5000,
+                  delayed_ms=700, attempt_ms=dict(late=700, late237=237), prepared_cpu=True, rejoin_frame=3,
+                  rejoin_sha256=hashlib.sha256(original[3]).hexdigest(),
+                  same_frame_sha256=hashlib.sha256(original[1].tobytes()*7).hexdigest(),
+                  next_frame_sha256=hashlib.sha256(original[2].tobytes()*7).hexdigest(),
+                  quarantine_ms=wait, recompute_ms=cpu, elapsed_ms={k: wait[k]+cpu[k] for k in cases},
+                  inference_ms={k: dict(wall_ms=64, process_cpu_ms=107) for k in cases})
+  if fault == 'missing_time':
+    del recovery['inference_ms']['auth']
+  if fault == 'nan_time':
+    recovery['inference_ms']['short']['process_cpu_ms'] = float('nan')
+  if fault == 'wall_overrun':
+    recovery['inference_ms']['closed']['wall_ms'] = 66
+  if fault == 'wrong_next':
+    recovery['next_frame_sha256'] = recovery['same_frame_sha256']
   info = dict(input_sha256='ab'*32, model=c.MODEL if fault != 'wrong_model' else '', recovery=recovery,
               provider=['CPUExecutionProvider'] if fault != 'wrong_provider' else [], output_sha256=hashlib.sha256(data).hexdigest())
-  monkeypatch.setattr(c.p, 'verify_parked_recovery', lambda receipt, ref: 7)
   report = dict(cpu_frames=24, parallel_model_frame=123 if fault != 'no_overlap' else None)
   if fault == 'ok':
     c.verify(report, data, info, 'ab'*32)
@@ -620,6 +642,11 @@ def test_full_cpu_receipt(fault, monkeypatch):
     with pytest.raises(ValueError):
       c.verify(report, data[:-1] if fault == 'truncated' else data, info, 'ab'*32)
     assert not report.get('local_model_overlap_observed')
+    if fault != 'no_overlap':
+      assert not report.get('isolated_recovery_verified')
+    if fault == 'over_budget':
+      assert report['recovery']['before_237ms'] is False
+    json.dumps(report, allow_nan=False)
 
 
 @pytest.mark.parametrize('fault', ['stale', 'disconnect', 'timeout'])
@@ -655,33 +682,41 @@ sys.exit(1)
         peer.kill()
 
 
-def test_cpu_progress_requires_monotone_fresh_frames():
+def challenges(done):
+  return b''.join(b'P'+i.to_bytes(4, 'little')+bytes([n]) for i, n in enumerate(done))
+
+
+@pytest.mark.parametrize('done', [[1], [0, 1], [0, 0, 2, 1]])
+def test_cpu_progress_requires_monotone_fresh_frames(done):
   sm = camera_state()
-  source = b'P'+bytes(4)+b'\x02'+b'P\x01'+bytes(3)+b'\x01'
   rd, wr = os.pipe()
   rx, tx = os.pipe()
   with os.fdopen(rd, 'rb') as output, os.fdopen(tx, 'wb') as input_stream:
     try:
-      os.write(wr, source)
+      os.write(wr, challenges(done))
+      os.close(wr)
       with pytest.raises(ValueError, match='Out of order'):
         c.receive(NS(stdout=output, stdin=input_stream), lambda: None, sm, {})
+      input_stream.close()
+      assert len(os.read(rx, 64)) == 4*(len(done)-1)
     finally:
       os.close(rx)
-      os.close(wr)
 
 
-@pytest.mark.parametrize('fault', ['advance', 'frozen_id', 'stale_eof', 'missing_gate'])
+@pytest.mark.parametrize('fault', ['advance', 'frozen_id', 'stale_eof', 'missing_gate', 'post_grant'])
 def test_model_overlap_requires_fresh_id_and_time(fault):
   sm = camera_state()
   rd, wr = os.pipe()
   rx, tx = os.pipe()
-  done = [1, 23, 24] if fault != 'missing_gate' else [1, 24]
-  data = b''.join(b'P'+i.to_bytes(4, 'little')+bytes([n]) for i, n in enumerate(done))
+  done = [0, 0, 1, 23, 23, 24] if fault != 'missing_gate' else [0, 0, 1, 24]
   with os.fdopen(rd, 'rb') as output, os.fdopen(tx, 'wb') as input_stream:
     try:
-      os.write(wr, data+b'R')
+      os.write(wr, challenges(done)+b'R')
       peer = NS(stdout=output, stdin=input_stream)
       def check():
+        if fault == 'post_grant':
+          if not select.select([rx], [], [], 0)[0] or int.from_bytes(os.read(rx, 4), 'little') != 3:
+            return
         if fault != 'frozen_id':
           sm['modelV2'].frameId += 1
         sm['modelV2'].timestampEof = 1 if fault == 'stale_eof' else time.monotonic_ns()
@@ -694,3 +729,67 @@ def test_model_overlap_requires_fresh_id_and_time(fault):
       assert 'local_model_overlap_observed' not in report
     finally:
       os.close(rx)
+
+
+@pytest.mark.parametrize('fault', ['expired_ack', 'exit_budget', 'total_budget', 'lost_park', 'bad_status', 'duplicate', 'ok'])
+def test_receipt_until_worker_exit(monkeypatch, tmp_path, fault):
+  done = [0, 0, 1, 23, 24]
+  ack = tmp_path/'ack'
+  out = tmp_path/'output'
+  row = b'{"x":{"wall_ms":5,"wall_ms":1}}' if fault == 'duplicate' else b'{}'
+  out.write_bytes(challenges(done)+b'R'+bytes(2*c.ROW_BYTES)+row)
+  clock, waits = [100.], []
+  monkeypatch.setattr(c, 'time', NS(monotonic=lambda: clock[0], monotonic_ns=lambda: int(clock[0]*1e9)))
+  with out.open('rb', buffering=0) as source, ack.open('wb', buffering=0) as sink:
+    def check():
+      if fault == 'expired_ack' and source.tell() == 6:
+        clock[0] = 165.
+      if fault == 'total_budget' and sink.tell() == 4*len(done):
+        clock[0] = max(164.99, clock[0])
+      if fault == 'lost_park' and waits:
+        raise ValueError('Park lost')
+    def wait(timeout):
+      waits.append(timeout)
+      if fault == 'total_budget':
+        assert 0 < timeout <= .011
+        clock[0] = 165.
+      elif fault == 'exit_budget':
+        clock[0] = 102.
+      elif len(waits) == 1:
+        clock[0] += timeout
+        raise subprocess.TimeoutExpired('fixture', timeout)
+      return int(fault == 'bad_status')
+    peer = NS(stdout=source, stdin=sink, wait=wait)
+    if fault == 'ok':
+      assert c.receive(peer, check, camera_state(), {})[1] == {}
+      assert len(waits) == 2
+    else:
+      errors = dict(lost_park='Park lost', duplicate='Duplicate', bad_status='audit failed')
+      with pytest.raises(ValueError, match=errors.get(fault, 'deadline')):
+        c.receive(peer, check, camera_state(), {})
+      if fault == 'expired_ack':
+        assert sink.tell() == 0
+
+
+@pytest.mark.parametrize('stage', ['grant', 'exit'])
+def test_worker_deadline_covers_final_grant_and_exit(monkeypatch, stage):
+  clock, actions = [100.], []
+  pipes = iter([(21, 22), (31, 32)])
+  chunks = iter([bytes(range(1, 24)), b'\x18'+bytes(2*c.ROW_BYTES+2), b''])
+  def renew(seq, done):
+    if stage == 'grant' and done == 23:
+      clock[0] = 160.
+  def reap(pid, flags):
+    if stage == 'exit':
+      clock[0] = 160.
+    return pid, 0
+  fake = NS(getpid=lambda: 98, pipe=lambda: next(pipes), fork=lambda: 99, close=lambda fd: None,
+            read=lambda *a: next(chunks), write=lambda fd, data: actions.append(data) or len(data),
+            kill=lambda *a: actions.append('kill'), waitpid=reap)
+  monkeypatch.setattr(c, 'os', fake)
+  monkeypatch.setattr(c, 'select', NS(select=lambda *a: ([21], [], [])))
+  monkeypatch.setattr(c, 'time', NS(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(c, 'renew', renew)
+  with pytest.raises(ValueError, match='worker deadline'):
+    c.supervised(None, None, None, lambda: None)
+  assert actions == (['kill'] if stage == 'grant' else [b'G'])
