@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, ExitStack
+from functools import cache
 import hashlib
 import inspect
 import json
@@ -248,9 +250,23 @@ def cpu_host(digest):
         replay.data[:] = bytes(BATCH)
 
 
-def worker_source(digest):
+def worker_definition(obj):
+  if not inspect.isclass(obj):
+    return inspect.getsource(obj)
+  # Python 3.12 finds a class by parsing the entire module. Both approved
+  # classes are top-level with their constructor first. Locate the constructor
+  # by its code object, then tokenize just the enclosing class.
+  require(obj in (v.BoundCPU, ParkedReplay), 'Unexpected CPU worker class')
+  lines, ctor = inspect.findsource(obj.__init__)
+  start = lines.index(f'class {obj.__name__}:\n', max(0, ctor-8), ctor)
+  block = inspect.getblock(lines[start:])
+  require(start+len(block) > ctor, 'Incomplete CPU worker class')
+  return ''.join(block)
+
+
+@cache
+def worker_program():
   # No engine candidates, GPU selection, cache builder, control publisher or Offroad override in this entry point.
-  require(p.valid_digest(digest), 'Invalid transfer digest')
   source = '''import os, sys, math, time, platform, select, fcntl, json, hashlib
 from pathlib import Path
 from contextlib import ExitStack
@@ -258,11 +274,46 @@ from contextlib import ExitStack
   values = dict(COUNT=COUNT, PIXELS=PIXELS, BATCH=BATCH, OUTPUTS=OUTPUTS, ROW_BYTES=ROW_BYTES,
                 MODEL=v.MODEL, IMAGES=v.IMAGES, RESIDENT_MIN=v.RESIDENT_MIN, JETLINK_PANEL=False, HOME_HUD=False)
   source += f'ROOT = Path({str(v.ROOT)!r})\n' + ''.join(f'{k}={value!r}\n' for k, value in values.items())
-  source += '\n'.join(inspect.getsource(f) for f in (
+  source += '\n'.join(worker_definition(f) for f in (
     require, v.take_research_lock, v.usb_interface, v.cpu_references, v.snapshot, v.BoundCPU, v.usb_runner,
     v.usb_tag, v.usb_send, v.usb_receive, v.bridge_reply, v.bridge_values, v.recovery_step, v.panel_recovery,
     ParkedReplay, cpu_compare, cpu_child, renew, supervised, cpu_host))
-  return source + f'\ncpu_host({digest!r})\n'
+  return source
+
+
+def worker_source(digest):
+  require(p.valid_digest(digest), 'Invalid transfer digest')
+  return worker_program() + f'\ncpu_host({digest!r})\n'
+
+
+@contextmanager
+def timed_step(report, name):
+  started = time.monotonic_ns()
+  try:
+    yield
+  except BaseException:
+    report.setdefault('stopped_at', name)
+    raise
+  finally:
+    report.setdefault('step_ms', {})[name] = round((time.monotonic_ns()-started)/1e6, 3)
+
+
+def guarded_read(report, name, check, fn, *args):
+  """Only local read-only checks. No camera, SSH session or car state on the helper thread."""
+  with timed_step(report, name):
+    check()
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='p24-read')
+    try:
+      future = pool.submit(fn, *args)
+      while not wait([future], timeout=.025).done:
+        check()
+      result = future.result()
+      check()
+      return result
+    finally:
+      # A failed park check must unwind the SSH context immediately. The
+      # local ssh -G and ip commands have their own timeouts.
+      pool.shutdown(wait=False, cancel_futures=True)
 
 
 class RoadWatch:
@@ -289,12 +340,14 @@ class RoadWatch:
     stage = self.report.get('phase', 'camera_health')
     if stage == 'parked_capture':
       stage = self.report['capture_trace']['stage']
-    gap = round((now-self.last_poll)*1000, 3) if self.last_poll is not None else 0.
+    gap_ns = round(now*1e9)-round(self.last_poll*1e9) if self.last_poll is not None else 0
+    gap = round(gap_ns/1e6, 3)
     self.last_poll = now
     polls = self.stats.setdefault('max_poll_gap_ms', {})
     polls[stage] = max(polls.get(stage, 0.), gap)
     if stage == 'stable_park':
       self.strict = True
+    invalid = []
     for k in ('roadCameraState', 'wideRoadCameraState'):
       prev = self.camera_meta.get(k)
       if prev:
@@ -317,10 +370,11 @@ class RoadWatch:
         row['max_sof_to_eof_ms'] = max(row['max_sof_to_eof_ms'], round((eof-sof)/1e6, 3))
         if hasattr(frame, 'processingTime') and np.isfinite(frame.processingTime):
           row['max_processing_ms'] = max(row.get('max_processing_ms', 0.), round(frame.processingTime*1000, 3))
-        if self.strict:
-          require(0 < sof <= eof and sof > self.previous.get(k, 0) and 0 <= round(now*1e9)-eof < 200_000_000,
-                  'Invalid or stalled '+k)
+        if self.strict and not (0 < sof <= eof and sof > self.previous.get(k, 0) and 0 <= round(now*1e9)-eof < 200_000_000):
+          invalid.append(k)
         self.previous[k] = sof
+    if invalid:
+      self.stats['invalid_camera_updates'] = invalid
     if self.updated['onroadEvents']:
       for event in self['onroadEvents']:
         name = str(event.name)
@@ -332,6 +386,10 @@ class RoadWatch:
     if self.stats['alerts'] and stage != 'camera_health':
       raise ValueError('Camera/model warning: '+self.stats['alerts'][0])
     if self.strict:
+      # Even a fresh latest packet cannot establish continuous park across
+      # an unobserved interval. Report both cameras before rejecting the poll.
+      require(0 <= gap_ns < 200_000_000, 'Park observation gap')
+      require(not invalid, 'Invalid or stalled '+', '.join(invalid))
       self.validate(now)
 
   def validate(self, now):
@@ -435,12 +493,25 @@ def verify(report, result, info, digest):
   report['local_model_overlap_observed'] = True
 
 
+def batch_digest(batch, check):
+  view = memoryview(batch).cast('B')
+  sha = hashlib.sha256()
+  for i in range(0, len(view), 2 << 20):
+    sha.update(view[i:i+(2 << 20)])
+    check()
+  return sha.hexdigest()
+
+
 def run(report, params, sm):
   report['phase'] = 'camera_health'
   before = p.ncm_baseline()
   link = report['link'] = {}
   p.shutdown_link(link, before['usb0_ifindex'])
   require(p.sha256_file(p.NATIVE_MODEL)[0] == v.MODEL, 'Local model changed')
+  # Prepare only the immutable program. No camera input or SSH configuration
+  # may be cached, and no expensive source inspection may follow capture.
+  with timed_step(report, 'worker_program'):
+    worker_program()
   sm.admit(params)
   peers = []
   def check():
@@ -465,27 +536,39 @@ def run(report, params, sm):
     require(len(batch) == BATCH, 'Incomplete projected batch')
     check()
     print('주·광각 24쌍 확보. 시동과 P단을 유지해 주세요. 원본 CPU 비교와 격리 복귀 7종을 검사합니다.', flush=True)
-    digest = hashlib.sha256(batch).hexdigest()
-    report['phase'] = 'cpu_preflight'
-    command = probe.ssh_command(None)+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(worker_source(digest))]
-    probe.require_usb_route('usb0')
-    check()
-    with probe.child(command) as peer:
-      require(read_exact(peer.stdout.fileno(), 6, check, time.monotonic()+25) == b'ready\n', 'Jetson not ready')
+    report.update(phase='cpu_preflight', ssh_started=False, jetson_ready=False, upload_complete=False)
+    with timed_step(report, 'input_digest'):
+      digest = batch_digest(batch, check)
+    args = guarded_read(report, 'ssh_config', check, probe.ssh_command, None)
+    with timed_step(report, 'bind_digest'):
+      command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(worker_source(digest))]
+    guarded_read(report, 'connect_route', check, probe.require_usb_route, 'usb0')
+    with ExitStack() as stack:
+      with timed_step(report, 'ssh_launch'):
+        peer = stack.enter_context(probe.child(command))
+        report['ssh_started'] = True
+        check()
+      with timed_step(report, 'jetson_ready'):
+        require(read_exact(peer.stdout.fileno(), 6, check, time.monotonic()+25) == b'ready\n', 'Jetson not ready')
+        report['jetson_ready'] = True
       report['phase'] = 'upload'
-      probe.require_usb_route('usb0')
-      p.upload(peer.stdin.fileno(), batch, check)
+      guarded_read(report, 'upload_route', check, probe.require_usb_route, 'usb0')
+      with timed_step(report, 'upload'):
+        p.upload(peer.stdin.fileno(), batch, check)
+        report['upload_complete'] = True
       report['phase'] = 'parked_cpu'
-      result, info = receive(peer, check, sm, report)
-    require(hashlib.sha256(batch).hexdigest() == digest, 'Camera batch changed')
+      with timed_step(report, 'cpu_and_recovery'):
+        result, info = receive(peer, check, sm, report)
     report['phase'] = 'verify'
+    require(batch_digest(batch, check) == digest, 'Camera batch changed')
     verify(report, result, info, digest)
   finally:
     np.frombuffer(batch, np.uint8).fill(0)
   report['phase'] = 'final_checks'
   p.vehicle(params)
-  require(p.sha256_file(p.NATIVE_MODEL)[0] == v.MODEL, 'Local model changed')
-  kept = report['ncm'] = v.home_preservation(before, p.ncm_baseline())
+  require(guarded_read(report, 'final_model', check, p.sha256_file, p.NATIVE_MODEL)[0] == v.MODEL, 'Local model changed')
+  after = guarded_read(report, 'final_ncm', check, p.ncm_baseline)
+  kept = report['ncm'] = v.home_preservation(before, after)
   require(kept['same_usb0'] and kept['same_listener'], 'USB or port 7000 changed')
   p.verify_peers([*peers, check()], link)
   report.update(status='parked_cpu_passed', phase='complete')

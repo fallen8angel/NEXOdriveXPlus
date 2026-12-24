@@ -6,6 +6,7 @@ from pathlib import Path
 import select
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace as NS
 
@@ -39,6 +40,104 @@ def test_source_pins_original_only():
     assert token not in source and token not in inspect.getsource(c)
   with pytest.raises(ValueError):
     c.worker_source('bad')
+
+
+def test_worker_program_is_identical_and_never_reinspected_after_capture(monkeypatch):
+  for obj in (c.v.BoundCPU, c.ParkedReplay):
+    assert c.worker_definition(obj) == inspect.getsource(obj)
+  with pytest.raises(ValueError, match='Unexpected CPU worker class'):
+    c.worker_definition(c.RoadWatch)
+  original = inspect.getsource
+  def forbid_class_scan(obj):
+    assert not inspect.isclass(obj)
+    return original(obj)
+  monkeypatch.setattr(inspect, 'getsource', forbid_class_scan)
+  c.worker_program.cache_clear()
+  try:
+    code = c.worker_program()
+    monkeypatch.setattr(c, 'worker_definition', lambda obj: pytest.fail('source work after capture'))
+    for digest in ('ab'*32, 'cd'*32):
+      assert c.worker_source(digest) == code+f'\ncpu_host({digest!r})\n'
+    with pytest.raises(ValueError):
+      c.worker_source('A'*64)
+  finally:
+    c.worker_program.cache_clear()
+
+
+@pytest.mark.parametrize('fault', ['none', 'lost_park', 'route', 'late_veto'])
+def test_slow_local_read_keeps_main_thread_checking(fault):
+  report, checks = {}, []
+  caller = threading.get_ident()
+  resume, finished = threading.Event(), threading.Event()
+  def read():
+    assert threading.get_ident() != caller
+    assert resume.wait(2)
+    finished.set()
+    if fault == 'route':
+      raise ValueError('route lost')
+    return 'verified'
+  def guard():
+    assert threading.get_ident() == caller
+    checks.append(True)
+    if len(checks) == 3:
+      if fault == 'lost_park':
+        raise ValueError('park lost')
+      resume.set()
+    if fault == 'late_veto' and finished.is_set():
+      raise ValueError('park lost')
+  try:
+    if fault == 'none':
+      assert c.guarded_read(report, 'probe', guard, read) == 'verified'
+      assert len(checks) >= 4 and 'stopped_at' not in report
+    else:
+      with pytest.raises(ValueError, match='route lost' if fault == 'route' else 'park lost'):
+        c.guarded_read(report, 'probe', guard, read)
+      assert report['stopped_at'] == 'probe'
+      if fault == 'lost_park':
+        assert not finished.is_set()
+    assert report['step_ms']['probe'] >= 40
+  finally:
+    resume.set()
+    assert finished.wait(2)
+
+
+def test_camera_batch_digest_is_guarded_and_byte_identical():
+  batch = bytearray(range(256))*(c.BATCH//256)
+  checks = []
+  assert c.batch_digest(batch, lambda: checks.append(True)) == hashlib.sha256(batch).hexdigest()
+  assert len(checks) == 5
+  def reject():
+    raise ValueError('lost ignition')
+  with pytest.raises(ValueError, match='lost ignition'):
+    c.batch_digest(batch, reject)
+
+
+@pytest.mark.parametrize('fault', ['none', 'timeout', 'late_success', 'disconnect', 'veto'])
+def test_pending_visionipc_wait_services_model_without_new_deadline(monkeypatch, fault):
+  elapsed = 0
+  polls, checks = [], []
+  def recv(ms):
+    nonlocal elapsed
+    polls.append(ms)
+    elapsed += ms
+    if fault == 'late_success' and elapsed >= 80 or fault == 'none' and elapsed >= 48:
+      return object()
+    return None
+  def check():
+    checks.append(elapsed)
+    if fault == 'veto' and elapsed == 24:
+      raise ValueError('Lost park')
+  camera = NS(recv=recv, is_connected=lambda: fault != 'disconnect', frame_id=33, timestamp_sof=1, timestamp_eof=2)
+  monkeypatch.setattr(c.time, 'perf_counter_ns', lambda: elapsed*1_000_000)
+  def read():
+    return c.p.pair([(camera, False)]*2, check, poll_model=True)
+  if fault == 'none':
+    assert read()[0][1] == 33 and checks == [0, 12, 24, 36]
+  else:
+    with pytest.raises(ValueError, match={'disconnect': 'disconnected', 'veto': 'Lost park'}.get(fault, 'timeout')):
+      read()
+    assert elapsed == {'disconnect': 12, 'veto': 24}.get(fault, 80)
+  assert max(polls) <= 12
 
 
 def test_padded_nv12_and_ties(monkeypatch):
@@ -124,6 +223,34 @@ def camera_state():
   sm['onroadEvents'] = []
   sm.valid['onroadEvents'] = False
   return sm
+
+
+@pytest.mark.parametrize('fresh', [False, True])
+def test_2647ms_blind_preflight_rejects_even_fresh_latest_packets(monkeypatch, fresh):
+  sm = camera_state()
+  report = {'phase': 'cpu_preflight'}
+  watch = c.RoadWatch(sm, report)
+  watch.strict = True
+  now = 2.
+  monkeypatch.setattr(c.time, 'monotonic', lambda: now)
+  watch.update(0)
+  now += 2.647684
+  for k in sm.seen:
+    sm.logMonoTime[k] = round(now*1e9)
+    sm.recv_time[k] = now
+  for k in ('roadCameraState', 'wideRoadCameraState'):
+    sm[k].frameId += 35
+    sm[k].timestampSof += 2_647_684_000 if fresh else 1_746_325_000
+    sm[k].timestampEof = sm[k].timestampSof + 11_000_000
+  with pytest.raises(ValueError, match='Park observation gap'):
+    watch.update(0)
+  stats = watch.stats
+  assert stats['max_poll_gap_ms']['cpu_preflight'] == 2647.684
+  if not fresh:
+    assert stats['invalid_camera_updates'] == ['roadCameraState', 'wideRoadCameraState']
+    assert all(s['max_sof_gap_ms'] == 1746.325 for s in stats['timing'].values())
+  else:
+    assert 'invalid_camera_updates' not in stats
 
 
 @pytest.mark.parametrize('fault', ['ok', 'park', 'gas', 'controls', 'panda', 'ignition', 'frozen', 'warn', 'missing', 'wide',

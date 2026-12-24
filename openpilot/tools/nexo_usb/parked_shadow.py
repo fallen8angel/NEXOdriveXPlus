@@ -492,10 +492,24 @@ def connect_cameras(params):
   return streams if extra else streams*2
 
 
-def pair(streams, check):
+def pair(streams, check, *, poll_model=False):
   def read(client):
     check()
-    buf = client.recv(80)
+    if poll_model:
+      # The model subscriber keeps only the latest message. Service it
+      # during a camera wait, without renewing the original 80 ms budget.
+      end = time.perf_counter_ns()+80_000_000
+      while True:
+        remaining = end-time.perf_counter_ns()
+        require(remaining > 0, 'Camera timeout')
+        buf = client.recv(min(12, (remaining+999_999)//1_000_000))
+        require(time.perf_counter_ns() < end, 'Camera timeout')
+        if buf is not None:
+          break
+        require(client.is_connected(), 'Camera disconnected')
+        check()
+    else:
+      buf = client.recv(80)
     require(buf is not None, 'Camera timeout')
     return buf, client.frame_id, client.timestamp_sof, client.timestamp_eof
 
@@ -520,7 +534,7 @@ def collect(streams, layout, check, raw, stamps=None, *, indices=None):
   images = np.frombuffer(raw, np.uint8).reshape(COUNT, layout[3], view_bytes)
   max_copy_ns = 0
   for i, dst in enumerate(images):
-    views = pair(streams, check)
+    views = pair(streams, check, poll_model=indices is not None)
     check()
     copy_start = time.perf_counter_ns()
     for j, (buf, fid, sof, eof) in enumerate(views[:layout[3]]):
@@ -614,7 +628,7 @@ def capture(params, sm, ctx, trace, *, projection=None):
   hud_before = hud()
   # Drop any frame queued during admission. Never use a VisionIPC buffer after a later recv.
   trace['stage'] = 'camera_sync'
-  pair(streams, lambda: parked(params, sm, trace=trace))
+  pair(streams, lambda: parked(params, sm, trace=trace), poll_model=projection is not None)
   first_model = sm['modelV2'].frameId
   models, stamps = set(), []
   def check(wait=0):
