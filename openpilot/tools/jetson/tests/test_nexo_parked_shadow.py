@@ -231,6 +231,23 @@ def test_partial_upload_and_loss(monkeypatch):
   assert received == data
 
 
+@pytest.mark.parametrize('fault', ['deadline', 'restart'])
+def test_upload_rechecks_after_writable_wait(monkeypatch, fault):
+  elapsed = [0.]
+  def select(*args):
+    elapsed[0] = 18 if fault == 'deadline' else .05
+    return [], [5], []
+  def guard():
+    if fault == 'restart' and elapsed[0]:
+      raise ValueError('Ignition returned')
+  monkeypatch.setattr(p, 'time', NS(monotonic=lambda: elapsed[0]))
+  monkeypatch.setattr(p.select, 'select', select)
+  monkeypatch.setattr(p.os, 'set_blocking', lambda *a: None)
+  monkeypatch.setattr(p.os, 'write', lambda *a: pytest.fail('write after stop'))
+  with pytest.raises(ValueError, match='deadline' if fault == 'deadline' else 'Ignition returned'):
+    p.upload(5, b'x', guard)
+
+
 @pytest.mark.parametrize('fault', ['short', 'digest', 'ok'])
 def test_remote_upload(fault, monkeypatch):
   data = b'123456' if fault != 'short' else b'123'
@@ -262,7 +279,7 @@ def test_flags_are_required(monkeypatch, flags):
 
 @pytest.fixture
 def usb(monkeypatch):
-  values = dict(state='configured', current_speed='super-speed', carrier='1', ifindex='7')
+  values = dict(state='configured', current_speed='super-speed', carrier='1', ifindex='7', carrier_changes='4')
   monkeypatch.setattr(p.probe, 'read', lambda path: values[path.name])
   return values
 
@@ -408,8 +425,9 @@ def test_combined_parked_shutdown_and_replay(monkeypatch, usb, fault, stage, cap
   def qcom(*args):
     assert tick[0] >= 22 and any(raw)
     calls.append('qcom')
-  def remote(data, digest, ctx, observer):
+  def remote(data, digest, ctx, observer, check_link):
     assert not any(raw)
+    check_link()
     calls.append('jetson')
     return (dict(sample('ok')[0], batch_sha256=digest, recovery={'before_237ms': True}),
             dict(different_values=0, local_completions_during_replies=15))
@@ -425,7 +443,9 @@ def test_combined_parked_shutdown_and_replay(monkeypatch, usb, fault, stage, cap
   assert trace['first_ignition'] == dict(at_ms=100, line=True, can=False, panda='cuatro', harness='normal')
   assert not row['driving_approved'] and not row['vehicle_fallback_verified']
   if fault == 'ok':
-    assert calls == ['before', 'after', 'qcom', 'jetson']
+    assert calls == ['before', 'after', 'after', 'qcom', 'jetson']
+    assert out.err.count('[지금 차량 전원 OFF]') == 1 and '두 시동 신호' in out.err and '2/2회' in out.err
+    assert trace['offroad_replies_ms'] == [2500, 5000] and trace['carrier_changes']['unchanged']
     assert trace['both_clear_at_ms'] == 15100 and trace['offroad_at_ms'] == 16000 and trace['verified_at_ms'] == 17000
     assert row['exact'] and row['offroad_link_observed'] and row['isolated_recovery_verified'] and row['parallel_replay_observed']
   elif fault in ('no_reply', 'reboot'):
@@ -470,7 +490,8 @@ def test_cuatro_unplugged_is_not_offroad_and_adc_is_only_metadata(monkeypatch):
     p.check_stopped(sm)
 
 
-@pytest.mark.parametrize('changed', [('state', 'not attached'), ('carrier', '0'), ('ifindex', '8'), ('current_speed', None)])
+@pytest.mark.parametrize('changed', [('state', 'not attached'), ('carrier', '0'), ('ifindex', '8'), ('current_speed', None),
+                                     ('carrier_changes', '6'), ('carrier_changes', None), ('carrier_changes', 'bad')])
 def test_shutdown_link_loss_before_offroad_erases_camera(monkeypatch, usb, changed):
   raw = bytearray(b'private')
   sm, report = SM(), {'exact': False}
@@ -480,18 +501,24 @@ def test_shutdown_link_loss_before_offroad_erases_camera(monkeypatch, usb, chang
   monkeypatch.setattr(p, 'local_checked', lambda *a: pytest.fail('no replay on link loss'))
   monkeypatch.setattr(p, 'display_reply', lambda _: {})
   sm.update = lambda _: usb.update([changed])
-  with pytest.raises(ValueError, match='USB NCM lost'):
+  with pytest.raises(ValueError, match='USB carrier' if changed[0] == 'carrier_changes' else 'USB NCM lost'):
     p.observe(report, None, None, NS(get_bool=lambda key: key == 'IsOnroad'), sm)
   assert not any(raw) and report['phase'] == 'wait_offroad'
-  assert report['shutdown_trace']['ignition_line'] and report['shutdown_trace']['stage'] == 'usb_changed'
+  stage = 'carrier_changed' if changed[0] == 'carrier_changes' else 'usb_changed'
+  assert report['shutdown_trace']['ignition_line'] and report['shutdown_trace']['stage'] == stage
   assert 'usb' in report['shutdown_trace']
 
 
 @pytest.mark.parametrize('fault', ['ok', 'early_loss', 'offroad_loss', 'restart', 'old_peer', 'future', 'old_record',
+                                   'flap', 'flipped', 'reset', 'early_flip', 'last_only', 'first_only', 'late_reboot', 'late_freeze',
                                    'inference', 'changed_listener', 'missing', 'park', 'no_peer', 'reboot', 'frozen', 'legacy'])
 def test_offroad_link_cli_no_capture(monkeypatch, tmp_path, capsys, usb, fault):
   from openpilot.tools.jetson import jetlink_ai_indicator as indicator
   sm, tick = SM(), [10.]
+  board = sm['pandaStates'][0]
+  board.pandaType, board.harnessStatus, board.uptime = 'cuatro', 'normal', 60
+  if fault == 'legacy':
+    usb['carrier_changes'] = None
   params = NS(get_bool=lambda k: k == ('IsOnroad' if tick[0] < 10.4 else 'IsOffroad'))
   monkeypatch.setitem(sys.modules, 'openpilot.common.params', NS(Params=lambda: params))
   monkeypatch.setattr(sys, 'argv', ['parked_shadow.py', '--parked-fe-no-research', '--check-offroad-link-only'])
@@ -514,12 +541,21 @@ def test_offroad_link_cli_no_capture(monkeypatch, tmp_path, capsys, usb, fault):
       tick[0] += .25
       if tick[0] == 10.25:
         indicator.DISPLAY_STATUS.unlink()
-        if fault != 'missing':
-          peer = {} if fault == 'legacy' else dict(jetson_boot_id='other' if fault == 'reboot' else 'private_boot',
-                                                   jetson_state_mono=20 if fault == 'frozen' else 25)
-          indicator.DISPLAY_STATUS.write_text(json.dumps(dict(state='connected', hello_complete=True, inference_enabled=fault == 'inference',
-                                                             updated=10 if fault == 'old_record' else 15, peer=peer,
-                                                             last_peer_rx_mono={'old_peer': 10, 'future': 25}.get(fault, 15))))
+    if fault == 'early_flip' or (fault == 'flipped' and tick[0] > 14):
+      board.harnessStatus = 'flipped'
+    if fault == 'reset' and tick[0] > 14:
+      board.uptime = 1
+    if fault == 'flap' and tick[0] > 14:
+      usb['carrier_changes'] = '6'
+    if not ms and tick[0] >= 12:
+      late = tick[0] > 13.25
+      if fault not in ('missing', 'first_only' if late else 'last_only'):
+        reboot = fault == 'reboot' or (fault == 'late_reboot' and late)
+        stamp = 20 if fault == 'frozen' else 22 if not late or fault == 'late_freeze' else 25
+        peer = {} if fault == 'legacy' else dict(jetson_boot_id='other' if reboot else 'private_boot', jetson_state_mono=stamp)
+        indicator.DISPLAY_STATUS.write_text(json.dumps(dict(state='connected', hello_complete=True, inference_enabled=fault == 'inference',
+                                                           updated=10 if fault == 'old_record' else tick[0], peer=peer,
+                                                           last_peer_rx_mono={'old_peer': 10, 'future': 25}.get(fault, tick[0]))))
     sm.logMonoTime = dict.fromkeys(sm, round(tick[0]*1e9))
     if tick[0] > 10.4:
       sm['pandaStates'][0].ignitionLine = fault == 'restart' and tick[0] > 12
@@ -546,13 +582,20 @@ def test_offroad_link_cli_no_capture(monkeypatch, tmp_path, capsys, usb, fault):
   assert 'private_boot' not in out.out + out.err
   if success:
     assert row['status'] == 'offroad_link_observed' and row['shutdown_trace']['fresh_display_reply']
+    assert row['shutdown_trace']['offroad_replies_ms'] == [2500, 5000]
+    assert row['shutdown_trace']['carrier_changes']['unchanged'] is (None if fault == 'legacy' else True)
     assert row['shutdown_trace']['same_jetson_boot'] is (None if fault == 'legacy' else True)
     assert row['shutdown_trace']['peer_clock_advanced'] is (None if fault == 'legacy' else True)
     assert row['shutdown_trace']['same_usb0'] and row['shutdown_trace']['same_listener'] and tick[0] >= 15.75
   else:
     assert row['status'] == 'aborted'
-    assert row['phase'] == {'early_loss': 'wait_offroad', 'park': 'park_proof', 'no_peer': 'park_proof'}.get(fault, 'offroad_link')
+    assert row['phase'] == {'early_loss': 'wait_offroad', 'early_flip': 'wait_offroad',
+                            'park': 'park_proof', 'no_peer': 'park_proof'}.get(fault, 'offroad_link')
     assert row['error'] == {'early_loss': 'USB NCM lost or changed during shutdown',
+                            'flap': 'USB carrier transition or lost counter', 'reset': 'Panda uptime decreased during shutdown',
+                            'early_flip': 'Comma 4 harness lost or changed during shutdown',
+                            'flipped': 'Comma 4 harness lost or changed during shutdown',
+                            'late_reboot': 'Jetson boot changed during shutdown', 'late_freeze': 'Jetson display state did not advance',
                             'offroad_loss': 'USB NCM lost or changed during shutdown',
                             'no_peer': 'No fresh Jetson Display Only reply before shutdown',
                             'reboot': 'Jetson boot changed during shutdown', 'frozen': 'Jetson display state did not advance',
@@ -598,7 +641,7 @@ def test_local_warp_and_independent_feedback(fault, monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['ok', 'offroad', 'qcom', 'listener', 'iface', 'remote', 'mismatch', 'repeat', 'serial', 'slow', 'pre_upload'])
-def test_phase_order_and_erasure(monkeypatch, fault):
+def test_phase_order_and_erasure(monkeypatch, fault, usb):
   raw, order = bytearray(b'private'), []
   result, _ = sample('comma' if fault == 'mismatch' else 'ok')
   before = dict(carrier=True, usb0_ifindex=7, port7000_listeners=[8])
@@ -615,7 +658,7 @@ def test_phase_order_and_erasure(monkeypatch, fault):
     order.append(phase)
     if phase == fault:
       raise ValueError(phase)
-  def remote(batch, digest, ctx, sm):
+  def remote(batch, digest, ctx, sm, check_link):
     assert not any(raw)
     step('remote')
     return (dict(result, batch_sha256=digest, recovery={'before_237ms': fault != 'slow'}),
@@ -624,15 +667,15 @@ def test_phase_order_and_erasure(monkeypatch, fault):
   monkeypatch.setattr(p, 'verify_shutdown_link', lambda *a, link_only: step('wrong' if link_only else 'offroad'))
   monkeypatch.setattr(p, 'local_checked', lambda *a: step('qcom'))
   monkeypatch.setattr(p, 'remote', remote)
-  report = {'exact': False}
+  report = {'exact': False, 'shutdown_trace': {}}
   payload = bytearray(p.BATCH)
   if fault in ('ok', 'mismatch', 'repeat'):
-    p.observe(report, payload, None, None, None)
+    p.observe(report, payload, None, None, SM())
     assert report['exact'] == (fault == 'ok')
     assert order == ['offroad', 'qcom', 'remote']
   else:
     with pytest.raises(ValueError):
-      p.observe(report, payload, None, None, None)
+      p.observe(report, payload, None, None, SM())
     assert not report['exact']
     if fault in ('offroad', 'qcom', 'pre_upload'):
       assert 'remote' not in order
@@ -1108,7 +1151,7 @@ def _spawn_shadow(parent, raw, layout, transforms, batch, sync):
     sync.send_bytes(json.dumps(dict(completed=times, different_values=0)).encode())
 
 
-@pytest.mark.parametrize('interrupt', [False, True])
+@pytest.mark.parametrize('interrupt', [False, True, 'ready_loss'])
 def test_parallel_worker_over_private_pipes(monkeypatch, interrupt):
   ctx = p.multiprocessing.get_context('spawn')
   original = {c.pid for c in p.multiprocessing.active_children()}
@@ -1134,14 +1177,20 @@ print(json.dumps(dict(status='parked_replayed', receive_to_end_ns=time.monotonic
   checks = []
   def check(sm):
     checks.append(True)
-    if interrupt and len(checks) == 2:
+    if interrupt is True and len(checks) == 2:
       raise ValueError('Ignition changed')
   monkeypatch.setattr(p, 'check_stopped', check)
-  if interrupt:
+  if interrupt == 'ready_loss':
+    def disconnected():
+      raise ValueError('USB changed at ready')
+    monkeypatch.setattr(p, 'upload', lambda *a: pytest.fail('No camera writes on loss'))
+    with pytest.raises(ValueError, match='USB changed at ready'):
+      p.remote(batch, '', ctx, None, disconnected)
+  elif interrupt:
     with pytest.raises(ValueError, match='Ignition changed'):
-      p.remote(batch, '', ctx, None)
+      p.remote(batch, '', ctx, None, lambda: None)
   else:
-    row, parallel = p.remote(batch, '', ctx, None)
+    row, parallel = p.remote(batch, '', ctx, None, lambda: None)
     assert row['status'] == 'parked_replayed' and parallel['local_completions_during_replies'] > 0
   assert not ({c.pid for c in p.multiprocessing.active_children()} - original)
 

@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import inspect
+from itertools import pairwise
 import json
 import math
 import multiprocessing
@@ -607,6 +608,14 @@ def shutdown_link(trace, index):
           and usb['carrier'] == '1' and usb['ifindex'] == str(index)):
     trace['stage'] = 'usb_changed'
     raise ValueError('USB NCM lost or changed during shutdown')
+  # An up/down cycle can fit entirely between samples. Older kernels may omit this counter.
+  value = probe.read(probe.NET/'usb0/carrier_changes')
+  count = int(value) if value is not None and value.isdecimal() else None
+  history = trace.setdefault('carrier_changes', dict(first=count))
+  history.update(last=count, unchanged=count == history['first'] if history['first'] is not None else None)
+  if history['unchanged'] is False or (value is not None and count is None):
+    trace['stage'] = 'carrier_changed'
+    raise ValueError('USB carrier transition or lost counter')
   trace['usb_checks'] = trace.get('usb_checks', 0) + 1
 
 
@@ -651,13 +660,30 @@ def shutdown_stage(trace):
   return 'final_checks'
 
 
+def check_panda_source(pandas, trace):
+  """Keep the parked cuatro and its harness orientation across the power transition."""
+  if 'parked_cuatro' not in trace:
+    return
+  if len(pandas) != 1 or str(pandas[0].pandaType) != 'cuatro':
+    trace['stage'] = 'panda_changed'
+    raise ValueError('Panda source changed during shutdown')
+  ps = pandas[0]
+  if not harness_present(ps) or str(ps.harnessStatus) != trace['parked_cuatro']['harness']:
+    trace['stage'] = 'harness_changed'
+    raise ValueError('Comma 4 harness lost or changed during shutdown')
+  uptime = getattr(ps, 'uptime', None)
+  last = trace.get('last_uptime_s', trace['parked_cuatro']['uptime_s'])
+  if uptime is not None and last is not None and uptime < last:
+    trace['stage'] = 'panda_restart'
+    raise ValueError('Panda uptime decreased during shutdown')
+  if uptime is not None:
+    trace['last_uptime_s'] = uptime
+
+
 def observe_power(ps, trace, sample):
   """Bounded, receive-only evidence. Cached harness ADC readings cannot prove ignition."""
   orientation = sample['harness']
-  channel = {'normal': 1, 'flipped': 2}.get(orientation)
-  if channel is None or orientation != trace['first_ignition'].get('harness'):
-    trace['stage'] = 'harness_changed'
-    raise ValueError('Comma 4 harness lost or changed during shutdown')
+  channel = {'normal': 1, 'flipped': 2}[orientation]
   sbu = getattr(ps, f'sbu{channel}Voltage', None)
   counts = [getattr(getattr(ps, f'canState{i}', None), 'totalRxCnt', None) for i in range(3)]
   current = dict(at_ms=sample['at_ms'], uptime_s=getattr(ps, 'uptime', None), supply_mv=getattr(ps, 'voltage', None),
@@ -668,9 +694,6 @@ def observe_power(ps, trace, sample):
   if power['samples'] and current['at_ms'] <= previous['at_ms']:
     return
   power.update(last=current, samples=power['samples']+1)
-  if None not in (previous['uptime_s'], current['uptime_s']) and current['uptime_s'] < previous['uptime_s']:
-    trace['stage'] = 'panda_restart'
-    raise ValueError('Panda uptime decreased during shutdown')
   if None not in counts and None not in previous['can_rx'] and counts != previous['can_rx']:
     power['last_rx_change_ms'] = current['at_ms']
 
@@ -689,10 +712,13 @@ def observe_ignition(sm, trace, start, now):
     sample.update(panda=str(pandas[0].pandaType), harness=str(getattr(pandas[0], 'harnessStatus', 'unknown')))
   trace.setdefault('first_ignition', sample)
   trace['last_ignition'] = sample
-  if trace['first_ignition'].get('panda') == 'cuatro' or sample.get('panda') == 'cuatro':
-    if trace['first_ignition'].get('panda') != sample.get('panda'):
+  if sample.get('panda') == 'cuatro' and 'parked_cuatro' not in trace:
+    if trace['first_ignition'].get('panda') != 'cuatro':
       trace['stage'] = 'panda_changed'
       raise ValueError('Panda source changed during shutdown')
+    trace['parked_cuatro'] = dict(harness=sample['harness'], uptime_s=getattr(pandas[0], 'uptime', None))
+  check_panda_source(pandas, trace)
+  if sample.get('panda') == 'cuatro':
     observe_power(pandas[0], trace, sample)
   if not line and not can:
     trace.setdefault('both_clear_at_ms', sample['at_ms'])
@@ -712,9 +738,14 @@ def wait_reply(trace, start, now):
 
 
 def wait_offroad(params, sm, trace, index, *, link_only=False):
+  pandas = sm['pandaStates']
+  if len(pandas) == 1 and str(pandas[0].pandaType) == 'cuatro':
+    require(harness_present(pandas[0]), 'Parked harness missing')
+    trace['parked_cuatro'] = dict(harness=str(pandas[0].harnessStatus), uptime_s=getattr(pandas[0], 'uptime', None))
   intro = '영상 수집 없는 연결 검사입니다.' if link_only else '도로 영상 입력 24개를 메모리에 확보했습니다.'
-  print(f'{intro} 현장에서 P단과 주차 브레이크를 유지하고 차량 전원을 완전히 꺼 주세요. ACC도 꺼져야 합니다.',
-        '콤마4와 Jetson 전원 및 USB 연결을 유지해 주세요. 종료 확인 기한은 90초입니다.', file=sys.stderr, flush=True)
+  print(intro, '[지금 차량 전원 OFF] P단과 주차 브레이크를 유지하고 현장에서 시동과 ACC를 모두 꺼 주세요.',
+        '검사 도구가 자동으로 끄지 않습니다. 콤마4와 Jetson 전원 및 USB 연결을 유지해 주세요. 종료 확인 기한은 90초입니다.',
+        sep='\n', file=sys.stderr, flush=True)
   start = time.monotonic_ns()
   end = start + 90_000_000_000
   next_link = next_notice = start
@@ -726,7 +757,10 @@ def wait_offroad(params, sm, trace, index, *, link_only=False):
     off = offroad and not onroad
     now = time.monotonic_ns()
     trace.update(elapsed_ms=round((now-start)/1e6, 3), is_offroad=offroad, is_onroad=onroad)
+    was_clear = 'both_clear_at_ms' in trace
     observe_ignition(sm, trace, start, now)
+    if not was_clear and 'both_clear_at_ms' in trace:
+      print('두 시동 신호가 모두 꺼졌습니다. 전원을 다시 켜지 말고 종료 확인을 기다려 주세요.', file=sys.stderr, flush=True)
     require(transition is None or off, 'Offroad lost during shutdown')
     # CAN may stop before hardwared publishes Offroad. A stale sample never grants permission.
     if sm.updated['carState'] and sm.valid['carState']:
@@ -757,14 +791,14 @@ def wait_offroad(params, sm, trace, index, *, link_only=False):
     if first_off or now >= next_notice:
       if now-start >= 5_000_000_000:
         wait_reply(trace, start, now)
-      hint = {'ignition_line': '시동선 켜짐. 차량 전원과 ACC 종료를 확인해 주세요.',
+      hint = {'ignition_line': '시동선 켜짐. 시동이나 ACC를 켜 두면 검사가 진행되지 않습니다.',
               'ignition_can': 'CAN 시동 신호가 남아 있습니다.',
               'panda_evidence': '새 Panda 상태를 기다립니다.'}.get(trace['stage'], '장치와 자체 모델 종료를 확인하고 있습니다.')
       peer = {None: '대기', True: '확인', False: '미확인'}[trace.get('display_wait', {}).get('latest_fresh')]
       print(f"종료 확인 {trace['elapsed_ms']/1000:.1f}/90초  Offroad={off}  {hint}",
             f"USB 확인 {trace['usb_checks']}회  Jetson 새 응답 {peer}", file=sys.stderr, flush=True)
       next_notice = now + 5_000_000_000
-    if off and not first_off and not trace['pending_messages'] and model_state(sm, False):
+    if off and not first_off and 'both_clear_at_ms' in trace and not trace['pending_messages'] and model_state(sm, False):
       shutdown_link(trace, index)
       guard_offroad()
       finished = time.monotonic_ns()
@@ -1057,9 +1091,13 @@ def upload(fd, data, guard):
   os.set_blocking(fd, False)
   offset = 0
   while offset < len(view):
+    remaining = end - time.monotonic()
+    require(remaining > 0, 'Upload deadline')
+    writable = select.select([], [fd], [], min(.05, remaining))[1]
+    # A blocked pipe may become writable after ignition returns or the deadline passes.
     guard()
     require(time.monotonic() < end, 'Upload deadline')
-    if select.select([], [fd], [], .05)[1]:
+    if writable:
       try:
         started = time.monotonic_ns()
         n = os.write(fd, view[offset:offset+65536])
@@ -1123,7 +1161,7 @@ def parallel_report(peer, sync, check, last_write_ns):
                    reply_span_ms=round((markers[-1]-markers[0])/1e6, 3))
 
 
-def remote(batch, digest, ctx, sm):
+def remote(batch, digest, ctx, sm, check_link):
   guard_offroad()
   probe.require_usb_route('usb0')
   source = replay_source(digest)
@@ -1149,6 +1187,7 @@ def remote(batch, digest, ctx, sm):
       with probe.child(command) as peer:
         probe.read_peer(peer, ready=True, timeout=25)
         probe.require_usb_route('usb0')
+        check_link()
         last_write_ns = upload(peer.stdin.fileno(), batch, check)
         result = parallel_report(peer, sync, check, last_write_ns)
       child.join(2)
@@ -1210,6 +1249,18 @@ def check_link_only(report, params, sm):
   report.update(phase='complete', status='offroad_link_observed')
 
 
+def verify_peers(peers, trace):
+  """Legacy HUDs may omit identity. Check available evidence without logging identifiers."""
+  ids = [i for item in peers if isinstance(i := item.get('jetson_boot_id'), str) and i]
+  stamps = [t for item in peers if type(t := item.get('jetson_state_mono')) in (int, float) and math.isfinite(t)]
+  same_boot = len(set(ids)) <= 1
+  advanced = all(a < b for a, b in pairwise(stamps))
+  trace['same_jetson_boot'] = same_boot if not same_boot or len(ids) == len(peers) else None
+  trace['peer_clock_advanced'] = advanced if not advanced or len(stamps) == len(peers) else None
+  require(same_boot, 'Jetson boot changed during shutdown')
+  require(advanced, 'Jetson display state did not advance')
+
+
 def verify_shutdown_link(report, params, sm, before, *, link_only):
   """Use the same physical transition for the link check and the optional replay."""
   trace = report['shutdown_trace'] = {}
@@ -1227,30 +1278,35 @@ def verify_shutdown_link(report, params, sm, before, *, link_only):
       trace['timeout_ncm'] = dict(same_usb0=keep['same_usb0'], same_listener=keep['same_listener'])
     raise
   report['phase'] = 'offroad_link'
-  print('시동 종료를 확인했습니다. 5초간 USB 연결과 기존 Jetson 응답을 확인합니다.', file=sys.stderr, flush=True)
+  print('Offroad 전환을 확인했습니다. 5초간 USB 연결과 Jetson 새 응답 2회를 확인합니다.', file=sys.stderr, flush=True)
   start = time.monotonic()
-  while True:
-    shutdown_link(trace, index)
-    check_stopped(sm)
-    now = time.monotonic()
-    if now-start >= 5:
-      break
-    time.sleep(.2)
-  final = display_reply(start)
-  trace['fresh_display_reply'] = final is not None
-  keep = level5.home_preservation(before, level5.home_ncm_snapshot())
-  trace.update(same_usb0=keep['same_usb0'], same_listener=keep['same_listener'])
-  require(keep['same_usb0'] and keep['same_listener'], 'NCM or 7000 listener changed')
-  require(trace['fresh_display_reply'], 'No fresh Jetson Display Only reply after Offroad')
-  # Older HUD versions may omit boot identity. Never log either identifier.
-  ids = (initial.get('jetson_boot_id'), final.get('jetson_boot_id'))
-  trace['same_jetson_boot'] = ids[0] == ids[1] if all(isinstance(i, str) and i for i in ids) else None
-  require(trace['same_jetson_boot'] is not False, 'Jetson boot changed during shutdown')
-  stamps = (initial.get('jetson_state_mono'), final.get('jetson_state_mono'))
-  trace['peer_clock_advanced'] = stamps[1] > stamps[0] if all(type(t) in (int, float) and math.isfinite(t) for t in stamps) else None
-  require(trace['peer_clock_advanced'] is not False, 'Jetson display state did not advance')
+  since = start
+  trace['offroad_replies_ms'] = []
+  peers = [initial]
+  for window in range(2):
+    while True:
+      shutdown_link(trace, index)
+      check_stopped(sm)
+      check_panda_source(sm['pandaStates'], trace)
+      remaining = since + 2.5 - time.monotonic()
+      if remaining <= 0:
+        break
+      time.sleep(min(.2, remaining))
+    peer = display_reply(since)
+    since = time.monotonic()  # The second observation must contain a later receive timestamp.
+    trace['fresh_display_reply'] = peer is not None
+    keep = level5.home_preservation(before, level5.home_ncm_snapshot())
+    trace.update(same_usb0=keep['same_usb0'], same_listener=keep['same_listener'])
+    require(keep['same_usb0'] and keep['same_listener'], 'NCM or 7000 listener changed')
+    require(peer is not None, 'No fresh Jetson Display Only reply after Offroad')
+    trace['offroad_replies_ms'].append(round((since-start)*1000, 3))
+    peers.append(peer)
+    verify_peers(peers, trace)
+    print(f'Offroad 상태에서 Jetson 새 응답 {window+1}/2회 확인', file=sys.stderr, flush=True)
   probe.require_usb_route('usb0')
+  shutdown_link(trace, index)
   check_stopped(sm)
+  check_panda_source(sm['pandaStates'], trace)
   report['offroad_link_observed'] = True
 
 
@@ -1270,13 +1326,17 @@ def observe(report, batch, ctx, params, sm):
     del raw
   digest = hashlib.sha256(batch).hexdigest()
   report['phase'] = 'pre_upload'
-  check_stopped(sm)
-  keep = level5.home_preservation(before, level5.home_ncm_snapshot())
-  require(keep['same_usb0'] and keep['same_listener'], 'NCM or 7000 listener changed before upload')
+  def check_link():
+    check_stopped(sm)
+    check_panda_source(sm['pandaStates'], report['shutdown_trace'])
+    shutdown_link(report['shutdown_trace'], before['usb0_ifindex'])
+    keep = level5.home_preservation(before, level5.home_ncm_snapshot())
+    require(keep['same_usb0'] and keep['same_listener'], 'NCM or 7000 listener changed')
+  check_link()
   report['phase'] = 'jetson_replay'
   print('기존 USB NCM 연결로 Jetson 원본 CPU와 혼합 추론을 비교합니다.', file=sys.stderr, flush=True)
   check_stopped(sm)
-  result, parallel = remote(batch, digest, ctx, sm)
+  result, parallel = remote(batch, digest, ctx, sm, check_link)
   check_stopped(sm)
   require(hashlib.sha256(batch).hexdigest() == digest, 'Local replay input changed')
   exact = validate_result(result, digest)
@@ -1286,9 +1346,7 @@ def observe(report, batch, ctx, params, sm):
   exact = exact and parallel['different_values'] == 0
   report['comparison_exact'] = exact
   report['phase'] = 'final_checks'
-  guard_offroad()
-  keep = level5.home_preservation(before, level5.home_ncm_snapshot())
-  require(keep['same_usb0'] and keep['same_listener'], 'NCM or 7000 listener changed')
+  check_link()
   report['ncm_boundaries_verified'] = True
   require(sha256_file(NATIVE_MODEL)[0] == level5.MODEL, 'Native model changed')
   if exact:
@@ -1325,6 +1383,8 @@ def main():
     os.nice(5)
     with shadow_lock():
       from openpilot.common.params import Params
+      print('현장에서 P단과 주차 브레이크를 유지해 주세요. 차량 전원은 종료 안내가 나올 때까지 켜 두세요.',
+            file=sys.stderr, flush=True)
       if args.check_offroad_link_only:
         check_link_only(report, Params(), park_observer())
       else:
@@ -1339,7 +1399,7 @@ def main():
     if report['phase'] == 'wait_offroad' and report['shutdown_trace'].get('timed_out'):
       report['error'] = 'Offroad timeout: ' + report['shutdown_trace']['stage']
       if report['shutdown_trace']['stage'] == 'ignition_line':
-        print('시동선이 켜진 상태로 종료됐습니다. 영상 재생과 전송은 진행하지 않았습니다.',
+        print('90초 동안 시동선 해제를 확인하지 못했습니다. 영상 재생과 전송은 진행하지 않았습니다.',
               '이미 ACC까지 끄셨다면 반복 검사 전에 하네스와 전원 구성을 점검해 주세요.', file=sys.stderr, flush=True)
   if not args.check_offroad_link_only and report['status'] == 'parked_replay_exact':
     print('정차 영상 24개 출력 일치 및 격리 장애 복귀 7종 확인. 실차 주행용 추론은 비활성 상태입니다.', file=sys.stderr, flush=True)
