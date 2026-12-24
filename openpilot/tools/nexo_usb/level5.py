@@ -4724,7 +4724,7 @@ def usb_controls(i, hidden, *, out=None):
   return packed
 
 
-def usb_runner(spec, session, gpu, key):
+def usb_runner(spec, session, gpu, key, *, resettable=False):
   """One fresh recurrent history. Keep raw UINT8 rings for the unmodified CPU model."""
   import numpy as np
   from jetlink.queues import PolicyQueues, RingQueue
@@ -4748,7 +4748,7 @@ def usb_runner(spec, session, gpu, key):
     validate_outputs(features, STAGE_SHAPES)
     args[tail_input(key)] = features[tap]
     return snapshot(session.run(args))
-  return panel_history(run, queue, spec) if JETLINK_PANEL else run
+  return panel_history(run, queue, spec) if JETLINK_PANEL or resettable else run
 
 
 def panel_history(run, queue, spec):

@@ -31,6 +31,7 @@ ParkedReplay = p.ParkedReplay
 ROOT, MODEL, IMAGES, RESIDENT_MIN = v.ROOT, v.MODEL, v.IMAGES, v.RESIDENT_MIN
 snapshot, BoundCPU, usb_runner, panel_recovery = v.snapshot, v.BoundCPU, v.usb_runner, v.panel_recovery
 take_research_lock, usb_interface, cpu_references = v.take_research_lock, v.usb_interface, v.cpu_references
+STREAMS = ('roadCameraState', 'wideRoadCameraState', 'modelV2')
 
 
 def warp_indices(width, height, matrix):
@@ -83,6 +84,7 @@ def cpu_compare(replay, spec, reference, progress, final_gate):
   replay.expected = replay.sequence(spec, baseline, None)
   bound = BoundCPU(reference.session)
   steps = 0
+  timings = []
   def with_binding(feeds):
     nonlocal steps
     steps += 1
@@ -90,13 +92,26 @@ def cpu_compare(replay, spec, reference, progress, final_gate):
       # Guarantee that the Comma saw progress while one inference was
       # still outstanding, even if SSH buffered all previous progress.
       require(os.read(final_gate, 1) == b'G', 'Missing live final frame grant')
+    # The second step of each reset / fault / follow-up triple recomputes
+    # the affected frame. Process time includes all ORT worker threads.
+    if steps > COUNT and (steps-COUNT) % 3 == 2:
+      start, cpu = time.monotonic_ns(), time.process_time_ns()
+      output = bound.run(feeds)[0]
+      timings.append(dict(wall_ms=round((time.monotonic_ns()-start)/1e6, 3),
+                          process_cpu_ms=round((time.process_time_ns()-cpu)/1e6, 3)))
+      return {'outputs': output}
     return {'outputs': bound.run(feeds)[0]}
-  run = usb_runner(spec, SimpleNamespace(run=with_binding), None, 'native2')
+  run = usb_runner(spec, SimpleNamespace(run=with_binding), None, 'native2', resettable=True)
   actual = replay.sequence(spec, run, None, progress_fd=progress)
   original, observed = np.stack(replay.expected), np.stack(actual)
   recovery = None
   if original.tobytes() == observed.tobytes():
-    recovery = replay.exercise(spec, baseline, queue.reset, panel_recovery)
+    # Only after exact equivalence, reuse the native buffers, never the
+    # outputs. Each fault starts with empty rings and a new seed inference.
+    recovery = replay.exercise(spec, run, run.reset, panel_recovery)
+    require(steps == COUNT + 7*3, 'Missing bound CPU recovery steps')
+    recovery.update(input_path='verified_native_uint8_bound', fresh_steps=steps-COUNT,
+                    available_cpus=len(os.sched_getaffinity(0)), inference_ms=dict(zip(recovery['elapsed_ms'], timings, strict=True)))
   require(hashlib.sha256(replay.data).hexdigest() == replay.digest, 'Modified input batch')
   payload = original.tobytes() + observed.tobytes()
   receipt = dict(model=spec.sha256, input_sha256=replay.digest, output_sha256=hashlib.sha256(payload).hexdigest(),
@@ -275,7 +290,7 @@ from contextlib import ExitStack
                 MODEL=v.MODEL, IMAGES=v.IMAGES, RESIDENT_MIN=v.RESIDENT_MIN, JETLINK_PANEL=False, HOME_HUD=False)
   source += f'ROOT = Path({str(v.ROOT)!r})\n' + ''.join(f'{k}={value!r}\n' for k, value in values.items())
   source += '\n'.join(worker_definition(f) for f in (
-    require, v.take_research_lock, v.usb_interface, v.cpu_references, v.snapshot, v.BoundCPU, v.usb_runner,
+    require, v.take_research_lock, v.usb_interface, v.cpu_references, v.snapshot, v.BoundCPU, v.panel_history, v.usb_runner,
     v.usb_tag, v.usb_send, v.usb_receive, v.bridge_reply, v.bridge_values, v.recovery_step, v.panel_recovery,
     ParkedReplay, cpu_compare, cpu_child, renew, supervised, cpu_host))
   return source
@@ -289,6 +304,7 @@ def worker_source(digest):
 @contextmanager
 def timed_step(report, name):
   started = time.monotonic_ns()
+  cpu = time.thread_time_ns()
   try:
     yield
   except BaseException:
@@ -296,6 +312,7 @@ def timed_step(report, name):
     raise
   finally:
     report.setdefault('step_ms', {})[name] = round((time.monotonic_ns()-started)/1e6, 3)
+    report.setdefault('monitor_cpu_ms', {})[name] = round((time.thread_time_ns()-cpu)/1e6, 3)
 
 
 def guarded_read(report, name, check, fn, *args):
@@ -316,6 +333,58 @@ def guarded_read(report, name, check, fn, *args):
       pool.shutdown(wait=False, cancel_futures=True)
 
 
+class StreamWindow:
+  """Keep the first wait, gaps between observed messages and silence at the end separate."""
+  def __init__(self, report, start):
+    self.start, self.report = start, report
+    self.last = {}
+    for key in STREAMS:
+      report[key] = dict(updates=0, first_wait_ms=None, first_valid_ms=None, max_arrival_age_ms=None,
+                         max_interval_ms=None, silence_ms=None, max_age_ms=None)
+
+  def sample(self, sm, now, stage):
+    self.report['elapsed_ms'] = elapsed = round((now-self.start)*1000, 3)
+    for k in STREAMS:
+      row = self.report[k]
+      if sm.updated[k]:
+        if row['first_wait_ms'] is None:
+          row['first_wait_ms'] = elapsed
+        if sm.logMonoTime[k] < round(self.start*1e9) and k not in self.last:
+          # A pending packet may predate the window. It still goes through
+          # every admission check but cannot start the new timing series.
+          row['queued_before_start'] = True
+          continue
+        row['updates'] += 1
+        if row['first_valid_ms'] is None and sm.valid[k]:
+          row['first_valid_ms'] = elapsed
+        frame = sm[k]
+        sof = getattr(frame, 'timestampSof', None)
+        if k in self.last:
+          last, previous_id, previous_sof = self.last[k]
+          interval = round((now-last)*1000, 3)
+          if row['max_interval_ms'] is None or interval > row['max_interval_ms']:
+            row.update(max_interval_ms=interval, interval_stage=stage)
+          step = frame.frameId-previous_id
+          row['max_id_step'] = max(row.get('max_id_step', 0), step)
+          # Conflated subscribers cannot attribute skipped IDs to a sensor.
+          if step == 1 and previous_sof and sof and sof > previous_sof:
+            row['max_adjacent_sof_ms'] = max(row.get('max_adjacent_sof_ms', 0.), round((sof-previous_sof)/1e6, 3))
+        if sof and frame.timestampEof >= sof:
+          delay = round((sm.logMonoTime[k]-frame.timestampEof)/1e6, 3)
+          row['max_eof_to_publish_ms'] = max(row.get('max_eof_to_publish_ms', delay), delay)
+        self.last[k] = now, frame.frameId, sof
+      if k not in self.last:
+        continue
+      # logMonoTime belongs to the publisher. A last packet can become
+      # stale without another update arriving to close the interval.
+      age = round((round(now*1e9)-sm.logMonoTime[k])/1e6, 3)
+      row['silence_ms'] = round((now-self.last[k][0])*1000, 3)
+      if sm.updated[k] and (row['max_arrival_age_ms'] is None or age > row['max_arrival_age_ms']):
+        row['max_arrival_age_ms'] = age
+      if row['max_age_ms'] is None or age > row['max_age_ms']:
+        row.update(max_age_ms=age, age_stage=stage)
+
+
 class RoadWatch:
   """Observe only. No camera restart, synthetic traffic or clearing of camera warnings."""
   def __init__(self, sm, report):
@@ -323,6 +392,9 @@ class RoadWatch:
     self.stats = report['road_health'] = dict(publishers={}, alerts=[], timing={})
     self.previous = {}
     self.last_poll = None
+    self.last_cpu = None
+    self.window = None
+    self.section = None
     self.camera_meta = {}
     self.pids = None
     self.strict = False
@@ -334,19 +406,30 @@ class RoadWatch:
     return getattr(self.sm, name)
 
   def update(self, wait):
-    self.sm.update(wait)
-    now = time.monotonic()
-    p.publisher_sample(self.sm, now, self.stats)
     stage = self.report.get('phase', 'camera_health')
     if stage == 'parked_capture':
       stage = self.report['capture_trace']['stage']
+    if stage == 'stable_park':
+      self.strict = True
+    monitored = self.strict or stage == 'local_prepare'
+    # The additional live park proof uses its own subscriber for 0.5 s.
+    # Never mix that intentional observation break with the running series.
+    section = 'active' if self.strict else ('baseline' if stage == 'camera_health' else 'setup')
+    if self.section != section:
+      self.section = section
+      self.window = StreamWindow(self.stats.setdefault('windows', {}).setdefault(section, {}), time.monotonic())
+    self.sm.update(wait)
+    now, cpu = time.monotonic(), time.thread_time_ns()
+    p.publisher_sample(self.sm, now, self.stats)
+    self.window.sample(self.sm, now, stage)
     gap_ns = round(now*1e9)-round(self.last_poll*1e9) if self.last_poll is not None else 0
     gap = round(gap_ns/1e6, 3)
     self.last_poll = now
     polls = self.stats.setdefault('max_poll_gap_ms', {})
-    polls[stage] = max(polls.get(stage, 0.), gap)
-    if stage == 'stable_park':
-      self.strict = True
+    if gap > polls.setdefault(stage, 0.) and self.last_cpu is not None:
+      polls[stage] = gap
+      self.stats.setdefault('monitor_cpu_at_max_gap_ms', {})[stage] = round((cpu-self.last_cpu)/1e6, 3)
+    self.last_cpu = cpu
     invalid = []
     for k in ('roadCameraState', 'wideRoadCameraState'):
       prev = self.camera_meta.get(k)
@@ -370,7 +453,7 @@ class RoadWatch:
         row['max_sof_to_eof_ms'] = max(row['max_sof_to_eof_ms'], round((eof-sof)/1e6, 3))
         if hasattr(frame, 'processingTime') and np.isfinite(frame.processingTime):
           row['max_processing_ms'] = max(row.get('max_processing_ms', 0.), round(frame.processingTime*1000, 3))
-        if self.strict and not (0 < sof <= eof and sof > self.previous.get(k, 0) and 0 <= round(now*1e9)-eof < 200_000_000):
+        if monitored and not (0 < sof <= eof and sof > self.previous.get(k, 0) and 0 <= round(now*1e9)-eof < 200_000_000):
           invalid.append(k)
         self.previous[k] = sof
     if invalid:
@@ -385,7 +468,10 @@ class RoadWatch:
             self.stats.setdefault('first_alert', dict(stage=stage, name=name, poll_gap_ms=gap, publish_age_ms=ages))
     if self.stats['alerts'] and stage != 'camera_health':
       raise ValueError('Camera/model warning: '+self.stats['alerts'][0])
-    if self.strict:
+    if monitored:
+      issues = {k: issue for k in STREAMS if (issue := p.message_issue(self.sm, k, now)) is not None}
+      if issues:
+        self.stats.setdefault('stale_streams', issues)
       # Even a fresh latest packet cannot establish continuous park across
       # an unobserved interval. Report both cameras before rejecting the poll.
       require(0 <= gap_ns < 200_000_000, 'Park observation gap')
@@ -487,6 +573,8 @@ def verify(report, result, info, digest):
   report.update(cpu_comparison=comparison, compared_values=expected.size, recovery=info['recovery'])
   require(comparison['different_values'] == 0, 'CPU output drift')
   report['cpu_bit_exact'] = True
+  require(isinstance(info['recovery'], dict) and info['recovery'].get('input_path') == 'verified_native_uint8_bound'
+          and info['recovery'].get('fresh_steps') == 7*3, 'Missing bound CPU recovery evidence')
   report['verified_recovery_cases'] = p.verify_parked_recovery(info['recovery'], [row.tobytes() for row in expected[:4]])
   report['isolated_recovery_verified'] = True
   require(report.get('parallel_model_frame') and report['cpu_frames'] == COUNT, 'No concurrent local model frame observed')
@@ -502,20 +590,45 @@ def batch_digest(batch, check):
   return sha.hexdigest()
 
 
+def management_selector():
+  # probe.ssh_command uses this environment override or management file.
+  # Abort on any change during capture. Don't write identifiers to the report.
+  try:
+    st = Path('/data/carrot/jetson-management.json').stat()
+    stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+  except FileNotFoundError:
+    stamp = None
+  return os.environ.get('NEXO_JETSON_SSH_TARGET'), stamp
+
+
+def require_advance(sm, check, report):
+  """Before launching the remote worker, prove each stream still advances after capture."""
+  start = time.monotonic_ns()
+  before = {k: (sm[k].frameId, sm[k].timestampEof) for k in STREAMS}
+  progress = report['post_capture'] = {}
+  while len(progress) < len(before):
+    check(10)
+    elapsed = time.monotonic_ns()-start
+    require(elapsed < 200_000_000, 'No fresh post-capture camera and model progress')
+    for k, (fid, eof) in before.items():
+      if k not in progress and sm[k].frameId > fid and sm.logMonoTime[k] > start and eof < sm[k].timestampEof <= sm.logMonoTime[k]:
+        progress[k] = dict(advance=sm[k].frameId-fid, observed_ms=round(elapsed/1e6, 3))
+
+
 def run(report, params, sm):
   report['phase'] = 'camera_health'
+  report.update(ssh_started=False, jetson_ready=False, upload_complete=False)
   before = p.ncm_baseline()
   link = report['link'] = {}
   p.shutdown_link(link, before['usb0_ifindex'])
   require(p.sha256_file(p.NATIVE_MODEL)[0] == v.MODEL, 'Local model changed')
-  # Prepare only the immutable program. No camera input or SSH configuration
-  # may be cached, and no expensive source inspection may follow capture.
+  # Prepare only the immutable program. No expensive source inspection after capture.
   with timed_step(report, 'worker_program'):
     worker_program()
   sm.admit(params)
   peers = []
-  def check():
-    p.parked(params, sm)
+  def check(wait=0):
+    p.parked(params, sm, wait)
     p.shutdown_link(link, before['usb0_ifindex'])
     peer = p.display_reply(time.monotonic()-2)
     require(peer is not None, 'Fresh Display Only HELLO required')
@@ -524,10 +637,17 @@ def run(report, params, sm):
     p.memory_floor(512)
     return peer
   check()
+  # Resolve and pin the management destination for this invocation only.
+  # No connection until after capture, renewed progress and a fresh route check.
+  report['phase'] = 'local_prepare'
+  selector = management_selector()
+  args = guarded_read(report, 'ssh_config', check, probe.ssh_command, None)
+  require(management_selector() == selector, 'Management target changed')
   report['phase'] = 'parked_capture'
   ctx = p.multiprocessing.get_context('spawn')
   trace = report['capture_trace'] = {}
-  record, batch, _, _ = p.capture(params, sm, ctx, trace, projection=projection_indices)
+  hasher = hashlib.sha256()
+  record, batch, _, _ = p.capture(params, sm, ctx, trace, projection=projection_indices, digest=hasher)
   try:
     report['capture'] = record
     require(record['wide'] and record['hud_connected_before'] and record['hud_connected_after']
@@ -536,15 +656,16 @@ def run(report, params, sm):
     require(len(batch) == BATCH, 'Incomplete projected batch')
     check()
     print('주·광각 24쌍 확보. 시동과 P단을 유지해 주세요. 원본 CPU 비교와 격리 복귀 7종을 검사합니다.', flush=True)
-    report.update(phase='cpu_preflight', ssh_started=False, jetson_ready=False, upload_complete=False)
-    with timed_step(report, 'input_digest'):
-      digest = batch_digest(batch, check)
-    args = guarded_read(report, 'ssh_config', check, probe.ssh_command, None)
+    report['phase'] = 'cpu_preflight'
+    with timed_step(report, 'stream_advance'):
+      require_advance(sm, check, report)
     with timed_step(report, 'bind_digest'):
+      digest = hasher.hexdigest()
       command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(worker_source(digest))]
     guarded_read(report, 'connect_route', check, probe.require_usb_route, 'usb0')
     with ExitStack() as stack:
       with timed_step(report, 'ssh_launch'):
+        require(management_selector() == selector, 'Management target changed')
         peer = stack.enter_context(probe.child(command))
         report['ssh_started'] = True
         check()
@@ -554,6 +675,7 @@ def run(report, params, sm):
       report['phase'] = 'upload'
       guarded_read(report, 'upload_route', check, probe.require_usb_route, 'usb0')
       with timed_step(report, 'upload'):
+        require(management_selector() == selector, 'Management target changed')
         p.upload(peer.stdin.fileno(), batch, check)
         report['upload_complete'] = True
       report['phase'] = 'parked_cpu'

@@ -33,6 +33,7 @@ def test_source_pins_original_only():
   compile(source, '<cpu>', 'exec')
   assert len(source) < 100000
   for token in ('session.get_providers()', 'CPUExecutionProvider', 'onnx_contract.inspect_model', 'reference.session',
+                'def panel_history(', 'resettable=True', 'replay.exercise(spec, run, run.reset, panel_recovery)',
                 'supervisor.RUNTIME_FLOOR', 'protected_data(ROOT)', 'verify_whole_vendor(', 'take_research_lock(lock)'):
     assert token in source
   for token in ('host_main(', 'PubMaster(', 'pub_sock(', 'put_bool(', 'systemctl', 'sudo ', 'build_engine(', 'np.save(',
@@ -129,8 +130,9 @@ def test_pending_visionipc_wait_services_model_without_new_deadline(monkeypatch,
       raise ValueError('Lost park')
   camera = NS(recv=recv, is_connected=lambda: fault != 'disconnect', frame_id=33, timestamp_sof=1, timestamp_eof=2)
   monkeypatch.setattr(c.time, 'perf_counter_ns', lambda: elapsed*1_000_000)
+  waits = {}
   def read():
-    return c.p.pair([(camera, False)]*2, check, poll_model=True)
+    return c.p.pair([(camera, False)]*2, check, poll_model=True, waits=waits, index=8)
   if fault == 'none':
     assert read()[0][1] == 33 and checks == [0, 12, 24, 36]
   else:
@@ -138,6 +140,8 @@ def test_pending_visionipc_wait_services_model_without_new_deadline(monkeypatch,
       read()
     assert elapsed == {'disconnect': 12, 'veto': 24}.get(fault, 80)
   assert max(polls) <= 12
+  assert waits['road']['wall_ms'] == waits['road']['recv_ms'] == elapsed
+  assert waits['road']['index'] == 8 and waits['road']['calls'] == len(polls)
 
 
 def test_padded_nv12_and_ties(monkeypatch):
@@ -164,7 +168,10 @@ def test_padded_nv12_and_ties(monkeypatch):
   monkeypatch.setattr(c.p.time, 'monotonic_ns', lambda: cameras[0][0].timestamp_eof)
   data = bytearray(c.BATCH)
   indices = c.projection_indices(layout, [identity]*2, lambda: None)
-  c.p.collect(cameras, layout, lambda: None, data, indices=indices)
+  digest = hashlib.sha256()
+  capture = c.p.collect(cameras, layout, lambda: None, data, indices=indices, digest=digest)
+  assert digest.digest() == hashlib.sha256(data).digest()
+  assert capture['pair_hash_total_ms'] >= capture['max_pair_hash_ms'] >= 0
   result = np.frombuffer(data, np.uint8).reshape(24, 2, 6, 128, 256)
   for i, (row, col) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
     np.testing.assert_array_equal(result[:, :, i], src[:, :, :256*stride].reshape(24, 2, 256, stride)[:, :, row::2, col:512:2])
@@ -223,6 +230,150 @@ def camera_state():
   sm['onroadEvents'] = []
   sm.valid['onroadEvents'] = False
   return sm
+
+
+def test_initial_wait_and_terminal_silence_do_not_become_arrival_latency():
+  sm, stats = camera_state(), {}
+  window = c.StreamWindow(stats, 2.)
+  k = 'wideRoadCameraState'
+  for name in c.STREAMS:
+    sm.updated[name] = False
+  window.sample(sm, 2.2469, 'camera_health')
+  row = stats[k]
+  assert row['first_wait_ms'] is row['max_age_ms'] is row['silence_ms'] is None
+  for i in range(3):
+    sm.updated[k] = True
+    sm.valid[k] = i > 0
+    sm.logMonoTime[k] = 2_248_000_000+i*50_000_000
+    sm[k].timestampSof = sm.logMonoTime[k]-31_000_000
+    sm[k].timestampEof = sm.logMonoTime[k]-20_000_000
+    sm[k].frameId += 1
+    window.sample(sm, 2.25+i*.05, 'camera_health')
+  assert row['first_wait_ms'] == 250 and row['first_valid_ms'] == 300
+  assert row['max_interval_ms'] == row['max_adjacent_sof_ms'] == 50
+  assert row['max_arrival_age_ms'] == row['max_age_ms'] == 2
+  assert row['max_eof_to_publish_ms'] == 20
+  sm.updated[k] = False
+  window.sample(sm, 2.5989, 'camera_health')
+  assert row['silence_ms'] == 248.9 and row['max_age_ms'] == 250.9
+  assert row['max_interval_ms'] == 50 and stats['modelV2']['first_wait_ms'] is None
+
+
+def test_window_skips_queued_packets_and_identifies_non_adjacent_ids():
+  sm, stats = camera_state(), {}
+  window = c.StreamWindow(stats, 2.5)
+  k = 'roadCameraState'
+  window.sample(sm, 2.51, 'stable_park')
+  row = stats[k]
+  assert row['queued_before_start'] and row['updates'] == 0 and row['first_valid_ms'] is None
+  for i in (0, 11):
+    sm.logMonoTime[k] = 2_525_000_000+i*50_000_000
+    sm[k].frameId += i
+    sm[k].timestampSof = sm.logMonoTime[k]-21_000_000
+    sm[k].timestampEof = sm.logMonoTime[k]-10_000_000
+    window.sample(sm, 2.53+i*.05, 'stable_park')
+  assert row['max_id_step'] == 11 and row['max_interval_ms'] == 550
+  assert row['first_valid_ms'] == 30 and row['max_age_ms'] == 5 and 'max_adjacent_sof_ms' not in row
+
+
+def test_old_both_camera_messages_veto_with_short_monitor_gaps(monkeypatch):
+  sm, report = camera_state(), {'phase': 'cpu_preflight'}
+  watch = c.RoadWatch(sm, report)
+  watch.strict = True
+  now = 2.
+  monkeypatch.setattr(c.time, 'monotonic', lambda: now)
+  for k, age in zip(c.STREAMS, (214_116_000, 221_981_000, 190_304_000), strict=True):
+    sm.logMonoTime[k] = 2_180_000_000-age
+    sm[k].frameId = 1531
+  watch.update(0)
+  sm.updated = dict.fromkeys(sm.updated, False)
+  for i in range(1, 6):
+    now = 2+i*.03
+    watch.update(0)
+  now = 2.18
+  with pytest.raises(ValueError, match='wideRoadCameraState'):
+    watch.update(0)
+  stats = watch.stats
+  assert stats['max_poll_gap_ms']['cpu_preflight'] == 30
+  assert {k:v['publish_age_ms'] for k, v in stats['stale_streams'].items()} == {
+    'roadCameraState': 214.116, 'wideRoadCameraState': 221.981}
+  assert stats['publishers']['modelV2']['age_ms'] == 190.304
+
+
+@pytest.mark.parametrize('fault', ['none', 'frozen_model', 'same_eof', 'late', 'park', 'old_publication'])
+def test_advance_after_capture_requires_all_streams_without_renewing_deadline(monkeypatch, fault):
+  sm, report = camera_state(), {}
+  sm['modelV2'].timestampEof = 1_980_000_000
+  now = 2_000_000_000
+  monkeypatch.setattr(c.time, 'monotonic_ns', lambda: now)
+  def check(wait):
+    nonlocal now
+    assert wait == 10
+    now += 200_000_000 if fault == 'late' else 10_000_000
+    if fault == 'park':
+      raise ValueError('park lost')
+    for k in c.STREAMS:
+      if k == 'modelV2' and fault == 'frozen_model':
+        continue
+      if k == 'wideRoadCameraState' and now < 2_040_000_000:
+        continue
+      sm[k].frameId += 1
+      if fault != 'same_eof':
+        sm[k].timestampEof += 10_000_000
+      if fault != 'old_publication':
+        sm.logMonoTime[k] = now
+  if fault == 'none':
+    c.require_advance(sm, check, report)
+    assert report['post_capture']['wideRoadCameraState']['observed_ms'] == 40
+    assert set(report['post_capture']) == set(c.STREAMS)
+  else:
+    with pytest.raises(ValueError, match='park lost' if fault == 'park' else 'post-capture'):
+      c.require_advance(sm, check, report)
+    assert now <= 2_200_000_000
+
+
+@pytest.mark.parametrize('fault', ['target', 'route', 'camera', 'startup_target'])
+def test_no_ssh_or_buffer_retention_on_preflight_veto(monkeypatch, fault):
+  report, calls = {}, []
+  batch = bytearray(b'x')*c.BATCH
+  sm = camera_state()
+  sm.admit = lambda params: None
+  sm['modelV2'].timestampEof = 1_980_000_000
+  def capture(*args, **kwargs):
+    calls.append('capture')
+    kwargs['digest'].update(batch)
+    args[3]['matched_camera_frames'] = c.COUNT
+    return dict(wide=True, frames=c.COUNT, hud_connected_before=True, hud_connected_after=True), batch, None, None
+  def progress(sm, check, report):
+    calls.append('progress')
+    if fault == 'camera':
+      raise ValueError('stale')
+  def route(name):
+    calls.append('route')
+    if fault == 'route':
+      raise ValueError('changed route')
+  def selector():
+    return (fault == 'target' and 'capture' in calls) or (fault == 'startup_target' and 'config' in calls)
+  monkeypatch.setattr(c.p, 'ncm_baseline', lambda: {'usb0_ifindex': 5})
+  monkeypatch.setattr(c.p, 'shutdown_link', lambda *args: None)
+  monkeypatch.setattr(c.p, 'sha256_file', lambda path: (c.MODEL, 0))
+  monkeypatch.setattr(c.p, 'parked', lambda *args: None)
+  monkeypatch.setattr(c.p, 'display_reply', lambda t: {})
+  monkeypatch.setattr(c.p, 'memory_floor', lambda n: None)
+  monkeypatch.setattr(c, 'management_selector', selector)
+  monkeypatch.setattr(c.probe, 'ssh_command', lambda _: calls.append('config') or ['ssh'])
+  monkeypatch.setattr(c.p, 'capture', capture)
+  monkeypatch.setattr(c, 'require_advance', progress)
+  monkeypatch.setattr(c.probe, 'require_usb_route', route)
+  monkeypatch.setattr(c.probe, 'child', lambda *args: pytest.fail('No connection permitted'))
+  with pytest.raises(ValueError, match='Management target changed|changed route|stale'):
+    c.run(report, None, sm)
+  assert not report['ssh_started'] and not report['upload_complete']
+  if fault == 'startup_target':
+    assert calls == ['config']
+  else:
+    assert calls == ['config', 'capture', 'progress'] + ([] if fault == 'camera' else ['route'])
+    assert batch.count(0) == len(batch)
 
 
 @pytest.mark.parametrize('fresh', [False, True])
@@ -344,14 +495,17 @@ def test_sof_gap_vs_blind_poll_and_setup_veto(monkeypatch, blind):
   assert watch.stats['first_alert']['stage'] == 'after_setup'
 
 
-@pytest.mark.parametrize('fault', ['signed_zero', 'drift', 'nan', 'wrong_provider', 'wrong_model', 'truncated', 'no_overlap', 'ok'])
+@pytest.mark.parametrize('fault', ['signed_zero', 'drift', 'nan', 'wrong_provider', 'wrong_model', 'truncated',
+                                   'missing_path', 'missing_step', 'no_overlap', 'ok'])
 def test_full_cpu_receipt(fault, monkeypatch):
   original = np.zeros((24, 2576), '<f2')
   observed = original.copy()
   if fault in ('signed_zero', 'drift', 'nan'):
     observed[-1, -1] = {'signed_zero': -0., 'drift': 1e-5, 'nan': np.nan}[fault]
   data = original.tobytes()+observed.tobytes()
-  info = dict(input_sha256='ab'*32, model=c.MODEL if fault != 'wrong_model' else '', recovery={},
+  recovery = dict(input_path=None if fault == 'missing_path' else 'verified_native_uint8_bound',
+                  fresh_steps=20 if fault == 'missing_step' else 21)
+  info = dict(input_sha256='ab'*32, model=c.MODEL if fault != 'wrong_model' else '', recovery=recovery,
               provider=['CPUExecutionProvider'] if fault != 'wrong_provider' else [], output_sha256=hashlib.sha256(data).hexdigest())
   monkeypatch.setattr(c.p, 'verify_parked_recovery', lambda receipt, ref: 7)
   report = dict(cpu_frames=24, parallel_model_frame=123 if fault != 'no_overlap' else None)

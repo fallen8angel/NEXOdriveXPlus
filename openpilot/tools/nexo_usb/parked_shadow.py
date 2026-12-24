@@ -492,22 +492,36 @@ def connect_cameras(params):
   return streams if extra else streams*2
 
 
-def pair(streams, check, *, poll_model=False):
+def pair(streams, check, *, poll_model=False, waits=None, index=None):
   def read(client):
     check()
     if poll_model:
       # The model subscriber keeps only the latest message. Service it
       # during a camera wait, without renewing the original 80 ms budget.
-      end = time.perf_counter_ns()+80_000_000
-      while True:
-        remaining = end-time.perf_counter_ns()
-        require(remaining > 0, 'Camera timeout')
-        buf = client.recv(min(12, (remaining+999_999)//1_000_000))
-        require(time.perf_counter_ns() < end, 'Camera timeout')
-        if buf is not None:
-          break
-        require(client.is_connected(), 'Camera disconnected')
-        check()
+      start, cpu = time.perf_counter_ns(), time.thread_time_ns()
+      end = start+80_000_000
+      receive_ns = calls = 0
+      try:
+        while True:
+          before = time.perf_counter_ns()
+          remaining = end-before
+          require(remaining > 0, 'Camera timeout')
+          buf = client.recv(min(12, (remaining+999_999)//1_000_000))
+          after = time.perf_counter_ns()
+          receive_ns += after-before
+          calls += 1
+          require(after < end, 'Camera timeout')
+          if buf is not None:
+            break
+          require(client.is_connected(), 'Camera disconnected')
+          check()
+      finally:
+        if waits is not None:
+          name = 'road' if client is first else 'wide'
+          elapsed = round((time.perf_counter_ns()-start)/1e6, 3)
+          if name not in waits or elapsed > waits[name]['wall_ms']:
+            waits[name] = dict(index=index, wall_ms=elapsed, recv_ms=round(receive_ns/1e6, 3), calls=calls,
+                               thread_cpu_ms=round((time.thread_time_ns()-cpu)/1e6, 3))
     else:
       buf = client.recv(80)
     require(buf is not None, 'Camera timeout')
@@ -527,14 +541,16 @@ def pair(streams, check, *, poll_model=False):
   return a, b
 
 
-def collect(streams, layout, check, raw, stamps=None, *, indices=None):
+def collect(streams, layout, check, raw, stamps=None, *, indices=None, digest=None, waits=None):
   previous = [None, None]
   start = time.monotonic()
+  require(digest is None or indices is not None, 'Expected projected camera inputs')
+  hash_ns = peak_hash_ns = 0
   view_bytes = layout[2] if indices is None else PIXELS//2
   images = np.frombuffer(raw, np.uint8).reshape(COUNT, layout[3], view_bytes)
   max_copy_ns = 0
   for i, dst in enumerate(images):
-    views = pair(streams, check, poll_model=indices is not None)
+    views = pair(streams, check, poll_model=indices is not None, waits=waits, index=i)
     check()
     copy_start = time.perf_counter_ns()
     for j, (buf, fid, sof, eof) in enumerate(views[:layout[3]]):
@@ -560,14 +576,24 @@ def collect(streams, layout, check, raw, stamps=None, *, indices=None):
       now = time.monotonic_ns()
       require(all(0 <= now-view[3] < 150_000_000 for view in views), 'Camera pair expired during projection')
     max_copy_ns = max(max_copy_ns, time.perf_counter_ns()-copy_start)
+    if digest is not None:
+      # Only the owned, validated pair, in wire order. Never hash VisionIPC memory.
+      started = time.perf_counter_ns()
+      digest.update(memoryview(dst).cast('B'))
+      elapsed = time.perf_counter_ns()-started
+      hash_ns += elapsed
+      peak_hash_ns = max(peak_hash_ns, elapsed)
     if stamps is not None:
       stamps.append((views[0][1], views[1][1], views[0][3]))
     check()
     require(time.monotonic()-start < 3, 'Capture deadline')
   require(all(any(not np.array_equal(img, view[0]) for img in view[1:]) for view in images.swapaxes(0, 1)),
           'Frozen road image')
-  return dict(frames=COUNT, elapsed_s=round(time.monotonic()-start, 4), wide=streams[0][0] is not streams[1][0],
-              max_pair_copy_ms=round(max_copy_ns/1e6, 3))
+  record = dict(frames=COUNT, elapsed_s=round(time.monotonic()-start, 4), wide=streams[0][0] is not streams[1][0],
+                max_pair_copy_ms=round(max_copy_ns/1e6, 3))
+  if digest is not None:
+    record.update(pair_hash_total_ms=round(hash_ns/1e6, 3), max_pair_hash_ms=round(peak_hash_ns/1e6, 3))
+  return record
 
 
 def prepare_park(params, sm, trace):
@@ -586,7 +612,7 @@ def prepare_park(params, sm, trace):
   await_model(params, sm, trace)
 
 
-def capture(params, sm, ctx, trace, *, projection=None):
+def capture(params, sm, ctx, trace, *, projection=None, digest=None):
   from openpilot.tools.jetson.state import read_fresh, RUNTIME
   prepare_park(params, sm, trace)
   trace['stage'] = 'camera_setup'
@@ -628,7 +654,8 @@ def capture(params, sm, ctx, trace, *, projection=None):
   hud_before = hud()
   # Drop any frame queued during admission. Never use a VisionIPC buffer after a later recv.
   trace['stage'] = 'camera_sync'
-  pair(streams, lambda: parked(params, sm, trace=trace), poll_model=projection is not None)
+  waits = trace.setdefault('longest_camera_wait', {}) if projection is not None else None
+  pair(streams, lambda: parked(params, sm, trace=trace), poll_model=projection is not None, waits=waits)
   first_model = sm['modelV2'].frameId
   models, stamps = set(), []
   def check(wait=0):
@@ -637,7 +664,7 @@ def capture(params, sm, ctx, trace, *, projection=None):
     models.add((m.frameId, m.frameIdExtra, m.timestampEof))
   try:
     trace['stage'] = 'collect'
-    record = collect(streams, layout, check, raw, stamps, indices=indices)
+    record = collect(streams, layout, check, raw, stamps, indices=indices, digest=digest, waits=waits)
     trace['stage'] = 'local_alignment'
     deadline = time.monotonic()+.2
     while sm['modelV2'].frameId < stamps[-1][0] and time.monotonic() < deadline:
