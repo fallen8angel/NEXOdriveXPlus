@@ -332,6 +332,9 @@ def test_shutdown_deadline_and_reason(monkeypatch, fault, usb):
 
 @pytest.mark.parametrize('fault,stage', [
   ('acc', 'ignition_line'), ('can', 'ignition_can'), ('invalid', 'panda_evidence'), ('frozen', 'panda_evidence'),
+  ('acc_no_peer', 'ignition_line'), ('acc_quiet', 'ignition_line'), ('acc_listener', 'ignition_line'),
+  ('unplugged', 'harness_changed'), ('flipped', 'harness_changed'), ('panda_reset', 'panda_restart'),
+  ('panda_swap', 'panda_changed'),
   ('started', 'device_started'), ('params', 'offroad_params'), ('manager', 'modeld_exit'),
   ('missing', 'shutdown_messages'), ('allowed', 'controls_allowed'), ('bounce', 'ignition_returned'),
   ('no_reply', 'shutdown_verified'), ('reboot', 'shutdown_verified'), ('ok', 'shutdown_verified'),
@@ -342,8 +345,10 @@ def test_combined_parked_shutdown_and_replay(monkeypatch, usb, fault, stage, cap
   raw, batch = bytearray(b'private'), bytearray(p.BATCH)
   board = sm['pandaStates'][0]
   board.pandaType, board.harnessStatus = 'cuatro', 'normal'
+  board.sbu1Voltage, board.sbu2Voltage = .741, 1.8
+  held = fault.startswith('acc')
   def started():
-    return tick[0] < 16 or fault in ('acc', 'can', 'started', 'params', 'bounce')
+    return tick[0] < 16 or held or fault in ('can', 'started', 'params', 'bounce')
   params = NS(get_bool=lambda k: k == ('IsOnroad' if started() else 'IsOffroad'))
   monkeypatch.setitem(sys.modules, 'openpilot.common.params', NS(Params=lambda: params))
   monkeypatch.setattr(sys, 'argv', ['parked_shadow.py', '--parked-fe-no-research', '--allow-offroad-camera-replay-to-jetson'])
@@ -354,7 +359,10 @@ def test_combined_parked_shutdown_and_replay(monkeypatch, usb, fault, stage, cap
   monkeypatch.setattr(p, 'no_external', lambda: None)
   monkeypatch.setattr(p, 'guard_offroad', lambda: None)
   monkeypatch.setattr(p.probe, 'require_usb_route', lambda iface: None)
-  monkeypatch.setattr(p.level5, 'home_ncm_snapshot', lambda: dict(carrier=True, usb0_ifindex=7, port7000_listeners=[8]))
+  def snapshot():
+    listener = 10 if fault == 'acc_listener' and tick[0] > 15 else 8
+    return dict(carrier=True, usb0_ifindex=7, port7000_listeners=[listener])
+  monkeypatch.setattr(p.level5, 'home_ncm_snapshot', snapshot)
   monkeypatch.setattr(p, 'ram_buffer', lambda ctx, size: batch)
   monkeypatch.setattr(p, 'capture_once_or_resubscribe', lambda *a: ((dict(frames=24), raw, (), ()), sm))
   monkeypatch.setattr(p, 'time', NS(monotonic=lambda: tick[0], monotonic_ns=lambda: round(tick[0]*1e9),
@@ -364,18 +372,34 @@ def test_combined_parked_shutdown_and_replay(monkeypatch, usb, fault, stage, cap
       tick[0] = round(tick[0]+.1, 2)
     t = tick[0]
     sm.logMonoTime = dict.fromkeys(sm, round(t*1e9))
+    board.voltage = 14100 if t <= 15 else 12500
+    board.uptime = int(t)+100
+    for i in range(3):
+      setattr(board, f'canState{i}', NS(totalRxCnt=round(min(t, 15 if fault == 'acc_quiet' else t)*100)+i))
     if t > 15:
-      board.ignitionLine = fault == 'acc' or (fault == 'bounce' and t >= 15.2)
+      if fault == 'unplugged':
+        board.harnessStatus = 'notConnected'
+      if fault == 'flipped':
+        board.harnessStatus = 'flipped'
+      if fault == 'panda_reset':
+        board.uptime = 1
+      if fault == 'panda_swap':
+        board.pandaType = 'redPanda'
+      if fault == 'acc_quiet':
+        sm['carState'].canValid = False
+      board.ignitionLine = held or (fault == 'bounce' and t >= 15.2)
       board.ignitionCan = fault == 'can'
       board.controlsAllowed = fault == 'allowed'
       sm.valid['pandaStates'] = fault != 'invalid'
       if fault == 'frozen':
         sm.logMonoTime['pandaStates'] = 14_000_000_000
-      sm['deviceState'].started = t < 15.5 or fault in ('acc', 'started')
-      sm['managerState'].processes = [NS(name='modeld', running=t < 17 or fault == 'manager', shouldBeRunning=t < 16)]
+      sm['deviceState'].started = t < 15.5 or held or fault == 'started'
+      sm['managerState'].processes = [NS(name='modeld', running=t < 17 or held or fault == 'manager', shouldBeRunning=t < 16 or held)]
       sm.valid['managerState'] = fault != 'missing'
   sm.update = update
   def reply(since):
+    if since == 0 and tick[0] > 0:
+      return None if fault == 'acc_no_peer' else {}
     calls.append('before' if since == 0 else 'after')
     if since and fault == 'no_reply':
       return None
@@ -411,10 +435,39 @@ def test_combined_parked_shutdown_and_replay(monkeypatch, usb, fault, stage, cap
   else:
     assert calls == ['before'] and row['status'] == 'aborted' and row['phase'] == 'wait_offroad'
     assert not row['exact'] and not row['offroad_link_observed'] and not row['isolated_recovery_verified']
-    if fault != 'bounce':
+    if fault not in ('bounce', 'unplugged', 'flipped', 'panda_reset', 'panda_swap'):
       assert row['error'] == 'Offroad timeout: '+stage and tick[0] == 90
-    if fault in ('acc', 'can', 'invalid', 'frozen'):
+    if held or fault in ('can', 'invalid', 'frozen', 'unplugged', 'flipped', 'panda_reset', 'panda_swap'):
       assert 'both_clear_at_ms' not in trace
+    if held:
+      assert trace['is_onroad'] and trace['started'] and trace['modeld_running'] and trace['modeld_expected']
+      assert trace['display_wait']['checks'] >= 18 and trace['usb_checks'] > 400
+      assert trace['display_wait']['fresh'] == (0 if fault == 'acc_no_peer' else trace['display_wait']['checks'])
+      assert trace['timeout_ncm'] == dict(same_usb0=True, same_listener=fault != 'acc_listener')
+      assert trace['power']['first']['supply_mv'] == 14100 and trace['power']['last']['supply_mv'] == 12500
+      assert trace['power']['first']['cached_sbu_v'] == .741 and trace['power']['samples'] == 900
+      assert trace['power']['last_rx_change_ms'] == trace['last_valid_car_ms'] == (15000 if fault == 'acc_quiet' else 90000)
+      assert 'ACC' in out.err and '반복 검사' in out.err
+
+
+def test_cuatro_unplugged_is_not_offroad_and_adc_is_only_metadata(monkeypatch):
+  sm, trace = SM(), {}
+  board = sm['pandaStates'][0]
+  board.pandaType, board.harnessStatus = 'cuatro', 'flipped'
+  board.sbu1Voltage, board.sbu2Voltage = 2., float('nan')
+  p.observe_ignition(sm, trace, 1_900_000_000, 2_000_000_000)
+  assert trace['power']['first']['ignition_sbu'] == 2 and trace['power']['first']['cached_sbu_v'] is None
+  p.observe_ignition(sm, trace, 1_900_000_000, 2_000_000_000)
+  assert trace['power']['samples'] == 1
+  json.dumps(trace, allow_nan=False)
+  sm['deviceState'].started = board.ignitionLine = False
+  sm['managerState'].processes = [NS(name='modeld', running=False, shouldBeRunning=False)]
+  monkeypatch.setattr(p, 'guard_offroad', lambda: None)
+  monkeypatch.setattr(p.time, 'monotonic_ns', lambda: 2_100_000_000)
+  p.check_stopped(sm)
+  board.harnessStatus = 'notConnected'
+  with pytest.raises(ValueError, match='shutdown evidence'):
+    p.check_stopped(sm)
 
 
 @pytest.mark.parametrize('changed', [('state', 'not attached'), ('carrier', '0'), ('ifindex', '8'), ('current_speed', None)])
