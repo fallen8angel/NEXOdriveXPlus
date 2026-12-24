@@ -506,10 +506,12 @@ def pair(streams, check, *, poll_model=False, waits=None, index=None):
           before = time.perf_counter_ns()
           remaining = end-before
           require(remaining > 0, 'Camera timeout')
-          buf = client.recv(min(12, (remaining+999_999)//1_000_000))
-          after = time.perf_counter_ns()
-          receive_ns += after-before
           calls += 1
+          try:
+            buf = client.recv(min(12, (remaining+999_999)//1_000_000))
+          finally:
+            after = time.perf_counter_ns()
+            receive_ns += after-before
           require(after < end, 'Camera timeout')
           if buf is not None:
             break

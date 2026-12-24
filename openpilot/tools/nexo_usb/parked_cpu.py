@@ -338,6 +338,7 @@ class StreamWindow:
   def __init__(self, report, start):
     self.start, self.report = start, report
     self.last = {}
+    self.observed = {}
     for key in STREAMS:
       report[key] = dict(updates=0, first_wait_ms=None, first_valid_ms=None, max_arrival_age_ms=None,
                          max_interval_ms=None, silence_ms=None, max_age_ms=None)
@@ -384,6 +385,23 @@ class StreamWindow:
       if row['max_age_ms'] is None or age > row['max_age_ms']:
         row.update(max_age_ms=age, age_stage=stage)
 
+  def discontinuities(self, sm):
+    # A conflated subscriber may see a fresh replacement on the very poll
+    # that would have exposed an expired packet. Keep both observation clocks.
+    issues = {}
+    for key in STREAMS:
+      prior = self.observed.get(key)
+      if not sm.seen[key] or not sm.valid[key] or (prior is not None and not sm.updated[key]):
+        continue
+      frame = sm[key]
+      current = (round(sm.recv_time[key]*1e9), sm.logMonoTime[key], frame.frameId, frame.timestampEof)
+      self.observed[key] = current
+      if prior is not None:
+        rx, pub, step, eof = (a-b for a, b in zip(current, prior, strict=True))
+        if rx < 0 or max(rx, pub) > 200_000_000 or min(pub, step, eof) <= 0:
+          issues[key] = dict(receive_gap_ns=rx, publish_gap_ns=pub, id_step=step, eof_step_ns=eof)
+    return issues
+
 
 class RoadWatch:
   """Observe only. No camera restart, synthetic traffic or clearing of camera warnings."""
@@ -414,7 +432,7 @@ class RoadWatch:
     monitored = self.strict or stage == 'local_prepare'
     # The additional live park proof uses its own subscriber for 0.5 s.
     # Never mix that intentional observation break with the running series.
-    section = 'active' if self.strict else ('baseline' if stage == 'camera_health' else 'setup')
+    section = 'active' if self.strict else {'camera_health': 'baseline', 'local_prepare': 'prepare'}.get(stage, 'setup')
     if self.section != section:
       self.section = section
       self.window = StreamWindow(self.stats.setdefault('windows', {}).setdefault(section, {}), time.monotonic())
@@ -422,6 +440,9 @@ class RoadWatch:
     now, cpu = time.monotonic(), time.thread_time_ns()
     p.publisher_sample(self.sm, now, self.stats)
     self.window.sample(self.sm, now, stage)
+    breaks = self.window.discontinuities(self.sm) if monitored else {}
+    if breaks:
+      self.stats.setdefault('first_discontinuity', dict(stage=stage, streams=breaks))
     gap_ns = round(now*1e9)-round(self.last_poll*1e9) if self.last_poll is not None else 0
     gap = round(gap_ns/1e6, 3)
     self.last_poll = now
@@ -477,6 +498,7 @@ class RoadWatch:
       require(0 <= gap_ns < 200_000_000, 'Park observation gap')
       require(not invalid, 'Invalid or stalled '+', '.join(invalid))
       self.validate(now)
+      require(not breaks, 'Stream continuity lost: '+', '.join(breaks))
 
   def validate(self, now):
     # onroadEvents is emitted once per second or on change without setting
@@ -641,8 +663,10 @@ def run(report, params, sm):
   # No connection until after capture, renewed progress and a fresh route check.
   report['phase'] = 'local_prepare'
   selector = management_selector()
-  args = guarded_read(report, 'ssh_config', check, probe.ssh_command, None)
-  require(management_selector() == selector, 'Management target changed')
+  def transfer_check(wait=0):
+    check(wait)
+    require(management_selector() == selector, 'Management target changed')
+  args = guarded_read(report, 'ssh_config', transfer_check, probe.ssh_command, None)
   report['phase'] = 'parked_capture'
   ctx = p.multiprocessing.get_context('spawn')
   trace = report['capture_trace'] = {}
@@ -658,25 +682,25 @@ def run(report, params, sm):
     print('주·광각 24쌍 확보. 시동과 P단을 유지해 주세요. 원본 CPU 비교와 격리 복귀 7종을 검사합니다.', flush=True)
     report['phase'] = 'cpu_preflight'
     with timed_step(report, 'stream_advance'):
-      require_advance(sm, check, report)
+      require_advance(sm, transfer_check, report)
     with timed_step(report, 'bind_digest'):
       digest = hasher.hexdigest()
       command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(worker_source(digest))]
-    guarded_read(report, 'connect_route', check, probe.require_usb_route, 'usb0')
+    guarded_read(report, 'connect_route', transfer_check, probe.require_usb_route, 'usb0')
     with ExitStack() as stack:
       with timed_step(report, 'ssh_launch'):
         require(management_selector() == selector, 'Management target changed')
         peer = stack.enter_context(probe.child(command))
         report['ssh_started'] = True
-        check()
+        transfer_check()
       with timed_step(report, 'jetson_ready'):
-        require(read_exact(peer.stdout.fileno(), 6, check, time.monotonic()+25) == b'ready\n', 'Jetson not ready')
+        require(read_exact(peer.stdout.fileno(), 6, transfer_check, time.monotonic()+25) == b'ready\n', 'Jetson not ready')
         report['jetson_ready'] = True
       report['phase'] = 'upload'
-      guarded_read(report, 'upload_route', check, probe.require_usb_route, 'usb0')
+      guarded_read(report, 'upload_route', transfer_check, probe.require_usb_route, 'usb0')
       with timed_step(report, 'upload'):
         require(management_selector() == selector, 'Management target changed')
-        p.upload(peer.stdin.fileno(), batch, check)
+        p.upload(peer.stdin.fileno(), batch, transfer_check)
         report['upload_complete'] = True
       report['phase'] = 'parked_cpu'
       with timed_step(report, 'cpu_and_recovery'):

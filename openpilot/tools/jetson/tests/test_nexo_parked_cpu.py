@@ -227,6 +227,7 @@ def camera_state():
     sm[name] = NS(frameId=401)
   for name in ('roadCameraState', 'wideRoadCameraState'):
     sm[name].timestampSof, sm[name].timestampEof = 1_950_000_000, 1_980_000_000
+  sm['modelV2'].timestampEof = 1_980_000_000
   sm['onroadEvents'] = []
   sm.valid['onroadEvents'] = False
   return sm
@@ -332,8 +333,91 @@ def test_advance_after_capture_requires_all_streams_without_renewing_deadline(mo
     assert now <= 2_200_000_000
 
 
-@pytest.mark.parametrize('fault', ['target', 'route', 'camera', 'startup_target'])
-def test_no_ssh_or_buffer_retention_on_preflight_veto(monkeypatch, fault):
+@pytest.mark.parametrize('key', c.STREAMS)
+@pytest.mark.parametrize('fault', ['boundary', 'receive', 'publish', 'duplicate', 'old_eof', 'old_pub'])
+def test_fresh_replacement_cannot_hide_stream_interruption(monkeypatch, key, fault):
+  sm = camera_state()
+  report = {'phase': 'cpu_preflight'}
+  watch = c.RoadWatch(sm, report)
+  watch.strict = True
+  now = 2.
+  monkeypatch.setattr(c.time, 'monotonic', lambda: now)
+  if fault == 'publish':
+    sm.logMonoTime[key] -= 1
+  watch.update(0)
+  # Other streams keep advancing. The affected one returns on the poll
+  # which would have detected the stale packet, possibly with a skipped ID.
+  for delta in (50_000_000, 100_000_000, 150_000_000, 200_000_001):
+    now = 2 + delta/1e9
+    for name in sm.seen:
+      if name == key and delta < 200_000_000:
+        sm.updated[name] = False
+        continue
+      sm.updated[name] = True
+      sm.logMonoTime[name] = 2_000_000_000 + delta
+      sm.recv_time[name] = now
+      if name in c.STREAMS:
+        sm[name].frameId += 4 if name == key else 1
+        sm[name].timestampSof = sm.logMonoTime[name]-50_000_000
+        sm[name].timestampEof = sm.logMonoTime[name]-20_000_000
+    if delta < 200_000_000:
+      watch.update(0)
+  if fault != 'receive':
+    sm.recv_time[key] = 2.2
+  sm.logMonoTime[key] = 2_200_000_000
+  if fault == 'duplicate':
+    sm[key].frameId -= 4
+  if fault == 'old_eof':
+    sm[key].timestampSof, sm[key].timestampEof = 1_960_000_000, 1_980_000_000
+  if fault == 'old_pub':
+    sm.logMonoTime[key] = 2_000_000_000
+  if fault == 'boundary':
+    watch.update(0)
+    assert 'first_discontinuity' not in watch.stats
+  else:
+    with pytest.raises(ValueError, match=key):
+      watch.update(0)
+    row = watch.stats['first_discontinuity']
+    assert row['stage'] == 'cpu_preflight' and list(row['streams']) == [key]
+    if fault in ('receive', 'publish'):
+      assert row['streams'][key][fault+'_gap_ns'] == 200_000_001
+
+
+def test_park_proof_break_not_counted_as_stream_gap(monkeypatch):
+  sm, report = camera_state(), {'phase': 'local_prepare'}
+  watch = c.RoadWatch(sm, report)
+  monkeypatch.setattr(c.time, 'monotonic', lambda: now)
+  for ms in (0, 50, 560, 610):
+    if ms == 560:
+      report.update(phase='parked_capture', capture_trace={'stage': 'startup'})
+    now = 2 + ms/1000
+    for key in sm.seen:
+      sm.recv_time[key], sm.logMonoTime[key] = now, round(now*1e9)
+    for key in c.STREAMS:
+      sm[key].frameId += 10 if ms == 560 else 1
+      sm[key].timestampSof, sm[key].timestampEof = sm.logMonoTime[key]-20_000_000, sm.logMonoTime[key]-10_000_000
+    watch.update(0)
+  assert watch.stats['max_poll_gap_ms']['startup'] == 510.
+  for window in ('prepare', 'setup'):
+    assert all(watch.stats['windows'][window][k]['max_interval_ms'] == 50 for k in c.STREAMS)
+
+
+def test_failed_visionipc_call_keeps_its_duration(monkeypatch):
+  ticks = [0, 0]
+  def recv(ms):
+    ticks[:] = [81_000_000, 1_000_000]
+    raise OSError('camera read failed')
+  monkeypatch.setattr(c.time, 'perf_counter_ns', lambda: ticks[0])
+  monkeypatch.setattr(c.time, 'thread_time_ns', lambda: ticks[1])
+  waits = {}
+  with pytest.raises(OSError, match='camera read failed'):
+    c.p.pair([(NS(recv=recv), False)]*2, lambda: None, poll_model=True, waits=waits, index=7)
+  assert waits['road'] == dict(index=7, wall_ms=81., recv_ms=81., thread_cpu_ms=1., calls=1)
+
+
+@pytest.mark.parametrize('fault', ['target', 'route', 'camera', 'startup_target', 'ready', 'write0', 'write1'])
+def test_no_further_transfer_or_buffer_retention_on_veto(monkeypatch, fault):
+  from contextlib import nullcontext
   report, calls = {}, []
   batch = bytearray(b'x')*c.BATCH
   sm = camera_state()
@@ -353,7 +437,21 @@ def test_no_ssh_or_buffer_retention_on_preflight_veto(monkeypatch, fault):
     if fault == 'route':
       raise ValueError('changed route')
   def selector():
-    return (fault == 'target' and 'capture' in calls) or (fault == 'startup_target' and 'config' in calls)
+    return (fault == 'target' and 'capture' in calls) or (fault == 'startup_target' and 'config' in calls) or fault in calls[-1:]
+  def child(args):
+    assert fault in ('ready', 'write0', 'write1')
+    stream = NS(fileno=lambda: -1)
+    return nullcontext(NS(stdin=stream, stdout=stream))
+  def reply(fd, length, check, deadline):
+    calls.append('ready')
+    check()
+    return b'ready\n'
+  def upload(fd, data, check):
+    for n in ('write0', 'write1'):
+      calls.append(n)
+      check()
+      calls.append('sent')
+    pytest.fail('Upload should have stopped')
   monkeypatch.setattr(c.p, 'ncm_baseline', lambda: {'usb0_ifindex': 5})
   monkeypatch.setattr(c.p, 'shutdown_link', lambda *args: None)
   monkeypatch.setattr(c.p, 'sha256_file', lambda path: (c.MODEL, 0))
@@ -365,14 +463,19 @@ def test_no_ssh_or_buffer_retention_on_preflight_veto(monkeypatch, fault):
   monkeypatch.setattr(c.p, 'capture', capture)
   monkeypatch.setattr(c, 'require_advance', progress)
   monkeypatch.setattr(c.probe, 'require_usb_route', route)
-  monkeypatch.setattr(c.probe, 'child', lambda *args: pytest.fail('No connection permitted'))
+  monkeypatch.setattr(c.probe, 'child', child)
+  monkeypatch.setattr(c, 'read_exact', reply)
+  monkeypatch.setattr(c.p, 'upload', upload)
   with pytest.raises(ValueError, match='Management target changed|changed route|stale'):
     c.run(report, None, sm)
-  assert not report['ssh_started'] and not report['upload_complete']
+  assert report['ssh_started'] == (fault in ('ready', 'write0', 'write1')) and not report['upload_complete']
   if fault == 'startup_target':
     assert calls == ['config']
+  elif report['ssh_started']:
+    assert calls[-1] == fault and calls.count('sent') == int(fault == 'write1')
+    assert batch.count(0) == len(batch)
   else:
-    assert calls == ['config', 'capture', 'progress'] + ([] if fault == 'camera' else ['route'])
+    assert calls == ['config', 'capture', 'progress'] + (['route'] if fault == 'route' else [])
     assert batch.count(0) == len(batch)
 
 
