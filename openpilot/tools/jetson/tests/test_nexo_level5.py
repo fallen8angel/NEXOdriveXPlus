@@ -7241,7 +7241,8 @@ def test_home_sender_failure_diagnostic(monkeypatch, capsys, cause, code):
 
 
 @pytest.mark.parametrize('drift', [None, 24, 26])
-def test_parked_bound_recovery_recomputes_from_empty_rings_only_after_equality(spec, monkeypatch, drift):
+@pytest.mark.parametrize('cpus', [1, 2])
+def test_parked_bound_recovery_recomputes_from_empty_rings_only_after_equality(spec, monkeypatch, drift, cpus):
   import hashlib
   import tempfile
   import numpy as np
@@ -7269,13 +7270,18 @@ def test_parked_bound_recovery_recomputes_from_empty_rings_only_after_equality(s
       for i in range(3):
         assert np.array_equal(step(i, i == 0), expected[i])
     return dict(elapsed_ms={str(i): 1 for i in range(7)})
-  monkeypatch.setattr(audit, 'BoundCPU', lambda _: SimpleNamespace(run=bound))
+  def bind(reference, original, count):
+    assert reference is ref and original == 'fixture' and count == cpus
+    assert len(replay.expected) == 24 and not calls
+    return SimpleNamespace(run=bound)
+  monkeypatch.setattr(audit.os, 'sched_getaffinity', lambda pid: set(range(cpus)))
+  monkeypatch.setattr(audit, 'comparison_binding', bind)
   monkeypatch.setattr(audit, 'panel_recovery', inject)
   monkeypatch.setattr(level5, 'JETLINK_PANEL', False)
   with tempfile.TemporaryFile() as progress, tempfile.TemporaryFile() as gate:
     gate.write(b'G')
     gate.seek(0)
-    args = (replay, spec, ref, progress.fileno(), gate.fileno())
+    args = (replay, spec, ref, 'fixture', progress.fileno(), gate.fileno())
     if drift == 26:
       with pytest.raises(ValueError, match='Parked recovery drift'):
         audit.cpu_compare(*args)
@@ -7290,6 +7296,7 @@ def test_parked_bound_recovery_recomputes_from_empty_rings_only_after_equality(s
     assert receipt is None and len(calls) == 24
   else:
     assert calls[24:] == [1, 2, 3]*7 and receipt['fresh_steps'] == 21
+    assert receipt['binding_cpus'] == cpus and receipt['binding_spin_disabled'] is (cpus == 1)
     assert len(receipt['inference_ms']) == 7 and receipt['available_cpus'] > 0
 
 

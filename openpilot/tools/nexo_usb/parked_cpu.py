@@ -67,8 +67,30 @@ def projection_indices(layout, transforms, check):
   return maps
 
 
-def cpu_compare(replay, spec, reference, progress, final_gate):
-  """One original CPU session. Compare allocating FP16 queues against native UINT8 rings and bound buffers."""
+def comparison_binding(reference, original, cpus):
+  """Never tune the reference. Only replace its session after all baseline rows have been copied."""
+  if cpus > 1:
+    return BoundCPU(reference.session)
+  require(cpus == 1, 'No CPU available')
+  import onnxruntime as ort
+  reference.close()
+  require(reference.session is None, 'Original CPU session still in use')
+  require(hashlib.sha256(original.read_bytes()).hexdigest() == MODEL, 'Model changed before CPU binding')
+  opts = ort.SessionOptions()
+  opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+  opts.intra_op_num_threads, opts.inter_op_num_threads = 2, 1
+  opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
+  session = ort.InferenceSession(str(original), sess_options=opts, providers=['CPUExecutionProvider'])
+  effective = session.get_session_options()
+  require(session.get_providers() == ['CPUExecutionProvider'] and [v.name for v in session.get_outputs()] == ['outputs']
+          and effective.graph_optimization_level == ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+          and (effective.intra_op_num_threads, effective.inter_op_num_threads) == (2, 1)
+          and effective.get_session_config_entry('session.intra_op.allow_spinning') == '0', 'Unexpected parked CPU session')
+  return BoundCPU(session)
+
+
+def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
+  """Compare the original CPU path against independent native UINT8 rings and bound buffers."""
   import numpy as np
   from types import SimpleNamespace
   from jetlink.queues import PolicyQueues
@@ -81,8 +103,11 @@ def cpu_compare(replay, spec, reference, progress, final_gate):
     for name in IMAGES:
       feeds[name] = feeds[name].astype(np.uint8)
     return snapshot(reference.run(feeds))
+  provider = reference.session.get_providers()
   replay.expected = replay.sequence(spec, baseline, None)
-  bound = BoundCPU(reference.session)
+  require(len(replay.expected) == COUNT, 'Incomplete original CPU baseline')
+  cpus = len(os.sched_getaffinity(0))
+  bound = comparison_binding(reference, original_path, cpus)
   steps = 0
   timings = []
   def with_binding(feeds):
@@ -111,11 +136,12 @@ def cpu_compare(replay, spec, reference, progress, final_gate):
     recovery = replay.exercise(spec, run, run.reset, panel_recovery)
     require(steps == COUNT + 7*3, 'Missing bound CPU recovery steps')
     recovery.update(input_path='verified_native_uint8_bound', fresh_steps=steps-COUNT,
+                    binding_cpus=cpus, binding_spin_disabled=cpus == 1,
                     available_cpus=len(os.sched_getaffinity(0)), inference_ms=dict(zip(recovery['elapsed_ms'], timings, strict=True)))
   require(hashlib.sha256(replay.data).hexdigest() == replay.digest, 'Modified input batch')
   payload = original.tobytes() + observed.tobytes()
   receipt = dict(model=spec.sha256, input_sha256=replay.digest, output_sha256=hashlib.sha256(payload).hexdigest(),
-                 provider=reference.session.get_providers(), recovery=recovery)
+                 provider=provider, recovery=recovery)
   return payload + json.dumps(receipt, allow_nan=False).encode()
 
 
@@ -129,7 +155,7 @@ def cpu_child(release, replay, progress, final_gate):
           'Original NEXO contract mismatch')
   with ExitStack() as stack:
     ref, = cpu_references(stack, original, None, {})
-    result = cpu_compare(replay, spec, ref, progress, final_gate)
+    result = cpu_compare(replay, spec, ref, original, progress, final_gate)
     require(hashlib.sha256(original.read_bytes()).hexdigest() == MODEL, 'Model changed during comparison')
     return result
 
@@ -294,13 +320,20 @@ from contextlib import ExitStack
   source += '\n'.join(worker_definition(f) for f in (
     require, v.take_research_lock, v.usb_interface, v.cpu_references, v.snapshot, v.BoundCPU, v.panel_history, v.usb_runner,
     v.usb_tag, v.usb_send, v.usb_receive, v.bridge_reply, v.bridge_values, v.recovery_step, v.panel_recovery,
-    ParkedReplay, cpu_compare, cpu_child, renew, supervised, cpu_host))
+    ParkedReplay, comparison_binding, cpu_compare, cpu_child, renew, supervised, cpu_host))
   return source
+
+
+@cache
+def packed_program():
+  # Only the immutable worker, before opening the cameras. The per-batch
+  # digest remains outside the compressed program and is always validated.
+  return v.bundle_source(worker_program())
 
 
 def worker_source(digest):
   require(p.valid_digest(digest), 'Invalid transfer digest')
-  return worker_program() + f'\ncpu_host({digest!r})\n'
+  return packed_program() + f'\ncpu_host({digest!r})\n'
 
 
 @contextmanager
@@ -317,22 +350,28 @@ def timed_step(report, name):
     report.setdefault('monitor_cpu_ms', {})[name] = round((time.thread_time_ns()-cpu)/1e6, 3)
 
 
-def guarded_read(report, name, check, fn, *args):
+@contextmanager
+def local_reads():
+  # Reuse the SSH configuration reader for the subsequent route checks.
+  pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='p24-read')
+  try:
+    yield pool
+  finally:
+    # A failed park check must unwind the SSH context immediately. The
+    # local ssh -G and ip commands have their own timeouts.
+    pool.shutdown(wait=False, cancel_futures=True)
+
+
+def guarded_read(report, name, check, fn, *args, pool):
   """Only local read-only checks. No camera, SSH session or car state on the helper thread."""
   with timed_step(report, name):
     check()
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='p24-read')
-    try:
-      future = pool.submit(fn, *args)
-      while not wait([future], timeout=.025).done:
-        check()
-      result = future.result()
+    future = pool.submit(fn, *args)
+    while not wait([future], timeout=.025).done:
       check()
-      return result
-    finally:
-      # A failed park check must unwind the SSH context immediately. The
-      # local ssh -G and ip commands have their own timeouts.
-      pool.shutdown(wait=False, cancel_futures=True)
+    result = future.result()
+    check()
+    return result
 
 
 class StreamWindow:
@@ -494,6 +533,13 @@ class RoadWatch:
     if monitored:
       issues = {k: issue for k in STREAMS if (issue := p.message_issue(self.sm, k, now)) is not None}
       if issues:
+        # Attribute delay to the actual last frame, not a maximum from another interval.
+        for k, issue in issues.items():
+          if self.seen[k] and self.valid[k]:
+            frame = self[k]
+            if 0 < frame.timestampEof <= self.logMonoTime[k]:
+              issue.update(last_id=frame.frameId, eof_to_publish_ms=round((self.logMonoTime[k]-frame.timestampEof)/1e6, 3),
+                           eof_age_ms=round((round(now*1e9)-frame.timestampEof)/1e6, 3))
         self.stats.setdefault('stale_streams', issues)
       # Even a fresh latest packet cannot establish continuous park across
       # an unobserved interval. Report both cameras before rejecting the poll.
@@ -617,6 +663,9 @@ def verify_cpu_recovery(row, reference):
   require(isinstance(row, dict) and row.get('input_path') == 'verified_native_uint8_bound'
           and type(row.get('fresh_steps')) is int and row['fresh_steps'] == 7*3, 'Missing bound CPU recovery evidence')
   count = p.verify_parked_recovery(row, reference)
+  cpus = row.get('binding_cpus')
+  require(type(cpus) is int and cpus > 0 and row.get('binding_spin_disabled') is (cpus == 1)
+          and cpus == row.get('available_cpus'), 'Inconsistent CPU binding policy')
   timings = row.get('inference_ms')
   require(type(row.get('available_cpus')) is int and row['available_cpus'] > 0
           and isinstance(timings, dict) and timings.keys() == row['elapsed_ms'].keys(), 'Missing CPU recovery timing')
@@ -680,7 +729,45 @@ def require_advance(sm, check, report):
         progress[k] = dict(advance=sm[k].frameId-fid, observed_ms=round(elapsed/1e6, 3))
 
 
+def task_sample(task):
+  """Linux per-task counters only. No scheduler changes, raw process names or camera content."""
+  try:
+    start = int((task/'stat').read_text().rsplit(')', 1)[1].split()[19])
+    running, waiting, _ = map(int, (task/'schedstat').read_text().split())
+    return start, running, waiting
+  except (OSError, ValueError, IndexError):
+    return None
+
+
+@contextmanager
+def preflight_cpu(report, sm):
+  # An idle monitor awaiting SSH and a runnable but unscheduled camera are
+  # different. Sample at the two boundaries only, never on every park poll.
+  tasks = {'monitor': Path('/proc/thread-self')}
+  for name in ('camerad', 'modeld'):
+    pid = (getattr(sm, 'pids', None) or {}).get(name)
+    if pid:
+      tasks[name] = Path('/proc')/str(pid)
+  start = time.monotonic_ns()
+  initial = {name: task_sample(path) for name, path in tasks.items()}
+  try:
+    yield
+  finally:
+    rows = report['preflight_cpu'] = {}
+    for name, path in tasks.items():
+      a, b = initial[name], task_sample(path)
+      rows[name] = None
+      if a and b and a[0] == b[0] and b[1] >= a[1] and b[2] >= a[2]:
+        rows[name] = dict(running_ms=round((b[1]-a[1])/1e6, 3), runqueue_ms=round((b[2]-a[2])/1e6, 3))
+    rows['elapsed_ms'] = round((time.monotonic_ns()-start)/1e6, 3)
+
+
 def run(report, params, sm):
+  with local_reads() as pool:
+    run_session(report, params, sm, pool)
+
+
+def run_session(report, params, sm, pool):
   report['phase'] = 'camera_health'
   report.update(ssh_started=False, jetson_ready=False, upload_complete=False)
   before = p.ncm_baseline()
@@ -689,7 +776,7 @@ def run(report, params, sm):
   require(p.sha256_file(p.NATIVE_MODEL)[0] == v.MODEL, 'Local model changed')
   # Prepare only the immutable program. No expensive source inspection after capture.
   with timed_step(report, 'worker_program'):
-    worker_program()
+    packed_program()
   sm.admit(params)
   peers = []
   def check(wait=0):
@@ -709,7 +796,7 @@ def run(report, params, sm):
   def transfer_check(wait=0):
     check(wait)
     require(management_selector() == selector, 'Management target changed')
-  args = guarded_read(report, 'ssh_config', transfer_check, probe.ssh_command, None)
+  args = guarded_read(report, 'ssh_config', transfer_check, probe.ssh_command, None, pool=pool)
   report['phase'] = 'parked_capture'
   ctx = p.multiprocessing.get_context('spawn')
   trace = report['capture_trace'] = {}
@@ -724,23 +811,25 @@ def run(report, params, sm):
     check()
     print('주·광각 24쌍 확보. 시동과 P단을 유지해 주세요. 원본 CPU 비교와 격리 복귀 7종을 검사합니다.', flush=True)
     report['phase'] = 'cpu_preflight'
-    with timed_step(report, 'stream_advance'):
-      require_advance(sm, transfer_check, report)
-    with timed_step(report, 'bind_digest'):
-      digest = hasher.hexdigest()
-      command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(worker_source(digest))]
-    guarded_read(report, 'connect_route', transfer_check, probe.require_usb_route, 'usb0')
     with ExitStack() as stack:
-      with timed_step(report, 'ssh_launch'):
-        require(management_selector() == selector, 'Management target changed')
-        peer = stack.enter_context(probe.child(command))
-        report['ssh_started'] = True
-        transfer_check()
-      with timed_step(report, 'jetson_ready'):
-        require(read_exact(peer.stdout.fileno(), 6, transfer_check, time.monotonic()+25) == b'ready\n', 'Jetson not ready')
-        report['jetson_ready'] = True
+      with preflight_cpu(report, sm):
+        with timed_step(report, 'stream_advance'):
+          require_advance(sm, transfer_check, report)
+        with timed_step(report, 'bind_digest'):
+          digest = hasher.hexdigest()
+          command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(worker_source(digest))]
+          report['worker_command_bytes'] = len(command[-1].encode())
+        guarded_read(report, 'connect_route', transfer_check, probe.require_usb_route, 'usb0', pool=pool)
+        with timed_step(report, 'ssh_launch'):
+          require(management_selector() == selector, 'Management target changed')
+          peer = stack.enter_context(probe.child(command))
+          report['ssh_started'] = True
+          transfer_check()
+        with timed_step(report, 'jetson_ready'):
+          require(read_exact(peer.stdout.fileno(), 6, transfer_check, time.monotonic()+25) == b'ready\n', 'Jetson not ready')
+          report['jetson_ready'] = True
       report['phase'] = 'upload'
-      guarded_read(report, 'upload_route', transfer_check, probe.require_usb_route, 'usb0')
+      guarded_read(report, 'upload_route', transfer_check, probe.require_usb_route, 'usb0', pool=pool)
       with timed_step(report, 'upload'):
         require(management_selector() == selector, 'Management target changed')
         p.upload(peer.stdin.fileno(), batch, transfer_check)
@@ -755,8 +844,8 @@ def run(report, params, sm):
     np.frombuffer(batch, np.uint8).fill(0)
   report['phase'] = 'final_checks'
   p.vehicle(params)
-  require(guarded_read(report, 'final_model', check, p.sha256_file, p.NATIVE_MODEL)[0] == v.MODEL, 'Local model changed')
-  after = guarded_read(report, 'final_ncm', check, p.ncm_baseline)
+  require(guarded_read(report, 'final_model', check, p.sha256_file, p.NATIVE_MODEL, pool=pool)[0] == v.MODEL, 'Local model changed')
+  after = guarded_read(report, 'final_ncm', check, p.ncm_baseline, pool=pool)
   kept = report['ncm'] = v.home_preservation(before, after)
   require(kept['same_usb0'] and kept['same_listener'], 'USB or port 7000 changed')
   p.verify_peers([*peers, check()], link)

@@ -30,9 +30,10 @@ def test_road_devices_have_independent_workers():
 
 
 def test_source_pins_original_only():
-  source = c.worker_source('ab'*32)
+  source = c.worker_program()
   compile(source, '<cpu>', 'exec')
   assert len(source) < 100000
+  assert len(c.worker_source('ab'*32)) < len(source)
   for token in ('session.get_providers()', 'CPUExecutionProvider', 'onnx_contract.inspect_model', 'reference.session',
                 'def panel_history(', 'resettable=True', 'replay.exercise(spec, run, run.reset, panel_recovery)',
                 'supervisor.RUNTIME_FLOOR', 'protected_data(ROOT)', 'verify_whole_vendor(', 'take_research_lock(lock)'):
@@ -55,15 +56,20 @@ def test_worker_program_is_identical_and_never_reinspected_after_capture(monkeyp
     return original(obj)
   monkeypatch.setattr(inspect, 'getsource', forbid_class_scan)
   c.worker_program.cache_clear()
+  c.packed_program.cache_clear()
   try:
     code = c.worker_program()
+    packed = c.packed_program()
+    assert packed == c.v.bundle_source(code)
+    monkeypatch.setattr(c.v, 'bundle_source', lambda src: pytest.fail('packing after capture'))
     monkeypatch.setattr(c, 'worker_definition', lambda obj: pytest.fail('source work after capture'))
     for digest in ('ab'*32, 'cd'*32):
-      assert c.worker_source(digest) == code+f'\ncpu_host({digest!r})\n'
+      assert c.worker_source(digest) == packed+f'\ncpu_host({digest!r})\n'
     with pytest.raises(ValueError):
       c.worker_source('A'*64)
   finally:
     c.worker_program.cache_clear()
+    c.packed_program.cache_clear()
 
 
 @pytest.mark.parametrize('fault', ['none', 'lost_park', 'route', 'late_veto'])
@@ -88,19 +94,75 @@ def test_slow_local_read_keeps_main_thread_checking(fault):
     if fault == 'late_veto' and finished.is_set():
       raise ValueError('park lost')
   try:
-    if fault == 'none':
-      assert c.guarded_read(report, 'probe', guard, read) == 'verified'
-      assert len(checks) >= 4 and 'stopped_at' not in report
-    else:
-      with pytest.raises(ValueError, match='route lost' if fault == 'route' else 'park lost'):
-        c.guarded_read(report, 'probe', guard, read)
-      assert report['stopped_at'] == 'probe'
-      if fault == 'lost_park':
-        assert not finished.is_set()
+    with c.local_reads() as pool:
+      if fault == 'none':
+        assert c.guarded_read(report, 'probe', guard, read, pool=pool) == 'verified'
+        assert len(checks) >= 4 and 'stopped_at' not in report
+      else:
+        with pytest.raises(ValueError, match='route lost' if fault == 'route' else 'park lost'):
+          c.guarded_read(report, 'probe', guard, read, pool=pool)
+        assert report['stopped_at'] == 'probe'
+        if fault == 'lost_park':
+          assert not finished.is_set()
     assert report['step_ms']['probe'] >= 40
   finally:
     resume.set()
     assert finished.wait(2)
+
+
+def test_reuse_reader_without_reusing_its_result():
+  report, calls = {}, []
+  def read(n):
+    calls.append((threading.get_ident(), n))
+    return n
+  with c.local_reads() as pool:
+    for i, key in enumerate(('ssh_config', 'connect_route', 'upload_route')):
+      assert c.guarded_read(report, key, lambda: None, read, i, pool=pool) == i
+  assert len(calls) == 3 and len({tid for tid, _ in calls}) == 1 and calls[0][0] != threading.get_ident()
+
+
+@pytest.mark.parametrize('case', ['one', 'many', 'none', 'ignored', 'provider', 'held', 'changed_model'])
+def test_only_the_single_cpu_candidate_changes_session(monkeypatch, tmp_path, case):
+  order = []
+  original = tmp_path/'original.onnx'
+  original.write_bytes(b'changed' if case == 'changed_model' else b'fixture')
+  monkeypatch.setattr(c, 'MODEL', hashlib.sha256(b'fixture').hexdigest())
+  class Options:
+    def add_session_config_entry(self, key, value):
+      assert key == 'session.intra_op.allow_spinning' and value == '0'
+      self.spin = value
+
+    def get_session_config_entry(self, key):
+      assert key == 'session.intra_op.allow_spinning'
+      return '1' if case == 'ignored' else self.spin
+
+  def close():
+    order.append('close')
+    if case != 'held':
+      ref.session = None
+
+  def create(path, sess_options, providers):
+    assert path == str(original) and providers == ['CPUExecutionProvider']
+    assert ref.session is None
+    assert (sess_options.intra_op_num_threads, sess_options.inter_op_num_threads) == (2, 1)
+    order.append('new')
+    return NS(get_providers=lambda: [] if case == 'provider' else providers, get_session_options=lambda: sess_options,
+              get_outputs=lambda: [NS(name='outputs')])
+
+  ref = NS(session=object(), close=close)
+  ort = NS(SessionOptions=Options, InferenceSession=create, GraphOptimizationLevel=NS(ORT_DISABLE_ALL=0))
+  monkeypatch.setitem(sys.modules, 'onnxruntime', ort)
+  monkeypatch.setattr(c, 'BoundCPU', lambda session: session)
+  if case == 'many':
+    assert c.comparison_binding(ref, original, 2) is ref.session and not order
+  elif case == 'one':
+    session = c.comparison_binding(ref, original, 1)
+    assert order == ['close', 'new'] and session.get_session_options().spin == '0'
+  else:
+    with pytest.raises(ValueError):
+      c.comparison_binding(ref, original, 0 if case == 'none' else 1)
+    if case in ('none', 'held', 'changed_model'):
+      assert 'new' not in order
 
 
 def test_camera_batch_digest_is_guarded_and_byte_identical():
@@ -276,6 +338,60 @@ def test_window_skips_queued_packets_and_identifies_non_adjacent_ids():
     window.sample(sm, 2.53+i*.05, 'stable_park')
   assert row['max_id_step'] == 11 and row['max_interval_ms'] == 550
   assert row['first_valid_ms'] == 30 and row['max_age_ms'] == 5 and 'max_adjacent_sof_ms' not in row
+
+
+def test_6886394d_both_publishers_stale_while_waiting_for_ready(monkeypatch):
+  sm, report = camera_state(), {'phase': 'cpu_preflight', 'jetson_ready': False}
+  watch = c.RoadWatch(sm, report)
+  watch.strict = True
+  now = 2.
+  monkeypatch.setattr(c.time, 'monotonic', lambda: now)
+  for k, age in zip(c.STREAMS, (218_398_000, 219_961_000, 194_682_000), strict=True):
+    sm.logMonoTime[k] = 2_189_109_000-age
+    sm.recv_time[k] = 1.999683
+    sm[k].frameId = 3077
+    # Only ages and IDs were in the log. Use synthetic SOF/EOF here.
+    sm[k].timestampSof = sm.logMonoTime[k]-20_000_000
+    sm[k].timestampEof = sm.logMonoTime[k]-9_000_000
+  watch.update(0)
+  sm.updated = dict.fromkeys(sm.updated, False)
+  steps = iter((30, 60, 90, 120, 148.206, 189.109))
+  def poll(*args):
+    nonlocal now
+    now = 2+next(steps)/1000
+    return [], [], []
+  monkeypatch.setattr(c, 'select', NS(select=poll))
+  with pytest.raises(ValueError, match='wideRoadCameraState'), c.timed_step(report, 'jetson_ready'):
+    c.read_exact(-1, 6, lambda: watch.update(0), 27.)
+    report['jetson_ready'] = True
+  assert not report['jetson_ready'] and report['stopped_at'] == 'jetson_ready'
+  assert watch.stats['max_poll_gap_ms']['cpu_preflight'] == 40.903
+  issues = watch.stats['stale_streams']
+  assert {k:v['publish_age_ms'] for k, v in issues.items()} == {'roadCameraState': 218.398, 'wideRoadCameraState': 219.961}
+  for row in issues.values():
+    assert row['last_id'] == 3077 and row['eof_to_publish_ms'] == 9
+    assert row['reason'] == 'publish_stale' and row['recv_age_ms'] == 189.426
+
+
+def test_preflight_counters_on_veto_do_not_mix_restarted_processes(monkeypatch):
+  rows = iter([(1, 0, 0), (2, 5, 0), (3, 3, 4), (1, 5_000_000, 1_000_000), (2, 7_000_005, 11_000_000), (4, 30, 40)])
+  monkeypatch.setattr(c, 'task_sample', lambda path: next(rows))
+  report = {}
+  with pytest.raises(ValueError, match='guard'), c.preflight_cpu(report, NS(pids={'camerad': 5, 'modeld': 6})):
+    raise ValueError('guard')
+  data = report['preflight_cpu']
+  assert data['monitor'] == dict(running_ms=5, runqueue_ms=1)
+  assert data['camerad'] == dict(running_ms=7, runqueue_ms=11)
+  assert data['modeld'] is None
+
+
+def test_schedstat_read_only_and_optional(tmp_path):
+  assert c.task_sample(tmp_path) is None
+  (tmp_path/'stat').write_text('45 (unit)worker) S '+'0 '*18+'909 0 0')
+  (tmp_path/'schedstat').write_text('700 890 11')
+  assert c.task_sample(tmp_path) == (909, 700, 890)
+  (tmp_path/'schedstat').write_text('bad input')
+  assert c.task_sample(tmp_path) is None
 
 
 def test_old_both_camera_messages_veto_with_short_monitor_gaps(monkeypatch):
@@ -601,7 +717,8 @@ def test_sof_gap_vs_blind_poll_and_setup_veto(monkeypatch, blind):
 
 @pytest.mark.parametrize('fault', ['signed_zero', 'drift', 'nan', 'wrong_provider', 'wrong_model', 'truncated',
                                    'missing_path', 'missing_step', 'no_overlap', 'no_cpu', 'missing_time', 'nan_time',
-                                   'wall_overrun', 'late', 'late237', 'wrong_next', 'over_budget', 'ok'])
+                                   'wall_overrun', 'late', 'late237', 'wrong_next', 'over_budget', 'ok', 'one_cpu',
+                                   'missing_policy', 'changed_cpus', 'unexpected_spin', 'unverified_policy'])
 def test_full_cpu_receipt(fault):
   original = np.zeros((c.COUNT, c.OUTPUTS), '<f2')
   original[:, 0] = np.arange(c.COUNT)
@@ -614,8 +731,10 @@ def test_full_cpu_receipt(fault):
   cpu = dict.fromkeys(cases, 65)
   if fault == 'over_budget':
     cpu['closed'] = 236
+  cpus = 1 if fault in ('one_cpu', 'unexpected_spin') else 2
   recovery = dict(input_path=None if fault == 'missing_path' else 'verified_native_uint8_bound',
-                  fresh_steps=20 if fault == 'missing_step' else 21, available_cpus=0 if fault == 'no_cpu' else 2,
+                  fresh_steps=20 if fault == 'missing_step' else 21, available_cpus=0 if fault == 'no_cpu' else cpus,
+                  binding_cpus=cpus, binding_spin_disabled=fault == 'one_cpu',
                   scope='jetson_cpu_socketpair', vehicle_fallback_verified=False, deadline_ms=50, cooldown_ms=5000,
                   delayed_ms=700, attempt_ms=dict(late=700, late237=237), prepared_cpu=True, rejoin_frame=3,
                   rejoin_sha256=hashlib.sha256(original[3]).hexdigest(),
@@ -625,6 +744,12 @@ def test_full_cpu_receipt(fault):
                   inference_ms={k: dict(wall_ms=64, process_cpu_ms=107) for k in cases})
   if fault == 'missing_time':
     del recovery['inference_ms']['auth']
+  if fault == 'missing_policy':
+    del recovery['binding_spin_disabled']
+  if fault == 'changed_cpus':
+    recovery['available_cpus'] = 1
+  if fault == 'unverified_policy':
+    recovery['binding_spin_disabled'] = 0
   if fault == 'nan_time':
     recovery['inference_ms']['short']['process_cpu_ms'] = float('nan')
   if fault == 'wall_overrun':
@@ -634,7 +759,7 @@ def test_full_cpu_receipt(fault):
   info = dict(input_sha256='ab'*32, model=c.MODEL if fault != 'wrong_model' else '', recovery=recovery,
               provider=['CPUExecutionProvider'] if fault != 'wrong_provider' else [], output_sha256=hashlib.sha256(data).hexdigest())
   report = dict(cpu_frames=24, parallel_model_frame=123 if fault != 'no_overlap' else None)
-  if fault == 'ok':
+  if fault in ('ok', 'one_cpu'):
     c.verify(report, data, info, 'ab'*32)
     assert report['cpu_bit_exact'] and report['compared_values'] == 61824 and report['verified_recovery_cases'] == 7
     assert report['local_model_overlap_observed']
