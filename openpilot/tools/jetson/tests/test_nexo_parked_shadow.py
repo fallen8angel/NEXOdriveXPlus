@@ -330,6 +330,93 @@ def test_shutdown_deadline_and_reason(monkeypatch, fault, usb):
   json.dumps(trace, allow_nan=False)
 
 
+@pytest.mark.parametrize('fault,stage', [
+  ('acc', 'ignition_line'), ('can', 'ignition_can'), ('invalid', 'panda_evidence'), ('frozen', 'panda_evidence'),
+  ('started', 'device_started'), ('params', 'offroad_params'), ('manager', 'modeld_exit'),
+  ('missing', 'shutdown_messages'), ('allowed', 'controls_allowed'), ('bounce', 'ignition_returned'),
+  ('no_reply', 'shutdown_verified'), ('reboot', 'shutdown_verified'), ('ok', 'shutdown_verified'),
+])
+def test_combined_parked_shutdown_and_replay(monkeypatch, usb, fault, stage, capsys, tmp_path):
+  """Line high and CAN low for 15s, then an independent device/manager shutdown."""
+  sm, tick, calls = SM(), [0], []
+  raw, batch = bytearray(b'private'), bytearray(p.BATCH)
+  board = sm['pandaStates'][0]
+  board.pandaType, board.harnessStatus = 'cuatro', 'normal'
+  def started():
+    return tick[0] < 16 or fault in ('acc', 'can', 'started', 'params', 'bounce')
+  params = NS(get_bool=lambda k: k == ('IsOnroad' if started() else 'IsOffroad'))
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', NS(Params=lambda: params))
+  monkeypatch.setattr(sys, 'argv', ['parked_shadow.py', '--parked-fe-no-research', '--allow-offroad-camera-replay-to-jetson'])
+  monkeypatch.setattr(p.resource, 'setrlimit', lambda *a: None)
+  monkeypatch.setattr(p.os, 'nice', lambda *a: None)
+  monkeypatch.setattr(p, 'SHADOW_LOCK', tmp_path/'lock')
+  monkeypatch.setattr(p, 'park_observer', lambda: sm)
+  monkeypatch.setattr(p, 'no_external', lambda: None)
+  monkeypatch.setattr(p, 'guard_offroad', lambda: None)
+  monkeypatch.setattr(p.probe, 'require_usb_route', lambda iface: None)
+  monkeypatch.setattr(p.level5, 'home_ncm_snapshot', lambda: dict(carrier=True, usb0_ifindex=7, port7000_listeners=[8]))
+  monkeypatch.setattr(p, 'ram_buffer', lambda ctx, size: batch)
+  monkeypatch.setattr(p, 'capture_once_or_resubscribe', lambda *a: ((dict(frames=24), raw, (), ()), sm))
+  monkeypatch.setattr(p, 'time', NS(monotonic=lambda: tick[0], monotonic_ns=lambda: round(tick[0]*1e9),
+                                    sleep=lambda dt: tick.__setitem__(0, tick[0]+dt)))
+  def update(ms):
+    if ms:
+      tick[0] = round(tick[0]+.1, 2)
+    t = tick[0]
+    sm.logMonoTime = dict.fromkeys(sm, round(t*1e9))
+    if t > 15:
+      board.ignitionLine = fault == 'acc' or (fault == 'bounce' and t >= 15.2)
+      board.ignitionCan = fault == 'can'
+      board.controlsAllowed = fault == 'allowed'
+      sm.valid['pandaStates'] = fault != 'invalid'
+      if fault == 'frozen':
+        sm.logMonoTime['pandaStates'] = 14_000_000_000
+      sm['deviceState'].started = t < 15.5 or fault in ('acc', 'started')
+      sm['managerState'].processes = [NS(name='modeld', running=t < 17 or fault == 'manager', shouldBeRunning=t < 16)]
+      sm.valid['managerState'] = fault != 'missing'
+  sm.update = update
+  def reply(since):
+    calls.append('before' if since == 0 else 'after')
+    if since and fault == 'no_reply':
+      return None
+    return dict(jetson_boot_id='private2' if since and fault == 'reboot' else 'private', jetson_state_mono=tick[0]+100)
+  monkeypatch.setattr(p, 'display_reply', reply)
+  def qcom(*args):
+    assert tick[0] >= 22 and any(raw)
+    calls.append('qcom')
+  def remote(data, digest, ctx, observer):
+    assert not any(raw)
+    calls.append('jetson')
+    return (dict(sample('ok')[0], batch_sha256=digest, recovery={'before_237ms': True}),
+            dict(different_values=0, local_completions_during_replies=15))
+  monkeypatch.setattr(p, 'local_checked', qcom)
+  monkeypatch.setattr(p, 'remote', remote)
+  monkeypatch.setattr(p.level5, 'verify_recovery', lambda row, reference, parked: parked and len(reference) == 4)
+  assert p.main() == int(fault != 'ok')
+  out = capsys.readouterr()
+  assert 'ACC' in out.err and 'private' not in out.out
+  row = json.loads(out.out)
+  trace = row['shutdown_trace']
+  assert trace['stage'] == stage and not any(raw)
+  assert trace['first_ignition'] == dict(at_ms=100, line=True, can=False, panda='cuatro', harness='normal')
+  assert not row['driving_approved'] and not row['vehicle_fallback_verified']
+  if fault == 'ok':
+    assert calls == ['before', 'after', 'qcom', 'jetson']
+    assert trace['both_clear_at_ms'] == 15100 and trace['offroad_at_ms'] == 16000 and trace['verified_at_ms'] == 17000
+    assert row['exact'] and row['offroad_link_observed'] and row['isolated_recovery_verified'] and row['parallel_replay_observed']
+  elif fault in ('no_reply', 'reboot'):
+    assert calls == ['before', 'after'] and row['status'] == 'aborted' and row['phase'] == 'offroad_link'
+    assert not row['exact'] and not row['offroad_link_observed'] and not row['isolated_recovery_verified']
+    assert not trace['fresh_display_reply' if fault == 'no_reply' else 'same_jetson_boot']
+  else:
+    assert calls == ['before'] and row['status'] == 'aborted' and row['phase'] == 'wait_offroad'
+    assert not row['exact'] and not row['offroad_link_observed'] and not row['isolated_recovery_verified']
+    if fault != 'bounce':
+      assert row['error'] == 'Offroad timeout: '+stage and tick[0] == 90
+    if fault in ('acc', 'can', 'invalid', 'frozen'):
+      assert 'both_clear_at_ms' not in trace
+
+
 @pytest.mark.parametrize('changed', [('state', 'not attached'), ('carrier', '0'), ('ifindex', '8'), ('current_speed', None)])
 def test_shutdown_link_loss_before_offroad_erases_camera(monkeypatch, usb, changed):
   raw = bytearray(b'private')
@@ -338,11 +425,13 @@ def test_shutdown_link_loss_before_offroad_erases_camera(monkeypatch, usb, chang
   monkeypatch.setattr(p, 'capture_once_or_resubscribe', lambda *a: (({}, raw, (), ()), sm))
   monkeypatch.setattr(p, 'no_external', lambda: None)
   monkeypatch.setattr(p, 'local_checked', lambda *a: pytest.fail('no replay on link loss'))
-  usb[changed[0]] = changed[1]
+  monkeypatch.setattr(p, 'display_reply', lambda _: {})
+  sm.update = lambda _: usb.update([changed])
   with pytest.raises(ValueError, match='USB NCM lost'):
     p.observe(report, None, None, NS(get_bool=lambda key: key == 'IsOnroad'), sm)
   assert not any(raw) and report['phase'] == 'wait_offroad'
-  assert report['shutdown_trace']['ignition_line'] and 'usb' in report['shutdown_trace']
+  assert report['shutdown_trace']['ignition_line'] and report['shutdown_trace']['stage'] == 'usb_changed'
+  assert 'usb' in report['shutdown_trace']
 
 
 @pytest.mark.parametrize('fault', ['ok', 'early_loss', 'offroad_loss', 'restart', 'old_peer', 'future', 'old_record',
@@ -455,13 +544,14 @@ def test_local_warp_and_independent_feedback(fault, monkeypatch):
     assert np.frombuffer(batch, '<f4', offset=p.PIXELS*24)[-1] == 24
 
 
-@pytest.mark.parametrize('fault', ['ok', 'offroad', 'qcom', 'listener', 'iface', 'remote', 'mismatch', 'repeat', 'serial', 'slow'])
+@pytest.mark.parametrize('fault', ['ok', 'offroad', 'qcom', 'listener', 'iface', 'remote', 'mismatch', 'repeat', 'serial', 'slow', 'pre_upload'])
 def test_phase_order_and_erasure(monkeypatch, fault):
   raw, order = bytearray(b'private'), []
   result, _ = sample('comma' if fault == 'mismatch' else 'ok')
   before = dict(carrier=True, usb0_ifindex=7, port7000_listeners=[8])
   after = dict(before, usb0_ifindex=5 if fault == 'iface' else 7, port7000_listeners=[0] if fault == 'listener' else [8])
-  monkeypatch.setattr(p.level5, 'home_ncm_snapshot', iter([before, after]).__next__)
+  check = dict(before, port7000_listeners=[]) if fault == 'pre_upload' else before
+  monkeypatch.setattr(p.level5, 'home_ncm_snapshot', iter([before, check, after]).__next__)
   monkeypatch.setattr(p, 'no_external', lambda: None)
   monkeypatch.setattr(p, 'guard_offroad', lambda: None)
   monkeypatch.setattr(p, 'check_stopped', lambda _: None)
@@ -478,7 +568,7 @@ def test_phase_order_and_erasure(monkeypatch, fault):
     return (dict(result, batch_sha256=digest, recovery={'before_237ms': fault != 'slow'}),
             dict(different_values=int(fault == 'repeat'), local_completions_during_replies=int(fault != 'serial')))
   monkeypatch.setattr(p.level5, 'verify_recovery', lambda row, reference, parked: parked and len(reference) == 4)
-  monkeypatch.setattr(p, 'wait_offroad', lambda *a: step('offroad'))
+  monkeypatch.setattr(p, 'verify_shutdown_link', lambda *a, link_only: step('wrong' if link_only else 'offroad'))
   monkeypatch.setattr(p, 'local_checked', lambda *a: step('qcom'))
   monkeypatch.setattr(p, 'remote', remote)
   report = {'exact': False}
@@ -491,7 +581,7 @@ def test_phase_order_and_erasure(monkeypatch, fault):
     with pytest.raises(ValueError):
       p.observe(report, payload, None, None, None)
     assert not report['exact']
-    if fault in ('offroad', 'qcom'):
+    if fault in ('offroad', 'qcom', 'pre_upload'):
       assert 'remote' not in order
   assert not any(raw)
 
