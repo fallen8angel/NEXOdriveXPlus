@@ -1,0 +1,236 @@
+"""No physical devices. Exercise the actual FE CPU worker interface over anonymous pipes."""
+import hashlib
+import inspect
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import time
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
+from openpilot.tools.nexo_usb import parked_cpu as c
+from openpilot.tools.jetson.tests.test_nexo_parked_shadow import SM
+
+
+def test_road_devices_have_independent_workers():
+  root = Path(c.__file__).resolve().parents[2]/'system/camerad/cameras'
+  src = (root/'spectra.cc').read_text()
+  assert 'if (road_stream()) frame_wait = std::make_unique<AsyncFrameWait>();' in src
+  assert src.index('frame_wait.reset()') < src.index('camera_close();')
+  assert 'return cc.stream_type == VISION_STREAM_ROAD || cc.stream_type == VISION_STREAM_WIDE_ROAD;' in (root/'spectra.h').read_text()
+  assert 'assert(sensor_fd >= 0);' in src
+  assert 'bool ret = !expired && processFrame(' in src
+
+
+def test_source_pins_original_only():
+  source = c.worker_source('ab'*32)
+  compile(source, '<cpu>', 'exec')
+  assert len(source) < 100000
+  for token in ('session.get_providers()', 'CPUExecutionProvider', 'onnx_contract.inspect_model', 'reference.session',
+                'supervisor.RUNTIME_FLOOR', 'protected_data(ROOT)', 'verify_whole_vendor(', 'take_research_lock(lock)'):
+    assert token in source
+  for token in ('host_main(', 'PubMaster(', 'pub_sock(', 'put_bool(', 'systemctl', 'sudo ', 'build_engine(', 'np.save(',
+                'guard_offroad =', 'local_policy(', 'start_panel('):
+    assert token not in source and token not in inspect.getsource(c)
+  with pytest.raises(ValueError):
+    c.worker_source('bad')
+
+
+def test_padded_nv12_and_ties():
+  w, h = 514, 274
+  stride, rows, _, size = get_nv12_info(w, h)
+  layout = (w, h, size, 2)
+  raw = bytearray(c.COUNT*size*2)
+  src = np.frombuffer(raw, np.uint8).reshape(24, 2, size)
+  src[:] = np.random.default_rng(41).integers(0, 256, src.shape, np.uint8)
+  identity = np.eye(3, dtype=np.float32)
+  data = c.prepare_batch(raw, layout, [identity]*2, lambda: None)
+  result = np.frombuffer(data, np.uint8).reshape(24, 2, 6, 128, 256)
+  for i, (row, col) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
+    np.testing.assert_array_equal(result[:, :, i], src[:, :, :256*stride].reshape(24, 2, 256, stride)[:, :, row::2, col:512:2])
+  uv = src[:, :, rows*stride:(rows+128)*stride].reshape(24, 2, 128, stride)
+  np.testing.assert_array_equal(result[:, :, 4], uv[:, :, :, :512:2])
+  np.testing.assert_array_equal(result[:, :, 5], uv[:, :, :, 1:512:2])
+  identity[0, 2] = .5
+  assert c.warp_indices(w, h, identity)[:4, 0, 0].tolist() == [0, stride, 2, stride+2]
+  with pytest.raises(ValueError):
+    c.prepare_batch(raw, (*layout[:3], 1), [identity], lambda: None)
+  with pytest.raises(FloatingPointError):
+    c.warp_indices(w, h, np.zeros_like(identity))
+
+
+def camera_state():
+  sm = SM()
+  sm['deviceState'].thermalStatus = 'green'
+  sm['deviceState'].cpuUsagePercent, sm['deviceState'].memoryUsagePercent = [], 40
+  sm['managerState'].processes = [NS(name=name, running=True, shouldBeRunning=True, pid=i+1)
+                                  for i, name in enumerate(('camerad', 'modeld', 'calibrationd'))]
+  for name in (*c.p.OBSERVED, 'onroadEvents'):
+    sm.seen[name] = sm.updated[name] = sm.valid[name] = True
+    sm.recv_time[name], sm.logMonoTime[name] = 2., 2_000_000_000
+    sm[name] = NS(frameId=401)
+  for name in ('roadCameraState', 'wideRoadCameraState'):
+    sm[name].timestampSof, sm[name].timestampEof = 1_950_000_000, 1_980_000_000
+  sm['onroadEvents'] = []
+  sm.valid['onroadEvents'] = False
+  return sm
+
+
+@pytest.mark.parametrize('fault', ['ok', 'park', 'gas', 'controls', 'panda', 'ignition', 'frozen', 'warn', 'missing', 'wide',
+                                   'late_model', 'pid', 'hot', 'invalid_calibration', 'offroad', 'external'])
+def test_continuous_park_and_camera_veto(fault, monkeypatch):
+  sm = camera_state()
+  watch = c.RoadWatch(sm, {})
+  watch.strict = True
+  watch.validate(2.)
+  if fault == 'park':
+    sm['carState'].gearShifter = 'drive'
+  elif fault == 'gas':
+    sm['carState'].gasPressed = True
+  elif fault == 'controls':
+    sm['carControl'].latActive = True
+  elif fault == 'panda':
+    sm['pandaStates'][0].controlsAllowed = True
+  elif fault == 'ignition':
+    sm['pandaStates'][0].ignitionLine = False
+  elif fault == 'frozen':
+    watch.previous['wideRoadCameraState'] = sm['wideRoadCameraState'].timestampSof
+  elif fault == 'warn':
+    sm['onroadEvents'] = [NS(name='cameraMalfunction')]
+  elif fault == 'missing':
+    sm.seen['onroadEvents'] = False
+  elif fault == 'wide':
+    sm.valid['wideRoadCameraState'] = False
+  elif fault == 'late_model':
+    sm.logMonoTime['modelV2'] -= 210_000_000
+  elif fault == 'pid':
+    sm['managerState'].processes[0].pid += 1
+  elif fault == 'hot':
+    sm['deviceState'].thermalStatus = 'red'
+  elif fault == 'invalid_calibration':
+    sm.valid['liveCalibration'] = False
+  params = NS(get_bool=lambda k: {'IsOnroad': True, 'IsOffroad': fault == 'offroad', 'NexoJetsonUsb': fault == 'external'}[k])
+  monkeypatch.setattr(c.p, 'no_external', lambda: None)
+  monkeypatch.setattr(c.time, 'monotonic', lambda: 2.01)
+  if fault == 'ok':
+    c.p.parked(params, watch)
+    assert watch.stats['timing']['wideRoadCameraState']['max_processing_ms'] == 30.
+  else:
+    with pytest.raises(ValueError):
+      c.p.parked(params, watch)
+
+
+def test_stopped_cameras_block_before_upload(monkeypatch):
+  sm = camera_state()
+  for name in ('roadCameraState', 'wideRoadCameraState', 'modelV2'):
+    sm.seen[name] = sm.updated[name] = False
+  sm['onroadEvents'] = [NS(name='cameraMalfunction')]
+  monkeypatch.setattr(c.p, 'vehicle', lambda params: None)
+  monkeypatch.setattr(c.p.park, 'live_park_proof', lambda: (True, None))
+  ticks = iter(range(15))
+  monkeypatch.setattr(c.time, 'monotonic', lambda: next(ticks)*.5)
+  watch = c.RoadWatch(sm, {})
+  with pytest.raises(ValueError, match='roadCameraState did not advance'):
+    watch.admit(None)
+  assert watch.stats['alerts'] == ['cameraMalfunction']
+  assert watch.stats['publishers']['wideRoadCameraState']['updates'] == 0
+
+
+@pytest.mark.parametrize('fault', ['signed_zero', 'drift', 'nan', 'wrong_provider', 'wrong_model', 'truncated', 'no_overlap', 'ok'])
+def test_full_cpu_receipt(fault, monkeypatch):
+  original = np.zeros((24, 2576), '<f2')
+  observed = original.copy()
+  if fault in ('signed_zero', 'drift', 'nan'):
+    observed[-1, -1] = {'signed_zero': -0., 'drift': 1e-5, 'nan': np.nan}[fault]
+  data = original.tobytes()+observed.tobytes()
+  info = dict(input_sha256='ab'*32, model=c.MODEL if fault != 'wrong_model' else '', recovery={},
+              provider=['CPUExecutionProvider'] if fault != 'wrong_provider' else [], output_sha256=hashlib.sha256(data).hexdigest())
+  monkeypatch.setattr(c.p, 'verify_parked_recovery', lambda receipt, ref: 7)
+  report = dict(cpu_frames=24, parallel_model_frame=123 if fault != 'no_overlap' else None)
+  if fault == 'ok':
+    c.verify(report, data, info, 'ab'*32)
+    assert report['cpu_bit_exact'] and report['compared_values'] == 61824 and report['verified_recovery_cases'] == 7
+    assert report['local_model_overlap_observed']
+  else:
+    with pytest.raises(ValueError):
+      c.verify(report, data[:-1] if fault == 'truncated' else data, info, 'ab'*32)
+    assert not report.get('local_model_overlap_observed')
+
+
+@pytest.mark.parametrize('fault', ['stale', 'disconnect', 'timeout'])
+def test_loss_of_park_proof_kills_real_child(fault):
+  # Exercise the generated parent and real Linux child supervision, no vehicle data or USB.
+  source = c.worker_source('ab'*32).rsplit('\ncpu_host(', 1)[0]+"""
+from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
+def cpu_child(*args):
+  time.sleep(10)
+try:
+  supervised(None, None, supervisor, lambda: None)
+except ValueError as exc:
+  assert 'park' in str(exc).lower()
+  try:
+    os.waitpid(-1, os.WNOHANG)
+  except ChildProcessError:
+    sys.exit(0)
+sys.exit(1)
+"""
+  with subprocess.Popen([sys.executable, '-B', '-c', source], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as peer:
+    try:
+      assert select.select([peer.stdout], [], [], 8)[0]
+      assert peer.stdout.read(6) == b'P'+bytes(5)
+      os.write(peer.stdin.fileno(), bytes(4))
+      assert peer.stdout.read(6) == b'P\x01'+bytes(4)
+      if fault == 'stale':
+        os.write(peer.stdin.fileno(), bytes(4))
+      elif fault == 'disconnect':
+        peer.stdin.close()
+      assert peer.wait(timeout=3) == 0
+    finally:
+      if peer.poll() is None:
+        peer.kill()
+
+
+def test_cpu_progress_requires_monotone_fresh_frames():
+  sm = camera_state()
+  source = b'P'+bytes(4)+b'\x02'+b'P\x01'+bytes(3)+b'\x01'
+  rd, wr = os.pipe()
+  rx, tx = os.pipe()
+  with os.fdopen(rd, 'rb') as output, os.fdopen(tx, 'wb') as input_stream:
+    try:
+      os.write(wr, source)
+      with pytest.raises(ValueError, match='Out of order'):
+        c.receive(NS(stdout=output, stdin=input_stream), lambda: None, sm, {})
+    finally:
+      os.close(rx)
+      os.close(wr)
+
+
+@pytest.mark.parametrize('fault', ['advance', 'frozen_id', 'stale_eof', 'missing_gate'])
+def test_model_overlap_requires_fresh_id_and_time(fault):
+  sm = camera_state()
+  rd, wr = os.pipe()
+  rx, tx = os.pipe()
+  done = [1, 23, 24] if fault != 'missing_gate' else [1, 24]
+  data = b''.join(b'P'+i.to_bytes(4, 'little')+bytes([n]) for i, n in enumerate(done))
+  with os.fdopen(rd, 'rb') as output, os.fdopen(tx, 'wb') as input_stream:
+    try:
+      os.write(wr, data+b'R')
+      peer = NS(stdout=output, stdin=input_stream)
+      def check():
+        if fault != 'frozen_id':
+          sm['modelV2'].frameId += 1
+        sm['modelV2'].timestampEof = 1 if fault == 'stale_eof' else time.monotonic_ns()
+        sm.logMonoTime['modelV2'] = time.monotonic_ns()
+      report = {}
+      os.close(wr)
+      with pytest.raises(ValueError, match='Missing CPU progress' if fault == 'missing_gate' else 'Truncated'):
+        c.receive(peer, check, sm, report)
+      assert bool(report.get('parallel_model_frame')) == (fault == 'advance')
+      assert 'local_model_overlap_observed' not in report
+    finally:
+      os.close(rx)

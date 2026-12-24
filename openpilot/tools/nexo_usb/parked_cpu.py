@@ -1,0 +1,504 @@
+"""FE ignition-on diagnostic. The installed driving model keeps sole ownership of QCOM and all vehicle outputs."""
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+import resource
+import select
+import shlex
+import sys
+import time
+
+import numpy as np
+
+if __package__:
+  from . import parked_shadow as p
+else:
+  import parked_shadow as p
+
+v, probe, require = p.level5, p.probe, p.require
+COUNT, PIXELS, OUTPUTS = p.COUNT, p.PIXELS, p.OUTPUTS
+BATCH = COUNT * PIXELS
+ROW_BYTES = 2 * COUNT * OUTPUTS
+ParkedReplay = p.ParkedReplay
+ROOT, MODEL, IMAGES, RESIDENT_MIN = v.ROOT, v.MODEL, v.IMAGES, v.RESIDENT_MIN
+snapshot, BoundCPU, usb_runner, panel_recovery = v.snapshot, v.BoundCPU, v.usb_runner, v.panel_recovery
+take_research_lock, usb_interface, cpu_references = v.take_research_lock, v.usb_interface, v.cpu_references
+
+
+def warp_indices(width, height, matrix):
+  """CPU gather matching compile_modeld.make_frame_prepare's NV12 layout, including padded UV rows."""
+  from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
+  stride, rows, _, size = get_nv12_info(width, height)
+  def plane(scale):
+    y, x = np.indices((256//scale, 512//scale), dtype=np.float32)
+    m = matrix if scale == 1 else matrix * np.array([[1, 1, .5], [1, 1, .5], [2, 2, 1]], np.float32)
+    # Mirror the original Tinygrad CPU kernel's float32 fused multiply-add
+    # and shared reciprocal. Direct division changes near-half-pixel samples.
+    with np.errstate(all='raise'):
+      x64 = x.astype(np.float64)
+      a, b, z = ((i*x64 + j*y).astype(np.float32) + k for i, j, k in m)
+      inv = np.reciprocal(z)
+      ix, iy = np.rint(a*inv), np.rint(b*inv)
+    require(np.isfinite(ix).all() and np.isfinite(iy).all(), 'Invalid camera projection')
+    return (iy.clip(0, height//scale-1).astype(np.intp)*stride + ix.clip(0, width//scale-1).astype(np.intp)*scale)
+  y, uv = plane(1), plane(2) + rows*stride
+  idx = np.stack((y[::2, ::2], y[1::2, ::2], y[::2, 1::2], y[1::2, 1::2], uv, uv+1))
+  require(idx.min() >= 0 and idx.max() < size, 'NV12 index outside camera buffer')
+  return idx
+
+
+def prepare_batch(raw, layout, transforms, check):
+  w, h, size, streams = layout
+  require(streams == len(transforms) == 2, 'Both road cameras required')
+  frames = np.frombuffer(raw, np.uint8).reshape(COUNT, 2, size)
+  indices = [warp_indices(w, h, matrix) for matrix in transforms]
+  batch = bytearray(BATCH)
+  try:
+    for src, dst in zip(frames, np.frombuffer(batch, np.uint8).reshape(COUNT, 2, 6, 128, 256), strict=True):
+      check()
+      for image, dest, idx in zip(src, dst, indices, strict=True):
+        np.take(image, idx, out=dest, mode='clip')
+    check()
+    return batch
+  except BaseException:
+    np.frombuffer(batch, np.uint8).fill(0)
+    raise
+
+
+def cpu_compare(replay, spec, reference, progress, final_gate):
+  """One original CPU session. Compare allocating FP16 queues against native UINT8 rings and bound buffers."""
+  import numpy as np
+  from types import SimpleNamespace
+  from jetlink.queues import PolicyQueues
+  require(spec.warped_shape == (2, 6, 128, 256) and len(replay.data) == BATCH, 'Unexpected parked inputs')
+  require(reference.names == ['outputs'] and not reference.fp16_images, 'Expected native UINT8 image bindings')
+  replay.frames = [memoryview(replay.data)[i*PIXELS:(i+1)*PIXELS].toreadonly() for i in range(COUNT)]
+  queue = PolicyQueues(spec)
+  def baseline(image, controls):
+    feeds = queue.step(image, controls)
+    for name in IMAGES:
+      feeds[name] = feeds[name].astype(np.uint8)
+    return snapshot(reference.run(feeds))
+  replay.expected = replay.sequence(spec, baseline, None)
+  bound = BoundCPU(reference.session)
+  steps = 0
+  def with_binding(feeds):
+    nonlocal steps
+    steps += 1
+    if steps == COUNT:
+      # Guarantee that the Comma saw progress while one inference was
+      # still outstanding, even if SSH buffered all previous progress.
+      require(os.read(final_gate, 1) == b'G', 'Missing live final frame grant')
+    return {'outputs': bound.run(feeds)[0]}
+  run = usb_runner(spec, SimpleNamespace(run=with_binding), None, 'native2')
+  actual = replay.sequence(spec, run, None, progress_fd=progress)
+  original, observed = np.stack(replay.expected), np.stack(actual)
+  recovery = None
+  if original.tobytes() == observed.tobytes():
+    recovery = replay.exercise(spec, baseline, queue.reset, panel_recovery)
+  require(hashlib.sha256(replay.data).hexdigest() == replay.digest, 'Modified input batch')
+  payload = original.tobytes() + observed.tobytes()
+  receipt = dict(model=spec.sha256, input_sha256=replay.digest, output_sha256=hashlib.sha256(payload).hexdigest(),
+                 provider=reference.session.get_providers(), recovery=recovery)
+  return payload + json.dumps(receipt, allow_nan=False).encode()
+
+
+def cpu_child(release, replay, progress, final_gate):
+  from openpilot.tools.jetson import engine_candidates, prepare_engine, onnx_contract
+  from jetlink.spec import spec_from_onnx
+  original = release / prepare_engine.MODEL
+  onnx_contract.inspect_model(original, MODEL)
+  spec = spec_from_onnx(str(original), frame_skip=4)
+  require(spec.sha256 == MODEL and spec.to_dict() == engine_candidates.read_json(release/'NEXO_RUNTIME.json')['model'],
+          'Original NEXO contract mismatch')
+  with ExitStack() as stack:
+    ref, = cpu_references(stack, original, None, {})
+    result = cpu_compare(replay, spec, ref, progress, final_gate)
+    require(hashlib.sha256(original.read_bytes()).hexdigest() == MODEL, 'Model changed during comparison')
+    return result
+
+
+def renew(sequence, done):
+  # One outstanding challenge. No stored grants can keep the worker alive on a broken link.
+  deadline = time.monotonic()+.15
+  token = sequence.to_bytes(4, 'little')
+  os.write(1, b'P'+token+bytes([done]))
+  answer = bytearray()
+  while len(answer) < 4:
+    left = deadline-time.monotonic()
+    require(left > 0 and select.select([0], [], [], left)[0], 'Park proof timed out')
+    chunk = os.read(0, 4-len(answer))
+    require(chunk, 'Park monitor disconnected')
+    answer.extend(chunk)
+  require(answer == token and time.monotonic() < deadline, 'Fresh park proof lost')
+
+
+def supervised(release, replay, supervisor, check):
+  """Keep the TTL independent of ORT, including imports, socket delays and cooldown."""
+  import signal
+  check()
+  renew(0, 0)
+  parent = os.getpid()
+  r, w = os.pipe()
+  gate, grant = os.pipe()
+  pid = os.fork()
+  if pid == 0:
+    try:
+      os.close(r)
+      os.close(grant)
+      supervisor.child_session(parent)
+      with open(os.devnull, 'rb') as empty:
+        os.dup2(empty.fileno(), 0)
+      os.dup2(2, 1)
+      result = memoryview(cpu_child(release, replay, w, gate))
+      while result:
+        result = result[os.write(w, result):]
+    except BaseException as exc:
+      os.write(2, ('CPU reference stopped: '+type(exc).__name__+'\n').encode())
+      os._exit(1)
+    os._exit(0)
+  os.close(w)
+  os.close(gate)
+  granted = False
+  data = bytearray()
+  deadline, seq, status = time.monotonic()+60, 0, None
+  try:
+    while True:
+      check()
+      require(time.monotonic() < deadline, 'Parked worker deadline')
+      seq += 1
+      renew(seq, min(COUNT, len(data)))
+      if not granted and len(data) == COUNT-1:
+        require(data == bytes(range(1, COUNT)), 'Unexpected progress sequence')
+        require(os.write(grant, b'G') == 1, 'Final grant failed')
+        granted = True
+      if select.select([r], [], [], .04)[0]:
+        part = os.read(r, 65536)
+        if not part:
+          break
+        data.extend(part)
+        require(len(data) <= COUNT+2*ROW_BYTES+8192, 'Oversized CPU report')
+    _, status = os.waitpid(pid, 0)
+    require(granted and status == 0 and data[:COUNT] == bytes(range(1, COUNT+1)) and len(data) > COUNT+2*ROW_BYTES,
+            'Incomplete CPU comparison')
+    check()
+    return data[COUNT:]
+  finally:
+    os.close(r)
+    os.close(grant)
+    if status is None:
+      try:
+        os.kill(pid, signal.SIGKILL)
+      except ProcessLookupError:
+        pass
+      os.waitpid(pid, 0)
+
+
+def cpu_host(digest):
+  import shutil
+  import stat
+  import resource
+  import signal
+  signal.alarm(100)
+  resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+  os.nice(10)
+  os.environ.update(OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', CUDA_VISIBLE_DEVICES='')
+  require(Path('/etc/nv_tegra_release').is_file(), 'Expected Jetson')
+  release = (ROOT/'current').resolve(strict=True)
+  sys.path[:0] = [str(release), str(release/'carrot-server/third_party/jetlink')]
+  from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
+  from openpilot.tools.jetson.carrot_external_stage import protected_data
+  from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import VENDOR, blob_id, read_bounded
+  protected_data(ROOT)
+  verify_whole_vendor(release)
+  for name, blob in (('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
+                     ('spec.py', '97e6f48449b34fb8527df20ca5cb4b72f4520221')):
+    require(blob_id(read_bounded(release/VENDOR/name)) == blob, 'Unverified Jetlink queue or spec')
+  config = ROOT/'updates/nexo-ncm.json'
+  original = config.read_bytes()
+  setting = json.loads(original)
+  require(setting.get('display_only') is True and setting.get('transport') == 'ncm-tcp' and setting.get('model_sha256') == MODEL,
+          'Protected Display Only installation required')
+  cache = ROOT/'cache'
+  require(not cache.is_symlink() and cache.stat().st_dev == ROOT.stat().st_dev, 'Unsafe cache')
+  iface = usb_interface()
+  def opener(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+  with open(cache/'nexo-engine-preparation.lock', 'rb', opener=opener) as lock:
+    require(stat.S_ISREG(os.fstat(lock.fileno()).st_mode), 'Bad research lock')
+    take_research_lock(lock)
+    def check():
+      require(config.read_bytes() == original and (ROOT/'current').resolve(strict=True) == release
+              and os.path.samestat(os.fstat(lock.fileno()), os.stat(lock.name, follow_symlinks=False))
+              and (Path('/sys/class/net')/iface/'carrier').read_text().strip() == '1', 'Jetson configuration or USB changed')
+      require(shutil.disk_usage(ROOT).free >= supervisor.DISK_FLOOR and supervisor.available() >= supervisor.RUNTIME_FLOOR,
+              'Jetson headroom lost')
+    check()
+    require(supervisor.available() >= RESIDENT_MIN and shutil.disk_usage(ROOT).free >= supervisor.DISK_MIN, 'Jetson start reserve')
+    replay = ParkedReplay(digest)
+    try:
+      replay.receive()
+      require(usb_interface() == iface and supervisor.available() >= RESIDENT_MIN, 'Jetson entry changed')
+      result = supervised(release, replay, supervisor, check)
+      require(usb_interface() == iface, 'Jetson route changed')
+      sys.stdout.buffer.write(b'R'+result)
+      sys.stdout.buffer.flush()
+    finally:
+      if hasattr(replay, 'data'):
+        replay.data[:] = bytes(BATCH)
+
+
+def worker_source(digest):
+  # No engine candidates, GPU selection, cache builder, control publisher or Offroad override in this entry point.
+  require(p.valid_digest(digest), 'Invalid transfer digest')
+  source = '''import os, sys, math, time, platform, select, fcntl, json, hashlib
+from pathlib import Path
+from contextlib import ExitStack
+'''
+  values = dict(COUNT=COUNT, PIXELS=PIXELS, BATCH=BATCH, OUTPUTS=OUTPUTS, ROW_BYTES=ROW_BYTES,
+                MODEL=v.MODEL, IMAGES=v.IMAGES, RESIDENT_MIN=v.RESIDENT_MIN, JETLINK_PANEL=False, HOME_HUD=False)
+  source += f'ROOT = Path({str(v.ROOT)!r})\n' + ''.join(f'{k}={value!r}\n' for k, value in values.items())
+  source += '\n'.join(inspect.getsource(f) for f in (
+    require, v.take_research_lock, v.usb_interface, v.cpu_references, v.snapshot, v.BoundCPU, v.usb_runner,
+    v.usb_tag, v.usb_send, v.usb_receive, v.bridge_reply, v.bridge_values, v.recovery_step, v.panel_recovery,
+    ParkedReplay, cpu_compare, cpu_child, renew, supervised, cpu_host))
+  return source + f'\ncpu_host({digest!r})\n'
+
+
+class RoadWatch:
+  """Observe only. No camera restart, synthetic traffic or clearing of camera warnings."""
+  def __init__(self, sm, report):
+    self.sm, self.report = sm, report
+    self.stats = report['road_health'] = dict(publishers={}, alerts=[], timing={})
+    self.previous = {}
+    self.pids = None
+    self.strict = False
+
+  def __getitem__(self, key):
+    return self.sm[key]
+
+  def __getattr__(self, name):
+    return getattr(self.sm, name)
+
+  def update(self, wait):
+    self.sm.update(wait)
+    now = time.monotonic()
+    p.publisher_sample(self.sm, now, self.stats)
+    if self.report.get('capture_trace', {}).get('stage') == 'stable_park':
+      self.strict = True
+    for k in ('roadCameraState', 'wideRoadCameraState'):
+      if self.updated[k]:
+        frame = self[k]
+        row = self.stats['timing'].setdefault(k, dict(max_sof_gap_ms=0., max_publish_age_ms=0., max_processing_ms=0.))
+        sof, eof = frame.timestampSof, frame.timestampEof
+        if k in self.previous:
+          row['max_sof_gap_ms'] = max(row['max_sof_gap_ms'], round((sof-self.previous[k])/1e6, 3))
+        row['max_publish_age_ms'] = max(row['max_publish_age_ms'], round(now*1000-self.logMonoTime[k]/1e6, 3))
+        row['max_processing_ms'] = max(row['max_processing_ms'], round((eof-sof)/1e6, 3))
+        if self.strict:
+          require(0 < sof <= eof and sof > self.previous.get(k, 0) and 0 <= round(now*1e9)-eof < 200_000_000,
+                  'Invalid or stalled '+k)
+        self.previous[k] = sof
+    if self.updated['onroadEvents']:
+      for event in self['onroadEvents']:
+        name = str(event.name)
+        if name in ('cameraMalfunction', 'cameraFrameRate', 'modeldLagging', 'selfdrivedLagging', 'processNotRunning'):
+          if name not in self.stats['alerts']:
+            self.stats['alerts'].append(name)
+    if self.strict:
+      self.validate(now)
+
+  def validate(self, now):
+    # onroadEvents is emitted once per second or on change without setting
+    # Event.valid. It can veto but never authorize the test.
+    require(self.seen['onroadEvents'] and 0 <= now-self.logMonoTime['onroadEvents']/1e9 < 2 and not self.stats['alerts'],
+            'Missing event stream or camera/model warning')
+    for k in p.OBSERVED:
+      require(p.message_issue(self.sm, k, now) is None, 'Missing or stale '+k)
+    procs = {proc.name: proc.pid for proc in self['managerState'].processes
+             if proc.name in ('camerad', 'modeld', 'calibrationd') and proc.running and proc.shouldBeRunning and proc.pid > 0}
+    require(len(procs) == 3 and (self.pids is None or self.pids == procs), 'Camera/model process changed')
+    self.pids = procs
+    require(str(self['deviceState'].thermalStatus) == 'green', 'Thermal headroom required')
+
+  def admit(self, params):
+    p.vehicle(params)
+    ok, reason = p.park.live_park_proof()
+    require(ok, reason)
+    start = time.monotonic()
+    while time.monotonic()-start < 3:
+      self.update(50)
+      if all(self.seen[k] for k in p.park.SERVICES):
+        reason = p.park._evaluate_park(*(self[k] for k in p.park.SERVICES))
+        require(reason is None, reason)
+    for k in ('roadCameraState', 'wideRoadCameraState', 'modelV2'):
+      row = self.stats['publishers'][k]
+      require(row['valid_updates'] >= 2 and row['last_id'] > row['first_id'], k+' did not advance')
+    self.validate(time.monotonic())
+    p.parked(params, self)
+
+
+def read_exact(fd, n, check, deadline):
+  result = bytearray()
+  while len(result) < n:
+    check()
+    left = deadline-time.monotonic()
+    require(left > 0, 'Jetson response deadline')
+    if select.select([fd], [], [], min(.03, left))[0]:
+      part = os.read(fd, n-len(result))
+      require(part, 'Truncated Jetson response')
+      result.extend(part)
+  require(time.monotonic() < deadline, 'Expired Jetson response')
+  return result
+
+
+def receive(peer, check, sm, report):
+  fd = peer.stdout.fileno()
+  deadline = time.monotonic()+65
+  seq = done = observed = 0
+  first = first_id = None
+  seen_gate = False
+  while True:
+    tag = read_exact(fd, 1, check, deadline)
+    if tag == b'R':
+      require(done == COUNT and seen_gate, 'Missing CPU progress')
+      break
+    require(tag == b'P', 'Unknown CPU status')
+    challenge = read_exact(fd, 5, check, deadline)
+    require(challenge[:4] == seq.to_bytes(4, 'little') and done <= challenge[4] <= COUNT, 'Out of order CPU progress')
+    done = challenge[4]
+    check()
+    if 0 < done < COUNT:
+      if first is None:
+        first, first_id = time.monotonic_ns(), sm['modelV2'].frameId
+      elif sm['modelV2'].frameId > first_id and first < sm['modelV2'].timestampEof <= sm.logMonoTime['modelV2']:
+        observed = sm['modelV2'].frameId
+      if done == COUNT-1:
+        seen_gate = True
+    require(os.write(peer.stdin.fileno(), challenge[:4]) == 4, 'Park response write failed')
+    seq += 1
+  report.update(park_checks=seq, cpu_frames=done, parallel_model_frame=observed or None)
+  result = read_exact(fd, 2*ROW_BYTES, check, deadline)
+  info = bytearray()
+  while True:
+    check()
+    require(time.monotonic() < deadline, 'CPU receipt deadline')
+    if select.select([fd], [], [], .03)[0]:
+      data = os.read(fd, 8193)
+      if not data:
+        break
+      info.extend(data)
+      require(len(info) <= 8192, 'Oversized receipt')
+  require(peer.wait(timeout=2) == 0 and info, 'Jetson CPU audit failed')
+  return result, json.loads(info)
+
+
+def verify(report, result, info, digest):
+  from types import SimpleNamespace
+  require(info['input_sha256'] == digest and info['model'] == v.MODEL and info['provider'] == ['CPUExecutionProvider']
+          and len(result) == 2*ROW_BYTES and info['output_sha256'] == hashlib.sha256(result).hexdigest(), 'CPU receipt mismatch')
+  expected, actual = np.frombuffer(result, '<f2').reshape(2, COUNT, OUTPUTS)
+  require(np.isfinite(expected).all() and np.isfinite(actual).all(), 'Invalid original inference values')
+  comparison = ParkedReplay.difference(actual, expected, SimpleNamespace(output_slices={'hidden_state': slice(1064, 1576)}))
+  report.update(cpu_comparison=comparison, compared_values=expected.size, recovery=info['recovery'])
+  require(comparison['different_values'] == 0, 'CPU output drift')
+  report['cpu_bit_exact'] = True
+  report['verified_recovery_cases'] = p.verify_parked_recovery(info['recovery'], [row.tobytes() for row in expected[:4]])
+  report['isolated_recovery_verified'] = True
+  require(report.get('parallel_model_frame') and report['cpu_frames'] == COUNT, 'No concurrent local model frame observed')
+  report['local_model_overlap_observed'] = True
+
+
+def run(report, params, sm):
+  report['phase'] = 'camera_health'
+  before = p.ncm_baseline()
+  link = report['link'] = {}
+  p.shutdown_link(link, before['usb0_ifindex'])
+  require(p.sha256_file(p.NATIVE_MODEL)[0] == v.MODEL, 'Local model changed')
+  sm.admit(params)
+  peers = []
+  def check():
+    p.parked(params, sm)
+    p.shutdown_link(link, before['usb0_ifindex'])
+    peer = p.display_reply(time.monotonic()-2)
+    require(peer is not None, 'Fresh Display Only HELLO required')
+    if not peers:
+      peers.append(peer)
+    p.memory_floor(512)
+    return peer
+  check()
+  report['phase'] = 'parked_capture'
+  ctx = p.multiprocessing.get_context('spawn')
+  trace = report['capture_trace'] = {}
+  record, raw, layout, transforms = p.capture(params, sm, ctx, trace)
+  try:
+    report['capture'] = record
+    require(record['wide'] and record['hud_connected_before'] and record['hud_connected_after']
+            and record['frames'] == trace['matched_camera_frames'] == COUNT, 'Incomplete dual-camera capture or HUD link')
+    sm.strict = True
+    report['phase'] = 'camera_projection'
+    batch = prepare_batch(raw, layout, transforms, check)
+  finally:
+    np.frombuffer(raw, np.uint8).fill(0)
+    del raw
+  try:
+    print('주·광각 24쌍 확보. 시동과 P단을 유지해 주세요. 원본 CPU 비교와 격리 복귀 7종을 검사합니다.', flush=True)
+    digest = hashlib.sha256(batch).hexdigest()
+    report['phase'] = 'cpu_preflight'
+    command = probe.ssh_command(None)+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(worker_source(digest))]
+    probe.require_usb_route('usb0')
+    check()
+    with probe.child(command) as peer:
+      require(read_exact(peer.stdout.fileno(), 6, check, time.monotonic()+25) == b'ready\n', 'Jetson not ready')
+      report['phase'] = 'upload'
+      probe.require_usb_route('usb0')
+      p.upload(peer.stdin.fileno(), batch, check)
+      report['phase'] = 'parked_cpu'
+      result, info = receive(peer, check, sm, report)
+    require(hashlib.sha256(batch).hexdigest() == digest, 'Camera batch changed')
+    report['phase'] = 'verify'
+    verify(report, result, info, digest)
+  finally:
+    np.frombuffer(batch, np.uint8).fill(0)
+  report['phase'] = 'final_checks'
+  p.vehicle(params)
+  require(p.sha256_file(p.NATIVE_MODEL)[0] == v.MODEL, 'Local model changed')
+  kept = report['ncm'] = v.home_preservation(before, p.ncm_baseline())
+  require(kept['same_usb0'] and kept['same_listener'], 'USB or port 7000 changed')
+  p.verify_peers([*peers, check()], link)
+  report.update(status='parked_cpu_passed', phase='complete')
+
+
+def main():
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument('--parked-fe-no-research', action='store_true', required=True)
+  parser.add_argument('--allow-parked-camera-cpu-to-jetson', action='store_true', required=True)
+  parser.parse_args()
+  report = dict(status='aborted', phase='preflight', model_sha256=v.MODEL, policy='neutral_lhd_reset',
+                transport='ssh_over_usb_ncm', cpu_bit_exact=False, isolated_recovery_verified=False,
+                local_model_overlap_observed=False, qcom_output_compared=False, gpu_inference_measured=False,
+                vehicle_fallback_verified=False, vehicle_data_published=False, driving_approved=False)
+  try:
+    from openpilot.common.params import Params
+    from openpilot.cereal import messaging
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.nice(5)
+    with p.shadow_lock():
+      print('시동을 켠 채 P단과 주차 브레이크를 유지하세요. 카메라 경고가 뜨면 검사를 중단하세요.', flush=True)
+      sm = messaging.SubMaster([*p.SERVICES, *p.OBSERVED, 'onroadEvents'], poll='carState')
+      run(report, Params(), RoadWatch(sm, report))
+  except (Exception, KeyboardInterrupt) as exc:
+    report.update(v.failure(exc, report['phase']))
+  print(json.dumps(report, indent=2, allow_nan=False))
+  return 0 if report['status'] == 'parked_cpu_passed' else 1
+
+
+if __name__ == '__main__':
+  sys.exit(main())
