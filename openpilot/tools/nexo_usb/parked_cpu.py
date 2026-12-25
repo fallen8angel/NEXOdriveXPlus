@@ -1525,7 +1525,12 @@ def hud_writes(row):
              and all(v.valid_peak(row.get(k)) and row[k] < 1.25 for k in ('first_age_s', 'last_age_s'))
              and abs(span-row['observed_s']-row['first_age_s']+row['last_age_s']) <= .000002
              and span+.000001 >= row['measured_s'] >= 1. and row['measured_s'] <= row['observed_s']+.000001
-             and 0 < row['worst_interval_mean_ms'] <= 100)
+             # The final write is dated relative to the final observation.
+             # span_s, observed_s and interval means are rounded to six decimals.
+             and row['observed_s']+.000001 >= row['measured_s']+row['last_age_s']
+             and row['writes'] >= row['updates']-1
+             and 0 < row['worst_interval_mean_ms'] <= 100
+             and span*1000 <= (row['worst_interval_mean_ms']+.000001)*row['writes']+.001)
   return dict(window=row, fps=round(fps, 4) if fps is not None else None,
               writes_20fps=bool(covered and fps and 20 <= fps <= 21 and row['max_deficit_frames'] <= 1))
 
@@ -2202,10 +2207,25 @@ def run_session(report, params, sm, pool):
         packed_program(True)
   sm.admit(params)
   peers = []
+  boot_id = last_stamp = None
   def check(wait=0):
+    nonlocal boot_id, last_stamp
     p.parked(params, sm, wait)
     p.shutdown_link(link, before['usb0_ifindex'])
     peer = display_peer(link)
+    # Retain only the first known identity and the most recent clock locally.
+    # Legacy peers may omit either. Re-reading one status file is normal.
+    current, stamp = peer.get('jetson_boot_id'), peer.get('jetson_state_mono')
+    if isinstance(current, str) and current:
+      if boot_id is not None and current != boot_id:
+        link['same_jetson_boot'] = False
+        raise ValueError('Jetson boot changed during parked check')
+      boot_id = current
+    if stamp is not None:
+      if not v.valid_peak(stamp) or (last_stamp is not None and stamp < last_stamp):
+        link['peer_clock_advanced'] = False
+        raise ValueError('Jetson display clock regressed or invalid')
+      last_stamp = stamp
     if not peers:
       peers.append(peer)
     p.memory_floor(512)
@@ -2271,18 +2291,20 @@ def run_session(report, params, sm, pool):
           guard = stack.enter_context(protected_ncm(before, transfer_check, report['ncm_monitor'], pool))
         with timed_step(report, 'ssh_launch'):
           require(management_selector() == selector, 'Management target changed')
+          launched_at = time.monotonic()
+          ready_by = launched_at+25
           peer = stack.enter_context(probe.child(command))
           report['ssh_started'] = True
           launched(peer)
           guard()
-        # Only work on the local copy while the remote Python process starts.
-        # The launch deadline includes packing. No camera bytes go out before the renewed route check.
-        launched_at = time.monotonic()
+          require(time.monotonic() < ready_by, 'Jetson startup expired during SSH launch')
+        # Process creation, the first guard, packing and the reply share one budget.
+        # No camera bytes go out before the renewed route check.
         if codec is not None:
           with timed_step(report, 'lossless_pack'), preflight_cpu(report, sm, phase='pack_cpu'):
-            packet = camera_blocks(batch, codec, guard, wire, framed=True, deadline=launched_at+25)
+            packet = camera_blocks(batch, codec, guard, wire, framed=True, deadline=ready_by)
         with timed_step(report, 'jetson_ready'):
-          ready = read_exact(peer.stdout.fileno(), 6, guard, launched_at+25)
+          ready = read_exact(peer.stdout.fileno(), 6, guard, ready_by)
           require(ready == b'ready\n' or (packet is not None and ready == b'block\n'), 'Jetson not ready')
           if ready == b'block\n':
             wire.update(codec=codec.capability if wire['packed_pairs'] else 'raw_framed')

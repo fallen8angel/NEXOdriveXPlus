@@ -570,7 +570,8 @@ def test_failed_visionipc_call_keeps_its_duration(monkeypatch):
   assert waits['road'] == dict(index=7, wall_ms=81., recv_ms=81., thread_cpu_ms=1., calls=1)
 
 
-@pytest.mark.parametrize('fault', ['target', 'route', 'camera', 'startup_target', 'ready', 'write0', 'write1'])
+@pytest.mark.parametrize('fault', ['target', 'route', 'camera', 'startup_target', 'ready', 'write0', 'write1',
+                                    'boot_change', 'clock_reversal', 'launch_timeout'])
 def test_no_further_transfer_or_buffer_retention_on_veto(monkeypatch, fault):
   from contextlib import nullcontext
   report, calls = {}, []
@@ -593,8 +594,12 @@ def test_no_further_transfer_or_buffer_retention_on_veto(monkeypatch, fault):
       raise ValueError('changed route')
   def selector():
     return (fault == 'target' and 'capture' in calls) or (fault == 'startup_target' and 'config' in calls) or fault in calls[-1:]
+  during_launch = ('boot_change', 'clock_reversal', 'launch_timeout')
+  launched = False
   def child(args):
-    assert fault in ('ready', 'write0', 'write1')
+    nonlocal launched
+    assert fault in ('ready', 'write0', 'write1', *during_launch)
+    launched = True
     stream = NS(fileno=lambda: -1)
     return nullcontext(NS(stdin=stream, stdout=stream))
   def reply(fd, length, check, deadline):
@@ -612,7 +617,18 @@ def test_no_further_transfer_or_buffer_retention_on_veto(monkeypatch, fault):
   monkeypatch.setattr(c.p, 'shutdown_link', lambda *args: None)
   monkeypatch.setattr(c.p, 'sha256_file', lambda path: (c.MODEL, 0))
   monkeypatch.setattr(c.p, 'parked', lambda *args: None)
-  monkeypatch.setattr(c, 'display_peer', lambda link: {})
+  def peer(link):
+    # Repeated reads of one healthy snapshot are expected. Only the first
+    # post-launch observation differs, before the next ready or upload poll.
+    if launched and 'glitch' not in calls and fault in during_launch:
+      calls.append('glitch')
+      return dict(jetson_boot_id='other-private' if fault == 'boot_change' else 'first-private',
+                  jetson_state_mono=49.9 if fault == 'clock_reversal' else 50.)
+    return dict(jetson_boot_id='first-private', jetson_state_mono=50.)
+  monkeypatch.setattr(c, 'display_peer', peer)
+  if fault == 'launch_timeout':
+    monkeypatch.setattr(c, 'time', NS(monotonic=lambda: 85. if launched else 60.,
+                                      monotonic_ns=time.monotonic_ns, thread_time_ns=time.thread_time_ns))
   monkeypatch.setattr(c.p, 'memory_floor', lambda n: None)
   monkeypatch.setattr(c, 'management_selector', selector)
   monkeypatch.setattr(c.probe, 'ssh_command', lambda _: calls.append('config') or ['ssh'])
@@ -622,10 +638,16 @@ def test_no_further_transfer_or_buffer_retention_on_veto(monkeypatch, fault):
   monkeypatch.setattr(c.probe, 'child', child)
   monkeypatch.setattr(c, 'read_exact', reply)
   monkeypatch.setattr(c.p, 'upload', upload)
-  with pytest.raises(ValueError, match='Management target changed|changed route|stale'):
+  reasons = dict(boot_change='Jetson boot changed', clock_reversal='Jetson display clock regressed',
+                 launch_timeout='Jetson startup expired')
+  with pytest.raises(ValueError, match=reasons.get(fault, 'Management target changed|changed route|stale')):
     c.run(report, None, sm)
-  assert report['ssh_started'] == (fault in ('ready', 'write0', 'write1')) and not report['upload_complete']
-  if fault == 'startup_target':
+  assert report['ssh_started'] == launched == (fault in ('ready', 'write0', 'write1', *during_launch)) and not report['upload_complete']
+  assert 'private' not in json.dumps(report)
+  if fault in during_launch:
+    assert launched and calls[-1] == 'glitch' and not report['jetson_ready'] and 'sent' not in calls
+    assert report['stopped_at'] == 'ssh_launch' and not any(batch)
+  elif fault == 'startup_target':
     assert calls == ['config']
   elif report['ssh_started']:
     assert calls[-1] == fault and calls.count('sent') == int(fault == 'write1')
@@ -953,7 +975,8 @@ def test_bulk_requires_verified_cpu_checkpoint_and_fresh_grants(tmp_path, monkey
 
 @pytest.mark.parametrize('change', [{}, {'end_covered': False}, {'writes': 28}, {'writes': 29}, {'writes': 34},
                                     {'max_deficit_frames': 1.01}, {'span_s': 1.1}, {'last_age_s': None},
-                                    {'faults': 1, 'reason': 'hud_not_vehicle'}, {'measured_s': .85}])
+                                    {'faults': 1, 'reason': 'hud_not_vehicle'}, {'measured_s': .85},
+                                    {'first_age_s': .5, 'last_age_s': .45}, {'worst_interval_mean_ms': 49.}])
 def test_no_credit_for_uncovered_or_interrupted_vehicle_writes(change):
   row = hud_sample() | change
   assert c.hud_writes(row)['writes_20fps'] is (not change)

@@ -373,3 +373,15 @@ commaai/agnos-builder `c58d12b539d863edcec0f2daabda43604d7d9b38`의 VERSION, Doc
 개발 PC의 새 합성 24쌍에서 원본 CPU와 분할 경로의 FP16 출력 61,824개 및 내부 상태가 일치했습니다. 실제 원본 ONNX와 기존 고정 그래프를 사용했고, ARM 실행 조건과 코어 수는 모의했습니다. 격리 복귀 7종 중 가장 오래 걸린 237ms 지연 주입 사례의 전체 복귀는 198.378795ms, 바인딩은 145.494ms, 호출 스레드 CPU는 142.177ms, 대기는 3.320733ms였습니다. 분할은 24회 모두 50ms를 넘었습니다. 실제 Jetson에서의 시간은 미검증입니다.
 
 읽기 전용으로 ajouatom/openpilot carrot-wip `37aecf1c6f5d8a048a1a5a11dcfa6d0f375ff423`의 third_party/jetlink/jetlink/transport/ffs.py (`213f9cc7a6ea5d5f9ef836d0df6bf8029a168349`)와 server/backends/ort/worker.py (`a8bc9962bc30f712bab5ddd415204b26c54f517b`), tools/jetlink/install_server.sh (`7b26e53c75fb6ae1d2f2d97bb049cace540c8cf5`)를 대조했습니다. 전송 준비가 같은 기한을 쓰는 방식과 실행 파일 사전 확인을 참고했습니다. countpia-a/openpilot carrot-wip `a00bbf2937fd4b68e20623c1dc1aeda2a83a1b1b`은 세 파일이 같았고 ajouatom/carrot-jetson main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`은 작업자와 설치 스크립트가 같았습니다. commaai/agnos-builder `c58d12b539d863edcec0f2daabda43604d7d9b38`의 userspace/services.sh, usr/comma/set_adb.sh 및 ADB 서비스 구성을 확인했습니다. Jetlink MIT 라이선스는 기존 LICENSE.jetlink에 있습니다. 외부 코드를 추가로 복사하지 않았습니다. parked_cpu.py, parked_pair.py와 정차 시험 및 이 연구 문서만 변경했습니다.
+
+## 0080a0ea 이후 정차 전송과 HUD 증거 확인
+
+개발 환경에서 이전 검사 도구에 다음 조건을 주입했습니다. 새 실차 기록은 없습니다.
+
+- SSH 시작 중 Jetson 부팅 ID가 잠시 바뀌거나 상대 시계가 역행한 경우, 이전 도구는 처음과 끝의 상태만 비교해 영상 업로드 단계까지 진행했습니다. 이제 상태를 읽을 때마다 처음 확인한 부팅 ID와 가장 최근의 시각에 대조합니다. 같은 상태를 여러 번 읽는 경우와 식별 정보를 제공하지 않는 기존 HUD를 지원합니다. 식별자 자체는 결과에 남기지 않습니다.
+- 프로세스 생성에 25초가 걸린 경우에도 준비 대기가 새로 시작되던 문제를 확인했습니다. SSH 실행 직전부터 생성·첫 상태 확인·압축·준비 응답까지 기존 25초를 공유합니다. 생성 중인 프로세스를 강제 종료하지 않으며, 호출이 돌아오면 남은 시간을 확인하고 만료된 경우 업로드 전에 중단합니다.
+- HUD의 마지막 쓰기가 검사 종료보다 830ms 앞서도 종료 확인 표시와 평균 20fps로 통과할 수 있는 모의 기록을 재현했습니다. 마지막 관측에서 마지막 쓰기의 경과 시간을 빼서 검사 종료까지 포함하는지 확인합니다. 갱신 횟수와 쓰기 수가 모순되거나 가장 느린 구간의 평균 소요 시간이 전체 평균보다 짧은 기록도 제외합니다. 기존 20fps, 50ms와 237ms 조건은 유지합니다. 쓰기 카운터로 실제 화면의 표시까지 증명할 수는 없습니다.
+
+개발 PC의 원본 ONNX와 새 합성 입력을 사용한 2프로세스 시험에서 24쌍의 출력 61,824개와 내부 상태 차이는 0개였습니다. 격리 복귀 7종의 최장 시간은 210.231684ms였습니다. 2스레드 CPU 평균 102.208424ms, 최대 180.390544ms로 24회 모두 50ms를 넘었습니다. 이전 266.122645ms 실패 원인은 미확정입니다. 모의 전송에서 9,001쌍을 완주한 시험은 판정 절차만 검증합니다. 실차에서 확인된 실시간 동시 작동은 여전히 0쌍입니다.
+
+당근 원본 ajouatom/openpilot의 carrot-wip `37aecf1c6f5d8a048a1a5a11dcfa6d0f375ff423`을 읽기 전용으로 대조했습니다. third_party/jetlink/jetlink/transport/ffs.py의 공통 기한 처리, server/backends/ort/worker.py의 작업자 분리 및 tools/jetlink/install_server.sh의 준비 조건을 참고했습니다. Jetlink의 MIT 라이선스와 파일은 그대로입니다. 외부 코드 복사와 장치 설치 없이 parked_cpu.py와 정차 시험 및 문서만 수정했습니다.

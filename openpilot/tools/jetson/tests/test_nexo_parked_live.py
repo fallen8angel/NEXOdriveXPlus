@@ -51,6 +51,17 @@ def test_strict_live_receipt(change):
     c.live_verdict(row, receipt, 'a'*64, 2)
 
 
+@pytest.mark.parametrize('change', [dict(first_age_s=.9, last_age_s=.9), dict(worst_interval_mean_ms=49.),
+                                    dict(samples=9005, updates=9004)])
+def test_live_rejects_inconsistent_vehicle_writes(change):
+  # A 20fps average and end_covered flag alone cannot prove the last USB slot.
+  row = dict(frames=9001, aligned=9001, camera_span_ns=450_000_000_000, max_eof_to_reply_ns=50_000_000)
+  receipt = dict(model=c.MODEL, transcript='a'*64, threads=2, frames=9001, panel=hud() | change)
+  with pytest.raises(ValueError, match='Incomplete vehicle HUD coverage'):
+    c.live_verdict(row, receipt, 'a'*64, 2)
+  assert not row['hud']['writes_20fps']
+
+
 @pytest.mark.parametrize('fault', [None, 'late_first', 'late_last', 'nan', 'missing', 'early', 'repeat', 'expired', 'stop', 'dispatch'])
 def test_comma_live_sequence(monkeypatch, fault):
   # Advance a virtual clock through all 9,001 slots without sleeping.
@@ -512,7 +523,7 @@ def test_only_missing_proof_can_be_rechecked_before_ssh(monkeypatch, failure):
   monkeypatch.setattr(c.p, 'shutdown_link', lambda *args: None)
   monkeypatch.setattr(c.p, 'parked', lambda *args: None)
   monkeypatch.setattr(c.p, 'memory_floor', lambda *args: None)
-  monkeypatch.setattr(c, 'display_peer', lambda link: 1)
+  monkeypatch.setattr(c, 'display_peer', lambda link: {})
   monkeypatch.setattr(c, 'management_selector', lambda: 'dummy')
   monkeypatch.setattr(c.probe, 'ssh_command', lambda path: [])
   monkeypatch.setattr(c, 'preflight_cpu', stop)
