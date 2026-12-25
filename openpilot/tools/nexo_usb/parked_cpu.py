@@ -36,6 +36,8 @@ bulk_target = v.bulk_target
 FE_IDS = (0x04d8, 0x1234)
 take_research_lock, usb_interface, cpu_references = v.take_research_lock, v.usb_interface, v.cpu_references
 STREAMS = ('roadCameraState', 'wideRoadCameraState', 'modelV2')
+LIVE_FRAMES = 9001
+LIVE_SECONDS = 540  # Separate opt-in invocation, 450 s of camera time plus bounded setup and shutdown.
 
 
 def warp_indices(width, height, matrix):
@@ -71,26 +73,32 @@ def projection_indices(layout, transforms, check):
   return maps
 
 
-def comparison_binding(reference, original, cpus):
+def binding_threads(cpus, parallel):
+  require(type(cpus) is int and cpus > 0, 'No CPU available')
+  # Keep two cores of headroom for the vehicle display and supervisor.
+  return 4 if parallel and cpus >= 6 else min(cpus, 2)
+
+
+def comparison_binding(reference, original, cpus, parallel=False):
   """Never tune the reference. Only replace its session after all baseline rows have been copied."""
-  if cpus > 1:
+  threads = binding_threads(cpus, parallel)
+  if threads == 2:
     return BoundCPU(reference.session)
-  require(cpus == 1, 'No CPU available')
   import onnxruntime as ort
   reference.close()
   require(reference.session is None, 'Original CPU session still in use')
   require(hashlib.sha256(original.read_bytes()).hexdigest() == MODEL, 'Model changed before CPU binding')
   opts = ort.SessionOptions()
   opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-  # With a single available CPU even a sleeping second ORT worker competes
-  # with its caller. The full two-thread reference above remains untouched.
-  opts.intra_op_num_threads, opts.inter_op_num_threads = 1, 1
+  # Keep the original two-thread reference untouched. No extra session
+  # coexists with it, including for the opt-in four-thread comparison.
+  opts.intra_op_num_threads, opts.inter_op_num_threads = threads, 1
   opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
   session = ort.InferenceSession(str(original), sess_options=opts, providers=['CPUExecutionProvider'])
   effective = session.get_session_options()
   require(session.get_providers() == ['CPUExecutionProvider'] and [v.name for v in session.get_outputs()] == ['outputs']
           and effective.graph_optimization_level == ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-          and (effective.intra_op_num_threads, effective.inter_op_num_threads) == (1, 1)
+          and (effective.intra_op_num_threads, effective.inter_op_num_threads) == (threads, 1)
           and effective.get_session_config_entry('session.intra_op.allow_spinning') == '0', 'Unexpected parked CPU session')
   return BoundCPU(session)
 
@@ -163,11 +171,13 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
   replay.expected = replay.sequence(spec, baseline, None)
   require(len(replay.expected) == COUNT, 'Incomplete original CPU baseline')
   cpus = len(os.sched_getaffinity(0))
-  bound = comparison_binding(reference, original_path, cpus)
+  parallel = getattr(replay, 'parallel', False)
+  bound = comparison_binding(reference, original_path, cpus, parallel) if parallel else comparison_binding(reference, original_path, cpus)
   threads = bound.session.get_session_options().intra_op_num_threads
-  require(threads == min(cpus, 2), 'Unexpected CPU binding thread count')
+  require(threads == binding_threads(cpus, parallel), 'Unexpected CPU binding thread count')
   steps = 0
   timings = []
+  calls = []
   hud = HudWindow()
   def with_binding(feeds):
     nonlocal steps
@@ -184,7 +194,10 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
       timings.append(dict(wall_ms=round((time.monotonic_ns()-start)/1e6, 3),
                           process_cpu_ms=round((time.process_time_ns()-cpu)/1e6, 3)))
       return {'outputs': output}
+    begin = time.monotonic_ns()
     value = bound.run(feeds)[0]
+    if steps <= COUNT:
+      calls.append(time.monotonic_ns()-begin)
     if steps < COUNT and steps % 4 == 0:
       hud.observe()
     return {'outputs': value}
@@ -201,15 +214,48 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
     recovery = replay.exercise(spec, run, run.reset, panel_recovery)
     require(steps == COUNT + 7*3, 'Missing bound CPU recovery steps')
     recovery.update(input_path='verified_native_uint8_bound', fresh_steps=steps-COUNT,
-                    binding_cpus=cpus, binding_threads=threads, binding_spin_disabled=cpus == 1,
+                    binding_cpus=cpus, binding_threads=threads, binding_spin_disabled=threads != 2,
                     available_cpus=len(os.sched_getaffinity(0)), inference_ms=dict(zip(recovery['elapsed_ms'], timings, strict=True)))
   require(hashlib.sha256(replay.data).hexdigest() == replay.digest, 'Modified input batch')
   payload = original.tobytes() + observed.tobytes()
   receipt = dict(model=spec.sha256, input_sha256=replay.digest, output_sha256=hashlib.sha256(payload).hexdigest(),
-                 provider=provider, recovery=recovery, panel_window=cpu_panel)
+                 provider=provider, recovery=recovery, panel_window=cpu_panel, bound_ns=calls)
   if getattr(replay, 'bulk_key', None):
     replay.bulk_run = run
   return payload + json.dumps(receipt, allow_nan=False).encode()
+
+
+def live_rows(replay, spec, run, link, progress, gate):
+  """Independent recurrent state, a single new pair per authenticated request, no vehicle outputs."""
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  key = replay.bulk_key
+  require(len(key) == 32 and link.interface == 3, 'Invalid live interface')
+  hidden = np.zeros(512, np.float32)
+  hud = HudWindow()
+  transcript = hashlib.sha256()
+  run.reset()
+  for index in range(LIVE_FRAMES+1):
+    size = PIXELS if index else 32
+    require(os.write(progress, b'B') == 1, 'Lost live supervisor')
+    require(os.read(gate, 1) == b'L', 'Missing live park grant')
+    raw = usb_receive(link, key, Msg.INFER_REQ, index, size, timeout=.15)
+    require(len(raw) == size, 'Truncated live request')
+    if not index:
+      hud.observe()
+      reply = hashlib.sha256(raw).digest()
+    else:
+      out = run(np.frombuffer(raw, np.uint8).reshape(spec.warped_shape), replay.neutral(hidden))
+      require(out.shape == (OUTPUTS,) and out.dtype == np.float16 and np.isfinite(out).all(), 'Invalid live output')
+      hidden = out[spec.output_slices['hidden_state']].copy()
+      reply = out.tobytes()
+    usb_send(link, key, Msg.INFER_RESP, index, reply, timeout=.05)
+    transcript.update(raw)
+    transcript.update(reply)
+    if index and (index % 5 == 0 or index == LIVE_FRAMES):
+      hud.observe()
+      require(not hud.faults, 'Vehicle HUD discontinuity')
+  return dict(frames=LIVE_FRAMES, transcript=transcript.hexdigest(), panel=panel_window(hud, cover_end=True))
 
 
 def cpu_child(release, replay, progress, final_gate):
@@ -222,6 +268,22 @@ def cpu_child(release, replay, progress, final_gate):
           'Original NEXO contract mismatch')
   with ExitStack() as stack:
     ref, = cpu_references(stack, original, None, {})
+    if getattr(replay, 'live_threads', 0):
+      from types import SimpleNamespace
+      import numpy as np
+      require(ref.names == ['outputs'] and not ref.fp16_images and spec.warped_shape == (2, 6, 128, 256), 'Live contract changed')
+      bound = comparison_binding(ref, original, len(os.sched_getaffinity(0)), replay.parallel)
+      threads = bound.session.get_session_options().intra_op_num_threads
+      require(threads == replay.live_threads and bound.session.get_providers() == ['CPUExecutionProvider'], 'Live policy changed')
+      runner = SimpleNamespace(run=lambda feeds: {'outputs': bound.run(feeds)[0]})
+      run = usb_runner(spec, runner, None, 'native2', resettable=True)
+      # Warm the new session without borrowing a camera frame. Reset every ring before slot one.
+      warm = run(np.zeros(spec.warped_shape, np.uint8), replay.neutral(np.zeros(512, np.float32)))
+      require(np.isfinite(warm).all(), 'Invalid CPU warmup')
+      with bulk_host(FE_IDS) as link:
+        receipt = live_rows(replay, spec, run, link, progress, final_gate)
+      require(hashlib.sha256(original.read_bytes()).hexdigest() == MODEL, 'Model changed during live sample')
+      return json.dumps(dict(receipt, model=MODEL, threads=threads), allow_nan=False).encode()
     result = cpu_compare(replay, spec, ref, original, progress, final_gate)
     require(hashlib.sha256(original.read_bytes()).hexdigest() == MODEL, 'Model changed during comparison')
     if getattr(replay, 'bulk_key', None):
@@ -251,6 +313,39 @@ def renew(sequence, done):
     answer.extend(chunk)
   require(answer == token, 'Park proof token mismatch')
   require(time.monotonic() < deadline, 'Park proof expired after read')
+
+
+def live_progress(fd, check, gate):
+  # One byte per request. A heartbeat cannot grant a second camera read.
+  start = time.monotonic()
+  deadline = start+60
+  seq = requests = 0
+  data = bytearray()
+  while True:
+    check()
+    require(time.monotonic() < deadline, 'Live worker deadline')
+    ready = select.select([fd], [], [], .025)[0]
+    grant = 0
+    if ready:
+      part = os.read(fd, 4096)
+      if not part:
+        break
+      if requests <= LIVE_FRAMES:
+        require(part == b'B', 'Unexpected live progress')
+        if not requests:
+          deadline = min(start+LIVE_SECONDS-2, time.monotonic()+(LIVE_FRAMES-1)*.05+4)
+        requests += 1
+        grant = 1
+      else:
+        data.extend(part)
+        require(len(data) <= 4096, 'Oversized live report')
+    seq += 1
+    renew(seq, grant)
+    require(time.monotonic() < deadline, 'Live worker deadline')
+    if grant:
+      require(os.write(gate, b'L') == 1, 'Live grant write failed')
+  require(requests == LIVE_FRAMES+1 and data and time.monotonic() < deadline, 'Incomplete live progress')
+  return data
 
 
 def supervised(release, replay, supervisor, check):
@@ -286,6 +381,12 @@ def supervised(release, replay, supervisor, check):
   verified = False
   deadline, seq, status = time.monotonic()+60, 0, None
   try:
+    if getattr(replay, 'live_threads', 0):
+      receipt = live_progress(r, check, grant)
+      _, status = os.waitpid(pid, 0)
+      check()
+      require(status == 0, 'Live worker failed')
+      return receipt
     while True:
       check()
       require(time.monotonic() < deadline, 'Parked worker deadline')
@@ -348,20 +449,27 @@ def bulk_session(iface):
   target = bulk_target(Path('/sys/class/net')/iface/'device', FE_IDS)
   bus, address, _, interface, _, _ = target
   require(interface == 3, 'Unexpected AGNOS interface')
-  if importlib.util.find_spec('usb1') is None or not os.access(f'/dev/bus/usb/{bus:03}/{address:03}', os.R_OK | os.W_OK):
+  if importlib.util.find_spec('usb1') is None:
     os.write(1, b'N')
+    return None
+  if not os.access(f'/dev/bus/usb/{bus:03}/{address:03}', os.R_OK | os.W_OK):
+    os.write(1, b'D')
     return None
   key = os.urandom(32)
   require(os.write(1, b'K'+key) == 33, 'Incomplete private Bulk handshake')
   return key
 
 
-def cpu_host(digest, bulk=False):
+def cpu_host(digest, bulk=False, parallel=False, live_threads=0):
   import shutil
   import stat
   import resource
   import signal
-  signal.alarm(100)
+  if live_threads:
+    require(bulk and type(live_threads) is int and live_threads in (1, 2, 4), 'Invalid live CPU policy')
+    signal.alarm(LIVE_SECONDS)
+  else:
+    signal.alarm(100)
   resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
   os.nice(10)
   os.environ.update(OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', CUDA_VISIBLE_DEVICES='')
@@ -399,12 +507,16 @@ def cpu_host(digest, bulk=False):
     check()
     require(supervisor.available() >= RESIDENT_MIN and shutil.disk_usage(ROOT).free >= supervisor.DISK_MIN, 'Jetson start reserve')
     replay = ParkedReplay(digest)
+    replay.parallel = parallel
+    replay.live_threads = live_threads
     try:
-      replay.receive()
+      if not live_threads:
+        replay.receive()
       require(usb_interface() == iface and supervisor.available() >= RESIDENT_MIN, 'Jetson entry changed')
       if bulk:
         check()
         replay.bulk_key = bulk_session(iface)
+      require(not live_threads or replay.bulk_key, 'Missing live Bulk access')
       result = supervised(release, replay, supervisor, check)
       require(usb_interface() == iface, 'Jetson route changed')
       sys.stdout.buffer.write(b'R'+result)
@@ -441,10 +553,10 @@ from contextlib import ExitStack, contextmanager
   source += '\n'.join(worker_definition(f) for f in (
     require, v.take_research_lock, v.usb_interface, v.cpu_references, v.snapshot, v.BoundCPU, v.panel_history, v.usb_runner,
     v.usb_tag, v.usb_send, v.usb_receive, v.bridge_reply, v.bridge_values, v.recovery_step, v.panel_recovery,
-    HudWindow, panel_window, ParkedReplay, comparison_binding, cpu_compare, cpu_child, renew, supervised, cpu_host))
+    HudWindow, panel_window, ParkedReplay, binding_threads, comparison_binding, cpu_compare, cpu_child, renew, supervised, cpu_host))
   if bulk:
-    source += f'\nFE_IDS={FE_IDS!r}\nJETSON_AI_FD=False\nOUTAGE_MS={v.OUTAGE_MS}\n'
-    source += '\n'.join(worker_definition(f) for f in (bulk_target, bulk_host, bulk_session, bulk_replay))
+    source += f'\nFE_IDS={FE_IDS!r}\nJETSON_AI_FD=False\nOUTAGE_MS={v.OUTAGE_MS}\nLIVE_FRAMES={LIVE_FRAMES}\nLIVE_SECONDS={LIVE_SECONDS}\n'
+    source += '\n'.join(worker_definition(f) for f in (bulk_target, bulk_host, bulk_session, bulk_replay, live_progress, live_rows))
   return source
 
 
@@ -455,8 +567,10 @@ def packed_program(bulk=False):
   return v.bundle_source(worker_program(True) if bulk else worker_program())
 
 
-def worker_source(digest, bulk=False):
+def worker_source(digest, bulk=False, parallel=False):
   require(p.valid_digest(digest), 'Invalid transfer digest')
+  if parallel:
+    return (packed_program(True) if bulk else packed_program()) + f'\ncpu_host({digest!r}, {bulk!r}, True)\n'
   if bulk:
     return packed_program(True) + f'\ncpu_host({digest!r}, True)\n'
   return packed_program() + f'\ncpu_host({digest!r})\n'
@@ -710,7 +824,7 @@ def read_exact(fd, n, check, deadline):
     check()
     left = deadline-time.monotonic()
     require(left > 0, 'Jetson response deadline')
-    if select.select([fd], [], [], min(.03, left))[0]:
+    if select.select([fd], [], [], min(.012, left))[0]:
       part = os.read(fd, n-len(result))
       require(part, 'Truncated Jetson response')
       result.extend(part)
@@ -779,7 +893,6 @@ class BulkTrial:
 
 
 def receive(peer, check, sm, report, bulk=None):
-  from subprocess import TimeoutExpired
   fd = peer.stdout.fileno()
   deadline = time.monotonic()+65
   seq = done = observed = 0
@@ -789,9 +902,10 @@ def receive(peer, check, sm, report, bulk=None):
   seen_gate = False
   if bulk is not None:
     selection = read_exact(fd, 1, check, deadline)
-    require(selection in (b'N', b'K'), 'Missing Bulk selection')
-    if selection == b'N':
-      bulk.row['status'] = 'host_access_or_usb1_missing'
+    require(selection in (b'N', b'D', b'K'), 'Missing Bulk selection')
+    bulk.row['host_access_checked'] = selection != b'N'
+    if selection != b'K':
+      bulk.row['status'] = 'host_usb1_missing' if selection == b'N' else 'host_usbfs_access_denied'
       bulk = None
     else:
       bulk.key = bytes(read_exact(fd, 32, check, deadline))
@@ -813,7 +927,8 @@ def receive(peer, check, sm, report, bulk=None):
       if len(relay) == size:
         result = relay[:2*ROW_BYTES]
         receipt = json.loads(relay[2*ROW_BYTES:], object_pairs_hook=receipt_fields)
-        checkpoint = report['cpu_checkpoint'] = dict(cpu_frames=done, parallel_model_frame=observed or None)
+        checkpoint = report['cpu_checkpoint'] = dict(cpu_frames=done, parallel_model_frame=observed or None,
+                                                      parallel_requested=report.get('parallel_requested', False))
         verify(checkpoint, result, receipt, bulk.digest)
         require(receipt.get('bulk_window') is None, 'Premature Bulk evidence')
         checkpoint['cpu_hud'] = hud_writes(receipt['panel_window'])
@@ -855,6 +970,13 @@ def receive(peer, check, sm, report, bulk=None):
   report.update(park_checks=seq, cpu_frames=done, parallel_model_frame=observed or None)
   if bulk is None:
     result = read_exact(fd, 2*ROW_BYTES, check, deadline)
+  parsed = finish_peer(peer, check, deadline)
+  return result, parsed if bulk is None else dict(receipt, bulk_window=parsed)
+
+
+def finish_peer(peer, check, deadline):
+  from subprocess import TimeoutExpired
+  fd = peer.stdout.fileno()
   info = bytearray()
   while True:
     check()
@@ -880,17 +1002,17 @@ def receive(peer, check, sm, report, bulk=None):
   check()
   require(time.monotonic() < stop, 'CPU receipt deadline')
   require(status == 0 and info, 'Jetson CPU audit failed')
-  parsed = json.loads(info, object_pairs_hook=receipt_fields)
-  return result, parsed if bulk is None else dict(receipt, bulk_window=parsed)
+  return json.loads(info, object_pairs_hook=receipt_fields)
 
 
-def verify_cpu_recovery(row, reference):
+def verify_cpu_recovery(row, reference, parallel=False):
   require(isinstance(row, dict) and row.get('input_path') == 'verified_native_uint8_bound'
           and type(row.get('fresh_steps')) is int and row['fresh_steps'] == 7*3, 'Missing bound CPU recovery evidence')
   count = p.verify_parked_recovery(row, reference)
   cpus = row.get('binding_cpus')
-  require(type(cpus) is int and cpus > 0 and row.get('binding_spin_disabled') is (cpus == 1)
-          and type(row.get('binding_threads')) is int and row['binding_threads'] == min(cpus, 2)
+  threads = binding_threads(cpus, parallel)
+  require(row.get('binding_spin_disabled') is (threads != 2)
+          and type(row.get('binding_threads')) is int and row['binding_threads'] == threads
           and cpus == row.get('available_cpus'), 'Inconsistent CPU binding policy')
   timings = row.get('inference_ms')
   require(type(row.get('available_cpus')) is int and row['available_cpus'] > 0
@@ -934,7 +1056,14 @@ def verify(report, result, info, digest):
   report.update(cpu_comparison=comparison, compared_values=expected.size, recovery=info['recovery'])
   require(comparison['different_values'] == 0, 'CPU output drift')
   report['cpu_bit_exact'] = True
-  report['verified_recovery_cases'] = verify_cpu_recovery(info['recovery'], [row.tobytes() for row in expected[:4]])
+  parallel = report.get('parallel_requested', False)
+  if parallel or 'bound_ns' in info:
+    calls = info.get('bound_ns')
+    require(isinstance(calls, list) and len(calls) == COUNT and all(type(t) is int and 0 < t < 60_000_000_000 for t in calls),
+            'Missing per-frame CPU time')
+    report['bound_cpu_ms'] = dict(first=calls[0]/1e6, mean=sum(calls)/COUNT/1e6, maximum=max(calls)/1e6,
+                                  over_50ms=sum(t > 50_000_000 for t in calls))
+  report['verified_recovery_cases'] = verify_cpu_recovery(info['recovery'], [row.tobytes() for row in expected[:4]], parallel)
   report['isolated_recovery_verified'] = True
   require(report.get('parallel_model_frame') and report['cpu_frames'] == COUNT, 'No concurrent local model frame observed')
   report['local_model_overlap_observed'] = True
@@ -1000,7 +1129,7 @@ def task_sample(task):
 
 
 @contextmanager
-def preflight_cpu(report, sm):
+def preflight_cpu(report, sm, *, upload=False):
   # An idle monitor awaiting SSH and a runnable but unscheduled camera are
   # different. Sample at the two boundaries only, never on every park poll.
   tasks = {'monitor': Path('/proc/thread-self')}
@@ -1014,11 +1143,12 @@ def preflight_cpu(report, sm):
     if getattr(peer, 'pid', None):
       tasks['ssh'] = Path('/proc')/str(peer.pid)
       initial['ssh'] = task_sample(tasks['ssh'])
-      report['ssh_launched_ms'] = round((time.monotonic_ns()-start)/1e6, 3)
+      if not upload:
+        report['ssh_launched_ms'] = round((time.monotonic_ns()-start)/1e6, 3)
   try:
     yield launched
   finally:
-    rows = report['preflight_cpu'] = {}
+    rows = report['upload_cpu' if upload else 'preflight_cpu'] = {}
     for name, path in tasks.items():
       a, b = initial[name], task_sample(path)
       rows[name] = None
@@ -1106,15 +1236,157 @@ def parked_mapping(report):
   try:
     ids = v.bulk_gadget()
     if ids is None:
-      row['status'] = 'no_dedicated_function'
+      row.update(status='no_dedicated_function', usb0_present=True, host_access_checked=False,
+                 reason='active_g1_missing_ffs_nexo_ai')
       return None
     require(ids == FE_IDS, 'Unrecognized USB composite')
+    row['owner_proof_required'] = True
     owner = v.agnos_owner_proof(3)
   except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
-    row.update(status='mapping_unverified', reason=type(exc).__name__)
+    row.update(status='mapping_unverified', reason=type(exc).__name__, host_access_checked=False,
+               failed_at='agnos_owner_proof' if row.get('owner_proof_required') else 'active_g1')
     return None
   row['status'] = 'mapped_only'
   return owner
+
+
+def live_blockers(report):
+  bulk = report['bulk']
+  reasons = []
+  if not (report.get('cpu_bit_exact') and report.get('compared_values') == COUNT*OUTPUTS
+          and report.get('isolated_recovery_verified') and report.get('verified_recovery_cases') == 7
+          and report.get('local_model_overlap_observed')):
+    reasons.append('reference_or_recovery')
+  if bulk['status'] != 'replayed' or not (bulk.get('cpu_replay_20hz') and bulk.get('bit_exact')):
+    reasons.append('bulk_'+bulk['status'])
+  if not report.get('cpu_hud', {}).get('writes_20fps'):
+    reasons.append('vehicle_hud_below_target_or_incomplete')
+  if not bulk.get('simultaneous_sample'):
+    reasons.append('no_joint_bulk_hud_window')
+  return reasons
+
+
+def live_verdict(row, receipt, digest, threads):
+  require(type(receipt.get('frames')) is int and receipt['frames'] == row['frames'] == row['aligned'] == LIVE_FRAMES
+          and receipt.get('model') == MODEL and type(receipt.get('threads')) is int and receipt['threads'] == threads
+          and receipt.get('transcript') == digest, 'Live receipt mismatch')
+  span = row['camera_span_ns']
+  require(abs(span-(LIVE_FRAMES-1)*50_000_000) < 50_000_000 and 0 < row['max_eof_to_reply_ns'] <= 50_000_000,
+          'Incomplete live cadence')
+  panel = receipt['panel']
+  row['hud'] = hud_writes(panel)
+  require(row['hud']['writes_20fps'] and panel['samples'] >= LIVE_FRAMES//5+2 and panel['updates'] >= 360
+          and panel['writes'] >= LIVE_FRAMES and panel['measured_s'] >= span/1e9, 'Incomplete vehicle HUD coverage')
+
+
+def live_frames(peer, check, sm, trial, streams, layout, indices, image, row, threads, deadline):
+  fd = peer.stdout.fileno()
+  require(read_exact(fd, 1, check, deadline) == b'K', 'Live Bulk unavailable')
+  key = bytes(read_exact(fd, 32, check, deadline))
+  seq = index = 0
+  transcript = hashlib.sha256()
+  previous, models, stamps = [None, None], set(), []
+  def guard(wait=0):
+    check(wait)
+    model = sm['modelV2']
+    models.add((model.frameId, model.frameIdExtra, model.timestampEof))
+    require(time.monotonic() < deadline, 'Live sample expired')
+  with v.bulk_io(FE_IDS, key) as exchange:
+    while True:
+      marker = read_exact(fd, 1, guard, deadline)
+      if marker == b'R':
+        require(index == LIVE_FRAMES+1, 'Early live completion')
+        break
+      require(marker == b'P', 'Unexpected live response')
+      token = read_exact(fd, 5, guard, deadline)
+      grant = token[4]
+      require(token[:4] == seq.to_bytes(4, 'little') and grant in (0, 1) and (seq or not grant)
+              and (not grant or index <= LIVE_FRAMES), 'Invalid live sequence')
+      guard()
+      require(os.write(peer.stdin.fileno(), token[:4]) == 4, 'Live renewal failed')
+      seq += 1
+      if not grant:
+        continue
+      trial.confirm_mapping()
+      if not index:
+        # Discard the pair queued during model setup, before starting the measured series.
+        p.pair(streams, guard, poll_model=True)
+        raw = os.urandom(32)
+        guard()
+        reply = exchange(0, raw, time.perf_counter_ns()+50_000_000)
+        require(reply == hashlib.sha256(raw).digest(), 'Live Bulk challenge failed')
+        row['status'] = 'streaming'
+      else:
+        row['attempt'] = index
+        views = p.pair(streams, guard, poll_model=True)
+        p.copy_pair(views, streams, layout, previous, image, indices, index)
+        stamps.append((views[0][1], views[1][1], views[0][3]))
+        # Use the older camera EOF, including projection, scheduling, USB and verification.
+        eof = min(views[0][3], views[1][3])
+        del views
+        if index == 1:
+          first = eof
+        row['camera_span_ns'] = eof-first
+        raw = memoryview(image).cast('B')
+        guard()
+        now = time.monotonic_ns()
+        remaining = min(eof+50_000_000, first+index*50_000_000)-now
+        row['last_before_send_ns'] = now-eof
+        require(remaining > 0, 'Late live request')
+        try:
+          reply = exchange(index, raw, time.perf_counter_ns()+remaining)
+        finally:
+          row['last_stage'] = exchange.stage
+          row['last_eof_to_reply_ns'] = time.monotonic_ns()-eof
+        require(len(reply) == 2*OUTPUTS and np.isfinite(np.frombuffer(reply, '<f2')).all(), 'Invalid live reply')
+      transcript.update(raw)
+      transcript.update(reply)
+      if index:
+        elapsed = time.monotonic_ns()-eof
+        row['max_eof_to_reply_ns'] = max(row.get('max_eof_to_reply_ns', 0), elapsed)
+        require(0 < elapsed <= 50_000_000 and row['camera_span_ns']+elapsed <= index*50_000_000, 'Late live reply')
+        row['frames'] = index
+        if index % 600 == 0:
+          print(f'P단 실시간 USB {index}/{LIVE_FRAMES}', flush=True)
+      index += 1
+      guard()
+  trial.confirm_mapping()
+  end = min(deadline, time.monotonic()+.2)
+  while stamps[-1] not in models and time.monotonic() < end:
+    guard(10)
+  row['aligned'] = sum(stamp in models for stamp in stamps)
+  receipt = finish_peer(peer, guard, deadline)
+  live_verdict(row, receipt, transcript.hexdigest(), threads)
+
+
+def live_sample(report, params, sm, trial, check, args, pool):
+  row = report['live'] = dict(status='blocked', frames=0, required=LIVE_FRAMES, blockers=live_blockers(report),
+                              live_outputs_compared=False, joint_verified=False)
+  if row['blockers']:
+    print('실시간 9,001프레임 검사 보류. 충족하지 못한 조건을 live.blockers에 기록했습니다.', flush=True)
+    return
+  report['phase'] = 'live_camera_bulk'
+  print('24쌍 동시 검사 통과. P단 실시간 9,001프레임 검사를 시작합니다. 시동과 주차 브레이크를 유지해 주세요.', flush=True)
+  row['status'] = 'preparing'
+  trial.confirm_mapping()
+  check()
+  streams = p.connect_cameras(params)
+  layout = p.camera_layout(streams)
+  indices = projection_indices(layout, p.geometry(params, sm, streams), check)
+  threads = report['recovery']['binding_threads']
+  source = packed_program(True)+f'\ncpu_host({trial.digest!r}, True, {report["parallel_requested"]!r}, {threads})\n'
+  command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
+  guarded_read(report, 'live_route', check, probe.require_usb_route, 'usb0', pool=pool)
+  image = np.empty((2, PIXELS//2), dtype=np.uint8)
+  try:
+    check()
+    deadline = time.monotonic()+LIVE_SECONDS
+    with probe.child(command) as peer:
+      live_frames(peer, check, sm, trial, streams, layout, indices, image, row, threads, deadline)
+    trial.confirm_mapping()
+    row['status'] = 'awaiting_final_checks'
+  finally:
+    image.fill(0)
 
 
 def run(report, params, sm):
@@ -1176,7 +1448,10 @@ def run_session(report, params, sm, pool):
         with timed_step(report, 'bind_digest'):
           digest = hasher.hexdigest()
           trial = BulkTrial(report, owner, batch, stack, digest) if owner else None
-          source = worker_source(digest, True) if trial else worker_source(digest)
+          if report.get('parallel_requested'):
+            source = worker_source(digest, bool(trial), True)
+          else:
+            source = worker_source(digest, True) if trial else worker_source(digest)
           command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
           report['worker_command_bytes'] = len(command[-1].encode())
         guarded_read(report, 'connect_route', transfer_check, probe.require_usb_route, 'usb0', pool=pool)
@@ -1191,16 +1466,18 @@ def run_session(report, params, sm, pool):
           report['jetson_ready'] = True
       report['phase'] = 'upload'
       guarded_read(report, 'upload_route', transfer_check, probe.require_usb_route, 'usb0', pool=pool)
-      with timed_step(report, 'upload'):
+      with timed_step(report, 'upload'), preflight_cpu(report, sm, upload=True) as sample:
+        sample(peer)
         require(management_selector() == selector, 'Management target changed')
-        p.upload(peer.stdin.fileno(), batch, transfer_check)
+        report['upload_pipe'] = {}
+        p.upload(peer.stdin.fileno(), batch, transfer_check, stats=report['upload_pipe'])
         report['upload_complete'] = True
       report['phase'] = 'parked_cpu'
       with timed_step(report, 'cpu_and_recovery'):
         if trial:
           result, info = receive(peer, transfer_check, sm, report, trial)
         else:
-          result, info = receive(peer, check, sm, report)
+          result, info = receive(peer, transfer_check, sm, report)
     report['phase'] = 'verify'
     require(batch_digest(batch, check) == digest, 'Camera batch changed')
     verify(report, result, info, digest)
@@ -1208,16 +1485,28 @@ def run_session(report, params, sm, pool):
     report.pop('cpu_checkpoint', None)
   finally:
     np.frombuffer(batch, np.uint8).fill(0)
-  report['phase'] = 'final_checks'
-  p.vehicle(params)
-  require(guarded_read(report, 'final_model', check, p.sha256_file, p.NATIVE_MODEL, pool=pool)[0] == v.MODEL, 'Local model changed')
-  after = guarded_read(report, 'final_ncm', check, p.ncm_baseline, pool=pool)
-  kept = report['ncm'] = v.home_preservation(before, after)
-  require(kept['same_usb0'] and kept['same_listener'], 'USB or port 7000 changed')
-  p.verify_peers([*peers, check()], link)
+  def boundaries(name):
+    report['phase'] = 'final_checks'
+    p.vehicle(params)
+    require(guarded_read(report, name+'_model', check, p.sha256_file, p.NATIVE_MODEL, pool=pool)[0] == v.MODEL, 'Local model changed')
+    after = guarded_read(report, name+'_ncm', check, p.ncm_baseline, pool=pool)
+    kept = report['ncm'] = v.home_preservation(before, after)
+    require(kept['same_usb0'] and kept['same_listener'], 'USB or port 7000 changed')
+    p.verify_peers([*peers, check()], link)
+  if report.get('live_requested'):
+    if not live_blockers(report):
+      boundaries('before_live')
+    live_sample(report, params, sm, trial, transfer_check, args, pool)
+  boundaries('final')
   report.update(status='parked_cpu_passed', phase='complete')
   if report.get('request_bulk') and not report['bulk']['simultaneous_sample']:
     report['status'] = 'parked_cpu_passed_bulk_unverified'
+  if report.get('live_requested'):
+    if report['live']['status'] == 'awaiting_final_checks':
+      report['live'].update(status='passed', joint_verified=True)
+      report.update(status='parked_live_sample_passed', live_inference_measured=True)
+    elif report['status'] == 'parked_cpu_passed':
+      report['status'] = 'parked_cpu_passed_live_unverified'
 
 
 def main():
@@ -1225,8 +1514,13 @@ def main():
   parser.add_argument('--parked-fe-no-research', action='store_true', required=True)
   parser.add_argument('--allow-parked-camera-cpu-to-jetson', action='store_true', required=True)
   parser.add_argument('--check-existing-bulk', action='store_true', help='Only an already mapped, unprivileged FE interface')
+  parser.add_argument('--compare-four-threads', action='store_true', help='Try four bound CPU threads on six or more CPUs')
+  parser.add_argument('--live-bulk-9001', action='store_true', help='Allow 9001 additional live pairs only after joint P24 proof')
   args = parser.parse_args()
+  if args.live_bulk_9001 and not args.check_existing_bulk:
+    parser.error('--live-bulk-9001 requires --check-existing-bulk')
   report = dict(status='aborted', phase='preflight', model_sha256=v.MODEL, policy='neutral_lhd_reset',
+                parallel_requested=args.compare_four_threads, live_requested=args.live_bulk_9001,
                 request_bulk=args.check_existing_bulk, live_inference_measured=False, physical_hud_verified=False,
                 transport='ssh_over_usb_ncm', cpu_bit_exact=False, isolated_recovery_verified=False,
                 local_model_overlap_observed=False, qcom_output_compared=False, gpu_inference_measured=False,
@@ -1243,7 +1537,7 @@ def main():
   except (Exception, KeyboardInterrupt) as exc:
     report.update(v.failure(exc, report['phase']))
   print(json.dumps(report, indent=2, allow_nan=False))
-  return 0 if report['status'] == 'parked_cpu_passed' else 1
+  return 0 if report['status'] in ('parked_cpu_passed', 'parked_live_sample_passed') else 1
 
 
 if __name__ == '__main__':

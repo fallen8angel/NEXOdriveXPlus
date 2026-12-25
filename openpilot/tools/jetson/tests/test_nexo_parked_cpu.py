@@ -600,7 +600,8 @@ def test_no_further_transfer_or_buffer_retention_on_veto(monkeypatch, fault):
     calls.append('ready')
     check()
     return b'ready\n'
-  def upload(fd, data, check):
+  def upload(fd, data, check, *, stats):
+    assert stats == {}
     for n in ('write0', 'write1'):
       calls.append(n)
       check()

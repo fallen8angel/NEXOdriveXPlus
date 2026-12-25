@@ -543,6 +543,31 @@ def pair(streams, check, *, poll_model=False, waits=None, index=None):
   return a, b
 
 
+def copy_pair(views, streams, layout, previous, dst, indices, i):
+  for j, (buf, fid, sof, eof) in enumerate(views[:layout[3]]):
+    c = streams[j][0]
+    require((buf.width, buf.height, buf.stride, buf.uv_offset, len(buf.data)) ==
+            (c.width, c.height, c.stride, c.uv_offset, c.buffer_len), 'Camera layout changed')
+    require(0 < sof <= eof and 0 <= time.monotonic_ns()-eof < 150_000_000, 'Stale camera buffer')
+    if previous[j] is not None:
+      old, stamp = previous[j]
+      require(fid == old+1 and 25_000_000 < sof-stamp < 75_000_000, f'Camera discontinuity at {i}')
+    previous[j] = (fid, sof)
+    require(buf.frame_id == fid, 'Camera buffer replaced')
+    source = np.frombuffer(buf.data, np.uint8)
+    if indices is None:
+      dst[j] = source
+    else:
+      # Checked indices, gathered while VisionIPC still owns this frame.
+      # Never retain the source across recv or send a partial projection.
+      np.take(source, indices[j], out=dst[j], mode='clip')
+    del source
+    require(buf.frame_id == fid, 'Camera buffer changed during copy')
+  if indices is not None:
+    now = time.monotonic_ns()
+    require(all(0 <= now-view[3] < 150_000_000 for view in views), 'Camera pair expired during projection')
+
+
 def collect(streams, layout, check, raw, stamps=None, *, indices=None, digest=None, waits=None):
   previous = [None, None]
   start = time.monotonic()
@@ -555,28 +580,7 @@ def collect(streams, layout, check, raw, stamps=None, *, indices=None, digest=No
     views = pair(streams, check, poll_model=indices is not None, waits=waits, index=i)
     check()
     copy_start = time.perf_counter_ns()
-    for j, (buf, fid, sof, eof) in enumerate(views[:layout[3]]):
-      c = streams[j][0]
-      require((buf.width, buf.height, buf.stride, buf.uv_offset, len(buf.data)) ==
-              (c.width, c.height, c.stride, c.uv_offset, c.buffer_len), 'Camera layout changed')
-      require(0 < sof <= eof and 0 <= time.monotonic_ns()-eof < 150_000_000, 'Stale camera buffer')
-      if previous[j] is not None:
-        old, stamp = previous[j]
-        require(fid == old+1 and 25_000_000 < sof-stamp < 75_000_000, f'Camera discontinuity at {i}')
-      previous[j] = (fid, sof)
-      require(buf.frame_id == fid, 'Camera buffer replaced')
-      source = np.frombuffer(buf.data, np.uint8)
-      if indices is None:
-        dst[j] = source
-      else:
-        # Checked indices, gathered while VisionIPC still owns this frame.
-        # Never retain the source across recv or send a partial projection.
-        np.take(source, indices[j], out=dst[j], mode='clip')
-      del source
-      require(buf.frame_id == fid, 'Camera buffer changed during copy')
-    if indices is not None:
-      now = time.monotonic_ns()
-      require(all(0 <= now-view[3] < 150_000_000 for view in views), 'Camera pair expired during projection')
+    copy_pair(views, streams, layout, previous, dst, indices, i)
     max_copy_ns = max(max_copy_ns, time.perf_counter_ns()-copy_start)
     if digest is not None:
       # Only the owned, validated pair, in wire order. Never hash VisionIPC memory.
@@ -1185,18 +1189,30 @@ def local_checked(ctx, raw, layout, transforms, batch, check):
     child.close()
 
 
-def upload(fd, data, guard):
+def upload(fd, data, guard, *, stats=None):
   end = time.monotonic()+18
   view = memoryview(data).cast('B')
   require(len(view) > 0, 'Empty camera upload')
   os.set_blocking(fd, False)
   offset = 0
+  if stats is not None:
+    stats.update(polls=0, not_writable=0, writes=0, bytes=0, max_poll_ns=0, max_guard_ns=0, max_write_ns=0)
   while offset < len(view):
     remaining = end - time.monotonic()
     require(remaining > 0, 'Upload deadline')
-    writable = select.select([], [fd], [], min(.05, remaining))[1]
+    # Keep sampling the local model even when SSH backpressure fills the pipe.
+    # This is a poll slice, never a new transfer budget.
+    before = time.monotonic_ns() if stats is not None else None
+    writable = select.select([], [fd], [], min(.012, remaining))[1]
+    if stats is not None:
+      ready = time.monotonic_ns()
+      stats['polls'] += 1
+      stats['not_writable'] += not writable
+      stats['max_poll_ns'] = max(stats['max_poll_ns'], ready-before)
     # A blocked pipe may become writable after ignition returns or the deadline passes.
     guard()
+    if stats is not None:
+      stats['max_guard_ns'] = max(stats['max_guard_ns'], time.monotonic_ns()-ready)
     require(time.monotonic() < end, 'Upload deadline')
     if writable:
       try:
@@ -1206,6 +1222,10 @@ def upload(fd, data, guard):
         continue
       require(n > 0, 'Stopped camera transfer')
       offset += n
+      if stats is not None:
+        stats['writes'] += 1
+        stats['bytes'] = offset
+        stats['max_write_ns'] = max(stats['max_write_ns'], time.monotonic_ns()-started)
   guard()
   require(time.monotonic() < end, 'Late camera transfer')
   return started

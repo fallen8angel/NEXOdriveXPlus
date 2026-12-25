@@ -256,6 +256,7 @@ def test_partial_upload_and_loss(monkeypatch):
 def test_upload_rechecks_after_writable_wait(monkeypatch, fault):
   elapsed = [0.]
   def select(*args):
+    assert 0 < args[-1] <= .012
     elapsed[0] = 18 if fault == 'deadline' else .05
     return [], [5], []
   def guard():
