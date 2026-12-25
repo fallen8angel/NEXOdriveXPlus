@@ -424,3 +424,127 @@ def test_owner_and_broker_startup_order(tmp_path, inputs, fault):
     with pytest.raises(ValueError, match='executable|bin link|account|adbd startup|broker instance'):
       stage(no_exec='usr/bin/umount' if fault == 'no_exec' else None, overlays=True)
     assert not (tmp_path/'pair').exists()
+
+
+@pytest.mark.parametrize('fault', [None, 'script', 'docker', 'meta', 'host', 'same_tree', 'jetson_in_tree', 'uid'])
+def test_native_builder_joins_at_export_without_running_or_editing_stock(tmp_path, inputs, monkeypatch, fault):
+  import subprocess
+  tree = tmp_path/'build-tree'
+  tree.mkdir()
+  source = ('#!/bin/bash\nset -e\nDIR="$(cd .)"\nROOTFS_DIR="$BUILD_DIR/agnos-rootfs"\n'+pair.EXPORT+'\n'+pair.UNPACK+'\n').encode()
+  for name, key, blob, case in [('build_system.sh', 'AGNOS_SCRIPT', source, 'script'),
+                                ('Dockerfile.agnos', 'AGNOS_DOCKER', b'agnos', 'docker'),
+                                ('Dockerfile.builder', 'AGNOS_META', b'meta', 'meta')]:
+    monkeypatch.setattr(pair, key, hashlib.sha256(blob).hexdigest())
+    (tree/name).write_bytes(blob+(b'!' if case == fault else b''))
+  host = (tree if fault == 'jetson_in_tree' else tmp_path)/"approved host's.tar"
+  if fault == 'host':
+    del inputs[1]['etc/nv_tegra_release']
+  with tarfile.open(host, 'x') as out:
+    stock_members(out, inputs[1])
+  target = (tree if fault == 'same_tree' else tmp_path)/'result'
+  if fault:
+    with pytest.raises(ValueError):
+      pair.prepare_builder(tree, host, UID+1 if fault == 'uid' else UID, target)
+    assert not target.exists()
+    return
+  pair.prepare_builder(tree, host, UID, target)
+  result = target/'build-p24.sh'
+  subprocess.run(['bash', '-n', result], check=True)
+  raw = result.read_text()
+  assert raw.index(pair.EXPORT) < raw.index('--output') < raw.index('--verify-built') < raw.index('tar -xf -')
+  assert pair.UNPACK not in raw and '< "$PAIR/comma.tar"' in raw and 'jetson.tar' in raw
+  assert 'exec_as_root readlink' in raw and 'exec_as_root sha256sum' in raw
+  assert not (target/'pair').exists() and (tree/'build_system.sh').read_bytes() == source
+  assert len(list(tree.iterdir())) == 3 and hashlib.sha256(host.read_bytes()).hexdigest() in raw
+  with pytest.raises(ValueError):
+    pair.prepare_builder(tree, host, UID, target)
+
+
+def test_missing_boot_pair_never_falls_back_to_camera_or_ssh(monkeypatch):
+  before = dict(usb0_ifindex=11, carrier=True, port7000_listeners=[76042])
+  monkeypatch.setattr(cpu.p, 'ncm_baseline', lambda: before)
+  monkeypatch.setattr(cpu.p, 'shutdown_link', lambda *args: None)
+  monkeypatch.setattr(cpu.v, 'bulk_gadget', lambda: None)
+  monkeypatch.setattr(cpu.v, 'agnos_profile', dict)
+  monkeypatch.setattr(cpu, 'stock_startup', dict)
+  monkeypatch.setattr(cpu, 'prebind_snapshot', dict)
+  monkeypatch.setattr(cpu, 'image_files', lambda *a, **kw: dict.fromkeys(('unit', 'program', 'wants', 'opt_in'), 'missing'))
+  monkeypatch.setattr(cpu.probe, 'child', lambda *a: pytest.fail('SSH started'))
+  monkeypatch.setattr(cpu.p, 'capture', lambda *a, **kw: pytest.fail('unexpected capture'))
+  report = dict(boot_first=True, request_bulk=True, restricted=True)
+  with pytest.raises(ValueError, match='boot owner'):
+    cpu.run_session(report, None, None, None)
+  assert report['phase'] == 'boot_pair' and not report['ssh_started'] and not report['boot_check']['host_checked']
+  assert 'capture' not in report and 'live' not in report
+
+
+@pytest.mark.parametrize('fault', [None, 'unit', 'socket', 'uid', 'ambiguous', 'usb1', 'wrong_interface', 'owner',
+                                   'ncm', 'listener', 'route', 'veto', 'truncated'])
+def test_pre_capture_host_check_does_not_grant_bulk(monkeypatch, fault):
+  from contextlib import nullcontext
+  import io
+  import json
+  import os
+  before = dict(usb0_ifindex=11, carrier=True, port7000_listeners=[76042])
+  after = dict(before)
+  owner = dict(scope='fe_parked_transport_v1', pid=72)
+  report = dict(ncm_start=before, bulk=dict(boot_observed=True, image=dict.fromkeys(('program', 'opt_in', 'unit', 'wants'), 'present')))
+  cpu.boot_first(report, owner)
+  row = dict(status='observed', usb1=True, ai3_state='present', ai3_socket=True, superspeed=True, worker_uid=UID,
+             image=dict.fromkeys(('program', 'unit', 'wants', 'broker'), 'present'), ai_interfaces=1, interface3=True)
+  if fault == 'unit':
+    row['image']['unit'] = 'unexpected'
+  if fault == 'socket':
+    row['ai3_socket'] = False
+  if fault == 'uid':
+    row['worker_uid'] = 0
+  if fault == 'ambiguous':
+    row['ai_interfaces'] = True
+  if fault == 'usb1':
+    row['usb1'] = False
+  if fault == 'wrong_interface':
+    row['interface3'] = False
+  if fault == 'listener':
+    after['port7000_listeners'] = [76043]
+  if fault == 'ncm':
+    after['usb0_ifindex'] = 12
+  calls = []
+  def route(iface):
+    assert iface == 'usb0'
+    if fault == 'route':
+      raise ValueError('route lost')
+  def check(*args):
+    if calls and fault == 'veto':
+      raise ValueError('veto')
+  monkeypatch.setattr(cpu.probe, 'require_usb_route', route)
+  monkeypatch.setattr(cpu.v, 'home_ncm_snapshot', lambda: after if calls else before)
+  monkeypatch.setattr(cpu, 'parked_mapping', lambda r: dict(owner, pid=73) if fault == 'owner' else owner)
+  src = cpu.boot_host_source()
+  compile(src, '<boot>', 'exec')
+  assert all(x not in src for x in ('send_ai_fd', 'parked_fd', 'cpu_host', 'sudo', 'socket.connect', 'sys.stdin'))
+  r, w = os.pipe()
+  with os.fdopen(r, 'rb') as stream, cpu.local_reads() as pool:
+    with os.fdopen(w, 'wb') as out:
+      out.write(b'{' if fault == 'truncated' else json.dumps(row).encode())
+    def child(argv):
+      assert argv[0] == 'mock' and fault != 'route'
+      calls.append('inventory')
+      return nullcontext(NS(stdin=io.BytesIO(), stdout=stream, wait=lambda timeout: 0))
+    monkeypatch.setattr(cpu.probe, 'child', child)
+    with pytest.raises(ValueError) if fault else nullcontext():
+      cpu.boot_peer(report, owner, ['mock'], check, pool)
+  assert report['boot_check']['ready'] is (fault is None)
+  assert 'host_usb' not in report and 'ai3_replay_verified' not in report['bulk']
+
+
+def test_committed_launcher_pins_only_the_boot_first_trial():
+  import subprocess
+  folder = Path(cpu.__file__).parent
+  script = folder/'parked_check.sh'
+  subprocess.run(['bash', '-n', script], check=True)
+  contents = script.read_text()
+  digest = hashlib.sha256(b''.join((folder/f).read_bytes() for f in ('parked_cpu.py', 'parked_shadow.py', 'level5.py')))
+  assert 'pin='+digest.hexdigest()+'\n' in contents
+  assert all(flag in contents for flag in ('--require-boot-pair', '--use-parked-ai3', '--check-existing-bulk', '--live-bulk-9001'))
+  assert all(cmd not in contents for cmd in ('sudo', 'systemctl', 'chmod', 'reboot', 'set_adb', 'git checkout'))

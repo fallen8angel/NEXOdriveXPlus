@@ -3,8 +3,11 @@ import argparse
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
+import re
+import shlex
 import shutil
 import stat
+import sys
 import tarfile
 import tempfile
 
@@ -184,10 +187,14 @@ def compose(source, destination, uid):
   require(total == count+len(files), 'Invalid boot append')
 
 
-def check_inputs(comma, jetson, uid):
+def check_host(uid):
   require(os.geteuid() != 0 and not Path('/data/openpilot').exists() and not Path('/etc/nv_tegra_release').exists(),
           'Unprivileged offline development host required')
   require(type(uid) is int and 1000 <= uid < 65534, 'Approved Jetson worker UID required')
+
+
+def check_inputs(comma, jetson, uid):
+  check_host(uid)
   require(all(p.suffix == '.tar' and p.is_file() and not p.is_symlink() for p in (comma, jetson))
           and not comma.samefile(jetson), 'Separate uncompressed rootfs archives required')
 
@@ -226,9 +233,83 @@ def build_pair(comma, jetson, uid, output, *, overlays=False):
     result.rename(output)
 
 
+AGNOS_SCRIPT = '9750acb35f575688656698cb982c4b10098f5407996184d962de2299fc1a8025'
+AGNOS_DOCKER = '1ce44124f8a9a3eb512a87868a18701adb64875757c7fb08d4de7386512acc48'
+AGNOS_META = '51476843f0ad2d5c030453294de94bd8b5b148f412f52612b5b4910388830983'
+EXPORT = 'docker container export -o $BUILD_DIR/filesystem.tar $CONTAINER_ID'
+UNPACK = 'exec_as_root tar -xf $BUILD_DIR/filesystem.tar -C $ROOTFS_DIR > /dev/null'
+
+
+def prepare_builder(tree, jetson, uid, output):
+  """Generate (never run) a separate build entry for a dedicated AGNOS 18.4 development tree."""
+  check_host(uid)
+  require(not os.path.lexists(output) and output.parent.is_dir(), 'Fresh build directory required')
+  require(jetson.suffix == '.tar' and jetson.is_file() and not jetson.is_symlink(), 'Jetson rootfs archive required')
+  tree, jetson, output = tree.resolve(strict=True), jetson.resolve(strict=True), output.resolve()
+  # The pinned builder passes its directory to Docker as a build context
+  # and uses unquoted paths. Never put the Jetson archive or pair inside it.
+  require(re.fullmatch(r'/[A-Za-z0-9_./-]+', str(tree)) and tree != Path('/')
+          and not jetson.is_relative_to(tree) and not output.is_relative_to(tree), 'Separate private development paths required')
+  script = tree/'build_system.sh'
+  docker = tree/'Dockerfile.agnos'
+  meta = tree/'Dockerfile.builder'
+  data = script.read_bytes()
+  require(not meta.is_symlink() and hashlib.sha256(meta.read_bytes()).hexdigest() == AGNOS_META
+          and not script.is_symlink() and not docker.is_symlink() and hashlib.sha256(data).hexdigest() == AGNOS_SCRIPT
+          and hashlib.sha256(docker.read_bytes()).hexdigest() == AGNOS_DOCKER, 'Unrecognized AGNOS builder')
+  inspect_tar(jetson, uid, image.assets(uid), built=False)
+  entry = f'import sys; sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r}); from openpilot.tools.nexo_usb.parked_pair import main; main()'
+  command = shlex.join([sys.executable, '-I', '-S', '-B', '-c', entry, '--jetson-research-uid', str(uid)])
+  with jetson.open('rb') as src:
+    approved = hashlib.file_digest(src, 'sha256').hexdigest()
+  source = data.decode()
+  start, stop = source.index('DIR="$(cd '), source.index('ROOTFS_DIR=')
+  # Reuse stock image construction. Only the Comma tar enters its existing
+  # extraction container, through stdin. No OS mount or service in this tool.
+  preamble = f'''test "$(id -u)" != 0 && test ! -e /data/openpilot && test ! -e /etc/nv_tegra_release || exit 1
+DIR={shlex.quote(str(tree))}
+PAIR={shlex.quote(str(output/'pair'))}
+JETSON={shlex.quote(str(jetson))}
+cd "$DIR"
+echo "{AGNOS_SCRIPT}  build_system.sh" | sha256sum -c -
+echo "{AGNOS_DOCKER}  Dockerfile.agnos" | sha256sum -c -
+echo "{AGNOS_META}  Dockerfile.builder" | sha256sum -c -
+test "$(sha256sum < "$JETSON")" = "{approved}  -"
+BUILD_DIR="$DIR/build-fe-p24"
+OUTPUT_DIR="$DIR/output-fe-p24"
+test ! -e "$PAIR" && test ! -L "$PAIR" || exit 1
+mkdir -m 700 "$BUILD_DIR" "$OUTPUT_DIR"
+'''
+  # GNU tar can create implicit parents as 0700 under a restrictive umask.
+  # A root-only check of the payload hashes would miss a blocked Comma user.
+  checks = [f'test "$(exec_as_root stat -c %u:%a "$ROOTFS_DIR/{path}")" = 0:755'
+            for path in ('usr/lib/nexo-fe-parked', 'etc/nexo-fe-parked', 'etc/systemd/system/adbd.service.wants')]
+  for name, asset in image.assets().items():
+    if isinstance(asset, str):
+      checks.append(f'test "$(exec_as_root readlink "$ROOTFS_DIR/{name}")" = "{asset}"')
+    else:
+      checks.append(f'test "$(exec_as_root sha256sum "$ROOTFS_DIR/{name}")" = "{hashlib.sha256(asset).hexdigest()}  $ROOTFS_DIR/{name}"')
+  hook = f'''{EXPORT}
+{command} --comma-base "$BUILD_DIR/filesystem.tar" --jetson-base "$JETSON" --output "$PAIR"
+{command} --comma-base "$PAIR/comma.tar" --jetson-base "$PAIR/jetson.tar" --verify-built
+docker exec -i "$MOUNT_CONTAINER_ID" tar -xf - -C "$ROOTFS_DIR" < "$PAIR/comma.tar"
+'''+'\n'.join(checks)+'\n'
+  source = source[:start]+preamble+source[stop:]
+  require(source.count(EXPORT+'\n'+UNPACK+'\n') == 1, 'Unknown AGNOS export order')
+  source = source.replace(EXPORT+'\n'+UNPACK+'\n', hook)
+  # Do not publish a completed build marker if the stock image build fails.
+  source += '\ntest -s "$OUT_IMAGE"\ncp -- "$OUT_IMAGE" "$PAIR/comma-system.img"\n'
+  source += '(cd "$PAIR" && sha256sum comma-system.img comma.tar jetson.tar > pending && mv pending SHA256SUMS)\n'
+  output.mkdir(mode=0o700)
+  with (output/'build-p24.sh').open('x') as dest:
+    dest.write(source)
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument('--comma-base', type=Path, required=True)
+  base = parser.add_mutually_exclusive_group(required=True)
+  base.add_argument('--comma-base', type=Path)
+  base.add_argument('--prepare-agnos', type=Path, help='Prepare a reviewed build script in --output, without executing it')
   parser.add_argument('--jetson-base', type=Path, required=True)
   parser.add_argument('--jetson-research-uid', type=int, required=True)
   action = parser.add_mutually_exclusive_group(required=True)
@@ -236,6 +317,12 @@ def main():
   action.add_argument('--overlays', type=Path, help='Emit only the paired offline build layers after both base checks')
   action.add_argument('--verify-built', action='store_true', help='Check both final tar inputs without modifying them')
   args = parser.parse_args()
+  if args.prepare_agnos:
+    if not args.output:
+      parser.error('--prepare-agnos requires --output')
+    prepare_builder(args.prepare_agnos, args.jetson_base, args.jetson_research_uid, args.output)
+    print('별도 개발 PC용 build-p24.sh를 생성했습니다. 실행, 설치, 실제 부팅은 수행하지 않았습니다.')
+    return
   if args.verify_built:
     verify_pair(args.comma_base, args.jetson_base, args.jetson_research_uid)
     print('두 빌드의 부팅 파일과 시작 연결을 확인했습니다. 실제 부팅은 미검증입니다.')

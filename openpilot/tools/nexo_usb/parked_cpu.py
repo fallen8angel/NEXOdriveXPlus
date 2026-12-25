@@ -1677,6 +1677,69 @@ def boot_blockers(bulk, host):
     yield 'host_ai3_account_unverified'
 
 
+def boot_host_source():
+  """Read the existing Jetson route and interface only. No model, broker connection or frame input."""
+  return f"""import hashlib, json, os, sys
+from pathlib import Path
+root = Path({str(ROOT)!r})
+release = (root/'current').resolve(strict=True)
+sys.path.insert(0, str(release))
+{''.join(inspect.getsource(f) for f in (require, v.usb_interface, pinned_boot_file, image_files, ai3_state, host_usb_status, bulk_target))}
+iface = usb_interface()
+net = Path('/sys/class/net')/iface/'device'
+row = host_usb_status(net, {FE_IDS!r})
+try:
+  row['interface3'] = bulk_target(net, {FE_IDS!r})[2:4] == (1, 3)
+except (OSError, ValueError):
+  row['interface3'] = False
+require(usb_interface() == iface and (root/'current').resolve(strict=True) == release, 'Jetson changed')
+print(json.dumps(row))
+"""
+
+
+def boot_first(report, owner):
+  report['phase'] = 'boot_pair'
+  row = report['boot_check'] = dict(ready=False, host_checked=False)
+  if not (owner and report['bulk'].get('boot_observed') is True and owner.get('scope') == 'fe_parked_transport_v1'
+          and report['bulk'].get('image') == dict.fromkeys(('unit', 'program', 'opt_in', 'wants'), 'present')):
+    row['blocked'] = 'comma_boot_or_mapping'
+    print('콤마4 부팅 파일 또는 이번 부팅의 AI 전용 매핑이 없습니다. SSH 접속과 촬영 없이 종료합니다.', flush=True)
+    raise ValueError('Parked boot owner required')
+
+
+def boot_peer(report, owner, args, check, pool):
+  """A separate passive inventory cannot authorize the later descriptor or live trial."""
+  report['phase'] = 'boot_pair'
+  row = report['boot_check']
+  command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(boot_host_source())]
+  guarded_read(report, 'boot_route', check, probe.require_usb_route, 'usb0', pool=pool)
+  row['ncm'] = {}
+  with protected_ncm(report['ncm_start'], check, row['ncm'], pool) as guard:
+    guard()
+    deadline = time.monotonic()+12
+    with probe.child(command) as peer:
+      peer.stdin.close()
+      host = finish_peer(peer, guard, deadline)
+  require(isinstance(host, dict), 'Malformed boot inventory')
+  row['host_checked'] = True
+  row['host'] = {key: host.get(key) for key in ('status', 'image', 'ai3_state', 'worker_uid', 'usb1', 'superspeed', 'interface3', 'ai_interfaces')}
+  blockers = list(boot_blockers(report['bulk'], host))
+  if not (host.get('status') == 'observed' and host.get('usb1') is True and host.get('ai3_socket') is True
+          and host.get('superspeed') is True and type(host.get('ai_interfaces')) is int and host['ai_interfaces'] == 1
+          and host.get('interface3') is True):
+    blockers.append('jetson_interface_or_socket')
+  if blockers:
+    row['blocked'] = blockers
+    print('Jetson 부팅 파일, 전용 소켓 또는 USB 인터페이스를 확인할 수 없어 촬영 전에 종료합니다.', flush=True)
+    raise ValueError('Jetson boot pair required')
+  current = dict(request_bulk=True, restricted=True, ncm_start=report['ncm_start'])
+  require(guarded_read(report, 'boot_recheck', check, parked_mapping, current, pool=pool) == owner, 'Parked boot mapping changed')
+  kept = v.home_preservation(report['ncm_start'], guarded_read(report, 'boot_listener', check, v.home_ncm_snapshot, pool=pool))
+  require(kept['same_usb0'] and kept['same_listener'], 'Boot NCM or 7000 listener changed')
+  row['ready'] = True
+  print('양쪽 부팅 파일과 인터페이스 3을 확인했습니다. 실제 Bulk 왕복은 다음 단계에서 검사합니다.', flush=True)
+
+
 def verify_windows(report, result, info, trial):
   if trial is None or trial.next == 0:
     require(info.get('bulk_window') is None, 'Unsolicited Bulk window')
@@ -2188,8 +2251,11 @@ def run_session(report, params, sm, pool):
   before = report['ncm_start'] = p.ncm_baseline()
   link = report['link'] = {}
   p.shutdown_link(link, before['usb0_ifindex'])
-  require(p.sha256_file(p.NATIVE_MODEL)[0] == v.MODEL, 'Local model changed')
   owner = parked_mapping(report)
+  if report.get('boot_first'):
+    boot_first(report, owner)
+    report['phase'] = 'camera_health'
+  require(p.sha256_file(p.NATIVE_MODEL)[0] == v.MODEL, 'Local model changed')
   # Only a not-yet-created proof may be retried. A rejected, stale or
   # inaccessible proof never turns into permission during this invocation.
   pending_owner = report['bulk'].get('failed_at') == 'agnos_owner_proof' and report['bulk'].get('reason') == 'FileNotFoundError'
@@ -2232,13 +2298,16 @@ def run_session(report, params, sm, pool):
     return peer
   check()
   # Resolve and pin the management destination for this invocation only.
-  # No connection until after capture, renewed progress and a fresh route check.
+  # Only the explicit boot inventory may connect before capture. The CPU
+  # worker still needs renewed progress and a fresh route check afterwards.
   report['phase'] = 'local_prepare'
   selector = management_selector()
   def transfer_check(wait=0):
     check(wait)
     require(management_selector() == selector, 'Management target changed')
   args = guarded_read(report, 'ssh_config', transfer_check, probe.ssh_command, None, pool=pool)
+  if report.get('boot_first'):
+    boot_peer(report, owner, args, transfer_check, pool)
   report['phase'] = 'parked_capture'
   ctx = p.multiprocessing.get_context('spawn')
   trace = report['capture_trace'] = {}
@@ -2366,6 +2435,7 @@ def main():
   parser.add_argument('--allow-parked-camera-cpu-to-jetson', action='store_true', required=True)
   parser.add_argument('--check-existing-bulk', action='store_true', help='Only an already mapped, unprivileged FE interface')
   parser.add_argument('--use-parked-ai3', action='store_true', help='Require parked boot proof and an interface-3-only broker for Bulk')
+  parser.add_argument('--require-boot-pair', action='store_true', help='Check both boot images and AI3 before camera capture')
   parser.add_argument('--lossless-upload', action='store_true', help='Negotiate checked image blocks for the initial SSH upload')
   parser.add_argument('--screen-arm-split', action='store_true', help='Compare pinned CPU stages after the reference and recovery')
   parser.add_argument('--bind-arm-policy', action='store_true', help='Prebind 43 verified weights and reuse ARM stage buffers')
@@ -2374,6 +2444,8 @@ def main():
   parser.add_argument('--screen-arm-tail2', action='store_true', help='Compare two final policy rows after full attention')
   parser.add_argument('--live-bulk-9001', action='store_true', help='Allow 9001 additional live pairs only after joint P24 proof')
   args = parser.parse_args()
+  if args.require_boot_pair and not args.use_parked_ai3:
+    parser.error('--require-boot-pair requires --use-parked-ai3')
   if args.use_parked_ai3 and not args.check_existing_bulk:
     parser.error('--use-parked-ai3 requires --check-existing-bulk')
   if args.screen_arm_tail2 and not args.screen_arm_cubes:
@@ -2387,6 +2459,7 @@ def main():
   if args.live_bulk_9001 and not args.check_existing_bulk:
     parser.error('--live-bulk-9001 requires --check-existing-bulk')
   report = dict(status='aborted', phase='preflight', model_sha256=v.MODEL, policy='neutral_lhd_reset',
+                boot_first=args.require_boot_pair,
                 restricted=args.use_parked_ai3, bind_late=args.bind_arm_late, cubes=args.screen_arm_cubes, tail2=args.screen_arm_tail2,
                 lossless_requested=args.lossless_upload, live_requested=args.live_bulk_9001, screen_split=args.screen_arm_split,
                 request_bulk=args.check_existing_bulk, bind_policy=args.bind_arm_policy, live_inference_measured=False, physical_hud_verified=False,

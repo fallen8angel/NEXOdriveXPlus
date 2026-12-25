@@ -385,3 +385,40 @@ commaai/agnos-builder `c58d12b539d863edcec0f2daabda43604d7d9b38`의 VERSION, Doc
 개발 PC의 원본 ONNX와 새 합성 입력을 사용한 2프로세스 시험에서 24쌍의 출력 61,824개와 내부 상태 차이는 0개였습니다. 격리 복귀 7종의 최장 시간은 210.231684ms였습니다. 2스레드 CPU 평균 102.208424ms, 최대 180.390544ms로 24회 모두 50ms를 넘었습니다. 이전 266.122645ms 실패 원인은 미확정입니다. 모의 전송에서 9,001쌍을 완주한 시험은 판정 절차만 검증합니다. 실차에서 확인된 실시간 동시 작동은 여전히 0쌍입니다.
 
 당근 원본 ajouatom/openpilot의 carrot-wip `37aecf1c6f5d8a048a1a5a11dcfa6d0f375ff423`을 읽기 전용으로 대조했습니다. third_party/jetlink/jetlink/transport/ffs.py의 공통 기한 처리, server/backends/ort/worker.py의 작업자 분리 및 tools/jetlink/install_server.sh의 준비 조건을 참고했습니다. Jetlink의 MIT 라이선스와 파일은 그대로입니다. 외부 코드 복사와 장치 설치 없이 parked_cpu.py와 정차 시험 및 문서만 수정했습니다.
+
+## 8a15e82b 이후 양쪽 부팅 구성 우선 검사
+
+첨부한 33058677, 0080a0ea, 8a15e82b 세 실행에서 콤마4의 프로그램·표식·서비스·시작 링크와 Jetson의 프로그램·전달 서비스·소켓 유닛·시작 링크가 모두 없었습니다. 8a15e82b는 AGNOS 18.4의 기존 NCM과 ADB만 바인딩된 상태였습니다. 전용 인터페이스가 0개였으므로 일반 USB 쓰기 권한만 바꿔도 전용 연결이 생기지 않습니다. 운영체제의 부팅 파일은 정차 검사 스크립트에 포함되어 설치되지 않습니다.
+
+마지막 실행에서는 원본 CPU 출력 61,824개가 비트 단위로 일치했고 로컬 모델 진행과 격리 복귀 7종을 확인했습니다. 기본 평균 78.700452ms, 분할 평균 63.774508ms로 두 경로 모두 24회씩 50ms를 초과했습니다. 운영 HUD 쓰기는 9.9601fps였고 USB 실시간 검사는 0/9,001쌍입니다. 부팅 통합만으로 속도 문제가 해결되지는 않습니다.
+
+### 개발 빌드에서 연결하는 위치
+
+기존 AGNOS 빌드는 Docker가 내보낸 filesystem.tar를 직접 풀어 시스템 이미지를 만듭니다. 별도 조립기의 결과는 자동으로 사용되지 않습니다. 정차 연구용 `--prepare-agnos`는 검토할 별도 build-p24.sh만 생성합니다. 원본 빌드 트리를 수정하지 않고 빌드, 설치, 서비스 실행, 기기 접속을 하지 않습니다.
+
+- 일반 사용자의 격리된 Linux 개발 PC와 Python 3.12가 필요합니다. AGNOS_TREE는 신뢰한 AGNOS 18.4 빌드 전용 작업 사본입니다. 아래 명령의 대상은 실제 장치와 분리된 작업 공간입니다. 기존 서명 빌드, 운영 체크아웃과 자격 증명을 사용하지 않습니다.
+- JETSON_BASE는 검토한 L4T R36용 비압축 루트 파일 시스템 tar입니다. RESEARCH_UID에는 전용 비특권 계정으로 승인된 숫자만 넣습니다. 로그에 나온 1000은 관측값입니다. 전용 계정 승인 근거로 사용하지 않습니다. Jetson 입력과 새 BUILD_REVIEW 경로는 Docker 문맥에 포함되지 않도록 AGNOS_TREE 밖에 둡니다.
+- 입력이 준비된 개발 PC에서 다음 명령으로 검토용 스크립트를 만듭니다.
+
+```bash
+python3 -B -m openpilot.tools.nexo_usb.parked_pair \
+  --prepare-agnos "$AGNOS_TREE" --jetson-base "$JETSON_BASE" \
+  --jetson-research-uid "$RESEARCH_UID" --output "$BUILD_REVIEW" &&
+bash -n "$BUILD_REVIEW/build-p24.sh"
+```
+
+생성한 스크립트는 원본 AGNOS 빌드의 권한 있는 Docker 작업과 네트워크 의존성이 있으므로 독립적인 빌드 검토 대상입니다. 빌드 디렉터리 build-fe-p24와 output-fe-p24는 새 경로만 사용합니다. 내보낸 AGNOS 파일과 승인된 Jetson 입력에 각각 기존 부팅 자산을 추가하고 두 tar를 다시 검사합니다. AGNOS 추출 컨테이너에 콤마 전용 tar만 전달합니다. 압축 해제 후 프로그램·표식·서비스·라이선스 해시, 시작 링크 및 디렉터리 접근 모드를 확인합니다. 폴더가 0700이면 일반 계정이 부팅 증거를 확인할 수 없어 중단합니다.
+
+빌드 완료 기준은 pair 디렉터리의 SHA256SUMS 검사와 양쪽 tar에 대한 `--verify-built` 통과입니다. comma-system.img는 AGNOS 연구용 시스템 파티션 후보이며 jetson.tar는 별도 Jetson 빌드에서 소비할 루트 파일 시스템 입력입니다. Jetson 부팅 매체 제작, 보호 및 서명 검토, 양쪽 설치와 실기 부팅 검증이 남습니다. 이 도구는 펌웨어 설치나 플래시 도구가 아닙니다.
+
+### 실기 확인 순서
+
+설치가 별도로 검토된 두 연구 이미지에서만 확인합니다. 콤마는 USB가 물리적으로 분리되고 실제 Offroad인 동안 기존 ADB 관리자의 최초 연결 요청이 필요합니다. 기존 adbd보다 먼저 전용 기능을 준비하고 UDC 바인딩은 기존 관리자에게 맡깁니다. Jetson은 sockets.target에서 지정 계정 전용 소켓을 준비합니다. 시동 ON P단은 Offroad를 대신하지 않습니다. 기존 연결을 해제하거나 전역 USB 권한을 넓히지 마세요.
+
+시동 ON, P단, 완전 정차, 주차 브레이크 및 경고 없음이 확인된 후 커밋과 SHA-256을 검증한 parked_check.sh에 같은 커밋을 넘깁니다. `--require-boot-pair`는 콤마 부팅 증명이 없으면 SSH와 촬영 전에 멈춥니다. 콤마 조건이 맞으면 기존 정차·경고·Display Only 확인 후 한정된 읽기 전용 Jetson 검사를 먼저 합니다. 같은 NCM 경로와 7000번 리스너, 부팅 매핑, 양쪽 파일, 전용 소켓 및 인터페이스 3을 확인할 때까지 촬영하지 않습니다. 이 단계에서는 소켓을 열거나 USB 권한을 요청하지 않습니다. 이후 24쌍의 정확도, 격리 복귀 7종, 실제 전용 전송 왕복, 시간과 동시 HUD 쓰기 기준을 모두 만족해야 실시간 검사를 시작합니다. 기기 수신이나 물리 화면 표시, 주행 제어 복귀를 증명하지 않습니다.
+
+### 대조한 원본
+
+ajouatom/openpilot carrot-wip `37aecf1c6f5d8a048a1a5a11dcfa6d0f375ff423`의 tools/jetlink/setup_gadget.sh, install_server.sh와 openpilot/selfdrive/modeld/jetlink/mobile.py를 확인했습니다. Jetlink의 MIT 라이선스를 보존했습니다. FunctionFS를 바인딩 전에 준비하는 순서를 유지하고, 독립 gadget 재연결과 일반 그룹 USB 접근 권한은 이식하지 않았습니다. countpia-a/openpilot carrot-wip `a00bbf2937fd4b68e20623c1dc1aeda2a83a1b1b` 및 ajouatom/carrot-jetson main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`도 대조했습니다.
+
+commaai/agnos-builder `c58d12b539d863edcec0f2daabda43604d7d9b38`의 build_system.sh, Dockerfile.agnos, Dockerfile.builder, userspace/usr/comma/set_adb.sh 및 서비스 순서에 한정합니다. 원본 빌더의 재배포 허가를 확인하지 않아 빌더를 동봉하지 않습니다. 사용자가 보유한 별도 개발용 사본에서만 세 파일의 해시를 확인한 뒤 조립 순서를 연결합니다.
