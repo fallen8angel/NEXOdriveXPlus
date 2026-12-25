@@ -98,6 +98,33 @@ def upload_codec():
   return None
 
 
+def reusable_block(codec, protocol):
+  """One independent frame per Zstd call. No mutable compressor or pixels shared across trials."""
+  import struct
+  import zlib
+  from openpilot.selfdrive.modeld.jetlink import block_codec
+  if (type(codec) is not getattr(block_codec, 'NativeBlock', None) or codec.mode != 'delta_zstd'
+      or codec.capability != 'nexo_native_delta_zstd_crc_v1' or block_codec.FLAG != 16
+      or (block_codec.IMAGE_BYTES, block_codec.MAX_BYTES, protocol.INFER_REQ_FMT) != (PIXELS, PIXELS+2096, '<II')):
+    return None, None
+  compressor = codec.lib.ZstdCompressor(level=1)
+  scratch = np.zeros(PIXELS+2096, dtype=np.uint8)
+  def encode(prefix, parts):
+    image, padding = parts
+    values = np.frombuffer(image, np.uint8)
+    # A contiguous difference avoids the strided 255-column subtract.
+    # Restore every row's first pixel. The state suffix stays zero.
+    np.subtract(values[1:], values[:-1], out=scratch[1:PIXELS])
+    scratch[:PIXELS:256] = values[::256]
+    block = compressor.compress(scratch)
+    if len(block) > scratch.size-1024-4:
+      return None
+    fid, flags = struct.unpack('<II', prefix)
+    crc = zlib.crc32(padding, zlib.crc32(image, zlib.crc32(prefix)))
+    return protocol.pack_infer_req(fid, flags | block_codec.FLAG), struct.pack('<I', crc), block
+  return encode, scratch
+
+
 def camera_blocks(batch, codec, check, stats, *, framed=False):
   """Bound work on incompressible inputs. Keep the actual policy entirely on the host."""
   from openpilot.selfdrive.modeld.jetlink import protocol
@@ -105,11 +132,23 @@ def camera_blocks(batch, codec, check, stats, *, framed=False):
   require(len(raw) == BATCH, 'Unexpected camera batch size')
   packet = bytearray()
   padding = bytes(2096)
+  fast, scratch = reusable_block(codec, protocol)
+  encode = fast or codec.encode
+  stats['buffer_reuse'] = fast is not None
+  longest = 0
   try:
     for i in range(COUNT):
       check()
       image = raw[i*PIXELS:(i+1)*PIXELS]
-      encoded = codec.encode(protocol.pack_infer_req(i+1), (image, padding)) if i < 2 or stats['packed_pairs'] else None
+      encoded = None
+      if i < 2 or stats['packed_pairs']:
+        start, cpu = time.monotonic_ns(), time.thread_time_ns()
+        encoded = encode(protocol.pack_infer_req(i+1), (image, padding))
+        used = time.thread_time_ns()-cpu
+        elapsed = time.monotonic_ns()-start
+        if elapsed > longest:
+          longest = elapsed
+          stats['slowest_encode'] = dict(pair=i+1, wall_ms=elapsed/1e6, thread_ms=used/1e6)
       # The native contract includes a zero suffix. The host checks and
       # discards it. The suffix never becomes an inference input.
       size = sum(map(len, encoded)) if encoded else 0
@@ -129,6 +168,9 @@ def camera_blocks(batch, codec, check, stats, *, framed=False):
   except BaseException:
     np.frombuffer(packet, np.uint8).fill(0)
     raise
+  finally:
+    if scratch is not None:
+      scratch.fill(0)
   np.frombuffer(packet, np.uint8).fill(0)
   return None
 
@@ -233,7 +275,7 @@ def split_screen(replay, spec, path, first, signatures, inputs):
   model = cpu_execution_graph(path, opts, {'first': [sample]})
   if hashlib.sha256(model.SerializeToString()).hexdigest() != ARM_EXPORT:
     return dict(status='unrecognized_export')
-  calls, differences = [], {}
+  calls, differences, queue_wait = [], {}, []
   with ExitStack() as stack:
     parts = arm_files(model, stack)
     del model
@@ -289,23 +331,35 @@ def split_screen(replay, spec, path, first, signatures, inputs):
       for key in current:
         if current[key] != inputs[i][key]:
           differences.setdefault(key, i)
+      before = thread_queue_ns()
       start = time.monotonic_ns()
       begin = time.process_time_ns()
       outputs = chain.run(feeds)
       cpu.append(time.process_time_ns()-begin)
       calls.append(time.monotonic_ns()-start)
+      after = thread_queue_ns()
+      queue_wait.append(after-before if before is not None and after is not None and after >= before else None)
       return outputs
     run = usb_runner(spec, SimpleNamespace(run=checked), None, 'native2', resettable=True)
     actual = np.stack(replay.sequence(spec, run, None))
     delta = replay.difference(actual, np.stack(replay.expected), spec)
     require(len(calls) == COUNT and all(len(row) == COUNT for row in chain.durations), 'Short split CPU trial')
     peak = calls.index(max(calls))
-    return dict(status='measured', ns=calls, policy_tail_rows=2 if tail2 else 9,
+    return dict(status='measured', ns=calls, main_queue_ns=queue_wait, policy_tail_rows=2 if tail2 else 9,
                 widened_cubes=[2, 3, 10] if cubes else [], late_weights=len(vision) if late else 0,
                 worst_stages_ms=[round(row[peak], 6) for row in chain.durations], stage_max_ms=[round(max(row), 6) for row in chain.durations],
                 process_ns=cpu, setup_ns=setup_ns, prime_ns=prime_ns, policy_weights=len(weights) if bound else 0,
                 stage_mean_ms=[round(sum(row)/COUNT, 6) for row in chain.durations],
                 first_changed_input_index=differences, comparison=delta, sha256=hashlib.sha256(actual).hexdigest())
+
+
+def thread_queue_ns():
+  # Only the calling Jetson thread. No inference about ORT workers from this counter.
+  try:
+    value = int(Path('/proc/thread-self/schedstat').read_bytes().split()[1])
+    return value if value >= 0 else None
+  except (OSError, ValueError, IndexError):
+    return None
 
 
 def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
@@ -341,7 +395,7 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
   require(type(threads) is int and threads == binding_threads(cpus), 'Unexpected CPU binding thread count')
   steps = 0
   timings = []
-  calls = []
+  calls, queue_wait = [], []
   hud = HudWindow()
   def with_binding(feeds):
     nonlocal steps
@@ -364,10 +418,13 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
       timings.append(dict(wall_ms=round((time.monotonic_ns()-start)/1e6, 3),
                           process_cpu_ms=round((time.process_time_ns()-cpu)/1e6, 3)))
       return {'outputs': output}
+    before = thread_queue_ns() if steps <= COUNT else None
     begin = time.monotonic_ns()
     value = bound.run(feeds)[0]
     if steps <= COUNT:
       calls.append(time.monotonic_ns()-begin)
+      after = thread_queue_ns()
+      queue_wait.append(after-before if before is not None and after is not None and after >= before else None)
     if steps < COUNT and steps % 4 == 0:
       hud.observe()
     return {'outputs': value}
@@ -391,7 +448,7 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
   receipt = dict(model=spec.sha256, input_sha256=replay.digest, output_sha256=hashlib.sha256(payload).hexdigest(),
                  cpu_binding=dict(cpus=cpus, threads=threads, same_session=bound.session is reference.session,
                                   checked_inputs=len(inputs), first_changed_input_index=changed_inputs),
-                 provider=provider, recovery=recovery, panel_window=cpu_panel, bound_ns=calls)
+                 provider=provider, recovery=recovery, panel_window=cpu_panel, bound_ns=calls, main_queue_ns=queue_wait)
   if getattr(replay, 'host_usb', None) is not None:
     receipt['host_usb'] = replay.host_usb
     receipt['hud_launch'] = hud_arguments(hud.identity[0] if getattr(hud, 'identity', None) else None)
@@ -906,7 +963,8 @@ from contextlib import ExitStack, contextmanager
     v.usb_tag, v.usb_send, v.usb_receive, v.bridge_reply, v.bridge_values, v.recovery_step, v.panel_recovery,
     v.cpu_execution_graph, v.partition_bytes, v.cut_stage, v.sealed_file, v.arm_files, v.ChainFinite, v.policy_bindings, v.vision_cubes, v.policy_tail,
     v.arm_chain, split_screen, pinned_boot_file, image_files, ai3_state, ai3_socket, host_usb_status, hud_arguments,
-    HudWindow, panel_window, ParkedReplay, upload_codec, binding_threads, comparison_binding, cpu_compare, cpu_child, renew, supervised, cpu_host))
+    HudWindow, panel_window, ParkedReplay, upload_codec, binding_threads, comparison_binding, thread_queue_ns, cpu_compare,
+    cpu_child, renew, supervised, cpu_host))
   if bulk:
     source += f'\nJETSON_AI_FD={restricted!r}\nOUTAGE_MS={v.OUTAGE_MS}\nLIVE_FRAMES={LIVE_FRAMES}\nLIVE_SECONDS={LIVE_SECONDS}\n'
     if restricted:
@@ -1453,6 +1511,16 @@ def hud_writes(row):
               writes_20fps=bool(covered and fps and 20 <= fps <= 21 and row['max_deficit_frames'] <= 1))
 
 
+def queue_summary(waits, calls):
+  require(isinstance(waits, list) and len(waits) == COUNT
+          and all(w is None or (type(w) is int and 0 <= w < 100_000_000_000) for w in waits), 'Invalid CPU queue evidence')
+  slow = calls.index(max(calls))
+  valid = [w for w in waits if w is not None]
+  return dict(samples=len(valid), slowest_pair=slow+1,
+              at_slowest_ms=None if waits[slow] is None else waits[slow]/1e6,
+              max_ms=max(valid)/1e6 if valid else None)
+
+
 def verify_split(report, row, expected):
   require(isinstance(row, dict), 'Missing split screen')
   if row.get('status') in ('insufficient_headroom', 'unsupported_arch', 'unrecognized_export'):
@@ -1467,6 +1535,8 @@ def verify_split(report, row, expected):
   checked = report['arm_split'] = dict(status='measured', bit_exact=False, stage_max_ms=peaks, first_ms=times[0]/1e6,
                                       mean_ms=sum(times)/COUNT/1e6, max_ms=max(times)/1e6,
                                       over_50ms=sum(t > 50_000_000 for t in times))
+  if 'main_queue_ns' in row:
+    checked['main_queue'] = queue_summary(row['main_queue_ns'], times)
   if report.get('tail2') or 'policy_tail_rows' in row:
     rows = row.get('policy_tail_rows')
     require(type(rows) is int and rows == (2 if report.get('tail2') else 9)
@@ -1529,6 +1599,8 @@ def verify(report, result, info, digest):
           'Missing per-frame CPU time')
   report['bound_cpu_ms'] = dict(first=calls[0]/1e6, mean=sum(calls)/COUNT/1e6, maximum=max(calls)/1e6,
                                 over_50ms=sum(t > 50_000_000 for t in calls))
+  if 'main_queue_ns' in info:
+    report['jetson_main_queue'] = queue_summary(info['main_queue_ns'], calls)
   report['different_output_indices'] = np.flatnonzero((expected.view('<u2') != actual.view('<u2')).any(axis=1)).tolist()
   if 'panel_window' in info:
     report['cpu_hud'] = hud_writes(info['panel_window'])
@@ -1644,7 +1716,7 @@ def task_sample(task):
 
 
 @contextmanager
-def preflight_cpu(report, sm, *, upload=False):
+def preflight_cpu(report, sm, *, upload=False, phase=None):
   # An idle monitor awaiting SSH and a runnable but unscheduled camera are
   # different. Sample at the two boundaries only, never on every park poll.
   tasks = {'monitor': Path('/proc/thread-self')}
@@ -1663,7 +1735,7 @@ def preflight_cpu(report, sm, *, upload=False):
   try:
     yield launched
   finally:
-    rows = report['upload_cpu' if upload else 'preflight_cpu'] = {}
+    rows = report[phase or ('upload_cpu' if upload else 'preflight_cpu')] = {}
     for name, path in tasks.items():
       a, b = initial[name], task_sample(path)
       rows[name] = None
@@ -2185,7 +2257,7 @@ def run_session(report, params, sm, pool):
         # The launch deadline includes packing. No camera bytes go out before the renewed route check.
         launched_at = time.monotonic()
         if codec is not None:
-          with timed_step(report, 'lossless_pack'):
+          with timed_step(report, 'lossless_pack'), preflight_cpu(report, sm, phase='pack_cpu'):
             packet = camera_blocks(batch, codec, guard, wire, framed=True)
         with timed_step(report, 'jetson_ready'):
           ready = read_exact(peer.stdout.fileno(), 6, guard, launched_at+25)
@@ -2207,7 +2279,7 @@ def run_session(report, params, sm, pool):
         wire.update(sent_pairs=COUNT, bytes=len(payload), saved_bytes=BATCH-len(payload))
         report['upload_complete'] = True
       report['phase'] = 'parked_cpu'
-      with timed_step(report, 'cpu_and_recovery'):
+      with timed_step(report, 'cpu_and_recovery'), preflight_cpu(report, sm, phase='comparison_cpu'):
         result, info = receive(peer, guard, sm, report, trial)
     report['phase'] = 'verify'
     require(batch_digest(batch, check) == digest, 'Camera batch changed')

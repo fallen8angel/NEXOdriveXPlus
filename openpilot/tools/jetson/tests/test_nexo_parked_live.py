@@ -448,11 +448,11 @@ def test_ncm_ssh_only_boundary_veto(monkeypatch, loss):
     assert evidence['passed'] and evidence['samples'] >= 2
 
 
-@pytest.mark.parametrize('fault', ['hash', 'input', 'time', 'stage', 'missing', 'drift', None])
+@pytest.mark.parametrize('fault', ['hash', 'input', 'time', 'stage', 'missing', 'drift', 'queue', None])
 def test_split_never_substitutes_reference_or_weakens_live_gate(fault):
   expected = np.zeros((c.COUNT, c.OUTPUTS), np.float16)
   report = dict(cpu_comparison={'different_values': 0})
-  row = dict(ns=[51_000_000]*c.COUNT, stage_max_ms=[9., 10., 15., 17.], status='measured',
+  row = dict(ns=[51_000_000]*c.COUNT, main_queue_ns=[None]*c.COUNT, stage_max_ms=[9., 10., 15., 17.], status='measured',
              sha256=hashlib.sha256(expected).hexdigest(), first_changed_input_index={}, comparison=report['cpu_comparison'].copy())
   if fault == 'hash':
     row['sha256'] = '0'*64
@@ -460,6 +460,8 @@ def test_split_never_substitutes_reference_or_weakens_live_gate(fault):
     row['first_changed_input_index']['action_t'] = 3
   elif fault == 'time':
     row['ns'][15] = True
+  elif fault == 'queue':
+    row['main_queue_ns'][3] = False
   elif fault == 'stage':
     row['stage_max_ms'][2] = float('nan')
   elif fault == 'missing':
@@ -473,6 +475,7 @@ def test_split_never_substitutes_reference_or_weakens_live_gate(fault):
   else:
     c.verify_split(report, row, expected)
     assert report['arm_split']['bit_exact'] and report['arm_split']['over_50ms'] == 24
+    assert report['arm_split']['main_queue'] == dict(samples=0, slowest_pair=1, at_slowest_ms=None, max_ms=None)
     assert not report.get('cpu_bit_exact')
   c.verify_split(report, dict(status='unrecognized_export'), expected)
   assert not report['arm_split']['bit_exact']
@@ -510,3 +513,43 @@ def test_only_missing_proof_can_be_rechecked_before_ssh(monkeypatch, failure):
   with c.local_reads() as pool, pytest.raises(ValueError, match='changed during mapping' if missing else 'stop before SSH'):
     c.run_session(report, None, NS(admit=lambda params: None), pool)
   assert probes == ([3, 3] if missing else [3]) and not report['ssh_started']
+
+
+@pytest.mark.parametrize('mode', ['mixed', 'dense', 'interrupted'])
+def test_independent_camera_buffers_are_canonical_and_scrubbed(monkeypatch, mode):
+  pytest.importorskip('zstandard')
+  codec = c.upload_codec()
+  assert codec is not None
+  pixels = np.zeros((c.COUNT, c.PIXELS), np.uint8)
+  # All row starts must be absolute. Mix incompressible and compressed frames.
+  pixels[:, ::256] = np.arange(c.PIXELS//256, dtype=np.uint8)
+  pixels[:, 1::256] = 255
+  rng = np.random.default_rng(1926)
+  for index in ((0, 1) if mode == 'dense' else (1, 12)):
+    pixels[index] = rng.integers(0, 256, c.PIXELS, np.uint8)
+  fast, legacy = (dict(packed_pairs=0) for _ in range(2))
+  original = c.reusable_block
+  scratch = []
+
+  def trace(*args):
+    encode, buffer = original(*args)
+    if buffer is not None:
+      scratch.append(buffer)
+    return encode, buffer
+
+  def check():
+    if mode == 'interrupted' and fast['packed_pairs'] == 1:
+      assert scratch[0].any()
+      raise TimeoutError
+
+  monkeypatch.setattr(c, 'reusable_block', trace)
+  if mode == 'interrupted':
+    with pytest.raises(TimeoutError):
+      c.camera_blocks(pixels, codec, check, fast, framed=True)
+  else:
+    expected = c.camera_blocks(pixels, NS(encode=codec.encode), check, legacy, framed=True)
+    result = c.camera_blocks(pixels, codec, check, fast, framed=True)
+    assert result and result == expected
+    assert legacy['packed_pairs'] == fast['packed_pairs'] == (0 if mode == 'dense' else 22)
+    assert not legacy['buffer_reuse'] and 1 <= fast['slowest_encode']['pair'] <= c.COUNT
+  assert fast['buffer_reuse'] and len(scratch) == 1 and not scratch[0].any()

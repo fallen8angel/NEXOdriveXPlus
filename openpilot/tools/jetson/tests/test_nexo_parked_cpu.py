@@ -758,7 +758,8 @@ def test_sof_gap_vs_blind_poll_and_setup_veto(monkeypatch, blind):
                                    'missing_path', 'missing_step', 'no_overlap', 'no_cpu', 'missing_time', 'nan_time',
                                    'wall_overrun', 'late', 'late237', 'wrong_next', 'over_budget', 'ok', 'one_cpu',
                                    'missing_policy', 'changed_cpus', 'unexpected_spin', 'unverified_policy',
-                                   'missing_threads', 'extra_worker', 'boolean_threads', 'many_cpus'])
+                                   'missing_threads', 'extra_worker', 'boolean_threads', 'many_cpus',
+                                   'queue_short', 'queue_bool', 'queue_negative'])
 def test_full_cpu_receipt(fault):
   original = np.zeros((c.COUNT, c.OUTPUTS), '<f2')
   original[:, 0] = np.arange(c.COUNT)
@@ -806,10 +807,19 @@ def test_full_cpu_receipt(fault):
               cpu_binding=dict(cpus=cpus, threads=min(2, cpus), same_session=cpus >= 2, checked_inputs=24,
                                first_changed_input_index={}), bound_ns=[60_000_000]*24,
               provider=['CPUExecutionProvider'] if fault != 'wrong_provider' else [], output_sha256=hashlib.sha256(data).hexdigest())
+  info['bound_ns'][1] = 62_000_000
+  info['main_queue_ns'] = [None, 4_000_000, 6_000_000]+[0]*21
+  if fault == 'queue_short':
+    info['main_queue_ns'].pop()
+  if fault == 'queue_bool':
+    info['main_queue_ns'][2] = True
+  if fault == 'queue_negative':
+    info['main_queue_ns'][-1] = -1
   report = dict(cpu_frames=24, parallel_model_frame=123 if fault != 'no_overlap' else None)
   if fault in ('ok', 'one_cpu', 'many_cpus'):
     c.verify(report, data, info, 'ab'*32)
     assert report['cpu_bit_exact'] and report['compared_values'] == 61824 and report['verified_recovery_cases'] == 7
+    assert report['jetson_main_queue'] == dict(samples=23, slowest_pair=2, at_slowest_ms=4., max_ms=6.)
     assert report['local_model_overlap_observed']
   else:
     with pytest.raises(ValueError):

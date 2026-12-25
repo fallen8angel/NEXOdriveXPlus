@@ -1,5 +1,6 @@
 """Non-bootable archive fixtures only. No live system manager or hardware required."""
 import hashlib
+import io
 from pathlib import Path
 import tarfile
 from types import SimpleNamespace as NS
@@ -11,6 +12,18 @@ from openpilot.tools.nexo_usb import parked_cpu as cpu, parked_pair as pair
 
 
 UID = 1093
+# Headers only, no executable test components.
+ARM_HEADER = b'\x7fELF\x02\x01\x01'+bytes(9)+b'\x03\0\xb7\0'+bytes(44)
+
+
+def stock_members(out, base, *, no_exec=None):
+  for name, data in base.items():
+    if name in ('usr/comma/adbd', 'usr/comma/set_adb.sh', 'usr/bin/python3.10', 'usr/bin/python3.12') and isinstance(data, bytes):
+      entry = tarfile.TarInfo(name)
+      entry.size, entry.mode = len(data), 0o644 if name == no_exec else 0o755
+      out.addfile(entry, io.BytesIO(data))
+    else:
+      pair.image.add_assets(out, {name: data})
 
 
 @pytest.fixture
@@ -27,14 +40,18 @@ def inputs(tmp_path, monkeypatch):
   def profile(path):
     return pair.image.agnos_session.owner.PROFILE if all((path/p).read_bytes() == p.encode() for p in pair.STOCK) else {}
   monkeypatch.setattr(pair, 'agnos_profile', profile)
-  def stage(uid=UID, trailer=b''):
+  comma.update({'usr/bin/python3': 'python3.12', 'usr/bin/python3.12': ARM_HEADER, 'usr/comma/adbd': b'fixture',
+                'etc/passwd': b'comma:x:1000:1000::/home/comma:/bin/bash\n'})
+  monkeypatch.setattr(pair, 'ADBD_SHA', hashlib.sha256(comma['usr/comma/adbd']).hexdigest())
+  jetson.update({'usr/bin/python3': '/usr/bin/python3.10', 'usr/bin/python3.10': ARM_HEADER})
+  def stage(uid=UID, trailer=b'', *, no_exec=None, overlays=False):
     sources = [tmp_path/'stock.tar', tmp_path/'host.tar']
     for path, base in zip(sources, (comma, jetson), strict=True):
       with tarfile.open(path, 'x') as out:
-        pair.image.add_assets(out, base)
+        stock_members(out, base, no_exec=no_exec)
     with sources[-1].open('ab') as out:
       out.write(trailer)
-    pair.build_pair(*sources, uid, tmp_path/'pair')
+    pair.build_pair(*sources, uid, tmp_path/'pair', overlays=overlays)
   return comma, jetson, stage
 
 
@@ -241,7 +258,7 @@ def test_final_repacked_archives_are_verified_read_only(tmp_path, inputs, fault)
     originals[0]['etc/nexo-fe-parked/opt-in'] = b'untrusted'
   for file, assets in zip(files, originals, strict=True):
     with tarfile.open(file, 'x') as archive:
-      pair.image.add_assets(archive, dict(reversed(list(assets.items()))))
+      stock_members(archive, dict(reversed(list(assets.items()))))
   before = [f.read_bytes() for f in files]
   if fault == 'reordered':
     pair.verify_pair(*files, UID)
@@ -320,3 +337,55 @@ def test_same_bytes_never_cache_an_admission(tmp_path, monkeypatch, fault):
     assert 'test-private' not in json.dumps(link) and link['display']['checks'] == 5
   finally:
     cpu.decode_display.cache_clear()
+
+
+@pytest.mark.parametrize('overlays', [False, True])
+@pytest.mark.parametrize('fault', ['comma_python', 'jetson_python', 'adbd', 'bad_cpu', 'python_link', 'no_user', 'no_gid',
+                                   'usr/comma/adbd', 'usr/comma/set_adb.sh', 'usr/bin/python3.10', 'usr/bin/python3.12', 'alias'])
+def test_boot_requires_the_stock_execution_chain(tmp_path, inputs, fault, overlays):
+  comma, jetson, stage = inputs
+  if fault == 'comma_python':
+    del comma['usr/bin/python3']
+  if fault == 'jetson_python':
+    del jetson['usr/bin/python3.10']
+  if fault == 'adbd':
+    comma['usr/comma/adbd'] += b'!'
+  if fault == 'bad_cpu':
+    jetson['usr/bin/python3.10'] = ARM_HEADER.replace(b'\xb7', b'\x3e')
+  if fault == 'python_link':
+    jetson['usr/bin/python3'] = '../../../host/python3'
+  if fault == 'no_user':
+    del comma['etc/passwd']
+  if fault == 'no_gid':
+    comma['etc/passwd'] = b'comma:x:1000:0::/:/bin/sh\n'
+  if fault == 'alias':
+    jetson['usr/bin'] = '/host'
+  with pytest.raises(ValueError):
+    stage(no_exec=fault, overlays=overlays)
+  assert not (tmp_path/'pair').exists()
+
+
+@pytest.mark.parametrize('board', ['comma', 'jetson'])
+def test_build_layers_reach_final_verifier_but_missing_dependency_fails(tmp_path, inputs, board):
+  comma, jetson, stage = inputs
+  stage(overlays=True)
+  final = []
+  for name, base, uid in [('comma', comma, None), ('jetson', jetson, UID)]:
+    layer = tmp_path/'pair'/(name+'-overlay.tar')
+    final.append(tmp_path/(name+'-final.tar'))
+    with tarfile.open(layer, 'r:') as overlay, tarfile.open(final[-1], 'x') as out:
+      stock_members(out, base)
+      assert set(overlay.getnames()) == set(pair.image.assets(uid))
+      assert not set(overlay.getnames()).intersection(base)
+      for member in overlay:
+        out.addfile(member, overlay.extractfile(member) if member.isfile() else None)
+  pair.verify_pair(*final, UID)
+  broken = tmp_path/'incomplete.tar'
+  i = 0 if board == 'comma' else 1
+  with tarfile.open(final[i], 'r:') as old, tarfile.open(broken, 'x') as out:
+    for member in old:
+      if member.name != 'usr/bin/python3':
+        out.addfile(member, old.extractfile(member) if member.isfile() else None)
+  final[i] = broken
+  with pytest.raises(ValueError, match='executable'):
+    pair.verify_pair(*final, UID)

@@ -18,6 +18,7 @@ STOCK = ('VERSION', 'usr/comma/set_adb.sh', SYSTEM+'adbd.service', SYSTEM+'adb-p
 BROKER = 'nexo-fe-ai3@.service'
 START = 'etc/systemd/system/multi-user.target.wants/'
 COMMA = SYSTEM+'comma.service'
+ADBD_SHA = '2198ecc345d14ea6526aefc5a692bc3d0149b5f1385f52aa13dc6beab915123c'
 COMMA_SHA = 'eb5b82d979b5e94cdf2f089736a9d72e1b72cd08a465393405fb1c24057248bb'
 
 
@@ -34,13 +35,41 @@ def stock_start(names, target):
           and link.linkname in tuple(p+target.removeprefix('usr/') for p in prefixes), 'Incorrect stock startup dependency')
 
 
+def startup_programs(archive, names, comma):
+  """Resolve absolute ExecStart paths inside the input tar only. Never execute a guest binary."""
+  def executable(key):
+    entry = names.get(key)
+    require(entry is not None and entry.isfile() and entry.uid == 0 and entry.size > 0
+            and not entry.mode & 0o6022 and entry.mode & 0o100, 'Missing or unsafe executable '+key)
+    return entry
+
+  # Ubuntu uses a local python3 -> python3.x symlink. No traversal into
+  # the host, alternative interpreter trees or writable parent directories.
+  key = 'usr/bin/python3'
+  link = names.get(key)
+  if link is not None and link.issym():
+    target = link.linkname.removeprefix('/usr/bin/')
+    require(link.uid == 0 and target in ('python3.10', 'python3.11', 'python3.12'), 'Unexpected system Python link')
+    key = 'usr/bin/'+target
+  with archive.extractfile(executable(key)) as stream:
+    header = stream.read(64)
+  require(len(header) == 64 and header[:7] == b'\x7fELF\x02\x01\x01' and header[16:18] in (b'\x02\0', b'\x03\0')
+          and header[18:20] == b'\xb7\0', 'Expected an AArch64 Python executable')
+  if comma:
+    executable('usr/comma/set_adb.sh')
+    adbd = executable('usr/comma/adbd')
+    require(adbd.size <= 1 << 20 and hashlib.sha256(archive.extractfile(adbd).read()).hexdigest() == ADBD_SHA,
+            'Unrecognized AGNOS 18.4 adbd')
+
+
 def inspect_base(archive, uid, files, *, built=False):
   # Only read regular members by name. Never extract untrusted paths, dereference
   # a tar link or run an executable from either input.
   names = {}
   parents = {str(p) for f in files for p in PurePosixPath(f).parents}
+  parents.add('usr/bin')
   if uid is None:
-    parents.add(START.rstrip('/'))
+    parents.update((START.rstrip('/'), 'usr/comma'))
   units = {image.OWNER, image.SOCKET, BROKER, 'nexo-fe-bulk.service'}
   stock = {Path(k).name for k in (*STOCK[2:], COMMA)} if uid is None else {'sockets.target'}
   for entry in archive:
@@ -59,6 +88,8 @@ def inspect_base(archive, uid, files, *, built=False):
       if path.name in stock and key.startswith('etc/systemd/system/'):
         require(path.parent.name.endswith('.wants') and entry.issym(), 'Masked or replaced stock unit')
 
+  startup_programs(archive, names, uid is None)
+
   def read(key, limit=16384):
     entry = names.get(key)
     require(entry is not None and entry.isfile() and entry.uid == 0 and not entry.mode & 0o022
@@ -66,6 +97,10 @@ def inspect_base(archive, uid, files, *, built=False):
     return archive.extractfile(entry).read()
 
   if uid is None:
+    # The FFS endpoint owner is selected by name before the first bind.
+    users = [row.split(b':') for row in read('etc/passwd', 1 << 20).splitlines() if row.startswith(b'comma:')]
+    require(len(users) == 1 and len(users[0]) == 7 and all(v.isdigit() and 0 < int(v) < 65534 for v in users[0][2:4]),
+            'Missing or ambiguous comma endpoint account')
     for target in (*STOCK[3:], COMMA):
       stock_start(names, target)
     require(hashlib.sha256(read(COMMA)).hexdigest() == COMMA_SHA, 'Unknown comma startup unit')
@@ -90,6 +125,15 @@ def inspect_base(archive, uid, files, *, built=False):
   return names
 
 
+def verify_asset(archive, entry, key, value, files):
+  if isinstance(value, str):
+    require(entry.issym() and entry.linkname == value and str(PurePosixPath(key).parent.parent/Path(value).name) in files,
+            'Bad boot dependency')
+  else:
+    require(entry.isfile() and entry.mode == 0o644 and entry.size == len(value)
+            and archive.extractfile(entry).read() == value, 'Boot file mismatch')
+
+
 def inspect_tar(path, uid, files, *, built):
   with tarfile.open(path, 'r:') as archive:
     names = inspect_base(archive, uid, files, built=built)
@@ -103,12 +147,7 @@ def inspect_tar(path, uid, files, *, built):
       for key, value in files.items():
         entry = names.get(key)
         require(entry is not None and entry.uid == entry.gid == 0, 'Missing boot file or incorrect owner')
-        if isinstance(value, str):
-          require(entry.issym() and entry.linkname == value and str(PurePosixPath(key).parent.parent/Path(value).name) in files,
-                  'Bad boot dependency')
-        else:
-          require(entry.isfile() and entry.mode == 0o644 and entry.size == len(value)
-                  and archive.extractfile(entry).read() == value, 'Boot file mismatch')
+        verify_asset(archive, entry, key, value, files)
     return len(names), offset
 
 
@@ -141,15 +180,29 @@ def verify_pair(comma, jetson, uid):
     inspect_tar(path, worker, image.assets(worker), built=True)
 
 
-def build_pair(comma, jetson, uid, output):
+def build_pair(comma, jetson, uid, output, *, overlays=False):
   check_inputs(comma, jetson, uid)
   require(not os.path.lexists(output), 'Fresh output required')
   # Publish only a complete pair. A second board failure leaves no first board artifact.
   with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
     result = Path(tmp)/'pair'
     result.mkdir(mode=0o700)
-    compose(comma, result/'comma.tar', None)
-    compose(jetson, result/'jetson.tar', uid)
+    for base, board, worker in ((comma, 'comma', None), (jetson, 'jetson', uid)):
+      if overlays:
+        # Both builders can consume a separate small layer after the stock
+        # export. Never package an account database or the base OS in it.
+        files = image.assets(worker)
+        inspect_tar(base, worker, files, built=False)
+        layer = result/(board+'-overlay.tar')
+        image.build(layer, worker)
+        with tarfile.open(layer, 'r:') as check:
+          entries = check.getmembers()
+          require(len(entries) == len(files), 'Invalid overlay size')
+          for entry, (key, value) in zip(entries, files.items(), strict=True):
+            require(entry.name == key and entry.uid == entry.gid == 0, 'Unexpected overlay path')
+            verify_asset(check, entry, key, value, files)
+      else:
+        compose(base, result/(board+'.tar'), worker)
     require(not os.path.lexists(output), 'Output already exists')
     result.rename(output)
 
@@ -161,11 +214,16 @@ def main():
   parser.add_argument('--jetson-research-uid', type=int, required=True)
   action = parser.add_mutually_exclusive_group(required=True)
   action.add_argument('--output', type=Path)
+  action.add_argument('--overlays', type=Path, help='Emit only the paired offline build layers after both base checks')
   action.add_argument('--verify-built', action='store_true', help='Check both final tar inputs without modifying them')
   args = parser.parse_args()
   if args.verify_built:
     verify_pair(args.comma_base, args.jetson_base, args.jetson_research_uid)
     print('두 빌드의 부팅 파일과 시작 연결을 확인했습니다. 실제 부팅은 미검증입니다.')
+    return
+  if args.overlays:
+    build_pair(args.comma_base, args.jetson_base, args.jetson_research_uid, args.overlays, overlays=True)
+    print('두 빌드용 부팅 파일을 분리했습니다. 최종 이미지 검증과 실제 부팅은 미완료입니다.')
     return
   build_pair(args.comma_base, args.jetson_base, args.jetson_research_uid, args.output)
   print('연구용 부팅 파일과 두 보드의 이미지 구성을 확인했습니다. 실제 설치와 부팅은 수행하지 않았습니다.')
