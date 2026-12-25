@@ -125,7 +125,7 @@ def reusable_block(codec, protocol):
   return encode, scratch
 
 
-def camera_blocks(batch, codec, check, stats, *, framed=False):
+def camera_blocks(batch, codec, check, stats, *, framed=False, deadline=None):
   """Bound work on incompressible inputs. Keep the actual policy entirely on the host."""
   from openpilot.selfdrive.modeld.jetlink import protocol
   raw = memoryview(batch).cast('B')
@@ -139,6 +139,8 @@ def camera_blocks(batch, codec, check, stats, *, framed=False):
   try:
     for i in range(COUNT):
       check()
+      if deadline is not None:
+        require(time.monotonic() < deadline, 'Jetson startup expired during compression')
       image = raw[i*PIXELS:(i+1)*PIXELS]
       encoded = None
       if i < 2 or stats['packed_pairs']:
@@ -161,6 +163,8 @@ def camera_blocks(batch, codec, check, stats, *, framed=False):
         packet.extend(PIXELS.to_bytes(4, 'little'))
         packet.extend(image)
       check()
+      if deadline is not None:
+        require(time.monotonic() < deadline, 'Jetson startup expired during compression')
       if i == 1 and not stats['packed_pairs'] and not framed:
         break
     if i == COUNT-1 and (framed or len(packet) < BATCH-1024):
@@ -413,10 +417,16 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
     # The second step of each reset / fault / follow-up triple recomputes
     # the affected frame. Process time includes all ORT worker threads.
     if COUNT < steps <= COUNT+21 and (steps-COUNT) % 3 == 2:
-      start, cpu = time.monotonic_ns(), time.process_time_ns()
+      # Keep both scheduler reads inside the original recovery deadline.
+      # This is the caller's runnable wait, not a sum over ORT workers.
+      before = thread_queue_ns()
+      start, cpu, thread = time.monotonic_ns(), time.process_time_ns(), time.thread_time_ns()
       output = bound.run(feeds)[0]
-      timings.append(dict(wall_ms=round((time.monotonic_ns()-start)/1e6, 3),
-                          process_cpu_ms=round((time.process_time_ns()-cpu)/1e6, 3)))
+      wall, used, caller = time.monotonic_ns()-start, time.process_time_ns()-cpu, time.thread_time_ns()-thread
+      after = thread_queue_ns()
+      timings.append(dict(wall_ms=round(wall/1e6, 3), process_cpu_ms=round(used/1e6, 3),
+                          main_cpu_ms=round(caller/1e6, 3),
+                          main_queue_ns=after-before if before is not None and after is not None and after >= before else None))
       return {'outputs': output}
     before = thread_queue_ns() if steps <= COUNT else None
     begin = time.monotonic_ns()
@@ -564,15 +574,20 @@ def live_progress(fd, check, gate):
     check()
     require(time.monotonic() < deadline, 'Live worker deadline')
     ready = select.select([fd], [], [], .025)[0]
+    # A late first marker must never replace the startup deadline with
+    # the much longer live window, even after a scheduler stall.
+    require(time.monotonic() < deadline, 'Live worker deadline')
     grant = 0
     if ready:
       part = os.read(fd, 4096)
+      received = time.monotonic()
+      require(received < deadline, 'Live worker deadline')
       if not part:
         break
       if requests <= LIVE_FRAMES:
         require(part == b'B', 'Unexpected live progress')
         if not requests:
-          deadline = min(start+LIVE_SECONDS-2, time.monotonic()+(LIVE_FRAMES-1)*.05+4)
+          deadline = min(start+LIVE_SECONDS-2, received+(LIVE_FRAMES-1)*.05+4)
         requests += 1
         grant = 1
       else:
@@ -1488,6 +1503,10 @@ def verify_cpu_recovery(row, reference):
     # Wall time is rounded to microseconds. CPU time sums all ORT threads.
     require(isinstance(timing, dict) and v.valid_peak(timing.get('process_cpu_ms')) and v.valid_peak(timing.get('wall_ms'))
             and timing['wall_ms'] <= row['recompute_ms'][case]+.001, 'Inconsistent CPU recovery timing')
+    if 'main_queue_ns' in timing or 'main_cpu_ms' in timing:
+      queued = timing.get('main_queue_ns')
+      require('main_queue_ns' in timing and v.valid_peak(timing.get('main_cpu_ms'))
+              and (queued is None or (type(queued) is int and 0 <= queued < 100_000_000_000)), 'Invalid recovery scheduler evidence')
   require(all(row['quarantine_ms'][k] >= row['deadline_ms'] for k in ('late', 'late237')), 'Premature socket quarantine')
   return count
 
@@ -2070,12 +2089,15 @@ def live_frames(peer, check, sm, trial, streams, layout, indices, image, row, th
         row['camera_span_ns'] = eof-first
         raw = memoryview(image).cast('B')
         guard()
+        # Sample the transport clock first. Descheduling between the two
+        # clock reads may shorten a budget but must never extend a slot.
+        dispatch = time.perf_counter_ns()
         now = time.monotonic_ns()
         remaining = min(eof+50_000_000, first+index*50_000_000)-now
         row['last_before_send_ns'] = now-eof
         require(remaining > 0, 'Late live request')
         try:
-          reply = exchange(index, raw, time.perf_counter_ns()+remaining)
+          reply = exchange(index, raw, dispatch+remaining)
         finally:
           row['last_stage'] = exchange.stage
           row['last_eof_to_reply_ns'] = time.monotonic_ns()-eof
@@ -2258,7 +2280,7 @@ def run_session(report, params, sm, pool):
         launched_at = time.monotonic()
         if codec is not None:
           with timed_step(report, 'lossless_pack'), preflight_cpu(report, sm, phase='pack_cpu'):
-            packet = camera_blocks(batch, codec, guard, wire, framed=True)
+            packet = camera_blocks(batch, codec, guard, wire, framed=True, deadline=launched_at+25)
         with timed_step(report, 'jetson_ready'):
           ready = read_exact(peer.stdout.fileno(), 6, guard, launched_at+25)
           require(ready == b'ready\n' or (packet is not None and ready == b'block\n'), 'Jetson not ready')

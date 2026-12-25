@@ -51,7 +51,7 @@ def test_strict_live_receipt(change):
     c.live_verdict(row, receipt, 'a'*64, 2)
 
 
-@pytest.mark.parametrize('fault', [None, 'late_first', 'late_last', 'nan', 'missing', 'early', 'repeat', 'expired', 'stop'])
+@pytest.mark.parametrize('fault', [None, 'late_first', 'late_last', 'nan', 'missing', 'early', 'repeat', 'expired', 'stop', 'dispatch'])
 def test_comma_live_sequence(monkeypatch, fault):
   # Advance a virtual clock through all 9,001 slots without sleeping.
   monkeypatch.setattr(c, 'PIXELS', 8)
@@ -60,7 +60,11 @@ def test_comma_live_sequence(monkeypatch, fault):
   transcript = hashlib.sha256()
   row, grants = {}, []
   now = [1_000_000_000]
-  monkeypatch.setattr(c, 'time', NS(monotonic_ns=lambda: now[0], perf_counter_ns=lambda: now[0], monotonic=lambda: now[0]/1e9))
+  def transport_clock():
+    if fault == 'dispatch' and len(grants) == 3:
+      now[0] += 81_000_000
+    return now[0]
+  monkeypatch.setattr(c, 'time', NS(monotonic_ns=lambda: now[0], perf_counter_ns=transport_clock, monotonic=lambda: now[0]/1e9))
   monkeypatch.setattr(c, 'os', NS(urandom=lambda n: b'k'*n, write=lambda _, token: grants.append(bytes(token)) or 4))
   def read(fd, n, guard, until):
     guard()
@@ -81,6 +85,7 @@ def test_comma_live_sequence(monkeypatch, fault):
     model.timestampEof = stamp + int(fault == 'missing' and i == 19)
     return [(None, i, stamp-10, stamp)]*2
   def exchange(i, raw, deadline):
+    assert not i or fault != 'dispatch', 'A late camera pair reached the USB writer'
     assert i == (len(grants)-2-(len(grants) > 3))
     if fault == 'stop' and i == 7:
       raise ValueError('USB stopped')
@@ -107,6 +112,8 @@ def test_comma_live_sequence(monkeypatch, fault):
     with pytest.raises(ValueError):
       c.live_frames(*args)
     assert not row.get('joint_verified')
+    if fault == 'dispatch':
+      assert row['frames'] == 0 and row['last_before_send_ns'] == 81_000_000
     if fault in ('late_first', 'late_last', 'stop'):
       assert row['frames'] == {'late_first': 0, 'late_last': 9000, 'stop': 6}[fault]
   else:
@@ -553,3 +560,50 @@ def test_independent_camera_buffers_are_canonical_and_scrubbed(monkeypatch, mode
     assert legacy['packed_pairs'] == fast['packed_pairs'] == (0 if mode == 'dense' else 22)
     assert not legacy['buffer_reuse'] and 1 <= fast['slowest_encode']['pair'] <= c.COUNT
   assert fast['buffer_reuse'] and len(scratch) == 1 and not scratch[0].any()
+
+
+@pytest.mark.parametrize('stall', ['poll', 'read', 'grant'])
+def test_first_live_marker_cannot_replace_expired_startup_budget(stall):
+  # Execute the actual serialized Jetson supervisor with a virtual pipe.
+  worker = {}
+  exec(c.worker_program(True, restricted=True), worker)
+  clock, permits, renewals = [12.], [], []
+
+  def pause(stage, value):
+    if stall == stage:
+      clock[0] = 72.
+    return value
+
+  def renew(seq, grant):
+    renewals.append(grant)
+    if stall == 'grant':
+      clock[0] += 455.
+
+  worker.update(os=NS(read=lambda *_: pause('read', b'B'), write=lambda _, data: permits.append(data) or len(data)),
+                select=NS(select=lambda *_: pause('poll', ([1], [], []))), time=NS(monotonic=lambda: clock[0]), renew=renew)
+  with pytest.raises(ValueError, match='Live worker deadline'):
+    worker['live_progress'](1, lambda: None, 2)
+  assert permits == [] and renewals == ([1] if stall == 'grant' else [])
+
+
+@pytest.mark.parametrize('expire', ['before', 'during', 'last'])
+def test_slow_packing_uses_original_ssh_budget_and_wipes_scratch(monkeypatch, expire):
+  clock, calls = [0.], []
+  scratch = np.ones(5, np.uint8)
+
+  def encode(*_):
+    calls.append(1)
+    if expire == 'during' or len(calls) == c.COUNT:
+      clock[0] = 25.
+    return (b'compressed',)
+
+  monkeypatch.setattr(c, 'time', NS(monotonic=lambda: clock[0], monotonic_ns=lambda: int(clock[0]*1e9), thread_time_ns=lambda: 0))
+  monkeypatch.setattr(c, 'reusable_block', lambda *_: (encode, scratch))
+  if expire == 'before':
+    clock[0] = 25.
+  stats = dict(packed_pairs=0)
+  with pytest.raises(ValueError, match='startup expired'):
+    c.camera_blocks(bytearray(c.BATCH), None, lambda: None, stats, deadline=25.)
+  assert not scratch.any() and len(calls) == dict(before=0, during=1, last=c.COUNT)[expire]
+  if calls:
+    assert stats['slowest_encode']['wall_ms'] == 25_000

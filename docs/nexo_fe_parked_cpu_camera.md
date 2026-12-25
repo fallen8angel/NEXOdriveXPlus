@@ -359,3 +359,17 @@ comma-overlay.tar와 jetson-overlay.tar에는 원본 운영체제나 계정 데�
 ajouatom/openpilot carrot-wip `37aecf1c6f5d8a048a1a5a11dcfa6d0f375ff423`의 tools/jetlink/{setup_gadget.sh,install_server.sh}, third_party/jetlink/jetlink/{transport/ffs.py,transport/priority.py,transport/request_writer.py,block_codec.py,server/backends/ort/worker.py}를 확인했습니다. 실행 파일 사전 검사와 한정된 버퍼 재사용을 참고했습니다. Jetlink는 MIT이며 기존 LICENSE.jetlink를 유지합니다. countpia-a/openpilot carrot-wip `a00bbf2937fd4b68e20623c1dc1aeda2a83a1b1b`의 FFS·코덱·설치 스크립트가 같고 ajouatom/carrot-jetson main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 설치 스크립트도 같습니다. 활성 기기의 USB 해제, 공용 그룹 권한, 우선순위 변경은 적용하지 않았습니다.
 
 commaai/agnos-builder `c58d12b539d863edcec0f2daabda43604d7d9b38`의 VERSION, Dockerfile.agnos, build_system.sh 및 userspace/usr/comma/{set_adb.sh,adbd}를 확인했습니다. 외부 실행 파일이나 소스를 추가로 복사하지 않았습니다. 변경 범위는 정차 연구용 parked_pair.py, parked_cpu.py, 관련 시험과 문서입니다.
+
+## 33058677 이후 정차 검사에서 만료된 송신 차단
+
+아래 값은 개발 환경에서 주입한 결과입니다. 93137796의 실차 기록을 새 실측으로 사용하지 않았습니다. 33058677 개발용 2프로세스 시험에서 발생한 266.122645ms 복귀 실패는 미해결입니다. 당시 격리 60.183367ms, 재계산 205.939278ms 중 바인딩 실행이 205.36ms였습니다. 당시에 측정하지 않은 스레드 대기 시간은 추산하지 않습니다.
+
+- Jetson에서 첫 시작 신호가 60초 만료 시각이나 그 이후에 도착하면 긴 실시간 검사 시간으로 바뀌던 문제를 재현했습니다. 직렬화된 감독 코드에 가상 시간을 주입했을 때 수정 전에는 두 번 허가했고, 수정 후에는 대기와 읽기 모두 종료 시각을 다시 확인하여 한 건도 허가하지 않았습니다.
+- 콤마에서 카메라 촬영 종료 시각 기준으로 남은 시간을 계산한 직후 81ms 지연을 주입했습니다. 이전에는 송신 기한이 131ms로 밀려 한 번 전송한 뒤 응답을 거부했습니다. 이제 전송용 시계부터 읽어 원래의 50ms 기한을 넘긴 요청을 송신 전에 거부합니다. 전송 중에도 기존 USB 작업자의 절대 기한과 응답 검증을 유지합니다.
+- 무손실 압축 도중에도 SSH 준비에 주어진 기존 25초를 공유합니다. 첫 압축 전, 첫 압축 중, 마지막 압축 중 기한이 끝나면 전송 없이 중단하고 임시 버퍼를 지웁니다.
+- 격리 복귀 7종 각각에 대해 재계산 호출 스레드의 CPU 시간과 누적 실행 대기 증가분을 추가합니다. recovery.inference_ms의 main_cpu_ms는 호출 스레드의 실행 시간, main_queue_ns는 실행 대기 증가분입니다. 읽지 못하면 대기는 null입니다. process_cpu_ms는 다른 작업 스레드를 포함합니다. 같은 구간에 겹치는 값이므로 서로 합산하지 않습니다. 측정 비용은 복귀 기한에 포함합니다.
+- 기존 부팅 파일 검사에 콤마의 systemctl, bash, mount, umount와 계정 UID 중복 검사를 추가합니다. AGNOS의 기존 watcher보다 먼저 adbd를 직접 시작하는 의존성과 Jetson 전용 소켓을 거치지 않는 기존 AI3 서비스 인스턴스가 있는 이미지도 거부합니다. 누락·충돌 8종을 재현했습니다. 정적 검사로 실행 파일 전체의 무결성이나 실제 부팅을 판단할 수는 없습니다.
+
+개발 PC의 새 합성 24쌍에서 원본 CPU와 분할 경로의 FP16 출력 61,824개 및 내부 상태가 일치했습니다. 실제 원본 ONNX와 기존 고정 그래프를 사용했고, ARM 실행 조건과 코어 수는 모의했습니다. 격리 복귀 7종 중 가장 오래 걸린 237ms 지연 주입 사례의 전체 복귀는 198.378795ms, 바인딩은 145.494ms, 호출 스레드 CPU는 142.177ms, 대기는 3.320733ms였습니다. 분할은 24회 모두 50ms를 넘었습니다. 실제 Jetson에서의 시간은 미검증입니다.
+
+읽기 전용으로 ajouatom/openpilot carrot-wip `37aecf1c6f5d8a048a1a5a11dcfa6d0f375ff423`의 third_party/jetlink/jetlink/transport/ffs.py (`213f9cc7a6ea5d5f9ef836d0df6bf8029a168349`)와 server/backends/ort/worker.py (`a8bc9962bc30f712bab5ddd415204b26c54f517b`), tools/jetlink/install_server.sh (`7b26e53c75fb6ae1d2f2d97bb049cace540c8cf5`)를 대조했습니다. 전송 준비가 같은 기한을 쓰는 방식과 실행 파일 사전 확인을 참고했습니다. countpia-a/openpilot carrot-wip `a00bbf2937fd4b68e20623c1dc1aeda2a83a1b1b`은 세 파일이 같았고 ajouatom/carrot-jetson main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`은 작업자와 설치 스크립트가 같았습니다. commaai/agnos-builder `c58d12b539d863edcec0f2daabda43604d7d9b38`의 userspace/services.sh, usr/comma/set_adb.sh 및 ADB 서비스 구성을 확인했습니다. Jetlink MIT 라이선스는 기존 LICENSE.jetlink에 있습니다. 외부 코드를 추가로 복사하지 않았습니다. parked_cpu.py, parked_pair.py와 정차 시험 및 이 연구 문서만 변경했습니다.

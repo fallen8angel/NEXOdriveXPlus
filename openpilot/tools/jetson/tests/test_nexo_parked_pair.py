@@ -16,11 +16,16 @@ UID = 1093
 ARM_HEADER = b'\x7fELF\x02\x01\x01'+bytes(9)+b'\x03\0\xb7\0'+bytes(44)
 
 
+PROGRAMS = ('systemctl', 'bash', 'mount', 'umount')
+
+
 def stock_members(out, base, *, no_exec=None):
   for name, data in base.items():
-    if name in ('usr/comma/adbd', 'usr/comma/set_adb.sh', 'usr/bin/python3.10', 'usr/bin/python3.12') and isinstance(data, bytes):
+    if isinstance(data, bytes) and (name in ('usr/comma/adbd', 'usr/comma/set_adb.sh') or name.startswith(('usr/bin/', 'bin/'))):
       entry = tarfile.TarInfo(name)
       entry.size, entry.mode = len(data), 0o644 if name == no_exec else 0o755
+      if name != no_exec and name in ('usr/bin/mount', 'usr/bin/umount'):
+        entry.mode = 0o4755
       out.addfile(entry, io.BytesIO(data))
     else:
       pair.image.add_assets(out, {name: data})
@@ -40,6 +45,8 @@ def inputs(tmp_path, monkeypatch):
   def profile(path):
     return pair.image.agnos_session.owner.PROFILE if all((path/p).read_bytes() == p.encode() for p in pair.STOCK) else {}
   monkeypatch.setattr(pair, 'agnos_profile', profile)
+  comma.update({'usr/bin/'+name: ARM_HEADER for name in PROGRAMS})
+  comma['bin'] = 'usr/bin'
   comma.update({'usr/bin/python3': 'python3.12', 'usr/bin/python3.12': ARM_HEADER, 'usr/comma/adbd': b'fixture',
                 'etc/passwd': b'comma:x:1000:1000::/home/comma:/bin/bash\n'})
   monkeypatch.setattr(pair, 'ADBD_SHA', hashlib.sha256(comma['usr/comma/adbd']).hexdigest())
@@ -389,3 +396,31 @@ def test_build_layers_reach_final_verifier_but_missing_dependency_fails(tmp_path
   final[i] = broken
   with pytest.raises(ValueError, match='executable'):
     pair.verify_pair(*final, UID)
+
+
+@pytest.mark.parametrize('fault', [*PROGRAMS, 'bin', 'uid', 'early', 'broker', 'alias', 'split', 'no_exec'])
+def test_owner_and_broker_startup_order(tmp_path, inputs, fault):
+  comma, host, stage = inputs
+  if fault in PROGRAMS:
+    del comma['usr/bin/'+fault]
+  if fault == 'bin':
+    comma['bin'] = 'opt/bin'
+  if fault == 'uid':
+    comma['etc/passwd'] += b'second:x:01000:999::/:/bin/sh\n'
+  if fault == 'early':
+    comma[pair.START+'adbd.service'] = '/'+pair.SYSTEM+'adbd.service'
+  if fault == 'broker':
+    host[pair.START+'nexo-fe-ai3@early.service'] = '../'+pair.BROKER
+  if fault == 'alias':
+    comma['bin'] = '/usr/bin'
+  if fault == 'split':
+    del comma['bin']
+    for name in ('mount', 'umount', 'bash'):
+      comma['bin/'+name] = comma.pop('usr/bin/'+name)
+  if fault in ('alias', 'split'):
+    stage()
+    pair.verify_pair(tmp_path/'pair/comma.tar', tmp_path/'pair/jetson.tar', UID)
+  else:
+    with pytest.raises(ValueError, match='executable|bin link|account|adbd startup|broker instance'):
+      stage(no_exec='usr/bin/umount' if fault == 'no_exec' else None, overlays=True)
+    assert not (tmp_path/'pair').exists()

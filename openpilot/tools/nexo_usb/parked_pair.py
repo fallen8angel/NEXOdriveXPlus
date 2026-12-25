@@ -37,10 +37,10 @@ def stock_start(names, target):
 
 def startup_programs(archive, names, comma):
   """Resolve absolute ExecStart paths inside the input tar only. Never execute a guest binary."""
-  def executable(key):
+  def executable(key, *, stock_mount=False):
     entry = names.get(key)
     require(entry is not None and entry.isfile() and entry.uid == 0 and entry.size > 0
-            and not entry.mode & 0o6022 and entry.mode & 0o100, 'Missing or unsafe executable '+key)
+            and not entry.mode & (0o2022 if stock_mount else 0o6022) and entry.mode & 0o100, 'Missing or unsafe executable '+key)
     return entry
 
   # Ubuntu uses a local python3 -> python3.x symlink. No traversal into
@@ -56,6 +56,18 @@ def startup_programs(archive, names, comma):
   require(len(header) == 64 and header[:7] == b'\x7fELF\x02\x01\x01' and header[16:18] in (b'\x02\0', b'\x03\0')
           and header[18:20] == b'\xb7\0', 'Expected an AArch64 Python executable')
   if comma:
+    # The watcher uses /bin/bash. The before-bind owner reads systemd
+    # state and needs both mount and umount, including failed startup.
+    executable('usr/bin/systemctl')
+    prefix = 'bin/'
+    link = names.get('bin')
+    if link is not None and link.issym():
+      require(link.uid == 0 and link.linkname in ('usr/bin', '/usr/bin'), 'Unexpected system bin link')
+      prefix = 'usr/bin/'
+    elif link is not None:
+      require(link.isdir() and link.uid == 0 and not link.mode & 0o022, 'Unsafe system bin directory')
+    for program in ('bash', 'mount', 'umount'):
+      executable(prefix+program, stock_mount=program in ('mount', 'umount'))
     executable('usr/comma/set_adb.sh')
     adbd = executable('usr/comma/adbd')
     require(adbd.size <= 1 << 20 and hashlib.sha256(archive.extractfile(adbd).read()).hexdigest() == ADBD_SHA,
@@ -85,6 +97,10 @@ def inspect_base(archive, uid, files, *, built=False):
       require(entry.isdir() and entry.uid == 0 and not entry.mode & 0o022, 'Unsafe boot directory')
     if key.startswith(('usr/lib/systemd/system/', 'etc/systemd/system/', 'lib/systemd/system/')):
       require(not any(p.endswith('.d') and p[:-2] in stock for p in path.parts), 'Unexpected unit override')
+      if uid is None and path.name == 'adbd.service':
+        require(key == SYSTEM+'adbd.service', 'Unexpected independent adbd startup')
+      if uid is not None:
+        require(not any(p.startswith('nexo-fe-ai3@') for p in path.parts), 'Existing AI broker instance')
       if path.name in stock and key.startswith('etc/systemd/system/'):
         require(path.parent.name.endswith('.wants') and entry.issym(), 'Masked or replaced stock unit')
 
@@ -98,8 +114,11 @@ def inspect_base(archive, uid, files, *, built=False):
 
   if uid is None:
     # The FFS endpoint owner is selected by name before the first bind.
-    users = [row.split(b':') for row in read('etc/passwd', 1 << 20).splitlines() if row.startswith(b'comma:')]
-    require(len(users) == 1 and len(users[0]) == 7 and all(v.isdigit() and 0 < int(v) < 65534 for v in users[0][2:4]),
+    rows = [line.split(b':') for line in read('etc/passwd', 1 << 20).splitlines() if line]
+    require(all(len(row) == 7 and row[2].isdigit() for row in rows), 'Invalid account table')
+    users = [row for row in rows if row[0] == b'comma']
+    require(len(users) == 1 and all(v.isdigit() and 0 < int(v) < 65534 for v in users[0][2:4])
+            and sum(int(row[2]) == int(users[0][2]) for row in rows) == 1,
             'Missing or ambiguous comma endpoint account')
     for target in (*STOCK[3:], COMMA):
       stock_start(names, target)

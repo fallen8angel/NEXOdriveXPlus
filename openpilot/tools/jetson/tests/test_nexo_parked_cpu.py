@@ -759,7 +759,7 @@ def test_sof_gap_vs_blind_poll_and_setup_veto(monkeypatch, blind):
                                    'wall_overrun', 'late', 'late237', 'wrong_next', 'over_budget', 'ok', 'one_cpu',
                                    'missing_policy', 'changed_cpus', 'unexpected_spin', 'unverified_policy',
                                    'missing_threads', 'extra_worker', 'boolean_threads', 'many_cpus',
-                                   'queue_short', 'queue_bool', 'queue_negative'])
+                                   'queue_short', 'queue_bool', 'queue_negative', 'late_queue', 'late_missing', 'late_cpu'])
 def test_full_cpu_receipt(fault):
   original = np.zeros((c.COUNT, c.OUTPUTS), '<f2')
   original[:, 0] = np.arange(c.COUNT)
@@ -783,6 +783,14 @@ def test_full_cpu_receipt(fault):
                   next_frame_sha256=hashlib.sha256(original[2].tobytes()*7).hexdigest(),
                   quarantine_ms=wait, recompute_ms=cpu, elapsed_ms={k: wait[k]+cpu[k] for k in cases},
                   inference_ms={k: dict(wall_ms=64, process_cpu_ms=107) for k in cases})
+  recovery['inference_ms']['late'].update(main_queue_ns=3_000_000, main_cpu_ms=57.)
+  recovery['inference_ms']['late237'].update(main_queue_ns=None, main_cpu_ms=55.)
+  if fault == 'late_queue':
+    recovery['inference_ms']['late']['main_queue_ns'] = False
+  if fault == 'late_missing':
+    del recovery['inference_ms']['late237']['main_queue_ns']
+  if fault == 'late_cpu':
+    recovery['inference_ms']['late']['main_cpu_ms'] = -1
   if fault == 'missing_time':
     del recovery['inference_ms']['auth']
   if fault == 'missing_policy':
