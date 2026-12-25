@@ -367,3 +367,145 @@ def test_retired_four_thread_flag_cannot_start(monkeypatch):
   with pytest.raises(SystemExit) as exc:
     c.main()
   assert exc.value.code == 2
+
+
+@pytest.mark.parametrize('allowed', [True, False])
+def test_independent_park_proof_does_not_block_camera_reader(monkeypatch, allowed):
+  import threading
+  sm, trace, polls = object(), {}, []
+  release = threading.Event()
+  main = threading.get_ident()
+  def proof():
+    assert threading.get_ident() != main and release.wait(2)
+    return allowed, 'independent rejection'
+  def poll(params, reader):
+    assert reader is sm and threading.get_ident() == main
+    polls.append(reader)
+    if len(polls) == 2:
+      release.set()
+  monkeypatch.setattr(c.p.park, 'live_park_proof', proof)
+  monkeypatch.setattr(c.p, 'parked', poll)
+  if allowed:
+    c.p.concurrent_proof(None, sm, trace)
+    assert len(polls) >= 3
+  else:
+    with pytest.raises(ValueError, match='independent rejection'):
+      c.p.concurrent_proof(None, sm, trace)
+  assert trace['park_proof']['polls'] >= 2
+
+
+def test_no_gain_after_negotiation_uses_raw_frames_and_two_attempts():
+  calls = []
+  codec = NS(encode=lambda header, payload: calls.append(header))
+  batch = np.arange(c.BATCH, dtype=np.uint8).tobytes()
+  packet = c.camera_blocks(batch, codec, lambda: None, dict(packed_pairs=0), framed=True)
+  expected = b''.join(c.PIXELS.to_bytes(4, 'little')+batch[i:i+c.PIXELS] for i in range(0, c.BATCH, c.PIXELS))
+  assert packet == expected and len(calls) == 2
+
+
+def test_host_usb_observation_separates_interface_and_permissions(tmp_path):
+  device = tmp_path/'1-3'
+  net = device/'1-3:1.0'
+  net.mkdir(parents=True)
+  (tmp_path/'cdc_ncm').mkdir()
+  (net/'driver').symlink_to(tmp_path/'cdc_ncm')
+  for name, value in dict(idVendor='04d8', idProduct='1234', busnum='1', devnum='7', speed='5000').items():
+    (device/name).write_text(value)
+  worker = {}
+  exec(c.worker_program(), worker)
+  def sample():
+    return worker['host_usb_status'](net, c.FE_IDS, tmp_path)
+  assert sample()['ai_interfaces'] == 0 and sample()['usbfs_rw'] is False
+  ai = device/'1-3:1.3'
+  ai.mkdir()
+  (ai/'interface').write_text('NEXO FE AI bench\n')
+  assert sample()['ai_interfaces'] == 1 and not sample()['usbfs_rw']
+  (tmp_path/'001').mkdir()
+  (tmp_path/'001'/'007').touch()
+  assert sample()['usbfs_rw'] and sample()['superspeed']
+  (device/'idVendor').write_text('1234')
+  assert sample()['status'] == 'unverified'
+
+
+@pytest.mark.parametrize('loss', ['listener', 'carrier', 'interface', None])
+def test_ncm_ssh_only_boundary_veto(monkeypatch, loss):
+  before = dict(usb0_ifindex=11, carrier=True, port7000_listeners=[123])
+  after = dict(before)
+  evidence = {}
+  monkeypatch.setattr(c.v, 'home_ncm_snapshot', lambda: after)
+  def run():
+    with c.local_reads() as pool, c.protected_ncm(before, lambda delay=0: None, evidence, pool) as check:
+      check()
+      if loss:
+        after.update(dict(listener=dict(port7000_listeners=[456]), carrier=dict(carrier=False), interface=dict(usb0_ifindex=12))[loss])
+  if loss:
+    with pytest.raises(ValueError, match='listener changed'):
+      run()
+    assert not evidence['passed']
+  else:
+    run()
+    assert evidence['passed'] and evidence['samples'] >= 2
+
+
+@pytest.mark.parametrize('fault', ['hash', 'input', 'time', 'stage', 'missing', 'drift', None])
+def test_split_never_substitutes_reference_or_weakens_live_gate(fault):
+  expected = np.zeros((c.COUNT, c.OUTPUTS), np.float16)
+  report = dict(cpu_comparison={'different_values': 0})
+  row = dict(ns=[51_000_000]*c.COUNT, stage_max_ms=[9., 10., 15., 17.], status='measured',
+             sha256=hashlib.sha256(expected).hexdigest(), first_changed_input_index={}, comparison=report['cpu_comparison'].copy())
+  if fault == 'hash':
+    row['sha256'] = '0'*64
+  elif fault == 'input':
+    row['first_changed_input_index']['action_t'] = 3
+  elif fault == 'time':
+    row['ns'][15] = True
+  elif fault == 'stage':
+    row['stage_max_ms'][2] = float('nan')
+  elif fault == 'missing':
+    row = None
+  elif fault == 'drift':
+    row['comparison']['different_values'] = 1
+  if fault:
+    with pytest.raises(ValueError):
+      c.verify_split(report, row, expected)
+    assert not report.get('arm_split', {}).get('bit_exact')
+  else:
+    c.verify_split(report, row, expected)
+    assert report['arm_split']['bit_exact'] and report['arm_split']['over_50ms'] == 24
+    assert not report.get('cpu_bit_exact')
+  c.verify_split(report, dict(status='unrecognized_export'), expected)
+  assert not report['arm_split']['bit_exact']
+
+
+@pytest.mark.parametrize('failure', [PermissionError, ValueError, FileNotFoundError])
+def test_only_missing_proof_can_be_rechecked_before_ssh(monkeypatch, failure):
+  report, probes = dict(request_bulk=True), []
+  def owner(index):
+    probes.append(index)
+    if len(probes) == 1:
+      raise failure
+    return {'mapped': True}
+  def capture(params, sm, ctx, trace, **kw):
+    trace['matched_camera_frames'] = 24
+    record = dict(wide=True, hud_connected_before=True, hud_connected_after=True, frames=24)
+    return record, bytearray(c.BATCH), None, None
+  def stop(*args):
+    raise ValueError('stop before SSH')
+  samples = iter([dict(usb0_ifindex=11, carrier=True, port7000_listeners=[1]),
+                  dict(usb0_ifindex=11, carrier=True, port7000_listeners=[2])])
+  monkeypatch.setattr(c.v, 'bulk_gadget', lambda: c.FE_IDS)
+  monkeypatch.setattr(c.v, 'agnos_owner_proof', owner)
+  monkeypatch.setattr(c.p, 'ncm_baseline', lambda: next(samples))
+  monkeypatch.setattr(c.p, 'sha256_file', lambda f: (c.MODEL,))
+  monkeypatch.setattr(c.p, 'capture', capture)
+  monkeypatch.setattr(c.p, 'shutdown_link', lambda *args: None)
+  monkeypatch.setattr(c.p, 'parked', lambda *args: None)
+  monkeypatch.setattr(c.p, 'memory_floor', lambda *args: None)
+  monkeypatch.setattr(c, 'display_peer', lambda link: 1)
+  monkeypatch.setattr(c, 'management_selector', lambda: 'dummy')
+  monkeypatch.setattr(c.probe, 'ssh_command', lambda path: [])
+  monkeypatch.setattr(c, 'preflight_cpu', stop)
+  missing = failure is FileNotFoundError
+  with c.local_reads() as pool, pytest.raises(ValueError, match='changed during mapping' if missing else 'stop before SSH'):
+    c.run_session(report, None, NS(admit=lambda params: None), pool)
+  assert probes == ([3, 3] if missing else [3]) and not report['ssh_started']

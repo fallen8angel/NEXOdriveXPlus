@@ -625,12 +625,33 @@ def collect(streams, layout, check, raw, stamps=None, *, indices=None, digest=No
   return record
 
 
-def prepare_park(params, sm, trace):
+def concurrent_proof(params, sm, trace):
+  """Keep the existing camera subscriber current during the independent P check."""
+  from concurrent.futures import ThreadPoolExecutor, wait
+  start = time.monotonic()
+  row = trace['park_proof'] = dict(polls=0)
+  try:
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='p24-proof') as reader:
+      proof = reader.submit(park.live_park_proof)
+      while not wait([proof], timeout=.012).done:
+        parked(params, sm)
+        row['polls'] += 1
+      allowed, reason = proof.result()
+      require(allowed, reason)
+      parked(params, sm)
+  finally:
+    row['wall_ms'] = round((time.monotonic()-start)*1000, 3)
+
+
+def prepare_park(params, sm, trace, *, monitor=False):
   """Prove park from service metadata before opening any camera streams."""
   trace['stage'] = 'park_proof'
   vehicle(params)
-  allowed, reason = park.live_park_proof()
-  require(allowed, reason)
+  if monitor:
+    concurrent_proof(params, sm, trace)
+  else:
+    allowed, reason = park.live_park_proof()
+    require(allowed, reason)
   # Require a complete second sample window in our own subscriber after the initial proof.
   trace['stage'] = 'vehicle_messages'
   until = time.monotonic()+4
@@ -643,7 +664,7 @@ def prepare_park(params, sm, trace):
 
 def capture(params, sm, ctx, trace, *, projection=None, digest=None):
   from openpilot.tools.jetson.state import read_fresh, RUNTIME
-  prepare_park(params, sm, trace)
+  prepare_park(params, sm, trace, monitor=projection is not None)
   trace['stage'] = 'camera_setup'
   setup = trace['setup_ms'] = {}
   def timed(name, fn, *args):
