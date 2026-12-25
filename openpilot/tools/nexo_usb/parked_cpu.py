@@ -33,9 +33,15 @@ ROOT, MODEL, IMAGES, RESIDENT_MIN = v.ROOT, v.MODEL, v.IMAGES, v.RESIDENT_MIN
 snapshot, BoundCPU, usb_runner, panel_recovery = v.snapshot, v.BoundCPU, v.usb_runner, v.panel_recovery
 HudWindow, bulk_host = v.HudWindow, v.bulk_host
 cpu_execution_graph, ARM_EXPORT, arm_files, arm_chain = v.cpu_execution_graph, v.ARM_EXPORT, v.arm_files, v.arm_chain
+sealed_file, policy_bindings = v.sealed_file, v.policy_bindings
+# Keep the exact 4/2/6/2 segment boundaries and thread counts tested on FE.
+# Use only the existing fixed policy matrices and CPU bindings, no graph rewrites of vision.
+PARKED_BIND = ('u8', False, False, 2, 1, False, None, False, True, True, False, None, (), (), 0, 0, False, (False, 0), 0)
 usb_receive, usb_send = v.usb_receive, v.usb_send
 bulk_target = v.bulk_target
 FE_IDS = (0x04d8, 0x1234)
+PARKED_RUN = Path('/run/nexo-fe-parked')
+BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
 take_research_lock, usb_interface, cpu_references = v.take_research_lock, v.usb_interface, v.cpu_references
 STREAMS = ('roadCameraState', 'wideRoadCameraState', 'modelV2')
 LIVE_FRAMES = 9001
@@ -230,7 +236,18 @@ def split_screen(replay, spec, path, first, signatures, inputs):
     parts = arm_files(model, stack)
     del model
     require(supervisor.available() >= supervisor.RUNTIME_FLOOR, 'Split CPU reserve')
-    chain = arm_chain(parts)
+    bound = getattr(replay, 'bind_policy', False)
+    prepare = time.monotonic_ns()
+    if bound:
+      # Read from our sealed memfd. policy_bindings checks the input hash,
+      # cast types, sizes and resulting pinned graph before creating any session.
+      graph, weights = policy_bindings(parts[3].read_bytes())
+      parts[3] = (stack.enter_context(sealed_file(graph)), weights)
+      require(supervisor.available() >= supervisor.RUNTIME_FLOOR, 'Bound policy reserve')
+    chain = arm_chain(parts, schedule=PARKED_BIND if bound else None)
+    setup_ns = time.monotonic_ns()-prepare
+    require(supervisor.available() >= supervisor.RUNTIME_FLOOR, 'ARM chain reserve')
+    cpu = []
     def checked(feeds):
       i = len(calls)
       current = signatures(feeds)
@@ -239,7 +256,9 @@ def split_screen(replay, spec, path, first, signatures, inputs):
         if current[key] != inputs[i][key]:
           differences.setdefault(key, i)
       start = time.monotonic_ns()
+      begin = time.process_time_ns()
       outputs = chain.run(feeds)
+      cpu.append(time.process_time_ns()-begin)
       calls.append(time.monotonic_ns()-start)
       return outputs
     run = usb_runner(spec, SimpleNamespace(run=checked), None, 'native2', resettable=True)
@@ -247,6 +266,8 @@ def split_screen(replay, spec, path, first, signatures, inputs):
     delta = replay.difference(actual, np.stack(replay.expected), spec)
     require(len(calls) == COUNT and all(len(row) == COUNT for row in chain.durations), 'Short split CPU trial')
     return dict(status='measured', ns=calls, stage_max_ms=[round(max(row), 6) for row in chain.durations],
+                process_ns=cpu, setup_ns=setup_ns, policy_weights=len(weights) if bound else 0,
+                stage_mean_ms=[round(sum(row)/COUNT, 6) for row in chain.durations],
                 first_changed_input_index=differences, comparison=delta, sha256=hashlib.sha256(actual).hexdigest())
 
 
@@ -336,6 +357,7 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
                  provider=provider, recovery=recovery, panel_window=cpu_panel, bound_ns=calls)
   if getattr(replay, 'host_usb', None) is not None:
     receipt['host_usb'] = replay.host_usb
+    receipt['hud_launch'] = hud_arguments(hud.identity[0] if getattr(hud, 'identity', None) else None)
   if recovery and getattr(replay, 'screen_split', False):
     receipt['arm_split'] = split_screen(replay, spec, original_path, first, signatures, inputs)
     require(hashlib.sha256(replay.data).hexdigest() == replay.digest, 'Split modified camera batch')
@@ -607,7 +629,26 @@ def host_usb_status(net, ids, usbfs=Path('/dev/bus/usb')):
     return dict(status='unverified', error=type(exc).__name__)
 
 
-def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=False, inspect_usb=False):
+def hud_arguments(pid, proc=Path('/proc')):
+  """Observe just a numeric override, never log process arguments or infer a physical rate from them."""
+  if type(pid) is not int or pid <= 1:
+    return dict(source='unverified')
+  try:
+    path = proc/str(pid)
+    args = (path/'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+    if not any(a.endswith(b'/hud.py') or a == b'openpilot.tools.jetson.hud' for a in args):
+      return dict(source='unverified')
+    values = [args[i+1] if a == b'--fps' else a[6:] for i, a in enumerate(args) if a == b'--fps' or a.startswith(b'--fps=')]
+    if not values:
+      return dict(source='no_override')
+    if len(values) == 1 and values[0].isdigit() and 1 <= int(values[0]) <= 120:
+      return dict(source='explicit', fps=int(values[0]))
+  except (OSError, ValueError, IndexError):
+    pass
+  return dict(source='unverified')
+
+
+def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=False, inspect_usb=False, bind_policy=False):
   import shutil
   import stat
   import resource
@@ -656,6 +697,7 @@ def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=
     replay = ParkedReplay(digest)
     replay.live_threads = live_threads
     replay.screen_split = screen_split
+    replay.bind_policy = bind_policy
     if inspect_usb:
       replay.host_usb = host_usb_status(Path('/sys/class/net')/iface/'device', FE_IDS)
     try:
@@ -681,7 +723,7 @@ def worker_definition(obj):
   # Python 3.12 finds a class by parsing the entire module. Both approved
   # classes are top-level with their constructor first. Locate the constructor
   # by its code object, then tokenize just the enclosing class.
-  require(obj in (v.BoundCPU, ParkedReplay, HudWindow), 'Unexpected CPU worker class')
+  require(obj in (v.BoundCPU, v.ChainFinite, ParkedReplay, HudWindow), 'Unexpected CPU worker class')
   lines, ctor = inspect.findsource(obj.__init__)
   start = lines.index(f'class {obj.__name__}:\n', max(0, ctor-8), ctor)
   block = inspect.getblock(lines[start:])
@@ -697,13 +739,15 @@ from pathlib import Path
 from contextlib import ExitStack, contextmanager
 '''
   values = dict(COUNT=COUNT, PIXELS=PIXELS, BATCH=BATCH, OUTPUTS=OUTPUTS, ROW_BYTES=ROW_BYTES, FE_IDS=FE_IDS,
-                ARM_CHAIN=v.ARM_CHAIN, ARM_EXPORT=v.ARM_EXPORT, JETLINK_FUSED=False,
+                ARM_CHAIN=v.ARM_CHAIN, ARM_EXPORT=v.ARM_EXPORT, JETLINK_FUSED=False, JETLINK_BUNDLE=False,
+                ARM_SCHEDULES=(PARKED_BIND,), PARKED_BIND=PARKED_BIND, BOUND_POLICY_SHA=v.BOUND_POLICY_SHA,
                 MODEL=v.MODEL, IMAGES=v.IMAGES, RESIDENT_MIN=v.RESIDENT_MIN, JETLINK_PANEL=False, HOME_HUD=False)
   source += f'ROOT = Path({str(v.ROOT)!r})\n' + ''.join(f'{k}={value!r}\n' for k, value in values.items())
   source += '\n'.join(worker_definition(f) for f in (
     require, v.take_research_lock, v.usb_interface, v.cpu_references, v.snapshot, v.BoundCPU, v.panel_history, v.usb_runner,
     v.usb_tag, v.usb_send, v.usb_receive, v.bridge_reply, v.bridge_values, v.recovery_step, v.panel_recovery,
-    v.cpu_execution_graph, v.partition_bytes, v.cut_stage, v.sealed_file, v.arm_files, v.arm_chain, split_screen, host_usb_status,
+    v.cpu_execution_graph, v.partition_bytes, v.cut_stage, v.sealed_file, v.arm_files, v.ChainFinite, v.policy_bindings,
+    v.arm_chain, split_screen, host_usb_status, hud_arguments,
     HudWindow, panel_window, ParkedReplay, upload_codec, binding_threads, comparison_binding, cpu_compare, cpu_child, renew, supervised, cpu_host))
   if bulk:
     source += f'\nJETSON_AI_FD=False\nOUTAGE_MS={v.OUTAGE_MS}\nLIVE_FRAMES={LIVE_FRAMES}\nLIVE_SECONDS={LIVE_SECONDS}\n'
@@ -718,12 +762,13 @@ def packed_program(bulk=False):
   return v.bundle_source(worker_program(True) if bulk else worker_program())
 
 
-def worker_source(digest, bulk=False, *, compact=False, screen_split=False, inspect_usb=False):
+def worker_source(digest, bulk=False, *, compact=False, screen_split=False, inspect_usb=False, bind_policy=False):
   require(p.valid_digest(digest), 'Invalid transfer digest')
+  require(not bind_policy or screen_split, 'Policy bindings require ARM screen')
   if screen_split or inspect_usb:
     return ((packed_program(True) if bulk else packed_program())
             + f'\ncpu_host({digest!r}, {bool(bulk)!r}, compact={bool(compact)!r}, screen_split={bool(screen_split)!r},'
-            + f' inspect_usb={bool(inspect_usb)!r})\n')
+            + f' inspect_usb={bool(inspect_usb)!r}, bind_policy={bool(bind_policy)!r})\n')
   if compact:
     return (packed_program(True) if bulk else packed_program()) + f'\ncpu_host({digest!r}, {bulk!r}, compact=True)\n'
   if bulk:
@@ -1001,7 +1046,7 @@ class BulkTrial:
     self.outputs = hashlib.sha256()
 
   def confirm_mapping(self):
-    require(v.bulk_gadget() == FE_IDS and v.agnos_owner_proof(3) == self.owner, 'Changed parked Bulk mapping')
+    require(v.bulk_gadget() == FE_IDS and transport_identity() == self.owner, 'Changed parked Bulk mapping')
 
   def advance(self, index, check, deadline):
     # A repeated SSH grant is a heartbeat only. Never send the same frame twice.
@@ -1046,6 +1091,19 @@ class BulkTrial:
     check()
 
 
+def cpu_token(fd, check, deadline):
+  # The tag has just been guarded and read. The supervisor sends P and
+  # its five bytes in one write. Consume only available bytes here, then
+  # poll under the same deadline for a short delivery. The fresh guard
+  # immediately before each grant is mandatory in both cases.
+  if not select.select([fd], [], [], 0)[0]:
+    return read_exact(fd, 5, check, deadline)
+  token = os.read(fd, 5)
+  require(token, 'Truncated Jetson response')
+  require(time.monotonic() < deadline, 'Expired Jetson response')
+  return token if len(token) == 5 else token + read_exact(fd, 5-len(token), check, deadline)
+
+
 def receive(peer, check, sm, report, bulk=None):
   fd = peer.stdout.fileno()
   deadline = time.monotonic()+65
@@ -1082,7 +1140,7 @@ def receive(peer, check, sm, report, bulk=None):
         result = relay[:2*ROW_BYTES]
         receipt = json.loads(relay[2*ROW_BYTES:], object_pairs_hook=receipt_fields)
         checkpoint = report['cpu_checkpoint'] = dict(cpu_frames=done, parallel_model_frame=observed or None,
-                                                      screen_split=report.get('screen_split', False))
+                                                      screen_split=report.get('screen_split', False), bind_policy=report.get('bind_policy', False))
         verify(checkpoint, result, receipt, bulk.digest)
         require(receipt.get('bulk_window') is None, 'Premature Bulk evidence')
         checkpoint['cpu_hud'] = hud_writes(receipt['panel_window'])
@@ -1095,7 +1153,7 @@ def receive(peer, check, sm, report, bulk=None):
         bulk.confirm_mapping()
       break
     require(tag == b'P', 'Unknown CPU status')
-    challenge = read_exact(fd, 5, check, deadline)
+    challenge = cpu_token(fd, check, deadline)
     # The supervisor issues two zero-progress challenges before reading the worker pipe.
     require(challenge[:4] == seq.to_bytes(4, 'little') and stage <= challenge[4] <= maximum
             and (not relayed or challenge[4] == COUNT) and (seq >= 2 or challenge[4] == 0), 'Out of order CPU progress')
@@ -1212,6 +1270,15 @@ def verify_split(report, row, expected):
   checked = report['arm_split'] = dict(status='measured', bit_exact=False, stage_max_ms=peaks, first_ms=times[0]/1e6,
                                       mean_ms=sum(times)/COUNT/1e6, max_ms=max(times)/1e6,
                                       over_50ms=sum(t > 50_000_000 for t in times))
+  if report.get('bind_policy') or 'policy_weights' in row:
+    cpu, means = row.get('process_ns'), row.get('stage_mean_ms')
+    require(type(row.get('policy_weights')) is int and row['policy_weights'] == (43 if report.get('bind_policy') else 0)
+            and type(row.get('setup_ns')) is int and 0 < row['setup_ns'] < 60_000_000_000
+            and isinstance(cpu, list) and len(cpu) == COUNT and all(type(n) is int and 0 < n < 360_000_000_000 for n in cpu)
+            and isinstance(means, list) and len(means) == 4 and all(v.valid_peak(n) and 0 < n <= peak for n, peak in zip(means, peaks, strict=True)),
+            'Invalid split binding receipt')
+    checked.update(policy_weights=row['policy_weights'], stage_mean_ms=means, setup_ms=row['setup_ns']/1e6,
+                   mean_process_cpu_ms=sum(cpu)/COUNT/1e6)
   require(row.get('first_changed_input_index') == {}, 'Split CPU input drift')
   require(row.get('sha256') == hashlib.sha256(expected).hexdigest() and row.get('comparison') == report['cpu_comparison'],
           'Split CPU output drift')
@@ -1264,6 +1331,11 @@ def verify(report, result, info, digest):
     else:
       require(usb.get('status') == 'unverified', 'Unknown USB observation')
       report['host_usb'] = dict(status='unverified')
+    launch = info.get('hud_launch', {'source': 'unverified'})
+    require(launch in ({'source': 'unverified'}, {'source': 'no_override'})
+            or (isinstance(launch, dict) and set(launch) == {'source', 'fps'} and launch['source'] == 'explicit'
+                and type(launch['fps']) is int and 1 <= launch['fps'] <= 120), 'Invalid HUD launch observation')
+    report['hud_launch'] = launch
   if report.get('screen_split'):
     verify_split(report, info.get('arm_split'), expected)
 
@@ -1426,6 +1498,28 @@ def monitor_cores(report):
       os.sched_setaffinity(0, allowed)
 
 
+def transport_identity():
+  # Never fall through to the bench proof when a parked boot request exists.
+  try:
+    PARKED_RUN.lstat()
+  except FileNotFoundError:
+    return v.agnos_owner_proof(3)
+  proof = v.agnos_owner_proof(3, run=PARKED_RUN)
+  stamp = proof.pop('sampled_ns', None)
+  require(proof.get('scope') == 'fe_parked_transport_v1' and proof.get('boot_id') == BOOT_ID.read_text().strip()
+          and type(stamp) is int and proof['mapped_since_ns'] <= stamp and 0 <= time.monotonic_ns()-stamp < 1_000_000_000
+          and type(proof.get('usb0_ifindex')) is int and proof['usb0_ifindex'] > 0
+          and isinstance(proof.get('listeners'), list) and proof['listeners']
+          and all(type(i) is int and i > 0 for i in proof['listeners']), 'Expired or invalid boot evidence')
+  return proof
+
+
+def boot_link(owner, before):
+  if owner and owner.get('scope') == 'fe_parked_transport_v1':
+    require(owner['usb0_ifindex'] == before['usb0_ifindex'] and before['carrier'] is True
+            and set(owner['listeners']).intersection(before['port7000_listeners']), 'Boot NCM or 7000 listener changed')
+
+
 def parked_mapping(report):
   row = report['bulk'] = dict(status='not_requested', source='parked_camera_replay', simultaneous_sample=False)
   if not report.get('request_bulk'):
@@ -1436,15 +1530,19 @@ def parked_mapping(report):
       row.update(status='no_dedicated_function', usb0_present=True, host_access_checked=False,
                  reason='active_g1_missing_ffs_nexo_ai')
       row['prebind'] = prebind_snapshot()
+      row['boot'] = dict(owner_dir=PARKED_RUN.is_dir(), mapping_record=(PARKED_RUN/'mapped.json').is_file())
       return None
     require(ids == FE_IDS, 'Unrecognized USB composite')
     row['owner_proof_required'] = True
-    owner = v.agnos_owner_proof(3)
+    owner = transport_identity()
   except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
     row.update(status='mapping_unverified', reason=type(exc).__name__, host_access_checked=False,
                failed_at='agnos_owner_proof' if row.get('owner_proof_required') else 'active_g1')
     return None
   row['status'] = 'mapped_only'
+  if owner.get('scope') == 'fe_parked_transport_v1':
+    boot_link(owner, report['ncm_start'])
+    row['boot_observed'] = True
   return owner
 
 
@@ -1461,11 +1559,13 @@ def prebind_snapshot(root=Path('/sys/kernel/config/usb_gadget/g1'), mount=Path('
 
 
 @contextmanager
-def protected_ncm(before, check, evidence, pool):
+def protected_ncm(before, check, evidence, pool, *, trial=None):
   """Keep checking the initial listener during the SSH-only comparison, with no socket probes."""
   evidence.update(samples=0, max_gap_ns=0, passed=False)
   last = time.monotonic_ns()
   def sample():
+    if trial:
+      trial.confirm_mapping()
     kept = v.home_preservation(before, v.home_ncm_snapshot())
     require(kept['same_usb0'] and kept['same_listener'], 'NCM or 7000 listener changed')
     return time.monotonic_ns()
@@ -1505,6 +1605,13 @@ def protected_ncm(before, check, evidence, pool):
 def protected_bulk(trial, check, evidence):
   # The resident interface and listener must survive even when individual
   # endpoint requests or the remote CPU stop making progress.
+  if trial.owner.get('scope') == 'fe_parked_transport_v1':
+    before = v.home_ncm_snapshot()
+    boot_link(trial.owner, before)
+    with local_reads() as pool, protected_ncm(before, check, evidence, pool, trial=trial) as guard:
+      yield guard
+    require(evidence.get('passed') is True, 'Unverified boot owner')
+    return
   with v.home_bulk_monitor(trial.owner, lambda: None, evidence) as monitored:
     def guard(wait=0):
       monitored()
@@ -1524,13 +1631,21 @@ def live_blockers(report):
     reasons.append('reference_or_recovery')
   if bulk['status'] != 'replayed' or not (bulk.get('cpu_replay_20hz') and bulk.get('bit_exact')):
     reasons.append('bulk_'+bulk['status'])
+  host = report.get('host_usb', {})
+  if host.get('status') == 'observed':
+    if not host['usbfs_rw']:
+      reasons.append('host_usbfs_access_denied')
+    if not host['usb1']:
+      reasons.append('host_usb1_missing')
+    if host['ai_interfaces'] != 1 or not host['superspeed']:
+      reasons.append('host_invalid_ai_interface')
   if report.get('bound_cpu_ms', {}).get('over_50ms', 0):
     reasons.append('cpu_over_50ms')
   if not report.get('cpu_hud', {}).get('writes_20fps'):
     reasons.append('vehicle_hud_below_target_or_incomplete')
   if not bulk.get('simultaneous_sample'):
     reasons.append('no_joint_bulk_hud_window')
-  return reasons
+  return list(dict.fromkeys(reasons))
 
 
 def live_verdict(row, receipt, digest, threads):
@@ -1748,7 +1863,7 @@ def run_session(report, params, sm, pool):
         with timed_step(report, 'bind_digest'):
           digest = hasher.hexdigest()
           trial = BulkTrial(report, owner, batch, stack, digest) if owner else None
-          source = worker_source(digest, bool(trial), compact=codec is not None,
+          source = worker_source(digest, bool(trial), compact=codec is not None, bind_policy=bool(report.get('bind_policy')),
                                  screen_split=bool(report.get('screen_split')), inspect_usb=bool(report.get('request_bulk')))
           command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
           report['worker_command_bytes'] = len(command[-1].encode())
@@ -1835,13 +1950,16 @@ def main():
   parser.add_argument('--check-existing-bulk', action='store_true', help='Only an already mapped, unprivileged FE interface')
   parser.add_argument('--lossless-upload', action='store_true', help='Negotiate checked image blocks for the initial SSH upload')
   parser.add_argument('--screen-arm-split', action='store_true', help='Compare pinned CPU stages after the reference and recovery')
+  parser.add_argument('--bind-arm-policy', action='store_true', help='Prebind 43 verified weights and reuse ARM stage buffers')
   parser.add_argument('--live-bulk-9001', action='store_true', help='Allow 9001 additional live pairs only after joint P24 proof')
   args = parser.parse_args()
+  if args.bind_arm_policy and not args.screen_arm_split:
+    parser.error('--bind-arm-policy requires --screen-arm-split')
   if args.live_bulk_9001 and not args.check_existing_bulk:
     parser.error('--live-bulk-9001 requires --check-existing-bulk')
   report = dict(status='aborted', phase='preflight', model_sha256=v.MODEL, policy='neutral_lhd_reset',
                 lossless_requested=args.lossless_upload, live_requested=args.live_bulk_9001, screen_split=args.screen_arm_split,
-                request_bulk=args.check_existing_bulk, live_inference_measured=False, physical_hud_verified=False,
+                request_bulk=args.check_existing_bulk, bind_policy=args.bind_arm_policy, live_inference_measured=False, physical_hud_verified=False,
                 transport='ssh_over_usb_ncm', cpu_bit_exact=False, isolated_recovery_verified=False,
                 local_model_overlap_observed=False, qcom_output_compared=False, gpu_inference_measured=False,
                 vehicle_fallback_verified=False, vehicle_data_published=False, driving_approved=False)
