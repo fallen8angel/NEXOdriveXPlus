@@ -30,6 +30,10 @@ ROW_BYTES = 2 * COUNT * OUTPUTS
 ParkedReplay = p.ParkedReplay
 ROOT, MODEL, IMAGES, RESIDENT_MIN = v.ROOT, v.MODEL, v.IMAGES, v.RESIDENT_MIN
 snapshot, BoundCPU, usb_runner, panel_recovery = v.snapshot, v.BoundCPU, v.usb_runner, v.panel_recovery
+HudWindow, bulk_host = v.HudWindow, v.bulk_host
+usb_receive, usb_send = v.usb_receive, v.usb_send
+bulk_target = v.bulk_target
+FE_IDS = (0x04d8, 0x1234)
 take_research_lock, usb_interface, cpu_references = v.take_research_lock, v.usb_interface, v.cpu_references
 STREAMS = ('roadCameraState', 'wideRoadCameraState', 'modelV2')
 
@@ -91,6 +95,56 @@ def comparison_binding(reference, original, cpus):
   return BoundCPU(session)
 
 
+def panel_window(hud, *, cover_end=False):
+  end = hud.end
+  # The vehicle service publishes at most twice a second. Seek a closing
+  # snapshot under the existing park supervisor, never extrapolate a count.
+  while cover_end and not hud.faults and hud.last and hud.last[0] < end and time.monotonic()-end < .65:
+    time.sleep(.05)
+    hud.observe()
+  row = hud.result()
+  row.update(first_age_s=hud.start-hud.first[0] if hud.first else None,
+             last_age_s=hud.end-hud.last[0] if hud.last else None,
+             measured_s=end-hud.start, end_covered=bool(hud.last and hud.last[0] >= end))
+  return row
+
+
+def bulk_replay(replay, spec, run, progress):
+  """One fresh authenticated challenge, then 24 independent USB requests with the original recurrent order."""
+  import numpy as np
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  key = replay.bulk_key
+  require(len(key) == 32, 'Missing Bulk session key')
+  with bulk_host(FE_IDS) as link:
+    require(link.interface == 3, 'Unexpected AI interface')
+    def request(index, size):
+      # The parent renews park independently. A missing or stale grant kills this child.
+      require(os.write(progress, b'B') == 1, 'Bulk progress failed')
+      packet = usb_receive(link, key, Msg.INFER_REQ, index, size, timeout=.15)
+      require(len(packet) == size, 'Short Bulk input')
+      return packet
+    nonce = request(0, 32)
+    usb_send(link, key, Msg.INFER_RESP, 0, hashlib.sha256(nonce).digest(), timeout=.05)
+    hud = HudWindow()
+    count = 0
+    run.reset()
+    hud.observe()
+    def step(image, controls):
+      nonlocal count
+      count += 1
+      raw = request(count, PIXELS)
+      require(raw == replay.frames[count-1], 'Different Bulk input')
+      output = run(np.frombuffer(raw, np.uint8).reshape(spec.warped_shape), controls)
+      require(output.tobytes() == replay.expected[count-1].tobytes(), 'Different Bulk output')
+      usb_send(link, key, Msg.INFER_RESP, count, output.tobytes(), timeout=.05)
+      if count % 4 == 0:
+        hud.observe()
+      return output
+    replay.sequence(spec, step, None)
+    require(count == COUNT, 'Incomplete Bulk replay')
+    return panel_window(hud, cover_end=True)
+
+
 def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
   """Compare the original CPU path against independent native UINT8 rings and bound buffers."""
   import numpy as np
@@ -114,6 +168,7 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
   require(threads == min(cpus, 2), 'Unexpected CPU binding thread count')
   steps = 0
   timings = []
+  hud = HudWindow()
   def with_binding(feeds):
     nonlocal steps
     steps += 1
@@ -123,15 +178,21 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
       require(os.read(final_gate, 1) == b'G', 'Missing live final frame grant')
     # The second step of each reset / fault / follow-up triple recomputes
     # the affected frame. Process time includes all ORT worker threads.
-    if steps > COUNT and (steps-COUNT) % 3 == 2:
+    if COUNT < steps <= COUNT+21 and (steps-COUNT) % 3 == 2:
       start, cpu = time.monotonic_ns(), time.process_time_ns()
       output = bound.run(feeds)[0]
       timings.append(dict(wall_ms=round((time.monotonic_ns()-start)/1e6, 3),
                           process_cpu_ms=round((time.process_time_ns()-cpu)/1e6, 3)))
       return {'outputs': output}
-    return {'outputs': bound.run(feeds)[0]}
+    value = bound.run(feeds)[0]
+    if steps < COUNT and steps % 4 == 0:
+      hud.observe()
+    return {'outputs': value}
   run = usb_runner(spec, SimpleNamespace(run=with_binding), None, 'native2', resettable=True)
+  hud.observe()
   actual = replay.sequence(spec, run, None, progress_fd=progress)
+  hud.observe()
+  cpu_panel = panel_window(hud, cover_end=True)
   original, observed = np.stack(replay.expected), np.stack(actual)
   recovery = None
   if original.tobytes() == observed.tobytes():
@@ -145,7 +206,9 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
   require(hashlib.sha256(replay.data).hexdigest() == replay.digest, 'Modified input batch')
   payload = original.tobytes() + observed.tobytes()
   receipt = dict(model=spec.sha256, input_sha256=replay.digest, output_sha256=hashlib.sha256(payload).hexdigest(),
-                 provider=provider, recovery=recovery)
+                 provider=provider, recovery=recovery, panel_window=cpu_panel)
+  if getattr(replay, 'bulk_key', None):
+    replay.bulk_run = run
   return payload + json.dumps(receipt, allow_nan=False).encode()
 
 
@@ -161,6 +224,16 @@ def cpu_child(release, replay, progress, final_gate):
     ref, = cpu_references(stack, original, None, {})
     result = cpu_compare(replay, spec, ref, original, progress, final_gate)
     require(hashlib.sha256(original.read_bytes()).hexdigest() == MODEL, 'Model changed during comparison')
+    if getattr(replay, 'bulk_key', None):
+      # Never open an AI endpoint until Comma has independently checked the
+      # whole CPU receipt, including the actual FP16 rows and recovery evidence.
+      pending = memoryview(len(result).to_bytes(4, 'little')+result)
+      while pending:
+        pending = pending[os.write(progress, pending):]
+      require(os.read(final_gate, 1) == b'V', 'CPU receipt not verified')
+      hud = bulk_replay(replay, spec, replay.bulk_run, progress)
+      require(hashlib.sha256(original.read_bytes()).hexdigest() == MODEL, 'Model changed during Bulk replay')
+      return json.dumps(hud, allow_nan=False).encode()
     return result
 
 
@@ -208,30 +281,56 @@ def supervised(release, replay, supervisor, check):
   os.close(gate)
   granted = False
   data = bytearray()
+  markers = bytes(range(1, COUNT+1))
+  bulk = bool(getattr(replay, 'bulk_key', None))
+  verified = False
   deadline, seq, status = time.monotonic()+60, 0, None
   try:
     while True:
       check()
       require(time.monotonic() < deadline, 'Parked worker deadline')
       seq += 1
-      renew(seq, min(COUNT, len(data)))
+      progress = min(len(markers), len(data))
+      require(data[:progress] == markers[:progress], 'Unexpected progress sequence')
+      renew(seq, progress)
       require(time.monotonic() < deadline, 'Parked worker deadline')
       if not granted and len(data) == COUNT-1:
         require(data == bytes(range(1, COUNT)), 'Unexpected progress sequence')
         require(os.write(grant, b'G') == 1, 'Final grant failed')
         granted = True
+      if bulk and not verified and len(data) >= COUNT+4:
+        size = int.from_bytes(data[COUNT:COUNT+4], 'little')
+        require(2*ROW_BYTES < size <= 2*ROW_BYTES+8192 and len(data) <= COUNT+4+size, 'Invalid CPU receipt size')
+        if len(data) == COUNT+4+size:
+          # Each SSH segment fits PIPE_BUF. A stalled reader cannot delay
+          # disconnect detection through a large blocking stdout write.
+          for offset in range(COUNT+4, len(data), 4000):
+            check()
+            part = data[offset:offset+4000]
+            header = b'C'+size.to_bytes(4, 'little')+len(part).to_bytes(2, 'little')
+            require(time.monotonic() < deadline and select.select([], [1], [], 0)[1]
+                    and os.write(1, header+part) == len(header)+len(part), 'CPU receipt relay stalled')
+            seq += 1
+            renew(seq, COUNT)
+          del data[COUNT:]
+          check()
+          require(time.monotonic() < deadline and os.write(grant, b'V') == 1, 'Missing Bulk grant')
+          verified = True
+          markers += b'B'*(COUNT+1)
       if select.select([r], [], [], .04)[0]:
         part = os.read(r, 65536)
         if not part:
           break
         data.extend(part)
-        require(len(data) <= COUNT+2*ROW_BYTES+8192, 'Oversized CPU report')
+        limit = 8192 if verified else 2*ROW_BYTES+8192+4*bulk
+        require(len(data) <= len(markers)+limit, 'Oversized CPU report')
     _, status = os.waitpid(pid, 0)
-    require(granted and status == 0 and data[:COUNT] == bytes(range(1, COUNT+1)) and len(data) > COUNT+2*ROW_BYTES,
+    require(granted and status == 0 and bulk == verified and data[:len(markers)] == markers
+            and len(data) > len(markers)+(0 if bulk else 2*ROW_BYTES),
             'Incomplete CPU comparison')
     check()
     require(time.monotonic() < deadline, 'Parked worker deadline')
-    return data[COUNT:]
+    return data[len(markers):]
   finally:
     os.close(r)
     os.close(grant)
@@ -243,7 +342,21 @@ def supervised(release, replay, supervisor, check):
       os.waitpid(pid, 0)
 
 
-def cpu_host(digest):
+def bulk_session(iface):
+  # Only an existing unprivileged mapping. Never request a privileged fd or attach a driver.
+  import importlib.util
+  target = bulk_target(Path('/sys/class/net')/iface/'device', FE_IDS)
+  bus, address, _, interface, _, _ = target
+  require(interface == 3, 'Unexpected AGNOS interface')
+  if importlib.util.find_spec('usb1') is None or not os.access(f'/dev/bus/usb/{bus:03}/{address:03}', os.R_OK | os.W_OK):
+    os.write(1, b'N')
+    return None
+  key = os.urandom(32)
+  require(os.write(1, b'K'+key) == 33, 'Incomplete private Bulk handshake')
+  return key
+
+
+def cpu_host(digest, bulk=False):
   import shutil
   import stat
   import resource
@@ -289,6 +402,9 @@ def cpu_host(digest):
     try:
       replay.receive()
       require(usb_interface() == iface and supervisor.available() >= RESIDENT_MIN, 'Jetson entry changed')
+      if bulk:
+        check()
+        replay.bulk_key = bulk_session(iface)
       result = supervised(release, replay, supervisor, check)
       require(usb_interface() == iface, 'Jetson route changed')
       sys.stdout.buffer.write(b'R'+result)
@@ -304,7 +420,7 @@ def worker_definition(obj):
   # Python 3.12 finds a class by parsing the entire module. Both approved
   # classes are top-level with their constructor first. Locate the constructor
   # by its code object, then tokenize just the enclosing class.
-  require(obj in (v.BoundCPU, ParkedReplay), 'Unexpected CPU worker class')
+  require(obj in (v.BoundCPU, ParkedReplay, HudWindow), 'Unexpected CPU worker class')
   lines, ctor = inspect.findsource(obj.__init__)
   start = lines.index(f'class {obj.__name__}:\n', max(0, ctor-8), ctor)
   block = inspect.getblock(lines[start:])
@@ -313,11 +429,11 @@ def worker_definition(obj):
 
 
 @cache
-def worker_program():
+def worker_program(bulk=False):
   # No engine candidates, GPU selection, cache builder, control publisher or Offroad override in this entry point.
   source = '''import os, sys, math, time, platform, select, fcntl, json, hashlib
 from pathlib import Path
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 '''
   values = dict(COUNT=COUNT, PIXELS=PIXELS, BATCH=BATCH, OUTPUTS=OUTPUTS, ROW_BYTES=ROW_BYTES,
                 MODEL=v.MODEL, IMAGES=v.IMAGES, RESIDENT_MIN=v.RESIDENT_MIN, JETLINK_PANEL=False, HOME_HUD=False)
@@ -325,19 +441,24 @@ from contextlib import ExitStack
   source += '\n'.join(worker_definition(f) for f in (
     require, v.take_research_lock, v.usb_interface, v.cpu_references, v.snapshot, v.BoundCPU, v.panel_history, v.usb_runner,
     v.usb_tag, v.usb_send, v.usb_receive, v.bridge_reply, v.bridge_values, v.recovery_step, v.panel_recovery,
-    ParkedReplay, comparison_binding, cpu_compare, cpu_child, renew, supervised, cpu_host))
+    HudWindow, panel_window, ParkedReplay, comparison_binding, cpu_compare, cpu_child, renew, supervised, cpu_host))
+  if bulk:
+    source += f'\nFE_IDS={FE_IDS!r}\nJETSON_AI_FD=False\nOUTAGE_MS={v.OUTAGE_MS}\n'
+    source += '\n'.join(worker_definition(f) for f in (bulk_target, bulk_host, bulk_session, bulk_replay))
   return source
 
 
 @cache
-def packed_program():
+def packed_program(bulk=False):
   # Only the immutable worker, before opening the cameras. The per-batch
   # digest remains outside the compressed program and is always validated.
-  return v.bundle_source(worker_program())
+  return v.bundle_source(worker_program(True) if bulk else worker_program())
 
 
-def worker_source(digest):
+def worker_source(digest, bulk=False):
   require(p.valid_digest(digest), 'Invalid transfer digest')
+  if bulk:
+    return packed_program(True) + f'\ncpu_host({digest!r}, True)\n'
   return packed_program() + f'\ncpu_host({digest!r})\n'
 
 
@@ -603,7 +724,61 @@ def receipt_fields(pairs):
   return fields
 
 
-def receive(peer, check, sm, report):
+class BulkTrial:
+  """Already mapped, parked CPU replay only. No gadget, driver or engine setup."""
+  def __init__(self, report, owner, batch, stack, digest):
+    self.row, self.owner, self.batch, self.stack = report['bulk'], owner, batch, stack
+    self.digest = digest
+    self.next = 0
+    self.outputs = hashlib.sha256()
+
+  def confirm_mapping(self):
+    require(v.bulk_gadget() == FE_IDS and v.agnos_owner_proof(3) == self.owner, 'Changed parked Bulk mapping')
+
+  def advance(self, index, check, deadline):
+    # A repeated SSH grant is a heartbeat only. Never send the same frame twice.
+    require(index in (self.next-1, self.next) and 0 <= index <= COUNT, 'Skipped Bulk grant')
+    if index < self.next:
+      return
+    clock = time.perf_counter_ns
+    if index == 0:
+      self.row.update(status='host_challenge', frames=0, slot_ms=[])
+      self.confirm_mapping()
+      self.exchange = self.stack.enter_context(v.bulk_io(FE_IDS, self.key))
+      nonce = os.urandom(32)
+      check()
+      require(time.monotonic() < deadline, 'Expired Bulk grant')
+      reply = self.exchange(0, nonce, clock()+50_000_000)
+      require(reply == hashlib.sha256(nonce).digest(), 'Dedicated Bulk challenge failed')
+      self.row['status'] = 'timed_replay'
+      self.start = clock()
+    else:
+      due = self.start+(index-1)*50_000_000
+      until = due+50_000_000
+      while clock() < due:
+        check()
+        time.sleep(min(.01, max(0., (due-clock())*1e-9)))
+      self.row['attempt'] = index
+      self.confirm_mapping()
+      check()
+      require(time.monotonic() < deadline and clock() < until, 'Missed parked Bulk slot')
+      raw = memoryview(self.batch).cast('B')[(index-1)*PIXELS:index*PIXELS]
+      try:
+        reply = self.exchange(index, raw, until)
+      finally:
+        self.row['last_stage'] = self.exchange.stage
+        self.row['last_elapsed_ms'] = (clock()-due)/1e6
+      require(len(reply) == 2*OUTPUTS, 'Invalid parked Bulk output size')
+      self.outputs.update(reply)
+      finished = clock()
+      self.row['slot_ms'].append((finished-due)/1e6)
+      require(finished <= until, 'Late parked Bulk output')
+      self.row['frames'] = index
+    self.next += 1
+    check()
+
+
+def receive(peer, check, sm, report, bulk=None):
   from subprocess import TimeoutExpired
   fd = peer.stdout.fileno()
   deadline = time.monotonic()+65
@@ -612,17 +787,53 @@ def receive(peer, check, sm, report):
   progress = report['cpu_progress'] = dict(grants_sent=0, last_reported_frames=None)
   first = first_id = None
   seen_gate = False
+  if bulk is not None:
+    selection = read_exact(fd, 1, check, deadline)
+    require(selection in (b'N', b'K'), 'Missing Bulk selection')
+    if selection == b'N':
+      bulk.row['status'] = 'host_access_or_usb1_missing'
+      bulk = None
+    else:
+      bulk.key = bytes(read_exact(fd, 32, check, deadline))
+      bulk.row['status'] = 'host_selected'
+  maximum = COUNT if bulk is None else 2*COUNT+1
+  stage = 0
+  relay, size, receipt = bytearray(), None, None
   while True:
     tag = read_exact(fd, 1, check, deadline)
+    relayed = tag == b'C'
+    if relayed:
+      require(bulk is not None and seen_gate and stage == COUNT and receipt is None, 'Unexpected CPU relay')
+      header = read_exact(fd, 6, check, deadline)
+      total, n = int.from_bytes(header[:4], 'little'), int.from_bytes(header[4:], 'little')
+      require(2*ROW_BYTES < total <= 2*ROW_BYTES+8192 and size in (None, total)
+              and n == min(4000, total-len(relay)), 'Malformed CPU relay')
+      size = total
+      relay.extend(read_exact(fd, n, check, deadline))
+      if len(relay) == size:
+        result = relay[:2*ROW_BYTES]
+        receipt = json.loads(relay[2*ROW_BYTES:], object_pairs_hook=receipt_fields)
+        checkpoint = report['cpu_checkpoint'] = dict(cpu_frames=done, parallel_model_frame=observed or None)
+        verify(checkpoint, result, receipt, bulk.digest)
+        require(receipt.get('bulk_window') is None, 'Premature Bulk evidence')
+        checkpoint['cpu_hud'] = hud_writes(receipt['panel_window'])
+      tag = read_exact(fd, 1, check, deadline)
+      require(tag == b'P', 'Missing relay heartbeat')
     if tag == b'R':
-      require(done == COUNT and seen_gate, 'Missing CPU progress')
+      require(stage == maximum and seen_gate, 'Missing CPU progress')
+      if bulk is not None:
+        require(bulk.next == COUNT+1, 'Missing Bulk progress')
+        bulk.confirm_mapping()
       break
     require(tag == b'P', 'Unknown CPU status')
     challenge = read_exact(fd, 5, check, deadline)
     # The supervisor issues two zero-progress challenges before reading the worker pipe.
-    require(challenge[:4] == seq.to_bytes(4, 'little') and done <= challenge[4] <= COUNT
-            and (seq >= 2 or challenge[4] == 0), 'Out of order CPU progress')
-    done = challenge[4]
+    require(challenge[:4] == seq.to_bytes(4, 'little') and stage <= challenge[4] <= maximum
+            and (not relayed or challenge[4] == COUNT) and (seq >= 2 or challenge[4] == 0), 'Out of order CPU progress')
+    stage = challenge[4]
+    require(stage <= COUNT or (receipt is not None and stage-COUNT-1 in (bulk.next-1, bulk.next)),
+            'Premature or skipped Bulk grant')
+    done = min(COUNT, stage)
     progress['last_reported_frames'] = done
     check()
     # The first grant at 23 releases the last inference. A repeated 23 may
@@ -638,8 +849,12 @@ def receive(peer, check, sm, report):
     require(os.write(peer.stdin.fileno(), challenge[:4]) == 4, 'Park response write failed')
     seq += 1
     progress['grants_sent'] = seq
+    if stage > COUNT:
+      report['phase'] = 'parked_bulk_replay'
+      bulk.advance(stage-COUNT-1, check, deadline)
   report.update(park_checks=seq, cpu_frames=done, parallel_model_frame=observed or None)
-  result = read_exact(fd, 2*ROW_BYTES, check, deadline)
+  if bulk is None:
+    result = read_exact(fd, 2*ROW_BYTES, check, deadline)
   info = bytearray()
   while True:
     check()
@@ -665,7 +880,8 @@ def receive(peer, check, sm, report):
   check()
   require(time.monotonic() < stop, 'CPU receipt deadline')
   require(status == 0 and info, 'Jetson CPU audit failed')
-  return result, json.loads(info, object_pairs_hook=receipt_fields)
+  parsed = json.loads(info, object_pairs_hook=receipt_fields)
+  return result, parsed if bulk is None else dict(receipt, bulk_window=parsed)
 
 
 def verify_cpu_recovery(row, reference):
@@ -687,6 +903,25 @@ def verify_cpu_recovery(row, reference):
   return count
 
 
+def hud_writes(row):
+  require(isinstance(row, dict)
+          and all(type(row.get(k)) is int and 0 <= row[k] < 2**31 for k in ('samples', 'updates', 'faults', 'writes'))
+          and row['updates']+row['faults'] <= row['samples'] and isinstance(row.get('reason'), str)
+          and bool(row['reason']) == bool(row['faults'])
+          and all(v.valid_peak(row.get(k)) for k in ('span_s', 'measured_s', 'observed_s', 'max_deficit_frames', 'worst_interval_mean_ms')),
+          'Invalid vehicle HUD counters')
+  span = row['span_s']
+  fps = row['writes']/span if span else None
+  require(fps is None or v.valid_peak(fps), 'Invalid HUD rate')
+  covered = (not row['faults'] and row.get('end_covered') is True and row['samples'] >= 7 and row['updates'] >= 3
+             and all(v.valid_peak(row.get(k)) and row[k] < 1.25 for k in ('first_age_s', 'last_age_s'))
+             and abs(span-row['observed_s']-row['first_age_s']+row['last_age_s']) <= .000002
+             and span+.000001 >= row['measured_s'] >= 1. and row['measured_s'] <= row['observed_s']+.000001
+             and 0 < row['worst_interval_mean_ms'] <= 100)
+  return dict(window=row, fps=round(fps, 4) if fps is not None else None,
+              writes_20fps=bool(covered and fps and 20 <= fps <= 21 and row['max_deficit_frames'] <= 1))
+
+
 def verify(report, result, info, digest):
   from types import SimpleNamespace
   require(info['input_sha256'] == digest and info['model'] == v.MODEL and info['provider'] == ['CPUExecutionProvider']
@@ -703,6 +938,21 @@ def verify(report, result, info, digest):
   report['isolated_recovery_verified'] = True
   require(report.get('parallel_model_frame') and report['cpu_frames'] == COUNT, 'No concurrent local model frame observed')
   report['local_model_overlap_observed'] = True
+
+
+def verify_windows(report, result, info, trial):
+  if 'panel_window' in info:
+    report['cpu_hud'] = hud_writes(info['panel_window'])
+  if trial is None or trial.next == 0:
+    require(info.get('bulk_window') is None, 'Unsolicited Bulk window')
+    return
+  row = trial.row
+  require(trial.next == COUNT+1 and row['frames'] == len(row['slot_ms']) == COUNT
+          and all(v.valid_peak(t) and 0 < t <= 50 for t in row['slot_ms'])
+          and trial.outputs.digest() == hashlib.sha256(result[:ROW_BYTES]).digest(), 'Bulk timing or original output mismatch')
+  hud = hud_writes(info['bulk_window'])
+  row.update(status='replayed', cpu_replay_20hz=True, bit_exact=True, hud=hud,
+             simultaneous_sample=bool(hud['writes_20fps'] and hud['window']['measured_s'] >= (COUNT-1)*.05))
 
 
 def batch_digest(batch, check):
@@ -760,8 +1010,13 @@ def preflight_cpu(report, sm):
       tasks[name] = Path('/proc')/str(pid)
   start = time.monotonic_ns()
   initial = {name: task_sample(path) for name, path in tasks.items()}
+  def launched(peer):
+    if getattr(peer, 'pid', None):
+      tasks['ssh'] = Path('/proc')/str(peer.pid)
+      initial['ssh'] = task_sample(tasks['ssh'])
+      report['ssh_launched_ms'] = round((time.monotonic_ns()-start)/1e6, 3)
   try:
-    yield
+    yield launched
   finally:
     rows = report['preflight_cpu'] = {}
     for name, path in tasks.items():
@@ -824,8 +1079,46 @@ def display_peer(link):
   return peer if isinstance(peer, dict) else {}
 
 
+@contextmanager
+def monitor_cores(report):
+  # Narrow only the temporary task before spawning helpers. Do not change
+  # camerad (6), modeld (7), realtime policy or the vehicle service cpuset.
+  allowed = os.sched_getaffinity(0)
+  selected = allowed - {6, 7}
+  require(selected, 'No CPU outside camera and model cores')
+  report['tool_cores'] = dict(inherited=sorted(allowed), requested=sorted(selected))
+  try:
+    if selected != allowed:
+      os.sched_setaffinity(0, selected)
+    actual = os.sched_getaffinity(0)
+    report['tool_cores']['active'] = sorted(actual)
+    require(actual == selected, 'Unexpected monitor affinity')
+    yield
+  finally:
+    if selected != allowed:
+      os.sched_setaffinity(0, allowed)
+
+
+def parked_mapping(report):
+  row = report['bulk'] = dict(status='not_requested', source='parked_camera_replay', simultaneous_sample=False)
+  if not report.get('request_bulk'):
+    return None
+  try:
+    ids = v.bulk_gadget()
+    if ids is None:
+      row['status'] = 'no_dedicated_function'
+      return None
+    require(ids == FE_IDS, 'Unrecognized USB composite')
+    owner = v.agnos_owner_proof(3)
+  except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+    row.update(status='mapping_unverified', reason=type(exc).__name__)
+    return None
+  row['status'] = 'mapped_only'
+  return owner
+
+
 def run(report, params, sm):
-  with local_reads() as pool:
+  with monitor_cores(report), local_reads() as pool:
     run_session(report, params, sm, pool)
 
 
@@ -836,9 +1129,13 @@ def run_session(report, params, sm, pool):
   link = report['link'] = {}
   p.shutdown_link(link, before['usb0_ifindex'])
   require(p.sha256_file(p.NATIVE_MODEL)[0] == v.MODEL, 'Local model changed')
+  owner = parked_mapping(report)
   # Prepare only the immutable program. No expensive source inspection after capture.
   with timed_step(report, 'worker_program'):
-    packed_program()
+    if owner:
+      packed_program(True)
+    else:
+      packed_program()
   sm.admit(params)
   peers = []
   def check(wait=0):
@@ -873,18 +1170,21 @@ def run_session(report, params, sm, pool):
     print('주·광각 24쌍 확보. 시동과 P단을 유지해 주세요. 원본 CPU 비교와 격리 복귀 7종을 검사합니다.', flush=True)
     report['phase'] = 'cpu_preflight'
     with ExitStack() as stack:
-      with preflight_cpu(report, sm):
+      with preflight_cpu(report, sm) as launched:
         with timed_step(report, 'stream_advance'):
           require_advance(sm, transfer_check, report)
         with timed_step(report, 'bind_digest'):
           digest = hasher.hexdigest()
-          command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(worker_source(digest))]
+          trial = BulkTrial(report, owner, batch, stack, digest) if owner else None
+          source = worker_source(digest, True) if trial else worker_source(digest)
+          command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
           report['worker_command_bytes'] = len(command[-1].encode())
         guarded_read(report, 'connect_route', transfer_check, probe.require_usb_route, 'usb0', pool=pool)
         with timed_step(report, 'ssh_launch'):
           require(management_selector() == selector, 'Management target changed')
           peer = stack.enter_context(probe.child(command))
           report['ssh_started'] = True
+          launched(peer)
           transfer_check()
         with timed_step(report, 'jetson_ready'):
           require(read_exact(peer.stdout.fileno(), 6, transfer_check, time.monotonic()+25) == b'ready\n', 'Jetson not ready')
@@ -897,10 +1197,15 @@ def run_session(report, params, sm, pool):
         report['upload_complete'] = True
       report['phase'] = 'parked_cpu'
       with timed_step(report, 'cpu_and_recovery'):
-        result, info = receive(peer, check, sm, report)
+        if trial:
+          result, info = receive(peer, transfer_check, sm, report, trial)
+        else:
+          result, info = receive(peer, check, sm, report)
     report['phase'] = 'verify'
     require(batch_digest(batch, check) == digest, 'Camera batch changed')
     verify(report, result, info, digest)
+    verify_windows(report, result, info, trial)
+    report.pop('cpu_checkpoint', None)
   finally:
     np.frombuffer(batch, np.uint8).fill(0)
   report['phase'] = 'final_checks'
@@ -911,14 +1216,18 @@ def run_session(report, params, sm, pool):
   require(kept['same_usb0'] and kept['same_listener'], 'USB or port 7000 changed')
   p.verify_peers([*peers, check()], link)
   report.update(status='parked_cpu_passed', phase='complete')
+  if report.get('request_bulk') and not report['bulk']['simultaneous_sample']:
+    report['status'] = 'parked_cpu_passed_bulk_unverified'
 
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--parked-fe-no-research', action='store_true', required=True)
   parser.add_argument('--allow-parked-camera-cpu-to-jetson', action='store_true', required=True)
-  parser.parse_args()
+  parser.add_argument('--check-existing-bulk', action='store_true', help='Only an already mapped, unprivileged FE interface')
+  args = parser.parse_args()
   report = dict(status='aborted', phase='preflight', model_sha256=v.MODEL, policy='neutral_lhd_reset',
+                request_bulk=args.check_existing_bulk, live_inference_measured=False, physical_hud_verified=False,
                 transport='ssh_over_usb_ncm', cpu_bit_exact=False, isolated_recovery_verified=False,
                 local_model_overlap_observed=False, qcom_output_compared=False, gpu_inference_measured=False,
                 vehicle_fallback_verified=False, vehicle_data_published=False, driving_approved=False)

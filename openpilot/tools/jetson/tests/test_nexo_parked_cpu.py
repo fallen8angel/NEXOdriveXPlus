@@ -375,6 +375,41 @@ def test_6886394d_both_publishers_stale_while_waiting_for_ready(monkeypatch):
     assert row['reason'] == 'publish_stale' and row['recv_age_ms'] == 189.426
 
 
+def test_0f842874_only_wide_expires_after_capture(monkeypatch):
+  sm, report = camera_state(), {'phase': 'cpu_preflight'}
+  watch = c.RoadWatch(sm, report)
+  watch.strict = True
+  now = 2.
+  monkeypatch.setattr(c.time, 'monotonic', lambda: now)
+  for name, age in zip(c.STREAMS, (139_259_000, 211_340_000, 112_447_000), strict=True):
+    sm[name].frameId = 3494 if 'wide' in name else 3495
+    sm.logMonoTime[name] = 2_100_000_000-age
+    sm[name].timestampEof = sm.logMonoTime[name]-54_030_000
+    sm[name].timestampSof = sm[name].timestampEof-10_000_000
+  sm.recv_time['wideRoadCameraState'] = 1.900179
+  watch.update(0)
+  sm.updated = dict.fromkeys(sm.updated, False)
+  now = 2.1
+  with pytest.raises(ValueError, match='wideRoadCameraState'):
+    watch.update(0)
+  assert set(watch.stats['stale_streams']) == {'wideRoadCameraState'}
+  bad = watch.stats['stale_streams']['wideRoadCameraState']
+  assert (bad['publish_age_ms'], bad['recv_age_ms'], bad['eof_to_publish_ms']) == (211.34, 199.821, 54.03)
+
+
+@pytest.mark.parametrize('allowed', [{0, 3, 6, 7}, {2, 4}, {6, 7}])
+def test_only_monitor_narrows_and_restores_through_veto(monkeypatch, allowed):
+  changes = []
+  monkeypatch.setattr(os, 'sched_getaffinity', lambda pid: changes[-1][1] if changes else allowed)
+  monkeypatch.setattr(os, 'sched_setaffinity', lambda pid, mask: changes.append((pid, mask)))
+  record = {}
+  with pytest.raises(ValueError, match='veto' if allowed-{6, 7} else 'No CPU'):
+    with c.monitor_cores(record):
+      assert set(record['tool_cores']['active']) == allowed-{6, 7}
+      raise ValueError('veto')
+  assert changes == ([(0, {0, 3}), (0, allowed)] if 0 in allowed else [])
+
+
 def test_preflight_counters_on_veto_do_not_mix_restarted_processes(monkeypatch):
   rows = iter([(1, 0, 0), (2, 5, 0), (3, 3, 4), (1, 5_000_000, 1_000_000), (2, 7_000_005, 11_000_000), (4, 30, 40)])
   monkeypatch.setattr(c, 'task_sample', lambda path: next(rows))
@@ -834,6 +869,178 @@ sys.exit(1)
 
 def challenges(done):
   return b''.join(b'P'+i.to_bytes(4, 'little')+bytes([n]) for i, n in enumerate(done))
+
+
+def hud_sample():
+  return dict(samples=10, updates=4, faults=0, reason='', observed_s=1.45, measured_s=1.18, span_s=1.5,
+              first_age_s=.07, last_age_s=.02, end_covered=True, writes=30, max_deficit_frames=.41, worst_interval_mean_ms=51)
+
+
+@pytest.mark.parametrize('fault', ['missing', 'size', 'truncated', 'provider', 'no_grant', 'veto', 'next', 'ok'])
+def test_bulk_requires_verified_cpu_checkpoint_and_fresh_grants(tmp_path, monkeypatch, fault):
+  record = bytes(2*c.ROW_BYTES)+json.dumps(dict(panel_window=hud_sample(), provider=fault)).encode()
+  wire = bytearray(b'K'+bytes(32)+challenges([0, 0, 1, 23, 24]))
+  seq = 5
+  if fault != 'missing':
+    for offset in range(0, len(record), 4000):
+      part = record[offset:offset+4000]
+      size = len(record) if fault != 'size' else 2*c.ROW_BYTES+8193
+      wire += b'C'+size.to_bytes(4, 'little')+len(part).to_bytes(2, 'little')+part
+      if fault == 'truncated' or fault == 'no_grant' and offset+len(part) == len(record):
+        break
+      wire += b'P'+seq.to_bytes(4, 'little')+bytes([24])
+      seq += 1
+  for stage in range(26 if fault == 'next' else 25, 50):
+    wire += b'P'+seq.to_bytes(4, 'little')+bytes([stage])
+    seq += 1
+  wire += b'R'+json.dumps(hud_sample()).encode()
+  source = tmp_path/'source'
+  source.write_bytes(wire)
+  calls, report = [], {}
+  class Trial:
+    row, next, digest = {}, 0, 'ab'*32
+    def advance(self, index, check, deadline):
+      assert calls[0] == 'verified' and index == self.next
+      self.next += 1
+      calls.append(index)
+    def confirm_mapping(self):
+      calls.append('mapped')
+  def verify(checkpoint, result, info, digest):
+    assert len(result) == 2*c.ROW_BYTES and digest == Trial.digest
+    if info['provider'] == 'provider':
+      raise ValueError('untrusted provider')
+    calls.append('verified')
+  def check():
+    if calls and fault == 'veto':
+      raise ValueError('lost park')
+  monkeypatch.setattr(c, 'verify', verify)
+  class Local:
+    def __getitem__(self, key):
+      return NS(frameId=7, timestampEof=123)
+  with source.open('rb', buffering=0) as data, (tmp_path/'ack').open('wb') as sink:
+    peer = NS(stdout=data, stdin=sink, wait=lambda timeout: 0)
+    if fault != 'ok':
+      with pytest.raises(ValueError):
+        c.receive(peer, check, Local(), report, Trial())
+      assert not any(type(call) is int for call in calls)
+    else:
+      _, info = c.receive(peer, check, Local(), report, Trial())
+      assert info['bulk_window'] == hud_sample()
+      assert calls == ['verified', *range(25), 'mapped']
+
+
+@pytest.mark.parametrize('change', [{}, {'end_covered': False}, {'writes': 28}, {'writes': 29}, {'writes': 34},
+                                    {'max_deficit_frames': 1.01}, {'span_s': 1.1}, {'last_age_s': None},
+                                    {'faults': 1, 'reason': 'hud_not_vehicle'}, {'measured_s': .85}])
+def test_no_credit_for_uncovered_or_interrupted_vehicle_writes(change):
+  row = hud_sample() | change
+  assert c.hud_writes(row)['writes_20fps'] is (not change)
+
+
+@pytest.mark.parametrize('probe', ['none', 'untrusted', 'mapped', 'other'])
+def test_parked_mapping_is_opt_in_and_never_proves_data(probe, monkeypatch):
+  checked = []
+  def gadget():
+    checked.append(True)
+    return None if probe == 'none' else (1, 2) if probe == 'other' else c.FE_IDS
+  def proof(i):
+    assert i == 3
+    if probe == 'untrusted':
+      raise PermissionError
+    return {'mapped': True}
+  monkeypatch.setattr(c.v, 'bulk_gadget', gadget)
+  monkeypatch.setattr(c.v, 'agnos_owner_proof', proof)
+  report = {}
+  assert c.parked_mapping(report) is None and not checked
+  report['request_bulk'] = True
+  assert bool(c.parked_mapping(report)) == (probe == 'mapped')
+  assert not report['bulk']['simultaneous_sample']
+
+
+@pytest.mark.parametrize('fault', ['ok', 'wrong', 'changed', 'veto', 'skipped', 'late', 'short', 'drift', 'short_window'])
+def test_fixed_slots_with_same_camera_batch_and_no_grant_replay(monkeypatch, fault):
+  from contextlib import ExitStack, nullcontext
+  tick = [0]
+  sent = []
+  batch = bytearray(c.BATCH)
+  for i in range(c.COUNT):
+    batch[i*c.PIXELS] = i
+  def exchange(index, data, until):
+    sent.append(index)
+    if index == 0:
+      return bytes(32) if fault == 'wrong' else hashlib.sha256(data).digest()
+    assert data[0] == index-1 and len(data) == c.PIXELS
+    assert until == index*50_000_000
+    tick[0] = until+1 if fault == 'late' else until-10_000_000
+    return bytes(1 if fault == 'short' else 2*c.OUTPUTS)
+  exchange.stage = 'verify'
+  def check():
+    if fault == 'veto' and sent:
+      raise ValueError('lost park')
+  def sleep(t):
+    tick[0] += max(1, round(t*1e9))
+  monkeypatch.setattr(c, 'time', NS(perf_counter_ns=lambda: tick[0], sleep=sleep, monotonic=lambda: tick[0]*1e-9))
+  monkeypatch.setattr(c.v, 'bulk_io', lambda ids, key: nullcontext(exchange))
+  monkeypatch.setattr(c.v, 'bulk_gadget', lambda: c.FE_IDS)
+  monkeypatch.setattr(c.v, 'agnos_owner_proof', lambda i: 2 if fault == 'changed' and sent else 1)
+  report = {'bulk': {'simultaneous_sample': False}}
+  with ExitStack() as stack:
+    trial = c.BulkTrial(report, 1, batch, stack, 'ab'*32)
+    trial.key = bytes(32)
+    expect = nullcontext() if fault in ('ok', 'short_window') else pytest.raises(ValueError)
+    with expect:
+      for i in range(c.COUNT+1):
+        if fault == 'skipped' and i == 2:
+          continue
+        trial.advance(i, check, 65.)
+        trial.advance(i, check, 65.)
+      result = bytearray(2*c.ROW_BYTES)
+      result[0] = int(fault == 'drift')
+      window = hud_sample()
+      if fault == 'short_window':
+        window['measured_s'] = 1.1
+      c.verify_windows(report, result, {'bulk_window': window}, trial)
+    assert report['bulk']['simultaneous_sample'] is (fault == 'ok')
+    assert sent == list(range(len(sent)))
+    if fault in ('changed', 'veto', 'wrong'):
+      assert sent == [0]
+
+
+@pytest.mark.parametrize('fault', ['none', 'input', 'output', 'interface'])
+def test_shipped_bulk_host_consumes_wire_images_not_cached_outputs(monkeypatch, fault):
+  from contextlib import nullcontext
+  ns = {}
+  exec(c.worker_program(True), ns)
+  assert ns['JETSON_AI_FD'] is False and 'def ai_usb_fd' not in c.worker_program(True)
+  spec = NS(warped_shape=(2, 6, 128, 256), output_slices={'hidden_state': slice(1064, 1576)})
+  replay = ns['ParkedReplay']('ab'*32)
+  replay.bulk_key = bytes(32)
+  replay.frames = [bytes([i])*c.PIXELS for i in range(c.COUNT)]
+  replay.expected = [np.full(c.OUTPUTS, i, np.float16) for i in range(c.COUNT)]
+  class Bound:
+    def reset(self):
+      self.n = 0
+    def __call__(self, image, controls):
+      assert image[0, 0, 0, 0] == self.n and controls[12] == max(0, self.n-1)
+      self.n += 1
+      return np.full(c.OUTPUTS, self.n-1+int(fault == 'output'), np.float16)
+  def read(link, key, kind, index, size, timeout):
+    return bytes([254 if fault == 'input' else max(0, index-1)])*size
+  writes = []
+  ns.update(bulk_host=lambda ids: nullcontext(NS(interface=1 if fault == 'interface' else 3)), usb_receive=read,
+            usb_send=lambda link, key, kind, index, data, timeout: writes.append((index, data)))
+  monkeypatch.setattr(ns['HudWindow'], 'observe', lambda h: h.record(time.monotonic(), None, None))
+  run = Bound()
+  with open(os.devnull, 'wb') as pipe:
+    if fault != 'none':
+      with pytest.raises(ValueError):
+        ns['bulk_replay'](replay, spec, run, pipe.fileno())
+      assert len(writes) <= 1
+    else:
+      row = ns['bulk_replay'](replay, spec, run, pipe.fileno())
+      assert row['faults'] == 7 and run.n == 24
+      assert writes[0] == (0, hashlib.sha256(bytes(32)).digest())
+      assert writes[1:] == [(i+1, value.tobytes()) for i, value in enumerate(replay.expected)]
 
 
 @pytest.mark.parametrize('updated,rx,reason', [
