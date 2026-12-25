@@ -802,6 +802,8 @@ def test_full_cpu_receipt(fault):
   if fault == 'wrong_next':
     recovery['next_frame_sha256'] = recovery['same_frame_sha256']
   info = dict(input_sha256='ab'*32, model=c.MODEL if fault != 'wrong_model' else '', recovery=recovery,
+              cpu_binding=dict(cpus=cpus, threads=min(2, cpus), same_session=cpus >= 2, checked_inputs=24,
+                               first_changed_input_index={}), bound_ns=[60_000_000]*24,
               provider=['CPUExecutionProvider'] if fault != 'wrong_provider' else [], output_sha256=hashlib.sha256(data).hexdigest())
   report = dict(cpu_frames=24, parallel_model_frame=123 if fault != 'no_overlap' else None)
   if fault in ('ok', 'one_cpu', 'many_cpus'):

@@ -1,6 +1,8 @@
 """No vehicle, management service, SSH, camera or USB device is opened."""
 from contextlib import contextmanager
 import hashlib
+import io
+import resource
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -37,16 +39,16 @@ def test_no_bench_proof_or_ten_fps_promotion(monkeypatch):
 @pytest.mark.parametrize('change', ['late', 'lost', 'alignment', 'model', 'threads', 'short', 'span', 'panel', 'end', 'digest', 'ten'])
 def test_strict_live_receipt(change):
   row = dict(frames=9001, aligned=9001, camera_span_ns=450_000_000_000, max_eof_to_reply_ns=50_000_000)
-  receipt = dict(model=c.MODEL, transcript='a'*64, threads=4, frames=9001, panel=hud())
+  receipt = dict(model=c.MODEL, transcript='a'*64, threads=2, frames=9001, panel=hud())
   corrections = dict(late=(row, 'max_eof_to_reply_ns', 50_000_001), lost=(row, 'frames', 9000),
-                     alignment=(row, 'aligned', 9000), model=(receipt, 'model', 'changed'), threads=(receipt, 'threads', 2),
+                     alignment=(row, 'aligned', 9000), model=(receipt, 'model', 'changed'), threads=(receipt, 'threads', 4),
                      short=(receipt, 'frames', 9000), span=(row, 'camera_span_ns', 450_050_000_000),
                      panel=(receipt['panel'], 'measured_s', 449.), end=(receipt['panel'], 'end_covered', False),
                      digest=(receipt, 'transcript', 'b'*64), ten=(receipt['panel'], 'writes', 4501))
   obj, key, value = corrections[change]
   obj[key] = value
   with pytest.raises(ValueError):
-    c.live_verdict(row, receipt, 'a'*64, 4)
+    c.live_verdict(row, receipt, 'a'*64, 2)
 
 
 @pytest.mark.parametrize('fault', [None, 'late_first', 'late_last', 'nan', 'missing', 'early', 'repeat', 'expired', 'stop'])
@@ -96,11 +98,11 @@ def test_comma_live_sequence(monkeypatch, fault):
   monkeypatch.setattr(c.p, 'pair', pair)
   monkeypatch.setattr(c.p, 'copy_pair', lambda *a: a[4].fill(a[-1] % 256))
   def finish(*args):
-    return dict(model=c.MODEL, transcript=transcript.hexdigest(), threads=4, frames=9001, panel=hud())
+    return dict(model=c.MODEL, transcript=transcript.hexdigest(), threads=2, frames=9001, panel=hud())
   monkeypatch.setattr(c, 'finish_peer', finish)
   pipe = NS(fileno=lambda: 1)
   args = (NS(stdout=pipe, stdin=pipe), lambda wait=0: None, sm, NS(confirm_mapping=lambda: None),
-          None, None, None, np.zeros((2, 4), np.uint8), row, 4, 450 if fault == 'expired' else 540)
+          None, None, None, np.zeros((2, 4), np.uint8), row, 2, 450 if fault == 'expired' else 540)
   if fault:
     with pytest.raises(ValueError):
       c.live_frames(*args)
@@ -117,8 +119,9 @@ def test_live_host_runs_shipped_worker(monkeypatch):
   ns = {}
   exec(c.worker_program(True), ns)
   assert ns['LIVE_FRAMES'] == c.LIVE_FRAMES == 9001
-  assert [ns['binding_threads'](n, True) for n in (1, 2, 5, 6, 8)] == [1, 2, 2, 4, 4]
-  assert ns['binding_threads'](8, False) == 2
+  assert [ns['binding_threads'](n) for n in (1, 2, 5, 6, 8)] == [1, 2, 2, 2, 2]
+  with pytest.raises(ValueError, match='Live receipt mismatch'):
+    c.live_verdict(dict(frames=9001, aligned=9001), dict(model=c.MODEL, frames=9001, threads=4, transcript='a'*64), 'a'*64, 4)
   calls = []
   class Run:
     def reset(self):
@@ -219,3 +222,148 @@ def test_failed_mapping_keeps_bulk_closed(monkeypatch):
   monkeypatch.setattr(c.v, 'agnos_owner_proof', revoked)
   assert c.parked_mapping(report) is None
   assert report['bulk']['failed_at'] == 'agnos_owner_proof' and not report['bulk']['host_access_checked']
+
+
+@pytest.mark.parametrize('fault', ['outputs', 'feedback', 'threads', 'session'])
+def test_comparison_veto_preserves_evidence_without_authorizing_bulk(fault):
+  out = np.zeros((2, 24, c.OUTPUTS), '<f2')
+  if fault == 'outputs':
+    # Synthetic positions with the same aggregate counts as the parked failure.
+    for row in out[1, 7:13]:
+      row[:1000] = .001
+      row[1064:1300] = .001
+    out[1, 7, 1300:1305] = .001
+    out[1, 7, 1600:1626] = .001
+    out[1, 7, :1000] = .5625
+    out[1, 8, :676] = .5625
+  data = out.tobytes()
+  binding = dict(cpus=6, threads=4 if fault == 'threads' else 2, checked_inputs=24, same_session=fault != 'session',
+                 first_changed_input_index=dict(features_buffer=8) if fault in ('feedback', 'outputs') else {})
+  info = dict(input_sha256='ab'*32, model=c.MODEL, recovery=None, provider=['CPUExecutionProvider'],
+              output_sha256=hashlib.sha256(data).hexdigest(), cpu_binding=binding,
+              bound_ns=[50_000_000]*23+[50_000_001], panel_window=hud())
+  report = dict(cpu_frames=24, parallel_model_frame=1214)
+  message = dict(outputs='CPU output drift', feedback='CPU input drift').get(fault, 'Unverified CPU comparison policy')
+  with pytest.raises(ValueError, match=message):
+    c.verify(report, data, info, 'ab'*32)
+  assert not report.get('cpu_bit_exact') and not report.get('verified_recovery_cases') and not report.get('local_model_overlap_observed')
+  if fault in ('outputs', 'feedback'):
+    assert report['cpu_binding'] == binding and report['bound_cpu_ms']['over_50ms'] == 1
+    assert report['cpu_hud']['writes_20fps']
+  if fault == 'outputs':
+    assert report['different_output_indices'] == list(range(7, 13))
+    assert report['cpu_comparison'] == dict(different_frames=6, first_difference=7, different_values=7447, hidden_differences=1421,
+                                            over_limit=1676, max_abs=.5625, tiny_to_zero=0, sign_only=0)
+
+
+@pytest.mark.parametrize('fault', [None, 'order', 'corrupt', 'oversize', 'truncated', 'digest', 'padding', 'raw'])
+def test_checked_block_upload_with_shipped_receiver(monkeypatch, fault):
+  pytest.importorskip('zstandard')
+  worker = {}
+  exec(c.worker_program(), worker)
+  batch = np.zeros((c.COUNT, c.PIXELS), np.uint8)
+  batch[1] = np.random.default_rng(1).integers(0, 256, c.PIXELS, np.uint8)
+  stats = dict(packed_pairs=0)
+  packet = c.camera_blocks(batch, c.upload_codec(), lambda: None, stats)
+  assert stats['packed_pairs'] == 23 and len(packet) < c.BATCH
+  first = 4+int.from_bytes(packet[:4], 'little')
+  assert int.from_bytes(packet[first:first+4], 'little') == c.PIXELS
+  if fault == 'order':
+    packet = packet[first+4+c.PIXELS:]
+  elif fault == 'corrupt':
+    packet[first-1] ^= 1
+  elif fault == 'oversize':
+    packet[:4] = (c.PIXELS+1).to_bytes(4, 'little')
+  elif fault == 'truncated':
+    del packet[-1]
+  elif fault == 'raw':
+    packet[first+4] ^= 1
+  reader = io.BytesIO(packet)
+  hello = []
+  worker.update(os=NS(write=lambda _, msg: hello.append(msg), read=lambda _, n: reader.read(min(n, 8192))),
+                select=NS(select=lambda *args: ([0], [], [])))
+  monkeypatch.setattr(resource, 'setrlimit', lambda *args: None)
+  codec = worker['upload_codec']()
+  if fault == 'padding':
+    decode = codec.decode
+    codec = NS(decode=lambda *a: bytes(decode(*a)[:-1])+b'x')
+  digest = hashlib.sha256(batch).hexdigest()
+  replay = worker['ParkedReplay']('0'*64 if fault == 'digest' else digest)
+  if fault:
+    with pytest.raises(ValueError):
+      replay.receive(codec)
+  else:
+    replay.receive(codec)
+    assert replay.data == batch.tobytes() and not reader.read(1)
+  assert hello == [b'block\n']
+
+
+def test_dense_upload_stops_early_and_park_loss_stops_pack():
+  calls = []
+  codec = NS(encode=lambda header, payload: calls.append(header))
+  batch = bytes(c.BATCH)
+  assert c.camera_blocks(batch, codec, lambda: None, dict(packed_pairs=0)) is None
+  assert len(calls) == 2
+  def check():
+    if len(calls) > 2:
+      raise ValueError('park lost')
+  with pytest.raises(ValueError, match='park lost'):
+    c.camera_blocks(batch, codec, check, dict(packed_pairs=0))
+  assert len(calls) == 3
+
+
+@pytest.mark.parametrize('fault', [None, 'listener', 'interface', 'owner'])
+def test_bulk_monitor_requires_original_listener_and_owner(monkeypatch, fault):
+  before = dict(usb0_ifindex=11, carrier=True, port7000_listeners=[45])
+  after = dict(before)
+  if fault == 'listener':
+    after.update(port7000_listeners=[46])
+  if fault == 'interface':
+    after.update(usb0_ifindex=12)
+  snapshots = iter([before, before, after])
+  owner = dict(pid=5)
+  proofs = iter([owner, dict(pid=6) if fault == 'owner' else owner])
+  monkeypatch.setattr(c.v, 'home_ncm_snapshot', lambda: next(snapshots))
+  monkeypatch.setattr(c.v, 'agnos_owner_proof', lambda _: next(proofs))
+  evidence = {}
+  def monitor():
+    with c.protected_bulk(NS(owner=owner), lambda wait=0: None, evidence) as guard:
+      guard(10)
+  if fault:
+    with pytest.raises(ValueError, match='NCM or 7000|AGNOS holder'):
+      monitor()
+    assert not evidence['passed']
+  else:
+    monitor()
+    assert evidence['passed'] and evidence['samples'] == 2
+
+
+def test_abort_keeps_original_error_and_boundary_sample(monkeypatch):
+  before = dict(usb0_ifindex=11, carrier=True, port7000_listeners=[45])
+  report = {}
+  def abort(report, *_):
+    report['ncm_start'] = before
+    raise ValueError('CPU output drift')
+  monkeypatch.setattr(c, 'run_session', abort)
+  monkeypatch.setattr(c.v, 'home_ncm_snapshot', lambda: dict(before, port7000_listeners=[]))
+  with pytest.raises(ValueError, match='CPU output drift'):
+    c.run(report, None, None)
+  assert 'ncm_start' not in report and report['ncm_on_abort']['same_usb0'] and not report['ncm_on_abort']['same_listener']
+
+
+def test_missing_ffs_observation_is_passive(tmp_path):
+  config = tmp_path/'configs/c.1'
+  config.mkdir(parents=True)
+  (tmp_path/'UDC').write_text('controller')
+  (config/'ncm.0').symlink_to('../../functions/ncm.0')
+  row = c.prebind_snapshot(tmp_path, tmp_path/'missing')
+  assert row == dict(bound=True, ncm_link=True, adb_link=False, ai_function=False, ai_link=False, ep0_present=False, needs_prebind=True)
+  assert (tmp_path/'UDC').read_text() == 'controller' and list(config.iterdir()) == [config/'ncm.0']
+
+
+def test_retired_four_thread_flag_cannot_start(monkeypatch):
+  monkeypatch.setattr(c.sys, 'argv', ['parked_cpu.py', '--parked-fe-no-research',
+                                     '--allow-parked-camera-cpu-to-jetson', '--compare-four-threads'])
+  with pytest.raises(SystemExit) as exc:
+    c.main()
+  assert exc.value.code == 2

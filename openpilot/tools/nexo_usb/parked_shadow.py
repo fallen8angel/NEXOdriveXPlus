@@ -57,21 +57,44 @@ class ParkedReplay:
     self.received_ns = None
     self.receive_to_end_ns = None
 
-  def receive(self):
+  def receive(self, codec=None):
     # Consume exactly one bounded batch before the supervisor reserves stdin for disconnect detection.
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     self.data = bytearray(BATCH)
-    offset = 0
     end = time.monotonic() + 20
-    os.write(1, b'ready\n')
-    while offset < BATCH:
-      left = end - time.monotonic()
-      require(left > 0 and select.select([0], [], [], left)[0], 'Camera transfer timeout')
-      chunk = os.read(0, min(65536, BATCH-offset))
-      require(chunk, 'Truncated camera transfer')
-      self.data[offset:offset+len(chunk)] = chunk
-      offset += len(chunk)
+    def read_into(dest):
+      offset = 0
+      while offset < len(dest):
+        left = end - time.monotonic()
+        require(left > 0 and select.select([0], [], [], left)[0], 'Camera transfer timeout')
+        chunk = os.read(0, min(65536, len(dest)-offset))
+        require(chunk, 'Truncated camera transfer')
+        dest[offset:offset+len(chunk)] = chunk
+        offset += len(chunk)
+    if codec is None:
+      os.write(1, b'ready\n')
+      read_into(self.data)
+    else:
+      # Negotiated only for the parked CPU trial. All blocks share the
+      # original transfer deadline. Never feed a partial sequence to ORT.
+      require(BATCH == COUNT*PIXELS, 'Unexpected camera contract')
+      os.write(1, b'block\n')
+      size = bytearray(4)
+      for index in range(COUNT):
+        read_into(size)
+        n = int.from_bytes(size, 'little')
+        require(0 < n <= PIXELS, 'Invalid camera block size')
+        target = memoryview(self.data)[index*PIXELS:(index+1)*PIXELS]
+        if n == PIXELS:
+          read_into(target)
+          continue
+        payload = bytearray(n)
+        read_into(payload)
+        raw = codec.decode(payload, PIXELS+2096)
+        require(len(raw) == 8+PIXELS+2096 and raw[:8] == (index+1).to_bytes(8, 'little')
+                and raw[-2096:] == bytes(2096), 'Camera block order or padding changed')
+        target[:] = raw[8:8+PIXELS]
     self.received_ns = time.monotonic_ns()
     require(time.monotonic() < end and hashlib.sha256(self.data).hexdigest() == self.digest, 'Camera transfer mismatch')
 
