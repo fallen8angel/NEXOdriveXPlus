@@ -107,17 +107,21 @@ def assets(uid=None):
           'etc/systemd/system/sockets.target.wants/'+SOCKET: '../'+SOCKET}
 
 
+def add_assets(tar, files):
+  for name, content in files.items():
+    info = tarfile.TarInfo(name)
+    if isinstance(content, str):
+      info.type, info.linkname = tarfile.SYMTYPE, content
+      tar.addfile(info)
+    else:
+      info.mode, info.size = 0o644, len(content)
+      tar.addfile(info, io.BytesIO(content))
+
+
 def build(destination, uid=None):
   files = assets(uid)
   with tarfile.open(destination, 'x') as tar:
-    for name, content in files.items():
-      info = tarfile.TarInfo(name)
-      if isinstance(content, str):
-        info.type, info.linkname = tarfile.SYMTYPE, content
-        tar.addfile(info)
-      else:
-        info.mode, info.size = 0o644, len(content)
-        tar.addfile(info, io.BytesIO(content))
+    add_assets(tar, files)
 
 
 if __name__ == '__main__':

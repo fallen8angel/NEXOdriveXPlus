@@ -1249,12 +1249,17 @@ def upload(fd, data, guard, *, stats=None):
     # Keep sampling the local model even when SSH backpressure fills the pipe.
     # This is a poll slice, never a new transfer budget.
     before = time.monotonic_ns() if stats is not None else None
-    writable = select.select([], [fd], [], min(.012, remaining))[1]
+    # On FE an SSH pipe poll requested for 12 ms returned at 30.887 ms.
+    # Keep the same deadline, isolate wake-up overrun from a slow write.
+    interval = min(.006 if stats is not None else .012, remaining)
+    writable = select.select([], [fd], [], interval)[1]
     if stats is not None:
       ready = time.monotonic_ns()
       stats['polls'] += 1
       stats['not_writable'] += not writable
-      stats['max_poll_ns'] = max(stats['max_poll_ns'], ready-before)
+      if ready-before > stats['max_poll_ns']:
+        stats.update(max_poll_ns=ready-before, slow_poll_budget_ns=round(interval*1e9),
+                     slow_poll_excess_ns=max(0, ready-before-round(interval*1e9)), slow_poll_writable=bool(writable))
     # A blocked pipe may become writable after ignition returns or the deadline passes.
     guard()
     if stats is not None:

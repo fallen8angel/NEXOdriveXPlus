@@ -177,7 +177,7 @@ def test_live_keepalive_does_not_grant_camera_pair(monkeypatch, fault):
 def test_upload_telemetry_splits_overslept_poll_guard_and_short_writes(monkeypatch):
   clock = [0]
   def poll(_, fds, errors, timeout):
-    assert timeout <= .012
+    assert timeout <= .006
     if not clock[0]:
       clock[0] += 57_567_000
       return [], [], []
@@ -193,7 +193,8 @@ def test_upload_telemetry_splits_overslept_poll_guard_and_short_writes(monkeypat
   monkeypatch.setattr(c.p, 'os', NS(set_blocking=lambda *args: None, write=send))
   stats = {}
   c.p.upload(1, b'abcdefgh', guard, stats=stats)
-  assert stats == dict(polls=4, not_writable=1, writes=3, bytes=8, max_poll_ns=57_567_000, max_guard_ns=5_982_000, max_write_ns=7000)
+  assert stats == dict(polls=4, not_writable=1, writes=3, bytes=8, max_poll_ns=57_567_000, max_guard_ns=5_982_000,
+                       max_write_ns=7000, slow_poll_budget_ns=6_000_000, slow_poll_excess_ns=51_567_000, slow_poll_writable=False)
 
 
 @pytest.mark.parametrize('module,access,marker', [(False, False, b'N'), (True, False, b'D'), (True, True, b'K')])

@@ -198,6 +198,8 @@ def test_restricted_inference_retains_each_independent_gate(fault):
                 local_model_overlap_observed=True, compared_values=61824, bound_cpu_ms={'over_50ms': int(fault == 'cpu')},
                 cpu_hud=c.hud_writes(hud()), bulk=dict(status='timed_replay', boot_observed=True, frames=24, slot_ms=[45]*24),
                 host_usb=dict(status='observed', usbfs_rw=False, usb1=True, superspeed=True, ai_interfaces=1, ai3_socket=fault != 'socket'))
+  report['bulk']['image'] = dict.fromkeys(('unit', 'program', 'wants', 'opt_in'), 'present')
+  report['host_usb'].update(worker_uid=1093, ai3_state='present', image=dict.fromkeys(('unit', 'program', 'wants', 'broker'), 'present'))
   result = bytes(2*c.ROW_BYTES)
   trial = NS(row=report['bulk'], owner={'scope': 'wrong' if fault == 'scope' else 'fe_parked_transport_v1'},
              next=24 if fault == 'challenge' else 25,

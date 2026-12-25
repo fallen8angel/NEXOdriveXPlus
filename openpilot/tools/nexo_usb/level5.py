@@ -9270,18 +9270,27 @@ def vision_variant(data, index, mode, add):
   return raw
 
 
-def vision_cubes(data):
+def vision_cubes(data, *, parked=False):
   """Only rewrite pinned FP16 -> FP32 -> Pow(x, 3) sites. A binary16 square fits exactly in binary32."""
   import onnx
-  pins = {
-    VISION_PINS[0, 'u8', False]: (2, '857ffba3759e3dcb816d52e0e3061f5c4faa31b89a712322d6a8567f52c7f933'),
-    ARM_RESIDUAL[0]: (1, '6a8493b6547456a5da791be3f09e0f2482b498f5a6ea4636b0c58ac2aa28f5ac'),
-    ARM_RESIDUAL[1]: (1, '378115991f5b60e3b7ac1ebd8be0f0d8f332ec37de2dbd33730c71163d2cc7ad'),
-    ARM_RESIDUAL[3]: (1, 'd79300110c02e418efb3a6b4796ba2f9fa40a8a57ef28f3cf20f9894cf11b39c'),
-    FOLDED_PARTS[2][1]: (10, '2fb40d63f4649725655b2bdcfb93b3008112e1d5c60fc4069bfabbdbcbbe3215'),
-    ARM_LATE[0]: (7, '5247407b87eb04623bc02858f11ccfe2c09e4000f0e40871a4ec4fa7935dec56'),
-    ARM_LATE[1]: (3, '76fa84da16b4aa5a1924627e446a54cc25b22c0d0404588a1997b3e7c09e9c6b'),
-  }
+  if parked:
+    # The parked CPU export has all three vision stages intact. The
+    # late graph has already passed the eight-constant I/O binding pin.
+    pins = {
+      '5e016579f730febb459e2efe92f745343b9c5b877b41126a3c2cb9ea54583e8d': (2, 'b3d29e95d258bc3d4f84ab923eac1cb9871a9bfed04e7f47d3a8867d2ff1579e'),
+      '1ac33028ec99705f47bdc668d9d4a6be460fbf9d242277a1657207a7b5f8ad80': (3, 'c20665bf0215cd909674c2acb38c3b56156fe7f3884b1b10897bcf23c9d8f7d4'),
+      '466d44ca072de831b82b550c31d54a21faf6990853a4b2deb59b0b290625e9ee': (10, 'fdd2f04bbb2d06f0053cdf4e496971834e26f1002e631e3ea228839e4958dc46'),
+    }
+  else:
+    pins = {
+      VISION_PINS[0, 'u8', False]: (2, '857ffba3759e3dcb816d52e0e3061f5c4faa31b89a712322d6a8567f52c7f933'),
+      ARM_RESIDUAL[0]: (1, '6a8493b6547456a5da791be3f09e0f2482b498f5a6ea4636b0c58ac2aa28f5ac'),
+      ARM_RESIDUAL[1]: (1, '378115991f5b60e3b7ac1ebd8be0f0d8f332ec37de2dbd33730c71163d2cc7ad'),
+      ARM_RESIDUAL[3]: (1, 'd79300110c02e418efb3a6b4796ba2f9fa40a8a57ef28f3cf20f9894cf11b39c'),
+      FOLDED_PARTS[2][1]: (10, '2fb40d63f4649725655b2bdcfb93b3008112e1d5c60fc4069bfabbdbcbbe3215'),
+      ARM_LATE[0]: (7, '5247407b87eb04623bc02858f11ccfe2c09e4000f0e40871a4ec4fa7935dec56'),
+      ARM_LATE[1]: (3, '76fa84da16b4aa5a1924627e446a54cc25b22c0d0404588a1997b3e7c09e9c6b'),
+    }
   digest = hashlib.sha256(data).hexdigest()
   require(digest in pins, 'Unexpected cube source')
   expected, pin = pins[digest]
@@ -9290,7 +9299,8 @@ def vision_cubes(data):
   init = {v.name: v for v in g.initializer}
   casts = {n.output[0] for n in g.node if n.op_type == 'Cast' and next(a.i for a in n.attribute if a.name == 'to') == onnx.TensorProto.FLOAT}
   # These two casts occur at the end of the preceding pinned middle fragments.
-  casts.update(('InsertedPrecisionFreeCast_vision/conv2d_15', 'InsertedPrecisionFreeCast_vision/conv2d_19'))
+  if not parked:
+    casts.update(('InsertedPrecisionFreeCast_vision/conv2d_15', 'InsertedPrecisionFreeCast_vision/conv2d_19'))
   count = 0
   for node in list(g.node):
     if node.op_type != 'Pow' or node.input[0] not in casts:
