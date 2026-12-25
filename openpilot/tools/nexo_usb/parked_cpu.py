@@ -78,13 +78,15 @@ def comparison_binding(reference, original, cpus):
   require(hashlib.sha256(original.read_bytes()).hexdigest() == MODEL, 'Model changed before CPU binding')
   opts = ort.SessionOptions()
   opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-  opts.intra_op_num_threads, opts.inter_op_num_threads = 2, 1
+  # With a single available CPU even a sleeping second ORT worker competes
+  # with its caller. The full two-thread reference above remains untouched.
+  opts.intra_op_num_threads, opts.inter_op_num_threads = 1, 1
   opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
   session = ort.InferenceSession(str(original), sess_options=opts, providers=['CPUExecutionProvider'])
   effective = session.get_session_options()
   require(session.get_providers() == ['CPUExecutionProvider'] and [v.name for v in session.get_outputs()] == ['outputs']
           and effective.graph_optimization_level == ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-          and (effective.intra_op_num_threads, effective.inter_op_num_threads) == (2, 1)
+          and (effective.intra_op_num_threads, effective.inter_op_num_threads) == (1, 1)
           and effective.get_session_config_entry('session.intra_op.allow_spinning') == '0', 'Unexpected parked CPU session')
   return BoundCPU(session)
 
@@ -108,6 +110,8 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
   require(len(replay.expected) == COUNT, 'Incomplete original CPU baseline')
   cpus = len(os.sched_getaffinity(0))
   bound = comparison_binding(reference, original_path, cpus)
+  threads = bound.session.get_session_options().intra_op_num_threads
+  require(threads == min(cpus, 2), 'Unexpected CPU binding thread count')
   steps = 0
   timings = []
   def with_binding(feeds):
@@ -136,7 +140,7 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
     recovery = replay.exercise(spec, run, run.reset, panel_recovery)
     require(steps == COUNT + 7*3, 'Missing bound CPU recovery steps')
     recovery.update(input_path='verified_native_uint8_bound', fresh_steps=steps-COUNT,
-                    binding_cpus=cpus, binding_spin_disabled=cpus == 1,
+                    binding_cpus=cpus, binding_threads=threads, binding_spin_disabled=cpus == 1,
                     available_cpus=len(os.sched_getaffinity(0)), inference_ms=dict(zip(recovery['elapsed_ms'], timings, strict=True)))
   require(hashlib.sha256(replay.data).hexdigest() == replay.digest, 'Modified input batch')
   payload = original.tobytes() + observed.tobytes()
@@ -172,7 +176,8 @@ def renew(sequence, done):
     chunk = os.read(0, 4-len(answer))
     require(chunk, 'Park monitor disconnected')
     answer.extend(chunk)
-  require(answer == token and time.monotonic() < deadline, 'Fresh park proof lost')
+  require(answer == token, 'Park proof token mismatch')
+  require(time.monotonic() < deadline, 'Park proof expired after read')
 
 
 def supervised(release, replay, supervisor, check):
@@ -603,6 +608,8 @@ def receive(peer, check, sm, report):
   fd = peer.stdout.fileno()
   deadline = time.monotonic()+65
   seq = done = observed = 0
+  # An interrupted challenge stream is diagnostic only, never a verified receipt.
+  progress = report['cpu_progress'] = dict(grants_sent=0, last_reported_frames=None)
   first = first_id = None
   seen_gate = False
   while True:
@@ -616,6 +623,7 @@ def receive(peer, check, sm, report):
     require(challenge[:4] == seq.to_bytes(4, 'little') and done <= challenge[4] <= COUNT
             and (seq >= 2 or challenge[4] == 0), 'Out of order CPU progress')
     done = challenge[4]
+    progress['last_reported_frames'] = done
     check()
     # The first grant at 23 releases the last inference. A repeated 23 may
     # arrive after that inference finished, so it cannot establish overlap.
@@ -629,6 +637,7 @@ def receive(peer, check, sm, report):
     require(time.monotonic() < deadline, 'Jetson response deadline')
     require(os.write(peer.stdin.fileno(), challenge[:4]) == 4, 'Park response write failed')
     seq += 1
+    progress['grants_sent'] = seq
   report.update(park_checks=seq, cpu_frames=done, parallel_model_frame=observed or None)
   result = read_exact(fd, 2*ROW_BYTES, check, deadline)
   info = bytearray()
@@ -665,6 +674,7 @@ def verify_cpu_recovery(row, reference):
   count = p.verify_parked_recovery(row, reference)
   cpus = row.get('binding_cpus')
   require(type(cpus) is int and cpus > 0 and row.get('binding_spin_disabled') is (cpus == 1)
+          and type(row.get('binding_threads')) is int and row['binding_threads'] == min(cpus, 2)
           and cpus == row.get('available_cpus'), 'Inconsistent CPU binding policy')
   timings = row.get('inference_ms')
   require(type(row.get('available_cpus')) is int and row['available_cpus'] > 0
@@ -762,6 +772,58 @@ def preflight_cpu(report, sm):
     rows['elapsed_ms'] = round((time.monotonic_ns()-start)/1e6, 3)
 
 
+def display_peer(link):
+  """Judge one bounded Display Only record and its last reply at the same instant."""
+  from openpilot.tools.jetson import jetlink_ai_indicator as indicator
+  from openpilot.tools.jetson.state import decode_json, finite
+  stats = link.setdefault('display', dict(checks=0, updated_during_read=0, max_read_ms=0., max_peer_age_ms=0.))
+  stats['checks'] += 1
+  started = time.monotonic()
+  try:
+    with indicator.DISPLAY_STATUS.open('rb') as stream:
+      record = decode_json(stream.read(65537), 65536)
+  except (OSError, ValueError, TypeError, RecursionError, OverflowError) as exc:
+    stats['failure'] = dict(reason='unreadable' if isinstance(exc, OSError) else 'invalid_record')
+    raise ValueError('Fresh Display Only HELLO required: '+stats['failure']['reason']) from None
+
+  # Carrot jetlink_status._fresh: the writer can replace the file between
+  # starting this check and open(). Never use the earlier time for admission.
+  now = time.monotonic()
+  stats['max_read_ms'] = max(stats['max_read_ms'], round((now-started)*1000, 3))
+  def age_ms(stamp):
+    try:
+      if finite(stamp) and finite(ms := (now-stamp)*1000):
+        return round(ms, 3)
+    except OverflowError:
+      pass
+    return None
+  updated, received = record.get('updated'), record.get('last_peer_rx_mono')
+  status_ms, peer_ms = age_ms(updated), age_ms(received)
+  if status_ms is not None and started < updated <= now:
+    stats['updated_during_read'] += 1
+  reason = None
+  if status_ms is None or updated > now:
+    reason = 'status_clock'
+  elif not indicator._recent(updated, now):
+    reason = 'status_expired'
+  elif record.get('state') != 'connected':
+    reason = 'not_connected'
+  elif record.get('hello_complete') is not True:
+    reason = 'hello_incomplete'
+  elif record.get('inference_enabled') is not False:
+    reason = 'not_display_only'
+  elif peer_ms is None or received > now:
+    reason = 'peer_clock'
+  elif not indicator._display_live(record, now) or now-received >= 2:
+    reason = 'peer_expired'
+  if reason:
+    stats['failure'] = dict(reason=reason, status_age_ms=status_ms, peer_age_ms=peer_ms)
+    raise ValueError('Fresh Display Only HELLO required: '+reason)
+  stats['max_peer_age_ms'] = max(stats['max_peer_age_ms'], peer_ms)
+  peer = record.get('peer')
+  return peer if isinstance(peer, dict) else {}
+
+
 def run(report, params, sm):
   with local_reads() as pool:
     run_session(report, params, sm, pool)
@@ -782,8 +844,7 @@ def run_session(report, params, sm, pool):
   def check(wait=0):
     p.parked(params, sm, wait)
     p.shutdown_link(link, before['usb0_ifindex'])
-    peer = p.display_reply(time.monotonic()-2)
-    require(peer is not None, 'Fresh Display Only HELLO required')
+    peer = display_peer(link)
     if not peers:
       peers.append(peer)
     p.memory_floor(512)

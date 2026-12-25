@@ -7273,7 +7273,8 @@ def test_parked_bound_recovery_recomputes_from_empty_rings_only_after_equality(s
   def bind(reference, original, count):
     assert reference is ref and original == 'fixture' and count == cpus
     assert len(replay.expected) == 24 and not calls
-    return SimpleNamespace(run=bound)
+    session = SimpleNamespace(get_session_options=lambda: SimpleNamespace(intra_op_num_threads=min(2, cpus)))
+    return SimpleNamespace(run=bound, session=session)
   monkeypatch.setattr(audit.os, 'sched_getaffinity', lambda pid: set(range(cpus)))
   monkeypatch.setattr(audit, 'comparison_binding', bind)
   monkeypatch.setattr(audit, 'panel_recovery', inject)
@@ -7297,6 +7298,7 @@ def test_parked_bound_recovery_recomputes_from_empty_rings_only_after_equality(s
   else:
     assert calls[24:] == [1, 2, 3]*7 and receipt['fresh_steps'] == 21
     assert receipt['binding_cpus'] == cpus and receipt['binding_spin_disabled'] is (cpus == 1)
+    assert receipt['binding_threads'] == min(cpus, 2)
     assert len(receipt['inference_ms']) == 7 and receipt['available_cpus'] > 0
 
 

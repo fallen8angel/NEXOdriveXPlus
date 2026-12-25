@@ -121,7 +121,7 @@ def test_reuse_reader_without_reusing_its_result():
   assert len(calls) == 3 and len({tid for tid, _ in calls}) == 1 and calls[0][0] != threading.get_ident()
 
 
-@pytest.mark.parametrize('case', ['one', 'many', 'none', 'ignored', 'provider', 'held', 'changed_model'])
+@pytest.mark.parametrize('case', ['one', 'many', 'none', 'ignored', 'extra_worker', 'provider', 'held', 'changed_model'])
 def test_only_the_single_cpu_candidate_changes_session(monkeypatch, tmp_path, case):
   order = []
   original = tmp_path/'original.onnx'
@@ -144,7 +144,9 @@ def test_only_the_single_cpu_candidate_changes_session(monkeypatch, tmp_path, ca
   def create(path, sess_options, providers):
     assert path == str(original) and providers == ['CPUExecutionProvider']
     assert ref.session is None
-    assert (sess_options.intra_op_num_threads, sess_options.inter_op_num_threads) == (2, 1)
+    assert (sess_options.intra_op_num_threads, sess_options.inter_op_num_threads) == (1, 1)
+    if case == 'extra_worker':
+      sess_options.intra_op_num_threads = 2
     order.append('new')
     return NS(get_providers=lambda: [] if case == 'provider' else providers, get_session_options=lambda: sess_options,
               get_outputs=lambda: [NS(name='outputs')])
@@ -573,7 +575,7 @@ def test_no_further_transfer_or_buffer_retention_on_veto(monkeypatch, fault):
   monkeypatch.setattr(c.p, 'shutdown_link', lambda *args: None)
   monkeypatch.setattr(c.p, 'sha256_file', lambda path: (c.MODEL, 0))
   monkeypatch.setattr(c.p, 'parked', lambda *args: None)
-  monkeypatch.setattr(c.p, 'display_reply', lambda t: {})
+  monkeypatch.setattr(c, 'display_peer', lambda link: {})
   monkeypatch.setattr(c.p, 'memory_floor', lambda n: None)
   monkeypatch.setattr(c, 'management_selector', selector)
   monkeypatch.setattr(c.probe, 'ssh_command', lambda _: calls.append('config') or ['ssh'])
@@ -718,7 +720,8 @@ def test_sof_gap_vs_blind_poll_and_setup_veto(monkeypatch, blind):
 @pytest.mark.parametrize('fault', ['signed_zero', 'drift', 'nan', 'wrong_provider', 'wrong_model', 'truncated',
                                    'missing_path', 'missing_step', 'no_overlap', 'no_cpu', 'missing_time', 'nan_time',
                                    'wall_overrun', 'late', 'late237', 'wrong_next', 'over_budget', 'ok', 'one_cpu',
-                                   'missing_policy', 'changed_cpus', 'unexpected_spin', 'unverified_policy'])
+                                   'missing_policy', 'changed_cpus', 'unexpected_spin', 'unverified_policy',
+                                   'missing_threads', 'extra_worker', 'boolean_threads', 'many_cpus'])
 def test_full_cpu_receipt(fault):
   original = np.zeros((c.COUNT, c.OUTPUTS), '<f2')
   original[:, 0] = np.arange(c.COUNT)
@@ -731,10 +734,10 @@ def test_full_cpu_receipt(fault):
   cpu = dict.fromkeys(cases, 65)
   if fault == 'over_budget':
     cpu['closed'] = 236
-  cpus = 1 if fault in ('one_cpu', 'unexpected_spin') else 2
+  cpus = 1 if fault in ('one_cpu', 'unexpected_spin', 'extra_worker', 'boolean_threads') else 6 if fault == 'many_cpus' else 2
   recovery = dict(input_path=None if fault == 'missing_path' else 'verified_native_uint8_bound',
                   fresh_steps=20 if fault == 'missing_step' else 21, available_cpus=0 if fault == 'no_cpu' else cpus,
-                  binding_cpus=cpus, binding_spin_disabled=fault == 'one_cpu',
+                  binding_cpus=cpus, binding_threads=min(cpus, 2), binding_spin_disabled=cpus == 1 and fault != 'unexpected_spin',
                   scope='jetson_cpu_socketpair', vehicle_fallback_verified=False, deadline_ms=50, cooldown_ms=5000,
                   delayed_ms=700, attempt_ms=dict(late=700, late237=237), prepared_cpu=True, rejoin_frame=3,
                   rejoin_sha256=hashlib.sha256(original[3]).hexdigest(),
@@ -746,6 +749,12 @@ def test_full_cpu_receipt(fault):
     del recovery['inference_ms']['auth']
   if fault == 'missing_policy':
     del recovery['binding_spin_disabled']
+  if fault == 'missing_threads':
+    del recovery['binding_threads']
+  if fault == 'extra_worker':
+    recovery['binding_threads'] = 2
+  if fault == 'boolean_threads':
+    recovery['binding_threads'] = True
   if fault == 'changed_cpus':
     recovery['available_cpus'] = 1
   if fault == 'unverified_policy':
@@ -759,7 +768,7 @@ def test_full_cpu_receipt(fault):
   info = dict(input_sha256='ab'*32, model=c.MODEL if fault != 'wrong_model' else '', recovery=recovery,
               provider=['CPUExecutionProvider'] if fault != 'wrong_provider' else [], output_sha256=hashlib.sha256(data).hexdigest())
   report = dict(cpu_frames=24, parallel_model_frame=123 if fault != 'no_overlap' else None)
-  if fault in ('ok', 'one_cpu'):
+  if fault in ('ok', 'one_cpu', 'many_cpus'):
     c.verify(report, data, info, 'ab'*32)
     assert report['cpu_bit_exact'] and report['compared_values'] == 61824 and report['verified_recovery_cases'] == 7
     assert report['local_model_overlap_observed']
@@ -772,6 +781,22 @@ def test_full_cpu_receipt(fault):
     if fault == 'over_budget':
       assert report['recovery']['before_237ms'] is False
     json.dumps(report, allow_nan=False)
+
+
+@pytest.mark.parametrize('fault', ['wrong_token', 'late_read', 'timely'])
+def test_park_proof_checks_completion_after_read(monkeypatch, fault):
+  clock = [0.]
+  def answer(fd, n):
+    clock[0] = .15 if fault == 'late_read' else .149999
+    return (2 if fault == 'wrong_token' else 3).to_bytes(4, 'little')
+  monkeypatch.setattr(c, 'time', NS(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(c, 'os', NS(write=lambda fd, data: len(data), read=answer))
+  monkeypatch.setattr(c, 'select', NS(select=lambda *args: ([0], [], [])))
+  if fault == 'timely':
+    c.renew(3, 1)
+  else:
+    with pytest.raises(ValueError, match='token mismatch' if fault == 'wrong_token' else 'expired after read'):
+      c.renew(3, 1)
 
 
 @pytest.mark.parametrize('fault', ['stale', 'disconnect', 'timeout'])
@@ -809,6 +834,79 @@ sys.exit(1)
 
 def challenges(done):
   return b''.join(b'P'+i.to_bytes(4, 'little')+bytes([n]) for i, n in enumerate(done))
+
+
+@pytest.mark.parametrize('updated,rx,reason', [
+  (100.007, 100.005, None), (100., 98.0100001, None), (99.99, 98.003, 'peer_expired'),
+  (100., 98.01, 'peer_expired'), (100.011, 100., 'status_clock'), (100., 100.011, 'peer_clock'),
+  (97.76, 97.75, 'status_expired'), (True, 100., 'status_clock'), (100., None, 'peer_clock'),
+  (10**400, 100., 'status_clock'), (100., 1e308, 'peer_clock'),
+])
+def test_display_replaced_before_open_uses_completion_clock(monkeypatch, tmp_path, updated, rx, reason):
+  from openpilot.tools.jetson import jetlink_ai_indicator as indicator, state
+  path = tmp_path/'display'
+  path.write_text('{}')
+  monkeypatch.setattr(indicator, 'DISPLAY_STATUS', path)
+  clock = [100.]
+  monkeypatch.setattr(c, 'time', NS(monotonic=lambda: clock[0]))
+  opened, real_open = [], Path.open
+  def replace_then_open(self, mode, **kwargs):
+    if self == path and mode == 'rb':
+      opened.append(True)
+      clock[0] = 100.008
+      state.atomic_json(path, dict(updated=updated, last_peer_rx_mono=rx, state='connected', hello_complete=True,
+                                   inference_enabled=False, peer=dict(jetson_boot_id='private')))
+      clock[0] = 100.01
+    return real_open(self, mode, **kwargs)
+  monkeypatch.setattr(Path, 'open', replace_then_open)
+  link = {}
+  if reason is None:
+    assert c.display_peer(link) == {'jetson_boot_id': 'private'}
+    assert link['display']['updated_during_read'] == int(updated > 100.)
+  else:
+    with pytest.raises(ValueError, match=reason):
+      c.display_peer(link)
+    assert link['display']['failure']['reason'] == reason
+  assert opened == [True] and link['display']['max_read_ms'] == 10.
+  assert 'private' not in json.dumps(link, allow_nan=False)
+
+
+@pytest.mark.parametrize('reason', ['unreadable', 'invalid_record', 'oversize', 'not_connected',
+                                    'hello_incomplete', 'not_display_only', 'peer_expired'])
+def test_display_veto_after_upload_denies_pending_grant(monkeypatch, tmp_path, reason):
+  from openpilot.tools.jetson import jetlink_ai_indicator as indicator
+  path = tmp_path/'display'
+  monkeypatch.setattr(indicator, 'DISPLAY_STATUS', path)
+  monkeypatch.setattr(c, 'time', NS(monotonic=lambda: 100., monotonic_ns=lambda: 100_000_000_000))
+  row = dict(updated=99.99, last_peer_rx_mono=99.9, state='connected', hello_complete=True, inference_enabled=False)
+  path.write_text(json.dumps(row))
+  ack, output = tmp_path/'ack', tmp_path/'output'
+  output.write_bytes(challenges([0, 0, 8, 23]))
+  report, link = {}, {}
+  with output.open('rb', buffering=0) as source, ack.open('wb', buffering=0) as sink:
+    def check():
+      if source.tell() == 24:
+        if reason == 'unreadable':
+          path.unlink()
+        elif reason == 'invalid_record':
+          path.write_text('{"secret":')
+        elif reason == 'oversize':
+          path.write_text(json.dumps(row).ljust(65537))
+        else:
+          row.update(state='private' if reason == 'not_connected' else 'connected',
+                     hello_complete=reason != 'hello_incomplete', inference_enabled=reason == 'not_display_only',
+                     last_peer_rx_mono=98. if reason == 'peer_expired' else 99.9)
+          path.write_text(json.dumps(row))
+      c.display_peer(link)
+    with pytest.raises(ValueError, match='Fresh Display Only HELLO'):
+      c.receive(NS(stdout=source, stdin=sink), check, camera_state(), report)
+  assert len(ack.read_bytes()) == 3*4
+  assert report == dict(cpu_progress=dict(grants_sent=3, last_reported_frames=23))
+  failure = link['display']['failure']
+  assert failure['reason'] == ('invalid_record' if reason == 'oversize' else reason)
+  if reason == 'peer_expired':
+    assert failure['status_age_ms'] == 10 and failure['peer_age_ms'] == 2000
+  assert 'private' not in json.dumps(link) and 'secret' not in json.dumps(link)
 
 
 @pytest.mark.parametrize('done', [[1], [0, 1], [0, 0, 2, 1]])
