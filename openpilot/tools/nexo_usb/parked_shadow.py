@@ -662,7 +662,7 @@ def prepare_park(params, sm, trace, *, monitor=False):
   await_model(params, sm, trace)
 
 
-def capture(params, sm, ctx, trace, *, projection=None, digest=None):
+def capture(params, sm, ctx, trace, *, projection=None, digest=None, prepare_ram=None):
   from openpilot.tools.jetson.state import read_fresh, RUNTIME
   prepare_park(params, sm, trace, monitor=projection is not None)
   trace['stage'] = 'camera_setup'
@@ -683,7 +683,9 @@ def capture(params, sm, ctx, trace, *, projection=None, digest=None):
   else:
     require(layout[3] == 2, 'Both road cameras required')
     trace['buffer'] = dict(mode='direct_nv12_gather', bytes=COUNT*PIXELS, full_batch_bytes=full)
-    raw = timed('ram', lambda: ram_buffer(ctx, COUNT*PIXELS, reserve=full))
+    def allocate():
+      return ram_buffer(ctx, COUNT*PIXELS, reserve=full)
+    raw = timed('ram', allocate) if prepare_ram is None else timed('ram', prepare_ram, allocate)
   trace['stage'] = 'after_setup'
   await_model(params, sm, trace)
   trace['stage'] = 'stable_park'

@@ -1,14 +1,15 @@
-"""Inactive AGNOS 18.4 pre-bind integration for the exclusive stock g1 owner.
+"""AGNOS 18.4 startup dependency for the offline parked research image.
 
-No entry point, service or installer. Only a trusted owner can provision the
-boot-specific ticket, retain the descriptor, and perform the normal stock bind.
-A transport observation is not permission to acquire or transmit a frame.
+The stock watcher retains exclusive authority to bind g1. A transport
+observation is not permission to acquire or transmit a frame.
 """
 import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import stat
+import sys
 import time
 
 from openpilot.tools.nexo_usb import agnos_owner, agnos_session, bulk_prebind as hook, level5 as v
@@ -18,6 +19,7 @@ RUN = Path('/run/nexo-fe-parked')
 BOOT = Path('/proc/sys/kernel/random/boot_id')
 CONTROLLER = 'a600000.dwc3'
 SCOPE = 'fe_parked_transport_v1'
+MARKER = Path('/etc/nexo-fe-parked/opt-in')
 
 
 def _ticket():
@@ -111,3 +113,64 @@ class ParkedTransport:
     self.retired = True
     self._withdraw()
     self.prepared.release_after_unbind()
+
+
+def retain(lease, stopping):
+  """Hold ep0 through every transient and until the stock owner's actual unbind."""
+  bound = False
+  while True:
+    try:
+      controller = (hook._ROOT/'g1'/'UDC').read_text().strip()
+      if stopping() or (controller and controller != CONTROLLER):
+        lease.retired = True
+      if not controller and (bound or lease.retired):
+        lease.release_after_unbind()
+        return
+      if controller:
+        bound = True
+        lease.sample()
+    except (OSError, RuntimeError, ValueError):
+      lease.retired = True
+      try:
+        lease._withdraw()
+      except OSError:
+        pass  # Readers independently reject an expired proof.
+    time.sleep(.25)
+
+
+def startup(address, stopping):
+  """Called only via the optional adbd.service.wants dependency in the isolated image."""
+  agnos_session.trusted_dir(RUN)
+  st = MARKER.lstat()
+  hook._require(st.st_uid == 0 and stat.S_ISREG(st.st_mode) and not st.st_mode & 0o022
+                and agnos_session.small(MARKER)[0] == SCOPE, 'Missing parked image opt-in')
+  with (RUN/'owner.lock').open('x') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    hook._guard()
+    hook._require(not stopping() and agnos_session.field('adb-param-watcher.service', 'ActiveState') == 'activating',
+                  'Only the stock ADB request may prepare the controller')
+    with (RUN/'requested').open('x') as request:
+      request.write(SCOPE+' '+BOOT.read_text().strip())
+    lease = prepare_before_bind(exclusive_owner=True)
+    try:
+      hook._guard()
+      hook._require(not stopping() and _ticket() == lease.request and agnos_session.small(agnos_owner.ADB)[0] == '1',
+                    'Startup request withdrawn')
+      agnos_owner.ready(address)
+    except BaseException:
+      lease.release_after_unbind()
+      raise
+    retain(lease, stopping)
+
+
+def main():
+  address = os.environ.get('NOTIFY_SOCKET')
+  hook._require(sys.flags.isolated and sys.flags.no_site and os.geteuid() == 0 and os.getppid() == 1
+                and address in ('/run/systemd/notify', '@/org/freedesktop/systemd1/notify'), 'Image boot owner only')
+  stopped = False
+  def stop(*_):
+    nonlocal stopped
+    stopped = True
+  for sig in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, stop)
+  startup(address, lambda: stopped)

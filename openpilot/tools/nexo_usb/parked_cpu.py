@@ -40,6 +40,7 @@ PARKED_BIND = ('u8', False, False, 2, 1, False, None, False, True, True, False, 
 usb_receive, usb_send = v.usb_receive, v.usb_send
 bulk_target = v.bulk_target
 FE_IDS = (0x04d8, 0x1234)
+JETSON_AI_FD = False
 PARKED_RUN = Path('/run/nexo-fe-parked')
 BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
 take_research_lock, usb_interface, cpu_references = v.take_research_lock, v.usb_interface, v.cpu_references
@@ -247,6 +248,19 @@ def split_screen(replay, spec, path, first, signatures, inputs):
     chain = arm_chain(parts, schedule=PARKED_BIND if bound else None)
     setup_ns = time.monotonic_ns()-prepare
     require(supervisor.available() >= supervisor.RUNTIME_FLOOR, 'ARM chain reserve')
+    prime_ns = 0
+    if bound:
+      # Allocate stage bindings on synthetic inputs before creating recurrent
+      # rings. No camera row is consumed or omitted from the 24 measured runs.
+      start = time.monotonic_ns()
+      warm = chain.run({k: np.zeros_like(a) for k, a in first.items()})['outputs']
+      require(warm.size == OUTPUTS and np.isfinite(warm).all(), 'Invalid priming output')
+      prime_ns = time.monotonic_ns()-start
+      for row in chain.durations:
+        require(len(row) == 1, 'Missing priming duration')
+        row.clear()
+      chain.front_cpu.clear()
+      require(supervisor.available() >= supervisor.RUNTIME_FLOOR, 'ARM reserve after priming')
     cpu = []
     def checked(feeds):
       i = len(calls)
@@ -266,7 +280,7 @@ def split_screen(replay, spec, path, first, signatures, inputs):
     delta = replay.difference(actual, np.stack(replay.expected), spec)
     require(len(calls) == COUNT and all(len(row) == COUNT for row in chain.durations), 'Short split CPU trial')
     return dict(status='measured', ns=calls, stage_max_ms=[round(max(row), 6) for row in chain.durations],
-                process_ns=cpu, setup_ns=setup_ns, policy_weights=len(weights) if bound else 0,
+                process_ns=cpu, setup_ns=setup_ns, prime_ns=prime_ns, policy_weights=len(weights) if bound else 0,
                 stage_mean_ms=[round(sum(row)/COUNT, 6) for row in chain.durations],
                 first_changed_input_index=differences, comparison=delta, sha256=hashlib.sha256(actual).hexdigest())
 
@@ -588,8 +602,46 @@ def supervised(release, replay, supervisor, check):
       os.waitpid(pid, 0)
 
 
+def ai3_socket(path=Path('/run/nexo-fe-ai3.sock')):
+  import stat
+  try:
+    info = path.lstat()
+    return stat.S_ISSOCK(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_uid == os.geteuid() != 0
+  except OSError:
+    return False
+
+
+@contextmanager
+def parked_fd(iface, target):
+  """Only after the CPU checkpoint. No device-wide permission or privileged client."""
+  import socket
+  import stat
+  import struct
+  bus, address, config, interface, ep_in, ep_out = target
+  name = iface.encode('ascii')
+  require(1 <= len(name) <= 15 and (config, interface) == (1, 3) and ai3_socket(), 'AI3 broker unavailable')
+  with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:
+    channel.settimeout(3)
+    channel.connect('/run/nexo-fe-ai3.sock')
+    _, uid, _ = struct.unpack('3i', channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    require(uid == 0, 'Untrusted AI3 broker')
+    channel.sendall(struct.pack('16p4I', name, bus, address, ep_in, ep_out))
+    msg, fds, flags, _ = socket.recv_fds(channel, 4, 2)
+    try:
+      require(msg == b'AI3' and len(fds) == 1 and not flags, 'Invalid AI3 handoff')
+      fd, = fds
+      os.set_inheritable(fd, False)
+      st = os.fstat(fd)
+      require(stat.S_ISCHR(st.st_mode) and st.st_rdev == os.makedev(189, (bus-1)*128+address-1)
+              and bulk_target(Path('/sys/class/net')/iface/'device', FE_IDS) == target, 'AI3 device changed')
+      yield fd
+    finally:
+      for fd in fds:
+        os.close(fd)
+
+
 def bulk_session(iface):
-  # Only an existing unprivileged mapping. Never request a privileged fd or attach a driver.
+  # Use the selected access path only. Never attach a driver or fall back to a wider grant.
   import importlib.util
   target = bulk_target(Path('/sys/class/net')/iface/'device', FE_IDS)
   bus, address, _, interface, _, _ = target
@@ -597,7 +649,7 @@ def bulk_session(iface):
   if importlib.util.find_spec('usb1') is None:
     os.write(1, b'N')
     return None
-  if not os.access(f'/dev/bus/usb/{bus:03}/{address:03}', os.R_OK | os.W_OK):
+  if not (ai3_socket() if JETSON_AI_FD else os.access(f'/dev/bus/usb/{bus:03}/{address:03}', os.R_OK | os.W_OK)):
     os.write(1, b'D')
     return None
   key = os.urandom(32)
@@ -619,7 +671,7 @@ def host_usb_status(net, ids, usbfs=Path('/dev/bus/usb')):
     interfaces = [p for p in device.glob(device.name+':*') if (p/'interface').is_file()
                   and (p/'interface').read_text().strip() == 'NEXO FE AI bench']
     node = usbfs/f'{address[0]:03d}/{address[1]:03d}'
-    row = dict(status='observed', usb1=importlib.util.find_spec('usb1') is not None,
+    row = dict(status='observed', usb1=importlib.util.find_spec('usb1') is not None, ai3_socket=ai3_socket(),
                usbfs_rw=os.access(node, os.R_OK | os.W_OK), ai_interfaces=len(interfaces),
                superspeed=float((device/'speed').read_text()) >= 5000)
     require(address == tuple(int((device/k).read_text()) for k in ('busnum', 'devnum'))
@@ -732,7 +784,8 @@ def worker_definition(obj):
 
 
 @cache
-def worker_program(bulk=False):
+def worker_program(bulk=False, *, restricted=False):
+  require(not restricted or bulk, 'AI3 requires Bulk')
   # No engine candidates, GPU selection, cache builder, control publisher or Offroad override in this entry point.
   source = '''import os, sys, math, time, platform, select, fcntl, json, hashlib
 from pathlib import Path
@@ -747,26 +800,32 @@ from contextlib import ExitStack, contextmanager
     require, v.take_research_lock, v.usb_interface, v.cpu_references, v.snapshot, v.BoundCPU, v.panel_history, v.usb_runner,
     v.usb_tag, v.usb_send, v.usb_receive, v.bridge_reply, v.bridge_values, v.recovery_step, v.panel_recovery,
     v.cpu_execution_graph, v.partition_bytes, v.cut_stage, v.sealed_file, v.arm_files, v.ChainFinite, v.policy_bindings,
-    v.arm_chain, split_screen, host_usb_status, hud_arguments,
+    v.arm_chain, split_screen, ai3_socket, host_usb_status, hud_arguments,
     HudWindow, panel_window, ParkedReplay, upload_codec, binding_threads, comparison_binding, cpu_compare, cpu_child, renew, supervised, cpu_host))
   if bulk:
-    source += f'\nJETSON_AI_FD=False\nOUTAGE_MS={v.OUTAGE_MS}\nLIVE_FRAMES={LIVE_FRAMES}\nLIVE_SECONDS={LIVE_SECONDS}\n'
+    source += f'\nJETSON_AI_FD={restricted!r}\nOUTAGE_MS={v.OUTAGE_MS}\nLIVE_FRAMES={LIVE_FRAMES}\nLIVE_SECONDS={LIVE_SECONDS}\n'
+    if restricted:
+      source += worker_definition(parked_fd)+'\nai_usb_fd = parked_fd\n'
     source += '\n'.join(worker_definition(f) for f in (bulk_target, bulk_host, bulk_session, bulk_replay, live_progress, live_rows))
   return source
 
 
 @cache
-def packed_program(bulk=False):
+def packed_program(bulk=False, *, restricted=False):
   # Only the immutable worker, before opening the cameras. The per-batch
   # digest remains outside the compressed program and is always validated.
+  if restricted:
+    return v.bundle_source(worker_program(bulk, restricted=True))
   return v.bundle_source(worker_program(True) if bulk else worker_program())
 
 
-def worker_source(digest, bulk=False, *, compact=False, screen_split=False, inspect_usb=False, bind_policy=False):
+def worker_source(digest, bulk=False, *, compact=False, screen_split=False, inspect_usb=False, bind_policy=False, restricted=False):
   require(p.valid_digest(digest), 'Invalid transfer digest')
   require(not bind_policy or screen_split, 'Policy bindings require ARM screen')
+  require(not restricted or (bulk and inspect_usb), 'Missing parked USB inspection')
   if screen_split or inspect_usb:
-    return ((packed_program(True) if bulk else packed_program())
+    program = packed_program(True, restricted=True) if restricted else (packed_program(True) if bulk else packed_program())
+    return (program
             + f'\ncpu_host({digest!r}, {bool(bulk)!r}, compact={bool(compact)!r}, screen_split={bool(screen_split)!r},'
             + f' inspect_usb={bool(inspect_usb)!r}, bind_policy={bool(bind_policy)!r})\n')
   if compact:
@@ -812,6 +871,29 @@ def guarded_read(report, name, check, fn, *args, pool):
     result = future.result()
     check()
     return result
+
+
+def prepare_camera_ram(allocate, check, trace, pool):
+  """Only allocate blank shared RAM off the observer thread. Keep both model barriers."""
+  stats = trace['ram_watch'] = dict(checks=0, max_gap_ms=0.)
+  stamp = time.monotonic_ns()
+  def sample():
+    nonlocal stamp
+    check()
+    now = time.monotonic_ns()
+    stats['checks'] += 1
+    stats['max_gap_ms'] = max(stats['max_gap_ms'], round((now-stamp)/1e6, 3))
+    stamp = now
+  sample()
+  future = pool.submit(allocate)
+  try:
+    while not wait([future], timeout=.008).done:
+      sample()
+    blank = future.result()
+    sample()
+    return blank
+  finally:
+    future.cancel()
 
 
 class StreamWindow:
@@ -1117,7 +1199,8 @@ def receive(peer, check, sm, report, bulk=None):
     require(selection in (b'N', b'D', b'K'), 'Missing Bulk selection')
     bulk.row['host_access_checked'] = selection != b'N'
     if selection != b'K':
-      bulk.row['status'] = 'host_usb1_missing' if selection == b'N' else 'host_usbfs_access_denied'
+      denied = 'host_ai3_socket_missing' if report.get('restricted') else 'host_usbfs_access_denied'
+      bulk.row['status'] = 'host_usb1_missing' if selection == b'N' else denied
       bulk = None
     else:
       bulk.key = bytes(read_exact(fd, 32, check, deadline))
@@ -1279,6 +1362,11 @@ def verify_split(report, row, expected):
             'Invalid split binding receipt')
     checked.update(policy_weights=row['policy_weights'], stage_mean_ms=means, setup_ms=row['setup_ns']/1e6,
                    mean_process_cpu_ms=sum(cpu)/COUNT/1e6)
+    if 'prime_ns' in row:
+      prime = row['prime_ns']
+      require(type(prime) is int and (0 < prime < 60_000_000_000 if report.get('bind_policy') else prime == 0),
+              'Invalid ARM priming duration')
+      checked.update(prime_ms=prime/1e6, worst_frame=times.index(max(times))+1, measured_frames=COUNT)
   require(row.get('first_changed_input_index') == {}, 'Split CPU input drift')
   require(row.get('sha256') == hashlib.sha256(expected).hexdigest() and row.get('comparison') == report['cpu_comparison'],
           'Split CPU output drift')
@@ -1328,6 +1416,9 @@ def verify(report, result, info, digest):
       require(all(type(usb.get(k)) is bool for k in ('usb1', 'usbfs_rw', 'superspeed'))
               and type(usb.get('ai_interfaces')) is int and 0 <= usb['ai_interfaces'] <= 255, 'Invalid host USB flags')
       report['host_usb'] = {k: usb[k] for k in ('status', 'usb1', 'usbfs_rw', 'superspeed', 'ai_interfaces')}
+      if 'ai3_socket' in usb:
+        require(type(usb['ai3_socket']) is bool, 'Invalid AI3 socket observation')
+        report['host_usb']['ai3_socket'] = usb['ai3_socket']
     else:
       require(usb.get('status') == 'unverified', 'Unknown USB observation')
       report['host_usb'] = dict(status='unverified')
@@ -1349,6 +1440,11 @@ def verify_windows(report, result, info, trial):
           and all(v.valid_peak(t) and 0 < t <= 50 for t in row['slot_ms'])
           and trial.outputs.digest() == hashlib.sha256(result[:ROW_BYTES]).digest(), 'Bulk timing or original output mismatch')
   hud = hud_writes(info['bulk_window'])
+  if report.get('restricted'):
+    require(trial.owner.get('scope') == 'fe_parked_transport_v1' and row.get('boot_observed') is True
+            and report.get('host_usb', {}).get('ai3_socket') is True,
+            'Missing restricted boot proof')
+    row['ai3_replay_verified'] = True
   row.update(status='replayed', cpu_replay_20hz=True, bit_exact=True, hud=hud,
              simultaneous_sample=bool(hud['writes_20fps'] and hud['window']['measured_s'] >= (COUNT-1)*.05))
 
@@ -1632,9 +1728,14 @@ def live_blockers(report):
   if bulk['status'] != 'replayed' or not (bulk.get('cpu_replay_20hz') and bulk.get('bit_exact')):
     reasons.append('bulk_'+bulk['status'])
   host = report.get('host_usb', {})
+  if report.get('restricted') and not (bulk.get('ai3_replay_verified') is True and bulk.get('boot_observed') is True
+                                       and host.get('status') == 'observed' and host.get('ai3_socket') is True):
+    reasons.append('restricted_ai3_unverified')
   if host.get('status') == 'observed':
-    if not host['usbfs_rw']:
+    if not host['usbfs_rw'] and not report.get('restricted'):
       reasons.append('host_usbfs_access_denied')
+    if report.get('restricted') and not host.get('ai3_socket'):
+      reasons.append('host_ai3_socket_missing')
     if not host['usb1']:
       reasons.append('host_usb1_missing')
     if host['ai_interfaces'] != 1 or not host['superspeed']:
@@ -1757,7 +1858,8 @@ def live_sample(report, params, sm, trial, check, args, pool):
   layout = p.camera_layout(streams)
   indices = projection_indices(layout, p.geometry(params, sm, streams), check)
   threads = report['recovery']['binding_threads']
-  source = packed_program(True)+f'\ncpu_host({trial.digest!r}, True, live_threads={threads})\n'
+  program = packed_program(True, restricted=True) if report.get('restricted') else packed_program(True)
+  source = program+f'\ncpu_host({trial.digest!r}, True, live_threads={threads})\n'
   command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
   guarded_read(report, 'live_route', check, probe.require_usb_route, 'usb0', pool=pool)
   image = np.empty((2, PIXELS//2), dtype=np.uint8)
@@ -1806,11 +1908,12 @@ def run_session(report, params, sm, pool):
   codec = upload_codec() if report.get('lossless_requested') else None
   # Prepare only the immutable program. No expensive source inspection after capture.
   with timed_step(report, 'worker_program'):
-    if owner:
-      packed_program(True)
-    else:
+    if not owner:
       packed_program()
-      if pending_owner:
+    if owner or pending_owner:
+      if report.get('restricted'):
+        packed_program(True, restricted=True)
+      else:
         packed_program(True)
   sm.admit(params)
   peers = []
@@ -1835,7 +1938,8 @@ def run_session(report, params, sm, pool):
   ctx = p.multiprocessing.get_context('spawn')
   trace = report['capture_trace'] = {}
   hasher = hashlib.sha256()
-  record, batch, _, _ = p.capture(params, sm, ctx, trace, projection=projection_indices, digest=hasher)
+  record, batch, _, _ = p.capture(params, sm, ctx, trace, projection=projection_indices, digest=hasher,
+                                  prepare_ram=lambda fn: prepare_camera_ram(fn, transfer_check, trace, pool))
   packet = None
   try:
     report['capture'] = record
@@ -1862,9 +1966,12 @@ def run_session(report, params, sm, pool):
           require_advance(sm, transfer_check, report)
         with timed_step(report, 'bind_digest'):
           digest = hasher.hexdigest()
+          restricted = bool(owner and report.get('restricted'))
+          require(not restricted or owner.get('scope') == 'fe_parked_transport_v1', 'AI3 requires parked boot owner')
           trial = BulkTrial(report, owner, batch, stack, digest) if owner else None
           source = worker_source(digest, bool(trial), compact=codec is not None, bind_policy=bool(report.get('bind_policy')),
-                                 screen_split=bool(report.get('screen_split')), inspect_usb=bool(report.get('request_bulk')))
+                                 screen_split=bool(report.get('screen_split')), inspect_usb=bool(report.get('request_bulk')),
+                                 restricted=restricted)
           command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
           report['worker_command_bytes'] = len(command[-1].encode())
         guarded_read(report, 'connect_route', transfer_check, probe.require_usb_route, 'usb0', pool=pool)
@@ -1948,16 +2055,20 @@ def main():
   parser.add_argument('--parked-fe-no-research', action='store_true', required=True)
   parser.add_argument('--allow-parked-camera-cpu-to-jetson', action='store_true', required=True)
   parser.add_argument('--check-existing-bulk', action='store_true', help='Only an already mapped, unprivileged FE interface')
+  parser.add_argument('--use-parked-ai3', action='store_true', help='Require parked boot proof and an interface-3-only broker for Bulk')
   parser.add_argument('--lossless-upload', action='store_true', help='Negotiate checked image blocks for the initial SSH upload')
   parser.add_argument('--screen-arm-split', action='store_true', help='Compare pinned CPU stages after the reference and recovery')
   parser.add_argument('--bind-arm-policy', action='store_true', help='Prebind 43 verified weights and reuse ARM stage buffers')
   parser.add_argument('--live-bulk-9001', action='store_true', help='Allow 9001 additional live pairs only after joint P24 proof')
   args = parser.parse_args()
+  if args.use_parked_ai3 and not args.check_existing_bulk:
+    parser.error('--use-parked-ai3 requires --check-existing-bulk')
   if args.bind_arm_policy and not args.screen_arm_split:
     parser.error('--bind-arm-policy requires --screen-arm-split')
   if args.live_bulk_9001 and not args.check_existing_bulk:
     parser.error('--live-bulk-9001 requires --check-existing-bulk')
   report = dict(status='aborted', phase='preflight', model_sha256=v.MODEL, policy='neutral_lhd_reset',
+                restricted=args.use_parked_ai3,
                 lossless_requested=args.lossless_upload, live_requested=args.live_bulk_9001, screen_split=args.screen_arm_split,
                 request_bulk=args.check_existing_bulk, bind_policy=args.bind_arm_policy, live_inference_measured=False, physical_hud_verified=False,
                 transport='ssh_over_usb_ncm', cpu_bit_exact=False, isolated_recovery_verified=False,

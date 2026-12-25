@@ -200,3 +200,43 @@ def test_bound_stage_evidence(fault):
   else:
     c.verify_split(report, row, expected)
     assert report['arm_split']['bit_exact'] and report['arm_split']['over_50ms'] == 24
+
+
+@pytest.mark.parametrize('fault', [None, 'stopped', 'other_boot', 'watcher', 'before_ready', 'notify', 'shutdown'])
+def test_parked_image_entry_runs_only_between_stock_setup_and_bind(stock, monkeypatch, fault):
+  marker = boot.RUN/'marker'
+  marker.write_text(boot.SCOPE if fault != 'other_boot' else 'wrong')
+  monkeypatch.setattr(boot, 'MARKER', marker)
+  (boot.RUN/'requested').unlink()
+  monkeypatch.setattr(boot.agnos_session, 'field', lambda name, field: 'inactive' if fault == 'watcher' else 'activating')
+  calls, ready = [], []
+  def stopping():
+    calls.append(True)
+    return fault == 'stopped' or fault == 'before_ready' and len(calls) > 1 or fault == 'shutdown' and len(calls) > 3
+  def notify(address):
+    assert address == 'test' and not stock.g.bind.read_text() and stock.g.link.is_symlink()
+    if fault == 'notify':
+      raise OSError
+    ready.append(address)
+    stock.g.bind.write_text(boot.CONTROLLER)
+    stock.state.write_text('configured')
+  def sleep(delay):
+    assert delay == .25 and len(calls) <= 4
+    assert stock.g.bind.read_text() == boot.CONTROLLER and stock.g.link.is_symlink()
+    if len(calls) == 3:
+      assert c.transport_identity()['scope'] == boot.SCOPE
+      stock.after['carrier'] = False
+    else:
+      assert not stock.record.exists()
+      stock.g.bind.write_text('')
+  monkeypatch.setattr(boot.agnos_owner, 'ready', notify)
+  monkeypatch.setattr(boot, 'time', NS(monotonic_ns=time.monotonic_ns, sleep=sleep))
+  if fault in (None, 'shutdown'):
+    boot.startup('test', stopping)
+    assert ready == ['test'] and not stock.record.exists()
+  else:
+    with pytest.raises((OSError, RuntimeError)):
+      boot.startup('test', stopping)
+    assert not ready
+  assert not stock.g.bind.read_text() and not stock.g.link.is_symlink()
+  assert stock.g.calls in ([], ['/bin/mount', '/bin/umount'])
