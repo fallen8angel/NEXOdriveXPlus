@@ -213,3 +213,74 @@ def test_restricted_inference_retains_each_independent_gate(fault):
     c.verify_windows(report, result, dict(bulk_window=panel), trial)
     assert trial.row['ai3_replay_verified']
   assert bool(c.live_blockers(report)) == bool(fault)
+
+
+@pytest.mark.parametrize('board', ['comma', 'jetson'])
+def test_passive_image_inventory_matches_offline_unit_paths(monkeypatch, tmp_path, board):
+  root = tmp_path/'root'
+  assets = image.assets(None if board == 'comma' else 1001)
+  assert set(c.image_files(board, root).values()) == {'missing'}
+  for name, content in assets.items():
+    path = root/name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, str):
+      path.symlink_to(content)
+      link = path
+    else:
+      path.write_bytes(content)
+      path.chmod(0o644)
+  real = type(root).lstat
+  def trusted(path):
+    st = real(path)
+    return NS(st_uid=0, st_mode=st.st_mode, st_size=st.st_size)
+  monkeypatch.setattr(type(root), 'lstat', trusted)
+  assert set(c.image_files(board, root).values()) == {'present'}
+  link.unlink()
+  link.symlink_to('../unexpected.service')
+  assert c.image_files(board, root)['wants'] == 'unexpected'
+  program = root/'usr/lib/nexo-fe-parked'/('owner.pyz' if board == 'comma' else 'ai3.py')
+  program.chmod(0o666)
+  assert c.image_files(board, root)['program'] == 'unexpected'
+
+
+@pytest.mark.parametrize('uid,mode,state', [
+  (0, 0o600, 'account_mismatch'), (1002, 0o600, 'account_mismatch'), (1001, 0o600, 'present'),
+  (1001, 0o660, 'invalid_socket'), (1001, 0o606, 'invalid_socket')])
+def test_shipped_socket_observation_is_not_a_device_grant(uid, mode, state):
+  ns = restricted_worker()
+  ns['os'] = NS(geteuid=lambda: 1001)
+  path = NS(lstat=lambda: NS(st_uid=uid, st_mode=stat.S_IFSOCK | mode))
+  assert ns['ai3_state'](path) == state
+  assert ns['ai3_socket'](path) is (state == 'present')
+  assert ns['ai3_state'](NS(lstat=lambda: NS(st_uid=uid, st_mode=stat.S_IFLNK | mode))) == 'invalid_socket'
+
+
+@pytest.mark.parametrize('fault', [None, 'wrong_count', 'no_stages', 'over_peak', 'impossible_sum', 'no_prime', 'wrong_hash'])
+def test_late_cast_proof_never_promotes_to_live(fault):
+  import hashlib
+  import numpy as np
+  expected = np.zeros((24, c.OUTPUTS), '<f2')
+  row = dict(ns=[60_000_000]*23+[65_000_000], process_ns=[140_000_000]*24, stage_max_ms=[20]*4, stage_mean_ms=[15]*4,
+             setup_ns=90, prime_ns=1000, policy_weights=43, late_weights=8, worst_stages_ms=[14, 14, 18, 17],
+             status='measured', first_changed_input_index={}, comparison={}, sha256=hashlib.sha256(expected).hexdigest())
+  report = dict(cpu_comparison={}, bind_policy=True, bind_late=True)
+  if fault:
+    row.update(dict(wrong_count={'late_weights': 7}, no_stages={'worst_stages_ms': None}, over_peak={'worst_stages_ms': [5, 5, 21, 5]},
+                    impossible_sum={'worst_stages_ms': [20]*4}, no_prime={'prime_ns': 0}, wrong_hash={'sha256': '0'*64})[fault])
+    with pytest.raises(ValueError):
+      c.verify_split(report, row, expected)
+    assert not report['arm_split']['bit_exact']
+  else:
+    c.verify_split(report, row, expected)
+    assert report['arm_split']['bit_exact'] and report['arm_split']['worst_frame'] == 24
+    assert report['arm_split']['over_50ms'] == 24 and 'live' not in report
+
+
+def test_late_weights_require_graph_and_policy_binding():
+  with pytest.raises(ValueError, match='Late vision requires'):
+    c.worker_source('ab'*32, screen_split=True, bind_late=True)
+  source = c.worker_source('ab'*32, screen_split=True, bind_policy=True, bind_late=True)
+  assert 'bind_late=True' in source
+  ns = restricted_worker()
+  with pytest.raises(ValueError, match='Unexpected policy source'):
+    ns['policy_bindings'](b'wrong', late_vision=True)

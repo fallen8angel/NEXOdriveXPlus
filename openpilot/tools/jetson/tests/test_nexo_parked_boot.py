@@ -202,14 +202,23 @@ def test_bound_stage_evidence(fault):
     assert report['arm_split']['bit_exact'] and report['arm_split']['over_50ms'] == 24
 
 
-@pytest.mark.parametrize('fault', [None, 'stopped', 'other_boot', 'watcher', 'before_ready', 'notify', 'shutdown'])
+@pytest.mark.parametrize('fault', [None, 'stopped', 'other_boot', 'watcher', 'before_ready', 'notify', 'shutdown', 'cold', 'withdrawn'])
 def test_parked_image_entry_runs_only_between_stock_setup_and_bind(stock, monkeypatch, fault):
+  monkeypatch.setattr(boot.agnos_session, 'PARAMS', boot.RUN)
+  monkeypatch.setattr(boot.agnos_session, 'WATCH', boot.RUN/'watch')
+  for name, value in (('IsOffroad', '1'), ('IsOnroad', '0'), ('watch', '10')):
+    (boot.RUN/name).write_text(value)
   marker = boot.RUN/'marker'
   marker.write_text(boot.SCOPE if fault != 'other_boot' else 'wrong')
   monkeypatch.setattr(boot, 'MARKER', marker)
   (boot.RUN/'requested').unlink()
   monkeypatch.setattr(boot.agnos_session, 'field', lambda name, field: 'inactive' if fault == 'watcher' else 'activating')
   calls, ready = [], []
+  if fault == 'cold':
+    (boot.RUN/'IsOffroad').unlink()
+    monkeypatch.setattr(boot.hook.lte_share, 'offroad', lambda: (boot.RUN/'IsOffroad').exists())
+  if fault == 'withdrawn':
+    monkeypatch.setattr(boot.agnos_session, 'field', lambda *_: 'inactive' if stock.g.link.is_symlink() else 'activating')
   def stopping():
     calls.append(True)
     return fault == 'stopped' or fault == 'before_ready' and len(calls) > 1 or fault == 'shutdown' and len(calls) > 3
@@ -221,6 +230,12 @@ def test_parked_image_entry_runs_only_between_stock_setup_and_bind(stock, monkey
     stock.g.bind.write_text(boot.CONTROLLER)
     stock.state.write_text('configured')
   def sleep(delay):
+    if fault == 'cold' and not ready:
+      assert not stock.g.calls and not stock.g.link.is_symlink()
+      (boot.RUN/'IsOffroad').write_text('1')
+      calls.clear()
+      calls.append(True)
+      return
     assert delay == .25 and len(calls) <= 4
     assert stock.g.bind.read_text() == boot.CONTROLLER and stock.g.link.is_symlink()
     if len(calls) == 3:
@@ -231,7 +246,7 @@ def test_parked_image_entry_runs_only_between_stock_setup_and_bind(stock, monkey
       stock.g.bind.write_text('')
   monkeypatch.setattr(boot.agnos_owner, 'ready', notify)
   monkeypatch.setattr(boot, 'time', NS(monotonic_ns=time.monotonic_ns, sleep=sleep))
-  if fault in (None, 'shutdown'):
+  if fault in (None, 'shutdown', 'cold'):
     boot.startup('test', stopping)
     assert ready == ['test'] and not stock.record.exists()
   else:
@@ -240,3 +255,42 @@ def test_parked_image_entry_runs_only_between_stock_setup_and_bind(stock, monkey
     assert not ready
   assert not stock.g.bind.read_text() and not stock.g.link.is_symlink()
   assert stock.g.calls in ([], ['/bin/mount', '/bin/umount'])
+
+
+@pytest.mark.parametrize('fault', [None, 'onroad', 'offroad_cleared', 'adb', 'expired', 'bound', 'stopped', 'replaced', 'missing_again'])
+def test_first_boot_wait_never_manufactures_offroad(stock, monkeypatch, fault):
+  params = boot.RUN/'initial'
+  params.mkdir()
+  watch = params/'watch'
+  monkeypatch.setattr(boot.agnos_session, 'PARAMS', params)
+  monkeypatch.setattr(boot.agnos_session, 'WATCH', watch)
+  t = [0]
+  def sleep(dt):
+    assert dt <= .1 and not stock.g.calls and not stock.g.link.is_symlink()
+    t[0] += dt
+    if fault == 'expired':
+      return
+    if t[0] < .15 and not (params/'IsOnroad').exists():
+      (params/'IsOnroad').write_text('1' if fault == 'onroad' else '0')
+      if fault == 'adb':
+        stock.adb.write_text('0')
+      if fault == 'bound':
+        stock.g.bind.write_text(boot.CONTROLLER)
+    else:
+      if fault == 'replaced':
+        (params/'new').write_text('0')
+        (params/'new').replace(params/'IsOnroad')
+      if fault == 'missing_again':
+        (params/'IsOnroad').unlink(missing_ok=True)
+      (params/'IsOffroad').write_text('0' if fault == 'offroad_cleared' else '1')
+      watch.write_text('0.2')
+  monkeypatch.setattr(boot, 'time', NS(monotonic_ns=lambda: round(t[0]*1e9), sleep=sleep))
+  def run():
+    boot.wait_initial(lambda: fault == 'stopped')
+  if fault is None:
+    run()
+    assert .15 <= t[0] <= .31
+  else:
+    with pytest.raises(RuntimeError):
+      run()
+  assert not stock.g.calls and not stock.g.link.is_symlink() and t[0] <= 1.001

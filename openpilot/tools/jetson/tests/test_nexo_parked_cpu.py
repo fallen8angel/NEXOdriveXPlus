@@ -87,7 +87,8 @@ def test_slow_local_read_keeps_main_thread_checking(fault):
   def guard():
     assert threading.get_ident() == caller
     checks.append(True)
-    if len(checks) == 3:
+    # Keep >=40 ms of simulated latency and require four checks during it.
+    if len(checks) == 5:
       if fault == 'lost_park':
         raise ValueError('park lost')
       resume.set()
@@ -97,7 +98,7 @@ def test_slow_local_read_keeps_main_thread_checking(fault):
     with c.local_reads() as pool:
       if fault == 'none':
         assert c.guarded_read(report, 'probe', guard, read, pool=pool) == 'verified'
-        assert len(checks) >= 4 and 'stopped_at' not in report
+        assert len(checks) >= 6 and 'stopped_at' not in report
       else:
         with pytest.raises(ValueError, match='route lost' if fault == 'route' else 'park lost'):
           c.guarded_read(report, 'probe', guard, read, pool=pool)

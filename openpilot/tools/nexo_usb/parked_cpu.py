@@ -35,7 +35,7 @@ HudWindow, bulk_host = v.HudWindow, v.bulk_host
 cpu_execution_graph, ARM_EXPORT, arm_files, arm_chain = v.cpu_execution_graph, v.ARM_EXPORT, v.arm_files, v.arm_chain
 sealed_file, policy_bindings = v.sealed_file, v.policy_bindings
 # Keep the exact 4/2/6/2 segment boundaries and thread counts tested on FE.
-# Use only the existing fixed policy matrices and CPU bindings, no graph rewrites of vision.
+# Prebind only verified constant casts. Keep the same live operators and feedback.
 PARKED_BIND = ('u8', False, False, 2, 1, False, None, False, True, True, False, None, (), (), 0, 0, False, (False, 0), 0)
 usb_receive, usb_send = v.usb_receive, v.usb_send
 bulk_target = v.bulk_target
@@ -238,6 +238,8 @@ def split_screen(replay, spec, path, first, signatures, inputs):
     del model
     require(supervisor.available() >= supervisor.RUNTIME_FLOOR, 'Split CPU reserve')
     bound = getattr(replay, 'bind_policy', False)
+    late = getattr(replay, 'bind_late', False)
+    require(not late or bound, 'Missing policy binding')
     prepare = time.monotonic_ns()
     if bound:
       # Read from our sealed memfd. policy_bindings checks the input hash,
@@ -245,7 +247,11 @@ def split_screen(replay, spec, path, first, signatures, inputs):
       graph, weights = policy_bindings(parts[3].read_bytes())
       parts[3] = (stack.enter_context(sealed_file(graph)), weights)
       require(supervisor.available() >= supervisor.RUNTIME_FLOOR, 'Bound policy reserve')
-    chain = arm_chain(parts, schedule=PARKED_BIND if bound else None)
+    if late:
+      graph, vision = policy_bindings(parts[2].read_bytes(), late_vision=True)
+      parts[2] = (stack.enter_context(sealed_file(graph)), vision)
+      require(supervisor.available() >= supervisor.RUNTIME_FLOOR, 'Late vision reserve')
+    chain = arm_chain(parts, schedule=PARKED_BIND if bound else None, late_vision=late)
     setup_ns = time.monotonic_ns()-prepare
     require(supervisor.available() >= supervisor.RUNTIME_FLOOR, 'ARM chain reserve')
     prime_ns = 0
@@ -279,7 +285,9 @@ def split_screen(replay, spec, path, first, signatures, inputs):
     actual = np.stack(replay.sequence(spec, run, None))
     delta = replay.difference(actual, np.stack(replay.expected), spec)
     require(len(calls) == COUNT and all(len(row) == COUNT for row in chain.durations), 'Short split CPU trial')
-    return dict(status='measured', ns=calls, stage_max_ms=[round(max(row), 6) for row in chain.durations],
+    peak = calls.index(max(calls))
+    return dict(status='measured', ns=calls, late_weights=len(vision) if late else 0,
+                worst_stages_ms=[round(row[peak], 6) for row in chain.durations], stage_max_ms=[round(max(row), 6) for row in chain.durations],
                 process_ns=cpu, setup_ns=setup_ns, prime_ns=prime_ns, policy_weights=len(weights) if bound else 0,
                 stage_mean_ms=[round(sum(row)/COUNT, 6) for row in chain.durations],
                 first_changed_input_index=differences, comparison=delta, sha256=hashlib.sha256(actual).hexdigest())
@@ -602,13 +610,52 @@ def supervised(release, replay, supervisor, check):
       os.waitpid(pid, 0)
 
 
-def ai3_socket(path=Path('/run/nexo-fe-ai3.sock')):
+def image_files(board, root=Path('/')):
+  """Inventory only. A file, socket or systemd wants link never grants access."""
+  import stat
+  units = root/'etc/systemd/system'
+  lib = root/'usr/lib/nexo-fe-parked'
+  if board == 'comma':
+    name, target = 'nexo-fe-parked.service', 'adbd.service'
+    paths = dict(program=lib/'owner.pyz', opt_in=root/'etc/nexo-fe-parked/opt-in')
+  else:
+    name, target = 'nexo-fe-ai3.socket', 'sockets.target'
+    paths = dict(program=lib/'ai3.py', broker=units/'nexo-fe-ai3@.service')
+  paths['unit'] = units/name
+  paths['wants'] = units/(target+'.wants')/name
+  result = {}
+  for key, path in paths.items():
+    try:
+      st = path.lstat()
+      if key == 'wants':
+        ok = stat.S_ISLNK(st.st_mode) and os.readlink(path) == '../'+name
+      else:
+        ok = stat.S_ISREG(st.st_mode) and not st.st_mode & 0o022 and st.st_size > 0
+      result[key] = 'present' if ok and st.st_uid == 0 else 'unexpected'
+    except FileNotFoundError:
+      result[key] = 'missing'
+    except OSError:
+      result[key] = 'unreadable'
+  return result
+
+
+def ai3_state(path=Path('/run/nexo-fe-ai3.sock')):
   import stat
   try:
     info = path.lstat()
-    return stat.S_ISSOCK(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_uid == os.geteuid() != 0
+  except FileNotFoundError:
+    return 'missing'
   except OSError:
-    return False
+    return 'unreadable'
+  if not stat.S_ISSOCK(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+    return 'invalid_socket'
+  if info.st_uid != os.geteuid() or not 1000 <= info.st_uid < 65534:
+    return 'account_mismatch'
+  return 'present'
+
+
+def ai3_socket(path=Path('/run/nexo-fe-ai3.sock')):
+  return ai3_state(path) == 'present'
 
 
 @contextmanager
@@ -671,7 +718,9 @@ def host_usb_status(net, ids, usbfs=Path('/dev/bus/usb')):
     interfaces = [p for p in device.glob(device.name+':*') if (p/'interface').is_file()
                   and (p/'interface').read_text().strip() == 'NEXO FE AI bench']
     node = usbfs/f'{address[0]:03d}/{address[1]:03d}'
-    row = dict(status='observed', usb1=importlib.util.find_spec('usb1') is not None, ai3_socket=ai3_socket(),
+    access = ai3_state()
+    row = dict(status='observed', usb1=importlib.util.find_spec('usb1') is not None, ai3_socket=access == 'present',
+               ai3_state=access, image=image_files('jetson'),
                usbfs_rw=os.access(node, os.R_OK | os.W_OK), ai_interfaces=len(interfaces),
                superspeed=float((device/'speed').read_text()) >= 5000)
     require(address == tuple(int((device/k).read_text()) for k in ('busnum', 'devnum'))
@@ -700,7 +749,7 @@ def hud_arguments(pid, proc=Path('/proc')):
   return dict(source='unverified')
 
 
-def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=False, inspect_usb=False, bind_policy=False):
+def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=False, inspect_usb=False, bind_policy=False, bind_late=False):
   import shutil
   import stat
   import resource
@@ -750,6 +799,7 @@ def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=
     replay.live_threads = live_threads
     replay.screen_split = screen_split
     replay.bind_policy = bind_policy
+    replay.bind_late = bind_late
     if inspect_usb:
       replay.host_usb = host_usb_status(Path('/sys/class/net')/iface/'device', FE_IDS)
     try:
@@ -800,7 +850,7 @@ from contextlib import ExitStack, contextmanager
     require, v.take_research_lock, v.usb_interface, v.cpu_references, v.snapshot, v.BoundCPU, v.panel_history, v.usb_runner,
     v.usb_tag, v.usb_send, v.usb_receive, v.bridge_reply, v.bridge_values, v.recovery_step, v.panel_recovery,
     v.cpu_execution_graph, v.partition_bytes, v.cut_stage, v.sealed_file, v.arm_files, v.ChainFinite, v.policy_bindings,
-    v.arm_chain, split_screen, ai3_socket, host_usb_status, hud_arguments,
+    v.arm_chain, split_screen, image_files, ai3_state, ai3_socket, host_usb_status, hud_arguments,
     HudWindow, panel_window, ParkedReplay, upload_codec, binding_threads, comparison_binding, cpu_compare, cpu_child, renew, supervised, cpu_host))
   if bulk:
     source += f'\nJETSON_AI_FD={restricted!r}\nOUTAGE_MS={v.OUTAGE_MS}\nLIVE_FRAMES={LIVE_FRAMES}\nLIVE_SECONDS={LIVE_SECONDS}\n'
@@ -819,15 +869,16 @@ def packed_program(bulk=False, *, restricted=False):
   return v.bundle_source(worker_program(True) if bulk else worker_program())
 
 
-def worker_source(digest, bulk=False, *, compact=False, screen_split=False, inspect_usb=False, bind_policy=False, restricted=False):
+def worker_source(digest, bulk=False, *, compact=False, screen_split=False, inspect_usb=False, bind_policy=False, restricted=False, bind_late=False):
   require(p.valid_digest(digest), 'Invalid transfer digest')
+  require(not bind_late or bind_policy, 'Late vision requires policy bindings')
   require(not bind_policy or screen_split, 'Policy bindings require ARM screen')
   require(not restricted or (bulk and inspect_usb), 'Missing parked USB inspection')
   if screen_split or inspect_usb:
     program = packed_program(True, restricted=True) if restricted else (packed_program(True) if bulk else packed_program())
     return (program
             + f'\ncpu_host({digest!r}, {bool(bulk)!r}, compact={bool(compact)!r}, screen_split={bool(screen_split)!r},'
-            + f' inspect_usb={bool(inspect_usb)!r}, bind_policy={bool(bind_policy)!r})\n')
+            + f' inspect_usb={bool(inspect_usb)!r}, bind_policy={bool(bind_policy)!r}, bind_late={bool(bind_late)!r})\n')
   if compact:
     return (packed_program(True) if bulk else packed_program()) + f'\ncpu_host({digest!r}, {bulk!r}, compact=True)\n'
   if bulk:
@@ -866,7 +917,7 @@ def guarded_read(report, name, check, fn, *args, pool):
   with timed_step(report, name):
     check()
     future = pool.submit(fn, *args)
-    while not wait([future], timeout=.025).done:
+    while not wait([future], timeout=.010).done:
       check()
     result = future.result()
     check()
@@ -1199,7 +1250,7 @@ def receive(peer, check, sm, report, bulk=None):
     require(selection in (b'N', b'D', b'K'), 'Missing Bulk selection')
     bulk.row['host_access_checked'] = selection != b'N'
     if selection != b'K':
-      denied = 'host_ai3_socket_missing' if report.get('restricted') else 'host_usbfs_access_denied'
+      denied = 'host_ai3_socket_unavailable' if report.get('restricted') else 'host_usbfs_access_denied'
       bulk.row['status'] = 'host_usb1_missing' if selection == b'N' else denied
       bulk = None
     else:
@@ -1223,7 +1274,8 @@ def receive(peer, check, sm, report, bulk=None):
         result = relay[:2*ROW_BYTES]
         receipt = json.loads(relay[2*ROW_BYTES:], object_pairs_hook=receipt_fields)
         checkpoint = report['cpu_checkpoint'] = dict(cpu_frames=done, parallel_model_frame=observed or None,
-                                                      screen_split=report.get('screen_split', False), bind_policy=report.get('bind_policy', False))
+                                                      screen_split=report.get('screen_split', False), bind_policy=report.get('bind_policy', False),
+                                                      bind_late=report.get('bind_late', False))
         verify(checkpoint, result, receipt, bulk.digest)
         require(receipt.get('bulk_window') is None, 'Premature Bulk evidence')
         checkpoint['cpu_hud'] = hud_writes(receipt['panel_window'])
@@ -1276,7 +1328,7 @@ def finish_peer(peer, check, deadline):
   while True:
     check()
     require(time.monotonic() < deadline, 'CPU receipt deadline')
-    if select.select([fd], [], [], .03)[0]:
+    if select.select([fd], [], [], min(.010, max(0., deadline-time.monotonic())))[0]:
       data = os.read(fd, 8193)
       if not data:
         break
@@ -1290,7 +1342,7 @@ def finish_peer(peer, check, deadline):
     left = stop-time.monotonic()
     require(left > 0, 'CPU receipt deadline')
     try:
-      status = peer.wait(timeout=min(.03, left))
+      status = peer.wait(timeout=min(.010, left))
       break
     except TimeoutExpired:
       continue
@@ -1362,6 +1414,13 @@ def verify_split(report, row, expected):
             'Invalid split binding receipt')
     checked.update(policy_weights=row['policy_weights'], stage_mean_ms=means, setup_ms=row['setup_ns']/1e6,
                    mean_process_cpu_ms=sum(cpu)/COUNT/1e6)
+    if report.get('bind_late') or 'late_weights' in row:
+      stages = row.get('worst_stages_ms')
+      require(type(row.get('late_weights')) is int and row['late_weights'] == (8 if report.get('bind_late') else 0)
+              and isinstance(stages, list) and len(stages) == 4
+              and all(v.valid_peak(n) and 0 < n <= peak for n, peak in zip(stages, peaks, strict=True))
+              and sum(stages) <= checked['max_ms']+.001 and 'prime_ns' in row, 'Invalid late vision evidence')
+      checked.update(late_weights=row['late_weights'], worst_stages_ms=stages)
     if 'prime_ns' in row:
       prime = row['prime_ns']
       require(type(prime) is int and (0 < prime < 60_000_000_000 if report.get('bind_policy') else prime == 0),
@@ -1419,6 +1478,13 @@ def verify(report, result, info, digest):
       if 'ai3_socket' in usb:
         require(type(usb['ai3_socket']) is bool, 'Invalid AI3 socket observation')
         report['host_usb']['ai3_socket'] = usb['ai3_socket']
+      if 'ai3_state' in usb or 'image' in usb:
+        access, files = usb.get('ai3_state'), usb.get('image')
+        require(access in ('missing', 'unreadable', 'invalid_socket', 'account_mismatch', 'present')
+                and usb.get('ai3_socket') is (access == 'present') and isinstance(files, dict)
+                and files.keys() == {'program', 'broker', 'unit', 'wants'}
+                and all(v in ('missing', 'unreadable', 'unexpected', 'present') for v in files.values()), 'Invalid AI3 image observation')
+        report['host_usb'].update(ai3_state=access, image=files)
     else:
       require(usb.get('status') == 'unverified', 'Unknown USB observation')
       report['host_usb'] = dict(status='unverified')
@@ -1620,6 +1686,9 @@ def parked_mapping(report):
   row = report['bulk'] = dict(status='not_requested', source='parked_camera_replay', simultaneous_sample=False)
   if not report.get('request_bulk'):
     return None
+  if report.get('restricted'):
+    row['image'] = image_files('comma')
+    row['agnos'] = v.agnos_profile()
   try:
     ids = v.bulk_gadget()
     if ids is None:
@@ -1735,7 +1804,7 @@ def live_blockers(report):
     if not host['usbfs_rw'] and not report.get('restricted'):
       reasons.append('host_usbfs_access_denied')
     if report.get('restricted') and not host.get('ai3_socket'):
-      reasons.append('host_ai3_socket_missing')
+      reasons.append('host_ai3_socket_'+host.get('ai3_state', 'missing'))
     if not host['usb1']:
       reasons.append('host_usb1_missing')
     if host['ai_interfaces'] != 1 or not host['superspeed']:
@@ -1910,6 +1979,8 @@ def run_session(report, params, sm, pool):
   with timed_step(report, 'worker_program'):
     if not owner:
       packed_program()
+      if report.get('restricted') and report['bulk']['status'] == 'no_dedicated_function':
+        print('현재 USB에 AI 전용 기능이 없습니다. NCM을 유지하고 24쌍 비교와 격리 복귀만 검사합니다.', flush=True)
     if owner or pending_owner:
       if report.get('restricted'):
         packed_program(True, restricted=True)
@@ -1971,7 +2042,7 @@ def run_session(report, params, sm, pool):
           trial = BulkTrial(report, owner, batch, stack, digest) if owner else None
           source = worker_source(digest, bool(trial), compact=codec is not None, bind_policy=bool(report.get('bind_policy')),
                                  screen_split=bool(report.get('screen_split')), inspect_usb=bool(report.get('request_bulk')),
-                                 restricted=restricted)
+                                 restricted=restricted, bind_late=bool(report.get('bind_late')))
           command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
           report['worker_command_bytes'] = len(command[-1].encode())
         guarded_read(report, 'connect_route', transfer_check, probe.require_usb_route, 'usb0', pool=pool)
@@ -2059,16 +2130,19 @@ def main():
   parser.add_argument('--lossless-upload', action='store_true', help='Negotiate checked image blocks for the initial SSH upload')
   parser.add_argument('--screen-arm-split', action='store_true', help='Compare pinned CPU stages after the reference and recovery')
   parser.add_argument('--bind-arm-policy', action='store_true', help='Prebind 43 verified weights and reuse ARM stage buffers')
+  parser.add_argument('--bind-arm-late', action='store_true', help='Reuse the eight pinned large late vision weights in the split comparison')
   parser.add_argument('--live-bulk-9001', action='store_true', help='Allow 9001 additional live pairs only after joint P24 proof')
   args = parser.parse_args()
   if args.use_parked_ai3 and not args.check_existing_bulk:
     parser.error('--use-parked-ai3 requires --check-existing-bulk')
+  if args.bind_arm_late and not args.bind_arm_policy:
+    parser.error('--bind-arm-late requires --bind-arm-policy')
   if args.bind_arm_policy and not args.screen_arm_split:
     parser.error('--bind-arm-policy requires --screen-arm-split')
   if args.live_bulk_9001 and not args.check_existing_bulk:
     parser.error('--live-bulk-9001 requires --check-existing-bulk')
   report = dict(status='aborted', phase='preflight', model_sha256=v.MODEL, policy='neutral_lhd_reset',
-                restricted=args.use_parked_ai3,
+                restricted=args.use_parked_ai3, bind_late=args.bind_arm_late,
                 lossless_requested=args.lossless_upload, live_requested=args.live_bulk_9001, screen_split=args.screen_arm_split,
                 request_bulk=args.check_existing_bulk, bind_policy=args.bind_arm_policy, live_inference_measured=False, physical_hud_verified=False,
                 transport='ssh_over_usb_ncm', cpu_bit_exact=False, isolated_recovery_verified=False,

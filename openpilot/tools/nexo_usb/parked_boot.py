@@ -138,6 +138,31 @@ def retain(lease, stopping):
     time.sleep(.25)
 
 
+def wait_initial(stopping):
+  """Wait only for first publication. No gadget changes or admission inside this window."""
+  # Keep the 8 s systemd ceiling and the original 6 s current_manager check.
+  deadline = time.monotonic_ns()+1_000_000_000
+  seen = {}
+  while True:
+    hook._detached()
+    hook._require(agnos_session.small(agnos_owner.ADB)[0] == '1' and not os.path.lexists(hook._ENABLED)
+                  and (hook._CONTROLLERS/CONTROLLER/'state').read_text().strip() == 'not attached',
+                  'Stock request or detached USB changed')
+    for name, expected in (('IsOnroad', '0'), ('IsOffroad', '1')):
+      try:
+        value, identity = agnos_session.small(agnos_session.PARAMS/name)
+      except FileNotFoundError:
+        hook._require(name not in seen, 'Lost road state before bind')
+        continue
+      hook._require(value == expected and seen.setdefault(name, identity) == identity, 'Road state changed before bind')
+    left = deadline-time.monotonic_ns()
+    hook._require(left > 0, 'Missing initial road state or heartbeat')
+    if len(seen) == 2 and os.path.lexists(agnos_session.WATCH):
+      return
+    hook._require(not stopping(), 'Startup cancelled')
+    time.sleep(min(.1, left/1e9))
+
+
 def startup(address, stopping):
   """Called only via the optional adbd.service.wants dependency in the isolated image."""
   agnos_session.trusted_dir(RUN)
@@ -146,13 +171,16 @@ def startup(address, stopping):
                 and agnos_session.small(MARKER)[0] == SCOPE, 'Missing parked image opt-in')
   with (RUN/'owner.lock').open('x') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    hook._guard()
     hook._require(not stopping() and agnos_session.field('adb-param-watcher.service', 'ActiveState') == 'activating',
                   'Only the stock ADB request may prepare the controller')
+    wait_initial(stopping)
+    hook._guard()
     with (RUN/'requested').open('x') as request:
       request.write(SCOPE+' '+BOOT.read_text().strip())
     lease = prepare_before_bind(exclusive_owner=True)
     try:
+      hook._require(agnos_session.field('adb-param-watcher.service', 'ActiveState') == 'activating',
+                    'Stock request withdrawn during preparation')
       hook._guard()
       hook._require(not stopping() and _ticket() == lease.request and agnos_session.small(agnos_owner.ADB)[0] == '1',
                     'Startup request withdrawn')

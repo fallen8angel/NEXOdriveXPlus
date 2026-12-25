@@ -6150,7 +6150,7 @@ class BoundCPU:
     return self.outputs
 
 
-def arm_chain(paths, *, folded=False, schedule=None, gpu=None):
+def arm_chain(paths, *, folded=False, schedule=None, gpu=None, late_vision=False):
   import numpy as np
   import onnxruntime as ort
   from types import SimpleNamespace
@@ -6212,22 +6212,26 @@ def arm_chain(paths, *, folded=False, schedule=None, gpu=None):
         continue
       if stage == 'armheads':
         threads, inter, spin = head_threads, head_inter, head_spin
-        if cached:
-          require(bound and isinstance(path, tuple) and len(path) == 2, 'Missing policy bindings')
-          graph, constants = path
-          if getattr(gpu, 'policy', None) is not None:
-            policy_run = policy_runner(gpu.policy, constants, create)
-            chain.append([])
-            continue
-          session, names, outputs = create(graph, threads, spin, inter=inter)
-          live = [name for name in names if name not in constants]
-          require(len(live) == 5 and names == live + list(constants) and len(constants) == 43, 'Changed policy inputs')
-          runner = BoundCPU(session)
-          for name, weight in constants.items():
-            runner.io.bind_cpu_input(name, weight)
-          bindings[session] = runner
-          chain.append([(session, live, outputs)])
+      use_vision = stage == 'armlate' and late_vision
+      if use_vision or (stage == 'armheads' and cached):
+        require(not use_vision or (gpu is None and not late and not late_base and threads == 6 and not spin),
+                'Unexpected bound late vision schedule')
+        require(bound and isinstance(path, tuple) and len(path) == 2, 'Missing policy bindings')
+        graph, constants = path
+        if getattr(gpu, 'policy', None) is not None:
+          policy_run = policy_runner(gpu.policy, constants, create)
+          chain.append([])
           continue
+        session, names, outputs = create(graph, threads, spin, inter=inter)
+        live = [name for name in names if name not in constants]
+        require(names == live + list(constants) and (len(live), len(constants)) == ((1, 8) if use_vision else (5, 43)),
+                'Changed bound inputs')
+        runner = BoundCPU(session)
+        for name, weight in constants.items():
+          runner.io.bind_cpu_input(name, weight)
+        bindings[session] = runner
+        chain.append([(session, live, outputs)])
+        continue
       if stage == 'armmid' and split:
         chain.append([create(part, n, middle_spin, outputs=2 if i % 2 == 0 else 1)
                       for i, (part, n) in enumerate(zip(path, (6, 2, 6, 2), strict=True))])
@@ -9349,11 +9353,15 @@ def policy_tail(data, rows):
   return result
 
 
-def policy_bindings(data):
+def policy_bindings(data, *, late_vision=False):
   """Feed immutable large casts once via I/O binding, not initializers that change ARM prepacking."""
   import numpy as np
   import onnx
-  require(hashlib.sha256(data).hexdigest() == ARM_CHAIN[3][2], 'Unexpected policy source')
+  # The pinned CPU export also has eight large, single-use FP16 casts
+  # before late vision convolutions. Never fold them into ORT initializers.
+  stage, count, size, pin = ((2, 8, 11010048, '466d44ca072de831b82b550c31d54a21faf6990853a4b2deb59b0b290625e9ee')
+                             if late_vision else (3, 43, 92649472, BOUND_POLICY_SHA))
+  require(hashlib.sha256(data).hexdigest() == ARM_CHAIN[stage][2], 'Unexpected policy source')
   model = onnx.load_from_string(data)
   g = model.graph
   weights = {v.name: v for v in g.initializer}
@@ -9373,10 +9381,10 @@ def policy_bindings(data):
     g.input.append(onnx.helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, list(weight.dims)))
     g.node.remove(node)
     g.initializer.remove(weight)
-  require(len(constants) == 43 and sum(v.nbytes for v in constants.values()) == 92649472, 'Invalid policy storage')
+  require(len(constants) == count and sum(v.nbytes for v in constants.values()) == size, 'Invalid policy storage')
   onnx.checker.check_model(model, full_check=True)
   blob = model.SerializeToString()
-  require(hashlib.sha256(blob).hexdigest() == BOUND_POLICY_SHA,
+  require(hashlib.sha256(blob).hexdigest() == pin,
           'Changed policy graph')
   return blob, constants
 
