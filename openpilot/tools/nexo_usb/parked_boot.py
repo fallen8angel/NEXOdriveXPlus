@@ -5,6 +5,7 @@ observation is not permission to acquire or transmit a frame.
 """
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -143,6 +144,7 @@ def wait_initial(stopping):
   # Keep the 8 s systemd ceiling and the original 6 s current_manager check.
   deadline = time.monotonic_ns()+1_000_000_000
   seen = {}
+  stale = None
   while True:
     hook._detached()
     hook._require(agnos_session.small(agnos_owner.ADB)[0] == '1' and not os.path.lexists(hook._ENABLED)
@@ -155,9 +157,26 @@ def wait_initial(stopping):
         hook._require(name not in seen, 'Lost road state before bind')
         continue
       hook._require(value == expected and seen.setdefault(name, identity) == identity, 'Road state changed before bind')
+    # manager.py atomically replaces the watchdog. A stale file can
+    # predate the two params. Its mere presence cannot end the wait, and
+    # a future timestamp must never become valid just by waiting for it.
+    ready = False
+    if len(seen) == 2:
+      try:
+        text, identity = agnos_session.small(agnos_session.WATCH)
+      except FileNotFoundError:
+        hook._require(stale is None, 'Lost manager heartbeat before bind')
+      else:
+        stamp = float(text)
+        hook._require(math.isfinite(stamp) and stamp > 0, 'Malformed manager heartbeat')
+        now = time.monotonic_ns()/1e9
+        if not stamp <= now <= stamp+5.:
+          stale = identity[:2]
+        else:
+          ready = identity[:2] != stale
     left = deadline-time.monotonic_ns()
     hook._require(left > 0, 'Missing initial road state or heartbeat')
-    if len(seen) == 2 and os.path.lexists(agnos_session.WATCH):
+    if ready:
       return
     hook._require(not stopping(), 'Startup cancelled')
     time.sleep(min(.1, left/1e9))

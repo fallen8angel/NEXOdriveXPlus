@@ -304,3 +304,27 @@ python3 -B -m openpilot.tools.nexo_usb.parked_pair \
 당근 원본 `ajouatom/openpilot carrot-wip 37aecf1c6f5d8a048a1a5a11dcfa6d0f375ff423`의 `tools/jetlink/setup_gadget.sh`, `adb_handoff.py`, `install_server.sh`, `third_party/jetlink/jetlink/transport/usbbulk.py`, `server/backends/ort/worker.py`를 비교했습니다. MIT 라이선스이며 기존 Jetlink 고지를 유지했습니다. 열린 파일의 신원 재확인과 인터페이스 선택 및 연산 분리 방식을 참고했습니다. 원본의 g1 해제 및 장치 전체 plugdev 권한은 NCM 공유 조건과 맞지 않아 적용하지 않았습니다.
 
 `countpia-a/openpilot carrot-wip a00bbf2937fd4b68e20623c1dc1aeda2a83a1b1b`와 `ajouatom/carrot-jetson main d0dc96fa32410403dfb2fefff3e2909c11ec109b`의 호스트 설치, Bulk, ORT 워커와 Jetlink 라이선스가 같은 Git 객체임을 확인했습니다. Jetson 저장소의 setup_gadget.sh에는 최신 명시적 인계 경로가 없습니다. AGNOS 원본 `c58d12b539d863edcec0f2daabda43604d7d9b38`의 18.4 파일 네 개는 오프라인 검증에만 사용했습니다. 외부 코드를 새로 복사하지 않았습니다.
+
+## f79ce2ec 실차 결과와 부팅 순서 점검
+
+- 2019 넥쏘 FE에서 시동을 켜고 P단 정차 중 1.1823초에 주·광각 24쌍을 확보했습니다. 로컬 모델은 25프레임 진행했고 Jetson CPU 처리 중에도 1022번 프레임을 관측했습니다. 원본 CPU 대비 재사용 경로와 분할 비교 모두 FP16 출력 61,824개와 숨은 상태 차이 0개였습니다. 격리 소켓 복귀 7종 최장 131.649ms입니다. 237ms와 700ms는 주입한 지연입니다. QCOM·GPU 비교, 차량 제어 복귀는 시험 범위 밖입니다.
+- USB NCM에서 USB 표본 1,494회와 관리 표본 19회가 같은 부팅, usb0 및 7000번 리스너를 가리켰습니다. 표본 사이와 HTTP 응답은 미확인입니다. 24쌍 무손실 전송 합계는 569.665ms, 6ms 폴링의 최대 대기는 8.715ms, 단일 쓰기 최대 4.590ms였습니다. 전송 중 검사 루프 최대 공백은 직전 39.809ms에서 30.132ms로 줄었지만 입력과 부하가 다릅니다.
+- 기본 CPU 첫 79.429ms, 평균 79.598ms, 최대 81.257ms였습니다. 분할 비교 첫 63.798ms, 평균 62.860ms, 최대 66.058ms였습니다. 두 경로 모두 24회 전부 50ms를 넘겼습니다. 분할 최장 시간이 직전보다 6.602ms 줄었지만 첫 프레임은 1.328ms 늘었습니다. 운영 HUD는 2.609229초에 26회 전송했습니다. 9.965fps는 전송률입니다. 실물 화면 갱신과 실시간 9,001쌍은 미측정입니다.
+- AGNOS 18.4의 기존 g1에는 NCM과 ADB만 있었습니다. 두 보드의 연구용 시작 파일은 각각 4개 모두 없었고 전용 인터페이스와 AI3 소켓도 없었습니다. Jetson의 usb1 모듈이 있어도 이 상태에서는 Bulk를 사용할 수 없습니다. 관측된 UID 1000은 연구용 계정 승인을 뜻하지 않습니다. 동작 중인 g1, USB 권한, 운영 HUD, 관리 서버를 바꾸지 않습니다.
+
+### 개발 환경에서 검증한 변경
+
+1. 기존 manager가 상태 파일을 교체하기 전에 오래된 파일이 있으면 대기가 일찍 끝나던 사례를 재현했습니다. 기존 1초 안에 교체된 신호의 유효성을 확인하고 전원 상태 변경, 신호 누락 및 잘못된 값은 계속 거부합니다. 이 경합은 실차에서 확인되지 않았습니다.
+2. 정차 검사 도구에서 동일한 HUD 상태 바이트의 JSON 분석만 재사용합니다. 매회 파일과 시간, HELLO, 추론 비활성 여부를 다시 검사합니다. 임시 파일 1,493회 읽기와 150회 교체를 10회 교차 측정한 스레드 CPU 시간 중앙값은 48.060ms에서 23.469ms로 줄었습니다. 전체 검사나 콤마4에서 절약되는 시간은 별도 측정해야 합니다.
+3. `--screen-arm-tail2`는 기존 `--screen-arm-cubes`와 함께 사용합니다. 기존 level5의 정책망 비교를 재사용해 어텐션 9행 계산 후 행별 연산 구간만 2행으로 제한합니다. 결과의 행 수와 24쌍 일치를 검증합니다. 원본 모델 파일과 실시간 실행 경로는 유지합니다. 합성 입력과 개발용 x86 CPU에서의 정확도·비용은 실차 판정을 대신할 수 없습니다.
+4. 전용 함수가 없으면 콤마 시작 연결 세 개도 읽습니다. 오프라인 조립 시 기존 comma.service의 해시와 두 watcher를 포함한 자동 시작 연결 세 개를 검사합니다. 압축하지 않은 실험용 두 루트 파일 시스템 tar를 조립한 뒤 재포장된 최종 입력에도 아래 읽기 전용 검사를 적용할 수 있습니다. 누락된 기본 서비스는 자동으로 만들지 않습니다.
+
+```bash
+python3 -B -m openpilot.tools.nexo_usb.parked_pair \
+  --comma-base "$NEW_PAIR/comma.tar" --jetson-base "$NEW_PAIR/jetson.tar" \
+  --jetson-research-uid "$RESEARCH_UID" --verify-built
+```
+
+개발용 Linux PC의 비특권 사용자와 승인된 연구 계정 정보만 사용합니다. AGNOS 빌드의 Docker 내보내기 이후, 루트 파일 시스템 추출 전의 산출물이 대상입니다. 실제 AGNOS 18.4 서비스 원본, 모의 시작 연결과 L4T 표본으로 조립·재검증 및 systemd 정적 검사를 수행했습니다. 완전한 두 이미지와 실제 부팅은 미검증입니다. 이 검사는 장치 설치나 부팅 성공의 증거가 아닙니다.
+
+읽기 전용으로 ajouatom/openpilot carrot-wip `37aecf1c6f5d8a048a1a5a11dcfa6d0f375ff423`의 Jetlink setup_gadget.sh, adb_handoff.py, install_server.sh, transport/usbbulk.py, server/backends/ort/worker.py 및 commaai/agnos-builder `c58d12b539d863edcec0f2daabda43604d7d9b38`의 build_system.sh, userspace/services.sh, comma.service와 ADB 구성을 대조했습니다. 기존 Jetlink 라이선스는 LICENSE.jetlink에 있습니다. 외부 코드를 추가로 복사하지 않았고 활성 USB 재연결과 공용 그룹 권한 변경은 적용하지 않았습니다.

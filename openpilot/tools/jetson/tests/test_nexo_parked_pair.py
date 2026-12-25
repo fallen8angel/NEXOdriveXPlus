@@ -17,7 +17,10 @@ UID = 1093
 def inputs(tmp_path, monkeypatch):
   # Never grant privileges. Simulate the offline build host in CI containers, too.
   monkeypatch.setattr(pair, 'os', NS(geteuid=lambda: 1092, path=pair.os.path, fstat=pair.os.fstat))
-  comma = {p: p.encode() for p in pair.STOCK}
+  comma = {p: p.encode() for p in (*pair.STOCK, pair.COMMA)}
+  monkeypatch.setattr(pair, 'COMMA_SHA', hashlib.sha256(comma[pair.COMMA]).hexdigest())
+  for key in (*pair.STOCK[3:], pair.COMMA):
+    comma[pair.START+Path(key).name] = '/'+key
   jetson = {'etc/nv_tegra_release': b'# R36 (release)\n', pair.SYSTEM+'sockets.target': b'[Unit]\n',
             'etc/passwd': b'root:x:0:0::/:/bin/sh\nworker:x:1093:1093::/:/bin/sh\n'}
   monkeypatch.setattr(pair.image.agnos_session, 'WATCHER_SHA', hashlib.sha256(comma[pair.STOCK[-1]]).hexdigest())
@@ -38,6 +41,7 @@ def inputs(tmp_path, monkeypatch):
 def test_pair_preserves_existing_entries_and_checks_pins(tmp_path, inputs):
   comma, jetson, stage = inputs
   stage()
+  pair.verify_pair(tmp_path/'pair/comma.tar', tmp_path/'pair/jetson.tar', UID)
   ns = {}
   exec(cpu.worker_program(True, restricted=True), ns)
   for board, original, contents, uid in [('comma', 'stock.tar', comma, None), ('jetson', 'host.tar', jetson, UID)]:
@@ -191,3 +195,128 @@ def test_every_finite_widened_half_cube():
     session = ort.InferenceSession(model.SerializeToString(), sess_options=opts, providers=['CPUExecutionProvider'])
     original, candidate = session.run(None, {'input': values})
     assert np.isfinite(original).all() and original.tobytes() == candidate.tobytes()
+
+
+@pytest.mark.parametrize('target', [*pair.STOCK[3:], pair.COMMA])
+@pytest.mark.parametrize('fault', ['missing', 'retarget', 'stock_changed', 'lib_without_alias', 'lib', 'relative'])
+def test_require_stock_activation(tmp_path, inputs, target, fault):
+  comma, _, stage = inputs
+  link = pair.START+Path(target).name
+  if fault == 'missing':
+    del comma[link]
+  elif fault == 'retarget':
+    comma[link] = '/dev/null'
+  elif fault == 'stock_changed':
+    comma[target] += b'\n'
+  elif fault.startswith('lib'):
+    comma[link] = '/'+target.removeprefix('usr/')
+    if fault == 'lib':
+      comma['lib'] = 'usr/lib'
+  else:
+    comma[link] = '../../../../'+target
+  if fault in ('lib', 'relative'):
+    stage()
+    pair.verify_pair(tmp_path/'pair/comma.tar', tmp_path/'pair/jetson.tar', UID)
+  else:
+    with pytest.raises(ValueError):
+      stage()
+    assert not (tmp_path/'pair').exists()
+
+
+@pytest.mark.parametrize('fault', ['lost_link', 'lost_socket', 'changed_broker', 'changed_uid', 'wrong_opt_in', 'reordered'])
+def test_final_repacked_archives_are_verified_read_only(tmp_path, inputs, fault):
+  comma, jetson, stage = inputs
+  stage()
+  files = [tmp_path/'final-comma.tar', tmp_path/'final-jetson.tar']
+  originals = [comma | pair.image.assets(), jetson | pair.image.assets(UID)]
+  if fault == 'lost_link':
+    del originals[0]['etc/systemd/system/adbd.service.wants/'+pair.image.OWNER]
+  elif fault == 'lost_socket':
+    del originals[1]['etc/systemd/system/sockets.target.wants/'+pair.image.SOCKET]
+  elif fault == 'changed_broker':
+    originals[1]['etc/systemd/system/'+pair.BROKER] += b' '
+  elif fault == 'changed_uid':
+    originals[1].update(pair.image.assets(UID+1))
+  elif fault == 'wrong_opt_in':
+    originals[0]['etc/nexo-fe-parked/opt-in'] = b'untrusted'
+  for file, assets in zip(files, originals, strict=True):
+    with tarfile.open(file, 'x') as archive:
+      pair.image.add_assets(archive, dict(reversed(list(assets.items()))))
+  before = [f.read_bytes() for f in files]
+  if fault == 'reordered':
+    pair.verify_pair(*files, UID)
+  else:
+    with pytest.raises(ValueError):
+      pair.verify_pair(*files, UID)
+  assert [f.read_bytes() for f in files] == before
+
+
+@pytest.mark.parametrize('rows', [None, 2.0, 1, 2, 4, 9])
+def test_only_two_row_receipt_for_requested_tail(rows):
+  expected = np.zeros((24, cpu.OUTPUTS), '<f2')
+  row = dict(ns=[60_000_000]*24, process_ns=[100_000_000]*24, stage_max_ms=[17]*4, stage_mean_ms=[14]*4,
+             setup_ns=100, prime_ns=1000, policy_weights=43, late_weights=8, worst_stages_ms=[15]*4,
+             status='measured', first_changed_input_index={}, comparison={}, sha256=hashlib.sha256(expected).hexdigest(),
+             widened_cubes=[2, 3, 10])
+  if rows is not None:
+    row['policy_tail_rows'] = rows
+  report = dict(cpu_comparison={}, bind_policy=True, bind_late=True, cubes=True, tail2=True)
+  if type(rows) is int and rows == 2:
+    cpu.verify_split(report, row, expected)
+    assert report['arm_split']['bit_exact'] and report['arm_split']['policy_tail_rows'] == 2
+    assert report['arm_split']['over_50ms'] == 24 and 'cpu_bit_exact' not in report
+  else:
+    with pytest.raises(ValueError, match='tail proof'):
+      cpu.verify_split(report, row, expected)
+    assert not report['arm_split']['bit_exact']
+
+
+def test_tail_worker_requires_exact_graph_and_full_attention():
+  with pytest.raises(ValueError, match='requires cubes'):
+    cpu.worker_source('ab'*32, bind_late=True, tail2=True)
+  program = cpu.worker_source('ab'*32, True, restricted=True, inspect_usb=True, screen_split=True,
+                              bind_policy=True, bind_late=True, cubes=True, tail2=True)
+  assert 'tail2=True' in program
+  ns = {}
+  exec(cpu.worker_program(True, restricted=True), ns)
+  with pytest.raises(ValueError, match='tail source'):
+    ns['policy_tail'](b'invalid', 2)
+
+
+@pytest.mark.parametrize('fault', ['expired', 'replaced', 'lost', 'oversized', 'bad', 'reconnected'])
+def test_same_bytes_never_cache_an_admission(tmp_path, monkeypatch, fault):
+  import json
+  from openpilot.tools.jetson import jetlink_ai_indicator as indicator
+  path = tmp_path/'display'
+  monkeypatch.setattr(indicator, 'DISPLAY_STATUS', path)
+  clock = [100.]
+  monkeypatch.setattr(cpu, 'time', NS(monotonic=lambda: clock[0]))
+  raw = json.dumps(dict(updated=99.98, state='connected', last_peer_rx_mono=99.99, hello_complete=True,
+                        inference_enabled=False, peer=dict(jetson_boot_id='test-private')))
+  path.write_text(raw)
+  link = {}
+  cpu.decode_display.cache_clear()
+  try:
+    for _ in range(4):
+      assert cpu.display_peer(link) == dict(jetson_boot_id='test-private')
+    assert link['display']['parses'] == 1
+    if fault == 'expired':
+      clock[0] += 3
+    elif fault == 'lost':
+      path.unlink()
+    elif fault == 'replaced':
+      path.write_text(raw.replace('"connected"', '"not_ready"'))
+    elif fault == 'oversized':
+      path.write_text(raw+' '*65536)
+    elif fault == 'bad':
+      path.write_text('{')
+    else:
+      path.write_text(raw.replace('test-private', 'test-changed'))
+      assert cpu.display_peer(link) == dict(jetson_boot_id='test-changed')
+      assert link['display']['parses'] == 2
+    if fault != 'reconnected':
+      with pytest.raises(ValueError, match='Display Only'):
+        cpu.display_peer(link)
+    assert 'test-private' not in json.dumps(link) and link['display']['checks'] == 5
+  finally:
+    cpu.decode_display.cache_clear()

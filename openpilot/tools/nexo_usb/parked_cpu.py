@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, ExitStack
-from functools import cache
+from functools import cache, lru_cache
 import hashlib
 import inspect
 import json
@@ -34,6 +34,7 @@ snapshot, BoundCPU, usb_runner, panel_recovery = v.snapshot, v.BoundCPU, v.usb_r
 HudWindow, bulk_host = v.HudWindow, v.bulk_host
 cpu_execution_graph, ARM_EXPORT, arm_files, arm_chain = v.cpu_execution_graph, v.ARM_EXPORT, v.arm_files, v.arm_chain
 sealed_file, policy_bindings, vision_cubes = v.sealed_file, v.policy_bindings, v.vision_cubes
+policy_tail = v.policy_tail
 # Keep the exact 4/2/6/2 segment boundaries and thread counts tested on FE.
 # Prebind only verified constant casts. Keep the same live operators and feedback.
 PARKED_BIND = ('u8', False, False, 2, 1, False, None, False, True, True, False, None, (), (), 0, 0, False, (False, 0), 0)
@@ -240,6 +241,8 @@ def split_screen(replay, spec, path, first, signatures, inputs):
     bound = getattr(replay, 'bind_policy', False)
     late = getattr(replay, 'bind_late', False)
     cubes = getattr(replay, 'cubes', False)
+    tail2 = getattr(replay, 'tail2', False)
+    require(not tail2 or cubes, 'Policy tail requires pinned vision')
     require(not late or bound, 'Missing policy binding')
     require(not cubes or late, 'Missing late binding')
     prepare = time.monotonic_ns()
@@ -247,6 +250,9 @@ def split_screen(replay, spec, path, first, signatures, inputs):
       # Read from our sealed memfd. policy_bindings checks the input hash,
       # cast types, sizes and resulting pinned graph before creating any session.
       graph, weights = policy_bindings(parts[3].read_bytes())
+      if tail2:
+        # Preserve all nine attention rows. Only the row-local suffix shrinks.
+        graph = policy_tail(graph, 2)
       parts[3] = (stack.enter_context(sealed_file(graph)), weights)
       require(supervisor.available() >= supervisor.RUNTIME_FLOOR, 'Bound policy reserve')
     if late:
@@ -294,7 +300,8 @@ def split_screen(replay, spec, path, first, signatures, inputs):
     delta = replay.difference(actual, np.stack(replay.expected), spec)
     require(len(calls) == COUNT and all(len(row) == COUNT for row in chain.durations), 'Short split CPU trial')
     peak = calls.index(max(calls))
-    return dict(status='measured', ns=calls, widened_cubes=[2, 3, 10] if cubes else [], late_weights=len(vision) if late else 0,
+    return dict(status='measured', ns=calls, policy_tail_rows=2 if tail2 else 9,
+                widened_cubes=[2, 3, 10] if cubes else [], late_weights=len(vision) if late else 0,
                 worst_stages_ms=[round(row[peak], 6) for row in chain.durations], stage_max_ms=[round(max(row), 6) for row in chain.durations],
                 process_ns=cpu, setup_ns=setup_ns, prime_ns=prime_ns, policy_weights=len(weights) if bound else 0,
                 stage_mean_ms=[round(sum(row)/COUNT, 6) for row in chain.durations],
@@ -622,7 +629,7 @@ def pinned_boot_file(board, key, path, uid, expected=None):
   # Only the two account-specific lines vary by build. Match the running
   # unprivileged worker exactly, not a UID supplied by the remote receipt.
   pins = {
-    'comma': {'program': '5f05eb088b2e936a5009a864fc00d7e90295be988b364c438d2191dfbd6e5eb4',
+    'comma': {'program': '98fc2bbdbd57259900ada86501d720cb8e1a0b332a5d14c86813222e40e76b56',
               'opt_in': 'b7cb33621c989cea495157e234eced84d15a1351de92d5274110a93702073b46',
               'unit': '8ff09a4b0864e2fc36efbe05d7ae9860a15d627b00c0a022501ad02c8c059541'},
     'jetson': {'program': '4e02ccc48d9ea43812bf4411cfb00b4da1d2ad5cef7eec2d7f85d8d7f2807853',
@@ -789,7 +796,8 @@ def hud_arguments(pid, proc=Path('/proc')):
   return dict(source='unverified')
 
 
-def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=False, inspect_usb=False, bind_policy=False, bind_late=False, cubes=False):
+def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=False, inspect_usb=False,
+             bind_policy=False, bind_late=False, cubes=False, tail2=False):
   import shutil
   import stat
   import resource
@@ -841,6 +849,7 @@ def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=
     replay.bind_policy = bind_policy
     replay.bind_late = bind_late
     replay.cubes = cubes
+    replay.tail2 = tail2
     if inspect_usb:
       replay.host_usb = host_usb_status(Path('/sys/class/net')/iface/'device', FE_IDS)
     try:
@@ -889,13 +898,13 @@ from contextlib import ExitStack, contextmanager
 '''
   values = dict(COUNT=COUNT, PIXELS=PIXELS, BATCH=BATCH, OUTPUTS=OUTPUTS, ROW_BYTES=ROW_BYTES, FE_IDS=FE_IDS,
                 ARM_CHAIN=v.ARM_CHAIN, ARM_EXPORT=v.ARM_EXPORT, JETLINK_FUSED=False, JETLINK_BUNDLE=False,
-                ARM_SCHEDULES=(PARKED_BIND,), PARKED_BIND=PARKED_BIND, BOUND_POLICY_SHA=v.BOUND_POLICY_SHA,
+                ARM_SCHEDULES=(PARKED_BIND,), PARKED_BIND=PARKED_BIND, BOUND_POLICY_SHA=v.BOUND_POLICY_SHA, TAIL_PINS=v.TAIL_PINS,
                 MODEL=v.MODEL, IMAGES=v.IMAGES, RESIDENT_MIN=v.RESIDENT_MIN, JETLINK_PANEL=False, HOME_HUD=False)
   source += f'ROOT = Path({str(v.ROOT)!r})\n' + ''.join(f'{k}={value!r}\n' for k, value in values.items())
   source += '\n'.join(worker_definition(f) for f in (
     require, v.take_research_lock, v.usb_interface, v.cpu_references, v.snapshot, v.BoundCPU, v.panel_history, v.usb_runner,
     v.usb_tag, v.usb_send, v.usb_receive, v.bridge_reply, v.bridge_values, v.recovery_step, v.panel_recovery,
-    v.cpu_execution_graph, v.partition_bytes, v.cut_stage, v.sealed_file, v.arm_files, v.ChainFinite, v.policy_bindings, v.vision_cubes,
+    v.cpu_execution_graph, v.partition_bytes, v.cut_stage, v.sealed_file, v.arm_files, v.ChainFinite, v.policy_bindings, v.vision_cubes, v.policy_tail,
     v.arm_chain, split_screen, pinned_boot_file, image_files, ai3_state, ai3_socket, host_usb_status, hud_arguments,
     HudWindow, panel_window, ParkedReplay, upload_codec, binding_threads, comparison_binding, cpu_compare, cpu_child, renew, supervised, cpu_host))
   if bulk:
@@ -916,8 +925,9 @@ def packed_program(bulk=False, *, restricted=False):
 
 
 def worker_source(digest, bulk=False, *, compact=False, screen_split=False, inspect_usb=False, bind_policy=False, restricted=False,
-                  bind_late=False, cubes=False):
+                  bind_late=False, cubes=False, tail2=False):
   require(p.valid_digest(digest), 'Invalid transfer digest')
+  require(not tail2 or cubes, 'Policy tail requires cubes')
   require(not cubes or bind_late, 'Widened cubes require late weights')
   require(not bind_late or bind_policy, 'Late vision requires policy bindings')
   require(not bind_policy or screen_split, 'Policy bindings require ARM screen')
@@ -926,7 +936,8 @@ def worker_source(digest, bulk=False, *, compact=False, screen_split=False, insp
     program = packed_program(True, restricted=True) if restricted else (packed_program(True) if bulk else packed_program())
     return (program
             + f'\ncpu_host({digest!r}, {bool(bulk)!r}, compact={bool(compact)!r}, screen_split={bool(screen_split)!r},'
-            + f' inspect_usb={bool(inspect_usb)!r}, bind_policy={bool(bind_policy)!r}, bind_late={bool(bind_late)!r}, cubes={bool(cubes)!r})\n')
+            + f' inspect_usb={bool(inspect_usb)!r}, bind_policy={bool(bind_policy)!r}, bind_late={bool(bind_late)!r},'
+            + f' cubes={bool(cubes)!r}, tail2={bool(tail2)!r})\n')
   if compact:
     return (packed_program(True) if bulk else packed_program()) + f'\ncpu_host({digest!r}, {bulk!r}, compact=True)\n'
   if bulk:
@@ -1323,7 +1334,8 @@ def receive(peer, check, sm, report, bulk=None):
         receipt = json.loads(relay[2*ROW_BYTES:], object_pairs_hook=receipt_fields)
         checkpoint = report['cpu_checkpoint'] = dict(cpu_frames=done, parallel_model_frame=observed or None,
                                                       screen_split=report.get('screen_split', False), bind_policy=report.get('bind_policy', False),
-                                                      bind_late=report.get('bind_late', False), cubes=report.get('cubes', False))
+                                                      bind_late=report.get('bind_late', False), cubes=report.get('cubes', False),
+                                                      tail2=report.get('tail2', False))
         verify(checkpoint, result, receipt, bulk.digest)
         if report.get('restricted'):
           require(not any(boot_blockers(bulk.row, checkpoint.get('host_usb', {}))), 'Unverified paired boot files before Bulk')
@@ -1455,6 +1467,11 @@ def verify_split(report, row, expected):
   checked = report['arm_split'] = dict(status='measured', bit_exact=False, stage_max_ms=peaks, first_ms=times[0]/1e6,
                                       mean_ms=sum(times)/COUNT/1e6, max_ms=max(times)/1e6,
                                       over_50ms=sum(t > 50_000_000 for t in times))
+  if report.get('tail2') or 'policy_tail_rows' in row:
+    rows = row.get('policy_tail_rows')
+    require(type(rows) is int and rows == (2 if report.get('tail2') else 9)
+            and (rows == 9 or report.get('cubes') is True), 'Invalid policy tail proof')
+    checked['policy_tail_rows'] = rows
   if report.get('cubes') or 'widened_cubes' in row:
     counts = row.get('widened_cubes')
     require(counts == ([2, 3, 10] if report.get('cubes') else []) and all(type(n) is int for n in counts)
@@ -1655,16 +1672,26 @@ def preflight_cpu(report, sm, *, upload=False):
     rows['elapsed_ms'] = round((time.monotonic_ns()-start)/1e6, 3)
 
 
+@lru_cache(maxsize=1)
+def decode_display(raw):
+  # Cache parsing only. Each check still opens and reads the entire bounded
+  # record and re-evaluates both clocks, HELLO and Display Only after close.
+  from openpilot.tools.jetson.state import decode_json
+  return decode_json(raw, 65536)
+
+
 def display_peer(link):
   """Judge one bounded Display Only record and its last reply at the same instant."""
   from openpilot.tools.jetson import jetlink_ai_indicator as indicator
-  from openpilot.tools.jetson.state import decode_json, finite
+  from openpilot.tools.jetson.state import finite
   stats = link.setdefault('display', dict(checks=0, updated_during_read=0, max_read_ms=0., max_peer_age_ms=0.))
   stats['checks'] += 1
   started = time.monotonic()
   try:
     with indicator.DISPLAY_STATUS.open('rb') as stream:
-      record = decode_json(stream.read(65537), 65536)
+      raw = stream.read(65537)
+    record = decode_display(raw)
+    stats['parses'] = decode_display.cache_info().misses
   except (OSError, ValueError, TypeError, RecursionError, OverflowError) as exc:
     stats['failure'] = dict(reason='unreadable' if isinstance(exc, OSError) else 'invalid_record')
     raise ValueError('Fresh Display Only HELLO required: '+stats['failure']['reason']) from None
@@ -1704,7 +1731,7 @@ def display_peer(link):
     raise ValueError('Fresh Display Only HELLO required: '+reason)
   stats['max_peer_age_ms'] = max(stats['max_peer_age_ms'], peer_ms)
   peer = record.get('peer')
-  return peer if isinstance(peer, dict) else {}
+  return peer.copy() if isinstance(peer, dict) else {}
 
 
 @contextmanager
@@ -1749,6 +1776,20 @@ def boot_link(owner, before):
             and set(owner['listeners']).intersection(before['port7000_listeners']), 'Boot NCM or 7000 listener changed')
 
 
+def stock_startup(root=Path('/')):
+  # Read-only evidence for an absent function. Never infer a working
+  # transport from unit links, even if all links resolve correctly.
+  result = {}
+  for name in ('comma.service', 'adb-param-watcher.service', 'adb-param-watcher.path'):
+    link = root/'etc/systemd/system/multi-user.target.wants'/name
+    try:
+      ok = link.is_symlink() and link.lstat().st_uid == 0 and link.resolve(strict=True) == root/'usr/lib/systemd/system'/name
+      result[name] = 'linked' if ok else 'unverified'
+    except (OSError, RuntimeError):
+      result[name] = 'unverified'
+  return result
+
+
 def parked_mapping(report):
   row = report['bulk'] = dict(status='not_requested', source='parked_camera_replay', simultaneous_sample=False)
   if not report.get('request_bulk'):
@@ -1762,6 +1803,8 @@ def parked_mapping(report):
       row.update(status='no_dedicated_function', usb0_present=True, host_access_checked=False,
                  reason='active_g1_missing_ffs_nexo_ai')
       row['prebind'] = prebind_snapshot()
+      if report.get('restricted'):
+        row['stock_startup'] = stock_startup()
       row['boot'] = dict(owner_dir=PARKED_RUN.is_dir(), mapping_record=(PARKED_RUN/'mapped.json').is_file())
       return None
     require(ids == FE_IDS, 'Unrecognized USB composite')
@@ -2022,6 +2065,7 @@ def live_sample(report, params, sm, trial, check, args, pool):
 
 
 def run(report, params, sm):
+  decode_display.cache_clear()
   try:
     with monitor_cores(report), local_reads() as pool:
       run_session(report, params, sm, pool)
@@ -2035,6 +2079,7 @@ def run(report, params, sm):
         report['ncm_on_abort'] = dict(error=type(exc).__name__)
     raise
   finally:
+    decode_display.cache_clear()
     report.pop('ncm_start', None)
 
 
@@ -2117,7 +2162,8 @@ def run_session(report, params, sm, pool):
           trial = BulkTrial(report, owner, batch, stack, digest) if owner else None
           source = worker_source(digest, bool(trial), compact=codec is not None, bind_policy=bool(report.get('bind_policy')),
                                  screen_split=bool(report.get('screen_split')), inspect_usb=bool(report.get('request_bulk')),
-                                 restricted=restricted, bind_late=bool(report.get('bind_late')), cubes=bool(report.get('cubes')))
+                                 restricted=restricted, bind_late=bool(report.get('bind_late')), cubes=bool(report.get('cubes')),
+                                 tail2=bool(report.get('tail2')))
           command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
           report['worker_command_bytes'] = len(command[-1].encode())
         guarded_read(report, 'connect_route', transfer_check, probe.require_usb_route, 'usb0', pool=pool)
@@ -2209,10 +2255,13 @@ def main():
   parser.add_argument('--bind-arm-policy', action='store_true', help='Prebind 43 verified weights and reuse ARM stage buffers')
   parser.add_argument('--bind-arm-late', action='store_true', help='Reuse the eight pinned large late vision weights in the split comparison')
   parser.add_argument('--screen-arm-cubes', action='store_true', help='Compare 15 pinned widened FP16 cubes in the CPU screen')
+  parser.add_argument('--screen-arm-tail2', action='store_true', help='Compare two final policy rows after full attention')
   parser.add_argument('--live-bulk-9001', action='store_true', help='Allow 9001 additional live pairs only after joint P24 proof')
   args = parser.parse_args()
   if args.use_parked_ai3 and not args.check_existing_bulk:
     parser.error('--use-parked-ai3 requires --check-existing-bulk')
+  if args.screen_arm_tail2 and not args.screen_arm_cubes:
+    parser.error('--screen-arm-tail2 requires --screen-arm-cubes')
   if args.screen_arm_cubes and not args.bind_arm_late:
     parser.error('--screen-arm-cubes requires --bind-arm-late')
   if args.bind_arm_late and not args.bind_arm_policy:
@@ -2222,7 +2271,7 @@ def main():
   if args.live_bulk_9001 and not args.check_existing_bulk:
     parser.error('--live-bulk-9001 requires --check-existing-bulk')
   report = dict(status='aborted', phase='preflight', model_sha256=v.MODEL, policy='neutral_lhd_reset',
-                restricted=args.use_parked_ai3, bind_late=args.bind_arm_late, cubes=args.screen_arm_cubes,
+                restricted=args.use_parked_ai3, bind_late=args.bind_arm_late, cubes=args.screen_arm_cubes, tail2=args.screen_arm_tail2,
                 lossless_requested=args.lossless_upload, live_requested=args.live_bulk_9001, screen_split=args.screen_arm_split,
                 request_bulk=args.check_existing_bulk, bind_policy=args.bind_arm_policy, live_inference_measured=False, physical_hud_verified=False,
                 transport='ssh_over_usb_ncm', cpu_bit_exact=False, isolated_recovery_verified=False,

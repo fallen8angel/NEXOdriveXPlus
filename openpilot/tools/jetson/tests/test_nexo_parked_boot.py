@@ -206,7 +206,7 @@ def test_bound_stage_evidence(fault):
 def test_parked_image_entry_runs_only_between_stock_setup_and_bind(stock, monkeypatch, fault):
   monkeypatch.setattr(boot.agnos_session, 'PARAMS', boot.RUN)
   monkeypatch.setattr(boot.agnos_session, 'WATCH', boot.RUN/'watch')
-  for name, value in (('IsOffroad', '1'), ('IsOnroad', '0'), ('watch', '10')):
+  for name, value in (('IsOffroad', '1'), ('IsOnroad', '0'), ('watch', str(time.monotonic()))):
     (boot.RUN/name).write_text(value)
   marker = boot.RUN/'marker'
   marker.write_text(boot.SCOPE if fault != 'other_boot' else 'wrong')
@@ -294,3 +294,36 @@ def test_first_boot_wait_never_manufactures_offroad(stock, monkeypatch, fault):
     with pytest.raises(RuntimeError):
       run()
   assert not stock.g.calls and not stock.g.link.is_symlink() and t[0] <= 1.001
+
+
+@pytest.mark.parametrize('fault', ['replaced', 'future', 'aging', 'missing', 'malformed', 'never', 'late', 'onroad', 'attached', 'stop'])
+def test_wait_for_atomic_watchdog_replacement_within_existing_budget(stock, monkeypatch, fault):
+  params = boot.RUN/'first'
+  params.mkdir()
+  watch = params/'watch'
+  monkeypatch.setattr(boot.agnos_session, 'PARAMS', params)
+  monkeypatch.setattr(boot.agnos_session, 'WATCH', watch)
+  (params/'IsOffroad').write_text('1')
+  (params/'IsOnroad').write_text('0')
+  now = [42_000_000_000]
+  watch.write_text('nan' if fault == 'malformed' else '42.05' if fault in ('future', 'aging') else '10')
+  def sleep(delay):
+    assert 0 < delay <= .1 and not stock.g.calls
+    now[0] += round(delay*1e9)
+    if fault == 'missing':
+      watch.unlink(missing_ok=True)
+    elif fault == 'onroad':
+      (params/'IsOnroad').write_text('1')
+    elif fault == 'attached':
+      stock.state.write_text('configured')
+    elif fault in ('replaced', 'future') or (fault == 'late' and now[0] >= 43_000_000_000):
+      (params/'new').write_text(str(now[0]/1e9))
+      (params/'new').replace(watch)
+  monkeypatch.setattr(boot, 'time', NS(monotonic_ns=lambda: now[0], sleep=sleep))
+  if fault in ('replaced', 'future'):
+    boot.wait_initial(lambda: False)
+    assert now[0] == 42_100_000_000
+  else:
+    with pytest.raises(RuntimeError):
+      boot.wait_initial(lambda: fault == 'stop')
+  assert now[0] <= 43_000_000_000 and not stock.g.calls and not stock.g.link.is_symlink()

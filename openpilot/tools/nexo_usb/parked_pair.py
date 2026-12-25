@@ -16,20 +16,40 @@ SYSTEM = 'usr/lib/systemd/system/'
 STOCK = ('VERSION', 'usr/comma/set_adb.sh', SYSTEM+'adbd.service', SYSTEM+'adb-param-watcher.service',
          SYSTEM+'adb-param-watcher.path')
 BROKER = 'nexo-fe-ai3@.service'
+START = 'etc/systemd/system/multi-user.target.wants/'
+COMMA = SYSTEM+'comma.service'
+COMMA_SHA = 'eb5b82d979b5e94cdf2f089736a9d72e1b72cd08a465393405fb1c24057248bb'
 
 
-def inspect_base(archive, uid, files):
+def stock_start(names, target):
+  # AGNOS 18.4 services.sh enables these three dependencies. Never enable
+  # a missing stock service here or follow a link into the build host.
+  link = names.get(START+PurePosixPath(target).name)
+  require(link is not None and link.issym() and link.uid == 0, 'Stock startup dependency missing')
+  prefixes = ('/', '../../../../')
+  if link.linkname in tuple(p+target for p in prefixes):
+    return
+  alias = names.get('lib')
+  require(alias is not None and alias.issym() and alias.uid == 0 and alias.linkname in ('usr/lib', '/usr/lib')
+          and link.linkname in tuple(p+target.removeprefix('usr/') for p in prefixes), 'Incorrect stock startup dependency')
+
+
+def inspect_base(archive, uid, files, *, built=False):
   # Only read regular members by name. Never extract untrusted paths, dereference
   # a tar link or run an executable from either input.
   names = {}
   parents = {str(p) for f in files for p in PurePosixPath(f).parents}
+  if uid is None:
+    parents.add(START.rstrip('/'))
   units = {image.OWNER, image.SOCKET, BROKER, 'nexo-fe-bulk.service'}
-  stock = {Path(k).name for k in STOCK[2:]} if uid is None else {'sockets.target'}
+  stock = {Path(k).name for k in (*STOCK[2:], COMMA)} if uid is None else {'sockets.target'}
   for entry in archive:
     path = PurePosixPath(entry.name)
     key = str(path)
     require(not path.is_absolute() and '..' not in path.parts and key not in names, 'Unsafe or duplicate rootfs path')
     names[key] = entry
+    if built and key in files:
+      continue
     require(key not in files and key != 'etc/nexo-fe-bench/detached'
             and not any(p in units or p.removesuffix('.d') in units for p in path.parts), 'Existing USB owner or socket')
     if key in parents:
@@ -46,6 +66,9 @@ def inspect_base(archive, uid, files):
     return archive.extractfile(entry).read()
 
   if uid is None:
+    for target in (*STOCK[3:], COMMA):
+      stock_start(names, target)
+    require(hashlib.sha256(read(COMMA)).hexdigest() == COMMA_SHA, 'Unknown comma startup unit')
     # Reuse the runtime pins on a fixed, small set of files, never user data.
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
@@ -67,41 +90,60 @@ def inspect_base(archive, uid, files):
   return names
 
 
-def compose(source, destination, uid):
-  files = image.assets(uid)
-  # Preserve all existing metadata and payloads verbatim up to the tar end markers.
-  with source.open('rb') as src, destination.open('xb') as dst:
-    require(stat.S_ISREG(os.fstat(src.fileno()).st_mode), 'Regular build archive required')
-    shutil.copyfileobj(src, dst, 1024*1024)
-  with tarfile.open(destination, 'r:') as archive:
-    names = inspect_base(archive, uid, files)
+def inspect_tar(path, uid, files, *, built):
+  with tarfile.open(path, 'r:') as archive:
+    names = inspect_base(archive, uid, files, built=built)
     offset = archive.offset
     require(not archive.pax_headers, 'Global tar attributes unsupported')
     archive.fileobj.seek(offset)
     end = archive.fileobj.read(1024)
     require(end == bytes(1024) and not any(any(block) for block in iter(lambda: archive.fileobj.read(65536), b'')),
             'Ambiguous tar end')
+    if built:
+      for key, value in files.items():
+        entry = names.get(key)
+        require(entry is not None and entry.uid == entry.gid == 0, 'Missing boot file or incorrect owner')
+        if isinstance(value, str):
+          require(entry.issym() and entry.linkname == value and str(PurePosixPath(key).parent.parent/Path(value).name) in files,
+                  'Bad boot dependency')
+        else:
+          require(entry.isfile() and entry.mode == 0o644 and entry.size == len(value)
+                  and archive.extractfile(entry).read() == value, 'Boot file mismatch')
+    return len(names), offset
+
+
+def compose(source, destination, uid):
+  files = image.assets(uid)
+  # Preserve all existing metadata and payloads verbatim up to the tar end markers.
+  with source.open('rb') as src, destination.open('xb') as dst:
+    require(stat.S_ISREG(os.fstat(src.fileno()).st_mode), 'Regular build archive required')
+    shutil.copyfileobj(src, dst, 1024*1024)
+  count, offset = inspect_tar(destination, uid, files, built=False)
   with tarfile.open(destination, 'a:') as archive:
     require(archive.offset == offset, 'Changed rootfs archive')
     image.add_assets(archive, files)
-  with tarfile.open(destination, 'r:') as archive:
-    entries = archive.getmembers()
-    require(len(entries) == len(names)+len(files) and entries[len(names)].offset == offset, 'Invalid boot append')
-    for entry, (key, value) in zip(entries[len(names):], files.items(), strict=True):
-      require(entry.name == key and entry.uid == entry.gid == 0, 'Incorrect boot file owner')
-      if isinstance(value, str):
-        require(entry.issym() and entry.linkname == value and str(PurePosixPath(key).parent.parent/Path(value).name) in files,
-                'Bad boot dependency')
-      else:
-        require(entry.isfile() and entry.mode == 0o644 and archive.extractfile(entry).read() == value, 'Boot file mismatch')
+  total, _ = inspect_tar(destination, uid, files, built=True)
+  require(total == count+len(files), 'Invalid boot append')
 
 
-def build_pair(comma, jetson, uid, output):
+def check_inputs(comma, jetson, uid):
   require(os.geteuid() != 0 and not Path('/data/openpilot').exists() and not Path('/etc/nv_tegra_release').exists(),
           'Unprivileged offline development host required')
   require(type(uid) is int and 1000 <= uid < 65534, 'Approved Jetson worker UID required')
-  require(not os.path.lexists(output) and all(p.suffix == '.tar' and p.is_file() and not p.is_symlink() for p in (comma, jetson))
-          and not comma.samefile(jetson), 'Separate uncompressed rootfs archives and fresh output required')
+  require(all(p.suffix == '.tar' and p.is_file() and not p.is_symlink() for p in (comma, jetson))
+          and not comma.samefile(jetson), 'Separate uncompressed rootfs archives required')
+
+
+def verify_pair(comma, jetson, uid):
+  # Repeat on the actual repacked build inputs, with no changes to either.
+  check_inputs(comma, jetson, uid)
+  for path, worker in ((comma, None), (jetson, uid)):
+    inspect_tar(path, worker, image.assets(worker), built=True)
+
+
+def build_pair(comma, jetson, uid, output):
+  check_inputs(comma, jetson, uid)
+  require(not os.path.lexists(output), 'Fresh output required')
   # Publish only a complete pair. A second board failure leaves no first board artifact.
   with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
     result = Path(tmp)/'pair'
@@ -117,8 +159,14 @@ def main():
   parser.add_argument('--comma-base', type=Path, required=True)
   parser.add_argument('--jetson-base', type=Path, required=True)
   parser.add_argument('--jetson-research-uid', type=int, required=True)
-  parser.add_argument('--output', type=Path, required=True)
+  action = parser.add_mutually_exclusive_group(required=True)
+  action.add_argument('--output', type=Path)
+  action.add_argument('--verify-built', action='store_true', help='Check both final tar inputs without modifying them')
   args = parser.parse_args()
+  if args.verify_built:
+    verify_pair(args.comma_base, args.jetson_base, args.jetson_research_uid)
+    print('두 빌드의 부팅 파일과 시작 연결을 확인했습니다. 실제 부팅은 미검증입니다.')
+    return
   build_pair(args.comma_base, args.jetson_base, args.jetson_research_uid, args.output)
   print('연구용 부팅 파일과 두 보드의 이미지 구성을 확인했습니다. 실제 설치와 부팅은 수행하지 않았습니다.')
 
