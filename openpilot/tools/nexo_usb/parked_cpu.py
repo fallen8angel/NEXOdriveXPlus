@@ -40,6 +40,7 @@ policy_tail = v.policy_tail
 PARKED_BIND = ('u8', False, False, 2, 1, False, None, False, True, True, False, None, (), (), 0, 0, False, (False, 0), 0)
 usb_receive, usb_send = v.usb_receive, v.usb_send
 bulk_target = v.bulk_target
+bulk_remaining, OUTAGE_MS = v.bulk_remaining, v.OUTAGE_MS
 FE_IDS = (0x04d8, 0x1234)
 JETSON_AI_FD = False
 PARKED_RUN = Path('/run/nexo-fe-parked')
@@ -697,7 +698,7 @@ def supervised(release, replay, supervisor, check):
       os.waitpid(pid, 0)
 
 
-def pinned_boot_file(board, key, path, uid, expected=None, *, runtime=False):
+def pinned_boot_file(board, key, path, uid, expected=None, *, runtime=False, generated=False):
   # Only the two account-specific lines vary by build. Match the running
   # unprivileged worker exactly, not a UID supplied by the remote receipt.
   pins = {
@@ -712,6 +713,10 @@ def pinned_boot_file(board, key, path, uid, expected=None, *, runtime=False):
     pins['comma'].update(program='7e29593a587f55d78c55329b757920a554e0de744ca4b5c722a423211653fe21',
                          unit='1dbb1220a95c4ead059182d4718375366f309f834fe111d1e538f4c905e61687')
     pins['jetson']['broker'] = 'f6230e8a0216450f617d4160f61dac44f246f521ef255aa311113acac0d42084'
+  if generated:
+    pins['comma'].update(program='586f4c19671fe17314efcefec6fa7e417c2add7ca6fb65cc0b8eb3d1ee058920',
+                         unit='250f5a230a298984192f6cee141126e8f0e0e79f62cb937825a0212db90a92ed')
+    pins['jetson']['broker'] = 'caaf3a998b5d0ae064076658f0ecd6f6bad70f0f8f235503702780b22c50662f'
   with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
     # As in Jetlink's handoff preflight, validate the opened object too.
     if expected is not None and not os.path.samestat(expected, os.fstat(src.fileno())):
@@ -746,6 +751,9 @@ def image_files(board, root=Path('/'), *, verify=False):
   paths['wants'] = units/(target+'.wants')/name
   volatile = {key: root/'run/systemd/system'/path.relative_to(units) if path.is_relative_to(units)
               else root/'run/nexo-fe-parked-code'/path.name for key, path in paths.items()}
+  gen = root/'run/systemd/generator'
+  auto = {key: gen/path.relative_to(units) if path.is_relative_to(units)
+          else gen/'nexo-fe-parked-code'/path.name for key, path in paths.items()}
   def installed(files):
     for path in files.values():
       try:
@@ -755,7 +763,12 @@ def image_files(board, root=Path('/'), *, verify=False):
         continue
     return False
   try:
+    generated = installed(auto)
     runtime = installed(volatile)
+    if generated:
+      if runtime:
+        return dict.fromkeys(paths, 'unexpected')
+      runtime, volatile = True, auto
     if runtime:
       if installed(paths):
         return dict.fromkeys(paths, 'unexpected')
@@ -767,7 +780,7 @@ def image_files(board, root=Path('/'), *, verify=False):
         if len(run) != 1 or 'rw' not in run[0][5].split(',') or run[0][run[0].index('-')+1] != 'tmpfs':
           return dict.fromkeys(paths, 'unexpected')
         device = (root/'run').lstat().st_dev
-        for base in (units, root/'run/systemd/system', root/'usr/lib/systemd/system'):
+        for base in (units, root/'run/systemd/system', root/'usr/lib/systemd/system', gen):
           for unit in (name, 'nexo-fe-ai3@.service' if board == 'jetson' else 'adbd.service'):
             if os.path.lexists(base/(unit+'.d')):
               return dict.fromkeys(paths, 'unexpected')
@@ -787,7 +800,8 @@ def image_files(board, root=Path('/'), *, verify=False):
       else:
         ok = stat.S_ISREG(st.st_mode) and not st.st_mode & 0o022 and st.st_size > 0
         if ok and verify:
-          ok = st.st_uid == 0 and st.st_size <= 65536 and pinned_boot_file(board, key, path, os.geteuid(), st, runtime=runtime)
+          ok = st.st_uid == 0 and st.st_size <= 65536 and pinned_boot_file(board, key, path, os.geteuid(), st,
+                                                                        runtime=runtime, generated=generated)
       if verify and runtime and st.st_dev != device:
         ok = False
       result[key] = 'present' if ok and st.st_uid == 0 else 'unexpected'
@@ -819,7 +833,7 @@ def ai3_socket(path=Path('/run/nexo-fe-ai3.sock')):
 
 @contextmanager
 def parked_fd(iface, target):
-  """Only after the CPU checkpoint. No device-wide permission or privileged client."""
+  """For a guarded boot challenge or CPU checkpoint. No device-wide permission or privileged client."""
   import socket
   import stat
   import struct
@@ -908,20 +922,10 @@ def hud_arguments(pid, proc=Path('/proc')):
   return dict(source='unverified')
 
 
-def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=False, inspect_usb=False,
-             bind_policy=False, bind_late=False, cubes=False, tail2=False):
+@contextmanager
+def protected_host():
   import shutil
   import stat
-  import resource
-  import signal
-  if live_threads:
-    require(bulk and type(live_threads) is int and live_threads in (1, 2), 'Invalid live CPU policy')
-    signal.alarm(LIVE_SECONDS)
-  else:
-    signal.alarm(100)
-  resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-  os.nice(10)
-  os.environ.update(OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', CUDA_VISIBLE_DEVICES='')
   require(Path('/etc/nv_tegra_release').is_file(), 'Expected Jetson')
   release = (ROOT/'current').resolve(strict=True)
   sys.path[:0] = [str(release), str(release/'carrot-server/third_party/jetlink')]
@@ -955,6 +959,22 @@ def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=
               'Jetson headroom lost')
     check()
     require(supervisor.available() >= RESIDENT_MIN and shutil.disk_usage(ROOT).free >= supervisor.DISK_MIN, 'Jetson start reserve')
+    yield release, iface, supervisor, check
+
+
+def cpu_host(digest, bulk=False, *, compact=False, live_threads=0, screen_split=False, inspect_usb=False,
+             bind_policy=False, bind_late=False, cubes=False, tail2=False):
+  import resource
+  import signal
+  if live_threads:
+    require(bulk and type(live_threads) is int and live_threads in (1, 2), 'Invalid live CPU policy')
+    signal.alarm(LIVE_SECONDS)
+  else:
+    signal.alarm(100)
+  resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+  os.nice(10)
+  os.environ.update(OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', CUDA_VISIBLE_DEVICES='')
+  with protected_host() as (release, iface, supervisor, check):
     replay = ParkedReplay(digest)
     replay.live_threads = live_threads
     replay.screen_split = screen_split
@@ -1019,7 +1039,7 @@ from contextlib import ExitStack, contextmanager
     v.cpu_execution_graph, v.partition_bytes, v.cut_stage, v.sealed_file, v.arm_files, v.ChainFinite, v.policy_bindings, v.vision_cubes, v.policy_tail,
     v.arm_chain, split_screen, pinned_boot_file, image_files, ai3_state, ai3_socket, host_usb_status, hud_arguments,
     HudWindow, panel_window, ParkedReplay, upload_codec, binding_threads, comparison_binding, thread_queue_ns, cpu_compare,
-    cpu_child, renew, supervised, cpu_host))
+    cpu_child, renew, supervised, protected_host, cpu_host))
   if bulk:
     source += f'\nJETSON_AI_FD={restricted!r}\nOUTAGE_MS={v.OUTAGE_MS}\nLIVE_FRAMES={LIVE_FRAMES}\nLIVE_SECONDS={LIVE_SECONDS}\n'
     if restricted:
@@ -1764,7 +1784,81 @@ def boot_environment(root=Path('/')):
               sysext_wanted=(root/'etc/systemd/system/sysinit.target.wants/systemd-sysext.service').is_symlink())
 
 
-def boot_host_source(*, inventory=False):
+def boot_order(board, root=Path('/')):
+  """Positive evidence needs PID 1's loaded fragment, dependency and current activation times."""
+  import stat
+  import subprocess
+  comma = board == 'comma'
+  name, parent = ('nexo-fe-parked.service', 'adbd.service') if comma else ('nexo-fe-ai3.socket', 'sockets.target')
+  row = dict(verified=False, generators=[], reason='generator_missing')
+  try:
+    for base in ('etc', 'usr/lib', 'run'):
+      path = root/base/'systemd/system-generators/nexo-fe-boot'
+      try:
+        info = path.lstat()
+      except FileNotFoundError:
+        continue
+      if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or not info.st_mode & 0o100 or info.st_uid:
+        return dict(row, reason='generator_untrusted')
+      row['generators'].append(base)
+    def show(unit):
+      # Properties.Get on already loaded units only. Do not ask PID 1 to load a unit.
+      path = '/org/freedesktop/systemd1/unit/'+unit.replace('-', '_2d').replace('.', '_2e')
+      def get(group, **props):
+        args = ['/usr/bin/busctl', '--system', '--auto-start=no', '--json=short', 'get-property',
+                'org.freedesktop.systemd1', path, 'org.freedesktop.systemd1.'+group, *props]
+        raw = subprocess.check_output(args, timeout=2, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+                                      env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
+        values = {}
+        for (field, kind), line in zip(props.items(), raw.splitlines(), strict=True):
+          record = json.loads(line)
+          if not isinstance(record, dict) or record.get('type') != kind:
+            raise ValueError('Invalid property type')
+          value = record['data']
+          if type(value) is not {'as': list, 't': int, 'u': int, 's': str}[kind]:
+            raise ValueError('Invalid property')
+          values[field] = value
+        return values
+      values = get('Unit', FragmentPath='s', DropInPaths='as', ActiveState='s', ActiveEnterTimestampMonotonic='t',
+                   Wants='as', After='as')
+      if unit.endswith('.service'):
+        values.update(get('Service', MainPID='u', ExecMainStartTimestampMonotonic='t'))
+      return values
+    target = show(parent)
+    started = int(target['ExecMainStartTimestampMonotonic' if comma else 'ActiveEnterTimestampMonotonic'])
+    row.update(target_us=started, target_active=target['ActiveState'] == 'active',
+               dependency=name in target['Wants'], after=name in target['After'])
+    if not row['generators']:
+      # Read only the stock units. A writable overlay or a sysext binary does not
+      # establish that it can provide a persistent generator before this target.
+      for key, unit in (('stock', 'adb-param-watcher.service' if comma else 'carrot-protected-storage.service'),
+                        ('extension', 'systemd-sysext.service')):
+        try:
+          facts = show(unit)
+          row[key] = dict(loaded=bool(facts['FragmentPath']), active=facts['ActiveState'] == 'active',
+                          start_us=int(facts['ExecMainStartTimestampMonotonic']))
+        except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+          row[key] = None
+      return row
+    if len(row['generators']) != 1:
+      return dict(row, reason='generator_conflict')
+    unit = show(name)
+    if (unit['FragmentPath'] != '/run/systemd/generator/'+name or unit['DropInPaths'] or target['DropInPaths']
+        or not row['dependency'] or not row['after']):
+      return dict(row, reason='wrong_unit_or_order')
+    entered = int(unit['ActiveEnterTimestampMonotonic'])
+    if unit['ActiveState'] != 'active' or target['ActiveState'] != 'active' or not 0 < entered <= started:
+      return dict(row, reason='activation_unconfirmed')
+    if comma:
+      row['pid'] = int(unit['MainPID'])
+      if row['pid'] <= 1:
+        return dict(row, reason='owner_not_running')
+    return dict(row, verified=True, reason='ordered', unit_us=entered)
+  except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+    return dict(row, reason='unit_unavailable')
+
+
+def boot_host_source(*, inventory=False, order=False):
   """Read the existing Jetson route and interface only. No model, broker connection or frame input."""
   return f"""import hashlib, json, os, sys
 from pathlib import Path
@@ -1781,6 +1875,8 @@ except (OSError, ValueError):
   row['interface3'] = False
 {inspect.getsource(boot_environment) if inventory else ''}
 {'row.update(environment=boot_environment())' if inventory else ''}
+{inspect.getsource(boot_order) if order else ''}
+{"row.update(order=boot_order('jetson'))" if order else ''}
 require(usb_interface() == iface and (root/'current').resolve(strict=True) == release, 'Jetson changed')
 print(json.dumps(row))
 """
@@ -1797,7 +1893,7 @@ def boot_first(report, owner):
 
 
 def read_boot_peer(report, row, args, check, pool, *, inventory=False):
-  source = boot_host_source(inventory=inventory)
+  source = boot_host_source(inventory=inventory, order=report.get('roundtrip_requested', False))
   command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
   guarded_read(report, 'boot_route', check, probe.require_usb_route, 'usb0', pool=pool)
   row['ncm'] = {}
@@ -1815,7 +1911,7 @@ def read_boot_peer(report, row, args, check, pool, *, inventory=False):
   return host
 
 
-def inspect_boot(report, args, check, pool):
+def inspect_boot(report, args, check, pool, owner=None):
   report['phase'] = 'boot_inventory'
   row = report['inventory'] = dict(host_checked=False)
   row['comma'] = guarded_read(report, 'local_environment', check, boot_environment, pool=pool)
@@ -1828,14 +1924,135 @@ def inspect_boot(report, args, check, pool):
     row['blocked'].append('comma_mapping_unverified')
   if host.get('interface3') is not True:
     row['blocked'].append('jetson_interface3_unverified')
-  if host.get('usb1') is not True or host.get('superspeed') is not True or host.get('ai_interfaces') != 1:
+  if host.get('usb1') is not True or host.get('superspeed') is not True or type(host.get('ai_interfaces')) is not int or host['ai_interfaces'] != 1:
     row['blocked'].append('jetson_usb_unverified')
   guarded_read(report, 'end_route', check, probe.require_usb_route, 'usb0', pool=pool)
   row['kept'] = v.home_preservation(report['ncm_start'], guarded_read(report, 'end_ncm', check, v.home_ncm_snapshot, pool=pool))
   require(row['kept']['same_listener'] and row['kept']['same_usb0'], 'Inventory NCM or 7000 changed')
   require(host.get('status') == 'observed', 'Unverified Jetson USB parent')
   check()
+  if report.get('roundtrip_requested'):
+    order = row['order'] = dict(comma=guarded_read(report, 'comma_order', check, boot_order, 'comma', pool=pool),
+                                jetson=host.get('order'))
+    for board, value in order.items():
+      if not isinstance(value, dict) or value.get('verified') is not True:
+        row['blocked'].append(board+'_boot_order_unverified')
+    if not owner or order['comma'].get('pid') != owner.get('pid'):
+      row['blocked'].append('owner_pid_unverified')
+    if host.get('ai3_socket') is not True:
+      row['blocked'].append('ai3_socket_unverified')
+    if row['jetson'].get('storage_marker') is not True or row['jetson'].get('l4t') != '36.4.7':
+      row['blocked'].append('protected_jetson_unverified')
+    if row['blocked']:
+      report.update(status='boot_roundtrip_blocked', phase='boot_order')
+      return
+    return boot_roundtrip(report, owner, args, check, pool)
   report.update(status='inventory_observed', phase='complete')
+
+
+def answer_boot_challenge(link, key):
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+  packet = usb_receive(link, key, Msg.INFER_REQ, 1, 16319, timeout=bulk_remaining(until))
+  require(len(packet) == 16319, 'Short boot challenge')
+  usb_send(link, key, Msg.INFER_RESP, 1, hashlib.sha256(packet).digest(), timeout=bulk_remaining(until))
+  bulk_remaining(until)
+
+
+def boot_echo_host(expected_uid, expected_activation):
+  """Restricted transport only. No model, camera, device reset or socket permission changes."""
+  import resource
+  import signal
+  signal.alarm(12)
+  resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+  os.environ.update(OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', CUDA_VISIBLE_DEVICES='')
+  with protected_host() as (_, iface, _, check):
+    def confirm():
+      check()
+      order = boot_order('jetson')
+      require(order['verified'] and ai3_socket() and usb_interface() == iface and
+              set(image_files('jetson', verify=True).values()) == {'present'}, 'Jetson boot changed')
+      return order
+    order = confirm()
+    require(os.geteuid() == expected_uid and order['unit_us'] == expected_activation, 'Jetson changed before AI3 open')
+    with bulk_host(FE_IDS) as link:
+      require(link.interface == 3, 'Unexpected AI interface')
+      key = os.urandom(32)
+      check()
+      require(os.write(1, b'K'+key) == 33, 'Incomplete boot handshake')
+      answer_boot_challenge(link, key+b'fe-boot')
+    require(confirm() == order, 'AI socket restarted')
+  print(json.dumps(dict(closed=True, interface=3, order=order, uid=os.geteuid())))
+
+
+def echo_source(uid, activation):
+  # Keep the remote program independent of the inference and image upload workers.
+  require(type(uid) is int and 1000 <= uid < 65534 and type(activation) is int and activation > 0, 'Missing AI3 identity')
+  source = 'import os, sys, json, hashlib, fcntl, time\nfrom pathlib import Path\nfrom contextlib import contextmanager\n'
+  source += f'ROOT=Path({str(ROOT)!r})\nMODEL={MODEL!r}\nRESIDENT_MIN={RESIDENT_MIN!r}\n'
+  source += f'FE_IDS={FE_IDS!r}\nJETSON_AI_FD=True\nOUTAGE_MS={v.OUTAGE_MS}\n'
+  source += '\n'.join(inspect.getsource(f) for f in (
+    require, take_research_lock, usb_interface, protected_host, pinned_boot_file, image_files, boot_order, ai3_state,
+    ai3_socket, parked_fd, bulk_target, bulk_host, v.usb_tag, usb_send, usb_receive, v.bulk_remaining, answer_boot_challenge, boot_echo_host))
+  return source+f'\nai_usb_fd=parked_fd\nboot_echo_host({uid}, {activation})\n'
+
+
+def verify_boot_exchange(peer, guard, deadline, evidence, confirm):
+  nonce = os.urandom(16319)
+  with v.bulk_io(FE_IDS, read_boot_key(peer, guard, deadline)) as exchange:
+    confirm()
+    guard()
+    start = time.perf_counter_ns()
+    until = start+min(50_000_000, int((deadline-time.monotonic())*1e9))
+    require(until > start, 'Expired boot grant')
+    reply = exchange(1, nonce, until)
+    require(reply == hashlib.sha256(nonce).digest(), 'Boot echo mismatch')
+    elapsed = time.perf_counter_ns()-start
+    require(0 < elapsed <= 50_000_000 and time.monotonic() < deadline, 'Late boot reply')
+    evidence.update(request_bytes=len(nonce), reply_bytes=len(reply), elapsed_ns=elapsed)
+    guard()
+  return finish_peer(peer, guard, deadline)
+
+
+def read_boot_key(peer, guard, deadline):
+  frame = read_exact(peer.stdout.fileno(), 33, guard, deadline)
+  require(frame[:1] == b'K', 'Missing AI3 readiness')
+  return frame[1:]+b'fe-boot'
+
+
+def boot_roundtrip(report, owner, args, check, pool):
+  report['phase'] = 'boot_roundtrip'
+  row = report['inventory']
+  order = row['order']
+  evidence = report['roundtrip'] = dict(interface=3, ncm={}, closed=False)
+  def confirm():
+    require(v.bulk_gadget() == FE_IDS and transport_identity() == owner, 'Changed AI3 during boot test')
+  def mapping():
+    current = dict(request_bulk=True, restricted=True, ncm_start=report['ncm_start'])
+    require(guarded_read(report, 'boot_mapping', check, parked_mapping, current, pool=pool) == owner,
+            'Changed parked boot mapping')
+    require(guarded_read(report, 'boot_service', check, boot_order, 'comma', pool=pool) == order['comma'],
+            'Changed parked boot service')
+    guarded_read(report, 'boot_route', check, probe.require_usb_route, 'usb0', pool=pool)
+  source = guarded_read(report, 'boot_program', check, echo_source, row['host']['worker_uid'], order['jetson']['unit_us'], pool=pool)
+  command = args+[str(ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
+  mapping()
+  with protected_ncm(report['ncm_start'], check, evidence['ncm'], pool) as guard:
+    guard()
+    deadline = time.monotonic()+12
+    with probe.child(command) as peer:
+      peer.stdin.close()
+      receipt = verify_boot_exchange(peer, guard, deadline, evidence, confirm)
+    require(isinstance(receipt, dict) and receipt.get('closed') is True and receipt.get('order') == order['jetson']
+            and receipt.get('uid') == row['host']['worker_uid'] and receipt.get('interface') == 3,
+            'Unconfirmed AI3 close or changed Jetson')
+  evidence['closed'] = True
+  mapping()
+  kept = v.home_preservation(report['ncm_start'], guarded_read(report, 'boot_end', check, v.home_ncm_snapshot, pool=pool))
+  require(kept['same_usb0'] and kept['same_listener'] and evidence['ncm']['passed'], 'NCM or 7000 changed')
+  check()
+  evidence['kept'] = kept
+  report.update(status='boot_roundtrip_verified', phase='complete', transport='ffs_bulk', roundtrip_verified=True)
 
 
 def boot_peer(report, owner, args, check, pool):
@@ -2372,9 +2589,9 @@ def run_session(report, params, sm, pool):
   link = report['link'] = {}
   p.shutdown_link(link, before['usb0_ifindex'])
   owner = parked_mapping(report)
-  inventory = report.get('inventory_only', False)
+  inventory = report.get('inventory_only', False) or report.get('roundtrip_requested', False)
   if inventory:
-    report['bulk']['source'] = 'passive_inventory'
+    report['bulk']['source'] = 'boot_challenge' if report.get('roundtrip_requested') else 'passive_inventory'
   if report.get('boot_first'):
     boot_first(report, owner)
     report['phase'] = 'camera_health'
@@ -2432,7 +2649,7 @@ def run_session(report, params, sm, pool):
     require(management_selector() == selector, 'Management target changed')
   args = guarded_read(report, 'ssh_config', transfer_check, probe.ssh_command, None, pool=pool)
   if inventory:
-    return inspect_boot(report, args, transfer_check, pool)
+    return inspect_boot(report, args, transfer_check, pool, owner)
   if report.get('boot_first'):
     boot_peer(report, owner, args, transfer_check, pool)
   report['phase'] = 'parked_capture'
@@ -2562,6 +2779,7 @@ def main():
   mode = parser.add_mutually_exclusive_group(required=True)
   mode.add_argument('--allow-parked-camera-cpu-to-jetson', action='store_true')
   mode.add_argument('--inspect-boot-environment', action='store_true')
+  mode.add_argument('--check-boot-roundtrip', action='store_true')
   parser.add_argument('--check-existing-bulk', action='store_true', help='Only an already mapped, unprivileged FE interface')
   parser.add_argument('--use-parked-ai3', action='store_true', help='Require parked boot proof and an interface-3-only broker for Bulk')
   parser.add_argument('--require-boot-pair', action='store_true', help='Check both boot images and AI3 before camera capture')
@@ -2573,9 +2791,9 @@ def main():
   parser.add_argument('--screen-arm-tail2', action='store_true', help='Compare two final policy rows after full attention')
   parser.add_argument('--live-bulk-9001', action='store_true', help='Allow 9001 additional live pairs only after joint P24 proof')
   args = parser.parse_args()
-  if args.inspect_boot_environment and any(value for name, value in vars(args).items()
-                                           if name not in ('parked_fe_no_research', 'inspect_boot_environment')):
-    parser.error('Boot inventory cannot be combined with any trial')
+  if not args.allow_parked_camera_cpu_to_jetson and any(value for name, value in vars(args).items()
+                                                       if name not in ('parked_fe_no_research', 'inspect_boot_environment', 'check_boot_roundtrip')):
+    parser.error('Boot checks cannot be combined with any camera trial')
   if args.require_boot_pair and not args.use_parked_ai3:
     parser.error('--require-boot-pair requires --use-parked-ai3')
   if args.use_parked_ai3 and not args.check_existing_bulk:
@@ -2600,6 +2818,8 @@ def main():
                 vehicle_fallback_verified=False, vehicle_data_published=False, driving_approved=False)
   if args.inspect_boot_environment:
     report.update(inventory_only=True, request_bulk=True, restricted=True, policy=None)
+  if args.check_boot_roundtrip:
+    report.update(roundtrip_requested=True, roundtrip_verified=False, request_bulk=True, restricted=True, policy=None)
   try:
     from openpilot.common.params import Params
     from openpilot.cereal import messaging
@@ -2617,7 +2837,11 @@ def main():
     print('부팅 환경 조회 완료. USB Bulk 연결과 추론 성능은 미검증입니다.')
     print('Jetson', row['jetson'].get('model'), 'L4T', row['jetson'].get('l4t'), 'UID', row['host']['worker_uid'])
     print('확인하지 못한 항목', ', '.join(row['blocked']) or '없음')
-  return 0 if report['status'] in ('inventory_observed', 'parked_cpu_passed', 'parked_live_sample_passed') else 1
+  if report['status'] == 'boot_roundtrip_blocked':
+    print('전용 부팅 조건이 갖춰지지 않아 USB 전송 전에 중단했습니다.', ', '.join(report['inventory']['blocked']))
+  if report['status'] == 'boot_roundtrip_verified':
+    print('전용 인터페이스 3의 데이터 왕복을 확인했습니다. 영상과 AI 성능은 검사하지 않았습니다.')
+  return 0 if report['status'] in ('inventory_observed', 'boot_roundtrip_verified', 'parked_cpu_passed', 'parked_live_sample_passed') else 1
 
 
 if __name__ == '__main__':

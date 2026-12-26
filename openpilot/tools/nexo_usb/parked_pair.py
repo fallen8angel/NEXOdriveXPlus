@@ -1,6 +1,7 @@
 """Join two offline FE research rootfs tar archives with their opt-in boot files. No live installer."""
 import argparse
 import hashlib
+import io
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -95,6 +96,7 @@ def inspect_base(archive, uid, files, *, built=False):
     if built and key in files:
       continue
     require(key not in files and key != 'etc/nexo-fe-bench/detached'
+            and not (path.name == image.GENERATOR and path.parent.name == 'system-generators')
             and not any(p in units or p.removesuffix('.d') in units for p in path.parts), 'Existing USB owner or socket')
     if key in parents:
       require(entry.isdir() and entry.uid == 0 and not entry.mode & 0o022, 'Unsafe boot directory')
@@ -137,7 +139,10 @@ def inspect_base(archive, uid, files, *, built=False):
               and hashlib.sha256((root/STOCK[-1]).read_bytes()).hexdigest() == image.agnos_session.WATCHER_SHA,
               'AGNOS 18.4 stock boot files required')
   else:
-    require(read('etc/nv_tegra_release').startswith(b'# R36 '), 'Jetson L4T R36 required')
+    release = read('etc/nv_tegra_release')
+    require(release.startswith(b'# R36 '), 'Jetson L4T R36 required')
+    if any(name.startswith('run/systemd/generator/') for name in files):
+      require(release.startswith(b'# R36 (release), REVISION: 4.7,'), 'Jetson L4T 36.4.7 required for generator')
     read(SYSTEM+'sockets.target' if SYSTEM+'sockets.target' in names else 'lib/systemd/system/sockets.target')
     rows = [line.split(b':') for line in read('etc/passwd', 1 << 20).splitlines() if line]
     require(all(len(row) == 7 and row[2].isdigit() for row in rows), 'Invalid account table')
@@ -206,25 +211,45 @@ def verify_pair(comma, jetson, uid):
     inspect_tar(path, worker, image.assets(worker), built=True)
 
 
-def build_pair(comma, jetson, uid, output, *, overlays=False, runtime=False):
+def build_pair(comma, jetson, uid, output, *, overlays=False, runtime=False, generators=False):
   check_inputs(comma, jetson, uid)
-  require(not (overlays and runtime), 'Select only one layer type')
+  require(sum((overlays, runtime, generators)) <= 1, 'Select only one layer type')
   require(not os.path.lexists(output), 'Fresh output required')
   # Publish only a complete pair. A second board failure leaves no first board artifact.
   with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
     result = Path(tmp)/'pair'
     result.mkdir(mode=0o700)
     for base, board, worker in ((comma, 'comma', None), (jetson, 'jetson', uid)):
-      if overlays or runtime:
+      if overlays or runtime or generators:
         # Both builders can consume a separate small layer after the stock
         # export. Never package an account database or the base OS in it.
         files = image.assets(worker)
         inspect_tar(base, worker, files, built=False)
-        if runtime:
+        if runtime or generators:
           # Check both origins. A partial image installation or a competing
           # runtime owner must not be silently shadowed by the other layer.
           files = image.runtime_assets(worker)
           inspect_tar(base, worker, files, built=False)
+        if generators:
+          inspect_tar(base, worker, image.runtime_assets(worker, generated=True), built=False)
+          directory = result/board
+          directory.mkdir(mode=0o700)
+          entry = directory/image.GENERATOR
+          payload = image.generator(worker)
+          entry.write_bytes(payload)
+          require(entry.read_bytes() == payload, 'Incomplete generator')
+          # An approved early loader can supply just this entry in /run.
+          # No writes to the live system generator directory or the base OS.
+          layer = result/(board+'-generator.tar')
+          item = tarfile.TarInfo('run/systemd/system-generators/'+image.GENERATOR)
+          item.size, item.mode = len(payload), 0o755
+          with tarfile.open(layer, 'x') as out:
+            out.addfile(item, io.BytesIO(payload))
+          with tarfile.open(layer, 'r:') as check:
+            single, = check.getmembers()
+            require(single.name == item.name and single.isfile() and single.uid == single.gid == 0
+                    and single.mode == 0o755 and check.extractfile(single).read() == payload, 'Invalid generator layer')
+          continue
         layer = result/(board+('-run.tar' if runtime else '-overlay.tar'))
         with tarfile.open(layer, 'x') as out:
           image.add_assets(out, files)
@@ -323,6 +348,7 @@ def main():
   action.add_argument('--output', type=Path)
   action.add_argument('--overlays', type=Path, help='Emit only the paired offline build layers after both base checks')
   action.add_argument('--runtime-pair', type=Path, help='Build two volatile /run layers for a reviewed early boot loader')
+  action.add_argument('--generators', type=Path, help='Build isolated system generators for review without registering them')
   action.add_argument('--verify-built', action='store_true', help='Check both final tar inputs without modifying them')
   args = parser.parse_args()
   if args.prepare_agnos:
@@ -334,6 +360,10 @@ def main():
   if args.verify_built:
     verify_pair(args.comma_base, args.jetson_base, args.jetson_research_uid)
     print('두 빌드의 부팅 파일과 시작 연결을 확인했습니다. 실제 부팅은 미검증입니다.')
+    return
+  if args.generators:
+    build_pair(args.comma_base, args.jetson_base, args.jetson_research_uid, args.generators, generators=True)
+    print('두 보드의 자동 부팅 생성기를 개발 PC에 만들었습니다. 실제 기기에 등록하지 않았습니다.')
     return
   if args.runtime_pair:
     build_pair(args.comma_base, args.jetson_base, args.jetson_research_uid, args.runtime_pair, runtime=True)

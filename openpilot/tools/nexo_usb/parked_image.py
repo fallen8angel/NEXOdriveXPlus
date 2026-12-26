@@ -17,6 +17,8 @@ from openpilot.tools.nexo_usb.level5 import require, send_ai_fd
 OWNER = 'nexo-fe-parked.service'
 SOCKET = 'nexo-fe-ai3.socket'
 RUN_CODE = '/run/nexo-fe-parked-code'
+GENERATOR = 'nexo-fe-boot'
+GENERATED = '/run/systemd/generator'
 UNIT = agnos_image.UNIT.replace('detached bench', 'parked transport').replace(
   '/etc/nexo-fe-bench/detached', str(parked_boot.MARKER)).replace(
   'RuntimeDirectory=nexo-fe-bulk', 'RuntimeDirectory=nexo-fe-parked').replace(
@@ -69,7 +71,7 @@ def handoff(uid):
     send_ai_fd()
 
 
-def owner_archive(*, runtime=False):
+def owner_archive(*, runtime=False, code=RUN_CODE):
   # Start with the existing isolated, pinned FunctionFS descriptors. Only
   # include read-only systemd inspection from the bench session module.
   data = io.BytesIO()
@@ -90,7 +92,7 @@ def owner_archive(*, runtime=False):
     add(prefix+'parked_boot.py', inspect.getsource(parked_boot))
     if runtime:
       add('__main__.py', 'from openpilot.tools.nexo_usb import parked_boot as b\n'
-          + f"b.MARKER = b.Path('{RUN_CODE}/opt-in')\nb.main()\n")
+          + f"b.MARKER = b.Path('{code}/opt-in')\nb.main()\n")
     else:
       add('__main__.py', 'from openpilot.tools.nexo_usb.parked_boot import main\nmain()\n')
   return data.getvalue()
@@ -112,20 +114,97 @@ def assets(uid=None):
           'etc/systemd/system/sockets.target.wants/'+SOCKET: '../'+SOCKET}
 
 
-def runtime_assets(uid=None):
+def runtime_assets(uid=None, *, generated=False):
   """One boot only. For a trusted early loader after /run is mounted and before PID 1 loads units."""
   result = {}
+  code = GENERATED+'/nexo-fe-parked-code' if generated else RUN_CODE
+  units = GENERATED if generated else '/run/systemd/system'
   for path, value in assets(uid).items():
     if path.startswith('etc/systemd/system/'):
-      name = 'run/'+path.removeprefix('etc/')
+      name = units.lstrip('/')+'/'+path.removeprefix('etc/systemd/system/')
       if isinstance(value, bytes) and path.endswith('.service'):
-        value = value.replace(b'/usr/lib/nexo-fe-parked', RUN_CODE.encode()).replace(b'/etc/nexo-fe-parked', RUN_CODE.encode())
+        value = value.replace(b'/usr/lib/nexo-fe-parked', code.encode()).replace(b'/etc/nexo-fe-parked', code.encode())
     else:
-      name = RUN_CODE.lstrip('/')+'/'+Path(path).name
+      name = code.lstrip('/')+'/'+Path(path).name
       if path.endswith('/owner.pyz'):
-        value = owner_archive(runtime=True)
+        value = owner_archive(runtime=True, code=code)
     result[name] = value
   return result
+
+
+def generate_units(output, payload):
+  """Called by systemd during generator discovery. Only publish the wants link last."""
+  import stat
+  def trusted(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+      raise ValueError('Unsafe generator directory')
+  trusted(output)
+  for name, _ in payload:
+    path = output/name
+    if os.path.lexists(path):
+      raise ValueError('Existing generator output')
+    if path.parent != output:
+      path.parent.mkdir(mode=0o755, exist_ok=True)
+      trusted(path.parent)
+  created = []
+  try:
+    for name, value in payload:
+      path = output/name
+      if isinstance(value, str):
+        path.symlink_to(value)
+      else:
+        with path.open('xb') as stream:
+          created.append((path, os.fstat(stream.fileno())))
+          stream.write(value)
+  except BaseException:
+    for path, info in reversed(created):
+      if os.path.lexists(path) and os.path.samestat(info, path.lstat()):
+        path.unlink()
+    raise
+
+
+def generator_entry(payload, board):
+  import stat
+  output = Path('/run/systemd/generator')
+  allowed = [Path(base)/'systemd/system-generators/nexo-fe-boot' for base in ('/etc', '/usr/lib', '/run')]
+  if (os.geteuid() != 0 or not sys.flags.isolated or not sys.flags.no_site or Path(sys.argv[0]) not in allowed
+      or sys.argv[1:] != [str(output), str(output)+'.early', str(output)+'.late']):
+    raise ValueError('System generator invocation required')
+  # Only the reviewed generator in a system-owned path can provide code.
+  # Do not read executable material from the checkout, user data or the peer.
+  if sum(os.path.lexists(p) for p in allowed) != 1:
+    raise ValueError('Conflicting system generator')
+  for path in (Path(sys.argv[0]), output):
+    for node in (path, *path.parents):
+      s = node.lstat()
+      correct = stat.S_ISREG(s.st_mode) if node == Path(sys.argv[0]) else stat.S_ISDIR(s.st_mode)
+      if not correct or s.st_uid or s.st_mode & 0o022:
+        raise ValueError('Untrusted system generator path')
+  if board == 'comma':
+    if Path('/VERSION').read_text().strip() != '18.4' or not Path('/usr/comma/set_adb.sh').is_file():
+      raise ValueError('Unsupported AGNOS')
+  elif not Path('/etc/nv_tegra_release').read_text().startswith('# R36 (release), REVISION: 4.7,'):
+    raise ValueError('Unsupported Jetson release')
+  for base in ('/etc/systemd/system', '/usr/lib/systemd/system', '/run/systemd/system'):
+    for unit in ('nexo-fe-parked.service', 'nexo-fe-ai3.socket', 'nexo-fe-ai3@.service', 'nexo-fe-bulk.service'):
+      if os.path.lexists(Path(base)/unit) or os.path.lexists(Path(base)/(unit+'.d')):
+        raise ValueError('Existing USB owner')
+  os.umask(0o022)
+  generate_units(output, payload)
+
+
+def generator(uid=None):
+  """Self-contained entry for an approved system generator directory. No live registration."""
+  files = runtime_assets(uid, generated=True)
+  payload = [(str(Path('/'+name).relative_to(GENERATED)), value) for name, value in files.items()]
+  require(isinstance(payload[-1][1], str) and all(isinstance(v, bytes) for _, v in payload[:-1]), 'Dependency must be last')
+  board = 'comma' if uid is None else 'jetson'
+  code = '#!/usr/bin/python3 -ISB\nimport os, sys\nfrom pathlib import Path\n'
+  code += inspect.getsource(generate_units)+'\n'+inspect.getsource(generator_entry)
+  code += f'\ngenerator_entry({payload!r}, {board!r})\n'
+  compile(code, GENERATOR, 'exec')
+  return code.encode()
 
 
 def add_assets(tar, files):

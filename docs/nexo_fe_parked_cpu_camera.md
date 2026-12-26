@@ -456,3 +456,25 @@ comma-run.tar와 jetson-run.tar에는 /run 하위 파일만 들어갑니다. 두
 실제 부팅에는 각 보드의 신뢰된 초기 로더가 매번 /run 마운트 후 systemd가 대상 유닛을 읽기 전에 해당 보드의 검증된 파일을 제공해야 합니다. 이 로더가 동작하는지는 아직 확인하지 못했습니다. /run은 재부팅 시 사라지고, 일반 루트 이미지에 넣어 두면 tmpfs 아래에 가려질 수 있습니다. /data에서 뒤늦게 실행하거나 이미 연결된 장치에 적용하지 마세요. 3.499초의 서비스 시작 시각 차이는 한 번의 관측값으로, 고정 대기나 시작 순서 보장에 사용하지 않습니다.
 
 위에 기록한 당근 원본 37aecf1c의 바인딩 전 준비 순서와 Jetlink MIT 고지는 유지했습니다. /run 경로는 넥쏘 연구용입니다. 실제 기기에서 파일 해시와 별개로 이번 부팅의 매핑, Jetson 전용 계정·소켓과 인터페이스 3을 다시 확인해야 합니다.
+
+### 두 보드의 systemd 생성기와 영상 없는 왕복 검사
+
+a8482626 실기 조회에서 콤마4는 AGNOS 18.4였고, Jetson Orin Nano는 L4T 36.4.7이었습니다. 콤마의 루트·/etc·/usr와 Jetson의 NVMe 루트·/usr는 읽기 전용이었습니다. Jetson의 /etc는 overlay였으며 데이터 영역은 NVMe의 별도 파티션이었습니다. /run은 양쪽 다 tmpfs였습니다. 두 보드에서 전용 부팅 항목이 네 개씩 없었고 호스트에서 AI 인터페이스가 보이지 않았습니다. 이 시점의 동일한 usb0과 7000번 리스너는 측정 구간의 관측입니다. 서비스의 지속적인 응답이나 HUD 화면 속도는 별도 검증이 필요합니다.
+
+당근 원본 ajouatom/openpilot carrot-wip 37aecf1c6f5d8a048a1a5a11dcfa6d0f375ff423의 tools/jetlink/setup_gadget.sh와 openpilot/selfdrive/modeld/jetlink/mobile.py에서 바인딩 이전에 복합 구성을 준비하는 순서, third_party/jetlink/jetlink/transport/usbbulk.py에서 단일 인터페이스 사용 방식을 확인했습니다. Jetlink MIT 고지는 openpilot/tools/jetson/LICENSE.jetlink에 유지합니다. 활성 UDC를 해제하는 설정은 이식하지 않습니다. AGNOS 18.4의 기존 ADB 순서는 commaai/agnos-builder c58d12b539d863edcec0f2daabda43604d7d9b38에서, 저장장치 보호 범위는 ajouatom/carrot-jetson d0dc96fa32410403dfb2fefff3e2909c11ec109b의 전원 차단 보호 문서에서 대조했습니다. 아래 생성기와 증거 검사는 FE 전용이며 다른 저장소의 소스를 새로 복제하지 않습니다.
+
+개발용 Linux PC에서 검증된 원본 두 개와 승인된 연구 계정을 사용합니다. 진단에서 읽은 UID만으로 계정 승인을 판단하지 않습니다.
+
+```bash
+python3 -m openpilot.tools.nexo_usb.parked_pair \
+  --comma-base "$COMMA_BASE" --jetson-base "$JETSON_BASE" \
+  --jetson-research-uid "$RESEARCH_UID" --generators "$NEW_GENERATORS"
+```
+
+각 보드의 검토본은 comma/nexo-fe-boot와 jetson/nexo-fe-boot입니다. comma-generator.tar와 jetson-generator.tar에는 각 보드의 초기 로더에 전달할 run/systemd/system-generators/nexo-fe-boot 한 개만 들어갑니다. 두 보드의 신뢰된 초기 로더가 부팅마다 /run 준비 후 PID 1의 시스템 생성기 탐색 전에 검증한 해당 파일을 제공해야 합니다. 설치된 장비에서 지원되는 등록 경로는 아직 확인되지 않았습니다. 이 도구로 등록, 설치, 재마운트, 서비스 재시작을 하지 않습니다. 운영 장치에 직접 압축을 풀거나 전원이 켜진 뒤 실행하지 마세요. 일반 사용자 쓰기 가능 경로에서 부팅용 코드를 읽지 않습니다.
+
+생성기는 시스템 경로, 보드 버전, 권한과 충돌을 확인하고 /run/systemd/generator에 네 항목씩 만들며 마지막에 의존성 링크를 생성합니다. 콤마에서는 기존 AGNOS 감시자의 준비 구간, Offroad, USB 미연결 및 기존 기한을 모두 만족해야 합니다. Jetson에서는 전용 계정의 0600 소켓으로 인터페이스 3에 한정된 파일 디스크립터를 전달합니다. 보호된 장치 전체의 접근 권한은 변경하지 않습니다. 부팅 시 전용 기능을 구성하는 조건과 이후 시동 ON 정차 검사의 조건은 별개입니다.
+
+검증한 parked_check.sh에 커밋과 --check-boot-roundtrip을 전달하면 P단, 주차 브레이크, 차량·카메라 경고와 Display Only 상태, 경로와 7000번 리스너를 검사합니다. 양쪽에서 busctl의 자동 시작을 끈 상태로 로드된 유닛의 속성을 조회합니다. 생성 파일의 해시, PID 1의 로드 경로와 선후 관계, 이번 부팅의 소유자 PID·매핑과 호스트 소켓을 확인합니다. 빠진 항목은 inventory.blocked에 기록합니다. boot_roundtrip_blocked는 전송 전 중단이며 종료 코드는 1입니다. 권한 부족이나 조회 실패도 통과할 수 없습니다.
+
+조건이 충족되면 SSH로 검사 코드와 일회용 키 및 종료 확인 정보만 교환합니다. USB Bulk에서 임의의 16,319바이트를 보내고 32바이트 SHA-256 응답을 대조합니다. 순번·인증과 왕복 기한 50ms, 인터페이스 반환, 부팅 상태와 NCM·7000번 리스너 재확인을 모두 통과해야 boot_roundtrip_verified와 roundtrip_verified=true가 나옵니다. 이 검사는 영상, 추론, HUD 쓰기, 복귀 또는 주행 성능을 판정하지 않습니다. 설치 승인이나 실차 제어에 사용하지 마세요.

@@ -51,14 +51,14 @@ def inputs(tmp_path, monkeypatch):
                 'etc/passwd': b'comma:x:1000:1000::/home/comma:/bin/bash\n'})
   monkeypatch.setattr(pair, 'ADBD_SHA', hashlib.sha256(comma['usr/comma/adbd']).hexdigest())
   jetson.update({'usr/bin/python3': '/usr/bin/python3.10', 'usr/bin/python3.10': ARM_HEADER})
-  def stage(uid=UID, trailer=b'', *, no_exec=None, overlays=False, runtime=False):
+  def stage(uid=UID, trailer=b'', *, no_exec=None, overlays=False, runtime=False, generators=False):
     sources = [tmp_path/'stock.tar', tmp_path/'host.tar']
     for path, base in zip(sources, (comma, jetson), strict=True):
       with tarfile.open(path, 'x') as out:
         stock_members(out, base, no_exec=no_exec)
     with sources[-1].open('ab') as out:
       out.write(trailer)
-    pair.build_pair(*sources, uid, tmp_path/'pair', overlays=overlays, runtime=runtime)
+    pair.build_pair(*sources, uid, tmp_path/'pair', overlays=overlays, runtime=runtime, generators=generators)
   return comma, jetson, stage
 
 
@@ -730,3 +730,31 @@ def test_passive_inventory_without_comma_owner(monkeypatch, fault):
                                                  'comma_mapping_unverified', 'host_ai3_account_unverified', 'jetson_interface3_unverified'}
   else:
     assert report['status'] == 'aborted'
+
+
+@pytest.mark.parametrize('failure', [None, 'existing', 'revision', 'broker'])
+def test_generator_pair_is_an_offline_review_artifact(tmp_path, inputs, failure):
+  comma, host, stage = inputs
+  host['etc/nv_tegra_release'] = b'# R36 (release), REVISION: 4.7, GCID: fixture\n'
+  if failure == 'existing':
+    comma['usr/lib/systemd/system-generators/nexo-fe-boot'] = b'existing'
+  if failure == 'revision':
+    host['etc/nv_tegra_release'] = b'# R36 (release), REVISION: 4.6, GCID: fixture\n'
+  if failure == 'broker':
+    host['run/systemd/generator/nexo-fe-parked-code/ai3.py'] = b'untrusted'
+  out = tmp_path/'pair'
+  if failure:
+    with pytest.raises(ValueError):
+      stage(generators=True)
+    assert not out.exists()
+    return
+  stage(generators=True)
+  for board, uid in [('comma', None), ('jetson', UID)]:
+    file = out/board/pair.image.GENERATOR
+    assert file.read_bytes() == pair.image.generator(uid)
+    assert b'etc/passwd' not in file.read_bytes()
+    with tarfile.open(out/(board+'-generator.tar'), 'r:') as bundle:
+      entry, = bundle.getmembers()
+      assert entry.name == 'run/systemd/system-generators/nexo-fe-boot'
+      assert entry.isfile() and entry.mode == 0o755 and entry.uid == entry.gid == 0
+      assert bundle.extractfile(entry).read() == file.read_bytes()
