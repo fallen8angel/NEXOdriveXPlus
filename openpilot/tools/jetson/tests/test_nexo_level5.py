@@ -7240,12 +7240,75 @@ def test_home_sender_failure_diagnostic(monkeypatch, capsys, cause, code):
   assert capsys.readouterr().err.strip() == 'Jetson panel_reference block 1: '+code
 
 
+@pytest.mark.parametrize('drift', [None, 24, 26])
+@pytest.mark.parametrize('cpus', [1, 2])
+def test_parked_bound_recovery_recomputes_from_empty_rings_only_after_equality(spec, monkeypatch, drift, cpus):
+  import hashlib
+  import tempfile
+  import numpy as np
+  from openpilot.tools.nexo_usb import parked_cpu as audit
+  data = np.arange(1, 25, dtype=np.uint8).repeat(audit.PIXELS).tobytes()
+  replay = audit.ParkedReplay(hashlib.sha256(data).hexdigest())
+  replay.data = data
+  calls, owners = [], set()
+  def forward(feeds):
+    # Include both the new image and the previous feature history.
+    value = int(feeds['img'].max()) + int(feeds['features_buffer'].max())
+    return {'outputs': np.full((1, audit.OUTPUTS), value, np.float16)}
+  ref = SimpleNamespace(names=['outputs'], fp16_images=set(), run=forward,
+                        session=SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider']))
+  def bound(feeds):
+    calls.append(int(feeds['img'].max()))
+    owners.add(tuple(id(feeds[name]) for name in sorted(feeds)))
+    out = forward(feeds)['outputs']
+    if len(calls) == drift:
+      out[0, -1] += 1
+    return [out]
+  def inject(expected, step, *, parked):
+    assert parked
+    for _ in range(7):
+      for i in range(3):
+        assert np.array_equal(step(i, i == 0), expected[i])
+    return dict(elapsed_ms={str(i): 1 for i in range(7)})
+  def bind(reference, original, count):
+    assert reference is ref and original == 'fixture' and count == cpus
+    assert len(replay.expected) == 24 and not calls
+    session = SimpleNamespace(get_session_options=lambda: SimpleNamespace(intra_op_num_threads=min(2, cpus)))
+    return SimpleNamespace(run=bound, session=session)
+  monkeypatch.setattr(audit.os, 'sched_getaffinity', lambda pid: set(range(cpus)))
+  monkeypatch.setattr(audit, 'comparison_binding', bind)
+  monkeypatch.setattr(audit, 'panel_recovery', inject)
+  monkeypatch.setattr(level5, 'JETLINK_PANEL', False)
+  with tempfile.TemporaryFile() as progress, tempfile.TemporaryFile() as gate:
+    gate.write(b'G')
+    gate.seek(0)
+    args = (replay, spec, ref, 'fixture', progress.fileno(), gate.fileno())
+    if drift == 26:
+      with pytest.raises(ValueError, match='Parked recovery drift'):
+        audit.cpu_compare(*args)
+      assert len(calls) == 26
+      return
+    result = audit.cpu_compare(*args)
+    progress.seek(0)
+    assert progress.read() == bytes(range(1, 25))
+  receipt = json.loads(result[2*audit.ROW_BYTES:])['recovery']
+  assert calls[:24] == list(range(1, 25)) and len(owners) == 1
+  if drift:
+    assert receipt is None and len(calls) == 24
+  else:
+    assert calls[24:] == [1, 2, 3]*7 and receipt['fresh_steps'] == 21
+    assert receipt['binding_cpus'] == cpus and receipt['binding_spin_disabled'] is (cpus == 1)
+    assert receipt['binding_threads'] == min(cpus, 2)
+    assert len(receipt['inference_ms']) == 7 and receipt['available_cpus'] > 0
+
+
+@pytest.mark.parametrize('panel,resettable', [(True, False), (False, True)])
 @pytest.mark.parametrize('failure', ['scalar', 'shape', 'nan', 'exception'])
-def test_panel_recurrent_fault_blocks_continuation_until_clean_reset(spec, monkeypatch, failure):
+def test_panel_recurrent_fault_blocks_continuation_until_clean_reset(spec, monkeypatch, failure, panel, resettable):
   import numpy as np
   from jetlink.queues import PolicyQueues
 
-  monkeypatch.setattr(level5, 'JETLINK_PANEL', True)
+  monkeypatch.setattr(level5, 'JETLINK_PANEL', panel)
   resets = []
   reset = PolicyQueues.reset
   def observe(queue):
@@ -7266,7 +7329,7 @@ def test_panel_recurrent_fault_blocks_continuation_until_clean_reset(spec, monke
       assert not any(x.any() for x in feeds.values())
     return Reference().run(feeds)
 
-  run = level5.usb_runner(spec, SimpleNamespace(run=forward), None, 'native2')
+  run = level5.usb_runner(spec, SimpleNamespace(run=forward), None, 'native2', resettable=resettable)
   image = np.ones(spec.warped_shape, np.uint8)
   packed = np.ones(spec.packed_nelem, np.float32)
   for _ in range(5):

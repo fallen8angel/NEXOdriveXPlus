@@ -49,6 +49,7 @@ JETLINK_MIDDLE = False
 JETLINK_FUSED = False
 JETLINK_SOAK = False
 JETLINK_PANEL = False
+PARKED_REPLAY = None  # Only the separate Offroad replay worker supplies this adapter.
 SOAK_FRAMES = 6000
 INTAKE_MS = 14
 MIDDLE_SILENCE_MS = 41
@@ -2323,6 +2324,12 @@ def host(compare=False):
   with open(cache / 'nexo-engine-preparation.lock', 'rb', opener=open_lock) as lock:
     require(stat.S_ISREG(os.fstat(lock.fileno()).st_mode) and not Path(lock.name).is_symlink(), 'Invalid shared lock')
     take_research_lock(lock)
+    if PARKED_REPLAY is not None:
+      require(compare == NATIVE_USB and not JETLINK_PANEL and JETLINK_FUSED, 'Invalid replay mode')
+      usb_interface()
+      port = reverse_offroad()
+      PARKED_REPLAY.receive()
+      reverse_offroad(port)
     return watch(release, config, original, lock, compare)
 
 
@@ -3344,7 +3351,13 @@ RAW_SIZE = IMAGE_SIZE + 2096
 def usb_tag(secret, kind, seq, payload):
   import hmac
   import struct
-  return hmac.digest(secret, struct.pack('<II', kind, seq) + payload, 'sha256')
+  prefix = struct.pack('<II', kind, seq)
+  if len(payload) >= 256*1024:
+    # Match send_tagged without allocating another complete image on the host.
+    signer = hmac.new(secret, prefix, 'sha256')
+    signer.update(payload)
+    return signer.digest()
+  return hmac.digest(secret, prefix + payload, 'sha256')
 
 
 class PairedUSB:
@@ -4711,7 +4724,7 @@ def usb_controls(i, hidden, *, out=None):
   return packed
 
 
-def usb_runner(spec, session, gpu, key):
+def usb_runner(spec, session, gpu, key, *, resettable=False):
   """One fresh recurrent history. Keep raw UINT8 rings for the unmodified CPU model."""
   import numpy as np
   from jetlink.queues import PolicyQueues, RingQueue
@@ -4735,7 +4748,7 @@ def usb_runner(spec, session, gpu, key):
     validate_outputs(features, STAGE_SHAPES)
     args[tail_input(key)] = features[tap]
     return snapshot(session.run(args))
-  return panel_history(run, queue, spec) if JETLINK_PANEL else run
+  return panel_history(run, queue, spec) if JETLINK_PANEL or resettable else run
 
 
 def panel_history(run, queue, spec):
@@ -5163,6 +5176,19 @@ def home_verdict(report):
     if path == 'ncm_tcp':
       checks['opening'] = (valid_window_primes(usb.get('warmup', {}).get('window_primes'))
                            and report.get('prime_bytes_per_lane') == sum(HOME_PRIMES))
+  if report.get('parallel_qcom_requested') or 'parallel_qcom' in report:
+    q = report.get('parallel_qcom', {})
+    wake = usb.get('wake')
+    checks['parallel_clock'] = (type(wake) is dict and wake.get('clock') == 'absolute_timerfd'
+                                and all(type(wake.get(k)) is int and wake[k] == n for k, n in
+                                        (('samples', 9000), ('expirations', 9000), ('late_before_guard', 0))))
+    checks['parallel_qcom'] = (report.get('parallel_qcom_requested') is True and report.get('agnos_owner_required') is True
+                               and report.get('ai_path_measured') == 'ffs_bulk' and checks.get('ncm_during_bulk') is True
+                               and type(q) is dict and q.get('clean_exit') is True
+                               and all(type(q.get(k)) is int and q[k] == n for k, n in
+                                       (('frames', 9001), ('overlaps', 9001), ('different_values', 0)))
+                               and type(q.get('warmup_ns')) is int and q['warmup_ns'] > 0
+                               and all(type(q.get(k)) is int and 0 < q[k] <= 50_000_000 for k in ('peak_policy_ns', 'peak_wait_ns')))
   return dict(checks, passed=all(checks.values()))
 
 
@@ -6124,7 +6150,7 @@ class BoundCPU:
     return self.outputs
 
 
-def arm_chain(paths, *, folded=False, schedule=None, gpu=None):
+def arm_chain(paths, *, folded=False, schedule=None, gpu=None, late_vision=False):
   import numpy as np
   import onnxruntime as ort
   from types import SimpleNamespace
@@ -6186,22 +6212,26 @@ def arm_chain(paths, *, folded=False, schedule=None, gpu=None):
         continue
       if stage == 'armheads':
         threads, inter, spin = head_threads, head_inter, head_spin
-        if cached:
-          require(bound and isinstance(path, tuple) and len(path) == 2, 'Missing policy bindings')
-          graph, constants = path
-          if getattr(gpu, 'policy', None) is not None:
-            policy_run = policy_runner(gpu.policy, constants, create)
-            chain.append([])
-            continue
-          session, names, outputs = create(graph, threads, spin, inter=inter)
-          live = [name for name in names if name not in constants]
-          require(len(live) == 5 and names == live + list(constants) and len(constants) == 43, 'Changed policy inputs')
-          runner = BoundCPU(session)
-          for name, weight in constants.items():
-            runner.io.bind_cpu_input(name, weight)
-          bindings[session] = runner
-          chain.append([(session, live, outputs)])
+      use_vision = stage == 'armlate' and late_vision
+      if use_vision or (stage == 'armheads' and cached):
+        require(not use_vision or (gpu is None and not late and not late_base and threads == 6 and not spin),
+                'Unexpected bound late vision schedule')
+        require(bound and isinstance(path, tuple) and len(path) == 2, 'Missing policy bindings')
+        graph, constants = path
+        if getattr(gpu, 'policy', None) is not None:
+          policy_run = policy_runner(gpu.policy, constants, create)
+          chain.append([])
           continue
+        session, names, outputs = create(graph, threads, spin, inter=inter)
+        live = [name for name in names if name not in constants]
+        require(names == live + list(constants) and (len(live), len(constants)) == ((1, 8) if use_vision else (5, 43)),
+                'Changed bound inputs')
+        runner = BoundCPU(session)
+        for name, weight in constants.items():
+          runner.io.bind_cpu_input(name, weight)
+        bindings[session] = runner
+        chain.append([(session, live, outputs)])
+        continue
       if stage == 'armmid' and split:
         chain.append([create(part, n, middle_spin, outputs=2 if i % 2 == 0 else 1)
                       for i, (part, n) in enumerate(zip(path, (6, 2, 6, 2), strict=True))])
@@ -6711,8 +6741,8 @@ class PanelFrames:
 
 
 class BulkInputs:
-  """Comma only. Bind two packet destinations and wrap the fixed source, never cache an input frame."""
-  def __init__(self, planes):
+  """Bind packet destinations once. A shared slot belongs to one strictly serial request at a time."""
+  def __init__(self, planes, *, shared=None):
     import numpy as np
     require(planes.shape == (6, 128, 256) and planes.dtype == np.uint8, 'Invalid bulk fixture')
     horizontal = np.concatenate((planes, planes), axis=2)
@@ -6722,18 +6752,24 @@ class BulkInputs:
     self.views = tuple((horizontal[..., 256-x:512-x], vertical[:, x%128:x%128+128]) for x in range(256))
     self.controls = np.empty(524, np.float32)
     self.slots = []
-    for _ in range(2):
-      packet = memoryview(bytearray(RAW_SIZE))
+    for packet in ((shared,) if shared is not None else (memoryview(bytearray(RAW_SIZE)) for _ in range(2))):
+      require(not packet.readonly and packet.format == 'B' and packet.ndim == 1
+              and packet.c_contiguous and len(packet) == RAW_SIZE, 'Invalid bulk destination')
       pixels = packet[:IMAGE_SIZE]
       a, b = np.frombuffer(pixels, np.uint8).reshape(2, 6, 128, 256)
       self.slots.append((a, b, packet[IMAGE_SIZE:], pixels.toreadonly(), packet.toreadonly()))
 
-  def fill(self, i, hidden):
-    a, b, state, pixels, packet = self.slots[i % 2]
+  def fill_image(self, i):
+    a, b = self.slots[i % len(self.slots)][:2]
     left, right = self.views[i % 256]
-    # Fill both views and all recurrent bytes after this slot's fresh Offroad check.
     a[:] = left
     b[:] = right
+
+  def fill(self, i, hidden, *, prepared=False):
+    if not prepared:
+      self.fill_image(i)
+    _, _, state, pixels, packet = self.slots[i % len(self.slots)]
+    # Feedback is never prepared in advance, even for an immutable fixture.
     state[:] = bridge_state(usb_controls(i, hidden, out=self.controls))
     return pixels, packet
 
@@ -7004,9 +7040,22 @@ def bulk_ffs(reader, writer):
       return self.read_chunk
 
     def _read_into(self, dest, timeout):
+      start = time.perf_counter_ns()
+      self.read_progress = (self.read_calls, self.read_bytes, self.readv_ns, start)
       n = os.readv(reader, [dest])
+      done = time.perf_counter_ns()
+      if self.read_calls == 0:
+        self.first_read_ns = done
+      self.read_calls += 1
+      self.readv_ns += done-start
+      self.read_bytes += n
+      self.read_progress = (self.read_calls, self.read_bytes, self.readv_ns, None)
       require(n > 0, 'Bulk disconnected')
       return n
+
+    def recv(self, timeout=None):
+      self.first_read_ns = self.read_calls = self.readv_ns = self.read_bytes = 0
+      return super().recv(timeout)
 
     def _write(self, bufs):
       if self.frame_until is not None:
@@ -7066,6 +7115,16 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
       with opener(ids) as stream, ExitStack() as scope:
         fd = home_reply_fd(scope)
 
+        def read_status():
+          # A single immutable snapshot. Never read or close the fd from the controller.
+          sample = getattr(stream, 'read_progress', None)
+          if sample and roundtrip.stage == 'read':
+            calls, size, elapsed, pending = sample
+            return dict(completed_calls=calls, received_bytes=size, completed_readv_ns=elapsed,
+                        pending_readv_ns=time.perf_counter_ns()-pending if pending is not None else None)
+
+        roundtrip.read_status = read_status
+
         def progress(stage, started):
           # A timeout between frames belongs to the new slot, not the last reply.
           roundtrip.started_ns = started
@@ -7077,7 +7136,7 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           progress('dispatch', entered)
           require(not stop.is_set() and entered < deadline, 'Abandoned bulk session')
           deadline = until
-          transfer.stage = roundtrip.stage = 'write'
+          progress('write', entered)
           write_queue = home_runqueue_ns(fd) if fd is not None else None
           write_cpu = time.thread_time_ns()
           if hasattr(stream, 'frame_until'):
@@ -7089,20 +7148,23 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           read_queue = home_runqueue_ns(fd) if fd is not None else None
           transfer.after_write_ns = 0
           if after_write is not None:
-            transfer.stage = roundtrip.stage = 'image_digest'
+            progress('image_digest', written)
             require(not stop.is_set(), 'Abandoned bulk session')
             bulk_remaining(until)
             after_write()
             transfer.after_write_ns = time.perf_counter_ns()-written
           require(not stop.is_set(), 'Abandoned bulk session')
           timeout = bulk_remaining(until)
-          transfer.stage = roundtrip.stage = 'read'
+          if hasattr(stream, 'read_progress'):
+            stream.read_progress = None
+          progress('read', time.perf_counter_ns())
           reply = usb_receive(stream, secret, Msg.INFER_RESP, seq, 5164, timeout=timeout)
           received = time.perf_counter_ns()
+          transfer.read_parts = (stream.read_calls, stream.readv_ns, received-stream.first_read_ns) if getattr(stream, 'read_calls', 0) else None
           finish_cpu = time.thread_time_ns()
           finish_queue = home_runqueue_ns(fd) if fd is not None else None
           bulk_remaining(until)
-          transfer.stage = roundtrip.stage = 'verify'
+          progress('verify', received)
           transfer.timing = (entered, written, received, write_cpu, read_cpu, finish_cpu, write_queue, read_queue, finish_queue)
           return reply
 
@@ -7227,6 +7289,27 @@ def valid_bulk_hello(usb, interface):
           and 0 < hello['elapsed_ns'] <= OUTAGE_MS*1_000_000)
 
 
+def bulk_request(stream, secret, seq):
+  """One known-size request after the challenge. Never prefetch a second message or a digest."""
+  from openpilot.selfdrive.modeld.jetlink import protocol as wire
+  deadline = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+  size = wire.HEADER_SIZE+32+RAW_SIZE
+  size += -size % wire.GADGET_TX_ALIGN
+  require(size == 409600 and stream.rx_align == wire.GADGET_TX_ALIGN and stream.packet_size == 1024
+          and stream.read_chunk == 262144 and stream.rx.available == 0, 'Unexpected bulk receive layout')
+  # Use Jetlink's bounded RxBuffer and its partial-read handling. The first
+  # libusb transfer can now include payload instead of requesting just 1 KiB.
+  stream._fill(size, bulk_remaining(deadline))
+  # Reject a corrupt length before recv() can request another transfer.
+  header = stream.rx.view[stream.rx.start:stream.rx.start+wire.HEADER_SIZE]
+  require(stream.rx.available == size and header == wire.pack_header(wire.Msg.INFER_REQ, seq, RAW_SIZE+32),
+          'Invalid bulk request header')
+  raw = usb_receive(stream, secret, wire.Msg.INFER_REQ, seq, RAW_SIZE, timeout=bulk_remaining(deadline))
+  bulk_remaining(deadline)
+  require(len(raw) == RAW_SIZE and stream.rx.available == 0, 'Invalid bulk length')
+  return raw
+
+
 def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, samples, panel, panel_scope, records, stream):
   """NCM setup only. All resets, recurrent images, controls and results travel on bulk."""
   import numpy as np
@@ -7243,18 +7326,19 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
   for i in range(-PANEL_WARMUPS, count+1):
     panel.check()
     seq = i + PANEL_WARMUPS + 1
-    raw = usb_receive(stream, secret, Msg.INFER_REQ, seq, RAW_SIZE, timeout=OUTAGE_MS*.001)
+    # Only the independent synthetic reference can be prepared while the
+    # sender is idle. Check the received bytes and feedback before running.
+    reference = frames[i] if i >= 0 else None
+    raw = bulk_request(stream, secret, seq)
     arrived = time.perf_counter_ns()
-    require(len(raw) == RAW_SIZE, 'Invalid bulk length')
     if i < 0:
       require(raw == warm, 'Invalid bulk warm-up')
       run.reset()
       controls = zero
     else:
-      require(raw.startswith(frames[i]), f'Bulk photo drift at {i}')
+      require(raw.startswith(reference), f'Bulk photo drift at {i}')
       controls = usb_controls(i, hidden)
       require(raw[IMAGE_SIZE:] == bridge_state(controls), f'Bulk feedback drift at {i}')
-      images.update(memoryview(raw)[:IMAGE_SIZE])
     actual = run(np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(spec.warped_shape), controls)
     if i >= 0:
       require(actual.tobytes() == expected[i].tobytes(), f'Jetson original output drift at frame {i}')
@@ -7272,6 +7356,9 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
       run = observe_cpu(run, samples)
     if i >= 0:
       durations.append(service*1e-6)
+      # The immutable received input is already authenticated and compared.
+      # Overlap its cumulative digest with the return path, including frame 9000.
+      images.update(memoryview(raw)[:IMAGE_SIZE])
       if i == 0:
         panel.start = time.monotonic_ns()
       if i == count:
@@ -7291,14 +7378,67 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
   return outputs
 
 
-def bulk_stream(control, secret, planes, check, reference, journal):
+@contextmanager
+def bulk_clock(enabled, period):
+  """Arm one absolute periodic wake for the detached parallel sender. No priority or system timer changes."""
+  if not enabled:
+    yield None
+    return
+  import ctypes
+  # Comma 4 uses 64-bit Linux and Python 3.12 (before os.timerfd_create).
+  libc = ctypes.CDLL(None, use_errno=True)
+  require(sys.platform == 'linux' and ctypes.sizeof(ctypes.c_long) == 8
+          and time.get_clock_info('perf_counter').implementation == 'clock_gettime(CLOCK_MONOTONIC)',
+          'Bulk cadence needs a monotonic clock')
+  create, settime = libc.timerfd_create, libc.timerfd_settime
+  create.argtypes = [ctypes.c_int, ctypes.c_int]
+  settime.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+  require(0 < period <= 50_000_000, 'Invalid bulk clock period')
+  fd = create(time.CLOCK_MONOTONIC, os.O_CLOEXEC)
+  if fd < 0:
+    raise OSError(ctypes.get_errno(), 'Bulk timer unavailable')
+  tick = None
+  def wait(target):
+    nonlocal tick
+    require(target <= time.perf_counter_ns()+period, 'Bulk release too far ahead')
+    if tick is None:
+      # struct itimerspec = interval, initial expiration. TFD_TIMER_ABSTIME = 1.
+      spec = (ctypes.c_long * 4)(*divmod(period, 10**9), *divmod(target, 10**9))
+      if settime(fd, 1, ctypes.byref(spec), None) != 0:
+        raise OSError(ctypes.get_errno(), 'Bulk timer arm failed')
+      tick = target-period
+    require(tick < target and (target-tick) % period == 0, 'Bulk release sequence changed')
+    until = target+OUTAGE_MS*1_000_000
+    expirations = 0
+    while tick < target:
+      # A single blocking read consumes the tick without a second wake-up
+      # through select. bulk_io independently enforces the idle deadline.
+      bulk_remaining(until)
+      raw = os.read(fd, 8)
+      bulk_remaining(until)
+      n = int.from_bytes(raw, sys.byteorder)
+      require(len(raw) == 8 and n > 0, 'Invalid Bulk timer receipt')
+      tick += n*period
+      expirations += n
+    require(target <= tick <= time.perf_counter_ns(), 'Early Bulk wake')
+    return expirations
+  try:
+    yield wait
+  finally:
+    os.close(fd)
+
+
+def bulk_stream(control, secret, planes, check, reference, journal, *, shadow=None):
   import numpy as np
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   count = usb_count(True, soak=True)
   require(len(reference) == count+1, 'Missing bulk references')
   zero = np.zeros(524, np.float32)
   warm = bytes(IMAGE_SIZE) + bridge_state(zero)
-  inputs = BulkInputs(planes)
+  if shadow is None:
+    inputs = BulkInputs(planes)
+  else:
+    shadow.prepare(planes)
   images, results = hashlib.sha256(), hashlib.sha256()
   resets = []
   period = 50_000_000
@@ -7307,6 +7447,10 @@ def bulk_stream(control, secret, planes, check, reference, journal):
   require(usb_receive(control, secret, Msg.HELLO_RESP, 0, 6, timeout=2) == b'bulk-1', 'Missing bulk ready')
 
   def replay(exchange, queue_fd):
+    with bulk_clock(shadow is not None, period) as wait:
+      return timed_replay(exchange, queue_fd, wait)
+
+  def timed_replay(exchange, queue_fd, wait):
     hidden = zero[12:]
     request_sample = getattr(check, 'request_sample', None)
     worker = home_sender_status()
@@ -7324,19 +7468,55 @@ def bulk_stream(control, secret, planes, check, reference, journal):
 
     first = worst = None
     missed = skipped = slow = 0
+    wake = dict(clock='absolute_timerfd' if wait else 'sleep', samples=0, late_before_guard=0,
+                queue_samples=0, max_queue_ns=0, expirations=0, worst=None)
+    journal['wake'] = wake
+    staging = journal['fixture_staging'] = dict(frames=0, max_ns=0, over_release=0)
     for i in range(-PANEL_WARMUPS, count+1):
       seq = i + PANEL_WARMUPS + 1
+      journal.update(phase='bulk', frame=i, completed=max(0, i), matched=max(0, i), misses=missed, skipped=skipped,
+                     wake_ns=None, guard_ns=None, pack_ns=None, pack_cpu_ns=None)
+      wait_queue = None
       if i <= 0:
         wait_entry = released = time.perf_counter_ns()
       else:
-        # No intermediate wake-up. Keep the original absolute release and count
-        # the entire oversleep against this frame, even after a skipped slot.
+        # Never move the release forward to the wake time, even on overrun.
+        if shadow is not None and released-time.perf_counter_ns() >= 2_000_000:
+          # Only for a detached synthetic replay, after the previous reply
+          # matched. Reserve the same slot, and still check again at release.
+          begun = time.perf_counter_ns()
+          exchange.progress('fixture', begun)
+          check()
+          shadow.stage_image(i)
+          ready = time.perf_counter_ns()
+          staging['frames'] += 1
+          staging['max_ns'] = max(staging['max_ns'], ready-begun)
+          staging['over_release'] += int(ready > released)
+        wait_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
         wait_entry = time.perf_counter_ns()
         exchange.progress('wait', wait_entry)
-        home_wait(released)
+        if wait is None:
+          home_wait(released)
+        else:
+          wake['expirations'] += wait(released)
       awake = time.perf_counter_ns()
+      until = released + OUTAGE_MS*1_000_000
+      journal['wake_ns'] = awake-released
+      bulk_remaining(until)
       exchange.progress('guard', awake)
       guard_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
+      if i > 0:
+        delay = awake-released
+        queue = None
+        if wait_queue is not None and guard_queue is not None and guard_queue >= wait_queue:
+          queue = guard_queue-wait_queue
+          wake['queue_samples'] += 1
+          wake['max_queue_ns'] = max(wake['max_queue_ns'], queue)
+        wake['samples'] += 1
+        wake['late_before_guard'] += int(delay >= period)
+        if wake['worst'] is None or delay > wake['worst']['wake_ns']:
+          wake['worst'] = dict(frame=i, wake_ns=delay, entry_late_ns=max(0, wait_entry-released),
+                               resume_late_ns=awake-max(wait_entry, released), wait_queue_ns=queue)
       cpu = time.thread_time_ns()
       check()
       guard_cpu = time.thread_time_ns()-cpu
@@ -7344,16 +7524,17 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       exchange.progress('pack', checked)
       pack_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       cpu = time.thread_time_ns()
-      until = released + OUTAGE_MS*1_000_000
-      journal.update(phase='bulk', frame=i, completed=max(0, i), matched=max(0, i), misses=missed, skipped=skipped,
-                     wake_ns=awake-released, guard_ns=checked-awake)
+      journal['guard_ns'] = checked-awake
+      bulk_remaining(until)
       if i >= 0:
-        image, packet = inputs.fill(i, hidden)
+        image, packet = inputs.fill(i, hidden) if shadow is None else shadow.submit(i, hidden, until)
       else:
         packet = warm
       pack_cpu = time.thread_time_ns()-cpu
       send_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       sent = time.perf_counter_ns()
+      journal['pack_ns'] = sent-checked
+      journal['pack_cpu_ns'] = pack_cpu
       try:
         reply = exchange(seq, packet, until, after_write if i >= 0 else None)
       except Exception:
@@ -7369,6 +7550,11 @@ def bulk_stream(control, secret, planes, check, reference, journal):
         bulk_remaining(until)
         continue
       require(home_output_token(i, raw) == reference[i], f'Original output drift at frame {i}')
+      if shadow is not None:
+        # The independent local output, comparison and any wait count against this same frame.
+        exchange.progress('qcom_compare', time.perf_counter_ns())
+        shadow.compare(values, exchange.timing)
+        exchange.progress('verify', time.perf_counter_ns())
       results.update(raw)
       if i == min(6000, count):
         prefix = results.hexdigest()
@@ -7390,6 +7576,8 @@ def bulk_stream(control, secret, planes, check, reference, journal):
                    guard_cpu_ns=guard_cpu, pack_cpu_ns=pack_cpu,
                    write_cpu_ns=read_cpu-write_cpu, read_cpu_ns=finish_cpu-read_cpu,
                    exchange_ns=end-sent, service_ns=service, total_ns=total)
+        if exchange.read_parts is not None:
+          rec['read_calls'], rec['readv_ns'], rec['after_first_read_ns'] = exchange.read_parts
         if exchange.write_parts is not None:
           rec['auth_ns'], rec['writev_ns'] = exchange.write_parts
         if None not in (guard_queue, pack_queue, send_queue) and guard_queue <= pack_queue <= send_queue:
@@ -7413,7 +7601,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
         print(f'NEXO Bulk {i}/{count} misses={missed} skipped={skipped}', file=sys.stderr, flush=True)
     journal.update(phase='bulk_digest', completed=count+1, matched=count+1, misses=missed, skipped=skipped)
     require(exchange(seq+1, results.digest(), end+OUTAGE_MS*1_000_000) == images.digest(), 'Unconfirmed bulk images')
-    return dict(transport='ffs_bulk', frames=count+1, endpoint_worker=worker,
+    return dict(transport='ffs_bulk', frames=count+1, endpoint_worker=worker, wake=wake, fixture_staging=staging,
                 first_ms=first['total_ns']*1e-6, first_missed=first['total_ns'] > period,
                 misses=missed, skipped=skipped, service_over_50ms=slow, steady_elapsed_s=(end-started)*1e-9,
                 steady_slot_hz=round(20*count/(count+skipped), 4), worst_ms=dict(total=worst['total_ns']*1e-6),
@@ -7424,9 +7612,11 @@ def bulk_stream(control, secret, planes, check, reference, journal):
   with bulk_io(HOME_BULK, secret) as exchange:
     try:
       result = exchange.run(replay, until)
-    except TimeoutError:
+    except Exception:
       # A wedged syscall cannot update its own journal before the watchdog fires.
-      journal.update(io_stage=exchange.stage, exchange_ns=time.perf_counter_ns()-exchange.started_ns)
+      journal.update(io_stage=exchange.stage, stage_elapsed_ns=time.perf_counter_ns()-exchange.started_ns)
+      if exchange.stage == 'read' and (status := exchange.read_status()):
+        journal['read_progress'] = status
       raise
   check()
   return result
@@ -7442,6 +7632,27 @@ def verify_bulk(row, data, control, count):
     require(digest == control[name] == data[source] and isinstance(digest, str) and len(digest) == 64
             and all(c in '0123456789abcdef' for c in digest), 'Changed bulk digest')
   first, worst = data['trace']['first'], data['trace']['worst']
+  if 'fixture_staging' in data:
+    stage = data['fixture_staging']
+    require(all(type(stage[k]) is int and stage[k] >= 0 for k in ('frames', 'over_release', 'max_ns'))
+            and stage['over_release'] <= stage['frames'] <= count
+            and bool(stage['frames']) == bool(stage['max_ns'])
+            and (not stage['frames'] or data.get('wake', {}).get('clock') == 'absolute_timerfd'),
+            'Invalid bulk preparation evidence')
+  if 'wake' in data:
+    wake = data['wake']
+    peak = wake['worst']
+    require(all(type(wake[k]) is int and wake[k] >= 0 for k in
+                ('samples', 'late_before_guard', 'queue_samples', 'max_queue_ns', 'expirations'))
+            and wake['samples'] == count and wake['queue_samples'] <= count and wake['late_before_guard'] <= data['misses']
+            and ((wake['clock'] == 'absolute_timerfd' and count <= wake['expirations'] <= count+data['skipped'])
+                 or (wake['clock'] == 'sleep' and wake['expirations'] == 0))
+            and all(type(peak[k]) is int and peak[k] >= 0 for k in ('frame', 'wake_ns', 'entry_late_ns', 'resume_late_ns'))
+            and 1 <= peak['frame'] <= count and peak['wake_ns'] == peak['entry_late_ns']+peak['resume_late_ns']
+            and worst['wake_ns'] <= peak['wake_ns'] <= worst['total_ns']
+            and bool(wake['late_before_guard']) == (peak['wake_ns'] >= 50_000_000)
+            and (peak['wait_queue_ns'] is None or (type(peak['wait_queue_ns']) is int and wake['queue_samples'] > 0
+                 and 0 <= peak['wait_queue_ns'] <= wake['max_queue_ns'])), 'Invalid bulk wake evidence')
   for rec in (first, worst):
     require(all(type(v) is int and v >= 0 for v in rec.values()) and 0 < rec['service_ns'] <= rec['exchange_ns']
             and rec['total_ns'] == sum(rec[k] for k in ('wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns'))
@@ -7449,6 +7660,10 @@ def verify_bulk(row, data, control, count):
     if 'auth_ns' in rec or 'writev_ns' in rec:
       require('auth_ns' in rec and 'writev_ns' in rec and rec['auth_ns']+rec['writev_ns'] <= rec.get('write_ns', -1),
               'Invalid bulk send timing')
+    if any(k in rec for k in ('read_calls', 'readv_ns', 'after_first_read_ns')):
+      require(1 <= rec.get('read_calls', 0) <= 5228
+              and 0 <= rec.get('readv_ns', -1) <= rec.get('read_ns', -1)-rec.get('post_write_ns', 0)
+              and 0 <= rec.get('after_first_read_ns', -1) <= rec['read_ns'], 'Invalid bulk receive timing')
     if 'post_write_ns' in rec:
       require(rec['post_write_ns'] <= rec['read_ns'], 'Invalid bulk post-write timing')
     if 'verify_ns' in rec:
@@ -8355,7 +8570,7 @@ def gadget_delta(before, after):
           for k in ('tx_dropped', 'rx_dropped', 'tx_errors', 'rx_errors', 'tx_pkts_rcvd', 'tx_throttle')}
 
 
-def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=False, spaced=False, native=False, folded=False,
+def usb_exchange(peer, planes, timeout, *, shadow=None, balanced=False, bridge=False, paired=False, spaced=False, native=False, folded=False,
                  tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
   from contextlib import ExitStack
   paths = SPACED_PATHS if spaced else PAIRED_PATHS if paired else BRIDGE_PATHS if bridge else BALANCED_PATHS if balanced else USB_PATHS
@@ -8510,12 +8725,13 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           if HOME_HUD and HOME_BULK:
             require(hello is not None, 'Missing bulk challenge')
             journal['bulk_hello'] = hello
+            require(shadow is None or 'agnos_owner' in hello, 'Parallel QCOM requires monitored AGNOS Bulk')
             if 'agnos_owner' in hello:
               evidence = journal['ncm_monitor'] = {}
               # Start the monitor before the temporary sender boost so the
               # background reader does not inherit the frame worker's nice.
               with home_bulk_monitor(hello['agnos_owner'], frame_check, evidence) as monitored, home_sender_window(journal['comma_sender']):
-                timings[key] = bulk_stream(links[0], secret, planes, monitored, reference, journal)
+                timings[key] = bulk_stream(links[0], secret, planes, monitored, reference, journal, shadow=shadow)
               timings[key]['ncm_monitor'] = evidence
             else:
               with home_sender_window(journal['comma_sender']):
@@ -9054,18 +9270,27 @@ def vision_variant(data, index, mode, add):
   return raw
 
 
-def vision_cubes(data):
+def vision_cubes(data, *, parked=False):
   """Only rewrite pinned FP16 -> FP32 -> Pow(x, 3) sites. A binary16 square fits exactly in binary32."""
   import onnx
-  pins = {
-    VISION_PINS[0, 'u8', False]: (2, '857ffba3759e3dcb816d52e0e3061f5c4faa31b89a712322d6a8567f52c7f933'),
-    ARM_RESIDUAL[0]: (1, '6a8493b6547456a5da791be3f09e0f2482b498f5a6ea4636b0c58ac2aa28f5ac'),
-    ARM_RESIDUAL[1]: (1, '378115991f5b60e3b7ac1ebd8be0f0d8f332ec37de2dbd33730c71163d2cc7ad'),
-    ARM_RESIDUAL[3]: (1, 'd79300110c02e418efb3a6b4796ba2f9fa40a8a57ef28f3cf20f9894cf11b39c'),
-    FOLDED_PARTS[2][1]: (10, '2fb40d63f4649725655b2bdcfb93b3008112e1d5c60fc4069bfabbdbcbbe3215'),
-    ARM_LATE[0]: (7, '5247407b87eb04623bc02858f11ccfe2c09e4000f0e40871a4ec4fa7935dec56'),
-    ARM_LATE[1]: (3, '76fa84da16b4aa5a1924627e446a54cc25b22c0d0404588a1997b3e7c09e9c6b'),
-  }
+  if parked:
+    # The parked CPU export has all three vision stages intact. The
+    # late graph has already passed the eight-constant I/O binding pin.
+    pins = {
+      '5e016579f730febb459e2efe92f745343b9c5b877b41126a3c2cb9ea54583e8d': (2, 'b3d29e95d258bc3d4f84ab923eac1cb9871a9bfed04e7f47d3a8867d2ff1579e'),
+      '1ac33028ec99705f47bdc668d9d4a6be460fbf9d242277a1657207a7b5f8ad80': (3, 'c20665bf0215cd909674c2acb38c3b56156fe7f3884b1b10897bcf23c9d8f7d4'),
+      '466d44ca072de831b82b550c31d54a21faf6990853a4b2deb59b0b290625e9ee': (10, 'fdd2f04bbb2d06f0053cdf4e496971834e26f1002e631e3ea228839e4958dc46'),
+    }
+  else:
+    pins = {
+      VISION_PINS[0, 'u8', False]: (2, '857ffba3759e3dcb816d52e0e3061f5c4faa31b89a712322d6a8567f52c7f933'),
+      ARM_RESIDUAL[0]: (1, '6a8493b6547456a5da791be3f09e0f2482b498f5a6ea4636b0c58ac2aa28f5ac'),
+      ARM_RESIDUAL[1]: (1, '378115991f5b60e3b7ac1ebd8be0f0d8f332ec37de2dbd33730c71163d2cc7ad'),
+      ARM_RESIDUAL[3]: (1, 'd79300110c02e418efb3a6b4796ba2f9fa40a8a57ef28f3cf20f9894cf11b39c'),
+      FOLDED_PARTS[2][1]: (10, '2fb40d63f4649725655b2bdcfb93b3008112e1d5c60fc4069bfabbdbcbbe3215'),
+      ARM_LATE[0]: (7, '5247407b87eb04623bc02858f11ccfe2c09e4000f0e40871a4ec4fa7935dec56'),
+      ARM_LATE[1]: (3, '76fa84da16b4aa5a1924627e446a54cc25b22c0d0404588a1997b3e7c09e9c6b'),
+    }
   digest = hashlib.sha256(data).hexdigest()
   require(digest in pins, 'Unexpected cube source')
   expected, pin = pins[digest]
@@ -9074,7 +9299,8 @@ def vision_cubes(data):
   init = {v.name: v for v in g.initializer}
   casts = {n.output[0] for n in g.node if n.op_type == 'Cast' and next(a.i for a in n.attribute if a.name == 'to') == onnx.TensorProto.FLOAT}
   # These two casts occur at the end of the preceding pinned middle fragments.
-  casts.update(('InsertedPrecisionFreeCast_vision/conv2d_15', 'InsertedPrecisionFreeCast_vision/conv2d_19'))
+  if not parked:
+    casts.update(('InsertedPrecisionFreeCast_vision/conv2d_15', 'InsertedPrecisionFreeCast_vision/conv2d_19'))
   count = 0
   for node in list(g.node):
     if node.op_type != 'Pow' or node.input[0] not in casts:
@@ -9137,11 +9363,15 @@ def policy_tail(data, rows):
   return result
 
 
-def policy_bindings(data):
+def policy_bindings(data, *, late_vision=False):
   """Feed immutable large casts once via I/O binding, not initializers that change ARM prepacking."""
   import numpy as np
   import onnx
-  require(hashlib.sha256(data).hexdigest() == ARM_CHAIN[3][2], 'Unexpected policy source')
+  # The pinned CPU export also has eight large, single-use FP16 casts
+  # before late vision convolutions. Never fold them into ORT initializers.
+  stage, count, size, pin = ((2, 8, 11010048, '466d44ca072de831b82b550c31d54a21faf6990853a4b2deb59b0b290625e9ee')
+                             if late_vision else (3, 43, 92649472, BOUND_POLICY_SHA))
+  require(hashlib.sha256(data).hexdigest() == ARM_CHAIN[stage][2], 'Unexpected policy source')
   model = onnx.load_from_string(data)
   g = model.graph
   weights = {v.name: v for v in g.initializer}
@@ -9161,10 +9391,10 @@ def policy_bindings(data):
     g.input.append(onnx.helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, list(weight.dims)))
     g.node.remove(node)
     g.initializer.remove(weight)
-  require(len(constants) == 43 and sum(v.nbytes for v in constants.values()) == 92649472, 'Invalid policy storage')
+  require(len(constants) == count and sum(v.nbytes for v in constants.values()) == size, 'Invalid policy storage')
   onnx.checker.check_model(model, full_check=True)
   blob = model.SerializeToString()
-  require(hashlib.sha256(blob).hexdigest() == BOUND_POLICY_SHA,
+  require(hashlib.sha256(blob).hexdigest() == pin,
           'Changed policy graph')
   return blob, constants
 
@@ -11215,7 +11445,7 @@ def recovery_step(link, secret, seq, state, local):
   require(link is not None, 'No fresh replay connection')
   try:
     # Fault injection only. Stop waiting after one missed slot in the home exercise.
-    data = usb_receive(link, secret, Msg.INFER_RESP, seq, 5164, timeout=.05 if HOME_HUD else .15)
+    data = usb_receive(link, secret, Msg.INFER_RESP, seq, 5164, timeout=.05 if state.get('parked') or HOME_HUD else .15)
     bridge_values(data)
   except (LinkError, ValueError) as exc:
     link.close()
@@ -11249,7 +11479,7 @@ def recovery_replay(spec, frames, expected, reference):
   return replay
 
 
-def panel_recovery(expected, replay):
+def panel_recovery(expected, replay, *, parked=False):
   """Use isolated Jetson sockets and the already open original ORT session, never a vehicle publisher."""
   import socket
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
@@ -11257,18 +11487,19 @@ def panel_recovery(expected, replay):
   from openpilot.tools.jetson.transport.base import LinkError
   faults = {'late': 'timeout', 'closed': 'disconnect', 'stale': 'Invalid bench sequence or length',
             'short': 'Invalid bridge reply', 'nan': 'Invalid bridge values', 'auth': 'Invalid bench authentication'}
+  prepared, short_wait = parked or JETLINK_RENDERER, parked or HOME_HUD
   timings = {}
   digest = hashlib.sha256()
   require(len(expected) >= 3, 'Missing recovery inputs')
   first, current, following = [v.tobytes() for v in expected[:3]]
   require(len({first, current, following}) == 3, 'Indistinguishable recovery inputs')
   attempts, quarantine = {}, {}
-  if JETLINK_RENDERER:
+  if prepared:
     faults['late237'] = 'timeout'
   for case, reason in faults.items():
-    if JETLINK_RENDERER:
+    if prepared:
       require(replay(0, True).tobytes() == first, 'Recovery warm state drift')
-    state = dict(active=False, fault=False, next_join=0.)
+    state = dict(active=False, fault=False, next_join=0., parked=parked)
     secret = os.urandom(32)
     left, right = socket.socketpair()
     with left, right:
@@ -11290,11 +11521,11 @@ def panel_recovery(expected, replay):
       calls = []
       def fallback(seq, reset, state=state, left=left, calls=calls, case=case, started=started):
         require(state['fault'] and not state['active'] and left.fileno() == -1, 'Unsafe recovery order')
-        if HOME_HUD and seq == 2:
+        if short_wait and seq == 2:
           quarantine[case] = round((time.monotonic()-started)*1000, 6)
         calls.append((seq, reset))
-        return replay(seq-1, reset and not JETLINK_RENDERER).tobytes()
-      if JETLINK_RENDERER and delay:
+        return replay(seq-1, reset and not prepared).tobytes()
+      if prepared and delay:
         from concurrent.futures import ThreadPoolExecutor
         def deliver(at=started+delay, peer=peer, secret=secret, packet=packet, origin=started):
           time.sleep(max(0., at-time.monotonic()))
@@ -11318,7 +11549,7 @@ def panel_recovery(expected, replay):
               'Recovery cooldown or feedback drift')
       digest.update(result)
       timings[case] = round((finished-started)*1e3, 6)
-      if case == 'late' and not JETLINK_RENDERER:
+      if case == 'late' and not prepared:
         # Keep the original cold-start replay for comparison.
         time.sleep(max(0., started+delay-time.monotonic()))
         try:
@@ -11328,7 +11559,7 @@ def panel_recovery(expected, replay):
         else:
           raise ValueError('Expired response accepted')
   extra = {}
-  if JETLINK_RENDERER:
+  if prepared:
     # A fresh authenticated connection after the full cooldown, never the delayed socket.
     time.sleep(max(0., state['next_join']-time.monotonic()))
     secret = os.urandom(32)
@@ -11339,21 +11570,22 @@ def panel_recovery(expected, replay):
       usb_send(peer, secret, Msg.INFER_RESP, 4, bridge_reply(expected[3], 1, 0))
       require(recovery_step(client, secret, 4, state, None) == expected[3].tobytes() and state['active'], 'Fresh recovery link failed')
       extra.update(attempt_ms=attempts, prepared_cpu=True, rejoin_frame=3, rejoin_sha256=hashlib.sha256(expected[3].tobytes()).hexdigest())
-  if HOME_HUD:
+  if short_wait:
     # Split the measured wall time at socket quarantine, never subtract it from acceptance.
     extra.update(quarantine_ms=quarantine, recompute_ms={k: round(v-quarantine[k], 6) for k, v in timings.items()})
-  return dict(scope='jetson_cpu_socketpair', deadline_ms=50 if HOME_HUD else 150, cooldown_ms=5000, delayed_ms=700, **extra,
+  return dict(scope='jetson_cpu_socketpair', deadline_ms=50 if short_wait else 150, cooldown_ms=5000, delayed_ms=700, **extra,
               elapsed_ms=timings, same_frame_sha256=digest.hexdigest(), vehicle_fallback_verified=False)
 
 
-def verify_recovery(row, reference):
-  deadline = 50 if HOME_HUD else 150
+def verify_recovery(row, reference, *, parked=False):
+  prepared, short_wait = parked or JETLINK_RENDERER, parked or HOME_HUD
+  deadline = 50 if short_wait else 150
   require(isinstance(row, dict) and row.get('scope') == 'jetson_cpu_socketpair'
           and row.get('vehicle_fallback_verified') is False and row.get('deadline_ms') == deadline
           and row.get('cooldown_ms') == 5000 and row.get('delayed_ms') == 700, 'Invalid recovery scope')
   times = row.get('elapsed_ms')
   cases = {'late', 'closed', 'stale', 'short', 'nan', 'auth'}
-  if JETLINK_RENDERER:
+  if prepared:
     cases.add('late237')
     delays = row.get('attempt_ms')
     require(isinstance(delays, dict) and set(delays) == {'late', 'late237'}
@@ -11361,12 +11593,12 @@ def verify_recovery(row, reference):
             'Invalid recovery delays')
     require(len(reference) >= 4 and row.get('prepared_cpu') is True and row.get('rejoin_frame') == 3
             and row.get('rejoin_sha256') == hashlib.sha256(reference[3]).hexdigest(), 'Invalid recovery rejoin')
-  require(isinstance(times, dict) and set(times) == cases and (not JETLINK_RENDERER or (valid_peak(times['late237']) and times['late237'] >= deadline))
+  require(isinstance(times, dict) and set(times) == cases and (not prepared or (valid_peak(times['late237']) and times['late237'] >= deadline))
           and all(valid_peak(v) and 0 < v < 5000 for v in times.values()) and times['late'] >= deadline,
           'Invalid recovery times')
   require(len(reference) >= 3 and len(reference[1]) == 5152
           and row.get('same_frame_sha256') == hashlib.sha256(reference[1]*len(times)).hexdigest(), 'Recovery reference drift')
-  if HOME_HUD:
+  if short_wait:
     wait, cpu = row.get('quarantine_ms'), row.get('recompute_ms')
     require(isinstance(wait, dict) and isinstance(cpu, dict) and set(wait) == set(cpu) == cases
             and all(valid_peak(wait[k]) and valid_peak(cpu[k]) and abs(wait[k]+cpu[k]-times[k]) <= .000002
@@ -11452,7 +11684,10 @@ def native_usb_trial(release, progress):
         for name in IMAGES:
           feeds[name] = feeds[name].astype(np.uint8)
         return snapshot(ref.run(feeds))
-      if JETLINK_PANEL:
+      if PARKED_REPLAY is not None:
+        require(tuned and not JETLINK_PANEL and JETLINK_FUSED, 'Invalid parked trial')
+        frames, expected = PARKED_REPLAY.reference(spec, reference, queue.reset, usb_controls, inject=panel_recovery)
+      elif JETLINK_PANEL:
         expected, records[NATIVE_PATHS[0]], frames = panel_cpu_trial(spec, reference, progress)
       else:
         expected = exchange(NATIVE_PATHS[0], reference)
@@ -11529,6 +11764,9 @@ def native_usb_trial(release, progress):
         if JETLINK_POLICY:
           require(gpu.policy.checked == 2*24*26, 'Missing GPU policy controls')
           gpu.policy.times.clear()
+      if PARKED_REPLAY is not None:
+        progress['phase'] = 'parked_replay'
+        return PARKED_REPLAY.measure(spec, run, gpu, screen, progress_fd=USB_READY)
       candidate = exchange(key, run, announcement, panel, session, samples_cpu if tuned else None)
       del run
       tested = records[key]
@@ -11669,7 +11907,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
         helper += '\ntry:\n  send_ai_fd()\nexcept ValueError:\n  raise SystemExit(71)\nexcept OSError:\n  raise SystemExit(72)\n'
         preamble += 'AI_FD_SOURCE = ' + repr(helper) + '\n'
         functions += (ai_usb_fd,)
-      functions += (bulk_target, bulk_host, bulk_remaining, bulk_hello_host, bulk_serve)
+      functions += (bulk_target, bulk_host, bulk_remaining, bulk_hello_host, bulk_request, bulk_serve)
     if JETLINK_RENDERER:
       entry = f'import os, sys, time\nfrom pathlib import Path\nHOME_HUD = {HOME_HUD}\n'
       if HOME_HUD:
@@ -11706,7 +11944,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions = tuple(f for f in functions if f not in (split_late, arm_nhwc, late_projections))
     functions += (policy_parts, cuda_policy_graph, prepare_policy, policy_runner) if policy_gpu else (projection_parts, prepare_late, check_projection)
   body = '\n'.join(inspect.getsource(f) for f in functions)
-  if bundle or not stem:
+  if bundle:
     return preamble + body
   # Preserve kernel literals. Exclude only standalone function documentation from the legacy SSH argument.
   lines = (line for line in body.splitlines() if line.strip() and not line.lstrip().startswith('# '))
@@ -12026,7 +12264,7 @@ def bundle_source(source):
   return f'import base64,zlib;exec(zlib.decompress(base64.b64decode({packed!r},validate=True)))'
 
 
-def client(compare=False, *, read_pool=False, balanced=False, bridge=False, paired=False, spaced=False, folded=False,
+def client(compare=False, *, shadow=None, read_pool=False, balanced=False, bridge=False, paired=False, spaced=False, folded=False,
            tuned=False, stem=False, late_gpu=False, policy_gpu=False, front_gpu=False, bundle=False, middle=False, fused=False, soak=False, panel=False):
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
   from openpilot.tools.nexo_usb import probe
@@ -12063,7 +12301,7 @@ def client(compare=False, *, read_pool=False, balanced=False, bridge=False, pair
   with probe.child(command) as peer:
     timeout = 530 + (HEADROOM_LIMIT_S if mode in (*RESERVE_MODES, *CPU_MODES) else 0)
     if mode == NATIVE_USB:
-      result = usb_exchange(peer, planes, 1530 if soak else 330, balanced=True, bridge=True, paired=True, spaced=True, native=True,
+      result = usb_exchange(peer, planes, 1530 if soak else 330, shadow=shadow, balanced=True, bridge=True, paired=True, spaced=True, native=True,
                             folded=folded, tuned=tuned, stem=stem, late_gpu=late_gpu, policy_gpu=policy_gpu,
                             front_gpu=front_gpu, bundle=bundle, middle=middle, fused=fused, soak=soak, panel=panel)
     elif mode == USB:
@@ -12187,6 +12425,7 @@ def main():
   modes.add_argument('--trace-cpu-precision', action='store_true', help='Trace the unchanged ORT execution graph on CPU without a GPU build')
   modes.add_argument('--test-all-heads', action='store_true', help='Wait up to 120s for RAM if needed, then test all twelve FP32 paths')
   parser.add_argument('--jetson-ai-fd', action='store_true', help='Allow sudo -n for a temporary Jetson USB fd limited to AI interface 3')
+  parser.add_argument('--parallel-qcom', action='store_true', help='Detached AGNOS Bulk only. Compare installed QCOM policy in every home HUD slot')
   bulk = parser.add_mutually_exclusive_group()
   bulk.add_argument('--prefer-home-bulk', action='store_true', help='Use existing AI FunctionFS if provisioned, otherwise NCM')
   bulk.add_argument('--require-home-bulk', action='store_true', help='Stop before SSH if a dedicated FunctionFS path is unavailable')
@@ -12194,6 +12433,8 @@ def main():
   global SOAK_FRAMES, JETLINK_RENDERER, HOME_HUD, HOME_BULK, JETSON_AI_FD
   if args.jetson_ai_fd and not args.require_home_bulk:
     parser.error('--jetson-ai-fd requires --require-home-bulk')
+  if args.parallel_qcom and not (args.test_jetlink_home_hud and args.require_home_bulk):
+    parser.error('--parallel-qcom requires --test-jetlink-home-hud --require-home-bulk')
   if (args.prefer_home_bulk or args.require_home_bulk) and not args.test_jetlink_home_hud:
     parser.error('Bulk requires --test-jetlink-home-hud')
   if not (args.test_jetlink_panel_endurance or args.test_jetlink_live_hud or args.test_jetlink_home_hud):
@@ -12211,6 +12452,8 @@ def main():
       args.agnos = agnos_profile()
       try:
         HOME_BULK = bulk_gadget()
+        if args.parallel_qcom:
+          require(HOME_BULK == (0x04d8, 0x1234), 'Parallel QCOM requires the AGNOS 18.4 composite')
         if JETSON_AI_FD and HOME_BULK != (0x04d8, 0x1234):
           parser.error('--jetson-ai-fd requires the dedicated AGNOS 18.4 composite')
         reason = 'dedicated function present' if HOME_BULK else 'ffs.nexo-ai absent'
@@ -12287,8 +12530,18 @@ def run_cli(args, parser):
     compare = HYBRID
   elif args.trace_policy:
     compare = TRACE
+  qcom = {}
   try:
-    if args.test_jetlink_soak:
+    if args.parallel_qcom:
+      if __package__:
+        from . import parked_shadow
+      else:
+        import parked_shadow
+      require(args.test_jetlink_soak and HOME_HUD and HOME_BULK == (0x04d8, 0x1234), 'Missing home Bulk guard')
+      with parked_shadow.bench_qcom(qcom) as shadow:
+        report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True,
+                        fused=True, soak=True, panel=True, shadow=shadow)
+    elif args.test_jetlink_soak:
       report = client(compare, tuned=True, stem=True, policy_gpu=True, front_gpu=True, bundle=True, middle=True, fused=True, soak=True,
                       **({'panel': True} if args.test_jetlink_panel20 else {}))
     elif args.test_jetlink_fused:
@@ -12447,6 +12700,8 @@ def run_cli(args, parser):
                 usb_inference_measured=(compare == USB and report['status'] == 'usb_measured') or
                                        (compare == NATIVE_USB and report['status'] == 'native_usb_measured'))
   if HOME_HUD:
+    if args.parallel_qcom:
+      report.update(parallel_qcom_requested=True, parallel_qcom=qcom)
     report['ai_path_requested'] = 'ffs_bulk' if HOME_BULK else 'ncm_tcp'
     report['ai_path_measured'] = home_ai_path(report)
     if hasattr(args, 'bulk_probe'):

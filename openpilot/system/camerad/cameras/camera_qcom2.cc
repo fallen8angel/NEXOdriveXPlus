@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,7 @@ public:
 
   float fl_pix = 0;
   std::unique_ptr<PubMaster> pm;
+  std::deque<cam_req_mgr_message> queued_events;
 
   CameraState(SpectraMaster *master, const CameraConfig &config) : camera(master, config) {};
   ~CameraState();
@@ -242,6 +244,7 @@ void CameraState::sendState() {
 
   // Send the message
   pm->send(camera.cc.publish_name, msg);
+  if (camera.road_stream()) camera.progress.delivered = nanos_since_boot();
 }
 
 void camerad_thread() {
@@ -267,43 +270,82 @@ void camerad_thread() {
   LOG("-- Starting devices");
   for (auto &cam : cams) cam->camera.sensors_start();
 
-  // poll events
+  // Fence workers are created before streaming. Only the owner may queue,
+  // reset and publish. Cameras with synchronous waits have a negative fd.
+  std::vector<pollfd> fds = {{.fd = m.video0_fd, .events = POLLPRI}};
+  for (auto &cam : cams) {
+    fds.push_back({.fd = cam->camera.frame_wait_fd(), .events = POLLIN});
+  }
   LOG("-- Dequeueing Video events");
   while (!do_exit) {
-    struct pollfd fds[1] = {{.fd = m.video0_fd, .events = POLLPRI}};
-    int ret = poll(fds, std::size(fds), 1000);
+    int ret = poll(fds.data(), fds.size(), 200);
     if (ret < 0) {
       if (errno == EINTR || errno == EAGAIN) continue;
       LOGE("poll failed (%d - %d)", ret, errno);
       break;
     }
 
-    if (!(fds[0].revents & POLLPRI)) continue;
+    for (size_t i = 0; i < cams.size(); ++i) {
+      if ((fds[i + 1].revents & POLLIN) && cams[i]->camera.complete_frame_wait()) {
+        cams[i]->sendState();
+      }
+    }
 
-    struct v4l2_event ev = {0};
-    ret = HANDLE_EINTR(ioctl(fds[0].fd, VIDIOC_DQEVENT, &ev));
-    if (ret == 0) {
-      if (ev.type == V4L_EVENT_CAM_REQ_MGR_EVENT) {
-        struct cam_req_mgr_message *event_data = (struct cam_req_mgr_message *)ev.u.data;
-        if (env_debug_frames) {
-          printf("sess_hdl 0x%6X, link_hdl 0x%6X, frame_id %lu, req_id %lu, timestamp %.2f ms, sof_status %d\n", event_data->session_hdl, event_data->u.frame_msg.link_hdl,
-                 event_data->u.frame_msg.frame_id, event_data->u.frame_msg.request_id, event_data->u.frame_msg.timestamp/1e6, event_data->u.frame_msg.sof_status);
-          do_exit = do_exit || event_data->u.frame_msg.frame_id > (1*20);
-        }
-
-        for (auto &cam : cams) {
-          if (event_data->session_hdl == cam->camera.session_handle) {
-            if (cam->camera.handle_camera_event(event_data)) {
-              cam->sendState();
-            }
-            break;
+    if (fds[0].revents & POLLPRI) {
+      struct v4l2_event ev = {0};
+      ret = HANDLE_EINTR(ioctl(fds[0].fd, VIDIOC_DQEVENT, &ev));
+      if (ret == 0) {
+        if (ev.type == V4L_EVENT_CAM_REQ_MGR_EVENT) {
+          struct cam_req_mgr_message *event_data = (struct cam_req_mgr_message *)ev.u.data;
+          if (env_debug_frames) {
+            printf("sess_hdl 0x%6X, link_hdl 0x%6X, frame_id %lu, req_id %lu, timestamp %.2f ms, sof_status %d\n", event_data->session_hdl, event_data->u.frame_msg.link_hdl,
+                   event_data->u.frame_msg.frame_id, event_data->u.frame_msg.request_id, event_data->u.frame_msg.timestamp/1e6, event_data->u.frame_msg.sof_status);
+            do_exit = do_exit || event_data->u.frame_msg.frame_id > (1*20);
           }
+
+          for (auto &cam : cams) {
+            if (event_data->session_hdl == cam->camera.session_handle) {
+              if (cam->camera.frame_wait_fd() >= 0) {
+                cam->camera.observe_dequeue(*event_data);
+                // Bound backlog during a failed fence. A discarded event is
+                // detected by the existing raw/request-ID gap recovery.
+                if (cam->queued_events.size() >= 32) {
+                  cam->queued_events.pop_front();
+                  LOGE("camera %d event backlog overflow", cam->camera.cc.camera_num);
+                }
+                cam->queued_events.push_back(*event_data);
+              } else if (cam->camera.handle_camera_event(event_data)) {
+                cam->sendState();
+              }
+              break;
+            }
+          }
+        } else {
+          LOGE("unhandled event %d\n", ev.type);
         }
       } else {
-        LOGE("unhandled event %d\n", ev.type);
+        LOGE("VIDIOC_DQEVENT failed, errno=%d", errno);
       }
-    } else {
-      LOGE("VIDIOC_DQEVENT failed, errno=%d", errno);
+    }
+    for (auto &cam : cams) {
+      while (!cam->camera.frame_wait_pending() && !cam->queued_events.empty()) {
+        const auto event = cam->queued_events.front();
+        cam->queued_events.pop_front();
+        if (cam->camera.handle_camera_event(&event)) cam->sendState();
+      }
+      auto &camera = cam->camera;
+      if (camera.frame_wait_fd() >= 0) {
+        const uint64_t now = nanos_since_boot();
+        auto &progress = camera.progress;
+        if (progress.stalled(now)) {
+          LOGW("camera %d road stall: no_output_ms %.3f dequeue_age_ms %.3f pending_ms %.3f queued %zu "
+               "invalid_requests %d last_valid_request %lu last_requeue_ns %lu",
+               camera.cc.camera_num, (now - progress.delivered)*1e-6,
+               progress.dequeued ? (now - progress.dequeued)*1e-6 : -1.,
+               camera.frame_wait_pending() ? (now - progress.submitted)*1e-6 : 0., cam->queued_events.size(),
+               camera.invalid_request_count, camera.request_id_last, camera.last_requeue_ts);
+        }
+      }
     }
   }
 }
