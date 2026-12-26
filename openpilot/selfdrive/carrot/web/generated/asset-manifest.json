@@ -48,7 +48,7 @@
       "kind": "bundle",
       "source": "src/entries/terminal.js",
       "path": "js/generated/terminal.js",
-      "hash": "06abc9b3c91babbc7dc1406530ef3391b8d9f811ce521229f68da1f705966dc0"
+      "hash": "4b1e4836408c7b6ef035b65e1dcd2df6b51ea70719d28fafda1ed2469e491882"
     },
     {
       "id": "terminal.shared",

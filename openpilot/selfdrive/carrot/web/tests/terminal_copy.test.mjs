@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { copyTerminalText, terminalSnapshot } from "../src/features/terminal/copy.js";
+import { copyTerminalText, createTerminalCopy, terminalSnapshot } from "../src/features/terminal/copy.js";
+
+test("rapid touches in the copy dialog keep native selection and button clicks", () => {
+  const dialog = new EventTarget();
+  dialog.querySelector = () => new EventTarget();
+  createTerminalCopy(dialog);
+  for (let i = 0; i < 2; i++) {
+    const tap = new Event("touchend", { bubbles: true, cancelable: true });
+    dialog.dispatchEvent(tap);
+    assert.equal(tap.cancelBubble, true);
+    assert.equal(tap.defaultPrevented, false);
+  }
+});
 
 function grid(rows) {
   return {

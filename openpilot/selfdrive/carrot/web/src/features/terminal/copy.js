@@ -72,6 +72,9 @@ export function createTerminalCopy(dialog) {
     hint.textContent = ok ? getUIText(key, "Copied") : getUIText("terminal_copy_manual", "Use Copy on the selected text.");
   }
 
+  // The page-wide double-tap guard cancels the next click within 300 ms.
+  // Keep native selection and quick Copy → Close taps inside this dialog.
+  dialog.addEventListener("touchend", (event) => event.stopPropagation(), { passive: true });
   selected.addEventListener("click", () => copy(false));
   all.addEventListener("click", () => copy(true));
   dialog.querySelector("#btnTerminalCopyClose").addEventListener("click", () => dialog.close());
