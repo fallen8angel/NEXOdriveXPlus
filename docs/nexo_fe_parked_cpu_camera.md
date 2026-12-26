@@ -543,7 +543,7 @@ python3 -B -m openpilot.tools.nexo_usb.parked_pair "${args[@]}" --verify-changes
 
 `99f14033`의 두 파일 판정 `unexpected`는 파일 종류, 쓰기 권한 또는 크기 검사에서 중단된 경우입니다. 이 값만으로 실제 권한과 내용 일치 여부를 알 수 없습니다. 새 `--inspect-boot-routes`는 이 원인을 구분하며 SSH용 프로그램 작성 중에도 기존 정차 검사를 계속합니다. 검사 스레드의 시간과 경과 시간은 `monitor_cpu_ms.boot_peer_program`, `step_ms.boot_peer_program`에서 따로 확인합니다. 보조 스레드의 실행 시간이나 카메라 지연을 이 둘의 차로 추정하지 마세요.
 
-개발 PC에서 위와 같은 승인된 입력과 새 출력 경로를 사용합니다. 서명 전 검토용 ARM64 패키지를 만드려면 Python 3.12와 GNU ar, dpkg-deb가 필요합니다.
+개발 PC에서 위와 같은 승인된 입력과 새 출력 경로를 사용합니다. 서명 전 검토용 ARM64 패키지를 만드려면 Python 3.12를 사용합니다. 패키지 조립은 메모리에서 수행하며 개발 시험에서 dpkg-deb로 별도 확인합니다.
 
 ```bash
 python3 -B -m openpilot.tools.nexo_usb.parked_pair "${args[@]}" --registration-packages "$NEW_PAIR" &&

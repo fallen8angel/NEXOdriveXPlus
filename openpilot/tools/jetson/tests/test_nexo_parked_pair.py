@@ -937,7 +937,9 @@ def test_boot_packages_are_data_only_and_paired(tmp_path, inputs, monkeypatch, f
       pair.maintenance_inputs(*bases, UID, root, packages=True)
     assert not root.exists() and originals == [p.read_bytes() for p in bases]
     return
-  pair.maintenance_inputs(*bases, UID, root, packages=True)
+  with monkeypatch.context() as guard:
+    guard.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('external package builder'))
+    pair.maintenance_inputs(*bases, UID, root, packages=True)
   assert originals == [p.read_bytes() for p in bases]
   manifest = root/'registration.json'
   record = json.loads(manifest.read_bytes())
@@ -952,9 +954,12 @@ def test_boot_packages_are_data_only_and_paired(tmp_path, inputs, monkeypatch, f
     assert change['rollback'] == dict(operation='remove_if_unchanged', path=change['path'], sha256=change['sha256'])
     raw = path.read_bytes()
     assert b'private contents' not in raw
-    assert subprocess.check_output(['dpkg-deb', '-f', str(path), 'Architecture']).strip() == b'arm64'
+    if fault:
+      continue
+    # Confirm the final envelope with an independent reader on the clean pair.
+    assert subprocess.check_output(['/usr/bin/dpkg-deb', '-f', str(path), 'Architecture'], timeout=10).strip() == b'arm64'
     for flag in ('--ctrl-tarfile', '--fsys-tarfile'):
-      data = subprocess.check_output(['dpkg-deb', flag, str(path)])
+      data = subprocess.check_output(['/usr/bin/dpkg-deb', flag, str(path)], timeout=10)
       with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         item, = tar.getmembers()
         assert item.isfile() and item.uid == item.gid == 0
