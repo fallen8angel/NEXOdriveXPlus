@@ -342,6 +342,8 @@ jobs:
           else
             echo "### Full build and regression required." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Test NEXO source contracts without fetching donors
+        run: python3 -m unittest discover -s openpilot/tools/nexo_upgrade -p test_compat.py
       - name: Test conservative PR scope policy
         run: python3 -m unittest discover -s tools/ci -p test_nexo_pr_scope.py
       - uses: actions/setup-python@v6
@@ -384,6 +386,13 @@ jobs:
         if: steps.scope.outputs.fast != 'true'
         id: build
         run: scons
+      - name: Test NEXO FE buttons, offline model interface and message compatibility
+        if: steps.scope.outputs.fast != 'true'
+        env:
+          PARAMS_ROOT: ${{ runner.temp }}/fe-test-params
+        run: |
+          python3 -m pytest -q --noconftest -o addopts= openpilot/tools/nexo_upgrade/test_fe_buttons.py \
+            openpilot/tools/nexo_upgrade/test_model10.py openpilot/tools/nexo_upgrade/test_profile.py openpilot/tools/nexo_upgrade/test_fe_car.py
       - name: Test Hyundai forwarding timer safety hooks
         if: steps.scope.outputs.fast != 'true'
         run: pytest -q -ra -o addopts='' --confcutdir=opendbc_repo/opendbc/safety/tests opendbc_repo/opendbc/safety/tests/test_hyundai_forwarding_timer.py --junitxml=regression-safety.xml
