@@ -35,7 +35,8 @@ def stock_members(out, base, *, no_exec=None):
 @pytest.fixture
 def inputs(tmp_path, monkeypatch):
   # Never grant privileges. Simulate the offline build host in CI containers, too.
-  monkeypatch.setattr(pair, 'os', NS(geteuid=lambda: 1092, path=pair.os.path, fstat=pair.os.fstat))
+  monkeypatch.setattr(pair, 'os', NS(geteuid=lambda: 1092, path=pair.os.path, fstat=pair.os.fstat, open=pair.os.open,
+                                      O_NOFOLLOW=pair.os.O_NOFOLLOW, O_NONBLOCK=pair.os.O_NONBLOCK))
   comma = {p: p.encode() for p in (*pair.STOCK, pair.COMMA)}
   monkeypatch.setattr(pair, 'COMMA_SHA', hashlib.sha256(comma[pair.COMMA]).hexdigest())
   for key in (*pair.STOCK[3:], pair.COMMA):
@@ -658,17 +659,23 @@ def test_passive_inventory_handles_jetson_mounts_without_identifiers(tmp_path):
   assert cpu.boot_environment(root)['storage_marker'] is None
 
 
-@pytest.mark.parametrize('extra', ['--allow-parked-camera-cpu-to-jetson', '--live-bulk-9001', '--check-existing-bulk',
+@pytest.mark.parametrize('mode', ['--inspect-boot-environment', '--inspect-boot-routes'])
+@pytest.mark.parametrize('extra', ['--allow-parked-camera-cpu-to-jetson', '--live-bulk-9001', '--check-existing-bulk', '--check-boot-roundtrip',
                                    '--lossless-upload', '--inspect-boot-env'])
-def test_passive_inventory_never_authorizes_a_trial(monkeypatch, extra):
-  monkeypatch.setattr(cpu.sys, 'argv', ['check', '--parked-fe-no-research', '--inspect-boot-environment', extra])
+def test_passive_inventory_never_authorizes_a_trial(monkeypatch, mode, extra):
+  monkeypatch.setattr(cpu.sys, 'argv', ['check', '--parked-fe-no-research', mode, extra])
   with pytest.raises(SystemExit) as error:
     cpu.main()
   assert error.value.code == 2
 
 
+def empty_bus(*args, **kwargs):
+  return {}
+
+
+@pytest.mark.parametrize('routes', [False, True])
 @pytest.mark.parametrize('fault', [None, 'park', 'warning', 'selector', 'route', 'listener', 'peer', 'malformed', 'exit'])
-def test_passive_inventory_without_comma_owner(monkeypatch, fault):
+def test_passive_inventory_without_comma_owner(monkeypatch, fault, routes):
   from contextlib import nullcontext
   import io
   import json
@@ -676,6 +683,9 @@ def test_passive_inventory_without_comma_owner(monkeypatch, fault):
   import shlex
   before = dict(usb0_ifindex=11, carrier=True, port7000_listeners=[70815])
   report = dict(request_bulk=True, restricted=True, inventory_only=True, status='aborted')
+  if routes:
+    report['routes_requested'] = True
+    monkeypatch.setattr(cpu, 'loaded_unit', empty_bus)
   calls = []
   def parked(params, sm, wait):
     assert sm.strict
@@ -710,6 +720,8 @@ def test_passive_inventory_without_comma_owner(monkeypatch, fault):
   monkeypatch.setattr(cpu, 'packed_program', lambda *a, **k: pytest.fail('worker prepared'))
   host = dict(status='observed', interface3=False, ai3_state='missing', ai_interfaces=0, worker_uid=UID,
               image=dict.fromkeys(('unit', 'program', 'wants', 'broker'), 'missing'), environment={'mounts': {}})
+  if routes:
+    host['routes'] = dict(data_restore_observed=True, sockets_already_active=True)
   r, w = os.pipe()
   with os.fdopen(r, 'rb') as stream, cpu.local_reads() as pool:
     with os.fdopen(w, 'wb') as out:
@@ -727,6 +739,8 @@ def test_passive_inventory_without_comma_owner(monkeypatch, fault):
   assert 'capture' not in report and 'boot_check' not in report and not report['upload_complete']
   if not fault:
     assert report['status'] == 'inventory_observed' and report['inventory']['kept']['same_listener']
+    if routes:
+      assert report['inventory']['routes']['jetson'] == host['routes'] and not report.get('roundtrip_verified')
     assert set(report['inventory']['blocked']) == {'comma_boot_image_unverified', 'jetson_boot_image_unverified', 'jetson_usb_unverified',
                                                  'comma_mapping_unverified', 'host_ai3_account_unverified', 'jetson_interface3_unverified'}
   else:
@@ -759,6 +773,65 @@ def test_generator_pair_is_an_offline_review_artifact(tmp_path, inputs, failure)
       assert entry.name == 'run/systemd/system-generators/nexo-fe-boot'
       assert entry.isfile() and entry.mode == 0o755 and entry.uid == entry.gid == 0
       assert bundle.extractfile(entry).read() == file.read_bytes()
+
+
+@pytest.mark.parametrize('fault', [None, 'bad_host', 'changed', 'uid', 'tamper', 'swapped', 'extra', 'alias', 'trailer', 'manifest'])
+def test_maintenance_is_add_only_and_for_both(tmp_path, inputs, monkeypatch, fault):
+  import json
+  comma, host, _ = inputs
+  bases = tmp_path/'comma.tar', tmp_path/'jetson.tar'
+  for source, board in zip(bases, (comma, host), strict=True):
+    board['usr/lib/systemd/system-generators/systemd-fstab-generator'] = ARM_HEADER
+    board['usr/bin/busctl'] = ARM_HEADER
+    if board is host:
+      host['etc/nv_tegra_release'] = b'# R36 (release), REVISION: 4.7, GCID: fixture\n'
+      if fault == 'bad_host':
+        host[pair.image.REGISTRATION] = b'existing'
+    board['etc/keep'] = b'unrelated private content'
+    with tarfile.open(source, 'x') as archive:
+      stock_members(archive, board)
+  original = [p.read_bytes() for p in bases]
+  monkeypatch.setattr(pair, 'compose', lambda *a, **kw: pytest.fail('unnecessary rootfs copy'))
+  dest = tmp_path/'output'
+  if fault == 'bad_host':
+    with pytest.raises(ValueError):
+      pair.maintenance_inputs(*bases, UID, dest)
+    assert not dest.exists()
+    return
+  pair.maintenance_inputs(*bases, UID, dest)
+  assert original == [p.read_bytes() for p in bases]
+  with pytest.raises(ValueError, match='Fresh'):
+    pair.maintenance_inputs(*bases, UID, dest)
+  entries = [dest/(k+'-nexo-fe-boot') for k in ('comma', 'jetson')]
+  manifest = dest/'registration.json'
+  record = json.loads(manifest.read_bytes())
+  assert set(dest.iterdir()) == {*entries, manifest}
+  for change, path, data in zip(record['changes'], entries, original, strict=True):
+    assert change['path'] == '/'+pair.image.REGISTRATION and change['operation'] == 'add_if_absent'
+    assert change['base_tar_sha256'] == hashlib.sha256(data).hexdigest() and not path.stat().st_mode & 0o111
+    assert change['sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert b'unrelated private content' not in path.read_bytes()
+  if fault == 'changed':
+    bases[1].write_bytes(original[1].replace(b'unrelated private content', b'different private content'))
+  elif fault == 'tamper':
+    data = entries[0].read_bytes()
+    entries[0].write_bytes(data[:-1]+b'x')
+  elif fault == 'swapped':
+    entries[1].write_bytes(entries[0].read_bytes())
+  elif fault == 'extra':
+    (dest/'unexpected').touch()
+  elif fault == 'alias':
+    entries[1].rename(tmp_path/'other')
+    entries[1].symlink_to(tmp_path/'other')
+  elif fault == 'trailer':
+    bases[1].write_bytes(original[1]+b'extra')
+  elif fault == 'manifest':
+    manifest.write_bytes(manifest.read_bytes().replace(b'0755', b'0777'))
+  if fault:
+    with pytest.raises(ValueError):
+      pair.maintenance_inputs(*bases, UID+int(fault == 'uid'), dest, verify=True)
+  else:
+    pair.maintenance_inputs(*bases, UID, dest, verify=True)
 
 
 @pytest.mark.parametrize('fault', [None, 'host_version', 'second', 'root_alias', 'shadow', 'missing_tool', 'old', 'nonexec',

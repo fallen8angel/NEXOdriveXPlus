@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import io
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -233,6 +234,55 @@ def registered_files(uid):
   return {image.REGISTRATION: image.generator(uid)}
 
 
+def registration_change(base, board, worker):
+  # A reviewed file-update provider must match the base before accepting this add-only change.
+  before = base.lstat()
+  files = registered_files(worker)
+  inspect_tar(base, worker, files, built=False)
+  with base.open('rb') as src:
+    digest = hashlib.file_digest(src, 'sha256').hexdigest()
+    for current in (os.fstat(src.fileno()), base.lstat()):
+      require(os.path.samestat(before, current) and before.st_ctime_ns == current.st_ctime_ns, 'Changed maintenance input')
+  payload = files[image.REGISTRATION]
+  return dict(board=board, base_tar_sha256=digest, operation='add_if_absent', path='/'+image.REGISTRATION,
+              uid=0, gid=0, mode='0755', sha256=hashlib.sha256(payload).hexdigest()), payload
+
+
+def maintenance_inputs(comma, jetson, uid, output, *, verify=False):
+  """File-only input to a separately authorized offline updater. No extraction, rootfs copy or live operations."""
+  check_inputs(comma, jetson, uid)
+  # Do not emit a half pair if the second target cannot use its generator.
+  pair = [registration_change(comma, 'comma', None), registration_change(jetson, 'jetson', uid)]
+  record = dict(format='nexo-fe-parked-add-v1', changes=[change for change, _ in pair])
+  files = {change['board']+'-'+image.GENERATOR: data for change, data in pair}
+  files['registration.json'] = (json.dumps(record, sort_keys=True, indent=2)+'\n').encode()
+
+  def check(directory):
+    require(stat.S_ISDIR(directory.lstat().st_mode) and {p.name for p in directory.iterdir()} == files.keys(),
+            'Unexpected maintenance set')
+    for name, data in files.items():
+      target = directory/name
+      st = target.lstat()
+      require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size == len(data) and not st.st_mode & 0o133,
+              'Invalid maintenance input')
+      with open(target, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
+        require(os.path.samestat(st, os.fstat(src.fileno())) and src.read(len(data)+1) == data, 'Maintenance payload mismatch')
+
+  if verify:
+    check(output)
+    return
+  require(not os.path.lexists(output), 'Fresh output required')
+  with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+    result = Path(tmp)/'changes'
+    result.mkdir(mode=0o700)
+    for name, data in files.items():
+      with open(result/name, 'xb', opener=lambda p, flags: os.open(p, flags, 0o600)) as dst:
+        dst.write(data)
+    check(result)
+    require(not os.path.lexists(output), 'Output already exists')
+    result.rename(output)
+
+
 def verify_registration(comma, jetson, uid):
   """Verify both offline maintenance inputs independently of any running manager."""
   check_inputs(comma, jetson, uid)
@@ -403,6 +453,8 @@ def main():
   action.add_argument('--runtime-pair', type=Path, help='Build two volatile /run layers for a reviewed early boot loader')
   action.add_argument('--generators', type=Path, help='Build isolated system generators for review without registering them')
   action.add_argument('--register-offline', type=Path, help='Register both generators in new offline copies and verify the one-file deltas')
+  action.add_argument('--registration-only', type=Path, help='Prepare just the two add-only files and their base-bound maintenance manifest')
+  action.add_argument('--verify-changes', type=Path, help='Check the paired change set against the original archives and worker')
   action.add_argument('--verify-registration', action='store_true', help='Check persistent registrations in both offline copies')
   action.add_argument('--verify-built', action='store_true', help='Check both final tar inputs without modifying them')
   args = parser.parse_args()
@@ -415,6 +467,11 @@ def main():
   if args.register_offline:
     build_pair(args.comma_base, args.jetson_base, args.jetson_research_uid, args.register_offline, register=True)
     print('개발용 사본 두 개의 systemd 영구 경로 등록과 단일 파일 변경분을 확인했습니다. 실기에는 적용하지 않았습니다.')
+    return
+  if args.registration_only or args.verify_changes:
+    maintenance_inputs(args.comma_base, args.jetson_base, args.jetson_research_uid, args.registration_only or args.verify_changes,
+                       verify=bool(args.verify_changes))
+    print('보드별 등록 파일 하나와 원본 일치를 확인했습니다. 기기 설치, 서명 및 부팅 검증은 수행하지 않았습니다.')
     return
   if args.verify_registration:
     verify_registration(args.comma_base, args.jetson_base, args.jetson_research_uid)

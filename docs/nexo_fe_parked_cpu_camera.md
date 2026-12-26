@@ -505,3 +505,34 @@ python3 -m openpilot.tools.nexo_usb.parked_pair \
 #### 등록 이후에만 시동 ON 정차 검사
 
 parked_check.sh의 --check-boot-roundtrip은 콤마4 영구 경로가 없으면 comma_registration_missing으로 즉시 종료하며 SSH, 영상, 데이터 교환을 시작하지 않습니다. 등록 후에는 두 보드에서 소유자·모드·파일 내용·계정과 실행 순서를 재검증합니다. 부팅 중 콤마의 첫 바인딩 이전 Offroad·미연결 조건과 기존 감시자 확인이 실패하면 정상 USB를 유지하고 전송을 보류합니다. 생성기가 있어도 전용 매핑과 소켓이 없으면 통과하지 않습니다. 주행 검증, 9,001쌍 검사, 장치 자동 설치는 수행하지 않습니다.
+
+### 74ca910f에서 등록 파일이 없었던 경우
+
+실기에서 `comma_registration_missing`으로 끝나면 콤마의 첫 파일 검사까지 진행된 것입니다. 그 실행에서는 Jetson, 카메라, NCM 연결 유지나 실제 왕복을 판정할 수 없습니다. 등록 전에는 왕복 검사를 반복하지 않습니다.
+
+#### 기존 장비에서 재설치 없이 적용할 경로 구분
+
+2019년형 넥쏘 FE 전용으로 시동 ON, P단, 완전 정차, 주차 브레이크, 카메라 경고 없음, 로컬 모델 및 Display Only 상태에서 검증한 실행기에 `--inspect-boot-routes`를 전달합니다. 부팅 설정은 변경하지 않습니다. 콤마와 Jetson의 기존 관리 연결을 통해 읽기만 하며 기존 P단, 경고, NCM 및 7000번 감시와 SSH 수신 기한을 유지합니다. 영상, 추론, Bulk 데이터 교환과 조합할 수 없습니다.
+
+- `inventory.routes.comma`는 기본 실행 파일과 서비스가 일치하는지, 같은 부팅에서 감시자와 adbd가 언제 시작했는지 보여 줍니다. `comma.service`는 tmux를 비동기로 띄우므로 숫자가 앞서도 /data/continue.sh가 첫 바인딩보다 먼저 준비됐다는 보장이 없습니다. 이미 바인딩된 g1을 해제하지 않습니다. 생성기를 등록해도 부팅 시점에 USB 미연결, Offroad, 매니저 생존 확인 등 기존 조건이 충족되어야 합니다.
+- `inventory.routes.jetson`은 보호 저장소, DATA의 기존 업데이트 프로그램 세 파일, 기본 적용 서비스와 storage.conf, RAM의 NCM 서비스, 운영 서버와 HUD 시작 순서를 비교합니다. `data_restore_observed`는 이 파일과 시각 조건이 관측된 경우입니다. `sockets_already_active`가 참이면 해당 적용 서비스가 시작되기 전에 이미 sockets.target이 활성화되어 있었습니다. HUD보다 빠른 실행만으로는 기존 AI3의 초기 소켓 등록을 보증할 수 없습니다. 재시작이 있으면 최근 실행 시각일 수 있습니다. 두 보드의 시계는 직접 비교하지 않습니다.
+- `generator_dirs`는 개별 탐색 디렉터리의 읽기 전용 여부와 실행 제한을 구분합니다. `rw_unproven`은 쓰기 가능한 마운트라는 관측입니다. 영속성, 초기 탑재 시점, 쓰기 권한, 서명 또는 적용 승인을 뜻하지 않습니다. `false`, `unavailable`, 0은 확인 부족을 포함합니다. 기존 소켓, 기기 권한, HUD 속도 또는 등록 성공을 추정하지 않습니다.
+
+#### 승인된 파일 단위 유지보수 절차용 변경분
+
+개발 PC에서만 아래 명령을 실행합니다. 승인된 두 비압축 원본 tar와 확인된 전용 Jetson 연구 계정 UID가 필요합니다. 기존 시스템 이미지를 새로 만들지 않고 검증한 두 파일과 비교 목록만 준비합니다.
+
+```bash
+set -euo pipefail
+args=(--comma-base "$COMMA_BASE" --jetson-base "$JETSON_BASE" --jetson-research-uid "$RESEARCH_UID")
+python3 -B -m openpilot.tools.nexo_usb.parked_pair "${args[@]}" --registration-only "$NEW_PAIR"
+python3 -B -m openpilot.tools.nexo_usb.parked_pair "${args[@]}" --verify-changes "$NEW_PAIR"
+```
+
+`registration.json`은 승인된 원본 tar 및 각 파일의 SHA-256, 보드, 신규 추가 전용 목적지와 메타데이터를 기록합니다. 콤마용과 Jetson용 파일 이름은 각각 `comma-nexo-fe-boot`, `jetson-nexo-fe-boot`입니다. 둘 다 검증되어야 결과를 냅니다. 목록은 서명이나 설치 권한을 부여하지 않습니다. 운영 기기로 직접 복사하거나 루트 파일 시스템 보호를 해제하지 마세요. 플랫폼이 승인하는 파일 단위 갱신과 원복 경로가 확보되지 않으면 적용을 보류합니다. 정식 지원 경로로 반영한 이후에만 기존 `--check-boot-roundtrip`으로 실제 부팅 순서와 왕복을 검증합니다.
+
+#### 비교한 원본
+
+- ajouatom/openpilot `carrot-wip` 7c927b5a0cd1a2c9610b44a88f0428f02ebcc4a5의 tools/jetlink/install_updates.py(c88e6abd), install_protected.py(d25140a7), protected_storage.py(04218e03), finalize_sd_image.py(f1fff16c)의 기존 부팅 순서와 기본 설정을 비교했습니다. MIT 및 기존 Jetlink 고지를 유지합니다. 운영 업데이트 실행 파일은 교체하지 않습니다.
+- 같은 원본의 setup_gadget.sh(8921ca5a), openpilot/selfdrive/modeld/jetlink/mobile.py(1f7a3152), third_party/jetlink/jetlink/transport/usbbulk.py(bccd1de3)를 재확인했습니다. 기존 NCM과 ADB를 유지하기 위해 UDC 해제와 별도 가젯 구성을 이식하지 않았습니다. build_offline_boot_patch.py(a40009af)의 특정 이미지 전용 블록 변경도 사용하지 않습니다.
+- commaai/agnos-builder 18.4 c58d12b539d863edcec0f2daabda43604d7d9b38의 userspace/files/comma.service 및 userspace/usr/comma/comma.sh는 해시와 시작 순서만 비교했습니다. NEXO 9f1809099a94a9180d3d528c0c930e087419a75d의 protected_install.py 및 protected_ncm.py는 현재 바이트를 기준으로 비교합니다. 지원 범위 밖의 버전은 미확인으로 남깁니다.

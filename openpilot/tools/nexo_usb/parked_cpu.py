@@ -1784,6 +1784,33 @@ def boot_environment(root=Path('/')):
               sysext_wanted=(root/'etc/systemd/system/sysinit.target.wants/systemd-sysext.service').is_symlink())
 
 
+def loaded_unit(unit, *, detail=False):
+  import subprocess
+  # Properties.Get on already loaded units only. Do not ask PID 1 to load a unit.
+  path = '/org/freedesktop/systemd1/unit/'+unit.replace('-', '_2d').replace('.', '_2e')
+  def get(group, **props):
+    args = ['/usr/bin/busctl', '--system', '--auto-start=no', '--json=short', 'get-property',
+            'org.freedesktop.systemd1', path, 'org.freedesktop.systemd1.'+group, *props]
+    raw = subprocess.check_output(args, timeout=2, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+                                  env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
+    values = {}
+    for (field, kind), line in zip(props.items(), raw.splitlines(), strict=True):
+      record = json.loads(line)
+      if not isinstance(record, dict) or record.get('type') != kind:
+        raise ValueError('Invalid property type')
+      value = record['data']
+      if type(value) is not {'as': list, 't': int, 'u': int, 's': str}[kind]:
+        raise ValueError('Invalid property')
+      values[field] = value
+    return values
+  values = get('Unit', FragmentPath='s', DropInPaths='as', ActiveState='s', ActiveEnterTimestampMonotonic='t',
+               Wants='as', After='as')
+  if unit.endswith('.service'):
+    extra = dict(Result='s', ExecMainExitTimestampMonotonic='t', User='s') if detail else {}
+    values.update(get('Service', MainPID='u', ExecMainStartTimestampMonotonic='t', **extra))
+  return values
+
+
 def boot_order(board, root=Path('/')):
   """Positive evidence needs PID 1's loaded fragment, dependency and current activation times."""
   import stat
@@ -1835,30 +1862,7 @@ def boot_order(board, root=Path('/')):
         if hashlib.sha256(raw).hexdigest() != pin:
           return dict(row, reason='generator_mismatch')
         row.update(registration='vendor', registration_ctime_ns=info.st_ctime_ns)
-    def show(unit):
-      # Properties.Get on already loaded units only. Do not ask PID 1 to load a unit.
-      path = '/org/freedesktop/systemd1/unit/'+unit.replace('-', '_2d').replace('.', '_2e')
-      def get(group, **props):
-        args = ['/usr/bin/busctl', '--system', '--auto-start=no', '--json=short', 'get-property',
-                'org.freedesktop.systemd1', path, 'org.freedesktop.systemd1.'+group, *props]
-        raw = subprocess.check_output(args, timeout=2, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
-                                      env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
-        values = {}
-        for (field, kind), line in zip(props.items(), raw.splitlines(), strict=True):
-          record = json.loads(line)
-          if not isinstance(record, dict) or record.get('type') != kind:
-            raise ValueError('Invalid property type')
-          value = record['data']
-          if type(value) is not {'as': list, 't': int, 'u': int, 's': str}[kind]:
-            raise ValueError('Invalid property')
-          values[field] = value
-        return values
-      values = get('Unit', FragmentPath='s', DropInPaths='as', ActiveState='s', ActiveEnterTimestampMonotonic='t',
-                   Wants='as', After='as')
-      if unit.endswith('.service'):
-        values.update(get('Service', MainPID='u', ExecMainStartTimestampMonotonic='t'))
-      return values
-    target = show(parent)
+    target = loaded_unit(parent)
     started = int(target['ExecMainStartTimestampMonotonic' if comma else 'ActiveEnterTimestampMonotonic'])
     row.update(target_us=started, target_active=target['ActiveState'] == 'active',
                dependency=name in target['Wants'], after=name in target['After'])
@@ -1868,7 +1872,7 @@ def boot_order(board, root=Path('/')):
       for key, unit in (('stock', 'adb-param-watcher.service' if comma else 'carrot-protected-storage.service'),
                         ('extension', 'systemd-sysext.service')):
         try:
-          facts = show(unit)
+          facts = loaded_unit(unit)
           row[key] = dict(loaded=bool(facts['FragmentPath']), active=facts['ActiveState'] == 'active',
                           start_us=int(facts['ExecMainStartTimestampMonotonic']))
         except (OSError, KeyError, ValueError, subprocess.SubprocessError):
@@ -1878,7 +1882,7 @@ def boot_order(board, root=Path('/')):
       return dict(row, reason='generator_conflict')
     if row['generators'] != ['usr/lib']:
       return dict(row, reason='vendor_registration_missing')
-    unit = show(name)
+    unit = loaded_unit(name)
     if (unit['FragmentPath'] != '/run/systemd/generator/'+name or unit['DropInPaths'] or target['DropInPaths']
         or not row['dependency'] or not row['after']):
       return dict(row, reason='wrong_unit_or_order')
@@ -1894,8 +1898,122 @@ def boot_order(board, root=Path('/')):
     return dict(row, reason='unit_unavailable')
 
 
-def boot_host_source(*, inventory=False, order=False):
+def startup_routes(board, environment, root=Path('/')):
+  """Observe the stock loaders. No registry, descriptor or transport authority is derived here."""
+  import stat
+  import subprocess
+
+  def unit(name):
+    try:
+      return loaded_unit(name, detail=True)
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+      return {}
+
+  def pin(key, expected):
+    # Compare only known files. Never import, execute or return updater contents.
+    path = root/key
+    try:
+      for parent in reversed(Path(key).parents):
+        if not stat.S_ISDIR((root/parent).lstat().st_mode):
+          return 'indirect'
+      info = path.lstat()
+      if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or not 0 < info.st_size <= 131072:
+        return 'unexpected'
+      with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
+        if not os.path.samestat(info, os.fstat(src.fileno())):
+          return 'changed'
+        data = src.read(131073)
+        end = path.lstat()
+        if not os.path.samestat(info, end) or info.st_ctime_ns != end.st_ctime_ns or info.st_size != len(data):
+          return 'changed'
+        return 'match' if hashlib.sha256(data).hexdigest() == expected else 'different'
+    except FileNotFoundError:
+      return 'missing'
+    except OSError:
+      return 'unavailable'
+
+  def start(u):
+    return u.get('ExecMainStartTimestampMonotonic', 0)
+
+  def active(u):
+    return u.get('ActiveState') == 'active' and u.get('Result') == 'success' and start(u) > 0
+
+  def storage(path):
+    mount = environment['mounts'].get(path, {})
+    return mount.get('fs') == 'ext4' and mount.get('mode') == 'rw' and mount.get('own_mount') is True
+
+  def lookup(base):
+    # A mount over just this subdirectory can differ from /etc or /usr.
+    # Executable rw storage alone is not evidence it persists, or is available to PID 1 early enough.
+    directory = root/base/'systemd/system-generators'
+    try:
+      info = directory.lstat()
+      if not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_mode & 0o022 or directory.resolve(strict=True) != directory:
+        return 'unexpected'
+      flags = os.statvfs(directory).f_flag
+      return 'noexec' if flags & os.ST_NOEXEC else 'read_only' if flags & os.ST_RDONLY else 'rw_unproven'
+    except FileNotFoundError:
+      return 'absent'
+    except OSError:
+      return 'unavailable'
+
+  directories = {base: lookup(base) for base in ('etc', 'usr/local/lib', 'usr/lib')}
+  if board == 'comma':
+    launch, watcher, adb = map(unit, ('comma.service', 'adb-param-watcher.service', 'adbd.service'))
+    service = pin('usr/lib/systemd/system/comma.service', 'eb5b82d979b5e94cdf2f089736a9d72e1b72cd08a465393405fb1c24057248bb')
+    script = pin('usr/comma/comma.sh', 'bcba2b336cf0ca852786f8a58bbce407e0e9fe952c26fc5d903f6d9a34b44b4f')
+    # tmux starts asynchronously. Neither the unit start nor exit timestamps imply continue.sh is ready.
+    known = (active(launch) and active(adb) and 0 < start(watcher) <= start(adb)
+             and watcher.get('Result') == 'success' and launch.get('User') == 'comma'
+             and launch.get('FragmentPath') in ('/usr/lib/systemd/system/comma.service', '/lib/systemd/system/comma.service')
+             and not any(x.get('DropInPaths') for x in (launch, watcher, adb)) and service == script == 'match')
+    return dict(generator_dirs=directories, service=service, launcher=script, stock_async=known, data_mount=storage('/data'),
+                launch_us=start(launch), watcher_us=start(watcher), adbd_us=start(adb),
+                watcher_after_launch='comma.service' in watcher.get('After', ()), adbd_after_launch='comma.service' in adb.get('After', ()),
+                watcher_after_data='data.mount' in watcher.get('After', ()))
+
+  app = 'carrot-jetlink-update-apply.service'
+  protection = 'carrot-protected-storage.service'
+  apply, ncm, hud, server, sockets, storage_unit = map(unit, (app, 'nexo-jetson-ncm.service', 'carrot-jetlink-hud.service',
+                                                             'carrot-jetlink.service', 'sockets.target', protection))
+  base = 'opt/carrot-jetlink/'
+  bridge = {key: pin(base+'updater/'+key, digest) for key, digest in (
+    ('update_host.py', '164a987b92c12f94a4f73e0f88a2d0c4f237c7de6e6318e6e547b0b1ab71f6d6'),
+    ('nexo_protected.py', 'f1e62cfcbbdb50802b102e241adf3c916aed05eb3393c5a60cecc1ca7b3a27ea'),
+    ('nexo_ncm.py', 'ec52c70b93fb386d5333f799b7283a8221e5cc11a105517a4a01d4722beec715'))}
+  fragment = 'etc/systemd/system/'+app
+  service = pin(fragment, '6016ba1d397dce8fb336a844beb778e51846573cf0f496d5a9d8c562edc0097f')
+  override = fragment+'.d/storage.conf'
+  storage_pin = pin(override, '0061c8e005589a14985717fd59656020359a089b65f6943061e4de41ff9589d9')
+  storage_done = storage_unit.get('ExecMainExitTimestampMonotonic', 0)
+  try:
+    (root/base/'updates/nexo-install-transaction.json').lstat()
+    idle = False
+  except FileNotFoundError:
+    config = root/base/'updates/nexo-ncm.json'
+    idle = config.is_file() and not config.is_symlink()
+  except OSError:
+    idle = False
+  done = apply.get('ExecMainExitTimestampMonotonic', 0)
+  sock = sockets.get('ActiveEnterTimestampMonotonic', 0)
+  data = storage('/opt/carrot-jetlink')
+  observed = (environment.get('storage_marker') is True and environment.get('l4t') == '36.4.7' and data and idle
+              and set(bridge.values()) == {'match'} and service == 'match' and apply.get('FragmentPath') == '/'+fragment
+              and storage_pin == 'match' and apply.get('DropInPaths') == ['/'+override] and protection in apply['After']
+              and active(storage_unit) and 0 < start(storage_unit) <= storage_done <= start(apply) and not ncm.get('DropInPaths')
+              and ncm.get('FragmentPath') == '/run/systemd/system/nexo-jetson-ncm.service'
+              and all(active(u) for u in (apply, ncm, hud, server)) and app in hud['After'] and app in server['After']
+              and 0 < start(apply) <= start(ncm) <= done <= min(start(hud), start(server)))
+  return dict(generator_dirs=directories, service=service, bridge=bridge, storage_dropin=storage_pin, storage_exit_us=storage_done,
+              data_mount=data, ncm_config_without_transaction=idle, apply_us=start(apply),
+              apply_exit_us=done, ncm_us=start(ncm), hud_us=start(hud), server_us=start(server), sockets_us=sock,
+              data_restore_observed=observed, sockets_after_apply=app in sockets.get('After', ()),
+              sockets_already_active=sockets.get('ActiveState') == 'active' and 0 < sock <= start(apply))
+
+
+def boot_host_source(*, inventory=False, order=False, routes=False):
   """Read the existing Jetson route and interface only. No model, broker connection or frame input."""
+  require(not routes or (inventory and not order), 'Startup routes require a passive inventory')
   return f"""import hashlib, json, os, sys
 from pathlib import Path
 root = Path({str(ROOT)!r})
@@ -1911,6 +2029,9 @@ except (OSError, ValueError):
   row['interface3'] = False
 {inspect.getsource(boot_environment) if inventory else ''}
 {'row.update(environment=boot_environment())' if inventory else ''}
+{inspect.getsource(loaded_unit) if order or routes else ''}
+{inspect.getsource(startup_routes) if routes else ''}
+{"row.update(routes=startup_routes('jetson', row['environment']))" if routes else ''}
 {inspect.getsource(boot_order) if order else ''}
 {"row.update(order=boot_order('jetson'))" if order else ''}
 require(usb_interface() == iface and (root/'current').resolve(strict=True) == release, 'Jetson changed')
@@ -1929,7 +2050,7 @@ def boot_first(report, owner):
 
 
 def read_boot_peer(report, row, args, check, pool, *, inventory=False):
-  source = boot_host_source(inventory=inventory, order=report.get('roundtrip_requested', False))
+  source = boot_host_source(inventory=inventory, order=report.get('roundtrip_requested', False), routes=report.get('routes_requested', False))
   command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
   guarded_read(report, 'boot_route', check, probe.require_usb_route, 'usb0', pool=pool)
   row['ncm'] = {}
@@ -1951,10 +2072,16 @@ def inspect_boot(report, args, check, pool, owner=None):
   report['phase'] = 'boot_inventory'
   row = report['inventory'] = dict(host_checked=False)
   row['comma'] = guarded_read(report, 'local_environment', check, boot_environment, pool=pool)
+  if report.get('routes_requested'):
+    row['routes'] = dict(comma=guarded_read(report, 'comma_routes', check, startup_routes, 'comma', row['comma'], pool=pool))
   host = read_boot_peer(report, row, args, check, pool, inventory=True)
   require(isinstance(host.get('environment'), dict) and isinstance(host['environment'].get('mounts'), dict),
           'Missing Jetson environment')
   row['jetson'] = host['environment']
+  if report.get('routes_requested'):
+    require(isinstance(host.get('routes'), dict) and all(type(host['routes'].get(k)) is bool for k in
+            ('data_restore_observed', 'sockets_already_active')), 'Missing route report')
+    row['routes']['jetson'] = host['routes']
   row['blocked'] = list(boot_blockers(report['bulk'], host))
   if not report['bulk'].get('boot_observed'):
     row['blocked'].append('comma_mapping_unverified')
@@ -2028,7 +2155,7 @@ def echo_source(uid, activation):
   source += f'ROOT=Path({str(ROOT)!r})\nMODEL={MODEL!r}\nRESIDENT_MIN={RESIDENT_MIN!r}\n'
   source += f'FE_IDS={FE_IDS!r}\nJETSON_AI_FD=True\nOUTAGE_MS={v.OUTAGE_MS}\n'
   source += '\n'.join(inspect.getsource(f) for f in (
-    require, take_research_lock, usb_interface, protected_host, pinned_boot_file, image_files, boot_order, ai3_state,
+    require, take_research_lock, usb_interface, protected_host, pinned_boot_file, image_files, loaded_unit, boot_order, ai3_state,
     ai3_socket, parked_fd, bulk_target, bulk_host, v.usb_tag, usb_send, usb_receive, v.bulk_remaining, answer_boot_challenge, boot_echo_host))
   return source+f'\nai_usb_fd=parked_fd\nboot_echo_host({uid}, {activation})\n'
 
@@ -2815,6 +2942,7 @@ def main():
   mode = parser.add_mutually_exclusive_group(required=True)
   mode.add_argument('--allow-parked-camera-cpu-to-jetson', action='store_true')
   mode.add_argument('--inspect-boot-environment', action='store_true')
+  mode.add_argument('--inspect-boot-routes', action='store_true')
   mode.add_argument('--check-boot-roundtrip', action='store_true')
   parser.add_argument('--check-existing-bulk', action='store_true', help='Only an already mapped, unprivileged FE interface')
   parser.add_argument('--use-parked-ai3', action='store_true', help='Require parked boot proof and an interface-3-only broker for Bulk')
@@ -2828,7 +2956,8 @@ def main():
   parser.add_argument('--live-bulk-9001', action='store_true', help='Allow 9001 additional live pairs only after joint P24 proof')
   args = parser.parse_args()
   if not args.allow_parked_camera_cpu_to_jetson and any(value for name, value in vars(args).items()
-                                                       if name not in ('parked_fe_no_research', 'inspect_boot_environment', 'check_boot_roundtrip')):
+                                                       if name not in ('parked_fe_no_research', 'inspect_boot_environment',
+                                                                       'inspect_boot_routes', 'check_boot_roundtrip')):
     parser.error('Boot checks cannot be combined with any camera trial')
   if args.require_boot_pair and not args.use_parked_ai3:
     parser.error('--require-boot-pair requires --use-parked-ai3')
@@ -2852,8 +2981,10 @@ def main():
                 transport='ssh_over_usb_ncm', cpu_bit_exact=False, isolated_recovery_verified=False,
                 local_model_overlap_observed=False, qcom_output_compared=False, gpu_inference_measured=False,
                 vehicle_fallback_verified=False, vehicle_data_published=False, driving_approved=False)
-  if args.inspect_boot_environment:
+  if args.inspect_boot_environment or args.inspect_boot_routes:
     report.update(inventory_only=True, request_bulk=True, restricted=True, policy=None)
+    if args.inspect_boot_routes:
+      report.update(routes_requested=True)
   if args.check_boot_roundtrip:
     report.update(roundtrip_requested=True, roundtrip_verified=False, request_bulk=True, restricted=True, policy=None)
   try:
@@ -2873,6 +3004,11 @@ def main():
     print('부팅 환경 조회 완료. USB Bulk 연결과 추론 성능은 미검증입니다.')
     print('Jetson', row['jetson'].get('model'), 'L4T', row['jetson'].get('l4t'), 'UID', row['host']['worker_uid'])
     print('확인하지 못한 항목', ', '.join(row['blocked']) or '없음')
+    if 'routes' in row:
+      a, b = row['routes']['comma'], row['routes']['jetson']
+      print('콤마4 기본 비동기 시작 확인', a['stock_async'], '· USB 연결 전 실행 보장 미확인')
+      print('Jetson HUD 시작 전 DATA 복원 관측', b['data_restore_observed'], '· 복원 시작 시 소켓 대상 이미 활성', b['sockets_already_active'])
+      print('등록이나 USB 재연결을 실행하지 않았습니다.')
   if report['status'] == 'boot_roundtrip_blocked':
     print('전용 부팅 조건이 갖춰지지 않아 USB 전송 전에 중단했습니다.', ', '.join(report['inventory']['blocked']))
   if report['status'] == 'boot_roundtrip_verified':
