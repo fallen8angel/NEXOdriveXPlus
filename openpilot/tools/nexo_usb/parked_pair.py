@@ -98,13 +98,13 @@ def inspect_base(archive, uid, files, *, built=False):
             and not any(p in units or p.removesuffix('.d') in units for p in path.parts), 'Existing USB owner or socket')
     if key in parents:
       require(entry.isdir() and entry.uid == 0 and not entry.mode & 0o022, 'Unsafe boot directory')
-    if key.startswith(('usr/lib/systemd/system/', 'etc/systemd/system/', 'lib/systemd/system/')):
+    if key.startswith(('usr/lib/systemd/system/', 'etc/systemd/system/', 'lib/systemd/system/', 'run/systemd/system/')):
       require(not any(p.endswith('.d') and p[:-2] in stock for p in path.parts), 'Unexpected unit override')
       if uid is None and path.name == 'adbd.service':
         require(key == SYSTEM+'adbd.service', 'Unexpected independent adbd startup')
       if uid is not None:
         require(not any(p.startswith('nexo-fe-ai3@') for p in path.parts), 'Existing AI broker instance')
-      if path.name in stock and key.startswith('etc/systemd/system/'):
+      if path.name in stock and key.startswith(('etc/systemd/system/', 'run/systemd/system/')):
         require(path.parent.name.endswith('.wants') and entry.issym(), 'Masked or replaced stock unit')
 
   startup_programs(archive, names, uid is None)
@@ -206,21 +206,28 @@ def verify_pair(comma, jetson, uid):
     inspect_tar(path, worker, image.assets(worker), built=True)
 
 
-def build_pair(comma, jetson, uid, output, *, overlays=False):
+def build_pair(comma, jetson, uid, output, *, overlays=False, runtime=False):
   check_inputs(comma, jetson, uid)
+  require(not (overlays and runtime), 'Select only one layer type')
   require(not os.path.lexists(output), 'Fresh output required')
   # Publish only a complete pair. A second board failure leaves no first board artifact.
   with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
     result = Path(tmp)/'pair'
     result.mkdir(mode=0o700)
     for base, board, worker in ((comma, 'comma', None), (jetson, 'jetson', uid)):
-      if overlays:
+      if overlays or runtime:
         # Both builders can consume a separate small layer after the stock
         # export. Never package an account database or the base OS in it.
         files = image.assets(worker)
         inspect_tar(base, worker, files, built=False)
-        layer = result/(board+'-overlay.tar')
-        image.build(layer, worker)
+        if runtime:
+          # Check both origins. A partial image installation or a competing
+          # runtime owner must not be silently shadowed by the other layer.
+          files = image.runtime_assets(worker)
+          inspect_tar(base, worker, files, built=False)
+        layer = result/(board+('-run.tar' if runtime else '-overlay.tar'))
+        with tarfile.open(layer, 'x') as out:
+          image.add_assets(out, files)
         with tarfile.open(layer, 'r:') as check:
           entries = check.getmembers()
           require(len(entries) == len(files), 'Invalid overlay size')
@@ -315,6 +322,7 @@ def main():
   action = parser.add_mutually_exclusive_group(required=True)
   action.add_argument('--output', type=Path)
   action.add_argument('--overlays', type=Path, help='Emit only the paired offline build layers after both base checks')
+  action.add_argument('--runtime-pair', type=Path, help='Build two volatile /run layers for a reviewed early boot loader')
   action.add_argument('--verify-built', action='store_true', help='Check both final tar inputs without modifying them')
   args = parser.parse_args()
   if args.prepare_agnos:
@@ -326,6 +334,10 @@ def main():
   if args.verify_built:
     verify_pair(args.comma_base, args.jetson_base, args.jetson_research_uid)
     print('두 빌드의 부팅 파일과 시작 연결을 확인했습니다. 실제 부팅은 미검증입니다.')
+    return
+  if args.runtime_pair:
+    build_pair(args.comma_base, args.jetson_base, args.jetson_research_uid, args.runtime_pair, runtime=True)
+    print('두 보드의 1회 부팅용 /run 파일을 생성했습니다. 기기, 부팅 로더 및 현재 서비스는 변경하지 않았습니다.')
     return
   if args.overlays:
     build_pair(args.comma_base, args.jetson_base, args.jetson_research_uid, args.overlays, overlays=True)

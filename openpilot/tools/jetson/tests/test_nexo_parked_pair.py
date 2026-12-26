@@ -51,15 +51,97 @@ def inputs(tmp_path, monkeypatch):
                 'etc/passwd': b'comma:x:1000:1000::/home/comma:/bin/bash\n'})
   monkeypatch.setattr(pair, 'ADBD_SHA', hashlib.sha256(comma['usr/comma/adbd']).hexdigest())
   jetson.update({'usr/bin/python3': '/usr/bin/python3.10', 'usr/bin/python3.10': ARM_HEADER})
-  def stage(uid=UID, trailer=b'', *, no_exec=None, overlays=False):
+  def stage(uid=UID, trailer=b'', *, no_exec=None, overlays=False, runtime=False):
     sources = [tmp_path/'stock.tar', tmp_path/'host.tar']
     for path, base in zip(sources, (comma, jetson), strict=True):
       with tarfile.open(path, 'x') as out:
         stock_members(out, base, no_exec=no_exec)
     with sources[-1].open('ab') as out:
       out.write(trailer)
-    pair.build_pair(*sources, uid, tmp_path/'pair', overlays=overlays)
+    pair.build_pair(*sources, uid, tmp_path/'pair', overlays=overlays, runtime=runtime)
   return comma, jetson, stage
+
+
+@pytest.mark.parametrize('fault', [None, 'mixed', 'tamper', 'mode', 'uid', 'mount', 'alias', 'late', 'wrong_origin'])
+def test_volatile_pair_uses_only_trusted_tmpfs_and_matching_worker(tmp_path, inputs, monkeypatch, fault):
+  import os
+  import zipfile
+  inputs[-1](runtime=True)
+  ns = {}
+  exec(cpu.worker_program(True, restricted=True), ns)
+  # Only simulate ownership in this temporary tree, never change a real owner.
+  real = Path.lstat
+  def trusted(path):
+    st = real(path)
+    return NS(st_uid=0, st_mode=st.st_mode, st_size=st.st_size, st_ctime_ns=st.st_ctime_ns, st_dev=st.st_dev, st_ino=st.st_ino)
+  monkeypatch.setattr(Path, 'lstat', trusted)
+  monkeypatch.setattr(os, 'geteuid', lambda: UID + int(fault == 'uid'))
+  for board, worker in [('comma', None), ('jetson', UID)]:
+    root = tmp_path/board
+    mount = root/'proc/self/mountinfo'
+    mount.parent.mkdir(parents=True)
+    fs = 'tmpfs' if fault != 'mount' else 'ext4'
+    mount.write_text(f'19 0 0:1 / /run rw,nosuid,nodev - {fs} tmpfs rw\n')
+    with tarfile.open(tmp_path/'pair'/(board+'-run.tar')) as layer:
+      assert set(layer.getnames()) == set(pair.image.runtime_assets(worker))
+      for entry in layer:
+        assert entry.name.startswith('run/') and '..' not in Path(entry.name).parts
+        file = root/entry.name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        if entry.issym():
+          file.symlink_to(entry.linkname)
+          assert file.resolve(strict=True).parent == root/'run/systemd/system'
+        else:
+          file.write_bytes(layer.extractfile(entry).read())
+    code = root/'run/nexo-fe-parked-code'
+    units = root/'run/systemd/system'
+    if worker is None:
+      unit, program = units/pair.image.OWNER, code/'owner.pyz'
+      assert 'Before=adbd.service' in unit.read_text() and 'Type=notify' in unit.read_text()
+      assert 'ConditionPathExists=/run/nexo-fe-parked-code/opt-in' in unit.read_text()
+      with zipfile.ZipFile(program) as owner:
+        assert b'/run/nexo-fe-parked-code/opt-in' in owner.read('__main__.py')
+        compile(owner.read('__main__.py'), 'boot', 'exec')
+    else:
+      unit, program = units/pair.BROKER, code/'ai3.py'
+      assert f'SocketUser={UID}\nSocketMode=0600' in (units/pair.image.SOCKET).read_text()
+    assert '/'+str(program.relative_to(root)) in unit.read_text()
+    if fault == 'mixed':
+      copy = root/'usr/lib/nexo-fe-parked'/program.name
+      copy.parent.mkdir(parents=True)
+      copy.write_bytes(program.read_bytes())
+    if fault == 'tamper':
+      program.write_bytes(program.read_bytes()+b' ')
+    if fault == 'mode':
+      code.chmod(0o777)
+    if fault == 'alias':
+      code.rename(root/'other')
+      code.symlink_to('../other')
+    if fault == 'late':
+      next(units.glob('*.wants/*')).unlink()
+    if fault == 'wrong_origin':
+      unit.write_bytes(pair.image.assets(worker)['etc/systemd/system/'+unit.name])
+    for verify in (cpu.image_files, ns['image_files']):
+      ok = set(verify(board, root, verify=True).values()) == {'present'}
+      assert ok == (fault is None or (board == 'comma' and fault == 'uid'))
+
+
+@pytest.mark.parametrize('problem', ['competing', 'override', 'partial', 'dependency', 'dropin'])
+def test_volatile_pair_never_publishes_a_partial_build(tmp_path, inputs, problem):
+  comma, host, stage = inputs
+  if problem == 'competing':
+    host['etc/systemd/system/nexo-fe-ai3.socket'] = b'untrusted'
+  if problem == 'override':
+    comma['run/systemd/system'] = '../tmp'
+  if problem == 'partial':
+    host['run/nexo-fe-parked-code/ai3.py'] = b'old'
+  if problem == 'dependency':
+    del host['usr/bin/python3']
+  if problem == 'dropin':
+    comma['run/systemd/system/adbd.service.d/extra.conf'] = b'unverified'
+  with pytest.raises(ValueError):
+    stage(runtime=True)
+  assert not (tmp_path/'pair').exists()
 
 
 def test_pair_preserves_existing_entries_and_checks_pins(tmp_path, inputs):
@@ -548,3 +630,103 @@ def test_committed_launcher_pins_only_the_boot_first_trial():
   assert 'pin='+digest.hexdigest()+'\n' in contents
   assert all(flag in contents for flag in ('--require-boot-pair', '--use-parked-ai3', '--check-existing-bulk', '--live-bulk-9001'))
   assert all(cmd not in contents for cmd in ('sudo', 'systemctl', 'chmod', 'reboot', 'set_adb', 'git checkout'))
+
+
+def test_passive_inventory_handles_jetson_mounts_without_identifiers(tmp_path):
+  root = tmp_path
+  for key, data in {
+    'proc/device-tree/model': 'NVIDIA Jetson Orin Nano Developer Kit\0',
+    'proc/sys/kernel/osrelease': '5.15.148-tegra\n',
+    'etc/nv_tegra_release': '# R36 (release), REVISION: 4.7, GCID: private\n',
+    'run/carrot-storage.json': '{"state":"protected","system_read_only":true,"serial":"private"}',
+    'proc/self/mountinfo': ('1 0 179:1 / / ro,relatime - ext4 /dev/mmcblk0p1 rw\n'
+                            + '2 1 0:2 / /run rw,nosuid,nodev shared:1 - tmpfs tmpfs rw\n'
+                            + '3 1 179:4 /runtime /opt/carrot-jetlink rw - ext4 /dev/disk/by-uuid/private rw\n'),
+  }.items():
+    out = root/key
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(data)
+  env = cpu.boot_environment(root)
+  assert 'private' not in str(env)
+  assert env['model'].startswith('NVIDIA Jetson') and env['l4t'] == '36.4.7' and env['storage_marker'] is True
+  mounts = env['mounts']
+  assert mounts['/usr'] == dict(own_mount=False, mode='ro', source='/dev/mmcblk0p1', fs='ext4')
+  assert mounts['/run'] == dict(own_mount=True, mode='rw', source=None, fs='tmpfs')
+  assert mounts['/opt/carrot-jetlink'] == dict(own_mount=True, mode='rw', source=None, fs='ext4')
+  (root/'run/carrot-storage.json').write_bytes(b'\xff')
+  assert cpu.boot_environment(root)['storage_marker'] is None
+
+
+@pytest.mark.parametrize('extra', ['--allow-parked-camera-cpu-to-jetson', '--live-bulk-9001', '--check-existing-bulk',
+                                   '--lossless-upload', '--inspect-boot-env'])
+def test_passive_inventory_never_authorizes_a_trial(monkeypatch, extra):
+  monkeypatch.setattr(cpu.sys, 'argv', ['check', '--parked-fe-no-research', '--inspect-boot-environment', extra])
+  with pytest.raises(SystemExit) as error:
+    cpu.main()
+  assert error.value.code == 2
+
+
+@pytest.mark.parametrize('fault', [None, 'park', 'warning', 'selector', 'route', 'listener', 'peer', 'malformed', 'exit'])
+def test_passive_inventory_without_comma_owner(monkeypatch, fault):
+  from contextlib import nullcontext
+  import io
+  import json
+  import os
+  import shlex
+  before = dict(usb0_ifindex=11, carrier=True, port7000_listeners=[70815])
+  report = dict(request_bulk=True, restricted=True, inventory_only=True, status='aborted')
+  calls = []
+  def parked(params, sm, wait):
+    assert sm.strict
+    if fault == 'warning' and calls:
+      raise ValueError('Camera warning')
+  def route(iface):
+    assert iface == 'usb0'
+    if fault == 'route':
+      raise ValueError('Wrong route')
+  def snapshot():
+    return dict(before, port7000_listeners=[1]) if calls and fault == 'listener' else before
+  def admit(params):
+    if fault == 'park':
+      raise ValueError('Park required')
+  sm = NS(strict=False, admit=admit)
+  monkeypatch.setattr(cpu.p, 'ncm_baseline', lambda: before)
+  monkeypatch.setattr(cpu.p, 'shutdown_link', lambda *a: None)
+  monkeypatch.setattr(cpu.p, 'parked', parked)
+  monkeypatch.setattr(cpu.p, 'sha256_file', lambda _: [cpu.v.MODEL])
+  monkeypatch.setattr(cpu.p, 'memory_floor', lambda _: None)
+  monkeypatch.setattr(cpu.v, 'bulk_gadget', lambda: None)
+  monkeypatch.setattr(cpu.v, 'agnos_profile', dict)
+  monkeypatch.setattr(cpu, 'stock_startup', dict)
+  monkeypatch.setattr(cpu, 'prebind_snapshot', dict)
+  monkeypatch.setattr(cpu, 'image_files', lambda *a, **kw: dict.fromkeys(('unit', 'program', 'wants', 'opt_in'), 'missing'))
+  monkeypatch.setattr(cpu, 'display_peer', lambda _: {'jetson_boot_id': 'second' if calls and fault == 'peer' else 'first'})
+  monkeypatch.setattr(cpu, 'management_selector', lambda: bool(calls and fault == 'selector'))
+  monkeypatch.setattr(cpu.v, 'home_ncm_snapshot', snapshot)
+  monkeypatch.setattr(cpu.probe, 'require_usb_route', route)
+  monkeypatch.setattr(cpu.probe, 'ssh_command', lambda _: ['mock'])
+  monkeypatch.setattr(cpu.p, 'capture', lambda *a, **k: pytest.fail('captured'))
+  monkeypatch.setattr(cpu, 'packed_program', lambda *a, **k: pytest.fail('worker prepared'))
+  host = dict(status='observed', interface3=False, ai3_state='missing', ai_interfaces=0, worker_uid=UID,
+              image=dict.fromkeys(('unit', 'program', 'wants', 'broker'), 'missing'), environment={'mounts': {}})
+  r, w = os.pipe()
+  with os.fdopen(r, 'rb') as stream, cpu.local_reads() as pool:
+    with os.fdopen(w, 'wb') as out:
+      out.write(b'{}' if fault == 'malformed' else json.dumps(host).encode())
+    def child(argv):
+      calls.append('inventory')
+      code = shlex.split(argv[1])[-1]
+      compile(code, 'read_only', 'exec')
+      assert 'boot_environment()' in code and all(x not in code for x in ('sudo', 'systemctl', 'cpu_host', 'send_ai_fd', 'socket.connect'))
+      return nullcontext(NS(stdin=io.BytesIO(), stdout=stream, wait=lambda timeout: int(fault == 'exit')))
+    monkeypatch.setattr(cpu.probe, 'child', child)
+    with pytest.raises(ValueError) if fault else nullcontext():
+      cpu.run_session(report, None, sm, pool)
+  assert calls == ([] if fault in ('park', 'route') else ['inventory'])
+  assert 'capture' not in report and 'boot_check' not in report and not report['upload_complete']
+  if not fault:
+    assert report['status'] == 'inventory_observed' and report['inventory']['kept']['same_listener']
+    assert set(report['inventory']['blocked']) == {'comma_boot_image_unverified', 'jetson_boot_image_unverified', 'jetson_usb_unverified',
+                                                 'comma_mapping_unverified', 'host_ai3_account_unverified', 'jetson_interface3_unverified'}
+  else:
+    assert report['status'] == 'aborted'

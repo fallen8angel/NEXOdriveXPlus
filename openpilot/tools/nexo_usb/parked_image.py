@@ -16,6 +16,7 @@ from openpilot.tools.nexo_usb.level5 import require, send_ai_fd
 
 OWNER = 'nexo-fe-parked.service'
 SOCKET = 'nexo-fe-ai3.socket'
+RUN_CODE = '/run/nexo-fe-parked-code'
 UNIT = agnos_image.UNIT.replace('detached bench', 'parked transport').replace(
   '/etc/nexo-fe-bench/detached', str(parked_boot.MARKER)).replace(
   'RuntimeDirectory=nexo-fe-bulk', 'RuntimeDirectory=nexo-fe-parked').replace(
@@ -68,7 +69,7 @@ def handoff(uid):
     send_ai_fd()
 
 
-def owner_archive():
+def owner_archive(*, runtime=False):
   # Start with the existing isolated, pinned FunctionFS descriptors. Only
   # include read-only systemd inspection from the bench session module.
   data = io.BytesIO()
@@ -87,7 +88,11 @@ def owner_archive():
     session = inspect.getsource(agnos_session)
     add(prefix+'agnos_session.py', session[:session.index('def verify_properties(')]+inspect.getsource(agnos_session.trusted_dir))
     add(prefix+'parked_boot.py', inspect.getsource(parked_boot))
-    add('__main__.py', 'from openpilot.tools.nexo_usb.parked_boot import main\nmain()\n')
+    if runtime:
+      add('__main__.py', 'from openpilot.tools.nexo_usb import parked_boot as b\n'
+          + f"b.MARKER = b.Path('{RUN_CODE}/opt-in')\nb.main()\n")
+    else:
+      add('__main__.py', 'from openpilot.tools.nexo_usb.parked_boot import main\nmain()\n')
   return data.getvalue()
 
 
@@ -105,6 +110,22 @@ def assets(uid=None):
           'etc/systemd/system/'+SOCKET: LISTEN.format(uid=uid).encode(),
           'etc/systemd/system/nexo-fe-ai3@.service': BROKER.encode(),
           'etc/systemd/system/sockets.target.wants/'+SOCKET: '../'+SOCKET}
+
+
+def runtime_assets(uid=None):
+  """One boot only. For a trusted early loader after /run is mounted and before PID 1 loads units."""
+  result = {}
+  for path, value in assets(uid).items():
+    if path.startswith('etc/systemd/system/'):
+      name = 'run/'+path.removeprefix('etc/')
+      if isinstance(value, bytes) and path.endswith('.service'):
+        value = value.replace(b'/usr/lib/nexo-fe-parked', RUN_CODE.encode()).replace(b'/etc/nexo-fe-parked', RUN_CODE.encode())
+    else:
+      name = RUN_CODE.lstrip('/')+'/'+Path(path).name
+      if path.endswith('/owner.pyz'):
+        value = owner_archive(runtime=True)
+    result[name] = value
+  return result
 
 
 def add_assets(tar, files):

@@ -422,3 +422,37 @@ bash -n "$BUILD_REVIEW/build-p24.sh"
 ajouatom/openpilot carrot-wip `37aecf1c6f5d8a048a1a5a11dcfa6d0f375ff423`의 tools/jetlink/setup_gadget.sh, install_server.sh와 openpilot/selfdrive/modeld/jetlink/mobile.py를 확인했습니다. Jetlink의 MIT 라이선스를 보존했습니다. FunctionFS를 바인딩 전에 준비하는 순서를 유지하고, 독립 gadget 재연결과 일반 그룹 USB 접근 권한은 이식하지 않았습니다. countpia-a/openpilot carrot-wip `a00bbf2937fd4b68e20623c1dc1aeda2a83a1b1b` 및 ajouatom/carrot-jetson main `d0dc96fa32410403dfb2fefff3e2909c11ec109b`도 대조했습니다.
 
 commaai/agnos-builder `c58d12b539d863edcec0f2daabda43604d7d9b38`의 build_system.sh, Dockerfile.agnos, Dockerfile.builder, userspace/usr/comma/set_adb.sh 및 서비스 순서에 한정합니다. 원본 빌더의 재배포 허가를 확인하지 않아 빌더를 동봉하지 않습니다. 사용자가 보유한 별도 개발용 사본에서만 세 파일의 해시를 확인한 뒤 조립 순서를 연결합니다.
+
+## b3568bd0 이후 읽기 전용 루트에서 부팅 준비 확인
+
+사용자가 보내 주신 AGNOS 18.4 기록에서 /, /etc, /usr는 읽기 전용이고 /run은 쓰기 가능한 tmpfs였습니다. 기존 g1에는 ncm.0과 ffs.adb만 있었습니다. 콤마4 전용 부팅 항목 4개와 이번 부팅의 매핑이 없어 통합 검사가 SSH 전에 중단됐습니다. usb0 인덱스 11과 7000번 리스너 70815는 검사 양 끝에서 같았습니다. Jetson 부팅 파일과 HUD 프레임률은 이번 기록으로 확인할 수 없습니다.
+
+### 시동을 켠 정차 상태에서 양쪽 구성 조회
+
+2019 넥쏘 FE의 P단과 주차 브레이크, 완전 정차, 정상 카메라, 기존 로컬 모델과 Display Only 연결을 확인해야 합니다. 검증한 실행 파일과 일치하는 커밋으로 아래 조회 전용 옵션만 사용하세요.
+
+```bash
+bash "$f" "$r" --inspect-boot-environment
+```
+
+이 모드는 콤마에 AI 부팅 파일이 없어도 정차 판정 후 기존 관리 대상에 한정해 USB NCM으로 SSH 조회를 합니다. 카메라 상태 메시지는 감시하지만 영상은 수집하지 않습니다. 점검 중 정차·경고·기존 HUD 응답·USB 상태와 7000번 수신 소켓을 반복 확인합니다. USB 경로, 관리 대상, Jetson 부팅 상태가 달라지면 중단합니다. 일반 통합 검사에서 콤마 매핑이 없으면 종전처럼 SSH 전에 중단합니다. 조회 모드와 통합 검사 옵션을 섞을 수 없습니다.
+
+- inventory_observed는 환경 조회가 끝났다는 뜻입니다. inventory.host, inventory.jetson, inventory.blocked, inventory.kept를 함께 확인하세요. blocked가 비어 있어도 실제 데이터 왕복, 부팅 성공, 원본 수치 일치나 화면 성능을 보증하지 않습니다.
+- storage_marker는 보호 상태 파일의 두 필드만 보여 줍니다. null은 미확인입니다. sysext_unit과 sysext_wanted는 각각 파일과 연결의 존재만 표시합니다. 실제 활성화, 영구 보존, 권한 또는 부팅 순서를 증명하지 않습니다.
+- 조회 중 AI 소켓과 전용 USB 장치를 열지 않습니다. ADB 변경, UDC 재연결, 리스너 교체, 재부팅, 보호 해제 및 실차 활성화는 수행하지 않습니다.
+
+### 개발 PC에서 1회 부팅용 파일 두 묶음 만들기
+
+위에서 설명한 승인된 비압축 개발용 원본 두 개와 전용 연구 계정을 검토한 후에만 사용합니다. 운영 기기에서 실행하지 마세요.
+
+```bash
+python3 -m openpilot.tools.nexo_usb.parked_pair \
+  --comma-base "$COMMA_BASE" --jetson-base "$JETSON_BASE" \
+  --jetson-research-uid "$RESEARCH_UID" --runtime-pair "$NEW_LAYERS"
+```
+
+comma-run.tar와 jetson-run.tar에는 /run 하위 파일만 들어갑니다. 두 보드의 기존 시스템 파일과 의존성, 전용 계정, 중복 구성, 부팅 연결을 모두 확인한 뒤 함께 생성합니다. 콤마는 adbd.service.wants에서 전용 서비스를 요청하고 Before=adbd.service로 순서를 정합니다. Jetson은 sockets.target.wants에서 전용 계정의 0600 소켓을 요청합니다. 기존 AGNOS 감시자만 UDC를 연결합니다. 전용 기능 준비에는 기존의 분리 상태와 Offroad 조건이 그대로 필요합니다. 정차 환경 조회로 이 조건을 대체할 수 없습니다.
+
+실제 부팅에는 각 보드의 신뢰된 초기 로더가 매번 /run 마운트 후 systemd가 대상 유닛을 읽기 전에 해당 보드의 검증된 파일을 제공해야 합니다. 이 로더가 동작하는지는 아직 확인하지 못했습니다. /run은 재부팅 시 사라지고, 일반 루트 이미지에 넣어 두면 tmpfs 아래에 가려질 수 있습니다. /data에서 뒤늦게 실행하거나 이미 연결된 장치에 적용하지 마세요. 3.499초의 서비스 시작 시각 차이는 한 번의 관측값으로, 고정 대기나 시작 순서 보장에 사용하지 않습니다.
+
+위에 기록한 당근 원본 37aecf1c의 바인딩 전 준비 순서와 Jetlink MIT 고지는 유지했습니다. /run 경로는 넥쏘 연구용입니다. 실제 기기에서 파일 해시와 별개로 이번 부팅의 매핑, Jetson 전용 계정·소켓과 인터페이스 3을 다시 확인해야 합니다.
