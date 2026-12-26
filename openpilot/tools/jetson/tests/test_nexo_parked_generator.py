@@ -20,7 +20,7 @@ def root_stat(monkeypatch):
   real = Path.lstat
   def trusted(path):
     st = real(path)
-    return NS(st_uid=0, st_mode=st.st_mode, st_size=st.st_size, st_ctime_ns=st.st_ctime_ns, st_dev=st.st_dev, st_ino=st.st_ino)
+    return NS(st_uid=0, st_gid=0, st_mode=st.st_mode, st_size=st.st_size, st_ctime_ns=st.st_ctime_ns, st_dev=st.st_dev, st_ino=st.st_ino)
   monkeypatch.setattr(Path, 'lstat', trusted)
 
 
@@ -89,10 +89,12 @@ def test_generate_and_verify_every_boot(tmp_path, monkeypatch, uid, fault):
 @pytest.mark.parametrize('fault', [None, 'missing', 'override', 'reversed', 'inactive', 'wants', 'path', 'after', 'failure', 'short', 'type'])
 def test_loaded_order(tmp_path, board, fault, monkeypatch):
   root_stat(monkeypatch)
+  monkeypatch.setattr(os, 'geteuid', lambda: 1093)
   program = tmp_path/'usr/lib/systemd/system-generators/nexo-fe-boot'
   program.parent.mkdir(parents=True)
   if fault != 'missing':
-    program.touch(mode=0o755)
+    program.write_bytes(image.generator(None if board == 'comma' else 1093))
+    program.chmod(0o755)
   name = image.OWNER if board == 'comma' else image.SOCKET
   def show(argv, **kwargs):
     assert argv[:6] == ['/usr/bin/busctl', '--system', '--auto-start=no', '--json=short', 'get-property', 'org.freedesktop.systemd1']
@@ -231,3 +233,40 @@ def test_guarded_boot_check(monkeypatch, fault):
   if not fault:
     assert report['status'] == 'boot_roundtrip_verified' and report['roundtrip']['ncm']['passed']
     assert report['roundtrip']['kept']['same_listener'] and report['roundtrip']['closed']
+
+
+@pytest.mark.parametrize('fault', ['runtime', 'empty', 'altered', 'duplicate', 'account', 'writable', 'link'])
+def test_registration_rejects_incomplete_or_modified_source(tmp_path, monkeypatch, fault):
+  root_stat(monkeypatch)
+  monkeypatch.setattr(os, 'geteuid', lambda: 1030 if fault == 'account' else 1000)
+  program = tmp_path/image.REGISTRATION
+  program.parent.mkdir(parents=True)
+  program.write_bytes(image.generator(1000))
+  program.chmod(0o755)
+  if fault == 'empty':
+    program.write_bytes(b'')
+  if fault == 'altered':
+    program.write_bytes(program.read_bytes()+b'#extra')
+  if fault == 'writable':
+    program.parent.chmod(0o777)
+  if fault == 'link':
+    saved = program.with_suffix('.other')
+    program.rename(saved)
+    program.symlink_to(saved)
+  if fault in ('duplicate', 'runtime'):
+    other = tmp_path/'run/systemd/system-generators/nexo-fe-boot'
+    other.parent.mkdir(parents=True)
+    if fault == 'runtime':
+      program.rename(other)
+    else:
+      other.symlink_to(program)
+  def read(args, **kwargs):
+    assert args[6].endswith('sockets_2etarget')
+    return '\n'.join(json.dumps(dict(type=k, data=v)) for k, v in zip(
+      ['s', 'as', 's', 't', 'as', 'as'], ['x', [], 'active', 55, [image.SOCKET], [image.SOCKET]], strict=True))
+  monkeypatch.setattr(subprocess, 'check_output', read)
+  outcome = c.boot_order('jetson', tmp_path)
+  assert not outcome['verified']
+  assert outcome['reason'] == dict(runtime='vendor_registration_missing', empty='generator_metadata',
+                                   altered='generator_mismatch', duplicate='generator_untrusted',
+                                   account='generator_account', writable='generator_parent', link='generator_untrusted')[fault]

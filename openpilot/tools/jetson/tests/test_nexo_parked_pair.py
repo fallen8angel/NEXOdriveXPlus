@@ -21,7 +21,8 @@ PROGRAMS = ('systemctl', 'bash', 'mount', 'umount')
 
 def stock_members(out, base, *, no_exec=None):
   for name, data in base.items():
-    if isinstance(data, bytes) and (name in ('usr/comma/adbd', 'usr/comma/set_adb.sh') or name.startswith(('usr/bin/', 'bin/'))):
+    if isinstance(data, bytes) and (name in ('usr/comma/adbd', 'usr/comma/set_adb.sh') or
+                                    name.startswith(('usr/bin/', 'bin/', 'usr/lib/systemd/system-generators/'))):
       entry = tarfile.TarInfo(name)
       entry.size, entry.mode = len(data), 0o644 if name == no_exec else 0o755
       if name != no_exec and name in ('usr/bin/mount', 'usr/bin/umount'):
@@ -51,14 +52,14 @@ def inputs(tmp_path, monkeypatch):
                 'etc/passwd': b'comma:x:1000:1000::/home/comma:/bin/bash\n'})
   monkeypatch.setattr(pair, 'ADBD_SHA', hashlib.sha256(comma['usr/comma/adbd']).hexdigest())
   jetson.update({'usr/bin/python3': '/usr/bin/python3.10', 'usr/bin/python3.10': ARM_HEADER})
-  def stage(uid=UID, trailer=b'', *, no_exec=None, overlays=False, runtime=False, generators=False):
+  def stage(uid=UID, trailer=b'', *, no_exec=None, overlays=False, runtime=False, generators=False, register=False):
     sources = [tmp_path/'stock.tar', tmp_path/'host.tar']
     for path, base in zip(sources, (comma, jetson), strict=True):
       with tarfile.open(path, 'x') as out:
         stock_members(out, base, no_exec=no_exec)
     with sources[-1].open('ab') as out:
       out.write(trailer)
-    pair.build_pair(*sources, uid, tmp_path/'pair', overlays=overlays, runtime=runtime, generators=generators)
+    pair.build_pair(*sources, uid, tmp_path/'pair', overlays=overlays, runtime=runtime, generators=generators, register=register)
   return comma, jetson, stage
 
 
@@ -758,3 +759,66 @@ def test_generator_pair_is_an_offline_review_artifact(tmp_path, inputs, failure)
       assert entry.name == 'run/systemd/system-generators/nexo-fe-boot'
       assert entry.isfile() and entry.mode == 0o755 and entry.uid == entry.gid == 0
       assert bundle.extractfile(entry).read() == file.read_bytes()
+
+
+@pytest.mark.parametrize('fault', [None, 'host_version', 'second', 'root_alias', 'shadow', 'missing_tool', 'old', 'nonexec',
+                                   'altered', 'wrong_worker', 'duplicate', 'lib', 'extra_owner', 'wrong_mode'])
+def test_vendor_registration_pair(tmp_path, inputs, fault):
+  comma, host, stage = inputs
+  stock_generator = 'usr/lib/systemd/system-generators/systemd-fstab-generator'
+  for base in (comma, host):
+    base.update({stock_generator: ARM_HEADER, 'usr/bin/busctl': ARM_HEADER, 'etc/keep': b'unchanged'})
+  host['etc/nv_tegra_release'] = b'# R36 (release), REVISION: 4.7, GCID: fixture\n'
+  entry = pair.image.REGISTRATION
+  if fault == 'host_version':
+    host['etc/nv_tegra_release'] = b'# R36 (release), REVISION: 4.6, GCID: fixture'
+  if fault == 'second':
+    host[entry] = b'owned'
+  if fault == 'shadow':
+    host['usr/local/lib/systemd/system-generators/nexo-fe-boot'] = b'other'
+  if fault == 'old':
+    host['run/nexo-fe-parked-code/ai3.py'] = b'stale'
+  if fault == 'root_alias':
+    comma['usr/lib/systemd/system-generators'] = '/data/openpilot'
+  if fault == 'missing_tool':
+    del host['usr/bin/busctl']
+  if fault == 'lib':
+    host['lib'] = '/tmp'
+  if fault == 'extra_owner':
+    host['etc/systemd/system/nexo-fe-ai3@other.service'] = b'stale'
+  out = tmp_path/'pair'
+  if fault not in (None, 'altered', 'wrong_worker', 'duplicate', 'wrong_mode'):
+    with pytest.raises(ValueError):
+      stage(register=True, no_exec=stock_generator if fault == 'nonexec' else None)
+    assert not out.exists()
+    return
+  stage(register=True)
+  first, second = out/'comma.tar', out/'jetson.tar'
+  for board, worker, source, artifact in [('comma', None, 'stock.tar', first), ('jetson', UID, 'host.tar', second)]:
+    base = tmp_path/source
+    with tarfile.open(base) as original, tarfile.open(artifact) as registered, tarfile.open(out/(board+'-registration.tar')) as delta:
+      assert registered.getnames() == original.getnames()+[entry]
+      assert artifact.read_bytes()[:original.offset] == base.read_bytes()[:original.offset]
+      assert delta.getnames() == [entry] and entry not in original.getnames()
+      for archive in (registered, delta):
+        record = archive.getmember(entry)
+        assert record.isfile() and record.uid == record.gid == 0 and record.mode == 0o755
+        assert archive.extractfile(entry).read() == pair.image.generator(worker)
+  pair.verify_registration(first, second, UID)
+  if fault == 'duplicate':
+    with tarfile.open(second, 'a:') as archive:
+      pair.image.add_assets(archive, pair.registered_files(UID))
+  if fault in ('altered', 'wrong_mode'):
+    with tarfile.open(second) as archive:
+      record = archive.getmember(entry)
+    with second.open('r+b') as dst:
+      if fault == 'altered':
+        dst.seek(record.offset_data)
+        dst.write(b'?')
+      else:
+        record.mode = 0o644
+        dst.seek(record.offset)
+        dst.write(record.tobuf())
+  if fault:
+    with pytest.raises(ValueError):
+      pair.verify_registration(first, second, UID+int(fault == 'wrong_worker'))

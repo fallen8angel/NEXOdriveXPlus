@@ -18,6 +18,7 @@ OWNER = 'nexo-fe-parked.service'
 SOCKET = 'nexo-fe-ai3.socket'
 RUN_CODE = '/run/nexo-fe-parked-code'
 GENERATOR = 'nexo-fe-boot'
+REGISTRATION = 'usr/lib/systemd/system-generators/'+GENERATOR
 GENERATED = '/run/systemd/generator'
 UNIT = agnos_image.UNIT.replace('detached bench', 'parked transport').replace(
   '/etc/nexo-fe-bench/detached', str(parked_boot.MARKER)).replace(
@@ -167,18 +168,25 @@ def generate_units(output, payload):
 def generator_entry(payload, board):
   import stat
   output = Path('/run/systemd/generator')
-  allowed = [Path(base)/'systemd/system-generators/nexo-fe-boot' for base in ('/etc', '/usr/lib', '/run')]
-  if (os.geteuid() != 0 or not sys.flags.isolated or not sys.flags.no_site or Path(sys.argv[0]) not in allowed
+  allowed = [Path(base)/'systemd/system-generators/nexo-fe-boot' for base in ('/etc', '/usr/lib', '/run', '/usr/local/lib')]
+  program = Path(sys.argv[0])
+  # Ubuntu may invoke the vendor generator via the merged-/usr alias.
+  if program == Path('/lib/systemd/system-generators/nexo-fe-boot'):
+    link = Path('/lib')
+    if link.lstat().st_uid or not link.is_symlink() or os.readlink(link) not in ('usr/lib', '/usr/lib'):
+      raise ValueError('Untrusted library alias')
+    program = allowed[1]
+  if (os.geteuid() != 0 or not sys.flags.isolated or not sys.flags.no_site or program not in allowed[:3]
       or sys.argv[1:] != [str(output), str(output)+'.early', str(output)+'.late']):
     raise ValueError('System generator invocation required')
   # Only the reviewed generator in a system-owned path can provide code.
   # Do not read executable material from the checkout, user data or the peer.
   if sum(os.path.lexists(p) for p in allowed) != 1:
     raise ValueError('Conflicting system generator')
-  for path in (Path(sys.argv[0]), output):
+  for path in (program, output):
     for node in (path, *path.parents):
       s = node.lstat()
-      correct = stat.S_ISREG(s.st_mode) if node == Path(sys.argv[0]) else stat.S_ISDIR(s.st_mode)
+      correct = stat.S_ISREG(s.st_mode) if node == program else stat.S_ISDIR(s.st_mode)
       if not correct or s.st_uid or s.st_mode & 0o022:
         raise ValueError('Untrusted system generator path')
   if board == 'comma':
@@ -214,7 +222,7 @@ def add_assets(tar, files):
       info.type, info.linkname = tarfile.SYMTYPE, content
       tar.addfile(info)
     else:
-      info.mode, info.size = 0o644, len(content)
+      info.mode, info.size = (0o755 if name == REGISTRATION else 0o644), len(content)
       tar.addfile(info, io.BytesIO(content))
 
 

@@ -1792,7 +1792,7 @@ def boot_order(board, root=Path('/')):
   name, parent = ('nexo-fe-parked.service', 'adbd.service') if comma else ('nexo-fe-ai3.socket', 'sockets.target')
   row = dict(verified=False, generators=[], reason='generator_missing')
   try:
-    for base in ('etc', 'usr/lib', 'run'):
+    for base in ('etc', 'usr/lib', 'run', 'usr/local/lib'):
       path = root/base/'systemd/system-generators/nexo-fe-boot'
       try:
         info = path.lstat()
@@ -1801,6 +1801,40 @@ def boot_order(board, root=Path('/')):
       if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or not info.st_mode & 0o100 or info.st_uid:
         return dict(row, reason='generator_untrusted')
       row['generators'].append(base)
+      if base == 'usr/lib':
+        # The staged vendor entry is the only persistent origin for this pair.
+        # Validate the installed bytes, not just a name and an executable bit.
+        if stat.S_IMODE(info.st_mode) != 0o755 or info.st_gid or not 0 < info.st_size <= 65536:
+          return dict(row, reason='generator_metadata')
+        ancestor = path.parent
+        while True:
+          st = ancestor.lstat()
+          if not stat.S_ISDIR(st.st_mode) or st.st_uid or st.st_mode & 0o022:
+            return dict(row, reason='generator_parent')
+          if ancestor == root:
+            break
+          ancestor = ancestor.parent
+        with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+          if not os.path.samestat(info, os.fstat(stream.fileno())):
+            return dict(row, reason='generator_changed')
+          raw = stream.read(65537)
+          end = path.lstat()
+          if not os.path.samestat(info, end) or end.st_ctime_ns != info.st_ctime_ns or len(raw) != info.st_size:
+            return dict(row, reason='generator_changed')
+        if not comma:
+          uid = os.geteuid()
+          if not 1000 <= uid < 65534:
+            return dict(row, reason='generator_account')
+          for pattern in (br'\nhandoff(%s)\n', br'\nSocketUser=%s\n'):
+            tag = pattern % str(uid).encode()
+            if raw.count(tag) != 1:
+              return dict(row, reason='generator_account')
+            raw = raw.replace(tag, pattern % b'<uid>')
+        pin = ('a893886ccfd44da00ad62878dbea965acb375527870fa29fd6922d67dd7fdac2' if comma else
+               'c341e40fdc98190865d7652a6e7a1c55e3179bf38536af338017d302fb721ee7')
+        if hashlib.sha256(raw).hexdigest() != pin:
+          return dict(row, reason='generator_mismatch')
+        row.update(registration='vendor', registration_ctime_ns=info.st_ctime_ns)
     def show(unit):
       # Properties.Get on already loaded units only. Do not ask PID 1 to load a unit.
       path = '/org/freedesktop/systemd1/unit/'+unit.replace('-', '_2d').replace('.', '_2e')
@@ -1842,6 +1876,8 @@ def boot_order(board, root=Path('/')):
       return row
     if len(row['generators']) != 1:
       return dict(row, reason='generator_conflict')
+    if row['generators'] != ['usr/lib']:
+      return dict(row, reason='vendor_registration_missing')
     unit = show(name)
     if (unit['FragmentPath'] != '/run/systemd/generator/'+name or unit['DropInPaths'] or target['DropInPaths']
         or not row['dependency'] or not row['after']):

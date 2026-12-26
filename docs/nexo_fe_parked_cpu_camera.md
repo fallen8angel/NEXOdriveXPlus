@@ -478,3 +478,30 @@ python3 -m openpilot.tools.nexo_usb.parked_pair \
 검증한 parked_check.sh에 커밋과 --check-boot-roundtrip을 전달하면 P단, 주차 브레이크, 차량·카메라 경고와 Display Only 상태, 경로와 7000번 리스너를 검사합니다. 양쪽에서 busctl의 자동 시작을 끈 상태로 로드된 유닛의 속성을 조회합니다. 생성 파일의 해시, PID 1의 로드 경로와 선후 관계, 이번 부팅의 소유자 PID·매핑과 호스트 소켓을 확인합니다. 빠진 항목은 inventory.blocked에 기록합니다. boot_roundtrip_blocked는 전송 전 중단이며 종료 코드는 1입니다. 권한 부족이나 조회 실패도 통과할 수 없습니다.
 
 조건이 충족되면 SSH로 검사 코드와 일회용 키 및 종료 확인 정보만 교환합니다. USB Bulk에서 임의의 16,319바이트를 보내고 32바이트 SHA-256 응답을 대조합니다. 순번·인증과 왕복 기한 50ms, 인터페이스 반환, 부팅 상태와 NCM·7000번 리스너 재확인을 모두 통과해야 boot_roundtrip_verified와 roundtrip_verified=true가 나옵니다. 이 검사는 영상, 추론, HUD 쓰기, 복귀 또는 주행 성능을 판정하지 않습니다. 설치 승인이나 실차 제어에 사용하지 마세요.
+
+### 8c36a915 이후의 영구 등록과 재설치 없는 변경 범위
+
+8c36a915 실기 로그에서 두 보드 모두 generator_missing이었고 확장 서비스의 시작 시각은 0이었습니다. 콤마4의 AGNOS 감시자와 adbd 시작 시각은 각각 11.052853초와 11.921780초였습니다. Jetson의 보호 서비스 시작과 sockets.target 활성 시각은 각각 7.520042초와 9.275068초였습니다. 각 보드의 부팅 기준 시각입니다. 두 시계를 직접 비교하거나 고정 대기 시간으로 사용하지 않습니다. NCM과 7000번 리스너는 검사 양 끝에서 같았습니다. 데이터는 전송되지 않았습니다.
+
+당근 원본 ajouatom/openpilot carrot-wip 81e8957555b6f1b2f43a0c73fd57b995d2508183과 countpia-a/openpilot carrot-wip a00bbf2937fd4b68e20623c1dc1aeda2a83a1b1b의 setup_gadget.sh(8921ca5a), mobile.py(1f7a3152), usbbulk.py(bccd1de3)를 대조했습니다. 기존 Jetlink MIT 고지를 유지합니다. 당근의 tools/jetlink/build_offline_boot_patch.py(a40009af)에서 원본을 먼저 검증하고 필요한 변경만 분리하는 원칙을 참고했습니다. 해당 APP 이미지의 원시 오프셋과 offline_boot_hook.py(faa8a38c)의 HUD 의존성 변경은 적용하지 않습니다. ajouatom/carrot-jetson main d0dc96fa32410403dfb2fefff3e2909c11ec109b의 보호 정책과 commaai/agnos-builder c58d12b539d863edcec0f2daabda43604d7d9b38의 기존 ADB 바인딩 경로를 유지합니다.
+
+#### 승인된 개발용 시스템 사본에 등록
+
+일반 계정으로 개발 PC에서만 수행합니다. COMMA_BASE와 JETSON_BASE는 검증된 AGNOS 18.4 및 L4T 36.4.7의 비압축 시스템 tar입니다. RESEARCH_UID는 별도로 승인된 Jetson 전용 계정의 숫자 UID입니다. 실제 사용자 계정을 추측하지 마세요. NEW_PAIR는 아직 없는 경로이며 복사본 두 개를 저장할 공간이 필요합니다.
+
+```bash
+python3 -m openpilot.tools.nexo_usb.parked_pair \
+  --comma-base "$COMMA_BASE" --jetson-base "$JETSON_BASE" \
+  --jetson-research-uid "$RESEARCH_UID" --register-offline "$NEW_PAIR" &&
+python3 -m openpilot.tools.nexo_usb.parked_pair \
+  --comma-base "$NEW_PAIR/comma.tar" --jetson-base "$NEW_PAIR/jetson.tar" \
+  --jetson-research-uid "$RESEARCH_UID" --verify-registration
+```
+
+새 사본 각각에 systemd가 자동으로 탐색하는 usr/lib/systemd/system-generators/nexo-fe-boot 하나만 root 소유 0755로 등록합니다. 기존 tar의 데이터와 메타데이터를 바이트 단위로 대조하고 두 사본 모두 통과해야 출력합니다. comma-registration.tar와 jetson-registration.tar는 승인된 유지보수 경로에서 검토할 단일 파일 변경분입니다. 원래의 입력, DATA, 부트로더, 파티션 표, HUD, 7000번 서비스에 쓰지 않습니다. 전체 시스템 사본을 장치에 플래시하거나 변경분을 직접 풀지 마세요.
+
+검증된 배포 경로가 두 보드의 읽기 전용 시스템 영역에 이 변경분을 각각 반영할 수 있어야 합니다. 해당 경로는 현장 장비에서 확인되지 않았습니다. Git 업데이트와 /run 임시 생성만으로는 영구 등록이 되지 않습니다. 위의 --generators는 초기 로더용 검토본으로 유지하며 영구 등록 판정에 사용하지 않습니다.
+
+#### 등록 이후에만 시동 ON 정차 검사
+
+parked_check.sh의 --check-boot-roundtrip은 콤마4 영구 경로가 없으면 comma_registration_missing으로 즉시 종료하며 SSH, 영상, 데이터 교환을 시작하지 않습니다. 등록 후에는 두 보드에서 소유자·모드·파일 내용·계정과 실행 순서를 재검증합니다. 부팅 중 콤마의 첫 바인딩 이전 Offroad·미연결 조건과 기존 감시자 확인이 실패하면 정상 USB를 유지하고 전송을 보류합니다. 생성기가 있어도 전용 매핑과 소켓이 없으면 통과하지 않습니다. 주행 검증, 9,001쌍 검사, 장치 자동 설치는 수행하지 않습니다.

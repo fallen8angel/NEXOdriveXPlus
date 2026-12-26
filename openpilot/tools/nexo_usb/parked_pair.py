@@ -83,6 +83,12 @@ def inspect_base(archive, uid, files, *, built=False):
   # a tar link or run an executable from either input.
   names = {}
   parents = {str(p) for f in files for p in PurePosixPath(f).parents}
+  registering = image.REGISTRATION in files
+  if registering:
+    # A competing copy in a higher-priority path can mask a correct registration.
+    forbidden = set(image.assets(uid)) | set(image.runtime_assets(uid)) | set(image.runtime_assets(uid, generated=True))
+    for base in ('etc', 'run', 'usr/local/lib'):
+      parents.update(map(str, PurePosixPath(base+'/systemd/system-generators/'+image.GENERATOR).parents))
   parents.add('usr/bin')
   if uid is None:
     parents.update((START.rstrip('/'), 'usr/comma'))
@@ -95,6 +101,11 @@ def inspect_base(archive, uid, files, *, built=False):
     names[key] = entry
     if built and key in files:
       continue
+    if registering:
+      require(key not in forbidden and not key.startswith(('run/nexo-fe-parked-code/', 'run/nexo-fe-parked/')),
+              'Conflicting parked boot payload')
+      if key == 'lib' and entry.issym():
+        require(entry.uid == 0 and entry.linkname in ('usr/lib', '/usr/lib'), 'Unsupported library alias')
     require(key not in files and key != 'etc/nexo-fe-bench/detached'
             and not (path.name == image.GENERATOR and path.parent.name == 'system-generators')
             and not any(p in units or p.removesuffix('.d') in units for p in path.parts), 'Existing USB owner or socket')
@@ -110,6 +121,11 @@ def inspect_base(archive, uid, files, *, built=False):
         require(path.parent.name.endswith('.wants') and entry.issym(), 'Masked or replaced stock unit')
 
   startup_programs(archive, names, uid is None)
+  if registering:
+    for key in ('usr/bin/busctl', 'usr/lib/systemd/system-generators/systemd-fstab-generator'):
+      item = names.get(key)
+      require(item is not None and item.isfile() and item.size > 0 and item.uid == 0 and item.mode & 0o100
+              and not item.mode & 0o6022, 'Missing trusted boot dependency '+key)
 
   def read(key, limit=16384):
     entry = names.get(key)
@@ -141,7 +157,7 @@ def inspect_base(archive, uid, files, *, built=False):
   else:
     release = read('etc/nv_tegra_release')
     require(release.startswith(b'# R36 '), 'Jetson L4T R36 required')
-    if any(name.startswith('run/systemd/generator/') for name in files):
+    if registering or any(name.startswith('run/systemd/generator/') for name in files):
       require(release.startswith(b'# R36 (release), REVISION: 4.7,'), 'Jetson L4T 36.4.7 required for generator')
     read(SYSTEM+'sockets.target' if SYSTEM+'sockets.target' in names else 'lib/systemd/system/sockets.target')
     rows = [line.split(b':') for line in read('etc/passwd', 1 << 20).splitlines() if line]
@@ -157,7 +173,7 @@ def verify_asset(archive, entry, key, value, files):
     require(entry.issym() and entry.linkname == value and str(PurePosixPath(key).parent.parent/Path(value).name) in files,
             'Bad boot dependency')
   else:
-    require(entry.isfile() and entry.mode == 0o644 and entry.size == len(value)
+    require(entry.isfile() and entry.mode == (0o755 if key == image.REGISTRATION else 0o644) and entry.size == len(value)
             and archive.extractfile(entry).read() == value, 'Boot file mismatch')
 
 
@@ -178,8 +194,9 @@ def inspect_tar(path, uid, files, *, built):
     return len(names), offset
 
 
-def compose(source, destination, uid):
-  files = image.assets(uid)
+def compose(source, destination, uid, *, files=None):
+  if files is None:
+    files = image.assets(uid)
   # Preserve all existing metadata and payloads verbatim up to the tar end markers.
   with source.open('rb') as src, destination.open('xb') as dst:
     require(stat.S_ISREG(os.fstat(src.fileno()).st_mode), 'Regular build archive required')
@@ -190,6 +207,7 @@ def compose(source, destination, uid):
     image.add_assets(archive, files)
   total, _ = inspect_tar(destination, uid, files, built=True)
   require(total == count+len(files), 'Invalid boot append')
+  return offset
 
 
 def check_host(uid):
@@ -211,15 +229,50 @@ def verify_pair(comma, jetson, uid):
     inspect_tar(path, worker, image.assets(worker), built=True)
 
 
-def build_pair(comma, jetson, uid, output, *, overlays=False, runtime=False, generators=False):
+def registered_files(uid):
+  return {image.REGISTRATION: image.generator(uid)}
+
+
+def verify_registration(comma, jetson, uid):
+  """Verify both offline maintenance inputs independently of any running manager."""
   check_inputs(comma, jetson, uid)
-  require(sum((overlays, runtime, generators)) <= 1, 'Select only one layer type')
+  for path, worker in ((comma, None), (jetson, uid)):
+    inspect_tar(path, worker, registered_files(worker), built=True)
+
+
+def register_copy(base, board, worker, result):
+  # Register directly in a private COPY of the approved filesystem archive.
+  # Keep the one-file delta separate so a platform maintainer does not have
+  # to replace a rootfs, userdata, a bootloader or a partition table.
+  files = registered_files(worker)
+  target = result/(board+'.tar')
+  offset = compose(base, target, worker, files=files)
+  with base.open('rb') as original, target.open('rb') as registered:
+    while offset:
+      chunk = original.read(min(offset, 1024*1024))
+      require(chunk and registered.read(len(chunk)) == chunk, 'Original filesystem changed')
+      offset -= len(chunk)
+  delta = result/(board+'-registration.tar')
+  with tarfile.open(delta, 'x') as archive:
+    image.add_assets(archive, files)
+  with tarfile.open(delta, 'r:') as archive:
+    item, = archive.getmembers()
+    require(item.name == image.REGISTRATION and item.uid == item.gid == 0, 'Invalid registration layer')
+    verify_asset(archive, item, item.name, files[item.name], files)
+
+
+def build_pair(comma, jetson, uid, output, *, overlays=False, runtime=False, generators=False, register=False):
+  check_inputs(comma, jetson, uid)
+  require(sum((overlays, runtime, generators, register)) <= 1, 'Select only one layer type')
   require(not os.path.lexists(output), 'Fresh output required')
   # Publish only a complete pair. A second board failure leaves no first board artifact.
   with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
     result = Path(tmp)/'pair'
     result.mkdir(mode=0o700)
     for base, board, worker in ((comma, 'comma', None), (jetson, 'jetson', uid)):
+      if register:
+        register_copy(base, board, worker, result)
+        continue
       if overlays or runtime or generators:
         # Both builders can consume a separate small layer after the stock
         # export. Never package an account database or the base OS in it.
@@ -349,6 +402,8 @@ def main():
   action.add_argument('--overlays', type=Path, help='Emit only the paired offline build layers after both base checks')
   action.add_argument('--runtime-pair', type=Path, help='Build two volatile /run layers for a reviewed early boot loader')
   action.add_argument('--generators', type=Path, help='Build isolated system generators for review without registering them')
+  action.add_argument('--register-offline', type=Path, help='Register both generators in new offline copies and verify the one-file deltas')
+  action.add_argument('--verify-registration', action='store_true', help='Check persistent registrations in both offline copies')
   action.add_argument('--verify-built', action='store_true', help='Check both final tar inputs without modifying them')
   args = parser.parse_args()
   if args.prepare_agnos:
@@ -356,6 +411,14 @@ def main():
       parser.error('--prepare-agnos requires --output')
     prepare_builder(args.prepare_agnos, args.jetson_base, args.jetson_research_uid, args.output)
     print('별도 개발 PC용 build-p24.sh를 생성했습니다. 실행, 설치, 실제 부팅은 수행하지 않았습니다.')
+    return
+  if args.register_offline:
+    build_pair(args.comma_base, args.jetson_base, args.jetson_research_uid, args.register_offline, register=True)
+    print('개발용 사본 두 개의 systemd 영구 경로 등록과 단일 파일 변경분을 확인했습니다. 실기에는 적용하지 않았습니다.')
+    return
+  if args.verify_registration:
+    verify_registration(args.comma_base, args.jetson_base, args.jetson_research_uid)
+    print('두 사본의 영구 등록 파일이 일치합니다. 실제 부팅과 USB 왕복은 별도입니다.')
     return
   if args.verify_built:
     verify_pair(args.comma_base, args.jetson_base, args.jetson_research_uid)

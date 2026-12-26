@@ -8,12 +8,20 @@ r=${1:?검사할 커밋이 필요합니다}
 [[ $(git rev-parse --verify "$r^{commit}") == "$r" ]]
 git merge-base --is-ancestor "$r" FETCH_HEAD
 
+if [[ $# == 2 && $2 == --check-boot-roundtrip ]]; then
+  entry=/usr/lib/systemd/system-generators/nexo-fe-boot
+  if [[ ! -f "$entry" || ! -x "$entry" || -L "$entry" ]]; then
+    echo 'comma_registration_missing — 콤마4 영구 등록 파일을 확인하지 못했습니다. 등록 전에는 다시 검사하지 마세요.'
+    exit 1
+  fi
+fi
+
 d=$(mktemp -d /tmp/nexo-boot-p24-XXXXXXXX)
 trap 'rm -f -- "$d/parked_cpu.py" "$d/parked_shadow.py" "$d/level5.py"; rmdir "$d"' EXIT
 for f in parked_cpu.py parked_shadow.py level5.py; do
   git show "$r:openpilot/tools/nexo_usb/$f" > "$d/$f"
 done
-pin=ab502e8bcaa1dfd79355d916b1c63867943de36f8ca2331f89a79295f3d5e0bd
+pin=077d74452e5955ee9f3b53686db10df7d1d2024813c169e1b08ad09ff0a9a3e6
 sum=$(cat "$d"/{parked_cpu,parked_shadow,level5}.py | sha256sum)
 [[ ${sum%% *} == "$pin" ]] || { echo '검사 파일 해시 불일치'; exit 1; }
 log=$(mktemp "/tmp/nexo-boot-${r:0:8}-XXXXXXXX.log")
