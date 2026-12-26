@@ -21,7 +21,7 @@ PROGRAMS = ('systemctl', 'bash', 'mount', 'umount')
 
 def stock_members(out, base, *, no_exec=None):
   for name, data in base.items():
-    if isinstance(data, bytes) and (name in ('usr/comma/adbd', 'usr/comma/set_adb.sh') or
+    if isinstance(data, bytes) and (name in ('usr/comma/adbd', 'usr/comma/set_adb.sh', pair.LAUNCHER) or
                                     name.startswith(('usr/bin/', 'bin/', 'usr/lib/systemd/system-generators/'))):
       entry = tarfile.TarInfo(name)
       entry.size, entry.mode = len(data), 0o644 if name == no_exec else 0o755
@@ -38,6 +38,8 @@ def inputs(tmp_path, monkeypatch):
   monkeypatch.setattr(pair, 'os', NS(geteuid=lambda: 1092, path=pair.os.path, fstat=pair.os.fstat, open=pair.os.open,
                                       O_NOFOLLOW=pair.os.O_NOFOLLOW, O_NONBLOCK=pair.os.O_NONBLOCK))
   comma = {p: p.encode() for p in (*pair.STOCK, pair.COMMA)}
+  comma[pair.LAUNCHER] = b'launcher'
+  monkeypatch.setattr(pair, 'LAUNCHER_SHA', hashlib.sha256(comma[pair.LAUNCHER]).hexdigest())
   monkeypatch.setattr(pair, 'COMMA_SHA', hashlib.sha256(comma[pair.COMMA]).hexdigest())
   for key in (*pair.STOCK[3:], pair.COMMA):
     comma[pair.START+Path(key).name] = '/'+key
@@ -895,3 +897,85 @@ def test_vendor_registration_pair(tmp_path, inputs, fault):
   if fault:
     with pytest.raises(ValueError):
       pair.verify_registration(first, second, UID+int(fault == 'wrong_worker'))
+
+
+@pytest.mark.parametrize('fault', [None, 'other_board', 'tamper', 'changed_base', 'provider_failure', 'wrong_uid', 'rollback',
+                                   'missing_launcher', 'wrong_launcher', 'launcher_mode', 'wrong_unit'])
+def test_boot_packages_are_data_only_and_paired(tmp_path, inputs, monkeypatch, fault):
+  import json
+  import subprocess
+  comma, host, _ = inputs
+  bases = tmp_path/'comma.tar', tmp_path/'jetson.tar'
+  host['etc/nv_tegra_release'] = b'# R36 (release), REVISION: 4.7, GCID: fixture\n'
+  if fault == 'missing_launcher':
+    del comma[pair.LAUNCHER]
+  elif fault == 'wrong_launcher':
+    comma[pair.LAUNCHER] += b'!'
+  elif fault == 'wrong_unit':
+    comma[pair.COMMA] += b'!'
+  for source, board in zip(bases, (comma, host), strict=True):
+    board['usr/lib/systemd/system-generators/systemd-fstab-generator'] = ARM_HEADER
+    board['usr/bin/busctl'] = ARM_HEADER
+    board['etc/keep'] = b'private contents'
+    with tarfile.open(source, 'x') as tar:
+      stock_members(tar, board, no_exec=pair.LAUNCHER if fault == 'launcher_mode' else None)
+  originals = [p.read_bytes() for p in bases]
+  root = tmp_path/'output'
+  if fault in ('missing_launcher', 'wrong_launcher', 'launcher_mode', 'wrong_unit'):
+    with pytest.raises(ValueError, match='comma.sh|comma startup unit'):
+      pair.maintenance_inputs(*bases, UID, root, packages=True)
+    assert not root.exists() and originals == [p.read_bytes() for p in bases]
+    return
+  if fault == 'provider_failure':
+    pack = pair.registration_deb
+    def failure(change, payload):
+      if change['board'] == 'jetson':
+        raise OSError('host failed')
+      return pack(change, payload)
+    monkeypatch.setattr(pair, 'registration_deb', failure)
+    with pytest.raises(OSError, match='host failed'):
+      pair.maintenance_inputs(*bases, UID, root, packages=True)
+    assert not root.exists() and originals == [p.read_bytes() for p in bases]
+    return
+  pair.maintenance_inputs(*bases, UID, root, packages=True)
+  assert originals == [p.read_bytes() for p in bases]
+  manifest = root/'registration.json'
+  record = json.loads(manifest.read_bytes())
+  assert record['format'] == 'nexo-fe-parked-deb-v1'
+  packages = []
+  for base, change, worker in zip(bases, record['changes'], (None, UID), strict=True):
+    path = root/change['package']
+    packages.append(path)
+    assert change['operation'] == 'add_if_absent'
+    assert change['base_tar_sha256'] == hashlib.sha256(base.read_bytes()).hexdigest()
+    assert change['package_sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert change['rollback'] == dict(operation='remove_if_unchanged', path=change['path'], sha256=change['sha256'])
+    raw = path.read_bytes()
+    assert b'private contents' not in raw
+    assert subprocess.check_output(['dpkg-deb', '-f', str(path), 'Architecture']).strip() == b'arm64'
+    for flag in ('--ctrl-tarfile', '--fsys-tarfile'):
+      data = subprocess.check_output(['dpkg-deb', flag, str(path)])
+      with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        item, = tar.getmembers()
+        assert item.isfile() and item.uid == item.gid == 0
+        if flag == '--ctrl-tarfile':
+          assert item.name == './control' and item.mode == 0o644
+          assert change['base_tar_sha256'].encode() in tar.extractfile(item).read()
+        else:
+          assert item.name == pair.image.REGISTRATION and item.mode == 0o755
+          assert tar.extractfile(item).read() == pair.image.generator(worker)
+  if fault == 'other_board':
+    packages[0].write_bytes(packages[1].read_bytes())
+  elif fault == 'changed_base':
+    with bases[0].open('ab') as f:
+      f.write(bytes(1024))
+  elif fault == 'tamper':
+    packages[1].write_bytes(packages[1].read_bytes()+b'X')
+  elif fault == 'rollback':
+    record['changes'][0]['rollback']['sha256'] = '0'*64
+    manifest.write_text(json.dumps(record))
+  if fault:
+    with pytest.raises(ValueError):
+      pair.maintenance_inputs(*bases, UID+int(fault == 'wrong_uid'), root, verify=True, packages=True)
+  else:
+    pair.maintenance_inputs(*bases, UID, root, verify=True, packages=True)

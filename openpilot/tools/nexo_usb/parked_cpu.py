@@ -1917,8 +1917,16 @@ def startup_routes(board, environment, root=Path('/')):
         if not stat.S_ISDIR((root/parent).lstat().st_mode):
           return 'indirect'
       info = path.lstat()
-      if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or not 0 < info.st_size <= 131072:
-        return 'unexpected'
+      # Distinguish a metadata rejection from a content mismatch without
+      # opening an unexpected path or exporting its contents.
+      if not stat.S_ISREG(info.st_mode):
+        return 'not_regular'
+      if info.st_mode & 0o002:
+        return 'other_writable'
+      if info.st_mode & 0o020:
+        return 'group_writable'
+      if not 0 < info.st_size <= 131072:
+        return 'empty' if info.st_size == 0 else 'oversize'
       with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
         if not os.path.samestat(info, os.fstat(src.fileno())):
           return 'changed'
@@ -2049,9 +2057,17 @@ def boot_first(report, owner):
     raise ValueError('Parked boot owner required')
 
 
+def boot_peer_command(inventory, order, routes):
+  # Only build immutable source on the local reader. Keep the destination,
+  # route checks, SSH session and vehicle observations on the controller.
+  source = boot_host_source(inventory=inventory, order=order, routes=routes)
+  return str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)
+
+
 def read_boot_peer(report, row, args, check, pool, *, inventory=False):
-  source = boot_host_source(inventory=inventory, order=report.get('roundtrip_requested', False), routes=report.get('routes_requested', False))
-  command = args+[str(v.ROOT/'venv/bin/python')+' -I -B -c '+shlex.quote(source)]
+  program = guarded_read(report, 'boot_peer_program', check, boot_peer_command, inventory,
+                         report.get('roundtrip_requested', False), report.get('routes_requested', False), pool=pool)
+  command = args+[program]
   guarded_read(report, 'boot_route', check, probe.require_usb_route, 'usb0', pool=pool)
   row['ncm'] = {}
   with protected_ncm(report['ncm_start'], check, row['ncm'], pool) as guard:
@@ -3006,13 +3022,17 @@ def main():
     print('확인하지 못한 항목', ', '.join(row['blocked']) or '없음')
     if 'routes' in row:
       a, b = row['routes']['comma'], row['routes']['jetson']
+      print('콤마4 파일 판정', 'comma.service', a['service'], 'comma.sh', a['launcher'])
       print('콤마4 기본 비동기 시작 확인', a['stock_async'], '· USB 연결 전 실행 보장 미확인')
       print('Jetson HUD 시작 전 DATA 복원 관측', b['data_restore_observed'], '· 복원 시작 시 소켓 대상 이미 활성', b['sockets_already_active'])
       print('등록이나 USB 재연결을 실행하지 않았습니다.')
   if report['status'] == 'boot_roundtrip_blocked':
     print('전용 부팅 조건이 갖춰지지 않아 USB 전송 전에 중단했습니다.', ', '.join(report['inventory']['blocked']))
   if report['status'] == 'boot_roundtrip_verified':
-    print('전용 인터페이스 3의 데이터 왕복을 확인했습니다. 영상과 AI 성능은 검사하지 않았습니다.')
+    echo = report['roundtrip']
+    print('전용 인터페이스 3 왕복 확인', echo['request_bytes'], '바이트 송신', echo['reply_bytes'], '바이트 응답',
+          round(echo['elapsed_ns']/1e6, 3), 'ms')
+    print('검사 표본에서 NCM과 7000번 리스너를 확인했습니다. 실제 HUD 표시와 AI 성능은 미검증입니다.')
   return 0 if report['status'] in ('inventory_observed', 'boot_roundtrip_verified', 'parked_cpu_passed', 'parked_live_sample_passed') else 1
 
 

@@ -9,9 +9,14 @@ r=${1:?검사할 커밋이 필요합니다}
 git merge-base --is-ancestor "$r" FETCH_HEAD
 
 if [[ $# == 2 && $2 == --check-boot-roundtrip ]]; then
+  echo "verified_commit=$r"
+  # Surface metadata even when neither board has been provisioned. Do not
+  # follow links, read rejected files or start a remote session just for this.
+  LC_ALL=C /usr/bin/stat -c '%n | type=%F | mode=%a | uid=%u gid=%g | size=%s' -- \
+    /usr/lib/systemd/system/comma.service /usr/comma/comma.sh
   entry=/usr/lib/systemd/system-generators/nexo-fe-boot
   if [[ ! -f "$entry" || ! -x "$entry" || -L "$entry" ]]; then
-    echo 'comma_registration_missing — 콤마4 영구 등록 파일을 확인하지 못했습니다. 등록 전에는 다시 검사하지 마세요.'
+    echo 'comma_registration_missing — 콤마4 영구 등록 파일을 확인하지 못했습니다. 부팅 등록 전이므로 SSH·촬영·왕복 없이 중단합니다.'
     exit 1
   fi
 fi
@@ -21,7 +26,7 @@ trap 'rm -f -- "$d/parked_cpu.py" "$d/parked_shadow.py" "$d/level5.py"; rmdir "$
 for f in parked_cpu.py parked_shadow.py level5.py; do
   git show "$r:openpilot/tools/nexo_usb/$f" > "$d/$f"
 done
-pin=a5a38fc12d0ea961622f52108e4bcbb843429173b7407cebcd18c3175010900c
+pin=345808cc293c7dd89a3936d8aa038577d8507c5be41fbc77026ff1e06078edbe
 sum=$(cat "$d"/{parked_cpu,parked_shadow,level5}.py | sha256sum)
 [[ ${sum%% *} == "$pin" ]] || { echo '검사 파일 해시 불일치'; exit 1; }
 log=$(mktemp "/tmp/nexo-boot-${r:0:8}-XXXXXXXX.log")

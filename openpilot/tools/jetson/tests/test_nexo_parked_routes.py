@@ -139,3 +139,47 @@ def test_async_launcher_does_not_establish_prebind(tmp_path, monkeypatch, flags,
   assert row['launch_us'] < row['watcher_us'] < row['adbd_us']
   assert not row['watcher_after_launch'] and not row['adbd_after_launch']
   assert not row['stock_async'] and row['launcher'] == 'missing'
+
+
+@pytest.mark.parametrize('fault,expected', [('symlink', 'not_regular'), ('group', 'group_writable'), ('world', 'other_writable'),
+                                             ('empty', 'empty'), ('oversize', 'oversize'), ('different', 'different')])
+def test_comma_metadata_reason_precedes_digest(tmp_path, monkeypatch, fault, expected):
+  bus(monkeypatch, {})
+  for name in ('usr/lib/systemd/system/comma.service', 'usr/comma/comma.sh'):
+    p = tmp_path/name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if fault == 'symlink':
+      p.symlink_to('private-string')
+    else:
+      p.write_bytes({'empty': b'', 'oversize': bytes(131073)}.get(fault, b'private-string'))
+      p.chmod({'group': 0o664, 'world': 0o646}.get(fault, 0o644))
+  row = c.startup_routes('comma', {'mounts': {}}, tmp_path)
+  assert row['service'] == row['launcher'] == expected
+  assert not row['stock_async'] and 'private-string' not in json.dumps(row)
+
+
+@pytest.mark.parametrize('fault', ['park', 'program'])
+def test_boot_command_preparation_remains_guarded(monkeypatch, fault):
+  import threading
+  running = threading.Event()
+  release = threading.Event()
+  observer = threading.get_ident()
+  report = dict(routes_requested=True)
+  def prepare(**kwargs):
+    assert kwargs == dict(inventory=True, routes=True, order=False)
+    assert threading.get_ident() != observer
+    running.set()
+    assert release.wait(2)
+    raise ValueError('program')
+  def check():
+    assert threading.get_ident() == observer
+    if running.is_set():
+      release.set()
+      if fault == 'park':
+        raise ValueError('park')
+  monkeypatch.setattr(c, 'boot_host_source', prepare)
+  monkeypatch.setattr(c.probe, 'require_usb_route', lambda *args: pytest.fail('premature route'))
+  monkeypatch.setattr(c.probe, 'child', lambda *args: pytest.fail('premature SSH'))
+  with c.local_reads() as pool, pytest.raises(ValueError, match='^'+fault+'$'):
+    c.read_boot_peer(report, {}, [], check, pool, inventory=True)
+  assert report['stopped_at'] == 'boot_peer_program' and not report.get('ssh_started')

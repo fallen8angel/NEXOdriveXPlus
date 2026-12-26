@@ -536,3 +536,21 @@ python3 -B -m openpilot.tools.nexo_usb.parked_pair "${args[@]}" --verify-changes
 - ajouatom/openpilot `carrot-wip` 7c927b5a0cd1a2c9610b44a88f0428f02ebcc4a5의 tools/jetlink/install_updates.py(c88e6abd), install_protected.py(d25140a7), protected_storage.py(04218e03), finalize_sd_image.py(f1fff16c)의 기존 부팅 순서와 기본 설정을 비교했습니다. MIT 및 기존 Jetlink 고지를 유지합니다. 운영 업데이트 실행 파일은 교체하지 않습니다.
 - 같은 원본의 setup_gadget.sh(8921ca5a), openpilot/selfdrive/modeld/jetlink/mobile.py(1f7a3152), third_party/jetlink/jetlink/transport/usbbulk.py(bccd1de3)를 재확인했습니다. 기존 NCM과 ADB를 유지하기 위해 UDC 해제와 별도 가젯 구성을 이식하지 않았습니다. build_offline_boot_patch.py(a40009af)의 특정 이미지 전용 블록 변경도 사용하지 않습니다.
 - commaai/agnos-builder 18.4 c58d12b539d863edcec0f2daabda43604d7d9b38의 userspace/files/comma.service 및 userspace/usr/comma/comma.sh는 해시와 시작 순서만 비교했습니다. NEXO 9f1809099a94a9180d3d528c0c930e087419a75d의 protected_install.py 및 protected_ncm.py는 현재 바이트를 기준으로 비교합니다. 지원 범위 밖의 버전은 미확인으로 남깁니다.
+
+### 부팅 파일 권한과 유지보수 패키지 확인
+
+위 당근 원본과 AGNOS 18.4의 동일 커밋을 대조했습니다. 기본 `comma.service`는 tmux로 `/usr/comma/comma.sh`를 시작합니다. 시작 시각만으로 최초 USB 연결보다 먼저 실행된다고 보장할 수 없습니다. 보호형 Jetson에서도 DATA 복원이 시작될 때 이미 `sockets.target`이 활성 상태였던 표본이 있습니다. 실행 중인 가젯을 해제하거나 HUD 복원 경로에서 별도 프로그램을 실행하지 않습니다.
+
+`99f14033`의 두 파일 판정 `unexpected`는 파일 종류, 쓰기 권한 또는 크기 검사에서 중단된 경우입니다. 이 값만으로 실제 권한과 내용 일치 여부를 알 수 없습니다. 새 `--inspect-boot-routes`는 이 원인을 구분하며 SSH용 프로그램 작성 중에도 기존 정차 검사를 계속합니다. 검사 스레드의 시간과 경과 시간은 `monitor_cpu_ms.boot_peer_program`, `step_ms.boot_peer_program`에서 따로 확인합니다. 보조 스레드의 실행 시간이나 카메라 지연을 이 둘의 차로 추정하지 마세요.
+
+개발 PC에서 위와 같은 승인된 입력과 새 출력 경로를 사용합니다. 서명 전 검토용 ARM64 패키지를 만드려면 Python 3.12와 GNU ar, dpkg-deb가 필요합니다.
+
+```bash
+python3 -B -m openpilot.tools.nexo_usb.parked_pair "${args[@]}" --registration-packages "$NEW_PAIR" &&
+python3 -B -m openpilot.tools.nexo_usb.parked_pair "${args[@]}" --verify-packages "$NEW_PAIR"
+```
+
+- 양쪽 원본 및 콤마의 원본 서비스와 실행 스크립트를 확인합니다. 승인된 전용 계정이 있어야 하며 SSH 로그인 UID만으로 전용 계정을 지정할 수 없습니다.
+- 각 패키지에 설치 스크립트 없이 해당 보드의 `/usr/lib/systemd/system-generators/nexo-fe-boot` 하나만 담습니다. `registration.json`에는 원본과 패키지 해시, 경로가 비어 있을 때만 추가하는 조건, 추가한 파일과 일치할 때만 제거하는 원복 조건이 들어갑니다. 다시 생성하여 두 패키지와 목록을 전부 대조합니다.
+- 이 조건은 플랫폼 유지보수 절차에서 검증해야 합니다. 일반 패키지 설치로는 해당 조건이 강제되지 않습니다. 운영 기기에는 직접 설치하지 마세요. 양쪽 읽기 전용 시스템이 이 변경분을 승인하고 영구 반영할 방법은 미확인입니다. SD카드, AGNOS, 기존 서비스와 권한은 변경하지 않습니다.
+- 정차 검사 실행기의 `--check-boot-roundtrip`은 두 파일의 종류, 모드, UID, GID, 크기를 먼저 출력합니다. 콤마 등록 파일이 없으면 SSH나 촬영 없이 종료합니다. 양쪽 부팅 순서, 매핑, 전용 계정, 인터페이스 3과 정차 보호 조건을 확인한 뒤 임의 데이터 16,319바이트에 대한 SHA-256 응답 32바이트를 50ms 이내에 확인하고 양쪽 종료도 검증합니다. NCM과 7000번은 표본 기준이며 영상, 실시간 추론, 실물 HUD 동시 성능은 별도 검증 대상입니다.
