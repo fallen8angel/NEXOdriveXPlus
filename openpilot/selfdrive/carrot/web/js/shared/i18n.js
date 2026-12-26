@@ -278,6 +278,11 @@ function renderUIText() {
   setText("terminalSessionMeta", "/data/openpilot");
   setText("btnTerminalCtrlC", s.terminal_ctrl_c);
   setText("btnTerminalClear", s.terminal_clear);
+  setText("btnTerminalCopy", s.copy);
+  setText("terminalCopyTitle", s.terminal_copy_title);
+  setText("btnTerminalCopyClose", s.support_terminal_close);
+  setText("btnTerminalCopySelected", s.terminal_copy_selected);
+  setText("btnTerminalCopyAll", s.terminal_copy_all);
   setText("btnTerminalReconnect", s.terminal_reconnect);
   setText("logsDashcamTitle", s.logs_dashcam || "Dashcam");
   setText("logsScreenTitle", s.logs_screenrecord || "Screen Record");

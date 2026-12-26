@@ -48,7 +48,7 @@
       "kind": "bundle",
       "source": "src/entries/terminal.js",
       "path": "js/generated/terminal.js",
-      "hash": "4515d91426b99de8f461a4d78791a91127ec80e237f482f91499af6bd718c6f1"
+      "hash": "06abc9b3c91babbc7dc1406530ef3391b8d9f811ce521229f68da1f705966dc0"
     },
     {
       "id": "terminal.shared",
@@ -132,7 +132,7 @@
       "kind": "bundle",
       "source": "src/entries/terminal.css",
       "path": "css/generated/terminal.css",
-      "hash": "a9aecb2203d8fa58852a4a0a3dfb46f9cd95eca263ba428d105fe635caa9758f"
+      "hash": "3cb63b12b7b539eebe04f5af059550ffff1d35d5e0ed28aaf0e4ac48e693a73c"
     },
     {
       "id": "terminal.guest-styles",

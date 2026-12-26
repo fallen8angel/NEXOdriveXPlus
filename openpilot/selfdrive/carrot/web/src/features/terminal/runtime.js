@@ -1,5 +1,7 @@
 "use strict";
 
+import { createTerminalCopy } from "./copy.js";
+
 // Terminal page tmux WebSocket client.
 
 /* ---------- Terminal ---------- */
@@ -8,6 +10,7 @@ const terminalSessionMetaEl = document.getElementById("terminalSessionMeta");
 const terminalPageEl = document.getElementById("pageTerminal");
 const terminalScreenEl = document.getElementById("terminalScreen");
 const terminalOutputEl = document.getElementById("terminalOutput");
+const terminalCopy = createTerminalCopy(document.getElementById("terminalCopyDialog"));
 const terminalKeysEl = document.getElementById("terminalKeys");
 const btnTerminalCtrlCEl = document.getElementById("btnTerminalCtrlC");
 const btnTerminalClearEl = document.getElementById("btnTerminalClear");
@@ -1125,6 +1128,10 @@ function initTerminalBindings() {
     sendTerminalControl("ctrl_c");
   });
 
+  bindNodeOnce(document.getElementById("btnTerminalCopy"), "clickBound", () => {
+    terminalCopy?.open(terminalXtermActive ? terminalXterm : null, terminalLastScreen);
+  });
+
   bindNodeOnce(btnTerminalClearEl, "clickBound", () => {
     terminalFollowOutput = true;
     if (terminalXtermActive && terminalXterm) terminalXterm.clear();
@@ -1197,6 +1204,7 @@ function initTerminalPage() {
 
 function teardownTerminalPage() {
   terminalPageActive = false;
+  terminalCopy?.close();
   leaveTerminalKeyboardMode();
   window.CarrotSupportTerminal?.teardown?.();
   clearTerminalReconnectTimer();
