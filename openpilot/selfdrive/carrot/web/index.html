@@ -401,11 +401,27 @@
           <div class="terminal-toolbar">
             <div id="terminalSessionMeta" class="terminal-sessionMeta">IP</div>
             <div class="terminal-toolbar__actions">
+              <button id="btnTerminalCopy" class="smallBtn" type="button" aria-haspopup="dialog" aria-controls="terminalCopyDialog">Copy</button>
               <button id="btnSupportTerminalOpen" class="smallBtn terminal-support-open" type="button">Support</button>
               <button id="btnTerminalReconnect" class="smallBtn" type="button">Reconnect</button>
             </div>
           </div>
         </div>
+        <dialog id="terminalCopyDialog" class="terminal-copy" aria-labelledby="terminalCopyTitle">
+          <div class="terminal-copy__header">
+            <h2 id="terminalCopyTitle">Copy terminal output</h2>
+            <button id="btnTerminalCopyClose" class="smallBtn" type="button" autofocus>Close</button>
+          </div>
+          <textarea id="terminalCopyText" aria-labelledby="terminalCopyTitle" aria-describedby="terminalCopyHint"
+                    readonly inputmode="none" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+          <div class="terminal-copy__footer">
+            <div id="terminalCopyHint" role="status"></div>
+            <div class="terminal-copy__actions">
+              <button id="btnTerminalCopySelected" class="smallBtn" type="button" disabled>Copy selection</button>
+              <button id="btnTerminalCopyAll" class="smallBtn" type="button">Copy all</button>
+            </div>
+          </div>
+        </dialog>
         <div id="terminalScreen" class="terminal-screen">
           <pre id="terminalOutput" class="terminal-output">...</pre>
         </div>
