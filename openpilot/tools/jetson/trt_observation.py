@@ -27,7 +27,10 @@ SOFTWARE.
 from contextlib import ExitStack
 import hashlib
 import logging
+import mmap
+import os
 from pathlib import Path
+import stat
 
 ENGINE_SHA = '3bda5e88432cceda3af13fb4a83873befceb006b6dd76ce308c64e660e2f9648'
 PROFILE = 'carrot-offroad-cuda-recovery-v1'
@@ -48,8 +51,27 @@ def verify_cleanup(engine):
     raise RuntimeError('CUDA resource cleanup failed: ' + ', '.join(engine.cleanup_errors))
 
 
+def _load_fe_plan(runtime, path, expected):
+  """Use TensorRT 10.3's synchronous buffer overload on the private, completed FE plan."""
+  def opener(name, flags):
+    return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+  with open(path, 'rb', opener=opener) as source:
+    before = os.fstat(source.fileno())
+    if not (stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size and before.st_uid == os.geteuid()):
+      raise ValueError('Expected an exclusive, nonempty FE plan')
+    with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as view:
+      if hashlib.sha256(view).hexdigest() != expected:
+        raise ValueError('FE plan digest mismatch before load')
+      engine = runtime.deserialize_cuda_engine(view)
+    after = os.stat(path, follow_symlinks=False)
+    if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns or before.st_size != after.st_size:
+      raise ValueError('FE plan metadata changed during load')
+    return engine
+
+
 def engine_class(vendor, *, checked_graph_release=False):
-  """Backport cleanup only; refuse an unknown engine or TensorRT ABI."""
+  """Adapt the isolated loader and cleanup; refuse an unknown engine or TensorRT ABI."""
   if (vendor.trt.__version__ != '10.3.0'
       or hashlib.sha256(Path(vendor.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest() != ENGINE_SHA):
     raise ValueError('Observation runtime requires the pinned Carrot engine and TensorRT 10.3.0')
@@ -73,7 +95,7 @@ def engine_class(vendor, *, checked_graph_release=False):
   class ObservationEngine(vendor.TrtEngine):
     safety_profile = PROFILE
 
-    def __init__(self, plan_path, log_severity=trt.Logger.WARNING, device=None):
+    def __init__(self, plan_path, log_severity=trt.Logger.WARNING, device=None, *, expected_plan_sha256=None):
       self.logger = trt.Logger(log_severity)
       initialize = getattr(trt, 'init_libnvinfer_plugins', None)
       if initialize is not None:
@@ -81,8 +103,11 @@ def engine_class(vendor, *, checked_graph_release=False):
       if device is not None:
         cuda.set_device(device)
       self.runtime = trt.Runtime(self.logger)
-      with open(plan_path, 'rb') as source:
-        self.engine = self.runtime.deserialize_cuda_engine(source.read())
+      if expected_plan_sha256 is not None:
+        self.engine = _load_fe_plan(self.runtime, plan_path, expected_plan_sha256)
+      else:
+        with open(plan_path, 'rb') as source:
+          self.engine = self.runtime.deserialize_cuda_engine(source.read())
       if self.engine is None:
         raise RuntimeError(f'failed to deserialize engine {plan_path}')
       self.context = self.engine.create_execution_context()

@@ -1,0 +1,65 @@
+"""Five existing parked memory reads, no runtime or device operations."""
+import pytest
+
+from openpilot.tools.jetson import comma_research_audit, fe_study as study, nexo_n16_candidate_supervisor as supervisor
+from openpilot.tools.jetson import nexo_n16_partition_cpu_parity as parity
+from openpilot.tools.nexo_usb import fe_bench as cli
+
+
+@pytest.fixture
+def snapshot(tmp_path, monkeypatch):
+  monkeypatch.setattr(parity, 'ORT_CACHE', tmp_path/'nexo-n16-cpu-ort')
+  monkeypatch.setattr(parity, 'ORT_VALIDATION_CACHE', tmp_path/'nexo-ort-validation-deps')
+  monkeypatch.setattr(study, 'verify_ort', lambda *_: True)
+  monkeypatch.setattr(study, 'service_memory', lambda: {'carrot-jetlink-hud': {'anon': 240640}})
+  monkeypatch.setattr(study, 'hud_memory', lambda *_: {'renderer': {'Pss': 204800, 'Pss_File': 1024, 'Pss_Shmem': 0}})
+  monkeypatch.setattr(comma_research_audit, 'pss_snapshot', lambda *_: {})
+  monkeypatch.setattr(study.select, 'select', lambda *_: ([], [], []))
+  rows = [dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=(6546+i) << 20, AnonPages_bytes=value << 10,
+               Shmem_bytes=(40000-i) << 10, Dirty_bytes=0, Mlocked_bytes=True)
+          for i, value in enumerate((440000, 439000, 445000, 441000, 440100))]
+  rows[2].pop('Dirty_bytes')
+  monkeypatch.setattr(supervisor, 'memory_attribution', lambda: rows.pop(0))
+  report = dict(reverse_code='SSH_VERIFIED', ort_validation=dict(state='missing', matched=0), required_mib=6656,
+                model_verified=True, display_only=True, reverse_offroad=False, build_started=False, driving_approved=False,
+                production_cache_published=False, synthetic_passed=False)
+  study.parked_resources(supervisor, lambda: True, tmp_path, report)
+  assert not rows
+  return report
+
+
+def test_ranges_count_intermediate_extremes_without_changing_available(snapshot, capsys):
+  cli.show_resources(snapshot)
+  out = capsys.readouterr().out
+  assert 'AnonPages 439000 ~ 445000 (+100)' in out and 'Shmem 39996 ~ 40000 (-4)' in out
+  assert 'Dirty 미확인' in out and 'Mlocked 미확인' in out
+  assert '106.0 MiB' in out and 'Pss_File' in out and 'Pss_Shmem' in out and 'HUD 인코더 메모리(MiB) 미확인' in out
+
+
+@pytest.mark.parametrize('fault', ['legacy', 'short', 'total', 'available', 'type', 'bounds'])
+def test_unverified_samples_never_become_trends(snapshot, capsys, fault):
+  series = snapshot['memory_series_kib']
+  if fault == 'legacy':
+    del snapshot['memory_series_kib']
+  elif fault == 'short':
+    series.pop()
+  else:
+    series[1].update({'total': {'MemTotal': 8191 << 10}, 'available': {'MemAvailable': 1},
+                      'type': {'AnonPages': False}, 'bounds': {'AnonPages': 9 << 20}}[fault])
+  cli.show_resources(snapshot)
+  out = capsys.readouterr().out
+  assert 'AnonPages 미확인' in out and '106.0 MiB' in out
+  if fault in ('type', 'bounds'):
+    assert 'Shmem 39996 ~ 40000 (-4)' in out
+
+
+def test_existing_rollup_includes_file_and_shared_pss(tmp_path):
+  base, proc = tmp_path/'groups', tmp_path/'proc'
+  service = base/'system.slice/carrot-jetlink-hud.service'
+  service.mkdir(parents=True)
+  (base/'cgroup.controllers').touch()
+  (service/'cgroup.procs').write_text('7\n')
+  (proc/'7').mkdir(parents=True)
+  (proc/'7/cmdline').write_bytes(b'python\0-m\0openpilot.tools.jetson.hud\0--renderer-child')
+  (proc/'7/smaps_rollup').write_text('Pss: 200 kB\nPss_File: 70 kB\nPss_Shmem: 0 kB\nother: 5 kB\n')
+  assert study.hud_memory(lambda: True, base, proc) == {'renderer': {'Pss': 200, 'Pss_File': 70, 'Pss_Shmem': 0}}

@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'fe_ort', 'fe_gelu', 'engine_experiments', 'model_accurac
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '171036a232b4fed911d3736c7a35bbf6be5b31be950c62dea3a6708cf773bb4c'
+PAYLOAD_SHA = '9f8a01acfa4c8f32a7635abdb685fca0606a73c7f09860dd17af9e76d4b7ab97'
 
 
 class Stop(RuntimeError):
@@ -412,7 +412,22 @@ def show_resources(reply):
     return {k.removesuffix('_bytes'): round(row[k]/1024, 1) for k in keys
             if isinstance(row, dict) and type(row.get(k)) is int and 0 <= row[k] <= 32 << 20}
   fields = ('MemTotal', 'MemFree', 'AnonPages', 'Shmem', 'Cached', 'SReclaimable', 'SUnreclaim', 'CmaTotal', 'CmaFree', 'nvmap_available_pool')
-  print('Jetson 메모리(MiB)', mib(reply.get('memory_kib'), (k + '_bytes' for k in fields)))
+  last = reply.get('memory_kib')
+  print('Jetson 메모리(MiB)', mib(last, (k + '_bytes' for k in fields)) or '미확인')
+  series = reply.get('memory_series_kib')
+  total = last.get('MemTotal_bytes') if isinstance(last, dict) else None
+  valid = (type(total) is int and 0 < total <= 16 << 20 and isinstance(series, list) and len(series) == 5
+           and all(isinstance(row, dict) and type(row.get('MemTotal')) is int and row['MemTotal'] == total
+                   and type(row.get('MemAvailable')) is int and row['MemAvailable'] == sample <= total
+                   for row, sample in zip(series, samples, strict=True)))
+  print('Jetson 메모리 5개 표본(KiB) · 최솟값 ~ 최댓값 (마지막 − 처음)')
+  for key in ('AnonPages', 'Shmem', 'SUnreclaim', 'Mlocked', 'Unevictable', 'Dirty', 'Writeback', 'CmaFree'):
+    points = [row.get(key) for row in series] if valid else []
+    if (points and all(type(v) is int and 0 <= v <= total for v in points)
+        and type(last.get(key+'_bytes')) is int and points[-1] == last[key+'_bytes']):
+      print(f'{key} {min(points)} ~ {max(points)} ({points[-1]-points[0]:+d})')
+    else:
+      print(key, '미확인')
   print('검사 프로세스 PSS(MiB)', mib(reply, ('probe_pss_kib',)).get('probe_pss_kib', '미확인'))
   services = reply.get('services_kib')
   seen = False
@@ -426,9 +441,8 @@ def show_resources(reply):
     print('서비스별 메모리 통계 미확인')
   hud = reply.get('hud_kib')
   for role, title in (('supervisor', '관리'), ('renderer', '렌더러'), ('encoder', '인코더')):
-    values = mib(hud.get(role) if isinstance(hud, dict) else None, ('Pss', 'Pss_Anon', 'Private_Dirty'))
-    if values:
-      print('HUD', title, '메모리(MiB)', values)
+    values = mib(hud.get(role) if isinstance(hud, dict) else None, ('Pss', 'Pss_Anon', 'Pss_File', 'Pss_Shmem', 'Private_Dirty'))
+    print('HUD', title, '메모리(MiB)', values or '미확인')
   if reply.get('reverse_code') != 'SSH_VERIFIED':
     raise Stop('역방향 SSH 미확인 · ORT 파일 해시 대조를 생략했습니다.')
   print('정차 자원 조회 완료 · 메모리 수치는 서로 겹칠 수 있습니다. 사전 조건 및 빌드 승인은 판정하지 않습니다.')
@@ -577,20 +591,26 @@ def summarize(reply, run, *, paced=False):
     if all(type(reply.get(k)) is int for k in ('memory_samples', 'stable_samples')):
       print('메모리 표본 수', reply['memory_samples'], '· 최장 연속 충족', reply['stable_samples'])
   heap = reply.get('heap') if isinstance(reply.get('heap'), dict) else {}
+  reserved = 0
   for key, name in (('entry', '시작 전'), ('export', '모델 변환 후'), ('reference', '원본 CPU 종료 후'),
                     ('cpu', '후보 CPU 비교 후'), ('handoff', 'CPU 프로세스 종료 후 빌드 준비'), ('parser', 'TensorRT 파싱 후')):
     mark = reply.get('entry_heap') if key == 'entry' else heap.get(key)
     keys = ('rss_before_kib', 'rss_after_kib', 'available_before_kib', 'available_after_kib')
     if isinstance(mark, dict) and all(type(mark.get(k)) is int and 0 < mark[k] <= 16 << 20 for k in keys):
+      if key != 'entry' and min(mark['available_before_kib'], mark['available_after_kib']) >= 2 << 20:
+        reserved += 1
       rss, after, free, current = (round(mark[k]/1024, 1) for k in keys)
       print(f'{name} · 검사 프로세스 RSS {rss} → {after} MiB · 시스템 여유 {free} → {current} MiB')
   if reply.get('missing'):
     print('확인되지 않은 모듈', ', '.join(label(s) for s in reply['missing']))
   if run:
+    memory_ok = (reserved == 5 and reply.get('memory_profile_verified') is True
+                 and all(type(reply.get(k)) is int and 2048 <= reply[k] <= 16384
+                         for k in ('min_ram_mib', 'build_min_mib', 'final_ram_mib')))
     peak = reply.get('cpu_peak_kib')
     if type(peak) is int and 0 < peak <= 16 << 20:
       print(f'변환·CPU 비교 프로세스의 최대 RSS {peak / 1024:.1f} MiB')
-    print('빌드 메모리 설정 검증', reply.get('memory_profile_verified') is True,
+    print('빌드 메모리 설정 검증', memory_ok,
           '· 원본·CPU·GPU 전체 출력 지문 일치', reply.get('same_outputs') is True)
     print('TensorRT 10.3.0 실행 버전 확인', reply.get('trt_version_verified') is True)
     for key, title in (('failed_phase', '중단 단계'), ('build_diagnosis', '빌드 오류 분류')):
@@ -598,6 +618,12 @@ def summarize(reply, run, *, paced=False):
         print(title, label(reply[key]))
     if type(reply.get('build_min_mib')) is int:
       print('빌드 중 최소 여유 RAM', reply['build_min_mib'], 'MiB')
+    elif type(reply.get('sampled_build_min_mib')) is int:
+      print('빌드 중 최소 여유 RAM', reply['sampled_build_min_mib'], 'MiB · 일부 표본만 확인')
+    if type(reply.get('final_ram_mib')) is int:
+      print('엔진 정리 후 여유 RAM', reply['final_ram_mib'], 'MiB')
+    if 'reason' not in reply and not memory_ok:
+      raise Stop('시험 중 2 GiB 여유 RAM 유지 증거가 불완전합니다.')
     for key, title in (('plan_sha256', '시험 엔진'), ('output_sha256', '전체 출력')):
       if isinstance(reply.get(key), str) and re.fullmatch('[a-f0-9]{64}', reply[key]):
         print(title, 'SHA-256', reply[key])
@@ -631,9 +657,8 @@ def summarize(reply, run, *, paced=False):
       or (run and (reply.get('gpu_bit_exact') is not True
                    or not all(isinstance(reply.get(k), str) and re.fullmatch('[a-f0-9]{64}', reply[k])
                               for k in ('plan_sha256', 'output_sha256'))
-                   or reply.get('same_outputs') is not True or reply.get('memory_profile_verified') is not True
-                   or reply.get('trt_version_verified') is not True or reply.get('cpu_passed') is not True
-                   or type(reply.get('min_ram_mib')) is not int or reply['min_ram_mib'] < 2048))
+                   or reply.get('same_outputs') is not True
+                   or reply.get('trt_version_verified') is not True or reply.get('cpu_passed') is not True))
       or phase != ('complete' if run else 'preflight_only')):
     raise Stop('검사 증거가 불완전합니다.')
   if run and paced:

@@ -1,7 +1,10 @@
 import asyncio
 import errno
 import json
+from pathlib import Path
 import struct
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +30,39 @@ from openpilot.selfdrive.carrot.carrot_navi import (
   _safe_send_json,
 )
 from openpilot.selfdrive.carrot.carrot_navi_cereal import CarrotNaviCerealPublisher, build_carrot_navi_payload
+
+
+ROOT = Path(__file__).resolve().parents[4]
+
+
+def test_live_cluster_ipc_defers_navigation_server_until_requested():
+  # Avoid reusing imports from the aiohttp server tests in this process.
+  code = """
+import sys
+from typing import get_type_hints
+sys.path.insert(0, "openpilot/selfdrive/carrot/cluster")
+import cluster_live
+import cluster_navi_source as source
+assert cluster_live.NaviIpcMediaSource is source.NaviIpcMediaSource
+assert "aiohttp" not in sys.modules
+assert "openpilot.selfdrive.carrot.carrot_navi" not in sys.modules
+
+receiver_type = get_type_hints(source.EmbeddedNaviReceiverServer.__init__)["receiver"]
+from openpilot.selfdrive.carrot import carrot_navi as server
+assert receiver_type is server.CarrotNaviReceiver
+assert get_type_hints(source._compact_app_status)["record"] == server.ItemRecord | None
+assert source.H264_DECODE_QUEUE_MAX == server.MAP_HZ_MAX == 60
+assert len(server.CATALOG) == 28
+assert source.NAVI_IPC_ITEM_KEYS == tuple(f"{kind}:{name}" for kind, name in server.CATALOG)
+assert source.DEFAULT_NAVI_PORT == server.DEFAULT_PORT == 7714
+"""
+  subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, check=True, timeout=30)
+
+
+def test_receiver_cli_can_still_run_directly_without_project_import_path():
+  script = ROOT / "openpilot/selfdrive/carrot/carrot_navi.py"
+  help_text = subprocess.check_output([sys.executable, "-IB", str(script), "--help"], cwd=ROOT, text=True, timeout=30)
+  assert "--no-cereal" in help_text and "--no-beacon" in help_text
 
 
 def requirements_query() -> dict:
@@ -392,12 +428,12 @@ def test_safe_websocket_error_send_ignores_closing_transport():
 
 
 def test_map_param_change_reconnects_websocket_with_new_manifest():
-  map_config = ["dark", "normal", 10, 3000]
+  map_config = ["dark", "normal", 10, 3000, 0.8]
 
   async def scenario():
     receiver = CarrotNaviReceiver(
       map_theme=map_config[0], map_type=map_config[1],
-      map_hz=map_config[2], map_bitrate_kbps=map_config[3],
+      map_hz=map_config[2], map_bitrate_kbps=map_config[3], screen_center_y_ratio=map_config[4],
     )
     client = TestClient(TestServer(create_app(receiver, lambda: tuple(map_config))))
     await client.start_server()
@@ -409,8 +445,9 @@ def test_map_param_change_reconnects_websocket_with_new_manifest():
       first_manifest = await first_control.receive_json()
       first_map = next(stream for stream in first_manifest["streams"] if stream["kind"] == "render")
       assert first_map["params"]["map_type"] == "normal"
+      assert first_map["params"]["screen_center_y_ratio"] == 0.8
 
-      map_config[:] = ["light", "satellite", 60, 12000]
+      map_config[:] = ["light", "satellite", 60, 12000, 0.68]
       message = await first_control.receive(timeout=2.0)
       assert message.type in (WSMsgType.CLOSE, WSMsgType.CLOSED)
 
@@ -422,6 +459,7 @@ def test_map_param_change_reconnects_websocket_with_new_manifest():
       assert second_map["params"]["map_type"] == "satellite"
       assert second_map["params"]["fps"] == 60
       assert second_map["params"]["h264_bitrate_kbps"] == 12000
+      assert second_map["params"]["screen_center_y_ratio"] == 0.68
     finally:
       if second_control is not None:
         await second_control.close()

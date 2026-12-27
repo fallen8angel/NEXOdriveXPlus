@@ -109,6 +109,7 @@ def worker(parent, release, stage, paced=False, sidecar=False):
 
 def verdict(result, *, paced=False):
   """Validate the complete experiment again before reporting any parity."""
+  from openpilot.tools.jetson.engine_experiments import fe_build_minimum, fe_cpu_reserved, fe_heap_reserved
   from openpilot.tools.jetson import fe_gelu as fe
   trials = result.get('trials')
   row = trials[0] if isinstance(trials, list) and len(trials) == 1 and isinstance(trials[0], dict) else {}
@@ -129,7 +130,13 @@ def verdict(result, *, paced=False):
         memory[name] = {k: mark[k] for k in keys}
   plan = row.get('plan_sha256')
   plan_seen = isinstance(plan, str) and bool(re.fullmatch('[a-f0-9]{64}', plan))
-  bounded = (len(memory) == 5 and row.get('parser_link_released') is True
+  low = fe_build_minimum(row)
+  final = row.get('memory_after')
+  remaining = final.get('MemAvailable_bytes') if isinstance(final, dict) else None
+  cpu_reserved = fe_cpu_reserved(memory)
+  reserved = (low is not None and low >= 2 << 30 and type(remaining) is int and 2 << 30 <= remaining <= 16 << 30
+              and cpu_reserved and fe_heap_reserved(memory.get('parser')))
+  bounded = (reserved and row.get('parser_link_released') is True
              and type(row.get('workspace_bytes')) is int and row['workspace_bytes'] == 256 << 20
              and row.get('strict_fp32') is True and row.get('fp16_flag') is False
              and type(row.get('optimization_level')) is int and row['optimization_level'] == 1)
@@ -159,11 +166,17 @@ def verdict(result, *, paced=False):
   if isinstance(detail, dict) and detail.get('category') in ('onnx_parse_failed', 'conv_gelu_tactic_unavailable',
                                                            'tactic_unavailable', 'memory_allocation_failed', 'unclassified'):
     answer['build_diagnosis'] = detail['category']
-  stats = row.get('build_memory')
-  if isinstance(stats, dict) and type(stats.get('samples')) is int and stats['samples'] > 0:
-    low = stats.get('host_memavailable_min_bytes')
-    if type(low) is int and 0 < low <= 16 << 30:
-      answer['build_min_mib'] = low >> 20
+  if low is not None:
+    answer['build_min_mib'] = low >> 20
+  else:
+    # A failed build has no post-build snapshot. Preserve the sampler's partial diagnostic only.
+    stats = row.get('build_memory')
+    if isinstance(stats, dict) and type(stats.get('samples')) is int and stats['samples'] > 0:
+      observed = stats.get('host_memavailable_min_bytes')
+      if type(observed) is int and 0 <= observed <= 16 << 30:
+        answer['sampled_build_min_mib'] = observed >> 20
+  if type(remaining) is int and 0 <= remaining <= 16 << 30:
+    answer['final_ram_mib'] = remaining >> 20
   for target, report in (('cpu', cpu), ('gpu', gpu)):
     if not isinstance(report, dict):
       continue
@@ -203,8 +216,10 @@ def verdict(result, *, paced=False):
     if not fe.paced_passed(record) and (checked or record is not None):
       return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if not checked:
+    low_observed = any(answer.get(key, 2048) < 2048 for key in ('build_min_mib', 'sampled_build_min_mib', 'final_ram_mib'))
     answer['reason'] = ('ENGINE_CLEANUP' if 'cleanup_error' in row else 'TRT_OR_MODEL_PREPARE' if cpu is None
                         else 'CPU_PARITY' if not answer['cpu_passed'] else
+                        'RAM_FLOOR' if low_observed or not cpu_reserved or (gpu is not None and not reserved) else
                         'GPU_TIMING' if exact and not fe.accepted(gpu, True) else 'GPU_REPLAY' if gpu is not None else 'TRT_BUILD_OR_LOAD')
   return answer
 
@@ -417,9 +432,10 @@ def hud_memory(current, base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
       else:
         continue
       row = pss_snapshot(int(pid), proc)
-      if row.get('available'):
-        result.setdefault(role, []).append({key: row[key+'_bytes'] >> 10 for key in ('Pss', 'Pss_Anon', 'Private_Dirty')
-                                            if key+'_bytes' in row})
+      if row.get('available') is True:
+        fields = ('Pss', 'Pss_Anon', 'Pss_File', 'Pss_Shmem', 'Private_Dirty')
+        result.setdefault(role, []).append({key: row[key+'_bytes'] >> 10 for key in fields
+                                            if type(row.get(key+'_bytes')) is int and row[key+'_bytes'] >= 0})
     if members() == pids:
       return {key: rows[0] for key, rows in result.items() if len(rows) == 1}
   except OSError:
@@ -453,6 +469,8 @@ def parked_resources(supervisor, current, cache, report):
   if type(pss) is int and pss > 0:
     report['probe_pss_kib'] = pss >> 10
   samples = []
+  series = []
+  fields = ('MemTotal', 'MemAvailable', 'AnonPages', 'Shmem', 'SUnreclaim', 'Mlocked', 'Unevictable', 'Dirty', 'Writeback', 'CmaFree')
   for index in range(5):
     if index:
       require(not select.select([0], [], [], .5)[0], 'INSTALL_OR_LINK')
@@ -462,7 +480,9 @@ def parked_resources(supervisor, current, cache, report):
     require(type(available) is int and type(total) is int and 0 < available <= total, 'INVALID_RAM')
     samples.append(available >> 10)
     require(available >= supervisor.RUNTIME_FLOOR, 'RAM_FLOOR')
-  report.update(available_kib=samples, free_mib=shutil.disk_usage(cache).free >> 20,
+    series.append({key: row[key+'_bytes'] >> 10 for key in fields
+                   if type(row.get(key+'_bytes')) is int and 0 <= row[key+'_bytes'] <= total})
+  report.update(available_kib=samples, memory_series_kib=series, free_mib=shutil.disk_usage(cache).free >> 20,
                 memory_kib={k: v >> 10 for k, v in row.items() if type(v) is int and v >= 0})
   require(current(), 'INSTALL_OR_LINK')
   # Collect RAM before the read-only hash pass to avoid counting its file cache as baseline.

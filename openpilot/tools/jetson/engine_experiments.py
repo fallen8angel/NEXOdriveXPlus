@@ -263,15 +263,21 @@ def build_memory(path=None):
   def sample():
     try:
       line = next(v for v in Path('/proc/meminfo').read_text().splitlines() if v.startswith('MemAvailable:'))
+      if line.split()[2:] != ['kB']:
+        raise ValueError('Unexpected MemAvailable units')
       value = int(line.split()[1]) * 1024
-      result['samples'] += 1
-      previous = result['host_memavailable_min_bytes']
-      result['host_memavailable_min_bytes'] = value if previous is None else min(previous, value)
+    except (OSError, ValueError, StopIteration):
+      result['incomplete'] = True
+      return
+    result['samples'] += 1
+    previous = result['host_memavailable_min_bytes']
+    result['host_memavailable_min_bytes'] = value if previous is None else min(previous, value)
+    try:
       if path is not None and (previous is None or value < previous):
         temporary = path.with_suffix('.tmp')
         temporary.write_text(json.dumps(result))
         temporary.replace(path)
-    except (OSError, ValueError, StopIteration):
+    except OSError:
       pass
   def observe():
     while not stop.wait(.25):
@@ -284,7 +290,35 @@ def build_memory(path=None):
   finally:
     stop.set()
     thread.join(timeout=1)
+    if thread.is_alive():
+      result['incomplete'] = True
     sample()
+
+
+def fe_build_minimum(row):
+  """Combine worker snapshots and the separate builder sampler, including both boundary reads."""
+  stats = row.get('build_memory')
+  if (not isinstance(stats, dict) or type(stats.get('samples')) is not int or stats['samples'] < 2
+      or stats.get('incomplete', False) is not False):
+    return None
+  values = [stats.get('host_memavailable_min_bytes')]
+  for name in ('memory_before', 'memory_after_build'):
+    snapshot = row.get(name)
+    if not isinstance(snapshot, dict):
+      return None
+    values.append(snapshot.get('MemAvailable_bytes'))
+  if all(type(value) is int and 0 <= value <= 16 << 30 for value in values):
+    return min(values)
+  return None
+
+
+def fe_heap_reserved(mark):
+  return isinstance(mark, dict) and all(type(mark.get(k)) is int and 2 << 20 <= mark[k] <= 16 << 20
+                                        for k in ('available_before_kib', 'available_after_kib'))
+
+
+def fe_cpu_reserved(marks):
+  return isinstance(marks, dict) and all(fe_heap_reserved(marks.get(stage)) for stage in ('export', 'reference', 'cpu', 'handoff'))
 
 
 def compare_outputs(observed, expected):
@@ -338,21 +372,36 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         release_link()
         row['parser_link_released'] = True
         row['parser_heap'] = fe_gelu.release_unused()
+        if not fe_heap_reserved(row['parser_heap']):
+          raise MemoryError('FE parser reserve below 2 GiB or unknown')
         fe_gelu.require_reserve()
 
       resources = bounded_vendor_builder(builder, 256, allow_low_memory=True, no_compilation_cache=True, on_verified=parsed)
       trial_workspace = 256 << 20
     with (build_memory(directory / 'build-memory.json') as low_water, checked_parser_input(trial) as release_link,
           trial_network_typing(builder, trt, trial['name']), resources):
+      if trial['name'] == fe_gelu.TRIAL:
+        initial = (row['memory_before'].get('MemAvailable_bytes'), low_water.get('host_memavailable_min_bytes'))
+        if not all(type(v) is int and 2 << 30 <= v <= 16 << 30 for v in initial):
+          raise MemoryError('FE initial build reserve below 2 GiB or unknown')
       builder.build_engine(trial['onnx'], plan, fp16=trial['fp16_flag'], timing_cache=None, workspace=trial_workspace,
                            optimization_level=trial.get('optimization_level', 3),
                            meta_extra={'experiment_only': True, 'source_model_sha256': MODEL_SHA})
+    if trial['name'] == fe_gelu.TRIAL and (plan.is_symlink() or not plan.is_file()):
+      raise ValueError('Expected regular FE plan before hashing')
     row.update(build_elapsed_s=round(time.monotonic() - started, 3), build_memory=low_water,
                memory_after_build=memory_snapshot(), plan_sha256=digest(plan),
                state='loading')
-    engine = engine_type(str(plan))
-    if trial['name'] == fe_gelu.TRIAL and (plan.is_symlink() or digest(plan) != row['plan_sha256']):
-      raise ValueError('FE plan changed during load')
+    if trial['name'] == fe_gelu.TRIAL:
+      minimum = fe_build_minimum(row)
+      if minimum is None or minimum < 2 << 30:
+        raise MemoryError('FE build reserve below 2 GiB or unknown')
+      fe_gelu.require_reserve()
+      engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'])
+      if plan.is_symlink() or not plan.is_file() or digest(plan) != row['plan_sha256']:
+        raise ValueError('FE plan changed during load')
+    else:
+      engine = engine_type(str(plan))
     expected_io = trial['interface']
     for side, bindings in (('inputs', engine.inputs), ('outputs', engine.outputs)):
       if set(bindings) != set(expected_io[side]):
@@ -493,6 +542,8 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     if selected_trial == fe_gelu.TRIAL:
       result['current_trial'] = selected_trial
       trial, fe_reference = fe_gelu.isolated_comparison(release / MODEL, stage / 'models', result, sidecar=fe_sidecar)
+      if not fe_cpu_reserved(result.get('heap')):
+        raise MemoryError('FE CPU reserve below 2 GiB or unknown')
       trials = [dict(trial, paced=paced, optimization_level=1)]
       store(report, result)
     import tensorrt as trt

@@ -1,6 +1,8 @@
 """Native builder boundary is simulated. No GPU, driving or panel claims."""
 import hashlib
 import sys
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import onnx
 import pytest
@@ -8,6 +10,85 @@ import pytest
 from openpilot.tools.jetson import engine_experiments as experiments, fe_gelu as fe, fe_study as study
 from openpilot.tools.jetson.tests.test_fe_study import proof
 from openpilot.tools.jetson.tests.test_trt_diagnostics import builder  # noqa: F401
+from openpilot.tools.nexo_usb import fe_bench
+
+
+@pytest.mark.parametrize('fault', ['exact', 'below', 'missing', 'boolean', 'incomplete', 'one', 'before',
+                                   'after_build', 'after', 'parser', 'reference'])
+def test_worker_reserve_independent_of_watchdog(fault):
+  result = proof()
+  row = result['trials'][0]
+  monitor = row['build_memory']
+  monitor['host_memavailable_min_bytes'] = 2 << 30
+  if fault == 'below':
+    monitor['host_memavailable_min_bytes'] -= 1024
+  elif fault == 'missing':
+    del row['build_memory']
+  elif fault == 'boolean':
+    monitor['host_memavailable_min_bytes'] = True
+  elif fault == 'incomplete':
+    monitor['incomplete'] = True
+  elif fault == 'one':
+    monitor['samples'] = 1
+  elif fault in ('before', 'after_build', 'after'):
+    row['memory_' + fault]['MemAvailable_bytes'] = (2 << 30) - 1024
+  elif fault == 'parser':
+    row['parser_heap']['available_after_kib'] = (2 << 20) - 1
+  elif fault == 'reference':
+    result['heap']['reference']['available_before_kib'] = (2 << 20) - 1
+  report = study.verdict(result)
+  for flag in ('memory_profile_verified', 'synthetic_passed', 'gpu_bit_exact'):
+    assert report[flag] is (fault == 'exact')
+  if fault in ('below', 'before', 'after_build'):
+    assert report['build_min_mib'] == 2047
+  if fault != 'exact':
+    assert report['reason'] == 'RAM_FLOOR' and 'output_sha256' not in report
+
+
+@pytest.mark.parametrize('fault', ['none', 'below', 'missing', 'boolean', 'final', 'heap', 'supervisor'])
+def test_terminal_rechecks_reserve(fault, capsys):
+  report = dict(study.verdict(proof()), phase='complete', driving_approved=False, production_cache_published=False,
+                model_verified=True, display_only=True, reverse_offroad=True, missing=[], ram_mib=6656, required_mib=6656,
+                min_ram_mib=2048, build_min_mib=2048, free_mib=4096, required_free_mib=4096)
+  if fault == 'none':
+    fe_bench.summarize(report, True)
+    assert '합성 입력 시험 통과' in capsys.readouterr().out
+    return
+  if fault == 'missing':
+    del report['build_min_mib']
+  elif fault == 'heap':
+    report['heap']['cpu']['available_after_kib'] = (2 << 20) - 1
+  elif fault == 'final':
+    report['final_ram_mib'] = 2047
+  elif fault == 'supervisor':
+    report['min_ram_mib'] = 2047
+  else:
+    report['build_min_mib'] = True if fault == 'boolean' else 2047
+  with pytest.raises(fe_bench.Stop, match='2 GiB'):
+    fe_bench.summarize(report, True)
+  assert '시험 통과' not in capsys.readouterr().out
+
+
+def test_bad_build_sample_is_not_erased_by_recovery(monkeypatch):
+  values = iter(('MemAvailable: 4000000 bytes', 'MemAvailable: 3100000 kB'))
+  monkeypatch.setattr(experiments, 'Path', lambda _: SimpleNamespace(read_text=lambda: next(values)))
+  with experiments.build_memory() as stats:
+    assert stats['incomplete'] is True
+  assert stats['incomplete'] is True and stats['host_memavailable_min_bytes'] == 3100000 * 1024
+
+
+def test_interrupted_build_preserves_diagnostic_only(capsys):
+  result = proof()
+  row = result['trials'][0]
+  del row['gpu_replay'], row['memory_after_build']
+  row.update(failed_phase='building', state='failed')
+  row['build_memory'].update(host_memavailable_min_bytes=(2 << 30) - 1024)
+  report = study.verdict(result)
+  assert report['reason'] == 'RAM_FLOOR' and report['sampled_build_min_mib'] == 2047
+  assert not report['synthetic_passed'] and 'build_min_mib' not in report
+  with pytest.raises(fe_bench.Stop, match='RAM_FLOOR'):
+    fe_bench.summarize(report, True)
+  assert '2047 MiB · 일부 표본만 확인' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('fault', ['reference', 'candidate', 'digest', 'parser', 'rss', 'precision', 'opt'])
@@ -47,7 +128,7 @@ def test_reject_before_trt(monkeypatch, tmp_path):
   assert all(min(mark.values()) > 0 for mark in result['heap'].values())
 
 
-@pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse'])
+@pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low'])
 def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F811
   trt = builder['trt']
   trt.BuilderFlag.DISABLE_COMPILATION_CACHE = 'no_cache'
@@ -101,6 +182,10 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   trt.Builder = Native
   builder['parse_ok'] = fault != 'parse'
   monkeypatch.setattr(fe, 'require_reserve', reserve)
+  monkeypatch.setattr(fe, 'release_unused', lambda: dict(rss_after_kib=100,
+                      available_before_kib=(2 << 20) - (fault == 'parser_low'), available_after_kib=2 << 20))
+  monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=3 << 30))
+  monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(dict(samples=1, host_memavailable_min_bytes=3 << 30)))
   path = tmp_path/'fixture.onnx'
   onnx.save(onnx.ModelProto(), path)
   monkeypatch.setattr(fe, 'CANDIDATE', hashlib.sha256(path.read_bytes()).hexdigest())
@@ -131,3 +216,24 @@ def test_live_memory_ignores_cache_swap_and_history(remaining, capsys):
   data['memavailable_kb'] = data['memtotal_kb'] + 1
   fe_check.memory_detail(reply)
   assert '가용 RAM 미확인' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('stage', ['export', 'reference', 'cpu', 'handoff'])
+def test_transient_cpu_shortfall_stops_before_cuda_import(stage, tmp_path, monkeypatch):
+  import json
+  import os
+  def fake_comparison(source, directory, result, **options):
+    snapshot = proof()
+    snapshot['heap'][stage]['available_before_kib'] = (2 << 20) - 1
+    result.update(cpu_replay=snapshot['cpu_replay'], heap=snapshot['heap'])
+    return {}, object()
+
+  monkeypatch.setattr(fe, 'isolated_comparison', fake_comparison)
+  monkeypatch.setattr(os, 'getsid', lambda _: os.getpid())
+  monkeypatch.setattr(sys, 'path', sys.path.copy())
+  monkeypatch.setitem(sys.modules, 'tensorrt', None)
+  experiments.worker(tmp_path, tmp_path, tmp_path, selected_trial=fe.TRIAL)
+  record = json.loads((tmp_path/'result.json').read_text())
+  assert record['state'] == 'failed' and record['trials'] == []
+  assert record['error'].startswith('MemoryError:')
+  assert study.verdict(record)['reason'] == 'RAM_FLOOR'

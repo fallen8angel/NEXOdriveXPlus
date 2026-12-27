@@ -1,5 +1,6 @@
 """FE pre-enqueue validation with simulated TensorRT metadata and CUDA statuses."""
 from contextlib import nullcontext
+import hashlib
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -33,6 +34,7 @@ def fe_engine():
 @pytest.mark.parametrize('fault', [
   'valid', 'vectorized', 'padded', 'nonlinear', 'host_location', 'wrong_address', 'aliased_device',
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
+  'low_before', 'low_during', 'low_after', 'missed_read',
 ])
 def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, fault):
   engine, trt = fe_engine()
@@ -80,15 +82,31 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   engine.warm, engine.run, engine.close = warm, run, lambda: calls.append('close')
   monkeypatch.setattr(trt_diagnostics, 'instrument_builder', lambda *a, **k: None)
   monkeypatch.setattr(experiments, 'checked_parser_input', lambda _: nullcontext())
-  monkeypatch.setattr(experiments, 'memory_snapshot', dict)
+  floor = 2 << 30
+  snapshots = iter((floor - 1024 * (fault == 'low_before'), floor - 1024 * (fault == 'low_after'), floor))
+  monitor = dict(samples=1, host_memavailable_min_bytes=floor)
+  monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=next(snapshots)))
+  monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(monitor))
+  monkeypatch.setattr(fe_gelu, 'require_reserve', lambda: None)
   monkeypatch.setattr(nexo_n16_trt_memory, 'bounded_vendor_builder', lambda *a, **k: nullcontext())
-  builder = NS(build_engine=lambda source, path, **k: path.write_bytes(b'simulated'))
+  def build(source, path, **kwargs):
+    monitor.update(samples=3, host_memavailable_min_bytes=floor - 1024 * (fault == 'low_during'),
+                   incomplete=fault == 'missed_read')
+    path.write_bytes(b'simulated')
+  builder = NS(build_engine=build)
   trial = dict(name=fe_gelu.TRIAL, interface=interface, strict_fp32=True, fp16_flag=False, sha256=fe_gelu.CANDIDATE,
                onnx='unused', full_model=True)
-  row, output = experiments.run_trial(trial, tmp_path/'stage', 2, builder=builder, engine_type=lambda _: engine,
+  def load(path, *, expected_plan_sha256):
+    assert expected_plan_sha256 == hashlib.sha256(b'simulated').hexdigest()
+    return engine
+  row, output = experiments.run_trial(trial, tmp_path/'stage', 2, builder=builder, engine_type=load,
                                       trt=trt, workspace=256 << 20, fe_reference=[object()])
   assert output is None and row['state'] == 'failed' and row['vehicle_approved'] is False
-  if fault in ('valid', 'warm_release'):
+  if fault in ('low_before', 'low_during', 'low_after', 'missed_read'):
+    assert row['failed_phase'] == ('building' if fault == 'low_before' else 'loading')
+    assert calls == [] and 'MemoryError' in row['error']
+    assert monitor['samples'] == (1 if fault == 'low_before' else 3)
+  elif fault in ('valid', 'warm_release'):
     assert row['fe_bindings_verified'] is True
     assert row['failed_phase'] == 'synthetic_inference'
     assert calls == (['warm', 'run', 'close'] if fault == 'valid' else ['warm', 'close'])
