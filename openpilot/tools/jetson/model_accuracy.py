@@ -46,18 +46,39 @@ class CPUReference:
     self.session = None
 
 
-def feeds_for_case(contract, index):
+def random_image(rng, shape, dtype):
+  """Preserve the original int64 draw sequence. Direct uint8 draws differ."""
+  import numpy as np
+  values = np.empty(shape, dtype)
+  flat = values.reshape(-1)
+  for start in range(0, flat.size, 65536):
+    part = flat[start:start+65536]
+    part[:] = rng.integers(0, 256, part.size)
+  return values
+
+
+def feeds_for_case(contract, index, *, bounded_memory=False):
   """Diverse but synthetic frames/contexts; never described as recorded driving."""
   import numpy as np
-  import onnx
   if type(index) is not int or not 0 <= index < CASES:
     raise ValueError('Unknown bounded synthetic case')
+  if not bounded_memory:
+    import onnx
   rng = np.random.default_rng(20261118 + index)
   feeds = {}
   for item in sorted(contract['inputs'], key=lambda v: v['name']):
     name, shape = item['name'], tuple(item['shape'])
-    dtype = onnx.helper.tensor_dtype_to_np_dtype(getattr(onnx.TensorProto, item['dtype']))
-    if name in ('img', 'big_img'):
+    image = name in ('img', 'big_img')
+    if bounded_memory:
+      # FE replays the checked original contract after the ONNX worker exits.
+      if item['dtype'] != ('UINT8' if image else 'FLOAT16'):
+        raise ValueError('Unexpected FE reference input dtype')
+      dtype = np.uint8 if image else np.float16
+    else:
+      dtype = onnx.helper.tensor_dtype_to_np_dtype(getattr(onnx.TensorProto, item['dtype']))
+    if image and bounded_memory:
+      values = np.full(shape, 0 if index == 0 else 255, dtype=dtype) if index < 2 else random_image(rng, shape, dtype)
+    elif image:
       values = np.full(shape, 0 if index == 0 else 255) if index < 2 else rng.integers(0, 256, shape)
     elif name == 'features_buffer':
       values = np.zeros(shape) if index == 0 else rng.uniform(-1, 1, shape)

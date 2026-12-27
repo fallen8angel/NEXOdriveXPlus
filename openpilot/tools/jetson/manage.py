@@ -1550,6 +1550,17 @@ def _python_gc():
           'monitoring_only': True}
 
 
+def _startup_pair(pair, stamp):
+  if not isinstance(pair, list) or len(pair) != 2:
+    return False
+  for item in pair:
+    if (not isinstance(item, list) or len(item) != 4 or type(item[0]) not in (int, float)
+        or not 0 <= item[0] <= stamp or not all(type(kb) is int and 0 < kb <= 16 << 20 for kb in item[1:])
+        or item[2] < item[1]):
+      return False
+  return pair[0][0] <= pair[1][0] and pair[0][2] <= pair[1][2]
+
+
 def performance_sample(units, root, interval=.35):
   """Read-only on-demand CPU/GPU/memory/scheduler/GC + HUD evidence.
 
@@ -1579,6 +1590,9 @@ def performance_sample(units, root, interval=.35):
   stamp = panel.get('updated')
   if type(stamp) in (int, float) and 0 <= time.monotonic() - stamp < 3:
     if type(panel.get('pid')) is int and panel['pid'] == pids.get('nexo-hud-renderer'):
+      for key in ('start_assets', 'start_font'):
+        if _startup_pair(panel.get(key), stamp):
+          hud[key] = panel[key]
       for key in ('start_trim_before_kb', 'start_trim_after_kb', 'start_trim_return', 'start_trim_ms'):
         value = panel.get(key)
         if type(value) in (int, float) and 0 <= value <= 16 << 20:
@@ -1624,6 +1638,7 @@ def read_performance_history(path=Path('/dev/shm/nexo-jetson/performance-history
               'gpu_load_pct', 'power_mode', 'memavailable_kb', 'max_runqueue_wait_ms',
               'panel_gap_count', 'panel_gap_delta', 'panel_gap_max_s',
               'encoder_expired_count', 'hud_trace_age_s', 'engine_state',
+              'renderer_pid', 'renderer_pss_kb', 'renderer_private_dirty_kb', 'renderer_anonymous_kb',
               'hud_gap_observed_in_interval')
     samples = [{k: row[k] for k in fields if k in row}
                for row in (value.get('samples') or [])[-48:] if isinstance(row, dict)]

@@ -35,6 +35,7 @@ def fe_engine():
   'valid', 'vectorized', 'padded', 'nonlinear', 'host_location', 'wrong_address', 'aliased_device',
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype',
+  'stale_warmup', 'stale_sample', 'stale_final',
 ])
 def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, fault):
   engine, trt = fe_engine()
@@ -75,12 +76,23 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
 
   def warm():
     calls.append('warm')
+    # New chunking must not change a single input element, even across both images.
+    rng = np.random.default_rng(20261115)
+    for key in ('big_img', 'img'):
+      host = items[key].host
+      np.testing.assert_array_equal(host, rng.integers(0, 256, host.shape).astype(host.dtype))
+    items['outputs'].host.fill(0)
     if fault == 'warm_release':
       engine.cleanup_errors.append('graph_destroy')
     return 'simulated'
 
   def run():
     calls.append('run')
+    if fault.startswith('stale_'):
+      pending = {'stale_warmup': 1, 'stale_sample': 5, 'stale_final': 6}[fault]
+      if calls.count('run') != pending:
+        items['outputs'].host.fill(0)
+      return {'outputs': items['outputs'].host}
     raise RuntimeError('simulated stop after binding admission')
 
   engine.warm, engine.run, engine.close = warm, run, lambda: calls.append('close')
@@ -110,6 +122,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert row['failed_phase'] == ('building' if fault == 'low_before' else 'loading')
     assert calls == [] and 'MemoryError' in row['error']
     assert monitor['samples'] == (1 if fault == 'low_before' else 3)
+  elif fault.startswith('stale_'):
+    assert row['failed_phase'] == 'synthetic_inference' and 'finite' in row['error']
+    assert calls.count('run') == {'stale_warmup': 1, 'stale_sample': 5, 'stale_final': 6}[fault]
+    assert calls[-1] == 'close'
   elif fault in ('valid', 'warm_release'):
     assert row['fe_bindings_verified'] is True
     assert row['failed_phase'] == 'synthetic_inference'

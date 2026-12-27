@@ -56,8 +56,18 @@ def boot_key():
   return 'hud-boot:' + uuid.UUID(Path('/proc/sys/kernel/random/boot_id').read_text().strip()).hex
 
 
+def _release_decoded_heap():
+  # Reuse the native renderer's allocator check, only on the retiring GIF worker.
+  try:
+    from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
+    trim_glibc_heap()
+  except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+    pass
+
+
 class StartupAnimation:
-  def __init__(self, asset=ASSET, claim_cycle=claim, clock=time.monotonic, boot=boot_key, *, defer_decode=False):
+  def __init__(self, asset=ASSET, claim_cycle=claim, clock=time.monotonic, boot=boot_key, *, defer_decode=False, trim_after_playback=False):
+    self.trim_after_playback = trim_after_playback
     self.boot = boot
     self.claim_cycle, self.clock = claim_cycle, clock
     self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='hud-gif')
@@ -69,7 +79,7 @@ class StartupAnimation:
     self.cached = None
     self.cached_key = None
 
-  def cancel(self, reason="stale or missing data"):
+  def cancel(self, reason="stale or missing data", *, completed=False):
     if self.cycle:
       print('HUD startup:', reason, flush=True)
       self.finished = True
@@ -79,7 +89,13 @@ class StartupAnimation:
     # Once finished, the long-lived HUD must not retain the decoded GIF via Future.
     if self.finished and self.future is not None:
       self.future = None
-      self.pool.shutdown(wait=False, cancel_futures=True)
+      # Do not queue cleanup on interrupted/unsafe frames or wait for libc.
+      if completed and self.trim_after_playback:
+        try:
+          self.pool.submit(_release_decoded_heap)
+        except RuntimeError:  # already shutting down
+          pass
+      self.pool.shutdown(wait=False, cancel_futures=not completed)
 
   def close(self):
     self.finished = True
@@ -118,7 +134,8 @@ class StartupAnimation:
         print('HUD startup: playing', flush=True)
       elapsed = self.clock() - self.started
       if elapsed < 0 or elapsed >= ends[-1] + FADE_S:
-        self.cancel('completed' if elapsed >= 0 else 'clock error')
+        del frames  # Release the local reference before the worker can trim.
+        self.cancel('completed' if elapsed >= 0 else 'clock error', completed=elapsed >= 0)
         return frame
       index = next((i for i, end in enumerate(ends) if elapsed < end), len(frames) - 1)
       raw, width, height = frame

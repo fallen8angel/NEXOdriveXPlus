@@ -440,7 +440,7 @@ def install_adapters(native=False):
   from openpilot.tools.jetson.startup_animation import StartupAnimation
   startup = None
   try:
-    startup = StartupAnimation(defer_decode=True)
+    startup = StartupAnimation(defer_decode=True, trim_after_playback=native and os.environ.get('NEXO_PANEL_OWNER') == '1')
     import atexit
     atexit.register(startup.close)
   except (OSError, RuntimeError) as error:
@@ -561,15 +561,48 @@ def run_owned_session(run, owner):
     return run()
 
 
+def _startup_memory():
+  """Jetson monotonic time, process RSS/high-water and global availability, all in KiB."""
+  try:
+    from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+    rss = meminfo_bytes(Path('/proc/self/status'), ('VmRSS', 'VmHWM'))
+    available = meminfo_bytes(fields=('MemAvailable',))['MemAvailable_bytes']
+    return (round(time.monotonic(), 4), rss['VmRSS_bytes'] >> 10, rss['VmHWM_bytes'] >> 10, available >> 10)
+  except Exception:
+    return None
+
+
+def observe_font(load):
+  """Measure the native renderer's first Korean atlas only. Never change the font."""
+  measured = False
+
+  def wrapped(*args, **kwargs):
+    nonlocal measured
+    if measured:
+      return load(*args, **kwargs)
+    before = _startup_memory()
+    result = load(*args, **kwargs)
+    measured = True
+    after = _startup_memory()
+    if result is not None and before and after:
+      RENDER_TIMING['start_font'] = (before, after)
+    return result
+  return wrapped
+
+
 def trim_after_assets(open_renderer):
   """Return free glibc pages once after loading fonts/textures, never in the frame loop."""
   measured = False
 
   def start(renderer, *args, **kwargs):
     nonlocal measured
+    initial = _startup_memory() if not measured else None
     result = open_renderer(renderer, *args, **kwargs)
     if not measured:
       measured = True
+      loaded = _startup_memory()
+      if initial and loaded:
+        RENDER_TIMING['start_assets'] = (initial, loaded)
       try:
         started = time.monotonic()
         from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
@@ -655,6 +688,8 @@ def _main():
     if native and os.environ.get('NEXO_PANEL_OWNER') == '1':
       cls = cluster_renderer.ClusterUiRenderer
       cls.open = trim_after_assets(cls.open)
+      if callable(getattr(cls, '_load_korean_font', None)):
+        cls._load_korean_font = observe_font(cls._load_korean_font)
     import main as cluster
     scan = cluster.find_supported_usb_product
     def require_display(expected):

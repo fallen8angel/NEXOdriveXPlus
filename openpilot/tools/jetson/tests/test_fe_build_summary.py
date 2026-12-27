@@ -1,0 +1,139 @@
+"""Isolated TensorRT diagnostic tests. No CUDA calls or persistent engine."""
+import json
+from pathlib import Path
+import tracemalloc
+
+import pytest
+
+from openpilot.tools.jetson import trt_diagnostics as diag
+from openpilot.tools.jetson.tests.test_trt_diagnostics import builder  # noqa: F401
+
+
+def test_large_sidecar_keeps_full_atomic_file_and_bounded_verification(tmp_path):
+  path = tmp_path / 'experiment.build.json'
+  capture = diag.BuildSummary()
+  log = [{'severity': 'WARNING', 'message': 'x' * 2000}] * 2000
+  details = dict(state='built', workspace_bytes=256 << 20, optimization_level=1, tactic_sources='한글',
+                 log_tail=log, warning_error_tail=log[-200:])
+  capture.save(path, dict(state='building'))
+  assert capture.verified(path) is None
+  capture.save(path, details)
+  assert path.read_bytes() == json.dumps(details, indent=2).encode()
+  assert path.stat().st_size > 4 << 20
+  tracked = tracemalloc.is_tracing()
+  if not tracked:
+    tracemalloc.start()
+  try:
+    result = capture.verified(path)
+    if not tracked:
+      assert tracemalloc.get_traced_memory()[1] < 512 << 10
+  finally:
+    if not tracked:
+      tracemalloc.stop()
+  assert result['workspace_bytes'] == 256 << 20 and result['tactic_sources'] == '한글'
+  assert 'log_tail' not in result and 'warning_error_tail' not in result
+
+
+@pytest.mark.parametrize('fault', ['no_start', 'no_end', 'next_build', 'deleted', 'replaced', 'symlink', 'corrupt'])
+def test_no_evidence_from_stale_or_incomplete_file(tmp_path, monkeypatch, fault):
+  path = tmp_path / 'experiment.build.json'
+  capture = diag.BuildSummary()
+  if fault != 'no_start':
+    capture.save(path, dict(state='building'))
+  if fault != 'no_end':
+    capture.save(path, dict(state='built', workspace_bytes=256 << 20))
+  if fault == 'next_build':
+    capture.save(path, dict(state='building'))
+  elif fault == 'deleted':
+    path.unlink()
+  elif fault in ('replaced', 'symlink'):
+    copy = tmp_path / 'same.json'
+    copy.write_bytes(path.read_bytes())
+    if fault == 'replaced':
+      copy.replace(path)
+    else:
+      path.unlink()
+      path.symlink_to(copy)
+  elif fault == 'corrupt':
+    # Reproduce a same-size edit even if metadata cannot distinguish it.
+    original = path.lstat()
+    path.write_bytes(path.read_bytes().replace(b'268435456', b'268435455'))
+    monkeypatch.setattr(Path, 'lstat', lambda _: original)
+  assert capture.verified(path) is None
+
+
+@pytest.mark.parametrize('fault', ['first', 'last', 'native', 'ok'])
+def test_fe_capture_distinguishes_interrupted_snapshots_and_native_errors(builder, tmp_path, monkeypatch, fault):  # noqa: F811
+  vendor = builder['vendor']
+  path = builder['destination'].with_suffix('.build.json')
+  previous = b'previous diagnostic'
+  path.write_bytes(previous)
+  calls = []
+
+  def native(source, destination, **kwargs):
+    calls.append(True)
+    assert json.loads(path.read_bytes())['state'] == 'building'
+    if fault == 'native':
+      raise RuntimeError('original native failure')
+    return destination
+
+  replace = Path.replace
+  def interrupted(source, target):
+    if target == path and ((fault == 'first' and not calls) or (fault in ('last', 'native') and calls)):
+      raise OSError('injected save failure')
+    return replace(source, target)
+
+  monkeypatch.setattr(Path, 'replace', interrupted)
+  vendor.build_engine = native
+  def run(capture):
+    diag.instrument_builder(vendor, builder['trt'], analysis=lambda p: {}, summary=capture)
+    vendor.build_engine(tmp_path / 'unused', builder['destination'], workspace=256 << 20)
+
+  capture = diag.BuildSummary()
+  if fault == 'ok':
+    run(capture)
+    assert capture.verified(path)['workspace_bytes'] == 256 << 20
+    second = diag.BuildSummary()
+    run(second)
+    assert second.verified(path)['workspace_bytes'] == 256 << 20
+    assert capture.verified(path) is None and len(calls) == 2
+  else:
+    with pytest.raises(RuntimeError if fault == 'native' else OSError,
+                       match='original native failure' if fault == 'native' else 'injected save failure'):
+      run(capture)
+    assert capture.verified(path) is None
+    if fault == 'first':
+      assert not calls and path.read_bytes() == previous
+    else:
+      assert calls == [True] and json.loads(path.read_bytes())['state'] == 'building'
+    assert not path.with_suffix('.json.tmp').exists()
+    # A new, explicitly invoked build must acquire its own proof.
+    fault = 'ok'
+    run(capture)
+    assert capture.verified(path)['workspace_bytes'] == 256 << 20
+
+
+@pytest.mark.parametrize('message', ['한글', 'x'*16384, 'x'*16385, '넥쏘🎮'*20000, 'x' * 65537 + chr(0xd800)])
+@pytest.mark.parametrize('extra', [-1, 0, 1])
+def test_verbose_capacity_counts_encoded_bytes_and_never_splits_line(message, extra):
+  import io
+  expected = ('3 ' + message + '\n').encode(errors='replace')
+  start = (32 << 20) - len(expected) - extra
+  capture = dict(log_bytes=start, log_truncated=False)
+  stream = io.BytesIO()
+  diag._write_verbose(capture, stream, 3, message)
+  assert stream.getvalue() == (b'' if extra < 0 else expected)
+  assert capture == dict(log_truncated=extra < 0, log_bytes=start + len(stream.getvalue()))
+
+
+@pytest.mark.parametrize('failed', [None, 0, 1, 'exception'])
+def test_verbose_file_failure_does_not_break_native_logger(failed):
+  class Stream:
+    def write(self, data):
+      if failed == 'exception':
+        raise OSError('full')
+      return failed
+  capture = dict(log_bytes=0)
+  diag._write_verbose(capture, Stream(), 1, 'x'*65536)
+  assert capture['log_error'] == ('OSError' if failed == 'exception' else 'partial_write')
+  assert capture['log_bytes'] == (1 if failed == 1 else 0)

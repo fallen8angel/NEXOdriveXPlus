@@ -30,9 +30,13 @@ MODEL = 'openpilot/selfdrive/modeld/models/driving_supercombo.onnx'
 
 def digest(path):
   sha = hashlib.sha256()
-  with Path(path).open('rb') as source:
-    while chunk := source.read(1024 * 1024):
-      sha.update(chunk)
+  # Reuse the N16 trial's bounded read pattern on Python 3.10 too. Hashing
+  # the installed model is part of the FE check before sampling headroom.
+  block = bytearray(128 * 1024)
+  view = memoryview(block)
+  with Path(path).open('rb', buffering=0) as source:
+    while count := source.readinto(block):
+      sha.update(view[:count])
   return sha.hexdigest()
 
 

@@ -273,6 +273,7 @@ def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
     assert target[0, 0] == 2
     name = 'raw' if raw else 'repeat' if calls else 'first'
     calls.append(name)
+    value.fill(0)
     value[0, -1] = -0. if name == fault else np.nan if name == 'raw' and fault == 'nan' else 0.
     return {'outputs': value}
 
@@ -285,7 +286,7 @@ def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
     return report
 
   engine = SimpleNamespace(inputs={'img': target}, graph_exec=object(), host_input=lambda name: target, run=enqueue,
-                           run_without_graph=lambda: enqueue(True))
+                           outputs={'outputs': SimpleNamespace(host=value)}, run_without_graph=lambda: enqueue(True))
   monkeypatch.setattr(fe, 'compare', check)
   if fault in ('nan', 'shape', 'dtype'):
     with pytest.raises(ValueError):

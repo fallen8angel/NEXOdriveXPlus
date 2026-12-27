@@ -84,14 +84,109 @@ def analyze_model(path):
           'arithmetic_rewrite': False, 'gpu_verified': False, 'root_cause': 'not established'}
 
 
-def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, verbose_log=False, strict_fp32=False):
+def _write_verbose(capture, stream, severity, message):
+  """Respect the byte limit before writing any part of a line, even for Unicode."""
+  room = (32 << 20) - capture['log_bytes']
+  prefix = str(severity) + ' '
+  if len(prefix) + len(message) + 1 > room:
+    capture['log_truncated'] = True
+    return
+
+  def blocks():
+    yield prefix.encode(errors='replace')
+    for start in range(0, len(message), 16384):
+      yield message[start:start+16384].encode(errors='replace')
+    yield b'\n'
+
+  if len(message) <= 16384:
+    line = (prefix + message + '\n').encode(errors='replace')
+    size, chunks = len(line), (line,)
+  else:
+    # Do not duplicate an entire native diagnostic while TensorRT holds the builder.
+    size, chunks = sum(map(len, blocks())), blocks()
+  if size > room:
+    capture['log_truncated'] = True
+    return
+  try:
+    for data in chunks:
+      written = stream.write(data)
+      capture['log_bytes'] += written or 0
+      if written != len(data):
+        capture['log_error'] = 'partial_write'
+        return
+  except OSError as error:
+    capture['log_error'] = type(error).__name__
+
+
+class BuildSummary:
+  """Bind the small FE result to this build's complete, atomically saved sidecar."""
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.started = self.proof = None
+
+  def save(self, destination, details):
+    temporary = destination.with_suffix('.json.tmp')
+    started = self.started
+    self.reset()
+    if details['state'] != 'building' and started != destination:
+      return
+    digest = hashlib.sha256()
+    stream = temporary.open('xb')
+    try:
+      with stream:
+        for part in json.JSONEncoder(indent=2).iterencode(details):
+          data = part.encode('utf-8')
+          digest.update(data)
+          if stream.write(data) != len(data):
+            raise OSError('Incomplete FE build diagnostics')
+      temporary.replace(destination)
+    except BaseException:
+      temporary.unlink(missing_ok=True)
+      raise
+    if details['state'] == 'building':
+      self.started = destination
+    elif details['state'] in ('built', 'failed'):
+      keys = ('failure_diagnosis', 'workspace_bytes', 'optimization_level', 'tactic_sources',
+              'verbose_log_path', 'full_log_truncated', 'full_log_error')
+      self.proof = (destination, destination.stat(), digest.digest(), {k: details.get(k) for k in keys})
+
+  def verified(self, path):
+    if self.proof is None:
+      return None
+    destination, original, expected, summary = self.proof
+    if path != destination:
+      return None
+
+    def unchanged():
+      current = path.lstat()
+      return (current.st_ino == original.st_ino and current.st_dev == original.st_dev
+              and current.st_size == original.st_size and current.st_ctime_ns == original.st_ctime_ns)
+
+    try:
+      if not unchanged() or not path.is_file() or path.is_symlink():
+        return None
+      digest = hashlib.sha256()
+      block = memoryview(bytearray(64 << 10))
+      with path.open('rb') as stream:
+        while size := stream.readinto(block):
+          digest.update(block[:size])
+      if unchanged() and digest.digest() == expected:
+        return summary
+    except OSError:
+      return None
+
+
+def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, verbose_log=False, strict_fp32=False, summary=None):
   """Instrument this module's logger only; all CUDA/build calls remain upstream."""
   if trt.__version__ != '10.3.0':
     raise ValueError('NEXO TensorRT diagnostics require TensorRT 10.3.0')
   if hashlib.sha256(Path(vendor.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest() != BUILD_SHA:
     raise ValueError('NEXO TensorRT diagnostics require the pinned Carrot builder')
   installed = vendor.build_engine
-  if getattr(installed, 'nexo_diagnostics', None) == profile:
+  if getattr(installed, 'nexo_diagnostics', None) == profile and getattr(installed, 'nexo_summary', None) is summary:
     return
   original = getattr(installed, 'nexo_original', installed)
 
@@ -116,17 +211,7 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
           with self.capture['stream_lock']:
             stream = self.capture.get('stream')
             if stream is not None:
-              line = (str(severity) + ' ' + str(message) + '\n').encode('utf-8', errors='replace')
-              if self.capture['log_bytes'] + len(line) <= 32 * 1024**2:
-                try:
-                  written = stream.write(line)
-                  self.capture['log_bytes'] += written
-                  if written != len(line):
-                    self.capture['log_error'] = 'partial_write'
-                except OSError as error:
-                  self.capture['log_error'] = type(error).__name__
-              else:
-                self.capture['log_truncated'] = True
+              _write_verbose(self.capture, stream, severity, str(message))
       # Preserve upstream WARNING console output while collecting VERBOSE.
       self.fallback.log(severity, message)
 
@@ -167,17 +252,25 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
   def save(destination, details):
     try:
       # A distinct diagnostic sidecar, never the plan/model or cache metadata.
-      temporary = destination.with_suffix('.json.tmp')
-      with temporary.open('w', encoding='utf-8') as stream:
-        json.dump(details, stream, indent=2)
-      temporary.replace(destination)
+      if summary is not None:
+        summary.save(destination, details)
+      else:
+        temporary = destination.with_suffix('.json.tmp')
+        with temporary.open('w', encoding='utf-8') as stream:
+          json.dump(details, stream, indent=2)
+        temporary.replace(destination)
       print('NEXO_TRT_DIAGNOSTICS_SAVED', destination, flush=True)
     except OSError as exc:
       print(f'NEXO_TRT diagnostics could not be saved: {exc}', flush=True)
+      # FE admission requires both snapshots. Never mask an existing native failure.
+      if summary is not None and details['state'] != 'failed':
+        raise
 
   @functools.wraps(original)
   def build(onnx_path, out_path, report=None, fp16=True, optimization_level=3,
             workspace=None, meta_extra=None, timing_cache=None):
+    if summary is not None:
+      summary.reset()
     # Exactly the existing sizing policy, sampled once and passed to upstream.
     workspace = vendor.workspace_bytes() if workspace is None else workspace
     events = {'count': 0, 'tail': deque(maxlen=2000), 'warnings': deque(maxlen=200)}
@@ -227,6 +320,7 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
       if details['state'] == 'failed':
         details['failure_diagnosis'] = classify_failure(details.get('error'), list(events['warnings']) + list(events['tail']))
       save(destination, details)
+  build.nexo_summary = summary
   build.nexo_diagnostics = profile
   build.nexo_original = original
   vendor.trt = runtime

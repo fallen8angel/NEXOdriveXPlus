@@ -197,11 +197,12 @@ def _sequence(contract, spec, step, *, original):
   import numpy as np
   from openpilot.tools.jetson import model_accuracy as accuracy
   for i in range(accuracy.CASES):
-    feeds = accuracy.feeds_for_case(contract, i)
+    feeds = accuracy.feeds_for_case(contract, i, bounded_memory=True)
     if not original:
       for name in ('img', 'big_img'):
         feeds[name] = feeds[name].astype(np.float16)
     step('static', feeds)
+    del feeds
   queue, feeds = recurrent_buffers(spec, original=original)
   state = np.zeros(spec.packed_nelem, np.float32)
   for image, controls in recurrent_stimuli(spec, FRAMES):
@@ -321,16 +322,23 @@ def require_reserve():
   raise MemoryError('FE experiment requires 2 GiB available host memory')
 
 
+def gpu_snapshot(engine, runner):
+  # Jetlink reuses its pinned output even across identical raw/repeat calls.
+  # An incomplete host transfer must fail record()'s finite-value check.
+  host = engine.outputs['outputs'].host
+  host.fill(float('nan'))
+  values = runner()
+  if not isinstance(values, dict) or set(values) != {'outputs'} or values['outputs'] is not host:
+    raise ValueError('FE replay lost the pinned output binding')
+  return {'outputs': host.copy()}
+
+
 def gpu_check(trial, engine, *, baseline=None):
   from openpilot.tools.jetson.engine_candidates import load_verified_inputs
 
-  def snapshot(runner):
-    # The CUDA output views are reused on *every* enqueue, including raw runs.
-    return {k: v.copy() for k, v in runner().items()}
-
   def run(feeds):
     load_verified_inputs(engine, feeds)
-    return snapshot(engine.run)
+    return gpu_snapshot(engine, engine.run)
 
   def audit(report, feeds, actual):
     # Account for only the first, synchronized inference in candidate_call_ms.
@@ -340,7 +348,7 @@ def gpu_check(trial, engine, *, baseline=None):
       raise ValueError('GPU replay mode changed')
     for group, runner in (('raw_vs_replay', engine.run_without_graph), ('repeat_vs_replay', engine.run)):
       load_verified_inputs(engine, feeds)
-      record(report, group, snapshot(runner), actual)
+      record(report, group, gpu_snapshot(engine, runner), actual)
 
   report = compare(baseline, run, audit=audit)
   report['bit_exact'] &= all(report[name]['different_values'] == 0 for name in ('raw_vs_replay', 'repeat_vs_replay'))

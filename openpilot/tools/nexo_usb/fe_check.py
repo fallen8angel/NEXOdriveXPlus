@@ -421,6 +421,41 @@ def management_token():
   return token
 
 
+def entry_observations(rows, i):
+  """Only adjacent samples spanning the deficit. CPU/GPU are point readings."""
+  pair = rows[i-1:i+1]
+  fields = {}
+  for key, limit in (('cpu_busy_pct', 100), ('gpu_load_pct', 100), ('max_runqueue_wait_ms', 100000)):
+    fields[key] = tuple(v if number(v := r.get(key)) and v <= limit else None for r in pair)
+  fields['hud_trace_age_s'] = tuple(v if number(v := r.get('hud_trace_age_s')) and v < 2 else None for r in pair)
+  # A PID change or a missing early observer prevents an attribution.
+  # Never subtract process PSS from system MemAvailable.
+  pids = [r.get('renderer_pid') for r in pair]
+  if all(type(pid) is int and 1 < pid <= 4194304 for pid in pids) and pids[0] == pids[1]:
+    for key in ('renderer_pss_kb', 'renderer_private_dirty_kb', 'renderer_anonymous_kb'):
+      values = tuple(r.get(key) for r in pair)
+      if all(type(v) is int and 0 <= v <= 16 << 20 for v in values):
+        fields[key] = values
+  return fields
+
+
+def print_entry(fields):
+  for key, name in (('cpu_busy_pct', 'Jetson CPU %'), ('gpu_load_pct', 'GPU %'),
+                    ('max_runqueue_wait_ms', '서버 최대 실행 대기 ms'), ('hud_trace_age_s', '최근 HUD 추적 경과 초')):
+    a, b = fields[key]
+    print('RAM 미달 전후', name, a if a is not None else '미확인', '→', b if b is not None else '미확인')
+  measured = False
+  for key, label in (('renderer_pss_kb', 'PSS'), ('renderer_private_dirty_kb', '전용 변경 페이지'),
+                     ('renderer_anonymous_kb', '익명 페이지')):
+    if key in fields:
+      measured = True
+      a, b = fields[key]
+      print(f'같은 PID의 렌더러 {label} {a/1024:.1f} → {b/1024:.1f} MiB ({(b-a)/1024:+.1f})')
+  if not measured:
+    print('같은 PID의 렌더러 메모리 전후 기록이 부족합니다.')
+  print('두 시점의 표본만으로 렌더러 시작 시각이나 RAM 감소 원인을 판단할 수 없습니다.')
+
+
 def history_summary(reply, elapsed):
   """Jetson times are local. Include HTTP time conservatively in the age bound."""
   history = as_dict(as_dict(reply).get('history'))
@@ -479,7 +514,7 @@ def history_summary(reply, elapsed):
     longest = max(longest, tail)
   loads = {key: value for key in ('cpu_busy_pct', 'gpu_load_pct') if number(value := rows[-1].get(key)) and value <= 100}
   gaps, expired = counter('panel_gap_count'), counter('encoder_expired_count')
-  deficit = crossing = None
+  deficit = crossing = entry = None
   if 0 < below < len(rows):
     # Bracket entry into the current deficit only. Never interpolate a missing
     # sample or treat an earlier boot-time peak as available to the builder.
@@ -487,10 +522,11 @@ def history_summary(reply, elapsed):
     before, after = memory(rows[i-1]), memory(rows[i])
     if before is not None and before >= target and stamps[i] - stamps[i-1] <= 10:
       crossing = (stamps[i-1], stamps[i], before, after)
+      entry = entry_observations(rows, i)
   if below >= 2:
     deficit = (below, round(stamps[-1] - stamps[-below], 1), round((latest - memory(rows[-below])) / 1024, 1))
   return dict(samples=len(rows), window=(stamps[0], stamps[-1]), changes=sorted(changes), deficit=deficit, crossing=crossing,
-              age_bound_s=round(age + elapsed, 2), loads=loads, valid=len(valid),
+              entry=entry, age_bound_s=round(age + elapsed, 2), loads=loads, valid=len(valid),
               min_mib=min(valid)//1024 if valid else None, max_mib=max(valid)//1024 if valid else None,
               longest=longest, tail=tail, available_mib=latest // 1024 if latest else None,
               shortfall_mib=math.ceil(max(0, target - latest) / 1024) if latest else None,
@@ -531,8 +567,10 @@ def print_history(info):
     print('RAM 범위', info['min_mib'], '~', info['max_mib'], 'MiB · 기준 충족 최장 연속', info['longest'], '개 · 최근 연속', info['tail'], '개')
     if info.get('crossing'):
       start, end, before, after = info['crossing']
-      print(f'Jetson 단조 시계 {start:.3f}~{end:.3f}초 · 최근 RAM 미달 진입 전후 '
+      print(f'Jetson 단조 시계 {start:.3f}~{end:.3f}초 · 최근 RAM 미달 진입 전후',
             f'{before/1024:.1f} → {after/1024:.1f} MiB · 감소 {(before-after)/1024:.1f} MiB · 원인 미확인')
+      if info.get('entry'):
+        print_entry(info['entry'])
     if info['deficit']:
       count, span, change = info['deficit']
       print(f'최근 {count}개 표본 모두 RAM 기준 미달 · 처음과 끝 {span}초 · 가용량 변화 {change:+.1f} MiB')
@@ -683,6 +721,19 @@ def print_timeline(info, first, last, elapsed):
   print('이력 증가 구간은 표본 기준입니다. 동일 사건·CPU 원인·실제 화면 정지는 확인할 수 없습니다.')
 
 
+def startup_detail(pair, stamp, label):
+  if not number(stamp) or not isinstance(pair, list) or len(pair) != 2:
+    return
+  for item in pair:
+    if (not isinstance(item, list) or len(item) != 4 or not number(item[0]) or item[0] > stamp
+        or not all(type(kb) is int and 0 < kb <= 16 << 20 for kb in item[1:]) or item[2] < item[1]):
+      return
+  (a, rss, peak, ram), (b, rss2, peak2, ram2) = pair
+  if a <= b and peak <= peak2:
+    print(f'Jetson {a:.3f}~{b:.3f}초 · {label} 전후(MiB) · RSS {rss/1024:.1f} → {rss2/1024:.1f} ·',
+          f'누적 최대 RSS {peak/1024:.1f} → {peak2/1024:.1f} · 시스템 가용 RAM {ram/1024:.1f} → {ram2/1024:.1f}')
+
+
 def memory_detail(reply):
   perf = as_dict(as_dict(reply).get('performance'))
   rows = perf.get('processes')
@@ -702,6 +753,8 @@ def memory_detail(reply):
   else:
     print('성능 조회 시 가용 RAM 미확인')
   pipeline = as_dict(perf.get('hud_pipeline'))
+  for key, label in (('start_assets', '렌더러 초기화'), ('start_font', '한글 글꼴 로드')):
+    startup_detail(pipeline.get(key), perf.get('sample_monotonic'), label)
   before, after, ms = (pipeline.get(k) for k in ('start_trim_before_kb', 'start_trim_after_kb', 'start_trim_ms'))
   if all(type(v) is int and 0 < v <= 16 << 20 for v in (before, after)) and number(ms) and ms < 60000:
     print(f'렌더러 시작 시 힙 정리 전후 RSS {before/1024:.1f} → {after/1024:.1f} MiB · {ms:.2f}ms')
@@ -732,6 +785,7 @@ def memory_point(reply, identity):
   values = {'가용 RAM': available}
   for source, fields in ((mem, (('캐시', 'cached'), ('회수 가능 슬래브', 'sreclaimable'))),
                          (renderers[0], (('렌더러 PSS', 'pss'), ('렌더러 익명', 'anonymous'),
+                                         ('렌더러 파일 매핑', 'file'), ('렌더러 공유 메모리', 'shared'),
                                          ('렌더러 전용 변경 페이지', 'private_dirty'), ('렌더러 최대 RSS', 'peak_rss')))):
     for label, key in fields:
       value = source.get(key + '_kb')

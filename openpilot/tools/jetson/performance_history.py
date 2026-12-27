@@ -13,6 +13,26 @@ MAX_SAMPLES = 48
 INTERVAL_S = 5.0
 
 
+def _renderer_fields(performance):
+  """Reuse the existing process sample. Do not open procfs or guess missing memory."""
+  gc, rows = performance.get('hud_python_gc'), performance.get('processes')
+  if not isinstance(gc, dict) or gc.get('available') is not True or not isinstance(rows, list):
+    return {}
+  pid, age = gc.get('pid'), gc.get('age_s')
+  if (type(pid) is not int or not 1 < pid <= 4194304
+      or type(age) not in (int, float) or not 0 <= age < 15):
+    return {}
+  matches = [r for r in rows if isinstance(r, dict) and r.get('service') == 'nexo-hud-renderer']
+  if len(matches) != 1 or type(matches[0].get('pid')) is not int or matches[0]['pid'] != pid:
+    return {}
+  result = {'renderer_pid': pid}
+  for name in ('pss_kb', 'private_dirty_kb', 'anonymous_kb'):
+    kb = matches[0].get(name)
+    if type(kb) is int and 0 <= kb <= 16 << 20:
+      result['renderer_' + name] = kb
+  return result
+
+
 def compact(sample, previous=None, *, unix_now=None):
   """Each record uses only Jetson-local measurements; no clock mixing."""
   p = sample.get('performance') or {}
@@ -37,6 +57,7 @@ def compact(sample, previous=None, *, unix_now=None):
     'panel_gap_max_s': hud.get('panel_gap_max_s'),
     'encoder_expired_count': hud.get('encoder_expired_count'),
     'hud_trace_age_s': p.get('hud_trace_age_s'),
+    **_renderer_fields(p),
     'engine_state': (p.get('engine') or {}).get('state'),
     'hud_gap_observed_in_interval': gap_delta is not None and gap_delta > 0,
   }

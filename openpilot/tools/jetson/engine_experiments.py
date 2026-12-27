@@ -366,7 +366,7 @@ def compare_outputs(observed, expected):
 def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_reference=None, workspace=None, fe_reference=None):
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import benchmark_engine, validate_outputs
-  from openpilot.tools.jetson.trt_diagnostics import instrument_builder, MODEL_SHA
+  from openpilot.tools.jetson.trt_diagnostics import BuildSummary, instrument_builder, MODEL_SHA
   from openpilot.tools.jetson.trt_observation import verify_cleanup
 
   from openpilot.tools.jetson import fe_gelu
@@ -383,8 +383,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     return {'source_model_sha256': MODEL_SHA, 'candidate_sha256': trial['sha256'],
             'arithmetic_rewrite': trial['arithmetic_rewrite'], 'full_model': trial['full_model'],
             'gpu_verified': False, 'vehicle_approved': False}
+  summary = BuildSummary() if trial['name'] == fe_gelu.TRIAL else None
   instrument_builder(builder, trt, analysis=analysis, profile='nexo-experiment-' + trial['name'],
-                     verbose_log=True, strict_fp32=trial.get('strict_fp32', False))
+                     verbose_log=True, strict_fp32=trial.get('strict_fp32', False), summary=summary)
   engine, outputs = None, None
   started = time.monotonic()
   try:
@@ -458,10 +459,17 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     feeds = {}
     for name in sorted(engine.inputs):
       binding = engine.inputs[name]
+      if trial['name'] == fe_gelu.TRIAL and name in ('img', 'big_img'):
+        from openpilot.tools.jetson.model_accuracy import random_image
+        feeds[name] = random_image(rng, binding.shape, binding.dtype)
+        continue
       values = (rng.integers(0, 256, binding.shape) if name in ('img', 'big_img') else
                 rng.uniform(-2, 2, binding.shape) if not trial['full_model'] else np.zeros(binding.shape))
       feeds[name] = np.asarray(values, dtype=binding.dtype)
     def prepare(index):
+      if trial['name'] == fe_gelu.TRIAL:
+        # The timed benchmark checks finiteness after each synchronized run.
+        engine.outputs['outputs'].host.fill(float('nan'))
       for name, value in feeds.items():
         np.copyto(engine.host_input(name), value)
     prepare(0)
@@ -471,7 +479,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
     timing = benchmark_engine(engine, prepare, {n: tuple(v['shape']) for n, v in expected_io['outputs'].items()},
                               {n: b.dtype for n, b in engine.outputs.items()}, samples=samples)
-    outputs = {n: v.copy() for n, v in engine.run().items()}
+    if trial['name'] == fe_gelu.TRIAL:
+      feeds.clear()  # The independent replay generates its own inputs.
+      outputs = fe_gelu.gpu_snapshot(engine, engine.run)
+    else:
+      outputs = {n: v.copy() for n, v in engine.run().items()}
     validate_outputs(outputs, {n: tuple(v['shape']) for n, v in expected_io['outputs'].items()},
                      {n: b.dtype for n, b in engine.outputs.items()})
     row['validated_outputs'] = {n: {'shape': list(v.shape), 'dtype': str(v.dtype), 'finite': True} for n, v in outputs.items()}
@@ -496,7 +508,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         from openpilot.tools.jetson.engine_candidates import load_verified_inputs
         def replay(feeds):
           load_verified_inputs(engine, feeds)
-          return {k: v.copy() for k, v in engine.run().items()}
+          return fe_gelu.gpu_snapshot(engine, engine.run)
         row['state'] = 'fe_paced'
         row['paced'] = fe_gelu.paced_replay(fe_reference, replay, observe=fe_gelu.panel_sample)
         if not fe_gelu.paced_passed(row['paced']):
@@ -547,8 +559,17 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         row.update(state='failed', cleanup_error=str(error)[:600])
     row['memory_after'] = memory_snapshot()
     row.setdefault('build_memory', locals().get('low_water', {}))
-    if plan.with_suffix('.build.json').is_file():
-      detail = json.loads(plan.with_suffix('.build.json').read_text())
+    diagnostic = plan.with_suffix('.build.json')
+    if summary is not None:
+      detail = summary.verified(diagnostic)
+      if detail is not None:
+        row.update(detail)
+      elif row['state'] != 'failed':
+        row.update(state='failed', failed_phase='building', error='Missing or changed FE build diagnostics')
+      if row['state'] != 'fe_replay_passed':
+        outputs = None
+    elif diagnostic.is_file():
+      detail = json.loads(diagnostic.read_text())
       row['failure_diagnosis'] = detail.get('failure_diagnosis')
       row['workspace_bytes'] = detail.get('workspace_bytes')
       row.update({k: detail.get(k) for k in ('optimization_level', 'tactic_sources', 'verbose_log_path', 'full_log_truncated', 'full_log_error')})
