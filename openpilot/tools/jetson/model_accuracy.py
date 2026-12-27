@@ -15,11 +15,13 @@ CASES = 8
 
 class CPUReference:
   """Execute the unchanged graph with explicit CPU provider and no graph fusion."""
-  def __init__(self, path):
+  def __init__(self, path, *, threads=2):
     import onnxruntime as ort
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    options.intra_op_num_threads = 2
+    if type(threads) is not int or threads not in (1, 2):
+      raise ValueError('Unbounded reference thread count')
+    options.intra_op_num_threads = threads
     options.inter_op_num_threads = 1
     self.session = ort.InferenceSession(str(path), sess_options=options, providers=['CPUExecutionProvider'])
     self.names = [v.name for v in self.session.get_outputs()]

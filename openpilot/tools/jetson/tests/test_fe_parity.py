@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-import threading
+import multiprocessing
 
 import pytest
 
@@ -144,9 +144,12 @@ def test_no_bulk_claim_for_bound_stock(tmp_path, monkeypatch, capsys):
 
 
 def test_short_tcp_loopback():
-  start = threading.Event()
-  start.set()
-  result = fe_loopback.loopback(start, threading.Event(), count=3)
+  rx, tx = multiprocessing.Pipe(duplex=False)
+  with rx, tx:
+    result = fe_loopback.loopback(rx, count=3)
+    tx.send(True)
+    with pytest.raises(RuntimeError, match='interrupted'):
+      fe_loopback.loopback(rx, count=3)
   assert result['messages'] == 3 and result['dropped'] == 0
 
 
@@ -169,3 +172,50 @@ def test_idle_writes_are_bounded_while_recovery_and_polling_continue(monkeypatch
   assert len(recoveries) == len(sends) == 50
   assert 0 in writes and 5 in writes and len(writes) <= 20
   assert max(b - a for a, b in zip(writes, writes[1:], strict=False)) <= 4
+
+
+@pytest.mark.parametrize('mode', ['valid', 'busy', 'redirect', 'park_lost', 'other_action'])
+def test_terminal_uses_only_parked_read_and_never_prints_session(monkeypatch, mode, capsys):
+  import json
+  calls = []
+  token = 'b' * 64
+  class Server:
+    def __init__(self, host, port, timeout):
+      assert (host, port) == ('127.0.0.1', 7000) and timeout <= 20
+    def request(self, method, url, body=None, headers=None):
+      calls.append(url)
+      if method == 'GET':
+        assert url == '/api/jetson/status' and not body
+        self.value = dict(ok=True, csrf=token, management_busy=mode == 'busy')
+        self.code = 302 if mode == 'redirect' else 200
+      else:
+        assert method == 'POST' and url == '/api/jetson/engine-experiment'
+        assert json.loads(body) == {'action': 'parked_check'}
+        assert headers['X-Jetson-Token'] == token
+        self.value = dict(ok=True, mode='parked_read_only', read_only=True, model_sha_match=True,
+                          driving_activation_performed=False, engine_build_performed=mode == 'other_action',
+                          inference_readiness=dict(engine_file_present=False, blockers=['HUD_ONLY_RUNTIME'], hidden=token))
+        self.code = 409 if mode == 'park_lost' else 200
+    def getresponse(self):
+      return SimpleNamespace(status=self.code, read=lambda n: json.dumps(self.value).encode())
+    def close(self):
+      calls.append('closed')
+  monkeypatch.setattr(fe_check.http.client, 'HTTPConnection', Server)
+  assert fe_check.parked_ai() == (mode == 'valid')
+  text = capsys.readouterr().out
+  assert token not in text and ('HUD_ONLY_RUNTIME' in text) == (mode == 'valid')
+  assert calls[-1] == 'closed' and len(calls) == (2 if mode in ('busy', 'redirect') else 3)
+
+
+def test_aggregate_replay_status_only(tmp_path):
+  import json
+  from openpilot.tools.jetson.manage import experiment_logs
+  stage = tmp_path / 'cache/nexo-experiment-test'
+  stage.mkdir(parents=True)
+  result = dict(stage_directory=str(stage), state='experiment_complete', current_trial=fe.TRIAL,
+                cpu_replay={**evidence(), 'input': 'unsafe'}, trials=[dict(name=fe.TRIAL, state='fe_replay_passed', gpu_replay=evidence())])
+  (stage.parent / 'nexo-engine-experiments.json').write_text(json.dumps(result))
+  value = experiment_logs(tmp_path)['experiments']
+  assert value['cpu_replay']['recurrent']['elements'] == 360640
+  assert value['trials'][0]['gpu_replay']['candidate_call_ms']['samples'] == 148
+  assert 'unsafe' not in json.dumps(value)

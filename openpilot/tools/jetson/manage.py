@@ -1085,6 +1085,23 @@ def experiment_logs(root):
           'model_sha256': candidate.get('model_sha256'),
           'failed_build_excerpts': logs, 'build_artifacts_preserved_in_stage': True,
           'note': '최대 4개 실패의 제한된 로그입니다. 실험 폴더의 VERBOSE 로그는 각 32MiB까지 보존하고 초과 시 잘림을 표시합니다. plan은 활성화하지 않습니다.'}}
+  if current == 'fe_gelu_replay':
+    # This helper also runs via SSH stdin, without the Jetson Python package.
+    # Expose only bounded aggregate measurements. No input, plan or camera data.
+    def replay_summary(value):
+      summary = {}
+      if isinstance(value, dict):
+        for group in ('static', 'recurrent', 'candidate_call_ms'):
+          metrics = value.get(group)
+          if isinstance(metrics, dict):
+            summary[group] = {k: metrics[k] for k in ('frames', 'elements', 'different_values', 'max_abs_error',
+                               'first_difference', 'samples', 'p95', 'maximum', 'at_least_50_ms')
+                              if type(metrics.get(k)) in (int, float)}
+      return summary
+    response['experiments']['cpu_replay'] = replay_summary(candidate.get('cpu_replay'))
+    for item, raw in zip(trials, (row for row in rows[:12] if isinstance(row, dict)), strict=True):
+      if item.get('name') == current:
+        item['gpu_replay'] = replay_summary(raw.get('gpu_replay'))
   while len(json.dumps(response, ensure_ascii=False).encode('utf-8')) > 60000 and logs:
     logs.pop()
     response['experiments']['excerpt_budget_truncated'] = True

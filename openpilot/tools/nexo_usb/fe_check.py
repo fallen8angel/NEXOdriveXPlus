@@ -1,9 +1,12 @@
 """Passive Comma-side sampler for the iPad terminal. Standard library only, no device writes."""
+import argparse
 import collections
+import http.client
 import json
 import math
 import os
 from pathlib import Path
+import re
 import time
 
 USB = Path('/sys/class/net/usb0')
@@ -221,9 +224,59 @@ def observe():
     print(f'콤마 전체 CPU 구간 최대 {peak}% · 관측 +{offset}초 · 1분 부하 평균 {os.getloadavg()[0]:.2f}')
 
 
+def parked_ai():
+  # Only the existing P-verified read action. No redirects, proxies, keys, cookies or saved replies.
+  server = http.client.HTTPConnection('127.0.0.1', 7000, timeout=20)
+  def receive():
+    response = server.getresponse()
+    raw = response.read(1024 * 1024 + 1)
+    if response.status != 200 or len(raw) > 1024 * 1024:
+      print('AI 준비 조회 중단 · HTTP', response.status)
+      return {}
+    return as_dict(json.loads(raw))
+
+  try:
+    server.request('GET', '/api/jetson/status')
+    state = receive()
+    token = state.get('csrf')
+    if (state.get('ok') is not True or state.get('management_busy') is not False or not isinstance(token, str)
+        or not re.fullmatch('[a-f0-9]{64}', token)):
+      print('관리 서버 상태 미확인 또는 다른 작업 진행 중 · Jetson 조회를 생략합니다.')
+      return False
+    server.request('POST', '/api/jetson/engine-experiment', body=b'{"action":"parked_check"}',
+                   headers={'Content-Type': 'application/json', 'Origin': 'http://127.0.0.1:7000', 'X-Jetson-Token': token})
+    reply = receive()
+    info = as_dict(reply.get('inference_readiness'))
+    if (reply.get('ok') is not True or reply.get('mode') != 'parked_read_only' or reply.get('read_only') is not True
+        or reply.get('driving_activation_performed') is not False or reply.get('engine_build_performed') is not False
+        or not info):
+      print('AI 준비 조회 미확인 · 정차 조건과 Jetson 관리 연결을 확인하세요.')
+      return False
+    def flag(data, key):
+      return data[key] if type(data.get(key)) is bool else '미확인'
+    print('콤마·Jetson 모델 해시 일치', flag(reply, 'model_sha_match'), 'HUD 전용 설치', flag(info, 'display_only_installed'))
+    print('운영 엔진 파일 존재', flag(info, 'engine_file_present'), '빌드 검증 기록', flag(info, 'engine_build_verified'),
+          'GPU 합성 추론 검증 기록', flag(info, 'synthetic_inference_verified'))
+    reasons = info.get('blockers')
+    if isinstance(reasons, list):
+      print('Jetson 미충족 항목', [k for k in reasons[:12] if isinstance(k, str) and re.fullmatch('[A-Z0-9_]{1,64}', k)])
+    return True
+  except (OSError, http.client.HTTPException, ValueError, RecursionError):
+    print('7000번 서버의 AI 준비 상태를 읽지 못했습니다.')
+    return False
+  finally:
+    server.close()
+
+
 def main():
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument('--parked-ai', action='store_true', help='관측 후 7000번 서버의 기존 정차 전용 AI 준비 조회를 요청합니다.')
+  args = parser.parse_args()
   analyze(observe())
+  if args.parked_ai and not parked_ai():
+    return 1
+  return 0
 
 
 if __name__ == '__main__':
-  main()
+  raise SystemExit(main())

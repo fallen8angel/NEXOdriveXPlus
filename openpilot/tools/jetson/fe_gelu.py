@@ -69,8 +69,8 @@ def compare(source, run):
   report = dict(machine=platform.machine(), source_sha256=MODEL_SHA, candidate_sha256=CANDIDATE, synthetic=True,
                 vehicle_approved=False, production_cache_published=False)
   durations = []
-  with closing(accuracy.CPUReference(source)) as original:
-    report['reference'] = original.evidence
+  with closing(accuracy.CPUReference(source, threads=1)) as original:
+    report['reference'] = dict(original.evidence, intra_op_threads=1)
 
     def step(group, inputs, trial_inputs):
       expected = original.run(inputs)
@@ -118,7 +118,7 @@ def cpu_check(trial):
   path = Path(trial['onnx'])
   if hashlib.sha256(path.read_bytes()).hexdigest() != CANDIDATE:
     raise ValueError('FE candidate changed before reference check')
-  with closing(CPUReference(path)) as candidate:
+  with closing(CPUReference(path, threads=1)) as candidate:
     return compare(Path(trial['source']), candidate.run)
 
 

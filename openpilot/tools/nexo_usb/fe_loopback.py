@@ -1,10 +1,10 @@
 """Workstation-only FE parity and 9001 paced TCP HUD messages. No hardware or vehicle claims."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 import json
 from pathlib import Path
 import socket
 import tempfile
-import threading
+import multiprocessing
 import time
 
 from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
@@ -14,7 +14,7 @@ from openpilot.tools.jetson.hud_tx import HudTx
 from openpilot.tools.jetson.prepare_engine import MODEL
 
 
-def loopback(start, done, count=9001):
+def loopback(stop, count=9001):
   with socket.socket() as listener:
     listener.bind(('127.0.0.1', 0))
     listener.listen(1)
@@ -24,13 +24,11 @@ def loopback(start, done, count=9001):
         tx = HudTx(JetlinkNcmTcpTransport(client))
         rx = JetlinkNcmTcpTransport(other)
         filler = 'x' * 47600
-        if not start.wait(30):
-          raise TimeoutError('No parity worker')
         target = time.monotonic()
         received = []
         missed = total = 0
         for seq in range(1, count + 1):
-          if done.wait(max(0., target - time.monotonic())):
+          if stop.poll(max(0., target - time.monotonic())):
             raise RuntimeError('Parity check interrupted')
           sent = time.monotonic()
           late = int(max(0., sent - target) / .05)
@@ -71,7 +69,7 @@ def recovery():
   flags = bench.HOME_HUD, bench.JETLINK_RENDERER
   try:
     bench.HOME_HUD = bench.JETLINK_RENDERER = True
-    with closing(CPUReference(path)) as original:
+    with closing(CPUReference(path, threads=1)) as original:
       run = bench.usb_runner(spec, original, None, 'native_checked')
       hidden = np.zeros(spec.feat_dim, np.float32)
       for i, frame in enumerate(frames):
@@ -102,21 +100,24 @@ def main():
     report = recovery()
     print(json.dumps(report, allow_nan=False))
     return 0 if report['under_700_ms'] else 1
-  start, done = threading.Event(), threading.Event()
-  with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as executor:
+  # A CPU model reload can hold the GIL for longer than a HUD period.
+  # Keep socket pacing independent, as on the two real display processes.
+  context = multiprocessing.get_context('spawn')
+  rx, cancel = context.Pipe(duplex=False)
+  with rx, cancel, tempfile.TemporaryDirectory() as tmp, ProcessPoolExecutor(max_workers=1, mp_context=context) as executor:
     trial = fe_gelu.export(Path(__file__).resolve().parents[3] / MODEL, Path(tmp) / 'models')
-    runner = executor.submit(loopback, start, done)
+    runner = executor.submit(loopback, rx)
     passes = 0
     try:
-      start.set()
       while not runner.done():
         report = fe_gelu.cpu_check(trial)
         if not fe_gelu.accepted(report):
           raise ValueError('FE CPU parity rejected')
         passes += 1
         print(json.dumps(dict(round=passes, cpu=report)), flush=True)
-    finally:
-      done.set()
+    except BaseException:
+      cancel.send(True)
+      raise
     hud = runner.result()
     print(json.dumps(dict(scope='x86 CPU repeats and localhost TCP', cpu_rounds=passes, hud=hud,
                           physical_hud_verified=False, gpu_verified=False, usb_verified=False, driving_approved=False)))
