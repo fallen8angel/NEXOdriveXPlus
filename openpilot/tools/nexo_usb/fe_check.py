@@ -1,0 +1,229 @@
+"""Passive Comma-side sampler for the iPad terminal. Standard library only, no device writes."""
+import collections
+import json
+import math
+import os
+from pathlib import Path
+import time
+
+USB = Path('/sys/class/net/usb0')
+G1 = Path('/sys/kernel/config/usb_gadget/g1')
+STATUS = Path('/dev/shm/nexo-jetson/ncm-display.json')
+GENERATOR = Path('/usr/lib/systemd/system-generators/nexo-fe-boot')
+
+
+def read(path):
+  try:
+    return path.read_text().strip()
+  except (OSError, UnicodeError):
+    return None
+
+
+def listeners():
+  found = set()
+  for name in ('tcp', 'tcp6'):
+    for line in (read(Path('/proc/net') / name) or '').splitlines()[1:]:
+      fields = line.split()
+      if len(fields) >= 10 and fields[1].endswith(':1B58') and fields[3] == '0A' and fields[9] != '0':
+        found.add(fields[9])
+  return found
+
+
+def usb():
+  return tuple(read(USB / name) for name in ('ifindex', 'carrier', 'carrier_changes'))
+
+
+def bulk():
+  name = read(G1 / 'UDC')
+  controller = Path('/sys/class/udc') / name if name and '/' not in name and name not in ('.', '..') else None
+  state = read(controller / 'state') if controller else None
+  speed = read(controller / 'current_speed') if controller else None
+  print('UDC 상태와 속도', state, speed)
+  try:
+    functions = sorted(p.name for p in (G1 / 'functions').iterdir())
+    print('g1 기능', ', '.join(functions))
+    linked = []
+    for config in (G1 / 'configs').iterdir():
+      if not config.is_dir():
+        continue
+      links = {p.resolve(strict=True) for p in config.iterdir() if p.is_symlink()}
+      if all((G1 / 'functions' / n).resolve() in links for n in ('ncm.0', 'ffs.adb', 'ffs.nexo-ai')):
+        linked.append(config.name)
+    if not linked and name:
+      print('부팅 전 구성 필요 · 현재 g1에 NCM·ADB·AI 동시 연결이 없습니다.')
+    else:
+      print('세 기능이 함께 연결된 구성', linked or '미확인')
+  except (OSError, RuntimeError):
+    print('g1 구성 조회 불가')
+  print('콤마 부팅 생성기 파일', GENERATOR.is_file() and not GENERATOR.is_symlink() and os.access(GENERATOR, os.X_OK),
+        'AI ep0', Path('/dev/ffs-nexo-ai/ep0').exists(), '매핑 파일', Path('/run/nexo-fe-bulk/mapped.json').is_file())
+  print('Jetson 등록·Bulk 왕복·GPU 추론·실제 패널 표시는 이 검사에서 판정하지 않습니다.')
+
+
+def cpu():
+  try:
+    with open('/proc/stat') as stream:
+      ticks = list(map(int, stream.readline().split()[1:9]))
+    return sum(ticks), sum(ticks[3:5])
+  except (OSError, ValueError):
+    return None
+
+
+def busy(before, after):
+  if before and after and before[0] < after[0]:
+    total, idle = after[0] - before[0], after[1] - before[1]
+    if 0 <= idle <= total:
+      return round(100 * (1 - idle / total), 1)
+  return None
+
+
+def number(value):
+  return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def status():
+  try:
+    with STATUS.open('rb') as stream:
+      value = json.loads(stream.read(512 * 1024))
+    if isinstance(value, dict):
+      return value
+  except (OSError, ValueError, RecursionError):
+    pass
+  return {}
+
+
+def as_dict(value):
+  return value if isinstance(value, dict) else {}
+
+
+def analyze(samples):
+  states, counters, previous, peaks = collections.Counter(), {}, {}, {}
+  missing = resets = 0
+  first = last = None
+  pid = renderer = connection = None
+  for seconds, now, load, value in samples:
+    updated = value.get('updated')
+    if not number(updated) or not 0 <= now - updated <= 1.:
+      missing += 1
+      continue
+    state = value.get('state')
+    states[state if state in ('connected', 'retrying', 'waiting_usb_ncm', 'disabled') else '기타'] += 1
+    peer = as_dict(value.get('peer'))
+    pipeline = as_dict(peer.get('hud_pipeline'))
+    trace = as_dict(pipeline.get('trace'))
+    if pid != value.get('pid'):
+      resets += int(pid is not None)
+      pid = value.get('pid')
+      previous.clear()
+      renderer = first = last = None
+    if state == 'connected' and value.get('connection_id') is not None and value['connection_id'] != connection:
+      resets += int(connection is not None)
+      connection = value['connection_id']
+    if number(pipeline.get('renderer_pid')) and renderer != pipeline['renderer_pid']:
+      resets += int(renderer is not None)
+      renderer = pipeline['renderer_pid']
+      first = last = None
+      for key in ('패널 지연', '인코더 만료', '인코더 생략'):
+        previous.pop(key, None)
+    fields = {'연결 이상': value.get('connection_anomalies'), '복구': value.get('transport_recoveries'),
+              '패널 지연': trace.get('panel_gap_count'), '인코더 만료': trace.get('encoder_expired_count'),
+              '인코더 생략': pipeline.get('encoder_queue_skips')}
+    for key, count in fields.items():
+      if type(count) is int and count >= 0:
+        if key in previous:
+          if count < previous[key]:
+            resets += 1
+          else:
+            counters[key] = counters.get(key, 0) + count - previous[key]
+        previous[key] = count
+    last_value = value
+    if state != 'connected':
+      continue
+    for key, metric in (('상태 왕복', value.get('state_rtt_ms')), ('전송', value.get('hud_send_ms')),
+                        ('인코더 대기', pipeline.get('encoder_wait_ms')), ('렌더링', pipeline.get('render_ms')),
+                        ('패널 쓰기', pipeline.get('panel_send_ms')), ('수신 간격', peer.get('hud_rx_gap_s'))):
+      if number(metric):
+        ms = metric * (1000 if key == '수신 간격' else 1)
+        if key not in peaks or peaks[key][0] < ms:
+          peaks[key] = (round(ms, 2), seconds, load)
+    record = tuple(trace.get(k) for k in ('last_write_mono', 'completed_writes', 'vehicle_writes'))
+    if renderer and pipeline.get('renderer_running') is True and all(map(number, record)):
+      if last and any(b < a for a, b in zip(last, record, strict=True)):
+        resets += 1
+      first, last = first or record, record
+  print('상태 표본', dict(states), '누락·오래된 표본', missing, '재시작·카운터 초기화', resets)
+  if not states:
+    return
+  print('마지막 유효 표본의 HUD 수신 확인', last_value.get('hud_rx_confirmed'),
+        '표시 전용', as_dict(last_value.get('peer')).get('display_only'), '이 연결의 AI 활성화', last_value.get('inference_enabled'))
+  print('관측된 누적값 증가분', counters or '미확인')
+  error = as_dict(last_value.get('last_transport_error'))
+  wire = as_dict(error.get('wire_send'))
+  if error:
+    print('저장된 마지막 오류 · 이번 표본 이전일 수 있습니다.', str(error.get('error_type'))[:50],
+          '전송·미전송 바이트', wire.get('bytes_written'), wire.get('pending_bytes'))
+  for key, (ms, seconds, load) in peaks.items():
+    usage = f'{load}%' if load is not None else '미확인'
+    print(f'{key} 최대 {ms} ms · 관측 +{seconds}초 · 해당 구간 콤마 CPU {usage}')
+  if not resets and not missing and set(states) == {'connected'} and first and last[0] > first[0] and last[1] > first[1]:
+    elapsed = last[0] - first[0]
+    print('패널 쓰기 완료', round((last[1]-first[1])/elapsed, 2), '회/초 · 차량 화면',
+          round((last[2]-first[2])/elapsed, 2), '회/초')
+  else:
+    print('패널 쓰기 속도 미확인 · 연속된 신규 카운터가 필요합니다.')
+
+
+def ai_flags():
+  values = []
+  for name in ('IsOffroad', 'IsOnroad'):
+    value = read(Path('/data/params/d') / name)
+    values.append(value if value in ('0', '1') else '미확인')
+  try:
+    Path('/data/nexo_jetlink_enabled').lstat()
+    flag = '있음'
+  except FileNotFoundError:
+    flag = '없음'
+  except OSError:
+    flag = '미확인'
+  return (*values, flag)
+
+
+def observe():
+  print('정차 상태에서 30초 동안 읽기 전용으로 관측합니다.', flush=True)
+  bulk()
+  print('시작 시 IsOffroad·IsOnroad·Jetlink 활성화 파일', *ai_flags(), flush=True)
+  first = listeners()
+  before = previous = usb()
+  changes = 0
+  loads = []
+  start = time.monotonic()
+  ticks = cpu()
+  for i in range(1, 121):
+    time.sleep(max(.01, start + i * .25 - time.monotonic()))
+    current = usb()
+    changes += int(previous != current)
+    previous = current
+    value = status()
+    after = cpu()
+    now = time.monotonic()
+    load = busy(ticks, after)
+    seconds = round(now - start, 2)
+    if load is not None:
+      loads.append((load, seconds))
+    yield seconds, now, load, value
+    ticks = after
+  end = listeners()
+  print('종료 시 IsOffroad·IsOnroad·Jetlink 활성화 파일', *ai_flags())
+  print('7000번 리스너 시작·종료 동일', first == end if first and end else '미확인')
+  print('USB 번호·연결·누적 변화 시작과 종료', before, previous, '표본 변화', changes)
+  if loads:
+    peak, offset = max(loads)
+    print(f'콤마 전체 CPU 구간 최대 {peak}% · 관측 +{offset}초 · 1분 부하 평균 {os.getloadavg()[0]:.2f}')
+
+
+def main():
+  analyze(observe())
+
+
+if __name__ == '__main__':
+  main()

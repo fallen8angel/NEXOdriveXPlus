@@ -81,11 +81,17 @@ def pipeline_class(original, timing):
       layout = (width, height, timing.get('portrait_upload', False), timing.get('flip_x', False))
       prime = layout != self._layout and frame.get('display_mode') == 'vehicle'
       with self._hud_lock:
-        if len(self._hud_frames) + 1 + int(prime) > 4:
+        # Under sustained encoder pressure leave room for a waiting frame.
+        # Do not evict bytes already sent to FFmpeg or shift their leases.
+        backlog = (not prime and frame['display_mode'] == 'vehicle' and len(self._hud_frames) >= 2
+                   and all(item.get('display_mode') == 'vehicle' for item in self._hud_frames)
+                   and self._hud_frames[0].get('capture_mono') is not None
+                   and time.monotonic() - self._hud_frames[0]['capture_mono'] >= .1)
+        if backlog or len(self._hud_frames) + 1 + int(prime) > 4:
           # The output thread drains in order. Skip this new capture before
           # writing stdin, so a brief scheduling delay cannot reset the panel.
           timing['encoder_queue_skips'] = timing.get('encoder_queue_skips', 0) + 1
-          HUD_TRACE.event('encoder_queue_full', queued_frames=len(self._hud_frames))
+          HUD_TRACE.event('encoder_backlog' if backlog else 'encoder_queue_full', queued_frames=len(self._hud_frames))
           return
         if prime:
           self._hud_frames.append({'prime': True})

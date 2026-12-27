@@ -27,6 +27,8 @@ class HudPipelineTrace:
     self._panel_mode = None
     self._last_encoded = None
     self._last_input = None
+    self._completed_writes = 0
+    self._vehicle_writes = 0
     self._panel_gap_count = 0
     self._panel_gap_max_s = 0.
     self._encoder_expired_count = 0
@@ -48,7 +50,7 @@ class HudPipelineTrace:
     self._clock_generation = 0
 
   def _event(self, now, kind, **details):
-    wall = time.time()
+    wall = time.time()  # noqa: TID251 - record wall clock steps against the monotonic interval
     offset = wall - now
     if self._wall_offset is not None and abs(offset - self._wall_offset) > 30:
       self._clock_generation += 1
@@ -126,14 +128,17 @@ class HudPipelineTrace:
       if mode is not None and (mode, reason) != self._panel_mode:
         self._panel_mode = (mode, reason)
         self._event(now, 'panel_content_changed', mode=mode, reason=reason or '')
+      self._completed_writes += 1
       if mode == 'vehicle':
+        self._vehicle_writes += 1
         self._last_vehicle_write = now
       self._last_panel = now
 
   def snapshot(self, *, now=None):
     now = time.monotonic() if now is None else now
     with self._lock:
-      age = lambda timestamp: max(0., now - timestamp) if timestamp is not None else None
+      def age(timestamp):
+        return max(0., now - timestamp) if timestamp is not None else None
       return {
         'version': 2,
         'updated': now,
@@ -142,6 +147,9 @@ class HudPipelineTrace:
         'input_age_s': _safe_number(age(self._last_input)),
         'encoded_age_s': _safe_number(age(self._last_encoded)),
         'panel_write_age_s': _safe_number(age(self._last_panel)),
+        'completed_writes': self._completed_writes,
+        'vehicle_writes': self._vehicle_writes,
+        'last_write_mono': self._last_panel,
         'panel_gap_count': self._panel_gap_count,
         'panel_gap_threshold_s': self._panel_gap_threshold_s,
         'panel_gap_max_s': _safe_number(self._panel_gap_max_s),

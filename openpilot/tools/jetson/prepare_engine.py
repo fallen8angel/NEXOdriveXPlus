@@ -220,9 +220,12 @@ def prepare(root, offroad_check, timeout=960, samples=100, experiment=False, det
     raise ValueError('Candidate validation reuses an existing plan; cannot combine with a build experiment')
   if detach and not (experiment or validation):
     raise ValueError('Only isolated experiments may start in the background')
+  fe_trial = False
   if trial is not None:
+    from openpilot.tools.jetson import fe_gelu
+    fe_trial = trial == fe_gelu.TRIAL
     from openpilot.tools.jetson.engine_experiments import TRIALS
-    if not experiment or trial not in TRIALS:
+    if not experiment or trial not in (*TRIALS, fe_gelu.TRIAL):
       raise ValueError('Unknown isolated experiment')
   if offroad_check() is not True:
     raise RuntimeError('Actual Comma Offroad state is not verified')
@@ -281,9 +284,13 @@ def prepare(root, offroad_check, timeout=960, samples=100, experiment=False, det
       selected = validation_source if validation else trial
       args = (root, release, stage, samples) if selected is None else (root, release, stage, samples, selected)
       child = multiprocessing.get_context('spawn').Process(target=selected_worker, args=args)
+      if fe_trial:
+        fe_gelu.require_reserve()
       child.start()
       deadline = time.monotonic() + timeout
       while child.is_alive():
+        if fe_trial:
+          fe_gelu.require_reserve()
         if configuration.read_bytes() != original_config:
           raise RuntimeError('Display Only configuration changed during engine preparation')
         if offroad_check() is not True:
@@ -315,6 +322,11 @@ def prepare(root, offroad_check, timeout=960, samples=100, experiment=False, det
             or [row.get('name') for row in result.get('trials', [])] != ([trial] if trial else list(TRIALS))
             or result.get('production_cache_published') is not False):
           raise ValueError('Incomplete experimental matrix; no production artifact accepted')
+        if fe_trial:
+          row = result['trials'][0]
+          if (row.get('state') != 'fe_replay_passed' or row.get('sha256') != fe_gelu.CANDIDATE
+              or not fe_gelu.accepted(result.get('cpu_replay')) or not fe_gelu.accepted(row.get('gpu_replay'), require_timing=True)):
+            raise ValueError('Incomplete FE experiment evidence')
         report.update(result, state='experiment_complete', production_cache_published=False)
         return report
       name = publish(stage, cache / 'engines', result,
