@@ -215,8 +215,9 @@ def test_state_only_reverse_cannot_approve_offroad(tmp_path, monkeypatch):
     study.reverse(8022)
 
 
+@pytest.mark.parametrize('resources', [False, True])
 @pytest.mark.parametrize('change', [False, True])
-def test_pinned_parked_inspection_dispatch(guard, monkeypatch, change):
+def test_pinned_parked_inspection_dispatch(guard, monkeypatch, change, resources):
   from contextlib import contextmanager
   from openpilot.selfdrive.carrot.server.services import hud_update_safety
   from openpilot.selfdrive.modeld.jetlink import spec
@@ -233,19 +234,112 @@ def test_pinned_parked_inspection_dispatch(guard, monkeypatch, change):
   responses = []
   @contextmanager
   def child(cmd):
-    assert not change and 'False, False, parked=True)' in cmd[-1]
+    assert not change and 'False, False, parked=True' in cmd[-1]
+    assert ('parked=True, resources=True)' in cmd[-1]) is resources
     yield 'peer'
   guard.probe.child = child
   def exchange(peer, data, monitor, timeout, *, parked):
-    assert parked and peer == 'peer' and timeout == 180 and data == b'payload'
+    assert parked and peer == 'peer' and timeout == (50 if resources else 180) and data == b'payload'
     monitor()
     return 'observed'
   monkeypatch.setattr(cli, 'exchange', exchange)
-  monkeypatch.setattr(cli, 'summarize_parked', responses.append)
+  monkeypatch.setattr(cli, 'summarize_parked', lambda r, **kw: responses.append((r, kw['resources'])))
   if change:
     with pytest.raises(cli.Stop, match='주차 브레이크'):
-      cli.inspect_parked(guard.probe, guard.check, b'payload')
+      cli.inspect_parked(guard.probe, guard.check, b'payload', resources=resources)
     assert not responses
   else:
-    cli.inspect_parked(guard.probe, guard.check, b'payload')
-    assert responses == ['observed']
+    cli.inspect_parked(guard.probe, guard.check, b'payload', resources=resources)
+    assert responses == [('observed', resources)]
+
+
+@pytest.mark.parametrize('mode,expected', [('absent', 'missing'), ('partial', 'no_cp310_arm64'), ('x86', 'invalid_elf'),
+                                          ('arm64', 'candidate'), ('symlink', 'unverified'), ('fifo', 'unverified'),
+                                          ('folder', 'unverified')])
+def test_cpu_cache_metadata_only(tmp_path, mode, expected):
+  import os
+  directory = tmp_path/'cpu'
+  package = directory/'onnxruntime'
+  capi = package/'capi'
+  library = capi/'onnxruntime_pybind11_state.cpython-310-aarch64-linux-gnu.so'
+  if mode != 'absent':
+    capi.mkdir(parents=True)
+    (package/'__init__.py').write_text('__version__ = "1.23.2"\nraise AssertionError("never import me")')
+    if mode == 'symlink':
+      library.symlink_to(package/'__init__.py')
+    elif mode == 'fifo':
+      os.mkfifo(library)
+    elif mode == 'folder':
+      directory.rename(tmp_path/'elsewhere')
+      directory.symlink_to(tmp_path/'elsewhere')
+    elif mode != 'partial':
+      machine = 183 if mode == 'arm64' else 62
+      library.write_bytes(b'\x7fELF\x02\x01\x01' + bytes(9) + bytes([3, 0, machine, 0]))
+  before = sys.path.copy()
+  row = study.ort_files(directory)
+  assert sys.path == before and row['state'] == expected
+  if mode in ('arm64', 'x86'):
+    assert row['version'] == '1.23.2'
+
+
+@pytest.mark.parametrize('unified', [True, False])
+def test_cgroup_counters_are_not_added_to_ram(tmp_path, unified):
+  parent = tmp_path if unified else tmp_path/'memory'
+  if unified:
+    (tmp_path/'cgroup.controllers').touch()
+  unit = parent/'system.slice/nexo-jetson-hud.service'
+  unit.mkdir(parents=True)
+  (unit/'memory.stat').write_text('anon 102400\nshmem 4096\ntotal_rss 2048\nfile -1\nsecret 1000\n')
+  assert study.service_memory(tmp_path) == {'nexo-jetson-hud': ({'anon': 100, 'shmem': 4} if unified else {'total_rss': 2})}
+  (unit/'memory.stat').write_bytes(b'anon 1024\n' + bytes(16384))
+  assert not study.service_memory(tmp_path)
+
+
+@pytest.mark.parametrize('mode', ['observed', 'eof', 'low', 'invalid', 'changed'])
+def test_parked_short_check(runtime, observed, monkeypatch, capsys, mode):
+  from openpilot.tools.jetson import nexo_n16_partition_cpu_parity as parity, comma_research_audit
+  monkeypatch.setattr(parity, 'ORT_CACHE', runtime/'cache/nexo-n16-cpu-ort')
+  monkeypatch.setattr(parity, 'ORT_VALIDATION_CACHE', runtime/'cache/nexo-ort-validation-deps')
+  monkeypatch.setattr(parity, 'load_cpu_ort', lambda *_: pytest.fail('unexpected import'))
+  monkeypatch.setattr(supervisor, 'wait_for_headroom', lambda *_: pytest.fail('unexpected admission'))
+  monkeypatch.setattr(study.importlib.util, 'find_spec', lambda name: None if name == 'onnxruntime' else True)
+  monkeypatch.setattr(study, 'service_memory', dict)
+  monkeypatch.setattr(study.os, 'getpid', lambda: 123, raising=False)
+  monkeypatch.setattr(comma_research_audit, 'pss_snapshot', lambda pid: {'Pss_bytes': 20 << 20})
+  calls = []
+  def memory():
+    calls.append(1)
+    if mode == 'changed':
+      (runtime/'updates/nexo-ncm.json').write_text('changed')
+    return {'MemAvailable_bytes': {'invalid': None, 'low': 1 << 30}.get(mode, 6497 << 20), 'MemTotal_bytes': 8 << 30}
+  monkeypatch.setattr(supervisor, 'memory_attribution', memory)
+  if mode == 'eof':
+    monkeypatch.setattr(study.select, 'select', lambda *a: ([0] if a[3] else [], [], []))
+  study.parked_main(resources=True)
+  reply = json.loads(capsys.readouterr().out)
+  if mode == 'observed':
+    cli.summarize_parked(reply, resources=True)
+    output = capsys.readouterr().out
+    assert '159.0 MiB' in output and 'onnxruntime' in output and '기본 Python 경로' in output
+    assert 'nexo-ort-validation-deps' in output and 'nexo-n16-cpu-ort' in output
+    assert len(calls) == 5 and reply['probe_pss_kib'] == 20480
+    with pytest.raises(cli.Stop):
+      cli.summarize_parked(reply)
+    with pytest.raises(cli.Stop):
+      cli.summarize(reply, False)
+    for patch in (dict(available_kib=[True]*5), dict(build_started=True), dict(ort_files={}), dict(phase='parked_observed')):
+      with pytest.raises(cli.Stop):
+        cli.summarize_parked({**reply, **patch}, resources=True)
+  else:
+    assert 'reason' in reply and len(calls) == 1
+    with pytest.raises(cli.Stop):
+      cli.summarize_parked(reply, resources=True)
+  assert not list((runtime/'cache').iterdir())
+
+
+@pytest.mark.parametrize('mode', [['--inspect-fe'], ['--run-fe-synthetic', '--disconnected-bench'], ['--inspect-parked', '--wait-memory']])
+def test_resource_flag_cannot_enter_another_mode(monkeypatch, mode):
+  monkeypatch.setattr(sys, 'argv', ['bench', 'a'*40, '--resources', *mode])
+  with pytest.raises(SystemExit) as caught:
+    cli.main()
+  assert caught.value.code == 2

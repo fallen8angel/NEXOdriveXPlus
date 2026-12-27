@@ -294,7 +294,94 @@ def _environment(root, report):
   return supervisor, release, config, cache, missing
 
 
-def parked_observation(report):
+def ort_files(directory):
+  """Inspect two fixed DATA locations without importing or adding anything to sys.path."""
+  package = directory/'onnxruntime'
+  capi = package/'capi'
+  row = {'state': 'unverified'}
+  try:
+    for parent in (directory, package, capi):
+      if not stat.S_ISDIR(parent.lstat().st_mode):
+        return row
+    def prefix(path, size):
+      before = path.lstat()
+      if not stat.S_ISREG(before.st_mode):
+        raise ValueError
+      with open(path, 'rb', opener=lambda p, f: os.open(p, f | os.O_NONBLOCK | os.O_NOFOLLOW)) as source:
+        data = source.read(size)
+        after = os.fstat(source.fileno())
+        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+          raise ValueError
+        return data
+    header = prefix(package/'__init__.py', 4096)
+    version = re.search(rb"""(?m)^__version__\s*=\s*["']([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})["']""", header)
+    if version:
+      row['version'] = version[1].decode('ascii')
+    row['state'] = 'no_cp310_arm64'
+    elf = prefix(capi/'onnxruntime_pybind11_state.cpython-310-aarch64-linux-gnu.so', 20)
+    # ELF64 little endian shared object for AArch64. Not an import or trust check.
+    row['state'] = 'candidate' if elf[:7] == b'\x7fELF\x02\x01\x01' and elf[16:20] == b'\x03\x00\xb7\x00' else 'invalid_elf'
+  except FileNotFoundError:
+    if row['state'] == 'unverified':
+      row['state'] = 'missing'
+  except (OSError, ValueError):
+    row['state'] = 'unverified'
+  return row
+
+
+def service_memory(base=Path('/sys/fs/cgroup')):
+  """Only fixed systemd groups. Unknown fields are omitted. Never sum overlapping counters."""
+  result = {}
+  unified = (base/'cgroup.controllers').is_file()
+  parent = (base if unified else base/'memory')/'system.slice'
+  for unit in ('carrot-jetlink', 'carrot-jetlink-hud', 'nexo-jetlink-server', 'nexo-jetson-hud', 'nexo-jetson-host'):
+    try:
+      with (parent/(unit+'.service')/'memory.stat').open('rb') as src:
+        data = src.read(16385)
+      if len(data) > 16384:
+        continue
+      fields = (b'anon', b'file', b'shmem') if unified else (b'total_rss', b'total_cache', b'total_shmem')
+      values = {}
+      for line in data.splitlines():
+        key, _, value = line.partition(b' ')
+        if key in fields and value.isdigit() and len(value) <= 15:
+          values[key.decode()] = int(value) >> 10
+      if values:
+        result[unit] = values
+    except OSError:
+      continue
+  return result
+
+
+def parked_resources(supervisor, current, cache, report):
+  """Short diagnostic only. No build admission or substitute for wait_for_headroom."""
+  from openpilot.tools.jetson import comma_research_audit, nexo_n16_partition_cpu_parity as parity
+  report['phase'] = 'parked_resources'
+  require(current(), 'INSTALL_OR_LINK')
+  candidates = (parity.ORT_CACHE, parity.ORT_VALIDATION_CACHE)
+  require(candidates == (cache/'nexo-n16-cpu-ort', cache/'nexo-ort-validation-deps'), 'ORT_LOCATIONS')
+  report['ort_files'] = {p.name: ort_files(p) for p in candidates}
+  report['services_kib'] = service_memory()
+  pss = comma_research_audit.pss_snapshot(os.getpid()).get('Pss_bytes')
+  if type(pss) is int and pss > 0:
+    report['probe_pss_kib'] = pss >> 10
+  samples = []
+  for index in range(5):
+    if index:
+      require(not select.select([0], [], [], .5)[0], 'INSTALL_OR_LINK')
+    require(current(), 'INSTALL_OR_LINK')
+    row = supervisor.memory_attribution()
+    available, total = row.get('MemAvailable_bytes'), row.get('MemTotal_bytes')
+    require(type(available) is int and type(total) is int and 0 < available <= total, 'INVALID_RAM')
+    samples.append(available >> 10)
+    require(available >= supervisor.RUNTIME_FLOOR, 'RAM_FLOOR')
+  report.update(available_kib=samples, free_mib=shutil.disk_usage(cache).free >> 20,
+                memory_kib={k: v >> 10 for k, v in row.items() if type(v) is int and v >= 0})
+  require(current(), 'INSTALL_OR_LINK')
+  report['phase'] = 'resource_snapshot'
+
+
+def parked_observation(report, *, resources=False):
   # No Offroad lease, engine lock, memory trimming, model execution or install.
   supervisor, release, config, cache, missing = _environment(ROOT, report)
   def current():
@@ -314,6 +401,8 @@ def parked_observation(report):
             and (state.get('IsOffroad'), state.get('IsOnroad')) == ('0', '1')
             and state.get('JetlinkEnabled') is False, 'REVERSE_STATE_CHANGED')
     report['reverse_code'] = 'SSH_VERIFIED'
+  if resources:
+    return parked_resources(supervisor, current, cache, report)
   report['phase'] = 'parked_memory'
   require(current(), 'INSTALL_OR_LINK')
   # Select wakes on the first EOF. The Comma side separately watches live P,
@@ -337,11 +426,11 @@ def parked_observation(report):
   report['phase'] = 'parked_observed'
 
 
-def parked_main():
+def parked_main(*, resources=False):
   report = dict(phase='parked_preflight', synthetic_passed=False, driving_approved=False, production_cache_published=False,
                 reverse_offroad=False, build_started=False)
   try:
-    parked_observation(report)
+    parked_observation(report, resources=resources)
   except Exception as exc:
     report['reason'] = str(exc) if isinstance(exc, Blocked) else type(exc).__name__
   print(json.dumps(report, allow_nan=False), flush=True)

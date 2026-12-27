@@ -101,3 +101,10 @@ kit=(python3 -ISB "${WORK:?}/nexo-fe-offline.pyz" --comma-root "${COMMA_ROOT:?}"
 - `fe_study.parked_main`은 메모리의 익명 파일에서 실행됩니다. 보호 저장소, 모델 해시, 표시 전용 NCM 설정, 설치 모듈 경로, Jetson 부팅 파일과 역방향 SSH 상태를 확인합니다. `ssh_preflight`의 상태 조회에서는 호스트 키 자동 갱신과 에이전트 전달을 끕니다. 역방향 연결을 검증할 수 없으면 메모리 관측값을 함께 보고하되 완료로 처리하지 않습니다. 반대편의 시동 관련 설정이 모순되면 중단합니다.
 - 기존 메모리 감시기로 최대 120초간 RAM 6,656MiB 이상 3개 연속 표본과 DATA 4GiB 여유를 확인합니다. 자원을 회수하거나 엔진 잠금을 획득하지 않습니다. 기존 Offroad 검사와 분리 시험대의 승인 경로는 독립적입니다. 부팅 등록, USB 재연결, 엔진 빌드, GPU 실행, 차량 제어를 실행하지 않습니다.
 - 개발 환경에서 릴리스 사본 `1879ae271f3bd01555375ca64c80e0a997224ad7`의 Jetlink 파일과 FE 모델 해시, 검사 모듈 14개의 Python 3.10 문법 및 메모리 로딩을 확인했습니다. Jetson 플랫폼 정보와 보호 저장소 연결은 모의 조건이었습니다. 실제 차량 신호, SSH와 장치 자원은 현장에서 확인해야 합니다.
+
+## 넥쏘 FE의 별도 CPU 검증 패키지와 메모리 진단
+
+- `8b59fcfe017596642a16c383ce869df24c330c1d` 실차 정차 조회에서 보호 저장소와 FE 모델, 표시 전용 설정 및 역방향 SSH가 확인됐습니다. 가용 RAM은 599개 표본에서 6,489~6,506MiB였고 마지막 6,497MiB는 기준보다 159MiB 낮았습니다. DATA 여유는 423,057MiB였습니다. 기본 Python 경로에서 `onnxruntime`을 발견하지 못했습니다. 이 결과만으로 별도 검증용 설치 유무나 메모리 부족의 원인을 판정할 수 없습니다.
+- 당근 원본 `ajouatom/openpilot`의 `carrot-wip` 커밋 `ebd5b1a5f27e0a3c294f521f0097a3d86e802663`에서 `third_party/jetlink/jetlink/server/backends/__init__.py`의 백엔드 탐색 방식과 `trt/build.py`를 대조했습니다. Git blob은 각각 `d3834090d71766d5bb57d6f57e37067efaed72c0`, `40a4efca5f87ea72b705d0a26e5b41b04e43e42a`입니다. 외부 소스 이식 없이 기존 Jetlink MIT 고지를 유지했습니다. FE 원본 CPU 대조에는 ONNX Runtime을 사용합니다. TensorRT 탐색 성공만으로 CPU 대조가 성립하지 않습니다.
+- `fe_bench.py <고정 커밋> --inspect-parked --resources`는 기존 정차 보호를 유지합니다. `fe_study.py`가 기존 `nexo_n16_partition_cpu_parity`와 `level5.cpu_references`의 두 고정 DATA 경로에서 선언 버전과 Python 3.10 ARM64 라이브러리 파일명 및 ELF 헤더만 확인합니다. 심볼릭 링크와 특수 파일은 거부합니다. 파일이 보이더라도 설치 신뢰, 모듈 실행과 수치 일치는 확인되지 않습니다. 패키지 설치나 검색 경로 변경은 없습니다.
+- `memory_attribution`으로 0.5초 간격의 표본 5개를 읽습니다. `pss_snapshot`은 검사 프로세스의 PSS를 확인합니다. 서비스 통계는 읽을 수 있는 고정 cgroup의 v1 또는 v2 수치만 표시합니다. 항목 간 중복 가능성이 있어 합산하거나 회수 가능량으로 환산하지 않습니다. 이 모드는 조회 전용이며 기존 120초 사전 검사나 Offroad 승인을 대체할 수 없습니다.

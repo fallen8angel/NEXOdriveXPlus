@@ -20,7 +20,7 @@ MODULES = ('fe_study', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engin
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'fe45bd8b68f96fcd37eb9c3d01b17c7ee902d7427076dbe9ffa19a26a5d8cbb9'
+PAYLOAD_SHA = '38e4188b7fc88ad488708606cf732711d6d6645dc5b982ab0e26d98216b150cf'
 
 
 class Stop(RuntimeError):
@@ -56,7 +56,7 @@ def sources(rev):
   return bundle({name: git('show', f'{rev}:openpilot/tools/{name}') for name in FILES})
 
 
-def bootstrap(expected, run, wait_memory, paced=False, *, parked=False):
+def bootstrap(expected, run, wait_memory, paced=False, *, parked=False, resources=False):
   """Sent as source. Keep the control pipe open after receiving the archive."""
   import base64
   import hashlib
@@ -67,7 +67,7 @@ def bootstrap(expected, run, wait_memory, paced=False, *, parked=False):
   import tempfile
   from contextlib import ExitStack
   try:
-    if parked and (run or wait_memory or paced):
+    if (resources and not parked) or (parked and (run or wait_memory or paced)):
       raise ValueError
     os.umask(0o077)
     if os.geteuid() == 0 or not sys.flags.isolated or not sys.dont_write_bytecode:
@@ -100,7 +100,7 @@ def bootstrap(expected, run, wait_memory, paced=False, *, parked=False):
       if Path(fe_study.__file__).parent != archive or (root/'current').resolve(strict=True) != release:
         raise ImportError
       if parked:
-        return fe_study.parked_main()
+        return fe_study.parked_main(resources=resources)
       fe_study.main(run, wait_memory, paced)
   except Exception as exc:
     print(json.dumps(dict(phase='bootstrap', reason=type(exc).__name__, synthetic_passed=False)), flush=True)
@@ -322,7 +322,7 @@ class ParkedGuard:
     self(True)
 
 
-def inspect_parked(probe, check, data):
+def inspect_parked(probe, check, data, *, resources=False):
   from openpilot.cereal import messaging
   from openpilot.common.params import Params
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
@@ -331,24 +331,69 @@ def inspect_parked(probe, check, data):
   guard.start()
   if sha256_file(NATIVE_MODEL)[0] != MODEL:
     raise Stop('콤마의 FE 모델이 다릅니다.')
-  source = inspect.getsource(bootstrap) + f'\nbootstrap("{hashlib.sha256(data).hexdigest()}", False, False, parked=True)'
+  option = ', resources=True' if resources else ''
+  source = inspect.getsource(bootstrap) + f'\nbootstrap("{hashlib.sha256(data).hexdigest()}", False, False, parked=True{option})'
   cmd = [*probe.ssh_command(None), '/opt/carrot-jetlink/venv/bin/python -IB -c ' + shlex.quote(source)]
   probe.require_usb_route('usb0')
   # Start a fresh window after local hashing/config lookup. No SSH has run yet.
   again = ParkedGuard(probe, check, guard.params, guard.sm)
   again.identity = guard.identity
   again.start()
-  print('정차 조건과 콤마 모델 확인 · Jetson 사전 조회 중입니다. RAM은 최대 120초간 관측합니다.', flush=True)
+  if resources:
+    print('정차 조건과 콤마 모델 확인 · 별도 ORT 파일과 메모리 5개 표본만 조회합니다.', flush=True)
+  else:
+    print('정차 조건과 콤마 모델 확인 · Jetson 사전 조회 중입니다. RAM은 최대 120초간 관측합니다.', flush=True)
   with probe.child(cmd) as peer:
-    response = exchange(peer, data, again, 180, parked=True)
+    response = exchange(peer, data, again, 50 if resources else 180, parked=True)
   again(True)
   probe.require_usb_route('usb0')
   again(True)
   print('관측 표본에서 정차 조건과 NCM·7000번 리스너·표시 전용 HUD 세션이 유지되었습니다.')
-  summarize_parked(response)
+  summarize_parked(response, resources=resources)
 
 
-def summarize_parked(reply):
+def show_resources(reply):
+  if (reply.get('phase') != 'resource_snapshot' or 'reason' in reply or reply.get('model_verified') is not True
+      or reply.get('display_only') is not True or not all(reply.get(k) is False for k in
+        ('reverse_offroad', 'build_started', 'driving_approved', 'production_cache_published', 'synthetic_passed'))):
+    raise Stop('정차 자원 조회 증거가 불완전합니다.')
+  files = reply.get('ort_files')
+  samples = reply.get('available_kib')
+  required = reply.get('required_mib')
+  if (not isinstance(files, dict) or not isinstance(samples, list) or len(samples) != 5
+      or not all(type(v) is int and 0 < v <= 16 << 20 for v in samples) or type(required) is not int or required < 6656):
+    raise Stop('자원 표본을 확인할 수 없습니다.')
+  labels = {'candidate': 'Python 3.10 ARM64 파일 관측', 'invalid_elf': '라이브러리 형식 불일치',
+            'no_cp310_arm64': 'Python 3.10 ARM64 파일 없음', 'missing': '구성 파일 없음', 'unverified': '미확인'}
+  for name in ('nexo-n16-cpu-ort', 'nexo-ort-validation-deps'):
+    item = files.get(name)
+    if not isinstance(item, dict) or not isinstance(item.get('state'), str) or item['state'] not in labels:
+      raise Stop('별도 ORT 경로 확인이 불완전합니다.')
+    version = item.get('version')
+    print(name, labels[item['state']], '· 선언 버전',
+          version if isinstance(version, str) and re.fullmatch(r'[0-9]{1,3}(\.[0-9]{1,3}){2}', version) else '미확인')
+  print('별도 경로의 모듈은 불러오지 않았습니다. CPU 실행과 출력 일치는 미검증입니다.')
+  print('가용 RAM 5개 표본(MiB)', [round(v/1024, 1) for v in samples], '· 기준', required,
+        'MiB · 가장 여유 있을 때 부족량', round(max(0, required - max(samples)/1024), 1), 'MiB')
+  def mib(row, keys):
+    return {k.removesuffix('_bytes'): round(row[k]/1024, 1) for k in keys
+            if isinstance(row, dict) and type(row.get(k)) is int and 0 <= row[k] <= 32 << 20}
+  fields = ('MemTotal', 'MemFree', 'AnonPages', 'Shmem', 'Cached', 'SReclaimable', 'SUnreclaim', 'CmaTotal', 'CmaFree')
+  print('Jetson 메모리(MiB)', mib(reply.get('memory_kib'), (k + '_bytes' for k in fields)))
+  print('검사 프로세스 PSS(MiB)', mib(reply, ('probe_pss_kib',)).get('probe_pss_kib', '미확인'))
+  services = reply.get('services_kib')
+  seen = False
+  for unit in ('carrot-jetlink', 'carrot-jetlink-hud', 'nexo-jetlink-server', 'nexo-jetson-hud', 'nexo-jetson-host'):
+    values = mib(services.get(unit) if isinstance(services, dict) else None, ('anon', 'file', 'shmem', 'total_rss', 'total_cache', 'total_shmem'))
+    if values:
+      print(unit, '메모리(MiB)', values)
+      seen = True
+  if not seen:
+    print('서비스별 메모리 통계 미확인')
+  print('정차 자원 조회 완료 · 메모리 수치는 서로 겹칠 수 있습니다. 사전 조건 및 빌드 승인은 판정하지 않습니다.')
+
+
+def summarize_parked(reply, *, resources=False):
   if not isinstance(reply, dict):
     raise Stop('정차 검사 응답 형식 오류입니다.')
   def code(key):
@@ -361,7 +406,9 @@ def summarize_parked(reply):
   missing = reply.get('missing')
   modules = ('numpy', 'onnx', 'onnxruntime', 'tensorrt')
   if isinstance(missing, list) and all(k in modules for k in missing):
-    print('설치 경로 미확인 모듈', ', '.join(missing) or '없음', '· GPU 실행 여부는 확인하지 않습니다.')
+    print('기본 Python 경로에서 미확인 모듈', ', '.join(missing) or '없음', '· GPU 실행 여부는 확인하지 않습니다.')
+  if resources and 'reason' not in reply:
+    return show_resources(reply)
   keys = ('ram_mib', 'required_mib', 'free_mib', 'required_free_mib', 'memory_samples', 'stable_samples')
   valid = all(type(reply.get(k)) is int and reply[k] >= 0 for k in keys)
   if valid:
@@ -514,11 +561,14 @@ def main():
   modes.add_argument('--inspect-parked', action='store_true', help='시동 ON 정차 시 사전 조회만 실행합니다.')
   modes.add_argument('--inspect-fe', action='store_true')
   modes.add_argument('--run-fe-synthetic', action='store_true')
+  parser.add_argument('--resources', action='store_true', help='정차 상태에서 별도 ORT 경로와 메모리 5개 표본만 조회합니다.')
   parser.add_argument('--paced-9001', action='store_true', help='분리 시험대에서 합성 출력 검사 후 50ms 간격 반복 검사를 추가합니다.')
   parser.add_argument('--wait-offroad', action='store_true', help='사전 조회에만 최대 60초의 로컬 전환 대기를 추가합니다.')
   parser.add_argument('--wait-memory', action='store_true', help='Offroad 사전 조회에서만 최대 120초간 연속 여유 RAM 표본을 확인합니다.')
   parser.add_argument('--disconnected-bench', action='store_true')
   args = parser.parse_args()
+  if args.resources and not args.inspect_parked:
+    parser.error('--resources는 --inspect-parked 전용입니다.')
   if args.paced_9001 and not args.run_fe_synthetic:
     parser.error('--paced-9001은 분리 시험대의 합성 시험 전용입니다.')
   if args.wait_memory and not args.inspect_fe:
@@ -535,7 +585,7 @@ def main():
     if args.inspect_fe or args.inspect_parked:
       check.bulk()
     if args.inspect_parked:
-      inspect_parked(probe, check, data)
+      inspect_parked(probe, check, data, resources=args.resources)
       return 0
     reply = inspect_peer(probe, check, data, args.run_fe_synthetic, wait=args.wait_offroad, wait_memory=args.wait_memory, paced=args.paced_9001)
     summarize(reply, args.run_fe_synthetic, paced=args.paced_9001)
