@@ -30,7 +30,8 @@ def decode(path=ASSET):
       elapsed += duration
       if elapsed > 6:
         raise ValueError('startup asset exceeds time budget')
-      frames.append(source.convert('RGBA').copy())
+      # Pillow convert() already returns an independent image, even for RGBA.
+      frames.append(source.convert('RGBA'))
       ends.append(elapsed)
   return frames, ends
 
@@ -117,14 +118,19 @@ class StartupAnimation:
       raw, width, height = frame
       key = (index, width, height, portrait, flip_x)
       if self.cached_key != key:
+        # Only bytes escape compose(). Retire the old layer before allocating
+        # the next full-size surface and drop the resized source after blending.
+        self.cached = self.cached_key = None
         size = (height, width) if portrait else (width, height)
         layer = Image.new('RGBA', size, (0, 0, 0, 255))
         picture = ImageOps.contain(frames[index], size, Image.Resampling.LANCZOS)
         layer.alpha_composite(picture, ((size[0] - picture.width)//2, (size[1] - picture.height)//2))
-        if flip_x:
-          layer = layer.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        del picture
         if portrait:
-          layer = layer.transpose(Image.Transpose.ROTATE_270)
+          # A horizontal mirror followed by the panel rotation in one pass.
+          layer = layer.transpose(Image.Transpose.TRANSVERSE if flip_x else Image.Transpose.ROTATE_270)
+        elif flip_x:
+          layer = layer.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         self.cached, self.cached_key = layer, key
       layer = self.cached
       if elapsed >= ends[-1]:

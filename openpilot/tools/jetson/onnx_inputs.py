@@ -11,7 +11,6 @@ from pathlib import Path
 import numpy as np
 import onnx
 from onnx import TensorProto, helper
-from onnx.reference import ReferenceEvaluator
 
 IMAGES = ('img', 'big_img')
 PINNED_PATCH_SHA256 = '2551902a7dd4fb0a50d046696f17bdb073c02ba3c4dddba6e63cf8b89aedc503'
@@ -69,6 +68,8 @@ def verify_image_values(original, adapted, region, casts):
 
 def _verify_prefixes(original, adapted):
   """Execute the actual head paths for all 256 byte values, comparing FP16 bits."""
+  # Keep the evaluator in the FE export worker. The builder reuses its checked graph.
+  from onnx.reference import ReferenceEvaluator
   feeds = {}
   for vi in original.graph.input:
     if vi.name not in IMAGES:

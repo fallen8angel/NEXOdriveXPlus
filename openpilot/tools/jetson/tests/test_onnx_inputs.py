@@ -114,6 +114,16 @@ def test_cast_graph_output_name_is_preserved():
   assert result.graph.node[-1].output[0] == result.graph.output[0].name == 'result'
 
 
+def test_reference_evaluator_is_deferred_but_required_for_adaptation(monkeypatch):
+  # Simulate the builder importing the adapter after the FE CPU worker exited.
+  monkeypatch.setitem(sys.modules, 'onnx.reference', None)
+  spec = importlib.util.spec_from_file_location('isolated_onnx_inputs', adapter.__file__)
+  isolated = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(isolated)
+  with pytest.raises(ModuleNotFoundError, match='onnx.reference'):
+    isolated.adapt(small())
+
+
 def test_actual_pinned_failure_is_reproduced_then_fixed(vendor, actual):
   _, upstream = vendor
   with pytest.raises(ValueError, match='could not find the head Cast'):

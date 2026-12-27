@@ -8,7 +8,7 @@ from PIL import Image
 import pytest
 
 from openpilot.tools.jetson import hud_ignition as ignition
-from openpilot.tools.jetson.startup_animation import StartupAnimation, claim, decode, eligible
+from openpilot.tools.jetson.startup_animation import ASSET, StartupAnimation, claim, decode, eligible
 
 
 def snapshot(cycle='a' * 32, **kw):
@@ -31,6 +31,37 @@ def test_real_gif_preserves_nine_frames_and_original_timing():
   frames, ends = decode()
   assert len(frames) == 9 and frames[0].size == (553, 309)
   assert ends[-1] == pytest.approx(2.07)
+  elapsed = 0.
+  with Image.open(ASSET) as source:
+    for i, frame in enumerate(frames):
+      source.seek(i)
+      elapsed += source.info['duration'] / 1000
+      assert ends[i] == pytest.approx(elapsed)
+      assert frame.mode == 'RGBA' and frame.size == source.size
+      assert frame.tobytes() == source.convert('RGBA').tobytes()
+  # Decoder disposal and subsequent writes must not alias any other frame.
+  pixels = [frame.getpixel((0, 0)) for frame in frames]
+  for i, frame in enumerate(frames):
+    frame.putpixel((0, 0), tuple(255 - v for v in pixels[i]))
+    assert [later.getpixel((0, 0)) for later in frames[i+1:]] == pixels[i+1:]
+
+
+def test_replaced_layer_released_before_allocating_next_one(tmp_path, monkeypatch):
+  now, s = [0.], snapshot()
+  p = player(tmp_path, now)
+  try:
+    assert p.compose(FRAME, s, s) != FRAME
+    previous, new = weakref.ref(p.cached), Image.new
+    released = []
+    def observe(*args, **kwargs):
+      released.append(previous() is None)
+      return new(*args, **kwargs)
+    monkeypatch.setattr(Image, 'new', observe)
+    now[0] = p.future.result()[1][0]
+    assert p.compose(FRAME, s, s) != FRAME
+    assert released and released[0]
+  finally:
+    p.close()
 
 
 def test_wait_for_first_session_then_release_decoded_frames_after_fade(tmp_path):
@@ -188,12 +219,16 @@ def test_live_park_crossfade_no_black_frame_and_no_loop(tmp_path):
   p.close()
 
 
-def test_portrait_mirror_matches_existing_transform(tmp_path):
+@pytest.mark.parametrize('portrait, flip_x', [(False, False), (False, True), (True, False), (True, True)])
+def test_orientation_matches_existing_transform(tmp_path, portrait, flip_x):
   now, s = [0.], snapshot()
   p = player(tmp_path, now)
-  normal = Image.frombytes('RGBA', (320, 80), p.compose(FRAME, s, s)[0])
-  rotated = p.compose((bytes(320*80*4), 80, 320), s, s, portrait=True, flip_x=True)[0]
-  assert rotated == normal.transpose(Image.Transpose.FLIP_LEFT_RIGHT).transpose(Image.Transpose.ROTATE_270).tobytes()
+  expected = Image.frombytes('RGBA', (320, 80), p.compose(FRAME, s, s)[0])
+  if flip_x:
+    expected = expected.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+  if portrait:
+    expected = expected.transpose(Image.Transpose.ROTATE_270)
+  assert p.compose((FRAME[0], *expected.size), s, s, portrait=portrait, flip_x=flip_x) == (expected.tobytes(), *expected.size)
   p.close()
 
 

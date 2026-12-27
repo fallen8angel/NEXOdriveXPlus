@@ -423,14 +423,17 @@ def history_summary(reply, elapsed):
     kb = row.get('memavailable_kb')
     return kb if type(kb) is int and 0 < kb <= 16 * 1024**2 else None
 
+  changes = []
+
   def counter(key):
     # Ignore an uninitialised prefix. Do not bridge a reboot, a stale trace
     # or missing observations to assert an uninterrupted interval.
     start = last = None
+    intervals = []
     for row in rows:
       value = row.get(key)
       trace_age = row.get('hud_trace_age_s')
-      if type(value) is not int or value < 0 or not number(trace_age) or trace_age >= 2:
+      if type(value) is not int or not 0 <= value < 1 << 63 or not number(trace_age) or trace_age >= 2:
         if last is not None:
           return None
         continue
@@ -438,28 +441,38 @@ def history_summary(reply, elapsed):
       if last is not None:
         if value < last[1] or now - last[0] > 10:
           return None
+        if value > last[1]:
+          intervals.append((last[0], now, key, value - last[1]))
       else:
         start = now, value
       last = now, value
     if start and last[0] > start[0]:
+      changes.extend(intervals)
       return last[1] - start[1], round(last[0] - start[0], 1)
     return None
 
   latest = memory(rows[-1])
   valid = [m for r in rows if (m := memory(r)) is not None]
   target = 6656 * 1024
-  longest = tail = 0
+  longest = tail = below = 0
   for i, row in enumerate(rows):
     if i and stamps[i] - stamps[i-1] > 10:
-      tail = 0
-    tail = tail + 1 if (memory(row) or 0) >= target else 0
+      tail = below = 0
+    available = memory(row)
+    tail = tail + 1 if available and available >= target else 0
+    below = below + 1 if available and available < target else 0
     longest = max(longest, tail)
   loads = {key: value for key in ('cpu_busy_pct', 'gpu_load_pct') if number(value := rows[-1].get(key)) and value <= 100}
-  return dict(samples=len(rows), age_bound_s=round(age + elapsed, 2), loads=loads, valid=len(valid),
+  gaps, expired = counter('panel_gap_count'), counter('encoder_expired_count')
+  deficit = None
+  if below >= 2:
+    deficit = (below, round(stamps[-1] - stamps[-below], 1), round((latest - memory(rows[-below])) / 1024, 1))
+  return dict(samples=len(rows), window=(stamps[0], stamps[-1]), changes=sorted(changes), deficit=deficit,
+              age_bound_s=round(age + elapsed, 2), loads=loads, valid=len(valid),
               min_mib=min(valid)//1024 if valid else None, max_mib=max(valid)//1024 if valid else None,
               longest=longest, tail=tail, available_mib=latest // 1024 if latest else None,
               shortfall_mib=math.ceil(max(0, target - latest) / 1024) if latest else None,
-              above=sum(m >= target for m in valid), gaps=counter('panel_gap_count'), expired=counter('encoder_expired_count'))
+              above=sum(m >= target for m in valid), gaps=gaps, expired=expired)
 
 
 def remote_status():
@@ -494,11 +507,19 @@ def print_history(info):
   print('RAM 기준 충족 표본', info['above'], '/', info['valid'], '· 유효 표본 기준')
   if info['valid']:
     print('RAM 범위', info['min_mib'], '~', info['max_mib'], 'MiB · 기준 충족 최장 연속', info['longest'], '개 · 최근 연속', info['tail'], '개')
+    if info['deficit']:
+      count, span, change = info['deficit']
+      print(f'최근 {count}개 표본 모두 RAM 기준 미달 · 처음과 끝 {span}초 · 가용량 변화 {change:+.1f} MiB')
     print('과거 성능 기록으로 분리 시험대의 시작 조건을 승인하지 않습니다.')
   print('Jetson CPU %', info['loads'].get('cpu_busy_pct', '미확인'), 'GPU %', info['loads'].get('gpu_load_pct', '미확인'))
   for key, name in (('gaps', '패널 지연'), ('expired', '인코더 만료')):
     value = info[key]
     print(name, f'{value[1]}초 동안 {value[0]}회 증가' if value else '연속된 유효 표본 부족 또는 초기화')
+  if info['changes']:
+    print('Jetson 누적값 증가 구간 · 최근 최대 12건 · 표본 사이의 발생 순서는 미확인입니다.')
+  for start, end, key, delta in info['changes'][-12:]:
+    label = '패널 지연' if key == 'panel_gap_count' else '인코더 만료'
+    print(f'Jetson 표본 {start:.3f}~{end:.3f}초 · {label} +{delta}회')
   print('검사 전후 NCM·7000번·HUD 세션 표본 일치 · 부팅 등록, Bulk 전송, GPU 시험은 실행하지 않았습니다.')
 
 
@@ -532,6 +553,86 @@ def trace_rate(first, last, elapsed):
       or sent > seconds * 120):
     return None
   return round(seconds, 2), sent, round(sent/seconds, 2), expired, waiting, gaps
+
+
+def trace_events(trace):
+  """Each kind has a cumulative counter and a suffix retained in the same locked snapshot."""
+  events, end = trace.get('events'), trace['updated']
+  if trace.get('version') != 2 or not isinstance(events, list) or len(events) > 48:
+    return None
+  result = {}
+  kinds = {'panel_write_gap': 'panel_gap_count', 'encoder_expired': 'encoder_expired_count'}
+  remaining = {k: trace[key] for k, key in kinds.items()}
+  for event in reversed(events):
+    if not isinstance(event, dict) or not isinstance(event.get('kind'), str):
+      return None
+    kind = event['kind']
+    if kind not in kinds:
+      continue
+    stamp = event.get('at_mono')
+    if (remaining[kind] <= 0 or not number(stamp) or stamp > end + .0001
+        or type(event.get('clock_generation')) is not int or event['clock_generation'] != trace['clock_generation']):
+      return None
+    if kind == 'panel_write_gap':
+      duration = event.get('duration_s')
+      if not number(duration) or not .15 <= duration <= stamp + .0001:
+        return None
+      detail = duration
+    else:
+      wait = event.get('wait_ms')
+      detail = wait if number(wait) and wait <= stamp * 1000 + .1 else None
+    result[kind, remaining[kind]] = (stamp, detail, False)
+    remaining[kind] -= 1
+
+  # Gear events can evict both kinds. Retain only the latest evidence from
+  # the separate snapshot fields, never extrapolate earlier occurrences.
+  gap = as_dict(trace.get('last_gap'))
+  start, stop, duration = (gap.get(k) for k in ('start_mono', 'end_mono', 'duration_s'))
+  if (trace['panel_gap_count'] and gap.get('evidence') == 'completed_frame_gap' and gap.get('physical_hud_verified') is False
+      and all(number(t) for t in (start, stop, duration)) and stop <= end and stop - start > .15
+      and abs(stop - start - duration) <= .0001):
+    result.setdefault(('panel_write_gap', trace['panel_gap_count']), (round(stop, 4), duration, True))
+  age = trace.get('encoder_last_expiry_age_s')
+  if trace['encoder_expired_count'] and number(age) and age <= end:
+    result.setdefault(('encoder_expired', trace['encoder_expired_count']), (round(end - age, 4), None, True))
+  return result
+
+
+def print_timeline(info, first, last, elapsed):
+  """Compare Jetson monotonic times only. History samples lag the trace read."""
+  low, high = info['window']
+  if (info['gaps'] is None or info['expired'] is None or not number(elapsed)
+      or not -20 <= high - last['updated'] <= elapsed + 2):
+    print('Jetson의 연속 이력 또는 추적 시각을 확인할 수 없어 대조를 생략합니다.')
+    return
+  records = {}
+  for trace in (first, last):
+    batch = trace_events(trace)
+    if batch is None:
+      print('HUD 이벤트 형식 또는 시계 세대가 달라 순서를 확인하지 못했습니다.')
+      return
+    for key, event in batch.items():
+      prior = records.get(key)
+      if prior and abs(prior[0] - event[0]) > .0002:
+        print('같은 HUD 누적 번호의 시각이 달라 순서를 확인하지 못했습니다.')
+        return
+      if not prior or not event[2]:
+        records[key] = event
+
+  print(f'Jetson 단조 시계 · 성능 이력 {low:.3f}~{high:.3f}초 · HUD 추적 종료 {last["updated"]:.4f}초')
+  for (kind, count), (stamp, value, summary) in sorted(records.items(), key=lambda item: item[1][0])[-12:]:
+    source = '요약값' if summary else '이벤트'
+    if stamp < low or stamp > high:
+      source += ' · 이력 표본 시각 범위 밖'
+    if kind == 'panel_write_gap':
+      print(f'약 {max(0, stamp-value):.4f}~{stamp:.4f}초 · 패널 쓰기 간격 #{count} {value*1000:.1f}ms · {source}')
+    else:
+      wait = '' if value is None else f' · 대기 {value:.2f}ms'
+      print(f'약 {stamp:.4f}초 · 인코더 만료 #{count}{wait} · {source}')
+  if not records:
+    print('시간을 확인할 수 있는 지연·만료 기록이 없습니다.')
+  print('최근 최대 12건을 종료 시각순으로 표시합니다. 누락되거나 반올림 경계에 있는 사건의 순서는 미확인입니다.')
+  print('이력 증가 구간은 표본 기준입니다. 동일 사건·CPU 원인·실제 화면 정지는 확인할 수 없습니다.')
 
 
 def memory_detail(reply):
@@ -660,6 +761,7 @@ def remote_profile(*, fe=False):
   if not reply:
     return False
   first = trace_point(reply, time.monotonic() - start)
+  first_trace = as_dict(reply).get('hud_pipeline_trace')
   stable = bool(identity) and renderer(status()) == identity
 
   def samples():
@@ -700,6 +802,8 @@ def remote_profile(*, fe=False):
     print('Jetson 최신 기록 또는 기존 연결이 확인되지 않았습니다.')
     return False
   print_history(info)
+  if rate and renderer(status()) == identity and link_identity() == before:
+    print_timeline(info, first_trace, reply['hud_pipeline_trace'], time.monotonic() - start2)
   return info['available_mib'] is not None
 
 
