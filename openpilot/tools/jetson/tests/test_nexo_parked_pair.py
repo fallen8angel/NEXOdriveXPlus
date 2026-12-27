@@ -1162,7 +1162,8 @@ def test_existing_offline_ext4_pair(tmp_path, inputs, monkeypatch, fault):
   assert all(item['present'] for item in run()['roots'].values()) and snapshot() == updated
 
 
-@pytest.mark.parametrize('fault', [None, 'live', 'submount', 'alias', 'overlay', 'readonly', 'subtree', 'mapped', 'missing', 'duplicate'])
+@pytest.mark.parametrize('fault', [None, '/', '/usr', '/etc', '/run', 'submount', 'alias', 'overlay', 'readonly',
+                                   'subtree', 'mapped', 'missing', 'duplicate'])
 def test_validate_separate_offline_partitions(tmp_path, monkeypatch, fault):
   import os
   from openpilot.tools.nexo_usb import parked_roots as roots
@@ -1171,7 +1172,10 @@ def test_validate_separate_offline_partitions(tmp_path, monkeypatch, fault):
   for board in boards:
     board.mkdir()
   mapping = dict(zip(boards, devices, strict=True))
-  mapping[Path('/usr')] = devices[0] if fault == 'live' else 0
+  # A CI host can itself boot from 8:1. Model every live device in this
+  # synthetic mount namespace, including an explicit collision for each.
+  for i, key in enumerate(('/', '/usr', '/etc', '/run')):
+    mapping[Path(key)] = devices[i % 2] if fault == key else os.makedev(253, i)
   stat = Path.stat
   def view(path, *a, **kw):
     return NS(st_dev=mapping[path]) if path in mapping else stat(path, *a, **kw)
