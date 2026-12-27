@@ -416,7 +416,9 @@ def worker(root, release, stage, samples=100, selected_trial=None):
   result = {'state': 'running', 'phase': 'experiment_matrix', 'model_sha256': MODEL_SHA,
             'production_cache_published': False, 'driving_activation_performed': False,
             'vehicle_inference_verified': False, 'native_gpu_verified': False, 'trials': []}
-  os.setsid()
+  # A guarded standalone FE worker already owns a parent-death-protected session.
+  if os.getsid(0) != os.getpid():
+    os.setsid()
   report = stage / 'result.json'
   store(report, result)
   try:

@@ -1,0 +1,207 @@
+"""One supervised FE experiment on a detached Jetson. No installation, activation or production plan."""
+import fcntl
+import importlib.util
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import platform
+import select
+import shutil
+import stat
+import sys
+import tempfile
+import time
+
+from openpilot.tools.jetson import fe_gelu, prepare_engine, ssh_preflight
+from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
+
+ROOT = prepare_engine.ROOT
+
+
+class Blocked(RuntimeError):
+  pass
+
+
+def require(ok, reason):
+  if not ok:
+    raise Blocked(reason)
+
+
+def check_runtime(root, release, settings):
+  from openpilot.tools.jetson.carrot_external_stage import protected_data
+  from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import VENDOR, blob_id, read_bounded
+  protected_data(root)
+  require(release.parent == root/'releases', 'RELEASE_PATH')
+  verify_whole_vendor(release)
+  for name, blob in (('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
+                     ('spec.py', '97e6f48449b34fb8527df20ca5cb4b72f4520221')):
+    require(blob_id(read_bounded(release / VENDOR / name)) == blob, 'JETLINK_CONTRACT')
+  marker = json.loads(read_bounded(release/'NEXO_RUNTIME.json'))
+  require(marker['runtime'].get('l4t') == '36.4.7' and marker['model'].get('sha256') == MODEL_SHA, 'RELEASE_MODEL')
+  # This checks only the declared ABI. Import TensorRT and verify its actual
+  # __version__ inside the disposable child, never in the parent before fork.
+  prepare_engine.runtime_preflight(marker, sys.version_info[:2], platform.machine(), marker['runtime'].get('tensorrt'))
+  require(settings.get('display_only') is True and settings.get('transport') == 'ncm-tcp'
+          and settings.get('model_sha256') == MODEL_SHA, 'DISPLAY_ONLY_CONFIG')
+  require(prepare_engine.digest(release/prepare_engine.MODEL) == MODEL_SHA, 'INSTALLED_FE_MODEL')
+
+
+def still_current(root, release, config, lock=None):
+  if select.select([0], [], [], 0)[0] or (root/'current').resolve(strict=True) != release:
+    return False
+  if (root/'updates/nexo-ncm.json').read_bytes() != config or os.path.lexists(root/'updates/nexo-install-transaction.json'):
+    return False
+  if lock is not None and not os.path.samestat(os.fstat(lock.fileno()), os.stat(lock.name, follow_symlinks=False)):
+    return False
+  return True
+
+
+def reverse(port=None):
+  # Same existing identity as level5.reverse_offroad. Never enroll a host,
+  # save a key or fall back to an unverified SSH session.
+  identity = ROOT/'cache/nexo-ai-ssh/id_ed25519'
+  require(identity.resolve() == identity and identity.is_file(), 'REVERSE_IDENTITY_MISSING')
+  result = ssh_preflight.probe('comma@' + ssh_preflight.COMMA, str(identity), live_port=port)
+  code = result.get('code')
+  require(result.get('ok') is True, code if code in ssh_preflight.GUIDANCE else 'REVERSE_SSH_FAILED')
+  require(result.get('offroad_allowed') is True, 'OFFROAD_DENIED')
+  value = result['client']['port'] if port is None else port
+  require(type(value) is int and 1 <= value <= 65535, 'REVERSE_PORT')
+  return value
+
+
+def worker(parent, release, stage):
+  from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor
+  supervisor.child_session(parent)
+  os.nice(5)
+  # Log output from TensorRT must not corrupt the one-line result or leak
+  # paths to the terminal. Only the validated counters leave the temp stage.
+  with open(os.devnull, 'wb') as sink:
+    os.dup2(sink.fileno(), 1)
+    os.dup2(sink.fileno(), 2)
+  os.environ.update(CUDA_CACHE_DISABLE='1', TMPDIR=str(stage), CUDA_MODULE_LOADING='LAZY')
+  tempfile.tempdir = str(stage)
+  engine_experiments.worker(ROOT, release, stage, 20, fe_gelu.TRIAL)
+
+
+def verdict(result):
+  """Validate the complete experiment again before reporting any parity."""
+  from openpilot.tools.jetson import fe_gelu as fe
+  trials = result.get('trials')
+  row = trials[0] if isinstance(trials, list) and len(trials) == 1 and isinstance(trials[0], dict) else {}
+  cpu = result.get('cpu_replay')
+  gpu = row.get('gpu_replay')
+  checked = (result.get('state') == 'passed' and result.get('model_sha256') == MODEL_SHA
+             and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False
+             and result.get('vehicle_inference_verified') is False and result.get('trt_version') == '10.3.0'
+             and result.get('current_trial') == fe.TRIAL and row.get('name') == fe.TRIAL
+             and row.get('state') == 'fe_replay_passed' and row.get('sha256') == fe.CANDIDATE and not row.get('cleanup_error')
+             and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
+             and fe.accepted(cpu) and fe.accepted(gpu, require_timing=True))
+  answer = dict(synthetic_passed=checked, cpu_passed=fe.accepted(cpu), trt_version_verified=result.get('trt_version') == '10.3.0')
+  for target, report in (('cpu', cpu), ('gpu', gpu)):
+    if not isinstance(report, dict):
+      continue
+    for key in ('static', 'recurrent', 'raw_vs_replay', 'repeat_vs_replay', 'candidate_call_ms'):
+      values = report.get(key)
+      if isinstance(values, dict):
+        answer[target+'_'+key] = {k: v for k, v in values.items() if type(v) in (int, float) and k in (
+          'frames', 'elements', 'different_values', 'first_difference', 'max_abs_error', 'samples', 'maximum', 'p95', 'at_least_50_ms')}
+  if not checked:
+    answer['reason'] = ('ENGINE_CLEANUP' if row.get('cleanup_error') else 'TRT_OR_MODEL_PREPARE' if cpu is None
+                        else 'CPU_PARITY' if not answer['cpu_passed'] else 'GPU_REPLAY' if gpu is not None else 'TRT_BUILD_OR_LOAD')
+  return answer
+
+
+def supervise(root, release, config, cache, lock, supervisor):
+  # Same fork-before-refresh ordering as the existing level5 watchdog.
+  require(len(os.listdir('/proc/self/task')) == 1 and 'tensorrt' not in sys.modules, 'SUPERVISOR_NOT_CLEAN')
+  port = reverse()
+  sampled = time.monotonic()
+  def refresh():
+    if lease.thread is None:
+      return time.monotonic() - sampled < 2.
+    return reverse(port) == port
+  lease = supervisor.GuardLease(refresh)
+  def check():
+    if not still_current(root, release, config, lock):
+      return False
+    if child.pid is None:
+      return time.monotonic() - sampled < 2.
+    if lease.thread is None:
+      lease.start()
+    return lease.allowed()
+  def disk():
+    return shutil.disk_usage(cache).free >= supervisor.DISK_FLOOR
+  with tempfile.TemporaryDirectory(prefix='nexo-fe-private-', dir=cache) as scratch:
+    stage = Path(scratch)
+    child = multiprocessing.get_context('fork').Process(target=worker, args=(os.getpid(), release, stage))
+    try:
+      stats = supervisor.supervise(child, check, supervisor.available, disk, MODEL_SHA, fe_gelu.TRIAL, timeout=960)
+      require(check() and stats.get('guard_passed') is True, 'WATCHDOG_LOST')
+    finally:
+      require(lease.close() and not lease.failure, 'WATCHDOG_CLOSE')
+    require(reverse(port) == port and still_current(root, release, config, lock), 'FINAL_GUARD')
+    check_runtime(root, release, json.loads(config))
+    result = verdict(json.loads((stage/'result.json').read_text()))
+    result['min_ram_mib'] = stats['minimum_available_bytes'] >> 20
+    return result
+
+
+def study(root, run, report):
+  from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
+  require(root == ROOT and os.geteuid() != 0 and sys.flags.isolated, 'ISOLATION')
+  require(supervisor.START_MIN >= 6656 << 20 and supervisor.RUNTIME_FLOOR >= 2 << 30
+          and supervisor.DISK_MIN >= 4 << 30 and supervisor.DISK_FLOOR >= 1536 << 20, 'GUARD_LIMITS')
+  require(Path('/etc/nv_tegra_release').read_text().startswith('# R36 (release), REVISION: 4.7,'), 'L4T')
+  release = (root/'current').resolve(strict=True)
+  config = (root/'updates/nexo-ncm.json').read_bytes()
+  cache = root/'cache'
+  require(not cache.is_symlink() and cache.is_dir() and cache.stat().st_dev == root.stat().st_dev, 'CACHE')
+  require(os.access(cache, os.W_OK | os.X_OK), 'CACHE_ACCESS')
+  require(still_current(root, release, config), 'INSTALL_OR_LINK')
+  check_runtime(root, release, json.loads(config))
+  report.update(model_verified=True, display_only=True)
+  report['phase'] = 'resource_check'
+  missing = [name for name in ('numpy', 'onnx', 'onnxruntime', 'tensorrt') if importlib.util.find_spec(name) is None]
+  report.update(missing=missing, ram_mib=supervisor.available() >> 20, required_mib=supervisor.START_MIN >> 20,
+                free_mib=shutil.disk_usage(cache).free >> 20, required_free_mib=supervisor.DISK_MIN >> 20)
+  report['phase'] = 'reverse_ssh'
+  reverse()
+  report.update(phase='resource_check', reverse_offroad=True)
+  require(not missing, 'MISSING_PACKAGES')
+  require(report['ram_mib'] >= report['required_mib'], 'RAM_RESERVE')
+  require(report['free_mib'] >= report['required_free_mib'], 'DATA_SPACE')
+  path = cache/'nexo-engine-preparation.lock'
+  require(still_current(root, release, config), 'INSTALL_OR_LINK')
+  if not run and not os.path.lexists(path):
+    report.update(phase='preflight_only', lock_present=False)
+    return
+  def opener(name, flags):
+    return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT if run else 0), 0o600)
+  with open(path, 'rb', opener=opener) as lock:
+    info = os.fstat(lock.fileno())
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, 'LOCK_INVALID')
+    try:
+      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+      raise Blocked('ENGINE_BUSY') from exc
+    require(still_current(root, release, config, lock), 'INSTALL_OR_LINK')
+    if not run:
+      report.update(phase='preflight_only', lock_present=True)
+      return
+    report['phase'] = 'synthetic'
+    result = supervise(root, release, config, cache, lock, supervisor)
+    require(still_current(root, release, config, lock), 'FINAL_GUARD')
+    report.update(result, phase='complete')
+
+
+def main(run):
+  report = dict(phase='preflight', synthetic_passed=False, driving_approved=False, production_cache_published=False)
+  try:
+    study(ROOT, run, report)
+  except Exception as exc:
+    report.update(synthetic_passed=False, reason=str(exc) if isinstance(exc, Blocked) else type(exc).__name__)
+  print(json.dumps(report, allow_nan=False), flush=True)
