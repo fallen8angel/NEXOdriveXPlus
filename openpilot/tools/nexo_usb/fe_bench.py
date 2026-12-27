@@ -126,15 +126,79 @@ def exchange(peer, data, guard, timeout):
   return json.loads(response)
 
 
-def inspect_peer(probe, check, data, run):
+def local_state(check):
+  # Read the existing, short-lived Panda observation only. A persisted ignition
+  # cycle can belong to a previous boot. Neither one can grant Offroad.
+  from openpilot.tools.jetson.hud_ignition import LIVE
+  from openpilot.tools.jetson.state import read_fresh
+  off, on, flag = check.ai_flags()
+  ignition = (read_fresh(LIVE, 1.5, limit=4096) or {}).get('on')
+  signal = '켜짐' if ignition is True else '꺼짐' if ignition is False else '미확인'
+  status = f'IsOffroad={off} · IsOnroad={on} · Jetlink 활성화 파일={flag} · 점화 신호={signal}'
+  if flag != '없음':
+    reason = 'Jetlink 활성화 파일이 있습니다.' if flag == '있음' else 'Jetlink 활성화 파일 유무를 확인할 수 없습니다.'
+  elif '미확인' in (off, on):
+    reason = 'Offroad 상태 파일이 없거나 값을 확인할 수 없습니다.'
+  elif off == on:
+    reason = 'Offroad와 Onroad 값이 같습니다. 전환 중일 수 있습니다.'
+  elif (off, on) != ('1', '0'):
+    reason = '콤마가 아직 Onroad 상태입니다. 시동을 끄고 Offroad 전환을 확인하세요.'
+  elif ignition is True:
+    reason = 'Offroad 값과 달리 최근 점화 신호가 켜져 있습니다.'
+  else:
+    reason = None
+  return status, reason, flag
+
+
+def link_observation(check):
+  # A second, diagnostic sample. Only link_identity() can admit the session.
+  snap = check.status()
+  updated = snap.get('updated')
+  fresh = check.number(updated) and 0 <= time.monotonic() - updated <= 1
+  return (f'7000 리스너={bool(check.listeners())} · USB 연결={check.usb()[1] == "1"} · HUD 상태 최신={fresh} · ' +
+          f'표시 전용={check.as_dict(snap.get("peer")).get("display_only") is True} · HUD 수신 확인={snap.get("hud_rx_confirmed") is True}')
+
+
+def wait_offroad(check, *, clock=time.monotonic, sleep=time.sleep):
+  """Bounded local observation only. Never schedule a build or retry SSH."""
+  start = last = sampled = stable = clock()
+  prior = session = None
+  print('최대 60초간 콤마 상태를 확인합니다. GPU 시험이나 USB 재연결은 실행하지 않습니다.', flush=True)
+  while True:
+    status, reason, flag = local_state(check)
+    link = check.link_identity() if reason is None else None
+    if reason is None and not link:
+      reason = 'Offroad 확인 · 연결 대기 · ' + link_observation(check)
+    now = clock()
+    if (status, reason) != prior or now - last >= 10:
+      print(f'+{now-start:.1f}초 · {status} ·', reason or 'Offroad 및 HUD 연결 안정 여부 확인 중', flush=True)
+      prior, last = (status, reason), now
+    if flag != '없음' or now >= start + 60:
+      raise Stop((reason or '안정된 표본이 부족합니다.') + ' SSH를 시작하지 않았습니다.')
+    if not link or link != session or now - sampled > 1:
+      stable = now
+    elif now - stable >= 2:
+      return link
+    session, sampled = link, now
+    sleep(min(.5, start + 60 - now))
+
+
+def inspect_peer(probe, check, data, run, *, wait=False):
+  if run and wait:
+    raise Stop('GPU 시험에는 Offroad 대기를 사용할 수 없습니다.')
+  expected = wait_offroad(check) if wait else None
+  status, reason, _ = local_state(check)
+  print(status, flush=True)
+  if reason:
+    raise Stop(reason + ' Offroad 사전 검사에서 SSH를 시작하지 않았습니다.')
   from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
-  if check.ai_flags() != ('1', '0', '없음'):
-    raise Stop('시동을 끄고 IsOffroad=1, IsOnroad=0 및 Jetlink 비활성 상태를 확인하세요. SSH를 시작하지 않았습니다.')
   probe.guard()
   probe.require_usb_route('usb0')
   before = check.link_identity()
+  if expected is not None and before != expected:
+    raise Stop('대기 직후 기존 USB·HUD 세션 또는 7000번 리스너가 변경되었습니다.')
   if not before:
-    raise Stop('7000번 리스너 또는 표시 전용 HUD 수신을 확인하지 못했습니다.')
+    raise Stop('기존 연결을 확인하지 못했습니다. ' + link_observation(check))
   if sha256_file(NATIVE_MODEL)[0] != MODEL:
     raise Stop('콤마의 FE 모델이 다릅니다.')
   sample = 0.
@@ -143,6 +207,9 @@ def inspect_peer(probe, check, data, run):
     probe.guard()
     now = time.monotonic()
     if force or now >= sample:
+      state, problem, _ = local_state(check)
+      if problem:
+        raise Stop(state + ' · ' + problem)
       if check.link_identity() != before:
         raise Stop('HUD 세션, 7000번 리스너 또는 USB 연결이 변경되었습니다.')
       sample = now + 1
@@ -201,8 +268,11 @@ def main():
   modes = parser.add_mutually_exclusive_group(required=True)
   modes.add_argument('--inspect-fe', action='store_true')
   modes.add_argument('--run-fe-synthetic', action='store_true')
+  parser.add_argument('--wait-offroad', action='store_true', help='사전 조회에만 최대 60초의 로컬 전환 대기를 추가합니다.')
   parser.add_argument('--disconnected-bench', action='store_true')
   args = parser.parse_args()
+  if args.wait_offroad and not args.inspect_fe:
+    parser.error('--wait-offroad는 --inspect-fe 사전 조회에만 사용할 수 있습니다.')
   if args.run_fe_synthetic != args.disconnected_bench:
     parser.error('합성 시험은 차량에서 분리된 시험대에서만 --run-fe-synthetic --disconnected-bench로 실행하세요.')
   try:
@@ -210,7 +280,7 @@ def main():
       raise Stop('콤마 일반 계정으로 /data/openpilot에서 실행하세요.')
     check, data = sources(args.commit)
     from openpilot.tools.nexo_usb import probe
-    summarize(inspect_peer(probe, check, data, args.run_fe_synthetic), args.run_fe_synthetic)
+    summarize(inspect_peer(probe, check, data, args.run_fe_synthetic, wait=args.wait_offroad), args.run_fe_synthetic)
   except Stop as exc:
     print('중단 ·', exc)
     return 1

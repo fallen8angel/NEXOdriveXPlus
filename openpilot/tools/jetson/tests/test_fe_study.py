@@ -230,3 +230,121 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
     with pytest.raises(study.Blocked):
       study.supervise(*args)
   assert stage and not stage[0].exists() and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(('flags', 'cause'), [
+  (('0', '1', '없음'), '아직 Onroad'), (('0', '0', '없음'), '전환 중'), (('1', '1', '없음'), '전환 중'),
+  (('미확인', '0', '없음'), '상태 파일'), (('1', '0', '있음'), '파일이 있습니다'),
+  (('1', '0', '미확인'), '파일 유무'),
+])
+def test_offroad_reports_exact_flags_and_does_not_connect(flags, cause, capsys):
+  with pytest.raises(cli.Stop, match=cause):
+    cli.inspect_peer(None, SimpleNamespace(ai_flags=lambda: flags), b'', False)
+  line = capsys.readouterr().out
+  assert f'IsOffroad={flags[0]}' in line and f'IsOnroad={flags[1]}' in line and f'활성화 파일={flags[2]}' in line
+
+
+def test_only_fresh_live_ignition_can_veto_and_never_grants_offroad(tmp_path, monkeypatch):
+  import time
+  from openpilot.tools.jetson import hud_ignition
+  path = tmp_path/'ignition.json'
+  monkeypatch.setattr(hud_ignition, 'LIVE', path)
+  check = SimpleNamespace(ai_flags=lambda: ('1', '0', '없음'))
+  path.write_text(json.dumps({'updated': time.monotonic(), 'on': True, 'cycle': 'secret'}))
+  with pytest.raises(cli.Stop, match='점화 신호'):
+    cli.inspect_peer(None, check, b'', False)
+  path.write_text(json.dumps({'updated': time.monotonic()-2, 'on': True}))
+  state, error, _ = cli.local_state(check)
+  assert '점화 신호=미확인' in state and not error
+  path.write_text(json.dumps({'updated': time.monotonic(), 'on': False}))
+  check.ai_flags = lambda: ('0', '1', '없음')
+  with pytest.raises(cli.Stop, match='아직 Onroad'):
+    cli.inspect_peer(None, check, b'', False)
+
+
+class Clock:
+  now = 0.
+
+  def sleep(self, duration):
+    self.now += duration
+
+
+def test_wait_requires_stable_flags_same_hud_and_no_sampling_gap(monkeypatch, capsys):
+  from openpilot.tools.jetson import state
+  monkeypatch.setattr(state, 'read_fresh', lambda *_a, **_kw: None)
+  clock = Clock()
+  def flags():
+    return ('0', '1', '없음') if clock.now in (0, 1.5) else ('1', '0', '없음')
+  def link():
+    if clock.now == 4:
+      clock.now += 1
+    return 'old' if clock.now < 3 else 'same'
+  check = SimpleNamespace(ai_flags=flags, link_identity=link)
+  assert cli.wait_offroad(check, clock=lambda: clock.now, sleep=clock.sleep) == 'same'
+  assert clock.now == 7
+  output = capsys.readouterr().out
+  assert 'IsOffroad=0' in output and 'IsOffroad=1' in output
+
+
+@pytest.mark.parametrize('cause', ['onroad', 'no_hud', 'enabled', 'unknown'])
+def test_wait_bound_no_ssh_no_retry_on_marker(cause, monkeypatch):
+  from openpilot.tools.jetson import state
+  monkeypatch.setattr(state, 'read_fresh', lambda *_a, **_kw: None)
+  clock = Clock()
+  monkeypatch.setattr(cli, 'link_observation', lambda _: '연결 미확인')
+  marker = {'enabled': '있음', 'unknown': '미확인'}.get(cause, '없음')
+  flags = ('0', '1', marker) if cause == 'onroad' else ('1', '0', marker)
+  def link():
+    assert cause == 'no_hud'
+  check = SimpleNamespace(ai_flags=lambda: flags, link_identity=link)
+  with pytest.raises(cli.Stop, match='SSH를 시작하지 않았습니다'):
+    cli.wait_offroad(check, clock=lambda: clock.now, sleep=clock.sleep)
+  assert clock.now == (0 if marker != '없음' else 60)
+
+
+def test_wait_rechecks_before_ssh_and_rejects_build(monkeypatch):
+  monkeypatch.setattr(cli, 'wait_offroad', lambda _: 'original')
+  check = SimpleNamespace(ai_flags=lambda: ('1', '0', '없음'), link_identity=lambda: 'new')
+  probe = SimpleNamespace(guard=lambda: None, require_usb_route=lambda _: None)
+  with pytest.raises(cli.Stop, match='대기 직후'):
+    cli.inspect_peer(probe, check, b'', False, wait=True)
+  with pytest.raises(cli.Stop, match='GPU 시험'):
+    cli.inspect_peer(None, None, b'', True, wait=True)
+  monkeypatch.setattr(sys, 'argv', ['bench', 'a'*40, '--run-fe-synthetic', '--disconnected-bench', '--wait-offroad'])
+  with pytest.raises(SystemExit) as caught:
+    cli.main()
+  assert caught.value.code == 2
+
+
+def test_diagnostics_only_reveal_boolean_link_observations():
+  from openpilot.tools.nexo_usb import fe_check
+  check = SimpleNamespace(status=lambda: dict(updated=0., peer={'display_only': True, 'token': 'secret'}, hud_rx_confirmed=False),
+                          number=fe_check.number, as_dict=fe_check.as_dict, listeners=lambda: {'private'}, usb=lambda: ('11', '1', '4'))
+  output = cli.link_observation(check)
+  assert '7000 리스너=True' in output and '표시 전용=True' in output and 'HUD 수신 확인=False' in output
+  assert 'secret' not in output and 'private' not in output
+
+
+def test_wait_then_exactly_one_inspection(monkeypatch):
+  from contextlib import nullcontext
+  from openpilot.selfdrive.modeld.jetlink import spec
+  from openpilot.tools.jetson import state
+  clock = Clock()
+  monkeypatch.setattr(state, 'read_fresh', lambda *_a, **_kw: None)
+  wait = cli.wait_offroad
+  monkeypatch.setattr(cli, 'wait_offroad', lambda check: wait(check, clock=lambda: clock.now, sleep=clock.sleep))
+  monkeypatch.setattr(spec, 'sha256_file', lambda _: (cli.MODEL, 1))
+  calls = []
+  def peer(cmd):
+    assert clock.now == 3. and ', False)' in cmd[-1]
+    calls.append(clock.now)
+    return nullcontext('test')
+  def exchange(proc, data, guard, timeout):
+    assert proc == 'test' and data == b'archive' and timeout == 50
+    guard()
+    return {'phase': 'preflight_only'}
+  monkeypatch.setattr(cli, 'exchange', exchange)
+  check = SimpleNamespace(ai_flags=lambda: ('0', '1', '없음') if clock.now < 1 else ('1', '0', '없음'), link_identity=lambda: 'same')
+  probe = SimpleNamespace(guard=lambda: None, require_usb_route=lambda _: None, ssh_command=lambda _: [], child=peer)
+  assert cli.inspect_peer(probe, check, b'archive', False, wait=True) == {'phase': 'preflight_only'}
+  assert calls == [3.]
