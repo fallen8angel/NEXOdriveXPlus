@@ -333,3 +333,42 @@ def test_cold_boot_without_ignition_and_unsafe_first_frame(tmp_path):
   p = player(tmp_path, [0.], boot=lambda: 'second')
   assert p.compose(FRAME, s, s) == FRAME
   p.close()
+
+
+@pytest.mark.parametrize('case', ['duplicate', 'unsafe', 'lost', 'ready'])
+def test_renderer_decodes_only_after_claim_and_two_safe_snapshots(case, monkeypatch):
+  claims, requests = [], []
+  def reserve(boot):
+    claims.append(boot)
+    return case != 'duplicate'
+
+  p = StartupAnimation(claim_cycle=reserve, boot=lambda: 'test', clock=lambda: 0., defer_decode=True)
+  submit = p.pool.submit
+  def record(fn, asset):
+    requests.append(asset)
+    return submit(fn, asset)
+
+  monkeypatch.setattr(p.pool, 'submit', record)
+  try:
+    assert p.future is None and p.compose(FRAME, None, None) is FRAME
+    assert not claims and not requests
+    s, latest = snapshot(), snapshot()
+    if case == 'unsafe':
+      latest['hud_startup']['safe'] = False
+    assert p.compose(FRAME, s, latest) is FRAME
+    assert claims == ['test']
+    if case in ('duplicate', 'unsafe'):
+      assert p.finished and p.future is None and not requests
+      assert p.compose(FRAME, s, s) is FRAME and not requests
+    else:
+      assert requests == [ASSET]
+      if case == 'lost':
+        assert p.compose(FRAME, s, None) is FRAME
+        assert p.finished and p.future is None
+      else:
+        p.future.result(timeout=5)
+        assert p.compose(FRAME, s, latest) != FRAME
+        assert requests == [ASSET] and claims == ['test']
+  finally:
+    p.close()
+    p.pool.shutdown()

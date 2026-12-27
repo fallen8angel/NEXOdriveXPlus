@@ -339,3 +339,55 @@ def test_same_clock_panel_observation(tmp_path, case):
 @pytest.mark.parametrize('gap', [49_998_666, 62_000_000])
 def test_impossible_paced_gap_cannot_certify_the_window(gap):
   assert paced_reply(max_gap_ns=gap)['reason'] == 'GPU_9001'
+
+
+@pytest.mark.parametrize('name', ['cpu_static', 'cpu_recurrent', 'gpu_static', 'gpu_recurrent',
+                                  'gpu_raw_vs_replay', 'gpu_repeat_vs_replay'])
+@pytest.mark.parametrize('key,value', [
+  (None, None), ('frames', 7), ('elements', 2576), ('different_values', 1), ('max_abs_error', 1.),
+  ('first_difference', 0), ('first_index', 0), ('hidden_differences', 1), ('signed_zeros', 1),
+  ('different_values', False), ('max_abs_error', float('nan')),
+])
+def test_recheck_all_compact_replay_rows(name, key, value, capsys):
+  reply = paced_reply()
+  if key is None:
+    del reply[name]
+  else:
+    reply[name][key] = value
+  with pytest.raises(fe_bench.Stop, match=name):
+    fe_bench.summarize(reply, True)
+  assert '시험 통과' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('key,value', [
+  (None, None), ('maximum', 50.), ('maximum', float('nan')), ('p95', 0), ('p95', 49.99),
+  ('at_least_50_ms', 1), ('at_least_50_ms', False), ('samples', 147),
+])
+def test_recheck_gpu_replay_deadlines_before_paced_summary(key, value, capsys):
+  reply = paced_reply()
+  if key is None:
+    del reply['gpu_candidate_call_ms']
+  else:
+    reply['gpu_candidate_call_ms'][key] = value
+  with pytest.raises(fe_bench.Stop, match='148개 시간'):
+    fe_bench.summarize(reply, True, paced=True)
+  assert '9,001회 통과' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('middle', [
+  (115, 1150, 900), (115, 1150, 1151), (115, 1150.5, 650), (115, 1150, True),
+  (100, 1150, 650), (115, 1000, 500), (115, 1150, 499), (115, None, None), (115, 1150, 650),
+])
+def test_vehicle_panel_rate_requires_consistent_intermediate_counts(middle, capsys):
+  def sample(at, counts):
+    trace = dict(zip(('last_write_mono', 'completed_writes', 'vehicle_writes'), counts, strict=True))
+    pipeline = dict(renderer_pid=8, renderer_running=True, trace=trace)
+    return at, at, 40., dict(pid=5, updated=at, state='connected', peer=dict(hud_pipeline=pipeline))
+
+  start = sample(100, (100, 1000, 500))
+  check.analyze([start, start, sample(115, middle), sample(130, (130, 1300, 800))])
+  text = capsys.readouterr().out
+  if middle == (115, 1150, 650):
+    assert '10.0 회/초 · 차량 화면 10.0' in text
+  else:
+    assert '패널 쓰기 속도 미확인' in text and '패널 쓰기 완료' not in text

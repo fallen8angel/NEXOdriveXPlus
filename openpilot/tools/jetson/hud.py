@@ -440,7 +440,7 @@ def install_adapters(native=False):
   from openpilot.tools.jetson.startup_animation import StartupAnimation
   startup = None
   try:
-    startup = StartupAnimation()
+    startup = StartupAnimation(defer_decode=True)
     import atexit
     atexit.register(startup.close)
   except (OSError, RuntimeError) as error:

@@ -23,19 +23,29 @@ RUNTIME = Path('/opt/carrot-jetlink')
 
 def classify_failure(error, messages):
   """Classify log evidence, never infer a root cause from numeric code 10 alone."""
-  rows = [str(error)[:4000]] + [str(row.get('message', ''))[:2000]
-                               for row in messages[-2200:] if isinstance(row, dict)]
-  text = '\n'.join(rows).lower()
-  no_tactic = 'could not find any implementation' in text
-  conv_gelu = no_tactic and 'node_conv2d_1' in text and 'node_gelu_1' in text
-  oom = any(word in text for word in ('out of memory', 'cudaerrormemoryallocation'))
-  parser = 'onnx parse failed' in text or 'failed to parse' in text
+  # All markers are single-line ASCII strings. A newline between messages
+  # prevents cross-message matches, so keep only one folded line at a time.
+  markers = ('could not find any implementation', 'node_conv2d_1', 'node_gelu_1', 'out of memory',
+             'cudaerrormemoryallocation', 'onnx parse failed', 'failed to parse', 'error code 10', 'insufficient workspace')
+  found = set()
+  def scan(line):
+    folded = line.lower()
+    found.update(marker for marker in markers if marker in folded)
+
+  scan(str(error)[:4000])
+  for row in messages[-2200:]:
+    if isinstance(row, dict):
+      scan(str(row.get('message', ''))[:2000])
+  no_tactic = 'could not find any implementation' in found
+  conv_gelu = no_tactic and 'node_conv2d_1' in found and 'node_gelu_1' in found
+  oom = 'out of memory' in found or 'cudaerrormemoryallocation' in found
+  parser = 'onnx parse failed' in found or 'failed to parse' in found
   category = ('onnx_parse_failed' if parser else 'conv_gelu_tactic_unavailable' if conv_gelu else
               'tactic_unavailable' if no_tactic else 'memory_allocation_failed' if oom else 'unclassified')
   return {'category': category, 'root_cause_proven': False,
-          'reported_code_10': 'error code 10' in text,
+          'reported_code_10': 'error code 10' in found,
           'memory_failure_observed': oom,
-          'workspace_warning_observed': 'insufficient workspace' in text,
+          'workspace_warning_observed': 'insufficient workspace' in found,
           'arithmetic_retry_performed': False,
           'next_checks': ['모델·엔진 메타데이터 SHA와 TensorRT/L4T/GPU ABI 확인',
                           'VERBOSE 로그에서 거절된 tactic과 실제 가용 메모리·workspace 확인',
@@ -97,9 +107,10 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
     def log(self, severity, message):
       if self.capture is not None:
         self.capture['count'] += 1
-        self.capture['tail'].append({'severity': str(severity), 'message': str(message)[:2000]})
+        entry = {'severity': str(severity), 'message': str(message)[:2000]}
+        self.capture['tail'].append(entry)
         if severity <= trt.Logger.WARNING:
-          self.capture['warnings'].append({'severity': str(severity), 'message': str(message)[:2000]})
+          self.capture['warnings'].append(entry)
         stream = self.capture.get('stream')
         if stream is not None:
           with self.capture['stream_lock']:
@@ -157,7 +168,8 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
     try:
       # A distinct diagnostic sidecar, never the plan/model or cache metadata.
       temporary = destination.with_suffix('.json.tmp')
-      temporary.write_text(json.dumps(details, indent=2), encoding='utf-8')
+      with temporary.open('w', encoding='utf-8') as stream:
+        json.dump(details, stream, indent=2)
       temporary.replace(destination)
       print('NEXO_TRT_DIAGNOSTICS_SAVED', destination, flush=True)
     except OSError as exc:

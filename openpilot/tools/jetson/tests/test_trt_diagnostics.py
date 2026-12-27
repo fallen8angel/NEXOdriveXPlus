@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import tracemalloc
 from types import SimpleNamespace
 
 import numpy as np
@@ -228,6 +229,48 @@ def test_bounded_verbose_log_keeps_error_summary(builder):
   assert info['warning_error_tail'][0]['message'] == 'early CUDA error'
 
 
+def test_large_log_classification_is_bounded_and_keeps_cross_row_evidence():
+  rows = [{'message': 'cudaErrorMemoryAllocation'}] + [{'message': 'x' * 2000}] * 2198
+  rows += [{'message': 'NODE_Conv2D_1'}, {'message': 'node_Gelu_1'}]
+  # The allocation of the existing log is outside the classifier's budget.
+  tracked = tracemalloc.is_tracing()
+  if not tracked:
+    tracemalloc.start()
+  try:
+    result = diag.classify_failure('Error Code 10: could not find any implementation', rows)
+    if not tracked:
+      assert tracemalloc.get_traced_memory()[1] < 1024 * 1024
+  finally:
+    if not tracked:
+      tracemalloc.stop()
+  assert result['category'] == 'conv_gelu_tactic_unavailable' and result['reported_code_10']
+  assert not result['memory_failure_observed']  # first record was outside the window
+  assert not diag.classify_failure('out of', [{'message': 'memory'}])['memory_failure_observed']
+
+
+def test_diagnostics_streamed_bytes_and_interrupted_save(builder, monkeypatch):
+  b = builder
+  path = b['destination'].with_suffix('.build.json')
+  dump = json.dump
+  states = []
+  def checked_dump(value, stream, **kwargs):
+    if not str(getattr(stream, 'name', '')).endswith('.build.json.tmp'):
+      return dump(value, stream, **kwargs)
+    states.append(value['state'])
+    if value['state'] == 'built':
+      stream.write('partial')
+      raise OSError('diagnostic disk full')
+    dump(value, stream, **kwargs)
+
+  monkeypatch.setattr(diag.json, 'dump', checked_dump)
+  diag.instrument_builder(b['vendor'], b['trt'])
+  b['vendor'].build_engine(MODEL, b['destination'])
+  assert states == ['building', 'built']
+  raw = path.read_bytes()
+  assert json.loads(raw)['state'] == 'building'
+  assert raw == json.dumps(json.loads(raw), indent=2).encode()
+
+
 def test_native_thread_callback_and_initial_snapshot(builder):
   b = builder
   def threaded(source, destination, **kwargs):
@@ -249,12 +292,12 @@ def test_native_thread_callback_and_initial_snapshot(builder):
 def test_diagnostic_write_failure_does_not_mask_build_failure(builder, monkeypatch):
   b = builder
   b['plan'] = None
-  original = Path.write_text
+  original = Path.open
   def write(path, *args, **kwargs):
     if path.name.endswith('.build.json.tmp'):
       raise PermissionError('SIMULATED diagnostic disk failure')
     return original(path, *args, **kwargs)
-  monkeypatch.setattr(Path, 'write_text', write)
+  monkeypatch.setattr(Path, 'open', write)
   diag.instrument_builder(b['vendor'], b['trt'])
   with pytest.raises(RuntimeError, match='TensorRT returned no engine'):
     b['vendor'].build_engine(MODEL, b['destination'])

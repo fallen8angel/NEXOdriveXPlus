@@ -57,11 +57,12 @@ def boot_key():
 
 
 class StartupAnimation:
-  def __init__(self, asset=ASSET, claim_cycle=claim, clock=time.monotonic, boot=boot_key):
+  def __init__(self, asset=ASSET, claim_cycle=claim, clock=time.monotonic, boot=boot_key, *, defer_decode=False):
     self.boot = boot
     self.claim_cycle, self.clock = claim_cycle, clock
     self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='hud-gif')
-    self.future = self.pool.submit(decode, asset)
+    self.asset = asset
+    self.future = None if defer_decode else self.pool.submit(decode, asset)
     self.cycle = None
     self.started = None
     self.finished = False
@@ -92,7 +93,6 @@ class StartupAnimation:
       self.cancel('interrupted: NCM session changed or lost')
       return frame
     try:
-      from PIL import Image, ImageOps
       if not self.cycle:
         self.finished = True
         if not self.claim_cycle(self.boot()):
@@ -104,9 +104,15 @@ class StartupAnimation:
       if not all((s.get('hud_startup') or {}).get('safe') is True for s in (source, current)):
         self.cancel('skipped: unsafe or missing vehicle/alert metadata')
         return frame
+      # A waiting renderer, duplicate boot or unsafe frame needs no GIF pixels.
+      # Keep the first eligible frame live even if decoding finishes immediately.
+      if self.future is None:
+        self.future = self.pool.submit(decode, self.asset)
+        return frame
       if not self.future.done():
         return frame
       frames, ends = self.future.result()
+      from PIL import Image, ImageOps
       if self.started is None:
         self.started = self.clock()
         print('HUD startup: playing', flush=True)

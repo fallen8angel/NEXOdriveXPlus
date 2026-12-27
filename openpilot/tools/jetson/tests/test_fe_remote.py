@@ -155,3 +155,32 @@ def test_no_joint_credit_for_tcp_alone():
   assert not fe_loopback.joint_result(hud, stamps[::2], 80)['joint_deadlines_met']
   for bad in (dict(missed_slots=1), dict(dropped=1), dict(max_gap_ms=55), dict(messages=9000)):
     assert not fe_loopback.joint_result({**hud, **bad}, stamps, 80)['joint_deadlines_met']
+
+
+@pytest.mark.parametrize('case', ['ok', 'adjacent', 'missing', 'gap', 'never_met', 'recovered'])
+def test_history_brackets_only_current_ram_deficit(case, capsys):
+  reply = response()
+  a, b, c = reply['history']['samples']
+  a['memavailable_kb'] = 6974 * 1024
+  c['memavailable_kb'] = 6546 * 1024
+  if case == 'missing':
+    del b['memavailable_kb']
+  elif case == 'gap':
+    b['jetson_mono_s'], c['jetson_mono_s'] = 11., 16.
+  elif case == 'never_met':
+    a['memavailable_kb'] = 6541 * 1024
+  elif case == 'recovered':
+    c['memavailable_kb'] = 6656 * 1024
+  elif case == 'adjacent':
+    b['memavailable_kb'] = 6656 * 1024
+  info = check.history_summary(reply, .2)
+  check.print_history(info)
+  text = capsys.readouterr().out
+  if case == 'ok':
+    assert info['crossing'] == (0, 5, 6974 * 1024, 6567 * 1024)
+    assert '감소 407.0 MiB' in text
+  elif case == 'adjacent':
+    assert info['crossing'] == (5, 10, 6656 * 1024, 6546 * 1024)
+    assert '감소 110.0 MiB' in text
+  else:
+    assert info['crossing'] is None and '미달 진입 전후' not in text

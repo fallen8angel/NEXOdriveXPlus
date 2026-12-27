@@ -166,11 +166,23 @@ def as_dict(value):
   return value if isinstance(value, dict) else {}
 
 
+def panel_progress(record, previous):
+  """Each completed frame advances time. Only a subset carries vehicle pixels."""
+  at, writes, vehicle = record
+  if (not number(at) or at <= 0 or type(writes) is not int or type(vehicle) is not int
+      or not 0 <= vehicle <= writes < 1 << 63 or writes == 0):
+    return False
+  if previous is None or previous == record:
+    return True  # the status file can be read repeatedly before the next write
+  return at > previous[0] and writes > previous[1] and 0 <= vehicle - previous[2] <= writes - previous[1]
+
+
 def analyze(samples):
   states, counters, previous, peaks = collections.Counter(), {}, {}, {}
   missing = resets = 0
   gap_context = {}
   has_counters = has_trace = False
+  panel_valid = True
   panel_fields = ('last_write_mono', 'completed_writes', 'vehicle_writes')
   first = last = None
   pid = renderer = connection = None
@@ -231,9 +243,12 @@ def analyze(samples):
     has_trace |= bool(trace)
     has_counters |= all(k in trace for k in panel_fields)
     record = tuple(trace.get(k) for k in panel_fields)
-    if renderer and pipeline.get('renderer_running') is True and all(map(number, record)):
-      if last and any(b < a for a, b in zip(last, record, strict=True)):
+    current = pipeline.get('renderer_pid')
+    if type(current) is not int or current <= 0 or pipeline.get('renderer_running') is not True or not panel_progress(record, last):
+      panel_valid = False
+      if last and all(map(number, record)) and any(b < a for a, b in zip(last, record, strict=True)):
         resets += 1
+    else:
       first, last = first or record, record
   print('상태 표본', dict(states), '누락·오래된 표본', missing, '재시작·카운터 초기화', resets)
   if not states:
@@ -253,10 +268,10 @@ def analyze(samples):
     print('최대 수신 간격과 같은 상태 표본의 시간(ms) · 개별 프레임은 다를 수 있습니다.', gap_context)
     if '패널 상태 기록 경과' in gap_context:
       print('패널 상태 파일은 약 0.5초마다 갱신되므로 기록 경과 시간으로 화면 정지 시간을 판단할 수 없습니다.')
-  if not resets and not missing and set(states) == {'connected'} and first and last[0] > first[0] and last[1] > first[1]:
+  if panel_valid and not resets and not missing and set(states) == {'connected'} and first and last[0] > first[0] and last[1] > first[1]:
     elapsed = last[0] - first[0]
     print('패널 쓰기 완료', round((last[1]-first[1])/elapsed, 2), '회/초 · 차량 화면',
-          round((last[2]-first[2])/elapsed, 2), '회/초')
+          round((last[2]-first[2])/elapsed, 2), '회/초 · 실제 패널 FPS 미검증')
   elif has_trace and not has_counters:
     print('패널 쓰기 속도 미확인 · 현재 Jetson 응답에 화면 쓰기 완료 카운터가 없습니다.')
   else:
@@ -464,10 +479,17 @@ def history_summary(reply, elapsed):
     longest = max(longest, tail)
   loads = {key: value for key in ('cpu_busy_pct', 'gpu_load_pct') if number(value := rows[-1].get(key)) and value <= 100}
   gaps, expired = counter('panel_gap_count'), counter('encoder_expired_count')
-  deficit = None
+  deficit = crossing = None
+  if 0 < below < len(rows):
+    # Bracket entry into the current deficit only. Never interpolate a missing
+    # sample or treat an earlier boot-time peak as available to the builder.
+    i = len(rows) - below
+    before, after = memory(rows[i-1]), memory(rows[i])
+    if before is not None and before >= target and stamps[i] - stamps[i-1] <= 10:
+      crossing = (stamps[i-1], stamps[i], before, after)
   if below >= 2:
     deficit = (below, round(stamps[-1] - stamps[-below], 1), round((latest - memory(rows[-below])) / 1024, 1))
-  return dict(samples=len(rows), window=(stamps[0], stamps[-1]), changes=sorted(changes), deficit=deficit,
+  return dict(samples=len(rows), window=(stamps[0], stamps[-1]), changes=sorted(changes), deficit=deficit, crossing=crossing,
               age_bound_s=round(age + elapsed, 2), loads=loads, valid=len(valid),
               min_mib=min(valid)//1024 if valid else None, max_mib=max(valid)//1024 if valid else None,
               longest=longest, tail=tail, available_mib=latest // 1024 if latest else None,
@@ -507,6 +529,10 @@ def print_history(info):
   print('RAM 기준 충족 표본', info['above'], '/', info['valid'], '· 유효 표본 기준')
   if info['valid']:
     print('RAM 범위', info['min_mib'], '~', info['max_mib'], 'MiB · 기준 충족 최장 연속', info['longest'], '개 · 최근 연속', info['tail'], '개')
+    if info.get('crossing'):
+      start, end, before, after = info['crossing']
+      print(f'Jetson 단조 시계 {start:.3f}~{end:.3f}초 · 최근 RAM 미달 진입 전후 '
+            f'{before/1024:.1f} → {after/1024:.1f} MiB · 감소 {(before-after)/1024:.1f} MiB · 원인 미확인')
     if info['deficit']:
       count, span, change = info['deficit']
       print(f'최근 {count}개 표본 모두 RAM 기준 미달 · 처음과 끝 {span}초 · 가용량 변화 {change:+.1f} MiB')

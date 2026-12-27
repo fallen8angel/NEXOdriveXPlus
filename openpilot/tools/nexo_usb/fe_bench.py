@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'fe_ort', 'fe_gelu', 'engine_experiments', 'model_accurac
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'e0a9b55c19e1ffb5a9ab62388f8e4dde956d6897b64f0d41620fab01d328d4b7'
+PAYLOAD_SHA = 'b8cd08df0e0678014049ce6210dd6cb5862481c43ac518432b163a75f0fb3013'
 
 
 class Stop(RuntimeError):
@@ -550,20 +550,42 @@ def show_panel(panel):
         f'차량 화면 {vehicle}회({vehicle * 1000 / elapsed:.3f}Hz) · 50ms 초과 {over50}회 · 100ms 초과 {over100}회')
   return True
 
+def exact_counts(row, frames):
+  return (isinstance(row, dict)
+          and all(type(row.get(k)) is int and row[k] == v for k, v in (
+            ('frames', frames), ('elements', frames * 2576), ('different_values', 0)))
+          and type(row.get('max_abs_error')) in (int, float) and row['max_abs_error'] == 0
+          and 'first_index' not in row
+          and all(type(row.get(k, 0)) is int and row.get(k, 0) == 0 for k in ('signed_zeros', 'hidden_differences')))
+
+
+def validate_replay(reply):
+  """Recheck the numeric rows exported by fe_study.verdict before reporting success."""
+  groups = (('cpu_static', 8), ('cpu_recurrent', 140), ('gpu_static', 8), ('gpu_recurrent', 140),
+            ('gpu_raw_vs_replay', 148), ('gpu_repeat_vs_replay', 148))
+  for name, frames in groups:
+    row = reply.get(name)
+    # Only the paced report preserves the null first_difference marker.
+    if not exact_counts(row, frames) or 'first_difference' in row:
+      raise Stop('합성 출력 비교 증거가 불완전합니다. ' + name)
+  clock = reply.get('gpu_candidate_call_ms')
+  if (not isinstance(clock, dict) or type(clock.get('samples')) is not int or clock['samples'] != 148
+      or type(clock.get('at_least_50_ms')) is not int or clock['at_least_50_ms'] != 0
+      or any(type(clock.get(k)) not in (int, float) for k in ('p95', 'maximum'))
+      or not 0 < clock['p95'] <= clock['maximum'] < 50):
+    raise Stop('GPU 합성 148개 시간 증거가 불완전합니다.')
+
 
 def validate_paced(reply):
   """Check the standalone terminal's bounded copy of the worker evidence."""
   metrics = reply.get('paced')
-  if (not isinstance(metrics, dict) or reply.get('physical_hud_verified') is not False
+  if (not exact_counts(metrics, 9001) or reply.get('physical_hud_verified') is not False
       or reply.get('vehicle_fallback_verified') is not False
-      or any(type(metrics.get(k)) is not int or metrics[k] != v
-             for k, v in (('frames', 9001), ('elements', 9001 * 2576), ('different_values', 0), ('late', 0)))
+      or metrics.get('first_difference', -1) is not None
+      or type(metrics.get('late')) is not int or metrics['late'] != 0
       or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
       or type(metrics.get('max_gap_ns')) is not int or metrics['max_gap_ns'] >= 50_000_000 + metrics['max_slot_ns']
-      or (50_000_000 - metrics['max_gap_ns']) * 9000 >= metrics['max_slot_ns']
-      or type(metrics.get('max_abs_error')) not in (int, float) or metrics['max_abs_error'] != 0
-      or metrics.get('first_difference', -1) is not None or 'first_index' in metrics
-      or any(type(metrics.get(k, 0)) is not int or metrics.get(k, 0) != 0 for k in ('signed_zeros', 'hidden_differences'))):
+      or (50_000_000 - metrics['max_gap_ns']) * 9000 >= metrics['max_slot_ns']):
     raise Stop('GPU 장시간 시험 증거가 불완전합니다.')
 
 
@@ -610,6 +632,8 @@ def summarize(reply, run, *, paced=False):
     peak = reply.get('cpu_peak_kib')
     if type(peak) is int and 0 < peak <= 16 << 20:
       print(f'변환·CPU 비교 프로세스의 최대 RSS {peak / 1024:.1f} MiB')
+    if 'reason' not in reply and memory_ok:
+      validate_replay(reply)
     print('빌드 메모리 설정 검증', memory_ok,
           '· 원본·CPU·GPU 전체 출력 지문 일치', reply.get('same_outputs') is True)
     print('TensorRT 10.3.0 실행 버전 확인', reply.get('trt_version_verified') is True)
