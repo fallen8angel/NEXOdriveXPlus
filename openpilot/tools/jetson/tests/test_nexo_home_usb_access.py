@@ -268,3 +268,9 @@ def test_launcher_during_background_fetch(tmp_path):
   (tmp_path / '.git/FETCH_HEAD').write_text(rev+'\t\tother\n')
   result = launch(*argv)
   assert result.returncode == 65 and 'SIMULATED' not in result.stdout and ref in result.stderr
+  parked = 'refs/remotes/origin/research/nexo-fe-parked-shadow'
+  git('update-ref', parked, base)
+  assert launch(*argv).returncode == 65
+  git('update-ref', parked, rev)
+  (tmp_path / '.git/FETCH_HEAD').write_text(base+'\t\tbranch NEXO\n')
+  assert launch(*argv).returncode == 0

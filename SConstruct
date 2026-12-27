@@ -258,6 +258,8 @@ SConscript([
 
 if arch == "larch64":
   SConscript(['openpilot/system/camerad/SConscript'])
+if GetOption("extras"):
+  SConscript(['openpilot/system/camerad/test/SConscript'])
 
 # Build openpilot
 SConscript(['third_party/SConscript'])

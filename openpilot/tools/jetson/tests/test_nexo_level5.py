@@ -1492,6 +1492,10 @@ def test_static_gate_and_real_policy_queues(delta, spec):
       level5.verify_result(result)
     result['cpu_runtime'] = {'cpu_sessions': 2}
     assert level5.verify_result(result) == result
+    for key, value in (('different_values', 1), ('hidden_differences', True), ('pinned_inputs', False),
+                       ('queue_and_run_ns', [1]*139), ('queue_and_run_over_50ms', 141)):
+      with pytest.raises(ValueError, match='TensorRT bit comparison'):
+        level5.verify_result(dict(result, recurrent=dict(result['recurrent'], **{key: value})))
     result['recurrent']['max_abs_error']['outputs'] = .006
     with pytest.raises(ValueError):
       level5.verify_result(result)
@@ -7240,12 +7244,75 @@ def test_home_sender_failure_diagnostic(monkeypatch, capsys, cause, code):
   assert capsys.readouterr().err.strip() == 'Jetson panel_reference block 1: '+code
 
 
+@pytest.mark.parametrize('drift', [None, 24, 26])
+@pytest.mark.parametrize('cpus', [1, 2])
+def test_parked_bound_recovery_recomputes_from_empty_rings_only_after_equality(spec, monkeypatch, drift, cpus):
+  import hashlib
+  import tempfile
+  import numpy as np
+  from openpilot.tools.nexo_usb import parked_cpu as audit
+  data = np.arange(1, 25, dtype=np.uint8).repeat(audit.PIXELS).tobytes()
+  replay = audit.ParkedReplay(hashlib.sha256(data).hexdigest())
+  replay.data = data
+  calls, owners = [], set()
+  def forward(feeds):
+    # Include both the new image and the previous feature history.
+    value = int(feeds['img'].max()) + int(feeds['features_buffer'].max())
+    return {'outputs': np.full((1, audit.OUTPUTS), value, np.float16)}
+  ref = SimpleNamespace(names=['outputs'], fp16_images=set(), run=forward,
+                        session=SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider']))
+  def bound(feeds):
+    calls.append(int(feeds['img'].max()))
+    owners.add(tuple(id(feeds[name]) for name in sorted(feeds)))
+    out = forward(feeds)['outputs']
+    if len(calls) == drift:
+      out[0, -1] += 1
+    return [out]
+  def inject(expected, step, *, parked):
+    assert parked
+    for _ in range(7):
+      for i in range(3):
+        assert np.array_equal(step(i, i == 0), expected[i])
+    return dict(elapsed_ms={str(i): 1 for i in range(7)})
+  def bind(reference, original, count):
+    assert reference is ref and original == 'fixture' and count == cpus
+    assert len(replay.expected) == 24 and not calls
+    session = SimpleNamespace(get_session_options=lambda: SimpleNamespace(intra_op_num_threads=min(2, cpus)))
+    return SimpleNamespace(run=bound, session=session)
+  monkeypatch.setattr(audit.os, 'sched_getaffinity', lambda pid: set(range(cpus)))
+  monkeypatch.setattr(audit, 'comparison_binding', bind)
+  monkeypatch.setattr(audit, 'panel_recovery', inject)
+  monkeypatch.setattr(level5, 'JETLINK_PANEL', False)
+  with tempfile.TemporaryFile() as progress, tempfile.TemporaryFile() as gate:
+    gate.write(b'G')
+    gate.seek(0)
+    args = (replay, spec, ref, 'fixture', progress.fileno(), gate.fileno())
+    if drift == 26:
+      with pytest.raises(ValueError, match='Parked recovery drift'):
+        audit.cpu_compare(*args)
+      assert len(calls) == 26
+      return
+    result = audit.cpu_compare(*args)
+    progress.seek(0)
+    assert progress.read() == bytes(range(1, 25))
+  receipt = json.loads(result[2*audit.ROW_BYTES:])['recovery']
+  assert calls[:24] == list(range(1, 25)) and len(owners) == 1
+  if drift:
+    assert receipt is None and len(calls) == 24
+  else:
+    assert calls[24:] == [1, 2, 3]*7 and receipt['fresh_steps'] == 21
+    assert receipt['binding_cpus'] == cpus and receipt['binding_spin_disabled'] is (cpus == 1)
+    assert receipt['binding_threads'] == min(cpus, 2)
+    assert len(receipt['inference_ms']) == 7 and receipt['available_cpus'] > 0
+
+
+@pytest.mark.parametrize('panel,resettable', [(True, False), (False, True)])
 @pytest.mark.parametrize('failure', ['scalar', 'shape', 'nan', 'exception'])
-def test_panel_recurrent_fault_blocks_continuation_until_clean_reset(spec, monkeypatch, failure):
+def test_panel_recurrent_fault_blocks_continuation_until_clean_reset(spec, monkeypatch, failure, panel, resettable):
   import numpy as np
   from jetlink.queues import PolicyQueues
 
-  monkeypatch.setattr(level5, 'JETLINK_PANEL', True)
+  monkeypatch.setattr(level5, 'JETLINK_PANEL', panel)
   resets = []
   reset = PolicyQueues.reset
   def observe(queue):
@@ -7266,7 +7333,7 @@ def test_panel_recurrent_fault_blocks_continuation_until_clean_reset(spec, monke
       assert not any(x.any() for x in feeds.values())
     return Reference().run(feeds)
 
-  run = level5.usb_runner(spec, SimpleNamespace(run=forward), None, 'native2')
+  run = level5.usb_runner(spec, SimpleNamespace(run=forward), None, 'native2', resettable=resettable)
   image = np.ones(spec.warped_shape, np.uint8)
   packed = np.ones(spec.packed_nelem, np.float32)
   for _ in range(5):
@@ -8730,3 +8797,58 @@ def test_home_encoder_settings_scoped_to_bulk(monkeypatch, bulk):
   assert f'SIM_BULK_RATE = {level5.SIM_BULK_RATE if bulk else None!r}' in code.splitlines()
   assert "if HOME_HUD and SIM_BULK_RATE is not None:" in code
   assert "['--usb-h264-bitrate', SIM_BULK_RATE]" in code
+
+
+@pytest.mark.parametrize('delta', [-0., 2**-24])
+def test_offroad_trt_static_gate_keeps_signed_zero_and_subnormals(spec, delta):
+  contract = {'inputs': [{'name': k, 'shape': list(v), 'dtype': 'UINT8' if k in ('img', 'big_img') else 'FLOAT16'}
+                         for k, v in spec.input_shapes.items()]}
+  result = level5.screen(spec, Simulated(spec, delta), Reference(), Reference(), contract)
+  assert result['status'] == 'accuracy_rejected' and result['static_different_values'] == [1]*8
+  assert 'recurrent' not in result
+
+
+def test_trt_direct_gather_matches_original_queues_and_keeps_independent_feedback(spec):
+  import numpy as np
+  from jetlink.queues import PolicyQueues
+  engine = Simulated(spec, 0.)
+  history = PolicyQueues(spec)
+  expected = {}
+  calls = []
+  def run():
+    for k, value in expected.items():
+      assert engine.inputs[k].tobytes() == value.tobytes()
+    calls.append(1)
+    output = Reference().run(None)
+    if len(calls) == level5.FRAMES:
+      output['outputs'][0, 1064] = -0.
+    return output
+
+  # Compare all gathered tensors to the old allocating path, including the
+  # independent uint8 reference. A negative zero has no absolute error.
+  reference = Reference()
+  rng = np.random.default_rng(2019)
+  def original(feeds):
+    i = len(calls)
+    frame = rng.integers(0, 256, spec.warped_shape, dtype=np.uint8)
+    if i % 5 == 0:
+      frame.fill((i * 17) % 256)
+    packed = np.zeros(spec.packed_nelem, np.float32)
+    packed[i % 8] = 1
+    packed[8:12] = [1, 0, i / level5.FRAMES, -.125]
+    expected.update(history.step(frame, packed))
+    for k, value in expected.items():
+      if k in ('img', 'big_img'):
+        value = value.astype(np.uint8)
+      assert value.dtype == feeds[k].dtype and value.tobytes() == feeds[k].tobytes()
+    return Reference().run(None)
+  reference.run = original
+  engine.run = run
+  engine.load_inputs = lambda *_: pytest.fail('redundant host copy')
+  result = level5.recurrent(spec, reference, None, engine=engine)
+  assert len(calls) == 140 and result['compared_values'] == 360640 and result['pinned_inputs']
+  assert result['first_failed_frame'] == 140 and result['different_values'] == result['hidden_differences'] == 1
+  assert not result['passed'] and result['max_abs_error']['outputs'] == 0
+  engine.inputs['img'] = engine.inputs['big_img']
+  with pytest.raises(ValueError, match='Unsafe TensorRT'):
+    level5.recurrent(spec, reference, None, engine=engine)

@@ -183,6 +183,15 @@ def test_bulk_bound_inputs_preserve_views_and_recurrent_wire(planes):
     bench.BulkInputs(planes[..., :-1])
 
 
+@pytest.mark.parametrize('size', [0, -1, 1])
+def test_shared_packet_boundary(planes, size):
+  dest = memoryview(bytearray(bench.RAW_SIZE+size))
+  if not size:
+    dest = dest.toreadonly()
+  with pytest.raises(ValueError, match='destination'):
+    bench.BulkInputs(planes, shared=dest)
+
+
 @pytest.mark.parametrize('delay', ['tag', 'write', 'expire'])
 def test_bulk_send_cost_and_deadline(monkeypatch, delay):
   import hmac
@@ -263,7 +272,8 @@ def test_unusable_bulk_session_never_retries(monkeypatch, fault):
 
 
 @pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch',
-                                   'partial', 'wake', 'verify', 'overlap', 'auth', 'send_sum'])
+                                   'partial', 'wake', 'verify', 'overlap', 'auth', 'send_sum', 'late', 'queue',
+                                   'samples', 'expirations', 'resume', 'clock', 'early', 'read_cost', 'first_read', 'fixture', 'over_release'])
 def test_bulk_evidence_cannot_mask_misses(fault):
   def event(i):
     return dict(frame=i, wake_ns=100, guard_ns=100, pack_ns=100, exchange_ns=9_999_700, service_ns=1_000_000, total_ns=10_000_000,
@@ -276,6 +286,24 @@ def test_bulk_evidence_cannot_mask_misses(fault):
               worst_ms=dict(total=10.), image_sha256=sha, received_sha256=sha)
   data['bulk_hello'] = dict(interface=3, elapsed_ns=100, request_wire_bytes=16384)
   bench.verify_bulk(path, data, control, 9000)
+  data['wake'] = wake = dict(clock='absolute_timerfd', samples=9000, late_before_guard=0,
+                             queue_samples=9000, max_queue_ns=60, expirations=9000,
+                             worst=dict(frame=10, wake_ns=100, entry_late_ns=20, resume_late_ns=80, wait_queue_ns=55))
+  bench.verify_bulk(path, data, control, 9000)
+  if fault == 'late':
+    wake['late_before_guard'] = 1
+  if fault == 'queue':
+    wake['max_queue_ns'] = 54
+  if fault == 'samples':
+    wake['samples'] = 8999
+  if fault == 'expirations':
+    wake['expirations'] = 9001
+  if fault == 'resume':
+    wake['worst']['resume_late_ns'] += 1
+  if fault == 'clock':
+    wake['clock'] = 'sleep'
+  if fault == 'early':
+    wake['worst'].update(wake_ns=99, entry_late_ns=19)
   if fault == 'slot':
     data['skipped'] = 1
   if fault == 'first':
@@ -306,6 +334,11 @@ def test_bulk_evidence_cannot_mask_misses(fault):
     data['trace']['worst']['final_wake_late_ns'] = 100
   if fault == 'stage':
     data['trace']['worst']['wake_ns'] = 200
+  if fault in ('fixture', 'over_release'):
+    data['fixture_staging'] = dict(frames=9001 if fault == 'fixture' else 50, max_ns=300, over_release=51)
+  if fault in ('read_cost', 'first_read'):
+    data['trace']['worst'].update(read_calls=1, readv_ns=9_499_001 if fault == 'read_cost' else 0,
+                                  after_first_read_ns=9_499_001 if fault == 'first_read' else 0)
   with pytest.raises(ValueError):
     bench.verify_bulk(path, data, control, 9000)
 
@@ -315,10 +348,65 @@ class HostStream(UsbBulkTransport):
 
   def _read_into(self, dest, timeout):
     self.handle.settimeout(timeout)
-    return self.handle.recv_into(dest)
+    return self.handle.recv_into(dest, self._clamp_read(dest))
 
   def _write(self, bufs):
     return self.handle.sendmsg(bufs)
+
+
+@pytest.mark.parametrize('fault', ['ok', 'fragment', 'truncated', 'tag', 'sequence', 'length', 'layout', 'expired'])
+def test_fixed_bulk_request_keeps_auth_and_deadline(monkeypatch, fault):
+  key, packet, frame = bytes(32), bytes(range(256))*(bench.RAW_SIZE//256)+bytes(bench.RAW_SIZE%256), bytearray()
+  def write(fd, bufs):
+    frame.extend(b''.join(bufs))
+    return len(frame)
+  monkeypatch.setattr(bench.os, 'writev', write)
+  bench.usb_send(bench.bulk_ffs(1, 2), key, wire.Msg.INFER_REQ, 7, packet)
+  assert len(frame) == 409600
+  now = 0
+  class Reader(HostStream):
+    def __init__(self):
+      super().__init__(None)
+      self.calls = []
+      self.pos = 0
+
+    def _read_into(self, dest, timeout):
+      nonlocal now
+      assert 0 < timeout <= .25
+      n = self._clamp_read(dest)
+      self.calls.append(n)
+      if fault == 'expired':
+        now += 260_000_000
+      if fault == 'fragment':
+        n = min(n, 16384)
+      if self.pos >= len(frame):
+        raise EOFError
+      n = min(n, len(frame)-self.pos)
+      dest[:n] = frame[self.pos:self.pos+n]
+      self.pos += n
+      return n
+  reader = Reader()
+  if fault == 'ok':
+    old = Reader()
+    assert bench.usb_receive(old, key, wire.Msg.INFER_REQ, 7, bench.RAW_SIZE, timeout=.25) == packet
+    assert old.calls == [1024, 262144, 146432]
+  if fault == 'expired':
+    monkeypatch.setattr(bench.time, 'perf_counter_ns', lambda: now)
+  if fault == 'truncated':
+    del frame[-1024:]
+  if fault == 'length':
+    frame[:wire.HEADER_SIZE] = wire.pack_header(wire.Msg.INFER_REQ, 7, len(frame)+8192)
+  if fault == 'tag':
+    frame[wire.HEADER_SIZE] ^= 1
+  if fault == 'layout':
+    reader.read_chunk = 4096
+  if fault in ('ok', 'fragment'):
+    assert bench.bulk_request(reader, key, 7) == packet and not reader.rx.available
+    assert reader.calls == [262144, 147456] if fault == 'ok' else len(reader.calls) == 25
+  else:
+    with pytest.raises(EOFError if fault == 'truncated' else ValueError):
+      bench.bulk_request(reader, key, 8 if fault == 'sequence' else 7)
+    assert reader.calls == ([] if fault == 'layout' else [262144, 147456, 1024] if fault == 'truncated' else [262144, 147456])
 
 
 class Control(StreamTransport):
@@ -339,7 +427,41 @@ class Control(StreamTransport):
     self.sock.close()
 
 
-@pytest.mark.parametrize('delay_frame', [None, 0, 3, 'overlap'])
+def test_bulk_cadence_counts_expirations_and_rejects_drift():
+  period = 10_000_000
+  with bench.bulk_clock(False, period) as wait:
+    assert wait is None
+  with bench.bulk_clock(True, period) as wait:
+    initial = time.perf_counter_ns()-25_000_000
+    ticks = wait(initial)
+    assert ticks >= 3
+    target = initial+ticks*period
+    assert wait(target) >= 1 and time.perf_counter_ns() >= target
+    with pytest.raises(ValueError, match='release sequence'):
+      wait(target+1)
+
+
+@pytest.mark.parametrize('fault', ['timeout', 'zero', 'short', 'expired', 'future'])
+def test_bulk_cadence_closes_on_failure(monkeypatch, fault):
+  import os
+  fds = []
+  now = time.perf_counter_ns()
+  def read(fd, size):
+    fds.append(fd)
+    if fault == 'timeout':
+      monkeypatch.setattr(bench.time, 'perf_counter_ns', lambda: now+250_000_000)
+      return (1).to_bytes(8, sys.byteorder)
+    return bytes(size-int(fault == 'short'))
+  monkeypatch.setattr(bench, 'os', SimpleNamespace(O_CLOEXEC=os.O_CLOEXEC, close=os.close, read=read))
+  with pytest.raises(ValueError, match='receipt|too far|deadline'), bench.bulk_clock(True, 50_000_000) as wait:
+    wait(now+{'expired': -300_000_000, 'future': 500_000_000}.get(fault, 0))
+  assert len(fds) == int(fault not in ('expired', 'future'))
+  for fd in fds:
+    with pytest.raises(OSError):
+      os.fstat(fd)
+
+
+@pytest.mark.parametrize('delay_frame', [None, 0, 3, 'overlap', 'qcom', 'wake'])
 def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_frame):
   # The worker ships only for a 9001-frame home trial. Use six frames for the socket test.
   for flag in ('HOME_HUD', 'JETLINK_RENDERER'):
@@ -413,15 +535,67 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_fram
       if delay_frame == 'overlap':
         time.sleep(.055)
     guard.request_sample = request_sample
-    data = bench.bulk_stream(Control(c), key, planes, guard, reference, {})
-    assert len(checks) == 18 and triggers == [13]  # setup, 10 resets, frames 0 and 1
+    shadow = None
+    if delay_frame == 'wake':
+      @contextmanager
+      def paused_clock(enabled, period, clock=bench.bulk_clock):
+        assert enabled
+        with clock(enabled, period) as wait:
+          def paused(target):
+            ticks = wait(target)
+            if stats['frames'] == 2:
+              time.sleep(.055)
+            return ticks
+          yield paused
+      monkeypatch.setattr(bench, 'bulk_clock', paused_clock)
+    if delay_frame in ('qcom', 'wake'):
+      import struct
+      from openpilot.tools.nexo_usb import parked_shadow
+      slot = bytearray(bench.RAW_SIZE+4*parked_shadow.OUTPUTS)
+      local = np.frombuffer(slot, np.float32, offset=bench.RAW_SIZE)
+      stats = {}
+      class Local:
+        def send_bytes(self, data):
+          self.frame, = struct.unpack_from('<I', data)
+          self.start = time.perf_counter_ns()
+          assert slot[:parked_shadow.PIXELS] == photo_frame(planes, self.frame).tobytes()
+          local.fill(self.frame+1)
+
+        def poll(self, timeout):
+          if delay_frame == 'qcom' and self.frame == 3:
+            time.sleep(.055)
+          return True
+
+        def recv_bytes(self, size):
+          return struct.pack('<IQQ', self.frame, self.start, time.perf_counter_ns())
+      shadow = parked_shadow.BulkShadow(slot, Local(), stats)
+    data = bench.bulk_stream(Control(c), key, planes, guard, reference, {}, shadow=shadow)
+    wake = data['wake']
+    assert wake['samples'] == 5 and 1 <= wake['worst']['frame'] <= 5
+    assert wake['worst']['wake_ns'] == wake['worst']['entry_late_ns'] + wake['worst']['resume_late_ns']
+    assert wake['clock'] == ('absolute_timerfd' if shadow else 'sleep')
+    assert (6 <= wake['expirations'] <= 5+data['skipped']) if shadow else wake['expirations'] == 0
+    staged = data['fixture_staging']['frames']
+    assert 0 <= staged <= 5 and (shadow is not None or staged == 0)
+    assert len(checks) == 18+staged and triggers in ([13], [14])
+    if staged in (0, 5):
+      assert triggers == [13+int(staged == 5)]
     for rec in data['trace'].values():
       assert 0 < rec['auth_ns']+rec['writev_ns'] <= rec['write_ns']
+      assert 1 <= rec['read_calls'] and 0 < rec['readv_ns'] <= rec['read_ns']
+      assert 0 < rec['after_first_read_ns'] <= rec['read_ns']
     assert 0 < data['trace']['first']['post_write_ns'] <= data['trace']['first']['read_ns']
     assert {name for name, _ in stages} == {'usb_send', 'bridge_values', 'home_output_token'}
     owners = {tid for _, tid in stages}
     assert len(owners) == 1 and threading.get_ident() not in owners
-    if delay_frame == 'overlap':
+    if delay_frame == 'wake':
+      assert wake['late_before_guard'] >= 1 and wake['worst']['wake_ns'] >= 55_000_000
+      assert stats['frames'] == 6 and stats['different_values'] == 0
+      assert data['misses'] >= 1 and data['skipped'] >= 1
+    elif delay_frame == 'qcom':
+      assert stats['frames'] == stats['overlaps'] == 6 and stats['different_values'] == 0
+      assert stats['peak_wait_ns'] >= 55_000_000 and data['misses'] >= 1 and data['skipped'] >= 1
+    elif delay_frame == 'overlap':
       assert data['misses'] >= 1 and data['skipped'] >= 1
       assert data['trace']['worst']['post_write_ns'] >= 55_000_000
     elif delay_frame is not None:
@@ -950,6 +1124,37 @@ def test_sim_display_shortens_only_optional_drain(monkeypatch, mode):
   assert writes == [(panel._build_h264_chunk_payload(raw, is_last=True), usb.USB_FRAME_TIMEOUT_MS)]
   panel._drain_input(1, 2)
   assert reads[-1] == 2
+
+
+@pytest.mark.parametrize('prefix', [0, 16])
+def test_bulk_watchdog_distinguishes_waiting_for_first_and_remaining_bytes(monkeypatch, prefix):
+  release, closed = threading.Event(), threading.Event()
+  def read(fd, bufs):
+    nonlocal delivered
+    if prefix and not delivered:
+      delivered = True
+      bufs[0][:prefix] = bytes(prefix)
+      return prefix
+    release.wait(2)
+    return 0
+  delivered = False
+  monkeypatch.setattr(bench, 'os', SimpleNamespace(readv=read, writev=lambda fd, bufs: sum(b.nbytes for b in bufs),
+                                                  pread=bench.os.pread))
+  @contextmanager
+  def opener(ids):
+    try:
+      yield bench.bulk_ffs(1, 2)
+    finally:
+      closed.set()
+  try:
+    with pytest.raises(TimeoutError), bench.bulk_io((1, 1), bytes(32), opener) as exchange:
+      exchange(1, b'frame', time.perf_counter_ns()+150_000_000)
+    progress = exchange.read_status()
+    assert progress['completed_calls'] == int(bool(prefix)) and progress['received_bytes'] == prefix
+    assert progress['pending_readv_ns'] > 0
+  finally:
+    release.set()
+  assert closed.wait(1)
 
 
 def test_bulk_stalled_post_write_never_reaches_read():

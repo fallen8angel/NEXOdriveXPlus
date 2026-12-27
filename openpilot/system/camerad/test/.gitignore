@@ -1,2 +1,5 @@
 jpegs/
 test_ae_gray
+
+test_camera_event_timing
+test_async_frame_wait

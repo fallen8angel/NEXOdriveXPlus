@@ -14,7 +14,12 @@ esac
 cd /data/openpilot
 # A background updater can replace FETCH_HEAD during the manual ADB / USB handoff.
 ref=refs/remotes/origin/research/nexo-overnight-validation
-if ! git show-ref --verify --quiet "$ref"; then ref=FETCH_HEAD; fi
+parked=refs/remotes/origin/research/nexo-fe-parked-shadow
+if git show-ref --verify --quiet "$parked" && git merge-base --is-ancestor "$rev" "$parked"; then
+  ref=$parked
+elif ! git show-ref --verify --quiet "$ref"; then
+  if git show-ref --verify --quiet "$parked"; then ref=$parked; else ref=FETCH_HEAD; fi
+fi
 if ! git merge-base --is-ancestor "$rev" "$ref"; then
   printf '연구 커밋을 확인하지 못했습니다. %s (%s)\n' "$rev" "$ref" >&2
   exit 65
