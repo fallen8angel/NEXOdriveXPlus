@@ -272,6 +272,7 @@ class Clock:
 def test_wait_requires_stable_flags_same_hud_and_no_sampling_gap(monkeypatch, capsys):
   from openpilot.tools.jetson import state
   monkeypatch.setattr(state, 'read_fresh', lambda *_a, **_kw: None)
+  monkeypatch.setattr(cli, 'power_subscriber', lambda: None)
   clock = Clock()
   def flags():
     return ('0', '1', '없음') if clock.now in (0, 1.5) else ('1', '0', '없음')
@@ -290,6 +291,7 @@ def test_wait_requires_stable_flags_same_hud_and_no_sampling_gap(monkeypatch, ca
 def test_wait_bound_no_ssh_no_retry_on_marker(cause, monkeypatch):
   from openpilot.tools.jetson import state
   monkeypatch.setattr(state, 'read_fresh', lambda *_a, **_kw: None)
+  monkeypatch.setattr(cli, 'power_subscriber', lambda: None)
   clock = Clock()
   monkeypatch.setattr(cli, 'link_observation', lambda _: '연결 미확인')
   marker = {'enabled': '있음', 'unknown': '미확인'}.get(cause, '없음')
@@ -331,6 +333,7 @@ def test_wait_then_exactly_one_inspection(monkeypatch):
   from openpilot.tools.jetson import state
   clock = Clock()
   monkeypatch.setattr(state, 'read_fresh', lambda *_a, **_kw: None)
+  monkeypatch.setattr(cli, 'power_subscriber', lambda: None)
   wait = cli.wait_offroad
   monkeypatch.setattr(cli, 'wait_offroad', lambda check: wait(check, clock=lambda: clock.now, sleep=clock.sleep))
   monkeypatch.setattr(spec, 'sha256_file', lambda _: (cli.MODEL, 1))
@@ -348,3 +351,64 @@ def test_wait_then_exactly_one_inspection(monkeypatch):
   probe = SimpleNamespace(guard=lambda: None, require_usb_route=lambda _: None, ssh_command=lambda _: [], child=peer)
   assert cli.inspect_peer(probe, check, b'archive', False, wait=True) == {'phase': 'preflight_only'}
   assert calls == [3.]
+
+
+class LocalPower(dict):
+  def __init__(self, line, can, started):
+    import time
+    super().__init__(pandaStates=[SimpleNamespace(pandaType='cuatro', ignitionLine=line, ignitionCan=can),
+                                  SimpleNamespace(pandaType='unknown', ignitionLine=True, ignitionCan=True)],
+                     deviceState=SimpleNamespace(started=started))
+    self.logMonoTime = dict.fromkeys(self, time.monotonic_ns())
+    self.valid = dict.fromkeys(self, True)
+    self.alive = dict.fromkeys(self, True)
+
+  def update(self, timeout):
+    assert timeout == 0
+
+
+@pytest.mark.parametrize('sample', [(True, False, True), (False, True, True), (True, True, True),
+                                    (False, False, True), (False, False, False)])
+def test_power_source_breakdown(sample):
+  sm = LocalPower(*sample)
+  assert cli.power_sample(sm) == sample
+  sm['pandaStates'].append(SimpleNamespace(pandaType='tres', ignitionLine=True, ignitionCan=False))
+  assert cli.power_sample(sm) == (True, sample[1], sample[2])
+
+
+@pytest.mark.parametrize('invalid', ['stale', 'future', 'invalid', 'unavailable', 'unknown', 'empty'])
+def test_power_stale_or_unseen_is_never_off(invalid):
+  sm = LocalPower(False, False, False)
+  if invalid in ('stale', 'future'):
+    for key in sm:
+      sm.logMonoTime[key] += (2 if invalid == 'future' else -2) * 10**9
+  elif invalid == 'invalid':
+    sm.valid = dict.fromkeys(sm, False)
+  elif invalid == 'unavailable':
+    sm.alive = dict.fromkeys(sm, False)
+  else:
+    sm['pandaStates'] = sm['pandaStates'][1:] if invalid == 'unknown' else []
+  assert cli.power_sample(sm) == (None, None, False if invalid in ('unknown', 'empty') else None)
+  assert cli.power_sample(None) == (None, None, None)
+
+
+@pytest.mark.parametrize('channel', ['ignitionLine', 'ignitionCan', 'deviceState.started'])
+def test_positive_source_needs_fresh_off_before_admission(monkeypatch, capsys, channel):
+  from openpilot.tools.jetson import state
+  monkeypatch.setattr(state, 'read_fresh', lambda *_a, **_kw: None)
+  clock = Clock()
+  index = ['ignitionLine', 'ignitionCan', 'deviceState.started'].index(channel)
+  def sample(_):
+    values = [False, False, False]
+    values[index] = True if not clock.now else None if clock.now < 4 else False
+    return tuple(values)
+  def link():
+    assert clock.now >= 4
+    return 'stable'
+  monkeypatch.setattr(cli, 'power_subscriber', lambda: object())
+  monkeypatch.setattr(cli, 'power_sample', sample)
+  check = SimpleNamespace(ai_flags=lambda: ('1', '0', '없음'), link_identity=link)
+  assert cli.wait_offroad(check, clock=lambda: clock.now, sleep=clock.sleep) == 'stable'
+  assert clock.now == 6
+  log = capsys.readouterr().out
+  assert all(channel+'='+value in log for value in ('1', '미확인', '0'))

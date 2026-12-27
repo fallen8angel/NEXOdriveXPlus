@@ -159,13 +159,63 @@ def link_observation(check):
           f'표시 전용={check.as_dict(snap.get("peer")).get("display_only") is True} · HUD 수신 확인={snap.get("hud_rx_confirmed") is True}')
 
 
+def power_subscriber():
+  """Use existing local publications. Diagnostics never publish or change Params."""
+  try:
+    from openpilot.cereal import messaging
+    return messaging.SubMaster(['pandaStates', 'deviceState'])
+  except Exception:
+    return None
+
+
+def power_sample(sm):
+  """Keep unknown distinct from OFF. Match the existing HUD Panda filter."""
+  from openpilot.tools.jetson.hud_ignition import panda_ignition
+  line = can = started = None
+  if sm is not None:
+    try:
+      sm.update(0)
+      now = time.monotonic()
+      if panda_ignition(sm, now) is not None:
+        known = [p for p in sm['pandaStates'] if str(p.pandaType) != 'unknown']
+        line = any(p.ignitionLine for p in known)
+        can = any(p.ignitionCan for p in known)
+      key = 'deviceState'
+      if sm.valid[key] and sm.alive[key] and 0 <= now - sm.logMonoTime[key] / 1e9 < 1.5:
+        started = bool(sm[key].started)
+    except Exception:
+      return None, None, None
+  return line, can, started
+
+
+def signal_detail(values, pending):
+  # An observed positive channel must return a fresh OFF. Silence does not
+  # clear it, and no signal here replaces the original Offroad/HUD checks.
+  labels = ('ignitionLine', 'ignitionCan', 'deviceState.started')
+  parts = []
+  for name, value in zip(labels, values, strict=True):
+    if value is True:
+      pending.add(name)
+    elif value is False:
+      pending.discard(name)
+    parts.append(f'{name}={int(value) if value is not None else "미확인"}')
+  return ' · '.join(parts)
+
+
 def wait_offroad(check, *, clock=time.monotonic, sleep=time.sleep):
   """Bounded local observation only. Never schedule a build or retry SSH."""
   start = last = sampled = stable = clock()
   prior = session = None
+  pending = set()
+  sm = power_subscriber()
+  if sm is None:
+    print('점화 세부 신호를 구독하지 못했습니다. 기존 Offroad 검사만 수행합니다.', flush=True)
   print('최대 60초간 콤마 상태를 확인합니다. GPU 시험이나 USB 재연결은 실행하지 않습니다.', flush=True)
   while True:
     status, reason, flag = local_state(check)
+    status += ' · ' + signal_detail(power_sample(sm), pending)
+    if reason is None and pending:
+      reason = '꺼짐 또는 정지 신호 확인 대기 · ' + ', '.join(sorted(pending))
     link = check.link_identity() if reason is None else None
     if reason is None and not link:
       reason = 'Offroad 확인 · 연결 대기 · ' + link_observation(check)
