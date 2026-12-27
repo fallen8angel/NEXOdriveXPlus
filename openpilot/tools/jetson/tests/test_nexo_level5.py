@@ -1492,6 +1492,10 @@ def test_static_gate_and_real_policy_queues(delta, spec):
       level5.verify_result(result)
     result['cpu_runtime'] = {'cpu_sessions': 2}
     assert level5.verify_result(result) == result
+    for key, value in (('different_values', 1), ('hidden_differences', True), ('pinned_inputs', False),
+                       ('queue_and_run_ns', [1]*139), ('queue_and_run_over_50ms', 141)):
+      with pytest.raises(ValueError, match='TensorRT bit comparison'):
+        level5.verify_result(dict(result, recurrent=dict(result['recurrent'], **{key: value})))
     result['recurrent']['max_abs_error']['outputs'] = .006
     with pytest.raises(ValueError):
       level5.verify_result(result)
@@ -8793,3 +8797,58 @@ def test_home_encoder_settings_scoped_to_bulk(monkeypatch, bulk):
   assert f'SIM_BULK_RATE = {level5.SIM_BULK_RATE if bulk else None!r}' in code.splitlines()
   assert "if HOME_HUD and SIM_BULK_RATE is not None:" in code
   assert "['--usb-h264-bitrate', SIM_BULK_RATE]" in code
+
+
+@pytest.mark.parametrize('delta', [-0., 2**-24])
+def test_offroad_trt_static_gate_keeps_signed_zero_and_subnormals(spec, delta):
+  contract = {'inputs': [{'name': k, 'shape': list(v), 'dtype': 'UINT8' if k in ('img', 'big_img') else 'FLOAT16'}
+                         for k, v in spec.input_shapes.items()]}
+  result = level5.screen(spec, Simulated(spec, delta), Reference(), Reference(), contract)
+  assert result['status'] == 'accuracy_rejected' and result['static_different_values'] == [1]*8
+  assert 'recurrent' not in result
+
+
+def test_trt_direct_gather_matches_original_queues_and_keeps_independent_feedback(spec):
+  import numpy as np
+  from jetlink.queues import PolicyQueues
+  engine = Simulated(spec, 0.)
+  history = PolicyQueues(spec)
+  expected = {}
+  calls = []
+  def run():
+    for k, value in expected.items():
+      assert engine.inputs[k].tobytes() == value.tobytes()
+    calls.append(1)
+    output = Reference().run(None)
+    if len(calls) == level5.FRAMES:
+      output['outputs'][0, 1064] = -0.
+    return output
+
+  # Compare all gathered tensors to the old allocating path, including the
+  # independent uint8 reference. A negative zero has no absolute error.
+  reference = Reference()
+  rng = np.random.default_rng(2019)
+  def original(feeds):
+    i = len(calls)
+    frame = rng.integers(0, 256, spec.warped_shape, dtype=np.uint8)
+    if i % 5 == 0:
+      frame.fill((i * 17) % 256)
+    packed = np.zeros(spec.packed_nelem, np.float32)
+    packed[i % 8] = 1
+    packed[8:12] = [1, 0, i / level5.FRAMES, -.125]
+    expected.update(history.step(frame, packed))
+    for k, value in expected.items():
+      if k in ('img', 'big_img'):
+        value = value.astype(np.uint8)
+      assert value.dtype == feeds[k].dtype and value.tobytes() == feeds[k].tobytes()
+    return Reference().run(None)
+  reference.run = original
+  engine.run = run
+  engine.load_inputs = lambda *_: pytest.fail('redundant host copy')
+  result = level5.recurrent(spec, reference, None, engine=engine)
+  assert len(calls) == 140 and result['compared_values'] == 360640 and result['pinned_inputs']
+  assert result['first_failed_frame'] == 140 and result['different_values'] == result['hidden_differences'] == 1
+  assert not result['passed'] and result['max_abs_error']['outputs'] == 0
+  engine.inputs['img'] = engine.inputs['big_img']
+  with pytest.raises(ValueError, match='Unsafe TensorRT'):
+    level5.recurrent(spec, reference, None, engine=engine)

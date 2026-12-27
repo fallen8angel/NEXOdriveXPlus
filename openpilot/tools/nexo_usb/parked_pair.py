@@ -130,7 +130,24 @@ def inspect_base(archive, uid, files, *, built=False):
       require(item is not None and item.isfile() and item.size > 0 and item.uid == 0 and item.mode & 0o100
               and not item.mode & 0o6022, 'Missing trusted boot dependency '+key)
 
+  # A factory export may carry group-write bits on these two root:root
+  # files. Recognize only the complete, byte-pinned pair in an offline tar.
+  # This neither changes modes nor authorizes a writable runtime path.
+  factory = {}
+  if registering and uid is None:
+    layout = {COMMA: (0o664, 367, COMMA_SHA), LAUNCHER: (0o775, 2898, LAUNCHER_SHA)}
+    if any(k in names and names[k].mode & 0o020 for k in layout):
+      for key, (mode, size, digest) in layout.items():
+        entry = names.get(key)
+        require(entry is not None and entry.isfile() and entry.uid == entry.gid == 0
+                and entry.mode == mode and entry.size == size, 'Unexpected AGNOS startup pair')
+        data = archive.extractfile(entry).read()
+        require(hashlib.sha256(data).hexdigest() == digest, 'Unknown AGNOS startup content')
+        factory[key] = data
+
   def read(key, limit=16384):
+    if key in factory:
+      return factory[key]
     entry = names.get(key)
     require(entry is not None and entry.isfile() and entry.uid == 0 and not entry.mode & 0o022
             and 0 < entry.size <= limit, 'Missing or untrusted '+key)

@@ -984,3 +984,88 @@ def test_boot_packages_are_data_only_and_paired(tmp_path, inputs, monkeypatch, f
       pair.maintenance_inputs(*bases, UID+int(fault == 'wrong_uid'), root, verify=True, packages=True)
   else:
     pair.maintenance_inputs(*bases, UID, root, verify=True, packages=True)
+
+
+@pytest.mark.parametrize('fault', [None, 'group', 'mixed', 'world', 'tamper', 'unrelated', 'size'])
+def test_offline_factory_export_needs_both_exact_root_owned_startup_files(tmp_path, inputs, monkeypatch, fault):
+  comma, host, stage = inputs
+  for base in (comma, host):
+    base.update({'usr/lib/systemd/system-generators/systemd-fstab-generator': ARM_HEADER, 'usr/bin/busctl': ARM_HEADER})
+  host['etc/nv_tegra_release'] = b'# R36 (release), REVISION: 4.7, GCID: fixture\n'
+  comma[pair.COMMA], comma[pair.LAUNCHER] = b's'*367, b'l'*2898
+  if fault == 'size':
+    comma[pair.LAUNCHER] += b'l'
+  monkeypatch.setattr(pair, 'COMMA_SHA', hashlib.sha256(comma[pair.COMMA]).hexdigest())
+  monkeypatch.setattr(pair, 'LAUNCHER_SHA', hashlib.sha256(comma[pair.LAUNCHER]).hexdigest())
+  if fault == 'tamper':
+    comma[pair.LAUNCHER] = b'x'*2898
+  add = tarfile.TarFile.addfile
+
+  def factory(archive, item, fileobj=None):
+    if item.name == pair.COMMA:
+      item.mode = 0o666 if fault == 'world' else 0o664
+      item.gid = int(fault == 'group')
+    if item.name == pair.LAUNCHER and fault != 'mixed':
+      item.mode = 0o775
+    if item.name == 'etc/passwd' and fault == 'unrelated':
+      item.mode = 0o664
+    return add(archive, item, fileobj)
+  monkeypatch.setattr(tarfile.TarFile, 'addfile', factory)
+  if fault:
+    with pytest.raises(ValueError):
+      stage(register=True)
+    assert not (tmp_path/'pair').exists()
+    return
+  stage(register=True)
+  pair.verify_registration(tmp_path/'pair/comma.tar', tmp_path/'pair/jetson.tar', UID)
+  with tarfile.open(tmp_path/'pair/comma.tar') as result:
+    assert [result.getmember(k).mode for k in (pair.COMMA, pair.LAUNCHER)] == [0o664, 0o775]
+
+
+def test_suite_checks_read_only_identities_before_any_connection(tmp_path, monkeypatch):
+  import os
+  script = (Path(cpu.__file__).parent/'parked_check.sh').read_text()
+  source = script.split("<<'LOCAL'\n")[1].split("\nverify_local(Path('/'))")[0]
+  launch = script.index('--check-boot-roundtrip </dev/null')
+  assert script.index('verify_local(') < launch < script.index('--allow-parked-camera-cpu-to-jetson')
+  assert 'set -euo pipefail' in script
+  data = pair.image.generator()
+  for pin in (pair.COMMA_SHA, pair.LAUNCHER_SHA, hashlib.sha256(data).hexdigest()):
+    assert pin in source
+  assert f', {len(data)},' in source
+  for name, content, mode, digest in ((pair.COMMA, b's'*367, 0o664, pair.COMMA_SHA),
+                                       (pair.LAUNCHER, b'l'*2898, 0o775, pair.LAUNCHER_SHA)):
+    p = tmp_path/name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(content)
+    p.chmod(mode)
+    source = source.replace(digest, hashlib.sha256(content).hexdigest())
+  scope = {}
+  exec(source, scope)
+  def owned(st):
+    return NS(st_uid=0, st_gid=0, **{k: getattr(st, k) for k in ('st_dev', 'st_ino', 'st_ctime_ns', 'st_mode', 'st_size')})
+  lstat = Path.lstat
+  mount = NS(f_flag=os.ST_RDONLY)
+  scope['os'] = NS(path=os.path, statvfs=lambda _: mount, fstatvfs=lambda _: mount, fstat=lambda fd: owned(os.fstat(fd)),
+                   open=os.open, O_NOFOLLOW=os.O_NOFOLLOW, O_NONBLOCK=os.O_NONBLOCK, ST_RDONLY=os.ST_RDONLY)
+  verify = scope['verify_local']
+  with monkeypatch.context() as m:
+    m.setattr(Path, 'lstat', lambda path: owned(lstat(path)))
+    with pytest.raises(SystemExit, match='comma_registration_missing'):
+      verify(tmp_path)
+    path = tmp_path/pair.image.REGISTRATION
+    path.parent.mkdir(parents=True)
+    path.write_bytes(data)
+    path.chmod(0o755)
+    verify(tmp_path)
+    mount.f_flag = 0
+    with pytest.raises(SystemExit, match='읽기 전용'):
+      verify(tmp_path)
+    mount.f_flag = os.ST_RDONLY
+    path.write_bytes(b'!'+data[1:])
+    with pytest.raises(SystemExit, match='해시 불일치'):
+      verify(tmp_path)
+    path.unlink()
+    path.symlink_to(tmp_path/pair.LAUNCHER)
+    with pytest.raises(SystemExit, match='파일 형식'):
+      verify(tmp_path)

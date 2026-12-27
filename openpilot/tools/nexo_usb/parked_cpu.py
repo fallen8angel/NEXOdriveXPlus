@@ -131,7 +131,17 @@ def camera_blocks(batch, codec, check, stats, *, framed=False, deadline=None):
   from openpilot.selfdrive.modeld.jetlink import protocol
   raw = memoryview(batch).cast('B')
   require(len(raw) == BATCH, 'Unexpected camera batch size')
-  packet = bytearray()
+  # The negotiated path can always fall back to a full raw block.
+  # Keep one bounded region so expansion never copies preceding frames.
+  packet = memoryview(np.empty(BATCH+4*COUNT, np.uint8)) if framed else bytearray()
+  offset = 0
+  def append(part):
+    nonlocal offset
+    if framed:
+      packet[offset:offset+len(part)] = part
+    else:
+      packet.extend(part)
+    offset += len(part)
   padding = bytes(2096)
   fast, scratch = reusable_block(codec, protocol)
   encode = fast or codec.encode
@@ -156,20 +166,20 @@ def camera_blocks(batch, codec, check, stats, *, framed=False, deadline=None):
       # discards it. The suffix never becomes an inference input.
       size = sum(map(len, encoded)) if encoded else 0
       if 0 < size < PIXELS-1024:
-        packet.extend(size.to_bytes(4, 'little'))
+        append(size.to_bytes(4, 'little'))
         for part in encoded:
-          packet.extend(part)
+          append(part)
         stats['packed_pairs'] += 1
       else:
-        packet.extend(PIXELS.to_bytes(4, 'little'))
-        packet.extend(image)
+        append(PIXELS.to_bytes(4, 'little'))
+        append(image)
       check()
       if deadline is not None:
         require(time.monotonic() < deadline, 'Jetson startup expired during compression')
       if i == 1 and not stats['packed_pairs'] and not framed:
         break
     if i == COUNT-1 and (framed or len(packet) < BATCH-1024):
-      return packet
+      return packet[:offset] if framed else packet
   except BaseException:
     np.frombuffer(packet, np.uint8).fill(0)
     raise
@@ -328,7 +338,7 @@ def split_screen(replay, spec, path, first, signatures, inputs):
         row.clear()
       chain.front_cpu.clear()
       require(supervisor.available() >= supervisor.RUNTIME_FLOOR, 'ARM reserve after priming')
-    cpu = []
+    cpu, caller = [], []
     def checked(feeds):
       i = len(calls)
       current = signatures(feeds)
@@ -339,7 +349,9 @@ def split_screen(replay, spec, path, first, signatures, inputs):
       before = thread_queue_ns()
       start = time.monotonic_ns()
       begin = time.process_time_ns()
+      thread = time.thread_time_ns()
       outputs = chain.run(feeds)
+      caller.append(time.thread_time_ns()-thread)
       cpu.append(time.process_time_ns()-begin)
       calls.append(time.monotonic_ns()-start)
       after = thread_queue_ns()
@@ -353,7 +365,8 @@ def split_screen(replay, spec, path, first, signatures, inputs):
     return dict(status='measured', ns=calls, main_queue_ns=queue_wait, policy_tail_rows=2 if tail2 else 9,
                 widened_cubes=[2, 3, 10] if cubes else [], late_weights=len(vision) if late else 0,
                 worst_stages_ms=[round(row[peak], 6) for row in chain.durations], stage_max_ms=[round(max(row), 6) for row in chain.durations],
-                process_ns=cpu, setup_ns=setup_ns, prime_ns=prime_ns, policy_weights=len(weights) if bound else 0,
+                stage_ns=[[round(ms*1e6) for ms in stage] for stage in chain.durations],
+                caller_ns=caller, process_ns=cpu, setup_ns=setup_ns, prime_ns=prime_ns, policy_weights=len(weights) if bound else 0,
                 stage_mean_ms=[round(sum(row)/COUNT, 6) for row in chain.durations],
                 first_changed_input_index=differences, comparison=delta, sha256=hashlib.sha256(actual).hexdigest())
 
@@ -469,7 +482,7 @@ def cpu_compare(replay, spec, reference, original_path, progress, final_gate):
   if getattr(replay, 'bulk_key', None):
     replay.bulk_run = run
     replay.cpu_verified = recovery is not None
-  return payload + json.dumps(receipt, allow_nan=False).encode()
+  return payload + json.dumps(receipt, allow_nan=False, separators=(',', ':')).encode()
 
 
 def live_rows(replay, spec, run, link, progress, gate):
@@ -1652,6 +1665,25 @@ def verify_split(report, row, expected):
       require(type(prime) is int and (0 < prime < 60_000_000_000 if report.get('bind_policy') else prime == 0),
               'Invalid ARM priming duration')
       checked.update(prime_ms=prime/1e6, worst_frame=times.index(max(times))+1, measured_frames=COUNT)
+  if 'stage_ns' in row or 'caller_ns' in row or report.get('boot_first'):
+    matrix, caller = row.get('stage_ns'), row.get('caller_ns')
+    require('stage_mean_ms' in checked and 'main_queue' in checked and 'prime_ms' in checked
+            and isinstance(matrix, list) and len(matrix) == 4 and isinstance(caller, list) and len(caller) == COUNT
+            and all(type(t) is int and 0 < t <= wall+100_000 for t, wall in zip(caller, times, strict=True))
+            and all(isinstance(stage, list) and len(stage) == COUNT and all(type(t) is int and t > 0 for t in stage)
+                    for stage in matrix), 'Invalid split frame timings')
+    peak = times.index(max(times))
+    sums = [sum(parts) for parts in zip(*matrix, strict=True)]
+    require(all(total <= wall for total, wall in zip(sums, times, strict=True))
+            and [max(stage)/1e6 for stage in matrix] == peaks
+            and [stage[peak]/1e6 for stage in matrix] == row.get('worst_stages_ms')
+            and all(abs(sum(stage)/COUNT/1e6-mean) <= .00000051
+                    for stage, mean in zip(matrix, checked['stage_mean_ms'], strict=True)),
+            'Inconsistent split frame timings')
+    checked.update(p95_ms=sorted(times)[-2]/1e6, main_cpu_at_slowest_ms=caller[peak]/1e6,
+                   outside_stages_at_slowest_ms=(times[peak]-sums[peak])/1e6,
+                   slowest_stage_pairs=[stage.index(max(stage))+1 for stage in matrix],
+                   over_budget_pairs=[i+1 for i, t in enumerate(times) if t > 50_000_000])
   require(row.get('first_changed_input_index') == {}, 'Split CPU input drift')
   require(row.get('sha256') == hashlib.sha256(expected).hexdigest() and row.get('comparison') == report['cpu_comparison'],
           'Split CPU output drift')
@@ -2600,8 +2632,17 @@ def live_blockers(report):
       reasons.append('host_usb1_missing')
     if host['ai_interfaces'] != 1 or not host['superspeed']:
       reasons.append('host_invalid_ai_interface')
-  if report.get('bound_cpu_ms', {}).get('over_50ms', 0):
+  misses = report.get('bound_cpu_ms', {}).get('over_50ms')
+  if report.get('live_requested') and type(misses) is not int:
+    reasons.append('cpu_timing_missing')
+  elif misses:
     reasons.append('cpu_over_50ms')
+  if report.get('screen_split'):
+    split = report.get('arm_split', {})
+    if split.get('bit_exact') is not True or split.get('measured_frames') != COUNT or type(split.get('over_50ms')) is not int:
+      reasons.append('split_unverified')
+    elif split['over_50ms']:
+      reasons.append('split_over_50ms')
   if not report.get('cpu_hud', {}).get('writes_20fps'):
     reasons.append('vehicle_hud_below_target_or_incomplete')
   if not bulk.get('simultaneous_sample'):
@@ -2610,7 +2651,8 @@ def live_blockers(report):
 
 
 def live_verdict(row, receipt, digest, threads):
-  require(type(threads) is int and threads in (1, 2) and type(receipt.get('frames')) is int
+  require(all(type(row.get(k)) is int for k in ('frames', 'aligned', 'camera_span_ns', 'max_eof_to_reply_ns'))
+          and type(threads) is int and threads in (1, 2) and type(receipt.get('frames')) is int
           and receipt['frames'] == row['frames'] == row['aligned'] == LIVE_FRAMES
           and receipt.get('model') == MODEL and type(receipt.get('threads')) is int and receipt['threads'] == threads
           and receipt.get('transcript') == digest, 'Live receipt mismatch')

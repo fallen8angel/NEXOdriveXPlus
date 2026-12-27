@@ -107,12 +107,27 @@ def artifacts(root, name=TRIAL):
   return graph, plan, row['sha256'], row['plan_sha256']
 
 
-def recurrent(spec, cpu, gpu):
-  """Independent client feedback and server queues. Never feed reference features to GPU."""
+def recurrent(spec, cpu, gpu, *, engine=None):
+  """Independent histories. Only an already screened Offroad engine may provide pinned inputs."""
   import numpy as np
-  from jetlink.queues import PolicyQueues
+  from jetlink.queues import PolicyQueues, RingQueue
   from openpilot.tools.jetson.model_accuracy import comparison
   queues = [PolicyQueues(spec), PolicyQueues(spec)]
+  queues[0].img_q = RingQueue(spec.img_buf_shape, np.uint8)
+  queues[0].big_img_q = RingQueue(spec.img_buf_shape, np.uint8)
+  inputs = {k: np.empty(shape, np.uint8 if k in ('img', 'big_img') else np.float16)
+            for k, shape in spec.input_shapes.items()}
+  pinned = None
+  if engine is not None:
+    require(set(engine.inputs) == set(inputs) and getattr(engine, 'device_state', None) is None
+            and not getattr(engine, 'gpu_inputs', None), 'Unexpected TensorRT inputs')
+    pinned = {k: engine.host_input(k) for k in inputs}
+    for key, dest in pinned.items():
+      require(dest.shape == inputs[key].shape and dest.dtype == np.float16 and dest.flags.c_contiguous and dest.flags.writeable
+              and not any(np.shares_memory(dest, other) for name, other in pinned.items() if name != key),
+              'Unsafe TensorRT input binding')
+  different = hidden = 0
+  elapsed = []
   states = np.zeros((2, spec.packed_nelem), np.float32)
   rng = np.random.default_rng(2019)
   worst = {}
@@ -124,44 +139,72 @@ def recurrent(spec, cpu, gpu):
     states[:, :8] = 0
     states[:, i % 8] = 1
     states[:, 8:12] = [1, 0, i / FRAMES, -.125]
-    results = []
-    for k, run in enumerate((cpu.run, gpu)):
-      feeds = queues[k].step(frame, states[k])
-      if k == 0:
-        for key in ('img', 'big_img'):
-          feeds[key] = feeds[key].astype(np.uint8)
-      values = run(feeds)
-      results.append(values)
+    queues[0].step_into(frame, states[0], inputs)
+    ref = cpu.run(inputs)
+    start = time.monotonic_ns()
+    if pinned is None:
+      actual = gpu(queues[1].step(frame, states[1]))
+    else:
+      queues[1].step_into(frame, states[1], pinned)
+      actual = engine.run()
+    elapsed.append(time.monotonic_ns()-start)
+    results = ref, actual
+    metrics_by_name = comparison(actual, ref)
+    changed = actual['outputs'].view(np.uint16) != ref['outputs'].view(np.uint16)
+    different += int(changed.sum())
+    hidden += int(changed[0, spec.output_slices['hidden_state']].sum())
+    if first is None and changed.any():
+      first = i+1
+    for k, values in enumerate(results):
       states[k, -spec.feat_dim:] = values['outputs'][0, spec.output_slices['hidden_state']]
-    for name, metrics in comparison(results[1], results[0]).items():
+    for name, metrics in metrics_by_name.items():
       err = metrics['max_abs_error']
       worst[name] = max(worst.get(name, 0.), err)
       if first is None and (not metrics['passed'] or err > LIMIT):
         first = i + 1
-  return dict(frames=FRAMES, first_failed_frame=first, max_abs_error=worst, passed=first is None)
+  return dict(frames=FRAMES, first_failed_frame=first, max_abs_error=worst, passed=first is None,
+              compared_values=FRAMES*2576, different_values=different, hidden_differences=hidden,
+              pinned_inputs=pinned is not None, queue_and_run_ns=elapsed,
+              queue_and_run_over_50ms=sum(t > 50_000_000 for t in elapsed))
 
 
 def screen(spec, engine, original, adapted, contract):
   from openpilot.tools.jetson import engine_candidates as candidates, model_accuracy as accuracy
+  import numpy as np
+  from types import SimpleNamespace
   check = candidates.diagnose_gpu_execution(engine, original, adapted, accuracy.feeds_for_case(contract, 0))
+  # Observe the eight existing three-way cases, excluding subsequent benchmark iterations.
+  pending, changes = [], []
+  def reference(feeds):
+    require(not pending, 'Unpaired static reference')
+    values = original.run(feeds)
+    pending.append((feeds, snapshot(values)))
+    return values
   def gpu(feeds):
     engine.load_inputs(feeds)
-    return engine.run()
-  validation = accuracy.validate_cases(original, adapted, gpu, contract, samples=20)
+    values = engine.run()
+    if pending:
+      source, expected = pending.pop()
+      require(source is feeds, 'Static reference inputs changed')
+      changes.append(int(np.count_nonzero(snapshot(values).view(np.uint16) != expected.view(np.uint16))))
+    return values
+  observed = SimpleNamespace(run=reference, evidence=original.evidence)
+  validation = accuracy.validate_cases(observed, adapted, gpu, contract, samples=20)
+  require(not pending and len(changes) == 8, 'Incomplete static bit comparison')
   errors = {name: groups['outputs']['max_abs_error'] for name, groups in validation['worst_by_slice'].items()}
   by_output = validation['worst_by_slice']['candidate_gpu_vs_original_cpu']
-  result = dict(status='accuracy_rejected', cases=validation['case_count'], static_max_abs_error=errors,
+  result = dict(status='accuracy_rejected', static_different_values=changes, cases=validation['case_count'], static_max_abs_error=errors,
                 gpu_vs_original_by_slice={k: v['max_abs_error'] for k, v in by_output.items()},
                 plain_gpu_vs_adapter=check['plain_gpu_vs_candidate_cpu']['outputs']['max_abs_error'],
                 plain_gpu_max_abs_error=check['plain_gpu_vs_original_cpu']['outputs']['max_abs_error'],
                 replay_max_abs_error=check['replay_max_abs_error'], plain_vs_graph_max_abs_error=check['plain_vs_graph_max_abs_error'],
                 graph_captured=check['cuda_graph_captured'], gpu_ms=validation['timing']['synchronized_inference_ms'])
-  if (validation['numerical_validation_passed'] is not True or validation['case_count'] != 8
+  if (any(changes) or validation['numerical_validation_passed'] is not True or validation['case_count'] != 8
       or check['plain_vs_graph_within_tolerance'] is not True or check['replay_within_tolerance'] is not True
       or max(*errors.values(), result['plain_gpu_max_abs_error'], result['plain_gpu_vs_adapter'], result['replay_max_abs_error'],
              result['plain_vs_graph_max_abs_error']) > LIMIT):
     return result
-  result['recurrent'] = recurrent(spec, original, gpu)
+  result['recurrent'] = recurrent(spec, original, gpu, engine=engine)
   if result['recurrent']['passed']:
     result['status'] = 'synthetic_passed'
   return result
@@ -9133,6 +9176,15 @@ def verify_result(result, compare=False):
     require(result.get('cpu_runtime', {}).get('cpu_sessions') == 2, 'Missing CPU reference sessions')
     seq = result['recurrent']
     groups = result['static_max_abs_error']
+    static, elapsed = result.get('static_different_values'), seq.get('queue_and_run_ns')
+    require(isinstance(static, list) and len(static) == 8 and all(type(n) is int and n == 0 for n in static)
+            and seq.get('pinned_inputs') is True and type(seq.get('compared_values')) is int and seq['compared_values'] == FRAMES*2576
+            and all(type(seq.get(k)) is int and seq[k] == 0 for k in ('different_values', 'hidden_differences'))
+            and isinstance(elapsed, list) and len(elapsed) == FRAMES and all(type(n) is int and n > 0 for n in elapsed)
+            and type(seq.get('queue_and_run_over_50ms')) is int
+            and seq['queue_and_run_over_50ms'] == sum(t > 50_000_000 for t in elapsed)
+            and groups.get('candidate_gpu_vs_original_cpu') == 0 and all(e == 0 for e in seq['max_abs_error'].values()),
+            'Incomplete TensorRT bit comparison')
     require(seq['frames'] == FRAMES and seq['passed'] is True and seq['first_failed_frame'] is None and result['cases'] == 8
             and set(seq['max_abs_error']) == {'outputs', 'plan', 'lead', 'lead_prob', 'hidden_state'}
             and set(groups) == {'candidate_cpu_vs_original_cpu', 'candidate_gpu_vs_original_cpu', 'candidate_gpu_vs_candidate_cpu'},
@@ -12287,8 +12339,10 @@ def client(compare=False, *, shadow=None, read_pool=False, balanced=False, bridg
     source = resident_source(read_pool, mapped=mode == MAPPED)
   else:
     source = Path(__file__).read_text().split('\n# Comma-only report readers', 1)[0]
-    # Preserve the executable script while staying within the remote single-argument limit.
-    source = '\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('# '))
+    # Shell quoting alone pushes the full Offroad worker past MAX_ARG_STRLEN.
+    # Keep the same reviewed local bundle format and a single explicit entry point.
+    if not bundle:
+      source = bundle_source(source)
   source += f'\nhost_main({mode!r})\n'
   if bundle:
     source = bundle_source(source)

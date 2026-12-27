@@ -618,3 +618,49 @@ def test_slow_packing_uses_original_ssh_budget_and_wipes_scratch(monkeypatch, ex
   assert not scratch.any() and len(calls) == dict(before=0, during=1, last=c.COUNT)[expire]
   if calls:
     assert stats['slowest_encode']['wall_ms'] == 25_000
+
+
+@pytest.mark.parametrize('fault', [None, 'lost', 'peak', 'overlap', 'mean', 'bool', 'caller'])
+def test_split_stage_receipt_covers_each_measured_frame(fault):
+  expected = np.zeros((c.COUNT, c.OUTPUTS), '<f2')
+  report = dict(boot_first=True, bind_policy=True, bind_late=True, cpu_comparison={'different_values': 0})
+  row = dict(status='measured', ns=[51_000_000]*24, stage_ns=[[n*1_000_000]*24 for n in (10, 10, 20, 10)],
+             stage_mean_ms=[10, 10, 20, 10], worst_stages_ms=[10, 10, 20, 10], stage_max_ms=[10, 10, 20, 10],
+             process_ns=[90_000_000]*24, caller_ns=[30_000_000]*24, main_queue_ns=[3_000_000]*24,
+             setup_ns=10, prime_ns=50, policy_weights=43, late_weights=8,
+             first_changed_input_index={}, comparison=report['cpu_comparison'], sha256=hashlib.sha256(expected).hexdigest())
+  if fault == 'lost':
+    row['stage_ns'][0].pop()
+  if fault == 'peak':
+    row['worst_stages_ms'][1] -= 1
+  if fault == 'overlap':
+    row['ns'][5] = 49_999_999
+  if fault == 'mean':
+    row['stage_mean_ms'][2] -= .000001
+  if fault == 'bool':
+    row['stage_ns'][1][0] = True
+  if fault == 'caller':
+    del row['caller_ns']
+  if fault:
+    with pytest.raises(ValueError):
+      c.verify_split(report, row, expected)
+    assert not report['arm_split']['bit_exact']
+    return
+  c.verify_split(report, row, expected)
+  split = report['arm_split']
+  assert split['bit_exact'] and split['over_budget_pairs'] == list(range(1, 25))
+  assert split['outside_stages_at_slowest_ms'] == 1 and split['main_cpu_at_slowest_ms'] == 30
+  assert split['main_queue']['at_slowest_ms'] == 3 and split['p95_ms'] == 51
+  report.update(live_requested=True, screen_split=True, bulk=dict(status='replayed'))
+  assert {'cpu_timing_missing', 'split_over_50ms'} <= set(c.live_blockers(report))
+  split['bit_exact'] = False
+  assert 'split_unverified' in c.live_blockers(report)
+
+
+@pytest.mark.parametrize('field', ['frames', 'aligned', 'camera_span_ns', 'max_eof_to_reply_ns'])
+def test_no_float_or_boolean_cadence_evidence(field):
+  row = dict(frames=9001, aligned=9001, camera_span_ns=450_000_000_000, max_eof_to_reply_ns=50_000_000)
+  row[field] = True if field == 'max_eof_to_reply_ns' else float(row[field])
+  receipt = dict(model=c.MODEL, transcript='a'*64, threads=2, frames=9001, panel=hud())
+  with pytest.raises(ValueError, match='Live receipt mismatch'):
+    c.live_verdict(row, receipt, 'a'*64, 2)
