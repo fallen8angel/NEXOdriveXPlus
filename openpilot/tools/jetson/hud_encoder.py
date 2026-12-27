@@ -1,11 +1,45 @@
 """Frame-delimited Jetson libx264 output. Only Annex B pictures go to USB."""
 from collections import deque
+from functools import lru_cache
 from io import BufferedReader
+from pathlib import Path
 import struct
 import threading
 import time
 
 from openpilot.tools.jetson.hud_pipeline_trace import HUD_TRACE
+
+
+# The renderer runs hud.py via -m. Own the cache here so priming and capture
+# share pixels even when the entry point isn't imported by its module name.
+# Retain only the two neutral screens, not a history of mirror settings.
+@lru_cache(maxsize=2)
+def waiting_frame(width, height, portrait, flip_x=False, offline=False):
+  """No cached vehicle pixels, camera, navigation or speed on an expired input."""
+  from PIL import Image, ImageDraw, ImageFont
+  w, h = (height, width) if portrait else (width, height)
+  frame = Image.new('RGBA', (w, h), (36, 49, 61, 255))
+  draw = ImageDraw.Draw(frame)
+  font_path = Path(__file__).resolve().parents[2] / 'selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf'
+  try:
+    font = ImageFont.truetype(str(font_path), max(8, min(h // 4, w // 15)))
+    label = '차량 연결 끊김' if offline else '차량 데이터 대기'
+  except OSError:
+    # A missing font must not crash the renderer during a short input gap.
+    font = ImageFont.load_default()
+    label = 'HUD OFFLINE' if offline else 'HUD WAIT'
+  draw.rectangle((0, h // 2, w - 1, h - 1), fill=(49, 65, 79))
+  draw.line((0, h // 2, w - 1, h // 2), fill=(112, 138, 153), width=max(1, h // 120))
+  draw.text((w // 2, h // 3), label,
+            fill=(255, 190, 100), font=font, anchor='mm')
+  draw.text((w // 2, h * 3 // 4), '—', fill=(210, 220, 226), font=font, anchor='mm')
+  # Release the drawing reference before rotating this full-size surface.
+  del draw
+  if portrait:
+    frame = frame.transpose(Image.Transpose.TRANSVERSE if flip_x else Image.Transpose.ROTATE_270)
+  elif flip_x:
+    frame = frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+  return frame.tobytes()
 
 
 def avi_pictures(stream):
@@ -74,7 +108,6 @@ def pipeline_class(original, timing):
       return command
 
     def submit_rgba(self, rgba, width, height):
-      from openpilot.tools.jetson.hud import waiting_frame
       self.check_error()
       frame = {key: timing.get(key) for key in ('capture_mono', 'display_mode', 'frame_expires_mono')}
       frame['reason'] = (timing.get('input_gap') or {}).get('reason') if frame['display_mode'] == 'waiting_data' else None

@@ -51,16 +51,22 @@ def test_disjoint_windows_preserve_order_and_duration(capsys):
   assert '동일 사건·CPU 원인·실제 화면 정지는 확인할 수 없습니다' in out
 
 
-def test_evicted_evidence_is_not_counted_as_recent(capsys):
+def test_evicted_evidence_is_not_counted_as_recent(monkeypatch, capsys):
   # Same clock layout as the earlier archive. Every retained event is unrelated.
+  # Advance the simulated wall clock with the monotonic one, as in the supplied generation-0 trace.
+  wall = [2051.240828]
+  monkeypatch.setattr('openpilot.tools.jetson.hud_pipeline_trace.time.time', lambda: wall[0] + 1_800_000_000)
   hud = HudPipelineTrace()
   hud.encoded(expired=True, mode='vehicle', now=2051.240828)
+  wall[0] = 2514.215192544
   hud.panel(now=2513.995190528)
   hud.panel(now=2514.215192544)
   for i in range(48):
+    wall[0] = 2600+i
     hud.event('gear_input', now=2600+i, reason='not for output')
   rows = [sample(hud, 2893.841), sample(hud, 2898.841)]
   first, last = hud.snapshot(now=2868.), hud.snapshot(now=2899.)
+  assert first['clock_generation'] == last['clock_generation'] == 0
   info = history(rows)
   assert not info['changes']
   check.print_timeline(info, first, last, 1.)
@@ -159,3 +165,65 @@ def test_profile_uses_existing_reads_only(monkeypatch, capsys, changed):
   out = capsys.readouterr().out
   assert 'token' not in out and '초당 9.96 회' in out and '패널 지연 85.0초 동안 2회 증가' in out
   assert ('160.9ms' in out) == (not changed)
+
+
+def stepped_timeline(monkeypatch, step):
+  # NEXO stores the marker and triggering event together. Both reads are AFTER correction.
+  wall = [1100.]
+  monkeypatch.setattr('openpilot.tools.jetson.hud_pipeline_trace.time.time', lambda: wall[0])
+  hud = HudPipelineTrace()
+  hud.panel(now=100.)
+  hud.panel(now=100.2)
+  hud.encoded(now=101., mode='vehicle', expired=True)
+  wall[0] += step + 1.
+  hud.encoded(now=102., mode='vehicle', expired=True, wait_ms=38.)
+  first = hud.snapshot(now=104.)
+  rows = [sample(hud, 104)]
+  for i in range(48):
+    hud.event('gear_input', now=105+i/10)
+  rows.extend(sample(hud, t) for t in range(110, 135, 6))
+  return first, hud.snapshot(now=134.), history(rows)
+
+
+@pytest.mark.parametrize('step', [400., -400., 30.0001])
+def test_wall_step_preserves_new_generation_suffix_after_rotation(monkeypatch, capsys, step):
+  first, last, info = stepped_timeline(monkeypatch, step)
+  a, b = (check.trace_point(dict(ok=True, trace_age_s=.1, hud_pipeline_trace=t), .2) for t in (first, last))
+  assert check.trace_rate(a, b, 30.) == (30., 0, 0., 0, 0, 0)
+  assert not info['changes']
+  check.print_timeline(info, first, last, 1.)
+  out = capsys.readouterr().out
+  assert out.count('102.0000초 · 인코더 만료 #2 · 대기 38.00ms · 이벤트') == 1
+  assert '패널 쓰기 간격 #1' not in out and '만료 #1' not in out and '요약값 · 이력' not in out
+
+
+@pytest.mark.parametrize('case', ['missing', 'delta', 'time', 'generation', 'unpaired', 'crossed'])
+def test_unproven_wall_boundary_withholds_order(monkeypatch, capsys, case):
+  first, last, info = stepped_timeline(monkeypatch, 400.)
+  marker = next(e for e in first['events'] if e['kind'] == 'wall_clock_step')
+  if case == 'missing':
+    first['events'].remove(marker)
+  elif case == 'delta':
+    marker['delta_s'] = 29.9
+  elif case == 'time':
+    marker['at_mono'] = 102.01
+  elif case == 'generation':
+    marker['clock_generation'] = True
+  elif case == 'unpaired':
+    first['events'].pop()
+  elif case == 'crossed':
+    last['clock_generation'] += 1
+  check.print_timeline(info, first, last, 1.)
+  out = capsys.readouterr().out
+  assert '만료 #' not in out and '패널 쓰기 간격 #' not in out
+
+
+def test_rotated_summary_after_wall_step_requires_new_counter_and_time(monkeypatch):
+  first, last, _ = stepped_timeline(monkeypatch, 400.)
+  assert check.trace_events(last, first) == {}
+  last['encoder_last_expiry_age_s'] = 3.
+  assert check.trace_events(last, first) == {}
+  last['encoder_expired_count'] += 1
+  assert check.trace_events(last, first) == {('encoder_expired', 3): (131., None, True)}
+  last['encoder_last_expiry_age_s'] = 30.
+  assert check.trace_events(last, first) == {}

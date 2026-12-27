@@ -34,14 +34,18 @@ def fe_engine():
 @pytest.mark.parametrize('fault', [
   'valid', 'vectorized', 'padded', 'nonlinear', 'host_location', 'wrong_address', 'aliased_device',
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
-  'low_before', 'low_during', 'low_after', 'missed_read',
+  'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype',
 ])
 def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, fault):
   engine, trt = fe_engine()
   native, context, items = engine.engine, engine.context, engine.bindings
   interface = {side: {k: dict(shape=list(b.shape), dtype='FLOAT16') for k, b in getattr(engine, side).items()}
                for side in ('inputs', 'outputs')}
-  if fault == 'vectorized':
+  if fault == 'export_dtype':
+    interface['inputs']['img']['dtype'] = 'UINT8'
+  elif fault == 'binding_dtype':
+    items['outputs'].dtype = np.dtype('float32')
+  elif fault == 'vectorized':
     native.get_tensor_vectorized_dim = lambda n: 1 if n == 'img' else -1
   elif fault == 'padded':
     context.get_tensor_strides = lambda n: (0, 2) if n == 'outputs' else tuple(s//2 for s in items[n].host.strides)

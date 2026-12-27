@@ -229,6 +229,17 @@ def prepare(root, offroad_check, timeout=960, samples=100, experiment=False, det
       raise ValueError('Unknown isolated experiment')
   if offroad_check() is not True:
     raise RuntimeError('Actual Comma Offroad state is not verified')
+  if fe_trial:
+    # Resolve the same evidence gate before creating any worker, including detached experiments.
+    from openpilot.tools.jetson.fe_study import verdict
+    from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
+
+    def check_fe_entry():
+      available_ram = supervisor.available()
+      if type(available_ram) is not int or available_ram < supervisor.START_MIN or supervisor.START_MIN < 6656 << 20:
+        raise MemoryError('FE experiment requires at least 6656 MiB of available host memory before launch')
+
+    check_fe_entry()
   release = (root / 'current').resolve(strict=True)
   configuration = root / 'updates/nexo-ncm.json'
   original_config = configuration.read_bytes()
@@ -285,7 +296,11 @@ def prepare(root, offroad_check, timeout=960, samples=100, experiment=False, det
       args = (root, release, stage, samples) if selected is None else (root, release, stage, samples, selected)
       child = multiprocessing.get_context('spawn').Process(target=selected_worker, args=args)
       if fe_trial:
+        if (offroad_check() is not True or (root / 'current').resolve() != release
+            or configuration.read_bytes() != original_config):
+          raise RuntimeError('Offroad or installation changed before FE experiment')
         fe_gelu.require_reserve()
+        check_fe_entry()
       child.start()
       deadline = time.monotonic() + timeout
       while child.is_alive():
@@ -323,9 +338,8 @@ def prepare(root, offroad_check, timeout=960, samples=100, experiment=False, det
             or result.get('production_cache_published') is not False):
           raise ValueError('Incomplete experimental matrix; no production artifact accepted')
         if fe_trial:
-          row = result['trials'][0]
-          if (row.get('state') != 'fe_replay_passed' or row.get('sha256') != fe_gelu.CANDIDATE
-              or not fe_gelu.accepted(result.get('cpu_replay')) or not fe_gelu.accepted(row.get('gpu_replay'), require_timing=True)):
+          # A CPU and a GPU report can each be internally consistent yet cover different output sequences.
+          if verdict(result).get('synthetic_passed') is not True:
             raise ValueError('Incomplete FE experiment evidence')
         report.update(result, state='experiment_complete', production_cache_published=False)
         return report

@@ -18,6 +18,7 @@ def evidence():
     return dict(frames=n, elements=2576 * n, different_values=0, max_abs_error=0, first_difference=None)
   return dict(source_sha256=MODEL_SHA, candidate_sha256=fe.CANDIDATE, synthetic=True, vehicle_approved=False,
               production_cache_published=False, bit_exact=True, static=counts(8), recurrent=counts(140),
+              reference_outputs_sha256='a'*64, candidate_outputs_sha256='a'*64,
               reference=dict(backend='onnxruntime', provider='CPUExecutionProvider', graph_optimization='disabled', original_gpu_reference=False),
               machine='aarch64', cuda_graph_captured=True, raw_vs_replay=counts(148), repeat_vs_replay=counts(148),
               candidate_call_ms=dict(samples=148, p95=20., maximum=49.9, at_least_50_ms=0))
@@ -423,3 +424,76 @@ def test_legacy_panel_status_does_not_imply_fps(capsys):
   assert '완료 카운터가 없습니다' in message and '회/초' not in message
   assert '수신 간격 최대 103.5 ms' in message and "'송신': 3.0" in message
   assert '전송 최대 9.0 ms' in message
+
+
+@pytest.mark.parametrize('key', ['reference_outputs_sha256', 'candidate_outputs_sha256'])
+@pytest.mark.parametrize('fault', ['missing', 'mismatch', 'malformed', 'boolean'])
+def test_no_parity_without_complete_matching_digests(key, fault):
+  report = evidence()
+  if fault == 'missing':
+    del report[key]
+  elif fault == 'mismatch':
+    report[key] = 'b'*64
+  else:
+    report['reference_outputs_sha256'] = report['candidate_outputs_sha256'] = 'z'*64 if fault == 'malformed' else True
+  assert not fe.accepted(report)
+  assert not fe.accepted(report, require_timing=True)
+  assert not fe.accepted(report, require_gpu=True)
+
+
+@pytest.mark.parametrize('case', ['complete', 'different_pair', 'binding', 'memory', 'low', 'entry_drop', 'lost', 'absent', 'detached'])
+def test_experiment_parent_checks_same_fe_proof_as_bench(tmp_path, monkeypatch, case):
+  from openpilot.tools.jetson import prepare_engine as prep, nexo_n16_candidate_supervisor as supervisor
+  from openpilot.tools.jetson.tests.test_fe_study import proof
+  record = dict(proof(), phase='experiment_matrix')
+  row = record['trials'][0]
+  if case == 'different_pair':
+    row['gpu_replay'].update(reference_outputs_sha256='b'*64, candidate_outputs_sha256='b'*64)
+  elif case == 'binding':
+    row['fe_bindings_verified'] = False
+  elif case == 'memory':
+    row['build_memory']['host_memavailable_min_bytes'] = (2 << 30) - 1
+
+  started = []
+  class Child:
+    pid, exitcode = None, 0
+    def __init__(self, target, args):
+      self.stage = args[2]
+    def start(self):
+      started.append(True)
+      prep.store(self.stage / 'result.json', record)
+    def is_alive(self):
+      return False
+
+  (tmp_path/'current').mkdir()
+  (tmp_path/'updates').mkdir()
+  (tmp_path/'updates/nexo-ncm.json').write_text('{"display_only":true,"transport":"ncm-tcp"}')
+  monkeypatch.setattr(sys, 'path', sys.path.copy())
+  monkeypatch.setattr(prep.multiprocessing, 'get_context', lambda _: SimpleNamespace(Process=Child))
+  monkeypatch.setattr(prep.shutil, 'disk_usage', lambda _: SimpleNamespace(free=8 << 30))
+  monkeypatch.setattr(prep, 'digest', lambda _: MODEL_SHA)
+  monkeypatch.setattr(fe, 'require_reserve', lambda: None)
+  admission = 6656 << 20
+  samples = iter((admission - (case in ('low', 'detached')), admission - (case == 'entry_drop')))
+  monkeypatch.setattr(supervisor, 'available', lambda: next(samples))
+  if case in ('low', 'entry_drop', 'detached'):
+    monkeypatch.setattr(prep.os, 'fork', lambda: pytest.fail('low RAM must not detach'))
+    with pytest.raises(MemoryError):
+      prep.prepare(tmp_path, lambda: True, experiment=True, trial=fe.TRIAL, detach=case == 'detached')
+    assert not started
+  elif case == 'lost':
+    checks = iter((True, False))
+    with pytest.raises(RuntimeError, match='Offroad'):
+      prep.prepare(tmp_path, lambda: next(checks), experiment=True, trial=fe.TRIAL)
+    assert not started
+  elif case == 'absent':
+    monkeypatch.setitem(sys.modules, 'openpilot.tools.jetson.fe_study', None)
+    with pytest.raises(ImportError):
+      prep.prepare(tmp_path, lambda: True, experiment=True, trial=fe.TRIAL)
+    assert not started
+  elif case == 'complete':
+    result = prep.prepare(tmp_path, lambda: True, experiment=True, trial=fe.TRIAL)
+    assert result['state'] == 'experiment_complete' and result['production_cache_published'] is False
+  else:
+    with pytest.raises(ValueError, match='Incomplete FE experiment evidence'):
+      prep.prepare(tmp_path, lambda: True, experiment=True, trial=fe.TRIAL)

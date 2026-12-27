@@ -555,7 +555,7 @@ def trace_rate(first, last, elapsed):
   return round(seconds, 2), sent, round(sent/seconds, 2), expired, waiting, gaps
 
 
-def trace_events(trace):
+def trace_events(trace, first=None):
   """Each kind has a cumulative counter and a suffix retained in the same locked snapshot."""
   events, end = trace.get('events'), trace['updated']
   if trace.get('version') != 2 or not isinstance(events, list) or len(events) > 48:
@@ -563,13 +563,25 @@ def trace_events(trace):
   result = {}
   kinds = {'panel_write_gap': 'panel_gap_count', 'encoder_expired': 'encoder_expired_count'}
   remaining = {k: trace[key] for k, key in kinds.items()}
-  for event in reversed(events):
+  for i in range(len(events)-1, -1, -1):
+    event = events[i]
     if not isinstance(event, dict) or not isinstance(event.get('kind'), str):
       return None
-    kind = event['kind']
+    kind, stamp = event['kind'], event.get('at_mono')
+    if kind == 'wall_clock_step':
+      # NEXO appends this marker and its triggering event under one lock.
+      # Counts survive wall corrections. Only consume the verified suffix.
+      trigger = events[i+1] if i+1 < len(events) else {}
+      delta = event.get('delta_s')
+      if (not number(stamp) or stamp > end + .0001 or type(delta) not in (int, float)
+          or not number(abs(delta)) or abs(delta) < 30 or trace['clock_generation'] <= 0
+          or not number(trigger.get('at_mono')) or trigger['at_mono'] != stamp
+          or any(type(e.get('clock_generation')) is not int or e['clock_generation'] != trace['clock_generation']
+                 for e in (event, trigger))):
+        return None
+      return result
     if kind not in kinds:
       continue
-    stamp = event.get('at_mono')
     if (remaining[kind] <= 0 or not number(stamp) or stamp > end + .0001
         or type(event.get('clock_generation')) is not int or event['clock_generation'] != trace['clock_generation']):
       return None
@@ -584,16 +596,23 @@ def trace_events(trace):
     result[kind, remaining[kind]] = (stamp, detail, False)
     remaining[kind] -= 1
 
+  def same_generation(key, stamp):
+    # Summaries have no generation. After wall correction, require both a
+    # new count and a timestamp beyond the first read's rounding boundary.
+    return (trace['clock_generation'] == 0 or
+            (first is not None and first['clock_generation'] == trace['clock_generation']
+             and trace[key] > first[key] and stamp > first['updated'] + .0001))
+
   # Gear events can evict both kinds. Retain only the latest evidence from
   # the separate snapshot fields, never extrapolate earlier occurrences.
   gap = as_dict(trace.get('last_gap'))
   start, stop, duration = (gap.get(k) for k in ('start_mono', 'end_mono', 'duration_s'))
   if (trace['panel_gap_count'] and gap.get('evidence') == 'completed_frame_gap' and gap.get('physical_hud_verified') is False
       and all(number(t) for t in (start, stop, duration)) and stop <= end and stop - start > .15
-      and abs(stop - start - duration) <= .0001):
+      and abs(stop - start - duration) <= .0001 and same_generation('panel_gap_count', stop)):
     result.setdefault(('panel_write_gap', trace['panel_gap_count']), (round(stop, 4), duration, True))
   age = trace.get('encoder_last_expiry_age_s')
-  if trace['encoder_expired_count'] and number(age) and age <= end:
+  if trace['encoder_expired_count'] and number(age) and age <= end and same_generation('encoder_expired_count', end - age):
     result.setdefault(('encoder_expired', trace['encoder_expired_count']), (round(end - age, 4), None, True))
   return result
 
@@ -602,12 +621,13 @@ def print_timeline(info, first, last, elapsed):
   """Compare Jetson monotonic times only. History samples lag the trace read."""
   low, high = info['window']
   if (info['gaps'] is None or info['expired'] is None or not number(elapsed)
+      or first['clock_generation'] != last['clock_generation']
       or not -20 <= high - last['updated'] <= elapsed + 2):
     print('Jetson의 연속 이력 또는 추적 시각을 확인할 수 없어 대조를 생략합니다.')
     return
   records = {}
   for trace in (first, last):
-    batch = trace_events(trace)
+    batch = trace_events(trace, first)
     if batch is None:
       print('HUD 이벤트 형식 또는 시계 세대가 달라 순서를 확인하지 못했습니다.')
       return
@@ -620,6 +640,8 @@ def print_timeline(info, first, last, elapsed):
         records[key] = event
 
   print(f'Jetson 단조 시계 · 성능 이력 {low:.3f}~{high:.3f}초 · HUD 추적 종료 {last["updated"]:.4f}초')
+  if last['clock_generation']:
+    print('벽시계 보정 후 같은 세대로 확인된 기록만 표시합니다. 보정 전후를 구분할 수 없는 요약값은 제외합니다.')
   for (kind, count), (stamp, value, summary) in sorted(records.items(), key=lambda item: item[1][0])[-12:]:
     source = '요약값' if summary else '이벤트'
     if stamp < low or stamp > high:

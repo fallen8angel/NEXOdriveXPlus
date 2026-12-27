@@ -141,7 +141,16 @@ def test_waiting_screen_preserves_both_mirror_modes():
   assert normal.transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes() == mirrored.tobytes()
 
 
-def test_encoder_prime_reuses_neutral_waiting_pixels_but_not_disconnection_warning(monkeypatch):
+@pytest.mark.parametrize('entrypoint', [False, True])
+def test_encoder_prime_reuses_neutral_waiting_pixels_but_not_disconnection_warning(monkeypatch, entrypoint):
+  import importlib.util
+
+  # -m executes hud.py in a separate namespace. Do not launch the actual renderer or panel.
+  renderer = hud
+  if entrypoint:
+    spec = importlib.util.spec_from_file_location('renderer_entry', hud.__file__)
+    renderer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(renderer)
   from openpilot.tools.jetson.hud_encoder import pipeline_class
   sent = []
   class Encoder:
@@ -156,21 +165,35 @@ def test_encoder_prime_reuses_neutral_waiting_pixels_but_not_disconnection_warni
 
   timing = dict(display_mode='vehicle', portrait_upload=True, flip_x=True)
   link = {'state': 'connected'}
-  monkeypatch.setattr(hud, 'RENDER_TIMING', timing)
-  monkeypatch.setattr(hud, 'read_fresh', lambda *_: link)
-  monkeypatch.setattr(hud, 'atomic_json', lambda *_: None)
-  monkeypatch.setattr(hud, 'HUD_TRACE', SimpleNamespace(input=lambda *a, **kw: None))
-  render = hud.guarded_capture(capture, lambda: None)
-  hud.waiting_frame.cache_clear()
+  monkeypatch.setattr(renderer, 'RENDER_TIMING', timing)
+  monkeypatch.setattr(renderer, 'read_fresh', lambda *_: link)
+  monkeypatch.setattr(renderer, 'atomic_json', lambda *_: None)
+  monkeypatch.setattr(renderer, 'HUD_TRACE', SimpleNamespace(input=lambda *a, **kw: None))
+  render = renderer.guarded_capture(capture, lambda: None)
+  renderer.waiting_frame.cache_clear()
   try:
     pipeline_class(Encoder, timing)().submit_rgba(b'vehicle', 80, 320)
     with render(portrait_upload=True, flip_x=True) as (waiting, _, _):
       assert len(sent) == 2 and sent[1] == b'vehicle'
       assert sent[0] is waiting
-      assert hud.waiting_frame.cache_info().currsize == 1
+      assert renderer.waiting_frame.cache_info().currsize == 1
     link['state'] = 'retrying'
     with render(portrait_upload=True, flip_x=True) as (warning, _, _):
       assert warning != waiting
+      assert renderer.waiting_frame.cache_info().currsize == 2
+  finally:
+    renderer.waiting_frame.cache_clear()
+
+
+def test_waiting_cache_keeps_only_two_screens_after_live_mirror_change():
+  hud.waiting_frame.cache_clear()
+  try:
+    for mirror in (False, True, False):
+      waiting = hud.waiting_frame(80, 320, True, mirror, offline=False)
+      warning = hud.waiting_frame(80, 320, True, mirror, offline=True)
+      assert waiting != warning
+      assert hud.waiting_frame(80, 320, True, mirror, offline=False) is waiting
+      assert hud.waiting_frame(80, 320, True, mirror, offline=True) is warning
       assert hud.waiting_frame.cache_info().currsize == 2
   finally:
     hud.waiting_frame.cache_clear()

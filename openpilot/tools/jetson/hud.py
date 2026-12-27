@@ -7,7 +7,6 @@ the original crop/size settings. No adapters are installed in vehicle processes.
 import base64
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -19,6 +18,7 @@ from openpilot.tools.jetson.snapshot import (SERVICES, PARAMS, MEMORY_PARAMS, re
                                              MIN_TRUSTED_WALL_EPOCH, MAX_TRUSTED_WALL_EPOCH)
 from openpilot.tools.jetson.state import RUNTIME, atomic_json, finite, read_fresh
 from openpilot.tools.jetson import hud_events
+from openpilot.tools.jetson.hud_encoder import waiting_frame
 from openpilot.tools.jetson.hud_pipeline_trace import HUD_TRACE
 
 
@@ -59,34 +59,6 @@ def hud_clock_text(value=None, *, monotonic_now=None):
   if not 0 <= age < .5:
     return '--:--:--'
   return datetime.fromtimestamp(epoch + age, tz=KST).strftime('%H:%M:%S')
-
-
-@lru_cache(maxsize=8)
-def waiting_frame(width, height, portrait, flip_x=False, offline=False):
-  """No cached vehicle pixels, camera, navigation or speed on an expired input."""
-  from PIL import Image, ImageDraw, ImageFont
-  w, h = (height, width) if portrait else (width, height)
-  frame = Image.new('RGBA', (w, h), (36, 49, 61, 255))
-  draw = ImageDraw.Draw(frame)
-  font_path = Path(__file__).resolve().parents[2] / 'selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf'
-  try:
-    font = ImageFont.truetype(str(font_path), max(8, min(h // 4, w // 15)))
-    label = '차량 연결 끊김' if offline else '차량 데이터 대기'
-  except OSError:
-    # A missing font must not crash the renderer during a short input gap.
-    font = ImageFont.load_default()
-    label = 'HUD OFFLINE' if offline else 'HUD WAIT'
-  draw.rectangle((0, h // 2, w - 1, h - 1), fill=(49, 65, 79))
-  draw.line((0, h // 2, w - 1, h // 2), fill=(112, 138, 153), width=max(1, h // 120))
-  draw.text((w // 2, h // 3), label,
-            fill=(255, 190, 100), font=font, anchor='mm')
-  draw.text((w // 2, h * 3 // 4), '—', fill=(210, 220, 226), font=font, anchor='mm')
-  if flip_x:
-    frame = frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-  if portrait:
-    frame = frame.transpose(Image.Transpose.ROTATE_270)
-  # Match the renderer's landscape mirror before portrait upload.
-  return frame.tobytes()
 
 
 def guarded_capture(capture, source_for_frame=None, startup=None):
@@ -715,7 +687,8 @@ def _main():
       def run():
         return run_owned_session(lambda: cluster.main(exit_on_error=False), panel_owner)
     else:
-      run = lambda: cluster.main(exit_on_error=False)
+      def run():
+        return cluster.main(exit_on_error=False)
     # GC counters are written by a separate daemon thread and never by HUD draw.
     # This does not modify the cluster's existing GC freeze/restore policy.
     try:
@@ -744,7 +717,7 @@ def main():
     hud_events.record(stage, error, reason, service=not child)
     try:
       atomic_json(RUNTIME / 'hud-exit.json', {'updated': time.monotonic(), 'pid': os.getpid(),
-                  'reason': reason, 'stage': stage, 'error_time_unix': time.time(),
+                  'reason': reason, 'stage': stage, 'error_time_unix': time.time(),  # noqa: TID251 - Unix event timestamp, not an interval
                   'error_type': type(error).__name__})
     except OSError:
       pass

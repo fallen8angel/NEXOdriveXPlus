@@ -164,7 +164,7 @@ def test_pump_charges_work_without_catch_up(monkeypatch):
   assert delays == pytest.approx([.014, .005, .02])
 
 
-@pytest.mark.parametrize('mode', ['all', 'signed', 'late', 'preparation', 'nan'])
+@pytest.mark.parametrize('mode', ['all', 'signed', 'late', 'preparation', 'nan', 'first_preparation', 'clock_reversal'])
 def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
   np = pytest.importorskip('numpy')
   now, calls = [0], [0]
@@ -172,7 +172,11 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
     now[0] += round(s*1e9)
   def sequence(contract, spec, step, *, original):
     assert not original
+    if not calls[0] and mode == 'first_preparation':
+      now[0] += 50_000_000
     for i in range(148):
+      if calls[0] == 1 and mode == 'clock_reversal':
+        now[0] += 60_000_000
       if calls[0] == 149 and mode == 'preparation':
         now[0] += 100_000_000
       step('static' if i < 8 else 'recurrent', i)
@@ -181,6 +185,8 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
     assert i == calls[0] % 148
     calls[0] += 1
     now[0] += 50_000_000 if mode == 'late' and calls[0] == 149 else 12_000_000
+    if mode == 'clock_reversal' and calls[0] == 2:
+      now[0] -= 12_000_001
     value = np.zeros((1, 2576), np.float16)
     if calls[0] == 150 and mode in ('signed', 'nan'):
       value[0, 1064] = -0. if mode == 'signed' else np.nan
@@ -202,6 +208,8 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
     assert calls[0] == 9001 and now[0] == 450_012_000_000
     assert not fe.paced_passed({**report, 'late': False})
     assert not fe.paced_passed({**report, 'outputs': {**report['outputs'], 'frames': 9000}})
+  if mode in ('first_preparation', 'clock_reversal'):
+    assert report['late'] == 1 and calls[0] == (0 if mode == 'first_preparation' else 2)
   if mode in ('late', 'preparation'):
     assert report['late'] == 1 and calls[0] == 149
 

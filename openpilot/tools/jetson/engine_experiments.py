@@ -82,6 +82,44 @@ def fp32_compute(model):
 
 
 @contextmanager
+def _parser_hook(fe, patch_file):
+  """Bind only the pinned builder's local patch_file import in this disposable process."""
+  import importlib.util
+  import sys
+  from openpilot.tools.jetson import onnx_inputs
+
+  name = 'jetlink.onnx_patch'
+  if not fe or name in sys.modules:
+    from jetlink import onnx_patch
+    onnx_inputs.verify_patch_source(onnx_patch.__file__)
+    original = onnx_patch.patch_file
+    onnx_patch.patch_file = patch_file
+    try:
+      yield
+    finally:
+      onnx_patch.patch_file = original
+    return
+
+  # The FE model was already adapted and checked in the CPU child. Verify the
+  # vendor source, but avoid importing its ONNX converter again alongside TRT.
+  import jetlink
+  spec = importlib.util.find_spec(name)
+  if spec is None or not spec.origin or 'onnx_patch' in vars(jetlink):
+    raise ValueError('Expected a clean, pinned Jetlink import')
+  onnx_inputs.verify_patch_source(spec.origin)
+  adapter = importlib.util.module_from_spec(spec)
+  adapter.patch_file = patch_file
+  if sys.modules.setdefault(name, adapter) is not adapter:
+    raise RuntimeError('Unexpected concurrent Jetlink import')
+  try:
+    yield
+  finally:
+    if sys.modules.get(name) is not adapter:
+      raise RuntimeError('FE parser adapter replaced during build')
+    del sys.modules[name]
+
+
+@contextmanager
 def checked_parser_input(trial):
   """Stage a verified, already-adapted export for one isolated build.
 
@@ -89,13 +127,8 @@ def checked_parser_input(trial):
   passed it, or are exact extracted regions; never adapt them twice.
   """
   import os
-  from jetlink import onnx_patch
   from openpilot.tools.jetson import fe_gelu
   from openpilot.tools.jetson.prepare_engine import digest
-  from openpilot.tools.jetson.onnx_inputs import PINNED_PATCH_SHA256
-  if hashlib.sha256(Path(onnx_patch.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest() != PINNED_PATCH_SHA256:
-    raise ValueError('Experiments require the pinned ONNX patch module')
-  original = onnx_patch.patch_file
   linked = None
 
   def release_link():
@@ -120,11 +153,8 @@ def checked_parser_input(trial):
       linked = Path(destination)
     else:
       shutil.copyfile(source, destination)
-  onnx_patch.patch_file = copy_checked
-  try:
+  with _parser_hook(trial['name'] == fe_gelu.TRIAL, copy_checked):
     yield release_link
-  finally:
-    onnx_patch.patch_file = original
 
 
 def interfaces(model):
@@ -335,7 +365,6 @@ def compare_outputs(observed, expected):
 
 def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_reference=None, workspace=None, fe_reference=None):
   import numpy as np
-  import onnx
   from openpilot.tools.jetson.onnx_contract import benchmark_engine, validate_outputs
   from openpilot.tools.jetson.trt_diagnostics import instrument_builder, MODEL_SHA
   from openpilot.tools.jetson.trt_observation import verify_cleanup
@@ -408,8 +437,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('Experimental TensorRT tensor names differ from ONNX')
       for name, binding in bindings.items():
         item = expected_io[side][name]
-        if (list(binding.shape) != item['shape']
-            or np.dtype(binding.dtype) != np.dtype(onnx.helper.tensor_dtype_to_np_dtype(getattr(onnx.TensorProto, item['dtype'])))):
+        if trial['name'] == fe_gelu.TRIAL:
+          if item['dtype'] != 'FLOAT16':
+            raise ValueError('FE export requires FP16 input and output tensors')
+          dtype = np.float16
+        else:
+          import onnx
+          dtype = onnx.helper.tensor_dtype_to_np_dtype(getattr(onnx.TensorProto, item['dtype']))
+        if list(binding.shape) != item['shape'] or np.dtype(binding.dtype) != np.dtype(dtype):
           raise ValueError('Experimental TensorRT shape/dtype differs from ONNX')
     if trial['name'] == fe_gelu.TRIAL:
       from openpilot.tools.jetson.nexo_n16_candidate_strong_precision import inspect_bindings
@@ -550,14 +585,14 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     import platform
     from jetlink.server.backends.trt import build, engine
     from openpilot.tools.jetson.trt_observation import engine_class
-    from openpilot.tools.jetson.onnx_inputs import install_carrot_patch
     runtime_preflight(json.loads((release / 'NEXO_RUNTIME.json').read_text()), sys.version_info[:2], platform.machine(), trt.__version__)
     result.update(trt_version=trt.__version__, device=build.device_tag(),
                   l4t_release=Path('/etc/nv_tegra_release').read_text()[:240])
     if digest(release / MODEL) != MODEL_SHA:
       raise ValueError('Experimental worker requires the original NEXO model')
-    install_carrot_patch()
     if selected_trial != fe_gelu.TRIAL:
+      from openpilot.tools.jetson.onnx_inputs import install_carrot_patch
+      install_carrot_patch()
       trials = export_trials(release / MODEL, stage / 'models')
     checked = engine_class(engine, checked_graph_release=selected_trial == fe_gelu.TRIAL)
     baseline = None

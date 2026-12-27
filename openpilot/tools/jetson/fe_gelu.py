@@ -402,7 +402,7 @@ def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, ob
   if contract['sha256'] != MODEL_SHA or spec.sha256 != MODEL_SHA or len(outputs) != 8 + FRAMES:
     raise ValueError('Incomplete FE baseline')
   result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_gap_ns=0)
-  start = previous = None
+  previous = None
   panel = []
   count = 0
 
@@ -410,12 +410,10 @@ def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, ob
     pass
 
   def step(group, feeds):
-    nonlocal start, previous, count
+    nonlocal previous, count
     label, data = outputs[count % len(outputs)]
     if label != group:
       raise ValueError('FE frame order changed')
-    if start is None:
-      start = clock()
     # One bounded status read per second in the worker, counted against the
     # same budget as queue preparation. The safety supervisor never waits for it.
     if observe is not None and count % 20 == 0:
@@ -425,7 +423,8 @@ def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, ob
     now = clock()
     if now < slot:
       sleep((slot - now) / 1e9)
-    if not slot <= clock() < slot + PERIOD_NS:
+    dispatched = clock()
+    if not slot <= dispatched < slot + PERIOD_NS:
       result['late'] += 1
       raise Finished
     actual = run(feeds)
@@ -437,11 +436,13 @@ def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, ob
     if previous is not None:
       result['max_gap_ns'] = max(result['max_gap_ns'], end - previous)
     previous = end
-    result['late'] += int(not 0 < end - slot < PERIOD_NS)
+    result['late'] += int(not dispatched < end < slot + PERIOD_NS)
     if count == PACED_FRAMES or result['late'] or result['outputs']['different_values']:
       raise Finished
     return actual['outputs']
 
+  # Include first-frame input generation in the same 50 ms budget as subsequent slots.
+  start = clock()
   try:
     # Recreate queues and RNG at each 148-frame boundary, just as the baseline did.
     for _ in range((PACED_FRAMES + len(outputs) - 1) // len(outputs)):
@@ -478,10 +479,14 @@ def paced_passed(result):
 
 
 def accepted(report, require_timing=False, *, require_gpu=False):
+  import re
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   if (not isinstance(report, dict) or report.get('source_sha256') != MODEL_SHA or report.get('candidate_sha256') != CANDIDATE
       or report.get('bit_exact') is not True or report.get('vehicle_approved') is not False
       or report.get('production_cache_published') is not False or report.get('synthetic') is not True):
+    return False
+  digest = report.get('reference_outputs_sha256')
+  if not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest) or report.get('candidate_outputs_sha256') != digest:
     return False
   ref = report.get('reference')
   if (not isinstance(ref, dict) or ref.get('backend') != 'onnxruntime' or ref.get('provider') != 'CPUExecutionProvider'
