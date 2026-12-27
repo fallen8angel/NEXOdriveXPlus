@@ -73,10 +73,15 @@ class StartupAnimation:
       self.finished = True
     self.cycle = self.started = None
     self.cached = self.cached_key = None
+    # Before the first claim a temporary gap can still be followed by startup.
+    # Once finished, the long-lived HUD must not retain the decoded GIF via Future.
+    if self.finished and self.future is not None:
+      self.future = None
+      self.pool.shutdown(wait=False, cancel_futures=True)
 
   def close(self):
+    self.finished = True
     self.cancel()
-    self.pool.shutdown(wait=False, cancel_futures=True)
 
   def compose(self, frame, source, current, *, portrait=False, flip_x=False):
     if self.finished:
@@ -90,6 +95,7 @@ class StartupAnimation:
       if not self.cycle:
         self.finished = True
         if not self.claim_cycle(self.boot()):
+          self.close()
           print('HUD startup: duplicate boot claim', flush=True)
           return frame
         self.finished = False

@@ -40,7 +40,8 @@ def test_one_trim_after_loading_assets_only(monkeypatch, fault):
   assert ('start_trim_before_kb' in hud.RENDER_TIMING) == (fault == 'ok')
 
 
-@pytest.mark.parametrize('change', ['none', 'truncated', 'extra', 'digest', 'source', 'candidate', 'frame_skip', 'short_header', 'link', 'failed'])
+@pytest.mark.parametrize('change', ['none', 'truncated', 'extra', 'digest', 'source', 'candidate', 'frame_skip', 'short_header', 'link', 'failed',
+                                    'sidecar', 'no_load', 'wrong_version'])
 def test_private_cpu_record(monkeypatch, tmp_path, change):
   original = tmp_path/'original'
   original.write_bytes(b'original')
@@ -56,6 +57,10 @@ def test_private_cpu_record(monkeypatch, tmp_path, change):
   record = dict(trial=dict(name=fe.TRIAL, onnx=str(path), source=str(original), sha256=fe.CANDIDATE),
                 spec=dict(sha256=fe_bench.MODEL, frame_skip=4), contract=dict(sha256=fe_bench.MODEL),
                 reference=cpu['reference'], cpu_replay=cpu)
+  sidecar = change in ('sidecar', 'no_load', 'wrong_version')
+  if sidecar:
+    record['ort_sidecar_loaded'] = change != 'no_load'
+    cpu['reference']['version'] = '1.23.2' if change != 'wrong_version' else '1.22.2'
   if change == 'truncated':
     body = body[:-1]
   elif change == 'extra':
@@ -74,13 +79,14 @@ def test_private_cpu_record(monkeypatch, tmp_path, change):
     record['failed'] = True
   stream = io.BytesIO(json.dumps(record).encode() + (b'' if change == 'short_header' else b'\n') + body)
   report = {}
-  if change == 'none':
-    trial, baseline = fe._consume_cpu(stream, original, tmp_path, report)
+  if change in ('none', 'sidecar'):
+    trial, baseline = fe._consume_cpu(stream, original, tmp_path, report, sidecar=sidecar)
+    assert report.get('ort_sidecar_loaded', False) is sidecar
     assert trial == record['trial'] and report['cpu_replay'] == cpu
     assert len(baseline[3]) == 148 and baseline[3][7][0] == 'static' and baseline[3][8][0] == 'recurrent'
   else:
     with pytest.raises(ValueError):
-      fe._consume_cpu(stream, original, tmp_path, report)
+      fe._consume_cpu(stream, original, tmp_path, report, sidecar=sidecar)
 
 
 @pytest.mark.parametrize('change', ['slow', 'no_plan', 'no_link', 'oom', 'missing_handoff', 'workspace', 'raw', 'cleanup', 'passed'])

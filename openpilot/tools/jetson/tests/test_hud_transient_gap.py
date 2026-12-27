@@ -87,7 +87,7 @@ def test_partial_expiry_closes_but_unsent_expiry_drops_and_retains_connection():
     with tcp_pair() as (original, peer):
       original.sock = DelayedSocket(original.sock, 1, partial=partial)
       now = [time.monotonic()]
-      tx = hud_tx.HudTx(original, lambda: now[0])
+      tx = hud_tx.HudTx(original, lambda now=now: now[0])
       tx.send(Msg.HUD, 1, [packet()])
       tx.pump()
       now[0] += .31
@@ -139,6 +139,41 @@ def test_waiting_screen_preserves_both_mirror_modes():
   normal = Image.frombytes('RGBA', (80, 320), hud.waiting_frame(80, 320, True, False))
   mirrored = Image.frombytes('RGBA', (80, 320), hud.waiting_frame(80, 320, True, True))
   assert normal.transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes() == mirrored.tobytes()
+
+
+def test_encoder_prime_reuses_neutral_waiting_pixels_but_not_disconnection_warning(monkeypatch):
+  from openpilot.tools.jetson.hud_encoder import pipeline_class
+  sent = []
+  class Encoder:
+    def check_error(self):
+      pass
+    def submit_rgba(self, pixels, width, height):
+      sent.append(pixels)
+
+  @contextmanager
+  def capture(**kwargs):
+    yield b'ignored', 80, 320
+
+  timing = dict(display_mode='vehicle', portrait_upload=True, flip_x=True)
+  link = {'state': 'connected'}
+  monkeypatch.setattr(hud, 'RENDER_TIMING', timing)
+  monkeypatch.setattr(hud, 'read_fresh', lambda *_: link)
+  monkeypatch.setattr(hud, 'atomic_json', lambda *_: None)
+  monkeypatch.setattr(hud, 'HUD_TRACE', SimpleNamespace(input=lambda *a, **kw: None))
+  render = hud.guarded_capture(capture, lambda: None)
+  hud.waiting_frame.cache_clear()
+  try:
+    pipeline_class(Encoder, timing)().submit_rgba(b'vehicle', 80, 320)
+    with render(portrait_upload=True, flip_x=True) as (waiting, _, _):
+      assert len(sent) == 2 and sent[1] == b'vehicle'
+      assert sent[0] is waiting
+      assert hud.waiting_frame.cache_info().currsize == 1
+    link['state'] = 'retrying'
+    with render(portrait_upload=True, flip_x=True) as (warning, _, _):
+      assert warning != waiting
+      assert hud.waiting_frame.cache_info().currsize == 2
+  finally:
+    hud.waiting_frame.cache_clear()
 
 
 def test_encoder_backlog_skips_unsubmitted_input_without_shifting_metadata():
@@ -310,7 +345,7 @@ def test_camera_tx_and_host_receipt_only_after_completed_hud_packet(tmp_path, mo
 
 
 def test_waiting_font_failure_uses_ascii_safe_fallback(monkeypatch):
-  from PIL import Image, ImageFont
+  from PIL import ImageFont
   from openpilot.tools.jetson import hud
   hud.waiting_frame.cache_clear()
   original_truetype = ImageFont.truetype
@@ -520,7 +555,8 @@ def test_send_session_suspends_optional_data_during_delayed_state(tmp_path, monk
   from openpilot.tools.jetson.transport.base import LinkTimeout
   with tcp_pair() as (original, peer):
     now = [100.]
-    clock = lambda: now[0]
+    def clock():
+      return now[0]
     sequence = iter(range(1, 1000))
     tx = hud_tx.HudTx(original, clock)
     client = SimpleNamespace(t=tx, _next_seq=lambda: next(sequence),
@@ -556,7 +592,7 @@ def test_send_session_suspends_optional_data_during_delayed_state(tmp_path, monk
     assert all(s['snapshot_file_mono'] is None for s in paused)
     assert not statuses[-1]['state_optional_paused']
     assert statuses[-1]['state_optional_pause_count'] == 1
-    assert max(b - a for a, b in zip(calls, calls[1:])) > .1
+    assert max(b - a for a, b in zip(calls, calls[1:], strict=False)) > .1
     assert original.sock.fileno() >= 0
 
 

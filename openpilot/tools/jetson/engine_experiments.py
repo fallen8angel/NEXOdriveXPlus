@@ -462,7 +462,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   return row, outputs
 
 
-def worker(root, release, stage, samples=100, selected_trial=None, *, paced=False):
+def worker(root, release, stage, samples=100, selected_trial=None, *, paced=False, fe_sidecar=False):
   """The parent's existing Offroad/timeout/configuration guards cover every trial."""
   import os
   import sys
@@ -482,7 +482,7 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     fe_reference = None
     if selected_trial == fe_gelu.TRIAL:
       result['current_trial'] = selected_trial
-      trial, fe_reference = fe_gelu.isolated_comparison(release / MODEL, stage / 'models', result)
+      trial, fe_reference = fe_gelu.isolated_comparison(release / MODEL, stage / 'models', result, sidecar=fe_sidecar)
       trials = [dict(trial, paced=paced, optimization_level=1)]
       store(report, result)
     import tensorrt as trt

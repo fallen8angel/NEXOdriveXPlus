@@ -97,7 +97,8 @@ def pipeline_class(original, timing):
           self._hud_frames.append({'prime': True})
         self._hud_frames.append(frame)
       if prime:
-        super().submit_rgba(waiting_frame(*layout), width, height)
+        # Match guarded_capture's cache key so priming and a later input gap share one neutral frame.
+        super().submit_rgba(waiting_frame(*layout, offline=False), width, height)
         self._layout = layout
       return super().submit_rgba(rgba, width, height)
 

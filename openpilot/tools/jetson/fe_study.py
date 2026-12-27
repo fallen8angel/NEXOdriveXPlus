@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-from openpilot.tools.jetson import fe_gelu, prepare_engine, ssh_preflight
+from openpilot.tools.jetson import fe_gelu, fe_ort, prepare_engine, ssh_preflight
 from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 ROOT = prepare_engine.ROOT
@@ -86,7 +86,7 @@ def reverse(port=None):
   return value
 
 
-def worker(parent, release, stage, paced=False):
+def worker(parent, release, stage, paced=False, sidecar=False):
   from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor
   supervisor.child_session(parent)
   os.nice(5)
@@ -97,7 +97,7 @@ def worker(parent, release, stage, paced=False):
     os.dup2(sink.fileno(), 2)
   os.environ.update(CUDA_CACHE_DISABLE='1', TMPDIR=str(stage), CUDA_MODULE_LOADING='LAZY')
   tempfile.tempdir = str(stage)
-  engine_experiments.worker(ROOT, release, stage, 20, fe_gelu.TRIAL, paced=paced)
+  engine_experiments.worker(ROOT, release, stage, 20, fe_gelu.TRIAL, paced=paced, fe_sidecar=sidecar)
 
 
 def verdict(result, *, paced=False):
@@ -186,7 +186,7 @@ def verdict(result, *, paced=False):
   return answer
 
 
-def supervise(root, release, config, cache, lock, supervisor, *, paced=False):
+def supervise(root, release, config, cache, lock, supervisor, *, paced=False, sidecar=False):
   # Same fork-before-refresh ordering as the existing level5 watchdog.
   require(len(os.listdir('/proc/self/task')) == 1 and 'tensorrt' not in sys.modules, 'SUPERVISOR_NOT_CLEAN')
   port = reverse()
@@ -208,7 +208,7 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False):
     return shutil.disk_usage(cache).free >= supervisor.DISK_FLOOR
   with tempfile.TemporaryDirectory(prefix='nexo-fe-private-', dir=cache) as scratch:
     stage = Path(scratch)
-    child = multiprocessing.get_context('fork').Process(target=worker, args=(os.getpid(), release, stage, paced))
+    child = multiprocessing.get_context('fork').Process(target=worker, args=(os.getpid(), release, stage, paced, sidecar))
     try:
       stats = supervisor.supervise(child, check, supervisor.available, disk, MODEL_SHA, fe_gelu.TRIAL, timeout=960)
       require(check() and stats.get('guard_passed') is True, 'WATCHDOG_LOST')
@@ -216,7 +216,15 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False):
       require(lease.close() and not lease.failure, 'WATCHDOG_CLOSE')
     require(reverse(port) == port and still_current(root, release, config, lock), 'FINAL_GUARD')
     check_runtime(root, release, json.loads(config))
-    result = verdict(json.loads((stage/'result.json').read_text()), paced=paced)
+    record = json.loads((stage/'result.json').read_text())
+    result = verdict(record, paced=paced)
+    if sidecar:
+      cpu = record.get('cpu_replay')
+      result['ort_sidecar_loaded'] = (record.get('ort_sidecar_loaded') is True and fe_gelu.accepted(cpu)
+                                      and cpu['reference'].get('version') == fe_ort.VERSION)
+      if not result['ort_sidecar_loaded'] and 'cpu_replay' not in record:
+        result['reason'] = 'ORT_OR_CPU_PREPARATION'
+      require(not result['synthetic_passed'] or result['ort_sidecar_loaded'], 'ORT_LOAD_UNVERIFIED')
     result['min_ram_mib'] = stats['minimum_available_bytes'] >> 20
     return result
 
@@ -334,7 +342,8 @@ def service_memory(base=Path('/sys/fs/cgroup')):
   result = {}
   unified = (base/'cgroup.controllers').is_file()
   parent = (base if unified else base/'memory')/'system.slice'
-  for unit in ('carrot-jetlink', 'carrot-jetlink-hud', 'nexo-jetlink-server', 'nexo-jetson-hud', 'nexo-jetson-host'):
+  for unit in ('carrot-jetlink', 'carrot-jetlink-hud', 'carrot-jetlink-boot-display', 'carrot-jetlink-xorg',
+               'nexo-jetlink-server', 'nexo-jetson-hud', 'nexo-jetson-host'):
     try:
       with (parent/(unit+'.service')/'memory.stat').open('rb') as src:
         data = src.read(16385)
@@ -353,6 +362,60 @@ def service_memory(base=Path('/sys/fs/cgroup')):
   return result
 
 
+def hud_memory(current, base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
+  """One bounded rollup per known HUD process. Omit ambiguous or inaccessible observations."""
+  from openpilot.tools.jetson.comma_research_audit import pss_snapshot
+  parent = base if (base/'cgroup.controllers').is_file() else base/'memory'
+  group = parent/'system.slice/carrot-jetlink-hud.service/cgroup.procs'
+  def members():
+    with group.open('rb') as source:
+      raw = source.read(257)
+    pids = raw.split()
+    if len(raw) > 256 or len(pids) > 12 or any(not re.fullmatch(rb'[1-9][0-9]{0,8}', pid) for pid in pids):
+      return ()
+    return tuple(sorted(set(pids)))
+  result = {}
+  try:
+    pids = members()
+    for pid in pids:
+      require(current(), 'INSTALL_OR_LINK')
+      path = proc/pid.decode('ascii')
+      with (path/'cmdline').open('rb') as source:
+        args = source.read(4097)
+      if not args or len(args) > 4096:
+        continue
+      argv = args.split(b'\0')
+      if argv[0].rsplit(b'/', 1)[-1] == b'ffmpeg':
+        role = 'encoder'
+      elif argv[:2] == [b'/opt/carrot-jetlink/venv/bin/python', b'/opt/carrot-jetlink/current/tools/jetlink/hud.py']:
+        role = 'supervisor'
+      elif argv[1:3] == [b'-m', b'openpilot.tools.jetson.hud']:
+        role = 'renderer' if b'--renderer-child' in argv else 'supervisor'
+      else:
+        continue
+      row = pss_snapshot(int(pid), proc)
+      if row.get('available'):
+        result.setdefault(role, []).append({key: row[key+'_bytes'] >> 10 for key in ('Pss', 'Pss_Anon', 'Private_Dirty')
+                                            if key+'_bytes' in row})
+    if members() == pids:
+      return {key: rows[0] for key, rows in result.items() if len(rows) == 1}
+  except OSError:
+    pass
+  return {}
+
+
+def verify_ort(cache, current, report):
+  from openpilot.tools.jetson import nexo_n16_partition_cpu_parity as parity
+  directory = parity.ORT_VALIDATION_CACHE
+  require(directory == cache/'nexo-ort-validation-deps', 'ORT_LOCATIONS')
+  def guard():
+    require(current(), 'INSTALL_OR_LINK')
+  state, matched = fe_ort.verify(directory, guard)
+  report['ort_validation'] = dict(state=state, matched=matched)
+  guard()
+  return state == 'match' and matched == len(fe_ort.FILES)
+
+
 def parked_resources(supervisor, current, cache, report):
   """Short diagnostic only. No build admission or substitute for wait_for_headroom."""
   from openpilot.tools.jetson import comma_research_audit, nexo_n16_partition_cpu_parity as parity
@@ -362,6 +425,7 @@ def parked_resources(supervisor, current, cache, report):
   require(candidates == (cache/'nexo-n16-cpu-ort', cache/'nexo-ort-validation-deps'), 'ORT_LOCATIONS')
   report['ort_files'] = {p.name: ort_files(p) for p in candidates}
   report['services_kib'] = service_memory()
+  report['hud_kib'] = hud_memory(current)
   pss = comma_research_audit.pss_snapshot(os.getpid()).get('Pss_bytes')
   if type(pss) is int and pss > 0:
     report['probe_pss_kib'] = pss >> 10
@@ -378,6 +442,9 @@ def parked_resources(supervisor, current, cache, report):
   report.update(available_kib=samples, free_mib=shutil.disk_usage(cache).free >> 20,
                 memory_kib={k: v >> 10 for k, v in row.items() if type(v) is int and v >= 0})
   require(current(), 'INSTALL_OR_LINK')
+  # Collect RAM before the read-only hash pass to avoid counting its file cache as baseline.
+  if report['reverse_code'] == 'SSH_VERIFIED':
+    verify_ort(cache, current, report)
   report['phase'] = 'resource_snapshot'
 
 
@@ -420,8 +487,13 @@ def parked_observation(report, *, resources=False):
   require(result['status'] == 'entry_headroom_observed', result['status'])
   require(report['ram_mib'] >= report['required_mib'], 'RAM_RESERVE')
   require(report['free_mib'] >= report['required_free_mib'], 'DATA_SPACE')
-  require(not missing, 'MISSING_PACKAGES')
   require(report['reverse_code'] == 'SSH_VERIFIED', 'REVERSE_SSH_FAILED')
+  if missing == ['onnxruntime']:
+    require(verify_ort(cache, current, report), 'ORT_VALIDATION_FILES')
+    report['ram_mib'] = supervisor.available() >> 20
+    require(report['ram_mib'] >= report['required_mib'], 'RAM_RESERVE')
+  else:
+    require(not missing, 'MISSING_PACKAGES')
   require(current(), 'INSTALL_OR_LINK')
   report['phase'] = 'parked_observed'
 
@@ -449,7 +521,14 @@ def study(root, run, report, *, wait_memory=False, paced=False):
   report.update(phase='resource_check', reverse_offroad=True)
   if not run:
     report['host_boot'] = host_boot()
-  require(not missing, 'MISSING_PACKAGES')
+  sidecar = missing == ['onnxruntime']
+  if sidecar:
+    require(verify_ort(cache, lambda: still_current(root, release, config), report), 'ORT_VALIDATION_FILES')
+    require(reverse(port) == port, 'OFFROAD_DENIED')
+    report.update(missing=[], default_ort_missing=True, ram_mib=supervisor.available() >> 20,
+                  free_mib=shutil.disk_usage(cache).free >> 20)
+  else:
+    require(not missing, 'MISSING_PACKAGES')
   if wait_memory:
     inspect_memory(supervisor, lambda: still_current(root, release, config), cache, port, report)
   require(report['ram_mib'] >= report['required_mib'], 'RAM_RESERVE')
@@ -473,7 +552,7 @@ def study(root, run, report, *, wait_memory=False, paced=False):
       report.update(phase='preflight_only', lock_present=True)
       return
     report['phase'] = 'synthetic'
-    result = supervise(root, release, config, cache, lock, supervisor, paced=paced)
+    result = supervise(root, release, config, cache, lock, supervisor, paced=paced, sidecar=sidecar)
     require(still_current(root, release, config, lock), 'FINAL_GUARD')
     report.update(result, phase='complete')
 

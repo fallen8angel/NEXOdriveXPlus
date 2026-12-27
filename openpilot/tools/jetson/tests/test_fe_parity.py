@@ -41,7 +41,20 @@ def test_original_and_parser_pins(tmp_path):
   path = Path(__file__).resolve().parents[3] / 'selfdrive/modeld/models/driving_supercombo.onnx'
   trial = fe.export(path, tmp_path / 'models')
   assert trial['full_model'] and not trial['fp16_flag'] and trial['strict_fp32']
-  assert trial['sha256'] == fe.CANDIDATE
+  assert trial['sha256'] == fe.CANDIDATE and trial['arithmetic_rewrite'] is False
+  import onnx
+  from openpilot.tools.jetson.onnx_inputs import head_plan
+  original = onnx.load(str(path))
+  _, _, casts = head_plan(original)
+  candidate = onnx.load(trial['onnx'])
+  for index, (before, after) in enumerate(zip(original.graph.node, candidate.graph.node, strict=True)):
+    if index in casts:
+      assert before.op_type == 'Cast' and after.op_type == 'Identity'
+      assert before.input == after.input and before.output == after.output
+    else:
+      assert before == after
+  assert original.graph.initializer == candidate.graph.initializer
+  assert original.graph.output == candidate.graph.output
   Path(trial['onnx']).write_bytes(b'x')
   with pytest.raises(ValueError, match='changed'):
     fe.cpu_check(trial)

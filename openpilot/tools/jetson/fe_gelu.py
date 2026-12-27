@@ -8,58 +8,32 @@ import tempfile
 import time
 
 TRIAL = 'fe_gelu_replay'
-CANDIDATE = '259b210e6baeb571bba1c4ae624ca4e9ecfa515ee33cfb3228040ad78b78562d'
+CANDIDATE = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
 FRAMES = 140
 
 
 def export(source, directory):
-  """Preserve the FP32 operation order observed in the unfused ORT 1.23.2 CPU reference."""
-  import numpy as np
+  """Keep the native FE Conv/GELU and all arithmetic intact on both ARM and x86."""
   import onnx
-  from onnx import helper, numpy_helper
   from openpilot.tools.jetson import onnx_inputs
   from openpilot.tools.jetson.engine_experiments import interfaces
-  from openpilot.tools.jetson.trt_conv_gelu_experiment import GELU, make_candidate
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   from openpilot.tools.jetson.prepare_engine import digest
   if digest(source) != MODEL_SHA:
     raise ValueError('Expected the original FE model')
   directory.mkdir(exist_ok=False)
-  island = directory / 'island.onnx'
-  make_candidate(source, island)
-  model = onnx_inputs.adapt(onnx.load(island))
-  # Created in this trial's exclusive directory. No other trial uses this intermediate.
-  island.unlink()
-  # Drop the adapter's discarded graph before ONNX serializes the final model.
-  if platform.system() == 'Linux':
-    release_unused()
-  graph = model.graph
-  (index, node), = [(i, n) for i, n in enumerate(graph.node) if n.name == GELU]
-  if node.op_type != 'Gelu' or {a.name: helper.get_attribute_value(a) for a in node.attribute} != {'approximate': b'tanh'}:
-    raise ValueError('Unexpected FE GELU')
-  x, = node.input
-  y, = node.output
-  prefix = 'offline_probe/'
-  for suffix, value in [('c1', .5), ('c3', 3.), ('c5', .044715), ('c8', 2 / np.pi), ('c12', 1.)]:
-    graph.initializer.append(numpy_helper.from_array(np.asarray(value, np.float32), name=prefix + suffix))
-  # Pow(x,3) and sqrt(float32(2/pi)) deliberately keep intermediate rounding.
-  operations = [('Mul', [prefix + 'c1', x]), ('Pow', [x, prefix + 'c3']), ('Mul', [prefix + 'c5', prefix + '1']),
-                ('Sum', [x, prefix + '2']), ('Sqrt', [prefix + 'c8']), ('Mul', [prefix + '4', prefix + '3']),
-                ('Tanh', [prefix + '5']), ('Sum', [prefix + 'c12', prefix + '6']), ('Mul', [prefix + '0', prefix + '7'])]
-  del graph.node[index]
-  for i, (op, inputs) in enumerate(operations):
-    name = prefix + str(i)
-    graph.node.insert(index + i, helper.make_node(op, inputs, [y if i == len(operations) - 1 else name], name=name))
-  # Check the actual staged file after releasing the protobuf graph (same pattern as N16).
+  # The former explicit FP32 island passed x86 CPU replay but diverged on AArch64.
+  # Use only the reviewed image adapter. It checks all 256 UINT8 values before export.
+  model = onnx_inputs.adapt(onnx.load(str(source), load_external_data=False))
   interface = interfaces(model)
   path = directory / (TRIAL + '.onnx')
   onnx.save(model, path)
-  del graph, model
-  if digest(path) != CANDIDATE:
+  del model
+  if digest(path) != CANDIDATE or digest(source) != MODEL_SHA:
     raise ValueError('Unrecognized FE parser bytes')
   onnx.checker.check_model(str(path), full_check=True)
   return dict(name=TRIAL, onnx=str(path), sha256=CANDIDATE, source=str(source), fp16_flag=False, strict_fp32=True,
-              interface=interface, full_model=True, arithmetic_rewrite=True)
+              interface=interface, full_model=True, arithmetic_rewrite=False)
 
 
 def release_unused():
@@ -100,11 +74,19 @@ def prepare_comparison(source, directory, result):
   return trial, baseline
 
 
-def _cpu_payload(stream, source, directory):
+def _cpu_payload(stream, source, directory, *, sidecar=False):
   """Anonymous, bounded handoff. Never pickle objects, inputs or ORT sessions."""
   evidence = {}
   try:
-    trial, (contract, spec, reference_info, outputs) = prepare_comparison(source, directory, evidence)
+    if sidecar:
+      from openpilot.tools.jetson import fe_ort
+      with fe_ort.cpu_package(directory.parent):
+        trial, (contract, spec, reference_info, outputs) = prepare_comparison(source, directory, evidence)
+        if reference_info.get('version') != fe_ort.VERSION:
+          raise ValueError('Unexpected CPU package version')
+        evidence['ort_sidecar_loaded'] = True
+    else:
+      trial, (contract, spec, reference_info, outputs) = prepare_comparison(source, directory, evidence)
   except Exception:
     # Keep CPU mismatches available to the supervisor without exception text or filenames.
     stream.write(json.dumps({'failed': True, **evidence}, allow_nan=False).encode() + b'\n')
@@ -117,7 +99,7 @@ def _cpu_payload(stream, source, directory):
     stream.write(data)
 
 
-def _consume_cpu(stream, source, directory, result):
+def _consume_cpu(stream, source, directory, result, *, sidecar=False):
   stream.seek(0)
   header = stream.readline(128 << 10)
   if not header.endswith(b'\n'):
@@ -127,6 +109,11 @@ def _consume_cpu(stream, source, directory, result):
   cpu = record.get('cpu_replay')
   if record.get('failed') or not accepted(cpu):
     raise ValueError('FE CPU preparation or parity failed')
+  if sidecar:
+    from openpilot.tools.jetson import fe_ort
+    if record.get('ort_sidecar_loaded') is not True or cpu['reference'].get('version') != fe_ort.VERSION:
+      raise ValueError('Unverified CPU reference package')
+    result['ort_sidecar_loaded'] = True
   # A failed child must report its CPU counts even when the vendor package is unavailable.
   from jetlink.spec import ModelSpec
   from openpilot.tools.jetson.prepare_engine import digest
@@ -149,7 +136,7 @@ def _consume_cpu(stream, source, directory, result):
   return trial, (contract, spec, record['reference'], outputs)
 
 
-def isolated_comparison(source, directory, result):
+def isolated_comparison(source, directory, result, *, sidecar=False):
   """Release the entire CPU allocator and ORT runtime before CUDA, within the guarded worker group."""
   import ctypes
   import os
@@ -165,7 +152,7 @@ def isolated_comparison(source, directory, result):
       try:
         if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
           os._exit(2)
-        _cpu_payload(stream, source, directory)
+        _cpu_payload(stream, source, directory, sidecar=sidecar)
         stream.flush()
       except BaseException:
         os._exit(1)
@@ -175,7 +162,7 @@ def isolated_comparison(source, directory, result):
     result['cpu_peak_kib'] = usage.ru_maxrss
     if status != 0:
       raise RuntimeError('FE CPU process did not exit cleanly')
-    trial, baseline = _consume_cpu(stream, source, directory, result)
+    trial, baseline = _consume_cpu(stream, source, directory, result, sidecar=sidecar)
   result['heap']['handoff'] = release_unused()
   require_reserve()
   return trial, baseline

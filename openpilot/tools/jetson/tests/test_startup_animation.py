@@ -1,6 +1,8 @@
 from contextlib import contextmanager
 from functools import partial
+from threading import Event
 from types import SimpleNamespace as NS
+import weakref
 
 from PIL import Image
 import pytest
@@ -29,6 +31,46 @@ def test_real_gif_preserves_nine_frames_and_original_timing():
   frames, ends = decode()
   assert len(frames) == 9 and frames[0].size == (553, 309)
   assert ends[-1] == pytest.approx(2.07)
+
+
+def test_wait_for_first_session_then_release_decoded_frames_after_fade(tmp_path):
+  now, s = [0.], snapshot()
+  p = player(tmp_path, now)
+  images = [weakref.ref(image) for image in p.future.result()[0]]
+  assert p.compose(FRAME, None, None) == FRAME
+  assert not p.finished and all(ref() is not None for ref in images)
+  assert p.compose(FRAME, s, s) != FRAME
+  now[0] = 2.38
+  assert p.compose(FRAME, s, s) == FRAME
+  assert p.finished and p.future is p.cached is None
+  p.pool.shutdown()  # Only the test waits for the worker to drop its last reference.
+  assert all(ref() is None for ref in images)
+  p.close()
+  p.close()
+  assert p.compose(FRAME, s, s) == FRAME
+
+
+def test_interrupt_does_not_wait_for_a_running_decoder(monkeypatch):
+  started, release, done = Event(), Event(), Event()
+
+  def blocked_decode(asset):
+    started.set()
+    release.wait(5)
+    done.set()
+
+  monkeypatch.setattr('openpilot.tools.jetson.startup_animation.decode', blocked_decode)
+  p = StartupAnimation(claim_cycle=lambda _: True, boot=lambda: 'boot')
+  try:
+    assert started.wait(3)
+    s = snapshot()
+    assert p.compose(FRAME, s, s) == FRAME
+    assert p.compose(FRAME, s, None) == FRAME
+    assert p.finished and p.future is None and not done.is_set()
+    assert p.compose(FRAME, s, s) == FRAME
+  finally:
+    release.set()
+    p.close()
+    p.pool.shutdown()
 
 
 def test_observed_off_on_only_and_persistent_service_restarts(tmp_path):
@@ -93,6 +135,7 @@ def test_restart_usb_recovery_does_not_replay_and_new_cycle_does(tmp_path):
   for _ in range(3):
     next_player = player(tmp_path, now)
     assert next_player.compose(FRAME, s, s) == FRAME
+    assert next_player.finished and next_player.future is None
     next_player.close()
   next_player = player(tmp_path, now)
   s = snapshot('b' * 32)
@@ -123,6 +166,7 @@ def test_priority_interrupt_is_immediate_and_permanent(tmp_path, cause):
   else:
     current['hud_startup']['safe'] = False
   assert p.compose(FRAME, s, current) == FRAME
+  assert p.finished and p.future is p.cached is None
   assert p.compose(FRAME, s, s) == FRAME
   p.close()
 
@@ -159,6 +203,7 @@ def test_broken_asset_falls_through_to_normal_hud(tmp_path, bad):
   path.write_bytes(bad)
   p = player(tmp_path, [0.], asset=path)
   assert p.compose(FRAME, snapshot(), snapshot()) == FRAME
+  assert p.finished and p.future is None
   p.close()
 
 
@@ -167,6 +212,7 @@ def test_claim_failure_and_late_join_skip_without_blocking_hud(tmp_path):
   p = player(tmp_path, [0.])
   p.claim_cycle = lambda cycle: (_ for _ in ()).throw(OSError())
   assert p.compose(FRAME, s, s) == FRAME
+  assert p.finished and p.future is None
   p.close()
   s['hud_startup']['age'] = 91.
   s.pop('hud_ncm_session')
@@ -196,7 +242,8 @@ def test_metadata_safety_is_derived_from_actual_fresh_vehicle_messages(monkeypat
                      leftBlinker=False, rightBlinker=False),
           selfdriveState=NS(alertText1='', alertText2='', alertSize='none', alertStatus='normal'))
   monkeypatch.setattr(ignition, 'read_fresh', lambda *args: dict(on=True, cycle='a'*32, age=2.))
-  read = lambda: ignition.startup_metadata(sm, 10, nexo=True, park_enabled=True)
+  def read():
+    return ignition.startup_metadata(sm, 10, nexo=True, park_enabled=True)
   assert read()['safe']
   for gear in ('drive', 'neutral', 'reverse', 'unknown'):
     sm['carState'].gearShifter = gear

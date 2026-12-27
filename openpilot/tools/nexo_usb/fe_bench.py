@@ -17,11 +17,11 @@ import zipfile
 
 RESEARCH_REF = 'refs/remotes/origin/research/nexo-fe-hud-ai-parity'
 MODEL = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
-MODULES = ('fe_study', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engine_candidates',
+MODULES = ('fe_study', 'fe_ort', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engine_candidates',
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '38e4188b7fc88ad488708606cf732711d6d6645dc5b982ab0e26d98216b150cf'
+PAYLOAD_SHA = '0e1c42f83503a0c8e5771d85b2a95a625a112d1b1c3283961bbc334f53f62534'
 
 
 class Stop(RuntimeError):
@@ -356,7 +356,7 @@ def inspect_parked(probe, check, data, *, resources=False):
   again.identity = guard.identity
   again.start()
   if resources:
-    print('정차 조건과 콤마 모델 확인 · 별도 ORT 파일과 메모리 5개 표본만 조회합니다.', flush=True)
+    print('정차 조건과 콤마 모델 확인 · 메모리 5개 표본과 별도 ORT 파일 9개의 지문을 확인합니다.', flush=True)
   else:
     print('정차 조건과 콤마 모델 확인 · Jetson 사전 조회 중입니다. RAM은 최대 120초간 관측합니다.', flush=True)
   with probe.child(cmd) as peer:
@@ -366,6 +366,20 @@ def inspect_parked(probe, check, data, *, resources=False):
   again(True)
   print('관측 표본에서 정차 조건과 NCM·7000번 리스너·표시 전용 HUD 세션이 유지되었습니다.')
   summarize_parked(response, resources=resources)
+
+
+def show_ort(reply):
+  proof = reply.get('ort_validation')
+  if not isinstance(proof, dict):
+    raise Stop('ORT 파일 대조 기록이 없습니다.')
+  labels = {'match': '일치', 'missing': '파일 없음', 'unreadable': '읽기 불가', 'metadata': '크기 또는 파일 유형 불일치',
+            'changed': '조회 중 변경', 'digest': '해시 불일치'}
+  state, matched = proof.get('state'), proof.get('matched')
+  if (not isinstance(state, str) or state not in labels or type(matched) is not int
+      or not 0 <= matched <= 9 or (matched == 9) != (state == 'match')):
+    raise Stop('ORT 파일 대조 결과가 불완전합니다.')
+  print('nexo-ort-validation-deps · 공식 ORT 1.23.2 ARM64 파일 SHA-256', matched, '/ 9 ·', labels[state])
+  return matched == 9
 
 
 def show_resources(reply):
@@ -388,24 +402,34 @@ def show_resources(reply):
     version = item.get('version')
     print(name, labels[item['state']], '· 선언 버전',
           version if isinstance(version, str) and re.fullmatch(r'[0-9]{1,3}(\.[0-9]{1,3}){2}', version) else '미확인')
+  if reply.get('reverse_code') == 'SSH_VERIFIED':
+    show_ort(reply)
   print('별도 경로의 모듈은 불러오지 않았습니다. CPU 실행과 출력 일치는 미검증입니다.')
   print('가용 RAM 5개 표본(MiB)', [round(v/1024, 1) for v in samples], '· 기준', required,
         'MiB · 가장 여유 있을 때 부족량', round(max(0, required - max(samples)/1024), 1), 'MiB')
   def mib(row, keys):
     return {k.removesuffix('_bytes'): round(row[k]/1024, 1) for k in keys
             if isinstance(row, dict) and type(row.get(k)) is int and 0 <= row[k] <= 32 << 20}
-  fields = ('MemTotal', 'MemFree', 'AnonPages', 'Shmem', 'Cached', 'SReclaimable', 'SUnreclaim', 'CmaTotal', 'CmaFree')
+  fields = ('MemTotal', 'MemFree', 'AnonPages', 'Shmem', 'Cached', 'SReclaimable', 'SUnreclaim', 'CmaTotal', 'CmaFree', 'nvmap_available_pool')
   print('Jetson 메모리(MiB)', mib(reply.get('memory_kib'), (k + '_bytes' for k in fields)))
   print('검사 프로세스 PSS(MiB)', mib(reply, ('probe_pss_kib',)).get('probe_pss_kib', '미확인'))
   services = reply.get('services_kib')
   seen = False
-  for unit in ('carrot-jetlink', 'carrot-jetlink-hud', 'nexo-jetlink-server', 'nexo-jetson-hud', 'nexo-jetson-host'):
+  for unit in ('carrot-jetlink', 'carrot-jetlink-hud', 'carrot-jetlink-boot-display', 'carrot-jetlink-xorg',
+               'nexo-jetlink-server', 'nexo-jetson-hud', 'nexo-jetson-host'):
     values = mib(services.get(unit) if isinstance(services, dict) else None, ('anon', 'file', 'shmem', 'total_rss', 'total_cache', 'total_shmem'))
     if values:
       print(unit, '메모리(MiB)', values)
       seen = True
   if not seen:
     print('서비스별 메모리 통계 미확인')
+  hud = reply.get('hud_kib')
+  for role, title in (('supervisor', '관리'), ('renderer', '렌더러'), ('encoder', '인코더')):
+    values = mib(hud.get(role) if isinstance(hud, dict) else None, ('Pss', 'Pss_Anon', 'Private_Dirty'))
+    if values:
+      print('HUD', title, '메모리(MiB)', values)
+  if reply.get('reverse_code') != 'SSH_VERIFIED':
+    raise Stop('역방향 SSH 미확인 · ORT 파일 해시 대조를 생략했습니다.')
   print('정차 자원 조회 완료 · 메모리 수치는 서로 겹칠 수 있습니다. 사전 조건 및 빌드 승인은 판정하지 않습니다.')
 
 
@@ -435,6 +459,9 @@ def summarize_parked(reply, *, resources=False):
       print('가용 RAM 범위', reply['minimum_mib'], '~', reply['maximum_mib'], 'MiB')
   if 'reason' in reply:
     raise Stop('사전 조회 미충족 · ' + code('reason'))
+  if missing == ['onnxruntime'] and show_ort(reply):
+    print('별도 ORT 파일만 확인했습니다. CPU 실행과 수치 일치는 미검증입니다.')
+    missing = []
   if (not valid or code('phase') != 'parked_observed' or code('reverse_code') != 'SSH_VERIFIED' or missing != []
       or not reply['ram_mib'] >= reply['required_mib'] >= 6656 or not reply['free_mib'] >= reply['required_free_mib'] >= 4096
       or not reply['memory_samples'] >= reply['stable_samples'] >= 3
@@ -498,6 +525,12 @@ def summarize(reply, run, *, paced=False):
   for name, key, limit in (('사용 가능 RAM', 'ram_mib', 'required_mib'), ('DATA 여유', 'free_mib', 'required_free_mib')):
     if type(reply.get(key)) is int and type(reply.get(limit)) is int:
       print(name, reply[key], 'MiB · 필요', reply[limit], 'MiB')
+  if 'ort_validation' in reply or reply.get('default_ort_missing') is True:
+    if not show_ort(reply):
+      raise Stop('별도 CPU 검증 패키지의 파일을 확인하세요.')
+    if run and 'reason' not in reply and reply.get('ort_sidecar_loaded') is not True:
+      raise Stop('CPU 자식 프로세스의 ORT 로딩 증거가 없습니다.')
+    print('격리 CPU 프로세스의 별도 ORT 실행 확인', reply.get('ort_sidecar_loaded') is True)
   if not run:
     host = {'missing': '파일 없음', 'file_only': '파일 일치 · 소켓 미확인',
             'file_and_socket_observed': '파일 일치 · 소켓 관측'}.get(label(reply.get('host_boot')), '미확인')
