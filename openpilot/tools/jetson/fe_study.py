@@ -72,7 +72,7 @@ def reverse(port=None):
   return value
 
 
-def worker(parent, release, stage):
+def worker(parent, release, stage, paced=False):
   from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor
   supervisor.child_session(parent)
   os.nice(5)
@@ -83,10 +83,10 @@ def worker(parent, release, stage):
     os.dup2(sink.fileno(), 2)
   os.environ.update(CUDA_CACHE_DISABLE='1', TMPDIR=str(stage), CUDA_MODULE_LOADING='LAZY')
   tempfile.tempdir = str(stage)
-  engine_experiments.worker(ROOT, release, stage, 20, fe_gelu.TRIAL)
+  engine_experiments.worker(ROOT, release, stage, 20, fe_gelu.TRIAL, paced=paced)
 
 
-def verdict(result):
+def verdict(result, *, paced=False):
   """Validate the complete experiment again before reporting any parity."""
   from openpilot.tools.jetson import fe_gelu as fe
   trials = result.get('trials')
@@ -108,14 +108,29 @@ def verdict(result):
       values = report.get(key)
       if isinstance(values, dict):
         answer[target+'_'+key] = {k: v for k, v in values.items() if type(v) in (int, float) and k in (
-          'frames', 'elements', 'different_values', 'first_difference', 'max_abs_error', 'samples', 'maximum', 'p95', 'at_least_50_ms')}
+          'frames', 'elements', 'different_values', 'first_difference', 'max_abs_error', 'first_index', 'signed_zeros', 'hidden_differences',
+          'samples', 'maximum', 'p95', 'at_least_50_ms')}
+  if paced:
+    record = row.get('paced')
+    if isinstance(record, dict):
+      panel = record.get('panel')
+      if isinstance(panel, dict):
+        answer['panel'] = {k: panel[k] for k in ('observed_ms', 'writes', 'vehicle', 'over50', 'over100', 'write_hz')
+                           if type(panel.get(k)) in (int, float)}
+      metrics = record.get('outputs')
+      answer['paced'] = {k: record[k] for k in ('late', 'max_slot_ns', 'max_gap_ns') if type(record.get(k)) is int}
+      if isinstance(metrics, dict):
+        answer['paced'].update({k: metrics[k] for k in ('frames', 'elements', 'different_values', 'first_difference',
+                                 'first_index', 'signed_zeros', 'hidden_differences') if type(metrics.get(k)) is int})
+    if not fe.paced_passed(record) and (checked or record is not None):
+      return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if not checked:
     answer['reason'] = ('ENGINE_CLEANUP' if row.get('cleanup_error') else 'TRT_OR_MODEL_PREPARE' if cpu is None
                         else 'CPU_PARITY' if not answer['cpu_passed'] else 'GPU_REPLAY' if gpu is not None else 'TRT_BUILD_OR_LOAD')
   return answer
 
 
-def supervise(root, release, config, cache, lock, supervisor):
+def supervise(root, release, config, cache, lock, supervisor, *, paced=False):
   # Same fork-before-refresh ordering as the existing level5 watchdog.
   require(len(os.listdir('/proc/self/task')) == 1 and 'tensorrt' not in sys.modules, 'SUPERVISOR_NOT_CLEAN')
   port = reverse()
@@ -137,7 +152,7 @@ def supervise(root, release, config, cache, lock, supervisor):
     return shutil.disk_usage(cache).free >= supervisor.DISK_FLOOR
   with tempfile.TemporaryDirectory(prefix='nexo-fe-private-', dir=cache) as scratch:
     stage = Path(scratch)
-    child = multiprocessing.get_context('fork').Process(target=worker, args=(os.getpid(), release, stage))
+    child = multiprocessing.get_context('fork').Process(target=worker, args=(os.getpid(), release, stage, paced))
     try:
       stats = supervisor.supervise(child, check, supervisor.available, disk, MODEL_SHA, fe_gelu.TRIAL, timeout=960)
       require(check() and stats.get('guard_passed') is True, 'WATCHDOG_LOST')
@@ -145,7 +160,7 @@ def supervise(root, release, config, cache, lock, supervisor):
       require(lease.close() and not lease.failure, 'WATCHDOG_CLOSE')
     require(reverse(port) == port and still_current(root, release, config, lock), 'FINAL_GUARD')
     check_runtime(root, release, json.loads(config))
-    result = verdict(json.loads((stage/'result.json').read_text()))
+    result = verdict(json.loads((stage/'result.json').read_text()), paced=paced)
     result['min_ram_mib'] = stats['minimum_available_bytes'] >> 20
     return result
 
@@ -203,7 +218,8 @@ def inspect_memory(supervisor, current, cache, port, report):
   require(result['status'] == 'entry_headroom_observed', result['status'])
 
 
-def study(root, run, report, *, wait_memory=False):
+def study(root, run, report, *, wait_memory=False, paced=False):
+  require(not paced or run is True, 'BENCH_ONLY')
   require(not (run and wait_memory), 'INSPECTION_ONLY')
   from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
   require(root == ROOT and os.geteuid() != 0 and sys.flags.isolated, 'ISOLATION')
@@ -251,15 +267,15 @@ def study(root, run, report, *, wait_memory=False):
       report.update(phase='preflight_only', lock_present=True)
       return
     report['phase'] = 'synthetic'
-    result = supervise(root, release, config, cache, lock, supervisor)
+    result = supervise(root, release, config, cache, lock, supervisor, paced=paced)
     require(still_current(root, release, config, lock), 'FINAL_GUARD')
     report.update(result, phase='complete')
 
 
-def main(run, wait_memory=False):
+def main(run, wait_memory=False, paced=False):
   report = dict(phase='preflight', synthetic_passed=False, driving_approved=False, production_cache_published=False)
   try:
-    study(ROOT, run, report, wait_memory=wait_memory)
+    study(ROOT, run, report, wait_memory=wait_memory, paced=paced)
   except Exception as exc:
     report.update(synthetic_passed=False, reason=str(exc) if isinstance(exc, Blocked) else type(exc).__name__)
   print(json.dumps(report, allow_nan=False), flush=True)

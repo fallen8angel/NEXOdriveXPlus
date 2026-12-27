@@ -356,6 +356,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference)
       if not fe_gelu.accepted(row['gpu_replay'], require_timing=True):
         raise ValueError('FE GPU replay differs from original CPU or missed the 50 ms call budget')
+      if trial.get('paced') is True:
+        from openpilot.tools.jetson.engine_candidates import load_verified_inputs
+        def replay(feeds):
+          load_verified_inputs(engine, feeds)
+          return {k: v.copy() for k, v in engine.run().items()}
+        row['paced'] = fe_gelu.paced_replay(fe_reference, replay, observe=fe_gelu.panel_sample)
+        if not fe_gelu.paced_passed(row['paced']):
+          raise ValueError('FE 9001-slot replay failed')
       row.update(state='fe_replay_passed')
     reference = native_reference
     if not trial['full_model']:
@@ -410,7 +418,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   return row, outputs
 
 
-def worker(root, release, stage, samples=100, selected_trial=None):
+def worker(root, release, stage, samples=100, selected_trial=None, *, paced=False):
   """The parent's existing Offroad/timeout/configuration guards cover every trial."""
   import os
   import sys
@@ -442,6 +450,7 @@ def worker(root, release, stage, samples=100, selected_trial=None):
     if selected_trial == fe_gelu.TRIAL:
       result['current_trial'] = selected_trial
       trials = [fe_gelu.export(release / MODEL, stage / 'models')]
+      trials[0]['paced'] = paced
       fe_reference = fe_gelu.reference(release / MODEL)
       result['cpu_replay'] = fe_gelu.cpu_check(trials[0], baseline=fe_reference)
       store(report, result)

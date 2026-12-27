@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import time
 
 BOOT_COMMIT = '765111b2c6bf4afdc96316a1d53b4f8c06abe7f8'
@@ -41,7 +42,6 @@ def usb():
 def boot_file():
   """Only the content identity from parked_stock. Never authorizes a transfer."""
   import hashlib
-  import stat
   try:
     info = GENERATOR.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_size != 43229:
@@ -57,16 +57,56 @@ def boot_file():
     return '미확인'
 
 
+MAPPING = Path('/run/nexo-fe-parked/mapped.json')
+EP0 = Path('/dev/ffs-nexo-ai/ep0')
+
+
+def mapped_owner():
+  """Read-only subset of the parked owner's proof. Never open ep0 or authorize I/O."""
+  try:
+    parent = MAPPING.parent.lstat()
+    old = MAPPING.lstat()
+    if (not stat.S_ISDIR(parent.st_mode) or not stat.S_ISREG(old.st_mode) or not 0 < old.st_size <= 512
+        or any(x.st_uid or x.st_mode & 0o022 for x in (parent, old))):
+      return None
+    with open(MAPPING, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK | os.O_NOFOLLOW)) as src:
+      raw = src.read(513)
+      if not os.path.samestat(old, os.fstat(src.fileno())) or len(raw) != old.st_size:
+        return None
+    record = as_dict(json.loads(raw))
+    keys = ('interface', 'pid', 'mount_id', 'usb0_ifindex', 'mapped_since_ns', 'sampled_ns')
+    if not all(type(record.get(k)) is int and record[k] > 0 for k in keys):
+      return None
+    info = EP0.lstat()
+    ids = [int(row.split()[0]) for row in Path('/proc/self/mountinfo').read_text().splitlines()
+           if row.split()[4] == str(EP0.parent) and row.split(' - ', 1)[1].split()[:2] == ['functionfs', 'nexo-ai']]
+    boot = read(Path('/proc/sys/kernel/random/boot_id'))
+    sockets = record.get('listeners')
+    net = usb()
+    if (record.get('profile') == '18.4' and record.get('scope') == 'fe_parked_transport_v1'
+        and boot and record.get('boot_id') == boot and record.get('mapped') is True and record['interface'] == 3
+        and record['pid'] > 1 and Path('/proc', str(record['pid'])).is_dir()
+        and ids == [record['mount_id']] and stat.S_ISREG(info.st_mode)
+        and record.get('ep0') == [info.st_dev, info.st_ino] and net[0] == str(record['usb0_ifindex']) and net[1] == '1'
+        and isinstance(sockets, list) and sockets and all(type(i) is int and i > 0 for i in sockets)
+        and set(map(str, sockets)) == listeners() and record['mapped_since_ns'] <= record['sampled_ns']
+        and 0 <= time.monotonic_ns() - record['sampled_ns'] < 1_000_000_000):
+      return tuple(record[k] for k in keys[:-1]), boot, info.st_dev, info.st_ino
+  except (OSError, ValueError, IndexError, RecursionError):
+    pass
+  return None
+
+
 def bulk():
   name = read(G1 / 'UDC')
   controller = Path('/sys/class/udc') / name if name and '/' not in name and name not in ('.', '..') else None
   state = read(controller / 'state') if controller else None
   speed = read(controller / 'current_speed') if controller else None
   print('UDC 상태와 속도', state, speed)
+  linked = []
   try:
     functions = sorted(p.name for p in (G1 / 'functions').iterdir())
     print('g1 기능', ', '.join(functions))
-    linked = []
     for config in (G1 / 'configs').iterdir():
       if not config.is_dir():
         continue
@@ -78,10 +118,12 @@ def bulk():
     else:
       print('세 기능이 함께 연결된 구성', linked or '미확인')
   except (OSError, RuntimeError):
+    linked.clear()
     print('g1 구성 조회 불가')
   print('콤마 부팅 생성기 파일', boot_file(),
-        'AI ep0', Path('/dev/ffs-nexo-ai/ep0').exists(), '매핑 파일', Path('/run/nexo-fe-parked/mapped.json').is_file())
+        'AI ep0', EP0.exists(), '매핑 파일', MAPPING.is_file())
   print('콤마 구성만으로 Jetson 등록·Bulk 왕복·GPU 추론·실제 패널 표시를 판정하지 않습니다.')
+  return mapped_owner() if linked and state == 'configured' and speed == 'super-speed' else None
 
 
 def cpu():
@@ -102,7 +144,7 @@ def busy(before, after):
 
 
 def number(value):
-  return type(value) in (int, float) and math.isfinite(value) and value >= 0
+  return type(value) in (int, float) and 0 <= value <= 1e300 and math.isfinite(value)
 
 
 def status():
@@ -150,9 +192,10 @@ def analyze(samples):
       resets += int(renderer is not None)
       renderer = pipeline['renderer_pid']
       first = last = None
-      for key in ('패널 지연', '인코더 만료', '인코더 생략'):
+      for key in ('패널 지연', '인코더 만료', '인코더 생략', '패널 50ms 초과', '패널 100ms 초과'):
         previous.pop(key, None)
     fields = {'연결 이상': value.get('connection_anomalies'), '복구': value.get('transport_recoveries'),
+              '패널 50ms 초과': trace.get('panel_interval_over_50ms'), '패널 100ms 초과': trace.get('panel_interval_over_100ms'),
               '패널 지연': trace.get('panel_gap_count'), '인코더 만료': trace.get('encoder_expired_count'),
               '인코더 생략': pipeline.get('encoder_queue_skips')}
     for key, count in fields.items():
@@ -179,7 +222,7 @@ def analyze(samples):
             fields_ms = (('생성~송신', value.get('hud_source_age_s'), 1000), ('송신', value.get('hud_send_ms'), 1),
                          ('상태 왕복', value.get('state_rtt_ms'), 1), ('Jetson 저장', peer.get('hud_store_ms'), 1),
                          ('인코더 대기', pipeline.get('encoder_wait_ms'), 1), ('패널 쓰기', pipeline.get('panel_send_ms'), 1),
-                         ('마지막 패널 쓰기 경과', pipeline.get('last_panel_send_age_s'), 1000))
+                         ('패널 상태 기록 경과', pipeline.get('last_panel_send_age_s'), 1000))
             gap_context = {label: round(num*scale, 2) for label, num, scale in fields_ms if number(num)}
     has_trace |= bool(trace)
     has_counters |= all(k in trace for k in panel_fields)
@@ -204,6 +247,8 @@ def analyze(samples):
     print(f'{key} 최대 {round(ms, 2)} ms · 관측 +{seconds}초 · 해당 구간 콤마 CPU {usage}')
   if gap_context:
     print('최대 수신 간격과 같은 상태 표본의 시간(ms) · 개별 프레임은 다를 수 있습니다.', gap_context)
+    if '패널 상태 기록 경과' in gap_context:
+      print('패널 상태 파일은 약 0.5초마다 갱신되므로 기록 경과 시간으로 화면 정지 시간을 판단할 수 없습니다.')
   if not resets and not missing and set(states) == {'connected'} and first and last[0] > first[0] and last[1] > first[1]:
     elapsed = last[0] - first[0]
     print('패널 쓰기 완료', round((last[1]-first[1])/elapsed, 2), '회/초 · 차량 화면',
@@ -231,7 +276,7 @@ def ai_flags():
 
 def observe():
   print('정차 상태에서 30초 동안 읽기 전용으로 관측합니다.', flush=True)
-  bulk()
+  owner = bulk()
   print('시작 시 IsOffroad·IsOnroad·Jetlink 활성화 파일', *ai_flags(), flush=True)
   first = listeners()
   before = previous = usb()
@@ -254,6 +299,10 @@ def observe():
     yield seconds, now, load, value
     ticks = after
   end = listeners()
+  if owner:
+    print('현재 부팅의 AI 매핑 시작·종료 일치', not changes and end == first and mapped_owner() == owner)
+  else:
+    print('현재 부팅의 전용 AI 매핑 미확인')
   print('종료 시 IsOffroad·IsOnroad·Jetlink 활성화 파일', *ai_flags())
   print('7000번 리스너 시작·종료 동일', first == end if first and end else '미확인')
   print('USB 번호·연결·누적 변화 시작과 종료', before, previous, '표본 변화', changes)
@@ -273,12 +322,20 @@ PARKED_ERRORS = {
 }
 
 
-def query_7000(*, token=None, history=False):
+READ_ACTIONS = {'performance_history': 'Jetson 성능 기록 조회', 'hud_trace': 'HUD 전송 기록 조회',
+                'performance': 'Jetson 메모리 조회'}
+
+
+def query_7000(*, token=None, history=False, action=None):
   # One local connection per request. No redirects, proxies, raw response
   # text or automatic retries of a possibly still running parked action.
   stage, timeout = ('관리 서버 상태 GET', 10) if token is None else ('정차·AI 준비 POST', 40)
   if history:
-    stage = 'Jetson 성능 기록 조회'
+    action = 'performance_history'
+  if action is not None:
+    if not token or action not in READ_ACTIONS:
+      raise ValueError('조회 전용 동작만 허용합니다.')
+    stage = READ_ACTIONS[action]
   started = time.monotonic()
   print(f'{stage} 시작 · 응답 대기 한도 {timeout}초', flush=True)
   server = http.client.HTTPConnection('127.0.0.1', 7000, timeout=timeout)
@@ -290,8 +347,9 @@ def query_7000(*, token=None, history=False):
       server.request('GET', '/api/jetson/status', headers=headers)
     else:
       headers.update({'Content-Type': 'application/json', 'Origin': 'http://127.0.0.1:7000', 'X-Jetson-Token': token})
-      if history:
-        server.request('POST', '/api/jetson/action', body=b'{"action":"performance_history"}', headers=headers)
+      if action is not None:
+        body = json.dumps({'action': action}, separators=(',', ':')).encode()
+        server.request('POST', '/api/jetson/action', body=body, headers=headers)
       else:
         server.request('POST', '/api/jetson/engine-experiment', body=b'{"action":"parked_check"}', headers=headers)
     phase = '응답 헤더'
@@ -386,9 +444,16 @@ def history_summary(reply, elapsed):
   latest = memory(rows[-1])
   valid = [m for r in rows if (m := memory(r)) is not None]
   target = 6656 * 1024
+  longest = tail = 0
+  for i, row in enumerate(rows):
+    if i and stamps[i] - stamps[i-1] > 10:
+      tail = 0
+    tail = tail + 1 if (memory(row) or 0) >= target else 0
+    longest = max(longest, tail)
   loads = {key: value for key in ('cpu_busy_pct', 'gpu_load_pct') if number(value := rows[-1].get(key)) and value <= 100}
   return dict(samples=len(rows), age_bound_s=round(age + elapsed, 2), loads=loads, valid=len(valid),
-              available_mib=latest // 1024 if latest else None,
+              min_mib=min(valid)//1024 if valid else None, max_mib=max(valid)//1024 if valid else None,
+              longest=longest, tail=tail, available_mib=latest // 1024 if latest else None,
               shortfall_mib=math.ceil(max(0, target - latest) / 1024) if latest else None,
               above=sum(m >= target for m in valid), gaps=counter('panel_gap_count'), expired=counter('encoder_expired_count'))
 
@@ -412,17 +477,133 @@ def remote_status():
   if not info:
     print('Jetson의 최신 읽기 전용 기록이 확인되지 않았습니다.')
     return False
+  print_history(info)
+  return info['available_mib'] is not None
+
+
+def print_history(info):
   print('Jetson 기록', info['samples'], '개 · 최근 기록 경과 상한', info['age_bound_s'], '초')
   if info['available_mib'] is None:
     print('현재 여유 RAM 미확인')
   else:
     print('여유 RAM', info['available_mib'], 'MiB · 6656 MiB까지 부족량', info['shortfall_mib'], 'MiB')
   print('RAM 기준 충족 표본', info['above'], '/', info['valid'], '· 유효 표본 기준')
+  if info['valid']:
+    print('RAM 범위', info['min_mib'], '~', info['max_mib'], 'MiB · 기준 충족 최장 연속', info['longest'], '개 · 최근 연속', info['tail'], '개')
+    print('과거 성능 기록으로 분리 시험대의 시작 조건을 승인하지 않습니다.')
   print('Jetson CPU %', info['loads'].get('cpu_busy_pct', '미확인'), 'GPU %', info['loads'].get('gpu_load_pct', '미확인'))
   for key, name in (('gaps', '패널 지연'), ('expired', '인코더 만료')):
     value = info[key]
     print(name, f'{value[1]}초 동안 {value[0]}회 증가' if value else '연속된 유효 표본 부족 또는 초기화')
   print('검사 전후 NCM·7000번·HUD 세션 표본 일치 · 부팅 등록, Bulk 전송, GPU 시험은 실행하지 않았습니다.')
+
+
+def renderer(value):
+  peer = as_dict(value.get('peer'))
+  pipeline = as_dict(peer.get('hud_pipeline'))
+  boot = peer.get('jetson_boot_id')
+  if (value.get('state') == 'connected' and pipeline.get('renderer_running') is True
+      and isinstance(boot, str) and boot and type(peer.get('host_pid')) is int and peer['host_pid'] > 0
+      and type(pipeline.get('renderer_pid')) is int and pipeline['renderer_pid'] > 0):
+    return boot, peer['host_pid'], pipeline['renderer_pid']
+  return None
+
+
+def trace_point(reply, elapsed):
+  trace = as_dict(as_dict(reply).get('hud_pipeline_trace'))
+  age = as_dict(reply).get('trace_age_s')
+  keys = ('encoder_sent_count', 'encoder_expired_count', 'waiting_episodes', 'panel_gap_count', 'clock_generation')
+  if (as_dict(reply).get('ok') is True and number(age) and number(elapsed) and age + elapsed < 5
+      and age < 2 and number(trace.get('updated')) and trace.get('panel_gap_threshold_s') == .15
+      and all(type(trace.get(k)) is int and 0 <= trace[k] < 1 << 63 for k in keys)):
+    return (trace['updated'], *(trace[k] for k in keys))
+  return None
+
+
+def trace_rate(first, last, elapsed):
+  if not first or not last or first[-1] != last[-1]:
+    return None
+  seconds, sent, expired, waiting, gaps = (b-a for a, b in zip(first[:-1], last[:-1], strict=True))
+  if (seconds < 25 or not number(elapsed) or abs(seconds - elapsed) > 5 or min(sent, expired, waiting, gaps) < 0
+      or sent > seconds * 120):
+    return None
+  return round(seconds, 2), sent, round(sent/seconds, 2), expired, waiting, gaps
+
+
+def memory_detail(reply):
+  perf = as_dict(as_dict(reply).get('performance'))
+  rows = perf.get('processes')
+  if as_dict(reply).get('ok') is not True or perf.get('read_only') is not True or not isinstance(rows, list):
+    print('Jetson 서비스 메모리 미확인')
+    return
+  names = {'carrot-jetlink.service': 'Jetlink', 'carrot-jetlink-hud.service': 'HUD', 'nexo-hud-renderer': 'HUD 렌더러'}
+  for row in rows[:16]:
+    name = as_dict(row).get('service')
+    if not isinstance(name, str) or name not in names:
+      continue
+    values = {k: round(row[k]/1024, 1) for k in ('rss_kb', 'pss_kb', 'private_dirty_kb', 'swap_kb')
+              if type(row.get(k)) is int and 0 <= row[k] <= 16 * 1024**2}
+    if values:
+      print(names[name], '메모리(MiB)', {k[:-3]: v for k, v in values.items()})
+
+
+def remote_profile():
+  before = link_identity()
+  identity = renderer(status())
+  if not before:
+    print('NCM·7000번·표시 전용 HUD 연결을 확인할 수 없습니다.')
+    return False
+  token = management_token()
+  if not token:
+    return False
+
+  def request(action):
+    if action in READ_ACTIONS and link_identity() == before:
+      reply = query_7000(token=token, action=action)
+      if link_identity() == before:
+        return reply
+    print('NCM·7000번·HUD 세션이 바뀌었거나 상태가 오래되어 추가 조회를 중단합니다.')
+    return None
+
+  start = time.monotonic()
+  reply = request('hud_trace')
+  if not reply:
+    return False
+  first = trace_point(reply, time.monotonic() - start)
+  stable = bool(identity) and renderer(status()) == identity
+
+  def samples():
+    nonlocal stable
+    for sample in observe():
+      _, now, _, value = sample
+      updated = value.get('updated')
+      stable &= (renderer(value) == identity and number(updated) and 0 <= now - updated <= 1.
+                 and (value.get('pid'), value.get('connection_id')) == before[2:])
+      yield sample
+
+  analyze(samples())
+  start2 = time.monotonic()
+  reply = request('hud_trace')
+  if not reply:
+    return False
+  last = trace_point(reply, time.monotonic() - start2)
+  rate = trace_rate(first, last, start2 - start) if stable and renderer(status()) == identity else None
+  if rate:
+    seconds, sent, hz, expired, waiting, gaps = rate
+    print('H.264 전송 완료', seconds, '초 동안', sent, '회 · 초당', hz, '회 · 대기 화면 포함 · 실제 패널 FPS 미검증')
+    print('해당 구간 인코더 만료', expired, '회 · 대기 진입', waiting, '회 · 패널 쓰기 간격 150ms 초과', gaps, '회')
+  else:
+    print('연속된 렌더러와 전송 카운터를 확인할 수 없어 전송 속도 판정을 생략합니다.')
+  detail = request('performance')
+  if not detail:
+    return False
+  memory_detail(detail)
+  started = time.monotonic()
+  info = history_summary(request('performance_history'), time.monotonic() - started)
+  if not info:
+    print('Jetson 최신 기록 또는 기존 연결이 확인되지 않았습니다.')
+    return False
+  print_history(info)
   return info['available_mib'] is not None
 
 
@@ -510,11 +691,16 @@ def persistent_bulk(before):
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+  parser.add_argument('--remote-profile', action='store_true', help='원격 시동 중 HUD 전송 횟수와 Jetson RAM 기록을 조회합니다.')
   parser.add_argument('--remote-status', action='store_true', help='원격 시동 중 로컬 상태와 Jetson의 기존 성능 기록만 조회합니다.')
   parser.add_argument('--ai-status-only', action='store_true', help='30초 관측과 USB 검사 없이 기존 정차 전용 AI 상태만 조회합니다.')
   parser.add_argument('--parked-ai', action='store_true', help='관측 후 7000번 서버의 기존 정차 전용 AI 준비 조회를 요청합니다.')
   parser.add_argument('--persistent-bulk', action='store_true', help='AI 준비 조회 후 양쪽 등록과 부팅을 확인하고 조건 충족 시에만 왕복합니다.')
   args = parser.parse_args()
+  if args.remote_profile:
+    if args.remote_status or args.ai_status_only or args.persistent_bulk or args.parked_ai:
+      parser.error('--remote-profile은 단독으로 사용해 주세요.')
+    return 0 if remote_profile() else 1
   if args.remote_status:
     if args.ai_status_only or args.persistent_bulk or args.parked_ai:
       parser.error('--remote-status는 단독으로 사용해 주세요.')

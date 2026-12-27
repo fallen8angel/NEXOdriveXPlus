@@ -206,7 +206,8 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
     return loss == 'none' or (loss == 'after' and len(observed) == 1)
   def child(*, target, args):
     assert target is study.worker
-    stage.append(args[-1])
+    assert args[3] is False
+    stage.append(args[2])
     return SimpleNamespace(pid=None)
   def monitor(proc, check, *_a, **_kw):
     if not check():

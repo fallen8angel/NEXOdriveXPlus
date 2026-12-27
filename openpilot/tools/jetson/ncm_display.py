@@ -225,6 +225,7 @@ class DisplaySession:
       trace = panel.get('hud_pipeline_trace') or {}
       trace_summary = {k: trace[k] for k in ('encoder_expired_count', 'encoder_last_expiry_age_s',
                        'completed_writes', 'vehicle_writes', 'last_write_mono',
+                       'panel_interval_over_50ms', 'panel_interval_over_100ms',
                        'panel_gap_count', 'panel_gap_max_s', 'last_vehicle_write_mono', 'last_gap') if k in trace}
       trace_summary['events'] = trace.get('events', [])[-10:]
       if evidence['renderer_running'] is not True or evidence['renderer_pid'] != panel.get('pid') or panel_age is None:
@@ -527,6 +528,7 @@ def send_session(client, publisher, running, clock=time.monotonic, sleep=time.sl
   optional_paused = False
   last_flush, last_status = float('-inf'), None
   while running():
+    cycle = clock() if bounded_writer else None
     if bounded_writer and poller.optional_admission_paused():
       client.t.suspend_optional()
     if receipt.deferred:
@@ -568,7 +570,10 @@ def send_session(client, publisher, running, clock=time.monotonic, sleep=time.sl
       last_flush, last_status = now, status
     if hasattr(publisher, 'recover_snapshot'):
       publisher.recover_snapshot(clock())
-    sleep(.02)
+    # Charge active pump work against its own period. Never perform catch-up
+    # bursts after scheduler delays, or change the STATE/receipt deadlines.
+    work = max(0., clock() - cycle) if bounded_writer else 0.
+    sleep(max(.005, .02 - work))
 
 
 class DisplayLinkPending(ncm.LinkError):

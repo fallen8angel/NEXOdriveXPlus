@@ -29,6 +29,7 @@ class HudPipelineTrace:
     self._last_input = None
     self._completed_writes = 0
     self._vehicle_writes = 0
+    self._over_50ms = self._over_100ms = 0
     self._panel_gap_count = 0
     self._panel_gap_max_s = 0.
     self._encoder_expired_count = 0
@@ -119,6 +120,10 @@ class HudPipelineTrace:
     with self._lock:
       if self._last_panel is not None:
         gap = now - self._last_panel
+        # Count only final chunks. Keep the existing 150 ms alert independent.
+        ns = round(gap * 1e9)
+        self._over_50ms += int(ns > 50_000_000)
+        self._over_100ms += int(ns > 100_000_000)
         if gap > self._panel_gap_threshold_s:
           self._panel_gap_count += 1
           self._panel_gap_max_s = max(self._panel_gap_max_s, gap)
@@ -150,6 +155,8 @@ class HudPipelineTrace:
         'completed_writes': self._completed_writes,
         'vehicle_writes': self._vehicle_writes,
         'last_write_mono': self._last_panel,
+        'panel_interval_over_50ms': self._over_50ms,
+        'panel_interval_over_100ms': self._over_100ms,
         'panel_gap_count': self._panel_gap_count,
         'panel_gap_threshold_s': self._panel_gap_threshold_s,
         'panel_gap_max_s': _safe_number(self._panel_gap_max_s),

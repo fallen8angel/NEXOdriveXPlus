@@ -1,4 +1,5 @@
 """Workstation-only FE parity and 9001 paced TCP HUD messages. No hardware or vehicle claims."""
+from bisect import bisect_right
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 import json
@@ -48,9 +49,11 @@ def loopback(stop, count=9001):
           received.append(time.monotonic())
           total += tx.last_send['bytes_written']
         elapsed = received[-1] - received[0]
+        gaps = [b - a for a, b in zip(received, received[1:], strict=False)]
         return dict(messages=len(received), start=received[0], end=received[-1], elapsed_s=elapsed, bytes=total,
                     missed_slots=missed, dropped=tx.status['tx_dropped'],
-                    rate_hz=(count - 1) / elapsed, max_gap_ms=max(b - a for a, b in zip(received, received[1:], strict=False)) * 1000)
+                    rate_hz=(count - 1) / elapsed, max_gap_ms=max(gaps) * 1000, over_50ms=sum(g > .05 for g in gaps),
+                    over_100ms=sum(g > .1 for g in gaps), worst_gap_to_message=gaps.index(max(gaps)) + 2)
 
 
 def recovery():
@@ -98,11 +101,17 @@ def joint_result(hud, stamps, rounds):
   overlap = [stamp for stamp in stamps if hud['start'] <= stamp <= hud['end']]
   worst = max((b - a for a, b in zip(overlap, overlap[1:], strict=False)), default=None)
   seconds = hud['end'] - hud['start']
+  # Distinct occupied intervals: several fast calls cannot fill an earlier empty interval.
+  if seconds <= 0 or any(b <= a for a, b in zip(stamps, stamps[1:], strict=False)):
+    raise ValueError('Invalid monotonic timing series')
+  edges = [bisect_right(overlap, hud['start'] + i / 20) for i in range(9001)]
+  empty = [i for i in range(1, 9001) if edges[i] == edges[i-1]]
   transport = hud['messages'] == 9001 and hud['missed_slots'] == 0 and hud['dropped'] == 0
   return dict(scope='CPU synthetic replay and localhost TCP', cpu_rounds=rounds,
               cpu_completed_in_window=len(overlap), cpu_hz=len(overlap) / seconds,
+              empty_cpu_intervals=len(empty), first_empty_interval=empty[0] if empty else None,
               cpu_max_gap_ms=None if worst is None else 1000 * worst, hud=hud, tcp_slots_complete=transport,
-              joint_deadlines_met=bool(transport and rounds and len(overlap) >= 9001 and worst is not None
+              joint_deadlines_met=bool(transport and not empty and rounds and len(overlap) >= 9001 and worst is not None
                                        and 0 < worst <= .05 and hud['max_gap_ms'] <= 50 and len(overlap) >= 20 * seconds
                                        and overlap[0] - hud['start'] <= .05 and hud['end'] - overlap[-1] <= .05),
               physical_hud_verified=False, gpu_verified=False, usb_verified=False, driving_approved=False)

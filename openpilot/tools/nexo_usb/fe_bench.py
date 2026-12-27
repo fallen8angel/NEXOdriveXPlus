@@ -20,7 +20,7 @@ MODULES = ('fe_study', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engin
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
            'trt_conv_gelu_experiment', 'ssh_preflight')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '18d3bdc6b746bcccb6cb752c68ad14774f96d878b5b2a7f80d6d402ad42e5365'
+PAYLOAD_SHA = 'fa87d8bb5c712995da38c69f459bdc231ec94be676d2f4c43dc49595b5ac07ec'
 
 
 class Stop(RuntimeError):
@@ -56,7 +56,7 @@ def sources(rev):
   return bundle({name: git('show', f'{rev}:openpilot/tools/{name}') for name in FILES})
 
 
-def bootstrap(expected, run, wait_memory):
+def bootstrap(expected, run, wait_memory, paced=False):
   """Sent as source. Keep the control pipe open after receiving the archive."""
   import base64
   import hashlib
@@ -88,7 +88,7 @@ def bootstrap(expected, run, wait_memory):
       from openpilot.tools.jetson import fe_study
       if Path(fe_study.__file__).parent != archive or (root/'current').resolve(strict=True) != release:
         raise ImportError
-      fe_study.main(run, wait_memory)
+      fe_study.main(run, wait_memory, paced)
   except Exception as exc:
     print(json.dumps(dict(phase='bootstrap', reason=type(exc).__name__, synthetic_passed=False)), flush=True)
 
@@ -233,7 +233,7 @@ def wait_offroad(check, *, clock=time.monotonic, sleep=time.sleep):
     sleep(min(.5, start + 60 - now))
 
 
-def inspect_peer(probe, check, data, run, *, wait=False, wait_memory=False):
+def inspect_peer(probe, check, data, run, *, wait=False, wait_memory=False, paced=False):
   if run and (wait or wait_memory):
     raise Stop('GPU 시험에는 Offroad 대기를 사용할 수 없습니다.')
   expected = wait_offroad(check) if wait else None
@@ -263,7 +263,7 @@ def inspect_peer(probe, check, data, run, *, wait=False, wait_memory=False):
       if check.link_identity() != before:
         raise Stop('HUD 세션, 7000번 리스너 또는 USB 연결이 변경되었습니다.')
       sample = now + 1
-  source = inspect.getsource(bootstrap) + f'\nbootstrap("{hashlib.sha256(data).hexdigest()}", {run!r}, {wait_memory!r})'
+  source = inspect.getsource(bootstrap) + f'\nbootstrap("{hashlib.sha256(data).hexdigest()}", {run!r}, {wait_memory!r}, {paced!r})'
   cmd = [*probe.ssh_command(None), '/opt/carrot-jetlink/venv/bin/python -IB -c ' + shlex.quote(source)]
   guard(True)
   print('콤마 FE 모델 일치 · NCM으로 Jetson을 확인합니다.', flush=True)
@@ -275,7 +275,7 @@ def inspect_peer(probe, check, data, run, *, wait=False, wait_memory=False):
   return response
 
 
-def summarize(reply, run):
+def summarize(reply, run, *, paced=False):
   if not isinstance(reply, dict):
     raise Stop('Jetson 응답 형식 오류입니다.')
   def label(value):
@@ -303,6 +303,19 @@ def summarize(reply, run):
         row = reply.get(device+'_'+group)
         if isinstance(row, dict):
           print(device.upper(), group, {label(k): v for k, v in row.items() if type(v) in (int, float)})
+    if paced:
+      if reply.get('panel') and isinstance(reply['panel'], dict):
+        print('동시 관측된 패널 쓰기 · 물리 화면 미검증', {label(k): v for k, v in reply['panel'].items() if type(v) in (int, float)})
+      else:
+        print('동시 관측 가능한 패널 쓰기 기록이 없습니다. 실제 HUD 20fps는 미확인입니다.')
+      metrics = reply.get('paced')
+      if isinstance(metrics, dict):
+        print('GPU 합성 9,001개 시간 구간 · 원본 148개 입력 반복 · 실제 HUD 미검증',
+              {label(k): v for k, v in metrics.items() if type(v) is int})
+      if 'reason' not in reply and (not isinstance(metrics, dict) or any(type(metrics.get(k)) is not int or metrics[k] != v
+          for k, v in (('frames', 9001), ('elements', 9001 * 2576), ('different_values', 0), ('late', 0)))
+          or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000):
+        raise Stop('GPU 장시간 시험 증거가 불완전합니다.')
   if 'reason' in reply:
     raise Stop('Jetson 확인 필요 · ' + label(reply['reason']))
   for current, minimum, floor in (('ram_mib', 'required_mib', 6656), ('free_mib', 'required_free_mib', 4096)):
@@ -324,10 +337,13 @@ def main():
   modes = parser.add_mutually_exclusive_group(required=True)
   modes.add_argument('--inspect-fe', action='store_true')
   modes.add_argument('--run-fe-synthetic', action='store_true')
+  parser.add_argument('--paced-9001', action='store_true', help='분리 시험대에서 합성 출력 검사 후 50ms 간격 반복 검사를 추가합니다.')
   parser.add_argument('--wait-offroad', action='store_true', help='사전 조회에만 최대 60초의 로컬 전환 대기를 추가합니다.')
   parser.add_argument('--wait-memory', action='store_true', help='Offroad 사전 조회에서만 최대 120초간 연속 여유 RAM 표본을 확인합니다.')
   parser.add_argument('--disconnected-bench', action='store_true')
   args = parser.parse_args()
+  if args.paced_9001 and not args.run_fe_synthetic:
+    parser.error('--paced-9001은 분리 시험대의 합성 시험 전용입니다.')
   if args.wait_memory and not args.inspect_fe:
     parser.error('--wait-memory는 --inspect-fe 사전 조회에만 사용할 수 있습니다.')
   if args.wait_offroad and not args.inspect_fe:
@@ -341,8 +357,8 @@ def main():
     from openpilot.tools.nexo_usb import probe
     if args.inspect_fe:
       check.bulk()
-    reply = inspect_peer(probe, check, data, args.run_fe_synthetic, wait=args.wait_offroad, wait_memory=args.wait_memory)
-    summarize(reply, args.run_fe_synthetic)
+    reply = inspect_peer(probe, check, data, args.run_fe_synthetic, wait=args.wait_offroad, wait_memory=args.wait_memory, paced=args.paced_9001)
+    summarize(reply, args.run_fe_synthetic, paced=args.paced_9001)
   except Stop as exc:
     print('중단 ·', exc)
     return 1

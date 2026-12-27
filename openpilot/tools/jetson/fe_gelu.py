@@ -56,15 +56,27 @@ def export(source, directory):
 
 
 def record(report, group, actual, expected):
-  from openpilot.tools.jetson import model_accuracy as accuracy
-  metrics = accuracy.comparison(actual, expected)['outputs']
+  import numpy as np
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  from openpilot.tools.jetson.model_accuracy import SLICES
+  # Exact FP16 comparison on the hot path. Only materialize error diagnostics
+  # for a mismatch. This includes signed zero and the entire output tail.
+  for values in (actual, expected):
+    validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
   row = report.setdefault(group, dict(frames=0, elements=0, different_values=0, first_difference=None, max_abs_error=0.))
   row['frames'] += 1
-  row['elements'] += metrics['elements']
-  row['different_values'] += metrics['different_values']
-  row['max_abs_error'] = max(row['max_abs_error'], metrics['max_abs_error'])
-  if metrics['different_values'] and row['first_difference'] is None:
-    row['first_difference'] = row['frames']
+  row['elements'] += 2576
+  a, b = actual['outputs'][0], expected['outputs'][0]
+  mask = a.view(np.uint16) != b.view(np.uint16)
+  if not mask.any():
+    return
+  row['different_values'] += int(mask.sum())
+  row['max_abs_error'] = max(row['max_abs_error'], float(np.abs(a.astype(np.float64) - b.astype(np.float64)).max()))
+  row['signed_zeros'] = row.get('signed_zeros', 0) + int(np.count_nonzero(mask & (a == b)))
+  start, end = SLICES['hidden_state']
+  row['hidden_differences'] = row.get('hidden_differences', 0) + int(mask[start:end].sum())
+  if row['first_difference'] is None:
+    row.update(first_difference=row['frames'], first_index=int(mask.argmax()))
 
 
 def _sequence(contract, spec, step, *, original):
@@ -194,6 +206,125 @@ def gpu_check(trial, engine, *, baseline=None):
   report = compare(baseline, run, audit=audit)
   report['bit_exact'] &= all(report[name]['different_values'] == 0 for name in ('raw_vs_replay', 'repeat_vs_replay'))
   return report
+
+
+PACED_FRAMES = 9001
+PERIOD_NS = 50_000_000
+
+
+def panel_sample(path=Path('/dev/shm/nexo-jetson/hud-status.json')):
+  """Only read the existing renderer. Never acquire a display or send it test frames."""
+  import os
+  import stat
+  try:
+    with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK | os.O_NOFOLLOW)) as stream:
+      info = os.fstat(stream.fileno())
+      if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 65536:
+        return None
+      panel = json.loads(stream.read(info.st_size))
+    trace = panel['hud_pipeline_trace']
+    stamp = trace['last_write_mono']
+    counters = tuple(trace[k] for k in ('completed_writes', 'vehicle_writes', 'panel_interval_over_50ms', 'panel_interval_over_100ms'))
+    if (type(stamp) in (int, float) and 0 < stamp <= 1e10 and stamp == panel['updated'] == panel['last_panel_send_mono']
+        and type(panel['pid']) is int and panel['pid'] > 0 and all(type(n) is int and 0 <= n < 1 << 63 for n in counters)
+        and counters[1] <= counters[0] and counters[3] <= counters[2] < counters[0]):
+      return round(stamp * 1e9), panel['pid'], *counters
+  except (OSError, KeyError, ValueError, TypeError, RecursionError):
+    pass
+  return None
+
+
+def panel_overlap(samples, start, end):
+  """Use the Jetson monotonic clock of the paced worker. Do not extrapolate across either boundary."""
+  points = []
+  for now, value in samples:
+    if not value or not 0 <= now - value[0] < 2_000_000_000:
+      return None
+    if start <= value[0] <= end:
+      points.append(value)
+  if len(points) < 2 or points[0][0] - start > 2_000_000_000 or end - points[-1][0] > 2_000_000_000:
+    return None
+  for a, b in zip(points, points[1:], strict=False):
+    writes, vehicle, over50, over100 = (y-x for x, y in zip(a[2:], b[2:], strict=True))
+    if (a[1] != b[1] or not 0 < b[0] - a[0] <= 2_000_000_000 or not 0 <= vehicle <= writes
+        or not 0 <= over100 <= over50 <= writes or writes == 0):
+      return None
+  elapsed = points[-1][0] - points[0][0]
+  writes, vehicle, over50, over100 = (b-a for a, b in zip(points[0][2:], points[-1][2:], strict=True))
+  return dict(observed_ms=elapsed/1e6, writes=writes, vehicle=vehicle, over50=over50, over100=over100,
+              write_hz=round(writes * 1e9 / elapsed, 3))
+
+
+def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, observe=None):
+  """Repeat independent FE cases at fixed deadlines. Never reuse a late slot or hide a dropped frame."""
+  import numpy as np
+  from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
+  contract, spec, _, outputs = baseline
+  if contract['sha256'] != MODEL_SHA or spec.sha256 != MODEL_SHA or len(outputs) != 8 + FRAMES:
+    raise ValueError('Incomplete FE baseline')
+  result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_gap_ns=0)
+  start = previous = None
+  panel = []
+  count = 0
+
+  class Finished(Exception):
+    pass
+
+  def step(group, feeds):
+    nonlocal start, previous, count
+    label, data = outputs[count % len(outputs)]
+    if label != group:
+      raise ValueError('FE frame order changed')
+    if start is None:
+      start = clock()
+    # One bounded status read per second in the worker, counted against the
+    # same budget as queue preparation. The safety supervisor never waits for it.
+    if observe is not None and count % 20 == 0:
+      point = observe()
+      panel.append((clock(), point))
+    slot = start + count * PERIOD_NS
+    now = clock()
+    if now < slot:
+      sleep((slot - now) / 1e9)
+    if not slot <= clock() < slot + PERIOD_NS:
+      result['late'] += 1
+      raise Finished
+    actual = run(feeds)
+    expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
+    record(result, 'outputs', actual, expected)
+    end = clock()
+    count += 1
+    result['max_slot_ns'] = max(result['max_slot_ns'], end - slot)
+    if previous is not None:
+      result['max_gap_ns'] = max(result['max_gap_ns'], end - previous)
+    previous = end
+    result['late'] += int(not 0 < end - slot < PERIOD_NS)
+    if count == PACED_FRAMES or result['late'] or result['outputs']['different_values']:
+      raise Finished
+    return actual['outputs']
+
+  try:
+    # Recreate queues and RNG at each 148-frame boundary, just as the baseline did.
+    for _ in range((PACED_FRAMES + len(outputs) - 1) // len(outputs)):
+      _sequence(contract, spec, step, original=False)
+  except Finished:
+    pass
+  if panel and count == PACED_FRAMES:
+    result['panel'] = panel_overlap(panel, start, previous)
+  return result
+
+
+def paced_passed(result):
+  if not isinstance(result, dict) or not isinstance(result.get('outputs'), dict):
+    return False
+  row = result['outputs']
+  return (result.get('physical_hud_verified') is False and result.get('vehicle_fallback_verified') is False
+          and type(result.get('late')) is int and result['late'] == 0
+          and type(result.get('max_slot_ns')) is int and 0 < result['max_slot_ns'] < PERIOD_NS
+          and type(result.get('max_gap_ns')) is int and 0 < result['max_gap_ns'] < 2 * PERIOD_NS
+          and all(type(row.get(k)) is int and row[k] == v for k, v in (
+            ('frames', PACED_FRAMES), ('elements', PACED_FRAMES * 2576), ('different_values', 0)))
+          and type(row.get('max_abs_error')) in (int, float) and row['max_abs_error'] == 0 and row.get('first_difference', -1) is None)
 
 
 def accepted(report, require_timing=False):
