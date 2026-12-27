@@ -150,7 +150,61 @@ def supervise(root, release, config, cache, lock, supervisor):
     return result
 
 
-def study(root, run, report):
+def host_boot(path=Path('/usr/lib/systemd/system-generators/nexo-fe-boot'), socket_path=Path('/run/nexo-fe-ai3.sock')):
+  """Read the parked kit's host entry without connecting to the activation socket."""
+  import hashlib
+  import re
+  # parked_roots.check_board at 765111b2. Never infer an approved account
+  # from the management SSH UID. Test only the UID embedded by the kit.
+  try:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_gid or stat.S_IMODE(info.st_mode) != 0o755
+        or info.st_nlink != 1 or not 0 < info.st_size <= 131072):
+      return 'unverified'
+    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+      if not os.path.samestat(info, os.fstat(stream.fileno())):
+        return 'unverified'
+      data = stream.read(131073)
+    # The generator embeds Python bytes literals with escaped line breaks.
+    match = re.search(rb'\\nSocketUser=([1-9][0-9]{3,4})\\n', data)
+    if not match or int(match[1]) >= 65534:
+      return 'unverified'
+    for pattern in (br'\nhandoff(%s)\n', br'\nSocketUser=%s\n'):
+      if data.count(pattern % match[1]) != 1:
+        return 'unverified'
+      data = data.replace(pattern % match[1], pattern % b'<uid>')
+    if hashlib.sha256(data).hexdigest() != 'c341e40fdc98190865d7652a6e7a1c55e3179bf38536af338017d302fb721ee7':
+      return 'unverified'
+  except FileNotFoundError:
+    return 'missing'
+  except OSError:
+    return 'unverified'
+  try:
+    sock = socket_path.lstat()
+    if stat.S_ISSOCK(sock.st_mode) and sock.st_uid == int(match[1]):
+      return 'file_and_socket_observed'
+  except OSError:
+    pass
+  return 'file_only'
+
+
+def inspect_memory(supervisor, current, cache, port, report):
+  """Inspection only. A stable interval cannot schedule an engine build."""
+  lease = supervisor.GuardLease(lambda: reverse(port) == port)
+  try:
+    lease.start()
+    result = supervisor.wait_for_headroom(lease.allowed, current, lambda: shutil.disk_usage(cache).free >= supervisor.DISK_MIN)
+    require(lease.allowed() and current(), 'INSPECTION_GUARD')
+  finally:
+    require(lease.close() and not lease.failure, 'WATCHDOG_CLOSE')
+  require(reverse(port) == port and current(), 'INSPECTION_GUARD')
+  report.update(memory_samples=result['samples'], stable_samples=result['longest_stable_samples'],
+                ram_mib=supervisor.available() >> 20, free_mib=shutil.disk_usage(cache).free >> 20)
+  require(result['status'] == 'entry_headroom_observed', result['status'])
+
+
+def study(root, run, report, *, wait_memory=False):
+  require(not (run and wait_memory), 'INSPECTION_ONLY')
   from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
   require(root == ROOT and os.geteuid() != 0 and sys.flags.isolated, 'ISOLATION')
   require(supervisor.START_MIN >= 6656 << 20 and supervisor.RUNTIME_FLOOR >= 2 << 30
@@ -169,9 +223,13 @@ def study(root, run, report):
   report.update(missing=missing, ram_mib=supervisor.available() >> 20, required_mib=supervisor.START_MIN >> 20,
                 free_mib=shutil.disk_usage(cache).free >> 20, required_free_mib=supervisor.DISK_MIN >> 20)
   report['phase'] = 'reverse_ssh'
-  reverse()
+  port = reverse()
   report.update(phase='resource_check', reverse_offroad=True)
+  if not run:
+    report['host_boot'] = host_boot()
   require(not missing, 'MISSING_PACKAGES')
+  if wait_memory:
+    inspect_memory(supervisor, lambda: still_current(root, release, config), cache, port, report)
   require(report['ram_mib'] >= report['required_mib'], 'RAM_RESERVE')
   require(report['free_mib'] >= report['required_free_mib'], 'DATA_SPACE')
   path = cache/'nexo-engine-preparation.lock'
@@ -198,10 +256,10 @@ def study(root, run, report):
     report.update(result, phase='complete')
 
 
-def main(run):
+def main(run, wait_memory=False):
   report = dict(phase='preflight', synthetic_passed=False, driving_approved=False, production_cache_published=False)
   try:
-    study(ROOT, run, report)
+    study(ROOT, run, report, wait_memory=wait_memory)
   except Exception as exc:
     report.update(synthetic_passed=False, reason=str(exc) if isinstance(exc, Blocked) else type(exc).__name__)
   print(json.dumps(report, allow_nan=False), flush=True)

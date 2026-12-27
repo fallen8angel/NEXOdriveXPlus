@@ -1,5 +1,6 @@
 """Workstation-only FE parity and 9001 paced TCP HUD messages. No hardware or vehicle claims."""
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing
 import json
 from pathlib import Path
 import socket
@@ -47,13 +48,13 @@ def loopback(stop, count=9001):
           received.append(time.monotonic())
           total += tx.last_send['bytes_written']
         elapsed = received[-1] - received[0]
-        return dict(messages=len(received), elapsed_s=elapsed, bytes=total, missed_slots=missed, dropped=tx.status['tx_dropped'],
+        return dict(messages=len(received), start=received[0], end=received[-1], elapsed_s=elapsed, bytes=total,
+                    missed_slots=missed, dropped=tx.status['tx_dropped'],
                     rate_hz=(count - 1) / elapsed, max_gap_ms=max(b - a for a, b in zip(received, received[1:], strict=False)) * 1000)
 
 
 def recovery():
   """Exercise the existing seven socket failures with real FE CPU feedback on a workstation."""
-  from contextlib import closing
   import platform
   import numpy as np
   from jetlink.spec import spec_from_onnx
@@ -92,36 +93,68 @@ def recovery():
     bench.HOME_HUD, bench.JETLINK_RENDERER = flags
 
 
+def joint_result(hud, stamps, rounds):
+  """Use only completed calls inside the TCP window, never count a partial round as 148 on time."""
+  overlap = [stamp for stamp in stamps if hud['start'] <= stamp <= hud['end']]
+  worst = max((b - a for a, b in zip(overlap, overlap[1:], strict=False)), default=None)
+  seconds = hud['end'] - hud['start']
+  transport = hud['messages'] == 9001 and hud['missed_slots'] == 0 and hud['dropped'] == 0
+  return dict(scope='CPU synthetic replay and localhost TCP', cpu_rounds=rounds,
+              cpu_completed_in_window=len(overlap), cpu_hz=len(overlap) / seconds,
+              cpu_max_gap_ms=None if worst is None else 1000 * worst, hud=hud, tcp_slots_complete=transport,
+              joint_deadlines_met=bool(transport and rounds and len(overlap) >= 9001 and worst is not None
+                                       and 0 < worst <= .05 and hud['max_gap_ms'] <= 50 and len(overlap) >= 20 * seconds
+                                       and overlap[0] - hud['start'] <= .05 and hud['end'] - overlap[-1] <= .05),
+              physical_hud_verified=False, gpu_verified=False, usb_verified=False, driving_approved=False)
+
+
 def main():
   import argparse
+  from openpilot.tools.jetson.model_accuracy import CPUReference
+  from openpilot.tools.jetson.prepare_engine import digest
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument('--recovery', action='store_true', help='Run only the seven isolated socket failures')
-  if parser.parse_args().recovery:
+  modes = parser.add_mutually_exclusive_group()
+  modes.add_argument('--recovery', action='store_true', help='Run only the seven isolated socket failures')
+  modes.add_argument('--suite', action='store_true', help='Include recovery and require both 50 ms deadlines')
+  args = parser.parse_args()
+  if args.recovery:
     report = recovery()
     print(json.dumps(report, allow_nan=False))
-    return 0 if report['under_700_ms'] else 1
-  # A CPU model reload can hold the GIL for longer than a HUD period.
-  # Keep socket pacing independent, as on the two real display processes.
+    return 0 if report['under_700_ms'] and report['under_237_ms'] else 1
   context = multiprocessing.get_context('spawn')
   rx, cancel = context.Pipe(duplex=False)
   with rx, cancel, tempfile.TemporaryDirectory() as tmp, ProcessPoolExecutor(max_workers=1, mp_context=context) as executor:
-    trial = fe_gelu.export(Path(__file__).resolve().parents[3] / MODEL, Path(tmp) / 'models')
-    runner = executor.submit(loopback, rx)
+    source = Path(__file__).resolve().parents[3] / MODEL
+    trial = fe_gelu.export(source, Path(tmp) / 'models')
+    baseline = fe_gelu.reference(source)
+    if digest(trial['onnx']) != fe_gelu.CANDIDATE:
+      raise ValueError('Changed FE candidate')
     passes = 0
-    try:
-      while not runner.done():
-        report = fe_gelu.cpu_check(trial)
-        if not fe_gelu.accepted(report):
-          raise ValueError('FE CPU parity rejected')
-        passes += 1
-        print(json.dumps(dict(round=passes, cpu=report)), flush=True)
-    except BaseException:
-      cancel.send(True)
-      raise
-    hud = runner.result()
-    print(json.dumps(dict(scope='x86 CPU repeats and localhost TCP', cpu_rounds=passes, hud=hud,
-                          physical_hud_verified=False, gpu_verified=False, usb_verified=False, driving_approved=False)))
-    return int(bool(hud['missed_slots'] or hud['dropped'] or not passes))
+    stamps = []
+    with closing(CPUReference(trial['onnx'], threads=1)) as candidate:
+      def run(feeds):
+        values = candidate.run(feeds)
+        stamps.append(time.monotonic())
+        return values
+
+      runner = executor.submit(loopback, rx)
+      try:
+        while not runner.done():
+          report = fe_gelu.compare(baseline, run)
+          if not fe_gelu.accepted(report):
+            raise ValueError('FE CPU parity rejected')
+          passes += 1
+          print(json.dumps(dict(round=passes, cpu=report)), flush=True)
+      except BaseException:
+        cancel.send(True)
+        raise
+    summary = joint_result(runner.result(), stamps, passes)
+  if args.suite:
+    summary['recovery'] = recovery()
+  print(json.dumps(summary, allow_nan=False), flush=True)
+  if args.suite:
+    return int(not (summary['joint_deadlines_met'] and summary['recovery']['under_237_ms'] and summary['recovery']['under_700_ms']))
+  return int(not (summary['tcp_slots_complete'] and passes))
 
 
 if __name__ == '__main__':

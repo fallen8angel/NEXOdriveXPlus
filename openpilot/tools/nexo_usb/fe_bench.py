@@ -20,7 +20,7 @@ MODULES = ('fe_study', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engin
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
            'trt_conv_gelu_experiment', 'ssh_preflight')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'a90f5c874400d73430417509e6a59cc109a75b299608ab16cf5c2034280eb3ca'
+PAYLOAD_SHA = '18d3bdc6b746bcccb6cb752c68ad14774f96d878b5b2a7f80d6d402ad42e5365'
 
 
 class Stop(RuntimeError):
@@ -56,7 +56,7 @@ def sources(rev):
   return bundle({name: git('show', f'{rev}:openpilot/tools/{name}') for name in FILES})
 
 
-def bootstrap(expected, run):
+def bootstrap(expected, run, wait_memory):
   """Sent as source. Keep the control pipe open after receiving the archive."""
   import base64
   import hashlib
@@ -88,7 +88,7 @@ def bootstrap(expected, run):
       from openpilot.tools.jetson import fe_study
       if Path(fe_study.__file__).parent != archive or (root/'current').resolve(strict=True) != release:
         raise ImportError
-      fe_study.main(run)
+      fe_study.main(run, wait_memory)
   except Exception as exc:
     print(json.dumps(dict(phase='bootstrap', reason=type(exc).__name__, synthetic_passed=False)), flush=True)
 
@@ -233,8 +233,8 @@ def wait_offroad(check, *, clock=time.monotonic, sleep=time.sleep):
     sleep(min(.5, start + 60 - now))
 
 
-def inspect_peer(probe, check, data, run, *, wait=False):
-  if run and wait:
+def inspect_peer(probe, check, data, run, *, wait=False, wait_memory=False):
+  if run and (wait or wait_memory):
     raise Stop('GPU 시험에는 Offroad 대기를 사용할 수 없습니다.')
   expected = wait_offroad(check) if wait else None
   status, reason, _ = local_state(check)
@@ -263,12 +263,12 @@ def inspect_peer(probe, check, data, run, *, wait=False):
       if check.link_identity() != before:
         raise Stop('HUD 세션, 7000번 리스너 또는 USB 연결이 변경되었습니다.')
       sample = now + 1
-  source = inspect.getsource(bootstrap) + f'\nbootstrap("{hashlib.sha256(data).hexdigest()}", {run!r})'
+  source = inspect.getsource(bootstrap) + f'\nbootstrap("{hashlib.sha256(data).hexdigest()}", {run!r}, {wait_memory!r})'
   cmd = [*probe.ssh_command(None), '/opt/carrot-jetlink/venv/bin/python -IB -c ' + shlex.quote(source)]
   guard(True)
   print('콤마 FE 모델 일치 · NCM으로 Jetson을 확인합니다.', flush=True)
   with probe.child(cmd) as peer:
-    response = exchange(peer, data, guard, 1020 if run else 50)
+    response = exchange(peer, data, guard, 1020 if run else 180 if wait_memory else 50)
   probe.require_usb_route('usb0')
   guard(True)
   print('관측 표본에서 7000번 리스너와 표시 전용 HUD 세션이 유지되었습니다.')
@@ -286,6 +286,12 @@ def summarize(reply, run):
   for name, key, limit in (('사용 가능 RAM', 'ram_mib', 'required_mib'), ('DATA 여유', 'free_mib', 'required_free_mib')):
     if type(reply.get(key)) is int and type(reply.get(limit)) is int:
       print(name, reply[key], 'MiB · 필요', reply[limit], 'MiB')
+  if not run:
+    host = {'missing': '파일 없음', 'file_only': '파일 일치 · 소켓 미확인',
+            'file_and_socket_observed': '파일 일치 · 소켓 관측'}.get(label(reply.get('host_boot')), '미확인')
+    print('Jetson 부팅 생성기', host, '· 부팅 순서와 USB 왕복은 별도 검사 대상입니다.')
+    if all(type(reply.get(k)) is int for k in ('memory_samples', 'stable_samples')):
+      print('메모리 표본 수', reply['memory_samples'], '· 최장 연속 충족', reply['stable_samples'])
   if reply.get('missing'):
     print('확인되지 않은 모듈', ', '.join(label(s) for s in reply['missing']))
   if run:
@@ -319,8 +325,11 @@ def main():
   modes.add_argument('--inspect-fe', action='store_true')
   modes.add_argument('--run-fe-synthetic', action='store_true')
   parser.add_argument('--wait-offroad', action='store_true', help='사전 조회에만 최대 60초의 로컬 전환 대기를 추가합니다.')
+  parser.add_argument('--wait-memory', action='store_true', help='Offroad 사전 조회에서만 최대 120초간 연속 여유 RAM 표본을 확인합니다.')
   parser.add_argument('--disconnected-bench', action='store_true')
   args = parser.parse_args()
+  if args.wait_memory and not args.inspect_fe:
+    parser.error('--wait-memory는 --inspect-fe 사전 조회에만 사용할 수 있습니다.')
   if args.wait_offroad and not args.inspect_fe:
     parser.error('--wait-offroad는 --inspect-fe 사전 조회에만 사용할 수 있습니다.')
   if args.run_fe_synthetic != args.disconnected_bench:
@@ -330,7 +339,10 @@ def main():
       raise Stop('콤마 일반 계정으로 /data/openpilot에서 실행하세요.')
     check, data = sources(args.commit)
     from openpilot.tools.nexo_usb import probe
-    summarize(inspect_peer(probe, check, data, args.run_fe_synthetic, wait=args.wait_offroad), args.run_fe_synthetic)
+    if args.inspect_fe:
+      check.bulk()
+    reply = inspect_peer(probe, check, data, args.run_fe_synthetic, wait=args.wait_offroad, wait_memory=args.wait_memory)
+    summarize(reply, args.run_fe_synthetic)
   except Stop as exc:
     print('중단 ·', exc)
     return 1

@@ -277,7 +277,7 @@ def compare_outputs(observed, expected):
   return result
 
 
-def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_reference=None, workspace=None):
+def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_reference=None, workspace=None, fe_reference=None):
   import numpy as np
   import onnx
   from onnx.reference import ReferenceEvaluator
@@ -349,8 +349,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                reference_scope='native GPU same synthetic input' if trial['full_model'] else 'ONNX CPU extracted region')
     from openpilot.tools.jetson import fe_gelu
     if trial['name'] == fe_gelu.TRIAL:
+      from openpilot.tools.jetson.prepare_engine import digest
+      if fe_reference is None or digest(trial['source']) != MODEL_SHA:
+        raise ValueError('Original FE reference missing or changed before GPU replay')
       row.update(state='fe_replay', reference_scope='original FE ONNX CPU, independent synthetic histories')
-      row['gpu_replay'] = fe_gelu.gpu_check(trial, engine)
+      row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference)
       if not fe_gelu.accepted(row['gpu_replay'], require_timing=True):
         raise ValueError('FE GPU replay differs from original CPU or missed the 50 ms call budget')
       row.update(state='fe_replay_passed')
@@ -435,10 +438,12 @@ def worker(root, release, stage, samples=100, selected_trial=None):
       raise ValueError('Experimental worker requires the original NEXO model')
     install_carrot_patch()
     from openpilot.tools.jetson import fe_gelu
+    fe_reference = None
     if selected_trial == fe_gelu.TRIAL:
       result['current_trial'] = selected_trial
       trials = [fe_gelu.export(release / MODEL, stage / 'models')]
-      result['cpu_replay'] = fe_gelu.cpu_check(trials[0])
+      fe_reference = fe_gelu.reference(release / MODEL)
+      result['cpu_replay'] = fe_gelu.cpu_check(trials[0], baseline=fe_reference)
       store(report, result)
       if not fe_gelu.accepted(result['cpu_replay']):
         raise ValueError('FE CPU parity failed before TensorRT build')
@@ -454,7 +459,7 @@ def worker(root, release, stage, samples=100, selected_trial=None):
       result['current_trial'] = trial['name']
       store(report, result)
       row, values = run_trial(trial, stage / trial['name'], samples, builder=build, engine_type=checked, trt=trt,
-                              native_reference=baseline, workspace=workspace)
+                              native_reference=baseline, workspace=workspace, fe_reference=fe_reference)
       result['trials'].append(row)
       if selected_trial == fe_gelu.TRIAL and row['state'] != 'fe_replay_passed':
         raise ValueError(row.get('error') or row.get('cleanup_error') or 'Incomplete FE replay')

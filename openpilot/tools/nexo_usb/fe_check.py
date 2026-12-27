@@ -38,6 +38,25 @@ def usb():
   return tuple(read(USB / name) for name in ('ifindex', 'carrier', 'carrier_changes'))
 
 
+def boot_file():
+  """Only the content identity from parked_stock. Never authorizes a transfer."""
+  import hashlib
+  import stat
+  try:
+    info = GENERATOR.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size != 43229:
+      return '형식 또는 크기 불일치'
+    with open(GENERATOR, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK | os.O_NOFOLLOW)) as src:
+      if not os.path.samestat(info, os.fstat(src.fileno())):
+        return '조회 중 변경'
+      digest = hashlib.sha256(src.read(43230)).hexdigest()
+    return '내용 일치' if digest == 'a893886ccfd44da00ad62878dbea965acb375527870fa29fd6922d67dd7fdac2' else '내용 불일치'
+  except FileNotFoundError:
+    return '미등록'
+  except OSError:
+    return '미확인'
+
+
 def bulk():
   name = read(G1 / 'UDC')
   controller = Path('/sys/class/udc') / name if name and '/' not in name and name not in ('.', '..') else None
@@ -60,9 +79,9 @@ def bulk():
       print('세 기능이 함께 연결된 구성', linked or '미확인')
   except (OSError, RuntimeError):
     print('g1 구성 조회 불가')
-  print('콤마 부팅 생성기 파일', GENERATOR.is_file() and not GENERATOR.is_symlink() and os.access(GENERATOR, os.X_OK),
+  print('콤마 부팅 생성기 파일', boot_file(),
         'AI ep0', Path('/dev/ffs-nexo-ai/ep0').exists(), '매핑 파일', Path('/run/nexo-fe-parked/mapped.json').is_file())
-  print('첫 30초 동안은 Jetson 등록·Bulk 왕복·GPU 추론·실제 패널 표시를 판정하지 않습니다.')
+  print('콤마 구성만으로 Jetson 등록·Bulk 왕복·GPU 추론·실제 패널 표시를 판정하지 않습니다.')
 
 
 def cpu():
@@ -254,10 +273,12 @@ PARKED_ERRORS = {
 }
 
 
-def query_7000(*, token=None):
+def query_7000(*, token=None, history=False):
   # One local connection per request. No redirects, proxies, raw response
   # text or automatic retries of a possibly still running parked action.
   stage, timeout = ('관리 서버 상태 GET', 10) if token is None else ('정차·AI 준비 POST', 40)
+  if history:
+    stage = 'Jetson 성능 기록 조회'
   started = time.monotonic()
   print(f'{stage} 시작 · 응답 대기 한도 {timeout}초', flush=True)
   server = http.client.HTTPConnection('127.0.0.1', 7000, timeout=timeout)
@@ -269,7 +290,10 @@ def query_7000(*, token=None):
       server.request('GET', '/api/jetson/status', headers=headers)
     else:
       headers.update({'Content-Type': 'application/json', 'Origin': 'http://127.0.0.1:7000', 'X-Jetson-Token': token})
-      server.request('POST', '/api/jetson/engine-experiment', body=b'{"action":"parked_check"}', headers=headers)
+      if history:
+        server.request('POST', '/api/jetson/action', body=b'{"action":"performance_history"}', headers=headers)
+      else:
+        server.request('POST', '/api/jetson/engine-experiment', body=b'{"action":"parked_check"}', headers=headers)
     phase = '응답 헤더'
     response = server.getresponse()
     phase = '응답 본문'
@@ -305,7 +329,7 @@ def query_7000(*, token=None):
     server.close()
 
 
-def parked_ai():
+def management_token():
   state = query_7000()
   if state is None:
     return False
@@ -316,6 +340,95 @@ def parked_ai():
   if (state.get('ok') is not True or state.get('management_busy') is not False or not isinstance(token, str)
       or not re.fullmatch('[a-f0-9]{64}', token)):
     print('관리 서버 응답 또는 요청 토큰을 확인할 수 없습니다.')
+    return False
+  return token
+
+
+def history_summary(reply, elapsed):
+  """Jetson times are local. Include HTTP time conservatively in the age bound."""
+  history = as_dict(as_dict(reply).get('history'))
+  rows = history.get('samples')
+  age = history.get('age_s')
+  if (as_dict(reply).get('ok') is not True or not all(history.get(k) is True for k in ('available', 'fresh', 'read_only'))
+      or not number(age) or not number(elapsed) or age + elapsed >= 20 or not isinstance(rows, list)
+      or not 1 <= len(rows) <= 48 or any(not isinstance(r, dict) or not number(r.get('jetson_mono_s')) for r in rows)):
+    return None
+  stamps = [r['jetson_mono_s'] for r in rows]
+  if any(b <= a for a, b in zip(stamps, stamps[1:], strict=False)):
+    return None
+
+  def memory(row):
+    kb = row.get('memavailable_kb')
+    return kb if type(kb) is int and 0 < kb <= 16 * 1024**2 else None
+
+  def counter(key):
+    # Ignore an uninitialised prefix. Do not bridge a reboot, a stale trace
+    # or missing observations to assert an uninterrupted interval.
+    start = last = None
+    for row in rows:
+      value = row.get(key)
+      trace_age = row.get('hud_trace_age_s')
+      if type(value) is not int or value < 0 or not number(trace_age) or trace_age >= 2:
+        if last is not None:
+          return None
+        continue
+      now = row['jetson_mono_s']
+      if last is not None:
+        if value < last[1] or now - last[0] > 10:
+          return None
+      else:
+        start = now, value
+      last = now, value
+    if start and last[0] > start[0]:
+      return last[1] - start[1], round(last[0] - start[0], 1)
+    return None
+
+  latest = memory(rows[-1])
+  valid = [m for r in rows if (m := memory(r)) is not None]
+  target = 6656 * 1024
+  loads = {key: value for key in ('cpu_busy_pct', 'gpu_load_pct') if number(value := rows[-1].get(key)) and value <= 100}
+  return dict(samples=len(rows), age_bound_s=round(age + elapsed, 2), loads=loads, valid=len(valid),
+              available_mib=latest // 1024 if latest else None,
+              shortfall_mib=math.ceil(max(0, target - latest) / 1024) if latest else None,
+              above=sum(m >= target for m in valid), gaps=counter('panel_gap_count'), expired=counter('encoder_expired_count'))
+
+
+def remote_status():
+  """One existing management read, even Onroad. Never transition to a parked or bench mode."""
+  before = link_identity()
+  analyze(observe())
+  if not before or link_identity() != before:
+    print('기존 NCM·7000번·HUD 세션을 확인할 수 없어 Jetson 조회를 생략했습니다.')
+    return False
+  token = management_token()
+  if not token or link_identity() != before:
+    return False
+  start = time.monotonic()
+  reply = query_7000(token=token, history=True)
+  info = history_summary(reply, time.monotonic() - start)
+  if link_identity() != before:
+    print('조회 도중 NCM·7000번 또는 HUD 세션이 바뀌어 결과를 사용하지 않습니다.')
+    return False
+  if not info:
+    print('Jetson의 최신 읽기 전용 기록이 확인되지 않았습니다.')
+    return False
+  print('Jetson 기록', info['samples'], '개 · 최근 기록 경과 상한', info['age_bound_s'], '초')
+  if info['available_mib'] is None:
+    print('현재 여유 RAM 미확인')
+  else:
+    print('여유 RAM', info['available_mib'], 'MiB · 6656 MiB까지 부족량', info['shortfall_mib'], 'MiB')
+  print('RAM 기준 충족 표본', info['above'], '/', info['valid'], '· 유효 표본 기준')
+  print('Jetson CPU %', info['loads'].get('cpu_busy_pct', '미확인'), 'GPU %', info['loads'].get('gpu_load_pct', '미확인'))
+  for key, name in (('gaps', '패널 지연'), ('expired', '인코더 만료')):
+    value = info[key]
+    print(name, f'{value[1]}초 동안 {value[0]}회 증가' if value else '연속된 유효 표본 부족 또는 초기화')
+  print('검사 전후 NCM·7000번·HUD 세션 표본 일치 · 부팅 등록, Bulk 전송, GPU 시험은 실행하지 않았습니다.')
+  return info['available_mib'] is not None
+
+
+def parked_ai():
+  token = management_token()
+  if not token:
     return False
   reply = query_7000(token=token)
   if reply is None:
@@ -397,10 +510,15 @@ def persistent_bulk(before):
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+  parser.add_argument('--remote-status', action='store_true', help='원격 시동 중 로컬 상태와 Jetson의 기존 성능 기록만 조회합니다.')
   parser.add_argument('--ai-status-only', action='store_true', help='30초 관측과 USB 검사 없이 기존 정차 전용 AI 상태만 조회합니다.')
   parser.add_argument('--parked-ai', action='store_true', help='관측 후 7000번 서버의 기존 정차 전용 AI 준비 조회를 요청합니다.')
   parser.add_argument('--persistent-bulk', action='store_true', help='AI 준비 조회 후 양쪽 등록과 부팅을 확인하고 조건 충족 시에만 왕복합니다.')
   args = parser.parse_args()
+  if args.remote_status:
+    if args.ai_status_only or args.persistent_bulk or args.parked_ai:
+      parser.error('--remote-status는 단독으로 사용해 주세요.')
+    return 0 if remote_status() else 1
   if args.ai_status_only:
     if args.persistent_bulk or args.parked_ai:
       parser.error('--ai-status-only 옵션은 단독으로 사용해 주세요.')

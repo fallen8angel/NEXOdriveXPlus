@@ -21,7 +21,8 @@ def export(source, directory):
   from openpilot.tools.jetson.engine_experiments import interfaces
   from openpilot.tools.jetson.trt_conv_gelu_experiment import GELU, make_candidate
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
-  if hashlib.sha256(source.read_bytes()).hexdigest() != MODEL_SHA:
+  from openpilot.tools.jetson.prepare_engine import digest
+  if digest(source) != MODEL_SHA:
     raise ValueError('Expected the original FE model')
   directory.mkdir(exist_ok=False)
   island = directory / 'island.onnx'
@@ -66,67 +67,99 @@ def record(report, group, actual, expected):
     row['first_difference'] = row['frames']
 
 
-def compare(source, run, *, audit=None):
-  """Static cases followed by independent Jetlink histories, including hidden state."""
+def _sequence(contract, spec, step, *, original):
+  """Regenerate the deterministic stimulus. Each backend feeds back only its own state."""
   import numpy as np
   from jetlink.queues import PolicyQueues
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  for i in range(accuracy.CASES):
+    feeds = accuracy.feeds_for_case(contract, i)
+    if not original:
+      for name in ('img', 'big_img'):
+        feeds[name] = feeds[name].astype(np.float16)
+    step('static', feeds)
+  queue = PolicyQueues(spec)
+  state = np.zeros(spec.packed_nelem, np.float32)
+  rng = np.random.default_rng(2019)
+  for i in range(FRAMES):
+    image = rng.integers(0, 256, spec.warped_shape, dtype=np.uint8)
+    if i % 5 == 0:
+      image.fill((i * 17) % 256)
+    state[:8] = 0
+    state[i % 8] = 1
+    state[8:12] = [1, 0, i / FRAMES, -.125]
+    feeds = queue.step(image, state)
+    if original:
+      for name in ('img', 'big_img'):
+        feeds[name] = feeds[name].astype(np.uint8)
+    output = step('recurrent', feeds)
+    state[-spec.feat_dim:] = output[0, spec.output_slices['hidden_state']]
+
+
+def reference(source):
+  """Close ORT before the second session or TRT. Keep 762,496 output bytes, no images."""
+  import numpy as np
   from jetlink.spec import spec_from_onnx
   from openpilot.tools.jetson import model_accuracy as accuracy
-  from openpilot.tools.jetson.onnx_contract import inspect_model
+  from openpilot.tools.jetson.onnx_contract import inspect_model, validate_outputs
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   contract = inspect_model(source, MODEL_SHA)
   spec = spec_from_onnx(str(source), frame_skip=4)
   if spec.sha256 != MODEL_SHA:
     raise ValueError('Unexpected FE queue specification')
-  report = dict(machine=platform.machine(), source_sha256=MODEL_SHA, candidate_sha256=CANDIDATE, synthetic=True,
-                vehicle_approved=False, production_cache_published=False)
-  durations = []
+  outputs = []
   with closing(accuracy.CPUReference(source, threads=1)) as original:
-    report['reference'] = dict(original.evidence, intra_op_threads=1)
-
-    def step(group, inputs, trial_inputs):
+    def step(group, inputs):
       expected = original.run(inputs)
-      start = time.perf_counter_ns()
-      actual = run(trial_inputs)
-      durations.append((time.perf_counter_ns() - start) / 1e6)
-      record(report, group, actual, expected)
-      if audit is not None:
-        audit(report, trial_inputs, actual)
-      return expected, actual
+      validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
+      outputs.append((group, expected['outputs'].tobytes()))
+      return expected['outputs']
+    _sequence(contract, spec, step, original=True)
+    return contract, spec, dict(original.evidence, intra_op_threads=1), tuple(outputs)
 
-    for i in range(accuracy.CASES):
-      feeds = accuracy.feeds_for_case(contract, i)
-      step('static', feeds, {k: v.astype(np.float16) if k in ('img', 'big_img') else v for k, v in feeds.items()})
-    # Same 2019 sequence as the disconnected level5 replay. Its source is
-    # embedded in legacy remote workers and isn't part of the protected bundle.
-    queues = [PolicyQueues(spec), PolicyQueues(spec)]
-    states = np.zeros((2, spec.packed_nelem), np.float32)
-    rng = np.random.default_rng(2019)
-    for i in range(FRAMES):
-      image = rng.integers(0, 256, spec.warped_shape, dtype=np.uint8)
-      if i % 5 == 0:
-        image.fill((i * 17) % 256)
-      states[:, :8] = 0
-      states[:, i % 8] = 1
-      states[:, 8:12] = [1, 0, i / FRAMES, -.125]
-      inputs = [q.step(image, s) for q, s in zip(queues, states, strict=True)]
-      for name in ('img', 'big_img'):
-        inputs[0][name] = inputs[0][name].astype(np.uint8)
-      for k, values in enumerate(step('recurrent', *inputs)):
-        states[k, -spec.feat_dim:] = values['outputs'][0, spec.output_slices['hidden_state']]
+
+def compare(baseline, run, *, audit=None):
+  import numpy as np
+  from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
+  contract, spec, evidence, outputs = baseline
+  if contract['sha256'] != MODEL_SHA or spec.sha256 != MODEL_SHA or len(outputs) != 8 + FRAMES:
+    raise ValueError('Incomplete FE baseline')
+  report = dict(machine=platform.machine(), source_sha256=MODEL_SHA, candidate_sha256=CANDIDATE, synthetic=True,
+                vehicle_approved=False, production_cache_published=False, reference=evidence)
+  durations = []
+
+  def step(group, feeds):
+    label, data = outputs[len(durations)]
+    if label != group:
+      raise ValueError('FE frame order changed')
+    expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
+    start = time.perf_counter_ns()
+    actual = run(feeds)
+    durations.append((time.perf_counter_ns() - start) / 1e6)
+    record(report, group, actual, expected)
+    if audit is not None:
+      audit(report, feeds, actual)
+    return actual['outputs']
+
+  _sequence(contract, spec, step, original=False)
+  if len(durations) != len(outputs):
+    raise ValueError('Incomplete FE replay')
   report['candidate_call_ms'] = dict(samples=len(durations), maximum=max(durations), p95=float(np.percentile(durations, 95)),
                                      at_least_50_ms=sum(v >= 50 for v in durations))
   report['bit_exact'] = all(report[key]['different_values'] == 0 for key in ('static', 'recurrent'))
   return report
 
 
-def cpu_check(trial):
+def cpu_check(trial, *, baseline=None):
   from openpilot.tools.jetson.model_accuracy import CPUReference
+  from openpilot.tools.jetson.prepare_engine import digest
   path = Path(trial['onnx'])
-  if hashlib.sha256(path.read_bytes()).hexdigest() != CANDIDATE:
+  if digest(path) != CANDIDATE:
     raise ValueError('FE candidate changed before reference check')
+  if baseline is None:
+    baseline = reference(Path(trial['source']))
   with closing(CPUReference(path, threads=1)) as candidate:
-    return compare(Path(trial['source']), candidate.run)
+    return compare(baseline, candidate.run)
 
 
 def require_reserve():
@@ -137,7 +170,7 @@ def require_reserve():
   raise MemoryError('FE experiment requires 2 GiB available host memory')
 
 
-def gpu_check(trial, engine):
+def gpu_check(trial, engine, *, baseline=None):
   from openpilot.tools.jetson.engine_candidates import load_verified_inputs
 
   def snapshot(runner):
@@ -158,7 +191,7 @@ def gpu_check(trial, engine):
       load_verified_inputs(engine, feeds)
       record(report, group, snapshot(runner), actual)
 
-  report = compare(Path(trial['source']), run, audit=audit)
+  report = compare(baseline, run, audit=audit)
   report['bit_exact'] &= all(report[name]['different_values'] == 0 for name in ('raw_vs_replay', 'repeat_vs_replay'))
   return report
 

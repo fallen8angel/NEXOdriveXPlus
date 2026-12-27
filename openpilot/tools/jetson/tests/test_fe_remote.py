@@ -1,0 +1,157 @@
+"""FE research regression tests. Never access a vehicle, GPU or external host."""
+import json
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from openpilot.tools.jetson import fe_gelu, fe_study, nexo_n16_candidate_supervisor as supervisor
+from openpilot.tools.nexo_usb import fe_bench, fe_check as check, fe_loopback
+
+
+def response():
+  rows = [dict(jetson_mono_s=5*i, hud_trace_age_s=.1, memavailable_kb=6567*1024, panel_gap_count=v,
+               encoder_expired_count=0, cpu_busy_pct=8.1, gpu_load_pct=4.) for i, v in enumerate([None, 0, 0])]
+  return dict(ok=True, history=dict(fresh=True, available=True, read_only=True, age_s=1.53, samples=rows))
+
+
+def test_ram_and_uninitialised_hud_counter():
+  reply = response()
+  stats = check.history_summary(reply, .5)
+  assert stats['shortfall_mib'] == 89 and stats['above'] == 0 and stats['gaps'] == (0, 5.)
+  rows = reply['history']['samples']
+  rows[-1].update(memavailable_kb=6656*1024, panel_gap_count=2)
+  stats = check.history_summary(reply, 0)
+  assert stats['shortfall_mib'] == 0 and stats['above'] == 1 and stats['gaps'] == (2, 5.)
+  rows[-1]['memavailable_kb'] -= 1
+  assert check.history_summary(reply, 0)['shortfall_mib'] == 1
+  rows[-1].pop('memavailable_kb')
+  assert check.history_summary(reply, 0)['available_mib'] is None
+
+
+@pytest.mark.parametrize('change', [dict(panel_gap_count=None), dict(panel_gap_count=False), dict(panel_gap_count=0),
+                                    dict(jetson_mono_s=20), dict(hud_trace_age_s=8.)])
+def test_no_zero_when_missing_or_reset(change):
+  reply = response()
+  rows = reply['history']['samples']
+  rows[1]['panel_gap_count'] = 1
+  rows[-1].update(panel_gap_count=2)
+  rows[-1].update(change)
+  assert check.history_summary(reply, 0)['gaps'] is None
+
+
+@pytest.mark.parametrize('bad', [dict(age_s=19), dict(fresh=False), dict(read_only=1), dict(samples=[]),
+                                 dict(samples=[{}]), dict(samples=[dict(jetson_mono_s=1)]*2), dict(age_s=float('nan'))])
+def test_no_stale_or_invalid_history(bad):
+  reply = response()
+  reply['history'].update(bad)
+  assert check.history_summary(reply, 1.) is None
+
+
+@pytest.mark.parametrize('bad', ['--persistent-bulk', '--parked-ai', '--ai-status-only', '--remote'])
+def test_incompatible_modes_never_contact_server(monkeypatch, bad):
+  monkeypatch.setattr(sys, 'argv', ['check', '--remote-status', bad])
+  monkeypatch.setattr(check, 'remote_status', lambda: pytest.fail('unexpected remote action'))
+  with pytest.raises(SystemExit):
+    check.main()
+
+
+@pytest.mark.parametrize('mode', ['ok', 'busy', 'changed', 'stale', 'missing'])
+def test_remote_only_reads_history(monkeypatch, capsys, mode):
+  token = 'c'*64
+  links = iter(['link']*3 + ['new' if mode == 'changed' else 'link'])
+  calls = []
+
+  class Server:
+    def __init__(self, host, port, timeout):
+      assert (host, port) == ('127.0.0.1', 7000)
+    def request(self, method, path, body=None, headers=None):
+      calls.append(path)
+      if len(calls) == 1:
+        assert method == 'GET' and path == '/api/jetson/status' and body is None
+        value = dict(ok=True, csrf=token, management_busy=mode == 'busy')
+      else:
+        assert method == 'POST' and path == '/api/jetson/action'
+        assert headers['X-Jetson-Token'] == token and json.loads(body) == {'action': 'performance_history'}
+        value = response()
+        if mode == 'stale':
+          value['history']['age_s'] = 21
+        if mode == 'missing':
+          value = dict(ok=False, error=token)
+      self.data = json.dumps(value).encode()
+    def getresponse(self):
+      return SimpleNamespace(length=len(self.data), status=200, read=lambda n: self.data[:n])
+    def close(self):
+      pass
+
+  monkeypatch.setattr(check.http.client, 'HTTPConnection', Server)
+  monkeypatch.setattr(check, 'observe', list)
+  monkeypatch.setattr(check, 'link_identity', lambda: next(links))
+  monkeypatch.setattr(check, 'parked_ai', lambda: pytest.fail('parked action'))
+  monkeypatch.setattr(check, 'persistent_bulk', lambda *_: pytest.fail('bulk access'))
+  monkeypatch.setattr(sys, 'argv', ['check', '--remote-status'])
+  assert check.main() == (0 if mode == 'ok' else 1)
+  assert len(calls) == (1 if mode == 'busy' else 2)
+  out = capsys.readouterr().out
+  assert token not in out and ('89 MiB' in out) == (mode == 'ok')
+
+
+def test_boot_paths_are_not_followed(tmp_path, monkeypatch):
+  path = tmp_path/'generator'
+  monkeypatch.setattr(check, 'GENERATOR', path)
+  assert check.boot_file() == '미등록' and fe_study.host_boot(path) == 'missing'
+  path.symlink_to(tmp_path/'missing')
+  assert '불일치' in check.boot_file() and fe_study.host_boot(path) == 'unverified'
+
+
+def test_no_automatic_trial_after_memory_wait(monkeypatch):
+  with pytest.raises(fe_study.Blocked, match='INSPECTION_ONLY'):
+    fe_study.study(None, True, {}, wait_memory=True)
+  monkeypatch.setattr(sys, 'argv', ['tool', 'a'*40, '--run-fe-synthetic', '--disconnected-bench', '--wait-memory'])
+  with pytest.raises(SystemExit):
+    fe_bench.main()
+
+
+@pytest.mark.parametrize('case', ['stable', 'changed', 'low', 'lease'])
+def test_memory_observation_does_not_start_worker(monkeypatch, case):
+  closed = []
+  lease = SimpleNamespace(start=lambda: None, allowed=lambda: case != 'lease',
+                          close=lambda: closed.append(True) or True, failure=False)
+  now = [0.]
+  def sleep(seconds):
+    now[0] += seconds
+  def read():
+    return dict(MemAvailable_bytes=supervisor.START_MIN - int(case == 'low'), MemTotal_bytes=8 << 30)
+  def wait(*args):
+    return supervisor.wait_for_headroom(*args, read=read, clock=lambda: now[0], sleep=sleep)
+  mock = SimpleNamespace(GuardLease=lambda _: lease, wait_for_headroom=wait, DISK_MIN=4096 << 20, available=lambda: supervisor.START_MIN)
+  monkeypatch.setattr(fe_study, 'reverse', lambda port: port)
+  monkeypatch.setattr(fe_study, 'shutil', SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=4096 << 20)))
+  report = {}
+  args = mock, lambda: case != 'changed', None, 22, report
+  if case == 'stable':
+    fe_study.inspect_memory(*args)
+    assert report['stable_samples'] == supervisor.WARM_STABLE_SAMPLES
+  else:
+    with pytest.raises(fe_study.Blocked):
+      fe_study.inspect_memory(*args)
+  assert closed == [True] and now[0] <= 120
+
+
+def test_no_implicit_reference_reuse():
+  from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
+  contract = dict(sha256=MODEL_SHA)
+  spec = SimpleNamespace(sha256=MODEL_SHA)
+  with pytest.raises(ValueError, match='Incomplete'):
+    fe_gelu.compare((contract, spec, {}, ()), lambda _: pytest.fail('no inputs'))
+
+
+def test_no_joint_credit_for_tcp_alone():
+  hud = dict(start=5., end=455., messages=9001, missed_slots=0, dropped=0, max_gap_ms=49.9)
+  stamps = [i/25 for i in range(12000)]
+  good = fe_loopback.joint_result(hud, stamps, 80)
+  assert good['cpu_completed_in_window'] == 11251 and good['joint_deadlines_met']
+  assert not any(good[k] for k in ('physical_hud_verified', 'gpu_verified', 'usb_verified', 'driving_approved'))
+  assert not fe_loopback.joint_result(hud, stamps[::2], 80)['joint_deadlines_met']
+  for bad in (dict(missed_slots=1), dict(dropped=1), dict(max_gap_ms=55), dict(messages=9000)):
+    assert not fe_loopback.joint_result({**hud, **bad}, stamps, 80)['joint_deadlines_met']
