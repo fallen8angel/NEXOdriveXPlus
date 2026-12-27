@@ -1025,7 +1025,7 @@ def test_offline_factory_export_needs_both_exact_root_owned_startup_files(tmp_pa
 def test_suite_checks_read_only_identities_before_any_connection(tmp_path, monkeypatch):
   import os
   script = (Path(cpu.__file__).parent/'parked_check.sh').read_text()
-  source = script.split("<<'LOCAL'\n")[1].split("\nverify_local(Path('/'))")[0]
+  source = script.split("<<'LOCAL'\n")[1].split("\nverify_local(Path('/'),")[0]
   launch = script.index('--check-boot-roundtrip </dev/null')
   assert script.index('verify_local(') < launch < script.index('--allow-parked-camera-cpu-to-jetson')
   assert 'set -euo pipefail' in script
@@ -1069,3 +1069,156 @@ def test_suite_checks_read_only_identities_before_any_connection(tmp_path, monke
     path.symlink_to(tmp_path/pair.LAUNCHER)
     with pytest.raises(SystemExit, match='파일 형식'):
       verify(tmp_path)
+
+
+@pytest.mark.parametrize('fault', [None, 'second_link', 'uid', 'masked', 'different', 'changed_host', 'indirect', 'present', 'symlink', 'race'])
+def test_existing_offline_ext4_pair(tmp_path, inputs, monkeypatch, fault):
+  import os
+  from openpilot.tools.nexo_usb import parked_roots as roots
+  comma, jetson, _ = inputs
+  jetson['etc/nv_tegra_release'] = b'# R36 (release), REVISION: 4.7, GCID: fixture'
+  service = 'etc/systemd/system/carrot-jetlink-update-apply.service'
+  jetson[service] = (b'[Unit]\nDescription=Validate and activate staged Jetson release before inference\n' +
+                     b'After=local-fs.target carrot-image-setup.service\nBefore=carrot-jetlink.service carrot-jetlink-hud.service\n' +
+                     b'[Service]\nType=oneshot\nExecStart=/opt/carrot-jetlink/venv/bin/python /opt/carrot-jetlink/updater/update_host.py activate\n' +
+                     b'TimeoutStartSec=1000\nRemainAfterExit=yes\n[Install]\nWantedBy=multi-user.target\n')
+  jetson[service+'.d/storage.conf'] = (b'[Unit]\nRequires=carrot-protected-storage.service\nAfter=carrot-protected-storage.service\n' +
+                                     b'[Service]\nEnvironment=PYTHONDONTWRITEBYTECODE=1\n')
+  if fault == 'changed_host':
+    jetson[service] += b'!'
+  if fault == 'masked':
+    jetson['etc/systemd/system-generators/nexo-fe-boot'] = '/dev/null'
+  boards = (tmp_path/'comma', tmp_path/'jetson')
+  for board, source in zip(boards, (comma, jetson), strict=True):
+    source.update({'usr/bin/busctl': ARM_HEADER, 'usr/lib/systemd/system-generators/systemd-fstab-generator': ARM_HEADER})
+    for name, content in source.items():
+      path = board/name
+      path.parent.mkdir(parents=True, exist_ok=True)
+      if isinstance(content, str):
+        path.symlink_to(content)
+      else:
+        path.write_bytes(content)
+        if name.startswith(('usr/bin/', 'usr/lib/systemd/system-generators/', 'usr/comma/')):
+          path.chmod(0o755)
+  first, second = (p/roots.ENTRY for p in boards)
+  if fault == 'indirect':
+    second.parent.rename(tmp_path/'hidden')
+    second.parent.symlink_to(tmp_path/'hidden')
+  if fault in ('different', 'present'):
+    first.write_bytes(b'original' if fault == 'different' else pair.image.generator())
+    first.chmod(0o755)
+  if fault == 'symlink':
+    first.symlink_to(tmp_path/'untouched')
+  def snapshot():
+    return {p: (p.lstat().st_mode, os.readlink(p) if p.is_symlink() else p.read_bytes())
+            for board in boards for p in board.rglob('*') if p.is_symlink() or p.is_file()}
+  baseline = snapshot()
+  def owned(st):
+    return NS(st_uid=0, st_gid=0, **{k: getattr(st, k) for k in ('st_dev', 'st_ino', 'st_ctime_ns', 'st_mode', 'st_size', 'st_nlink')})
+  class Simulated:
+    def __getattr__(self, key):
+      return getattr(os, key)
+    def stat(self, *args, **kwargs):
+      return owned(os.stat(*args, **kwargs))
+    def fstat(self, fd):
+      return owned(os.fstat(fd))
+    def geteuid(self):
+      return 0
+    getegid = geteuid
+    links = 0
+    def link(self, *args, **kwargs):
+      self.links += 1
+      if self.links == 2:
+        if fault == 'second_link':
+          raise OSError('offline media error')
+        if fault == 'race':
+          second.write_bytes(b'other')
+      return os.link(*args, **kwargs)
+  monkeypatch.setattr(roots, 'os', Simulated())
+  monkeypatch.setattr(roots, 'platform', NS(system=lambda: 'Linux', machine=lambda: 'x86_64'))
+  monkeypatch.setattr(roots, 'offline_devices', lambda paths, *args, **kw: tuple(p.stat().st_dev for p in paths))
+  def run(write=True):
+    old = os.umask(0o022)
+    try:
+      return roots.maintain(*boards, UID+1 if fault == 'uid' else UID, apply=write)
+    finally:
+      os.umask(old)
+  if fault not in (None, 'present'):
+    with pytest.raises((ValueError, OSError)):
+      run()
+    if fault == 'race':
+      assert second.read_bytes() == b'other'
+      baseline[second] = (second.lstat().st_mode, b'other')
+    assert snapshot() == baseline
+    return
+  assert not run(False)['roots']['jetson']['present'] and snapshot() == baseline
+  row = run()
+  assert row['roots']['jetson']['added'] and row['roots']['comma']['added'] == (fault is None)
+  assert not row['boot_verified'] and not row['roundtrip_verified']
+  updated = snapshot()
+  assert first.read_bytes() == pair.image.generator() and second.read_bytes() == pair.image.generator(UID)
+  assert all(updated[key] == value for key, value in baseline.items())
+  assert updated.keys() == baseline.keys() | {first, second}
+  assert all(item['present'] for item in run()['roots'].values()) and snapshot() == updated
+
+
+@pytest.mark.parametrize('fault', [None, 'live', 'submount', 'alias', 'overlay', 'readonly', 'subtree', 'mapped', 'missing', 'duplicate'])
+def test_validate_separate_offline_partitions(tmp_path, monkeypatch, fault):
+  import os
+  from openpilot.tools.nexo_usb import parked_roots as roots
+  devices = (os.makedev(8, 1), os.makedev(8, 17))
+  boards = (tmp_path/'comma', tmp_path/'jetson')
+  for board in boards:
+    board.mkdir()
+  mapping = dict(zip(boards, devices, strict=True))
+  mapping[Path('/usr')] = devices[0] if fault == 'live' else 0
+  stat = Path.stat
+  def view(path, *a, **kw):
+    return NS(st_dev=mapping[path]) if path in mapping else stat(path, *a, **kw)
+  monkeypatch.setattr(Path, 'stat', view)
+  table = f'6 1 8:1 / {boards[0]} rw - ext4 /dev/sda1 rw\n7 1 8:17 / {boards[1]} rw - ext4 /dev/sdb1 rw\n'
+  if fault == 'alias':
+    table += '8 1 8:1 / /usr ro - ext4 /dev/sda1 ro\n'
+  if fault == 'submount':
+    table += f'9 1 8:3 / {boards[1]}/usr rw - ext4 /dev/sda3 rw\n'
+  if fault == 'readonly':
+    table = table.replace('rw -', 'ro -')
+    assert roots.offline_devices(boards, table, write=False) == devices
+  if fault == 'subtree':
+    table = table.replace('8:1 / ', '8:1 /mounted ')
+  if fault == 'overlay':
+    table = table.replace('ext4', 'overlay')
+  if fault == 'mapped':
+    table = table.replace('/dev/sda1', '/dev/dm-0')
+  if fault == 'missing':
+    table = table.splitlines()[0]
+  if fault == 'duplicate':
+    boards = (boards[0], boards[0])
+  if not fault:
+    assert roots.offline_devices(boards, table, write=True) == devices
+  else:
+    with pytest.raises(ValueError):
+      roots.offline_devices(boards, table, write=True)
+
+
+def test_registration_report_exposes_modes_only(tmp_path, monkeypatch):
+  import os
+  vendor = tmp_path/Path(pair.image.REGISTRATION).parent
+  vendor.mkdir(parents=True)
+  name = 'usr/comma/adbd'
+  path = tmp_path/name
+  path.parent.mkdir()
+  path.write_bytes(b'private-string')
+  path.chmod(0o775)
+  (tmp_path/'usr/comma/set_adb.sh').symlink_to(path)
+  lstat = Path.lstat
+  monkeypatch.setattr(Path, 'lstat', lambda p: NS(st_mode=lstat(p).st_mode, st_uid=0, st_dev=lstat(p).st_dev))
+  monkeypatch.setattr(os, 'statvfs', lambda _: NS(f_flag=os.ST_RDONLY))
+  report = cpu.registration_requirements('comma', tmp_path)
+  assert report['vendor'] == 'ro' and report['modes'][name] == '0775'
+  assert report['issues'][name] == 'untrusted_metadata' and report['issues']['usr/comma/set_adb.sh'] == 'wrong_type'
+  assert 'private-string' not in str(report)
+  source = cpu.boot_host_source(inventory=True, order=True)
+  compile(source, '<peer>', 'exec')
+  assert "prerequisites=registration_requirements('jetson')" in source
+  assert 'boot_echo_host' not in source and 'registration_requirements' not in cpu.boot_host_source()

@@ -1843,6 +1843,46 @@ def loaded_unit(unit, *, detail=False):
   return values
 
 
+def registration_requirements(board, root=Path('/')):
+  """Report only fixed offline prerequisites. No writes, guest execution or account data."""
+  import stat
+  vendor = 'usr/lib/systemd/system-generators'
+  required = {vendor: 'directory', vendor+'/systemd-fstab-generator': 'program', 'usr/bin/busctl': 'program'}
+  if board == 'comma':
+    required.update({'usr/comma': 'directory', 'usr/comma/set_adb.sh': 'program', 'usr/comma/adbd': 'program',
+                     'usr/lib/systemd/system/adbd.service': 'file', 'usr/lib/systemd/system/adb-param-watcher.service': 'file',
+                     'usr/lib/systemd/system/adb-param-watcher.path': 'file'})
+  else:
+    service = 'etc/systemd/system/carrot-jetlink-update-apply.service'
+    required.update({service: 'file', service+'.d/storage.conf': 'file'})
+  result = dict(vendor='unknown', backing='unknown', issues={}, modes={})
+  for key, kind in required.items():
+    path = root/key
+    try:
+      if any(not stat.S_ISDIR((root/p).lstat().st_mode) for p in reversed(Path(key).parents)):
+        result['issues'][key] = 'indirect'
+        continue
+      item = path.lstat()
+      result['modes'][key] = f'{stat.S_IMODE(item.st_mode):04o}'
+      if not (stat.S_ISDIR if kind == 'directory' else stat.S_ISREG)(item.st_mode):
+        result['issues'][key] = 'wrong_type'
+      elif item.st_uid or item.st_mode & 0o022:
+        result['issues'][key] = 'untrusted_metadata'
+      elif kind == 'program' and (item.st_mode & 0o6000 or not item.st_mode & 0o100 or not item.st_size):
+        result['issues'][key] = 'bad_executable'
+      elif key == vendor:
+        block = root/f'sys/dev/block/{os.major(item.st_dev)}:{os.minor(item.st_dev)}'
+        if block.is_dir():
+          result['backing'] = 'mapped' if (block/'dm').exists() else 'partition' if (block/'partition').is_file() else 'other'
+        flags = os.statvfs(path).f_flag
+        result['vendor'] = 'noexec' if flags & os.ST_NOEXEC else 'ro' if flags & os.ST_RDONLY else 'rw_unproven'
+    except FileNotFoundError:
+      result['issues'][key] = 'missing'
+    except OSError:
+      result['issues'][key] = 'unavailable'
+  return result
+
+
 def boot_order(board, root=Path('/')):
   """Positive evidence needs PID 1's loaded fragment, dependency and current activation times."""
   import stat
@@ -2072,6 +2112,8 @@ except (OSError, ValueError):
 {inspect.getsource(loaded_unit) if order or routes else ''}
 {inspect.getsource(startup_routes) if routes else ''}
 {"row.update(routes=startup_routes('jetson', row['environment']))" if routes else ''}
+{inspect.getsource(registration_requirements) if order and inventory else ''}
+{"row.update(prerequisites=registration_requirements('jetson'))" if order and inventory else ''}
 {inspect.getsource(boot_order) if order else ''}
 {"row.update(order=boot_order('jetson'))" if order else ''}
 require(usb_interface() == iface and (root/'current').resolve(strict=True) == release, 'Jetson changed')
@@ -2145,6 +2187,14 @@ def inspect_boot(report, args, check, pool, owner=None):
   if report.get('roundtrip_requested'):
     order = row['order'] = dict(comma=guarded_read(report, 'comma_order', check, boot_order, 'comma', pool=pool),
                                 jetson=host.get('order'))
+    if report.get('registration_only') or (host.get('prerequisites') and not all(
+        isinstance(o, dict) and o.get('verified') is True for o in order.values())):
+      row['prerequisites'] = dict(comma=guarded_read(report, 'local_prerequisites', check, registration_requirements, 'comma', pool=pool),
+                                  jetson=host.get('prerequisites'))
+      require(isinstance(row['prerequisites']['jetson'], dict), 'Missing Jetson prerequisite report')
+    if report.get('registration_only'):
+      # Never promote a missing local registration into transfer authority in the same invocation.
+      row['blocked'].append('comma_registration_missing_at_start')
     for board, value in order.items():
       if not isinstance(value, dict) or value.get('verified') is not True:
         row['blocked'].append(board+'_boot_order_unverified')
@@ -3002,6 +3052,7 @@ def main():
   mode.add_argument('--inspect-boot-environment', action='store_true')
   mode.add_argument('--inspect-boot-routes', action='store_true')
   mode.add_argument('--check-boot-roundtrip', action='store_true')
+  mode.add_argument('--inspect-registration', action='store_true')
   parser.add_argument('--check-existing-bulk', action='store_true', help='Only an already mapped, unprivileged FE interface')
   parser.add_argument('--use-parked-ai3', action='store_true', help='Require parked boot proof and an interface-3-only broker for Bulk')
   parser.add_argument('--require-boot-pair', action='store_true', help='Check both boot images and AI3 before camera capture')
@@ -3015,7 +3066,7 @@ def main():
   args = parser.parse_args()
   if not args.allow_parked_camera_cpu_to_jetson and any(value for name, value in vars(args).items()
                                                        if name not in ('parked_fe_no_research', 'inspect_boot_environment',
-                                                                       'inspect_boot_routes', 'check_boot_roundtrip')):
+                                                                       'inspect_boot_routes', 'check_boot_roundtrip', 'inspect_registration')):
     parser.error('Boot checks cannot be combined with any camera trial')
   if args.require_boot_pair and not args.use_parked_ai3:
     parser.error('--require-boot-pair requires --use-parked-ai3')
@@ -3043,8 +3094,9 @@ def main():
     report.update(inventory_only=True, request_bulk=True, restricted=True, policy=None)
     if args.inspect_boot_routes:
       report.update(routes_requested=True)
-  if args.check_boot_roundtrip:
-    report.update(roundtrip_requested=True, roundtrip_verified=False, request_bulk=True, restricted=True, policy=None)
+  if args.check_boot_roundtrip or args.inspect_registration:
+    report.update(registration_only=args.inspect_registration, roundtrip_requested=True, roundtrip_verified=False,
+                  request_bulk=True, restricted=True, policy=None)
   try:
     from openpilot.common.params import Params
     from openpilot.cereal import messaging
@@ -3069,6 +3121,20 @@ def main():
       print('Jetson HUD 시작 전 DATA 복원 관측', b['data_restore_observed'], '· 복원 시작 시 소켓 대상 이미 활성', b['sockets_already_active'])
       print('등록이나 USB 재연결을 실행하지 않았습니다.')
   if report['status'] == 'boot_roundtrip_blocked':
+    row = report['inventory']
+    for key, title in (('comma', '콤마4'), ('jetson', 'Jetson')):
+      state = row['order'].get(key)
+      if not isinstance(state, dict):
+        state = {}
+      print(title, state.get('reason', 'unknown'), '· /usr', row[key]['mounts'].get('/usr', {}).get('mode', 'unknown'))
+      if key in row.get('prerequisites', {}):
+        detail = row['prerequisites'][key]
+        print(title, '생성기 경로', detail.get('vendor'), '· 저장장치', detail.get('backing'))
+        for path, reason in detail.get('issues', {}).items():
+          print('확인 필요', path, detail.get('modes', {}).get(path, '-'), reason)
+    if report.get('registration_only'):
+      print('Jetson 접속 UID', row['host']['worker_uid'], '· 전용 계정 승인 여부는 별도 확인이 필요합니다.')
+      print('부팅 등록 파일은 변경하지 않았습니다. 등록 및 새 부팅 전에는 왕복을 검사할 수 없습니다.')
     print('전용 부팅 조건이 갖춰지지 않아 USB 전송 전에 중단했습니다.', ', '.join(report['inventory']['blocked']))
   if report['status'] == 'boot_roundtrip_verified':
     echo = report['roundtrip']

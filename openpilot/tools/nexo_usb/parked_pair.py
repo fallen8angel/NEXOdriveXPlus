@@ -77,8 +77,9 @@ def startup_programs(archive, names, comma):
       executable(prefix+program, stock_mount=program in ('mount', 'umount'))
     executable('usr/comma/set_adb.sh')
     adbd = executable('usr/comma/adbd')
-    require(adbd.size <= 1 << 20 and hashlib.sha256(archive.extractfile(adbd).read()).hexdigest() == ADBD_SHA,
-            'Unrecognized AGNOS 18.4 adbd')
+    with archive.extractfile(adbd) as stream:
+      require(adbd.size <= 1 << 20 and hashlib.sha256(stream.read()).hexdigest() == ADBD_SHA,
+              'Unrecognized AGNOS 18.4 adbd')
 
 
 def inspect_base(archive, uid, files, *, built=False):
@@ -141,7 +142,8 @@ def inspect_base(archive, uid, files, *, built=False):
         entry = names.get(key)
         require(entry is not None and entry.isfile() and entry.uid == entry.gid == 0
                 and entry.mode == mode and entry.size == size, 'Unexpected AGNOS startup pair')
-        data = archive.extractfile(entry).read()
+        with archive.extractfile(entry) as src:
+          data = src.read()
         require(hashlib.sha256(data).hexdigest() == digest, 'Unknown AGNOS startup content')
         factory[key] = data
 
@@ -151,7 +153,8 @@ def inspect_base(archive, uid, files, *, built=False):
     entry = names.get(key)
     require(entry is not None and entry.isfile() and entry.uid == 0 and not entry.mode & 0o022
             and 0 < entry.size <= limit, 'Missing or untrusted '+key)
-    return archive.extractfile(entry).read()
+    with archive.extractfile(entry) as src:
+      return src.read()
 
   if uid is None:
     # The FFS endpoint owner is selected by name before the first bind.

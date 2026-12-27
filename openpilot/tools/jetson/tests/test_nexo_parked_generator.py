@@ -181,7 +181,7 @@ def test_ssh_is_control_only_and_bytes_require_usb(monkeypatch, fault):
       assert not active
 
 
-@pytest.mark.parametrize('fault', [None, 'missing', 'wrong_pid', 'order', 'no_socket', 'wrong_jetson',
+@pytest.mark.parametrize('fault', [None, 'missing', 'wrong_pid', 'order', 'no_socket', 'wrong_jetson', 'inspect_only',
                                    'reopened', 'replaced', 'listener', 'carrier', 'bad_close', 'other_worker'])
 def test_guarded_boot_check(monkeypatch, fault):
   before = dict(usb0_ifindex=11, carrier=True, port7000_listeners=[14])
@@ -189,15 +189,17 @@ def test_guarded_boot_check(monkeypatch, fault):
   order = dict(verified=fault != 'order', unit_us=22)
   report = dict(ncm_start=before, roundtrip_requested=True, roundtrip_verified=False, status='aborted',
                 bulk=dict(boot_observed=True, image=dict.fromkeys(('unit', 'program', 'wants', 'opt_in'), 'present')))
+  report['registration_only'] = fault == 'inspect_only'
   owner = dict(pid=72, scope='fe_parked_transport_v1')
   calls = []
+  monkeypatch.setattr(c, 'registration_requirements', lambda _: dict(vendor='ro', issues={}))
   def read_peer(report, row, args, check, pool, *, inventory):
     assert inventory
     row.update(host_checked=True, host=dict(worker_uid=1000))
     return dict(status='observed', environment=dict(mounts={}, l4t='36.4.7', storage_marker=fault != 'wrong_jetson'),
                 image=dict.fromkeys(('unit', 'program', 'wants', 'broker'), 'missing' if fault == 'missing' else 'present'),
                 ai3_state='present', worker_uid=1000, ai3_socket=fault != 'no_socket', usb1=True,
-                superspeed=True, interface3=True, ai_interfaces=1, order=order)
+                superspeed=True, interface3=True, ai_interfaces=1, order=order, prerequisites=dict(vendor='ro', issues={}))
   def exchange(peer, guard, deadline, evidence, confirm):
     assert peer.stdin.closed and deadline > time.monotonic()
     confirm()
@@ -222,7 +224,7 @@ def test_guarded_boot_check(monkeypatch, fault):
   monkeypatch.setattr(c.probe, 'require_usb_route', lambda dev: None)
   monkeypatch.setattr(c.probe, 'child', child)
   monkeypatch.setattr(c, 'verify_boot_exchange', exchange)
-  blocked = fault in ('missing', 'wrong_pid', 'order', 'no_socket', 'wrong_jetson')
+  blocked = fault in ('missing', 'wrong_pid', 'order', 'no_socket', 'wrong_jetson', 'inspect_only')
   with ThreadPoolExecutor(max_workers=1) as pool:
     with pytest.raises(ValueError) if fault and not blocked else nullcontext():
       c.inspect_boot(report, ['ssh-stub'], lambda delay=0: None, pool, owner)
