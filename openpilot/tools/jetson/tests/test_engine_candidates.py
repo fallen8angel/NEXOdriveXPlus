@@ -147,6 +147,7 @@ def test_gpu_diagnostics_without_raw_runner_remains_explicitly_unverified():
   result = candidates.diagnose_gpu_execution(engine, FakeReference(None), FakeReference(None), feeds)
   assert result['raw_gpu_reference_available'] is False
   assert result['plain_vs_graph_status'] == 'not_supported_by_engine'
+  assert result['captured_gpu_vs_original_cpu']['outputs']['different_values'] == 0
   assert result['replay_bitwise_identical'] is True
 
 
@@ -356,3 +357,62 @@ def test_metadata_write_failure_cleans_partial_file_and_keeps_old_candidates(art
     candidates.register(root, stage, lambda: True)
   assert list(registry.iterdir()) == [old] and old.read_bytes() == b'existing receipt preserved'
   assert (trial / 'experiment.plan').read_bytes() == old_plan
+
+
+@pytest.mark.parametrize('delta', [-0., .0005])
+def test_exact_output_rejects_signed_zero_and_subthreshold_drift(artifacts, delta):
+  class Different(FakeGPU):
+    def run(self):
+      result = super().run()
+      result['outputs'][0, 1064] = delta
+      return result
+  root, release, trial, stage = artifacts
+  result = candidates.validate_existing(root, release, stage, trial, 2, Different, FakeReference)
+  output = result['worst_by_slice']['candidate_gpu_vs_original_cpu']['outputs']
+  assert output['outside_tolerance'] == 0 and output['different_values'] == 8
+  assert output['elements'] == 8 * 2576
+  assert result['numerical_validation_passed'] is True and result['synthetic_bitwise_identical'] is False
+  assert result['state'] == 'accuracy_rejected' and result['failure_code'] == 'BITWISE_PARITY_UNVERIFIED'
+  assert not result['vehicle_approved'] and not result['production_cache_published']
+
+
+def test_raw_and_replay_differences_block_exact_evidence(artifacts):
+  root, release, trial, stage = artifacts
+  class RawGPU(FakeGPU):
+    run_without_graph = FakeGPU.run
+  proof = candidates.validate_existing(root, release, stage, trial, 2, RawGPU, FakeReference)
+  assert proof['state'] == 'passed' and candidates.exact_candidate_outputs(proof)
+  diag = proof['gpu_execution_diagnostics']
+  for flag in ('replay_bitwise_identical', 'plain_vs_graph_bitwise_identical'):
+    diag[flag] = False
+    assert not candidates.exact_candidate_outputs(proof)
+    diag[flag] = True
+  diag['plain_gpu_vs_original_cpu']['outputs']['different_values'] = 1
+  assert not candidates.exact_candidate_outputs(proof)
+
+
+def test_incomplete_exact_evidence_cannot_register(artifacts):
+  from copy import deepcopy
+  root, release, trial, stage = artifacts
+  valid = validated(artifacts)
+  group = 'candidate_gpu_vs_original_cpu'
+  for change in ('old', 'partial', 'disagree', 'duplicate', 'invalid', 'captured'):
+    proof = deepcopy(valid)
+    if change == 'old':
+      del proof['synthetic_bitwise_identical']
+    elif change == 'partial':
+      del proof['worst_by_slice'][group]['outputs']['different_values']
+    elif change == 'disagree':
+      proof['cases'][7][group]['outputs']['different_values'] = 1
+    elif change == 'duplicate':
+      proof['cases'][7] = proof['cases'][6]
+    elif change == 'captured':
+      proof['gpu_execution_diagnostics']['captured_gpu_vs_original_cpu']['outputs']['different_values'] = 1
+    else:
+      proof['cases'][7][group]['outputs']['different_values'] = False
+    prep.store(stage / 'result.json', proof)
+    prep.store(root / 'cache/nexo-engine-validation.json', {'state': 'validation_complete', 'stage_directory': str(stage),
+      'worker_exitcode': 0, 'validation_result_sha256': prep.digest(stage / 'result.json')})
+    with pytest.raises(ValueError, match='bitwise'):
+      candidates.register(root, stage, lambda: True)
+    assert not list((root / 'cache').glob('engine-candidates/*.json'))

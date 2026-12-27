@@ -92,7 +92,10 @@ def comparison(observed, reference):
     limit = POLICY['atol'] + POLICY['rtol'] * np.abs(expected.astype(np.float64))
     base = compare_outputs({'outputs': value}, {'outputs': expected})['outputs']
     failures = int(np.count_nonzero(delta > limit))
-    result[label] = {**base, 'p95_abs_error': float(np.percentile(delta, 95)),
+    # Validate FP16 before reinterpreting the bits. Signed zeros compare
+    # numerically equal but differ on the wire and in the recurrent state.
+    different = int(np.count_nonzero(value.view(np.uint16) != expected.view(np.uint16)))
+    result[label] = {**base, 'different_values': different, 'p95_abs_error': float(np.percentile(delta, 95)),
                      'max_tolerance_ratio': float(np.max(delta / limit)),
                      'outside_tolerance': failures, 'passed': failures == 0}
   return result
@@ -118,7 +121,8 @@ def validate_cases(original, candidate, gpu, contract, samples=20):
       for label, metrics in row[name].items():
         aggregate = worst[name].setdefault(label, {'passed': True, 'outside_tolerance': 0})
         aggregate['passed'] &= metrics['passed']
-        aggregate['outside_tolerance'] += metrics['outside_tolerance']
+        for count in ('outside_tolerance', 'different_values', 'elements'):
+          aggregate[count] = aggregate.get(count, 0) + metrics[count]
         for key in ('max_abs_error', 'rmse', 'p95_abs_error', 'max_tolerance_ratio'):
           aggregate[key] = max(aggregate.get(key, 0.), metrics[key])
     rows.append(row)

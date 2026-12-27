@@ -154,28 +154,54 @@ def diagnose_gpu_execution(engine, original, candidate, feeds):
 
   result['cuda_graph_captured'] = getattr(engine, 'graph_exec', None) is not None
   repeat = comparison(repeated, captured)
-  result['replay_bitwise_identical'] = all(
-      np.array_equal(repeated[k].view(np.uint16), captured[k].view(np.uint16))
-      for k in captured)
+  result['replay_bitwise_identical'] = repeat['outputs']['different_values'] == 0
   result['replay_within_tolerance'] = repeat['outputs']['passed']
   result['replay_max_abs_error'] = repeat['outputs']['max_abs_error']
   if raw is not None:
     result['raw_gpu_reference_available'] = True
     parity = comparison(captured, raw)
-    result['plain_vs_graph_bitwise_identical'] = all(
-        np.array_equal(captured[k].view(np.uint16), raw[k].view(np.uint16))
-        for k in raw)
+    result['plain_vs_graph_bitwise_identical'] = parity['outputs']['different_values'] == 0
     result['plain_vs_graph_within_tolerance'] = parity['outputs']['passed']
     result['plain_vs_graph_max_abs_error'] = parity['outputs']['max_abs_error']
     for label, cpu in (('original', original), ('candidate', candidate)):
       detail = comparison(raw, cpu.run(feeds))
       result[f'plain_gpu_vs_{label}_cpu'] = {
           key: {field: detail[key][field]
-                for field in ('passed', 'outside_tolerance', 'max_abs_error', 'rmse')}
+                for field in ('passed', 'outside_tolerance', 'max_abs_error', 'rmse', 'elements', 'different_values')}
           for key in ('outputs', 'lead', 'lead_prob', 'hidden_state', 'plan')}
   else:
     result['plain_vs_graph_status'] = 'not_supported_by_engine'
+    # Without a raw runner, compare the first captured output directly.
+    result['captured_gpu_vs_original_cpu'] = {'outputs': comparison(captured, original.run(feeds))['outputs']}
   return result
+
+
+def exact_candidate_outputs(report):
+  """Check the entire synthetic output once per comparison, including every case."""
+  from openpilot.tools.jetson.model_accuracy import CASES, SLICES
+  width = SLICES['outputs'][1] - SLICES['outputs'][0]
+  def exact(group, count):
+    out = group.get('outputs', {})
+    return (type(out.get('different_values')) is int and out['different_values'] == 0
+            and type(out.get('elements')) is int and out['elements'] == count)
+  rows = report.get('cases', [])
+  if (not isinstance(rows, list) or len(rows) != CASES
+      or any(not isinstance(r, dict) or type(r.get('case')) is not int or r['case'] != i for i, r in enumerate(rows))):
+    return False
+  for name in ('candidate_cpu_vs_original_cpu', 'candidate_gpu_vs_original_cpu', 'candidate_gpu_vs_candidate_cpu'):
+    if not exact(report.get('worst_by_slice', {}).get(name, {}), CASES * width):
+      return False
+    if not all(exact(r.get(name, {}), width) for r in rows):
+      return False
+  diag = report.get('gpu_execution_diagnostics', {})
+  if diag.get('replay_bitwise_identical') is not True:
+    return False
+  if diag.get('raw_gpu_reference_available') is False:
+    return (diag.get('plain_vs_graph_status') == 'not_supported_by_engine'
+            and exact(diag.get('captured_gpu_vs_original_cpu', {}), width))
+  return (diag.get('raw_gpu_reference_available') is True and diag.get('plain_vs_graph_bitwise_identical') is True
+          and exact(diag.get('plain_gpu_vs_original_cpu', {}), width)
+          and exact(diag.get('plain_gpu_vs_candidate_cpu', {}), width))
 
 
 def validate_existing(root, release, stage, trial, samples, engine_factory, reference_factory, progress=None):
@@ -226,9 +252,14 @@ def validate_existing(root, release, stage, trial, samples, engine_factory, refe
       raise RuntimeError('Candidate validation cleanup failed: ' + ','.join(cleanup))
   if any(digest(path) != identity['artifact_sha256'][key] for key, path in paths.items()):
     raise ValueError('Candidate artifact changed during comparison')
-  return {**identity, **result, 'state': 'passed' if result['numerical_validation_passed'] else 'accuracy_rejected',
-          'error': None if result['numerical_validation_passed'] else 'Numerical differences exceeded the engineering screening policy',
-          'failure_code': None if result['numerical_validation_passed'] else 'NUMERICAL_TOLERANCE_EXCEEDED',
+  exact = exact_candidate_outputs(result)
+  error = code = None
+  if not result['numerical_validation_passed']:
+    error, code = 'Numerical differences exceeded the engineering screening policy', 'NUMERICAL_TOLERANCE_EXCEEDED'
+  elif not exact:
+    error, code = 'Synthetic FP16 bit equality was not established', 'BITWISE_PARITY_UNVERIFIED'
+  return {**identity, **result, 'state': 'passed' if code is None else 'accuracy_rejected',
+          'synthetic_bitwise_identical': exact, 'error': error, 'failure_code': code,
           'phase': 'candidate_accuracy', 'gpu_synthetic_verified': True,
           'production_cache_published': False, 'driving_activation_performed': False,
           'vehicle_inference_verified': False, 'vehicle_approved': False}
@@ -312,6 +343,8 @@ def register(root, validation_stage, offroad_check):
     if (set(proof.get('worst_by_slice', {})) != {'candidate_cpu_vs_original_cpu', 'candidate_gpu_vs_original_cpu', 'candidate_gpu_vs_candidate_cpu'}
         or len(proof.get('cases', [])) != CASES):
       raise ValueError('Incomplete numerical comparison evidence')
+    if proof.get('synthetic_bitwise_identical') is not True or not exact_candidate_outputs(proof):
+      raise ValueError('Complete bitwise comparison evidence required')
     for groups in proof['worst_by_slice'].values():
       if set(groups) != set(SLICES) or any(m.get('passed') is not True or m.get('outside_tolerance') != 0 for m in groups.values()):
         raise ValueError('Numerical comparison contains failures')

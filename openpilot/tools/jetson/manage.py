@@ -43,7 +43,7 @@ def candidate_logs(root):
   elif isinstance(report.get('candidate'), dict):
     value = report['candidate']
   keys = ('state', 'phase', 'failed_phase', 'failure_code', 'error', 'source_model_sha256', 'source_commit', 'runtime', 'gpu_device',
-          'artifact_sha256', 'numerical_validation_passed', 'gpu_synthetic_verified', 'policy', 'case_count',
+          'artifact_sha256', 'numerical_validation_passed', 'synthetic_bitwise_identical', 'gpu_synthetic_verified', 'policy', 'case_count',
           'dataset_scope', 'worst_by_slice', 'reference', 'candidate_cpu_reference', 'timing', 'synthetic_fps',
           'memory_before', 'memory_after', 'numerical_equivalence_verified')
   receipts = []
@@ -71,7 +71,8 @@ def candidate_logs(root):
             'NEXO GELU FP32 후보 검증 · 기록 조회만 수행',
             '감독 상태: ' + str(report.get('state') or '미수행'),
             '검증 단계: ' + str(value.get('failed_phase') or value.get('phase') or '미수행'),
-            '정확도: ' + ('기준 통과 · 합성 입력 한정' if value.get('numerical_validation_passed') is True else '미완료 또는 기준 미통과'),
+            '합성 입력의 허용 오차 기준을 ' + ('통과했습니다.' if value.get('numerical_validation_passed') is True else '통과한 기록이 없습니다.'),
+            '합성 입력의 FP16 비트 일치를 ' + ('확인했습니다.' if value.get('synthetic_bitwise_identical') is True else '확인하지 못했습니다.'),
             'GPU 합성 비교: ' + ('완료 기록 있음' if value.get('gpu_synthetic_verified') is True else '미검증'),
             'CPU 기준: ' + str(value.get('reference') or '미검증'),
             '평균/p50/p95/최대 ms: ' + str((value.get('timing') or {}).get('synchronized_inference_ms') or '미측정'),
