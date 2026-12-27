@@ -123,3 +123,22 @@ kit=(python3 -ISB "${WORK:?}/nexo-fe-offline.pyz" --comma-root "${COMMA_ROOT:?}"
 - 새 후보 `53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850`는 기존 `onnx_inputs.adapt`로 이미지 입력만 변환하고 Conv와 GELU를 유지합니다. 동일한 ARM 모의 환경에서 고정 입력 8개의 전체 출력 해시가 각각 원본과 일치했습니다. x86-64 ORT CPU 1.23.2에서 고정 입력 8개와 각자 이전 출력을 피드백하는 연속 140프레임을 합쳐 FP16 출력 381,248개 중 불일치가 0개였습니다. 후보 호출 148회 모두 50ms 이상이었습니다. 이 결과로 TensorRT의 기존 전술 선택 실패 해소, 실차 원본 출력 동등성, GPU 처리 속도를 판단할 수 없습니다.
 - `fe_ort.py`는 PyPI의 MIT 배포본 `onnxruntime 1.23.2 cp310 manylinux aarch64` 휠 SHA-256 `8f7d1fe034090a1e371b7f3ca9d3ccae2fabae8c1d8844fb7371d1ea38e8e8d2`에서 필요한 파일 9개의 크기와 지문을 고정합니다. `fe_bench.py <고정 커밋> --inspect-parked --resources`는 RAM 표본 5개를 먼저 읽고 역방향 SSH 확인 후 파일을 읽기만 합니다. 9개가 일치해도 실행 성공을 뜻하지 않습니다. `fe_study.py`의 별도 Offroad 시험에서는 기본 경로에 ORT만 없을 때 파일을 다시 검사하고 격리된 CPU 자식 프로세스에서만 검증한 사본을 사용합니다. 캐시 경로를 Python 검색 경로에 추가하지 않습니다. 6,656 MiB 기준 및 차량 보호 조건은 유지합니다.
 - `startup_animation.py`에서 사용이 끝난 시작 화면을 해제하고 `hud_encoder.py`에서 첫 대기 화면과 동일한 대기 화면을 공유합니다. 연결 끊김 경고는 분리합니다. x86 시험에서 800×480 화면 25장의 출력 해시를 유지하며 3회 측정한 전용 변경 페이지의 중앙값이 20,188 KiB에서 12,280 KiB로 줄었습니다. 실기 회수량은 확인하지 못했습니다. HUD 프로세스별 PSS와 서비스 메모리에는 중복이 있으므로 합산하지 않습니다.
+
+## FE 장기 상태 비교와 첫 GPU 실행 전 검증
+
+개발 기준은 NEXO `66a7c9a44e95dd169ec12a7fa28aef5b5fb1e6aa`입니다. 당근 원본 `ajouatom/openpilot`의 `carrot-wip` 커밋 `ebd5b1a5f27e0a3c294f521f0097a3d86e802663`과 설치 기준 `ajouatom/carrot-jetson`의 `main` 커밋 `d0dc96fa32410403dfb2fefff3e2909c11ec109b`을 대조했습니다. 참고 사본 `countpia-a/openpilot`의 `carrot-wip`은 `de962fd01191e08e2e0bb1fe3a249947d64156e1`입니다. 비교 파일은 모두 `third_party/jetlink/jetlink` 아래에 있습니다.
+
+| 파일 | 당근 원본 Git blob | 설치 기준 Git blob |
+|---|---|---|
+| `queues.py` | `8683ad46d8701636c07b0003e588bbd9630b343b` | `87095fc02fe557628f18493ac02100295a05e9c2` |
+| `spec.py` | `243b0516c337c9ee941851d1cbe0d5fe7fb2b083` | `97e6f48449b34fb8527df20ca5cb4b72f4520221` |
+| `server/backends/trt/build.py` | `40a4efca5f87ea72b705d0a26e5b41b04e43e42a` | `94bdb94b1a5d01ba2d3076618d15049d5f6c44ef` |
+| `server/backends/trt/engine.py` | `c27eb452da78be4a7fb989450c46b87d9e241f65` | `1734bca964c72ba70cd6e4a7f839cd893baca106` |
+| `server/backends/trt/cudart.py` | `a65152a7448e4d2d0ef4fc401e887a915e70efc8` | `e415fd4167a4caa5e3b94d1154cc4b9509f91840` |
+
+- 당근 원본의 그래프 내부 상태 모델과 Parallax 전용 빌드 설정은 FE 입력 규약과 다릅니다. 설치판의 `PolicyQueues.step_into`와 기존 `level5.usb_runner`의 원본 UINT8 이미지 큐를 `fe_gelu.py`에서 재사용합니다. GPU 전송 대조에 쓰는 입력과 엔진의 고정 메모리는 분리합니다. 설치판과 MIT 고지는 유지합니다. DM, 제어, USB, HUD 서비스와 운영 엔진 캐시를 변경하지 않습니다.
+- `onnx_inputs.adapt_for_export`는 원본을 단독으로 읽고 이미지 경로의 작은 그래프만 전후로 비교합니다. 원본 파일과 최종 후보 파일의 전체 ONNX 검사와 SHA-256 검증을 유지합니다. x86-64 독립 프로세스 각 3회에서 모델 변환 중 최대 RSS의 중앙값은 396,192 KiB에서 241,208 KiB로 감소했습니다. 원본과 후보의 각 입력 6개는 각각 310프레임 동안 기존 큐의 출력과 비트 단위로 일치했습니다. 최초 10회를 제외한 입력 준비 스레드 CPU 시간 중앙값은 원본에서 3.190ms에서 0.202ms로, 후보에서 1.006ms에서 1.006ms로 측정됐습니다. 시작 전 Jetson의 가용 RAM과 GPU 속도에 관한 실측은 여전히 필요합니다.
+- `engine_experiments.py`는 기존 `nexo_n16_candidate_strong_precision.inspect_bindings`를 이용해 FP16 입력 6개 및 출력 1개의 실제 메모리 위치, 형태, 크기, 주소 중복과 배치를 첫 실행 전에 확인합니다. `trt_observation.py`는 FE 전용 실험에서 CUDA 그래프 해제의 반환 상태를 확인합니다. `fe_study.py`는 바인딩 증거가 없을 때 통과시키지 않습니다. GPU 모의 시험과 실제 Jetson 실행은 구분합니다.
+- 개발용 x86-64에서 위 설치판의 `third_party/jetlink`를 Python 검색 경로에 두고 ONNX Runtime 1.23.2 CPU 환경에서 `python -B -m openpilot.tools.nexo_usb.fe_continuous`를 실행합니다. 원본과 후보는 같은 합성 자극에 각자 이전 프레임의 은닉 상태를 반영합니다. 기존 할당 방식으로 9,001프레임을 연속 비교하며 148회마다 초기화하지 않습니다. 전체 FP16 출력과 부호 있는 0까지 비교합니다. 두 결과를 한 쌍씩 처리하고 숫자 요약과 출력 해시만 남깁니다. CPU 정확도 시험에는 실시간 또는 GPU 합격 판정이 없습니다.
+- GitHub ARM64 검사에는 `tools/ci/fe_arm_handoff.py`를 추가합니다. 별도 Python 3.10 환경에서 공식 ARM64 휠과 파일 9개를 확인하고 CPU 자식 프로세스의 대조 결과를 부모에서 재검사합니다. 차량의 시작 조건을 대체하지 않습니다.
+- 분리 시험대의 `--paced-9001`은 기존 148개 입력을 반복하는 GPU 시간 시험입니다. 고정 시간 구간과 개별 완료 간격을 구분합니다. `fe_bench.py`가 전체 출력 개수와 오차, 시간 모순을 재확인하고, 대기 화면 포함 쓰기 속도와 차량 화면 쓰기 속도를 분리합니다. 쓰기 관측으로 실물 패널의 동시 작동이나 차량 복귀를 승인하지 않습니다.

@@ -1,0 +1,146 @@
+"""FE pre-enqueue validation with simulated TensorRT metadata and CUDA statuses."""
+from contextlib import nullcontext
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from openpilot.tools.jetson import engine_experiments as experiments, fe_gelu, nexo_n16_trt_memory, trt_diagnostics, trt_observation
+from openpilot.tools.jetson.tests.test_trt_observation import runtime  # noqa: F401
+
+
+def fe_engine():
+  shapes = dict(img=(1, 12, 128, 256), big_img=(1, 12, 128, 256), desire_pulse=(1, 25, 8),
+                traffic_convention=(1, 2), action_t=(1, 2), features_buffer=(1, 24, 512), outputs=(1, 2576))
+  items = {}
+  for i, (name, shape) in enumerate(shapes.items()):
+    host = np.zeros(shape, np.float16)
+    items[name] = NS(name=name, shape=shape, dtype=host.dtype, host=host, nbytes=host.nbytes,
+                     device_ptr=(i+1) << 20, host_ptr=host.ctypes.data, is_input=name != 'outputs')
+  trt = NS(float16='half', float32='single', TensorFormat=NS(LINEAR='linear'),
+           TensorLocation=NS(DEVICE='device'), TensorIOMode=NS(INPUT='in', OUTPUT='out'))
+  native = NS(num_io_tensors=7, get_tensor_name=tuple(shapes).__getitem__, get_tensor_shape=shapes.__getitem__,
+              get_tensor_mode=lambda n: 'out' if n == 'outputs' else 'in', get_tensor_dtype=lambda n: 'half',
+              get_tensor_format=lambda n: 'linear', get_tensor_location=lambda n: 'device',
+              get_tensor_vectorized_dim=lambda n: -1, get_tensor_components_per_element=lambda n: -1,
+              get_tensor_bytes_per_component=lambda n: -1)
+  context = NS(get_tensor_shape=shapes.__getitem__, get_tensor_address=lambda n: items[n].device_ptr,
+               get_tensor_strides=lambda n: tuple(s//2 for s in items[n].host.strides))
+  return NS(engine=native, context=context, bindings=items, inputs={n: b for n, b in items.items() if b.is_input},
+            outputs={'outputs': items['outputs']}, host_input=lambda n: items[n].host, cleanup_errors=[]), trt
+
+
+@pytest.mark.parametrize('fault', [
+  'valid', 'vectorized', 'padded', 'nonlinear', 'host_location', 'wrong_address', 'aliased_device',
+  'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
+])
+def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, fault):
+  engine, trt = fe_engine()
+  native, context, items = engine.engine, engine.context, engine.bindings
+  interface = {side: {k: dict(shape=list(b.shape), dtype='FLOAT16') for k, b in getattr(engine, side).items()}
+               for side in ('inputs', 'outputs')}
+  if fault == 'vectorized':
+    native.get_tensor_vectorized_dim = lambda n: 1 if n == 'img' else -1
+  elif fault == 'padded':
+    context.get_tensor_strides = lambda n: (0, 2) if n == 'outputs' else tuple(s//2 for s in items[n].host.strides)
+  elif fault == 'nonlinear':
+    native.get_tensor_format = lambda n: 'chw4' if n == 'big_img' else 'linear'
+  elif fault == 'host_location':
+    native.get_tensor_location = lambda n: 'host' if n == 'features_buffer' else 'device'
+  elif fault == 'wrong_address':
+    context.get_tensor_address = lambda n: items[n].device_ptr + int(n == 'outputs')
+  elif fault == 'aliased_device':
+    items['outputs'].device_ptr = items['img'].device_ptr + 256
+  elif fault == 'aliased_host':
+    items['action_t'].host = items['traffic_convention'].host
+    items['action_t'].host_ptr = items['action_t'].host.ctypes.data
+  elif fault == 'wrong_buffer':
+    engine.host_input = lambda n: items[n].host.copy()
+  elif fault == 'short':
+    items['outputs'].nbytes -= 2
+  elif fault == 'missing_api':
+    del native.get_tensor_location
+  elif fault == 'extra':
+    native.num_io_tensors += 1
+  elif fault == 'bad_direction':
+    native.get_tensor_mode = lambda n: 'in'
+
+  calls = []
+
+  def warm():
+    calls.append('warm')
+    if fault == 'warm_release':
+      engine.cleanup_errors.append('graph_destroy')
+    return 'simulated'
+
+  def run():
+    calls.append('run')
+    raise RuntimeError('simulated stop after binding admission')
+
+  engine.warm, engine.run, engine.close = warm, run, lambda: calls.append('close')
+  monkeypatch.setattr(trt_diagnostics, 'instrument_builder', lambda *a, **k: None)
+  monkeypatch.setattr(experiments, 'checked_parser_input', lambda _: nullcontext())
+  monkeypatch.setattr(experiments, 'memory_snapshot', dict)
+  monkeypatch.setattr(nexo_n16_trt_memory, 'bounded_vendor_builder', lambda *a, **k: nullcontext())
+  builder = NS(build_engine=lambda source, path, **k: path.write_bytes(b'simulated'))
+  trial = dict(name=fe_gelu.TRIAL, interface=interface, strict_fp32=True, fp16_flag=False, sha256=fe_gelu.CANDIDATE,
+               onnx='unused', full_model=True)
+  row, output = experiments.run_trial(trial, tmp_path/'stage', 2, builder=builder, engine_type=lambda _: engine,
+                                      trt=trt, workspace=256 << 20, fe_reference=[object()])
+  assert output is None and row['state'] == 'failed' and row['vehicle_approved'] is False
+  if fault in ('valid', 'warm_release'):
+    assert row['fe_bindings_verified'] is True
+    assert row['failed_phase'] == 'synthetic_inference'
+    assert calls == (['warm', 'run', 'close'] if fault == 'valid' else ['warm', 'close'])
+    assert ('cleanup_error' in row) == (fault == 'warm_release')
+  else:
+    assert 'fe_bindings_verified' not in row and row['failed_phase'] == 'loading'
+    assert calls == ['close'] and all(not b.host.any() for b in items.values())
+
+
+@pytest.mark.parametrize('failure', ['none', 'graph', 'exec', 'both'])
+def test_checked_cuda_release_errors_reach_observer(runtime, failure):  # noqa: F811
+  cuda = runtime.vendor.cudart
+
+  def destroy(kind, handle):
+    assert runtime.live.pop(kind) == handle
+    runtime.events.append('checked_' + kind)
+    return (4 if failure in (kind, 'both') else 0,)
+
+  def check(status):
+    if status != (0,):
+      raise RuntimeError('simulated CUDA graph failure')
+
+  cuda._rt = NS(cudaGraphDestroy=lambda handle: destroy('graph', handle), cudaGraphExecDestroy=lambda handle: destroy('exec', handle))
+  cuda.check = check
+  engine = trt_observation.engine_class(runtime.vendor, checked_graph_release=True)(runtime.plan)
+  assert engine.capture_graph()
+  engine.close()
+  assert not runtime.live and runtime.events.index('checked_graph') < runtime.events.index('checked_exec') < runtime.events.index('free')
+  if failure == 'none':
+    trt_observation.verify_cleanup(engine)
+  else:
+    assert len(engine.cleanup_errors) == (2 if failure == 'both' else 1)
+    with pytest.raises(RuntimeError, match='CUDA resource cleanup failed'):
+      trt_observation.verify_cleanup(engine)
+
+
+def test_checked_graph_cleanup_requires_runtime_api(runtime):  # noqa: F811
+  with pytest.raises(RuntimeError, match='Checked CUDA graph cleanup unavailable'):
+    trt_observation.engine_class(runtime.vendor, checked_graph_release=True)
+  assert not runtime.events
+
+
+def test_fe_checks_cuda_wrapper_before_any_gpu_access(tmp_path, monkeypatch):
+  from openpilot.tools.jetson import fe_study, nexo_n16_upstream_audit as audit
+  files = {'queues.py': '87095fc02fe557628f18493ac02100295a05e9c2', 'spec.py': '97e6f48449b34fb8527df20ca5cb4b72f4520221',
+           'server/backends/trt/cudart.py': 'e415fd4167a4caa5e3b94d1154cc4b9509f91840'}
+  for key, value in files.items():
+    path = tmp_path/key
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_bytes(value.encode())
+  monkeypatch.setattr(audit, 'blob_id', bytes.decode)
+  fe_study.verify_vendor_files(tmp_path)
+  (tmp_path/'server/backends/trt/cudart.py').write_bytes(b'unverified')
+  with pytest.raises(fe_study.Blocked, match='JETLINK_CONTRACT'):
+    fe_study.verify_vendor_files(tmp_path)

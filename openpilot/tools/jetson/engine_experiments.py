@@ -362,6 +362,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         if (list(binding.shape) != item['shape']
             or np.dtype(binding.dtype) != np.dtype(onnx.helper.tensor_dtype_to_np_dtype(getattr(onnx.TensorProto, item['dtype'])))):
           raise ValueError('Experimental TensorRT shape/dtype differs from ONNX')
+    if trial['name'] == fe_gelu.TRIAL:
+      from openpilot.tools.jetson.nexo_n16_candidate_strong_precision import inspect_bindings
+      # The pinned Jetlink engine copies exactly prod(shape) * itemsize bytes.
+      # Check the actual CUDA registrations and storage layout before warm().
+      inspect_bindings(engine, trt, input_count=6)
+      if any(engine.host_input(name) is not b.host for name, b in engine.inputs.items()):
+        raise ValueError('FE input staging differs from the verified pinned buffers')
+      row['fe_bindings_verified'] = True
     rng = np.random.default_rng(20261115)
     feeds = {}
     for name in sorted(engine.inputs):
@@ -375,6 +383,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     prepare(0)
     row['state'] = 'synthetic_inference'
     row['warm_mode'] = engine.warm()
+    if trial['name'] == fe_gelu.TRIAL:
+      verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
     timing = benchmark_engine(engine, prepare, {n: tuple(v['shape']) for n, v in expected_io['outputs'].items()},
                               {n: b.dtype for n, b in engine.outputs.items()}, samples=samples)
     outputs = {n: v.copy() for n, v in engine.run().items()}
@@ -498,7 +508,7 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     install_carrot_patch()
     if selected_trial != fe_gelu.TRIAL:
       trials = export_trials(release / MODEL, stage / 'models')
-    checked = engine_class(engine)
+    checked = engine_class(engine, checked_graph_release=selected_trial == fe_gelu.TRIAL)
     baseline = None
     workspace = build.workspace_bytes()  # Same upstream policy, one fixed budget for the comparison.
     result['matrix_workspace_bytes'] = workspace

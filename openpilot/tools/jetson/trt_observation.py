@@ -48,12 +48,27 @@ def verify_cleanup(engine):
     raise RuntimeError('CUDA resource cleanup failed: ' + ', '.join(engine.cleanup_errors))
 
 
-def engine_class(vendor):
+def engine_class(vendor, *, checked_graph_release=False):
   """Backport cleanup only; refuse an unknown engine or TensorRT ABI."""
   if (vendor.trt.__version__ != '10.3.0'
       or hashlib.sha256(Path(vendor.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest() != ENGINE_SHA):
     raise ValueError('Observation runtime requires the pinned Carrot engine and TensorRT 10.3.0')
   cuda, trt, np = vendor.cudart, vendor.trt, vendor.np
+  if checked_graph_release:
+    # The pinned Jetlink wrappers intentionally suppress graph teardown errors.
+    # FE must see failures, even when inference itself completed successfully.
+    rt = getattr(cuda, '_rt', None)
+    if not all(callable(getattr(obj, name, None)) for obj, name in (
+        (cuda, 'check'), (rt, 'cudaGraphDestroy'), (rt, 'cudaGraphExecDestroy'))):
+      raise RuntimeError('Checked CUDA graph cleanup unavailable')
+
+    def graph_destroy(graph):
+      cuda.check(rt.cudaGraphDestroy(graph))
+
+    def graph_exec_destroy(graph):
+      cuda.check(rt.cudaGraphExecDestroy(graph))
+  else:
+    graph_destroy, graph_exec_destroy = cuda.graph_destroy, cuda.graph_exec_destroy
 
   class ObservationEngine(vendor.TrtEngine):
     safety_profile = PROFILE
@@ -123,7 +138,7 @@ def engine_class(vendor):
         return False  # Subsequent real synchronized inference must still pass.
       finally:
         if graph is not None:
-          error = _release(cuda.graph_destroy, graph)
+          error = _release(graph_destroy, graph)
           if error:
             self.cleanup_errors.append(error)
 
@@ -147,7 +162,7 @@ def engine_class(vendor):
       if self.stream is not None:
         release(cuda.stream_sync, self.stream)
       if self.graph_exec is not None:
-        release(cuda.graph_exec_destroy, self.graph_exec)
+        release(graph_exec_destroy, self.graph_exec)
         self.graph_exec = None
       for binding in self.bindings.values():
         release(cuda.free, binding.device_ptr)

@@ -19,9 +19,10 @@ RESEARCH_REF = 'refs/remotes/origin/research/nexo-fe-hud-ai-parity'
 MODEL = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
 MODULES = ('fe_study', 'fe_ort', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engine_candidates',
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
-           'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory')
+           'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
+           'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '0e1c42f83503a0c8e5771d85b2a95a625a112d1b1c3283961bbc334f53f62534'
+PAYLOAD_SHA = 'b942264b16b5470b603f8e5c1d6d844184242be91ee316051ef5bb5764b58509'
 
 
 class Stop(RuntimeError):
@@ -514,6 +515,44 @@ def inspect_peer(probe, check, data, run, *, wait=False, wait_memory=False, pace
   return response
 
 
+def show_panel(panel):
+  """Only describe completed host writes within the observed part of a 9,001-slot run."""
+  if not isinstance(panel, dict):
+    return False
+  elapsed, rate = panel.get('observed_ms'), panel.get('write_hz')
+  writes, vehicle, over50, over100 = (panel.get(k) for k in ('writes', 'vehicle', 'over50', 'over100'))
+  if (not all(type(n) is int for n in (writes, vehicle, over50, over100))
+      or not 0 <= vehicle <= writes < 1 << 63 or not 0 <= over100 <= over50 <= writes
+      or type(elapsed) not in (int, float) or not 446_000 <= elapsed < 450_050
+      or type(rate) not in (int, float) or rate <= 0 or rate != round(writes * 1e9 / round(elapsed * 1e6), 3)):
+    return False
+  # The counter buckets span at most 50ms, 100ms, or the 2s observation gap.
+  # Allow one nanosecond per interval for the trace's monotonic time rounding.
+  duration = round(elapsed * 1e6)
+  upper = (writes - over50) * 50_000_000 + (over50 - over100) * 100_000_000 + over100 * 2_000_000_000
+  if not 50_000_000 * (over50 + over100) <= duration <= upper + writes:
+    return False
+  print(f'HUD 패널 쓰기 관측 {elapsed / 1000:.3f}초 · 대기 포함 {writes}회({rate:.3f}Hz) ·',
+        f'차량 화면 {vehicle}회({vehicle * 1000 / elapsed:.3f}Hz) · 50ms 초과 {over50}회 · 100ms 초과 {over100}회')
+  return True
+
+
+def validate_paced(reply):
+  """Check the standalone terminal's bounded copy of the worker evidence."""
+  metrics = reply.get('paced')
+  if (not isinstance(metrics, dict) or reply.get('physical_hud_verified') is not False
+      or reply.get('vehicle_fallback_verified') is not False
+      or any(type(metrics.get(k)) is not int or metrics[k] != v
+             for k, v in (('frames', 9001), ('elements', 9001 * 2576), ('different_values', 0), ('late', 0)))
+      or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
+      or type(metrics.get('max_gap_ns')) is not int or metrics['max_gap_ns'] >= 50_000_000 + metrics['max_slot_ns']
+      or (50_000_000 - metrics['max_gap_ns']) * 9000 >= metrics['max_slot_ns']
+      or type(metrics.get('max_abs_error')) not in (int, float) or metrics['max_abs_error'] != 0
+      or metrics.get('first_difference', -1) is not None or 'first_index' in metrics
+      or any(type(metrics.get(k, 0)) is not int or metrics.get(k, 0) != 0 for k in ('signed_zeros', 'hidden_differences'))):
+    raise Stop('GPU 장시간 시험 증거가 불완전합니다.')
+
+
 def summarize(reply, run, *, paced=False):
   if not isinstance(reply, dict):
     raise Stop('Jetson 응답 형식 오류입니다.')
@@ -572,18 +611,15 @@ def summarize(reply, run, *, paced=False):
         if isinstance(row, dict):
           print(device.upper(), group, {label(k): v for k, v in row.items() if type(v) in (int, float)})
     if paced:
-      if reply.get('panel') and isinstance(reply['panel'], dict):
-        print('동시 관측된 패널 쓰기 · 물리 화면 미검증', {label(k): v for k, v in reply['panel'].items() if type(v) in (int, float)})
-      else:
-        print('동시 관측 가능한 패널 쓰기 기록이 없습니다. 실제 HUD 20fps는 미확인입니다.')
+      if not show_panel(reply.get('panel')):
+        print('HUD 패널 쓰기 기록이 없거나 불완전해 속도 판정을 보류합니다.')
+      print('실제 HUD 20fps와 GPU 동시 완주 및 실차 장애 복귀는 미검증입니다.')
       metrics = reply.get('paced')
       if isinstance(metrics, dict):
-        print('GPU 합성 9,001개 시간 구간 · 원본 148개 입력 반복 · 실제 HUD 미검증',
+        print('GPU 합성 9,001개 시간 구간 · 원본 148개 입력 반복',
               {label(k): v for k, v in metrics.items() if type(v) is int})
-      if 'reason' not in reply and (not isinstance(metrics, dict) or any(type(metrics.get(k)) is not int or metrics[k] != v
-          for k, v in (('frames', 9001), ('elements', 9001 * 2576), ('different_values', 0), ('late', 0)))
-          or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000):
-        raise Stop('GPU 장시간 시험 증거가 불완전합니다.')
+      if 'reason' not in reply:
+        validate_paced(reply)
   if 'reason' in reply:
     raise Stop('Jetson 확인 필요 · ' + label(reply['reason']))
   for current, minimum, floor in (('ram_mib', 'required_mib', 6656), ('free_mib', 'required_free_mib', 4096)):
@@ -600,7 +636,12 @@ def summarize(reply, run, *, paced=False):
                    or type(reply.get('min_ram_mib')) is not int or reply['min_ram_mib'] < 2048))
       or phase != ('complete' if run else 'preflight_only')):
     raise Stop('검사 증거가 불완전합니다.')
-  print('합성 입력 시험 통과 · 실차 추론 및 주행 미승인' if run else '사전 조건 충족 · GPU 빌드와 추론은 실행하지 않았습니다.')
+  if run and paced:
+    gap = reply['paced']['max_gap_ns']
+    print('GPU 합성 20Hz 고정 구간 9,001회 통과 · 연속 완료 간격 50ms 이내',
+          '충족' if gap <= 50_000_000 else '미충족', f'· 최대 {gap / 1e6:.6f}ms · 실차 추론 및 주행 미승인')
+  else:
+    print('합성 입력 시험 통과 · 실차 추론 및 주행 미승인' if run else '사전 조건 충족 · GPU 빌드와 추론은 실행하지 않았습니다.')
 
 
 def main():

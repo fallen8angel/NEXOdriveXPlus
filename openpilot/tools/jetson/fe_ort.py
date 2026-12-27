@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 # PyPI onnxruntime 1.23.2 cp310 manylinux_2_27_aarch64.manylinux_2_28_aarch64.
-# SHA-256 of the wheel: 8f7d1fe034090a1e371b7f3ca9d3ccae2fabae8c1d8844fb7371d1ea38e8e8d2
+WHEEL_SHA256 = '8f7d1fe034090a1e371b7f3ca9d3ccae2fabae8c1d8844fb7371d1ea38e8e8d2'
 # Only these files may enter the private CPU worker. No pip, .pyc, .pth or cache imports.
 VERSION = '1.23.2'
 EXTENSION = 'onnxruntime_pybind11_state.cpython-310-aarch64-linux-gnu.so'

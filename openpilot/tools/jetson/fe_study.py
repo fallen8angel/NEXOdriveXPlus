@@ -29,16 +29,23 @@ def require(ok, reason):
     raise Blocked(reason)
 
 
+def verify_vendor_files(vendor):
+  """Pin both FE history and the CUDA teardown wrapper used by the isolated experiment."""
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import blob_id, read_bounded
+  for name, blob in (('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
+                     ('spec.py', '97e6f48449b34fb8527df20ca5cb4b72f4520221'),
+                     ('server/backends/trt/cudart.py', 'e415fd4167a4caa5e3b94d1154cc4b9509f91840')):
+    require(blob_id(read_bounded(vendor / name)) == blob, 'JETLINK_CONTRACT')
+
+
 def check_runtime(root, release, settings):
   from openpilot.tools.jetson.carrot_external_stage import protected_data
   from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
-  from openpilot.tools.jetson.nexo_n16_upstream_audit import VENDOR, blob_id, read_bounded
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import VENDOR, read_bounded
   protected_data(root)
   require(release.parent == root/'releases', 'RELEASE_PATH')
   verify_whole_vendor(release)
-  for name, blob in (('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
-                     ('spec.py', '97e6f48449b34fb8527df20ca5cb4b72f4520221')):
-    require(blob_id(read_bounded(release / VENDOR / name)) == blob, 'JETLINK_CONTRACT')
+  verify_vendor_files(release / VENDOR)
   marker = json.loads(read_bounded(release/'NEXO_RUNTIME.json'))
   require(marker['runtime'].get('l4t') == '36.4.7' and marker['model'].get('sha256') == MODEL_SHA, 'RELEASE_MODEL')
   # This checks only the declared ABI. Import TensorRT and verify its actual
@@ -126,7 +133,8 @@ def verdict(result, *, paced=False):
              and type(row.get('workspace_bytes')) is int and row['workspace_bytes'] == 256 << 20
              and row.get('strict_fp32') is True and row.get('fp16_flag') is False
              and type(row.get('optimization_level')) is int and row['optimization_level'] == 1)
-  exact = (same and bounded and plan_seen and result.get('model_sha256') == MODEL_SHA
+  exact = (same and bounded and plan_seen and row.get('fe_bindings_verified') is True
+           and result.get('model_sha256') == MODEL_SHA
            and cpu.get('reference') == gpu.get('reference')
            and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False
            and result.get('vehicle_inference_verified') is False and result.get('trt_version') == '10.3.0'
@@ -170,13 +178,28 @@ def verdict(result, *, paced=False):
     if isinstance(record, dict):
       panel = record.get('panel')
       if isinstance(panel, dict):
-        answer['panel'] = {k: panel[k] for k in ('observed_ms', 'writes', 'vehicle', 'over50', 'over100', 'write_hz')
-                           if type(panel.get(k)) in (int, float)}
+        counts = ('writes', 'vehicle', 'over50', 'over100')
+        elapsed, hz = panel.get('observed_ms'), panel.get('write_hz')
+        # The first and last in-window status samples can each miss up to two seconds.
+        if (all(type(panel.get(k)) is int for k in counts)
+            and 0 <= panel['vehicle'] <= panel['writes'] < 1 << 63
+            and 0 <= panel['over100'] <= panel['over50'] <= panel['writes']
+            and type(elapsed) in (int, float) and 446_000 <= elapsed < 450_050
+            and type(hz) in (int, float) and hz == round(panel['writes'] * 1e9 / round(elapsed * 1e6), 3) > 0):
+          answer['panel'] = {k: panel[k] for k in (*counts, 'observed_ms', 'write_hz')}
+      for key in ('physical_hud_verified', 'vehicle_fallback_verified'):
+        if record.get(key) is False:
+          answer[key] = False
       metrics = record.get('outputs')
       answer['paced'] = {k: record[k] for k in ('late', 'max_slot_ns', 'max_gap_ns') if type(record.get(k)) is int}
       if isinstance(metrics, dict):
         answer['paced'].update({k: metrics[k] for k in ('frames', 'elements', 'different_values', 'first_difference',
                                  'first_index', 'signed_zeros', 'hidden_differences') if type(metrics.get(k)) is int})
+        if metrics.get('first_difference', -1) is None:
+          answer['paced']['first_difference'] = None
+        error = metrics.get('max_abs_error')
+        if type(error) in (int, float) and 0 <= error <= 2 * 65504:
+          answer['paced']['max_abs_error'] = error
     if not fe.paced_passed(record) and (checked or record is not None):
       return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if not checked:

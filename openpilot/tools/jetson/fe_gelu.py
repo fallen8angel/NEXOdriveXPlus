@@ -24,7 +24,7 @@ def export(source, directory):
   directory.mkdir(exist_ok=False)
   # The former explicit FP32 island passed x86 CPU replay but diverged on AArch64.
   # Use only the reviewed image adapter. It checks all 256 UINT8 values before export.
-  model = onnx_inputs.adapt(onnx.load(str(source), load_external_data=False))
+  model = onnx_inputs.adapt_for_export(source)
   interface = interfaces(model)
   path = directory / (TRIAL + '.onnx')
   onnx.save(model, path)
@@ -195,7 +195,6 @@ def record(report, group, actual, expected):
 def _sequence(contract, spec, step, *, original):
   """Regenerate the deterministic stimulus. Each backend feeds back only its own state."""
   import numpy as np
-  from jetlink.queues import PolicyQueues
   from openpilot.tools.jetson import model_accuracy as accuracy
   for i in range(accuracy.CASES):
     feeds = accuracy.feeds_for_case(contract, i)
@@ -203,22 +202,42 @@ def _sequence(contract, spec, step, *, original):
       for name in ('img', 'big_img'):
         feeds[name] = feeds[name].astype(np.float16)
     step('static', feeds)
-  queue = PolicyQueues(spec)
+  queue, feeds = recurrent_buffers(spec, original=original)
   state = np.zeros(spec.packed_nelem, np.float32)
+  for image, controls in recurrent_stimuli(spec, FRAMES):
+    state[:12] = controls
+    queue.step_into(image, state, feeds)
+    output = step('recurrent', feeds)
+    state[-spec.feat_dim:] = output[0, spec.output_slices['hidden_state']]
+
+
+def recurrent_stimuli(spec, frames):
+  """Only the external stimulus is shared. The calling backend owns its history."""
+  import numpy as np
   rng = np.random.default_rng(2019)
-  for i in range(FRAMES):
+  for i in range(frames):
     image = rng.integers(0, 256, spec.warped_shape, dtype=np.uint8)
     if i % 5 == 0:
       image.fill((i * 17) % 256)
-    state[:8] = 0
-    state[i % 8] = 1
-    state[8:12] = [1, 0, i / FRAMES, -.125]
-    feeds = queue.step(image, state)
-    if original:
-      for name in ('img', 'big_img'):
-        feeds[name] = feeds[name].astype(np.uint8)
-    output = step('recurrent', feeds)
-    state[-spec.feat_dim:] = output[0, spec.output_slices['hidden_state']]
+    controls = np.zeros(12, np.float32)
+    controls[i % 8] = 1
+    controls[8:12] = [1, 0, i / frames, -.125]
+    yield image, controls
+
+
+def recurrent_buffers(spec, *, original):
+  """One set per history. Keep the raw image rings independent of the candidate FP16 conversion."""
+  import numpy as np
+  from jetlink.queues import PolicyQueues, RingQueue
+  queue = PolicyQueues(spec)
+  # Same native UINT8 rings as level5.usb_runner. Do not alias the engine's pinned
+  # inputs: load_verified_inputs independently checks every transferred bit.
+  if original:
+    queue.img_q = RingQueue(spec.img_buf_shape, np.uint8)
+    queue.big_img_q = RingQueue(spec.img_buf_shape, np.uint8)
+  dest = {name: np.empty(shape, np.uint8 if original and name in ('img', 'big_img') else np.float16)
+          for name, shape in spec.input_shapes.items()}
+  return queue, dest
 
 
 def reference(source):
@@ -451,7 +470,10 @@ def paced_passed(result):
   return (result.get('physical_hud_verified') is False and result.get('vehicle_fallback_verified') is False
           and type(result.get('late')) is int and result['late'] == 0
           and type(result.get('max_slot_ns')) is int and 0 < result['max_slot_ns'] < PERIOD_NS
-          and type(result.get('max_gap_ns')) is int and 0 < result['max_gap_ns'] < 2 * PERIOD_NS
+          # Completion i is i*period + delay_i with 0 < delay_i <= max_slot.
+          # Bound both the longest gap and the average over the complete window.
+          and type(result.get('max_gap_ns')) is int and result['max_gap_ns'] < PERIOD_NS + result['max_slot_ns']
+          and (PERIOD_NS - result['max_gap_ns']) * (PACED_FRAMES - 1) < result['max_slot_ns']
           and _exact_row(row, PACED_FRAMES))
 
 

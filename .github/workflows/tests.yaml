@@ -65,9 +65,23 @@ jobs:
           git init -q "$vendor"
           git -C "$vendor" fetch -q --no-tags --depth=1 https://github.com/ajouatom/carrot-jetson.git "$revision"
           git -C "$vendor" checkout -q --detach "$revision"
-          PYTHONPATH="$PWD:$vendor/third_party/jetlink" python -m openpilot.tools.jetson.fe_gelu
+          export PYTHONPATH="$PWD:$vendor/third_party/jetlink"
+          python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_fe_continuous.py
+          python -m openpilot.tools.jetson.fe_gelu
       - name: Exercise native CPU graph splitting, recurrence and mismatch detection
         run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_nexo_n16_cpu_plan.py openpilot/tools/jetson/tests/test_nexo_n16_fp32_reference.py openpilot/tools/jetson/tests/test_nexo_n16_final_output_impact.py
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+      - name: Check the isolated FE Arm64 CPU handoff with the pinned Python 3.10 wheel
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: numpy==1.26.4 onnx==1.20.1
+          python -m pip download --only-binary=:all: --no-deps --dest "$RUNNER_TEMP/fe-ort" onnxruntime==1.23.2
+          python -IB tools/ci/fe_arm_handoff.py
 
   n16_official_arm_acceptance:
     if: github.event_name == 'workflow_dispatch' && inputs.n16_arm_acceptance

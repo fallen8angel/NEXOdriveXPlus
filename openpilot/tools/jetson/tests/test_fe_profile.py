@@ -216,6 +216,85 @@ def test_paced_never_implicit(monkeypatch):
   assert not fe_study.verdict(proof(), paced=True)['synthetic_passed']
 
 
+def paced_reply(**changes):
+  from openpilot.tools.jetson.tests.test_fe_study import proof
+  result = proof()
+  paced = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=12_000_000,
+               max_gap_ns=50_000_000, outputs=dict(frames=9001, elements=9001*2576, different_values=0,
+                                                   max_abs_error=0., first_difference=None))
+  result['trials'][0]['paced'] = {**paced, **changes}
+  return dict(fe_study.verdict(result, paced=True), phase='complete', driving_approved=False,
+              production_cache_published=False, model_verified=True, display_only=True, reverse_offroad=True,
+              missing=[], min_ram_mib=3000, ram_mib=7000, required_mib=6656, free_mib=5000, required_free_mib=4096)
+
+
+@pytest.mark.parametrize('gap', [50_000_000, 50_000_001])
+def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, capsys):
+  reply = paced_reply(max_gap_ns=gap)
+  fe_bench.summarize(json.loads(json.dumps(reply)), True, paced=True)
+  text = capsys.readouterr().out
+  assert '고정 구간 9,001회 통과' in text and '속도 판정을 보류' in text
+  assert ('연속 완료 간격 50ms 이내 충족' in text) == (gap <= 50_000_000)
+  assert ('연속 완료 간격 50ms 이내 미충족' in text) == (gap > 50_000_000)
+
+
+@pytest.mark.parametrize('key,value', [
+  ('max_gap_ns', None), ('max_gap_ns', True), ('max_gap_ns', 0), ('max_gap_ns', 100_000_000),
+  ('max_gap_ns', 49_998_666), ('max_gap_ns', 62_000_000),
+  ('max_slot_ns', 50_000_000), ('max_abs_error', float('nan')), ('max_abs_error', 1.),
+  ('first_difference', 1), ('first_index', 0), ('hidden_differences', 1), ('signed_zeros', False),
+  ('signed_zeros', 1), ('physical_hud_verified', True), ('vehicle_fallback_verified', True),
+])
+def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
+  reply = paced_reply()
+  target = reply if key.endswith('_verified') else reply['paced']
+  if value is None:
+    target.pop(key)
+  else:
+    target[key] = value
+  with pytest.raises(fe_bench.Stop, match='장시간'):
+    fe_bench.summarize(reply, True, paced=True)
+  assert '9,001회 통과' not in capsys.readouterr().out
+
+
+def test_waiting_writes_do_not_count_as_vehicle_frames(capsys):
+  trace = HudPipelineTrace()
+  samples = []
+  for i in range(9001):
+    stamp = 1 + i / 20
+    trace.panel(now=stamp, mode='waiting_data')
+    if i % 20 == 0:
+      row = trace.snapshot(now=stamp)
+      at = round(row['last_write_mono'] * 1e9)
+      samples.append((at, (at, 11, row['completed_writes'], row['vehicle_writes'],
+                            row['panel_interval_over_50ms'], row['panel_interval_over_100ms'])))
+  reply = paced_reply(panel=fe.panel_overlap(samples, 10**9, 451_012_000_000))
+  fe_bench.summarize(reply, True, paced=True)
+  text = capsys.readouterr().out
+  assert '대기 포함 9000회(20.000Hz)' in text and '차량 화면 0회(0.000Hz)' in text
+  assert '실제 HUD 20fps와 GPU 동시 완주 및 실차 장애 복귀는 미검증' in text
+
+
+@pytest.mark.parametrize('bad', [dict(vehicle=-1), dict(vehicle=9001), dict(writes=True), dict(over50=9001),
+                                 dict(over100=1), dict(write_hz=10.), dict(write_hz=float('nan')),
+                                 dict(observed_ms=1), dict(observed_ms=float('inf')), dict(observed_ms=None)])
+def test_bad_panel_evidence_cannot_be_displayed_at_either_boundary(bad, capsys):
+  panel = dict(observed_ms=450000., writes=9000, vehicle=9000, over50=0, over100=0, write_hz=20.)
+  panel.update(bad)
+  reply = paced_reply(panel=panel)
+  assert reply['synthetic_passed'] and 'panel' not in reply
+  fe_bench.summarize(dict(reply, panel=panel), True, paced=True)
+  text = capsys.readouterr().out
+  assert '속도 판정을 보류' in text and '패널 쓰기 관측' not in text
+
+
+def test_counter_durations_must_fit_elapsed_observation():
+  panel = dict(observed_ms=450000., writes=4500, vehicle=4500, over50=4500, over100=0, write_hz=10.)
+  assert fe_bench.show_panel(panel)
+  assert not fe_bench.show_panel(dict(panel, over50=0))
+  assert not fe_bench.show_panel(dict(panel, writes=9000, over50=9000, over100=9000, write_hz=20.))
+
+
 def test_empty_intervals_are_counted_even_with_bursts():
   hud = dict(start=0., end=450., messages=9001, missed_slots=0, dropped=0, max_gap_ms=49.)
   report = fe_loopback.joint_result(hud, [i/100 for i in range(10000)], 90)
@@ -246,3 +325,9 @@ def test_same_clock_panel_observation(tmp_path, case):
     assert result == dict(observed_ms=449000, writes=4490, vehicle=4041, over50=3592, over100=449, write_hz=10.)
   else:
     assert result is None
+
+
+
+@pytest.mark.parametrize('gap', [49_998_666, 62_000_000])
+def test_impossible_paced_gap_cannot_certify_the_window(gap):
+  assert paced_reply(max_gap_ns=gap)['reason'] == 'GPU_9001'

@@ -85,11 +85,23 @@ def proof():
   verified = dict(evidence(), reference_outputs_sha256='a'*64, candidate_outputs_sha256='a'*64)
   row = dict(name=study.fe_gelu.TRIAL, parser_heap=mark, strict_fp32=True, fp16_flag=False, optimization_level=1,
              state='fe_replay_passed', sha256=study.fe_gelu.CANDIDATE, plan_sha256='f'*64,
-             workspace_bytes=256<<20, parser_link_released=True,
+             workspace_bytes=256<<20, parser_link_released=True, fe_bindings_verified=True,
              gpu_replay=dict(verified), production_cache_published=False, vehicle_approved=False)
   return dict(state='passed', model_sha256=cli.MODEL, trt_version='10.3.0', current_trial=study.fe_gelu.TRIAL,
               production_cache_published=False, driving_activation_performed=False, vehicle_inference_verified=False,
               trials=[row], cpu_replay=verified, heap=dict(export=mark, reference=mark, cpu=mark, handoff=mark))
+
+
+@pytest.mark.parametrize('flag', [None, False, 1])
+def test_verdict_requires_verified_fe_bindings(flag):
+  result = proof()
+  row = result['trials'][0]
+  if flag is None:
+    del row['fe_bindings_verified']
+  else:
+    row['fe_bindings_verified'] = flag
+  report = study.verdict(result)
+  assert not report['gpu_bit_exact'] and not report['synthetic_passed']
 
 
 @pytest.mark.parametrize('failure', ['missing', 'published', 'activation', 'cleanup', 'sha', 'different', 'raw', 'slow', 'cpu'])

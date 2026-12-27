@@ -64,6 +64,10 @@ def _prefix(model, region, casts):
 
 
 def verify_image_values(original, adapted, region, casts):
+  _verify_prefixes(_prefix(original, region, casts), _prefix(adapted, region, casts))
+
+
+def _verify_prefixes(original, adapted):
   """Execute the actual head paths for all 256 byte values, comparing FP16 bits."""
   feeds = {}
   for vi in original.graph.input:
@@ -78,8 +82,8 @@ def verify_image_values(original, adapted, region, casts):
     # Different image streams also exercise Concat order. Multiple passes cover
     # all byte values for tiny synthetic models as well as full-size NEXO.
     feeds[vi.name] = (np.arange(size, dtype=np.uint32) + (73 if vi.name == 'big_img' else 0)).reshape(shape)
-  before = ReferenceEvaluator(_prefix(original, region, casts))
-  after = ReferenceEvaluator(_prefix(adapted, region, casts))
+  before = ReferenceEvaluator(original)
+  after = ReferenceEvaluator(adapted)
   smallest = min(value.size for value in feeds.values())
   for offset in range(0, 256, min(smallest, 256)):
     raw = {name: ((value + offset) % 256).astype(np.uint8) for name, value in feeds.items()}
@@ -91,11 +95,7 @@ def verify_image_values(original, adapted, region, casts):
         raise ValueError('UINT8/FLOAT16 image head numerical parity failed')
 
 
-def adapt(model):
-  """Return a checked copy. A failed conversion leaves the caller's graph intact."""
-  onnx.checker.check_model(model, full_check=True)
-  raw, region, casts = head_plan(model)
-  result = copy.deepcopy(model)
+def _apply_plan(result, raw, casts):
   for vi in (*result.graph.input, *result.graph.value_info):
     if vi.name in raw:
       vi.type.tensor_type.elem_type = TensorProto.FLOAT16
@@ -105,9 +105,29 @@ def adapt(model):
     node = result.graph.node[index]
     node.op_type = 'Identity'
     del node.attribute[:]
+
+
+def adapt(model):
+  """Return a checked copy. A failed conversion leaves the caller's graph intact."""
+  onnx.checker.check_model(model, full_check=True)
+  raw, region, casts = head_plan(model)
+  result = copy.deepcopy(model)
+  _apply_plan(result, raw, casts)
   onnx.checker.check_model(result, full_check=True)
   verify_image_values(model, result, region, casts)
   return result
+
+
+def adapt_for_export(source):
+  """Load a private graph for the FE exporter, which checks the final file before use."""
+  # File-based checks avoid serializing another full protobuf alongside the weights.
+  onnx.checker.check_model(str(source), full_check=True)
+  model = onnx.load(str(source), load_external_data=False)
+  raw, region, casts = head_plan(model)
+  original = _prefix(model, region, casts)
+  _apply_plan(model, raw, casts)
+  _verify_prefixes(original, _prefix(model, region, casts))
+  return model
 
 
 def _vendor_patch():
