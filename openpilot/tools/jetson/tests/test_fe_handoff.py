@@ -208,6 +208,7 @@ def deny(source, path, result):
   result['cpu_replay'] = {'static': {'different_values': 1}}
   raise ValueError('untrusted path')
 fe.prepare_comparison = deny
+sys.modules['jetlink.spec'] = None
 report = {}
 try:
   fe.isolated_comparison(Path('source'), Path('output'), report)

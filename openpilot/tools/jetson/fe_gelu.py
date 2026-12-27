@@ -115,9 +115,6 @@ def _cpu_payload(stream, source, directory):
 
 
 def _consume_cpu(stream, source, directory, result):
-  from jetlink.spec import ModelSpec
-  from openpilot.tools.jetson.prepare_engine import digest
-  from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   stream.seek(0)
   header = stream.readline(128 << 10)
   if not header.endswith(b'\n'):
@@ -127,6 +124,10 @@ def _consume_cpu(stream, source, directory, result):
   cpu = record.get('cpu_replay')
   if record.get('failed') or not accepted(cpu):
     raise ValueError('FE CPU preparation or parity failed')
+  # A failed child must report its CPU counts even when the vendor package is unavailable.
+  from jetlink.spec import ModelSpec
+  from openpilot.tools.jetson.prepare_engine import digest
+  from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   trial, contract = record['trial'], record['contract']
   spec = ModelSpec.from_dict(record['spec'])
   candidate = directory / (TRIAL + '.onnx')
