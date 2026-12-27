@@ -20,7 +20,7 @@ MODULES = ('fe_study', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engin
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'a343da93839c852dde6f1384fe9c87e28ba4a579b758f5b311226e006c3bdb27'
+PAYLOAD_SHA = 'fe45bd8b68f96fcd37eb9c3d01b17c7ee902d7427076dbe9ffa19a26a5d8cbb9'
 
 
 class Stop(RuntimeError):
@@ -56,7 +56,7 @@ def sources(rev):
   return bundle({name: git('show', f'{rev}:openpilot/tools/{name}') for name in FILES})
 
 
-def bootstrap(expected, run, wait_memory, paced=False):
+def bootstrap(expected, run, wait_memory, paced=False, *, parked=False):
   """Sent as source. Keep the control pipe open after receiving the archive."""
   import base64
   import hashlib
@@ -65,7 +65,10 @@ def bootstrap(expected, run, wait_memory, paced=False):
   from pathlib import Path
   import sys
   import tempfile
+  from contextlib import ExitStack
   try:
+    if parked and (run or wait_memory or paced):
+      raise ValueError
     os.umask(0o077)
     if os.geteuid() == 0 or not sys.flags.isolated or not sys.dont_write_bytecode:
       raise PermissionError
@@ -76,9 +79,17 @@ def bootstrap(expected, run, wait_memory, paced=False):
     data = base64.b64decode(sys.stdin.buffer.readline(262144).removesuffix(b'\n'), validate=True)
     if hashlib.sha256(data).hexdigest() != expected:
       raise ValueError
-    with tempfile.TemporaryDirectory(prefix='nexo-fe-', dir='/dev/shm') as tmp:
-      archive = Path(tmp)/'study.zip'
-      archive.write_bytes(data)
+    with ExitStack() as stack:
+      if parked:
+        # An anonymous in-memory file disappears even if the session is killed.
+        stream = stack.enter_context(os.fdopen(os.memfd_create('fe-inspection'), 'wb'))
+        stream.write(data)
+        stream.flush()
+        archive = Path('/proc/self/fd')/str(stream.fileno())
+      else:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='nexo-fe-', dir='/dev/shm'))
+        archive = Path(tmp)/'study.zip'
+        archive.write_bytes(data)
       os.environ.update(OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
       sys.path.insert(0, str(release))
       import openpilot.tools.jetson as package
@@ -88,14 +99,16 @@ def bootstrap(expected, run, wait_memory, paced=False):
       from openpilot.tools.jetson import fe_study
       if Path(fe_study.__file__).parent != archive or (root/'current').resolve(strict=True) != release:
         raise ImportError
+      if parked:
+        return fe_study.parked_main()
       fe_study.main(run, wait_memory, paced)
   except Exception as exc:
     print(json.dumps(dict(phase='bootstrap', reason=type(exc).__name__, synthetic_passed=False)), flush=True)
 
 
-def exchange(peer, data, guard, timeout):
+def exchange(peer, data, guard, timeout, *, parked=False):
   # Nonblocking writes ensure that a stalled SSH handshake cannot stall the
-  # local Offroad monitor. EOF on this pipe revokes the remote worker lease.
+  # local safety monitor. EOF on this pipe revokes the remote worker lease.
   outgoing = memoryview(base64.b64encode(data) + b'\n')
   if len(outgoing) >= 262144:
     raise Stop('시험 코드 크기가 한도를 초과했습니다.')
@@ -109,9 +122,10 @@ def exchange(peer, data, guard, timeout):
     if now - start >= timeout:
       raise Stop('Jetson 응답 대기 시간을 초과했습니다.')
     if now >= progress:
-      print(f'Jetson 응답 대기 {int(now-start)}초 · Offroad 및 HUD 연결 감시 중', flush=True)
+      mode = 'P단·주차 브레이크' if parked else 'Offroad'
+      print(f'Jetson 응답 대기 {int(now-start)}초 · {mode} 및 HUD 연결 감시 중', flush=True)
       progress = now + 30
-    readable, writable, _ = select.select([peer.stdout], [peer.stdin] if outgoing else [], [], 0.2)
+    readable, writable, _ = select.select([peer.stdout], [peer.stdin] if outgoing else [], [], .05 if parked else .2)
     if readable:
       chunk = os.read(peer.stdout.fileno(), 16385)
       if not chunk:
@@ -231,6 +245,141 @@ def wait_offroad(check, *, clock=time.monotonic, sleep=time.sleep):
       return link
     session, sampled = link, now
     sleep(min(.5, start + 60 - now))
+
+
+PARK_SERVICES = ('carState', 'selfdriveState', 'controlsState', 'carControl', 'pandaStates', 'deviceState')
+
+
+def parked_sample(sm, now):
+  from openpilot.selfdrive.carrot.server.services.hud_update_safety import _evaluate_park
+  from openpilot.tools.jetson.hud_ignition import panda_ignition
+  for name in PARK_SERVICES:
+    limit = {'deviceState': 1., 'pandaStates': .5}.get(name, .2)
+    if not (sm.seen[name] and sm.valid[name] and sm.alive[name] and sm.logMonoTime[name] > 0
+            and 0 <= now - sm.logMonoTime[name] * 1e-9 <= limit and 0 <= now - sm.recv_time[name] <= limit):
+      raise Stop(f'{name} 신호가 없거나 오래되었습니다.')
+  cs, sd, controls, cc, pandas, device = (sm[k] for k in PARK_SERVICES)
+  reason = _evaluate_park(cs, sd, controls)
+  if reason:
+    raise Stop(reason)
+  if cs.canValid is not True or cs.canTimeout is not False or cs.vEgoRaw != 0:
+    raise Stop('CAN 정상 상태와 바퀴 정지를 확인할 수 없습니다.')
+  if cs.parkingBrake is not True:
+    raise Stop('주차 브레이크 신호가 확인되지 않습니다. 오토홀드만으로는 검사할 수 없습니다.')
+  if device.started is not True or panda_ignition(sm, now) is not True:
+    raise Stop('시동 ON 신호를 확인할 수 없습니다.')
+  if (any(v is not False for v in (sd.active, cc.enabled, cc.latActive, cc.longActive))
+      or any(p.controlsAllowed is not False or str(p.pandaType) == 'unknown'
+             or (str(p.pandaType) == 'cuatro' and str(p.harnessStatus) not in ('normal', 'flipped')) for p in pandas)):
+    raise Stop('주행 제어 해제 또는 판다 연결 상태를 확인할 수 없습니다.')
+
+
+class ParkedGuard:
+  """Only for observation. Never provides Offroad or a worker lease."""
+  def __init__(self, probe, check, params, sm):
+    self.probe, self.check, self.params, self.sm = probe, check, params, sm
+    self.identity = self.last = self.stamp = None
+    self.next_link = 0.
+
+  def __call__(self, force=False):
+    from openpilot.tools.jetson.snapshot import current_nexo
+    if (self.check.ai_flags() != ('0', '1', '없음') or self.params.get_bool('NexoJetsonUsb')
+        or self.sm.simulation or any(os.getenv(name, '0') != '0' for name in ('SIMULATION', 'REPLAY'))):
+      raise Stop('Onroad 상태와 외장 추론·기존 USB 모드 비활성 조건을 확인하세요.')
+    if (self.probe.read(self.probe.UDC/'state') != 'configured'
+        or self.probe.read(self.probe.UDC/'current_speed') not in ('super-speed', 'super-speed-plus')):
+      raise Stop('USB SuperSpeed 연결을 확인하세요.')
+    if force or time.monotonic() >= self.next_link:
+      if not current_nexo(self.params.get('CarParams')):
+        raise Stop('현재 차량이 넥쏘 FE인지 확인할 수 없습니다.')
+      identity = self.check.link_identity()
+      if not identity or (self.identity is not None and identity != self.identity):
+        raise Stop('NCM·7000번 리스너·표시 전용 HUD 연결이 없거나 바뀌었습니다.')
+      self.identity = identity
+      self.next_link = time.monotonic() + 1
+    if self.check.usb() != self.identity[0]:
+      raise Stop('USB 연결이 변경되었습니다.')
+    self.sm.update(50)
+    now = time.monotonic()
+    if self.last is not None and not 0 <= now - self.last <= .25:
+      raise Stop('정차 감시 간격이 너무 길어졌습니다.')
+    if not self.sm.updated['carState'] or (self.stamp is not None and self.sm.logMonoTime['carState'] <= self.stamp):
+      raise Stop('새 차량 상태가 수신되지 않았습니다.')
+    parked_sample(self.sm, now)
+    self.last, self.stamp = now, self.sm.logMonoTime['carState']
+
+  def start(self):
+    from openpilot.selfdrive.carrot.server.services.hud_update_safety import POLL_DEADLINE_S, STABLE_PARK_S
+    deadline = time.monotonic() + POLL_DEADLINE_S
+    while not all(self.sm.seen[k] for k in PARK_SERVICES):
+      if time.monotonic() >= deadline:
+        raise Stop('수신되지 않은 신호 · ' + ', '.join(k for k in PARK_SERVICES if not self.sm.seen[k]))
+      self.sm.update(50)
+    self(True)
+    start = self.last
+    while self.last - start < STABLE_PARK_S:
+      self()
+    self(True)
+
+
+def inspect_parked(probe, check, data):
+  from openpilot.cereal import messaging
+  from openpilot.common.params import Params
+  from openpilot.selfdrive.modeld.jetlink.spec import NATIVE_MODEL, sha256_file
+  print('시동 ON · P단 · 주차 브레이크 · 완전 정지 · 주행 제어 해제를 유지하세요.', flush=True)
+  guard = ParkedGuard(probe, check, Params(), messaging.SubMaster(list(PARK_SERVICES), poll='carState'))
+  guard.start()
+  if sha256_file(NATIVE_MODEL)[0] != MODEL:
+    raise Stop('콤마의 FE 모델이 다릅니다.')
+  source = inspect.getsource(bootstrap) + f'\nbootstrap("{hashlib.sha256(data).hexdigest()}", False, False, parked=True)'
+  cmd = [*probe.ssh_command(None), '/opt/carrot-jetlink/venv/bin/python -IB -c ' + shlex.quote(source)]
+  probe.require_usb_route('usb0')
+  # Start a fresh window after local hashing/config lookup. No SSH has run yet.
+  again = ParkedGuard(probe, check, guard.params, guard.sm)
+  again.identity = guard.identity
+  again.start()
+  print('정차 조건과 콤마 모델 확인 · Jetson 사전 조회 중입니다. RAM은 최대 120초간 관측합니다.', flush=True)
+  with probe.child(cmd) as peer:
+    response = exchange(peer, data, again, 180, parked=True)
+  again(True)
+  probe.require_usb_route('usb0')
+  again(True)
+  print('관측 표본에서 정차 조건과 NCM·7000번 리스너·표시 전용 HUD 세션이 유지되었습니다.')
+  summarize_parked(response)
+
+
+def summarize_parked(reply):
+  if not isinstance(reply, dict):
+    raise Stop('정차 검사 응답 형식 오류입니다.')
+  def code(key):
+    text = reply.get(key)
+    return text if isinstance(text, str) and re.fullmatch('[A-Za-z0-9_]{1,64}', text) else '미확인'
+  print('엔진 빌드·GPU 추론·USB 재연결을 요청하지 않았습니다. Offroad 판정에는 사용할 수 없습니다.')
+  print('Jetson 단계', code('phase'), '· 보호 저장소 및 FE 모델 확인', reply.get('model_verified') is True,
+        '· 표시 전용', reply.get('display_only') is True, '· 역방향 SSH', code('reverse_code'))
+  print('Jetson 부팅 생성기', code('host_boot'), '· 부팅 순서와 Bulk 왕복은 미검증입니다.')
+  missing = reply.get('missing')
+  modules = ('numpy', 'onnx', 'onnxruntime', 'tensorrt')
+  if isinstance(missing, list) and all(k in modules for k in missing):
+    print('설치 경로 미확인 모듈', ', '.join(missing) or '없음', '· GPU 실행 여부는 확인하지 않습니다.')
+  keys = ('ram_mib', 'required_mib', 'free_mib', 'required_free_mib', 'memory_samples', 'stable_samples')
+  valid = all(type(reply.get(k)) is int and reply[k] >= 0 for k in keys)
+  if valid:
+    print('가용 RAM', reply['ram_mib'], 'MiB · 기준', reply['required_mib'], 'MiB · 부족',
+          max(0, reply['required_mib'] - reply['ram_mib']), 'MiB · DATA 여유', reply['free_mib'], 'MiB')
+    print('메모리 표본', reply['memory_samples'], '개 · 최장 연속 충족', reply['stable_samples'], '개')
+    if all(type(reply.get(k)) is int for k in ('minimum_mib', 'maximum_mib')):
+      print('가용 RAM 범위', reply['minimum_mib'], '~', reply['maximum_mib'], 'MiB')
+  if 'reason' in reply:
+    raise Stop('사전 조회 미충족 · ' + code('reason'))
+  if (not valid or code('phase') != 'parked_observed' or code('reverse_code') != 'SSH_VERIFIED' or missing != []
+      or not reply['ram_mib'] >= reply['required_mib'] >= 6656 or not reply['free_mib'] >= reply['required_free_mib'] >= 4096
+      or not reply['memory_samples'] >= reply['stable_samples'] >= 3
+      or not all(reply.get(k) is True for k in ('model_verified', 'display_only'))
+      or not all(reply.get(k) is False for k in ('reverse_offroad', 'synthetic_passed', 'build_started',
+                                                'driving_approved', 'production_cache_published'))):
+    raise Stop('정차 검사 증거가 불완전합니다.')
+  print('시동 ON 정차 사전 조회 완료 · 빌드 및 주행 미승인')
 
 
 def inspect_peer(probe, check, data, run, *, wait=False, wait_memory=False, paced=False):
@@ -362,6 +511,7 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
   parser.add_argument('commit')
   modes = parser.add_mutually_exclusive_group(required=True)
+  modes.add_argument('--inspect-parked', action='store_true', help='시동 ON 정차 시 사전 조회만 실행합니다.')
   modes.add_argument('--inspect-fe', action='store_true')
   modes.add_argument('--run-fe-synthetic', action='store_true')
   parser.add_argument('--paced-9001', action='store_true', help='분리 시험대에서 합성 출력 검사 후 50ms 간격 반복 검사를 추가합니다.')
@@ -382,15 +532,19 @@ def main():
       raise Stop('콤마 일반 계정으로 /data/openpilot에서 실행하세요.')
     check, data = sources(args.commit)
     from openpilot.tools.nexo_usb import probe
-    if args.inspect_fe:
+    if args.inspect_fe or args.inspect_parked:
       check.bulk()
+    if args.inspect_parked:
+      inspect_parked(probe, check, data)
+      return 0
     reply = inspect_peer(probe, check, data, args.run_fe_synthetic, wait=args.wait_offroad, wait_memory=args.wait_memory, paced=args.paced_9001)
     summarize(reply, args.run_fe_synthetic, paced=args.paced_9001)
   except Stop as exc:
     print('중단 ·', exc)
     return 1
   except Exception as exc:
-    print('중단 · Offroad, USB SuperSpeed, NCM 경로 및 관리 SSH를 확인하세요.', type(exc).__name__)
+    condition = '실시간 정차 신호' if args.inspect_parked else 'Offroad'
+    print(f'중단 · {condition}, USB SuperSpeed, NCM 경로 및 관리 SSH를 확인하세요.', type(exc).__name__)
     return 1
   return 0
 

@@ -91,3 +91,13 @@ kit=(python3 -ISB "${WORK:?}/nexo-fe-offline.pyz" --comma-root "${COMMA_ROOT:?}"
 - `fe_study.py`와 `fe_bench.py`는 종료된 CPU 자식 프로세스의 최대 RSS를 별도로 표시합니다. 이 값으로 빌드 시작 여부를 정하지 않습니다. CPU와 GPU가 서로 다른 원본 기준을 보고하거나, 불일치 합계가 0이더라도 부호 있는 영점·은닉 상태 불일치 또는 첫 오류 위치가 기록되면 통과시키지 않습니다.
 
 개발 환경 x86_64 Linux에서 ONNX Runtime 1.23.2를 사용해 독립 프로세스로 각 세 번 측정했습니다. 기존 최대 RSS는 472,768 / 473,012 / 473,096KiB, 변경 후 353,796 / 354,052 / 353,736KiB였습니다. 중앙값이 116.4MiB 감소했습니다. 고정 8개와 순환 140개 입력에서 매회 381,248개 FP16 값이 일치했고 원본과 후보 출력 지문은 모두 `e54a814045e9d00f6bb39a81f67f542fc295b21cb2ca2d1eb70cc123a221699f`였습니다. 같은 148개 입력을 반복했습니다. 파일 캐시와 GPU 메모리는 이 프로세스 측정에 포함되지 않습니다. Jetson의 시험 진입 전 가용 RAM, TensorRT 빌드 성공 및 GPU 수치 일치는 실기 검증이 필요합니다.
+
+## 시동을 유지하는 넥쏘 FE 정차 사전 조회
+
+`ajouatom/openpilot`의 `carrot-wip` 커밋 `ebd5b1a5f27e0a3c294f521f0097a3d86e802663`을 대조했습니다. `openpilot/selfdrive/modeld/jetlink/daemon.py`의 `CarrotTransport.enable_read_pipeline`은 최신 차량 상태, P단, 정지와 제어 해제를 확인합니다. 해당 Git blob은 `59106b5a0821089b9d7552df5979649393b1b9bf`입니다. 같은 커밋의 HUD와 TensorRT 빌더는 위 대조 기록과 같습니다. 기존 Jetlink MIT 고지를 유지했습니다. 외부 소스 복사나 AIO 활성화는 없습니다.
+
+- 차량에 탑승한 상태에서 `fe_bench.py <고정 커밋> --inspect-parked`를 단독 사용합니다. NEXO `66a7c9a44e95dd169ec12a7fa28aef5b5fb1e6aa`의 `hud_update_safety._evaluate_park`, `snapshot.current_nexo`, `hud_ignition.panda_ignition`과 `probe.ssh_command`를 그대로 이용합니다. FE의 `vEgoRaw`가 0이고 기존 필터 속도·정지 조건도 충족해야 합니다. 주차 브레이크는 현대차 `TCS13.PBRAKE_ACT`에서 읽은 `carState.parkingBrake`를 확인합니다. 오토홀드만으로 진행할 수 없습니다.
+- 차량·제어 신호, 점화와 외부 AI 비활성 조건을 확인하고 0.5초간 유지한 뒤, 로컬 모델과 SSH 설정 확인 후 다시 0.5초간 확인합니다. SSH 대기 중에도 정차 상태와 USB를 표본 검사합니다. 표본 간격이 250ms를 넘거나 조건이 깨지면 조회를 중단합니다. HUD 세션과 7000번 리스너는 시작·종료와 중간 약 1초 간격으로 확인합니다. 표본 사이의 화면 연속성과 실제 패널 FPS는 확인되지 않습니다.
+- `fe_study.parked_main`은 메모리의 익명 파일에서 실행됩니다. 보호 저장소, 모델 해시, 표시 전용 NCM 설정, 설치 모듈 경로, Jetson 부팅 파일과 역방향 SSH 상태를 확인합니다. `ssh_preflight`의 상태 조회에서는 호스트 키 자동 갱신과 에이전트 전달을 끕니다. 역방향 연결을 검증할 수 없으면 메모리 관측값을 함께 보고하되 완료로 처리하지 않습니다. 반대편의 시동 관련 설정이 모순되면 중단합니다.
+- 기존 메모리 감시기로 최대 120초간 RAM 6,656MiB 이상 3개 연속 표본과 DATA 4GiB 여유를 확인합니다. 자원을 회수하거나 엔진 잠금을 획득하지 않습니다. 기존 Offroad 검사와 분리 시험대의 승인 경로는 독립적입니다. 부팅 등록, USB 재연결, 엔진 빌드, GPU 실행, 차량 제어를 실행하지 않습니다.
+- 개발 환경에서 릴리스 사본 `1879ae271f3bd01555375ca64c80e0a997224ad7`의 Jetlink 파일과 FE 모델 해시, 검사 모듈 14개의 Python 3.10 문법 및 메모리 로딩을 확인했습니다. Jetson 플랫폼 정보와 보호 저장소 연결은 모의 조건이었습니다. 실제 차량 신호, SSH와 장치 자원은 현장에서 확인해야 합니다.

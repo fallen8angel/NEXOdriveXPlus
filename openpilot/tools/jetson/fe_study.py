@@ -59,14 +59,27 @@ def still_current(root, release, config, lock=None):
   return True
 
 
-def reverse(port=None):
+def _reverse_probe(port=None, *, state_only=False):
   # Same existing identity as level5.reverse_offroad. Never enroll a host,
   # save a key or fall back to an unverified SSH session.
   identity = ROOT/'cache/nexo-ai-ssh/id_ed25519'
   require(identity.resolve() == identity and identity.is_file(), 'REVERSE_IDENTITY_MISSING')
-  result = ssh_preflight.probe('comma@' + ssh_preflight.COMMA, str(identity), live_port=port)
+  target = 'comma@' + ssh_preflight.COMMA
+  if state_only:
+    # Reuse the pinned state reader instead of requesting a public key inventory.
+    try:
+      port = ssh_preflight.inventory(target, str(identity))['port']
+    except ssh_preflight.SSHFailure as exc:
+      raise Blocked('REVERSE_CONFIG') from exc
+    require(type(port) is int and 1 <= port <= 65535, 'REVERSE_PORT')
+  result = ssh_preflight.probe(target, str(identity), live_port=port)
   code = result.get('code')
   require(result.get('ok') is True, code if code in ssh_preflight.GUIDANCE else 'REVERSE_SSH_FAILED')
+  return result
+
+
+def reverse(port=None):
+  result = _reverse_probe(port)
   require(result.get('offroad_allowed') is True, 'OFFROAD_DENIED')
   value = result['client']['port'] if port is None else port
   require(type(value) is int and 1 <= value <= 65535, 'REVERSE_PORT')
@@ -262,9 +275,7 @@ def inspect_memory(supervisor, current, cache, port, report):
   require(result['status'] == 'entry_headroom_observed', result['status'])
 
 
-def study(root, run, report, *, wait_memory=False, paced=False):
-  require(not paced or run is True, 'BENCH_ONLY')
-  require(not (run and wait_memory), 'INSPECTION_ONLY')
+def _environment(root, report):
   from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
   require(root == ROOT and os.geteuid() != 0 and sys.flags.isolated, 'ISOLATION')
   require(supervisor.START_MIN >= 6656 << 20 and supervisor.RUNTIME_FLOOR >= 2 << 30
@@ -280,6 +291,66 @@ def study(root, run, report, *, wait_memory=False, paced=False):
   report.update(model_verified=True, display_only=True)
   report['phase'] = 'resource_check'
   missing = [name for name in ('numpy', 'onnx', 'onnxruntime', 'tensorrt') if importlib.util.find_spec(name) is None]
+  return supervisor, release, config, cache, missing
+
+
+def parked_observation(report):
+  # No Offroad lease, engine lock, memory trimming, model execution or install.
+  supervisor, release, config, cache, missing = _environment(ROOT, report)
+  def current():
+    return still_current(ROOT, release, config)
+  require(supervisor.WARM_STABLE_SAMPLES >= 3 and 0 < supervisor.MAX_WAIT_S <= 120, 'GUARD_LIMITS')
+  report.update(host_boot=host_boot(), missing=missing, required_mib=supervisor.START_MIN >> 20,
+                required_free_mib=supervisor.DISK_MIN >> 20, phase='reverse_ssh')
+  require(current(), 'INSTALL_OR_LINK')
+  try:
+    evidence = _reverse_probe(state_only=True)
+  except Blocked as exc:
+    # This is not a build preflight. Keep the failure visible alongside RAM.
+    report['reverse_code'] = str(exc)
+  else:
+    state = evidence.get('comma_state')
+    require(evidence.get('offroad_allowed') is False and isinstance(state, dict)
+            and (state.get('IsOffroad'), state.get('IsOnroad')) == ('0', '1')
+            and state.get('JetlinkEnabled') is False, 'REVERSE_STATE_CHANGED')
+    report['reverse_code'] = 'SSH_VERIFIED'
+  report['phase'] = 'parked_memory'
+  require(current(), 'INSTALL_OR_LINK')
+  # Select wakes on the first EOF. The Comma side separately watches live P,
+  # parking brake and inactivity for the lifetime of the SSH pipe.
+  result = supervisor.wait_for_headroom(lambda: not select.select([0], [], [], 0)[0], current,
+                                         lambda: shutil.disk_usage(cache).free >= supervisor.DISK_MIN,
+                                         sleep=lambda seconds: select.select([0], [], [], seconds))
+  require(current(), 'INSTALL_OR_LINK')
+  report.update(memory_samples=result['samples'], stable_samples=result['longest_stable_samples'],
+                ram_mib=supervisor.available() >> 20, free_mib=shutil.disk_usage(cache).free >> 20)
+  for name in ('minimum', 'maximum'):
+    value = result[name + '_available_bytes']
+    if type(value) is int:
+      report[name + '_mib'] = value >> 20
+  require(result['status'] == 'entry_headroom_observed', result['status'])
+  require(report['ram_mib'] >= report['required_mib'], 'RAM_RESERVE')
+  require(report['free_mib'] >= report['required_free_mib'], 'DATA_SPACE')
+  require(not missing, 'MISSING_PACKAGES')
+  require(report['reverse_code'] == 'SSH_VERIFIED', 'REVERSE_SSH_FAILED')
+  require(current(), 'INSTALL_OR_LINK')
+  report['phase'] = 'parked_observed'
+
+
+def parked_main():
+  report = dict(phase='parked_preflight', synthetic_passed=False, driving_approved=False, production_cache_published=False,
+                reverse_offroad=False, build_started=False)
+  try:
+    parked_observation(report)
+  except Exception as exc:
+    report['reason'] = str(exc) if isinstance(exc, Blocked) else type(exc).__name__
+  print(json.dumps(report, allow_nan=False), flush=True)
+
+
+def study(root, run, report, *, wait_memory=False, paced=False):
+  require(not paced or run is True, 'BENCH_ONLY')
+  require(not (run and wait_memory), 'INSPECTION_ONLY')
+  supervisor, release, config, cache, missing = _environment(root, report)
   if run or wait_memory:
     report['entry_heap'] = fe_gelu.release_unused()
   report.update(missing=missing, ram_mib=supervisor.available() >> 20, required_mib=supervisor.START_MIN >> 20,
