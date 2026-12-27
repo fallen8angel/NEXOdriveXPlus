@@ -8,6 +8,8 @@ independent compilation and numerical comparison.
 import argparse
 import hashlib
 import json
+import os
+import tempfile
 from pathlib import Path
 
 MODEL_SHA = "f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5"
@@ -59,10 +61,11 @@ def retype_bridged_images_for_trt(model):
 
 def make_candidate(source, destination, trt_ready=False):
   import onnx
-  from onnx import TensorProto, helper
 
   source = Path(source).resolve(strict=True)
-  destination = Path(destination).resolve()
+  # Resolve the parent only. An existing dangling output symlink must be refused.
+  destination = Path(destination)
+  destination = destination.parent.resolve() / destination.name
   if source == destination:
     raise ValueError("Refusing to overwrite the original model")
   if hashlib.sha256(source.read_bytes()).hexdigest() != MODEL_SHA:
@@ -70,8 +73,46 @@ def make_candidate(source, destination, trt_ready=False):
   if destination.exists() or destination.is_symlink():
     raise FileExistsError("Candidate destination must not exist")
 
-  model = onnx.load(str(source))
-  onnx.checker.check_model(model, full_check=True)
+  destination.parent.mkdir(parents=True, exist_ok=True)
+  # As in carrot_light2_seed_candidates, infer types on disk. Keep neither
+  # full inferred graph while loading, editing or checking the other one.
+  with tempfile.TemporaryDirectory(prefix=".shape-", dir=destination.parent) as work:
+    inferred = Path(work) / "inferred.onnx"
+    staged = Path(work) / "island.onnx"
+    onnx.checker.check_model(str(source), full_check=True)
+    onnx.shape_inference.infer_shapes_path(str(source), str(inferred), check_type=True, strict_mode=True)
+    types = _tensor_types(inferred)
+    inferred.unlink()
+    boundary, output = _save_island(source, staged, trt_ready, types)
+    onnx.checker.check_model(str(staged), full_check=True)
+    onnx.shape_inference.infer_shapes_path(str(staged), str(inferred), check_type=True, strict_mode=True)
+    converted = _tensor_types(inferred)
+    if any(converted.get(name) != onnx.TensorProto.FLOAT for name in (boundary, output)):
+      raise ValueError("Missing inferred FP32 island")
+    if hashlib.sha256(source.read_bytes()).hexdigest() != MODEL_SHA:
+      raise ValueError("Original model changed during conversion")
+    candidate_sha = hashlib.sha256(staged.read_bytes()).hexdigest()
+    os.link(staged, destination)
+  return {"source_sha256": MODEL_SHA,
+          "candidate_sha256": candidate_sha,
+          "candidate": str(destination),
+          "experiment": "FP32 GELU island, FP16 interface" + (", FP16 bridged image inputs" if trt_ready else ""),
+          "trt_parser_ready": trt_ready,
+          "vehicle_approved": False,
+          "numerical_equivalence_verified": False,
+          "tensorrt_engine_verified": False}
+
+
+def _tensor_types(path):
+  import onnx
+  graph = onnx.load(str(path), load_external_data=False).graph
+  return {v.name: v.type.tensor_type.elem_type for v in (*graph.input, *graph.value_info, *graph.output)}
+
+
+def _save_island(source, destination, trt_ready, types):
+  import onnx
+  from onnx import TensorProto, helper
+  model = onnx.load(str(source), load_external_data=False)
   nodes = {node.name: node for node in model.graph.node}
   if CONV not in nodes or GELU not in nodes:
     raise ValueError("Expected Conv/GELU node pair missing")
@@ -92,11 +133,8 @@ def make_candidate(source, destination, trt_ready=False):
   if not original_output or not boundary:
     raise ValueError("Empty tensor name")
 
-  inferred = onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
-  tensors = {v.name: v.type.tensor_type for v in
-             (*inferred.graph.input, *inferred.graph.value_info, *inferred.graph.output)}
   for name in (boundary, original_output):
-    if name not in tensors or tensors[name].elem_type != TensorProto.FLOAT16:
+    if types.get(name) != TensorProto.FLOAT16:
       raise ValueError("Expected FP16 boundary and GELU output")
 
   # Force the GELU input/output through FP32 with explicit Cast operators.
@@ -119,18 +157,8 @@ def make_candidate(source, destination, trt_ready=False):
   model.graph.node.insert(idx + 2, cast_out)
   if trt_ready:
     retype_bridged_images_for_trt(model)
-  onnx.checker.check_model(model, full_check=True)
-  onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
-  destination.parent.mkdir(parents=True, exist_ok=True)
   onnx.save(model, str(destination))
-  return {"source_sha256": MODEL_SHA,
-          "candidate_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
-          "candidate": str(destination),
-          "experiment": "FP32 GELU island, FP16 interface" + (", FP16 bridged image inputs" if trt_ready else ""),
-          "trt_parser_ready": trt_ready,
-          "vehicle_approved": False,
-          "numerical_equivalence_verified": False,
-          "tensorrt_engine_verified": False}
+  return fp32_input, fp32_output
 
 
 def main():
@@ -141,7 +169,7 @@ def main():
   parser.add_argument("--trt-ready", action="store_true",
                       help="Additionally retype the exact UINT8 Identity image bridges to FP16; for isolated trtexec only")
   args = parser.parse_args()
-  destination = args.output.resolve()
+  destination = args.output.parent.resolve() / args.output.name
   protected = Path("/opt/carrot-jetlink")
   if destination == protected or protected in destination.parents:
     parser.error("Refusing to write under the live Jetson runtime")

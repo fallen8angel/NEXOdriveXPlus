@@ -30,6 +30,9 @@ def export(source, directory):
   model = onnx_inputs.adapt(onnx.load(island))
   # Created in this trial's exclusive directory. No other trial uses this intermediate.
   island.unlink()
+  # Drop the adapter's discarded graph before ONNX serializes the final model.
+  if platform.system() == 'Linux':
+    release_unused()
   graph = model.graph
   (index, node), = [(i, n) for i, n in enumerate(graph.node) if n.name == GELU]
   if node.op_type != 'Gelu' or {a.name: helper.get_attribute_value(a) for a in node.attribute} != {'approximate': b'tanh'}:
@@ -167,7 +170,9 @@ def isolated_comparison(source, directory, result):
       except BaseException:
         os._exit(1)
       os._exit(0)
-    _, status = os.waitpid(child, 0)
+    _, status, usage = os.wait4(child, 0)
+    # Linux reports the reaped child's high-water RSS in KiB, not free system RAM.
+    result['cpu_peak_kib'] = usage.ru_maxrss
     if status != 0:
       raise RuntimeError('FE CPU process did not exit cleanly')
     trial, baseline = _consume_cpu(stream, source, directory, result)
@@ -241,7 +246,7 @@ def reference(source):
   if spec.sha256 != MODEL_SHA:
     raise ValueError('Unexpected FE queue specification')
   outputs = []
-  with closing(accuracy.CPUReference(source, threads=1)) as original:
+  with closing(accuracy.CPUReference(source, threads=1, bounded_memory=True)) as original:
     def step(group, inputs):
       expected = original.run(inputs)
       validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
@@ -298,7 +303,7 @@ def cpu_check(trial, *, baseline=None):
     raise ValueError('FE candidate changed before reference check')
   if baseline is None:
     baseline = reference(Path(trial['source']))
-  with closing(CPUReference(path, threads=1)) as candidate:
+  with closing(CPUReference(path, threads=1, bounded_memory=True)) as candidate:
     return compare(baseline, candidate.run)
 
 
@@ -442,6 +447,16 @@ def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, ob
   return result
 
 
+def _exact_row(row, frames):
+  """Reject inconsistent diagnostics, including a signed zero with zero absolute error."""
+  return (isinstance(row, dict)
+          and all(type(row.get(k)) is int and row[k] == v for k, v in (
+            ('frames', frames), ('elements', frames * 2576), ('different_values', 0)))
+          and type(row.get('max_abs_error')) in (int, float) and row['max_abs_error'] == 0
+          and row.get('first_difference', -1) is None and 'first_index' not in row
+          and all(k not in row or (type(row[k]) is int and row[k] == 0) for k in ('signed_zeros', 'hidden_differences')))
+
+
 def paced_passed(result):
   if not isinstance(result, dict) or not isinstance(result.get('outputs'), dict):
     return False
@@ -450,9 +465,7 @@ def paced_passed(result):
           and type(result.get('late')) is int and result['late'] == 0
           and type(result.get('max_slot_ns')) is int and 0 < result['max_slot_ns'] < PERIOD_NS
           and type(result.get('max_gap_ns')) is int and 0 < result['max_gap_ns'] < 2 * PERIOD_NS
-          and all(type(row.get(k)) is int and row[k] == v for k, v in (
-            ('frames', PACED_FRAMES), ('elements', PACED_FRAMES * 2576), ('different_values', 0)))
-          and type(row.get('max_abs_error')) in (int, float) and row['max_abs_error'] == 0 and row.get('first_difference', -1) is None)
+          and _exact_row(row, PACED_FRAMES))
 
 
 def accepted(report, require_timing=False, *, require_gpu=False):
@@ -470,15 +483,8 @@ def accepted(report, require_timing=False, *, require_gpu=False):
     if report.get('machine') != 'aarch64' or type(report.get('cuda_graph_captured')) is not bool:
       return False
     groups.update(raw_vs_replay=8 + FRAMES, repeat_vs_replay=8 + FRAMES)
-  for name, count in groups.items():
-    row = report.get(name)
-    if not isinstance(row, dict):
-      return False
-    for key, value in (('frames', count), ('elements', count * 2576), ('different_values', 0)):
-      if type(row.get(key)) is not int or row[key] != value:
-        return False
-    if type(row.get('max_abs_error')) not in (int, float) or row['max_abs_error'] != 0 or row.get('first_difference', -1) is not None:
-      return False
+  if not all(_exact_row(report.get(name), count) for name, count in groups.items()):
+    return False
   if not require_timing:
     return True
   clock = report.get('candidate_call_ms')

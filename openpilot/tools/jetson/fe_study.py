@@ -114,6 +114,7 @@ def verdict(result, *, paced=False):
              and row.get('strict_fp32') is True and row.get('fp16_flag') is False
              and type(row.get('optimization_level')) is int and row['optimization_level'] == 1)
   exact = (same and bounded and plan_seen and result.get('model_sha256') == MODEL_SHA
+           and cpu.get('reference') == gpu.get('reference')
            and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False
            and result.get('vehicle_inference_verified') is False and result.get('trt_version') == '10.3.0'
            and result.get('current_trial') == fe.TRIAL and row.get('name') == fe.TRIAL
@@ -124,6 +125,9 @@ def verdict(result, *, paced=False):
              and fe.accepted(gpu, require_timing=True))
   answer = dict(synthetic_passed=checked, cpu_passed=fe.accepted(cpu), trt_version_verified=result.get('trt_version') == '10.3.0')
   answer.update(same_outputs=same, memory_profile_verified=bounded, heap=memory, gpu_bit_exact=exact)
+  peak = result.get('cpu_peak_kib')
+  if type(peak) is int and 0 < peak <= 16 << 20:
+    answer['cpu_peak_kib'] = peak
   if plan_seen:
     answer['plan_sha256'] = plan
   if exact:

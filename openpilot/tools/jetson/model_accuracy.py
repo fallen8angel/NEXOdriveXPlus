@@ -15,7 +15,7 @@ CASES = 8
 
 class CPUReference:
   """Execute the unchanged graph with explicit CPU provider and no graph fusion."""
-  def __init__(self, path, *, threads=2):
+  def __init__(self, path, *, threads=2, bounded_memory=False):
     import onnxruntime as ort
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
@@ -23,6 +23,10 @@ class CPUReference:
       raise ValueError('Unbounded reference thread count')
     options.intra_op_num_threads = threads
     options.inter_op_num_threads = 1
+    if bounded_memory:
+      # Same opt-in CPU allocator policy as the N16 partition comparison.
+      options.enable_cpu_mem_arena = False
+      options.enable_mem_pattern = False
     self.session = ort.InferenceSession(str(path), sess_options=options, providers=['CPUExecutionProvider'])
     self.names = [v.name for v in self.session.get_outputs()]
     self.fp16_images = {v.name for v in self.session.get_inputs()

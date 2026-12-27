@@ -20,7 +20,7 @@ MODULES = ('fe_study', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engin
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '8ec37901e19ce81e1d048043a3bd023fe4098e9c63944e2038301044a40b9c76'
+PAYLOAD_SHA = 'a343da93839c852dde6f1384fe9c87e28ba4a579b758f5b311226e006c3bdb27'
 
 
 class Stop(RuntimeError):
@@ -303,6 +303,9 @@ def summarize(reply, run, *, paced=False):
   if reply.get('missing'):
     print('확인되지 않은 모듈', ', '.join(label(s) for s in reply['missing']))
   if run:
+    peak = reply.get('cpu_peak_kib')
+    if type(peak) is int and 0 < peak <= 16 << 20:
+      print(f'변환·CPU 비교 프로세스의 최대 RSS {peak / 1024:.1f} MiB')
     print('빌드 메모리 설정 검증', reply.get('memory_profile_verified') is True,
           '· 원본·CPU·GPU 전체 출력 지문 일치', reply.get('same_outputs') is True)
     print('TensorRT 10.3.0 실행 버전 확인', reply.get('trt_version_verified') is True)

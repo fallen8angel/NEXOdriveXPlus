@@ -216,6 +216,7 @@ except ValueError as exc:
   assert 'CPU preparation' in str(exc) and 'untrusted' not in str(exc)
 else:
   raise AssertionError('CPU failure crossed the build boundary')
+assert 0 < report.pop('cpu_peak_kib') <= 16 << 20
 assert report == {'cpu_replay': {'static': {'different_values': 1}}}
 assert 'tensorrt' not in sys.modules
 """
