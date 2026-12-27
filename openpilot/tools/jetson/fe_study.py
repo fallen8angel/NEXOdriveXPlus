@@ -6,6 +6,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import platform
+import re
 import select
 import shutil
 import stat
@@ -93,7 +94,22 @@ def verdict(result, *, paced=False):
   row = trials[0] if isinstance(trials, list) and len(trials) == 1 and isinstance(trials[0], dict) else {}
   cpu = result.get('cpu_replay')
   gpu = row.get('gpu_replay')
-  checked = (result.get('state') == 'passed' and result.get('model_sha256') == MODEL_SHA
+  # Both candidate runs must bind to the same complete ordered sequence, not just equal totals.
+  digests = [record.get(key) for record in (cpu, gpu) if isinstance(record, dict)
+             for key in ('reference_outputs_sha256', 'candidate_outputs_sha256')]
+  same = (len(digests) == 4 and isinstance(digests[0], str) and bool(re.fullmatch('[a-f0-9]{64}', digests[0]))
+          and all(v == digests[0] for v in digests))
+  memory = {}
+  marks = result.get('heap')
+  if isinstance(marks, dict):
+    for name, mark in (('export', marks.get('export')), ('reference', marks.get('reference')),
+                       ('cpu', marks.get('cpu')), ('parser', row.get('parser_heap'))):
+      keys = ('rss_before_kib', 'rss_after_kib', 'available_before_kib', 'available_after_kib')
+      if isinstance(mark, dict) and all(type(mark.get(k)) is int and 0 < mark[k] <= 16 << 20 for k in keys):
+        memory[name] = {k: mark[k] for k in keys}
+  bounded = (len(memory) == 4 and row.get('strict_fp32') is True and row.get('fp16_flag') is False
+             and type(row.get('optimization_level')) is int and row['optimization_level'] == 1)
+  checked = (same and bounded and result.get('state') == 'passed' and result.get('model_sha256') == MODEL_SHA
              and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False
              and result.get('vehicle_inference_verified') is False and result.get('trt_version') == '10.3.0'
              and result.get('current_trial') == fe.TRIAL and row.get('name') == fe.TRIAL
@@ -101,6 +117,7 @@ def verdict(result, *, paced=False):
              and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
              and fe.accepted(cpu) and fe.accepted(gpu, require_timing=True))
   answer = dict(synthetic_passed=checked, cpu_passed=fe.accepted(cpu), trt_version_verified=result.get('trt_version') == '10.3.0')
+  answer.update(same_outputs=same, memory_profile_verified=bounded, heap=memory)
   for target, report in (('cpu', cpu), ('gpu', gpu)):
     if not isinstance(report, dict):
       continue
@@ -168,7 +185,6 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False):
 def host_boot(path=Path('/usr/lib/systemd/system-generators/nexo-fe-boot'), socket_path=Path('/run/nexo-fe-ai3.sock')):
   """Read the parked kit's host entry without connecting to the activation socket."""
   import hashlib
-  import re
   # parked_roots.check_board at 765111b2. Never infer an approved account
   # from the management SSH UID. Test only the UID embedded by the kit.
   try:
@@ -236,6 +252,8 @@ def study(root, run, report, *, wait_memory=False, paced=False):
   report.update(model_verified=True, display_only=True)
   report['phase'] = 'resource_check'
   missing = [name for name in ('numpy', 'onnx', 'onnxruntime', 'tensorrt') if importlib.util.find_spec(name) is None]
+  if run or wait_memory:
+    report['entry_heap'] = fe_gelu.release_unused()
   report.update(missing=missing, ram_mib=supervisor.available() >> 20, required_mib=supervisor.START_MIN >> 20,
                 free_mib=shutil.disk_usage(cache).free >> 20, required_free_mib=supervisor.DISK_MIN >> 20)
   report['phase'] = 'reverse_ssh'

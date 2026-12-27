@@ -28,6 +28,8 @@ def export(source, directory):
   island = directory / 'island.onnx'
   make_candidate(source, island)
   model = onnx_inputs.adapt(onnx.load(island))
+  # Created in this trial's exclusive directory. No other trial uses this intermediate.
+  island.unlink()
   graph = model.graph
   (index, node), = [(i, n) for i, n in enumerate(graph.node) if n.name == GELU]
   if node.op_type != 'Gelu' or {a.name: helper.get_attribute_value(a) for a in node.attribute} != {'approximate': b'tanh'}:
@@ -53,6 +55,44 @@ def export(source, directory):
   path.write_bytes(data)
   return dict(name=TRIAL, onnx=str(path), sha256=CANDIDATE, source=str(source), fp16_flag=False, strict_fp32=True,
               interface=interfaces(model), full_model=True, arithmetic_rewrite=True)
+
+
+def release_unused():
+  """Only return this process's unused heap to the OS. RSS and system headroom are separate measurements."""
+  import gc
+  from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
+  from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+
+  def sample():
+    rss = meminfo_bytes(Path('/proc/self/status'), ('VmRSS',))['VmRSS_bytes']
+    available = meminfo_bytes(fields=('MemAvailable',))['MemAvailable_bytes']
+    if type(rss) is not int or type(available) is not int or min(rss, available) <= 0:
+      raise RuntimeError('Missing FE memory observation')
+    return rss, available
+
+  before, free = sample()
+  gc.collect()
+  trim_glibc_heap()
+  after, current = sample()
+  return dict(rss_before_kib=before >> 10, rss_after_kib=after >> 10, available_before_kib=free >> 10,
+              available_after_kib=current >> 10)
+
+
+def prepare_comparison(source, directory, result):
+  """Finish both CPU sessions before importing TensorRT or initialising CUDA in this worker."""
+  memory = result['heap'] = {}
+  trial = export(source, directory)
+  memory['export'] = release_unused()
+  require_reserve()
+  baseline = reference(source)
+  memory['reference'] = release_unused()
+  require_reserve()
+  result['cpu_replay'] = cpu_check(trial, baseline=baseline)
+  memory['cpu'] = release_unused()
+  if not accepted(result['cpu_replay']):
+    raise ValueError('FE CPU parity failed before TensorRT build')
+  require_reserve()
+  return trial, baseline
 
 
 def record(report, group, actual, expected):
@@ -139,6 +179,8 @@ def compare(baseline, run, *, audit=None):
   report = dict(machine=platform.machine(), source_sha256=MODEL_SHA, candidate_sha256=CANDIDATE, synthetic=True,
                 vehicle_approved=False, production_cache_published=False, reference=evidence)
   durations = []
+  reference_hash = hashlib.sha256()
+  candidate_hash = hashlib.sha256()
 
   def step(group, feeds):
     label, data = outputs[len(durations)]
@@ -149,6 +191,9 @@ def compare(baseline, run, *, audit=None):
     actual = run(feeds)
     durations.append((time.perf_counter_ns() - start) / 1e6)
     record(report, group, actual, expected)
+    # Bind the same ordered, complete FP16 sequence to both passes without retaining any images.
+    reference_hash.update(data)
+    candidate_hash.update(actual['outputs'].tobytes())
     if audit is not None:
       audit(report, feeds, actual)
     return actual['outputs']
@@ -158,7 +203,9 @@ def compare(baseline, run, *, audit=None):
     raise ValueError('Incomplete FE replay')
   report['candidate_call_ms'] = dict(samples=len(durations), maximum=max(durations), p95=float(np.percentile(durations, 95)),
                                      at_least_50_ms=sum(v >= 50 for v in durations))
-  report['bit_exact'] = all(report[key]['different_values'] == 0 for key in ('static', 'recurrent'))
+  report.update(reference_outputs_sha256=reference_hash.hexdigest(), candidate_outputs_sha256=candidate_hash.hexdigest())
+  report['bit_exact'] = (reference_hash.digest() == candidate_hash.digest()
+                         and all(report[key]['different_values'] == 0 for key in ('static', 'recurrent')))
   return report
 
 

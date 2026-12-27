@@ -4,7 +4,7 @@ Invoked only by prepare_engine --experiment. Original files and external model
 contract survive. Experimental success never enables AI or approves arithmetic.
 """
 import copy
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -89,13 +89,14 @@ def checked_parser_input(trial):
   passed it, or are exact extracted regions; never adapt them twice.
   """
   from jetlink import onnx_patch
+  from openpilot.tools.jetson.prepare_engine import digest
   from openpilot.tools.jetson.onnx_inputs import PINNED_PATCH_SHA256
   if hashlib.sha256(Path(onnx_patch.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest() != PINNED_PATCH_SHA256:
     raise ValueError('Experiments require the pinned ONNX patch module')
   original = onnx_patch.patch_file
   def copy_checked(source, destination):
     if (Path(source).resolve() != Path(trial['onnx']).resolve()
-        or hashlib.sha256(Path(source).read_bytes()).hexdigest() != trial['sha256']):
+        or digest(source) != trial['sha256']):
       raise ValueError('Refusing an unverified experimental parser input')
     shutil.copyfile(source, destination)
   onnx_patch.patch_file = copy_checked
@@ -280,10 +281,12 @@ def compare_outputs(observed, expected):
 def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_reference=None, workspace=None, fe_reference=None):
   import numpy as np
   import onnx
-  from onnx.reference import ReferenceEvaluator
   from openpilot.tools.jetson.onnx_contract import benchmark_engine, validate_outputs
   from openpilot.tools.jetson.trt_diagnostics import instrument_builder, MODEL_SHA
   from openpilot.tools.jetson.trt_observation import verify_cleanup
+
+  from openpilot.tools.jetson import fe_gelu
+  from openpilot.tools.jetson.prepare_engine import digest
 
   directory.mkdir(exist_ok=False)
   plan = directory / 'experiment.plan'
@@ -291,7 +294,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
          'numerical_equivalence_verified': False, 'vehicle_approved': False,
          'memory_before': memory_snapshot(), 'build_log': str(plan.with_suffix('.build.json'))}
   def analysis(path):
-    if hashlib.sha256(Path(path).read_bytes()).hexdigest() != trial['sha256']:
+    if digest(path) != trial['sha256']:
       raise ValueError('Experimental ONNX changed before build')
     return {'source_model_sha256': MODEL_SHA, 'candidate_sha256': trial['sha256'],
             'arithmetic_rewrite': trial['arithmetic_rewrite'], 'full_model': trial['full_model'],
@@ -301,14 +304,28 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   engine, outputs = None, None
   started = time.monotonic()
   try:
+    resources = nullcontext()
+    trial_workspace = workspace // 2 if trial.get('halve_workspace') else workspace
+    if trial['name'] == fe_gelu.TRIAL:
+      from openpilot.tools.jetson.nexo_n16_trt_memory import bounded_vendor_builder
+      if (not fe_reference or not trial.get('strict_fp32') or trial['fp16_flag'] or trial['sha256'] != fe_gelu.CANDIDATE
+          or type(workspace) is not int or workspace < 256 << 20):
+        raise ValueError('Missing FE reference or incompatible memory profile')
+
+      def parsed():
+        # Parser retains its weights. Release only unused process allocations.
+        row['parser_heap'] = fe_gelu.release_unused()
+        fe_gelu.require_reserve()
+
+      resources = bounded_vendor_builder(builder, 256, allow_low_memory=True, no_compilation_cache=True, on_verified=parsed)
+      trial_workspace = 256 << 20
     with (build_memory(directory / 'build-memory.json') as low_water, checked_parser_input(trial),
-          trial_network_typing(builder, trt, trial['name'])):
-      trial_workspace = workspace // 2 if trial.get('halve_workspace') else workspace
+          trial_network_typing(builder, trt, trial['name']), resources):
       builder.build_engine(trial['onnx'], plan, fp16=trial['fp16_flag'], timing_cache=None, workspace=trial_workspace,
                            optimization_level=trial.get('optimization_level', 3),
                            meta_extra={'experiment_only': True, 'source_model_sha256': MODEL_SHA})
     row.update(build_elapsed_s=round(time.monotonic() - started, 3), build_memory=low_water,
-               memory_after_build=memory_snapshot(), plan_sha256=hashlib.sha256(plan.read_bytes()).hexdigest(),
+               memory_after_build=memory_snapshot(), plan_sha256=digest(plan),
                state='loading')
     engine = engine_type(str(plan))
     expected_io = trial['interface']
@@ -347,9 +364,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                synthetic_fps=(1000 / timing['synchronized_inference_ms']['mean']
                               if timing['synchronized_inference_ms']['mean'] > 0 else None),
                reference_scope='native GPU same synthetic input' if trial['full_model'] else 'ONNX CPU extracted region')
-    from openpilot.tools.jetson import fe_gelu
     if trial['name'] == fe_gelu.TRIAL:
-      from openpilot.tools.jetson.prepare_engine import digest
+      if 'parser_heap' not in row:
+        raise ValueError('Missing guarded FE build evidence')
       if fe_reference is None or digest(trial['source']) != MODEL_SHA:
         raise ValueError('Original FE reference missing or changed before GPU replay')
       row.update(state='fe_replay', reference_scope='original FE ONNX CPU, independent synthetic histories')
@@ -368,6 +385,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     reference = native_reference
     if not trial['full_model']:
       try:
+        from onnx.reference import ReferenceEvaluator
         graph = onnx.load(trial['onnx'])
         names = [value.name for value in graph.graph.output]
         if len(names) != len(set(names)) or set(names) != set(outputs):
@@ -434,6 +452,13 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
   store(report, result)
   try:
     sys.path[:0] = [str(release), str(release / 'carrot-server/third_party/jetlink')]
+    from openpilot.tools.jetson import fe_gelu
+    fe_reference = None
+    if selected_trial == fe_gelu.TRIAL:
+      result['current_trial'] = selected_trial
+      trial, fe_reference = fe_gelu.prepare_comparison(release / MODEL, stage / 'models', result)
+      trials = [dict(trial, paced=paced, optimization_level=1)]
+      store(report, result)
     import tensorrt as trt
     import platform
     from jetlink.server.backends.trt import build, engine
@@ -445,18 +470,7 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     if digest(release / MODEL) != MODEL_SHA:
       raise ValueError('Experimental worker requires the original NEXO model')
     install_carrot_patch()
-    from openpilot.tools.jetson import fe_gelu
-    fe_reference = None
-    if selected_trial == fe_gelu.TRIAL:
-      result['current_trial'] = selected_trial
-      trials = [fe_gelu.export(release / MODEL, stage / 'models')]
-      trials[0]['paced'] = paced
-      fe_reference = fe_gelu.reference(release / MODEL)
-      result['cpu_replay'] = fe_gelu.cpu_check(trials[0], baseline=fe_reference)
-      store(report, result)
-      if not fe_gelu.accepted(result['cpu_replay']):
-        raise ValueError('FE CPU parity failed before TensorRT build')
-    else:
+    if selected_trial != fe_gelu.TRIAL:
       trials = export_trials(release / MODEL, stage / 'models')
     checked = engine_class(engine)
     baseline = None

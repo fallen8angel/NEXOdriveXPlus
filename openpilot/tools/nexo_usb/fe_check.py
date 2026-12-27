@@ -536,6 +536,18 @@ def memory_detail(reply):
   if as_dict(reply).get('ok') is not True or perf.get('read_only') is not True or not isinstance(rows, list):
     print('Jetson 서비스 메모리 미확인')
     return
+  memory = as_dict(perf.get('memory'))
+  total, free = memory.get('memtotal_kb'), memory.get('memavailable_kb')
+  if type(total) is int and type(free) is int and 0 < free <= total <= 16 * 1024**2:
+    delta = free - 6656 * 1024
+    print('성능 조회 시 가용 RAM', free // 1024, 'MiB · 6656 MiB 기준',
+          '부족' if delta < 0 else '여유', math.ceil(-delta / 1024) if delta < 0 else delta // 1024, 'MiB')
+    swap, unused = memory.get('swaptotal_kb'), memory.get('swapfree_kb')
+    if type(swap) is int and type(unused) is int and 0 <= unused <= swap <= 64 * 1024**2:
+      print('스왑 사용량', round((swap-unused)/1024, 1), 'MiB · 가용 RAM에 더하지 않습니다.')
+    print('단일 표본으로 빌드를 시작하지 않습니다. 이전 기록과 측정 시점이 다릅니다.')
+  else:
+    print('성능 조회 시 가용 RAM 미확인')
   names = {'carrot-jetlink.service': 'Jetlink', 'carrot-jetlink-hud.service': 'HUD', 'nexo-hud-renderer': 'HUD 렌더러'}
   for row in rows[:16]:
     name = as_dict(row).get('service')

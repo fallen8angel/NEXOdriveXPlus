@@ -37,3 +37,35 @@
 | `third_party/jetlink/jetlink/transport/request_writer.c` | `d6ef90f8f09bbe7bdf2f85165105ea64988908fa` |
 
 푸시 전 `carrot-wip`의 `d7b3edc08a4585064ff57930ccc093c10610b999`까지 다시 비교했습니다. 위 기준 이후 두 커밋의 변경 파일 47개는 `openpilot/selfdrive/carrot/webapp`과 `web_prebuilt`에 한정됩니다. 기존 NEXO의 7000번 관리 경로와 인증 절차를 유지했습니다.
+
+## FE 메모리와 출력 대조
+
+- 당근 원본 ajouatom/openpilot `carrot-wip`의 `ebd5b1a5f27e0a3c294f521f0097a3d86e802663`까지 대조했습니다. `6e09f804` 이후 변경된 파일 55개에 Jetlink 빌더, FunctionFS 전송 및 Jetson HUD 변경은 없었습니다. 앞의 표에 있는 빌더와 보호 저장소의 파일 식별자가 동일합니다. `tools/jetlink/test_engine_memory.py`의 Git blob은 `328d5035a84948008424ad15c4d60e3c03497dee`입니다. Jetlink의 MIT 고지를 유지하며 이번 변경에서 외부 코드를 새로 복사하지 않았습니다.
+- 당근의 Parallax 메모리 정리 순서와 256MiB 하한을 참고했습니다. FE 모델에는 기존 NEXO `nexo_n16_parser_memory.py`와 `nexo_n16_trt_memory.py`를 재사용했습니다. `fe_gelu.py`와 `engine_experiments.py`는 원본 및 후보 CPU 세션을 닫은 뒤 TensorRT를 불러옵니다. 변환 직후, 두 CPU 세션 종료 직후, 파서 처리 직후에 검사 프로세스가 더 이상 쓰지 않는 힙만 반환합니다. `trt_diagnostics.py`에서 네이티브 빌더 스레드 1개, 보조 스트림 0개, WORKSPACE와 TACTIC_DRAM 각 256MiB, 최적화 수준 1, FP16·TF32 플래그 해제를 재확인합니다. 각 풀의 상한만으로 전체 프로세스의 메모리 사용량을 보장할 수 없습니다.
+- `fe_check.py --remote-profile`은 7000번 서버의 기존 성능 응답에서 가용 RAM과 스왑 사용량을 분리합니다. 시동 중에는 검사 전용으로 사용하세요. `fe_bench.py`와 `fe_study.py`는 기존 Offroad 조건과 6,656MiB 진입 기준, 2GiB 실행 중단 기준을 유지합니다. 캐시 강제 삭제, 시스템 스왑 변경, 서비스 종료, USB 재연결은 수행하지 않습니다.
+- 개발 환경의 x86_64 CPU 비교에서 8+140개 합성 입력의 381,248개 FP16 출력이 일치했습니다. 전체 출력 SHA-256은 `e54a814045e9d00f6bb39a81f67f542fc295b21cb2ca2d1eb70cc123a221699f`입니다. 비교 후 프로세스 RSS는 기존 실행에서 359,988KiB, 변경 실행에서 152,960KiB였습니다. 최대 RSS는 각각 477,840KiB와 509,716KiB였습니다. 이 결과는 Jetson 시작 전 메모리나 GPU의 수치 일치를 입증하지 않습니다. GPU 검사는 동일 실행에서 원본과 CPU 후보 및 GPU 후보의 전체 출력 지문과 모든 비트, 반복 실행 및 시간 조건을 함께 확인합니다. 운영 엔진과 차량 제어는 변경하지 않습니다.
+
+## 재설치 없이 기존 두 시스템 파티션을 정비하는 절차
+
+`fe_maintenance.py`는 앞서 기록한 `765111b2`의 `parked_kit.py` 출력만 입력으로 받습니다. 별도 정비 환경에서 일반 계정으로 다음과 같이 패키지를 만들고 확인할 수 있습니다. 첫 명령은 해당 버전을 준비한 연구 저장소에서, 두 번째 명령은 이 문서와 같은 버전의 저장소에서 실행합니다. 두 명령의 출력 디렉터리는 동일한 외부 작업 공간으로 지정하세요.
+
+```bash
+python3 -B -m openpilot.tools.nexo_usb.parked_kit "$WORK/kit.pyz"
+python3 -ISB openpilot/tools/nexo_usb/fe_maintenance.py "$WORK/kit.pyz" "$WORK/nexo-fe-offline.pyz"
+python3 -ISB "$WORK/nexo-fe-offline.pyz" --self-test
+```
+
+배포용 정비 패키지의 SHA-256은 `8717b3a1e9270476c4687d2ea047d80e8f9854c4c33ceb82d379c62c0b48cc5f`입니다. 자체 검사는 두 종류의 부팅 생성기를 복원하고 지문을 대조합니다. 이 단계에서는 장치를 열지 않습니다.
+
+실제 등록 전에는 차량에서 분리한 두 장치의 백업, 복구 방법 및 시스템 파티션 변경 허용 여부를 먼저 확인하세요. 신뢰하는 x86_64 Linux 정비 호스트에서 두 비활성 ext4 시스템 파티션을 별개로 연결해야 합니다. 콤마의 내부 시스템 파티션을 지원되는 방법으로 노출할 수 없거나 이미지 무결성 정책을 확인할 수 없으면 등록을 시도하지 마세요. 이 도구에는 마운트, 플래시, 실행 중인 시스템의 쓰기 전환 또는 보호 정책 변경 기능이 없습니다. Jetson의 DATA와 RAM 오버레이는 등록 위치가 아닙니다.
+
+정비 호스트의 관리자 환경에서 `COMMA_ROOT`와 `JETSON_ROOT`는 실제 별도 마운트 경로이며 `RESEARCH_UID`는 이미 승인된 Jetson 연구 계정입니다. 관리 SSH UID를 자동으로 사용할 수 없습니다. 다음은 정비용 Bash 명령입니다. 한 단계씩 결과를 확인하세요.
+
+```bash
+kit=(python3 -ISB "${WORK:?}/nexo-fe-offline.pyz" --comma-root "${COMMA_ROOT:?}" --jetson-root "${JETSON_ROOT:?}" --jetson-research-uid "${RESEARCH_UID:?}")
+"${kit[@]}" --check
+```
+
+`--check`에서 종료 코드 1과 양쪽 JSON 결과가 함께 나오면 등록 요건 검사는 끝났지만 하나 이상의 생성기가 없습니다. 오류 코드 2라면 정비를 중단하세요. 확인한 두 비활성 시스템 파티션에 쓰기가 허용되는 경우에만 같은 정비 세션에서 `"${kit[@]}" --register`를 실행합니다. 기존 파일을 덮어쓰지 않고 양쪽의 검사를 마친 뒤 누락된 `/usr/lib/systemd/system-generators/nexo-fe-boot`만 추가합니다. 도중에 전원이 끊기면 두 파티션을 모두 재확인하세요.
+
+두 파티션을 분리하고 같은 경로에 읽기 전용으로 다시 연결한 뒤 `"${kit[@]}" --verify-readonly`를 실행하세요. 양쪽 파일 재검사가 통과해도 실제 부팅 순서와 인터페이스 3의 왕복 결과는 별도입니다. AGNOS 또는 Jetson 시스템 이미지 업데이트 후에는 다시 확인해야 합니다. 최초 부팅과 왕복 검사는 차량과 분리한 상태에서 시작하고, 주행에 적용하지 마세요. 검사 결과만으로 HUD의 물리적 표시나 장애 복귀가 검증되지는 않습니다.

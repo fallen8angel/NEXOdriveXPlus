@@ -130,11 +130,27 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
         self.builder = trt.Builder(*args)
       def __getattr__(self, name):
         return getattr(self.builder, name)
+      # The FE memory limiter must set the native thread count, never a
+      # diagnostic wrapper attribute that only appears to take effect.
+      @property
+      def max_threads(self):
+        return self.builder.max_threads
+      @max_threads.setter
+      def max_threads(self, value):
+        self.builder.max_threads = value
       def create_builder_config(self):
         config = self.builder.create_builder_config()
         config.clear_flag(trt.BuilderFlag.TF32)
         config.clear_flag(trt.BuilderFlag.FP16)
         return config
+      def build_serialized_network(self, network, config):
+        if profile == 'nexo-experiment-fe_gelu_replay':
+          if (self.max_threads != 1 or config.max_aux_streams != 0 or config.builder_optimization_level != 1
+              or config.get_flag(trt.BuilderFlag.TF32) or config.get_flag(trt.BuilderFlag.FP16)
+              or config.get_memory_pool_limit(trt.MemoryPoolType.TACTIC_DRAM) != 256 << 20
+              or config.get_memory_pool_limit(trt.MemoryPoolType.WORKSPACE) != 256 << 20):
+            raise RuntimeError('FE effective memory or precision settings changed before build')
+        return self.builder.build_serialized_network(network, config)
     runtime.Builder = FP32Builder
 
   def save(destination, details):

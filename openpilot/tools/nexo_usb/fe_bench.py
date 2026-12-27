@@ -18,9 +18,9 @@ import zipfile
 MODEL = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
 MODULES = ('fe_study', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engine_candidates',
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
-           'trt_conv_gelu_experiment', 'ssh_preflight')
+           'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'fa87d8bb5c712995da38c69f459bdc231ec94be676d2f4c43dc49595b5ac07ec'
+PAYLOAD_SHA = '38e72dde88fabcc9e016aa64432a7bea63bf8354422263a67c5943a0b706af14'
 
 
 class Stop(RuntimeError):
@@ -292,9 +292,19 @@ def summarize(reply, run, *, paced=False):
     print('Jetson 부팅 생성기', host, '· 부팅 순서와 USB 왕복은 별도 검사 대상입니다.')
     if all(type(reply.get(k)) is int for k in ('memory_samples', 'stable_samples')):
       print('메모리 표본 수', reply['memory_samples'], '· 최장 연속 충족', reply['stable_samples'])
+  heap = reply.get('heap') if isinstance(reply.get('heap'), dict) else {}
+  for key, name in (('entry', '시작 전'), ('export', '모델 변환 후'), ('reference', '원본 CPU 종료 후'),
+                    ('cpu', '후보 CPU 종료 후'), ('parser', 'TensorRT 파싱 후')):
+    mark = reply.get('entry_heap') if key == 'entry' else heap.get(key)
+    keys = ('rss_before_kib', 'rss_after_kib', 'available_before_kib', 'available_after_kib')
+    if isinstance(mark, dict) and all(type(mark.get(k)) is int and 0 < mark[k] <= 16 << 20 for k in keys):
+      rss, after, free, current = (round(mark[k]/1024, 1) for k in keys)
+      print(f'{name} · 검사 프로세스 RSS {rss} → {after} MiB · 시스템 여유 {free} → {current} MiB')
   if reply.get('missing'):
     print('확인되지 않은 모듈', ', '.join(label(s) for s in reply['missing']))
   if run:
+    print('빌드 메모리 설정 검증', reply.get('memory_profile_verified') is True,
+          '· 원본·CPU·GPU 전체 출력 지문 일치', reply.get('same_outputs') is True)
     print('TensorRT 10.3.0 실행 버전 확인', reply.get('trt_version_verified') is True)
     if type(reply.get('min_ram_mib')) is int:
       print('시험 중 최소 여유 RAM', reply['min_ram_mib'], 'MiB')
@@ -324,7 +334,8 @@ def summarize(reply, run, *, paced=False):
   if (reply.get('driving_approved') is not False or reply.get('production_cache_published') is not False
       or not all(reply.get(key) is True for key in ('model_verified', 'display_only', 'reverse_offroad'))
       or reply.get('missing') != [] or reply.get('synthetic_passed') is not run
-      or (run and (reply.get('trt_version_verified') is not True or reply.get('cpu_passed') is not True
+      or (run and (reply.get('same_outputs') is not True or reply.get('memory_profile_verified') is not True
+                   or reply.get('trt_version_verified') is not True or reply.get('cpu_passed') is not True
                    or type(reply.get('min_ram_mib')) is not int or reply['min_ram_mib'] < 2048))
       or phase != ('complete' if run else 'preflight_only')):
     raise Stop('검사 증거가 불완전합니다.')
