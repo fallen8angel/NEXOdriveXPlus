@@ -108,3 +108,9 @@ kit=(python3 -ISB "${WORK:?}/nexo-fe-offline.pyz" --comma-root "${COMMA_ROOT:?}"
 - 당근 원본 `ajouatom/openpilot`의 `carrot-wip` 커밋 `ebd5b1a5f27e0a3c294f521f0097a3d86e802663`에서 `third_party/jetlink/jetlink/server/backends/__init__.py`의 백엔드 탐색 방식과 `trt/build.py`를 대조했습니다. Git blob은 각각 `d3834090d71766d5bb57d6f57e37067efaed72c0`, `40a4efca5f87ea72b705d0a26e5b41b04e43e42a`입니다. 외부 소스 이식 없이 기존 Jetlink MIT 고지를 유지했습니다. FE 원본 CPU 대조에는 ONNX Runtime을 사용합니다. TensorRT 탐색 성공만으로 CPU 대조가 성립하지 않습니다.
 - `fe_bench.py <고정 커밋> --inspect-parked --resources`는 기존 정차 보호를 유지합니다. `fe_study.py`가 기존 `nexo_n16_partition_cpu_parity`와 `level5.cpu_references`의 두 고정 DATA 경로에서 선언 버전과 Python 3.10 ARM64 라이브러리 파일명 및 ELF 헤더만 확인합니다. 심볼릭 링크와 특수 파일은 거부합니다. 파일이 보이더라도 설치 신뢰, 모듈 실행과 수치 일치는 확인되지 않습니다. 패키지 설치나 검색 경로 변경은 없습니다.
 - `memory_attribution`으로 0.5초 간격의 표본 5개를 읽습니다. `pss_snapshot`은 검사 프로세스의 PSS를 확인합니다. 서비스 통계는 읽을 수 있는 고정 cgroup의 v1 또는 v2 수치만 표시합니다. 항목 간 중복 가능성이 있어 합산하거나 회수 가능량으로 환산하지 않습니다. 이 모드는 조회 전용이며 기존 120초 사전 검사나 Offroad 승인을 대체할 수 없습니다.
+
+## 검사 도중 Git 조회가 겹칠 때의 버전 확인
+
+- 실차에서 실행한 `8b59fcfe`와 자원 조회를 추가한 `a0545666`은 명령과 검사기에서 각각 `FETCH_HEAD`를 읽었습니다. 첫 이력 확인과 SHA-256 대조 후 이 파일을 비우는 임시 저장소 실험에서 `Not a valid object name FETCH_HEAD`와 종료 코드 128을 재현했습니다. 실제 차량에서 어떤 작업이 파일을 바꿨는지는 확인되지 않았습니다.
+- 당근 원본 `ajouatom/openpilot`의 `carrot-wip` 커밋 `ebd5b1a5f27e0a3c294f521f0097a3d86e802663`에서 `openpilot/system/updated/updated.py`의 별도 업데이트 작업 경로와 Git 조회 방식을 대조했습니다. Git blob은 `3874e7f8a452444589963e52d99877e691fa26fc`입니다. NEXO `66a7c9a4`의 `git_status.py`는 원격 추적 브랜치 이름을 명시합니다. 그 방식을 검사기에서 활용했습니다. 외부 소스를 복사하지 않았고 기존 라이선스와 운영 업데이트 코드를 그대로 유지합니다.
+- 검사 명령은 `git fetch --no-write-fetch-head`와 명시적인 `refs/heads/research/nexo-fe-hud-ai-parity:refs/remotes/origin/research/nexo-fe-hud-ai-parity`를 사용합니다. `fe_bench.py`는 해당 원격 추적 브랜치의 커밋 ID를 한 번 읽고 지정한 40자리 버전의 이력을 확인한 후 그 버전의 파일과 전체 묶음 지문을 대조합니다. Git 단계 실패는 차량 검사 전에 별도로 표시합니다. 부팅 설정, 정차 판정, 메모리 보호 기준과 GPU 실행 조건은 변경하지 않았습니다.

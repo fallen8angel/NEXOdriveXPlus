@@ -15,6 +15,7 @@ import time
 import types
 import zipfile
 
+RESEARCH_REF = 'refs/remotes/origin/research/nexo-fe-hud-ai-parity'
 MODEL = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
 MODULES = ('fe_study', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engine_candidates',
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
@@ -50,10 +51,25 @@ def bundle(files):
 def sources(rev):
   if not re.fullmatch('[a-f0-9]{40}', rev):
     raise Stop('검사 버전을 확인하세요.')
+  # FETCH_HEAD is shared with concurrent management fetches. Resolve only the
+  # explicit research branch, then pin all ancestry and blob reads to object IDs.
   def git(*args):
-    return subprocess.check_output(['git', '--no-replace-objects', *args], timeout=15)
-  git('merge-base', '--is-ancestor', rev, 'FETCH_HEAD')
-  return bundle({name: git('show', f'{rev}:openpilot/tools/{name}') for name in FILES})
+    return subprocess.check_output(['git', '--no-replace-objects', *args], timeout=15,
+                                   stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+  stage = '연구 브랜치 확인'
+  try:
+    tip = git('show-ref', '--verify', '--hash', RESEARCH_REF).strip()
+    if not re.fullmatch(b'[a-f0-9]{40}', tip):
+      raise Stop('Git 연구 브랜치의 커밋 형식이 올바르지 않습니다.')
+    stage = '검사 버전 이력 확인'
+    git('merge-base', '--is-ancestor', rev, tip.decode('ascii'))
+    stage = '검사 파일 읽기'
+    files = {name: git('cat-file', 'blob', f'{rev}:openpilot/tools/{name}') for name in FILES}
+  except subprocess.TimeoutExpired as exc:
+    raise Stop(f'Git {stage} 시간 초과 · SSH를 시작하지 않았습니다.') from exc
+  except (OSError, subprocess.CalledProcessError) as exc:
+    raise Stop(f'Git {stage} 실패 · 연구 브랜치를 다시 가져오세요. SSH를 시작하지 않았습니다.') from exc
+  return bundle(files)
 
 
 def bootstrap(expected, run, wait_memory, paced=False, *, parked=False, resources=False):
@@ -581,6 +597,7 @@ def main():
     if os.geteuid() == 0 or Path.cwd() != Path('/data/openpilot'):
       raise Stop('콤마 일반 계정으로 /data/openpilot에서 실행하세요.')
     check, data = sources(args.commit)
+    print('검사 버전과 파일 지문 확인', args.commit[:8], flush=True)
     from openpilot.tools.nexo_usb import probe
     if args.inspect_fe or args.inspect_parked:
       check.bulk()
