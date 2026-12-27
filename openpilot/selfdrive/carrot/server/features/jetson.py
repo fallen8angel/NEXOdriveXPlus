@@ -1429,7 +1429,14 @@ async def api_engine_experiment(request):
         return web.json_response({'ok': False, 'code': 'READINESS_UNAVAILABLE',
                                   'error': str(result.get('error') or '젯슨의 AI 준비 진단 응답이 없습니다.')[:300],
                                   'read_only': True}, status=502, headers={'Cache-Control': 'no-store'})
-      comma_sha, _ = await asyncio.to_thread(comma_model)
+      # Only the digest is returned. Do not load ONNX metadata on a parked
+      # car without a Jetlink spec. Reject a model swapped during hashing.
+      try:
+        comma_sha, _ = await asyncio.to_thread(comma_model, identity_only=True)
+      except ValueError:
+        return web.json_response({'ok': False, 'code': 'COMMA_MODEL_CHANGED', 'read_only': True,
+                                  'error': '조회 중 콤마 모델 파일이 변경되었습니다.'},
+                                 status=409, headers={'Cache-Control': 'no-store'})
       safe_after, evidence_after = await asyncio.to_thread(hud_updater.installation_ready)
       if not safe_after:
         return web.json_response({'ok': False, 'code': 'PARK_STATE_CHANGED',

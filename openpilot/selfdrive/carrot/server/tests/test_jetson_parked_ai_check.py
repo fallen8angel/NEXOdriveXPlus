@@ -38,7 +38,10 @@ def configure(monkeypatch, *, allowed=True, stages=('idle',), remote_ok=True, sa
       'model_file_ready': True, 'engine_file_present': False,
       'blockers': ['CURRENT_TRT_ENGINE_NOT_BUILT']}}
   monkeypatch.setattr(api, 'ssh_action', ssh)
-  monkeypatch.setattr(api, 'comma_model', lambda: ('a' * 64, {}))
+  def identity(*, identity_only):
+    assert identity_only is True
+    return 'a' * 64, {}
+  monkeypatch.setattr(api, 'comma_model', identity)
   return calls, park_calls
 
 
@@ -236,3 +239,17 @@ async def test_layernorm_status_separates_partial_receipt_from_old_conv(monkeypa
   assert result['state'] == 'failed'
   assert len(result['comparison']) == 2 and all('2/256' in line for line in result['comparison'])
   assert '전파' in result['comparison'][0] and 'GPU/CPU' in result['comparison'][1]
+
+
+@pytest.mark.asyncio
+async def test_changed_model_during_parked_hash_cannot_admit_readiness(monkeypatch):
+  calls, _ = configure(monkeypatch)
+  def changed(*, identity_only):
+    assert identity_only is True
+    raise ValueError('private path')
+  monkeypatch.setattr(api, 'comma_model', changed)
+  response = await api.api_engine_experiment(request())
+  assert response.status == 409
+  assert json.loads(response.body)['code'] == 'COMMA_MODEL_CHANGED'
+  assert b'private path' not in response.body
+  assert calls == [('jetlink@192.168.100.250', 'inference_readiness')]

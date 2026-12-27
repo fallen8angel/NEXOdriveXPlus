@@ -104,6 +104,9 @@ def as_dict(value):
 def analyze(samples):
   states, counters, previous, peaks = collections.Counter(), {}, {}, {}
   missing = resets = 0
+  gap_context = {}
+  has_counters = has_trace = False
+  panel_fields = ('last_write_mono', 'completed_writes', 'vehicle_writes')
   first = last = None
   pid = renderer = connection = None
   for seconds, now, load, value in samples:
@@ -150,8 +153,18 @@ def analyze(samples):
       if number(metric):
         ms = metric * (1000 if key == '수신 간격' else 1)
         if key not in peaks or peaks[key][0] < ms:
-          peaks[key] = (round(ms, 2), seconds, load)
-    record = tuple(trace.get(k) for k in ('last_write_mono', 'completed_writes', 'vehicle_writes'))
+          peaks[key] = (ms, seconds, load)
+          if key == '수신 간격':
+            # Same status sample, not necessarily the same frame. Never sum
+            # maxima from unrelated frames or treat the status rate as FPS.
+            fields_ms = (('생성~송신', value.get('hud_source_age_s'), 1000), ('송신', value.get('hud_send_ms'), 1),
+                         ('상태 왕복', value.get('state_rtt_ms'), 1), ('Jetson 저장', peer.get('hud_store_ms'), 1),
+                         ('인코더 대기', pipeline.get('encoder_wait_ms'), 1), ('패널 쓰기', pipeline.get('panel_send_ms'), 1),
+                         ('마지막 패널 쓰기 경과', pipeline.get('last_panel_send_age_s'), 1000))
+            gap_context = {label: round(num*scale, 2) for label, num, scale in fields_ms if number(num)}
+    has_trace |= bool(trace)
+    has_counters |= all(k in trace for k in panel_fields)
+    record = tuple(trace.get(k) for k in panel_fields)
     if renderer and pipeline.get('renderer_running') is True and all(map(number, record)):
       if last and any(b < a for a, b in zip(last, record, strict=True)):
         resets += 1
@@ -169,11 +182,15 @@ def analyze(samples):
           '전송·미전송 바이트', wire.get('bytes_written'), wire.get('pending_bytes'))
   for key, (ms, seconds, load) in peaks.items():
     usage = f'{load}%' if load is not None else '미확인'
-    print(f'{key} 최대 {ms} ms · 관측 +{seconds}초 · 해당 구간 콤마 CPU {usage}')
+    print(f'{key} 최대 {round(ms, 2)} ms · 관측 +{seconds}초 · 해당 구간 콤마 CPU {usage}')
+  if gap_context:
+    print('최대 수신 간격과 같은 상태 표본의 시간(ms) · 개별 프레임은 다를 수 있습니다.', gap_context)
   if not resets and not missing and set(states) == {'connected'} and first and last[0] > first[0] and last[1] > first[1]:
     elapsed = last[0] - first[0]
     print('패널 쓰기 완료', round((last[1]-first[1])/elapsed, 2), '회/초 · 차량 화면',
           round((last[2]-first[2])/elapsed, 2), '회/초')
+  elif has_trace and not has_counters:
+    print('패널 쓰기 속도 미확인 · 현재 Jetson 응답에 화면 쓰기 완료 카운터가 없습니다.')
   else:
     print('패널 쓰기 속도 미확인 · 연속된 신규 카운터가 필요합니다.')
 
@@ -226,48 +243,98 @@ def observe():
     print(f'콤마 전체 CPU 구간 최대 {peak}% · 관측 +{offset}초 · 1분 부하 평균 {os.getloadavg()[0]:.2f}')
 
 
-def parked_ai():
-  # Only the existing P-verified read action. No redirects, proxies, keys, cookies or saved replies.
-  server = http.client.HTTPConnection('127.0.0.1', 7000, timeout=20)
-  def receive():
-    response = server.getresponse()
-    raw = response.read(1024 * 1024 + 1)
-    if response.status != 200 or len(raw) > 1024 * 1024:
-      print('AI 준비 조회 중단 · HTTP', response.status)
-      return {}
-    return as_dict(json.loads(raw))
+# A parked POST may include two 3 s parking probes, a 15 s SSH check and a
+# local model hash. These are client I/O timeouts, not changes to the gates.
+PARKED_ERRORS = {
+  'PARK_NOT_VERIFIED': 'P단·정지·제어 비활성 조건을 확인할 수 없습니다.',
+  'PARK_STATE_CHANGED': '검사 중 정차 상태가 바뀌었습니다.',
+  'HUD_UPDATE_BUSY': 'HUD 업데이트가 진행 중입니다.',
+  'READINESS_UNAVAILABLE': 'Jetson 준비 상태 응답을 확인할 수 없습니다.',
+  'COMMA_MODEL_CHANGED': '검사 중 콤마 모델 파일이 바뀌었습니다.',
+}
 
+
+def query_7000(*, token=None):
+  # One local connection per request. No redirects, proxies, raw response
+  # text or automatic retries of a possibly still running parked action.
+  stage, timeout = ('관리 서버 상태 GET', 10) if token is None else ('정차·AI 준비 POST', 40)
+  started = time.monotonic()
+  print(f'{stage} 시작 · 응답 대기 한도 {timeout}초', flush=True)
+  server = http.client.HTTPConnection('127.0.0.1', 7000, timeout=timeout)
+  limit = 1 << 20
+  phase = '연결·요청'
   try:
-    server.request('GET', '/api/jetson/status')
-    state = receive()
-    token = state.get('csrf')
-    if (state.get('ok') is not True or state.get('management_busy') is not False or not isinstance(token, str)
-        or not re.fullmatch('[a-f0-9]{64}', token)):
-      print('관리 서버 상태 미확인 또는 다른 작업 진행 중 · Jetson 조회를 생략합니다.')
-      return False
-    server.request('POST', '/api/jetson/engine-experiment', body=b'{"action":"parked_check"}',
-                   headers={'Content-Type': 'application/json', 'Origin': 'http://127.0.0.1:7000', 'X-Jetson-Token': token})
-    reply = receive()
-    info = as_dict(reply.get('inference_readiness'))
-    if (reply.get('ok') is not True or reply.get('mode') != 'parked_read_only' or reply.get('read_only') is not True
-        or reply.get('driving_activation_performed') is not False or reply.get('engine_build_performed') is not False
-        or not info):
-      print('AI 준비 조회 미확인 · 정차 조건과 Jetson 관리 연결을 확인하세요.')
-      return False
-    def flag(data, key):
-      return data[key] if type(data.get(key)) is bool else '미확인'
-    print('콤마·Jetson 모델 해시 일치', flag(reply, 'model_sha_match'), 'HUD 전용 설치', flag(info, 'display_only_installed'))
-    print('운영 엔진 파일 존재', flag(info, 'engine_file_present'), '빌드 검증 기록', flag(info, 'engine_build_verified'),
-          'GPU 합성 추론 검증 기록', flag(info, 'synthetic_inference_verified'))
-    reasons = info.get('blockers')
-    if isinstance(reasons, list):
-      print('Jetson 미충족 항목', [k for k in reasons[:12] if isinstance(k, str) and re.fullmatch('[A-Z0-9_]{1,64}', k)])
-    return True
-  except (OSError, http.client.HTTPException, ValueError, RecursionError):
-    print('7000번 서버의 AI 준비 상태를 읽지 못했습니다.')
-    return False
+    headers = {'Connection': 'close', 'Accept': 'application/json'}
+    if token is None:
+      server.request('GET', '/api/jetson/status', headers=headers)
+    else:
+      headers.update({'Content-Type': 'application/json', 'Origin': 'http://127.0.0.1:7000', 'X-Jetson-Token': token})
+      server.request('POST', '/api/jetson/engine-experiment', body=b'{"action":"parked_check"}', headers=headers)
+    phase = '응답 헤더'
+    response = server.getresponse()
+    phase = '응답 본문'
+    size = response.length
+    raw = response.read(limit + 1)
+    elapsed = time.monotonic() - started
+    print(f'{stage} · HTTP {response.status} · {elapsed:.2f}초 · {len(raw)}바이트', flush=True)
+    if len(raw) > limit:
+      print('응답이 1MiB를 초과했습니다.')
+      return None
+    if size is not None and len(raw) != size:
+      print('응답 길이가 일치하지 않습니다.')
+      return None
+    phase = 'JSON 해석'
+    if response.status != 200:
+      reason = {403: '인증 정보 또는 요청 출처가 일치하지 않습니다.', 404: '서버에서 진단 경로를 찾지 못했습니다.',
+                409: '정차 조건·Jetson SSH 설정·다른 관리 작업을 확인해 주세요.', 502: 'Jetson 준비 조회에 실패했습니다.'}
+      try:
+        code = as_dict(json.loads(raw)).get('code')
+      except (ValueError, RecursionError):
+        code = None
+      if isinstance(code, str) and code in PARKED_ERRORS:
+        print(code, PARKED_ERRORS[code])
+      else:
+        print(reason.get(response.status, '관리 서버에서 조회를 거절했거나 처리하지 못했습니다.'))
+      return None
+    return as_dict(json.loads(raw))
+  except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
+    cause = '응답 시간 초과' if isinstance(exc, TimeoutError) else type(exc).__name__
+    print(f'{stage} · {phase} 실패 · {cause} · {time.monotonic()-started:.2f}초')
+    return None
   finally:
     server.close()
+
+
+def parked_ai():
+  state = query_7000()
+  if state is None:
+    return False
+  if state.get('management_busy') is True:
+    print('다른 관리 작업이 진행 중입니다. Jetson 조회를 생략합니다.')
+    return False
+  token = state.get('csrf')
+  if (state.get('ok') is not True or state.get('management_busy') is not False or not isinstance(token, str)
+      or not re.fullmatch('[a-f0-9]{64}', token)):
+    print('관리 서버 응답 또는 요청 토큰을 확인할 수 없습니다.')
+    return False
+  reply = query_7000(token=token)
+  if reply is None:
+    return False
+  info = as_dict(reply.get('inference_readiness'))
+  if (reply.get('ok') is not True or reply.get('mode') != 'parked_read_only' or reply.get('read_only') is not True
+      or reply.get('driving_activation_performed') is not False or reply.get('engine_build_performed') is not False
+      or not info):
+    print('AI 준비 조회 미확인 · 정차 조건과 Jetson 관리 연결을 확인하세요.')
+    return False
+  def flag(data, key):
+    return data[key] if type(data.get(key)) is bool else '미확인'
+  print('콤마·Jetson 모델 해시 일치', flag(reply, 'model_sha_match'), 'HUD 전용 설치', flag(info, 'display_only_installed'))
+  print('운영 엔진 파일 존재', flag(info, 'engine_file_present'), '빌드 검증 기록', flag(info, 'engine_build_verified'),
+        'GPU 합성 추론 검증 기록', flag(info, 'synthetic_inference_verified'))
+  reasons = info.get('blockers')
+  if isinstance(reasons, list):
+    print('Jetson 미충족 항목', [k for k in reasons[:12] if isinstance(k, str) and re.fullmatch('[A-Z0-9_]{1,64}', k)])
+  return True
 
 
 def link_identity():
@@ -330,9 +397,14 @@ def persistent_bulk(before):
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+  parser.add_argument('--ai-status-only', action='store_true', help='30초 관측과 USB 검사 없이 기존 정차 전용 AI 상태만 조회합니다.')
   parser.add_argument('--parked-ai', action='store_true', help='관측 후 7000번 서버의 기존 정차 전용 AI 준비 조회를 요청합니다.')
   parser.add_argument('--persistent-bulk', action='store_true', help='AI 준비 조회 후 양쪽 등록과 부팅을 확인하고 조건 충족 시에만 왕복합니다.')
   args = parser.parse_args()
+  if args.ai_status_only:
+    if args.persistent_bulk or args.parked_ai:
+      parser.error('--ai-status-only 옵션은 단독으로 사용해 주세요.')
+    return 0 if parked_ai() else 1
   before = link_identity() if args.persistent_bulk else None
   analyze(observe())
   if (args.parked_ai or args.persistent_bulk) and not parked_ai():

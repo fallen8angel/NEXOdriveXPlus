@@ -183,8 +183,11 @@ def test_terminal_uses_only_parked_read_and_never_prints_session(monkeypatch, mo
   token = 'b' * 64
   class Server:
     def __init__(self, host, port, timeout):
-      assert (host, port) == ('127.0.0.1', 7000) and timeout <= 20
+      assert (host, port) == ('127.0.0.1', 7000)
+      self.timeout = timeout
     def request(self, method, url, body=None, headers=None):
+      assert self.timeout == (10 if method == 'GET' else 40)
+      assert headers['Connection'] == 'close'
       calls.append(url)
       if method == 'GET':
         assert url == '/api/jetson/status' and not body
@@ -199,14 +202,16 @@ def test_terminal_uses_only_parked_read_and_never_prints_session(monkeypatch, mo
                           inference_readiness=dict(engine_file_present=False, blockers=['HUD_ONLY_RUNTIME'], hidden=token))
         self.code = 409 if mode == 'park_lost' else 200
     def getresponse(self):
-      return SimpleNamespace(status=self.code, read=lambda n: json.dumps(self.value).encode())
+      payload = json.dumps(self.value).encode()
+      return SimpleNamespace(status=self.code, length=len(payload), read=lambda n: payload)
     def close(self):
       calls.append('closed')
   monkeypatch.setattr(fe_check.http.client, 'HTTPConnection', Server)
   assert fe_check.parked_ai() == (mode == 'valid')
   text = capsys.readouterr().out
   assert token not in text and ('HUD_ONLY_RUNTIME' in text) == (mode == 'valid')
-  assert calls[-1] == 'closed' and len(calls) == (2 if mode in ('busy', 'redirect') else 3)
+  assert calls[:2] == ['/api/jetson/status', 'closed']
+  assert calls[2:] == ([] if mode in ('busy', 'redirect') else ['/api/jetson/engine-experiment', 'closed'])
 
 
 def test_aggregate_replay_status_only(tmp_path):
@@ -337,3 +342,71 @@ def test_fresh_display_only_required(monkeypatch):
     with monkeypatch.context() as patch:
       patch.setitem(fields, key, bad)
       assert fe_check.link_identity() is None
+
+
+@pytest.mark.parametrize('fault,label', [
+  ('refused', 'ConnectionRefusedError'), ('timeout', '응답 시간 초과'), ('broken', 'RemoteDisconnected'),
+  ('bad_json', 'JSON 해석 실패'), ('oversize', '1MiB'), ('short', '응답 길이'),
+  ('park', 'PARK_NOT_VERIFIED'), ('ssh', 'READINESS_UNAVAILABLE'), ('untrusted', 'HTTP 502'),
+])
+def test_http_error_isolated_and_redacted(fault, label, monkeypatch, capsys):
+  import json
+  calls = []
+  secret = 'private error with credential'
+  token = 'a' * 64
+  class Server:
+    def __init__(self, *args, **kwargs):
+      pass
+    def request(self, method, url, **kwargs):
+      self.method = method
+      calls.append(method)
+      if fault == 'refused':
+        raise ConnectionRefusedError(secret)
+    def getresponse(self):
+      code = 200
+      if self.method == 'GET':
+        payload = json.dumps(dict(ok=True, csrf=token, management_busy=False)).encode()
+      elif fault == 'timeout':
+        raise TimeoutError(secret)
+      elif fault == 'broken':
+        raise fe_check.http.client.RemoteDisconnected(secret)
+      elif fault == 'bad_json':
+        payload = secret.encode()
+      elif fault == 'oversize':
+        payload = b'.' * (2**20 + 1)
+      else:
+        code = 409 if fault == 'park' else 502
+        reason = {'park': 'PARK_NOT_VERIFIED', 'ssh': 'READINESS_UNAVAILABLE'}.get(fault, secret)
+        payload = json.dumps(dict(code=reason, error=secret)).encode()
+      length = len(payload) + int(fault == 'short' and self.method == 'POST')
+      return SimpleNamespace(status=code, length=length, read=lambda n: payload[:n])
+    def close(self):
+      calls.append('close')
+  monkeypatch.setattr(fe_check.http.client, 'HTTPConnection', Server)
+  assert not fe_check.parked_ai()
+  message = capsys.readouterr().out
+  assert label in message and secret not in message and token not in message
+  assert calls == (['GET', 'close'] if fault == 'refused' else ['GET', 'close', 'POST', 'close'])
+
+
+def test_quick_read_skips_sampling_and_bulk(monkeypatch):
+  monkeypatch.setattr(sys, 'argv', ['check', '--ai-status-only'])
+  monkeypatch.setattr(fe_check, 'observe', lambda: pytest.fail('sampler ran'))
+  monkeypatch.setattr(fe_check, 'parked_ai', lambda: True)
+  monkeypatch.setattr(fe_check, 'persistent_bulk', lambda before: pytest.fail('unexpected bulk'))
+  assert fe_check.main() == 0
+  monkeypatch.setattr(sys, 'argv', ['check', '--ai-status-only', '--persistent-bulk'])
+  with pytest.raises(SystemExit, match='2'):
+    fe_check.main()
+
+
+def test_legacy_panel_status_does_not_imply_fps(capsys):
+  def sample(t, gap, send):
+    pipeline = dict(renderer_running=True, renderer_pid=42, trace=dict(panel_gap_count=0), encoder_wait_ms=25.)
+    return t, t, 66., dict(updated=t, state='connected', pid=12, hud_send_ms=send,
+                           peer=dict(hud_pipeline=pipeline, hud_rx_gap_s=gap, hud_store_ms=2.1))
+  fe_check.analyze([sample(1., .1035, 3.), sample(2., .05, 9.)])
+  message = capsys.readouterr().out
+  assert '완료 카운터가 없습니다' in message and '회/초' not in message
+  assert '수신 간격 최대 103.5 ms' in message and "'송신': 3.0" in message
+  assert '전송 최대 9.0 ms' in message
