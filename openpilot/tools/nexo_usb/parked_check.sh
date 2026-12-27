@@ -7,7 +7,10 @@ r=${1:?검사할 커밋이 필요합니다}
   $2 == --check-boot-roundtrip || $2 == --check-ai-suite || $2 == --check-persistent-bulk || $2 == --check-agnos-stock ) ) ]]
 [[ $r =~ ^[0-9a-f]{40}$ && $PWD == /data/openpilot && $(id -u) != 0 ]]
 [[ $(git rev-parse --verify "$r^{commit}") == "$r" ]]
-git merge-base --is-ancestor "$r" FETCH_HEAD
+if ! git merge-base --is-ancestor "$r" FETCH_HEAD; then
+  echo "부팅 검사 커밋을 받은 브랜치에서 확인하지 못했습니다. 전송 전에 중단합니다." >&2
+  exit 1
+fi
 
 d=$(mktemp -d /tmp/nexo-boot-p24-XXXXXXXX)
 trap 'rm -f -- "$d/parked_stock.py" "$d/parked_cpu.py" "$d/parked_shadow.py" "$d/level5.py"; rmdir "$d"' EXIT

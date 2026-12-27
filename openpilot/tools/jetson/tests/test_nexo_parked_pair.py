@@ -1155,7 +1155,8 @@ def test_suite_checks_read_only_identities_before_any_connection(tmp_path, monke
     verify(tmp_path, '--check-agnos-stock')
 
 
-@pytest.mark.parametrize('fault', [None, 'second_link', 'uid', 'masked', 'different', 'changed_host', 'indirect', 'present', 'symlink', 'race'])
+@pytest.mark.parametrize('fault', [None, 'second_link', 'uid', 'masked', 'different', 'changed_host', 'indirect', 'present', 'symlink', 'race',
+                                   'strict_mask', 'post_mask', 'post_storage', 'post_uid', 'existing_side_changed'])
 def test_existing_offline_ext4_pair(tmp_path, inputs, monkeypatch, fault):
   import os
   from openpilot.tools.nexo_usb import parked_roots as roots
@@ -1188,7 +1189,7 @@ def test_existing_offline_ext4_pair(tmp_path, inputs, monkeypatch, fault):
   if fault == 'indirect':
     second.parent.rename(tmp_path/'hidden')
     second.parent.symlink_to(tmp_path/'hidden')
-  if fault in ('different', 'present'):
+  if fault in ('different', 'present', 'existing_side_changed'):
     first.write_bytes(b'original' if fault == 'different' else pair.image.generator())
     first.chmod(0o755)
   if fault == 'symlink':
@@ -1217,19 +1218,37 @@ def test_existing_offline_ext4_pair(tmp_path, inputs, monkeypatch, fault):
           raise OSError('offline media error')
         if fault == 'race':
           second.write_bytes(b'other')
-      return os.link(*args, **kwargs)
+      result = os.link(*args, **kwargs)
+      if self.links == 1:
+        if fault == 'post_mask':
+          (boards[0]/'etc/systemd/system-generators').mkdir(exist_ok=True)
+          (boards[0]/'etc/systemd/system-generators/nexo-fe-boot').symlink_to('/dev/null')
+        if fault == 'post_uid':
+          (boards[1]/'etc/passwd').write_bytes(b'')
+        if fault == 'post_storage':
+          (boards[1]/service).write_bytes(b'other')
+        if fault == 'existing_side_changed':
+          first.write_bytes(b'changed independently')
+      return result
   monkeypatch.setattr(roots, 'os', Simulated())
   monkeypatch.setattr(roots, 'platform', NS(system=lambda: 'Linux', machine=lambda: 'x86_64'))
   monkeypatch.setattr(roots, 'offline_devices', lambda paths, *args, **kw: tuple(p.stat().st_dev for p in paths))
   def run(write=True):
-    old = os.umask(0o022)
+    old = os.umask(0o077 if fault == 'strict_mask' else 0o022)
     try:
       return roots.maintain(*boards, UID+1 if fault == 'uid' else UID, apply=write)
     finally:
       os.umask(old)
-  if fault not in (None, 'present'):
+  if fault not in (None, 'present', 'strict_mask'):
     with pytest.raises((ValueError, OSError)):
       run()
+    if fault in ('post_mask', 'post_uid', 'post_storage', 'existing_side_changed'):
+      assert not second.exists()
+      if fault == 'existing_side_changed':
+        assert first.read_bytes() == b'changed independently'
+      else:
+        assert not first.exists()
+      return
     if fault == 'race':
       assert second.read_bytes() == b'other'
       baseline[second] = (second.lstat().st_mode, b'other')
@@ -1237,7 +1256,8 @@ def test_existing_offline_ext4_pair(tmp_path, inputs, monkeypatch, fault):
     return
   assert not run(False)['roots']['jetson']['present'] and snapshot() == baseline
   row = run()
-  assert row['roots']['jetson']['added'] and row['roots']['comma']['added'] == (fault is None)
+  assert row['roots']['jetson']['added'] and row['roots']['comma']['added'] == (fault != 'present')
+  assert row['registration_verified'] is True
   assert not row['boot_verified'] and not row['roundtrip_verified']
   updated = snapshot()
   assert first.read_bytes() == pair.image.generator() and second.read_bytes() == pair.image.generator(UID)
@@ -1310,3 +1330,32 @@ def test_registration_report_exposes_modes_only(tmp_path, monkeypatch):
   compile(source, '<peer>', 'exec')
   assert "prerequisites=registration_requirements('jetson')" in source
   assert 'boot_echo_host' not in source and 'registration_requirements' not in cpu.boot_host_source()
+
+
+def test_maintenance_kit_reconstructs_the_same_both_generators(tmp_path):
+  import subprocess
+  import sys
+  import zipfile
+  from openpilot.tools.nexo_usb import parked_kit
+  kit = tmp_path/'pair.pyz'
+  kit.write_bytes(parked_kit.build())
+  assert parked_kit.build() == kit.read_bytes()
+  with zipfile.ZipFile(kit) as z:
+    assert not any('ssh_preflight' in name or 'selfdrive' in name for name in z.namelist())
+  cmd = [sys.executable, '-ISB']
+  help_text = subprocess.check_output([*cmd, kit, '--help'], cwd=tmp_path)
+  assert b'--apply' in help_text and b'--jetson-research-uid' in help_text
+  # Exercise zipimport with no site packages or repository path.
+  script = """
+import sys, hashlib
+sys.path.insert(0, sys.argv[1])
+from openpilot.tools.nexo_usb import parked_pair
+for uid in (None, int(sys.argv[2])):
+  data, = parked_pair.registered_files(uid).values()
+  print(hashlib.sha256(data).hexdigest())
+"""
+  result = subprocess.check_output([*cmd, '-c', script, kit, str(UID)], cwd=tmp_path, text=True)
+  assert result.splitlines() == [hashlib.sha256(pair.image.generator(uid)).hexdigest() for uid in (None, UID)]
+  result = subprocess.run([*cmd, kit, '--comma-root', '/', '--jetson-root', tmp_path, '--jetson-research-uid', str(UID)],
+                          cwd=tmp_path, capture_output=True)
+  assert result.returncode != 0 and not result.stdout and list(tmp_path.iterdir()) == [kit]

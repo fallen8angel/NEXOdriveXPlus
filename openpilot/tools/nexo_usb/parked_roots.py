@@ -115,13 +115,16 @@ def matches(directory, data, name=ENTRY.name):
 def staged(directory, data):
   # An interrupted write cannot leave a truncated file under the generator name.
   name = '.nexo-fe-'+secrets.token_hex(12)
-  fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755, dir_fd=directory)
+  fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
   with os.fdopen(fd, 'wb') as stream:
     info = os.fstat(fd)
     try:
-      require(stat.S_IMODE(info.st_mode) == 0o755, 'Maintenance station must permit new 0755 files')
+      require(info.st_uid == info.st_gid == 0 and info.st_nlink == 1, 'Unsafe staging file')
       stream.write(data)
       stream.flush()
+      # Owner-only staging also works with umask 077. Change only our new
+      # file descriptor, never the mask, any existing file or a stock unit.
+      os.fchmod(fd, 0o755)
       os.fsync(fd)
       require(matches(directory, data, name), 'Staging failed')
       yield name, info
@@ -131,18 +134,21 @@ def staged(directory, data):
         os.fsync(directory)
 
 
-def register(targets):
+def register(targets, verify):
   created = []
   try:
     # Complete both temporary files and verify them before either is visible.
     with ExitStack() as pending:
       ready = [(directory, *pending.enter_context(staged(directory, data))) for directory, data in targets]
+      verify(False)
       for directory, name, info in ready:
         os.link(name, ENTRY.name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
         created.append((directory, info))
         os.fsync(directory)
     for directory, data in targets:
       require(matches(directory, data), 'Registration did not persist')
+    # Include the already-installed side in the rollback boundary too.
+    verify(True)
   except BaseException:
     incomplete = False
     for directory, info in reversed(created):
@@ -190,6 +196,7 @@ def maintain(comma, jetson, uid, *, apply=False):
   expected = devices()
   result = {}
   targets = []
+  boards = []
   with ExitStack() as close:
     for root, board, worker, dev in zip(roots, ('comma', 'jetson'), (None, uid), expected, strict=True):
       fd = os.open(root, DIRECTORY)
@@ -201,6 +208,7 @@ def maintain(comma, jetson, uid, *, apply=False):
       files = pair.registered_files(worker)
       data = files[str(ENTRY)]
       present = matches(directory, data)
+      boards.append((root, fd, directory, worker, files, data, present))
       tree = Tree(fd)
       names = pair.inspect_base(tree, worker, files, built=present)
       check_board(tree, names, worker, data)
@@ -209,11 +217,30 @@ def maintain(comma, jetson, uid, *, apply=False):
         targets.append((directory, data))
       result[board] = dict(present=present, sha256=hashlib.sha256(data).hexdigest())
     require(devices() == expected, 'Maintenance mounts changed')
+    def recheck(committed):
+      require(devices() == expected, 'Maintenance mounts changed')
+      for root, fd, directory, worker, files, data, present in boards:
+        require(os.path.samestat(os.stat(root, follow_symlinks=False), os.fstat(fd)), 'Maintenance root replaced')
+        with child(fd, ENTRY.parent.parts) as current:
+          require(os.path.samestat(os.fstat(current), os.fstat(directory)), 'Generator directory replaced')
+          require(matches(current, data) == (present or committed), 'Registration changed during maintenance')
+        if committed:
+          # Re-open the actual files through the root, including both UID tables,
+          # protected storage dependencies and any higher priority masks.
+          tree = Tree(fd)
+          names = pair.inspect_base(tree, worker, files, built=True)
+          check_board(tree, names, worker, data)
+          del names
+      require(devices() == expected, 'Maintenance mounts changed')
+
     if apply and targets:
-      register(targets)
+      register(targets, recheck)
       for row in result.values():
         row.update(added=not row['present'], present=True)
-  return dict(roots=result, boot_verified=False, roundtrip_verified=False)
+    else:
+      recheck(False)
+  return dict(roots=result, registration_verified=all(row['present'] for row in result.values()),
+              boot_verified=False, roundtrip_verified=False)
 
 
 def main():

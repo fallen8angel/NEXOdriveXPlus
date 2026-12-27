@@ -4,6 +4,7 @@ import inspect
 import io
 import os
 from pathlib import Path
+from importlib import resources
 import socket
 import struct
 import sys
@@ -102,7 +103,7 @@ def owner_archive(*, runtime=False, code=RUN_CODE):
 def assets(uid=None):
   if uid is None:
     return {'usr/lib/nexo-fe-parked/owner.pyz': owner_archive(),
-            'usr/lib/nexo-fe-parked/LICENSE.jetlink': (Path(__file__).resolve().parents[1]/'jetson/LICENSE.jetlink').read_bytes(),
+            'usr/lib/nexo-fe-parked/LICENSE.jetlink': (resources.files('openpilot.tools.jetson')/'LICENSE.jetlink').read_bytes(),
             str(parked_boot.MARKER).lstrip('/'): (parked_boot.SCOPE+'\n').encode(),
             'etc/systemd/system/'+OWNER: UNIT.encode(),
             'etc/systemd/system/adbd.service.wants/'+OWNER: '../'+OWNER}
