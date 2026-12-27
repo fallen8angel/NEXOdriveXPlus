@@ -83,25 +83,46 @@ def fp32_compute(model):
 
 @contextmanager
 def checked_parser_input(trial):
-  """Copy a verified, already-adapted export for one isolated build.
+  """Stage a verified, already-adapted export for one isolated build.
 
   The normal adapter accepts raw UINT8 NEXO only. These exports already
   passed it, or are exact extracted regions; never adapt them twice.
   """
+  import os
   from jetlink import onnx_patch
+  from openpilot.tools.jetson import fe_gelu
   from openpilot.tools.jetson.prepare_engine import digest
   from openpilot.tools.jetson.onnx_inputs import PINNED_PATCH_SHA256
   if hashlib.sha256(Path(onnx_patch.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest() != PINNED_PATCH_SHA256:
     raise ValueError('Experiments require the pinned ONNX patch module')
   original = onnx_patch.patch_file
+  linked = None
+
+  def release_link():
+    nonlocal linked
+    if linked is None or not linked.samefile(trial['onnx']) or linked.stat().st_nlink != 2:
+      raise ValueError('Expected one private FE parser link')
+    linked.unlink()
+    linked = None
+
   def copy_checked(source, destination):
+    nonlocal linked
     if (Path(source).resolve() != Path(trial['onnx']).resolve()
         or digest(source) != trial['sha256']):
       raise ValueError('Refusing an unverified experimental parser input')
-    shutil.copyfile(source, destination)
+    if trial['name'] == fe_gelu.TRIAL:
+      # As in the N16 split builder, avoid a second full parser file on protected DATA.
+      path = Path(source)
+      if (linked is not None or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
+          or trial['sha256'] != fe_gelu.CANDIDATE):
+        raise ValueError('Expected an exclusive staged FE candidate')
+      os.link(path, destination, follow_symlinks=False)
+      linked = Path(destination)
+    else:
+      shutil.copyfile(source, destination)
   onnx_patch.patch_file = copy_checked
   try:
-    yield
+    yield release_link
   finally:
     onnx_patch.patch_file = original
 
@@ -313,13 +334,15 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('Missing FE reference or incompatible memory profile')
 
       def parsed():
-        # Parser retains its weights. Release only unused process allocations.
+        # Parsing has finished. The original private candidate remains available for integrity checks.
+        release_link()
+        row['parser_link_released'] = True
         row['parser_heap'] = fe_gelu.release_unused()
         fe_gelu.require_reserve()
 
       resources = bounded_vendor_builder(builder, 256, allow_low_memory=True, no_compilation_cache=True, on_verified=parsed)
       trial_workspace = 256 << 20
-    with (build_memory(directory / 'build-memory.json') as low_water, checked_parser_input(trial),
+    with (build_memory(directory / 'build-memory.json') as low_water, checked_parser_input(trial) as release_link,
           trial_network_typing(builder, trt, trial['name']), resources):
       builder.build_engine(trial['onnx'], plan, fp16=trial['fp16_flag'], timing_cache=None, workspace=trial_workspace,
                            optimization_level=trial.get('optimization_level', 3),
@@ -328,6 +351,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                memory_after_build=memory_snapshot(), plan_sha256=digest(plan),
                state='loading')
     engine = engine_type(str(plan))
+    if trial['name'] == fe_gelu.TRIAL and (plan.is_symlink() or digest(plan) != row['plan_sha256']):
+      raise ValueError('FE plan changed during load')
     expected_io = trial['interface']
     for side, bindings in (('inputs', engine.inputs), ('outputs', engine.outputs)):
       if set(bindings) != set(expected_io[side]):
@@ -378,6 +403,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         def replay(feeds):
           load_verified_inputs(engine, feeds)
           return {k: v.copy() for k, v in engine.run().items()}
+        row['state'] = 'fe_paced'
         row['paced'] = fe_gelu.paced_replay(fe_reference, replay, observe=fe_gelu.panel_sample)
         if not fe_gelu.paced_passed(row['paced']):
           raise ValueError('FE 9001-slot replay failed')
@@ -456,7 +482,7 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     fe_reference = None
     if selected_trial == fe_gelu.TRIAL:
       result['current_trial'] = selected_trial
-      trial, fe_reference = fe_gelu.prepare_comparison(release / MODEL, stage / 'models', result)
+      trial, fe_reference = fe_gelu.isolated_comparison(release / MODEL, stage / 'models', result)
       trials = [dict(trial, paced=paced, optimization_level=1)]
       store(report, result)
     import tensorrt as trt

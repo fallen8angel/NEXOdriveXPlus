@@ -1578,6 +1578,11 @@ def performance_sample(units, root, interval=.35):
   panel = record(Path('/dev/shm/nexo-jetson/hud-status.json'))
   stamp = panel.get('updated')
   if type(stamp) in (int, float) and 0 <= time.monotonic() - stamp < 3:
+    if type(panel.get('pid')) is int and panel['pid'] == pids.get('nexo-hud-renderer'):
+      for key in ('start_trim_before_kb', 'start_trim_after_kb', 'start_trim_return', 'start_trim_ms'):
+        value = panel.get(key)
+        if type(value) in (int, float) and 0 <= value <= 16 << 20:
+          hud[key] = value
     for key in ('render_ms', 'panel_send_ms', 'encoder_wait_ms'):
       value = panel.get(key)
       if type(value) in (int, float) and 0 <= value < 10000:

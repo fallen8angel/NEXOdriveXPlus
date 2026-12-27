@@ -84,11 +84,12 @@ def proof():
   mark = dict(rss_before_kib=261120, rss_after_kib=155000, available_before_kib=3300000, available_after_kib=3400000)
   verified = dict(evidence(), reference_outputs_sha256='a'*64, candidate_outputs_sha256='a'*64)
   row = dict(name=study.fe_gelu.TRIAL, parser_heap=mark, strict_fp32=True, fp16_flag=False, optimization_level=1,
-             state='fe_replay_passed', sha256=study.fe_gelu.CANDIDATE,
+             state='fe_replay_passed', sha256=study.fe_gelu.CANDIDATE, plan_sha256='f'*64,
+             workspace_bytes=256<<20, parser_link_released=True,
              gpu_replay=dict(verified), production_cache_published=False, vehicle_approved=False)
   return dict(state='passed', model_sha256=cli.MODEL, trt_version='10.3.0', current_trial=study.fe_gelu.TRIAL,
               production_cache_published=False, driving_activation_performed=False, vehicle_inference_verified=False,
-              trials=[row], cpu_replay=verified, heap=dict(export=mark, reference=mark, cpu=mark))
+              trials=[row], cpu_replay=verified, heap=dict(export=mark, reference=mark, cpu=mark, handoff=mark))
 
 
 @pytest.mark.parametrize('failure', ['missing', 'published', 'activation', 'cleanup', 'sha', 'different', 'raw', 'slow', 'cpu'])

@@ -103,21 +103,42 @@ def verdict(result, *, paced=False):
   marks = result.get('heap')
   if isinstance(marks, dict):
     for name, mark in (('export', marks.get('export')), ('reference', marks.get('reference')),
-                       ('cpu', marks.get('cpu')), ('parser', row.get('parser_heap'))):
+                       ('cpu', marks.get('cpu')), ('handoff', marks.get('handoff')), ('parser', row.get('parser_heap'))):
       keys = ('rss_before_kib', 'rss_after_kib', 'available_before_kib', 'available_after_kib')
       if isinstance(mark, dict) and all(type(mark.get(k)) is int and 0 < mark[k] <= 16 << 20 for k in keys):
         memory[name] = {k: mark[k] for k in keys}
-  bounded = (len(memory) == 4 and row.get('strict_fp32') is True and row.get('fp16_flag') is False
+  plan = row.get('plan_sha256')
+  plan_seen = isinstance(plan, str) and bool(re.fullmatch('[a-f0-9]{64}', plan))
+  bounded = (len(memory) == 5 and row.get('parser_link_released') is True
+             and type(row.get('workspace_bytes')) is int and row['workspace_bytes'] == 256 << 20
+             and row.get('strict_fp32') is True and row.get('fp16_flag') is False
              and type(row.get('optimization_level')) is int and row['optimization_level'] == 1)
-  checked = (same and bounded and result.get('state') == 'passed' and result.get('model_sha256') == MODEL_SHA
-             and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False
-             and result.get('vehicle_inference_verified') is False and result.get('trt_version') == '10.3.0'
-             and result.get('current_trial') == fe.TRIAL and row.get('name') == fe.TRIAL
-             and row.get('state') == 'fe_replay_passed' and row.get('sha256') == fe.CANDIDATE and not row.get('cleanup_error')
-             and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
-             and fe.accepted(cpu) and fe.accepted(gpu, require_timing=True))
+  exact = (same and bounded and plan_seen and result.get('model_sha256') == MODEL_SHA
+           and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False
+           and result.get('vehicle_inference_verified') is False and result.get('trt_version') == '10.3.0'
+           and result.get('current_trial') == fe.TRIAL and row.get('name') == fe.TRIAL
+           and row.get('sha256') == fe.CANDIDATE and 'cleanup_error' not in row
+           and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
+           and fe.accepted(cpu) and fe.accepted(gpu, require_gpu=True))
+  checked = (exact and result.get('state') == 'passed' and row.get('state') == 'fe_replay_passed'
+             and fe.accepted(gpu, require_timing=True))
   answer = dict(synthetic_passed=checked, cpu_passed=fe.accepted(cpu), trt_version_verified=result.get('trt_version') == '10.3.0')
-  answer.update(same_outputs=same, memory_profile_verified=bounded, heap=memory)
+  answer.update(same_outputs=same, memory_profile_verified=bounded, heap=memory, gpu_bit_exact=exact)
+  if plan_seen:
+    answer['plan_sha256'] = plan
+  if exact:
+    answer['output_sha256'] = digests[0]
+  if row.get('failed_phase') in ('building', 'loading', 'synthetic_inference', 'fe_replay', 'fe_paced'):
+    answer['failed_phase'] = row['failed_phase']
+  detail = row.get('failure_diagnosis')
+  if isinstance(detail, dict) and detail.get('category') in ('onnx_parse_failed', 'conv_gelu_tactic_unavailable',
+                                                           'tactic_unavailable', 'memory_allocation_failed', 'unclassified'):
+    answer['build_diagnosis'] = detail['category']
+  stats = row.get('build_memory')
+  if isinstance(stats, dict) and type(stats.get('samples')) is int and stats['samples'] > 0:
+    low = stats.get('host_memavailable_min_bytes')
+    if type(low) is int and 0 < low <= 16 << 30:
+      answer['build_min_mib'] = low >> 20
   for target, report in (('cpu', cpu), ('gpu', gpu)):
     if not isinstance(report, dict):
       continue
@@ -142,8 +163,9 @@ def verdict(result, *, paced=False):
     if not fe.paced_passed(record) and (checked or record is not None):
       return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if not checked:
-    answer['reason'] = ('ENGINE_CLEANUP' if row.get('cleanup_error') else 'TRT_OR_MODEL_PREPARE' if cpu is None
-                        else 'CPU_PARITY' if not answer['cpu_passed'] else 'GPU_REPLAY' if gpu is not None else 'TRT_BUILD_OR_LOAD')
+    answer['reason'] = ('ENGINE_CLEANUP' if 'cleanup_error' in row else 'TRT_OR_MODEL_PREPARE' if cpu is None
+                        else 'CPU_PARITY' if not answer['cpu_passed'] else
+                        'GPU_TIMING' if exact and not fe.accepted(gpu, True) else 'GPU_REPLAY' if gpu is not None else 'TRT_BUILD_OR_LOAD')
   return answer
 
 
@@ -196,6 +218,8 @@ def host_boot(path=Path('/usr/lib/systemd/system-generators/nexo-fe-boot'), sock
       if not os.path.samestat(info, os.fstat(stream.fileno())):
         return 'unverified'
       data = stream.read(131073)
+      if os.fstat(stream.fileno()).st_ctime_ns != info.st_ctime_ns or path.lstat().st_ctime_ns != info.st_ctime_ns:
+        return 'unverified'
     # The generator embeds Python bytes literals with escaped line breaks.
     match = re.search(rb'\\nSocketUser=([1-9][0-9]{3,4})\\n', data)
     if not match or int(match[1]) >= 65534:

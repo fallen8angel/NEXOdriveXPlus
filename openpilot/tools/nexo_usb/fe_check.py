@@ -40,17 +40,21 @@ def usb():
 
 
 def boot_file():
-  """Only the content identity from parked_stock. Never authorizes a transfer."""
+  """Match the offline installer metadata and content. Never authorizes a transfer."""
   import hashlib
   try:
     info = GENERATOR.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_size != 43229:
       return '형식 또는 크기 불일치'
+    if info.st_uid or info.st_gid or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o755:
+      return '소유자·권한·링크 수 불일치'
     with open(GENERATOR, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK | os.O_NOFOLLOW)) as src:
       if not os.path.samestat(info, os.fstat(src.fileno())):
         return '조회 중 변경'
       digest = hashlib.sha256(src.read(43230)).hexdigest()
-    return '내용 일치' if digest == 'a893886ccfd44da00ad62878dbea965acb375527870fa29fd6922d67dd7fdac2' else '내용 불일치'
+      if os.fstat(src.fileno()).st_ctime_ns != info.st_ctime_ns or GENERATOR.lstat().st_ctime_ns != info.st_ctime_ns:
+        return '조회 중 변경'
+    return '내용·소유자·권한 일치' if digest == 'a893886ccfd44da00ad62878dbea965acb375527870fa29fd6922d67dd7fdac2' else '내용 불일치'
   except FileNotFoundError:
     return '미등록'
   except OSError:
@@ -323,7 +327,7 @@ PARKED_ERRORS = {
 
 
 READ_ACTIONS = {'performance_history': 'Jetson 성능 기록 조회', 'hud_trace': 'HUD 전송 기록 조회',
-                'performance': 'Jetson 메모리 조회'}
+                'performance': 'Jetson 메모리 조회', 'offroad_system_status': 'Jetson 시스템 기록 조회'}
 
 
 def query_7000(*, token=None, history=False, action=None):
@@ -548,6 +552,10 @@ def memory_detail(reply):
     print('단일 표본으로 빌드를 시작하지 않습니다. 이전 기록과 측정 시점이 다릅니다.')
   else:
     print('성능 조회 시 가용 RAM 미확인')
+  pipeline = as_dict(perf.get('hud_pipeline'))
+  before, after, ms = (pipeline.get(k) for k in ('start_trim_before_kb', 'start_trim_after_kb', 'start_trim_ms'))
+  if all(type(v) is int and 0 < v <= 16 << 20 for v in (before, after)) and number(ms) and ms < 60000:
+    print(f'렌더러 시작 시 힙 정리 전후 RSS {before/1024:.1f} → {after/1024:.1f} MiB · {ms:.2f}ms')
   names = {'carrot-jetlink.service': 'Jetlink', 'carrot-jetlink-hud.service': 'HUD', 'nexo-hud-renderer': 'HUD 렌더러'}
   for row in rows[:16]:
     name = as_dict(row).get('service')
@@ -559,7 +567,66 @@ def memory_detail(reply):
       print(names[name], '메모리(MiB)', {k[:-3]: v for k, v in values.items()})
 
 
-def remote_profile():
+def memory_point(reply, identity):
+  """Use the Jetson clock and a single renderer lifetime. No history/cache arithmetic."""
+  perf = as_dict(as_dict(reply).get('performance'))
+  mem = as_dict(perf.get('memory'))
+  stamp, rows = perf.get('sample_monotonic'), perf.get('processes')
+  total, available = mem.get('memtotal_kb'), mem.get('memavailable_kb')
+  if (not identity or as_dict(reply).get('ok') is not True or perf.get('read_only') is not True
+      or not number(stamp) or not isinstance(rows, list) or len(rows) > 16
+      or type(total) is not int or type(available) is not int or not 0 < available <= total <= 16 << 20):
+    return None
+  renderers = [r for r in rows if as_dict(r).get('service') == 'nexo-hud-renderer']
+  if len(renderers) != 1 or type(renderers[0].get('pid')) is not int or renderers[0]['pid'] != identity[2]:
+    return None
+  values = {'가용 RAM': available}
+  for source, fields in ((mem, (('캐시', 'cached'), ('회수 가능 슬래브', 'sreclaimable'))),
+                         (renderers[0], (('렌더러 PSS', 'pss'), ('렌더러 익명', 'anonymous'),
+                                         ('렌더러 전용 변경 페이지', 'private_dirty'), ('렌더러 최대 RSS', 'peak_rss')))):
+    for label, key in fields:
+      value = source.get(key + '_kb')
+      if type(value) is int and 0 <= value <= total:
+        values[label] = value
+  return identity, stamp, total, values
+
+
+def memory_change(first, last, elapsed):
+  if not first or not last or first[0] != last[0] or first[2] != last[2] or not number(elapsed):
+    return False
+  delta = last[1] - first[1]
+  if not 25 <= delta <= 65 or abs(delta - elapsed) > 5:
+    return False
+  print(f'동일 HUD 렌더러 {delta:.1f}초간 메모리 변화(MiB) · 캐시와 스왑을 가용량에 합산하지 않습니다.')
+  for label, value in first[3].items():
+    if label in last[3]:
+      end = last[3][label]
+      print(f'{label} {value/1024:.1f} → {end/1024:.1f} ({(end-value)/1024:+.1f})')
+  return True
+
+
+def system_evidence(reply, elapsed):
+  if as_dict(reply).get('ok') is not True or reply.get('read_only') is not True:
+    return False
+  hud, net, apt = (as_dict(reply.get(k)) for k in ('hud', 'ncm', 'apt_pressure'))
+  for label, value in (('Jetson NCM 서비스 버전 일치', net.get('worker_revision_matches_installed')),
+                       ('표시 전용 설정', hud.get('display_only_configured')),
+                       ('HUD 경로 추론 비활성 관측', hud.get('display_path_inference_off_observed'))):
+    print(label, value if type(value) is bool else '미확인')
+  age = apt.get('age_s')
+  if not number(age) or not number(elapsed) or age + elapsed >= 65:
+    print('최근 APT 정리 기록 미확인')
+  else:
+    print(f'APT 기록 경과 상한 {age+elapsed:.1f}초 · 기존 기록만 조회했습니다.')
+    for label, key in (('정리 후보', 'candidate_bytes'), ('제거', 'removed_bytes'), ('당시 부족량', 'shortfall_bytes')):
+      size = apt.get(key)
+      print(label, f'{size/1048576:.1f} MiB' if type(size) is int and 0 <= size <= 16 << 30 else '미확인')
+    if apt.get('state') == 'no_volatile_apt_cache' and type(apt.get('candidate_bytes')) is int and apt['candidate_bytes'] == 0:
+      print('RAM에 남은 APT 정리 후보가 없습니다.')
+  return True
+
+
+def remote_profile(*, fe=False):
   before = link_identity()
   identity = renderer(status())
   if not before:
@@ -577,6 +644,17 @@ def remote_profile():
     print('NCM·7000번·HUD 세션이 바뀌었거나 상태가 오래되어 추가 조회를 중단합니다.')
     return None
 
+  if fe:
+    print('원격 시동 중에도 상태만 조회합니다. 빌드·추론·캐시 정리·USB 재연결은 실행하지 않습니다.')
+    started = time.monotonic()
+    if not system_evidence(request('offroad_system_status'), time.monotonic() - started):
+      print('Jetson 시스템 기록을 확인할 수 없어 중단합니다.')
+      return False
+    begin = time.monotonic()
+    initial = request('performance')
+    if not initial:
+      return False
+    point = memory_point(initial, identity)
   start = time.monotonic()
   reply = request('hud_trace')
   if not reply:
@@ -606,10 +684,16 @@ def remote_profile():
     print('해당 구간 인코더 만료', expired, '회 · 대기 진입', waiting, '회 · 패널 쓰기 간격 150ms 초과', gaps, '회')
   else:
     print('연속된 렌더러와 전송 카운터를 확인할 수 없어 전송 속도 판정을 생략합니다.')
+  end = time.monotonic()
   detail = request('performance')
   if not detail:
     return False
   memory_detail(detail)
+  if fe:
+    final = memory_point(detail, renderer(status()))
+    if not stable or not memory_change(point, final, end - begin):
+      print('동일 시간대의 렌더러 표본이 부족하여 메모리 변화는 미확인입니다.')
+    print('원격 관측값으로 Offroad 또는 엔진 빌드를 승인하지 않습니다.')
   started = time.monotonic()
   info = history_summary(request('performance_history'), time.monotonic() - started)
   if not info:
@@ -703,12 +787,17 @@ def persistent_bulk(before):
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+  parser.add_argument('--remote-fe', action='store_true', help='원격 시동 중 HUD·NCM·RAM 변화와 기존 APT 기록만 읽습니다.')
   parser.add_argument('--remote-profile', action='store_true', help='원격 시동 중 HUD 전송 횟수와 Jetson RAM 기록을 조회합니다.')
   parser.add_argument('--remote-status', action='store_true', help='원격 시동 중 로컬 상태와 Jetson의 기존 성능 기록만 조회합니다.')
   parser.add_argument('--ai-status-only', action='store_true', help='30초 관측과 USB 검사 없이 기존 정차 전용 AI 상태만 조회합니다.')
   parser.add_argument('--parked-ai', action='store_true', help='관측 후 7000번 서버의 기존 정차 전용 AI 준비 조회를 요청합니다.')
   parser.add_argument('--persistent-bulk', action='store_true', help='AI 준비 조회 후 양쪽 등록과 부팅을 확인하고 조건 충족 시에만 왕복합니다.')
   args = parser.parse_args()
+  if args.remote_fe:
+    if sum(vars(args).values()) != 1:
+      parser.error('--remote-fe는 단독으로 사용해 주세요.')
+    return 0 if remote_profile(fe=True) else 1
   if args.remote_profile:
     if args.remote_status or args.ai_status_only or args.persistent_bulk or args.parked_ai:
       parser.error('--remote-profile은 단독으로 사용해 주세요.')

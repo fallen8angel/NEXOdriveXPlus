@@ -47,14 +47,16 @@ def export(source, directory):
   for i, (op, inputs) in enumerate(operations):
     name = prefix + str(i)
     graph.node.insert(index + i, helper.make_node(op, inputs, [y if i == len(operations) - 1 else name], name=name))
-  onnx.checker.check_model(model, full_check=True)
-  data = model.SerializeToString()
-  if hashlib.sha256(data).hexdigest() != CANDIDATE:
-    raise ValueError('Unrecognized FE parser bytes')
+  # Check the actual staged file after releasing the protobuf graph (same pattern as N16).
+  interface = interfaces(model)
   path = directory / (TRIAL + '.onnx')
-  path.write_bytes(data)
+  onnx.save(model, path)
+  del graph, model
+  if digest(path) != CANDIDATE:
+    raise ValueError('Unrecognized FE parser bytes')
+  onnx.checker.check_model(str(path), full_check=True)
   return dict(name=TRIAL, onnx=str(path), sha256=CANDIDATE, source=str(source), fp16_flag=False, strict_fp32=True,
-              interface=interfaces(model), full_model=True, arithmetic_rewrite=True)
+              interface=interface, full_model=True, arithmetic_rewrite=True)
 
 
 def release_unused():
@@ -91,6 +93,84 @@ def prepare_comparison(source, directory, result):
   memory['cpu'] = release_unused()
   if not accepted(result['cpu_replay']):
     raise ValueError('FE CPU parity failed before TensorRT build')
+  require_reserve()
+  return trial, baseline
+
+
+def _cpu_payload(stream, source, directory):
+  """Anonymous, bounded handoff. Never pickle objects, inputs or ORT sessions."""
+  evidence = {}
+  try:
+    trial, (contract, spec, reference_info, outputs) = prepare_comparison(source, directory, evidence)
+  except Exception:
+    # Keep CPU mismatches available to the supervisor without exception text or filenames.
+    stream.write(json.dumps({'failed': True, **evidence}, allow_nan=False).encode() + b'\n')
+    return
+  header = dict(trial=trial, contract=contract, spec=spec.to_dict(), reference=reference_info, **evidence)
+  stream.write(json.dumps(header, allow_nan=False).encode() + b'\n')
+  for i, (group, data) in enumerate(outputs):
+    if group != ('static' if i < 8 else 'recurrent') or len(data) != 2576 * 2:
+      raise ValueError('Unexpected CPU frame layout')
+    stream.write(data)
+
+
+def _consume_cpu(stream, source, directory, result):
+  from jetlink.spec import ModelSpec
+  from openpilot.tools.jetson.prepare_engine import digest
+  from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
+  stream.seek(0)
+  header = stream.readline(128 << 10)
+  if not header.endswith(b'\n'):
+    raise ValueError('Invalid CPU handoff')
+  record = json.loads(header)
+  result.update({key: record[key] for key in ('cpu_replay', 'heap') if key in record})
+  cpu = record.get('cpu_replay')
+  if record.get('failed') or not accepted(cpu):
+    raise ValueError('FE CPU preparation or parity failed')
+  trial, contract = record['trial'], record['contract']
+  spec = ModelSpec.from_dict(record['spec'])
+  candidate = directory / (TRIAL + '.onnx')
+  if (trial.get('name') != TRIAL or trial.get('source') != str(source) or trial.get('onnx') != str(candidate)
+      or candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_nlink != 1
+      or trial.get('sha256') != CANDIDATE or digest(candidate) != CANDIDATE
+      or spec.frame_skip != 4 or spec.sha256 != MODEL_SHA or contract.get('sha256') != MODEL_SHA or digest(source) != MODEL_SHA
+      or record['reference'] != cpu['reference']):
+    raise ValueError('FE CPU handoff identity changed')
+  width = 2576 * 2
+  size = (8 + FRAMES) * width
+  data = stream.read(size + 1)
+  if len(data) != size or not hashlib.sha256(data).hexdigest() == cpu['reference_outputs_sha256'] == cpu['candidate_outputs_sha256']:
+    raise ValueError('Incomplete or altered CPU reference')
+  outputs = tuple(('static' if i < 8 else 'recurrent', data[i*width:(i+1)*width]) for i in range(8 + FRAMES))
+  return trial, (contract, spec, record['reference'], outputs)
+
+
+def isolated_comparison(source, directory, result):
+  """Release the entire CPU allocator and ORT runtime before CUDA, within the guarded worker group."""
+  import ctypes
+  import os
+  import signal
+  import sys
+  if len(os.listdir('/proc/self/task')) != 1 or any(m in sys.modules for m in ('tensorrt', 'onnxruntime')):
+    raise RuntimeError('FE preparation requires a fresh single-thread worker')
+  parent = os.getpid()
+  with os.fdopen(os.memfd_create('fe-reference', os.MFD_CLOEXEC), 'w+b') as stream:
+    child = os.fork()
+    if not child:
+      # Stay in the worker process group for watchdog cancellation. A fork clears PDEATHSIG.
+      try:
+        if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
+          os._exit(2)
+        _cpu_payload(stream, source, directory)
+        stream.flush()
+      except BaseException:
+        os._exit(1)
+      os._exit(0)
+    _, status = os.waitpid(child, 0)
+    if status != 0:
+      raise RuntimeError('FE CPU process did not exit cleanly')
+    trial, baseline = _consume_cpu(stream, source, directory, result)
+  result['heap']['handoff'] = release_unused()
   require_reserve()
   return trial, baseline
 
@@ -374,7 +454,7 @@ def paced_passed(result):
           and type(row.get('max_abs_error')) in (int, float) and row['max_abs_error'] == 0 and row.get('first_difference', -1) is None)
 
 
-def accepted(report, require_timing=False):
+def accepted(report, require_timing=False, *, require_gpu=False):
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   if (not isinstance(report, dict) or report.get('source_sha256') != MODEL_SHA or report.get('candidate_sha256') != CANDIDATE
       or report.get('bit_exact') is not True or report.get('vehicle_approved') is not False
@@ -385,7 +465,7 @@ def accepted(report, require_timing=False):
       or ref.get('graph_optimization') != 'disabled' or ref.get('original_gpu_reference') is not False):
     return False
   groups = {'static': 8, 'recurrent': FRAMES}
-  if require_timing:
+  if require_timing or require_gpu:
     if report.get('machine') != 'aarch64' or type(report.get('cuda_graph_captured')) is not bool:
       return False
     groups.update(raw_vs_replay=8 + FRAMES, repeat_vs_replay=8 + FRAMES)

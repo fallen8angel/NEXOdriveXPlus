@@ -1,0 +1,221 @@
+"""FE private CPU handoff + terminal contract, no CUDA, display or vehicle required."""
+import hashlib
+import io
+import json
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from openpilot.tools.jetson import fe_gelu as fe, fe_study, hud, nexo_n16_parser_memory, prepare_engine
+from openpilot.tools.jetson.tests.test_fe_study import proof
+from openpilot.tools.nexo_usb import fe_bench, fe_check as check
+
+
+@pytest.mark.parametrize('fault', ['ok', 'trim', 'open'])
+def test_one_trim_after_loading_assets_only(monkeypatch, fault):
+  events = []
+  def start(obj, hidden=False):
+    events.append(('assets', hidden))
+    if fault == 'open':
+      raise ValueError('graphics')
+    return obj
+  def trim():
+    events.append('trim')
+    if fault == 'trim':
+      raise RuntimeError('not glibc')
+    return 0
+
+  monkeypatch.setattr(nexo_n16_parser_memory, 'trim_glibc_heap', trim)
+  monkeypatch.setattr(hud, 'RENDER_TIMING', {})
+  wrapper = hud.trim_after_assets(start)
+  if fault == 'open':
+    with pytest.raises(ValueError, match='graphics'):
+      wrapper(5)
+    assert events == [('assets', False)]
+    return
+  assert wrapper(8, hidden=True) == 8 and wrapper(7) == 7
+  assert events == [('assets', True), 'trim', ('assets', False)]
+  assert ('start_trim_before_kb' in hud.RENDER_TIMING) == (fault == 'ok')
+
+
+@pytest.mark.parametrize('change', ['none', 'truncated', 'extra', 'digest', 'source', 'candidate', 'frame_skip', 'short_header', 'link', 'failed'])
+def test_private_cpu_record(monkeypatch, tmp_path, change):
+  original = tmp_path/'original'
+  original.write_bytes(b'original')
+  path = tmp_path/(fe.TRIAL + '.onnx')
+  path.write_bytes(b'candidate')
+  monkeypatch.setattr(prepare_engine, 'digest', lambda p: fe.CANDIDATE if p == path else fe_bench.MODEL)
+  fake = SimpleNamespace(from_dict=lambda d: SimpleNamespace(**d))
+  monkeypatch.setitem(sys.modules, 'jetlink.spec', SimpleNamespace(ModelSpec=fake))
+  body = bytes(148*2576*2)
+  digest = hashlib.sha256(body).hexdigest()
+  cpu = proof()['cpu_replay']
+  cpu.update(reference_outputs_sha256=digest, candidate_outputs_sha256=digest)
+  record = dict(trial=dict(name=fe.TRIAL, onnx=str(path), source=str(original), sha256=fe.CANDIDATE),
+                spec=dict(sha256=fe_bench.MODEL, frame_skip=4), contract=dict(sha256=fe_bench.MODEL),
+                reference=cpu['reference'], cpu_replay=cpu)
+  if change == 'truncated':
+    body = body[:-1]
+  elif change == 'extra':
+    body += b'x'
+  elif change == 'digest':
+    body = b'x' + body[1:]
+  elif change == 'source':
+    record['trial']['source'] = 'another'
+  elif change == 'candidate':
+    record['trial']['sha256'] = 'f'*64
+  elif change == 'frame_skip':
+    record['spec']['frame_skip'] = 3
+  elif change == 'link':
+    os.link(path, tmp_path/'alias')
+  elif change == 'failed':
+    record['failed'] = True
+  stream = io.BytesIO(json.dumps(record).encode() + (b'' if change == 'short_header' else b'\n') + body)
+  report = {}
+  if change == 'none':
+    trial, baseline = fe._consume_cpu(stream, original, tmp_path, report)
+    assert trial == record['trial'] and report['cpu_replay'] == cpu
+    assert len(baseline[3]) == 148 and baseline[3][7][0] == 'static' and baseline[3][8][0] == 'recurrent'
+  else:
+    with pytest.raises(ValueError):
+      fe._consume_cpu(stream, original, tmp_path, report)
+
+
+@pytest.mark.parametrize('change', ['slow', 'no_plan', 'no_link', 'oom', 'missing_handoff', 'workspace', 'raw', 'cleanup', 'passed'])
+def test_timing_is_independent_of_bit_parity(change, capsys):
+  result = proof()
+  row = result['trials'][0]
+  if change == 'slow':
+    row.update(state='failed', failed_phase='fe_replay')
+    result['state'] = 'failed'
+    row['gpu_replay']['candidate_call_ms'].update(maximum=50, at_least_50_ms=1)
+  elif change == 'no_plan':
+    row['plan_sha256'] = 'private/path'
+  elif change == 'no_link':
+    del row['parser_link_released']
+  elif change == 'oom':
+    row.update(failed_phase='building', state='failed', failure_diagnosis=dict(category='memory_allocation_failed', text='private/path'))
+    del row['gpu_replay']
+  elif change == 'missing_handoff':
+    del result['heap']['handoff']
+  elif change == 'workspace':
+    row['workspace_bytes'] *= 2
+  elif change == 'raw':
+    row['gpu_replay']['raw_vs_replay']['different_values'] = 1
+  elif change == 'cleanup':
+    row['cleanup_error'] = ''
+  report = fe_study.verdict(result)
+  assert report['synthetic_passed'] == (change == 'passed')
+  assert report['gpu_bit_exact'] == (change in ('passed', 'slow'))
+  if change == 'slow':
+    assert report['reason'] == 'GPU_TIMING'
+  if change == 'oom':
+    assert report['build_diagnosis'] == 'memory_allocation_failed' and report['failed_phase'] == 'building'
+  assert 'private/path' not in str(report)
+  report.update(model_verified=True, display_only=True, reverse_offroad=True, missing=[], ram_mib=6800, required_mib=6656,
+                min_ram_mib=2200, free_mib=4096, required_free_mib=4096, phase='complete', driving_approved=False,
+                production_cache_published=False)
+  if change == 'passed':
+    fe_bench.summarize(report, True)
+    report.pop('output_sha256')
+  with pytest.raises(fe_bench.Stop):
+    fe_bench.summarize(report, True)
+  assert 'private/path' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('fault', ['normal', 'apt_stale', 'session', 'untrusted', 'renderer', 'clock', 'bool'])
+def test_remote_fe_read_only(monkeypatch, capsys, fault):
+  now = [2.]
+  actions = []
+  identity = ('usb', '7000', 2, 3)
+  token = 'a'*64
+  def local():
+    return dict(pid=2, connection_id=3, updated=now[0], state='connected', peer=dict(host_pid=5, jetson_boot_id='x',
+                hud_pipeline=dict(renderer_pid=7, renderer_running=True)))
+  def observe():
+    now[0] += 30
+    yield 30, now[0], 50, local()
+  def request(**kwargs):
+    if not kwargs:
+      return dict(ok=True, csrf=token, management_busy=False)
+    assert kwargs['token'] == token
+    action = kwargs['action']
+    actions.append(action)
+    if action == 'offroad_system_status':
+      return dict(ok=True, read_only=fault != 'untrusted', apt_pressure=dict(age_s=80 if fault == 'apt_stale' else 22,
+                  state='no_volatile_apt_cache', candidate_bytes=0, removed_bytes=0, error=token))
+    if action == 'performance':
+      last = now[0] > 30
+      return dict(ok=True, performance=dict(read_only=True, sample_monotonic=2 if fault == 'clock' else now[0],
+                  memory=dict(memtotal_kb=7802740, memavailable_kb=(6511 if last else 6540)*1024, cached_kb=800000),
+                  processes=[dict(service='nexo-hud-renderer', pid=(8 if last and fault == 'renderer' else 7),
+                                  pss_kb=True if fault == 'bool' else 217*1024)]))
+    if action == 'hud_trace':
+      from openpilot.tools.jetson.tests.test_fe_profile import trace
+      return trace(now[0], int(10*now[0]))
+    assert action == 'performance_history'
+    return dict(ok=True, history=dict(available=True, fresh=True, read_only=True, age_s=1.,
+                samples=[dict(jetson_mono_s=30, memavailable_kb=6511*1024)]))
+  monkeypatch.setattr(check, 'link_identity', lambda: None if fault == 'session' and now[0] > 30 else identity)
+  monkeypatch.setattr(check, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(check, 'observe', observe)
+  monkeypatch.setattr(check, 'status', local)
+  monkeypatch.setattr(check, 'query_7000', request)
+  monkeypatch.setattr(sys, 'argv', ['fe_check', '--remote-fe'])
+  assert check.main() == int(fault in ('session', 'untrusted'))
+  output = capsys.readouterr().out
+  assert token not in output
+  if fault == 'apt_stale':
+    assert '후보가 없습니다' not in output
+  if fault == 'untrusted':
+    assert actions == ['offroad_system_status']
+  elif fault == 'session':
+    assert actions == ['offroad_system_status', 'performance', 'hud_trace']
+  else:
+    assert actions == ['offroad_system_status', 'performance', 'hud_trace', 'hud_trace', 'performance', 'performance_history']
+    assert ('6540.0 → 6511.0 (-29.0)' in output) == (fault not in ('renderer', 'clock'))
+    assert '145 MiB' in output
+    if fault == 'bool':
+      assert '렌더러 PSS' not in output
+
+
+@pytest.mark.parametrize('other', ['--persistent-bulk', '--ai-status-only', '--parked-ai', '--remote-status', '--remote-profile'])
+def test_remote_fe_never_composes_with_active_modes(monkeypatch, other):
+  monkeypatch.setattr(check, 'query_7000', lambda **kw: pytest.fail('unexpected network access'))
+  monkeypatch.setattr(sys, 'argv', ['fe_check', '--remote-fe', other])
+  with pytest.raises(SystemExit):
+    check.main()
+
+
+def test_registration_requires_installer_permissions(tmp_path, monkeypatch):
+  demo = tmp_path/'nexo-fe-boot'
+  demo.write_bytes(bytes(43229))
+  demo.chmod(0o775)
+  monkeypatch.setattr(check, 'GENERATOR', demo)
+  assert '권한' in check.boot_file()
+  assert fe_study.host_boot(demo) == 'unverified'
+
+
+def test_cpu_child_failure_preserves_counts_and_does_not_start_trt():
+  import subprocess
+  code = """
+import sys
+from pathlib import Path
+from openpilot.tools.jetson import fe_gelu as fe
+def deny(source, path, result):
+  result['cpu_replay'] = {'static': {'different_values': 1}}
+  raise ValueError('untrusted path')
+fe.prepare_comparison = deny
+report = {}
+try:
+  fe.isolated_comparison(Path('source'), Path('output'), report)
+except ValueError as exc:
+  assert 'CPU preparation' in str(exc) and 'untrusted' not in str(exc)
+else:
+  raise AssertionError('CPU failure crossed the build boundary')
+assert report == {'cpu_replay': {'static': {'different_values': 1}}}
+assert 'tensorrt' not in sys.modules
+"""
+  subprocess.run([sys.executable, '-B', '-c', code], check=True, timeout=15)

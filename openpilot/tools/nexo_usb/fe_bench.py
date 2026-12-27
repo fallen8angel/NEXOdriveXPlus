@@ -20,7 +20,7 @@ MODULES = ('fe_study', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engin
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '38e72dde88fabcc9e016aa64432a7bea63bf8354422263a67c5943a0b706af14'
+PAYLOAD_SHA = '3b22da71f37d96cc7d5e91a57c2b6f052da35f564661506fc6632e8b5b27282b'
 
 
 class Stop(RuntimeError):
@@ -294,7 +294,7 @@ def summarize(reply, run, *, paced=False):
       print('메모리 표본 수', reply['memory_samples'], '· 최장 연속 충족', reply['stable_samples'])
   heap = reply.get('heap') if isinstance(reply.get('heap'), dict) else {}
   for key, name in (('entry', '시작 전'), ('export', '모델 변환 후'), ('reference', '원본 CPU 종료 후'),
-                    ('cpu', '후보 CPU 종료 후'), ('parser', 'TensorRT 파싱 후')):
+                    ('cpu', '후보 CPU 비교 후'), ('handoff', 'CPU 프로세스 종료 후 빌드 준비'), ('parser', 'TensorRT 파싱 후')):
     mark = reply.get('entry_heap') if key == 'entry' else heap.get(key)
     keys = ('rss_before_kib', 'rss_after_kib', 'available_before_kib', 'available_after_kib')
     if isinstance(mark, dict) and all(type(mark.get(k)) is int and 0 < mark[k] <= 16 << 20 for k in keys):
@@ -306,6 +306,16 @@ def summarize(reply, run, *, paced=False):
     print('빌드 메모리 설정 검증', reply.get('memory_profile_verified') is True,
           '· 원본·CPU·GPU 전체 출력 지문 일치', reply.get('same_outputs') is True)
     print('TensorRT 10.3.0 실행 버전 확인', reply.get('trt_version_verified') is True)
+    for key, title in (('failed_phase', '중단 단계'), ('build_diagnosis', '빌드 오류 분류')):
+      if key in reply:
+        print(title, label(reply[key]))
+    if type(reply.get('build_min_mib')) is int:
+      print('빌드 중 최소 여유 RAM', reply['build_min_mib'], 'MiB')
+    for key, title in (('plan_sha256', '시험 엔진'), ('output_sha256', '전체 출력')):
+      if isinstance(reply.get(key), str) and re.fullmatch('[a-f0-9]{64}', reply[key]):
+        print(title, 'SHA-256', reply[key])
+    print('합성 입력 148개에서 GPU 출력 및 반복 비교 비트 일치', reply.get('gpu_bit_exact') is True,
+          '· 50ms 기한 및 실제 카메라 입력 검증은 별개입니다.')
     if type(reply.get('min_ram_mib')) is int:
       print('시험 중 최소 여유 RAM', reply['min_ram_mib'], 'MiB')
     for device in ('cpu', 'gpu'):
@@ -334,7 +344,10 @@ def summarize(reply, run, *, paced=False):
   if (reply.get('driving_approved') is not False or reply.get('production_cache_published') is not False
       or not all(reply.get(key) is True for key in ('model_verified', 'display_only', 'reverse_offroad'))
       or reply.get('missing') != [] or reply.get('synthetic_passed') is not run
-      or (run and (reply.get('same_outputs') is not True or reply.get('memory_profile_verified') is not True
+      or (run and (reply.get('gpu_bit_exact') is not True
+                   or not all(isinstance(reply.get(k), str) and re.fullmatch('[a-f0-9]{64}', reply[k])
+                              for k in ('plan_sha256', 'output_sha256'))
+                   or reply.get('same_outputs') is not True or reply.get('memory_profile_verified') is not True
                    or reply.get('trt_version_verified') is not True or reply.get('cpu_passed') is not True
                    or type(reply.get('min_ram_mib')) is not int or reply['min_ram_mib'] < 2048))
       or phase != ('complete' if run else 'preflight_only')):

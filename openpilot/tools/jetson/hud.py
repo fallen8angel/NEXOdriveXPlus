@@ -589,6 +589,34 @@ def run_owned_session(run, owner):
     return run()
 
 
+def trim_after_assets(open_renderer):
+  """Return free glibc pages once after loading fonts/textures, never in the frame loop."""
+  measured = False
+
+  def start(renderer, *args, **kwargs):
+    nonlocal measured
+    result = open_renderer(renderer, *args, **kwargs)
+    if not measured:
+      measured = True
+      try:
+        started = time.monotonic()
+        from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+        from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
+        def rss():
+          return meminfo_bytes(Path('/proc/self/status'), ('VmRSS',))['VmRSS_bytes'] >> 10
+        before = rss()
+        released = trim_glibc_heap()
+        after = rss()
+        RENDER_TIMING.update(start_trim_before_kb=before, start_trim_after_kb=after, start_trim_return=released,
+                             start_trim_ms=round((time.monotonic() - started)*1000, 3))
+      except Exception:
+        # A missing allocator/measurement must never take the display down.
+        pass
+    return result
+
+  return start
+
+
 def _main():
   import fcntl
   native = '--native-jetlink' in sys.argv
@@ -652,6 +680,9 @@ def _main():
     import cluster_renderer
     from openpilot.tools.jetson.hud_observations import install as install_observations
     install_observations(cluster_renderer)
+    if native and os.environ.get('NEXO_PANEL_OWNER') == '1':
+      cls = cluster_renderer.ClusterUiRenderer
+      cls.open = trim_after_assets(cls.open)
     import main as cluster
     scan = cluster.find_supported_usb_product
     def require_display(expected):
