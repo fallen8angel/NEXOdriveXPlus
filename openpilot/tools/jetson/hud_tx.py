@@ -178,7 +178,12 @@ class HudTx:
         readable, writable, _ = select.select([self.sock], [self.sock], [], 0)
         self.last_send['rx_readable'] = bool(readable)
         if not writable:
-          break
+          # Linux TCP can accept the remaining bytes below its POLLOUT
+          # threshold. Only try a HUD already on the wire, once per pump.
+          if (item['kind'] != P.Msg.HUD or not item['offset'] or self.sock.getblocking()
+              or self.clock() >= min(end, item['deadline'])):
+            break
+          self.last_send['tail_probes'] = self.last_send.get('tail_probes', 0) + 1
         count = self.sock.send(memoryview(item['wire'])[item['offset']:])
         if count <= 0:
           raise BrokenPipeError('peer closed during HUD send')
@@ -187,7 +192,9 @@ class HudTx:
       except OSError as error:
         self._fail(error, type(error).__name__)
       item['offset'] += count
-      self.last_send['bytes_written'] = item['offset']
+      self.last_send.update(bytes_written=item['offset'], pending_bytes=len(item['wire']) - item['offset'])
+      if not writable:
+        self.last_send['tail_probe_bytes'] = self.last_send.get('tail_probe_bytes', 0) + count
       if item['offset'] == len(item['wire']):
         finished = self.clock()
         self.last_send.update(tx_waiting=False, pending_bytes=0, elapsed_s=finished - item['started'])
@@ -202,6 +209,8 @@ class HudTx:
                              'hud_seq': self.last_hud_seq}
           self.status['state_wire'] = dict(self.state_wire)
         self.active = None
+      if not writable:
+        break
     self.status.update(wire_send=dict(self.last_send), tx_queue_depth=len(self.queue) + int(self.active is not None),
                        connection_id=self.connection_id)
 

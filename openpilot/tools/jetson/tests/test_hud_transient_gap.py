@@ -558,3 +558,72 @@ def test_send_session_suspends_optional_data_during_delayed_state(tmp_path, monk
     assert statuses[-1]['state_optional_pause_count'] == 1
     assert max(b - a for a, b in zip(calls, calls[1:])) > .1
     assert original.sock.fileno() >= 0
+
+
+def test_partial_hud_tail_can_finish_below_tcp_writable_threshold(monkeypatch):
+  # Reproduce the byte counts of a partially queued HUD, including the wire header.
+  with tcp_pair() as (original, peer):
+    now = [100.]
+    tx = hud_tx.HudTx(original, lambda: now[0])
+    value = dict(json.loads(packet()), sent=99.95, fill='')
+    meta = dict(connection_id=tx.connection_id, seq=1333, comma_produced_mono=99.95, comma_tx_mono=100.)
+    size = len(json.dumps(dict(value, hud_link=meta), separators=(',', ':')).encode())
+    value['fill'] = 'x' * (47954 - hud_tx.P.HEADER_SIZE - size)
+    original.sock = DelayedSocket(original.sock, 10, partial=41691)
+    # The socket has room for the tail later but poll still reports no POLLOUT.
+    def poll(read, write, errors, timeout):
+      return [], write if original.sock.partial else [], []
+    monkeypatch.setattr(hud_tx, 'select', SimpleNamespace(select=poll))
+    tx.send(Msg.HUD, 1333, [json.dumps(value).encode()])
+    tx.pump()
+    assert tx.last_send['pending_bytes'] == 6263
+    assert not tx.idle
+    now[0] += .02
+    original.sock.until = 0
+    tx.pump()
+    assert tx.idle
+    msg = peer.recv(.2)
+    assert msg.seq == 1333 and json.loads(msg.payload.tobytes()) == dict(value, hud_link=meta)
+    assert tx.last_send['tail_probe_bytes'] == 6263
+    assert tx.last_send['tail_probes'] == 2
+
+
+@pytest.mark.parametrize('kind,first,blocking', [
+  (Msg.HUD, 0, False), (Msg.STATE_REQ, 8, False), (Msg.NAVI_MEDIA, 8, False), (Msg.HUD, 8, True),
+])
+def test_no_tail_probe_for_unsent_other_messages_or_blocking_socket(monkeypatch, kind, first, blocking):
+  with tcp_pair() as (original, peer):
+    original.sock = DelayedSocket(original.sock, 0, partial=first)
+    original.sock.setblocking(blocking)
+    def poll(read, write, errors, timeout):
+      return [], write if original.sock.partial else [], []
+    monkeypatch.setattr(hud_tx, 'select', SimpleNamespace(select=poll))
+    tx = hud_tx.HudTx(original)
+    tx.send(kind, 1, [packet()])
+    tx.pump()
+    assert tx.last_send['bytes_written'] == first
+    assert 'tail_probes' not in tx.last_send
+
+
+def test_bounded_tail_probe_cannot_extend_freshness_deadline(monkeypatch):
+  with tcp_pair() as (original, peer):
+    now = [100.]
+    tx = hud_tx.HudTx(original, lambda: now[0])
+    original.sock = DelayedSocket(original.sock, 0, partial=8)
+    ready = [True]
+    def poll(read, write, errors, timeout):
+      if ready and ready.pop():
+        return [], write, []
+      original.sock.partial = 1
+      return [], [], []
+    monkeypatch.setattr(hud_tx, 'select', SimpleNamespace(select=poll))
+    tx.send(Msg.HUD, 1, [json.dumps(dict(json.loads(packet()), sent=99.95)).encode()])
+    tx.pump()
+    assert tx.last_send['bytes_written'] == 9
+    assert tx.last_send['tail_probes'] == 1
+    now[0] += .25388
+    with pytest.raises(LinkError, match='partial message'):
+      tx.pump()
+    assert tx.last_send['bytes_written'] == 9
+    assert tx.last_send['error_reason'] == 'partial_send_expired'
+    assert original.sock.fileno() == -1
