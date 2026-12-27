@@ -91,6 +91,8 @@ class Tree:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == entry.uid and info.st_gid == entry.gid
                 and info.st_size == entry.size and stat.S_IMODE(info.st_mode) == entry.mode, 'Changed offline file')
+        if entry.mode & 0o020:
+          require(info.st_nlink == 1, 'Linked factory startup file')
         yield src
         require(os.fstat(fd).st_ctime_ns == info.st_ctime_ns, 'Changed offline data')
 

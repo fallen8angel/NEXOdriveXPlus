@@ -1848,14 +1848,24 @@ def registration_requirements(board, root=Path('/')):
   import stat
   vendor = 'usr/lib/systemd/system-generators'
   required = {vendor: 'directory', vendor+'/systemd-fstab-generator': 'program', 'usr/bin/busctl': 'program'}
+  result = dict(vendor='unknown', backing='unknown', issues={}, modes={})
+  verified = {}
   if board == 'comma':
-    required.update({'usr/comma': 'directory', 'usr/comma/set_adb.sh': 'program', 'usr/comma/adbd': 'program',
-                     'usr/lib/systemd/system/adbd.service': 'file', 'usr/lib/systemd/system/adb-param-watcher.service': 'file',
-                     'usr/lib/systemd/system/adb-param-watcher.path': 'file'})
+    if __package__:
+      from . import parked_stock
+    else:
+      import parked_stock
+    required['usr/comma'] = 'directory'
+    required.update({key: 'program' if mode & 0o100 else 'file' for key, (mode, _, _) in parked_stock.USB.items()})
+    try:
+      result['stock_layout'] = parked_stock.identities(root)
+    except (OSError, ValueError):
+      result['stock_layout'] = 'unverified'
+    if result['stock_layout'] == 'factory_seven':
+      verified = parked_stock.USB
   else:
     service = 'etc/systemd/system/carrot-jetlink-update-apply.service'
     required.update({service: 'file', service+'.d/storage.conf': 'file'})
-  result = dict(vendor='unknown', backing='unknown', issues={}, modes={})
   for key, kind in required.items():
     path = root/key
     try:
@@ -1864,9 +1874,11 @@ def registration_requirements(board, root=Path('/')):
         continue
       item = path.lstat()
       result['modes'][key] = f'{stat.S_IMODE(item.st_mode):04o}'
+      factory = (key in verified and item.st_gid == 0 and stat.S_IMODE(item.st_mode) == verified[key][0]
+                 and item.st_size == verified[key][1] and item.st_nlink == 1)
       if not (stat.S_ISDIR if kind == 'directory' else stat.S_ISREG)(item.st_mode):
         result['issues'][key] = 'wrong_type'
-      elif item.st_uid or item.st_mode & 0o022:
+      elif item.st_uid or (item.st_mode & 0o022 and not factory):
         result['issues'][key] = 'untrusted_metadata'
       elif kind == 'program' and (item.st_mode & 0o6000 or not item.st_mode & 0o100 or not item.st_size):
         result['issues'][key] = 'bad_executable'

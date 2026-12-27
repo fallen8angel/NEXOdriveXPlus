@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 
 from openpilot.tools.nexo_usb import parked_image as image
+from openpilot.tools.nexo_usb import parked_stock
 from openpilot.tools.nexo_usb.level5 import agnos_profile, require
 
 
@@ -24,9 +25,9 @@ BROKER = 'nexo-fe-ai3@.service'
 START = 'etc/systemd/system/multi-user.target.wants/'
 COMMA = SYSTEM+'comma.service'
 LAUNCHER = 'usr/comma/comma.sh'
-LAUNCHER_SHA = 'bcba2b336cf0ca852786f8a58bbce407e0e9fe952c26fc5d903f6d9a34b44b4f'
-ADBD_SHA = '2198ecc345d14ea6526aefc5a692bc3d0149b5f1385f52aa13dc6beab915123c'
-COMMA_SHA = 'eb5b82d979b5e94cdf2f089736a9d72e1b72cd08a465393405fb1c24057248bb'
+LAUNCHER_SHA = parked_stock.LAUNCH[LAUNCHER][2]
+ADBD_SHA = parked_stock.USB['usr/comma/adbd'][2]
+COMMA_SHA = parked_stock.LAUNCH[COMMA][2]
 
 
 def stock_start(names, target):
@@ -42,12 +43,15 @@ def stock_start(names, target):
           and link.linkname in tuple(p+target.removeprefix('usr/') for p in prefixes), 'Incorrect stock startup dependency')
 
 
-def startup_programs(archive, names, comma):
+def startup_programs(archive, names, comma, factory):
   """Resolve absolute ExecStart paths inside the input tar only. Never execute a guest binary."""
   def executable(key, *, stock_mount=False):
     entry = names.get(key)
+    # The only executable exception is the fully pinned 0775 USB pair.
+    known = key in factory and key in parked_stock.USB
+    forbidden = 0o2022 if stock_mount else 0o6002 if known else 0o6022
     require(entry is not None and entry.isfile() and entry.uid == 0 and entry.size > 0
-            and not entry.mode & (0o2022 if stock_mount else 0o6022) and entry.mode & 0o100, 'Missing or unsafe executable '+key)
+            and not entry.mode & forbidden and entry.mode & 0o100, 'Missing or unsafe executable '+key)
     return entry
 
   # Ubuntu uses a local python3 -> python3.x symlink. No traversal into
@@ -95,7 +99,7 @@ def inspect_base(archive, uid, files, *, built=False):
       parents.update(map(str, PurePosixPath(base+'/systemd/system-generators/'+image.GENERATOR).parents))
   parents.add('usr/bin')
   if uid is None:
-    parents.update((START.rstrip('/'), 'usr/comma'))
+    parents.update((START.rstrip('/'), 'usr/comma', SYSTEM.rstrip('/')))
   units = {image.OWNER, image.SOCKET, BROKER, 'nexo-fe-bulk.service'}
   stock = {Path(k).name for k in (*STOCK[2:], COMMA)} if uid is None else {'sockets.target'}
   for entry in archive:
@@ -124,28 +128,29 @@ def inspect_base(archive, uid, files, *, built=False):
       if path.name in stock and key.startswith(('etc/systemd/system/', 'run/systemd/system/')):
         require(path.parent.name.endswith('.wants') and entry.issym(), 'Masked or replaced stock unit')
 
-  startup_programs(archive, names, uid is None)
+  # Existing exports include either just the launch pair or the full
+  # group-writable set from 30be5ba5. No per-file mode exceptions.
+  factory = {}
+  if registering and uid is None:
+    layout = {COMMA: (0o664, 367, COMMA_SHA), LAUNCHER: (0o775, 2898, LAUNCHER_SHA)}
+    if any(k in names and names[k].mode & 0o020 for k in parked_stock.USB):
+      layout.update(parked_stock.USB)
+    if any(k in names and names[k].mode & 0o020 for k in layout):
+      for key, (mode, size, digest) in layout.items():
+        entry = names.get(key)
+        require(entry is not None and entry.isfile() and entry.uid == entry.gid == 0
+                and entry.mode == mode and entry.size == size, 'Unexpected AGNOS startup metadata '+key)
+        with archive.extractfile(entry) as src:
+          data = src.read(size+1)
+        require(len(data) == size and hashlib.sha256(data).hexdigest() == digest, 'Unknown AGNOS startup content '+key)
+        factory[key] = data
+
+  startup_programs(archive, names, uid is None, factory)
   if registering:
     for key in ('usr/bin/busctl', 'usr/lib/systemd/system-generators/systemd-fstab-generator'):
       item = names.get(key)
       require(item is not None and item.isfile() and item.size > 0 and item.uid == 0 and item.mode & 0o100
               and not item.mode & 0o6022, 'Missing trusted boot dependency '+key)
-
-  # A factory export may carry group-write bits on these two root:root
-  # files. Recognize only the complete, byte-pinned pair in an offline tar.
-  # This neither changes modes nor authorizes a writable runtime path.
-  factory = {}
-  if registering and uid is None:
-    layout = {COMMA: (0o664, 367, COMMA_SHA), LAUNCHER: (0o775, 2898, LAUNCHER_SHA)}
-    if any(k in names and names[k].mode & 0o020 for k in layout):
-      for key, (mode, size, digest) in layout.items():
-        entry = names.get(key)
-        require(entry is not None and entry.isfile() and entry.uid == entry.gid == 0
-                and entry.mode == mode and entry.size == size, 'Unexpected AGNOS startup pair')
-        with archive.extractfile(entry) as src:
-          data = src.read()
-        require(hashlib.sha256(data).hexdigest() == digest, 'Unknown AGNOS startup content')
-        factory[key] = data
 
   def read(key, limit=16384):
     if key in factory:

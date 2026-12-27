@@ -1022,53 +1022,137 @@ def test_offline_factory_export_needs_both_exact_root_owned_startup_files(tmp_pa
     assert [result.getmember(k).mode for k in (pair.COMMA, pair.LAUNCHER)] == [0o664, 0o775]
 
 
-def test_suite_checks_read_only_identities_before_any_connection(tmp_path, monkeypatch):
-  import os
+def test_committed_stock_checker_precedes_any_connection():
   script = (Path(cpu.__file__).parent/'parked_check.sh').read_text()
-  source = script.split("<<'LOCAL'\n")[1].split("\nverify_local(Path('/'),")[0]
+  source = Path(pair.parked_stock.__file__).read_bytes()
+  pin = hashlib.sha256(source).hexdigest()
+  assert 'stock_pin='+pin+'\n' in script
   launch = script.index('--check-boot-roundtrip </dev/null')
-  assert script.index('verify_local(') < launch < script.index('--allow-parked-camera-cpu-to-jetson')
+  assert script.index('sha256sum -c --status') < script.index('python3 -I -S -B "$d/parked_stock.py"') < launch
+  assert script.index('if [[ $2 == --check-agnos-stock ]]') < script.index('for f in parked_cpu.py')
+  assert launch < script.index('--allow-parked-camera-cpu-to-jetson')
   assert 'set -euo pipefail' in script
   data = pair.image.generator()
-  for pin in (pair.COMMA_SHA, pair.LAUNCHER_SHA, hashlib.sha256(data).hexdigest()):
-    assert pin in source
-  assert f', {len(data)},' in source
-  for name, content, mode, digest in ((pair.COMMA, b's'*367, 0o664, pair.COMMA_SHA),
-                                       (pair.LAUNCHER, b'l'*2898, 0o775, pair.LAUNCHER_SHA)):
-    p = tmp_path/name
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(content)
-    p.chmod(mode)
-    source = source.replace(digest, hashlib.sha256(content).hexdigest())
-  scope = {}
-  exec(source, scope)
-  def owned(st):
-    return NS(st_uid=0, st_gid=0, **{k: getattr(st, k) for k in ('st_dev', 'st_ino', 'st_ctime_ns', 'st_mode', 'st_size')})
-  lstat = Path.lstat
+  assert pair.parked_stock.OWNER == (0o755, len(data), hashlib.sha256(data).hexdigest())
+  assert pair.image.REGISTRATION == pair.parked_stock.GENERATOR
+  assert pair.parked_stock.USB[pair.STOCK[-1]][2] == pair.image.agnos_session.WATCHER_SHA
+
+
+@pytest.fixture
+def seven_files(monkeypatch):
+  stock = pair.parked_stock
+  data = {}
+  for section in ('LAUNCH', 'USB'):
+    layout = {}
+    for name, (mode, size, _) in getattr(stock, section).items():
+      content = data[name] = bytes([65+len(data)])*size
+      layout[name] = (mode, size, hashlib.sha256(content).hexdigest())
+    monkeypatch.setattr(stock, section, layout)
+  return data
+
+
+@pytest.mark.parametrize('fault', [None, 'mixed', 'gid', 'uid', 'link', 'world', 'setuid', 'length', 'dependency', 'nonregistration',
+                                   *pair.parked_stock.USB])
+def test_exact_seven_file_export_only_for_generator(inputs, seven_files, tmp_path, monkeypatch, fault):
+  comma, jetson, stage = inputs
+  comma.update(seven_files)
+  for base in (comma, jetson):
+    base.update({'usr/lib/systemd/system-generators/systemd-fstab-generator': ARM_HEADER, 'usr/bin/busctl': ARM_HEADER})
+  jetson['etc/nv_tegra_release'] = b'# R36 (release), REVISION: 4.7, GCID: fixture\n'
+  layout = pair.parked_stock.LAUNCH | pair.parked_stock.USB
+  for key, constant in ((pair.COMMA, 'COMMA_SHA'), (pair.LAUNCHER, 'LAUNCHER_SHA'), ('usr/comma/adbd', 'ADBD_SHA')):
+    monkeypatch.setattr(pair, constant, layout[key][2])
+  monkeypatch.setattr(pair.image.agnos_session, 'WATCHER_SHA', layout[pair.STOCK[-1]][2])
+  monkeypatch.setattr(pair, 'agnos_profile', lambda _: pair.image.agnos_session.owner.PROFILE)
+  if fault in layout:
+    comma[fault] = b'!'+comma[fault][1:]
+  if fault == 'length':
+    comma['usr/comma/adbd'] += b'!'
+  add = tarfile.TarFile.addfile
+  def factory(archive, item, fileobj=None):
+    if item.name in layout:
+      item.mode = layout[item.name][0]
+    if item.name == 'usr/comma/adbd':
+      item.gid, item.uid = int(fault == 'gid'), int(fault == 'uid')
+      if fault == 'link':
+        item.type, item.linkname, item.size = tarfile.SYMTYPE, '/other', 0
+      item.mode = {'world': 0o777, 'mixed': 0o755, 'setuid': 0o4775}.get(fault, item.mode)
+    if item.name == 'usr/bin/busctl' and fault == 'dependency':
+      item.mode = 0o775
+    return add(archive, item, fileobj)
+  monkeypatch.setattr(tarfile.TarFile, 'addfile', factory)
+  if fault:
+    with pytest.raises(ValueError):
+      stage(register=fault != 'nonregistration')
+    assert not (tmp_path/'pair').exists()
+    return
+  stage(register=True)
+  pair.verify_registration(tmp_path/'pair/comma.tar', tmp_path/'pair/jetson.tar', UID)
+  with tarfile.open(tmp_path/'pair/comma.tar') as result:
+    for key, content in seven_files.items():
+      assert result.getmember(key).mode == layout[key][0] and result.extractfile(key).read() == content
+
+
+@pytest.mark.parametrize('layout', ['standard', 'factory_pair', 'factory_seven'])
+def test_suite_checks_read_only_identities_before_any_connection(tmp_path, monkeypatch, seven_files, layout, capsys):
+  import os
+  stock = pair.parked_stock
+  for name, content in seven_files.items():
+    path = tmp_path/name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    mode = (stock.LAUNCH | stock.USB)[name][0]
+    if layout == 'standard' or (layout == 'factory_pair' and name in stock.USB):
+      mode &= ~0o020
+    path.chmod(mode)
   mount = NS(f_flag=os.ST_RDONLY)
-  scope['os'] = NS(path=os.path, statvfs=lambda _: mount, fstatvfs=lambda _: mount, fstat=lambda fd: owned(os.fstat(fd)),
-                   open=os.open, O_NOFOLLOW=os.O_NOFOLLOW, O_NONBLOCK=os.O_NONBLOCK, ST_RDONLY=os.ST_RDONLY)
-  verify = scope['verify_local']
-  with monkeypatch.context() as m:
-    m.setattr(Path, 'lstat', lambda path: owned(lstat(path)))
-    with pytest.raises(SystemExit, match='comma_registration_missing'):
-      verify(tmp_path)
-    path = tmp_path/pair.image.REGISTRATION
-    path.parent.mkdir(parents=True)
-    path.write_bytes(data)
-    path.chmod(0o755)
-    verify(tmp_path)
-    mount.f_flag = 0
-    with pytest.raises(SystemExit, match='읽기 전용'):
-      verify(tmp_path)
-    mount.f_flag = os.ST_RDONLY
-    path.write_bytes(b'!'+data[1:])
-    with pytest.raises(SystemExit, match='해시 불일치'):
-      verify(tmp_path)
-    path.unlink()
-    path.symlink_to(tmp_path/pair.LAUNCHER)
-    with pytest.raises(SystemExit, match='파일 형식'):
-      verify(tmp_path)
+  def owned(st):
+    return NS(st_uid=0, st_gid=0, **{k: getattr(st, k) for k in ('st_dev', 'st_ino', 'st_ctime_ns', 'st_mode', 'st_size', 'st_nlink')})
+  lstat = Path.lstat
+  monkeypatch.setattr(stock, 'os', NS(path=os.path, statvfs=lambda _: mount, fstatvfs=lambda _: mount, fstat=lambda fd: owned(os.fstat(fd)),
+                                      open=os.open, O_NOFOLLOW=os.O_NOFOLLOW, O_NONBLOCK=os.O_NONBLOCK, ST_RDONLY=os.ST_RDONLY))
+  monkeypatch.setattr(Path, 'lstat', lambda path: owned(lstat(path)))
+  assert stock.identities(tmp_path) == layout
+  details = cpu.registration_requirements('comma', tmp_path)
+  assert details['stock_layout'] == layout and not (stock.USB.keys() & details['issues'].keys())
+  verify = stock.verify_local
+  with pytest.raises(ValueError, match='comma_registration_missing'):
+    verify(tmp_path, '--check-ai-suite')
+  verify(tmp_path, '--check-agnos-stock')
+  assert 'comma_registration_missing' in capsys.readouterr().out
+  verify(tmp_path, '--inspect-registration')
+  path = tmp_path/pair.image.REGISTRATION
+  path.parent.mkdir()
+  data = pair.image.generator()
+  path.write_bytes(data)
+  path.chmod(0o755)
+  verify(tmp_path, '--check-boot-roundtrip')
+  mount.f_flag = 0
+  with pytest.raises(ValueError, match='읽기 전용'):
+    verify(tmp_path, '--check-agnos-stock')
+  mount.f_flag = os.ST_RDONLY
+  path.write_bytes(b'!'+data[1:])
+  with pytest.raises(ValueError, match='해시 불일치'):
+    verify(tmp_path, '--check-ai-suite')
+  path.unlink()
+  path.symlink_to(tmp_path/pair.LAUNCHER)
+  with pytest.raises(ValueError, match='파일 형식'):
+    verify(tmp_path, '--inspect-registration')
+  path.unlink()
+  adb = tmp_path/'usr/comma/adbd'
+  adb.chmod(0o755 if layout == 'factory_seven' else 0o775)
+  with pytest.raises(ValueError, match='권한 조합'):
+    verify(tmp_path, '--check-agnos-stock')
+  adb.chmod(0o775)
+  adb.write_bytes(b'!'+adb.read_bytes()[1:])
+  with pytest.raises(ValueError, match='해시 불일치'):
+    verify(tmp_path, '--inspect-registration')
+  rejected = cpu.registration_requirements('comma', tmp_path)
+  assert rejected['stock_layout'] == 'unverified' and rejected['issues']['usr/comma/adbd'] == 'untrusted_metadata'
+  adb.write_bytes(seven_files['usr/comma/adbd'])
+  os.link(adb, tmp_path/'other')
+  with pytest.raises(ValueError, match='파일 형식'):
+    verify(tmp_path, '--check-agnos-stock')
 
 
 @pytest.mark.parametrize('fault', [None, 'second_link', 'uid', 'masked', 'different', 'changed_host', 'indirect', 'present', 'symlink', 'race'])

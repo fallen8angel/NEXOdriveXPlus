@@ -585,3 +585,25 @@ python3 -B -m openpilot.tools.nexo_usb.parked_pair "${args[@]}" --verify-package
 - 콤마 등록 파일이 없을 때만 별도 조회 모드로 양쪽 부팅 순서와 파일 메타데이터를 읽습니다. 기존 NCM SSH 경로를 사용합니다. `comma_registration_missing_at_start`가 있으면 도중에 파일이 생겨도 전송하지 않습니다. `ro`와 `partition` 표시는 현재 마운트의 관측 결과입니다. 외부 정비 가능성이나 쓰기 권한을 보증하지 않습니다.
 - 등록 파일이 있으면 해시, 활성 부팅 순서, 현재 ep0 소유자와 매핑, Jetson 전용 소켓과 인터페이스 3을 확인합니다. 기존 왕복 검사에서 임의 데이터 16,319바이트를 보내고 32바이트 응답과 시간, 양쪽 종료를 검증합니다. `boot_roundtrip_verified`만 성공입니다. 영상 촬영, 모델 전환, NCM 대체 전송은 없습니다.
 - 검사 중 USB와 7000번 리스너 및 HUD 통신 상태는 표본으로 감시합니다. 재부팅 중의 접속 연속성, 실물 HUD 프레임률, GPU 추론, 주행 안전성을 증명하지 않습니다.
+
+### 30be5ba5 실기 권한 조합과 등록 전 원본 확인
+
+이 부팅에서 콤마4와 Jetson 모두 생성기가 누락됐고 두 생성기 디렉터리는 읽기 전용 파티션에 있었습니다. Jetson의 추가 권한 문제는 관측되지 않았습니다. 접속 UID 1000만으로 전용 계정 승인을 판단할 수 없습니다. USB는 SuperSpeed이고 7000번 리스너와 usb0는 전후 동일했습니다. 이 결과로 Bulk 전송이나 실물 HUD 표시를 판정하지 않습니다.
+
+당근 원본 `ajouatom/openpilot`의 `carrot-wip 568de5b44a9d72ecb373fabf8723503a7a4870ce`와 `countpia-a/openpilot`의 `carrot-wip de962fd01191e08e2e0bb1fe3a249947d64156e1`에서 위 표의 USB 설정 스크립트 두 개와 보호 설치 스크립트의 blob이 일치했습니다. `ajouatom/carrot-jetson`의 `main d0dc96fa32410403dfb2fefff3e2909c11ec109b`도 같은 보호 설치 스크립트를 사용합니다. 실행 중인 g1의 등록이나 보호 부팅 경로에 대한 호환성 판단은 유지합니다. 외부 스크립트와 모델은 가져오지 않았습니다.
+
+`commaai/agnos-builder` 18.4 커밋 `c58d12b539d863edcec0f2daabda43604d7d9b38`의 원본 바이트로 `parked_stock.py`의 크기와 SHA-256을 대조했습니다. 일반 파일, root 소유자와 그룹, 정확한 권한 조합이 모두 필요합니다. Git의 실행 비트만으로 출고 권한을 추정하지 않습니다.
+
+| 실제 경로 | 모드 | 크기(바이트) |
+| --- | --- | --- |
+| /usr/lib/systemd/system/comma.service | 0664 | 367 |
+| /usr/comma/comma.sh | 0775 | 2898 |
+| /usr/comma/set_adb.sh | 0775 | 1821 |
+| /usr/comma/adbd | 0775 | 43152 |
+| /usr/lib/systemd/system/adbd.service | 0664 | 79 |
+| /usr/lib/systemd/system/adb-param-watcher.service | 0664 | 152 |
+| /usr/lib/systemd/system/adb-param-watcher.path | 0664 | 84 |
+
+`parked_check.sh`의 `--check-agnos-stock`은 읽기 전용 시스템에서 원본 7개와 등록 파일 유무만 확인합니다. 원격 세션, 카메라, 차량 메시지 구독 및 USB 전송을 시작하지 않습니다. `agnos_stock_verified factory_seven`은 위 조합과 원본 내용이 모두 일치했다는 의미입니다. 원본 검사에 성공해도 `comma_registration_missing`이면 미등록 상태입니다. 기존 일반 권한 조합과 앞의 두 파일만 그룹 쓰기 비트가 있는 조합도 각각 별도로 확인합니다.
+
+오프라인 정비 도구는 생성기 등록에 한해 위 다섯 USB 관련 파일 중 하나라도 그룹 쓰기가 가능하면 일곱 파일 전체의 정확한 일치를 요구합니다. 혼합 권한, 타인 쓰기, 링크, 파일 변경을 거부합니다. 소유권이나 권한을 변경하지 않으며 일반 실행 파일, 런타임 경로, 서비스 추가 설정에는 예외를 적용하지 않습니다. 같은 검사를 반복하거나 재부팅만 해서는 없는 파일이 생기지 않습니다. 양쪽의 승인된 비활성 정비 접근과 실제 등록 후 새 부팅에서만 `--check-persistent-bulk`로 부팅 순서와 왕복을 확인합니다.
