@@ -18,7 +18,9 @@ def evidence():
     return dict(frames=n, elements=2576 * n, different_values=0, max_abs_error=0, first_difference=None)
   return dict(source_sha256=MODEL_SHA, candidate_sha256=fe.CANDIDATE, synthetic=True, vehicle_approved=False,
               production_cache_published=False, bit_exact=True, static=counts(8), recurrent=counts(140),
-              candidate_call_ms=dict(samples=148, maximum=49.9, at_least_50_ms=0))
+              reference=dict(backend='onnxruntime', provider='CPUExecutionProvider', graph_optimization='disabled', original_gpu_reference=False),
+              machine='aarch64', cuda_graph_captured=True, raw_vs_replay=counts(148), repeat_vs_replay=counts(148),
+              candidate_call_ms=dict(samples=148, p95=20., maximum=49.9, at_least_50_ms=0))
 
 
 @pytest.mark.parametrize(('group', 'field', 'value'), [
@@ -48,7 +50,7 @@ def test_original_and_parser_pins(tmp_path):
 
 
 def test_no_missing_input_reuse(monkeypatch):
-  monkeypatch.setattr(fe, 'compare', lambda path, run: run({'img': None}))
+  monkeypatch.setattr(fe, 'compare', lambda path, run, **kw: run({'img': None}))
   with pytest.raises(ValueError, match='bindings'):
     fe.gpu_check({'source': 'test'}, SimpleNamespace(inputs={'img': None, 'big_img': None}))
 
@@ -219,3 +221,119 @@ def test_aggregate_replay_status_only(tmp_path):
   assert value['cpu_replay']['recurrent']['elements'] == 360640
   assert value['trials'][0]['gpu_replay']['candidate_call_ms']['samples'] == 148
   assert 'unsafe' not in json.dumps(value)
+  assert value['trials'][0]['gpu_replay']['raw_vs_replay']['elements'] == 381248
+  assert value['trials'][0]['gpu_replay']['repeat_vs_replay']['different_values'] == 0
+
+
+@pytest.mark.parametrize('key', ['cuda_graph_captured', 'machine', 'raw_vs_replay', 'repeat_vs_replay'])
+def test_cpu_results_cannot_pass_as_gpu_evidence(key):
+  result = evidence()
+  del result[key]
+  assert not fe.accepted(result, True)
+
+
+@pytest.mark.parametrize('group,field,value', [
+  ('reference', 'provider', 'CUDAExecutionProvider'), ('raw_vs_replay', 'frames', 147), ('repeat_vs_replay', 'different_values', 1),
+  ('raw_vs_replay', 'different_values', False), ('candidate_call_ms', 'p95', float('nan')),
+  ('candidate_call_ms', 'at_least_50_ms', False), ('static', 'frames', 8.),
+])
+def test_rejects_malformed_gpu_evidence(group, field, value):
+  result = evidence()
+  result[group][field] = value
+  assert not fe.accepted(result, True)
+
+
+@pytest.mark.parametrize('fault', ['none', 'raw', 'repeat', 'nan', 'shape', 'dtype'])
+def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
+  import numpy as np
+  value = np.zeros((1, 2576), np.float16)
+  target = np.zeros((1, 1), np.float16 if fault != 'dtype' else np.float32)
+  calls = []
+
+  def enqueue(raw=False):
+    assert target[0, 0] == 2
+    name = 'raw' if raw else 'repeat' if calls else 'first'
+    calls.append(name)
+    value[0, -1] = -0. if name == fault else np.nan if name == 'raw' and fault == 'nan' else 0.
+    return {'outputs': value}
+
+  def check(path, run, *, audit):
+    feeds = dict(img=np.full((1, 2 if fault == 'shape' else 1), 2., np.float16))
+    actual = run(feeds)
+    report = dict(bit_exact=True)
+    audit(report, feeds, actual)
+    assert not np.signbit(actual['outputs'][0, -1])
+    return report
+
+  engine = SimpleNamespace(inputs={'img': target}, graph_exec=object(), host_input=lambda name: target, run=enqueue,
+                           run_without_graph=lambda: enqueue(True))
+  monkeypatch.setattr(fe, 'compare', check)
+  if fault in ('nan', 'shape', 'dtype'):
+    with pytest.raises(ValueError):
+      fe.gpu_check({'source': 'test'}, engine)
+    return
+  report = fe.gpu_check({'source': 'test'}, engine)
+  assert calls == ['first', 'raw', 'repeat']
+  assert report['bit_exact'] == (fault == 'none')
+  for group in ('raw', 'repeat'):
+    row = report[group + '_vs_replay']
+    assert row['different_values'] == int(group == fault)
+    assert row['max_abs_error'] == 0
+    assert row['first_difference'] == (1 if group == fault else None)
+
+
+@pytest.mark.parametrize('error', ['fetch', 'digest', 'unknown', 'changed', 'after', 'not_registered', 'none'])
+def test_only_verified_parked_script_invoked(error, monkeypatch):
+  import hashlib
+  import subprocess
+  script = b'echo fixture'
+  calls = []
+  checks = iter([1, 0 if error == 'changed' else 1, 0 if error == 'after' else 1])
+  monkeypatch.setattr(fe_check, 'link_identity', lambda: next(checks))
+  monkeypatch.setattr(fe_check.os, 'geteuid', lambda: 1000)
+  monkeypatch.setattr(Path, 'cwd', lambda: Path('/data/openpilot'))
+  monkeypatch.setattr(fe_check, 'BOOT_SCRIPT_SHA', hashlib.sha256(script).hexdigest())
+
+  def invoke(argv, **kw):
+    calls.append(argv[0])
+    assert kw['stdin'] == subprocess.DEVNULL and kw['env']['GIT_NO_REPLACE_OBJECTS'] == '1'
+    if argv[0] == 'bash':
+      assert argv[2:] == [fe_check.BOOT_COMMIT, '--check-persistent-bulk']
+      assert Path(argv[1]).read_bytes() == script
+      return SimpleNamespace(returncode=int(error == 'not_registered'))
+    if argv[1] == 'fetch':
+      if error == 'fetch':
+        raise subprocess.CalledProcessError(1, argv)
+      assert argv[-1] == 'refs/heads/research/nexo-fe-parked-shadow'
+    else:
+      assert argv == ['git', 'show', fe_check.BOOT_COMMIT+':openpilot/tools/nexo_usb/parked_check.sh']
+      return SimpleNamespace(stdout=script if error != 'digest' else script+b'!')
+
+  monkeypatch.setattr(subprocess, 'run', invoke)
+  code = fe_check.persistent_bulk(None if error == 'unknown' else 1)
+  assert code == (0 if error == 'none' else 1 if error == 'not_registered' else 2)
+  assert ('bash' in calls) == (error in ('none', 'after', 'not_registered'))
+
+
+def test_no_bulk_after_failed_parked_query(monkeypatch):
+  monkeypatch.setattr(sys, 'argv', ['check', '--persistent-bulk'])
+  monkeypatch.setattr(fe_check, 'link_identity', lambda: 1)
+  monkeypatch.setattr(fe_check, 'observe', list)
+  monkeypatch.setattr(fe_check, 'parked_ai', lambda: False)
+  monkeypatch.setattr(fe_check, 'persistent_bulk', lambda before: pytest.fail('unconfirmed P'))
+  assert fe_check.main() == 1
+
+
+def test_fresh_display_only_required(monkeypatch):
+  fields = dict(pid=11, connection_id='a', state='connected', updated=5., peer=dict(display_only=True),
+                inference_enabled=False, hud_rx_confirmed=True)
+  monkeypatch.setattr(fe_check, 'usb', lambda: ('11', '1', '4'))
+  monkeypatch.setattr(fe_check, 'listeners', lambda: {'1234'})
+  monkeypatch.setattr(fe_check, 'time', SimpleNamespace(monotonic=lambda: 5.2))
+  monkeypatch.setattr(fe_check, 'ai_flags', lambda: ('0', '1', '없음'))
+  monkeypatch.setattr(fe_check, 'status', lambda: fields)
+  assert fe_check.link_identity() == (('11', '1', '4'), {'1234'}, 11, 'a')
+  for key, bad in dict(state='retrying', updated=4., peer={}, inference_enabled=True, hud_rx_confirmed=False).items():
+    with monkeypatch.context() as patch:
+      patch.setitem(fields, key, bad)
+      assert fe_check.link_identity() is None

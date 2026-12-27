@@ -1,4 +1,4 @@
-"""Passive Comma-side sampler for the iPad terminal. Standard library only, no device writes."""
+"""iPad terminal sampler. Optional parked status and verified Bulk challenge. No installation."""
 import argparse
 import collections
 import http.client
@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import time
 
+BOOT_COMMIT = '765111b2c6bf4afdc96316a1d53b4f8c06abe7f8'
+BOOT_SCRIPT_SHA = '93bed21683ba50babbd4eca7faceeac4d1256afa4ff910e1b2a4a73fa641fb66'
 USB = Path('/sys/class/net/usb0')
 G1 = Path('/sys/kernel/config/usb_gadget/g1')
 STATUS = Path('/dev/shm/nexo-jetson/ncm-display.json')
@@ -59,8 +61,8 @@ def bulk():
   except (OSError, RuntimeError):
     print('g1 구성 조회 불가')
   print('콤마 부팅 생성기 파일', GENERATOR.is_file() and not GENERATOR.is_symlink() and os.access(GENERATOR, os.X_OK),
-        'AI ep0', Path('/dev/ffs-nexo-ai/ep0').exists(), '매핑 파일', Path('/run/nexo-fe-bulk/mapped.json').is_file())
-  print('Jetson 등록·Bulk 왕복·GPU 추론·실제 패널 표시는 이 검사에서 판정하지 않습니다.')
+        'AI ep0', Path('/dev/ffs-nexo-ai/ep0').exists(), '매핑 파일', Path('/run/nexo-fe-parked/mapped.json').is_file())
+  print('첫 30초 동안은 Jetson 등록·Bulk 왕복·GPU 추론·실제 패널 표시를 판정하지 않습니다.')
 
 
 def cpu():
@@ -268,14 +270,74 @@ def parked_ai():
     server.close()
 
 
+def link_identity():
+  """Check the current display session only. P, brake and ignition are independently checked by both workers."""
+  net = usb()
+  sockets = listeners()
+  snap = status()
+  updated = snap.get('updated')
+  peer = as_dict(snap.get('peer'))
+  if (not sockets or type(snap.get('pid')) is not int or snap['pid'] <= 0 or not snap.get('connection_id')
+      or not net[0] or net[1] != '1' or not net[2] or not number(updated)
+      or not 0 <= time.monotonic() - updated <= 1 or snap.get('state') != 'connected'
+      or peer.get('display_only') is not True or snap.get('inference_enabled') is not False
+      or snap.get('hud_rx_confirmed') is not True or ai_flags()[2] != '없음'):
+    return None
+  return net, sockets, snap.get('pid'), snap.get('connection_id')
+
+
+def persistent_bulk(before):
+  """Use the reviewed registration/boot challenge from the companion branch. Never run its installer."""
+  import hashlib
+  import subprocess
+  import tempfile
+  if not before or link_identity() != before:
+    print('NCM·7000번 서버·표시 전용 HUD 연결이 불안정해 부팅 검사를 생략했습니다.')
+    return 2
+  if os.geteuid() == 0 or Path.cwd() != Path('/data/openpilot'):
+    print('콤마 일반 계정으로 /data/openpilot에서 실행해 주세요.')
+    return 2
+  print('부팅 검사기를 확인합니다. 등록 전에는 양쪽 구성만 조회합니다.', flush=True)
+  env = {**os.environ, 'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0'}
+  try:
+    subprocess.run(['git', 'fetch', '--no-tags', '--no-recurse-submodules', 'origin',
+                    'refs/heads/research/nexo-fe-parked-shadow'], stdin=subprocess.DEVNULL, env=env, check=True, timeout=60)
+    script = subprocess.run(['git', 'show', BOOT_COMMIT+':openpilot/tools/nexo_usb/parked_check.sh'],
+                            stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, env=env, timeout=10, check=True).stdout
+    if hashlib.sha256(script).hexdigest() != BOOT_SCRIPT_SHA:
+      print('부팅 검사기 해시가 달라 중단했습니다.')
+      return 2
+    if link_identity() != before:
+      print('검사기 준비 중 NCM·7000번 서버·HUD 연결이 바뀌어 중단했습니다.')
+      return 2
+    with tempfile.TemporaryDirectory(prefix='fe-check-', dir='/tmp') as folder:
+      path = Path(folder)/'check.sh'
+      path.write_bytes(script)
+      print('부팅 검사기 해시 일치 · 등록과 USB 재연결은 실행하지 않습니다.', flush=True)
+      # Let the existing parked worker own timeouts and cleanup. Do not kill a transfer.
+      result = subprocess.run(['bash', str(path), BOOT_COMMIT, '--check-persistent-bulk'], stdin=subprocess.DEVNULL, env=env)
+  except (OSError, subprocess.SubprocessError) as exc:
+    print('부팅 검사기 준비 또는 실행 실패', type(exc).__name__)
+    return 2
+  if link_identity() != before:
+    print('검사 전후 NCM·7000번 서버·HUD 연결이 동일한지 확인할 수 없습니다.')
+    return 2
+  print('검사 전후 NCM·7000번 서버·HUD 연결 표본 일치 · 실제 패널과 GPU 성능은 미검증입니다.')
+  if result.returncode:
+    print('부팅 또는 왕복 조건 미충족 · 위 중단 사유를 확인해 주세요.')
+  return result.returncode
+
+
 def main():
-  parser = argparse.ArgumentParser(description=__doc__)
+  parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
   parser.add_argument('--parked-ai', action='store_true', help='관측 후 7000번 서버의 기존 정차 전용 AI 준비 조회를 요청합니다.')
+  parser.add_argument('--persistent-bulk', action='store_true', help='AI 준비 조회 후 양쪽 등록과 부팅을 확인하고 조건 충족 시에만 왕복합니다.')
   args = parser.parse_args()
+  before = link_identity() if args.persistent_bulk else None
   analyze(observe())
-  if args.parked_ai and not parked_ai():
+  if (args.parked_ai or args.persistent_bulk) and not parked_ai():
     return 1
-  return 0
+  return persistent_bulk(before) if args.persistent_bulk else 0
 
 
 if __name__ == '__main__':

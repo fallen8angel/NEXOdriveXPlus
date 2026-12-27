@@ -114,17 +114,11 @@ def check_bindings(engine, contract):
 
 
 
-def diagnose_gpu_execution(engine, original, candidate, feeds):
-  """Compare ordinary CUDA execution with optional Graph replay on the SAME input.
-
-  Runs only inside the existing Offroad-supervised validation worker. No engine
-  builds, changes to persistent CUDA caches, driving output, or production code.
-  """
+def load_verified_inputs(engine, feeds):
+  """Verify each pinned input, including the sign of floating-point zeros."""
   import numpy as np
-  from openpilot.tools.jetson.model_accuracy import comparison
-
   if set(feeds) != set(engine.inputs):
-    raise ValueError('GPU inputs differ from the original ONNX contract')
+    raise ValueError('GPU input bindings differ from the original ONNX contract')
   image_inputs = []
   for name, value in feeds.items():
     target = engine.host_input(name)
@@ -135,11 +129,24 @@ def diagnose_gpu_execution(engine, original, candidate, feeds):
       raise ValueError(f'GPU input dtype changed: {name}')
     np.copyto(target, value)
     # This checks the actual pinned host buffer, not just an upstream tensor.
-    if not np.array_equal(target, value.astype(expected_dtype, copy=False)):
+    bits = np.dtype(f'u{target.dtype.itemsize}')
+    if not np.array_equal(target.view(bits), value.astype(expected_dtype, copy=False).view(bits)):
       raise ValueError(f'GPU input transfer changed numerical values: {name}')
     if name in ('img', 'big_img'):
       image_inputs.append(name)
 
+  return image_inputs
+
+
+def diagnose_gpu_execution(engine, original, candidate, feeds):
+  """Compare ordinary CUDA execution with optional Graph replay on the SAME input.
+
+  Runs only inside the existing Offroad-supervised validation worker. No engine
+  builds, changes to persistent CUDA caches, driving output, or production code.
+  """
+  from openpilot.tools.jetson.model_accuracy import comparison
+
+  image_inputs = load_verified_inputs(engine, feeds)
   result = {'input_transfer_verified': True, 'verified_input_names': sorted(feeds),
             'checked_uint8_to_fp16_image_inputs': sorted(image_inputs),
             'same_input_replays': 2, 'raw_gpu_reference_available': False,

@@ -1091,7 +1091,10 @@ def experiment_logs(root):
     def replay_summary(value):
       summary = {}
       if isinstance(value, dict):
-        for group in ('static', 'recurrent', 'candidate_call_ms'):
+        for key in ('bit_exact', 'cuda_graph_captured'):
+          if type(value.get(key)) is bool:
+            summary[key] = value[key]
+        for group in ('static', 'recurrent', 'raw_vs_replay', 'repeat_vs_replay', 'candidate_call_ms'):
           metrics = value.get(group)
           if isinstance(metrics, dict):
             summary[group] = {k: metrics[k] for k in ('frames', 'elements', 'different_values', 'max_abs_error',

@@ -54,7 +54,19 @@ def export(source, directory):
               interface=interfaces(model), full_model=True, arithmetic_rewrite=True)
 
 
-def compare(source, run):
+def record(report, group, actual, expected):
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  metrics = accuracy.comparison(actual, expected)['outputs']
+  row = report.setdefault(group, dict(frames=0, elements=0, different_values=0, first_difference=None, max_abs_error=0.))
+  row['frames'] += 1
+  row['elements'] += metrics['elements']
+  row['different_values'] += metrics['different_values']
+  row['max_abs_error'] = max(row['max_abs_error'], metrics['max_abs_error'])
+  if metrics['different_values'] and row['first_difference'] is None:
+    row['first_difference'] = row['frames']
+
+
+def compare(source, run, *, audit=None):
   """Static cases followed by independent Jetlink histories, including hidden state."""
   import numpy as np
   from jetlink.queues import PolicyQueues
@@ -77,14 +89,9 @@ def compare(source, run):
       start = time.perf_counter_ns()
       actual = run(trial_inputs)
       durations.append((time.perf_counter_ns() - start) / 1e6)
-      metrics = accuracy.comparison(actual, expected)['outputs']
-      row = report.setdefault(group, dict(frames=0, elements=0, different_values=0, first_difference=None, max_abs_error=0.))
-      row['frames'] += 1
-      row['elements'] += metrics['elements']
-      row['different_values'] += metrics['different_values']
-      row['max_abs_error'] = max(row['max_abs_error'], metrics['max_abs_error'])
-      if metrics['different_values'] and row['first_difference'] is None:
-        row['first_difference'] = row['frames']
+      record(report, group, actual, expected)
+      if audit is not None:
+        audit(report, trial_inputs, actual)
       return expected, actual
 
     for i in range(accuracy.CASES):
@@ -131,12 +138,29 @@ def require_reserve():
 
 
 def gpu_check(trial, engine):
+  from openpilot.tools.jetson.engine_candidates import load_verified_inputs
+
+  def snapshot(runner):
+    # The CUDA output views are reused on *every* enqueue, including raw runs.
+    return {k: v.copy() for k, v in runner().items()}
+
   def run(feeds):
-    if set(feeds) != set(engine.inputs):
-      raise ValueError('Incomplete FE GPU bindings')
-    engine.load_inputs(feeds)
-    return engine.run()
-  return compare(Path(trial['source']), run)
+    load_verified_inputs(engine, feeds)
+    return snapshot(engine.run)
+
+  def audit(report, feeds, actual):
+    # Account for only the first, synchronized inference in candidate_call_ms.
+    # Use the same inputs for both controls, never advance the recurrent queues.
+    captured = engine.graph_exec is not None
+    if report.setdefault('cuda_graph_captured', captured) != captured:
+      raise ValueError('GPU replay mode changed')
+    for group, runner in (('raw_vs_replay', engine.run_without_graph), ('repeat_vs_replay', engine.run)):
+      load_verified_inputs(engine, feeds)
+      record(report, group, snapshot(runner), actual)
+
+  report = compare(Path(trial['source']), run, audit=audit)
+  report['bit_exact'] &= all(report[name]['different_values'] == 0 for name in ('raw_vs_replay', 'repeat_vs_replay'))
+  return report
 
 
 def accepted(report, require_timing=False):
@@ -145,15 +169,31 @@ def accepted(report, require_timing=False):
       or report.get('bit_exact') is not True or report.get('vehicle_approved') is not False
       or report.get('production_cache_published') is not False or report.get('synthetic') is not True):
     return False
-  for name, count in (('static', 8), ('recurrent', FRAMES)):
-    row = report.get(name, {})
-    if (not isinstance(row, dict) or row.get('frames') != count or row.get('elements') != count * 2576 or row.get('different_values') != 0
-        or row.get('max_abs_error') != 0 or row.get('first_difference') is not None):
+  ref = report.get('reference')
+  if (not isinstance(ref, dict) or ref.get('backend') != 'onnxruntime' or ref.get('provider') != 'CPUExecutionProvider'
+      or ref.get('graph_optimization') != 'disabled' or ref.get('original_gpu_reference') is not False):
+    return False
+  groups = {'static': 8, 'recurrent': FRAMES}
+  if require_timing:
+    if report.get('machine') != 'aarch64' or type(report.get('cuda_graph_captured')) is not bool:
       return False
-  clock = report.get('candidate_call_ms', {})
-  return (not require_timing or (isinstance(clock, dict) and clock.get('samples') == 8 + FRAMES and clock.get('at_least_50_ms') == 0
-                                 and type(clock.get('maximum')) in (int, float)
-                                 and 0 < clock.get('maximum', 0) < 50))
+    groups.update(raw_vs_replay=8 + FRAMES, repeat_vs_replay=8 + FRAMES)
+  for name, count in groups.items():
+    row = report.get(name)
+    if not isinstance(row, dict):
+      return False
+    for key, value in (('frames', count), ('elements', count * 2576), ('different_values', 0)):
+      if type(row.get(key)) is not int or row[key] != value:
+        return False
+    if type(row.get('max_abs_error')) not in (int, float) or row['max_abs_error'] != 0 or row.get('first_difference', -1) is not None:
+      return False
+  if not require_timing:
+    return True
+  clock = report.get('candidate_call_ms')
+  return (isinstance(clock, dict) and type(clock.get('samples')) is int and clock['samples'] == 8 + FRAMES
+          and type(clock.get('at_least_50_ms')) is int and clock['at_least_50_ms'] == 0
+          and all(type(clock.get(k)) in (int, float) for k in ('p95', 'maximum'))
+          and 0 < clock['p95'] <= clock['maximum'] < 50)
 
 
 def main():
