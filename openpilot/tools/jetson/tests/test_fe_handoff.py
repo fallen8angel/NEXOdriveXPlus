@@ -47,6 +47,57 @@ def test_local_hud_gap_only(monkeypatch, capsys, fault):
   assert ('포트 쌍 일치 False' in out) == (fault == 'ports')
 
 
+@pytest.mark.parametrize('fault', ['ok', 'rotated', 'boundary', 'boot', 'other_renderer', 'wrong_kind', 'oversize',
+                                   'secret', 'invalid', 'future', 'recovery', 'pid', 'late_state', 'bad_count', 'stale'])
+def test_local_hud_panel_command_window(monkeypatch, capsys, fault):
+  # Reproduce the reported interval with a synthetic command. Wall clocks are unrelated.
+  gap = dict(start_mono=96.965, end_mono=97.1252, duration_s=.1602, evidence='completed_frame_gap', physical_hud_verified=False)
+  command = dict(role='vehicle', kind='usb_command_requested', pid=1888, command='brightness', value=51,
+                 at_mono=97.019, jetson_unix=123, detail='private-text')
+  pipeline = dict(renderer_pid=1888, renderer_running=True, panel_events=[command],
+                  jetson_last_panel_send_mono=220.9, trace=dict(panel_gap_count=2, last_gap=gap))
+  value = dict(state='connected', updated=249.9, peer=dict(jetson_boot_id='one', host_pid=6, hud_pipeline=pipeline,
+                                                        jetson_state_mono=221.019253568))
+  if fault == 'rotated':
+    pipeline['panel_events'] = []
+  elif fault == 'boundary':
+    command['at_mono'] = gap['start_mono']
+  elif fault == 'boot':
+    command['role'] = 'boot'
+  elif fault == 'other_renderer':
+    command['pid'] = 1889
+  elif fault == 'wrong_kind':
+    command['kind'] = 'private-text'
+  elif fault == 'oversize':
+    pipeline['panel_events'] *= 13
+  elif fault == 'secret':
+    command['command'] = 'private-text'
+  elif fault == 'invalid':
+    gap['duration_s'] = .35
+  elif fault == 'future':
+    pipeline['jetson_last_panel_send_mono'] = 222.
+  elif fault == 'recovery':
+    pipeline['renderer_running'] = None
+  elif fault == 'pid':
+    pipeline['renderer_pid'] = True
+  elif fault == 'late_state':
+    pipeline['jetson_last_panel_send_mono'] = 218.
+  elif fault == 'bad_count':
+    pipeline['trace']['panel_gap_count'] = True
+  elif fault == 'stale':
+    value['updated'] = 248.
+  monkeypatch.setattr(check, 'time', SimpleNamespace(monotonic=lambda: 250.))
+  monkeypatch.setattr(check, 'status', lambda: value)
+  monkeypatch.setattr(check, 'query_7000', lambda **kw: pytest.fail('local evidence only'))
+  monkeypatch.setattr(sys, 'argv', ['check', '--hud-gap'])
+  assert check.main() == int(fault == 'stale')
+  out = capsys.readouterr().out
+  assert 'private-text' not in out
+  assert ('96.9650~97.1252초 · 160.2ms' in out) == (fault in ('ok', 'rotated', 'boundary', 'boot', 'other_renderer',
+                                                          'wrong_kind', 'oversize', 'secret'))
+  assert ('밝기 명령 요청 97.0190초' in out) == (fault == 'ok')
+
+
 @pytest.mark.parametrize('fault', ['ok', 'trim', 'open'])
 def test_one_trim_after_loading_assets_only(monkeypatch, fault):
   events = []

@@ -1,0 +1,208 @@
+"""Replay the 10 Hz Jetson pipeline with the real TURZX command path and simulated USB endpoints."""
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from openpilot.tools.jetson import hud, hud_encoder, panel_events
+from openpilot.tools.jetson.hud_pipeline_trace import HudPipelineTrace
+
+
+@pytest.fixture
+def stream(monkeypatch):
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / 'selfdrive/carrot/cluster'))
+  from cluster_usb_display import TuringUsbDisplay
+  clock, trace, writes, drains = [10.], HudPipelineTrace(), [], []
+  monkeypatch.setattr(hud.time, 'monotonic', lambda: clock[0])
+  monkeypatch.setattr(hud.time, 'sleep', lambda delay: clock.__setitem__(0, clock[0] + delay))
+  monkeypatch.setattr(panel_events, 'record', lambda *_a, **_kw: None)
+  monkeypatch.setattr(hud.hud_events, 'record', lambda *_: None)
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: None)
+  monkeypatch.setattr(hud, 'RENDER_TIMING', {})
+  monkeypatch.setattr(hud, 'HUD_TRACE', trace)
+  monkeypatch.setattr(hud_encoder, 'HUD_TRACE', trace)
+
+  def read(size, timeout):
+    drains.append(timeout)
+    clock[0] += timeout / 1000
+    raise TimeoutError
+
+  def write(data, timeout):
+    clock[0] += .0001
+    writes.append((data[0], data[8], clock[0]))
+    return len(data)
+
+  class Panel(TuringUsbDisplay):
+    def start_h264_stream(self, requested_chunk_size=0):
+      return requested_chunk_size
+
+    def stop_h264_stream(self):
+      pass
+
+  panel = hud.display_class(Panel)(brightness=80)
+  panel.next_status = float('inf')
+  panel.dev = SimpleNamespace(clear_halt=lambda _: None)
+  panel._ep_in = SimpleNamespace(read=read, bEndpointAddress=1)
+  panel._ep_out = SimpleNamespace(write=write, bEndpointAddress=2)
+  panel._build_command_packet_header = lambda cmd: bytearray([cmd]) + bytearray(15)
+  panel._encrypt_command_packet = bytes
+  assert panel.start_h264_stream(4) == 4
+
+  class Encoder:
+    chunk_size = 4
+    usb_display = panel
+    _closing = False
+
+    def check_error(self):
+      pass
+
+    def submit_rgba(self, *args):
+      pass
+
+    def _packetize_h264_for_usb(self, raw, size):
+      return [raw[:size], raw[size:]]
+
+    def _write_dump(self, raw):
+      pass
+
+    def _record_h264_unit(self, *args):
+      pass
+
+    def _send_h264_chunk(self, raw, *args, **kwargs):
+      panel.send_h264_chunk(raw, wait_for_ack=False)
+
+  pipe = hud_encoder.pipeline_class(Encoder, hud.RENDER_TIMING)()
+  pipe._layout = (80, 32, False, False)
+  pipe._safe_idr = b'neutral'
+
+  def submit(expiry):
+    hud.RENDER_TIMING.update(display_mode='vehicle', capture_mono=clock[0], frame_expires_mono=expiry)
+    pipe.submit_rgba(b'pixels', 80, 32)
+
+  return SimpleNamespace(panel=panel, clock=clock, trace=trace, writes=writes, drains=drains, pipe=pipe, submit=submit)
+
+
+@pytest.mark.parametrize('age', [.1, .41])
+def test_brightness_change_preserves_full_frame_spacing_and_input_lease(stream, age):
+  # Empty IN endpoints cost 20 ms before each command plus 20 ms sync.
+  # These are synthetic timings, not a causal attribution of any device gap.
+  for i, brightness in enumerate((80, 50, 50)):
+    start = 10. + i * .1
+    assert stream.clock[0] <= start
+    stream.clock[0] = start
+    stream.panel.set_brightness(brightness)
+    stream.clock[0] += .003
+    stream.submit(start - age + .5)
+    stream.clock[0] += .03189
+    stream.pipe._hud_access_unit(b'vehicle')
+  state = stream.trace.snapshot()
+  assert (state['panel_gap_max_s'], state['encoder_expired_count']) == (0., 0)
+  assert state['completed_writes'] == state['vehicle_writes'] == 3
+  assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 121, 121, 10, 14, 121, 121]
+  assert stream.drains == [2, 2, 2, 2, 20, 20, 2, 2]
+  first, second, sync, change, third = [stream.writes[i][2] for i in (1, 3, 4, 5, 7)]
+  assert (second-first, third-second) == pytest.approx((.1, .1))
+  assert (sync-second, change-sync) == pytest.approx((.0201, .0401))
+  assert stream.writes[5][1] == 51 and stream.panel.brightness == 50
+
+
+def test_latest_setting_only_and_no_commands_after_a_failed_write(stream):
+  stream.panel.set_brightness(60)
+  stream.panel.set_brightness(55)
+  assert not stream.writes
+  stream.panel._ep_out.write = lambda *_: 0
+  stream.submit(10.5)
+  with pytest.raises(hud.hud_events.PanelFailure):
+    stream.pipe._hud_access_unit(b'vehicle')
+  assert stream.panel.brightness == 80 and not stream.writes
+  assert not stream.trace.snapshot()['completed_writes']
+
+
+@pytest.mark.parametrize('level,force', [(0, False), (45, True)])
+def test_immediate_settings_cancel_pending_and_stop_restores_synchronous_mode(stream, level, force):
+  stream.panel.set_brightness(60)
+  assert stream.panel.set_brightness(level, force=force)
+  stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'vehicle')
+  assert stream.panel.brightness == level
+  assert [cmd for cmd, _, _ in stream.writes] == [10, 14, 121, 121]
+  stream.panel.stop_h264_stream()
+  assert stream.panel.set_brightness(30)
+  assert stream.panel.brightness == 30
+
+
+def test_queued_frame_precedes_brightness_and_latest_target_wins(stream):
+  stream.panel.set_brightness(60)
+  for _ in range(2):
+    stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'vehicle')
+  assert stream.panel.brightness == 80
+  stream.panel.set_brightness(35)
+  stream.pipe._hud_access_unit(b'vehicle')
+  assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 121, 121, 10, 14]
+  assert stream.panel.brightness == 35
+
+
+def test_stalled_stream_applies_latest_poll_with_original_commands(stream):
+  stream.panel.set_brightness(65)
+  stream.clock[0] += .05
+  stream.panel.set_brightness(55)
+  assert not stream.writes
+  stream.clock[0] = 10.1
+  stream.panel.set_brightness(30)
+  assert stream.panel.brightness == 30
+  assert [cmd for cmd, _, _ in stream.writes] == [10, 14]
+  stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'vehicle')
+  assert [cmd for cmd, _, _ in stream.writes] == [10, 14, 121, 121]
+
+
+def test_no_pending_commands_survive_stop_or_failed_ack(stream):
+  stream.panel.set_brightness(50)
+  with pytest.raises(hud.hud_events.PanelFailure):
+    stream.panel.send_h264_chunk(b'failed', wait_for_ack=True, require_ack_response=True)
+  assert stream.drains == [2000] and stream.panel.brightness == 80
+  stream.panel.flush_hud_brightness()
+  stream.panel.stop_h264_stream()
+  stream.panel.start_h264_stream(4)
+  stream.panel.set_brightness(30)
+  stream.panel.stop_h264_stream()
+  stream.panel.start_h264_stream(4)
+  stream.submit(stream.clock[0] + .5)
+  stream.pipe._hud_access_unit(b'vehicle')
+  assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 121]
+  assert stream.panel.brightness == 80
+
+
+def test_wake_is_immediate_and_shutdown_skips_unapplied_changes(stream):
+  stream.panel.set_brightness(0)
+  stream.panel.set_brightness(40)
+  assert [cmd for cmd, _, _ in stream.writes] == [10, 14, 10, 14]
+  assert stream.panel.brightness == 40
+  stream.panel.set_brightness(75)
+  stream.submit(10.5)
+  stream.pipe._closing = True
+  stream.pipe._hud_access_unit(b'vehicle')
+  assert stream.panel.brightness == 40
+  assert [cmd for cmd, _, _ in stream.writes] == [10, 14, 10, 14, 121, 121]
+
+
+def test_slow_output_still_records_real_panel_gap_and_replaces_expired_pixels(stream):
+  stream.panel.set_brightness(65)
+  stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'vehicle')
+  stream.submit(10.12)
+  stream.clock[0] = 10.2
+  stream.pipe._hud_access_unit(b'vehicle')
+  report = stream.trace.snapshot()
+  assert report['panel_gap_count'] == 1 and report['panel_gap_max_s'] == .2
+  assert report['encoder_expired_count'] == 1 and report['vehicle_writes'] == 1
+
+
+def test_explicit_disable_cancels_brightness_and_panel_writes(stream, monkeypatch):
+  stream.panel.set_brightness(70)
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: {'params': {}})
+  with pytest.raises(SystemExit):
+    stream.panel.send_h264_chunk(b'disabled')
+  stream.panel.flush_hud_brightness()
+  assert not stream.writes and stream.panel.brightness == 80

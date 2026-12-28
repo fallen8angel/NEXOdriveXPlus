@@ -334,11 +334,16 @@ def require_reserve():
   raise MemoryError('FE experiment requires 2 GiB available host memory')
 
 
-def reset_gpu_output(engine):
+def reset_gpu_buffers(engine):
   # FE bindings are checked before warmup. A full D2H copy can still carry a
   # stale result if the device failed to rewrite any output. Queue the same
   # sentinel before graph launch or raw enqueue on Jetlink's synchronized stream.
   from jetlink.server.backends.trt import cudart
+  # Use Carrot's stream-ordered memset on the disposable FE bindings only.
+  # A skipped H2D must fail even when consecutive frames have the same bits.
+  # 0xffff is a NaN for every reviewed FE FP16 input.
+  for binding in engine.inputs.values():
+    cudart.check(cudart._rt.cudaMemsetAsync(binding.device_ptr, 0xff, binding.nbytes, engine.stream))
   output = engine.outputs['outputs']
   output.host.fill(float('nan'))
   cudart.memcpy_h2d_async(output.device_ptr, output.host_ptr, output.nbytes, engine.stream)
@@ -346,14 +351,14 @@ def reset_gpu_output(engine):
 
 
 def gpu_snapshot(engine, runner):
-  host = reset_gpu_output(engine)
+  host = reset_gpu_buffers(engine)
   values = runner()
   if not isinstance(values, dict) or set(values) != {'outputs'} or values['outputs'] is not host:
     raise ValueError('FE replay lost the pinned output binding')
   return {'outputs': host.copy()}
 
 
-def checked_warm(engine, *, verify=None):
+def checked_warm(engine, feeds, *, verify):
   """Check both synchronized startup outputs inside the pinned Jetlink warm sequence."""
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import validate_outputs
@@ -367,13 +372,12 @@ def checked_warm(engine, *, verify=None):
     # The first call must be plain, the optional second call a graph replay.
     if len(outputs) >= 2 or (graph is not None) != bool(outputs):
       raise ValueError('Unexpected FE warm sequence')
-    if verify is not None:
-      verify()
+    verify()
+    verify_pinned_inputs(engine, feeds)
     values = gpu_snapshot(engine, run)
     if engine.graph_exec is not graph:
       raise ValueError('FE graph changed during a warm inference')
-    if verify is not None:
-      verify()
+    verify_device_inputs(engine, feeds, verify)
     validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
     outputs.append(values['outputs'].tobytes())
     if outputs[-1] != outputs[0]:
@@ -393,8 +397,8 @@ def checked_warm(engine, *, verify=None):
       del engine.run
   if engine.graph_exec is not graph or len(outputs) != 1 + int(graph is not None):
     raise ValueError('Incomplete FE warm sequence')
-  if verify is not None:
-    verify()
+  verify()
+  verify_pinned_inputs(engine, feeds)
   # The benchmark takes its baseline from this pinned host after warm() returns.
   if engine.outputs['outputs'].host.tobytes() != outputs[0]:
     raise ValueError('FE benchmark baseline changed after warm inference')
@@ -435,6 +439,23 @@ def verify_pinned_inputs(engine, feeds):
       raise ValueError(f'FE pinned input changed during inference: {name}')
 
 
+def verify_device_inputs(engine, feeds, verify):
+  """Adapt N16 device readback to all FE inputs with one synchronization and no new image buffers."""
+  import numpy as np
+  from jetlink.server.backends.trt import cudart
+  verify()
+  verify_pinned_inputs(engine, feeds)
+  # The inference stream is synchronized. Invert each host bit before the
+  # copy so even a missing byte of D2H cannot preserve the expected value.
+  for binding in engine.inputs.values():
+    bits = binding.host.view(np.uint16)
+    np.bitwise_not(bits, out=bits)
+    cudart.memcpy_d2h_async(binding.host_ptr, binding.device_ptr, binding.nbytes, engine.stream)
+  cudart.stream_sync(engine.stream)
+  verify()
+  verify_pinned_inputs(engine, feeds)
+
+
 def pinned_replay(engine, *, verify_buffers=None):
   """Bind both FE replay phases to the buffers used for Jetlink graph capture."""
   from openpilot.tools.jetson.engine_candidates import load_verified_inputs
@@ -451,8 +472,7 @@ def pinned_replay(engine, *, verify_buffers=None):
     verify()
     load_verified_inputs(engine, feeds)
     value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run)
-    verify()  # Include the last repeat and the last paced frame.
-    verify_pinned_inputs(engine, feeds)
+    verify_device_inputs(engine, feeds, verify)  # Included in both replay timing budgets.
     return value
 
   return run, verify

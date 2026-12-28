@@ -355,13 +355,17 @@ def build_memory(path=None):
     sample()
 
 
-def fe_build_minimum(row):
-  """Combine worker snapshots and the separate builder sampler, including both boundary reads."""
-  stats = row.get('build_memory')
-  if (not isinstance(stats, dict) or type(stats.get('samples')) is not int or stats['samples'] < 2
+def _sampled_minimum(stats, required):
+  if (not isinstance(stats, dict) or type(stats.get('samples')) is not int or stats['samples'] < required
       or stats.get('incomplete', False) is not False):
     return None
-  values = [stats.get('host_memavailable_min_bytes')]
+  value = stats.get('host_memavailable_min_bytes')
+  return value if type(value) is int and 0 <= value <= 16 << 30 else None
+
+
+def fe_build_minimum(row):
+  """Combine worker snapshots and the separate builder sampler, including both boundary reads."""
+  values = [_sampled_minimum(row.get('build_memory'), 2)]
   for name in ('memory_before', 'memory_after_build'):
     snapshot = row.get(name)
     if not isinstance(snapshot, dict):
@@ -435,13 +439,18 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         if not fe_heap_reserved(row['parser_heap']):
           raise MemoryError('FE parser reserve below 2 GiB or unknown')
         fe_gelu.require_reserve()
+        # Parser memory may already have recovered. A recorded dip or a
+        # failed read must still block the expensive native build itself.
+        minimum = _sampled_minimum(low_water, 1)
+        if minimum is None or minimum < 2 << 30:
+          raise MemoryError('FE sampled parser reserve below 2 GiB or unknown')
 
       resources = bounded_vendor_builder(builder, 256, allow_low_memory=True, no_compilation_cache=True, on_verified=parsed)
       trial_workspace = 256 << 20
     with (build_memory(directory / 'build-memory.json') as low_water, checked_parser_input(trial) as release_link,
           trial_network_typing(builder, trt, trial['name']), resources):
       if trial['name'] == fe_gelu.TRIAL:
-        initial = (row['memory_before'].get('MemAvailable_bytes'), low_water.get('host_memavailable_min_bytes'))
+        initial = (row['memory_before'].get('MemAvailable_bytes'), _sampled_minimum(low_water, 1))
         if not all(type(v) is int and 2 << 30 <= v <= 16 << 30 for v in initial):
           raise MemoryError('FE initial build reserve below 2 GiB or unknown')
       builder.build_engine(trial['onnx'], plan, fp16=trial['fp16_flag'], timing_cache=None, workspace=trial_workspace,
@@ -513,7 +522,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         from openpilot.tools.jetson.engine_candidates import load_verified_inputs
         load_verified_inputs(engine, feeds)
         if index is not None:
-          fe_gelu.reset_gpu_output(engine)
+          fe_gelu.reset_gpu_buffers(engine)
       else:
         for name, value in feeds.items():
           np.copyto(engine.host_input(name), value)
@@ -522,11 +531,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     check_repeat = None
     repeats = 0
     if trial['name'] == fe_gelu.TRIAL:
-      def verify_warm():
-        verify_buffers()
-        fe_gelu.verify_pinned_inputs(engine, feeds)
-
-      row['warm_mode'] = fe_gelu.checked_warm(engine, verify=verify_warm)
+      row['warm_mode'] = fe_gelu.checked_warm(engine, feeds, verify=verify_buffers)
       verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
       row['fe_warm_verified'] = True
       # All benchmark calls use exactly the same stimulus as the checked warm run.
@@ -538,8 +543,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       def check_repeat(values):
         nonlocal repeats
         try:
-          verify_pinned()
-          fe_gelu.verify_pinned_inputs(engine, feeds)
+          fe_gelu.verify_device_inputs(engine, feeds, verify_pinned)
         except ValueError as exc:
           raise ValueError(f'FE benchmark inputs or bindings changed at repeat {repeats + 1}') from exc
         if values['outputs'] is not host or engine.graph_exec is not graph or host.tobytes() != expected:
@@ -550,7 +554,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     timing = benchmark_engine(engine, prepare, {n: tuple(v['shape']) for n, v in expected_io['outputs'].items()},
                               {n: b.dtype for n, b in engine.outputs.items()}, samples=samples, verify=check_repeat)
     if trial['name'] == fe_gelu.TRIAL:
-      fe_gelu.reset_gpu_output(engine)
+      fe_gelu.reset_gpu_buffers(engine)
       values = engine.run()
       validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
       check_repeat(values)
@@ -579,6 +583,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('Original FE reference missing or changed before GPU replay')
       row.update(state='fe_replay', reference_scope='original FE ONNX CPU, independent synthetic histories')
       row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay)
+      row['fe_device_inputs_verified'] = True
       if not fe_gelu.accepted(row['gpu_replay'], require_timing=True):
         raise ValueError('FE GPU replay differs from original CPU or missed the 50 ms call budget')
       if trial.get('paced') is True:

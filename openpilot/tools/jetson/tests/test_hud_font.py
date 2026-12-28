@@ -251,7 +251,7 @@ def test_latin_font_requires_exact_metrics(monkeypatch, change):
 
 
 @pytest.mark.parametrize('fault', ['layout', 'format', 'missing', 'alloc', 'ok'])
-def test_fixed_korean_rows_preserve_padding_and_corner(monkeypatch, fault):
+def test_fixed_korean_layout_required_for_streaming(monkeypatch, fault):
   image = NS(width=1, height=1, format=1, data=b'\x35')
   last = NS(width=1, height=1, format=2 if fault == 'format' else 1, data=None if fault == 'missing' else b'\xde')
   font = NS(glyphCount=11940, baseSize=32, glyphPadding=4, glyphs=[NS(image=image)] * 11939 + [NS(image=last)], recs=None)
@@ -263,26 +263,24 @@ def test_fixed_korean_rows_preserve_padding_and_corner(monkeypatch, fault):
       super().__setitem__(index, NS(**dict(zip(('x', 'y', 'w', 'h'), values, strict=True))))
 
   def copy(dest, src, size):
-    dest.extend(src)
+    list.__setitem__(dest, slice(0, size), src)
 
   ffi = NS(new=lambda _, n: Records([None] * n), cast=lambda _, ptr: ptr, buffer=lambda source, *args: source,
            memmove=copy)
-  lib = NS(MemAlloc=lambda size: None if fault == 'alloc' else Records([None]))
+  lib = NS(MemAlloc=lambda size: None if fault == 'alloc' else Records([None] * size))
   rl = NS(ffi=ffi, rl=lib, PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_GRAYSCALE=1))
   if fault == 'alloc':
     with pytest.raises(MemoryError):
-      atlas._packed_atlas(font, rl)
+      atlas._packed_layout(font, rl)
     assert font.recs is None
     return
-  pixels = atlas._packed_atlas(font, rl)
-  if fault != 'ok':
-    assert pixels is None and font.recs is None
-    return
-  assert pixels.shape == (2048, 8192) and pixels.nbytes == 16*1024*1024
-  assert pixels[4, 4] == 0x35 and pixels[4, 5] == 0
-  assert pixels[font.recs[-1].y, font.recs[-1].x] == 0xde
-  assert (pixels[-3:, -3:] == 255).all()
-  assert np.count_nonzero(pixels) == 11940 + 9
+  assert atlas._packed_layout(font, rl) == (fault == 'ok')
+  if fault == 'ok':
+    assert len(font.recs) == font.glyphCount
+    assert (font.recs[0].x, font.recs[0].y, font.recs[1].x) == (4, 4, 13)
+    assert 4 < font.recs[-1].y < 2048
+  else:
+    assert font.recs is None
 
 
 @pytest.mark.parametrize('fault', ['ok', 'source', 'truncated', 'stride', 'dtype', 'height', 'readback'])
@@ -304,13 +302,12 @@ def test_alpha_plane_upload_verifies_every_byte(monkeypatch, fault):
   assert b''.join(sent) == (data.tobytes() if fault in ('ok', 'readback') else b'')
 
 
-@pytest.mark.parametrize('fault', ['ok', 'crop', 'exception', 'rect', 'upload'])
+@pytest.mark.parametrize('fault', ['ok', 'crop', 'exception', 'rect', 'upload', 'readback', 'unused'])
 def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
   for key, value in (('WIDTH', 8), ('HEIGHT', 32), ('GLYPH_ROWS', 4)):
     monkeypatch.setattr(atlas, key, value)
   monkeypatch.setattr(atlas, '_storage_height', lambda _: 16)
-  mask = np.arange(128, dtype=np.uint8).reshape(16, 8)
-  released, strips = [], []
+  released, strips, sent = [], [], []
 
   class Slot(list):
     def __setitem__(self, i, obj):  # CFFI struct assignment copies by value.
@@ -320,7 +317,7 @@ def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
     return Slot([NS(data=init[0]) if init else None])
 
   def crop(image, rect):
-    assert released == [1, 2, 3] and rect.y == 0
+    assert released == ([b'!', b'"'] if rect.x < 3 else [b'!', b'"', b'C']) and rect.y == 0
     assert image.data.shape == (4, 8, 2) and image.data[:, :, 0].min() == 255
     strips.append(id(image.data))
     if fault == 'exception' and rect.x == 2:
@@ -328,24 +325,68 @@ def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
     pixels = image.data[:rect.height, rect.x:rect.x+rect.width].tobytes()
     return NS(data=None if fault == 'crop' and rect.x == 2 else pixels, width=rect.width, height=rect.height, format=2)
 
+  def write(tex, lod, x, y, w, h, fmt, dtype, ptr):
+    assert (tex, lod, x, y, w, h, fmt, dtype) == (9, 0, 0, len(sent)*4, 8, 4, atlas.RED, atlas.UBYTE)
+    sent.append(ct.string_at(ptr, w*h))
+
+  def read(*args):
+    block = bytearray(sent[-1])
+    assert args[-2] == len(block)
+    if fault == 'readback' and len(sent) == 2:
+      block[-1] ^= 1
+    ct.memmove(args[-1], bytes(block), len(block))
+
   recs = [NS(x=i+1, y=y, width=1, height=1) for i, y in enumerate((4, 4, 8))]
   if fault == 'rect':
     recs[1].x = 8
-  font = NS(recs=recs, glyphCount=3, glyphs=[NS(image=NS(data=i+1, width=1, height=1)) for i in range(3)])
-  ffi = NS(new=allocate, NULL=None, from_buffer=lambda a: a)
+  if fault == 'unused':
+    recs[-1].y = 9
+  font = NS(recs=recs, glyphCount=3, glyphs=[NS(image=NS(data=v, width=1, height=1)) for v in (b'!', b'"', b'C')])
+  ffi = NS(new=allocate, NULL=None, from_buffer=lambda a: a, buffer=lambda data, n: data[:n])
   lib = NS(UnloadImage=lambda image: released.append(image.data), ImageFromImage=crop)
   rl = NS(ffi=ffi, rl=lib, PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA=2))
-  monkeypatch.setattr(atlas, '_replace', lambda *a: fault != 'upload')
+  gl = NS(glGetTextureSubImage=read, glTextureSubImage2D=write, glGetError=lambda: int(fault == 'upload' and len(sent) == 3))
+  monkeypatch.setattr(atlas, '_replace', lambda *a, upload: upload(9))
   if fault == 'exception':
     with pytest.raises(ValueError):
-      atlas._from_packed(None, font, rl, mask)
+      atlas._from_packed(gl, font, rl)
   else:
-    assert (atlas._from_packed(None, font, rl, mask) is not None) == (fault == 'ok')
-  assert released == [1, 2, 3] and len(set(strips)) == 1
-  # UnloadFont must see only newly owned CPU images or null pointers.
-  expected = [b'\xff!', b'\xff"', b'\xffC'] if fault in ('ok', 'upload') else [b'\xff!', None, None]
+    assert (atlas._from_packed(gl, font, rl) is not None) == (fault == 'ok')
+  # Every slot is either untouched, replaced, or null. No dangling source.
+  expected = [b'\xff!', b'\xff"', b'\xffC']
+  if fault in ('crop', 'exception', 'rect'):
+    expected[1] = b'"' if fault == 'rect' else None
+  if fault not in ('ok', 'upload'):
+    expected[2] = b'C'
+  if fault == 'rect':
+    expected[0] = None
   assert [g.image.data for g in font.glyphs] == expected
-  assert [rect.y for rect in recs] == [4, 4, 8]
+  assert released == [v for v, r in zip((b'!', b'"', b'C'), expected, strict=True) if v != r]
+  assert len(set(strips)) <= 1
+  assert [rect.y for rect in recs] == [4, 4, 9 if fault == 'unused' else 8]
+  if fault == 'ok':
+    mask = np.zeros((16, 8), np.uint8)
+    mask[4, 1:3], mask[8, 3], mask[-3:, -3:] = [33, 34], 67, 255
+    assert b''.join(sent) == mask.tobytes()
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_preload_drive_icons_once_before_private_korean_font(monkeypatch, failed):
+  events = []
+
+  def preload():
+    events.append('icons')
+    if failed:
+      raise RuntimeError
+
+  monkeypatch.setitem(sys.modules, 'raylib', NS(__version__='5.5.0.4'))
+  monkeypatch.setattr(atlas, 'compact', lambda *a, **kw: events.append('compact'))
+  monkeypatch.setattr(atlas, 'direct', lambda *a: None)
+  renderer = NS(_owns_font=True, _font=object(), _load_drive_status_textures=preload)
+  wrapped = hud.observe_font(lambda obj: events.append('font'), NS())
+  wrapped(renderer)
+  wrapped(renderer)
+  assert events == ['icons', 'compact', 'font', 'font']
 
 
 @pytest.mark.parametrize('fault', ['ok', 'active', 'frame', 'texture', 'incomplete', 'filter', 'large'])

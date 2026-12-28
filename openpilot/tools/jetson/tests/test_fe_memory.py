@@ -138,13 +138,15 @@ def test_reject_before_trt(monkeypatch, tmp_path):
   assert all(min(mark.values()) > 0 for mark in result['heap'].values())
 
 
-@pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low'])
+@pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low',
+                                   'during_parse', 'lost_sample', 'no_samples', 'at_floor'])
 def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F811
   trt = builder['trt']
   trt.BuilderFlag.DISABLE_COMPILATION_CACHE = 'no_cache'
   trt.BuilderFlag.DISABLE_TIMING_CACHE = 'no_timing'
   trt.MemoryPoolType.TACTIC_DRAM = 'dram'
   events = []
+  monitor = dict(samples=1, host_memavailable_min_bytes=3 << 30)
 
   class Config:
     max_aux_streams = 2
@@ -176,6 +178,13 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     max_threads = 4
 
     def create_builder_config(self):
+      # A dip during parse can recover before either heap snapshot.
+      if fault in ('during_parse', 'at_floor'):
+        monitor.update(samples=2, host_memavailable_min_bytes=(2 << 30) - 1024 * (fault == 'during_parse'))
+      if fault == 'lost_sample':
+        monitor['incomplete'] = True
+      if fault == 'no_samples':
+        monitor['samples'] = 0
       if fault == 'threads':
         self.max_threads = 2
       return Config()
@@ -195,7 +204,7 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   monkeypatch.setattr(fe, 'release_unused', lambda: dict(rss_after_kib=100,
                       available_before_kib=(2 << 20) - (fault == 'parser_low'), available_after_kib=2 << 20))
   monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=3 << 30))
-  monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(dict(samples=1, host_memavailable_min_bytes=3 << 30)))
+  monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(monitor))
   path = tmp_path/'fixture.onnx'
   onnx.save(onnx.ModelProto(), path)
   monkeypatch.setattr(fe, 'CANDIDATE', hashlib.sha256(path.read_bytes()).hexdigest())
@@ -204,13 +213,16 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=builder['vendor'], engine_type=None, trt=trt,
                                       workspace=1 << 30, fe_reference=[object()])
   assert row['state'] == 'failed' and output is None and not row['production_cache_published']
-  if fault == 'none':
+  if fault in ('none', 'at_floor'):
     assert 'simulated native boundary' in row['error'], row['error']
     assert events == ['reserve', (1, {'no_cache'}, {'dram': 256 << 20, 'workspace': 256 << 20}, 0)]
     assert row['parser_heap']['rss_after_kib'] > 0
   else:
     assert not any(isinstance(step, tuple) for step in events)
     assert ('parser_heap' in row) == (fault != 'parse')
+    if fault in ('during_parse', 'lost_sample', 'no_samples'):
+      assert row['failed_phase'] == 'building' and 'MemoryError' in row['error']
+      assert row['parser_link_released'] and row['build_memory'] == monitor
 
 
 @pytest.mark.parametrize('remaining', [-94*1024, -1, 0, 1024])

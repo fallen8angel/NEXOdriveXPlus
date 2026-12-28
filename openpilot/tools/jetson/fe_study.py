@@ -154,7 +154,7 @@ def verdict(result, *, paced=False):
   cpu_ok = (fe.accepted(cpu) and cpu.get('machine') == 'aarch64'
             and not any(key in cpu for key in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay')))
   exact = (same and bounded and plan_seen and repeats and row.get('fe_bindings_verified') is True and row.get('fe_warm_verified') is True
-           and result.get('model_sha256') == MODEL_SHA
+           and row.get('fe_device_inputs_verified') is True and result.get('model_sha256') == MODEL_SHA
            and cpu.get('reference') == gpu.get('reference')
            and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False
            and result.get('vehicle_inference_verified') is False and result.get('trt_version') == '10.3.0'

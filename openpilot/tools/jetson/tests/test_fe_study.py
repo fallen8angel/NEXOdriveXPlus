@@ -89,7 +89,7 @@ def proof():
              memory_after=dict(MemAvailable_bytes=4 << 30),
              state='fe_replay_passed', sha256=study.fe_gelu.CANDIDATE, plan_sha256='f'*64,
              workspace_bytes=256<<20, parser_link_released=True, fe_bindings_verified=True, fe_warm_verified=True,
-             preload_heap=mark.copy(), postload_available_bytes=2 << 30, cuda_graph_active=True,
+             preload_heap=mark.copy(), postload_available_bytes=2 << 30, cuda_graph_active=True, fe_device_inputs_verified=True,
              fe_benchmark_repeats=24, warmup_runs=3, measured_runs=20,
              gpu_replay=dict(verified), production_cache_published=False, vehicle_approved=False)
   cpu = {k: v for k, v in evidence().items() if k not in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay')}
@@ -135,7 +135,7 @@ def test_verdict_rejects_missed_or_low_postload_sample(remaining):
 
 
 @pytest.mark.parametrize('flag', [None, False, 1])
-@pytest.mark.parametrize('key', ['fe_bindings_verified', 'fe_warm_verified'])
+@pytest.mark.parametrize('key', ['fe_bindings_verified', 'fe_warm_verified', 'fe_device_inputs_verified'])
 def test_verdict_requires_verified_fe_bindings(flag, key):
   result = proof()
   row = result['trials'][0]

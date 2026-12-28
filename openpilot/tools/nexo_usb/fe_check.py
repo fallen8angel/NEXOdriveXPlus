@@ -166,8 +166,43 @@ def as_dict(value):
   return value if isinstance(value, dict) else {}
 
 
+def panel_gap_summary(value):
+  """One local STATE response, including the deployed NEXO's bounded command history."""
+  identity = renderer(value)
+  peer = as_dict(value.get('peer'))
+  pipeline = as_dict(peer.get('hud_pipeline'))
+  trace = as_dict(pipeline.get('trace'))
+  gap = as_dict(trace.get('last_gap'))
+  total = trace.get('panel_gap_count')
+  start, stop, duration = (gap.get(k) for k in ('start_mono', 'end_mono', 'duration_s'))
+  sent, now = pipeline.get('jetson_last_panel_send_mono'), peer.get('jetson_state_mono')
+  if (not identity or type(total) is not int or not 0 < total < 1 << 63
+      or gap.get('evidence') != 'completed_frame_gap' or gap.get('physical_hud_verified') is not False
+      or not all(number(t) for t in (start, stop, duration, sent, now))
+      or not (start < stop <= sent <= now and now-sent < 2 and stop-start > .15)
+      or abs(stop-start-duration) > .0001):
+    return
+  print(f'마지막 패널 쓰기 간격 #{total} · Jetson {start:.4f}~{stop:.4f}초 · {duration*1000:.1f}ms · 응답보다 {now-stop:.1f}초 전')
+  events = pipeline.get('panel_events')
+  attempts = []
+  if isinstance(events, list) and len(events) <= 12:
+    for event in events:
+      row = as_dict(event)
+      at = row.get('at_mono')
+      if (type(row.get('pid')) is int and row['pid'] == identity[2] and row.get('role') == 'vehicle'
+          and row.get('kind') == 'usb_command_requested' and row.get('command') == 'brightness'
+          and number(at) and start < at < stop):
+        attempts.append(at)
+  for at in sorted(attempts)[-3:]:
+    print(f'같은 렌더러의 간격 내 밝기 명령 요청 {at:.4f}초 · 완료 시각과 인과관계는 미확인입니다.')
+  if not attempts:
+    print('보존된 최대 12건에서 해당 간격의 밝기 명령 요청을 확인하지 못했습니다.')
+  print('저장된 쓰기 간격으로 물리 화면 정지나 현재 TCP 중단을 판정하지 않습니다.')
+
+
 def hud_gap_summary(value):
   """Report retained evidence, never compare device clocks or print error paths."""
+  panel_gap_summary(value)
   peer = as_dict(value.get('peer'))
   recovered = peer.get('hud_store_recoveries')
   if type(recovered) is int and recovered >= 0:
@@ -825,15 +860,33 @@ def renderer_sample(sample, session, identity):
   return f'+{seconds}초 렌더러 정보 미확인 · {renderer_issue(value)}', hint
 
 
+def renderer_stamp(sample, issue, hint):
+  """Keep only the Jetson clock, never a copy of the whole STATE response."""
+  peer = as_dict(sample[3].get('peer'))
+  if issue:
+    pipeline = as_dict(peer.get('hud_pipeline'))
+    recovery = as_dict(as_dict(peer.get('hud_diagnostics')).get('recovery'))
+    if (hint not in ('미확인', '일치') or recovery.get('report_status') != 'missing'
+        or pipeline.get('renderer_pid') is not None or pipeline.get('renderer_running') is not None):
+      return None
+  return peer.get('jetson_state_mono')
+
+
 def print_renderer_gap(samples):
-  for i, (_, hint) in enumerate(samples):
+  for i, (_, hint, _) in enumerate(samples):
     if hint is None:
       continue
-    print(f'같은 서버에서 렌더러 확인 불가 {sum(h is not None for _, h in samples)}개 표본 ·',
+    print(f'같은 서버에서 렌더러 확인 불가 {sum(h is not None for _, h, _ in samples)}개 표본 ·',
           f'첫 누락 시 별도 복구 기록 PID와 시작 PID 비교 {hint}')
     if i and i+1 < len(samples) and not samples[i-1][0] and not samples[i+1][0]:
       print('직전·직후 표본의 렌더러 식별값은 시작과 같습니다. 누락 중 실행 여부와 화면 표시는 미확인입니다.')
-    return
+      a, b, c = (s[2] for s in samples[i-1:i+2])
+      if (sum(bool(s[0]) for s in samples) == 1 and all(number(t) for t in (a, b, c))
+          and a < b < c and c-a <= 1):
+        print(f'Jetson 응답 시각 · 직전 → 누락 → 직후 {a:.4f} → {b:.4f} → {c:.4f}초')
+        return a, c
+    break
+  return None
 
 
 def trace_point(reply, elapsed):
@@ -978,14 +1031,14 @@ def print_timeline(info, first, last, elapsed):
   """Compare Jetson monotonic times only. History samples lag the trace read."""
   low, high = info['window']
   if (info['gaps'] is None or info['expired'] is None or not number(elapsed)
-      or first['clock_generation'] != last['clock_generation']
+      or (first is not None and first['clock_generation'] != last['clock_generation'])
       or not -20 <= high - last['updated'] <= elapsed + 2):
     print('Jetson의 연속 이력 또는 추적 시각을 확인할 수 없어 대조를 생략합니다.')
     return
   records = {}
   intervals = {}
   ages = {}
-  for trace in (first, last):
+  for trace in ((first, last) if first is not None else (last,)):
     batch = trace_events(trace, first, ages=ages)
     if batch is None:
       print('HUD 이벤트 형식 또는 시계 세대가 달라 순서를 확인하지 못했습니다.')
@@ -1005,6 +1058,8 @@ def print_timeline(info, first, last, elapsed):
       if not prior or not event[2]:
         records[key] = event
 
+  if first is None:
+    print('렌더러 정보 한 표본 누락 · 종료 시점 추적만 표시합니다. 두 조회 사이의 연속성은 미확인입니다.')
   print(f'Jetson 단조 시계 · 성능 이력 {low:.3f}~{high:.3f}초 · HUD 추적 종료 {last["updated"]:.4f}초')
   if last['clock_generation']:
     print('벽시계 보정 후 같은 세대로 확인된 기록만 표시합니다. 보정 전후를 구분할 수 없는 요약값은 제외합니다.')
@@ -1209,18 +1264,19 @@ def remote_profile(*, fe=False):
   first = trace_point(reply, time.monotonic() - start)
   first_trace = as_dict(reply).get('hud_pipeline_trace')
   lost = '' if identity and renderer(status()) == identity else '시작 시 렌더러 정보 미확인 또는 변경'
+  same_start = not lost
   renderer_samples = []
 
   def samples():
     nonlocal lost
     for sample in observe():
       result = renderer_sample(sample, before[2:], identity)
-      renderer_samples.append(result)
+      renderer_samples.append((*result, renderer_stamp(sample, *result)))
       lost = lost or result[0]
       yield sample
 
   analyze(samples())
-  print_renderer_gap(renderer_samples)
+  gap = print_renderer_gap(renderer_samples)
   start2 = time.monotonic()
   reply = request('hud_trace')
   if not reply:
@@ -1229,7 +1285,8 @@ def remote_profile(*, fe=False):
   same_end = identity is not None and renderer(status()) == identity
   if not lost and not same_end:
     lost = '종료 시 렌더러 정보 미확인 또는 변경'
-  rate = trace_rate(first, last, start2 - start) if not lost else None
+  consistent = trace_rate(first, last, start2 - start)
+  rate = consistent if not lost else None
   if rate:
     seconds, sent, hz, expired, waiting, gaps = rate
     print('H.264 전송 완료', seconds, '초 동안', sent, '회 · 초당', hz, '회 · 대기 화면 포함 · 실제 패널 FPS 미검증')
@@ -1262,6 +1319,9 @@ def remote_profile(*, fe=False):
       print_boot_modes(info, reply['hud_pipeline_trace'], elapsed)
     if rate:
       print_timeline(info, first_trace, reply['hud_pipeline_trace'], elapsed)
+    elif fe and same_start and gap and consistent and first[0] < gap[0] < gap[1] < last[0]:
+      # No rate, memory delta or merged event sequence across an unknown renderer.
+      print_timeline(info, None, reply['hud_pipeline_trace'], elapsed)
   return info['available_mib'] is not None
 
 
@@ -1387,7 +1447,7 @@ def persistent_bulk(before):
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-  parser.add_argument('--hud-gap', action='store_true', help='콤마에 남은 HUD 입력 중단 기록만 조회합니다.')
+  parser.add_argument('--hud-gap', action='store_true', help='콤마에 남은 HUD 입력 중단·패널 쓰기 간격·밝기 요청 기록만 조회합니다.')
   parser.add_argument('--remote-fe', action='store_true', help='원격 시동 중 HUD·NCM·RAM 변화와 기존 APT 기록만 읽습니다.')
   parser.add_argument('--remote-profile', action='store_true', help='원격 시동 중 HUD 전송 횟수와 Jetson RAM 기록을 조회합니다.')
   parser.add_argument('--remote-status', action='store_true', help='원격 시동 중 로컬 상태와 Jetson의 기존 성능 기록만 조회합니다.')

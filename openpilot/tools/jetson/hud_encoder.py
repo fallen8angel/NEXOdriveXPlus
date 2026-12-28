@@ -118,6 +118,7 @@ def pipeline_class(original, timing):
       self._layout = None
       self._safe_idr = None
       self._waiting_cached = False
+      self._flush_brightness = getattr(getattr(self, 'usb_display', None), 'flush_hud_brightness', None)
 
     def _resolve_ffmpeg_output_muxer(self, ffmpeg):
       if 'avi' not in self._available_ffmpeg_muxers(ffmpeg):
@@ -221,6 +222,9 @@ def pipeline_class(original, timing):
         self._send_h264_chunk(chunk, self.chunk_size, source='ffmpeg')
       timing['last_encoded_mode'] = mode
       HUD_TRACE.encoded(expired=False, mode=mode)
+      # No settings between chunks or ahead of a queued picture.
+      if self._flush_brightness is not None and not self._closing and not self._hud_frames:
+        self._flush_brightness()
 
     def _read_stdout(self):
       try:

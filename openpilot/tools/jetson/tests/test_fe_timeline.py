@@ -212,6 +212,89 @@ def test_profile_uses_existing_reads_only(monkeypatch, capsys, changed):
   assert ('160.9ms' in out) == (not changed)
 
 
+@pytest.mark.parametrize('fault', ['none', 'no_stamp', 'duplicate', 'restart', 'old', 'other_boot', 'skew', 'other_pid',
+                                   'unknown', 'stopped', 'new_generation', 'inconsistent', 'session', 'stale_trace'])
+def test_one_missing_renderer_can_only_report_end_snapshot(monkeypatch, capsys, fault):
+  # One missing renderer report at +10.5 s on an otherwise connected NCM link.
+  # The first trace carries an older event that is absent from the final trace.
+  hud = HudPipelineTrace()
+  hud.panel(now=61.6462, mode='vehicle')
+  hud.panel(now=61.9, mode='vehicle')
+  first = hud.snapshot(now=62.)
+  rows = [sample(hud, 62.1)]
+  for index in range(1, 282):
+    at = 61.9 + index * .1
+    hud.encoded(expired=False, mode='vehicle', now=at)
+    hud.panel(now=at, mode='vehicle')
+    if index <= 48:
+      hud.event('gear_input', now=at)
+    if index % 50 == 0:
+      rows.append(sample(hud, at+.2))
+  hud.panel(now=90.1602, mode='vehicle')
+  last = hud.snapshot(now=90.2)
+  rows.append(sample(hud, 90.4))
+  if fault == 'new_generation':
+    last['clock_generation'] += 1
+  if fault == 'inconsistent':
+    last['encoder_sent_count'] = 10000000
+  now, reads = [100.], []
+  def local():
+    return dict(pid=2, connection_id=3, updated=now[0], state='connected', hud_rx_confirmed=True,
+                peer=dict(host_pid=5, jetson_boot_id='same', jetson_state_mono=now[0]-38,
+                          hud_pipeline=dict(renderer_running=True, renderer_pid=7)))
+  def observe():
+    for i in range(1, 121):
+      now[0] += .25
+      x = local()
+      if i == 42 or (fault == 'duplicate' and i == 43):
+        peer = x['peer']
+        peer.update(hud_pipeline={}, hud_diagnostics=dict(recovery=dict(report_status='missing')))
+        if fault == 'no_stamp':
+          del peer['jetson_state_mono']
+        if fault == 'restart':
+          peer['hud_pipeline'] = dict(renderer_running=True, renderer_pid=22)
+        if fault == 'other_boot':
+          peer['jetson_boot_id'] = 'different'
+        if fault == 'old':
+          x['updated'] -= 2
+        if fault == 'skew':
+          peer['jetson_state_mono'] += 1
+        if fault == 'other_pid':
+          peer['telemetry'] = dict(nexo_hud_recovery=dict(renderer_pid=8))
+        if fault == 'unknown':
+          peer['hud_diagnostics'] = {}
+        if fault == 'stopped':
+          peer['hud_pipeline']['renderer_running'] = False
+        if fault == 'session':
+          x['connection_id'] += 1
+      yield i/4, now[0], 50, x
+  def query(*, token, action):
+    reads.append(action)
+    if action == 'hud_trace':
+      closing = reads.count('hud_trace') == 2
+      return dict(ok=True, trace_age_s=2 if fault == 'stale_trace' and closing else .2, hud_pipeline_trace=last if closing else first)
+    if action == 'performance':
+      return dict(ok=True, performance=dict(read_only=True, processes=[]))
+    if action == 'offroad_system_status':
+      return dict(ok=True)
+    return dict(ok=True, history=dict(available=True, read_only=True, fresh=True, age_s=1., samples=rows))
+  monkeypatch.setattr(check, 'link_identity', lambda: ('usb', 'listener', 2, 3))
+  monkeypatch.setattr(check, 'status', local)
+  monkeypatch.setattr(check, 'management_token', lambda: 'token')
+  monkeypatch.setattr(check, 'system_evidence', lambda *_: True)
+  monkeypatch.setattr(check, 'observe', observe)
+  monkeypatch.setattr(check.time, 'monotonic', lambda: now[0])
+  monkeypatch.setattr(check, 'query_7000', query)
+  assert check.remote_profile(fe=True)
+  assert reads == ['offroad_system_status', 'performance', 'hud_trace', 'hud_trace', 'performance', 'performance_history']
+  out = capsys.readouterr().out
+  assert '전송 속도 판정 생략' in out and '초당' not in out and '메모리 변화는 미확인' in out
+  assert '253.8ms' not in out and '인코더 만료 #1' not in out
+  assert ('90.0000~90.1602초 · 패널 쓰기 간격 #2 160.2ms' in out) == (fault == 'none')
+  if fault == 'none':
+    assert '72.2500 → 72.5000 → 72.7500초' in out and '종료 시점 추적만' in out
+
+
 def stepped_timeline(monkeypatch, step):
   # NEXO stores the marker and triggering event together. Both reads are AFTER correction.
   wall = [1100.]

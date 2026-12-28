@@ -505,6 +505,49 @@ def display_class(original):
   from openpilot.tools.jetson.panel_events import observed_panel
   class Display(observed_panel(original, 'vehicle')):
     next_status = 0.
+    _stream_brightness = None
+
+    def start_h264_stream(self, requested_chunk_size=0):
+      self._stream_brightness = None
+      result = super().start_h264_stream(requested_chunk_size)
+      self._stream_brightness = (self.brightness, None)
+      return result
+
+    def stop_h264_stream(self):
+      self._stream_brightness = None
+      return super().stop_h264_stream()
+
+    def set_brightness(self, brightness, *, force=False):
+      # The cluster asks before rendering, after selecting the scene. Two
+      # empty USB drains plus sync can consume 60 ms of its original lease.
+      # Only the render thread publishes a target. The USB writer applies it
+      # between pictures, keeping the original atomic sync/brightness pair.
+      target = self._stream_brightness
+      if target is None:
+        return super().set_brightness(brightness, force=force)
+      level, since = target
+      if not force and level == self.brightness == brightness:
+        return False
+      now = time.monotonic()
+      if level == self.brightness:
+        since = None
+      if not force and self.brightness > 0 and 0 < brightness <= 100 and (since is None or now < since + .1):
+        self._stream_brightness = (brightness, now if since is None else since)
+        return brightness != level
+      # Never defer off, wake or forced settings. If no frame drained the
+      # request within one tick, apply the latest poll synchronously.
+      with self._usb_lock:
+        changed = super().set_brightness(brightness, force=force)
+        self._stream_brightness = (self.brightness, None)
+        return changed
+
+    def flush_hud_brightness(self):
+      target = self._stream_brightness
+      if target is not None and target[0] != self.brightness:
+        with self._usb_lock:
+          target = self._stream_brightness
+          if target is not None:
+            super().set_brightness(target[0])
 
     def open(self):
       hud_events.record('usb_open')
@@ -523,12 +566,14 @@ def display_class(original):
       # dropping an H264 chunk would corrupt the decoder's reference stream.
       # A fresh explicit disable still releases ownership to the boot display.
       if value is not None and not hud_requested(value):
+        self._stream_brightness = None
         raise SystemExit(0)
       received = value.get('updated') if value else None
       started = time.monotonic()
       try:
         result = super().send_h264_chunk(*args, **kwargs)
       except Exception as error:
+        self._stream_brightness = None
         HUD_TRACE.event('panel_write_failed', error_type=type(error).__name__)
         raise hud_events.PanelFailure(error, 'panel_write') from error
       now = time.monotonic()
@@ -607,6 +652,14 @@ def observe_font(load, rl=None):
       return load(*args, **kwargs)
     if (rl is not None and len(args) == 1 and getattr(args[0], '_owns_font', False) is True
         and getattr(sys.modules.get('raylib'), '__version__', None) == '5.5.0.4'):
+      # Decode the large FE TPMS icon before the Korean atlas is resident.
+      # The renderer skips loaded textures and retries missing ones at open.
+      preload = getattr(args[0], '_load_drive_status_textures', None)
+      if callable(preload):
+        try:
+          preload()
+        except Exception:
+          pass  # Fall through to the ordinary renderer initialization.
       # Before the larger Korean atlas is allocated. Never touch a shared
       # fallback font or replace the CPU images used by ImageDrawTextEx.
       try:

@@ -1,13 +1,13 @@
 """FE pre-enqueue validation with simulated TensorRT metadata and CUDA statuses."""
 from contextlib import nullcontext
 import hashlib
-import sys
 from types import SimpleNamespace as NS
 
 import numpy as np
 import pytest
 
 from openpilot.tools.jetson import engine_experiments as experiments, fe_gelu, nexo_n16_trt_memory, trt_diagnostics, trt_observation
+from openpilot.tools.jetson.tests.test_fe_gpu_outputs import InputTransfers
 from openpilot.tools.jetson.tests.test_trt_observation import runtime  # noqa: F401
 
 
@@ -38,11 +38,12 @@ def fe_engine():
   'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype',
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
   'repeat_ptr', 'repeat_stream', 'repeat_registration', 'repeat_context',
-  'stale_warmup', 'stale_sample', 'stale_final', 'failed_reset',
+  'stale_warmup', 'stale_sample', 'stale_final', 'failed_reset', 'input_reset_failure', 'readback_sync_failure',
   'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
   'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
   'startup_graph_swap', 'startup_graph_after', 'startup_raw_overwrite', 'startup_graph_overwrite',
   'preload_low', 'preload_low_after', 'postload_low',
+  'startup_raw_device_input_bit', 'startup_graph_missing_h2d', 'repeat_missing_d2h', 'repeat_final_missing_h2d',
   'startup_raw_input_bit', 'startup_graph_input_bit', 'repeat_input_bit', 'repeat_final_input_bit',
   'startup_raw_registration', 'startup_graph_registration', 'startup_raw_context', 'startup_graph_stream',
 ])
@@ -91,10 +92,16 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     np.copyto(device, items['outputs'].host)
 
   engine.stream, engine.graph_exec = 7, None
-  monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', NS(cudart=NS(memcpy_h2d_async=upload)))
+  transfers = InputTransfers(engine, upload, monkeypatch)
+  if fault == 'input_reset_failure':
+    transfers._rt.cudaMemsetAsync = lambda *_: (1,)
+  elif fault == 'readback_sync_failure':
+    def fail_sync(stream):
+      raise RuntimeError('readback synchronization failed')
+    transfers.stream_sync = fail_sync
 
   warming = True
-  failed_repeat = {'repeat_warmup': 1, 'repeat_final': 6, 'repeat_final_input_bit': 6}.get(fault, 5)
+  failed_repeat = {'repeat_warmup': 1, 'repeat_final': 6, 'repeat_final_input_bit': 6, 'repeat_final_missing_h2d': 6}.get(fault, 5)
 
   def warm():
     nonlocal warming
@@ -123,6 +130,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     if warming:
       phase = 'graph' if engine.graph_exec is not None else 'raw'
       broken = fault.removeprefix('startup_' + phase + '_')
+      transfers.enqueue(broken)
       if broken == 'input_bit':
         items['features_buffer'].host[0, -1, -1] = -0.
       elif broken == 'registration':
@@ -140,13 +148,16 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       np.copyto(host, device)
       return {'outputs': host.copy() if broken == 'detached' else host}
     calls.append('run')
+    transfers.enqueue(fault.removeprefix('repeat_').removeprefix('final_') if calls.count('run') == failed_repeat else None)
     if fault.startswith('repeat_'):
       host = items['outputs'].host
       host.fill(0)
       if calls.count('run') == failed_repeat:
         if fault == 'repeat_detached':
           return {'outputs': host.copy()}
-        if fault.endswith('_input_bit'):
+        if fault in ('repeat_missing_d2h', 'repeat_final_missing_h2d'):
+          return {'outputs': host}
+        elif fault.endswith('_input_bit'):
           items['action_t'].host[0, -1] = -0.
         elif fault == 'repeat_mode':
           engine.graph_exec = object()
@@ -206,6 +217,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   elif fault == 'postload_low':
     assert row['failed_phase'] == 'loading' and calls == ['close']
     assert row['postload_available_bytes'] == floor - 1024 and 'MemoryError' in row['error']
+  elif fault in ('input_reset_failure', 'readback_sync_failure'):
+    assert row['failed_phase'] == 'synthetic_inference' and calls == ['warm', 'close']
+    assert ('device reset failed' if fault == 'input_reset_failure' else 'readback synchronization failed') in row['error']
   elif fault == 'failed_reset':
     assert calls == ['warm', 'close'] and 'sentinel transfer failure' in row['error']
   elif fault.startswith('startup_'):
@@ -299,7 +313,7 @@ def test_fe_checks_cuda_wrapper_before_any_gpu_access(tmp_path, monkeypatch, cha
     fe_study.verify_vendor_files(tmp_path)
 
 
-@pytest.mark.parametrize('path', ['graph', 'fallback', 'missing_graph_copy'])
+@pytest.mark.parametrize('path', ['graph', 'fallback', 'missing_graph_copy', 'missing_graph_input'])
 def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, path):  # noqa: F811
   import ctypes
   runtime.state['shape'] = (1, 2576)
@@ -307,6 +321,10 @@ def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, pa
   cuda = runtime.vendor.cudart
   output = engine.outputs['outputs']
   engine.host_input('img').fill(0)
+  feeds = {'img': engine.host_input('img').copy()}
+  cuda._rt = NS(cudaMemsetAsync=lambda ptr, value, count, stream: ctypes.memset(ptr, value, count))
+  cuda.check = lambda status: None
+  engine.context.get_tensor_address = lambda name: engine.bindings[name].device_ptr
   if path == 'fallback':
     runtime.state['failure'] = ('begin', 1)
 
@@ -317,6 +335,9 @@ def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, pa
 
   def launch(graph, stream):
     assert graph == engine.graph_exec and stream == engine.stream
+    image = engine.inputs['img']
+    if path != 'missing_graph_input':
+      cuda.memcpy_h2d_async(image.device_ptr, image.host_ptr, image.nbytes, stream)
     execute(stream)
     if path != 'missing_graph_copy':
       cuda.memcpy_d2h_async(output.host_ptr, output.device_ptr, output.nbytes, stream)
@@ -324,14 +345,14 @@ def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, pa
   engine.context.execute_async_v3 = execute
   cuda.graph_launch = launch
   try:
-    if path == 'missing_graph_copy':
-      with pytest.raises(ValueError, match='finite'):
-        fe_gelu.checked_warm(engine)
+    if path in ('missing_graph_copy', 'missing_graph_input'):
+      with pytest.raises(ValueError, match='finite' if path == 'missing_graph_copy' else 'pinned input'):
+        fe_gelu.checked_warm(engine, feeds, verify=fe_gelu.binding_guard(engine))
     else:
-      mode = fe_gelu.checked_warm(engine)
+      mode = fe_gelu.checked_warm(engine, feeds, verify=fe_gelu.binding_guard(engine))
       assert ('captured' in mode) == (path == 'graph')
     assert 'run' not in vars(engine) and engine.run.__func__ is runtime.vendor.TrtEngine.run
-    assert runtime.events.count('sync') == (1 if path == 'fallback' else 2)
+    assert runtime.events.count('sync') == (2 if path == 'fallback' else 4)
   finally:
     engine.close()
   assert not runtime.live

@@ -270,6 +270,7 @@ def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
   calls = []
 
   def enqueue(raw=False):
+    transfers.enqueue()
     assert target[0, 0] == 2
     name = 'raw' if raw else 'repeat' if calls else 'first'
     calls.append(name)
@@ -285,13 +286,13 @@ def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
     assert not np.signbit(actual['outputs'][0, -1])
     return report
 
-  cuda = SimpleNamespace(memcpy_h2d_async=lambda *_: None)
-  monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(cudart=cuda))
+  from openpilot.tools.jetson.tests.test_fe_gpu_outputs import InputTransfers
   output = SimpleNamespace(host=value, host_ptr=value.ctypes.data, device_ptr=1, nbytes=value.nbytes)
   image = SimpleNamespace(host=target, host_ptr=target.ctypes.data, device_ptr=2, nbytes=target.nbytes)
   engine = SimpleNamespace(inputs={'img': image}, graph_exec=object(), host_input=lambda name: target, run=enqueue,
                            context=SimpleNamespace(get_tensor_address=lambda name: 1 if name == 'outputs' else 2),
                            outputs={'outputs': output}, stream=7, run_without_graph=lambda: enqueue(True))
+  transfers = InputTransfers(engine, lambda *_: None, monkeypatch)
   monkeypatch.setattr(fe, 'compare', check)
   if fault in ('nan', 'shape', 'dtype'):
     with pytest.raises(ValueError):
