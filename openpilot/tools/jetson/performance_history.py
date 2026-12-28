@@ -5,6 +5,7 @@ import fcntl
 import threading
 import time
 
+from openpilot.tools.jetson.hud_memory import service_counters
 from openpilot.tools.jetson.state import RUNTIME, atomic_json
 
 HISTORY = RUNTIME / 'performance-history.json'
@@ -31,6 +32,21 @@ def _renderer_fields(performance):
     if type(kb) is int and 0 <= kb <= 16 << 20:
       result['renderer_' + name] = kb
   return result
+
+
+def _service_fields(performance):
+  # Run only in the existing background sampler, never on the display path.
+  # Reject slow collections rather than pairing service charges from a later interval.
+  stamp = performance.get('sample_monotonic')
+  if type(stamp) not in (int, float):
+    return {}
+  counters = service_counters()
+  if not -.001 <= time.monotonic() - stamp <= .25:
+    return {}
+  anon = (performance.get('memory') or {}).get('anonpages_kb')
+  if type(anon) is int and 0 <= anon <= 16 << 20:
+    counters['anonpages_kb'] = anon
+  return counters
 
 
 def compact(sample, previous=None, *, unix_now=None):
@@ -112,6 +128,7 @@ class PerformanceHistoryMonitor:
         units = manage.services()
         sample = manage.performance_sample(units, manage.root_for(units), interval=.25)
         item = compact(sample, samples[-1] if samples else None)
+        item.update(_service_fields(sample['performance']))
         samples = (samples + [item])[-MAX_SAMPLES:]
         atomic_json(HISTORY, {'schema_version': 1, 'read_only': True,
                               'updated': time.monotonic(), 'interval_target_s': INTERVAL_S,

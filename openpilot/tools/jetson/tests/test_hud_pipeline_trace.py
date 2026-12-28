@@ -142,3 +142,63 @@ def test_short_wait_is_counted_separately_from_physical_panel_gap():
   assert report['waiting_short_max_s'] == .105
   assert report['panel_gap_count'] == 0
   assert report['waiting_episodes'] == 1
+
+
+def test_same_panel_gap_can_come_from_three_different_stages(capsys):
+  from openpilot.tools.nexo_usb.fe_check import print_timeline
+  # Synthetic timings, not an attribution of the observed 162.3ms gap.
+  for capture_gap, ready_gap in ((.1623, .1623), (.1, .1623), (.1, .1)):
+    trace = HudPipelineTrace()
+    trace.panel(now=93.8542, marks=(93.8200, 93.8520))
+    first = trace.snapshot(now=93.8600)
+    trace.panel(now=94.0165, marks=(93.82 + capture_gap, 93.852 + ready_gap))
+    last = trace.snapshot(now=94.1)
+    assert last['panel_gap_count'] == 1
+    info = dict(gaps=(1, 5.), expired=(0, 5.), window=(91.244, 96.244))
+    print_timeline(info, first, last, 2.)
+    output = capsys.readouterr().out
+    assert f'캡처 {capture_gap*1000:.2f}ms · 인코더 출력 {ready_gap*1000:.2f}ms · 패널 쓰기 완료 162.30ms' in output
+    last['events'][-1]['encoded_gap_ms'] = 'hidden'
+    print_timeline(info, first, last, 2.)
+    output = capsys.readouterr().out
+    assert '캡처' not in output and 'hidden' not in output and '162.3ms' in output
+
+
+def test_panel_gap_does_not_bridge_missing_or_invalid_picture_timestamps():
+  for invalid in (None, (1.,), (False, .9), (1., 1.2), (.99, .95), (.93, float('nan'))):
+    hud = HudPipelineTrace()
+    hud.panel(now=.95, marks=(.85, .91))
+    hud.panel(now=1., marks=invalid)
+    hud.panel(now=1.1623, marks=(1.05, 1.1))
+    gap = hud.snapshot(now=1.2)['events'][-1]
+    assert gap['kind'] == 'panel_write_gap'
+    assert 'capture_gap_ms' not in gap and 'encoded_gap_ms' not in gap
+
+
+def test_only_final_chunk_consumes_queued_picture_timing(monkeypatch):
+  from openpilot.tools.jetson import hud
+  trace, timing = HudPipelineTrace(), {'output_mode': 'vehicle'}
+  monkeypatch.setattr(hud, 'HUD_TRACE', trace)
+  monkeypatch.setattr(hud, 'RENDER_TIMING', timing)
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: None)
+  monkeypatch.setattr(hud.hud_events, 'record', lambda *_: None)
+  complete = [0.]
+  monkeypatch.setattr(hud.time, 'monotonic', lambda: complete[0])
+
+  class Panel:
+    def send_h264_chunk(self, packet):
+      return len(packet)
+
+  panel = hud.display_class(Panel)()
+  panel.next_status = float('inf')
+  for i, finish in enumerate((93.8542, 94.0165)):
+    complete[0] = 93.853 + i*.1
+    timing.update(output_marks=(93.82 + i*.1, 93.852 + i*.1), capture_mono=94.1, output_final_chunk=False)
+    assert panel.send_h264_chunk(b'first') == 5 and 'output_marks' in timing
+    complete[0] = finish
+    timing['output_final_chunk'] = True
+    assert panel.send_h264_chunk(b'last') == 4 and 'output_marks' not in timing
+  snap = trace.snapshot()
+  assert snap['completed_writes'] == 2 and snap['panel_gap_count'] == 1
+  gap = snap['events'][-1]
+  assert gap['duration_s'] == .1623 and gap['capture_gap_ms'] == gap['encoded_gap_ms'] == 100.

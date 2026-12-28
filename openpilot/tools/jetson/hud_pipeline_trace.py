@@ -24,6 +24,7 @@ class HudPipelineTrace:
     self._mode = None
     self._reason = None
     self._last_panel = None
+    self._panel_marks = None
     self._panel_mode = None
     self._last_encoded = None
     self._last_input = None
@@ -115,8 +116,11 @@ class HudPipelineTrace:
         self._encoder_sent_count += 1
         self._last_encoded = now
 
-  def panel(self, *, now=None, mode=None, reason=None):
+  def panel(self, *, now=None, mode=None, reason=None, marks=None):
     now = time.monotonic() if now is None else now
+    if not (isinstance(marks, tuple) and len(marks) == 2 and all(type(t) in (int, float) for t in marks)
+            and 0 <= marks[0] <= marks[1] <= now):
+      marks = None
     with self._lock:
       if self._last_panel is not None:
         gap = now - self._last_panel
@@ -129,7 +133,14 @@ class HudPipelineTrace:
           self._panel_gap_max_s = max(self._panel_gap_max_s, gap)
           self._last_gap = {'start_mono': self._last_panel, 'end_mono': now, 'duration_s': round(gap, 4),
                             'evidence': 'completed_frame_gap', 'physical_hud_verified': False}
-          self._event(now, 'panel_write_gap', duration_s=gap, mode=mode)
+          # Compare the same pair of completed frames at three boundaries.
+          # A longer interval at one boundary does not identify a CPU/USB cause.
+          stages = {}
+          if self._panel_marks and marks:
+            capture, ready = (a - b for a, b in zip(marks, self._panel_marks, strict=True))
+            if min(capture, ready) > 0:
+              stages = {'capture_gap_ms': capture * 1000, 'encoded_gap_ms': ready * 1000}
+          self._event(now, 'panel_write_gap', duration_s=gap, mode=mode, **stages)
       if mode is not None and (mode, reason) != self._panel_mode:
         self._panel_mode = (mode, reason)
         self._event(now, 'panel_content_changed', mode=mode, reason=reason or '')
@@ -138,6 +149,7 @@ class HudPipelineTrace:
         self._vehicle_writes += 1
         self._last_vehicle_write = now
       self._last_panel = now
+      self._panel_marks = marks
 
   def snapshot(self, *, now=None):
     now = time.monotonic() if now is None else now

@@ -457,6 +457,29 @@ def management_token():
   return token
 
 
+def service_pairs(pair):
+  # Compare the same service and accounting convention across two snapshots.
+  # cgroup v1 total_rss and v2 anon are not interchangeable.
+  result = {}
+  for role, label in (('hud', 'HUD 전체'), ('boot', '부팅 화면'), ('xorg', 'Xorg'), ('link', 'Jetlink')):
+    for field in ('anon', 'total_rss'):
+      values = tuple(row.get(f'{role}_{field}_kb') for row in pair)
+      if all(type(v) is int and 0 <= v <= 16 << 20 for v in values):
+        result[f'{label} {field}'] = values
+        break
+  values = tuple(r.get('anonpages_kb') for r in pair)
+  if all(type(v) is int and 0 <= v <= 16 << 20 for v in values):
+    result['시스템 AnonPages'] = values
+  return result
+
+
+def print_services(pairs):
+  if pairs:
+    print('Jetson 메모리 변화 · 단위 MiB · 서비스와 프로세스 수치는 겹칠 수 있어 합산하지 않습니다.')
+    for label, (a, b) in pairs.items():
+      print(f'{label} {a/1024:.1f} → {b/1024:.1f} ({(b-a)/1024:+.1f})')
+
+
 def entry_observations(rows, i):
   """Only adjacent samples spanning the deficit. CPU/GPU are point readings."""
   pair = rows[i-1:i+1]
@@ -464,6 +487,8 @@ def entry_observations(rows, i):
   for key, limit in (('cpu_busy_pct', 100), ('gpu_load_pct', 100), ('max_runqueue_wait_ms', 100000)):
     fields[key] = tuple(v if number(v := r.get(key)) and v <= limit else None for r in pair)
   fields['hud_trace_age_s'] = tuple(v if number(v := r.get('hud_trace_age_s')) and v < 2 else None for r in pair)
+  if groups := service_pairs(pair):
+    fields['services'] = groups
   # A PID change or a missing early observer prevents an attribution.
   # Never subtract process PSS from system MemAvailable.
   pids = [r.get('renderer_pid') for r in pair]
@@ -480,6 +505,7 @@ def print_entry(fields):
                     ('max_runqueue_wait_ms', '서버 최대 실행 대기 ms'), ('hud_trace_age_s', '최근 HUD 추적 경과 초')):
     a, b = fields[key]
     print('RAM 미달 전후', name, a if a is not None else '미확인', '→', b if b is not None else '미확인')
+  print_services(fields.get('services'))
   measured = False
   for key, label in (('renderer_pss_kb', 'PSS'), ('renderer_private_dirty_kb', '전용 변경 페이지'),
                      ('renderer_anonymous_kb', '익명 페이지')):
@@ -726,11 +752,19 @@ def print_timeline(info, first, last, elapsed):
     print('Jetson의 연속 이력 또는 추적 시각을 확인할 수 없어 대조를 생략합니다.')
     return
   records = {}
+  intervals = {}
   for trace in (first, last):
     batch = trace_events(trace, first)
     if batch is None:
       print('HUD 이벤트 형식 또는 시계 세대가 달라 순서를 확인하지 못했습니다.')
       return
+    for row in trace['events']:
+      if (isinstance(row, dict) and row.get('kind') == 'panel_write_gap'
+          and row.get('clock_generation') == trace['clock_generation'] and number(row.get('at_mono'))
+          and number(row.get('duration_s'))):
+        capture, ready = row.get('capture_gap_ms'), row.get('encoded_gap_ms')
+        if all(number(t) and 0 < t <= row['at_mono'] * 1000 + .1 for t in (capture, ready)):
+          intervals.setdefault((row['at_mono'], row['duration_s']), set()).add((capture, ready))
     for key, event in batch.items():
       prior = records.get(key)
       if prior and abs(prior[0] - event[0]) > .0002:
@@ -748,6 +782,10 @@ def print_timeline(info, first, last, elapsed):
       source += ' · 이력 표본 시각 범위 밖'
     if kind == 'panel_write_gap':
       print(f'약 {max(0, stamp-value):.4f}~{stamp:.4f}초 · 패널 쓰기 간격 #{count} {value*1000:.1f}ms · {source}')
+      stages = intervals.get((stamp, value))
+      if not summary and stages and len(stages) == 1:
+        capture, ready = next(iter(stages))
+        print(f'같은 두 프레임의 간격 · 캡처 {capture:.2f}ms · 인코더 출력 {ready:.2f}ms · 패널 쓰기 완료 {value*1000:.2f}ms')
     else:
       wait = '' if value is None else f' · 대기 {value:.2f}ms'
       print(f'약 {stamp:.4f}초 · 인코더 만료 #{count}{wait} · {source}')
@@ -768,6 +806,32 @@ def startup_detail(pair, stamp, label):
   if a <= b and peak <= peak2:
     print(f'Jetson {a:.3f}~{b:.3f}초 · {label} 전후(MiB) · RSS {rss/1024:.1f} → {rss2/1024:.1f} ·',
           f'누적 최대 RSS {peak/1024:.1f} → {peak2/1024:.1f} · 시스템 가용 RAM {ram/1024:.1f} → {ram2/1024:.1f}')
+    return True
+
+
+def print_renderer_start(trace, identity, observed=None):
+  info = as_dict(trace.get('startup_memory'))
+  if not identity or type(info.get('pid')) is not int or info['pid'] != identity[2]:
+    return
+  pair = [as_dict(info.get(key)) for key in ('imports', 'ready')]
+  if not startup_detail([p.get('memory') for p in pair], trace.get('updated'), '렌더러 모듈 로드부터 힙 정리까지'):
+    return
+  print_services(service_pairs(pair))
+  if not observed or 'start_assets' not in observed:
+    print_assets(info, trace.get('updated'))
+  print('렌더러 시작 구간 표본입니다. 시스템 가용량 변화의 원인이나 빌드 가능 여부를 확정하지 않습니다.')
+
+
+def print_assets(pipeline, stamp):
+  for key, label in (('start_assets', '렌더러 초기화'), ('start_font', '한글 글꼴 로드')):
+    startup_detail(pipeline.get(key), stamp, label)
+  converted, ms = pipeline.get('start_font_r8'), pipeline.get('start_font_copy_ms')
+  if type(converted) is int and converted in (0, 1) and number(ms) and ms < 60000:
+    rows = pipeline.get('start_font_rows')
+    mode = 'R8 전환' if converted else '기존 형식 유지'
+    if converted and type(rows) is int and rows in (2048, 4096):
+      mode += f' · 텍스처 64 → {rows//128}MiB'
+    print(f'한글 글꼴 {mode} · 초기 처리 {ms:.2f}ms · 실제 여유 RAM은 별도 측정합니다.')
 
 
 def memory_detail(reply):
@@ -789,12 +853,7 @@ def memory_detail(reply):
   else:
     print('성능 조회 시 가용 RAM 미확인')
   pipeline = as_dict(perf.get('hud_pipeline'))
-  for key, label in (('start_assets', '렌더러 초기화'), ('start_font', '한글 글꼴 로드')):
-    startup_detail(pipeline.get(key), perf.get('sample_monotonic'), label)
-  converted, ms = pipeline.get('start_font_r8'), pipeline.get('start_font_copy_ms')
-  if type(converted) is int and converted in (0, 1) and number(ms) and ms < 60000:
-    mode = 'R8 전환 · 텍스처 64 → 32MiB' if converted else '기존 형식 유지'
-    print(f'한글 글꼴 {mode} · 초기 처리 {ms:.2f}ms · 실제 여유 RAM은 별도 측정합니다.')
+  print_assets(pipeline, perf.get('sample_monotonic'))
   before, after, ms = (pipeline.get(k) for k in ('start_trim_before_kb', 'start_trim_after_kb', 'start_trim_ms'))
   if all(type(v) is int and 0 < v <= 16 << 20 for v in (before, after)) and number(ms) and ms < 60000:
     print(f'렌더러 시작 시 힙 정리 전후 RSS {before/1024:.1f} → {after/1024:.1f} MiB · {ms:.2f}ms')
@@ -933,6 +992,8 @@ def remote_profile(*, fe=False):
   if not detail:
     return False
   memory_detail(detail)
+  if fe and rate and renderer(status()) == identity:
+    print_renderer_start(reply['hud_pipeline_trace'], identity, as_dict(as_dict(detail.get('performance')).get('hud_pipeline')))
   if fe:
     final = memory_point(detail, renderer(status()))
     if not stable or not memory_change(point, final, end - begin):

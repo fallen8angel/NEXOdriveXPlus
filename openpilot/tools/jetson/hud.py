@@ -34,6 +34,7 @@ EncoderStalled = hud_events.EncoderStalled
 
 
 RENDER_TIMING = {}
+_STARTUP = {}
 _vehicle_source = None
 _scene_snapshot = None
 KST = timezone(timedelta(hours=9))
@@ -527,7 +528,8 @@ def display_class(original):
       now = time.monotonic()
       if not RENDER_TIMING.get('output_final_chunk', True):
         return result
-      HUD_TRACE.panel(now=now, mode=RENDER_TIMING.get('output_mode'), reason=RENDER_TIMING.get('output_reason'))
+      HUD_TRACE.panel(now=now, mode=RENDER_TIMING.get('output_mode'), reason=RENDER_TIMING.get('output_reason'),
+                      marks=RENDER_TIMING.pop('output_marks', None))
       mode = RENDER_TIMING.get('output_mode', RENDER_TIMING.get('display_mode'))
       hud_events.record('waiting_data' if mode == 'waiting_data' else 'streaming')
       if now >= self.next_status:
@@ -535,6 +537,10 @@ def display_class(original):
           from openpilot.tools.jetson.boot_display import mirror_mode
           mirror_mode()  # Retain presentation settings only, never vehicle data.
           trace = HUD_TRACE.snapshot(now=now)
+          if _STARTUP.get('ready'):
+            # Retain these bounded points even after the short history rolls
+            # over. Older management helpers already return the full trace.
+            trace['startup_memory'] = _STARTUP
           atomic_json(RUNTIME / 'hud-status.json', {'updated': now, 'pid': os.getpid(),
                       'last_panel_send_mono': now, 'physical_hud_verified': False,
                       'snapshot_age_s': started - received if finite(received) else None,
@@ -572,6 +578,19 @@ def _startup_memory():
     return None
 
 
+def _startup_point(stage):
+  """Before imports and after asset trim only. No procfs work while drawing."""
+  try:
+    from openpilot.tools.jetson.hud_memory import service_counters
+    memory = _startup_memory()
+    if memory:
+      groups = service_counters()
+      if -.001 <= time.monotonic() - memory[0] <= .25:
+        _STARTUP[stage] = dict(memory=memory, **groups)
+  except Exception:
+    pass  # Never let an optional observation interfere with renderer startup.
+
+
 def observe_font(load, rl=None):
   """Measure and optionally compact only the first native Korean atlas, before any draws."""
   measured = False
@@ -588,6 +607,8 @@ def observe_font(load, rl=None):
       try:
         from openpilot.tools.jetson.hud_font import compact
         converted = compact(result, rl)
+        if converted and getattr(result.texture, 'height', None) in (2048, 4096):
+          RENDER_TIMING['start_font_rows'] = result.texture.height
       except Exception:
         # The stock raylib image remains usable without desktop GL 4.5.
         converted = False
@@ -626,6 +647,10 @@ def trim_after_assets(open_renderer):
       except Exception:
         # A missing allocator/measurement must never take the display down.
         pass
+      if 'imports' in _STARTUP:
+        _startup_point('ready')
+        _STARTUP.update(pid=os.getpid(), **{k: v for k, v in RENDER_TIMING.items()
+                         if k in ('start_font', 'start_assets', 'start_font_rows', 'start_font_r8', 'start_font_copy_ms')})
     return result
 
   return start
@@ -689,6 +714,8 @@ def _main():
         lamps.close()
     return
   if child:
+    if native and os.environ.get('NEXO_PANEL_OWNER') == '1':
+      _startup_point('imports')
     hud_events.record('adapter_import')
     install_adapters(native=native)
     import cluster_renderer

@@ -483,16 +483,19 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                 rng.uniform(-2, 2, binding.shape) if not trial['full_model'] else np.zeros(binding.shape))
       feeds[name] = np.asarray(values, dtype=binding.dtype)
     def prepare(index):
-      if trial['name'] == fe_gelu.TRIAL:
+      if index is not None and trial['name'] == fe_gelu.TRIAL:
         # The timed benchmark checks finiteness after each synchronized run.
         fe_gelu.reset_gpu_output(engine)
       for name, value in feeds.items():
         np.copyto(engine.host_input(name), value)
-    prepare(0)
+    prepare(None)  # FE warm runs each reset their own host and device output.
     row['state'] = 'synthetic_inference'
-    row['warm_mode'] = engine.warm()
     if trial['name'] == fe_gelu.TRIAL:
+      row['warm_mode'] = fe_gelu.checked_warm(engine)
       verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
+      row['fe_warm_verified'] = True
+    else:
+      row['warm_mode'] = engine.warm()
     timing = benchmark_engine(engine, prepare, {n: tuple(v['shape']) for n, v in expected_io['outputs'].items()},
                               {n: b.dtype for n, b in engine.outputs.items()}, samples=samples)
     if trial['name'] == fe_gelu.TRIAL:

@@ -37,6 +37,8 @@ def fe_engine():
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype',
   'stale_warmup', 'stale_sample', 'stale_final', 'failed_reset',
+  'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
+  'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
 ])
 def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, fault):
   engine, trt = fe_engine()
@@ -74,28 +76,48 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     native.get_tensor_mode = lambda n: 'in'
 
   calls = []
+  device = np.zeros_like(items['outputs'].host)
 
   def upload(dst, src, size, stream):
     assert (dst, src, size, stream) == (items['outputs'].device_ptr, items['outputs'].host_ptr, 5152, 7)
     if fault == 'failed_reset':
       raise RuntimeError('simulated sentinel transfer failure')
+    np.copyto(device, items['outputs'].host)
 
-  engine.stream = 7
+  engine.stream, engine.graph_exec = 7, None
   monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', NS(cudart=NS(memcpy_h2d_async=upload)))
 
+  warming = True
+
   def warm():
+    nonlocal warming
     calls.append('warm')
     # New chunking must not change a single input element, even across both images.
     rng = np.random.default_rng(20261115)
     for key in ('big_img', 'img'):
       host = items[key].host
       np.testing.assert_array_equal(host, rng.integers(0, 256, host.shape).astype(host.dtype))
-    items['outputs'].host.fill(0)
+    if fault != 'startup_none':
+      engine.run()
+    if fault.startswith('startup_graph_') or fault == 'valid':
+      engine.graph_exec = object()
+      if fault != 'startup_graph_missing':
+        engine.run()
+    warming = False
     if fault == 'warm_release':
       engine.cleanup_errors.append('graph_destroy')
     return 'simulated'
 
   def run():
+    if warming:
+      phase = 'graph' if engine.graph_exec is not None else 'raw'
+      broken = fault.removeprefix('startup_' + phase + '_')
+      device[:, :-1] = 0
+      if broken != 'stale':
+        device[0, -1] = {'nan': np.nan, 'signed_zero': -0., 'tail': 1.}.get(broken, 0.)
+      host = items['outputs'].host
+      np.copyto(host, device)
+      return {'outputs': host.copy() if broken == 'detached' else host}
     calls.append('run')
     if fault.startswith('stale_'):
       pending = {'stale_warmup': 1, 'stale_sample': 5, 'stale_final': 6}[fault]
@@ -132,7 +154,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert calls == [] and 'MemoryError' in row['error']
     assert monitor['samples'] == (1 if fault == 'low_before' else 3)
   elif fault == 'failed_reset':
-    assert calls == ['close'] and 'sentinel transfer failure' in row['error']
+    assert calls == ['warm', 'close'] and 'sentinel transfer failure' in row['error']
+  elif fault.startswith('startup_'):
+    assert row['failed_phase'] == 'synthetic_inference' and calls == ['warm', 'close']
+    assert engine.run is run and 'ValueError' in row['error'] and 'fe_warm_verified' not in row
   elif fault.startswith('stale_'):
     assert row['failed_phase'] == 'synthetic_inference' and 'finite' in row['error']
     assert calls.count('run') == {'stale_warmup': 1, 'stale_sample': 5, 'stale_final': 6}[fault]
@@ -193,3 +218,41 @@ def test_fe_checks_cuda_wrapper_before_any_gpu_access(tmp_path, monkeypatch):
   (tmp_path/'server/backends/trt/cudart.py').write_bytes(b'unverified')
   with pytest.raises(fe_study.Blocked, match='JETLINK_CONTRACT'):
     fe_study.verify_vendor_files(tmp_path)
+
+
+@pytest.mark.parametrize('path', ['graph', 'fallback', 'missing_graph_copy'])
+def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, path):  # noqa: F811
+  import ctypes
+  runtime.state['shape'] = (1, 2576)
+  engine = runtime.checked(runtime.plan)
+  cuda = runtime.vendor.cudart
+  output = engine.outputs['outputs']
+  engine.host_input('img').fill(0)
+  if path == 'fallback':
+    runtime.state['failure'] = ('begin', 1)
+
+  def execute(stream):
+    if not runtime.state['capturing']:
+      ctypes.memset(output.device_ptr, 0, output.nbytes)
+    return True
+
+  def launch(graph, stream):
+    assert graph == engine.graph_exec and stream == engine.stream
+    execute(stream)
+    if path != 'missing_graph_copy':
+      cuda.memcpy_d2h_async(output.host_ptr, output.device_ptr, output.nbytes, stream)
+
+  engine.context.execute_async_v3 = execute
+  cuda.graph_launch = launch
+  try:
+    if path == 'missing_graph_copy':
+      with pytest.raises(ValueError, match='finite'):
+        fe_gelu.checked_warm(engine)
+    else:
+      mode = fe_gelu.checked_warm(engine)
+      assert ('captured' in mode) == (path == 'graph')
+    assert 'run' not in vars(engine) and engine.run.__func__ is runtime.vendor.TrtEngine.run
+    assert runtime.events.count('sync') == (1 if path == 'fallback' else 2)
+  finally:
+    engine.close()
+  assert not runtime.live

@@ -341,6 +341,40 @@ def gpu_snapshot(engine, runner):
   return {'outputs': host.copy()}
 
 
+def checked_warm(engine):
+  """Check both synchronized startup outputs inside the pinned Jetlink warm sequence."""
+  import numpy as np
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  run = engine.run
+  outputs = []
+
+  def checked():
+    # The first call must be plain, the optional second call a graph replay.
+    if len(outputs) >= 2 or (engine.graph_exec is not None) != bool(outputs):
+      raise ValueError('Unexpected FE warm sequence')
+    values = gpu_snapshot(engine, run)
+    validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
+    outputs.append(values['outputs'].tobytes())
+    if outputs[-1] != outputs[0]:
+      raise ValueError('FE first graph output differs from plain warm run')
+    return values
+
+  # Only instrument this disposable worker instance. Preserve the vendor's
+  # capture and fallback behavior, and restore inherited method lookup on exit.
+  local = 'run' in vars(engine)
+  engine.run = checked
+  try:
+    mode = engine.warm()
+  finally:
+    if local:
+      engine.run = run
+    else:
+      del engine.run
+  if len(outputs) != 1 + int(engine.graph_exec is not None):
+    raise ValueError('Incomplete FE warm sequence')
+  return mode
+
+
 def gpu_check(trial, engine, *, baseline=None):
   from openpilot.tools.jetson.engine_candidates import load_verified_inputs
 

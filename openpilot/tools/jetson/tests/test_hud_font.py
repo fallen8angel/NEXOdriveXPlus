@@ -90,3 +90,51 @@ def test_only_verified_atlas_replaces_owned_texture(monkeypatch, capsys, fault):
 def test_skip_before_resolving_desktop_calls(monkeypatch, version):
   monkeypatch.setattr(atlas.ct, 'CDLL', lambda path: NS(glGetString=lambda key: version))
   assert atlas._desktop_gl() is None
+
+
+@pytest.mark.parametrize('fault', ['ok', 'discarded', 'overwritten', 'gray', 'readback', 'padding', 'glyph'])
+def test_crop_is_lossless_including_repeat_boundary(monkeypatch, fault):
+  # Reduced texture dimensions, original number of glyphs and four-pixel padding.
+  width, height, rows = 8, 32, 8
+  for key, value in (('WIDTH', width), ('HEIGHT', height), ('ROWS', rows)):
+    monkeypatch.setattr(atlas, key, value)
+  recs = [NS(y=4., height=1.)] * 11940
+  if fault == 'glyph':
+    recs[-1] = NS(y=12., height=1.)
+  font = NS(glyphCount=len(recs), recs=recs, glyphPadding=3 if fault == 'padding' else 4)
+  target = atlas._storage_height(font)
+  if fault in ('glyph', 'padding'):
+    assert target == height
+    return
+  assert target == height//2
+  src = bytearray(width*height)
+  src[width*4] = 220
+  src[-3:] = bytes([255, 127, 255])
+  if fault == 'discarded':
+    src[width*20] = 1
+  if fault == 'overwritten':
+    src[width*(target-1)] = 1
+  dest = bytearray(width*target)
+
+  def read(tex, lod, x, y, z, w, h, depth, fmt, dtype, size, ptr):
+    start = y * width
+    if tex == 7:
+      data = bytearray([255, 0]*w*h)
+      data[1::2] = src[start:start+w*h]
+      if fault == 'gray' and y == 24:
+        data[0] = 254
+    else:
+      data = dest[start:start+w*h]
+      if fault == 'readback' and y == 8:
+        data[-1] ^= 1
+    assert len(data) == size
+    ct.memmove(ptr, bytes(data), size)
+
+  def write(tex, lod, x, y, w, h, fmt, dtype, ptr):
+    assert 0 <= y <= target-h
+    dest[width*y:width*(y+h)] = ct.string_at(ptr, w*h)
+
+  gl = NS(glGetTextureSubImage=read, glTextureSubImage2D=write, glGetError=lambda: 0)
+  assert atlas._copy_mask(gl, 7, 9, target) == (fault == 'ok')
+  if fault == 'ok':
+    assert dest == src[:width*(target-4)] + src[-width*4:]

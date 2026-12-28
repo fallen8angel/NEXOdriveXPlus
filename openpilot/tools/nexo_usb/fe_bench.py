@@ -17,12 +17,12 @@ import zipfile
 
 RESEARCH_REF = 'refs/remotes/origin/research/nexo-fe-hud-ai-parity'
 MODEL = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
-MODULES = ('fe_study', 'fe_ort', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engine_candidates',
+MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engine_candidates',
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'ef42e9edcc33732d59adc7e250e8535f3fad6eb10060ba776cdb3a690430884f'
+PAYLOAD_SHA = 'f9f76faa2d7651b7f8386869c9c3ec34b8fe37fa2ce6d5c46600b60e9e24eaa2'
 
 
 class Stop(RuntimeError):
@@ -383,6 +383,30 @@ def show_ort(reply):
   return matched == 9
 
 
+def show_boot_interval(reply):
+  crossing = reply.get('boot_crossing')
+  starts = reply.get('hud_start_s')
+  if not (isinstance(crossing, list) and len(crossing) == 4
+          and all(type(t) in (int, float) and 0 <= t <= 90 for t in crossing[:2])
+          and 0 < crossing[1] - crossing[0] <= 10 and all(type(kb) is int for kb in crossing[2:])
+          and 0 < crossing[3] < 6656*1024 <= crossing[2] <= 16 << 20):
+    print('같은 부팅의 첫 90초 이력에서 연속된 RAM 미달 진입 표본을 확인하지 못했습니다.')
+    return
+  a, b, before, after = crossing
+  print(f'Jetson {a:.3f}~{b:.3f}초 · 가용 RAM {(before-after)/1024:.1f}MiB 감소')
+  for role, title in (('supervisor', '관리'), ('renderer', '렌더러'), ('encoder', '인코더')):
+    bounds = starts.get(role) if isinstance(starts, dict) else None
+    if (not isinstance(bounds, list) or len(bounds) != 2
+        or not all(type(t) in (int, float) and 0 <= t < 1e9 for t in bounds)
+        or not 0 <= bounds[1] - bounds[0] <= 1.05):
+      print('HUD', title, '시작 시각 미확인')
+      continue
+    low, high = bounds
+    when = '구간 이전' if high < a else '구간 이후' if low > b else '구간 안' if a < low and high < b else '경계 미확인'
+    print(f'HUD {title} 현재 프로세스 시작 {low:.3f}~{high:.3f}초 · {when}')
+  print('프로세스 시작 시각과 메모리 할당 시각은 다를 수 있습니다. 감소 원인은 미확인입니다.')
+
+
 def show_resources(reply):
   if (reply.get('phase') != 'resource_snapshot' or 'reason' in reply or reply.get('model_verified') is not True
       or reply.get('display_only') is not True or not all(reply.get(k) is False for k in
@@ -439,6 +463,7 @@ def show_resources(reply):
       seen = True
   if not seen:
     print('서비스별 메모리 통계 미확인')
+  show_boot_interval(reply)
   hud = reply.get('hud_kib')
   for role, title in (('supervisor', '관리'), ('renderer', '렌더러'), ('encoder', '인코더')):
     values = mib(hud.get(role) if isinstance(hud, dict) else None, ('Pss', 'Pss_Anon', 'Pss_File', 'Pss_Shmem', 'Private_Dirty'))

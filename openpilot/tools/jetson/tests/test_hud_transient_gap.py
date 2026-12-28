@@ -238,7 +238,8 @@ def test_state_observation_distinguishes_source_stall_from_tcp_delay(tmp_path, m
   assert session.last_hud is None  # TCP is alive, but HUD has not arrived.
 
 
-def test_actual_encoder_survives_gap_and_decodes_waiting_then_fresh_frames(tmp_path, monkeypatch):
+@pytest.mark.parametrize('initial_wait', [False, True])
+def test_actual_encoder_survives_gap_and_decodes_waiting_then_fresh_frames(tmp_path, monkeypatch, initial_wait):
   ffmpeg = os.environ.get('NEXO_TEST_FFMPEG')
   if not ffmpeg:
     pytest.skip('Set NEXO_TEST_FFMPEG to exercise actual libx264')
@@ -261,9 +262,11 @@ def test_actual_encoder_survives_gap_and_decodes_waiting_then_fresh_frames(tmp_p
       mode = 'vehicle' if index < 4 or index >= 10 else 'waiting_data'
       color = (240, 0, 0, 255) if index < 4 else (0, 240, 0, 255) if index >= 10 else (8, 12, 16, 255)
       # One deliberately expired red frame must never reach the decoder.
-      expires = now - 1 if index == 0 else now + .5 if mode == 'vehicle' else None
+      if initial_wait and index == 0:
+        mode = 'waiting_data'
+      expires = now - 1 if index == int(initial_wait) else now + .5 if mode == 'vehicle' else None
       timing.update(capture_mono=now, frame_expires_mono=expires, display_mode=mode)
-      pixels = hud.waiting_frame(64, 64, False) if mode == 'waiting_data' else bytes(color) * (64 * 64)
+      pixels = hud.waiting_frame(64, 64, False, False, offline=False) if mode == 'waiting_data' else bytes(color) * (64 * 64)
       pipeline.submit_rgba(pixels, 64, 64)
       deadline = time.monotonic() + 1
       while len(sent) <= index and time.monotonic() < deadline:
@@ -273,6 +276,7 @@ def test_actual_encoder_survives_gap_and_decodes_waiting_then_fresh_frames(tmp_p
       pipeline.check_error()
       assert pipeline._proc.pid == pid and pipeline._proc.poll() is None
     assert starts == [True] and not stops and pipeline.hud_expired_frames == 1
+    assert pipeline._debug_stdout_reads == 16 + int(not initial_wait)
   finally:
     pipeline.close()
   assert stops == [True]
@@ -281,10 +285,11 @@ def test_actual_encoder_survives_gap_and_decodes_waiting_then_fresh_frames(tmp_p
                            input=b''.join(sent), capture_output=True, check=True, timeout=10).stdout
   frames = np.frombuffer(decoded, np.uint8).reshape(-1, 64, 64, 3).mean(axis=(1, 2))
   assert len(frames) == 16
-  assert frames[0][0] < 100  # neutral IDR replaces the expired first red frame
-  assert all(f[0] > 200 and f[1] < 30 for f in frames[1:4])
+  n = int(initial_wait) + 1
+  assert all(f[0] < 100 for f in frames[:n])  # neutral IDR replaces the expired first red frame
+  assert all(f[0] > 200 and f[1] < 30 for f in frames[n:4])
   assert all(35 < min(f) and max(f) < 120 for f in frames[4:10])
-  assert np.allclose(frames[0], frames[4], atol=4)  # neutral IDR matches the actual waiting scene
+  assert np.allclose(frames[n-1], frames[4], atol=4)  # neutral IDR matches the actual waiting scene
   assert all(f[1] > 200 and f[0] < 30 for f in frames[10:])
 
 def test_avi_reader_handles_large_split_packet_and_rejects_truncation():
@@ -686,3 +691,42 @@ def test_bounded_tail_probe_cannot_extend_freshness_deadline(monkeypatch):
     assert tx.last_send['bytes_written'] == 9
     assert tx.last_send['error_reason'] == 'partial_send_expired'
     assert original.sock.fileno() == -1
+
+
+@pytest.mark.parametrize('source', ['neutral', 'offline', 'mismatched_layout', 'untrusted'])
+def test_only_same_layout_neutral_pixels_can_prime_the_next_vehicle_output(source):
+  from openpilot.tools.jetson.hud_encoder import pipeline_class, waiting_frame
+  inputs, outputs = [], []
+  timing = dict(capture_mono=10., display_mode='waiting_data')
+
+  class Encoder:
+    chunk_size = 1024
+    def check_error(self):
+      pass
+    def submit_rgba(self, pixels, width, height):
+      inputs.append(pixels)
+    def _packetize_h264_for_usb(self, raw, size):
+      return [raw]
+    def _write_dump(self, raw):
+      pass
+    def _record_h264_unit(self, *args):
+      pass
+    def _send_h264_chunk(self, raw, *args, **kwargs):
+      outputs.append((raw, timing['output_marks'][0]))
+
+  pipeline = pipeline_class(Encoder, timing)()
+  pixels = waiting_frame(80, 320, False, False, offline=source == 'offline')
+  if source == 'untrusted':
+    pixels = b'untrusted'
+  pipeline.submit_rgba(pixels, 80, 320)
+  timing.update(display_mode='vehicle', capture_mono=10.1, frame_expires_mono=0.,
+                flip_x=source == 'mismatched_layout')
+  pipeline.submit_rgba(b'stale', 80, 320)
+  # The next capture can already be pending when the earlier picture is returned.
+  assert len(inputs) == (2 if source == 'neutral' else 3)
+  pipeline._hud_access_unit(b'waiting')
+  if source != 'neutral':
+    pipeline._hud_access_unit(b'prime')
+  pipeline._hud_access_unit(b'stale')
+  assert outputs == [(b'waiting', 10.), (b'waiting' if source == 'neutral' else b'prime', 10.1)]
+  assert pipeline.hud_expired_frames == 1

@@ -1,0 +1,150 @@
+"""Synthetic FE startup evidence only. Never treat cgroup charges as free RAM."""
+import json
+from types import SimpleNamespace as NS
+
+import pytest
+
+from openpilot.tools.jetson import hud, hud_memory, manage, performance_history as history
+from openpilot.tools.nexo_usb import fe_check as check
+
+
+@pytest.mark.parametrize('font', [{}, dict(start_font_r8=1, start_font_rows=2048, start_font_copy_ms=84.281),
+                                  dict(start_font_r8=0, start_font_copy_ms=.1)])
+def test_font_milliseconds_never_replace_scheduler_interval(monkeypatch, font):
+  ticks = iter([1., 1.25, 1.25, 1.25])
+  counters = iter([{('nexo-hud-renderer', 88): (0, 0)}, {('nexo-hud-renderer', 88): (25000000, 5000000)}])
+  monkeypatch.setattr(manage, 'time', NS(monotonic=lambda: next(ticks), sleep=lambda _: None))
+  for name in ('_main_pids', '_cpu_counters', '_proc_memory', 'read_hud_trace', 'control_state',
+               '_gpu_evidence', '_power_mode', '_meminfo'):
+    monkeypatch.setattr(manage, name, lambda *_: {})
+  monkeypatch.setattr(manage, '_python_gc', lambda: dict(available=True, pid=88))
+  monkeypatch.setattr(manage, '_thread_counters', lambda _: next(counters))
+  monkeypatch.setattr(manage, 'record', lambda _: dict(updated=1., pid=88, **font))
+  perf = manage.performance_sample({}, None, interval=.25)['performance']
+  thread, = perf['server_scheduler_threads']
+  assert perf['interval_s'] == thread['interval_s'] == .25
+  assert thread['cpu_pct_one_core'] == 10. and thread['runqueue_wait_ms'] == 5.
+  assert perf['hud_pipeline'] == font
+
+
+@pytest.mark.parametrize('unified', [True, False])
+def test_service_charges_span_missing_pid_at_startup(monkeypatch, tmp_path, capsys, unified):
+  if unified:
+    (tmp_path/'cgroup.controllers').touch()
+  parent = tmp_path/('' if unified else 'memory')/'system.slice'
+  metric = 'anon' if unified else 'total_rss'
+  monkeypatch.setattr(history, 'service_counters', lambda: hud_memory.service_counters(tmp_path))
+  samples = []
+  for i, (t, ram) in enumerate(((31.242, 6872.9), (36.243, 6576.6))):
+    for suffix in ('-hud', '-boot-display', '-xorg', ''):
+      path = parent/f'carrot-jetlink{suffix}.service'
+      path.mkdir(parents=True, exist_ok=True)
+      amount = (20 + (100*i if suffix == '-hud' else 0)) << 20
+      (path/'memory.stat').write_text(f'{metric} {amount}\nother 123\n')
+    perf = dict(sample_monotonic=t, memory=dict(memavailable_kb=round(ram*1024), anonpages_kb=(350+i*99)<<10))
+    monkeypatch.setattr(history, 'time', NS(monotonic=lambda t=t: t+.03))
+    row = history.compact(dict(performance=perf), unix_now=1000+i*5)
+    row.update(history._service_fields(perf))
+    samples.append(row)
+    monkeypatch.setattr(history, 'time', NS(monotonic=lambda t=t: t+.3))
+    assert not history._service_fields(perf)
+  path = tmp_path/'history.json'
+  path.write_text(json.dumps(dict(updated=manage.time.monotonic(), schema_version=1, read_only=True, samples=samples)))
+  info = check.history_summary(manage.read_performance_history(path), .1)
+  check.print_history(info)
+  text = capsys.readouterr().out
+  assert f'HUD 전체 {metric} 20.0 → 120.0 (+100.0)' in text and '감소 296.3 MiB' in text
+  assert '시스템 AnonPages' in text and '렌더러 PSS' not in text and '원인 미확인' in text
+  assert info['tail'] == 0
+  assert path.stat().st_size * 24 < 65536
+
+
+@pytest.mark.parametrize('bad', [None, True, 'SECRET', -1, 16*1024**2+1])
+def test_never_infer_unknown_service_charges(bad):
+  assert not check.service_pairs([dict(hud_anon_kb=10, xorg_anon_kb=100, anonpages_kb=bad),
+                                 dict(hud_anon_kb=bad, xorg_total_rss_kb=100, anonpages_kb=20)])
+
+
+def test_renderer_start_summary_survives_short_history(monkeypatch, capsys):
+  monkeypatch.setattr(hud, '_STARTUP', {})
+  monkeypatch.setattr(hud, 'RENDER_TIMING', dict(start_font_rows=2048, start_font_r8=1, start_font_copy_ms=83.6))
+  points = iter([(31., 50, 60, 7000000), (32., 80, 95, 6999900), (34., 122, 123, 6900000), (35., 120, 123, 6900002)])
+  monkeypatch.setattr(hud, '_startup_memory', lambda: next(points))
+  monkeypatch.setattr(hud, 'time', NS(monotonic=lambda: 31. if not hud._STARTUP else 35.))
+  monkeypatch.setattr(hud_memory, 'service_counters', lambda: dict(hud_anon_kb=2048))
+  hud._startup_point('imports')
+  start = hud.trim_after_assets(lambda renderer: True)
+  assert start(None) and start(None)
+  trace = json.loads(json.dumps(dict(updated=310., startup_memory=hud._STARTUP)))
+  pid = hud._STARTUP['pid']
+  check.print_renderer_start(trace, ('boot', 1, pid+1))
+  assert not capsys.readouterr().out
+  check.print_renderer_start(trace, ('boot', 1, pid))
+  text = capsys.readouterr().out
+  assert '31.000~35.000' in text and 'HUD 전체 anon' in text and '64 → 16MiB' in text
+  assert '32.000~34.000' in text and '확정하지 않습니다' in text
+
+
+def test_parked_observation_existing_image_no_helper_upgrade(tmp_path, monkeypatch, capsys):
+  from openpilot.tools.jetson import fe_study
+  from openpilot.tools.nexo_usb import fe_bench
+  base = tmp_path/'groups'
+  group = base/'system.slice/carrot-jetlink-hud.service'
+  group.mkdir(parents=True)
+  (base/'cgroup.controllers').touch()
+  (group/'cgroup.procs').write_text('17 18 19')
+  cmds = (b'python\0-m\0openpilot.tools.jetson.hud', b'python\0-m\0openpilot.tools.jetson.hud\0--renderer-child', b'ffmpeg')
+  for pid, (cmd, birth) in enumerate(zip(cmds, (1530, 3240, 3720), strict=True), 17):
+    directory = tmp_path/str(pid)
+    directory.mkdir()
+    (directory/'stat').write_bytes(str(pid).encode() + b' (x) y) S ' + b'0 '*18 + str(birth).encode() + b' 2')
+    (directory/'cmdline').write_bytes(cmd + b'\0SECRET')
+    (directory/'smaps_rollup').write_text('Pss: 9 kB\n')
+  monkeypatch.setattr(hud_memory, 'os', NS(sysconf=lambda _: 100))
+  monkeypatch.setattr(hud_memory, 'time', NS(monotonic=lambda: 116., CLOCK_BOOTTIME=7, clock_gettime=lambda _: 116.001))
+  roles = fe_study.hud_memory(lambda: True, base, tmp_path)
+  starts = {role: row['start_bounds_s'] for role, row in roles.items()}
+  data = [dict(jetson_mono_s=t, memavailable_kb=round(m*1024)) for t, m in
+          ((31.242, 6872.9), (36.243, 6576.6), (116.248, 6557))]
+  crossing = hud_memory.boot_crossing(data, 117.)
+  fe_bench.show_boot_interval(dict(boot_crossing=crossing, hud_start_s=starts))
+  text = capsys.readouterr().out
+  assert '296.3MiB 감소' in text and '관리 현재 프로세스 시작 15.299~15.310초 · 구간 이전' in text
+  assert '렌더러 현재 프로세스 시작 32.399~32.410초 · 구간 안' in text
+  assert '인코더 현재 프로세스 시작 37.199~37.210초 · 구간 이후' in text
+  assert 'SECRET' not in text
+  ticks = iter([1540, 1541])
+  monkeypatch.setattr(fe_study, 'start_ticks', lambda _: next(ticks))
+  assert not fe_study.hud_memory(lambda: True, base, tmp_path)
+
+
+@pytest.mark.parametrize('fault', ['gap', 'stale', 'future', 'bool', 'missing', 'order', 'later'])
+def test_no_unsupported_crossing(fault):
+  a = dict(jetson_mono_s=30, memavailable_kb=6800*1024)
+  b = dict(jetson_mono_s=35, memavailable_kb=6550*1024)
+  now = 36
+  if fault == 'gap':
+    a['jetson_mono_s'] = 24
+  elif fault == 'stale':
+    now = 55
+  elif fault == 'future':
+    now = 34
+  elif fault == 'bool':
+    b['memavailable_kb'] = True
+  elif fault == 'missing':
+    del a['memavailable_kb']
+  elif fault == 'order':
+    b['jetson_mono_s'] = 30
+  else:
+    a['jetson_mono_s'], b['jetson_mono_s'], now = 89, 91, 92
+  assert hud_memory.boot_crossing([a, b], now) is None
+
+
+def test_suspended_system_and_ambiguous_boundary(monkeypatch, capsys):
+  from openpilot.tools.nexo_usb import fe_bench
+  monkeypatch.setattr(hud_memory, 'time', NS(monotonic=lambda: 45., CLOCK_BOOTTIME=7, clock_gettime=lambda _: 46.))
+  assert hud_memory.start_bounds(3010) is None
+  fe_bench.show_boot_interval(dict(boot_crossing=[30, 35, 6800*1024, 6550*1024],
+                                   hud_start_s={'renderer': [29.995, 30.005], 'encoder': [False, .1]}))
+  text = capsys.readouterr().out
+  assert '경계 미확인' in text and '인코더 시작 시각 미확인' in text

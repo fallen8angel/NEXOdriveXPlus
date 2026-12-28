@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from openpilot.tools.jetson import fe_gelu, fe_ort, prepare_engine, ssh_preflight
+from openpilot.tools.jetson.hud_memory import boot_crossing, service_memory, start_bounds, start_ticks
 from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 ROOT = prepare_engine.ROOT
@@ -140,7 +141,7 @@ def verdict(result, *, paced=False):
              and type(row.get('workspace_bytes')) is int and row['workspace_bytes'] == 256 << 20
              and row.get('strict_fp32') is True and row.get('fp16_flag') is False
              and type(row.get('optimization_level')) is int and row['optimization_level'] == 1)
-  exact = (same and bounded and plan_seen and row.get('fe_bindings_verified') is True
+  exact = (same and bounded and plan_seen and row.get('fe_bindings_verified') is True and row.get('fe_warm_verified') is True
            and result.get('model_sha256') == MODEL_SHA
            and cpu.get('reference') == gpu.get('reference')
            and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False
@@ -377,31 +378,6 @@ def ort_files(directory):
   return row
 
 
-def service_memory(base=Path('/sys/fs/cgroup')):
-  """Only fixed systemd groups. Unknown fields are omitted. Never sum overlapping counters."""
-  result = {}
-  unified = (base/'cgroup.controllers').is_file()
-  parent = (base if unified else base/'memory')/'system.slice'
-  for unit in ('carrot-jetlink', 'carrot-jetlink-hud', 'carrot-jetlink-boot-display', 'carrot-jetlink-xorg',
-               'nexo-jetlink-server', 'nexo-jetson-hud', 'nexo-jetson-host'):
-    try:
-      with (parent/(unit+'.service')/'memory.stat').open('rb') as src:
-        data = src.read(16385)
-      if len(data) > 16384:
-        continue
-      fields = (b'anon', b'file', b'shmem') if unified else (b'total_rss', b'total_cache', b'total_shmem')
-      values = {}
-      for line in data.splitlines():
-        key, _, value = line.partition(b' ')
-        if key in fields and value.isdigit() and len(value) <= 15:
-          values[key.decode()] = int(value) >> 10
-      if values:
-        result[unit] = values
-    except OSError:
-      continue
-  return result
-
-
 def hud_memory(current, base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
   """One bounded rollup per known HUD process. Omit ambiguous or inaccessible observations."""
   from openpilot.tools.jetson.comma_research_audit import pss_snapshot
@@ -420,6 +396,7 @@ def hud_memory(current, base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
     for pid in pids:
       require(current(), 'INSTALL_OR_LINK')
       path = proc/pid.decode('ascii')
+      birth = start_ticks(path)
       with (path/'cmdline').open('rb') as source:
         args = source.read(4097)
       if not args or len(args) > 4096:
@@ -434,10 +411,15 @@ def hud_memory(current, base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
       else:
         continue
       row = pss_snapshot(int(pid), proc)
+      if start_ticks(path) != birth:
+        return {}
       if row.get('available') is True:
         fields = ('Pss', 'Pss_Anon', 'Pss_File', 'Pss_Shmem', 'Private_Dirty')
-        result.setdefault(role, []).append({key: row[key+'_bytes'] >> 10 for key in fields
-                                            if type(row.get(key+'_bytes')) is int and row[key+'_bytes'] >= 0})
+        item = {key: row[key+'_bytes'] >> 10 for key in fields
+                if type(row.get(key+'_bytes')) is int and row[key+'_bytes'] >= 0}
+        if birth is not None and (bounds := start_bounds(birth)):
+          item['start_bounds_s'] = bounds
+        result.setdefault(role, []).append(item)
     if members() == pids:
       return {key: rows[0] for key, rows in result.items() if len(rows) == 1}
   except OSError:
@@ -466,7 +448,9 @@ def parked_resources(supervisor, current, cache, report):
   require(candidates == (cache/'nexo-n16-cpu-ort', cache/'nexo-ort-validation-deps'), 'ORT_LOCATIONS')
   report['ort_files'] = {p.name: ort_files(p) for p in candidates}
   report['services_kib'] = service_memory()
-  report['hud_kib'] = hud_memory(current)
+  roles = hud_memory(current)
+  report['hud_start_s'] = {role: data.pop('start_bounds_s') for role, data in roles.items() if 'start_bounds_s' in data}
+  report['hud_kib'] = roles
   pss = comma_research_audit.pss_snapshot(os.getpid()).get('Pss_bytes')
   if type(pss) is int and pss > 0:
     report['probe_pss_kib'] = pss >> 10
@@ -486,6 +470,14 @@ def parked_resources(supervisor, current, cache, report):
                    if type(row.get(key+'_bytes')) is int and 0 <= row[key+'_bytes'] <= total})
   report.update(available_kib=samples, memory_series_kib=series, free_mib=shutil.disk_usage(cache).free >> 20,
                 memory_kib={k: v >> 10 for k, v in row.items() if type(v) is int and v >= 0})
+  require(current(), 'INSTALL_OR_LINK')
+  try:
+    from openpilot.tools.jetson.manage import read_performance_history
+    history = read_performance_history()['history']
+    if all(history.get(k) is True for k in ('available', 'read_only', 'fresh')):
+      report['boot_crossing'] = boot_crossing(history.get('samples'), time.monotonic())
+  except (ImportError, AttributeError, KeyError, OSError, TypeError, ValueError):
+    pass  # Older installed HUD helpers may not export the short history.
   require(current(), 'INSTALL_OR_LINK')
   # Collect RAM before the read-only hash pass to avoid counting its file cache as baseline.
   if report['reverse_code'] == 'SSH_VERIFIED':

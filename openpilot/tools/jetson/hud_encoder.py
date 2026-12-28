@@ -113,6 +113,13 @@ def pipeline_class(original, timing):
       frame['reason'] = (timing.get('input_gap') or {}).get('reason') if frame['display_mode'] == 'waiting_data' else None
       layout = (width, height, timing.get('portrait_upload', False), timing.get('flip_x', False))
       prime = layout != self._layout and frame.get('display_mode') == 'vehicle'
+      # The renderer may already have submitted this exact neutral image
+      # while waiting for the first snapshot. Its FIFO access unit is the
+      # same safe fallback. Never trust a mode flag or an offline warning.
+      reuse = (layout != self._layout and frame['display_mode'] == 'waiting_data'
+               and frame['reason'] != 'tcp_interrupted' and rgba is waiting_frame(*layout, offline=False))
+      if reuse:
+        frame['neutral'] = True
       with self._hud_lock:
         # Under sustained encoder pressure leave room for a waiting frame.
         # Do not evict bytes already sent to FFmpeg or shift their leases.
@@ -132,8 +139,10 @@ def pipeline_class(original, timing):
       if prime:
         # Match guarded_capture's cache key so priming and a later input gap share one neutral frame.
         super().submit_rgba(waiting_frame(*layout, offline=False), width, height)
+      result = super().submit_rgba(rgba, width, height)
+      if prime or reuse:
         self._layout = layout
-      return super().submit_rgba(rgba, width, height)
+      return result
 
     def _hud_access_unit(self, raw):
       with self._hud_lock:
@@ -143,6 +152,8 @@ def pipeline_class(original, timing):
       if frame.get('prime'):
         self._safe_idr = raw
         return
+      if frame.get('neutral'):
+        self._safe_idr = raw  # Keep displaying this waiting frame as usual.
       mode = frame.get('display_mode')
       expires = frame.get('frame_expires_mono')
       now = time.monotonic()
@@ -163,6 +174,8 @@ def pipeline_class(original, timing):
       self._write_dump(raw)
       self._record_h264_unit('ffmpeg', raw, chunks)
       timing['output_mode'] = mode
+      # Pair timestamps with the dequeued picture, not the latest capture.
+      timing['output_marks'] = (frame['capture_mono'], now)
       for index, chunk in enumerate(chunks):
         timing['output_final_chunk'] = index == len(chunks) - 1
         # A slow physical USB write can cross the lease between chunks. Finish

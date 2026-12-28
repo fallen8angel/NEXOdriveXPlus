@@ -1519,7 +1519,7 @@ def _power_mode():
 
 
 def _meminfo():
-  allowed = ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree', 'Cached', 'SReclaimable')
+  allowed = ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree', 'Cached', 'SReclaimable', 'AnonPages')
   result = {}
   for line in _safe_text('/proc/meminfo', 8192).splitlines():
     key, _, value = line.partition(':')
@@ -1593,9 +1593,12 @@ def performance_sample(units, root, interval=.35):
       for key in ('start_assets', 'start_font'):
         if _startup_pair(panel.get(key), stamp):
           hud[key] = panel[key]
-      converted, elapsed = panel.get('start_font_r8'), panel.get('start_font_copy_ms')
-      if type(converted) is int and converted in (0, 1) and type(elapsed) in (int, float) and 0 <= elapsed < 60000:
-        hud.update(start_font_r8=converted, start_font_copy_ms=elapsed)
+      converted, copy_ms = panel.get('start_font_r8'), panel.get('start_font_copy_ms')
+      if type(converted) is int and converted in (0, 1) and type(copy_ms) in (int, float) and 0 <= copy_ms < 60000:
+        hud.update(start_font_r8=converted, start_font_copy_ms=copy_ms)
+        rows = panel.get('start_font_rows')
+        if converted and type(rows) is int and rows in (2048, 4096):
+          hud['start_font_rows'] = rows
       for key in ('start_trim_before_kb', 'start_trim_after_kb', 'start_trim_return', 'start_trim_ms'):
         value = panel.get(key)
         if type(value) in (int, float) and 0 <= value <= 16 << 20:
@@ -1606,11 +1609,13 @@ def performance_sample(units, root, interval=.35):
         hud[key] = value
   control = control_state(root)
   engine = control.get('engine', {})
+  clocks, mode = _gpu_evidence(), _power_mode()
+  # Timestamp the memory sample after any slow hardware or power queries.
   return {'ok': True, 'performance': {
     'schema_version': 1, 'read_only': True,
     'sample_monotonic': round(time.monotonic(), 3), 'interval_s': round(elapsed, 3),
     'cpu_busy_pct': _cpu_usage(cpu_before, cpu_after),
-    'clocks': _gpu_evidence(), 'power_mode': _power_mode(),
+    'clocks': clocks, 'power_mode': mode,
     'memory': _meminfo(), 'processes': processes,
     'server_scheduler_threads': _thread_usage(thread_before, thread_after, elapsed),
     'scheduler_observation_available': bool(thread_after),
@@ -1642,7 +1647,9 @@ def read_performance_history(path=Path('/dev/shm/nexo-jetson/performance-history
               'panel_gap_count', 'panel_gap_delta', 'panel_gap_max_s',
               'encoder_expired_count', 'hud_trace_age_s', 'engine_state',
               'renderer_pid', 'renderer_pss_kb', 'renderer_private_dirty_kb', 'renderer_anonymous_kb',
-              'hud_gap_observed_in_interval')
+              'hud_gap_observed_in_interval', 'anonpages_kb',
+              'hud_anon_kb', 'boot_anon_kb', 'xorg_anon_kb', 'link_anon_kb',
+              'hud_total_rss_kb', 'boot_total_rss_kb', 'xorg_total_rss_kb', 'link_total_rss_kb')
     samples = [{k: row[k] for k in fields if k in row}
                for row in (value.get('samples') or [])[-48:] if isinstance(row, dict)]
     corr = value.get('correlation') or {}

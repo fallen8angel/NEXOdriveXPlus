@@ -1,6 +1,6 @@
 """Lossless single-channel storage for the Jetson HUD's white Korean font atlas.
 
-Keep raylib's original glyphs, metrics, UVs, padding and CPU images. Only the
+Keep raylib's original glyphs, metrics, pixel coordinates, padding and CPU images. Only the
 newly loaded, private GL texture can change, before its first draw.
 """
 import ctypes as ct
@@ -45,15 +45,29 @@ def _integer(query, *args):
   return value.value
 
 
-def _layout(gl, texture, internal, channels):
+def _layout(gl, texture, internal, channels, height):
   return (all(_integer(gl.glGetTextureLevelParameteriv, texture, 0, key) == value
-              for key, value in ((0x1000, WIDTH), (0x1001, HEIGHT), (0x1003, internal)))
+              for key, value in ((0x1000, WIDTH), (0x1001, height), (0x1003, internal)))
           and all(_integer(gl.glGetTextureParameteriv, texture, key) == value
                   for key, value in (*SAMPLER.items(), *zip(SWIZZLE, channels, strict=True)))
           and gl.glGetError() == 0)
 
 
-def _copy_mask(gl, source, dest):
+def _storage_height(font):
+  # All 11,940 FE glyphs must fit, including padding and bilinear sampling.
+  # A power-of-two crop keeps normalized coordinates exact. Preserve the last
+  # four rows for GL_REPEAT at the top edge and raylib's white corner tile.
+  if (getattr(font, 'glyphCount', None) != 11940 or font.glyphPadding != 4
+      or not font.recs or HEIGHT % (2*ROWS)):
+    return HEIGHT
+  for i in range(font.glyphCount):
+    rect = font.recs[i]
+    if not (4 <= rect.y and 0 <= rect.height and rect.y + rect.height + 5 < HEIGHT//2 - 4):
+      return HEIGHT
+  return HEIGHT//2
+
+
+def _copy_mask(gl, source, dest, height):
   import numpy as np  # Already loaded by cluster_renderer.
   # Bounded strips avoid a second 64 MiB host copy. Width is aligned for all
   # legal pack/unpack alignments. Verify every source and destination texel.
@@ -61,11 +75,26 @@ def _copy_mask(gl, source, dest):
   pair = np.empty((count, 2), np.uint8)
   alpha = np.empty(count, np.uint8)
   check = np.empty(count, np.uint8)
-  for y in range(0, HEIGHT, ROWS):
+  # Read the lower half first. Only discard completely transparent rows.
+  # The final strip of the retained half takes the original wrap boundary.
+  tail = None
+  for y in (*range(height, HEIGHT, ROWS), *range(0, height, ROWS)):
     gl.glGetTextureSubImage(source, 0, 0, y, 0, WIDTH, ROWS, 1, RG, UBYTE, pair.nbytes, pair.ctypes.data)
     if gl.glGetError() or pair[:, 0].min() != 255:
       return False
     alpha[:] = pair[:, 1]
+    if y >= height:
+      if y + ROWS == HEIGHT:
+        tail = alpha[-4*WIDTH:].copy()
+        if alpha[:-4*WIDTH].any():
+          return False
+      elif alpha.any():
+        return False
+      continue
+    if tail is not None and y + ROWS == height:
+      if alpha[-4*WIDTH:].any():
+        return False
+      alpha[-4*WIDTH:] = tail
     gl.glTextureSubImage2D(dest, 0, 0, y, WIDTH, ROWS, RED, UBYTE, alpha.ctypes.data)
     gl.glGetTextureSubImage(dest, 0, 0, y, 0, WIDTH, ROWS, 1, RED, UBYTE, count, check.ctypes.data)
     if gl.glGetError() or not np.array_equal(check, alpha):
@@ -84,23 +113,24 @@ def compact(font, rl):
     return False
   if _integer(gl.glGetIntegerv, 0x8069) == old.id:  # GL_TEXTURE_BINDING_2D
     return False
-  if not _layout(gl, old.id, RG8, (RED, RED, RED, GREEN)):
+  if not _layout(gl, old.id, RG8, (RED, RED, RED, GREEN), HEIGHT):
     return False
+  height = _storage_height(font)
   discard = ct.c_uint()
   gl.glCreateTextures(TEXTURE_2D, 1, ct.byref(discard))
   try:
     new = discard.value
     if not new or gl.glGetError():
       return False
-    gl.glTextureStorage2D(new, 1, R8, WIDTH, HEIGHT)
+    gl.glTextureStorage2D(new, 1, R8, WIDTH, height)
     for key, value in (*SAMPLER.items(), *zip(SWIZZLE, (1, 1, 1, RED), strict=True)):
       gl.glTextureParameteri(new, key, value)
-    if not _layout(gl, new, R8, (1, 1, 1, RED)) or not _copy_mask(gl, old.id, new):
+    if not _layout(gl, new, R8, (1, 1, 1, RED), height) or not _copy_mask(gl, old.id, new, height):
       return False
     # Transfer the verified texture to raylib in one assignment. Until here
     # every failure releases only the candidate, preserving the native atlas.
     previous = old.id
-    font.texture = rl.Texture(new, WIDTH, HEIGHT, 1, fmt.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
+    font.texture = rl.Texture(new, WIDTH, height, 1, fmt.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
     discard.value = previous
     return True
   finally:
