@@ -14,7 +14,7 @@ from openpilot.selfdrive.modeld.jetlink import enabled
 from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
 from openpilot.selfdrive.modeld.jetlink.display import CAPABILITY, HUD_LIMIT, DisplayPublisher
 from openpilot.selfdrive.modeld.jetlink.protocol import Msg, VERSION
-from openpilot.tools.jetson.snapshot import received_snapshot
+from openpilot.tools.jetson.snapshot import HUD_INPUT_LEASE_S, received_snapshot
 from openpilot.tools.jetson.state import RUNTIME, SNAPSHOT, atomic_json, decode_json, public_telemetry, read_fresh
 from openpilot.tools.jetson.transport.base import LinkTimeout
 
@@ -104,6 +104,7 @@ class DisplaySession:
     self.last_seq, self.hello = -1, False
     self.last_hud = self.last_hud_seq = None
     self.rx_gap = self.store_ms = None
+    self.store_recoveries = 0
     self.camera_received = self.camera_capture = None
     self.link = {}
     self.source_state = {}
@@ -185,7 +186,19 @@ class DisplaySession:
           self.last_activity = self.clock()
           return
         self.link = {}
-      atomic_json(SNAPSHOT, value)
+      try:
+        atomic_json(SNAPSHOT, value)
+      except FileNotFoundError as error:
+        # A /dev/shm staging file can disappear between write and rename.
+        # Retry this rename failure once, never renew the original frame lease.
+        if (error.filename2 != os.fspath(SNAPSHOT) or not SNAPSHOT.parent.is_dir()
+            or not 0 <= self.clock() - value['updated'] < HUD_INPUT_LEASE_S):
+          raise
+        atomic_json(SNAPSHOT, value)
+        if not 0 <= self.clock() - value['updated'] < HUD_INPUT_LEASE_S:
+          SNAPSHOT.unlink(missing_ok=True)
+          raise
+        self.store_recoveries += 1
       from openpilot.tools.jetson.camera import preview_stamp
       camera = preview_stamp(value)
       if camera is not None:
@@ -249,6 +262,7 @@ class DisplaySession:
                        'hud_link': self.link,
                        'source_revision': self.source_revision, 'host_pid': os.getpid(),
                        'hud_rx_seq': self.last_hud_seq,
+                       'hud_store_recoveries': self.store_recoveries,
                        'hud_clock_reject_seq': self.clock_reject_seq,
                        'hud_clock_reject_count': self.clock_reject_count,
                        'hud_clock_recovery_pending': self.clock_recovery_pending,
@@ -337,6 +351,7 @@ def _host_main():
         log.warning('NCM display session: %s', error)
         interface = getattr(transport, 'interface', '')
         publish('retrying', error=str(error)[:400], error_type=type(error).__name__,
+                error_domain='hud_snapshot_store' if isinstance(error, FileNotFoundError) and error.filename2 == os.fspath(SNAPSHOT) else 'tcp',
                 errno=getattr(error, 'errno', None),
                 usb_link=observe_interface(interface, host=True),
                 close_evidence=close_evidence(transport, error, 'jetson_receiver'))

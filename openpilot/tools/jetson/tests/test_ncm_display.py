@@ -323,6 +323,50 @@ def test_host_receipt_only_advances_after_successful_snapshot_write(session, mon
   assert host.last_hud is None and host.last_hud_seq is None
 
 
+@pytest.mark.parametrize('fault', ['once', 'twice', 'expired', 'late', 'other', 'directory'])
+def test_atomic_hud_publish_lost_staging_file(session, monkeypatch, fault):
+  host, sent = session
+  now = [224.]
+  host.clock, host.last_activity = lambda: now[0], now[0]
+  host.handle(message(Msg.HELLO_REQ, value={'client': {'name': 'nexo-ncm-display'}}))
+  frame = {**snapshot(), 'session': 'a' * 32,
+           'hud_link': {'connection_id': 'b' * 32, 'seq': 2, 'comma_produced_mono': 9.75, 'comma_tx_mono': 10.}}
+  replace = os.replace
+  writes = []
+
+  def lose_stage(src, dst):
+    if dst == display.SNAPSHOT:
+      writes.append(json.loads(src.read_bytes()))
+      if fault == 'other':
+        raise FileNotFoundError(2, 'unrelated file', 'other')
+      if len(writes) == 1 or fault == 'twice':
+        src.unlink()
+        if fault == 'directory':
+          src.parent.rmdir()
+        now[0] += .25 if fault == 'expired' else .01
+      elif fault == 'late':
+        now[0] += .25
+    replace(src, dst)
+
+  monkeypatch.setattr(os, 'replace', lose_stage)
+  if fault != 'once':
+    with pytest.raises(FileNotFoundError):
+      host.handle(message(Msg.HUD, 2, frame))
+    assert len(writes) == (2 if fault in ('twice', 'late') else 1)
+    assert host.last_hud_seq is None and host.last_hud is None
+    assert not display.SNAPSHOT.exists()
+    return
+  host.handle(message(Msg.HUD, 2, frame))
+  assert len(writes) == 2 and writes[0] == writes[1] == json.loads(display.SNAPSHOT.read_bytes())
+  assert writes[1]['updated'] == 223.75
+  host.handle(message(Msg.STATE_REQ, 3))
+  assert sent[-1][2]['hud_rx_seq'] == 2 and sent[-1][2]['hud_store_recoveries'] == 1
+  host.handle(message(Msg.HUD, 4, {**snapshot(), 'session': 'a' * 32}))
+  host.handle(message(Msg.STATE_REQ, 5))
+  assert len(writes) == 3 and sent[-1][2]['hud_rx_seq'] == 4 and sent[-1][2]['hud_store_recoveries'] == 1
+  assert not list(display.RUNTIME.glob('*.tmp'))
+
+
 def test_receipt_age_uses_host_clock_without_comparing_comma_clock(session):
   host, sent = session
   now = [9000.]

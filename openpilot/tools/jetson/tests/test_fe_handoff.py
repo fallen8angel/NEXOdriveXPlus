@@ -13,6 +13,40 @@ from openpilot.tools.jetson.tests.test_fe_study import proof
 from openpilot.tools.nexo_usb import fe_bench, fe_check as check
 
 
+@pytest.mark.parametrize('fault', ['ok', 'other', 'old', 'future', 'stale', 'ports', 'unknown', 'combined', 'legacy'])
+def test_local_hud_gap_only(monkeypatch, capsys, fault):
+  detail = "[Errno 2] file missing: '/dev/shm/nexo-jetson/hud.json.99.tmp' -> '/dev/shm/nexo-jetson/hud.json'"
+  if fault == 'other':
+    detail = detail.replace('hud.json.99.tmp', 'private.txt')
+  host = dict(role='jetson_receiver', monotonic=225. if fault == 'future' else 224.050406944, local_port=5599, peer_port=45100)
+  error = dict(error_type='FileNotFoundError', errno=2, detail=detail, close_evidence=host)
+  gap = dict(jetson_boot_id='old' if fault == 'old' else 'a', jetson_mono=224.10590592, reason='tcp_interrupted', last_transport_error=error)
+  peer = dict(jetson_boot_id='a', jetson_state_mono=227.36, hud_store_recoveries=1, hud_pipeline=dict(input_gap=gap))
+  sender = dict(role='comma_sender', monotonic=244.292, peer_port=5599, local_port=45101 if fault == 'ports' else 45100)
+  record = dict(updated=240. if fault == 'stale' else 249.9, peer=peer, last_transport_error=dict(close_evidence=sender))
+  if fault == 'unknown':
+    gap.clear()
+  if fault == 'legacy':
+    peer.pop('hud_store_recoveries')
+    host.pop('peer_port')
+  monkeypatch.setattr(check, 'time', SimpleNamespace(monotonic=lambda: 250.))
+  monkeypatch.setattr(check, 'status', lambda: record)
+  monkeypatch.setattr(check, 'query_7000', lambda **k: pytest.fail('unexpected network request'))
+  monkeypatch.setattr(sys, 'argv', ['fe_check', '--hud-gap'] + (['--persistent-bulk'] if fault == 'combined' else []))
+  if fault == 'combined':
+    with pytest.raises(SystemExit):
+      check.main()
+    return
+  assert check.main() == int(fault == 'stale')
+  out = capsys.readouterr().out
+  assert '/dev/shm' not in out and 'private.txt' not in out and '45100' not in out
+  assert ('재저장 성공' in out) == (fault not in ('legacy', 'stale'))
+  assert ('55.5 ms' in out) == (fault in ('ok', 'other', 'ports', 'legacy'))
+  assert ('바꾸는 단계에서 실패' in out) == (fault in ('ok', 'ports', 'legacy'))
+  assert ('포트 쌍 일치 True' in out) == (fault in ('ok', 'other'))
+  assert ('포트 쌍 일치 False' in out) == (fault == 'ports')
+
+
 @pytest.mark.parametrize('fault', ['ok', 'trim', 'open'])
 def test_one_trim_after_loading_assets_only(monkeypatch, fault):
   events = []

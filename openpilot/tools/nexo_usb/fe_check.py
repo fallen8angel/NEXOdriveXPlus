@@ -166,6 +166,41 @@ def as_dict(value):
   return value if isinstance(value, dict) else {}
 
 
+def hud_gap_summary(value):
+  """Report retained evidence, never compare device clocks or print error paths."""
+  peer = as_dict(value.get('peer'))
+  recovered = peer.get('hud_store_recoveries')
+  if type(recovered) is int and recovered >= 0:
+    print('현재 HUD 세션의 임시 파일 재저장 성공', recovered, '회')
+  gap = as_dict(as_dict(peer.get('hud_pipeline')).get('input_gap'))
+  entry, now = gap.get('jetson_mono'), peer.get('jetson_state_mono')
+  boot = peer.get('jetson_boot_id')
+  if (not isinstance(boot, str) or not boot or gap.get('jetson_boot_id') != boot or not number(entry)
+      or not number(now) or entry > now or gap.get('reason') != 'tcp_interrupted'):
+    print('현재 Jetson 부팅에서 시점을 확인할 수 있는 마지막 TCP 입력 중단 기록이 없습니다.')
+    return
+  error = as_dict(gap.get('last_transport_error'))
+  host = as_dict(error.get('close_evidence'))
+  close = host.get('monotonic')
+  print('Jetson 입력 대기 시작', round(entry, 4), '초 · Jetson 응답 시점 기준', round(now - entry, 3), '초 전')
+  if not number(close) or close > entry or host.get('role') != 'jetson_receiver':
+    print('대기 전 수신 오류 시각 미확인')
+    return
+  print('Jetson에 저장된 마지막 수신 오류부터 대기까지', round((entry - close) * 1000, 2), 'ms')
+  if error.get('error_type') == 'FileNotFoundError' and error.get('errno') == 2:
+    detail = error.get('detail')
+    if isinstance(detail, str) and re.search(r"'/dev/shm/nexo-jetson/hud\.json\.[0-9]+\.tmp' -> '/dev/shm/nexo-jetson/hud\.json'$", detail):
+      print('Jetson FileNotFoundError(2) · HUD 임시 파일을 hud.json으로 바꾸는 단계에서 실패')
+    else:
+      print('Jetson FileNotFoundError(2) · HUD 임시 파일 교체 오류인지 미확인')
+  sender = as_dict(as_dict(value.get('last_transport_error')).get('close_evidence'))
+  ports = (host.get('local_port'), host.get('peer_port'))
+  if sender.get('role') == 'comma_sender' and all(type(p) is int and 0 < p <= 65535 for p in ports):
+    reverse = (sender.get('peer_port'), sender.get('local_port'))
+    if all(type(p) is int and 0 < p <= 65535 for p in reverse):
+      print('양쪽 마지막 오류의 송수신 포트 쌍 일치', ports == reverse, '· 같은 사건 여부는 미확인')
+
+
 def panel_progress(record, previous):
   """Each completed frame advances time. Only a subset carries vehicle pixels."""
   at, writes, vehicle = record
@@ -256,6 +291,7 @@ def analyze(samples):
   print('마지막 유효 표본의 HUD 수신 확인', last_value.get('hud_rx_confirmed'),
         '표시 전용', as_dict(last_value.get('peer')).get('display_only'), '이 연결의 AI 활성화', last_value.get('inference_enabled'))
   print('관측된 누적값 증가분', counters or '미확인')
+  hud_gap_summary(last_value)
   error = as_dict(last_value.get('last_transport_error'))
   wire = as_dict(error.get('wire_send'))
   if error:
@@ -993,6 +1029,7 @@ def persistent_bulk(before):
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+  parser.add_argument('--hud-gap', action='store_true', help='콤마에 남은 HUD 입력 중단 기록만 조회합니다.')
   parser.add_argument('--remote-fe', action='store_true', help='원격 시동 중 HUD·NCM·RAM 변화와 기존 APT 기록만 읽습니다.')
   parser.add_argument('--remote-profile', action='store_true', help='원격 시동 중 HUD 전송 횟수와 Jetson RAM 기록을 조회합니다.')
   parser.add_argument('--remote-status', action='store_true', help='원격 시동 중 로컬 상태와 Jetson의 기존 성능 기록만 조회합니다.')
@@ -1000,6 +1037,16 @@ def main():
   parser.add_argument('--parked-ai', action='store_true', help='관측 후 7000번 서버의 기존 정차 전용 AI 준비 조회를 요청합니다.')
   parser.add_argument('--persistent-bulk', action='store_true', help='AI 준비 조회 후 양쪽 등록과 부팅을 확인하고 조건 충족 시에만 왕복합니다.')
   args = parser.parse_args()
+  if args.hud_gap:
+    if sum(vars(args).values()) != 1:
+      parser.error('--hud-gap은 단독으로 사용해 주세요.')
+    value = status()
+    updated = value.get('updated')
+    if not number(updated) or not 0 <= time.monotonic() - updated <= 1:
+      print('최근 콤마 HUD 상태가 없어 판정을 생략합니다.')
+      return 1
+    hud_gap_summary(value)
+    return 0
   if args.remote_fe:
     if sum(vars(args).values()) != 1:
       parser.error('--remote-fe는 단독으로 사용해 주세요.')
