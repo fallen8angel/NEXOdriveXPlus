@@ -512,7 +512,7 @@ def service_pairs(pair, *, show_final=False):
       if all(type(v) is int and 0 <= v <= 16 << 20 for v in values):
         result[f'{label} {field}'] = values
         break
-  for name in ('AnonPages', 'Shmem', 'SUnreclaim'):
+  for name in ('AnonPages', 'Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed'):
     values = tuple(r.get(name.lower() + '_kb') for r in pair)
     if all(type(v) is int and 0 <= v <= 16 << 20 for v in values):
       result['시스템 ' + name] = values
@@ -581,15 +581,27 @@ def print_entry(fields, prefix='RAM 미달 전후'):
   print('두 시점의 표본만으로 렌더러 시작 시각이나 RAM 감소 원인을 판단할 수 없습니다.')
 
 
-def boot_detail(pair, end):
+def boot_detail(pair, end, *, crossing=True):
   if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(row, dict) for row in pair):
     return None
   a, b = (row.get('jetson_mono_s') for row in pair)
   high, low = (row.get('memavailable_kb') for row in pair)
   if (not number(a) or not number(b) or not 0 < b-a <= .75 or b > min(90, end)
-      or type(high) is not int or type(low) is not int or not 0 < low < 6656*1024 <= high <= 16 << 20):
+      or type(high) is not int or type(low) is not int or not 0 < low < high <= 16 << 20
+      or (crossing and not low < 6656*1024 <= high)):
     return None
   return a, b, high, low, service_pairs(pair, show_final=True)
+
+
+def boot_peak(peak, pair, side, end):
+  center = boot_detail(pair, end)
+  detail = boot_detail(peak, end, crossing=False)
+  if center and detail:
+    left, right = center[:2]
+    start, stop = detail[:2]
+    if (side == 'before' and right-5 <= start < stop <= left) or (side == 'after' and right <= start < stop <= right+5):
+      return detail
+  return None
 
 
 def history_summary(reply, elapsed):
@@ -659,12 +671,14 @@ def history_summary(reply, elapsed):
     if before is not None and before >= target and stamps[i] - stamps[i-1] <= 10:
       crossing = (stamps[i-1], stamps[i], before, after)
       entry = entry_observations(rows, i)
-  subsequent = None
+  subsequent = combined = None
   if below >= 2:
     deficit = (below, round(stamps[-1] - stamps[-below], 1), round((latest - memory(rows[-below])) / 1024, 1))
     # The trace can still be absent on BOTH sides of the first crossing.
     # Restrict all later observations to the unbroken subthreshold suffix.
     start = len(rows) - below
+    if crossing and stamps[start+1] <= 90 and memory(rows[start+1]) < crossing[3]:
+      combined = (stamps[start+1], crossing[2] - memory(rows[start+1]))
     worst = min(range(start, len(rows)), key=lambda i: memory(rows[i]))
     seen = next((stamps[i] for i in range(start, len(rows))
                  if number(v := rows[i].get('hud_trace_age_s')) and v < 2), None)
@@ -673,7 +687,9 @@ def history_summary(reply, elapsed):
     if drop > 0:
       subsequent.update(interval=(stamps[j-1], stamps[j]), drop_kb=drop, fields=entry_observations(rows, j))
   return dict(samples=len(rows), window=(stamps[0], stamps[-1]), changes=sorted(changes), deficit=deficit, crossing=crossing,
-              subsequent=subsequent,
+              subsequent=subsequent, combined=combined,
+              boot_peaks={side: boot_peak(as_dict(history.get('boot_peaks')).get(side), history.get('boot_pair'), side, stamps[-1])
+                          for side in ('before', 'after')},
               boot_detail=boot_detail(history.get('boot_pair'), stamps[-1]),
               entry=entry, age_bound_s=round(age + elapsed, 2), loads=loads, valid=len(valid),
               min_mib=min(valid)//1024 if valid else None, max_mib=max(valid)//1024 if valid else None,
@@ -711,6 +727,11 @@ def print_history(info):
     a, b, high, low, services = info['boot_detail']
     print(f'부팅 중 별도 관측 {a:.3f}~{b:.3f}초 · 가용 RAM {high/1024:.1f} → {low/1024:.1f}MiB · 감소 원인 미확인')
     print_services(services)
+    for side, label in (('before', '이전'), ('after', '이후')):
+      if peak := info.get('boot_peaks', {}).get(side):
+        a, b, high, low, services = peak
+        print(f'첫 미달 {label} 5초 이내 인접 표본 중 최대 감소 {(high-low)/1024:.1f} MiB · Jetson {a:.3f}~{b:.3f}초')
+        print_services(services)
   if info['available_mib'] is None:
     print('현재 여유 RAM 미확인')
   else:
@@ -722,6 +743,8 @@ def print_history(info):
       start, end, before, after = info['crossing']
       print(f'Jetson 단조 시계 {start:.3f}~{end:.3f}초 · 최근 RAM 미달 진입 전후',
             f'{before/1024:.1f} → {after/1024:.1f} MiB · 감소 {(before-after)/1024:.1f} MiB · 원인 미확인')
+      if combined := info.get('combined'):
+        print(f'미달 진입과 바로 다음 구간을 포함한 총감소량 {combined[1]/1024:.1f} MiB · Jetson {start:.3f}~{combined[0]:.3f}초')
       if info.get('entry'):
         print_entry(info['entry'])
     if info['deficit']:
@@ -834,7 +857,24 @@ def trace_rate(first, last, elapsed):
   return round(seconds, 2), sent, round(sent/seconds, 2), expired, waiting, gaps
 
 
-def trace_events(trace, first=None):
+def expiry_age(event):
+  """FE only. Capture precedes encoded output by wait_ms in the same FIFO record."""
+  wait, left = event.get('wait_ms'), event.get('lease_remaining_s')
+  if (event.get('mode') != 'vehicle' or not number(wait) or wait > 500
+      or type(left) not in (float, int) or not -.5 <= left <= 0):
+    return None
+  # The deployed producer rounds remaining seconds to four decimal places.
+  inferred = 500 - wait - left*1000
+  age, render = event.get('source_age_ms'), event.get('render_ms')
+  if not 0 <= inferred <= 500 or ('source_age_ms' in event and
+                                (not number(age) or age > 500 or abs(age-inferred) > .05011)):
+    return None
+  if 'render_ms' in event and (not number(render) or render > 500):
+    return None
+  return (age if age is not None else inferred), render
+
+
+def trace_events(trace, first=None, *, ages=None):
   """Each kind has a cumulative counter and a suffix retained in the same locked snapshot."""
   events, end = trace.get('events'), trace['updated']
   if trace.get('version') != 2 or not isinstance(events, list) or len(events) > 48:
@@ -872,6 +912,8 @@ def trace_events(trace, first=None):
     else:
       wait = event.get('wait_ms')
       detail = wait if number(wait) and wait <= stamp * 1000 + .1 else None
+      if ages is not None and detail is not None:
+        ages.setdefault(remaining[kind], set()).add((stamp, detail, expiry_age(event)))
     result[kind, remaining[kind]] = (stamp, detail, False)
     remaining[kind] -= 1
 
@@ -920,7 +962,10 @@ def print_boot_modes(info, trace, elapsed):
       return
     mode = event.get('mode')
     if mode in ('vehicle', 'waiting_data'):
-      modes.append((at, '입력' if kind == 'input_mode' else '패널 전송', '차량' if mode == 'vehicle' else '대기'))
+      name = '차량' if mode == 'vehicle' else '대기'
+      if mode == 'waiting_data' and event.get('reason') in ('encoded_vehicle_expired', 'tcp_interrupted'):
+        name += ' · ' + event['reason']
+      modes.append((at, '입력' if kind == 'input_mode' else '패널 전송', name))
   for label, (a, b) in intervals:
     events = [row for row in modes if a + .001 < row[0] < b - .001]
     if events:
@@ -939,8 +984,9 @@ def print_timeline(info, first, last, elapsed):
     return
   records = {}
   intervals = {}
+  ages = {}
   for trace in (first, last):
-    batch = trace_events(trace, first)
+    batch = trace_events(trace, first, ages=ages)
     if batch is None:
       print('HUD 이벤트 형식 또는 시계 세대가 달라 순서를 확인하지 못했습니다.')
       return
@@ -982,6 +1028,12 @@ def print_timeline(info, first, last, elapsed):
     else:
       wait = '' if value is None else f' · 대기 {value:.2f}ms'
       print(f'약 {stamp:.4f}초 · 인코더 만료 #{count}{wait} · {source}')
+      if not summary and len(ages.get(count, ())) == 1:
+        at, delay, evidence = next(iter(ages[count]))
+        if evidence and (at, delay) == (stamp, value):
+          age, render = evidence
+          stage = '' if render is None else f' · 렌더링 {render:.2f}ms'
+          print(f'같은 프레임의 캡처 시점 보정 입력 경과 약 {age:.1f}ms{stage} · 실제 화면 지연 미확인')
   if not records:
     print('시간을 확인할 수 있는 지연·만료 기록이 없습니다.')
   print('최근 최대 12건을 종료 시각순으로 표시합니다. 누락되거나 반올림 경계에 있는 사건의 순서는 미확인입니다.')

@@ -42,7 +42,8 @@ def fe_engine():
   'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
   'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
   'startup_graph_swap', 'startup_graph_after', 'startup_raw_overwrite', 'startup_graph_overwrite',
-  'preload_low', 'preload_low_after',
+  'preload_low', 'preload_low_after', 'postload_low',
+  'startup_raw_input_bit', 'startup_graph_input_bit', 'repeat_input_bit', 'repeat_final_input_bit',
   'startup_raw_registration', 'startup_graph_registration', 'startup_raw_context', 'startup_graph_stream',
 ])
 def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, fault):
@@ -93,6 +94,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', NS(cudart=NS(memcpy_h2d_async=upload)))
 
   warming = True
+  failed_repeat = {'repeat_warmup': 1, 'repeat_final': 6, 'repeat_final_input_bit': 6}.get(fault, 5)
 
   def warm():
     nonlocal warming
@@ -121,7 +123,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     if warming:
       phase = 'graph' if engine.graph_exec is not None else 'raw'
       broken = fault.removeprefix('startup_' + phase + '_')
-      if broken == 'registration':
+      if broken == 'input_bit':
+        items['features_buffer'].host[0, -1, -1] = -0.
+      elif broken == 'registration':
         context.get_tensor_address = lambda n: items[n].device_ptr + 256 * (n == 'features_buffer')
       elif broken == 'context':
         engine.context = NS(**vars(context))
@@ -139,10 +143,12 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     if fault.startswith('repeat_'):
       host = items['outputs'].host
       host.fill(0)
-      if calls.count('run') == {'repeat_warmup': 1, 'repeat_final': 6}.get(fault, 5):
+      if calls.count('run') == failed_repeat:
         if fault == 'repeat_detached':
           return {'outputs': host.copy()}
-        if fault == 'repeat_mode':
+        if fault.endswith('_input_bit'):
+          items['action_t'].host[0, -1] = -0.
+        elif fault == 'repeat_mode':
           engine.graph_exec = object()
         elif fault == 'repeat_ptr':
           items['outputs'].device_ptr += 256
@@ -170,6 +176,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   monitor = dict(samples=1, host_memavailable_min_bytes=floor)
   monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=next(snapshots)))
   monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(monitor))
+  from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
+  monkeypatch.setattr(supervisor, 'available', lambda: floor - 1024 * (fault == 'postload_low'))
   monkeypatch.setattr(fe_gelu, 'require_reserve', lambda: None)
   heap = dict(rss_before_kib=9012, rss_after_kib=3900, available_before_kib=(floor >> 10) - (fault == 'preload_low'),
               available_after_kib=(floor >> 10) - (fault == 'preload_low_after'))
@@ -195,6 +203,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   elif fault in ('preload_low', 'preload_low_after'):
     assert row['failed_phase'] == 'loading' and calls == []
     assert row['preload_heap'] == heap and 'MemoryError' in row['error']
+  elif fault == 'postload_low':
+    assert row['failed_phase'] == 'loading' and calls == ['close']
+    assert row['postload_available_bytes'] == floor - 1024 and 'MemoryError' in row['error']
   elif fault == 'failed_reset':
     assert calls == ['warm', 'close'] and 'sentinel transfer failure' in row['error']
   elif fault.startswith('startup_'):
@@ -202,7 +213,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert engine.run is run and 'ValueError' in row['error'] and 'fe_warm_verified' not in row
   elif fault.startswith('repeat_'):
     assert row['failed_phase'] == 'synthetic_inference' and 'FE benchmark' in row['error']
-    assert calls.count('run') == {'repeat_warmup': 1, 'repeat_final': 6}.get(fault, 5)
+    assert calls.count('run') == failed_repeat
     assert calls[-1] == 'close' and 'fe_benchmark_repeats' not in row
   elif fault.startswith('stale_'):
     assert row['failed_phase'] == 'synthetic_inference' and 'finite' in row['error']

@@ -4,6 +4,8 @@ from __future__ import annotations
 import fcntl
 import threading
 import time
+from collections import deque
+from itertools import pairwise
 
 from openpilot.tools.jetson.hud_memory import boot_processes, service_counters
 from openpilot.tools.jetson.state import RUNTIME, atomic_json
@@ -18,7 +20,8 @@ def boot_point():
   """Read only RAM and fixed service counters between the normal 5 s samples."""
   from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
   stamp = time.monotonic()
-  values = meminfo_bytes(fields=('MemAvailable', 'AnonPages', 'Shmem', 'SUnreclaim'))
+  optional = ('Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed')
+  values = meminfo_bytes(fields=('MemAvailable', 'AnonPages', *optional))
   counters = service_counters()
   counters.update(boot_processes())
   end = time.monotonic()
@@ -29,28 +32,54 @@ def boot_point():
     if type(value) is not int or not 0 < value <= 16 << 30:
       return None
     counters[key.lower() + '_kb'] = value >> 10
-  for key in ('Shmem', 'SUnreclaim'):
+  for key in optional:
     value = values.get(key + '_bytes')
     if type(value) is int and 0 <= value <= 16 << 30:
       counters[key.lower() + '_kb'] = value >> 10
   return dict(jetson_mono_s=round(stamp, 6), **counters)
 
 
-def wait_with_boot_sample(stop, until, pair, previous=None):
-  # Retain at most two observations across the first observed drop below
-  # the FE reserve. Never call the full sampler more often or wait on HUD I/O.
+def boot_peaks(window, pair):
+  """Largest observed adjacent drop on each side of the crossing, excluding it."""
+  peaks = {}
+  if not pair:
+    return peaks
+  left, right = (row['jetson_mono_s'] for row in pair)
+  for a, b in pairwise(window):
+    if not a or not b:
+      continue
+    start, end = a['jetson_mono_s'], b['jetson_mono_s']
+    if not 0 < end-start <= .75:
+      continue
+    if right-5 <= start and end <= left:
+      side = 'before'
+    elif right <= start and end <= right+5:
+      side = 'after'
+    else:
+      continue
+    old = peaks.get(side)
+    drop = a['memavailable_kb'] - b['memavailable_kb']
+    if drop > 0 and (not old or drop > old[0]['memavailable_kb'] - old[1]['memavailable_kb']):
+      peaks[side] = [a, b]
+  return peaks
+
+
+def wait_with_boot_sample(stop, until, pair, previous=None, *, window=None):
+  # Only the passive monitor keeps sampling through the following five seconds.
   while not stop.is_set():
     now = time.monotonic()
     if now >= until:
       break
-    if pair or now >= 90 or until - now < .05:
+    if (pair and (window is None or now > pair[1]['jetson_mono_s']+5)) or now >= 90 or until - now < .05:
       stop.wait(until - now)
       break
     try:
       current = boot_point()
     except Exception:
       current = None  # An unavailable observation must break continuity.
-    if (previous and current and 0 < current['jetson_mono_s'] - previous['jetson_mono_s'] <= .75
+    if window is not None:
+      window.append(current)
+    if (not pair and previous and current and 0 < current['jetson_mono_s'] - previous['jetson_mono_s'] <= .75
         and previous['memavailable_kb'] >= 6656*1024 > current['memavailable_kb']):
       pair = [previous, current]
     previous = current
@@ -173,6 +202,7 @@ class PerformanceHistoryMonitor:
     from openpilot.tools.jetson import manage
     samples = []
     boot_pair = previous = None
+    window = deque(maxlen=24)
     self.stop.wait(2)
     while not self.stop.is_set():
       started = time.monotonic()
@@ -184,8 +214,9 @@ class PerformanceHistoryMonitor:
         samples = (samples + [item])[-MAX_SAMPLES:]
         atomic_json(HISTORY, {'schema_version': 1, 'read_only': True,
                               'updated': time.monotonic(), 'interval_target_s': INTERVAL_S,
-                              'samples': samples, 'correlation': correlate(samples), 'boot_pair': boot_pair})
+                              'samples': samples, 'correlation': correlate(samples), 'boot_pair': boot_pair,
+                              'boot_peaks': boot_peaks(window, boot_pair)})
       except Exception:  # Hardware/status tools must never terminate the passive observer.
         pass
       until = max(time.monotonic() + 1., started + INTERVAL_S)
-      boot_pair, previous = wait_with_boot_sample(self.stop, until, boot_pair, previous)
+      boot_pair, previous = wait_with_boot_sample(self.stop, until, boot_pair, previous, window=window)

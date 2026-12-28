@@ -461,8 +461,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       row['preload_heap'] = fe_gelu.release_unused()
       if not fe_heap_reserved(row['preload_heap']):
         raise MemoryError('FE pre-load reserve below 2 GiB or unknown')
+      from openpilot.tools.jetson.nexo_n16_candidate_supervisor import available
       fe_gelu.require_reserve()
       engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'])
+      # Deserialization, context creation and I/O allocations share Jetson RAM.
+      # Detect a dip here even if the external sampler misses it before close().
+      loaded = row['postload_available_bytes'] = available()
+      if type(loaded) is not int or not 2 << 30 <= loaded <= 16 << 30:
+        raise MemoryError('FE post-load reserve below 2 GiB or unknown')
       if plan.is_symlink() or not plan.is_file() or digest(plan) != row['plan_sha256']:
         raise ValueError('FE plan changed during load')
     else:
@@ -503,17 +509,24 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                 rng.uniform(-2, 2, binding.shape) if not trial['full_model'] else np.zeros(binding.shape))
       feeds[name] = np.asarray(values, dtype=binding.dtype)
     def prepare(index):
-      if index is not None and trial['name'] == fe_gelu.TRIAL:
-        # The timed benchmark checks finiteness after each synchronized run.
-        fe_gelu.reset_gpu_output(engine)
-      for name, value in feeds.items():
-        np.copyto(engine.host_input(name), value)
+      if trial['name'] == fe_gelu.TRIAL:
+        from openpilot.tools.jetson.engine_candidates import load_verified_inputs
+        load_verified_inputs(engine, feeds)
+        if index is not None:
+          fe_gelu.reset_gpu_output(engine)
+      else:
+        for name, value in feeds.items():
+          np.copyto(engine.host_input(name), value)
     prepare(None)  # FE warm runs each reset their own host and device output.
     row['state'] = 'synthetic_inference'
     check_repeat = None
     repeats = 0
     if trial['name'] == fe_gelu.TRIAL:
-      row['warm_mode'] = fe_gelu.checked_warm(engine, verify=verify_buffers)
+      def verify_warm():
+        verify_buffers()
+        fe_gelu.verify_pinned_inputs(engine, feeds)
+
+      row['warm_mode'] = fe_gelu.checked_warm(engine, verify=verify_warm)
       verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
       row['fe_warm_verified'] = True
       # All benchmark calls use exactly the same stimulus as the checked warm run.
@@ -526,8 +539,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         nonlocal repeats
         try:
           verify_pinned()
+          fe_gelu.verify_pinned_inputs(engine, feeds)
         except ValueError as exc:
-          raise ValueError(f'FE benchmark bindings changed at repeat {repeats + 1}') from exc
+          raise ValueError(f'FE benchmark inputs or bindings changed at repeat {repeats + 1}') from exc
         if values['outputs'] is not host or engine.graph_exec is not graph or host.tobytes() != expected:
           raise ValueError(f'FE benchmark output, binding or CUDA graph changed at repeat {repeats + 1}')
         repeats += 1
@@ -536,11 +550,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     timing = benchmark_engine(engine, prepare, {n: tuple(v['shape']) for n, v in expected_io['outputs'].items()},
                               {n: b.dtype for n, b in engine.outputs.items()}, samples=samples, verify=check_repeat)
     if trial['name'] == fe_gelu.TRIAL:
-      feeds.clear()  # The independent replay generates its own inputs.
       fe_gelu.reset_gpu_output(engine)
       values = engine.run()
       validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
       check_repeat(values)
+      feeds.clear()  # The independent replay generates its own inputs.
       if repeats != timing['warmup_runs'] + samples + 1:
         raise ValueError('Incomplete FE benchmark readbacks')
       row['fe_benchmark_repeats'] = repeats

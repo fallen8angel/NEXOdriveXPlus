@@ -372,3 +372,47 @@ def test_renderer_decodes_only_after_claim_and_two_safe_snapshots(case, monkeypa
   finally:
     p.close()
     p.pool.shutdown()
+
+
+def test_bad_gif_skips_unrelated_image_decoders(tmp_path, monkeypatch):
+  path = tmp_path / 'invalid.gif'
+  path.write_bytes(b'broken')
+  original = Image.open
+  calls = []
+
+  def observe(file, **kwargs):
+    calls.append((file, kwargs.get('formats')))
+    return original(file, **kwargs)
+
+  monkeypatch.setattr(Image, 'open', observe)
+  with pytest.raises(OSError):
+    decode(path)
+  assert calls == [(path, ('GIF',))]
+
+
+def test_crossfade_borrows_live_pixels_only_until_return(tmp_path):
+  copies = []
+
+  class LivePixels(bytearray):
+    def __bytes__(self):
+      copies.append(len(self))
+      return bytes(memoryview(self))
+
+  now, s = [0.], snapshot()
+  p = player(tmp_path, now)
+  try:
+    p.compose(FRAME, s, s)
+    ends = p.future.result()[1]
+    now[0] = ends[-1] + .15
+    raw = LivePixels(FRAME[0])
+    result = p.compose((raw, *FRAME[1:]), s, s)
+    assert not copies and raw == FRAME[0]
+    assert isinstance(result[0], bytes)
+    raw.clear()  # The renderer can unload the captured image immediately.
+    expected = Image.blend(p.cached, Image.frombytes('RGBA', FRAME[1:], FRAME[0]), (now[0] - ends[-1]) / .3)
+    assert result == (expected.tobytes(), *FRAME[1:])
+    interleaved = bytearray(len(FRAME[0]) * 2)
+    interleaved[::2] = FRAME[0]
+    assert p.compose((memoryview(interleaved)[::2], *FRAME[1:]), s, s) == result
+  finally:
+    p.close()

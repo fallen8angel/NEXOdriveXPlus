@@ -34,6 +34,31 @@ def timeline():
   return first, last, rows
 
 
+@pytest.mark.parametrize('fault', ['legacy', 'measured', 'mismatch', 'conflict', 'missing', 'invalid', 'wrong_mode'])
+def test_age_at_capture_requires_consistent_same_frame(fault, capsys):
+  first, last, rows = timeline()
+  for sample in (first, last):
+    event = next(e for e in sample['events'] if e['kind'] == 'encoder_expired')
+    event.update(wait_ms=31.89, lease_remaining_s=-.0019)
+    if fault == 'measured':
+      event.update(source_age_ms=470., render_ms=6.1)
+    if fault == 'mismatch':
+      event.update(source_age_ms=470.1)
+    if fault == 'conflict' and sample is first:
+      event.update(lease_remaining_s=-.0002)
+    if fault == 'missing':
+      del event['lease_remaining_s']
+    if fault == 'invalid':
+      event.update(lease_remaining_s=False)
+    if fault == 'wrong_mode':
+      event.update(mode='waiting_data')
+  check.print_timeline(history(rows), first, last, 3.)
+  out = capsys.readouterr().out
+  assert '인코더 만료 #1' in out
+  assert ('보정 입력 경과 약 470.0ms' in out) == (fault in ('legacy', 'measured'))
+  assert ('렌더링 6.10ms' in out) == (fault == 'measured')
+
+
 def test_disjoint_windows_preserve_order_and_duration(capsys):
   first, last, rows = timeline()
   a, b = (check.trace_point(dict(ok=True, trace_age_s=.1, hud_pipeline_trace=t), .2) for t in (first, last))

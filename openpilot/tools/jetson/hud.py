@@ -14,7 +14,7 @@ import sys
 import time
 import types
 
-from openpilot.tools.jetson.snapshot import (SERVICES, PARAMS, MEMORY_PARAMS, read_snapshot,
+from openpilot.tools.jetson.snapshot import (SERVICES, PARAMS, MEMORY_PARAMS, HUD_INPUT_LEASE_S, read_snapshot,
                                              MIN_TRUSTED_WALL_EPOCH, MAX_TRUSTED_WALL_EPOCH)
 from openpilot.tools.jetson.state import RUNTIME, atomic_json, finite, read_fresh
 from openpilot.tools.jetson import hud_events
@@ -281,13 +281,19 @@ class RemoteSubMaster:
 
   def update(self, timeout=0):
     self.updated = dict.fromkeys(self.services, False)
+    started = time.monotonic()
     value = read_snapshot()
     # The live scene's SubMaster consumes this snapshot before rendering.
     # A fresher snapshot arriving during scene preparation cannot renew it.
     if 'carState' in self.services and 'radarState' in self.services:
       global _vehicle_source, _scene_snapshot
-      if (value is None and self.last_received is not None and self.gap_after != self.last_received
-          and 0 <= time.monotonic() - self.last_received[1] <= .65):
+      # In the final 10 Hz interval, a params/panel cache hit may hide a
+      # replacement already written by the receiver. Recheck once, before
+      # decoding any service. No polling or renewal of an existing picture.
+      if value is not None and started - value['updated'] >= HUD_INPUT_LEASE_S - .1:
+        value = read_snapshot(refresh_after=started)
+      elif (value is None and self.last_received is not None and self.gap_after != self.last_received
+            and 0 <= time.monotonic() - self.last_received[1] <= .65):
         # Give a replacement one receive interval before rendering the waiting screen.
         # Only the normal fresh snapshot reader can supply the next scene.
         self.gap_after = self.last_received

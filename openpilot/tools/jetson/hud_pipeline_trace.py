@@ -105,13 +105,14 @@ class HudPipelineTrace:
         self._mode, self._reason = mode, reason
         self._event(now, 'input_mode', mode=mode, reason=reason or '', source_age_s=age_s)
 
-  def encoded(self, *, expired, mode, lease_remaining_s=None, wait_ms=None, now=None):
+  def encoded(self, *, expired, mode, lease_remaining_s=None, wait_ms=None, source_age_ms=None, render_ms=None, now=None):
     now = time.monotonic() if now is None else now
     with self._lock:
       if expired:
         self._encoder_expired_count += 1
         self._last_encoder_expired = now
-        self._event(now, 'encoder_expired', mode=mode, lease_remaining_s=lease_remaining_s, wait_ms=wait_ms)
+        self._event(now, 'encoder_expired', mode=mode, lease_remaining_s=lease_remaining_s, wait_ms=wait_ms,
+                    source_age_ms=source_age_ms, render_ms=render_ms)
       else:
         self._encoder_sent_count += 1
         self._last_encoded = now

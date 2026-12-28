@@ -47,19 +47,25 @@ def test_worker_reserve_independent_of_watchdog(fault):
     assert report['reason'] == 'RAM_FLOOR' and 'output_sha256' not in report
 
 
-@pytest.mark.parametrize('fault', ['none', 'below', 'missing', 'boolean', 'final', 'heap', 'supervisor', 'preload', 'missing_preload'])
+@pytest.mark.parametrize('fault', ['none', 'below', 'missing', 'boolean', 'final', 'heap', 'supervisor', 'preload', 'missing_preload',
+                                   'missing_postload', 'postload'])
 def test_terminal_rechecks_reserve(fault, capsys):
   report = dict(study.verdict(proof()), phase='complete', driving_approved=False, production_cache_published=False,
                 model_verified=True, display_only=True, reverse_offroad=True, missing=[], ram_mib=6656, required_mib=6656,
                 min_ram_mib=2048, build_min_mib=2048, free_mib=4096, required_free_mib=4096)
   if fault == 'none':
     fe_bench.summarize(report, True)
-    assert '합성 입력 시험 통과' in capsys.readouterr().out
+    text = capsys.readouterr().out
+    assert '합성 입력 시험 통과' in text and '임시 엔진 로드 직후 여유 RAM 2048 MiB' in text
     return
   if fault == 'missing':
     del report['build_min_mib']
   elif fault == 'missing_preload':
     del report['heap']['preload']
+  elif fault == 'missing_postload':
+    del report['postload_ram_mib']
+  elif fault == 'postload':
+    report['postload_ram_mib'] = 2047
   elif fault in ('heap', 'preload'):
     report['heap']['cpu' if fault == 'heap' else 'preload']['available_after_kib'] = (2 << 20) - 1
   elif fault == 'final':

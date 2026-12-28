@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'e527b77611a53280138903a2a92c69c0b5f2fdbf30df5861b7ecd01c1dd0ef97'
+PAYLOAD_SHA = 'ef333a3f06a8670ca776e4bf67eea0214d8d870ff39e7ad92999634c9e76082e'
 
 
 class Stop(RuntimeError):
@@ -660,7 +660,7 @@ def summarize(reply, run, *, paced=False):
   if run:
     memory_ok = (reserved == len(stages) and reply.get('memory_profile_verified') is True
                  and all(type(reply.get(k)) is int and 2048 <= reply[k] <= 16384
-                         for k in ('min_ram_mib', 'build_min_mib', 'final_ram_mib')))
+                         for k in ('min_ram_mib', 'build_min_mib', 'postload_ram_mib', 'final_ram_mib')))
     peak = reply.get('cpu_peak_kib')
     if type(peak) is int and 0 < peak <= 16 << 20:
       print(f'변환·CPU 비교 프로세스의 최대 RSS {peak / 1024:.1f} MiB')
@@ -678,6 +678,8 @@ def summarize(reply, run, *, paced=False):
       print('빌드 중 최소 여유 RAM', reply['sampled_build_min_mib'], 'MiB · 일부 표본만 확인')
     if type(reply.get('parser_cache_advised')) is bool:
       print('임시 ONNX 페이지 캐시 반환 요청 수락', reply['parser_cache_advised'], '· 실제 회수량은 미확인입니다.')
+    if type(reply.get('postload_ram_mib')) is int:
+      print('임시 엔진 로드 직후 여유 RAM', reply['postload_ram_mib'], 'MiB')
     if type(reply.get('final_ram_mib')) is int:
       print('엔진 정리 후 여유 RAM', reply['final_ram_mib'], 'MiB')
     if 'reason' not in reply and not memory_ok:

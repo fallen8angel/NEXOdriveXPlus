@@ -1657,19 +1657,19 @@ def read_performance_history(path=Path('/dev/shm/nexo-jetson/performance-history
                for row in (value.get('samples') or [])[-48:] if isinstance(row, dict)]
     # Optional boot samples are independent of the main timeline and cannot
     # contribute to the admission streak. Expose only bounded numeric fields.
-    pair = value.get('boot_pair')
-    boot_pair = None
-    if isinstance(pair, list) and len(pair) == 2 and all(isinstance(row, dict) for row in pair):
-      boot_pair = [{k: v for k, v in row.items()
-                    if k in fields and (k.endswith('_kb') or k == 'jetson_mono_s')
-                    and type(v) in (int, float) and 0 <= v <= 16 << 20} for row in pair]
-      for item, row in zip(boot_pair, pair, strict=True):
-        item.update(role_values(row))
+    boot_fields = ('cmafree_kb', 'nvmapmemused_kb', 'jetson_mono_s', *(k for k in fields if k.endswith('_kb')))
+    def clean_pair(pair):
+      if isinstance(pair, list) and len(pair) == 2 and all(isinstance(row, dict) for row in pair):
+        return [{**{k: v for k, v in row.items() if k in boot_fields and type(v) in (int, float) and 0 <= v <= 16 << 20},
+                 **role_values(row)} for row in pair]
+      return None
+    peaks = value.get('boot_peaks')
+    boot_peaks = {k: clean_pair(peaks.get(k)) for k in ('before', 'after')} if isinstance(peaks, dict) else {}
     corr = value.get('correlation') or {}
     return {'ok': True, 'history': {'available': True,
             'fresh': delta is not None and 0 <= delta < 20,
             'age_s': round(delta, 2) if delta is not None else None,
-            'read_only': True, 'samples': samples, 'boot_pair': boot_pair,
+            'read_only': True, 'samples': samples, 'boot_pair': clean_pair(value.get('boot_pair')), 'boot_peaks': boot_peaks,
             'correlation': {k: corr[k] for k in ('gap_samples', 'gap_with_high_cpu',
               'gap_with_scheduler_wait', 'causation_proven', 'note') if k in corr},
             'note': '젯슨 로컬 시계의 기록이며 콤마4 시간과 직접 비교할 수 없습니다.'}}

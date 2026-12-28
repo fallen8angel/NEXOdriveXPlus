@@ -10,14 +10,14 @@ from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 
 @pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached', 'device', 'device_tail', 'device_hidden',
-                                   'new_graph', 'stream', 'binding', 'ptr', 'input', 'context', 'registration'])
+                                   'new_graph', 'stream', 'binding', 'ptr', 'input', 'context', 'registration', 'input_bit'])
 @pytest.mark.parametrize('stage', ['first', 'raw', 'repeat'])
 def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault):
   # A stale zero is bit-identical to the expected value. Check the final repeat
   # too, where a later frame cannot reveal a missing host transfer.
   data = np.zeros((1, 2576), np.float16)
   device = np.zeros_like(data)
-  source = np.ones((1, 1), np.float16)
+  source = np.array([[1., 0.]], np.float16)
   target = np.empty_like(source)
   groups = ['static'] * 8 + ['recurrent'] * 140
   baseline = (dict(sha256=MODEL_SHA), SimpleNamespace(sha256=MODEL_SHA), {},
@@ -52,6 +52,8 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
       engine.outputs['outputs'] = SimpleNamespace(**vars(output))
     elif failure == 'ptr':
       output.device_ptr += 256
+    elif failure == 'input_bit':
+      target[0, -1] = -0.
     elif failure == 'input':
       engine.host_input = lambda name: target.copy()
     elif failure == 'context':
@@ -90,10 +92,23 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
     assert calls[-1] == stage
 
 
-@pytest.mark.parametrize('swap', ['between', 'final'])
+@pytest.mark.parametrize('fault', ['alias', 'dtype', 'strided', 'shape'])
+def test_pinned_input_audit_requires_independent_dense_fe_arrays(fault):
+  source = np.zeros((2, 2), np.float16)
+  target = {'alias': source.view(), 'dtype': source.copy().view(np.uint16),
+            'strided': source.copy().T, 'shape': source.copy().reshape(1, 4)}[fault]
+  engine = SimpleNamespace(inputs={'img': SimpleNamespace(host=target)})
+  with pytest.raises(ValueError, match='pinned'):
+    fe.verify_pinned_inputs(engine, {'img': source})
+
+
+@pytest.mark.parametrize('swap', ['between', 'final', 'last_input'])
 def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
   host = np.zeros((1, 2576), np.float16)
   output = SimpleNamespace(host=host, host_ptr=host.ctypes.data, device_ptr=1, nbytes=host.nbytes)
+  target = np.zeros((1, 1), np.float16)
+  feeds = {'img': target.copy()}
+  image = SimpleNamespace(host=target, host_ptr=target.ctypes.data, device_ptr=2, nbytes=target.nbytes)
   calls = 0
   now = 1
 
@@ -106,12 +121,15 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
     calls += 1
     now += 1_000_000
     if calls == 9001:
-      engine.graph_exec = object()
+      if swap == 'last_input':
+        target[0, 0] = -0.
+      else:
+        engine.graph_exec = object()
     host.fill(0)
     return {'outputs': host}
 
-  engine = SimpleNamespace(inputs={}, outputs={'outputs': output}, stream=7, graph_exec=object(), run=run,
-                           context=SimpleNamespace(get_tensor_address=lambda name: 1))
+  engine = SimpleNamespace(inputs={'img': image}, outputs={'outputs': output}, stream=7, graph_exec=object(), run=run,
+                           host_input=lambda name: target, context=SimpleNamespace(get_tensor_address=lambda name: 1 if name == 'outputs' else 2))
   replay, _ = fe.pinned_replay(engine)
   if swap == 'between':
     output.host_ptr += 256
@@ -121,7 +139,7 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
 
   def sequence(contract, spec, step, *, original):
     for group in groups:
-      step(group, {})
+      step(group, feeds)
 
   monkeypatch.setattr(fe, '_sequence', sequence)
   monkeypatch.setattr(fe, 'reset_gpu_output', lambda e: host)

@@ -137,8 +137,10 @@ def verdict(result, *, paced=False):
   low = fe_build_minimum(row)
   final = row.get('memory_after')
   remaining = final.get('MemAvailable_bytes') if isinstance(final, dict) else None
+  loaded = row.get('postload_available_bytes')
   cpu_reserved = fe_cpu_reserved(memory)
   reserved = (low is not None and low >= 2 << 30 and type(remaining) is int and 2 << 30 <= remaining <= 16 << 30
+              and type(loaded) is int and 2 << 30 <= loaded <= 16 << 30
               and cpu_reserved and fe_heap_reserved(memory.get('parser')) and fe_heap_reserved(memory.get('preload')))
   bounded = (reserved and row.get('parser_link_released') is True
              and type(row.get('workspace_bytes')) is int and row['workspace_bytes'] == 256 << 20
@@ -189,6 +191,8 @@ def verdict(result, *, paced=False):
       observed = stats.get('host_memavailable_min_bytes')
       if type(observed) is int and 0 <= observed <= 16 << 30:
         answer['sampled_build_min_mib'] = observed >> 20
+  if type(loaded) is int and 0 <= loaded <= 16 << 30:
+    answer['postload_ram_mib'] = loaded >> 20
   if type(remaining) is int and 0 <= remaining <= 16 << 30:
     answer['final_ram_mib'] = remaining >> 20
   for target, report in (('cpu', cpu), ('gpu', gpu)):
@@ -230,7 +234,7 @@ def verdict(result, *, paced=False):
     if not fe.paced_passed(record) and (checked or record is not None):
       return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if not checked:
-    low_observed = any(answer.get(key, 2048) < 2048 for key in ('build_min_mib', 'sampled_build_min_mib', 'final_ram_mib'))
+    low_observed = any(answer.get(key, 2048) < 2048 for key in ('build_min_mib', 'sampled_build_min_mib', 'postload_ram_mib', 'final_ram_mib'))
     answer['reason'] = ('ENGINE_CLEANUP' if 'cleanup_error' in row else 'TRT_OR_MODEL_PREPARE' if cpu is None
                         else 'CPU_PARITY' if not answer['cpu_passed'] else
                         'RAM_FLOOR' if low_observed or not cpu_reserved or (gpu is not None and not reserved) else

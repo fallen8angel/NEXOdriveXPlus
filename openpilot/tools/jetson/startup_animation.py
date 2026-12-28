@@ -1,7 +1,6 @@
 """Bounded HUD decoration in the existing RGBA/encoder/USB session."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from io import BytesIO
 from pathlib import Path
 import sqlite3
 import time
@@ -17,7 +16,9 @@ def decode(path=ASSET):
   from PIL import Image
   if path.stat().st_size > 2 * 1024 * 1024:
     raise ValueError('startup asset exceeds byte budget')
-  with Image.open(BytesIO(path.read_bytes())) as source:
+  # Stream the local asset. A corrupt GIF must not load every Pillow decoder
+  # into the long-lived HUD process while probing unrelated image formats.
+  with Image.open(path, formats=('GIF',)) as source:
     if (source.format != 'GIF' or source.width * source.height > 1024 * 576 or not 1 < source.n_frames <= 60
         or source.width * source.height * source.n_frames * 4 > 16 * 1024 * 1024):
       raise ValueError('startup asset exceeds frame budget')
@@ -157,9 +158,13 @@ class StartupAnimation:
         self.cached, self.cached_key = layer, key
       layer = self.cached
       if elapsed >= ends[-1]:
-        # The normal live P frame has already rendered underneath every tick.
-        layer = Image.blend(layer, Image.frombytes('RGBA', (width, height), bytes(raw)),
-                            min(1., (elapsed - ends[-1]) / FADE_S))
+        # Borrow the live P frame only during blend. The renderer owns its
+        # contiguous RGBA buffer until capture exits. Never cache this view.
+        try:
+          live = Image.frombuffer('RGBA', (width, height), raw, 'raw', 'RGBA', 0, 1)
+        except (BufferError, TypeError):  # Non-contiguous input or unsupported binding.
+          live = Image.frombytes('RGBA', (width, height), bytes(raw))
+        layer = Image.blend(layer, live, min(1., (elapsed - ends[-1]) / FADE_S))
       return layer.tobytes(), width, height
     except Exception as error:
       self.finished = True

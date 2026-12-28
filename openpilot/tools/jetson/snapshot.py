@@ -60,10 +60,13 @@ class CachedSnapshotReader:
     self.next_read = 0.
     self.last_read = None
 
-  def read(self):
+  def read(self, *, refresh_after=None):
+    # A scene may require a read since its start. Reuse a read already
+    # performed for this scene or by a concurrent reader under the same lock.
     with self.lock:
       now = time.monotonic()
-      if self.last_read is None or now < self.last_read or now >= self.next_read:
+      if (self.last_read is None or now < self.last_read or now >= self.next_read
+          or (refresh_after is not None and self.last_read < refresh_after)):
         value = read_fresh(SNAPSHOT, HUD_INPUT_LEASE_S, limit=MAX_SNAPSHOT + 1024)
         try:
           value = validate_snapshot(value) if value is not None else None
@@ -85,8 +88,8 @@ class CachedSnapshotReader:
 _SNAPSHOT_READER = CachedSnapshotReader()
 
 
-def read_snapshot():
-  return _SNAPSHOT_READER.read()
+def read_snapshot(*, refresh_after=None):
+  return _SNAPSHOT_READER.read(refresh_after=refresh_after)
 
 
 def received_snapshot(value, ncm_session):
@@ -297,7 +300,7 @@ class SnapshotBuilder:
   def packet(self, cameras=None):
     from openpilot.cereal import log
     now = time.monotonic()
-    wall_time = time.time()
+    wall_time = time.time()  # noqa: TID251 - Comma Unix epoch for the HUD clock only, never for expiry
     self.sm.update(0)
     for name in SERVICES:
       if self.sm.updated[name]:

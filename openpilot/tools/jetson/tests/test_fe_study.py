@@ -89,7 +89,7 @@ def proof():
              memory_after=dict(MemAvailable_bytes=4 << 30),
              state='fe_replay_passed', sha256=study.fe_gelu.CANDIDATE, plan_sha256='f'*64,
              workspace_bytes=256<<20, parser_link_released=True, fe_bindings_verified=True, fe_warm_verified=True,
-             preload_heap=mark.copy(), cuda_graph_active=True,
+             preload_heap=mark.copy(), postload_available_bytes=2 << 30, cuda_graph_active=True,
              fe_benchmark_repeats=24, warmup_runs=3, measured_runs=20,
              gpu_replay=dict(verified), production_cache_published=False, vehicle_approved=False)
   cpu = {k: v for k, v in evidence().items() if k not in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay')}
@@ -119,6 +119,19 @@ def test_verdict_keeps_cpu_and_consistent_gpu_paths_separate(fault):
   report = study.verdict(result)
   assert report['gpu_bit_exact'] is (fault == 'fallback')
   assert report['synthetic_passed'] is (fault == 'fallback')
+
+
+@pytest.mark.parametrize('remaining', [None, (2 << 30) - 1024, True, 2.0 * (1 << 30), (16 << 30) + 1024])
+def test_verdict_rejects_missed_or_low_postload_sample(remaining):
+  result = proof()
+  row = result['trials'][0]
+  if remaining is None:
+    del row['postload_available_bytes']
+  else:
+    row['postload_available_bytes'] = remaining
+  report = study.verdict(result)
+  assert not report['gpu_bit_exact'] and not report['synthetic_passed']
+  assert not report['memory_profile_verified'] and report['reason'] == 'RAM_FLOOR'
 
 
 @pytest.mark.parametrize('flag', [None, False, 1])

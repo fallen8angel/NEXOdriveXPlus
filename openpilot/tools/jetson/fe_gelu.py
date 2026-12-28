@@ -425,6 +425,16 @@ def binding_guard(engine):
   return verify
 
 
+def verify_pinned_inputs(engine, feeds):
+  """Check synchronized host inputs before a subsequent copy can hide changed bits."""
+  import numpy as np
+  for name, value in feeds.items():
+    host = engine.inputs[name].host
+    if (host.dtype != np.float16 or value.dtype != np.float16 or not host.flags.c_contiguous
+        or np.shares_memory(host, value) or not np.array_equal(host.view(np.uint16), value.view(np.uint16))):
+      raise ValueError(f'FE pinned input changed during inference: {name}')
+
+
 def pinned_replay(engine, *, verify_buffers=None):
   """Bind both FE replay phases to the buffers used for Jetlink graph capture."""
   from openpilot.tools.jetson.engine_candidates import load_verified_inputs
@@ -442,6 +452,7 @@ def pinned_replay(engine, *, verify_buffers=None):
     load_verified_inputs(engine, feeds)
     value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run)
     verify()  # Include the last repeat and the last paced frame.
+    verify_pinned_inputs(engine, feeds)
     return value
 
   return run, verify

@@ -8,6 +8,7 @@ import threading
 import time
 
 from openpilot.tools.jetson.hud_pipeline_trace import HUD_TRACE
+from openpilot.tools.jetson.snapshot import HUD_INPUT_LEASE_S
 
 
 # The renderer runs hud.py via -m. Own the cache here so priming and capture
@@ -136,7 +137,7 @@ def pipeline_class(original, timing):
 
     def submit_rgba(self, rgba, width, height):
       self.check_error()
-      frame = {key: timing.get(key) for key in ('capture_mono', 'display_mode', 'frame_expires_mono')}
+      frame = {key: timing.get(key) for key in ('capture_mono', 'display_mode', 'frame_expires_mono', 'render_ms')}
       frame['reason'] = (timing.get('input_gap') or {}).get('reason') if frame['display_mode'] == 'waiting_data' else None
       layout = (width, height, timing.get('portrait_upload', False), timing.get('flip_x', False))
       prime = layout != self._layout and frame.get('display_mode') == 'vehicle'
@@ -197,8 +198,11 @@ def pipeline_class(original, timing):
       if expired:
         self.hud_expired_frames += 1
         timing['encoded_expired_frames'] = self.hud_expired_frames
-        HUD_TRACE.encoded(expired=True, mode=frame.get('display_mode', 'unknown'),
-                          lease_remaining_s=expires - now, wait_ms=timing['encoder_wait_ms'])
+        # Same FIFO picture: age at capture uses the receiver's corrected
+        # timestamp (an upper bound with the NCM clock floor), not a fresh read.
+        HUD_TRACE.encoded(expired=True, mode=mode, now=now, lease_remaining_s=expires - now,
+                          source_age_ms=(frame['capture_mono'] - expires + HUD_INPUT_LEASE_S) * 1000,
+                          render_ms=frame['render_ms'], wait_ms=timing['encoder_wait_ms'])
         # GOP=1 + repeat-headers: this independent neutral IDR has the same
         # dimensions/orientation and contains no vehicle or camera pixels.
         raw, mode = self._safe_idr, 'waiting_data'
