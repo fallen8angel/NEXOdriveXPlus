@@ -244,14 +244,26 @@ def recurrent_buffers(spec, *, original):
 def reference(source):
   """Close ORT before the second session or TRT. Keep 762,496 output bytes, no images."""
   import numpy as np
-  from jetlink.spec import spec_from_onnx
+  from jetlink.onnx_meta import OnnxMeta
+  from jetlink.spec import sha256_file, spec_from_meta
   from openpilot.tools.jetson import model_accuracy as accuracy
   from openpilot.tools.jetson.onnx_contract import inspect_model, validate_outputs
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   contract = inspect_model(source, MODEL_SHA)
-  spec = spec_from_onnx(str(source), frame_skip=4)
-  if spec.sha256 != MODEL_SHA:
+  # Use Jetlink's metadata entry point with the verified original interface.
+  # Keep its independent file hash without a second full ONNX parser/allocator.
+  digest, size = sha256_file(str(source))
+  if digest != MODEL_SHA or size != contract['nbytes']:
+    raise ValueError('FE source changed during contract inspection')
+  meta = OnnxMeta(inputs={v['name']: tuple(v['shape']) for v in contract['inputs']},
+                  outputs={v['name']: tuple(v['shape']) for v in contract['outputs']},
+                  props=contract['metadata'])
+  spec = spec_from_meta(meta, digest, size, frame_skip=4)
+  if spec.sha256 != MODEL_SHA or spec.nbytes != size:
     raise ValueError('Unexpected FE queue specification')
+  require_reserve()
+  release_unused()
+  require_reserve()
   outputs = []
   with closing(accuracy.CPUReference(source, threads=1, bounded_memory=True)) as original:
     def step(group, inputs):
@@ -375,12 +387,40 @@ def checked_warm(engine):
   return mode
 
 
-def gpu_check(trial, engine, *, baseline=None):
+def pinned_replay(engine):
+  """Bind both FE replay phases to the buffers used for Jetlink graph capture."""
   from openpilot.tools.jetson.engine_candidates import load_verified_inputs
+  if not hasattr(engine, 'outputs') or set(engine.outputs) != {'outputs'}:
+    raise ValueError('Missing FE pinned bindings')
+  graph, stream = engine.graph_exec, engine.stream
+  # Retain references, not copies of images. Comparing only graph availability
+  # or comparing two aliases of the same mutable Binding misses replacements.
+  buffers = [(name, b, b.host, b.host_ptr, b.device_ptr, b.nbytes)
+             for side in (engine.inputs, engine.outputs) for name, b in side.items()]
 
-  def run(feeds):
+  def verify():
+    if engine.graph_exec is not graph or engine.stream != stream or len(engine.inputs) != len(buffers) - 1 or len(engine.outputs) != 1:
+      raise ValueError('FE pinned replay graph, stream or binding count changed')
+    for name, binding, host, ptr, device, size in buffers:
+      is_input = name != 'outputs'
+      current = (engine.inputs if is_input else engine.outputs).get(name)
+      if (current is not binding or current.host is not host or current.host_ptr != ptr or host.ctypes.data != ptr
+          or current.device_ptr != device or current.nbytes != size or host.nbytes != size
+          or (is_input and engine.host_input(name) is not host)):
+        raise ValueError('FE pinned replay binding changed')
+
+  def run(feeds, *, raw=False):
+    verify()
     load_verified_inputs(engine, feeds)
-    return gpu_snapshot(engine, engine.run)
+    value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run)
+    verify()  # Include the last repeat and the last paced frame.
+    return value
+
+  return run, verify
+
+
+def gpu_check(trial, engine, *, baseline=None, replay=None):
+  run = replay if replay is not None else pinned_replay(engine)[0]
 
   def audit(report, feeds, actual):
     # Account for only the first, synchronized inference in candidate_call_ms.
@@ -388,9 +428,8 @@ def gpu_check(trial, engine, *, baseline=None):
     captured = engine.graph_exec is not None
     if report.setdefault('cuda_graph_captured', captured) != captured:
       raise ValueError('GPU replay mode changed')
-    for group, runner in (('raw_vs_replay', engine.run_without_graph), ('repeat_vs_replay', engine.run)):
-      load_verified_inputs(engine, feeds)
-      record(report, group, gpu_snapshot(engine, runner), actual)
+    for group, raw in (('raw_vs_replay', True), ('repeat_vs_replay', False)):
+      record(report, group, run(feeds, raw=raw), actual)
 
   report = compare(baseline, run, audit=audit)
   report['bit_exact'] &= all(report[name]['different_values'] == 0 for name in ('raw_vs_replay', 'repeat_vs_replay'))

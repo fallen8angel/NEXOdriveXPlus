@@ -1,14 +1,77 @@
 """Single-graph export must retain the FE file, interface and numerical checks."""
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
+import weakref
 
 import onnx
 import pytest
 
-from openpilot.tools.jetson import fe_gelu, onnx_inputs, prepare_engine
+from openpilot.tools.jetson import fe_gelu, onnx_contract, onnx_inputs, prepare_engine
 from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 MODEL = Path(__file__).resolve().parents[4] / prepare_engine.MODEL
+
+
+def test_contract_checks_same_bytes_after_releasing_graph(tmp_path, monkeypatch):
+  # The checker accepts the original bytes. Passing a ModelProto triggers
+  # another full serialization while the graph and its weights are live.
+  vi = onnx.helper.make_tensor_value_info
+  graph = onnx.helper.make_graph([onnx.helper.make_node('Identity', ['x'], ['y'])], 'test',
+                                 [vi('x', onnx.TensorProto.FLOAT16, [1])], [vi('y', onnx.TensorProto.FLOAT16, [1])])
+  path = tmp_path / 'model.onnx'
+  raw = onnx.helper.make_model(graph).SerializeToString()
+  path.write_bytes(raw)
+  read, check = onnx.load_model_from_string, onnx.checker.check_model
+  parsed, checked = [], []
+
+  class GraphOwner:
+    def __init__(self, model):
+      self.graph, self.metadata_props = model.graph, model.metadata_props
+
+  def observe_load(data):
+    owner = GraphOwner(read(data))
+    parsed.append((weakref.ref(owner), data))
+    path.write_bytes(b'changed after the digest check')
+    return owner
+
+  def observe_check(data, *, full_check):
+    assert len(parsed) == 1 and parsed[0][0]() is None
+    assert data is parsed[0][1] and data == raw and full_check is True
+    checked.append(True)
+    check(data, full_check=full_check)
+
+  monkeypatch.setattr(onnx, 'load_model_from_string', observe_load)
+  monkeypatch.setattr(onnx.checker, 'check_model', observe_check)
+  sha = hashlib.sha256(raw).hexdigest()
+  contract = onnx_contract.inspect_model(path, sha)
+  assert checked == [True] and contract['nbytes'] == len(raw) and contract['sha256'] == sha
+  assert contract['outputs'] == [{'name': 'y', 'dtype': 'FLOAT16', 'shape': [1]}]
+  with pytest.raises(ValueError, match='SHA-256 mismatch'):
+    onnx_contract.inspect_model(path, sha)
+
+
+def test_reference_reuses_contract_with_vendor_spec_and_independent_digest(monkeypatch):
+  vendor = pytest.importorskip('jetlink.spec')
+  from openpilot.tools.jetson import model_accuracy
+
+  expected = vendor.spec_from_onnx(str(MODEL), frame_skip=4)
+  calls = []
+  monkeypatch.setattr(vendor, 'parse_file', lambda *_: pytest.fail('duplicate model parse'))
+  monkeypatch.setattr(fe_gelu, 'require_reserve', lambda: calls.append('reserve'))
+  monkeypatch.setattr(fe_gelu, 'release_unused', lambda: calls.append('release'))
+  monkeypatch.setattr(fe_gelu, '_sequence', lambda *a, **kw: None)
+  monkeypatch.setattr(model_accuracy, 'CPUReference',
+                      lambda *a, **kw: SimpleNamespace(evidence={}, close=lambda: calls.append('close')))
+  contract, spec, _, _ = fe_gelu.reference(MODEL)
+  assert spec.to_dict() == expected.to_dict()
+  assert calls == ['reserve', 'release', 'reserve', 'close']
+  monkeypatch.setattr(onnx_contract, 'inspect_model', lambda *a: contract)
+  for bad in (('0' * 64, expected.nbytes), (MODEL_SHA, expected.nbytes - 1)):
+    monkeypatch.setattr(vendor, 'sha256_file', lambda _, answer=bad: answer)
+    with pytest.raises(ValueError, match='changed during contract'):
+      fe_gelu.reference(MODEL)
+  assert calls.count('close') == 1
 
 
 def test_export_checks_files_and_compares_only_image_prefixes(tmp_path, monkeypatch):

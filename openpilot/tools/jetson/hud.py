@@ -599,6 +599,15 @@ def observe_font(load, rl=None):
     nonlocal measured
     if measured:
       return load(*args, **kwargs)
+    if (rl is not None and len(args) == 1 and getattr(args[0], '_owns_font', False) is True
+        and getattr(sys.modules.get('raylib'), '__version__', None) == '5.5.0.4'):
+      # Before the larger Korean atlas is allocated. Never touch a shared
+      # fallback font or replace the CPU images used by ImageDrawTextEx.
+      try:
+        from openpilot.tools.jetson.hud_font import compact
+        compact(args[0]._font, rl, latin=True)
+      except Exception:
+        pass  # Keep the original texture on an unsupported binding or driver.
     before = _startup_memory()
     candidate = None
     if rl is not None and len(args) == 1 and not kwargs:

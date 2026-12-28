@@ -288,7 +288,8 @@ def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
   cuda = SimpleNamespace(memcpy_h2d_async=lambda *_: None)
   monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(cudart=cuda))
   output = SimpleNamespace(host=value, host_ptr=value.ctypes.data, device_ptr=1, nbytes=value.nbytes)
-  engine = SimpleNamespace(inputs={'img': target}, graph_exec=object(), host_input=lambda name: target, run=enqueue,
+  image = SimpleNamespace(host=target, host_ptr=target.ctypes.data, device_ptr=2, nbytes=target.nbytes)
+  engine = SimpleNamespace(inputs={'img': image}, graph_exec=object(), host_input=lambda name: target, run=enqueue,
                            outputs={'outputs': output}, stream=7, run_without_graph=lambda: enqueue(True))
   monkeypatch.setattr(fe, 'compare', check)
   if fault in ('nan', 'shape', 'dtype'):

@@ -14,6 +14,47 @@ MAX_SAMPLES = 48
 INTERVAL_S = 5.0
 
 
+def boot_point():
+  """Read only RAM and fixed service counters between the normal 5 s samples."""
+  from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
+  stamp = time.monotonic()
+  values = meminfo_bytes(fields=('MemAvailable', 'AnonPages'))
+  counters = service_counters()
+  end = time.monotonic()
+  if not 0 <= end - stamp <= .025 or end > 90:
+    return None
+  for key in ('MemAvailable', 'AnonPages'):
+    value = values.get(key + '_bytes')
+    if type(value) is not int or not 0 < value <= 16 << 30:
+      return None
+    counters[key.lower() + '_kb'] = value >> 10
+  return dict(jetson_mono_s=round(stamp, 6), **counters)
+
+
+def wait_with_boot_sample(stop, until, pair, previous=None):
+  # Retain at most two observations across the first observed drop below
+  # the FE reserve. Never call the full sampler more often or wait on HUD I/O.
+  while not stop.is_set():
+    now = time.monotonic()
+    if now >= until:
+      break
+    if pair or now >= 90 or until - now < .05:
+      stop.wait(until - now)
+      break
+    try:
+      current = boot_point()
+    except Exception:
+      current = None  # An unavailable observation must break continuity.
+    if (previous and current and 0 < current['jetson_mono_s'] - previous['jetson_mono_s'] <= .75
+        and previous['memavailable_kb'] >= 6656*1024 > current['memavailable_kb']):
+      pair = [previous, current]
+    previous = current
+    stop.wait(max(0., min(until, now + .5) - time.monotonic()))
+  # The full sampler runs between waits. Preserve an adjacent reading
+  # across that boundary only when the same 750 ms continuity check passes.
+  return pair, previous
+
+
 def _renderer_fields(performance):
   """Reuse the existing process sample. Do not open procfs or guess missing memory."""
   gc, rows = performance.get('hud_python_gc'), performance.get('processes')
@@ -121,6 +162,7 @@ class PerformanceHistoryMonitor:
   def run(self):
     from openpilot.tools.jetson import manage
     samples = []
+    boot_pair = previous = None
     self.stop.wait(2)
     while not self.stop.is_set():
       started = time.monotonic()
@@ -132,7 +174,8 @@ class PerformanceHistoryMonitor:
         samples = (samples + [item])[-MAX_SAMPLES:]
         atomic_json(HISTORY, {'schema_version': 1, 'read_only': True,
                               'updated': time.monotonic(), 'interval_target_s': INTERVAL_S,
-                              'samples': samples, 'correlation': correlate(samples)})
+                              'samples': samples, 'correlation': correlate(samples), 'boot_pair': boot_pair})
       except Exception:  # Hardware/status tools must never terminate the passive observer.
         pass
-      self.stop.wait(max(1., INTERVAL_S - (time.monotonic() - started)))
+      until = max(time.monotonic() + 1., started + INTERVAL_S)
+      boot_pair, previous = wait_with_boot_sample(self.stop, until, boot_pair, previous)

@@ -1652,11 +1652,19 @@ def read_performance_history(path=Path('/dev/shm/nexo-jetson/performance-history
               'hud_total_rss_kb', 'boot_total_rss_kb', 'xorg_total_rss_kb', 'link_total_rss_kb')
     samples = [{k: row[k] for k in fields if k in row}
                for row in (value.get('samples') or [])[-48:] if isinstance(row, dict)]
+    # Optional boot samples are independent of the main timeline and cannot
+    # contribute to the admission streak. Expose only bounded numeric fields.
+    pair = value.get('boot_pair')
+    boot_pair = None
+    if isinstance(pair, list) and len(pair) == 2 and all(isinstance(row, dict) for row in pair):
+      boot_pair = [{k: v for k, v in row.items()
+                    if k in fields and (k.endswith('_kb') or k == 'jetson_mono_s')
+                    and type(v) in (int, float) and 0 <= v <= 16 << 20} for row in pair]
     corr = value.get('correlation') or {}
     return {'ok': True, 'history': {'available': True,
             'fresh': delta is not None and 0 <= delta < 20,
             'age_s': round(delta, 2) if delta is not None else None,
-            'read_only': True, 'samples': samples,
+            'read_only': True, 'samples': samples, 'boot_pair': boot_pair,
             'correlation': {k: corr[k] for k in ('gap_samples', 'gap_with_high_cpu',
               'gap_with_scheduler_wait', 'causation_proven', 'note') if k in corr},
             'note': '젯슨 로컬 시계의 기록이며 콤마4 시간과 직접 비교할 수 없습니다.'}}

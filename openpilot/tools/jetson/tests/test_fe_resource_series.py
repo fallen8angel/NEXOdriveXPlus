@@ -36,6 +36,18 @@ def test_ranges_count_intermediate_extremes_without_changing_available(snapshot,
   assert '106.0 MiB' in out and 'Pss_File' in out and 'Pss_Shmem' in out and 'HUD 인코더 메모리(MiB) 미확인' in out
 
 
+def test_in_car_deficit_is_not_the_best_reading_or_a_build_approval(snapshot, capsys):
+  # Reconstruct the five rounded values in the 8ec560ee car inspection.
+  snapshots = [round(mib * 1024) for mib in (6526.9, 6525.6, 6525.9, 6526.4, 6527.6)]
+  snapshot['available_kib'] = snapshots
+  for row, kb in zip(snapshot['memory_series_kib'], snapshots, strict=True):
+    row['MemAvailable'] = kb
+  cli.show_resources(snapshot)
+  text = capsys.readouterr().out
+  assert '128.4 MiB' in text and '130.4MiB' in text and '최소 131MiB' in text and '미달 5 / 5' in text
+  assert not snapshot['build_started'] and not snapshot['reverse_offroad'] and not snapshot['synthetic_passed']
+
+
 @pytest.mark.parametrize('fault', ['legacy', 'short', 'total', 'available', 'type', 'bounds'])
 def test_unverified_samples_never_become_trends(snapshot, capsys, fault):
   series = snapshot['memory_series_kib']

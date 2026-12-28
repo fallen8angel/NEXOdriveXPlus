@@ -38,11 +38,8 @@ def inspect_model(path, expected_sha256):
   if actual != expected_sha256:
     raise ValueError(f'Model SHA-256 mismatch: {path.name}')
   model = onnx.load_model_from_string(raw)
-  nbytes = len(raw)
-  del raw
   if any(uses_external_data(tensor) for tensor in _graph_tensors(model.graph)):
     raise ValueError('External tensor files are not covered by the model digest')
-  onnx.checker.check_model(model, full_check=True)
 
   def interface(values):
     result = []
@@ -60,9 +57,14 @@ def inspect_model(path, expected_sha256):
       raise ValueError('Empty model interface')
     return result
 
-  return {'sha256': actual, 'nbytes': nbytes, 'inputs': interface(model.graph.input),
-          'outputs': interface(model.graph.output),
-          'metadata': {value.key: value.value for value in model.metadata_props}}
+  contract = {'sha256': actual, 'nbytes': len(raw), 'inputs': interface(model.graph.input),
+              'outputs': interface(model.graph.output),
+              'metadata': {value.key: value.value for value in model.metadata_props}}
+  # The checker serializes ModelProto inputs. Release the parsed weights and
+  # check the exact hashed bytes instead of copying them or reopening the path.
+  del model
+  onnx.checker.check_model(raw, full_check=True)
+  return contract
 
 
 def verify_pair(original, candidate, original_sha256, candidate_sha256):

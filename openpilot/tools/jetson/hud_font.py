@@ -1,4 +1,4 @@
-"""Lossless single-channel storage for the Jetson HUD's white Korean font atlas.
+"""Lossless single-channel storage for the Jetson HUD's white font atlases.
 
 Keep raylib's original glyphs, metrics, pixel coordinates, padding and CPU images. Only the
 newly loaded, private GL texture can change, before its first draw.
@@ -9,6 +9,7 @@ import re
 import time
 
 WIDTH, HEIGHT, ROWS = 8192, 4096, 128
+LATIN_SIZE = (2048, 1024)
 TEXTURE_2D, RG8, R8 = 0x0DE1, 0x822B, 0x8229
 RED, GREEN, RG, UBYTE = 0x1903, 0x1904, 0x8227, 0x1401
 SWIZZLE = (0x8E42, 0x8E43, 0x8E44, 0x8E45)
@@ -47,9 +48,9 @@ def _integer(query, *args):
   return value.value
 
 
-def _layout(gl, texture, internal, channels, height):
+def _layout(gl, texture, internal, channels, width, height):
   return (all(_integer(gl.glGetTextureLevelParameteriv, texture, 0, key) == value
-              for key, value in ((0x1000, WIDTH), (0x1001, height), (0x1003, internal)))
+              for key, value in ((0x1000, width), (0x1001, height), (0x1003, internal)))
           and all(_integer(gl.glGetTextureParameteriv, texture, key) == value
                   for key, value in (*SAMPLER.items(), *zip(SWIZZLE, channels, strict=True)))
           and gl.glGetError() == 0)
@@ -69,61 +70,68 @@ def _storage_height(font):
   return HEIGHT//2
 
 
-def _copy_mask(gl, source, dest, height, pixels=None):
+def _copy_mask(gl, source, dest, height, pixels=None, size=None):
   import numpy as np  # Already loaded by cluster_renderer.
   # Bounded strips avoid a second 64 MiB host copy. Width is aligned for all
   # legal pack/unpack alignments. Verify every source and destination texel.
-  count = WIDTH * ROWS
+  width, source_height = size or (WIDTH, HEIGHT)
+  count = width * ROWS
   pair = np.empty((count, 2), np.uint8) if pixels is None else None
   alpha = np.empty(count, np.uint8)
   check = np.empty(count, np.uint8)
   # Read the lower half first. Only discard completely transparent rows.
   # The final strip of the retained half takes the original wrap boundary.
   tail = None
-  for y in (*range(height, HEIGHT, ROWS), *range(0, height, ROWS)):
+  for y in (*range(height, source_height, ROWS), *range(0, height, ROWS)):
     if pixels is None:
-      gl.glGetTextureSubImage(source, 0, 0, y, 0, WIDTH, ROWS, 1, RG, UBYTE, pair.nbytes, pair.ctypes.data)
+      gl.glGetTextureSubImage(source, 0, 0, y, 0, width, ROWS, 1, RG, UBYTE, pair.nbytes, pair.ctypes.data)
     else:
-      pair = pixels[y*WIDTH:y*WIDTH + count]
+      pair = pixels[y*width:y*width + count]
     if gl.glGetError() or pair[:, 0].min() != 255:
       return False
     alpha[:] = pair[:, 1]
     if y >= height:
-      if y + ROWS == HEIGHT:
-        tail = alpha[-4*WIDTH:].copy()
-        if alpha[:-4*WIDTH].any():
+      if y + ROWS == source_height:
+        tail = alpha[-4*width:].copy()
+        if alpha[:-4*width].any():
           return False
       elif alpha.any():
         return False
       continue
     if tail is not None and y + ROWS == height:
-      if alpha[-4*WIDTH:].any():
+      if alpha[-4*width:].any():
         return False
-      alpha[-4*WIDTH:] = tail
-    gl.glTextureSubImage2D(dest, 0, 0, y, WIDTH, ROWS, RED, UBYTE, alpha.ctypes.data)
-    gl.glGetTextureSubImage(dest, 0, 0, y, 0, WIDTH, ROWS, 1, RED, UBYTE, count, check.ctypes.data)
+      alpha[-4*width:] = tail
+    gl.glTextureSubImage2D(dest, 0, 0, y, width, ROWS, RED, UBYTE, alpha.ctypes.data)
+    gl.glGetTextureSubImage(dest, 0, 0, y, 0, width, ROWS, 1, RED, UBYTE, count, check.ctypes.data)
     if gl.glGetError() or not np.array_equal(check, alpha):
       return False
   return True
 
 
-def compact(font, rl):
+def compact(font, rl, *, latin=False):
+  # The renderer also loads a separate 160 px font for speed and digits.
+  # Its glyphs extend past the halfway point, so keep all rows.
+  width, height = LATIN_SIZE if latin else (WIDTH, HEIGHT)
+  if latin and (font.baseSize, font.glyphCount, font.glyphPadding) != (160, 95, 4):
+    return False
   old = font.texture
   fmt = rl.PixelFormat
   if not old.id or (old.width, old.height, old.mipmaps, old.format) != (
-    WIDTH, HEIGHT, 1, fmt.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA):
+    width, height, 1, fmt.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA):
     return False
   gl = _desktop_gl()
   if gl is None or any(_integer(gl.glGetIntegerv, key) for key in PIXEL_STATE):
     return False
   if _integer(gl.glGetIntegerv, 0x8069) == old.id:  # GL_TEXTURE_BINDING_2D
     return False
-  if not _layout(gl, old.id, RG8, (RED, RED, RED, GREEN), HEIGHT):
+  if not _layout(gl, old.id, RG8, (RED, RED, RED, GREEN), width, height):
     return False
-  return _replace(gl, font, rl, _storage_height(font))
+  return _replace(gl, font, rl, height if latin else _storage_height(font), size=(width, height))
 
 
-def _replace(gl, font, rl, height, pixels=None):
+def _replace(gl, font, rl, height, pixels=None, size=None):
+  width, _ = size or (WIDTH, HEIGHT)
   previous = font.texture.id
   discard = ct.c_uint()
   gl.glCreateTextures(TEXTURE_2D, 1, ct.byref(discard))
@@ -131,14 +139,14 @@ def _replace(gl, font, rl, height, pixels=None):
     new = discard.value
     if not new or gl.glGetError():
       return False
-    gl.glTextureStorage2D(new, 1, R8, WIDTH, height)
+    gl.glTextureStorage2D(new, 1, R8, width, height)
     for key, value in (*SAMPLER.items(), *zip(SWIZZLE, (1, 1, 1, RED), strict=True)):
       gl.glTextureParameteri(new, key, value)
-    if not _layout(gl, new, R8, (1, 1, 1, RED), height) or not _copy_mask(gl, previous, new, height, pixels):
+    if not _layout(gl, new, R8, (1, 1, 1, RED), width, height) or not _copy_mask(gl, previous, new, height, pixels, size):
       return False
     # Transfer the verified texture to raylib in one assignment. Until here
     # every failure releases only the candidate, preserving the native atlas.
-    font.texture = rl.Texture(new, WIDTH, height, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
+    font.texture = rl.Texture(new, width, height, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
     discard.value = previous
     return True
   finally:

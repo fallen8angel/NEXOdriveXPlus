@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '0749ef3c2a572878e7b551c1456a0ad4eec2ea56a22c71c5c8dfb067167818f6'
+PAYLOAD_SHA = 'bcfab6790cbfc70c8e14ca38f3831fa701c142acca38c928e541079f98bebb11'
 
 
 class Stop(RuntimeError):
@@ -433,6 +433,11 @@ def show_resources(reply):
   print('별도 경로의 모듈은 불러오지 않았습니다. CPU 실행과 출력 일치는 미검증입니다.')
   print('가용 RAM 5개 표본(MiB)', [round(v/1024, 1) for v in samples], '· 기준', required,
         'MiB · 가장 여유 있을 때 부족량', round(max(0, required - max(samples)/1024), 1), 'MiB')
+  # Use KiB throughout. Never round up available RAM or credit recoverable estimates.
+  deficit = max(0, required * 1024 - min(samples))
+  if deficit:
+    print(f'가장 부족한 표본 기준 추가 필요량 {deficit / 1024:.1f}MiB · 정수 단위로 최소 {(deficit+1023)//1024}MiB')
+  print('가용 RAM 기준 미달', sum(kb < required * 1024 for kb in samples), '/ 5 · 검사 프로세스 메모리도 가용량에 합산하지 않습니다.')
   def mib(row, keys):
     return {k.removesuffix('_bytes'): round(row[k]/1024, 1) for k in keys
             if isinstance(row, dict) and type(row.get(k)) is int and 0 <= row[k] <= 32 << 20}

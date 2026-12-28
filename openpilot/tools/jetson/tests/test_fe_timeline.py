@@ -51,6 +51,26 @@ def test_disjoint_windows_preserve_order_and_duration(capsys):
   assert '동일 사건·CPU 원인·실제 화면 정지는 확인할 수 없습니다' in out
 
 
+def test_boot_events_before_first_counter_do_not_create_a_rate_or_causal_claim(capsys):
+  hud = HudPipelineTrace()
+  a = sample(hud, 35.916, 6839.3)
+  a['memavailable_kb'] = round(6839.3*1024)
+  hud.encoded(expired=True, mode='vehicle', now=39.3749, wait_ms=32.03)
+  hud.panel(now=39.3768, mode='vehicle')
+  hud.panel(now=39.5711, mode='vehicle')
+  b = sample(hud, 40.924, 6561)
+  b['memavailable_kb'] = round(6561.3*1024)
+  info = history([a, b, sample(hud, 45.924)])
+  first, last = hud.snapshot(now=42.), hud.snapshot(now=46.)
+  check.print_timeline(info, first, last, 1.)
+  text = capsys.readouterr().out
+  assert text.count('RAM 미달 진입 표본 사이') == 2
+  assert text.index('39.3749') < text.index('39.3768~39.5711') and '194.3ms' in text
+  info['crossing'] = (39.375, 39.49, 7000*1024, 6500*1024)
+  check.print_timeline(info, first, last, 1.)
+  assert 'RAM 미달 진입 표본 사이' not in capsys.readouterr().out
+
+
 def test_evicted_evidence_is_not_counted_as_recent(monkeypatch, capsys):
   # Same clock layout as the earlier archive. Every retained event is unrelated.
   # Advance the simulated wall clock with the monotonic one, as in the supplied generation-0 trace.

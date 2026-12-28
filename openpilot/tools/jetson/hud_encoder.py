@@ -16,10 +16,15 @@ from openpilot.tools.jetson.hud_pipeline_trace import HUD_TRACE
 @lru_cache(maxsize=2)
 def waiting_frame(width, height, portrait, flip_x=False, offline=False):
   """No cached vehicle pixels, camera, navigation or speed on an expired input."""
+  return b''.join(_waiting_rows(width, height, portrait, flip_x, offline))
+
+
+@lru_cache(maxsize=2)
+def _waiting_rows(width, height, portrait, flip_x, offline):
+  # The neutral background has many identical rows. Keep only those plus
+  # text pixels, so another input gap needs a join, not a font reload.
   from PIL import Image, ImageDraw, ImageFont
   w, h = (height, width) if portrait else (width, height)
-  frame = Image.new('RGBA', (w, h), (36, 49, 61, 255))
-  draw = ImageDraw.Draw(frame)
   font_path = Path(__file__).resolve().parents[2] / 'selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf'
   try:
     font = ImageFont.truetype(str(font_path), max(8, min(h // 4, w // 15)))
@@ -28,6 +33,15 @@ def waiting_frame(width, height, portrait, flip_x=False, offline=False):
     # A missing font must not crash the renderer during a short input gap.
     font = ImageFont.load_default()
     label = 'HUD OFFLINE' if offline else 'HUD WAIT'
+  # On the portrait panel both side margins become identical rows.
+  # Crop symmetrically so the text anchor and the mirror stay pixel exact.
+  margin = 0
+  if portrait and isinstance(font, ImageFont.FreeTypeFont):
+    bounds = [font.getbbox(text, anchor='mm') for text in (label, '—')]
+    margin = max(0, w // 2 - max(max(abs(left), abs(right)) for left, _, right, _ in bounds) - 4)
+    w -= 2 * margin
+  frame = Image.new('RGBA', (w, h), (36, 49, 61, 255))
+  draw = ImageDraw.Draw(frame)
   draw.rectangle((0, h // 2, w - 1, h - 1), fill=(49, 65, 79))
   draw.line((0, h // 2, w - 1, h // 2), fill=(112, 138, 153), width=max(1, h // 120))
   draw.text((w // 2, h // 3), label,
@@ -39,7 +53,11 @@ def waiting_frame(width, height, portrait, flip_x=False, offline=False):
     frame = frame.transpose(Image.Transpose.TRANSVERSE if flip_x else Image.Transpose.ROTATE_270)
   elif flip_x:
     frame = frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-  return frame.tobytes()
+  pixels = frame.tobytes()
+  if not margin:
+    return (pixels,)
+  padding = (pixels[:width * 4],) * margin
+  return padding + (pixels,) + padding
 
 
 def avi_pictures(stream):
@@ -90,6 +108,7 @@ def pipeline_class(original, timing):
       self.hud_expired_frames = 0
       self._layout = None
       self._safe_idr = None
+      self._waiting_cached = False
 
     def _resolve_ffmpeg_output_muxer(self, ffmpeg):
       if 'avi' not in self._available_ffmpeg_muxers(ffmpeg):
@@ -142,6 +161,13 @@ def pipeline_class(original, timing):
       result = super().submit_rgba(rgba, width, height)
       if prime or reuse:
         self._layout = layout
+      if prime or frame.get('display_mode') == 'waiting_data':
+        self._waiting_cached = True
+      elif self._waiting_cached and self._safe_idr is not None and frame.get('display_mode') == 'vehicle':
+        # Only the producer touches the pixel cache. The encoded fallback
+        # is independent and remains ready on the USB writer thread.
+        waiting_frame.cache_clear()
+        self._waiting_cached = False
       return result
 
     def _hud_access_unit(self, raw):

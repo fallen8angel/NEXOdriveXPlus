@@ -36,6 +36,7 @@ def verify_vendor_files(vendor):
   from openpilot.tools.jetson.nexo_n16_upstream_audit import blob_id, read_bounded
   for name, blob in (('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
                      ('spec.py', '97e6f48449b34fb8527df20ca5cb4b72f4520221'),
+                     ('onnx_meta.py', 'ffc306e43d26309242a2d2084de47eb2e36f67be'),
                      ('server/backends/trt/cudart.py', 'e415fd4167a4caa5e3b94d1154cc4b9509f91840')):
     require(blob_id(read_bounded(vendor / name)) == blob, 'JETLINK_CONTRACT')
 

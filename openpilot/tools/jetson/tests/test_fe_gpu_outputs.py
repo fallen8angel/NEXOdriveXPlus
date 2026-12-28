@@ -9,7 +9,8 @@ from openpilot.tools.jetson import fe_gelu as fe, model_accuracy
 from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 
-@pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached', 'device', 'device_tail', 'device_hidden'])
+@pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached', 'device', 'device_tail', 'device_hidden',
+                                   'new_graph', 'stream', 'binding', 'ptr', 'input'])
 @pytest.mark.parametrize('stage', ['first', 'raw', 'repeat'])
 def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault):
   # A stale zero is bit-identical to the expected value. Check the final repeat
@@ -43,6 +44,16 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
     failure = fault if current == stage and len(calls) > 441 else 'valid'
     if failure == 'detached':
       return {'outputs': np.zeros_like(data)}
+    if failure == 'new_graph':
+      engine.graph_exec = object()  # Still truthy, same output bytes.
+    elif failure == 'stream':
+      engine.stream = 8
+    elif failure == 'binding':
+      engine.outputs['outputs'] = SimpleNamespace(**vars(output))
+    elif failure == 'ptr':
+      output.device_ptr += 256
+    elif failure == 'input':
+      engine.host_input = lambda name: target.copy()
     # Even a complete D2H transfer must not reuse the previous GPU result.
     if failure.startswith('device'):
       if failure == 'device_tail':
@@ -61,7 +72,8 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
     return {'outputs': data}
 
   output = SimpleNamespace(host=data, host_ptr=data.ctypes.data, device_ptr=device.ctypes.data, nbytes=data.nbytes)
-  engine = SimpleNamespace(inputs={'img': target}, host_input=lambda name: target, graph_exec=object(), stream=7,
+  image = SimpleNamespace(host=target, host_ptr=target.ctypes.data, device_ptr=1, nbytes=target.nbytes)
+  engine = SimpleNamespace(inputs={'img': image}, host_input=lambda name: target, graph_exec=object(), stream=7,
                            outputs={'outputs': output}, run=invoke, run_without_graph=lambda: invoke(True))
   monkeypatch.setattr(fe, '_sequence', sequence)
   if fault == 'valid':
@@ -71,6 +83,45 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
     with pytest.raises(ValueError, match='finite|pinned'):
       fe.gpu_check({}, engine, baseline=baseline)
     assert calls[-1] == stage
+
+
+@pytest.mark.parametrize('swap', ['between', 'final'])
+def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
+  host = np.zeros((1, 2576), np.float16)
+  output = SimpleNamespace(host=host, host_ptr=host.ctypes.data, device_ptr=1, nbytes=host.nbytes)
+  calls = 0
+  now = 1
+
+  def sleep(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def run():
+    nonlocal calls, now
+    calls += 1
+    now += 1_000_000
+    if calls == 9001:
+      engine.graph_exec = object()
+    host.fill(0)
+    return {'outputs': host}
+
+  engine = SimpleNamespace(inputs={}, outputs={'outputs': output}, stream=7, graph_exec=object(), run=run)
+  replay, _ = fe.pinned_replay(engine)
+  if swap == 'between':
+    output.host_ptr += 256
+  groups = ['static'] * 8 + ['recurrent'] * 140
+  baseline = (dict(sha256=MODEL_SHA), SimpleNamespace(sha256=MODEL_SHA), {},
+              tuple((group, host.tobytes()) for group in groups))
+
+  def sequence(contract, spec, step, *, original):
+    for group in groups:
+      step(group, {})
+
+  monkeypatch.setattr(fe, '_sequence', sequence)
+  monkeypatch.setattr(fe, 'reset_gpu_output', lambda e: host)
+  with pytest.raises(ValueError, match='pinned'):
+    fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep)
+  assert calls == (0 if swap == 'between' else 9001)
 
 
 @pytest.mark.parametrize('original', [True, False])

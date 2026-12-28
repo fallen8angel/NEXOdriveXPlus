@@ -14,13 +14,15 @@ from openpilot.tools.nexo_usb import fe_check
   'ok', 'no_dsa', 'pbo', 'skip_rows', 'bound', 'mipmap', 'rgba', 'swizzle', 'filter',
   'allocation', 'wrong_storage', 'nonwhite', 'lost_alpha', 'driver_error', 'read_exception', 'assignment',
 ])
-def test_only_verified_atlas_replaces_owned_texture(monkeypatch, capsys, fault):
+@pytest.mark.parametrize('latin', [False, True])
+def test_only_verified_atlas_replaces_owned_texture(monkeypatch, capsys, fault, latin):
   for key, value in (('WIDTH', 8), ('HEIGHT', 4), ('ROWS', 2)):
     monkeypatch.setattr(atlas, key, value)
+  monkeypatch.setattr(atlas, 'LATIN_SIZE', (8, 4))
   monkeypatch.setattr(hud, 'RENDER_TIMING', {})
   reads, deleted, uploads = [], [], []
   source = NS(id=7, width=8, height=4, mipmaps=2 if fault == 'mipmap' else 1, format=7 if fault == 'rgba' else 2)
-  font = NS(texture=source)
+  font = NS(texture=source, baseSize=160, glyphCount=95, glyphPadding=4)
   params = {7: {**atlas.SAMPLER, **dict(zip(atlas.SWIZZLE, [atlas.RED]*3 + [atlas.GREEN], strict=True))}, 9: {}}
   if fault == 'swizzle':
     params[7][atlas.SWIZZLE[-1]] = atlas.RED
@@ -70,8 +72,18 @@ def test_only_verified_atlas_replaces_owned_texture(monkeypatch, capsys, fault):
           glDeleteTextures=lambda n, name: deleted.append(name._obj.value))
   monkeypatch.setattr(atlas, '_desktop_gl', lambda: None if fault == 'no_dsa' else gl)
   rl = NS(Texture=make_texture, PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA=2, PIXELFORMAT_UNCOMPRESSED_GRAYSCALE=1))
-  load = hud.observe_font(lambda: font, rl)
-  assert load() is font and load() is font
+  if latin:
+    monkeypatch.setattr(atlas, 'WIDTH', 32)
+    monkeypatch.setattr(atlas, 'HEIGHT', 16)
+    monkeypatch.setattr(atlas, '_storage_height', lambda *_: pytest.fail('Latin atlas must never be cropped'))
+    monkeypatch.setitem(sys.modules, 'raylib', NS(__version__='5.5.0.4'))
+    renderer = NS(_font=font, _owns_font=True)
+    load = hud.observe_font(lambda obj: None, rl)
+    assert load(renderer) is None and load(renderer) is None
+    assert 'start_font_r8' not in hud.RENDER_TIMING
+  else:
+    load = hud.observe_font(lambda: font, rl)
+    assert load() is font and load() is font
   if fault == 'ok':
     assert deleted == [7] and (font.texture.id, font.texture.format) == (9, 1)
     assert [params[9][key] for key in atlas.SWIZZLE] == [1, 1, 1, atlas.RED]
@@ -82,6 +94,8 @@ def test_only_verified_atlas_replaces_owned_texture(monkeypatch, capsys, fault):
       assert deleted == [9]
     else:
       assert not deleted and not reads
+  if latin:
+    return
   fe_check.memory_detail(dict(ok=True, performance=dict(read_only=True, processes=[], hud_pipeline=hud.RENDER_TIMING)))
   text = capsys.readouterr().out
   assert ('R8 전환' in text) == (fault == 'ok')
@@ -219,3 +233,17 @@ def test_direct_ownership_and_fallback(monkeypatch, fault):
   if fault in ('ok', 'partial', 'upload', 'raised'):
     expected.extend(['crop0'] if fault == 'raised' else ['crop0', 'crop1'])
   assert sorted(released) == sorted(expected)
+
+
+@pytest.mark.parametrize('owned,pin', [(False, '5.5.0.4'), (None, '5.5.0.4'), (True, None), (True, '5.5.0.3')])
+def test_shared_or_unpinned_latin_font_is_untouched(monkeypatch, owned, pin):
+  monkeypatch.setitem(sys.modules, 'raylib', NS(__version__=pin))
+  monkeypatch.setattr(atlas, 'compact', lambda *a, **kw: pytest.fail('unexpected font rewrite'))
+  renderer = NS(_font=object(), _owns_font=owned)
+  assert hud.observe_font(lambda obj: None, NS())(renderer) is None
+
+
+@pytest.mark.parametrize('change', [dict(baseSize=159), dict(glyphCount=94), dict(glyphPadding=3)])
+def test_latin_font_requires_exact_metrics(monkeypatch, change):
+  font = NS(**(dict(baseSize=160, glyphCount=95, glyphPadding=4) | change))
+  assert not atlas.compact(font, None, latin=True)

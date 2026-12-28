@@ -37,6 +37,7 @@ def fe_engine():
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype',
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
+  'repeat_ptr', 'repeat_stream',
   'stale_warmup', 'stale_sample', 'stale_final', 'failed_reset',
   'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
   'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
@@ -128,6 +129,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
           return {'outputs': host.copy()}
         if fault == 'repeat_mode':
           engine.graph_exec = object()
+        elif fault == 'repeat_ptr':
+          items['outputs'].device_ptr += 256
+        elif fault == 'repeat_stream':
+          engine.stream += 1
         else:
           host[0, -1] = -0. if fault == 'repeat_signed_zero' else 1.
       return {'outputs': host}
@@ -241,9 +246,11 @@ def test_checked_graph_cleanup_requires_runtime_api(runtime):  # noqa: F811
   assert not runtime.events
 
 
-def test_fe_checks_cuda_wrapper_before_any_gpu_access(tmp_path, monkeypatch):
+@pytest.mark.parametrize('changed', ['server/backends/trt/cudart.py', 'onnx_meta.py'])
+def test_fe_checks_cuda_wrapper_before_any_gpu_access(tmp_path, monkeypatch, changed):
   from openpilot.tools.jetson import fe_study, nexo_n16_upstream_audit as audit
   files = {'queues.py': '87095fc02fe557628f18493ac02100295a05e9c2', 'spec.py': '97e6f48449b34fb8527df20ca5cb4b72f4520221',
+           'onnx_meta.py': 'ffc306e43d26309242a2d2084de47eb2e36f67be',
            'server/backends/trt/cudart.py': 'e415fd4167a4caa5e3b94d1154cc4b9509f91840'}
   for key, value in files.items():
     path = tmp_path/key
@@ -251,7 +258,7 @@ def test_fe_checks_cuda_wrapper_before_any_gpu_access(tmp_path, monkeypatch):
     path.write_bytes(value.encode())
   monkeypatch.setattr(audit, 'blob_id', bytes.decode)
   fe_study.verify_vendor_files(tmp_path)
-  (tmp_path/'server/backends/trt/cudart.py').write_bytes(b'unverified')
+  (tmp_path/changed).write_bytes(b'unverified')
   with pytest.raises(fe_study.Blocked, match='JETLINK_CONTRACT'):
     fe_study.verify_vendor_files(tmp_path)
 

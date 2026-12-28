@@ -563,6 +563,17 @@ def print_entry(fields):
   print('두 시점의 표본만으로 렌더러 시작 시각이나 RAM 감소 원인을 판단할 수 없습니다.')
 
 
+def boot_detail(pair, end):
+  if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(row, dict) for row in pair):
+    return None
+  a, b = (row.get('jetson_mono_s') for row in pair)
+  high, low = (row.get('memavailable_kb') for row in pair)
+  if (not number(a) or not number(b) or not 0 < b-a <= .75 or b > min(90, end)
+      or type(high) is not int or type(low) is not int or not 0 < low < 6656*1024 <= high <= 16 << 20):
+    return None
+  return a, b, high, low, service_pairs(pair)
+
+
 def history_summary(reply, elapsed):
   """Jetson times are local. Include HTTP time conservatively in the age bound."""
   history = as_dict(as_dict(reply).get('history'))
@@ -633,6 +644,7 @@ def history_summary(reply, elapsed):
   if below >= 2:
     deficit = (below, round(stamps[-1] - stamps[-below], 1), round((latest - memory(rows[-below])) / 1024, 1))
   return dict(samples=len(rows), window=(stamps[0], stamps[-1]), changes=sorted(changes), deficit=deficit, crossing=crossing,
+              boot_detail=boot_detail(history.get('boot_pair'), stamps[-1]),
               entry=entry, age_bound_s=round(age + elapsed, 2), loads=loads, valid=len(valid),
               min_mib=min(valid)//1024 if valid else None, max_mib=max(valid)//1024 if valid else None,
               longest=longest, tail=tail, available_mib=latest // 1024 if latest else None,
@@ -665,6 +677,10 @@ def remote_status():
 
 def print_history(info):
   print('Jetson 기록', info['samples'], '개 · 최근 기록 경과 상한', info['age_bound_s'], '초')
+  if info.get('boot_detail'):
+    a, b, high, low, services = info['boot_detail']
+    print(f'부팅 중 별도 관측 {a:.3f}~{b:.3f}초 · 가용 RAM {high/1024:.1f} → {low/1024:.1f}MiB · 감소 원인 미확인')
+    print_services(services)
   if info['available_mib'] is None:
     print('현재 여유 RAM 미확인')
   else:
@@ -825,6 +841,13 @@ def print_timeline(info, first, last, elapsed):
     source = '요약값' if summary else '이벤트'
     if stamp < low or stamp > high:
       source += ' · 이력 표본 시각 범위 밖'
+    elif not summary and info.get('crossing'):
+      a, b = info['crossing'][:2]
+      # Panel events mark the end of an interval. Ignore partial overlaps
+      # and ambiguous rounding near the history sample boundaries.
+      onset = stamp - value if kind == 'panel_write_gap' else stamp
+      if a + .001 < onset and stamp < b - .001:
+        source += ' · RAM 미달 진입 표본 사이'
     if kind == 'panel_write_gap':
       print(f'약 {max(0, stamp-value):.4f}~{stamp:.4f}초 · 패널 쓰기 간격 #{count} {value*1000:.1f}ms · {source}')
       stages = intervals.get((stamp, value))

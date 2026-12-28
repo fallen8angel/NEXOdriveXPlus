@@ -500,9 +500,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       # Retain 5,152 bytes, never a view reused by the next asynchronous transfer.
       host, graph = engine.outputs['outputs'].host, engine.graph_exec
       expected = host.tobytes()
+      replay, verify_pinned = fe_gelu.pinned_replay(engine)
 
       def check_repeat(values):
         nonlocal repeats
+        try:
+          verify_pinned()
+        except ValueError as exc:
+          raise ValueError(f'FE benchmark bindings changed at repeat {repeats + 1}') from exc
         if values['outputs'] is not host or engine.graph_exec is not graph or host.tobytes() != expected:
           raise ValueError(f'FE benchmark output, binding or CUDA graph changed at repeat {repeats + 1}')
         repeats += 1
@@ -539,14 +544,10 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       if fe_reference is None or digest(trial['source']) != MODEL_SHA:
         raise ValueError('Original FE reference missing or changed before GPU replay')
       row.update(state='fe_replay', reference_scope='original FE ONNX CPU, independent synthetic histories')
-      row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference)
+      row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay)
       if not fe_gelu.accepted(row['gpu_replay'], require_timing=True):
         raise ValueError('FE GPU replay differs from original CPU or missed the 50 ms call budget')
       if trial.get('paced') is True:
-        from openpilot.tools.jetson.engine_candidates import load_verified_inputs
-        def replay(feeds):
-          load_verified_inputs(engine, feeds)
-          return fe_gelu.gpu_snapshot(engine, engine.run)
         row['state'] = 'fe_paced'
         row['paced'] = fe_gelu.paced_replay(fe_reference, replay, observe=fe_gelu.panel_sample)
         if not fe_gelu.paced_passed(row['paced']):
