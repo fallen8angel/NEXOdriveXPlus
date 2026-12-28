@@ -296,16 +296,27 @@ def trial_network_typing(builder, trt, name):
     builder.strongly_typed_only = original
 
 
-def memory_snapshot():
-  """CUDA free/total is a sample, never a claim of peak free GPU memory."""
+def _host_memory():
+  """Read the same units and unique fields at the boundaries and in the sampler."""
   result = {}
   try:
     for line in Path('/proc/meminfo').read_text().splitlines():
       key, _, value = line.partition(':')
       if key in ('MemAvailable', 'MemTotal', 'SwapFree'):
-        result[key + '_bytes'] = int(value.split()[0]) * 1024
+        words = value.split()
+        if key + '_bytes' in result or len(words) != 2 or words[1] != 'kB' or not words[0].isdecimal():
+          return {}
+        result[key + '_bytes'] = int(words[0]) * 1024
   except (OSError, ValueError):
-    pass
+    return {}
+  if 'MemTotal_bytes' in result and result.get('MemAvailable_bytes', 0) > result['MemTotal_bytes']:
+    return {}
+  return result
+
+
+def memory_snapshot():
+  """CUDA free/total is a sample, never a claim of peak free GPU memory."""
+  result = _host_memory()
   try:
     from jetlink.server.backends.trt import cudart
     free, total = cudart.check(cudart._rt.cudaMemGetInfo())
@@ -315,23 +326,31 @@ def memory_snapshot():
   return result
 
 
+class _BuildSamples(dict):
+  def __init__(self):
+    super().__init__(samples=0, host_memavailable_min_bytes=None, scope='host/unified MemAvailable, not CUDA peak')
+    self.read_lock = threading.Lock()
+
+
 @contextmanager
 def build_memory(path=None):
   """Bounded host/unified-memory low water mark; no extra CUDA thread/context."""
   stop = threading.Event()
-  result = {'samples': 0, 'host_memavailable_min_bytes': None, 'scope': 'host/unified MemAvailable, not CUDA peak'}
+  result = _BuildSamples()
   def sample():
-    try:
-      line = next(v for v in Path('/proc/meminfo').read_text().splitlines() if v.startswith('MemAvailable:'))
-      if line.split()[2:] != ['kB']:
-        raise ValueError('Unexpected MemAvailable units')
-      value = int(line.split()[1]) * 1024
-    except (OSError, ValueError, StopIteration):
-      result['incomplete'] = True
-      return
-    result['samples'] += 1
-    previous = result['host_memavailable_min_bytes']
-    result['host_memavailable_min_bytes'] = value if previous is None else min(previous, value)
+    with result.read_lock:
+      try:
+        value = _host_memory().get('MemAvailable_bytes')
+      except Exception:
+        result['incomplete'] = True  # Publish the failure before a waiting parser can acquire the lock.
+        raise
+      if value is None:
+        result['incomplete'] = True
+        return
+      result['samples'] += 1
+      previous = result['host_memavailable_min_bytes']
+      result['host_memavailable_min_bytes'] = value if previous is None else min(previous, value)
+      result['host_memavailable_max_bytes'] = max(value, result.get('host_memavailable_max_bytes', 0))
     try:
       if path is not None and (previous is None or value < previous):
         temporary = path.with_suffix('.tmp')
@@ -340,8 +359,11 @@ def build_memory(path=None):
     except OSError:
       pass
   def observe():
-    while not stop.wait(.25):
-      sample()
+    try:
+      while not stop.wait(.25):
+        sample()
+    except Exception:
+      result['incomplete'] = True  # A dead sampler must never leave two healthy boundary reads as proof.
   sample()
   thread = threading.Thread(target=observe, name='nexo-build-memory', daemon=True)
   thread.start()
@@ -352,15 +374,28 @@ def build_memory(path=None):
     thread.join(timeout=1)
     if thread.is_alive():
       result['incomplete'] = True
-    sample()
+    else:
+      sample()
 
 
 def _sampled_minimum(stats, required):
+  if isinstance(stats, _BuildSamples):
+    # Do not admit a build on a healthy *previous* value while a parser
+    # sample is still in flight. Never wait for the diagnostic file write.
+    if not stats.read_lock.acquire(timeout=1):
+      stats['incomplete'] = True
+      return None
+    try:
+      snapshot = dict(stats)
+    finally:
+      stats.read_lock.release()
+    stats = snapshot
   if (not isinstance(stats, dict) or type(stats.get('samples')) is not int or stats['samples'] < required
       or stats.get('incomplete', False) is not False):
     return None
   value = stats.get('host_memavailable_min_bytes')
-  return value if type(value) is int and 0 <= value <= 16 << 30 else None
+  high = stats.get('host_memavailable_max_bytes', value)
+  return value if type(value) is int and type(high) is int and 0 <= value <= high <= 16 << 30 else None
 
 
 def fe_build_minimum(row):

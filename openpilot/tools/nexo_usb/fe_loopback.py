@@ -12,11 +12,21 @@ import time
 from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport
 from openpilot.selfdrive.modeld.jetlink.protocol import Msg
 from openpilot.tools.jetson import fe_gelu
+from openpilot.tools.jetson.fe_gelu import PACED_FRAMES, PERIOD_NS
 from openpilot.tools.jetson.hud_tx import HudTx
 from openpilot.tools.jetson.prepare_engine import MODEL
 
 
-def loopback(stop, count=9001):
+def timings_ns(values):
+  """Compute timing summaries outside the measured loop, following Jetlink FrameStats."""
+  if not values:
+    return None
+  ordered = sorted(values)
+  return dict(samples=len(values), mean_ms=sum(values)/len(values)/1e6,
+              p99_ms=ordered[int(.99*(len(values)-1))]/1e6, max_ms=ordered[-1]/1e6)
+
+
+def loopback(stop, count=PACED_FRAMES):
   with socket.socket() as listener:
     listener.bind(('127.0.0.1', 0))
     listener.listen(1)
@@ -26,34 +36,41 @@ def loopback(stop, count=9001):
         tx = HudTx(JetlinkNcmTcpTransport(client))
         rx = JetlinkNcmTcpTransport(other)
         filler = 'x' * 47600
-        target = time.monotonic()
-        received = []
+        # Use the same integer schedule as level5.run_panel_clock. Float
+        # subtraction can turn a full missed 50 ms slot into 49.999999 ms.
+        target = time.monotonic_ns()
+        received, transfers, checks = [], [], []
         missed = total = 0
         for seq in range(1, count + 1):
-          if stop.poll(max(0., target - time.monotonic())):
+          if stop.poll(max(0, target - time.monotonic_ns()) / 1e9):
             raise RuntimeError('Parity check interrupted')
-          sent = time.monotonic()
-          late = int(max(0., sent - target) / .05)
+          sent = time.monotonic_ns()
+          late = max(0, sent - target) // PERIOD_NS
           missed += late
-          target += .05 * (late + 1)
-          data = dict(session='a' * 32, version=1, sent=sent, cameras={}, events={}, params={}, fill=filler)
+          target += PERIOD_NS * (late + 1)
+          data = dict(session='a' * 32, version=1, sent=sent/1e9, cameras={}, events={}, params={}, fill=filler)
           tx.send(Msg.HUD, seq, [json.dumps(data).encode()])
           while not tx.idle:
             tx.pump()
             if not tx.idle:
               time.sleep(.001)
           msg = rx.recv(.5)
+          delivered = time.monotonic_ns()
           obj = json.loads(msg.payload.tobytes())
           if msg.seq != seq or obj.pop('hud_link')['seq'] != seq or obj != data or msg.msg_type != Msg.HUD:
             raise ValueError('HUD loopback payload or sequence mismatch')
-          received.append(time.monotonic())
+          received.append(time.monotonic_ns())
+          transfers.append(delivered - sent)  # Includes encoding, queueing and local TCP.
+          checks.append(received[-1] - delivered)
           total += tx.last_send['bytes_written']
         elapsed = received[-1] - received[0]
         gaps = [b - a for a, b in zip(received, received[1:], strict=False)]
-        return dict(messages=len(received), start=received[0], end=received[-1], elapsed_s=elapsed, bytes=total,
+        return dict(messages=len(received), start=received[0]/1e9, end=received[-1]/1e9, elapsed_s=elapsed/1e9, bytes=total,
+                    start_ns=received[0], end_ns=received[-1], send_to_receive=timings_ns(transfers),
+                    decode_and_validate=timings_ns(checks),
                     missed_slots=missed, dropped=tx.status['tx_dropped'],
-                    rate_hz=(count - 1) / elapsed, max_gap_ms=max(gaps) * 1000, over_50ms=sum(g > .05 for g in gaps),
-                    over_100ms=sum(g > .1 for g in gaps), worst_gap_to_message=gaps.index(max(gaps)) + 2)
+                    rate_hz=(count - 1) * 1e9 / elapsed, max_gap_ms=max(gaps) / 1e6, over_50ms=sum(g > PERIOD_NS for g in gaps),
+                    over_100ms=sum(g > 2*PERIOD_NS for g in gaps), worst_gap_to_message=gaps.index(max(gaps)) + 2)
 
 
 def recovery():
@@ -105,24 +122,48 @@ def recovery():
     bench.HOME_HUD, bench.JETLINK_RENDERER = flags
 
 
-def joint_result(hud, stamps, rounds):
-  """Use only completed calls inside the TCP window, never count a partial round as 148 on time."""
-  overlap = [stamp for stamp in stamps if hud['start'] <= stamp <= hud['end']]
+def joint_result(hud, stamps, rounds, *, call_starts_ns=None):
+  """Native runs give both call edges in ns. Retain old completion-only series in seconds."""
+  if call_starts_ns is None:
+    def to_ns(seconds):
+      ns = round(seconds * 1e9)
+      if ns / 1e9 != seconds:
+        raise ValueError('Ambiguous sub-nanosecond stamp')
+      return ns
+    start, end = to_ns(hud['start']), to_ns(hud['end'])
+    stamps = [to_ns(t) for t in stamps]
+  else:
+    start, end = hud['start_ns'], hud['end_ns']
+  overlap = [stamp for stamp in stamps if start <= stamp <= end]
   worst = max((b - a for a, b in zip(overlap, overlap[1:], strict=False)), default=None)
-  seconds = hud['end'] - hud['start']
+  duration = end - start
   # Distinct occupied intervals: several fast calls cannot fill an earlier empty interval.
-  if seconds <= 0 or any(b <= a for a, b in zip(stamps, stamps[1:], strict=False)):
+  if duration <= 0 or any(b <= a for a, b in zip(stamps, stamps[1:], strict=False)):
     raise ValueError('Invalid monotonic timing series')
-  edges = [bisect_right(overlap, hud['start'] + i / 20) for i in range(9001)]
-  empty = [i for i in range(1, 9001) if edges[i] == edges[i-1]]
-  transport = hud['messages'] == 9001 and hud['missed_slots'] == 0 and hud['dropped'] == 0
-  return dict(scope='CPU synthetic replay and localhost TCP', cpu_rounds=rounds,
-              cpu_completed_in_window=len(overlap), cpu_hz=len(overlap) / seconds,
+  edges = [bisect_right(overlap, start + i*PERIOD_NS) for i in range(PACED_FRAMES)]
+  empty = [i for i in range(1, PACED_FRAMES) if edges[i] == edges[i-1]]
+  transport = hud['messages'] == PACED_FRAMES and hud['missed_slots'] == 0 and hud['dropped'] == 0
+  timing = {}
+  if call_starts_ns is not None:
+    # Only decompose complete completion-to-completion intervals. The first
+    # call can start before the TCP window. Never subtract costs from a gate.
+    calls, between = [], []
+    prev = None
+    for begin, done in zip(call_starts_ns, stamps, strict=True):
+      if type(begin) is not int or type(done) is not int or begin >= done or (prev is not None and begin < prev):
+        raise ValueError('Invalid CPU call timestamps')
+      if prev is not None and start <= prev and done <= end:
+        calls.append(done - begin)
+        between.append(begin - prev)  # Preparation, checks, scheduling and round boundaries.
+      prev = done
+    timing = dict(candidate_run=timings_ns(calls), between_calls=timings_ns(between))
+  return dict(scope='CPU synthetic replay and localhost TCP', cpu_rounds=rounds, **timing,
+              cpu_completed_in_window=len(overlap), cpu_hz=len(overlap) * 1e9 / duration,
               empty_cpu_intervals=len(empty), first_empty_interval=empty[0] if empty else None,
-              cpu_max_gap_ms=None if worst is None else 1000 * worst, hud=hud, tcp_slots_complete=transport,
-              joint_deadlines_met=bool(transport and not empty and rounds and len(overlap) >= 9001 and worst is not None
-                                       and 0 < worst <= .05 and hud['max_gap_ms'] <= 50 and len(overlap) >= 20 * seconds
-                                       and overlap[0] - hud['start'] <= .05 and hud['end'] - overlap[-1] <= .05),
+              cpu_max_gap_ms=None if worst is None else worst / 1e6, hud=hud, tcp_slots_complete=transport,
+              joint_deadlines_met=bool(transport and not empty and rounds and len(overlap) >= PACED_FRAMES and worst is not None
+                                       and 0 < worst <= PERIOD_NS and hud['max_gap_ms'] <= 50 and len(overlap) * PERIOD_NS >= duration
+                                       and overlap[0] - start <= PERIOD_NS and end - overlap[-1] <= PERIOD_NS),
               physical_hud_verified=False, gpu_verified=False, usb_verified=False, driving_approved=False)
 
 
@@ -148,11 +189,13 @@ def main():
     if digest(trial['onnx']) != fe_gelu.CANDIDATE:
       raise ValueError('Changed FE candidate')
     passes = 0
-    stamps = []
+    stamps, starts = [], []
     with closing(CPUReference(trial['onnx'], threads=1)) as candidate:
       def run(feeds):
+        begin = time.monotonic_ns()
         values = candidate.run(feeds)
-        stamps.append(time.monotonic())
+        stamps.append(time.monotonic_ns())
+        starts.append(begin)
         return values
 
       runner = executor.submit(loopback, rx)
@@ -166,7 +209,7 @@ def main():
       except BaseException:
         cancel.send(True)
         raise
-    summary = joint_result(runner.result(), stamps, passes)
+    summary = joint_result(runner.result(), stamps, passes, call_starts_ns=starts)
   if args.suite:
     summary['recovery'] = recovery()
   print(json.dumps(summary, allow_nan=False), flush=True)

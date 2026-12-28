@@ -183,6 +183,7 @@ def test_pump_charges_work_without_catch_up(monkeypatch):
 def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
   np = pytest.importorskip('numpy')
   now, calls = [0], [0]
+  inputs = [{'img': np.array([i], np.float16)} for i in range(148)]
   def sleep(s):
     now[0] += round(s*1e9)
   def sequence(contract, spec, step, *, original):
@@ -194,10 +195,10 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
         now[0] += 60_000_000
       if calls[0] == 149 and mode == 'preparation':
         now[0] += 100_000_000
-      step('static' if i < 8 else 'recurrent', i)
+      step('static' if i < 8 else 'recurrent', inputs[i])
   monkeypatch.setattr(fe, '_sequence', sequence)
-  def engine(i):
-    assert i == calls[0] % 148
+  def engine(feed):
+    assert feed is inputs[calls[0] % 148]
     calls[0] += 1
     now[0] += 50_000_000 if mode == 'late' and calls[0] == 149 else 12_000_000
     if mode == 'clock_reversal' and calls[0] == 2:
@@ -207,7 +208,9 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
       value[0, 1064] = -0. if mode == 'signed' else np.nan
     return dict(outputs=value)
   outputs = tuple(('static' if i < 8 else 'recurrent', bytes(5152)) for i in range(148))
-  base = dict(sha256=fe_study.MODEL_SHA), SimpleNamespace(sha256=fe_study.MODEL_SHA), {}, outputs
+  hashes = [fe._input_hash(feed) for feed in inputs]
+  history = dict(machine=fe.platform.machine(), frame_hashes=hashes, inputs_sha256=fe._history_hash(hashes))
+  base = dict(sha256=fe_study.MODEL_SHA), SimpleNamespace(sha256=fe_study.MODEL_SHA), history, outputs
   if mode == 'nan':
     with pytest.raises(ValueError):
       fe.paced_replay(base, engine, clock=lambda: now[0], sleep=sleep)

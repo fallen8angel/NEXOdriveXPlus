@@ -151,22 +151,22 @@ def verdict(result, *, paced=False):
     ('warmup_runs', 3), ('measured_runs', BENCHMARK_SAMPLES), ('fe_benchmark_repeats', 3 + BENCHMARK_SAMPLES + 1)))
   # The CPU child runs locally and never launches CUDA. A GPU replay
   # report duplicated into both slots cannot establish an independent reference.
-  cpu_ok = (fe.accepted(cpu) and cpu.get('machine') == 'aarch64'
-            and not any(key in cpu for key in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay')))
-  exact = (same and bounded and plan_seen and repeats and row.get('fe_bindings_verified') is True and row.get('fe_warm_verified') is True
+  cpu_ok = fe.cpu_only(cpu, 'aarch64')
+  same_inputs = (cpu_ok and fe.valid_reference(gpu) and cpu['inputs_sha256'] == gpu.get('inputs_sha256')
+                 and cpu['reference'] == gpu.get('reference') and gpu.get('machine') == 'aarch64')
+  exact = (same and same_inputs and bounded and plan_seen and repeats and row.get('fe_bindings_verified') is True and row.get('fe_warm_verified') is True
            and row.get('fe_device_inputs_verified') is True and result.get('model_sha256') == MODEL_SHA
-           and cpu.get('reference') == gpu.get('reference')
            and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False
            and result.get('vehicle_inference_verified') is False and result.get('trt_version') == '10.3.0'
            and result.get('current_trial') == fe.TRIAL and row.get('name') == fe.TRIAL
            and row.get('sha256') == fe.CANDIDATE and 'cleanup_error' not in row
            and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
-           and cpu_ok and fe.accepted(gpu, require_gpu=True)
+           and fe.accepted(gpu, require_gpu=True)
            and row.get('cuda_graph_active') is gpu['cuda_graph_captured'])
   checked = (exact and result.get('state') == 'passed' and row.get('state') == 'fe_replay_passed'
              and fe.accepted(gpu, require_timing=True))
   answer = dict(synthetic_passed=checked, cpu_passed=cpu_ok, trt_version_verified=result.get('trt_version') == '10.3.0')
-  answer.update(same_outputs=same, memory_profile_verified=bounded, heap=memory, gpu_bit_exact=exact)
+  answer.update(same_outputs=same, same_inputs=same_inputs, memory_profile_verified=bounded, heap=memory, gpu_bit_exact=exact)
   if type(row.get('parser_cache_advised')) is bool:
     answer['parser_cache_advised'] = row['parser_cache_advised']
   peak = result.get('cpu_peak_kib')
@@ -198,7 +198,8 @@ def verdict(result, *, paced=False):
   for target, report in (('cpu', cpu), ('gpu', gpu)):
     if not isinstance(report, dict):
       continue
-    for key in ('static', 'recurrent', 'raw_vs_replay', 'repeat_vs_replay', 'candidate_call_ms'):
+    for key in ('static', 'recurrent', 'raw_vs_replay', 'repeat_vs_replay', 'candidate_call_ms',
+                'input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
       values = report.get(key)
       if isinstance(values, dict):
         answer[target+'_'+key] = {k: v for k, v in values.items() if type(v) in (int, float) and k in (

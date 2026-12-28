@@ -126,7 +126,9 @@ def test_one_trim_after_loading_assets_only(monkeypatch, fault):
 
 
 @pytest.mark.parametrize('change', ['none', 'truncated', 'extra', 'digest', 'source', 'candidate', 'frame_skip', 'short_header', 'link', 'failed',
-                                    'sidecar', 'no_load', 'wrong_version'])
+                                    'sidecar', 'no_load', 'wrong_version', 'foreign', 'no_arch', 'gpu_copy', 'converted',
+                                    'other_input', 'other_shape', 'another_run', 'other_history', 'foreign_pair', 'stale_nonce',
+                                    'thread_flag', 'original_flag'])
 def test_private_cpu_record(monkeypatch, tmp_path, change):
   original = tmp_path/'original'
   original.write_bytes(b'original')
@@ -138,15 +140,44 @@ def test_private_cpu_record(monkeypatch, tmp_path, change):
   body = bytes(148*2576*2)
   digest = hashlib.sha256(body).hexdigest()
   cpu = proof()['cpu_replay']
-  cpu.update(reference_outputs_sha256=digest, candidate_outputs_sha256=digest)
+  monkeypatch.setattr(fe.platform, 'machine', lambda: 'aarch64')
+  frames = ['1'*64] * 8 + ['2'*64] * 140
+  cpu.update(reference_outputs_sha256=digest, candidate_outputs_sha256=digest, inputs_sha256=fe._history_hash(frames))
   record = dict(trial=dict(name=fe.TRIAL, onnx=str(path), source=str(original), sha256=fe.CANDIDATE),
                 spec=dict(sha256=fe_bench.MODEL, frame_skip=4), contract=dict(sha256=fe_bench.MODEL),
-                reference=cpu['reference'], cpu_replay=cpu)
+                cpu_replay=cpu)
+  cpu['reference'].update(inputs_sha256=cpu['inputs_sha256'], interface_sha256=fe._interface_hash(record['contract'], record['spec']))
+  run_id = cpu['reference']['run_id']
   sidecar = change in ('sidecar', 'no_load', 'wrong_version')
   if sidecar:
     record['ort_sidecar_loaded'] = change != 'no_load'
     cpu['reference']['version'] = '1.23.2' if change != 'wrong_version' else '1.22.2'
-  if change == 'truncated':
+  if change == 'foreign_pair':
+    cpu['reference']['machine'] = cpu['machine'] = 'x86_64'
+  if change == 'stale_nonce':
+    cpu['reference']['run_id'] = '0'*32
+  if change == 'converted':
+    cpu['reference']['checked_uint8_to_fp16_images'] = ['img', 'big_img']
+  record['reference'] = dict(cpu['reference'], frame_hashes=frames)
+  if change == 'foreign':
+    cpu['machine'] = 'x86_64'
+  elif change == 'no_arch':
+    del cpu['machine']
+  elif change == 'gpu_copy':
+    cpu.update(cuda_graph_captured=True, raw_vs_replay={}, repeat_vs_replay={})
+  elif change == 'other_input':
+    cpu['inputs_sha256'] = '0' * 64
+  elif change == 'other_shape':
+    record['spec']['input_shapes'] = {'img': [1]}
+  elif change == 'another_run':
+    record['reference']['run_id'] = '0' * 32
+  elif change == 'thread_flag':
+    record['reference']['intra_op_threads'] = True
+  elif change == 'original_flag':
+    record['reference']['original_gpu_reference'] = 0
+  elif change == 'other_history':
+    frames[7], frames[8] = frames[8], frames[7]
+  elif change == 'truncated':
     body = body[:-1]
   elif change == 'extra':
     body += b'x'
@@ -165,13 +196,14 @@ def test_private_cpu_record(monkeypatch, tmp_path, change):
   stream = io.BytesIO(json.dumps(record).encode() + (b'' if change == 'short_header' else b'\n') + body)
   report = {}
   if change in ('none', 'sidecar'):
-    trial, baseline = fe._consume_cpu(stream, original, tmp_path, report, sidecar=sidecar)
+    trial, baseline = fe._consume_cpu(stream, original, tmp_path, report, sidecar=sidecar, run_id=run_id)
     assert report.get('ort_sidecar_loaded', False) is sidecar
     assert trial == record['trial'] and report['cpu_replay'] == cpu
     assert len(baseline[3]) == 148 and baseline[3][7][0] == 'static' and baseline[3][8][0] == 'recurrent'
   else:
     with pytest.raises(ValueError):
-      fe._consume_cpu(stream, original, tmp_path, report, sidecar=sidecar)
+      fe._consume_cpu(stream, original, tmp_path, report, sidecar=sidecar, run_id=run_id)
+    assert 'ort_sidecar_loaded' not in report
 
 
 @pytest.mark.parametrize('change', ['slow', 'no_plan', 'no_link', 'oom', 'missing_handoff', 'workspace', 'raw', 'cleanup', 'passed'])
@@ -210,6 +242,8 @@ def test_timing_is_independent_of_bit_parity(change, capsys):
                 production_cache_published=False)
   if change == 'passed':
     fe_bench.summarize(report, True)
+    with pytest.raises(fe_bench.Stop):
+      fe_bench.summarize({k: v for k, v in report.items() if k != 'same_inputs'}, True)
     report.pop('output_sha256')
   with pytest.raises(fe_bench.Stop):
     fe_bench.summarize(report, True)
@@ -295,7 +329,7 @@ def test_cpu_child_failure_preserves_counts_and_does_not_start_trt():
 import sys
 from pathlib import Path
 from openpilot.tools.jetson import fe_gelu as fe
-def deny(source, path, result):
+def deny(source, path, result, *, run_id):
   result['cpu_replay'] = {'static': {'different_values': 1}}
   raise ValueError('untrusted path')
 fe.prepare_comparison = deny

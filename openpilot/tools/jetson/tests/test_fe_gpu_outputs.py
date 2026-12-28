@@ -12,6 +12,49 @@ from openpilot.tools.jetson import fe_gelu as fe, model_accuracy
 from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 
+def history(feeds):
+  frames = [fe._input_hash(feeds)] * 148
+  return dict(machine=fe.platform.machine(), frame_hashes=frames, inputs_sha256=fe._history_hash(frames))
+
+
+def test_hash_binds_each_tensor_shape_and_the_exact_exported_image_values():
+  image = np.arange(65537, dtype=np.uint8)
+  state = np.zeros((1, 512), np.float16)
+  original = dict(img=image, big_img=image[::-1].copy(), features_buffer=state)
+  converted = dict(features_buffer=state.copy(), big_img=original['big_img'].astype(np.float16), img=image.astype(np.float16))
+  digest = fe._input_hash(original, original=True)
+  assert fe._input_hash(converted) == digest
+  for key in converted:
+    value = converted[key]
+    assert fe._input_hash({**converted, key: value[None]}) != digest
+    value.view(np.uint16).flat[-1] ^= 1
+    assert fe._input_hash(converted) != digest
+    value.view(np.uint16).flat[-1] ^= 1
+  with pytest.raises(ValueError, match='format'):
+    fe._input_hash(original)
+
+
+@pytest.mark.parametrize('frame', [0, 7, 8, 147])
+def test_identical_outputs_cannot_conceal_a_different_input_history(monkeypatch, frame):
+  from openpilot.tools.jetson.tests.test_fe_parity import evidence
+  out = np.zeros((1, 2576), np.float16)
+  feeds = {'features_buffer': np.zeros((1, 512), np.float16)}
+  groups = ['static'] * 8 + ['recurrent'] * 140
+  ref = dict(evidence()['reference'], **history(feeds))
+  baseline = (dict(sha256=MODEL_SHA), SimpleNamespace(sha256=MODEL_SHA), ref, tuple((group, out.tobytes()) for group in groups))
+
+  def sequence(contract, spec, step, *, original):
+    for i, group in enumerate(groups):
+      feeds['features_buffer'][0, -1] = -0. if i == frame else 0.
+      step(group, feeds)
+
+  monkeypatch.setattr(fe, '_sequence', sequence)
+  report = fe.compare(baseline, lambda _: {'outputs': out})
+  assert report['reference_outputs_sha256'] == report['candidate_outputs_sha256']
+  assert report['inputs_sha256'] != ref['inputs_sha256'] and 'frame_hashes' not in report['reference']
+  assert not report['bit_exact'] and not fe.accepted(dict(report, bit_exact=True))
+
+
 class InputTransfers:
   """Separate host and device images. A skipped transfer can leave the previous correct value."""
   def __init__(self, engine, upload, monkeypatch):
@@ -108,7 +151,7 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
   source = np.array([[1., 0.]], np.float16)
   target = np.empty_like(source)
   groups = ['static'] * 8 + ['recurrent'] * 140
-  baseline = (dict(sha256=MODEL_SHA), SimpleNamespace(sha256=MODEL_SHA), {},
+  baseline = (dict(sha256=MODEL_SHA), SimpleNamespace(sha256=MODEL_SHA), history({'img': source}),
               tuple((group, data.tobytes()) for group in groups))
   calls = []
 
@@ -171,7 +214,12 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
   transfers = InputTransfers(engine, upload, monkeypatch)
   monkeypatch.setattr(fe, '_sequence', sequence)
   if fault == 'valid':
-    assert fe.gpu_check({}, engine, baseline=baseline)['bit_exact']
+    report = fe.gpu_check({}, engine, baseline=baseline)
+    assert report['bit_exact']
+    for key in ('input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
+      stage_times = report[key]
+      assert stage_times['samples'] == 148
+      assert 0 <= stage_times['p95'] <= stage_times['maximum'] <= report['candidate_call_ms']['maximum']
     assert len(calls) == 444
   else:
     with pytest.raises(ValueError, match='finite|pinned'):
@@ -189,7 +237,7 @@ def test_pinned_input_audit_requires_independent_dense_fe_arrays(fault):
     fe.verify_pinned_inputs(engine, {'img': source})
 
 
-@pytest.mark.parametrize('swap', ['between', 'final', 'last_input', 'missing_h2d', 'missing_d2h', 'device_input_bit', 'late_sync', 'valid'])
+@pytest.mark.parametrize('swap', ['between', 'final', 'last_input', 'last_feed', 'missing_h2d', 'missing_d2h', 'device_input_bit', 'late_sync', 'valid'])
 def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
   host = np.zeros((1, 2576), np.float16)
   output = SimpleNamespace(host=host, host_ptr=host.ctypes.data, device_ptr=1, nbytes=host.nbytes)
@@ -222,15 +270,22 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
   if swap == 'between':
     output.host_ptr += 256
   groups = ['static'] * 8 + ['recurrent'] * 140
-  baseline = (dict(sha256=MODEL_SHA), SimpleNamespace(sha256=MODEL_SHA), {},
+  baseline = (dict(sha256=MODEL_SHA), SimpleNamespace(sha256=MODEL_SHA), history(feeds),
               tuple((group, host.tobytes()) for group in groups))
 
   def sequence(contract, spec, step, *, original):
     for group in groups:
+      if swap == 'last_feed' and calls == 9000:
+        feeds['img'][0, 0] = -0.
       step(group, feeds)
 
   monkeypatch.setattr(fe, '_sequence', sequence)
   transfers = InputTransfers(engine, lambda *_: None, monkeypatch)
+  if swap == 'last_feed':
+    with pytest.raises(ValueError, match='history'):
+      fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep)
+    assert calls == 9000  # Reject the altered input before dispatching the final frame.
+    return
   if swap == 'valid':
     report = fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep)
     assert fe.paced_passed(report) and calls == 9001 and not transfers.pending

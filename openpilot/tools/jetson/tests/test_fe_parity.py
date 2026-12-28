@@ -19,7 +19,10 @@ def evidence():
   return dict(source_sha256=MODEL_SHA, candidate_sha256=fe.CANDIDATE, synthetic=True, vehicle_approved=False,
               production_cache_published=False, bit_exact=True, static=counts(8), recurrent=counts(140),
               reference_outputs_sha256='a'*64, candidate_outputs_sha256='a'*64,
-              reference=dict(backend='onnxruntime', provider='CPUExecutionProvider', graph_optimization='disabled', original_gpu_reference=False),
+              inputs_sha256='d'*64,
+              reference=dict(backend='onnxruntime', provider='CPUExecutionProvider', graph_optimization='disabled', original_gpu_reference=False,
+                             checked_uint8_to_fp16_images=[],
+                             machine='aarch64', intra_op_threads=1, version='1.23.2', run_id='c'*32, interface_sha256='b'*64, inputs_sha256='d'*64),
               machine='aarch64', cuda_graph_captured=True, raw_vs_replay=counts(148), repeat_vs_replay=counts(148),
               candidate_call_ms=dict(samples=148, p95=20., maximum=49.9, at_least_50_ms=0))
 

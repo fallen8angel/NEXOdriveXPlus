@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '63be98b4088f96ddae7e9258f079f51e8e0f713a564801d9c1db34d4a92bea77'
+PAYLOAD_SHA = '73c949d530bd0322c0a939b861c61616eb3973d76abcbac4ce5b4125ca7fd92e'
 
 
 class Stop(RuntimeError):
@@ -687,12 +687,14 @@ def summarize(reply, run, *, paced=False):
     for key, title in (('plan_sha256', '시험 엔진'), ('output_sha256', '전체 출력')):
       if isinstance(reply.get(key), str) and re.fullmatch('[a-f0-9]{64}', reply[key]):
         print(title, 'SHA-256', reply[key])
-    print('합성 입력 148개에서 GPU 출력 및 반복 비교 비트 일치', reply.get('gpu_bit_exact') is True,
+    print('같은 실행의 CPU·GPU 입력 이력 일치', reply.get('same_inputs') is True)
+    print('합성 입력 148개에서 GPU 출력 및 반복 비교 비트 일치', reply.get('gpu_bit_exact') is True and reply.get('same_inputs') is True,
           '· 50ms 기한 및 실제 카메라 입력 검증은 별개입니다.')
     if type(reply.get('min_ram_mib')) is int:
       print('시험 중 최소 여유 RAM', reply['min_ram_mib'], 'MiB')
     for device in ('cpu', 'gpu'):
-      for group in ('static', 'recurrent', 'raw_vs_replay', 'repeat_vs_replay', 'candidate_call_ms'):
+      for group in ('static', 'recurrent', 'raw_vs_replay', 'repeat_vs_replay', 'candidate_call_ms',
+                    'input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
         row = reply.get(device+'_'+group)
         if isinstance(row, dict):
           print(device.upper(), group, {label(k): v for k, v in row.items() if type(v) in (int, float)})
@@ -717,7 +719,7 @@ def summarize(reply, run, *, paced=False):
       or (run and (reply.get('gpu_bit_exact') is not True
                    or not all(isinstance(reply.get(k), str) and re.fullmatch('[a-f0-9]{64}', reply[k])
                               for k in ('plan_sha256', 'output_sha256'))
-                   or reply.get('same_outputs') is not True
+                   or reply.get('same_outputs') is not True or reply.get('same_inputs') is not True
                    or reply.get('trt_version_verified') is not True or reply.get('cpu_passed') is not True))
       or phase != ('complete' if run else 'preflight_only')):
     raise Stop('검사 증거가 불완전합니다.')

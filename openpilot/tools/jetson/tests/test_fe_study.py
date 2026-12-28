@@ -98,6 +98,18 @@ def proof():
               trials=[row], cpu_replay=cpu, heap={name: dict(mark) for name in ('export', 'reference', 'cpu', 'handoff')})
 
 
+@pytest.mark.parametrize('key', ['run_id', 'machine', 'interface_sha256', 'inputs_sha256', 'intra_op_threads'])
+def test_matching_outputs_with_unrelated_cpu_history_are_rejected(key):
+  result = proof()
+  gpu = result['trials'][0]['gpu_replay']
+  gpu['reference'][key] = dict(run_id='7'*32, machine='x86_64', interface_sha256='1'*64,
+                               inputs_sha256='8'*64, intra_op_threads=True)[key]
+  gpu['inputs_sha256'] = gpu['reference']['inputs_sha256']
+  report = study.verdict(result)
+  assert report['same_outputs'] and not report['same_inputs'] and not report['synthetic_passed']
+  assert not report['gpu_bit_exact'] and 'output_sha256' not in report
+
+
 @pytest.mark.parametrize('fault', ['x86', 'unknown_cpu', 'same_record', 'mode', 'missing_mode', 'numeric', 'fallback'])
 def test_verdict_keeps_cpu_and_consistent_gpu_paths_separate(fault):
   result = proof()

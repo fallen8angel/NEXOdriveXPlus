@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import re
 import tempfile
 import time
 
@@ -57,13 +58,15 @@ def release_unused():
               available_after_kib=current >> 10)
 
 
-def prepare_comparison(source, directory, result):
+def prepare_comparison(source, directory, result, *, run_id=None):
   """Finish both CPU sessions before importing TensorRT or initialising CUDA in this worker."""
   memory = result['heap'] = {}
   trial = export(source, directory)
   memory['export'] = release_unused()
   require_reserve()
   baseline = reference(source)
+  if run_id is not None:
+    baseline[2]['run_id'] = run_id
   memory['reference'] = release_unused()
   require_reserve()
   result['cpu_replay'] = cpu_check(trial, baseline=baseline)
@@ -74,19 +77,19 @@ def prepare_comparison(source, directory, result):
   return trial, baseline
 
 
-def _cpu_payload(stream, source, directory, *, sidecar=False):
+def _cpu_payload(stream, source, directory, *, sidecar=False, run_id=None):
   """Anonymous, bounded handoff. Never pickle objects, inputs or ORT sessions."""
   evidence = {}
   try:
     if sidecar:
       from openpilot.tools.jetson import fe_ort
       with fe_ort.cpu_package(directory.parent):
-        trial, (contract, spec, reference_info, outputs) = prepare_comparison(source, directory, evidence)
+        trial, (contract, spec, reference_info, outputs) = prepare_comparison(source, directory, evidence, run_id=run_id)
         if reference_info.get('version') != fe_ort.VERSION:
           raise ValueError('Unexpected CPU package version')
         evidence['ort_sidecar_loaded'] = True
     else:
-      trial, (contract, spec, reference_info, outputs) = prepare_comparison(source, directory, evidence)
+      trial, (contract, spec, reference_info, outputs) = prepare_comparison(source, directory, evidence, run_id=run_id)
   except Exception:
     # Keep CPU mismatches available to the supervisor without exception text or filenames.
     stream.write(json.dumps({'failed': True, **evidence}, allow_nan=False).encode() + b'\n')
@@ -99,33 +102,42 @@ def _cpu_payload(stream, source, directory, *, sidecar=False):
     stream.write(data)
 
 
-def _consume_cpu(stream, source, directory, result, *, sidecar=False):
+def _consume_cpu(stream, source, directory, result, *, sidecar=False, run_id=None):
   stream.seek(0)
   header = stream.readline(128 << 10)
   if not header.endswith(b'\n'):
     raise ValueError('Invalid CPU handoff')
   record = json.loads(header)
-  result.update({key: record[key] for key in ('cpu_replay', 'heap') if key in record})
   cpu = record.get('cpu_replay')
-  if record.get('failed') or not accepted(cpu):
+  if not accepted(cpu):
+    result.update({key: record[key] for key in ('cpu_replay', 'heap') if key in record})
     raise ValueError('FE CPU preparation or parity failed')
+  if (record.get('failed') or not cpu_only(cpu, platform.machine()) or cpu['reference']['run_id'] != run_id
+      or record.get('ort_sidecar_loaded', False) is not sidecar):
+    raise ValueError('Foreign FE CPU replay')
   if sidecar:
     from openpilot.tools.jetson import fe_ort
     if record.get('ort_sidecar_loaded') is not True or cpu['reference'].get('version') != fe_ort.VERSION:
       raise ValueError('Unverified CPU reference package')
-    result['ort_sidecar_loaded'] = True
   # A failed child must report its CPU counts even when the vendor package is unavailable.
   from jetlink.spec import ModelSpec
   from openpilot.tools.jetson.prepare_engine import digest
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   trial, contract = record['trial'], record['contract']
+  reference_info = record['reference']
+  _verified_frames(reference_info)
+  # Plain dict equality would silently accept True for a single CPU thread
+  # or 0 for the explicit original_gpu_reference=False flag.
+  header = {k: v for k, v in reference_info.items() if k != 'frame_hashes'}
+  if (json.dumps(cpu['reference'], sort_keys=True, allow_nan=False) != json.dumps(header, sort_keys=True, allow_nan=False)
+      or cpu['reference']['interface_sha256'] != _interface_hash(contract, record['spec'])):
+    raise ValueError('FE CPU input contract changed')
   spec = ModelSpec.from_dict(record['spec'])
   candidate = directory / (TRIAL + '.onnx')
   if (trial.get('name') != TRIAL or trial.get('source') != str(source) or trial.get('onnx') != str(candidate)
       or candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_nlink != 1
       or trial.get('sha256') != CANDIDATE or digest(candidate) != CANDIDATE
-      or spec.frame_skip != 4 or spec.sha256 != MODEL_SHA or contract.get('sha256') != MODEL_SHA or digest(source) != MODEL_SHA
-      or record['reference'] != cpu['reference']):
+      or spec.frame_skip != 4 or spec.sha256 != MODEL_SHA or contract.get('sha256') != MODEL_SHA or digest(source) != MODEL_SHA):
     raise ValueError('FE CPU handoff identity changed')
   width = 2576 * 2
   size = (8 + FRAMES) * width
@@ -133,7 +145,8 @@ def _consume_cpu(stream, source, directory, result, *, sidecar=False):
   if len(data) != size or not hashlib.sha256(data).hexdigest() == cpu['reference_outputs_sha256'] == cpu['candidate_outputs_sha256']:
     raise ValueError('Incomplete or altered CPU reference')
   outputs = tuple(('static' if i < 8 else 'recurrent', data[i*width:(i+1)*width]) for i in range(8 + FRAMES))
-  return trial, (contract, spec, record['reference'], outputs)
+  result.update({key: record[key] for key in ('cpu_replay', 'heap', 'ort_sidecar_loaded') if key in record})
+  return trial, (contract, spec, reference_info, outputs)
 
 
 def isolated_comparison(source, directory, result, *, sidecar=False):
@@ -145,6 +158,9 @@ def isolated_comparison(source, directory, result, *, sidecar=False):
   if len(os.listdir('/proc/self/task')) != 1 or any(m in sys.modules for m in ('tensorrt', 'onnxruntime')):
     raise RuntimeError('FE preparation requires a fresh single-thread worker')
   parent = os.getpid()
+  # A fresh local generation for each fork, independent of files, boot IDs
+  # and other machines with the same architecture. This is not attestation.
+  run_id = os.urandom(16).hex()
   with os.fdopen(os.memfd_create('fe-reference', os.MFD_CLOEXEC), 'w+b') as stream:
     child = os.fork()
     if not child:
@@ -152,7 +168,7 @@ def isolated_comparison(source, directory, result, *, sidecar=False):
       try:
         if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
           os._exit(2)
-        _cpu_payload(stream, source, directory, sidecar=sidecar)
+        _cpu_payload(stream, source, directory, sidecar=sidecar, run_id=run_id)
         stream.flush()
       except BaseException:
         os._exit(1)
@@ -162,7 +178,7 @@ def isolated_comparison(source, directory, result, *, sidecar=False):
     result['cpu_peak_kib'] = usage.ru_maxrss
     if status != 0:
       raise RuntimeError('FE CPU process did not exit cleanly')
-    trial, baseline = _consume_cpu(stream, source, directory, result, sidecar=sidecar)
+    trial, baseline = _consume_cpu(stream, source, directory, result, sidecar=sidecar, run_id=run_id)
   result['heap']['handoff'] = release_unused()
   require_reserve()
   return trial, baseline
@@ -241,6 +257,47 @@ def recurrent_buffers(spec, *, original):
   return queue, dest
 
 
+def _interface_hash(contract, spec):
+  raw = json.dumps([contract, spec], sort_keys=True, separators=(',', ':'), allow_nan=False)
+  return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _input_hash(feeds, *, original=False):
+  """Hash every tensor as supplied to the candidate, before it can be overwritten."""
+  import numpy as np
+  digest = hashlib.sha256()
+  for name, value in sorted(feeds.items()):
+    image = original and name in ('img', 'big_img')
+    if not value.flags.c_contiguous or value.dtype != (np.uint8 if image else np.float16):
+      raise ValueError('Unexpected FE replay input format')
+    digest.update(json.dumps([name, value.shape]).encode())
+    if image:
+      # Only the two UINT8 inputs differ in the reviewed export. Limit
+      # temporary conversion to 64 KiB instead of copying whole images.
+      flat = value.reshape(-1)
+      for start in range(0, flat.size, 32768):
+        digest.update(flat[start:start+32768].astype(np.float16))
+    else:
+      digest.update(value)
+  return digest.hexdigest()
+
+
+def _history_hash(frames):
+  return hashlib.sha256(''.join(frames).encode('ascii')).hexdigest()
+
+
+def _sha(value):
+  return isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) is not None
+
+
+def _verified_frames(evidence):
+  frames = evidence.get('frame_hashes') if isinstance(evidence, dict) else None
+  if (not isinstance(frames, list) or len(frames) != 8 + FRAMES or not all(_sha(v) for v in frames)
+      or evidence.get('machine') != platform.machine() or evidence.get('inputs_sha256') != _history_hash(frames)):
+    raise ValueError('Incomplete or foreign FE input history')
+  return frames
+
+
 def reference(source):
   """Close ORT before the second session or TRT. Keep 762,496 output bytes, no images."""
   import numpy as np
@@ -265,14 +322,18 @@ def reference(source):
   release_unused()
   require_reserve()
   outputs = []
+  frames = []
   with closing(accuracy.CPUReference(source, threads=1, bounded_memory=True)) as original:
     def step(group, inputs):
+      frames.append(_input_hash(inputs, original=True))
       expected = original.run(inputs)
       validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
       outputs.append((group, expected['outputs'].tobytes()))
       return expected['outputs']
     _sequence(contract, spec, step, original=True)
-    return contract, spec, dict(original.evidence, intra_op_threads=1), tuple(outputs)
+    evidence = dict(original.evidence, intra_op_threads=1, machine=platform.machine(), frame_hashes=frames,
+                    inputs_sha256=_history_hash(frames), interface_sha256=_interface_hash(contract, spec.to_dict()))
+    return contract, spec, evidence, tuple(outputs)
 
 
 def compare(baseline, run, *, audit=None):
@@ -281,8 +342,11 @@ def compare(baseline, run, *, audit=None):
   contract, spec, evidence, outputs = baseline
   if contract['sha256'] != MODEL_SHA or spec.sha256 != MODEL_SHA or len(outputs) != 8 + FRAMES:
     raise ValueError('Incomplete FE baseline')
+  _verified_frames(evidence)
   report = dict(machine=platform.machine(), source_sha256=MODEL_SHA, candidate_sha256=CANDIDATE, synthetic=True,
-                vehicle_approved=False, production_cache_published=False, reference=evidence)
+                vehicle_approved=False, production_cache_published=False,
+                reference={k: v for k, v in evidence.items() if k != 'frame_hashes'})
+  inputs, input_times = [], []
   durations = []
   reference_hash = hashlib.sha256()
   candidate_hash = hashlib.sha256()
@@ -293,8 +357,11 @@ def compare(baseline, run, *, audit=None):
       raise ValueError('FE frame order changed')
     expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
     start = time.perf_counter_ns()
+    inputs.append(_input_hash(feeds))
+    checked = time.perf_counter_ns()
     actual = run(feeds)
     durations.append((time.perf_counter_ns() - start) / 1e6)
+    input_times.append((checked - start) / 1e6)
     record(report, group, actual, expected)
     # Bind the same ordered, complete FP16 sequence to both passes without retaining any images.
     reference_hash.update(data)
@@ -308,8 +375,11 @@ def compare(baseline, run, *, audit=None):
     raise ValueError('Incomplete FE replay')
   report['candidate_call_ms'] = dict(samples=len(durations), maximum=max(durations), p95=float(np.percentile(durations, 95)),
                                      at_least_50_ms=sum(v >= 50 for v in durations))
+  report['input_hash_ms'] = dict(samples=len(input_times), maximum=max(input_times), p95=float(np.percentile(input_times, 95)))
   report.update(reference_outputs_sha256=reference_hash.hexdigest(), candidate_outputs_sha256=candidate_hash.hexdigest())
-  report['bit_exact'] = (reference_hash.digest() == candidate_hash.digest()
+  report['inputs_sha256'] = _history_hash(inputs)
+  report['bit_exact'] = (report['inputs_sha256'] == evidence['inputs_sha256']
+                         and reference_hash.digest() == candidate_hash.digest()
                          and all(report[key]['different_values'] == 0 for key in ('static', 'recurrent')))
   return report
 
@@ -350,9 +420,13 @@ def reset_gpu_buffers(engine):
   return output.host
 
 
-def gpu_snapshot(engine, runner):
+def gpu_snapshot(engine, runner, stages=None):
   host = reset_gpu_buffers(engine)
+  if stages is not None:
+    stages.append(time.perf_counter_ns())
   values = runner()
+  if stages is not None:
+    stages.append(time.perf_counter_ns())
   if not isinstance(values, dict) or set(values) != {'outputs'} or values['outputs'] is not host:
     raise ValueError('FE replay lost the pinned output binding')
   return {'outputs': host.copy()}
@@ -468,18 +542,32 @@ def pinned_replay(engine, *, verify_buffers=None):
       raise ValueError('FE pinned replay graph changed')
     verify_buffers()
 
-  def run(feeds, *, raw=False):
+  def run(feeds, *, raw=False, stages=None):
+    if stages is not None:
+      stages.append(time.perf_counter_ns())
     verify()
     load_verified_inputs(engine, feeds)
-    value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run)
+    value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run, stages)
     verify_device_inputs(engine, feeds, verify)  # Included in both replay timing budgets.
+    if stages is not None:
+      stages.append(time.perf_counter_ns())
     return value
 
   return run, verify
 
 
 def gpu_check(trial, engine, *, baseline=None, replay=None):
+  import numpy as np
   run = replay if replay is not None else pinned_replay(engine)[0]
+  timings = []
+
+  def measured(feeds):
+    # Jetlink's synchronized run includes the engine's own transfers. Do
+    # not describe this host interval as CUDA kernel time or subtract it.
+    stamps = []
+    output = run(feeds, stages=stamps)
+    timings.append(stamps)
+    return output
 
   def audit(report, feeds, actual):
     # Account for only the first, synchronized inference in candidate_call_ms.
@@ -490,7 +578,10 @@ def gpu_check(trial, engine, *, baseline=None, replay=None):
     for group, raw in (('raw_vs_replay', True), ('repeat_vs_replay', False)):
       record(report, group, run(feeds, raw=raw), actual)
 
-  report = compare(baseline, run, audit=audit)
+  report = compare(baseline, measured, audit=audit)
+  for name, samples in zip(('input_setup_ms', 'engine_sync_ms', 'readback_check_ms'),
+                           np.diff(np.asarray(timings, dtype=np.int64), axis=1).T / 1e6, strict=True):
+    report[name] = dict(samples=len(samples), maximum=float(samples.max()), p95=float(np.percentile(samples, 95)))
   report['bit_exact'] &= all(report[name]['different_values'] == 0 for name in ('raw_vs_replay', 'repeat_vs_replay'))
   return report
 
@@ -546,9 +637,10 @@ def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, ob
   """Repeat independent FE cases at fixed deadlines. Never reuse a late slot or hide a dropped frame."""
   import numpy as np
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
-  contract, spec, _, outputs = baseline
+  contract, spec, evidence, outputs = baseline
   if contract['sha256'] != MODEL_SHA or spec.sha256 != MODEL_SHA or len(outputs) != 8 + FRAMES:
     raise ValueError('Incomplete FE baseline')
+  frames = _verified_frames(evidence)
   result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_gap_ns=0)
   previous = None
   panel = []
@@ -575,6 +667,8 @@ def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, ob
     if not slot <= dispatched < slot + PERIOD_NS:
       result['late'] += 1
       raise Finished
+    if _input_hash(feeds) != frames[count % len(frames)]:
+      raise ValueError('FE paced input history changed')
     actual = run(feeds)
     expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
     record(result, 'outputs', actual, expected)
@@ -626,19 +720,35 @@ def paced_passed(result):
           and _exact_row(row, PACED_FRAMES))
 
 
+def cpu_only(report, machine):
+  return (accepted(report) and report.get('machine') == machine
+          and isinstance(report['reference'].get('run_id'), str) and re.fullmatch('[a-f0-9]{32}', report['reference']['run_id']) is not None
+          and not any(key in report for key in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay')))
+
+
+def valid_reference(report):
+  if not isinstance(report, dict):
+    return False
+  ref = report.get('reference')
+  return (isinstance(ref, dict) and ref.get('backend') == 'onnxruntime' and ref.get('provider') == 'CPUExecutionProvider'
+          and report.get('machine') in ('x86_64', 'aarch64') and ref.get('machine') == report['machine']
+          and type(ref.get('intra_op_threads')) is int and ref['intra_op_threads'] == 1
+          and isinstance(ref.get('version'), str) and bool(ref['version']) and _sha(ref.get('interface_sha256'))
+          and _sha(ref.get('inputs_sha256')) and ref['inputs_sha256'] == report.get('inputs_sha256')
+          and ref.get('checked_uint8_to_fp16_images') == []
+          and ref.get('graph_optimization') == 'disabled' and ref.get('original_gpu_reference') is False)
+
+
 def accepted(report, require_timing=False, *, require_gpu=False):
-  import re
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   if (not isinstance(report, dict) or report.get('source_sha256') != MODEL_SHA or report.get('candidate_sha256') != CANDIDATE
       or report.get('bit_exact') is not True or report.get('vehicle_approved') is not False
       or report.get('production_cache_published') is not False or report.get('synthetic') is not True):
     return False
   digest = report.get('reference_outputs_sha256')
-  if not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest) or report.get('candidate_outputs_sha256') != digest:
+  if not _sha(digest) or report.get('candidate_outputs_sha256') != digest:
     return False
-  ref = report.get('reference')
-  if (not isinstance(ref, dict) or ref.get('backend') != 'onnxruntime' or ref.get('provider') != 'CPUExecutionProvider'
-      or ref.get('graph_optimization') != 'disabled' or ref.get('original_gpu_reference') is not False):
+  if not valid_reference(report):
     return False
   groups = {'static': 8, 'recurrent': FRAMES}
   if require_timing or require_gpu:

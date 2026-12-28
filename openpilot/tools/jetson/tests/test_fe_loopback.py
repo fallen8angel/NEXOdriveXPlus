@@ -1,0 +1,92 @@
+"""Simulated monotonic timestamps, real local TCP framing, no vehicle or external server."""
+
+import pytest
+
+from openpilot.tools.nexo_usb import fe_loopback as bench
+
+
+class Clock:
+  def __init__(self, offsets):
+    self.now = 100_000_000_000
+    self.ticks = iter([self.now + offset for offset in offsets])
+
+  def monotonic(self):
+    return self.now / 1e9
+
+  def monotonic_ns(self):
+    return self.now
+
+  def poll(self, _timeout):
+    self.now = next(self.ticks)
+    return False
+
+
+@pytest.mark.parametrize('offsets,missed,over', [
+  ([0, 50_000_000, 100_000_000, 150_000_000], 0, 0),
+  ([0, 100_000_000], 1, 1), ([0, 99_999_999], 0, 1), ([0, 50_000_001], 0, 1),
+])
+def test_tcp_deadline_boundary(monkeypatch, offsets, missed, over):
+  clock = Clock(offsets)
+  writer = bench.HudTx
+  monkeypatch.setattr(bench, 'time', clock)
+  monkeypatch.setattr(bench, 'HudTx', lambda client: writer(client, clock=clock.monotonic))
+  report = bench.loopback(clock, count=len(offsets))
+  assert report['missed_slots'] == missed
+  assert report['over_50ms'] == over
+  assert report['over_100ms'] == 0
+  assert report['max_gap_ms'] == max(b - a for a, b in zip(offsets, offsets[1:], strict=False)) / 1e6
+
+
+def test_cpu_deadline_boundary():
+  hud = dict(start=100., end=550., messages=9001, missed_slots=0, dropped=0, max_gap_ms=50.)
+  stamps = [100_000_000_000 + i*50_000_000 for i in range(9001)]
+  result = bench.joint_result(hud, [s/1e9 for s in stamps], 61)
+  assert result['cpu_max_gap_ms'] == 50. and result['joint_deadlines_met']
+  stamps[4] += 1
+  assert not bench.joint_result(hud, [s/1e9 for s in stamps], 61)['joint_deadlines_met']
+
+
+def test_split_costs_cover_full_completion_interval_and_preserve_deadline_gate():
+  start = 100_000_000_000
+  hud = dict(start_ns=start, end_ns=start+450_000_000_000, messages=9001, missed_slots=0, dropped=0, max_gap_ms=50.)
+  stamps = [start + i*50_000_000 for i in range(-1, 9002)]
+  starts = [s - 40_000_000 for s in stamps]
+  result = bench.joint_result(hud, stamps, 61, call_starts_ns=starts)
+  assert result['candidate_run'] == dict(samples=9000, mean_ms=40., p99_ms=40., max_ms=40.)
+  assert result['between_calls'] == dict(samples=9000, mean_ms=10., p99_ms=10., max_ms=10.)
+  assert result['cpu_completed_in_window'] == 9001 and result['joint_deadlines_met']
+  # The inference itself still takes 40 ms. A single extra ns between calls fails.
+  starts[100] += 1
+  stamps[100] += 1
+  result = bench.joint_result(hud, stamps, 61, call_starts_ns=starts)
+  assert result['candidate_run']['max_ms'] == 40.
+  assert result['between_calls']['max_ms'] == 10.000001
+  assert result['cpu_max_gap_ms'] == 50.000001 and not result['joint_deadlines_met']
+
+
+@pytest.mark.parametrize('starts', [[11, 21], [1, 9], [1], [1, 20]])
+def test_invalid_call_timeline_rejected(starts):
+  hud = dict(start_ns=1, end_ns=50, messages=9001, missed_slots=0, dropped=0, max_gap_ms=50.)
+  with pytest.raises(ValueError):
+    bench.joint_result(hud, [10, 20], 1, call_starts_ns=starts)
+
+
+def test_no_rounding_down_an_ambiguous_old_stamp():
+  with pytest.raises(ValueError, match='sub-nanosecond'):
+    bench.joint_result(dict(start=1., end=10.), [1.1, 1.1500000001], 1)
+
+
+def test_tcp_checks_count_towards_completed_gap(monkeypatch):
+  base = 100_000_000_000
+  clock = Clock([0, 50_000_000])
+  writer = bench.HudTx
+  monkeypatch.setattr(bench, 'time', clock)
+  monkeypatch.setattr(bench, 'HudTx', lambda client: writer(client, clock=clock.monotonic))
+  # Initial schedule, then poll, send, receive and validated completion for each message.
+  offsets = iter([0, 0, 0, 3_000_000, 4_000_000, 4_000_000, 50_000_000, 53_000_000, 54_000_001])
+  monkeypatch.setattr(clock, 'monotonic_ns', lambda: base + next(offsets))
+  report = bench.loopback(clock, count=2)
+  assert report['send_to_receive']['mean_ms'] == 3.
+  assert report['decode_and_validate']['max_ms'] == 1.000001
+  assert report['missed_slots'] == 0
+  assert report['max_gap_ms'] == 50.000001 and report['over_50ms'] == 1

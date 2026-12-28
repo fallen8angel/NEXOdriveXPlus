@@ -1,6 +1,7 @@
 """Native builder boundary is simulated. No GPU, driving or panel claims."""
 import hashlib
 import sys
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -85,6 +86,61 @@ def test_bad_build_sample_is_not_erased_by_recovery(monkeypatch):
   with experiments.build_memory() as stats:
     assert stats['incomplete'] is True
   assert stats['incomplete'] is True and stats['host_memavailable_min_bytes'] == 3100000 * 1024
+
+
+def test_parser_never_admits_the_previous_sample_during_a_stalled_read(monkeypatch):
+  entered, release = threading.Event(), threading.Event()
+
+  def read():
+    if threading.current_thread().name == 'nexo-build-memory':
+      entered.set()
+      if not release.wait(5):
+        raise OSError('simulated stalled read')
+      return 'MemAvailable: 2097151 kB'
+    return 'MemAvailable: 3145728 kB'
+
+  monkeypatch.setattr(experiments, 'Path', lambda _: SimpleNamespace(read_text=read))
+  with experiments.build_memory() as stats:
+    assert entered.wait(3)
+    try:
+      # The same guard runs just before the vendor's build_serialized_network.
+      assert experiments._sampled_minimum(stats, 1) is None
+    finally:
+      release.set()
+  assert stats['host_memavailable_min_bytes'] == (2 << 30) - 1024
+  assert stats['incomplete'] is True
+
+
+@pytest.mark.parametrize('invalid', ['2097152 bytes', '2097152 kB\nMemAvailable: 1 kB', '16777217 kB',
+                                     '3145728 kB\nMemTotal: 3145727 kB', ''])
+def test_inconsistent_memory_read_cannot_hide_behind_valid_minimum(monkeypatch, invalid):
+  bad = 'MemAvailable: ' + invalid
+  values = iter((bad, 'MemAvailable: 3145728 kB', bad))
+  monkeypatch.setattr(experiments, 'Path', lambda _: SimpleNamespace(read_text=lambda: next(values)))
+  monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', None)
+  snapshot = experiments.memory_snapshot()
+  with experiments.build_memory() as stats:
+    assert experiments._sampled_minimum(stats, 1) == 3 << 30
+  assert experiments._sampled_minimum(stats, 2) is None
+  baseline = {'MemAvailable_bytes': 3 << 30}
+  assert experiments.fe_build_minimum(dict(memory_before=snapshot, memory_after_build=baseline,
+                                           build_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30))) is None
+
+
+def test_dead_sampler_does_not_certify_recovered_boundaries(monkeypatch):
+  failure = threading.Event()
+
+  def read():
+    if threading.current_thread().name == 'nexo-build-memory':
+      failure.set()
+      raise RuntimeError('simulated observer error')
+    return 'MemAvailable: 3145728 kB'
+
+  monkeypatch.setattr(experiments, 'Path', lambda _: SimpleNamespace(read_text=read))
+  with experiments.build_memory() as stats:
+    assert failure.wait(3)
+  assert stats['samples'] == 2
+  assert experiments._sampled_minimum(stats, 2) is None
 
 
 def test_interrupted_build_preserves_diagnostic_only(capsys):
