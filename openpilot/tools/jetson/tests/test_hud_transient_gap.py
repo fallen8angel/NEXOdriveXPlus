@@ -624,6 +624,75 @@ def test_send_session_suspends_optional_data_during_delayed_state(tmp_path, monk
     assert original.sock.fileno() >= 0
 
 
+def test_ack_refresh_precedes_admission_pause_and_old_receipt_expiry(monkeypatch):
+  # Real ordered TCP, deterministic 20/40 ms polling and one older host snapshot.
+  from openpilot.tools.jetson.transport.base import LinkTimeout
+  with tcp_pair() as (original, peer):
+    tick = 0
+    def clock():
+      return 100. + tick * .02
+    tx = hud_tx.HudTx(original, clock)
+    numbers = iter(range(1, 1000))
+    client = SimpleNamespace(t=tx, _next_seq=lambda: next(numbers),
+      hello=lambda **kw: {ncm_display.DISPLAY_CAPABILITY: True, ncm_display.CAPABILITY: True,
+                          ncm_display.ACK_CAPABILITY: True})
+    frames, statuses, requests = [], [], []
+    last_hud = pending = None
+    def send(sender):
+      # A 10 Hz producer keeps the last snapshot available between ticks.
+      produced = tick - (tick - 2) % 5
+      if produced >= 0 and (not frames or produced > frames[-1]):
+        raw = json.dumps(dict(json.loads(packet()), sent=100. + produced * .02)).encode()
+        sender.t.send(Msg.HUD, sender._next_seq(), [raw])
+    def sleep(seconds):
+      nonlocal tick, last_hud, pending
+      while True:
+        try:
+          msg = peer.recv(.001)
+        except LinkTimeout:
+          break
+        if msg.msg_type == Msg.HUD:
+          last_hud = msg.seq
+          frames.append(tick)
+        else:
+          assert msg.msg_type == Msg.STATE_REQ and pending is None
+          requests.append(tick)
+          pending = (tick + 1 + len(requests) % 2, msg.seq, last_hud)
+      tick += 1
+      if pending is not None and tick == pending[0]:
+        _, seq, hud_seq = pending
+        age = .28 if len(requests) == 4 else .049659904
+        peer.send_json(Msg.STATE_RESP, seq, {'hud_rx_seq': hud_seq, 'hud_rx_age': age if hud_seq is not None else None})
+        pending = None
+    monkeypatch.setattr(ncm_display, 'publish', lambda state, **values: statuses.append(values))
+    publisher = SimpleNamespace(status={}, send=send)
+    ncm_display.send_session(client, publisher, lambda: tick < 100, clock=clock, sleep=sleep)
+    assert frames == list(range(2, 100, 5))
+    assert len(requests) >= 8 and min(b - a for a, b in zip(requests, requests[1:], strict=False)) >= 8
+    confirmed = [v['hud_rx_confirmed'] for v in statuses]
+    assert all(confirmed[confirmed.index(True):])
+    assert not publisher.status.get('state_optional_pause_count')
+    assert original.sock.fileno() >= 0
+
+
+@pytest.mark.parametrize('rtt,age', [(.17, .01), (.04, .48), (.04, .5)])
+def test_slow_reply_or_expired_receipt_does_not_accelerate_state(rtt, age):
+  with tcp_pair() as (original, peer):
+    now = [100.]
+    tx = hud_tx.HudTx(original, lambda: now[0])
+    tx.last_hud_seq = 7
+    poll = ncm_display.StatePoll(SimpleNamespace(t=tx, _next_seq=lambda: 8), lambda: now[0])
+    receipt = ncm_display.HudReceipt(tx, True)
+    assert poll.poll(receipt) is None
+    tx.pump()
+    assert peer.recv(.2).seq == 8
+    now[0] += rtt
+    peer.send_json(Msg.STATE_RESP, 8, {'hud_rx_seq': 7, 'hud_rx_age': age})
+    assert poll.poll(receipt) is not None
+    assert poll.next_request == 100.25
+    assert receipt.fresh_for == pytest.approx(.5 - age)
+
+
 def test_partial_hud_tail_can_finish_below_tcp_writable_threshold(monkeypatch):
   # Reproduce the byte counts of a partially queued HUD, including the wire header.
   with tcp_pair() as (original, peer):

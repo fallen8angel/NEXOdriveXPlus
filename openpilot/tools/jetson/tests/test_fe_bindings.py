@@ -36,6 +36,7 @@ def fe_engine():
   'valid', 'vectorized', 'padded', 'nonlinear', 'host_location', 'wrong_address', 'aliased_device',
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype',
+  'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
   'stale_warmup', 'stale_sample', 'stale_final', 'failed_reset',
   'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
   'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
@@ -119,6 +120,17 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       np.copyto(host, device)
       return {'outputs': host.copy() if broken == 'detached' else host}
     calls.append('run')
+    if fault.startswith('repeat_'):
+      host = items['outputs'].host
+      host.fill(0)
+      if calls.count('run') == {'repeat_warmup': 1, 'repeat_final': 6}.get(fault, 5):
+        if fault == 'repeat_detached':
+          return {'outputs': host.copy()}
+        if fault == 'repeat_mode':
+          engine.graph_exec = object()
+        else:
+          host[0, -1] = -0. if fault == 'repeat_signed_zero' else 1.
+      return {'outputs': host}
     if fault.startswith('stale_'):
       pending = {'stale_warmup': 1, 'stale_sample': 5, 'stale_final': 6}[fault]
       if calls.count('run') != pending:
@@ -158,6 +170,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   elif fault.startswith('startup_'):
     assert row['failed_phase'] == 'synthetic_inference' and calls == ['warm', 'close']
     assert engine.run is run and 'ValueError' in row['error'] and 'fe_warm_verified' not in row
+  elif fault.startswith('repeat_'):
+    assert row['failed_phase'] == 'synthetic_inference' and 'FE benchmark' in row['error']
+    assert calls.count('run') == {'repeat_warmup': 1, 'repeat_final': 6}.get(fault, 5)
+    assert calls[-1] == 'close' and 'fe_benchmark_repeats' not in row
   elif fault.startswith('stale_'):
     assert row['failed_phase'] == 'synthetic_inference' and 'finite' in row['error']
     assert calls.count('run') == {'stale_warmup': 1, 'stale_sample': 5, 'stale_final': 6}[fault]
@@ -170,6 +186,26 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   else:
     assert 'fe_bindings_verified' not in row and row['failed_phase'] == 'loading'
     assert calls == ['close'] and all(not b.host.any() for b in items.values())
+
+
+def test_fe_benchmark_checks_before_buffer_reuse_outside_timing(monkeypatch):
+  from openpilot.tools.jetson import onnx_contract
+  clock, host, checked = [0.], np.empty((1, 2576), np.float16), []
+  monkeypatch.setattr(onnx_contract, 'time', NS(perf_counter=lambda: clock[0]))
+
+  def run():
+    clock[0] += .004
+    return {'outputs': host}
+
+  def verify(values):
+    assert values['outputs'] is host
+    checked.append(int(host[0, -1]))
+    clock[0] += .100
+
+  timing = onnx_contract.benchmark_engine(NS(run=run), host.fill, {'outputs': host.shape},
+                                          {'outputs': host.dtype}, samples=20, verify=verify)
+  assert checked == list(range(23))
+  assert timing['synchronized_inference_ms']['max'] == pytest.approx(4)
 
 
 @pytest.mark.parametrize('failure', ['none', 'graph', 'exec', 'both'])

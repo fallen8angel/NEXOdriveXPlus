@@ -212,9 +212,32 @@ def panel_progress(record, previous):
   return at > previous[0] and writes > previous[1] and 0 <= vehicle - previous[2] <= writes - previous[1]
 
 
+def pause_count(value):
+  count = value.get('state_optional_pause_count')
+  return count if type(count) is int and 0 <= count < 1 << 63 else None
+
+
+def receipt_detail(value):
+  """Bounded fields from this exact status record. Never include session IDs or raw errors."""
+  health = value.get('state_health')
+  if health not in ('fresh', 'reply_unconfirmed', 'delayed_unconfirmed'):
+    health = '미확인'
+  paused = value.get('state_optional_paused')
+  count = pause_count(value)
+  age = as_dict(value.get('peer')).get('hud_rx_age')
+  rtt = value.get('state_rtt_ms')
+  def ms(n, scale=1):
+    return f'{n*scale:.2f}ms' if number(n) and n*scale < 1e9 else '미확인'
+  return (f'상태 응답 {health} · 왕복 {ms(rtt)} · 응답 당시 HUD 수신 경과 {ms(age, 1000)}'
+          + f' · 선택 데이터 보류 중 {paused if type(paused) is bool else "미확인"} · 보류 누적 {count if count is not None else "미확인"}')
+
+
 def analyze(samples):
   states, counters, previous, peaks = collections.Counter(), {}, {}, {}
   missing = resets = 0
+  failed = unknown = 0
+  first_unconfirmed = pause_start = pause_last = None
+  pauses_valid = True
   gap_context = {}
   has_counters = has_trace = False
   panel_valid = True
@@ -260,6 +283,20 @@ def analyze(samples):
     last_value = value
     if state != 'connected':
       continue
+    if value.get('hud_rx_confirmed') is not True:
+      failed += int(value.get('hud_rx_confirmed') is False)
+      unknown += int(value.get('hud_rx_confirmed') is not False)
+      if first_unconfirmed is None:
+        first_unconfirmed = f'+{seconds}초 · {receipt_detail(value)}'
+    count = pause_count(value)
+    if type(pid) is not int or pid <= 0 or not value.get('connection_id') or count is None:
+      pauses_valid = False
+    elif pause_start is None:
+      pause_start = count
+    else:
+      if count < (pause_last if pause_last is not None else pause_start):
+        pauses_valid = False
+      pause_last = count
     for key, metric in (('상태 왕복', value.get('state_rtt_ms')), ('전송', value.get('hud_send_ms')),
                         ('인코더 대기', pipeline.get('encoder_wait_ms')), ('렌더링', pipeline.get('render_ms')),
                         ('패널 쓰기', pipeline.get('panel_send_ms')), ('수신 간격', peer.get('hud_rx_gap_s'))):
@@ -291,6 +328,14 @@ def analyze(samples):
   print('마지막 유효 표본의 HUD 수신 확인', last_value.get('hud_rx_confirmed'),
         '표시 전용', as_dict(last_value.get('peer')).get('display_only'), '이 연결의 AI 활성화', last_value.get('inference_enabled'))
   print('관측된 누적값 증가분', counters or '미확인')
+  if states['connected']:
+    delta = '미확인'
+    if pauses_valid and pause_last is not None and not missing and not resets and set(states) == {'connected'}:
+      delta = f'{pause_last - pause_start}회'
+    print(f'연결 중 수신 확인 실패 표본 {failed}개 · 확인값 누락·형식 오류 {unknown}개 · 선택 데이터 보류 증가 {delta}')
+    print('선택 데이터 보류 횟수로 연결 끊김이나 화면 정지를 판단할 수 없습니다.')
+    if first_unconfirmed:
+      print('최초 HUD 수신 미확인 표본', first_unconfirmed)
   hud_gap_summary(last_value)
   error = as_dict(last_value.get('last_transport_error'))
   wire = as_dict(error.get('wire_send'))
@@ -963,15 +1008,22 @@ def remote_profile(*, fe=False):
     return False
   first = trace_point(reply, time.monotonic() - start)
   first_trace = as_dict(reply).get('hud_pipeline_trace')
-  stable = bool(identity) and renderer(status()) == identity
+  lost = '' if identity and renderer(status()) == identity else '시작 시 렌더러 정보 미확인 또는 변경'
 
   def samples():
-    nonlocal stable
+    nonlocal lost
     for sample in observe():
-      _, now, _, value = sample
-      updated = value.get('updated')
-      stable &= (renderer(value) == identity and number(updated) and 0 <= now - updated <= 1.
-                 and (value.get('pid'), value.get('connection_id')) == before[2:])
+      seconds, now, _, value = sample
+      if not lost:
+        updated = value.get('updated')
+        if not number(updated) or not 0 <= now - updated <= 1.:
+          lost = f'+{seconds}초 상태 시각 미확인 또는 유효 범위 초과'
+        elif (value.get('pid'), value.get('connection_id')) != before[2:]:
+          lost = f'+{seconds}초 콤마 HUD 세션 미확인 또는 변경'
+        elif not (current := renderer(value)):
+          lost = f'+{seconds}초 렌더러 정보 미확인'
+        elif current != identity:
+          lost = f'+{seconds}초 Jetson 부팅 또는 프로세스 식별값 변경'
       yield sample
 
   analyze(samples())
@@ -980,13 +1032,17 @@ def remote_profile(*, fe=False):
   if not reply:
     return False
   last = trace_point(reply, time.monotonic() - start2)
-  rate = trace_rate(first, last, start2 - start) if stable and renderer(status()) == identity else None
+  if not lost and renderer(status()) != identity:
+    lost = '종료 시 렌더러 정보 미확인 또는 변경'
+  rate = trace_rate(first, last, start2 - start) if not lost else None
   if rate:
     seconds, sent, hz, expired, waiting, gaps = rate
     print('H.264 전송 완료', seconds, '초 동안', sent, '회 · 초당', hz, '회 · 대기 화면 포함 · 실제 패널 FPS 미검증')
     print('해당 구간 인코더 만료', expired, '회 · 대기 진입', waiting, '회 · 패널 쓰기 간격 150ms 초과', gaps, '회')
   else:
-    print('연속된 렌더러와 전송 카운터를 확인할 수 없어 전송 속도 판정을 생략합니다.')
+    reason = lost or ('추적 시각 또는 카운터 미확인' if not first or not last else
+                      '시계 세대 변경' if first[-1] != last[-1] else '추적 기간 또는 전송 카운터 불일치')
+    print('전송 속도 판정 생략 ·', reason)
   end = time.monotonic()
   detail = request('performance')
   if not detail:
@@ -996,7 +1052,7 @@ def remote_profile(*, fe=False):
     print_renderer_start(reply['hud_pipeline_trace'], identity, as_dict(as_dict(detail.get('performance')).get('hud_pipeline')))
   if fe:
     final = memory_point(detail, renderer(status()))
-    if not stable or not memory_change(point, final, end - begin):
+    if lost or not memory_change(point, final, end - begin):
       print('동일 시간대의 렌더러 표본이 부족하여 메모리 변화는 미확인입니다.')
     print('원격 관측값으로 Offroad 또는 엔진 빌드를 승인하지 않습니다.')
   started = time.monotonic()
@@ -1034,20 +1090,58 @@ def parked_ai():
   return True
 
 
-def link_identity():
-  """Check the current display session only. P, brake and ignition are independently checked by both workers."""
+def usb_issues(net, previous):
+  issues = []
+  for i, name in enumerate(('ifindex', 'carrier', 'carrier_changes')):
+    if not net[i]:
+      issues.append(f'USB {name} 미확인')
+    elif i == 1 and net[i] != '1':
+      issues.append('USB carrier 비활성')
+    elif previous and net[i] != previous[i]:
+      issues.append(f'USB {name} 변경')
+  return issues
+
+
+def link_sample(previous=None):
+  """Do not re-read the status file after rejection. A later healthy record can hide a transient failure."""
   net = usb()
   sockets = listeners()
   snap = status()
   updated = snap.get('updated')
   peer = as_dict(snap.get('peer'))
-  if (not sockets or type(snap.get('pid')) is not int or snap['pid'] <= 0 or not snap.get('connection_id')
-      or not net[0] or net[1] != '1' or not net[2] or not number(updated)
-      or not 0 <= time.monotonic() - updated <= 1 or snap.get('state') != 'connected'
-      or peer.get('display_only') is not True or snap.get('inference_enabled') is not False
-      or snap.get('hud_rx_confirmed') is not True or ai_flags()[2] != '없음'):
-    return None
-  return net, sockets, snap.get('pid'), snap.get('connection_id')
+  pid, session = snap.get('pid'), snap.get('connection_id')
+  issues = usb_issues(net, previous[0] if previous else None)
+  for i, (label, current, present) in enumerate((
+      ('7000번 리스너', sockets, bool(sockets)), ('HUD PID', pid, type(pid) is int and pid > 0),
+      ('HUD 세션', session, bool(session))), 1):
+    if not present:
+      issues.append(f'{label} 미확인')
+    elif previous and current != previous[i]:
+      issues.append(f'{label} 변경')
+  age = time.monotonic() - updated if number(updated) else None
+  if age is None:
+    issues.append('상태 기록 시각 미확인')
+  elif not 0 <= age <= 1:
+    issues.append('상태 기록이 미래' if age < 0 else '상태 기록이 오래됨')
+  if snap.get('state') != 'connected':
+    issues.append('연결 상태 미확인')
+  if peer.get('display_only') is not True:
+    issues.append('표시 전용 미확인')
+  if snap.get('inference_enabled') is not False:
+    issues.append('추론 비활성 미확인')
+  if snap.get('hud_rx_confirmed') is not True:
+    issues.append('HUD 수신 미확인')
+  if ai_flags()[2] != '없음':
+    issues.append('Jetlink 비활성 미확인')
+  if issues:
+    if age is not None:
+      issues.append(f'기록 경과 {age:.6g}초')
+    return None, ' · '.join([*issues, receipt_detail(snap)])
+  return (net, sockets, pid, session), ''
+
+
+def link_identity():
+  return link_sample()[0]
 
 
 def persistent_bulk(before):

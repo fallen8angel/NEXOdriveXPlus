@@ -80,6 +80,9 @@ def test_profile_no_active_actions(monkeypatch, capsys, fault):
   output = capsys.readouterr().out
   assert token not in output
   assert ('초당 10.0 회' in output) == (fault == 'none')
+  if fault in ('renderer', 'old', 'count', 'clock', 'time'):
+    assert {'renderer': '+30초 Jetson 부팅 또는 프로세스 식별값 변경', 'old': '추적 시각 또는 카운터 미확인',
+            'count': '추적 기간 또는 전송 카운터 불일치', 'clock': '시계 세대 변경', 'time': '추적 기간 또는 전송 카운터 불일치'}[fault] in output
   if fault in ('busy', 'session'):
     assert calls == (['hud_trace'] if fault == 'session' else [])
   else:

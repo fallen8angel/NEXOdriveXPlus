@@ -89,6 +89,7 @@ def proof():
              memory_after=dict(MemAvailable_bytes=4 << 30),
              state='fe_replay_passed', sha256=study.fe_gelu.CANDIDATE, plan_sha256='f'*64,
              workspace_bytes=256<<20, parser_link_released=True, fe_bindings_verified=True, fe_warm_verified=True,
+             fe_benchmark_repeats=24, warmup_runs=3, measured_runs=20,
              gpu_replay=dict(verified), production_cache_published=False, vehicle_approved=False)
   return dict(state='passed', model_sha256=cli.MODEL, trt_version='10.3.0', current_trial=study.fe_gelu.TRIAL,
               production_cache_published=False, driving_activation_performed=False, vehicle_inference_verified=False,
@@ -104,6 +105,17 @@ def test_verdict_requires_verified_fe_bindings(flag, key):
     del row[key]
   else:
     row[key] = flag
+  report = study.verdict(result)
+  assert not report['gpu_bit_exact'] and not report['synthetic_passed']
+
+
+@pytest.mark.parametrize('key,value', [
+  ('fe_benchmark_repeats', None), ('fe_benchmark_repeats', 23), ('fe_benchmark_repeats', 24.),
+  ('warmup_runs', 2), ('measured_runs', 19),
+])
+def test_verdict_requires_complete_fe_benchmark(key, value):
+  result = proof()
+  result['trials'][0][key] = value
   report = study.verdict(result)
   assert not report['gpu_bit_exact'] and not report['synthetic_passed']
 

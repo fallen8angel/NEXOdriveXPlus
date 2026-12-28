@@ -1,7 +1,9 @@
 """Jetson HUD atlas commit / rollback with a tiny simulated desktop GL texture."""
 import ctypes as ct
+import sys
 from types import SimpleNamespace as NS
 
+import numpy as np
 import pytest
 
 from openpilot.tools.jetson import hud, hud_font as atlas
@@ -93,7 +95,8 @@ def test_skip_before_resolving_desktop_calls(monkeypatch, version):
 
 
 @pytest.mark.parametrize('fault', ['ok', 'discarded', 'overwritten', 'gray', 'readback', 'padding', 'glyph'])
-def test_crop_is_lossless_including_repeat_boundary(monkeypatch, fault):
+@pytest.mark.parametrize('direct', [False, True])
+def test_crop_is_lossless_including_repeat_boundary(monkeypatch, fault, direct):
   # Reduced texture dimensions, original number of glyphs and four-pixel padding.
   width, height, rows = 8, 32, 8
   for key, value in (('WIDTH', width), ('HEIGHT', height), ('ROWS', rows)):
@@ -135,6 +138,84 @@ def test_crop_is_lossless_including_repeat_boundary(monkeypatch, fault):
     dest[width*y:width*(y+h)] = ct.string_at(ptr, w*h)
 
   gl = NS(glGetTextureSubImage=read, glTextureSubImage2D=write, glGetError=lambda: 0)
-  assert atlas._copy_mask(gl, 7, 9, target) == (fault == 'ok')
+  pixels = None
+  if direct:
+    pixels = np.full((width*height, 2), 255, np.uint8)
+    pixels[:, 1] = src
+    if fault == 'gray':
+      pixels[24*width, 0] = 254
+  assert atlas._copy_mask(gl, 0 if direct else 7, 9, target, pixels) == (fault == 'ok')
   if fault == 'ok':
     assert dest == src[:width*(target-4)] + src[-width*4:]
+
+
+@pytest.mark.parametrize('fault', ['ok', 'version', 'font', 'charset', 'glyphs', 'atlas', 'partial', 'upload', 'raised'])
+def test_direct_ownership_and_fallback(monkeypatch, fault):
+  # Give each image a unique token. A failed halfway conversion must release
+  # both the replaced and the still-original images exactly once via raylib.
+  released, calls, levels = [], [], []
+  monkeypatch.setattr(hud, 'RENDER_TIMING', {})
+  monkeypatch.setattr(atlas, 'WIDTH', 8)
+  monkeypatch.setattr(atlas, 'HEIGHT', 32)
+  monkeypatch.setattr(atlas, '_storage_height', lambda f: 16)
+  gl = NS(glGetIntegerv=lambda *a: None, glGetError=lambda: 0)
+  monkeypatch.setattr(atlas, '_desktop_gl', lambda: gl)
+  monkeypatch.setattr(atlas, '_replace', lambda *a: fault != 'upload')
+
+  def image(name, valid=True):
+    return NS(name=name, width=1, height=1, format=2, data=valid)
+
+  def crop(im, rect):
+    if fault == 'raised' and rect.x == 1:
+      raise ValueError('simulated binding error')
+    return image('crop' + str(rect.x), not (fault == 'partial' and rect.x == 1))
+
+  class Font:
+    glyphs = None
+    texture = NS(id=0, height=16)
+    recs = [NS(x=i, width=1, height=1) for i in range(2)]
+
+    def __getitem__(self, index):
+      return self
+
+  def unload(font):
+    released.extend(g.image.name for g in font.glyphs)
+
+  def create(kind, *args):
+    return {'Font *': Font(), 'Image *': [None], 'int[]': b'cp'}[kind]
+
+  def generate(*args):
+    return NS(name='atlas', width=8, height=32, mipmaps=1, format=2, data=None if fault == 'atlas' else bytes(512))
+
+  ffi = NS(new=create, addressof=lambda f, key: f.recs, buffer=lambda x, *a: x, from_buffer=lambda _, x: x)
+  glyphs = [NS(image=image(f'old{i}')) for i in range(2)]
+  lib = NS(GetFontDefault=lambda: NS(texture=NS(id=5)), LoadFontData=lambda *a: None if fault == 'glyphs' else glyphs,
+           GenImageFontAtlas=generate, ImageFromImage=crop, UnloadImage=lambda im: released.append(im.name), UnloadFont=unload)
+  rl = NS(ffi=ffi, rl=lib, PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA=2), set_trace_log_level=levels.append,
+          TraceLogLevel=NS(LOG_ERROR=5, LOG_WARNING=4))
+  monkeypatch.setitem(sys.modules, 'raylib', NS(rl=lib, __version__='other' if fault == 'version' else '5.5.0.4'))
+  file = NS(exists=lambda: True, stat=lambda: NS(st_size=11409572), read_bytes=lambda: b'ttf')
+  renderer = NS(_font_candidates=lambda: [file], _navi_font_codepoints=lambda: [1, 2], _owns_korean_font=False)
+  hashes = {b'ttf': 'e1656b065f0249609b86139a30abba71f0a37edb2f0b325f6f7e9f5d35979de1',
+            b'cp': '9fd6886fce63f206a1600d923fe5ffaefaa2378822be07649bfe0f61b79d90ae'}
+  hashes.update({k: '' for k, err in [(b'ttf', 'font'), (b'cp', 'charset')] if fault == err})
+  monkeypatch.setattr(atlas, 'hashlib', NS(sha256=lambda b: NS(hexdigest=lambda: hashes[b])))
+  monkeypatch.setitem(globals(), 'KOREAN_FONT_BASE_SIZE', 32)
+  monkeypatch.setattr(atlas, 'compact', lambda *a: False)
+  stock = object()
+
+  def load(instance):
+    calls.append(instance)
+    return stock
+
+  result = hud.observe_font(load, rl)(renderer)
+  assert (result is stock) == (fault != 'ok')
+  assert len(calls) == int(fault != 'ok') and renderer._owns_korean_font == (fault == 'ok')
+  if fault == 'ok':
+    assert sorted(released) == ['atlas', 'old0', 'old1']
+    unload(result)
+  assert levels == ([] if fault in ('version', 'font', 'charset') else [5, 4])
+  expected = [] if fault in ('version', 'font', 'charset', 'glyphs') else ['old0', 'old1', 'atlas']
+  if fault in ('ok', 'partial', 'upload', 'raised'):
+    expected.extend(['crop0'] if fault == 'raised' else ['crop0', 'crop1'])
+  assert sorted(released) == sorted(expected)

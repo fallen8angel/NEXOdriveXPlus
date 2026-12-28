@@ -490,17 +490,36 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         np.copyto(engine.host_input(name), value)
     prepare(None)  # FE warm runs each reset their own host and device output.
     row['state'] = 'synthetic_inference'
+    check_repeat = None
+    repeats = 0
     if trial['name'] == fe_gelu.TRIAL:
       row['warm_mode'] = fe_gelu.checked_warm(engine)
       verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
       row['fe_warm_verified'] = True
+      # All benchmark calls use exactly the same stimulus as the checked warm run.
+      # Retain 5,152 bytes, never a view reused by the next asynchronous transfer.
+      host, graph = engine.outputs['outputs'].host, engine.graph_exec
+      expected = host.tobytes()
+
+      def check_repeat(values):
+        nonlocal repeats
+        if values['outputs'] is not host or engine.graph_exec is not graph or host.tobytes() != expected:
+          raise ValueError(f'FE benchmark output, binding or CUDA graph changed at repeat {repeats + 1}')
+        repeats += 1
     else:
       row['warm_mode'] = engine.warm()
     timing = benchmark_engine(engine, prepare, {n: tuple(v['shape']) for n, v in expected_io['outputs'].items()},
-                              {n: b.dtype for n, b in engine.outputs.items()}, samples=samples)
+                              {n: b.dtype for n, b in engine.outputs.items()}, samples=samples, verify=check_repeat)
     if trial['name'] == fe_gelu.TRIAL:
       feeds.clear()  # The independent replay generates its own inputs.
-      outputs = fe_gelu.gpu_snapshot(engine, engine.run)
+      fe_gelu.reset_gpu_output(engine)
+      values = engine.run()
+      validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
+      check_repeat(values)
+      if repeats != timing['warmup_runs'] + samples + 1:
+        raise ValueError('Incomplete FE benchmark readbacks')
+      row['fe_benchmark_repeats'] = repeats
+      outputs = {'outputs': host.copy()}
     else:
       outputs = {n: v.copy() for n, v in engine.run().items()}
     validate_outputs(outputs, {n: tuple(v['shape']) for n, v in expected_io['outputs'].items()},

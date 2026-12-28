@@ -19,6 +19,7 @@ from openpilot.tools.jetson.hud_memory import boot_crossing, service_memory, sta
 from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 ROOT = prepare_engine.ROOT
+BENCHMARK_SAMPLES = 20
 
 
 class Blocked(RuntimeError):
@@ -105,7 +106,7 @@ def worker(parent, release, stage, paced=False, sidecar=False):
     os.dup2(sink.fileno(), 2)
   os.environ.update(CUDA_CACHE_DISABLE='1', TMPDIR=str(stage), CUDA_MODULE_LOADING='LAZY')
   tempfile.tempdir = str(stage)
-  engine_experiments.worker(ROOT, release, stage, 20, fe_gelu.TRIAL, paced=paced, fe_sidecar=sidecar)
+  engine_experiments.worker(ROOT, release, stage, BENCHMARK_SAMPLES, fe_gelu.TRIAL, paced=paced, fe_sidecar=sidecar)
 
 
 def verdict(result, *, paced=False):
@@ -141,7 +142,10 @@ def verdict(result, *, paced=False):
              and type(row.get('workspace_bytes')) is int and row['workspace_bytes'] == 256 << 20
              and row.get('strict_fp32') is True and row.get('fp16_flag') is False
              and type(row.get('optimization_level')) is int and row['optimization_level'] == 1)
-  exact = (same and bounded and plan_seen and row.get('fe_bindings_verified') is True and row.get('fe_warm_verified') is True
+  # Three benchmark warmups, every timed sample and one independent final readback.
+  repeats = all(type(row.get(key)) is int and row[key] == count for key, count in (
+    ('warmup_runs', 3), ('measured_runs', BENCHMARK_SAMPLES), ('fe_benchmark_repeats', 3 + BENCHMARK_SAMPLES + 1)))
+  exact = (same and bounded and plan_seen and repeats and row.get('fe_bindings_verified') is True and row.get('fe_warm_verified') is True
            and result.get('model_sha256') == MODEL_SHA
            and cpu.get('reference') == gpu.get('reference')
            and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False

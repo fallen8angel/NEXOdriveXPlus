@@ -10,7 +10,7 @@ import pytest
 
 from openpilot.tools.jetson import fe_study as study, nexo_n16_candidate_supervisor as supervisor, snapshot
 from openpilot.tools.jetson.tests import test_fe_study
-from openpilot.tools.nexo_usb import fe_bench as cli
+from openpilot.tools.nexo_usb import fe_bench as cli, fe_check
 
 runtime = test_fe_study.runtime
 
@@ -43,7 +43,8 @@ def guard(monkeypatch):
     monkeypatch.delenv(name, raising=False)
   probe = SimpleNamespace(UDC=Path('usb'), read=lambda p: 'configured' if p.name == 'state' else 'super-speed')
   net = ('11', '1', '4')
-  check = SimpleNamespace(ai_flags=lambda: ('0', '1', '없음'), usb=lambda: net, link_identity=lambda: (net, {'100'}, 123, 'session'))
+  check = SimpleNamespace(ai_flags=lambda: ('0', '1', '없음'), usb=lambda: net, usb_issues=fe_check.usb_issues,
+                          link_sample=lambda prev: ((net, {'100'}, 123, 'session'), ''))
   return cli.ParkedGuard(probe, check, SimpleNamespace(get=lambda k: b'fe', get_bool=lambda k: False), Feed())
 
 
@@ -81,10 +82,10 @@ def test_required_signals(service, attr):
 def test_session_changes(guard, change):
   guard()
   if change == 'hud':
-    guard.check.link_identity = lambda: None
+    guard.check.link_sample = lambda prev: (None, 'HUD 수신 미확인')
   elif change == 'listener':
     previous = guard.identity
-    guard.check.link_identity = lambda: (previous[0], {'new'}, *previous[2:])
+    guard.check.link_sample = lambda prev: ((previous[0], {'new'}, *previous[2:]), '')
   elif change == 'usb':
     guard.check.usb = lambda: ('11', '1', '5')
   elif change == 'car':

@@ -8,6 +8,36 @@ from openpilot.tools.jetson import hud, hud_memory, manage, performance_history 
 from openpilot.tools.nexo_usb import fe_check as check
 
 
+@pytest.mark.parametrize('hidden,width,height,expected', [
+  (True, 1920, 480, (32, 32)), (False, 1920, 480, (1920, 480)),
+  (True, 1920, 462, (1920, 462)), (True, 800, 480, (800, 480)),
+])
+def test_hidden_window_never_resizes_capture_targets(hidden, width, height, expected):
+  calls = []
+  def init(w, h, title):
+    assert rl.init_window is init
+    calls.append((w, h))
+  rl = NS(init_window=init)
+  renderer = NS(width=width, height=height)
+  def start(obj, hidden):
+    rl.init_window(obj.width, obj.height, 'HUD')
+    return obj.width, obj.height
+  wrapped = hud.trim_after_assets(start, rl)
+  assert wrapped(renderer, hidden=hidden) == (width, height)
+  assert calls == [expected] and rl.init_window is init
+
+
+def test_hidden_window_failure_restores_api():
+  def init(*args):
+    pytest.fail('must not initialize')
+  rl = NS(init_window=init)
+  def fail(renderer, hidden):
+    raise ValueError('open')
+  with pytest.raises(ValueError, match='open'):
+    hud.trim_after_assets(fail, rl)(None, hidden=True)
+  assert rl.init_window is init
+
+
 @pytest.mark.parametrize('font', [{}, dict(start_font_r8=1, start_font_rows=2048, start_font_copy_ms=84.281),
                                   dict(start_font_r8=0, start_font_copy_ms=.1)])
 def test_font_milliseconds_never_replace_scheduler_interval(monkeypatch, font):

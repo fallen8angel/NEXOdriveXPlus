@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'f9f76faa2d7651b7f8386869c9c3ec34b8fe37fa2ce6d5c46600b60e9e24eaa2'
+PAYLOAD_SHA = '0749ef3c2a572878e7b551c1456a0ad4eec2ea56a22c71c5c8dfb067167818f6'
 
 
 class Stop(RuntimeError):
@@ -309,13 +309,14 @@ class ParkedGuard:
     if force or time.monotonic() >= self.next_link:
       if not current_nexo(self.params.get('CarParams')):
         raise Stop('현재 차량이 넥쏘 FE인지 확인할 수 없습니다.')
-      identity = self.check.link_identity()
+      identity, reason = self.check.link_sample(self.identity)
       if not identity or (self.identity is not None and identity != self.identity):
-        raise Stop('NCM·7000번 리스너·표시 전용 HUD 연결이 없거나 바뀌었습니다.')
+        raise Stop('정차 감시 중 연결 조건 미충족 · ' + (reason or 'HUD 세션 변경'))
       self.identity = identity
       self.next_link = time.monotonic() + 1
-    if self.check.usb() != self.identity[0]:
-      raise Stop('USB 연결이 변경되었습니다.')
+    net = self.check.usb()
+    if net != self.identity[0]:
+      raise Stop(' · '.join(self.check.usb_issues(net, self.identity[0])))
     self.sm.update(50)
     now = time.monotonic()
     if self.last is not None and not 0 <= now - self.last <= .25:

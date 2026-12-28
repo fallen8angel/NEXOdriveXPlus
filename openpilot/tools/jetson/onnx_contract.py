@@ -90,7 +90,7 @@ def validate_outputs(values, shapes, dtypes=None):
     raise ValueError('NEXO TensorRT output shape/dtype/finite contract failed')
 
 
-def benchmark_engine(engine, prepare, shapes, dtypes, warmups=3, samples=20):
+def benchmark_engine(engine, prepare, shapes, dtypes, warmups=3, samples=20, *, verify=None):
   """Time synchronized engine.run(), including transfers; never a kernel-only claim."""
   import numpy as np
   if type(warmups) is not int or type(samples) is not int or not 1 <= warmups <= 20 or not 2 <= samples <= 100:
@@ -102,6 +102,8 @@ def benchmark_engine(engine, prepare, shapes, dtypes, warmups=3, samples=20):
     values = engine.run()  # Pinned TrtEngine.run() synchronizes its CUDA stream.
     elapsed = (time.perf_counter() - started) * 1000
     validate_outputs(values, shapes, dtypes)
+    if verify is not None:
+      verify(values)  # Outside the timed interval, before a subsequent run reuses pinned outputs.
     if not np.isfinite(elapsed) or elapsed < 0:
       raise ValueError('Invalid synchronized inference timing')
     if index >= warmups:

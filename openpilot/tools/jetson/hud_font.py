@@ -4,7 +4,9 @@ Keep raylib's original glyphs, metrics, pixel coordinates, padding and CPU image
 newly loaded, private GL texture can change, before its first draw.
 """
 import ctypes as ct
+import hashlib
 import re
+import time
 
 WIDTH, HEIGHT, ROWS = 8192, 4096, 128
 TEXTURE_2D, RG8, R8 = 0x0DE1, 0x822B, 0x8229
@@ -67,19 +69,22 @@ def _storage_height(font):
   return HEIGHT//2
 
 
-def _copy_mask(gl, source, dest, height):
+def _copy_mask(gl, source, dest, height, pixels=None):
   import numpy as np  # Already loaded by cluster_renderer.
   # Bounded strips avoid a second 64 MiB host copy. Width is aligned for all
   # legal pack/unpack alignments. Verify every source and destination texel.
   count = WIDTH * ROWS
-  pair = np.empty((count, 2), np.uint8)
+  pair = np.empty((count, 2), np.uint8) if pixels is None else None
   alpha = np.empty(count, np.uint8)
   check = np.empty(count, np.uint8)
   # Read the lower half first. Only discard completely transparent rows.
   # The final strip of the retained half takes the original wrap boundary.
   tail = None
   for y in (*range(height, HEIGHT, ROWS), *range(0, height, ROWS)):
-    gl.glGetTextureSubImage(source, 0, 0, y, 0, WIDTH, ROWS, 1, RG, UBYTE, pair.nbytes, pair.ctypes.data)
+    if pixels is None:
+      gl.glGetTextureSubImage(source, 0, 0, y, 0, WIDTH, ROWS, 1, RG, UBYTE, pair.nbytes, pair.ctypes.data)
+    else:
+      pair = pixels[y*WIDTH:y*WIDTH + count]
     if gl.glGetError() or pair[:, 0].min() != 255:
       return False
     alpha[:] = pair[:, 1]
@@ -115,7 +120,11 @@ def compact(font, rl):
     return False
   if not _layout(gl, old.id, RG8, (RED, RED, RED, GREEN), HEIGHT):
     return False
-  height = _storage_height(font)
+  return _replace(gl, font, rl, _storage_height(font))
+
+
+def _replace(gl, font, rl, height, pixels=None):
+  previous = font.texture.id
   discard = ct.c_uint()
   gl.glCreateTextures(TEXTURE_2D, 1, ct.byref(discard))
   try:
@@ -125,14 +134,93 @@ def compact(font, rl):
     gl.glTextureStorage2D(new, 1, R8, WIDTH, height)
     for key, value in (*SAMPLER.items(), *zip(SWIZZLE, (1, 1, 1, RED), strict=True)):
       gl.glTextureParameteri(new, key, value)
-    if not _layout(gl, new, R8, (1, 1, 1, RED), height) or not _copy_mask(gl, old.id, new, height):
+    if not _layout(gl, new, R8, (1, 1, 1, RED), height) or not _copy_mask(gl, previous, new, height, pixels):
       return False
     # Transfer the verified texture to raylib in one assignment. Until here
     # every failure releases only the candidate, preserving the native atlas.
-    previous = old.id
-    font.texture = rl.Texture(new, WIDTH, height, 1, fmt.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
+    font.texture = rl.Texture(new, WIDTH, height, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
     discard.value = previous
     return True
   finally:
     if discard.value:
       gl.glDeleteTextures(1, ct.byref(discard))
+
+
+def _from_image(gl, font, rl, atlas):
+  """Mirror raylib 5.5 LoadFontFromMemory's CPU glyphs before uploading the mask."""
+  import numpy as np
+  ffi, lib = rl.ffi, rl.rl
+  fmt = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA
+  if (not atlas.data or (atlas.width, atlas.height, atlas.mipmaps, atlas.format) != (WIDTH, HEIGHT, 1, fmt)
+      or _storage_height(font) != HEIGHT//2):
+    return None
+  # These images are owned by raylib. Keep the glyph array valid for UnloadFont
+  # even if only part of it was converted. A CFFI field aliases its parent, so
+  # save the old Image *by value* before transferring the new allocation.
+  old = ffi.new('Image *')
+  for i in range(font.glyphCount):
+    rect, glyph = font.recs[i], font.glyphs[i]
+    if not (0 <= rect.x <= rect.x + rect.width <= WIDTH and rect.width == glyph.image.width and rect.height == glyph.image.height):
+      return None
+    new = lib.ImageFromImage(atlas, rect)
+    if (new.width, new.height, new.format) != (rect.width, rect.height, fmt) or (new.width and new.height and not new.data):
+      lib.UnloadImage(new)
+      return None
+    old[0] = glyph.image
+    glyph.image = new
+    lib.UnloadImage(old[0])
+  # No borrowed memory escapes this call. The atlas remains alive through readback.
+  pixels = np.frombuffer(ffi.buffer(atlas.data, WIDTH*HEIGHT*2), np.uint8).reshape(-1, 2)
+  started = time.monotonic()
+  if _replace(gl, font, rl, HEIGHT//2, pixels):
+    return (time.monotonic() - started)*1000
+  return None
+
+
+def direct(renderer, rl, size):
+  """Skip the initial 64 MiB GPU upload for the exact FE font and pinned raylib only."""
+  import raylib
+  if size != 32 or raylib.__version__ != '5.5.0.4' or rl.rl is not raylib.rl:
+    return None
+  gl = _desktop_gl()
+  if gl is None or any(_integer(gl.glGetIntegerv, key) for key in PIXEL_STATE) or gl.glGetError():
+    return None
+  ffi, lib = rl.ffi, rl.rl
+  if not lib.GetFontDefault().texture.id:
+    return None
+  candidate = next((p for p in renderer._font_candidates() if p.exists()), None)
+  if candidate is None or candidate.stat().st_size != 11409572:
+    return None
+  ttf = candidate.read_bytes()
+  if hashlib.sha256(ttf).hexdigest() != 'e1656b065f0249609b86139a30abba71f0a37edb2f0b325f6f7e9f5d35979de1':
+    return None
+  points = ffi.new('int[]', renderer._navi_font_codepoints())
+  if hashlib.sha256(ffi.buffer(points)).hexdigest() != '9fd6886fce63f206a1600d923fe5ffaefaa2378822be07649bfe0f61b79d90ae':
+    return None
+  font = ffi.new('Font *')
+  font.baseSize, font.glyphCount, font.glyphPadding = size, len(points), 4
+  recs = ffi.addressof(font[0], 'recs')
+  transferred = False
+  try:
+    rl.set_trace_log_level(rl.TraceLogLevel.LOG_ERROR)
+    try:
+      font.glyphs = lib.LoadFontData(ffi.from_buffer('unsigned char[]', ttf), len(ttf), size, points, len(points), 0)
+    finally:
+      rl.set_trace_log_level(rl.TraceLogLevel.LOG_WARNING)
+    if not font.glyphs:
+      return None
+    del ttf
+    atlas = lib.GenImageFontAtlas(font.glyphs, recs, len(points), size, 4, 0)
+    try:
+      elapsed = _from_image(gl, font[0], rl, atlas)
+    finally:
+      lib.UnloadImage(atlas)
+    if elapsed is None:
+      return None
+    result = font[0], elapsed
+    renderer._owns_korean_font = True
+    transferred = True
+    return result
+  finally:
+    if not transferred and font.glyphs:
+      lib.UnloadFont(font[0])

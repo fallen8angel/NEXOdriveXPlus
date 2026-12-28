@@ -32,6 +32,8 @@ STATE_RESPONSE_HARD_S = 2.5
 STATE_NO_PROGRESS_S = 3.
 # Admission only: give an outstanding STATE a quiet interval before expiry.
 STATE_OPTIONAL_ADMISSION_S = .25
+HUD_PUMP_S = .02
+STATE_MIN_REFRESH_S = 8 * HUD_PUMP_S
 
 
 def hud_reconnect_delay(failures):
@@ -513,6 +515,12 @@ class StatePoll:
       self.soft_expired = False
       self.client.last_state = state
       self.client.hud_source_status['state_health'] = 'fresh' if received else 'reply_unconfirmed'
+      if receipt.deferred and received and finished - started < min(STATE_MIN_REFRESH_S, receipt.fresh_for):
+        # At 20 ms per pump a 250 ms request period rounds up to 260 ms.
+        # Ask early only after a timely, still valid ACK. Reserve one tick
+        # for rounding and two for a reply, without extending either lease.
+        refresh = min(STATE_OPTIONAL_ADMISSION_S, receipt.fresh_for) - 3 * HUD_PUMP_S
+        self.next_request = min(self.next_request, started + max(STATE_MIN_REFRESH_S, refresh))
     stamp = state.get('jetson_state_mono')
     if receipt.deferred and type(stamp) in (int, float) and math.isfinite(stamp):
       if (state.get('hud_clock_recovery_pending') is True
@@ -588,7 +596,7 @@ def send_session(client, publisher, running, clock=time.monotonic, sleep=time.sl
     # Charge active pump work against its own period. Never perform catch-up
     # bursts after scheduler delays, or change the STATE/receipt deadlines.
     work = max(0., clock() - cycle) if bounded_writer else 0.
-    sleep(max(.005, .02 - work))
+    sleep(max(.005, HUD_PUMP_S - work))
 
 
 class DisplayLinkPending(ncm.LinkError):

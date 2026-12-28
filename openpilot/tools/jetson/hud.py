@@ -600,19 +600,29 @@ def observe_font(load, rl=None):
     if measured:
       return load(*args, **kwargs)
     before = _startup_memory()
-    result = load(*args, **kwargs)
+    candidate = None
+    if rl is not None and len(args) == 1 and not kwargs:
+      try:
+        from openpilot.tools.jetson.hud_font import direct
+        candidate = direct(args[0], rl, load.__globals__.get('KOREAN_FONT_BASE_SIZE'))
+      except Exception:
+        pass  # Use the original loader on any unsupported binding, font or driver.
+    result = candidate[0] if candidate is not None else load(*args, **kwargs)
     measured = True
     if result is not None and rl is not None:
-      started = time.monotonic()
-      try:
-        from openpilot.tools.jetson.hud_font import compact
-        converted = compact(result, rl)
-        if converted and getattr(result.texture, 'height', None) in (2048, 4096):
-          RENDER_TIMING['start_font_rows'] = result.texture.height
-      except Exception:
-        # The stock raylib image remains usable without desktop GL 4.5.
-        converted = False
-      RENDER_TIMING.update(start_font_r8=int(converted), start_font_copy_ms=round((time.monotonic() - started)*1000, 3))
+      if candidate is not None:
+        converted, elapsed = True, candidate[1]
+      else:
+        started = time.monotonic()
+        try:
+          from openpilot.tools.jetson.hud_font import compact
+          converted = compact(result, rl)
+        except Exception:
+          converted = False
+        elapsed = (time.monotonic() - started)*1000
+      if converted and getattr(result.texture, 'height', None) in (2048, 4096):
+        RENDER_TIMING['start_font_rows'] = result.texture.height
+      RENDER_TIMING.update(start_font_r8=int(converted), start_font_copy_ms=round(elapsed, 3))
     after = _startup_memory()
     if result is not None and before and after:
       RENDER_TIMING['start_font'] = (before, after)
@@ -620,14 +630,36 @@ def observe_font(load, rl=None):
   return wrapped
 
 
-def trim_after_assets(open_renderer):
+def _open_hidden(open_renderer, renderer, rl, kwargs):
+  # Only in the dedicated Jetson USB child. The full-size scene and upload
+  # targets are separate FBOs. Avoid an unused 1920x480 X11 back buffer.
+  init = rl.init_window
+
+  def init_hidden(width, height, title):
+    rl.init_window = init  # Restore before loading fonts, GL assets or another window.
+    if (width, height) == (1920, 480):
+      return init(32, 32, title)
+    return init(width, height, title)
+
+  rl.init_window = init_hidden
+  try:
+    return open_renderer(renderer, **kwargs)
+  finally:
+    if rl.init_window is init_hidden:
+      rl.init_window = init
+
+
+def trim_after_assets(open_renderer, rl=None):
   """Return free glibc pages once after loading fonts/textures, never in the frame loop."""
   measured = False
 
   def start(renderer, *args, **kwargs):
     nonlocal measured
     initial = _startup_memory() if not measured else None
-    result = open_renderer(renderer, *args, **kwargs)
+    if not measured and rl is not None and not args and kwargs.get('hidden') is True:
+      result = _open_hidden(open_renderer, renderer, rl, kwargs)
+    else:
+      result = open_renderer(renderer, *args, **kwargs)
     if not measured:
       measured = True
       loaded = _startup_memory()
@@ -723,7 +755,9 @@ def _main():
     install_observations(cluster_renderer)
     if native and os.environ.get('NEXO_PANEL_OWNER') == '1':
       cls = cluster_renderer.ClusterUiRenderer
-      cls.open = trim_after_assets(cls.open)
+      rl = getattr(cluster_renderer, 'rl', None)
+      pinned = getattr(sys.modules.get('raylib'), '__version__', None) == '5.5.0.4'
+      cls.open = trim_after_assets(cls.open, rl if pinned and callable(getattr(rl, 'init_window', None)) else None)
       if callable(getattr(cls, '_load_korean_font', None)):
         cls._load_korean_font = observe_font(cls._load_korean_font, getattr(cluster_renderer, 'rl', None))
     import main as cluster
