@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from openpilot.tools.jetson import fe_gelu, fe_ort, prepare_engine, ssh_preflight
-from openpilot.tools.jetson.hud_memory import boot_crossing, service_memory, start_bounds, start_ticks
+from openpilot.tools.jetson.hud_memory import boot_crossing, hud_members, hud_role, service_memory, start_bounds, start_ticks
 from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 ROOT = prepare_engine.ROOT
@@ -386,34 +386,15 @@ def ort_files(directory):
 def hud_memory(current, base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
   """One bounded rollup per known HUD process. Omit ambiguous or inaccessible observations."""
   from openpilot.tools.jetson.comma_research_audit import pss_snapshot
-  parent = base if (base/'cgroup.controllers').is_file() else base/'memory'
-  group = parent/'system.slice/carrot-jetlink-hud.service/cgroup.procs'
-  def members():
-    with group.open('rb') as source:
-      raw = source.read(257)
-    pids = raw.split()
-    if len(raw) > 256 or len(pids) > 12 or any(not re.fullmatch(rb'[1-9][0-9]{0,8}', pid) for pid in pids):
-      return ()
-    return tuple(sorted(set(pids)))
   result = {}
   try:
-    pids = members()
+    pids = hud_members(base)
     for pid in pids:
       require(current(), 'INSTALL_OR_LINK')
       path = proc/pid.decode('ascii')
       birth = start_ticks(path)
-      with (path/'cmdline').open('rb') as source:
-        args = source.read(4097)
-      if not args or len(args) > 4096:
-        continue
-      argv = args.split(b'\0')
-      if argv[0].rsplit(b'/', 1)[-1] == b'ffmpeg':
-        role = 'encoder'
-      elif argv[:2] == [b'/opt/carrot-jetlink/venv/bin/python', b'/opt/carrot-jetlink/current/tools/jetlink/hud.py']:
-        role = 'supervisor'
-      elif argv[1:3] == [b'-m', b'openpilot.tools.jetson.hud']:
-        role = 'renderer' if b'--renderer-child' in argv else 'supervisor'
-      else:
+      role = hud_role(path)
+      if role is None:
         continue
       row = pss_snapshot(int(pid), proc)
       if start_ticks(path) != birth:
@@ -425,7 +406,7 @@ def hud_memory(current, base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
         if birth is not None and (bounds := start_bounds(birth)):
           item['start_bounds_s'] = bounds
         result.setdefault(role, []).append(item)
-    if members() == pids:
+    if hud_members(base) == pids:
       return {key: rows[0] for key, rows in result.items() if len(rows) == 1}
   except OSError:
     pass

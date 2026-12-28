@@ -43,9 +43,11 @@ class ServiceMonitor:
     self.thread.join(timeout=2)
 
 
-def renderer_evidence(now, directory=RUNTIME):
-  recovery = read_fresh(directory / 'hud-recovery.json', float('inf'), now) or {}
-  live = bool(recovery) and now - recovery['updated'] < 2
+def renderer_evidence(now, directory=RUNTIME, *, recovery=None):
+  # An empty snapshot from the caller is a failed read, never retry it.
+  if recovery is None:
+    recovery = read_fresh(directory / 'hud-recovery.json', float('inf'), now) or {}
+  live = bool(recovery) and 0 <= now - recovery['updated'] < 2
   service = read_fresh(directory / 'hud-service.json', 5, now) or {'available': False}
   error = read_fresh(directory / 'hud-service-error.json', float('inf'), now) or {}
   stage = read_fresh(directory / 'hud-stage.json', float('inf'), now) or {}

@@ -247,3 +247,64 @@ def test_shared_or_unpinned_latin_font_is_untouched(monkeypatch, owned, pin):
 def test_latin_font_requires_exact_metrics(monkeypatch, change):
   font = NS(**(dict(baseSize=160, glyphCount=95, glyphPadding=4) | change))
   assert not atlas.compact(font, None, latin=True)
+
+
+@pytest.mark.parametrize('fault', ['layout', 'format', 'missing', 'alloc', 'ok'])
+def test_fixed_korean_rows_preserve_padding_and_corner(monkeypatch, fault):
+  image = NS(width=1, height=1, format=1, data=b'\x35')
+  last = NS(width=1, height=1, format=2 if fault == 'format' else 1, data=None if fault == 'missing' else b'\xde')
+  font = NS(glyphCount=11940, baseSize=32, glyphPadding=4, glyphs=[NS(image=image)] * 11939 + [NS(image=last)], recs=None)
+  pinned = 'ee6f3e533c1937e75237e3e43ae0169d6c2a5ac8f1c2f5c974d9d4ddf6c84d0b'
+  monkeypatch.setattr(atlas, 'hashlib', NS(sha256=lambda data: NS(hexdigest=lambda: '' if fault == 'layout' else pinned)))
+
+  class Records(list):
+    def __setitem__(self, index, values):
+      super().__setitem__(index, NS(**dict(zip(('x', 'y', 'w', 'h'), values, strict=True))))
+
+  def copy(dest, src, size):
+    dest.extend(src)
+
+  ffi = NS(new=lambda _, n: Records([None] * n), cast=lambda _, ptr: ptr, buffer=lambda source, *args: source,
+           memmove=copy)
+  lib = NS(MemAlloc=lambda size: None if fault == 'alloc' else Records([None]))
+  rl = NS(ffi=ffi, rl=lib, PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_GRAYSCALE=1))
+  if fault == 'alloc':
+    with pytest.raises(MemoryError):
+      atlas._packed_atlas(font, rl)
+    assert font.recs is None
+    return
+  pixels = atlas._packed_atlas(font, rl)
+  if fault != 'ok':
+    assert pixels is None and font.recs is None
+    return
+  assert pixels.shape == (2048, 8192, 2) and pixels[:, :, 0].min() == 255
+  assert pixels[4, 4, 1] == 0x35 and pixels[4, 5, 1] == 0
+  assert pixels[font.recs[-1].y, font.recs[-1].x, 1] == 0xde
+  assert (pixels[-3:, -3:, 1] == 255).all()
+  assert np.count_nonzero(pixels[:, :, 1]) == 11940 + 9
+
+
+@pytest.mark.parametrize('fault', ['ok', 'active', 'frame', 'texture', 'incomplete', 'filter', 'large'])
+def test_depth_free_portrait_rotation_is_private_and_reversible(fault):
+  cleanup = []
+  lib = NS(rlGetActiveFramebuffer=lambda: int(fault == 'active'), rlLoadFramebuffer=lambda: 0 if fault == 'frame' else 3,
+           rlLoadTexture=lambda *args: 0 if fault == 'texture' else 4, rlFramebufferAttach=lambda *args: None,
+           rlFramebufferComplete=lambda f: fault != 'incomplete', rlUnloadTexture=cleanup.append, rlUnloadFramebuffer=cleanup.append)
+  def filter_texture(*args):
+    if fault == 'filter':
+      raise RuntimeError
+
+  rl = NS(rl=lib, ffi=NS(NULL=None), PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_R8G8B8A8=7),
+          RL_ATTACHMENT_COLOR_CHANNEL0=0, RL_ATTACHMENT_TEXTURE2D=100, Texture=lambda *args: args,
+          TextureFilter=NS(TEXTURE_FILTER_BILINEAR=1), set_texture_filter=filter_texture,
+          RenderTexture=lambda frame, tex, depth: NS(texture=tex, depth=depth))
+  renderer = NS(width=1920, height=480, _portrait_upload_target=None)
+  load = hud.portrait_target(lambda *args: 'native', rl)
+  target = load(renderer, 480 if fault == 'large' else 462, 1920)
+  if fault == 'ok':
+    assert renderer._portrait_upload_target is target and renderer._portrait_upload_target_size == (462, 1920)
+    assert target.texture == (4, 462, 1920, 1, 7) and not target.depth
+    assert load(renderer, 462, 1920) == 'native'
+  else:
+    assert target == 'native' and renderer._portrait_upload_target is None
+  assert cleanup == {'texture': [3], 'incomplete': [4, 3], 'filter': [4, 3]}.get(fault, [])

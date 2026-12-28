@@ -130,6 +130,7 @@ def checked_parser_input(trial):
   from openpilot.tools.jetson import fe_gelu
   from openpilot.tools.jetson.prepare_engine import digest
   linked = None
+  staged = None
 
   def release_link():
     nonlocal linked
@@ -141,9 +142,21 @@ def checked_parser_input(trial):
     with open(linked, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
       fd = stream.fileno()
       info = os.fstat(fd)
-      if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 2
-          or not os.path.samestat(info, os.lstat(trial['onnx']))):
+      if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 2 or staged is None
+          or not os.path.samestat(info, staged) or not os.path.samestat(info, os.lstat(trial['onnx']))):
         raise ValueError('Expected one private FE parser link')
+      # Both names can still alias each other after an in-place edit. Check
+      # the actual file held by the parser handoff before starting the build.
+      if info.st_ctime_ns != staged.st_ctime_ns or info.st_size != staged.st_size:
+        raise ValueError('FE parser input metadata changed during parse')
+      check = hashlib.sha256()
+      block = bytearray(128 << 10)
+      view = memoryview(block)
+      while count := stream.readinto(block):
+        check.update(view[:count])
+      if (check.hexdigest() != fe_gelu.CANDIDATE or os.fstat(fd).st_ctime_ns != staged.st_ctime_ns
+          or not os.path.samestat(info, linked.lstat())):
+        raise ValueError('FE parser input changed during parse')
       linked.unlink()
       linked = None
       if os.fstat(fd).st_nlink != 1:
@@ -155,18 +168,19 @@ def checked_parser_input(trial):
         return False
 
   def copy_checked(source, destination):
-    nonlocal linked
+    nonlocal linked, staged
     if (Path(source).resolve() != Path(trial['onnx']).resolve()
         or digest(source) != trial['sha256']):
       raise ValueError('Refusing an unverified experimental parser input')
     if trial['name'] == fe_gelu.TRIAL:
       # As in the N16 split builder, avoid a second full parser file on protected DATA.
       path = Path(source)
-      if (linked is not None or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
+      if (staged is not None or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
           or trial['sha256'] != fe_gelu.CANDIDATE):
         raise ValueError('Expected an exclusive staged FE candidate')
       os.link(path, destination, follow_symlinks=False)
       linked = Path(destination)
+      staged = linked.lstat()
     else:
       shutil.copyfile(source, destination)
   with _parser_hook(trial['name'] == fe_gelu.TRIAL, copy_checked):
@@ -470,6 +484,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       inspect_bindings(engine, trt, input_count=6)
       if any(engine.host_input(name) is not b.host for name, b in engine.inputs.items()):
         raise ValueError('FE input staging differs from the verified pinned buffers')
+      verify_buffers = fe_gelu.binding_guard(engine)
       row['fe_bindings_verified'] = True
     rng = np.random.default_rng(20261115)
     feeds = {}
@@ -493,14 +508,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     check_repeat = None
     repeats = 0
     if trial['name'] == fe_gelu.TRIAL:
-      row['warm_mode'] = fe_gelu.checked_warm(engine)
+      row['warm_mode'] = fe_gelu.checked_warm(engine, verify=verify_buffers)
       verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
       row['fe_warm_verified'] = True
       # All benchmark calls use exactly the same stimulus as the checked warm run.
       # Retain 5,152 bytes, never a view reused by the next asynchronous transfer.
       host, graph = engine.outputs['outputs'].host, engine.graph_exec
       expected = host.tobytes()
-      replay, verify_pinned = fe_gelu.pinned_replay(engine)
+      replay, verify_pinned = fe_gelu.pinned_replay(engine, verify_buffers=verify_buffers)
 
       def check_repeat(values):
         nonlocal repeats

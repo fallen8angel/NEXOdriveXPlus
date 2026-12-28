@@ -353,7 +353,7 @@ def gpu_snapshot(engine, runner):
   return {'outputs': host.copy()}
 
 
-def checked_warm(engine):
+def checked_warm(engine, *, verify=None):
   """Check both synchronized startup outputs inside the pinned Jetlink warm sequence."""
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import validate_outputs
@@ -364,7 +364,11 @@ def checked_warm(engine):
     # The first call must be plain, the optional second call a graph replay.
     if len(outputs) >= 2 or (engine.graph_exec is not None) != bool(outputs):
       raise ValueError('Unexpected FE warm sequence')
+    if verify is not None:
+      verify()
     values = gpu_snapshot(engine, run)
+    if verify is not None:
+      verify()
     validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
     outputs.append(values['outputs'].tobytes())
     if outputs[-1] != outputs[0]:
@@ -384,30 +388,46 @@ def checked_warm(engine):
       del engine.run
   if len(outputs) != 1 + int(engine.graph_exec is not None):
     raise ValueError('Incomplete FE warm sequence')
+  if verify is not None:
+    verify()
   return mode
 
 
-def pinned_replay(engine):
-  """Bind both FE replay phases to the buffers used for Jetlink graph capture."""
-  from openpilot.tools.jetson.engine_candidates import load_verified_inputs
+def binding_guard(engine):
+  """Pin the context, stream and registered tensor addresses before graph capture."""
   if not hasattr(engine, 'outputs') or set(engine.outputs) != {'outputs'}:
     raise ValueError('Missing FE pinned bindings')
-  graph, stream = engine.graph_exec, engine.stream
+  context, stream = engine.context, engine.stream
   # Retain references, not copies of images. Comparing only graph availability
   # or comparing two aliases of the same mutable Binding misses replacements.
   buffers = [(name, b, b.host, b.host_ptr, b.device_ptr, b.nbytes)
              for side in (engine.inputs, engine.outputs) for name, b in side.items()]
 
   def verify():
-    if engine.graph_exec is not graph or engine.stream != stream or len(engine.inputs) != len(buffers) - 1 or len(engine.outputs) != 1:
-      raise ValueError('FE pinned replay graph, stream or binding count changed')
+    if engine.context is not context or engine.stream != stream or len(engine.inputs) != len(buffers) - 1 or len(engine.outputs) != 1:
+      raise ValueError('FE pinned replay context, stream or binding count changed')
     for name, binding, host, ptr, device, size in buffers:
       is_input = name != 'outputs'
       current = (engine.inputs if is_input else engine.outputs).get(name)
       if (current is not binding or current.host is not host or current.host_ptr != ptr or host.ctypes.data != ptr
-          or current.device_ptr != device or current.nbytes != size or host.nbytes != size
+          or current.device_ptr != device or context.get_tensor_address(name) != device
+          or current.nbytes != size or host.nbytes != size
           or (is_input and engine.host_input(name) is not host)):
         raise ValueError('FE pinned replay binding changed')
+  return verify
+
+
+def pinned_replay(engine, *, verify_buffers=None):
+  """Bind both FE replay phases to the buffers used for Jetlink graph capture."""
+  from openpilot.tools.jetson.engine_candidates import load_verified_inputs
+  if verify_buffers is None:
+    verify_buffers = binding_guard(engine)
+  graph = engine.graph_exec
+
+  def verify():
+    if engine.graph_exec is not graph:
+      raise ValueError('FE pinned replay graph changed')
+    verify_buffers()
 
   def run(feeds, *, raw=False):
     verify()

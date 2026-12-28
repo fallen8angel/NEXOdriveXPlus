@@ -558,6 +558,47 @@ def test_hud_state_reports_fresh_panel_and_bounded_recovery(session):
   host.close()
 
 
+@pytest.mark.parametrize('age,status,telemetry', [
+  (0., 'fresh', True), (1.999, 'fresh', True), (2., 'stale', True), (3599.999, 'stale', True),
+  (3600., 'stale', False), (-.001, 'missing', False), (None, 'missing', False),
+])
+def test_hud_state_one_supervisor_read_at_atomic_replacement(session, monkeypatch, age, status, telemetry):
+  from openpilot.tools.jetson import state
+  host, sent = session
+  now = [5000.]
+  host.clock = lambda: now[0]
+  monkeypatch.setattr(state, 'time', SimpleNamespace(monotonic=host.clock))
+  host.handle(message(Msg.HELLO_REQ, value={'client': {'name': 'nexo-ncm-display'}}))
+  path = display.RUNTIME / 'hud-recovery.json'
+  state.atomic_json(display.RUNTIME / 'hud-status.json', dict(updated=now[0], pid=321, last_panel_send_mono=now[0]))
+  state.atomic_json(path, dict(updated=now[0], renderer_pid=111))
+  reads = []
+  original = Path.open
+
+  def replace_before_open(file, mode='r', *args, **kwargs):
+    if file == path and mode == 'rb':
+      reads.append(mode)
+      # Simulate a replace after the request starts but before the fd opens.
+      now[0] = 5000.001
+      if age is None:
+        file.unlink(missing_ok=True)
+      else:
+        state.atomic_json(path, dict(updated=now[0]-age, renderer_pid=321, state='running', token='never-include'))
+    return original(file, mode, *args, **kwargs)
+
+  monkeypatch.setattr(Path, 'open', replace_before_open)
+  host.handle(message(Msg.STATE_REQ, 2))
+  reply = sent[-1][2]
+  assert reply['hud_diagnostics']['recovery']['report_status'] == status
+  assert reply['hud_pipeline']['renderer_running'] is (True if status == 'fresh' else None)
+  assert ('nexo_hud_recovery' in reply['telemetry']) is telemetry
+  if telemetry:
+    assert reply['telemetry']['nexo_hud_recovery']['renderer_pid'] == 321
+  assert 'never-include' not in json.dumps(reply)
+  assert reply['hud_pipeline']['physical_hud_verified'] is False
+  assert reads == ['rb']
+
+
 def test_hud_state_expires_stale_renderer_and_recovery(session):
   from openpilot.tools.jetson.state import atomic_json
   host, sent = session

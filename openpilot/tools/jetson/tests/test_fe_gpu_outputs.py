@@ -10,7 +10,7 @@ from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 
 @pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached', 'device', 'device_tail', 'device_hidden',
-                                   'new_graph', 'stream', 'binding', 'ptr', 'input'])
+                                   'new_graph', 'stream', 'binding', 'ptr', 'input', 'context', 'registration'])
 @pytest.mark.parametrize('stage', ['first', 'raw', 'repeat'])
 def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault):
   # A stale zero is bit-identical to the expected value. Check the final repeat
@@ -54,6 +54,10 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
       output.device_ptr += 256
     elif failure == 'input':
       engine.host_input = lambda name: target.copy()
+    elif failure == 'context':
+      engine.context = SimpleNamespace(**vars(engine.context))
+    elif failure == 'registration':
+      engine.context.get_tensor_address = lambda name: device.ctypes.data if name == 'outputs' else 257
     # Even a complete D2H transfer must not reuse the previous GPU result.
     if failure.startswith('device'):
       if failure == 'device_tail':
@@ -74,6 +78,7 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
   output = SimpleNamespace(host=data, host_ptr=data.ctypes.data, device_ptr=device.ctypes.data, nbytes=data.nbytes)
   image = SimpleNamespace(host=target, host_ptr=target.ctypes.data, device_ptr=1, nbytes=target.nbytes)
   engine = SimpleNamespace(inputs={'img': image}, host_input=lambda name: target, graph_exec=object(), stream=7,
+                           context=SimpleNamespace(get_tensor_address=lambda name: device.ctypes.data if name == 'outputs' else 1),
                            outputs={'outputs': output}, run=invoke, run_without_graph=lambda: invoke(True))
   monkeypatch.setattr(fe, '_sequence', sequence)
   if fault == 'valid':
@@ -105,7 +110,8 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
     host.fill(0)
     return {'outputs': host}
 
-  engine = SimpleNamespace(inputs={}, outputs={'outputs': output}, stream=7, graph_exec=object(), run=run)
+  engine = SimpleNamespace(inputs={}, outputs={'outputs': output}, stream=7, graph_exec=object(), run=run,
+                           context=SimpleNamespace(get_tensor_address=lambda name: 1))
   replay, _ = fe.pinned_replay(engine)
   if swap == 'between':
     output.host_ptr += 256

@@ -658,6 +658,40 @@ def _open_hidden(open_renderer, renderer, rl, kwargs):
       rl.init_window = init
 
 
+def portrait_target(get_target, rl):
+  """The private USB rotation pass only draws a 2D quad. Keep depth on the 3D scene."""
+  def load(renderer, width=None, height=None):
+    if (renderer._portrait_upload_target is not None or (renderer.width, renderer.height) != (1920, 480)
+        or width not in (462, 464) or height != 1920):
+      return get_target(renderer, width, height)
+    lib = rl.rl
+    frame = texture = 0
+    try:
+      if lib.rlGetActiveFramebuffer() == 0:
+        fmt = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
+        frame = lib.rlLoadFramebuffer()
+        if frame:
+          texture = lib.rlLoadTexture(rl.ffi.NULL, width, height, fmt, 1)
+        if texture:
+          lib.rlFramebufferAttach(frame, texture, rl.RL_ATTACHMENT_COLOR_CHANNEL0, rl.RL_ATTACHMENT_TEXTURE2D, 0)
+          if lib.rlFramebufferComplete(frame):
+            target = rl.RenderTexture(frame, rl.Texture(texture, width, height, 1, fmt), rl.Texture())
+            rl.set_texture_filter(target.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+            renderer._portrait_upload_target = target
+            renderer._portrait_upload_target_size = (width, height)
+            frame = texture = 0  # Ownership passed to the normal renderer close/resize path.
+            return target
+    except Exception:
+      pass
+    finally:
+      if texture:
+        lib.rlUnloadTexture(texture)
+      if frame:
+        lib.rlUnloadFramebuffer(frame)
+    return get_target(renderer, width, height)
+  return load
+
+
 def trim_after_assets(open_renderer, rl=None):
   """Return free glibc pages once after loading fonts/textures, never in the frame loop."""
   measured = False
@@ -766,6 +800,8 @@ def _main():
       cls = cluster_renderer.ClusterUiRenderer
       rl = getattr(cluster_renderer, 'rl', None)
       pinned = getattr(sys.modules.get('raylib'), '__version__', None) == '5.5.0.4'
+      if pinned and hasattr(rl, 'rl') and callable(getattr(cls, '_get_portrait_upload_target', None)):
+        cls._get_portrait_upload_target = portrait_target(cls._get_portrait_upload_target, rl)
       cls.open = trim_after_assets(cls.open, rl if pinned and callable(getattr(rl, 'init_window', None)) else None)
       if callable(getattr(cls, '_load_korean_font', None)):
         cls._load_korean_font = observe_font(cls._load_korean_font, getattr(cluster_renderer, 'rl', None))

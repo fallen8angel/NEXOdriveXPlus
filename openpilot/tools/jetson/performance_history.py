@@ -5,7 +5,7 @@ import fcntl
 import threading
 import time
 
-from openpilot.tools.jetson.hud_memory import service_counters
+from openpilot.tools.jetson.hud_memory import boot_processes, service_counters
 from openpilot.tools.jetson.state import RUNTIME, atomic_json
 
 HISTORY = RUNTIME / 'performance-history.json'
@@ -18,8 +18,9 @@ def boot_point():
   """Read only RAM and fixed service counters between the normal 5 s samples."""
   from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
   stamp = time.monotonic()
-  values = meminfo_bytes(fields=('MemAvailable', 'AnonPages'))
+  values = meminfo_bytes(fields=('MemAvailable', 'AnonPages', 'Shmem', 'SUnreclaim'))
   counters = service_counters()
+  counters.update(boot_processes())
   end = time.monotonic()
   if not 0 <= end - stamp <= .025 or end > 90:
     return None
@@ -28,6 +29,10 @@ def boot_point():
     if type(value) is not int or not 0 < value <= 16 << 30:
       return None
     counters[key.lower() + '_kb'] = value >> 10
+  for key in ('Shmem', 'SUnreclaim'):
+    value = values.get(key + '_bytes')
+    if type(value) is int and 0 <= value <= 16 << 30:
+      counters[key.lower() + '_kb'] = value >> 10
   return dict(jetson_mono_s=round(stamp, 6), **counters)
 
 
@@ -82,11 +87,16 @@ def _service_fields(performance):
   if type(stamp) not in (int, float):
     return {}
   counters = service_counters()
+  if 0 <= stamp <= 90:
+    roles = boot_processes()
+    if -.001 <= time.monotonic() - stamp <= .025:
+      counters.update(roles)
   if not -.001 <= time.monotonic() - stamp <= .25:
     return {}
-  anon = (performance.get('memory') or {}).get('anonpages_kb')
-  if type(anon) is int and 0 <= anon <= 16 << 20:
-    counters['anonpages_kb'] = anon
+  for key in ('anonpages_kb', 'shmem_kb', 'sunreclaim_kb'):
+    value = (performance.get('memory') or {}).get(key)
+    if type(value) is int and 0 <= value <= 16 << 20:
+      counters[key] = value
   return counters
 
 

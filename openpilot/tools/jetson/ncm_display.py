@@ -230,8 +230,13 @@ class DisplaySession:
       panel = read_fresh(RUNTIME / 'hud-status.json', float('inf')) or {}
       from openpilot.tools.jetson.hud_diagnostics import renderer_evidence
       from openpilot.tools.jetson.health import boot_identity
-      evidence = renderer_evidence(self.clock(), RUNTIME)
-      recovery = read_fresh(RUNTIME / 'hud-recovery.json', 3600) or {}
+      # As in Carrot jetlink_status._fresh, sample time after reading the
+      # atomically replaced file. Both reports must describe the same read.
+      recovery = read_fresh(RUNTIME / 'hud-recovery.json', float('inf')) or {}
+      recovery_now = self.clock()
+      if recovery and recovery['updated'] > recovery_now:
+        recovery = {}
+      evidence = renderer_evidence(recovery_now, RUNTIME, recovery=recovery)
       sent = panel.get('last_panel_send_mono')
       panel_age = self.clock() - sent if type(sent) in (int, float) else None
       if panel_age is not None and (not math.isfinite(panel_age) or panel_age < 0):
@@ -255,7 +260,7 @@ class DisplaySession:
       telemetry = {'carrot_hud_connected': panel_recent,
                    'hud_data_received': self.last_hud is not None
                    and self.clock() - self.last_hud < .5}
-      if recovery:
+      if recovery and 0 <= self.clock() - recovery['updated'] < 3600:
         # Never relay credentials, arbitrary stack traces or host file paths.
         telemetry.update(public_telemetry({'nexo_hud_recovery': recovery}))
       self.t.send_json(Msg.STATE_RESP, msg.seq, {'display_only': True, 'engine': None,

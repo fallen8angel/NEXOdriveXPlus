@@ -7,7 +7,8 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize('case', ['ok', 'abort', 'altered', 'bad_patch', 'preloaded', 'no_advice', 'extra_link'])
+@pytest.mark.parametrize('case', ['ok', 'abort', 'altered', 'bad_patch', 'preloaded', 'no_advice', 'extra_link',
+                                  'during_parse', 'replaced_pair', 'link_race'])
 def test_parser_module_lifetime(case, tmp_path):
   vendor = Path(os.environ.get('CARROT_JETSON', '/missing')) / 'third_party/jetlink'
   if not (vendor/'jetlink/onnx_patch.py').is_file():
@@ -37,6 +38,14 @@ if case == 'bad_patch':
   onnx_inputs.PINNED_PATCH_SHA256 = '0'*64
 if case == 'altered':
   model.write_bytes(b'unverified')
+if case == 'link_race':
+  # The parser link and all subsequently observed metadata agree, but
+  # the validated bytes changed before the link was established.
+  original_link = os.link
+  def link_changed(*args, **kwargs):
+    model.write_bytes(b'X' * model.stat().st_size)
+    return original_link(*args, **kwargs)
+  os.link = link_changed
 if case == 'preloaded':
   from jetlink import onnx_patch as existing
   old = existing.patch_file
@@ -52,11 +61,21 @@ try:
       raise RuntimeError('simulated parser error')
     if case == 'extra_link':
       os.link(model, root/'extra')
+    if case == 'during_parse':
+      link.write_bytes(b'X' * link.stat().st_size)
+    if case == 'replaced_pair':
+      # The replacement can have the same bytes and two links, but the parser
+      # input no longer identifies the file checked before parsing.
+      replacement = root/'replacement'
+      replacement.write_bytes(model.read_bytes())
+      link.unlink()
+      replacement.replace(model)
+      os.link(model, link)
     assert cleanup() is (case != 'no_advice')
     assert not link.exists()
 except ValueError as error:
-  assert case in ('bad_patch', 'altered', 'extra_link'), error
-  assert link.exists() == (case == 'extra_link')
+  assert case in ('bad_patch', 'altered', 'extra_link', 'during_parse', 'replaced_pair', 'link_race'), error
+  assert link.exists() == (case in ('extra_link', 'during_parse', 'replaced_pair', 'link_race'))
 except RuntimeError as error:
   assert case == 'abort' and str(error) == 'simulated parser error'
 assert len(advised) == int(case in ('ok', 'preloaded', 'no_advice'))

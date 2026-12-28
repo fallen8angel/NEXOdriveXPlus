@@ -37,10 +37,11 @@ def fe_engine():
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype',
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
-  'repeat_ptr', 'repeat_stream',
+  'repeat_ptr', 'repeat_stream', 'repeat_registration', 'repeat_context',
   'stale_warmup', 'stale_sample', 'stale_final', 'failed_reset',
   'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
   'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
+  'startup_raw_registration', 'startup_graph_registration', 'startup_raw_context', 'startup_graph_stream',
 ])
 def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, fault):
   engine, trt = fe_engine()
@@ -114,6 +115,12 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     if warming:
       phase = 'graph' if engine.graph_exec is not None else 'raw'
       broken = fault.removeprefix('startup_' + phase + '_')
+      if broken == 'registration':
+        context.get_tensor_address = lambda n: items[n].device_ptr + 256 * (n == 'features_buffer')
+      elif broken == 'context':
+        engine.context = NS(**vars(context))
+      elif broken == 'stream':
+        engine.stream += 1
       device[:, :-1] = 0
       if broken != 'stale':
         device[0, -1] = {'nan': np.nan, 'signed_zero': -0., 'tail': 1.}.get(broken, 0.)
@@ -133,6 +140,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
           items['outputs'].device_ptr += 256
         elif fault == 'repeat_stream':
           engine.stream += 1
+        elif fault == 'repeat_registration':
+          context.get_tensor_address = lambda n: items[n].device_ptr + 256 * (n == 'outputs')
+        elif fault == 'repeat_context':
+          engine.context = NS(**vars(context))
         else:
           host[0, -1] = -0. if fault == 'repeat_signed_zero' else 1.
       return {'outputs': host}

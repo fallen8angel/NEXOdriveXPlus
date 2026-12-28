@@ -502,7 +502,7 @@ def management_token():
   return token
 
 
-def service_pairs(pair):
+def service_pairs(pair, *, show_final=False):
   # Compare the same service and accounting convention across two snapshots.
   # cgroup v1 total_rss and v2 anon are not interchangeable.
   result = {}
@@ -512,9 +512,24 @@ def service_pairs(pair):
       if all(type(v) is int and 0 <= v <= 16 << 20 for v in values):
         result[f'{label} {field}'] = values
         break
-  values = tuple(r.get('anonpages_kb') for r in pair)
-  if all(type(v) is int and 0 <= v <= 16 << 20 for v in values):
-    result['시스템 AnonPages'] = values
+  for name in ('AnonPages', 'Shmem', 'SUnreclaim'):
+    values = tuple(r.get(name.lower() + '_kb') for r in pair)
+    if all(type(v) is int and 0 <= v <= 16 << 20 for v in values):
+      result['시스템 ' + name] = values
+  for role, label in (('renderer', '렌더러'), ('encoder', '인코더')):
+    prefix = f'hud_{role}_'
+    identities = [(r.get(prefix+'pid'), r.get(prefix+'ticks')) for r in pair]
+    pid, ticks = identities[1]
+    if type(pid) is not int or type(ticks) is not int or not 1 < pid <= 4194304 or not 0 < ticks <= 16 << 20:
+      continue
+    same = all(type(v) is int for v in identities[0]) and identities[0] == identities[1]
+    for key, name in (('anon_kb', 'RssAnon'), ('file_kb', 'RssFile')):
+      a, b = (r.get(prefix+key) for r in pair)
+      if type(b) is int and 0 <= b <= 16 << 20:
+        if same and type(a) is int and 0 <= a <= 16 << 20:
+          result[f'{label} {name}'] = a, b
+        elif show_final:
+          result[f'{label} {name}'] = None, b
   return result
 
 
@@ -522,7 +537,10 @@ def print_services(pairs):
   if pairs:
     print('Jetson 메모리 변화 · 단위 MiB · 서비스와 프로세스 수치는 겹칠 수 있어 합산하지 않습니다.')
     for label, (a, b) in pairs.items():
-      print(f'{label} {a/1024:.1f} → {b/1024:.1f} ({(b-a)/1024:+.1f})')
+      if a is None:
+        print(f'{label} 구간 끝 {b/1024:.1f} MiB · 같은 프로세스의 시작값이 없어 변화량 미확인')
+      else:
+        print(f'{label} {a/1024:.1f} → {b/1024:.1f} ({(b-a)/1024:+.1f})')
 
 
 def entry_observations(rows, i):
@@ -532,7 +550,7 @@ def entry_observations(rows, i):
   for key, limit in (('cpu_busy_pct', 100), ('gpu_load_pct', 100), ('max_runqueue_wait_ms', 100000)):
     fields[key] = tuple(v if number(v := r.get(key)) and v <= limit else None for r in pair)
   fields['hud_trace_age_s'] = tuple(v if number(v := r.get('hud_trace_age_s')) and v < 2 else None for r in pair)
-  if groups := service_pairs(pair):
+  if groups := service_pairs(pair, show_final=True):
     fields['services'] = groups
   # A PID change or a missing early observer prevents an attribution.
   # Never subtract process PSS from system MemAvailable.
@@ -558,7 +576,7 @@ def print_entry(fields):
       measured = True
       a, b = fields[key]
       print(f'같은 PID의 렌더러 {label} {a/1024:.1f} → {b/1024:.1f} MiB ({(b-a)/1024:+.1f})')
-  if not measured:
+  if not measured and '렌더러 RssAnon' not in fields.get('services', {}):
     print('같은 PID의 렌더러 메모리 전후 기록이 부족합니다.')
   print('두 시점의 표본만으로 렌더러 시작 시각이나 RAM 감소 원인을 판단할 수 없습니다.')
 
@@ -571,7 +589,7 @@ def boot_detail(pair, end):
   if (not number(a) or not number(b) or not 0 < b-a <= .75 or b > min(90, end)
       or type(high) is not int or type(low) is not int or not 0 < low < 6656*1024 <= high <= 16 << 20):
     return None
-  return a, b, high, low, service_pairs(pair)
+  return a, b, high, low, service_pairs(pair, show_final=True)
 
 
 def history_summary(reply, elapsed):
@@ -721,6 +739,27 @@ def renderer(value):
   return None
 
 
+def renderer_issue(value):
+  """Describe this sample only. Never substitute a later, healthy renderer."""
+  peer = as_dict(value.get('peer'))
+  pipeline = as_dict(peer.get('hud_pipeline'))
+  recovery = as_dict(as_dict(peer.get('hud_diagnostics')).get('recovery'))
+  missing = []
+  if value.get('state') != 'connected':
+    missing.append('연결 미확인')
+  if not isinstance(peer.get('jetson_boot_id'), str) or not peer['jetson_boot_id']:
+    missing.append('부팅 ID 미확인')
+  for title, pid in (('서버', peer.get('host_pid')), ('렌더러', pipeline.get('renderer_pid'))):
+    if type(pid) is not int or pid <= 0:
+      missing.append(title + ' PID 미확인')
+  if pipeline.get('renderer_running') is not True:
+    missing.append('실행 보고 꺼짐' if pipeline.get('renderer_running') is False else '실행 상태 미확인')
+  status = recovery.get('report_status')
+  if status in ('fresh', 'stale', 'missing'):
+    missing.append('복구 기록 ' + status)
+  return ' · '.join(missing)
+
+
 def trace_point(reply, elapsed):
   trace = as_dict(as_dict(reply).get('hud_pipeline_trace'))
   age = as_dict(reply).get('trace_age_s')
@@ -802,6 +841,33 @@ def trace_events(trace, first=None):
   if trace['encoder_expired_count'] and number(age) and age <= end and same_generation('encoder_expired_count', end - age):
     result.setdefault(('encoder_expired', trace['encoder_expired_count']), (round(end - age, 4), None, True))
   return result
+
+
+def print_boot_modes(info, trace, elapsed):
+  """One fresh Jetson trace can show mode changes even if a rate is unavailable."""
+  window = info.get('crossing')
+  end = trace['updated']
+  if (not window or window[1] > min(end, 90) or not number(elapsed)
+      or not -20 <= info['window'][1] - end <= elapsed + 2 or trace_events(trace) is None):
+    return
+  modes = []
+  for event in reversed(trace['events']):
+    kind = event['kind']
+    if kind == 'wall_clock_step':
+      break
+    if kind not in ('input_mode', 'panel_content_changed'):
+      continue
+    at, generation = event.get('at_mono'), event.get('clock_generation')
+    if (type(generation) is not int or generation != trace['clock_generation']
+        or not number(at) or at > end + .0001):
+      return
+    mode = event.get('mode')
+    if window[0] + .001 < at < window[1] - .001 and mode in ('vehicle', 'waiting_data'):
+      modes.append((at, '입력' if kind == 'input_mode' else '패널 전송', '차량' if mode == 'vehicle' else '대기'))
+  if modes:
+    print('RAM 미달 진입 구간에 남아 있는 HUD 상태 변경 · 종료 시점 기록만 사용 · 메모리 감소 원인 미확인')
+    for at, stage, name in sorted(modes)[:8]:
+      print(f'Jetson {at:.4f}초 · {stage} · {name}')
 
 
 def print_timeline(info, first, last, elapsed):
@@ -1044,7 +1110,7 @@ def remote_profile(*, fe=False):
         elif (value.get('pid'), value.get('connection_id')) != before[2:]:
           lost = f'+{seconds}초 콤마 HUD 세션 미확인 또는 변경'
         elif not (current := renderer(value)):
-          lost = f'+{seconds}초 렌더러 정보 미확인'
+          lost = f'+{seconds}초 렌더러 정보 미확인 · {renderer_issue(value)}'
         elif current != identity:
           lost = f'+{seconds}초 Jetson 부팅 또는 프로세스 식별값 변경'
       yield sample
@@ -1055,7 +1121,8 @@ def remote_profile(*, fe=False):
   if not reply:
     return False
   last = trace_point(reply, time.monotonic() - start2)
-  if not lost and renderer(status()) != identity:
+  same_end = identity is not None and renderer(status()) == identity
+  if not lost and not same_end:
     lost = '종료 시 렌더러 정보 미확인 또는 변경'
   rate = trace_rate(first, last, start2 - start) if not lost else None
   if rate:
@@ -1084,8 +1151,12 @@ def remote_profile(*, fe=False):
     print('Jetson 최신 기록 또는 기존 연결이 확인되지 않았습니다.')
     return False
   print_history(info)
-  if rate and renderer(status()) == identity and link_identity() == before:
-    print_timeline(info, first_trace, reply['hud_pipeline_trace'], time.monotonic() - start2)
+  if last and same_end and renderer(status()) == identity and link_identity() == before:
+    elapsed = time.monotonic() - start2
+    if fe:
+      print_boot_modes(info, reply['hud_pipeline_trace'], elapsed)
+    if rate:
+      print_timeline(info, first_trace, reply['hud_pipeline_trace'], elapsed)
   return info['available_mib'] is not None
 
 

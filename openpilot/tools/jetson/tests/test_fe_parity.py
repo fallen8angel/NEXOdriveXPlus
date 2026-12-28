@@ -290,6 +290,7 @@ def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
   output = SimpleNamespace(host=value, host_ptr=value.ctypes.data, device_ptr=1, nbytes=value.nbytes)
   image = SimpleNamespace(host=target, host_ptr=target.ctypes.data, device_ptr=2, nbytes=target.nbytes)
   engine = SimpleNamespace(inputs={'img': image}, graph_exec=object(), host_input=lambda name: target, run=enqueue,
+                           context=SimpleNamespace(get_tensor_address=lambda name: 1 if name == 'outputs' else 2),
                            outputs={'outputs': output}, stream=7, run_without_graph=lambda: enqueue(True))
   monkeypatch.setattr(fe, 'compare', check)
   if fault in ('nan', 'shape', 'dtype'):

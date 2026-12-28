@@ -1519,7 +1519,7 @@ def _power_mode():
 
 
 def _meminfo():
-  allowed = ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree', 'Cached', 'SReclaimable', 'AnonPages')
+  allowed = ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree', 'Cached', 'SReclaimable', 'AnonPages', 'Shmem', 'SUnreclaim')
   result = {}
   for line in _safe_text('/proc/meminfo', 8192).splitlines():
     key, _, value = line.partition(':')
@@ -1647,10 +1647,13 @@ def read_performance_history(path=Path('/dev/shm/nexo-jetson/performance-history
               'panel_gap_count', 'panel_gap_delta', 'panel_gap_max_s',
               'encoder_expired_count', 'hud_trace_age_s', 'engine_state',
               'renderer_pid', 'renderer_pss_kb', 'renderer_private_dirty_kb', 'renderer_anonymous_kb',
-              'hud_gap_observed_in_interval', 'anonpages_kb',
+              'hud_gap_observed_in_interval', 'anonpages_kb', 'sunreclaim_kb', 'shmem_kb',
               'hud_anon_kb', 'boot_anon_kb', 'xorg_anon_kb', 'link_anon_kb',
               'hud_total_rss_kb', 'boot_total_rss_kb', 'xorg_total_rss_kb', 'link_total_rss_kb')
-    samples = [{k: row[k] for k in fields if k in row}
+    role_fields = tuple(f'hud_{role}_{key}' for role in ('renderer', 'encoder') for key in ('pid', 'ticks', 'anon_kb', 'file_kb'))
+    def role_values(row):
+      return {k: row[k] for k in role_fields if type(row.get(k)) is int and 0 <= row[k] <= 16 << 20}
+    samples = [{**{k: row[k] for k in fields if k in row}, **role_values(row)}
                for row in (value.get('samples') or [])[-48:] if isinstance(row, dict)]
     # Optional boot samples are independent of the main timeline and cannot
     # contribute to the admission streak. Expose only bounded numeric fields.
@@ -1660,6 +1663,8 @@ def read_performance_history(path=Path('/dev/shm/nexo-jetson/performance-history
       boot_pair = [{k: v for k, v in row.items()
                     if k in fields and (k.endswith('_kb') or k == 'jetson_mono_s')
                     and type(v) in (int, float) and 0 <= v <= 16 << 20} for row in pair]
+      for item, row in zip(boot_pair, pair, strict=True):
+        item.update(role_values(row))
     corr = value.get('correlation') or {}
     return {'ok': True, 'history': {'available': True,
             'fresh': delta is not None and 0 <= delta < 20,

@@ -1,5 +1,6 @@
 """Read-only Jetson memory observations shared with the isolated FE worker."""
 import os
+import re
 from pathlib import Path
 import time
 
@@ -41,6 +42,33 @@ def service_counters(base=Path('/sys/fs/cgroup')):
   return fields
 
 
+def hud_members(base):
+  parent = base if (base/'cgroup.controllers').is_file() else base/'memory'
+  group = parent/'system.slice/carrot-jetlink-hud.service/cgroup.procs'
+  with group.open('rb') as source:
+    raw = source.read(257)
+  pids = raw.split()
+  if len(raw) > 256 or len(pids) > 12 or any(not re.fullmatch(rb'[1-9][0-9]{0,8}', pid) for pid in pids):
+    return ()
+  return tuple(sorted(set(pids)))
+
+
+def hud_role(path):
+  with (path/'cmdline').open('rb') as source:
+    args = source.read(4097)
+  if not args or len(args) > 4096:
+    return None
+  argv = args.split(b'\0')
+  if argv[0].rsplit(b'/', 1)[-1] == b'ffmpeg':
+    return 'encoder'
+  elif argv[:2] == [b'/opt/carrot-jetlink/venv/bin/python', b'/opt/carrot-jetlink/current/tools/jetlink/hud.py']:
+    return 'supervisor'
+  elif argv[1:3] == [b'-m', b'openpilot.tools.jetson.hud']:
+    return 'renderer' if b'--renderer-child' in argv else 'supervisor'
+  else:
+    return None
+
+
 def start_ticks(directory):
   # Carrot host_performance.processes uses field 22; comm can contain ')' or spaces.
   try:
@@ -69,6 +97,41 @@ def start_bounds(ticks):
   except (AttributeError, OSError, ValueError):
     pass
   return None
+
+
+def boot_processes(base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
+  """Fixed HUD cgroup only. Read status, never smaps, in the boot sampler."""
+  found = {}
+  try:
+    members = hud_members(base)
+    for pid in members:
+      path = proc/pid.decode('ascii')
+      birth = start_ticks(path)
+      role = hud_role(path)
+      if role not in ('renderer', 'encoder'):
+        continue
+      if role in found or not birth:
+        return {}
+      with (path/'status').open('rb') as stream:
+        raw = stream.read(16385)
+      if len(raw) > 16384 or start_ticks(path) != birth:
+        return {}
+      fields = dict(pid=int(pid), ticks=birth)
+      for line in raw.splitlines():
+        name, _, value = line.partition(b':')
+        if name in (b'RssAnon', b'RssFile'):
+          key = 'anon_kb' if name == b'RssAnon' else 'file_kb'
+          words = value.split()
+          if (key in fields or len(words) != 2 or words[1] != b'kB' or not words[0].isdigit()
+              or len(words[0]) > 8 or int(words[0]) > 16 << 20):
+            return {}
+          fields[key] = int(words[0])
+      found[role] = fields
+    if found and hud_members(base) == members:
+      return {f'hud_{role}_{key}': value for role, fields in found.items() for key, value in fields.items()}
+  except OSError:
+    pass
+  return {}
 
 
 def boot_crossing(rows, now):

@@ -154,12 +154,52 @@ def _replace(gl, font, rl, height, pixels=None, size=None):
       gl.glDeleteTextures(1, ct.byref(discard))
 
 
+def _packed_atlas(font, rl):
+  """Build the used rows only, guarded by the pinned raylib 5.5 rectangle layout."""
+  import numpy as np
+  if (font.glyphCount, font.baseSize, font.glyphPadding, WIDTH, HEIGHT) != (11940, 32, 4, 8192, 4096):
+    return None
+  ffi, lib = rl.ffi, rl.rl
+  recs = ffi.new('Rectangle[]', font.glyphCount)
+  x = y = 4
+  for index in range(font.glyphCount):
+    image = font.glyphs[index].image
+    w, h = image.width, image.height
+    if not (0 <= w <= 64 and 0 <= h <= 40) or (w*h and (not image.data or image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)):
+      return None
+    if x + w + 8 >= WIDTH:
+      x, y = 4, y+40
+    recs[index] = (x, y, w, h)
+    x += w+8
+  data = ffi.buffer(recs)
+  if hashlib.sha256(data).hexdigest() != 'ee6f3e533c1937e75237e3e43ae0169d6c2a5ac8f1c2f5c974d9d4ddf6c84d0b':
+    return None
+  # Render the same white/alpha texels as GenImageFontAtlas. The only
+  # nontransparent texels in its lower half are the 3x3 white corner.
+  pixels = np.zeros((HEIGHT//2, WIDTH, 2), np.uint8)
+  pixels[:, :, 0] = 255
+  for index in range(font.glyphCount):
+    image = font.glyphs[index].image
+    x, y = int(recs[index].x), int(recs[index].y)
+    w, h = image.width, image.height
+    if w*h:
+      pixels[y:y+h, x:x+w, 1] = np.frombuffer(ffi.buffer(image.data, w*h), np.uint8).reshape(h, w)
+  pixels[-3:, -3:, 1] = 255
+  # The rectangle block must be released by raylib's UnloadFont. The
+  # temporary pixel buffer remains local to direct() during verification.
+  font.recs = ffi.cast('Rectangle *', lib.MemAlloc(len(data)))
+  if not font.recs:
+    raise MemoryError
+  ffi.memmove(font.recs, recs, len(data))
+  return pixels
+
+
 def _from_image(gl, font, rl, atlas):
   """Mirror raylib 5.5 LoadFontFromMemory's CPU glyphs before uploading the mask."""
   import numpy as np
   ffi, lib = rl.ffi, rl.rl
   fmt = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA
-  if (not atlas.data or (atlas.width, atlas.height, atlas.mipmaps, atlas.format) != (WIDTH, HEIGHT, 1, fmt)
+  if (not atlas.data or atlas.height not in (HEIGHT//2, HEIGHT) or (atlas.width, atlas.mipmaps, atlas.format) != (WIDTH, 1, fmt)
       or _storage_height(font) != HEIGHT//2):
     return None
   # These images are owned by raylib. Keep the glyph array valid for UnloadFont
@@ -178,9 +218,9 @@ def _from_image(gl, font, rl, atlas):
     glyph.image = new
     lib.UnloadImage(old[0])
   # No borrowed memory escapes this call. The atlas remains alive through readback.
-  pixels = np.frombuffer(ffi.buffer(atlas.data, WIDTH*HEIGHT*2), np.uint8).reshape(-1, 2)
+  pixels = np.frombuffer(ffi.buffer(atlas.data, WIDTH*atlas.height*2), np.uint8).reshape(-1, 2)
   started = time.monotonic()
-  if _replace(gl, font, rl, HEIGHT//2, pixels):
+  if _replace(gl, font, rl, HEIGHT//2, pixels, (WIDTH, atlas.height)):
     return (time.monotonic() - started)*1000
   return None
 
@@ -218,11 +258,16 @@ def direct(renderer, rl, size):
     if not font.glyphs:
       return None
     del ttf
-    atlas = lib.GenImageFontAtlas(font.glyphs, recs, len(points), size, 4, 0)
-    try:
-      elapsed = _from_image(gl, font[0], rl, atlas)
-    finally:
-      lib.UnloadImage(atlas)
+    pixels = _packed_atlas(font[0], rl)
+    if pixels is None:
+      atlas = lib.GenImageFontAtlas(font.glyphs, recs, len(points), size, 4, 0)
+      try:
+        elapsed = _from_image(gl, font[0], rl, atlas)
+      finally:
+        lib.UnloadImage(atlas)
+    else:
+      atlas = ffi.new('Image *', [ffi.from_buffer(pixels), WIDTH, HEIGHT//2, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA])
+      elapsed = _from_image(gl, font[0], rl, atlas[0])
     if elapsed is None:
       return None
     result = font[0], elapsed
