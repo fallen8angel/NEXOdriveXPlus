@@ -86,3 +86,68 @@ def test_vehicle_releases_expanded_pixels_with_fallback_still_available(monkeypa
   assert sent == [b'neutral', b'neutral']
   monkeypatch.setattr(ImageFont, 'truetype', lambda *a, **kw: pytest.fail('unexpected font reload'))
   assert len(encoder.waiting_frame(80, 320, True, False, offline=False)) == 80 * 320 * 4
+
+
+def test_trim_released_pixels_is_bounded_and_off_the_frame_path(monkeypatch):
+  from openpilot.tools.jetson import nexo_n16_parser_memory as allocator
+
+  class Encoder:
+    def check_error(self):
+      pass
+
+    def submit_rgba(self, *args):
+      return 'submitted'
+
+  clock, workers, calls = [10.], [], []
+  timing = dict(display_mode='vehicle', capture_mono=10., portrait_upload=True)
+
+  class Worker:
+    def __init__(self, *, target, daemon, name):
+      assert daemon
+      self.target = target
+      self.running = False
+
+    def start(self):
+      self.running = True
+      workers.append(self)
+
+    def is_alive(self):
+      return self.running
+
+  monkeypatch.setattr(encoder, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(encoder, 'threading', SimpleNamespace(Thread=Worker, Lock=encoder.threading.Lock))
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.setattr(allocator, 'trim_glibc_heap', lambda: calls.append(True))
+  pipeline = encoder.pipeline_class(Encoder, timing)()
+
+  def submit(mode):
+    timing['display_mode'] = mode
+    assert pipeline.submit_rgba(b'pixels', 80, 320) == 'submitted'
+    pipeline._hud_frames.clear()  # Simulate a drained encoder.
+
+  submit('vehicle')
+  assert not workers
+  pipeline._safe_idr = b'neutral'
+  submit('vehicle')
+  assert len(workers) == 1 and not calls
+  workers[0].target()
+  assert calls == [True]
+  submit('waiting_data')
+  submit('vehicle')
+  assert len(workers) == 1
+  clock[0] += 31.
+  submit('vehicle')
+  assert len(workers) == 1  # The first job is still busy.
+  workers[0].running = False
+  submit('vehicle')
+  assert len(workers) == 2
+  monkeypatch.setattr(allocator, 'trim_glibc_heap', lambda: (_ for _ in ()).throw(OSError()))
+  workers[1].target()
+  workers[1].running = False
+  clock[0] += 31.
+  submit('vehicle')
+  assert len(workers) == 2  # No more released pixels.
+  monkeypatch.setattr(Worker, 'start', lambda self: (_ for _ in ()).throw(RuntimeError()))
+  submit('waiting_data')
+  submit('vehicle')
+  assert pipeline._safe_idr == b'neutral'

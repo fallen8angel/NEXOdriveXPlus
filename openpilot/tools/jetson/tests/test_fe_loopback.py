@@ -38,7 +38,8 @@ def test_tcp_deadline_boundary(monkeypatch, offsets, missed, over):
 
 
 def test_cpu_deadline_boundary():
-  hud = dict(start=100., end=550., messages=9001, missed_slots=0, dropped=0, max_gap_ms=50.)
+  hud = dict(start=100., end=550., messages=9001, missed_slots=0, dropped=0, max_gap_ms=50.,
+             max_completion_ns=1_000_000, late_completions=0)
   stamps = [100_000_000_000 + i*50_000_000 for i in range(9001)]
   result = bench.joint_result(hud, [s/1e9 for s in stamps], 61)
   assert result['cpu_max_gap_ms'] == 50. and result['joint_deadlines_met']
@@ -48,7 +49,8 @@ def test_cpu_deadline_boundary():
 
 def test_split_costs_cover_full_completion_interval_and_preserve_deadline_gate():
   start = 100_000_000_000
-  hud = dict(start_ns=start, end_ns=start+450_000_000_000, messages=9001, missed_slots=0, dropped=0, max_gap_ms=50.)
+  hud = dict(start_ns=start, end_ns=start+450_000_000_000, messages=9001, missed_slots=0, dropped=0, max_gap_ms=50.,
+             max_completion_ns=1_000_000, late_completions=0)
   stamps = [start + i*50_000_000 for i in range(-1, 9002)]
   starts = [s - 40_000_000 for s in stamps]
   result = bench.joint_result(hud, stamps, 61, call_starts_ns=starts)
@@ -66,7 +68,8 @@ def test_split_costs_cover_full_completion_interval_and_preserve_deadline_gate()
 
 @pytest.mark.parametrize('starts', [[11, 21], [1, 9], [1], [1, 20]])
 def test_invalid_call_timeline_rejected(starts):
-  hud = dict(start_ns=1, end_ns=50, messages=9001, missed_slots=0, dropped=0, max_gap_ms=50.)
+  hud = dict(start_ns=1, end_ns=50, messages=9001, missed_slots=0, dropped=0, max_gap_ms=50.,
+             max_completion_ns=1_000_000, late_completions=0)
   with pytest.raises(ValueError):
     bench.joint_result(hud, [10, 20], 1, call_starts_ns=starts)
 
@@ -90,3 +93,29 @@ def test_tcp_checks_count_towards_completed_gap(monkeypatch):
   assert report['decode_and_validate']['max_ms'] == 1.000001
   assert report['missed_slots'] == 0
   assert report['max_gap_ms'] == 50.000001 and report['over_50ms'] == 1
+
+
+@pytest.mark.parametrize('cost', [49_999_999, 50_000_000])
+def test_steady_tcp_gaps_can_mask_a_full_slot_of_latency(monkeypatch, cost):
+  base = 100_000_000_000
+  clock = Clock([0, 50_000_000])
+  writer = bench.HudTx
+  monkeypatch.setattr(bench, 'time', clock)
+  monkeypatch.setattr(bench, 'HudTx', lambda client: writer(client, clock=clock.monotonic))
+  # Equal completion gaps. Only the final decode/check ns differs.
+  offsets = iter([0, 0, 0, 49_000_000, cost, cost, 50_000_000, 99_000_000, 50_000_000 + cost])
+  monkeypatch.setattr(clock, 'monotonic_ns', lambda: base + next(offsets))
+  hud = bench.loopback(clock, count=2)
+  assert hud['missed_slots'] == 0 and hud['max_gap_ms'] == 50.
+  assert hud['max_completion_ns'] == cost
+  assert hud['late_completions'] == (2 if cost == 50_000_000 else 0)
+
+
+@pytest.mark.parametrize('bad', [dict(max_completion_ns=50_000_000), dict(max_completion_ns=None),
+                                 dict(late_completions=1), dict(late_completions=False)])
+def test_full_window_rejects_unproven_completion_times(bad):
+  hud = dict(start=100., end=550., messages=9001, missed_slots=0, dropped=0, max_gap_ms=50.,
+             max_completion_ns=49_999_999, late_completions=0)
+  stamps = [100. + i/20 for i in range(9001)]
+  assert bench.joint_result(hud, stamps, 61)['joint_deadlines_met']
+  assert not bench.joint_result({**hud, **bad}, stamps, 61)['joint_deadlines_met']

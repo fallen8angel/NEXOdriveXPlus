@@ -83,8 +83,12 @@ def test_hud_change_revokes_check_before_ssh(monkeypatch):
 def proof():
   mark = dict(rss_before_kib=261120, rss_after_kib=155000, available_before_kib=3300000, available_after_kib=3400000)
   verified = dict(evidence(), reference_outputs_sha256='a'*64, candidate_outputs_sha256='a'*64)
-  row = dict(name=study.fe_gelu.TRIAL, parser_heap=mark, strict_fp32=True, fp16_flag=False, optimization_level=1,
-             build_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30),
+  verified['replay_sha256'] = study.fe_gelu.paced_binding(verified['reference'], verified['reference_outputs_sha256'], 'f'*64)
+  row = dict(full_model=True, arithmetic_rewrite=False, reference_status='original_cpu_replay_compared',
+             validated_outputs={'outputs': dict(shape=[1, 2576], dtype='float16', finite=True)},
+             name=study.fe_gelu.TRIAL, parser_heap=mark, strict_fp32=True, fp16_flag=False, optimization_level=1,
+             build_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30,
+                               parser_before_release_bytes=3 << 30, plan_before_write_bytes=3 << 30),
              load_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30),
              load_checkpoints=dict(plan=3 << 30, deserialized=3 << 30, context=3 << 30),
              memory_before=dict(MemAvailable_bytes=4 << 30), memory_after_build=dict(MemAvailable_bytes=3 << 30),
@@ -94,7 +98,8 @@ def proof():
              preload_heap=mark.copy(), postload_available_bytes=2 << 30, cuda_graph_active=True, fe_device_inputs_verified=True,
              fe_benchmark_repeats=24, warmup_runs=3, measured_runs=20,
              gpu_replay=dict(verified), production_cache_published=False, vehicle_approved=False)
-  cpu = {k: v for k, v in evidence().items() if k not in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay')}
+  cpu = {k: v for k, v in evidence().items() if k not in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay',
+                                                         'input_setup_ms', 'engine_sync_ms', 'readback_check_ms')}
   return dict(state='passed', model_sha256=cli.MODEL, trt_version='10.3.0', current_trial=study.fe_gelu.TRIAL,
               device='Orin-sm87', l4t_release='# R36 (release), REVISION: 4.7, GCID: test',
               production_cache_published=False, driving_activation_performed=False, vehicle_inference_verified=False,

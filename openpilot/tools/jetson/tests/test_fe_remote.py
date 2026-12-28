@@ -147,7 +147,8 @@ def test_no_implicit_reference_reuse():
 
 
 def test_no_joint_credit_for_tcp_alone():
-  hud = dict(start=5., end=455., messages=9001, missed_slots=0, dropped=0, max_gap_ms=49.9)
+  hud = dict(start=5., end=455., messages=9001, missed_slots=0, dropped=0, max_gap_ms=49.9,
+             max_completion_ns=1_000_000, late_completions=0)
   stamps = [i/25 for i in range(12000)]
   good = fe_loopback.joint_result(hud, stamps, 80)
   assert good['cpu_completed_in_window'] == 11251 and good['joint_deadlines_met']

@@ -48,6 +48,21 @@ def test_worker_reserve_independent_of_watchdog(fault):
     assert report['reason'] == 'RAM_FLOOR' and 'output_sha256' not in report
 
 
+@pytest.mark.parametrize('step', ['parser_before_release_bytes', 'plan_before_write_bytes'])
+@pytest.mark.parametrize('available', [None, True, (2 << 30) - 1024, 2 << 30, 17 << 30])
+def test_build_checkpoints_survive_later_recovery(step, available):
+  result = proof()
+  stats = result['trials'][0]['build_memory']
+  if available is None:
+    del stats[step]
+  else:
+    stats[step] = available
+  report = study.verdict(result)
+  assert report['synthetic_passed'] is (available == 2 << 30)
+  if available in ((2 << 30) - 1024, 2 << 30):
+    assert report['build_min_mib'] == available >> 20
+
+
 @pytest.mark.parametrize('fault', ['plan', 'deserialized', 'context', 'min', 'missing', 'unreadable', 'short', 'lost', 'later'])
 def test_load_low_water_checked_again_after_recovery(fault):
   result = proof()
@@ -91,7 +106,8 @@ def test_partial_load_guard_is_not_lost_on_constructor_failure(capsys):
 
 
 @pytest.mark.parametrize('fault', ['none', 'below', 'missing', 'boolean', 'final', 'heap', 'supervisor', 'preload', 'missing_preload',
-                                   'missing_postload', 'postload', 'load_low', 'load_missing', 'load_step', 'load_invalid', 'load_partial'])
+                                   'missing_postload', 'postload', 'load_low', 'load_missing', 'load_step', 'load_invalid', 'load_partial',
+                                   'build_step', 'build_invalid', 'build_partial'])
 def test_terminal_rechecks_reserve(fault, capsys):
   report = dict(study.verdict(proof()), phase='complete', driving_approved=False, production_cache_published=False,
                 model_verified=True, display_only=True, reverse_offroad=True, missing=[], ram_mib=6656, required_mib=6656,
@@ -109,6 +125,12 @@ def test_terminal_rechecks_reserve(fault, capsys):
     del report['postload_ram_mib']
   elif fault == 'postload':
     report['postload_ram_mib'] = 2047
+  elif fault == 'build_step':
+    del report['build_checkpoints_mib']['parser']
+  elif fault == 'build_invalid':
+    report['build_checkpoints_mib']['plan'] = 2047
+  elif fault == 'build_partial':
+    report['sampled_build_min_mib'] = 2048
   elif fault == 'load_low':
     report['load_min_mib'] = 2047
   elif fault == 'load_missing':
@@ -176,7 +198,8 @@ def test_inconsistent_memory_read_cannot_hide_behind_valid_minimum(monkeypatch, 
   assert experiments._sampled_minimum(stats, 2) is None
   baseline = {'MemAvailable_bytes': 3 << 30}
   assert experiments.fe_build_minimum(dict(memory_before=snapshot, memory_after_build=baseline,
-                                           build_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30))) is None
+                                           build_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30,
+                                                             parser_before_release_bytes=3 << 30, plan_before_write_bytes=3 << 30))) is None
 
 
 def test_dead_sampler_does_not_certify_recovered_boundaries(monkeypatch):
@@ -247,7 +270,8 @@ def test_reject_before_trt(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low',
-                                   'during_parse', 'lost_sample', 'no_samples', 'at_floor'])
+                                   'during_parse', 'lost_sample', 'no_samples', 'at_floor',
+                                   'parse_dip', 'parse_missing', 'plan_dip', 'plan_missing', 'plan_floor'])
 def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F811
   trt = builder['trt']
   trt.BuilderFlag.DISABLE_COMPILATION_CACHE = 'no_cache'
@@ -282,10 +306,19 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     def create_timing_cache(self, value):
       return None
 
+  phase = 'parse'
+  def measure():
+    if fault == phase + '_missing':
+      return {}
+    return dict(MemAvailable_bytes=(2 << 30) - 1024 * (fault == phase + '_dip'))
+  monkeypatch.setattr(experiments, '_host_memory', measure)
+
   class Native(trt.Builder):
     max_threads = 4
 
     def create_builder_config(self):
+      nonlocal phase
+      phase = 'config'
       # A dip during parse can recover before either heap snapshot.
       if fault in ('during_parse', 'at_floor'):
         monitor.update(samples=2, host_memavailable_min_bytes=(2 << 30) - 1024 * (fault == 'during_parse'))
@@ -298,7 +331,12 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       return Config()
 
     def build_serialized_network(self, network, config):
+      nonlocal phase
+      phase = 'plan'
       events.append((self.max_threads, config.flags, config.pools, config.max_aux_streams))
+      if fault.startswith('plan_'):
+        monitor['samples'] = 2
+        return b'fixture-plan'
       raise RuntimeError('simulated native boundary')
 
   def reserve():
@@ -321,7 +359,18 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=builder['vendor'], engine_type=None, trt=trt,
                                       workspace=1 << 30, fe_reference=[object()])
   assert row['state'] == 'failed' and output is None and not row['production_cache_published']
-  if fault in ('none', 'at_floor'):
+  if fault.startswith(('parse_', 'plan_')):
+    plan = tmp_path/'stage/experiment.plan'
+    if fault == 'plan_floor':
+      assert plan.read_bytes() == b'fixture-plan'
+      assert monitor['plan_before_write_bytes'] == 2 << 30
+    else:
+      assert not plan.exists() and 'MemoryError' in row['error']
+      assert row['failed_phase'] == 'building'
+      assert phase == fault.split('_')[0]
+      assert any(isinstance(step, tuple) for step in events) is fault.startswith('plan_')
+    assert path.stat().st_nlink == 1
+  elif fault in ('none', 'at_floor'):
     assert 'simulated native boundary' in row['error'], row['error']
     assert events == ['reserve', (1, {'no_cache'}, {'dram': 256 << 20, 'workspace': 256 << 20}, 0)]
     assert row['parser_heap']['rss_after_kib'] > 0
@@ -367,3 +416,19 @@ def test_transient_cpu_shortfall_stops_before_cuda_import(stage, tmp_path, monke
   assert record['state'] == 'failed' and record['trials'] == []
   assert record['error'].startswith('MemoryError:')
   assert study.verdict(record)['reason'] == 'RAM_FLOOR'
+
+
+@pytest.mark.parametrize('key', ['parser_before_release_bytes', 'plan_before_write_bytes'])
+def test_build_abort_preserves_checkpoint_below_sampler(key, capsys):
+  result = proof()
+  row = result['trials'][0]
+  del row['gpu_replay'], row['memory_after_build']
+  if key == 'parser_before_release_bytes':
+    del row['build_memory']['plan_before_write_bytes']
+  row['build_memory'][key] = (2 << 30) - 1024
+  row.update(state='failed', failed_phase='building')
+  report = study.verdict(result)
+  assert 'build_min_mib' not in report and report['sampled_build_min_mib'] == 2047
+  with pytest.raises(fe_bench.Stop, match='RAM_FLOOR'):
+    fe_bench.summarize(report, True)
+  assert '여유 RAM 2047 MiB' in capsys.readouterr().out

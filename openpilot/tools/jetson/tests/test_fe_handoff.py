@@ -128,7 +128,7 @@ def test_one_trim_after_loading_assets_only(monkeypatch, fault):
 @pytest.mark.parametrize('change', ['none', 'truncated', 'extra', 'digest', 'source', 'candidate', 'frame_skip', 'short_header', 'link', 'failed',
                                     'sidecar', 'no_load', 'wrong_version', 'foreign', 'no_arch', 'gpu_copy', 'converted',
                                     'other_input', 'other_shape', 'another_run', 'other_history', 'foreign_pair', 'stale_nonce',
-                                    'thread_flag', 'original_flag'])
+                                    'thread_flag', 'original_flag', 'partial', 'rewrite', 'substituted_contract'])
 def test_private_cpu_record(monkeypatch, tmp_path, change):
   original = tmp_path/'original'
   original.write_bytes(b'original')
@@ -143,10 +143,17 @@ def test_private_cpu_record(monkeypatch, tmp_path, change):
   monkeypatch.setattr(fe.platform, 'machine', lambda: 'aarch64')
   frames = ['1'*64] * 8 + ['2'*64] * 140
   cpu.update(reference_outputs_sha256=digest, candidate_outputs_sha256=digest, inputs_sha256=fe._history_hash(frames))
-  record = dict(trial=dict(name=fe.TRIAL, onnx=str(path), source=str(original), sha256=fe.CANDIDATE),
+  record = dict(trial=dict(name=fe.TRIAL, onnx=str(path), source=str(original), sha256=fe.CANDIDATE,
+                           full_model=True, arithmetic_rewrite=False),
                 spec=dict(sha256=fe_bench.MODEL, frame_skip=4), contract=dict(sha256=fe_bench.MODEL),
                 cpu_replay=cpu)
+  if change == 'partial':
+    record['trial']['full_model'] = False
+  if change == 'rewrite':
+    record['trial']['arithmetic_rewrite'] = True
   cpu['reference'].update(inputs_sha256=cpu['inputs_sha256'], interface_sha256=fe._interface_hash(record['contract'], record['spec']))
+  if change != 'substituted_contract':
+    monkeypatch.setattr(fe, 'INTERFACE_SHA256', cpu['reference']['interface_sha256'])
   run_id = cpu['reference']['run_id']
   sidecar = change in ('sidecar', 'no_load', 'wrong_version')
   if sidecar:

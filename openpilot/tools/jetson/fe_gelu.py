@@ -10,6 +10,8 @@ import time
 
 TRIAL = 'fe_gelu_replay'
 CANDIDATE = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
+# Same original FE ONNX contract and frame_skip=4 Jetlink spec on both CPU architectures.
+INTERFACE_SHA256 = 'b5e7f8e89b548b3446d4840ad1fbac1d882293558d6c20aca4963079c751c8c9'
 FRAMES = 140
 L4T_PREFIX = '# R36 (release), REVISION: 4.7,'
 
@@ -139,12 +141,14 @@ def _consume_cpu(stream, source, directory, result, *, sidecar=False, run_id=Non
   # or 0 for the explicit original_gpu_reference=False flag.
   header = {k: v for k, v in reference_info.items() if k != 'frame_hashes'}
   if (json.dumps(cpu['reference'], sort_keys=True, allow_nan=False) != json.dumps(header, sort_keys=True, allow_nan=False)
+      or cpu['reference']['interface_sha256'] != INTERFACE_SHA256
       or cpu['reference']['interface_sha256'] != _interface_hash(contract, record['spec'])):
     raise ValueError('FE CPU input contract changed')
   spec = ModelSpec.from_dict(record['spec'])
   candidate = directory / (TRIAL + '.onnx')
   if (trial.get('name') != TRIAL or trial.get('source') != str(source) or trial.get('onnx') != str(candidate)
       or candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_nlink != 1
+      or trial.get('full_model') is not True or trial.get('arithmetic_rewrite') is not False
       or trial.get('sha256') != CANDIDATE or digest(candidate) != CANDIDATE
       or spec.frame_skip != 4 or spec.sha256 != MODEL_SHA or contract.get('sha256') != MODEL_SHA or digest(source) != MODEL_SHA):
     raise ValueError('FE CPU handoff identity changed')
@@ -648,12 +652,16 @@ def panel_overlap(samples, start, end):
               write_hz=round(writes * 1e9 / elapsed, 3))
 
 
-def paced_binding(reference, outputs_sha256, plan_sha256):
-  """Tie the long replay to the same model pair, CPU run, input history and private plan."""
+def reference_binding(reference):
+  """Keep the CPU run identity and input history private in the terminal summary."""
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
-  identity = [MODEL_SHA, CANDIDATE, plan_sha256, outputs_sha256,
-              {k: v for k, v in reference.items() if k != 'frame_hashes'}]
+  identity = [MODEL_SHA, CANDIDATE, {k: v for k, v in reference.items() if k != 'frame_hashes'}]
   return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+def paced_binding(reference, outputs_sha256, plan_sha256):
+  """Three fixed-width digests, also checked by the standalone terminal."""
+  return hashlib.sha256((reference_binding(reference) + plan_sha256 + outputs_sha256).encode('ascii')).hexdigest()
 
 
 def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=time.sleep, observe=None):
@@ -754,7 +762,8 @@ def paced_passed(result):
 def cpu_only(report, machine):
   return (accepted(report) and report.get('machine') == machine
           and isinstance(report['reference'].get('run_id'), str) and re.fullmatch('[a-f0-9]{32}', report['reference']['run_id']) is not None
-          and not any(key in report for key in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay')))
+          and not any(key in report for key in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay', 'replay_sha256',
+                                                'input_setup_ms', 'engine_sync_ms', 'readback_check_ms')))
 
 
 def valid_reference(report):
@@ -764,7 +773,7 @@ def valid_reference(report):
   return (isinstance(ref, dict) and ref.get('backend') == 'onnxruntime' and ref.get('provider') == 'CPUExecutionProvider'
           and report.get('machine') in ('x86_64', 'aarch64') and ref.get('machine') == report['machine']
           and type(ref.get('intra_op_threads')) is int and ref['intra_op_threads'] == 1
-          and isinstance(ref.get('version'), str) and bool(ref['version']) and _sha(ref.get('interface_sha256'))
+          and isinstance(ref.get('version'), str) and bool(ref['version'].strip()) and _sha(ref.get('interface_sha256'))
           and _sha(ref.get('inputs_sha256')) and ref['inputs_sha256'] == report.get('inputs_sha256')
           and ref.get('checked_uint8_to_fp16_images') == []
           and ref.get('graph_optimization') == 'disabled' and ref.get('original_gpu_reference') is False)

@@ -76,3 +76,57 @@ def test_malformed_headroom_blocks_both_fe_readers(monkeypatch, line):
     fe.require_reserve()
   with pytest.raises(RuntimeError, match='Missing FE memory'):
     fe.release_unused()
+
+
+@pytest.mark.parametrize('fault', ['input_setup_ms', 'engine_sync_ms', 'readback_check_ms', 'replay_sha256',
+                                   'full_model', 'arithmetic_rewrite', 'reference_status', 'plan_sha256', 'plan_missing',
+                                   'interface', 'blank_version', 'finite', 'bool_shape', 'short_shape', 'dtype', 'extra', 'missing'])
+def test_fe_replay_contract_mismatch(fault):
+  result = proof()
+  assert fe_study.verdict(result)['synthetic_passed']
+  row = result['trials'][0]
+  gpu, cpu = row['gpu_replay'], result['cpu_replay']
+  out = row['validated_outputs']['outputs']
+  if fault in ('input_setup_ms', 'engine_sync_ms', 'readback_check_ms', 'replay_sha256'):
+    cpu[fault] = gpu[fault]
+  elif fault in ('full_model', 'arithmetic_rewrite'):
+    row[fault] = not row[fault]
+  elif fault == 'reference_status':
+    row[fault] = 'unavailable'
+  elif fault == 'plan_sha256':
+    row[fault] = '7'*64
+  elif fault == 'plan_missing':
+    del gpu['replay_sha256']
+  elif fault in ('interface', 'blank_version'):
+    for report in (cpu, gpu):
+      if fault == 'interface':
+        report['reference']['interface_sha256'] = '7'*64
+      else:
+        report['reference']['version'] = ' '
+    gpu['replay_sha256'] = fe.paced_binding(gpu['reference'], gpu['candidate_outputs_sha256'], row['plan_sha256'])
+  elif fault == 'finite':
+    out['finite'] = 1
+  elif fault == 'dtype':
+    out['dtype'] = 'float32'
+  elif fault == 'extra':
+    row['validated_outputs']['duplicate'] = out
+  elif fault == 'missing':
+    del row['validated_outputs']
+  else:
+    out['shape'] = [True, 2576] if fault == 'bool_shape' else [1, 2575]
+  answer = fe_study.verdict(result)
+  assert not answer['synthetic_passed'] and not answer['gpu_bit_exact']
+
+
+@pytest.mark.parametrize('paced', [False, True])
+@pytest.mark.parametrize('fault', ['plan_sha256', 'output_sha256', 'reference_sha256', 'matching_swapped_keys'])
+def test_cli_recomputes_fe_identity(paced, fault, capsys):
+  from openpilot.tools.jetson.tests.test_fe_profile import paced_reply, fe_bench
+  reply = paced_reply()
+  if fault == 'matching_swapped_keys':
+    reply['replay_sha256'] = reply['paced']['replay_sha256'] = '7'*64
+  else:
+    reply[fault] = '7'*64
+  with pytest.raises(fe_bench.Stop):
+    fe_bench.summarize(reply, True, paced=paced)
+  assert '통과' not in capsys.readouterr().out

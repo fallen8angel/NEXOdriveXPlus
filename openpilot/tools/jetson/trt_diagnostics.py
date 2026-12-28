@@ -246,7 +246,12 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
               or config.get_memory_pool_limit(trt.MemoryPoolType.TACTIC_DRAM) != 256 << 20
               or config.get_memory_pool_limit(trt.MemoryPoolType.WORKSPACE) != 256 << 20):
             raise RuntimeError('FE effective memory or precision settings changed before build')
-        return self.builder.build_serialized_network(network, config)
+        plan = self.builder.build_serialized_network(network, config)
+        if profile == 'nexo-experiment-fe_gelu_replay' and plan is not None:
+          # Still holding the native network and serialized plan. Jetlink's
+          # final progress callback runs only after it has written the plan.
+          _capture.get()['report']('fe_plan', 1.0, 'serialized')
+        return plan
     runtime.Builder = FP32Builder
 
   def save(destination, details):
@@ -274,6 +279,10 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
     # Exactly the existing sizing policy, sampled once and passed to upstream.
     workspace = vendor.workspace_bytes() if workspace is None else workspace
     events = {'count': 0, 'tail': deque(maxlen=2000), 'warnings': deque(maxlen=200)}
+    if profile == 'nexo-experiment-fe_gelu_replay':
+      if not callable(report):
+        raise ValueError('Missing FE build checkpoint observer')
+      events['report'] = report
     started = time.monotonic()
     destination = Path(out_path).with_suffix('.build.json')
     details = {'profile': profile, 'state': 'building', 'trt_version': trt.__version__,

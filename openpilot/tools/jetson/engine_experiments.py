@@ -398,9 +398,15 @@ def _sampled_minimum(stats, required):
   return value if type(value) is int and type(high) is int and 0 <= value <= high <= 16 << 30 else None
 
 
+_BUILD_MARKS = {'parse': 'parser_before_release_bytes', 'fe_plan': 'plan_before_write_bytes'}
+
+
 def fe_build_minimum(row):
   """Combine worker snapshots and the separate builder sampler, including both boundary reads."""
-  values = [_sampled_minimum(row.get('build_memory'), 2)]
+  stats = row.get('build_memory')
+  if not isinstance(stats, dict):
+    return None
+  values = [_sampled_minimum(stats, 2), *(stats.get(key) for key in _BUILD_MARKS.values())]
   for name in ('memory_before', 'memory_after_build'):
     snapshot = row.get(name)
     if not isinstance(snapshot, dict):
@@ -480,7 +486,22 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           or type(workspace) is not int or workspace < 256 << 20):
         raise ValueError('Missing FE reference or incompatible memory profile')
 
+      def guard_build(stage, fraction, _message):
+        # The 250 ms sampler can miss these short peaks, particularly when
+        # native calls hold the GIL. Keep them separate from periodic samples.
+        if fraction != 1.0 or stage not in _BUILD_MARKS:
+          return
+        key = _BUILD_MARKS[stage]
+        if key in low_water:
+          raise MemoryError('Duplicate FE build checkpoint')
+        current = low_water[key] = _host_memory().get('MemAvailable_bytes')
+        minimum = _sampled_minimum(low_water, 1)
+        if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
+          raise MemoryError('FE build reserve below 2 GiB or unknown at ' + stage)
+
       def parsed():
+        if _BUILD_MARKS['parse'] not in low_water:
+          raise MemoryError('Missing FE parse checkpoint')
         # Parsing has finished. The original private candidate remains available for integrity checks.
         row['parser_cache_advised'] = release_link()
         row['parser_link_released'] = True
@@ -503,6 +524,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         if not all(type(v) is int and 2 << 30 <= v <= 16 << 30 for v in initial):
           raise MemoryError('FE initial build reserve below 2 GiB or unknown')
       builder.build_engine(trial['onnx'], plan, fp16=trial['fp16_flag'], timing_cache=None, workspace=trial_workspace,
+                           report=guard_build if trial['name'] == fe_gelu.TRIAL else None,
                            optimization_level=trial.get('optimization_level', 3),
                            meta_extra={'experiment_only': True, 'source_model_sha256': MODEL_SHA})
     if trial['name'] == fe_gelu.TRIAL and (plan.is_symlink() or not plan.is_file()):
@@ -647,16 +669,16 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       if fe_reference is None or digest(trial['source']) != MODEL_SHA:
         raise ValueError('Original FE reference missing or changed before GPU replay')
       row.update(state='fe_replay', reference_scope='original FE ONNX CPU, independent synthetic histories')
-      row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay)
+      gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay)
+      gpu['replay_sha256'] = fe_gelu.paced_binding(gpu['reference'], gpu['reference_outputs_sha256'], row['plan_sha256'])
       row['fe_device_inputs_verified'] = True
-      if not fe_gelu.accepted(row['gpu_replay'], require_timing=True):
+      row['reference_status'] = 'original_cpu_replay_compared'
+      if not fe_gelu.accepted(gpu, require_timing=True):
         raise ValueError('FE GPU replay differs from original CPU or missed the 50 ms call budget')
       if trial.get('paced') is True:
         row['state'] = 'fe_paced'
         row['paced'] = fe_gelu.paced_replay(fe_reference, replay, plan_sha256=row['plan_sha256'], observe=fe_gelu.panel_sample)
-        gpu = row['gpu_replay']
-        if (not fe_gelu.paced_passed(row['paced']) or
-            row['paced']['replay_sha256'] != fe_gelu.paced_binding(gpu['reference'], gpu['reference_outputs_sha256'], row['plan_sha256'])):
+        if not fe_gelu.paced_passed(row['paced']) or row['paced']['replay_sha256'] != gpu['replay_sha256']:
           raise ValueError('FE 9001-slot replay failed')
       row.update(state='fe_replay_passed')
     reference = native_reference
@@ -673,13 +695,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       except Exception as error:
         row['reference_error'] = f'{type(error).__name__}: {error}'[:600]
         reference = None
-    if trial['name'] == fe_gelu.TRIAL:
-      row['reference_status'] = 'original_cpu_replay_compared'
-    elif reference is None:
+    if trial['name'] != fe_gelu.TRIAL and reference is None:
       row['reference_status'] = 'unavailable'
       row['reference_unavailable'] = ('Native GPU baseline did not succeed; full-model numeric comparison unverified'
                                      if trial['full_model'] else 'ONNX CPU reference unavailable; numeric comparison unverified')
-    else:
+    elif trial['name'] != fe_gelu.TRIAL:
       try:
         if set(reference) != set(outputs):
           raise ValueError('Reference/GPU output tensor names differ')

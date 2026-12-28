@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '5be3073fa65f59183dc6494a6cbe0ff1533899499f3ea5150d6777352f412089'
+PAYLOAD_SHA = '78aee7c7009134229e2cfe39444b5679667d062c8c142d1a40d28eff862fb63f'
 
 
 class Stop(RuntimeError):
@@ -592,6 +592,12 @@ def exact_counts(row, frames):
 
 def validate_replay(reply):
   """Recheck the numeric rows exported by fe_study.verdict before reporting success."""
+  # The two replay keys can agree even if a different plan or output was
+  # copied into the terminal summary. Recompute from the three public digests.
+  keys = [reply.get(k) for k in ('reference_sha256', 'plan_sha256', 'output_sha256')]
+  if (not all(isinstance(v, str) and re.fullmatch('[a-f0-9]{64}', v) for v in keys)
+      or hashlib.sha256(''.join(keys).encode('ascii')).hexdigest() != reply.get('replay_sha256')):
+    raise Stop('합성 시험 기준·엔진·출력 지문이 일치하지 않습니다.')
   groups = (('cpu_static', 8), ('cpu_recurrent', 140), ('gpu_static', 8), ('gpu_recurrent', 140),
             ('gpu_raw_vs_replay', 148), ('gpu_repeat_vs_replay', 148))
   for name, frames in groups:
@@ -667,9 +673,13 @@ def summarize(reply, run, *, paced=False):
   if run:
     marks = reply.get('load_checkpoints_mib')
     load_min = reply.get('load_min_mib')
+    build_marks = reply.get('build_checkpoints_mib')
     memory_ok = (reserved == len(stages) and reply.get('memory_profile_verified') is True
                  and all(type(reply.get(k)) is int and 2048 <= reply[k] <= 16384
                          for k in ('min_ram_mib', 'build_min_mib', 'load_min_mib', 'postload_ram_mib', 'final_ram_mib'))
+                 and isinstance(build_marks, dict) and set(build_marks) == {'parser', 'plan'}
+                 and all(type(v) is int and reply['build_min_mib'] <= v <= 16384 for v in build_marks.values())
+                 and 'sampled_build_min_mib' not in reply
                  and isinstance(marks, dict) and set(marks) == {'plan', 'deserialized', 'context'}
                  and all(type(v) is int and load_min <= v <= 16384 for v in marks.values())
                  and load_min <= reply['postload_ram_mib'] and 'sampled_load_min_mib' not in reply)
@@ -684,6 +694,10 @@ def summarize(reply, run, *, paced=False):
     for key, title in (('failed_phase', '중단 단계'), ('build_diagnosis', '빌드 오류 분류')):
       if key in reply:
         print(title, label(reply[key]))
+    if isinstance(build_marks, dict):
+      for key, stage in (('parser', '파서 메모리 반환 전'), ('plan', '플랜 저장 전')):
+        if type(build_marks.get(key)) is int:
+          print(stage, '여유 RAM', build_marks[key], 'MiB')
     if type(reply.get('build_min_mib')) is int:
       print('빌드 중 최소 여유 RAM', reply['build_min_mib'], 'MiB')
     elif type(reply.get('sampled_build_min_mib')) is int:

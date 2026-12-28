@@ -40,6 +40,7 @@ def loopback(stop, count=PACED_FRAMES):
         # subtraction can turn a full missed 50 ms slot into 49.999999 ms.
         target = time.monotonic_ns()
         received, transfers, checks = [], [], []
+        dispatch_lags, completions = [], []
         missed = total = 0
         for seq in range(1, count + 1):
           if stop.poll(max(0, target - time.monotonic_ns()) / 1e9):
@@ -47,7 +48,8 @@ def loopback(stop, count=PACED_FRAMES):
           sent = time.monotonic_ns()
           late = max(0, sent - target) // PERIOD_NS
           missed += late
-          target += PERIOD_NS * (late + 1)
+          slot = target + late * PERIOD_NS
+          target = slot + PERIOD_NS
           data = dict(session='a' * 32, version=1, sent=sent/1e9, cameras={}, events={}, params={}, fill=filler)
           tx.send(Msg.HUD, seq, [json.dumps(data).encode()])
           while not tx.idle:
@@ -62,12 +64,17 @@ def loopback(stop, count=PACED_FRAMES):
           received.append(time.monotonic_ns())
           transfers.append(delivered - sent)  # Includes encoding, queueing and local TCP.
           checks.append(received[-1] - delivered)
+          # Two equally delayed validations can be exactly 50 ms apart but
+          # both outside their own slots. Include scheduling and validation.
+          dispatch_lags.append(sent - slot)
+          completions.append(received[-1] - slot)
           total += tx.last_send['bytes_written']
         elapsed = received[-1] - received[0]
         gaps = [b - a for a, b in zip(received, received[1:], strict=False)]
         return dict(messages=len(received), start=received[0]/1e9, end=received[-1]/1e9, elapsed_s=elapsed/1e9, bytes=total,
                     start_ns=received[0], end_ns=received[-1], send_to_receive=timings_ns(transfers),
-                    decode_and_validate=timings_ns(checks),
+                    decode_and_validate=timings_ns(checks), dispatch_lag=timings_ns(dispatch_lags),
+                    max_completion_ns=max(completions), late_completions=sum(t >= PERIOD_NS for t in completions),
                     missed_slots=missed, dropped=tx.status['tx_dropped'],
                     rate_hz=(count - 1) * 1e9 / elapsed, max_gap_ms=max(gaps) / 1e6, over_50ms=sum(g > PERIOD_NS for g in gaps),
                     over_100ms=sum(g > 2*PERIOD_NS for g in gaps), worst_gap_to_message=gaps.index(max(gaps)) + 2)
@@ -143,6 +150,8 @@ def joint_result(hud, stamps, rounds, *, call_starts_ns=None):
   edges = [bisect_right(overlap, start + i*PERIOD_NS) for i in range(PACED_FRAMES)]
   empty = [i for i in range(1, PACED_FRAMES) if edges[i] == edges[i-1]]
   transport = hud['messages'] == PACED_FRAMES and hud['missed_slots'] == 0 and hud['dropped'] == 0
+  on_time = (type(hud.get('max_completion_ns')) is int and 0 < hud['max_completion_ns'] < PERIOD_NS
+             and type(hud.get('late_completions')) is int and hud['late_completions'] == 0)
   timing = {}
   if call_starts_ns is not None:
     # Only decompose complete completion-to-completion intervals. The first
@@ -161,7 +170,8 @@ def joint_result(hud, stamps, rounds, *, call_starts_ns=None):
               cpu_completed_in_window=len(overlap), cpu_hz=len(overlap) * 1e9 / duration,
               empty_cpu_intervals=len(empty), first_empty_interval=empty[0] if empty else None,
               cpu_max_gap_ms=None if worst is None else worst / 1e6, hud=hud, tcp_slots_complete=transport,
-              joint_deadlines_met=bool(transport and not empty and rounds and len(overlap) >= PACED_FRAMES and worst is not None
+              tcp_completions_on_time=on_time,
+              joint_deadlines_met=bool(transport and on_time and not empty and rounds and len(overlap) >= PACED_FRAMES and worst is not None
                                        and 0 < worst <= PERIOD_NS and hud['max_gap_ms'] <= 50 and len(overlap) * PERIOD_NS >= duration
                                        and overlap[0] - start <= PERIOD_NS and end - overlap[-1] <= PERIOD_NS),
               physical_hud_verified=False, gpu_verified=False, usb_verified=False, driving_approved=False)

@@ -152,11 +152,21 @@ def verdict(result, *, paced=False):
     ('warmup_runs', 3), ('measured_runs', BENCHMARK_SAMPLES), ('fe_benchmark_repeats', 3 + BENCHMARK_SAMPLES + 1)))
   # The CPU child runs locally and never launches CUDA. A GPU replay
   # report duplicated into both slots cannot establish an independent reference.
-  cpu_ok = fe.cpu_only(cpu, 'aarch64')
+  cpu_ok = fe.cpu_only(cpu, 'aarch64') and cpu['reference']['interface_sha256'] == fe.INTERFACE_SHA256
   runtime_ok = fe.runtime_matches(result)
   same_inputs = (cpu_ok and fe.valid_reference(gpu) and cpu['inputs_sha256'] == gpu.get('inputs_sha256')
                  and cpu['reference'] == gpu.get('reference') and gpu.get('machine') == 'aarch64')
-  exact = (same and same_inputs and bounded and plan_seen and repeats and row.get('fe_bindings_verified') is True and row.get('fe_warm_verified') is True
+  # Compare the actual benchmark tensor and the loaded plan with the replay,
+  # even for a 148-frame trial that never requested the long run.
+  tensors = row.get('validated_outputs')
+  out = tensors.get('outputs') if isinstance(tensors, dict) and set(tensors) == {'outputs'} else None
+  intact = (row.get('full_model') is True and row.get('arithmetic_rewrite') is False
+            and row.get('reference_status') == 'original_cpu_replay_compared'
+            and isinstance(out, dict) and out.get('finite') is True and out.get('dtype') == 'float16'
+            and out.get('shape') == [1, 2576] and all(type(n) is int for n in out['shape']))
+  exact = (same and same_inputs and bounded and plan_seen and intact and repeats
+           and gpu.get('replay_sha256') == fe.paced_binding(cpu['reference'], digests[0], plan)
+           and row.get('fe_bindings_verified') is True and row.get('fe_warm_verified') is True
            and row.get('fe_device_inputs_verified') is True and result.get('model_sha256') == MODEL_SHA
            and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False
            and result.get('vehicle_inference_verified') is False and runtime_ok
@@ -178,22 +188,29 @@ def verdict(result, *, paced=False):
   if plan_seen:
     answer['plan_sha256'] = plan
   if exact:
-    answer['output_sha256'] = digests[0]
+    answer.update(output_sha256=digests[0], reference_sha256=fe.reference_binding(cpu['reference']),
+                  replay_sha256=gpu['replay_sha256'])
   if row.get('failed_phase') in ('building', 'loading', 'synthetic_inference', 'fe_replay', 'fe_paced'):
     answer['failed_phase'] = row['failed_phase']
   detail = row.get('failure_diagnosis')
   if isinstance(detail, dict) and detail.get('category') in ('onnx_parse_failed', 'conv_gelu_tactic_unavailable',
                                                            'tactic_unavailable', 'memory_allocation_failed', 'unclassified'):
     answer['build_diagnosis'] = detail['category']
+  stats = row.get('build_memory')
+  if isinstance(stats, dict):
+    steps = (('parser', 'parser_before_release_bytes'), ('plan', 'plan_before_write_bytes'))
+    answer['build_checkpoints_mib'] = {stage: stats[k] >> 20 for stage, k in steps
+                                       if type(stats.get(k)) is int and 0 <= stats[k] <= 16 << 30}
   if low is not None:
     answer['build_min_mib'] = low >> 20
-  else:
-    # A failed build has no post-build snapshot. Preserve the sampler's partial diagnostic only.
-    stats = row.get('build_memory')
-    if isinstance(stats, dict) and type(stats.get('samples')) is int and stats['samples'] > 0:
-      observed = stats.get('host_memavailable_min_bytes')
-      if type(observed) is int and 0 <= observed <= 16 << 30:
-        answer['sampled_build_min_mib'] = observed >> 20
+  elif isinstance(stats, dict):
+    # A stopped build may only have sampler data and the checkpoint that stopped it.
+    partial = list(answer['build_checkpoints_mib'].values())
+    observed = stats.get('host_memavailable_min_bytes')
+    if (type(stats.get('samples')) is int and stats['samples'] > 0 and type(observed) is int and 0 <= observed <= 16 << 30):
+      partial.append(observed >> 20)
+    if partial:
+      answer['sampled_build_min_mib'] = min(partial)
   checkpoints = row.get('load_checkpoints')
   if isinstance(checkpoints, dict):
     answer['load_checkpoints_mib'] = {k: v >> 20 for k, v in checkpoints.items()
@@ -226,8 +243,6 @@ def verdict(result, *, paced=False):
     record = row.get('paced')
     paced_ok = fe.paced_passed(record)
     if checked:
-      # Independently bind the paced metrics to this CPU reference and plan.
-      answer['replay_sha256'] = fe.paced_binding(cpu['reference'], digests[0], plan)
       paced_ok = paced_ok and record['replay_sha256'] == answer['replay_sha256']
     if isinstance(record, dict):
       panel = record.get('panel')

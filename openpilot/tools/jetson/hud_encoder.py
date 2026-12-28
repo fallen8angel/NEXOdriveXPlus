@@ -2,6 +2,7 @@
 from collections import deque
 from functools import lru_cache
 from io import BufferedReader
+import os
 from pathlib import Path
 import struct
 import threading
@@ -108,6 +109,14 @@ def avi_pictures(stream):
     raise EOFError('Missing AVI movie list')
 
 
+def _release_waiting_heap():
+  try:
+    from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
+    trim_glibc_heap()
+  except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+    pass  # Optional on non-glibc and older HUD packages.
+
+
 def pipeline_class(original, timing):
   class Pipeline(original):
     def __init__(self, *args, **kwargs):
@@ -118,6 +127,9 @@ def pipeline_class(original, timing):
       self._layout = None
       self._safe_idr = None
       self._waiting_cached = False
+      self._trim_pending = False
+      self._trim_after = 0.
+      self._trim_worker = None
       self._flush_brightness = getattr(getattr(self, 'usb_display', None), 'flush_hud_brightness', None)
 
     def _resolve_ffmpeg_output_muxer(self, ffmpeg):
@@ -178,6 +190,20 @@ def pipeline_class(original, timing):
         # is independent and remains ready on the USB writer thread.
         waiting_frame.cache_clear()
         self._waiting_cached = False
+        self._trim_pending = os.environ.get('NEXO_PANEL_OWNER') == '1'
+      # A cache clear can leave two large RGBA buffers in the libc heap.
+      # Coalesce bursts and never wait for malloc_trim on either frame path.
+      if self._trim_pending and not self._waiting_cached:
+        now = time.monotonic()
+        if now >= self._trim_after and (self._trim_worker is None or not self._trim_worker.is_alive()):
+          self._trim_pending = False
+          self._trim_after = now + 30.
+          try:
+            worker = threading.Thread(target=_release_waiting_heap, daemon=True, name='hud-pixel-release')
+            worker.start()
+            self._trim_worker = worker
+          except (RuntimeError, OSError, MemoryError):
+            pass  # The encoder has already accepted the vehicle frame.
       return result
 
     def _hud_access_unit(self, raw):
