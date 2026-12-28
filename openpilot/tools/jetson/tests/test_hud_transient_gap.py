@@ -626,33 +626,47 @@ def test_send_session_suspends_optional_data_during_delayed_state(tmp_path, monk
 
 def test_ack_refresh_precedes_admission_pause_and_old_receipt_expiry(monkeypatch):
   # Real ordered TCP, deterministic 20/40 ms polling and one older host snapshot.
-  from openpilot.tools.jetson.transport.base import LinkTimeout
+  from openpilot.tools.jetson.transport import base
   with tcp_pair() as (original, peer):
     tick = 0
     def clock():
       return 100. + tick * .02
+    # Frame parsing must see the same simulated time as StatePoll. Otherwise
+    # being descheduled between header and body can invent a 20 ms delay.
+    # Still use the real socket timeout. End a poll on its first empty read,
+    # since the simulated clock only advances between polls.
+    monkeypatch.setattr(base, 'time', SimpleNamespace(monotonic=clock))
+    read = JetlinkNcmTcpTransport._read_into
+    def read_once(transport, dest, timeout):
+      n = read(transport, dest, timeout)
+      if not n:
+        raise base.LinkTimeout('end of simulated poll')
+      return n
+    monkeypatch.setattr(JetlinkNcmTcpTransport, '_read_into', read_once)
     tx = hud_tx.HudTx(original, clock)
     numbers = iter(range(1, 1000))
     client = SimpleNamespace(t=tx, _next_seq=lambda: next(numbers),
       hello=lambda **kw: {ncm_display.DISPLAY_CAPABILITY: True, ncm_display.CAPABILITY: True,
                           ncm_display.ACK_CAPABILITY: True})
-    frames, statuses, requests = [], [], []
+    submitted, frames, statuses, requests = [], [], [], []
     last_hud = pending = None
     def send(sender):
       # A 10 Hz producer keeps the last snapshot available between ticks.
       produced = tick - (tick - 2) % 5
-      if produced >= 0 and (not frames or produced > frames[-1]):
+      if produced >= 0 and (not submitted or produced > submitted[-1]):
         raw = json.dumps(dict(json.loads(packet()), sent=100. + produced * .02)).encode()
         sender.t.send(Msg.HUD, sender._next_seq(), [raw])
+        submitted.append(produced)
     def sleep(seconds):
       nonlocal tick, last_hud, pending
       while True:
         try:
           msg = peer.recv(.001)
-        except LinkTimeout:
+        except base.LinkTimeout:
           break
         if msg.msg_type == Msg.HUD:
           last_hud = msg.seq
+          assert json.loads(msg.payload.tobytes())['sent'] == clock()
           frames.append(tick)
         else:
           assert msg.msg_type == Msg.STATE_REQ and pending is None
@@ -667,7 +681,7 @@ def test_ack_refresh_precedes_admission_pause_and_old_receipt_expiry(monkeypatch
     monkeypatch.setattr(ncm_display, 'publish', lambda state, **values: statuses.append(values))
     publisher = SimpleNamespace(status={}, send=send)
     ncm_display.send_session(client, publisher, lambda: tick < 100, clock=clock, sleep=sleep)
-    assert frames == list(range(2, 100, 5))
+    assert submitted == frames == list(range(2, 100, 5))
     assert len(requests) >= 8 and min(b - a for a, b in zip(requests, requests[1:], strict=False)) >= 8
     confirmed = [v['hud_rx_confirmed'] for v in statuses]
     assert all(confirmed[confirmed.index(True):])
