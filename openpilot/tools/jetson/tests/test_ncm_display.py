@@ -566,7 +566,8 @@ def test_hud_state_one_supervisor_read_at_atomic_replacement(session, monkeypatc
   from openpilot.tools.jetson import state
   host, sent = session
   now = [5000.]
-  host.clock = lambda: now[0]
+  # Use one epoch for HELLO and STATE even on a freshly booted runner.
+  host.clock, host.last_activity = lambda: now[0], now[0]
   monkeypatch.setattr(state, 'time', SimpleNamespace(monotonic=host.clock))
   host.handle(message(Msg.HELLO_REQ, value={'client': {'name': 'nexo-ncm-display'}}))
   path = display.RUNTIME / 'hud-recovery.json'
