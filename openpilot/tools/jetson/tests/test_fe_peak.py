@@ -70,13 +70,24 @@ def test_strict_conversion_uses_private_files(tmp_path, monkeypatch, fault):
 @pytest.mark.parametrize('bounded', [True, False])
 def test_ort_memory_policy_is_opt_in(monkeypatch, bounded):
   options = SimpleNamespace(enable_cpu_mem_arena=True, enable_mem_pattern=True)
-  session = SimpleNamespace(get_inputs=list, get_outputs=list)
+  session = SimpleNamespace(get_inputs=list, get_outputs=list, get_providers=lambda: ['CPUExecutionProvider'])
   mock = SimpleNamespace(SessionOptions=lambda: options, GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL='none'),
                          __version__='test', InferenceSession=lambda *a, **kw: session)
   monkeypatch.setitem(sys.modules, 'onnxruntime', mock)
   model_accuracy.CPUReference('unused', threads=1, **({'bounded_memory': True} if bounded else {})).close()
   assert (options.enable_cpu_mem_arena, options.enable_mem_pattern) == (not bounded, not bounded)
   assert options.intra_op_num_threads == options.inter_op_num_threads == 1 and options.graph_optimization_level == 'none'
+
+
+@pytest.mark.parametrize('providers', [[], ['CUDAExecutionProvider'], ['CUDAExecutionProvider', 'CPUExecutionProvider']])
+@pytest.mark.parametrize('bounded', [True, False])
+def test_cpu_reference_checks_loaded_provider(monkeypatch, providers, bounded):
+  session = SimpleNamespace(get_inputs=list, get_outputs=list, get_providers=lambda: providers)
+  mock = SimpleNamespace(SessionOptions=SimpleNamespace, GraphOptimizationLevel=SimpleNamespace(ORT_DISABLE_ALL='none'),
+                         __version__='test', InferenceSession=lambda *a, **kw: session)
+  monkeypatch.setitem(sys.modules, 'onnxruntime', mock)
+  with pytest.raises(ValueError, match='CPU provider'):
+    model_accuracy.CPUReference('unused', threads=1, bounded_memory=bounded)
 
 
 @pytest.mark.parametrize('peak', [None, True, 3.14, -1, 0, 17 << 20, 300 << 10])

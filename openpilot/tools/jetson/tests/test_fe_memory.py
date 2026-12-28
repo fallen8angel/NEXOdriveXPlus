@@ -48,8 +48,50 @@ def test_worker_reserve_independent_of_watchdog(fault):
     assert report['reason'] == 'RAM_FLOOR' and 'output_sha256' not in report
 
 
+@pytest.mark.parametrize('fault', ['plan', 'deserialized', 'context', 'min', 'missing', 'unreadable', 'short', 'lost', 'later'])
+def test_load_low_water_checked_again_after_recovery(fault):
+  result = proof()
+  row = result['trials'][0]
+  row['postload_available_bytes'] = 3 << 30
+  low = (2 << 30) - 1024
+  if fault in row['load_checkpoints']:
+    row['load_checkpoints'][fault] = low
+  elif fault == 'min':
+    row['load_memory']['host_memavailable_min_bytes'] = low
+  elif fault == 'missing':
+    del row['load_checkpoints']['deserialized']
+  elif fault == 'unreadable':
+    row['load_checkpoints']['plan'] = None
+  elif fault == 'short':
+    row['load_memory']['samples'] = 1
+  elif fault == 'lost':
+    row['load_memory']['incomplete'] = True
+  else:
+    del row['load_memory']
+  report = study.verdict(result)
+  assert report['reason'] == 'RAM_FLOOR' and not report['gpu_bit_exact'] and not report['synthetic_passed']
+  assert 'output_sha256' not in report
+  if fault in ('plan', 'deserialized', 'context', 'min'):
+    assert report['load_min_mib'] == 2047 and report['postload_ram_mib'] == 3072
+  else:
+    assert 'load_min_mib' not in report
+
+
+def test_partial_load_guard_is_not_lost_on_constructor_failure(capsys):
+  result = proof()
+  row = result['trials'][0]
+  del row['gpu_replay'], row['postload_available_bytes'], row['load_checkpoints']['context']
+  row['load_checkpoints']['deserialized'] = (2 << 30) - 1024
+  row.update(state='failed', failed_phase='loading')
+  report = study.verdict(result)
+  assert 'load_min_mib' not in report and report['sampled_load_min_mib'] == 2047 and report['reason'] == 'RAM_FLOOR'
+  with pytest.raises(fe_bench.Stop, match='RAM_FLOOR'):
+    fe_bench.summarize(report, True)
+  assert '역직렬화 직후 여유 RAM 2047 MiB' in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('fault', ['none', 'below', 'missing', 'boolean', 'final', 'heap', 'supervisor', 'preload', 'missing_preload',
-                                   'missing_postload', 'postload'])
+                                   'missing_postload', 'postload', 'load_low', 'load_missing', 'load_step', 'load_invalid', 'load_partial'])
 def test_terminal_rechecks_reserve(fault, capsys):
   report = dict(study.verdict(proof()), phase='complete', driving_approved=False, production_cache_published=False,
                 model_verified=True, display_only=True, reverse_offroad=True, missing=[], ram_mib=6656, required_mib=6656,
@@ -67,6 +109,16 @@ def test_terminal_rechecks_reserve(fault, capsys):
     del report['postload_ram_mib']
   elif fault == 'postload':
     report['postload_ram_mib'] = 2047
+  elif fault == 'load_low':
+    report['load_min_mib'] = 2047
+  elif fault == 'load_missing':
+    del report['load_min_mib']
+  elif fault == 'load_step':
+    del report['load_checkpoints_mib']['context']
+  elif fault == 'load_invalid':
+    report['load_checkpoints_mib']['deserialized'] = 2047
+  elif fault == 'load_partial':
+    report['sampled_load_min_mib'] = 2048
   elif fault in ('heap', 'preload'):
     report['heap']['cpu' if fault == 'heap' else 'preload']['available_after_kib'] = (2 << 20) - 1
   elif fault == 'final':

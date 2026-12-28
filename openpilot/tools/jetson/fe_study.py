@@ -112,7 +112,7 @@ def worker(parent, release, stage, paced=False, sidecar=False):
 
 def verdict(result, *, paced=False):
   """Validate the complete experiment again before reporting any parity."""
-  from openpilot.tools.jetson.engine_experiments import fe_build_minimum, fe_cpu_reserved, fe_heap_reserved
+  from openpilot.tools.jetson.engine_experiments import fe_build_minimum, fe_cpu_reserved, fe_heap_reserved, fe_load_minimum
   from openpilot.tools.jetson import fe_gelu as fe
   trials = result.get('trials')
   row = trials[0] if isinstance(trials, list) and len(trials) == 1 and isinstance(trials[0], dict) else {}
@@ -135,12 +135,13 @@ def verdict(result, *, paced=False):
   plan = row.get('plan_sha256')
   plan_seen = isinstance(plan, str) and bool(re.fullmatch('[a-f0-9]{64}', plan))
   low = fe_build_minimum(row)
+  load_low = fe_load_minimum(row)
   final = row.get('memory_after')
   remaining = final.get('MemAvailable_bytes') if isinstance(final, dict) else None
   loaded = row.get('postload_available_bytes')
   cpu_reserved = fe_cpu_reserved(memory)
   reserved = (low is not None and low >= 2 << 30 and type(remaining) is int and 2 << 30 <= remaining <= 16 << 30
-              and type(loaded) is int and 2 << 30 <= loaded <= 16 << 30
+              and load_low is not None and load_low >= 2 << 30
               and cpu_reserved and fe_heap_reserved(memory.get('parser')) and fe_heap_reserved(memory.get('preload')))
   bounded = (reserved and row.get('parser_link_released') is True
              and type(row.get('workspace_bytes')) is int and row['workspace_bytes'] == 256 << 20
@@ -152,12 +153,13 @@ def verdict(result, *, paced=False):
   # The CPU child runs locally and never launches CUDA. A GPU replay
   # report duplicated into both slots cannot establish an independent reference.
   cpu_ok = fe.cpu_only(cpu, 'aarch64')
+  runtime_ok = fe.runtime_matches(result)
   same_inputs = (cpu_ok and fe.valid_reference(gpu) and cpu['inputs_sha256'] == gpu.get('inputs_sha256')
                  and cpu['reference'] == gpu.get('reference') and gpu.get('machine') == 'aarch64')
   exact = (same and same_inputs and bounded and plan_seen and repeats and row.get('fe_bindings_verified') is True and row.get('fe_warm_verified') is True
            and row.get('fe_device_inputs_verified') is True and result.get('model_sha256') == MODEL_SHA
            and result.get('production_cache_published') is False and result.get('driving_activation_performed') is False
-           and result.get('vehicle_inference_verified') is False and result.get('trt_version') == '10.3.0'
+           and result.get('vehicle_inference_verified') is False and runtime_ok
            and result.get('current_trial') == fe.TRIAL and row.get('name') == fe.TRIAL
            and row.get('sha256') == fe.CANDIDATE and 'cleanup_error' not in row
            and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
@@ -165,7 +167,8 @@ def verdict(result, *, paced=False):
            and row.get('cuda_graph_active') is gpu['cuda_graph_captured'])
   checked = (exact and result.get('state') == 'passed' and row.get('state') == 'fe_replay_passed'
              and fe.accepted(gpu, require_timing=True))
-  answer = dict(synthetic_passed=checked, cpu_passed=cpu_ok, trt_version_verified=result.get('trt_version') == '10.3.0')
+  answer = dict(synthetic_passed=checked, cpu_passed=cpu_ok, trt_version_verified=result.get('trt_version') == '10.3.0',
+                fe_runtime_verified=runtime_ok)
   answer.update(same_outputs=same, same_inputs=same_inputs, memory_profile_verified=bounded, heap=memory, gpu_bit_exact=exact)
   if type(row.get('parser_cache_advised')) is bool:
     answer['parser_cache_advised'] = row['parser_cache_advised']
@@ -191,6 +194,20 @@ def verdict(result, *, paced=False):
       observed = stats.get('host_memavailable_min_bytes')
       if type(observed) is int and 0 <= observed <= 16 << 30:
         answer['sampled_build_min_mib'] = observed >> 20
+  checkpoints = row.get('load_checkpoints')
+  if isinstance(checkpoints, dict):
+    answer['load_checkpoints_mib'] = {k: v >> 20 for k, v in checkpoints.items()
+                                      if k in ('plan', 'deserialized', 'context') and type(v) is int and 0 <= v <= 16 << 30}
+  if load_low is not None:
+    answer['load_min_mib'] = load_low >> 20
+  elif isinstance(row.get('load_memory'), dict):
+    # A checkpoint may have stopped the constructor before it returned an engine.
+    partial = list(answer.get('load_checkpoints_mib', {}).values())
+    observed = row['load_memory'].get('host_memavailable_min_bytes')
+    if type(observed) is int and 0 <= observed <= 16 << 30:
+      partial.append(observed >> 20)
+    if partial:
+      answer['sampled_load_min_mib'] = min(partial)
   if type(loaded) is int and 0 <= loaded <= 16 << 30:
     answer['postload_ram_mib'] = loaded >> 20
   if type(remaining) is int and 0 <= remaining <= 16 << 30:
@@ -235,10 +252,12 @@ def verdict(result, *, paced=False):
     if not fe.paced_passed(record) and (checked or record is not None):
       return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if not checked:
-    low_observed = any(answer.get(key, 2048) < 2048 for key in ('build_min_mib', 'sampled_build_min_mib', 'postload_ram_mib', 'final_ram_mib'))
+    low_observed = any(answer.get(key, 2048) < 2048 for key in ('build_min_mib', 'sampled_build_min_mib', 'load_min_mib',
+                                                               'sampled_load_min_mib', 'postload_ram_mib', 'final_ram_mib'))
     answer['reason'] = ('ENGINE_CLEANUP' if 'cleanup_error' in row else 'TRT_OR_MODEL_PREPARE' if cpu is None
                         else 'CPU_PARITY' if not answer['cpu_passed'] else
                         'RAM_FLOOR' if low_observed or not cpu_reserved or (gpu is not None and not reserved) else
+                        'FE_RUNTIME' if not runtime_ok and ('trt_version' in result or gpu is not None) else
                         'GPU_TIMING' if exact and not fe.accepted(gpu, True) else 'GPU_REPLAY' if gpu is not None else 'TRT_BUILD_OR_LOAD')
   return answer
 
@@ -345,7 +364,7 @@ def _environment(root, report):
   require(root == ROOT and os.geteuid() != 0 and sys.flags.isolated, 'ISOLATION')
   require(supervisor.START_MIN >= 6656 << 20 and supervisor.RUNTIME_FLOOR >= 2 << 30
           and supervisor.DISK_MIN >= 4 << 30 and supervisor.DISK_FLOOR >= 1536 << 20, 'GUARD_LIMITS')
-  require(Path('/etc/nv_tegra_release').read_text().startswith('# R36 (release), REVISION: 4.7,'), 'L4T')
+  require(Path('/etc/nv_tegra_release').read_text().startswith(fe_gelu.L4T_PREFIX), 'L4T')
   release = (root/'current').resolve(strict=True)
   config = (root/'updates/nexo-ncm.json').read_bytes()
   cache = root/'cache'

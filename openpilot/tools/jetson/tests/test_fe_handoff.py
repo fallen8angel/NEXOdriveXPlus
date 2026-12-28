@@ -193,7 +193,11 @@ def test_private_cpu_record(monkeypatch, tmp_path, change):
     os.link(path, tmp_path/'alias')
   elif change == 'failed':
     record['failed'] = True
-  stream = io.BytesIO(json.dumps(record).encode() + (b'' if change == 'short_header' else b'\n') + body)
+  class BoundedStream(io.BytesIO):
+    def read(self, n=-1):
+      assert 0 < n <= 2576 * 2, 'CPU handoff read more than one frame'
+      return super().read(n)
+  stream = BoundedStream(json.dumps(record).encode() + (b'' if change == 'short_header' else b'\n') + body)
   report = {}
   if change in ('none', 'sidecar'):
     trial, baseline = fe._consume_cpu(stream, original, tmp_path, report, sidecar=sidecar, run_id=run_id)
@@ -244,6 +248,8 @@ def test_timing_is_independent_of_bit_parity(change, capsys):
     fe_bench.summarize(report, True)
     with pytest.raises(fe_bench.Stop):
       fe_bench.summarize({k: v for k, v in report.items() if k != 'same_inputs'}, True)
+    with pytest.raises(fe_bench.Stop):
+      fe_bench.summarize({k: v for k, v in report.items() if k != 'fe_runtime_verified'}, True)
     report.pop('output_sha256')
   with pytest.raises(fe_bench.Stop):
     fe_bench.summarize(report, True)

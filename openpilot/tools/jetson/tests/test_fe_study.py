@@ -85,6 +85,8 @@ def proof():
   verified = dict(evidence(), reference_outputs_sha256='a'*64, candidate_outputs_sha256='a'*64)
   row = dict(name=study.fe_gelu.TRIAL, parser_heap=mark, strict_fp32=True, fp16_flag=False, optimization_level=1,
              build_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30),
+             load_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30),
+             load_checkpoints=dict(plan=3 << 30, deserialized=3 << 30, context=3 << 30),
              memory_before=dict(MemAvailable_bytes=4 << 30), memory_after_build=dict(MemAvailable_bytes=3 << 30),
              memory_after=dict(MemAvailable_bytes=4 << 30),
              state='fe_replay_passed', sha256=study.fe_gelu.CANDIDATE, plan_sha256='f'*64,
@@ -94,6 +96,7 @@ def proof():
              gpu_replay=dict(verified), production_cache_published=False, vehicle_approved=False)
   cpu = {k: v for k, v in evidence().items() if k not in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay')}
   return dict(state='passed', model_sha256=cli.MODEL, trt_version='10.3.0', current_trial=study.fe_gelu.TRIAL,
+              device='Orin-sm87', l4t_release='# R36 (release), REVISION: 4.7, GCID: test',
               production_cache_published=False, driving_activation_performed=False, vehicle_inference_verified=False,
               trials=[row], cpu_replay=cpu, heap={name: dict(mark) for name in ('export', 'reference', 'cpu', 'handoff')})
 

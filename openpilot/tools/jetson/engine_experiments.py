@@ -411,6 +411,20 @@ def fe_build_minimum(row):
   return None
 
 
+_LOAD_STEPS = ('plan', 'deserialized', 'context')
+
+
+def fe_load_minimum(row):
+  """Account for mapped plan, native engine, context and the completed I/O allocations."""
+  marks = row.get('load_checkpoints')
+  if not isinstance(marks, dict) or set(marks) != set(_LOAD_STEPS):
+    return None
+  values = [_sampled_minimum(row.get('load_memory'), 2), *marks.values(), row.get('postload_available_bytes')]
+  if all(type(value) is int and 0 <= value <= 16 << 30 for value in values):
+    return min(values)
+  return None
+
+
 def fe_heap_reserved(mark):
   return isinstance(mark, dict) and all(type(mark.get(k)) is int and 2 << 20 <= mark[k] <= 16 << 20
                                         for k in ('available_before_kib', 'available_after_kib'))
@@ -507,12 +521,28 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise MemoryError('FE pre-load reserve below 2 GiB or unknown')
       from openpilot.tools.jetson.nexo_n16_candidate_supervisor import available
       fe_gelu.require_reserve()
-      engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'])
-      # Deserialization, context creation and I/O allocations share Jetson RAM.
-      # Detect a dip here even if the external sampler misses it before close().
-      loaded = row['postload_available_bytes'] = available()
-      if type(loaded) is not int or not 2 << 30 <= loaded <= 16 << 30:
-        raise MemoryError('FE post-load reserve below 2 GiB or unknown')
+      checkpoints = row['load_checkpoints'] = {}
+
+      def guard_load(step):
+        # Native calls can hold the GIL or finish between watchdog ticks.
+        # Check before each subsequent allocation, even for a sub-250ms load.
+        if len(checkpoints) >= len(_LOAD_STEPS) or step != _LOAD_STEPS[len(checkpoints)]:
+          raise MemoryError('Unexpected FE load checkpoint')
+        current = checkpoints[step] = _host_memory().get('MemAvailable_bytes')
+        minimum = _sampled_minimum(load_stats, 1)
+        if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
+          raise MemoryError('FE load reserve below 2 GiB or unknown')
+
+      with build_memory(directory / 'load-memory.json') as load_stats:
+        row['load_memory'] = load_stats
+        minimum = _sampled_minimum(load_stats, 1)
+        if minimum is None or minimum < 2 << 30:
+          raise MemoryError('FE load-entry reserve below 2 GiB or unknown')
+        engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'], on_fe_load=guard_load)
+        row['postload_available_bytes'] = available()
+      minimum = fe_load_minimum(row)
+      if minimum is None or minimum < 2 << 30:
+        raise MemoryError('FE load reserve below 2 GiB or unknown')
       if plan.is_symlink() or not plan.is_file() or digest(plan) != row['plan_sha256']:
         raise ValueError('FE plan changed during load')
     else:
@@ -722,6 +752,8 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     runtime_preflight(json.loads((release / 'NEXO_RUNTIME.json').read_text()), sys.version_info[:2], platform.machine(), trt.__version__)
     result.update(trt_version=trt.__version__, device=build.device_tag(),
                   l4t_release=Path('/etc/nv_tegra_release').read_text()[:240])
+    if selected_trial == fe_gelu.TRIAL and not fe_gelu.runtime_matches(result):
+      raise ValueError('Unexpected FE CUDA device or L4T release')
     if digest(release / MODEL) != MODEL_SHA:
       raise ValueError('Experimental worker requires the original NEXO model')
     if selected_trial != fe_gelu.TRIAL:

@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '73c949d530bd0322c0a939b861c61616eb3973d76abcbac4ce5b4125ca7fd92e'
+PAYLOAD_SHA = 'bce69a3401c5fa568d86cfdfd44fba11bb904bc5986b9c45707b1087763100dd'
 
 
 class Stop(RuntimeError):
@@ -658,9 +658,14 @@ def summarize(reply, run, *, paced=False):
   if reply.get('missing'):
     print('확인되지 않은 모듈', ', '.join(label(s) for s in reply['missing']))
   if run:
+    marks = reply.get('load_checkpoints_mib')
+    load_min = reply.get('load_min_mib')
     memory_ok = (reserved == len(stages) and reply.get('memory_profile_verified') is True
                  and all(type(reply.get(k)) is int and 2048 <= reply[k] <= 16384
-                         for k in ('min_ram_mib', 'build_min_mib', 'postload_ram_mib', 'final_ram_mib')))
+                         for k in ('min_ram_mib', 'build_min_mib', 'load_min_mib', 'postload_ram_mib', 'final_ram_mib'))
+                 and isinstance(marks, dict) and set(marks) == {'plan', 'deserialized', 'context'}
+                 and all(type(v) is int and load_min <= v <= 16384 for v in marks.values())
+                 and load_min <= reply['postload_ram_mib'] and 'sampled_load_min_mib' not in reply)
     peak = reply.get('cpu_peak_kib')
     if type(peak) is int and 0 < peak <= 16 << 20:
       print(f'변환·CPU 비교 프로세스의 최대 RSS {peak / 1024:.1f} MiB')
@@ -678,6 +683,14 @@ def summarize(reply, run, *, paced=False):
       print('빌드 중 최소 여유 RAM', reply['sampled_build_min_mib'], 'MiB · 일부 표본만 확인')
     if type(reply.get('parser_cache_advised')) is bool:
       print('임시 ONNX 페이지 캐시 반환 요청 수락', reply['parser_cache_advised'], '· 실제 회수량은 미확인입니다.')
+    if isinstance(marks, dict):
+      for step, label_text in (('plan', '플랜 검증'), ('deserialized', '역직렬화'), ('context', '실행 컨텍스트 생성')):
+        if type(marks.get(step)) is int:
+          print('임시 엔진', label_text, '직후 여유 RAM', marks[step], 'MiB')
+    if type(load_min) is int:
+      print('임시 엔진 로드 중 관측한 최소 여유 RAM', load_min, 'MiB')
+    elif type(reply.get('sampled_load_min_mib')) is int:
+      print('임시 엔진 로드 중 관측한 최소 여유 RAM', reply['sampled_load_min_mib'], 'MiB · 일부 표본만 확인')
     if type(reply.get('postload_ram_mib')) is int:
       print('임시 엔진 로드 직후 여유 RAM', reply['postload_ram_mib'], 'MiB')
     if type(reply.get('final_ram_mib')) is int:
@@ -687,8 +700,10 @@ def summarize(reply, run, *, paced=False):
     for key, title in (('plan_sha256', '시험 엔진'), ('output_sha256', '전체 출력')):
       if isinstance(reply.get(key), str) and re.fullmatch('[a-f0-9]{64}', reply[key]):
         print(title, 'SHA-256', reply[key])
+    runtime_ok = reply.get('fe_runtime_verified') is True
+    print('Orin-sm87 · L4T 36.4.7 · TensorRT 10.3.0 확인', runtime_ok)
     print('같은 실행의 CPU·GPU 입력 이력 일치', reply.get('same_inputs') is True)
-    print('합성 입력 148개에서 GPU 출력 및 반복 비교 비트 일치', reply.get('gpu_bit_exact') is True and reply.get('same_inputs') is True,
+    print('합성 입력 148개에서 GPU 출력 및 반복 비교 비트 일치', runtime_ok and reply.get('gpu_bit_exact') is True and reply.get('same_inputs') is True,
           '· 50ms 기한 및 실제 카메라 입력 검증은 별개입니다.')
     if type(reply.get('min_ram_mib')) is int:
       print('시험 중 최소 여유 RAM', reply['min_ram_mib'], 'MiB')
@@ -720,7 +735,8 @@ def summarize(reply, run, *, paced=False):
                    or not all(isinstance(reply.get(k), str) and re.fullmatch('[a-f0-9]{64}', reply[k])
                               for k in ('plan_sha256', 'output_sha256'))
                    or reply.get('same_outputs') is not True or reply.get('same_inputs') is not True
-                   or reply.get('trt_version_verified') is not True or reply.get('cpu_passed') is not True))
+                   or reply.get('trt_version_verified') is not True or reply.get('fe_runtime_verified') is not True
+                   or reply.get('cpu_passed') is not True))
       or phase != ('complete' if run else 'preflight_only')):
     raise Stop('검사 증거가 불완전합니다.')
   if run and paced:

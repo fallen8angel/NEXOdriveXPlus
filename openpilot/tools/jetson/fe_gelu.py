@@ -11,6 +11,14 @@ import time
 TRIAL = 'fe_gelu_replay'
 CANDIDATE = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
 FRAMES = 140
+L4T_PREFIX = '# R36 (release), REVISION: 4.7,'
+
+
+def runtime_matches(record):
+  """Match Jetlink's CUDA device tag and the same L4T revision as FE preflight."""
+  release = record.get('l4t_release')
+  return (record.get('device') == 'Orin-sm87' and record.get('trt_version') == '10.3.0'
+          and isinstance(release, str) and release.startswith(L4T_PREFIX))
 
 
 def export(source, directory):
@@ -40,12 +48,13 @@ def export(source, directory):
 def release_unused():
   """Only return this process's unused heap to the OS. RSS and system headroom are separate measurements."""
   import gc
+  from openpilot.tools.jetson.engine_experiments import _host_memory
   from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
   from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
 
   def sample():
     rss = meminfo_bytes(Path('/proc/self/status'), ('VmRSS',))['VmRSS_bytes']
-    available = meminfo_bytes(fields=('MemAvailable',))['MemAvailable_bytes']
+    available = _host_memory().get('MemAvailable_bytes')
     if type(rss) is not int or type(available) is not int or min(rss, available) <= 0:
       raise RuntimeError('Missing FE memory observation')
     return rss, available
@@ -140,13 +149,20 @@ def _consume_cpu(stream, source, directory, result, *, sidecar=False, run_id=Non
       or spec.frame_skip != 4 or spec.sha256 != MODEL_SHA or contract.get('sha256') != MODEL_SHA or digest(source) != MODEL_SHA):
     raise ValueError('FE CPU handoff identity changed')
   width = 2576 * 2
-  size = (8 + FRAMES) * width
-  data = stream.read(size + 1)
-  if len(data) != size or not hashlib.sha256(data).hexdigest() == cpu['reference_outputs_sha256'] == cpu['candidate_outputs_sha256']:
+  # Retain just the immutable frame records. Do not hold a second complete
+  # copy of all 762,496 bytes while splitting the child response.
+  checksum = hashlib.sha256()
+  frames = []
+  for i in range(8 + FRAMES):
+    frame = stream.read(width)
+    if len(frame) != width:
+      raise ValueError('Incomplete or altered CPU reference')
+    checksum.update(frame)
+    frames.append(('static' if i < 8 else 'recurrent', frame))
+  if stream.read(1) or not checksum.hexdigest() == cpu['reference_outputs_sha256'] == cpu['candidate_outputs_sha256']:
     raise ValueError('Incomplete or altered CPU reference')
-  outputs = tuple(('static' if i < 8 else 'recurrent', data[i*width:(i+1)*width]) for i in range(8 + FRAMES))
   result.update({key: record[key] for key in ('cpu_replay', 'heap', 'ort_sidecar_loaded') if key in record})
-  return trial, (contract, spec, reference_info, outputs)
+  return trial, (contract, spec, reference_info, tuple(frames))
 
 
 def isolated_comparison(source, directory, result, *, sidecar=False):
@@ -398,10 +414,9 @@ def cpu_check(trial, *, baseline=None):
 
 def require_reserve():
   # No CUDA initialization in the supervisor. Preserve headroom for the resident display.
-  for line in Path('/proc/meminfo').read_text().splitlines():
-    if line.startswith('MemAvailable:') and line.split()[2:] == ['kB'] and int(line.split()[1]) >= 2 * 1024**2:
-      return
-  raise MemoryError('FE experiment requires 2 GiB available host memory')
+  from openpilot.tools.jetson.engine_experiments import _host_memory
+  if _host_memory().get('MemAvailable_bytes', 0) < 2 << 30:
+    raise MemoryError('FE experiment requires 2 GiB available host memory')
 
 
 def reset_gpu_buffers(engine):

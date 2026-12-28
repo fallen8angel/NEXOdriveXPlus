@@ -51,7 +51,7 @@ def verify_cleanup(engine):
     raise RuntimeError('CUDA resource cleanup failed: ' + ', '.join(engine.cleanup_errors))
 
 
-def _load_fe_plan(runtime, path, expected):
+def _load_fe_plan(runtime, path, expected, on_fe_load=None):
   """Use TensorRT 10.3's synchronous buffer overload on the private, completed FE plan."""
   def opener(name, flags):
     return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -63,7 +63,12 @@ def _load_fe_plan(runtime, path, expected):
     with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as view:
       if hashlib.sha256(view).hexdigest() != expected:
         raise ValueError('FE plan digest mismatch before load')
+      if on_fe_load is not None:
+        on_fe_load('plan')
       engine = runtime.deserialize_cuda_engine(view)
+      if engine is not None and on_fe_load is not None:
+        # Account for simultaneous plan and engine residency before unmapping.
+        on_fe_load('deserialized')
     after = os.stat(path, follow_symlinks=False)
     if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns or before.st_size != after.st_size:
       raise ValueError('FE plan metadata changed during load')
@@ -95,7 +100,7 @@ def engine_class(vendor, *, checked_graph_release=False):
   class ObservationEngine(vendor.TrtEngine):
     safety_profile = PROFILE
 
-    def __init__(self, plan_path, log_severity=trt.Logger.WARNING, device=None, *, expected_plan_sha256=None):
+    def __init__(self, plan_path, log_severity=trt.Logger.WARNING, device=None, *, expected_plan_sha256=None, on_fe_load=None):
       self.logger = trt.Logger(log_severity)
       initialize = getattr(trt, 'init_libnvinfer_plugins', None)
       if initialize is not None:
@@ -104,7 +109,7 @@ def engine_class(vendor, *, checked_graph_release=False):
         cuda.set_device(device)
       self.runtime = trt.Runtime(self.logger)
       if expected_plan_sha256 is not None:
-        self.engine = _load_fe_plan(self.runtime, plan_path, expected_plan_sha256)
+        self.engine = _load_fe_plan(self.runtime, plan_path, expected_plan_sha256, on_fe_load)
       else:
         with open(plan_path, 'rb') as source:
           self.engine = self.runtime.deserialize_cuda_engine(source.read())
@@ -113,6 +118,8 @@ def engine_class(vendor, *, checked_graph_release=False):
       self.context = self.engine.create_execution_context()
       if self.context is None:
         raise RuntimeError('failed to create TensorRT execution context')
+      if expected_plan_sha256 is not None and on_fe_load is not None:
+        on_fe_load('context')
       self.bindings, self.inputs, self.outputs = {}, {}, {}
       self.graph_exec, self.stream = None, None
       self.cleanup_errors = []

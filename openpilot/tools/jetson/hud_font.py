@@ -1,15 +1,20 @@
 """Lossless single-channel storage for the Jetson HUD's white font atlases.
 
-Keep raylib's original glyphs, metrics, pixel coordinates, padding and CPU images. Only the
-newly loaded, private GL texture can change, before its first draw.
+Keep raylib's original glyphs, metrics, pixel coordinates and padding. The
+private renderer can reconstruct white/alpha CPU glyphs from their masks.
 """
 import ctypes as ct
 import hashlib
+from pathlib import Path
 import re
 import time
 
 WIDTH, HEIGHT, ROWS = 8192, 4096, 128
 GLYPH_ROWS = 40  # 32px pinned font + 4px padding on either side.
+HANGUL_FIRST, HANGUL_COUNT = 0xAC00, 11172
+HANGUL_START = 11940 - HANGUL_COUNT
+# Only this FE renderer uses the two guarded ImageDrawTextEx cache paths below.
+FE_RENDERER_SHA = '273921fa92d486ea7380a09f9090df3581531bfb6cdc6e7777b56eb3113609df'
 LATIN_SIZE = (2048, 1024)
 TEXTURE_2D, RG8, R8 = 0x0DE1, 0x822B, 0x8229
 RED, GREEN, RG, UBYTE = 0x1903, 0x1904, 0x8227, 0x1401
@@ -194,8 +199,67 @@ def _packed_layout(font, rl):
   return True
 
 
-def _from_packed(gl, font, rl):
-  """Stream a row of glyphs at a time, keeping raylib's CPU crops and checking every texel."""
+def _expand_mask(glyph, rl):
+  # The original black/white coverage is the atlas alpha. Install a raylib
+  # allocation only once, keeping UnloadFont ownership even on failure.
+  ffi, lib = rl.ffi, rl.rl
+  image = glyph.image
+  count = image.width * image.height
+  old = ffi.new('Image *', image)
+  data = lib.MemAlloc(2*count)
+  if not data:
+    raise MemoryError
+  try:
+    pixels = memoryview(ffi.buffer(data, 2*count))
+    pixels[::2] = b'\xff'*count
+    pixels[1::2] = memoryview(ffi.buffer(image.data, count))
+  except BaseException:
+    lib.MemFree(data)
+    raise
+  image.data = data
+  image.format = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA
+  lib.UnloadImage(old[0])
+
+
+def _prepare_masks(renderer, font, text, rl):
+  if font is not None and font is getattr(renderer, '_fe_hangul', None):
+    try:
+      for char in text:
+        offset = ord(char) - HANGUL_FIRST
+        if 0 <= offset < HANGUL_COUNT:
+          glyph = font.glyphs[HANGUL_START + offset]
+          if glyph.image.format == rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE:
+            _expand_mask(glyph, rl)
+    except (MemoryError, BufferError):
+      return False  # The existing cache miss path draws the verified GL atlas directly.
+  return True
+
+
+def defer_hangul(module, rl):
+  """Defer the CPU white channel for 11,172 syllables in the single render thread."""
+  cls = module.ClusterUiRenderer
+  if hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest() != FE_RENDERER_SHA:
+    return
+  stroke, label = cls._create_stroked_text_texture, cls._world_label_texture
+  if getattr(stroke, '_fe_masks', None) is rl:
+    return
+
+  def stroked(renderer, pending):
+    if _prepare_masks(renderer, pending.font, pending.text, rl):
+      return stroke(renderer, pending)
+    return None
+
+  def world(renderer, text, size, color):
+    if _prepare_masks(renderer, renderer._korean_font, text, rl):
+      return label(renderer, text, size, color)
+    return None
+
+  stroked._fe_masks = world._fe_masks = rl
+  cls._create_stroked_text_texture, cls._world_label_texture = stroked, world
+
+
+def _from_packed(gl, font, rl, *, masks=False):
+  """Stream and verify the full GPU atlas, keeping private native masks where supported."""
   import numpy as np
   if _storage_height(font) != HEIGHT//2:
     return None
@@ -230,13 +294,16 @@ def _from_packed(gl, font, rl):
           return False
         if w*h:
           strip[:h, x:x+w, 1] = np.frombuffer(ffi.buffer(glyph.image.data, w*h), np.uint8).reshape(h, w)
-        # Release the row's smaller source masks together. Null the fields so
-        # UnloadFont also works if a later allocation or verification fails.
-        old[0] = glyph.image
-        glyph.image.data = ffi.NULL
-        lib.UnloadImage(old[0])
+        if masks and i >= HANGUL_START:
+          if not w*h or glyph.value != HANGUL_FIRST + i - HANGUL_START:
+            return False
+        else:
+          # Null the fields so UnloadFont also works after a partial failure.
+          old[0] = glyph.image
+          glyph.image.data = ffi.NULL
+          lib.UnloadImage(old[0])
         i += 1
-      for j in range(first, i):
+      for j in range(first, min(i, HANGUL_START) if masks else i):
         copy_rect[0] = font.recs[j]
         rect = copy_rect[0]
         rect.y = 0
@@ -325,6 +392,12 @@ def direct(renderer, rl, size):
     if not font.glyphs:
       return None
     del ttf
+    try:
+      from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
+      trim_glibc_heap()  # Return free TTF pages before allocating the 16 MiB R8 atlas.
+    except (ImportError, AttributeError, OSError, RuntimeError, ValueError):
+      pass
+    masks = False
     if not _packed_layout(font[0], rl):
       atlas = lib.GenImageFontAtlas(font.glyphs, recs, len(points), size, 4, 0)
       try:
@@ -332,10 +405,14 @@ def direct(renderer, rl, size):
       finally:
         lib.UnloadImage(atlas)
     else:
-      elapsed = _from_packed(gl, font[0], rl)
+      masks = all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
+                  for name in ('_create_stroked_text_texture', '_world_label_texture'))
+      elapsed = _from_packed(gl, font[0], rl, masks=masks)
     if elapsed is None:
       return None
     result = font[0], elapsed
+    if masks:
+      renderer._fe_hangul = result[0]
     renderer._owns_korean_font = True
     transferred = True
     return result

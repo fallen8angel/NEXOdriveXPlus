@@ -43,6 +43,7 @@ def fe_engine():
   'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
   'startup_graph_swap', 'startup_graph_after', 'startup_raw_overwrite', 'startup_graph_overwrite',
   'preload_low', 'preload_low_after', 'postload_low',
+  'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered',
   'startup_raw_device_input_bit', 'startup_graph_missing_h2d', 'repeat_missing_d2h', 'repeat_final_missing_h2d',
   'startup_raw_input_bit', 'startup_graph_input_bit', 'repeat_input_bit', 'repeat_final_input_bit',
   'startup_raw_registration', 'startup_graph_registration', 'startup_raw_context', 'startup_graph_stream',
@@ -186,7 +187,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   snapshots = iter((floor - 1024 * (fault == 'low_before'), floor - 1024 * (fault == 'low_after'), floor))
   monitor = dict(samples=1, host_memavailable_min_bytes=floor)
   monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=next(snapshots)))
-  monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(monitor))
+  load_monitor = dict(samples=2, host_memavailable_min_bytes=floor - 1024 * (fault == 'load_start'))
+  monkeypatch.setattr(experiments, 'build_memory', lambda path: nullcontext(load_monitor if path.name == 'load-memory.json' else monitor))
+  phase = []
+  monkeypatch.setattr(experiments, '_host_memory', lambda: dict(MemAvailable_bytes=floor - 1024 * (fault == 'load_' + phase[-1])))
   from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
   monkeypatch.setattr(supervisor, 'available', lambda: floor - 1024 * (fault == 'postload_low'))
   monkeypatch.setattr(fe_gelu, 'require_reserve', lambda: None)
@@ -201,8 +205,20 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   builder = NS(build_engine=build)
   trial = dict(name=fe_gelu.TRIAL, interface=interface, strict_fp32=True, fp16_flag=False, sha256=fe_gelu.CANDIDATE,
                onnx='unused', full_model=True)
-  def load(path, *, expected_plan_sha256):
+  def load(path, *, expected_plan_sha256, on_fe_load=None):
     assert expected_plan_sha256 == hashlib.sha256(b'simulated').hexdigest()
+    if fault == 'load_start':
+      pytest.fail('low load-entry RAM reached the deserializer')
+    for step in ('plan', 'deserialized', 'context'):
+      if fault == 'load_skipped' and step == 'context':
+        continue
+      phase.append(step)
+      if on_fe_load is not None:
+        on_fe_load('context' if step == 'plan' and fault == 'load_reordered' else step)
+    if fault == 'load_dip':
+      load_monitor['host_memavailable_min_bytes'] = floor - 1024
+    if fault == 'load_lost':
+      load_monitor['incomplete'] = True
     return engine
   row, output = experiments.run_trial(trial, tmp_path/'stage', 2, builder=builder, engine_type=load,
                                       trt=trt, workspace=256 << 20, fe_reference=[object()])
@@ -214,6 +230,12 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   elif fault in ('preload_low', 'preload_low_after'):
     assert row['failed_phase'] == 'loading' and calls == []
     assert row['preload_heap'] == heap and 'MemoryError' in row['error']
+  elif fault.startswith('load_'):
+    assert row['failed_phase'] == 'loading' and 'MemoryError' in row['error']
+    assert calls == (['close'] if fault in ('load_dip', 'load_lost', 'load_skipped') else [])
+    assert row['load_memory'] == load_monitor
+    if fault in ('load_plan', 'load_deserialized', 'load_context'):
+      assert phase[-1] == fault[5:] and row['load_checkpoints'][phase[-1]] == floor - 1024
   elif fault == 'postload_low':
     assert row['failed_phase'] == 'loading' and calls == ['close']
     assert row['postload_available_bytes'] == floor - 1024 and 'MemoryError' in row['error']

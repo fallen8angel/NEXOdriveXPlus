@@ -874,6 +874,12 @@ def _main():
         cls._get_portrait_upload_target = portrait_target(cls._get_portrait_upload_target, rl)
       cls.open = trim_after_assets(cls.open, rl if pinned and callable(getattr(rl, 'init_window', None)) else None)
       if callable(getattr(cls, '_load_korean_font', None)):
+        if pinned and rl is not None:
+          try:
+            from openpilot.tools.jetson.hud_font import defer_hangul
+            defer_hangul(cluster_renderer, rl)
+          except (ImportError, AttributeError, TypeError, OSError):
+            pass  # Keep eager CPU glyphs on a different renderer or binding.
         cls._load_korean_font = observe_font(cls._load_korean_font, getattr(cluster_renderer, 'rl', None))
     import main as cluster
     scan = cluster.find_supported_usb_product

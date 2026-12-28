@@ -28,10 +28,16 @@ class CPUReference:
       options.enable_cpu_mem_arena = False
       options.enable_mem_pattern = False
     self.session = ort.InferenceSession(str(path), sess_options=options, providers=['CPUExecutionProvider'])
+    # Check the live session, as in the N16 CPU parity harness. Requesting
+    # a provider alone does not establish the origin of the reference.
+    providers = self.session.get_providers()
+    if providers != ['CPUExecutionProvider']:
+      self.close()
+      raise ValueError('FE reference requires an exclusive CPU provider')
     self.names = [v.name for v in self.session.get_outputs()]
     self.fp16_images = {v.name for v in self.session.get_inputs()
                         if v.name in ('img', 'big_img') and v.type == 'tensor(float16)'}
-    self.evidence = {'backend': 'onnxruntime', 'version': ort.__version__, 'provider': 'CPUExecutionProvider',
+    self.evidence = {'backend': 'onnxruntime', 'version': ort.__version__, 'provider': providers[0],
                      'graph_optimization': 'disabled', 'original_gpu_reference': False,
                      'checked_uint8_to_fp16_images': sorted(self.fp16_images)}
 
