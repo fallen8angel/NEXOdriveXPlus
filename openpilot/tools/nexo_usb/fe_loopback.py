@@ -60,8 +60,10 @@ def recovery():
   """Exercise the existing seven socket failures with real FE CPU feedback on a workstation."""
   import platform
   import numpy as np
+  from jetlink.queues import PolicyQueues
   from jetlink.spec import spec_from_onnx
   from openpilot.tools.jetson.model_accuracy import CPUReference
+  from openpilot.tools.nexo_usb.fe_continuous import queued_inputs
   from openpilot.tools.nexo_usb import level5 as bench
   path = Path(__file__).resolve().parents[3] / MODEL
   spec = spec_from_onnx(str(path), frame_skip=4)
@@ -74,20 +76,27 @@ def recovery():
   try:
     bench.HOME_HUD = bench.JETLINK_RENDERER = True
     with closing(CPUReference(path, threads=1)) as original:
-      run = bench.usb_runner(spec, original, None, 'native_checked')
+      # Use the allocating FP16 history as the independent, untimed oracle.
+      oracle = PolicyQueues(spec)
       hidden = np.zeros(spec.feat_dim, np.float32)
       for i, frame in enumerate(frames):
-        output = run(frame, bench.usb_controls(i, hidden))
+        feeds = queued_inputs(oracle, frame, bench.usb_controls(i, hidden), original=True)
+        output = bench.snapshot(original.run(feeds))
         expected.append(output.copy())
         hidden = output[spec.output_slices['hidden_state']]
+        del feeds
+      del oracle
 
-      def reference(image, packed, queue):
-        values = queue.step(image, packed)
-        for name in ('img', 'big_img'):
-          values[name] = values[name].astype(np.uint8)
+      def new_history(model):
+        return fe_gelu.recurrent_buffers(model, original=True)
+
+      def reference(image, packed, history):
+        queue, values = history
+        queue.step_into(image, packed, values)
         return bench.snapshot(original.run(values))
 
-      row = bench.panel_recovery(expected, bench.recovery_replay(spec, frames, expected, reference))
+      replay = bench.recovery_replay(spec, frames, expected, reference, new_history=new_history)
+      row = bench.panel_recovery(expected, replay)
       bounded = bench.verify_recovery(row, [v.tobytes() for v in expected])
       return dict(machine=platform.machine(), scope='CPU socketpair', under_700_ms=bounded, under_237_ms=row['before_237ms'],
                   elapsed_ms=row['elapsed_ms'], quarantine_ms=row['quarantine_ms'], rejoin_frame=row['rejoin_frame'],

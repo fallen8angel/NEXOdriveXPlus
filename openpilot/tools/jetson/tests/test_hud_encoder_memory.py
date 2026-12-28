@@ -18,7 +18,7 @@ def isolated_cache():
 
 @pytest.mark.parametrize('flip', [False, True])
 @pytest.mark.parametrize('offline', [False, True])
-@pytest.mark.parametrize('size', [(464, 1920), (81, 319), (3, 2)])
+@pytest.mark.parametrize('size', [(464, 1920), (462, 1920), (81, 319), (3, 2)])
 def test_portrait_reconstructs_full_landscape(size, flip, offline):
   w, h = size
   landscape = encoder.waiting_frame(h, w, False, False, offline=offline)
@@ -26,9 +26,27 @@ def test_portrait_reconstructs_full_landscape(size, flip, offline):
     Image.Transpose.TRANSVERSE if flip else Image.Transpose.ROTATE_270)
   raw = encoder.waiting_frame(w, h, True, flip, offline=offline)
   assert raw == expected.tobytes()
-  if w == 464:
+  if w in (462, 464):
     rows = encoder._waiting_rows(w, h, True, flip, offline)
-    assert sum(map(len, set(rows))) < len(raw) // 2
+    # Equal contents alone do not imply shared storage.
+    retained = {id(part): len(part) for part in rows}
+    assert sum(retained.values()) < len(raw) // 8
+
+
+def test_warning_limits_temporary_rgba_copy(monkeypatch):
+  sizes = []
+  encode = Image.Image.tobytes
+
+  def record(image, *args, **kwargs):
+    pixels = encode(image, *args, **kwargs)
+    if image.mode == 'RGBA':
+      sizes.append(len(pixels))
+    return pixels
+
+  monkeypatch.setattr(Image.Image, 'tobytes', record)
+  raw = encoder.waiting_frame(464, 1920, True, False, offline=True)
+  assert len(raw) == 464 * 1920 * 4
+  assert max(sizes) <= 464 * 32 * 4
 
 
 def test_vehicle_releases_expanded_pixels_with_fallback_still_available(monkeypatch):

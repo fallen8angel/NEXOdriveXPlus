@@ -6029,20 +6029,34 @@ def test_panel_recovery_requires_fresh_link_after_cooldown(monkeypatch):
     level5.recovery_step(None, b'', 4, state, None)
 
 
-def test_panel_replay_checks_each_recomputed_output(spec):
+@pytest.mark.parametrize('native', [False, True])
+def test_panel_replay_checks_each_recomputed_output(spec, native):
   import numpy as np
+  from openpilot.tools.jetson.fe_gelu import recurrent_buffers
   expected = [np.full(2576, i, np.float16) for i in range(3)]
   frames = [bytes(level5.IMAGE_SIZE)]*3
   history = []
+  def fresh(model):
+    return recurrent_buffers(model, original=True)
+
   def run(image, packed, queue):
+    if native:
+      rings, dest = queue
+      rings.step_into(image, packed, dest)
+      assert all(dest[key].dtype == np.uint8 for key in ('img', 'big_img'))
+      assert np.all(packed[12:] == float(len(history) % 3 == 2))
     history.append(queue)
     return expected[(len(history)-1) % 3]
-  replay = level5.recovery_replay(spec, frames, expected, run)
+  factory = fresh if native else None
+  replay = level5.recovery_replay(spec, frames, expected, run, new_history=factory)
   for _ in range(2):
     assert replay(1, True) is expected[1]
     assert replay(2, False) is expected[2]
   assert history[0] is history[2] and history[2] is not history[3]
-  bad = level5.recovery_replay(spec, frames, expected, lambda *_: expected[2])
+  if native:
+    for key in history[0][1]:
+      assert not np.shares_memory(history[0][1][key], history[3][1][key])
+  bad = level5.recovery_replay(spec, frames, expected, lambda *_: expected[2], new_history=factory)
   with pytest.raises(ValueError, match='feedback drift'):
     bad(1, True)
 

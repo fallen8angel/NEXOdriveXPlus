@@ -41,6 +41,8 @@ def fe_engine():
   'stale_warmup', 'stale_sample', 'stale_final', 'failed_reset',
   'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
   'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
+  'startup_graph_swap', 'startup_graph_after', 'startup_raw_overwrite', 'startup_graph_overwrite',
+  'preload_low', 'preload_low_after',
   'startup_raw_registration', 'startup_graph_registration', 'startup_raw_context', 'startup_graph_stream',
 ])
 def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, fault):
@@ -106,6 +108,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       engine.graph_exec = object()
       if fault != 'startup_graph_missing':
         engine.run()
+    if fault == 'startup_graph_after':
+      engine.graph_exec = object()
+    if fault.endswith('_overwrite'):
+      items['outputs'].host[0, -1] = -0.
     warming = False
     if fault == 'warm_release':
       engine.cleanup_errors.append('graph_destroy')
@@ -119,6 +125,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
         context.get_tensor_address = lambda n: items[n].device_ptr + 256 * (n == 'features_buffer')
       elif broken == 'context':
         engine.context = NS(**vars(context))
+      elif broken == 'swap':
+        engine.graph_exec = object()
       elif broken == 'stream':
         engine.stream += 1
       device[:, :-1] = 0
@@ -163,6 +171,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=next(snapshots)))
   monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(monitor))
   monkeypatch.setattr(fe_gelu, 'require_reserve', lambda: None)
+  heap = dict(rss_before_kib=9012, rss_after_kib=3900, available_before_kib=(floor >> 10) - (fault == 'preload_low'),
+              available_after_kib=(floor >> 10) - (fault == 'preload_low_after'))
+  monkeypatch.setattr(fe_gelu, 'release_unused', lambda: heap)
   monkeypatch.setattr(nexo_n16_trt_memory, 'bounded_vendor_builder', lambda *a, **k: nullcontext())
   def build(source, path, **kwargs):
     monitor.update(samples=3, host_memavailable_min_bytes=floor - 1024 * (fault == 'low_during'),
@@ -181,6 +192,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert row['failed_phase'] == ('building' if fault == 'low_before' else 'loading')
     assert calls == [] and 'MemoryError' in row['error']
     assert monitor['samples'] == (1 if fault == 'low_before' else 3)
+  elif fault in ('preload_low', 'preload_low_after'):
+    assert row['failed_phase'] == 'loading' and calls == []
+    assert row['preload_heap'] == heap and 'MemoryError' in row['error']
   elif fault == 'failed_reset':
     assert calls == ['warm', 'close'] and 'sentinel transfer failure' in row['error']
   elif fault.startswith('startup_'):

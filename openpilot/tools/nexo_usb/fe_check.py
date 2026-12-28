@@ -563,11 +563,11 @@ def entry_observations(rows, i):
   return fields
 
 
-def print_entry(fields):
+def print_entry(fields, prefix='RAM 미달 전후'):
   for key, name in (('cpu_busy_pct', 'Jetson CPU %'), ('gpu_load_pct', 'GPU %'),
                     ('max_runqueue_wait_ms', '서버 최대 실행 대기 ms'), ('hud_trace_age_s', '최근 HUD 추적 경과 초')):
     a, b = fields[key]
-    print('RAM 미달 전후', name, a if a is not None else '미확인', '→', b if b is not None else '미확인')
+    print(prefix, name, a if a is not None else '미확인', '→', b if b is not None else '미확인')
   print_services(fields.get('services'))
   measured = False
   for key, label in (('renderer_pss_kb', 'PSS'), ('renderer_private_dirty_kb', '전용 변경 페이지'),
@@ -659,9 +659,21 @@ def history_summary(reply, elapsed):
     if before is not None and before >= target and stamps[i] - stamps[i-1] <= 10:
       crossing = (stamps[i-1], stamps[i], before, after)
       entry = entry_observations(rows, i)
+  subsequent = None
   if below >= 2:
     deficit = (below, round(stamps[-1] - stamps[-below], 1), round((latest - memory(rows[-below])) / 1024, 1))
+    # The trace can still be absent on BOTH sides of the first crossing.
+    # Restrict all later observations to the unbroken subthreshold suffix.
+    start = len(rows) - below
+    worst = min(range(start, len(rows)), key=lambda i: memory(rows[i]))
+    seen = next((stamps[i] for i in range(start, len(rows))
+                 if number(v := rows[i].get('hud_trace_age_s')) and v < 2), None)
+    subsequent = dict(worst_s=stamps[worst], needed_mib=math.ceil((target - memory(rows[worst])) / 1024), trace_s=seen)
+    drop, j = max((memory(rows[k-1]) - memory(rows[k]), k) for k in range(start+1, len(rows)))
+    if drop > 0:
+      subsequent.update(interval=(stamps[j-1], stamps[j]), drop_kb=drop, fields=entry_observations(rows, j))
   return dict(samples=len(rows), window=(stamps[0], stamps[-1]), changes=sorted(changes), deficit=deficit, crossing=crossing,
+              subsequent=subsequent,
               boot_detail=boot_detail(history.get('boot_pair'), stamps[-1]),
               entry=entry, age_bound_s=round(age + elapsed, 2), loads=loads, valid=len(valid),
               min_mib=min(valid)//1024 if valid else None, max_mib=max(valid)//1024 if valid else None,
@@ -715,6 +727,14 @@ def print_history(info):
     if info['deficit']:
       count, span, change = info['deficit']
       print(f'최근 {count}개 표본 모두 RAM 기준 미달 · 처음과 끝 {span}초 · 가용량 변화 {change:+.1f} MiB')
+      if part := info.get('subsequent'):
+        print(f"이 구간 최대 부족량 {part['needed_mib']} MiB · Jetson {part['worst_s']:.3f}초 · 정수 올림")
+        if part['trace_s'] is not None:
+          print(f"이 구간에서 2초 미만 HUD 추적 기록이 처음 보인 표본 {part['trace_s']:.3f}초 · 시작 시각 미확인")
+        if 'interval' in part:
+          a, b = part['interval']
+          print(f"미달 구간 내 연속 표본 간 최대 감소 {part['drop_kb']/1024:.1f} MiB · Jetson {a:.3f}~{b:.3f}초")
+          print_entry(part['fields'], '추가 감소 전후')
     print('과거 성능 기록으로 분리 시험대의 시작 조건을 승인하지 않습니다.')
   print('Jetson CPU %', info['loads'].get('cpu_busy_pct', '미확인'), 'GPU %', info['loads'].get('gpu_load_pct', '미확인'))
   for key, name in (('gaps', '패널 지연'), ('expired', '인코더 만료')):
@@ -758,6 +778,39 @@ def renderer_issue(value):
   if status in ('fresh', 'stale', 'missing'):
     missing.append('복구 기록 ' + status)
   return ' · '.join(missing)
+
+
+def renderer_sample(sample, session, identity):
+  """Return a bounded reason and optional cross-check, never raw telemetry."""
+  seconds, now, _, value = sample
+  updated = value.get('updated')
+  if not number(updated) or not 0 <= now - updated <= 1.:
+    return f'+{seconds}초 상태 시각 미확인 또는 유효 범위 초과', None
+  if (value.get('pid'), value.get('connection_id')) != session:
+    return f'+{seconds}초 콤마 HUD 세션 미확인 또는 변경', None
+  if current := renderer(value):
+    return ('', None) if current == identity else (f'+{seconds}초 Jetson 부팅 또는 프로세스 식별값 변경', None)
+  peer = as_dict(value.get('peer'))
+  hint = None
+  if (identity and value.get('state') == 'connected' and type(peer.get('host_pid')) is int
+      and (peer.get('jetson_boot_id'), peer['host_pid']) == identity[:2]):
+    # Older displays read this report separately. Its PID can be stale and
+    # must never stand in for a missing live renderer or restore a rate.
+    recovery = as_dict(as_dict(peer.get('telemetry')).get('nexo_hud_recovery'))
+    pid = recovery.get('renderer_pid')
+    hint = '미확인' if type(pid) is not int or pid <= 0 else ('일치' if pid == identity[2] else '다름')
+  return f'+{seconds}초 렌더러 정보 미확인 · {renderer_issue(value)}', hint
+
+
+def print_renderer_gap(samples):
+  for i, (_, hint) in enumerate(samples):
+    if hint is None:
+      continue
+    print(f'같은 서버에서 렌더러 확인 불가 {sum(h is not None for _, h in samples)}개 표본 ·',
+          f'첫 누락 시 별도 복구 기록 PID와 시작 PID 비교 {hint}')
+    if i and i+1 < len(samples) and not samples[i-1][0] and not samples[i+1][0]:
+      print('직전·직후 표본의 렌더러 식별값은 시작과 같습니다. 누락 중 실행 여부와 화면 표시는 미확인입니다.')
+    return
 
 
 def trace_point(reply, elapsed):
@@ -850,6 +903,10 @@ def print_boot_modes(info, trace, elapsed):
   if (not window or window[1] > min(end, 90) or not number(elapsed)
       or not -20 <= info['window'][1] - end <= elapsed + 2 or trace_events(trace) is None):
     return
+  intervals = [('RAM 미달 진입', window[:2])]
+  interval = as_dict(info.get('subsequent')).get('interval')
+  if interval and window[1] <= interval[0] < interval[1] <= min(end, 90):
+    intervals.append(('RAM 추가 감소', interval))
   modes = []
   for event in reversed(trace['events']):
     kind = event['kind']
@@ -862,12 +919,14 @@ def print_boot_modes(info, trace, elapsed):
         or not number(at) or at > end + .0001):
       return
     mode = event.get('mode')
-    if window[0] + .001 < at < window[1] - .001 and mode in ('vehicle', 'waiting_data'):
+    if mode in ('vehicle', 'waiting_data'):
       modes.append((at, '입력' if kind == 'input_mode' else '패널 전송', '차량' if mode == 'vehicle' else '대기'))
-  if modes:
-    print('RAM 미달 진입 구간에 남아 있는 HUD 상태 변경 · 종료 시점 기록만 사용 · 메모리 감소 원인 미확인')
-    for at, stage, name in sorted(modes)[:8]:
-      print(f'Jetson {at:.4f}초 · {stage} · {name}')
+  for label, (a, b) in intervals:
+    events = [row for row in modes if a + .001 < row[0] < b - .001]
+    if events:
+      print(label, '구간에 남아 있는 HUD 상태 변경 · 종료 시점 기록만 사용 · 메모리 감소 원인 미확인')
+      for at, stage, name in sorted(events)[:8]:
+        print(f'Jetson {at:.4f}초 · {stage} · {name}')
 
 
 def print_timeline(info, first, last, elapsed):
@@ -1098,24 +1157,18 @@ def remote_profile(*, fe=False):
   first = trace_point(reply, time.monotonic() - start)
   first_trace = as_dict(reply).get('hud_pipeline_trace')
   lost = '' if identity and renderer(status()) == identity else '시작 시 렌더러 정보 미확인 또는 변경'
+  renderer_samples = []
 
   def samples():
     nonlocal lost
     for sample in observe():
-      seconds, now, _, value = sample
-      if not lost:
-        updated = value.get('updated')
-        if not number(updated) or not 0 <= now - updated <= 1.:
-          lost = f'+{seconds}초 상태 시각 미확인 또는 유효 범위 초과'
-        elif (value.get('pid'), value.get('connection_id')) != before[2:]:
-          lost = f'+{seconds}초 콤마 HUD 세션 미확인 또는 변경'
-        elif not (current := renderer(value)):
-          lost = f'+{seconds}초 렌더러 정보 미확인 · {renderer_issue(value)}'
-        elif current != identity:
-          lost = f'+{seconds}초 Jetson 부팅 또는 프로세스 식별값 변경'
+      result = renderer_sample(sample, before[2:], identity)
+      renderer_samples.append(result)
+      lost = lost or result[0]
       yield sample
 
   analyze(samples())
+  print_renderer_gap(renderer_samples)
   start2 = time.monotonic()
   reply = request('hud_trace')
   if not reply:

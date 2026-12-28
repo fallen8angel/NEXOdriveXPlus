@@ -21,8 +21,7 @@ def waiting_frame(width, height, portrait, flip_x=False, offline=False):
 
 @lru_cache(maxsize=2)
 def _waiting_rows(width, height, portrait, flip_x, offline):
-  # The neutral background has many identical rows. Keep only those plus
-  # text pixels, so another input gap needs a join, not a font reload.
+  # Another input gap needs only a join, never a font reload.
   from PIL import Image, ImageDraw, ImageFont
   w, h = (height, width) if portrait else (width, height)
   font_path = Path(__file__).resolve().parents[2] / 'selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf'
@@ -48,16 +47,25 @@ def _waiting_rows(width, height, portrait, flip_x, offline):
             fill=(255, 190, 100), font=font, anchor='mm')
   draw.text((w // 2, h * 3 // 4), '—', fill=(210, 220, 226), font=font, anchor='mm')
   # Release the drawing reference before rotating this full-size surface.
-  del draw
+  del draw, font
   if portrait:
     frame = frame.transpose(Image.Transpose.TRANSVERSE if flip_x else Image.Transpose.ROTATE_270)
   elif flip_x:
     frame = frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-  pixels = frame.tobytes()
-  if not margin:
-    return (pixels,)
-  padding = (pixels[:width * 4],) * margin
-  return padding + (pixels,) + padding
+  # Bound the temporary RGBA copy to 32 rows (58 KiB on a 464-wide panel).
+  # Four equal byte blocks per row share flat background even inside the
+  # text bounds. Intern only within this warning, never across layouts.
+  padding = ()
+  unique = {}
+  blocks = []
+  for y in range(0, frame.height, 32):
+    pixels = frame.crop((0, y, width, min(y + 32, frame.height))).tobytes()
+    if y == 0 and margin:
+      padding = (pixels[:width * 4],) * margin
+    for offset in range(0, len(pixels), width):
+      part = pixels[offset:offset + width]
+      blocks.append(unique.setdefault(part, part))
+  return padding + tuple(blocks) + padding
 
 
 def avi_pictures(stream):

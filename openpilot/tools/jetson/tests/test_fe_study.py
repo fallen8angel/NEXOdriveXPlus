@@ -89,11 +89,36 @@ def proof():
              memory_after=dict(MemAvailable_bytes=4 << 30),
              state='fe_replay_passed', sha256=study.fe_gelu.CANDIDATE, plan_sha256='f'*64,
              workspace_bytes=256<<20, parser_link_released=True, fe_bindings_verified=True, fe_warm_verified=True,
+             preload_heap=mark.copy(), cuda_graph_active=True,
              fe_benchmark_repeats=24, warmup_runs=3, measured_runs=20,
              gpu_replay=dict(verified), production_cache_published=False, vehicle_approved=False)
+  cpu = {k: v for k, v in evidence().items() if k not in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay')}
   return dict(state='passed', model_sha256=cli.MODEL, trt_version='10.3.0', current_trial=study.fe_gelu.TRIAL,
               production_cache_published=False, driving_activation_performed=False, vehicle_inference_verified=False,
-              trials=[row], cpu_replay=verified, heap={name: dict(mark) for name in ('export', 'reference', 'cpu', 'handoff')})
+              trials=[row], cpu_replay=cpu, heap={name: dict(mark) for name in ('export', 'reference', 'cpu', 'handoff')})
+
+
+@pytest.mark.parametrize('fault', ['x86', 'unknown_cpu', 'same_record', 'mode', 'missing_mode', 'numeric', 'fallback'])
+def test_verdict_keeps_cpu_and_consistent_gpu_paths_separate(fault):
+  result = proof()
+  row = result['trials'][0]
+  if fault == 'x86':
+    result['cpu_replay']['machine'] = 'x86_64'
+  elif fault == 'unknown_cpu':
+    del result['cpu_replay']['machine']
+  elif fault == 'same_record':
+    result['cpu_replay'] = dict(row['gpu_replay'])
+  elif fault == 'mode':
+    row['cuda_graph_active'] = False
+  elif fault == 'missing_mode':
+    del row['cuda_graph_active']
+  elif fault == 'numeric':
+    row['cuda_graph_active'] = 1
+  else:
+    row['cuda_graph_active'] = row['gpu_replay']['cuda_graph_captured'] = False
+  report = study.verdict(result)
+  assert report['gpu_bit_exact'] is (fault == 'fallback')
+  assert report['synthetic_passed'] is (fault == 'fallback')
 
 
 @pytest.mark.parametrize('flag', [None, False, 1])

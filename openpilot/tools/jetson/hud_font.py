@@ -9,6 +9,7 @@ import re
 import time
 
 WIDTH, HEIGHT, ROWS = 8192, 4096, 128
+GLYPH_ROWS = 40  # 32px pinned font + 4px padding on either side.
 LATIN_SIZE = (2048, 1024)
 TEXTURE_2D, RG8, R8 = 0x0DE1, 0x822B, 0x8229
 RED, GREEN, RG, UBYTE = 0x1903, 0x1904, 0x8227, 0x1401
@@ -77,19 +78,26 @@ def _copy_mask(gl, source, dest, height, pixels=None, size=None):
   width, source_height = size or (WIDTH, HEIGHT)
   count = width * ROWS
   pair = np.empty((count, 2), np.uint8) if pixels is None else None
-  alpha = np.empty(count, np.uint8)
+  mask = pixels is not None and pixels.ndim == 1
+  # Only a new, tightly packed alpha plane may bypass white-channel checks.
+  if mask and (source or pixels.size != width*height or source_height != height or pixels.dtype != np.uint8 or not pixels.flags.c_contiguous):
+    return False
+  alpha = None if mask else np.empty(count, np.uint8)
   check = np.empty(count, np.uint8)
   # Read the lower half first. Only discard completely transparent rows.
   # The final strip of the retained half takes the original wrap boundary.
   tail = None
   for y in (*range(height, source_height, ROWS), *range(0, height, ROWS)):
-    if pixels is None:
-      gl.glGetTextureSubImage(source, 0, 0, y, 0, width, ROWS, 1, RG, UBYTE, pair.nbytes, pair.ctypes.data)
+    if mask:
+      alpha = pixels[y*width:y*width + count]
     else:
-      pair = pixels[y*width:y*width + count]
-    if gl.glGetError() or pair[:, 0].min() != 255:
-      return False
-    alpha[:] = pair[:, 1]
+      if pixels is None:
+        gl.glGetTextureSubImage(source, 0, 0, y, 0, width, ROWS, 1, RG, UBYTE, pair.nbytes, pair.ctypes.data)
+      else:
+        pair = pixels[y*width:y*width + count]
+      if gl.glGetError() or pair[:, 0].min() != 255:
+        return False
+      alpha[:] = pair[:, 1]
     if y >= height:
       if y + ROWS == source_height:
         tail = alpha[-4*width:].copy()
@@ -165,26 +173,25 @@ def _packed_atlas(font, rl):
   for index in range(font.glyphCount):
     image = font.glyphs[index].image
     w, h = image.width, image.height
-    if not (0 <= w <= 64 and 0 <= h <= 40) or (w*h and (not image.data or image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)):
+    if not (0 <= w <= 64 and 0 <= h <= GLYPH_ROWS) or (w*h and (not image.data or image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)):
       return None
     if x + w + 8 >= WIDTH:
-      x, y = 4, y+40
+      x, y = 4, y+GLYPH_ROWS
     recs[index] = (x, y, w, h)
     x += w+8
   data = ffi.buffer(recs)
   if hashlib.sha256(data).hexdigest() != 'ee6f3e533c1937e75237e3e43ae0169d6c2a5ac8f1c2f5c974d9d4ddf6c84d0b':
     return None
-  # Render the same white/alpha texels as GenImageFontAtlas. The only
-  # nontransparent texels in its lower half are the 3x3 white corner.
-  pixels = np.zeros((HEIGHT//2, WIDTH, 2), np.uint8)
-  pixels[:, :, 0] = 255
+  # Keep just the alpha plane. R8 texture swizzling supplies white during
+  # drawing. The only opaque texels below the crop are the 3x3 white corner.
+  pixels = np.zeros((HEIGHT//2, WIDTH), np.uint8)
   for index in range(font.glyphCount):
     image = font.glyphs[index].image
     x, y = int(recs[index].x), int(recs[index].y)
     w, h = image.width, image.height
     if w*h:
-      pixels[y:y+h, x:x+w, 1] = np.frombuffer(ffi.buffer(image.data, w*h), np.uint8).reshape(h, w)
-  pixels[-3:, -3:, 1] = 255
+      pixels[y:y+h, x:x+w] = np.frombuffer(ffi.buffer(image.data, w*h), np.uint8).reshape(h, w)
+  pixels[-3:, -3:] = 255
   # The rectangle block must be released by raylib's UnloadFont. The
   # temporary pixel buffer remains local to direct() during verification.
   font.recs = ffi.cast('Rectangle *', lib.MemAlloc(len(data)))
@@ -192,6 +199,48 @@ def _packed_atlas(font, rl):
     raise MemoryError
   ffi.memmove(font.recs, recs, len(data))
   return pixels
+
+
+def _from_packed(gl, font, rl, mask):
+  """Preserve ImageDrawTextEx's CPU images with a single reusable white/alpha strip."""
+  import numpy as np
+  ffi, lib = rl.ffi, rl.rl
+  fmt = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA
+  if _storage_height(font) != HEIGHT//2:
+    return None
+  strip = np.empty((GLYPH_ROWS, WIDTH, 2), np.uint8)
+  strip[:, :, 0] = 255
+  atlas = ffi.new('Image *', [ffi.from_buffer(strip), WIDTH, GLYPH_ROWS, 1, fmt])
+  old = ffi.new('Image *')
+  copy_rect = ffi.new('Rectangle *')
+  # All original masks are now in the private alpha plane. Release them
+  # before allocating the larger CPU crops, avoiding alternating sizes.
+  # NULL each borrowed field first so UnloadFont can roll back partial work.
+  for i in range(font.glyphCount):
+    image = font.glyphs[i].image
+    old[0] = image
+    image.data = ffi.NULL
+    lib.UnloadImage(old[0])
+  y = -1
+  for i in range(font.glyphCount):
+    copy_rect[0] = font.recs[i]
+    rect = copy_rect[0]
+    glyph = font.glyphs[i]
+    w, h = glyph.image.width, glyph.image.height
+    if not (0 <= rect.x <= rect.x + w <= WIDTH and (w, h) == (rect.width, rect.height)
+            and 0 <= h <= GLYPH_ROWS and rect.y + GLYPH_ROWS <= mask.shape[0]):
+      return None
+    if y != rect.y:
+      y = int(rect.y)
+      strip[:, :, 1] = mask[y:y+GLYPH_ROWS]
+    rect.y = 0
+    glyph.image = lib.ImageFromImage(atlas[0], rect)
+    if (glyph.image.width, glyph.image.height, glyph.image.format) != (w, h, fmt) or (w*h and not glyph.image.data):
+      return None
+  started = time.monotonic()
+  if _replace(gl, font, rl, HEIGHT//2, mask.ravel(), (WIDTH, HEIGHT//2)):
+    return (time.monotonic() - started)*1000
+  return None
 
 
 def _from_image(gl, font, rl, atlas):
@@ -266,8 +315,7 @@ def direct(renderer, rl, size):
       finally:
         lib.UnloadImage(atlas)
     else:
-      atlas = ffi.new('Image *', [ffi.from_buffer(pixels), WIDTH, HEIGHT//2, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA])
-      elapsed = _from_image(gl, font[0], rl, atlas[0])
+      elapsed = _from_packed(gl, font[0], rl, pixels)
     if elapsed is None:
       return None
     result = font[0], elapsed

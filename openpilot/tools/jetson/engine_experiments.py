@@ -456,6 +456,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       minimum = fe_build_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE build reserve below 2 GiB or unknown')
+      # The builder and parser have returned. Trim only this worker's free
+      # heap before deserialization, preserving the pre-trim low-water checks.
+      row['preload_heap'] = fe_gelu.release_unused()
+      if not fe_heap_reserved(row['preload_heap']):
+        raise MemoryError('FE pre-load reserve below 2 GiB or unknown')
       fe_gelu.require_reserve()
       engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'])
       if plan.is_symlink() or not plan.is_file() or digest(plan) != row['plan_sha256']:

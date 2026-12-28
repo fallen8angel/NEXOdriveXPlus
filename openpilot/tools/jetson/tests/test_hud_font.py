@@ -1,5 +1,6 @@
 """Jetson HUD atlas commit / rollback with a tiny simulated desktop GL texture."""
 import ctypes as ct
+from copy import copy
 import sys
 from types import SimpleNamespace as NS
 
@@ -277,11 +278,74 @@ def test_fixed_korean_rows_preserve_padding_and_corner(monkeypatch, fault):
   if fault != 'ok':
     assert pixels is None and font.recs is None
     return
-  assert pixels.shape == (2048, 8192, 2) and pixels[:, :, 0].min() == 255
-  assert pixels[4, 4, 1] == 0x35 and pixels[4, 5, 1] == 0
-  assert pixels[font.recs[-1].y, font.recs[-1].x, 1] == 0xde
-  assert (pixels[-3:, -3:, 1] == 255).all()
-  assert np.count_nonzero(pixels[:, :, 1]) == 11940 + 9
+  assert pixels.shape == (2048, 8192) and pixels.nbytes == 16*1024*1024
+  assert pixels[4, 4] == 0x35 and pixels[4, 5] == 0
+  assert pixels[font.recs[-1].y, font.recs[-1].x] == 0xde
+  assert (pixels[-3:, -3:] == 255).all()
+  assert np.count_nonzero(pixels) == 11940 + 9
+
+
+@pytest.mark.parametrize('fault', ['ok', 'source', 'truncated', 'stride', 'dtype', 'height', 'readback'])
+def test_alpha_plane_upload_verifies_every_byte(monkeypatch, fault):
+  monkeypatch.setattr(atlas, 'ROWS', 2)
+  data = np.arange(8*4, dtype=np.uint8)
+  sent = []
+
+  def read(*args):
+    block = bytearray(sent[-1])
+    if fault == 'readback' and len(sent) == 2:
+      block[-1] ^= 1
+    ct.memmove(args[-1], bytes(block), args[-2])
+
+  gl = NS(glGetTextureSubImage=read, glTextureSubImage2D=lambda *a: sent.append(ct.string_at(a[-1], 16)), glGetError=lambda: 0)
+  pixels = {'truncated': data[:-1], 'stride': data[::-1], 'dtype': data.astype(np.int16)}.get(fault, data)
+  size = (8, 8 if fault == 'height' else 4)
+  assert atlas._copy_mask(gl, int(fault == 'source'), 9, 4, pixels, size) == (fault == 'ok')
+  assert b''.join(sent) == (data.tobytes() if fault in ('ok', 'readback') else b'')
+
+
+@pytest.mark.parametrize('fault', ['ok', 'crop', 'exception', 'rect', 'upload'])
+def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
+  for key, value in (('WIDTH', 8), ('HEIGHT', 32), ('GLYPH_ROWS', 4)):
+    monkeypatch.setattr(atlas, key, value)
+  monkeypatch.setattr(atlas, '_storage_height', lambda _: 16)
+  mask = np.arange(128, dtype=np.uint8).reshape(16, 8)
+  released, strips = [], []
+
+  class Slot(list):
+    def __setitem__(self, i, obj):  # CFFI struct assignment copies by value.
+      super().__setitem__(i, copy(obj))
+
+  def allocate(kind, init=None):
+    return Slot([NS(data=init[0]) if init else None])
+
+  def crop(image, rect):
+    assert released == [1, 2, 3] and rect.y == 0
+    assert image.data.shape == (4, 8, 2) and image.data[:, :, 0].min() == 255
+    strips.append(id(image.data))
+    if fault == 'exception' and rect.x == 2:
+      raise ValueError
+    pixels = image.data[:rect.height, rect.x:rect.x+rect.width].tobytes()
+    return NS(data=None if fault == 'crop' and rect.x == 2 else pixels, width=rect.width, height=rect.height, format=2)
+
+  recs = [NS(x=i+1, y=y, width=1, height=1) for i, y in enumerate((4, 4, 8))]
+  if fault == 'rect':
+    recs[1].x = 8
+  font = NS(recs=recs, glyphCount=3, glyphs=[NS(image=NS(data=i+1, width=1, height=1)) for i in range(3)])
+  ffi = NS(new=allocate, NULL=None, from_buffer=lambda a: a)
+  lib = NS(UnloadImage=lambda image: released.append(image.data), ImageFromImage=crop)
+  rl = NS(ffi=ffi, rl=lib, PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA=2))
+  monkeypatch.setattr(atlas, '_replace', lambda *a: fault != 'upload')
+  if fault == 'exception':
+    with pytest.raises(ValueError):
+      atlas._from_packed(None, font, rl, mask)
+  else:
+    assert (atlas._from_packed(None, font, rl, mask) is not None) == (fault == 'ok')
+  assert released == [1, 2, 3] and len(set(strips)) == 1
+  # UnloadFont must see only newly owned CPU images or null pointers.
+  expected = [b'\xff!', b'\xff"', b'\xffC'] if fault in ('ok', 'upload') else [b'\xff!', None, None]
+  assert [g.image.data for g in font.glyphs] == expected
+  assert [rect.y for rect in recs] == [4, 4, 8]
 
 
 @pytest.mark.parametrize('fault', ['ok', 'active', 'frame', 'texture', 'incomplete', 'filter', 'large'])

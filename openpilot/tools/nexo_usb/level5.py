@@ -11228,7 +11228,7 @@ def recovery_step(link, secret, seq, state, local):
   return data[12:]
 
 
-def recovery_replay(spec, frames, expected, reference):
+def recovery_replay(spec, frames, expected, reference, *, new_history=None):
   """Bounded restart from the beginning of this three-frame fixture, never feed reference outputs."""
   import numpy as np
   from jetlink.queues import PolicyQueues
@@ -11238,7 +11238,7 @@ def recovery_replay(spec, frames, expected, reference):
     allowed = ((0, True), (1, False), (2, False)) if JETLINK_RENDERER else ((1, True), (2, False))
     require((i, reset) in allowed, 'Unexpected recovery frame')
     if reset:
-      queue = PolicyQueues(spec)
+      queue = PolicyQueues(spec) if new_history is None else new_history(spec)
       hidden = np.zeros(512, np.float32)
     for frame in range(0 if reset else i, i+1):
       image = np.frombuffer(frames[frame], np.uint8).reshape(spec.warped_shape)

@@ -14,7 +14,7 @@ from openpilot.tools.nexo_usb import fe_bench
 
 
 @pytest.mark.parametrize('fault', ['exact', 'below', 'missing', 'boolean', 'incomplete', 'one', 'before',
-                                   'after_build', 'after', 'parser', 'reference'])
+                                   'after_build', 'after', 'parser', 'preload', 'missing_preload', 'reference'])
 def test_worker_reserve_independent_of_watchdog(fault):
   result = proof()
   row = result['trials'][0]
@@ -32,8 +32,10 @@ def test_worker_reserve_independent_of_watchdog(fault):
     monitor['samples'] = 1
   elif fault in ('before', 'after_build', 'after'):
     row['memory_' + fault]['MemAvailable_bytes'] = (2 << 30) - 1024
-  elif fault == 'parser':
-    row['parser_heap']['available_after_kib'] = (2 << 20) - 1
+  elif fault == 'missing_preload':
+    del row['preload_heap']
+  elif fault in ('parser', 'preload'):
+    row[fault + '_heap']['available_after_kib'] = (2 << 20) - 1
   elif fault == 'reference':
     result['heap']['reference']['available_before_kib'] = (2 << 20) - 1
   report = study.verdict(result)
@@ -45,7 +47,7 @@ def test_worker_reserve_independent_of_watchdog(fault):
     assert report['reason'] == 'RAM_FLOOR' and 'output_sha256' not in report
 
 
-@pytest.mark.parametrize('fault', ['none', 'below', 'missing', 'boolean', 'final', 'heap', 'supervisor'])
+@pytest.mark.parametrize('fault', ['none', 'below', 'missing', 'boolean', 'final', 'heap', 'supervisor', 'preload', 'missing_preload'])
 def test_terminal_rechecks_reserve(fault, capsys):
   report = dict(study.verdict(proof()), phase='complete', driving_approved=False, production_cache_published=False,
                 model_verified=True, display_only=True, reverse_offroad=True, missing=[], ram_mib=6656, required_mib=6656,
@@ -56,8 +58,10 @@ def test_terminal_rechecks_reserve(fault, capsys):
     return
   if fault == 'missing':
     del report['build_min_mib']
-  elif fault == 'heap':
-    report['heap']['cpu']['available_after_kib'] = (2 << 20) - 1
+  elif fault == 'missing_preload':
+    del report['heap']['preload']
+  elif fault in ('heap', 'preload'):
+    report['heap']['cpu' if fault == 'heap' else 'preload']['available_after_kib'] = (2 << 20) - 1
   elif fault == 'final':
     report['final_ram_mib'] = 2047
   elif fault == 'supervisor':

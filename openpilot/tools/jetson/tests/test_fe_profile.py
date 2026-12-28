@@ -18,7 +18,7 @@ def trace(at, sent):
               waiting_episodes=2, panel_gap_count=3, panel_gap_threshold_s=.15, clock_generation=1))
 
 
-@pytest.mark.parametrize('fault', ['none', 'session', 'renderer', 'old', 'count', 'clock', 'time', 'busy'])
+@pytest.mark.parametrize('fault', ['none', 'session', 'renderer', 'old', 'count', 'clock', 'time', 'busy', 'missing'])
 def test_profile_no_active_actions(monkeypatch, capsys, fault):
   now = [10.]
   calls = []
@@ -29,6 +29,15 @@ def test_profile_no_active_actions(monkeypatch, capsys, fault):
                 peer=dict(host_pid=6, jetson_boot_id='boot', hud_pipeline=dict(renderer_pid=7, renderer_running=True)))
 
   def observe():
+    if fault == 'missing':
+      for index in range(1, 121):
+        now[0] += .25
+        value = local()
+        if index == 42:
+          value['peer'].update(hud_pipeline={}, hud_diagnostics=dict(recovery=dict(report_status='missing')),
+                               telemetry=dict(nexo_hud_recovery=dict(renderer_pid=7, last_error=token)))
+        yield index/4, now[0], 50, value
+      return
     now[0] += 30
     value = local()
     if fault == 'renderer':
@@ -80,6 +89,9 @@ def test_profile_no_active_actions(monkeypatch, capsys, fault):
   output = capsys.readouterr().out
   assert token not in output
   assert ('초당 10.0 회' in output) == (fault == 'none')
+  if fault == 'missing':
+    assert '+10.5초 렌더러 정보 미확인' in output and '복구 기록 missing' in output
+    assert '확인 불가 1개 표본' in output and '시작 PID 비교 일치' in output and '직전·직후' in output
   if fault in ('renderer', 'old', 'count', 'clock', 'time'):
     assert {'renderer': '+30초 Jetson 부팅 또는 프로세스 식별값 변경', 'old': '추적 시각 또는 카운터 미확인',
             'count': '추적 기간 또는 전송 카운터 불일치', 'clock': '시계 세대 변경', 'time': '추적 기간 또는 전송 카운터 불일치'}[fault] in output

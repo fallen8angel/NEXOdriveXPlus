@@ -20,6 +20,37 @@ def reply(rows):
   return dict(ok=True, history=dict(available=True, read_only=True, fresh=True, age_s=.5, samples=rows))
 
 
+@pytest.mark.parametrize('case', ['ok', 'gap', 'invalid', 'stale', 'rising', 'recovered'])
+def test_drop_after_an_unobserved_hud_start_is_separate(case, capsys):
+  # Initial pair from the vehicle log. Remaining points and mode are synthetic.
+  rows = [dict(jetson_mono_s=t, memavailable_kb=round(ram*1024)) for t, ram in
+          [(31.093, 6958.6), (36.096, 6630.7), (41.096, 6575), (46.096, 6565.5)]]
+  rows[2]['hud_trace_age_s'] = .1
+  if case == 'gap':
+    rows[2]['jetson_mono_s'] += 6
+    rows[3]['jetson_mono_s'] += 6
+  elif case == 'invalid':
+    rows[2]['memavailable_kb'] = True
+  elif case == 'stale':
+    rows[2]['hud_trace_age_s'] = 2
+  elif case == 'rising':
+    rows[2]['memavailable_kb'], rows[3]['memavailable_kb'] = 6631*1024, 6632*1024
+  elif case == 'recovered':
+    rows[3]['memavailable_kb'] = 6656*1024
+  info = check.history_summary(reply(rows), .5)
+  check.print_history(info)
+  trace = dict(updated=49., version=2, clock_generation=1, panel_gap_count=0, encoder_expired_count=0,
+               events=[dict(kind='input_mode', mode='vehicle', at_mono=38., clock_generation=1)])
+  check.print_boot_modes(info, trace, 4.)
+  out = capsys.readouterr().out
+  assert ('최대 감소 55.7 MiB' in out) == (case in ('ok', 'stale'))
+  assert ('RAM 추가 감소 구간' in out) == (case in ('ok', 'stale'))
+  assert ('최대 부족량 91 MiB' in out) == (case in ('ok', 'gap', 'stale'))
+  assert ('처음 보인 표본 41.096초' in out) == (case in ('ok', 'rising'))
+  if case == 'ok':
+    assert '감소 327.9 MiB' in out and '가용량 변화 -65.2 MiB' in out and '원인 미확인' in out
+
+
 def test_existing_history_preview(capsys):
   rows = [sample(i) for i in range(18)]
   info = check.history_summary(reply(rows), 1.)

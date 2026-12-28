@@ -359,14 +359,19 @@ def checked_warm(engine, *, verify=None):
   from openpilot.tools.jetson.onnx_contract import validate_outputs
   run = engine.run
   outputs = []
+  graph = None
 
   def checked():
+    nonlocal graph
+    graph = engine.graph_exec
     # The first call must be plain, the optional second call a graph replay.
-    if len(outputs) >= 2 or (engine.graph_exec is not None) != bool(outputs):
+    if len(outputs) >= 2 or (graph is not None) != bool(outputs):
       raise ValueError('Unexpected FE warm sequence')
     if verify is not None:
       verify()
     values = gpu_snapshot(engine, run)
+    if engine.graph_exec is not graph:
+      raise ValueError('FE graph changed during a warm inference')
     if verify is not None:
       verify()
     validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
@@ -386,10 +391,13 @@ def checked_warm(engine, *, verify=None):
       engine.run = run
     else:
       del engine.run
-  if len(outputs) != 1 + int(engine.graph_exec is not None):
+  if engine.graph_exec is not graph or len(outputs) != 1 + int(graph is not None):
     raise ValueError('Incomplete FE warm sequence')
   if verify is not None:
     verify()
+  # The benchmark takes its baseline from this pinned host after warm() returns.
+  if engine.outputs['outputs'].host.tobytes() != outputs[0]:
+    raise ValueError('FE benchmark baseline changed after warm inference')
   return mode
 
 

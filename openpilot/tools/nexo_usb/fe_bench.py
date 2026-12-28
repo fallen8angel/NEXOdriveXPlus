@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'fbccf24eccfa3d651ec6be182208067a6b6d10c744fbdb03ecd7855b70f38356'
+PAYLOAD_SHA = 'e527b77611a53280138903a2a92c69c0b5f2fdbf30df5861b7ecd01c1dd0ef97'
 
 
 class Stop(RuntimeError):
@@ -644,9 +644,10 @@ def summarize(reply, run, *, paced=False):
     if all(type(reply.get(k)) is int for k in ('memory_samples', 'stable_samples')):
       print('메모리 표본 수', reply['memory_samples'], '· 최장 연속 충족', reply['stable_samples'])
   heap = reply.get('heap') if isinstance(reply.get('heap'), dict) else {}
+  stages = (('export', '모델 변환 후'), ('reference', '원본 CPU 종료 후'), ('cpu', '후보 CPU 비교 후'),
+            ('handoff', 'CPU 프로세스 종료 후 빌드 준비'), ('parser', 'TensorRT 파싱 후'), ('preload', '임시 엔진 로드 직전'))
   reserved = 0
-  for key, name in (('entry', '시작 전'), ('export', '모델 변환 후'), ('reference', '원본 CPU 종료 후'),
-                    ('cpu', '후보 CPU 비교 후'), ('handoff', 'CPU 프로세스 종료 후 빌드 준비'), ('parser', 'TensorRT 파싱 후')):
+  for key, name in (('entry', '시작 전'), *stages):
     mark = reply.get('entry_heap') if key == 'entry' else heap.get(key)
     keys = ('rss_before_kib', 'rss_after_kib', 'available_before_kib', 'available_after_kib')
     if isinstance(mark, dict) and all(type(mark.get(k)) is int and 0 < mark[k] <= 16 << 20 for k in keys):
@@ -657,7 +658,7 @@ def summarize(reply, run, *, paced=False):
   if reply.get('missing'):
     print('확인되지 않은 모듈', ', '.join(label(s) for s in reply['missing']))
   if run:
-    memory_ok = (reserved == 5 and reply.get('memory_profile_verified') is True
+    memory_ok = (reserved == len(stages) and reply.get('memory_profile_verified') is True
                  and all(type(reply.get(k)) is int and 2048 <= reply[k] <= 16384
                          for k in ('min_ram_mib', 'build_min_mib', 'final_ram_mib')))
     peak = reply.get('cpu_peak_kib')

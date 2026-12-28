@@ -127,7 +127,8 @@ def verdict(result, *, paced=False):
   marks = result.get('heap')
   if isinstance(marks, dict):
     for name, mark in (('export', marks.get('export')), ('reference', marks.get('reference')),
-                       ('cpu', marks.get('cpu')), ('handoff', marks.get('handoff')), ('parser', row.get('parser_heap'))):
+                       ('cpu', marks.get('cpu')), ('handoff', marks.get('handoff')), ('parser', row.get('parser_heap')),
+                       ('preload', row.get('preload_heap'))):
       keys = ('rss_before_kib', 'rss_after_kib', 'available_before_kib', 'available_after_kib')
       if isinstance(mark, dict) and all(type(mark.get(k)) is int and 0 < mark[k] <= 16 << 20 for k in keys):
         memory[name] = {k: mark[k] for k in keys}
@@ -138,7 +139,7 @@ def verdict(result, *, paced=False):
   remaining = final.get('MemAvailable_bytes') if isinstance(final, dict) else None
   cpu_reserved = fe_cpu_reserved(memory)
   reserved = (low is not None and low >= 2 << 30 and type(remaining) is int and 2 << 30 <= remaining <= 16 << 30
-              and cpu_reserved and fe_heap_reserved(memory.get('parser')))
+              and cpu_reserved and fe_heap_reserved(memory.get('parser')) and fe_heap_reserved(memory.get('preload')))
   bounded = (reserved and row.get('parser_link_released') is True
              and type(row.get('workspace_bytes')) is int and row['workspace_bytes'] == 256 << 20
              and row.get('strict_fp32') is True and row.get('fp16_flag') is False
@@ -146,6 +147,10 @@ def verdict(result, *, paced=False):
   # Three benchmark warmups, every timed sample and one independent final readback.
   repeats = all(type(row.get(key)) is int and row[key] == count for key, count in (
     ('warmup_runs', 3), ('measured_runs', BENCHMARK_SAMPLES), ('fe_benchmark_repeats', 3 + BENCHMARK_SAMPLES + 1)))
+  # The CPU child runs locally and never launches CUDA. A GPU replay
+  # report duplicated into both slots cannot establish an independent reference.
+  cpu_ok = (fe.accepted(cpu) and cpu.get('machine') == 'aarch64'
+            and not any(key in cpu for key in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay')))
   exact = (same and bounded and plan_seen and repeats and row.get('fe_bindings_verified') is True and row.get('fe_warm_verified') is True
            and result.get('model_sha256') == MODEL_SHA
            and cpu.get('reference') == gpu.get('reference')
@@ -154,10 +159,11 @@ def verdict(result, *, paced=False):
            and result.get('current_trial') == fe.TRIAL and row.get('name') == fe.TRIAL
            and row.get('sha256') == fe.CANDIDATE and 'cleanup_error' not in row
            and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
-           and fe.accepted(cpu) and fe.accepted(gpu, require_gpu=True))
+           and cpu_ok and fe.accepted(gpu, require_gpu=True)
+           and row.get('cuda_graph_active') is gpu['cuda_graph_captured'])
   checked = (exact and result.get('state') == 'passed' and row.get('state') == 'fe_replay_passed'
              and fe.accepted(gpu, require_timing=True))
-  answer = dict(synthetic_passed=checked, cpu_passed=fe.accepted(cpu), trt_version_verified=result.get('trt_version') == '10.3.0')
+  answer = dict(synthetic_passed=checked, cpu_passed=cpu_ok, trt_version_verified=result.get('trt_version') == '10.3.0')
   answer.update(same_outputs=same, memory_profile_verified=bounded, heap=memory, gpu_bit_exact=exact)
   if type(row.get('parser_cache_advised')) is bool:
     answer['parser_cache_advised'] = row['parser_cache_advised']
