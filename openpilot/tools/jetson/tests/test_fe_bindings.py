@@ -188,7 +188,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   monkeypatch.setattr(experiments, 'checked_parser_input', lambda _: nullcontext())
   floor = 2 << 30
   snapshots = iter((floor - 1024 * (fault == 'low_before'), floor - 1024 * (fault == 'low_after'), floor))
-  monitor = dict(samples=1, host_memavailable_min_bytes=floor, parser_before_release_bytes=floor, plan_before_write_bytes=floor)
+  monitor = dict(samples=1, host_memavailable_min_bytes=floor, builder_before_create_bytes=floor, parser_before_parse_bytes=floor,
+                 parser_before_release_bytes=floor, plan_before_write_bytes=floor)
   monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=next(snapshots)))
   load_monitor = dict(samples=2, host_memavailable_min_bytes=floor - 1024 * (fault == 'load_start'))
   monkeypatch.setattr(experiments, 'build_memory', lambda path: nullcontext(load_monitor if path.name == 'load-memory.json' else monitor))

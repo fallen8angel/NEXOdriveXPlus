@@ -48,7 +48,7 @@ def test_worker_reserve_independent_of_watchdog(fault):
     assert report['reason'] == 'RAM_FLOOR' and 'output_sha256' not in report
 
 
-@pytest.mark.parametrize('step', ['parser_before_release_bytes', 'plan_before_write_bytes'])
+@pytest.mark.parametrize('step', ['builder_before_create_bytes', 'parser_before_parse_bytes', 'parser_before_release_bytes', 'plan_before_write_bytes'])
 @pytest.mark.parametrize('available', [None, True, (2 << 30) - 1024, 2 << 30, 17 << 30])
 def test_build_checkpoints_survive_later_recovery(step, available):
   result = proof()
@@ -107,7 +107,7 @@ def test_partial_load_guard_is_not_lost_on_constructor_failure(capsys):
 
 @pytest.mark.parametrize('fault', ['none', 'below', 'missing', 'boolean', 'final', 'heap', 'supervisor', 'preload', 'missing_preload',
                                    'missing_postload', 'postload', 'load_low', 'load_missing', 'load_step', 'load_invalid', 'load_partial',
-                                   'build_step', 'build_invalid', 'build_partial'])
+                                   'build_step', 'build_invalid', 'build_partial', 'builder_missing', 'entry_low'])
 def test_terminal_rechecks_reserve(fault, capsys):
   report = dict(study.verdict(proof()), phase='complete', driving_approved=False, production_cache_published=False,
                 model_verified=True, display_only=True, reverse_offroad=True, missing=[], ram_mib=6656, required_mib=6656,
@@ -125,6 +125,10 @@ def test_terminal_rechecks_reserve(fault, capsys):
     del report['postload_ram_mib']
   elif fault == 'postload':
     report['postload_ram_mib'] = 2047
+  elif fault == 'builder_missing':
+    del report['build_checkpoints_mib']['builder']
+  elif fault == 'entry_low':
+    report['build_checkpoints_mib']['parse_entry'] = 2047
   elif fault == 'build_step':
     del report['build_checkpoints_mib']['parser']
   elif fault == 'build_invalid':
@@ -199,6 +203,7 @@ def test_inconsistent_memory_read_cannot_hide_behind_valid_minimum(monkeypatch, 
   baseline = {'MemAvailable_bytes': 3 << 30}
   assert experiments.fe_build_minimum(dict(memory_before=snapshot, memory_after_build=baseline,
                                            build_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30,
+                                                             builder_before_create_bytes=3 << 30, parser_before_parse_bytes=3 << 30,
                                                              parser_before_release_bytes=3 << 30, plan_before_write_bytes=3 << 30))) is None
 
 
@@ -271,6 +276,8 @@ def test_reject_before_trt(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low',
                                    'during_parse', 'lost_sample', 'no_samples', 'at_floor',
+                                   'builder_dip', 'builder_missing', 'entry_dip', 'entry_missing',
+                                   'builder_sample', 'entry_sample', 'builder_lost', 'entry_lost',
                                    'parse_dip', 'parse_missing', 'plan_dip', 'plan_missing', 'plan_floor'])
 def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F811
   trt = builder['trt']
@@ -306,19 +313,38 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     def create_timing_cache(self, value):
       return None
 
-  phase = 'parse'
+  phase = 'builder'
   def measure():
+    if fault == phase + '_sample':
+      monitor['host_memavailable_min_bytes'] = (2 << 30) - 1024
+    if fault == phase + '_lost':
+      monitor['incomplete'] = True
     if fault == phase + '_missing':
       return {}
     return dict(MemAvailable_bytes=(2 << 30) - 1024 * (fault == phase + '_dip'))
   monkeypatch.setattr(experiments, '_host_memory', measure)
 
+  class Parser(trt.OnnxParser):
+    def parse_from_file(self, path):
+      nonlocal phase
+      phase = 'parse'
+      return super().parse_from_file(path)
+
+  trt.OnnxParser = Parser
+
   class Native(trt.Builder):
     max_threads = 4
+
+    def __init__(self, logger):
+      nonlocal phase
+      phase = 'entry'
+      super().__init__(logger)
 
     def create_builder_config(self):
       nonlocal phase
       phase = 'config'
+      assert path.stat().st_nlink == 1
+      assert events == ['parser_trim']
       # A dip during parse can recover before either heap snapshot.
       if fault in ('during_parse', 'at_floor'):
         monitor.update(samples=2, host_memavailable_min_bytes=(2 << 30) - 1024 * (fault == 'during_parse'))
@@ -347,8 +373,11 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   trt.Builder = Native
   builder['parse_ok'] = fault != 'parse'
   monkeypatch.setattr(fe, 'require_reserve', reserve)
-  monkeypatch.setattr(fe, 'release_unused', lambda: dict(rss_after_kib=100,
-                      available_before_kib=(2 << 20) - (fault == 'parser_low'), available_after_kib=2 << 20))
+  def release_unused():
+    assert phase == 'parse' and path.stat().st_nlink == 1
+    events.append('parser_trim')
+    return dict(rss_after_kib=100, available_before_kib=(2 << 20) - (fault == 'parser_low'), available_after_kib=2 << 20)
+  monkeypatch.setattr(fe, 'release_unused', release_unused)
   monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=3 << 30))
   monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(monitor))
   path = tmp_path/'fixture.onnx'
@@ -359,7 +388,7 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=builder['vendor'], engine_type=None, trt=trt,
                                       workspace=1 << 30, fe_reference=[object()])
   assert row['state'] == 'failed' and output is None and not row['production_cache_published']
-  if fault.startswith(('parse_', 'plan_')):
+  if fault.startswith(('builder_', 'entry_', 'parse_', 'plan_')):
     plan = tmp_path/'stage/experiment.plan'
     if fault == 'plan_floor':
       assert plan.read_bytes() == b'fixture-plan'
@@ -368,15 +397,20 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       assert not plan.exists() and 'MemoryError' in row['error']
       assert row['failed_phase'] == 'building'
       assert phase == fault.split('_')[0]
+      if fault.startswith(('builder_', 'entry_')):
+        assert builder['parse_model'] is None and 'parser_heap' not in row
+        assert ('network_flags' in builder) is fault.startswith('entry_')
       assert any(isinstance(step, tuple) for step in events) is fault.startswith('plan_')
     assert path.stat().st_nlink == 1
   elif fault in ('none', 'at_floor'):
     assert 'simulated native boundary' in row['error'], row['error']
-    assert events == ['reserve', (1, {'no_cache'}, {'dram': 256 << 20, 'workspace': 256 << 20}, 0)]
+    assert events == ['parser_trim', 'reserve', (1, {'no_cache'}, {'dram': 256 << 20, 'workspace': 256 << 20}, 0)]
     assert row['parser_heap']['rss_after_kib'] > 0
   else:
     assert not any(isinstance(step, tuple) for step in events)
     assert ('parser_heap' in row) == (fault != 'parse')
+    if fault == 'parser_low':
+      assert phase == 'parse' and events == ['parser_trim']
     if fault in ('during_parse', 'lost_sample', 'no_samples'):
       assert row['failed_phase'] == 'building' and 'MemoryError' in row['error']
       assert row['parser_link_released'] and row['build_memory'] == monitor
@@ -418,13 +452,14 @@ def test_transient_cpu_shortfall_stops_before_cuda_import(stage, tmp_path, monke
   assert study.verdict(record)['reason'] == 'RAM_FLOOR'
 
 
-@pytest.mark.parametrize('key', ['parser_before_release_bytes', 'plan_before_write_bytes'])
+@pytest.mark.parametrize('key', ['builder_before_create_bytes', 'parser_before_parse_bytes', 'parser_before_release_bytes', 'plan_before_write_bytes'])
 def test_build_abort_preserves_checkpoint_below_sampler(key, capsys):
   result = proof()
   row = result['trials'][0]
   del row['gpu_replay'], row['memory_after_build']
-  if key == 'parser_before_release_bytes':
-    del row['build_memory']['plan_before_write_bytes']
+  keys = ['builder_before_create_bytes', 'parser_before_parse_bytes', 'parser_before_release_bytes', 'plan_before_write_bytes']
+  for later in keys[keys.index(key)+1:]:
+    del row['build_memory'][later]
   row['build_memory'][key] = (2 << 30) - 1024
   row.update(state='failed', failed_phase='building')
   report = study.verdict(result)

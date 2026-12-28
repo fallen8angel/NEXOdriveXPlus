@@ -88,6 +88,7 @@ def proof():
              validated_outputs={'outputs': dict(shape=[1, 2576], dtype='float16', finite=True)},
              name=study.fe_gelu.TRIAL, parser_heap=mark, strict_fp32=True, fp16_flag=False, optimization_level=1,
              build_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30,
+                               builder_before_create_bytes=3 << 30, parser_before_parse_bytes=3 << 30,
                                parser_before_release_bytes=3 << 30, plan_before_write_bytes=3 << 30),
              load_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30),
              load_checkpoints=dict(plan=3 << 30, deserialized=3 << 30, context=3 << 30),

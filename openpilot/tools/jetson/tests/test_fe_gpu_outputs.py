@@ -150,7 +150,7 @@ def test_pinned_cudart_preserves_wide_addresses_and_stream(monkeypatch):
 @pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached', 'device', 'device_tail', 'device_hidden',
                                    'new_graph', 'stream', 'binding', 'ptr', 'input', 'context', 'registration', 'input_bit',
                                    'missing_h2d', 'missing_d2h', 'device_input_bit', 'partial_d2h', 'late_address',
-                                   'lost_output_byte', 'audit_output_byte'])
+                                   'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot'])
 @pytest.mark.parametrize('stage', ['first', 'raw', 'repeat'])
 def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault):
   # A stale zero is bit-identical to the expected value. Check the final repeat
@@ -229,6 +229,18 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
                            outputs={'outputs': output}, run=invoke, run_without_graph=lambda: invoke(True))
   transfers = InputTransfers(engine, upload, monkeypatch)
   transfers.device_output = device
+  if fault == 'changed_after_snapshot':
+    original = fe.gpu_snapshot
+
+    def late_write(*args):
+      value = original(*args)
+      if len(calls) > 441 and calls[-1] == stage:
+        # A late device write and its host copy agree with each other, but
+        # neither agrees with the result returned at stream completion.
+        data[0, -1] = device[0, -1] = -0.
+      return value
+
+    monkeypatch.setattr(fe, 'gpu_snapshot', late_write)
   monkeypatch.setattr(fe, '_sequence', sequence)
   if fault == 'valid':
     report = fe.gpu_check({}, engine, baseline=baseline)
@@ -255,7 +267,7 @@ def test_pinned_input_audit_requires_independent_dense_fe_arrays(fault):
 
 
 @pytest.mark.parametrize('swap', ['between', 'final', 'last_input', 'last_feed', 'missing_h2d', 'missing_d2h', 'device_input_bit',
-                                  'late_sync', 'lost_output_byte', 'audit_output_byte', 'valid'])
+                                  'late_sync', 'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot', 'valid'])
 def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
   host = np.zeros((1, 2576), np.float16)
   output = SimpleNamespace(host=host, host_ptr=host.ctypes.data, device_ptr=1, nbytes=host.nbytes)
@@ -301,6 +313,16 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
 
   monkeypatch.setattr(fe, '_sequence', sequence)
   transfers = InputTransfers(engine, lambda *_: None, monkeypatch)
+  if swap == 'changed_after_snapshot':
+    original = fe.gpu_snapshot
+
+    def late_write(*args):
+      value = original(*args)
+      if calls == 9001:
+        host.view(np.uint16)[0, -1] = transfers.device_output.view(np.uint16)[0, -1] = 1
+      return value
+
+    monkeypatch.setattr(fe, 'gpu_snapshot', late_write)
   if swap == 'last_feed':
     with pytest.raises(ValueError, match='history'):
       fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep, plan_sha256='f'*64)
@@ -373,3 +395,24 @@ def test_every_fp16_lane_is_checked_for_bit_changes(width):
     with pytest.raises(ValueError, match='pinned input'):
       fe.verify_pinned_inputs(engine, {'img': values})
     bits[-1, index] ^= 0x8000
+
+
+@pytest.mark.parametrize('image', ['img', 'big_img'])
+@pytest.mark.parametrize('layout', ['dense', 'strided', 'odd', 'uint8'])
+def test_packed_input_verification_still_rejects_each_byte_in_the_last_word(monkeypatch, image, layout):
+  from openpilot.tools.jetson.engine_candidates import load_verified_inputs
+  shape = (2, 7 if layout == 'odd' else 8)
+  target = np.empty(shape, dtype=np.float16, order='F' if layout == 'strided' else 'C')
+  source = np.zeros(shape, dtype=np.uint8 if layout == 'uint8' else np.float16)
+  engine = SimpleNamespace(inputs={image: None}, host_input=lambda _: target)
+  assert load_verified_inputs(engine, {image: source}) == [image]
+  copy = np.copyto
+
+  for byte in range(8):
+    def faulty_copy(dst, src, index=byte):
+      copy(dst, src)
+      dst.view(np.uint16).flat[-1 - index // 2] ^= 0x8000 if index % 2 else 1
+
+    monkeypatch.setattr(np, 'copyto', faulty_copy)
+    with pytest.raises(ValueError, match='GPU input transfer'):
+      load_verified_inputs(engine, {image: source})

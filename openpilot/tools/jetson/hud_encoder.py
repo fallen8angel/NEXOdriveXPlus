@@ -183,7 +183,7 @@ def pipeline_class(original, timing):
         # Do not evict bytes already sent to FFmpeg or shift their leases.
         backlog = (not prime and frame['display_mode'] == 'vehicle' and len(self._hud_frames) >= 2
                    and all(item.get('display_mode') == 'vehicle' for item in self._hud_frames)
-                   and self._hud_frames[0].get('capture_mono') is not None
+                   and type(self._hud_frames[0].get('capture_mono')) in (int, float)
                    and time.monotonic() - self._hud_frames[0]['capture_mono'] >= .1)
         if backlog or len(self._hud_frames) + 1 + int(prime) > 4:
           # The output thread drains in order. Skip this new capture before
@@ -236,24 +236,30 @@ def pipeline_class(original, timing):
       mode = frame.get('display_mode')
       expires = frame.get('frame_expires_mono')
       encoded = time.monotonic()
-      timing['encoder_wait_ms'] = (encoded - frame['capture_mono']) * 1000
+      captured = frame['capture_mono']
+      valid_capture = type(captured) in (int, float) and 0 <= captured <= encoded
+      # Only the neutral warning may have no deadline. A corrupt or missing
+      # vehicle lease must never keep the corresponding picture alive.
+      invalid = mode == 'vehicle' and not (valid_capture and type(expires) in (int, float)
+                                         and 0 <= expires <= captured + HUD_INPUT_LEASE_S)
+      timing['encoder_wait_ms'] = (encoded - captured) * 1000 if valid_capture else None
       chunk_size = max(1, self.chunk_size)
       # Keep the FFmpeg timestamp separate from the handoff deadline. A
       # scheduling pause while splitting a picture can spend its last few ms.
       now = encoded
-      if expires is None or encoded < expires:
+      if not invalid and (expires is None or encoded < expires):
         chunks = self._packetize_h264_for_usb(raw, chunk_size)
         if expires is not None:
           now = time.monotonic()
-      expired = expires is not None and not now < expires
-      timing['output_reason'] = 'encoded_vehicle_expired' if expired else frame['reason']
-      if expired:
+      timing['output_reason'] = frame['reason']
+      if invalid or (expires is not None and not now < expires):
+        timing['output_reason'] = 'invalid_vehicle_lease' if invalid else 'encoded_vehicle_expired'
         self.hud_expired_frames += 1
         timing['encoded_expired_frames'] = self.hud_expired_frames
         # Same FIFO picture: age at capture uses the receiver's corrected
         # timestamp (an upper bound with the NCM clock floor), not a fresh read.
-        HUD_TRACE.encoded(expired=True, mode=mode, now=now, lease_remaining_s=expires - now,
-                          source_age_ms=(frame['capture_mono'] - expires + HUD_INPUT_LEASE_S) * 1000,
+        HUD_TRACE.encoded(expired=True, mode=mode, now=now, lease_remaining_s=None if invalid else expires - now,
+                          source_age_ms=None if invalid else (captured - expires + HUD_INPUT_LEASE_S) * 1000,
                           render_ms=frame['render_ms'], wait_ms=timing['encoder_wait_ms'])
         # GOP=1 + repeat-headers: this independent neutral IDR has the same
         # dimensions/orientation and contains no vehicle or camera pixels.
@@ -263,7 +269,7 @@ def pipeline_class(original, timing):
         chunks = self._packetize_h264_for_usb(raw, chunk_size)
       timing['output_mode'] = mode
       # Pair timestamps with the dequeued picture, not the latest capture.
-      timing['output_marks'] = (frame['capture_mono'], encoded)
+      timing['output_marks'] = (captured, encoded) if valid_capture else None
       for index, chunk in enumerate(chunks):
         timing['output_final_chunk'] = index == len(chunks) - 1
         # A slow physical USB write can cross the lease between chunks. Finish

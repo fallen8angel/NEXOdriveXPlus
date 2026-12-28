@@ -470,7 +470,7 @@ def checked_warm(engine, feeds, *, verify):
     values = gpu_snapshot(engine, run)
     if engine.graph_exec is not graph:
       raise ValueError('FE graph changed during a warm inference')
-    verify_device_inputs(engine, feeds, verify)
+    verify_device_inputs(engine, feeds, verify, snapshot=values['outputs'])
     validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
     outputs.append(values['outputs'].tobytes())
     if outputs[-1] != outputs[0]:
@@ -536,19 +536,23 @@ def verify_pinned_inputs(engine, feeds):
       raise ValueError(f'FE pinned input changed during inference: {name}')
 
 
-def verify_device_inputs(engine, feeds, verify):
+def verify_device_inputs(engine, feeds, verify, *, snapshot=None):
   """Read back all FE inputs and the output in one stream synchronization."""
   import numpy as np
   from jetlink.server.backends.trt import cudart
+  # Audit the exact snapshot passed to the comparator. A late write to
+  # both the device and pinned host can otherwise agree with itself.
   verify()
   verify_pinned_inputs(engine, feeds)
+  output = engine.outputs['outputs'].host
+  reply = (snapshot if snapshot is not None else output).tobytes()
+  if snapshot is not None and output.tobytes() != reply:
+    raise ValueError('FE pinned output changed before device readback')
   # The inference stream is synchronized. Invert each host bit before the
   # copy so even a missing byte of D2H cannot preserve the expected value.
   # A partial output copy can leave a finite, apparently correct FP16
   # value (the low byte of the NaN sentinel is zero). Save the original
   # 5,152-byte reply, then independently audit the device output too.
-  output = engine.outputs['outputs'].host
-  reply = output.tobytes()
   for binding in (*engine.inputs.values(), engine.outputs['outputs']):
     bits = binding.host.view(np.uint16)
     np.bitwise_not(bits, out=bits)
@@ -580,7 +584,7 @@ def pinned_replay(engine, *, verify_buffers=None):
     verify()
     load_verified_inputs(engine, feeds)
     value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run, stages)
-    verify_device_inputs(engine, feeds, verify)  # Included in both replay timing budgets.
+    verify_device_inputs(engine, feeds, verify, snapshot=value['outputs'])  # Included in both replay timing budgets.
     checked += 1
     if stages is not None:
       stages.append(time.perf_counter_ns())

@@ -828,9 +828,6 @@ def trim_after_assets(open_renderer, rl=None):
       result = open_renderer(renderer, *args, **kwargs)
     if not measured:
       measured = True
-      loaded = _startup_memory()
-      if initial and loaded:
-        RENDER_TIMING['start_assets'] = (initial, loaded)
       try:
         started = time.monotonic()
         from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
@@ -845,6 +842,18 @@ def trim_after_assets(open_renderer, rl=None):
       except Exception:
         # A missing allocator/measurement must never take the display down.
         pass
+      if rl is not None and kwargs.get('hidden') is True and getattr(sys.modules.get('raylib'), '__version__', None) == '5.5.0.4':
+        # Reuse the first capture target only after the font scratch heap is returned.
+        try:
+          from openpilot.tools.jetson import hud_tpms
+          if hud_tpms.compact(renderer, rl):
+            from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
+            trim_glibc_heap()
+        except Exception:
+          pass  # Unsupported texture, driver or asset. Retain the ordinary renderer.
+      loaded = _startup_memory()
+      if initial and loaded:
+        RENDER_TIMING['start_assets'] = (initial, loaded)
       if 'imports' in _STARTUP:
         _startup_point('ready')
         _STARTUP.update(pid=os.getpid(), **{k: v for k, v in RENDER_TIMING.items()

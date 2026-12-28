@@ -199,7 +199,8 @@ def verdict(result, *, paced=False):
     answer['build_diagnosis'] = detail['category']
   stats = row.get('build_memory')
   if isinstance(stats, dict):
-    steps = (('parser', 'parser_before_release_bytes'), ('plan', 'plan_before_write_bytes'))
+    steps = (('builder', 'builder_before_create_bytes'), ('parse_entry', 'parser_before_parse_bytes'),
+             ('parser', 'parser_before_release_bytes'), ('plan', 'plan_before_write_bytes'))
     answer['build_checkpoints_mib'] = {stage: stats[k] >> 20 for stage, k in steps
                                        if type(stats.get(k)) is int and 0 <= stats[k] <= 16 << 30}
   if low is not None:

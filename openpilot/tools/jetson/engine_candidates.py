@@ -129,8 +129,13 @@ def load_verified_inputs(engine, feeds):
       raise ValueError(f'GPU input dtype changed: {name}')
     np.copyto(target, value)
     # This checks the actual pinned host buffer, not just an upstream tensor.
-    bits = np.dtype(f'u{target.dtype.itemsize}')
-    if not np.array_equal(target.view(bits), value.astype(expected_dtype, copy=False).view(bits)):
+    converted = value.astype(expected_dtype, copy=False)
+    # Compare every bit of dense FP16 images four pixels at a time. This
+    # keeps the FE input mask at 96 KiB instead of 384 KiB per camera.
+    packed = (name in ('img', 'big_img') and target.ndim and target.shape[-1] % 4 == 0
+              and target.flags.c_contiguous and converted.flags.c_contiguous)
+    bits = np.uint64 if packed else np.dtype(f'u{target.dtype.itemsize}')
+    if not np.array_equal(target.view(bits), converted.view(bits)):
       raise ValueError(f'GPU input transfer changed numerical values: {name}')
     if name in ('img', 'big_img'):
       image_inputs.append(name)

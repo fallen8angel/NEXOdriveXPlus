@@ -398,7 +398,10 @@ def _sampled_minimum(stats, required):
   return value if type(value) is int and type(high) is int and 0 <= value <= high <= 16 << 30 else None
 
 
-_BUILD_MARKS = {'parse': 'parser_before_release_bytes', 'fe_plan': 'plan_before_write_bytes'}
+# The pinned Jetlink builder's patch completion precedes Builder creation.
+# Parse start follows network/parser construction and precedes parse_from_file.
+_BUILD_MARKS = {('patch', 1.): 'builder_before_create_bytes', ('parse', 0.): 'parser_before_parse_bytes',
+                ('parse', 1.): 'parser_before_release_bytes', ('fe_plan', 1.): 'plan_before_write_bytes'}
 
 
 def fe_build_minimum(row):
@@ -486,28 +489,32 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           or type(workspace) is not int or workspace < 256 << 20):
         raise ValueError('Missing FE reference or incompatible memory profile')
 
+      expected_marks = iter(_BUILD_MARKS.values())
+
       def guard_build(stage, fraction, _message):
         # The 250 ms sampler can miss these short peaks, particularly when
         # native calls hold the GIL. Keep them separate from periodic samples.
-        if fraction != 1.0 or stage not in _BUILD_MARKS:
+        key = _BUILD_MARKS.get((stage, fraction))
+        if key is None:
           return
-        key = _BUILD_MARKS[stage]
-        if key in low_water:
-          raise MemoryError('Duplicate FE build checkpoint')
+        if type(fraction) not in (float, int) or key in low_water or key != next(expected_marks, None):
+          raise MemoryError('Unexpected FE build checkpoint')
         current = low_water[key] = _host_memory().get('MemAvailable_bytes')
         minimum = _sampled_minimum(low_water, 1)
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
-          raise MemoryError('FE build reserve below 2 GiB or unknown at ' + stage)
+          raise MemoryError('FE build reserve below 2 GiB or unknown at ' + key)
+        if key == _BUILD_MARKS['parse', 1.]:
+          # As in Carrot's Parallax path, return unused parser pages before
+          # configuration allocates more memory. Keep the original candidate.
+          row['parser_cache_advised'] = release_link()
+          row['parser_link_released'] = True
+          row['parser_heap'] = fe_gelu.release_unused()
+          if not fe_heap_reserved(row['parser_heap']):
+            raise MemoryError('FE parser reserve below 2 GiB or unknown')
 
       def parsed():
-        if _BUILD_MARKS['parse'] not in low_water:
+        if _BUILD_MARKS['parse', 1.] not in low_water or row.get('parser_link_released') is not True:
           raise MemoryError('Missing FE parse checkpoint')
-        # Parsing has finished. The original private candidate remains available for integrity checks.
-        row['parser_cache_advised'] = release_link()
-        row['parser_link_released'] = True
-        row['parser_heap'] = fe_gelu.release_unused()
-        if not fe_heap_reserved(row['parser_heap']):
-          raise MemoryError('FE parser reserve below 2 GiB or unknown')
         fe_gelu.require_reserve()
         # Parser memory may already have recovered. A recorded dip or a
         # failed read must still block the expensive native build itself.

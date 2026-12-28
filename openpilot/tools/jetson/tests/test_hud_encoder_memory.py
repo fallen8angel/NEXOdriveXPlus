@@ -198,3 +198,48 @@ def test_reader_prepares_only_neutral_rows_before_first_avi_packet(monkeypatch, 
     monkeypatch.setattr(ImageFont, 'truetype', lambda *a, **kw: pytest.fail('unexpected font reload'))
   if prepared or fail:
     assert len(encoder.waiting_frame(width, height, True, True, offline=False)) == width * height * 4
+
+
+@pytest.mark.parametrize('capture, expiry', [
+  (10., None), (10., True), (10., '10.4'), (10., float('nan')), (10., float('inf')),
+  (10., 10.500001), (None, 10.4), (True, 10.4), (float('nan'), 10.4), (10.2, 10.4),
+])
+def test_invalid_vehicle_lease_uses_neutral_and_next_picture_keeps_its_own_lease(monkeypatch, capture, expiry):
+  sent, events = [], []
+
+  class Encoder:
+    chunk_size = 32
+
+    def check_error(self):
+      pass
+
+    def submit_rgba(self, *args):
+      pass
+
+    def _packetize_h264_for_usb(self, raw, size):
+      assert raw != b'invalid'
+      return [raw]
+
+    def _write_dump(self, *args):
+      pass
+
+    def _record_h264_unit(self, *args):
+      pass
+
+    def _send_h264_chunk(self, raw, *args, **kwargs):
+      sent.append((raw, timing['output_mode'], timing['output_reason']))
+
+  timing = dict(display_mode='vehicle', capture_mono=capture, portrait_upload=True, frame_expires_mono=expiry)
+  monkeypatch.setattr(encoder, 'time', SimpleNamespace(monotonic=lambda: 10.1))
+  monkeypatch.setattr(encoder, 'HUD_TRACE', SimpleNamespace(encoded=lambda **kw: events.append(kw)))
+  pipeline = encoder.pipeline_class(Encoder, timing)()
+  pipeline.submit_rgba(b'bad', 80, 320)
+  timing.update(capture_mono=10.05, frame_expires_mono=10.55)
+  pipeline.submit_rgba(b'next', 80, 320)
+  pipeline._hud_access_unit(b'neutral')
+  pipeline._hud_access_unit(b'invalid')
+  pipeline._hud_access_unit(b'fresh')
+  assert sent == [(b'neutral', 'waiting_data', 'invalid_vehicle_lease'), (b'fresh', 'vehicle', None)]
+  assert pipeline.hud_expired_frames == 1
+  assert events[0]['expired'] and events[0]['lease_remaining_s'] is None and events[0]['source_age_ms'] is None
+  assert not pipeline._hud_frames

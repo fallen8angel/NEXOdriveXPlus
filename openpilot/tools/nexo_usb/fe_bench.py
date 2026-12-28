@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'd855f6fbbe3587e943c3cefe2fa9a638fad78cd567630f8bad87e063a76b6d7b'
+PAYLOAD_SHA = '7fd57f1fd807d2996ee755236a9beeaeeb7db82a4f55c01b578b1de6a00e5b8d'
 
 
 class Stop(RuntimeError):
@@ -680,7 +680,7 @@ def summarize(reply, run, *, paced=False):
     memory_ok = (reserved == len(stages) and reply.get('memory_profile_verified') is True
                  and all(type(reply.get(k)) is int and 2048 <= reply[k] <= 16384
                          for k in ('min_ram_mib', 'build_min_mib', 'load_min_mib', 'postload_ram_mib', 'final_ram_mib'))
-                 and isinstance(build_marks, dict) and set(build_marks) == {'parser', 'plan'}
+                 and isinstance(build_marks, dict) and set(build_marks) == {'builder', 'parse_entry', 'parser', 'plan'}
                  and all(type(v) is int and reply['build_min_mib'] <= v <= 16384 for v in build_marks.values())
                  and 'sampled_build_min_mib' not in reply
                  and isinstance(marks, dict) and set(marks) == {'plan', 'deserialized', 'context'}
@@ -698,7 +698,8 @@ def summarize(reply, run, *, paced=False):
       if key in reply:
         print(title, label(reply[key]))
     if isinstance(build_marks, dict):
-      for key, stage in (('parser', '파서 메모리 반환 전'), ('plan', '플랜 저장 전')):
+      for key, stage in (('builder', '빌더 생성 전'), ('parse_entry', 'ONNX 파싱 시작 전'),
+                         ('parser', '파서 메모리 반환 전'), ('plan', '플랜 저장 전')):
         if type(build_marks.get(key)) is int:
           print(stage, '여유 RAM', build_marks[key], 'MiB')
     if type(reply.get('build_min_mib')) is int:
