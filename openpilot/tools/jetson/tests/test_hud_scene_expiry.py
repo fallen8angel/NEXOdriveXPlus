@@ -61,6 +61,50 @@ class Encoder:
     self.sent.append(raw)
 
 
+@pytest.mark.parametrize('delay', [.007, .030])
+@pytest.mark.parametrize('next_hello', ['b', 'c', None])
+def test_capture_rechecks_receiver_hello_even_inside_scene_cache(scene, delay, next_hello):
+  clock, sm, _ = scene
+  old = dict(packet(99.9, 1), hud_ncm_session='b'*32)
+  atomic_json(snapshot.SNAPSHOT, old)
+  sm.update()
+  assert sm['carState'].vEgo == 1
+
+  @contextmanager
+  def capture():
+    new = packet(100., 2)  # Same Comma producer across a Jetson reconnect.
+    if next_hello:
+      new['hud_ncm_session'] = next_hello*32
+    atomic_json(snapshot.SNAPSHOT, new)
+    clock[0] += delay
+    yield b'vehicle', 320, 80
+
+  with hud.guarded_capture(capture, lambda: hud._vehicle_source)() as (data, _, _):
+    assert (data == b'vehicle') is (next_hello == 'b')
+    if next_hello == 'b':
+      assert hud.RENDER_TIMING['frame_expires_mono'] == old['updated'] + .5
+    else:
+      assert hud.RENDER_TIMING['frame_expires_mono'] is None
+      assert hud.RENDER_TIMING['input_gap']['reason'] == 'receiver_session_changed'
+      assert 'hud_ncm_session' not in hud.RENDER_TIMING['input_gap']['source']
+
+
+@pytest.mark.parametrize('after', [.015, .045, .105])
+def test_scheduled_retry_sees_replacement_without_an_extra_poll(monkeypatch, tmp_path, after):
+  clock = [100.]
+  monkeypatch.setattr(hud.time, 'monotonic', lambda: clock[0])
+  monkeypatch.setattr(snapshot, 'SNAPSHOT', tmp_path / 'hud.json')
+  monkeypatch.setattr(snapshot, '_SNAPSHOT_READER', snapshot.CachedSnapshotReader())
+
+  def sleep(dt):
+    clock[0] += dt
+    if clock[0] >= 100. + after - 1e-8:
+      atomic_json(snapshot.SNAPSHOT, packet(clock[0], 1))
+
+  assert hud.wait_for_snapshot(.12, clock=lambda: clock[0], sleep=sleep, interval=.015)
+  assert clock[0] - 100. == pytest.approx(after)
+
+
 @pytest.mark.parametrize('replacement,age_ms,wait_ms,expired', [
   ('before', 450, 31.89, False), ('during', 450, 31.89, True),
   ('none', 430, 32.21, False), ('none', 450, 30., True),

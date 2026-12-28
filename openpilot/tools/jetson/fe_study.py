@@ -224,6 +224,11 @@ def verdict(result, *, paced=False):
           'samples', 'maximum', 'p95', 'at_least_50_ms')}
   if paced:
     record = row.get('paced')
+    paced_ok = fe.paced_passed(record)
+    if checked:
+      # Independently bind the paced metrics to this CPU reference and plan.
+      answer['replay_sha256'] = fe.paced_binding(cpu['reference'], digests[0], plan)
+      paced_ok = paced_ok and record['replay_sha256'] == answer['replay_sha256']
     if isinstance(record, dict):
       panel = record.get('panel')
       if isinstance(panel, dict):
@@ -241,6 +246,8 @@ def verdict(result, *, paced=False):
           answer[key] = False
       metrics = record.get('outputs')
       answer['paced'] = {k: record[k] for k in ('late', 'max_slot_ns', 'max_gap_ns') if type(record.get(k)) is int}
+      if paced_ok:
+        answer['paced']['replay_sha256'] = record['replay_sha256']
       if isinstance(metrics, dict):
         answer['paced'].update({k: metrics[k] for k in ('frames', 'elements', 'different_values', 'first_difference',
                                  'first_index', 'signed_zeros', 'hidden_differences') if type(metrics.get(k)) is int})
@@ -249,7 +256,7 @@ def verdict(result, *, paced=False):
         error = metrics.get('max_abs_error')
         if type(error) in (int, float) and 0 <= error <= 2 * 65504:
           answer['paced']['max_abs_error'] = error
-    if not fe.paced_passed(record) and (checked or record is not None):
+    if not paced_ok and (checked or record is not None):
       return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if not checked:
     low_observed = any(answer.get(key, 2048) < 2048 for key in ('build_min_mib', 'sampled_build_min_mib', 'load_min_mib',

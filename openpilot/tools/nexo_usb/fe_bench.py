@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'bce69a3401c5fa568d86cfdfd44fba11bb904bc5986b9c45707b1087763100dd'
+PAYLOAD_SHA = '5be3073fa65f59183dc6494a6cbe0ff1533899499f3ea5150d6777352f412089'
 
 
 class Stop(RuntimeError):
@@ -600,17 +600,24 @@ def validate_replay(reply):
     if not exact_counts(row, frames) or 'first_difference' in row:
       raise Stop('합성 출력 비교 증거가 불완전합니다. ' + name)
   clock = reply.get('gpu_candidate_call_ms')
-  if (not isinstance(clock, dict) or type(clock.get('samples')) is not int or clock['samples'] != 148
-      or type(clock.get('at_least_50_ms')) is not int or clock['at_least_50_ms'] != 0
+  if (not isinstance(clock, dict) or type(clock.get('at_least_50_ms')) is not int or clock['at_least_50_ms'] != 0
       or any(type(clock.get(k)) not in (int, float) for k in ('p95', 'maximum'))
       or not 0 < clock['p95'] <= clock['maximum'] < 50):
     raise Stop('GPU 합성 148개 시간 증거가 불완전합니다.')
+  for name in ('candidate_call_ms', 'input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
+    part = reply.get('gpu_' + name)
+    if (not isinstance(part, dict) or type(part.get('samples')) is not int or part['samples'] != 148
+        or any(type(part.get(k)) not in (int, float) or not 0 <= part[k] <= clock[k] for k in ('p95', 'maximum'))
+        or part['p95'] > part['maximum']):
+      raise Stop('GPU 합성 148개 시간 증거가 불완전합니다. ' + name)
 
 
 def validate_paced(reply):
   """Check the standalone terminal's bounded copy of the worker evidence."""
   metrics = reply.get('paced')
   if (not exact_counts(metrics, 9001) or reply.get('physical_hud_verified') is not False
+      or not isinstance(reply.get('replay_sha256'), str) or not re.fullmatch('[a-f0-9]{64}', reply['replay_sha256'])
+      or reply['replay_sha256'] != metrics.get('replay_sha256')
       or reply.get('vehicle_fallback_verified') is not False
       or metrics.get('first_difference', -1) is not None
       or type(metrics.get('late')) is not int or metrics['late'] != 0

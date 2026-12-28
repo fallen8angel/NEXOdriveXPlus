@@ -1,4 +1,5 @@
 """FE 2019 isolated synthetic timing, NCM display and read-only terminal tests."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -213,9 +214,9 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
   base = dict(sha256=fe_study.MODEL_SHA), SimpleNamespace(sha256=fe_study.MODEL_SHA), history, outputs
   if mode == 'nan':
     with pytest.raises(ValueError):
-      fe.paced_replay(base, engine, clock=lambda: now[0], sleep=sleep)
+      fe.paced_replay(base, engine, clock=lambda: now[0], sleep=sleep, plan_sha256='f'*64)
     return
-  report = fe.paced_replay(base, engine, clock=lambda: now[0], sleep=sleep)
+  report = fe.paced_replay(base, engine, clock=lambda: now[0], sleep=sleep, plan_sha256='f'*64)
   assert fe.paced_passed(report) == (mode == 'all')
   if mode == 'signed':
     row = report['outputs']
@@ -224,6 +225,8 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
     assert row['max_abs_error'] == 0
   if mode == 'all':
     assert calls[0] == 9001 and now[0] == 450_012_000_000
+    unframed = {k: v for k, v in history.items() if k != 'frame_hashes'}
+    assert report['replay_sha256'] == fe.paced_binding(unframed, hashlib.sha256(bytes(5152 * 148)).hexdigest(), 'f'*64)
     assert not fe.paced_passed({**report, 'late': False})
     assert not fe.paced_passed({**report, 'outputs': {**report['outputs'], 'frames': 9000}})
   if mode in ('first_preparation', 'clock_reversal'):
@@ -248,7 +251,9 @@ def paced_reply(**changes):
   paced = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=12_000_000,
                max_gap_ns=50_000_000, outputs=dict(frames=9001, elements=9001*2576, different_values=0,
                                                    max_abs_error=0., first_difference=None))
-  result['trials'][0]['paced'] = {**paced, **changes}
+  cpu, row = result['cpu_replay'], result['trials'][0]
+  paced['replay_sha256'] = fe.paced_binding(cpu['reference'], cpu['reference_outputs_sha256'], row['plan_sha256'])
+  row['paced'] = {**paced, **changes}
   return dict(fe_study.verdict(result, paced=True), phase='complete', driving_approved=False,
               production_cache_published=False, model_verified=True, display_only=True, reverse_offroad=True,
               missing=[], min_ram_mib=3000, ram_mib=7000, required_mib=6656, free_mib=5000, required_free_mib=4096)
@@ -409,3 +414,50 @@ def test_vehicle_panel_rate_requires_consistent_intermediate_counts(middle, caps
     assert '10.0 회/초 · 차량 화면 10.0' in text
   else:
     assert '패널 쓰기 속도 미확인' in text and '패널 쓰기 완료' not in text
+
+
+@pytest.mark.parametrize('stage', ['input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'])
+@pytest.mark.parametrize('bad', [None, {'samples': 147, 'p95': 18., 'maximum': 19.},
+                                  {'samples': 148, 'p95': 20.1, 'maximum': 21.},
+                                  {'samples': 148, 'p95': 18., 'maximum': 50.}])
+def test_nested_gpu_timing_rechecked_at_worker_and_terminal(stage, bad, capsys):
+  from openpilot.tools.jetson.tests.test_fe_study import proof
+  data = proof()
+  gpu = data['trials'][0]['gpu_replay']
+  gpu[stage] = bad
+  assert fe.accepted(gpu, require_gpu=True)
+  assert not fe.accepted(gpu, require_timing=True)
+  verdict = fe_study.verdict(data)
+  assert verdict['reason'] == 'GPU_TIMING' and not verdict['synthetic_passed'] and verdict['gpu_bit_exact']
+  reply = paced_reply()
+  reply['gpu_' + stage] = bad
+  with pytest.raises(fe_bench.Stop, match='148개 시간'):
+    fe_bench.summarize(reply, True, paced=True)
+  assert '9,001회 통과' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('foreign', [None, 'f'*64, True])
+def test_9001_rejects_missing_or_foreign_binding(foreign, capsys):
+  reply = paced_reply()
+  reply['paced']['replay_sha256'] = foreign
+  with pytest.raises(fe_bench.Stop, match='장시간'):
+    fe_bench.summarize(reply, True, paced=True)
+  assert '9,001회 통과' not in capsys.readouterr().out
+  assert paced_reply(replay_sha256=foreign).get('reason') == 'GPU_9001'
+
+
+@pytest.mark.parametrize('key', ['run_id', 'inputs_sha256', 'machine', 'interface_sha256', 'plan_sha256', 'outputs_sha256'])
+def test_9001_cannot_be_reused_across_references(key):
+  from openpilot.tools.jetson.tests.test_fe_study import proof
+  result = proof()
+  cpu = result['cpu_replay']
+  ref = cpu['reference'].copy()
+  plan, outputs = result['trials'][0]['plan_sha256'], cpu['reference_outputs_sha256']
+  if key == 'plan_sha256':
+    plan = '1'*64
+  elif key == 'outputs_sha256':
+    outputs = '1'*64
+  else:
+    ref[key] = 'x86_64' if key == 'machine' else '1'*len(ref[key])
+  foreign = fe.paced_binding(ref, outputs, plan)
+  assert paced_reply(replay_sha256=foreign).get('reason') == 'GPU_9001'

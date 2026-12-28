@@ -192,9 +192,17 @@ def pipeline_class(original, timing):
         self._safe_idr = raw  # Keep displaying this waiting frame as usual.
       mode = frame.get('display_mode')
       expires = frame.get('frame_expires_mono')
-      now = time.monotonic()
-      timing['encoder_wait_ms'] = (now - frame['capture_mono']) * 1000
-      expired = expires is not None and now >= expires
+      encoded = time.monotonic()
+      timing['encoder_wait_ms'] = (encoded - frame['capture_mono']) * 1000
+      chunk_size = max(1, self.chunk_size)
+      # Keep the FFmpeg timestamp separate from the handoff deadline. A
+      # scheduling pause while splitting a picture can spend its last few ms.
+      now = encoded
+      if expires is None or encoded < expires:
+        chunks = self._packetize_h264_for_usb(raw, chunk_size)
+        if expires is not None:
+          now = time.monotonic()
+      expired = expires is not None and not now < expires
       timing['output_reason'] = 'encoded_vehicle_expired' if expired else frame['reason']
       if expired:
         self.hud_expired_frames += 1
@@ -209,12 +217,10 @@ def pipeline_class(original, timing):
         raw, mode = self._safe_idr, 'waiting_data'
         if raw is None:
           raise RuntimeError('Missing neutral HUD access unit')
-      chunks = self._packetize_h264_for_usb(raw, max(1, self.chunk_size))
-      self._write_dump(raw)
-      self._record_h264_unit('ffmpeg', raw, chunks)
+        chunks = self._packetize_h264_for_usb(raw, chunk_size)
       timing['output_mode'] = mode
       # Pair timestamps with the dequeued picture, not the latest capture.
-      timing['output_marks'] = (frame['capture_mono'], now)
+      timing['output_marks'] = (frame['capture_mono'], encoded)
       for index, chunk in enumerate(chunks):
         timing['output_final_chunk'] = index == len(chunks) - 1
         # A slow physical USB write can cross the lease between chunks. Finish
@@ -222,6 +228,10 @@ def pipeline_class(original, timing):
         self._send_h264_chunk(chunk, self.chunk_size, source='ffmpeg')
       timing['last_encoded_mode'] = mode
       HUD_TRACE.encoded(expired=False, mode=mode)
+      # Optional file I/O and diagnostics locking must not consume a picture's
+      # lease between the final check and dispatch. Record only what was sent.
+      self._write_dump(raw)
+      self._record_h264_unit('ffmpeg', raw, chunks)
       # No settings between chunks or ahead of a queued picture.
       if self._flush_brightness is not None and not self._closing and not self._hud_frames:
         self._flush_brightness()

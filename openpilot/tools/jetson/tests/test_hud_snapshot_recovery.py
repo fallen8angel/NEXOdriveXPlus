@@ -17,7 +17,7 @@ def test_scene_waits_once_for_fresh_replacement(monkeypatch, return_after, disco
   now = [10.0]
   fresh = {'session': 'new', 'updated': 10.105, 'sent': 10., 'valid': {}, 'alive': {}, 'mono': {}, 'received': {}, 'events': {}}
   monkeypatch.setattr(hud.time, 'monotonic', lambda: now[0])
-  monkeypatch.setattr(hud, 'read_snapshot', lambda: fresh if now[0] - 10 >= return_after else None)
+  monkeypatch.setattr(hud, 'read_snapshot', lambda **kw: fresh if now[0] - 10 >= return_after else None)
   original = hud.wait_for_snapshot
   monkeypatch.setattr(hud, 'wait_for_snapshot', lambda timeout, **opts: original(timeout, clock=lambda: now[0],
                       sleep=lambda s: now.__setitem__(0, now[0] + s), **opts))

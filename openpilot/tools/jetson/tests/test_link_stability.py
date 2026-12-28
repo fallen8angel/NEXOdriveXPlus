@@ -1,7 +1,10 @@
 import json
 import os
+from pathlib import Path
 
-from openpilot.tools.jetson import process, supervisor, hud
+import pytest
+
+from openpilot.tools.jetson import process, supervisor, hud, state
 
 
 class Child:
@@ -59,6 +62,80 @@ def test_missing_input_does_not_hide_a_stalled_encoder(tmp_path, monkeypatch):
   now[0] += 3600
   obj.tick()
   assert len(children) == 1  # No input: no unbounded restart loop.
+
+
+@pytest.mark.parametrize('name', ['hud-stage.json', 'hud-status.json'])
+def test_renderer_atomic_replacement_at_stall_boundary(tmp_path, monkeypatch, name):
+  obj, now, _, children = make_supervisor(tmp_path, monkeypatch)
+  obj.tick()
+  now[0] += 10.5
+  path = tmp_path / name
+  state.atomic_json(path, dict(updated=100., pid=999))
+  original, reads = Path.open, []
+
+  def replace_on_open(file, mode='r', *args, **kwargs):
+    if file == path and mode == 'rb':
+      reads.append(mode)
+      now[0] += .001
+      values = {'stage': 'renderer_start'} if name == 'hud-stage.json' else {'last_panel_send_mono': now[0]}
+      state.atomic_json(path, dict(updated=now[0], pid=children[0].pid, **values))
+    return original(file, mode, *args, **kwargs)
+
+  monkeypatch.setattr(Path, 'open', replace_on_open)
+  report = obj.tick()
+  assert reads == ['rb']
+  assert report['renderer_pid'] == children[0].pid and children[0].poll() is None
+  assert report['failures'] == 0 and report['updated'] == now[0]
+  if name == 'hud-status.json':
+    assert report['last_successful_panel_mono'] == now[0]
+  else:
+    assert report['renderer_stage'] == 'renderer_start' and report['last_successful_panel_mono'] is None
+
+
+@pytest.mark.parametrize('age,pid,valid', [
+  (-.001, 123, False), (0., 123, True), (1.999, 123, True), (2., 123, False),
+  (0., 999, False), (0., 123., False),
+])
+def test_renderer_write_age_is_checked_after_device_scan(tmp_path, monkeypatch, age, pid, valid):
+  obj, now, _, children = make_supervisor(tmp_path, monkeypatch)
+  obj.tick()
+  now[0] = 109.999
+  def scan():
+    now[0] = 110.
+    return True
+  obj.device_ready = scan
+  state.atomic_json(tmp_path / 'hud-status.json', dict(updated=110.-age, pid=pid, last_panel_send_mono=110.-age))
+  report = obj.tick()
+  assert (report['renderer_pid'] == children[0].pid) is valid
+  assert report['last_successful_panel_mono'] == (110.-age if valid else None)
+  assert report['failures'] == int(not valid)
+  assert (children[0].poll() is None) is valid
+
+
+def test_renderer_startup_cap_includes_scan_time(tmp_path, monkeypatch):
+  obj, now, _, children = make_supervisor(tmp_path, monkeypatch)
+  obj.tick()
+  now[0] = 159.999
+  def scan():
+    now[0] = 160.
+    return True
+  obj.device_ready = scan
+  state.atomic_json(tmp_path / 'hud-stage.json', dict(updated=159., pid=children[0].pid, stage='usb_open'))
+  assert obj.tick()['last_error'] == 'panel_output_stalled'
+  assert children[0].poll() is not None
+
+
+@pytest.mark.parametrize('stamp,pid,expected', [
+  (99.999, 123, 'renderer_exited'), (100., 123., 'renderer_exited'),
+  (100., 123, 'usb_open_failed'), (101.001, 123, 'renderer_exited'),
+])
+def test_exit_record_is_bound_to_current_child_lifetime(tmp_path, monkeypatch, stamp, pid, expected):
+  obj, now, _, children = make_supervisor(tmp_path, monkeypatch)
+  obj.tick()
+  now[0] = 101.
+  children[0].returncode = 1
+  state.atomic_json(tmp_path / 'hud-exit.json', dict(updated=stamp, pid=pid, reason='usb_open_failed'))
+  assert obj.tick()['last_error'] == expected
 
 
 def test_repeated_output_failure_stops_after_three_attempts(tmp_path, monkeypatch):
@@ -131,7 +208,7 @@ def test_success_count_requires_a_recovery_and_fresh_writes(tmp_path, monkeypatc
 
 def test_short_snapshot_gap_waits_without_accepting_stale_data(monkeypatch):
   now = [0.]
-  monkeypatch.setattr(hud, 'read_snapshot', lambda: {'fresh': True} if now[0] >= .3 else None)
+  monkeypatch.setattr(hud, 'read_snapshot', lambda *, refresh_after=None: {'fresh': True} if now[0] >= .3 else None)
   assert hud.wait_for_snapshot(clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)) == {'fresh': True}
   assert .3 <= now[0] < .4
 

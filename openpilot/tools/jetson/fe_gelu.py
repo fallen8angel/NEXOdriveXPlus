@@ -648,7 +648,15 @@ def panel_overlap(samples, start, end):
               write_hz=round(writes * 1e9 / elapsed, 3))
 
 
-def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, observe=None):
+def paced_binding(reference, outputs_sha256, plan_sha256):
+  """Tie the long replay to the same model pair, CPU run, input history and private plan."""
+  from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
+  identity = [MODEL_SHA, CANDIDATE, plan_sha256, outputs_sha256,
+              {k: v for k, v in reference.items() if k != 'frame_hashes'}]
+  return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=time.sleep, observe=None):
   """Repeat independent FE cases at fixed deadlines. Never reuse a late slot or hide a dropped frame."""
   import numpy as np
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
@@ -656,6 +664,9 @@ def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, ob
   if contract['sha256'] != MODEL_SHA or spec.sha256 != MODEL_SHA or len(outputs) != 8 + FRAMES:
     raise ValueError('Incomplete FE baseline')
   frames = _verified_frames(evidence)
+  if not _sha(plan_sha256):
+    raise ValueError('Missing FE paced plan identity')
+  digest = hashlib.sha256()
   result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_gap_ns=0)
   previous = None
   panel = []
@@ -687,6 +698,9 @@ def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, ob
     actual = run(feeds)
     expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
     record(result, 'outputs', actual, expected)
+    # Bind all 148 original output frames in order, inside the existing deadline.
+    if count < len(outputs):
+      digest.update(data)
     end = clock()
     count += 1
     result['max_slot_ns'] = max(result['max_slot_ns'], end - slot)
@@ -706,8 +720,10 @@ def paced_replay(baseline, run, *, clock=time.monotonic_ns, sleep=time.sleep, ob
       _sequence(contract, spec, step, original=False)
   except Finished:
     pass
-  if panel and count == PACED_FRAMES:
-    result['panel'] = panel_overlap(panel, start, previous)
+  if count == PACED_FRAMES:
+    result['replay_sha256'] = paced_binding(evidence, digest.hexdigest(), plan_sha256)
+    if panel:
+      result['panel'] = panel_overlap(panel, start, previous)
   return result
 
 
@@ -725,7 +741,7 @@ def paced_passed(result):
   if not isinstance(result, dict) or not isinstance(result.get('outputs'), dict):
     return False
   row = result['outputs']
-  return (result.get('physical_hud_verified') is False and result.get('vehicle_fallback_verified') is False
+  return (_sha(result.get('replay_sha256')) and result.get('physical_hud_verified') is False and result.get('vehicle_fallback_verified') is False
           and type(result.get('late')) is int and result['late'] == 0
           and type(result.get('max_slot_ns')) is int and 0 < result['max_slot_ns'] < PERIOD_NS
           # Completion i is i*period + delay_i with 0 < delay_i <= max_slot.
@@ -775,10 +791,19 @@ def accepted(report, require_timing=False, *, require_gpu=False):
   if not require_timing:
     return True
   clock = report.get('candidate_call_ms')
-  return (isinstance(clock, dict) and type(clock.get('samples')) is int and clock['samples'] == 8 + FRAMES
-          and type(clock.get('at_least_50_ms')) is int and clock['at_least_50_ms'] == 0
-          and all(type(clock.get(k)) in (int, float) for k in ('p95', 'maximum'))
-          and 0 < clock['p95'] <= clock['maximum'] < 50)
+  if (not isinstance(clock, dict) or type(clock.get('at_least_50_ms')) is not int or clock['at_least_50_ms'] != 0
+      or any(type(clock.get(k)) not in (int, float) for k in ('p95', 'maximum'))
+      or not 0 < clock['p95'] <= clock['maximum'] < 50):
+    return False
+  # Each component is contained in its own full call. Its order statistics
+  # cannot exceed those of that same 148-call series. Never add percentiles.
+  for name in ('candidate_call_ms', 'input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
+    part = report.get(name)
+    if (not isinstance(part, dict) or type(part.get('samples')) is not int or part['samples'] != 8 + FRAMES
+        or any(type(part.get(k)) not in (int, float) or not 0 <= part[k] <= clock[k] for k in ('p95', 'maximum'))
+        or part['p95'] > part['maximum']):
+      return False
+  return True
 
 
 def main():

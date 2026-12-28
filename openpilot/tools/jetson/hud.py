@@ -62,21 +62,63 @@ def hud_clock_text(value=None, *, monotonic_now=None):
   return datetime.fromtimestamp(epoch + age, tz=KST).strftime('%H:%M:%S')
 
 
+_FIRST_STAGES = {
+  'render_to_image.get_capture_target': 'target',
+  'render_to_image.draw_to_target': 'draw',
+  'stroked_text_texture_cache.flush': 'text',
+  'render_to_image.get_portrait_upload_target': 'portrait',
+  'render_to_image.gpu_upload_transform': 'rotate',
+  'render_to_image.readback_upload_texture': 'readback',
+}
+
+
+@contextmanager
+def _first_capture(renderer, context, index):
+  """Sample Carrot's own render stages before yielding to the encoder, including expired renders."""
+  renderer.set_profile_enabled(True)
+  start = time.monotonic()
+  try:
+    with context as frame:
+      end = time.monotonic()
+      stages = {_FIRST_STAGES[k]: round(ms, 3) for k, ms in renderer.profile_samples()
+                if k in _FIRST_STAGES and finite(ms) and ms >= 0}
+      if 'draw' in stages:
+        record = dict(index=index, at=end, elapsed_ms=round((end - start) * 1000, 3), stages=stages)
+        _STARTUP['captures'] = [*_STARTUP.get('captures', []), record][-2:]
+      yield frame
+  finally:
+    renderer.set_profile_enabled(False)
+    renderer.clear_profile_samples()
+
+
 def guarded_capture(capture, source_for_frame=None, startup=None):
   last_mode, last_source, last_gap = None, {}, None
+  remaining_profiles = 2
   @contextmanager
   def render(*args, **kwargs):
-    nonlocal last_mode, last_source, last_gap
+    nonlocal last_mode, last_source, last_gap, remaining_profiles
     started = time.monotonic()
     source = read_snapshot() if source_for_frame is None else source_for_frame()
-    with capture(*args, **kwargs) as frame:
+    context = capture(*args, **kwargs)
+    if remaining_profiles and args and _STARTUP.get('ready'):
+      remaining_profiles -= 1
+      renderer = args[0]
+      if (getattr(renderer, 'profile_enabled', None) is False
+          and all(callable(getattr(renderer, name, None)) for name in ('set_profile_enabled', 'profile_samples', 'clear_profile_samples'))
+          and not renderer.profile_samples()):
+        context = _first_capture(renderer, context, 2 - remaining_profiles)
+    with context as frame:
       now = time.monotonic()
       RENDER_TIMING['render_ms'] = (now - started) * 1000
       # Check the input used to start this capture, not a newer snapshot that
       # may have arrived while a slow render was in progress.
       remaining = source['updated'] + .5 - now if source is not None else None
       source_fresh = remaining is not None and 0 < remaining <= .5
-      current = read_snapshot() if source_fresh else None
+      current = None
+      if source_fresh:
+        # The Comma producer can survive a receiver reconnect. Its session
+        # alone cannot validate the old picture against a new NCM HELLO.
+        current = read_snapshot(refresh_after=now) if 'hud_ncm_session' in source else read_snapshot()
       rechecked = False
       if source_fresh and current is None:
         budget = min(.12, min(source['updated'], started) + .5 - time.monotonic())
@@ -89,7 +131,8 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
         HUD_TRACE.event('render_snapshot_recheck', now=now, remaining_s=remaining)
       elapsed = now - started
       RENDER_TIMING['render_expired'] = elapsed >= .5
-      fresh = current is not None and 0 < remaining <= .5 and source.get('session') == current.get('session')
+      changed = current is not None and source.get('hud_ncm_session') != current.get('hud_ncm_session')
+      fresh = current is not None and not changed and 0 < remaining <= .5 and source.get('session') == current.get('session')
       mode = 'vehicle' if fresh and elapsed < .5 else 'waiting_data'
       RENDER_TIMING.update(encode_lease_remaining_s=remaining,
                            portrait_upload=kwargs.get('portrait_upload', False), flip_x=kwargs.get('flip_x', False))
@@ -102,6 +145,7 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
         rx = link.get('last_hud_rx')
         reason = ('tcp_interrupted' if link.get('state') in ('retrying', 'waiting_comma_ncm', 'disabled')
                   else 'render_expired' if elapsed >= .5
+                  else 'receiver_session_changed' if changed
                   else 'receiver_unavailable' if link.get('state') != 'connected' or now - link.get('updated', 0) >= 2
                   else 'snapshot_producer_stalled' if state.get('reason') == 'snapshot_producer_stalled'
                   else 'received_snapshot_expired' if finite(rx) and 0 <= now - rx < .5
@@ -185,7 +229,8 @@ def wait_for_snapshot(timeout=2., clock=time.monotonic, sleep=time.sleep, *, int
     if disconnected is not None and disconnected():
       break
     sleep(max(0., min(interval, deadline - clock())))
-    value = read_snapshot()
+    # A scheduled 15 ms retry must not reuse the 20 ms cached miss.
+    value = read_snapshot(refresh_after=clock())
   return value
 
 
@@ -302,7 +347,7 @@ class RemoteSubMaster:
         HUD_TRACE.event('snapshot_read_recovered' if value else 'snapshot_read_unavailable',
                         wait_s=time.monotonic() - started)
       _scene_snapshot = value
-      _vehicle_source = {k: value[k] for k in ('session', 'sent', 'updated', 'hud_link') if k in value} if value else None
+      _vehicle_source = {k: value[k] for k in ('session', 'sent', 'updated', 'hud_link', 'hud_ncm_session') if k in value} if value else None
     if value is None:
       self.vehicle_lamps = ()
       self.valid = dict.fromkeys(self.services, False)

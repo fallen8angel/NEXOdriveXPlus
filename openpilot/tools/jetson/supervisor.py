@@ -40,7 +40,7 @@ class RendererSupervisor:
     self.error_time = None
     self.error_stage = ''
     self.last_successful_panel = None
-    previous = read_fresh(RUNTIME / 'hud-recovery.json', float('inf'), now=self.clock()) or {}
+    previous = read_fresh(RUNTIME / 'hud-recovery.json', float('inf'), clock=self.clock) or {}
     for key in ('attempts', 'failures', 'successes'):
       value = previous.get(key)
       if type(value) is int and value >= 0:
@@ -69,7 +69,6 @@ class RendererSupervisor:
       self.timed_probes = 0
 
   def tick(self):
-    now = self.clock()
     wanted = self.requested()
     try:
       ready = self.device_ready()
@@ -83,17 +82,22 @@ class RendererSupervisor:
       self.timed_probes = 0
     self.was_wanted, self.was_ready = wanted, ready
     self.waiting_panel = not ready
+    now = self.clock()
     self.input_since = (self.input_since if self.input_since is not None else now) if wanted else None
     stage = {}
     if self.child is not None:
       exited = self.child.poll() is not None
-      stage = read_fresh(RUNTIME / 'hud-stage.json', float('inf'), now=now) or {}
-      if stage.get('pid') != self.child.pid or stage.get('updated', 0) < self.started:
+      # As in Carrot jetlink_status._fresh, time each atomic snapshot after
+      # reading it. A valid replacement during the scan can otherwise look
+      # future-dated and cause a false stall at the 10 s watchdog boundary.
+      stage = read_fresh(RUNTIME / 'hud-stage.json', float('inf'), clock=self.clock) or {}
+      if type(stage.get('pid')) is not int or stage['pid'] != self.child.pid or stage.get('updated', 0) < self.started:
         stage = {}
-      panel = read_fresh(RUNTIME / 'hud-status.json', 2, now=now) or {}
+      panel = read_fresh(RUNTIME / 'hud-status.json', 2, clock=self.clock) or {}
+      now = self.clock()
       stamp = panel.get('last_panel_send_mono')
-      valid = (type(stamp) in (int, float) and self.started <= stamp <= now
-               and panel.get('pid') == self.child.pid and now - stamp < 2)
+      valid = (type(stamp) in (int, float) and self.started <= stamp <= panel['updated'] <= now
+               and type(panel.get('pid')) is int and panel['pid'] == self.child.pid and now - stamp < 2)
       if valid:
         self.last_panel = stamp
         self.last_successful_panel = stamp
@@ -119,8 +123,9 @@ class RendererSupervisor:
       if exited or hung:
         code = self.child.returncode
         failed = hung or code not in (0, 75) or (wanted and code == 0)
-        reason = read_fresh(RUNTIME / 'hud-exit.json', 30, now=now) or {}
-        reason = reason if reason.get('pid') == self.child.pid else {}
+        reason = read_fresh(RUNTIME / 'hud-exit.json', 30, clock=self.clock) or {}
+        reason = reason if (type(reason.get('pid')) is int and reason['pid'] == self.child.pid
+                            and reason['updated'] >= self.started) else {}
         if stop_process(self.child, 'renderer'):
           self.child = None
           if failed:

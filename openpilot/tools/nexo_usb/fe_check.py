@@ -1119,6 +1119,22 @@ def print_renderer_start(trace, identity, observed=None):
   print_services(service_pairs(pair))
   if not observed or 'start_assets' not in observed:
     print_assets(info, trace.get('updated'))
+  captures = info.get('captures')
+  if isinstance(captures, list) and len(captures) <= 2:
+    previous, last = pair[1]['memory'][0], 0
+    for row in captures:
+      row = as_dict(row)
+      n, at, ms = row.get('index'), row.get('at'), row.get('elapsed_ms')
+      stages = as_dict(row.get('stages'))
+      if (type(n) is not int or not last < n <= 2 or not number(at) or not previous <= at <= trace['updated']
+          or not number(ms) or ms > 60000 or not number(stages.get('draw'))):
+        break
+      names = (('target', '화면 버퍼'), ('draw', '그리기'), ('text', '글자 캐시'),
+               ('portrait', '회전 버퍼'), ('rotate', '회전'), ('readback', '픽셀 읽기'))
+      parts = [f'{label} {stages[k]:.2f}' for k, label in names if number(stages.get(k)) and stages[k] <= ms]
+      if stages['draw'] <= ms:
+        print(f'Jetson {at:.4f}초 · 초기 캡처 #{n} {ms:.2f}ms · 인코딩 전 단계(ms) ·', ' / '.join(parts))
+      previous, last = at, n
   print('렌더러 시작 구간 표본입니다. 시스템 가용량 변화의 원인이나 빌드 가능 여부를 확정하지 않습니다.')
 
 

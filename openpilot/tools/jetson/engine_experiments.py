@@ -653,8 +653,10 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('FE GPU replay differs from original CPU or missed the 50 ms call budget')
       if trial.get('paced') is True:
         row['state'] = 'fe_paced'
-        row['paced'] = fe_gelu.paced_replay(fe_reference, replay, observe=fe_gelu.panel_sample)
-        if not fe_gelu.paced_passed(row['paced']):
+        row['paced'] = fe_gelu.paced_replay(fe_reference, replay, plan_sha256=row['plan_sha256'], observe=fe_gelu.panel_sample)
+        gpu = row['gpu_replay']
+        if (not fe_gelu.paced_passed(row['paced']) or
+            row['paced']['replay_sha256'] != fe_gelu.paced_binding(gpu['reference'], gpu['reference_outputs_sha256'], row['plan_sha256'])):
           raise ValueError('FE 9001-slot replay failed')
       row.update(state='fe_replay_passed')
     reference = native_reference

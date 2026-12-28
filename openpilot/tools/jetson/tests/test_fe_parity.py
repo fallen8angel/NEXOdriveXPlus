@@ -24,6 +24,8 @@ def evidence():
                              checked_uint8_to_fp16_images=[],
                              machine='aarch64', intra_op_threads=1, version='1.23.2', run_id='c'*32, interface_sha256='b'*64, inputs_sha256='d'*64),
               machine='aarch64', cuda_graph_captured=True, raw_vs_replay=counts(148), repeat_vs_replay=counts(148),
+              input_hash_ms=dict(samples=148, p95=1., maximum=2.), input_setup_ms=dict(samples=148, p95=1., maximum=3.),
+              engine_sync_ms=dict(samples=148, p95=14., maximum=35.), readback_check_ms=dict(samples=148, p95=2., maximum=5.),
               candidate_call_ms=dict(samples=148, p95=20., maximum=49.9, at_least_50_ms=0))
 
 

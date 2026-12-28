@@ -283,11 +283,11 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
   transfers = InputTransfers(engine, lambda *_: None, monkeypatch)
   if swap == 'last_feed':
     with pytest.raises(ValueError, match='history'):
-      fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep)
+      fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep, plan_sha256='f'*64)
     assert calls == 9000  # Reject the altered input before dispatching the final frame.
     return
   if swap == 'valid':
-    report = fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep)
+    report = fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep, plan_sha256='f'*64)
     assert fe.paced_passed(report) and calls == 9001 and not transfers.pending
     return
   if swap == 'late_sync':
@@ -300,11 +300,11 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
         now += 49_000_000  # 1 ms for the engine plus 49 ms for the readback.
 
     transfers.stream_sync = delayed_sync
-    report = fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep)
+    report = fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep, plan_sha256='f'*64)
     assert not fe.paced_passed(report) and calls == 9001 and report['late'] == 1 and report['max_slot_ns'] == 50_000_000
     return
   with pytest.raises(ValueError, match='pinned'):
-    fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep)
+    fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep, plan_sha256='f'*64)
   assert calls == (0 if swap == 'between' else 9001)
 
 

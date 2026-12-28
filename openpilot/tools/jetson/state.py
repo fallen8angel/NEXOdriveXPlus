@@ -98,11 +98,12 @@ def atomic_json(path, value):
     tmp.unlink(missing_ok=True)
 
 
-def read_fresh(path, age=STALE, now=None, limit=1024 * 1024):
+def read_fresh(path, age=STALE, now=None, limit=1024 * 1024, *, clock=None):
   try:
     with Path(path).open('rb') as f:
       value = decode_json(f.read(limit + 1), limit)
-    now = time.monotonic() if now is None else now
+    if now is None:
+      now = time.monotonic() if clock is None else clock()
     updated = value.get('updated')
     if finite(updated) and 0 <= now - updated < age:
       return value

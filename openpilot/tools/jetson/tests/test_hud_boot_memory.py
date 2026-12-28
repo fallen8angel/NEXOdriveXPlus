@@ -1,5 +1,6 @@
 """Synthetic FE startup evidence only. Never treat cgroup charges as free RAM."""
 import json
+from contextlib import contextmanager
 from types import SimpleNamespace as NS
 
 import pytest
@@ -113,6 +114,64 @@ def test_renderer_start_summary_survives_short_history(monkeypatch, capsys):
   text = capsys.readouterr().out
   assert '31.000~35.000' in text and 'HUD 전체 anon' in text and '64 → 16MiB' in text
   assert '32.000~34.000' in text and '확정하지 않습니다' in text
+
+
+@pytest.mark.parametrize('profile', [False, True])
+def test_capture_stages_bounded_before_encoder_and_do_not_renew_input(monkeypatch, tmp_path, profile, capsys):
+  clock, samples = [35.], []
+  renderer = NS(profile_enabled=profile, profile_samples=lambda: samples, clear_profile_samples=samples.clear,
+                set_profile_enabled=lambda flag: setattr(renderer, 'profile_enabled', flag))
+  info = dict(pid=99, imports=dict(memory=[31., 1, 2, 6500000]), ready=dict(memory=[34., 3, 4, 6100000]))
+  monkeypatch.setattr(hud, '_STARTUP', info)
+  monkeypatch.setattr(hud, 'RENDER_TIMING', {})
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  monkeypatch.setattr(hud, 'time', NS(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: dict(session='a', updated=clock[0]))
+
+  @contextmanager
+  def capture(ui):
+    if ui.profile_enabled:
+      samples.extend([('render_to_image.draw_to_target', 12.25), ('render_to_image.gpu_upload_transform', 3.),
+                      ('unrelated', 2.)])
+    clock[0] += delay
+    yield b'vehicle', 80, 32
+
+  render = hud.guarded_capture(capture)
+  for delay in (.51, .04, .06):
+    with render(renderer) as (pixels, _, _):
+      assert (pixels == b'vehicle') is (delay < .5)
+      clock[0] += .3
+    assert renderer.profile_enabled is profile
+  if profile:
+    assert len(samples) == 9 and 'captures' not in info
+    return
+  assert not samples
+  assert [r['elapsed_ms'] for r in info['captures']] == [510., 40.]
+  assert all(r['stages'] == {'draw': 12.25, 'rotate': 3.} for r in info['captures'])
+  capsys.readouterr()
+  trace = dict(updated=37., startup_memory=info)
+  check.print_renderer_start(trace, ('boot', 1, 99))
+  text = capsys.readouterr().out
+  assert '#1 510.00ms' in text and '#2 40.00ms' in text and '회전 3.00' in text
+  info['captures'][0]['at'] = 38.
+  check.print_renderer_start(trace, ('boot', 1, 99))
+  assert '초기 캡처' not in capsys.readouterr().out
+
+
+def test_capture_exception_restores_profile_state():
+  samples = []
+  renderer = NS(profile_enabled=False, profile_samples=lambda: samples, clear_profile_samples=samples.clear,
+                set_profile_enabled=lambda flag: setattr(renderer, 'profile_enabled', flag))
+
+  @contextmanager
+  def fail():
+    samples.append(('aborted', 1.))
+    raise RuntimeError('capture failed')
+    yield
+
+  with pytest.raises(RuntimeError, match='capture failed'), hud._first_capture(renderer, fail(), 1):
+    pass
+  assert renderer.profile_enabled is False and not samples
 
 
 def test_parked_observation_existing_image_no_helper_upgrade(tmp_path, monkeypatch, capsys):

@@ -255,3 +255,58 @@ def test_explicit_disable_cancels_brightness_and_panel_writes(stream, monkeypatc
     stream.panel.send_h264_chunk(b'disabled')
   stream.panel.flush_hud_brightness()
   assert not stream.writes and stream.panel.brightness == 80
+
+
+@pytest.mark.parametrize('ready,expired', [(10.039, False), (10.04, True), (10.06, True)])
+def test_packetization_cannot_extend_a_queued_picture_lease(stream, monkeypatch, ready, expired):
+  pipe = stream.pipe
+  packetize, send = pipe._packetize_h264_for_usb, pipe._send_h264_chunk
+  sent, recorded, dumped = [], [], []
+
+  def prepare(raw, size):
+    if raw == b'vehicle':
+      stream.clock[0] = ready
+    return packetize(raw, size)
+
+  def transmit(raw, *args, **kwargs):
+    sent.append(raw)
+    send(raw, *args, **kwargs)
+    if len(sent) == 1:
+      # Never switch to a different picture in the middle of an access unit.
+      stream.clock[0] += .01
+
+  monkeypatch.setattr(pipe, '_packetize_h264_for_usb', prepare)
+  monkeypatch.setattr(pipe, '_send_h264_chunk', transmit)
+  monkeypatch.setattr(pipe, '_write_dump', dumped.append)
+  monkeypatch.setattr(pipe, '_record_h264_unit', lambda _, raw, chunks: recorded.append((raw, list(chunks))))
+  stream.submit(10.04)
+  stream.submit(10.5)
+  stream.clock[0] = 10.032
+  pipe._hud_access_unit(b'vehicle')
+  assert hud.RENDER_TIMING['encoder_wait_ms'] == pytest.approx(32.)
+  pipe._hud_access_unit(b'updated')
+  expected = b'neutral' if expired else b'vehicle'
+  assert sent == [expected[:4], expected[4:], b'upda', b'ted']
+  assert recorded == [(expected, sent[:2]), (b'updated', sent[2:])]
+  assert dumped == [expected, b'updated']
+  report = stream.trace.snapshot()
+  assert report['completed_writes'] == 2 and report['vehicle_writes'] == 2 - int(expired)
+  assert report['encoder_expired_count'] == int(expired)
+  if expired:
+    event, = [e for e in report['events'] if e['kind'] == 'encoder_expired']
+    assert event['at_mono'] == ready and event['wait_ms'] == 32.
+    assert event['lease_remaining_s'] == pytest.approx(10.04 - ready)
+
+
+@pytest.mark.parametrize('callback', ['_write_dump', '_record_h264_unit'])
+def test_optional_diagnostics_do_not_delay_the_first_chunk_or_the_completed_write(stream, monkeypatch, callback):
+  stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'initial')
+  stream.clock[0] = 10.1
+  stream.submit(10.14)
+  stream.clock[0] = 10.132
+  monkeypatch.setattr(stream.pipe, callback, lambda *_: stream.clock.__setitem__(0, stream.clock[0] + .06))
+  stream.pipe._hud_access_unit(b'vehicle')
+  assert len(stream.writes) == 4 and stream.writes[-1][2] < 10.14
+  report = stream.trace.snapshot()
+  assert report['panel_gap_count'] == 0 and report['vehicle_writes'] == 2
