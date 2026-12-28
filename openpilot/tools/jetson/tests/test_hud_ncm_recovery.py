@@ -58,6 +58,73 @@ def test_boot_mirror_in_landscape_then_portrait():
   assert mirrored.tobytes() == normal.transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes()
 
 
+@pytest.fixture
+def boot_adapter(monkeypatch):
+  from openpilot.common import usbgpu_bus_lock as bus
+  monkeypatch.setattr(sys, 'path', sys.path.copy())
+  monkeypatch.setattr(bus, 'USBGPU_BUS_LOCK_PATH', 'unused')
+  monkeypatch.setitem(sys.modules, 'boot_display', SimpleNamespace(render=None))
+  monkeypatch.setitem(sys.modules, 'cluster_usb_display', SimpleNamespace(TuringUsbDisplay=object))
+  return boot_display.prepare()
+
+
+@pytest.mark.parametrize('mode', [0, 1])
+def test_boot_adapter_releases_landscape_before_jpeg(boot_adapter, monkeypatch, mode):
+  monkeypatch.setattr(boot_display, 'mirror_mode', lambda: mode)
+  frame = Image.new('RGB', (7, 3))
+  frame.putdata([(i, i * 3, i * 11) for i in range(21)])
+  original = frame if mode else frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+  expected = original.transpose(Image.Transpose.ROTATE_270)
+  portrait = boot_adapter.panel_frame(frame)
+  assert portrait.size == expected.size and portrait.tobytes() == expected.tobytes()
+  with pytest.raises(ValueError):
+    frame.load()
+
+
+def test_boot_adapter_releases_landscape_on_failure(boot_adapter, monkeypatch):
+  def fail():
+    raise OSError('settings unavailable')
+  monkeypatch.setattr(boot_display, 'mirror_mode', fail)
+  frame = Image.new('RGB', (7, 3))
+  with pytest.raises(OSError, match='settings unavailable'):
+    boot_adapter.panel_frame(frame)
+  with pytest.raises(ValueError):
+    frame.load()
+
+
+@pytest.mark.parametrize(('acquired', 'requested'), [(False, True), (True, False), (True, True)])
+def test_boot_trim_only_after_hud_handoff(boot_adapter, monkeypatch, acquired, requested):
+  from openpilot.tools.jetson import nexo_n16_parser_memory
+  events = []
+
+  @contextmanager
+  def owner():
+    yield acquired
+    events.append('unlocked')
+
+  def trim():
+    events.append('trim')
+    raise RuntimeError('allocator unavailable')
+
+  monkeypatch.setattr(boot_display, 'panel_owner', owner)
+  monkeypatch.setattr(boot_display, 'hud_requested', lambda: requested)
+  monkeypatch.setattr(nexo_n16_parser_memory, 'trim_glibc_heap', trim)
+  with boot_adapter.panel_owner() as granted:
+    assert granted is acquired
+    assert not events
+  assert events == ['unlocked'] + (['trim'] if acquired and requested else [])
+
+
+def test_boot_heap_helper_skips_package_inspection():
+  script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
+assert 'importlib.metadata' not in sys.modules
+"""
+  subprocess.run([sys.executable, '-ISB', '-c', script, str(Path(__file__).resolve().parents[4])], check=True, timeout=10)
+
+
 def test_boot_failure_never_resets_usb():
   class Original:
     def _reset_and_reconnect(self):

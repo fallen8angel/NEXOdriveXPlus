@@ -1,5 +1,6 @@
 """DATA-only boot-screen adapter; APP's recovery screen remains untouched."""
 import base64
+from contextlib import contextmanager
 from pathlib import Path
 import signal
 import sys
@@ -28,9 +29,29 @@ def panel_frame(frame, mode=None):
   from PIL import Image
   mode = mirror_mode() if mode is None else mode
   # Mirror in landscape coordinates BEFORE portrait upload, like FFmpeg HUD.
-  if not (mode & 1):
-    frame = frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-  return frame.transpose(Image.Transpose.ROTATE_270)
+  return frame.transpose(Image.Transpose.ROTATE_270 if mode & 1 else Image.Transpose.TRANSVERSE)
+
+
+def _consume_boot_frame(frame):
+  # Vendor main keeps the last landscape frame in a local while the HUD owns
+  # the panel. Only this single-use callback owns it, never panel_frame callers.
+  try:
+    return panel_frame(frame)
+  finally:
+    frame.close()
+
+
+@contextmanager
+def _boot_panel_owner():
+  with panel_owner() as acquired:
+    yield acquired
+  # Never delay the HUD's USB lock or trim on the polling / frame paths.
+  if acquired and hud_requested():
+    try:
+      from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
+      trim_glibc_heap()
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+      pass  # The diagnostic display must work without allocator support.
 
 
 def diagnostic_panel(original):
@@ -69,8 +90,8 @@ def prepare():
   import openpilot.common.usbgpu_bus_lock as bus
   bus.USBGPU_BUS_LOCK_PATH = '/run/carrot-jetlink-display/usb.lock'
   usb.TuringUsbDisplay = diagnostic_panel(usb.TuringUsbDisplay)
-  vendor.hud_requested, vendor.panel_owner = hud_requested, panel_owner
-  vendor.panel_frame = panel_frame
+  vendor.hud_requested, vendor.panel_owner = hud_requested, _boot_panel_owner
+  vendor.panel_frame = _consume_boot_frame
   render = vendor.render
   vendor.render = lambda status, **kw: render(status, root=root, **kw)
   return vendor
