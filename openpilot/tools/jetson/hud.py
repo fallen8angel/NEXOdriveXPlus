@@ -506,9 +506,11 @@ def display_class(original):
   class Display(observed_panel(original, 'vehicle')):
     next_status = 0.
     _stream_brightness = None
+    _sending_picture = False
 
     def start_h264_stream(self, requested_chunk_size=0):
       self._stream_brightness = None
+      self._sending_picture = False
       result = super().start_h264_stream(requested_chunk_size)
       self._stream_brightness = (self.brightness, None)
       return result
@@ -531,12 +533,17 @@ def display_class(original):
       now = time.monotonic()
       if level == self.brightness:
         since = None
-      if not force and self.brightness > 0 and 0 < brightness <= 100 and (since is None or now < since + .1):
+      ordinary = not force and self.brightness > 0 and 0 < brightness <= 100
+      if ordinary and (since is None or now < since + .1 or self._sending_picture):
         self._stream_brightness = (brightness, now if since is None else since)
         return brightness != level
       # Never defer off, wake or forced settings. If no frame drained the
-      # request within one tick, apply the latest poll synchronously.
+      # request within one tick, apply the latest poll between pictures.
       with self._usb_lock:
+        # A picture may have started while the render thread waited for USB.
+        if ordinary and self._sending_picture:
+          self._stream_brightness = (brightness, since)
+          return brightness != level
         changed = super().set_brightness(brightness, force=force)
         self._stream_brightness = (self.brightness, None)
         return changed
@@ -570,6 +577,9 @@ def display_class(original):
         raise SystemExit(0)
       received = value.get('updated') if value else None
       started = time.monotonic()
+      # The vendor lock covers only a single chunk. Mark the whole picture
+      # before taking that lock, through completion of the final USB write.
+      self._sending_picture = True
       try:
         result = super().send_h264_chunk(*args, **kwargs)
       except Exception as error:
@@ -579,6 +589,7 @@ def display_class(original):
       now = time.monotonic()
       if not RENDER_TIMING.get('output_final_chunk', True):
         return result
+      self._sending_picture = False
       HUD_TRACE.panel(now=now, mode=RENDER_TIMING.get('output_mode'), reason=RENDER_TIMING.get('output_reason'),
                       marks=RENDER_TIMING.pop('output_marks', None))
       mode = RENDER_TIMING.get('output_mode', RENDER_TIMING.get('display_mode'))

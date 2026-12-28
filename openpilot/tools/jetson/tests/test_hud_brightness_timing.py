@@ -157,6 +157,55 @@ def test_stalled_stream_applies_latest_poll_with_original_commands(stream):
   assert [cmd for cmd, _, _ in stream.writes] == [10, 14, 121, 121]
 
 
+def test_delayed_poll_cannot_split_picture_even_after_one_tick(stream, monkeypatch):
+  stream.panel.set_brightness(65)
+  stream.submit(10.5)
+  send = stream.pipe._send_h264_chunk
+
+  def interleaved(*args, **kwargs):
+    send(*args, **kwargs)
+    if len(stream.writes) == 1:
+      # Model the render thread polling after the first USB lock was released.
+      stream.clock[0] = 10.11
+      stream.panel.set_brightness(35)
+
+  monkeypatch.setattr(stream.pipe, '_send_h264_chunk', interleaved)
+  stream.pipe._hud_access_unit(b'vehicle')
+  assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 10, 14]
+  assert stream.panel.brightness == 35
+  stream.panel.set_brightness(70)
+  stream.clock[0] += .11
+  stream.panel.set_brightness(40)
+  assert stream.panel.brightness == 40
+
+
+def test_picture_started_while_delayed_poll_waited_for_usb(stream, monkeypatch):
+  panel = stream.panel
+  panel.set_brightness(65)
+  stream.clock[0] += .11
+  lock = panel._usb_lock
+
+  class InterleavedLock:
+    def __enter__(self):
+      # The writer receives the lock first and returns it after chunk one.
+      monkeypatch.setattr(panel, '_usb_lock', lock)
+      hud.RENDER_TIMING['output_final_chunk'] = False
+      panel.send_h264_chunk(b'first', wait_for_ack=False)
+      return lock.__enter__()
+
+    def __exit__(self, *args):
+      return lock.__exit__(*args)
+
+  monkeypatch.setattr(panel, '_usb_lock', InterleavedLock())
+  panel.set_brightness(35)
+  assert panel.brightness == 80
+  hud.RENDER_TIMING['output_final_chunk'] = True
+  panel.send_h264_chunk(b'last', wait_for_ack=False)
+  panel.flush_hud_brightness()
+  assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 10, 14]
+  assert panel.brightness == 35
+
+
 def test_no_pending_commands_survive_stop_or_failed_ack(stream):
   stream.panel.set_brightness(50)
   with pytest.raises(hud.hud_events.PanelFailure):
