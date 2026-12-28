@@ -153,6 +153,8 @@ def verdict(result, *, paced=False):
              and fe.accepted(gpu, require_timing=True))
   answer = dict(synthetic_passed=checked, cpu_passed=fe.accepted(cpu), trt_version_verified=result.get('trt_version') == '10.3.0')
   answer.update(same_outputs=same, memory_profile_verified=bounded, heap=memory, gpu_bit_exact=exact)
+  if type(row.get('parser_cache_advised')) is bool:
+    answer['parser_cache_advised'] = row['parser_cache_advised']
   peak = result.get('cpu_peak_kib')
   if type(peak) is int and 0 < peak <= 16 << 20:
     answer['cpu_peak_kib'] = peak

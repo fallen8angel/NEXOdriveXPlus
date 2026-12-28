@@ -572,8 +572,8 @@ def _startup_memory():
     return None
 
 
-def observe_font(load):
-  """Measure the native renderer's first Korean atlas only. Never change the font."""
+def observe_font(load, rl=None):
+  """Measure and optionally compact only the first native Korean atlas, before any draws."""
   measured = False
 
   def wrapped(*args, **kwargs):
@@ -583,6 +583,15 @@ def observe_font(load):
     before = _startup_memory()
     result = load(*args, **kwargs)
     measured = True
+    if result is not None and rl is not None:
+      started = time.monotonic()
+      try:
+        from openpilot.tools.jetson.hud_font import compact
+        converted = compact(result, rl)
+      except Exception:
+        # The stock raylib image remains usable without desktop GL 4.5.
+        converted = False
+      RENDER_TIMING.update(start_font_r8=int(converted), start_font_copy_ms=round((time.monotonic() - started)*1000, 3))
     after = _startup_memory()
     if result is not None and before and after:
       RENDER_TIMING['start_font'] = (before, after)
@@ -689,7 +698,7 @@ def _main():
       cls = cluster_renderer.ClusterUiRenderer
       cls.open = trim_after_assets(cls.open)
       if callable(getattr(cls, '_load_korean_font', None)):
-        cls._load_korean_font = observe_font(cls._load_korean_font)
+        cls._load_korean_font = observe_font(cls._load_korean_font, getattr(cluster_renderer, 'rl', None))
     import main as cluster
     scan = cluster.find_supported_usb_product
     def require_display(expected):

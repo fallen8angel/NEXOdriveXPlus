@@ -9,18 +9,27 @@ from openpilot.tools.jetson import fe_gelu as fe, model_accuracy
 from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 
-@pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached'])
+@pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached', 'device', 'device_tail', 'device_hidden'])
 @pytest.mark.parametrize('stage', ['first', 'raw', 'repeat'])
 def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault):
   # A stale zero is bit-identical to the expected value. Check the final repeat
   # too, where a later frame cannot reveal a missing host transfer.
   data = np.zeros((1, 2576), np.float16)
+  device = np.zeros_like(data)
   source = np.ones((1, 1), np.float16)
   target = np.empty_like(source)
   groups = ['static'] * 8 + ['recurrent'] * 140
   baseline = (dict(sha256=MODEL_SHA), SimpleNamespace(sha256=MODEL_SHA), {},
               tuple((group, data.tobytes()) for group in groups))
   calls = []
+
+  def upload(dst, src, size, stream):
+    assert (dst, src, size, stream) == (device.ctypes.data, data.ctypes.data, data.nbytes, 7)
+    assert np.isnan(data).all()
+    np.copyto(device, data)
+
+  cuda = SimpleNamespace(memcpy_h2d_async=upload)
+  monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(cudart=cuda))
 
   def sequence(contract, spec, step, *, original):
     assert not original
@@ -34,6 +43,15 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
     failure = fault if current == stage and len(calls) > 441 else 'valid'
     if failure == 'detached':
       return {'outputs': np.zeros_like(data)}
+    # Even a complete D2H transfer must not reuse the previous GPU result.
+    if failure.startswith('device'):
+      if failure == 'device_tail':
+        device[:, :-1] = 0
+      if failure == 'device_hidden':
+        device[:, :1064] = device[:, 1065:] = 0
+      np.copyto(data, device)
+      return {'outputs': data}
+    device.fill(0)
     if failure == 'hidden':
       data[:, :1064] = data[:, 1065:] = 0
     elif failure == 'tail':
@@ -42,8 +60,9 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
       data.fill(0)
     return {'outputs': data}
 
-  engine = SimpleNamespace(inputs={'img': target}, host_input=lambda name: target, graph_exec=object(),
-                           outputs={'outputs': SimpleNamespace(host=data)}, run=invoke, run_without_graph=lambda: invoke(True))
+  output = SimpleNamespace(host=data, host_ptr=data.ctypes.data, device_ptr=device.ctypes.data, nbytes=data.nbytes)
+  engine = SimpleNamespace(inputs={'img': target}, host_input=lambda name: target, graph_exec=object(), stream=7,
+                           outputs={'outputs': output}, run=invoke, run_without_graph=lambda: invoke(True))
   monkeypatch.setattr(fe, '_sequence', sequence)
   if fault == 'valid':
     assert fe.gpu_check({}, engine, baseline=baseline)['bit_exact']

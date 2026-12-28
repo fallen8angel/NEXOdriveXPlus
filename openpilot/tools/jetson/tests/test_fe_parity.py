@@ -285,8 +285,11 @@ def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
     assert not np.signbit(actual['outputs'][0, -1])
     return report
 
+  cuda = SimpleNamespace(memcpy_h2d_async=lambda *_: None)
+  monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(cudart=cuda))
+  output = SimpleNamespace(host=value, host_ptr=value.ctypes.data, device_ptr=1, nbytes=value.nbytes)
   engine = SimpleNamespace(inputs={'img': target}, graph_exec=object(), host_input=lambda name: target, run=enqueue,
-                           outputs={'outputs': SimpleNamespace(host=value)}, run_without_graph=lambda: enqueue(True))
+                           outputs={'outputs': output}, stream=7, run_without_graph=lambda: enqueue(True))
   monkeypatch.setattr(fe, 'compare', check)
   if fault in ('nan', 'shape', 'dtype'):
     with pytest.raises(ValueError):

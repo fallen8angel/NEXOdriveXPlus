@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'fe_ort', 'fe_gelu', 'engine_experiments', 'model_accurac
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '3ff5bd4464c177d4f1c5d217c6329259030e63ee4bb0da2783430d36ae50d5cf'
+PAYLOAD_SHA = 'ef42e9edcc33732d59adc7e250e8535f3fad6eb10060ba776cdb3a690430884f'
 
 
 class Stop(RuntimeError):
@@ -644,6 +644,8 @@ def summarize(reply, run, *, paced=False):
       print('빌드 중 최소 여유 RAM', reply['build_min_mib'], 'MiB')
     elif type(reply.get('sampled_build_min_mib')) is int:
       print('빌드 중 최소 여유 RAM', reply['sampled_build_min_mib'], 'MiB · 일부 표본만 확인')
+    if type(reply.get('parser_cache_advised')) is bool:
+      print('임시 ONNX 페이지 캐시 반환 요청 수락', reply['parser_cache_advised'], '· 실제 회수량은 미확인입니다.')
     if type(reply.get('final_ram_mib')) is int:
       print('엔진 정리 후 여유 RAM', reply['final_ram_mib'], 'MiB')
     if 'reason' not in reply and not memory_ok:

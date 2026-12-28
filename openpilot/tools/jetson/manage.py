@@ -1593,6 +1593,9 @@ def performance_sample(units, root, interval=.35):
       for key in ('start_assets', 'start_font'):
         if _startup_pair(panel.get(key), stamp):
           hud[key] = panel[key]
+      converted, elapsed = panel.get('start_font_r8'), panel.get('start_font_copy_ms')
+      if type(converted) is int and converted in (0, 1) and type(elapsed) in (int, float) and 0 <= elapsed < 60000:
+        hud.update(start_font_r8=converted, start_font_copy_ms=elapsed)
       for key in ('start_trim_before_kb', 'start_trim_after_kb', 'start_trim_return', 'start_trim_ms'):
         value = panel.get(key)
         if type(value) in (int, float) and 0 <= value <= 16 << 20:

@@ -322,11 +322,19 @@ def require_reserve():
   raise MemoryError('FE experiment requires 2 GiB available host memory')
 
 
+def reset_gpu_output(engine):
+  # FE bindings are checked before warmup. A full D2H copy can still carry a
+  # stale result if the device failed to rewrite any output. Queue the same
+  # sentinel before graph launch or raw enqueue on Jetlink's synchronized stream.
+  from jetlink.server.backends.trt import cudart
+  output = engine.outputs['outputs']
+  output.host.fill(float('nan'))
+  cudart.memcpy_h2d_async(output.device_ptr, output.host_ptr, output.nbytes, engine.stream)
+  return output.host
+
+
 def gpu_snapshot(engine, runner):
-  # Jetlink reuses its pinned output even across identical raw/repeat calls.
-  # An incomplete host transfer must fail record()'s finite-value check.
-  host = engine.outputs['outputs'].host
-  host.fill(float('nan'))
+  host = reset_gpu_output(engine)
   values = runner()
   if not isinstance(values, dict) or set(values) != {'outputs'} or values['outputs'] is not host:
     raise ValueError('FE replay lost the pinned output binding')

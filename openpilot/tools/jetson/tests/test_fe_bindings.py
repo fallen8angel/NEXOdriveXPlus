@@ -1,6 +1,7 @@
 """FE pre-enqueue validation with simulated TensorRT metadata and CUDA statuses."""
 from contextlib import nullcontext
 import hashlib
+import sys
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -35,7 +36,7 @@ def fe_engine():
   'valid', 'vectorized', 'padded', 'nonlinear', 'host_location', 'wrong_address', 'aliased_device',
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype',
-  'stale_warmup', 'stale_sample', 'stale_final',
+  'stale_warmup', 'stale_sample', 'stale_final', 'failed_reset',
 ])
 def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, fault):
   engine, trt = fe_engine()
@@ -73,6 +74,14 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     native.get_tensor_mode = lambda n: 'in'
 
   calls = []
+
+  def upload(dst, src, size, stream):
+    assert (dst, src, size, stream) == (items['outputs'].device_ptr, items['outputs'].host_ptr, 5152, 7)
+    if fault == 'failed_reset':
+      raise RuntimeError('simulated sentinel transfer failure')
+
+  engine.stream = 7
+  monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', NS(cudart=NS(memcpy_h2d_async=upload)))
 
   def warm():
     calls.append('warm')
@@ -122,6 +131,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert row['failed_phase'] == ('building' if fault == 'low_before' else 'loading')
     assert calls == [] and 'MemoryError' in row['error']
     assert monitor['samples'] == (1 if fault == 'low_before' else 3)
+  elif fault == 'failed_reset':
+    assert calls == ['close'] and 'sentinel transfer failure' in row['error']
   elif fault.startswith('stale_'):
     assert row['failed_phase'] == 'synthetic_inference' and 'finite' in row['error']
     assert calls.count('run') == {'stale_warmup': 1, 'stale_sample': 5, 'stale_final': 6}[fault]

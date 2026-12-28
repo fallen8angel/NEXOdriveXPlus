@@ -133,10 +133,26 @@ def checked_parser_input(trial):
 
   def release_link():
     nonlocal linked
-    if linked is None or not linked.samefile(trial['onnx']) or linked.stat().st_nlink != 2:
+    if linked is None:
       raise ValueError('Expected one private FE parser link')
-    linked.unlink()
-    linked = None
+    # As in Carrot's Parallax builder, hint only after parser success. Hold
+    # the verified private export by descriptor, never reopen the live model.
+    import stat
+    with open(linked, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+      fd = stream.fileno()
+      info = os.fstat(fd)
+      if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 2
+          or not os.path.samestat(info, os.lstat(trial['onnx']))):
+        raise ValueError('Expected one private FE parser link')
+      linked.unlink()
+      linked = None
+      if os.fstat(fd).st_nlink != 1:
+        raise ValueError('Unexpected FE parser link count')
+      try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        return True  # Advice accepted, not evidence of released RAM.
+      except (AttributeError, OSError):
+        return False
 
   def copy_checked(source, destination):
     nonlocal linked
@@ -399,7 +415,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
 
       def parsed():
         # Parsing has finished. The original private candidate remains available for integrity checks.
-        release_link()
+        row['parser_cache_advised'] = release_link()
         row['parser_link_released'] = True
         row['parser_heap'] = fe_gelu.release_unused()
         if not fe_heap_reserved(row['parser_heap']):
@@ -469,7 +485,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     def prepare(index):
       if trial['name'] == fe_gelu.TRIAL:
         # The timed benchmark checks finiteness after each synchronized run.
-        engine.outputs['outputs'].host.fill(float('nan'))
+        fe_gelu.reset_gpu_output(engine)
       for name, value in feeds.items():
         np.copyto(engine.host_input(name), value)
     prepare(0)

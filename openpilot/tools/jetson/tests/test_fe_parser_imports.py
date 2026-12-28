@@ -7,13 +7,13 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize('case', ['ok', 'abort', 'altered', 'bad_patch', 'preloaded'])
+@pytest.mark.parametrize('case', ['ok', 'abort', 'altered', 'bad_patch', 'preloaded', 'no_advice', 'extra_link'])
 def test_parser_module_lifetime(case, tmp_path):
   vendor = Path(os.environ.get('CARROT_JETSON', '/missing')) / 'third_party/jetlink'
   if not (vendor/'jetlink/onnx_patch.py').is_file():
     pytest.skip('pinned Jetlink source unavailable')
   script = """
-import hashlib, sys
+import hashlib, os, sys
 from pathlib import Path
 case, vendor, root = sys.argv[1:]
 sys.path.insert(0, vendor)
@@ -24,6 +24,15 @@ model, link = root/'source.onnx', root/'parser.onnx'
 model.write_bytes(b'simulated verified export')
 fe_gelu.CANDIDATE = hashlib.sha256(model.read_bytes()).hexdigest()
 trial = dict(name=fe_gelu.TRIAL, sha256=fe_gelu.CANDIDATE, onnx=str(model))
+advised = []
+def advise(fd, offset, length, hint):
+  assert (offset, length, hint) == (0, 0, os.POSIX_FADV_DONTNEED)
+  assert not link.exists() and os.path.samestat(os.fstat(fd), model.stat()) and model.stat().st_nlink == 1
+  advised.append(True)
+  if case == 'no_advice':
+    raise OSError('advisory hint unavailable')
+os.posix_fadvise = advise
+os.POSIX_FADV_DONTNEED = 4
 if case == 'bad_patch':
   onnx_inputs.PINNED_PATCH_SHA256 = '0'*64
 if case == 'altered':
@@ -41,13 +50,16 @@ try:
     assert case != 'altered' and link.samefile(model)
     if case == 'abort':
       raise RuntimeError('simulated parser error')
-    cleanup()
+    if case == 'extra_link':
+      os.link(model, root/'extra')
+    assert cleanup() is (case != 'no_advice')
     assert not link.exists()
 except ValueError as error:
-  assert case in ('bad_patch', 'altered'), error
-  assert not link.exists()
+  assert case in ('bad_patch', 'altered', 'extra_link'), error
+  assert link.exists() == (case == 'extra_link')
 except RuntimeError as error:
   assert case == 'abort' and str(error) == 'simulated parser error'
+assert len(advised) == int(case in ('ok', 'preloaded', 'no_advice'))
 if case == 'preloaded':
   assert existing.patch_file is old
 else:

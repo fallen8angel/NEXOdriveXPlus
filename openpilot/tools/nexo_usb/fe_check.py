@@ -791,6 +791,10 @@ def memory_detail(reply):
   pipeline = as_dict(perf.get('hud_pipeline'))
   for key, label in (('start_assets', '렌더러 초기화'), ('start_font', '한글 글꼴 로드')):
     startup_detail(pipeline.get(key), perf.get('sample_monotonic'), label)
+  converted, ms = pipeline.get('start_font_r8'), pipeline.get('start_font_copy_ms')
+  if type(converted) is int and converted in (0, 1) and number(ms) and ms < 60000:
+    mode = 'R8 전환 · 텍스처 64 → 32MiB' if converted else '기존 형식 유지'
+    print(f'한글 글꼴 {mode} · 초기 처리 {ms:.2f}ms · 실제 여유 RAM은 별도 측정합니다.')
   before, after, ms = (pipeline.get(k) for k in ('start_trim_before_kb', 'start_trim_after_kb', 'start_trim_ms'))
   if all(type(v) is int and 0 < v <= 16 << 20 for v in (before, after)) and number(ms) and ms < 60000:
     print(f'렌더러 시작 시 힙 정리 전후 RSS {before/1024:.1f} → {after/1024:.1f} MiB · {ms:.2f}ms')
