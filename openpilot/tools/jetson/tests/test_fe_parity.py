@@ -24,7 +24,7 @@ def evidence():
                              checked_uint8_to_fp16_images=[],
                              machine='aarch64', intra_op_threads=1, version='1.23.2', run_id='c'*32, inputs_sha256='d'*64,
                              interface_sha256='b5e7f8e89b548b3446d4840ad1fbac1d882293558d6c20aca4963079c751c8c9'),
-              machine='aarch64', cuda_graph_captured=True, raw_vs_replay=counts(148), repeat_vs_replay=counts(148),
+              machine='aarch64', cuda_graph_captured=True, io_readbacks=444, raw_vs_replay=counts(148), repeat_vs_replay=counts(148),
               input_hash_ms=dict(samples=148, p95=1., maximum=2.), input_setup_ms=dict(samples=148, p95=1., maximum=3.),
               engine_sync_ms=dict(samples=148, p95=14., maximum=35.), readback_check_ms=dict(samples=148, p95=2., maximum=5.),
               candidate_call_ms=dict(samples=148, p95=20., maximum=49.9, at_least_50_ms=0))
@@ -137,7 +137,7 @@ def test_only_real_writes_count_and_restarts_invalidate_rate(capsys):
   trace = HudPipelineTrace()
   def sample(t, pid):
     pipeline = dict(trace=trace.snapshot(now=t), renderer_running=True, renderer_pid=pid)
-    return t, t, 25., dict(updated=t, state='connected', pid=10, peer=dict(hud_pipeline=pipeline))
+    return t, t, 25., dict(updated=t, state='connected', pid=10, peer=dict(jetson_boot_id='boot', host_pid=6, hud_pipeline=pipeline))
   trace.panel(now=1., mode='vehicle')
   first = sample(1., 41)
   trace.panel(now=1.05, mode='waiting_data')
@@ -282,6 +282,7 @@ def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
     calls.append(name)
     value.fill(0)
     value[0, -1] = -0. if name == fault else np.nan if name == 'raw' and fault == 'nan' else 0.
+    np.copyto(transfers.device_output, value)
     return {'outputs': value}
 
   def check(path, run, *, audit):

@@ -88,3 +88,68 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
     assert r.events[:len(order)] == order
     engine.close()
   assert all(raw.closed for raw in mappings) and not r.live
+
+
+@pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
+                                    'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure'))
+def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # noqa: F811
+  from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor, trt_observation
+  from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
+
+  r = runtime
+  verified, attrs = fe_engine()
+  native = verified.engine
+  trt = r.vendor.trt
+  trt.TensorIOMode = attrs.TensorIOMode
+  trt.float16 = attrs.float16
+  r.vendor.TRT_TO_NP[attrs.float16] = r.vendor.np.float16
+  native.create_execution_context = trt.Runtime(None).deserialize_cuda_engine(b'').create_execution_context
+  trt.Runtime = lambda logger: SimpleNamespace(deserialize_cuda_engine=lambda data: native)
+  plan = hashlib.sha256(r.plan.read_bytes()).hexdigest()
+  spec = SimpleNamespace(input_shapes={k: b.shape for k, b in verified.inputs.items()}, output_shapes={'outputs': (1, 2576)})
+  buffers = 2 * sum(b.nbytes for b in verified.bindings.values())
+  context = 128 << 20
+  floor = supervisor.RUNTIME_FLOOR
+  native.device_memory_size_v2 = context
+  if fault == 'negative':
+    native.device_memory_size_v2 = -1
+  elif fault == 'boolean':
+    native.device_memory_size_v2 = True
+  elif fault == 'missing':
+    del native.device_memory_size_v2
+  elif fault == 'duplicate':
+    native.get_tensor_name = lambda i: 'img'
+  elif fault == 'oversize':
+    native.get_tensor_shape = lambda n: (1, 1 << 22)
+  elif fault == 'dtype':
+    native.get_tensor_dtype = lambda n: 'HALF'
+  elif fault == 'direction':
+    native.get_tensor_mode = lambda n: 'in'
+
+  def available():
+    if 'context' not in r.events:
+      return None if fault == 'lost_sample' else floor + buffers + context - int(fault == 'low_context')
+    if fault == 'low_buffers' or (fault == 'stream_pressure' and 'stream_create' in r.events):
+      return floor + buffers - 1
+    if fault == 'late_pressure' and 'malloc' in r.events:
+      return floor
+    return floor + buffers
+
+  monkeypatch.setattr(supervisor, 'available', available)
+  checked = trt_observation.engine_class(r.vendor, fe_spec=spec)
+  if fault == 'ok':
+    engine = checked(r.plan, expected_plan_sha256=plan)
+    assert r.events.count('bind') == 7
+    engine.close()
+  else:
+    with pytest.raises((MemoryError, ValueError)):
+      checked(r.plan, expected_plan_sha256=plan)
+    if fault == 'late_pressure':
+      assert r.events.count('malloc') == 1 and 'host_alloc' not in r.events
+    elif fault == 'stream_pressure':
+      assert r.events == ['context', 'stream_create', 'stream_destroy']
+    elif fault == 'low_buffers':
+      assert r.events == ['context']
+    else:
+      assert not r.events
+  assert not r.live

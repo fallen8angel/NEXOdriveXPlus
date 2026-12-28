@@ -527,26 +527,37 @@ def verify_pinned_inputs(engine, feeds):
   import numpy as np
   for name, value in feeds.items():
     host = engine.inputs[name].host
-    if (host.dtype != np.float16 or value.dtype != np.float16 or not host.flags.c_contiguous
-        or np.shares_memory(host, value) or not np.array_equal(host.view(np.uint16), value.view(np.uint16))):
+    # Group four FP16 values where possible. This compares every bit while
+    # reducing NumPy's temporary comparison mask for each image by 75%.
+    word = np.uint64 if host.ndim and host.shape[-1] % 4 == 0 else np.uint16
+    if (host.dtype != np.float16 or value.dtype != np.float16 or host.shape != value.shape
+        or not host.flags.c_contiguous or not value.flags.c_contiguous
+        or np.shares_memory(host, value) or not np.array_equal(host.view(word), value.view(word))):
       raise ValueError(f'FE pinned input changed during inference: {name}')
 
 
 def verify_device_inputs(engine, feeds, verify):
-  """Adapt N16 device readback to all FE inputs with one synchronization and no new image buffers."""
+  """Read back all FE inputs and the output in one stream synchronization."""
   import numpy as np
   from jetlink.server.backends.trt import cudart
   verify()
   verify_pinned_inputs(engine, feeds)
   # The inference stream is synchronized. Invert each host bit before the
   # copy so even a missing byte of D2H cannot preserve the expected value.
-  for binding in engine.inputs.values():
+  # A partial output copy can leave a finite, apparently correct FP16
+  # value (the low byte of the NaN sentinel is zero). Save the original
+  # 5,152-byte reply, then independently audit the device output too.
+  output = engine.outputs['outputs'].host
+  reply = output.tobytes()
+  for binding in (*engine.inputs.values(), engine.outputs['outputs']):
     bits = binding.host.view(np.uint16)
     np.bitwise_not(bits, out=bits)
     cudart.memcpy_d2h_async(binding.host_ptr, binding.device_ptr, binding.nbytes, engine.stream)
   cudart.stream_sync(engine.stream)
   verify()
   verify_pinned_inputs(engine, feeds)
+  if output.tobytes() != reply:
+    raise ValueError('FE pinned output differs from device readback')
 
 
 def pinned_replay(engine, *, verify_buffers=None):
@@ -555,6 +566,7 @@ def pinned_replay(engine, *, verify_buffers=None):
   if verify_buffers is None:
     verify_buffers = binding_guard(engine)
   graph = engine.graph_exec
+  checked = 0
 
   def verify():
     if engine.graph_exec is not graph:
@@ -562,16 +574,19 @@ def pinned_replay(engine, *, verify_buffers=None):
     verify_buffers()
 
   def run(feeds, *, raw=False, stages=None):
+    nonlocal checked
     if stages is not None:
       stages.append(time.perf_counter_ns())
     verify()
     load_verified_inputs(engine, feeds)
     value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run, stages)
     verify_device_inputs(engine, feeds, verify)  # Included in both replay timing budgets.
+    checked += 1
     if stages is not None:
       stages.append(time.perf_counter_ns())
     return value
 
+  run.io_readbacks = lambda: checked
   return run, verify
 
 
@@ -579,6 +594,7 @@ def gpu_check(trial, engine, *, baseline=None, replay=None):
   import numpy as np
   run = replay if replay is not None else pinned_replay(engine)[0]
   timings = []
+  before = run.io_readbacks()
 
   def measured(feeds):
     # Jetlink's synchronized run includes the engine's own transfers. Do
@@ -598,6 +614,7 @@ def gpu_check(trial, engine, *, baseline=None, replay=None):
       record(report, group, run(feeds, raw=raw), actual)
 
   report = compare(baseline, measured, audit=audit)
+  report['io_readbacks'] = run.io_readbacks() - before
   for name, samples in zip(('input_setup_ms', 'engine_sync_ms', 'readback_check_ms'),
                            np.diff(np.asarray(timings, dtype=np.int64), axis=1).T / 1e6, strict=True):
     report[name] = dict(samples=len(samples), maximum=float(samples.max()), p95=float(np.percentile(samples, 95)))
@@ -720,6 +737,10 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
       raise Finished
     return actual['outputs']
 
+  # Only the pinned GPU runner can supply the device audit count. A plain
+  # CPU callable can exercise the schedule but cannot prove GPU execution.
+  readbacks = getattr(run, 'io_readbacks', lambda: 0)
+  before = readbacks()
   # Include first-frame input generation in the same 50 ms budget as subsequent slots.
   start = clock()
   try:
@@ -728,6 +749,7 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
       _sequence(contract, spec, step, original=False)
   except Finished:
     pass
+  result['io_readbacks'] = readbacks() - before
   if count == PACED_FRAMES:
     result['replay_sha256'] = paced_binding(evidence, digest.hexdigest(), plan_sha256)
     if panel:
@@ -750,6 +772,7 @@ def paced_passed(result):
     return False
   row = result['outputs']
   return (_sha(result.get('replay_sha256')) and result.get('physical_hud_verified') is False and result.get('vehicle_fallback_verified') is False
+          and type(result.get('io_readbacks')) is int and result['io_readbacks'] == PACED_FRAMES
           and type(result.get('late')) is int and result['late'] == 0
           and type(result.get('max_slot_ns')) is int and 0 < result['max_slot_ns'] < PERIOD_NS
           # Completion i is i*period + delay_i with 0 < delay_i <= max_slot.
@@ -762,7 +785,7 @@ def paced_passed(result):
 def cpu_only(report, machine):
   return (accepted(report) and report.get('machine') == machine
           and isinstance(report['reference'].get('run_id'), str) and re.fullmatch('[a-f0-9]{32}', report['reference']['run_id']) is not None
-          and not any(key in report for key in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay', 'replay_sha256',
+          and not any(key in report for key in ('io_readbacks', 'cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay', 'replay_sha256',
                                                 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms')))
 
 
@@ -793,6 +816,8 @@ def accepted(report, require_timing=False, *, require_gpu=False):
   groups = {'static': 8, 'recurrent': FRAMES}
   if require_timing or require_gpu:
     if report.get('machine') != 'aarch64' or type(report.get('cuda_graph_captured')) is not bool:
+      return False
+    if type(report.get('io_readbacks')) is not int or report['io_readbacks'] != 3 * (8 + FRAMES):
       return False
     groups.update(raw_vs_replay=8 + FRAMES, repeat_vs_replay=8 + FRAMES)
   if not all(_exact_row(report.get(name), count) for name, count in groups.items()):

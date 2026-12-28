@@ -237,3 +237,24 @@ def test_suspended_system_and_ambiguous_boundary(monkeypatch, capsys):
                                    hud_start_s={'renderer': [29.995, 30.005], 'encoder': [False, .1]}))
   text = capsys.readouterr().out
   assert '경계 미확인' in text and '인코더 시작 시각 미확인' in text
+
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_import_garbage_released_before_first_hidden_gl_window_only(monkeypatch, failure):
+  import gc
+  from openpilot.tools.jetson import nexo_n16_parser_memory as allocator
+  calls = []
+
+  def trim():
+    calls.append('trim')
+    if failure:
+      raise OSError
+
+  monkeypatch.setattr(gc, 'collect', lambda: calls.append('collect'))
+  monkeypatch.setattr(allocator, 'trim_glibc_heap', trim)
+  monkeypatch.setattr(hud, 'RENDER_TIMING', {})
+  rl = NS(init_window=lambda *args: calls.append('open'))
+  start = hud.trim_after_assets(lambda obj, hidden: rl.init_window(1920, 480, 'HUD'), rl)
+  for _ in range(2):
+    start(NS(width=1920, height=480), hidden=True)
+  assert calls == ['collect', 'trim', 'open', 'trim', 'open']

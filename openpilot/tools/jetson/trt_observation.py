@@ -27,6 +27,7 @@ SOFTWARE.
 from contextlib import ExitStack
 import hashlib
 import logging
+import math
 import mmap
 import os
 from pathlib import Path
@@ -75,7 +76,41 @@ def _load_fe_plan(runtime, path, expected, on_fe_load=None):
     return engine
 
 
-def engine_class(vendor, *, checked_graph_release=False):
+def _reserve_fe_load(pending):
+  """Orin shares RAM. Count the remaining device and pinned-host allocations separately."""
+  from openpilot.tools.jetson.nexo_n16_candidate_supervisor import RUNTIME_FLOOR, available
+  free = available()
+  if type(free) is not int or not RUNTIME_FLOOR + pending <= free <= 16 << 30:
+    raise MemoryError('FE load would exhaust the 2 GiB reserve or available RAM is unknown')
+
+
+def _fe_load_layout(native, trt, spec):
+  """Use the independently checked Jetlink ModelSpec before allocating a context or buffers."""
+  shapes = {**spec.input_shapes, **spec.output_shapes}
+  if len(spec.input_shapes) != 6 or len(spec.output_shapes) != 1 or len(shapes) != 7 or native.num_io_tensors != 7:
+    raise ValueError('Unexpected FE load tensor count')
+  layout = {}
+  for i in range(7):
+    name = native.get_tensor_name(i)
+    if name in layout or name not in shapes:
+      raise ValueError('Unexpected FE load tensor name')
+    shape = tuple(native.get_tensor_shape(name))
+    mode = trt.TensorIOMode.INPUT if name in spec.input_shapes else trt.TensorIOMode.OUTPUT
+    if (not shape or any(type(d) is not int or d <= 0 for d in shape) or shape != tuple(shapes[name])
+        or native.get_tensor_dtype(name) != trt.float16 or native.get_tensor_mode(name) != mode):
+      raise ValueError('Unexpected FE load tensor layout')
+    layout[name] = shape
+  # TensorRT 10.3 reports the context device allocation. This is only a
+  # lower bound. Keep the synchronous, periodic and final checks as well.
+  context = getattr(native, 'device_memory_size_v2', None)
+  if type(context) is not int or context < 0:
+    raise ValueError('Unknown FE execution context size')
+  buffers = sum(2 * math.prod(shape) * 2 for shape in layout.values())  # FP16, two copies
+  _reserve_fe_load(context + buffers)
+  return layout, buffers
+
+
+def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
   """Adapt the isolated loader and cleanup; refuse an unknown engine or TensorRT ABI."""
   if (vendor.trt.__version__ != '10.3.0'
       or hashlib.sha256(Path(vendor.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest() != ENGINE_SHA):
@@ -101,6 +136,8 @@ def engine_class(vendor, *, checked_graph_release=False):
     safety_profile = PROFILE
 
     def __init__(self, plan_path, log_severity=trt.Logger.WARNING, device=None, *, expected_plan_sha256=None, on_fe_load=None):
+      if fe_spec is not None and expected_plan_sha256 is None:
+        raise ValueError('FE load requires a verified plan')
       self.logger = trt.Logger(log_severity)
       initialize = getattr(trt, 'init_libnvinfer_plugins', None)
       if initialize is not None:
@@ -115,11 +152,15 @@ def engine_class(vendor, *, checked_graph_release=False):
           self.engine = self.runtime.deserialize_cuda_engine(source.read())
       if self.engine is None:
         raise RuntimeError(f'failed to deserialize engine {plan_path}')
+      if fe_spec is not None:
+        layout, pending = _fe_load_layout(self.engine, trt, fe_spec)
       self.context = self.engine.create_execution_context()
       if self.context is None:
         raise RuntimeError('failed to create TensorRT execution context')
       if expected_plan_sha256 is not None and on_fe_load is not None:
         on_fe_load('context')
+      if fe_spec is not None:
+        _reserve_fe_load(pending)
       self.bindings, self.inputs, self.outputs = {}, {}, {}
       self.graph_exec, self.stream = None, None
       self.cleanup_errors = []
@@ -128,15 +169,21 @@ def engine_class(vendor, *, checked_graph_release=False):
       with ExitStack() as cleanup:
         self.stream = cuda.stream_create()
         cleanup.callback(_release, cuda.stream_destroy, self.stream)
-        for index in range(self.engine.num_io_tensors):
-          name = self.engine.get_tensor_name(index)
-          shape = tuple(self.engine.get_tensor_shape(name))
+        names = layout if fe_spec is not None else (self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors))
+        for name in names:
+          shape = layout[name] if fe_spec is not None else tuple(self.engine.get_tensor_shape(name))
           if any(d <= 0 for d in shape):
             raise RuntimeError(f'tensor {name} requires a static positive shape: {shape}')
-          dtype = np.dtype(vendor.TRT_TO_NP[self.engine.get_tensor_dtype(name)])
+          dtype = np.dtype(np.float16 if fe_spec is not None else vendor.TRT_TO_NP[self.engine.get_tensor_dtype(name)])
           size = int(np.prod(shape)) * dtype.itemsize
+          if fe_spec is not None:
+            _reserve_fe_load(pending)
+            pending -= size
           device_ptr = cuda.malloc(size)
           cleanup.callback(_release, cuda.free, device_ptr)
+          if fe_spec is not None:
+            _reserve_fe_load(pending)
+            pending -= size
           host_ptr = cuda.host_alloc(size)
           cleanup.callback(_release, cuda.host_free, host_ptr)
           self.bindings[name] = vendor.Binding(name, shape, dtype, size, int(device_ptr), int(host_ptr),

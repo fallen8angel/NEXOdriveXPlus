@@ -632,7 +632,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         try:
           fe_gelu.verify_device_inputs(engine, feeds, verify_pinned)
         except ValueError as exc:
-          raise ValueError(f'FE benchmark inputs or bindings changed at repeat {repeats + 1}') from exc
+          raise ValueError(f'FE benchmark inputs, outputs or bindings changed at repeat {repeats + 1}') from exc
         if values['outputs'] is not host or engine.graph_exec is not graph or host.tobytes() != expected:
           raise ValueError(f'FE benchmark output, binding or CUDA graph changed at repeat {repeats + 1}')
         repeats += 1
@@ -782,7 +782,8 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
       from openpilot.tools.jetson.onnx_inputs import install_carrot_patch
       install_carrot_patch()
       trials = export_trials(release / MODEL, stage / 'models')
-    checked = engine_class(engine, checked_graph_release=selected_trial == fe_gelu.TRIAL)
+    checked = engine_class(engine, checked_graph_release=selected_trial == fe_gelu.TRIAL,
+                           fe_spec=fe_reference[1] if selected_trial == fe_gelu.TRIAL else None)
     baseline = None
     workspace = build.workspace_bytes()  # Same upstream policy, one fixed budget for the comparison.
     result['matrix_workspace_bytes'] = workspace

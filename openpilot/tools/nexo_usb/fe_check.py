@@ -276,13 +276,16 @@ def analyze(samples):
   gap_context = {}
   has_counters = has_trace = False
   panel_valid = True
+  partial = False
   panel_fields = ('last_write_mono', 'completed_writes', 'vehicle_writes')
   first = last = None
-  pid = renderer = connection = None
+  pid = owner = connection = None
   for seconds, now, load, value in samples:
     updated = value.get('updated')
     if not number(updated) or not 0 <= now - updated <= 1.:
       missing += 1
+      partial = True
+      owner = None
       continue
     state = value.get('state')
     states[state if state in ('connected', 'retrying', 'waiting_usb_ncm', 'disabled') else '기타'] += 1
@@ -291,15 +294,23 @@ def analyze(samples):
     trace = as_dict(pipeline.get('trace'))
     if pid != value.get('pid'):
       resets += int(pid is not None)
+      partial |= pid is not None
       pid = value.get('pid')
       previous.clear()
-      renderer = first = last = None
+      owner = first = last = None
     if state == 'connected' and value.get('connection_id') is not None and value['connection_id'] != connection:
-      resets += int(connection is not None)
+      if connection is not None:
+        resets += 1
+        partial = True
+        owner = None
       connection = value['connection_id']
-    if number(pipeline.get('renderer_pid')) and renderer != pipeline['renderer_pid']:
-      resets += int(renderer is not None)
-      renderer = pipeline['renderer_pid']
+    # A PID can recur on another boot. Never join panel samples through
+    # missing recovery evidence, even with monotonically increasing counts.
+    current = renderer(value)
+    if current is None or owner != current:
+      partial |= current is None or owner is not None
+      resets += int(owner is not None and current is not None)
+      owner = current
       first = last = None
       for key in ('패널 지연', '인코더 만료', '인코더 생략', '패널 50ms 초과', '패널 100ms 초과'):
         previous.pop(key, None)
@@ -308,6 +319,8 @@ def analyze(samples):
               '패널 지연': trace.get('panel_gap_count'), '인코더 만료': trace.get('encoder_expired_count'),
               '인코더 생략': pipeline.get('encoder_queue_skips')}
     for key, count in fields.items():
+      if not owner and key not in ('연결 이상', '복구'):
+        continue
       if type(count) is int and count >= 0:
         if key in previous:
           if count < previous[key]:
@@ -350,8 +363,7 @@ def analyze(samples):
     has_trace |= bool(trace)
     has_counters |= all(k in trace for k in panel_fields)
     record = tuple(trace.get(k) for k in panel_fields)
-    current = pipeline.get('renderer_pid')
-    if type(current) is not int or current <= 0 or pipeline.get('renderer_running') is not True or not panel_progress(record, last):
+    if not owner or not panel_progress(record, last):
       panel_valid = False
       if last and all(map(number, record)) and any(b < a for a, b in zip(last, record, strict=True)):
         resets += 1
@@ -363,6 +375,8 @@ def analyze(samples):
   print('마지막 유효 표본의 HUD 수신 확인', last_value.get('hud_rx_confirmed'),
         '표시 전용', as_dict(last_value.get('peer')).get('display_only'), '이 연결의 AI 활성화', last_value.get('inference_enabled'))
   print('관측된 누적값 증가분', counters or '미확인')
+  if partial:
+    print('패널·인코더 증가분은 같은 렌더러가 확인된 인접 표본만 합산했습니다. 누락 구간은 미확인입니다.')
   if states['connected']:
     delta = '미확인'
     if pauses_valid and pause_last is not None and not missing and not resets and set(states) == {'connected'}:
@@ -806,13 +820,25 @@ def print_history(info):
   print('검사 전후 NCM·7000번·HUD 세션 표본 일치 · 부팅 등록, Bulk 전송, GPU 시험은 실행하지 않았습니다.')
 
 
+def renderer_agrees(peer, pipeline):
+  # Old peers only provided hud_pipeline. A diagnostics block, when
+  # present, comes from the very same STATE response, unlike telemetry.
+  if 'hud_diagnostics' not in peer:
+    return True
+  diag = as_dict(peer['hud_diagnostics'])
+  recovery = as_dict(diag.get('recovery'))
+  return (recovery.get('available') is True and recovery.get('report_status') == 'fresh'
+          and diag.get('renderer_running') is True and type(diag.get('renderer_pid')) is int
+          and diag['renderer_pid'] == pipeline.get('renderer_pid'))
+
+
 def renderer(value):
   peer = as_dict(value.get('peer'))
   pipeline = as_dict(peer.get('hud_pipeline'))
   boot = peer.get('jetson_boot_id')
   if (value.get('state') == 'connected' and pipeline.get('renderer_running') is True
       and isinstance(boot, str) and boot and type(peer.get('host_pid')) is int and peer['host_pid'] > 0
-      and type(pipeline.get('renderer_pid')) is int and pipeline['renderer_pid'] > 0):
+      and type(pipeline.get('renderer_pid')) is int and pipeline['renderer_pid'] > 0 and renderer_agrees(peer, pipeline)):
     return boot, peer['host_pid'], pipeline['renderer_pid']
   return None
 
@@ -832,6 +858,8 @@ def renderer_issue(value):
       missing.append(title + ' PID 미확인')
   if pipeline.get('renderer_running') is not True:
     missing.append('실행 보고 꺼짐' if pipeline.get('renderer_running') is False else '실행 상태 미확인')
+  if pipeline.get('renderer_running') is True and not renderer_agrees(peer, pipeline):
+    missing.append('같은 응답의 렌더러 진단 누락 또는 불일치')
   status = recovery.get('report_status')
   if status in ('fresh', 'stale', 'missing'):
     missing.append('복구 기록 ' + status)

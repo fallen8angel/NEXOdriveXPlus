@@ -151,3 +151,50 @@ def test_trim_released_pixels_is_bounded_and_off_the_frame_path(monkeypatch):
   submit('waiting_data')
   submit('vehicle')
   assert pipeline._safe_idr == b'neutral'
+
+
+@pytest.mark.parametrize('offline', [True, False])
+def test_mirror_change_reuses_portrait_rows_without_reopening_font(offline, monkeypatch):
+  pixels = encoder.waiting_frame(464, 1920, True, False, offline=offline)
+  encoder.waiting_frame.cache_clear()  # Producer released the expanded warning.
+  monkeypatch.setattr(ImageFont, 'truetype', lambda *a, **kw: pytest.fail('unnecessary font reload'))
+  mirrored = encoder.waiting_frame(464, 1920, True, True, offline=offline)
+  expected = Image.frombytes('RGBA', (464, 1920), pixels).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+  assert mirrored == expected.tobytes()
+  assert encoder._waiting_rows.cache_info().currsize == 1
+
+
+@pytest.mark.parametrize('owner, width, height, prepared, fail', [
+  ('1', 462, 1920, True, False), ('1', 464, 1920, True, False), ('0', 464, 1920, False, False),
+  ('1', 1920, 464, False, False), ('1', 464, 1920, False, True),
+])
+def test_reader_prepares_only_neutral_rows_before_first_avi_packet(monkeypatch, owner, width, height, prepared, fail):
+  from io import BytesIO
+
+  class Encoder:
+    def __init__(self):
+      self.width, self.height = width, height
+      self._proc = SimpleNamespace(stdout=BytesIO())
+      self._closing = False
+
+  checked = []
+
+  def first_packet(stream):
+    checked.append(encoder._waiting_rows.cache_info().currsize)
+    pipeline._closing = True
+    return iter(())
+
+  monkeypatch.setenv('NEXO_PANEL_OWNER', owner)
+  monkeypatch.setattr(encoder, 'avi_pictures', first_packet)
+  pipeline = encoder.pipeline_class(Encoder, {})()
+  with monkeypatch.context() as patch:
+    if fail:
+      patch.setattr(ImageFont, 'truetype', lambda *a, **kw: (_ for _ in ()).throw(MemoryError()))
+    pipeline._read_stdout()
+  assert checked == [int(prepared)]
+  assert encoder.waiting_frame.cache_info().currsize == 0
+  assert not pipeline._hud_frames and pipeline._safe_idr is None
+  if prepared:
+    monkeypatch.setattr(ImageFont, 'truetype', lambda *a, **kw: pytest.fail('unexpected font reload'))
+  if prepared or fail:
+    assert len(encoder.waiting_frame(width, height, True, True, offline=False)) == width * height * 4

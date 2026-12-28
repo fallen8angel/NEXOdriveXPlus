@@ -60,6 +60,7 @@ class InputTransfers:
   def __init__(self, engine, upload, monkeypatch):
     self.engine, self.fault = engine, None
     self.by_device = {b.device_ptr: (b, b.host.copy()) for b in engine.inputs.values()}
+    self.device_output = np.zeros_like(engine.outputs['outputs'].host)
     self._rt = SimpleNamespace(cudaMemsetAsync=self.clear)
     self.memcpy_h2d_async = upload
     self.pending = []
@@ -85,14 +86,18 @@ class InputTransfers:
         device.view(np.uint16).flat[-1] ^= 0x8000
 
   def memcpy_d2h_async(self, dst, src, size, stream):
-    binding, device = self.by_device[src]
+    output = self.engine.outputs['outputs']
+    binding, device = (output, self.device_output) if src == output.device_ptr else self.by_device[src]
     assert (dst, size, stream) == (binding.host_ptr, binding.nbytes, self.engine.stream)
     self.pending.append((binding.host, device))
 
   def stream_sync(self, stream):
-    assert stream == self.engine.stream and len(self.pending) == len(self.by_device)
+    assert stream == self.engine.stream and len(self.pending) == len(self.by_device) + 1
     for host, device in self.pending:
-      if self.fault == 'partial_d2h':
+      if self.fault == 'audit_output_byte' and device is self.device_output:
+        host[:, :-1] = device[:, :-1]
+        host.view(np.uint8)[0, -1] = device.view(np.uint8)[0, -1]
+      elif self.fault == 'partial_d2h':
         target, value = host.view(np.uint8).ravel(), device.view(np.uint8).ravel()
         target[:-2], target[-1] = value[:-2], value[-1]  # One missing low byte of +0.
       elif self.fault != 'missing_d2h':
@@ -121,6 +126,8 @@ def test_pinned_cudart_preserves_wide_addresses_and_stream(monkeypatch):
 
   def synchronize(active):
     assert np.all(data.view(np.uint16) != value.view(np.uint16))
+    assert np.all(out.view(np.uint16) == 0xffff)
+    out.fill(0)
     np.copyto(data, value)
     return record(active)
 
@@ -134,14 +141,16 @@ def test_pinned_cudart_preserves_wide_addresses_and_stream(monkeypatch):
   spec.loader.exec_module(vendor)
   monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(cudart=vendor))
   fe.reset_gpu_buffers(engine)
+  out.fill(0)
   fe.verify_device_inputs(engine, {'img': value}, lambda: None)
   assert calls == [(in_ptr, 255, data.nbytes, stream), (out_ptr, dest.host_ptr, out.nbytes, 1, stream),
-                   (source.host_ptr, in_ptr, data.nbytes, 2, stream), (stream,)]
+                   (source.host_ptr, in_ptr, data.nbytes, 2, stream), (dest.host_ptr, out_ptr, out.nbytes, 2, stream), (stream,)]
 
 
 @pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached', 'device', 'device_tail', 'device_hidden',
                                    'new_graph', 'stream', 'binding', 'ptr', 'input', 'context', 'registration', 'input_bit',
-                                   'missing_h2d', 'missing_d2h', 'device_input_bit', 'partial_d2h', 'late_address'])
+                                   'missing_h2d', 'missing_d2h', 'device_input_bit', 'partial_d2h', 'late_address',
+                                   'lost_output_byte', 'audit_output_byte'])
 @pytest.mark.parametrize('stage', ['first', 'raw', 'repeat'])
 def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault):
   # A stale zero is bit-identical to the expected value. Check the final repeat
@@ -198,7 +207,14 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
       np.copyto(data, device)
       return {'outputs': data}
     device.fill(0)
-    if failure == 'hidden':
+    if failure == 'lost_output_byte':
+      # A graph output of 0x0001 truncated to the high byte leaves +0 in
+      # pinned memory: the original 0x7e00 NaN sentinel also has a zero low byte.
+      device.view(np.uint16)[0, -1] = 1
+      data.view(np.uint8)[0, :-2] = 0
+      data.view(np.uint8)[0, -1] = 0
+      assert data[0, -1] == 0
+    elif failure == 'hidden':
       data[:, :1064] = data[:, 1065:] = 0
     elif failure == 'tail':
       data[:, :-1] = 0
@@ -212,6 +228,7 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
                            context=SimpleNamespace(get_tensor_address=lambda name: device.ctypes.data if name == 'outputs' else 1),
                            outputs={'outputs': output}, run=invoke, run_without_graph=lambda: invoke(True))
   transfers = InputTransfers(engine, upload, monkeypatch)
+  transfers.device_output = device
   monkeypatch.setattr(fe, '_sequence', sequence)
   if fault == 'valid':
     report = fe.gpu_check({}, engine, baseline=baseline)
@@ -220,7 +237,7 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
       stage_times = report[key]
       assert stage_times['samples'] == 148
       assert 0 <= stage_times['p95'] <= stage_times['maximum'] <= report['candidate_call_ms']['maximum']
-    assert len(calls) == 444
+    assert len(calls) == report['io_readbacks'] == 444
   else:
     with pytest.raises(ValueError, match='finite|pinned'):
       fe.gpu_check({}, engine, baseline=baseline)
@@ -237,7 +254,8 @@ def test_pinned_input_audit_requires_independent_dense_fe_arrays(fault):
     fe.verify_pinned_inputs(engine, {'img': source})
 
 
-@pytest.mark.parametrize('swap', ['between', 'final', 'last_input', 'last_feed', 'missing_h2d', 'missing_d2h', 'device_input_bit', 'late_sync', 'valid'])
+@pytest.mark.parametrize('swap', ['between', 'final', 'last_input', 'last_feed', 'missing_h2d', 'missing_d2h', 'device_input_bit',
+                                  'late_sync', 'lost_output_byte', 'audit_output_byte', 'valid'])
 def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
   host = np.zeros((1, 2576), np.float16)
   output = SimpleNamespace(host=host, host_ptr=host.ctypes.data, device_ptr=1, nbytes=host.nbytes)
@@ -259,6 +277,8 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
     if calls == 9001:
       if swap == 'last_input':
         target[0, 0] = -0.
+      elif swap == 'lost_output_byte':
+        transfers.device_output.view(np.uint16)[0, -1] = 1
       elif swap == 'final':
         engine.graph_exec = object()
     host.fill(0)
@@ -288,7 +308,7 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
     return
   if swap == 'valid':
     report = fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep, plan_sha256='f'*64)
-    assert fe.paced_passed(report) and calls == 9001 and not transfers.pending
+    assert fe.paced_passed(report) and calls == report['io_readbacks'] == 9001 and not transfers.pending
     return
   if swap == 'late_sync':
     sync = transfers.stream_sync
@@ -339,3 +359,17 @@ def test_fe_static_inputs_reject_wrong_source_type(name, dtype):
   contract = dict(inputs=[dict(name=name, shape=(1, 2), dtype=dtype)])
   with pytest.raises(ValueError, match='dtype'):
     model_accuracy.feeds_for_case(contract, 0, bounded_memory=True)
+
+
+@pytest.mark.parametrize('width', [2, 4, 256])
+def test_every_fp16_lane_is_checked_for_bit_changes(width):
+  values = np.zeros((2, width), np.float16)
+  host = values.copy()
+  engine = SimpleNamespace(inputs={'img': SimpleNamespace(host=host)})
+  fe.verify_pinned_inputs(engine, {'img': values})
+  bits = host.view(np.uint16)
+  for index in range(width):
+    bits[-1, index] ^= 0x8000
+    with pytest.raises(ValueError, match='pinned input'):
+      fe.verify_pinned_inputs(engine, {'img': values})
+    bits[-1, index] ^= 0x8000

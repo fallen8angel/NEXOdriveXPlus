@@ -188,6 +188,7 @@ def verdict(result, *, paced=False):
   if plan_seen:
     answer['plan_sha256'] = plan
   if exact:
+    answer['gpu_io_readbacks'] = gpu['io_readbacks']
     answer.update(output_sha256=digests[0], reference_sha256=fe.reference_binding(cpu['reference']),
                   replay_sha256=gpu['replay_sha256'])
   if row.get('failed_phase') in ('building', 'loading', 'synthetic_inference', 'fe_replay', 'fe_paced'):
@@ -260,7 +261,7 @@ def verdict(result, *, paced=False):
         if record.get(key) is False:
           answer[key] = False
       metrics = record.get('outputs')
-      answer['paced'] = {k: record[k] for k in ('late', 'max_slot_ns', 'max_gap_ns') if type(record.get(k)) is int}
+      answer['paced'] = {k: record[k] for k in ('io_readbacks', 'late', 'max_slot_ns', 'max_gap_ns') if type(record.get(k)) is int}
       if paced_ok:
         answer['paced']['replay_sha256'] = record['replay_sha256']
       if isinstance(metrics, dict):

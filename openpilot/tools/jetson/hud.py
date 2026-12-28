@@ -815,6 +815,14 @@ def trim_after_assets(open_renderer, rl=None):
     nonlocal measured
     initial = _startup_memory() if not measured else None
     if not measured and rl is not None and not args and kwargs.get('hidden') is True:
+      # Release import/compilation garbage before GL allocations pin the heap.
+      try:
+        import gc
+        from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
+        gc.collect()
+        trim_glibc_heap()
+      except (ImportError, AttributeError, OSError, RuntimeError, ValueError):
+        pass
       result = _open_hidden(open_renderer, renderer, rl, kwargs)
     else:
       result = open_renderer(renderer, *args, **kwargs)

@@ -208,6 +208,7 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
     if calls[0] == 150 and mode in ('signed', 'nan'):
       value[0, 1064] = -0. if mode == 'signed' else np.nan
     return dict(outputs=value)
+  engine.io_readbacks = lambda: calls[0]
   outputs = tuple(('static' if i < 8 else 'recurrent', bytes(5152)) for i in range(148))
   hashes = [fe._input_hash(feed) for feed in inputs]
   history = dict(machine=fe.platform.machine(), frame_hashes=hashes, inputs_sha256=fe._history_hash(hashes))
@@ -248,7 +249,7 @@ def test_paced_never_implicit(monkeypatch):
 def paced_reply(**changes):
   from openpilot.tools.jetson.tests.test_fe_study import proof
   result = proof()
-  paced = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=12_000_000,
+  paced = dict(io_readbacks=9001, physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=12_000_000,
                max_gap_ns=50_000_000, outputs=dict(frames=9001, elements=9001*2576, different_values=0,
                                                    max_abs_error=0., first_difference=None))
   cpu, row = result['cpu_replay'], result['trials'][0]
@@ -405,7 +406,7 @@ def test_vehicle_panel_rate_requires_consistent_intermediate_counts(middle, caps
   def sample(at, counts):
     trace = dict(zip(('last_write_mono', 'completed_writes', 'vehicle_writes'), counts, strict=True))
     pipeline = dict(renderer_pid=8, renderer_running=True, trace=trace)
-    return at, at, 40., dict(pid=5, updated=at, state='connected', peer=dict(hud_pipeline=pipeline))
+    return at, at, 40., dict(pid=5, updated=at, state='connected', peer=dict(jetson_boot_id='boot', host_pid=6, hud_pipeline=pipeline))
 
   start = sample(100, (100, 1000, 500))
   check.analyze([start, start, sample(115, middle), sample(130, (130, 1300, 800))])
@@ -461,3 +462,59 @@ def test_9001_cannot_be_reused_across_references(key):
     ref[key] = 'x86_64' if key == 'machine' else '1'*len(ref[key])
   foreign = fe.paced_binding(ref, outputs, plan)
   assert paced_reply(replay_sha256=foreign).get('reason') == 'GPU_9001'
+
+
+@pytest.mark.parametrize('kind', ['short', 'missing', 'over', 'boolean', 'float'])
+@pytest.mark.parametrize('paced', [False, True])
+def test_incomplete_device_readbacks_never_pass(kind, paced, capsys):
+  from openpilot.tools.jetson.tests.test_fe_study import proof
+  reply = paced_reply()
+  expected = 9001 if paced else 444
+  value = dict(short=expected-1, missing=None, over=expected+1, boolean=True, float=float(expected))[kind]
+  if paced:
+    assert paced_reply(io_readbacks=value).get('reason') == 'GPU_9001'
+    reply['paced']['io_readbacks'] = value
+  else:
+    result = proof()
+    result['trials'][0]['gpu_replay']['io_readbacks'] = value
+    assert not fe_study.verdict(result)['gpu_bit_exact']
+    reply['gpu_io_readbacks'] = value
+  with pytest.raises(fe_bench.Stop, match='장시간' if paced else '역전송'):
+    fe_bench.summarize(reply, True, paced=paced)
+  assert '통과' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('fault', ('ok', 'missing', 'reboot', 'server', 'disagreement', 'stale', 'stopped', 'pid_type', 'empty', 'old', 'session'))
+def test_panel_rates_and_gap_deltas_cannot_span_unverified_renderer(fault, capsys):
+  def sample(t):
+    trace = dict(last_write_mono=t, completed_writes=10*t, vehicle_writes=9*t, panel_gap_count=0 if t == 10 else 5)
+    diag = dict(renderer_pid=8, renderer_running=True, recovery=dict(available=True, report_status='fresh'))
+    peer = dict(host_pid=9, jetson_boot_id='old', hud_diagnostics=diag,
+                hud_pipeline=dict(renderer_pid=8, renderer_running=True, trace=trace))
+    if t == 11:
+      if fault == 'missing':
+        del peer['jetson_boot_id']
+      elif fault == 'reboot':
+        peer['jetson_boot_id'] = 'new'
+      elif fault == 'server':
+        peer['host_pid'] += 1
+      elif fault == 'disagreement':
+        diag['renderer_pid'] += 1
+      elif fault == 'stale':
+        diag['recovery'].update(available=False, report_status='stale')
+      elif fault == 'stopped':
+        diag['renderer_running'] = False
+      elif fault == 'pid_type':
+        diag['renderer_pid'] = 8.
+      elif fault == 'empty':
+        peer['hud_diagnostics'] = {}
+    updated = 0 if t == 11 and fault == 'old' else t
+    session = 3 if t == 11 and fault == 'session' else 2
+    return t, t, 40., dict(pid=5, connection_id=session, updated=updated, state='connected', peer=peer)
+
+  check.analyze([sample(10), sample(11), sample(12)])
+  out = capsys.readouterr().out
+  assert ('10.0 회/초 · 차량 화면 9.0' in out) == (fault == 'ok')
+  assert ("'패널 지연': 5" in out) == (fault == 'ok')
+  assert ('누락 구간은 미확인' in out) == (fault != 'ok')
+  assert bool(check.renderer(sample(11)[3])) == (fault in ('ok', 'reboot', 'server', 'session', 'old'))

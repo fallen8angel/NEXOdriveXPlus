@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '78aee7c7009134229e2cfe39444b5679667d062c8c142d1a40d28eff862fb63f'
+PAYLOAD_SHA = 'd855f6fbbe3587e943c3cefe2fa9a638fad78cd567630f8bad87e063a76b6d7b'
 
 
 class Stop(RuntimeError):
@@ -605,6 +605,8 @@ def validate_replay(reply):
     # Only the paced report preserves the null first_difference marker.
     if not exact_counts(row, frames) or 'first_difference' in row:
       raise Stop('합성 출력 비교 증거가 불완전합니다. ' + name)
+  if type(reply.get('gpu_io_readbacks')) is not int or reply['gpu_io_readbacks'] != 3 * 148:
+    raise Stop('GPU 합성 148개 입력과 출력의 역전송 검증 기록이 불완전합니다.')
   clock = reply.get('gpu_candidate_call_ms')
   if (not isinstance(clock, dict) or type(clock.get('at_least_50_ms')) is not int or clock['at_least_50_ms'] != 0
       or any(type(clock.get(k)) not in (int, float) for k in ('p95', 'maximum'))
@@ -626,6 +628,7 @@ def validate_paced(reply):
       or reply['replay_sha256'] != metrics.get('replay_sha256')
       or reply.get('vehicle_fallback_verified') is not False
       or metrics.get('first_difference', -1) is not None
+      or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
       or type(metrics.get('max_gap_ns')) is not int or metrics['max_gap_ns'] >= 50_000_000 + metrics['max_slot_ns']

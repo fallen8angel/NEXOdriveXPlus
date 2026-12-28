@@ -199,7 +199,28 @@ def _packed_layout(font, rl):
   return True
 
 
-def _expand_mask(glyph, rl):
+def _read_mask(renderer, font, index):
+  """Restore one original R8 mask from the verified atlas on the render thread."""
+  gl, texture, hashes = renderer._fe_mask_store
+  if (font.texture.id, font.texture.width, font.texture.height) != (texture, WIDTH, HEIGHT//2):
+    return None
+  rect, image = font.recs[index], font.glyphs[index].image
+  x, y, w, h = int(rect.x), int(rect.y), image.width, image.height
+  stride = (w + 7) & ~7  # Valid with every legal GL_PACK_ALIGNMENT, without changing GL state.
+  if not (0 < w <= 64 and 0 < h <= GLYPH_ROWS and 0 <= x <= WIDTH - stride and 0 <= y <= HEIGHT//2 - h):
+    return None
+  if any(_integer(gl.glGetIntegerv, key) for key in PIXEL_STATE) or gl.glGetError():
+    return None
+  buf = ct.create_string_buffer(stride*h)
+  gl.glGetTextureSubImage(texture, 0, x, y, 0, stride, h, 1, RED, UBYTE, len(buf), buf)
+  if gl.glGetError():
+    return None
+  mask = b''.join(buf[pos:pos+w] for pos in range(0, len(buf), stride))
+  start = (index - HANGUL_START)*32
+  return mask if hashlib.sha256(mask).digest() == hashes[start:start+32] else None
+
+
+def _expand_mask(glyph, rl, mask=None):
   # The original black/white coverage is the atlas alpha. Install a raylib
   # allocation only once, keeping UnloadFont ownership even on failure.
   ffi, lib = rl.ffi, rl.rl
@@ -212,13 +233,14 @@ def _expand_mask(glyph, rl):
   try:
     pixels = memoryview(ffi.buffer(data, 2*count))
     pixels[::2] = b'\xff'*count
-    pixels[1::2] = memoryview(ffi.buffer(image.data, count))
+    pixels[1::2] = mask if mask is not None else memoryview(ffi.buffer(image.data, count))
   except BaseException:
     lib.MemFree(data)
     raise
   image.data = data
   image.format = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA
-  lib.UnloadImage(old[0])
+  if old[0].data:
+    lib.UnloadImage(old[0])
 
 
 def _prepare_masks(renderer, font, text, rl):
@@ -229,14 +251,21 @@ def _prepare_masks(renderer, font, text, rl):
         if 0 <= offset < HANGUL_COUNT:
           glyph = font.glyphs[HANGUL_START + offset]
           if glyph.image.format == rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE:
-            _expand_mask(glyph, rl)
-    except (MemoryError, BufferError):
+            mask = None
+            if not glyph.image.data:
+              mask = _read_mask(renderer, font, HANGUL_START + offset)
+              if mask is None:
+                return False
+            _expand_mask(glyph, rl, mask)
+          elif glyph.image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA or not glyph.image.data:
+            return False
+    except (MemoryError, BufferError, AttributeError, OSError, TypeError, ValueError, OverflowError, ct.ArgumentError):
       return False  # The existing cache miss path draws the verified GL atlas directly.
   return True
 
 
 def defer_hangul(module, rl):
-  """Defer the CPU white channel for 11,172 syllables in the single render thread."""
+  """Defer the CPU images for 11,172 syllables in the single render thread."""
   cls = module.ClusterUiRenderer
   if hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest() != FE_RENDERER_SHA:
     return
@@ -258,8 +287,8 @@ def defer_hangul(module, rl):
   cls._create_stroked_text_texture, cls._world_label_texture = stroked, world
 
 
-def _from_packed(gl, font, rl, *, masks=False):
-  """Stream and verify the full GPU atlas, keeping private native masks where supported."""
+def _from_packed(gl, font, rl, *, checksums=None):
+  """Stream and verify the full GPU atlas, discarding redundant CPU masks where supported."""
   import numpy as np
   if _storage_height(font) != HEIGHT//2:
     return None
@@ -294,16 +323,16 @@ def _from_packed(gl, font, rl, *, masks=False):
           return False
         if w*h:
           strip[:h, x:x+w, 1] = np.frombuffer(ffi.buffer(glyph.image.data, w*h), np.uint8).reshape(h, w)
-        if masks and i >= HANGUL_START:
+        if checksums is not None and i >= HANGUL_START:
           if not w*h or glyph.value != HANGUL_FIRST + i - HANGUL_START:
             return False
-        else:
-          # Null the fields so UnloadFont also works after a partial failure.
-          old[0] = glyph.image
-          glyph.image.data = ffi.NULL
-          lib.UnloadImage(old[0])
+          checksums.extend(hashlib.sha256(ffi.buffer(glyph.image.data, w*h)).digest())
+        # Null the fields so UnloadFont also works after a partial failure.
+        old[0] = glyph.image
+        glyph.image.data = ffi.NULL
+        lib.UnloadImage(old[0])
         i += 1
-      for j in range(first, min(i, HANGUL_START) if masks else i):
+      for j in range(first, min(i, HANGUL_START) if checksums is not None else i):
         copy_rect[0] = font.recs[j]
         rect = copy_rect[0]
         rect.y = 0
@@ -397,7 +426,7 @@ def direct(renderer, rl, size):
       trim_glibc_heap()  # Return free TTF pages before allocating the 16 MiB R8 atlas.
     except (ImportError, AttributeError, OSError, RuntimeError, ValueError):
       pass
-    masks = False
+    checksums = None
     if not _packed_layout(font[0], rl):
       atlas = lib.GenImageFontAtlas(font.glyphs, recs, len(points), size, 4, 0)
       try:
@@ -407,11 +436,13 @@ def direct(renderer, rl, size):
     else:
       masks = all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
                   for name in ('_create_stroked_text_texture', '_world_label_texture'))
-      elapsed = _from_packed(gl, font[0], rl, masks=masks)
+      checksums = bytearray() if masks else None
+      elapsed = _from_packed(gl, font[0], rl, checksums=checksums)
     if elapsed is None:
       return None
     result = font[0], elapsed
-    if masks:
+    if checksums is not None:
+      renderer._fe_mask_store = (gl, result[0].texture.id, bytes(checksums))
       renderer._fe_hangul = result[0]
     renderer._owns_korean_font = True
     transferred = True

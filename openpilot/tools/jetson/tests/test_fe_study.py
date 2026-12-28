@@ -98,7 +98,7 @@ def proof():
              preload_heap=mark.copy(), postload_available_bytes=2 << 30, cuda_graph_active=True, fe_device_inputs_verified=True,
              fe_benchmark_repeats=24, warmup_runs=3, measured_runs=20,
              gpu_replay=dict(verified), production_cache_published=False, vehicle_approved=False)
-  cpu = {k: v for k, v in evidence().items() if k not in ('cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay',
+  cpu = {k: v for k, v in evidence().items() if k not in ('io_readbacks', 'cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay',
                                                          'input_setup_ms', 'engine_sync_ms', 'readback_check_ms')}
   return dict(state='passed', model_sha256=cli.MODEL, trt_version='10.3.0', current_trial=study.fe_gelu.TRIAL,
               device='Orin-sm87', l4t_release='# R36 (release), REVISION: 4.7, GCID: test',

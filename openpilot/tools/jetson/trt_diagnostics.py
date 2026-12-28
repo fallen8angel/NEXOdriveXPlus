@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import threading
 import time
+import zlib
 
 PROFILE = 'nexo-trt-diagnostics-v1'
 MODEL_SHA = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
@@ -118,6 +119,32 @@ def _write_verbose(capture, stream, severity, message):
     capture['log_error'] = type(error).__name__
 
 
+class _PackedMessage(bytes):
+  """Retain the FE diagnostic tail during tactic search. Expand only one row at a time."""
+  def __str__(self):
+    return zlib.decompress(self).decode('utf-8', errors='surrogatepass')
+
+
+def _pack_message(message):
+  if len(message) < 512:
+    return message
+  try:
+    # Small per-line dictionary. Skip incompressible data and keep the full
+    # verbose stream independent of the in-memory, 2,000-character tail.
+    codec = zlib.compressobj(level=1, wbits=11, memLevel=3)
+    data = codec.compress(message.encode('utf-8', errors='surrogatepass')) + codec.flush()
+    return _PackedMessage(data) if len(data) + 64 < len(message) else message
+  except (MemoryError, zlib.error):
+    return message
+
+
+class _SummaryEncoder(json.JSONEncoder):
+  def default(self, value):
+    if isinstance(value, _PackedMessage):
+      return str(value)
+    return super().default(value)
+
+
 class BuildSummary:
   """Bind the small FE result to this build's complete, atomically saved sidecar."""
 
@@ -137,7 +164,7 @@ class BuildSummary:
     stream = temporary.open('xb')
     try:
       with stream:
-        for part in json.JSONEncoder(indent=2).iterencode(details):
+        for part in _SummaryEncoder(indent=2).iterencode(details):
           data = part.encode('utf-8')
           digest.update(data)
           if stream.write(data) != len(data):
@@ -206,6 +233,8 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
         self.capture['tail'].append(entry)
         if severity <= trt.Logger.WARNING:
           self.capture['warnings'].append(entry)
+        if summary is not None and profile == 'nexo-experiment-fe_gelu_replay':
+          entry['message'] = _pack_message(entry['message'])
         stream = self.capture.get('stream')
         if stream is not None:
           with self.capture['stream_lock']:

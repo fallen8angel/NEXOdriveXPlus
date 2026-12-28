@@ -106,7 +106,7 @@ def test_contradictory_zero_report_rejected_in_both_modes(key, value):
   gpu['repeat_vs_replay'][key] = value
   assert not fe_study.verdict(data)['gpu_bit_exact']
   output = dict(gpu['repeat_vs_replay'], frames=9001, elements=9001*2576)
-  paced = dict(outputs=output, replay_sha256='c'*64, late=0, max_slot_ns=100, max_gap_ns=50000000,
+  paced = dict(io_readbacks=9001, outputs=output, replay_sha256='c'*64, late=0, max_slot_ns=100, max_gap_ns=50000000,
                physical_hud_verified=False, vehicle_fallback_verified=False)
   assert not fe_gelu.paced_passed(paced)
   del output[key]

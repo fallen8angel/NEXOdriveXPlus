@@ -12,13 +12,30 @@ from openpilot.tools.jetson.hud_pipeline_trace import HUD_TRACE
 from openpilot.tools.jetson.snapshot import HUD_INPUT_LEASE_S
 
 
+_neutral_lock = threading.Lock()
+
+
+def _neutral_rows(width, height):
+  # The AVI reader and producer can reach the first warning concurrently.
+  # lru_cache alone allows two callers to rasterize the same cache miss.
+  with _neutral_lock:
+    return _waiting_rows(width, height, True, False, False)
+
+
 # The renderer runs hud.py via -m. Own the cache here so priming and capture
 # share pixels even when the entry point isn't imported by its module name.
 # Retain only the two neutral screens, not a history of mirror settings.
 @lru_cache(maxsize=2)
 def waiting_frame(width, height, portrait, flip_x=False, offline=False):
   """No cached vehicle pixels, camera, navigation or speed on an expired input."""
-  return b''.join(_waiting_rows(width, height, portrait, flip_x, offline))
+  if not portrait:
+    return b''.join(_waiting_rows(width, height, False, flip_x, offline))
+  rows = _waiting_rows(width, height, True, False, True) if offline else _neutral_rows(width, height)
+  if flip_x:
+    # Mirroring before ROTATE_270 reverses whole rows after rotation.
+    # Retain the four blocks within each row in their original order.
+    return b''.join(part for i in range(len(rows), 0, -4) for part in rows[i-4:i])
+  return b''.join(rows)
 
 
 @lru_cache(maxsize=2)
@@ -63,7 +80,7 @@ def _waiting_rows(width, height, portrait, flip_x, offline):
   for y in range(0, frame.height, 32):
     pixels = frame.crop((0, y, width, min(y + 32, frame.height))).tobytes()
     if y == 0 and margin:
-      padding = (pixels[:width * 4],) * margin
+      padding = tuple(pixels[i:i + width] for i in range(0, 4 * width, width)) * margin
     for offset in range(0, len(pixels), width):
       part = pixels[offset:offset + width]
       blocks.append(unique.setdefault(part, part))
@@ -265,6 +282,13 @@ def pipeline_class(original, timing):
     def _read_stdout(self):
       try:
         with BufferedReader(self._proc.stdout) as stream:
+          # Use the existing reader while FFmpeg waits for its first RGBA
+          # input. Never queue a picture or choose a mirror before capture.
+          if self.width in (462, 464) and self.height == 1920 and os.environ.get('NEXO_PANEL_OWNER') == '1':
+            try:
+              _neutral_rows(self.width, self.height)
+            except (ImportError, MemoryError, OSError, ValueError):
+              pass  # Still require a valid neutral image on actual submission.
           for picture in avi_pictures(stream):
             if self._closing:
               continue

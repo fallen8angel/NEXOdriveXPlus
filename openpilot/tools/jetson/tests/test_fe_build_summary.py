@@ -137,3 +137,45 @@ def test_verbose_file_failure_does_not_break_native_logger(failed):
   diag._write_verbose(capture, Stream(), 1, 'x'*65536)
   assert capture['log_error'] == ('OSError' if failed == 'exception' else 'partial_write')
   assert capture['log_bytes'] == (1 if failed == 1 else 0)
+
+
+def test_fe_long_native_logs_stay_bounded_and_preserve_exact_evidence(builder):  # noqa: F811
+  vendor, destination = builder['vendor'], builder['destination']
+  summary = diag.BuildSummary()
+  profile = 'nexo-experiment-fe_gelu_replay'
+  marker = 'cudaErrorMemoryAllocation' + '한글' * 500 + chr(0xd800)
+  def line(i):
+    return f'Node {i} ' + 'tactic 123: 4.0 ms; blocked by workspace limit. ' * 50
+
+  retained = []
+  def noisy(source, output, **kwargs):
+    logger = vendor.trt.Logger(2)
+    logger.log(1, marker)
+    tracked = tracemalloc.is_tracing()
+    if not tracked:
+      tracemalloc.start()
+    try:
+      for i in range(2010):
+        logger.log(4, line(i))
+      if not tracked:
+        retained.append(tracemalloc.get_traced_memory()[0])
+    finally:
+      if not tracked:
+        tracemalloc.stop()
+    raise RuntimeError('simulated build failure')
+
+  vendor.build_engine = noisy
+  diag.instrument_builder(vendor, builder['trt'], profile=profile, analysis=lambda _: {}, verbose_log=True, summary=summary)
+  with pytest.raises(RuntimeError, match='simulated build failure'):
+    vendor.build_engine('unused', destination, report=lambda *args: None, workspace=256 << 20)
+  path = destination.with_suffix('.build.json')
+  actual = json.loads(path.read_bytes())
+  assert actual['message_count'] == 2011 and actual['truncated']
+  assert actual['log_tail'] == [dict(severity='4', message=line(i)[:2000]) for i in range(10, 2010)]
+  assert actual['warning_error_tail'] == [dict(severity='1', message=marker)]
+  assert summary.verified(path)['failure_diagnosis']['memory_failure_observed']
+  verbose = destination.with_suffix('.trt.log').read_bytes()
+  assert verbose.startswith(('1 ' + marker + '\n').encode(errors='replace'))
+  assert verbose.endswith(('4 ' + line(2009) + '\n').encode())
+  if retained:
+    assert retained[0] < 2 << 20

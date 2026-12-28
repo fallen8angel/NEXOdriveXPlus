@@ -94,6 +94,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
 
   engine.stream, engine.graph_exec = 7, None
   transfers = InputTransfers(engine, upload, monkeypatch)
+  transfers.device_output = device
   if fault == 'input_reset_failure':
     transfers._rt.cudaMemsetAsync = lambda *_: (1,)
   elif fault == 'readback_sync_failure':
@@ -150,6 +151,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       return {'outputs': host.copy() if broken == 'detached' else host}
     calls.append('run')
     transfers.enqueue(fault.removeprefix('repeat_').removeprefix('final_') if calls.count('run') == failed_repeat else None)
+    device.fill(0)
     if fault.startswith('repeat_'):
       host = items['outputs'].host
       host.fill(0)
@@ -172,6 +174,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
           engine.context = NS(**vars(context))
         else:
           host[0, -1] = -0. if fault == 'repeat_signed_zero' else 1.
+          np.copyto(device, host)
       return {'outputs': host}
     if fault.startswith('stale_'):
       pending = {'stale_warmup': 1, 'stale_sample': 5, 'stale_final': 6}[fault]
@@ -335,7 +338,7 @@ def test_fe_checks_cuda_wrapper_before_any_gpu_access(tmp_path, monkeypatch, cha
     fe_study.verify_vendor_files(tmp_path)
 
 
-@pytest.mark.parametrize('path', ['graph', 'fallback', 'missing_graph_copy', 'missing_graph_input'])
+@pytest.mark.parametrize('path', ['graph', 'fallback', 'missing_graph_copy', 'missing_graph_input', 'lost_output_byte'])
 def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, path):  # noqa: F811
   import ctypes
   runtime.state['shape'] = (1, 2576)
@@ -361,14 +364,18 @@ def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, pa
     if path != 'missing_graph_input':
       cuda.memcpy_h2d_async(image.device_ptr, image.host_ptr, image.nbytes, stream)
     execute(stream)
-    if path != 'missing_graph_copy':
+    if path == 'lost_output_byte':
+      ctypes.memset(output.device_ptr + output.nbytes - 2, 1, 1)
+      cuda.memcpy_d2h_async(output.host_ptr, output.device_ptr, output.nbytes - 2, stream)
+      cuda.memcpy_d2h_async(output.host_ptr + output.nbytes - 1, output.device_ptr + output.nbytes - 1, 1, stream)
+    elif path != 'missing_graph_copy':
       cuda.memcpy_d2h_async(output.host_ptr, output.device_ptr, output.nbytes, stream)
 
   engine.context.execute_async_v3 = execute
   cuda.graph_launch = launch
   try:
-    if path in ('missing_graph_copy', 'missing_graph_input'):
-      with pytest.raises(ValueError, match='finite' if path == 'missing_graph_copy' else 'pinned input'):
+    if path in ('missing_graph_copy', 'missing_graph_input', 'lost_output_byte'):
+      with pytest.raises(ValueError, match='pinned input' if path == 'missing_graph_input' else 'pinned output'):
         fe_gelu.checked_warm(engine, feeds, verify=fe_gelu.binding_guard(engine))
     else:
       mode = fe_gelu.checked_warm(engine, feeds, verify=fe_gelu.binding_guard(engine))

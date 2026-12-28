@@ -39,7 +39,7 @@ def test_wrong_gpu_stops_before_builder(monkeypatch, tmp_path, device, l4t, allo
   def fake_comparison(source, directory, result, **settings):
     sample = proof()
     result.update(cpu_replay=sample['cpu_replay'], heap=sample['heap'])
-    return {'name': fe.TRIAL}, object()
+    return {'name': fe.TRIAL}, (None, object())
 
   def run(*args, **kwargs):
     seen.append('build')

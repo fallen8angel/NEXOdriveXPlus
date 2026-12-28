@@ -71,3 +71,73 @@ def test_cpu_masks_are_expanded_once_before_either_cache(masks, route, fault):
   assert freed == [bytes([0, 255]), bytes([1, 254])]
   remaining = renderer._fe_hangul.glyphs[atlas.HANGUL_START + ord('쏘') - 0xac00]
   assert remaining.image.format == 1 and remaining.image.data == bytes([2, 253])
+
+
+@pytest.mark.parametrize('fault', ['ok', 'pbo', 'changed', 'gl_error', 'short', 'wrong_texture', 'oom'])
+def test_discarded_mask_restored_only_after_exact_readback(masks, fault):
+  import ctypes as ct
+  import hashlib
+  _, renderer, rl, freed = masks
+  font = renderer._fe_hangul
+  font.texture = NS(id=9, width=8192, height=2048)
+  index = atlas.HANGUL_START
+  font.recs = {index: NS(x=50, y=44)}
+  image = font.glyphs[index].image
+  image.data = None
+  reads = []
+  def read(texture, level, x, y, z, width, height, depth, channel, fmt, n, data):
+    reads.append(texture)
+    assert (x, y, width, height, n) == (50, 44, 8, 1, 8)
+    if fault != 'short':
+      ct.memmove(data, b'\0\xfe' if fault == 'changed' else b'\0\xff', 2)
+
+  def query(k, ptr):
+    ptr._obj.value = int(fault == 'pbo' and k == 0x88ED)
+
+  gl = NS(glGetIntegerv=query, glGetTextureSubImage=read, glGetError=lambda: int(bool(reads) and fault == "gl_error"))
+  renderer._fe_mask_store = (gl, 8 if fault == 'wrong_texture' else 9, hashlib.sha256(b'\0\xff').digest())
+  if fault == 'oom':
+    rl.rl.MemAlloc = lambda _: None
+  assert atlas._prepare_masks(renderer, font, '가가', rl) is (fault == 'ok')
+  assert reads == ([] if fault in ('pbo', 'wrong_texture') else [9])
+  assert freed == []
+  if fault == 'ok':
+    assert image.data == b'\xff\0\xff\xff' and image.format == 2
+    assert atlas._prepare_masks(renderer, font, '가', rl) and reads == [9]
+  else:
+    assert image.data is None and image.format == 1
+
+
+def test_mask_rows_and_partial_failure_reuse(masks):
+  import ctypes as ct
+  import hashlib
+  _, renderer, rl, freed = masks
+  font = renderer._fe_hangul
+  font.texture = NS(id=11, width=8192, height=2048)
+  font.recs = {}
+  hashes = bytearray(32 * atlas.HANGUL_COUNT)
+  for index, glyph in font.glyphs.items():
+    font.recs[index] = NS(x=4 + index % 100, y=44)
+    glyph.image.data, glyph.image.height = None, 2
+    start = (index - atlas.HANGUL_START)*32
+    hashes[start:start+32] = hashlib.sha256(b'abcd').digest()
+  reads = []
+
+  def read(texture, level, x, y, z, width, height, depth, channel, fmt, n, data):
+    reads.append(x)
+    assert (width, height, n) == (8, 2, 16)
+    ct.memmove(data, b'ab------cd' if len(reads) != 2 else b'ab------c?', 10)
+
+  gl = NS(glGetIntegerv=lambda k, ptr: None, glGetTextureSubImage=read, glGetError=lambda: 0)
+  renderer._fe_mask_store = (gl, 11, bytes(hashes))
+  assert not atlas._prepare_masks(renderer, font, '가힣', rl)
+  first = font.glyphs[atlas.HANGUL_START].image
+  assert first.format == 2 and first.data == b'\xffa\xffb\xffc\xffd'
+  assert atlas._prepare_masks(renderer, font, '가힣', rl)
+  assert len(reads) == 3 and reads[1] == reads[2] and not freed
+  first.data = None
+  assert not atlas._prepare_masks(renderer, font, '가', rl)
+  font.recs[atlas.HANGUL_START].x = float('nan')
+  first.format = 1
+  assert not atlas._prepare_masks(renderer, font, '가', rl)
+  assert len(reads) == 3
