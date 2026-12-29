@@ -108,6 +108,39 @@ def test_discarded_mask_restored_only_after_exact_readback(masks, fault):
     assert image.data is None and image.format == 1
 
 
+@pytest.mark.parametrize('fault', ['ok', 'changed', 'wrong_index'])
+def test_mixed_script_reuses_verified_atlas_and_keeps_fallback(masks, fault):
+  import ctypes as ct
+  import hashlib
+  from collections import OrderedDict
+  _, renderer, rl, _ = masks
+  font = renderer._fe_hangul
+  font.texture = NS(id=9, width=8192, height=2048)
+  font.recs = {33: NS(x=16, y=4)}
+  image = NS(width=2, height=1, format=1, data=None)
+  font.glyphs[33] = NS(value=ord('A'), image=image)
+  font.glyphs[31] = NS(value=ord('?'), image=NS(format=2, data=b'fallback'))
+  reads = []
+
+  def read(texture, level, x, y, z, width, height, depth, channel, fmt, n, data):
+    reads.append((x, y))
+    ct.memmove(data, b'ab' if fault != 'changed' else b'ac', 2)
+
+  gl = NS(glGetIntegerv=lambda k, ptr: None, glGetTextureSubImage=read, glGetError=lambda: 0)
+  renderer._fe_mask_store = (gl, 9, b'')
+  renderer._fe_extra_masks = {ord('A'): (33, hashlib.sha256(b'ab').digest())}
+  renderer._fe_recent_masks = OrderedDict()
+  if fault == 'wrong_index':
+    font.glyphs[33].value = ord('B')
+  assert atlas._prepare_masks(renderer, font, '가AA?🚘', rl) is (fault == 'ok')
+  assert reads == [(16, 4)] and font.glyphs[31].image.data == b'fallback'
+  if fault == 'ok':
+    assert image.data == b'\xffa\xffb' and image.format == 2
+    assert list(renderer._fe_recent_masks) == [0, 33-atlas.HANGUL_START]
+  else:
+    assert image.data is None and image.format == 1
+
+
 def test_mask_rows_and_partial_failure_reuse(masks):
   import ctypes as ct
   import hashlib

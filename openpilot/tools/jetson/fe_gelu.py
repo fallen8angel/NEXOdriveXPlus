@@ -475,12 +475,20 @@ def reset_gpu_buffers(engine, expected=None):
   output = engine.outputs['outputs']
   if expected is not None and (not isinstance(expected, bytes) or len(expected) != output.nbytes):
     raise ValueError('Invalid FE pinned output reference')
+  mask = getattr(engine, 'fe_reset_mask', None)
   for name, binding in engine.inputs.items():
     base = int(binding.device_ptr)
+    if name == 'features_buffer' and mask is not None:
+      # Jetlink synchronizes this stream before the host mask is reused.
+      # Fill 0xffXX (NaN) with every low byte inverted. One upload even
+      # when many low bytes in the 24-frame history are 0xff.
+      np.bitwise_and(binding.host.view(np.uint16), 0xff, out=mask)
+      np.bitwise_not(mask, out=mask)
+      cudart.memcpy_h2d_async(base, mask.ctypes.data, binding.nbytes, engine.stream)
+      continue
     cudart.check(cudart._rt.cudaMemsetAsync(base, 0xff, binding.nbytes, engine.stream))
     # Neither byte of any UINT8 pixel expanded to FP16 can be 0xff.
-    # A recurrent feature can end in 0xff. Change only colliding bytes
-    # on the same stream, keeping the word NaN without a staging buffer.
+    # Keep byte corrections on small inputs and engines without a mask.
     if name not in ('img', 'big_img'):
       for offset in np.flatnonzero(binding.host.view(np.uint8) == 0xff):
         cudart.check(cudart._rt.cudaMemsetAsync(base + int(offset), 0xfe, 1, engine.stream))
@@ -509,6 +517,14 @@ def gpu_snapshot(engine, runner, stages=None, expected=None):
   return {'outputs': host.copy()}
 
 
+def _check_reset_sources(engine, feeds):
+  mask = getattr(engine, 'fe_reset_mask', None)
+  if mask is not None:
+    import numpy as np
+    if any(np.shares_memory(mask, source) for source in feeds.values()):
+      raise ValueError('FE feed overlaps reset mask')
+
+
 def checked_warm(engine, feeds, *, verify):
   """Check both synchronized startup outputs inside the pinned Jetlink warm sequence."""
   import numpy as np
@@ -524,8 +540,9 @@ def checked_warm(engine, feeds, *, verify):
     if len(outputs) >= 2 or (graph is not None) != bool(outputs):
       raise ValueError('Unexpected FE warm sequence')
     verify()
+    _check_reset_sources(engine, feeds)
     verify_pinned_inputs(engine, feeds)
-    values = gpu_snapshot(engine, run)
+    values = gpu_snapshot(engine, run, expected=outputs[0] if outputs else None)
     if engine.graph_exec is not graph:
       raise ValueError('FE graph changed during a warm inference')
     verify_device_inputs(engine, feeds, verify, snapshot=values['outputs'])
@@ -566,7 +583,20 @@ def binding_guard(engine):
   buffers = [(name, b, b.host, b.host_ptr, b.device_ptr, b.nbytes, b.host.shape, b.host.dtype)
              for side in (engine.inputs, engine.outputs) for name, b in side.items()]
 
+  mask = getattr(engine, 'fe_reset_mask', None)
+  if mask is not None:
+    import numpy as np
+    address = mask.ctypes.data
+    feature_shape = engine.inputs['features_buffer'].host.shape
+    if any(np.shares_memory(mask, host) for _, _, host, *_ in buffers):
+      raise ValueError('FE reset mask overlaps pinned storage')
+
   def verify():
+    if (getattr(engine, 'fe_reset_mask', None) is not mask or
+        (mask is not None and (engine._fe_reset_ptr != address or mask.ctypes.data != address
+                               or mask.shape != feature_shape or mask.dtype != np.uint16
+                               or not mask.flags.c_contiguous or not mask.flags.writeable))):
+      raise ValueError('FE pinned reset mask changed')
     if engine.context is not context or engine.stream != stream or len(engine.inputs) != len(buffers) - 1 or len(engine.outputs) != 1:
       raise ValueError('FE pinned replay context, stream or binding count changed')
     for name, binding, host, ptr, device, size, shape, dtype in buffers:
@@ -645,6 +675,7 @@ def pinned_replay(engine, *, verify_buffers=None):
     if stages is not None:
       stages.append(time.perf_counter_ns())
     verify()
+    _check_reset_sources(engine, feeds)
     load_verified_inputs(engine, feeds)
     value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run, stages, expected)
     verify_device_inputs(engine, feeds, verify, snapshot=value['outputs'])  # Included in both replay timing budgets.

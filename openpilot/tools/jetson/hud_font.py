@@ -219,8 +219,15 @@ def _read_mask(renderer, font, index):
   if gl.glGetError():
     return None
   mask = b''.join(buf[pos:pos+w] for pos in range(0, len(buf), stride))
-  start = (index - HANGUL_START)*32
-  return mask if hashlib.sha256(mask).digest() == hashes[start:start+32] else None
+  if index < HANGUL_START:
+    entry = renderer._fe_extra_masks.get(font.glyphs[index].value)
+    if entry is None or entry[0] != index:
+      return None
+    expected = entry[1]
+  else:
+    start = (index - HANGUL_START)*32
+    expected = hashes[start:start+32]
+  return mask if hashlib.sha256(mask).digest() == expected else None
 
 
 def _expand_mask(glyph, rl, mask=None):
@@ -300,23 +307,29 @@ def _prepare_masks(renderer, font, text, rl):
       return False
   if font is not None and font is getattr(renderer, '_fe_hangul', None):
     recent = getattr(renderer, '_fe_recent_masks', None)
+    extra = getattr(renderer, '_fe_extra_masks', {})
     try:
       for char in text:
-        offset = ord(char) - HANGUL_FIRST
-        if 0 <= offset < HANGUL_COUNT:
-          glyph = font.glyphs[HANGUL_START + offset]
-          if glyph.image.format == rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE:
-            mask = None
-            if not glyph.image.data:
-              mask = _read_mask(renderer, font, HANGUL_START + offset)
-              if mask is None:
-                return False
-            _expand_mask(glyph, rl, mask)
-          elif glyph.image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA or not glyph.image.data:
-            return False
-          if recent is not None:
-            recent[offset] = None
-            recent.move_to_end(offset)
+        code = ord(char)
+        offset = code - HANGUL_FIRST
+        if code in extra:
+          # Negative offsets share the syllable LRU without colliding with it.
+          offset = extra[code][0] - HANGUL_START
+        elif not 0 <= offset < HANGUL_COUNT:
+          continue
+        glyph = font.glyphs[HANGUL_START + offset]
+        if glyph.image.format == rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE:
+          mask = None
+          if not glyph.image.data:
+            mask = _read_mask(renderer, font, HANGUL_START + offset)
+            if mask is None:
+              return False
+          _expand_mask(glyph, rl, mask)
+        elif glyph.image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA or not glyph.image.data:
+          return False
+        if recent is not None:
+          recent[offset] = None
+          recent.move_to_end(offset)
     except (MemoryError, BufferError, AttributeError, OSError, TypeError, ValueError, OverflowError, ct.ArgumentError):
       return False  # The existing cache miss path draws the verified GL atlas directly.
   return True
@@ -371,7 +384,7 @@ def defer_hangul(module, rl):
   cls._create_stroked_text_texture, cls._world_label_texture = stroked, world
 
 
-def _from_packed(gl, font, rl, *, checksums=None):
+def _from_packed(gl, font, rl, *, checksums=None, extra=None):
   """Stream and verify the full GPU atlas, discarding redundant CPU masks where supported."""
   import numpy as np
   if _storage_height(font) != HEIGHT//2:
@@ -410,6 +423,12 @@ def _from_packed(gl, font, rl, *, checksums=None):
           if not w*h or glyph.value != HANGUL_FIRST + i - HANGUL_START:
             return False
           checksums.extend(hashlib.sha256(ffi.buffer(glyph.image.data, w*h)).digest())
+        elif extra is not None and i < HANGUL_START and w*h and i and glyph.value != ord('?'):
+          # Mixed Korean labels use this same atlas for Latin, Jamo, and punctuation.
+          # Keep both raylib fallback glyphs (index zero and '?') resident.
+          if glyph.value in extra or glyph.value >= HANGUL_FIRST:
+            return False
+          extra[glyph.value] = (i, hashlib.sha256(ffi.buffer(glyph.image.data, w*h)).digest())
         # Null the fields so UnloadFont also works after a partial failure.
         old[0] = glyph.image
         glyph.image.data = ffi.NULL
@@ -421,6 +440,8 @@ def _from_packed(gl, font, rl, *, checksums=None):
       if first < end:
         strip[:, :, 1] = alpha
       for j in range(first, end):
+        if extra is not None and font.glyphs[j].value in extra:
+          continue
         copy_rect[0] = font.recs[j]
         rect = copy_rect[0]
         rect.y = 0
@@ -524,11 +545,13 @@ def direct(renderer, rl, size):
       masks = all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
                   for name in ('_create_stroked_text_texture', '_world_label_texture'))
       checksums = bytearray() if masks else None
-      elapsed = _from_packed(gl, font[0], rl, checksums=checksums)
+      extra = {} if masks else None
+      elapsed = _from_packed(gl, font[0], rl, checksums=checksums, extra=extra)
     if elapsed is None:
       return None
     result = font[0], elapsed
     if checksums is not None:
+      renderer._fe_extra_masks = extra
       renderer._fe_mask_store = (gl, result[0].texture.id, bytes(checksums))
       renderer._fe_hangul = result[0]
       renderer._fe_recent_masks = OrderedDict()

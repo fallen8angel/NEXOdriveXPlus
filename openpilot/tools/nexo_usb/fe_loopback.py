@@ -123,8 +123,8 @@ def recovery():
       row = bench.panel_recovery(expected, replay)
       bounded = bench.verify_recovery(row, [v.tobytes() for v in expected])
       return dict(machine=platform.machine(), scope='CPU socketpair', under_700_ms=bounded, under_237_ms=row['before_237ms'],
-                  elapsed_ms=row['elapsed_ms'], quarantine_ms=row['quarantine_ms'], rejoin_frame=row['rejoin_frame'],
-                  vehicle_fallback_verified=False)
+                  elapsed_ms=row['elapsed_ms'], quarantine_ms=row['quarantine_ms'], recompute_ms=row['recompute_ms'],
+                  rejoin_frame=row['rejoin_frame'], vehicle_fallback_verified=False)
   finally:
     bench.HOME_HUD, bench.JETLINK_RENDERER = flags
 

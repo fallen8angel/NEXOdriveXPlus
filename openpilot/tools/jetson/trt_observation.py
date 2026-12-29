@@ -106,6 +106,8 @@ def _fe_load_layout(native, trt, spec):
   if type(context) is not int or context < 0:
     raise ValueError('Unknown FE execution context size')
   buffers = sum(2 * math.prod(shape) * 2 for shape in layout.values())  # FP16, two copies
+  # One pinned host mask for the recurrent H2D audit. No device allocation.
+  buffers += 2 * math.prod(layout['features_buffer'])
   _reserve_fe_load(context + buffers)
   return layout, buffers
 
@@ -164,6 +166,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       self.bindings, self.inputs, self.outputs = {}, {}, {}
       self.graph_exec, self.stream = None, None
       self.cleanup_errors = []
+      self._fe_mask_release = self._fe_reset_ptr = self.fe_reset_mask = None
       # Register each allocation immediately, including a device allocation
       # whose matching pinned-host allocation may fail next.
       with ExitStack() as cleanup:
@@ -192,6 +195,18 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
             raise RuntimeError(f'failed to bind TensorRT tensor {name}')
         self.inputs = {n: b for n, b in self.bindings.items() if b.is_input}
         self.outputs = {n: b for n, b in self.bindings.items() if not b.is_input}
+        if fe_spec is not None:
+          features = self.inputs['features_buffer']
+          if pending != features.nbytes:
+            raise ValueError('Unexpected FE reset mask size')
+          _reserve_fe_load(pending)
+          address = int(cuda.host_alloc(pending))
+          cleanup.callback(_release, cuda.host_free, address)
+          # Release the original allocation even when a binding audit
+          # detects a changed or lost pointer and aborts inference.
+          self._fe_mask_release = (cuda.host_free, address)
+          self._fe_reset_ptr = address
+          self.fe_reset_mask = vendor._np_from_ptr(address, features.shape, np.uint16)
         self.last_gpu_us = 0
         cleanup.pop_all()
 
@@ -246,6 +261,9 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       for binding in self.bindings.values():
         release(cuda.free, binding.device_ptr)
         release(cuda.host_free, binding.host_ptr)
+      if self._fe_mask_release is not None:
+        release(*self._fe_mask_release)
+        self._fe_mask_release = self._fe_reset_ptr = self.fe_reset_mask = None
       self.bindings.clear()
       self.inputs.clear()
       self.outputs.clear()

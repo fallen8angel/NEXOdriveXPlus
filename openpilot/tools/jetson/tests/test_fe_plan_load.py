@@ -91,7 +91,8 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 
 
 @pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
-                                    'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure'))
+                                    'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'reset_alloc',
+                                    'shift_reset', 'lose_reset'))
 def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # noqa: F811
   from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor, trt_observation
   from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
@@ -107,10 +108,13 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
   trt.Runtime = lambda logger: SimpleNamespace(deserialize_cuda_engine=lambda data: native)
   plan = hashlib.sha256(r.plan.read_bytes()).hexdigest()
   spec = SimpleNamespace(input_shapes={k: b.shape for k, b in verified.inputs.items()}, output_shapes={'outputs': (1, 2576)})
-  buffers = 2 * sum(b.nbytes for b in verified.bindings.values())
+  scratch = verified.inputs['features_buffer'].nbytes
+  buffers = 2 * sum(b.nbytes for b in verified.bindings.values()) + scratch
   context = 128 << 20
   floor = supervisor.RUNTIME_FLOOR
   native.device_memory_size_v2 = context
+  if fault == 'reset_alloc':
+    r.state['failure'] = ('host_alloc', 8)
   if fault == 'negative':
     native.device_memory_size_v2 = -1
   elif fault == 'boolean':
@@ -133,18 +137,39 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
       return floor + buffers - 1
     if fault == 'late_pressure' and 'malloc' in r.events:
       return floor
+    if fault == 'low_reset' and r.events.count('bind') == 7:
+      return floor + scratch - 1
     return floor + buffers
 
   monkeypatch.setattr(supervisor, 'available', available)
   checked = trt_observation.engine_class(r.vendor, fe_spec=spec)
-  if fault == 'ok':
+  if fault in ('ok', 'shift_reset', 'lose_reset'):
     engine = checked(r.plan, expected_plan_sha256=plan)
-    assert r.events.count('bind') == 7
+    assert r.events.count('bind') == 7 and r.events.count('host_alloc') == 8
+    assert engine.fe_reset_mask.nbytes == scratch == 24576
+    assert engine.fe_reset_mask.ctypes.data == engine._fe_reset_ptr
+    if fault != 'ok':
+      from openpilot.tools.jetson import fe_gelu
+      engine.context.get_tensor_address = lambda name: engine.bindings[name].device_ptr
+      verify = fe_gelu.binding_guard(engine)
+      verify()
+      engine._fe_reset_ptr = engine._fe_reset_ptr + 2 if fault == 'shift_reset' else None
+      with pytest.raises(ValueError, match='reset mask'):
+        verify()
     engine.close()
+    engine.close()
+    assert r.events.count('host_free') == 8 and r.events.index('sync') < r.events.index('host_free')
+    assert engine.fe_reset_mask is None and not engine.cleanup_errors
+  elif fault == 'reset_alloc':
+    with pytest.raises(RuntimeError, match='host_alloc'):
+      checked(r.plan, expected_plan_sha256=plan)
+    assert r.events.count('host_free') == 7 and r.events.count('free') == 7
   else:
     with pytest.raises((MemoryError, ValueError)):
       checked(r.plan, expected_plan_sha256=plan)
-    if fault == 'late_pressure':
+    if fault == 'low_reset':
+      assert r.events.count('host_alloc') == 7 and r.events.count('host_free') == 7
+    elif fault == 'late_pressure':
       assert r.events.count('malloc') == 1 and 'host_alloc' not in r.events
     elif fault == 'stream_pressure':
       assert r.events == ['context', 'stream_create', 'stream_destroy']

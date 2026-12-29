@@ -181,6 +181,45 @@ def test_verdict_requires_complete_fe_benchmark(key, value):
   assert not report['gpu_bit_exact'] and not report['synthetic_passed']
 
 
+@pytest.mark.parametrize('fault', ['worker_error', 'trial_error', 'failed_phase', 'build_failure',
+                                  'worker_failed', 'trial_failed', 'loading_failed', 'ambiguous_replay', 'missing_state'])
+def test_success_cannot_coexist_with_failure_evidence(fault):
+  result = proof()
+  row = result['trials'][0]
+  if fault == 'worker_failed':
+    result['state'] = 'failed'
+  elif fault == 'trial_failed':
+    row.update(state='failed', failed_phase='fe_replay')
+  elif fault in ('loading_failed', 'ambiguous_replay'):
+    result['state'] = 'failed'
+    row.update(state='failed', failed_phase='loading' if fault == 'loading_failed' else 'fe_replay')
+  elif fault == 'missing_state':
+    row.pop('state')
+  elif fault == 'worker_error':
+    result['error'] = 'private/path'
+  elif fault == 'trial_error':
+    row['error'] = 'private/path'
+  elif fault == 'failed_phase':
+    row['failed_phase'] = 'loading'
+  else:
+    row['failure_diagnosis'] = dict(category='memory_allocation_failed', text='private/path')
+  report = study.verdict(result)
+  assert not report['synthetic_passed'] and not report['gpu_bit_exact']
+  assert 'output_sha256' not in report and 'private/path' not in str(report)
+
+
+def test_failed_long_replay_preserves_only_the_completed_short_comparison():
+  result = proof()
+  result['state'] = 'failed'
+  row = result['trials'][0]
+  row.update(state='failed', failed_phase='fe_paced', paced={'late': 1})
+  row['inference_checkpoints']['paced'] = 3 << 30
+  report = study.verdict(result, paced=True)
+  assert report['gpu_bit_exact'] and not report['synthetic_passed'] and report['reason'] == 'GPU_9001'
+  row['gpu_replay']['candidate_call_ms'].update(maximum=50., at_least_50_ms=1)
+  assert not study.verdict(result, paced=True)['gpu_bit_exact']
+
+
 @pytest.mark.parametrize('failure', ['missing', 'published', 'activation', 'cleanup', 'sha', 'different', 'raw', 'slow', 'cpu'])
 def test_verdict_rejects_incomplete_or_inexact_claims(failure):
   result = proof()

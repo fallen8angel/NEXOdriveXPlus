@@ -632,9 +632,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     def prepare(index):
       if trial['name'] == fe_gelu.TRIAL:
         from openpilot.tools.jetson.engine_candidates import load_verified_inputs
+        if index is not None:
+          verify_pinned()
         load_verified_inputs(engine, feeds)
         if index is not None:
-          fe_gelu.reset_gpu_buffers(engine)
+          fe_gelu.reset_gpu_buffers(engine, expected=expected)
       else:
         for name, value in feeds.items():
           np.copyto(engine.host_input(name), value)
@@ -651,6 +653,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       # All benchmark calls use exactly the same stimulus as the checked warm run.
       # Retain 5,152 bytes, never a view reused by the next asynchronous transfer.
       host, graph = engine.outputs['outputs'].host, engine.graph_exec
+      # Use these bytes both for comparison and to initialize each repeated
+      # output. A constant NaN can have the same low byte as a correct result.
       expected = host.tobytes()
       replay, verify_pinned = fe_gelu.pinned_replay(engine, verify_buffers=verify_buffers)
 
@@ -668,7 +672,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     timing = benchmark_engine(engine, prepare, {n: tuple(v['shape']) for n, v in expected_io['outputs'].items()},
                               {n: b.dtype for n, b in engine.outputs.items()}, samples=samples, verify=check_repeat)
     if trial['name'] == fe_gelu.TRIAL:
-      fe_gelu.reset_gpu_buffers(engine)
+      verify_pinned()
+      fe_gelu.reset_gpu_buffers(engine, expected=expected)
       values = engine.run()
       validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
       check_repeat(values)

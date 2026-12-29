@@ -302,7 +302,7 @@ def test_alpha_plane_upload_verifies_every_byte(monkeypatch, fault):
   assert b''.join(sent) == (data.tobytes() if fault in ('ok', 'readback') else b'')
 
 
-@pytest.mark.parametrize('fault', ['ok', 'crop', 'exception', 'rect', 'upload', 'readback', 'unused'])
+@pytest.mark.parametrize('fault', ['ok', 'mixed', 'crop', 'exception', 'rect', 'upload', 'readback', 'unused'])
 def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
   for key, value in (('WIDTH', 8), ('HEIGHT', 32), ('GLYPH_ROWS', 4)):
     monkeypatch.setattr(atlas, key, value)
@@ -347,16 +347,23 @@ def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
   rl = NS(ffi=ffi, rl=lib, PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA=2))
   gl = NS(glGetTextureSubImage=read, glTextureSubImage2D=write, glGetError=lambda: int(fault == 'upload' and len(sent) == 3))
   monkeypatch.setattr(atlas, '_replace', lambda *a, upload: upload(9))
-  if fault == 'exception':
+  if fault == 'mixed':
+    import hashlib
+    for glyph, code in zip(font.glyphs, ' A?', strict=True):
+      glyph.value = ord(code)
+    extra = {}
+    assert atlas._from_packed(gl, font, rl, checksums=bytearray(), extra=extra) is not None
+    assert extra == {ord('A'): (1, hashlib.sha256(b'"').digest())}
+  elif fault == 'exception':
     with pytest.raises(ValueError):
       atlas._from_packed(gl, font, rl)
   else:
     assert (atlas._from_packed(gl, font, rl) is not None) == (fault == 'ok')
   # Every slot is either untouched, replaced, or null. No dangling source.
   expected = [b'\xff!', b'\xff"', b'\xffC']
-  if fault in ('crop', 'exception', 'rect'):
+  if fault in ('crop', 'exception', 'rect', 'mixed'):
     expected[1] = b'"' if fault == 'rect' else None
-  if fault not in ('ok', 'upload'):
+  if fault not in ('ok', 'upload', 'mixed'):
     expected[2] = b'C'
   if fault == 'rect':
     expected[0] = None
@@ -364,7 +371,7 @@ def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
   assert released == [v for v, r in zip((b'!', b'"', b'C'), expected, strict=True) if v != r]
   assert len(set(strips)) <= 1
   assert [rect.y for rect in recs] == [4, 4, 9 if fault == 'unused' else 8]
-  if fault == 'ok':
+  if fault in ('ok', 'mixed'):
     mask = np.zeros((16, 8), np.uint8)
     mask[4, 1:3], mask[8, 3], mask[-3:, -3:] = [33, 34], 67, 255
     assert b''.join(sent) == mask.tobytes()

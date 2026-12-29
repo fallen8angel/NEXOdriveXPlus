@@ -177,9 +177,10 @@ def test_reset_disagrees_with_each_byte_of_every_finite_fp16_reference(monkeypat
     fe.reset_gpu_buffers(engine, expected.tobytes()[:-1])
 
 
+@pytest.mark.parametrize('pinned', [False, True])
 @pytest.mark.parametrize('word', [0, 6144, 12287])
 @pytest.mark.parametrize('raw', [False, True])
-def test_skipped_low_byte_in_recurrent_h2d(monkeypatch, word, raw):
+def test_skipped_low_byte_in_recurrent_h2d(monkeypatch, word, raw, pinned):
   from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
   engine, _ = fe_engine()
   engine.stream, engine.graph_exec = 7, object()
@@ -187,7 +188,20 @@ def test_skipped_low_byte_in_recurrent_h2d(monkeypatch, word, raw):
   binding = engine.inputs['features_buffer']
   feeds = {name: np.zeros_like(item.host) for name, item in engine.inputs.items()}
   feeds['features_buffer'].view(np.uint16).flat[word] = 0x3bff  # finite, low byte matches memset(0xff)
-  tx = InputTransfers(engine, lambda *_: np.copyto(tx.device_output, out), monkeypatch)
+  uploads = []
+  if pinned:
+    engine.fe_reset_mask = np.empty(binding.host.shape, dtype=np.uint16)
+    engine._fe_reset_ptr = engine.fe_reset_mask.ctypes.data
+
+  def upload(dst, src, size, stream):
+    if dst == binding.device_ptr:
+      assert (src, size, stream) == (engine._fe_reset_ptr, 24576, 7)
+      uploads.append(src)
+      np.copyto(device.view(np.uint16), engine.fe_reset_mask)
+    else:
+      np.copyto(tx.device_output, out)
+
+  tx = InputTransfers(engine, upload, monkeypatch)
   device = tx.by_device[binding.device_ptr][1]
   omit = False
 
@@ -209,6 +223,61 @@ def test_skipped_low_byte_in_recurrent_h2d(monkeypatch, word, raw):
   with pytest.raises(ValueError, match='pinned input changed.*features_buffer'):
     replay(feeds, raw=raw, expected=bytes(out.nbytes))
   assert replay.io_readbacks() == 1
+  assert uploads == ([engine._fe_reset_ptr] * 2 if pinned else [])
+
+
+@pytest.mark.parametrize('fault', ['host', 'swap', 'address', 'shape', 'readonly', 'feed'])
+def test_feature_mask_preserves_pinned_ownership(monkeypatch, fault):
+  from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
+  engine, _ = fe_engine()
+  engine.stream, engine.graph_exec = 7, None
+  binding = engine.inputs['features_buffer']
+  mask = binding.host.view(np.uint16) if fault == 'host' else np.zeros_like(binding.host, dtype=np.uint16)
+  engine.fe_reset_mask, engine._fe_reset_ptr = mask, mask.ctypes.data
+  feeds = {k: b.host.copy() for k, b in engine.inputs.items()}
+  engine.run = lambda: pytest.fail('unsafe inference')
+  InputTransfers(engine, lambda *_: pytest.fail('unsafe transfer'), monkeypatch)
+  with pytest.raises(ValueError, match='reset mask'):
+    replay, _ = fe.pinned_replay(engine)
+    if fault == 'swap':
+      engine.fe_reset_mask = mask.copy()
+      engine._fe_reset_ptr = engine.fe_reset_mask.ctypes.data
+    elif fault == 'address':
+      engine._fe_reset_ptr += 2
+    elif fault == 'shape':
+      engine.fe_reset_mask = mask.reshape(-1)
+    elif fault == 'readonly':
+      mask.flags.writeable = False
+    elif fault == 'feed':
+      feeds['features_buffer'] = mask.view(np.float16)
+    replay(feeds)
+
+
+def test_pinned_feature_mask_differs_in_both_bytes_for_every_finite_fp16(monkeypatch):
+  from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
+  engine, _ = fe_engine()
+  engine.stream = 7
+  feature = engine.inputs['features_buffer']
+  bits = feature.host.view(np.uint16)
+  engine.fe_reset_mask = np.empty_like(bits)
+  engine._fe_reset_ptr = engine.fe_reset_mask.ctypes.data
+
+  def upload(dst, src, size, stream):
+    if dst == feature.device_ptr:
+      assert (src, size, stream) == (engine._fe_reset_ptr, feature.nbytes, engine.stream)
+      np.copyto(device.view(np.uint16), engine.fe_reset_mask)
+
+  tx = InputTransfers(engine, upload, monkeypatch)
+  device = tx.by_device[feature.device_ptr][1]
+  words = np.arange(65536, dtype=np.uint16)
+  finite = words[np.isfinite(words.view(np.float16))]
+  assert finite.size == 63488
+  for start in range(0, finite.size, bits.size):
+    bits[:] = np.resize(finite[start:start + bits.size], bits.shape)
+    device.fill(0)
+    fe.reset_gpu_buffers(engine)
+    assert np.isnan(device).all()
+    assert np.all(device.view(np.uint8) != bits.view(np.uint8))
 
 
 def test_fe_image_reset_cannot_match_any_uint8_pixel_byte():

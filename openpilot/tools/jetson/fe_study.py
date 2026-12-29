@@ -180,7 +180,18 @@ def verdict(result, *, paced=False):
             and row.get('reference_status') == 'original_cpu_replay_compared'
             and isinstance(out, dict) and out.get('finite') is True and out.get('dtype') == 'float16'
             and out.get('shape') == [1, 2576] and all(type(n) is int for n in out['shape']))
-  exact = (same and same_inputs and bounded and plan_seen and intact and repeats
+  # A failed timing check can retain bit parity. A successful worker or
+  # trial with failure fields, or a failed build, cannot certify any replay.
+  completed = (result.get('state') == 'passed' and row.get('state') == 'fe_replay_passed'
+               and 'error' not in result and 'error' not in row and 'failed_phase' not in row)
+  # Preserve the short replay evidence when the subsequent long test
+  # fails, or the short replay itself exceeded the timing budget.
+  timing_ok = fe.accepted(gpu, require_timing=True)
+  failed_after_replay = (result.get('state') == row.get('state') == 'failed'
+                         and ((row.get('failed_phase') == 'fe_replay' and not timing_ok)
+                              or (paced and row.get('failed_phase') == 'fe_paced' and timing_ok)))
+  consistent = row.get('failure_diagnosis') is None and (completed or failed_after_replay)
+  exact = (same and same_inputs and bounded and plan_seen and intact and repeats and consistent
            and gpu.get('replay_sha256') == fe.paced_binding(cpu['reference'], digests[0], plan)
            and row.get('fe_bindings_verified') is True and row.get('fe_warm_verified') is True
            and row.get('fe_device_inputs_verified') is True and result.get('model_sha256') == MODEL_SHA
@@ -191,8 +202,7 @@ def verdict(result, *, paced=False):
            and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
            and fe.accepted(gpu, require_gpu=True)
            and row.get('cuda_graph_active') is gpu['cuda_graph_captured'])
-  checked = (exact and result.get('state') == 'passed' and row.get('state') == 'fe_replay_passed'
-             and fe.accepted(gpu, require_timing=True))
+  checked = exact and completed and timing_ok
   answer = dict(synthetic_passed=checked, cpu_passed=cpu_ok, trt_version_verified=result.get('trt_version') == '10.3.0',
                 fe_runtime_verified=runtime_ok)
   answer.update(same_outputs=same, same_inputs=same_inputs, memory_profile_verified=bounded, heap=memory, gpu_bit_exact=exact)
@@ -307,7 +317,7 @@ def verdict(result, *, paced=False):
                         'RAM_FLOOR' if low_observed or not cpu_reserved or (gpu is not None and not reserved)
                         or (isinstance(inference, dict) and len(inference) != len(active_mib)) else
                         'FE_RUNTIME' if not runtime_ok and ('trt_version' in result or gpu is not None) else
-                        'GPU_TIMING' if exact and not fe.accepted(gpu, True) else 'GPU_REPLAY' if gpu is not None else 'TRT_BUILD_OR_LOAD')
+                        'GPU_TIMING' if exact and not timing_ok else 'GPU_REPLAY' if gpu is not None else 'TRT_BUILD_OR_LOAD')
   return answer
 
 

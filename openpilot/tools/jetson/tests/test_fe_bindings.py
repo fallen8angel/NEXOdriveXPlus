@@ -37,10 +37,11 @@ def fe_engine():
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype',
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
+  'repeat_byte_warmup', 'repeat_byte_sample', 'repeat_byte_final',
   'repeat_ptr', 'repeat_stream', 'repeat_registration', 'repeat_context',
   'stale_warmup', 'stale_sample', 'stale_final', 'failed_reset', 'input_reset_failure', 'readback_sync_failure',
   'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
-  'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
+  'startup_graph_skipped_byte', 'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
   'startup_graph_swap', 'startup_graph_after', 'startup_raw_overwrite', 'startup_graph_overwrite',
   'preload_low', 'preload_low_after', 'postload_low', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered',
@@ -103,7 +104,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     transfers.stream_sync = fail_sync
 
   warming = True
-  failed_repeat = {'repeat_warmup': 1, 'repeat_final': 6, 'repeat_final_input_bit': 6, 'repeat_final_missing_h2d': 6}.get(fault, 5)
+  failed_repeat = {'repeat_byte_warmup': 1, 'repeat_byte_final': 6,
+                   'repeat_warmup': 1, 'repeat_final': 6, 'repeat_final_input_bit': 6, 'repeat_final_missing_h2d': 6}.get(fault, 5)
 
   def warm():
     nonlocal warming
@@ -144,13 +146,23 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       elif broken == 'stream':
         engine.stream += 1
       device[:, :-1] = 0
-      if broken != 'stale':
+      if broken == 'skipped_byte':
+        device.view(np.uint8)[0, -1] = 0  # Leave the previous low byte on the device.
+      elif broken != 'stale':
         device[0, -1] = {'nan': np.nan, 'signed_zero': -0., 'tail': 1.}.get(broken, 0.)
       host = items['outputs'].host
       np.copyto(host, device)
       return {'outputs': host.copy() if broken == 'detached' else host}
     calls.append('run')
     transfers.enqueue(fault.removeprefix('repeat_').removeprefix('final_') if calls.count('run') == failed_repeat else None)
+    if fault.startswith('repeat_byte_') and calls.count('run') == failed_repeat:
+      # Last FP16 output is +0, as in the verified warm run. Skip the low
+      # byte on the device and let both D2H copies complete normally.
+      device.view(np.uint8)[0, :-2] = 0
+      device.view(np.uint8)[0, -1] = 0
+      host = items['outputs'].host
+      np.copyto(host, device)
+      return {'outputs': host}
     device.fill(0)
     if fault == 'dip_benchmark':
       items['outputs'].host.fill(0)
