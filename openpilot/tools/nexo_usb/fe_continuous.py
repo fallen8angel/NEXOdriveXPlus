@@ -1,4 +1,4 @@
-"""Workstation FE CPU parity with uninterrupted histories. No vehicle data, network, USB or GPU."""
+"""Independent FE histories. CPU-only CLI and isolated replay diagnostics. No vehicle data or transport endpoints."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 import hashlib
@@ -128,6 +128,52 @@ def _capture(spec, frames, run):
   return _Reference(rows, _binding(spec, frames, rows))
 
 
+def paced_continuous(spec, reference, run, *, plan_sha256, deadline_ns, sleep=time.sleep, observe=None):
+  """Diagnostic only. The caller owns the supervised runner, plan and absolute watchdog deadline.
+
+  Reuse the pinned runner's sentinel uploads and six input readbacks. No device
+  launcher or approval here. This history cannot replace the 61-reset control.
+  """
+  import numpy as np
+  from openpilot.tools.jetson import engine_experiments, fe_study
+  frames = fe.PACED_FRAMES
+  _contract(spec, frames)
+  if (not fe._sha(plan_sha256) or getattr(run, 'targeted_reset', None) is not True
+      or not callable(getattr(run, 'io_readbacks', None))):
+    raise ValueError('Missing FE plan or continuous runner checks')
+  budget = dict(fe_deadline_ns=deadline_ns)
+  clock = engine_experiments._fe_paced_clock(budget)
+  if budget['paced_remaining_ns'] > fe_study.WATCHDOG_S * 10**9:
+    raise ValueError('Invalid FE watchdog deadline')
+  if type(reference) is not _Reference or _binding(spec, frames, reference.rows) != reference.binding:
+    raise ValueError('Changed or foreign FE reference')
+  stimuli = _stimuli(spec, frames)
+
+  def uninterrupted(step):
+    # _capture owns the original queue and saved output history. Never
+    # inject those predictions into this candidate's packed feedback.
+    state = np.zeros(spec.packed_nelem, np.float32)
+    for index in range(frames):
+      image, controls = next(stimuli)
+      state[:12] = controls
+      saved = reference.rows[index]
+      if _stimulus_hash(image, state) != saved[:32]:
+        raise ValueError(f'FE stimulus changed at frame {index + 1}')
+      output = step(None, saved[32:64].hex(), saved[64:], stimulus=(image, state, index == 0))
+      del image
+      state[12:] = output[0, spec.output_slices['hidden_state']]
+
+  result, output_hash = fe._paced_frames(spec, run, uninterrupted, frames, clock=clock, sleep=sleep, observe=observe, jetlink=True)
+  result.update(gpu_verified=False, driving_approved=False, synthetic=True, paced_remaining_ns=budget['paced_remaining_ns'])
+  if output_hash is not None:
+    next(stimuli, None)  # The slot driver stops immediately after the last output check.
+    result['continuous_sha256'] = hashlib.sha256(b'FE-continuous-v1' + reference.binding +
+                                               bytes.fromhex(plan_sha256 + output_hash)).hexdigest()
+  result['continuous_checks_passed'] = (output_hash is not None and result['jetlink_frames'] == frames
+                                        and result['jetlink_resets'] == 1 and fe._paced_checks(result))
+  return result
+
+
 def compare(spec, queue_type, reference, candidate, frames, progress=None, *, link=None, clock=time.monotonic_ns, on_slow=None):
   """Keep one pair in flight and no previous image/output list. Never reset on mismatch."""
   import numpy as np
@@ -148,6 +194,9 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
   # At most 9001 x 11 signed nanosecond deltas. No retained tensors, no
   # per-frame logging on the measured path, even if every pair is late.
   samples = np.empty((frames, len(_PHASES)), np.int64)
+  # Jetlink reports its own queue interval in the response. It overlaps
+  # request time and must not be added to the measured pair duration.
+  queue_us = np.empty(frames, np.uint32) if link is not None else None
   history = hashlib.sha256()
   verified = 0
   previous = clock()
@@ -203,6 +252,7 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
           return outputs
 
         observed = link.exchange(image, states[1], i == 1, execute)
+        queue_us[i - 1] = link.client.last_timings[1]
         if not np.array_equal(states[0].view(np.uint32), states[1].view(np.uint32)):
           raise ValueError(f'FE packed state changed after reply at frame {i}')
         if (verified != i or type(link.completed) is not int or link.completed != i
@@ -237,6 +287,8 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
   row = result.get('recurrent', {})
   if link is not None:
     result.update(jetlink_frames=link.completed, jetlink_resets=link.resets, verified_inputs=verified, inputs_sha256=history.hexdigest())
+    result['server_queue_ms'] = dict(samples=i, maximum=int(queue_us[:i].max()) / 1000, p95=float(np.percentile(queue_us[:i], 95)) / 1000)
+    result['slow_frame_queue_us'] = {int(j) + 1: int(queue_us[j]) for j in np.flatnonzero(samples[:i].sum(axis=1) >= fe.PERIOD_NS)}
   # Unpaced, paired CPU work. Include the next stimulus, both histories and
   # reference waits in the total. These diagnostics cannot approve GPU timing.
   result.update(_timing_summary(samples[:i], link is not None, on_slow))

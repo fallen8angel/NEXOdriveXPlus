@@ -96,7 +96,7 @@ def test_rejects_wrong_engine_or_wire_response_and_abandons_history(vendor, monk
   assert len(calls) == int(fault not in ('sha', 'skip', 'reset'))
 
 
-@pytest.mark.parametrize('fault', ['none', 'delay', 'changed_input', 'wrong_feedback'])
+@pytest.mark.parametrize('fault', ['none', 'delay', 'changed_input', 'wrong_feedback', 'request_ulp', 'reply_ulp'])
 def test_paced_uses_received_inputs_and_charges_reply_to_same_slot(vendor, monkeypatch, fault):
   from openpilot.tools.jetson import model_accuracy
   module, spec = vendor
@@ -118,7 +118,11 @@ def test_paced_uses_received_inputs_and_charges_reply_to_same_slot(vendor, monke
   def exchange(self, image, state, reset, call):
     if fault == 'changed_input':
       image[0, 0, 0, 0] ^= 1
+    if not reset and fault == 'request_ulp':
+      state.view(np.uint32)[12] ^= 1
     values = original(self, image, state, reset, call)
+    if not reset and fault == 'reply_ulp':
+      state.view(np.uint32)[12] ^= 1
     if fault == 'delay':
       now[0] += fe.PERIOD_NS
     return values
@@ -135,6 +139,11 @@ def test_paced_uses_received_inputs_and_charges_reply_to_same_slot(vendor, monke
   def play():
     return fe.paced_replay((dict(sha256=spec.sha256), spec, evidence, expected), run, jetlink=True, plan_sha256='a'*64,
                            clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + round(s*1e9)))
+  if fault.endswith('_ulp'):
+    with pytest.raises(ValueError, match='packed state'):
+      play()
+    assert len(calls) == (9 if fault == 'request_ulp' else 10)
+    return
   if fault == 'changed_input':
     with pytest.raises(ValueError, match='input history'):
       play()

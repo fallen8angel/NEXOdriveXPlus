@@ -604,7 +604,8 @@ def test_paced_summary_requires_post_replay_reserve(available):
     fe_bench.summarize(reply, True, paced=True)
 
 
-@pytest.mark.parametrize('fault', ['none', 'hash', 'setup', 'sync', 'readback', 'before', 'after', 'check_late', 'check_back'])
+@pytest.mark.parametrize('fault', ['none', 'hash', 'setup', 'sync', 'readback', 'before', 'after', 'check_late', 'check_back',
+                                   'first_missing', 'raw_extra', 'repeat_missing', 'bad_initial'])
 def test_gpu_checks_each_nested_clock_before_reducing_to_percentiles(monkeypatch, fault):
   from openpilot.tools.jetson.tests.test_fe_parity import evidence
   np = pytest.importorskip('numpy')
@@ -638,7 +639,13 @@ def test_gpu_checks_each_nested_clock_before_reducing_to_percentiles(monkeypatch
     calls[0] += 1
     return {'outputs': np.zeros((1, 2576), np.float16)}
 
-  run.io_readbacks = lambda: calls[0]
+  # Missing and extra transfers in adjacent calls leave the total at 444.
+  def reads():
+    n = calls[0]
+    if fault == 'bad_initial' and not n:
+      return False
+    return n + {'first_missing': -int(n == 1), 'raw_extra': int(n == 26), 'repeat_missing': -int(n == 27)}.get(fault, 0)
+  run.io_readbacks = reads
   monkeypatch.setattr(fe, 'platform', SimpleNamespace(machine=lambda: 'aarch64'))
   monkeypatch.setattr(fe, 'time', SimpleNamespace(perf_counter_ns=lambda: now[0]))
   monkeypatch.setattr(fe, '_input_hash', hash_feed)
@@ -653,7 +660,12 @@ def test_gpu_checks_each_nested_clock_before_reducing_to_percentiles(monkeypatch
       if fault == 'check_back':
         now[0] -= 1
   monkeypatch.setattr(fe, 'record', record)
-  if fault == 'check_late':
+  stop = {'bad_initial': 0, 'first_missing': 1, 'raw_extra': 26, 'repeat_missing': 27}
+  if fault in stop:
+    with pytest.raises(ValueError, match='readback'):
+      fe.gpu_check({}, engine, baseline=baseline, replay=run)
+    assert calls[0] == stop[fault]
+  elif fault == 'check_late':
     result = fe.gpu_check({}, engine, baseline=baseline, replay=run)
     assert not fe.accepted(result, require_timing=True) and result['bit_exact']
     assert result['candidate_call_ms']['maximum'] == 51. and result['candidate_call_ms']['at_least_50_ms'] == 1

@@ -10,7 +10,7 @@ np = pytest.importorskip('numpy')
 MS = 1_000_000
 
 
-def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None):
+def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None, runtime=12 * MS):
   now = completed = 0
   feeds = {'img': np.zeros(1, np.float16)}
   output = np.zeros((1, 2576), np.float16)
@@ -46,7 +46,7 @@ def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0,
     completed += 1
     if calls is not None:
       calls.append(completed)
-    now += 12 * MS
+    now += runtime if completed == at else 12 * MS
     return dict(outputs=output)
 
   def verify(*args):
@@ -95,3 +95,26 @@ def test_readback_counts_cannot_cancel_across_frames(monkeypatch, delta):
   with pytest.raises(ValueError, match='readback.*149'):
     play(monkeypatch, 149, skipped=delta, calls=calls)
   assert len(calls) == 149
+
+
+def test_zero_runtime_hidden_by_preparation_and_validation(monkeypatch):
+  result = play(monkeypatch, 9001, upload=MS, runtime=0, check=2 * MS)
+  assert not fe.paced_passed(result)
+  assert result['timing_failure_frame'] == 9001 and result['late'] == 1
+
+
+def test_terminal_counter_is_still_checked_after_comparison(monkeypatch):
+  reads = 0
+  original = fe._readback_delta
+
+  def change(readbacks, before, calls):
+    nonlocal reads
+    reads += 1
+    if reads == 4:  # Same call count, after a detected third-frame delay.
+      return original(lambda: readbacks() + 1, before, calls)
+    return original(readbacks, before, calls)
+
+  monkeypatch.setattr(fe, '_readback_delta', change)
+  with pytest.raises(ValueError, match='readback.*3'):
+    play(monkeypatch, 3, check=38 * MS)
+  assert reads == 4

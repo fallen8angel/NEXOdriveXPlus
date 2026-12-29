@@ -311,6 +311,7 @@ def test_slow_frames_keep_correlated_stages_and_summary(small_spec, monkeypatch)
       nonlocal now
       now += 4_000_000
       response = super().exchange(image, state, reset, call)
+      self.client.last_timings = (0, self.completed * 100, 1000)
       now += 5_000_000
       return response
 
@@ -333,6 +334,8 @@ def test_slow_frames_keep_correlated_stages_and_summary(small_spec, monkeypatch)
   monkeypatch.setattr(fe, 'record', check)
   result = bench.compare(small_spec, None, constant, candidate, 3, link=Delayed(small_spec), clock=lambda: now)
   assert result['pairs_at_least_50_ms'] == 2 and result['jetlink_ms']['maximum'] == 9
+  assert result['slow_frame_queue_us'] == {2: 200, 3: 300}
+  assert result['server_queue_ms']['maximum'] == .3
   slow = result['slow_pairs_ns']
   assert [(x['frame'], x['pair']) for x in slow] == [(2, 65_000_000), (3, 50_000_000)]
   assert slow[0]['stimulus'] == 50_000_000 and slow[0]['output_check'] == 0
@@ -537,3 +540,112 @@ def test_serial_history_crosses_148_detects_last_signed_zero_and_timeout(small_s
   assert row['max_abs_error'] == 0. and row['signed_zeros'] == 1
   assert report['pairs_at_least_50_ms'] == 1 and report['slow_pairs_ns'][0]['frame'] == n
   assert report['bit_exact'] is report['within_pair_budget'] is report['gpu_verified'] is False
+
+
+def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
+  # This check must be independent of the candidate's conversion table.
+  raw = np.arange(3 * 6144 + 7, dtype=np.uint8)
+  feeds = {'img': raw, 'big_img': raw[::-1].copy(), 'controls': np.array([-0., 0.], np.float16)}
+  expected = fe._input_hash({k: v.astype(np.float16) for k, v in feeds.items()})
+  take, sizes = np.take, []
+
+  def checked(table, indices, *, out, mode):
+    sizes.append(indices.size)
+    assert out.nbytes + indices.size * np.dtype(np.intp).itemsize <= 61440
+    return take(table, indices, out=out, mode=mode)
+
+  monkeypatch.setattr(np, 'take', checked)
+  assert fe._input_hash(feeds, original=True) == expected
+  assert sum(sizes) == raw.size * 2
+  raw[-1] ^= 1
+  assert fe._input_hash(feeds, original=True) != expected
+
+
+@pytest.mark.parametrize('fault', ['none', 'hidden', 'readback', 'history', 'restart', 'damaged', 'last', 'early', 'watchdog'])
+def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
+  from openpilot.tools.jetson import engine_experiments, fe_jetlink
+  # One full-length run. Shorten fault injection only, without changing the per-frame period.
+  frames = 9001 if fault == 'none' else 150
+  monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
+  now = calls = seen = 0
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+
+  def predict(index):
+    values = _zero(None)
+    values['outputs'][0, 1064] = index % 251
+    return values
+
+  def cpu(feeds):
+    nonlocal seen
+    seen += 1
+    return predict(seen)
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal now, calls
+    if fault == 'early' and calls == 148:
+      now += fe.PERIOD_NS
+    before_launch()
+    calls += 1
+    now += 2_000_000
+    output = predict(calls)
+    assert output['outputs'].tobytes() == expected
+    if fault == 'hidden' and calls == 149:
+      output['outputs'].view(np.uint16)[0, 1575] ^= 1
+    return output
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: 444 + calls - int(fault == 'readback' and calls == 149)
+  saved = bench._capture(small_spec, frames, cpu)
+  if fault == 'damaged':
+    saved = saved._replace(rows=saved.rows[::-1])
+  record, exchange = fe.record, fe_jetlink.Replay.exchange
+
+  def check(*args):
+    nonlocal now
+    record(*args)
+    if fault == 'last' and calls == frames:
+      now += 48_000_000
+
+  def request(self, image, state, reset, call):
+    assert reset == (calls == 0)
+    assert state[12] == calls % 251
+    if fault == 'history' and calls == 148:
+      state.view(np.uint32)[12] ^= 1
+    output = exchange(self, image, state, reset, call)
+    if fault == 'restart' and calls == 149:
+      self.resets += 1
+    return output
+
+  monkeypatch.setattr(fe, 'record', check)
+  monkeypatch.setattr(fe_jetlink.Replay, 'exchange', request)
+  def play():
+    return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait,
+                                  deadline_ns=frames * fe.PERIOD_NS - int(fault == 'watchdog'))
+
+  errors = {'damaged': ('reference', 0), 'history': ('packed state', 148), 'readback': ('readback', 149),
+            'restart': ('history', 149), 'watchdog': ('watchdog', 0)}
+  if fault in errors:
+    reason, stop = errors[fault]
+    with pytest.raises((TimeoutError, ValueError), match=reason):
+      play()
+    assert calls == stop
+    return
+  result = play()
+  assert seen == frames
+  assert result['continuous_checks_passed'] is (fault == 'none')
+  assert result['gpu_verified'] is result['driving_approved'] is result['physical_hud_verified'] is False
+  assert not fe.paced_passed(result, require_jetlink=True)
+  assert result['jetlink_resets'] == 1 and calls == result['io_readbacks'] == result['jetlink_frames']
+  if fault == 'none':
+    assert calls == 9001 and result['outputs']['elements'] == 23186576 and len(result['continuous_sha256']) == 64
+    assert now == 450_002_000_000 and result['max_work_ns'] == 2_000_000
+  elif fault == 'hidden':
+    assert calls == result['outputs']['first_difference'] == 149 and result['outputs']['hidden_differences'] == 1
+  elif fault == 'early':
+    assert calls == 148 and result['timing_failure_frame'] == 149
+  elif fault == 'last':
+    assert calls == result['timing_failure_frame'] == frames and result['max_work_ns'] == 50_000_000

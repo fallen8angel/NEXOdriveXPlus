@@ -295,6 +295,47 @@ def test_one_missing_renderer_can_only_report_end_snapshot(monkeypatch, capsys, 
     assert '72.2500 → 72.5000 → 72.7500초' in out and '종료 시점 추적만' in out
 
 
+@pytest.mark.parametrize('fault', ['none', 'renderer', 'empty_trace', 'absent', 'invalid'])
+def test_panel_gap_cannot_bridge_missing_counter_even_with_live_renderer(capsys, fault):
+  # Recreate the observed Jetson timing. The empty trace is a separate
+  # injection: a fresh supervisor report does not authenticate the panel PID.
+  hud = HudPipelineTrace()
+  for at in (106.0414, 106.2414, 106.4414, 106.6414, 106.7414):
+    hud.panel(now=at, mode='vehicle')
+  rows = []
+
+  def observe(at, *, middle=False):
+    trace = hud.snapshot(now=at)
+    pipeline = dict(renderer_running=True, renderer_pid=7, trace=trace, encoder_queue_skips=8,
+                    jetson_last_panel_send_mono=trace['last_write_mono'])
+    if middle:
+      if fault == 'renderer':
+        pipeline = {}
+      elif fault == 'empty_trace':
+        pipeline.update(trace={}, encoder_queue_skips=0, jetson_last_panel_send_mono=None)
+      elif fault == 'absent':
+        del trace['panel_gap_count']
+      elif fault == 'invalid':
+        trace['panel_gap_count'] = False
+    peer = dict(host_pid=5, jetson_boot_id='same', jetson_state_mono=at, hud_pipeline=pipeline)
+    rows.append((at, at, 50., dict(pid=2, connection_id=3, updated=at, state='connected', peer=peer)))
+
+  observe(106.75)
+  observe(106.7652)
+  hud.panel(now=106.8414, mode='vehicle')
+  hud.panel(now=106.9414, mode='vehicle')
+  observe(107.0333, middle=True)
+  hud.panel(now=107.1018, mode='vehicle')
+  observe(107.2896)
+  observe(107.30)
+  check.analyze(rows)
+  out = capsys.readouterr().out
+  assert '106.9414~107.1018초 · 160.4ms' in out
+  assert f"'패널 지연': {int(fault == 'none')}" in out
+  assert "'인코더 생략': 0" in out and '재시작·카운터 초기화 0' in out
+  assert ('누락 구간은 미확인' in out) == (fault != 'none')
+
+
 def stepped_timeline(monkeypatch, step):
   # NEXO stores the marker and triggering event together. Both reads are AFTER correction.
   wall = [1100.]

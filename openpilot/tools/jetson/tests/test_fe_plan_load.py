@@ -2,6 +2,8 @@
 import hashlib
 import mmap
 import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -56,6 +58,86 @@ def test_fe_plan_buffer(runtime, case):  # noqa: F811
     assert not r.events
   assert len(seen) == int(case in ('valid', 'swapped', 'changed', 'error', 'null'))
   assert all(raw.closed for raw in seen) and not r.live
+
+
+@pytest.mark.parametrize('fault', ('changed', 'replaced', 'truncated', 'linked', 'lost'))
+def test_plan_change_at_memory_checkpoint_never_reaches_deserializer(runtime, fault):  # noqa: F811
+  r = runtime
+  original = r.plan.read_bytes()
+
+  def observe(step):
+    if step != 'plan':
+      return
+    if fault == 'changed':
+      with r.plan.open('r+b') as output:
+        output.write(bytes([original[0] ^ 1]))
+    elif fault == 'replaced':
+      r.plan.rename(r.plan.with_suffix('.saved'))
+      r.plan.write_bytes(original)
+    elif fault == 'truncated':
+      r.plan.write_bytes(b'')
+    elif fault == 'linked':
+      os.link(r.plan, r.plan.with_suffix('.alias'))
+    elif fault == 'lost':
+      r.plan.unlink()
+
+  def deserialize(raw):
+    # Never read a potentially truncated map, even in this mock.
+    pytest.fail('Changed plan reached TensorRT deserialization')
+
+  r.vendor.trt.Runtime = lambda logger: SimpleNamespace(deserialize_cuda_engine=deserialize)
+  with pytest.raises((OSError, ValueError)):
+    r.checked(r.plan, expected_plan_sha256=hashlib.sha256(original).hexdigest(), on_fe_load=observe)
+  assert not r.events and not r.live
+
+
+@pytest.mark.parametrize('step', ('plan', 'deserialized'))
+def test_existing_shared_map_cannot_change_plan_at_load_checkpoint(runtime, step):  # noqa: F811
+  r, calls = runtime, []
+  data = r.plan.read_bytes()
+  native = r.vendor.trt.Runtime(None)
+
+  def deserialize(raw):
+    calls.append('deserialize')
+    return native.deserialize_cuda_engine(raw)
+
+  r.vendor.trt.Runtime = lambda logger: SimpleNamespace(deserialize_cuda_engine=deserialize)
+  with r.plan.open('r+b') as output, mmap.mmap(output.fileno(), 0) as writer:
+    writer[0] = data[0]  # Further writes to the dirty page need not update ctime.
+    def observe(current):
+      if current == step:
+        writer[0] ^= 1
+    with pytest.raises(ValueError, match='FE plan'):
+      r.checked(r.plan, expected_plan_sha256=hashlib.sha256(data).hexdigest(), on_fe_load=observe)
+  assert len(calls) == int(step == 'deserialized') and not r.events and not r.live
+
+
+def test_plan_incomplete_write_rejected_by_fresh_process(tmp_path):
+  from openpilot.tools.jetson import trt_observation
+  previous, stage = tmp_path / 'previous.plan', tmp_path / 'trial.plan'
+  data = b'simulated FE plan'
+  previous.write_bytes(data)
+  # Stop a disposable writer after only the first bytes have reached the file.
+  writer = "import os, sys; f = open(sys.argv[1], 'xb', buffering=0); f.write(b'simulated'); os._exit(41)"
+  python = [sys.executable, '-ISB', '-c']
+  assert subprocess.run([*python, writer, str(stage)], timeout=10).returncode == 41
+  reader = """
+import runpy, sys
+from types import SimpleNamespace
+load = runpy.run_path(sys.argv[1])['_load_fe_plan']
+def deserialize(raw):
+  print('deserialized')
+  return object()
+try:
+  load(SimpleNamespace(deserialize_cuda_engine=deserialize), sys.argv[2], sys.argv[3])
+except ValueError:
+  print('rejected')
+"""
+  for path, status in ((stage, 'rejected'), (previous, 'deserialized')):
+    result = subprocess.run([*python, reader, trt_observation.__file__, str(path), hashlib.sha256(data).hexdigest()],
+                            capture_output=True, check=True, text=True, timeout=10)
+    assert result.stdout.strip() == status
+  assert previous.read_bytes() == data and stage.read_bytes() == b'simulated'
 
 
 @pytest.mark.parametrize('blocked', ('plan', 'deserialized', 'context', None))

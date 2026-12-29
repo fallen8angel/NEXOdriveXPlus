@@ -319,9 +319,13 @@ def analyze(samples):
               '패널 지연': trace.get('panel_gap_count'), '인코더 만료': trace.get('encoder_expired_count'),
               '인코더 생략': pipeline.get('encoder_queue_skips')}
     for key, count in fields.items():
-      if not owner and key not in ('연결 이상', '복구'):
+      valid = type(count) is int and 0 <= count < 1 << 63
+      # NCM can withhold the panel trace even with a live supervisor PID.
+      # In that case encoder_queue_skips may just be the default zero.
+      if key not in ('연결 이상', '복구') and (not owner or not trace or not valid):
+        partial |= previous.pop(key, None) is not None or not trace
         continue
-      if type(count) is int and count >= 0:
+      if valid:
         if key in previous:
           if count < previous[key]:
             resets += 1

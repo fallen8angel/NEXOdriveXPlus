@@ -320,6 +320,11 @@ def _input_hash(feeds, *, original=False):
   """Hash every tensor as supplied to the candidate, before it can be overwritten."""
   import numpy as np
   digest = hashlib.sha256()
+  if original:
+    # Build the reference table independently from Jetlink's candidate LUT.
+    # 6144 uint16 results + temporary intp indices fit in 60 KiB on 64-bit.
+    table = np.arange(256, dtype=np.float16).view(np.uint16)
+    scratch = np.empty(6144, np.uint16)
   for name, value in sorted(feeds.items()):
     image = original and name in ('img', 'big_img')
     if not value.flags.c_contiguous or value.dtype != (np.uint8 if image else np.float16):
@@ -329,8 +334,9 @@ def _input_hash(feeds, *, original=False):
       # Only the two UINT8 inputs differ in the reviewed export. Limit
       # temporary conversion to 64 KiB instead of copying whole images.
       flat = value.reshape(-1)
-      for start in range(0, flat.size, 32768):
-        digest.update(flat[start:start+32768].astype(np.float16))
+      for start in range(0, flat.size, scratch.size):
+        part = flat[start:start + scratch.size]
+        digest.update(np.take(table, part, out=scratch[:part.size], mode='clip'))
     else:
       digest.update(value)
   return digest.hexdigest()
@@ -390,6 +396,23 @@ def reference(source):
     return contract, spec, evidence, tuple(outputs)
 
 
+def _exchange(link, stimulus, execute):
+  # Keep the original FP32 words outside the transport. A one-bit change
+  # to feedback can disappear in both FP16 queues and the final output.
+  _, state, _ = stimulus
+  words = state.tobytes()
+
+  def checked(feeds):
+    if state.tobytes() != words:
+      raise ValueError('FE packed state changed before launch')
+    return execute(feeds)
+
+  result = link.exchange(*stimulus, checked)
+  if state.tobytes() != words:
+    raise ValueError('FE packed state changed after reply')
+  return result
+
+
 def compare(baseline, run, *, audit=None, timings=None, jetlink=False):
   import numpy as np
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
@@ -432,7 +455,7 @@ def compare(baseline, run, *, audit=None, timings=None, jetlink=False):
       backend_end = time.perf_counter_ns()
       return values
 
-    actual = execute(feeds) if stimulus is None else link.exchange(*stimulus, execute)
+    actual = execute(feeds) if stimulus is None else _exchange(link, stimulus, execute)
     returned = time.perf_counter_ns()
     record(report, group, actual, expected)
     reference_hash.update(data)
@@ -735,18 +758,35 @@ def pinned_replay(engine, *, verify_buffers=None):
   return run, verify
 
 
+def _readback_delta(readbacks, before, calls):
+  current = readbacks()
+  if type(current) is not int or current != before + calls:
+    raise ValueError(f'FE readback count changed at call {calls}')
+  return current - before
+
+
 def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
   import numpy as np
   run = replay if replay is not None else pinned_replay(engine)[0]
   timings = []
   before = run.io_readbacks()
+  if type(before) is not int or before < 0:
+    raise ValueError('Invalid FE initial readback count')
+  calls = 0
+
+  def audited(feeds, **options):
+    nonlocal calls
+    output = run(feeds, **options)
+    calls += 1
+    _readback_delta(run.io_readbacks, before, calls)
+    return output
 
   def measured(feeds):
     # Jetlink's synchronized run includes the engine's own transfers. Do
     # not describe this host interval as CUDA kernel time or subtract it.
     stamps = []
     expected = baseline[3][len(timings)][1] if baseline is not None else None
-    output = run(feeds, stages=stamps, expected=expected)
+    output = audited(feeds, stages=stamps, expected=expected)
     timings.append(stamps)
     return output
 
@@ -758,10 +798,10 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
       raise ValueError('GPU replay mode changed')
     expected = baseline[3][len(timings) - 1][1] if baseline is not None else None
     for group, raw in (('raw_vs_replay', True), ('repeat_vs_replay', False)):
-      record(report, group, run(feeds, raw=raw, expected=expected), actual)
+      record(report, group, audited(feeds, raw=raw, expected=expected), actual)
 
   report = compare(baseline, measured, audit=audit, timings=timings, jetlink=jetlink)
-  report['io_readbacks'] = run.io_readbacks() - before
+  report['io_readbacks'] = _readback_delta(run.io_readbacks, before, calls)
   for name, samples in zip(('input_setup_ms', 'engine_sync_ms', 'readback_check_ms'),
                            np.diff(np.asarray(timings, dtype=np.int64), axis=1).T / 1e6, strict=True):
     report[name] = dict(samples=len(samples), maximum=float(samples.max()), p95=float(np.percentile(samples, 95)))
@@ -832,7 +872,6 @@ def paced_binding(reference, outputs_sha256, plan_sha256):
 
 def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=time.sleep, observe=None, jetlink=False):
   """Repeat independent FE cases at fixed deadlines. Never reuse a late slot or hide a dropped frame."""
-  import numpy as np
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   contract, spec, evidence, outputs = baseline
   if contract['sha256'] != MODEL_SHA or spec.sha256 != MODEL_SHA or len(outputs) != 8 + FRAMES:
@@ -840,11 +879,48 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
   frames = _verified_frames(evidence)
   if not _sha(plan_sha256):
     raise ValueError('Missing FE paced plan identity')
+
+  def repeat(step):
+    count = 0
+
+    def submit(group, feeds, *, stimulus=None):
+      nonlocal count
+      index = count % len(outputs)
+      label, data = outputs[index]
+      if label != group:
+        raise ValueError('FE frame order changed')
+      count += 1
+      return step(feeds, frames[index], data, stimulus=stimulus)
+
+    # Recreate queues and RNG at each 148-frame boundary, just as the baseline did.
+    for _ in range((PACED_FRAMES + len(outputs) - 1) // len(outputs)):
+      if jetlink:
+        _sequence(contract, spec, submit, original=False, jetlink=True)
+      else:
+        _sequence(contract, spec, submit, original=False)
+
+  result, output_hash = _paced_frames(spec, run, repeat, len(outputs), clock=clock, sleep=sleep, observe=observe, jetlink=jetlink)
+  if output_hash is not None:
+    result['replay_sha256'] = paced_binding(evidence, output_hash, plan_sha256)
+  return result
+
+
+def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetlink):
+  """Share the slot clock, engine checks and output comparison across independent history protocols."""
+  import numpy as np
+
+  def tick():
+    value = clock()
+    if type(value) is not int or not 0 <= value < 1 << 63:
+      raise ValueError('Invalid FE replay clock')
+    return value
+
   digest = hashlib.sha256()
   result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_work_ns=0, max_gap_ns=0)
   previous = None
   panel = []
   count = 0
+  requests = resets = 0
 
   class Finished(Exception):
     pass
@@ -854,18 +930,15 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
     from openpilot.tools.jetson.fe_jetlink import Replay
     link = Replay(spec)
 
-  def step(group, feeds, *, stimulus=None):
-    nonlocal previous, count
-    label, data = outputs[count % len(outputs)]
-    if label != group:
-      raise ValueError('FE frame order changed')
+  def step(feeds, wanted, data, *, stimulus=None):
+    nonlocal previous, count, requests, resets
     # One bounded status read per second in the worker, counted against the
     # same budget as queue preparation. The safety supervisor never waits for it.
     if observe is not None and count % 20 == 0:
       point = observe()
-      panel.append((clock(), point))
+      panel.append((tick(), point))
     slot = start + count * PERIOD_NS
-    now = clock()
+    now = tick()
     # _sequence may prepare this input immediately after the preceding
     # comparison. Charge the part before the slot too, excluding the planned
     # wait. All work after the slot (including oversleep) is already charged.
@@ -878,20 +951,20 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
       raise Finished
     if now < slot:
       sleep((slot - now) / 1e9)
-    dispatched = clock()
+    dispatched = tick()
     if dispatched < now or not slot <= dispatched < deadline:
       result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot)
       raise Finished
-    launched = hashed = None
+    launched = hashed = finished = None
 
     def execute(feeds):
-      nonlocal hashed, launched
-      if _input_hash(feeds) != frames[count % len(frames)]:
+      nonlocal hashed, launched, finished
+      if hashed is not None or _input_hash(feeds) != wanted:
         raise ValueError('FE paced input history changed')
       # Hashing the two images can consume the rest of a slot. Never start
       # another inference once the deadline has passed, even with valid bits.
-      hashed = clock()
+      hashed = tick()
       if hashed < dispatched or hashed >= deadline:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                       dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot)
@@ -901,7 +974,9 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
         nonlocal launched
         # Copies, binding checks and stream resets can exhaust the rest of
         # the slot after hashing. Never launch an inference for an expired slot.
-        launched = clock()
+        if launched is not None:
+          raise ValueError('Duplicate FE launch check')
+        launched = tick()
         if not hashed <= launched < deadline:
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot, launch_offset_ns=launched - slot)
@@ -913,21 +988,26 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
           raise ValueError('FE replay omitted the engine launch check')
       else:
         actual = run(feeds)
+      finished = tick()
       return actual
 
-    actual = execute(feeds) if stimulus is None else link.exchange(*stimulus, execute)
-    returned = clock()
+    actual = execute(feeds) if stimulus is None else _exchange(link, stimulus, execute)
+    returned = tick()
+    if stimulus is not None:
+      requests += 1
+      resets += int(stimulus[2])
+      if (type(link.completed) is not int or link.completed != requests
+          or type(link.resets) is not int or link.resets != resets):
+        raise ValueError(f'Incomplete FE Jetlink history at frame {count + 1}')
     if readbacks is not None:
       # A missing copy in one frame cannot be offset by two in another.
-      audits = readbacks()
-      if type(audits) is not int or audits != before + count + 1:
-        raise ValueError(f'FE readback count changed at frame {count + 1}')
+      _readback_delta(readbacks, before, count + 1)
     expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
     record(result, 'outputs', actual, expected)
-    # Bind all 148 original output frames in order, inside the existing deadline.
-    if count < len(outputs):
+    # Bind the complete reference history once, inside the existing deadline.
+    if count < history_size:
       digest.update(data)
-    end = clock()
+    end = tick()
     count += 1
     result['max_slot_ns'] = max(result['max_slot_ns'], end - slot)
     # Sum work from the same frame. Independent maxima need not coincide.
@@ -935,7 +1015,8 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
     if previous is not None:
       result['max_gap_ns'] = max(result['max_gap_ns'], end - previous)
     previous = end
-    if not (dispatched < end < deadline and (hashed if launched is None else launched) <= returned <= end):
+    if not (finished is not None and dispatched < end < deadline
+            and (hashed if launched is None else launched) < finished <= returned <= end):
       result.update(late=1, timing_failure_frame=count, early_setup_ns=early, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot,
                     returned_offset_ns=returned - slot, end_offset_ns=end - slot)
@@ -953,24 +1034,17 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
   if type(before) is not int or before < 0:
     raise ValueError('Invalid FE readback count')
   # Include first-frame input generation in the same 50 ms budget as subsequent slots.
-  start = clock()
+  start = tick()
   try:
-    # Recreate queues and RNG at each 148-frame boundary, just as the baseline did.
-    for _ in range((PACED_FRAMES + len(outputs) - 1) // len(outputs)):
-      if link is None:
-        _sequence(contract, spec, step, original=False)
-      else:
-        _sequence(contract, spec, step, original=False, jetlink=True)
+    drive(step)
   except Finished:
     pass
   if link is not None:
     result.update(jetlink_frames=link.completed, jetlink_resets=link.resets)
-  result['io_readbacks'] = readbacks() - before if readbacks is not None else 0
-  if count == PACED_FRAMES:
-    result['replay_sha256'] = paced_binding(evidence, digest.hexdigest(), plan_sha256)
-    if panel:
-      result['panel'] = panel_overlap(panel, start, previous)
-  return result
+  result['io_readbacks'] = _readback_delta(readbacks, before, count) if readbacks is not None else 0
+  if count == PACED_FRAMES and panel:
+    result['panel'] = panel_overlap(panel, start, previous)
+  return result, digest.hexdigest() if count == PACED_FRAMES else None
 
 
 def _exact_row(row, frames):
@@ -990,8 +1064,12 @@ def paced_passed(result, *, require_jetlink=False):
     # 60 complete 8 + 140 cycles, then 8 direct and 113 recurrent frames.
     if not all(type(result.get(k)) is int and result[k] == v for k, v in (('jetlink_frames', 8513), ('jetlink_resets', 61))):
       return False
-  row = result['outputs']
-  return (_sha(result.get('replay_sha256')) and result.get('physical_hud_verified') is False and result.get('vehicle_fallback_verified') is False
+  return _sha(result.get('replay_sha256')) and _paced_checks(result)
+
+
+def _paced_checks(result):
+  row = result.get('outputs')
+  return (result.get('physical_hud_verified') is False and result.get('vehicle_fallback_verified') is False
           and type(result.get('io_readbacks')) is int and result['io_readbacks'] == PACED_FRAMES
           and type(result.get('late')) is int and result['late'] == 0
           and not any(k in result for k in TIMING_FAILURE_KEYS)

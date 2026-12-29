@@ -60,18 +60,33 @@ def _load_fe_plan(runtime, path, expected, on_fe_load=None):
     before = os.fstat(source.fileno())
     if not (stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size and before.st_uid == os.geteuid()):
       raise ValueError('Expected an exclusive, nonempty FE plan')
-    with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as view:
+
+    def verify_metadata():
+      current = os.stat(path, follow_symlinks=False)
+      if (not os.path.samestat(before, current) or before.st_ctime_ns != current.st_ctime_ns
+          or before.st_size != current.st_size or current.st_nlink != 1):
+        raise ValueError('FE plan metadata changed during load')
+
+    def verify(view):
+      verify_metadata()
+      # The read-only map still shares pages. A write via an already dirty
+      # mapping can change bytes without advancing the file timestamps.
       if hashlib.sha256(view).hexdigest() != expected:
-        raise ValueError('FE plan digest mismatch before load')
+        raise ValueError('FE plan digest mismatch during load')
+      verify_metadata()
+
+    with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as view:
+      verify(view)
       if on_fe_load is not None:
         on_fe_load('plan')
+        # Reject replacement or truncation during sampling before native code
+        # sees the buffer. Keep the original post-hash memory checkpoint.
+        verify(view)
       engine = runtime.deserialize_cuda_engine(view)
       if engine is not None and on_fe_load is not None:
         # Account for simultaneous plan and engine residency before unmapping.
         on_fe_load('deserialized')
-    after = os.stat(path, follow_symlinks=False)
-    if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns or before.st_size != after.st_size:
-      raise ValueError('FE plan metadata changed during load')
+      verify(view)
     return engine
 
 
