@@ -72,6 +72,14 @@ class InputTransfers:
       raise RuntimeError('device reset failed')
 
   def clear(self, ptr, value, count, stream):
+    if value == 0xfe:
+      assert count == 1 and stream == self.engine.stream
+      for base, (binding, device) in self.by_device.items():
+        if base <= ptr < base + binding.nbytes:
+          assert binding.host.view(np.uint8).flat[ptr-base] == 0xff
+          device.view(np.uint8).flat[ptr-base] = value
+          return (0,)
+      raise AssertionError('Out-of-bounds FE reset')
     binding, device = self.by_device[ptr]
     assert count == binding.nbytes and stream == self.engine.stream and value == 255
     device.view(np.uint8).fill(value)
@@ -114,12 +122,12 @@ def test_pinned_cudart_preserves_wide_addresses_and_stream(monkeypatch):
     pytest.skip('pinned Jetlink source unavailable')
   stream, in_ptr, out_ptr = (1 << 39) + 7, (1 << 38) + 512, (1 << 37) + 256
   calls = []
-  data = np.array([[0., -0.]], np.float16)
+  data = np.array([[0, 0x8000, 0x3bff]], np.uint16).view(np.float16)
   value = data.copy()
   out = np.zeros((1, 2576), np.float16)
-  source = SimpleNamespace(host=data, device_ptr=in_ptr, host_ptr=data.ctypes.data, nbytes=data.nbytes)
+  source = SimpleNamespace(host=data, device_ptr=np.uint64(in_ptr), host_ptr=data.ctypes.data, nbytes=data.nbytes)
   dest = SimpleNamespace(host=out, device_ptr=out_ptr, host_ptr=out.ctypes.data, nbytes=out.nbytes)
-  engine = SimpleNamespace(inputs={'img': source}, outputs={'outputs': dest}, stream=stream)
+  engine = SimpleNamespace(inputs={'features_buffer': source}, outputs={'outputs': dest}, stream=stream)
 
   def record(*args):
     calls.append(args)
@@ -143,8 +151,10 @@ def test_pinned_cudart_preserves_wide_addresses_and_stream(monkeypatch):
   monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(cudart=vendor))
   fe.reset_gpu_buffers(engine)
   out.fill(0)
-  fe.verify_device_inputs(engine, {'img': value}, lambda: None)
-  assert calls == [(in_ptr, 255, data.nbytes, stream), (out_ptr, dest.host_ptr, out.nbytes, 1, stream),
+  fe.verify_device_inputs(engine, {'features_buffer': value}, lambda: None)
+  assert type(calls[1][0]) is int
+  assert calls == [(in_ptr, 255, data.nbytes, stream), (in_ptr + 4, 254, 1, stream),
+                   (out_ptr, dest.host_ptr, out.nbytes, 1, stream),
                    (source.host_ptr, in_ptr, data.nbytes, 2, stream), (dest.host_ptr, out_ptr, out.nbytes, 2, stream), (stream,)]
 
 
@@ -165,6 +175,47 @@ def test_reset_disagrees_with_each_byte_of_every_finite_fp16_reference(monkeypat
       assert np.all(array.view(np.uint8) != expected.view(np.uint8))
   with pytest.raises(ValueError, match='reference'):
     fe.reset_gpu_buffers(engine, expected.tobytes()[:-1])
+
+
+@pytest.mark.parametrize('word', [0, 6144, 12287])
+@pytest.mark.parametrize('raw', [False, True])
+def test_skipped_low_byte_in_recurrent_h2d(monkeypatch, word, raw):
+  from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
+  engine, _ = fe_engine()
+  engine.stream, engine.graph_exec = 7, object()
+  out = engine.outputs['outputs'].host
+  binding = engine.inputs['features_buffer']
+  feeds = {name: np.zeros_like(item.host) for name, item in engine.inputs.items()}
+  feeds['features_buffer'].view(np.uint16).flat[word] = 0x3bff  # finite, low byte matches memset(0xff)
+  tx = InputTransfers(engine, lambda *_: np.copyto(tx.device_output, out), monkeypatch)
+  device = tx.by_device[binding.device_ptr][1]
+  omit = False
+
+  def run():
+    offset = 2 * word
+    bits = device.view(np.uint8).ravel()
+    previous = bits[offset]
+    tx.enqueue()
+    if omit:
+      bits[offset] = previous
+    tx.device_output.fill(0)
+    out.fill(0)
+    return {'outputs': out}
+
+  engine.run = engine.run_without_graph = run
+  replay, _ = fe.pinned_replay(engine)
+  replay(feeds, raw=raw, expected=bytes(out.nbytes))
+  omit = True
+  with pytest.raises(ValueError, match='pinned input changed.*features_buffer'):
+    replay(feeds, raw=raw, expected=bytes(out.nbytes))
+  assert replay.io_readbacks() == 1
+
+
+def test_fe_image_reset_cannot_match_any_uint8_pixel_byte():
+  values = np.arange(256, dtype=np.uint8)
+  image = fe._convert_image(values, np.empty(256, dtype=np.float16))
+  assert np.array_equal(image, values.astype(np.float16))
+  assert not (image.view(np.uint8) == 0xff).any()
 
 
 def hide_tail(host, device):

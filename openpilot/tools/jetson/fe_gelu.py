@@ -464,6 +464,7 @@ def require_reserve():
 
 
 def reset_gpu_buffers(engine, expected=None):
+  import numpy as np
   # FE bindings are checked before warmup. A full D2H copy can still carry a
   # stale result if the device failed to rewrite any output. Queue the same
   # sentinel before graph launch or raw enqueue on Jetlink's synchronized stream.
@@ -474,12 +475,18 @@ def reset_gpu_buffers(engine, expected=None):
   output = engine.outputs['outputs']
   if expected is not None and (not isinstance(expected, bytes) or len(expected) != output.nbytes):
     raise ValueError('Invalid FE pinned output reference')
-  for binding in engine.inputs.values():
-    cudart.check(cudart._rt.cudaMemsetAsync(binding.device_ptr, 0xff, binding.nbytes, engine.stream))
+  for name, binding in engine.inputs.items():
+    base = int(binding.device_ptr)
+    cudart.check(cudart._rt.cudaMemsetAsync(base, 0xff, binding.nbytes, engine.stream))
+    # Neither byte of any UINT8 pixel expanded to FP16 can be 0xff.
+    # A recurrent feature can end in 0xff. Change only colliding bytes
+    # on the same stream, keeping the word NaN without a staging buffer.
+    if name not in ('img', 'big_img'):
+      for offset in np.flatnonzero(binding.host.view(np.uint8) == 0xff):
+        cudart.check(cudart._rt.cudaMemsetAsync(base + int(offset), 0xfe, 1, engine.stream))
   if expected is None:  # Warm-up has no original CPU frame.
     output.host.fill(float('nan'))
   else:
-    import numpy as np
     # A fixed FP16 NaN (0x7e00) lets a skipped low byte look like +0.
     # Preserve a quiet NaN high byte and complement every original low
     # byte. Neither byte can now match a finite reference by omission.
