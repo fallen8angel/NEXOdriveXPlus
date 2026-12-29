@@ -376,6 +376,17 @@ class RemoteSubMaster:
         continue
       raw = base64.b64decode(value['events'][name], validate=True)
       self.data[name] = shifted_event(self.log, raw, shift, name)
+      if name == 'carrotNavi':
+        # Carrot tools/jetlink/hud.py (d3102568). Preserve the speed item's
+        # age on the FE receiver clock, even if only another item changed.
+        meta = self.data[name].carrotNavi.speed.meta
+        if meta.present:
+          received_ns = round(value['updated'] * 1e9)
+          age_ns = round(value['sent'] * 1e9) - meta.receivedMonoTimeNanos
+          if meta.receivedMonoTimeNanos and 0 <= age_ns < received_ns:
+            meta.receivedMonoTimeNanos = received_ns - age_ns
+          else:
+            meta.present = False
       self.generations[name] = generation
       self.updated[name] = True
 
