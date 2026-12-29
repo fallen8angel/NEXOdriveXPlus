@@ -177,6 +177,29 @@ def joint_result(hud, stamps, rounds, *, call_starts_ns=None):
               physical_hud_verified=False, gpu_verified=False, usb_verified=False, driving_approved=False)
 
 
+def verified_result(hud, starts, returned, checked, rounds, late_calls):
+  """Keep the CPU return gate and also require verified outputs within the same TCP window."""
+  if (type(rounds) is not int or rounds <= 0 or len(starts) != rounds * (8 + fe_gelu.FRAMES)
+      or type(late_calls) is not int or not 0 <= late_calls <= len(starts)):
+    raise ValueError('Incomplete FE round evidence')
+  for done, verified in zip(returned, checked, strict=True):
+    if type(verified) is not int or type(done) is not int or verified <= done:
+      raise ValueError('Invalid FE output check timestamps')
+  raw = joint_result(hud, returned, rounds, call_starts_ns=starts)
+  validated = joint_result(hud, checked, rounds, call_starts_ns=starts)
+  raw['checked_outputs'] = {key: validated[key] for key in ('cpu_completed_in_window', 'cpu_hz', 'empty_cpu_intervals',
+                                                            'first_empty_interval', 'cpu_max_gap_ms')}
+  raw['return_to_check'] = timings_ns([v - t for t, v in zip(returned, checked, strict=True)
+                                       if hud['start_ns'] <= t < v <= hud['end_ns']])
+  raw['cpu_calls_at_least_50_ms_all_rounds'] = late_calls
+  # The first return and last check can fall on opposite sides of the
+  # window. Require enough matching pairs, not just two separate counts.
+  pairs = raw['return_to_check']
+  raw['joint_deadlines_met'] = (raw['joint_deadlines_met'] and validated['joint_deadlines_met'] and late_calls == 0
+                                and pairs is not None and pairs['samples'] >= PACED_FRAMES)
+  return raw
+
+
 def main():
   import argparse
   from openpilot.tools.jetson.model_accuracy import CPUReference
@@ -198,8 +221,8 @@ def main():
     baseline = fe_gelu.reference(source)
     if digest(trial['onnx']) != fe_gelu.CANDIDATE:
       raise ValueError('Changed FE candidate')
-    passes = 0
-    stamps, starts = [], []
+    passes = late_calls = 0
+    stamps, starts, checked = [], [], []
     with closing(CPUReference(trial['onnx'], threads=1)) as candidate:
       def run(feeds):
         begin = time.monotonic_ns()
@@ -208,18 +231,23 @@ def main():
         starts.append(begin)
         return values
 
+      def after_check(_report, _feeds, _actual):
+        # compare invokes this only after output comparison and both digest updates.
+        checked.append(time.monotonic_ns())
+
       runner = executor.submit(loopback, rx)
       try:
         while not runner.done():
-          report = fe_gelu.compare(baseline, run)
-          if not fe_gelu.accepted(report):
+          report = fe_gelu.compare(baseline, run, jetlink=True, audit=after_check)
+          if not fe_gelu.accepted(report) or not fe_gelu.complete_link(report):
             raise ValueError('FE CPU parity rejected')
+          late_calls += report['candidate_call_ms']['at_least_50_ms']
           passes += 1
           print(json.dumps(dict(round=passes, cpu=report)), flush=True)
       except BaseException:
         cancel.send(True)
         raise
-    summary = joint_result(runner.result(), stamps, passes, call_starts_ns=starts)
+    summary = verified_result(runner.result(), starts, stamps, checked, passes, late_calls)
   if args.suite:
     summary['recovery'] = recovery()
   print(json.dumps(summary, allow_nan=False), flush=True)

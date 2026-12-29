@@ -119,3 +119,61 @@ def test_full_window_rejects_unproven_completion_times(bad):
   stamps = [100. + i/20 for i in range(9001)]
   assert bench.joint_result(hud, stamps, 61)['joint_deadlines_met']
   assert not bench.joint_result({**hud, **bad}, stamps, 61)['joint_deadlines_met']
+
+
+def timeline(period=49_900_000):
+  start = 100_000_000_000
+  hud = dict(start_ns=start, end_ns=start+450_000_000_000, messages=9001, missed_slots=0, dropped=0, max_gap_ms=50.,
+             max_completion_ns=1_000_000, late_completions=0)
+  returned = [start + i*period for i in range(61 * 148)]
+  return hud, [t - 40_000_000 for t in returned], returned, [t + 1_000_000 for t in returned]
+
+
+def test_only_verified_cpu_frames_can_satisfy_the_tcp_window():
+  hud, starts, returned, checked = timeline(50_000_000)
+  assert bench.joint_result(hud, returned, 61, call_starts_ns=starts)['joint_deadlines_met']
+  # CPU result 9001 is returned on the final boundary, but checked 1 ms later.
+  row = bench.verified_result(hud, starts, returned, checked, 61, 0)
+  assert row['cpu_completed_in_window'] == 9001
+  assert row['checked_outputs']['cpu_completed_in_window'] == 9000
+  assert not row['joint_deadlines_met']
+
+
+@pytest.mark.parametrize('fault', ['none', 'raw', 'check', 'full_call'])
+def test_both_cpu_edges_and_full_cost_are_required(fault):
+  hud, starts, returned, checked = timeline()
+  if fault == 'raw':
+    returned[101] += 100_001
+  if fault == 'check':
+    checked[101] += 100_001
+  row = bench.verified_result(hud, starts, returned, checked, 61, int(fault == 'full_call'))
+  assert row['joint_deadlines_met'] is (fault == 'none')
+  assert row['candidate_run']['mean_ms'] >= 40
+  assert row['return_to_check']['max_ms'] == (1.100001 if fault == 'check' else 1.)
+  assert (row['checked_outputs']['cpu_max_gap_ms'] > 50) is (fault == 'check')
+
+
+@pytest.mark.parametrize('fault', ['missing', 'early', 'overlap', 'partial', 'invalid_count'])
+def test_missing_or_inconsistent_output_checks_are_rejected(fault):
+  hud, starts, returned, checked = timeline()
+  if fault == 'missing':
+    checked.pop()
+  elif fault == 'early':
+    checked[22] = returned[22]
+  elif fault == 'overlap':
+    checked[22] = starts[23] + 1
+  elif fault == 'partial':
+    for series in (starts, returned, checked):
+      series.pop()
+  with pytest.raises(ValueError):
+    bench.verified_result(hud, starts, returned, checked, 61, False if fault == 'invalid_count' else 0)
+
+
+def test_window_counts_only_returns_and_checks_of_the_same_frames():
+  hud, *series = timeline(49_994_445)
+  # First return falls before the window. Last check falls after it.
+  starts, returned, checked = [[t - 500_000 for t in edge] for edge in series]
+  row = bench.verified_result(hud, starts, returned, checked, 61, 0)
+  assert row['cpu_completed_in_window'] == row['checked_outputs']['cpu_completed_in_window'] == 9001
+  assert row['return_to_check']['samples'] == 9000
+  assert not row['joint_deadlines_met']
