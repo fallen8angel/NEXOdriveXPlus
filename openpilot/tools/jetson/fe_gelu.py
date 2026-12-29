@@ -272,6 +272,25 @@ def recurrent_buffers(spec, *, original):
   if original:
     queue.img_q = RingQueue(spec.img_buf_shape, np.uint8)
     queue.big_img_q = RingQueue(spec.img_buf_shape, np.uint8)
+  else:
+    from jetlink.queues import _U8_TO_F16_BITS
+
+    class ImageRing(RingQueue):
+      def push(self, value):
+        # np.take expands UINT8 indices to intp even with out=. Use the
+        # pinned Jetlink LUT one FE plane at a time (256 KiB of indices).
+        dest = self.buf[self.head]
+        if value.dtype != np.uint8 or value.shape != dest.shape or not value.flags.c_contiguous:
+          raise ValueError('Unexpected FE camera plane layout')
+        src, bits = value.reshape(-1), dest.reshape(-1).view(np.uint16)
+        for start in range(0, src.size, 32768):
+          np.take(_U8_TO_F16_BITS, src[start:start+32768], out=bits[start:start+32768], mode='clip')
+        # Already FP16 in the next slot. Keep Jetlink's head advancement,
+        # gather order, reset and non-image queues unchanged.
+        super().push(dest)
+
+    queue.img_q = ImageRing(spec.img_buf_shape, np.float16)
+    queue.big_img_q = ImageRing(spec.img_buf_shape, np.float16)
   dest = {name: np.empty(shape, np.uint8 if original and name in ('img', 'big_img') else np.float16)
           for name, shape in spec.input_shapes.items()}
   return queue, dest
@@ -526,6 +545,10 @@ def binding_guard(engine):
 def verify_pinned_inputs(engine, feeds):
   """Check synchronized host inputs before a subsequent copy can hide changed bits."""
   import numpy as np
+  # Verify coverage again after synchronization. A missing source would
+  # otherwise skip its device comparison, including on the final frame.
+  if feeds.keys() != engine.inputs.keys():
+    raise ValueError('FE pinned input set changed during inference')
   for name, value in feeds.items():
     host = engine.inputs[name].host
     # Group four FP16 values where possible. This compares every bit while
@@ -629,7 +652,7 @@ def gpu_check(trial, engine, *, baseline=None, replay=None):
 
 PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
-TIMING_FAILURE_KEYS = ('timing_failure_frame', 'ready_offset_ns', 'dispatch_offset_ns', 'end_offset_ns')
+TIMING_FAILURE_KEYS = ('timing_failure_frame', 'ready_offset_ns', 'dispatch_offset_ns', 'hash_offset_ns', 'returned_offset_ns', 'end_offset_ns')
 
 
 def panel_sample(path=Path('/dev/shm/nexo-jetson/hud-status.json')):
@@ -731,7 +754,15 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
       raise Finished
     if _input_hash(feeds) != frames[count % len(frames)]:
       raise ValueError('FE paced input history changed')
+    # Hashing the two images can consume the rest of a slot. Never start
+    # another inference once the deadline has passed, even with valid bits.
+    hashed = clock()
+    if hashed < dispatched or hashed >= slot + PERIOD_NS:
+      result.update(late=1, timing_failure_frame=count + 1, ready_offset_ns=now - slot,
+                    dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot)
+      raise Finished
     actual = run(feeds)
+    returned = clock()
     expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
     record(result, 'outputs', actual, expected)
     # Bind all 148 original output frames in order, inside the existing deadline.
@@ -743,9 +774,10 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
     if previous is not None:
       result['max_gap_ns'] = max(result['max_gap_ns'], end - previous)
     previous = end
-    if not dispatched < end < slot + PERIOD_NS:
+    if not (dispatched < end < slot + PERIOD_NS and hashed <= returned <= end):
       result.update(late=1, timing_failure_frame=count, ready_offset_ns=now - slot,
-                    dispatch_offset_ns=dispatched - slot, end_offset_ns=end - slot)
+                    dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot,
+                    returned_offset_ns=returned - slot, end_offset_ns=end - slot)
     if count == PACED_FRAMES or result['late'] or result['outputs']['different_values']:
       raise Finished
     return actual['outputs']

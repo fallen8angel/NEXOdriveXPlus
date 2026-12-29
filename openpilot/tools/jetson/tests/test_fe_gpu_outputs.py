@@ -281,7 +281,7 @@ def test_pinned_input_audit_requires_independent_dense_fe_arrays(fault):
     fe.verify_pinned_inputs(engine, {'img': source})
 
 
-@pytest.mark.parametrize('swap', ['between', 'final', 'last_input', 'last_feed', 'missing_h2d', 'missing_d2h', 'device_input_bit',
+@pytest.mark.parametrize('swap', ['between', 'final', 'last_input', 'last_feed', 'last_source_removed', 'missing_h2d', 'missing_d2h', 'device_input_bit',
                                   'late_sync', 'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot', 'collapsed_output', 'valid'])
 def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
   host = np.zeros((1, 2576), np.float16)
@@ -304,6 +304,11 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
     if calls == 9001:
       if swap == 'last_input':
         target[0, 0] = -0.
+      elif swap == 'last_source_removed':
+        # The input was hashed before enqueue. Removing its source must
+        # not silence the final readback of a different device value.
+        transfers.by_device[image.device_ptr][1][0, 0] = -0.
+        feeds.clear()
       elif swap == 'lost_output_byte':
         transfers.device_output.view(np.uint16)[0, -1] = 1
       elif swap == 'final':
@@ -463,3 +468,32 @@ def test_other_pinned_image_cannot_overwrite_an_independent_feed(monkeypatch, de
   with pytest.raises(ValueError, match='pinned'):
     replay(feeds)
   assert not calls and fe._input_hash(feeds) == digest
+
+
+@pytest.mark.parametrize('name', ['desire_pulse', 'traffic_convention', 'action_t'])
+@pytest.mark.parametrize('raw', [False, True])
+def test_output_buffer_cannot_double_as_replay_stimulus(monkeypatch, name, raw):
+  from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
+  engine, _ = fe_engine()
+  engine.stream, engine.graph_exec = 7, object()
+  feeds = {k: np.zeros_like(b.host) for k, b in engine.inputs.items()}
+  output = engine.outputs['outputs'].host
+  # Both outputs and the relevant input are +0. The output sentinel
+  # overwrites the stimulus, but the normal reply restores its exact bits.
+  feeds[name] = output.ravel()[-feeds[name].size:].reshape(feeds[name].shape)
+  engine.inputs['img'].host.fill(1)
+  transfers = InputTransfers(engine, lambda *_: None, monkeypatch)
+  calls = []
+
+  def invoke():
+    calls.append(True)
+    transfers.enqueue()
+    transfers.device_output.fill(0)
+    output.fill(0)
+    return {'outputs': output}
+
+  engine.run = engine.run_without_graph = invoke
+  replay, _ = fe.pinned_replay(engine)
+  with pytest.raises(ValueError, match='pinned'):
+    replay(feeds, raw=raw)
+  assert not calls and np.all(engine.inputs['img'].host == 1)

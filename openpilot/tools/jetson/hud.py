@@ -717,10 +717,11 @@ def observe_font(load, rl=None):
         except Exception:
           pass  # Fall through to the ordinary renderer initialization.
       # Before the larger Korean atlas is allocated. Never touch a shared
-      # fallback font or replace the CPU images used by ImageDrawTextEx.
+      # fallback font. CPU masks are only deferred behind both verified cache hooks.
       try:
-        from openpilot.tools.jetson.hud_font import compact
-        compact(args[0]._font, rl, latin=True)
+        from openpilot.tools.jetson.hud_font import compact, defer_latin
+        if compact(args[0]._font, rl, latin=True):
+          defer_latin(args[0], rl)
       except Exception:
         pass  # Keep the original texture on an unsupported binding or driver.
     before = _startup_memory()

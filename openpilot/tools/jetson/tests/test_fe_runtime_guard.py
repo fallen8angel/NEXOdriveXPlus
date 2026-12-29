@@ -32,9 +32,16 @@ def test_matching_outputs_cannot_certify_foreign_runtime(key, bad):
   assert report['reason'] == 'FE_RUNTIME'
 
 
-@pytest.mark.parametrize('device,l4t,allowed', [('Orin-sm87', RELEASE, True), ('unknown', RELEASE, False),
-                                                ('Orin-sm87', RELEASE.replace('4.7,', '4.70,'), False)])
-def test_wrong_gpu_stops_before_builder(monkeypatch, tmp_path, device, l4t, allowed):
+@pytest.mark.parametrize('device,l4t,dip', [
+  ('Orin-sm87', RELEASE, None), ('unknown', RELEASE, None), ('Orin-sm87', RELEASE.replace('4.7,', '4.70,'), None),
+  ('Orin-sm87', RELEASE, 0), ('Orin-sm87', RELEASE, 1), ('Orin-sm87', RELEASE, 2),
+])
+def test_wrong_gpu_stops_before_builder(monkeypatch, tmp_path, device, l4t, dip):
+  allowed = device == 'Orin-sm87' and l4t == RELEASE and dip is None
+  reads = []
+  def available():
+    reads.append((2 << 30) - 1024 * (dip == len(reads)))
+    return reads[-1]
   seen = []
   def fake_comparison(source, directory, result, **settings):
     sample = proof()
@@ -42,6 +49,8 @@ def test_wrong_gpu_stops_before_builder(monkeypatch, tmp_path, device, l4t, allo
     return {'name': fe.TRIAL}, (None, object())
 
   def run(*args, **kwargs):
+    build.available_bytes()  # FE diagnostics
+    build.available_bytes()  # Jetlink build log
     seen.append('build')
     return {'state': 'fe_replay_passed'}, None
 
@@ -53,7 +62,8 @@ def test_wrong_gpu_stops_before_builder(monkeypatch, tmp_path, device, l4t, allo
   monkeypatch.setattr(prepare_engine, 'runtime_preflight', lambda *a: None)
   monkeypatch.setattr(prepare_engine, 'digest', lambda _: fe_study.MODEL_SHA)
   monkeypatch.setitem(sys.modules, 'tensorrt', SimpleNamespace(__version__='10.3.0'))
-  build = SimpleNamespace(device_tag=lambda: device, workspace_bytes=lambda: 256 << 20)
+  build = SimpleNamespace(device_tag=lambda: device, available_bytes=available)
+  build.workspace_bytes = lambda: max(256 << 20, int(build.available_bytes() * .4))
   monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(build=build, engine=object()))
   (tmp_path/'NEXO_RUNTIME.json').write_text('{}')
   read = Path.read_text
@@ -62,8 +72,15 @@ def test_wrong_gpu_stops_before_builder(monkeypatch, tmp_path, device, l4t, allo
   result = json.loads((tmp_path/'result.json').read_text())
   assert seen == (['build'] if allowed else [])
   assert (result['state'] == 'passed') == allowed
-  if not allowed:
+  assert build.available_bytes is available
+  if dip is not None:
+    assert result['builder_available_bytes'] == reads and len(reads) == dip + 1
+    report = fe_study.verdict(result)
+    assert report['reason'] == 'RAM_FLOOR' and report['sampled_build_min_mib'] == 2047
+  elif not allowed:
     assert fe_study.verdict(result)['reason'] == 'FE_RUNTIME'
+  else:
+    assert result['builder_available_bytes'] == [2 << 30] * 3
 
 
 @pytest.mark.parametrize('line', ['MemAvailable: 2097152 kB\nMemAvailable: 1 kB',

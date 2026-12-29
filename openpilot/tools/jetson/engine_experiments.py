@@ -763,6 +763,33 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   return row, outputs
 
 
+@contextmanager
+def _fe_builder_reads(build, result):
+  """Guard the pinned workspace, diagnostic and Jetlink log reads in this isolated worker."""
+  read = build.available_bytes
+  samples = result['builder_available_bytes'] = []
+
+  def checked():
+    if len(samples) >= 3:
+      raise MemoryError('Unexpected FE builder RAM read')
+    samples.append(None)
+    value = read()
+    if type(value) is not int or not 0 < value <= 16 << 30:
+      raise MemoryError('FE builder available RAM unknown')
+    samples[-1] = value
+    if value < 2 << 30:
+      raise MemoryError('FE builder reserve below 2 GiB')
+    return value
+
+  build.available_bytes = checked
+  try:
+    yield
+    if len(samples) != 3:
+      raise MemoryError('Missing FE builder RAM read')
+  finally:
+    build.available_bytes = read
+
+
 def worker(root, release, stage, samples=100, selected_trial=None, *, paced=False, fe_sidecar=False):
   """The parent's existing Offroad/timeout/configuration guards cover every trial."""
   import os
@@ -806,22 +833,23 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     checked = engine_class(engine, checked_graph_release=selected_trial == fe_gelu.TRIAL,
                            fe_spec=fe_reference[1] if selected_trial == fe_gelu.TRIAL else None)
     baseline = None
-    workspace = build.workspace_bytes()  # Same upstream policy, one fixed budget for the comparison.
-    result['matrix_workspace_bytes'] = workspace
-    for trial in trials:
-      if selected_trial and trial['name'] != selected_trial:
-        continue
-      result['current_trial'] = trial['name']
-      store(report, result)
-      row, values = run_trial(trial, stage / trial['name'], samples, builder=build, engine_type=checked, trt=trt,
-                              native_reference=baseline, workspace=workspace, fe_reference=fe_reference)
-      result['trials'].append(row)
-      if selected_trial == fe_gelu.TRIAL and row['state'] != 'fe_replay_passed':
-        raise ValueError(row.get('error') or row.get('cleanup_error') or 'Incomplete FE replay')
-      if trial['name'] == 'native_fp16' and row['state'] == 'gpu_synthetic_passed':
-        baseline = values
-        result['native_gpu_verified'] = True
-      store(report, result)
+    with _fe_builder_reads(build, result) if selected_trial == fe_gelu.TRIAL else nullcontext():
+      workspace = build.workspace_bytes()  # Same upstream policy, one fixed budget for the comparison.
+      result['matrix_workspace_bytes'] = workspace
+      for trial in trials:
+        if selected_trial and trial['name'] != selected_trial:
+          continue
+        result['current_trial'] = trial['name']
+        store(report, result)
+        row, values = run_trial(trial, stage / trial['name'], samples, builder=build, engine_type=checked, trt=trt,
+                                native_reference=baseline, workspace=workspace, fe_reference=fe_reference)
+        result['trials'].append(row)
+        if selected_trial == fe_gelu.TRIAL and row['state'] != 'fe_replay_passed':
+          raise ValueError(row.get('error') or row.get('cleanup_error') or 'Incomplete FE replay')
+        if trial['name'] == 'native_fp16' and row['state'] == 'gpu_synthetic_passed':
+          baseline = values
+          result['native_gpu_verified'] = True
+        store(report, result)
     result['state'] = 'passed'  # Matrix collection only; parent never publishes experimental plans.
   except BaseException as error:
     result.update(state='failed', error=f'{type(error).__name__}: {error}'[:1600])

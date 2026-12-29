@@ -181,7 +181,7 @@ def test_pump_charges_work_without_catch_up(monkeypatch):
 
 
 @pytest.mark.parametrize('mode', ['all', 'signed', 'late', 'preparation', 'nan', 'first_preparation', 'clock_reversal',
-                                  'reversed_before_wait', 'overslept'])
+                                  'reversed_before_wait', 'overslept', 'hash_late', 'hash_reverse', 'late_then_reverse'])
 def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
   np = pytest.importorskip('numpy')
   now, calls = [0], [0]
@@ -218,12 +218,35 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
   hashes = [fe._input_hash(feed) for feed in inputs]
   history = dict(machine=fe.platform.machine(), frame_hashes=hashes, inputs_sha256=fe._history_hash(hashes))
   base = dict(sha256=fe_study.MODEL_SHA), SimpleNamespace(sha256=fe_study.MODEL_SHA), history, outputs
+  original_hash = fe._input_hash
+
+  def timed_hash(feeds):
+    if calls[0] == 149:
+      now[0] += {'hash_late': 50_000_000, 'hash_reverse': -1, 'late_then_reverse': 42_000_000}.get(mode, 0)
+    return original_hash(feeds)
+
+  monkeypatch.setattr(fe, '_input_hash', timed_hash)
+  compare = fe.record
+
+  def timed_compare(*args):
+    compare(*args)
+    if mode == 'late_then_reverse' and calls[0] == 150:
+      now[0] -= 5_000_000  # The inference returned at 54 ms but the final sample reads 49 ms.
+
+  monkeypatch.setattr(fe, 'record', timed_compare)
   if mode == 'nan':
     with pytest.raises(ValueError):
       fe.paced_replay(base, engine, clock=lambda: now[0], sleep=sleep, plan_sha256='f'*64)
     return
   report = fe.paced_replay(base, engine, clock=lambda: now[0], sleep=sleep, plan_sha256='f'*64)
   assert fe.paced_passed(report) == (mode == 'all')
+  if mode in ('hash_late', 'hash_reverse'):
+    assert calls[0] == report['io_readbacks'] == 149 and report['timing_failure_frame'] == 150
+    assert report['hash_offset_ns'] == (50_000_000 if mode == 'hash_late' else -1)
+    assert 'returned_offset_ns' not in report and 'end_offset_ns' not in report
+  if mode == 'late_then_reverse':
+    assert calls[0] == 150 and report['timing_failure_frame'] == 150
+    assert report['returned_offset_ns'] == 54_000_000 and report['end_offset_ns'] == 49_000_000
   if mode in ('reversed_before_wait', 'overslept'):
     assert calls[0] == 1 and report['timing_failure_frame'] == 2
     assert report['ready_offset_ns'] == (-38_000_001 if mode == 'reversed_before_wait' else -38_000_000)
@@ -288,6 +311,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, capsys):
 
 
 @pytest.mark.parametrize('key,value', [
+  ('hash_offset_ns', 0), ('returned_offset_ns', 1),
   ('timing_failure_frame', 1), ('ready_offset_ns', -123), ('dispatch_offset_ns', 0), ('end_offset_ns', 1),
   ('max_gap_ns', None), ('max_gap_ns', True), ('max_gap_ns', 0), ('max_gap_ns', 100_000_000),
   ('max_gap_ns', 49_998_666), ('max_gap_ns', 62_000_000),

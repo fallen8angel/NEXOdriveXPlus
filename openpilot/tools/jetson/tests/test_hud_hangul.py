@@ -141,3 +141,49 @@ def test_mask_rows_and_partial_failure_reuse(masks):
   first.format = 1
   assert not atlas._prepare_masks(renderer, font, '가', rl)
   assert len(reads) == 3
+
+
+@pytest.mark.parametrize('fault', ['none', 'hook', 'shared', 'late_glyph', 'allocation', 'copy', 'corrupt'])
+def test_latin_images_keep_fallback_and_restore_only_used_glyphs(masks, fault):
+  module, renderer, rl, freed = masks
+  atlas.defer_hangul(module, rl)
+  pixels = [bytes([255, i, 255, 255-i]) for i in range(95)]
+  glyphs = [NS(value=i+32, image=NS(data=p, width=2, height=1, mipmaps=1, format=2)) for i, p in enumerate(pixels)]
+  renderer._owns_font = fault != 'shared'
+  font = renderer._font = NS(baseSize=160, glyphCount=95, glyphPadding=4, glyphs=glyphs)
+  renderer._font_for_text = lambda t: font if t.isascii() else renderer._korean_font
+  rl.ffi.NULL = None
+  rl.ffi.memmove = lambda dst, src, size: dst.__setitem__(slice(size), src)
+  if fault == 'hook':
+    renderer._world_label_texture = lambda *args: None
+  if fault == 'late_glyph':
+    glyphs[-1].value = 0
+  atlas.defer_latin(renderer, rl)
+  if fault in ('hook', 'shared', 'late_glyph'):
+    assert not freed and [g.image.data for g in glyphs] == pixels
+    return
+  assert len(freed) == len(renderer._fe_packed_latin) == 94
+  assert glyphs[31].image.data == pixels[31]  # '?'
+  index = ord('7') - 32
+  pending = NS(font=font, text='77?')
+  original = renderer._fe_packed_latin[index]
+  alloc, move = rl.rl.MemAlloc, rl.ffi.memmove
+  if fault == 'allocation':
+    rl.rl.MemAlloc = lambda size: None
+  if fault == 'copy':
+    def fail(*args):
+      raise BufferError
+    rl.ffi.memmove = fail
+  if fault == 'corrupt':
+    renderer._fe_packed_latin[index] = original[:-1]
+  if fault != 'none':
+    assert renderer._create_stroked_text_texture(pending) is None
+    assert glyphs[index].image.data is None and len(freed) == 94 + (fault == 'copy')
+    renderer._fe_packed_latin[index] = original
+    rl.rl.MemAlloc, rl.ffi.memmove = alloc, move
+  assert renderer._create_stroked_text_texture(pending) == ('stroke', '77?')
+  first = glyphs[index].image.data
+  assert first == pixels[index] and len(renderer._fe_packed_latin) == 93
+  assert renderer._world_label_texture('7D', 32, 'white') == ('label', '7D')
+  assert first is glyphs[index].image.data and glyphs[36].image.data == pixels[36]
+  assert len(renderer._fe_packed_latin) == 92 and glyphs[-1].image.data is None

@@ -135,6 +135,13 @@ def verdict(result, *, paced=False):
   plan = row.get('plan_sha256')
   plan_seen = isinstance(plan, str) and bool(re.fullmatch('[a-f0-9]{64}', plan))
   low = fe_build_minimum(row)
+  # These independent reads can catch a shortfall before the periodic worker sampler starts.
+  reads = result.get('builder_available_bytes')
+  builder_samples = [v for v in reads if type(v) is int and 0 < v <= 16 << 30] if isinstance(reads, list) else []
+  if not isinstance(reads, list) or len(reads) != 3 or len(builder_samples) != 3:
+    low = None
+  elif low is not None:
+    low = min(low, *builder_samples)
   load_low = fe_load_minimum(row)
   final = row.get('memory_after')
   remaining = final.get('MemAvailable_bytes') if isinstance(final, dict) else None
@@ -214,9 +221,10 @@ def verdict(result, *, paced=False):
                                        if type(stats.get(k)) is int and 0 <= stats[k] <= 16 << 30}
   if low is not None:
     answer['build_min_mib'] = low >> 20
-  elif isinstance(stats, dict):
+  elif isinstance(stats, dict) or builder_samples:
     # A stopped build may only have sampler data and the checkpoint that stopped it.
-    partial = list(answer['build_checkpoints_mib'].values())
+    partial = [v >> 20 for v in builder_samples] + list(answer.get('build_checkpoints_mib', {}).values())
+    stats = stats if isinstance(stats, dict) else {}
     observed = stats.get('host_memavailable_min_bytes')
     if (type(stats.get('samples')) is int and stats['samples'] > 0 and type(observed) is int and 0 <= observed <= 16 << 30):
       partial.append(observed >> 20)
@@ -292,6 +300,8 @@ def verdict(result, *, paced=False):
     low_observed = any(answer.get(key, 2048) < 2048 for key in ('build_min_mib', 'sampled_build_min_mib', 'load_min_mib',
                                                                'sampled_load_min_mib', 'postload_ram_mib', 'final_ram_mib',
                                                                'inference_min_mib', 'sampled_inference_min_mib'))
+    if isinstance(reads, list) and len(reads) != len(builder_samples):
+      low_observed = True
     answer['reason'] = ('ENGINE_CLEANUP' if 'cleanup_error' in row else 'TRT_OR_MODEL_PREPARE' if cpu is None
                         else 'CPU_PARITY' if not answer['cpu_passed'] else
                         'RAM_FLOOR' if low_observed or not cpu_reserved or (gpu is not None and not reserved)

@@ -103,6 +103,7 @@ def proof():
   cpu = {k: v for k, v in evidence().items() if k not in ('io_readbacks', 'cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay',
                                                          'input_setup_ms', 'engine_sync_ms', 'readback_check_ms')}
   return dict(state='passed', model_sha256=cli.MODEL, trt_version='10.3.0', current_trial=study.fe_gelu.TRIAL,
+              builder_available_bytes=[3 << 30] * 3,
               device='Orin-sm87', l4t_release='# R36 (release), REVISION: 4.7, GCID: test',
               production_cache_published=False, driving_activation_performed=False, vehicle_inference_verified=False,
               trials=[row], cpu_replay=cpu, heap={name: dict(mark) for name in ('export', 'reference', 'cpu', 'handoff')})

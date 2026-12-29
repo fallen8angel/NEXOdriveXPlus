@@ -122,8 +122,12 @@ def load_verified_inputs(engine, feeds):
   # Check every destination before writing any of them. A different tensor
   # may be a slice of this target, silently changing its already hashed feed.
   targets = {name: engine.host_input(name) for name in feeds}
-  if any(np.shares_memory(value, host) for value in feeds.values() for host in targets.values()):
-    raise ValueError('GPU feed overlaps a pinned input')
+  # The FE sentinel and D2H reply also write to pinned outputs. Equal
+  # output bits can conceal a briefly overwritten stimulus after the run.
+  outputs = (b.host for b in getattr(engine, 'outputs', {}).values() if hasattr(b, 'host'))
+  written = (*targets.values(), *outputs)
+  if any(np.shares_memory(value, host) for value in feeds.values() for host in written):
+    raise ValueError('GPU feed overlaps a pinned input or output')
   image_inputs = []
   for name, value in feeds.items():
     target = targets[name]

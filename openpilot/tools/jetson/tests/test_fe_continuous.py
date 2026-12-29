@@ -92,3 +92,28 @@ def test_reused_buffers_match_allocating_jetlink_history(original):
     assert dest.keys() == expected.keys()
     for k, v in expected.items():
       assert dest[k].shape == v.shape and dest[k].dtype == v.dtype and dest[k].tobytes() == v.tobytes()
+
+
+def test_fe_queue_limits_temporary_indices_and_preserves_the_native_ring(monkeypatch):
+  queues = pytest.importorskip('jetlink.queues')
+  from jetlink.spec import spec_from_onnx
+  spec = spec_from_onnx(str(Path(__file__).resolve().parents[4] / MODEL), frame_skip=4)
+  queue, dest = fe.recurrent_buffers(spec, original=False)
+  take, indices = np.take, []
+
+  def bounded(table, src, *args, **kwargs):
+    if table is queues._U8_TO_F16_BITS:
+      indices.append(src.size)
+    return take(table, src, *args, **kwargs)
+
+  monkeypatch.setattr(np, 'take', bounded)
+  raw = np.arange(np.prod(spec.warped_shape), dtype=np.uint8).reshape(spec.warped_shape)
+  state = np.zeros(spec.packed_nelem, np.float32)
+  queue.step_into(raw, state, dest)
+  assert sum(indices) == raw.size and max(indices) <= 32768
+  for channel, ring in zip(raw, (queue.img_q, queue.big_img_q), strict=True):
+    assert isinstance(ring, queues.RingQueue) and ring.head == 1
+    assert ring.buf[0].tobytes() == channel.astype(np.float16).tobytes()
+    assert not np.shares_memory(ring.buf, raw)
+  queue.reset()
+  assert all(ring.head == 0 and not ring.buf.view(np.uint16).any() for ring in (queue.img_q, queue.big_img_q))

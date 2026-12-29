@@ -8,6 +8,7 @@ import hashlib
 from pathlib import Path
 import re
 import time
+import zlib
 
 WIDTH, HEIGHT, ROWS = 8192, 4096, 128
 GLYPH_ROWS = 40  # 32px pinned font + 4px padding on either side.
@@ -243,7 +244,58 @@ def _expand_mask(glyph, rl, mask=None):
     lib.UnloadImage(old[0])
 
 
+def defer_latin(renderer, rl):
+  """Keep infrequent 160 px CPU glyphs compressed until the first ImageDrawTextEx."""
+  font = renderer._font
+  if not renderer._owns_font or (font.baseSize, font.glyphCount, font.glyphPadding) != (160, 95, 4):
+    return
+  if not all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
+             for name in ('_create_stroked_text_texture', '_world_label_texture')):
+    return
+  packed = {}
+  for index in range(95):
+    glyph = font.glyphs[index]
+    image = glyph.image
+    if (glyph.value != 32 + index or image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA
+        or image.mipmaps != 1 or not image.data or not 0 < image.width <= 320 or not 0 < image.height <= 320):
+      return
+    if glyph.value != ord('?'):  # Leave raylib's fallback '?' available for unsupported codepoints.
+      packed[index] = zlib.compress(rl.ffi.buffer(image.data, 2*image.width*image.height), 1)
+  # Only release memory once every non-fallback image has a recoverable copy.
+  renderer._fe_latin = font
+  renderer._fe_packed_latin = packed
+  for index in packed:
+    image = font.glyphs[index].image
+    old = rl.ffi.new('Image *', image)
+    image.data = rl.ffi.NULL
+    rl.rl.UnloadImage(old[0])
+
+
 def _prepare_masks(renderer, font, text, rl):
+  if font is not None and font is getattr(renderer, '_fe_latin', None):
+    try:
+      for char in text:
+        index = ord(char) - 32
+        if index not in renderer._fe_packed_latin:
+          continue
+        image = font.glyphs[index].image
+        if image.data:
+          continue
+        raw = zlib.decompress(renderer._fe_packed_latin[index])
+        if len(raw) != image.width*image.height*2:
+          return False
+        data = rl.rl.MemAlloc(len(raw))
+        if not data:
+          return False
+        try:
+          rl.ffi.memmove(data, raw, len(raw))
+          image.data = data
+        except BaseException:
+          rl.rl.MemFree(data)
+          raise
+        del renderer._fe_packed_latin[index]
+    except (MemoryError, BufferError, AttributeError, OSError, TypeError, ValueError, OverflowError, zlib.error):
+      return False
   if font is not None and font is getattr(renderer, '_fe_hangul', None):
     try:
       for char in text:
@@ -279,7 +331,8 @@ def defer_hangul(module, rl):
     return None
 
   def world(renderer, text, size, color):
-    if _prepare_masks(renderer, renderer._korean_font, text, rl):
+    font = renderer._font_for_text(text) if hasattr(renderer, '_fe_latin') else renderer._korean_font
+    if _prepare_masks(renderer, font, text, rl):
       return label(renderer, text, size, color)
     return None
 

@@ -396,8 +396,11 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   monkeypatch.setattr(fe, 'CANDIDATE', hashlib.sha256(path.read_bytes()).hexdigest())
   trial = dict(name=fe.TRIAL, onnx=str(path), sha256=fe.CANDIDATE, strict_fp32=True, fp16_flag=False,
                optimization_level=1, arithmetic_rewrite=True, full_model=True)
-  row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=builder['vendor'], engine_type=None, trt=trt,
-                                      workspace=1 << 30, fe_reference=[object()])
+  vendor, result = builder['vendor'], {}
+  with experiments._fe_builder_reads(vendor, result):
+    row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=vendor, engine_type=None, trt=trt,
+                                        workspace=vendor.workspace_bytes(), fe_reference=[object()])
+  assert result['builder_available_bytes'] == [int(5.2 * (1 << 30))] * 3
   assert row['state'] == 'failed' and output is None and not row['production_cache_published']
   if fault.startswith(('builder_', 'entry_', 'parse_', 'plan_')):
     plan = tmp_path/'stage/experiment.plan'
@@ -508,3 +511,29 @@ def test_inference_dip_survives_teardown(capsys):
   with pytest.raises(fe_bench.Stop, match='RAM_FLOOR'):
     fe_bench.summarize(report, True)
   assert '2047 MiB · 일부 표본만 확인' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('values', [None, [], [2 << 30] * 2, [2 << 30] * 4,
+                                    [3 << 30, (2 << 30) - 1024, 3 << 30], [True, 3 << 30, 3 << 30],
+                                    [3 << 30, 3 << 30, 17 << 30], [2 << 30] * 3])
+def test_jetlink_workspace_and_log_reads_required(values):
+  result = dict(proof(), builder_available_bytes=values)
+  report = study.verdict(result)
+  assert report['synthetic_passed'] is (values == [2 << 30] * 3)
+  if report['synthetic_passed']:
+    assert report['build_min_mib'] == 2048
+  else:
+    assert not report['gpu_bit_exact'] and report['reason'] == 'RAM_FLOOR'
+
+
+@pytest.mark.parametrize('bad', [0, None, True, 17 << 30])
+def test_unreadable_builder_workspace_stops_even_if_vendor_would_use_a_default(builder, monkeypatch, bad):  # noqa: F811
+  result = proof()
+  vendor = builder['vendor']
+  def unknown():
+    return bad
+  monkeypatch.setattr(vendor, 'available_bytes', unknown)
+  with pytest.raises(MemoryError, match='unknown'), experiments._fe_builder_reads(vendor, result):
+    vendor.workspace_bytes()
+  assert vendor.available_bytes is unknown
+  assert result['builder_available_bytes'] == [None] and study.verdict(result)['reason'] == 'RAM_FLOOR'
