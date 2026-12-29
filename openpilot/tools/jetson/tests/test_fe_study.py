@@ -95,7 +95,7 @@ def proof():
              inference_checkpoints=dict(warm_entry=3 << 30, warm=2 << 30, benchmark=3 << 30, replay=3 << 30),
              memory_before=dict(MemAvailable_bytes=4 << 30), memory_after_build=dict(MemAvailable_bytes=3 << 30),
              memory_after=dict(MemAvailable_bytes=4 << 30),
-             state='fe_replay_passed', sha256=study.fe_gelu.CANDIDATE, plan_sha256='f'*64,
+             state='fe_replay_passed', sha256=study.fe_gelu.CANDIDATE, plan_sha256='f'*64, serialized_plan_sha256='f'*64,
              workspace_bytes=256<<20, parser_link_released=True, fe_bindings_verified=True, fe_warm_verified=True,
              preload_heap=mark.copy(), postload_available_bytes=2 << 30, cuda_graph_active=True, fe_device_inputs_verified=True,
              fe_benchmark_repeats=24, warmup_runs=3, measured_runs=20,
@@ -506,3 +506,16 @@ def test_positive_source_needs_fresh_off_before_admission(monkeypatch, capsys, c
   assert clock.now == 6
   log = capsys.readouterr().out
   assert all(channel+'='+value in log for value in ('1', '미확인', '0'))
+
+
+@pytest.mark.parametrize('bad', [None, '0' * 64, False, ''])
+def test_first_disk_digest_must_match_native_build(bad):
+  result = proof()
+  row = result['trials'][0]
+  if bad is None:
+    row.pop('serialized_plan_sha256', None)
+  else:
+    row['serialized_plan_sha256'] = bad
+  reply = study.verdict(result)
+  assert not reply['synthetic_passed'] and not reply['gpu_bit_exact']
+  assert 'plan_sha256' not in reply and 'output_sha256' not in reply

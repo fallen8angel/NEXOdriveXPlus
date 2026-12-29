@@ -148,6 +148,25 @@ def test_pinned_cudart_preserves_wide_addresses_and_stream(monkeypatch):
                    (source.host_ptr, in_ptr, data.nbytes, 2, stream), (dest.host_ptr, out_ptr, out.nbytes, 2, stream), (stream,)]
 
 
+def test_reset_disagrees_with_each_byte_of_every_finite_fp16_reference(monkeypatch):
+  from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
+  engine, _ = fe_engine()
+  engine.stream = 7
+  host = engine.outputs['outputs'].host
+  tx = InputTransfers(engine, lambda *_: np.copyto(tx.device_output, host), monkeypatch)
+  bits = np.arange(1 << 16, dtype=np.uint16)
+  finite = bits[np.isfinite(bits.view(np.float16))]
+  assert len(finite) == 63488
+  for start in range(0, len(finite), host.size):
+    expected = np.resize(finite[start:start + host.size], host.shape)
+    fe.reset_gpu_buffers(engine, expected.tobytes())
+    for array in (host, tx.device_output):
+      assert np.isnan(array).all()
+      assert np.all(array.view(np.uint8) != expected.view(np.uint8))
+  with pytest.raises(ValueError, match='reference'):
+    fe.reset_gpu_buffers(engine, expected.tobytes()[:-1])
+
+
 def hide_tail(host, device):
   # Same address, shape, dtype and byte count. A collapsed NumPy view
   # hides the wrong sign bit from both copy() and tobytes().
@@ -160,7 +179,7 @@ def hide_tail(host, device):
   assert not host.view(np.uint16).any() and device.view(np.uint16)[0, -2] == 0x8000
 
 
-@pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached', 'device', 'device_tail', 'device_hidden',
+@pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached', 'device', 'device_tail', 'device_hidden', 'skipped_device_byte',
                                    'new_graph', 'stream', 'binding', 'ptr', 'input', 'context', 'registration', 'input_bit',
                                    'missing_h2d', 'missing_d2h', 'device_input_bit', 'partial_d2h', 'late_address',
                                    'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot', 'collapsed_output'])
@@ -219,14 +238,20 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
         device[:, :1064] = device[:, 1065:] = 0
       np.copyto(data, device)
       return {'outputs': data}
+    if failure == 'skipped_device_byte':
+      # A finite +0 reply with the low byte of the final lane never written.
+      # Both D2H reads will see the same device allocation.
+      device.view(np.uint8)[:, :-2] = 0
+      device.view(np.uint8)[0, -1] = 0
+      np.copyto(data, device)
+      return {'outputs': data}
     device.fill(0)
     if failure == 'lost_output_byte':
-      # A graph output of 0x0001 truncated to the high byte leaves +0 in
-      # pinned memory: the original 0x7e00 NaN sentinel also has a zero low byte.
+      # Copy the high byte of 0x0001 but leave the sentinel low byte.
       device.view(np.uint16)[0, -1] = 1
       data.view(np.uint8)[0, :-2] = 0
       data.view(np.uint8)[0, -1] = 0
-      assert data[0, -1] == 0
+      assert data.view(np.uint8)[0, -2] == 0xff
     elif failure == 'collapsed_output':
       hide_tail(data, device)
     elif failure == 'hidden':
@@ -257,7 +282,12 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
 
     monkeypatch.setattr(fe, 'gpu_snapshot', late_write)
   monkeypatch.setattr(fe, '_sequence', sequence)
-  if fault == 'valid':
+  if fault == 'skipped_device_byte':
+    report = fe.gpu_check({}, engine, baseline=baseline)
+    group = {'first': 'recurrent', 'raw': 'raw_vs_replay', 'repeat': 'repeat_vs_replay'}[stage]
+    assert not report['bit_exact'] and report[group]['different_values'] == 1
+    assert report[group]['first_index'] == 2575
+  elif fault == 'valid':
     report = fe.gpu_check({}, engine, baseline=baseline)
     assert report['bit_exact']
     for key in ('input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
@@ -282,7 +312,8 @@ def test_pinned_input_audit_requires_independent_dense_fe_arrays(fault):
 
 
 @pytest.mark.parametrize('swap', ['between', 'final', 'last_input', 'last_feed', 'last_source_removed', 'missing_h2d', 'missing_d2h', 'device_input_bit',
-                                  'late_sync', 'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot', 'collapsed_output', 'valid'])
+                                  'late_sync', 'skipped_device_byte', 'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot',
+                                  'collapsed_output', 'valid'])
 def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
   host = np.zeros((1, 2576), np.float16)
   output = SimpleNamespace(host=host, host_ptr=host.ctypes.data, device_ptr=1, nbytes=host.nbytes)
@@ -301,6 +332,12 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
     calls += 1
     now += 1_000_000
     transfers.enqueue(swap if calls == 9001 else None)
+    if calls == 9001 and swap == 'skipped_device_byte':
+      transfers.device_output.view(np.uint8)[:, :-2] = 0
+      transfers.device_output.view(np.uint8)[0, -1] = 0
+      np.copyto(host, transfers.device_output)
+      return {'outputs': host}
+    transfers.device_output.fill(0)
     if calls == 9001:
       if swap == 'last_input':
         target[0, 0] = -0.
@@ -334,7 +371,11 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
       step(group, feeds)
 
   monkeypatch.setattr(fe, '_sequence', sequence)
-  transfers = InputTransfers(engine, lambda *_: None, monkeypatch)
+
+  def upload(*_):
+    np.copyto(transfers.device_output, host)
+
+  transfers = InputTransfers(engine, upload, monkeypatch)
   if swap == 'changed_after_snapshot':
     original = fe.gpu_snapshot
 
@@ -353,6 +394,11 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
   if swap == 'valid':
     report = fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep, plan_sha256='f'*64)
     assert fe.paced_passed(report) and calls == report['io_readbacks'] == 9001 and not transfers.pending
+    return
+  if swap == 'skipped_device_byte':
+    report = fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep, plan_sha256='f'*64)
+    assert calls == 9001 and not fe.paced_passed(report)
+    assert report['outputs']['first_difference'] == 9001 and report['outputs']['first_index'] == 2575
     return
   if swap == 'late_sync':
     sync = transfers.stream_sync

@@ -206,6 +206,14 @@ class BuildSummary:
       return None
 
 
+def _serialized_plan_sha256(plan):
+  # TensorRT's IHostMemory already exports the buffer used by Jetlink's write.
+  with memoryview(plan) as view:
+    if not view.c_contiguous or not view.nbytes:
+      raise ValueError('Invalid serialized FE plan buffer')
+    return hashlib.sha256(view).hexdigest()
+
+
 def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, verbose_log=False, strict_fp32=False, summary=None):
   """Instrument this module's logger only; all CUDA/build calls remain upstream."""
   if trt.__version__ != '10.3.0':
@@ -279,7 +287,9 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
         if profile == 'nexo-experiment-fe_gelu_replay' and plan is not None:
           # Still holding the native network and serialized plan. Jetlink's
           # final progress callback runs only after it has written the plan.
-          _capture.get()['report']('fe_plan', 1.0, 'serialized')
+          report = _capture.get()['report']
+          report('fe_plan', 1.0, 'serialized')
+          report('fe_plan_digest', 1.0, _serialized_plan_sha256(plan))
         return plan
     runtime.Builder = FP32Builder
 

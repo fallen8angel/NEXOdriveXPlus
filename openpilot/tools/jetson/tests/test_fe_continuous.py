@@ -117,3 +117,51 @@ def test_fe_queue_limits_temporary_indices_and_preserves_the_native_ring(monkeyp
     assert not np.shares_memory(ring.buf, raw)
   queue.reset()
   assert all(ring.head == 0 and not ring.buf.view(np.uint16).any() for ring in (queue.img_q, queue.big_img_q))
+
+
+def test_static_candidate_uses_bounded_lut_for_every_image_byte(monkeypatch):
+  queues = pytest.importorskip('jetlink.queues')
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  take, chunks, cases = np.take, [], []
+  inputs = [dict(name=k, shape=(1, 1, 1, 65537), dtype='UINT8') for k in ('img', 'big_img')]
+  def convert(table, indices, *args, **kwargs):
+    if table is queues._U8_TO_F16_BITS:
+      chunks.append(indices.size)
+    return take(table, indices, *args, **kwargs)
+
+  class Recurrent(Exception):
+    pass
+
+  def reached(*args, **kwargs):
+    raise Recurrent
+
+  def check(group, feeds):
+    assert group == 'static'
+    original = accuracy.feeds_for_case({'inputs': inputs}, len(cases), bounded_memory=True)
+    for name, image in feeds.items():
+      assert image.dtype == np.float16 and image.tobytes() == original[name].astype(np.float16).tobytes()
+    cases.append(group)
+
+  monkeypatch.setattr(np, 'take', convert)
+  monkeypatch.setattr(fe, 'recurrent_buffers', reached)
+  with pytest.raises(Recurrent):
+    fe._sequence({'inputs': inputs}, None, check, original=False)
+  assert len(cases) == 8 and sum(chunks) == 8 * 2 * 65537 and max(chunks) <= 32768
+
+
+def test_recurrent_images_are_released_before_the_next_draw(monkeypatch):
+  import weakref
+  from openpilot.tools.jetson import model_accuracy as accuracy
+  rng = np.random.default_rng(2019)
+  previous = []
+  def draw(*args, **kwargs):
+    if previous:
+      assert previous[-1]() is None
+    value = rng.integers(*args, **kwargs)
+    previous.append(weakref.ref(value))
+    return value
+  monkeypatch.setattr(accuracy, 'CASES', 0)
+  monkeypatch.setattr(np.random, 'default_rng', lambda seed: SimpleNamespace(integers=draw))
+  monkeypatch.setattr(fe, 'recurrent_buffers', lambda spec, **kw: (SimpleNamespace(step_into=lambda *args: None), {}))
+  fe._sequence({}, contract(), lambda *args: np.zeros((1, 2576), np.float16), original=False)
+  assert len(previous) == 140

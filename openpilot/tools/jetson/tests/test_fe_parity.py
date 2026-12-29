@@ -285,7 +285,7 @@ def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
     np.copyto(transfers.device_output, value)
     return {'outputs': value}
 
-  def check(path, run, *, audit):
+  def check(path, run, *, audit, timings=None):
     feeds = dict(img=np.full((1, 2 if fault == 'shape' else 1), 2., np.float16))
     actual = run(feeds)
     report = dict(bit_exact=True)

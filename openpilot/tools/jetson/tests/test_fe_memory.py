@@ -3,6 +3,7 @@ import hashlib
 import sys
 import threading
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import onnx
@@ -289,7 +290,8 @@ def test_reject_before_trt(monkeypatch, tmp_path):
                                    'during_parse', 'lost_sample', 'no_samples', 'at_floor',
                                    'builder_dip', 'builder_missing', 'entry_dip', 'entry_missing',
                                    'builder_sample', 'entry_sample', 'builder_lost', 'entry_lost',
-                                   'parse_dip', 'parse_missing', 'plan_dip', 'plan_missing', 'plan_floor'])
+                                   'parse_dip', 'parse_missing', 'plan_dip', 'plan_missing', 'plan_floor',
+                                   'plan_short', 'plan_flip', 'plan_empty', 'plan_strided'])
 def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F811
   trt = builder['trt']
   trt.BuilderFlag.DISABLE_COMPILATION_CACHE = 'no_cache'
@@ -373,7 +375,9 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       events.append((self.max_threads, config.flags, config.pools, config.max_aux_streams))
       if fault.startswith('plan_'):
         monitor['samples'] = 2
-        return b'fixture-plan'
+        if fault == 'plan_strided':
+          return memoryview(b'fixture-plan')[::2]
+        return bytearray() if fault == 'plan_empty' else bytearray(b'fixture-plan')
       raise RuntimeError('simulated native boundary')
 
   def reserve():
@@ -385,8 +389,8 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   builder['parse_ok'] = fault != 'parse'
   monkeypatch.setattr(fe, 'require_reserve', reserve)
   def release_unused():
-    assert phase == 'parse' and path.stat().st_nlink == 1
-    events.append('parser_trim')
+    assert phase == ('plan' if events else 'parse') and path.stat().st_nlink == 1
+    events.append('parser_trim' if phase == 'parse' else 'preload_trim')
     return dict(rss_after_kib=100, available_before_kib=(2 << 20) - (fault == 'parser_low'), available_after_kib=2 << 20)
   monkeypatch.setattr(fe, 'release_unused', release_unused)
   monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=3 << 30))
@@ -397,8 +401,16 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   trial = dict(name=fe.TRIAL, onnx=str(path), sha256=fe.CANDIDATE, strict_fp32=True, fp16_flag=False,
                optimization_level=1, arithmetic_rewrite=True, full_model=True)
   vendor, result = builder['vendor'], {}
+  def load(*args, **kwargs):
+    events.append('deserialize')
+    raise RuntimeError('simulated load stop')
+  if fault in ('plan_flip', 'plan_short'):
+    def move(source, destination):
+      assert Path(source).read_bytes() == b'fixture-plan'
+      Path(destination).write_bytes(b'fixture-plaN' if fault == 'plan_flip' else b'fixture-pla')
+    monkeypatch.setattr(vendor, 'shutil', SimpleNamespace(move=move))
   with experiments._fe_builder_reads(vendor, result):
-    row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=vendor, engine_type=None, trt=trt,
+    row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=vendor, engine_type=load, trt=trt,
                                         workspace=vendor.workspace_bytes(), fe_reference=[object()])
   assert result['builder_available_bytes'] == [int(5.2 * (1 << 30))] * 3
   assert row['state'] == 'failed' and output is None and not row['production_cache_published']
@@ -407,6 +419,15 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     if fault == 'plan_floor':
       assert plan.read_bytes() == b'fixture-plan'
       assert monitor['plan_before_write_bytes'] == 2 << 30
+      assert 'deserialize' in events
+      assert row['serialized_plan_sha256'] == row['plan_sha256'] == hashlib.sha256(b'fixture-plan').hexdigest()
+    elif fault in ('plan_short', 'plan_flip', 'plan_empty', 'plan_strided'):
+      assert 'deserialize' not in events
+      assert row['failed_phase'] == 'building' and 'serialized FE plan' in row['error']
+      if fault in ('plan_empty', 'plan_strided'):
+        assert not plan.exists()
+      else:
+        assert row['serialized_plan_sha256'] == hashlib.sha256(b'fixture-plan').hexdigest()
     else:
       assert not plan.exists() and 'MemoryError' in row['error']
       assert row['failed_phase'] == 'building'

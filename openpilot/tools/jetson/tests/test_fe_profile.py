@@ -584,3 +584,50 @@ def test_paced_summary_requires_post_replay_reserve(available):
     active['paced'] = available
   with pytest.raises(fe_bench.Stop, match='2 GiB'):
     fe_bench.summarize(reply, True, paced=True)
+
+
+@pytest.mark.parametrize('fault', ['none', 'hash', 'setup', 'sync', 'readback', 'before', 'after'])
+def test_gpu_checks_each_nested_clock_before_reducing_to_percentiles(monkeypatch, fault):
+  from openpilot.tools.jetson.tests.test_fe_parity import evidence
+  np = pytest.importorskip('numpy')
+  groups = ['static'] * 8 + ['recurrent'] * 140
+  feeds = {'img': np.zeros(1, np.float16)}
+  ref = evidence()['reference']
+  ref['frame_hashes'] = [fe._input_hash(feeds)] * 148
+  ref['inputs_sha256'] = fe._history_hash(ref['frame_hashes'])
+  baseline = ({'sha256': fe_study.MODEL_SHA}, SimpleNamespace(sha256=fe_study.MODEL_SHA), ref,
+              [(group, bytes(5152)) for group in groups])
+  now, calls = [0], [0]
+
+  def sequence(contract, spec, step, *, original):
+    for i, group in enumerate(groups):
+      now[0] = i * 50_000_000
+      step(group, feeds)
+
+  def hash_feed(values):
+    now[0] += -1 if fault == 'hash' and calls[0] == 441 else 1_000_000
+    return ref['frame_hashes'][0]
+
+  def run(values, *, stages=None, **kwargs):
+    if stages is not None:
+      ticks = [2, 5, 14, 17]
+      if calls[0] == 441:
+        ticks = {'setup': [5, 4, 14, 17], 'sync': [2, 5, 4, 17], 'readback': [2, 5, 14, 13],
+                 'before': [0, 5, 14, 17], 'after': [2, 5, 14, 21]}.get(fault, ticks)
+      start = calls[0] // 3 * 50_000_000
+      stages.extend(start + n*1_000_000 for n in ticks)
+      now[0] = start + 20_000_000
+    calls[0] += 1
+    return {'outputs': np.zeros((1, 2576), np.float16)}
+
+  run.io_readbacks = lambda: calls[0]
+  monkeypatch.setattr(fe, 'platform', SimpleNamespace(machine=lambda: 'aarch64'))
+  monkeypatch.setattr(fe, 'time', SimpleNamespace(perf_counter_ns=lambda: now[0]))
+  monkeypatch.setattr(fe, '_input_hash', hash_feed)
+  monkeypatch.setattr(fe, '_sequence', sequence)
+  engine = SimpleNamespace(graph_exec=object())
+  if fault == 'none':
+    assert fe.accepted(fe.gpu_check({}, engine, baseline=baseline, replay=run), require_timing=True)
+  else:
+    with pytest.raises(ValueError, match='clock'):
+      fe.gpu_check({}, engine, baseline=baseline, replay=run)

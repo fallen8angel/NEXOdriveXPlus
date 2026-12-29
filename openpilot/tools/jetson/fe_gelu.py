@@ -228,6 +228,20 @@ def record(report, group, actual, expected):
     row.update(first_difference=row['frames'], first_index=int(mask.argmax()))
 
 
+def _convert_image(value, dest):
+  """Use the pinned Jetlink LUT one FE plane at a time for both candidate paths."""
+  import numpy as np
+  from jetlink.queues import _U8_TO_F16_BITS
+  if (value.dtype != np.uint8 or value.shape != dest.shape or dest.dtype != np.float16
+      or not value.flags.c_contiguous or not dest.flags.c_contiguous):
+    raise ValueError('Unexpected FE camera plane layout')
+  src, bits = value.reshape(-1), dest.reshape(-1).view(np.uint16)
+  # np.take expands UINT8 indices to intp even with out=.
+  for start in range(0, src.size, 32768):
+    np.take(_U8_TO_F16_BITS, src[start:start+32768], out=bits[start:start+32768], mode='clip')
+  return dest
+
+
 def _sequence(contract, spec, step, *, original):
   """Regenerate the deterministic stimulus. Each backend feeds back only its own state."""
   import numpy as np
@@ -236,7 +250,7 @@ def _sequence(contract, spec, step, *, original):
     feeds = accuracy.feeds_for_case(contract, i, bounded_memory=True)
     if not original:
       for name in ('img', 'big_img'):
-        feeds[name] = feeds[name].astype(np.float16)
+        feeds[name] = _convert_image(feeds[name], np.empty(feeds[name].shape, np.float16))
     step('static', feeds)
     del feeds
   queue, feeds = recurrent_buffers(spec, original=original)
@@ -244,6 +258,7 @@ def _sequence(contract, spec, step, *, original):
   for image, controls in recurrent_stimuli(spec, FRAMES):
     state[:12] = controls
     queue.step_into(image, state, feeds)
+    del image
     output = step('recurrent', feeds)
     state[-spec.feat_dim:] = output[0, spec.output_slices['hidden_state']]
 
@@ -260,6 +275,7 @@ def recurrent_stimuli(spec, frames):
     controls[i % 8] = 1
     controls[8:12] = [1, 0, i / frames, -.125]
     yield image, controls
+    del image  # Neither side of the generator needs the previous camera pair during the next draw.
 
 
 def recurrent_buffers(spec, *, original):
@@ -273,18 +289,9 @@ def recurrent_buffers(spec, *, original):
     queue.img_q = RingQueue(spec.img_buf_shape, np.uint8)
     queue.big_img_q = RingQueue(spec.img_buf_shape, np.uint8)
   else:
-    from jetlink.queues import _U8_TO_F16_BITS
-
     class ImageRing(RingQueue):
       def push(self, value):
-        # np.take expands UINT8 indices to intp even with out=. Use the
-        # pinned Jetlink LUT one FE plane at a time (256 KiB of indices).
-        dest = self.buf[self.head]
-        if value.dtype != np.uint8 or value.shape != dest.shape or not value.flags.c_contiguous:
-          raise ValueError('Unexpected FE camera plane layout')
-        src, bits = value.reshape(-1), dest.reshape(-1).view(np.uint16)
-        for start in range(0, src.size, 32768):
-          np.take(_U8_TO_F16_BITS, src[start:start+32768], out=bits[start:start+32768], mode='clip')
+        dest = _convert_image(value, self.buf[self.head])
         # Already FP16 in the next slot. Keep Jetlink's head advancement,
         # gather order, reset and non-image queues unchanged.
         super().push(dest)
@@ -375,7 +382,7 @@ def reference(source):
     return contract, spec, evidence, tuple(outputs)
 
 
-def compare(baseline, run, *, audit=None):
+def compare(baseline, run, *, audit=None, timings=None):
   import numpy as np
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   contract, spec, evidence, outputs = baseline
@@ -389,8 +396,10 @@ def compare(baseline, run, *, audit=None):
   durations = []
   reference_hash = hashlib.sha256()
   candidate_hash = hashlib.sha256()
+  previous_end = None
 
   def step(group, feeds):
+    nonlocal previous_end
     label, data = outputs[len(durations)]
     if label != group:
       raise ValueError('FE frame order changed')
@@ -399,7 +408,19 @@ def compare(baseline, run, *, audit=None):
     inputs.append(_input_hash(feeds))
     checked = time.perf_counter_ns()
     actual = run(feeds)
-    durations.append((time.perf_counter_ns() - start) / 1e6)
+    end = time.perf_counter_ns()
+    # A single reversed interval can disappear in both p95 and the maximum.
+    # Verify each synchronized call against its own outer clock first.
+    if (previous_end is not None and start < previous_end) or not start <= checked < end:
+      raise ValueError('FE replay clock reversed or stalled')
+    if timings is not None:
+      if len(timings) != len(durations) + 1 or len(timings[-1]) != 4:
+        raise ValueError('Incomplete FE GPU clock samples')
+      setup, launch, synced, verified = timings[-1]
+      if not checked <= setup <= launch < synced <= verified <= end:
+        raise ValueError('FE GPU clock outside the measured call')
+    previous_end = end
+    durations.append((end - start) / 1e6)
     input_times.append((checked - start) / 1e6)
     record(report, group, actual, expected)
     # Bind the same ordered, complete FP16 sequence to both passes without retaining any images.
@@ -442,7 +463,7 @@ def require_reserve():
     raise MemoryError('FE experiment requires 2 GiB available host memory')
 
 
-def reset_gpu_buffers(engine):
+def reset_gpu_buffers(engine, expected=None):
   # FE bindings are checked before warmup. A full D2H copy can still carry a
   # stale result if the device failed to rewrite any output. Queue the same
   # sentinel before graph launch or raw enqueue on Jetlink's synchronized stream.
@@ -450,16 +471,27 @@ def reset_gpu_buffers(engine):
   # Use Carrot's stream-ordered memset on the disposable FE bindings only.
   # A skipped H2D must fail even when consecutive frames have the same bits.
   # 0xffff is a NaN for every reviewed FE FP16 input.
+  output = engine.outputs['outputs']
+  if expected is not None and (not isinstance(expected, bytes) or len(expected) != output.nbytes):
+    raise ValueError('Invalid FE pinned output reference')
   for binding in engine.inputs.values():
     cudart.check(cudart._rt.cudaMemsetAsync(binding.device_ptr, 0xff, binding.nbytes, engine.stream))
-  output = engine.outputs['outputs']
-  output.host.fill(float('nan'))
+  if expected is None:  # Warm-up has no original CPU frame.
+    output.host.fill(float('nan'))
+  else:
+    import numpy as np
+    # A fixed FP16 NaN (0x7e00) lets a skipped low byte look like +0.
+    # Preserve a quiet NaN high byte and complement every original low
+    # byte. Neither byte can now match a finite reference by omission.
+    bits = output.host.view(np.uint16).reshape(-1)
+    np.bitwise_and(np.frombuffer(expected, dtype=np.uint16), 0xff, out=bits)
+    np.bitwise_xor(bits, 0x7eff, out=bits)
   cudart.memcpy_h2d_async(output.device_ptr, output.host_ptr, output.nbytes, engine.stream)
   return output.host
 
 
-def gpu_snapshot(engine, runner, stages=None):
-  host = reset_gpu_buffers(engine)
+def gpu_snapshot(engine, runner, stages=None, expected=None):
+  host = reset_gpu_buffers(engine, expected)
   if stages is not None:
     stages.append(time.perf_counter_ns())
   values = runner()
@@ -601,19 +633,20 @@ def pinned_replay(engine, *, verify_buffers=None):
       raise ValueError('FE pinned replay graph changed')
     verify_buffers()
 
-  def run(feeds, *, raw=False, stages=None):
+  def run(feeds, *, raw=False, stages=None, expected=None):
     nonlocal checked
     if stages is not None:
       stages.append(time.perf_counter_ns())
     verify()
     load_verified_inputs(engine, feeds)
-    value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run, stages)
+    value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run, stages, expected)
     verify_device_inputs(engine, feeds, verify, snapshot=value['outputs'])  # Included in both replay timing budgets.
     checked += 1
     if stages is not None:
       stages.append(time.perf_counter_ns())
     return value
 
+  run.targeted_reset = True
   run.io_readbacks = lambda: checked
   return run, verify
 
@@ -628,7 +661,8 @@ def gpu_check(trial, engine, *, baseline=None, replay=None):
     # Jetlink's synchronized run includes the engine's own transfers. Do
     # not describe this host interval as CUDA kernel time or subtract it.
     stamps = []
-    output = run(feeds, stages=stamps)
+    expected = baseline[3][len(timings)][1] if baseline is not None else None
+    output = run(feeds, stages=stamps, expected=expected)
     timings.append(stamps)
     return output
 
@@ -638,10 +672,11 @@ def gpu_check(trial, engine, *, baseline=None, replay=None):
     captured = engine.graph_exec is not None
     if report.setdefault('cuda_graph_captured', captured) != captured:
       raise ValueError('GPU replay mode changed')
+    expected = baseline[3][len(timings) - 1][1] if baseline is not None else None
     for group, raw in (('raw_vs_replay', True), ('repeat_vs_replay', False)):
-      record(report, group, run(feeds, raw=raw), actual)
+      record(report, group, run(feeds, raw=raw, expected=expected), actual)
 
-  report = compare(baseline, measured, audit=audit)
+  report = compare(baseline, measured, audit=audit, timings=timings)
   report['io_readbacks'] = run.io_readbacks() - before
   for name, samples in zip(('input_setup_ms', 'engine_sync_ms', 'readback_check_ms'),
                            np.diff(np.asarray(timings, dtype=np.int64), axis=1).T / 1e6, strict=True):
@@ -761,7 +796,7 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
       result.update(late=1, timing_failure_frame=count + 1, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot)
       raise Finished
-    actual = run(feeds)
+    actual = run(feeds, expected=data) if targeted_reset else run(feeds)
     returned = clock()
     expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
     record(result, 'outputs', actual, expected)
@@ -785,6 +820,7 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
   # Only the pinned GPU runner can supply the device audit count. A plain
   # CPU callable can exercise the schedule but cannot prove GPU execution.
   readbacks = getattr(run, 'io_readbacks', lambda: 0)
+  targeted_reset = getattr(run, 'targeted_reset', False) is True
   before = readbacks()
   # Include first-frame input generation in the same 50 ms budget as subsequent slots.
   start = clock()

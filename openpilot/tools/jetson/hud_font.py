@@ -3,6 +3,7 @@
 Keep raylib's original glyphs, metrics, pixel coordinates and padding. The
 private renderer can reconstruct white/alpha CPU glyphs from their masks.
 """
+from collections import OrderedDict
 import ctypes as ct
 import hashlib
 from pathlib import Path
@@ -12,6 +13,7 @@ import zlib
 
 WIDTH, HEIGHT, ROWS = 8192, 4096, 128
 GLYPH_ROWS = 40  # 32px pinned font + 4px padding on either side.
+MASK_LIMIT = 512  # Same LRU length as Carrot world labels, counted in CPU glyphs.
 HANGUL_FIRST, HANGUL_COUNT = 0xAC00, 11172
 HANGUL_START = 11940 - HANGUL_COUNT
 # Only this FE renderer uses the two guarded ImageDrawTextEx cache paths below.
@@ -297,6 +299,7 @@ def _prepare_masks(renderer, font, text, rl):
     except (MemoryError, BufferError, AttributeError, OSError, TypeError, ValueError, OverflowError, zlib.error):
       return False
   if font is not None and font is getattr(renderer, '_fe_hangul', None):
+    recent = getattr(renderer, '_fe_recent_masks', None)
     try:
       for char in text:
         offset = ord(char) - HANGUL_FIRST
@@ -311,9 +314,31 @@ def _prepare_masks(renderer, font, text, rl):
             _expand_mask(glyph, rl, mask)
           elif glyph.image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA or not glyph.image.data:
             return False
+          if recent is not None:
+            recent[offset] = None
+            recent.move_to_end(offset)
     except (MemoryError, BufferError, AttributeError, OSError, TypeError, ValueError, OverflowError, ct.ArgumentError):
       return False  # The existing cache miss path draws the verified GL atlas directly.
   return True
+
+
+def _trim_masks(renderer, rl):
+  # Only the two CPU label builders use these images. Keep every character
+  # alive until the call returns, even if a single label exceeds the limit.
+  recent = getattr(renderer, '_fe_recent_masks', None)
+  if recent is None or len(recent) <= MASK_LIMIT or renderer._korean_font is not renderer._fe_hangul:
+    return
+  try:
+    old = rl.ffi.new('Image *')
+  except MemoryError:
+    return  # Leave ownership with UnloadFont and retry on the next call.
+  while len(recent) > MASK_LIMIT:
+    offset, _ = recent.popitem(last=False)
+    image = renderer._fe_hangul.glyphs[HANGUL_START + offset].image
+    old[0] = image
+    image.data = rl.ffi.NULL
+    image.format = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE
+    rl.rl.UnloadImage(old[0])
 
 
 def defer_hangul(module, rl):
@@ -326,15 +351,21 @@ def defer_hangul(module, rl):
     return
 
   def stroked(renderer, pending):
-    if _prepare_masks(renderer, pending.font, pending.text, rl):
-      return stroke(renderer, pending)
-    return None
+    try:
+      if _prepare_masks(renderer, pending.font, pending.text, rl):
+        return stroke(renderer, pending)
+      return None
+    finally:
+      _trim_masks(renderer, rl)
 
   def world(renderer, text, size, color):
     font = renderer._font_for_text(text) if hasattr(renderer, '_fe_latin') else renderer._korean_font
-    if _prepare_masks(renderer, font, text, rl):
-      return label(renderer, text, size, color)
-    return None
+    try:
+      if _prepare_masks(renderer, font, text, rl):
+        return label(renderer, text, size, color)
+      return None
+    finally:
+      _trim_masks(renderer, rl)
 
   stroked._fe_masks = world._fe_masks = rl
   cls._create_stroked_text_texture, cls._world_label_texture = stroked, world
@@ -364,18 +395,17 @@ def _from_packed(gl, font, rl, *, checksums=None):
     # original 3x3 white corner tile under the GL_REPEAT boundary.
     for y in (0, *range(4, HEIGHT//2, GLYPH_ROWS)):
       rows = 4 if y == 0 else min(GLYPH_ROWS, HEIGHT//2 - y)
-      strip[:, :, 1] = 0
+      alpha.fill(0)
       first = i
       while i < font.glyphCount and font.recs[i].y == y:
-        copy_rect[0] = font.recs[i]
-        rect = copy_rect[0]
+        rect = font.recs[i]
         glyph = font.glyphs[i]
         w, h = glyph.image.width, glyph.image.height
         x = int(rect.x)
         if not (0 <= x <= x + w <= WIDTH and (x, w, h) == (rect.x, rect.width, rect.height) and 0 <= h <= rows):
           return False
         if w*h:
-          strip[:h, x:x+w, 1] = np.frombuffer(ffi.buffer(glyph.image.data, w*h), np.uint8).reshape(h, w)
+          alpha[:h, x:x+w] = np.frombuffer(ffi.buffer(glyph.image.data, w*h), np.uint8).reshape(h, w)
         if checksums is not None and i >= HANGUL_START:
           if not w*h or glyph.value != HANGUL_FIRST + i - HANGUL_START:
             return False
@@ -385,7 +415,12 @@ def _from_packed(gl, font, rl, *, checksums=None):
         glyph.image.data = ffi.NULL
         lib.UnloadImage(old[0])
         i += 1
-      for j in range(first, min(i, HANGUL_START) if checksums is not None else i):
+      # Only the CPU crop path needs interleaved grayscale/alpha. Stream
+      # deferred rows directly into the contiguous single-channel upload.
+      end = min(i, HANGUL_START) if checksums is not None else i
+      if first < end:
+        strip[:, :, 1] = alpha
+      for j in range(first, end):
         copy_rect[0] = font.recs[j]
         rect = copy_rect[0]
         rect.y = 0
@@ -395,7 +430,6 @@ def _from_packed(gl, font, rl, *, checksums=None):
         if (glyph.image.width, glyph.image.height, glyph.image.format) != (w, h, fmt) or (w*h and not glyph.image.data):
           return False
       started = time.monotonic()
-      alpha[:] = strip[:, :, 1]
       if y + rows == HEIGHT//2:
         alpha[rows-3:rows, -3:] = 255
       gl.glTextureSubImage2D(texture, 0, 0, y, WIDTH, rows, RED, UBYTE, alpha.ctypes.data)
@@ -497,6 +531,7 @@ def direct(renderer, rl, size):
     if checksums is not None:
       renderer._fe_mask_store = (gl, result[0].texture.id, bytes(checksums))
       renderer._fe_hangul = result[0]
+      renderer._fe_recent_masks = OrderedDict()
     renderer._owns_korean_font = True
     transferred = True
     return result

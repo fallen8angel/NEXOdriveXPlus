@@ -133,7 +133,7 @@ def verdict(result, *, paced=False):
       if isinstance(mark, dict) and all(type(mark.get(k)) is int and 0 < mark[k] <= 16 << 20 for k in keys):
         memory[name] = {k: mark[k] for k in keys}
   plan = row.get('plan_sha256')
-  plan_seen = isinstance(plan, str) and bool(re.fullmatch('[a-f0-9]{64}', plan))
+  plan_seen = isinstance(plan, str) and bool(re.fullmatch('[a-f0-9]{64}', plan)) and plan == row.get('serialized_plan_sha256')
   low = fe_build_minimum(row)
   # These independent reads can catch a shortfall before the periodic worker sampler starts.
   reads = result.get('builder_available_bytes')

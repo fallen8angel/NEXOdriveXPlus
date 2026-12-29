@@ -212,6 +212,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   def build(source, path, **kwargs):
     monitor.update(samples=3, host_memavailable_min_bytes=floor - 1024 * (fault == 'low_during'),
                    incomplete=fault == 'missed_read')
+    kwargs['report']('fe_plan_digest', 1., hashlib.sha256(b'simulated').hexdigest())
     path.write_bytes(b'simulated')
   builder = NS(build_engine=build)
   trial = dict(name=fe_gelu.TRIAL, interface=interface, strict_fp32=True, fp16_flag=False, sha256=fe_gelu.CANDIDATE,

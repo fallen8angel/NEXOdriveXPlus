@@ -499,8 +499,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('Missing FE reference or incompatible memory profile')
 
       expected_marks = iter(_BUILD_MARKS.values())
+      row.pop('serialized_plan_sha256', None)
 
-      def guard_build(stage, fraction, _message):
+      def guard_build(stage, fraction, message):
+        if stage == 'fe_plan_digest':
+          if _BUILD_MARKS['fe_plan', 1.] not in low_water or 'serialized_plan_sha256' in row:
+            raise ValueError('Unexpected serialized FE plan digest')
+          row['serialized_plan_sha256'] = message
+          return
         # The 250 ms sampler can miss these short peaks, particularly when
         # native calls hold the GIL. Keep them separate from periodic samples.
         key = _BUILD_MARKS.get((stage, fraction))
@@ -546,8 +552,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     if trial['name'] == fe_gelu.TRIAL and (plan.is_symlink() or not plan.is_file()):
       raise ValueError('Expected regular FE plan before hashing')
     row.update(build_elapsed_s=round(time.monotonic() - started, 3), build_memory=low_water,
-               memory_after_build=memory_snapshot(), plan_sha256=digest(plan),
-               state='loading')
+               memory_after_build=memory_snapshot())
+    plan_sha256 = digest(plan)
+    if trial['name'] == fe_gelu.TRIAL and row.get('serialized_plan_sha256') != plan_sha256:
+      raise ValueError('Stored bytes differ from serialized FE plan')
+    row.update(plan_sha256=plan_sha256, state='loading')
     if trial['name'] == fe_gelu.TRIAL:
       minimum = fe_build_minimum(row)
       if minimum is None or minimum < 2 << 30:

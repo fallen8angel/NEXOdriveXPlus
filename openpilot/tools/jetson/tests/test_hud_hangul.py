@@ -187,3 +187,63 @@ def test_latin_images_keep_fallback_and_restore_only_used_glyphs(masks, fault):
   assert renderer._world_label_texture('7D', 32, 'white') == ('label', '7D')
   assert first is glyphs[index].image.data and glyphs[36].image.data == pixels[36]
   assert len(renderer._fe_packed_latin) == 92 and glyphs[-1].image.data is None
+
+
+@pytest.mark.parametrize('route', ['stroke', 'label'])
+@pytest.mark.parametrize('fault', ['none', 'late_read', 'builder', 'trim_oom'])
+def test_hangul_lru_retains_current_word_and_rechecks_evicted_pixels(masks, monkeypatch, route, fault):
+  from collections import OrderedDict
+  module, renderer, rl, freed = masks
+  monkeypatch.setattr(atlas, 'MASK_LIMIT', 2)
+  font = renderer._fe_hangul
+  renderer._fe_recent_masks = OrderedDict()
+  images = {char: font.glyphs[atlas.HANGUL_START + ord(char) - atlas.HANGUL_FIRST].image for char in '가힣쏘'}
+  for image in images.values():
+    image.data = None
+  reads = []
+  def read(owner, current, index):
+    char = chr(atlas.HANGUL_FIRST + index - atlas.HANGUL_START)
+    reads.append(char)
+    return None if fault == 'late_read' and len(reads) == 3 else b'ab'
+  monkeypatch.setattr(atlas, '_read_mask', read)
+  class ImageSlot(list):
+    def __setitem__(self, key, value):
+      super().__setitem__(key, copy(value))
+  def allocate(kind, value=None):
+    if value is None and fault == 'trim_oom':
+      raise MemoryError
+    return ImageSlot([copy(value)])
+  rl.ffi.new, rl.ffi.NULL = allocate, None
+  def cache(text):
+    assert all(images[c].data == b'\xffa\xffb' for c in text)
+    if fault == 'builder' and len(text) == 4:
+      raise RuntimeError('upload')
+    return text
+  module.ClusterUiRenderer._world_label_texture = lambda self, t, s, c: cache(t)
+  module.ClusterUiRenderer._create_stroked_text_texture = lambda self, p: cache(p.text)
+  atlas.defer_hangul(module, rl)
+
+  def draw(word):
+    if route == 'stroke':
+      return renderer._create_stroked_text_texture(NS(font=font, text=word))
+    return renderer._world_label_texture(word, 24, 'white')
+
+  if fault == 'builder':
+    with pytest.raises(RuntimeError, match='upload'):
+      draw('가힣가쏘')
+  elif fault == 'late_read':
+    assert draw('가힣가쏘') is None and not freed
+    assert draw('가힣가쏘') == '가힣가쏘'
+  else:
+    assert draw('가힣가쏘') == '가힣가쏘'
+  if fault == 'trim_oom':
+    assert not freed and all(i.data for i in images.values())
+    fault = 'none'
+    renderer._korean_font = None  # UnloadFont may already have freed the pending masks.
+    atlas._trim_masks(renderer, rl)
+    assert not freed
+    renderer._korean_font = font
+    draw('가쏘')
+  assert freed == [b'\xffa\xffb'] and images['힣'].data is None and images['힣'].format == 1
+  assert draw('힣힣') == '힣힣' and reads[-1] == '힣'
+  assert images['가'].data is None and len(renderer._fe_recent_masks) == len(freed) == 2
