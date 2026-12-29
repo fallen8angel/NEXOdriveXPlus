@@ -163,3 +163,45 @@ def test_model_and_plan_digest_handles_partial_tail(tmp_path, size):
   source.unlink()
   with pytest.raises(FileNotFoundError):
     prepare_engine.digest(source)
+
+
+@pytest.mark.parametrize('interval', [5.002, 7.5, 7.501, 9.998, 10., 10.002])
+def test_legacy_sampler_silence_breaks_memory_and_hud_continuity(interval, capsys):
+  # A legacy sampler could drop a failed 5 s read without emitting an empty row.
+  rows = [dict(jetson_mono_s=t, memavailable_kb=ram*1024, hud_trace_age_s=.1,
+               panel_gap_count=count, encoder_expired_count=count)
+          for t, ram, count in ((30., 6900, 1), (30.+interval, 6620, 3), (35.+interval, 6550, 3))]
+  info = check.history_summary(reply(rows), .1)
+  continuous = interval <= 7.5
+  assert info['valid'] == 3 and info['shortfall_mib'] == 106
+  assert bool(info['crossing']) == bool(info['combined']) == continuous
+  assert bool(info['gaps']) == bool(info['expired']) == bool(info['changes']) == continuous
+  assert info['deficit'] == (2, 5., -70.)
+  check.print_history(info)
+  assert ('이력 표본 간격' in capsys.readouterr().out) != continuous
+  rows[1]['memavailable_kb'] = 6656*1024
+  info = check.history_summary(reply(rows[:2]), .1)
+  assert info['tail'] == info['longest'] == (2 if continuous else 1)
+  rows[0]['memavailable_kb'] = 6600*1024
+  rows[1]['memavailable_kb'] = 6500*1024
+  assert bool(check.history_summary(reply(rows[:2]), .1)['deficit']) == continuous
+
+
+@pytest.mark.parametrize('identity', ['legacy', 'same', 'restart', 'reuse', 'conflict', 'invalid'])
+def test_increasing_hud_counters_cannot_hide_renderer_change(identity):
+  rows = [dict(jetson_mono_s=30.+5*i, memavailable_kb=6700*1024, hud_trace_age_s=.1,
+               panel_gap_count=i+1, encoder_expired_count=i) for i in range(3)]
+  if identity != 'legacy':
+    for row in rows:
+      row.update(renderer_pid=50, hud_renderer_pid=50, hud_renderer_ticks=700)
+  if identity == 'restart':
+    rows[2].update(renderer_pid=51, hud_renderer_pid=51, hud_renderer_ticks=1100)
+  elif identity == 'reuse':
+    rows[2]['hud_renderer_ticks'] = 710
+  elif identity == 'conflict':
+    rows[1]['renderer_pid'] = 52
+  elif identity == 'invalid':
+    rows[1]['hud_renderer_ticks'] = True
+  info = check.history_summary(reply(rows), .1)
+  assert info['tail'] == 3
+  assert bool(info['gaps']) == bool(info['expired']) == bool(info['changes']) == (identity in ('legacy', 'same'))

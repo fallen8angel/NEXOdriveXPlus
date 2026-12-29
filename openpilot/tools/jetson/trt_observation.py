@@ -185,6 +185,11 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
     safety_profile = PROFILE
 
     def __init__(self, plan_path, log_severity=trt.Logger.WARNING, device=None, *, expected_plan_sha256=None, on_fe_load=None):
+      # Publish the sole cleanup stack before acquiring anything. Moving
+      # callbacks with pop_all() can strand them if the handoff is interrupted.
+      self._cleanup, self._owned_stream = ExitStack(), None
+      self.bindings, self.inputs, self.outputs = {}, {}, {}
+      self.cleanup_errors = []
       try:
         self._initialize(plan_path, log_severity, device, expected_plan_sha256, on_fe_load)
       except BaseException as error:
@@ -192,7 +197,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         # held by completed load frames (including the mapped plan loader)
         # before dropping the native context, engine and runtime in that order.
         clear_frames(error.__traceback__)
-        self.context = self.engine = self.runtime = None
+        self.close()
         raise
 
     def _initialize(self, plan_path, log_severity, device, expected_plan_sha256, on_fe_load):
@@ -212,8 +217,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           self.engine = self.runtime.deserialize_cuda_engine(source.read())
       if self.engine is None:
         raise RuntimeError(f'failed to deserialize engine {plan_path}')
-      if fe_spec is not None:
-        layout, pending = _fe_load_layout(self.engine, trt, fe_spec)
+      layout, pending = (None, 0) if fe_spec is None else _fe_load_layout(self.engine, trt, fe_spec)
       self.context = self.engine.create_execution_context()
       if self.context is None:
         raise RuntimeError('failed to create TensorRT execution context')
@@ -228,49 +232,48 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           if tuple(self.context.get_tensor_shape(name)) != shape:
             raise ValueError('Unexpected FE execution context shape')
           check_dense_strides(self.context, name, shape)
-      self.bindings, self.inputs, self.outputs = {}, {}, {}
       self.graph_exec, self.stream = None, None
-      self.cleanup_errors = []
       self._fe_reset_ptr = self.fe_reset_mask = None
+      self._allocate(layout, pending)
+
+    def _allocate(self, layout, pending):
       # Device and pinned-host allocations have independent lifetimes.
-      with ExitStack() as cleanup:
-        self.stream = _reserve_release(cleanup, self.cleanup_errors, cuda.stream_destroy)(cuda.stream_create)
-        names = layout if fe_spec is not None else (self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors))
-        for name in names:
-          shape = layout[name] if fe_spec is not None else tuple(self.engine.get_tensor_shape(name))
-          if any(d <= 0 for d in shape):
-            raise RuntimeError(f'tensor {name} requires a static positive shape: {shape}')
-          dtype = np.dtype(np.float16 if fe_spec is not None else vendor.TRT_TO_NP[self.engine.get_tensor_dtype(name)])
-          size = int(np.prod(shape)) * dtype.itemsize
-          if fe_spec is not None:
-            _reserve_fe_load(pending)
-            pending -= size
-          device_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.free)(cuda.malloc, size)
-          if fe_spec is not None:
-            _reserve_fe_load(pending)
-            pending -= size
-          host_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.host_free)(cuda.host_alloc, size)
-          self.bindings[name] = vendor.Binding(name, shape, dtype, size, int(device_ptr), int(host_ptr),
-            vendor._np_from_ptr(int(host_ptr), shape, dtype), self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT)
-          if self.context.set_tensor_address(name, int(device_ptr)) is False:
-            raise RuntimeError(f'failed to bind TensorRT tensor {name}')
-        self.inputs = {n: b for n, b in self.bindings.items() if b.is_input}
-        self.outputs = {n: b for n, b in self.bindings.items() if not b.is_input}
+      cleanup = self._cleanup
+      self.stream = _reserve_release(cleanup, self.cleanup_errors, cuda.stream_destroy)(cuda.stream_create)
+      names = layout if fe_spec is not None else (self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors))
+      for name in names:
+        shape = layout[name] if fe_spec is not None else tuple(self.engine.get_tensor_shape(name))
+        if any(d <= 0 for d in shape):
+          raise RuntimeError(f'tensor {name} requires a static positive shape: {shape}')
+        dtype = np.dtype(np.float16 if fe_spec is not None else vendor.TRT_TO_NP[self.engine.get_tensor_dtype(name)])
+        size = int(np.prod(shape)) * dtype.itemsize
         if fe_spec is not None:
-          features = self.inputs['features_buffer']
-          if pending != features.nbytes:
-            raise ValueError('Unexpected FE reset mask size')
           _reserve_fe_load(pending)
-          address = int(_reserve_release(cleanup, self.cleanup_errors, cuda.host_free)(cuda.host_alloc, pending))
-          self._fe_reset_ptr = address
-          self.fe_reset_mask = vendor._np_from_ptr(address, features.shape, np.uint16)
-        # Reserve one graph release across all failed capture attempts.
-        self._instantiate = _reserve_release(cleanup, self.cleanup_errors, graph_exec_destroy)
-        self.last_gpu_us = 0
-        # Transfer ownership of the actual allocations. A failed binding
-        # audit may leave the public handles aliased, missing or changed.
-        self._owned_stream = self.stream
-        self._cleanup = cleanup.pop_all()
+          pending -= size
+        device_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.free)(cuda.malloc, size)
+        if fe_spec is not None:
+          _reserve_fe_load(pending)
+          pending -= size
+        host_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.host_free)(cuda.host_alloc, size)
+        self.bindings[name] = vendor.Binding(name, shape, dtype, size, int(device_ptr), int(host_ptr),
+          vendor._np_from_ptr(int(host_ptr), shape, dtype), self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT)
+        if self.context.set_tensor_address(name, int(device_ptr)) is False:
+          raise RuntimeError(f'failed to bind TensorRT tensor {name}')
+      self.inputs = {n: b for n, b in self.bindings.items() if b.is_input}
+      self.outputs = {n: b for n, b in self.bindings.items() if not b.is_input}
+      if fe_spec is not None:
+        features = self.inputs['features_buffer']
+        if pending != features.nbytes:
+          raise ValueError('Unexpected FE reset mask size')
+        _reserve_fe_load(pending)
+        address = int(_reserve_release(cleanup, self.cleanup_errors, cuda.host_free)(cuda.host_alloc, pending))
+        self._fe_reset_ptr = address
+        self.fe_reset_mask = vendor._np_from_ptr(address, features.shape, np.uint16)
+      # Reserve one graph release across all failed capture attempts.
+      self._instantiate = _reserve_release(cleanup, self.cleanup_errors, graph_exec_destroy)
+      self.last_gpu_us = 0
+      # A failed binding audit may leave public handles aliased or missing.
+      self._owned_stream = self.stream
 
     def capture_graph(self):
       if self.graph_exec is not None:

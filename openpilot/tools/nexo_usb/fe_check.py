@@ -692,23 +692,39 @@ def history_summary(reply, elapsed):
     kb = row.get('memavailable_kb')
     return kb if type(kb) is int and 0 < kb <= 16 * 1024**2 else None
 
+  # Like fe_study._GpuHistory, allow half a 5 s interval of jitter.
+  # Older collectors omit the row entirely after a failed sample.
+  breaks = {i for i in range(1, len(rows)) if stamps[i] - stamps[i-1] > 7.5}
   changes = []
 
   def counter(key):
     # Ignore an uninitialised prefix. Do not bridge a reboot, a stale trace
     # or missing observations to assert an uninterrupted interval.
     start = last = None
+    pid = ticks = None
     intervals = []
-    for row in rows:
+    for i, row in enumerate(rows):
       value = row.get(key)
       trace_age = row.get('hud_trace_age_s')
       if type(value) is not int or not 0 <= value < 1 << 63 or not number(trace_age) or trace_age >= 2:
         if last is not None:
           return None
         continue
+      # A restarted renderer can already have a higher counter. Legacy
+      # rows need not have IDs; reject conflicting evidence when present.
+      if 'renderer_pid' in row:
+        current = row['renderer_pid']
+        if type(current) is not int or not 1 < current <= 4194304 or pid not in (None, current):
+          return None
+        pid = current
+      if 'hud_renderer_pid' in row or 'hud_renderer_ticks' in row:
+        identity = _boot_identity(row, 'hud_renderer_')
+        if not identity or pid not in (None, identity[0]) or ticks not in (None, identity[1]):
+          return None
+        pid, ticks = identity
       now = row['jetson_mono_s']
       if last is not None:
-        if value < last[1] or now - last[0] > 10:
+        if value < last[1] or i in breaks:
           return None
         if value > last[1]:
           intervals.append((last[0], now, key, value - last[1]))
@@ -725,7 +741,7 @@ def history_summary(reply, elapsed):
   target = 6656 * 1024
   longest = tail = below = 0
   for i, row in enumerate(rows):
-    if i and stamps[i] - stamps[i-1] > 10:
+    if i in breaks:
       tail = below = 0
     available = memory(row)
     tail = tail + 1 if available and available >= target else 0
@@ -739,7 +755,7 @@ def history_summary(reply, elapsed):
     # sample or treat an earlier boot-time peak as available to the builder.
     i = len(rows) - below
     before, after = memory(rows[i-1]), memory(rows[i])
-    if before is not None and before >= target and stamps[i] - stamps[i-1] <= 10:
+    if before is not None and before >= target and i not in breaks:
       crossing = (stamps[i-1], stamps[i], before, after)
       entry = entry_observations(rows, i)
   subsequent = combined = None
@@ -758,7 +774,7 @@ def history_summary(reply, elapsed):
     if drop > 0:
       subsequent.update(interval=(stamps[j-1], stamps[j]), drop_kb=drop, fields=entry_observations(rows, j))
   return dict(samples=len(rows), window=(stamps[0], stamps[-1]), changes=sorted(changes), deficit=deficit, crossing=crossing,
-              subsequent=subsequent, combined=combined,
+              subsequent=subsequent, combined=combined, history_breaks=len(breaks),
               boot_peaks={side: boot_peak(as_dict(history.get('boot_peaks')).get(side), history.get('boot_pair'), side, stamps[-1])
                           for side in ('before', 'after')},
               boot_detail=boot_detail(history.get('boot_pair'), stamps[-1]),
@@ -794,6 +810,8 @@ def remote_status():
 
 def print_history(info):
   print('Jetson 기록', info['samples'], '개 · 최근 기록 경과 상한', info['age_bound_s'], '초')
+  if info.get('history_breaks'):
+    print(f"이력 표본 간격 7.5초 초과 {info['history_breaks']}회 · 해당 구간을 연속 표본으로 계산하지 않습니다.")
   if info.get('boot_detail'):
     a, b, high, low, services = info['boot_detail']
     print(f'부팅 중 별도 관측 {a:.3f}~{b:.3f}초 · 가용 RAM {high/1024:.1f} → {low/1024:.1f}MiB · 감소 원인 미확인')

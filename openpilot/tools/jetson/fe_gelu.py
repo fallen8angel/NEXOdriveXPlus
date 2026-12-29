@@ -358,6 +358,31 @@ def _verified_frames(evidence):
   return frames
 
 
+def checked_cpu_runner(cpu, images, version):
+  """Bind FE comparison to the original CPU session and bounded allocator settings."""
+  session = cpu.session
+
+  def check():
+    if (cpu.session is not session or session.get_providers() != ['CPUExecutionProvider']
+        or not isinstance(version, str) or not version.strip() or cpu.evidence.get('version') != version
+        or cpu.evidence.get('graph_optimization') != 'disabled' or cpu.fp16_images != images):
+      raise ValueError('Unexpected ONNX Runtime CPU backend')
+    options = session.get_session_options()
+    if (options.intra_op_num_threads != 1 or options.inter_op_num_threads != 1
+        or int(options.graph_optimization_level) != 0  # ORT_DISABLE_ALL
+        or options.enable_cpu_mem_arena is not False or options.enable_mem_pattern is not False):
+      raise ValueError('Unexpected ONNX Runtime CPU backend settings')
+
+  def run(feeds):
+    check()
+    result = cpu.run(feeds)
+    check()  # An in-call fallback or replacement invalidates even the last prediction.
+    return result
+
+  check()
+  return run
+
+
 def reference(source):
   """Close ORT before the second session or TRT. Keep 762,496 output bytes, no images."""
   import numpy as np
@@ -384,9 +409,11 @@ def reference(source):
   outputs = []
   frames = []
   with closing(accuracy.CPUReference(source, threads=1, bounded_memory=True)) as original:
+    run = checked_cpu_runner(original, set(), original.evidence.get('version'))
+
     def step(group, inputs):
       frames.append(_input_hash(inputs, original=True))
-      expected = original.run(inputs)
+      expected = run(_readonly_feeds(inputs))
       validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
       outputs.append((group, expected['outputs'].tobytes()))
       return expected['outputs']
@@ -515,7 +542,8 @@ def cpu_check(trial, *, baseline=None, jetlink=False):
   if baseline is None:
     baseline = reference(Path(trial['source']))
   with closing(CPUReference(path, threads=1, bounded_memory=True)) as candidate:
-    return compare(baseline, candidate.run, jetlink=jetlink)
+    run = checked_cpu_runner(candidate, {'img', 'big_img'}, baseline[2].get('version'))
+    return compare(baseline, lambda inputs: run(_readonly_feeds(inputs)), jetlink=jetlink)
 
 
 def require_reserve():

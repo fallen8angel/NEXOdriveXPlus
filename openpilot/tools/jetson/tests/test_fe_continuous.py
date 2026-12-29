@@ -425,7 +425,10 @@ def test_serial_cpu_handoff_and_cli_deadline(monkeypatch, small_spec, fault, cap
         assert closed == [True]
       assert options == dict(threads=1, bounded_memory=True)
       sessions.append(self.source)
-      self.session = SimpleNamespace(get_providers=lambda: ['CUDA'] if fault == 'provider' else ['CPUExecutionProvider'])
+      options = SimpleNamespace(intra_op_num_threads=1, inter_op_num_threads=1, graph_optimization_level=0,
+                                enable_cpu_mem_arena=False, enable_mem_pattern=False)
+      self.session = SimpleNamespace(get_providers=lambda: ['CUDA'] if fault == 'provider' else ['CPUExecutionProvider'],
+                                     get_session_options=lambda: options)
       self.evidence = dict(version='foreign' if fault == 'version' else fe_ort.VERSION, graph_optimization='disabled')
       self.fp16_images = set() if self.source else {'img', 'big_img'}
 

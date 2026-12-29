@@ -11368,9 +11368,16 @@ def verify_recovery(row, reference):
           and row.get('same_frame_sha256') == hashlib.sha256(reference[1]*len(times)).hexdigest(), 'Recovery reference drift')
   if HOME_HUD:
     wait, cpu = row.get('quarantine_ms'), row.get('recompute_ms')
-    require(isinstance(wait, dict) and isinstance(cpu, dict) and set(wait) == set(cpu) == cases
-            and all(valid_peak(wait[k]) and valid_peak(cpu[k]) and abs(wait[k]+cpu[k]-times[k]) <= .000002
-                    for k in cases), 'Inconsistent recovery stages')
+    require(isinstance(wait, dict) and isinstance(cpu, dict) and set(wait) == set(cpu) == cases, 'Inconsistent recovery stages')
+    # Match the producer's nanosecond precision. A 1 ns tolerance in the
+    # sum could move a failed recovery below either strict limit.
+    for case in cases:
+      isolated, recomputed, elapsed = wait[case], cpu[case], times[case]
+      require(valid_peak(isolated) and isolated < elapsed and valid_peak(recomputed) and recomputed > 0
+              and isolated == round(isolated, 6) and elapsed == round(elapsed, 6)
+              and (case not in ('late', 'late237') or isolated >= deadline), 'Invalid recovery stages')
+      cost = elapsed - isolated
+      require(recomputed in (cost, round(cost, 6)), 'Inconsistent recovery stages')
     row['before_237ms'] = max(times.values()) < 237
   return max(times.values()) < 700
 

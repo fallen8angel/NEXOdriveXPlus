@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import weakref
 
+import numpy as np
 import onnx
 import pytest
 
@@ -51,6 +52,12 @@ def test_contract_checks_same_bytes_after_releasing_graph(tmp_path, monkeypatch)
     onnx_contract.inspect_model(path, sha)
 
 
+def _session():
+  options = SimpleNamespace(intra_op_num_threads=1, inter_op_num_threads=1, graph_optimization_level=0,
+                            enable_mem_pattern=False, enable_cpu_mem_arena=False)
+  return SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'], get_session_options=lambda: options)
+
+
 def test_reference_reuses_contract_with_vendor_spec_and_independent_digest(monkeypatch):
   vendor = pytest.importorskip('jetlink.spec')
   from openpilot.tools.jetson import model_accuracy
@@ -62,7 +69,8 @@ def test_reference_reuses_contract_with_vendor_spec_and_independent_digest(monke
   monkeypatch.setattr(fe_gelu, 'release_unused', lambda: calls.append('release'))
   monkeypatch.setattr(fe_gelu, '_sequence', lambda *a, **kw: None)
   monkeypatch.setattr(model_accuracy, 'CPUReference',
-                      lambda *a, **kw: SimpleNamespace(evidence={}, close=lambda: calls.append('close')))
+                      lambda *a, **kw: SimpleNamespace(evidence=dict(version='1.23.2', graph_optimization='disabled'),
+                                                        session=_session(), fp16_images=set(), close=lambda: calls.append('close')))
   contract, spec, _, _ = fe_gelu.reference(MODEL)
   assert spec.to_dict() == expected.to_dict()
   assert calls == ['reserve', 'release', 'reserve', 'close']
@@ -114,3 +122,68 @@ def test_reordered_images_stop_before_export(tmp_path, monkeypatch):
     fe_gelu.export(MODEL, tmp_path/'models')
   assert not list((tmp_path/'models').iterdir())
   assert prepare_engine.digest(MODEL) == MODEL_SHA
+
+
+@pytest.mark.parametrize('side', ['original', 'candidate'])
+@pytest.mark.parametrize('fault', ['none', 'write', 'session', 'provider', 'version', 'optimization', 'threads', 'image'])
+def test_cpu_prebuild_guards_last_call(monkeypatch, side, fault):
+  vendor = pytest.importorskip('jetlink.spec')
+  from openpilot.tools.jetson import model_accuracy
+  spec = SimpleNamespace(sha256=MODEL_SHA, nbytes=1, to_dict=dict)
+  contract = dict(inputs=[], outputs=[], metadata={}, sha256=MODEL_SHA, nbytes=1)
+  monkeypatch.setattr(onnx_contract, 'inspect_model', lambda *args: contract)
+  monkeypatch.setattr(vendor, 'sha256_file', lambda _: (MODEL_SHA, 1))
+  monkeypatch.setattr(vendor, 'spec_from_meta', lambda *args, **kwargs: spec)
+  monkeypatch.setattr(prepare_engine, 'digest', lambda _: fe_gelu.CANDIDATE)
+  monkeypatch.setattr(fe_gelu, 'release_unused', lambda: None)
+  monkeypatch.setattr(fe_gelu, 'require_reserve', lambda: None)
+  closed = []
+
+  def sequence(contract, spec, step, *, original):
+    for n in range(148):
+      step('static' if n < 8 else 'recurrent', {'features_buffer': np.zeros((1, 512), np.float16)})
+
+  class Session:
+    def __init__(self, path, **kwargs):
+      self.role = 'original' if path == MODEL else 'candidate'
+      self.session = _session()
+      self.evidence = dict(version='1.23.2', graph_optimization='disabled')
+      self.fp16_images = set() if self.role == 'original' else {'img', 'big_img'}
+      self.count = 0
+
+    def run(self, feeds):
+      self.count += 1
+      # A constant prediction can hide a changed input or even a different session.
+      if self.count == 148 and self.role == side:
+        if fault == 'write':
+          feeds['features_buffer'].view(np.uint16)[0, -1] ^= 1
+        elif fault == 'session':
+          self.session = _session()
+        elif fault == 'provider':
+          self.session.get_providers = lambda: ['CUDAExecutionProvider']
+        elif fault == 'version':
+          self.evidence['version'] = 'other'
+        elif fault == 'optimization':
+          self.session.get_session_options().graph_optimization_level = 99
+        elif fault == 'threads':
+          self.session.get_session_options().intra_op_num_threads = 2
+        elif fault == 'image':
+          self.fp16_images = {'img'}
+      return {'outputs': np.zeros((1, 2576), np.float16)}
+
+    def close(self):
+      closed.append((self.role, self.count))
+
+  monkeypatch.setattr(model_accuracy, 'CPUReference', Session)
+  monkeypatch.setattr(fe_gelu, '_sequence', sequence)
+
+  def compare():
+    baseline = fe_gelu.reference(MODEL)
+    return fe_gelu.cpu_check(dict(onnx='candidate'), baseline=baseline)
+
+  if fault == 'none':
+    assert compare()['bit_exact']
+  else:
+    with pytest.raises(ValueError, match='read-only|backend'):
+      compare()
+  assert closed == [('original', 148)] + ([('candidate', 148)] if side == 'candidate' or fault == 'none' else [])

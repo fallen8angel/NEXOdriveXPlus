@@ -177,3 +177,64 @@ def test_window_counts_only_returns_and_checks_of_the_same_frames():
   assert row['cpu_completed_in_window'] == row['checked_outputs']['cpu_completed_in_window'] == 9001
   assert row['return_to_check']['samples'] == 9000
   assert not row['joint_deadlines_met']
+
+
+@pytest.fixture
+def recovery_proof(monkeypatch):
+  import hashlib
+  from openpilot.tools.nexo_usb import level5
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  monkeypatch.setattr(level5, 'JETLINK_RENDERER', True)
+  frames = [bytes([i]) * 5152 for i in range(4)]
+  wait = dict(late=50, late237=50, closed=0.125, stale=0.25, short=0.375, nan=0.5, auth=0.625)
+  proof = dict(scope='jetson_cpu_socketpair', deadline_ms=50, cooldown_ms=5000, delayed_ms=700,
+               vehicle_fallback_verified=False, prepared_cpu=True, rejoin_frame=3, attempt_ms=dict(late=700, late237=237),
+               same_frame_sha256=hashlib.sha256(frames[1] * 7).hexdigest(), rejoin_sha256=hashlib.sha256(frames[3]).hexdigest(),
+               quarantine_ms=wait, recompute_ms=dict.fromkeys(wait, 80), elapsed_ms={k: v + 80 for k, v in wait.items()})
+  return level5.verify_recovery, proof, frames
+
+
+@pytest.mark.parametrize('ms', [237, 700])
+@pytest.mark.parametrize('offset_ns', [-1, 0, 1])
+def test_recovery_boundary_is_strict_to_one_ns(recovery_proof, ms, offset_ns):
+  verify, row, reference = recovery_proof
+  row['elapsed_ms']['late'] = ms + offset_ns / 1e6
+  row['recompute_ms']['late'] = row['elapsed_ms']['late'] - row['quarantine_ms']['late']
+  assert verify(row, reference) is (ms < 700 or offset_ns < 0)
+  assert row['before_237ms'] is (ms == 237 and offset_ns < 0)
+
+
+@pytest.mark.parametrize('ms', [237, 700])
+@pytest.mark.parametrize('case', ['late237', 'closed'])
+def test_recovery_stage_sum_cannot_hide_one_ns(recovery_proof, ms, case):
+  verify, row, reference = recovery_proof
+  row['elapsed_ms'][case] = ms - .000001
+  row['recompute_ms'][case] = ms - row['quarantine_ms'][case]
+  with pytest.raises(ValueError, match='recovery stages'):
+    verify(row, reference)
+
+
+@pytest.mark.parametrize('case', ['late', 'late237'])
+def test_recovery_cpu_cost_cannot_mask_an_early_timeout(recovery_proof, case):
+  verify, row, reference = recovery_proof
+  row['quarantine_ms'][case] = 49.999999
+  row['recompute_ms'][case] = 80.000001
+  with pytest.raises(ValueError, match='recovery stages'):
+    verify(row, reference)
+
+
+def test_recovery_missing_cpu_cost_rejected(recovery_proof):
+  verify, row, reference = recovery_proof
+  row['quarantine_ms']['stale'] = row['elapsed_ms']['stale']
+  row['recompute_ms']['stale'] = 0
+  with pytest.raises(ValueError, match='recovery stages'):
+    verify(row, reference)
+
+
+@pytest.mark.parametrize('ms', [237, 700])
+def test_recovery_subnanosecond_total_cannot_cross_limit(recovery_proof, ms):
+  verify, row, reference = recovery_proof
+  row['elapsed_ms']['late'] = ms - 1e-12
+  row['recompute_ms']['late'] = ms - 50
+  with pytest.raises(ValueError, match='recovery stages'):
+    verify(row, reference)

@@ -457,3 +457,37 @@ def test_failed_graph_retries_do_not_grow_cleanup_list(runtime, monkeypatch):
     engine.close()
   recovery.verify_cleanup(engine)
   assert not runtime.live
+
+
+@pytest.mark.parametrize('fault', (KeyboardInterrupt, MemoryError))
+@pytest.mark.parametrize('after', (False, True))
+def test_interrupted_cleanup_handoff_releases_acquired_buffers(runtime, fault, after):
+  # Interrupt on either side of publishing the cleanup stack on the wrapper.
+  class Interrupted(runtime.checked):
+    def __setattr__(self, name, value):
+      if name != '_cleanup':
+        return super().__setattr__(name, value)
+      if after:
+        super().__setattr__(name, value)
+      raise fault('interrupted cleanup handoff')
+
+  with pytest.raises(fault, match='interrupted cleanup handoff'):
+    Interrupted(runtime.plan)
+  assert not runtime.live
+  for create, destroy in (('stream_create', 'stream_destroy'), ('malloc', 'free'), ('host_alloc', 'host_free')):
+    assert runtime.events.count(create) == runtime.events.count(destroy)
+
+
+@pytest.mark.parametrize('failure', [('bind', 2), ('host_alloc', 2), ('malloc', 2)])
+def test_failed_wrapper_cannot_expose_released_pinned_views(runtime, failure):
+  # A retained initialization traceback includes the partially constructed wrapper.
+  engine = runtime.checked.__new__(runtime.checked)
+  runtime.state['failure'] = failure
+  with pytest.raises(RuntimeError, match='injected'):
+    engine.__init__(runtime.plan)
+  assert not runtime.live
+  assert not engine.bindings and not engine.inputs and not engine.outputs
+  assert engine.stream is None
+  before = list(runtime.events)
+  engine.close()
+  assert runtime.events == before

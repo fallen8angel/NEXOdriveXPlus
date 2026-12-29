@@ -308,27 +308,9 @@ def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, o
     if digest(source) != MODEL_SHA or digest(candidate) != fe.CANDIDATE:
       raise ValueError('FE replay model changed')
 
-  def checked_runner(cpu, images):
-    session = cpu.session
-
-    def check():
-      if (cpu.session is not session or session.get_providers() != ['CPUExecutionProvider']
-          or cpu.evidence['version'] != VERSION or cpu.evidence['graph_optimization'] != 'disabled'
-          or cpu.fp16_images != images):
-        raise ValueError('Unexpected ONNX Runtime CPU backend')
-
-    def run(feeds):
-      check()
-      result = cpu.run(feeds)
-      check()  # An in-call fallback or replacement invalidates even the last prediction.
-      return result
-
-    check()
-    return run
-
   def play(reference):
     with closing(CPUReference(candidate, threads=1, bounded_memory=True)) as test:
-      return compare(spec, None, reference, checked_runner(test, {'img', 'big_img'}), frames,
+      return compare(spec, None, reference, fe.checked_cpu_runner(test, {'img', 'big_img'}, VERSION), frames,
                      progress, link=Replay(spec), on_slow=on_slow)
 
   _contract(spec, frames)
@@ -337,9 +319,9 @@ def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, o
   with closing(CPUReference(source, threads=1, bounded_memory=True)) as ref:
     # Do not hold the runner (and its session) across the serial handoff.
     if separate:
-      saved = _capture(spec, frames, checked_runner(ref, set()))
+      saved = _capture(spec, frames, fe.checked_cpu_runner(ref, set(), VERSION))
     else:
-      report = play(checked_runner(ref, set()))
+      report = play(fe.checked_cpu_runner(ref, set(), VERSION))
   if separate:
     prepared = time.monotonic_ns()
     check_models()
