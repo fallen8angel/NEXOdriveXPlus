@@ -349,10 +349,12 @@ def test_checked_graph_cleanup_requires_runtime_api(runtime):  # noqa: F811
   assert not runtime.events
 
 
-@pytest.mark.parametrize('changed', ['server/backends/trt/cudart.py', 'onnx_meta.py'])
+@pytest.mark.parametrize('changed', ['server/backends/trt/cudart.py', 'onnx_meta.py', 'client.py', 'server/session.py', 'protocol.py', 'transport/base.py'])
 def test_fe_checks_cuda_wrapper_before_any_gpu_access(tmp_path, monkeypatch, changed):
   from openpilot.tools.jetson import fe_study, nexo_n16_upstream_audit as audit
   files = {'queues.py': '87095fc02fe557628f18493ac02100295a05e9c2', 'spec.py': '97e6f48449b34fb8527df20ca5cb4b72f4520221',
+           'client.py': '86a2a3d880907498fa3424eab8e078504e8329ac', 'server/session.py': '1f2c1ba148df708c1134ef9bef4d224be4393702',
+           'protocol.py': 'ee597c0efe6b9deadc4f3b90bc829ac38db12889', 'transport/base.py': '170c5715721cc40bd239ea8eb0b556091e23c03a',
            'onnx_meta.py': 'ffc306e43d26309242a2d2084de47eb2e36f67be',
            'server/backends/trt/cudart.py': 'e415fd4167a4caa5e3b94d1154cc4b9509f91840'}
   for key, value in files.items():

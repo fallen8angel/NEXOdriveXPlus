@@ -149,7 +149,8 @@ def test_static_candidate_uses_bounded_lut_for_every_image_byte(monkeypatch):
   assert len(cases) == 8 and sum(chunks) == 8 * 2 * 65537 and max(chunks) <= 32768
 
 
-def test_recurrent_images_are_released_before_the_next_draw(monkeypatch):
+@pytest.mark.parametrize('jetlink', [False, True])
+def test_recurrent_images_are_released_before_the_next_draw(monkeypatch, jetlink):
   import weakref
   from openpilot.tools.jetson import model_accuracy as accuracy
   rng = np.random.default_rng(2019)
@@ -163,5 +164,5 @@ def test_recurrent_images_are_released_before_the_next_draw(monkeypatch):
   monkeypatch.setattr(accuracy, 'CASES', 0)
   monkeypatch.setattr(np.random, 'default_rng', lambda seed: SimpleNamespace(integers=draw))
   monkeypatch.setattr(fe, 'recurrent_buffers', lambda spec, **kw: (SimpleNamespace(step_into=lambda *args: None), {}))
-  fe._sequence({}, contract(), lambda *args: np.zeros((1, 2576), np.float16), original=False)
+  fe._sequence({}, contract(), lambda *args, **kwargs: np.zeros((1, 2576), np.float16), original=False, jetlink=jetlink)
   assert len(previous) == 140

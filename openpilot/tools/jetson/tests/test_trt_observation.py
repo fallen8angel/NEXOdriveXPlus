@@ -247,3 +247,49 @@ def test_backport_is_limited_to_validation_backend_load(runtime):
   assert runtime.vendor.TrtEngine is original_engine
   engine.close()
   assert not runtime.live
+
+
+@pytest.mark.parametrize('failure', ['none', 'begin', 'execute', 'end', 'instantiate'])
+def test_fe_graph_capture_uses_cuda_python_thread_local_enum(runtime, failure):
+  """The 12.9 binding reads mode.value before it even calls CUDA."""
+  from enum import Enum
+
+  class Mode(Enum):
+    cudaStreamCaptureModeThreadLocal = 1
+
+  r = runtime
+  cuda = r.vendor.cudart
+  begin = cuda.stream_begin_capture
+  calls = []
+
+  def capture(stream, mode):
+    calls.append((stream, mode))
+    assert mode.value == 1
+    if failure == 'begin':
+      return (4,)
+    begin(stream)
+    return (0,)
+
+  def check(status):
+    if status != (0,):
+      raise RuntimeError('simulated CUDA failure')
+
+  cuda.check = check
+  cuda._rt = SimpleNamespace(cudaStreamCaptureMode=Mode, cudaStreamBeginCapture=capture,
+                             cudaGraphDestroy=lambda graph: (cuda.graph_destroy(graph) or 0,),
+                             cudaGraphExecDestroy=lambda graph: (cuda.graph_exec_destroy(graph) or 0,))
+  cuda.stream_begin_capture = lambda stream: check(capture(stream, 1))  # Pinned wrapper.
+  engine = recovery.engine_class(r.vendor, checked_graph_release=True)(r.plan)
+  if failure not in ('none', 'begin'):
+    r.state['failure'] = (failure, 1)
+  captured = engine.capture_graph()
+  assert calls == [(engine.stream, Mode.cudaStreamCaptureModeThreadLocal)]
+  assert captured is (failure == 'none') and (engine.graph_exec is not None) is captured
+  assert not r.state['capturing'] and r.events.count('end') == int(failure != 'begin')
+  if not captured:
+    r.state['failure'] = None
+    engine.host_input('img')[:] = [[2., -3.]]
+    np.testing.assert_array_equal(engine.run()['outputs'], [[2., -3.]])
+  engine.close()
+  recovery.verify_cleanup(engine)
+  assert not r.live

@@ -1,0 +1,148 @@
+"""Real Jetlink framing + session + queues. No hardware, socket, service or engine installation."""
+from dataclasses import replace
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from openpilot.tools.jetson import fe_gelu as fe, prepare_engine
+
+
+@pytest.fixture(scope='module')
+def vendor():
+  with pytest.MonkeyPatch.context() as patch:
+    if root := os.getenv('CARROT_JETSON'):
+      patch.syspath_prepend(str(Path(root) / 'third_party/jetlink'))
+    else:
+      pytest.importorskip('jetlink')
+    from jetlink.spec import spec_from_onnx
+    from openpilot.tools.jetson import fe_jetlink
+    from openpilot.tools.jetson.fe_study import verify_vendor_files
+    import jetlink
+    verify_vendor_files(Path(jetlink.__file__).parent)
+    yield fe_jetlink, spec_from_onnx(str(Path(__file__).resolve().parents[4] / prepare_engine.MODEL), frame_skip=4)
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_same_six_inputs_and_returned_bits_across_resets(vendor, native):
+  module, spec = vendor
+  link = module.Replay(spec)
+  if native:
+    from openpilot.selfdrive.modeld.jetlink.client import JetlinkClient
+    from openpilot.selfdrive.modeld.jetlink.spec import ModelSpec
+    link.client = JetlinkClient(link.client.t)
+    link.client.spec = ModelSpec.from_dict(spec.to_dict())
+  for _ in range(2):
+    # Independent original queue, including native uint8 image history.
+    queue, source = fe.recurrent_buffers(spec, original=True)
+    state = np.zeros(spec.packed_nelem, np.float32)
+    for i, (image, controls) in enumerate(fe.recurrent_stimuli(spec, 6)):
+      state[:12] = controls
+      queue.step_into(image, state, source)
+      output = np.full((1, 2576), i + 1, np.float16)
+      output[0, [0, 1065, -1]] = [-0., -0., np.float16(65504)]
+      def evaluate(feeds, source=source, output=output):
+        assert len(feeds) == 6 and fe._input_hash(feeds) == fe._input_hash(source, original=True)
+        return {'outputs': output}
+      result = link.exchange(image, state, i == 0, evaluate)['outputs']
+      assert result.tobytes() == output.tobytes() and not np.shares_memory(result, output)
+      state[12:] = result[0, spec.output_slices['hidden_state']]
+  assert (link.completed, link.resets) == (12, 2)
+  assert link.engine.run is None
+
+
+@pytest.mark.parametrize('fault', ['sha', 'skip', 'seq', 'fid', 'nan', 'reset', 'tail', 'short', 'trailing', 'signed', 'extra_output', 'flags'])
+def test_rejects_wrong_engine_or_wire_response_and_abandons_history(vendor, monkeypatch, fault):
+  module, spec = vendor
+  link = module.Replay(spec)
+  loaded = link.session.host.loaded
+  protocol = module.P
+  if fault == 'sha':
+    loaded.sha256 = '0'*64
+  if fault == 'skip':
+    loaded.spec = replace(spec, frame_skip=1)
+  if fault == 'reset':
+    pack = protocol.pack_infer_req
+    monkeypatch.setattr(protocol, 'pack_infer_req', lambda fid, flags: pack(fid, 0))
+  image, _ = next(fe.recurrent_stimuli(spec, 1))
+  state = np.zeros(spec.packed_nelem, np.float32)
+  send = link.session._send
+  calls = []
+  def corrupt(kind, seq, parts, flags=0):
+    if fault in ('tail', 'signed'):
+      parts[1] = parts[1].copy()
+      # This single-bit error would vanish if checked after FP16 conversion.
+      parts[1].view(np.uint32)[-1] ^= 1 if fault == 'tail' else 0x80000000
+    if fault == 'short':
+      parts[1] = parts[1][:-1]
+    if fault == 'fid':
+      parts[0] = protocol.pack_infer_resp(2, 0, 0, 0, 0)
+    if fault == 'trailing':
+      parts.append(b'{}')
+    send(kind, seq + int(fault == 'seq'), parts, 4 if fault == 'flags' else flags)
+  monkeypatch.setattr(link.session, '_send', corrupt)
+  def evaluate(_):
+    calls.append(True)
+    out = np.zeros((1, 2576), np.float16)
+    if fault == 'nan':
+      out[0, 1] = np.nan
+    return dict(outputs=out, extra=out) if fault == 'extra_output' else dict(outputs=out)
+  with pytest.raises((module.LinkError, ValueError)):
+    link.exchange(image, state, True, evaluate)
+  assert link.completed == 0 and link.client.dead and link.engine.run is None
+  with pytest.raises(module.LinkError):
+    link.exchange(image, state, True, evaluate)
+  assert len(calls) == int(fault not in ('sha', 'skip', 'reset'))
+
+
+@pytest.mark.parametrize('fault', ['none', 'delay', 'changed_input', 'wrong_feedback'])
+def test_paced_uses_received_inputs_and_charges_reply_to_same_slot(vendor, monkeypatch, fault):
+  from openpilot.tools.jetson import model_accuracy
+  module, spec = vendor
+  now = [0]
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 10)
+  dummy = {'test': np.zeros(1, np.float16)}
+  monkeypatch.setattr(model_accuracy, 'feeds_for_case', lambda *a, **kw: {**dummy, 'img': np.zeros(1, np.uint8), 'big_img': np.zeros(1, np.uint8)})
+  out = np.zeros((1, 2576), np.float16)
+  out[0, 1064] = 1.
+  expected = [('static' if i < 8 else 'recurrent', out.tobytes()) for i in range(148)]
+  hashes = []
+  def record(_, feeds):
+    hashes.append(fe._input_hash(feeds))
+    return out
+  fe._sequence({}, spec, record, original=False)
+  evidence = dict(machine=fe.platform.machine(), frame_hashes=hashes, inputs_sha256=fe._history_hash(hashes))
+  original = module.Replay.exchange
+
+  def exchange(self, image, state, reset, call):
+    if fault == 'changed_input':
+      image[0, 0, 0, 0] ^= 1
+    values = original(self, image, state, reset, call)
+    if fault == 'delay':
+      now[0] += fe.PERIOD_NS
+    return values
+  monkeypatch.setattr(module.Replay, 'exchange', exchange)
+  calls = []
+  def run(feeds):
+    calls.append(True)
+    now[0] += 1
+    actual = out.copy()
+    if fault == 'wrong_feedback' and len(calls) == 9:
+      actual[0, 1064] += 1
+    return dict(outputs=actual)
+
+  def play():
+    return fe.paced_replay((dict(sha256=spec.sha256), spec, evidence, expected), run, jetlink=True, plan_sha256='a'*64,
+                           clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + round(s*1e9)))
+  if fault == 'changed_input':
+    with pytest.raises(ValueError, match='input history'):
+      play()
+    assert len(calls) == 8
+    return
+  result = play()
+  assert result['jetlink_resets'] == 1 and result['jetlink_frames'] == len(calls) - 8
+  assert result['outputs']['different_values'] == int(fault == 'wrong_feedback')
+  assert len(calls) == (10 if fault == 'none' else 9)
+  assert result.get('timing_failure_frame') == (9 if fault == 'delay' else None)
+  assert not fe.paced_passed(result, require_jetlink=True)

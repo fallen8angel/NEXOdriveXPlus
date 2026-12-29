@@ -1,0 +1,103 @@
+"""Exercise the installed Carrot Jetlink inference protocol inside one FE bench worker.
+
+Only the byte stream is local. No endpoints, engine uploads, controller, HUD or vehicle messages.
+The guarded temporary engine is already loaded and verified by the caller.
+"""
+import threading
+from types import SimpleNamespace
+
+import numpy as np
+
+from jetlink import protocol as P
+from jetlink.client import JetlinkClient
+from jetlink.server.session import FrameStats, Loaded, NoTelemetry, Request, Session
+from jetlink.transport.base import LinkError, StreamTransport
+from openpilot.tools.jetson.fe_gelu import recurrent_buffers
+from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
+
+
+class _Loop(StreamTransport):
+  """A synchronous, one-message stream. Use the vendor's framing and parser in both directions."""
+  def _write(self, bufs):
+    size = sum(b.nbytes for b in bufs)
+    if self.rx.available or size > len(self.rx.buf):
+      raise LinkError('Unexpected FE Jetlink message size or overlap')
+    for buf in bufs:
+      self.rx.writable()[:buf.nbytes] = buf
+      self.rx.committed(buf.nbytes)
+    return size
+
+  def recv(self, timeout=None):
+    message = super().recv(timeout)
+    if message.flags or self.rx.available:
+      # The FE v2 request and response are both short of a packet boundary.
+      raise LinkError('Unexpected FE Jetlink flags or trailing frame')
+    if message.msg_type == P.Msg.INFER_RESP and message.payload.nbytes != P.INFER_RESP_SIZE + 2576 * 4:
+      # WANT_STATE is off. Jetlink normally tolerates malformed trailing telemetry.
+      raise LinkError('Unexpected FE Jetlink response length')
+    return message
+
+  def _read_into(self, dest, timeout):
+    raise LinkError('Missing FE Jetlink bytes')
+
+  def close(self):
+    self._desynced = True
+
+
+class Replay:
+  """Only dispatch INFER_REQ. Leave input hashes, launch deadline and device readbacks in the FE runner."""
+
+  def __init__(self, spec):
+    if spec.sha256 != MODEL_SHA or spec.frame_skip != 4 or spec.output_nelem != 2576:
+      raise ValueError('Unexpected FE Jetlink spec')
+    queues, self.inputs = recurrent_buffers(spec, original=False)
+    self.engine = SimpleNamespace(last_gpu_us=0, run=None)  # Slot timing comes from the FE runner.
+    loaded = Loaded(spec.sha256, spec, self.engine, queues, self.inputs)
+    host = SimpleNamespace(lock=threading.Lock(), loaded=loaded, telemetry=NoTelemetry(), frame_stats=FrameStats(maxlen=1))
+    stream = _Loop(max(spec.infer_req_nbytes, P.INFER_RESP_SIZE + spec.output_nbytes) + P.HEADER_SIZE + 1)
+    self.session = Session(stream, host)
+    self.session.request = Request(spec.sha256, spec.nbytes, spec.frame_skip)
+    self.client = JetlinkClient(stream, name='nexo-fe-bench')
+    self.client.spec = spec
+    self.request_size = spec.infer_req_nbytes
+    self.completed = self.resets = 0
+    self._call = self._output = None
+
+  def run(self):
+    # Session._infer has decoded the frame and advanced its own PolicyQueues.
+    call, self._call = self._call, None
+    if call is None:
+      raise LinkError('Unexpected FE Jetlink engine call')
+    values = call(self.inputs)
+    if set(values) != {'outputs'} or values['outputs'].shape != (1, 2576) or values['outputs'].dtype != np.float16:
+      raise ValueError('Unexpected FE Jetlink engine outputs')
+    self._output = values['outputs']
+    return values
+
+  def exchange(self, image, state, reset, call):
+    stream = self.client.t
+    fid = self.completed + 1
+    try:
+      seq = self.client.infer_begin(image, state, frame_id=fid, reset=reset)
+      request = stream.recv()
+      if (request.msg_type != P.Msg.INFER_REQ or request.seq != seq
+          or request.payload.nbytes != self.request_size
+          or P.unpack_infer_req(request.payload) != (fid, P.Flag.RESET_QUEUES if reset else 0)):
+        raise LinkError('Unexpected FE Jetlink request')
+      self._call = call
+      self.engine.run = self.run
+      self.session.handle(request)
+      wire = self.client.infer_end(seq)
+      # A float32 ULP could disappear during conversion to the FE output dtype.
+      # Match the complete response, including signed zeros, before feeding any state back.
+      if (self._output is None or self.session.frames != fid
+          or not np.array_equal(wire.view(np.uint32), self._output.ravel().astype(np.float32).view(np.uint32))):
+        raise LinkError('FE Jetlink response changed')
+      self.completed = fid
+      self.resets += int(reset)
+      return {'outputs': wire.astype(np.float16).reshape(1, 2576)}
+    except BaseException:
+      self.client.dead = True  # Never resume a partly advanced history.
+      raise
+    finally:
+      self.engine.run = self._call = self._output = None

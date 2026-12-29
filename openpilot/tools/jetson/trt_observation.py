@@ -85,6 +85,7 @@ def _reserve_fe_load(pending):
 
 def _fe_load_layout(native, trt, spec):
   """Use the independently checked Jetlink ModelSpec before allocating a context or buffers."""
+  from openpilot.tools.jetson.nexo_n16_candidate_strong_precision import check_scalar_storage
   shapes = {**spec.input_shapes, **spec.output_shapes}
   if len(spec.input_shapes) != 6 or len(spec.output_shapes) != 1 or len(shapes) != 7 or native.num_io_tensors != 7:
     raise ValueError('Unexpected FE load tensor count')
@@ -98,6 +99,7 @@ def _fe_load_layout(native, trt, spec):
     if (not shape or any(type(d) is not int or d <= 0 for d in shape) or shape != tuple(shapes[name])
         or native.get_tensor_dtype(name) != trt.float16 or native.get_tensor_mode(name) != mode):
       raise ValueError('Unexpected FE load tensor layout')
+    check_scalar_storage(native, trt, name, 2)
     layout[name] = shape
   # TensorRT 10.3 reports the context device allocation. This is only a
   # lower bound. Keep the synchronous, periodic and final checks as well.
@@ -117,6 +119,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       or hashlib.sha256(Path(vendor.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest() != ENGINE_SHA):
     raise ValueError('Observation runtime requires the pinned Carrot engine and TensorRT 10.3.0')
   cuda, trt, np = vendor.cudart, vendor.trt, vendor.np
+  begin_capture = cuda.stream_begin_capture
   if checked_graph_release:
     # The pinned Jetlink wrappers intentionally suppress graph teardown errors.
     # FE must see failures, even when inference itself completed successfully.
@@ -124,6 +127,15 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
     if not all(callable(getattr(obj, name, None)) for obj, name in (
         (cuda, 'check'), (rt, 'cudaGraphDestroy'), (rt, 'cudaGraphExecDestroy'))):
       raise RuntimeError('Checked CUDA graph cleanup unavailable')
+
+    # ajouatom/openpilot carrot-wip 3fc06b7a, trt/cudart.py (MIT).
+    # cuda-bindings 12.9 reads mode.value. The pinned wrapper passes a raw
+    # integer and silently falls back to per-frame enqueue on every warmup.
+    if hasattr(rt, 'cudaStreamCaptureMode'):
+      mode = rt.cudaStreamCaptureMode.cudaStreamCaptureModeThreadLocal
+
+      def begin_capture(stream):
+        cuda.check(rt.cudaStreamBeginCapture(stream, mode))
 
     def graph_destroy(graph):
       cuda.check(rt.cudaGraphDestroy(graph))
@@ -161,7 +173,14 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       if expected_plan_sha256 is not None and on_fe_load is not None:
         on_fe_load('context')
       if fe_spec is not None:
+        from openpilot.tools.jetson.nexo_n16_candidate_strong_precision import check_dense_strides
         _reserve_fe_load(pending)
+        # Abort before the first CUDA buffer allocation if the context needs
+        # padded storage. Keep the independent post-registration audit too.
+        for name, shape in layout.items():
+          if tuple(self.context.get_tensor_shape(name)) != shape:
+            raise ValueError('Unexpected FE execution context shape')
+          check_dense_strides(self.context, name, shape)
       self.bindings, self.inputs, self.outputs = {}, {}, {}
       self.graph_exec, self.stream = None, None
       self.cleanup_errors = []
@@ -214,7 +233,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         return True
       capturing, graph = False, None
       try:
-        cuda.stream_begin_capture(self.stream)
+        begin_capture(self.stream)
         capturing = True
         self._enqueue()
         capturing = False  # EndCapture also ends an invalidated capture.

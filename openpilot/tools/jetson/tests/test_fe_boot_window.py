@@ -89,10 +89,11 @@ def test_legacy_history_combines_only_adjacent_drops(capsys):
 
 
 @pytest.mark.parametrize('delay,found', [(.497, True), (.75, True), (.751, False)])
-def test_first_crossing_during_full_collection(monkeypatch, delay, found):
+@pytest.mark.parametrize('boundary', ['continuous', 'missing', 'initial'])
+def test_first_crossing_during_full_collection(monkeypatch, delay, found, boundary):
   # The 32.154 and 37.151 s endpoints and their RAM are from the FE log.
   # The intra-interval drop, sampling costs and service charges are synthetic.
-  now = [29.654]
+  now = [34.654 if boundary == 'initial' else 29.654]
   reports = []
   monitor = history.PerformanceHistoryMonitor()
   monitor.stop = SimpleNamespace(is_set=lambda: len(reports) >= 3, wait=lambda s: now.__setitem__(0, now[0]+s))
@@ -107,19 +108,51 @@ def test_first_crossing_during_full_collection(monkeypatch, delay, found):
     return round((6912.9 if now[0] < 36.7 else 6573.2)*1024)
 
   def full_sample(*args, **kwargs):
-    now[0] += delay if reports else .5
+    now[0] += delay if reports or boundary == 'initial' else .5
     return dict(performance=dict(sample_monotonic=round(now[0], 3), memory=dict(memavailable_kb=memory())))
 
   monkeypatch.setattr(manage, 'performance_sample', full_sample)
-  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', lambda fields: dict(MemAvailable_bytes=memory()*1024, AnonPages_bytes=400<<20))
+  def passive_sample(fields):
+    # Missing prior readings cannot be bridged. Two new, valid observations
+    # may still bracket the crossing, just like a late-starting monitor.
+    if boundary == 'missing' and 36.15 < now[0] < 36.16:
+      return {}
+    return dict(MemAvailable_bytes=memory()*1024, AnonPages_bytes=400<<20)
+
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', passive_sample)
   monitor.run()
   report = reports[-1]
   assert len(report['samples']) == 3
   result = check.history_summary(dict(ok=True, history=dict(report, available=True, fresh=True, age_s=.1)), .1)
-  assert result['above'] == 1 and result['tail'] == 0
+  assert result['above'] == (0 if boundary == 'initial' else 1) and result['tail'] == 0
   assert bool(result['boot_detail']) == found
   if found:
     a, b, high, low, counters = result['boot_detail']
     assert (a, b) == pytest.approx((36.654, 36.654 + delay))
     assert round((high-low)/1024, 1) == 339.7
     assert counters['HUD 전체 anon'] == (30*1024, 210*1024)
+
+
+@pytest.mark.parametrize('field', ['anon', 'total_rss'])
+def test_service_first_seen_at_end_of_boot_drop(field, tmp_path, capsys):
+  a, b = row(36.654, 6912.9), row(37.151, 6573.2)
+  # A new systemd group might only be readable at the second observation.
+  b.update({f'{role}_{field}_kb': size*1024 for role, size in [('hud', 210), ('xorg', 20), ('boot', 38), ('link', 18)]})
+  path = tmp_path/'history'
+  path.write_text(json.dumps(dict(read_only=True, schema_version=1, updated=manage.time.monotonic(),
+                                  samples=[a, b], boot_pair=[a, b])))
+  reply = manage.read_performance_history(path)
+  info = check.history_summary(reply, .1)
+  assert not check.service_pairs([a, b])
+  assert info['above'] == 1 and info['tail'] == 0 and info['shortfall_mib'] == 83
+  check.print_history(info)
+  text = capsys.readouterr().out
+  for label, size in [('HUD 전체', 210), ('Xorg', 20), ('부팅 화면', 38), ('Jetlink', 18)]:
+    assert f'{label} {field} 구간 끝 {size}.0 MiB' in text
+    assert f'→ {size}.0' not in text
+  assert '변화량 미확인' in text and '감소 원인 미확인' in text
+
+
+@pytest.mark.parametrize('before', [dict(hud_anon_kb=False), dict(hud_total_rss_kb=0)])
+def test_service_does_not_compare_invalid_or_different_accounting(before):
+  assert not check.service_pairs([before, dict(hud_anon_kb=2048)], show_final=True)

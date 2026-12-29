@@ -99,7 +99,7 @@ def proof():
              workspace_bytes=256<<20, parser_link_released=True, fe_bindings_verified=True, fe_warm_verified=True,
              preload_heap=mark.copy(), postload_available_bytes=2 << 30, cuda_graph_active=True, fe_device_inputs_verified=True,
              fe_benchmark_repeats=24, warmup_runs=3, measured_runs=20,
-             gpu_replay=dict(verified), production_cache_published=False, vehicle_approved=False)
+             gpu_replay=dict(verified, jetlink_frames=140, jetlink_resets=1), production_cache_published=False, vehicle_approved=False)
   cpu = {k: v for k, v in evidence().items() if k not in ('io_readbacks', 'cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay',
                                                          'input_setup_ms', 'engine_sync_ms', 'readback_check_ms')}
   return dict(state='passed', model_sha256=cli.MODEL, trt_version='10.3.0', current_trial=study.fe_gelu.TRIAL,
@@ -558,3 +558,31 @@ def test_first_disk_digest_must_match_native_build(bad):
   reply = study.verdict(result)
   assert not reply['synthetic_passed'] and not reply['gpu_bit_exact']
   assert 'plan_sha256' not in reply and 'output_sha256' not in reply
+
+
+@pytest.mark.parametrize('key,bad', [('jetlink_frames', 139), ('jetlink_frames', 140.), ('jetlink_resets', True), ('jetlink_resets', 2)])
+def test_short_replay_needs_jetlink_proof_at_both_boundaries(key, bad):
+  result = proof()
+  reply = study.verdict(result)
+  assert reply['synthetic_passed']
+  reply['gpu_' + key] = bad
+  with pytest.raises(cli.Stop, match='Jetlink'):
+    cli.validate_replay(reply)
+  result['trials'][0]['gpu_replay'][key] = bad
+  report = study.verdict(result)
+  assert not report['synthetic_passed'] and not report['gpu_bit_exact']
+
+
+def test_fork_cannot_reuse_a_foreign_jetlink_tree(tmp_path, monkeypatch):
+  vendor = tmp_path/'jetlink'
+  (vendor/'server').mkdir(parents=True)
+  names = {'jetlink': '__init__.py', 'jetlink.server': 'server/__init__.py', 'jetlink.server.session': 'server/session.py'}
+  for name in names.values():
+    (vendor/name).touch()
+  modules = {key: SimpleNamespace(__file__=str(vendor/name)) for key, name in names.items()}
+  monkeypatch.setattr(study, 'sys', SimpleNamespace(modules=modules))
+  study.check_vendor_imports(vendor)
+  (tmp_path/'session.py').touch()
+  study.sys.modules['jetlink.server.session'].__file__ = str(tmp_path/'session.py')
+  with pytest.raises(study.Blocked, match='JETLINK_IMPORT'):
+    study.check_vendor_imports(vendor)

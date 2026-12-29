@@ -568,6 +568,12 @@ def service_pairs(pair, *, show_final=False):
       if all(type(v) is int and 0 <= v <= 16 << 20 for v in values):
         result[f'{label} {field}'] = values
         break
+      # A cgroup can first appear during the drop. Show its final charge
+      # without inventing an initial zero or combining cgroup v1 and v2.
+      if (show_final and type(values[1]) is int and 0 <= values[1] <= 16 << 20
+          and all(f'{role}_{key}_kb' not in pair[0] for key in ('anon', 'total_rss'))):
+        result[f'{label} {field}'] = None, values[1]
+        break
   for name in ('AnonPages', 'Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed'):
     values = tuple(r.get(name.lower() + '_kb') for r in pair)
     if all(type(v) is int and 0 <= v <= 16 << 20 for v in values):
@@ -593,7 +599,7 @@ def print_services(pairs):
     print('Jetson 메모리 변화 · 단위 MiB · 서비스와 프로세스 수치는 겹칠 수 있어 합산하지 않습니다.')
     for label, (a, b) in pairs.items():
       if a is None:
-        print(f'{label} 구간 끝 {b/1024:.1f} MiB · 같은 프로세스의 시작값이 없어 변화량 미확인')
+        print(f'{label} 구간 끝 {b/1024:.1f} MiB · 비교할 시작값이 없어 변화량 미확인')
       else:
         print(f'{label} {a/1024:.1f} → {b/1024:.1f} ({(b-a)/1024:+.1f})')
 

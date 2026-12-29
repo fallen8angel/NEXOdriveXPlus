@@ -17,12 +17,12 @@ import zipfile
 
 RESEARCH_REF = 'refs/remotes/origin/research/nexo-fe-hud-ai-parity'
 MODEL = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
-MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 'model_accuracy', 'engine_candidates',
+MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'fe_jetlink', 'engine_experiments', 'model_accuracy', 'engine_candidates',
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'acd1a3f48a7fbee1ad56fec19067034e6895e40c20ba22afc8f67910977de9cf'
+PAYLOAD_SHA = '96b66a53b138ff99b42466a73d329f5d5f26d6952265e018ef1a65eaa37f3d41'
 
 
 class Stop(RuntimeError):
@@ -605,6 +605,9 @@ def validate_replay(reply):
     # Only the paced report preserves the null first_difference marker.
     if not exact_counts(row, frames) or 'first_difference' in row:
       raise Stop('합성 출력 비교 증거가 불완전합니다. ' + name)
+  if (type(reply.get('gpu_jetlink_frames')) is not int or reply['gpu_jetlink_frames'] != 140
+      or type(reply.get('gpu_jetlink_resets')) is not int or reply['gpu_jetlink_resets'] != 1):
+    raise Stop('GPU 합성 Jetlink 순환 입력 검증 기록이 불완전합니다.')
   if type(reply.get('gpu_io_readbacks')) is not int or reply['gpu_io_readbacks'] != 3 * 148:
     raise Stop('GPU 합성 148개 입력과 출력의 역전송 검증 기록이 불완전합니다.')
   clock = reply.get('gpu_candidate_call_ms')
@@ -628,6 +631,8 @@ def validate_paced(reply):
       or reply['replay_sha256'] != metrics.get('replay_sha256')
       or reply.get('vehicle_fallback_verified') is not False
       or metrics.get('first_difference', -1) is not None
+      or type(metrics.get('jetlink_frames')) is not int or metrics['jetlink_frames'] != 8513
+      or type(metrics.get('jetlink_resets')) is not int or metrics['jetlink_resets'] != 61
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or any(k in metrics for k in ('timing_failure_frame', 'ready_offset_ns', 'dispatch_offset_ns',
@@ -775,6 +780,7 @@ def summarize(reply, run, *, paced=False):
               print(title, f'{delta / 1e6:.6f}ms')
       if 'reason' not in reply:
         validate_paced(reply)
+        print('격리된 Jetlink 순환 요청 8,513개 · 이력 초기화 61회 · 고정 입력 직접 검사 488개 · 실제 USB 왕복은 미검증입니다.')
   if 'reason' in reply:
     raise Stop('Jetson 확인 필요 · ' + label(reply['reason']))
   for current, minimum, floor in (('ram_mib', 'required_mib', 6656), ('free_mib', 'required_free_mib', 4096)):

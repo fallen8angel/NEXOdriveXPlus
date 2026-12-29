@@ -212,8 +212,9 @@ class PerformanceHistoryMonitor:
       started = time.monotonic()
       # The full collection itself waits at least 250 ms. Adding the passive
       # sampler's last 500 ms wait can hide a crossing at every 5 s boundary.
-      # Take at most one more bounded reading, outside the full sample count.
-      if previous and started < 90 and (not boot_pair or started <= boot_pair[1]['jetson_mono_s']+5):
+      # Even after a missed reading or at startup, this can be the first
+      # valid endpoint of a fresh pair. It never counts as a full sample.
+      if started < 90 and (not boot_pair or started <= boot_pair[1]['jetson_mono_s']+5):
         boot_pair, previous = _observe_boot(boot_pair, previous, window)
       try:
         units = manage.services()

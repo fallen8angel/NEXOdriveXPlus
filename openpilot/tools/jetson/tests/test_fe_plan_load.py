@@ -92,6 +92,7 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 
 @pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'reset_alloc',
+                                    'vectorized', 'nonlinear', 'host_location', 'wide', 'components', 'padded', 'wrong_shape',
                                     'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'))
 def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # noqa: F811
   from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor, trt_observation
@@ -103,8 +104,17 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
   trt = r.vendor.trt
   trt.TensorIOMode = attrs.TensorIOMode
   trt.float16 = attrs.float16
+  trt.TensorFormat, trt.TensorLocation = attrs.TensorFormat, attrs.TensorLocation
   r.vendor.TRT_TO_NP[attrs.float16] = r.vendor.np.float16
-  native.create_execution_context = trt.Runtime(None).deserialize_cuda_engine(b'').create_execution_context
+  make_context = trt.Runtime(None).deserialize_cuda_engine(b'').create_execution_context
+
+  def context_factory():
+    result = make_context()
+    result.get_tensor_strides = verified.context.get_tensor_strides
+    result.get_tensor_shape = verified.context.get_tensor_shape
+    return result
+
+  native.create_execution_context = context_factory
   trt.Runtime = lambda logger: SimpleNamespace(deserialize_cuda_engine=lambda data: native)
   plan = hashlib.sha256(r.plan.read_bytes()).hexdigest()
   spec = SimpleNamespace(input_shapes={k: b.shape for k, b in verified.inputs.items()}, output_shapes={'outputs': (1, 2576)})
@@ -129,6 +139,20 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     native.get_tensor_dtype = lambda n: 'HALF'
   elif fault == 'direction':
     native.get_tensor_mode = lambda n: 'in'
+  elif fault == 'vectorized':
+    native.get_tensor_vectorized_dim = lambda n: 1
+  elif fault == 'nonlinear':
+    native.get_tensor_format = lambda n: 'chw4'
+  elif fault == 'host_location':
+    native.get_tensor_location = lambda n: 'host'
+  elif fault == 'wide':
+    native.get_tensor_bytes_per_component = lambda n: 4
+  elif fault == 'components':
+    native.get_tensor_components_per_element = lambda n: 2
+  elif fault == 'padded':
+    verified.context.get_tensor_strides = lambda n: (1, 1, 256, 2)
+  elif fault == 'wrong_shape':
+    verified.context.get_tensor_shape = lambda n: (1, 2)
 
   def available():
     if 'context' not in r.events:
@@ -183,7 +207,7 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
       assert r.events.count('malloc') == 1 and 'host_alloc' not in r.events
     elif fault == 'stream_pressure':
       assert r.events == ['context', 'stream_create', 'stream_destroy']
-    elif fault == 'low_buffers':
+    elif fault in ('low_buffers', 'padded', 'wrong_shape'):
       assert r.events == ['context']
     else:
       assert not r.events

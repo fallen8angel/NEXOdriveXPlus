@@ -109,6 +109,32 @@ def dense_strides(shape):
   return tuple(reversed(result))
 
 
+def check_scalar_storage(native, trt, name, itemsize):
+  """Call only after validating tensor name, mode, shape and scalar dtype."""
+  if (native.get_tensor_format(name) != trt.TensorFormat.LINEAR
+      or native.get_tensor_location(name) != trt.TensorLocation.DEVICE
+      or native.get_tensor_vectorized_dim(name) != -1):
+    raise ValueError(f'{name}: non-dense format, vectorization or location')
+  # TRT 10.3 NvInferRuntime.h also documents -1 for *unknown* names.
+  # Infer scalar storage only after positive identity, dtype and layout checks.
+  components = native.get_tensor_components_per_element(name)
+  width = native.get_tensor_bytes_per_component(name)
+  if (type(components) is not int or type(width) is not int
+      or components not in (-1, 1) or width not in (-1, itemsize)):
+    raise ValueError(f'{name}: invalid components={components}, bytes_per_component={width}')
+  return components, width
+
+
+def check_dense_strides(context, name, shape):
+  strides = tuple(context.get_tensor_strides(name))
+  expected = dense_strides(shape)
+  # Strides are in elements. A singleton coordinate can only be zero.
+  if (len(strides) != len(shape) or any(type(s) is not int or s < 0 or (d > 1 and s != e)
+                                       for d, s, e in zip(shape, strides, expected, strict=True))):
+    raise ValueError(f'{name}: non-dense strides={strides}, expected={expected}, shape={shape}')
+  return strides
+
+
 def inspect_bindings(engine, trt, *, dtype='float16', input_count=1):
   """Validate static, scalar Jetlink buffers before any H2D or enqueue."""
   import numpy as np
@@ -141,23 +167,8 @@ def inspect_bindings(engine, trt, *, dtype='float16', input_count=1):
         or shape != host.shape or native.get_tensor_dtype(name) != scalar
         or b.dtype != dtype or host.dtype != dtype):
       raise ValueError(f'{name}: inconsistent static shape or dtype')
-    if (native.get_tensor_format(name) != trt.TensorFormat.LINEAR
-        or native.get_tensor_location(name) != trt.TensorLocation.DEVICE
-        or native.get_tensor_vectorized_dim(name) != -1):
-      raise ValueError(f'{name}: non-dense format, vectorization or location')
-    # TRT 10.3 NvInferRuntime.h also documents -1 for *unknown* names.
-    # Infer scalar storage only after positive identity, dtype and layout checks.
-    components = native.get_tensor_components_per_element(name)
-    width = native.get_tensor_bytes_per_component(name)
-    if (type(components) is not int or type(width) is not int
-        or components not in (-1, 1) or width not in (-1, dtype.itemsize)):
-      raise ValueError(f'{name}: invalid components={components}, bytes_per_component={width}')
-    strides = tuple(context.get_tensor_strides(name))
-    expected = dense_strides(shape)
-    # Strides are in elements. A singleton coordinate can only be zero.
-    if (len(strides) != len(shape) or any(type(s) is not int or s < 0 or (d > 1 and s != e)
-                                         for d, s, e in zip(shape, strides, expected, strict=True))):
-      raise ValueError(f'{name}: non-dense strides={strides}, expected={expected}, shape={shape}')
+    components, width = check_scalar_storage(native, trt, name, dtype.itemsize)
+    strides = check_dense_strides(context, name, shape)
     size = math.prod(shape) * dtype.itemsize
     if b.nbytes != size or host.nbytes != size or not host.flags.c_contiguous or not host.flags.writeable:
       raise ValueError(f'{name}: invalid host layout or byte count, expected={size}')

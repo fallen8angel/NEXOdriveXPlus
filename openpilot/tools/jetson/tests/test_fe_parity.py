@@ -285,7 +285,8 @@ def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
     np.copyto(transfers.device_output, value)
     return {'outputs': value}
 
-  def check(path, run, *, audit, timings=None):
+  def check(path, run, *, audit, timings=None, jetlink):
+    assert jetlink is True
     feeds = dict(img=np.full((1, 2 if fault == 'shape' else 1), 2., np.float16))
     actual = run(feeds)
     report = dict(bit_exact=True)
@@ -303,9 +304,9 @@ def test_reused_output_does_not_hide_single_bit(monkeypatch, fault):
   monkeypatch.setattr(fe, 'compare', check)
   if fault in ('nan', 'shape', 'dtype'):
     with pytest.raises(ValueError):
-      fe.gpu_check({'source': 'test'}, engine)
+      fe.gpu_check({'source': 'test'}, engine, jetlink=True)
     return
-  report = fe.gpu_check({'source': 'test'}, engine)
+  report = fe.gpu_check({'source': 'test'}, engine, jetlink=True)
   assert calls == ['first', 'raw', 'repeat']
   assert report['bit_exact'] == (fault == 'none')
   for group in ('raw', 'repeat'):

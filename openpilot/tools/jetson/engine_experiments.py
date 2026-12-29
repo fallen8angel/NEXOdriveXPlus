@@ -702,7 +702,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       if fe_reference is None or digest(trial['source']) != MODEL_SHA:
         raise ValueError('Original FE reference missing or changed before GPU replay')
       row.update(state='fe_replay', reference_scope='original FE ONNX CPU, independent synthetic histories')
-      gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay)
+      gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay, jetlink=True)
       _inference_boundary(row, 'replay')
       gpu['replay_sha256'] = fe_gelu.paced_binding(gpu['reference'], gpu['reference_outputs_sha256'], row['plan_sha256'])
       row['fe_device_inputs_verified'] = True
@@ -711,9 +711,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('FE GPU replay differs from original CPU or missed the 50 ms call budget')
       if trial.get('paced') is True:
         row['state'] = 'fe_paced'
-        row['paced'] = fe_gelu.paced_replay(fe_reference, replay, plan_sha256=row['plan_sha256'], observe=fe_gelu.panel_sample)
+        row['paced'] = fe_gelu.paced_replay(fe_reference, replay, plan_sha256=row['plan_sha256'], observe=fe_gelu.panel_sample, jetlink=True)
         _inference_boundary(row, 'paced')
-        if not fe_gelu.paced_passed(row['paced']) or row['paced']['replay_sha256'] != gpu['replay_sha256']:
+        if not fe_gelu.paced_passed(row['paced'], require_jetlink=True) or row['paced']['replay_sha256'] != gpu['replay_sha256']:
           raise ValueError('FE 9001-slot replay failed')
       row.update(state='fe_replay_passed')
     reference = native_reference
@@ -819,8 +819,9 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
   report = stage / 'result.json'
   store(report, result)
   try:
-    sys.path[:0] = [str(release), str(release / 'carrot-server/third_party/jetlink')]
     from openpilot.tools.jetson import fe_gelu
+    search = [str(release), str(release / 'carrot-server/third_party/jetlink')]
+    sys.path[:0] = search[::-1] if selected_trial == fe_gelu.TRIAL else search
     fe_reference = None
     if selected_trial == fe_gelu.TRIAL:
       result['current_trial'] = selected_trial

@@ -35,6 +35,10 @@ def verify_vendor_files(vendor):
   """Pin both FE history and the CUDA teardown wrapper used by the isolated experiment."""
   from openpilot.tools.jetson.nexo_n16_upstream_audit import blob_id, read_bounded
   for name, blob in (('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
+                     ('client.py', '86a2a3d880907498fa3424eab8e078504e8329ac'),
+                     ('server/session.py', '1f2c1ba148df708c1134ef9bef4d224be4393702'),
+                     ('protocol.py', 'ee597c0efe6b9deadc4f3b90bc829ac38db12889'),
+                     ('transport/base.py', '170c5715721cc40bd239ea8eb0b556091e23c03a'),
                      ('spec.py', '97e6f48449b34fb8527df20ca5cb4b72f4520221'),
                      ('onnx_meta.py', 'ffc306e43d26309242a2d2084de47eb2e36f67be'),
                      ('server/backends/trt/cudart.py', 'e415fd4167a4caa5e3b94d1154cc4b9509f91840')):
@@ -96,6 +100,17 @@ def reverse(port=None):
   return value
 
 
+def check_vendor_imports(vendor):
+  # This child inherits the supervisor's imports across fork. A sys.path
+  # change alone cannot replace an already imported package or submodule.
+  for name, module in tuple(sys.modules.items()):
+    if name == 'jetlink' or name.startswith('jetlink.'):
+      source = getattr(module, '__file__', None)
+      path = vendor.joinpath(*name.split('.')[1:])
+      allowed = (path/'__init__.py',) if name == 'jetlink' else (path/'__init__.py', path.with_suffix('.py'))
+      require(source and Path(source).resolve(strict=True) in allowed, 'JETLINK_IMPORT')
+
+
 def worker(parent, release, stage, paced=False, sidecar=False):
   from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor
   supervisor.child_session(parent)
@@ -107,6 +122,8 @@ def worker(parent, release, stage, paced=False, sidecar=False):
     os.dup2(sink.fileno(), 2)
   os.environ.update(CUDA_CACHE_DISABLE='1', TMPDIR=str(stage), CUDA_MODULE_LOADING='LAZY')
   tempfile.tempdir = str(stage)
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import VENDOR
+  check_vendor_imports(release / VENDOR)
   engine_experiments.worker(ROOT, release, stage, BENCHMARK_SAMPLES, fe_gelu.TRIAL, paced=paced, fe_sidecar=sidecar)
 
 
@@ -200,6 +217,8 @@ def verdict(result, *, paced=False):
            and result.get('current_trial') == fe.TRIAL and row.get('name') == fe.TRIAL
            and row.get('sha256') == fe.CANDIDATE and 'cleanup_error' not in row
            and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
+           and type(gpu.get('jetlink_frames')) is int and gpu['jetlink_frames'] == fe.FRAMES
+           and type(gpu.get('jetlink_resets')) is int and gpu['jetlink_resets'] == 1
            and fe.accepted(gpu, require_gpu=True)
            and row.get('cuda_graph_active') is gpu['cuda_graph_captured'])
   checked = exact and completed and timing_ok
@@ -214,7 +233,7 @@ def verdict(result, *, paced=False):
   if plan_seen:
     answer['plan_sha256'] = plan
   if exact:
-    answer['gpu_io_readbacks'] = gpu['io_readbacks']
+    answer.update(gpu_io_readbacks=gpu['io_readbacks'], gpu_jetlink_frames=gpu['jetlink_frames'], gpu_jetlink_resets=gpu['jetlink_resets'])
     answer.update(output_sha256=digests[0], reference_sha256=fe.reference_binding(cpu['reference']),
                   replay_sha256=gpu['replay_sha256'])
   if row.get('failed_phase') in ('building', 'loading', 'synthetic_inference', 'fe_replay', 'fe_paced'):
@@ -273,7 +292,7 @@ def verdict(result, *, paced=False):
           'samples', 'maximum', 'p95', 'at_least_50_ms')}
   if paced:
     record = row.get('paced')
-    paced_ok = fe.paced_passed(record)
+    paced_ok = fe.paced_passed(record, require_jetlink=True)
     if checked:
       paced_ok = paced_ok and record['replay_sha256'] == answer['replay_sha256']
     if isinstance(record, dict):
@@ -292,7 +311,7 @@ def verdict(result, *, paced=False):
         if record.get(key) is False:
           answer[key] = False
       metrics = record.get('outputs')
-      timing_keys = ('io_readbacks', 'late', 'max_slot_ns', 'max_gap_ns', *fe.TIMING_FAILURE_KEYS)
+      timing_keys = ('jetlink_frames', 'jetlink_resets', 'io_readbacks', 'late', 'max_slot_ns', 'max_gap_ns', *fe.TIMING_FAILURE_KEYS)
       answer['paced'] = {k: record[k] for k in timing_keys if type(record.get(k)) is int}
       if paced_ok:
         answer['paced']['replay_sha256'] = record['replay_sha256']

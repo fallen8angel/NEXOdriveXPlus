@@ -51,9 +51,12 @@ class JetlinkClient:
     self.last_state: dict | None = None
     self._engine_state: dict | None = None
     self._infer_started = 0.0
-    self._infer_frame_id = 0
+    self._pending: tuple[int, int, bool, ModelSpec, float] | None = None
 
   def _next_seq(self):
+    if self._pending is not None:
+      self.dead = True
+      raise LinkError('inference reply still outstanding')
     self.seq = (self.seq + 1) & 0xFFFFFFFF
     return self.seq
 
@@ -142,8 +145,9 @@ class JetlinkClient:
     self.t.send_json(P.Msg.STATE_REQ, seq, {})
     return json.loads(bytes(self._expect(P.Msg.STATE_RESP, seq, timeout, progress, progress_interval=.05).payload))
 
-  def infer(self, warped: np.ndarray, packed: np.ndarray, frame_id: int = 0,
-            reset: bool = False, want_state: bool = False):
+  def infer_begin(self, warped: np.ndarray, packed: np.ndarray, frame_id: int = 0,
+                  reset: bool = False, want_state: bool = False) -> int:
+    """Carrot split inference with a single outstanding FE frame and one shared deadline."""
     if self.spec is None:
       raise LinkError('ensure_engine() first')
     if self.dead:
@@ -153,7 +157,7 @@ class JetlinkClient:
     seq = self._next_seq()
     flags = (P.Flag.RESET_QUEUES if reset else 0) | (P.Flag.WANT_STATE if want_state else 0)
     self._infer_started = time.monotonic()
-    self._infer_frame_id = frame_id
+    self._pending = seq, frame_id, want_state, self.spec, self.deadline
     try:
       prefix = P.pack_infer_req(frame_id, flags)
       parts = (prefix, warped_b, packed_b)
@@ -164,31 +168,63 @@ class JetlinkClient:
         if budget <= 0:
           raise LinkTimeout('frame deadline elapsed during encoding')
       self.t.send(P.Msg.INFER_REQ, seq, parts, timeout=budget)
-      remain = self.deadline - (time.monotonic() - self._infer_started)
+      return seq
+    except Exception:
+      self.dead = True
+      self._pending = None
+      raise
+
+  def infer_end(self, seq: int) -> np.ndarray:
+    try:
+      if self.dead or self._pending is None or self._pending[0] != seq or self._pending[3] is not self.spec:
+        raise LinkError('unexpected Jetlink inference sequence or model')
+      _, frame_id, want_state, spec, deadline = self._pending
+      remain = deadline - (time.monotonic() - self._infer_started)
       if remain <= 0:
         raise LinkTimeout('frame deadline elapsed during send')
       msg = self._expect(P.Msg.INFER_RESP, seq, remain)
+      # FE requires the full unprojected reply. No optional projection or output codec was negotiated.
+      if msg.flags & ~int(P.Flag.PADDED):
+        raise LinkError('unexpected Jetlink inference response flags')
       if msg.payload.nbytes < P.INFER_RESP_SIZE:
         raise LinkError('short inference response')
       fid, status, gpu_us, queue_us, total_us = P.unpack_infer_resp(msg.payload)
-      self.last_timings = (gpu_us, queue_us, total_us)
       if status != P.Status.OK or fid != frame_id:
         raise LinkError(f'invalid inference response frame={fid} status={status}')
-      end = P.INFER_RESP_SIZE + self.spec.output_nbytes
+      end = P.INFER_RESP_SIZE + spec.output_nbytes
       if msg.payload.nbytes < end:
         raise LinkError('inference response missing model outputs')
-      output = np.frombuffer(msg.payload, np.float32, self.spec.output_nelem, P.INFER_RESP_SIZE).copy()
+      output = np.frombuffer(msg.payload, np.float32, spec.output_nelem, P.INFER_RESP_SIZE).copy()
       if not np.all(np.isfinite(output)):
         raise LinkError('non-finite Jetson model output')
+      state = None
+      if want_state and msg.payload.nbytes == end:
+        raise LinkError('missing inference telemetry')
       if msg.payload.nbytes > end:
+        if not want_state:
+          raise LinkError('unsolicited inference response data')
         try:
-          self.last_state = json.loads(bytes(msg.payload[end:]))
-        except ValueError:
-          pass
+          state = json.loads(bytes(msg.payload[end:]))
+        except ValueError as exc:
+          raise LinkError('invalid inference telemetry') from exc
+        # Carrot selection.check_loaded: sensor-only telemetry may omit loaded.
+        if not isinstance(state, dict) or ('loaded' in state and state['loaded'] != spec.sha256):
+          raise LinkError('invalid telemetry or changed Jetlink model')
+      if not 0 <= time.monotonic() - self._infer_started < deadline:
+        raise LinkTimeout('frame deadline elapsed during reply or validation')
+      if state is not None:
+        self.last_state = state
+      self.last_timings = (gpu_us, queue_us, total_us)
       return output
     except Exception:
       self.dead = True
       raise
+    finally:
+      self._pending = None
+
+  def infer(self, warped: np.ndarray, packed: np.ndarray, frame_id: int = 0,
+            reset: bool = False, want_state: bool = False):
+    return self.infer_end(self.infer_begin(warped, packed, frame_id, reset, want_state))
 
   def close(self):
     self.t.close()

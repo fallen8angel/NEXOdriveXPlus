@@ -288,7 +288,8 @@ def test_paced_never_implicit(monkeypatch):
 def paced_reply(**changes):
   from openpilot.tools.jetson.tests.test_fe_study import proof
   result = proof()
-  paced = dict(io_readbacks=9001, physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=12_000_000,
+  paced = dict(io_readbacks=9001, jetlink_frames=8513, jetlink_resets=61, physical_hud_verified=False,
+               vehicle_fallback_verified=False, late=0, max_slot_ns=12_000_000,
                max_gap_ns=50_000_000, outputs=dict(frames=9001, elements=9001*2576, different_values=0,
                                                    max_abs_error=0., first_difference=None))
   cpu, row = result['cpu_replay'], result['trials'][0]
@@ -311,6 +312,8 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, capsys):
 
 
 @pytest.mark.parametrize('key,value', [
+  ('jetlink_frames', None), ('jetlink_frames', 8512), ('jetlink_frames', 8513.), ('jetlink_frames', 9001),
+  ('jetlink_resets', None), ('jetlink_resets', 60), ('jetlink_resets', 61.),
   ('hash_offset_ns', 0), ('launch_offset_ns', 1), ('returned_offset_ns', 1),
   ('timing_failure_frame', 1), ('ready_offset_ns', -123), ('dispatch_offset_ns', 0), ('end_offset_ns', 1),
   ('max_gap_ns', None), ('max_gap_ns', True), ('max_gap_ns', 0), ('max_gap_ns', 100_000_000),
@@ -633,3 +636,8 @@ def test_gpu_checks_each_nested_clock_before_reducing_to_percentiles(monkeypatch
   else:
     with pytest.raises(ValueError, match='clock'):
       fe.gpu_check({}, engine, baseline=baseline, replay=run)
+
+
+@pytest.mark.parametrize('field,wrong', [('jetlink_resets', True), ('jetlink_resets', 60), ('jetlink_frames', 8513.), ('jetlink_frames', 8514)])
+def test_worker_rejects_incomplete_jetlink_history(field, wrong):
+  assert paced_reply(**{field: wrong})['reason'] == 'GPU_9001'
