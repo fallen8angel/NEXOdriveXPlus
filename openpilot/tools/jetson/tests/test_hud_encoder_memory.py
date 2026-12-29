@@ -288,11 +288,11 @@ def test_panel_respects_existing_allocator_and_other_pipelines(monkeypatch, chan
   ffmpeg = change.get('ffmpeg', '/usr/bin/ffmpeg')
   pipeline = _panel_pipeline(monkeypatch, {}, **{k: v for k, v in change.items() if k != 'ffmpeg'})
   cmd = pipeline._ffmpeg_command(ffmpeg, 'libx264', 'avi')
-  assert cmd[0] == ffmpeg and '-probesize' not in cmd and not pipeline._prepare_offline
+  assert cmd[0] == ffmpeg and '-probesize' not in cmd
 
 
-@pytest.mark.parametrize('width, fail', [(462, False), (464, False), (462, True)])
-def test_first_release_worker_warms_only_disconnect_blocks(monkeypatch, width, fail):
+@pytest.mark.parametrize('width', [462, 464])
+def test_encoder_trial_only_builds_offline_warning_on_demand(monkeypatch, width):
   from openpilot.tools.jetson import nexo_n16_parser_memory as allocator
   timing = dict(display_mode='vehicle', capture_mono=10., portrait_upload=True)
   pipeline = _panel_pipeline(monkeypatch, timing, width)
@@ -305,15 +305,11 @@ def test_first_release_worker_warms_only_disconnect_blocks(monkeypatch, width, f
   pipeline._safe_idr = b'neutral'
   pipeline.submit_rgba(b'car', width, 1920)
   assert len(jobs) == 1 and not calls and encoder._waiting_rows.cache_info().currsize == 1
-  with monkeypatch.context() as patch:
-    if fail:
-      patch.setattr(ImageFont, 'truetype', lambda *a, **kw: (_ for _ in ()).throw(MemoryError()))
-    jobs[0]()
-  assert calls == ['trim'] and encoder._waiting_rows.cache_info().currsize == (1 if fail else 2)
+  jobs[0]()
+  assert calls == ['trim'] and encoder._waiting_rows.cache_info().currsize == 1
   assert encoder.waiting_frame.cache_info().currsize == 0 and pipeline._safe_idr == b'neutral'
-  if not fail:
-    monkeypatch.setattr(ImageFont, 'truetype', lambda *a, **kw: pytest.fail('unnecessary font reload'))
   offline = encoder.waiting_frame(width, 1920, True, True, offline=True)
+  assert encoder._waiting_rows.cache_info().currsize == 2
   neutral = encoder.waiting_frame(width, 1920, True, True, offline=False)
   assert isinstance(offline, bytes) and memoryview(offline).readonly and offline != neutral
 
