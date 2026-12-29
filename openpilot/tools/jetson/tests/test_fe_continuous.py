@@ -561,7 +561,8 @@ def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
   assert fe._input_hash(feeds, original=True) != expected
 
 
-@pytest.mark.parametrize('fault', ['none', 'hidden', 'readback', 'history', 'restart', 'damaged', 'last', 'early', 'watchdog'])
+@pytest.mark.parametrize('fault', ['none', 'hidden', 'readback', 'history', 'restart', 'damaged', 'last', 'early', 'watchdog',
+                                   'mutate', 'swap_counter', 'request_time'])
 def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
   # One full-length run. Shorten fault injection only, without changing the per-frame period.
@@ -586,6 +587,10 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
+    if fault == 'mutate' and calls == 148:
+      feeds['features_buffer'].view(np.uint16).flat[-1] ^= 1
+    if fault == 'swap_counter' and calls == 148:
+      run.io_readbacks = lambda: -1
     if fault == 'early' and calls == 148:
       now += fe.PERIOD_NS
     before_launch()
@@ -611,6 +616,9 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
       now += 48_000_000
 
   def request(self, image, state, reset, call):
+    nonlocal now
+    if fault == 'request_time' and calls == 148:
+      now += fe.PERIOD_NS
     assert reset == (calls == 0)
     assert state[12] == calls % 251
     if fault == 'history' and calls == 148:
@@ -626,7 +634,8 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait,
                                   deadline_ns=frames * fe.PERIOD_NS - int(fault == 'watchdog'))
 
-  errors = {'damaged': ('reference', 0), 'history': ('packed state', 148), 'readback': ('readback', 149),
+  errors = {'mutate': ('read-only', 148), 'swap_counter': ('readback', 149),
+            'damaged': ('reference', 0), 'history': ('packed state', 148), 'readback': ('readback', 149),
             'restart': ('history', 149), 'watchdog': ('watchdog', 0)}
   if fault in errors:
     reason, stop = errors[fault]
@@ -645,6 +654,10 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     assert now == 450_002_000_000 and result['max_work_ns'] == 2_000_000
   elif fault == 'hidden':
     assert calls == result['outputs']['first_difference'] == 149 and result['outputs']['hidden_differences'] == 1
+  elif fault == 'request_time':
+    assert calls == 148 and result['timing_failure_frame'] == 149
+    assert result['dispatch_offset_ns'] == 0 and result['hash_start_offset_ns'] == fe.PERIOD_NS
+    assert 'hash_offset_ns' not in result
   elif fault == 'early':
     assert calls == 148 and result['timing_failure_frame'] == 149
   elif fault == 'last':

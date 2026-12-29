@@ -10,7 +10,7 @@ np = pytest.importorskip('numpy')
 MS = 1_000_000
 
 
-def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None, runtime=12 * MS):
+def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None, runtime=12 * MS, terminal=0):
   now = completed = 0
   feeds = {'img': np.zeros(1, np.float16)}
   output = np.zeros((1, 2576), np.float16)
@@ -56,7 +56,15 @@ def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0,
       now += check
 
   # A missed readback followed by a double increment (or vice versa) has the correct final total.
-  run.io_readbacks = lambda: 444 + completed + (skipped if completed == at else 0)
+  reads = 0
+  def counter():
+    nonlocal reads, now
+    reads += 1
+    if reads == fe.PACED_FRAMES + 2:
+      now += terminal
+    return 444 + completed + (skipped if completed == at else 0)
+
+  run.io_readbacks = counter
   run.targeted_reset = True
   monkeypatch.setattr(fe, '_sequence', sequence)
   monkeypatch.setattr(fe, '_input_hash', timed_hash)
@@ -118,3 +126,16 @@ def test_terminal_counter_is_still_checked_after_comparison(monkeypatch):
   with pytest.raises(ValueError, match='readback.*3'):
     play(monkeypatch, 3, check=38 * MS)
   assert reads == 4
+
+
+@pytest.mark.parametrize('delay', [38 * MS - 1, 38 * MS])
+def test_last_readback_must_fit_last_slot(monkeypatch, delay):
+  # No extra slot for the final counter audit. The other work is 12 ms.
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 150)
+  report = play(monkeypatch, 150, terminal=delay)
+  assert report['max_work_ns'] == 12 * MS + delay
+  assert fe.paced_passed(report) == (delay < 38 * MS)
+  if report['late']:
+    assert report['timing_failure_frame'] == 150
+    assert report['finished_offset_ns'] == 12 * MS
+    assert report['end_offset_ns'] == 50 * MS

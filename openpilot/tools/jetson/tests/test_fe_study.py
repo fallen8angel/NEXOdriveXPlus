@@ -110,6 +110,31 @@ def proof():
               trials=[row], cpu_replay=cpu, heap={name: dict(mark) for name in ('export', 'reference', 'cpu', 'handoff')})
 
 
+@pytest.mark.parametrize('terminal', [False, True], ids=['worker', 'terminal'])
+@pytest.mark.parametrize(('stage', 'changes'), [
+  ('engine_sync_ms', dict(p95=19.)),
+  ('engine_sync_ms', dict(maximum=45.)),
+  ('input_setup_ms', dict(maximum=45.)),
+  ('readback_check_ms', dict(maximum=45.)),
+  ('backend_call_ms', dict(p95=0., maximum=0.)),
+  ('engine_sync_ms', dict(p95=0., maximum=0.)),
+])
+def test_gpu_stages_must_fit_backend_call(terminal, stage, changes):
+  # The same 148 backend calls have p95 18 ms and max 43 ms. A longer
+  # outer call cannot cover impossible inner timings or a stalled clock.
+  data = proof()
+  if terminal:
+    reply = study.verdict(data)
+    cli.validate_replay(reply)
+    reply['gpu_' + stage].update(changes)
+    with pytest.raises(cli.Stop):
+      cli.validate_replay(reply)
+  else:
+    data['trials'][0]['gpu_replay'][stage].update(changes)
+    result = study.verdict(data)
+    assert result['gpu_bit_exact'] and not result['synthetic_passed'] and result['reason'] == 'GPU_TIMING'
+
+
 @pytest.mark.parametrize('key', ['run_id', 'machine', 'interface_sha256', 'inputs_sha256', 'intra_op_threads'])
 def test_matching_outputs_with_unrelated_cpu_history_are_rejected(key):
   result = proof()
@@ -361,14 +386,14 @@ def test_incomplete_response_or_run_flag_is_not_a_pass(capsys):
   assert 'secret' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout'])
+@pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse'])
 def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   stage = []
   observed = []
   now = 3_000_000_000
   def current(*_):
     observed.append(True)
-    return loss == 'none' or (loss == 'after' and len(observed) == 1)
+    return loss in ('none', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse') or (loss == 'after' and len(observed) == 1)
   def child(*, target, args):
     nonlocal now
     assert target is study.worker
@@ -387,6 +412,13 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
     (stage[0]/'experiment.plan').write_bytes(b'private')
     return dict(guard_passed=True, minimum_available_bytes=3 << 30)
   monkeypatch.setattr(study, 'still_current', current)
+  original = study.tempfile.TemporaryDirectory
+  class Scratch(original):
+    def cleanup(self):
+      nonlocal now
+      super().cleanup()
+      now += {'cleanup_timeout': 960_000_000_000, 'cleanup_near': 959_999_999_999, 'teardown_reverse': -1}.get(loss, 0)
+  monkeypatch.setattr(study.tempfile, 'TemporaryDirectory', Scratch)
   monkeypatch.setattr(study, 'time', SimpleNamespace(monotonic=lambda: now / 1e9, monotonic_ns=lambda: now))
   monkeypatch.setattr(study, 'reverse', lambda *args: 22)
   monkeypatch.setattr(study, 'check_runtime', lambda *_: None)
@@ -395,10 +427,11 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   monkeypatch.setattr(study, 'multiprocessing', SimpleNamespace(get_context=lambda _: SimpleNamespace(Process=child)))
   monkeypatch.setattr(supervisor, 'supervise', monitor)
   args = (tmp_path, tmp_path, b'{}', tmp_path, None, supervisor)
-  if loss == 'none':
+  if loss in ('none', 'cleanup_near'):
     report = study.supervise(*args)
+    assert report['watchdog_elapsed_ns'] == (0 if loss == 'none' else 959_999_999_999)
     assert report['synthetic_passed'] and report['min_ram_mib'] == 3072
-  elif loss == 'timeout':
+  elif loss in ('timeout', 'cleanup_timeout', 'teardown_reverse'):
     with pytest.raises(TimeoutError, match='watchdog'):
       study.supervise(*args)
   else:
@@ -640,3 +673,19 @@ def test_no_gpu_evidence_without_cpu_jetlink_history(key, bad):
   result['cpu_replay'][key] = bad
   report = study.verdict(result)
   assert not report['synthetic_passed'] and not report['cpu_passed'] and not report['gpu_bit_exact']
+
+
+def test_worker_stage_costs_do_not_overlap_or_override_the_watchdog():
+  data = proof()
+  row = data['trials'][0]
+  start = 10**12
+  row['fe_deadline_ns'] = start + 960 * 10**9
+  offsets = dict(build=61, load=151, warm=152, benchmark=155, replay=157, paced=177, cleanup=628, closed=630)
+  row['fe_stage_ns'] = {k: start + v * 10**9 for k, v in offsets.items()}
+  phases = study.verdict(data)['phase_elapsed_ns']
+  assert phases == {k: v * 10**9 for k, v in
+                    dict(prepare=61, build=90, load=1, warm=3, benchmark=2, replay=20, paced=451, cleanup=2).items()}
+  assert sum(phases.values()) == 630 * 10**9
+  for bad in ({'load': start}, {'load': False}, {'secret': start}, {'closed': row['fe_deadline_ns']}):
+    invalid = dict(data, trials=[dict(row, fe_stage_ns={**row['fe_stage_ns'], **bad})])
+    assert 'phase_elapsed_ns' not in study.verdict(invalid)

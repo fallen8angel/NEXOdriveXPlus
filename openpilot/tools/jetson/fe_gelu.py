@@ -758,6 +758,27 @@ def pinned_replay(engine, *, verify_buffers=None):
   return run, verify
 
 
+def _readonly_feeds(feeds):
+  """Give the executor no writable handle to the already fingerprinted queue."""
+  from types import MappingProxyType
+  import numpy as np
+  return MappingProxyType({name: np.asarray(memoryview(value).toreadonly()) for name, value in feeds.items()})
+
+
+def _readback_counter(run):
+  # Keep the audit tied to the original runner throughout the replay.
+  counter = getattr(run, 'io_readbacks', None)
+  if counter is None:
+    return None
+
+  def read():
+    if getattr(run, 'io_readbacks', None) != counter:
+      raise ValueError('FE readback source changed')
+    return counter()
+
+  return read
+
+
 def _readback_delta(readbacks, before, calls):
   current = readbacks()
   if type(current) is not int or current != before + calls:
@@ -769,16 +790,19 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
   import numpy as np
   run = replay if replay is not None else pinned_replay(engine)[0]
   timings = []
-  before = run.io_readbacks()
+  readbacks = _readback_counter(run)
+  if readbacks is None:
+    raise ValueError('Missing FE readback source')
+  before = readbacks()
   if type(before) is not int or before < 0:
     raise ValueError('Invalid FE initial readback count')
   calls = 0
 
   def audited(feeds, **options):
     nonlocal calls
-    output = run(feeds, **options)
+    output = run(_readonly_feeds(feeds), **options)
     calls += 1
-    _readback_delta(run.io_readbacks, before, calls)
+    _readback_delta(readbacks, before, calls)
     return output
 
   def measured(feeds):
@@ -801,7 +825,7 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
       record(report, group, audited(feeds, raw=raw, expected=expected), actual)
 
   report = compare(baseline, measured, audit=audit, timings=timings, jetlink=jetlink)
-  report['io_readbacks'] = _readback_delta(run.io_readbacks, before, calls)
+  report['io_readbacks'] = _readback_delta(readbacks, before, calls)
   for name, samples in zip(('input_setup_ms', 'engine_sync_ms', 'readback_check_ms'),
                            np.diff(np.asarray(timings, dtype=np.int64), axis=1).T / 1e6, strict=True):
     report[name] = dict(samples=len(samples), maximum=float(samples.max()), p95=float(np.percentile(samples, 95)))
@@ -811,8 +835,8 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
 
 PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
-TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'dispatch_offset_ns', 'hash_offset_ns',
-                       'launch_offset_ns', 'returned_offset_ns', 'end_offset_ns')
+TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'dispatch_offset_ns',
+                       'hash_start_offset_ns', 'hash_offset_ns', 'launch_offset_ns', 'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
 
 
 def panel_sample(path=Path('/dev/shm/nexo-jetson/hud-status.json')):
@@ -956,18 +980,25 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot)
       raise Finished
-    launched = hashed = finished = None
+    hash_start = launched = hashed = finished = None
 
     def execute(feeds):
-      nonlocal hashed, launched, finished
+      nonlocal hash_start, hashed, launched, finished
+      # Jetlink validates and queues the request before reaching this point.
+      # Do not pay for hashing either camera if the request itself expired.
+      hash_start = tick() if stimulus is not None else dispatched
+      if not dispatched <= hash_start < deadline:
+        result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
+                      dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot)
+        raise Finished
       if hashed is not None or _input_hash(feeds) != wanted:
         raise ValueError('FE paced input history changed')
       # Hashing the two images can consume the rest of a slot. Never start
       # another inference once the deadline has passed, even with valid bits.
       hashed = tick()
-      if hashed < dispatched or hashed >= deadline:
+      if hashed < hash_start or hashed >= deadline:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
-                      dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot)
+                      dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
         raise Finished
 
       def before_launch():
@@ -979,11 +1010,12 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         launched = tick()
         if not hashed <= launched < deadline:
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
-                        dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot, launch_offset_ns=launched - slot)
+                        dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
+                        launch_offset_ns=launched - slot)
           raise Finished
 
       if targeted_reset:
-        actual = run(feeds, expected=data, before_launch=before_launch)
+        actual = run(_readonly_feeds(feeds), expected=data, before_launch=before_launch)
         if launched is None:
           raise ValueError('FE replay omitted the engine launch check')
       else:
@@ -1007,6 +1039,10 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     # Bind the complete reference history once, inside the existing deadline.
     if count < history_size:
       digest.update(data)
+    # A terminal check after the timestamp would give frame 9,001 a
+    # longer budget than its predecessors. Check interrupted runs below.
+    if count + 1 == PACED_FRAMES and readbacks is not None:
+      result['io_readbacks'] = _readback_delta(readbacks, before, count + 1)
     end = tick()
     count += 1
     result['max_slot_ns'] = max(result['max_slot_ns'], end - slot)
@@ -1018,8 +1054,8 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     if not (finished is not None and dispatched < end < deadline
             and (hashed if launched is None else launched) < finished <= returned <= end):
       result.update(late=1, timing_failure_frame=count, early_setup_ns=early, ready_offset_ns=now - slot,
-                    dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot,
-                    returned_offset_ns=returned - slot, end_offset_ns=end - slot)
+                    dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
+                    finished_offset_ns=finished - slot, returned_offset_ns=returned - slot, end_offset_ns=end - slot)
       if launched is not None:
         result['launch_offset_ns'] = launched - slot
     if count == PACED_FRAMES or result['late'] or result['outputs']['different_values']:
@@ -1028,7 +1064,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
 
   # Only the pinned GPU runner can supply the device audit count. A plain
   # CPU callable can exercise the schedule but cannot prove GPU execution.
-  readbacks = getattr(run, 'io_readbacks', None)
+  readbacks = _readback_counter(run)
   targeted_reset = getattr(run, 'targeted_reset', False) is True
   before = readbacks() if readbacks is not None else 0
   if type(before) is not int or before < 0:
@@ -1041,7 +1077,8 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     pass
   if link is not None:
     result.update(jetlink_frames=link.completed, jetlink_resets=link.resets)
-  result['io_readbacks'] = _readback_delta(readbacks, before, count) if readbacks is not None else 0
+  if 'io_readbacks' not in result:
+    result['io_readbacks'] = _readback_delta(readbacks, before, count) if readbacks is not None else 0
   if count == PACED_FRAMES and panel:
     result['panel'] = panel_overlap(panel, start, previous)
   return result, digest.hexdigest() if count == PACED_FRAMES else None
@@ -1139,8 +1176,10 @@ def accepted(report, require_timing=False, *, require_gpu=False):
   for name in ('candidate_call_ms', 'input_hash_ms', 'backend_call_ms', 'output_check_ms',
                'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
     part = report.get(name)
+    outer = report['backend_call_ms'] if name in ('input_setup_ms', 'engine_sync_ms', 'readback_check_ms') else clock
     if (not isinstance(part, dict) or type(part.get('samples')) is not int or part['samples'] != 8 + FRAMES
-        or any(type(part.get(k)) not in (int, float) or not 0 <= part[k] <= clock[k] for k in ('p95', 'maximum'))
+        or any(type(part.get(k)) not in (int, float) or not 0 <= part[k] <= outer[k] for k in ('p95', 'maximum'))
+        or (name in ('backend_call_ms', 'engine_sync_ms') and part['p95'] <= 0)
         or part['p95'] > part['maximum']):
       return False
   if 'jetlink_frames' in report:

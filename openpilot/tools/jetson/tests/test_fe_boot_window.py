@@ -156,3 +156,62 @@ def test_service_first_seen_at_end_of_boot_drop(field, tmp_path, capsys):
 @pytest.mark.parametrize('before', [dict(hud_anon_kb=False), dict(hud_total_rss_kb=0)])
 def test_service_does_not_compare_invalid_or_different_accounting(before):
   assert not check.service_pairs([before, dict(hud_anon_kb=2048)], show_final=True)
+
+
+@pytest.mark.parametrize('fault', ['sample', 'optional', 'publish', 'none'])
+@pytest.mark.parametrize('drops', [True, False])
+def test_failed_collection_breaks_ram_and_hud_continuity(monkeypatch, tmp_path, fault, drops):
+  from openpilot.tools.jetson.hud_memory import boot_crossing
+  # The 5 s monitor must not accidentally join the endpoints 10 s apart.
+  # A failed write is different: the observer still holds a valid middle row.
+  now = [29.515]
+  attempts, reports = [], []
+  monitor = history.PerformanceHistoryMonitor()
+  monitor.stop = SimpleNamespace(is_set=lambda: len(attempts) >= 3, wait=lambda s: now.__setitem__(0, now[0]+s))
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: now[0], time=lambda: 1000))
+  monkeypatch.setattr(history, 'boot_point', lambda: None)
+  monkeypatch.setattr(manage, 'services', dict)
+  monkeypatch.setattr(manage, 'root_for', lambda _: None)
+  monkeypatch.setattr(manage, 'time', history.time)
+
+  def full_sample(*args, **kwargs):
+    now[0] += .25
+    attempts.append(now[0])
+    if fault == 'sample' and len(attempts) == 2:
+      raise OSError
+    ram = 6552 if drops and len(attempts) == 3 else 6852.7
+    return dict(performance=dict(sample_monotonic=now[0], memory=dict(memavailable_kb=round(ram*1024)),
+                                 hud_pipeline=dict(panel_gap_count=len(attempts), encoder_expired_count=len(attempts)),
+                                 hud_trace_age_s=.1))
+
+  def charges():
+    if fault == 'optional' and len(attempts) == 2:
+      raise OSError
+    return {}
+
+  def publish(_, data):
+    if fault == 'publish' and len(attempts) == 2:
+      raise OSError
+    reports.append(data)
+
+  monkeypatch.setattr(manage, 'performance_sample', full_sample)
+  monkeypatch.setattr(history, 'service_counters', charges)
+  monkeypatch.setattr(history, 'atomic_json', publish)
+  monitor.run()
+  path = tmp_path/'history'
+  path.write_text(json.dumps(reports[-1]))
+  response = manage.read_performance_history(path)
+  rows = response['history']['samples']
+  info = check.history_summary(response, .1)
+  assert info['available_mib'] == (6552 if drops else 6852)
+  if fault == 'sample':
+    assert info['crossing'] is None and boot_crossing(rows, now[0]) is None
+    assert info['longest'] == 1 and info['valid'] == 2
+    assert info['gaps'] is info['expired'] is rows[-1]['panel_gap_delta'] is None
+    assert reports[-1]['correlation']['gap_samples'] == 0
+    assert list(rows[1]) == ['jetson_mono_s']
+  else:
+    assert bool(info['crossing']) is drops
+    assert info['longest'] == (2 if drops else 3) and info['valid'] == 3
+    assert info['gaps'] == info['expired'] == (2, 10.)
+    assert reports[-1]['correlation']['gap_samples'] == 2

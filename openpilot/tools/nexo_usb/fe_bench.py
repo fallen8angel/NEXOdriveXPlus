@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'd01dbe7c4ebb1ade45f05e90a3be9cc3fafc04abc7c03f58166150f498966063'
+PAYLOAD_SHA = '47358cb0d5731bca57482b9770c45fdd7e976a7b8b589f886d9745c71672e7fe'
 
 
 class Stop(RuntimeError):
@@ -627,8 +627,10 @@ def validate_replay(reply):
   for name in ('candidate_call_ms', 'input_hash_ms', 'backend_call_ms', 'output_check_ms',
                'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
     part = reply.get('gpu_' + name)
+    outer = reply['gpu_backend_call_ms'] if name in ('input_setup_ms', 'engine_sync_ms', 'readback_check_ms') else clock
     if (not isinstance(part, dict) or type(part.get('samples')) is not int or part['samples'] != 148
-        or any(type(part.get(k)) not in (int, float) or not 0 <= part[k] <= clock[k] for k in ('p95', 'maximum'))
+        or any(type(part.get(k)) not in (int, float) or not 0 <= part[k] <= outer[k] for k in ('p95', 'maximum'))
+        or (name in ('backend_call_ms', 'engine_sync_ms') and part['p95'] <= 0)
         or part['p95'] > part['maximum']):
       raise Stop('GPU 합성 148개 시간 증거가 불완전합니다. ' + name)
   link = reply.get('gpu_jetlink_ms')
@@ -653,7 +655,8 @@ def validate_paced(reply):
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'dispatch_offset_ns',
-                                     'hash_offset_ns', 'launch_offset_ns', 'returned_offset_ns', 'end_offset_ns'))
+                                     'hash_start_offset_ns', 'hash_offset_ns', 'launch_offset_ns', 'finished_offset_ns',
+                                     'returned_offset_ns', 'end_offset_ns'))
       or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
       or type(metrics.get('max_work_ns')) is not int or not metrics['max_slot_ns'] <= metrics['max_work_ns'] < 50_000_000
       or type(metrics.get('max_gap_ns')) is not int or metrics['max_gap_ns'] >= 50_000_000 + metrics['max_slot_ns']
@@ -734,6 +737,16 @@ def summarize(reply, run, *, paced=False):
                          ('parser', '파서 메모리 반환 전'), ('plan', '플랜 저장 전')):
         if type(build_marks.get(key)) is int:
           print(stage, '여유 RAM', build_marks[key], 'MiB')
+    total, costs = reply.get('watchdog_elapsed_ns'), reply.get('phase_elapsed_ns')
+    if type(total) is int and 0 <= total < 960_000_000_000:
+      print(f'임시 저장소 정리까지 감시 경과 {total / 1e9:.3f}초 · 한도 960초')
+      stages = (('prepare', '준비'), ('build', '빌드·저장'), ('load', '로드·입력 준비'), ('warm', '예열'),
+                ('benchmark', '반복 검사'), ('replay', '148회 비교'), ('paced', '장시간 재생'), ('cleanup', '엔진 정리'))
+      if (isinstance(costs, dict) and all(type(n) is int and 0 <= n <= total for n in costs.values())
+          and sum(costs.values()) <= total):
+        for key, title in stages:
+          if key in costs:
+            print(f'{title} 구간 {costs[key] / 1e9:.3f}초')
     if type(reply.get('build_min_mib')) is int:
       print('빌드 중 최소 여유 RAM', reply['build_min_mib'], 'MiB')
     elif type(reply.get('sampled_build_min_mib')) is int:
@@ -797,9 +810,10 @@ def summarize(reply, run, *, paced=False):
           setup = metrics.get('early_setup_ns')
           if type(setup) is int and 0 <= setup < 1 << 63:
             print('예정 시각 전 입력 준비 소요', f'{setup / 1e6:.6f}ms')
-          for key, title in (('ready_offset_ns', '입력 준비 후'), ('dispatch_offset_ns', '입력 지문 확인 전'),
+          for key, title in (('ready_offset_ns', '입력 준비 후'), ('dispatch_offset_ns', '요청 시작'),
+                             ('hash_start_offset_ns', '입력 지문 확인 전'),
                              ('hash_offset_ns', '입력 지문 확인 후'), ('launch_offset_ns', '엔진 호출 직전'),
-                             ('returned_offset_ns', '추론과 역전송 검사 후'),
+                             ('finished_offset_ns', '추론과 역전송 검사 후'), ('returned_offset_ns', '응답 확인 후'),
                              ('end_offset_ns', '출력 비교 후')):
             delta = metrics.get(key)
             if type(delta) is int and abs(delta) < 1 << 63:

@@ -265,6 +265,13 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   row, output = experiments.run_trial(trial, tmp_path/'stage', 2, builder=builder, engine_type=load,
                                       trt=trt, workspace=256 << 20, fe_reference=[object()])
   assert output is None and row['state'] == 'failed' and row['vehicle_approved'] is False
+  stamps = row['fe_stage_ns']
+  assert list(stamps)[0] == 'build' and list(stamps)[-2:] == ['cleanup', 'closed']
+  assert sorted(stamps.values()) == list(stamps.values())
+  assert ('load' in stamps) == (row['failed_phase'] != 'building')
+  assert ('warm' in stamps) == ('warm' in calls)
+  assert ('benchmark' in stamps) == ('run' in calls)
+  assert not set(stamps).intersection(('replay', 'paced'))
   assert guards_at_close == ([False] if row.get('fe_bindings_verified') else [])
   if fault in ('low_before', 'low_during', 'low_after', 'missed_read'):
     assert row['failed_phase'] == ('building' if fault == 'low_before' else 'loading')

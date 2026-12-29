@@ -324,3 +324,61 @@ def test_retained_wrapper_releases_native_owners_after_stream_teardown(runtime, 
   else:
     with pytest.raises(RuntimeError, match='CUDA resource cleanup failed'):
       recovery.verify_cleanup(engine)
+
+
+@pytest.mark.parametrize('failed_registration', range(1, 7))
+def test_out_of_memory_registering_cleanup_cannot_orphan_cuda(runtime, monkeypatch, failed_registration):
+  # Stream, GPU/host storage for each tensor, then the executable graph.
+  registered = 0
+
+  class Stack(recovery.ExitStack):
+    def callback(self, *args, **kwargs):
+      nonlocal registered
+      registered += 1
+      if registered == failed_registration:
+        raise MemoryError('injected cleanup registration')
+      return super().callback(*args, **kwargs)
+
+  monkeypatch.setattr(recovery, 'ExitStack', Stack)
+  with pytest.raises(MemoryError, match='cleanup registration'):
+    engine = runtime.checked(runtime.plan)
+    try:
+      engine.capture_graph()
+    finally:
+      engine.close()
+  assert not runtime.live
+  assert runtime.events.count('malloc') == runtime.events.count('free')
+  assert runtime.events.count('host_alloc') == runtime.events.count('host_free')
+
+
+@pytest.mark.parametrize('stage', ('capture', 'sync'))
+def test_interrupt_propagates_after_cuda_cleanup(runtime, monkeypatch, stage):
+  engine = runtime.checked(runtime.plan)
+
+  def abort(*args):
+    raise KeyboardInterrupt('injected cancellation')
+
+  if stage == 'capture':
+    monkeypatch.setattr(engine, '_enqueue', abort)
+    with pytest.raises(KeyboardInterrupt, match='injected cancellation'):
+      engine.capture_graph()
+    engine.close()
+    assert runtime.events.count('end') == runtime.events.count('graph_destroy') == 1
+    assert runtime.events.index('end') < runtime.events.index('sync')
+  else:
+    assert engine.capture_graph()
+    cuda = runtime.vendor.cudart
+    sync = cuda.stream_sync
+
+    def interrupted_wait(stream):
+      monkeypatch.setattr(cuda, 'stream_sync', sync)
+      abort()
+
+    monkeypatch.setattr(cuda, 'stream_sync', interrupted_wait)
+    with pytest.raises(KeyboardInterrupt, match='injected cancellation'):
+      engine.close()
+    assert runtime.events.index('sync') < runtime.events.index('exec_destroy') < runtime.events.index('host_free')
+  assert not runtime.state['capturing'] and not runtime.live
+  assert engine.context is engine.engine is engine.runtime is None
+  engine.close()
+  assert runtime.events.count('stream_destroy') == 1

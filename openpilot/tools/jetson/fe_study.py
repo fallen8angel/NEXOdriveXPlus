@@ -129,6 +129,26 @@ def worker(parent, release, stage, paced=False, sidecar=False, deadline_ns=None)
                             fe_deadline_ns=deadline_ns)
 
 
+def _phase_costs(row):
+  """Only release durations of consecutive, observed phases on the supervisor clock."""
+  names = ('build', 'load', 'warm', 'benchmark', 'replay', 'paced')
+  marks, deadline = row.get('fe_stage_ns'), row.get('fe_deadline_ns')
+  if type(deadline) is not int or not isinstance(marks, dict) or not 3 <= len(marks) <= len(names) + 2:
+    return None
+  keys = (*names[:len(marks) - 2], 'cleanup', 'closed')
+  if set(marks) != set(keys):
+    return None
+  previous = deadline - WATCHDOG_S * 10**9
+  elapsed = {}
+  for phase, key in zip(('prepare', *keys[:-1]), keys, strict=True):
+    current = marks[key]
+    if type(current) is not int or not 0 <= previous <= current < deadline:
+      return None
+    elapsed[phase] = current - previous
+    previous = current
+  return elapsed
+
+
 def verdict(result, *, paced=False):
   """Validate the complete experiment again before reporting any parity."""
   from openpilot.tools.jetson.engine_experiments import fe_build_minimum, fe_cpu_reserved, fe_heap_reserved, fe_load_minimum
@@ -226,6 +246,9 @@ def verdict(result, *, paced=False):
   answer = dict(synthetic_passed=checked, cpu_passed=cpu_ok, trt_version_verified=result.get('trt_version') == '10.3.0',
                 fe_runtime_verified=runtime_ok)
   answer.update(same_outputs=same, same_inputs=same_inputs, memory_profile_verified=bounded, heap=memory, gpu_bit_exact=exact)
+  phases = _phase_costs(row)
+  if phases is not None:
+    answer['phase_elapsed_ns'] = phases
   if type(row.get('parser_cache_advised')) is bool:
     answer['parser_cache_advised'] = row['parser_cache_advised']
   peak = result.get('cpu_peak_kib')
@@ -375,7 +398,8 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
   with tempfile.TemporaryDirectory(prefix='nexo-fe-private-', dir=cache) as scratch:
     stage = Path(scratch)
     # Preparation, both replays and teardown share one deadline. Never restart the clock at the build.
-    deadline_ns = time.monotonic_ns() + WATCHDOG_S * 10**9
+    started_ns = time.monotonic_ns()
+    deadline_ns = started_ns + WATCHDOG_S * 10**9
     child = multiprocessing.get_context('fork').Process(target=worker, args=(os.getpid(), release, stage, paced, sidecar, deadline_ns))
     try:
       stats = supervisor.supervise(child, check, supervisor.available, disk, MODEL_SHA, fe_gelu.TRIAL, timeout=WATCHDOG_S)
@@ -394,7 +418,13 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
         result['reason'] = 'ORT_OR_CPU_PREPARATION'
       require(not result['synthetic_passed'] or result['ort_sidecar_loaded'], 'ORT_LOAD_UNVERIFIED')
     result['min_ram_mib'] = stats['minimum_available_bytes'] >> 20
-    return result
+  # The final link/runtime checks and removal of the temporary engine
+  # happen after the last child health poll. Never report a late success.
+  closed_ns = time.monotonic_ns()
+  if not started_ns <= closed_ns < deadline_ns:
+    raise TimeoutError('FE watchdog expired during final validation or cleanup')
+  result['watchdog_elapsed_ns'] = closed_ns - started_ns
+  return result
 
 
 def host_boot(path=Path('/usr/lib/systemd/system-generators/nexo-fe-boot'), socket_path=Path('/run/nexo-fe-ai3.sock')):

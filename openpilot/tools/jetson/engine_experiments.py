@@ -519,6 +519,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                      verbose_log=True, strict_fp32=trial.get('strict_fp32', False), summary=summary)
   engine, outputs = None, None
   started = time.monotonic()
+  # Diagnostic boundaries only. The supervisor owns the absolute deadline.
+  if summary is not None:
+    stamps = row['fe_stage_ns'] = {'build': time.monotonic_ns()}
   try:
     resources = nullcontext()
     trial_workspace = workspace // 2 if trial.get('halve_workspace') else workspace
@@ -588,6 +591,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       raise ValueError('Stored bytes differ from serialized FE plan')
     row.update(plan_sha256=plan_sha256, state='loading')
     if trial['name'] == fe_gelu.TRIAL:
+      stamps['load'] = time.monotonic_ns()
       minimum = fe_build_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE build reserve below 2 GiB or unknown')
@@ -676,10 +680,12 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     repeats = 0
     if trial['name'] == fe_gelu.TRIAL:
       _inference_boundary(row, 'warm_entry')
+      stamps['warm'] = time.monotonic_ns()
       row['warm_mode'] = fe_gelu.checked_warm(engine, feeds, verify=verify_buffers)
       _inference_boundary(row, 'warm')
       verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
       row['fe_warm_verified'] = True
+      stamps['benchmark'] = time.monotonic_ns()
       # All benchmark calls use exactly the same stimulus as the checked warm run.
       # Retain 5,152 bytes, never a view reused by the next asynchronous transfer.
       host, graph = engine.outputs['outputs'].host, engine.graph_exec
@@ -732,6 +738,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       if fe_reference is None or digest(trial['source']) != MODEL_SHA:
         raise ValueError('Original FE reference missing or changed before GPU replay')
       row.update(state='fe_replay', reference_scope='original FE ONNX CPU, independent synthetic histories')
+      stamps['replay'] = time.monotonic_ns()
       gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay, jetlink=True)
       _inference_boundary(row, 'replay')
       gpu['replay_sha256'] = fe_gelu.paced_binding(gpu['reference'], gpu['reference_outputs_sha256'], row['plan_sha256'])
@@ -741,6 +748,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('FE GPU replay differs from original CPU or missed the 50 ms call budget')
       if trial.get('paced') is True:
         row['state'] = 'fe_paced'
+        stamps['paced'] = time.monotonic_ns()
         row['paced'] = fe_gelu.paced_replay(fe_reference, replay, plan_sha256=row['plan_sha256'], observe=fe_gelu.panel_sample,
                                            jetlink=True, clock=_fe_paced_clock(row))
         _inference_boundary(row, 'paced')
@@ -782,6 +790,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   except Exception as error:
     row.update(failed_phase=row['state'], state='failed', error=f'{type(error).__name__}: {error}'[:1600])
   finally:
+    # Defer updating the report until CUDA allocations have been released.
+    cleanup_start = time.monotonic_ns() if summary is not None else None
     if engine is not None:
       try:
         # FE validation closures retain the execution context and registered
@@ -791,6 +801,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         verify_cleanup(engine)
       except Exception as error:
         row.update(state='failed', cleanup_error=str(error)[:600])
+    if summary is not None:
+      stamps.update(cleanup=cleanup_start, closed=time.monotonic_ns())
     row['memory_after'] = memory_snapshot()
     row.setdefault('build_memory', locals().get('low_water', {}))
     diagnostic = plan.with_suffix('.build.json')

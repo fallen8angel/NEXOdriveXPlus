@@ -46,6 +46,17 @@ def _release(errors, function, value):
     errors.append(f"{getattr(function, '__name__', 'release')}: {type(error).__name__}")
 
 
+def _own(cleanup, errors, release, value):
+  # ExitStack creates a callback wrapper and may run out of memory before
+  # it can track the new CUDA allocation. Older entries still unwind normally.
+  try:
+    cleanup.callback(_release, errors, release, value)
+  except MemoryError:
+    _release(errors, release, value)
+    raise
+  return value
+
+
 def verify_cleanup(engine):
   if getattr(engine, 'cleanup_errors', None):
     raise RuntimeError('CUDA resource cleanup failed: ' + ', '.join(engine.cleanup_errors))
@@ -203,8 +214,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       # Register each allocation immediately, including a device allocation
       # whose matching pinned-host allocation may fail next.
       with ExitStack() as cleanup:
-        self.stream = cuda.stream_create()
-        cleanup.callback(_release, self.cleanup_errors, cuda.stream_destroy, self.stream)
+        self.stream = _own(cleanup, self.cleanup_errors, cuda.stream_destroy, cuda.stream_create())
         names = layout if fe_spec is not None else (self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors))
         for name in names:
           shape = layout[name] if fe_spec is not None else tuple(self.engine.get_tensor_shape(name))
@@ -215,13 +225,11 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           if fe_spec is not None:
             _reserve_fe_load(pending)
             pending -= size
-          device_ptr = cuda.malloc(size)
-          cleanup.callback(_release, self.cleanup_errors, cuda.free, device_ptr)
+          device_ptr = _own(cleanup, self.cleanup_errors, cuda.free, cuda.malloc(size))
           if fe_spec is not None:
             _reserve_fe_load(pending)
             pending -= size
-          host_ptr = cuda.host_alloc(size)
-          cleanup.callback(_release, self.cleanup_errors, cuda.host_free, host_ptr)
+          host_ptr = _own(cleanup, self.cleanup_errors, cuda.host_free, cuda.host_alloc(size))
           self.bindings[name] = vendor.Binding(name, shape, dtype, size, int(device_ptr), int(host_ptr),
             vendor._np_from_ptr(int(host_ptr), shape, dtype), self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT)
           if self.context.set_tensor_address(name, int(device_ptr)) is False:
@@ -233,8 +241,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           if pending != features.nbytes:
             raise ValueError('Unexpected FE reset mask size')
           _reserve_fe_load(pending)
-          address = int(cuda.host_alloc(pending))
-          cleanup.callback(_release, self.cleanup_errors, cuda.host_free, address)
+          address = int(_own(cleanup, self.cleanup_errors, cuda.host_free, cuda.host_alloc(pending)))
           self._fe_reset_ptr = address
           self.fe_reset_mask = vendor._np_from_ptr(address, features.shape, np.uint16)
         self.last_gpu_us = 0
@@ -253,18 +260,20 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         self._enqueue()
         capturing = False  # EndCapture also ends an invalidated capture.
         graph = cuda.stream_end_capture(self.stream)
-        self.graph_exec = cuda.graph_instantiate(graph)
-        self._cleanup.callback(_release, self.cleanup_errors, graph_exec_destroy, self.graph_exec)
+        self.graph_exec = _own(self._cleanup, self.cleanup_errors, graph_exec_destroy, cuda.graph_instantiate(graph))
         return True
+      except MemoryError:
+        raise
       except Exception:
+        self.graph_exec = None
+        return False  # Subsequent real synchronized inference must still pass.
+      finally:
+        # An interrupted enqueue must also end capture before close synchronizes.
         if capturing:
           try:
             graph = cuda.stream_end_capture(self.stream)
           except Exception:
             pass
-        self.graph_exec = None
-        return False  # Subsequent real synchronized inference must still pass.
-      finally:
         if graph is not None:
           _release(self.cleanup_errors, graph_destroy, graph)
 
@@ -281,20 +290,27 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
     def close(self):
       # Capture/inference failures can leave work in flight. Finish it before
       # freeing buffers, then release graph ownership before its allocations.
-      if self._owned_stream is not None:
-        _release(self.cleanup_errors, cuda.stream_sync, self._owned_stream)
-        self._owned_stream = None
-      self._cleanup.close()  # Graph, buffers, then stream in reverse acquisition order.
-      self.graph_exec = self.stream = None
-      self._fe_reset_ptr = self.fe_reset_mask = None
-      self.bindings.clear()
-      self.inputs.clear()
-      self.outputs.clear()
-      # Carrot 82116f90, trt/engine.py. The worker retains this wrapper
-      # through memory_after. Drop the TensorRT child before its parents.
-      self.context = None
-      self.engine = None
-      self.runtime = None
+      try:
+        with self._cleanup:  # Graph, buffers, then stream, even on cancellation.
+          if self._owned_stream is not None:
+            try:
+              _release(self.cleanup_errors, cuda.stream_sync, self._owned_stream)
+            except (KeyboardInterrupt, SystemExit):
+              # Cancellation may precede the native wait. Only sync can safely
+              # be repeated. Drain once more before releasing pinned buffers.
+              _release(self.cleanup_errors, cuda.stream_sync, self._owned_stream)
+              raise
+      finally:
+        self._owned_stream = self.graph_exec = self.stream = None
+        self._fe_reset_ptr = self.fe_reset_mask = None
+        self.bindings.clear()
+        self.inputs.clear()
+        self.outputs.clear()
+        # Carrot 82116f90, trt/engine.py. The worker retains this wrapper
+        # through memory_after. Drop the TensorRT child before its parents.
+        self.context = None
+        self.engine = None
+        self.runtime = None
 
   return ObservationEngine
 

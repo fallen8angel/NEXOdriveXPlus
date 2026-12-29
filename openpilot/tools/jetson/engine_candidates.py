@@ -138,10 +138,19 @@ def same_input_bits(name, host, source):
   camera = name in ('img', 'big_img')
   if (camera and dense and type(host) is np.ndarray and type(source) is np.ndarray
       and host.shape == source.shape == (1, 12, 128, 256) and host.dtype == source.dtype == np.float16
-      and host.flags.writeable and source.flags.writeable):
+      and host.flags.writeable):
     compare = _camera_compare()
     if compare is not None:
-      return compare(host, source)
+      if source.flags.writeable:
+        return compare(host, source)
+      # A protected replay view still has a live NumPy exporter. Only use
+      # its checked buffer for memcmp when it spans precisely the same bytes.
+      # Never change the read-only view or dereference a numeric address.
+      if isinstance(source.base, memoryview):
+        owner = source.base.obj
+        if (type(owner) is np.ndarray and owner.flags.c_contiguous and owner.flags.writeable
+            and owner.nbytes == source.nbytes and owner.ctypes.data == source.ctypes.data):
+          return compare(host, owner)
   # Keep the portable path for read-only, non-contiguous and other layouts.
   packed = dense and host.dtype.itemsize == 2 and host.ndim and host.shape[-1] % 4 == 0
   bits = np.uint64 if packed else np.dtype(f'u{host.dtype.itemsize}')

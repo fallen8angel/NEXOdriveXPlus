@@ -727,3 +727,30 @@ def test_output_buffer_cannot_double_as_replay_stimulus(monkeypatch, name, raw):
   with pytest.raises(ValueError, match='pinned'):
     replay(feeds, raw=raw)
   assert not calls and np.all(engine.inputs['img'].host == 1)
+
+
+@pytest.mark.parametrize('name', ['img', 'big_img'])
+def test_fingerprinted_camera_stays_read_only_without_a_pixel_mask(monkeypatch, name):
+  from openpilot.tools.jetson import engine_candidates as checks
+  values = np.zeros((1, 12, 128, 256), np.float16)
+  host = values.copy()
+  protected = fe._readonly_feeds({name: values})
+  image = protected[name]
+  assert np.shares_memory(image, values)
+  with pytest.raises(TypeError):
+    protected[name] = host
+  with pytest.raises(ValueError):
+    image.flags.writeable = True
+  if checks._camera_compare() is not None:
+    monkeypatch.setattr(np, 'array_equal', lambda *_: pytest.fail('unexpected full-frame Boolean mask'))
+  assert checks.same_input_bits(name, host, image)
+  host.view(np.uint8).flat[-1] ^= 1
+  assert not checks.same_input_bits(name, host, image)
+  assert not image.flags.writeable
+  monkeypatch.undo()
+  # A read-only slice can be contiguous while its owner begins elsewhere.
+  owner = np.zeros(values.size + 1, np.float16)
+  owner[-1] = -0.
+  suffix = np.asarray(memoryview(owner)[1:].toreadonly()).reshape(values.shape)
+  assert not checks.same_input_bits(name, values, suffix)
+  assert checks.same_input_bits(name, owner[1:].reshape(values.shape), suffix)

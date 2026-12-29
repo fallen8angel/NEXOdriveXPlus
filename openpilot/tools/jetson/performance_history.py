@@ -220,13 +220,23 @@ class PerformanceHistoryMonitor:
         units = manage.services()
         sample = manage.performance_sample(units, manage.root_for(units), interval=.25)
         item = compact(sample, samples[-1] if samples else None)
-        item.update(_service_fields(sample['performance']))
+      except Exception:
+        # A missed poll can leave two valid rows exactly 10 s apart, still
+        # within the reader's continuity bound. Keep the attempt time only.
+        # Never refresh the published history on a failed collection.
+        samples = (samples + [{'jetson_mono_s': started}])[-MAX_SAMPLES:]
+      else:
+        try:
+          item.update(_service_fields(sample['performance']))
+        except Exception:
+          pass  # Missing service charges do not invalidate the RAM observation.
         samples = (samples + [item])[-MAX_SAMPLES:]
-        atomic_json(HISTORY, {'schema_version': 1, 'read_only': True,
-                              'updated': time.monotonic(), 'interval_target_s': INTERVAL_S,
-                              'samples': samples, 'correlation': correlate(samples), 'boot_pair': boot_pair,
-                              'boot_peaks': boot_peaks(window, boot_pair)})
-      except Exception:  # Hardware/status tools must never terminate the passive observer.
-        pass
+        try:
+          atomic_json(HISTORY, {'schema_version': 1, 'read_only': True,
+                                'updated': time.monotonic(), 'interval_target_s': INTERVAL_S,
+                                'samples': samples, 'correlation': correlate(samples), 'boot_pair': boot_pair,
+                                'boot_peaks': boot_peaks(window, boot_pair)})
+        except Exception:
+          pass  # The next write can still include this valid observation.
       until = max(time.monotonic() + 1., started + INTERVAL_S)
       boot_pair, previous = wait_with_boot_sample(self.stop, until, boot_pair, previous, window=window)
