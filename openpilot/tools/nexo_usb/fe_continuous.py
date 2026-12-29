@@ -1,13 +1,15 @@
 """Workstation FE CPU parity with uninterrupted histories. No vehicle data, network, USB or GPU."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 import hashlib
 from itertools import pairwise
 import json
+import os
 from pathlib import Path
 import platform
 import tempfile
 import time
+from typing import NamedTuple
 
 from openpilot.tools.jetson import fe_gelu as fe
 from openpilot.tools.jetson.model_accuracy import CPUReference, SLICES
@@ -53,19 +55,93 @@ def _timing_summary(samples, linked, on_slow):
   return result
 
 
-def compare(spec, queue_type, reference, candidate, frames, progress=None, *, link=None, clock=time.monotonic_ns, on_slow=None):
-  """Keep one pair in flight and no previous image/output list. Never reset on mismatch."""
-  import numpy as np
+def _contract(spec, frames):
   if (spec.sha256 != MODEL_SHA or spec.frame_skip != 4 or spec.packed_nelem != 524 or spec.feat_dim != 512
       or spec.output_slices['hidden_state'] != slice(*SLICES['hidden_state'])
       or type(frames) is not int or not 1 <= frames <= fe.PACED_FRAMES):
     raise ValueError('Unexpected FE replay contract')
+
+
+def _stimuli(spec, frames):
+  stimuli = iter(fe.recurrent_stimuli(spec, frames))
+  for i in range(1, frames + 1):
+    try:
+      image, controls = next(stimuli)
+    except StopIteration as exc:
+      raise ValueError(f'Missing FE stimulus at frame {i}') from exc
+    image.flags.writeable = False
+    yield image, controls
+    del image
+  exhausted = object()
+  if next(stimuli, exhausted) is not exhausted:
+    raise ValueError('Extra FE stimulus')
+
+
+class _Reference(NamedTuple):
+  # Process-local only. No loader, external reference or serialized ORT session.
+  rows: tuple[bytes, ...]
+  binding: bytes
+
+
+def _binding(spec, frames, rows):
+  import numpy as np
+  from openpilot.tools.jetson.fe_ort import VERSION
+  identity = [os.getpid(), platform.machine(), np.__version__, VERSION, MODEL_SHA, fe.CANDIDATE, frames]
+  h = hashlib.sha256(fe._interface_hash(identity, spec.to_dict()).encode('ascii'))
+  if type(rows) is not tuple or len(rows) != frames:
+    raise ValueError('Incomplete FE reference')
+  for row in rows:
+    if type(row) is not bytes or len(row) != 64 + 2576 * 2:
+      raise ValueError('Invalid FE reference row')
+    h.update(row)
+  return h.digest()
+
+
+def _stimulus_hash(image, packed):
+  # Include all camera bytes and the original FP32 words, even those the
+  # frame-skip queues discard or round to the same FP16 value.
+  h = hashlib.sha256(image)
+  h.update(packed)
+  return h.digest()
+
+
+def _capture(spec, frames, run):
+  """Advance only the original UINT8 queues. Store two digests and one complete FP16 output per frame."""
+  import numpy as np
+  from openpilot.tools.jetson.onnx_contract import validate_outputs
+  _contract(spec, frames)
+  source, inputs = fe.recurrent_buffers(spec, original=True)
+  state = np.zeros(spec.packed_nelem, np.float32)
+  records = []
+  for image, controls in _stimuli(spec, frames):
+    state[:12] = controls
+    raw = _stimulus_hash(image, state)
+    source.step_into(image, state, inputs)
+    del image
+    normalized = bytes.fromhex(fe._input_hash(inputs, original=True))
+    expected = run(inputs)
+    validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
+    values = expected['outputs']
+    records.append(raw + normalized + values.tobytes())
+    state[12:] = values[0, spec.output_slices['hidden_state']]
+  rows = tuple(records)
+  return _Reference(rows, _binding(spec, frames, rows))
+
+
+def compare(spec, queue_type, reference, candidate, frames, progress=None, *, link=None, clock=time.monotonic_ns, on_slow=None):
+  """Keep one pair in flight and no previous image/output list. Never reset on mismatch."""
+  import numpy as np
+  _contract(spec, frames)
+  staged = isinstance(reference, _Reference)
+  if staged and (link is None or _binding(spec, frames, reference.rows) != reference.binding):
+    raise ValueError('Changed or foreign FE reference')
   if link is None:
     queues = (queue_type(spec), queue_type(spec))
   else:
     if link.completed or link.resets:
       raise ValueError('Expected a fresh FE Jetlink session')
-    source, original = fe.recurrent_buffers(spec, original=True)
+    if not staged:
+      source, original = fe.recurrent_buffers(spec, original=True)
   states = np.zeros((2, spec.packed_nelem), np.float32)
   before, after = hashlib.sha256(), hashlib.sha256()
   result = dict(synthetic=True, gpu_verified=False, physical_hud_verified=False, driving_approved=False)
@@ -75,18 +151,21 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
   history = hashlib.sha256()
   verified = 0
   previous = clock()
-  with ThreadPoolExecutor(max_workers=1) as worker:
-    stimuli = iter(fe.recurrent_stimuli(spec, frames))
+  with (nullcontext() if staged else ThreadPoolExecutor(max_workers=1)) as worker:
+    stimuli = _stimuli(spec, frames)
     for i in range(1, frames + 1):
       drawing = clock()
-      try:
-        image, controls = next(stimuli)
-      except StopIteration as exc:
-        raise ValueError(f'Missing FE stimulus at frame {i}') from exc
-      image.flags.writeable = False
+      image, controls = next(stimuli)
       states[:, :12] = controls
       drawn = clock()
-      if link is None:
+      if staged:
+        saved = reference.rows[i - 1]
+        queued = clock()
+        if _stimulus_hash(image, states[0]) != saved[:32]:
+          raise ValueError(f'FE stimulus changed at frame {i}')
+        expected_inputs = saved[32:64].hex()
+        hashed = clock()
+      elif link is None:
         original = queued_inputs(queues[0], image, states[0], original=True)
         trial = queued_inputs(queues[1], image, states[1], original=False)
         queued = hashed = clock()
@@ -97,7 +176,8 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
         queued = clock()
         expected_inputs = fe._input_hash(original, original=True)
         hashed = clock()
-      pending = worker.submit(reference, original)
+      if not staged:
+        pending = worker.submit(reference, original)
       sent = clock()
       if link is None:
         entered = launched = sent
@@ -130,7 +210,10 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
           raise ValueError(f'Incomplete FE Jetlink history at frame {i}')
       del image
       returned = clock()
-      expected = pending.result()
+      if staged:
+        expected = {'outputs': np.frombuffer(saved, dtype=np.float16, offset=64).reshape(1, 2576)}
+      else:
+        expected = pending.result()
       checking = clock()
       fe.record(result, 'recurrent', observed, expected)
       for state, output, evidence in zip(states, (expected, observed), (before, after), strict=True):
@@ -150,22 +233,64 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
         # The reference history can no longer attest the next candidate input.
         break
     else:
-      exhausted = object()
-      if next(stimuli, exhausted) is not exhausted:
-        raise ValueError('Extra FE stimulus')
+      next(stimuli, None)  # execute the exact-length check before accepting this history
   row = result.get('recurrent', {})
   if link is not None:
     result.update(jetlink_frames=link.completed, jetlink_resets=link.resets, verified_inputs=verified, inputs_sha256=history.hexdigest())
   # Unpaced, paired CPU work. Include the next stimulus, both histories and
   # reference waits in the total. These diagnostics cannot approve GPU timing.
   result.update(_timing_summary(samples[:i], link is not None, on_slow))
-  result.update(reference_outputs_sha256=before.hexdigest(),
+  result.update(reference_precomputed=staged, reference_outputs_sha256=before.hexdigest(),
                 candidate_outputs_sha256=after.hexdigest(),
                 bit_exact=fe._exact_row(row, frames) and before.digest() == after.digest())
+  result['within_pair_budget'] = i == frames and result['pairs_at_least_50_ms'] == 0
   return result
 
 
+def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, on_slow=None):
+  """Build the reference locally. Never accept a cache, another machine's outputs or a GPU verdict."""
+  from openpilot.tools.jetson.fe_jetlink import Replay
+  from openpilot.tools.jetson.fe_ort import VERSION
+
+  def check_models():
+    if digest(source) != MODEL_SHA or digest(candidate) != fe.CANDIDATE:
+      raise ValueError('FE replay model changed')
+
+  def check_session(cpu, images):
+    if (cpu.session.get_providers() != ['CPUExecutionProvider'] or cpu.evidence['version'] != VERSION
+        or cpu.evidence['graph_optimization'] != 'disabled' or cpu.fp16_images != images):
+      raise ValueError('Unexpected ONNX Runtime CPU backend')
+
+  def play(reference):
+    with closing(CPUReference(candidate, threads=1, bounded_memory=True)) as test:
+      check_session(test, {'img', 'big_img'})
+      return compare(spec, None, reference, test.run, frames, progress, link=Replay(spec), on_slow=on_slow)
+
+  _contract(spec, frames)
+  check_models()
+  start = time.monotonic_ns()
+  with closing(CPUReference(source, threads=1, bounded_memory=True)) as ref:
+    check_session(ref, set())
+    if separate:
+      saved = _capture(spec, frames, ref.run)
+    else:
+      report = play(ref.run)
+  if separate:
+    prepared = time.monotonic_ns()
+    check_models()
+    report = play(saved)
+    report.update(reference_prepare_s=(prepared - start) / 1e9, reference_payload_bytes=sum(map(len, saved.rows)))
+  report['cpu_total_s'] = (time.monotonic_ns() - start) / 1e9
+  check_models()
+  report.update(machine=platform.machine(), ort_version=VERSION, source_sha256=MODEL_SHA, candidate_sha256=fe.CANDIDATE)
+  return report
+
+
 def main():
+  import argparse
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument('--separate', action='store_true', help='Close the original CPU session before loading the candidate')
+  args = parser.parse_args()
   if platform.machine() != 'x86_64':
     raise RuntimeError('Workstation CPU test only')
   from importlib.util import find_spec
@@ -174,10 +299,7 @@ def main():
   if vendor is None or not vendor.origin:
     raise RuntimeError('Pinned Jetlink package required')
   verify_vendor_files(Path(vendor.origin).parent)
-  from openpilot.tools.jetson.fe_jetlink import Replay
-  from jetlink.queues import PolicyQueues
   from jetlink.spec import spec_from_onnx
-  from openpilot.tools.jetson.fe_ort import VERSION
   source = Path(__file__).resolve().parents[3] / MODEL
   with tempfile.TemporaryDirectory() as tmp:
     trial = fe.export(source, Path(tmp) / 'models')
@@ -188,17 +310,9 @@ def main():
     def slow_pair(row):
       print(json.dumps(dict(slow_pair_ns=row)))
 
-    with (closing(CPUReference(source, threads=1, bounded_memory=True)) as ref,
-          closing(CPUReference(trial['onnx'], threads=1, bounded_memory=True)) as test):
-      for backend in (ref, test):
-        if backend.session.get_providers() != ['CPUExecutionProvider'] or backend.evidence['version'] != VERSION:
-          raise ValueError('Unexpected ONNX Runtime CPU backend')
-      report = compare(spec, PolicyQueues, ref.run, test.run, fe.PACED_FRAMES, progress, link=Replay(spec), on_slow=slow_pair)
-    if digest(source) != MODEL_SHA or digest(Path(trial['onnx'])) != fe.CANDIDATE:
-      raise ValueError('FE replay model changed')
-    report.update(machine=platform.machine(), ort_version=VERSION, source_sha256=MODEL_SHA, candidate_sha256=fe.CANDIDATE)
+    report = run_cpu(source, Path(trial['onnx']), spec, fe.PACED_FRAMES, separate=args.separate, progress=progress, on_slow=slow_pair)
     print(json.dumps(report, allow_nan=False), flush=True)
-    return 0 if report['bit_exact'] else 1
+    return 0 if report['bit_exact'] and report['within_pair_budget'] else 1
 
 
 if __name__ == '__main__':

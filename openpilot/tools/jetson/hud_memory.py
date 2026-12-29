@@ -1,4 +1,5 @@
 """Read-only Jetson memory observations shared with the isolated FE worker."""
+from itertools import pairwise
 import os
 import re
 from pathlib import Path
@@ -134,22 +135,29 @@ def boot_processes(base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
   return {}
 
 
-def boot_crossing(rows, now):
-  # Use only this boot's consecutive, fresh memory samples. Do not interpolate
-  # the missing beginning of a rolling history or grant build admission.
-  if not isinstance(rows, list) or not 2 <= len(rows) <= 48:
+def boot_crossing(rows, now, *, pair=None):
+  """Use a fresh timeline to bound a retained boot pair, never to extend its streak."""
+  if not isinstance(rows, list) or not 1 <= len(rows) <= 48:
     return None
-  last = result = None
+  end = None
   for row in rows:
-    if not isinstance(row, dict):
+    t = row.get('jetson_mono_s') if isinstance(row, dict) else None
+    if type(t) not in (int, float) or not 0 <= t <= now or (end is not None and t <= end):
       return None
-    t, kb = row.get('jetson_mono_s'), row.get('memavailable_kb')
-    if type(t) not in (int, float) or not 0 <= t <= now or (last and t <= last[0]):
+    end = t
+  if now - end >= 20:
+    return None
+  # The optional first crossing survives rotation of the 48 general samples.
+  # Its two passive measurements have their own, tighter continuity limit.
+  if pair is not None:
+    if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(r, dict) for r in pair):
       return None
-    if type(kb) is not int or not 0 < kb <= 16 << 20:
-      kb = None
-    if (last and last[1] and kb and t <= 90 and t - last[0] <= 10
-        and last[1] >= 6656*1024 > kb and result is None):
-      result = [last[0], t, last[1], kb]
-    last = t, kb
-  return result if now - last[0] < 20 else None
+    rows = pair
+  for a, b in pairwise(rows):
+    start, stop = a.get('jetson_mono_s'), b.get('jetson_mono_s')
+    before, after = a.get('memavailable_kb'), b.get('memavailable_kb')
+    if (type(start) in (int, float) and type(stop) in (int, float) and 0 <= start < stop <= min(90, end)
+        and stop-start <= (.75 if pair is not None else 10)
+        and type(before) is int and type(after) is int and 0 < after < 6656*1024 <= before <= 16 << 20):
+      return [start, stop, before, after]
+  return None

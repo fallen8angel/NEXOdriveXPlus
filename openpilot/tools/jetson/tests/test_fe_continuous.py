@@ -399,3 +399,141 @@ def test_missing_or_extra_stimulus_rejected(change, monkeypatch):
   monkeypatch.setattr(fe, 'recurrent_stimuli', altered)
   with pytest.raises(ValueError, match='stimulus'):
     bench.compare(contract(), Queue, cpu, cpu, 3)
+
+
+def _zero(feeds):
+  return {'outputs': np.zeros((1, 2576), np.float16)}
+
+
+@pytest.mark.parametrize('fault', ['none', 'source', 'candidate', 'version', 'provider', 'exit', 'late'])
+def test_serial_cpu_handoff_and_cli_deadline(monkeypatch, small_spec, fault, capsys):
+  import sys
+  import jetlink.spec
+  from openpilot.tools.jetson import fe_study, fe_ort
+  sessions = []
+  closed = []
+  now = [0]
+
+  class Backend:
+    def __init__(self, path, **options):
+      self.source = path.name != 'test.onnx'
+      if not self.source and fault != 'exit':
+        assert closed == [True]
+      assert options == dict(threads=1, bounded_memory=True)
+      sessions.append(self.source)
+      self.session = SimpleNamespace(get_providers=lambda: ['CUDA'] if fault == 'provider' else ['CPUExecutionProvider'])
+      self.evidence = dict(version='foreign' if fault == 'version' else fe_ort.VERSION, graph_optimization='disabled')
+      self.fp16_images = set() if self.source else {'img', 'big_img'}
+
+    def run(self, feeds):
+      if not self.source:
+        now[0] += 50_000_000 if fault in ('late', 'exit') else 1
+      return _zero(feeds)
+
+    def close(self):
+      closed.append(self.source)
+
+  def fingerprint(path):
+    if path.name == 'test.onnx':
+      return 'changed' if fault == 'candidate' else fe.CANDIDATE
+    return 'changed' if fault == 'source' and closed else MODEL_SHA
+
+  compare = bench.compare
+  monkeypatch.setattr(bench, 'compare', lambda *a, **kw: compare(*a, **kw, clock=lambda: now[0]))
+  monkeypatch.setattr(bench, 'CPUReference', Backend)
+  monkeypatch.setattr(bench, 'digest', fingerprint)
+  monkeypatch.setattr(bench.platform, 'machine', lambda: 'x86_64')
+  monkeypatch.setattr(fe_study, 'verify_vendor_files', lambda path: None)
+  monkeypatch.setattr(fe, 'export', lambda *_: dict(onnx=Path('test.onnx')))
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 3)
+  monkeypatch.setattr(jetlink.spec, 'spec_from_onnx', lambda *a, **kw: small_spec)
+  monkeypatch.setattr(sys, 'argv', ['fe_continuous'] if fault == 'exit' else ['fe_continuous', '--separate'])
+  if fault in ('version', 'provider', 'source', 'candidate'):
+    with pytest.raises(ValueError, match='backend|model changed'):
+      bench.main()
+    assert closed == sessions and False not in sessions
+    return
+  assert bench.main() == int(fault in ('late', 'exit'))
+  import json
+  report = json.loads(capsys.readouterr().out.splitlines()[-1])
+  assert report['bit_exact'] and report['gpu_verified'] is False
+  assert report['within_pair_budget'] is (fault == 'none')
+  if fault != 'exit':
+    assert report['reference_payload_bytes'] == 3 * (2 * 32 + 2576 * 2)
+    assert closed == sessions == [True, False]
+
+
+@pytest.mark.parametrize('fault', ['output', 'missing', 'order', 'shape', 'process', 'machine', 'bind', 'control', 'nonfinite'])
+def test_separate_reference_rejects_mixed_evidence(small_spec, monkeypatch, fault):
+  from dataclasses import replace
+  from openpilot.tools.jetson.fe_jetlink import Replay
+  if fault == 'nonfinite':
+    with pytest.raises(ValueError, match='finite'):
+      bench._capture(small_spec, 3, lambda _: dict(outputs=np.full((1, 2576), np.nan, np.float16)))
+    return
+  ref = bench._capture(small_spec, 3, _zero)
+  assert all(type(row) is bytes for row in ref.rows)
+  if fault == 'output':
+    ref = ref._replace(rows=(*ref.rows[:-1], ref.rows[-1][:-1] + b'\x80'))
+  if fault == 'missing':
+    ref = ref._replace(rows=ref.rows[:-1])
+  if fault == 'order':
+    ref = ref._replace(rows=ref.rows[::-1])
+  if fault == 'shape':
+    small_spec = replace(small_spec, checkpoint='other')
+  if fault == 'process':
+    monkeypatch.setattr(bench.os, 'getpid', lambda: -1)
+  if fault == 'machine':
+    monkeypatch.setattr(bench.platform, 'machine', lambda: 'another processor')
+  if fault == 'bind':
+    monkeypatch.setattr(fe, 'CANDIDATE', 'f'*64)
+  if fault == 'control':
+    stimuli = fe.recurrent_stimuli
+    def change(spec, frames):
+      for image, packed in stimuli(spec, frames):
+        packed.view(np.uint32)[0] ^= 1
+        yield image, packed
+    monkeypatch.setattr(fe, 'recurrent_stimuli', change)
+  with pytest.raises(ValueError, match='reference|stimulus'):
+    bench.compare(small_spec, None, ref, lambda _: pytest.fail('unexpected launch'), 3, link=Replay(small_spec))
+
+
+def test_serial_history_crosses_148_detects_last_signed_zero_and_timeout(small_spec, monkeypatch):
+  from openpilot.tools.jetson.fe_jetlink import Replay
+  n = 9001
+  now = calls = seen = 0
+
+  def original(feeds):
+    nonlocal seen
+    seen += 1
+    values = _zero(feeds)
+    values['outputs'][0, 1064] = seen % 251
+    return values
+
+  def candidate(feeds):
+    nonlocal now, calls
+    calls += 1
+    now += 1_000_000
+    values = _zero(feeds)
+    values['outputs'][0, 1064] = calls % 251
+    if calls == n:
+      values['outputs'][0, 1575] = -0.
+    return values
+
+  record = fe.record
+  def check(*args):
+    nonlocal now
+    record(*args)
+    if calls == n:
+      now += 49_000_000
+
+  saved = bench._capture(small_spec, n, original)
+  monkeypatch.setattr(fe, 'record', check)
+  monkeypatch.setattr(bench, 'ThreadPoolExecutor', lambda **kw: pytest.fail('concurrent reference'))
+  report = bench.compare(small_spec, None, saved, candidate, n, link=Replay(small_spec), clock=lambda: now)
+  row = report['recurrent']
+  assert calls == seen == report['verified_inputs'] == report['jetlink_frames'] == n and report['jetlink_resets'] == 1
+  assert row['elements'] == 2576 * n and row['first_difference'] == n and row['hidden_differences'] == row['different_values'] == 1
+  assert row['max_abs_error'] == 0. and row['signed_zeros'] == 1
+  assert report['pairs_at_least_50_ms'] == 1 and report['slow_pairs_ns'][0]['frame'] == n
+  assert report['bit_exact'] is report['within_pair_budget'] is report['gpu_verified'] is False

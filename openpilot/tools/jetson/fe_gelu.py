@@ -771,7 +771,7 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
 
 PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
-TIMING_FAILURE_KEYS = ('timing_failure_frame', 'ready_offset_ns', 'dispatch_offset_ns', 'hash_offset_ns',
+TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'dispatch_offset_ns', 'hash_offset_ns',
                        'launch_offset_ns', 'returned_offset_ns', 'end_offset_ns')
 
 
@@ -841,7 +841,7 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
   if not _sha(plan_sha256):
     raise ValueError('Missing FE paced plan identity')
   digest = hashlib.sha256()
-  result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_gap_ns=0)
+  result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_work_ns=0, max_gap_ns=0)
   previous = None
   panel = []
   count = 0
@@ -866,16 +866,22 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
       panel.append((clock(), point))
     slot = start + count * PERIOD_NS
     now = clock()
+    # _sequence may prepare this input immediately after the preceding
+    # comparison. Charge the part before the slot too, excluding the planned
+    # wait. All work after the slot (including oversleep) is already charged.
+    early = 0 if previous is None else max(0, min(now, slot) - previous)
+    deadline = slot + PERIOD_NS - early
     # Keep completed-slot maxima separate from the first missed launch.
     # A backward sample can otherwise disappear inside the next sleep.
     if now < (start if previous is None else previous):
-      result.update(late=1, timing_failure_frame=count + 1, ready_offset_ns=now - slot)
+      result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot)
       raise Finished
     if now < slot:
       sleep((slot - now) / 1e9)
     dispatched = clock()
-    if dispatched < now or not slot <= dispatched < slot + PERIOD_NS:
-      result.update(late=1, timing_failure_frame=count + 1, ready_offset_ns=now - slot, dispatch_offset_ns=dispatched - slot)
+    if dispatched < now or not slot <= dispatched < deadline:
+      result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
+                    dispatch_offset_ns=dispatched - slot)
       raise Finished
     launched = hashed = None
 
@@ -886,8 +892,8 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
       # Hashing the two images can consume the rest of a slot. Never start
       # another inference once the deadline has passed, even with valid bits.
       hashed = clock()
-      if hashed < dispatched or hashed >= slot + PERIOD_NS:
-        result.update(late=1, timing_failure_frame=count + 1, ready_offset_ns=now - slot,
+      if hashed < dispatched or hashed >= deadline:
+        result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                       dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot)
         raise Finished
 
@@ -896,8 +902,8 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
         # Copies, binding checks and stream resets can exhaust the rest of
         # the slot after hashing. Never launch an inference for an expired slot.
         launched = clock()
-        if not hashed <= launched < slot + PERIOD_NS:
-          result.update(late=1, timing_failure_frame=count + 1, ready_offset_ns=now - slot,
+        if not hashed <= launched < deadline:
+          result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot, launch_offset_ns=launched - slot)
           raise Finished
 
@@ -911,6 +917,11 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
 
     actual = execute(feeds) if stimulus is None else link.exchange(*stimulus, execute)
     returned = clock()
+    if readbacks is not None:
+      # A missing copy in one frame cannot be offset by two in another.
+      audits = readbacks()
+      if type(audits) is not int or audits != before + count + 1:
+        raise ValueError(f'FE readback count changed at frame {count + 1}')
     expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
     record(result, 'outputs', actual, expected)
     # Bind all 148 original output frames in order, inside the existing deadline.
@@ -919,11 +930,13 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
     end = clock()
     count += 1
     result['max_slot_ns'] = max(result['max_slot_ns'], end - slot)
+    # Sum work from the same frame. Independent maxima need not coincide.
+    result['max_work_ns'] = max(result['max_work_ns'], early + end - slot)
     if previous is not None:
       result['max_gap_ns'] = max(result['max_gap_ns'], end - previous)
     previous = end
-    if not (dispatched < end < slot + PERIOD_NS and (hashed if launched is None else launched) <= returned <= end):
-      result.update(late=1, timing_failure_frame=count, ready_offset_ns=now - slot,
+    if not (dispatched < end < deadline and (hashed if launched is None else launched) <= returned <= end):
+      result.update(late=1, timing_failure_frame=count, early_setup_ns=early, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot,
                     returned_offset_ns=returned - slot, end_offset_ns=end - slot)
       if launched is not None:
@@ -934,9 +947,11 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
 
   # Only the pinned GPU runner can supply the device audit count. A plain
   # CPU callable can exercise the schedule but cannot prove GPU execution.
-  readbacks = getattr(run, 'io_readbacks', lambda: 0)
+  readbacks = getattr(run, 'io_readbacks', None)
   targeted_reset = getattr(run, 'targeted_reset', False) is True
-  before = readbacks()
+  before = readbacks() if readbacks is not None else 0
+  if type(before) is not int or before < 0:
+    raise ValueError('Invalid FE readback count')
   # Include first-frame input generation in the same 50 ms budget as subsequent slots.
   start = clock()
   try:
@@ -950,7 +965,7 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
     pass
   if link is not None:
     result.update(jetlink_frames=link.completed, jetlink_resets=link.resets)
-  result['io_readbacks'] = readbacks() - before
+  result['io_readbacks'] = readbacks() - before if readbacks is not None else 0
   if count == PACED_FRAMES:
     result['replay_sha256'] = paced_binding(evidence, digest.hexdigest(), plan_sha256)
     if panel:
@@ -981,6 +996,7 @@ def paced_passed(result, *, require_jetlink=False):
           and type(result.get('late')) is int and result['late'] == 0
           and not any(k in result for k in TIMING_FAILURE_KEYS)
           and type(result.get('max_slot_ns')) is int and 0 < result['max_slot_ns'] < PERIOD_NS
+          and type(result.get('max_work_ns')) is int and result['max_slot_ns'] <= result['max_work_ns'] < PERIOD_NS
           # Completion i is i*period + delay_i with 0 < delay_i <= max_slot.
           # Bound both the longest gap and the average over the complete window.
           and type(result.get('max_gap_ns')) is int and result['max_gap_ns'] < PERIOD_NS + result['max_slot_ns']

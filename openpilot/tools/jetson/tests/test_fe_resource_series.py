@@ -1,13 +1,20 @@
 """Five existing parked memory reads, no runtime or device operations."""
+import json
+from types import SimpleNamespace
+
 import pytest
 
 from openpilot.tools.jetson import comma_research_audit, fe_study as study, nexo_n16_candidate_supervisor as supervisor
-from openpilot.tools.jetson import nexo_n16_partition_cpu_parity as parity
+from openpilot.tools.jetson import manage, nexo_n16_partition_cpu_parity as parity
 from openpilot.tools.nexo_usb import fe_bench as cli
 
 
 @pytest.fixture
 def snapshot(tmp_path, monkeypatch):
+  return parked_snapshot(tmp_path, monkeypatch)
+
+
+def parked_snapshot(tmp_path, monkeypatch):
   monkeypatch.setattr(parity, 'ORT_CACHE', tmp_path/'nexo-n16-cpu-ort')
   monkeypatch.setattr(parity, 'ORT_VALIDATION_CACHE', tmp_path/'nexo-ort-validation-deps')
   monkeypatch.setattr(study, 'verify_ort', lambda *_: True)
@@ -75,3 +82,48 @@ def test_existing_rollup_includes_file_and_shared_pss(tmp_path):
   (proc/'7/cmdline').write_bytes(b'python\0-m\0openpilot.tools.jetson.hud\0--renderer-child')
   (proc/'7/smaps_rollup').write_text('Pss: 200 kB\nPss_File: 70 kB\nPss_Shmem: 0 kB\nother: 5 kB\n')
   assert study.hud_memory(lambda: True, base, proc) == {'renderer': {'Pss': 200, 'Pss_File': 70, 'Pss_Shmem': 0}}
+
+
+@pytest.mark.parametrize('case', ['rolled', 'both', 'legacy', 'one', 'future', 'later', 'stale', 'missing', 'gap', 'invalid', 'reset', 'bad_row'])
+def test_parked_boot_pair_is_not_a_rolling_sample(tmp_path, monkeypatch, case):
+  # The half-second pair is synthetic. A full 48-row window can outlive both endpoints.
+  def sample(t, mib):
+    return dict(jetson_mono_s=t, memavailable_kb=round(mib * 1024))
+
+  pair = [sample(36.654, 6912.9), sample(37.151, 6573.2)]
+  rows = [sample(t, 6550) for t in range(100, 340, 5)]
+  if case in ('both', 'legacy', 'bad_row'):
+    rows = [sample(30, 6900), sample(40, 6550), rows[-1]]
+  if case == 'bad_row':
+    rows.insert(1, None)
+  if case in ('bad_row', 'legacy'):
+    pair = None
+  if case == 'one':
+    rows = rows[-1:]
+  if case == 'future':
+    rows = [sample(37., 6550)]
+  if case == 'later':
+    pair = [sample(89.75, 6800), sample(90.25, 6600)]
+  if case == 'stale':
+    rows[-1]['jetson_mono_s'] = 316.
+  if case == 'missing':
+    pair.pop()
+  if case == 'gap':
+    pair[0]['jetson_mono_s'] = 36.4
+  if case == 'invalid':
+    pair[1]['memavailable_kb'] = True
+  if case == 'reset':
+    rows[1]['jetson_mono_s'] = 0.
+  now = rows[-1]['jetson_mono_s'] + 1 if case != 'stale' else 336.
+  path = tmp_path/'history'
+  path.write_text(json.dumps(dict(schema_version=1, read_only=True, updated=now, samples=rows, boot_pair=pair)))
+  clock = SimpleNamespace(monotonic=lambda: now)
+  monkeypatch.setattr(manage, 'time', clock)
+  monkeypatch.setattr(study, 'time', clock)
+  reply = manage.read_performance_history(path)
+  monkeypatch.setattr(manage, 'read_performance_history', lambda: reply)
+  report = parked_snapshot(tmp_path, monkeypatch)
+  assert report.get('boot_crossing') == ([30, 40, 6900*1024, 6550*1024] if case in ('both', 'legacy') else None)
+  expected = [36.654, 37.151, 7078810, 6730957] if case in ('rolled', 'both', 'one') else None
+  assert report.get('boot_pair_crossing') == expected
+  assert report['available_kib'] == [(6546+i)*1024 for i in range(5)] and report['build_started'] is False

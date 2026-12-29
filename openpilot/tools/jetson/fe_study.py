@@ -320,7 +320,8 @@ def verdict(result, *, paced=False):
         if record.get(key) is False:
           answer[key] = False
       metrics = record.get('outputs')
-      timing_keys = ('jetlink_frames', 'jetlink_resets', 'io_readbacks', 'late', 'max_slot_ns', 'max_gap_ns', *fe.TIMING_FAILURE_KEYS)
+      timing_keys = ('jetlink_frames', 'jetlink_resets', 'io_readbacks', 'late', 'max_slot_ns', 'max_work_ns', 'max_gap_ns',
+                     *fe.TIMING_FAILURE_KEYS)
       answer['paced'] = {k: record[k] for k in timing_keys if type(record.get(k)) is int}
       if paced_ok:
         answer['paced']['replay_sha256'] = record['replay_sha256']
@@ -582,7 +583,10 @@ def parked_resources(supervisor, current, cache, report):
     from openpilot.tools.jetson.manage import read_performance_history
     history = read_performance_history()['history']
     if all(history.get(k) is True for k in ('available', 'read_only', 'fresh')):
-      report['boot_crossing'] = boot_crossing(history.get('samples'), time.monotonic())
+      rows, now = history.get('samples'), time.monotonic()
+      report['boot_crossing'] = boot_crossing(rows, now)
+      if history.get('boot_pair') is not None:
+        report['boot_pair_crossing'] = boot_crossing(rows, now, pair=history['boot_pair'])
   except (ImportError, AttributeError, KeyError, OSError, TypeError, ValueError):
     pass  # Older installed HUD helpers may not export the short history.
   require(current(), 'INSTALL_OR_LINK')

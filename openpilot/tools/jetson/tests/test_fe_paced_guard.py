@@ -1,0 +1,97 @@
+"""No GPU or wall time required. Inject work across fixed slots of the 9,001-frame FE replay."""
+from types import SimpleNamespace
+
+import pytest
+
+from openpilot.tools.jetson import fe_gelu as fe
+from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
+
+np = pytest.importorskip('numpy')
+MS = 1_000_000
+
+
+def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None):
+  now = completed = 0
+  feeds = {'img': np.zeros(1, np.float16)}
+  output = np.zeros((1, 2576), np.float16)
+  expected = [('static' if i < 8 else 'recurrent', output.tobytes()) for i in range(148)]
+  hashes = [fe._input_hash(feeds)] * 148
+  evidence = dict(machine=fe.platform.machine(), frame_hashes=hashes, inputs_sha256=fe._history_hash(hashes))
+  ref = dict(sha256=MODEL_SHA), SimpleNamespace(sha256=MODEL_SHA), evidence, expected
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def sequence(contract, spec, step, *, original):
+    nonlocal now
+    for label, _ in expected:
+      if completed + 1 == at:
+        now += prepare
+      step(label, feeds)
+
+  fingerprint, record = fe._input_hash, fe.record
+
+  def timed_hash(inputs):
+    nonlocal now
+    if completed + 1 == at:
+      now += hashing
+    return fingerprint(inputs)
+
+  def run(inputs, *, expected, before_launch):
+    nonlocal completed, now
+    if completed + 1 == at:
+      now += upload
+    before_launch()
+    completed += 1
+    if calls is not None:
+      calls.append(completed)
+    now += 12 * MS
+    return dict(outputs=output)
+
+  def verify(*args):
+    nonlocal now
+    record(*args)
+    if completed == at:
+      now += check
+
+  # A missed readback followed by a double increment (or vice versa) has the correct final total.
+  run.io_readbacks = lambda: 444 + completed + (skipped if completed == at else 0)
+  run.targeted_reset = True
+  monkeypatch.setattr(fe, '_sequence', sequence)
+  monkeypatch.setattr(fe, '_input_hash', timed_hash)
+  monkeypatch.setattr(fe, 'record', verify)
+  return fe.paced_replay(ref, run, plan_sha256='1'*64, clock=lambda: now, sleep=wait)
+
+
+@pytest.mark.parametrize('prepare', [0, 38 * MS - 1])
+def test_prepared_during_slack_does_not_count_deliberate_sleep(monkeypatch, prepare):
+  report = play(monkeypatch, 149, prepare=prepare)
+  assert fe.paced_passed(report) and report['max_slot_ns'] == 12 * MS
+  assert report['max_work_ns'] == prepare + 12 * MS
+  assert report['max_gap_ns'] == fe.PERIOD_NS and 'early_setup_ns' not in report
+
+
+@pytest.mark.parametrize(('frame', 'delays', 'last', 'offset', 'finished'), [
+  (2, dict(prepare=60 * MS), 'dispatch', 22, False),
+  (149, dict(prepare=12 * MS, hashing=38 * MS), 'hash', 38, False),
+  (150, dict(prepare=15 * MS, upload=35 * MS), 'launch', 35, False),
+  (149, dict(prepare=38 * MS), 'end', 12, True),
+  (9001, dict(prepare=20 * MS, check=18 * MS), 'end', 30, True),
+])
+def test_early_preparation_exhausts_same_frame_budget(monkeypatch, frame, delays, last, offset, finished):
+  report = play(monkeypatch, frame, **delays)
+  assert not fe.paced_passed(report) and report['late'] == 1
+  assert report['timing_failure_frame'] == frame and report['io_readbacks'] == frame - 1 + finished
+  assert report['early_setup_ns'] == min(38 * MS, delays['prepare'])
+  assert report[last + '_offset_ns'] == offset * MS
+  if finished:
+    assert report['max_work_ns'] == 50 * MS
+
+
+@pytest.mark.parametrize('delta', [-1, 1])
+def test_readback_counts_cannot_cancel_across_frames(monkeypatch, delta):
+  calls = []
+  with pytest.raises(ValueError, match='readback.*149'):
+    play(monkeypatch, 149, skipped=delta, calls=calls)
+  assert len(calls) == 149

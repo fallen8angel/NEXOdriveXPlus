@@ -1653,8 +1653,12 @@ def read_performance_history(path=Path('/dev/shm/nexo-jetson/performance-history
     role_fields = tuple(f'hud_{role}_{key}' for role in ('renderer', 'encoder') for key in ('pid', 'ticks', 'anon_kb', 'file_kb'))
     def role_values(row):
       return {k: row[k] for k in role_fields if type(row.get(k)) is int and 0 <= row[k] <= 16 << 20}
-    samples = [{**{k: row[k] for k in fields if k in row}, **role_values(row)}
-               for row in (value.get('samples') or [])[-48:] if isinstance(row, dict)]
+    rows = value.get('samples', [])
+    # Discarding an invalid middle row would turn separated readings into
+    # an apparent consecutive pair for both memory and HUD counters.
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows[-48:]):
+      raise ValueError('malformed performance history')
+    samples = [{**{k: row[k] for k in fields if k in row}, **role_values(row)} for row in rows[-48:]]
     # Optional boot samples are independent of the main timeline and cannot
     # contribute to the admission streak. Expose only bounded numeric fields.
     boot_fields = ('cmafree_kb', 'nvmapmemused_kb', 'jetson_mono_s', *(k for k in fields if k.endswith('_kb')))

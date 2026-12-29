@@ -198,7 +198,7 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
       if calls[0] == 1 and mode == 'reversed_before_wait':
         now[0] -= 1
       if calls[0] == 1 and mode == 'clock_reversal':
-        now[0] += 60_000_000
+        now[0] += 10_000_000  # Leave room to launch, then reverse the clock inside the second call.
       if calls[0] == 149 and mode == 'preparation':
         now[0] += 100_000_000
       step('static' if i < 8 else 'recurrent', inputs[i])
@@ -289,7 +289,7 @@ def paced_reply(*, remaining_ns=500_000_000_000, **changes):
   from openpilot.tools.jetson.tests.test_fe_study import proof
   result = proof()
   paced = dict(io_readbacks=9001, jetlink_frames=8513, jetlink_resets=61, physical_hud_verified=False,
-               vehicle_fallback_verified=False, late=0, max_slot_ns=12_000_000,
+               vehicle_fallback_verified=False, late=0, max_slot_ns=12_000_000, max_work_ns=15_000_000,
                max_gap_ns=50_000_000, outputs=dict(frames=9001, elements=9001*2576, different_values=0,
                                                    max_abs_error=0., first_difference=None))
   cpu, row = result['cpu_replay'], result['trials'][0]
@@ -328,6 +328,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
   ('timing_failure_frame', 1), ('ready_offset_ns', -123), ('dispatch_offset_ns', 0), ('end_offset_ns', 1),
   ('max_gap_ns', None), ('max_gap_ns', True), ('max_gap_ns', 0), ('max_gap_ns', 100_000_000),
   ('max_gap_ns', 49_998_666), ('max_gap_ns', 62_000_000),
+  ('max_work_ns', None), ('max_work_ns', True), ('max_work_ns', 11_999_999), ('max_work_ns', 50_000_000),
   ('max_slot_ns', 50_000_000), ('max_abs_error', float('nan')), ('max_abs_error', 1.),
   ('first_difference', 1), ('first_index', 0), ('hidden_differences', 1), ('signed_zeros', False),
   ('signed_zeros', 1), ('physical_hud_verified', True), ('vehicle_fallback_verified', True),

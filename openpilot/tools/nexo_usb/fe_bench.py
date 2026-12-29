@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'f124f8052eedd38ffd7c7993812d9ddde5fb9c54cec479d7a87511d9a443a158'
+PAYLOAD_SHA = 'de37632a14e07b27354a155b906197ddb6eadd68d70ba6e93a7191cff2e0e3ae'
 
 
 class Stop(RuntimeError):
@@ -385,16 +385,23 @@ def show_ort(reply):
 
 
 def show_boot_interval(reply):
-  crossing = reply.get('boot_crossing')
-  starts = reply.get('hud_start_s')
-  if not (isinstance(crossing, list) and len(crossing) == 4
-          and all(type(t) in (int, float) and 0 <= t <= 90 for t in crossing[:2])
-          and 0 < crossing[1] - crossing[0] <= 10 and all(type(kb) is int for kb in crossing[2:])
-          and 0 < crossing[3] < 6656*1024 <= crossing[2] <= 16 << 20):
+  intervals = []
+  for name, label, limit in (('boot_pair_crossing', '부팅 전용 표본', .75), ('boot_crossing', '일반 이력', 10)):
+    crossing = reply.get(name)
+    if (isinstance(crossing, list) and len(crossing) == 4
+        and all(type(t) in (int, float) and 0 <= t <= 90 for t in crossing[:2])
+        and 0 < crossing[1] - crossing[0] <= limit and all(type(kb) is int for kb in crossing[2:])
+        and 0 < crossing[3] < 6656*1024 <= crossing[2] <= 16 << 20):
+      intervals.append((label, crossing))
+  if not intervals:
     print('같은 부팅의 첫 90초 이력에서 연속된 RAM 미달 진입 표본을 확인하지 못했습니다.')
     return
-  a, b, before, after = crossing
-  print(f'Jetson {a:.3f}~{b:.3f}초 · 가용 RAM {(before-after)/1024:.1f}MiB 감소')
+  for label, (a, b, before, after) in intervals:
+    print(f'{label} · Jetson {a:.3f}~{b:.3f}초 · 가용 RAM {(before-after)/1024:.1f}MiB 감소')
+  if len(intervals) > 1:
+    print('두 감소량을 합산하지 않습니다. 프로세스 시작 시각은 부팅 전용 표본과 비교합니다.')
+  a, b = intervals[0][1][:2]
+  starts = reply.get('hud_start_s')
   for role, title in (('supervisor', '관리'), ('renderer', '렌더러'), ('encoder', '인코더')):
     bounds = starts.get(role) if isinstance(starts, dict) else None
     if (not isinstance(bounds, list) or len(bounds) != 2
@@ -645,9 +652,10 @@ def validate_paced(reply):
       or type(metrics.get('jetlink_resets')) is not int or metrics['jetlink_resets'] != 61
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
-      or any(k in metrics for k in ('timing_failure_frame', 'ready_offset_ns', 'dispatch_offset_ns',
+      or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'dispatch_offset_ns',
                                      'hash_offset_ns', 'launch_offset_ns', 'returned_offset_ns', 'end_offset_ns'))
       or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
+      or type(metrics.get('max_work_ns')) is not int or not metrics['max_slot_ns'] <= metrics['max_work_ns'] < 50_000_000
       or type(metrics.get('max_gap_ns')) is not int or metrics['max_gap_ns'] >= 50_000_000 + metrics['max_slot_ns']
       or (50_000_000 - metrics['max_gap_ns']) * 9000 >= metrics['max_slot_ns']):
     raise Stop('GPU 장시간 시험 증거가 불완전합니다.')
@@ -786,6 +794,9 @@ def summarize(reply, run, *, paced=False):
         missed = metrics.get('timing_failure_frame')
         if type(missed) is int and 1 <= missed <= 9001:
           print(f'{missed}번째 시간 판정 실패 · 예정 시각 기준 · 음수는 예정 시각 이전입니다.')
+          setup = metrics.get('early_setup_ns')
+          if type(setup) is int and 0 <= setup < 1 << 63:
+            print('예정 시각 전 입력 준비 소요', f'{setup / 1e6:.6f}ms')
           for key, title in (('ready_offset_ns', '입력 준비 후'), ('dispatch_offset_ns', '입력 지문 확인 전'),
                              ('hash_offset_ns', '입력 지문 확인 후'), ('launch_offset_ns', '엔진 호출 직전'),
                              ('returned_offset_ns', '추론과 역전송 검사 후'),
@@ -814,6 +825,7 @@ def summarize(reply, run, *, paced=False):
     raise Stop('검사 증거가 불완전합니다.')
   if run and paced:
     gap = reply['paced']['max_gap_ns']
+    print('입력 준비와 출력 대조를 포함한 프레임 처리 시간 최대', f"{reply['paced']['max_work_ns'] / 1e6:.6f}ms")
     print('GPU 합성 20Hz 고정 구간 9,001회 통과 · 연속 완료 간격 50ms 이내',
           '충족' if gap <= 50_000_000 else '미충족', f'· 최대 {gap / 1e6:.6f}ms · 실차 추론 및 주행 미승인')
   else:
