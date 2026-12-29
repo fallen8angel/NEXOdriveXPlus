@@ -166,3 +166,87 @@ def test_recurrent_images_are_released_before_the_next_draw(monkeypatch, jetlink
   monkeypatch.setattr(fe, 'recurrent_buffers', lambda spec, **kw: (SimpleNamespace(step_into=lambda *args: None), {}))
   fe._sequence({}, contract(), lambda *args, **kwargs: np.zeros((1, 2576), np.float16), original=False, jetlink=jetlink)
   assert len(previous) == 140
+
+
+@pytest.fixture(scope='module')
+def small_spec():
+  # Exercise the pinned wire format, six queues and full outputs cheaply.
+  # Only the synthetic camera planes are smaller than the FE's.
+  from dataclasses import replace
+  pytest.importorskip('jetlink')
+  from jetlink.spec import spec_from_onnx
+  spec = spec_from_onnx(str(Path(__file__).resolve().parents[4] / MODEL), frame_skip=4)
+  return replace(spec, input_shapes=dict(spec.input_shapes, img=(1, 12, 2, 4), big_img=(1, 12, 2, 4)))
+
+
+@pytest.mark.parametrize('fault', ['none', 'input', 'reset', 'omit', 'tail', 'reversed'])
+def test_continuous_jetlink_checks_each_call_and_charges_final_validation(small_spec, monkeypatch, fault):
+  from openpilot.tools.jetson.fe_jetlink import Replay
+  frames = 9001 if fault == 'none' else 150
+  now, calls = 0, 0
+  record = fe.record
+
+  def check(*args):
+    nonlocal now
+    record(*args)
+    if calls == frames:
+      now += 49_000_000  # At the exact 50 ms boundary only after checking.
+
+  monkeypatch.setattr(fe, 'record', check)
+
+  def reference(feeds):
+    assert feeds['img'].dtype == np.uint8
+    out = np.zeros((1, 2576), np.float16)
+    out[0, 1064] = 1.
+    return dict(outputs=out)
+
+  def candidate(feeds):
+    nonlocal calls, now
+    assert feeds['img'].dtype == np.float16
+    calls += 1
+    now += -1 if calls == frames and fault == 'reversed' else 1_000_000
+    out = np.zeros((1, 2576), np.float16)
+    out[0, 1064] = 1.
+    if calls == frames and fault == 'tail':
+      out[0, -1] = -0.
+    return dict(outputs=out)
+
+  class Session(Replay):
+    def exchange(self, image, state, reset, call):
+      assert reset is (self.completed == 0)
+      assert state[12] == int(not reset)
+      if self.completed == 148 and fault == 'reset':
+        reset = True
+      if self.completed == frames - 1 and fault == 'omit':
+        self.completed += 1
+        return reference({'img': image})
+      return super().exchange(image, state, reset, call)
+
+    def run(self):
+      if self.completed == 148 and fault == 'input':
+        self.inputs['features_buffer'].view(np.uint16).flat[-1] ^= 1
+      return super().run()
+
+  link = Session(small_spec)
+
+  def play():
+    return bench.compare(small_spec, None, reference, candidate, frames, link=link, clock=lambda: now)
+
+  if fault in ('input', 'reset', 'omit', 'reversed'):
+    with pytest.raises(ValueError, match='clock' if fault == 'reversed' else 'history'):
+      play()
+    if fault == 'input':
+      assert calls == 148
+    return
+  report = play()
+  assert report['bit_exact'] is (fault == 'none')
+  assert report['gpu_verified'] is False
+  assert report['recurrent']['elements'] == 2576 * frames
+  assert report['jetlink_frames'] == report['verified_inputs'] == calls == frames
+  assert report['jetlink_resets'] == 1 and len(report['inputs_sha256']) == 64
+  assert report['candidate_ms']['maximum'] == 1 and report['output_check_ms']['maximum'] == 49
+  assert report['pair_ms']['maximum'] == 50 and report['pairs_at_least_50_ms'] == 1
+  if fault == 'tail':
+    assert report['recurrent']['signed_zeros'] == 1 and report['recurrent']['first_difference'] == frames
+  with pytest.raises(ValueError, match='fresh'):
+    play()
