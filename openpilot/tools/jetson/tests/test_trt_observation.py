@@ -1,5 +1,6 @@
 """Real pinned engine with fake CUDA allocations, never a GPU success claim."""
 import ctypes
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -327,7 +328,8 @@ def test_retained_wrapper_releases_native_owners_after_stream_teardown(runtime, 
 
 
 @pytest.mark.parametrize('failed_registration', range(1, 7))
-def test_out_of_memory_registering_cleanup_cannot_orphan_cuda(runtime, monkeypatch, failed_registration):
+@pytest.mark.parametrize('fault, after', [(MemoryError, False), (KeyboardInterrupt, False), (MemoryError, True), (KeyboardInterrupt, True)])
+def test_interrupted_registration_cannot_orphan_cuda(runtime, monkeypatch, failed_registration, fault, after):
   # Stream, GPU/host storage for each tensor, then the executable graph.
   registered = 0
 
@@ -335,18 +337,22 @@ def test_out_of_memory_registering_cleanup_cannot_orphan_cuda(runtime, monkeypat
     def callback(self, *args, **kwargs):
       nonlocal registered
       registered += 1
-      if registered == failed_registration:
-        raise MemoryError('injected cleanup registration')
-      return super().callback(*args, **kwargs)
+      if registered != failed_registration:
+        return super().callback(*args, **kwargs)
+      if after:
+        super().callback(*args, **kwargs)
+      raise fault('injected cleanup registration')
 
   monkeypatch.setattr(recovery, 'ExitStack', Stack)
-  with pytest.raises(MemoryError, match='cleanup registration'):
+  with pytest.raises(fault, match='cleanup registration'):
     engine = runtime.checked(runtime.plan)
     try:
       engine.capture_graph()
     finally:
       engine.close()
   assert not runtime.live
+  assert runtime.events.count('stream_create') == runtime.events.count('stream_destroy')
+  assert runtime.events.count('instantiate') == runtime.events.count('exec_destroy')
   assert runtime.events.count('malloc') == runtime.events.count('free')
   assert runtime.events.count('host_alloc') == runtime.events.count('host_free')
 
@@ -382,3 +388,72 @@ def test_interrupt_propagates_after_cuda_cleanup(runtime, monkeypatch, stage):
   assert engine.context is engine.engine is engine.runtime is None
   engine.close()
   assert runtime.events.count('stream_destroy') == 1
+
+
+@pytest.mark.parametrize('step', ('plan', 'deserialized', 'context', 'bind'))
+def test_failed_load_drops_native_owners_even_with_retained_traceback(runtime, step):
+  import weakref
+  r = runtime
+  native = r.vendor.trt.Runtime(None)
+  refs = []
+
+  class Runtime:
+    def __init__(self, logger):
+      refs.append(weakref.finalize(self, r.events.append, 'release_runtime'))
+
+    def deserialize_cuda_engine(self, raw):
+      engine = native.deserialize_cuda_engine(raw)
+      refs.append(weakref.finalize(engine, r.events.append, 'release_engine'))
+      create = type(engine).create_execution_context
+
+      def context(owner):
+        result = create(owner)
+        refs.append(weakref.finalize(result, r.events.append, 'release_context'))
+        return result
+
+      type(engine).create_execution_context = context
+      return engine
+
+  def observe(point):
+    if point == step:
+      raise MemoryError('injected low RAM')
+
+  r.vendor.trt.Runtime = Runtime
+  r.state['address_ok'] = step != 'bind'
+  plan_hash = hashlib.sha256(r.plan.read_bytes()).hexdigest()
+  with pytest.raises(RuntimeError if step == 'bind' else MemoryError, match='failed to bind|low RAM') as caught:
+    r.checked(r.plan, expected_plan_sha256=plan_hash, on_fe_load=observe)
+  assert caught.value.__traceback__ is not None and not r.live
+  assert not any(ref.alive for ref in refs)
+  expected = ['release_context', 'release_engine', 'release_runtime']
+  assert r.events[-len(refs):] == expected[-len(refs):]
+
+
+def test_failed_graph_retries_do_not_grow_cleanup_list(runtime, monkeypatch):
+  engine = runtime.checked(runtime.plan)
+  cuda = runtime.vendor.cudart
+  instantiate = cuda.graph_instantiate
+  registrations = []
+  register = engine._cleanup.callback
+
+  def track(*args):
+    registrations.append(1)
+    return register(*args)
+
+  monkeypatch.setattr(engine._cleanup, 'callback', track)
+
+  def unavailable(graph):
+    raise RuntimeError('simulated failure')
+
+  monkeypatch.setattr(cuda, 'graph_instantiate', unavailable)
+  try:
+    for _ in range(32):
+      assert not engine.capture_graph()
+      assert 'graph' not in runtime.live and 'exec' not in runtime.live
+    assert not registrations
+    monkeypatch.setattr(cuda, 'graph_instantiate', instantiate)
+    assert engine.capture_graph()
+  finally:
+    engine.close()
+  recovery.verify_cleanup(engine)
+  assert not runtime.live

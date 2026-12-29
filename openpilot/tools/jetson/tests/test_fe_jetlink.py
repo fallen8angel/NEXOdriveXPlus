@@ -213,3 +213,37 @@ def test_cpu_only_build_preparation_uses_the_link_before_tensorrt(tmp_path, monk
     with pytest.raises(ValueError, match='CPU parity'):
       fe.prepare_comparison(tmp_path, tmp_path, result)
   assert result['cpu_replay'] is report and calls == [True]
+
+
+@pytest.mark.parametrize('fault', ['queue', 'total', 'gpu', 'missing'])
+def test_reply_timings_must_match_this_session_sample(vendor, monkeypatch, fault):
+  module, spec = vendor
+  link = module.Replay(spec)
+  image, _ = next(fe.recurrent_stimuli(spec, 1))
+  state = np.zeros(spec.packed_nelem, np.float32)
+  send = link.session._send
+  calls = []
+
+  def execute(feeds):
+    calls.append(True)
+    return dict(outputs=np.zeros((1, 2576), np.float16))
+
+  link.exchange(image, state, True, execute)
+
+  def damage(kind, seq, parts, flags=0):
+    fid, status, gpu, queue, total = module.P.unpack_infer_resp(parts[0])
+    if fault == 'queue':
+      queue = total + 1
+    elif fault == 'total':
+      total += 1
+    elif fault == 'gpu':
+      gpu += 1
+    parts[0] = module.P.pack_infer_resp(fid, status, gpu, queue, total)
+    send(kind, seq, parts, flags)
+
+  monkeypatch.setattr(link.session, '_send', damage)
+  if fault == 'missing':
+    monkeypatch.setattr(module.FrameStats, 'record', lambda *_: None)
+  with pytest.raises(module.LinkError, match='timing'):
+    link.exchange(image, state, False, execute)
+  assert len(calls) == 2 and link.completed == 1 and link.client.dead

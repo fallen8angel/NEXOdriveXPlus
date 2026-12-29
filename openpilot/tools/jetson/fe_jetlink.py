@@ -101,8 +101,16 @@ class Replay:
         raise LinkError('Unexpected FE Jetlink input size')
       self._call = call
       self.engine.run = self.run
+      # Match the response against the local server's own record. A frame
+      # that never recorded timings cannot borrow the preceding sample.
+      samples = self.session.host.frame_stats.samples
+      samples.clear()
       self.session.handle(request)
       wire = self.client.infer_end(seq)
+      gpu_us, queue_us, total_us = self.client.last_timings
+      if (len(samples) != 1 or samples[0][1:] != (total_us, gpu_us)
+          or gpu_us != 0 or not 0 <= queue_us <= total_us):
+        raise LinkError('Unexpected FE Jetlink response timing')
       # A float32 ULP could disappear during conversion to the FE output dtype.
       # Match the complete response, including signed zeros, before feeding any state back.
       if (self._output is None or self.session.frames != fid

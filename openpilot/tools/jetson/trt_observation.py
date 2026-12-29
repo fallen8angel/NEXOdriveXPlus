@@ -32,6 +32,7 @@ import mmap
 import os
 from pathlib import Path
 import stat
+from traceback import clear_frames
 
 ENGINE_SHA = '3bda5e88432cceda3af13fb4a83873befceb006b6dd76ce308c64e660e2f9648'
 PROFILE = 'carrot-offroad-cuda-recovery-v1'
@@ -46,15 +47,24 @@ def _release(errors, function, value):
     errors.append(f"{getattr(function, '__name__', 'release')}: {type(error).__name__}")
 
 
-def _own(cleanup, errors, release, value):
-  # ExitStack creates a callback wrapper and may run out of memory before
-  # it can track the new CUDA allocation. Older entries still unwind normally.
-  try:
-    cleanup.callback(_release, errors, release, value)
-  except MemoryError:
-    _release(errors, release, value)
-    raise
-  return value
+def _reserve_release(cleanup, errors, release):
+  # Reserve the cleanup entry first. Cancellation or OOM can happen on
+  # either side of ExitStack.callback's insertion, even after it succeeded.
+  value = None
+
+  def dispose():
+    if value is not None:
+      _release(errors, release, value)
+
+  def acquire(allocate, *args):
+    nonlocal value
+    if value is not None:
+      raise RuntimeError('CUDA resource already acquired')
+    value = allocate(*args)
+    return value
+
+  cleanup.callback(dispose)
+  return acquire
 
 
 def verify_cleanup(engine):
@@ -175,6 +185,17 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
     safety_profile = PROFILE
 
     def __init__(self, plan_path, log_severity=trt.Logger.WARNING, device=None, *, expected_plan_sha256=None, on_fe_load=None):
+      try:
+        self._initialize(plan_path, log_severity, device, expected_plan_sha256, on_fe_load)
+      except BaseException as error:
+        # The caller may keep the exception across retries. Release references
+        # held by completed load frames (including the mapped plan loader)
+        # before dropping the native context, engine and runtime in that order.
+        clear_frames(error.__traceback__)
+        self.context = self.engine = self.runtime = None
+        raise
+
+    def _initialize(self, plan_path, log_severity, device, expected_plan_sha256, on_fe_load):
       if fe_spec is not None and expected_plan_sha256 is None:
         raise ValueError('FE load requires a verified plan')
       self.logger = trt.Logger(log_severity)
@@ -211,10 +232,9 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       self.graph_exec, self.stream = None, None
       self.cleanup_errors = []
       self._fe_reset_ptr = self.fe_reset_mask = None
-      # Register each allocation immediately, including a device allocation
-      # whose matching pinned-host allocation may fail next.
+      # Device and pinned-host allocations have independent lifetimes.
       with ExitStack() as cleanup:
-        self.stream = _own(cleanup, self.cleanup_errors, cuda.stream_destroy, cuda.stream_create())
+        self.stream = _reserve_release(cleanup, self.cleanup_errors, cuda.stream_destroy)(cuda.stream_create)
         names = layout if fe_spec is not None else (self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors))
         for name in names:
           shape = layout[name] if fe_spec is not None else tuple(self.engine.get_tensor_shape(name))
@@ -225,11 +245,11 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           if fe_spec is not None:
             _reserve_fe_load(pending)
             pending -= size
-          device_ptr = _own(cleanup, self.cleanup_errors, cuda.free, cuda.malloc(size))
+          device_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.free)(cuda.malloc, size)
           if fe_spec is not None:
             _reserve_fe_load(pending)
             pending -= size
-          host_ptr = _own(cleanup, self.cleanup_errors, cuda.host_free, cuda.host_alloc(size))
+          host_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.host_free)(cuda.host_alloc, size)
           self.bindings[name] = vendor.Binding(name, shape, dtype, size, int(device_ptr), int(host_ptr),
             vendor._np_from_ptr(int(host_ptr), shape, dtype), self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT)
           if self.context.set_tensor_address(name, int(device_ptr)) is False:
@@ -241,9 +261,11 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           if pending != features.nbytes:
             raise ValueError('Unexpected FE reset mask size')
           _reserve_fe_load(pending)
-          address = int(_own(cleanup, self.cleanup_errors, cuda.host_free, cuda.host_alloc(pending)))
+          address = int(_reserve_release(cleanup, self.cleanup_errors, cuda.host_free)(cuda.host_alloc, pending))
           self._fe_reset_ptr = address
           self.fe_reset_mask = vendor._np_from_ptr(address, features.shape, np.uint16)
+        # Reserve one graph release across all failed capture attempts.
+        self._instantiate = _reserve_release(cleanup, self.cleanup_errors, graph_exec_destroy)
         self.last_gpu_us = 0
         # Transfer ownership of the actual allocations. A failed binding
         # audit may leave the public handles aliased, missing or changed.
@@ -260,7 +282,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         self._enqueue()
         capturing = False  # EndCapture also ends an invalidated capture.
         graph = cuda.stream_end_capture(self.stream)
-        self.graph_exec = _own(self._cleanup, self.cleanup_errors, graph_exec_destroy, cuda.graph_instantiate(graph))
+        self.graph_exec = self._instantiate(cuda.graph_instantiate, graph)
         return True
       except MemoryError:
         raise
@@ -301,7 +323,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
               _release(self.cleanup_errors, cuda.stream_sync, self._owned_stream)
               raise
       finally:
-        self._owned_stream = self.graph_exec = self.stream = None
+        self._instantiate = self._owned_stream = self.graph_exec = self.stream = None
         self._fe_reset_ptr = self.fe_reset_mask = None
         self.bindings.clear()
         self.inputs.clear()

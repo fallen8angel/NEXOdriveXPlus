@@ -408,7 +408,8 @@ def _zero(feeds):
   return {'outputs': np.zeros((1, 2576), np.float16)}
 
 
-@pytest.mark.parametrize('fault', ['none', 'source', 'candidate', 'version', 'provider', 'exit', 'late'])
+@pytest.mark.parametrize('fault', ['none', 'source', 'candidate', 'version', 'provider', 'exit', 'late',
+                                   'source_drift', 'candidate_drift', 'source_swap', 'candidate_swap'])
 def test_serial_cpu_handoff_and_cli_deadline(monkeypatch, small_spec, fault, capsys):
   import sys
   import jetlink.spec
@@ -429,6 +430,11 @@ def test_serial_cpu_handoff_and_cli_deadline(monkeypatch, small_spec, fault, cap
       self.fp16_images = set() if self.source else {'img', 'big_img'}
 
     def run(self, feeds):
+      role = 'source' if self.source else 'candidate'
+      if fault == role + '_drift':
+        self.session.get_providers = lambda: ['CUDAExecutionProvider']
+      if fault == role + '_swap':
+        self.session = SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'])
       if not self.source:
         now[0] += 50_000_000 if fault in ('late', 'exit') else 1
       return _zero(feeds)
@@ -451,6 +457,11 @@ def test_serial_cpu_handoff_and_cli_deadline(monkeypatch, small_spec, fault, cap
   monkeypatch.setattr(fe, 'PACED_FRAMES', 3)
   monkeypatch.setattr(jetlink.spec, 'spec_from_onnx', lambda *a, **kw: small_spec)
   monkeypatch.setattr(sys, 'argv', ['fe_continuous'] if fault == 'exit' else ['fe_continuous', '--separate'])
+  if fault.endswith(('_swap', '_drift')):
+    with pytest.raises(ValueError, match='backend'):
+      bench.main()
+    assert closed == sessions == ([True] if fault.startswith('source') else [True, False])
+    return
   if fault in ('version', 'provider', 'source', 'candidate'):
     with pytest.raises(ValueError, match='backend|model changed'):
       bench.main()
@@ -662,3 +673,25 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     assert calls == 148 and result['timing_failure_frame'] == 149
   elif fault == 'last':
     assert calls == result['timing_failure_frame'] == frames and result['max_work_ns'] == 50_000_000
+
+
+@pytest.mark.parametrize('staged', [False, True])
+@pytest.mark.parametrize('side', ['source', 'candidate'])
+def test_fingerprinted_cpu_history_cannot_be_changed_during_call(small_spec, staged, side):
+  from openpilot.tools.jetson.fe_jetlink import Replay
+  counts = {'source': 0, 'candidate': 0}
+
+  def build(role):
+    def run(feeds):
+      counts[role] += 1
+      if role == side and counts[role] == 149:
+        feeds['features_buffer'].view(np.uint16).flat[-1] ^= 1
+      return _zero(feeds)
+    return run
+
+  source = build('source')
+  with pytest.raises(ValueError, match='read-only'):
+    if staged:
+      source = bench._capture(small_spec, 150, source)
+    bench.compare(small_spec, None, source, build('candidate'), 150, link=Replay(small_spec))
+  assert counts[side] == 149

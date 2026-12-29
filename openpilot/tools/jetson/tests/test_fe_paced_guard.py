@@ -10,7 +10,7 @@ np = pytest.importorskip('numpy')
 MS = 1_000_000
 
 
-def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None, runtime=12 * MS, terminal=0):
+def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None, runtime=12 * MS, terminal=0, panel_skew=None):
   now = completed = 0
   feeds = {'img': np.zeros(1, np.float16)}
   output = np.zeros((1, 2576), np.float16)
@@ -64,12 +64,24 @@ def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0,
       now += terminal
     return 444 + completed + (skipped if completed == at else 0)
 
+  observed = None
+  def observe():
+    nonlocal observed
+    if completed + 1 == at:
+      observed = now + panel_skew
+    return None  # A missing HUD status alone must not invalidate the GPU clock.
+
+  def clock():
+    nonlocal observed
+    stamp, observed = observed, None
+    return now if stamp is None else stamp
+
   run.io_readbacks = counter
   run.targeted_reset = True
   monkeypatch.setattr(fe, '_sequence', sequence)
   monkeypatch.setattr(fe, '_input_hash', timed_hash)
   monkeypatch.setattr(fe, 'record', verify)
-  return fe.paced_replay(ref, run, plan_sha256='1'*64, clock=lambda: now, sleep=wait)
+  return fe.paced_replay(ref, run, plan_sha256='1'*64, clock=clock, sleep=wait, observe=observe if panel_skew is not None else None)
 
 
 @pytest.mark.parametrize('prepare', [0, 38 * MS - 1])
@@ -139,3 +151,37 @@ def test_last_readback_must_fit_last_slot(monkeypatch, delay):
     assert report['timing_failure_frame'] == 150
     assert report['finished_offset_ns'] == 12 * MS
     assert report['end_offset_ns'] == 50 * MS
+
+
+@pytest.mark.parametrize('skew', [-1, 2 * fe.PERIOD_NS, 0])
+def test_panel_clock_sample_cannot_hide_expired_slot(monkeypatch, skew):
+  # The observation on the final slot must fall between the previous
+  # completion and the ready timestamp. Neither edge may run backwards.
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 21)
+  calls = []
+  result = play(monkeypatch, 21, panel_skew=skew, calls=calls)
+  assert result.get('panel') is None
+  assert fe.paced_passed(result) == (skew == 0)
+  if skew:
+    assert len(calls) == 20 and result['timing_failure_frame'] == 21 and result['late'] == 1
+
+
+@pytest.mark.parametrize('missing', ['launch', 'readbacks'])
+def test_jetlink_gpu_checks_must_travel_together(monkeypatch, missing):
+  import sys
+  # A CPU probe has neither GPU hook. A partial GPU wrapper must not be
+  # mistaken for such a probe or be allowed to skip the pre-launch deadline.
+  monkeypatch.setitem(sys.modules, 'openpilot.tools.jetson.fe_jetlink',
+                      SimpleNamespace(Replay=lambda spec: SimpleNamespace(completed=0, resets=0)))
+  started = []
+
+  def run(*args, **kwargs):
+    pytest.fail('incomplete GPU wrapper reached inference')
+
+  if missing == 'launch':
+    run.io_readbacks = lambda: 444
+  else:
+    run.targeted_reset = True
+  with pytest.raises(ValueError, match='incomplete GPU'):
+    fe._paced_frames(None, run, lambda step: started.append(1), 148, clock=lambda: 0, sleep=None, observe=None, jetlink=True)
+  assert not started

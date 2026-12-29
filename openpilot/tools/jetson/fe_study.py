@@ -12,6 +12,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 
 from openpilot.tools.jetson import fe_gelu, fe_ort, prepare_engine, ssh_preflight
@@ -373,6 +374,85 @@ def verdict(result, *, paced=False):
   return answer
 
 
+class _GpuHistory:
+  """Read overlapping 48-row snapshots off the guard path. Never sample a sensor here."""
+
+  def __init__(self):
+    self.rows = {}
+    self.failures = 0
+    self.completed = False
+    self.stop = threading.Event()
+    self.thread = threading.Thread(target=self.run, daemon=True)
+
+  def run(self):
+    # Carrot server/telemetry.py keeps reads off the caller and expires stale data.
+    # The local history spans ~235 s. Read every 90 s and once when the worker exits.
+    while not self.stop.wait(90):
+      self.collect()
+    if self.completed:
+      self.collect()
+
+  def collect(self):
+    try:
+      from openpilot.tools.jetson.manage import read_performance_history
+      history = read_performance_history()['history']
+      rows = history['samples']
+      if (not all(history.get(k) is True for k in ('available', 'fresh', 'read_only'))
+          or not isinstance(rows, list) or not 1 <= len(rows) <= 48):
+        raise ValueError
+      now, previous = time.monotonic(), -1
+      window = {}
+      for row in rows:
+        stamp = row['jetson_mono_s']
+        if type(stamp) not in (float, int) or not (0 <= stamp <= now and previous < stamp):
+          raise ValueError
+        previous = stamp
+        clock, load, mode = row.get('gpu_clock_mhz'), row.get('gpu_load_pct'), row.get('power_mode')
+        if not (type(clock) in (float, int) and 0 < clock <= 10000 and type(load) in (float, int) and 0 <= load <= 100):
+          clock = load = None
+        window[stamp] = (clock, load, mode.strip() if isinstance(mode, str) and len(mode) <= 72 and mode.strip() else None)
+      # At most eleven windows in the 960 s trial, even with a broken clock.
+      if len(self.rows) + len(window) > 11 * 48:
+        raise ValueError
+      for stamp, point in window.items():
+        self.rows[stamp] = point if self.rows.get(stamp, point) == point else (None, None, None)
+    except Exception:
+      self.failures += 1  # Absent or older local observer. No effect on acceptance.
+
+  def summary(self, row, deadline_ns):
+    # Never wait on an observer stuck in I/O or publish an incomplete snapshot.
+    if (self.thread.is_alive() or row.get('fe_deadline_ns') != deadline_ns
+        or not (_phase_costs(row) or {}).get('paced')):
+      return None
+    marks = row['fe_stage_ns']
+    if marks['closed'] > time.monotonic_ns():
+      return None
+    start, end = marks['paced'] / 1e9, marks['cleanup'] / 1e9
+    samples = modes = changes = 0
+    last, previous = start, None
+    clocks, loads = [], []
+    last_pair, longest = start, 0.
+    for stamp, (clock, load, mode) in sorted(self.rows.items()):
+      if not start <= stamp <= end:
+        continue
+      samples += 1
+      if mode is not None:
+        modes += 1
+        # Don't bridge a missing 5 s mode observation (allow half an interval of jitter).
+        if previous is not None and stamp - last <= 7.5 and previous != mode:
+          changes += 1
+      previous, last = mode, stamp
+      if clock is not None:
+        clocks.append(clock)
+        loads.append(load)
+        longest = max(longest, stamp - last_pair)
+        last_pair = stamp
+    return dict(samples=samples, paired=len(clocks), missing=samples-len(clocks),
+                mode_samples=modes, mode_changes=changes, read_failures=self.failures,
+                longest_unobserved_s=round(max(longest, end-last_pair), 3), clock_min_mhz=min(clocks, default=None),
+                clock_max_mhz=max(clocks, default=None), load_max_pct=max(loads, default=None))
+
+
 def supervise(root, release, config, cache, lock, supervisor, *, paced=False, sidecar=False):
   # Same fork-before-refresh ordering as the existing level5 watchdog.
   require(len(os.listdir('/proc/self/task')) == 1 and 'tensorrt' not in sys.modules, 'SUPERVISOR_NOT_CLEAN')
@@ -383,6 +463,7 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
       return time.monotonic() - sampled < 2.
     return reverse(port) == port
   lease = supervisor.GuardLease(refresh)
+  observer = _GpuHistory() if paced else None
   def check():
     if time.monotonic_ns() >= deadline_ns:
       raise TimeoutError('FE watchdog deadline reached')
@@ -392,6 +473,11 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
       return time.monotonic() - sampled < 2.
     if lease.thread is None:
       lease.start()
+      if observer is not None:
+        try:
+          observer.thread.start()  # Only after the fork and verified Offroad lease.
+        except RuntimeError:
+          observer.failures += 1
     return lease.allowed()
   def disk():
     return shutil.disk_usage(cache).free >= supervisor.DISK_FLOOR
@@ -404,12 +490,20 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
     try:
       stats = supervisor.supervise(child, check, supervisor.available, disk, MODEL_SHA, fe_gelu.TRIAL, timeout=WATCHDOG_S)
       require(check() and stats.get('guard_passed') is True, 'WATCHDOG_LOST')
+      if observer is not None:
+        observer.completed = True
     finally:
+      if observer is not None:
+        observer.stop.set()
       require(lease.close() and not lease.failure, 'WATCHDOG_CLOSE')
     require(reverse(port) == port and still_current(root, release, config, lock), 'FINAL_GUARD')
     check_runtime(root, release, json.loads(config))
     record = json.loads((stage/'result.json').read_text())
     result = verdict(record, paced=paced)
+    if observer is not None and 'paced' in result.get('phase_elapsed_ns', {}):
+      summary = observer.summary(record['trials'][0], deadline_ns)
+      if summary is not None:
+        result['paced_history'] = summary
     if sidecar:
       cpu = record.get('cpu_replay')
       result['ort_sidecar_loaded'] = (record.get('ort_sidecar_loaded') is True and fe_gelu.accepted(cpu)

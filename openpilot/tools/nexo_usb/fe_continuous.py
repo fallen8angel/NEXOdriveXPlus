@@ -119,7 +119,7 @@ def _capture(spec, frames, run):
     source.step_into(image, state, inputs)
     del image
     normalized = bytes.fromhex(fe._input_hash(inputs, original=True))
-    expected = run(inputs)
+    expected = run(fe._readonly_feeds(inputs))
     validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
     values = expected['outputs']
     records.append(raw + normalized + values.tobytes())
@@ -226,7 +226,7 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
         expected_inputs = fe._input_hash(original, original=True)
         hashed = clock()
       if not staged:
-        pending = worker.submit(reference, original)
+        pending = worker.submit(reference, fe._readonly_feeds(original) if link is not None else original)
       sent = clock()
       if link is None:
         entered = launched = sent
@@ -247,7 +247,7 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
           history.update(wanted.encode('ascii'))
           verified += 1
           launched = clock()
-          outputs = candidate(prepared)
+          outputs = candidate(fe._readonly_feeds(prepared))
           finished = clock()
           return outputs
 
@@ -308,25 +308,38 @@ def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, o
     if digest(source) != MODEL_SHA or digest(candidate) != fe.CANDIDATE:
       raise ValueError('FE replay model changed')
 
-  def check_session(cpu, images):
-    if (cpu.session.get_providers() != ['CPUExecutionProvider'] or cpu.evidence['version'] != VERSION
-        or cpu.evidence['graph_optimization'] != 'disabled' or cpu.fp16_images != images):
-      raise ValueError('Unexpected ONNX Runtime CPU backend')
+  def checked_runner(cpu, images):
+    session = cpu.session
+
+    def check():
+      if (cpu.session is not session or session.get_providers() != ['CPUExecutionProvider']
+          or cpu.evidence['version'] != VERSION or cpu.evidence['graph_optimization'] != 'disabled'
+          or cpu.fp16_images != images):
+        raise ValueError('Unexpected ONNX Runtime CPU backend')
+
+    def run(feeds):
+      check()
+      result = cpu.run(feeds)
+      check()  # An in-call fallback or replacement invalidates even the last prediction.
+      return result
+
+    check()
+    return run
 
   def play(reference):
     with closing(CPUReference(candidate, threads=1, bounded_memory=True)) as test:
-      check_session(test, {'img', 'big_img'})
-      return compare(spec, None, reference, test.run, frames, progress, link=Replay(spec), on_slow=on_slow)
+      return compare(spec, None, reference, checked_runner(test, {'img', 'big_img'}), frames,
+                     progress, link=Replay(spec), on_slow=on_slow)
 
   _contract(spec, frames)
   check_models()
   start = time.monotonic_ns()
   with closing(CPUReference(source, threads=1, bounded_memory=True)) as ref:
-    check_session(ref, set())
+    # Do not hold the runner (and its session) across the serial handoff.
     if separate:
-      saved = _capture(spec, frames, ref.run)
+      saved = _capture(spec, frames, checked_runner(ref, set()))
     else:
-      report = play(ref.run)
+      report = play(checked_runner(ref, set()))
   if separate:
     prepared = time.monotonic_ns()
     check_models()

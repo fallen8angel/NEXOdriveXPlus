@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '47358cb0d5731bca57482b9770c45fdd7e976a7b8b589f886d9745c71672e7fe'
+PAYLOAD_SHA = 'bcd4c7520c08f830226bacc5d8a5b462b0ad2da716e1afbfa3010e2314da0555'
 
 
 class Stop(RuntimeError):
@@ -664,6 +664,29 @@ def validate_paced(reply):
     raise Stop('GPU 장시간 시험 증거가 불완전합니다.')
 
 
+def show_paced_history(history, elapsed_ns):
+  # Diagnostic only. Do not echo power mode strings or infer throttling.
+  counts = ('samples', 'paired', 'missing', 'mode_samples', 'mode_changes', 'read_failures')
+  if (not isinstance(history, dict) or type(elapsed_ns) is not int or not 0 < elapsed_ns < 960_000_000_000
+      or not all(type(history.get(k)) is int and 0 <= history[k] <= 11 * 48 for k in counts)):
+    return False
+  total, paired, missing, modes, changes, failures = (history[k] for k in counts)
+  gap = history.get('longest_unobserved_s')
+  low, high, load = (history.get(k) for k in ('clock_min_mhz', 'clock_max_mhz', 'load_max_pct'))
+  if (paired + missing != total or modes > total or changes > max(0, modes - 1) or failures > 11
+      or type(gap) not in (int, float) or not 0 <= gap <= round(elapsed_ns / 1e9, 3)
+      or (not paired and (any(v is not None for v in (low, high, load)) or gap != round(elapsed_ns / 1e9, 3)))
+      or (paired and (not all(type(v) in (int, float) for v in (low, high, load))
+                      or not 0 < low <= high <= 10000 or not 0 <= load <= 100))):
+    return False
+  print(f'장시간 재생 중 성능 이력 {total}개 · GPU 클럭과 부하 동시 확인 {paired}개 · 값 누락 {missing}개')
+  if paired:
+    print(f'GPU 클럭 범위 {low}~{high}MHz · 최대 부하 {load}% · 각각 다른 시점일 수 있습니다.')
+  print(f'양 끝을 포함한 GPU 관측 최대 간격 {gap}초 · 전력 모드 표본 {modes}개 · 연속 표본 간 변경 {changes}회')
+  print(f'전체 감시 중 이력 조회 실패 {failures}회 · GPU 온도·전력 제한과 지연 원인은 미확인입니다.')
+  return True
+
+
 def summarize(reply, run, *, paced=False):
   if not isinstance(reply, dict):
     raise Stop('Jetson 응답 형식 오류입니다.')
@@ -747,6 +770,8 @@ def summarize(reply, run, *, paced=False):
         for key, title in stages:
           if key in costs:
             print(f'{title} 구간 {costs[key] / 1e9:.3f}초')
+        if paced and 'paced' in costs and not show_paced_history(reply.get('paced_history'), costs['paced']):
+          print('장시간 재생 중 GPU 클럭·부하 이력을 확인할 수 없습니다.')
     if type(reply.get('build_min_mib')) is int:
       print('빌드 중 최소 여유 RAM', reply['build_min_mib'], 'MiB')
     elif type(reply.get('sampled_build_min_mib')) is int:

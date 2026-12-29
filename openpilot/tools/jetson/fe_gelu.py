@@ -958,9 +958,11 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     nonlocal previous, count, requests, resets
     # One bounded status read per second in the worker, counted against the
     # same budget as queue preparation. The safety supervisor never waits for it.
+    observed = None
     if observe is not None and count % 20 == 0:
       point = observe()
-      panel.append((tick(), point))
+      observed = tick()
+      panel.append((observed, point))
     slot = start + count * PERIOD_NS
     now = tick()
     # _sequence may prepare this input immediately after the preceding
@@ -970,7 +972,8 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     deadline = slot + PERIOD_NS - early
     # Keep completed-slot maxima separate from the first missed launch.
     # A backward sample can otherwise disappear inside the next sleep.
-    if now < (start if previous is None else previous):
+    earliest = start if previous is None else previous
+    if now < earliest or (observed is not None and not earliest <= observed <= now):
       result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot)
       raise Finished
     if now < slot:
@@ -1066,6 +1069,10 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   # CPU callable can exercise the schedule but cannot prove GPU execution.
   readbacks = _readback_counter(run)
   targeted_reset = getattr(run, 'targeted_reset', False) is True
+  # Jetlink CPU probes have neither hook. A partial GPU adapter can count
+  # readbacks yet silently skip the per-frame sentinel and launch deadline.
+  if jetlink and targeted_reset != (readbacks is not None):
+    raise ValueError('FE Jetlink replay has incomplete GPU checks')
   before = readbacks() if readbacks is not None else 0
   if type(before) is not int or before < 0:
     raise ValueError('Invalid FE readback count')
