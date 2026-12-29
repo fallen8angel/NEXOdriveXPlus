@@ -452,6 +452,36 @@ def fe_cpu_reserved(marks):
   return isinstance(marks, dict) and all(fe_heap_reserved(marks.get(stage)) for stage in ('export', 'reference', 'cpu', 'handoff'))
 
 
+def _fe_paced_clock(row):
+  """Check the parent's absolute deadline before setup and again at the first slot."""
+  from openpilot.tools.jetson import fe_gelu
+  deadline = row.get('fe_deadline_ns')
+  required = fe_gelu.PACED_FRAMES * fe_gelu.PERIOD_NS
+  entered = time.monotonic_ns()
+
+  def admit(now):
+    if type(deadline) is int and now >= entered:
+      remaining = row['paced_remaining_ns'] = max(0, deadline - now)
+      if remaining >= required:
+        return
+    row['state'] = 'fe_paced_budget'
+    raise TimeoutError('Insufficient FE watchdog time for all paced slots')
+
+  admit(entered)
+  first = True
+
+  def clock():
+    nonlocal first
+    now = time.monotonic_ns()
+    if first:
+      # paced_replay sets its origin only after creating the Jetlink session.
+      admit(now)
+      first = False
+    return now
+
+  return clock
+
+
 def compare_outputs(observed, expected):
   import numpy as np
   result = {}
@@ -711,7 +741,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('FE GPU replay differs from original CPU or missed the 50 ms call budget')
       if trial.get('paced') is True:
         row['state'] = 'fe_paced'
-        row['paced'] = fe_gelu.paced_replay(fe_reference, replay, plan_sha256=row['plan_sha256'], observe=fe_gelu.panel_sample, jetlink=True)
+        row['paced'] = fe_gelu.paced_replay(fe_reference, replay, plan_sha256=row['plan_sha256'], observe=fe_gelu.panel_sample,
+                                           jetlink=True, clock=_fe_paced_clock(row))
         _inference_boundary(row, 'paced')
         if not fe_gelu.paced_passed(row['paced'], require_jetlink=True) or row['paced']['replay_sha256'] != gpu['replay_sha256']:
           raise ValueError('FE 9001-slot replay failed')
@@ -807,7 +838,7 @@ def _fe_builder_reads(build, result):
     build.available_bytes = read
 
 
-def worker(root, release, stage, samples=100, selected_trial=None, *, paced=False, fe_sidecar=False):
+def worker(root, release, stage, samples=100, selected_trial=None, *, paced=False, fe_sidecar=False, fe_deadline_ns=None):
   """The parent's existing Offroad/timeout/configuration guards cover every trial."""
   import os
   import sys
@@ -831,7 +862,7 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
       trial, fe_reference = fe_gelu.isolated_comparison(release / MODEL, stage / 'models', result, sidecar=fe_sidecar)
       if not fe_cpu_reserved(result.get('heap')):
         raise MemoryError('FE CPU reserve below 2 GiB or unknown')
-      trials = [dict(trial, paced=paced, optimization_level=1)]
+      trials = [dict(trial, paced=paced, optimization_level=1, fe_deadline_ns=fe_deadline_ns)]
       store(report, result)
     import tensorrt as trt
     import platform

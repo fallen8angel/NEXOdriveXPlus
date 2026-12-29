@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
+from itertools import pairwise
 import json
 from pathlib import Path
 import platform
@@ -24,7 +25,35 @@ def queued_inputs(queue, image, state, *, original):
   return feeds
 
 
-def compare(spec, queue_type, reference, candidate, frames, progress=None, *, link=None, clock=time.monotonic_ns):
+_PHASES = ('between', 'stimulus', 'queue', 'reference_hash', 'submit', 'request',
+           'candidate_hash', 'candidate', 'reply', 'reference_wait', 'output_check')
+
+
+def _timing_summary(samples, linked, on_slow):
+  """Report correlated slow frames after replay. Never add independent percentiles."""
+  import numpy as np
+  phases = dict(zip(_PHASES, samples.T, strict=True))
+  total = samples.sum(axis=1)
+  late = np.flatnonzero(total >= fe.PERIOD_NS)
+  result = dict(pairs_at_least_50_ms=len(late), elapsed_s=int(total.sum()) / 1e9)
+  if on_slow is None:
+    result['slow_pairs_ns'] = []
+  for index in late:
+    row = dict(frame=int(index) + 1, pair=int(total[index]))
+    row.update(zip(_PHASES, samples[index].tolist(), strict=True))
+    if on_slow is None:
+      result['slow_pairs_ns'].append(row)
+    else:
+      on_slow(row)
+  if linked:
+    phases['jetlink'] = phases['request'] + phases['reply']
+  phases['pair'] = total
+  for name, values in phases.items():
+    result[name + '_ms'] = dict(samples=len(values), maximum=int(values.max()) / 1e6, p95=float(np.percentile(values, 95)) / 1e6)
+  return result
+
+
+def compare(spec, queue_type, reference, candidate, frames, progress=None, *, link=None, clock=time.monotonic_ns, on_slow=None):
   """Keep one pair in flight and no previous image/output list. Never reset on mismatch."""
   import numpy as np
   if (spec.sha256 != MODEL_SHA or spec.frame_skip != 4 or spec.packed_nelem != 524 or spec.feat_dim != 512
@@ -40,23 +69,34 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
   states = np.zeros((2, spec.packed_nelem), np.float32)
   before, after = hashlib.sha256(), hashlib.sha256()
   result = dict(synthetic=True, gpu_verified=False, physical_hud_verified=False, driving_approved=False)
-  durations, calls, transfers, checks = [], [], [], []
+  # At most 9001 x 11 signed nanosecond deltas. No retained tensors, no
+  # per-frame logging on the measured path, even if every pair is late.
+  samples = np.empty((frames, len(_PHASES)), np.int64)
   history = hashlib.sha256()
   verified = 0
-  started = previous = clock()
+  previous = clock()
   with ThreadPoolExecutor(max_workers=1) as worker:
-    for image, controls in fe.recurrent_stimuli(spec, frames):
-      i = len(durations) + 1
+    stimuli = iter(fe.recurrent_stimuli(spec, frames))
+    for i in range(1, frames + 1):
+      drawing = clock()
+      try:
+        image, controls = next(stimuli)
+      except StopIteration as exc:
+        raise ValueError(f'Missing FE stimulus at frame {i}') from exc
       image.flags.writeable = False
       states[:, :12] = controls
+      drawn = clock()
       if link is None:
         original = queued_inputs(queues[0], image, states[0], original=True)
         trial = queued_inputs(queues[1], image, states[1], original=False)
+        queued = hashed = clock()
       else:
         # This queue sees only reference predictions. Never use the session's
         # assembled tensors as their own oracle, even after frame 148.
         source.step_into(image, states[0], original)
+        queued = clock()
         expected_inputs = fe._input_hash(original, original=True)
+        hashed = clock()
       pending = worker.submit(reference, original)
       sent = clock()
       if link is None:
@@ -69,6 +109,10 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
         def execute(prepared, *, frame=i, wanted=expected_inputs):
           nonlocal entered, launched, finished, verified
           entered = clock()
+          # A changed FP32 control or feedback word may round to the same
+          # FP16 queue value. The reference state never crosses the wire.
+          if not np.array_equal(states[0].view(np.uint32), states[1].view(np.uint32)):
+            raise ValueError(f'FE packed state changed at frame {frame}')
           if verified != frame - 1 or fe._input_hash(prepared) != wanted:
             raise ValueError(f'FE Jetlink input history changed at frame {frame}')
           history.update(wanted.encode('ascii'))
@@ -79,11 +123,13 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
           return outputs
 
         observed = link.exchange(image, states[1], i == 1, execute)
+        if not np.array_equal(states[0].view(np.uint32), states[1].view(np.uint32)):
+          raise ValueError(f'FE packed state changed after reply at frame {i}')
         if (verified != i or type(link.completed) is not int or link.completed != i
             or type(link.resets) is not int or link.resets != 1):
           raise ValueError(f'Incomplete FE Jetlink history at frame {i}')
-      returned = clock()
       del image
+      returned = clock()
       expected = pending.result()
       checking = clock()
       fe.record(result, 'recurrent', observed, expected)
@@ -92,28 +138,28 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
         state[12:] = values[0, spec.output_slices['hidden_state']]
         evidence.update(values.tobytes())
       end = clock()
-      if not previous <= sent <= entered <= launched < finished <= returned <= checking <= end:
+      ticks = (previous, drawing, drawn, queued, hashed, sent, entered, launched, finished, returned, checking, end)
+      if (any(type(t) is not int or not 0 <= t < 1 << 63 for t in ticks)
+          or launched >= finished or any(a > b for a, b in pairwise(ticks))):
         raise ValueError('FE continuous replay clock reversed or stalled')
-      durations.append(end - previous)
-      calls.append(finished - launched)
-      transfers.append((entered - sent) + (returned - finished))
-      checks.append(end - checking)
+      samples[i - 1] = [b - a for a, b in pairwise(ticks)]
       previous = end
       if progress and (i % 500 == 0 or i == frames):
         progress(i, result['recurrent']['different_values'])
       if link is not None and result['recurrent']['different_values']:
         # The reference history can no longer attest the next candidate input.
         break
+    else:
+      exhausted = object()
+      if next(stimuli, exhausted) is not exhausted:
+        raise ValueError('Extra FE stimulus')
   row = result.get('recurrent', {})
   if link is not None:
     result.update(jetlink_frames=link.completed, jetlink_resets=link.resets, verified_inputs=verified, inputs_sha256=history.hexdigest())
   # Unpaced, paired CPU work. Include the next stimulus, both histories and
   # reference waits in the total. These diagnostics cannot approve GPU timing.
-  for name, values in (('pair_ms', durations), ('candidate_ms', calls), ('output_check_ms', checks), ('jetlink_ms', transfers)):
-    if values and (name != 'jetlink_ms' or link is not None):
-      result[name] = dict(samples=len(values), maximum=max(values)/1e6, p95=float(np.percentile(values, 95))/1e6)
-  result.update(elapsed_s=(previous - started)/1e9, pairs_at_least_50_ms=sum(ns >= fe.PERIOD_NS for ns in durations),
-                reference_outputs_sha256=before.hexdigest(),
+  result.update(_timing_summary(samples[:i], link is not None, on_slow))
+  result.update(reference_outputs_sha256=before.hexdigest(),
                 candidate_outputs_sha256=after.hexdigest(),
                 bit_exact=fe._exact_row(row, frames) and before.digest() == after.digest())
   return result
@@ -139,12 +185,15 @@ def main():
     def progress(n, differences):
       print(json.dumps(dict(completed=n, differences=differences)), flush=True)
 
+    def slow_pair(row):
+      print(json.dumps(dict(slow_pair_ns=row)))
+
     with (closing(CPUReference(source, threads=1, bounded_memory=True)) as ref,
           closing(CPUReference(trial['onnx'], threads=1, bounded_memory=True)) as test):
       for backend in (ref, test):
         if backend.session.get_providers() != ['CPUExecutionProvider'] or backend.evidence['version'] != VERSION:
           raise ValueError('Unexpected ONNX Runtime CPU backend')
-      report = compare(spec, PolicyQueues, ref.run, test.run, fe.PACED_FRAMES, progress, link=Replay(spec))
+      report = compare(spec, PolicyQueues, ref.run, test.run, fe.PACED_FRAMES, progress, link=Replay(spec), on_slow=slow_pair)
     if digest(source) != MODEL_SHA or digest(Path(trial['onnx'])) != fe.CANDIDATE:
       raise ValueError('FE replay model changed')
     report.update(machine=platform.machine(), ort_version=VERSION, source_sha256=MODEL_SHA, candidate_sha256=fe.CANDIDATE)

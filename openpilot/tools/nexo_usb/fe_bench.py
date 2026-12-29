@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '0ca061a9328c9323dec5b4bc65a76017946c4b7061ff20dff66fbdb10a03cca3'
+PAYLOAD_SHA = 'f124f8052eedd38ffd7c7993812d9ddde5fb9c54cec479d7a87511d9a443a158'
 
 
 class Stop(RuntimeError):
@@ -634,7 +634,9 @@ def validate_replay(reply):
 def validate_paced(reply):
   """Check the standalone terminal's bounded copy of the worker evidence."""
   metrics = reply.get('paced')
+  remaining = reply.get('paced_remaining_ns')
   if (not exact_counts(metrics, 9001) or reply.get('physical_hud_verified') is not False
+      or type(remaining) is not int or not 450_050_000_000 <= remaining <= 960_000_000_000
       or not isinstance(reply.get('replay_sha256'), str) or not re.fullmatch('[a-f0-9]{64}', reply['replay_sha256'])
       or reply['replay_sha256'] != metrics.get('replay_sha256')
       or reply.get('vehicle_fallback_verified') is not False
@@ -769,6 +771,11 @@ def summarize(reply, run, *, paced=False):
         if isinstance(row, dict):
           print(device.upper(), group, {label(k): v for k, v in row.items() if type(v) in (int, float)})
     if paced:
+      remaining = reply.get('paced_remaining_ns')
+      if type(remaining) is int and 0 <= remaining <= 960_000_000_000:
+        print(f'장시간 시험 직전 감시 잔여 시간 {remaining / 1e9:.9f}초 · 9,001개 시간 구간에 450.05초가 필요합니다.')
+      if reply.get('reason') == 'GPU_9001_BUDGET':
+        print('감시 잔여 시간이 부족하거나 확인되지 않아 장시간 시험을 승인하지 않습니다.')
       if not show_panel(reply.get('panel')):
         print('HUD 패널 쓰기 기록이 없거나 불완전해 속도 판정을 보류합니다.')
       print('실제 HUD 20fps와 GPU 동시 완주 및 실차 장애 복귀는 미검증입니다.')

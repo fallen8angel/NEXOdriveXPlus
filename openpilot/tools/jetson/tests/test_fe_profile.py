@@ -285,7 +285,7 @@ def test_paced_never_implicit(monkeypatch):
   assert not fe_study.verdict(proof(), paced=True)['synthetic_passed']
 
 
-def paced_reply(**changes):
+def paced_reply(*, remaining_ns=500_000_000_000, **changes):
   from openpilot.tools.jetson.tests.test_fe_study import proof
   result = proof()
   paced = dict(io_readbacks=9001, jetlink_frames=8513, jetlink_resets=61, physical_hud_verified=False,
@@ -295,15 +295,25 @@ def paced_reply(**changes):
   cpu, row = result['cpu_replay'], result['trials'][0]
   paced['replay_sha256'] = fe.paced_binding(cpu['reference'], cpu['reference_outputs_sha256'], row['plan_sha256'])
   row['paced'] = {**paced, **changes}
+  row['paced_remaining_ns'] = remaining_ns
   row['inference_checkpoints']['paced'] = 3 << 30
   return dict(fe_study.verdict(result, paced=True), phase='complete', driving_approved=False,
               production_cache_published=False, model_verified=True, display_only=True, reverse_offroad=True,
               missing=[], min_ram_mib=3000, ram_mib=7000, required_mib=6656, free_mib=5000, required_free_mib=4096)
 
 
-@pytest.mark.parametrize('gap', [50_000_000, 50_000_001])
-def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, capsys):
-  reply = paced_reply(max_gap_ns=gap)
+@pytest.mark.parametrize('remaining_ns', [None, True, 450_049_999_999, 450_050_000_000., 960_000_000_001])
+def test_paced_verdict_rejects_unverified_watchdog_budget(remaining_ns, capsys):
+  reply = paced_reply(remaining_ns=remaining_ns)
+  assert not reply['synthetic_passed'] and reply['reason'] == 'GPU_9001_BUDGET'
+  with pytest.raises(fe_bench.Stop, match='GPU_9001_BUDGET'):
+    fe_bench.summarize(reply, True, paced=True)
+  assert '감시 잔여 시간' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('gap,remaining_ns', [(50_000_000, 450_050_000_000), (50_000_001, 960_000_000_000)])
+def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining_ns, capsys):
+  reply = paced_reply(remaining_ns=remaining_ns, max_gap_ns=gap)
   fe_bench.summarize(json.loads(json.dumps(reply)), True, paced=True)
   text = capsys.readouterr().out
   assert '고정 구간 9,001회 통과' in text and '속도 판정을 보류' in text
@@ -321,10 +331,12 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, capsys):
   ('max_slot_ns', 50_000_000), ('max_abs_error', float('nan')), ('max_abs_error', 1.),
   ('first_difference', 1), ('first_index', 0), ('hidden_differences', 1), ('signed_zeros', False),
   ('signed_zeros', 1), ('physical_hud_verified', True), ('vehicle_fallback_verified', True),
+  ('paced_remaining_ns', None), ('paced_remaining_ns', True), ('paced_remaining_ns', 450_049_999_999),
+  ('paced_remaining_ns', 450_050_000_000.), ('paced_remaining_ns', 960_000_000_001),
 ])
 def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
   reply = paced_reply()
-  target = reply if key.endswith('_verified') else reply['paced']
+  target = reply if key.endswith('_verified') or key == 'paced_remaining_ns' else reply['paced']
   if value is None:
     target.pop(key)
   else:

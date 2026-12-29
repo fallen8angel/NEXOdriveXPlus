@@ -20,6 +20,7 @@ from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 ROOT = prepare_engine.ROOT
 BENCHMARK_SAMPLES = 20
+WATCHDOG_S = 960
 
 
 class Blocked(RuntimeError):
@@ -111,7 +112,7 @@ def check_vendor_imports(vendor):
       require(source and Path(source).resolve(strict=True) in allowed, 'JETLINK_IMPORT')
 
 
-def worker(parent, release, stage, paced=False, sidecar=False):
+def worker(parent, release, stage, paced=False, sidecar=False, deadline_ns=None):
   from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor
   supervisor.child_session(parent)
   os.nice(5)
@@ -124,7 +125,8 @@ def worker(parent, release, stage, paced=False, sidecar=False):
   tempfile.tempdir = str(stage)
   from openpilot.tools.jetson.nexo_n16_upstream_audit import VENDOR
   check_vendor_imports(release / VENDOR)
-  engine_experiments.worker(ROOT, release, stage, BENCHMARK_SAMPLES, fe_gelu.TRIAL, paced=paced, fe_sidecar=sidecar)
+  engine_experiments.worker(ROOT, release, stage, BENCHMARK_SAMPLES, fe_gelu.TRIAL, paced=paced, fe_sidecar=sidecar,
+                            fe_deadline_ns=deadline_ns)
 
 
 def verdict(result, *, paced=False):
@@ -237,7 +239,7 @@ def verdict(result, *, paced=False):
     answer.update(gpu_io_readbacks=gpu['io_readbacks'], gpu_jetlink_frames=gpu['jetlink_frames'], gpu_jetlink_resets=gpu['jetlink_resets'])
     answer.update(output_sha256=digests[0], reference_sha256=fe.reference_binding(cpu['reference']),
                   replay_sha256=gpu['replay_sha256'])
-  if row.get('failed_phase') in ('building', 'loading', 'synthetic_inference', 'fe_replay', 'fe_paced'):
+  if row.get('failed_phase') in ('building', 'loading', 'synthetic_inference', 'fe_replay', 'fe_paced', 'fe_paced_budget'):
     answer['failed_phase'] = row['failed_phase']
   detail = row.get('failure_diagnosis')
   if isinstance(detail, dict) and detail.get('category') in ('onnx_parse_failed', 'conv_gelu_tactic_unavailable',
@@ -293,6 +295,12 @@ def verdict(result, *, paced=False):
           'samples', 'maximum', 'p95', 'at_least_50_ms')}
   if paced:
     record = row.get('paced')
+    budget = row.get('paced_remaining_ns')
+    if type(budget) is int and 0 <= budget <= WATCHDOG_S * 10**9:
+      answer['paced_remaining_ns'] = budget
+    if ('cleanup_error' not in row and (row.get('failed_phase') == 'fe_paced_budget'
+                                       or (checked and answer.get('paced_remaining_ns', 0) < fe.PACED_FRAMES * fe.PERIOD_NS))):
+      return dict(answer, synthetic_passed=False, reason='GPU_9001_BUDGET')
     paced_ok = fe.paced_passed(record, require_jetlink=True)
     if checked:
       paced_ok = paced_ok and record['replay_sha256'] == answer['replay_sha256']
@@ -352,6 +360,8 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
     return reverse(port) == port
   lease = supervisor.GuardLease(refresh)
   def check():
+    if time.monotonic_ns() >= deadline_ns:
+      raise TimeoutError('FE watchdog deadline reached')
     if not still_current(root, release, config, lock):
       return False
     if child.pid is None:
@@ -363,9 +373,11 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
     return shutil.disk_usage(cache).free >= supervisor.DISK_FLOOR
   with tempfile.TemporaryDirectory(prefix='nexo-fe-private-', dir=cache) as scratch:
     stage = Path(scratch)
-    child = multiprocessing.get_context('fork').Process(target=worker, args=(os.getpid(), release, stage, paced, sidecar))
+    # Preparation, both replays and teardown share one deadline. Never restart the clock at the build.
+    deadline_ns = time.monotonic_ns() + WATCHDOG_S * 10**9
+    child = multiprocessing.get_context('fork').Process(target=worker, args=(os.getpid(), release, stage, paced, sidecar, deadline_ns))
     try:
-      stats = supervisor.supervise(child, check, supervisor.available, disk, MODEL_SHA, fe_gelu.TRIAL, timeout=960)
+      stats = supervisor.supervise(child, check, supervisor.available, disk, MODEL_SHA, fe_gelu.TRIAL, timeout=WATCHDOG_S)
       require(check() and stats.get('guard_passed') is True, 'WATCHDOG_LOST')
     finally:
       require(lease.close() and not lease.failure, 'WATCHDOG_CLOSE')

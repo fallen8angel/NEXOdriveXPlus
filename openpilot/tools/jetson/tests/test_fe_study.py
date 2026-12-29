@@ -221,6 +221,37 @@ def test_failed_long_replay_preserves_only_the_completed_short_comparison():
   assert not study.verdict(result, paced=True)['gpu_bit_exact']
 
 
+@pytest.mark.parametrize('elapsed_ns,setup_ns', [
+  (510_000_000_000, 0), (509_950_000_001, 0), (509_950_000_000, 1), (509_950_000_000, 0),
+])
+def test_paced_watchdog_charges_all_slots_including_setup(monkeypatch, elapsed_ns, setup_ns):
+  from openpilot.tools.jetson import engine_experiments
+  now = 10**12 + elapsed_ns
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  result = proof()
+  row = result['trials'][0]
+  row.update(state='fe_paced', fe_deadline_ns=10**12 + 960_000_000_000)
+  if elapsed_ns + setup_ns == 509_950_000_000:
+    clock = engine_experiments._fe_paced_clock(row)
+    assert clock() == now and row['paced_remaining_ns'] == 450_050_000_000
+    now += 450_000_000_000
+    assert clock() == now  # Do not reserve a second 9,001-frame run.
+    return
+  with pytest.raises(TimeoutError, match='watchdog'):
+    clock = engine_experiments._fe_paced_clock(row)
+    assert setup_ns  # No session setup if already too late.
+    now += setup_ns
+    clock()
+  row.update(failed_phase=row['state'], state='failed')
+  result['state'] = 'failed'
+  answer = study.verdict(result, paced=True)
+  assert answer['reason'] == 'GPU_9001_BUDGET' and not answer['synthetic_passed']
+  assert answer['paced_remaining_ns'] == 960_000_000_000 - elapsed_ns - setup_ns
+  assert 'paced' not in answer and 'paced' not in answer['inference_checkpoints_mib']
+  row['cleanup_error'] = 'private/path'
+  assert study.verdict(result, paced=True)['reason'] == 'ENGINE_CLEANUP'
+
+
 @pytest.mark.parametrize('failure', ['missing', 'published', 'activation', 'cleanup', 'sha', 'different', 'raw', 'slow', 'cpu'])
 def test_verdict_rejects_incomplete_or_inexact_claims(failure):
   result = proof()
@@ -330,19 +361,25 @@ def test_incomplete_response_or_run_flag_is_not_a_pass(capsys):
   assert 'secret' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('loss', ['before', 'after', 'none'])
+@pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout'])
 def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   stage = []
   observed = []
+  now = 3_000_000_000
   def current(*_):
     observed.append(True)
     return loss == 'none' or (loss == 'after' and len(observed) == 1)
   def child(*, target, args):
+    nonlocal now
     assert target is study.worker
     assert args[3] is False
+    assert args[5] == now + 960_000_000_000
+    if loss == 'timeout':
+      now = args[5]
     stage.append(args[2])
     return SimpleNamespace(pid=None)
   def monitor(proc, check, *_a, **_kw):
+    assert _kw['timeout'] == 960
     if not check():
       raise study.Blocked('entry')
     proc.pid = 42
@@ -350,6 +387,7 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
     (stage[0]/'experiment.plan').write_bytes(b'private')
     return dict(guard_passed=True, minimum_available_bytes=3 << 30)
   monkeypatch.setattr(study, 'still_current', current)
+  monkeypatch.setattr(study, 'time', SimpleNamespace(monotonic=lambda: now / 1e9, monotonic_ns=lambda: now))
   monkeypatch.setattr(study, 'reverse', lambda *args: 22)
   monkeypatch.setattr(study, 'check_runtime', lambda *_: None)
   monkeypatch.setattr(study, 'os', SimpleNamespace(listdir=lambda *_: ['1'], getpid=os.getpid))
@@ -360,6 +398,9 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   if loss == 'none':
     report = study.supervise(*args)
     assert report['synthetic_passed'] and report['min_ram_mib'] == 3072
+  elif loss == 'timeout':
+    with pytest.raises(TimeoutError, match='watchdog'):
+      study.supervise(*args)
   else:
     with pytest.raises(study.Blocked):
       study.supervise(*args)

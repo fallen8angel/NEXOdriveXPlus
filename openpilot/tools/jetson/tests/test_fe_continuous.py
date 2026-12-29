@@ -250,3 +250,152 @@ def test_continuous_jetlink_checks_each_call_and_charges_final_validation(small_
     assert report['recurrent']['signed_zeros'] == 1 and report['recurrent']['first_difference'] == frames
   with pytest.raises(ValueError, match='fresh'):
     play()
+
+
+@pytest.mark.parametrize('when', ['request', 'response'])
+@pytest.mark.parametrize('word', [0, -1])
+def test_raw_fp32_state_damage_cannot_hide_in_fp16_rounding(small_spec, when, word):
+  from openpilot.tools.jetson.fe_jetlink import Replay
+  calls = 0
+
+  class Damaged(Replay):
+    def exchange(self, image, state, reset, call):
+      last = self.completed == 148
+      if last and when == 'request':
+        state.view(np.uint32)[word] ^= 1
+      result = super().exchange(image, state, reset, call)
+      if last and when == 'response':
+        state.view(np.uint32)[word] ^= 1
+      return result
+
+  def constant(feeds):
+    return {'outputs': np.zeros((1, 2576), np.float16)}
+
+  def candidate(feeds):
+    nonlocal calls
+    calls += 1
+    return constant(feeds)
+
+  with pytest.raises(ValueError, match='state.*149'):
+    bench.compare(small_spec, None, constant, candidate, 149, link=Damaged(small_spec))
+  assert calls == (148 if when == 'request' else 149)
+
+
+@pytest.mark.parametrize('bad', [False, -1, 0., 1 << 64])
+def test_bad_start_cannot_enter_continuous_clock(bad):
+  ticks = iter([bad, *range(1, 20)])
+  def output(feeds):
+    return {'outputs': np.zeros((1, 2576), np.float16)}
+  with pytest.raises(ValueError, match='clock'):
+    bench.compare(contract(), Queue, output, output, 1, clock=lambda: next(ticks))
+
+
+def test_slow_frames_keep_correlated_stages_and_summary(small_spec, monkeypatch):
+  from openpilot.tools.jetson.fe_jetlink import Replay
+  now = 0
+  stimuli, input_hash, record = fe.recurrent_stimuli, fe._input_hash, fe.record
+
+  def draw(spec, frames):
+    nonlocal now
+    for i, pair in enumerate(stimuli(spec, frames)):
+      now += [1, 50, 1][i] * 1_000_000
+      yield pair
+
+  def fingerprint(feeds, *, original=False):
+    nonlocal now
+    now += (2 if original else 3) * 1_000_000
+    return input_hash(feeds, original=original)
+
+  class Delayed(Replay):
+    def exchange(self, image, state, reset, call):
+      nonlocal now
+      now += 4_000_000
+      response = super().exchange(image, state, reset, call)
+      now += 5_000_000
+      return response
+
+  def check(*args):
+    nonlocal now
+    record(*args)
+    if args[0]['recurrent']['frames'] == 3:
+      now += 34_000_000
+
+  def constant(feeds):
+    return {'outputs': np.zeros((1, 2576), np.float16)}
+
+  def candidate(feeds):
+    nonlocal now
+    now += 1_000_000
+    return constant(feeds)
+
+  monkeypatch.setattr(fe, 'recurrent_stimuli', draw)
+  monkeypatch.setattr(fe, '_input_hash', fingerprint)
+  monkeypatch.setattr(fe, 'record', check)
+  result = bench.compare(small_spec, None, constant, candidate, 3, link=Delayed(small_spec), clock=lambda: now)
+  assert result['pairs_at_least_50_ms'] == 2 and result['jetlink_ms']['maximum'] == 9
+  slow = result['slow_pairs_ns']
+  assert [(x['frame'], x['pair']) for x in slow] == [(2, 65_000_000), (3, 50_000_000)]
+  assert slow[0]['stimulus'] == 50_000_000 and slow[0]['output_check'] == 0
+  assert slow[1]['stimulus'] == 1_000_000 and slow[1]['output_check'] == 34_000_000
+  for row in slow:
+    assert (row['reference_hash'], row['candidate_hash']) == (2_000_000, 3_000_000)
+    assert (row['request'], row['reply']) == (4_000_000, 5_000_000)
+    assert row['pair'] == sum(v for k, v in row.items() if k not in ('pair', 'frame'))
+
+
+def test_wait_and_setup_are_inside_deadline_and_logged_after_playback(monkeypatch):
+  now = 0
+  emitted = []
+  worker = bench.ThreadPoolExecutor
+
+  class Delayed(worker):
+    def submit(self, func, feeds):
+      nonlocal now
+      now += 7_000_000
+      future = super().submit(func, feeds)
+
+      def wait():
+        nonlocal now
+        result = future.result()
+        now += 22_000_000
+        return result
+
+      return SimpleNamespace(result=wait)
+
+  def cpu(feeds):
+    return {'outputs': np.zeros((1, 2576), np.float16)}
+
+  def candidate(feeds):
+    nonlocal now
+    assert not emitted
+    now += 21_000_000
+    return cpu(feeds)
+
+  def collect(row):
+    nonlocal now
+    emitted.append(row)
+    now += 100_000_000
+
+  monkeypatch.setattr(bench, 'ThreadPoolExecutor', Delayed)
+  report = bench.compare(contract(), Queue, cpu, candidate, 2, clock=lambda: now, on_slow=collect)
+  assert [row['frame'] for row in emitted] == [1, 2]
+  assert all(row['submit'] == 7_000_000 and row['reference_wait'] == 22_000_000 for row in emitted)
+  assert report['pairs_at_least_50_ms'] == 2 and report['elapsed_s'] == .1
+  assert 'slow_pairs_ns' not in report and 'jetlink_ms' not in report
+
+
+@pytest.mark.parametrize('change', [-1, 1, None])
+def test_missing_or_extra_stimulus_rejected(change, monkeypatch):
+  inputs = fe.recurrent_stimuli
+
+  def cpu(feeds):
+    return {'outputs': np.zeros((1, 2576), np.float16)}
+
+  def altered(spec, frames):
+    yield from inputs(spec, frames + (change or 0))
+    if change is None:
+      yield None
+
+  monkeypatch.setattr(fe, 'recurrent_stimuli', altered)
+  with pytest.raises(ValueError, match='stimulus'):
+    bench.compare(contract(), Queue, cpu, cpu, 3)
