@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'ae912c3dc4a018c0dfd05b4941e46490688fda6033590268f2862eb96afeaac6'
+PAYLOAD_SHA = '0d22581ddd7fcae2a239007c7dd06c9f7228653001370d021f3d881c1d4fb783'
 
 
 class Stop(RuntimeError):
@@ -631,7 +631,7 @@ def validate_paced(reply):
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or any(k in metrics for k in ('timing_failure_frame', 'ready_offset_ns', 'dispatch_offset_ns',
-                                     'hash_offset_ns', 'returned_offset_ns', 'end_offset_ns'))
+                                     'hash_offset_ns', 'launch_offset_ns', 'returned_offset_ns', 'end_offset_ns'))
       or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
       or type(metrics.get('max_gap_ns')) is not int or metrics['max_gap_ns'] >= 50_000_000 + metrics['max_slot_ns']
       or (50_000_000 - metrics['max_gap_ns']) * 9000 >= metrics['max_slot_ns']):
@@ -767,7 +767,8 @@ def summarize(reply, run, *, paced=False):
         if type(missed) is int and 1 <= missed <= 9001:
           print(f'{missed}번째 시간 판정 실패 · 예정 시각 기준 · 음수는 예정 시각 이전입니다.')
           for key, title in (('ready_offset_ns', '입력 준비 후'), ('dispatch_offset_ns', '입력 지문 확인 전'),
-                             ('hash_offset_ns', '입력 지문 확인 후'), ('returned_offset_ns', '추론과 역전송 검사 후'),
+                             ('hash_offset_ns', '입력 지문 확인 후'), ('launch_offset_ns', '엔진 호출 직전'),
+                             ('returned_offset_ns', '추론과 역전송 검사 후'),
                              ('end_offset_ns', '출력 비교 후')):
             delta = metrics.get(key)
             if type(delta) is int and abs(delta) < 1 << 63:

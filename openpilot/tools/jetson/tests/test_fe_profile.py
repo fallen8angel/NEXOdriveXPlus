@@ -311,7 +311,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, capsys):
 
 
 @pytest.mark.parametrize('key,value', [
-  ('hash_offset_ns', 0), ('returned_offset_ns', 1),
+  ('hash_offset_ns', 0), ('launch_offset_ns', 1), ('returned_offset_ns', 1),
   ('timing_failure_frame', 1), ('ready_offset_ns', -123), ('dispatch_offset_ns', 0), ('end_offset_ns', 1),
   ('max_gap_ns', None), ('max_gap_ns', True), ('max_gap_ns', 0), ('max_gap_ns', 100_000_000),
   ('max_gap_ns', 49_998_666), ('max_gap_ns', 62_000_000),
@@ -331,8 +331,9 @@ def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
   assert '9,001회 통과' not in capsys.readouterr().out
 
 
-def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys):
-  fields = dict(timing_failure_frame=114, ready_offset_ns=-900, dispatch_offset_ns=50_000_000)
+@pytest.mark.parametrize('boundary', ['dispatch_offset_ns', 'launch_offset_ns'])
+def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, boundary):
+  fields = {'timing_failure_frame': 114, 'ready_offset_ns': -900, boundary: 50_000_000}
   for late in (0, 1):
     reply = paced_reply(late=late, **fields)
     assert not reply['synthetic_passed'] and reply['reason'] == 'GPU_9001'
@@ -340,6 +341,7 @@ def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys):
     with pytest.raises(fe_bench.Stop, match='GPU_9001'):
       fe_bench.summarize(json.loads(json.dumps(reply)), True, paced=True)
     text = capsys.readouterr().out
+    assert ('엔진 호출 직전' in text) == (boundary == 'launch_offset_ns')
     assert '114번째' in text and '50.000000ms' in text and '9,001회 통과' not in text
 
 

@@ -505,10 +505,19 @@ def reset_gpu_buffers(engine, expected=None):
   return output.host
 
 
-def gpu_snapshot(engine, runner, stages=None, expected=None):
+def gpu_snapshot(engine, runner, stages=None, expected=None, before_launch=None):
   host = reset_gpu_buffers(engine, expected)
   if stages is not None:
     stages.append(time.perf_counter_ns())
+  if before_launch is not None:
+    try:
+      before_launch()
+    except BaseException:
+      # The asynchronous sentinel uploads still borrow pinned host memory.
+      # Drain them even if we must skip the engine call. Propagate sync errors.
+      from jetlink.server.backends.trt import cudart
+      cudart.stream_sync(engine.stream)
+      raise
   values = runner()
   if stages is not None:
     stages.append(time.perf_counter_ns())
@@ -670,14 +679,14 @@ def pinned_replay(engine, *, verify_buffers=None):
       raise ValueError('FE pinned replay graph changed')
     verify_buffers()
 
-  def run(feeds, *, raw=False, stages=None, expected=None):
+  def run(feeds, *, raw=False, stages=None, expected=None, before_launch=None):
     nonlocal checked
     if stages is not None:
       stages.append(time.perf_counter_ns())
     verify()
     _check_reset_sources(engine, feeds)
     load_verified_inputs(engine, feeds)
-    value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run, stages, expected)
+    value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run, stages, expected, before_launch)
     verify_device_inputs(engine, feeds, verify, snapshot=value['outputs'])  # Included in both replay timing budgets.
     checked += 1
     if stages is not None:
@@ -725,7 +734,8 @@ def gpu_check(trial, engine, *, baseline=None, replay=None):
 
 PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
-TIMING_FAILURE_KEYS = ('timing_failure_frame', 'ready_offset_ns', 'dispatch_offset_ns', 'hash_offset_ns', 'returned_offset_ns', 'end_offset_ns')
+TIMING_FAILURE_KEYS = ('timing_failure_frame', 'ready_offset_ns', 'dispatch_offset_ns', 'hash_offset_ns',
+                       'launch_offset_ns', 'returned_offset_ns', 'end_offset_ns')
 
 
 def panel_sample(path=Path('/dev/shm/nexo-jetson/hud-status.json')):
@@ -834,7 +844,24 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
       result.update(late=1, timing_failure_frame=count + 1, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot)
       raise Finished
-    actual = run(feeds, expected=data) if targeted_reset else run(feeds)
+    launched = None
+
+    def before_launch():
+      nonlocal launched
+      # Copies, binding checks and stream resets can exhaust the rest of
+      # the slot after hashing. Never launch an inference for an expired slot.
+      launched = clock()
+      if not hashed <= launched < slot + PERIOD_NS:
+        result.update(late=1, timing_failure_frame=count + 1, ready_offset_ns=now - slot,
+                      dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot, launch_offset_ns=launched - slot)
+        raise Finished
+
+    if targeted_reset:
+      actual = run(feeds, expected=data, before_launch=before_launch)
+      if launched is None:
+        raise ValueError('FE replay omitted the engine launch check')
+    else:
+      actual = run(feeds)
     returned = clock()
     expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
     record(result, 'outputs', actual, expected)
@@ -847,10 +874,12 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
     if previous is not None:
       result['max_gap_ns'] = max(result['max_gap_ns'], end - previous)
     previous = end
-    if not (dispatched < end < slot + PERIOD_NS and hashed <= returned <= end):
+    if not (dispatched < end < slot + PERIOD_NS and (hashed if launched is None else launched) <= returned <= end):
       result.update(late=1, timing_failure_frame=count, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot, hash_offset_ns=hashed - slot,
                     returned_offset_ns=returned - slot, end_offset_ns=end - slot)
+      if launched is not None:
+        result['launch_offset_ns'] = launched - slot
     if count == PACED_FRAMES or result['late'] or result['outputs']['different_values']:
       raise Finished
     return actual['outputs']

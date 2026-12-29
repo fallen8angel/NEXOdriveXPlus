@@ -433,7 +433,7 @@ def test_pinned_input_audit_requires_independent_dense_fe_arrays(fault):
 
 @pytest.mark.parametrize('swap', ['between', 'final', 'last_input', 'last_feed', 'last_source_removed', 'missing_h2d', 'missing_d2h', 'device_input_bit',
                                   'late_sync', 'skipped_device_byte', 'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot',
-                                  'collapsed_output', 'valid'])
+                                  'collapsed_output', 'setup_late', 'setup_backward', 'setup_sync_error', 'setup_last', 'valid'])
 def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
   host = np.zeros((1, 2576), np.float16)
   output = SimpleNamespace(host=host, host_ptr=host.ctypes.data, device_ptr=1, nbytes=host.nbytes)
@@ -492,10 +492,38 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
 
   monkeypatch.setattr(fe, '_sequence', sequence)
 
+  completed = 9000 if swap == 'setup_last' else 1
+
   def upload(*_):
+    nonlocal now
     np.copyto(transfers.device_output, host)
+    if calls == completed and swap.startswith('setup_'):
+      now += -1 if swap == 'setup_backward' else fe.PERIOD_NS
 
   transfers = InputTransfers(engine, upload, monkeypatch)
+  if swap.startswith('setup_'):
+    drained = []
+    sync = transfers.stream_sync
+
+    def drain(stream):
+      if transfers.pending:
+        return sync(stream)
+      drained.append(stream)
+      if swap == 'setup_sync_error':
+        raise RuntimeError('injected reset synchronization failure')
+
+    transfers.stream_sync = drain
+    if swap == 'setup_sync_error':
+      with pytest.raises(RuntimeError, match='reset synchronization failure'):
+        fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep, plan_sha256='f'*64)
+    else:
+      report = fe.paced_replay(baseline, replay, clock=lambda: now, sleep=sleep, plan_sha256='f'*64)
+      assert report['timing_failure_frame'] == completed + 1 and report['late'] == 1 and not fe.paced_passed(report)
+      assert report['io_readbacks'] == report['outputs']['frames'] == completed
+      assert report['launch_offset_ns'] == (-1 if swap == 'setup_backward' else fe.PERIOD_NS)
+      assert 'returned_offset_ns' not in report and 'end_offset_ns' not in report
+    assert calls == completed and drained == [engine.stream]
+    return
   if swap == 'changed_after_snapshot':
     original = fe.gpu_snapshot
 
