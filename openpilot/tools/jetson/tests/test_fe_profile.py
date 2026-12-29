@@ -476,7 +476,7 @@ def test_vehicle_panel_rate_requires_consistent_intermediate_counts(middle, caps
     assert '패널 쓰기 속도 미확인' in text and '패널 쓰기 완료' not in text
 
 
-@pytest.mark.parametrize('stage', ['input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'])
+@pytest.mark.parametrize('stage', ['input_hash_ms', 'backend_call_ms', 'output_check_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'])
 @pytest.mark.parametrize('bad', [None, {'samples': 147, 'p95': 18., 'maximum': 19.},
                                   {'samples': 148, 'p95': 20.1, 'maximum': 21.},
                                   {'samples': 148, 'p95': 18., 'maximum': 50.}])
@@ -591,7 +591,7 @@ def test_paced_summary_requires_post_replay_reserve(available):
     fe_bench.summarize(reply, True, paced=True)
 
 
-@pytest.mark.parametrize('fault', ['none', 'hash', 'setup', 'sync', 'readback', 'before', 'after'])
+@pytest.mark.parametrize('fault', ['none', 'hash', 'setup', 'sync', 'readback', 'before', 'after', 'check_late', 'check_back'])
 def test_gpu_checks_each_nested_clock_before_reducing_to_percentiles(monkeypatch, fault):
   from openpilot.tools.jetson.tests.test_fe_parity import evidence
   np = pytest.importorskip('numpy')
@@ -631,7 +631,21 @@ def test_gpu_checks_each_nested_clock_before_reducing_to_percentiles(monkeypatch
   monkeypatch.setattr(fe, '_input_hash', hash_feed)
   monkeypatch.setattr(fe, '_sequence', sequence)
   engine = SimpleNamespace(graph_exec=object())
-  if fault == 'none':
+  original_record = fe.record
+  def record(report, group, actual, expected):
+    original_record(report, group, actual, expected)
+    if calls[0] == 442:  # Last measured call, before the raw and repeated controls.
+      if fault == 'check_late':
+        now[0] += 31_000_000
+      if fault == 'check_back':
+        now[0] -= 1
+  monkeypatch.setattr(fe, 'record', record)
+  if fault == 'check_late':
+    result = fe.gpu_check({}, engine, baseline=baseline, replay=run)
+    assert not fe.accepted(result, require_timing=True) and result['bit_exact']
+    assert result['candidate_call_ms']['maximum'] == 51. and result['candidate_call_ms']['at_least_50_ms'] == 1
+    assert result['output_check_ms']['maximum'] == 31.
+  elif fault == 'none':
     assert fe.accepted(fe.gpu_check({}, engine, baseline=baseline, replay=run), require_timing=True)
   else:
     with pytest.raises(ValueError, match='clock'):
@@ -641,3 +655,22 @@ def test_gpu_checks_each_nested_clock_before_reducing_to_percentiles(monkeypatch
 @pytest.mark.parametrize('field,wrong', [('jetlink_resets', True), ('jetlink_resets', 60), ('jetlink_frames', 8513.), ('jetlink_frames', 8514)])
 def test_worker_rejects_incomplete_jetlink_history(field, wrong):
   assert paced_reply(**{field: wrong})['reason'] == 'GPU_9001'
+
+
+@pytest.mark.parametrize('samples,p95,maximum', [(148, 1., 2.), (140., 1., 2.), (140, float('nan'), 2.),
+                                               (140, 4., 3.), (140, 1., 50.), (140, 21., 25.)])
+def test_link_cost_is_a_subset_of_the_148_calls(samples, p95, maximum):
+  from openpilot.tools.jetson.tests.test_fe_study import proof
+  data = proof()
+  sample = dict(samples=samples, p95=p95, maximum=maximum)
+  data['trials'][0]['gpu_replay']['jetlink_ms'] = sample
+  verdict = fe_study.verdict(data)
+  valid = p95 == 21.
+  assert verdict['synthetic_passed'] is valid and verdict['gpu_bit_exact']
+  reply = paced_reply()
+  reply['gpu_jetlink_ms'] = sample
+  if valid:
+    fe_bench.validate_replay(reply)
+  else:
+    with pytest.raises(fe_bench.Stop, match='140개 시간'):
+      fe_bench.validate_replay(reply)

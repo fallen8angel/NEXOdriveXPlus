@@ -6,7 +6,6 @@ import os
 import shutil
 import tempfile
 import time
-import urllib.request
 
 from openpilot.tools.jetson.carrot_external_trial import MODEL_ID, file_identity, source_path, trial_spec
 from openpilot.tools.jetson.nexo_n16_diagnostics import read_report, save_json
@@ -32,6 +31,9 @@ def record_verified_file(cache, path, spec, state, identity):
 
 
 def stage_model(root, guard):
+  # FE preflight imports protected_data without needing the HTTP and TLS stack.
+  import urllib.request
+
   catalog, spec = trial_spec()
   if guard() is not True:
     raise RuntimeError('Verified Offroad and external AI OFF required')

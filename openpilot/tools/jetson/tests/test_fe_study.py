@@ -102,6 +102,7 @@ def proof():
              gpu_replay=dict(verified, jetlink_frames=140, jetlink_resets=1), production_cache_published=False, vehicle_approved=False)
   cpu = {k: v for k, v in evidence().items() if k not in ('io_readbacks', 'cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay',
                                                          'input_setup_ms', 'engine_sync_ms', 'readback_check_ms')}
+  cpu.update(jetlink_frames=140, jetlink_resets=1)
   return dict(state='passed', model_sha256=cli.MODEL, trt_version='10.3.0', current_trial=study.fe_gelu.TRIAL,
               builder_available_bytes=[3 << 30] * 3,
               device='Orin-sm87', l4t_release='# R36 (release), REVISION: 4.7, GCID: test',
@@ -586,3 +587,15 @@ def test_fork_cannot_reuse_a_foreign_jetlink_tree(tmp_path, monkeypatch):
   study.sys.modules['jetlink.server.session'].__file__ = str(tmp_path/'session.py')
   with pytest.raises(study.Blocked, match='JETLINK_IMPORT'):
     study.check_vendor_imports(vendor)
+
+
+@pytest.mark.parametrize('key,bad', [('jetlink_frames', 139), ('jetlink_frames', 140.), ('jetlink_resets', True), ('jetlink_resets', 2)])
+def test_no_gpu_evidence_without_cpu_jetlink_history(key, bad):
+  result = proof()
+  reply = study.verdict(result)
+  reply['cpu_' + key] = bad
+  with pytest.raises(cli.Stop, match='Jetlink'):
+    cli.validate_replay(reply)
+  result['cpu_replay'][key] = bad
+  report = study.verdict(result)
+  assert not report['synthetic_passed'] and not report['cpu_passed'] and not report['gpu_bit_exact']

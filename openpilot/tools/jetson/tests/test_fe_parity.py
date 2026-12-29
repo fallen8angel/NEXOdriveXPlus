@@ -27,6 +27,8 @@ def evidence():
               machine='aarch64', cuda_graph_captured=True, io_readbacks=444, raw_vs_replay=counts(148), repeat_vs_replay=counts(148),
               input_hash_ms=dict(samples=148, p95=1., maximum=2.), input_setup_ms=dict(samples=148, p95=1., maximum=3.),
               engine_sync_ms=dict(samples=148, p95=14., maximum=35.), readback_check_ms=dict(samples=148, p95=2., maximum=5.),
+              backend_call_ms=dict(samples=148, p95=18., maximum=43.), output_check_ms=dict(samples=148, p95=.1, maximum=.5),
+              jetlink_ms=dict(samples=140, p95=1., maximum=4.),
               candidate_call_ms=dict(samples=148, p95=20., maximum=49.9, at_least_50_ms=0))
 
 

@@ -753,6 +753,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   finally:
     if engine is not None:
       try:
+        # FE validation closures retain the execution context and registered
+        # buffers. Drop all three before releasing their TensorRT owners.
+        verify_buffers = verify_pinned = replay = None
         engine.close()
         verify_cleanup(engine)
       except Exception as error:

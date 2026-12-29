@@ -1471,3 +1471,41 @@ CPU 부하 두 개를 병행하고 셰이더 캐시를 비운 별도 3쌍에서 
   2GiB 하한, Offroad 보호를 유지합니다. 운영 캐시와 서비스, DM과 차량 제어, 7000번 서버,
   외장 HUD 전송 설정은 변경하지 않았습니다. 실제 가용 RAM, 임시 엔진 빌드, GPU 비트 일치,
   20Hz, 패널 표시는 실기 미검증입니다.
+
+## 임시 빌드 전 Jetlink 경로 확인과 추론 종료 처리
+
+- 연구 기준은 `f44219c5ecc1726f72aef85d1985de8bbacf1dcb`입니다. 당근 원본
+  `ajouatom/openpilot`의 `carrot-wip`에서 `82116f9032b0c56b8cf722342e8cf4b3898cdbee`와
+  `8e1af7948357c3c62941e29e128e6c9059a6a90b`를 대조했습니다. 직전 검토 이후의
+  모델 실행부 변경은 차량 메시지 처리에 해당합니다. 제어 및 DM 변경은 이식하지 않았습니다.
+  `countpia-a/openpilot`의 `carrot-wip`과 `ajouatom/carrot-jetson`의 `main`은
+  직전 기준인 `1c8b949a16648eb7503635d6ddcc5863dab14021`과
+  `d0dc96fa32410403dfb2fefff3e2909c11ec109b`로 각각 확인했습니다.
+- 당근의 `third_party/jetlink/jetlink/`에서 대조한 Git blob은
+  `client.py`의 `01a4e997c3769378cde5399283f0ac9999321fce`,
+  `server/session.py`의 `a1347e2a8ae64237d3b9c9b8fc5704e3375ebadc`,
+  `queues.py`의 `8683ad46d8701636c07b0003e588bbd9630b343b`입니다.
+  `server/backends/trt/engine.py`의 `c27eb452da78be4a7fb989450c46b87d9e241f65`에서
+  컨텍스트, 엔진, 런타임 순의 해제를 `trt_observation.py`에 반영했습니다.
+  MIT 고지는 `openpilot/tools/jetson/LICENSE.jetlink`에 있습니다.
+- `fe_gelu.prepare_comparison`에서 기존 CPU 후보 시험을 고정 Jetlink 세션으로 실행합니다.
+  FE CPU 원본은 별도 이력을 유지합니다. CPU와 GPU 각각 순환 요청 140회와 초기화 1회의 증거를
+  검사합니다. CPU 자식에서 부모로 기록을 넘길 때부터 확인하고 `fe_study.py`와 `fe_bench.py`에서
+  재확인합니다. CPU의 50ms 초과 건수는 진단 수치이며 GPU 20Hz 통과로 사용하지 않습니다.
+- `fe_jetlink.py`는 양쪽 영상 및 FP32 상태의 모든 전송 바이트를 큐 갱신 전에 원본과 비교합니다.
+  FP32의 가장 작은 양수는 FP16 변환 시 0이 됩니다. 변환 후 이력만 비교하면 이 손상을
+  놓칠 수 있습니다. 카메라 2개와 제어·되먹임 값의 각 한 비트 손상, CPU 이력 수 누락과
+  형식 오류 등을 주입해 수정 전 10건의 잘못된 수용을 확인했습니다.
+- 단기 시험에서 입력 지문, 실행 호출, 출력 대조와 지문 갱신, 순환 구간의 Jetlink 처리 시간을
+  분리했습니다. GPU 실행 호출은 준비와 역전송 검사도 포함합니다. 개별 백분위수를 더하지 않습니다.
+  출력 검사 31ms를 주입한 마지막 프레임이 종전 20ms에서 51ms로 측정되어 실패합니다.
+  역행하는 시계도 거부합니다. 독립 교차 실행 두 번은 첫 호출의 지연에 중복 산입하지 않습니다.
+- `engine_experiments.py`의 검증 함수가 종료 후에도 실행 컨텍스트를 보유하는 문제를 수정했습니다.
+  8MiB와 24MiB의 모의 할당을 둔 종료 시험에서 정상·동기화 오류·그래프 해제 오류·고정 메모리
+  해제 오류 각각 잔류 핸들이 3개에서 0개로 줄었습니다. 이 수치는 빌드 전 또는 빌드 중의
+  Jetson 여유 메모리를 나타내지 않습니다.
+- `carrot_external_stage.py`의 HTTP 모듈을 다운로드 함수에서만 불러옵니다. 기존 보호 패키지와
+  임시 검사 묶음으로 x86-64에서 5쌍을 비교했습니다. 익명 PSS 중앙값은 15,888→14,220KiB,
+  초기 최대 RSS 중앙값은 27,184→25,280KiB였습니다. 분리된 CPU 시험에서 8+140개 합성 입력의
+  출력 381,248개가 일치했습니다. 장치의 6,656MiB 시작 기준과 2GiB 하한, Offroad, 50ms,
+  운영 모델, HUD 표시 전용, NCM과 7000번은 유지합니다. Jetson의 실제 빌드 및 GPU 검증은 남아 있습니다.

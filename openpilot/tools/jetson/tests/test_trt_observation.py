@@ -293,3 +293,34 @@ def test_fe_graph_capture_uses_cuda_python_thread_local_enum(runtime, failure):
   engine.close()
   recovery.verify_cleanup(engine)
   assert not r.live
+
+
+@pytest.mark.parametrize('failure', ['none', 'sync', 'exec_destroy', 'host_free'])
+def test_retained_wrapper_releases_native_owners_after_stream_teardown(runtime, failure):
+  """The FE worker still holds its wrapper while reporting memory_after."""
+  import weakref
+  r = runtime
+  wrapped = r.vendor.trt.Runtime
+
+  class Runtime:
+    def __init__(self, logger):
+      self.deserialize_cuda_engine = wrapped(logger).deserialize_cuda_engine
+
+  r.vendor.trt.Runtime = Runtime
+  engine = r.checked(r.plan)
+  assert engine.capture_graph()
+  refs = [weakref.finalize(getattr(engine, name), r.events.append, 'release_' + name)
+          for name in ('context', 'engine', 'runtime')]
+  if failure != 'none':
+    r.state['failure'] = (failure, 1)
+  engine.close()
+  engine.close()
+  assert not any(ref.alive for ref in refs)
+  assert r.events[-4:] == ['stream_destroy', 'release_context', 'release_engine', 'release_runtime']
+  assert engine.context is engine.engine is engine.runtime is None
+  if failure == 'none':
+    recovery.verify_cleanup(engine)
+    assert not r.live
+  else:
+    with pytest.raises(RuntimeError, match='CUDA resource cleanup failed'):
+      recovery.verify_cleanup(engine)

@@ -146,3 +146,61 @@ def test_paced_uses_received_inputs_and_charges_reply_to_same_slot(vendor, monke
   assert len(calls) == (10 if fault == 'none' else 9)
   assert result.get('timing_failure_frame') == (9 if fault == 'delay' else None)
   assert not fe.paced_passed(result, require_jetlink=True)
+
+
+@pytest.mark.parametrize('part', ['img', 'big_img', 'controls', 'feedback'])
+def test_wire_bytes_verified_before_advancing_queues(vendor, monkeypatch, part):
+  module, spec = vendor
+  link = module.Replay(spec)
+  stream = link.client.t
+  recv = stream.recv
+  start = module.P.INFER_REQ_SIZE
+  offset = dict(img=start, big_img=start + spec.warped_nbytes - 1, controls=start + spec.warped_nbytes, feedback=-4)[part]
+  image, _ = next(fe.recurrent_stimuli(spec, 1))
+  state = np.zeros(spec.packed_nelem, np.float32)
+  # The smallest FP32 subnormal becomes zero at the FP16 model boundary.
+  def damaged(*args, **kwargs):
+    request = recv(*args, **kwargs)
+    if request.msg_type == module.P.Msg.INFER_REQ:
+      payload = bytearray(request.payload)
+      payload[offset] ^= 1
+      return replace(request, payload=memoryview(payload))
+    return request
+  monkeypatch.setattr(stream, 'recv', damaged)
+  calls = []
+  def execute(_):
+    calls.append(True)
+    return {'outputs': np.zeros((1, 2576), np.float16)}
+  with pytest.raises(module.LinkError, match='input bytes'):
+    link.exchange(image, state, True, execute)
+  assert not calls and not link.completed and not link.resets and link.client.dead
+  assert link.session.host.loaded.queues.img_q.head == 0
+
+
+@pytest.mark.parametrize('fault', ['none', 'absent', 'reset'])
+def test_cpu_only_build_preparation_uses_the_link_before_tensorrt(tmp_path, monkeypatch, fault):
+  from openpilot.tools.jetson.tests.test_fe_study import proof
+  baseline = object()
+  trial = {'source': 'original'}
+  report = proof()['cpu_replay']
+  if fault == 'absent':
+    del report['jetlink_frames']
+  elif fault == 'reset':
+    report['jetlink_resets'] = 0
+  monkeypatch.setattr(fe, 'export', lambda *_: trial)
+  monkeypatch.setattr(fe, 'reference', lambda _: baseline)
+  monkeypatch.setattr(fe, 'release_unused', dict)
+  monkeypatch.setattr(fe, 'require_reserve', lambda: None)
+  calls = []
+  def prepare(current, **options):
+    assert current is trial and options == {'baseline': baseline, 'jetlink': True}
+    calls.append(True)
+    return report
+  monkeypatch.setattr(fe, 'cpu_check', prepare)
+  result = {}
+  if fault == 'none':
+    assert fe.prepare_comparison(tmp_path, tmp_path, result) == (trial, baseline)
+  else:
+    with pytest.raises(ValueError, match='CPU parity'):
+      fe.prepare_comparison(tmp_path, tmp_path, result)
+  assert result['cpu_replay'] is report and calls == [True]

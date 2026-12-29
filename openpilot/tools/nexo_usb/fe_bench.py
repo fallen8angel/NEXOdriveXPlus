@@ -17,12 +17,12 @@ import zipfile
 
 RESEARCH_REF = 'refs/remotes/origin/research/nexo-fe-hud-ai-parity'
 MODEL = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
-MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'fe_jetlink', 'engine_experiments', 'model_accuracy', 'engine_candidates',
+MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu', 'fe_jetlink', 'engine_experiments', 'model_accuracy', 'engine_candidates',
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '96b66a53b138ff99b42466a73d329f5d5f26d6952265e018ef1a65eaa37f3d41'
+PAYLOAD_SHA = '0ca061a9328c9323dec5b4bc65a76017946c4b7061ff20dff66fbdb10a03cca3'
 
 
 class Stop(RuntimeError):
@@ -605,9 +605,11 @@ def validate_replay(reply):
     # Only the paced report preserves the null first_difference marker.
     if not exact_counts(row, frames) or 'first_difference' in row:
       raise Stop('합성 출력 비교 증거가 불완전합니다. ' + name)
-  if (type(reply.get('gpu_jetlink_frames')) is not int or reply['gpu_jetlink_frames'] != 140
-      or type(reply.get('gpu_jetlink_resets')) is not int or reply['gpu_jetlink_resets'] != 1):
-    raise Stop('GPU 합성 Jetlink 순환 입력 검증 기록이 불완전합니다.')
+  for path in ('cpu', 'gpu'):
+    frames = reply.get(path + '_jetlink_frames')
+    resets = reply.get(path + '_jetlink_resets')
+    if type(frames) is not int or frames != 140 or type(resets) is not int or resets != 1:
+      raise Stop(path.upper() + ' 합성 Jetlink 순환 입력 검증 기록이 불완전합니다.')
   if type(reply.get('gpu_io_readbacks')) is not int or reply['gpu_io_readbacks'] != 3 * 148:
     raise Stop('GPU 합성 148개 입력과 출력의 역전송 검증 기록이 불완전합니다.')
   clock = reply.get('gpu_candidate_call_ms')
@@ -615,12 +617,18 @@ def validate_replay(reply):
       or any(type(clock.get(k)) not in (int, float) for k in ('p95', 'maximum'))
       or not 0 < clock['p95'] <= clock['maximum'] < 50):
     raise Stop('GPU 합성 148개 시간 증거가 불완전합니다.')
-  for name in ('candidate_call_ms', 'input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
+  for name in ('candidate_call_ms', 'input_hash_ms', 'backend_call_ms', 'output_check_ms',
+               'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
     part = reply.get('gpu_' + name)
     if (not isinstance(part, dict) or type(part.get('samples')) is not int or part['samples'] != 148
         or any(type(part.get(k)) not in (int, float) or not 0 <= part[k] <= clock[k] for k in ('p95', 'maximum'))
         or part['p95'] > part['maximum']):
       raise Stop('GPU 합성 148개 시간 증거가 불완전합니다. ' + name)
+  link = reply.get('gpu_jetlink_ms')
+  if (not isinstance(link, dict) or type(link.get('samples')) is not int or link['samples'] != 140
+      or any(type(link.get(k)) not in (int, float) for k in ('p95', 'maximum'))
+      or not 0 <= link['p95'] <= link['maximum'] <= clock['maximum']):
+    raise Stop('GPU 합성 Jetlink 140개 시간 증거가 불완전합니다.')
 
 
 def validate_paced(reply):
@@ -756,7 +764,7 @@ def summarize(reply, run, *, paced=False):
       print('시험 중 최소 여유 RAM', reply['min_ram_mib'], 'MiB')
     for device in ('cpu', 'gpu'):
       for group in ('static', 'recurrent', 'raw_vs_replay', 'repeat_vs_replay', 'candidate_call_ms',
-                    'input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
+                    'jetlink_ms', 'backend_call_ms', 'output_check_ms', 'input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
         row = reply.get(device+'_'+group)
         if isinstance(row, dict):
           print(device.upper(), group, {label(k): v for k, v in row.items() if type(v) in (int, float)})

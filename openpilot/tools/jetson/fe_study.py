@@ -217,8 +217,7 @@ def verdict(result, *, paced=False):
            and result.get('current_trial') == fe.TRIAL and row.get('name') == fe.TRIAL
            and row.get('sha256') == fe.CANDIDATE and 'cleanup_error' not in row
            and row.get('production_cache_published') is False and row.get('vehicle_approved') is False
-           and type(gpu.get('jetlink_frames')) is int and gpu['jetlink_frames'] == fe.FRAMES
-           and type(gpu.get('jetlink_resets')) is int and gpu['jetlink_resets'] == 1
+           and fe.complete_link(gpu)
            and fe.accepted(gpu, require_gpu=True)
            and row.get('cuda_graph_active') is gpu['cuda_graph_captured'])
   checked = exact and completed and timing_ok
@@ -232,6 +231,8 @@ def verdict(result, *, paced=False):
     answer['cpu_peak_kib'] = peak
   if plan_seen:
     answer['plan_sha256'] = plan
+  if cpu_ok:
+    answer.update(cpu_jetlink_frames=cpu['jetlink_frames'], cpu_jetlink_resets=cpu['jetlink_resets'])
   if exact:
     answer.update(gpu_io_readbacks=gpu['io_readbacks'], gpu_jetlink_frames=gpu['jetlink_frames'], gpu_jetlink_resets=gpu['jetlink_resets'])
     answer.update(output_sha256=digests[0], reference_sha256=fe.reference_binding(cpu['reference']),
@@ -284,7 +285,7 @@ def verdict(result, *, paced=False):
     if not isinstance(report, dict):
       continue
     for key in ('static', 'recurrent', 'raw_vs_replay', 'repeat_vs_replay', 'candidate_call_ms',
-                'input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
+                'jetlink_ms', 'backend_call_ms', 'output_check_ms', 'input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
       values = report.get(key)
       if isinstance(values, dict):
         answer[target+'_'+key] = {k: v for k, v in values.items() if type(v) in (int, float) and k in (

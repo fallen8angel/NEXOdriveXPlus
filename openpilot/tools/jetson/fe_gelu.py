@@ -80,9 +80,9 @@ def prepare_comparison(source, directory, result, *, run_id=None):
     baseline[2]['run_id'] = run_id
   memory['reference'] = release_unused()
   require_reserve()
-  result['cpu_replay'] = cpu_check(trial, baseline=baseline)
+  result['cpu_replay'] = cpu_check(trial, baseline=baseline, jetlink=True)
   memory['cpu'] = release_unused()
-  if not accepted(result['cpu_replay']):
+  if not accepted(result['cpu_replay']) or not complete_link(result['cpu_replay']):
     raise ValueError('FE CPU parity failed before TensorRT build')
   require_reserve()
   return trial, baseline
@@ -408,6 +408,7 @@ def compare(baseline, run, *, audit=None, timings=None, jetlink=False):
   durations = []
   reference_hash = hashlib.sha256()
   candidate_hash = hashlib.sha256()
+  output_times, link_times, call_times = [], [], []
   previous_end = None
 
   def step(group, feeds, *, stimulus=None):
@@ -417,37 +418,44 @@ def compare(baseline, run, *, audit=None, timings=None, jetlink=False):
       raise ValueError('FE frame order changed')
     expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
     start = time.perf_counter_ns()
-    checked = hash_start = start
+    checked = hash_start = backend_end = start
 
     def execute(prepared):
-      nonlocal checked, hash_start
+      nonlocal checked, hash_start, backend_end
       if stimulus is not None:
         hash_start = time.perf_counter_ns()
       inputs.append(_input_hash(prepared))
       checked = time.perf_counter_ns()
       if link is not None and inputs[-1] != frames[len(durations)]:
         raise ValueError('FE Jetlink input history changed')
-      return run(prepared)
+      values = run(prepared)
+      backend_end = time.perf_counter_ns()
+      return values
 
     actual = execute(feeds) if stimulus is None else link.exchange(*stimulus, execute)
+    returned = time.perf_counter_ns()
+    record(report, group, actual, expected)
+    reference_hash.update(data)
+    candidate_hash.update(actual['outputs'].tobytes())
     end = time.perf_counter_ns()
     # A single reversed interval can disappear in both p95 and the maximum.
     # Verify each synchronized call against its own outer clock first.
-    if (previous_end is not None and start < previous_end) or not start <= hash_start <= checked < end:
+    if (previous_end is not None and start < previous_end) or not start <= hash_start <= checked < backend_end <= returned <= end:
       raise ValueError('FE replay clock reversed or stalled')
     if timings is not None:
       if len(timings) != len(durations) + 1 or len(timings[-1]) != 4:
         raise ValueError('Incomplete FE GPU clock samples')
       setup, launch, synced, verified = timings[-1]
-      if not checked <= setup <= launch < synced <= verified <= end:
+      if not checked <= setup <= launch < synced <= verified <= backend_end:
         raise ValueError('FE GPU clock outside the measured call')
     previous_end = end
     durations.append((end - start) / 1e6)
     input_times.append((checked - hash_start) / 1e6)
-    record(report, group, actual, expected)
-    # Bind the same ordered, complete FP16 sequence to both passes without retaining any images.
-    reference_hash.update(data)
-    candidate_hash.update(actual['outputs'].tobytes())
+    call_times.append((backend_end - checked) / 1e6)
+    output_times.append((end - returned) / 1e6)
+    if stimulus is not None:
+      link_times.append(((hash_start - start) + (returned - backend_end)) / 1e6)
+    # Only independent control runs fall outside the measured frame.
     if audit is not None:
       audit(report, feeds if stimulus is None else link.inputs, actual)
     return actual['outputs']
@@ -463,7 +471,10 @@ def compare(baseline, run, *, audit=None, timings=None, jetlink=False):
     raise ValueError('Incomplete FE replay')
   report['candidate_call_ms'] = dict(samples=len(durations), maximum=max(durations), p95=float(np.percentile(durations, 95)),
                                      at_least_50_ms=sum(v >= 50 for v in durations))
-  report['input_hash_ms'] = dict(samples=len(input_times), maximum=max(input_times), p95=float(np.percentile(input_times, 95)))
+  for name, values in (('input_hash_ms', input_times), ('output_check_ms', output_times),
+                       ('backend_call_ms', call_times), ('jetlink_ms', link_times)):
+    if values:
+      report[name] = dict(samples=len(values), maximum=max(values), p95=float(np.percentile(values, 95)))
   report.update(reference_outputs_sha256=reference_hash.hexdigest(), candidate_outputs_sha256=candidate_hash.hexdigest())
   report['inputs_sha256'] = _history_hash(inputs)
   report['bit_exact'] = (report['inputs_sha256'] == evidence['inputs_sha256']
@@ -977,8 +988,13 @@ def paced_passed(result, *, require_jetlink=False):
           and _exact_row(row, PACED_FRAMES))
 
 
+def complete_link(report):
+  return (isinstance(report, dict) and type(report.get('jetlink_frames')) is int and report['jetlink_frames'] == FRAMES
+          and type(report.get('jetlink_resets')) is int and report['jetlink_resets'] == 1)
+
+
 def cpu_only(report, machine):
-  return (accepted(report) and report.get('machine') == machine
+  return (accepted(report) and complete_link(report) and report.get('machine') == machine
           and isinstance(report['reference'].get('run_id'), str) and re.fullmatch('[a-f0-9]{32}', report['reference']['run_id']) is not None
           and not any(key in report for key in ('io_readbacks', 'cuda_graph_captured', 'raw_vs_replay', 'repeat_vs_replay', 'replay_sha256',
                                                 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms')))
@@ -1026,11 +1042,20 @@ def accepted(report, require_timing=False, *, require_gpu=False):
     return False
   # Each component is contained in its own full call. Its order statistics
   # cannot exceed those of that same 148-call series. Never add percentiles.
-  for name in ('candidate_call_ms', 'input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
+  for name in ('candidate_call_ms', 'input_hash_ms', 'backend_call_ms', 'output_check_ms',
+               'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
     part = report.get(name)
     if (not isinstance(part, dict) or type(part.get('samples')) is not int or part['samples'] != 8 + FRAMES
         or any(type(part.get(k)) not in (int, float) or not 0 <= part[k] <= clock[k] for k in ('p95', 'maximum'))
         or part['p95'] > part['maximum']):
+      return False
+  if 'jetlink_frames' in report:
+    # Only the 140 recurrent frames use Jetlink. The p95 of this subset
+    # may exceed the p95 of the whole run, but not its maximum.
+    part = report.get('jetlink_ms')
+    if (not isinstance(part, dict) or type(part.get('samples')) is not int or part['samples'] != FRAMES
+        or any(type(part.get(k)) not in (int, float) for k in ('p95', 'maximum'))
+        or not 0 <= part['p95'] <= part['maximum'] <= clock['maximum']):
       return False
   return True
 

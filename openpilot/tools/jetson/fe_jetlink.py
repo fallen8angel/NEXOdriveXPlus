@@ -60,6 +60,7 @@ class Replay:
     self.client = JetlinkClient(stream, name='nexo-fe-bench')
     self.client.spec = spec
     self.request_size = spec.infer_req_nbytes
+    self.image_shape, self.state_size = spec.warped_shape, spec.packed_nelem
     self.completed = self.resets = 0
     self._call = self._output = None
 
@@ -78,12 +79,26 @@ class Replay:
     stream = self.client.t
     fid = self.completed + 1
     try:
+      if (image.shape != self.image_shape or image.dtype != np.uint8 or not image.flags.c_contiguous
+          or state.shape != (self.state_size,) or state.dtype != np.float32 or not state.flags.c_contiguous):
+        raise LinkError('Unexpected FE Jetlink input layout')
       seq = self.client.infer_begin(image, state, frame_id=fid, reset=reset)
       request = stream.recv()
       if (request.msg_type != P.Msg.INFER_REQ or request.seq != seq
           or request.payload.nbytes != self.request_size
           or P.unpack_infer_req(request.payload) != (fid, P.Flag.RESET_QUEUES if reset else 0)):
         raise LinkError('Unexpected FE Jetlink request')
+      # Queuing samples only some history rows and rounds FP32 to FP16.
+      # Check both camera planes and the raw packed state first. Both fixed
+      # FE lengths are divisible by eight. Compare words, never float values.
+      offset = P.INFER_REQ_SIZE
+      for source in (image, state):
+        end = offset + source.nbytes
+        if not np.array_equal(np.frombuffer(request.payload[offset:end], np.uint64), np.frombuffer(source, np.uint64)):
+          raise LinkError('FE Jetlink input bytes changed')
+        offset = end
+      if offset != self.request_size:
+        raise LinkError('Unexpected FE Jetlink input size')
       self._call = call
       self.engine.run = self.run
       self.session.handle(request)

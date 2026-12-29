@@ -128,7 +128,7 @@ def test_one_trim_after_loading_assets_only(monkeypatch, fault):
 @pytest.mark.parametrize('change', ['none', 'truncated', 'extra', 'digest', 'source', 'candidate', 'frame_skip', 'short_header', 'link', 'failed',
                                     'sidecar', 'no_load', 'wrong_version', 'foreign', 'no_arch', 'gpu_copy', 'converted',
                                     'other_input', 'other_shape', 'another_run', 'other_history', 'foreign_pair', 'stale_nonce',
-                                    'thread_flag', 'original_flag', 'partial', 'rewrite', 'substituted_contract'])
+                                    'thread_flag', 'original_flag', 'partial', 'rewrite', 'substituted_contract', 'no_wire', 'no_reset'])
 def test_private_cpu_record(monkeypatch, tmp_path, change):
   original = tmp_path/'original'
   original.write_bytes(b'original')
@@ -166,7 +166,11 @@ def test_private_cpu_record(monkeypatch, tmp_path, change):
   if change == 'converted':
     cpu['reference']['checked_uint8_to_fp16_images'] = ['img', 'big_img']
   record['reference'] = dict(cpu['reference'], frame_hashes=frames)
-  if change == 'foreign':
+  if change == 'no_wire':
+    cpu.pop('jetlink_frames', None)
+  elif change == 'no_reset':
+    cpu['jetlink_resets'] = 0
+  elif change == 'foreign':
     cpu['machine'] = 'x86_64'
   elif change == 'no_arch':
     del cpu['machine']

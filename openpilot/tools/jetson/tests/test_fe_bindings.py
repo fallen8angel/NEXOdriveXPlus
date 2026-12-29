@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 import hashlib
 from types import SimpleNamespace as NS
+import weakref
 
 import numpy as np
 import pytest
@@ -198,7 +199,22 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       return {'outputs': items['outputs'].host}
     raise RuntimeError('simulated stop after binding admission')
 
-  engine.warm, engine.run, engine.close = warm, run, lambda: calls.append('close')
+  # The guard closes over the execution context. A replay callback retaining
+  # that guard at close could leave the child alive after its TensorRT parent.
+  guard_refs, guards_at_close = [], []
+  guard = fe_gelu.binding_guard
+
+  def tracked_guard(engine):
+    verify = guard(engine)
+    guard_refs.append(weakref.ref(verify))
+    return verify
+
+  def close():
+    calls.append('close')
+    guards_at_close.extend(ref() is not None for ref in guard_refs)
+
+  monkeypatch.setattr(fe_gelu, 'binding_guard', tracked_guard)
+  engine.warm, engine.run, engine.close = warm, run, close
   monkeypatch.setattr(trt_diagnostics, 'instrument_builder', lambda *a, **k: None)
   monkeypatch.setattr(experiments, 'checked_parser_input', lambda _: nullcontext())
   floor = 2 << 30
@@ -249,6 +265,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   row, output = experiments.run_trial(trial, tmp_path/'stage', 2, builder=builder, engine_type=load,
                                       trt=trt, workspace=256 << 20, fe_reference=[object()])
   assert output is None and row['state'] == 'failed' and row['vehicle_approved'] is False
+  assert guards_at_close == ([False] if row.get('fe_bindings_verified') else [])
   if fault in ('low_before', 'low_during', 'low_after', 'missed_read'):
     assert row['failed_phase'] == ('building' if fault == 'low_before' else 'loading')
     assert calls == [] and 'MemoryError' in row['error']

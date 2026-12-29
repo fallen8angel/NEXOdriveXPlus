@@ -275,6 +275,11 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       self.bindings.clear()
       self.inputs.clear()
       self.outputs.clear()
+      # Carrot 82116f90, trt/engine.py. The worker retains this wrapper
+      # through memory_after. Drop the TensorRT child before its parents.
+      self.context = None
+      self.engine = None
+      self.runtime = None
 
   return ObservationEngine
 
