@@ -434,6 +434,15 @@ def fe_load_minimum(row):
   return None
 
 
+def _inference_boundary(row, step):
+  # Synchronous checks outside timed calls. A short-lived allocation can
+  # escape the parent watchdog and disappear when the engine closes.
+  current = _host_memory().get('MemAvailable_bytes')
+  row.setdefault('inference_checkpoints', {})[step] = current
+  if type(current) is not int or not 2 << 30 <= current <= 16 << 30:
+    raise MemoryError('FE inference reserve below 2 GiB or unknown at ' + step)
+
+
 def fe_heap_reserved(mark):
   return isinstance(mark, dict) and all(type(mark.get(k)) is int and 2 << 20 <= mark[k] <= 16 << 20
                                         for k in ('available_before_kib', 'available_after_kib'))
@@ -625,7 +634,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     check_repeat = None
     repeats = 0
     if trial['name'] == fe_gelu.TRIAL:
+      _inference_boundary(row, 'warm_entry')
       row['warm_mode'] = fe_gelu.checked_warm(engine, feeds, verify=verify_buffers)
+      _inference_boundary(row, 'warm')
       verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
       row['fe_warm_verified'] = True
       # All benchmark calls use exactly the same stimulus as the checked warm run.
@@ -652,6 +663,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       values = engine.run()
       validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
       check_repeat(values)
+      _inference_boundary(row, 'benchmark')
       feeds.clear()  # The independent replay generates its own inputs.
       if repeats != timing['warmup_runs'] + samples + 1:
         raise ValueError('Incomplete FE benchmark readbacks')
@@ -677,6 +689,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('Original FE reference missing or changed before GPU replay')
       row.update(state='fe_replay', reference_scope='original FE ONNX CPU, independent synthetic histories')
       gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay)
+      _inference_boundary(row, 'replay')
       gpu['replay_sha256'] = fe_gelu.paced_binding(gpu['reference'], gpu['reference_outputs_sha256'], row['plan_sha256'])
       row['fe_device_inputs_verified'] = True
       row['reference_status'] = 'original_cpu_replay_compared'
@@ -685,6 +698,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       if trial.get('paced') is True:
         row['state'] = 'fe_paced'
         row['paced'] = fe_gelu.paced_replay(fe_reference, replay, plan_sha256=row['plan_sha256'], observe=fe_gelu.panel_sample)
+        _inference_boundary(row, 'paced')
         if not fe_gelu.paced_passed(row['paced']) or row['paced']['replay_sha256'] != gpu['replay_sha256']:
           raise ValueError('FE 9001-slot replay failed')
       row.update(state='fe_replay_passed')

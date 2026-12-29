@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+import warnings
 
 import numpy as np
 import pytest
@@ -147,10 +148,22 @@ def test_pinned_cudart_preserves_wide_addresses_and_stream(monkeypatch):
                    (source.host_ptr, in_ptr, data.nbytes, 2, stream), (dest.host_ptr, out_ptr, out.nbytes, 2, stream), (stream,)]
 
 
+def hide_tail(host, device):
+  # Same address, shape, dtype and byte count. A collapsed NumPy view
+  # hides the wrong sign bit from both copy() and tobytes().
+  device.fill(0)
+  device[0, -2] = -0.
+  np.copyto(host, device)
+  with warnings.catch_warnings():
+    warnings.filterwarnings('ignore', 'Setting the strides', DeprecationWarning)
+    host.strides = (0, 0)
+  assert not host.view(np.uint16).any() and device.view(np.uint16)[0, -2] == 0x8000
+
+
 @pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached', 'device', 'device_tail', 'device_hidden',
                                    'new_graph', 'stream', 'binding', 'ptr', 'input', 'context', 'registration', 'input_bit',
                                    'missing_h2d', 'missing_d2h', 'device_input_bit', 'partial_d2h', 'late_address',
-                                   'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot'])
+                                   'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot', 'collapsed_output'])
 @pytest.mark.parametrize('stage', ['first', 'raw', 'repeat'])
 def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault):
   # A stale zero is bit-identical to the expected value. Check the final repeat
@@ -214,6 +227,8 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
       data.view(np.uint8)[0, :-2] = 0
       data.view(np.uint8)[0, -1] = 0
       assert data[0, -1] == 0
+    elif failure == 'collapsed_output':
+      hide_tail(data, device)
     elif failure == 'hidden':
       data[:, :1064] = data[:, 1065:] = 0
     elif failure == 'tail':
@@ -267,7 +282,7 @@ def test_pinned_input_audit_requires_independent_dense_fe_arrays(fault):
 
 
 @pytest.mark.parametrize('swap', ['between', 'final', 'last_input', 'last_feed', 'missing_h2d', 'missing_d2h', 'device_input_bit',
-                                  'late_sync', 'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot', 'valid'])
+                                  'late_sync', 'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot', 'collapsed_output', 'valid'])
 def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
   host = np.zeros((1, 2576), np.float16)
   output = SimpleNamespace(host=host, host_ptr=host.ctypes.data, device_ptr=1, nbytes=host.nbytes)
@@ -294,6 +309,8 @@ def test_paced_replay_keeps_previously_checked_bindings(monkeypatch, swap):
       elif swap == 'final':
         engine.graph_exec = object()
     host.fill(0)
+    if calls == 9001 and swap == 'collapsed_output':
+      hide_tail(host, transfers.device_output)
     return {'outputs': host}
 
   engine = SimpleNamespace(inputs={'img': image}, outputs={'outputs': output}, stream=7, graph_exec=object(), run=run,
@@ -416,3 +433,33 @@ def test_packed_input_verification_still_rejects_each_byte_in_the_last_word(monk
     monkeypatch.setattr(np, 'copyto', faulty_copy)
     with pytest.raises(ValueError, match='GPU input transfer'):
       load_verified_inputs(engine, {image: source})
+
+
+@pytest.mark.parametrize('dest', ['big_img', 'features_buffer', 'action_t'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_other_pinned_image_cannot_overwrite_an_independent_feed(monkeypatch, dest, reverse):
+  from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
+  engine, _ = fe_engine()
+  engine.stream, engine.graph_exec = 7, object()
+  feeds = {name: np.zeros_like(b.host) for name, b in engine.inputs.items()}
+  source = engine.inputs['img'].host
+  source.flat[-1] = -0.
+  feeds[dest] = source.ravel()[-feeds[dest].size:].reshape(feeds[dest].shape)
+  if reverse:
+    feeds = dict(reversed(feeds.items()))
+  digest = fe._input_hash(feeds)
+  transfers = InputTransfers(engine, lambda *_: None, monkeypatch)
+  calls = []
+
+  def run():
+    calls.append(True)
+    transfers.enqueue()
+    host = engine.outputs['outputs'].host
+    host.fill(0)
+    return {'outputs': host}
+
+  engine.run = run
+  replay, _ = fe.pinned_replay(engine)
+  with pytest.raises(ValueError, match='pinned'):
+    replay(feeds)
+  assert not calls and fe._input_hash(feeds) == digest

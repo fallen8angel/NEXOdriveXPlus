@@ -505,18 +505,19 @@ def binding_guard(engine):
   context, stream = engine.context, engine.stream
   # Retain references, not copies of images. Comparing only graph availability
   # or comparing two aliases of the same mutable Binding misses replacements.
-  buffers = [(name, b, b.host, b.host_ptr, b.device_ptr, b.nbytes)
+  buffers = [(name, b, b.host, b.host_ptr, b.device_ptr, b.nbytes, b.host.shape, b.host.dtype)
              for side in (engine.inputs, engine.outputs) for name, b in side.items()]
 
   def verify():
     if engine.context is not context or engine.stream != stream or len(engine.inputs) != len(buffers) - 1 or len(engine.outputs) != 1:
       raise ValueError('FE pinned replay context, stream or binding count changed')
-    for name, binding, host, ptr, device, size in buffers:
+    for name, binding, host, ptr, device, size, shape, dtype in buffers:
       is_input = name != 'outputs'
       current = (engine.inputs if is_input else engine.outputs).get(name)
       if (current is not binding or current.host is not host or current.host_ptr != ptr or host.ctypes.data != ptr
           or current.device_ptr != device or context.get_tensor_address(name) != device
           or current.nbytes != size or host.nbytes != size
+          or host.shape != shape or host.dtype != dtype or not host.flags.c_contiguous or not host.flags.writeable
           or (is_input and engine.host_input(name) is not host)):
         raise ValueError('FE pinned replay binding changed')
   return verify

@@ -255,6 +255,7 @@ def paced_reply(**changes):
   cpu, row = result['cpu_replay'], result['trials'][0]
   paced['replay_sha256'] = fe.paced_binding(cpu['reference'], cpu['reference_outputs_sha256'], row['plan_sha256'])
   row['paced'] = {**paced, **changes}
+  row['inference_checkpoints']['paced'] = 3 << 30
   return dict(fe_study.verdict(result, paced=True), phase='complete', driving_approved=False,
               production_cache_published=False, model_verified=True, display_only=True, reverse_offroad=True,
               missing=[], min_ram_mib=3000, ram_mib=7000, required_mib=6656, free_mib=5000, required_free_mib=4096)
@@ -518,3 +519,15 @@ def test_panel_rates_and_gap_deltas_cannot_span_unverified_renderer(fault, capsy
   assert ("'패널 지연': 5" in out) == (fault == 'ok')
   assert ('누락 구간은 미확인' in out) == (fault != 'ok')
   assert bool(check.renderer(sample(11)[3])) == (fault in ('ok', 'reboot', 'server', 'session', 'old'))
+
+
+@pytest.mark.parametrize('available', [None, 2047, True])
+def test_paced_summary_requires_post_replay_reserve(available):
+  reply = paced_reply()
+  active = reply['inference_checkpoints_mib']
+  if available is None:
+    del active['paced']
+  else:
+    active['paced'] = available
+  with pytest.raises(fe_bench.Stop, match='2 GiB'):
+    fe_bench.summarize(reply, True, paced=True)

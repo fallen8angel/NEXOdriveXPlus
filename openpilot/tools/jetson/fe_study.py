@@ -139,9 +139,18 @@ def verdict(result, *, paced=False):
   final = row.get('memory_after')
   remaining = final.get('MemAvailable_bytes') if isinstance(final, dict) else None
   loaded = row.get('postload_available_bytes')
+  # Require every requested boundary, including the post-replay sample
+  # before CUDA teardown. The parent also observes the intervals between.
+  inference = row.get('inference_checkpoints')
+  expected = {'warm_entry', 'warm', 'benchmark', 'replay'} | ({'paced'} if paced else set())
+  active_mib = {}
+  if isinstance(inference, dict):
+    active_mib = {k: v >> 20 for k, v in inference.items() if k in expected and type(v) is int and 0 <= v <= 16 << 30}
+  complete = set(active_mib) == expected and set(inference) == expected
   cpu_reserved = fe_cpu_reserved(memory)
   reserved = (low is not None and low >= 2 << 30 and type(remaining) is int and 2 << 30 <= remaining <= 16 << 30
               and load_low is not None and load_low >= 2 << 30
+              and complete and min(active_mib.values()) >= 2048
               and cpu_reserved and fe_heap_reserved(memory.get('parser')) and fe_heap_reserved(memory.get('preload')))
   bounded = (reserved and row.get('parser_link_released') is True
              and type(row.get('workspace_bytes')) is int and row['workspace_bytes'] == 256 << 20
@@ -227,6 +236,9 @@ def verdict(result, *, paced=False):
       partial.append(observed >> 20)
     if partial:
       answer['sampled_load_min_mib'] = min(partial)
+  if active_mib:
+    answer['inference_checkpoints_mib'] = active_mib
+    answer['inference_min_mib' if complete else 'sampled_inference_min_mib'] = min(active_mib.values())
   if type(loaded) is int and 0 <= loaded <= 16 << 30:
     answer['postload_ram_mib'] = loaded >> 20
   if type(remaining) is int and 0 <= remaining <= 16 << 30:
@@ -277,10 +289,12 @@ def verdict(result, *, paced=False):
       return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if not checked:
     low_observed = any(answer.get(key, 2048) < 2048 for key in ('build_min_mib', 'sampled_build_min_mib', 'load_min_mib',
-                                                               'sampled_load_min_mib', 'postload_ram_mib', 'final_ram_mib'))
+                                                               'sampled_load_min_mib', 'postload_ram_mib', 'final_ram_mib',
+                                                               'inference_min_mib', 'sampled_inference_min_mib'))
     answer['reason'] = ('ENGINE_CLEANUP' if 'cleanup_error' in row else 'TRT_OR_MODEL_PREPARE' if cpu is None
                         else 'CPU_PARITY' if not answer['cpu_passed'] else
-                        'RAM_FLOOR' if low_observed or not cpu_reserved or (gpu is not None and not reserved) else
+                        'RAM_FLOOR' if low_observed or not cpu_reserved or (gpu is not None and not reserved)
+                        or (isinstance(inference, dict) and len(inference) != len(active_mib)) else
                         'FE_RUNTIME' if not runtime_ok and ('trt_version' in result or gpu is not None) else
                         'GPU_TIMING' if exact and not fe.accepted(gpu, True) else 'GPU_REPLAY' if gpu is not None else 'TRT_BUILD_OR_LOAD')
   return answer

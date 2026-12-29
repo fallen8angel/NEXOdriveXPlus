@@ -119,9 +119,14 @@ def load_verified_inputs(engine, feeds):
   import numpy as np
   if set(feeds) != set(engine.inputs):
     raise ValueError('GPU input bindings differ from the original ONNX contract')
+  # Check every destination before writing any of them. A different tensor
+  # may be a slice of this target, silently changing its already hashed feed.
+  targets = {name: engine.host_input(name) for name in feeds}
+  if any(np.shares_memory(value, host) for value in feeds.values() for host in targets.values()):
+    raise ValueError('GPU feed overlaps a pinned input')
   image_inputs = []
   for name, value in feeds.items():
-    target = engine.host_input(name)
+    target = targets[name]
     if target.shape != value.shape:
       raise ValueError(f'GPU input shape changed: {name}')
     expected_dtype = np.dtype('float16') if name in ('img', 'big_img') else value.dtype

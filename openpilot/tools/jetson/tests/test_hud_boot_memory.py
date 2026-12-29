@@ -258,3 +258,81 @@ def test_import_garbage_released_before_first_hidden_gl_window_only(monkeypatch,
   for _ in range(2):
     start(NS(width=1920, height=480), hidden=True)
   assert calls == ['collect', 'trim', 'open', 'trim', 'open']
+
+
+@pytest.mark.parametrize('case', ['normal', 'absent', 'foreign', 'instance', 'wrong_size', 'loaded'])
+def test_first_follow_icon_load_keeps_original_fallback(monkeypatch, case):
+  import hashlib
+  from pathlib import Path
+  from openpilot.tools.jetson import hud_font
+  calls = []
+
+  class Renderer:
+    width = 1920
+    height = 480
+    _follow_vehicle_texture = None
+
+    def _load_follow_vehicle_texture(self):
+      calls.append('load')
+      if case != 'absent':
+        self._follow_vehicle_texture = 'asset'
+
+    def _draw_follow_vehicle_icon(self, x, y):
+      calls.append((x, y))
+      return self._follow_vehicle_texture or 'fallback'
+
+  r = Renderer()
+  if case != 'foreign':
+    monkeypatch.setattr(hud_font, 'FE_RENDERER_SHA', hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+  if case == 'instance':
+    r._draw_follow_vehicle_icon = lambda x, y: 'other'
+  if case == 'wrong_size':
+    r.width = 1440
+  if case == 'loaded':
+    r._follow_vehicle_texture = 'asset'
+  previous = vars(r).copy()
+  hud._defer_follow_icon(r)
+  if case not in ('normal', 'absent'):
+    assert vars(r) == previous
+    return
+  r._load_follow_vehicle_texture()
+  assert not calls and r._follow_vehicle_texture is None
+  assert r._draw_follow_vehicle_icon(x=1, y=2) == ('fallback' if case == 'absent' else 'asset')
+  assert r._draw_follow_vehicle_icon(3, 4) == ('fallback' if case == 'absent' else 'asset')
+  assert calls == ['load', (1, 2), (3, 4)]
+  assert '_load_follow_vehicle_texture' not in vars(r) and '_draw_follow_vehicle_icon' not in vars(r)
+
+
+@pytest.mark.parametrize('failure', ['none', 'missing', 'depth', 'triangle', 'icon', 'flush'])
+def test_private_draw_preparation_balances_modes_without_a_frame(failure):
+  events = []
+  def record(name):
+    def action(*args):
+      events.append(name)
+      if failure == name:
+        raise RuntimeError(name)
+    return action
+
+  target = NS(depth=NS(id=0 if failure == 'depth' else 4))
+  wheel = None if failure == 'missing' else NS(id=3, width=128, height=128)
+  r = NS(_capture_target=target, _lfa_active_texture=wheel, _font=NS(texture=NS(id=8)))
+  def tuple_args(*args):
+    return args
+
+  rl = NS(Camera3D=tuple_args, Vector3=tuple_args, Vector2=tuple_args, Rectangle=tuple_args, WHITE=1, BLANK=0,
+          begin_texture_mode=record('target'), end_texture_mode=record('end'), clear_background=record('clear'),
+          begin_mode_3d=record('3d'), end_mode_3d=record('2d'), draw_triangle_3d=record('triangle'),
+          draw_rectangle_rounded=record('rect'), draw_texture_rec=record('text'), draw_texture_pro=record('icon'),
+          rl_draw_render_batch_active=record('flush'))
+  base = ['target', 'clear', '3d', 'triangle', '2d', 'rect', 'text', 'icon', 'flush', 'clear', 'end']
+  if failure in ('none', 'missing', 'depth'):
+    hud._prepare_draws(r, rl)
+    assert events == (base if failure == 'none' else [])
+  else:
+    with pytest.raises(RuntimeError, match=failure):
+      hud._prepare_draws(r, rl)
+    if failure == 'triangle':
+      del base[5:8]
+    if failure == 'flush':
+      del base[-2]
+    assert events == base

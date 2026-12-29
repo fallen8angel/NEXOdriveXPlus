@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'hud_memory', 'fe_ort', 'fe_gelu', 'engine_experiments', 
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '7fd57f1fd807d2996ee755236a9beeaeeb7db82a4f55c01b578b1de6a00e5b8d'
+PAYLOAD_SHA = '962034b002f0b938561eeaf90a071bb78a278e7ec0149c1168ad849b80135776'
 
 
 class Stop(RuntimeError):
@@ -677,9 +677,16 @@ def summarize(reply, run, *, paced=False):
     marks = reply.get('load_checkpoints_mib')
     load_min = reply.get('load_min_mib')
     build_marks = reply.get('build_checkpoints_mib')
+    inference = reply.get('inference_checkpoints_mib')
+    boundaries = {'warm_entry': '예열 전', 'warm': '예열 후', 'benchmark': '성능 시험 후', 'replay': '148회 비교 후'}
+    if paced or 'paced' in reply:
+      boundaries['paced'] = '장시간 시험 후'
     memory_ok = (reserved == len(stages) and reply.get('memory_profile_verified') is True
                  and all(type(reply.get(k)) is int and 2048 <= reply[k] <= 16384
-                         for k in ('min_ram_mib', 'build_min_mib', 'load_min_mib', 'postload_ram_mib', 'final_ram_mib'))
+                         for k in ('min_ram_mib', 'build_min_mib', 'load_min_mib', 'postload_ram_mib', 'final_ram_mib', 'inference_min_mib'))
+                 and isinstance(inference, dict) and set(inference) == set(boundaries)
+                 and all(type(v) is int and 2048 <= v <= 16384 for v in inference.values())
+                 and min(inference.values()) == reply['inference_min_mib'] and 'sampled_inference_min_mib' not in reply
                  and isinstance(build_marks, dict) and set(build_marks) == {'builder', 'parse_entry', 'parser', 'plan'}
                  and all(type(v) is int and reply['build_min_mib'] <= v <= 16384 for v in build_marks.values())
                  and 'sampled_build_min_mib' not in reply
@@ -718,6 +725,14 @@ def summarize(reply, run, *, paced=False):
       print('임시 엔진 로드 중 관측한 최소 여유 RAM', reply['sampled_load_min_mib'], 'MiB · 일부 표본만 확인')
     if type(reply.get('postload_ram_mib')) is int:
       print('임시 엔진 로드 직후 여유 RAM', reply['postload_ram_mib'], 'MiB')
+    if isinstance(inference, dict):
+      for step, title in boundaries.items():
+        if type(inference.get(step)) is int:
+          print('임시 엔진', title, '여유 RAM', inference[step], 'MiB')
+    if type(reply.get('inference_min_mib')) is int:
+      print('추론 단계별 최소 여유 RAM', reply['inference_min_mib'], 'MiB')
+    elif type(reply.get('sampled_inference_min_mib')) is int:
+      print('추론 단계별 최소 여유 RAM', reply['sampled_inference_min_mib'], 'MiB · 일부 표본만 확인')
     if type(reply.get('final_ram_mib')) is int:
       print('엔진 정리 후 여유 RAM', reply['final_ram_mib'], 'MiB')
     if 'reason' not in reply and not memory_ok:

@@ -42,7 +42,7 @@ def fe_engine():
   'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
   'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
   'startup_graph_swap', 'startup_graph_after', 'startup_raw_overwrite', 'startup_graph_overwrite',
-  'preload_low', 'preload_low_after', 'postload_low',
+  'preload_low', 'preload_low_after', 'postload_low', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered',
   'startup_raw_device_input_bit', 'startup_graph_missing_h2d', 'repeat_missing_d2h', 'repeat_final_missing_h2d',
   'startup_raw_input_bit', 'startup_graph_input_bit', 'repeat_input_bit', 'repeat_final_input_bit',
@@ -152,6 +152,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     calls.append('run')
     transfers.enqueue(fault.removeprefix('repeat_').removeprefix('final_') if calls.count('run') == failed_repeat else None)
     device.fill(0)
+    if fault == 'dip_benchmark':
+      items['outputs'].host.fill(0)
+      return {'outputs': items['outputs'].host}
     if fault.startswith('repeat_'):
       host = items['outputs'].host
       host.fill(0)
@@ -194,7 +197,11 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   load_monitor = dict(samples=2, host_memavailable_min_bytes=floor - 1024 * (fault == 'load_start'))
   monkeypatch.setattr(experiments, 'build_memory', lambda path: nullcontext(load_monitor if path.name == 'load-memory.json' else monitor))
   phase = []
-  monkeypatch.setattr(experiments, '_host_memory', lambda: dict(MemAvailable_bytes=floor - 1024 * (fault == 'load_' + phase[-1])))
+  def read():
+    stage = 'benchmark' if 'run' in calls else 'warm' if 'warm' in calls else 'warm_entry'
+    dip = fault == 'load_' + phase[-1] or (phase[-1] == 'loaded' and fault == 'dip_' + stage)
+    return dict(MemAvailable_bytes=floor - 1024 * dip)
+  monkeypatch.setattr(experiments, '_host_memory', read)
   from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
   monkeypatch.setattr(supervisor, 'available', lambda: floor - 1024 * (fault == 'postload_low'))
   monkeypatch.setattr(fe_gelu, 'require_reserve', lambda: None)
@@ -223,6 +230,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       load_monitor['host_memavailable_min_bytes'] = floor - 1024
     if fault == 'load_lost':
       load_monitor['incomplete'] = True
+    if fault.startswith('dip_'):
+      phase.append('loaded')
     return engine
   row, output = experiments.run_trial(trial, tmp_path/'stage', 2, builder=builder, engine_type=load,
                                       trt=trt, workspace=256 << 20, fe_reference=[object()])
@@ -240,6 +249,11 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert row['load_memory'] == load_monitor
     if fault in ('load_plan', 'load_deserialized', 'load_context'):
       assert phase[-1] == fault[5:] and row['load_checkpoints'][phase[-1]] == floor - 1024
+  elif fault.startswith('dip_'):
+    assert row['failed_phase'] == 'synthetic_inference' and 'MemoryError' in row['error']
+    assert row['inference_checkpoints'][fault[4:]] == floor - 1024
+    assert calls == ([] if fault == 'dip_warm_entry' else ['warm']) + ['run'] * (6 if fault == 'dip_benchmark' else 0) + ['close']
+    assert row['memory_after']['MemAvailable_bytes'] == floor
   elif fault == 'postload_low':
     assert row['failed_phase'] == 'loading' and calls == ['close']
     assert row['postload_available_bytes'] == floor - 1024 and 'MemoryError' in row['error']

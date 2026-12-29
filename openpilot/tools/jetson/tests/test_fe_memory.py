@@ -107,7 +107,8 @@ def test_partial_load_guard_is_not_lost_on_constructor_failure(capsys):
 
 @pytest.mark.parametrize('fault', ['none', 'below', 'missing', 'boolean', 'final', 'heap', 'supervisor', 'preload', 'missing_preload',
                                    'missing_postload', 'postload', 'load_low', 'load_missing', 'load_step', 'load_invalid', 'load_partial',
-                                   'build_step', 'build_invalid', 'build_partial', 'builder_missing', 'entry_low'])
+                                   'build_step', 'build_invalid', 'build_partial', 'builder_missing', 'entry_low',
+                                   'inference_missing', 'inference_low', 'inference_lost', 'inference_wrong', 'inference_partial'])
 def test_terminal_rechecks_reserve(fault, capsys):
   report = dict(study.verdict(proof()), phase='complete', driving_approved=False, production_cache_published=False,
                 model_verified=True, display_only=True, reverse_offroad=True, missing=[], ram_mib=6656, required_mib=6656,
@@ -123,6 +124,16 @@ def test_terminal_rechecks_reserve(fault, capsys):
     del report['heap']['preload']
   elif fault == 'missing_postload':
     del report['postload_ram_mib']
+  elif fault == 'inference_missing':
+    del report['inference_min_mib']
+  elif fault == 'inference_low':
+    report['inference_checkpoints_mib']['warm'] = 2047
+  elif fault == 'inference_lost':
+    del report['inference_checkpoints_mib']['replay']
+  elif fault == 'inference_wrong':
+    report['inference_min_mib'] = 2049
+  elif fault == 'inference_partial':
+    report['sampled_inference_min_mib'] = 2048
   elif fault == 'postload':
     report['postload_ram_mib'] = 2047
   elif fault == 'builder_missing':
@@ -467,3 +478,33 @@ def test_build_abort_preserves_checkpoint_below_sampler(key, capsys):
   with pytest.raises(fe_bench.Stop, match='RAM_FLOOR'):
     fe_bench.summarize(report, True)
   assert '여유 RAM 2047 MiB' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('phase', ['warm_entry', 'warm', 'benchmark', 'replay'])
+@pytest.mark.parametrize('value', [None, True, 2.5, (2 << 30) - 1024, (16 << 30) + 1024])
+def test_inference_reserve_rechecked_before_returning_gpu_evidence(phase, value):
+  result = proof()
+  checkpoints = result['trials'][0]['inference_checkpoints']
+  if value is None:
+    del checkpoints[phase]
+  else:
+    checkpoints[phase] = value
+  report = study.verdict(result)
+  assert not report['synthetic_passed'] and not report['gpu_bit_exact']
+  assert not report['memory_profile_verified'] and report['reason'] == 'RAM_FLOOR'
+  if value == (2 << 30) - 1024:
+    assert report['inference_min_mib'] == 2047
+
+
+def test_inference_dip_survives_teardown(capsys):
+  result = proof()
+  row = result['trials'][0]
+  del row['gpu_replay']
+  row.update(state='failed', failed_phase='synthetic_inference',
+             inference_checkpoints=dict(warm_entry=3 << 30, warm=(2 << 30) - 1024))
+  report = study.verdict(result)
+  assert report['reason'] == 'RAM_FLOOR' and report['sampled_inference_min_mib'] == 2047
+  assert 'inference_min_mib' not in report and report['final_ram_mib'] == 4096
+  with pytest.raises(fe_bench.Stop, match='RAM_FLOOR'):
+    fe_bench.summarize(report, True)
+  assert '2047 MiB · 일부 표본만 확인' in capsys.readouterr().out

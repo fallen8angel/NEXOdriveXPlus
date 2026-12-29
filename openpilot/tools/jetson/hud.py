@@ -754,6 +754,66 @@ def observe_font(load, rl=None):
   return wrapped
 
 
+def _defer_follow_icon(renderer):
+  """Only the optional gap widget uses this texture in the pinned FE renderer."""
+  import hashlib
+  import weakref
+  from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA
+
+  load = getattr(type(renderer), '_load_follow_vehicle_texture', None)
+  draw = getattr(type(renderer), '_draw_follow_vehicle_icon', None)
+  if (not load or not draw or renderer._follow_vehicle_texture is not None
+      or (renderer.width, renderer.height) != (1920, 480)
+      or '_draw_follow_vehicle_icon' in vars(renderer) or '_load_follow_vehicle_texture' in vars(renderer)
+      or load.__code__.co_filename != draw.__code__.co_filename
+      or hashlib.sha256(Path(load.__code__.co_filename).read_bytes()).hexdigest() != FE_RENDERER_SHA):
+    return
+  owner = weakref.ref(renderer)
+
+  def first_draw(x, y):
+    obj = owner()
+    del obj._draw_follow_vehicle_icon
+    load(obj)  # Keep the original missing-file fallback and normal close ownership.
+    return draw(obj, x, y)
+
+  def defer_once():
+    obj = owner()
+    del obj._load_follow_vehicle_texture
+    obj._draw_follow_vehicle_icon = first_draw
+
+  renderer._load_follow_vehicle_texture = defer_once
+
+
+def _prepare_draws(renderer, rl):
+  """Exercise the FE shader paths on the verified private FBO, before taking a snapshot."""
+  target = renderer._capture_target
+  wheel = renderer._lfa_active_texture
+  font = renderer._font
+  if not (target.depth.id and wheel and wheel.id and font and font.texture.id):
+    return
+  # Only draw to the existing scratch target. Do not render a synthetic scene,
+  # advance HUD state, enqueue a frame or touch the USB writer.
+  rl.begin_texture_mode(target)
+  try:
+    rl.clear_background(rl.BLANK)
+    camera = rl.Camera3D(rl.Vector3(0, 0, 2), rl.Vector3(0, 0, 0), rl.Vector3(0, 1, 0), 45., 0)
+    rl.begin_mode_3d(camera)
+    try:
+      rl.draw_triangle_3d(rl.Vector3(-.1, 0, 0), rl.Vector3(.1, 0, 0), rl.Vector3(0, .1, 0), rl.WHITE)
+    finally:
+      rl.end_mode_3d()
+    rl.draw_rectangle_rounded(rl.Rectangle(1, 1, 46, 9), 1., 12, rl.WHITE)
+    rl.draw_texture_rec(font.texture, rl.Rectangle(0, 0, 8, 8), rl.Vector2(1, 1), rl.WHITE)
+    rl.draw_texture_pro(wheel, rl.Rectangle(0, 0, wheel.width, wheel.height), rl.Rectangle(0, 0, 40, 40),
+                        rl.Vector2(0, 0), 5., rl.WHITE)
+  finally:
+    try:
+      rl.rl_draw_render_batch_active()
+      rl.clear_background(rl.BLANK)
+    finally:
+      rl.end_texture_mode()
+
+
 def _open_hidden(open_renderer, renderer, rl, kwargs):
   # Only in the dedicated Jetson USB child. The full-size scene and upload
   # targets are separate FBOs. Avoid an unused 1920x480 X11 back buffer.
@@ -823,6 +883,11 @@ def trim_after_assets(open_renderer, rl=None):
         trim_glibc_heap()
       except (ImportError, AttributeError, OSError, RuntimeError, ValueError):
         pass
+      if getattr(sys.modules.get('raylib'), '__version__', None) == '5.5.0.4':
+        try:
+          _defer_follow_icon(renderer)
+        except (AttributeError, ImportError, OSError, TypeError):
+          pass  # A different renderer keeps the original eager loader.
       result = _open_hidden(open_renderer, renderer, rl, kwargs)
     else:
       result = open_renderer(renderer, *args, **kwargs)
@@ -847,6 +912,7 @@ def trim_after_assets(open_renderer, rl=None):
         try:
           from openpilot.tools.jetson import hud_tpms
           if hud_tpms.compact(renderer, rl):
+            _prepare_draws(renderer, rl)
             from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
             trim_glibc_heap()
         except Exception:

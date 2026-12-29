@@ -92,6 +92,7 @@ def proof():
                                parser_before_release_bytes=3 << 30, plan_before_write_bytes=3 << 30),
              load_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30),
              load_checkpoints=dict(plan=3 << 30, deserialized=3 << 30, context=3 << 30),
+             inference_checkpoints=dict(warm_entry=3 << 30, warm=2 << 30, benchmark=3 << 30, replay=3 << 30),
              memory_before=dict(MemAvailable_bytes=4 << 30), memory_after_build=dict(MemAvailable_bytes=3 << 30),
              memory_after=dict(MemAvailable_bytes=4 << 30),
              state='fe_replay_passed', sha256=study.fe_gelu.CANDIDATE, plan_sha256='f'*64,
