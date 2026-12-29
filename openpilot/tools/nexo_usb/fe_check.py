@@ -771,6 +771,12 @@ def history_summary(reply, elapsed):
                  if number(v := rows[i].get('hud_trace_age_s')) and v < 2), None)
     subsequent = dict(worst_s=stamps[worst], needed_mib=math.ceil((target - memory(rows[worst])) / 1024), trace_s=seen)
     drop, j = max((memory(rows[k-1]) - memory(rows[k]), k) for k in range(start+1, len(rows)))
+    # A larger, unrelated loss minutes later must not displace the second
+    # half of a reported boot loss. Keep the two adjacent pairs separate.
+    if combined and j != start+1:
+      subsequent['followup'] = dict(interval=(stamps[start], stamps[start+1]),
+                                    drop_kb=memory(rows[start]) - memory(rows[start+1]),
+                                    fields=entry_observations(rows, start+1))
     if drop > 0:
       subsequent.update(interval=(stamps[j-1], stamps[j]), drop_kb=drop, fields=entry_observations(rows, j))
   return dict(samples=len(rows), window=(stamps[0], stamps[-1]), changes=sorted(changes), deficit=deficit, crossing=crossing,
@@ -843,6 +849,10 @@ def print_history(info):
         print(f"이 구간 최대 부족량 {part['needed_mib']} MiB · Jetson {part['worst_s']:.3f}초 · 정수 올림")
         if part['trace_s'] is not None:
           print(f"이 구간에서 2초 미만 HUD 추적 기록이 처음 보인 표본 {part['trace_s']:.3f}초 · 시작 시각 미확인")
+        if followup := part.get('followup'):
+          a, b = followup['interval']
+          print(f"미달 진입 직후 감소 {followup['drop_kb']/1024:.1f} MiB · Jetson {a:.3f}~{b:.3f}초 · 앞의 총감소량에 포함됩니다.")
+          print_entry(followup['fields'], '직후 감소 전후')
         if 'interval' in part:
           a, b = part['interval']
           print(f"미달 구간 내 연속 표본 간 최대 감소 {part['drop_kb']/1024:.1f} MiB · Jetson {a:.3f}~{b:.3f}초")
@@ -1067,9 +1077,11 @@ def print_boot_modes(info, trace, elapsed):
       or not -20 <= info['window'][1] - end <= elapsed + 2 or trace_events(trace) is None):
     return
   intervals = [('RAM 미달 진입', window[:2])]
-  interval = as_dict(info.get('subsequent')).get('interval')
-  if interval and window[1] <= interval[0] < interval[1] <= min(end, 90):
-    intervals.append(('RAM 추가 감소', interval))
+  part = as_dict(info.get('subsequent'))
+  for label, item in (('RAM 미달 진입 직후 감소', as_dict(part.get('followup'))), ('RAM 추가 감소', part)):
+    interval = item.get('interval')
+    if interval and window[1] <= interval[0] < interval[1] <= min(end, 90):
+      intervals.append((label, interval))
   modes = []
   for event in reversed(trace['events']):
     kind = event['kind']

@@ -43,6 +43,10 @@ def export(source, directory):
   if digest(path) != CANDIDATE or digest(source) != MODEL_SHA:
     raise ValueError('Unrecognized FE parser bytes')
   onnx.checker.check_model(str(path), full_check=True)
+  return _trial(source, path, interface)
+
+
+def _trial(source, path, interface):
   return dict(name=TRIAL, onnx=str(path), sha256=CANDIDATE, source=str(source), fp16_flag=False, strict_fp32=True,
               interface=interface, full_model=True, arithmetic_rewrite=False)
 
@@ -146,10 +150,15 @@ def _consume_cpu(stream, source, directory, result, *, sidecar=False, run_id=Non
     raise ValueError('FE CPU input contract changed')
   spec = ModelSpec.from_dict(record['spec'])
   candidate = directory / (TRIAL + '.onnx')
-  if (trial.get('name') != TRIAL or trial.get('source') != str(source) or trial.get('onnx') != str(candidate)
-      or candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_nlink != 1
-      or trial.get('full_model') is not True or trial.get('arithmetic_rewrite') is not False
-      or trial.get('sha256') != CANDIDATE or digest(candidate) != CANDIDATE
+  # Reconstruct the entire FE build request from the pinned original
+  # contract, without loading ONNX in the TensorRT process. Only the two
+  # camera dtypes change; every candidate tensor is FP16. Reject stray
+  # builder switches (e.g. halve_workspace) and bool/int substitutions.
+  interface = {side: {item['name']: dict(shape=item['shape'], dtype='FLOAT16') for item in contract[side]}
+               for side in ('inputs', 'outputs')}
+  expected = _trial(source, candidate, interface)
+  if (json.dumps(trial, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False)
+      or candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_nlink != 1 or digest(candidate) != CANDIDATE
       or spec.frame_skip != 4 or spec.sha256 != MODEL_SHA or contract.get('sha256') != MODEL_SHA or digest(source) != MODEL_SHA):
     raise ValueError('FE CPU handoff identity changed')
   width = 2576 * 2

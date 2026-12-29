@@ -70,11 +70,14 @@ def _stimuli(spec, frames):
     except StopIteration as exc:
       raise ValueError(f'Missing FE stimulus at frame {i}') from exc
     image.flags.writeable = False
+    if i == frames:
+      # Check the terminal count inside the last input budget. The paced
+      # driver stops at the last reply; checking afterwards hides late work.
+      exhausted = object()
+      if next(stimuli, exhausted) is not exhausted:
+        raise ValueError('Extra FE stimulus')
     yield image, controls
     del image
-  exhausted = object()
-  if next(stimuli, exhausted) is not exhausted:
-    raise ValueError('Extra FE stimulus')
 
 
 class _Reference(NamedTuple):
@@ -166,7 +169,6 @@ def paced_continuous(spec, reference, run, *, plan_sha256, deadline_ns, sleep=ti
   result, output_hash = fe._paced_frames(spec, run, uninterrupted, frames, clock=clock, sleep=sleep, observe=observe, jetlink=True)
   result.update(gpu_verified=False, driving_approved=False, synthetic=True, paced_remaining_ns=budget['paced_remaining_ns'])
   if output_hash is not None:
-    next(stimuli, None)  # The slot driver stops immediately after the last output check.
     result['continuous_sha256'] = hashlib.sha256(b'FE-continuous-v1' + reference.binding +
                                                bytes.fromhex(plan_sha256 + output_hash)).hexdigest()
   result['continuous_checks_passed'] = (output_hash is not None and result['jetlink_frames'] == frames
@@ -282,8 +284,6 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
       if link is not None and result['recurrent']['different_values']:
         # The reference history can no longer attest the next candidate input.
         break
-    else:
-      next(stimuli, None)  # execute the exact-length check before accepting this history
   row = result.get('recurrent', {})
   if link is not None:
     result.update(jetlink_frames=link.completed, jetlink_resets=link.resets, verified_inputs=verified, inputs_sha256=history.hexdigest())

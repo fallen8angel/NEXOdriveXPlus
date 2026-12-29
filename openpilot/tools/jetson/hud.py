@@ -621,7 +621,13 @@ def display_class(original):
         self._stream_brightness = None
         raise SystemExit(0)
       received = value.get('updated') if value else None
+      # The enable check itself may take the last few ms. Only before
+      # the first chunk can the writer still replace a whole picture.
+      deadline = RENDER_TIMING.pop('first_chunk_deadline', None)
       started = time.monotonic()
+      if deadline is not None and started >= deadline:
+        from openpilot.tools.jetson.hud_encoder import PictureExpired
+        raise PictureExpired(started)
       # The vendor lock covers only a single chunk. Mark the whole picture
       # before taking that lock, through completion of the final USB write.
       self._sending_picture = True
@@ -999,6 +1005,9 @@ def _main():
       cls = cluster_renderer.ClusterUiRenderer
       rl = getattr(cluster_renderer, 'rl', None)
       pinned = getattr(sys.modules.get('raylib'), '__version__', None) == '5.5.0.4'
+      if child and pinned and os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') == '1':
+        from openpilot.tools.jetson.hud_encoder import renderer_heap_trial
+        RENDER_TIMING['renderer_heap_trial'] = renderer_heap_trial()
       if pinned and hasattr(rl, 'rl') and callable(getattr(cls, '_get_portrait_upload_target', None)):
         cls._get_portrait_upload_target = portrait_target(cls._get_portrait_upload_target, rl)
       cls.open = trim_after_assets(cls.open, rl if pinned and callable(getattr(rl, 'init_window', None)) else None)

@@ -128,7 +128,9 @@ def test_one_trim_after_loading_assets_only(monkeypatch, fault):
 @pytest.mark.parametrize('change', ['none', 'truncated', 'extra', 'digest', 'source', 'candidate', 'frame_skip', 'short_header', 'link', 'failed',
                                     'sidecar', 'no_load', 'wrong_version', 'foreign', 'no_arch', 'gpu_copy', 'converted',
                                     'other_input', 'other_shape', 'another_run', 'other_history', 'foreign_pair', 'stale_nonce',
-                                    'thread_flag', 'original_flag', 'partial', 'rewrite', 'substituted_contract', 'no_wire', 'no_reset'])
+                                    'thread_flag', 'original_flag', 'partial', 'rewrite', 'substituted_contract', 'no_wire', 'no_reset',
+                                    'halve', 'precision', 'fp16', 'boolean', 'missing_precision', 'camera_dtype', 'output_width',
+                                    'shape_flag', 'extra_profile'])
 def test_private_cpu_record(monkeypatch, tmp_path, change):
   original = tmp_path/'original'
   original.write_bytes(b'original')
@@ -143,10 +145,31 @@ def test_private_cpu_record(monkeypatch, tmp_path, change):
   monkeypatch.setattr(fe.platform, 'machine', lambda: 'aarch64')
   frames = ['1'*64] * 8 + ['2'*64] * 140
   cpu.update(reference_outputs_sha256=digest, candidate_outputs_sha256=digest, inputs_sha256=fe._history_hash(frames))
-  record = dict(trial=dict(name=fe.TRIAL, onnx=str(path), source=str(original), sha256=fe.CANDIDATE,
-                           full_model=True, arithmetic_rewrite=False),
-                spec=dict(sha256=fe_bench.MODEL, frame_skip=4), contract=dict(sha256=fe_bench.MODEL),
-                cpu_replay=cpu)
+  contract = dict(sha256=fe_bench.MODEL, inputs=[dict(name='img', shape=[1, 6], dtype='UINT8')],
+                  outputs=[dict(name='outputs', shape=[1, 2576], dtype='FLOAT16')])
+  interface = dict(inputs={'img': dict(shape=[1, 6], dtype='FLOAT16')},
+                   outputs={'outputs': dict(shape=[1, 2576], dtype='FLOAT16')})
+  trial = dict(name=fe.TRIAL, onnx=str(path), source=str(original), sha256=fe.CANDIDATE, strict_fp32=True,
+               fp16_flag=False, full_model=True, arithmetic_rewrite=False, interface=interface)
+  record = dict(trial=trial, spec=dict(sha256=fe_bench.MODEL, frame_skip=4), contract=contract, cpu_replay=cpu)
+  if change == 'halve':
+    trial['halve_workspace'] = True
+  elif change == 'precision':
+    trial['strict_fp32'] = False
+  elif change == 'fp16':
+    trial['fp16_flag'] = True
+  elif change == 'boolean':
+    trial.update(strict_fp32=1, fp16_flag=0)
+  elif change == 'missing_precision':
+    del trial['strict_fp32']
+  elif change == 'camera_dtype':
+    interface['inputs']['img']['dtype'] = 'UINT8'
+  elif change == 'output_width':
+    interface['outputs']['outputs']['shape'][1] -= 1
+  elif change == 'shape_flag':
+    interface['outputs']['outputs']['shape'][0] = True
+  elif change == 'extra_profile':
+    trial['unknown_key'] = True
   if change == 'partial':
     record['trial']['full_model'] = False
   if change == 'rewrite':

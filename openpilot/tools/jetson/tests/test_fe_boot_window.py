@@ -215,3 +215,32 @@ def test_failed_collection_breaks_ram_and_hud_continuity(monkeypatch, tmp_path, 
     assert info['longest'] == (2 if drops else 3) and info['valid'] == 3
     assert info['gaps'] == info['expired'] == (2, 10.)
     assert reports[-1]['correlation']['gap_samples'] == 2
+
+
+@pytest.mark.parametrize('failed', ['group', 'process', 'both', 'none'])
+@pytest.mark.parametrize('duration', [.01, .026])
+def test_optional_boot_charge_fault_preserves_only_timely_memory(monkeypatch, failed, duration):
+  now = [33.]
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', lambda fields: {
+    'MemAvailable_bytes': 6583 << 20, 'AnonPages_bytes': 350 << 20})
+
+  def read(kind, fields):
+    now[0] += duration/2
+    if failed in (kind, 'both'):
+      raise OSError
+    return fields
+
+  monkeypatch.setattr(history, 'service_counters', lambda: read('group', {'hud_anon_kb': 200*1024}))
+  monkeypatch.setattr(history, 'boot_processes', lambda: read('process', dict(hud_encoder_pid=15, hud_encoder_ticks=2999)))
+  pair, current = history._observe_boot(None, row(32.5, 6800), [])
+  if duration > .025:
+    assert current is pair is None
+    return
+  assert pair and current['memavailable_kb'] == 6583*1024
+  assert ('hud_anon_kb' in current) == (failed not in ('group', 'both'))
+  assert ('hud_encoder_pid' in current) == (failed not in ('process', 'both'))
+  fields = history._service_fields(dict(sample_monotonic=now[0], memory={'anonpages_kb': 111}))
+  assert fields['anonpages_kb'] == 111
+  assert ('hud_anon_kb' in fields) == (failed not in ('group', 'both'))
+  assert ('hud_encoder_pid' in fields) == (failed not in ('process', 'both'))

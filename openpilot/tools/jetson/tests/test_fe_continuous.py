@@ -404,6 +404,27 @@ def test_missing_or_extra_stimulus_rejected(change, monkeypatch):
     bench.compare(contract(), Queue, cpu, cpu, 3)
 
 
+def test_continuous_charges_final_stimulus_count(monkeypatch):
+  now = 0
+  generate = fe.recurrent_stimuli
+
+  def delayed_end(spec, n):
+    nonlocal now
+    yield from generate(spec, n)
+    now += 49_000_000
+
+  def candidate(feeds):
+    nonlocal now
+    now += 1_000_000
+    return _zero(feeds)
+
+  monkeypatch.setattr(fe, 'recurrent_stimuli', delayed_end)
+  report = bench.compare(contract(), Queue, _zero, candidate, 2, clock=lambda: now)
+  assert not report['within_pair_budget']
+  assert report['pairs_at_least_50_ms'] == 1
+  assert report['slow_pairs_ns'][0]['stimulus'] == 49_000_000
+
+
 def _zero(feeds):
   return {'outputs': np.zeros((1, 2576), np.float16)}
 
@@ -576,7 +597,7 @@ def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['none', 'hidden', 'readback', 'history', 'restart', 'damaged', 'last', 'early', 'watchdog',
-                                   'mutate', 'swap_counter', 'request_time'])
+                                   'mutate', 'swap_counter', 'request_time', 'exhausted', 'just_in_time'])
 def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
   # One full-length run. Shorten fault injection only, without changing the per-frame period.
@@ -621,6 +642,15 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
   saved = bench._capture(small_spec, frames, cpu)
   if fault == 'damaged':
     saved = saved._replace(rows=saved.rows[::-1])
+  if fault in ('exhausted', 'just_in_time'):
+    generate = fe.recurrent_stimuli
+
+    def delayed_end(spec, n):
+      nonlocal now
+      yield from generate(spec, n)
+      now += 48_000_000 - int(fault == 'just_in_time')
+
+    monkeypatch.setattr(fe, 'recurrent_stimuli', delayed_end)
   record, exchange = fe.record, fe_jetlink.Replay.exchange
 
   def check(*args):
@@ -659,7 +689,7 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     return
   result = play()
   assert seen == frames
-  assert result['continuous_checks_passed'] is (fault == 'none')
+  assert result['continuous_checks_passed'] is (fault in ('none', 'just_in_time'))
   assert result['gpu_verified'] is result['driving_approved'] is result['physical_hud_verified'] is False
   assert not fe.paced_passed(result, require_jetlink=True)
   assert result['jetlink_resets'] == 1 and calls == result['io_readbacks'] == result['jetlink_frames']
@@ -674,7 +704,9 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     assert 'hash_offset_ns' not in result
   elif fault == 'early':
     assert calls == 148 and result['timing_failure_frame'] == 149
-  elif fault == 'last':
+  elif fault == 'just_in_time':
+    assert calls == frames and result['max_work_ns'] == 49_999_999
+  elif fault in ('last', 'exhausted'):
     assert calls == result['timing_failure_frame'] == frames and result['max_work_ns'] == 50_000_000
 
 

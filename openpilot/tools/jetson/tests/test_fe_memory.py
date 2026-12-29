@@ -49,7 +49,11 @@ def test_worker_reserve_independent_of_watchdog(fault):
     assert report['reason'] == 'RAM_FLOOR' and 'output_sha256' not in report
 
 
-@pytest.mark.parametrize('step', ['builder_before_create_bytes', 'parser_before_parse_bytes', 'parser_before_release_bytes', 'plan_before_write_bytes'])
+BUILD_MARKS = ['builder_before_create_bytes', 'parser_before_parse_bytes', 'parser_before_release_bytes',
+               'plan_before_hash_bytes', 'plan_before_write_bytes', 'plan_after_write_bytes']
+
+
+@pytest.mark.parametrize('step', BUILD_MARKS)
 @pytest.mark.parametrize('available', [None, True, (2 << 30) - 1024, 2 << 30, 17 << 30])
 def test_build_checkpoints_survive_later_recovery(step, available):
   result = proof()
@@ -216,7 +220,8 @@ def test_inconsistent_memory_read_cannot_hide_behind_valid_minimum(monkeypatch, 
   assert experiments.fe_build_minimum(dict(memory_before=snapshot, memory_after_build=baseline,
                                            build_memory=dict(samples=2, host_memavailable_min_bytes=3 << 30,
                                                              builder_before_create_bytes=3 << 30, parser_before_parse_bytes=3 << 30,
-                                                             parser_before_release_bytes=3 << 30, plan_before_write_bytes=3 << 30))) is None
+                                                             parser_before_release_bytes=3 << 30, plan_before_hash_bytes=3 << 30,
+                                                             plan_before_write_bytes=3 << 30, plan_after_write_bytes=3 << 30))) is None
 
 
 def test_dead_sampler_does_not_certify_recovered_boundaries(monkeypatch):
@@ -293,7 +298,9 @@ def test_reject_before_trt(monkeypatch, tmp_path):
                                    'builder_dip', 'builder_missing', 'entry_dip', 'entry_missing',
                                    'builder_sample', 'entry_sample', 'builder_lost', 'entry_lost',
                                    'parse_dip', 'parse_missing', 'plan_dip', 'plan_missing', 'plan_floor',
-                                   'plan_short', 'plan_flip', 'plan_empty', 'plan_strided'])
+                                   'plan_short', 'plan_flip', 'plan_empty', 'plan_strided',
+                                   'plan_hash_dip', 'plan_hash_missing', 'plan_hash_lost', 'plan_hash_sample',
+                                   'plan_written_dip', 'plan_written_missing', 'plan_written_lost', 'plan_written_sample'])
 def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F811
   trt = builder['trt']
   trt.BuilderFlag.DISABLE_COMPILATION_CACHE = 'no_cache'
@@ -403,7 +410,7 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   builder['parse_ok'] = fault != 'parse'
   monkeypatch.setattr(fe, 'require_reserve', reserve)
   def release_unused():
-    assert phase == ('plan' if events else 'parse') and path.stat().st_nlink == 1
+    assert (phase.startswith('plan') if events else phase == 'parse') and path.stat().st_nlink == 1
     events.append('parser_trim' if phase == 'parse' else 'preload_trim')
     return dict(rss_after_kib=100, available_before_kib=(2 << 20) - (fault == 'parser_low'), available_after_kib=2 << 20)
   monkeypatch.setattr(fe, 'release_unused', release_unused)
@@ -418,6 +425,22 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   def load(*args, **kwargs):
     events.append('deserialize')
     raise RuntimeError('simulated load stop')
+  if fault.startswith('plan_hash_'):
+    from openpilot.tools.jetson import trt_diagnostics
+    original = trt_diagnostics._serialized_plan_sha256
+
+    def digest(plan):
+      nonlocal phase
+      result = original(plan)
+      phase = 'plan_hash'
+      return result
+    monkeypatch.setattr(trt_diagnostics, '_serialized_plan_sha256', digest)
+  if fault.startswith('plan_written_'):
+    def committed(source, destination):
+      nonlocal phase
+      Path(source).rename(destination)
+      phase = 'plan_written'
+    monkeypatch.setattr(vendor, 'shutil', SimpleNamespace(move=committed))
   if fault in ('plan_flip', 'plan_short'):
     def move(source, destination):
       assert Path(source).read_bytes() == b'fixture-plan'
@@ -432,9 +455,15 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     plan = tmp_path/'stage/experiment.plan'
     if fault == 'plan_floor':
       assert plan.read_bytes() == b'fixture-plan'
-      assert monitor['plan_before_write_bytes'] == 2 << 30
+      assert all(monitor[k] == 2 << 30 for k in BUILD_MARKS[3:])
       assert 'deserialize' in events
       assert row['serialized_plan_sha256'] == row['plan_sha256'] == hashlib.sha256(b'fixture-plan').hexdigest()
+    elif fault.startswith(('plan_hash_', 'plan_written_')):
+      assert 'deserialize' not in events and 'preload_trim' not in events
+      assert row['failed_phase'] == 'building' and 'MemoryError' in row['error']
+      assert plan.exists() is fault.startswith('plan_written_')
+      key = 'plan_after_write_bytes' if plan.exists() else 'plan_before_write_bytes'
+      assert key in monitor and monitor[key] == (None if fault.endswith('_missing') else (2 << 30) - 1024 * fault.endswith('_dip'))
     elif fault in ('plan_short', 'plan_flip', 'plan_empty', 'plan_strided'):
       assert 'deserialize' not in events
       assert row['failed_phase'] == 'building' and 'serialized FE plan' in row['error']
@@ -501,13 +530,12 @@ def test_transient_cpu_shortfall_stops_before_cuda_import(stage, tmp_path, monke
   assert study.verdict(record)['reason'] == 'RAM_FLOOR'
 
 
-@pytest.mark.parametrize('key', ['builder_before_create_bytes', 'parser_before_parse_bytes', 'parser_before_release_bytes', 'plan_before_write_bytes'])
+@pytest.mark.parametrize('key', BUILD_MARKS)
 def test_build_abort_preserves_checkpoint_below_sampler(key, capsys):
   result = proof()
   row = result['trials'][0]
   del row['gpu_replay'], row['memory_after_build']
-  keys = ['builder_before_create_bytes', 'parser_before_parse_bytes', 'parser_before_release_bytes', 'plan_before_write_bytes']
-  for later in keys[keys.index(key)+1:]:
+  for later in BUILD_MARKS[BUILD_MARKS.index(key)+1:]:
     del row['build_memory'][later]
   row['build_memory'][key] = (2 << 30) - 1024
   row.update(state='failed', failed_phase='building')

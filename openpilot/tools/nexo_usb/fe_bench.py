@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '8dc16189a514e99f9acd78b312025edb3f17a6f6a5d2214df4494fa75d6eefd6'
+PAYLOAD_SHA = '1de9c79f70cd0920e48d5fb9abf859f94b5533d826cd5e5b9abe6ec19234e6df'
 
 
 class Stop(RuntimeError):

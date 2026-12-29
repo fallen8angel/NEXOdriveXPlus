@@ -401,7 +401,8 @@ def _sampled_minimum(stats, required):
 # The pinned Jetlink builder's patch completion precedes Builder creation.
 # Parse start follows network/parser construction and precedes parse_from_file.
 _BUILD_MARKS = {('patch', 1.): 'builder_before_create_bytes', ('parse', 0.): 'parser_before_parse_bytes',
-                ('parse', 1.): 'parser_before_release_bytes', ('fe_plan', 1.): 'plan_before_write_bytes'}
+                ('parse', 1.): 'parser_before_release_bytes', ('fe_plan', 1.): 'plan_before_hash_bytes',
+                ('fe_plan_digest', 1.): 'plan_before_write_bytes', ('build', 1.): 'plan_after_write_bytes'}
 
 
 def fe_build_minimum(row):
@@ -535,10 +536,10 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       row.pop('serialized_plan_sha256', None)
 
       def guard_build(stage, fraction, message):
-        if stage == 'fe_plan_digest':
-          if _BUILD_MARKS['fe_plan', 1.] not in low_water or 'serialized_plan_sha256' in row:
-            raise ValueError('Unexpected serialized FE plan digest')
-          row['serialized_plan_sha256'] = message
+        # Jetlink's native progress monitor can emit build=1 before a plan
+        # exists. Only its final callback follows both digest and file write,
+        # while the native network, parser and serialized plan are still live.
+        if stage == 'build' and 'serialized_plan_sha256' not in row:
           return
         # The 250 ms sampler can miss these short peaks, particularly when
         # native calls hold the GIL. Keep them separate from periodic samples.
@@ -551,6 +552,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         minimum = _sampled_minimum(low_water, 1)
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
           raise MemoryError('FE build reserve below 2 GiB or unknown at ' + key)
+        if stage == 'fe_plan_digest':
+          row['serialized_plan_sha256'] = message
         if key == _BUILD_MARKS['parse', 1.]:
           # As in Carrot's Parallax path, return unused parser pages before
           # configuration allocates more memory. Keep the original candidate.
@@ -582,8 +585,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                            report=guard_build if trial['name'] == fe_gelu.TRIAL else None,
                            optimization_level=trial.get('optimization_level', 3),
                            meta_extra={'experiment_only': True, 'source_model_sha256': MODEL_SHA})
-    if trial['name'] == fe_gelu.TRIAL and (plan.is_symlink() or not plan.is_file()):
-      raise ValueError('Expected regular FE plan before hashing')
+    if trial['name'] == fe_gelu.TRIAL:
+      if next(expected_marks, None) is not None:
+        raise MemoryError('Missing FE build checkpoint')
+      if plan.is_symlink() or not plan.is_file():
+        raise ValueError('Expected regular FE plan before hashing')
     row.update(build_elapsed_s=round(time.monotonic() - started, 3), build_memory=low_water,
                memory_after_build=memory_snapshot())
     plan_sha256 = digest(plan)

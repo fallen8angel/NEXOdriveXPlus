@@ -310,3 +310,62 @@ def test_optional_diagnostics_do_not_delay_the_first_chunk_or_the_completed_writ
   assert len(stream.writes) == 4 and stream.writes[-1][2] < 10.14
   report = stream.trace.snapshot()
   assert report['panel_gap_count'] == 0 and report['vehicle_writes'] == 2
+
+
+@pytest.mark.parametrize('ready', [10.039, 10.04, 10.06])
+def test_first_chunk_snapshot_check_cannot_extend_lease(stream, monkeypatch, ready):
+  # Reading the current enable flag can be preempted after packetization.
+  # Check before the first vehicle byte, never switch frames mid-picture.
+  reads, units = [], []
+
+  def snapshot():
+    reads.append(stream.clock[0])
+    if len(reads) == 1:
+      stream.clock[0] = ready
+    return None
+
+  monkeypatch.setattr(hud, 'read_snapshot', snapshot)
+  monkeypatch.setattr(stream.pipe, '_write_dump', units.append)
+  stream.submit(10.04)
+  stream.submit(10.5)
+  stream.clock[0] = 10.032
+  stream.pipe._hud_access_unit(b'vehicle')
+  stream.pipe._hud_access_unit(b'updated')
+  expired = ready >= 10.04
+  assert units == [b'neutral' if expired else b'vehicle', b'updated']
+  assert len(stream.writes) == 4 and len(reads) == 4 + int(expired)
+  state = stream.trace.snapshot()
+  assert (state['encoder_expired_count'], state['vehicle_writes']) == (int(expired), 2 - int(expired))
+  if expired:
+    event, = [e for e in state['events'] if e['kind'] == 'encoder_expired']
+    assert event['at_mono'] == ready and event['wait_ms'] == 32.
+
+
+@pytest.mark.parametrize('disable_read', [1, 2])
+def test_no_disabled_picture_when_snapshot_is_late(stream, monkeypatch, disable_read):
+  reads = []
+
+  def snapshot():
+    reads.append(stream.clock[0])
+    stream.clock[0] = 10.05
+    return {'params': {}} if len(reads) == disable_read else None
+
+  monkeypatch.setattr(hud, 'read_snapshot', snapshot)
+  stream.submit(10.04)
+  with pytest.raises(SystemExit):
+    stream.pipe._hud_access_unit(b'vehicle')
+  assert not stream.writes
+
+
+def test_disable_during_first_chunk_dispatch_cancels_before_writing(stream, monkeypatch):
+  send = stream.pipe._send_h264_chunk
+
+  def disable(*args, **kwargs):
+    monkeypatch.setattr(hud, 'read_snapshot', lambda: {'params': {}})
+    send(*args, **kwargs)
+
+  monkeypatch.setattr(stream.pipe, '_send_h264_chunk', disable)
+  stream.submit(10.04)
+  with pytest.raises(SystemExit):
+    stream.pipe._hud_access_unit(b'vehicle')
+  assert not stream.writes

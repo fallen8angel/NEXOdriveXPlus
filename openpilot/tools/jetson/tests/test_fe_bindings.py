@@ -37,6 +37,7 @@ def fe_engine():
   'valid', 'vectorized', 'padded', 'nonlinear', 'host_location', 'wrong_address', 'aliased_device',
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype',
+  'digest_skipped', 'finish_skipped', 'finish_repeated',
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
   'repeat_byte_warmup', 'repeat_byte_sample', 'repeat_byte_final',
   'repeat_ptr', 'repeat_stream', 'repeat_registration', 'repeat_context',
@@ -216,15 +217,14 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   monkeypatch.setattr(fe_gelu, 'binding_guard', tracked_guard)
   engine.warm, engine.run, engine.close = warm, run, close
   monkeypatch.setattr(trt_diagnostics, 'instrument_builder', lambda *a, **k: None)
-  monkeypatch.setattr(experiments, 'checked_parser_input', lambda _: nullcontext())
+  monkeypatch.setattr(experiments, 'checked_parser_input', lambda _: nullcontext(lambda: True))
   floor = 2 << 30
   snapshots = iter((floor - 1024 * (fault == 'low_before'), floor - 1024 * (fault == 'low_after'), floor))
-  monitor = dict(samples=1, host_memavailable_min_bytes=floor, builder_before_create_bytes=floor, parser_before_parse_bytes=floor,
-                 parser_before_release_bytes=floor, plan_before_write_bytes=floor)
+  monitor = dict(samples=1, host_memavailable_min_bytes=floor)
   monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=next(snapshots)))
   load_monitor = dict(samples=2, host_memavailable_min_bytes=floor - 1024 * (fault == 'load_start'))
   monkeypatch.setattr(experiments, 'build_memory', lambda path: nullcontext(load_monitor if path.name == 'load-memory.json' else monitor))
-  phase = []
+  phase = ['build']
   def read():
     stage = 'benchmark' if 'run' in calls else 'warm' if 'warm' in calls else 'warm_entry'
     dip = fault == 'load_' + phase[-1] or (phase[-1] == 'loaded' and fault == 'dip_' + stage)
@@ -235,13 +235,21 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   monkeypatch.setattr(fe_gelu, 'require_reserve', lambda: None)
   heap = dict(rss_before_kib=9012, rss_after_kib=3900, available_before_kib=(floor >> 10) - (fault == 'preload_low'),
               available_after_kib=(floor >> 10) - (fault == 'preload_low_after'))
-  monkeypatch.setattr(fe_gelu, 'release_unused', lambda: heap)
+  parser_heap = dict(heap, available_before_kib=floor >> 10, available_after_kib=floor >> 10)
+  monkeypatch.setattr(fe_gelu, 'release_unused', lambda: heap if 'plan_after_write_bytes' in monitor else parser_heap)
   monkeypatch.setattr(nexo_n16_trt_memory, 'bounded_vendor_builder', lambda *a, **k: nullcontext())
   def build(source, path, **kwargs):
+    for stage, fraction in (('patch', 1.), ('parse', 0.), ('parse', 1.), ('build', 1.), ('fe_plan', 1.)):
+      kwargs['report'](stage, fraction, 'simulated')
     monitor.update(samples=3, host_memavailable_min_bytes=floor - 1024 * (fault == 'low_during'),
                    incomplete=fault == 'missed_read')
-    kwargs['report']('fe_plan_digest', 1., hashlib.sha256(b'simulated').hexdigest())
+    if fault != 'digest_skipped':
+      kwargs['report']('fe_plan_digest', 1., hashlib.sha256(b'simulated').hexdigest())
     path.write_bytes(b'simulated')
+    if fault != 'finish_skipped':
+      kwargs['report']('build', 1., 'done')
+    if fault == 'finish_repeated':
+      kwargs['report']('build', 1., 'done')
   builder = NS(build_engine=build)
   trial = dict(name=fe_gelu.TRIAL, interface=interface, strict_fp32=True, fp16_flag=False, sha256=fe_gelu.CANDIDATE,
                onnx='unused', full_model=True)
@@ -274,9 +282,12 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   assert not set(stamps).intersection(('replay', 'paced'))
   assert guards_at_close == ([False] if row.get('fe_bindings_verified') else [])
   if fault in ('low_before', 'low_during', 'low_after', 'missed_read'):
-    assert row['failed_phase'] == ('building' if fault == 'low_before' else 'loading')
+    assert row['failed_phase'] == ('loading' if fault == 'low_after' else 'building')
     assert calls == [] and 'MemoryError' in row['error']
     assert monitor['samples'] == (1 if fault == 'low_before' else 3)
+  elif fault in ('digest_skipped', 'finish_skipped', 'finish_repeated'):
+    assert row['failed_phase'] == 'building' and 'MemoryError' in row['error']
+    assert phase == ['build'] and not calls and 'plan_sha256' not in row
   elif fault in ('preload_low', 'preload_low_after'):
     assert row['failed_phase'] == 'loading' and calls == []
     assert row['preload_heap'] == heap and 'MemoryError' in row['error']

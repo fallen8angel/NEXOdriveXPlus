@@ -13,6 +13,58 @@ from openpilot.tools.jetson.snapshot import HUD_INPUT_LEASE_S
 
 
 _neutral_lock = threading.Lock()
+_compact_warnings = False
+
+
+def renderer_heap_trial():
+  """Only the dedicated, opt-in FE renderer may tune its own glibc heap."""
+  global _compact_warnings
+  if (os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') != '1' or os.environ.get('NEXO_PANEL_OWNER') != '1'
+      or 'LD_PRELOAD' in os.environ or 'GLIBC_TUNABLES' in os.environ
+      or any(name.startswith('MALLOC_') for name in os.environ)):
+    return False
+  try:
+    import ctypes
+    if not (os.confstr('CS_GNU_LIBC_VERSION') or '').startswith('glibc '):
+      return False
+    # Large font loads can raise glibc's adaptive threshold above a full
+    # RGBA frame. Set the threshold before opening GL. Never export it to
+    # the parent, FFmpeg or Jetlink. The child exits with its allocator.
+    tune = ctypes.CDLL('libc.so.6').mallopt
+    tune.argtypes = [ctypes.c_int, ctypes.c_int]
+    tune.restype = ctypes.c_int
+    if tune(-3, 32 << 10) != 1:  # M_MMAP_THRESHOLD
+      return False
+    _compact_warnings = True
+    return True
+  except (AttributeError, OSError, TypeError, ValueError):
+    return False
+
+
+class PictureExpired(Exception):
+  """The panel has not accepted any bytes of this access unit."""
+
+  def __init__(self, at):
+    super().__init__(at)
+    self.at = at
+
+
+class _WarningTiles:
+  """Keep the two warning caches lossless without retaining complete RGBA rows."""
+  def __init__(self, rows):
+    from array import array
+    import zlib
+    # Only the 462/464 x 1920 portrait path, four tiles per row. Compress
+    # each distinct tile once, not the entire expanded 3.4 MiB warning.
+    index = {tile: i for i, tile in enumerate(dict.fromkeys(rows))}
+    self.offsets = array('H', map(index.__getitem__, rows))
+    self.pixels = zlib.compress(b''.join(index), 1)
+
+  def expand(self, width):
+    import zlib
+    raw = zlib.decompress(self.pixels)
+    tiles = [raw[i:i+width] for i in range(0, len(raw), width)]
+    return tuple(map(tiles.__getitem__, self.offsets))
 
 
 def _neutral_rows(width, height):
@@ -31,6 +83,8 @@ def waiting_frame(width, height, portrait, flip_x=False, offline=False):
   if not portrait:
     return b''.join(_waiting_rows(width, height, False, flip_x, offline))
   rows = _waiting_rows(width, height, True, False, True) if offline else _neutral_rows(width, height)
+  if isinstance(rows, _WarningTiles):
+    rows = rows.expand(width)
   if flip_x:
     # Mirroring before ROTATE_270 reverses whole rows after rotation.
     # Retain the four blocks within each row in their original order.
@@ -84,7 +138,13 @@ def _waiting_rows(width, height, portrait, flip_x, offline):
     for offset in range(0, len(pixels), width):
       part = pixels[offset:offset + width]
       blocks.append(unique.setdefault(part, part))
-  return padding + tuple(blocks) + padding
+  rows = padding + tuple(blocks) + padding
+  if _compact_warnings and portrait and width in (462, 464) and height == 1920:
+    try:
+      return _WarningTiles(rows)
+    except (ImportError, MemoryError):
+      pass  # A cache optimization must never suppress the warning.
+  return rows
 
 
 def avi_pictures(stream):
@@ -265,19 +325,22 @@ def pipeline_class(original, timing):
       chunk_size = max(1, self.chunk_size)
       # Keep the FFmpeg timestamp separate from the handoff deadline. A
       # scheduling pause while splitting a picture can spend its last few ms.
-      now = encoded
+      timing['output_reason'] = frame['reason']
+      marks = (captured, encoded) if valid_capture else None
+      expired_at = encoded
       if not invalid and (expires is None or encoded < expires):
         chunks = self._packetize_h264_for_usb(raw, chunk_size)
         if expires is not None:
-          now = time.monotonic()
-      timing['output_reason'] = frame['reason']
-      if invalid or (expires is not None and not now < expires):
+          expired_at = time.monotonic()
+        if expires is None or expired_at < expires:
+          expired_at = self._send_picture(chunks, mode, marks, expires)
+      if expired_at is not None:
         timing['output_reason'] = 'invalid_vehicle_lease' if invalid else 'encoded_vehicle_expired'
         self.hud_expired_frames += 1
         timing['encoded_expired_frames'] = self.hud_expired_frames
         # Same FIFO picture: age at capture uses the receiver's corrected
         # timestamp (an upper bound with the NCM clock floor), not a fresh read.
-        HUD_TRACE.encoded(expired=True, mode=mode, now=now, lease_remaining_s=None if invalid else expires - now,
+        HUD_TRACE.encoded(expired=True, mode=mode, now=expired_at, lease_remaining_s=None if invalid else expires - expired_at,
                           source_age_ms=None if invalid else (captured - expires + HUD_INPUT_LEASE_S) * 1000,
                           render_ms=frame['render_ms'], wait_ms=timing['encoder_wait_ms'])
         # GOP=1 + repeat-headers: this independent neutral IDR has the same
@@ -286,14 +349,7 @@ def pipeline_class(original, timing):
         if raw is None:
           raise RuntimeError('Missing neutral HUD access unit')
         chunks = self._packetize_h264_for_usb(raw, chunk_size)
-      timing['output_mode'] = mode
-      # Pair timestamps with the dequeued picture, not the latest capture.
-      timing['output_marks'] = (captured, encoded) if valid_capture else None
-      for index, chunk in enumerate(chunks):
-        timing['output_final_chunk'] = index == len(chunks) - 1
-        # A slow physical USB write can cross the lease between chunks. Finish
-        # the frame to preserve framing; the next frame is independently gated.
-        self._send_h264_chunk(chunk, self.chunk_size, source='ffmpeg')
+        self._send_picture(chunks, mode, marks, None)
       timing['last_encoded_mode'] = mode
       HUD_TRACE.encoded(expired=False, mode=mode)
       # Optional file I/O and diagnostics locking must not consume a picture's
@@ -303,6 +359,25 @@ def pipeline_class(original, timing):
       # No settings between chunks or ahead of a queued picture.
       if self._flush_brightness is not None and not self._closing and not self._hud_frames:
         self._flush_brightness()
+
+    def _send_picture(self, chunks, mode, marks, expires):
+      """Return the expiry time only if nothing was written."""
+      # Marks and lease belong to the dequeued frame, not the latest capture.
+      timing.update(output_mode=mode, output_marks=marks)
+      for index, chunk in enumerate(chunks):
+        timing['output_final_chunk'] = index == len(chunks) - 1
+        if not index and expires is not None:
+          timing['first_chunk_deadline'] = expires
+          try:
+            self._send_h264_chunk(chunk, self.chunk_size, source='ffmpeg')
+          except PictureExpired as exc:
+            return exc.at
+          finally:
+            timing.pop('first_chunk_deadline', None)
+        else:
+          # Finish an already started access unit even if the lease expires.
+          self._send_h264_chunk(chunk, self.chunk_size, source='ffmpeg')
+      return None
 
     def _read_stdout(self):
       try:

@@ -281,6 +281,11 @@ def verdict(result, *, paced=False):
     # A stopped build may only have sampler data and the checkpoint that stopped it.
     partial = [v >> 20 for v in builder_samples] + list(answer.get('build_checkpoints_mib', {}).values())
     stats = stats if isinstance(stats, dict) else {}
+    # Keep the four public milestones unchanged. Preserve a brief low
+    # during serialization even when the builder never returns a plan.
+    for key in ('plan_before_hash_bytes', 'plan_after_write_bytes'):
+      if type(stats.get(key)) is int and 0 <= stats[key] <= 16 << 30:
+        partial.append(stats[key] >> 20)
     observed = stats.get('host_memavailable_min_bytes')
     if (type(stats.get('samples')) is int and stats['samples'] > 0 and type(observed) is int and 0 <= observed <= 16 << 30):
       partial.append(observed >> 20)

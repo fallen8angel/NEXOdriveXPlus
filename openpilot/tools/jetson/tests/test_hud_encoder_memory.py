@@ -375,3 +375,58 @@ def test_trial_matches_original_h264_and_decoded_frames(monkeypatch, width):
     return sent, frames
 
   assert run(False) == run(True)
+
+
+@pytest.mark.parametrize('width', [462, 464])
+@pytest.mark.parametrize('offline', [False, True])
+def test_trial_keeps_portrait_warning_bits_and_reuses_tiles(monkeypatch, width, offline):
+  size = (width, 1920)
+  original = [encoder.waiting_frame(*size, True, flip, offline=offline) for flip in (False, True)]
+  encoder._waiting_rows.cache_clear()
+  encoder.waiting_frame.cache_clear()
+  monkeypatch.setattr(encoder, '_compact_warnings', True)
+  assert encoder.waiting_frame(*size, True, False, offline=offline) == original[0]
+  packed = encoder._waiting_rows(*size, True, False, offline)
+  assert isinstance(packed, encoder._WarningTiles)
+  assert len(packed.offsets) == 4 * size[1]
+  assert len(packed.pixels) + packed.offsets.itemsize * len(packed.offsets) < 96 * 1024
+  encoder.waiting_frame.cache_clear()
+  monkeypatch.setattr(ImageFont, 'truetype', lambda *a, **kw: pytest.fail('unexpected font reload'))
+  assert encoder.waiting_frame(*size, True, True, offline=offline) == original[1]
+
+
+@pytest.mark.parametrize('mode', ['unset', 'owner', 'libc', 'override', 'loader', 'tunables', 'missing', 'failed', 'ok'])
+def test_renderer_allocation_trial_is_process_local(monkeypatch, mode):
+  import ctypes
+  calls = []
+  monkeypatch.setattr(encoder, '_compact_warnings', False)
+  for key in tuple(encoder.os.environ):
+    if key in ('LD_PRELOAD', 'GLIBC_TUNABLES', 'NEXO_FE_HUD_RENDERER_TRIAL') or key.startswith('MALLOC_'):
+      monkeypatch.delenv(key)
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '0' if mode == 'owner' else '1')
+  if mode != 'unset':
+    monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '1')
+  for name, var in [('override', 'MALLOC_ARENA_MAX'), ('loader', 'LD_PRELOAD'), ('tunables', 'GLIBC_TUNABLES')]:
+    if name == mode:
+      monkeypatch.setenv(var, 'existing')
+
+  def tune(*args):
+    calls.append(args)
+    return int(mode == 'ok')
+
+  monkeypatch.setattr(encoder.os, 'confstr', lambda _: 'musl' if mode == 'libc' else 'glibc 2.35')
+  monkeypatch.setattr(ctypes, 'CDLL', lambda _: SimpleNamespace() if mode == 'missing' else SimpleNamespace(mallopt=tune))
+  env = dict(encoder.os.environ)
+  assert encoder.renderer_heap_trial() is (mode == 'ok')
+  assert encoder._compact_warnings is (mode == 'ok')
+  assert calls == ([(-3, 32768)] if mode in ('ok', 'failed') else [])
+  assert dict(encoder.os.environ) == env
+
+
+def test_tile_allocation_failure_keeps_warning(monkeypatch):
+  original = encoder.waiting_frame(462, 1920, True)
+  encoder.waiting_frame.cache_clear()
+  encoder._waiting_rows.cache_clear()
+  monkeypatch.setattr(encoder, '_compact_warnings', True)
+  monkeypatch.setattr(encoder._WarningTiles, '__init__', lambda *a: (_ for _ in ()).throw(MemoryError))
+  assert encoder.waiting_frame(462, 1920, True) == original

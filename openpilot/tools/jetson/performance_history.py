@@ -16,14 +16,23 @@ MAX_SAMPLES = 48
 INTERVAL_S = 5.0
 
 
+def _optional_charges(read):
+  # A process or group can vanish while the HUD starts. Keep the independent
+  # observations, subject to the same cumulative sampling deadlines.
+  try:
+    return read()
+  except (OSError, ValueError):
+    return {}
+
+
 def boot_point():
   """Read only RAM and fixed service counters between the normal 5 s samples."""
   from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
   stamp = time.monotonic()
   optional = ('Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed')
   values = meminfo_bytes(fields=('MemAvailable', 'AnonPages', *optional))
-  counters = service_counters()
-  counters.update(boot_processes())
+  counters = _optional_charges(service_counters)
+  counters.update(_optional_charges(boot_processes))
   end = time.monotonic()
   if not 0 <= end - stamp <= .025 or end > 90:
     return None
@@ -119,9 +128,9 @@ def _service_fields(performance):
   stamp = performance.get('sample_monotonic')
   if type(stamp) not in (int, float):
     return {}
-  counters = service_counters()
+  counters = _optional_charges(service_counters)
   if 0 <= stamp <= 90:
-    roles = boot_processes()
+    roles = _optional_charges(boot_processes)
     if -.001 <= time.monotonic() - stamp <= .025:
       counters.update(roles)
   if not -.001 <= time.monotonic() - stamp <= .25:

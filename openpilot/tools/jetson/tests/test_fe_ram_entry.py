@@ -205,3 +205,46 @@ def test_increasing_hud_counters_cannot_hide_renderer_change(identity):
   info = check.history_summary(reply(rows), .1)
   assert info['tail'] == 3
   assert bool(info['gaps']) == bool(info['expired']) == bool(info['changes']) == (identity in ('legacy', 'same'))
+
+
+@pytest.mark.parametrize('case', ['later_max', 'first_max', 'missing', 'stale', 'restart', 'late', 'clock', 'boundary'])
+def test_combined_drop_keeps_next_service_and_trace_observations(case, capsys):
+  # Reproduce the 31.765–41.769 s FE pattern and the separate 14.5 MiB
+  # loss at 91.768–96.769 s. Sub-MiB details and HUD evidence are synthetic.
+  rows = [dict(jetson_mono_s=t, memavailable_kb=round(m*1024)) for t, m in
+          ((31.765, 6880.86), (36.765, 6583.04), (41.769, 6580.16))]
+  for t in range(46, 92, 5):
+    rows.append(dict(jetson_mono_s=t+.768, memavailable_kb=6580*1024))
+  if case != 'first_max':
+    rows.append(dict(jetson_mono_s=96.769, memavailable_kb=6565*1024+512))
+  rows[1].update(hud_encoder_pid=312, hud_encoder_ticks=3350, hud_encoder_anon_kb=8*1024)
+  rows[2].update(hud_encoder_pid=312, hud_encoder_ticks=3350, hud_encoder_anon_kb=24*1024)
+  event = dict(kind='panel_content_changed', at_mono=39., clock_generation=0, mode='vehicle')
+  if case == 'missing':
+    del rows[2]['memavailable_kb']
+  elif case == 'stale':
+    del rows[2]
+  elif case == 'restart':
+    rows[2]['hud_encoder_ticks'] = 3841
+  elif case == 'late':
+    for r in rows:
+      r['jetson_mono_s'] += 50
+    event['at_mono'] += 50
+  elif case == 'clock':
+    event['clock_generation'] = 1
+  elif case == 'boundary':
+    event['at_mono'] = 36.765
+  info = check.history_summary(reply(rows), .1)
+  check.print_history(info)
+  trace = dict(updated=rows[-1]['jetson_mono_s']-1, version=2, clock_generation=0,
+               panel_gap_count=0, encoder_expired_count=0, events=[event])
+  check.print_boot_modes(info, trace, 3.)
+  out = capsys.readouterr().out
+  both = case not in ('missing', 'stale', 'late')
+  assert ('총감소량 300.7 MiB' in out) == both
+  assert out.count('인코더 RssAnon 8.0 → 24.0 (+16.0)') == int(both and case != 'restart')
+  assert out.count('인코더 RssAnon 구간 끝 24.0 MiB') == int(case == 'restart')
+  assert out.count('패널 전송 · 차량') == int(both and case not in ('clock', 'boundary'))
+  if case == 'later_max':
+    assert '최대 감소 14.5 MiB' in out and '36.765~41.769초' in out
+  assert '원인 미확인' in out or not both
