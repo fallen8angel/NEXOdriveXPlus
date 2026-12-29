@@ -243,3 +243,139 @@ def test_invalid_vehicle_lease_uses_neutral_and_next_picture_keeps_its_own_lease
   assert pipeline.hud_expired_frames == 1
   assert events[0]['expired'] and events[0]['lease_remaining_s'] is None and events[0]['source_age_ms'] is None
   assert not pipeline._hud_frames
+
+
+def _panel_pipeline(monkeypatch, timing, width=462, *, owner='1', trial='1', allocator=None, threads=1, fps=10, env=True):
+  from pathlib import Path
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / 'selfdrive/carrot/cluster'))
+  from cluster_h264_pipeline import H264UsbPipeline
+  for name in tuple(encoder.os.environ):
+    if name.startswith('MALLOC_') or name in ('LD_PRELOAD', 'GLIBC_TUNABLES', 'NEXO_FE_HUD_ENCODER_TRIAL'):
+      monkeypatch.delenv(name)
+  monkeypatch.setenv('NEXO_PANEL_OWNER', owner)
+  if trial is not None:
+    monkeypatch.setenv('NEXO_FE_HUD_ENCODER_TRIAL', trial)
+  if allocator:
+    monkeypatch.setenv(allocator, '1')
+  monkeypatch.setattr(encoder.os, 'access', lambda path, mode: env and path == '/usr/bin/env' and mode == encoder.os.X_OK)
+
+  class Panel(H264UsbPipeline):
+    def submit_rgba(self, *args):
+      pass
+
+  return encoder.pipeline_class(Panel, timing)(None, width, 1920, 1, fps, '2333k', 1, 'ffmpeg', '', '/usr/bin/ffmpeg', 'libx264', '',
+                                               'nv12', 0, '', False, 0, False, False, '', False, ffmpeg_threads=threads)
+
+
+@pytest.mark.parametrize('width', [462, 464])
+def test_panel_bounds_only_encoder_heap(monkeypatch, width):
+  pipeline = _panel_pipeline(monkeypatch, {}, width)
+  before = dict(encoder.os.environ)
+  cmd = pipeline._ffmpeg_command('/usr/bin/ffmpeg', 'libx264', 'avi')
+  assert cmd[:7] == ['/usr/bin/env', 'MALLOC_MMAP_THRESHOLD_=3407872', '/usr/bin/ffmpeg', '-probesize', '32', '-analyzeduration', '1']
+  assert cmd[cmd.index('-s:v') + 1] == f'{width}x1920'
+  assert cmd[cmd.index('-pix_fmt') + 1] == 'rgba'
+  assert 'nobuffer' not in cmd and cmd[cmd.index('-x264-params') + 1].endswith('repeat-headers=1:aud=1')
+  assert cmd[-3:] == ['-f', 'avi', 'pipe:1'] and dict(encoder.os.environ) == before
+
+
+@pytest.mark.parametrize('change', [
+  dict(trial=None), dict(trial='0'), dict(trial='true'), dict(allocator='LD_PRELOAD'),
+  dict(width=460), dict(fps=20), dict(threads=2), dict(owner='0'), dict(allocator='MALLOC_ARENA_MAX'),
+  dict(allocator='GLIBC_TUNABLES'), dict(env=False), dict(ffmpeg='ffmpeg'), dict(ffmpeg='/other/ffmpeg'),
+])
+def test_panel_respects_existing_allocator_and_other_pipelines(monkeypatch, change):
+  ffmpeg = change.get('ffmpeg', '/usr/bin/ffmpeg')
+  pipeline = _panel_pipeline(monkeypatch, {}, **{k: v for k, v in change.items() if k != 'ffmpeg'})
+  cmd = pipeline._ffmpeg_command(ffmpeg, 'libx264', 'avi')
+  assert cmd[0] == ffmpeg and '-probesize' not in cmd and not pipeline._prepare_offline
+
+
+@pytest.mark.parametrize('width, fail', [(462, False), (464, False), (462, True)])
+def test_first_release_worker_warms_only_disconnect_blocks(monkeypatch, width, fail):
+  from openpilot.tools.jetson import nexo_n16_parser_memory as allocator
+  timing = dict(display_mode='vehicle', capture_mono=10., portrait_upload=True)
+  pipeline = _panel_pipeline(monkeypatch, timing, width)
+  pipeline._ffmpeg_command('/usr/bin/ffmpeg', 'libx264', 'avi')
+  jobs, calls = [], []
+  monkeypatch.setattr(encoder.threading, 'Thread', lambda *, target, **kw: SimpleNamespace(start=lambda: jobs.append(target)))
+  monkeypatch.setattr(allocator, 'trim_glibc_heap', lambda: calls.append('trim'))
+  pipeline.submit_rgba(b'car', width, 1920)
+  assert not jobs
+  pipeline._safe_idr = b'neutral'
+  pipeline.submit_rgba(b'car', width, 1920)
+  assert len(jobs) == 1 and not calls and encoder._waiting_rows.cache_info().currsize == 1
+  with monkeypatch.context() as patch:
+    if fail:
+      patch.setattr(ImageFont, 'truetype', lambda *a, **kw: (_ for _ in ()).throw(MemoryError()))
+    jobs[0]()
+  assert calls == ['trim'] and encoder._waiting_rows.cache_info().currsize == (1 if fail else 2)
+  assert encoder.waiting_frame.cache_info().currsize == 0 and pipeline._safe_idr == b'neutral'
+  if not fail:
+    monkeypatch.setattr(ImageFont, 'truetype', lambda *a, **kw: pytest.fail('unnecessary font reload'))
+  offline = encoder.waiting_frame(width, 1920, True, True, offline=True)
+  neutral = encoder.waiting_frame(width, 1920, True, True, offline=False)
+  assert isinstance(offline, bytes) and memoryview(offline).readonly and offline != neutral
+
+
+@pytest.mark.parametrize('width', [462, 464])
+def test_trial_matches_original_h264_and_decoded_frames(monkeypatch, width):
+  """Use a mock sink and a fixed lease clock, including expired frames and both mirror settings."""
+  from pathlib import Path
+  import subprocess
+  import time
+
+  ffmpeg = encoder.os.getenv('NEXO_TEST_FFMPEG')
+  if ffmpeg != '/usr/bin/ffmpeg' or not encoder.os.access('/usr/bin/env', encoder.os.X_OK):
+    pytest.skip('Requires the FE system libx264 executable')
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / 'selfdrive/carrot/cluster'))
+  from cluster_h264_pipeline import H264UsbPipeline
+  for name in tuple(encoder.os.environ):
+    if name.startswith('MALLOC_') or name in ('LD_PRELOAD', 'GLIBC_TUNABLES'):
+      monkeypatch.delenv(name)
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.setattr(encoder, 'time', SimpleNamespace(monotonic=lambda: 10.))
+  monkeypatch.setattr(encoder, 'HUD_TRACE', SimpleNamespace(encoded=lambda **kw: None, event=lambda *args, **kw: None))
+
+  def run(trial):
+    monkeypatch.setenv('NEXO_FE_HUD_ENCODER_TRIAL', str(int(trial)))
+    encoder.waiting_frame.cache_clear()
+    encoder._waiting_rows.cache_clear()
+    sent = []
+    panel = SimpleNamespace(start_h264_stream=lambda _: 202752, stop_h264_stream=lambda: None,
+                            send_h264_chunk=lambda data, **kwargs: sent.append(data))
+    timing = dict(portrait_upload=True)
+    pipeline = encoder.pipeline_class(H264UsbPipeline, timing)(panel, width, 1920, 1, 10, '2333k', 1,
+      'ffmpeg', '', ffmpeg, 'libx264', '', 'nv12', 0, 'vbr-cfr', False, 202752, False, False, '', False, ffmpeg_threads=1)
+    pipeline.start()
+    try:
+      assert (pipeline._proc.args[0] == '/usr/bin/env') == trial
+      for i in range(14):
+        flip = i >= 7
+        timing.update(flip_x=flip, capture_mono=9.98)
+        if i % 7 in (3, 4):
+          offline = i % 7 == 4
+          raw = encoder.waiting_frame(width, 1920, True, flip, offline=offline)
+          timing.update(display_mode='waiting_data', input_gap={'reason': 'tcp_interrupted' if offline else 'age'}, frame_expires_mono=None)
+        else:
+          raw = bytes((29, i*6, 211, 255)) * (width*1920)
+          timing.update(display_mode='vehicle', frame_expires_mono=10. if i % 7 in (0, 5) else 10.4)
+        pipeline.submit_rgba(raw, width, 1920)
+        deadline = time.monotonic() + 5
+        while len(sent) <= i and time.monotonic() < deadline:
+          pipeline.check_error()
+          time.sleep(.005)
+        assert len(sent) == i + 1
+      assert pipeline.hud_expired_frames == 4
+    finally:
+      pipeline.close()
+      if pipeline._trim_worker is not None:
+        pipeline._trim_worker.join(timeout=5)
+        assert not pipeline._trim_worker.is_alive()
+    output = subprocess.run([ffmpeg, '-threads', '1', '-v', 'error', '-f', 'h264', '-i', 'pipe:0', '-f', 'framemd5', 'pipe:1'],
+                            input=b''.join(sent), capture_output=True, check=True, timeout=30).stdout
+    frames = [row for row in output.splitlines() if row.startswith(b'0,')]
+    assert len(frames) == 14
+    return sent, frames
+
+  assert run(False) == run(True)

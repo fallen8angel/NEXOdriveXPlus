@@ -551,6 +551,13 @@ def management_token():
   return token
 
 
+def _boot_identity(row, prefix):
+  pid, ticks = row.get(prefix+'pid'), row.get(prefix+'ticks')
+  if type(pid) is int and type(ticks) is int and 1 < pid <= 4194304 and 0 < ticks <= 16 << 20:
+    return pid, ticks
+  return None
+
+
 def service_pairs(pair, *, show_final=False):
   # Compare the same service and accounting convention across two snapshots.
   # cgroup v1 total_rss and v2 anon are not interchangeable.
@@ -567,11 +574,10 @@ def service_pairs(pair, *, show_final=False):
       result['시스템 ' + name] = values
   for role, label in (('renderer', '렌더러'), ('encoder', '인코더')):
     prefix = f'hud_{role}_'
-    identities = [(r.get(prefix+'pid'), r.get(prefix+'ticks')) for r in pair]
-    pid, ticks = identities[1]
-    if type(pid) is not int or type(ticks) is not int or not 1 < pid <= 4194304 or not 0 < ticks <= 16 << 20:
+    before, after = (_boot_identity(row, prefix) for row in pair)
+    if not after:
       continue
-    same = all(type(v) is int for v in identities[0]) and identities[0] == identities[1]
+    same = before == after
     for key, name in (('anon_kb', 'RssAnon'), ('file_kb', 'RssFile')):
       a, b = (r.get(prefix+key) for r in pair)
       if type(b) is int and 0 <= b <= 16 << 20:
@@ -604,6 +610,12 @@ def entry_observations(rows, i):
   # A PID change or a missing early observer prevents an attribution.
   # Never subtract process PSS from system MemAvailable.
   pids = [r.get('renderer_pid') for r in pair]
+  # Old histories only carry the renderer PID. If the boot sampler
+  # also identified a process, do not ignore a restart or a partial match.
+  if any('hud_renderer_pid' in r or 'hud_renderer_ticks' in r for r in pair):
+    before, after = (_boot_identity(r, 'hud_renderer_') for r in pair)
+    if not before or before != after or before[0] != pids[0]:
+      return fields
   if all(type(pid) is int and 1 < pid <= 4194304 for pid in pids) and pids[0] == pids[1]:
     for key in ('renderer_pss_kb', 'renderer_private_dirty_kb', 'renderer_anonymous_kb'):
       values = tuple(r.get(key) for r in pair)

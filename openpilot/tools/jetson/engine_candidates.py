@@ -3,6 +3,7 @@
 Never builds, installs, selects an engine, or changes current/production caches.
 Registered candidates are for a future independent observer, not vehicle control.
 """
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -114,6 +115,39 @@ def check_bindings(engine, contract):
 
 
 
+@lru_cache(maxsize=1)
+def _camera_compare():
+  # Use checked buffer exports, never an integer CUDA or host pointer.
+  # Keep the GIL during this short comparison of synchronized host buffers.
+  import ctypes
+  try:
+    compare = ctypes.PyDLL(None).memcmp
+  except (OSError, AttributeError):
+    return None
+  size = 12*128*256*2
+  image = ctypes.c_ubyte * size
+  compare.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+  compare.restype = ctypes.c_int
+  return lambda a, b: compare(image.from_buffer(a), image.from_buffer(b), size) == 0
+
+
+def same_input_bits(name, host, source):
+  """Bit comparison after the caller has checked the FE shape and dtype."""
+  import numpy as np
+  dense = host.flags.c_contiguous and source.flags.c_contiguous
+  camera = name in ('img', 'big_img')
+  if (camera and dense and type(host) is np.ndarray and type(source) is np.ndarray
+      and host.shape == source.shape == (1, 12, 128, 256) and host.dtype == source.dtype == np.float16
+      and host.flags.writeable and source.flags.writeable):
+    compare = _camera_compare()
+    if compare is not None:
+      return compare(host, source)
+  # Keep the portable path for read-only, non-contiguous and other layouts.
+  packed = dense and host.dtype.itemsize == 2 and host.ndim and host.shape[-1] % 4 == 0
+  bits = np.uint64 if packed else np.dtype(f'u{host.dtype.itemsize}')
+  return np.array_equal(host.view(bits), source.view(bits))
+
+
 def load_verified_inputs(engine, feeds):
   """Verify each pinned input, including the sign of floating-point zeros."""
   import numpy as np
@@ -139,12 +173,7 @@ def load_verified_inputs(engine, feeds):
     np.copyto(target, value)
     # This checks the actual pinned host buffer, not just an upstream tensor.
     converted = value.astype(expected_dtype, copy=False)
-    # Compare every bit of dense FP16 images four pixels at a time. This
-    # keeps the FE input mask at 96 KiB instead of 384 KiB per camera.
-    packed = (name in ('img', 'big_img') and target.ndim and target.shape[-1] % 4 == 0
-              and target.flags.c_contiguous and converted.flags.c_contiguous)
-    bits = np.uint64 if packed else np.dtype(f'u{target.dtype.itemsize}')
-    if not np.array_equal(target.view(bits), converted.view(bits)):
+    if not same_input_bits(name, target, converted):
       raise ValueError(f'GPU input transfer changed numerical values: {name}')
     if name in ('img', 'big_img'):
       image_inputs.append(name)

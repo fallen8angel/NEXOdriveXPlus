@@ -37,14 +37,13 @@ ENGINE_SHA = '3bda5e88432cceda3af13fb4a83873befceb006b6dd76ce308c64e660e2f9648'
 PROFILE = 'carrot-offroad-cuda-recovery-v1'
 
 
-def _release(function, value):
+def _release(errors, function, value):
   try:
     function(value)
   except Exception as error:
     # One failed release must not hide the original failure or skip the rest.
     logging.getLogger(__name__).warning('CUDA cleanup failed: %s', type(error).__name__)
-    return f"{getattr(function, '__name__', 'release')}: {type(error).__name__}"
-  return None
+    errors.append(f"{getattr(function, '__name__', 'release')}: {type(error).__name__}")
 
 
 def verify_cleanup(engine):
@@ -166,12 +165,12 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       self.bindings, self.inputs, self.outputs = {}, {}, {}
       self.graph_exec, self.stream = None, None
       self.cleanup_errors = []
-      self._fe_mask_release = self._fe_reset_ptr = self.fe_reset_mask = None
+      self._fe_reset_ptr = self.fe_reset_mask = None
       # Register each allocation immediately, including a device allocation
       # whose matching pinned-host allocation may fail next.
       with ExitStack() as cleanup:
         self.stream = cuda.stream_create()
-        cleanup.callback(_release, cuda.stream_destroy, self.stream)
+        cleanup.callback(_release, self.cleanup_errors, cuda.stream_destroy, self.stream)
         names = layout if fe_spec is not None else (self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors))
         for name in names:
           shape = layout[name] if fe_spec is not None else tuple(self.engine.get_tensor_shape(name))
@@ -183,12 +182,12 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
             _reserve_fe_load(pending)
             pending -= size
           device_ptr = cuda.malloc(size)
-          cleanup.callback(_release, cuda.free, device_ptr)
+          cleanup.callback(_release, self.cleanup_errors, cuda.free, device_ptr)
           if fe_spec is not None:
             _reserve_fe_load(pending)
             pending -= size
           host_ptr = cuda.host_alloc(size)
-          cleanup.callback(_release, cuda.host_free, host_ptr)
+          cleanup.callback(_release, self.cleanup_errors, cuda.host_free, host_ptr)
           self.bindings[name] = vendor.Binding(name, shape, dtype, size, int(device_ptr), int(host_ptr),
             vendor._np_from_ptr(int(host_ptr), shape, dtype), self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT)
           if self.context.set_tensor_address(name, int(device_ptr)) is False:
@@ -201,14 +200,14 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
             raise ValueError('Unexpected FE reset mask size')
           _reserve_fe_load(pending)
           address = int(cuda.host_alloc(pending))
-          cleanup.callback(_release, cuda.host_free, address)
-          # Release the original allocation even when a binding audit
-          # detects a changed or lost pointer and aborts inference.
-          self._fe_mask_release = (cuda.host_free, address)
+          cleanup.callback(_release, self.cleanup_errors, cuda.host_free, address)
           self._fe_reset_ptr = address
           self.fe_reset_mask = vendor._np_from_ptr(address, features.shape, np.uint16)
         self.last_gpu_us = 0
-        cleanup.pop_all()
+        # Transfer ownership of the actual allocations. A failed binding
+        # audit may leave the public handles aliased, missing or changed.
+        self._owned_stream = self.stream
+        self._cleanup = cleanup.pop_all()
 
     def capture_graph(self):
       if self.graph_exec is not None:
@@ -221,6 +220,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         capturing = False  # EndCapture also ends an invalidated capture.
         graph = cuda.stream_end_capture(self.stream)
         self.graph_exec = cuda.graph_instantiate(graph)
+        self._cleanup.callback(_release, self.cleanup_errors, graph_exec_destroy, self.graph_exec)
         return True
       except Exception:
         if capturing:
@@ -232,9 +232,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         return False  # Subsequent real synchronized inference must still pass.
       finally:
         if graph is not None:
-          error = _release(graph_destroy, graph)
-          if error:
-            self.cleanup_errors.append(error)
+          _release(self.cleanup_errors, graph_destroy, graph)
 
     def run_without_graph(self):
       """Isolated Offroad-only baseline: execute the same plan without CUDA Graph replay.
@@ -249,27 +247,15 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
     def close(self):
       # Capture/inference failures can leave work in flight. Finish it before
       # freeing buffers, then release graph ownership before its allocations.
-      def release(function, resource):
-        error = _release(function, resource)
-        if error:
-          self.cleanup_errors.append(error)
-      if self.stream is not None:
-        release(cuda.stream_sync, self.stream)
-      if self.graph_exec is not None:
-        release(graph_exec_destroy, self.graph_exec)
-        self.graph_exec = None
-      for binding in self.bindings.values():
-        release(cuda.free, binding.device_ptr)
-        release(cuda.host_free, binding.host_ptr)
-      if self._fe_mask_release is not None:
-        release(*self._fe_mask_release)
-        self._fe_mask_release = self._fe_reset_ptr = self.fe_reset_mask = None
+      if self._owned_stream is not None:
+        _release(self.cleanup_errors, cuda.stream_sync, self._owned_stream)
+        self._owned_stream = None
+      self._cleanup.close()  # Graph, buffers, then stream in reverse acquisition order.
+      self.graph_exec = self.stream = None
+      self._fe_reset_ptr = self.fe_reset_mask = None
       self.bindings.clear()
       self.inputs.clear()
       self.outputs.clear()
-      if self.stream is not None:
-        release(cuda.stream_destroy, self.stream)
-        self.stream = None
 
   return ObservationEngine
 

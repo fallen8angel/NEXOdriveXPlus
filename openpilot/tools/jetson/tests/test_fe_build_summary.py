@@ -139,6 +139,14 @@ def test_verbose_file_failure_does_not_break_native_logger(failed):
   assert capture['log_bytes'] == (1 if failed == 1 else 0)
 
 
+def test_fe_compact_rows_preserve_short_long_and_unknown_diagnostics():
+  lines = ['한글', 'Error Code 10', 'CUDA' * 660 + ' out of memory', chr(0xd800), '456' * 200]
+  entries = [diag._TailEntry(str(i), line) for i, line in enumerate(lines)]
+  expected = [dict(severity=str(i), message=line[:2000]) for i, line in enumerate(lines)]
+  assert diag._SummaryEncoder(indent=2).encode(entries) == json.dumps(expected, indent=2)
+  assert diag.classify_failure('', entries) == diag.classify_failure('', expected)
+
+
 def test_fe_long_native_logs_stay_bounded_and_preserve_exact_evidence(builder):  # noqa: F811
   vendor, destination = builder['vendor'], builder['destination']
   summary = diag.BuildSummary()

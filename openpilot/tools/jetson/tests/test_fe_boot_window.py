@@ -86,3 +86,40 @@ def test_legacy_history_combines_only_adjacent_drops(capsys):
   rows.insert(2, row(37., 6640.))
   check.print_history(check.history_summary(reply, .2))
   assert '379.0 MiB' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('delay,found', [(.497, True), (.75, True), (.751, False)])
+def test_first_crossing_during_full_collection(monkeypatch, delay, found):
+  # The 32.154 and 37.151 s endpoints and their RAM are from the FE log.
+  # The intra-interval drop, sampling costs and service charges are synthetic.
+  now = [29.654]
+  reports = []
+  monitor = history.PerformanceHistoryMonitor()
+  monitor.stop = SimpleNamespace(is_set=lambda: len(reports) >= 3, wait=lambda s: now.__setitem__(0, now[0]+s))
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: now[0], time=lambda: 1000))
+  monkeypatch.setattr(manage, 'services', dict)
+  monkeypatch.setattr(manage, 'root_for', lambda _: None)
+  monkeypatch.setattr(history, 'service_counters', lambda: {'hud_anon_kb': (30 if now[0] < 36.7 else 210)*1024})
+  monkeypatch.setattr(history, 'boot_processes', dict)
+  monkeypatch.setattr(history, 'atomic_json', lambda _, data: reports.append(data))
+
+  def memory():
+    return round((6912.9 if now[0] < 36.7 else 6573.2)*1024)
+
+  def full_sample(*args, **kwargs):
+    now[0] += delay if reports else .5
+    return dict(performance=dict(sample_monotonic=round(now[0], 3), memory=dict(memavailable_kb=memory())))
+
+  monkeypatch.setattr(manage, 'performance_sample', full_sample)
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', lambda fields: dict(MemAvailable_bytes=memory()*1024, AnonPages_bytes=400<<20))
+  monitor.run()
+  report = reports[-1]
+  assert len(report['samples']) == 3
+  result = check.history_summary(dict(ok=True, history=dict(report, available=True, fresh=True, age_s=.1)), .1)
+  assert result['above'] == 1 and result['tail'] == 0
+  assert bool(result['boot_detail']) == found
+  if found:
+    a, b, high, low, counters = result['boot_detail']
+    assert (a, b) == pytest.approx((36.654, 36.654 + delay))
+    assert round((high-low)/1024, 1) == 339.7
+    assert counters['HUD 전체 anon'] == (30*1024, 210*1024)

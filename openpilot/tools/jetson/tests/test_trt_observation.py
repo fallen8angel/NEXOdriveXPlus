@@ -31,7 +31,7 @@ def runtime(monkeypatch, tmp_path):
       return 7
     def stream_destroy(self, stream):
       event('stream_destroy')
-      live.pop('stream')
+      assert live.pop('stream') == stream
     def allocate(self, size, kind):
       event(kind)
       buffer = ctypes.create_string_buffer(size)
@@ -56,6 +56,7 @@ def runtime(monkeypatch, tmp_path):
       ctypes.memmove(dst, src, size)
     def stream_sync(self, stream):
       event('sync')
+      assert live['stream'] == stream
     def stream_begin_capture(self, stream):
       event('begin')
       state['capturing'] = True
@@ -73,7 +74,7 @@ def runtime(monkeypatch, tmp_path):
       live.pop('graph')
     def graph_exec_destroy(self, graph):
       event('exec_destroy')
-      live.pop('exec')
+      assert live.pop('exec') == graph
   cuda = Cuda()
   addresses = {}
   class Context:
@@ -185,6 +186,22 @@ def test_uncaptured_probe_bypasses_cuda_graph_without_touching_engine_identity(r
   engine.close()
   recovery.verify_cleanup(engine)
   assert r.live == {}
+
+
+@pytest.mark.parametrize('corruption', ['stream', 'graph_exec', 'both_lost'])
+def test_release_original_stream_and_graph_after_failed_binding_audit(runtime, corruption):
+  engine = runtime.checked(runtime.plan)
+  assert engine.capture_graph()
+  if corruption == 'both_lost':
+    engine.stream = engine.graph_exec = None
+  else:
+    setattr(engine, corruption, 123)
+  engine.close()
+  engine.close()
+  recovery.verify_cleanup(engine)
+  assert runtime.events.count('sync') == runtime.events.count('exec_destroy') == runtime.events.count('stream_destroy') == 1
+  assert runtime.events.index('sync') < runtime.events.index('exec_destroy') < runtime.events.index('free')
+  assert not runtime.live
 
 
 def test_one_release_failure_does_not_skip_other_resources(runtime, caplog):

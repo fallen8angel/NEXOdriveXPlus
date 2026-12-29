@@ -64,6 +64,19 @@ def boot_peaks(window, pair):
   return peaks
 
 
+def _observe_boot(pair, previous, window):
+  try:
+    current = boot_point()
+  except Exception:
+    current = None  # An unavailable observation must break continuity.
+  if window is not None:
+    window.append(current)
+  if (not pair and previous and current and 0 < current['jetson_mono_s'] - previous['jetson_mono_s'] <= .75
+      and previous['memavailable_kb'] >= 6656*1024 > current['memavailable_kb']):
+    pair = [previous, current]
+  return pair, current
+
+
 def wait_with_boot_sample(stop, until, pair, previous=None, *, window=None):
   # Only the passive monitor keeps sampling through the following five seconds.
   while not stop.is_set():
@@ -73,16 +86,7 @@ def wait_with_boot_sample(stop, until, pair, previous=None, *, window=None):
     if (pair and (window is None or now > pair[1]['jetson_mono_s']+5)) or now >= 90 or until - now < .05:
       stop.wait(until - now)
       break
-    try:
-      current = boot_point()
-    except Exception:
-      current = None  # An unavailable observation must break continuity.
-    if window is not None:
-      window.append(current)
-    if (not pair and previous and current and 0 < current['jetson_mono_s'] - previous['jetson_mono_s'] <= .75
-        and previous['memavailable_kb'] >= 6656*1024 > current['memavailable_kb']):
-      pair = [previous, current]
-    previous = current
+    pair, previous = _observe_boot(pair, previous, window)
     stop.wait(max(0., min(until, now + .5) - time.monotonic()))
   # The full sampler runs between waits. Preserve an adjacent reading
   # across that boundary only when the same 750 ms continuity check passes.
@@ -143,7 +147,7 @@ def compact(sample, previous=None, *, unix_now=None):
   waits = [x for x in waits if type(x) in (int, float) and 0 <= x < 100000]
   return {
     'jetson_mono_s': p.get('sample_monotonic'),
-    'jetson_unix_s': round(time.time() if unix_now is None else unix_now, 3),
+    'jetson_unix_s': round(time.time() if unix_now is None else unix_now, 3),  # noqa: TID251 - Unix metadata only, never used for intervals
     'cpu_busy_pct': (p.get('cpu_busy_pct') or {}).get('cpu'),
     'gpu_clock_mhz': gpu.get('clock_mhz'), 'gpu_load_pct': gpu.get('load_pct'),
     'power_mode': (p.get('power_mode') or {}).get('mode'),
@@ -206,6 +210,11 @@ class PerformanceHistoryMonitor:
     self.stop.wait(2)
     while not self.stop.is_set():
       started = time.monotonic()
+      # The full collection itself waits at least 250 ms. Adding the passive
+      # sampler's last 500 ms wait can hide a crossing at every 5 s boundary.
+      # Take at most one more bounded reading, outside the full sample count.
+      if previous and started < 90 and (not boot_pair or started <= boot_pair[1]['jetson_mono_s']+5):
+        boot_pair, previous = _observe_boot(boot_pair, previous, window)
       try:
         units = manage.services()
         sample = manage.performance_sample(units, manage.root_for(units), interval=.25)

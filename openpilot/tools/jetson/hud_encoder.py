@@ -126,7 +126,15 @@ def avi_pictures(stream):
     raise EOFError('Missing AVI movie list')
 
 
-def _release_waiting_heap():
+def _release_waiting_heap(offline_size=None):
+  if offline_size is not None:
+    # Prepare only immutable row blocks. No vehicle pixels, expanded
+    # image, encoded packet, display state or mirror decision is cached.
+    try:
+      _waiting_rows(*offline_size, True, False, True)
+    except (ImportError, MemoryError, OSError, ValueError):
+      pass  # The producer can still create the warning on demand.
+
   try:
     from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
     trim_glibc_heap()
@@ -147,6 +155,7 @@ def pipeline_class(original, timing):
       self._trim_pending = False
       self._trim_after = 0.
       self._trim_worker = None
+      self._prepare_offline = False
       self._flush_brightness = getattr(getattr(self, 'usb_display', None), 'flush_hud_brightness', None)
 
     def _resolve_ffmpeg_output_muxer(self, ffmpeg):
@@ -163,6 +172,23 @@ def pipeline_class(original, timing):
       del command[index:index + 2]
       index = command.index('-x264-params') + 1
       command[index] += ':aud=1'
+      # Opt-in FE experiment only. Leave the installed HUD command intact.
+      # A fixed glibc threshold keeps several 3.4 MiB raw RGBA packets
+      # from accumulating in the child heap. Never change the parent heap.
+      self._prepare_offline = (
+        os.environ.get('NEXO_FE_HUD_ENCODER_TRIAL') == '1' and os.environ.get('NEXO_PANEL_OWNER') == '1'
+        and ffmpeg == '/usr/bin/ffmpeg' and output_muxer == 'avi' and 'rawvideo' in command and 'rgba' in command
+        and self.width in (462, 464) and self.height == 1920 and self.fps == 10 and self.ffmpeg_threads == 1
+        and (self.encoder_width, self.encoder_height) == (self.width, self.height)
+        and 'LD_PRELOAD' not in os.environ and 'GLIBC_TUNABLES' not in os.environ
+        and not any(k.startswith('MALLOC_') for k in os.environ)
+        and os.access('/usr/bin/env', os.X_OK)
+      )
+      if self._prepare_offline:
+        # Keep the first raw frame (no nobuffer). The exact size, format
+        # and frame rate are supplied by the original command.
+        command[1:1] = ['-probesize', '32', '-analyzeduration', '1']
+        command[:0] = ['/usr/bin/env', 'MALLOC_MMAP_THRESHOLD_=3407872']
       return command
 
     def submit_rgba(self, rgba, width, height):
@@ -216,9 +242,13 @@ def pipeline_class(original, timing):
           self._trim_pending = False
           self._trim_after = now + 30.
           try:
-            worker = threading.Thread(target=_release_waiting_heap, daemon=True, name='hud-pixel-release')
+            # After the first neutral IDR and fresh vehicle picture, the
+            # existing release worker can warm the rare disconnect label.
+            size = (width, height) if self._prepare_offline and layout[2] else None
+            worker = threading.Thread(target=lambda: _release_waiting_heap(size), daemon=True, name='hud-pixel-release')
             worker.start()
             self._trim_worker = worker
+            self._prepare_offline = False
           except (RuntimeError, OSError, MemoryError):
             pass  # The encoder has already accepted the vehicle frame.
       return result

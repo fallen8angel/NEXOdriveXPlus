@@ -634,6 +634,42 @@ def test_packed_input_verification_still_rejects_each_byte_in_the_last_word(monk
       load_verified_inputs(engine, {image: source})
 
 
+@pytest.mark.parametrize('camera', ['img', 'big_img'])
+@pytest.mark.parametrize('native', [True, False])
+def test_full_camera_bit_check_including_nul_and_last_byte(monkeypatch, camera, native):
+  from openpilot.tools.jetson import engine_candidates as checks
+  if native:
+    if checks._camera_compare() is None:
+      pytest.skip('host memcmp unavailable')
+    original = np.array_equal
+
+    def small_only(left, right):
+      assert left.nbytes < 786432  # No per-camera Boolean array on this path.
+      return original(left, right)
+
+    monkeypatch.setattr(np, 'array_equal', small_only)
+  else:
+    monkeypatch.setattr(checks, '_camera_compare', lambda: None)
+  values = np.resize(np.arange(65536, dtype=np.uint16), (1, 12, 128, 256)).view(np.float16)
+  host = np.empty_like(values)
+  engine = SimpleNamespace(inputs={camera: SimpleNamespace(host=host)}, host_input=lambda _: host)
+  feeds = {camera: values}
+  assert checks.load_verified_inputs(engine, feeds) == [camera]
+  fe.verify_pinned_inputs(engine, feeds)
+  bits = host.view(np.uint8).ravel()
+  for offset in (0, 1, 65535, 65536, len(bits)//2, len(bits)-2, len(bits)-1):
+    bits[offset] ^= 128
+    with pytest.raises(ValueError, match='pinned input changed'):
+      fe.verify_pinned_inputs(engine, feeds)
+    bits[offset] ^= 128
+  values.flags.writeable = False  # An immutable source must never be exposed as writable.
+  monkeypatch.undo()
+  fe.verify_pinned_inputs(engine, feeds)
+  bits[-1] ^= 1
+  with pytest.raises(ValueError, match='pinned input changed'):
+    fe.verify_pinned_inputs(engine, feeds)
+
+
 @pytest.mark.parametrize('dest', ['big_img', 'features_buffer', 'action_t'])
 @pytest.mark.parametrize('reverse', [False, True])
 def test_other_pinned_image_cannot_overwrite_an_independent_feed(monkeypatch, dest, reverse):

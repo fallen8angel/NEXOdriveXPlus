@@ -35,7 +35,9 @@ def classify_failure(error, messages):
 
   scan(str(error)[:4000])
   for row in messages[-2200:]:
-    if isinstance(row, dict):
+    if isinstance(row, _TailEntry):
+      scan(str(row.message))
+    elif isinstance(row, dict):
       scan(str(row.get('message', ''))[:2000])
   no_tactic = 'could not find any implementation' in found
   conv_gelu = no_tactic and 'node_conv2d_1' in found and 'node_gelu_1' in found
@@ -138,10 +140,20 @@ def _pack_message(message):
     return message
 
 
+class _TailEntry:
+  # The FE worker retains up to 2,200 entries beside the native builder.
+  # Materialize their original dictionaries one by one during serialization.
+  __slots__ = ('severity', 'message')
+
+  def __init__(self, severity, message):
+    self.severity = severity
+    self.message = _pack_message(message[:2000])
+
+
 class _SummaryEncoder(json.JSONEncoder):
   def default(self, value):
-    if isinstance(value, _PackedMessage):
-      return str(value)
+    if isinstance(value, _TailEntry):
+      return {'severity': value.severity, 'message': str(value.message)}
     return super().default(value)
 
 
@@ -237,12 +249,13 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
     def log(self, severity, message):
       if self.capture is not None:
         self.capture['count'] += 1
-        entry = {'severity': str(severity), 'message': str(message)[:2000]}
+        if summary is not None and profile == 'nexo-experiment-fe_gelu_replay':
+          entry = _TailEntry(str(severity), str(message))
+        else:
+          entry = {'severity': str(severity), 'message': str(message)[:2000]}
         self.capture['tail'].append(entry)
         if severity <= trt.Logger.WARNING:
           self.capture['warnings'].append(entry)
-        if summary is not None and profile == 'nexo-experiment-fe_gelu_replay':
-          entry['message'] = _pack_message(entry['message'])
         stream = self.capture.get('stream')
         if stream is not None:
           with self.capture['stream_lock']:
@@ -278,10 +291,15 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
         return config
       def build_serialized_network(self, network, config):
         if profile == 'nexo-experiment-fe_gelu_replay':
-          if (self.max_threads != 1 or config.max_aux_streams != 0 or config.builder_optimization_level != 1
-              or config.get_flag(trt.BuilderFlag.TF32) or config.get_flag(trt.BuilderFlag.FP16)
-              or config.get_memory_pool_limit(trt.MemoryPoolType.TACTIC_DRAM) != 256 << 20
-              or config.get_memory_pool_limit(trt.MemoryPoolType.WORKSPACE) != 256 << 20):
+          # Check actual TensorRT 10.3 readbacks at the last native boundary.
+          # None is not a confirmed disabled flag, nor is True a thread count.
+          limits = ((self.max_threads, 1), (config.max_aux_streams, 0), (config.builder_optimization_level, 1),
+                    (config.get_memory_pool_limit(trt.MemoryPoolType.TACTIC_DRAM), 256 << 20),
+                    (config.get_memory_pool_limit(trt.MemoryPoolType.WORKSPACE), 256 << 20))
+          flags = trt.BuilderFlag
+          if (any(type(value) is not int or value != expected for value, expected in limits)
+              or config.get_flag(flags.TF32) is not False or config.get_flag(flags.FP16) is not False
+              or config.get_flag(flags.DISABLE_COMPILATION_CACHE) is not True or config.get_flag(flags.DISABLE_TIMING_CACHE) is not False):
             raise RuntimeError('FE effective memory or precision settings changed before build')
         plan = self.builder.build_serialized_network(network, config)
         if profile == 'nexo-experiment-fe_gelu_replay' and plan is not None:

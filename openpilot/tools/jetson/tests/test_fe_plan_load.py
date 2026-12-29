@@ -92,7 +92,7 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 
 @pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'reset_alloc',
-                                    'shift_reset', 'lose_reset'))
+                                    'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'))
 def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # noqa: F811
   from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor, trt_observation
   from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
@@ -143,7 +143,7 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
 
   monkeypatch.setattr(supervisor, 'available', available)
   checked = trt_observation.engine_class(r.vendor, fe_spec=spec)
-  if fault in ('ok', 'shift_reset', 'lose_reset'):
+  if fault in ('ok', 'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'):
     engine = checked(r.plan, expected_plan_sha256=plan)
     assert r.events.count('bind') == 7 and r.events.count('host_alloc') == 8
     assert engine.fe_reset_mask.nbytes == scratch == 24576
@@ -153,12 +153,22 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
       engine.context.get_tensor_address = lambda name: engine.bindings[name].device_ptr
       verify = fe_gelu.binding_guard(engine)
       verify()
-      engine._fe_reset_ptr = engine._fe_reset_ptr + 2 if fault == 'shift_reset' else None
-      with pytest.raises(ValueError, match='reset mask'):
+      if fault == 'replace_host':
+        engine.outputs['outputs'].host_ptr = engine.inputs['img'].host_ptr
+      elif fault == 'shift_device':
+        engine.inputs['img'].device_ptr += 256
+      elif fault == 'lost_binding':
+        del engine.inputs['features_buffer'], engine.bindings['features_buffer']
+      elif fault == 'lose_stream':
+        engine.stream = None
+      else:
+        engine._fe_reset_ptr = engine._fe_reset_ptr + 2 if fault == 'shift_reset' else None
+      with pytest.raises(ValueError, match='reset mask' if fault.endswith('_reset') else 'FE pinned replay'):
         verify()
     engine.close()
     engine.close()
     assert r.events.count('host_free') == 8 and r.events.index('sync') < r.events.index('host_free')
+    assert r.events.count('free') == 7 and r.events.count('stream_destroy') == 1
     assert engine.fe_reset_mask is None and not engine.cleanup_errors
   elif fault == 'reset_alloc':
     with pytest.raises(RuntimeError, match='host_alloc'):

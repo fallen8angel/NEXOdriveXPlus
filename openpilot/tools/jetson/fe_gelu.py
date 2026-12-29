@@ -623,18 +623,16 @@ def binding_guard(engine):
 def verify_pinned_inputs(engine, feeds):
   """Check synchronized host inputs before a subsequent copy can hide changed bits."""
   import numpy as np
+  from openpilot.tools.jetson.engine_candidates import same_input_bits
   # Verify coverage again after synchronization. A missing source would
   # otherwise skip its device comparison, including on the final frame.
   if feeds.keys() != engine.inputs.keys():
     raise ValueError('FE pinned input set changed during inference')
   for name, value in feeds.items():
     host = engine.inputs[name].host
-    # Group four FP16 values where possible. This compares every bit while
-    # reducing NumPy's temporary comparison mask for each image by 75%.
-    word = np.uint64 if host.ndim and host.shape[-1] % 4 == 0 else np.uint16
     if (host.dtype != np.float16 or value.dtype != np.float16 or host.shape != value.shape
         or not host.flags.c_contiguous or not value.flags.c_contiguous
-        or np.shares_memory(host, value) or not np.array_equal(host.view(word), value.view(word))):
+        or np.shares_memory(host, value) or not same_input_bits(name, host, value)):
       raise ValueError(f'FE pinned input changed during inference: {name}')
 
 

@@ -133,3 +133,21 @@ def test_boot_reads_are_bounded(tmp_path, monkeypatch, fault):
     (tmp_path/'11/status').write_text({'huge': 'RssAnon: 78 kB\n'+'X'*16384, 'unit': 'RssAnon: 3 B\n',
                                      'duplicate': 'RssAnon: 4 kB\nRssAnon: 5 kB\n'}[fault])
   assert 'hud_renderer_anon_kb' not in hm.boot_processes(tmp_path, tmp_path)
+
+
+@pytest.mark.parametrize('fault', ['none', 'reused', 'other', 'missing', 'bool', 'negative'])
+def test_reject_contradictory_renderer_identity_for_pss(fault):
+  a = dict(renderer_pid=11, renderer_pss_kb=16384, hud_renderer_pid=11, hud_renderer_ticks=3112)
+  b = dict(a, renderer_pss_kb=65536)
+  if fault == 'reused':
+    b['hud_renderer_ticks'] += 1
+  elif fault == 'other':
+    a['hud_renderer_pid'] = b['hud_renderer_pid'] = 12
+  elif fault == 'missing':
+    del b['hud_renderer_ticks']
+  elif fault == 'bool':
+    a['hud_renderer_ticks'] = b['hud_renderer_ticks'] = True
+  elif fault == 'negative':
+    a['hud_renderer_ticks'] = b['hud_renderer_ticks'] = -1
+  entry = check.entry_observations([a, b], 1)
+  assert ('renderer_pss_kb' in entry) == (fault == 'none')

@@ -288,6 +288,8 @@ def test_reject_before_trt(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low',
                                    'during_parse', 'lost_sample', 'no_samples', 'at_floor',
+                                   'missing_tf32', 'invalid_fp16', 'missing_timing', 'invalid_compilation',
+                                   'invalid_opt', 'invalid_aux', 'invalid_thread', 'invalid_workspace', 'invalid_tactic',
                                    'builder_dip', 'builder_missing', 'entry_dip', 'entry_missing',
                                    'builder_sample', 'entry_sample', 'builder_lost', 'entry_lost',
                                    'parse_dip', 'parse_missing', 'plan_dip', 'plan_missing', 'plan_floor',
@@ -312,15 +314,25 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
         self.flags.discard(flag)
 
     def get_flag(self, flag):
+      if (fault, flag) in (('missing_tf32', 'TF32'), ('missing_timing', 'no_timing')):
+        return None
+      if (fault, flag) in (('invalid_fp16', 'FP16'), ('invalid_compilation', 'no_cache')):
+        return int(flag in self.flags)
       return flag in self.flags
 
     def set_flag(self, flag):
       self.flags.add(flag)
 
     def set_memory_pool_limit(self, kind, amount):
+      if kind == 'workspace' and fault == 'invalid_opt':
+        self.builder_optimization_level = True
+      if kind == 'workspace' and fault == 'invalid_aux':
+        self.max_aux_streams = False
       self.pools[kind] = 0 if fault == 'workspace' and kind == 'workspace' else amount
 
     def get_memory_pool_limit(self, kind):
+      if (fault, kind) in (('invalid_tactic', 'dram'), ('invalid_workspace', 'workspace')):
+        return float(self.pools[kind])
       return self.pools[kind]
 
     def create_timing_cache(self, value):
@@ -367,6 +379,8 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
         monitor['samples'] = 0
       if fault == 'threads':
         self.max_threads = 2
+      elif fault == 'invalid_thread':
+        self.max_threads = True
       return Config()
 
     def build_serialized_network(self, network, config):
