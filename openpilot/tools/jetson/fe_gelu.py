@@ -629,6 +629,7 @@ def gpu_check(trial, engine, *, baseline=None, replay=None):
 
 PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
+TIMING_FAILURE_KEYS = ('timing_failure_frame', 'ready_offset_ns', 'dispatch_offset_ns', 'end_offset_ns')
 
 
 def panel_sample(path=Path('/dev/shm/nexo-jetson/hud-status.json')):
@@ -717,11 +718,16 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
       panel.append((clock(), point))
     slot = start + count * PERIOD_NS
     now = clock()
+    # Keep completed-slot maxima separate from the first missed launch.
+    # A backward sample can otherwise disappear inside the next sleep.
+    if now < (start if previous is None else previous):
+      result.update(late=1, timing_failure_frame=count + 1, ready_offset_ns=now - slot)
+      raise Finished
     if now < slot:
       sleep((slot - now) / 1e9)
     dispatched = clock()
-    if not slot <= dispatched < slot + PERIOD_NS:
-      result['late'] += 1
+    if dispatched < now or not slot <= dispatched < slot + PERIOD_NS:
+      result.update(late=1, timing_failure_frame=count + 1, ready_offset_ns=now - slot, dispatch_offset_ns=dispatched - slot)
       raise Finished
     if _input_hash(feeds) != frames[count % len(frames)]:
       raise ValueError('FE paced input history changed')
@@ -737,7 +743,9 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
     if previous is not None:
       result['max_gap_ns'] = max(result['max_gap_ns'], end - previous)
     previous = end
-    result['late'] += int(not dispatched < end < slot + PERIOD_NS)
+    if not dispatched < end < slot + PERIOD_NS:
+      result.update(late=1, timing_failure_frame=count, ready_offset_ns=now - slot,
+                    dispatch_offset_ns=dispatched - slot, end_offset_ns=end - slot)
     if count == PACED_FRAMES or result['late'] or result['outputs']['different_values']:
       raise Finished
     return actual['outputs']
@@ -779,6 +787,7 @@ def paced_passed(result):
   return (_sha(result.get('replay_sha256')) and result.get('physical_hud_verified') is False and result.get('vehicle_fallback_verified') is False
           and type(result.get('io_readbacks')) is int and result['io_readbacks'] == PACED_FRAMES
           and type(result.get('late')) is int and result['late'] == 0
+          and not any(k in result for k in TIMING_FAILURE_KEYS)
           and type(result.get('max_slot_ns')) is int and 0 < result['max_slot_ns'] < PERIOD_NS
           # Completion i is i*period + delay_i with 0 < delay_i <= max_slot.
           # Bound both the longest gap and the average over the complete window.

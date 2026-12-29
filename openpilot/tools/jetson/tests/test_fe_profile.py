@@ -180,18 +180,23 @@ def test_pump_charges_work_without_catch_up(monkeypatch):
   assert delays == pytest.approx([.014, .005, .02])
 
 
-@pytest.mark.parametrize('mode', ['all', 'signed', 'late', 'preparation', 'nan', 'first_preparation', 'clock_reversal'])
+@pytest.mark.parametrize('mode', ['all', 'signed', 'late', 'preparation', 'nan', 'first_preparation', 'clock_reversal',
+                                  'reversed_before_wait', 'overslept'])
 def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
   np = pytest.importorskip('numpy')
   now, calls = [0], [0]
   inputs = [{'img': np.array([i], np.float16)} for i in range(148)]
   def sleep(s):
     now[0] += round(s*1e9)
+    if calls[0] == 1 and mode == 'overslept':
+      now[0] += 50_000_000
   def sequence(contract, spec, step, *, original):
     assert not original
     if not calls[0] and mode == 'first_preparation':
       now[0] += 50_000_000
     for i in range(148):
+      if calls[0] == 1 and mode == 'reversed_before_wait':
+        now[0] -= 1
       if calls[0] == 1 and mode == 'clock_reversal':
         now[0] += 60_000_000
       if calls[0] == 149 and mode == 'preparation':
@@ -219,6 +224,11 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
     return
   report = fe.paced_replay(base, engine, clock=lambda: now[0], sleep=sleep, plan_sha256='f'*64)
   assert fe.paced_passed(report) == (mode == 'all')
+  if mode in ('reversed_before_wait', 'overslept'):
+    assert calls[0] == 1 and report['timing_failure_frame'] == 2
+    assert report['ready_offset_ns'] == (-38_000_001 if mode == 'reversed_before_wait' else -38_000_000)
+    assert report.get('dispatch_offset_ns') == (None if mode == 'reversed_before_wait' else 50_000_000)
+    assert 'end_offset_ns' not in report
   if mode == 'signed':
     row = report['outputs']
     assert row['first_difference'] == 150 and row['first_index'] == 1064
@@ -234,6 +244,12 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
     assert report['late'] == 1 and calls[0] == (0 if mode == 'first_preparation' else 2)
   if mode in ('late', 'preparation'):
     assert report['late'] == 1 and calls[0] == 149
+    assert report['timing_failure_frame'] == (149 if mode == 'late' else 150)
+    assert report['dispatch_offset_ns'] == (0 if mode == 'late' else 62_000_000)
+    assert report.get('end_offset_ns') == (50_000_000 if mode == 'late' else None)
+  if mode == 'first_preparation':
+    assert report['timing_failure_frame'] == 1 and report['ready_offset_ns'] == 50_000_000
+    assert 'end_offset_ns' not in report and 'outputs' not in report
 
 
 def test_paced_never_implicit(monkeypatch):
@@ -272,6 +288,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, capsys):
 
 
 @pytest.mark.parametrize('key,value', [
+  ('timing_failure_frame', 1), ('ready_offset_ns', -123), ('dispatch_offset_ns', 0), ('end_offset_ns', 1),
   ('max_gap_ns', None), ('max_gap_ns', True), ('max_gap_ns', 0), ('max_gap_ns', 100_000_000),
   ('max_gap_ns', 49_998_666), ('max_gap_ns', 62_000_000),
   ('max_slot_ns', 50_000_000), ('max_abs_error', float('nan')), ('max_abs_error', 1.),
@@ -288,6 +305,18 @@ def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
   with pytest.raises(fe_bench.Stop, match='장시간'):
     fe_bench.summarize(reply, True, paced=True)
   assert '9,001회 통과' not in capsys.readouterr().out
+
+
+def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys):
+  fields = dict(timing_failure_frame=114, ready_offset_ns=-900, dispatch_offset_ns=50_000_000)
+  for late in (0, 1):
+    reply = paced_reply(late=late, **fields)
+    assert not reply['synthetic_passed'] and reply['reason'] == 'GPU_9001'
+    assert fields.items() <= reply['paced'].items()
+    with pytest.raises(fe_bench.Stop, match='GPU_9001'):
+      fe_bench.summarize(json.loads(json.dumps(reply)), True, paced=True)
+    text = capsys.readouterr().out
+    assert '114번째' in text and '50.000000ms' in text and '9,001회 통과' not in text
 
 
 def test_waiting_writes_do_not_count_as_vehicle_frames(capsys):

@@ -274,7 +274,8 @@ def verdict(result, *, paced=False):
         if record.get(key) is False:
           answer[key] = False
       metrics = record.get('outputs')
-      answer['paced'] = {k: record[k] for k in ('io_readbacks', 'late', 'max_slot_ns', 'max_gap_ns') if type(record.get(k)) is int}
+      timing_keys = ('io_readbacks', 'late', 'max_slot_ns', 'max_gap_ns', *fe.TIMING_FAILURE_KEYS)
+      answer['paced'] = {k: record[k] for k in timing_keys if type(record.get(k)) is int}
       if paced_ok:
         answer['paced']['replay_sha256'] = record['replay_sha256']
       if isinstance(metrics, dict):
