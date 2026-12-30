@@ -6,6 +6,7 @@ import json
 import socket
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import time
 from types import ModuleType, SimpleNamespace
@@ -482,7 +483,8 @@ async def test_ssh_uses_fixed_script_and_collects_chunked_output(api, monkeypatc
   exec(compile(sent[0], '<ssh-helper>', 'exec'), namespace)
   if action == 'offroad_system_status':
     assert sys.path[0] == '/opt/carrot-jetlink/current'
-  diagnosis = namespace['build_failure_diagnosis']({'error': 'Error Code 10: Could not find any implementation for node vision/node_conv2d_1 + vision/node_gelu_1'})
+  diagnosis = namespace['build_failure_diagnosis'](
+    {'error': 'Error Code 10: Could not find any implementation for node vision/node_conv2d_1 + vision/node_gelu_1'})
   assert diagnosis['category'] == 'conv_gelu_tactic_unavailable'
   assert diagnosis['root_cause_proven'] is False
 
@@ -533,7 +535,22 @@ def test_helper_restart_needs_confirmation_and_propagates_permission_failure(mon
   assert commands == [['sudo', '-n', 'systemctl', 'restart', 'carrot-jetlink.service']]
 
 
+def test_hud_monitor_import_does_not_load_update_client():
+  # Use a clean process because the HTTP route fixtures already load urllib.
+  script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from openpilot.tools.jetson.performance_history import PerformanceHistoryMonitor
+monitor = PerformanceHistoryMonitor()
+monitor.stop.set()  # Run the imports without polling services or writing history.
+monitor.run()
+assert 'urllib.request' not in sys.modules
+"""
+  subprocess.run([sys.executable, '-ISB', '-c', script, str(ROOT)], check=True)
+
+
 def test_update_check_never_applies_unsigned_manifest(monkeypatch, tmp_path):
+  import urllib.request
   raw = json.dumps({'format': 1, 'source_commit': 'a'*40}).encode()
   class Response:
     url = manage.MANIFEST_URL
@@ -543,7 +560,7 @@ def test_update_check_never_applies_unsigned_manifest(monkeypatch, tmp_path):
       pass
     def read(self, limit):
       return raw
-  monkeypatch.setattr(manage.urllib.request, 'urlopen', lambda *a, **kw: Response())
+  monkeypatch.setattr(urllib.request, 'urlopen', lambda *a, **kw: Response())
   result = manage.latest_carrot(tmp_path, {})
   assert not result['signature_verified'] and result['available'] is None and not result['applied']
   assert not list(tmp_path.iterdir())

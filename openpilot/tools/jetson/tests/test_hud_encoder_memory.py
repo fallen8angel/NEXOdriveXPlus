@@ -419,7 +419,9 @@ def test_renderer_allocation_trial_is_process_local(monkeypatch, mode):
   env = dict(encoder.os.environ)
   assert encoder.renderer_heap_trial() is (mode == 'ok')
   assert encoder._compact_warnings is (mode == 'ok')
-  assert calls == ([(-3, 32768)] if mode in ('ok', 'failed') else [])
+  assert calls == ([(-3, 8192)] if mode in ('ok', 'failed') else [])
+  assert encoder.renderer_heap_trial(rendering=True) is (mode == 'ok')
+  assert calls[1:] == ([(-3, 32768)] if mode == 'ok' else [])
   assert dict(encoder.os.environ) == env
 
 
@@ -430,3 +432,20 @@ def test_tile_allocation_failure_keeps_warning(monkeypatch):
   monkeypatch.setattr(encoder, '_compact_warnings', True)
   monkeypatch.setattr(encoder._WarningTiles, '__init__', lambda *a: (_ for _ in ()).throw(MemoryError))
   assert encoder.waiting_frame(462, 1920, True) == original
+
+
+@pytest.mark.parametrize('success', [False, True])
+def test_renderer_heap_transition_after_assets_once(monkeypatch, success):
+  from openpilot.tools.jetson import hud
+  events = []
+  def switch(*, rendering):
+    assert rendering
+    events.append('switch')
+    return success
+  monkeypatch.setattr(encoder, 'renderer_heap_trial', switch)
+  monkeypatch.setattr(hud, 'RENDER_TIMING', {'renderer_heap_trial': True})
+  wrapped = hud.trim_after_assets(lambda renderer: events.append('assets'))
+  wrapped(None)
+  wrapped(None)
+  assert events == ['assets', 'switch', 'assets']
+  assert hud.RENDER_TIMING['renderer_frame_heap_trial'] is success

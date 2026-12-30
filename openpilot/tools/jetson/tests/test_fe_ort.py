@@ -185,3 +185,23 @@ def test_parked_full_observation_needs_own_hash_evidence(cache, observed, monkey
   reply['ort_validation'] = {'state': 'digest', 'matched': 8}
   with pytest.raises(cli.Stop):
     cli.summarize_parked(reply)
+
+
+def test_short_scratch_copy_never_approves_the_source_digest(cache, tmp_path, monkeypatch):
+  from contextlib import contextmanager
+  from pathlib import Path
+  from types import SimpleNamespace
+
+  target = tmp_path/'private'
+  original = Path.open
+
+  @contextmanager
+  def incomplete(path, mode, *args, **kwargs):
+    with original(path, mode, *args, **kwargs) as stream:
+      if mode == 'xb' and path == target/'capi'/fe_ort.EXTENSION:
+        yield SimpleNamespace(write=lambda data: stream.write(data[:-1]))
+      else:
+        yield stream
+
+  monkeypatch.setattr(Path, 'open', incomplete)
+  assert fe_ort.verify(cache, lambda: None, destination=target) == ('changed', 8)

@@ -16,9 +16,11 @@ _neutral_lock = threading.Lock()
 _compact_warnings = False
 
 
-def renderer_heap_trial():
+def renderer_heap_trial(*, rendering=False):
   """Only the dedicated, opt-in FE renderer may tune its own glibc heap."""
   global _compact_warnings
+  if rendering and not _compact_warnings:
+    return False  # The startup trial did not run or could not change the allocator.
   if (os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') != '1' or os.environ.get('NEXO_PANEL_OWNER') != '1'
       or 'LD_PRELOAD' in os.environ or 'GLIBC_TUNABLES' in os.environ
       or any(name.startswith('MALLOC_') for name in os.environ)):
@@ -33,7 +35,9 @@ def renderer_heap_trial():
     tune = ctypes.CDLL('libc.so.6').mallopt
     tune.argtypes = [ctypes.c_int, ctypes.c_int]
     tune.restype = ctypes.c_int
-    if tune(-3, 32 << 10) != 1:  # M_MMAP_THRESHOLD
+    # Release smaller, short-lived asset buffers during initialization only.
+    # Keep the previous 32 KiB cutoff for recurrent frame allocations.
+    if tune(-3, (32 if rendering else 8) << 10) != 1:  # M_MMAP_THRESHOLD
       return False
     _compact_warnings = True
     return True

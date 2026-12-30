@@ -14,7 +14,6 @@ import struct
 import subprocess
 import sys
 import time
-import urllib.request
 
 MANIFEST_URL = 'https://upload.shind0.synology.me/models/jetlink-host-stable/manifest.json'
 
@@ -1762,6 +1761,7 @@ def usb_devices():
 
 
 def latest_carrot(root, units):
+  import urllib.request
   # Only inspect metadata. Download/stage/activation functions are never called.
   with urllib.request.urlopen(MANIFEST_URL, timeout=3) as response:
     if response.url != MANIFEST_URL:

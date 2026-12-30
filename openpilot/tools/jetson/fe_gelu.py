@@ -880,7 +880,8 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
 PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'dispatch_offset_ns',
-                       'hash_start_offset_ns', 'hash_offset_ns', 'launch_offset_ns', 'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
+                       'send_offset_ns', 'queue_start_offset_ns', 'hash_start_offset_ns', 'hash_offset_ns',
+                       'launch_offset_ns', 'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
 
 
 def panel_sample(path=Path('/dev/shm/nexo-jetson/hud-status.json')):
@@ -1028,13 +1029,30 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
                     dispatch_offset_ns=dispatched - slot)
       raise Finished
     hash_start = launched = hashed = finished = None
+    request_times = {}
+
+    def checkpoint(key):
+      stamp = tick()
+      if not request_times and key == 'send_offset_ns':
+        previous_stamp = dispatched
+      elif key == 'queue_start_offset_ns' and tuple(request_times) == ('send_offset_ns',):
+        previous_stamp = slot + request_times['send_offset_ns']
+      else:
+        raise ValueError('Unexpected FE Jetlink request timing')
+      request_times[key] = stamp - slot
+      if not previous_stamp <= stamp < deadline:
+        result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
+                      dispatch_offset_ns=dispatched - slot)
+        raise Finished
 
     def execute(feeds):
       nonlocal hash_start, hashed, launched, finished
       # Jetlink validates and queues the request before reaching this point.
       # Do not pay for hashing either camera if the request itself expired.
       hash_start = tick() if stimulus is not None else dispatched
-      if not dispatched <= hash_start < deadline:
+      if stimulus is not None and 'queue_start_offset_ns' not in request_times:
+        raise ValueError('Missing FE Jetlink request timing')
+      if not slot + request_times.get('queue_start_offset_ns', dispatched - slot) <= hash_start < deadline:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                       dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot)
         raise Finished
@@ -1070,7 +1088,17 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       finished = tick()
       return actual
 
-    actual = execute(feeds) if stimulus is None else _exchange(link, stimulus, execute)
+    if stimulus is None:
+      actual = execute(feeds)
+    else:
+      link.request_checkpoint = checkpoint
+      try:
+        actual = _exchange(link, stimulus, execute)
+      except Finished:
+        result.update(request_times)
+        raise
+      finally:
+        link.request_checkpoint = None
     returned = tick()
     if stimulus is not None:
       requests += 1
@@ -1103,6 +1131,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       result.update(late=1, timing_failure_frame=count, early_setup_ns=early, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
                     finished_offset_ns=finished - slot, returned_offset_ns=returned - slot, end_offset_ns=end - slot)
+      result.update(request_times)
       if launched is not None:
         result['launch_offset_ns'] = launched - slot
     if count == PACED_FRAMES or result['late'] or result['outputs']['different_values']:

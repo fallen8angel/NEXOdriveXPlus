@@ -42,6 +42,9 @@ def verify(directory, guard, *, destination=None):
       if destination is not None:
         destination.mkdir(mode=0o700)
         (destination/'capi').mkdir(mode=0o700)
+      # Reuse one block across the entire subset. Hash and copy the same
+      # slice before refilling it, including short final reads.
+      block = memoryview(bytearray(128 << 10))
       for key, (size, expected) in FILES.items():
         parent = capi if key.startswith('capi/') else package
         name = Path(key).name
@@ -55,13 +58,14 @@ def verify(directory, guard, *, destination=None):
           remaining = size
           while remaining:
             guard()
-            data = source.read(min(256 << 10, remaining))
-            if not data:
+            count = source.readinto(block[:remaining])
+            if not count:
               return 'changed', matched
+            data = block[:count]
             digest.update(data)
-            if target is not None:
-              target.write(data)
-            remaining -= len(data)
+            if target is not None and target.write(data) != count:
+              return 'changed', matched
+            remaining -= count
           after = os.fstat(fd)
           if (source.read(1) or not os.path.samestat(info, after) or info.st_ctime_ns != after.st_ctime_ns
               or not os.path.samestat(info, os.stat(name, dir_fd=parent, follow_symlinks=False))):

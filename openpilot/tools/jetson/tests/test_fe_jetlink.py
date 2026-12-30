@@ -158,7 +158,8 @@ def test_paced_uses_received_inputs_and_charges_reply_to_same_slot(vendor, monke
 
 
 @pytest.mark.parametrize('part', ['img', 'big_img', 'controls', 'feedback'])
-def test_wire_bytes_verified_before_advancing_queues(vendor, monkeypatch, part):
+@pytest.mark.parametrize('detached', [True, False])
+def test_wire_bytes_verified_before_advancing_queues(vendor, monkeypatch, part, detached):
   module, spec = vendor
   link = module.Replay(spec)
   stream = link.client.t
@@ -171,7 +172,7 @@ def test_wire_bytes_verified_before_advancing_queues(vendor, monkeypatch, part):
   def damaged(*args, **kwargs):
     request = recv(*args, **kwargs)
     if request.msg_type == module.P.Msg.INFER_REQ:
-      payload = bytearray(request.payload)
+      payload = bytearray(request.payload) if detached else request.payload
       payload[offset] ^= 1
       return replace(request, payload=memoryview(payload))
     return request
@@ -247,3 +248,16 @@ def test_reply_timings_must_match_this_session_sample(vendor, monkeypatch, fault
   with pytest.raises(module.LinkError, match='timing'):
     link.exchange(image, state, False, execute)
   assert len(calls) == 2 and link.completed == 1 and link.client.dead
+
+
+@pytest.mark.parametrize('shift', [-1, 1])
+def test_request_must_use_the_checked_range_even_with_identical_pixels(vendor, shift):
+  module, spec = vendor
+  image = np.zeros(spec.warped_shape, np.uint8)
+  state = np.zeros(spec.packed_nelem, np.float32)
+  size = spec.infer_req_nbytes
+  start = module.P.HEADER_SIZE
+  data = bytearray(start + size + 1)
+  module._check_input_bytes(data, memoryview(data)[start:start + size], image, state)
+  with pytest.raises(module.LinkError, match='input bytes view'):
+    module._check_input_bytes(data, memoryview(data)[start + shift:start + shift + size], image, state)

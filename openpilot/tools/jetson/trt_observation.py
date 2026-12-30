@@ -47,7 +47,7 @@ def _release(errors, function, value):
     errors.append(f"{getattr(function, '__name__', 'release')}: {type(error).__name__}")
 
 
-def _reserve_release(cleanup, errors, release):
+def _reserve_release(cleanup, errors, release, *, fe_ranges=None):
   # Reserve the cleanup entry first. Cancellation or OOM can happen on
   # either side of ExitStack.callback's insertion, even after it succeeded.
   value = None
@@ -61,6 +61,15 @@ def _reserve_release(cleanup, errors, release):
     if value is not None:
       raise RuntimeError('CUDA resource already acquired')
     value = allocate(*args)
+    if fe_ranges is not None:
+      # The later binding audit cannot undo two frees of the same address.
+      # Reject aliases before creating a raw NumPy view or registering a tensor.
+      size, = args
+      start = value if type(value) is int else 0
+      if not 0 < start <= (1 << 64) - size or any(start < end and start + size > base for base, end in fe_ranges):
+        value = None  # No independent allocation to release.
+        raise ValueError('Invalid or overlapping FE allocation')
+      fe_ranges.append((start, start + size))
     return value
 
   cleanup.callback(dispose)
@@ -262,6 +271,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
     def _allocate(self, layout, pending):
       # Device and pinned-host allocations have independent lifetimes.
       cleanup = self._cleanup
+      device_ranges, host_ranges = ([], []) if fe_spec is not None else (None, None)
       self.stream = _reserve_release(cleanup, self.cleanup_errors, cuda.stream_destroy)(cuda.stream_create)
       names = layout if fe_spec is not None else (self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors))
       for name in names:
@@ -273,11 +283,11 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         if fe_spec is not None:
           _reserve_fe_load(pending)
           pending -= size
-        device_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.free)(cuda.malloc, size)
+        device_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.free, fe_ranges=device_ranges)(cuda.malloc, size)
         if fe_spec is not None:
           _reserve_fe_load(pending)
           pending -= size
-        host_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.host_free)(cuda.host_alloc, size)
+        host_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.host_free, fe_ranges=host_ranges)(cuda.host_alloc, size)
         self.bindings[name] = vendor.Binding(name, shape, dtype, size, int(device_ptr), int(host_ptr),
           vendor._np_from_ptr(int(host_ptr), shape, dtype), self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT)
         if self.context.set_tensor_address(name, int(device_ptr)) is False:
@@ -289,7 +299,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         if pending != features.nbytes:
           raise ValueError('Unexpected FE reset mask size')
         _reserve_fe_load(pending)
-        address = int(_reserve_release(cleanup, self.cleanup_errors, cuda.host_free)(cuda.host_alloc, pending))
+        address = int(_reserve_release(cleanup, self.cleanup_errors, cuda.host_free, fe_ranges=host_ranges)(cuda.host_alloc, pending))
         self._fe_reset_ptr = address
         self.fe_reset_mask = vendor._np_from_ptr(address, features.shape, np.uint16)
       # Reserve one graph release across all failed capture attempts.

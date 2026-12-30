@@ -554,3 +554,74 @@ def test_reused_neutral_cannot_report_expired_submission_as_sent(stream):
   for event in events[:2]:
     assert not {'capture_gap_ms', 'encoded_gap_ms', 'submit_ms', 'submit_gap_ms'}.intersection(event)
   assert events[2]['submit_gap_ms'] == events[2]['encoded_gap_ms'] == 160.
+
+
+@pytest.mark.parametrize(('recovered', 'late'), [(True, False), (False, False), (False, True)])
+def test_snapshot_retries_share_the_active_panel_tick(stream, monkeypatch, tmp_path, recovered, late):
+  from contextlib import contextmanager
+  from openpilot.tools.jetson.snapshot import encode
+  monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '1')
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  monkeypatch.setattr(hud, '_vehicle_source', None)
+  monkeypatch.setattr(hud, '_scene_snapshot', None)
+  monkeypatch.setattr(hud, 'receiver_disconnected', lambda: False)
+  monkeypatch.setattr(hud, 'waiting_frame', lambda *_a, **_k: b'warning')
+  stream.panel.start_h264_stream(4)
+  stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'vehicle')
+  previous = stream.clock[0]
+  stream.clock[0] += .102 if late else .065
+  scene = dict(session='s', updated=previous, sent=previous, events={}, valid={}, alive={}, received={}, mono={},
+               params={'IsOnroad': encode(True)})
+  # The first miss recovers after one poll. The render can hit a second miss.
+  phase = [0]
+  def read(**kwargs):
+    if phase[0] == 0 and stream.clock[0] >= previous + .079:
+      phase[0] = 1
+      return scene
+    if recovered and stream.clock[0] >= previous + .097:
+      return scene
+    return None
+  monkeypatch.setattr(hud, 'read_snapshot', read)
+  wait = hud.wait_for_snapshot
+  monkeypatch.setattr(hud, 'wait_for_snapshot', lambda budget, **opts: wait(
+    budget, clock=lambda: stream.clock[0], sleep=hud.time.sleep, **opts))
+  sm = object.__new__(hud.RemoteSubMaster)
+  sm.services = ['carState', 'radarState']
+  sm.last_received, sm.gap_after = ('s', previous - .45), None
+  sm.alive, sm.valid, sm.recv_time, sm.logMonoTime, sm.generations = {}, {}, {}, {}, {}
+  sm.update()
+
+  @contextmanager
+  def capture():
+    stream.clock[0] += .004
+    yield b'vehicle', 80, 32
+
+  with hud.guarded_capture(capture, lambda: hud._vehicle_source)() as (pixels, w, h):
+    assert pixels == (b'vehicle' if recovered else b'warning')
+    stream.pipe.submit_rgba(pixels, w, h)
+  stream.clock[0] += .032
+  stream.pipe._hud_access_unit(pixels)
+  assert stream.clock[0] - previous == pytest.approx(.1422 if late else .1352 if recovered else .1362)
+  assert stream.clock[0] - previous < .150
+  assert stream.trace.snapshot()['panel_gap_count'] == 0
+
+
+@pytest.mark.parametrize(('owner', 'trial'), [('0', '1'), ('1', '0'), ('1', '1')])
+def test_only_completed_trial_writes_bound_retries(stream, monkeypatch, owner, trial):
+  monkeypatch.setenv('NEXO_PANEL_OWNER', owner)
+  monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', trial)
+  stream.panel.start_h264_stream(4)
+  assert hud._snapshot_retry_budget(stream.clock[0]) == .12
+  hud.RENDER_TIMING['output_final_chunk'] = False
+  stream.panel.send_h264_chunk(b'part', wait_for_ack=False)
+  assert hud._snapshot_retry_budget(stream.clock[0]) == .12
+  hud.RENDER_TIMING['output_final_chunk'] = True
+  stream.panel.send_h264_chunk(b'last', wait_for_ack=False)
+  now = stream.clock[0]
+  enabled = owner == trial == '1'
+  assert hud._snapshot_retry_budget(now + .085) == pytest.approx(.015 if enabled else .12)
+  assert hud._snapshot_retry_budget(now + .100) == (0 if enabled else .12)
+  stream.panel.stop_h264_stream()
+  assert hud._snapshot_retry_budget(now + .101) == .12

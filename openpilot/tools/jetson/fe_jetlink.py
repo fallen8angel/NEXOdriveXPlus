@@ -44,6 +44,24 @@ class _Loop(StreamTransport):
     self._desynced = True
 
 
+def _check_input_bytes(buf, payload, image, state):
+  # One frame starts at byte zero in the synchronous loop. Bind the parsed
+  # view to that exact byte range before comparing in-place on the bytearray.
+  # startswith uses a bounded byte comparison without a per-word bool array.
+  if (payload.obj is not buf or not payload.c_contiguous or payload.format != 'B'
+      or np.frombuffer(payload, np.uint8).__array_interface__['data'][0]
+      != np.frombuffer(buf, np.uint8).__array_interface__['data'][0] + P.HEADER_SIZE):
+    raise LinkError('Unexpected FE Jetlink input bytes view')
+  offset = P.HEADER_SIZE + P.INFER_REQ_SIZE
+  for source in (image, state):
+    end = offset + source.nbytes
+    if not buf.startswith(source, offset, end):
+      raise LinkError('FE Jetlink input bytes changed')
+    offset = end
+  if offset != P.HEADER_SIZE + payload.nbytes:
+    raise LinkError('Unexpected FE Jetlink input size')
+
+
 class Replay:
   """Only dispatch INFER_REQ. Leave input hashes, launch deadline and device readbacks in the FE runner."""
 
@@ -62,6 +80,7 @@ class Replay:
     self.request_size = spec.infer_req_nbytes
     self.image_shape, self.state_size = spec.warped_shape, spec.packed_nelem
     self.completed = self.resets = 0
+    self.request_checkpoint = None
     self._call = self._expected_wire = None
 
   def run(self):
@@ -85,22 +104,17 @@ class Replay:
           or state.shape != (self.state_size,) or state.dtype != np.float32 or not state.flags.c_contiguous):
         raise LinkError('Unexpected FE Jetlink input layout')
       seq = self.client.infer_begin(image, state, frame_id=fid, reset=reset)
+      checkpoint = self.request_checkpoint
+      if checkpoint is not None:
+        checkpoint('send_offset_ns')
       request = stream.recv()
       if (request.msg_type != P.Msg.INFER_REQ or request.seq != seq
           or request.payload.nbytes != self.request_size
           or P.unpack_infer_req(request.payload) != (fid, P.Flag.RESET_QUEUES if reset else 0)):
         raise LinkError('Unexpected FE Jetlink request')
       # Queuing samples only some history rows and rounds FP32 to FP16.
-      # Check both camera planes and the raw packed state first. Both fixed
-      # FE lengths are divisible by eight. Compare words, never float values.
-      offset = P.INFER_REQ_SIZE
-      for source in (image, state):
-        end = offset + source.nbytes
-        if not np.array_equal(np.frombuffer(request.payload[offset:end], np.uint64), np.frombuffer(source, np.uint64)):
-          raise LinkError('FE Jetlink input bytes changed')
-        offset = end
-      if offset != self.request_size:
-        raise LinkError('Unexpected FE Jetlink input size')
+      # Check both camera planes and every FP32 word, including signed zero.
+      _check_input_bytes(stream.rx.buf, request.payload, image, state)
       # Session builds both camera and packed FP32 views directly on this
       # borrowed message. Prevent queue code from changing verified bytes
       # before the FP16 conversion, without copying the camera planes.
@@ -111,6 +125,9 @@ class Replay:
       # that never recorded timings cannot borrow the preceding sample.
       samples = self.session.host.frame_stats.samples
       samples.clear()
+      if checkpoint is not None:
+        # A late request must not advance the policy history or reset it.
+        checkpoint('queue_start_offset_ns')
       self.session.handle(request)
       wire = self.client.infer_end(seq)
       gpu_us, queue_us, total_us = self.client.last_timings

@@ -91,6 +91,15 @@ def _first_capture(renderer, context, index):
     renderer.clear_profile_samples()
 
 
+def _snapshot_retry_budget(now):
+  # Scene acquisition and the post-render session check can both miss.
+  # During the 10 Hz FE trial, share one cutoff from the last complete
+  # picture. Leave the final 50 ms for encoding and panel dispatch. This
+  # only bounds retries, never the age of an accepted vehicle snapshot.
+  until = RENDER_TIMING.get('snapshot_retry_until')
+  return .12 if until is None else max(0., min(.12, until - now))
+
+
 def guarded_capture(capture, source_for_frame=None, startup=None):
   last_mode, last_source, last_gap = None, {}, None
   remaining_profiles = 2
@@ -121,7 +130,8 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
         current = read_snapshot(refresh_after=now) if 'hud_ncm_session' in source else read_snapshot()
       rechecked = False
       if source_fresh and current is None:
-        budget = min(.12, min(source['updated'], started) + .5 - time.monotonic())
+        checked = time.monotonic()
+        budget = min(_snapshot_retry_budget(checked), min(source['updated'], started) + .5 - checked)
         if budget > 0:
           current = wait_for_snapshot(budget, interval=.015, disconnected=receiver_disconnected)
           rechecked = True
@@ -343,7 +353,9 @@ class RemoteSubMaster:
         # Only the normal fresh snapshot reader can supply the next scene.
         self.gap_after = self.last_received
         started = time.monotonic()
-        value = wait_for_snapshot(.12, interval=.015, disconnected=receiver_disconnected)
+        budget = _snapshot_retry_budget(started)
+        value = (wait_for_snapshot(budget, interval=.015, disconnected=receiver_disconnected)
+                 if budget else read_snapshot(refresh_after=started))
         HUD_TRACE.event('snapshot_read_recovered' if value else 'snapshot_read_unavailable',
                         wait_s=time.monotonic() - started)
       _scene_snapshot = value
@@ -562,6 +574,7 @@ def display_class(original):
   class Display(observed_panel(original, 'vehicle')):
     next_status = 0.
     _stream_brightness = None
+    _bound_retries = False
     _sending_picture = False
     _preparing_picture = False
     _first_chunk_deadline = None
@@ -569,11 +582,15 @@ def display_class(original):
     def start_h264_stream(self, requested_chunk_size=0):
       self._stream_brightness = None
       self._sending_picture = False
+      RENDER_TIMING.pop('snapshot_retry_until', None)
+      self._bound_retries = os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') == '1' and os.environ.get('NEXO_PANEL_OWNER') == '1'
       result = super().start_h264_stream(requested_chunk_size)
       self._stream_brightness = (self.brightness, None)
       return result
 
     def stop_h264_stream(self):
+      self._bound_retries = False
+      RENDER_TIMING.pop('snapshot_retry_until', None)
       self._stream_brightness = None
       return super().stop_h264_stream()
 
@@ -678,6 +695,8 @@ def display_class(original):
         self._sending_picture = more
       if more:
         return result
+      if self._bound_retries:
+        RENDER_TIMING['snapshot_retry_until'] = now + .1
       HUD_TRACE.panel(now=now, mode=RENDER_TIMING.get('output_mode'), reason=RENDER_TIMING.get('output_reason'),
                       marks=RENDER_TIMING.pop('output_marks', None))
       mode = RENDER_TIMING.get('output_mode', RENDER_TIMING.get('display_mode'))
@@ -968,6 +987,9 @@ def trim_after_assets(open_renderer, rl=None):
         _startup_point('ready')
         _STARTUP.update(pid=os.getpid(), **{k: v for k, v in RENDER_TIMING.items()
                          if k in ('start_font', 'start_assets', 'start_font_rows', 'start_font_r8', 'start_font_copy_ms')})
+      if RENDER_TIMING.get('renderer_heap_trial'):
+        from openpilot.tools.jetson.hud_encoder import renderer_heap_trial
+        RENDER_TIMING['renderer_frame_heap_trial'] = renderer_heap_trial(rendering=True)
     return result
 
   return start

@@ -176,6 +176,7 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 @pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'reset_alloc',
                                     'context_units', 'stream_duplicate', 'pinned_units', 'mask_duplicate',
+                                    'alias_device', 'alias_host', 'alias_mask', 'interior_mask', 'null_host', 'float_host',
                                     'vectorized', 'nonlinear', 'host_location', 'wide', 'components', 'padded', 'wrong_shape',
                                     'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'))
 def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # noqa: F811
@@ -209,6 +210,22 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
   native.device_memory_size_v2 = context
   if fault == 'reset_alloc':
     r.state['failure'] = ('host_alloc', 8)
+  invalid_buffers = {'alias_device': ('malloc', 2), 'alias_host': ('host_alloc', 2), 'alias_mask': ('host_alloc', 8),
+                     'interior_mask': ('host_alloc', 8), 'null_host': ('host_alloc', 1), 'float_host': ('host_alloc', 1)}
+  if fault in invalid_buffers:
+    kind, when = invalid_buffers[fault]
+    allocate = getattr(r.vendor.cudart, kind)
+    def invalid_address(size):
+      if r.events.count(kind) + 1 != when:
+        return allocate(size)
+      # Do not construct a ctypes view of a bogus address even on regression.
+      monkeypatch.setattr(r.vendor, '_np_from_ptr', lambda *args: pytest.fail('Unvalidated pointer reached raw host view'))
+      if fault == 'float_host':
+        return 1.5
+      if fault == 'null_host':
+        return 0
+      return next(ptr for ptr, obj in r.live.items() if ptr != 'stream' and obj[0] == kind) + (2 if fault == 'interior_mask' else 0)
+    monkeypatch.setattr(r.vendor.cudart, kind, invalid_address)
   if fault == 'negative':
     native.device_memory_size_v2 = -1
   elif fault == 'boolean':
@@ -297,6 +314,13 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     with pytest.raises(RuntimeError, match='host_alloc'):
       checked(r.plan, expected_plan_sha256=plan)
     assert r.events.count('host_free') == 7 and r.events.count('free') == 7
+  elif fault in invalid_buffers:
+    with pytest.raises(ValueError, match='FE allocation'):
+      checked(r.plan, expected_plan_sha256=plan)
+    assert r.events.count(kind) == when - 1
+    assert r.events.count('malloc') == r.events.count('free')
+    assert r.events.count('host_alloc') == r.events.count('host_free')
+    assert r.events.count('stream_destroy') == 1
   else:
     with pytest.raises((MemoryError, ValueError)):
       checked(r.plan, expected_plan_sha256=plan)
