@@ -6890,7 +6890,7 @@ def test_panel_home_scene_receipts(monkeypatch, fault):
 
 
 @pytest.mark.parametrize('case', ['pass', 'delay', 'old', 'drift', 'renderer', 'abort', 'slow', 'wrong', 'offroad_view', 'partial',
-                                  'peak', 'first', 'skip', 'service', 'late_panel', 'short_panel', 'static', 'original'])
+                                  'peak', 'first', 'equal_peak', 'equal_first', 'skip', 'service', 'late_panel', 'short_panel', 'static', 'original'])
 def test_panel_home_cli(monkeypatch, capsys, case):
   def trial(mode, **options):
     assert mode == level5.NATIVE_USB and options['panel'] and level5.HOME_HUD and level5.JETLINK_RENDERER
@@ -6902,7 +6902,8 @@ def test_panel_home_cli(monkeypatch, capsys, case):
     renderer = dict(source='cluster_live_offroad' if case == 'offroad_view' else 'cluster_sim_drive', writes_20fps=True,
                     render_and_output_within_50ms=True, simultaneous_pass=case != 'renderer')
     usb.update(steady_slot_hz=20, misses=0, skipped=int(case == 'skip'), service_over_50ms=int(case == 'service'),
-               first_ms=50.000001 if case == 'first' else 50, worst_ms=dict(total=50.000001 if case == 'peak' else 50))
+               first_ms={'first': 50.000001, 'equal_first': 50}.get(case, 49.999999),
+               worst_ms=dict(total={'peak': 50.000001, 'equal_peak': 50}.get(case, 49.999999)))
     panel = dict(missed=0, skipped=0, late_total=0, writes=8999 if case == 'short_panel' else 9000,
                  peak_render_and_output_ns=50_000_000+int(case == 'late_panel'))
     tuned = dict(usb=usb, panel20=panel, sample_20hz_exact=case != 'slow', sample_byte_identical=case != 'wrong',

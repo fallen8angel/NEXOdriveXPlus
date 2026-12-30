@@ -420,18 +420,23 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
         part = flat[start:start + scratch.size]
         digest.update(np.take(table, part, out=scratch[:part.size], mode='clip'))
     elif hash_progress is not None and name in ('big_img', 'img'):
-      # Bound work between deadline checks to one third of a full camera.
-      # These are contiguous slices of one digest, never cached image bits.
-      block = 256 * 1024
-      if value.nbytes <= block:
+      # A header or the intervening state tensors can consume the rest of
+      # the slot before the next camera starts. Check before touching it.
+      # If the last interval cost at least the remaining budget, reduce
+      # the next update only. Never predict a failure or skip digest bytes.
+      narrow = hash_progress()
+      if value.nbytes <= 64 * 1024:
         digest.update(value)
         hash_progress(name, value.nbytes)
       else:
         data = memoryview(value).cast('B')
-        for start in range(0, len(data), block):
+        start = 0
+        while start < len(data):
+          block = (64 if narrow else 256) * 1024
           part = data[start:start + block]
           digest.update(part)
-          hash_progress(name, len(part))
+          start += len(part)
+          narrow = hash_progress(name, len(part))
     else:
       digest.update(value)
   return digest.hexdigest()
@@ -1230,6 +1235,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
           raise Finished
+        return hashed - previous_hash >= deadline - hashed
 
       # The last check still covers the complete six-tensor digest.
       if hashed is not None:

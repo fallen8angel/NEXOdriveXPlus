@@ -141,6 +141,49 @@ except ValueError:
   assert previous.read_bytes() == data and stage.read_bytes() == b'simulated'
 
 
+@pytest.mark.parametrize('boundary', ['plugins', 'set_device', 'runtime'])
+@pytest.mark.parametrize('fault', ['current', 'sampled', 'missing', 'exact'])
+def test_fe_reserve_before_runtime_creation(runtime, monkeypatch, boundary, fault):  # noqa: F811
+  from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor, trt_observation
+  floor = supervisor.RUNTIME_FLOOR
+  r = runtime
+  steps = ['plugins', 'set_device', 'runtime', 'plan']
+  # With no explicit CUDA device the FE worker enters Runtime directly after plugin initialization.
+  device = 0 if boundary == 'set_device' else None
+  if device is None:
+    steps.remove('set_device')
+  samples = engine_experiments._BuildSamples()
+  samples.update(samples=1, host_memavailable_min_bytes=3 << 30)
+
+  def available():
+    if steps[len(r.events)] == boundary:
+      if fault == 'sampled':
+        samples.update(samples=2, host_memavailable_min_bytes=floor - 1024)
+      elif fault == 'missing':
+        return {}
+      else:
+        return dict(MemAvailable_bytes=floor - 1024 * (fault == 'current'))
+    return dict(MemAvailable_bytes=3 << 30)
+
+  def observe(step):
+    r.events.append(step)
+    raise MemoryError('end of test')
+
+  observe.fe_load_samples = samples
+  r.vendor.trt.init_libnvinfer_plugins = lambda *args: r.events.append('plugins')
+  r.vendor.trt.Runtime = lambda logger: r.events.append('runtime')
+  monkeypatch.setattr(engine_experiments, 'fe_host_memory', available)
+  checked = trt_observation.engine_class(r.vendor, fe_spec=object())
+  with pytest.raises(MemoryError, match='end of test' if fault == 'exact' else '2 GiB'):
+    checked(r.plan, device=device, expected_plan_sha256=hashlib.sha256(r.plan.read_bytes()).hexdigest(), on_fe_load=observe)
+  assert r.events == (steps if fault == 'exact' else steps[:steps.index(boundary)])
+  assert not r.live
+  if fault == 'missing':
+    assert samples['incomplete'] is True
+  else:
+    assert samples['host_memavailable_min_bytes'] == floor - 1024 * (fault != 'exact')
+
+
 @pytest.mark.parametrize('spare', ('unknown', 'floor', 'short', 'exact'))
 def test_fe_plan_reserve_before_map_and_hash(runtime, monkeypatch, spare):  # noqa: F811
   from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor, trt_observation

@@ -58,7 +58,7 @@ def _base(g1, *, published=False, agnos=False):
   # the stock links here and require the concrete name in the bound phase.
   if not agnos:
     _require(ifname.read_text().strip() in ('usb0', 'usb%d'), 'Unexpected NCM name')
-  _require(functions / 'ffs.adb' in targets.values(), 'Missing base ADB')
+  _require(list(targets.values()).count(functions / 'ffs.adb') == 1, 'Missing or ambiguous base ADB')
   if published:
     _require(targets.pop(_FUNCTION, None) == functions / _FUNCTION, 'Missing owned AI interface')
   _require(not any(p.name.startswith('ffs.') and p.name != 'ffs.adb' for p in targets.values()), 'Another FFS owner')

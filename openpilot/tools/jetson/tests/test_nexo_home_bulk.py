@@ -66,6 +66,22 @@ def test_g1_requires_existing_composite(gadget, fault):
   assert (g / 'UDC').read_text() == 'a600000.dwc3\n' and (m / 'ep0').read_text() == '\n'
 
 
+@pytest.mark.parametrize('fault', ['missing_adb', 'duplicate_adb', 'duplicate_ai', 'duplicate_ncm', 'other_ffs'])
+def test_bulk_requires_unique_composite_links(gadget, fault):
+  g, m, _, _ = gadget
+  config = g / 'configs/c.1'
+  if fault == 'missing_adb':
+    (config / 'ffs.adb').unlink()
+  else:
+    name = {'duplicate_adb': 'ffs.adb', 'duplicate_ai': 'ffs.nexo-ai', 'duplicate_ncm': 'ncm.0', 'other_ffs': 'ffs.other'}[fault]
+    target = g / 'functions' / name
+    target.mkdir(exist_ok=True)
+    (config / 'unexpected').symlink_to(target)
+  with pytest.raises(ValueError):
+    bench.bulk_gadget(*gadget)
+  assert (g / 'UDC').read_text() == 'a600000.dwc3\n' and (m / 'ep0').read_text() == '\n'
+
+
 @pytest.fixture
 def host(tmp_path):
   device = tmp_path / '1-4'
@@ -105,6 +121,34 @@ def test_bulk_endpoint_scope(host, fault):
     files(ai, interface='NEXO display link')
   with pytest.raises(ValueError):
     bench.bulk_target(net, (0x1209, 1))
+
+
+@pytest.mark.parametrize('fault', ['ncm_number', 'wrong_config', 'other_interface', 'endpoint_name', 'endpoint_alias'])
+def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, host, fault):
+  net, ai = host
+  files(ai.parent, idVendor='04d8', idProduct='1234')
+  ids = (0x04d8, 0x1234)
+  ai = ai.rename(ai.with_name('1-4:1.3'))
+  files(ai, bInterfaceNumber='03')
+  assert bench.bulk_target(net, ids) == (1, 4, 1, 3, 0x86, 7)
+  if fault == 'ncm_number':
+    files(ai, bInterfaceNumber='00')
+  elif fault == 'wrong_config':
+    ai.rename(ai.with_name('1-4:2.3'))
+    files(ai.parent, bConfigurationValue=2)
+  elif fault == 'other_interface':
+    files(ai, bInterfaceNumber='02')
+    ai.rename(ai.with_name('1-4:1.2'))
+  elif fault == 'endpoint_name':
+    files(ai / 'ep_86', bEndpointAddress='81')
+  else:
+    (ai / 'ep_86').rename(net / 'ep_86')
+    (ai / 'ep_86').symlink_to(net / 'ep_86')
+  monkeypatch.setitem(sys.modules, 'usb1', SimpleNamespace(USBContext=lambda: pytest.fail('opened libusb')))
+  monkeypatch.setattr(bench, 'usb_interface', lambda: 'test')
+  monkeypatch.setattr(bench, 'bulk_target', lambda path, ids, resolve=bench.bulk_target: resolve(net, ids))
+  with pytest.raises(ValueError), bench.bulk_host(ids):
+    pytest.fail('claimed USB')
 
 
 @pytest.mark.parametrize('claim', [True, False])
@@ -263,19 +307,44 @@ def test_unusable_bulk_session_never_retries(monkeypatch, fault):
 
 
 @pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch',
-                                   'partial', 'wake', 'verify', 'overlap', 'auth', 'send_sum'])
+                                   'partial', 'wake', 'verify', 'overlap', 'auth', 'send_sum',
+                                   'peak_missing', 'peak_verify', 'peak_post_write', 'peak_duplicate', 'peak_frame',
+                                   'first_exact', 'steady_exact'])
 def test_bulk_evidence_cannot_mask_misses(fault):
   def event(i):
     return dict(frame=i, wake_ns=100, guard_ns=100, pack_ns=100, exchange_ns=9_999_700, service_ns=1_000_000, total_ns=10_000_000,
-                wait_entry_late_ns=20, final_wake_late_ns=80, dispatch_ns=200, write_ns=500_000, read_ns=9_499_000, finish_ns=500)
+                wait_entry_late_ns=20, final_wake_late_ns=80, dispatch_ns=200, write_ns=500_000, read_ns=9_499_000, finish_ns=500,
+                post_write_ns=1000, verify_ns=300, finish_cpu_ns=100)
   sha = 'a'*64
   control = dict(image_sha256=sha, output_sha256=sha)
   path = dict(control, bulk=dict(interface=3, frames=9001), service_ms=[1.0]*3)
-  data = dict(transport='ffs_bulk', frames=9001, first_ms=10., first_missed=False, trace=dict(first=event(0), worst=event(10)),
+  data = dict(transport='ffs_bulk', frames=9001, first_ms=10., first_missed=False,
+              trace=dict(first=event(0), worst=event(10), verify_peak=event(11), post_write_peak=event(12)),
               misses=0, skipped=0, service_over_50ms=0, steady_elapsed_s=450.01, steady_slot_hz=20,
               worst_ms=dict(total=10.), image_sha256=sha, received_sha256=sha)
   data['bulk_hello'] = dict(interface=3, elapsed_ns=100, request_wire_bytes=16384)
   bench.verify_bulk(path, data, control, 9000)
+  assert path['first_deadline_met'] and path['steady_deadlines_met']
+  if fault in ('first_exact', 'steady_exact'):
+    first = fault == 'first_exact'
+    data['trace']['first' if first else 'worst'].update(total_ns=50_000_000, exchange_ns=49_999_700, read_ns=49_499_000)
+    if first:
+      data['first_ms'] = 50.
+    else:
+      data['worst_ms']['total'] = 50.
+    bench.verify_bulk(path, data, control, 9000)
+    assert path['first_deadline_met'] is (not first) and path['steady_deadlines_met'] is first
+    return
+  if fault == 'peak_missing':
+    del data['trace']['verify_peak']
+  if fault == 'peak_verify':
+    data['trace']['verify_peak']['verify_ns'] -= 1
+  if fault == 'peak_post_write':
+    data['trace']['post_write_peak']['post_write_ns'] -= 1
+  if fault == 'peak_duplicate':
+    data['trace']['verify_peak'].update(frame=10, verify_ns=400)
+  if fault == 'peak_frame':
+    data['trace']['post_write_peak']['frame'] = 9001
   if fault == 'slot':
     data['skipped'] = 1
   if fault == 'first':
@@ -339,18 +408,27 @@ class Control(StreamTransport):
     self.sock.close()
 
 
-@pytest.mark.parametrize('delay_frame', [None, 0, 3, 'overlap'])
-def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_frame):
-  # The worker ships only for a 9001-frame home trial. Use six frames for the socket test.
+@pytest.fixture(scope='module')
+def bulk_worker_source():
+  # Only share the immutable source. Each replay still gets a fresh worker and endpoints.
+  with pytest.MonkeyPatch.context() as patch:
+    for flag in ('HOME_HUD', 'JETLINK_RENDERER'):
+      patch.setattr(bench, flag, True)
+    patch.setattr(bench, 'SOAK_FRAMES', 9000)
+    patch.setattr(bench, 'HOME_BULK', (0x1209, 1))
+    source = bench.bundle_source(bench.native_usb_source(tuned=True, stem=True, policy_gpu=True, front_gpu=True,
+                                                         bundle=True, middle=True, fused=True, soak=True, panel=True))
+  assert len(shlex.quote(source).encode()) < 130000
+  return source
+
+
+@pytest.mark.parametrize('delay_frame', [None, 0, 3, 'overlap', 'both'])
+def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_frame, bulk_worker_source):
   for flag in ('HOME_HUD', 'JETLINK_RENDERER'):
     monkeypatch.setattr(bench, flag, True)
-  monkeypatch.setattr(bench, 'SOAK_FRAMES', 9000)
   monkeypatch.setattr(bench, 'HOME_BULK', (0x1209, 1))
   worker = {}
-  source = bench.bundle_source(bench.native_usb_source(tuned=True, stem=True, policy_gpu=True, front_gpu=True,
-                                                       bundle=True, middle=True, fused=True, soak=True, panel=True))
-  assert len(shlex.quote(source).encode()) < 130000
-  exec(source, worker)
+  exec(bulk_worker_source, worker)
   monkeypatch.setattr(bench, 'SOAK_FRAMES', 5)
   spec = SimpleNamespace(warped_shape=(2, 6, 128, 256), output_slices={'hidden_state': slice(1064, 1576)})
   expected = [np.full(2576, i+1, np.float16) for i in range(6)]
@@ -399,7 +477,7 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_fram
     def capture(fn):
       def call(*args, **kwargs):
         stages.append((fn.__name__, threading.get_ident()))
-        if fn.__name__ == 'home_output_token' and args[0] == delay_frame:
+        if fn.__name__ == 'home_output_token' and args[0] == (3 if delay_frame == 'both' else delay_frame):
           time.sleep(.055)
         return fn(*args, **kwargs)
       return call
@@ -410,7 +488,7 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_fram
       checks.append(threading.get_ident())
     def request_sample():
       triggers.append(len(checks))
-      if delay_frame == 'overlap':
+      if delay_frame in ('overlap', 'both'):
         time.sleep(.055)
     guard.request_sample = request_sample
     data = bench.bulk_stream(Control(c), key, planes, guard, reference, {})
@@ -421,11 +499,14 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_fram
     assert {name for name, _ in stages} == {'usb_send', 'bridge_values', 'home_output_token'}
     owners = {tid for _, tid in stages}
     assert len(owners) == 1 and threading.get_ident() not in owners
-    if delay_frame == 'overlap':
-      assert data['misses'] >= 1 and data['skipped'] >= 1
-      assert data['trace']['worst']['post_write_ns'] >= 55_000_000
-    elif delay_frame is not None:
-      trace = data['trace']['first' if not delay_frame else 'worst']
+    for stage, peak in (('total_ns', 'worst'), ('verify_ns', 'verify_peak'), ('post_write_ns', 'post_write_peak')):
+      assert all(data['trace'][peak][stage] >= data['trace'][k][stage] for k in ('worst', 'verify_peak', 'post_write_peak'))
+    if delay_frame in ('overlap', 'both'):
+      required = 2 if delay_frame == 'both' else 1
+      assert data['misses'] >= required and data['skipped'] >= required
+      assert data['trace']['post_write_peak']['post_write_ns'] >= 55_000_000
+    if delay_frame is not None and delay_frame != 'overlap':
+      trace = data['trace']['first' if not delay_frame else 'verify_peak']
       assert trace['finish_ns'] >= trace['verify_ns'] >= 55_000_000 and trace['finish_cpu_ns'] >= 0
       if not delay_frame:
         assert data['first_missed']

@@ -277,12 +277,22 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
     def _initialize(self, plan_path, log_severity, device, expected_plan_sha256, on_fe_load):
       if fe_spec is not None and expected_plan_sha256 is None:
         raise ValueError('FE load requires a verified plan')
+      samples = getattr(on_fe_load, 'fe_load_samples', None) if fe_spec is not None else None
       self.logger = trt.Logger(log_severity)
+      # Plugin and device initialization can consume unified RAM before
+      # the first mapped-plan check. Do not enter the next native call
+      # after an observed low, even when the current reading recovers.
       initialize = getattr(trt, 'init_libnvinfer_plugins', None)
       if initialize is not None:
+        if fe_spec is not None:
+          _reserve_fe_load(0, samples)
         initialize(self.logger, '')
       if device is not None:
+        if fe_spec is not None:
+          _reserve_fe_load(0, samples)
         cuda.set_device(device)
+      if fe_spec is not None:
+        _reserve_fe_load(0, samples)
       self.runtime = trt.Runtime(self.logger)
       if expected_plan_sha256 is not None:
         self.engine = _load_fe_plan(self.runtime, plan_path, expected_plan_sha256, on_fe_load, reserve_map=fe_spec is not None)
@@ -291,7 +301,6 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           self.engine = self.runtime.deserialize_cuda_engine(source.read())
       if self.engine is None:
         raise RuntimeError(f'failed to deserialize engine {plan_path}')
-      samples = getattr(on_fe_load, 'fe_load_samples', None) if fe_spec is not None else None
       layout, pending = (None, 0) if fe_spec is None else _fe_load_layout(self.engine, trt, fe_spec, samples)
       self.context = self.engine.create_execution_context()
       if self.context is None:

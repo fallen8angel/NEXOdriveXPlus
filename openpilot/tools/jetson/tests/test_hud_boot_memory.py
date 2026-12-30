@@ -556,3 +556,68 @@ def test_fe_vehicle_quad_preserves_triangle_order_and_color(monkeypatch, case):
                    for a, b in [(1, 2), (2, 3)]]
   Renderer()._draw_quad(*points, color)
   assert calls[-1] == 'native'
+
+
+@pytest.mark.parametrize('case', ['ready', 'disabled', 'custom', 'foreign', 'switch', 'failed'])
+def test_fe_plain_text_uses_one_by_value_position_and_original_layout(monkeypatch, case):
+  import hashlib
+  from pathlib import Path
+  from openpilot.tools.jetson import hud_font
+
+  calls, positions = [], []
+
+  class Position:
+    def __getitem__(self, index):
+      assert index == 0
+      return self.x, self.y
+
+  def allocate(name):
+    assert name == 'struct Vector2 *'
+    positions.append(Position())
+    return positions[-1]
+
+  def raw(*args):
+    calls.append(args)
+    if case == 'failed':
+      raise RuntimeError('draw failed')
+
+  class Renderer:
+    width, height = 1920, 480
+    _raw_stroked_text_enabled = case != 'disabled'
+    _raw_draw_text_ex = staticmethod(raw)
+
+    def _draw_quad(self, *args): pass
+    def _draw_text(self, *args): calls.append('native')
+    def _font_for_text(self, text): return 'ko' if not text.isascii() else 'latin'
+    def _measure_text(self, text, size, spacing, font): return 37., 15.
+
+  rl = NS(ffi=NS(new=allocate), rl=NS(DrawTriangle3D=lambda *args: None, DrawTextEx=raw))
+  monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '1')
+  monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl', rl)
+  monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl_color', lambda color: ('original', color))
+  if case != 'foreign':
+    monkeypatch.setattr(hud_font, 'FE_RENDERER_SHA', hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+  obj = Renderer()
+  if case == 'custom':
+    obj._draw_text = lambda *args: calls.append('custom')
+  hud._install_quad_buffer(obj, rl)
+  args = ('경고', 50., 25., 75., (255, 12, 34))
+  if case == 'failed':
+    with pytest.raises(RuntimeError, match='draw failed'):
+      obj._draw_text(*args)
+    assert len(calls) == 1
+    return
+  if case != 'ready':
+    obj._raw_stroked_text_enabled = False
+    obj._draw_text(*args)
+    assert calls == ['custom' if case == 'custom' else 'native']
+    assert len(positions) == int(case == 'switch')
+    return
+  obj._draw_text('', *args[1:])
+  for anchor in ('left', 'right', 'center', 'other'):
+    obj._draw_text(*args, anchor=anchor)
+  obj._draw_text('P', -10., 20., 30., args[-1])
+  tint = ('original', args[-1])
+  assert len(positions) == 1
+  assert calls == [('ko', '경고'.encode(), xy, 75., 1.5, tint) for xy in
+                   ((50., 17.5), (13., 17.5), (31.5, 17.5), (50., 25.))] + [('latin', b'P', (-10., 12.5), 30., 1., tint)]

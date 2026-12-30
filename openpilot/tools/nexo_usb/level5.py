@@ -5137,7 +5137,7 @@ def home_verdict(report):
                       and report.get('previous_9001_identical') is True,
                 ai_20hz=tuned.get('sample_20hz_exact') is True and usb.get('steady_slot_hz') == 20
                         and all(usb.get(k) == 0 for k in ('misses', 'skipped', 'service_over_50ms'))
-                        and all(valid_peak(t) and 0 < t <= 50 for t in peaks),
+                        and all(valid_peak(t) and 0 < t < 50 for t in peaks),
                 sim_20fps=renderer.get('source') == 'cluster_sim_drive' and renderer.get('writes_20fps') is True
                           and renderer.get('render_and_output_within_50ms') is True
                           and all(panel.get(k) == 0 for k in ('missed', 'skipped', 'late_total'))
@@ -6803,10 +6803,13 @@ def bulk_gadget(root=Path('/sys/kernel/config/usb_gadget/g1'), mount=Path('/dev/
   require(len(configs) == 1, 'Ambiguous g1 configuration')
   targets = [p.resolve(strict=True) for p in configs[0].iterdir() if p.is_symlink()]
   functions = (root / 'functions').resolve(strict=True)
-  require(any(p.parent == functions and p.name.startswith('ncm.') and (p / 'ifname').read_text().strip() == 'usb0'
-              for p in targets), 'Missing co-resident usb0')
+  ncm = [p for p in targets if p.parent == functions and p.name.startswith('ncm.')]
+  require(len(ncm) == 1 and (ncm[0] / 'ifname').read_text().strip() == 'usb0', 'Missing or ambiguous co-resident usb0')
   if functions / 'ffs.nexo-ai' not in targets:
     return None
+  # Match the prebind owner's two distinct FunctionFS links even after enumeration.
+  ffs = [p for p in targets if p.name.startswith('ffs.')]
+  require(len(ffs) == 2 and functions / 'ffs.adb' in ffs, 'Missing ADB or ambiguous FunctionFS owner')
   records = [line.split(' - ', 1)[1].split()[:2] for line in mounts.read_text().splitlines()
              if line.split()[4] == str(mount)]
   require(not mount.is_symlink() and records == [['functionfs', 'nexo-ai']], 'Untrusted FunctionFS mount')
@@ -6856,10 +6859,17 @@ def bulk_target(net, ids):
   endpoints = list(target.glob('ep_*'))
   require(len(endpoints) == 2 and all(number(p / 'bmAttributes') == 2 and number(p / 'wMaxPacketSize') == 1024
                                      for p in endpoints), 'Invalid SS bulk endpoints')
-  out_addr, in_addr = sorted(number(p / 'bEndpointAddress') for p in endpoints)
+  addresses = [number(p / 'bEndpointAddress') for p in endpoints]
+  require(all(not p.is_symlink() and p.name == f'ep_{addr:02x}' for p, addr in zip(endpoints, addresses, strict=True)),
+          'Changed bulk endpoint path')
+  out_addr, in_addr = sorted(addresses)
   require(1 <= out_addr <= 15 and 129 <= in_addr <= 143, 'Invalid bulk directions')
-  return (int((device / 'busnum').read_text()), int((device / 'devnum').read_text()),
-          int((device / 'bConfigurationValue').read_text()), number(target / 'bInterfaceNumber'), in_addr, out_addr)
+  # libusb claims a number, not a sysfs path. The two must still identify the same interface.
+  config = int((device / 'bConfigurationValue').read_text())
+  interface = number(target / 'bInterfaceNumber')
+  require(target.name == f'{device.name}:{config}.{interface}'
+          and (ids != (0x04d8, 0x1234) or (config, interface) == (1, 3)), 'Changed AI interface mapping')
+  return int((device / 'busnum').read_text()), int((device / 'devnum').read_text()), config, interface, in_addr, out_addr
 
 
 def send_ai_fd():
@@ -7322,7 +7332,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
         request_sample()
       images.update(image)
 
-    first = worst = None
+    first = worst = verify_peak = post_write_peak = None
     missed = skipped = slow = 0
     for i in range(-PANEL_WARMUPS, count+1):
       seq = i + PANEL_WARMUPS + 1
@@ -7380,7 +7390,10 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       total = end-released
       # Bound retained measurements independently of the run length. Every
       # frame still goes through the same validation, digest and deadline gates.
-      if not i or worst is None or total > worst['total_ns']:
+      # A scheduling stall on a different frame can hide a late image digest
+      # or output check. Retain their steady peaks without changing slot timing.
+      if (worst is None or total > worst['total_ns'] or end-validating > verify_peak['verify_ns']
+          or exchange.after_write_ns > post_write_peak['post_write_ns']):
         entered, written, received, write_cpu, read_cpu, finish_cpu, write_q, read_q, finish_q = exchange.timing
         end_q = home_runqueue_ns(queue_fd) if queue_fd is not None else None
         rec = dict(frame=i, wake_ns=awake-released, guard_ns=checked-awake, pack_ns=sent-checked,
@@ -7401,7 +7414,12 @@ def bulk_stream(control, secret, planes, check, reference, journal):
           started = end
           released = end+period
           continue
-        worst = rec
+        if worst is None or total > worst['total_ns']:
+          worst = rec
+        if verify_peak is None or rec['verify_ns'] > verify_peak['verify_ns']:
+          verify_peak = rec
+        if post_write_peak is None or rec['post_write_ns'] > post_write_peak['post_write_ns']:
+          post_write_peak = rec
       slow += int(service > period)
       released += period
       if end > released:
@@ -7417,7 +7435,8 @@ def bulk_stream(control, secret, planes, check, reference, journal):
                 first_ms=first['total_ns']*1e-6, first_missed=first['total_ns'] > period,
                 misses=missed, skipped=skipped, service_over_50ms=slow, steady_elapsed_s=(end-started)*1e-9,
                 steady_slot_hz=round(20*count/(count+skipped), 4), worst_ms=dict(total=worst['total_ns']*1e-6),
-                trace=dict(first=first, worst=worst), received_sha256=results.hexdigest(), prefix_6001_sha256=prefix,
+                trace=dict(first=first, worst=worst, verify_peak=verify_peak, post_write_peak=post_write_peak),
+                received_sha256=results.hexdigest(), prefix_6001_sha256=prefix,
                 image_sha256=images.hexdigest(), warmup=dict(reset_frames=len(resets), roundtrip_ms=resets, output_sha256=warm_digest))
 
   until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
@@ -7442,22 +7461,28 @@ def verify_bulk(row, data, control, count):
     require(digest == control[name] == data[source] and isinstance(digest, str) and len(digest) == 64
             and all(c in '0123456789abcdef' for c in digest), 'Changed bulk digest')
   first, worst = data['trace']['first'], data['trace']['worst']
-  for rec in (first, worst):
+  verify_peak, post_write_peak = data['trace'].get('verify_peak'), data['trace'].get('post_write_peak')
+  steady = (worst, verify_peak, post_write_peak)
+  io = ('dispatch_ns', 'write_ns', 'read_ns', 'finish_ns')
+  required = {'frame', 'wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns', 'service_ns', 'total_ns', *io,
+              'wait_entry_late_ns', 'final_wake_late_ns', 'post_write_ns', 'verify_ns', 'finish_cpu_ns'}
+  for rec in (first, *steady):
+    require(type(rec) is dict and required <= rec.keys(), 'Missing bulk stage evidence')
     require(all(type(v) is int and v >= 0 for v in rec.values()) and 0 < rec['service_ns'] <= rec['exchange_ns']
             and rec['total_ns'] == sum(rec[k] for k in ('wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns'))
             and rec['total_ns'] <= OUTAGE_MS*1_000_000, 'Invalid bulk timing')
     if 'auth_ns' in rec or 'writev_ns' in rec:
       require('auth_ns' in rec and 'writev_ns' in rec and rec['auth_ns']+rec['writev_ns'] <= rec.get('write_ns', -1),
               'Invalid bulk send timing')
-    if 'post_write_ns' in rec:
-      require(rec['post_write_ns'] <= rec['read_ns'], 'Invalid bulk post-write timing')
-    if 'verify_ns' in rec:
-      require(rec['verify_ns'] <= rec['finish_ns'] and 'finish_cpu_ns' in rec, 'Invalid bulk validation timing')
+    require(rec['post_write_ns'] <= rec['read_ns'], 'Invalid bulk post-write timing')
+    require(rec['verify_ns'] <= rec['finish_ns'], 'Invalid bulk validation timing')
     # The remote service overlaps this interval. Never count it twice.
-    io = ('dispatch_ns', 'write_ns', 'read_ns', 'finish_ns')
-    require(all(k in rec for k in (*io, 'wait_entry_late_ns', 'final_wake_late_ns'))
-            and rec['exchange_ns'] == sum(rec[k] for k in io)
+    require(rec['exchange_ns'] == sum(rec[k] for k in io)
             and rec['wake_ns'] == rec['wait_entry_late_ns']+rec['final_wake_late_ns'], 'Inconsistent bulk I/O timing')
+  require(all(1 <= rec['frame'] <= count and rec['total_ns'] <= worst['total_ns']
+              and rec['verify_ns'] <= verify_peak['verify_ns'] and rec['post_write_ns'] <= post_write_peak['post_write_ns']
+              and all(rec == other for other in steady if rec['frame'] == other['frame']) for rec in steady),
+          'Inconsistent bulk stage peaks')
   service = row['service_ms']
   require(first['frame'] == 0 and 1 <= worst['frame'] <= count and first['total_ns']*1e-6 == data['first_ms']
           and worst['total_ns']*1e-6 == data['worst_ms']['total'] and data['first_missed'] is (first['total_ns'] > 50_000_000)
@@ -7469,8 +7494,10 @@ def verify_bulk(row, data, control, count):
           and data['steady_slot_hz'] == round(20*count/(count+data['skipped']), 4)
           and (count+data['skipped'])*.05 <= data['steady_elapsed_s']+.05 <= (count+data['skipped']+2)*.05,
           'Inconsistent bulk slot evidence')
-  row.update(usb=data, inference_executed=True, first_deadline_met=not data['first_missed'],
-             steady_deadlines_met=data['misses'] == data['skipped'] == 0)
+  # The existing overrun counters record work past a slot. Ending exactly
+  # at the next release still fails the stricter sub-50 ms FE criterion.
+  row.update(usb=data, inference_executed=True, first_deadline_met=first['total_ns'] < 50_000_000,
+             steady_deadlines_met=data['misses'] == data['skipped'] == 0 and worst['total_ns'] < 50_000_000)
 
 
 def home_opening_rows(windows):

@@ -1237,6 +1237,63 @@ def test_full_camera_hash_aborts_within_a_plane(small_spec, monkeypatch, expire)
     assert report.get('img_hash_offset_ns') == (None if expire <= 3 else fe.PERIOD_NS)
 
 
+@pytest.mark.parametrize('camera', ['big_img', 'img'])
+@pytest.mark.parametrize('delay,consumed', [(50_000_000, 0), (49_999_999, 64), (30_000_000, 768), (0, 768), (-1, 0)])
+def test_header_delay_does_not_hide_late_input_or_read_next_plane(small_spec, monkeypatch, camera, delay, consumed):
+  from dataclasses import replace
+  from openpilot.tools.jetson import engine_experiments
+  shape = (1, 12, 128, 256)
+  spec = replace(small_spec, input_shapes=dict(small_spec.input_shapes, img=shape, big_img=shape))
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  saved = bench._capture(spec, 1, _zero)
+  now, calls = 1, 0  # A one-tick rollback is still a valid clock reading.
+  header, sha256 = fe._tensor_header, fe.hashlib.sha256
+  parts = []
+
+  def pause(name, shape):
+    nonlocal now
+    if name == camera:
+      now += delay
+    return header(name, shape)
+
+  def digest(*args):
+    original = sha256(*args)
+    def update(part):
+      nonlocal now
+      if isinstance(part, memoryview):
+        parts.append(part.nbytes)
+        if now >= 50_000_000:
+          now += part.nbytes
+      original.update(part)
+    return SimpleNamespace(update=update, hexdigest=original.hexdigest)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal now, calls
+    before_launch.before_reset()
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    calls += 1
+    now += 1_000_000
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe, '_tensor_header', pause)
+  monkeypatch.setattr(fe, 'hashlib', SimpleNamespace(sha256=digest))
+  report = bench.paced_continuous(spec, saved, run, plan_sha256='1' * 64, deadline_ns=960 * 10**9)
+  assert report['continuous_checks_passed'] is (consumed == 768)
+  if consumed == 768:
+    assert calls == 1 and sum(parts) == 2 * 768 * 1024
+    assert parts[0 if camera == 'big_img' else 3] == (64 if delay else 256) * 1024
+    assert report['max_work_ns'] == delay + 1_000_000
+  else:
+    assert calls == 0 and report['timing_failure_frame'] == 1
+    size = ((768 if camera == 'img' else 0) + consumed) * 1024
+    assert sum(parts) == report.get('camera_hashed_bytes', 0) == size
+    assert report['hash_offset_ns'] == delay + consumed * 1024
+
+
 @pytest.mark.parametrize('fault', ['counter_only', 'no_reset', 'no_sync', 'skipped', 'duplicate', 'miscount'])
 def test_counter_cannot_replace_paced_gpu_evidence(small_spec, monkeypatch, fault):
   from openpilot.tools.jetson import engine_experiments

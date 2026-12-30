@@ -895,6 +895,41 @@ def _install_quad_buffer(renderer, rl):
     triangle(points[0], points[2], points[3], tint)
 
   renderer._draw_quad = quad
+  _install_label_buffer(renderer, rl, draw)
+
+
+def _install_label_buffer(renderer, rl, draw):
+  # Carrot draws stroked labels with the raw DrawTextEx entry point. Use
+  # the same by-value call for plain labels on this one renderer only.
+  plain = getattr(type(renderer), '_draw_text', None)
+  raw = getattr(renderer, '_raw_draw_text_ex', None)
+  if (not getattr(renderer, '_raw_stroked_text_enabled', False) or not callable(raw)
+      or raw is not getattr(rl.rl, 'DrawTextEx', None) or '_draw_text' in vars(renderer)
+      or getattr(plain, '__globals__', None) is not draw.__globals__
+      or plain.__code__.co_filename != draw.__code__.co_filename):
+    return
+  import weakref
+  owner = weakref.ref(renderer)
+  position = rl.ffi.new('struct Vector2 *')
+  rl_color = draw.__globals__['rl_color']
+
+  def label(text, x, y, size, color, anchor='left'):
+    if not text:
+      return
+    obj = owner()
+    if not obj._raw_stroked_text_enabled or obj._raw_draw_text_ex is not raw:
+      return plain(obj, text, x, y, size, color, anchor)
+    font = obj._font_for_text(text)
+    spacing = max(1., size * .02)
+    width, height = obj._measure_text(text, size, spacing, font)
+    if anchor in ('center', 'right'):
+      x = x - (width * .5 if anchor == 'center' else width)
+    if anchor in ('left', 'center', 'right'):
+      y = y - height * .5
+    position.x, position.y = x, y
+    raw(font, text.encode('utf-8'), position[0], size, spacing, rl_color(color))
+
+  renderer._draw_text = label
 
 
 def _prepare_draws(renderer, rl):

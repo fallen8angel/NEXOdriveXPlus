@@ -63,6 +63,14 @@ def prepare():
   return hook.prepare_before_bind(disconnected_bench=True, exclusive_owner=True)
 
 
+def test_prebind_rejects_duplicate_adb_before_publication(gadget):
+  g = gadget
+  (g.config / 'second-adb').symlink_to(g.g1 / 'functions' / 'ffs.adb')
+  with pytest.raises(RuntimeError):
+    prepare()
+  assert g.calls == [] and not g.function.exists() and not g.link.is_symlink()
+
+
 def test_owner_prepares_before_bind_and_only_releases_offline(gadget):
   g = gadget
   owner = prepare()

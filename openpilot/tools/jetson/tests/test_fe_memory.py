@@ -657,3 +657,20 @@ def test_allocation_low_is_saved_even_after_recovery(tmp_path, monkeypatch, reco
   record = json.loads(path.read_text())
   assert record['host_memavailable_min_bytes'] == low
   assert record.get('incomplete', False) is not recovered
+
+
+def test_missing_allocation_read_survives_healthy_periodic_samples(tmp_path, monkeypatch):
+  import json
+  from openpilot.tools.jetson import trt_observation
+
+  path = tmp_path / 'load-memory.json'
+  monkeypatch.setattr(experiments, '_host_memory', lambda: {'MemAvailable_bytes': 3 << 30})
+  monkeypatch.setattr(experiments, 'fe_host_memory', dict)
+  with experiments.build_memory(path) as stats:
+    assert experiments._sampled_minimum(stats, 1) == 3 << 30
+    with pytest.raises(MemoryError, match='2 GiB'):
+      trt_observation._reserve_fe_load(0, stats)
+  record = json.loads(path.read_text())
+  assert record['host_memavailable_min_bytes'] == 3 << 30
+  assert record['incomplete'] is True
+  assert experiments._sampled_minimum(record, 2) is None

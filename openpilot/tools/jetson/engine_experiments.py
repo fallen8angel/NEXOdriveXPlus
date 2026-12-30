@@ -407,7 +407,7 @@ def build_memory(path=None):
       sample()
 
 
-def _sampled_minimum(stats, required, *, current=None):
+def _sampled_minimum(stats, required, *, current=...):
   if isinstance(stats, _BuildSamples):
     # Do not admit a build on a healthy *previous* value while a parser
     # sample is still in flight. Never wait for the diagnostic file write.
@@ -415,6 +415,10 @@ def _sampled_minimum(stats, required, *, current=None):
       stats['incomplete'] = True
       return None
     try:
+      # Omitted reads are pure queries. A requested allocation check
+      # returning no valid measurement must survive a healthy final read.
+      if current is not ... and (type(current) is not int or not 0 <= current <= 16 << 30):
+        stats['incomplete'] = True
       minimum = _validated_minimum(stats, required)
       # Allocation checks can observe short dips missed by both boundary
       # samples. Preserve the reading without increasing the sampler count
