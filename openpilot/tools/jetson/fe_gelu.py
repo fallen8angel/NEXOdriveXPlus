@@ -238,6 +238,12 @@ def record(report, group, actual, expected):
     row.update(first_difference=row['frames'], first_index=int(mask.argmax()))
 
 
+@lru_cache(maxsize=1)
+def _image_lut_bytes():
+  import numpy as np
+  return np.arange(256, dtype=np.uint8).astype(np.float16).tobytes()
+
+
 def _convert_image(value, dest):
   """Use the pinned Jetlink LUT one FE plane at a time for both candidate paths."""
   import numpy as np
@@ -248,7 +254,8 @@ def _convert_image(value, dest):
   # A truncated LUT would silently remap camera bytes under either clip or
   # wrap. With the full uint8 domain every index is in range, so we can
   # use NumPy's faster wrap loop without changing a single index.
-  if not isinstance(_U8_TO_F16_BITS, np.ndarray) or _U8_TO_F16_BITS.dtype != np.uint16 or _U8_TO_F16_BITS.shape != (256,):
+  if (type(_U8_TO_F16_BITS) is not np.ndarray or _U8_TO_F16_BITS.dtype != np.uint16 or _U8_TO_F16_BITS.shape != (256,)
+      or _U8_TO_F16_BITS.tobytes() != _image_lut_bytes()):
     raise ValueError('Unexpected FE camera conversion table')
   src, bits = value.reshape(-1), dest.reshape(-1).view(np.uint16)
   # np.take expands UINT8 indices to intp even with out=. Bound the
@@ -303,7 +310,7 @@ def recurrent_stimuli(spec, frames):
     del image  # Neither side of the generator needs the previous camera pair during the next draw.
 
 
-def recurrent_buffers(spec, *, original):
+def recurrent_buffers(spec, *, original, image_cast=None):
   """One set per history. Keep the raw image rings independent of the candidate FP16 conversion."""
   import numpy as np
   from jetlink.queues import PolicyQueues, RingQueue
@@ -314,15 +321,24 @@ def recurrent_buffers(spec, *, original):
     queue.img_q = RingQueue(spec.img_buf_shape, np.uint8)
     queue.big_img_q = RingQueue(spec.img_buf_shape, np.uint8)
   else:
+    convert = _convert_image if image_cast is None else image_cast
+
     class ImageRing(RingQueue):
+      after_push = None
+
       def push(self, value):
-        dest = _convert_image(value, self.buf[self.head])
+        dest = self.buf[self.head]
+        convert(value, dest)
         # Already FP16 in the next slot. Keep Jetlink's head advancement,
         # gather order, reset and non-image queues unchanged.
         super().push(dest)
+        if self.after_push is not None:
+          self.after_push(self.boundary)
 
     queue.img_q = ImageRing(spec.img_buf_shape, np.float16)
     queue.big_img_q = ImageRing(spec.img_buf_shape, np.float16)
+    queue.img_q.boundary = 'img_queue_offset_ns'
+    queue.big_img_q.boundary = 'big_img_queue_offset_ns'
   dest = {name: np.empty(shape, np.uint8 if original and name in ('img', 'big_img') else np.float16)
           for name, shape in spec.input_shapes.items()}
   return queue, dest
@@ -898,7 +914,8 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
 PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
-                       'send_offset_ns', 'queue_start_offset_ns', 'hash_start_offset_ns', 'hash_offset_ns',
+                       'send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
+                       'hash_start_offset_ns', 'hash_offset_ns',
                        'reset_offset_ns', 'launch_offset_ns', 'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
 
 
@@ -1023,7 +1040,7 @@ def _slot_waiter(clock, sleep):
   return until
 
 
-def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetlink):
+def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetlink, image_cast=None):
   """Share the slot clock, engine checks and output comparison across independent history protocols."""
   import numpy as np
 
@@ -1047,7 +1064,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   link = None
   if jetlink:
     from openpilot.tools.jetson.fe_jetlink import Replay
-    link = Replay(spec)
+    link = Replay(spec) if image_cast is None else Replay(spec, image_cast=image_cast)
 
   def step(feeds, wanted, data, *, stimulus=None):
     nonlocal previous, count, requests, resets, wait_offset
@@ -1096,12 +1113,11 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
 
     def checkpoint(key):
       stamp = tick()
-      if not request_times and key == 'send_offset_ns':
-        previous_stamp = dispatched
-      elif key == 'queue_start_offset_ns' and tuple(request_times) == ('send_offset_ns',):
-        previous_stamp = slot + request_times['send_offset_ns']
-      else:
+      keys = ('send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns')
+      index = len(request_times)
+      if index >= len(keys) or key != keys[index]:
         raise ValueError('Unexpected FE Jetlink request timing')
+      previous_stamp = slot + request_times[keys[index-1]] if index else dispatched
       request_times[key] = stamp - slot
       if not previous_stamp <= stamp < deadline:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
@@ -1113,9 +1129,9 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       # Jetlink validates and queues the request before reaching this point.
       # Do not pay for hashing either camera if the request itself expired.
       hash_start = tick() if stimulus is not None else dispatched
-      if stimulus is not None and 'queue_start_offset_ns' not in request_times:
+      if stimulus is not None and 'big_img_queue_offset_ns' not in request_times:
         raise ValueError('Missing FE Jetlink request timing')
-      if not slot + request_times.get('queue_start_offset_ns', dispatched - slot) <= hash_start < deadline:
+      if not slot + request_times.get('big_img_queue_offset_ns', dispatched - slot) <= hash_start < deadline:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                       dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot)
         raise Finished

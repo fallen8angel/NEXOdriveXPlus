@@ -5,7 +5,7 @@ additions retain SPAS12, local timestamp translation, side/reverse cameras and
 the original crop/size settings. No adapters are installed in vehicle processes.
 """
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -100,6 +100,23 @@ def _snapshot_retry_budget(now):
   return .12 if until is None else max(0., min(.12, until - now))
 
 
+class _ExpiredPortrait(Exception):
+  """Skip a private upload that can only be replaced by a waiting picture."""
+
+
+@contextmanager
+def _guard_portrait(renderer, context, deadline):
+  with ExitStack() as stack:
+    renderer._fe_portrait_deadline = deadline
+    try:
+      frame = stack.enter_context(context)
+    except _ExpiredPortrait as expired:
+      frame = (None, *expired.args)
+    finally:
+      del renderer._fe_portrait_deadline
+    yield frame
+
+
 def guarded_capture(capture, source_for_frame=None, startup=None):
   last_mode, last_source, last_gap = None, {}, None
   remaining_profiles = 2
@@ -109,6 +126,10 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
     started = time.monotonic()
     source = read_snapshot() if source_for_frame is None else source_for_frame()
     context = capture(*args, **kwargs)
+    if (source_for_frame is not None and args and kwargs.get('portrait_upload') is True
+        and getattr(getattr(args[0], '_get_portrait_upload_target', None), '_fe_guard', False) is True):
+      deadline = started if source is None else min(started, source['updated']) + HUD_INPUT_LEASE_S
+      context = _guard_portrait(args[0], context, deadline)
     if remaining_profiles and args and _STARTUP.get('ready'):
       remaining_profiles -= 1
       renderer = args[0]
@@ -123,7 +144,7 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
       # Check the input used to start this capture, not a newer snapshot that
       # may have arrived while a slow render was in progress.
       remaining = source['updated'] + .5 - now if source is not None else None
-      source_fresh = remaining is not None and 0 < remaining <= .5
+      source_fresh = frame[0] is not None and remaining is not None and 0 < remaining <= .5
       current = None
       if source_fresh:
         # The Comma producer can survive a receiver reconnect. Its session
@@ -902,8 +923,22 @@ def _open_hidden(open_renderer, renderer, rl, kwargs):
 def portrait_target(get_target, rl):
   """The private USB rotation pass only draws a 2D quad. Keep depth on the 3D scene."""
   def load(renderer, width=None, height=None):
-    if (renderer._portrait_upload_target is not None or (renderer.width, renderer.height) != (1920, 480)
-        or width not in (462, 464) or height != 1920):
+    supported = (renderer.width, renderer.height) == (1920, 480) and width in (462, 464) and height == 1920
+    # The scene, texture flush and web mirror have already run. Skip only
+    # the private rotation and readback if this capture cannot be shown.
+    deadline = getattr(renderer, '_fe_portrait_deadline', None)
+    if supported and deadline is not None and time.monotonic() >= deadline and rl.rl.rlGetActiveFramebuffer() == 0:
+      # Still synchronise the scene FBO. Skipping readback entirely can
+      # defer the accumulated draw work to the next live vehicle frame.
+      rl.begin_texture_mode(renderer._capture_target)
+      try:
+        pixel = rl.rl.rlReadScreenPixels(1, 1)
+        if pixel:
+          rl.rl.MemFree(pixel)
+          raise _ExpiredPortrait(width, height)
+      finally:
+        rl.end_texture_mode()
+    if renderer._portrait_upload_target is not None or not supported:
       return get_target(renderer, width, height)
     lib = rl.rl
     frame = texture = 0
@@ -930,6 +965,14 @@ def portrait_target(get_target, rl):
       if frame:
         lib.rlUnloadFramebuffer(frame)
     return get_target(renderer, width, height)
+  try:
+    import hashlib
+    from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA
+    load._fe_guard = (os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') == '1'
+                      and all(callable(getattr(rl.rl, name, None)) for name in ('rlReadScreenPixels', 'MemFree', 'rlGetActiveFramebuffer'))
+                      and hashlib.sha256(Path(get_target.__code__.co_filename).read_bytes()).hexdigest() == FE_RENDERER_SHA)
+  except (OSError, AttributeError, TypeError, ImportError):
+    load._fe_guard = False
   return load
 
 

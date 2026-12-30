@@ -137,7 +137,7 @@ def _load_fe_plan(runtime, path, expected, on_fe_load=None, *, reserve_map=False
       # Hashing reads every page before the first post-hash checkpoint.
       # Budget a cold mapping, including the last partial page, on Orin.
       pages = (before.st_size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
-      _reserve_fe_load(pages * mmap.PAGESIZE)
+      _reserve_fe_load(pages * mmap.PAGESIZE, getattr(on_fe_load, 'fe_load_samples', None))
       verify_metadata()
     with mmap.mmap(source.fileno(), before.st_size, access=mmap.ACCESS_READ) as view:
       verify(view)
@@ -154,16 +154,22 @@ def _load_fe_plan(runtime, path, expected, on_fe_load=None, *, reserve_map=False
     return engine
 
 
-def _reserve_fe_load(pending):
+def _reserve_fe_load(pending, samples=None):
   """Orin shares RAM. Count the remaining device and pinned-host allocations separately."""
-  from openpilot.tools.jetson.engine_experiments import fe_host_memory
+  from openpilot.tools.jetson.engine_experiments import _sampled_minimum, fe_host_memory
   from openpilot.tools.jetson.nexo_n16_candidate_supervisor import RUNTIME_FLOOR
   free = fe_host_memory().get('MemAvailable_bytes')
   if type(free) is not int or not RUNTIME_FLOOR + pending <= free <= 16 << 30:
     raise MemoryError('FE load would exhaust the 2 GiB reserve or available RAM is unknown')
+  if samples is not None:
+    # Only the current reading pays for pending allocations. A historical
+    # low-water mark need only preserve the existing runtime floor.
+    minimum = _sampled_minimum(samples, 1)
+    if minimum is None or minimum < RUNTIME_FLOOR:
+      raise MemoryError('FE sampled load reserve below 2 GiB or unknown')
 
 
-def _fe_load_layout(native, trt, spec):
+def _fe_load_layout(native, trt, spec, samples=None):
   """Use the independently checked Jetlink ModelSpec before allocating a context or buffers."""
   from openpilot.tools.jetson.nexo_n16_candidate_strong_precision import check_scalar_storage
   shapes = {**spec.input_shapes, **spec.output_shapes}
@@ -189,7 +195,7 @@ def _fe_load_layout(native, trt, spec):
   buffers = sum(2 * math.prod(shape) * 2 for shape in layout.values())  # FP16, two copies
   # One pinned host mask for the recurrent H2D audit. No device allocation.
   buffers += 2 * math.prod(layout['features_buffer'])
-  _reserve_fe_load(context + buffers)
+  _reserve_fe_load(context + buffers, samples)
   return layout, buffers
 
 
@@ -263,7 +269,8 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           self.engine = self.runtime.deserialize_cuda_engine(source.read())
       if self.engine is None:
         raise RuntimeError(f'failed to deserialize engine {plan_path}')
-      layout, pending = (None, 0) if fe_spec is None else _fe_load_layout(self.engine, trt, fe_spec)
+      samples = getattr(on_fe_load, 'fe_load_samples', None) if fe_spec is not None else None
+      layout, pending = (None, 0) if fe_spec is None else _fe_load_layout(self.engine, trt, fe_spec, samples)
       self.context = self.engine.create_execution_context()
       if self.context is None:
         raise RuntimeError('failed to create TensorRT execution context')
@@ -271,7 +278,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         on_fe_load('context')
       if fe_spec is not None:
         from openpilot.tools.jetson.nexo_n16_candidate_strong_precision import check_dense_strides
-        _reserve_fe_load(pending)
+        _reserve_fe_load(pending, samples)
         # Abort before the first CUDA buffer allocation if the context needs
         # padded storage. Keep the independent post-registration audit too.
         for name, shape in layout.items():
@@ -280,9 +287,9 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           check_dense_strides(self.context, name, shape)
       self.graph_exec, self.stream = None, None
       self._fe_reset_ptr = self.fe_reset_mask = None
-      self._allocate(layout, pending)
+      self._allocate(layout, pending, samples)
 
-    def _allocate(self, layout, pending):
+    def _allocate(self, layout, pending, samples):
       # On Orin, cudaMalloc and cudaHostAlloc share one unified virtual
       # address space. Separate allocations must not alias across kinds.
       cleanup = self._cleanup
@@ -297,7 +304,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         dtype = np.dtype(np.float16 if fe_spec is not None else vendor.TRT_TO_NP[self.engine.get_tensor_dtype(name)])
         size = int(np.prod(shape)) * dtype.itemsize
         if fe_spec is not None:
-          _reserve_fe_load(pending)
+          _reserve_fe_load(pending, samples)
           pending -= size
         device_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.free, fe_ranges=ranges)(cuda.malloc, size)
         if fe_spec is not None:
@@ -308,7 +315,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           if (isinstance(registered, bool) or not isinstance(registered, (int, np.integer))
               or int(registered) != device_ptr):
             raise RuntimeError(f'failed to bind TensorRT tensor {name}')
-          _reserve_fe_load(pending)
+          _reserve_fe_load(pending, samples)
           pending -= size
         host_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.host_free, fe_ranges=ranges)(cuda.host_alloc, size)
         self.bindings[name] = vendor.Binding(name, shape, dtype, size, int(device_ptr), int(host_ptr),
@@ -321,7 +328,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         features = self.inputs['features_buffer']
         if pending != features.nbytes:
           raise ValueError('Unexpected FE reset mask size')
-        _reserve_fe_load(pending)
+        _reserve_fe_load(pending, samples)
         address = int(_reserve_release(cleanup, self.cleanup_errors, cuda.host_free, fe_ranges=ranges)(cuda.host_alloc, pending))
         self._fe_reset_ptr = address
         self.fe_reset_mask = vendor._np_from_ptr(address, features.shape, np.uint16)

@@ -131,7 +131,16 @@ def _capture(spec, frames, run):
   return _Reference(rows, _binding(spec, frames, rows))
 
 
-def paced_continuous(spec, reference, run, *, plan_sha256, deadline_ns, sleep=time.sleep, observe=None):
+def _trial_cast(enabled):
+  if enabled is False:
+    return None
+  if enabled is not True:
+    raise ValueError('Invalid FE image cast option')
+  from openpilot.tools.nexo_usb.fe_input_cast import native_u8_to_f16
+  return native_u8_to_f16()
+
+
+def paced_continuous(spec, reference, run, *, plan_sha256, deadline_ns, sleep=time.sleep, observe=None, native_cast=False):
   """Diagnostic only. The caller owns the supervised runner, plan and absolute watchdog deadline.
 
   Reuse the pinned runner's sentinel uploads and six input readbacks. No device
@@ -166,8 +175,9 @@ def paced_continuous(spec, reference, run, *, plan_sha256, deadline_ns, sleep=ti
       del image
       state[12:] = output[0, spec.output_slices['hidden_state']]
 
-  result, output_hash = fe._paced_frames(spec, run, uninterrupted, frames, clock=clock, sleep=sleep, observe=observe, jetlink=True)
-  result.update(gpu_verified=False, driving_approved=False, synthetic=True, paced_remaining_ns=budget['paced_remaining_ns'])
+  result, output_hash = fe._paced_frames(spec, run, uninterrupted, frames, clock=clock, sleep=sleep, observe=observe,
+                                         jetlink=True, image_cast=_trial_cast(native_cast))
+  result.update(gpu_verified=False, driving_approved=False, synthetic=True, native_cast=native_cast, paced_remaining_ns=budget['paced_remaining_ns'])
   if output_hash is not None:
     result['continuous_sha256'] = hashlib.sha256(b'FE-continuous-v1' + reference.binding +
                                                bytes.fromhex(plan_sha256 + output_hash)).hexdigest()
@@ -299,7 +309,7 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
   return result
 
 
-def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, on_slow=None):
+def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, on_slow=None, native_cast=False):
   """Build the reference locally. Never accept a cache, another machine's outputs or a GPU verdict."""
   from openpilot.tools.jetson.fe_jetlink import Replay
   from openpilot.tools.jetson.fe_ort import VERSION
@@ -310,12 +320,14 @@ def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, o
 
   def play(reference):
     with closing(CPUReference(candidate, threads=1, bounded_memory=True)) as test:
+      link = Replay(spec) if cast is None else Replay(spec, image_cast=cast)
       return compare(spec, None, reference, fe.checked_cpu_runner(test, {'img', 'big_img'}, VERSION), frames,
-                     progress, link=Replay(spec), on_slow=on_slow)
+                     progress, link=link, on_slow=on_slow)
 
   _contract(spec, frames)
   check_models()
   start = time.monotonic_ns()
+  cast = _trial_cast(native_cast)
   with closing(CPUReference(source, threads=1, bounded_memory=True)) as ref:
     # Do not hold the runner (and its session) across the serial handoff.
     if separate:
@@ -329,7 +341,7 @@ def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, o
     report.update(reference_prepare_s=(prepared - start) / 1e9, reference_payload_bytes=sum(map(len, saved.rows)))
   report['cpu_total_s'] = (time.monotonic_ns() - start) / 1e9
   check_models()
-  report.update(machine=platform.machine(), ort_version=VERSION, source_sha256=MODEL_SHA, candidate_sha256=fe.CANDIDATE)
+  report.update(native_cast=native_cast, machine=platform.machine(), ort_version=VERSION, source_sha256=MODEL_SHA, candidate_sha256=fe.CANDIDATE)
   return report
 
 
@@ -337,6 +349,7 @@ def main():
   import argparse
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--separate', action='store_true', help='Close the original CPU session before loading the candidate')
+  parser.add_argument('--native-cast', action='store_true', help='Test the pinned Jetlink C camera conversion on Linux')
   args = parser.parse_args()
   if platform.machine() != 'x86_64':
     raise RuntimeError('Workstation CPU test only')
@@ -357,7 +370,8 @@ def main():
     def slow_pair(row):
       print(json.dumps(dict(slow_pair_ns=row)))
 
-    report = run_cpu(source, Path(trial['onnx']), spec, fe.PACED_FRAMES, separate=args.separate, progress=progress, on_slow=slow_pair)
+    report = run_cpu(source, Path(trial['onnx']), spec, fe.PACED_FRAMES, separate=args.separate, progress=progress, on_slow=slow_pair,
+                     native_cast=args.native_cast)
     print(json.dumps(report, allow_nan=False), flush=True)
     return 0 if report['bit_exact'] and report['within_pair_budget'] else 1
 

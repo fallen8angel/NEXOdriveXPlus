@@ -598,7 +598,7 @@ def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
 
 @pytest.mark.parametrize('fault', ['none', 'hidden', 'readback', 'history', 'restart', 'damaged', 'last', 'early', 'watchdog',
                                    'mutate', 'swap_counter', 'request_time', 'exhausted', 'just_in_time', 'masked_hidden', 'masked_tail',
-                                   'queue_image', 'queue_control', 'queue_feedback'])
+                                   'queue_image', 'queue_control', 'queue_feedback', 'native', 'native_bit', 'native_setup'])
 def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
   # One full-length run. Shorten fault injection only, without changing the per-frame period.
@@ -668,6 +668,27 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
       now += 48_000_000 - int(fault == 'just_in_time')
 
     monkeypatch.setattr(fe, 'recurrent_stimuli', delayed_end)
+  native = fault.startswith('native')
+  if native:
+    import sys
+    from openpilot.tools.nexo_usb import fe_input_cast
+    if sys.platform != 'linux' or not Path('/usr/bin/cc').is_file():
+      pytest.skip('Linux compiler needed for optional camera experiment')
+    build = fe_input_cast.native_u8_to_f16
+
+    def load():
+      nonlocal now
+      convert = build()
+      if fault == 'native_setup':
+        now += 1  # The original watch budget exactly covered all slots.
+      def cast(source, dest):
+        convert(source, dest)
+        if fault == 'native_bit' and calls == 148:
+          dest.view(np.uint16).flat[-1] ^= 1
+      return cast
+
+    monkeypatch.setattr(fe_input_cast, 'native_u8_to_f16', load)
+
   record, exchange = fe.record, fe_jetlink.Replay.exchange
 
   def check(*args):
@@ -693,7 +714,7 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
   monkeypatch.setattr(fe_jetlink.Replay, 'exchange', request)
   def play():
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait,
-                                  deadline_ns=frames * fe.PERIOD_NS - int(fault == 'watchdog'))
+                                  deadline_ns=frames * fe.PERIOD_NS - int(fault == 'watchdog'), native_cast=native)
 
   if fault.startswith('queue_'):
     from jetlink.queues import PolicyQueues
@@ -720,7 +741,8 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
       play()
     assert calls == masked[0]
     return
-  errors = {'mutate': ('read-only', 148), 'swap_counter': ('readback', 149),
+  errors = {'native_bit': ('input history', 148), 'native_setup': ('watchdog', 0),
+            'mutate': ('read-only', 148), 'swap_counter': ('readback', 149),
             'damaged': ('reference', 0), 'history': ('packed state', 148), 'readback': ('readback', 149),
             'restart': ('history', 149), 'watchdog': ('watchdog', 0)}
   if fault in errors:
@@ -731,11 +753,14 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     return
   result = play()
   assert seen == frames
-  assert result['continuous_checks_passed'] is (fault in ('none', 'just_in_time'))
+  assert result['native_cast'] is native
+  assert result['continuous_checks_passed'] is (fault in ('none', 'just_in_time', 'native'))
   assert result['gpu_verified'] is result['driving_approved'] is result['physical_hud_verified'] is False
   assert not fe.paced_passed(result, require_jetlink=True)
   assert result['jetlink_resets'] == 1 and calls == result['io_readbacks'] == result['jetlink_frames']
-  if fault == 'none':
+  if native:
+    assert calls == frames and result['outputs']['different_values'] == 0
+  elif fault == 'none':
     assert calls == 9001 and result['outputs']['elements'] == 23186576 and len(result['continuous_sha256']) == 64
     assert now == 450_002_000_000 and result['max_work_ns'] == 2_000_000
   elif fault == 'hidden':
@@ -1016,3 +1041,42 @@ def test_input_hash_reuses_only_the_header():
     assert current == digest.hexdigest()
     fingerprints.add(current)
   assert len(fingerprints) == 4
+
+
+@pytest.mark.parametrize('boundary,delay', [(89, 50_000_000), (90, 50_000_000), (89, -1), (90, -1)])
+def test_stop_at_camera_queue_boundary(small_spec, monkeypatch, boundary, delay):
+  from openpilot.tools.jetson import engine_experiments
+  frames = 47
+  monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
+  now = calls = planes = 0
+  saved = bench._capture(small_spec, frames, _zero)
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  convert = fe._convert_image
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def cast(value, dest):
+    nonlocal planes, now
+    planes += 1
+    if planes == boundary:
+      now += delay
+    return convert(value, dest)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal calls, now
+    before_launch()
+    calls += 1
+    now += 2_000_000
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(fe, '_convert_image', cast)
+  result = bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
+  assert result['continuous_checks_passed'] is False
+  assert result['timing_failure_frame'] == 45 and result['late'] == 1
+  assert calls == result['io_readbacks'] == result['jetlink_frames'] == 44
+  assert planes == boundary and 'hash_start_offset_ns' not in result
+  assert result['img_queue_offset_ns' if boundary == 89 else 'big_img_queue_offset_ns'] == delay

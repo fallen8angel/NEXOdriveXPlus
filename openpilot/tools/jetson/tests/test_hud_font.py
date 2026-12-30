@@ -420,3 +420,64 @@ def test_depth_free_portrait_rotation_is_private_and_reversible(fault):
   else:
     assert target == 'native' and renderer._portrait_upload_target is None
   assert cleanup == {'texture': [3], 'incomplete': [4, 3], 'filter': [4, 3]}.get(fault, [])
+
+
+@pytest.mark.parametrize('fault', ['ok', 'self', 'neighbor', 'order', 'crop', 'short', 'pbo', 'code', 'gl_error', 'count'])
+def test_hangul_blocks_verify_every_rectangle_and_pixel_before_restoring(monkeypatch, fault):
+  # Nine on the first row exercise the eight-glyph boundary and a partial
+  # block. The last glyph belongs to a different row on the same texture.
+  monkeypatch.setattr(atlas, 'HANGUL_START', 0)
+  monkeypatch.setattr(atlas, 'HANGUL_COUNT', 10)
+  monkeypatch.setattr(atlas, 'WIDTH', 128)
+  pixels = np.zeros((84, 128), np.uint8)
+  rects = np.zeros(10, dtype=[(k, np.float32) for k in ('x', 'y', 'width', 'height')]).view(np.recarray)
+
+  class Rectangles:
+    def __getitem__(self, index):
+      return rects[index]
+
+    def __add__(self, index):
+      return rects[index:]
+
+  glyphs = []
+  for i in range(10):
+    x, y = 4 + i % 9 * 12, 4 + i // 9 * 40
+    rects[i] = (x, y, 4, 2)
+    pixels[y:y+2, x:x+4] = i+1
+    glyphs.append(NS(value=atlas.HANGUL_FIRST+i, image=NS(width=4, height=2)))
+  font = NS(glyphs=glyphs, recs=Rectangles(), texture=NS(id=9, width=128, height=2048), glyphCount=10)
+  ffi = NS(buffer=lambda data, size: memoryview(data).cast('B')[:size], sizeof=lambda _: rects.itemsize)
+  checks = atlas._MaskBlocks(ffi)
+  checks.record(font, 0, 9, pixels[4:44])
+  checks.record(font, 9, 10, pixels[44:84])
+  assert list(checks.starts) == [0, 8, 9] and len(checks.hashes) == 3*32
+  calls = []
+
+  def read(texture, level, x, y, z, width, height, depth, channel, fmt, n, data):
+    calls.append(x)
+    assert y in (4, 44) and height == 40 and n == width*height and not width % 8
+    if fault != 'short':
+      ct.memmove(data, pixels[y:y+height, x:x+width].tobytes(), n)
+
+  def state(k, ptr):
+    ptr._obj.value = int(fault == 'pbo' and k == 0x88ED)
+
+  gl = NS(glGetTextureSubImage=read, glGetIntegerv=state, glGetError=lambda: int(fault == 'gl_error' and bool(calls)))
+  renderer = NS(_fe_mask_store=(gl, 9, checks))
+  if fault in ('self', 'neighbor'):
+    pixels[4, 28 if fault == 'self' else 4] ^= 1
+  elif fault == 'order':
+    rects[[3, 4]] = rects[[4, 3]]
+  elif fault == 'crop':
+    rects[2].x += 1
+  elif fault == 'code':
+    glyphs[2].value += 1
+  elif fault == 'count':
+    font.glyphCount += 1
+  if fault == 'ok':
+    for i in range(10):
+      assert atlas._read_mask(renderer, font, i) == bytes([i+1])*8
+    assert len(calls) == 10
+  else:
+    assert atlas._read_mask(renderer, font, 2) is None
+    assert len(calls) == int(fault not in ('code', 'count', 'pbo'))

@@ -422,3 +422,81 @@ def test_boot_trace_and_renderer_at_ram_sample(monkeypatch, tmp_path, pause, age
                                                          available=True, age_s=1.)), .1)
   assert info['crossing'] == (31., row['jetson_mono_s'], 6800*1024, 6552*1024)
   assert bool(info['gaps']) is (age is not None and age < 2)
+
+
+@pytest.mark.parametrize('width', [462, 464])
+@pytest.mark.parametrize('flip', [True, False])
+@pytest.mark.parametrize('age,case', [(None, 'missing'), (.5, 'expired'), (.499, 'draw'), (.497, 'live'),
+                                      (.499, 'foreign'), (.499, 'busy'), (.499, 'no_pixel'), (.499, 'resize'),
+                                      (.497, 'readback'), (.497, 'session'), (.499, 'error'), (.499, 'disabled')])
+def test_expired_scene_avoids_only_private_rotation(monkeypatch, tmp_path, width, flip, age, case):
+  import hashlib
+  from pathlib import Path
+  from openpilot.tools.jetson import hud_font
+
+  clock = [10.]
+  source = [None if age is None else dict(updated=10. - age, session='a', hud_ncm_session='b')]
+  calls = []
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  monkeypatch.setattr(hud, 'RENDER_TIMING', {})
+  monkeypatch.setattr(hud, '_STARTUP', {})
+  monkeypatch.setattr(hud, 'time', NS(monotonic=lambda: clock[0]))
+  def current(**kw):
+    calls.append('check')
+    return dict(source[0], hud_ncm_session='c') if case == 'session' else source[0]
+  monkeypatch.setattr(hud, 'read_snapshot', current)
+  monkeypatch.setattr(hud, '_scene_snapshot', None)
+  monkeypatch.setattr(hud, 'HUD_TRACE', NS(input=lambda *args, **kw: None))
+  monkeypatch.setattr(hud, 'waiting_frame', lambda w, h, portrait, mirror, offline: (w, h, portrait, mirror, offline))
+  monkeypatch.setattr(hud, 'read_fresh', lambda *_: dict(state='retrying'))
+
+  monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '0' if case == 'disabled' else '1')
+  if case != 'foreign':
+    monkeypatch.setattr(hud_font, 'FE_RENDERER_SHA', hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+  def pixel(w, h):
+    if case == 'error':
+      raise RuntimeError('sync failed')
+    return None if case == 'no_pixel' else (w, h)
+  rl = NS(begin_texture_mode=calls.append, end_texture_mode=lambda: calls.append('end'),
+          rl=NS(rlReadScreenPixels=pixel, MemFree=calls.append, rlGetActiveFramebuffer=lambda: int(case == 'busy')))
+
+  class Renderer:
+    width, height = 1920, 480
+    _capture_target = 'capture'
+    _portrait_upload_target = object()
+    _get_portrait_upload_target = hud.portrait_target(lambda *_: calls.append('rotate'), rl)
+
+  @contextmanager
+  def capture(renderer, **kw):
+    calls.append('scene')
+    clock[0] += .002
+    renderer._get_portrait_upload_target(kw['output_width'], kw['output_height'])
+    calls.append('readback')
+    if case == 'readback':
+      clock[0] += .002
+    yield b'vehicle', width, 1920
+
+  renderer = Renderer()
+  render = hud.guarded_capture(capture, lambda: source[0], NS(cancel=lambda: calls.append('cancel')))
+  if case == 'resize':
+    renderer.width = 1280
+  options = dict(portrait_upload=True, flip_x=flip, output_width=width, output_height=1920)
+  if case == 'error':
+    with pytest.raises(RuntimeError, match='sync failed'), render(renderer, **options):
+      pass
+    assert not hasattr(renderer, '_fe_portrait_deadline')
+    assert calls == ['scene', 'capture', 'end']
+    return
+  for valid in (case == 'live', True):
+    with render(renderer, **options) as frame:
+      assert frame == (b'vehicle' if valid else (width, 1920, True, flip, True), width, 1920)
+      if not valid and case in ('missing', 'expired', 'draw'):
+        assert calls == ['scene', 'capture', (1, 1), 'end', 'cancel']
+      else:
+        sync = ['capture', 'end'] if not valid and case == 'no_pixel' else []
+        checks = ['check'] if valid or case == 'session' else []
+        assert calls == ['scene', *sync, 'rotate', 'readback', *checks, 'cancel']
+      assert hud.RENDER_TIMING['display_mode'] == ('vehicle' if valid else 'waiting_data')
+    assert not hasattr(renderer, '_fe_portrait_deadline')
+    calls.clear()
+    source[0] = dict(updated=clock[0], session='a', hud_ncm_session='c')

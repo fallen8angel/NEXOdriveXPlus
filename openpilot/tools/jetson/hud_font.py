@@ -3,9 +3,12 @@
 Keep raylib's original glyphs, metrics, pixel coordinates and padding. The
 private renderer can reconstruct white/alpha CPU glyphs from their masks.
 """
+from array import array
+from bisect import bisect_right
 from collections import OrderedDict
 import ctypes as ct
 import hashlib
+import os
 from pathlib import Path
 import re
 import time
@@ -202,6 +205,57 @@ def _packed_layout(font, rl):
   return True
 
 
+class _MaskBlocks:
+  """One SHA-256 per short span of the pinned atlas, including padding and rectangle order."""
+  GROUP = 8
+
+  def __init__(self, ffi):
+    self.ffi = ffi
+    self.starts = array('H')
+    self.hashes = bytearray()
+
+  def _region(self, font, first, end):
+    # Bind all original rectangles, including order and exact crop, to the
+    # same SHA-256 as the pixels. _packed_layout has pinned the entire table.
+    left, right = font.recs[first], font.recs[end-1]
+    x, y = int(left.x), int(left.y)
+    width = (int(right.x + right.width) - x + 7) & ~7
+    rects = self.ffi.buffer(font.recs + first, (end-first)*self.ffi.sizeof('Rectangle'))
+    return x, y, width, hashlib.sha256(rects)
+
+  def record(self, font, first, end, alpha):
+    for start in range(first, end, self.GROUP):
+      x, _, width, digest = self._region(font, start, min(start + self.GROUP, end))
+      digest.update(alpha[:, x:x+width].tobytes())
+      self.starts.append(start)
+      self.hashes.extend(digest.digest())
+
+  def read(self, gl, texture, font, index, x, y, w, h):
+    n = bisect_right(self.starts, index) - 1
+    if (n < 0 or not HANGUL_START <= index < font.glyphCount == HANGUL_START + HANGUL_COUNT
+        or font.glyphs[index].value != HANGUL_FIRST + index - HANGUL_START):
+      return None
+    first = self.starts[n]
+    end = self.starts[n+1] if n+1 < len(self.starts) else font.glyphCount
+    if not first <= index < end <= min(font.glyphCount, first + self.GROUP):
+      return None
+    left, top, width, digest = self._region(font, first, end)
+    if (not 0 < width <= self.GROUP*72 or not 0 <= left <= x <= x+w <= left+width <= WIDTH
+        or not 0 <= y == top <= HEIGHT//2 - GLYPH_ROWS or (w, h) != (font.recs[index].width, font.recs[index].height)):
+      return None
+    # One readback even on a cache miss. Never mix rows, or allow a
+    # corrupted adjacent glyph to supply the requested CPU image.
+    buf = bytearray(width*GLYPH_ROWS)
+    gl.glGetTextureSubImage(texture, 0, left, y, 0, width, GLYPH_ROWS, 1, RED, UBYTE, len(buf), ct.addressof(ct.c_ubyte.from_buffer(buf)))
+    if gl.glGetError():
+      return None
+    digest.update(buf)
+    if digest.digest() != self.hashes[n*32:n*32+32]:
+      return None
+    at = x-left
+    return b''.join(buf[pos:pos+w] for pos in range(at, at+width*h, width))
+
+
 def _read_mask(renderer, font, index):
   """Restore one original R8 mask from the verified atlas on the render thread."""
   gl, texture, hashes = renderer._fe_mask_store
@@ -214,6 +268,8 @@ def _read_mask(renderer, font, index):
     return None
   if any(_integer(gl.glGetIntegerv, key) for key in PIXEL_STATE) or gl.glGetError():
     return None
+  if index >= HANGUL_START and isinstance(hashes, _MaskBlocks):
+    return hashes.read(gl, texture, font, index, x, y, w, h)
   buf = ct.create_string_buffer(stride*h)
   gl.glGetTextureSubImage(texture, 0, x, y, 0, stride, h, 1, RED, UBYTE, len(buf), buf)
   if gl.glGetError():
@@ -422,7 +478,8 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
         if checksums is not None and i >= HANGUL_START:
           if not w*h or glyph.value != HANGUL_FIRST + i - HANGUL_START:
             return False
-          checksums.extend(hashlib.sha256(ffi.buffer(glyph.image.data, w*h)).digest())
+          if not isinstance(checksums, _MaskBlocks):
+            checksums.extend(hashlib.sha256(ffi.buffer(glyph.image.data, w*h)).digest())
         elif extra is not None and i < HANGUL_START and w*h and i and glyph.value != ord('?'):
           # Mixed Korean labels use this same atlas for Latin, Jamo, and punctuation.
           # Keep both raylib fallback glyphs (index zero and '?') resident.
@@ -450,9 +507,13 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
         glyph.image = lib.ImageFromImage(atlas[0], rect)
         if (glyph.image.width, glyph.image.height, glyph.image.format) != (w, h, fmt) or (w*h and not glyph.image.data):
           return False
-      started = time.monotonic()
       if y + rows == HEIGHT//2:
         alpha[rows-3:rows, -3:] = 255
+      if isinstance(checksums, _MaskBlocks) and i > max(first, HANGUL_START):
+        if rows != GLYPH_ROWS:
+          return False
+        checksums.record(font, max(first, HANGUL_START), i, alpha)
+      started = time.monotonic()
       gl.glTextureSubImage2D(texture, 0, 0, y, WIDTH, rows, RED, UBYTE, alpha.ctypes.data)
       gl.glGetTextureSubImage(texture, 0, 0, y, 0, WIDTH, rows, 1, RED, UBYTE, rows*WIDTH, check.ctypes.data)
       if gl.glGetError() or not np.array_equal(check[:rows], alpha[:rows]):
@@ -544,15 +605,21 @@ def direct(renderer, rl, size):
     else:
       masks = all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
                   for name in ('_create_stroked_text_texture', '_world_label_texture'))
-      checksums = bytearray() if masks else None
+      if masks:
+        grouped = os.environ.get('NEXO_PANEL_OWNER') == '1' and os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') == '1'
+        checksums = _MaskBlocks(ffi) if grouped else bytearray()
       extra = {} if masks else None
       elapsed = _from_packed(gl, font[0], rl, checksums=checksums, extra=extra)
     if elapsed is None:
       return None
     result = font[0], elapsed
     if checksums is not None:
+      if isinstance(checksums, _MaskBlocks):
+        checksums.hashes = bytes(checksums.hashes)
+      else:
+        checksums = bytes(checksums)
       renderer._fe_extra_masks = extra
-      renderer._fe_mask_store = (gl, result[0].texture.id, bytes(checksums))
+      renderer._fe_mask_store = (gl, result[0].texture.id, checksums)
       renderer._fe_hangul = result[0]
       renderer._fe_recent_masks = OrderedDict()
     renderer._owns_korean_font = True

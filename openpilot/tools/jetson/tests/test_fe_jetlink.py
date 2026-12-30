@@ -1,6 +1,7 @@
 """Real Jetlink framing + session + queues. No hardware, socket, service or engine installation."""
 from dataclasses import replace
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -24,10 +25,19 @@ def vendor():
     yield fe_jetlink, spec_from_onnx(str(Path(__file__).resolve().parents[4] / prepare_engine.MODEL), frame_skip=4)
 
 
+@pytest.fixture(scope='module')
+def converter():
+  from openpilot.tools.nexo_usb.fe_input_cast import native_u8_to_f16
+  if sys.platform != 'linux' or not Path('/usr/bin/cc').is_file():
+    pytest.skip('Linux compiler needed for optional camera experiment')
+  return native_u8_to_f16()
+
+
 @pytest.mark.parametrize('native', [False, True])
-def test_same_six_inputs_and_returned_bits_across_resets(vendor, native):
+@pytest.mark.parametrize('cast', [False, True])
+def test_same_six_inputs_and_returned_bits_across_resets(vendor, native, cast, request):
   module, spec = vendor
-  link = module.Replay(spec)
+  link = module.Replay(spec, image_cast=request.getfixturevalue('converter') if cast else None)
   if native:
     from openpilot.selfdrive.modeld.jetlink.client import JetlinkClient
     from openpilot.selfdrive.modeld.jetlink.spec import ModelSpec
@@ -263,7 +273,7 @@ def test_request_must_use_the_checked_range_even_with_identical_pixels(vendor, s
     module._check_input_bytes(data, memoryview(data)[start + shift:start + shift + size], image, state)
 
 
-@pytest.mark.parametrize('fault', ['short', 'shape', 'dtype', 'none'])
+@pytest.mark.parametrize('fault', ['short', 'shape', 'dtype', 'corrupt', 'none'])
 def test_camera_conversion_complete_lookup_domain(vendor, monkeypatch, fault):
   from jetlink import queues
   table = queues._U8_TO_F16_BITS
@@ -276,6 +286,8 @@ def test_camera_conversion_complete_lookup_domain(vendor, monkeypatch, fault):
     assert out.tobytes() == pixels.astype(np.float16).tobytes()
     return
   invalid = {'short': table[:-1], 'shape': table.reshape(16, 16), 'dtype': table.view(np.float16)}
+  invalid['corrupt'] = table.copy()
+  invalid['corrupt'][255] ^= 1
   monkeypatch.setattr(queues, '_U8_TO_F16_BITS', invalid[fault])
   with pytest.raises(ValueError, match='camera conversion table'):
     fe._convert_image(pixels, out)
@@ -334,3 +346,28 @@ def test_loop_publishes_only_one_complete_request(vendor, monkeypatch):
   with pytest.raises(module.LinkError):
     stream._write([memoryview(b'head'), memoryview(bytes(len(rx.buf)))])
   assert not rx.available
+
+
+def test_trial_cast_validates_layout_before_writing(converter):
+  src = np.arange(256, dtype=np.uint8)
+  dest = np.full(256, np.nan, dtype=np.float16)
+  unaligned = np.empty(513, np.uint8)[1:].view(np.float16)
+  readonly = dest.view()
+  readonly.flags.writeable = False
+  for a, b in ((src, dest.reshape(16, 16)), (src.view(np.int8), dest), (src, dest.view(np.int16)),
+               (src[::-1], dest), (src, dest[::-1]), (src, unaligned), (src, readonly),
+               (dest.view(np.uint8)[:256], dest), (src.tolist(), dest)):
+    with pytest.raises(ValueError, match='input buffers'):
+      converter(a, b)
+  assert np.isnan(dest).all()
+  assert converter(src, dest) is dest
+  assert dest.tobytes() == src.astype(np.float16).tobytes()
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux only')
+def test_trial_cast_rejects_unpinned_source(monkeypatch):
+  from openpilot.tools.nexo_usb import fe_input_cast
+  monkeypatch.setattr(fe_input_cast, 'SOURCE_SHA256', '0' * 64)
+  monkeypatch.setattr(fe_input_cast.subprocess, 'run', lambda *a, **kw: pytest.fail('Unexpected compilation'))
+  with pytest.raises(ValueError, match='cast source'):
+    fe_input_cast.native_u8_to_f16()

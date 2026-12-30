@@ -325,7 +325,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
 @pytest.mark.parametrize('key,value', [
   ('jetlink_frames', None), ('jetlink_frames', 8512), ('jetlink_frames', 8513.), ('jetlink_frames', 9001),
   ('jetlink_resets', None), ('jetlink_resets', 60), ('jetlink_resets', 61.),
-  ('send_offset_ns', 1), ('queue_start_offset_ns', 1),
+  ('send_offset_ns', 1), ('queue_start_offset_ns', 1), ('img_queue_offset_ns', 1), ('big_img_queue_offset_ns', 1),
   ('hash_start_offset_ns', 1), ('finished_offset_ns', 1), ('hash_offset_ns', 0), ('reset_offset_ns', 0), ('launch_offset_ns', 1), ('returned_offset_ns', 1),
   ('timing_failure_frame', 1), ('ready_offset_ns', -123), ('wait_offset_ns', -1), ('dispatch_offset_ns', 0), ('end_offset_ns', 1),
   ('max_gap_ns', None), ('max_gap_ns', True), ('max_gap_ns', 0), ('max_gap_ns', 100_000_000),
@@ -350,6 +350,7 @@ def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
 
 
 @pytest.mark.parametrize('boundary', ['wait_offset_ns', 'dispatch_offset_ns', 'send_offset_ns', 'queue_start_offset_ns',
+                                      'img_queue_offset_ns', 'big_img_queue_offset_ns',
                                       'hash_start_offset_ns', 'reset_offset_ns', 'launch_offset_ns', 'finished_offset_ns'])
 def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, boundary):
   fields = {'timing_failure_frame': 114, 'ready_offset_ns': -900, boundary: 50_000_000}

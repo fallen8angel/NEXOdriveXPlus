@@ -642,6 +642,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         minimum = _sampled_minimum(load_stats, 1)
         if minimum is None or minimum < 2 << 30:
           raise MemoryError('FE load-entry reserve below 2 GiB or unknown')
+        # Keep the same sampler visible between named checkpoints. A recovered
+        # synchronous read must not restart allocation after a recorded breach.
+        guard_load.fe_load_samples = load_stats
         engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'], on_fe_load=guard_load)
         row['postload_available_bytes'] = fe_host_memory().get('MemAvailable_bytes')
       minimum = fe_load_minimum(row)

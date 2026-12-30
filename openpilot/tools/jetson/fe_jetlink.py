@@ -77,10 +77,11 @@ def _check_input_bytes(buf, payload, image, state):
 class Replay:
   """Only dispatch INFER_REQ. Leave input hashes, launch deadline and device readbacks in the FE runner."""
 
-  def __init__(self, spec):
+  def __init__(self, spec, *, image_cast=None):
     if spec.sha256 != MODEL_SHA or spec.frame_skip != 4 or spec.output_nelem != 2576:
       raise ValueError('Unexpected FE Jetlink spec')
-    queues, self.inputs = recurrent_buffers(spec, original=False)
+    queues, self.inputs = recurrent_buffers(spec, original=False, image_cast=image_cast)
+    self._cameras = queues.img_q, queues.big_img_q
     self.engine = SimpleNamespace(last_gpu_us=0, run=None)  # Slot timing comes from the FE runner.
     loaded = Loaded(spec.sha256, spec, self.engine, queues, self.inputs)
     host = SimpleNamespace(lock=threading.Lock(), loaded=loaded, telemetry=NoTelemetry(), frame_stats=FrameStats(maxlen=1))
@@ -140,6 +141,8 @@ class Replay:
       if checkpoint is not None:
         # A late request must not advance the policy history or reset it.
         checkpoint('queue_start_offset_ns')
+        for camera in self._cameras:
+          camera.after_push = checkpoint
       self.session.handle(request)
       wire = self.client.infer_end(seq)
       gpu_us, queue_us, total_us = self.client.last_timings
@@ -158,4 +161,6 @@ class Replay:
       self.client.dead = True  # Never resume a partly advanced history.
       raise
     finally:
+      for camera in self._cameras:
+        camera.after_push = None
       self.engine.run = self._call = self._expected_wire = None

@@ -202,6 +202,7 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 
 @pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'low_output', 'reset_alloc',
+                                    'sampled_stream', 'sampled_device', 'sampled_host', 'sampled_mask', 'sampled_lost', 'sampled_exact',
                                     'stream_null', 'stream_default', 'stream_legacy', 'stream_thread', 'stream_negative',
                                     'stream_overflow', 'stream_float', 'stream_text', 'stream_wrapped', 'stream_wrapped_default', 'stream_abort',
                                     'context_units', 'stream_duplicate', 'pinned_units', 'mask_duplicate',
@@ -351,7 +352,41 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     monkeypatch.setattr('openpilot.tools.jetson.engine_experiments._host_memory',
                         lambda: dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=available()))
   checked = trt_observation.engine_class(r.vendor, fe_spec=spec)
-  if fault == 'stream_abort':
+  if fault.startswith('sampled_'):
+    # Synchronous reads have recovered. Only the separate sampler saw pressure.
+    from openpilot.tools.jetson.engine_experiments import _BuildSamples
+    samples = _BuildSamples()
+    samples.update(samples=1, host_memavailable_min_bytes=3 << 30)
+    def observe(step):
+      if step == 'context':
+        samples.update(samples=2, host_memavailable_min_bytes=floor)
+    observe.fe_load_samples = samples
+    where, occurrence = {'sampled_stream': ('stream_create', 1), 'sampled_device': ('malloc', 1),
+                         'sampled_host': ('host_alloc', 1), 'sampled_mask': ('host_alloc', 7),
+                         'sampled_lost': ('malloc', 1), 'sampled_exact': ('host_alloc', 7)}[fault]
+    original = getattr(r.vendor.cudart, where)
+    def inject(*args):
+      value = original(*args)
+      if r.events.count(where) == occurrence:
+        if fault == 'sampled_lost':
+          samples['incomplete'] = True
+        elif fault != 'sampled_exact':
+          samples.update(samples=3, host_memavailable_min_bytes=floor - 1024)
+      return value
+    monkeypatch.setattr(r.vendor.cudart, where, inject)
+    if fault == 'sampled_exact':
+      engine = checked(r.plan, expected_plan_sha256=plan, on_fe_load=observe)
+      engine.close()
+      assert r.events.count('host_alloc') == 8 and r.events.count('malloc') == 7
+    else:
+      with pytest.raises(MemoryError, match='2 GiB'):
+        checked(r.plan, expected_plan_sha256=plan, on_fe_load=observe)
+      expected = {'stream_create': (0, 0), 'malloc': (1, 0), 'host_alloc': (occurrence, occurrence)}[where]
+      assert (r.events.count('malloc'), r.events.count('host_alloc')) == expected
+    assert r.events.count('malloc') == r.events.count('free')
+    assert r.events.count('host_alloc') == r.events.count('host_free')
+    assert r.events.count('stream_destroy') == 1
+  elif fault == 'stream_abort':
     with pytest.raises(KeyboardInterrupt):
       checked(r.plan, expected_plan_sha256=plan)
     assert r.events == ['context', 'stream_create', 'stream_destroy']
