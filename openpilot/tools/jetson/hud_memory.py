@@ -153,11 +153,13 @@ def boot_crossing(rows, now, *, pair=None):
     if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(r, dict) for r in pair):
       return None
     rows = pair
+  # Match fe_check.history_summary for the 5 s monitor. A failed legacy
+  # poll can leave a 10 s gap without an explicit missing row.
   for a, b in pairwise(rows):
     start, stop = a.get('jetson_mono_s'), b.get('jetson_mono_s')
     before, after = a.get('memavailable_kb'), b.get('memavailable_kb')
     if (type(start) in (int, float) and type(stop) in (int, float) and 0 <= start < stop <= min(90, end)
-        and stop-start <= (.75 if pair is not None else 10)
+        and stop-start <= (.75 if pair is not None else 7.5)
         and type(before) is int and type(after) is int and 0 < after < 6656*1024 <= before <= 16 << 20):
       return [start, stop, before, after]
   return None

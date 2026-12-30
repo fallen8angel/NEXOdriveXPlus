@@ -113,8 +113,10 @@ def test_service_sampling_deadline(monkeypatch, start, delay, valid):
   monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: start + delay))
   monkeypatch.setattr(history, 'service_counters', lambda: {'hud_anon_kb': 500})
   monkeypatch.setattr(history, 'boot_processes', lambda: calls.append(1) or {'hud_renderer_pid': 15})
-  fields = history._service_fields(dict(sample_monotonic=start, memory={'shmem_kb': 56}))
-  assert bool(calls) is (start < 90)
+  perf = dict(sample_monotonic=start, memory={'shmem_kb': 56})
+  fields = history.compact(dict(performance=perf), unix_now=1000)
+  fields.update(history._service_fields(perf))
+  assert bool(calls) is valid
   assert ('hud_renderer_pid' in fields) is valid
   assert (fields['hud_anon_kb'], fields['shmem_kb']) == (500, 56)
 

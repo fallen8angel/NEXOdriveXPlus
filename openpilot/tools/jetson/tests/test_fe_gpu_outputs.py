@@ -302,7 +302,7 @@ def hide_tail(host, device):
 @pytest.mark.parametrize('fault', ['valid', 'missing', 'tail', 'hidden', 'detached', 'device', 'device_tail', 'device_hidden', 'skipped_device_byte',
                                    'new_graph', 'stream', 'binding', 'ptr', 'input', 'context', 'registration', 'input_bit',
                                    'missing_h2d', 'missing_d2h', 'device_input_bit', 'partial_d2h', 'late_address',
-                                   'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot', 'collapsed_output'])
+                                   'lost_output_byte', 'audit_output_byte', 'changed_after_snapshot', 'collapsed_output', 'drift'])
 @pytest.mark.parametrize('stage', ['first', 'raw', 'repeat'])
 def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault):
   # A stale zero is bit-identical to the expected value. Check the final repeat
@@ -402,7 +402,22 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
 
     monkeypatch.setattr(fe, 'gpu_snapshot', late_write)
   monkeypatch.setattr(fe, '_sequence', sequence)
-  if fault == 'skipped_device_byte':
+  if fault == 'drift':
+    # Change the queue between the synchronized calls on frame 148.
+    # Upload and readback agree with the new bits, and all predictions match.
+    record = fe.record
+    stop = {'first': 441, 'raw': 442, 'repeat': 443}[stage]
+
+    def change_after_comparison(*args):
+      record(*args)
+      if len(calls) == stop:
+        source[0, -1] = -0.
+
+    monkeypatch.setattr(fe, 'record', change_after_comparison)
+    with pytest.raises(ValueError, match='input history'):
+      fe.gpu_check({}, engine, baseline=baseline)
+    assert len(calls) == stop
+  elif fault == 'skipped_device_byte':
     report = fe.gpu_check({}, engine, baseline=baseline)
     group = {'first': 'recurrent', 'raw': 'raw_vs_replay', 'repeat': 'repeat_vs_replay'}[stage]
     assert not report['bit_exact'] and report[group]['different_values'] == 1

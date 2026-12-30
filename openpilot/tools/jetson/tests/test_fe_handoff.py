@@ -276,6 +276,7 @@ def test_timing_is_independent_of_bit_parity(change, capsys):
     assert report['build_diagnosis'] == 'memory_allocation_failed' and report['failed_phase'] == 'building'
   assert 'private/path' not in str(report)
   report.update(model_verified=True, display_only=True, reverse_offroad=True, missing=[], ram_mib=6800, required_mib=6656,
+                memory_samples=3, stable_samples=3, entry_min_mib=6656, entry_available_bytes=[6656 << 20]*3,
                 min_ram_mib=2200, free_mib=4096, required_free_mib=4096, phase='complete', driving_approved=False,
                 production_cache_published=False)
   if change == 'passed':

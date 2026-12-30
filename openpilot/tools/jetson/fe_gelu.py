@@ -245,9 +245,11 @@ def _convert_image(value, dest):
       or not value.flags.c_contiguous or not dest.flags.c_contiguous):
     raise ValueError('Unexpected FE camera plane layout')
   src, bits = value.reshape(-1), dest.reshape(-1).view(np.uint16)
-  # np.take expands UINT8 indices to intp even with out=.
-  for start in range(0, src.size, 32768):
-    np.take(_U8_TO_F16_BITS, src[start:start+32768], out=bits[start:start+32768], mode='clip')
+  # np.take expands UINT8 indices to intp even with out=. Bound the
+  # temporary index array to 128 KiB on both arm64 and x86-64.
+  block = 16384
+  for start in range(0, src.size, block):
+    np.take(_U8_TO_F16_BITS, src[start:start+block], out=bits[start:start+block], mode='clip')
   return dest
 
 
@@ -485,8 +487,8 @@ def compare(baseline, run, *, audit=None, timings=None, jetlink=False):
         hash_start = time.perf_counter_ns()
       inputs.append(_input_hash(prepared))
       checked = time.perf_counter_ns()
-      if link is not None and inputs[-1] != frames[len(durations)]:
-        raise ValueError('FE Jetlink input history changed')
+      if (link is not None or timings is not None) and inputs[-1] != frames[len(durations)]:
+        raise ValueError('FE replay input history changed')
       values = run(prepared)
       backend_end = time.perf_counter_ns()
       return values
@@ -826,6 +828,7 @@ def _readback_delta(readbacks, before, calls):
 def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
   import numpy as np
   run = replay if replay is not None else pinned_replay(engine)[0]
+  wanted = tuple(_verified_frames(baseline[2])) if baseline is not None else None
   timings = []
   readbacks = _readback_counter(run)
   if readbacks is None:
@@ -859,6 +862,10 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
       raise ValueError('GPU replay mode changed')
     expected = baseline[3][len(timings) - 1][1] if baseline is not None else None
     for group, raw in (('raw_vs_replay', True), ('repeat_vs_replay', False)):
+      # The queue remains writable between calls. A changed source and
+      # its device readback may agree even when the CPU input differed.
+      if wanted is not None and _input_hash(feeds) != wanted[len(timings) - 1]:
+        raise ValueError(f'FE GPU input history changed before {group}')
       record(report, group, audited(feeds, raw=raw, expected=expected), actual)
 
   report = compare(baseline, measured, audit=audit, timings=timings, jetlink=jetlink)

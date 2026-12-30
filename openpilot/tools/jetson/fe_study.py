@@ -459,23 +459,27 @@ class _GpuHistory:
 
 
 def supervise(root, release, config, cache, lock, supervisor, *, paced=False, sidecar=False):
+  from openpilot.tools.jetson.engine_experiments import _host_memory
   # Same fork-before-refresh ordering as the existing level5 watchdog.
   require(len(os.listdir('/proc/self/task')) == 1 and 'tensorrt' not in sys.modules, 'SUPERVISOR_NOT_CLEAN')
   port = reverse()
   sampled = time.monotonic()
+  def check_deadline():
+    if time.monotonic_ns() >= deadline_ns:
+      raise TimeoutError('FE watchdog deadline reached')
   def refresh():
     if lease.thread is None:
-      return time.monotonic() - sampled < 2.
+      check_deadline()
+      return 0 <= time.monotonic() - sampled < 2.
     return reverse(port) == port
   lease = supervisor.GuardLease(refresh)
   observer = _GpuHistory() if paced else None
   def check():
-    if time.monotonic_ns() >= deadline_ns:
-      raise TimeoutError('FE watchdog deadline reached')
+    check_deadline()
     if not still_current(root, release, config, lock):
       return False
     if child.pid is None:
-      return time.monotonic() - sampled < 2.
+      return refresh()
     if lease.thread is None:
       lease.start()
       if observer is not None:
@@ -485,7 +489,28 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
           observer.failures += 1
     return lease.allowed()
   def disk():
-    return shutil.disk_usage(cache).free >= supervisor.DISK_FLOOR
+    return shutil.disk_usage(cache).free >= (supervisor.DISK_MIN if child.pid is None else supervisor.DISK_FLOOR)
+  entry_samples = []
+  def read_ram():
+    # One strict /proc/meminfo parser for admission, pre-fork and runtime.
+    # A duplicate or an unknown unit cannot be used as evidence of reserve.
+    sample = _host_memory()
+    available, total = sample.get('MemAvailable_bytes'), sample.get('MemTotal_bytes')
+    require(type(available) is int and type(total) is int and 0 < available <= total <= 16 << 30, 'RAM_RESERVE')
+    return sample
+  def read_entry():
+    # Never retry in run mode. Admission is a fresh window under this
+    # lock, not the high-water mark of an earlier parked inspection.
+    sample = read_ram()
+    require(sample['MemAvailable_bytes'] >= supervisor.START_MIN, 'RAM_RESERVE')
+    entry_samples.append(sample['MemAvailable_bytes'])
+    return sample
+  def monitored_available():
+    value = read_ram()['MemAvailable_bytes']
+    if child.pid is None:
+      # A slow final read must not allow a fork with an expired Offroad check.
+      require(disk() and check(), 'WATCHDOG_LOST')
+    return value
   with tempfile.TemporaryDirectory(prefix='nexo-fe-private-', dir=cache) as scratch:
     stage = Path(scratch)
     # Preparation, both replays and teardown share one deadline. Never restart the clock at the build.
@@ -493,7 +518,14 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
     deadline_ns = started_ns + WATCHDOG_S * 10**9
     child = multiprocessing.get_context('fork').Process(target=worker, args=(os.getpid(), release, stage, paced, sidecar, deadline_ns))
     try:
-      stats = supervisor.supervise(child, check, supervisor.available, disk, MODEL_SHA, fe_gelu.TRIAL, timeout=WATCHDOG_S)
+      # Keep the final independent supervisor read immediately before fork.
+      # No lease thread, CUDA initialization or new watchdog budget here.
+      entry = supervisor.wait_for_headroom(refresh, lambda: still_current(root, release, config, lock), disk,
+                                           read=read_entry, clock=time.monotonic, sleep=time.sleep)
+      require(entry['status'] == 'entry_headroom_observed', entry['status'])
+      require(entry['samples'] == entry['longest_stable_samples'] == len(entry_samples) == supervisor.WARM_STABLE_SAMPLES == 3,
+              'RAM_RESERVE')
+      stats = supervisor.supervise(child, check, monitored_available, disk, MODEL_SHA, fe_gelu.TRIAL, timeout=WATCHDOG_S)
       require(check() and stats.get('guard_passed') is True, 'WATCHDOG_LOST')
       if observer is not None:
         observer.completed = True
@@ -516,7 +548,9 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
       if not result['ort_sidecar_loaded'] and 'cpu_replay' not in record:
         result['reason'] = 'ORT_OR_CPU_PREPARATION'
       require(not result['synthetic_passed'] or result['ort_sidecar_loaded'], 'ORT_LOAD_UNVERIFIED')
-    result['min_ram_mib'] = stats['minimum_available_bytes'] >> 20
+    result.update(min_ram_mib=stats['minimum_available_bytes'] >> 20, memory_samples=entry['samples'],
+                  stable_samples=entry['longest_stable_samples'], entry_available_bytes=entry_samples,
+                  entry_min_mib=min(entry_samples) >> 20)
   # The final link/runtime checks and removal of the temporary engine
   # happen after the last child health poll. Never report a late success.
   closed_ns = time.monotonic_ns()

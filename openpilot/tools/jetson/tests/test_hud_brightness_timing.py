@@ -257,7 +257,7 @@ def test_explicit_disable_cancels_brightness_and_panel_writes(stream, monkeypatc
   assert not stream.writes and stream.panel.brightness == 80
 
 
-@pytest.mark.parametrize('ready,expired', [(10.039, False), (10.04, True), (10.06, True)])
+@pytest.mark.parametrize('ready,expired', [(10.037, False), (10.039, True), (10.04, True), (10.06, True)])
 def test_packetization_cannot_extend_a_queued_picture_lease(stream, monkeypatch, ready, expired):
   pipe = stream.pipe
   packetize, send = pipe._packetize_h264_for_usb, pipe._send_h264_chunk
@@ -269,8 +269,8 @@ def test_packetization_cannot_extend_a_queued_picture_lease(stream, monkeypatch,
     return packetize(raw, size)
 
   def transmit(raw, *args, **kwargs):
-    sent.append(raw)
     send(raw, *args, **kwargs)
+    sent.append(raw)
     if len(sent) == 1:
       # Never switch to a different picture in the middle of an access unit.
       stream.clock[0] += .01
@@ -294,8 +294,10 @@ def test_packetization_cannot_extend_a_queued_picture_lease(stream, monkeypatch,
   assert report['encoder_expired_count'] == int(expired)
   if expired:
     event, = [e for e in report['events'] if e['kind'] == 'encoder_expired']
-    assert event['at_mono'] == ready and event['wait_ms'] == 32.
-    assert event['lease_remaining_s'] == pytest.approx(10.04 - ready)
+    # With only 1 ms left the existing 2 ms IN drain consumes the lease.
+    expired_at = 10.041 if ready == 10.039 else ready
+    assert event['at_mono'] == expired_at and event['wait_ms'] == 32.
+    assert event['lease_remaining_s'] == pytest.approx(10.04 - expired_at)
 
 
 @pytest.mark.parametrize('callback', ['_write_dump', '_record_h264_unit'])
@@ -312,7 +314,7 @@ def test_optional_diagnostics_do_not_delay_the_first_chunk_or_the_completed_writ
   assert report['panel_gap_count'] == 0 and report['vehicle_writes'] == 2
 
 
-@pytest.mark.parametrize('ready', [10.039, 10.04, 10.06])
+@pytest.mark.parametrize('ready', [10.037, 10.039, 10.04, 10.06])
 def test_first_chunk_snapshot_check_cannot_extend_lease(stream, monkeypatch, ready):
   # Reading the current enable flag can be preempted after packetization.
   # Check before the first vehicle byte, never switch frames mid-picture.
@@ -331,14 +333,14 @@ def test_first_chunk_snapshot_check_cannot_extend_lease(stream, monkeypatch, rea
   stream.clock[0] = 10.032
   stream.pipe._hud_access_unit(b'vehicle')
   stream.pipe._hud_access_unit(b'updated')
-  expired = ready >= 10.04
+  expired = ready >= 10.039
   assert units == [b'neutral' if expired else b'vehicle', b'updated']
   assert len(stream.writes) == 4 and len(reads) == 4 + int(expired)
   state = stream.trace.snapshot()
   assert (state['encoder_expired_count'], state['vehicle_writes']) == (int(expired), 2 - int(expired))
   if expired:
     event, = [e for e in state['events'] if e['kind'] == 'encoder_expired']
-    assert event['at_mono'] == ready and event['wait_ms'] == 32.
+    assert event['at_mono'] == (10.041 if ready == 10.039 else ready) and event['wait_ms'] == 32.
 
 
 @pytest.mark.parametrize('disable_read', [1, 2])
@@ -369,3 +371,46 @@ def test_disable_during_first_chunk_dispatch_cancels_before_writing(stream, monk
   with pytest.raises(SystemExit):
     stream.pipe._hud_access_unit(b'vehicle')
   assert not stream.writes
+
+
+@pytest.mark.parametrize('ack', [False, True])
+@pytest.mark.parametrize('ready', [10.039, 10.04, 10.06])
+def test_first_usb_write_rechecks_lease_after_locked_preparation(stream, monkeypatch, ack, ready):
+  # The USB lock, IN drain and header assembly all precede the first OUT.
+  panel = stream.panel
+  built, written, dumped = [], [], []
+  build = panel._build_h264_chunk_payload
+  write = panel._ep_out.write
+
+  def prepare(chunk, **kwargs):
+    payload = build(chunk, **kwargs)
+    built.append(chunk)
+    if len(built) == 1:
+      stream.clock[0] = ready
+    return payload
+
+  def transfer(payload, timeout):
+    written.append(payload[16:])
+    # Expiry after the first OUT must never splice two pictures together.
+    stream.clock[0] += .01
+    return write(payload, timeout)
+
+  monkeypatch.setattr(panel, '_build_h264_chunk_payload', prepare)
+  monkeypatch.setattr(panel._ep_out, 'write', transfer)
+  if ack:
+    monkeypatch.setattr(panel._ep_in, 'read', lambda *_: b'ack')
+    monkeypatch.setattr(stream.pipe, '_send_h264_chunk', lambda chunk, *a, **kw: panel.send_h264_chunk(chunk))
+  monkeypatch.setattr(stream.pipe, '_write_dump', dumped.append)
+  stream.submit(10.04)
+  stream.submit(10.5)
+  stream.clock[0] = 10.032
+  stream.pipe._hud_access_unit(b'vehicle')
+  stream.pipe._hud_access_unit(b'updated')
+  expired = ready >= 10.04
+  first = b'neutral' if expired else b'vehicle'
+  assert written == [first[:4], first[4:], b'upda', b'ted']
+  assert dumped == [first, b'updated']
+  report = stream.trace.snapshot()
+  assert report['encoder_expired_count'] == int(expired)
+  assert report['completed_writes'] == 2 and report['vehicle_writes'] == 2 - int(expired)
+  assert not panel._sending_picture

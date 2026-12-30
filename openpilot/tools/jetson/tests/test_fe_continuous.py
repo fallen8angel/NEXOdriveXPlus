@@ -110,7 +110,7 @@ def test_fe_queue_limits_temporary_indices_and_preserves_the_native_ring(monkeyp
   raw = np.arange(np.prod(spec.warped_shape), dtype=np.uint8).reshape(spec.warped_shape)
   state = np.zeros(spec.packed_nelem, np.float32)
   queue.step_into(raw, state, dest)
-  assert sum(indices) == raw.size and max(indices) <= 32768
+  assert sum(indices) == raw.size and max(indices) <= 16384
   for channel, ring in zip(raw, (queue.img_q, queue.big_img_q), strict=True):
     assert isinstance(ring, queues.RingQueue) and ring.head == 1
     assert ring.buf[0].tobytes() == channel.astype(np.float16).tobytes()
@@ -146,7 +146,7 @@ def test_static_candidate_uses_bounded_lut_for_every_image_byte(monkeypatch):
   monkeypatch.setattr(fe, 'recurrent_buffers', reached)
   with pytest.raises(Recurrent):
     fe._sequence({'inputs': inputs}, None, check, original=False)
-  assert len(cases) == 8 and sum(chunks) == 8 * 2 * 65537 and max(chunks) <= 32768
+  assert len(cases) == 8 and sum(chunks) == 8 * 2 * 65537 and max(chunks) <= 16384
 
 
 @pytest.mark.parametrize('jetlink', [False, True])

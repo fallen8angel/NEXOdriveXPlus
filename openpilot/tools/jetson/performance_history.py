@@ -126,19 +126,15 @@ def _service_fields(performance):
   # Run only in the existing background sampler, never on the display path.
   # Reject slow collections rather than pairing service charges from a later interval.
   stamp = performance.get('sample_monotonic')
-  if type(stamp) not in (int, float):
+  if type(stamp) not in (int, float) or not -.001 <= time.monotonic() - stamp <= .25:
     return {}
   counters = _optional_charges(service_counters)
-  if 0 <= stamp <= 90:
+  if 0 <= stamp <= 90 and -.001 <= time.monotonic() - stamp <= .025:
     roles = _optional_charges(boot_processes)
     if -.001 <= time.monotonic() - stamp <= .025:
       counters.update(roles)
   if not -.001 <= time.monotonic() - stamp <= .25:
     return {}
-  for key in ('anonpages_kb', 'shmem_kb', 'sunreclaim_kb'):
-    value = (performance.get('memory') or {}).get(key)
-    if type(value) is int and 0 <= value <= 16 << 20:
-      counters[key] = value
   return counters
 
 
@@ -146,6 +142,11 @@ def compact(sample, previous=None, *, unix_now=None):
   """Each record uses only Jetson-local measurements; no clock mixing."""
   p = sample.get('performance') or {}
   hud = p.get('hud_pipeline') or {}
+  # These fields were read with MemAvailable. A later cgroup or process
+  # timeout cannot invalidate that same /proc/meminfo snapshot.
+  memory = p.get('memory') or {}
+  counters = {key: kb for key in ('anonpages_kb', 'shmem_kb', 'sunreclaim_kb')
+              if type(kb := memory.get(key)) is int and 0 <= kb <= 16 << 20}
   gpu_list = (p.get('clocks') or {}).get('gpu') or []
   gpu = gpu_list[0] if gpu_list and isinstance(gpu_list[0], dict) else {}
   gap_count = hud.get('panel_gap_count')
@@ -160,7 +161,7 @@ def compact(sample, previous=None, *, unix_now=None):
     'cpu_busy_pct': (p.get('cpu_busy_pct') or {}).get('cpu'),
     'gpu_clock_mhz': gpu.get('clock_mhz'), 'gpu_load_pct': gpu.get('load_pct'),
     'power_mode': (p.get('power_mode') or {}).get('mode'),
-    'memavailable_kb': (p.get('memory') or {}).get('memavailable_kb'),
+    'memavailable_kb': memory.get('memavailable_kb'), **counters,
     'max_runqueue_wait_ms': max(waits) if waits else None,
     'panel_gap_count': gap_count, 'panel_gap_delta': gap_delta,
     'panel_gap_max_s': hud.get('panel_gap_max_s'),
@@ -230,8 +231,8 @@ class PerformanceHistoryMonitor:
         sample = manage.performance_sample(units, manage.root_for(units), interval=.25)
         item = compact(sample, samples[-1] if samples else None)
       except Exception:
-        # A missed poll can leave two valid rows exactly 10 s apart, still
-        # within the reader's continuity bound. Keep the attempt time only.
+        # Keep an explicit break even if a delayed poll and the next
+        # success happen to be within the reader's continuity bound.
         # Never refresh the published history on a failed collection.
         samples = (samples + [{'jetson_mono_s': started}])[-MAX_SAMPLES:]
       else:

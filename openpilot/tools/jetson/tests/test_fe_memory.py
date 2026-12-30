@@ -117,6 +117,7 @@ def test_partial_load_guard_is_not_lost_on_constructor_failure(capsys):
 def test_terminal_rechecks_reserve(fault, capsys):
   report = dict(study.verdict(proof()), phase='complete', driving_approved=False, production_cache_published=False,
                 model_verified=True, display_only=True, reverse_offroad=True, missing=[], ram_mib=6656, required_mib=6656,
+                memory_samples=3, stable_samples=3, entry_min_mib=6656, entry_available_bytes=[6656 << 20]*3,
                 min_ram_mib=2048, build_min_mib=2048, free_mib=4096, required_free_mib=4096)
   if fault == 'none':
     fe_bench.summarize(report, True)
@@ -171,6 +172,23 @@ def test_terminal_rechecks_reserve(fault, capsys):
     report['build_min_mib'] = True if fault == 'boolean' else 2047
   with pytest.raises(fe_bench.Stop, match='2 GiB'):
     fe_bench.summarize(report, True)
+  assert '시험 통과' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('key,value', [
+  ('entry_min_mib', None), ('entry_min_mib', 6657), ('stable_samples', True), ('memory_samples', 4),
+  ('entry_available_bytes', []), ('entry_available_bytes', [6656 << 20, (6656 << 20) - 1, 6656 << 20]),
+  ('entry_available_bytes', [6656 << 20, True, 6656 << 20]), ('entry_available_bytes', [6656 << 20, 17 << 30, 6656 << 20]),
+])
+def test_terminal_rechecks_consecutive_headroom(key, value, capsys):
+  from openpilot.tools.jetson.tests.test_fe_profile import paced_reply
+  report = paced_reply()
+  if value is None:
+    del report[key]
+  else:
+    report[key] = value
+  with pytest.raises(fe_bench.Stop, match='연속'):
+    fe_bench.summarize(report, True, paced=True)
   assert '시험 통과' not in capsys.readouterr().out
 
 

@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '1de9c79f70cd0920e48d5fb9abf859f94b5533d826cd5e5b9abe6ec19234e6df'
+PAYLOAD_SHA = '16e5b8b3a5a49727a33efdf1e1169835940889a8430de02924746a50106fe90b'
 
 
 class Stop(RuntimeError):
@@ -386,7 +386,7 @@ def show_ort(reply):
 
 def show_boot_interval(reply):
   intervals = []
-  for name, label, limit in (('boot_pair_crossing', '부팅 전용 표본', .75), ('boot_crossing', '일반 이력', 10)):
+  for name, label, limit in (('boot_pair_crossing', '부팅 전용 표본', .75), ('boot_crossing', '일반 이력', 7.5)):
     crossing = reply.get(name)
     if (isinstance(crossing, list) and len(crossing) == 4
         and all(type(t) in (int, float) and 0 <= t <= 90 for t in crossing[:2])
@@ -725,6 +725,16 @@ def summarize(reply, run, *, paced=False):
   if reply.get('missing'):
     print('확인되지 않은 모듈', ', '.join(label(s) for s in reply['missing']))
   if run:
+    if 'reason' not in reply:
+      entry = reply.get('entry_available_bytes')
+      if not (isinstance(entry, list) and len(entry) == 3
+              and all(type(reply.get(k)) is int for k in ('required_mib', 'memory_samples', 'stable_samples', 'entry_min_mib'))
+              and 6656 <= reply['required_mib'] <= 16384
+              and reply['memory_samples'] == reply['stable_samples'] == len(entry)
+              and all(type(v) is int and reply['required_mib'] << 20 <= v <= 16 << 30 for v in entry)
+              and reply['entry_min_mib'] == min(entry) >> 20):
+        raise Stop('시험 시작 직전 가용 RAM 연속 표본이 불완전하거나 기준 미달입니다.')
+      print('시험 시작 직전 연속 3개 표본의 최소 가용 RAM', reply['entry_min_mib'], 'MiB')
     marks = reply.get('load_checkpoints_mib')
     load_min = reply.get('load_min_mib')
     build_marks = reply.get('build_checkpoints_mib')

@@ -93,7 +93,7 @@ def test_parked_boot_pair_is_not_a_rolling_sample(tmp_path, monkeypatch, case):
   pair = [sample(36.654, 6912.9), sample(37.151, 6573.2)]
   rows = [sample(t, 6550) for t in range(100, 340, 5)]
   if case in ('both', 'legacy', 'bad_row'):
-    rows = [sample(30, 6900), sample(40, 6550), rows[-1]]
+    rows = [sample(30, 6900), sample(35, 6550), rows[-1]]
   if case == 'bad_row':
     rows.insert(1, None)
   if case in ('bad_row', 'legacy'):
@@ -123,7 +123,23 @@ def test_parked_boot_pair_is_not_a_rolling_sample(tmp_path, monkeypatch, case):
   reply = manage.read_performance_history(path)
   monkeypatch.setattr(manage, 'read_performance_history', lambda: reply)
   report = parked_snapshot(tmp_path, monkeypatch)
-  assert report.get('boot_crossing') == ([30, 40, 6900*1024, 6550*1024] if case in ('both', 'legacy') else None)
+  assert report.get('boot_crossing') == ([30, 35, 6900*1024, 6550*1024] if case in ('both', 'legacy') else None)
   expected = [36.654, 37.151, 7078810, 6730957] if case in ('rolled', 'both', 'one') else None
   assert report.get('boot_pair_crossing') == expected
   assert report['available_kib'] == [(6546+i)*1024 for i in range(5)] and report['build_started'] is False
+
+
+@pytest.mark.parametrize('interval', [5., 7.5, 7.501, 9.998, 10., 10.004])
+def test_parked_boot_summary_rejects_missed_general_sample(interval, capsys):
+  # A missing middle observation must not be turned into a single drop.
+  from openpilot.tools.nexo_usb import fe_check
+  a, b = 31.765, 31.765 + interval
+  rows = [dict(jetson_mono_s=t, memavailable_kb=ram*1024) for t, ram in ((a, 6853), (b, 6552))]
+  reply = dict(ok=True, history=dict(samples=rows, fresh=True, read_only=True, available=True, age_s=.1))
+  valid = bool(fe_check.history_summary(reply, .1)['crossing'])
+  assert valid == (interval <= 7.5)
+  crossing = study.boot_crossing(rows, b+1)
+  # Also exercise the terminal's validation of older worker reports.
+  cli.show_boot_interval(dict(boot_crossing=[a, b, 6853*1024, 6552*1024], hud_start_s={'renderer': [33., 33.01]}))
+  out = capsys.readouterr().out
+  assert (bool(crossing), '일반 이력' in out, '구간 안' in out) == (valid,)*3

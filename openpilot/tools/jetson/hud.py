@@ -18,7 +18,7 @@ from openpilot.tools.jetson.snapshot import (SERVICES, PARAMS, MEMORY_PARAMS, HU
                                              MIN_TRUSTED_WALL_EPOCH, MAX_TRUSTED_WALL_EPOCH)
 from openpilot.tools.jetson.state import RUNTIME, atomic_json, finite, read_fresh
 from openpilot.tools.jetson import hud_events
-from openpilot.tools.jetson.hud_encoder import waiting_frame
+from openpilot.tools.jetson.hud_encoder import PictureExpired, waiting_frame
 from openpilot.tools.jetson.hud_pipeline_trace import HUD_TRACE
 
 
@@ -563,6 +563,7 @@ def display_class(original):
     next_status = 0.
     _stream_brightness = None
     _sending_picture = False
+    _first_chunk_deadline = None
 
     def start_h264_stream(self, requested_chunk_size=0):
       self._stream_brightness = None
@@ -623,6 +624,17 @@ def display_class(original):
       hud_events.record('renderer_start')
       return result
 
+    def _write_h264_payload(self, payload):
+      # Both vendor ACK modes arrive here under the USB lock, after any
+      # input drain and packet assembly. Only an entirely unsent IDR may
+      # be replaced. Once OUT starts, even a short write is a panel error.
+      if self._first_chunk_deadline is not None:
+        now = time.monotonic()
+        if now >= self._first_chunk_deadline:
+          raise PictureExpired(now)
+        self._first_chunk_deadline = None
+      return super()._write_h264_payload(payload)
+
     def send_h264_chunk(self, *args, **kwargs):
       value = read_snapshot()
       # Input loss is handled BEFORE encoding by guarded_capture. Arbitrarily
@@ -637,17 +649,23 @@ def display_class(original):
       deadline = RENDER_TIMING.pop('first_chunk_deadline', None)
       started = time.monotonic()
       if deadline is not None and started >= deadline:
-        from openpilot.tools.jetson.hud_encoder import PictureExpired
         raise PictureExpired(started)
       # The vendor lock covers only a single chunk. Mark the whole picture
       # before taking that lock, through completion of the final USB write.
       self._sending_picture = True
+      self._first_chunk_deadline = deadline
       try:
         result = super().send_h264_chunk(*args, **kwargs)
       except Exception as error:
+        # TuringUsbDisplay wraps dispatch failures in RuntimeError.
+        if self._first_chunk_deadline is not None and isinstance(error.__cause__, PictureExpired):
+          self._sending_picture = False
+          raise error.__cause__ from None
         self._stream_brightness = None
         HUD_TRACE.event('panel_write_failed', error_type=type(error).__name__)
         raise hud_events.PanelFailure(error, 'panel_write') from error
+      finally:
+        self._first_chunk_deadline = None
       now = time.monotonic()
       if not RENDER_TIMING.get('output_final_chunk', True):
         return result

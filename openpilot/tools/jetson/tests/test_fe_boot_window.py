@@ -240,7 +240,40 @@ def test_optional_boot_charge_fault_preserves_only_timely_memory(monkeypatch, fa
   assert pair and current['memavailable_kb'] == 6583*1024
   assert ('hud_anon_kb' in current) == (failed not in ('group', 'both'))
   assert ('hud_encoder_pid' in current) == (failed not in ('process', 'both'))
-  fields = history._service_fields(dict(sample_monotonic=now[0], memory={'anonpages_kb': 111}))
+  perf = dict(sample_monotonic=now[0], memory={'anonpages_kb': 111})
+  fields = history.compact(dict(performance=perf), unix_now=1000)
+  fields.update(history._service_fields(perf))
   assert fields['anonpages_kb'] == 111
   assert ('hud_anon_kb' in fields) == (failed not in ('group', 'both'))
   assert ('hud_encoder_pid' in fields) == (failed not in ('process', 'both'))
+
+
+@pytest.mark.parametrize('delay', [.002, .026, .251])
+def test_slow_group_read_never_erases_same_meminfo_fields(monkeypatch, delay):
+  # Three FE sample times. System and service charges here are synthetic.
+  now = [0.]
+  calls, rows = [], []
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+
+  def groups():
+    now[0] += delay
+    return dict(hud_anon_kb=(21+len(rows)*50)*1024)
+
+  monkeypatch.setattr(history, 'service_counters', groups)
+  monkeypatch.setattr(history, 'boot_processes', lambda: calls.append(1) or dict(hud_encoder_pid=10, hud_encoder_ticks=2354))
+  for i, (stamp, ram) in enumerate(((31.765, 6880.86), (36.765, 6583.04), (41.769, 6580.16))):
+    now[0] = stamp
+    perf = dict(sample_monotonic=stamp, memory=dict(memavailable_kb=round(ram*1024),
+                anonpages_kb=(200+100*i)*1024, shmem_kb=0, sunreclaim_kb=True, ignored='SECRET'))
+    item = history.compact(dict(performance=perf), unix_now=1000)
+    item.update(history._service_fields(perf))
+    rows.append(item)
+  report = check.history_summary(dict(ok=True, history=dict(samples=rows, fresh=True, read_only=True, available=True, age_s=.1)), .1)
+  assert report['tail'] == 0 and report['shortfall_mib'] == 76 and round(report['combined'][1]/1024, 1) == 300.7
+  for i, fields in enumerate((report['entry'], report['subsequent']['fields'])):
+    values = fields['services']
+    assert values['시스템 AnonPages'] == ((200+100*i)*1024, (300+100*i)*1024)
+    assert values['시스템 Shmem'] == (0, 0)
+    assert '시스템 SUnreclaim' not in values and 'SECRET' not in str(rows)
+    assert ('HUD 전체 anon' in values) == (delay <= .25)
+  assert len(calls) == (3 if delay <= .025 else 0)
