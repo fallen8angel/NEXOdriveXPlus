@@ -198,10 +198,82 @@ def _release_waiting_heap():
     pass  # Optional on non-glibc and older HUD packages.
 
 
+class _YuvInput:
+  """Use the system FFmpeg scaler before the pipe in the opt-in FE experiment."""
+  def __init__(self, width, height):
+    import ctypes as c
+    if width not in (462, 464) or height != 1920:
+      raise ValueError('Unexpected FE portrait layout')
+    self.width = width
+    self._lock = threading.Lock()
+    self._rgba = bytearray(width * 64 * 4 + 128)
+    ptr, integer = c.c_void_p, c.c_int
+    self._src = (ptr * 4)(c.addressof(c.c_uint8.from_buffer(self._rgba)))
+    self._src_stride = (integer * 4)(width * 4)
+    self._dst_stride = (integer * 4)(width, width // 2, width // 2)
+    # Do not guess between multiple FFmpeg installations or search user paths.
+    system = Path('/usr/lib') / (os.uname().machine + '-linux-gnu')
+    library, = system.glob('libswscale.so.[0-9]')
+    lib = c.CDLL(str(library))
+    if lib.swscale_version() >> 16 != int(library.suffix[1:]) or library.suffix not in ('.5', '.6', '.7', '.8'):
+      raise ValueError('Unsupported libswscale')
+    lib.av_get_pix_fmt.argtypes = [c.c_char_p]
+    lib.av_get_pix_fmt.restype = integer
+    rgba, yuv = lib.av_get_pix_fmt(b'rgba'), lib.av_get_pix_fmt(b'yuv420p')
+    if min(rgba, yuv) < 0 or rgba == yuv:
+      raise ValueError('Missing FFmpeg pixel format')
+    lib.sws_getContext.argtypes = [integer] * 7 + [ptr] * 3
+    lib.sws_getContext.restype = ptr
+    lib.sws_scale.argtypes = [ptr, ptr, ptr, integer, integer, ptr, ptr]
+    lib.sws_scale.restype = integer
+    lib.sws_freeContext.argtypes = [ptr]
+    lib.sws_freeContext.restype = None
+    self._lib = lib
+    # SWS_BICUBIC is FFmpeg's default software scaler. Keep the exact dimensions.
+    self._context = lib.sws_getContext(width, height, rgba, width, height, yuv, 4, None, None, None)
+    if not self._context:
+      raise MemoryError('FFmpeg scaler allocation failed')
+
+  def close(self):
+    with self._lock:
+      if self._context:
+        self._lib.sws_freeContext(self._context)
+        self._context = None
+
+  def convert(self, data, size):
+    import ctypes as c
+    pixels = self.width * 1920
+    frame = memoryview(data).cast('B')
+    if size != pixels * 4 or frame.nbytes != size:
+      raise ValueError('Invalid FE RGBA input length')
+    # Retain only a padded 64-row scratch slice, not a second full RGBA frame.
+    # The output buffer belongs to one synchronous write. Never send its guard bytes.
+    out = bytearray(pixels * 3 // 2 + 128)
+    start = c.addressof(c.c_uint8.from_buffer(out))
+    dst = (c.c_void_p * 4)(start, start + pixels, start + pixels * 5 // 4)
+    rows = memoryview(self._rgba)[:-128]
+    with self._lock:
+      if not self._context:
+        raise RuntimeError('Closed FFmpeg scaler')
+      written = 0
+      for line in range(0, 1920, 64):
+        offset = line * self.width * 4
+        rows[:] = frame[offset:offset + len(rows)]
+        count = self._lib.sws_scale(self._context, self._src, self._src_stride, line, 64, dst, self._dst_stride)
+        if count < 0 or written + count > 1920:
+          raise RuntimeError('FFmpeg scaler failed')
+        written += count
+      if written != 1920:
+        raise RuntimeError('Incomplete FE YUV frame')
+    return memoryview(out)[:-128]
+
+
 def pipeline_class(original, timing):
   class Pipeline(original):
     def __init__(self, *args, **kwargs):
       super().__init__(*args, **kwargs)
+      self._yuv = None
+      self._starting_ffmpeg = False
       self._hud_frames = deque()
       self._hud_lock = threading.Lock()
       self.hud_expired_frames = 0
@@ -217,6 +289,33 @@ def pipeline_class(original, timing):
       if 'avi' not in self._available_ffmpeg_muxers(ffmpeg):
         raise RuntimeError('Jetson HUD requires the FFmpeg AVI muxer')
       return 'avi'
+
+    def _start_ffmpeg(self):
+      if self._yuv is not None:
+        raise RuntimeError('FE YUV stream already configured')
+      self._starting_ffmpeg = True
+      try:
+        super()._start_ffmpeg()
+      except BaseException:
+        yuv, self._yuv = self._yuv, None
+        if yuv is not None:
+          yuv.close()
+        raise
+      finally:
+        self._starting_ffmpeg = False
+
+    def close(self):
+      try:
+        super().close()
+      finally:
+        if self._yuv is not None:
+          self._yuv.close()
+
+    def _write_all(self, fd, data, byte_count):
+      if self._yuv is not None:
+        data = self._yuv.convert(data, byte_count)
+        byte_count = data.nbytes
+      return super()._write_all(fd, data, byte_count)
 
     def _ffmpeg_command(self, ffmpeg, encoder, output_muxer):
       if encoder != 'libx264' or self.gop != 1:
@@ -245,7 +344,17 @@ def pipeline_class(original, timing):
         # Keep the first raw frame (no nobuffer). The exact size, format
         # and frame rate are supplied by the original command.
         command[1:1] = ['-probesize', '32', '-analyzeduration', '1']
-        command[:0] = ['/usr/bin/env', 'MALLOC_MMAP_THRESHOLD_=3407872']
+        threshold = 3407872
+        if (self._starting_ffmpeg and os.environ.get('NEXO_FE_HUD_YUV_TRIAL') == '1'
+            and 'LD_LIBRARY_PATH' not in os.environ and command[command.index('-pix_fmt') + 1] == 'rgba'):
+          try:
+            self._yuv = _YuvInput(self.width, self.height)
+          except (AttributeError, ImportError, MemoryError, OSError, TypeError, ValueError):
+            pass  # Still before spawn. Keep the complete RGBA path.
+          else:
+            command[command.index('-pix_fmt') + 1] = 'yuv420p'
+            threshold = 1245184  # Keep a 1.27 MiB raw packet off the persistent heap.
+        command[:0] = ['/usr/bin/env', f'MALLOC_MMAP_THRESHOLD_={threshold}']
       return command
 
     def submit_rgba(self, rgba, width, height):

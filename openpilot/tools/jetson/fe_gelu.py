@@ -244,12 +244,17 @@ def _convert_image(value, dest):
   if (value.dtype != np.uint8 or value.shape != dest.shape or dest.dtype != np.float16
       or not value.flags.c_contiguous or not dest.flags.c_contiguous):
     raise ValueError('Unexpected FE camera plane layout')
+  # A truncated LUT would silently remap camera bytes under either clip or
+  # wrap. With the full uint8 domain every index is in range, so we can
+  # use NumPy's faster wrap loop without changing a single index.
+  if not isinstance(_U8_TO_F16_BITS, np.ndarray) or _U8_TO_F16_BITS.dtype != np.uint16 or _U8_TO_F16_BITS.shape != (256,):
+    raise ValueError('Unexpected FE camera conversion table')
   src, bits = value.reshape(-1), dest.reshape(-1).view(np.uint16)
   # np.take expands UINT8 indices to intp even with out=. Bound the
   # temporary index array to 128 KiB on both arm64 and x86-64.
   block = 16384
   for start in range(0, src.size, block):
-    np.take(_U8_TO_F16_BITS, src[start:start+block], out=bits[start:start+block], mode='clip')
+    np.take(_U8_TO_F16_BITS, src[start:start+block], out=bits[start:start+block], mode='wrap')
   return dest
 
 

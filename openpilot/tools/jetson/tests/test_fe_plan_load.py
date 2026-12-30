@@ -141,6 +141,33 @@ except ValueError:
   assert previous.read_bytes() == data and stage.read_bytes() == b'simulated'
 
 
+@pytest.mark.parametrize('spare', ('unknown', 'floor', 'short', 'exact'))
+def test_fe_plan_reserve_before_map_and_hash(runtime, monkeypatch, spare):  # noqa: F811
+  from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor, trt_observation
+
+  r = runtime
+  data = b'x' * (mmap.PAGESIZE + 1)
+  r.plan.write_bytes(data)
+  margin = {'floor': 0, 'short': 2 * mmap.PAGESIZE - 1, 'exact': 2 * mmap.PAGESIZE}
+  sample = {} if spare == 'unknown' else dict(MemAvailable_bytes=supervisor.RUNTIME_FLOOR + margin[spare])
+  monkeypatch.setattr(engine_experiments, 'fe_host_memory', lambda: sample)
+
+  def mapped(*args, **kwargs):
+    r.events.append('map')
+    return mmap.mmap(*args, **kwargs)
+
+  monkeypatch.setattr(trt_observation, 'mmap', SimpleNamespace(mmap=mapped, ACCESS_READ=mmap.ACCESS_READ, PAGESIZE=mmap.PAGESIZE))
+  def observe(step):
+    r.events.append(step)
+    raise MemoryError('stop after digest')
+
+  checked = trt_observation.engine_class(r.vendor, fe_spec=object())
+  with pytest.raises(MemoryError, match='stop after digest' if spare == 'exact' else '2 GiB'):
+    checked(r.plan, expected_plan_sha256=hashlib.sha256(data).hexdigest(), on_fe_load=observe)
+  assert r.events == (['map', 'plan'] if spare == 'exact' else [])
+  assert not r.live
+
+
 @pytest.mark.parametrize('blocked', ('plan', 'deserialized', 'context', None))
 def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: F811
   r = runtime
@@ -177,6 +204,7 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'reset_alloc',
                                     'context_units', 'stream_duplicate', 'pinned_units', 'mask_duplicate',
                                     'alias_device', 'alias_host', 'alias_mask', 'interior_mask', 'null_host', 'float_host',
+                                    'host_on_device', 'device_on_host', 'mask_on_device',
                                     'vectorized', 'nonlinear', 'host_location', 'wide', 'components', 'padded', 'wrong_shape',
                                     'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'))
 def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # noqa: F811
@@ -211,7 +239,8 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
   if fault == 'reset_alloc':
     r.state['failure'] = ('host_alloc', 8)
   invalid_buffers = {'alias_device': ('malloc', 2), 'alias_host': ('host_alloc', 2), 'alias_mask': ('host_alloc', 8),
-                     'interior_mask': ('host_alloc', 8), 'null_host': ('host_alloc', 1), 'float_host': ('host_alloc', 1)}
+                     'interior_mask': ('host_alloc', 8), 'null_host': ('host_alloc', 1), 'float_host': ('host_alloc', 1),
+                     'host_on_device': ('host_alloc', 1), 'device_on_host': ('malloc', 2), 'mask_on_device': ('host_alloc', 8)}
   if fault in invalid_buffers:
     kind, when = invalid_buffers[fault]
     allocate = getattr(r.vendor.cudart, kind)
@@ -224,7 +253,9 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
         return 1.5
       if fault == 'null_host':
         return 0
-      return next(ptr for ptr, obj in r.live.items() if ptr != 'stream' and obj[0] == kind) + (2 if fault == 'interior_mask' else 0)
+      owner = {'host_on_device': 'malloc', 'device_on_host': 'host_alloc', 'mask_on_device': 'malloc'}.get(fault, kind)
+      offset = 2 if fault in ('interior_mask', 'mask_on_device') else 0
+      return next(ptr for ptr, obj in r.live.items() if ptr != 'stream' and obj[0] == owner) + offset
     monkeypatch.setattr(r.vendor.cudart, kind, invalid_address)
   if fault == 'negative':
     native.device_memory_size_v2 = -1

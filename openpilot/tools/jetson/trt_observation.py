@@ -101,7 +101,7 @@ def _clear_load_frames(error):
       pending.extend((current.__cause__, current.__context__))
 
 
-def _load_fe_plan(runtime, path, expected, on_fe_load=None):
+def _load_fe_plan(runtime, path, expected, on_fe_load=None, *, reserve_map=False):
   """Use TensorRT 10.3's synchronous buffer overload on the private, completed FE plan."""
   def opener(name, flags):
     return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -125,7 +125,13 @@ def _load_fe_plan(runtime, path, expected, on_fe_load=None):
         raise ValueError('FE plan digest mismatch during load')
       verify_metadata()
 
-    with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as view:
+    if reserve_map:
+      # Hashing reads every page before the first post-hash checkpoint.
+      # Budget a cold mapping, including the last partial page, on Orin.
+      pages = (before.st_size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+      _reserve_fe_load(pages * mmap.PAGESIZE)
+      verify_metadata()
+    with mmap.mmap(source.fileno(), before.st_size, access=mmap.ACCESS_READ) as view:
       verify(view)
       if on_fe_load is not None:
         on_fe_load('plan')
@@ -243,7 +249,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         cuda.set_device(device)
       self.runtime = trt.Runtime(self.logger)
       if expected_plan_sha256 is not None:
-        self.engine = _load_fe_plan(self.runtime, plan_path, expected_plan_sha256, on_fe_load)
+        self.engine = _load_fe_plan(self.runtime, plan_path, expected_plan_sha256, on_fe_load, reserve_map=fe_spec is not None)
       else:
         with open(plan_path, 'rb') as source:
           self.engine = self.runtime.deserialize_cuda_engine(source.read())
@@ -269,9 +275,10 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       self._allocate(layout, pending)
 
     def _allocate(self, layout, pending):
-      # Device and pinned-host allocations have independent lifetimes.
+      # On Orin, cudaMalloc and cudaHostAlloc share one unified virtual
+      # address space. Separate allocations must not alias across kinds.
       cleanup = self._cleanup
-      device_ranges, host_ranges = ([], []) if fe_spec is not None else (None, None)
+      ranges = [] if fe_spec is not None else None
       self.stream = _reserve_release(cleanup, self.cleanup_errors, cuda.stream_destroy)(cuda.stream_create)
       names = layout if fe_spec is not None else (self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors))
       for name in names:
@@ -283,11 +290,11 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         if fe_spec is not None:
           _reserve_fe_load(pending)
           pending -= size
-        device_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.free, fe_ranges=device_ranges)(cuda.malloc, size)
+        device_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.free, fe_ranges=ranges)(cuda.malloc, size)
         if fe_spec is not None:
           _reserve_fe_load(pending)
           pending -= size
-        host_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.host_free, fe_ranges=host_ranges)(cuda.host_alloc, size)
+        host_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.host_free, fe_ranges=ranges)(cuda.host_alloc, size)
         self.bindings[name] = vendor.Binding(name, shape, dtype, size, int(device_ptr), int(host_ptr),
           vendor._np_from_ptr(int(host_ptr), shape, dtype), self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT)
         if self.context.set_tensor_address(name, int(device_ptr)) is False:
@@ -299,7 +306,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         if pending != features.nbytes:
           raise ValueError('Unexpected FE reset mask size')
         _reserve_fe_load(pending)
-        address = int(_reserve_release(cleanup, self.cleanup_errors, cuda.host_free, fe_ranges=host_ranges)(cuda.host_alloc, pending))
+        address = int(_reserve_release(cleanup, self.cleanup_errors, cuda.host_free, fe_ranges=ranges)(cuda.host_alloc, pending))
         self._fe_reset_ptr = address
         self.fe_reset_mask = vendor._np_from_ptr(address, features.shape, np.uint16)
       # Reserve one graph release across all failed capture attempts.

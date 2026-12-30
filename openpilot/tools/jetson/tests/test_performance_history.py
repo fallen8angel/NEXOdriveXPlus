@@ -101,3 +101,48 @@ def test_cached_management_poll_does_not_spawn_service_queries(monkeypatch):
   monkeypatch.setattr(manage, 'services', lambda: (_ for _ in ()).throw(AssertionError('systemctl in cached poll')))
   monkeypatch.setattr(manage, 'read_performance_history', lambda: {'ok': True, 'history': {'available': False}})
   assert manage.handle('performance_history') == {'ok': True, 'history': {'available': False}}
+
+
+def test_missing_fast_boot_sample_keeps_same_read_memory_history(monkeypatch, tmp_path):
+  # FE timestamps and RAM, with synthetic CMA and NvMap counters.
+  lines, rows = [], []
+  def meminfo(path, limit):
+    assert str(path) == '/proc/meminfo' and limit == 8192
+    return lines.pop(0)
+  read = manage._safe_text
+  monkeypatch.setattr(manage, '_safe_text', meminfo)
+  for i, (stamp, mib) in enumerate(((31.765, 6880.86), (36.765, 6583.04), (41.769, 6580.16))):
+    lines.append(f'MemAvailable: {round(mib*1024)} kB\nCmaFree: {220000-i*1024} kB\nNvMapMemUsed: {i*2048} kB\nPrivate: 7 kB\n')
+    memory = manage._meminfo()
+    assert 'private_kb' not in memory
+    rows.append(compact(dict(performance=dict(sample_monotonic=stamp, memory=memory)), unix_now=1000))
+  assert not lines
+  monkeypatch.setattr(manage, '_safe_text', read)
+  path = tmp_path/'history'
+  history.atomic_json(path, dict(schema_version=1, read_only=True, updated=manage.time.monotonic(), samples=rows, boot_pair=None))
+  reply = manage.read_performance_history(path)
+  info = fe_check.history_summary(reply, .1)
+  assert info['boot_detail'] is None and round(info['combined'][1]/1024, 1) == 300.7
+  assert info['tail'] == 0 and info['above'] == 1 and info['shortfall_mib'] == 76
+  for i, obs in enumerate((info['entry'], info['subsequent']['fields'])):
+    assert obs.get('services') == {'시스템 CmaFree': (220000-i*1024, 220000-(i+1)*1024),
+                                   '시스템 NvMapMemUsed': (i*2048, (i+1)*2048)}
+
+
+@pytest.mark.parametrize('value', ['7000000 MB', '7000000', '7000000 kB extra', '100 kB\nMemAvailable: 7000000 kB'])
+def test_bad_meminfo_cannot_count_as_available_ram(monkeypatch, value):
+  monkeypatch.setattr(manage, '_safe_text', lambda *_: f'MemAvailable: {value}\nAnonPages: 511 kB\n')
+  assert manage._meminfo() == {'anonpages_kb': 511}
+
+
+@pytest.mark.parametrize('invalid', [True, -1, 1.5, (16 << 20)+1, 'private'])
+def test_invalid_system_counters_are_not_forwarded(tmp_path, invalid):
+  fields = dict(cmafree_kb=invalid, nvmapmemused_kb=invalid)
+  row = compact(dict(performance=dict(sample_monotonic=31.765, memory=fields)), unix_now=1000)
+  assert fields.keys().isdisjoint(row)
+  path = tmp_path/'history'
+  row.update(fields)
+  history.atomic_json(path, dict(schema_version=1, read_only=True, updated=manage.time.monotonic(), samples=[row], boot_pair=[row, row]))
+  result = manage.read_performance_history(path)['history']
+  assert fields.keys().isdisjoint(result['samples'][0])
+  assert fields.keys().isdisjoint(result['boot_pair'][0])

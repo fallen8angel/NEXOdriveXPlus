@@ -261,3 +261,22 @@ def test_request_must_use_the_checked_range_even_with_identical_pixels(vendor, s
   module._check_input_bytes(data, memoryview(data)[start:start + size], image, state)
   with pytest.raises(module.LinkError, match='input bytes view'):
     module._check_input_bytes(data, memoryview(data)[start + shift:start + shift + size], image, state)
+
+
+@pytest.mark.parametrize('fault', ['short', 'shape', 'dtype', 'none'])
+def test_camera_conversion_complete_lookup_domain(vendor, monkeypatch, fault):
+  from jetlink import queues
+  table = queues._U8_TO_F16_BITS
+  # Every neighbouring pixel pair, a full 16,384-byte block boundary and an odd tail.
+  pixels = np.arange(65536, dtype=np.uint16).view(np.uint8)
+  pixels = np.append(pixels, np.uint8(255))
+  out = np.full(pixels.shape, np.nan, dtype=np.float16)
+  if fault == 'none':
+    fe._convert_image(pixels, out)
+    assert out.tobytes() == pixels.astype(np.float16).tobytes()
+    return
+  invalid = {'short': table[:-1], 'shape': table.reshape(16, 16), 'dtype': table.view(np.float16)}
+  monkeypatch.setattr(queues, '_U8_TO_F16_BITS', invalid[fault])
+  with pytest.raises(ValueError, match='camera conversion table'):
+    fe._convert_image(pixels, out)
+  assert np.isnan(out).all()

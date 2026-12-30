@@ -333,7 +333,8 @@ def test_trial_matches_original_h264_and_decoded_frames(monkeypatch, width):
   monkeypatch.setattr(encoder, 'time', SimpleNamespace(monotonic=lambda: 10.))
   monkeypatch.setattr(encoder, 'HUD_TRACE', SimpleNamespace(encoded=lambda **kw: None, event=lambda *args, **kw: None))
 
-  def run(trial):
+  def run(trial, yuv=False):
+    monkeypatch.setenv('NEXO_FE_HUD_YUV_TRIAL', str(int(yuv)))
     monkeypatch.setenv('NEXO_FE_HUD_ENCODER_TRIAL', str(int(trial)))
     encoder.waiting_frame.cache_clear()
     encoder._waiting_rows.cache_clear()
@@ -346,6 +347,8 @@ def test_trial_matches_original_h264_and_decoded_frames(monkeypatch, width):
     pipeline.start()
     try:
       assert (pipeline._proc.args[0] == '/usr/bin/env') == trial
+      assert (pipeline._yuv is not None) == yuv
+      assert pipeline._proc.args.count('yuv420p') == 1 + int(yuv)
       for i in range(14):
         flip = i >= 7
         timing.update(flip_x=flip, capture_mono=9.98)
@@ -372,9 +375,14 @@ def test_trial_matches_original_h264_and_decoded_frames(monkeypatch, width):
                             input=b''.join(sent), capture_output=True, check=True, timeout=30).stdout
     frames = [row for row in output.splitlines() if row.startswith(b'0,')]
     assert len(frames) == 14
+    if yuv:
+      assert pipeline._yuv._context is None
     return sent, frames
 
-  assert run(False) == run(True)
+  reference = run(False)
+  assert run(True) == reference
+  monkeypatch.delenv('LD_LIBRARY_PATH', raising=False)
+  assert run(True, yuv=True) == reference
 
 
 @pytest.mark.parametrize('width', [462, 464])
@@ -449,3 +457,100 @@ def test_renderer_heap_transition_after_assets_once(monkeypatch, success):
   wrapped(None)
   assert events == ['assets', 'switch', 'assets']
   assert hud.RENDER_TIMING['renderer_frame_heap_trial'] is success
+
+
+@pytest.mark.parametrize('mode', ['missing', 'loader', 'off', 'spawn_error', 'active'])
+def test_yuv_input_selected_once_before_spawn(monkeypatch, mode):
+  monkeypatch.setenv('NEXO_FE_HUD_YUV_TRIAL', '0' if mode == 'off' else '1')
+  monkeypatch.delenv('LD_LIBRARY_PATH', raising=False)
+  if mode == 'loader':
+    monkeypatch.setenv('LD_LIBRARY_PATH', 'existing')
+  pipeline = _panel_pipeline(monkeypatch, {})
+  args = '/usr/bin/ffmpeg', 'libx264', 'avi'
+  calls = []
+  def create(width, height):
+    calls.append((width, height))
+    if mode == 'missing':
+      raise OSError
+    return SimpleNamespace(close=lambda: calls.append('close'), convert=lambda *_: memoryview(b'yuv'))
+  monkeypatch.setattr(encoder, '_YuvInput', create)
+  def launch(self):
+    command = self._ffmpeg_command(*args)
+    enabled = mode in ('spawn_error', 'active')
+    assert command[command.index('-pix_fmt') + 1] == ('yuv420p' if enabled else 'rgba')
+    if mode == 'spawn_error':
+      raise OSError('spawn')
+  parent = type(pipeline).__bases__[0]
+  monkeypatch.setattr(parent, '_start_ffmpeg', launch)
+  monkeypatch.setattr(parent, 'close', lambda self: None)
+  # Command previews alone must not allocate anything or change bytes.
+  assert 'rgba' in pipeline._ffmpeg_command(*args) and not calls
+  if mode == 'spawn_error':
+    with pytest.raises(OSError, match='spawn'):
+      pipeline._start_ffmpeg()
+    assert calls == [(462, 1920), 'close']
+    assert pipeline._yuv is None
+    monkeypatch.setenv('NEXO_FE_HUD_YUV_TRIAL', '0')
+    mode = 'retry'
+  pipeline._start_ffmpeg()
+  monkeypatch.setenv('NEXO_FE_HUD_YUV_TRIAL', '0')
+  monkeypatch.setattr(parent, '_write_all', lambda self, fd, data, count: (fd, bytes(data), count))
+  expected = b'yuv' if mode == 'active' else b'rgba'
+  assert pipeline._write_all(11, b'rgba', 4) == (11, expected, len(expected))
+  pipeline.close()
+  if mode in ('active', 'retry'):
+    assert calls == [(462, 1920), 'close']
+  else:
+    assert calls == ([(462, 1920)] if mode == 'missing' else [])
+
+
+@pytest.mark.parametrize('lines', [-1, 0, 65])
+def test_short_or_invalid_scaler_never_writes_a_partial_picture(monkeypatch, lines):
+  import ctypes
+  frees = []
+  def scale(*args):
+    return lines
+  def pixfmt(name):
+    return 26 if name == b'rgba' else 0
+  def acquire(*args):
+    return 123
+  def release(ptr):
+    frees.append(ptr)
+  pipeline = _panel_pipeline(monkeypatch, {})
+  lib = SimpleNamespace(sws_scale=scale, av_get_pix_fmt=pixfmt, sws_getContext=acquire, sws_freeContext=release, swscale_version=lambda: 8 << 16)
+  monkeypatch.setattr(encoder.Path, 'glob', lambda *_: [encoder.Path('libswscale.so.8')])
+  monkeypatch.setattr(ctypes, 'CDLL', lambda _: lib)
+  pipeline._yuv = encoder._YuvInput(462, 1920)
+  parent = type(pipeline).__bases__[0]
+  monkeypatch.setattr(parent, '_write_all', lambda *_: pytest.fail('partial picture reached FFmpeg'))
+  size = 462 * 1920 * 4
+  with pytest.raises(ValueError, match='length'):
+    pipeline._write_all(7, b'x', size)
+  with pytest.raises(RuntimeError, match='scaler|Incomplete'):
+    pipeline._write_all(7, bytes(size), size)
+  pipeline._yuv.close()
+  pipeline._yuv.close()
+  assert frees == [123]
+  with pytest.raises(RuntimeError, match='Closed'):
+    pipeline._write_all(7, bytes(size), size)
+
+
+@pytest.mark.parametrize('width', [462, 464])
+def test_sliced_yuv_matches_ffmpeg_before_lossy_compression(width):
+  import random
+  import subprocess
+  ffmpeg = encoder.os.getenv('NEXO_TEST_FFMPEG')
+  if ffmpeg != '/usr/bin/ffmpeg':
+    pytest.skip('Requires the FE system FFmpeg executable')
+  # Exercise every slice boundary and both chroma planes. Lossy encoding can
+  # hide isolated conversion errors even if the decoded frames match.
+  rgba = random.Random(width).randbytes(width * 1920 * 4)
+  reference = subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-filter_threads', '1', '-f', 'rawvideo',
+                              '-pix_fmt', 'rgba', '-s:v', f'{width}x1920', '-i', 'pipe:0', '-pix_fmt', 'yuv420p',
+                              '-f', 'rawvideo', 'pipe:1'], input=rgba, capture_output=True, check=True, timeout=30).stdout
+  scaler = encoder._YuvInput(width, 1920)
+  try:
+    assert len(reference) == width * 1920 * 3 // 2
+    assert scaler.convert(rgba, len(rgba)) == reference
+  finally:
+    scaler.close()

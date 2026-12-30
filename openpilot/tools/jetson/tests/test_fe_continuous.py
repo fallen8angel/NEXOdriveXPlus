@@ -775,11 +775,12 @@ def test_fingerprinted_cpu_history_cannot_be_changed_during_call(small_spec, sta
   assert counts[side] == 149
 
 
-@pytest.mark.parametrize('fault', ['none', 'send', 'parse', 'reverse', 'queue', 'skip_send', 'duplicate_send', 'duplicate_queue'])
-def test_frame_210_request_deadline_protects_history(small_spec, monkeypatch, fault):
+@pytest.mark.parametrize('fault', ['none', 'send', 'parse', 'reverse', 'queue', 'skip_send', 'duplicate_send', 'duplicate_queue', 'queue45'])
+def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   from jetlink.queues import PolicyQueues
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
-  frames = 211
+  completed = 44 if fault == 'queue45' else 209
+  frames = completed + 2
   monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
   now = calls = queued = 0
   saved = bench._capture(small_spec, frames, _zero)
@@ -788,8 +789,8 @@ def test_frame_210_request_deadline_protects_history(small_spec, monkeypatch, fa
   def wait(seconds):
     nonlocal now
     now += round(seconds * 1e9)
-    if calls == 209:
-      now += 3_676_996
+    if calls == completed:
+      now += 17_887_163 if fault == 'queue45' else 3_676_996
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
@@ -805,23 +806,24 @@ def test_frame_210_request_deadline_protects_history(small_spec, monkeypatch, fa
   def send(*args, **kwargs):
     nonlocal now
     seq = begin(*args, **kwargs)
-    if calls == 209 and fault == 'send':
-      now += 81_516_017
+    if calls == completed:
+      now += {'send': 81_516_017, 'queue45': 9_990_548}.get(fault, 0)
     return seq
 
   def recv(*args, **kwargs):
     nonlocal now
     message = receive(*args, **kwargs)
-    if calls == 209 and message.msg_type == fe_jetlink.P.Msg.INFER_REQ:
-      now += {'parse': 46_323_004, 'reverse': -1}.get(fault, 0)
+    if calls == completed and message.msg_type == fe_jetlink.P.Msg.INFER_REQ:
+      now += {'parse': 46_323_004, 'reverse': -1, 'queue45': 124_068}.get(fault, 0)
     return message
 
   def step(*args):
     nonlocal now, queued
     queued += 1
     advance(*args)
-    if queued == 210 and fault == 'queue':
-      now += 81_516_017
+    if queued == completed + 1:
+      # Reproduce the observed queue interval 28.001779 to 59.955167 ms.
+      now += {'queue': 81_516_017, 'queue45': 31_953_388}.get(fault, 0)
 
   monkeypatch.setattr(fe_jetlink.JetlinkClient, 'infer_begin', send)
   monkeypatch.setattr(fe_jetlink._Loop, 'recv', recv)
@@ -839,23 +841,24 @@ def test_frame_210_request_deadline_protects_history(small_spec, monkeypatch, fa
         checkpoint(key)
         if key == ('queue_start_offset_ns' if fault == 'duplicate_queue' else 'send_offset_ns'):
           checkpoint(key)
-      if calls == 209:
+      if calls == completed:
         link.request_checkpoint = injected
       return original(link, *args)
     monkeypatch.setattr(fe_jetlink.Replay, 'exchange', altered)
     with pytest.raises(ValueError, match='request timing'):
       play()
-    assert calls == queued == 209
+    assert calls == queued == completed
     return
   result = play()
   assert result['continuous_checks_passed'] is (fault == 'none')
   if fault == 'none':
     assert queued == calls == frames and result['outputs']['different_values'] == 0
     return
-  assert calls == result['io_readbacks'] == result['jetlink_frames'] == 209
-  assert queued == (210 if fault == 'queue' else 209)
-  assert result['timing_failure_frame'] == 210 and result['late'] == 1
-  assert result['send_offset_ns'] == (85_193_013 if fault == 'send' else 3_676_996)
-  assert result.get('queue_start_offset_ns') == {'parse': 50_000_000, 'reverse': 3_676_995, 'queue': 3_676_996}.get(fault)
-  assert result.get('hash_start_offset_ns') == (85_193_013 if fault == 'queue' else None)
+  assert calls == result['io_readbacks'] == result['jetlink_frames'] == completed
+  assert queued == completed + (fault in ('queue', 'queue45'))
+  assert result['timing_failure_frame'] == completed + 1 and result['late'] == 1
+  assert result['send_offset_ns'] == {'send': 85_193_013, 'queue45': 27_877_711}.get(fault, 3_676_996)
+  assert result.get('queue_start_offset_ns') == {'parse': 50_000_000, 'reverse': 3_676_995, 'queue': 3_676_996,
+                                                 'queue45': 28_001_779}.get(fault)
+  assert result.get('hash_start_offset_ns') == {'queue': 85_193_013, 'queue45': 59_955_167}.get(fault)
   assert 'hash_offset_ns' not in result

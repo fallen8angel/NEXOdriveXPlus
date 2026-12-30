@@ -1518,13 +1518,23 @@ def _power_mode():
 
 
 def _meminfo():
-  allowed = ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree', 'Cached', 'SReclaimable', 'AnonPages', 'Shmem', 'SUnreclaim')
-  result = {}
+  # Keep optional Tegra charges from the same read as MemAvailable, even
+  # when no sub-second boot pair survives. Never count them as free RAM.
+  allowed = ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree', 'Cached', 'SReclaimable',
+             'AnonPages', 'Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed')
+  result, seen = {}, set()
   for line in _safe_text('/proc/meminfo', 8192).splitlines():
     key, _, value = line.partition(':')
-    bits = value.strip().split()
-    if key in allowed and bits and bits[0].isdecimal():
-      result[key.lower() + '_kb'] = int(bits[0])
+    if key not in allowed:
+      continue
+    field = key.lower() + '_kb'
+    if field in seen:
+      result.pop(field, None)
+      continue
+    seen.add(field)
+    bits = value.split()
+    if len(bits) == 2 and bits[1] == 'kB' and re.fullmatch('[0-9]{1,20}', bits[0]):
+      result[field] = int(bits[0])
   return result
 
 
@@ -1664,21 +1674,22 @@ def read_performance_history(path=Path('/dev/shm/nexo-jetson/performance-history
               'hud_anon_kb', 'boot_anon_kb', 'xorg_anon_kb', 'link_anon_kb',
               'hud_total_rss_kb', 'boot_total_rss_kb', 'xorg_total_rss_kb', 'link_total_rss_kb')
     role_fields = tuple(f'hud_{role}_{key}' for role in ('renderer', 'encoder') for key in ('pid', 'ticks', 'anon_kb', 'file_kb'))
-    def role_values(row):
-      return {k: row[k] for k in role_fields if type(row.get(k)) is int and 0 <= row[k] <= 16 << 20}
+    counter_fields = ('cmafree_kb', 'nvmapmemused_kb', *role_fields)
+    def counter_values(row):
+      return {k: row[k] for k in counter_fields if type(row.get(k)) is int and 0 <= row[k] <= 16 << 20}
     rows = value.get('samples', [])
     # Discarding an invalid middle row would turn separated readings into
     # an apparent consecutive pair for both memory and HUD counters.
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows[-48:]):
       raise ValueError('malformed performance history')
-    samples = [{**{k: row[k] for k in fields if k in row}, **role_values(row)} for row in rows[-48:]]
+    samples = [{**{k: row[k] for k in fields if k in row}, **counter_values(row)} for row in rows[-48:]]
     # Optional boot samples are independent of the main timeline and cannot
     # contribute to the admission streak. Expose only bounded numeric fields.
-    boot_fields = ('cmafree_kb', 'nvmapmemused_kb', 'jetson_mono_s', *(k for k in fields if k.endswith('_kb')))
+    boot_fields = ('jetson_mono_s', *(k for k in fields if k.endswith('_kb')))
     def clean_pair(pair):
       if isinstance(pair, list) and len(pair) == 2 and all(isinstance(row, dict) for row in pair):
         return [{**{k: v for k, v in row.items() if k in boot_fields and type(v) in (int, float) and 0 <= v <= 16 << 20},
-                 **role_values(row)} for row in pair]
+                 **counter_values(row)} for row in pair]
       return None
     peaks = value.get('boot_peaks')
     boot_peaks = {k: clean_pair(peaks.get(k)) for k in ('before', 'after')} if isinstance(peaks, dict) else {}

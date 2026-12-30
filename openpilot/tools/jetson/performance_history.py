@@ -151,7 +151,7 @@ def compact(sample, previous=None, *, unix_now=None):
   # These fields were read with MemAvailable. A later cgroup or process
   # timeout cannot invalidate that same /proc/meminfo snapshot.
   memory = p.get('memory') or {}
-  counters = {key: kb for key in ('anonpages_kb', 'shmem_kb', 'sunreclaim_kb')
+  counters = {key: kb for key in ('anonpages_kb', 'shmem_kb', 'sunreclaim_kb', 'cmafree_kb', 'nvmapmemused_kb')
               if type(kb := memory.get(key)) is int and 0 <= kb <= 16 << 20}
   gpu_list = (p.get('clocks') or {}).get('gpu') or []
   gpu = gpu_list[0] if gpu_list and isinstance(gpu_list[0], dict) else {}
