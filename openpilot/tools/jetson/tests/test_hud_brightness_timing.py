@@ -414,3 +414,58 @@ def test_first_usb_write_rechecks_lease_after_locked_preparation(stream, monkeyp
   assert report['encoder_expired_count'] == int(expired)
   assert report['completed_writes'] == 2 and report['vehicle_writes'] == 2 - int(expired)
   assert not panel._sending_picture
+
+
+@pytest.mark.parametrize('expiry,expected_ms,expired', [(10.24, 100., 0), (10.202, 102., 1), (10.1999, 100., 1)])
+def test_brightness_repoll_during_enable_check_yields_to_queued_picture(stream, monkeypatch, expiry, expected_ms, expired):
+  # The first picture cannot flush a setting while a second is queued.
+  # Re-poll exactly one tick later while checking the next first chunk.
+  stream.submit(10.5)
+  stream.clock[0] = 10.1
+  stream.panel.set_brightness(65)
+  stream.submit(expiry)
+  stream.pipe._hud_access_unit(b'vehicle')
+  stream.clock[0] = 10.2
+  polls = []
+
+  def snapshot():
+    if not polls:
+      polls.append(stream.panel.set_brightness(35))
+    return None
+
+  monkeypatch.setattr(hud, 'read_snapshot', snapshot)
+  stream.pipe._hud_access_unit(b'vehicle')
+  state = stream.trace.snapshot()
+  commands = [cmd for cmd, _, _ in stream.writes]
+  ends = [at for cmd, _, at in stream.writes if cmd == 121][1::2]
+  assert (ends[1] - ends[0]) * 1000 == pytest.approx(expected_ms)
+  assert (state['panel_gap_count'], state['encoder_expired_count'], state['vehicle_writes']) == (0, expired, 2 - expired)
+  assert commands == [121, 121, 121, 121, 10, 14]
+  assert polls == [True] and stream.panel.brightness == 35 and not stream.panel._sending_picture
+
+
+@pytest.mark.parametrize('error', [OSError, SystemExit])
+def test_enable_check_failure_releases_picture_guard(stream, monkeypatch, error):
+  def fail():
+    raise error
+
+  monkeypatch.setattr(hud, 'read_snapshot', fail)
+  with pytest.raises(error):
+    stream.panel.send_h264_chunk(b'unread')
+  assert not stream.panel._sending_picture and not stream.writes
+
+
+def test_last_chunk_uses_its_own_snapshot_for_status(stream, monkeypatch):
+  from openpilot.tools.jetson import boot_display
+  records = {}
+  stream.panel.next_status = 0.
+  monkeypatch.setattr(boot_display, 'mirror_mode', lambda: None)
+  monkeypatch.setattr(hud, 'atomic_json', lambda path, data: records.update({path.name: data}))
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: dict(updated=9.93, params={'IsOnroad': 'MQ=='}))
+  stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'vehicle')
+  status = records['hud-status.json']
+  assert status['snapshot_age_s'] == pytest.approx(10.0021 - 9.93)
+  assert status['panel_send_ms'] == pytest.approx(2.1)
+  assert status['last_panel_send_mono'] == pytest.approx(10.0042)
+  assert status['physical_hud_verified'] is False

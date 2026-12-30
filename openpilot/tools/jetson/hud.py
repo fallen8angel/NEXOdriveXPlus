@@ -635,7 +635,7 @@ def display_class(original):
         self._first_chunk_deadline = None
       return super()._write_h264_payload(payload)
 
-    def send_h264_chunk(self, *args, **kwargs):
+    def _send_hud_chunk(self, *args, **kwargs):
       value = read_snapshot()
       # Input loss is handled BEFORE encoding by guarded_capture. Arbitrarily
       # dropping an H264 chunk would corrupt the decoder's reference stream.
@@ -650,26 +650,33 @@ def display_class(original):
       started = time.monotonic()
       if deadline is not None and started >= deadline:
         raise PictureExpired(started)
-      # The vendor lock covers only a single chunk. Mark the whole picture
-      # before taking that lock, through completion of the final USB write.
-      self._sending_picture = True
       self._first_chunk_deadline = deadline
       try:
-        result = super().send_h264_chunk(*args, **kwargs)
+        return super().send_h264_chunk(*args, **kwargs), received, started
       except Exception as error:
         # TuringUsbDisplay wraps dispatch failures in RuntimeError.
         if self._first_chunk_deadline is not None and isinstance(error.__cause__, PictureExpired):
-          self._sending_picture = False
           raise error.__cause__ from None
         self._stream_brightness = None
         HUD_TRACE.event('panel_write_failed', error_type=type(error).__name__)
         raise hud_events.PanelFailure(error, 'panel_write') from error
       finally:
         self._first_chunk_deadline = None
-      now = time.monotonic()
-      if not RENDER_TIMING.get('output_final_chunk', True):
+
+    def send_h264_chunk(self, *args, **kwargs):
+      # An ordinary brightness poll can spend 60 ms on USB while the writer
+      # reads the enable flag. Reserve the picture before that read, not
+      # just inside the per-chunk vendor lock. Never defer off/wake/force.
+      self._sending_picture = True
+      more = False
+      try:
+        result, received, started = self._send_hud_chunk(*args, **kwargs)
+        now = time.monotonic()  # Sample completion before allowing the next setting.
+        more = not RENDER_TIMING.get('output_final_chunk', True)
+      finally:
+        self._sending_picture = more
+      if more:
         return result
-      self._sending_picture = False
       HUD_TRACE.panel(now=now, mode=RENDER_TIMING.get('output_mode'), reason=RENDER_TIMING.get('output_reason'),
                       marks=RENDER_TIMING.pop('output_marks', None))
       mode = RENDER_TIMING.get('output_mode', RENDER_TIMING.get('display_mode'))

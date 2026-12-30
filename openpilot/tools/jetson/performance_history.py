@@ -31,11 +31,17 @@ def boot_point():
   stamp = time.monotonic()
   optional = ('Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed')
   values = meminfo_bytes(fields=('MemAvailable', 'AnonPages', *optional))
-  counters = _optional_charges(service_counters)
-  counters.update(_optional_charges(boot_processes))
+  # All reads share the original budget. A late sample still breaks
+  # continuity, but should never start another round of procfs reads.
   end = time.monotonic()
   if not 0 <= end - stamp <= .025 or end > 90:
     return None
+  counters = {}
+  for read in (service_counters, boot_processes):
+    counters.update(_optional_charges(read))
+    end = time.monotonic()
+    if not 0 <= end - stamp <= .025 or end > 90:
+      return None
   for key in ('MemAvailable', 'AnonPages'):
     value = values.get(key + '_bytes')
     if type(value) is not int or not 0 < value <= 16 << 30:

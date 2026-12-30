@@ -459,7 +459,7 @@ class _GpuHistory:
 
 
 def supervise(root, release, config, cache, lock, supervisor, *, paced=False, sidecar=False):
-  from openpilot.tools.jetson.engine_experiments import _host_memory
+  from openpilot.tools.jetson.engine_experiments import fe_host_memory
   # Same fork-before-refresh ordering as the existing level5 watchdog.
   require(len(os.listdir('/proc/self/task')) == 1 and 'tensorrt' not in sys.modules, 'SUPERVISOR_NOT_CLEAN')
   port = reverse()
@@ -494,9 +494,8 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
   def read_ram():
     # One strict /proc/meminfo parser for admission, pre-fork and runtime.
     # A duplicate or an unknown unit cannot be used as evidence of reserve.
-    sample = _host_memory()
-    available, total = sample.get('MemAvailable_bytes'), sample.get('MemTotal_bytes')
-    require(type(available) is int and type(total) is int and 0 < available <= total <= 16 << 30, 'RAM_RESERVE')
+    sample = fe_host_memory()
+    require(sample, 'RAM_RESERVE')
     return sample
   def read_entry():
     # Never retry in run mode. Admission is a fresh window under this

@@ -6,13 +6,17 @@ from pathlib import Path
 import time
 
 
-def service_memory(base=Path('/sys/fs/cgroup')):
+_HUD_GROUPS = (('link', ''), ('hud', '-hud'), ('boot', '-boot-display'), ('xorg', '-xorg'))
+_CURRENT_UNITS = tuple('carrot-jetlink' + suffix for _, suffix in _HUD_GROUPS)
+_ALL_UNITS = _CURRENT_UNITS + ('nexo-jetlink-server', 'nexo-jetson-hud', 'nexo-jetson-host')
+
+
+def service_memory(base=Path('/sys/fs/cgroup'), *, current_only=False):
   """Only fixed systemd groups. Unknown fields are omitted. Never sum overlapping counters."""
   result = {}
   unified = (base/'cgroup.controllers').is_file()
   parent = (base if unified else base/'memory')/'system.slice'
-  for unit in ('carrot-jetlink', 'carrot-jetlink-hud', 'carrot-jetlink-boot-display', 'carrot-jetlink-xorg',
-               'nexo-jetlink-server', 'nexo-jetson-hud', 'nexo-jetson-host'):
+  for unit in _CURRENT_UNITS if current_only else _ALL_UNITS:
     try:
       with (parent/(unit+'.service')/'memory.stat').open('rb') as src:
         data = src.read(16385)
@@ -33,9 +37,11 @@ def service_memory(base=Path('/sys/fs/cgroup')):
 
 def service_counters(base=Path('/sys/fs/cgroup')):
   """A service survives its renderer PID and includes the software encoder."""
-  groups = service_memory(base)
+  # The 25 ms boot sample reports only these four units. Leave legacy
+  # cgroup lookups to the explicit resource snapshot.
+  groups = service_memory(base, current_only=True)
   fields = {}
-  for name, suffix in (('hud', '-hud'), ('boot', '-boot-display'), ('xorg', '-xorg'), ('link', '')):
+  for name, suffix in _HUD_GROUPS:
     row = groups.get('carrot-jetlink' + suffix, {})
     for key in ('anon', 'total_rss'):
       if key in row and 0 <= row[key] <= 16 << 20:

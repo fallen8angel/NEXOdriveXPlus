@@ -78,7 +78,7 @@ def test_no_missing_input_reuse(monkeypatch):
 
 
 def test_memory_reserve(monkeypatch):
-  monkeypatch.setattr(Path, 'read_text', lambda self: 'MemAvailable:    2097151 kB')
+  monkeypatch.setattr(Path, 'read_text', lambda self: 'MemTotal: 8388608 kB\nMemAvailable:    2097151 kB')
   with pytest.raises(MemoryError):
     fe.require_reserve()
 

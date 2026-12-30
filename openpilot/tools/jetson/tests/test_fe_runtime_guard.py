@@ -56,6 +56,7 @@ def test_wrong_gpu_stops_before_builder(monkeypatch, tmp_path, device, l4t, dip)
 
   monkeypatch.setattr(fe, 'isolated_comparison', fake_comparison)
   monkeypatch.setattr(experiments, 'run_trial', run)
+  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: dict(MemAvailable_bytes=3 << 30))
   monkeypatch.setattr(trt_observation, 'engine_class', lambda *a, **kw: object)
   monkeypatch.setattr(os, 'getsid', lambda _: os.getpid())
   monkeypatch.setattr(sys, 'path', sys.path.copy())
@@ -83,9 +84,10 @@ def test_wrong_gpu_stops_before_builder(monkeypatch, tmp_path, device, l4t, dip)
     assert result['builder_available_bytes'] == [2 << 30] * 3
 
 
-@pytest.mark.parametrize('line', ['MemAvailable: 2097152 kB\nMemAvailable: 1 kB',
-                                  'MemAvailable: 2097152 kB\nMemTotal: 2097151 kB',
-                                  'MemAvailable: 2097152 bytes', 'MemAvailable: 2097152 kB\nSwapFree: x kB'])
+@pytest.mark.parametrize('line', ['MemTotal: 8388608 kB\nMemAvailable: 2097152 kB\nMemAvailable: 1 kB',
+                                  'MemAvailable: 2097152 kB\nMemTotal: 2097151 kB', 'MemAvailable: 2097152 kB',
+                                  'MemTotal: 8388608 kB\nMemAvailable: 2097152 bytes',
+                                  'MemTotal: 8388608 kB\nMemAvailable: 2097152 kB\nSwapFree: x kB'])
 def test_malformed_headroom_blocks_both_fe_readers(monkeypatch, line):
   read = Path.read_text
   monkeypatch.setattr(Path, 'read_text', lambda p: line if str(p) == '/proc/meminfo' else read(p))
@@ -147,3 +149,33 @@ def test_cli_recomputes_fe_identity(paced, fault, capsys):
   with pytest.raises(fe_bench.Stop):
     fe_bench.summarize(reply, True, paced=paced)
   assert '통과' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('index', range(3))
+@pytest.mark.parametrize('available', ['2097152 bytes', '4194304 kB\nMemAvailable: 1024 kB', '2097151 kB', '2097152 kB'])
+def test_builder_keeps_stricter_of_jetlink_and_current_fe_reserve(monkeypatch, index, available):
+  # The pinned Jetlink Linux helper consumes the first integer and ignores
+  # the unit. A separate FE sample can be malformed or already below floor.
+  result = {}
+  samples = ['4194304 kB'] * 3
+  samples[index] = available
+  build = SimpleNamespace(available_bytes=lambda: 3 << 30)
+  original = build.available_bytes
+  read = Path.read_text
+  def memory(path, *args, **kwargs):
+    if str(path) == '/proc/meminfo':
+      return f'MemTotal: 8388608 kB\nMemAvailable: {samples.pop(0)}\n'
+    return read(path, *args, **kwargs)
+
+  monkeypatch.setattr(Path, 'read_text', memory)
+  if available == '2097152 kB':
+    with experiments._fe_builder_reads(build, result):
+      assert [build.available_bytes() for _ in range(3)][index] == 2 << 30
+    assert result['builder_available_bytes'][index] == 2 << 30
+  else:
+    with pytest.raises(MemoryError), experiments._fe_builder_reads(build, result):
+      for _ in range(3):
+        build.available_bytes()
+    assert len(result['builder_available_bytes']) == index + 1
+    assert result['builder_available_bytes'][-1] == ((2 << 30) - 1024 if available == '2097151 kB' else None)
+  assert build.available_bytes is original

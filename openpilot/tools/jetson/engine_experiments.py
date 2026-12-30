@@ -309,9 +309,21 @@ def _host_memory():
         result[key + '_bytes'] = int(words[0]) * 1024
   except (OSError, ValueError):
     return {}
-  if 'MemTotal_bytes' in result and result.get('MemAvailable_bytes', 0) > result['MemTotal_bytes']:
+  # A partial sample cannot prove headroom, even if MemAvailable alone
+  # would pass. CPU-only replay can also run on hosts larger than Orin.
+  total = result.get('MemTotal_bytes', 0)
+  if total <= 0 or not 0 <= result.get('MemAvailable_bytes', -1) <= total:
     return {}
   return result
+
+
+def fe_host_memory():
+  """Keep FE admission and individual TensorRT allocations on the same validated RAM sample format."""
+  sample = _host_memory()
+  available, total = sample.get('MemAvailable_bytes'), sample.get('MemTotal_bytes')
+  if type(available) is int and type(total) is int and 0 < available <= total <= 16 << 30:
+    return sample
+  return {}
 
 
 def memory_snapshot():
@@ -606,7 +618,6 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       row['preload_heap'] = fe_gelu.release_unused()
       if not fe_heap_reserved(row['preload_heap']):
         raise MemoryError('FE pre-load reserve below 2 GiB or unknown')
-      from openpilot.tools.jetson.nexo_n16_candidate_supervisor import available
       fe_gelu.require_reserve()
       checkpoints = row['load_checkpoints'] = {}
 
@@ -615,7 +626,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         # Check before each subsequent allocation, even for a sub-250ms load.
         if len(checkpoints) >= len(_LOAD_STEPS) or step != _LOAD_STEPS[len(checkpoints)]:
           raise MemoryError('Unexpected FE load checkpoint')
-        current = checkpoints[step] = _host_memory().get('MemAvailable_bytes')
+        current = checkpoints[step] = fe_host_memory().get('MemAvailable_bytes')
         minimum = _sampled_minimum(load_stats, 1)
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
           raise MemoryError('FE load reserve below 2 GiB or unknown')
@@ -626,7 +637,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         if minimum is None or minimum < 2 << 30:
           raise MemoryError('FE load-entry reserve below 2 GiB or unknown')
         engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'], on_fe_load=guard_load)
-        row['postload_available_bytes'] = available()
+        row['postload_available_bytes'] = fe_host_memory().get('MemAvailable_bytes')
       minimum = fe_load_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE load reserve below 2 GiB or unknown')
@@ -842,6 +853,14 @@ def _fe_builder_reads(build, result):
     value = read()
     if type(value) is not int or not 0 < value <= 16 << 30:
       raise MemoryError('FE builder available RAM unknown')
+    # Keep Jetlink's three reads, including the one inside its log call.
+    # Cross-check each against a fresh strict FE read before returning.
+    # A later recovery cannot erase a low value from either observation.
+    if value >= 2 << 30:
+      current = fe_host_memory().get('MemAvailable_bytes')
+      if current is None:
+        raise MemoryError('FE builder available RAM unknown')
+      value = min(value, current)
     samples[-1] = value
     if value < 2 << 30:
       raise MemoryError('FE builder reserve below 2 GiB')

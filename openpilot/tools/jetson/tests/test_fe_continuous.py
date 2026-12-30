@@ -597,11 +597,12 @@ def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['none', 'hidden', 'readback', 'history', 'restart', 'damaged', 'last', 'early', 'watchdog',
-                                   'mutate', 'swap_counter', 'request_time', 'exhausted', 'just_in_time'])
+                                   'mutate', 'swap_counter', 'request_time', 'exhausted', 'just_in_time', 'masked_hidden', 'masked_tail'])
 def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
   # One full-length run. Shorten fault injection only, without changing the per-frame period.
   frames = 9001 if fault == 'none' else 150
+  masked = {'masked_hidden': (149, 1575), 'masked_tail': (frames, -1)}.get(fault)
   monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
   now = calls = seen = 0
   monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
@@ -635,7 +636,22 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     assert output['outputs'].tobytes() == expected
     if fault == 'hidden' and calls == 149:
       output['outputs'].view(np.uint16)[0, 1575] ^= 1
+    if masked and calls == masked[0]:
+      output['outputs'].view(np.uint16)[0, masked[1]] ^= 0x8000
     return output
+
+  if masked:
+    # Simulate a shared engine buffer overwritten before Jetlink serializes it.
+    # The wire alone now matches the CPU reference despite an incorrect FP16 sign.
+    original_run = fe_jetlink.Replay.run
+
+    def overwrite(self):
+      values = original_run(self)
+      if calls == masked[0]:
+        values['outputs'].view(np.uint16)[0, masked[1]] ^= 0x8000
+      return values
+
+    monkeypatch.setattr(fe_jetlink.Replay, 'run', overwrite)
 
   run.targeted_reset = True
   run.io_readbacks = lambda: 444 + calls - int(fault == 'readback' and calls == 149)
@@ -678,6 +694,11 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait,
                                   deadline_ns=frames * fe.PERIOD_NS - int(fault == 'watchdog'))
 
+  if masked:
+    with pytest.raises(fe_jetlink.LinkError, match='response changed'):
+      play()
+    assert calls == masked[0]
+    return
   errors = {'mutate': ('read-only', 148), 'swap_counter': ('readback', 149),
             'damaged': ('reference', 0), 'history': ('packed state', 148), 'readback': ('readback', 149),
             'restart': ('history', 149), 'watchdog': ('watchdog', 0)}

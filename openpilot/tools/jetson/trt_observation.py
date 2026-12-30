@@ -113,8 +113,9 @@ def _load_fe_plan(runtime, path, expected, on_fe_load=None):
 
 def _reserve_fe_load(pending):
   """Orin shares RAM. Count the remaining device and pinned-host allocations separately."""
-  from openpilot.tools.jetson.nexo_n16_candidate_supervisor import RUNTIME_FLOOR, available
-  free = available()
+  from openpilot.tools.jetson.engine_experiments import fe_host_memory
+  from openpilot.tools.jetson.nexo_n16_candidate_supervisor import RUNTIME_FLOOR
+  free = fe_host_memory().get('MemAvailable_bytes')
   if type(free) is not int or not RUNTIME_FLOOR + pending <= free <= 16 << 30:
     raise MemoryError('FE load would exhaust the 2 GiB reserve or available RAM is unknown')
 

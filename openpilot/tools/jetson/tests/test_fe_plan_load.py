@@ -2,6 +2,7 @@
 import hashlib
 import mmap
 import os
+from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -174,6 +175,7 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 
 @pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'reset_alloc',
+                                    'context_units', 'stream_duplicate', 'pinned_units', 'mask_duplicate',
                                     'vectorized', 'nonlinear', 'host_location', 'wide', 'components', 'padded', 'wrong_shape',
                                     'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'))
 def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # noqa: F811
@@ -247,7 +249,22 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
       return floor + scratch - 1
     return floor + buffers
 
-  monkeypatch.setattr(supervisor, 'available', available)
+  if fault in ('context_units', 'stream_duplicate', 'pinned_units', 'mask_duplicate'):
+    read = Path.read_text
+    def probe(path, *args, **kwargs):
+      if str(path) != '/proc/meminfo':
+        return read(path, *args, **kwargs)
+      sample = 'MemTotal: 8388608 kB\nMemAvailable: 4194304 kB'
+      if fault == 'context_units' or (fault == 'pinned_units' and 'malloc' in r.events):
+        return sample.removesuffix('kB') + 'bytes'
+      if ((fault == 'stream_duplicate' and 'stream_create' in r.events)
+          or (fault == 'mask_duplicate' and r.events.count('bind') == 7)):
+        return 'MemAvailable: 1024 kB\n' + sample
+      return sample
+    monkeypatch.setattr(Path, 'read_text', probe)
+  else:
+    monkeypatch.setattr('openpilot.tools.jetson.engine_experiments._host_memory',
+                        lambda: dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=available()))
   checked = trt_observation.engine_class(r.vendor, fe_spec=spec)
   if fault in ('ok', 'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'):
     engine = checked(r.plan, expected_plan_sha256=plan)
@@ -283,11 +300,11 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
   else:
     with pytest.raises((MemoryError, ValueError)):
       checked(r.plan, expected_plan_sha256=plan)
-    if fault == 'low_reset':
+    if fault in ('low_reset', 'mask_duplicate'):
       assert r.events.count('host_alloc') == 7 and r.events.count('host_free') == 7
-    elif fault == 'late_pressure':
+    elif fault in ('late_pressure', 'pinned_units'):
       assert r.events.count('malloc') == 1 and 'host_alloc' not in r.events
-    elif fault == 'stream_pressure':
+    elif fault in ('stream_pressure', 'stream_duplicate'):
       assert r.events == ['context', 'stream_create', 'stream_destroy']
     elif fault in ('low_buffers', 'padded', 'wrong_shape'):
       assert r.events == ['context']

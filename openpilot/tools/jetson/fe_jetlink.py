@@ -62,7 +62,7 @@ class Replay:
     self.request_size = spec.infer_req_nbytes
     self.image_shape, self.state_size = spec.warped_shape, spec.packed_nelem
     self.completed = self.resets = 0
-    self._call = self._output = None
+    self._call = self._expected_wire = None
 
   def run(self):
     # Session._infer has decoded the frame and advanced its own PolicyQueues.
@@ -72,7 +72,9 @@ class Replay:
     values = call(self.inputs)
     if set(values) != {'outputs'} or values['outputs'].shape != (1, 2576) or values['outputs'].dtype != np.float16:
       raise ValueError('Unexpected FE Jetlink engine outputs')
-    self._output = values['outputs']
+    # Snapshot the exact FP32 reply before the session can touch the
+    # borrowed output. An overwritten FP16 view must not attest itself.
+    self._expected_wire = values['outputs'].ravel().astype(np.float32).view(np.uint32)
     return values
 
   def exchange(self, image, state, reset, call):
@@ -113,8 +115,8 @@ class Replay:
         raise LinkError('Unexpected FE Jetlink response timing')
       # A float32 ULP could disappear during conversion to the FE output dtype.
       # Match the complete response, including signed zeros, before feeding any state back.
-      if (self._output is None or self.session.frames != fid
-          or not np.array_equal(wire.view(np.uint32), self._output.ravel().astype(np.float32).view(np.uint32))):
+      if (self._expected_wire is None or self.session.frames != fid
+          or not np.array_equal(wire.view(np.uint32), self._expected_wire)):
         raise LinkError('FE Jetlink response changed')
       self.completed = fid
       self.resets += int(reset)
@@ -123,4 +125,4 @@ class Replay:
       self.client.dead = True  # Never resume a partly advanced history.
       raise
     finally:
-      self.engine.run = self._call = self._output = None
+      self.engine.run = self._call = self._expected_wire = None

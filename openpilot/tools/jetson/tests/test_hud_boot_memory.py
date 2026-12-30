@@ -336,3 +336,42 @@ def test_private_draw_preparation_balances_modes_without_a_frame(failure):
     if failure == 'flush':
       del base[-2]
     assert events == base
+
+
+@pytest.mark.parametrize('unified', [True, False])
+@pytest.mark.parametrize('latency_ms', [4, 7])
+def test_short_boot_observation_reads_only_reported_groups(tmp_path, monkeypatch, unified, latency_ms):
+  from openpilot.tools.jetson import nexo_n16_diagnostics
+  if unified:
+    (tmp_path/'cgroup.controllers').touch()
+  parent = tmp_path/('' if unified else 'memory')/'system.slice'
+  metric = 'anon' if unified else 'total_rss'
+  for unit in ('carrot-jetlink-hud', 'nexo-jetson-hud'):
+    (parent/f'{unit}.service').mkdir(parents=True)
+    (parent/f'{unit}.service/memory.stat').write_text(f'{metric} 1048576\n')
+
+  clock, calls, processes = [36.], [], []
+  path_type = type(tmp_path)
+  opened = path_type.open
+
+  def read(path, *args, **kwargs):
+    if path.name == 'memory.stat':
+      calls.append(path.parent.name)
+      clock[0] += latency_ms/1000
+    return opened(path, *args, **kwargs)
+
+  monkeypatch.setattr(path_type, 'open', read)
+  monkeypatch.setattr(history, 'time', NS(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', lambda fields: {
+    'MemAvailable_bytes': 6552 << 20, 'AnonPages_bytes': 441 << 20})
+  monkeypatch.setattr(history, 'service_counters', lambda: hud_memory.service_counters(tmp_path))
+  monkeypatch.setattr(history, 'boot_processes', lambda: processes.append(1) or {})
+  previous = dict(jetson_mono_s=35.5, memavailable_kb=6853*1024)
+  pair, current = history._observe_boot(None, previous, [])
+  assert len(calls) == 4 and all(unit.startswith('carrot-jetlink') for unit in calls)
+  if latency_ms == 4:
+    assert pair == [previous, current] and current['hud_' + metric + '_kb'] == 1024 and processes == [1]
+  else:
+    assert pair is current is None and not processes
+  # The explicit resource snapshot still includes the older service names.
+  assert hud_memory.service_memory(tmp_path)['nexo-jetson-hud'] == {metric: 1024}

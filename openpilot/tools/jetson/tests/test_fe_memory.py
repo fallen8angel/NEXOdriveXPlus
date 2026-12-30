@@ -193,7 +193,7 @@ def test_terminal_rechecks_consecutive_headroom(key, value, capsys):
 
 
 def test_bad_build_sample_is_not_erased_by_recovery(monkeypatch):
-  values = iter(('MemAvailable: 4000000 bytes', 'MemAvailable: 3100000 kB'))
+  values = iter(('MemTotal: 8388608 kB\nMemAvailable: 4000000 bytes', 'MemTotal: 8388608 kB\nMemAvailable: 3100000 kB'))
   monkeypatch.setattr(experiments, 'Path', lambda _: SimpleNamespace(read_text=lambda: next(values)))
   with experiments.build_memory() as stats:
     assert stats['incomplete'] is True
@@ -208,8 +208,8 @@ def test_parser_never_admits_the_previous_sample_during_a_stalled_read(monkeypat
       entered.set()
       if not release.wait(5):
         raise OSError('simulated stalled read')
-      return 'MemAvailable: 2097151 kB'
-    return 'MemAvailable: 3145728 kB'
+      return 'MemTotal: 8388608 kB\nMemAvailable: 2097151 kB'
+    return 'MemTotal: 8388608 kB\nMemAvailable: 3145728 kB'
 
   monkeypatch.setattr(experiments, 'Path', lambda _: SimpleNamespace(read_text=read))
   with experiments.build_memory() as stats:
@@ -223,11 +223,11 @@ def test_parser_never_admits_the_previous_sample_during_a_stalled_read(monkeypat
   assert stats['incomplete'] is True
 
 
-@pytest.mark.parametrize('invalid', ['2097152 bytes', '2097152 kB\nMemAvailable: 1 kB', '16777217 kB',
-                                     '3145728 kB\nMemTotal: 3145727 kB', ''])
+@pytest.mark.parametrize('invalid', ['2097152 bytes\nMemTotal: 8388608 kB', '2097152 kB\nMemAvailable: 1 kB\nMemTotal: 8388608 kB',
+                                     '16777217 kB\nMemTotal: 16777218 kB', '3145728 kB\nMemTotal: 3145727 kB', '3145728 kB', ''])
 def test_inconsistent_memory_read_cannot_hide_behind_valid_minimum(monkeypatch, invalid):
   bad = 'MemAvailable: ' + invalid
-  values = iter((bad, 'MemAvailable: 3145728 kB', bad))
+  values = iter((bad, 'MemTotal: 8388608 kB\nMemAvailable: 3145728 kB', bad))
   monkeypatch.setattr(experiments, 'Path', lambda _: SimpleNamespace(read_text=lambda: next(values)))
   monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', None)
   snapshot = experiments.memory_snapshot()
@@ -249,7 +249,7 @@ def test_dead_sampler_does_not_certify_recovered_boundaries(monkeypatch):
     if threading.current_thread().name == 'nexo-build-memory':
       failure.set()
       raise RuntimeError('simulated observer error')
-    return 'MemAvailable: 3145728 kB'
+    return 'MemTotal: 8388608 kB\nMemAvailable: 3145728 kB'
 
   monkeypatch.setattr(experiments, 'Path', lambda _: SimpleNamespace(read_text=read))
   with experiments.build_memory() as stats:
@@ -373,6 +373,8 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       return {}
     return dict(MemAvailable_bytes=(2 << 30) - 1024 * (fault == phase + '_dip'))
   monkeypatch.setattr(experiments, '_host_memory', measure)
+  # The three builder cross-checks are independent of the injected stage observations.
+  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: dict(MemAvailable_bytes=6 << 30))
 
   class Parser(trt.OnnxParser):
     def parse_from_file(self, path):
