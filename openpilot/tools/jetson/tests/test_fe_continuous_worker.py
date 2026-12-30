@@ -1,0 +1,220 @@
+"""Link the guarded FE worker, anonymous reference, real Jetlink queues and supervisor. No devices."""
+from contextlib import closing
+import hashlib
+import json
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from openpilot.tools.jetson import engine_experiments as experiments, fe_gelu as fe, fe_study as study
+from openpilot.tools.jetson.tests.test_fe_continuous import small_spec  # noqa: F401
+from openpilot.tools.jetson.tests.test_fe_paced_guard import simulate_readback
+from openpilot.tools.jetson.tests.test_fe_study import proof
+from openpilot.tools.nexo_usb import fe_bench as cli, fe_continuous as history
+
+
+def evidence():
+  result = proof()
+  row = result['trials'][0]
+  cpu = result['cpu_replay']['reference']
+  row['inference_checkpoints']['paced'] = 3 << 30
+  row.update(paced_mode='continuous', fe_deadline_ns=960 * 10**9, paced_remaining_ns=500 * 10**9)
+  row['fe_stage_ns'] = {k: v * 10**9 for k, v in dict(build=300, load=449, warm=451, benchmark=452, replay=453,
+                                                    paced=459, cleanup=911, closed=913).items()}
+  result['continuous_cpu'] = dict(worker_pid=11, cpu_pid=12, source_sha256=fe.reference_binding(cpu),
+                                  reference_sha256='1'*64, output_sha256='2'*64)
+  row['paced'] = dict(io_readbacks=9001, jetlink_frames=9001, jetlink_resets=1, physical_hud_verified=False,
+                      vehicle_fallback_verified=False, late=0, max_slot_ns=12_000_000, max_work_ns=15_000_000,
+                      max_gap_ns=50_000_000, outputs=dict(frames=9001, elements=9001*2576, different_values=0,
+                                                         max_abs_error=0., first_difference=None),
+                      native_cast=False, driving_approved=False, gpu_verified=False, continuous_checks_passed=True,
+                      synthetic=True, continuous_reference_sha256='1'*64, continuous_output_sha256='2'*64,
+                      continuous_sha256=hashlib.sha256(b'FE-continuous-v1' + bytes.fromhex('1'*64 + row['plan_sha256'] + '2'*64)).hexdigest(),
+                      paced_remaining_ns=500*10**9)
+  return result
+
+
+def test_supervisor_to_terminal():
+  result = evidence()
+  reply = study.verdict(result, paced='continuous')
+  assert reply['synthetic_passed'] and reply['gpu_bit_exact']
+  assert not study.verdict(result, paced=True)['synthetic_passed']
+  assert not study.verdict(result)['synthetic_passed']
+  reply['watchdog_elapsed_ns'] = 915 * 10**9
+  cli.validate_paced(json.loads(json.dumps(reply)), paced='continuous')
+  assert not study.verdict(proof(), paced='continuous')['synthetic_passed']
+  assert study.verdict({'continuous_budget_lost': True}, paced='continuous')['reason'] == 'GPU_9001_BUDGET'
+
+
+@pytest.mark.parametrize(('section', 'key', 'value'), [
+  ('row', 'paced_mode', True), ('row', 'paced_remaining_ns', 490 * 10**9), ('row', 'fe_deadline_ns', 966 * 10**9),
+  ('cpu', 'worker_pid', 12), ('cpu', 'cpu_pid', True), ('cpu', 'source_sha256', '3'*64),
+  ('cpu', 'reference_sha256', '3'*64), ('cpu', 'output_sha256', '3'*64),
+  ('record', 'continuous_sha256', '4'*64), ('record', 'continuous_output_sha256', '3'*64),
+  ('record', 'continuous_reference_sha256', '4'*64), ('record', 'continuous_checks_passed', 1),
+  ('record', 'jetlink_resets', 61), ('record', 'jetlink_resets', True), ('record', 'jetlink_frames', 8513),
+  ('record', 'max_work_ns', 50_000_000), ('record', 'timing_failure_frame', 9001), ('record', 'io_readbacks', 9000),
+  ('record', 'gpu_verified', True), ('record', 'driving_approved', True), ('record', 'replay_sha256', '1'*64),
+  ('phase', 'cleanup', 910*10**9), ('phase', 'paced', 461*10**9),
+  ('outputs', 'different_values', 1), ('outputs', 'frames', 9000), ('outputs', 'hidden_differences', 1)])
+def test_mixed_or_incomplete_result_rejected(section, key, value):
+  result = evidence()
+  row = result['trials'][0]
+  target = dict(row=row, phase=row['fe_stage_ns'], cpu=result['continuous_cpu'], record=row['paced'], outputs=row['paced']['outputs'])
+  target[section][key] = value
+  assert not study.verdict(result, paced='continuous')['synthetic_passed']
+
+
+def test_insufficient_budget_prevents_any_engine_import(tmp_path, monkeypatch):
+  import sys
+  monkeypatch.setattr(os, 'getsid', lambda _: os.getpid())
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: 0))
+  monkeypatch.setattr(fe, 'isolated_comparison', lambda *a, **k: pytest.fail('CPU started on an expired budget'))
+  monkeypatch.setattr(sys, 'path', sys.path.copy())
+  experiments.worker(tmp_path, tmp_path, tmp_path, selected_trial=fe.TRIAL, paced='continuous',
+                     fe_deadline_ns=fe.PACED_FRAMES * fe.PERIOD_NS)
+  result = json.loads((tmp_path / 'result.json').read_text())
+  assert not result['trials'] and result['continuous_budget_lost'] and result['state'] == 'failed'
+  assert not result['driving_activation_performed'] and not result['production_cache_published']
+
+
+@pytest.mark.parametrize('fault', ['none', 'run_id', 'wrong_child', 'swap', 'early_bit', 'late_bit', 'truncated', 'extra',
+                                   'low_memory', 'timeout', 'postload_budget', 'plan', 'output_bit', 'missing_readback'])
+def test_private_history_handoff(tmp_path, monkeypatch, small_spec, fault):  # noqa: F811
+  frames = 9001 if fault == 'none' else 150
+  monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
+  now = calls = 0
+  clock = SimpleNamespace(monotonic_ns=lambda: now)
+  monkeypatch.setattr(history, 'time', clock)
+  monkeypatch.setattr(experiments, 'time', clock)
+  monkeypatch.setattr(fe, 'panel_sample', lambda: None)
+  monkeypatch.setattr(fe, 'require_reserve', lambda: None)
+  original = history.paced_continuous
+  def sleep(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+  monkeypatch.setattr(history, 'paced_continuous', lambda *args, **kw: original(*args, **kw, sleep=sleep))
+  def predict(inputs):
+    out = np.zeros((1, 2576), np.float16)
+    out[0, 1064] = inputs['img'].flat[-1] + inputs['features_buffer'].flat[-512] * .5
+    return {'outputs': out}
+  def engine(inputs, *, expected, before_launch):
+    nonlocal calls, now
+    before_launch.before_reset()
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, inputs)
+    now += 1_000_000
+    calls += 1
+    output = predict(inputs)
+    if calls == 149 and fault == 'output_bit':
+      output['outputs'].view(np.uint16)[0, -1] ^= 1
+    return output
+  engine.targeted_reset = True
+  engine.io_readbacks = lambda: 444 + calls - int(calls == 149 and fault == 'missing_readback')
+  deadline = 960 * 10**9
+  source = proof()['cpu_replay']['reference']
+  baseline = ({}, small_spec, source, ())
+  child = os.getpid() + 1
+  row = dict(plan_sha256='a'*64, fe_deadline_ns=deadline)
+  with closing(history.ContinuousHistory(tmp_path, deadline)) as saved:
+    assert not list(tmp_path.iterdir())
+    receipt = saved._transfer(small_spec, source, child, history._records(small_spec, frames, predict))
+    assert saved.stream.tell() == frames * 5216
+    def flip():
+      saved.stream.seek(148*5216+65)
+      b = saved.stream.read(1)[0]
+      saved.stream.seek(-1, 1)
+      saved.stream.write(bytes([b ^ 1]))
+    if fault == 'early_bit':
+      flip()
+    if fault == 'truncated':
+      saved.stream.truncate(frames * 5216 - 1)
+    if fault == 'extra':
+      saved.stream.write(b'x')
+    if fault == 'run_id':
+      source['run_id'] = '1'*32
+    if fault == 'wrong_child':
+      child += 1
+    if fault == 'swap':
+      saved.stream.seek(0)
+      a, b = saved.stream.read(5216), saved.stream.read(5216)
+      saved.stream.seek(0)
+      saved.stream.write(b+a)
+    if fault == 'low_memory':
+      def low():
+        raise MemoryError
+      monkeypatch.setattr(fe, 'require_reserve', low)
+    if fault == 'timeout':
+      now = deadline - frames * fe.PERIOD_NS
+    if fault in ('early_bit', 'truncated', 'extra', 'run_id', 'wrong_child', 'swap', 'low_memory', 'timeout'):
+      with pytest.raises({'low_memory': MemoryError, 'timeout': TimeoutError}.get(fault, ValueError)):
+        saved.accept(child, baseline, receipt)
+      assert saved.receipt is None
+      return
+    saved.accept(child, baseline, receipt)
+    if fault == 'late_bit':
+      flip()
+    if fault == 'postload_budget':
+      now = deadline - frames * fe.PERIOD_NS
+    if fault in ('late_bit', 'postload_budget', 'missing_readback'):
+      with pytest.raises(TimeoutError if fault == 'postload_budget' else ValueError):
+        saved.replay(baseline, engine, row)
+      assert calls == (149 if fault == 'missing_readback' else 0)
+      return
+    result = saved.replay(baseline, engine, row)
+    assert saved.stream.closed
+    if fault == 'plan':
+      row['plan_sha256'] = 'b'*64
+    assert history.continuous_passed(result, receipt, row['plan_sha256']) is (fault == 'none')
+    if fault == 'none':
+      assert result['outputs']['elements'] == 23186576 and now == 450_001_000_000 and calls == 9001
+    elif fault == 'output_bit':
+      assert result['outputs']['first_difference'] == 149 and calls == 149
+
+
+@pytest.mark.parametrize('mode', [True, 'continuous'])
+def test_build_failure_before_replay_is_not_a_paced_result(mode):
+  result = proof()
+  row = result['trials'][0]
+  row.update(state='failed', failed_phase='building', paced=mode)
+  row.pop('gpu_replay')
+  assert study.verdict(result, paced=mode)['reason'] == study.verdict(result)['reason'] == 'TRT_BUILD_OR_LOAD'
+
+
+@pytest.mark.parametrize('at_call', [False, True])
+@pytest.mark.parametrize('images', [set(), {'img', 'big_img'}])
+def test_short_ort_calls_reserve_the_long_window(tmp_path, monkeypatch, at_call, images):
+  now = 0
+  calls = []
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  deadline = fe.PACED_FRAMES * fe.PERIOD_NS + 100
+  options = SimpleNamespace(intra_op_num_threads=1, inter_op_num_threads=1, graph_optimization_level=0,
+                            enable_cpu_mem_arena=False, enable_mem_pattern=False)
+  def execute(_):
+    nonlocal now
+    calls.append(True)
+    now = 100
+  session = SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'], get_session_options=lambda: options)
+  cpu = SimpleNamespace(session=session, run=execute, fp16_images=images,
+                        evidence=dict(version='1.23.2', graph_optimization='disabled'))
+  with closing(history.ContinuousHistory(tmp_path, deadline)) as saved:
+    run = fe.checked_cpu_runner(cpu, images, '1.23.2', check_budget=saved.check_budget)
+    now = 99 if at_call else 100
+    with pytest.raises(fe.ContinuousBudgetError):
+      run({})
+    assert calls == ([True] if at_call else [])
+
+
+@pytest.mark.parametrize('error', [fe.ContinuousBudgetError, TimeoutError])
+def test_only_history_expiry_is_a_replay_budget_failure(tmp_path, monkeypatch, error):
+  import io
+  def expire():
+    raise error()
+  monkeypatch.setattr(fe, 'prepare_comparison', lambda *_, check_budget, **kw: check_budget())
+  stream = io.BytesIO()
+  fe._cpu_payload(stream, tmp_path, tmp_path, history=SimpleNamespace(check_budget=expire))
+  data = json.loads(stream.getvalue())
+  assert data['failed'] is True
+  assert ('continuous_budget_lost' in data) == (error is fe.ContinuousBudgetError)

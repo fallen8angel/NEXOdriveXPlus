@@ -379,6 +379,12 @@ def test_incomplete_response_or_run_flag_is_not_a_pass(capsys):
                ram_mib=6656, required_mib=6656, free_mib=4096, required_free_mib=4096,
                phase='preflight_only', driving_approved=False, production_cache_published=False)
   cli.summarize(valid, False)
+  for n, stable in ((0, 0), (1, 1), (3, 2), (2, 3), (True, True), (-1, -1), (4, 4), (3, None)):
+    with pytest.raises(cli.Stop, match='연속'):
+      cli.summarize(dict(valid, memory_samples=n, stable_samples=stable), False)
+  with pytest.raises(cli.Stop, match='연속'):
+    cli.summarize(valid, False, wait_memory=True)
+  cli.summarize(dict(valid, memory_samples=7, stable_samples=3), False, wait_memory=True)
   for altered in (dict(model_verified=None), dict(production_cache_published=True), dict(reason='path/secret')):
     with pytest.raises(cli.Stop):
       cli.summarize({**valid, **altered}, False)
@@ -460,19 +466,19 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
   assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse'])
+@pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget'])
 def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   stage = []
   observed = []
   now = 3_000_000_000
   def current(*_):
     observed.append(True)
-    return (loss in ('none', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse')
+    return (loss in ('none', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget')
             or (loss == 'after' and len(observed) <= supervisor.WARM_STABLE_SAMPLES + 1))
   def child(*, target, args):
     nonlocal now
     assert target is study.worker
-    assert args[3] is False
+    assert args[3] == ('continuous' if loss == 'history_budget' else False)
     assert args[5] == now + 960_000_000_000
     if loss == 'timeout':
       now = args[5]
@@ -483,7 +489,8 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
     if not check():
       raise study.Blocked('entry')
     proc.pid = 42
-    (stage[0]/'result.json').write_text(json.dumps(proof()))
+    record = {'continuous_budget_lost': True, 'state': 'failed'} if loss == 'history_budget' else proof()
+    (stage[0]/'result.json').write_text(json.dumps(record))
     (stage[0]/'experiment.plan').write_bytes(b'private')
     return dict(guard_passed=True, minimum_available_bytes=3 << 30)
   monkeypatch.setattr(study, 'still_current', current)
@@ -504,7 +511,10 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   monkeypatch.setattr(study, 'shutil', SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=supervisor.DISK_MIN)))
   monkeypatch.setattr(supervisor, 'supervise', monitor)
   args = (tmp_path, tmp_path, b'{}', tmp_path, None, supervisor)
-  if loss in ('none', 'cleanup_near'):
+  if loss == 'history_budget':
+    report = study.supervise(*args, paced='continuous', sidecar=True)
+    assert not report['synthetic_passed'] and report['reason'] == 'GPU_9001_BUDGET'
+  elif loss in ('none', 'cleanup_near'):
     report = study.supervise(*args)
     assert report['watchdog_elapsed_ns'] == (0 if loss == 'none' else 959_999_999_999)
     assert report['synthetic_passed'] and report['min_ram_mib'] == 3072

@@ -20,9 +20,11 @@ MODEL = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
 MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu', 'fe_jetlink', 'engine_experiments', 'model_accuracy', 'engine_candidates',
            'prepare_engine', 'onnx_inputs', 'onnx_contract', 'trt_observation', 'trt_diagnostics',
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
-           'nexo_n16_candidate_strong_precision')
-FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '9ba683c3dfac611840e22e51ab7e7a14795cbf63ea5bf198765231cf4d848014'
+           'nexo_n16_candidate_strong_precision', 'fe_continuous')
+# The detached archive loads the continuous driver under the same pinned package as fe_study.
+FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
+         *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
+PAYLOAD_SHA = 'ecc97abda7810648154ad8decb9a178642b6e4a84d3b8038a81b5610c2f3e150'
 
 
 class Stop(RuntimeError):
@@ -84,7 +86,10 @@ def bootstrap(expected, run, wait_memory, paced=False, *, parked=False, resource
   import tempfile
   from contextlib import ExitStack
   try:
-    if (resources and not parked) or (parked and (run or wait_memory or paced)):
+    # This function is sent alone. Reject unknown modes before loading any code.
+    if (type(run) is not bool or (type(paced) is not bool and not (type(paced) is str and paced == 'continuous'))
+        or (paced and not run) or (run and wait_memory) or (resources and not parked)
+        or (parked and (run or wait_memory or paced))):
       raise ValueError
     os.umask(0o077)
     if os.geteuid() == 0 or not sys.flags.isolated or not sys.dont_write_bytecode:
@@ -525,7 +530,14 @@ def summarize_parked(reply, *, resources=False):
   print('시동 ON 정차 사전 조회 완료 · 빌드 및 주행 미승인')
 
 
+def check_trial_mode(run, paced):
+  if (type(run) is not bool or (type(paced) is not bool and not (type(paced) is str and paced == 'continuous'))
+      or (paced and not run)):
+    raise Stop('합성 시험 모드가 올바르지 않습니다.')
+
+
 def inspect_peer(probe, check, data, run, *, wait=False, wait_memory=False, paced=False):
+  check_trial_mode(run, paced)
   if run and (wait or wait_memory):
     raise Stop('GPU 시험에는 Offroad 대기를 사용할 수 없습니다.')
   expected = wait_offroad(check) if wait else None
@@ -640,18 +652,44 @@ def validate_replay(reply):
     raise Stop('GPU 합성 Jetlink 140개 시간 증거가 불완전합니다.')
 
 
-def validate_paced(reply):
+def validate_continuous(reply, metrics):
+  # The long history and 148-input control have different CPU digests but the same plan.
+  keys = ('continuous_reference_sha256', 'continuous_output_sha256')
+  digests = (reply.get(keys[0]), reply.get('plan_sha256'), reply.get(keys[1]))
+  if (not all(type(v) is str and re.fullmatch('[a-f0-9]{64}', v) for v in digests)
+      or any(reply[k] != metrics.get(k) for k in keys)
+      or hashlib.sha256(b'FE-continuous-v1' + bytes.fromhex(''.join(digests))).hexdigest() != metrics.get('continuous_sha256')):
+    raise Stop('연속 시험의 CPU 기준·엔진·GPU 출력 지문이 일치하지 않습니다.')
+
+  # The pacing origin is sampled after opening Jetlink. Slot 9001 starts
+  # 450 s later and must complete before cleanup on the same watchdog.
+  phases, elapsed = reply.get('phase_elapsed_ns'), reply.get('watchdog_elapsed_ns')
+  before = ('prepare', 'build', 'load', 'warm', 'benchmark', 'replay')
+  if (type(elapsed) is not int or not 0 < elapsed < 960_000_000_000
+      or not isinstance(phases, dict) or set(phases) != {*before, 'paced', 'cleanup'}
+      or not all(type(cost) is int and 0 <= cost <= elapsed for cost in phases.values())
+      or sum(phases.values()) > elapsed):
+    raise Stop('연속 시험의 단계별 시간 또는 감시 시간이 불완전합니다.')
+  start = 960_000_000_000 - reply['paced_remaining_ns']
+  prior = sum(phases[k] for k in before)
+  if not prior <= start < prior + phases['paced'] - 9000 * 50_000_000:
+    raise Stop('연속 시험의 감시 잔여 시간과 9,001개 시간 구간이 일치하지 않습니다.')
+
+
+def validate_paced(reply, *, paced=True):
   """Check the standalone terminal's bounded copy of the worker evidence."""
+  check_trial_mode(True, paced)
+  continuous = paced == 'continuous'
   metrics = reply.get('paced')
   remaining = reply.get('paced_remaining_ns')
-  if (not exact_counts(metrics, 9001) or reply.get('physical_hud_verified') is not False
+  if (not paced or not exact_counts(metrics, 9001) or reply.get('physical_hud_verified') is not False
       or type(remaining) is not int or not 450_050_000_000 <= remaining <= 960_000_000_000
       or not isinstance(reply.get('replay_sha256'), str) or not re.fullmatch('[a-f0-9]{64}', reply['replay_sha256'])
       or reply['replay_sha256'] != metrics.get('replay_sha256')
       or reply.get('vehicle_fallback_verified') is not False
       or metrics.get('first_difference', -1) is not None
-      or type(metrics.get('jetlink_frames')) is not int or metrics['jetlink_frames'] != 8513
-      or type(metrics.get('jetlink_resets')) is not int or metrics['jetlink_resets'] != 61
+      or type(metrics.get('jetlink_frames')) is not int or metrics['jetlink_frames'] != (9001 if continuous else 8513)
+      or type(metrics.get('jetlink_resets')) is not int or metrics['jetlink_resets'] != (1 if continuous else 61)
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
@@ -667,6 +705,10 @@ def validate_paced(reply):
       or type(metrics.get('max_gap_ns')) is not int or metrics['max_gap_ns'] >= 50_000_000 + metrics['max_slot_ns']
       or (50_000_000 - metrics['max_gap_ns']) * 9000 >= metrics['max_slot_ns']):
     raise Stop('GPU 장시간 시험 증거가 불완전합니다.')
+  if continuous:
+    validate_continuous(reply, metrics)
+  elif any(k.startswith('continuous_') for record in (reply, metrics) for k in record):
+    raise Stop('반복 시험과 연속 시험 기록이 섞였습니다.')
 
 
 def show_paced_history(history, elapsed_ns):
@@ -692,7 +734,8 @@ def show_paced_history(history, elapsed_ns):
   return True
 
 
-def summarize(reply, run, *, paced=False):
+def summarize(reply, run, *, paced=False, wait_memory=False):
+  check_trial_mode(run, paced)
   if not isinstance(reply, dict):
     raise Stop('Jetson 응답 형식 오류입니다.')
   def label(value):
@@ -764,6 +807,8 @@ def summarize(reply, run, *, paced=False):
       print(f'변환·CPU 비교 프로세스의 최대 RSS {peak / 1024:.1f} MiB')
     if 'reason' not in reply and memory_ok:
       validate_replay(reply)
+      if not paced and ('paced' in reply or any(k.startswith('continuous_') for k in reply)):
+        raise Stop('요청하지 않은 장시간 시험 기록이 있습니다.')
     print('빌드 메모리 설정 검증', memory_ok,
           '· 원본·CPU·GPU 전체 출력 지문 일치', reply.get('same_outputs') is True)
     print('TensorRT 10.3.0 실행 버전 확인', reply.get('trt_version_verified') is True)
@@ -842,7 +887,8 @@ def summarize(reply, run, *, paced=False):
       print('실제 HUD 20fps와 GPU 동시 완주 및 실차 장애 복귀는 미검증입니다.')
       metrics = reply.get('paced')
       if isinstance(metrics, dict):
-        print('GPU 합성 9,001개 시간 구간 · 원본 148개 입력 반복',
+        history = '독립 이력 연속 재생' if paced == 'continuous' else '원본 148개 입력 반복'
+        print('GPU 합성 9,001개 시간 구간 ·', history,
               {label(k): v for k, v in metrics.items() if type(v) is int})
         missed = metrics.get('timing_failure_frame')
         if type(missed) is int and 1 <= missed <= 9001:
@@ -873,8 +919,12 @@ def summarize(reply, run, *, paced=False):
           if type(submitted) is int and 1 <= submitted <= 7:
             print('검사 역전송 요청', submitted, '/ 7건 · 완료 여부는 별도 확인이 필요합니다.')
       if 'reason' not in reply:
-        validate_paced(reply)
-        print('격리된 Jetlink 순환 요청 8,513개 · 이력 초기화 61회 · 고정 입력 직접 검사 488개 · 실제 USB 왕복은 미검증입니다.')
+        validate_paced(reply, paced=paced)
+        if paced == 'continuous':
+          print('격리된 Jetlink 연속 요청 9,001개 · 최초 초기화 1회 · 중간 초기화 0회 · 실제 USB 왕복은 미검증입니다.')
+          print('연속 CPU·GPU 전체 출력 SHA-256', reply['continuous_output_sha256'])
+        else:
+          print('격리된 Jetlink 순환 요청 8,513개 · 이력 초기화 61회 · 고정 입력 직접 검사 488개 · 실제 USB 왕복은 미검증입니다.')
   if 'reason' in reply:
     raise Stop('Jetson 확인 필요 · ' + label(reply['reason']))
   for current, minimum, floor in (('ram_mib', 'required_mib', 6656), ('free_mib', 'required_free_mib', 4096)):
@@ -891,13 +941,19 @@ def summarize(reply, run, *, paced=False):
                    or reply.get('cpu_passed') is not True))
       or phase != ('complete' if run else 'preflight_only')):
     raise Stop('검사 증거가 불완전합니다.')
+  if not run and (wait_memory or 'memory_samples' in reply or 'stable_samples' in reply):
+    total, stable = reply.get('memory_samples'), reply.get('stable_samples')
+    if type(total) is not int or type(stable) is not int or not total >= stable == 3:
+      raise Stop('연속 메모리 표본을 확인할 수 없습니다.')
   if run and paced:
     gap = reply['paced']['max_gap_ns']
     print('입력 준비와 출력 대조를 포함한 프레임 처리 시간 최대', f"{reply['paced']['max_work_ns'] / 1e6:.6f}ms")
     print('GPU 합성 20Hz 고정 구간 9,001회 통과 · 연속 완료 간격 50ms 이내',
           '충족' if gap <= 50_000_000 else '미충족', f'· 최대 {gap / 1e6:.6f}ms · 실차 추론 및 주행 미승인')
+  elif run:
+    print('합성 입력 시험 통과 · 실차 추론 및 주행 미승인')
   else:
-    print('합성 입력 시험 통과 · 실차 추론 및 주행 미승인' if run else '사전 조건 충족 · GPU 빌드와 추론은 실행하지 않았습니다.')
+    print('연속 3개 표본 확인' if wait_memory else '사전 조회 완료', '· 빌드 직전 RAM은 미검증이며 GPU 시험을 실행하지 않았습니다.')
 
 
 def main():
@@ -908,15 +964,18 @@ def main():
   modes.add_argument('--inspect-fe', action='store_true')
   modes.add_argument('--run-fe-synthetic', action='store_true')
   parser.add_argument('--resources', action='store_true', help='정차 상태에서 별도 ORT 경로와 메모리 5개 표본만 조회합니다.')
-  parser.add_argument('--paced-9001', action='store_true', help='분리 시험대에서 합성 출력 검사 후 50ms 간격 반복 검사를 추가합니다.')
+  replay = parser.add_mutually_exclusive_group()
+  replay.add_argument('--paced-9001', dest='paced', action='store_true', help='분리 시험대에서 합성 출력 검사 후 50ms 간격 반복 검사를 추가합니다.')
+  replay.add_argument('--continuous-9001', dest='paced', action='store_const', const='continuous',
+                      help='분리 시험대에서 CPU 원본과 GPU 후보가 각각 이력을 이어 가는 연속 검사를 추가합니다.')
   parser.add_argument('--wait-offroad', action='store_true', help='사전 조회에만 최대 60초의 로컬 전환 대기를 추가합니다.')
   parser.add_argument('--wait-memory', action='store_true', help='Offroad 사전 조회에서만 최대 120초간 연속 여유 RAM 표본을 확인합니다.')
   parser.add_argument('--disconnected-bench', action='store_true')
   args = parser.parse_args()
   if args.resources and not args.inspect_parked:
     parser.error('--resources는 --inspect-parked 전용입니다.')
-  if args.paced_9001 and not args.run_fe_synthetic:
-    parser.error('--paced-9001은 분리 시험대의 합성 시험 전용입니다.')
+  if args.paced and not args.run_fe_synthetic:
+    parser.error('9,001회 검사는 분리 시험대의 합성 시험 전용입니다.')
   if args.wait_memory and not args.inspect_fe:
     parser.error('--wait-memory는 --inspect-fe 사전 조회에만 사용할 수 있습니다.')
   if args.wait_offroad and not args.inspect_fe:
@@ -934,8 +993,10 @@ def main():
     if args.inspect_parked:
       inspect_parked(probe, check, data, resources=args.resources)
       return 0
-    reply = inspect_peer(probe, check, data, args.run_fe_synthetic, wait=args.wait_offroad, wait_memory=args.wait_memory, paced=args.paced_9001)
-    summarize(reply, args.run_fe_synthetic, paced=args.paced_9001)
+    if args.paced == 'continuous':
+      print('CPU 원본 이력 준비도 960초 감시에 포함됩니다. 장시간 재생에 필요한 450.05초가 남지 않으면 중단합니다.', flush=True)
+    reply = inspect_peer(probe, check, data, args.run_fe_synthetic, wait=args.wait_offroad, wait_memory=args.wait_memory, paced=args.paced)
+    summarize(reply, args.run_fe_synthetic, paced=args.paced, wait_memory=args.wait_memory)
   except Stop as exc:
     print('중단 ·', exc)
     return 1

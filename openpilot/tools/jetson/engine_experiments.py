@@ -538,7 +538,7 @@ def compare_outputs(observed, expected):
   return result
 
 
-def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_reference=None, workspace=None, fe_reference=None):
+def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_reference=None, workspace=None, fe_reference=None, fe_history=None):
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import benchmark_engine, validate_outputs
   from openpilot.tools.jetson.trt_diagnostics import BuildSummary, instrument_builder, MODEL_SHA
@@ -575,6 +575,13 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           or type(workspace) is not int or workspace < 256 << 20):
         raise ValueError('Missing FE reference or incompatible memory profile')
 
+      if trial.get('paced') == 'continuous':
+        row['paced_mode'] = 'continuous'
+        if fe_history is None or fe_history.receipt is None or fe_history.deadline_ns != trial.get('fe_deadline_ns'):
+          raise ValueError('Missing FE continuous reference')
+        fe_history.check_budget()
+      elif fe_history is not None or type(trial.get('paced', False)) is not bool:
+        raise ValueError('Unexpected FE replay mode')
       expected_marks = iter(_BUILD_MARKS.values())
       row.pop('serialized_plan_sha256', None)
 
@@ -799,7 +806,19 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       row['reference_status'] = 'original_cpu_replay_compared'
       if not fe_gelu.accepted(gpu, require_timing=True):
         raise ValueError('FE GPU replay differs from original CPU or missed the 50 ms call budget')
-      if trial.get('paced') is True:
+      if trial.get('paced') == 'continuous':
+        row['state'] = 'fe_paced'
+        stamps['paced'] = time.monotonic_ns()
+        _fe_paced_clock(row)
+        try:
+          row['paced'] = fe_history.replay(fe_reference, replay, row)
+        except TimeoutError:
+          row['state'] = 'fe_paced_budget'
+          raise
+        _inference_boundary(row, 'paced')
+        if not fe_gelu.continuous_module().continuous_passed(row['paced'], fe_history.receipt, row['plan_sha256']):
+          raise ValueError('FE continuous Jetlink replay failed')
+      elif trial.get('paced') is True:
         row['state'] = 'fe_paced'
         stamps['paced'] = time.monotonic_ns()
         row['paced'] = fe_gelu.paced_replay(fe_reference, replay, plan_sha256=row['plan_sha256'], observe=fe_gelu.panel_sample,
@@ -841,6 +860,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         row['reference_status'] = 'unavailable'
         row['reference_error'] = f'{type(error).__name__}: {error}'[:600]
   except Exception as error:
+    if isinstance(error, fe_gelu.ContinuousBudgetError):
+      row['state'] = 'fe_paced_budget'
     row.update(failed_phase=row['state'], state='failed', error=f'{type(error).__name__}: {error}'[:1600])
   finally:
     # Defer updating the report until CUDA allocations have been released.
@@ -918,6 +939,7 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
   """The parent's existing Offroad/timeout/configuration guards cover every trial."""
   import os
   import sys
+  from openpilot.tools.jetson import fe_gelu
   from openpilot.tools.jetson.prepare_engine import MODEL, store, runtime_preflight, digest
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   result = {'state': 'running', 'phase': 'experiment_matrix', 'model_sha256': MODEL_SHA,
@@ -928,14 +950,20 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     os.setsid()
   report = stage / 'result.json'
   store(report, result)
+  history = None
   try:
-    from openpilot.tools.jetson import fe_gelu
     search = [str(release), str(release / 'carrot-server/third_party/jetlink')]
     sys.path[:0] = search[::-1] if selected_trial == fe_gelu.TRIAL else search
     fe_reference = None
     if selected_trial == fe_gelu.TRIAL:
       result['current_trial'] = selected_trial
-      trial, fe_reference = fe_gelu.isolated_comparison(release / MODEL, stage / 'models', result, sidecar=fe_sidecar)
+      if paced == 'continuous':
+        history = fe_gelu.continuous_module().ContinuousHistory(stage, fe_deadline_ns)
+      elif type(paced) is not bool:
+        raise ValueError('Unexpected FE replay mode')
+      trial, fe_reference = fe_gelu.isolated_comparison(release / MODEL, stage / 'models', result, sidecar=fe_sidecar, history=history)
+      if history is not None:
+        history.check_budget()
       if not fe_cpu_reserved(result.get('heap')):
         raise MemoryError('FE CPU reserve below 2 GiB or unknown')
       trials = [dict(trial, paced=paced, optimization_level=1, fe_deadline_ns=fe_deadline_ns)]
@@ -967,7 +995,7 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
         result['current_trial'] = trial['name']
         store(report, result)
         row, values = run_trial(trial, stage / trial['name'], samples, builder=build, engine_type=checked, trt=trt,
-                                native_reference=baseline, workspace=workspace, fe_reference=fe_reference)
+                                native_reference=baseline, workspace=workspace, fe_reference=fe_reference, fe_history=history)
         result['trials'].append(row)
         if selected_trial == fe_gelu.TRIAL and row['state'] != 'fe_replay_passed':
           raise ValueError(row.get('error') or row.get('cleanup_error') or 'Incomplete FE replay')
@@ -977,6 +1005,10 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
         store(report, result)
     result['state'] = 'passed'  # Matrix collection only; parent never publishes experimental plans.
   except BaseException as error:
+    if paced == 'continuous' and isinstance(error, fe_gelu.ContinuousBudgetError):
+      result['continuous_budget_lost'] = True
     result.update(state='failed', error=f'{type(error).__name__}: {error}'[:1600])
   finally:
+    if history is not None:
+      history.close()
     store(report, result)

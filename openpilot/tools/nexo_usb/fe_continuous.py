@@ -86,11 +86,15 @@ class _Reference(NamedTuple):
   binding: bytes
 
 
-def _binding(spec, frames, rows):
+def _binding_digest(spec, frames, owner):
   import numpy as np
   from openpilot.tools.jetson.fe_ort import VERSION
-  identity = [os.getpid(), platform.machine(), np.__version__, VERSION, MODEL_SHA, fe.CANDIDATE, frames]
-  h = hashlib.sha256(fe._interface_hash(identity, spec.to_dict()).encode('ascii'))
+  identity = [owner, platform.machine(), np.__version__, VERSION, MODEL_SHA, fe.CANDIDATE, frames]
+  return hashlib.sha256(fe._interface_hash(identity, spec.to_dict()).encode('ascii'))
+
+
+def _binding(spec, frames, rows):
+  h = _binding_digest(spec, frames, os.getpid())
   if type(rows) is not tuple or len(rows) != frames:
     raise ValueError('Incomplete FE reference')
   for row in rows:
@@ -108,14 +112,13 @@ def _stimulus_hash(image, packed):
   return h.digest()
 
 
-def _capture(spec, frames, run):
+def _records(spec, frames, run):
   """Advance only the original UINT8 queues. Store two digests and one complete FP16 output per frame."""
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import validate_outputs
   _contract(spec, frames)
   source, inputs = fe.recurrent_buffers(spec, original=True)
   state = np.zeros(spec.packed_nelem, np.float32)
-  records = []
   for image, controls in _stimuli(spec, frames):
     state[:12] = controls
     raw = _stimulus_hash(image, state)
@@ -125,10 +128,122 @@ def _capture(spec, frames, run):
     expected = run(fe._readonly_feeds(inputs))
     validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
     values = expected['outputs']
-    records.append(raw + normalized + values.tobytes())
+    yield raw + normalized + values.tobytes()
     state[12:] = values[0, spec.output_slices['hidden_state']]
-  rows = tuple(records)
+
+
+def _capture(spec, frames, run):
+  rows = tuple(_records(spec, frames, run))
   return _Reference(rows, _binding(spec, frames, rows))
+
+
+class ContinuousHistory:
+  """Single-use CPU child -> supervised GPU worker. No pathname, published cache or external loader."""
+
+  def __init__(self, directory, deadline_ns):
+    self.deadline_ns = deadline_ns
+    self.owner = os.getpid()
+    self.receipt = None
+    self.check_budget()
+    # Keep the 44.8 MiB of outputs and hashes off the TensorRT builder heap.
+    self.stream = tempfile.TemporaryFile(dir=directory)
+
+  def close(self):
+    self.stream.close()
+
+  def check_budget(self):
+    from openpilot.tools.jetson.fe_study import WATCHDOG_S
+    if type(self.deadline_ns) is not int or not fe.PACED_FRAMES * fe.PERIOD_NS < self.deadline_ns - time.monotonic_ns() <= WATCHDOG_S * 10**9:
+      raise fe.ContinuousBudgetError('Insufficient FE time for a continuous replay')
+
+  def write(self, source, baseline):
+    from openpilot.tools.jetson.fe_ort import VERSION
+    _, spec, identity, _ = baseline
+    if os.getppid() != self.owner or identity.get('version') != VERSION or digest(source) != MODEL_SHA:
+      raise ValueError('Unexpected continuous CPU source')
+    self.check_budget()
+    fe.require_reserve()
+    with closing(CPUReference(source, threads=1, bounded_memory=True)) as cpu:
+      run = fe.checked_cpu_runner(cpu, set(), VERSION)
+      receipt = self._transfer(spec, identity, os.getpid(), _records(spec, fe.PACED_FRAMES, run))
+    self.stream.flush()
+    if digest(source) != MODEL_SHA:
+      raise ValueError('Continuous CPU model changed')
+    return receipt
+
+  def _transfer(self, spec, identity, child, records=None):
+    # The same verified spec, library versions and run_id must survive the fork.
+    # Hash exactly the bytes generated in the child and re-read them in the parent.
+    reference = _binding_digest(spec, fe.PACED_FRAMES, self.owner)
+    outputs = hashlib.sha256()
+    if records is None:
+      self.stream.seek(0)
+    width = 64 + 2576 * 2
+    for i in range(fe.PACED_FRAMES):
+      self.check_budget()
+      if i % 32 == 0:
+        fe.require_reserve()
+      row = self.stream.read(width) if records is None else next(records, None)
+      if type(row) is not bytes or len(row) != width:
+        raise ValueError('Incomplete FE continuous history')
+      if records is not None and self.stream.write(row) != width:
+        raise OSError('Short continuous reference write')
+      reference.update(row)
+      outputs.update(row[64:])
+    extra = self.stream.read(1) if records is None else next(records, None)
+    if extra != (b'' if records is None else None):
+      raise ValueError('Extra FE continuous history')
+    self.check_budget()
+    return dict(worker_pid=self.owner, cpu_pid=child, source_sha256=fe.reference_binding(identity),
+                reference_sha256=reference.hexdigest(), output_sha256=outputs.hexdigest())
+
+  def accept(self, child, baseline, receipt):
+    from openpilot.tools.jetson.fe_ort import VERSION
+    _, spec, identity, _ = baseline
+    if (self.owner != os.getpid() or self.receipt is not None or type(child) is not int or child <= 0 or child == self.owner
+        or identity.get('version') != VERSION or not isinstance(receipt, dict)
+        or type(receipt.get('cpu_pid')) is not int or type(receipt.get('worker_pid')) is not int
+        or receipt != self._transfer(spec, identity, child)):
+      raise ValueError('Foreign or damaged FE continuous history')
+    self.receipt = receipt.copy()
+
+  def replay(self, baseline, run, row):
+    # Load only after the 148-frame numerical, readback and timing checks.
+    _, spec, identity, _ = baseline
+    if (self.owner != os.getpid() or self.receipt is None or row['fe_deadline_ns'] != self.deadline_ns
+        or self.receipt['source_sha256'] != fe.reference_binding(identity)):
+      raise ValueError('Unexpected continuous GPU worker')
+    self.check_budget()
+    fe.require_reserve()
+    self.stream.seek(0)
+    rows = tuple(self.stream.read(64 + 2576 * 2) for _ in range(fe.PACED_FRAMES))
+    if self.stream.read(1):
+      raise ValueError('Extra FE continuous history')
+    self.close()
+    saved = _Reference(rows, bytes.fromhex(self.receipt['reference_sha256']))
+    fe.require_reserve()
+    # paced_continuous recomputes the binding after loading, before creating a new Jetlink session.
+    result = paced_continuous(spec, saved, run, plan_sha256=row['plan_sha256'], deadline_ns=self.deadline_ns, observe=fe.panel_sample)
+    row['paced_remaining_ns'] = result['paced_remaining_ns']
+    return result
+
+
+def continuous_passed(record, receipt, plan):
+  if not isinstance(record, dict) or not isinstance(receipt, dict) or not fe._sha(plan):
+    return False
+  reference, output = receipt.get('reference_sha256'), receipt.get('output_sha256')
+  return (fe._sha(reference) and fe._sha(output)
+          and record.get('continuous_checks_passed') is True and 'replay_sha256' not in record
+          and record.get('driving_approved') is False and record.get('gpu_verified') is False
+          and record.get('synthetic') is True and record.get('native_cast') is False
+          and record.get('continuous_reference_sha256') == reference and record.get('continuous_output_sha256') == output
+          and record.get('continuous_sha256') == _continuous_digest(reference, plan, output)
+          and type(record.get('jetlink_frames')) is int and record['jetlink_frames'] == fe.PACED_FRAMES
+          and type(record.get('jetlink_resets')) is int and record['jetlink_resets'] == 1 and fe._paced_checks(record))
+
+
+def _continuous_digest(reference, plan, output):
+  return hashlib.sha256(b'FE-continuous-v1' + bytes.fromhex(reference + plan + output)).hexdigest()
 
 
 def _trial_cast(enabled):
@@ -179,8 +294,8 @@ def paced_continuous(spec, reference, run, *, plan_sha256, deadline_ns, sleep=ti
                                          jetlink=True, image_cast=_trial_cast(native_cast))
   result.update(gpu_verified=False, driving_approved=False, synthetic=True, native_cast=native_cast, paced_remaining_ns=budget['paced_remaining_ns'])
   if output_hash is not None:
-    result['continuous_sha256'] = hashlib.sha256(b'FE-continuous-v1' + reference.binding +
-                                               bytes.fromhex(plan_sha256 + output_hash)).hexdigest()
+    result.update(continuous_reference_sha256=reference.binding.hex(), continuous_output_sha256=output_hash,
+                  continuous_sha256=_continuous_digest(reference.binding.hex(), plan_sha256, output_hash))
   result['continuous_checks_passed'] = (output_hash is not None and result['jetlink_frames'] == frames
                                         and result['jetlink_resets'] == 1 and fe._paced_checks(result))
   return result

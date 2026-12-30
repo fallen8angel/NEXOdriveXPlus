@@ -74,18 +74,23 @@ def release_unused():
               available_after_kib=current >> 10)
 
 
-def prepare_comparison(source, directory, result, *, run_id=None):
+class ContinuousBudgetError(TimeoutError):
+  """The remaining watchdog window cannot contain one full continuous trial."""
+
+
+def prepare_comparison(source, directory, result, *, run_id=None, check_budget=None):
   """Finish both CPU sessions before importing TensorRT or initialising CUDA in this worker."""
   memory = result['heap'] = {}
   trial = export(source, directory)
   memory['export'] = release_unused()
   require_reserve()
-  baseline = reference(source)
+  guards = {} if check_budget is None else {'check_budget': check_budget}
+  baseline = reference(source, **guards)
   if run_id is not None:
     baseline[2]['run_id'] = run_id
   memory['reference'] = release_unused()
   require_reserve()
-  result['cpu_replay'] = cpu_check(trial, baseline=baseline, jetlink=True)
+  result['cpu_replay'] = cpu_check(trial, baseline=baseline, jetlink=True, **guards)
   memory['cpu'] = release_unused()
   if not accepted(result['cpu_replay']) or not complete_link(result['cpu_replay']):
     raise ValueError('FE CPU parity failed before TensorRT build')
@@ -93,20 +98,37 @@ def prepare_comparison(source, directory, result, *, run_id=None):
   return trial, baseline
 
 
-def _cpu_payload(stream, source, directory, *, sidecar=False, run_id=None):
+def continuous_module():
+  # The checked bench ZIP flattens nexo_usb/fe_continuous.py beside this module.
+  from zipimport import zipimporter
+  if isinstance(__loader__, zipimporter):
+    from openpilot.tools.jetson import fe_continuous
+    if Path(fe_continuous.__file__).parent != Path(__file__).parent:
+      raise ImportError('Unpinned FE continuous worker')
+  else:
+    from openpilot.tools.nexo_usb import fe_continuous
+  return fe_continuous
+
+
+def _cpu_payload(stream, source, directory, *, sidecar=False, run_id=None, history=None):
   """Anonymous, bounded handoff. Never pickle objects, inputs or ORT sessions."""
   evidence = {}
+  from contextlib import nullcontext
+  from openpilot.tools.jetson import fe_ort
   try:
-    if sidecar:
-      from openpilot.tools.jetson import fe_ort
-      with fe_ort.cpu_package(directory.parent):
-        trial, (contract, spec, reference_info, outputs) = prepare_comparison(source, directory, evidence, run_id=run_id)
+    with fe_ort.cpu_package(directory.parent) if sidecar else nullcontext():
+      guards = {} if history is None else {'check_budget': history.check_budget}
+      trial, baseline = prepare_comparison(source, directory, evidence, run_id=run_id, **guards)
+      contract, spec, reference_info, outputs = baseline
+      if sidecar:
         if reference_info.get('version') != fe_ort.VERSION:
           raise ValueError('Unexpected CPU package version')
         evidence['ort_sidecar_loaded'] = True
-    else:
-      trial, (contract, spec, reference_info, outputs) = prepare_comparison(source, directory, evidence, run_id=run_id)
-  except Exception:
+      if history is not None:
+        evidence['continuous_cpu'] = history.write(source, baseline)
+  except Exception as error:
+    if isinstance(error, ContinuousBudgetError) and history is not None:
+      evidence['continuous_budget_lost'] = True
     # Keep CPU mismatches available to the supervisor without exception text or filenames.
     stream.write(json.dumps({'failed': True, **evidence}, allow_nan=False).encode() + b'\n')
     return
@@ -118,13 +140,18 @@ def _cpu_payload(stream, source, directory, *, sidecar=False, run_id=None):
     stream.write(data)
 
 
-def _consume_cpu(stream, source, directory, result, *, sidecar=False, run_id=None):
+def _consume_cpu(stream, source, directory, result, *, sidecar=False, run_id=None, history=None, child=None):
   stream.seek(0)
   header = stream.readline(128 << 10)
   if not header.endswith(b'\n'):
     raise ValueError('Invalid CPU handoff')
   record = json.loads(header)
   cpu = record.get('cpu_replay')
+  if history is not None and record.get('failed') is True and record.get('continuous_budget_lost') is True:
+    result['continuous_budget_lost'] = True
+    raise ContinuousBudgetError('Continuous reference exceeded its preparation budget')
+  if ('continuous_cpu' in record) != (history is not None):
+    raise ValueError('Missing or unexpected FE continuous reference')
   if not accepted(cpu):
     result.update({key: record[key] for key in ('cpu_replay', 'heap') if key in record})
     raise ValueError('FE CPU preparation or parity failed')
@@ -176,10 +203,14 @@ def _consume_cpu(stream, source, directory, result, *, sidecar=False, run_id=Non
   if stream.read(1) or not checksum.hexdigest() == cpu['reference_outputs_sha256'] == cpu['candidate_outputs_sha256']:
     raise ValueError('Incomplete or altered CPU reference')
   result.update({key: record[key] for key in ('cpu_replay', 'heap', 'ort_sidecar_loaded') if key in record})
-  return trial, (contract, spec, reference_info, tuple(frames))
+  baseline = (contract, spec, reference_info, tuple(frames))
+  if history is not None:
+    history.accept(child, baseline, record['continuous_cpu'])
+    result['continuous_cpu'] = history.receipt
+  return trial, baseline
 
 
-def isolated_comparison(source, directory, result, *, sidecar=False):
+def isolated_comparison(source, directory, result, *, sidecar=False, history=None):
   """Release the entire CPU allocator and ORT runtime before CUDA, within the guarded worker group."""
   import ctypes
   import os
@@ -198,7 +229,7 @@ def isolated_comparison(source, directory, result, *, sidecar=False):
       try:
         if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
           os._exit(2)
-        _cpu_payload(stream, source, directory, sidecar=sidecar, run_id=run_id)
+        _cpu_payload(stream, source, directory, sidecar=sidecar, run_id=run_id, history=history)
         stream.flush()
       except BaseException:
         os._exit(1)
@@ -208,7 +239,7 @@ def isolated_comparison(source, directory, result, *, sidecar=False):
     result['cpu_peak_kib'] = usage.ru_maxrss
     if status != 0:
       raise RuntimeError('FE CPU process did not exit cleanly')
-    trial, baseline = _consume_cpu(stream, source, directory, result, sidecar=sidecar, run_id=run_id)
+    trial, baseline = _consume_cpu(stream, source, directory, result, sidecar=sidecar, run_id=run_id, history=history, child=child)
   result['heap']['handoff'] = release_unused()
   require_reserve()
   return trial, baseline
@@ -458,11 +489,13 @@ def _verified_frames(evidence):
   return frames
 
 
-def checked_cpu_runner(cpu, images, version):
+def checked_cpu_runner(cpu, images, version, *, check_budget=None):
   """Bind FE comparison to the original CPU session and bounded allocator settings."""
   session = cpu.session
 
   def check():
+    if check_budget is not None:
+      check_budget()
     if (cpu.session is not session or session.get_providers() != ['CPUExecutionProvider']
         or not isinstance(version, str) or not version.strip() or cpu.evidence.get('version') != version
         or cpu.evidence.get('graph_optimization') != 'disabled' or cpu.fp16_images != images):
@@ -483,7 +516,7 @@ def checked_cpu_runner(cpu, images, version):
   return run
 
 
-def reference(source):
+def reference(source, *, check_budget=None):
   """Close ORT before the second session or TRT. Keep 762,496 output bytes, no images."""
   import numpy as np
   from jetlink.onnx_meta import OnnxMeta
@@ -509,7 +542,7 @@ def reference(source):
   outputs = []
   frames = []
   with closing(accuracy.CPUReference(source, threads=1, bounded_memory=True)) as original:
-    run = checked_cpu_runner(original, set(), original.evidence.get('version'))
+    run = checked_cpu_runner(original, set(), original.evidence.get('version'), check_budget=check_budget)
 
     def step(group, inputs):
       frames.append(_input_hash(inputs, original=True))
@@ -633,16 +666,16 @@ def compare(baseline, run, *, audit=None, timings=None, jetlink=False):
   return report
 
 
-def cpu_check(trial, *, baseline=None, jetlink=False):
+def cpu_check(trial, *, baseline=None, jetlink=False, check_budget=None):
   from openpilot.tools.jetson.model_accuracy import CPUReference
   from openpilot.tools.jetson.prepare_engine import digest
   path = Path(trial['onnx'])
   if digest(path) != CANDIDATE:
     raise ValueError('FE candidate changed before reference check')
   if baseline is None:
-    baseline = reference(Path(trial['source']))
+    baseline = reference(Path(trial['source']), check_budget=check_budget)
   with closing(CPUReference(path, threads=1, bounded_memory=True)) as candidate:
-    run = checked_cpu_runner(candidate, {'img', 'big_img'}, baseline[2].get('version'))
+    run = checked_cpu_runner(candidate, {'img', 'big_img'}, baseline[2].get('version'), check_budget=check_budget)
     return compare(baseline, lambda inputs: run(_readonly_feeds(inputs)), jetlink=jetlink)
 
 

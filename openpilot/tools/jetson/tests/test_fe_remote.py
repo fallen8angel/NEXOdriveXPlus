@@ -112,7 +112,7 @@ def test_no_automatic_trial_after_memory_wait(monkeypatch):
     fe_bench.main()
 
 
-@pytest.mark.parametrize('case', ['stable', 'changed', 'low', 'lease'])
+@pytest.mark.parametrize('case', ['stable', 'changed', 'low', 'lease', 'invalid', 'last_low'])
 def test_memory_observation_does_not_start_worker(monkeypatch, case):
   closed = []
   lease = SimpleNamespace(start=lambda: None, allowed=lambda: case != 'lease',
@@ -120,11 +120,16 @@ def test_memory_observation_does_not_start_worker(monkeypatch, case):
   now = [0.]
   def sleep(seconds):
     now[0] += seconds
+  reads = 0
   def read():
-    return dict(MemAvailable_bytes=supervisor.START_MIN - int(case == 'low'), MemTotal_bytes=8 << 30)
-  def wait(*args):
-    return supervisor.wait_for_headroom(*args, read=read, clock=lambda: now[0], sleep=sleep)
-  mock = SimpleNamespace(GuardLease=lambda _: lease, wait_for_headroom=wait, DISK_MIN=4096 << 20, available=lambda: supervisor.START_MIN)
+    nonlocal reads
+    reads += 1
+    low = case == 'low' or (case == 'last_low' and reads > supervisor.WARM_STABLE_SAMPLES)
+    return dict(MemAvailable_bytes=supervisor.START_MIN - int(low), MemTotal_bytes=(32 if case == 'invalid' else 8) << 30)
+  def wait(*args, **kwargs):
+    return supervisor.wait_for_headroom(*args, **kwargs, clock=lambda: now[0], sleep=sleep)
+  monkeypatch.setattr('openpilot.tools.jetson.engine_experiments._host_memory', read)
+  mock = SimpleNamespace(GuardLease=lambda _: lease, wait_for_headroom=wait, DISK_MIN=4096 << 20, START_MIN=supervisor.START_MIN)
   monkeypatch.setattr(fe_study, 'reverse', lambda port: port)
   monkeypatch.setattr(fe_study, 'shutil', SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=4096 << 20)))
   report = {}

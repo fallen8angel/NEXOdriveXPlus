@@ -150,6 +150,20 @@ def _phase_costs(row):
   return elapsed
 
 
+def _continuous_ok(record, receipt, row, short, phases):
+  """A continuous history has its own CPU data and must fit the same absolute watchdog."""
+  if (not isinstance(receipt, dict) or not isinstance(record, dict)
+      or not isinstance(phases, dict) or 'paced' not in phases
+      or not all(type(receipt.get(k)) is int and receipt[k] > 0 for k in ('worker_pid', 'cpu_pid'))
+      or receipt['worker_pid'] == receipt['cpu_pid'] or receipt.get('source_sha256') != short
+      or type(record.get('paced_remaining_ns')) is not int or record['paced_remaining_ns'] != row.get('paced_remaining_ns')
+      or not fe_gelu.continuous_module().continuous_passed(record, receipt, row['plan_sha256'])):
+    return False
+  origin = WATCHDOG_S * 10**9 - record['paced_remaining_ns']
+  start = sum(value for key, value in phases.items() if key not in ('paced', 'cleanup'))
+  return start <= origin < start + phases['paced'] - (fe_gelu.PACED_FRAMES - 1) * fe_gelu.PERIOD_NS
+
+
 def verdict(result, *, paced=False):
   """Validate the complete experiment again before reporting any parity."""
   from openpilot.tools.jetson.engine_experiments import fe_build_minimum, fe_cpu_reserved, fe_heap_reserved, fe_load_minimum
@@ -322,17 +336,30 @@ def verdict(result, *, paced=False):
         answer[target+'_'+key] = {k: v for k, v in values.items() if type(v) in (int, float) and k in (
           'frames', 'elements', 'different_values', 'first_difference', 'max_abs_error', 'first_index', 'signed_zeros', 'hidden_differences',
           'samples', 'maximum', 'p95', 'at_least_50_ms')}
+  continuous = paced == 'continuous'
+  if (type(paced) is not bool and not continuous) or (not continuous and (
+      'continuous_cpu' in result or 'continuous_budget_lost' in result or row.get('paced_mode') == 'continuous'
+      or (isinstance(row.get('paced'), dict) and any(k.startswith('continuous_') for k in row['paced'])))):
+    return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if paced:
     record = row.get('paced')
     budget = row.get('paced_remaining_ns')
     if type(budget) is int and 0 <= budget <= WATCHDOG_S * 10**9:
       answer['paced_remaining_ns'] = budget
-    if ('cleanup_error' not in row and (row.get('failed_phase') == 'fe_paced_budget'
+    if ('cleanup_error' not in row and ((continuous and result.get('continuous_budget_lost') is True)
+                                       or row.get('failed_phase') == 'fe_paced_budget'
                                        or (checked and answer.get('paced_remaining_ns', 0) < fe.PACED_FRAMES * fe.PERIOD_NS))):
       return dict(answer, synthetic_passed=False, reason='GPU_9001_BUDGET')
-    paced_ok = fe.paced_passed(record, require_jetlink=True)
-    if checked:
-      paced_ok = paced_ok and record['replay_sha256'] == answer['replay_sha256']
+    if continuous:
+      receipt = result.get('continuous_cpu')
+      paced_ok = (checked and row.get('paced_mode') == 'continuous' and cpu['reference'].get('version') == fe_ort.VERSION
+                  and _continuous_ok(record, receipt, row, answer['reference_sha256'], phases))
+      if paced_ok:
+        answer.update(continuous_reference_sha256=receipt['reference_sha256'], continuous_output_sha256=receipt['output_sha256'])
+    else:
+      paced_ok = fe.paced_passed(record, require_jetlink=True)
+      if checked:
+        paced_ok = paced_ok and record['replay_sha256'] == answer['replay_sha256']
     if isinstance(record, dict):
       panel = record.get('panel')
       if isinstance(panel, dict):
@@ -353,7 +380,9 @@ def verdict(result, *, paced=False):
                      *fe.TIMING_FAILURE_KEYS)
       answer['paced'] = {k: record[k] for k in timing_keys if type(record.get(k)) is int}
       if paced_ok:
-        answer['paced']['replay_sha256'] = record['replay_sha256']
+        answer['paced']['replay_sha256'] = answer['replay_sha256'] if continuous else record['replay_sha256']
+        if continuous:
+          answer['paced'].update({k: record[k] for k in ('continuous_reference_sha256', 'continuous_output_sha256', 'continuous_sha256')})
       if isinstance(metrics, dict):
         answer['paced'].update({k: metrics[k] for k in ('frames', 'elements', 'different_values', 'first_difference',
                                  'first_index', 'signed_zeros', 'hidden_differences') if type(metrics.get(k)) is int})
@@ -362,7 +391,7 @@ def verdict(result, *, paced=False):
         error = metrics.get('max_abs_error')
         if type(error) in (int, float) and 0 <= error <= 2 * 65504:
           answer['paced']['max_abs_error'] = error
-    if not paced_ok and (checked or record is not None):
+    if not paced_ok and (checked or isinstance(record, dict)):
       return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if not checked:
     low_observed = any(answer.get(key, 2048) < 2048 for key in ('build_min_mib', 'sampled_build_min_mib', 'load_min_mib',
@@ -536,6 +565,10 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
     check_runtime(root, release, json.loads(config))
     record = json.loads((stage/'result.json').read_text())
     result = verdict(record, paced=paced)
+    if paced == 'continuous' and result['synthetic_passed']:
+      long_row = record['trials'][0]
+      require(long_row['fe_deadline_ns'] == deadline_ns and long_row['fe_stage_ns']['closed'] <= time.monotonic_ns()
+              and record['continuous_cpu']['worker_pid'] == child.pid, 'CONTINUOUS_WATCHDOG')
     if observer is not None and 'paced' in result.get('phase_elapsed_ns', {}):
       summary = observer.summary(record['trials'][0], deadline_ns)
       if summary is not None:
@@ -544,7 +577,7 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
       cpu = record.get('cpu_replay')
       result['ort_sidecar_loaded'] = (record.get('ort_sidecar_loaded') is True and fe_gelu.accepted(cpu)
                                       and cpu['reference'].get('version') == fe_ort.VERSION)
-      if not result['ort_sidecar_loaded'] and 'cpu_replay' not in record:
+      if not result['ort_sidecar_loaded'] and 'cpu_replay' not in record and result.get('reason') != 'GPU_9001_BUDGET':
         result['reason'] = 'ORT_OR_CPU_PREPARATION'
       require(not result['synthetic_passed'] or result['ort_sidecar_loaded'], 'ORT_LOAD_UNVERIFIED')
     result.update(min_ram_mib=stats['minimum_available_bytes'] >> 20, memory_samples=entry['samples'],
@@ -600,17 +633,22 @@ def host_boot(path=Path('/usr/lib/systemd/system-generators/nexo-fe-boot'), sock
 
 def inspect_memory(supervisor, current, cache, port, report):
   """Inspection only. A stable interval cannot schedule an engine build."""
+  from openpilot.tools.jetson.engine_experiments import fe_host_memory
   lease = supervisor.GuardLease(lambda: reverse(port) == port)
   try:
     lease.start()
-    result = supervisor.wait_for_headroom(lease.allowed, current, lambda: shutil.disk_usage(cache).free >= supervisor.DISK_MIN)
+    result = supervisor.wait_for_headroom(lease.allowed, current, lambda: shutil.disk_usage(cache).free >= supervisor.DISK_MIN,
+                                          read=fe_host_memory)
     require(lease.allowed() and current(), 'INSPECTION_GUARD')
   finally:
     require(lease.close() and not lease.failure, 'WATCHDOG_CLOSE')
   require(reverse(port) == port and current(), 'INSPECTION_GUARD')
+  final = fe_host_memory()
+  require(final, 'RAM_RESERVE')
   report.update(memory_samples=result['samples'], stable_samples=result['longest_stable_samples'],
-                ram_mib=supervisor.available() >> 20, free_mib=shutil.disk_usage(cache).free >> 20)
+                ram_mib=final['MemAvailable_bytes'] >> 20, free_mib=shutil.disk_usage(cache).free >> 20)
   require(result['status'] == 'entry_headroom_observed', result['status'])
+  require(final['MemAvailable_bytes'] >= supervisor.START_MIN, 'RAM_RESERVE')
 
 
 def _environment(root, report):
@@ -819,7 +857,7 @@ def parked_main(*, resources=False):
 
 
 def study(root, run, report, *, wait_memory=False, paced=False):
-  require(not paced or run is True, 'BENCH_ONLY')
+  require((type(paced) is bool or paced == 'continuous') and (not paced or run is True), 'BENCH_ONLY')
   require(not (run and wait_memory), 'INSPECTION_ONLY')
   supervisor, release, config, cache, missing = _environment(root, report)
   if run or wait_memory:
