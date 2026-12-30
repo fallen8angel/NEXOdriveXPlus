@@ -481,3 +481,30 @@ def test_hangul_blocks_verify_every_rectangle_and_pixel_before_restoring(monkeyp
   else:
     assert atlas._read_mask(renderer, font, 2) is None
     assert len(calls) == int(fault not in ('code', 'count', 'pbo'))
+
+
+@pytest.mark.parametrize('mode', ['trial', 'disabled', 'not_owner', 'foreign', 'warm', 'plain'])
+def test_atlas_points_do_not_pin_an_unused_tuple(monkeypatch, mode):
+  from functools import lru_cache
+  import hashlib
+  from array import array
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '0' if mode == 'not_owner' else '1')
+  monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '0' if mode == 'disabled' else '1')
+  rl = object()
+
+  @lru_cache(maxsize=1)
+  def _navi_font_codepoints():
+    return (*range(0x20, 0x0250), *range(0x2000, 0x2070), 0x20A9, *range(0x3131, 0x3190), *range(0xAC00, 0xD7A4))
+
+  load = _navi_font_codepoints
+  if mode == 'warm':
+    load()
+  renderer = NS(_navi_font_codepoints=load.__wrapped__ if mode == 'plain' else load,
+                _create_stroked_text_texture=NS(_fe_masks=rl),
+                _world_label_texture=NS(_fe_masks=object() if mode == 'foreign' else rl))
+  points = atlas._atlas_points(renderer, rl)
+  assert len(points) == 11940
+  assert hashlib.sha256(array('i', points)).hexdigest() == '9fd6886fce63f206a1600d923fe5ffaefaa2378822be07649bfe0f61b79d90ae'
+  assert load.cache_info().currsize == int(mode not in ('trial', 'plain'))
+  assert load.cache_info().hits == int(mode == 'warm')
+  assert load() == points

@@ -557,6 +557,20 @@ def _from_image(gl, font, rl, atlas):
   return None
 
 
+def _atlas_points(renderer, rl):
+  # defer_hangul pins both methods to the FE renderer and this raylib.
+  # The one-time atlas upload needs the tuple only until CFFI copies it.
+  load = renderer._navi_font_codepoints
+  if (os.environ.get('NEXO_PANEL_OWNER') == '1' and os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') == '1'
+      and all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
+              for name in ('_create_stroked_text_texture', '_world_label_texture'))):
+    original = getattr(load, '__wrapped__', None)
+    if (getattr(original, '__name__', None) == '_navi_font_codepoints'
+        and callable(getattr(load, 'cache_info', None)) and not load.cache_info().currsize):
+      return original()
+  return load()
+
+
 def direct(renderer, rl, size):
   """Skip the initial 64 MiB GPU upload for the exact FE font and pinned raylib only."""
   import raylib
@@ -574,7 +588,7 @@ def direct(renderer, rl, size):
   ttf = candidate.read_bytes()
   if hashlib.sha256(ttf).hexdigest() != 'e1656b065f0249609b86139a30abba71f0a37edb2f0b325f6f7e9f5d35979de1':
     return None
-  points = ffi.new('int[]', renderer._navi_font_codepoints())
+  points = ffi.new('int[]', _atlas_points(renderer, rl))
   if hashlib.sha256(ffi.buffer(points)).hexdigest() != '9fd6886fce63f206a1600d923fe5ffaefaa2378822be07649bfe0f61b79d90ae':
     return None
   font = ffi.new('Font *')
