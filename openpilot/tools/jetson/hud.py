@@ -1087,13 +1087,19 @@ def trim_after_assets(open_renderer, rl=None):
             trim_glibc_heap()
         except Exception:
           pass  # Unsupported texture, driver or asset. Retain the ordinary renderer.
+      if RENDER_TIMING.get('native_panel_heap') is True:
+        # Fonts are loaded. Let glibc reuse a full 464 x 1920 RGBA buffer
+        # without mapping fresh pages on every capture. No live frame is held.
+        from openpilot.tools.jetson.display_owner import bound_panel_heap
+        RENDER_TIMING['native_frame_heap'] = bound_panel_heap(4 << 20)
       loaded = _startup_memory()
       if initial and loaded:
         RENDER_TIMING['start_assets'] = (initial, loaded)
       if 'imports' in _STARTUP:
         _startup_point('ready')
         _STARTUP.update(pid=os.getpid(), **{k: v for k, v in RENDER_TIMING.items()
-                         if k in ('start_font', 'start_assets', 'start_font_rows', 'start_font_r8', 'start_font_copy_ms', 'native_panel_heap')})
+                         if k in ('start_font', 'start_assets', 'start_font_rows', 'start_font_r8', 'start_font_copy_ms',
+                                  'native_panel_heap', 'native_frame_heap')})
       if RENDER_TIMING.get('renderer_heap_trial'):
         from openpilot.tools.jetson.hud_encoder import renderer_heap_trial
         RENDER_TIMING['renderer_frame_heap_trial'] = renderer_heap_trial(rendering=True)

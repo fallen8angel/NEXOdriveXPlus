@@ -464,6 +464,20 @@ def test_tile_allocation_failure_keeps_warning(monkeypatch):
   assert encoder.waiting_frame(462, 1920, True) == original
 
 
+@pytest.mark.parametrize('initial,success', [(False, True), (True, True), (True, False)])
+def test_native_renderer_reuses_frame_heap_only_after_first_open(monkeypatch, initial, success):
+  from openpilot.tools.jetson import display_owner, hud
+  events = []
+  monkeypatch.setattr(hud, 'RENDER_TIMING', dict(native_panel_heap=initial))
+  monkeypatch.setattr(hud, '_STARTUP', {})
+  monkeypatch.setattr(display_owner, 'bound_panel_heap', lambda size: events.append(size) or success)
+  wrapped = hud.trim_after_assets(lambda renderer: events.append('opened'))
+  wrapped(None)
+  wrapped(None)
+  assert events == (['opened', 4 << 20, 'opened'] if initial else ['opened', 'opened'])
+  assert hud.RENDER_TIMING.get('native_frame_heap') is (success if initial else None)
+
+
 @pytest.mark.parametrize('success', [False, True])
 def test_renderer_heap_transition_after_assets_once(monkeypatch, success):
   from openpilot.tools.jetson import hud
