@@ -795,7 +795,7 @@ def test_only_same_layout_neutral_pixels_can_prime_the_next_vehicle_output(sourc
     def _record_h264_unit(self, *args):
       pass
     def _send_h264_chunk(self, raw, *args, **kwargs):
-      outputs.append((raw, timing['output_marks'][0]))
+      outputs.append((raw, timing['output_marks'][0] if timing['output_marks'] else None))
 
   pipeline = pipeline_class(Encoder, timing)()
   pixels = waiting_frame(80, 320, False, False, offline=source == 'offline')
@@ -811,5 +811,5 @@ def test_only_same_layout_neutral_pixels_can_prime_the_next_vehicle_output(sourc
   if source != 'neutral':
     pipeline._hud_access_unit(b'prime')
   pipeline._hud_access_unit(b'stale')
-  assert outputs == [(b'waiting', 10.), (b'waiting' if source == 'neutral' else b'prime', 10.1)]
+  assert outputs == [(b'waiting', 10.), (b'waiting' if source == 'neutral' else b'prime', None)]
   assert pipeline.hud_expired_frames == 1

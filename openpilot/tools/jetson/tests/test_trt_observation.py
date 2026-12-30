@@ -390,12 +390,28 @@ def test_interrupt_propagates_after_cuda_cleanup(runtime, monkeypatch, stage):
   assert runtime.events.count('stream_destroy') == 1
 
 
-@pytest.mark.parametrize('step', ('plan', 'deserialized', 'context', 'bind'))
+@pytest.mark.parametrize('step', ('plan', 'deserialized', 'context', 'bind', 'bind_cause', 'bind_context', 'bind_hidden', 'bind_cycle'))
 def test_failed_load_drops_native_owners_even_with_retained_traceback(runtime, step):
   import weakref
   r = runtime
   native = r.vendor.trt.Runtime(None)
   refs = []
+
+  def fail_binding(context):
+    raise ValueError('injected binding fault')
+
+  def bind(context, name, address):
+    try:
+      fail_binding(context)
+    except ValueError as error:
+      if step == 'bind_context':
+        raise RuntimeError('failed to bind')  # noqa: B904 - exercise implicit chaining
+      if step == 'bind_hidden':
+        raise RuntimeError('failed to bind') from None
+      cause = error
+    if step == 'bind_cycle':
+      cause.__cause__ = cause
+    raise RuntimeError('failed to bind') from cause
 
   class Runtime:
     def __init__(self, logger):
@@ -409,6 +425,8 @@ def test_failed_load_drops_native_owners_even_with_retained_traceback(runtime, s
       def context(owner):
         result = create(owner)
         refs.append(weakref.finalize(result, r.events.append, 'release_context'))
+        if step.startswith('bind_'):
+          type(result).set_tensor_address = bind
         return result
 
       type(engine).create_execution_context = context
@@ -421,12 +439,29 @@ def test_failed_load_drops_native_owners_even_with_retained_traceback(runtime, s
   r.vendor.trt.Runtime = Runtime
   r.state['address_ok'] = step != 'bind'
   plan_hash = hashlib.sha256(r.plan.read_bytes()).hexdigest()
-  with pytest.raises(RuntimeError if step == 'bind' else MemoryError, match='failed to bind|low RAM') as caught:
+  with pytest.raises(RuntimeError if step.startswith('bind') else MemoryError, match='failed to bind|low RAM') as caught:
     r.checked(r.plan, expected_plan_sha256=plan_hash, on_fe_load=observe)
+  if step.startswith('bind_'):
+    assert str(caught.value.__cause__ or caught.value.__context__) == 'injected binding fault'
   assert caught.value.__traceback__ is not None and not r.live
   assert not any(ref.alive for ref in refs)
   expected = ['release_context', 'release_engine', 'release_runtime']
   assert r.events[-len(refs):] == expected[-len(refs):]
+
+
+def test_load_preserves_unrelated_caller_traceback(runtime):
+  def previous_attempt(marker):
+    raise ValueError('outer attempt')
+
+  runtime.state['address_ok'] = False
+  try:
+    previous_attempt('unchanged')
+  except ValueError as previous:
+    with pytest.raises(RuntimeError, match='failed to bind') as caught:
+      runtime.checked(runtime.plan)
+    assert caught.value.__context__ is previous
+    assert previous.__traceback__.tb_next.tb_frame.f_locals['marker'] == 'unchanged'
+    assert not runtime.live
 
 
 def test_failed_graph_retries_do_not_grow_cleanup_list(runtime, monkeypatch):

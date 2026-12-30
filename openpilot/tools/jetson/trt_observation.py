@@ -72,6 +72,26 @@ def verify_cleanup(engine):
     raise RuntimeError('CUDA resource cleanup failed: ' + ', '.join(engine.cleanup_errors))
 
 
+def _clear_load_frames(error):
+  # A wrapped CUDA failure can keep a child context alive through either
+  # chain, even with "raise ... from None". Do not clear an unrelated
+  # traceback from the caller's previous attempt.
+  loader = error.__traceback__.tb_frame
+  pending, seen = [error], set()
+  while pending:
+    current = pending.pop()
+    if current is None or id(current) in seen:
+      continue
+    seen.add(id(current))
+    tb = current.__traceback__
+    frame = tb.tb_frame if tb is not None else None
+    while frame is not None and frame is not loader:
+      frame = frame.f_back
+    if frame is loader:
+      clear_frames(tb)
+      pending.extend((current.__cause__, current.__context__))
+
+
 def _load_fe_plan(runtime, path, expected, on_fe_load=None):
   """Use TensorRT 10.3's synchronous buffer overload on the private, completed FE plan."""
   def opener(name, flags):
@@ -197,8 +217,10 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         # The caller may keep the exception across retries. Release references
         # held by completed load frames (including the mapped plan loader)
         # before dropping the native context, engine and runtime in that order.
-        clear_frames(error.__traceback__)
-        self.close()
+        try:
+          _clear_load_frames(error)
+        finally:
+          self.close()
         raise
 
     def _initialize(self, plan_path, log_severity, device, expected_plan_sha256, on_fe_load):

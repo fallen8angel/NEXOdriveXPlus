@@ -101,6 +101,10 @@ class Replay:
         offset = end
       if offset != self.request_size:
         raise LinkError('Unexpected FE Jetlink input size')
+      # Session builds both camera and packed FP32 views directly on this
+      # borrowed message. Prevent queue code from changing verified bytes
+      # before the FP16 conversion, without copying the camera planes.
+      request.payload = request.payload.toreadonly()
       self._call = call
       self.engine.run = self.run
       # Match the response against the local server's own record. A frame

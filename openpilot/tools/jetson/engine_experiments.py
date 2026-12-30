@@ -530,7 +530,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   summary = BuildSummary() if trial['name'] == fe_gelu.TRIAL else None
   instrument_builder(builder, trt, analysis=analysis, profile='nexo-experiment-' + trial['name'],
                      verbose_log=True, strict_fp32=trial.get('strict_fp32', False), summary=summary)
-  engine, outputs = None, None
+  engine, outputs, feeds = None, None, {}
   started = time.monotonic()
   # Diagnostic boundaries only. The supervisor owns the absolute deadline.
   if summary is not None:
@@ -670,7 +670,6 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       verify_buffers = fe_gelu.binding_guard(engine)
       row['fe_bindings_verified'] = True
     rng = np.random.default_rng(20261115)
-    feeds = {}
     for name in sorted(engine.inputs):
       binding = engine.inputs[name]
       if trial['name'] == fe_gelu.TRIAL and name in ('img', 'big_img'):
@@ -819,6 +818,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       except Exception as error:
         row.update(state='failed', cleanup_error=str(error)[:600])
     if summary is not None:
+      # Warmup or benchmark failures bypass the normal pre-replay release.
+      # Drop both source images after draining CUDA, before sampling the worker.
+      feeds.clear()
       stamps.update(cleanup=cleanup_start, closed=time.monotonic_ns())
     row['memory_after'] = memory_snapshot()
     row.setdefault('build_memory', locals().get('low_water', {}))

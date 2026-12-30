@@ -264,19 +264,26 @@ def pipeline_class(original, timing):
                    and all(item.get('display_mode') == 'vehicle' for item in self._hud_frames)
                    and type(self._hud_frames[0].get('capture_mono')) in (int, float)
                    and time.monotonic() - self._hud_frames[0]['capture_mono'] >= .1)
-        if backlog or len(self._hud_frames) + 1 + int(prime) > 4:
-          # The output thread drains in order. Skip this new capture before
-          # writing stdin, so a brief scheduling delay cannot reset the panel.
-          timing['encoder_queue_skips'] = timing.get('encoder_queue_skips', 0) + 1
-          HUD_TRACE.event('encoder_backlog' if backlog else 'encoder_queue_full', queued_frames=len(self._hud_frames))
-          return
-        if prime:
-          self._hud_frames.append({'prime': True})
-        self._hud_frames.append(frame)
+        queued = len(self._hud_frames)
+        skip = backlog or queued + 1 + int(prime) > 4
+        if not skip:
+          if prime:
+            self._hud_frames.append({'prime': True})
+          self._hud_frames.append(frame)
+      if skip:
+        # Record the queue depth at the decision. Never hold up an encoded
+        # picture while waiting for the diagnostic lock on the producer.
+        timing['encoder_queue_skips'] = timing.get('encoder_queue_skips', 0) + 1
+        HUD_TRACE.event('encoder_backlog' if backlog else 'encoder_queue_full', queued_frames=queued)
+        return
       if prime:
         # Match guarded_capture's cache key so priming and a later input gap share one neutral frame.
         super().submit_rgba(waiting_frame(*layout, offline=False), width, height)
+      started = time.monotonic()
       result = super().submit_rgba(rgba, width, height)
+      # The reader can finish before this thread returns from the write.
+      # Publish both times together. Never wait for them on the output path.
+      frame['submission'] = (started, time.monotonic())
       if prime or reuse:
         self._layout = layout
       if prime or frame.get('display_mode') == 'waiting_data':
@@ -303,6 +310,18 @@ def pipeline_class(original, timing):
       return result
 
     def _hud_access_unit(self, raw):
+      # Yield ordinary settings from dequeue through packetization, including
+      # the interval between a rejected first chunk and its neutral IDR.
+      panel = getattr(self, 'usb_display', None)
+      if not hasattr(panel, '_preparing_picture'):
+        return self._deliver_picture(raw)
+      panel._preparing_picture = True
+      try:
+        return self._deliver_picture(raw)
+      finally:
+        panel._preparing_picture = False
+
+    def _deliver_picture(self, raw):
       with self._hud_lock:
         if not self._hud_frames:
           raise RuntimeError('HUD encoded frame has no input freshness record')
@@ -327,6 +346,9 @@ def pipeline_class(original, timing):
       # scheduling pause while splitting a picture can spend its last few ms.
       timing['output_reason'] = frame['reason']
       marks = (captured, encoded) if valid_capture else None
+      submission = frame.get('submission')
+      if marks and submission and captured <= submission[0] <= submission[1] <= encoded:
+        marks += submission
       expired_at = encoded
       if not invalid and (expires is None or encoded < expires):
         chunks = self._packetize_h264_for_usb(raw, chunk_size)
@@ -349,7 +371,9 @@ def pipeline_class(original, timing):
         if raw is None:
           raise RuntimeError('Missing neutral HUD access unit')
         chunks = self._packetize_h264_for_usb(raw, chunk_size)
-        self._send_picture(chunks, mode, marks, None)
+        # The cached IDR has no new FFmpeg submission. Keep the completed
+        # write but do not attribute the discarded vehicle timings to it.
+        self._send_picture(chunks, mode, None, None)
       timing['last_encoded_mode'] = mode
       HUD_TRACE.encoded(expired=False, mode=mode)
       # Optional file I/O and diagnostics locking must not consume a picture's

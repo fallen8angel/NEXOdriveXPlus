@@ -563,6 +563,7 @@ def display_class(original):
     next_status = 0.
     _stream_brightness = None
     _sending_picture = False
+    _preparing_picture = False
     _first_chunk_deadline = None
 
     def start_h264_stream(self, requested_chunk_size=0):
@@ -591,14 +592,14 @@ def display_class(original):
       if level == self.brightness:
         since = None
       ordinary = not force and self.brightness > 0 and 0 < brightness <= 100
-      if ordinary and (since is None or now < since + .1 or self._sending_picture):
+      if ordinary and (since is None or now < since + .1 or self._preparing_picture or self._sending_picture):
         self._stream_brightness = (brightness, now if since is None else since)
         return brightness != level
       # Never defer off, wake or forced settings. If no frame drained the
       # request within one tick, apply the latest poll between pictures.
       with self._usb_lock:
         # A picture may have started while the render thread waited for USB.
-        if ordinary and self._sending_picture:
+        if ordinary and (self._preparing_picture or self._sending_picture):
           self._stream_brightness = (brightness, since)
           return brightness != level
         changed = super().set_brightness(brightness, force=force)

@@ -375,3 +375,45 @@ def test_short_boot_observation_reads_only_reported_groups(tmp_path, monkeypatch
     assert pair is current is None and not processes
   # The explicit resource snapshot still includes the older service names.
   assert hud_memory.service_memory(tmp_path)['nexo-jetson-hud'] == {metric: 1024}
+
+
+@pytest.mark.parametrize('pause,age,aligned', [
+  (.149, 1.999, True), (.15, 2., True), (.25, 2.1, True),
+  (.25001, 2.1, False), (.4, 2.25, False), (.4, None, False),
+])
+def test_boot_trace_and_renderer_at_ram_sample(monkeypatch, tmp_path, pause, age, aligned):
+  # Read a real trace file on a synthetic Jetson clock before a slow power query.
+  clock = [35.75]
+  def delay(seconds):
+    clock[0] += seconds
+
+  def power():
+    delay(pause)
+    return {}
+
+  path = tmp_path/'trace.json'
+  path.write_text(json.dumps(dict(updated=34.15 if age is not None else 36.1, panel_gap_count=1)))
+  read = manage.read_hud_trace
+  monkeypatch.setattr(manage, 'time', NS(monotonic=lambda: clock[0], sleep=delay))
+  monkeypatch.setattr(manage, 'read_hud_trace', lambda: read(path))
+  for name in ('_cpu_counters', '_thread_counters', 'control_state', '_gpu_evidence', 'record'):
+    monkeypatch.setattr(manage, name, lambda *_: {})
+  monkeypatch.setattr(manage, '_main_pids', lambda _: {'carrot-jetlink.service': 77})
+  monkeypatch.setattr(manage, '_python_gc', lambda: dict(available=True, pid=88, age_s=.5))
+  monkeypatch.setattr(manage, '_proc_memory', lambda pid: {'pss_kb': 4200})
+  monkeypatch.setattr(manage, '_power_mode', power)
+  monkeypatch.setattr(manage, '_meminfo', lambda: dict(memavailable_kb=6552*1024, memtotal_kb=7619*1024))
+  result = manage.performance_sample({}, None, interval=.25)
+  row = history.compact(result, unix_now=1000.)
+  assert row['jetson_mono_s'] == round(36 + pause, 3)
+  assert row['memavailable_kb'] == 6552*1024
+  assert ('renderer_pss_kb' in row) is aligned
+  assert bool(check.memory_point(result, ('boot', 1, 88))) is aligned
+  assert result['performance']['processes'][0]['pid'] == 77
+  assert row['hud_trace_age_s'] == age
+  assert row['panel_gap_count'] == 1
+  previous = dict(jetson_mono_s=31., memavailable_kb=6800*1024, hud_trace_age_s=.1, panel_gap_count=0)
+  info = check.history_summary(dict(ok=True, history=dict(samples=[previous, row], read_only=True, fresh=True,
+                                                         available=True, age_s=1.)), .1)
+  assert info['crossing'] == (31., row['jetson_mono_s'], 6800*1024, 6552*1024)
+  assert bool(info['gaps']) is (age is not None and age < 2)

@@ -202,3 +202,35 @@ def test_only_final_chunk_consumes_queued_picture_timing(monkeypatch):
   assert snap['completed_writes'] == 2 and snap['panel_gap_count'] == 1
   gap = snap['events'][-1]
   assert gap['duration_s'] == .1623 and gap['capture_gap_ms'] == gap['encoded_gap_ms'] == 100.
+
+
+def test_ffmpeg_submit_intervals_require_both_completed_calls(capsys):
+  from openpilot.tools.nexo_usb.fe_check import print_timeline
+  for previous, current in [
+    ((10.01, 10.02), (10.11, 10.18)), ((), (10.11, 10.18)), ((10.01, 10.02), ()),
+    ((10.01, 10.02), (10.17, 10.11)), ((10.01, 10.02), (10.14, 10.21)),
+  ]:
+    trace = HudPipelineTrace()
+    trace.panel(now=10.04, marks=(10., 10.03, *previous))
+    first = trace.snapshot(now=10.05)
+    trace.panel(now=10.2004, marks=(10.1, 10.19, *current))
+    last = trace.snapshot(now=10.23)
+    info = dict(gaps=(1, 5.), expired=(0, 5.), window=(9., 11.))
+    print_timeline(info, first, last, 2.)
+    output = capsys.readouterr().out
+    assert '캡처 100.00ms · 인코더 출력 160.00ms · 패널 쓰기 완료 160.40ms' in output
+    if previous and current == (10.11, 10.18):
+      assert 'FFmpeg 입력 호출 소요 10.00 → 70.00ms · 두 호출의 반환 간격 160.00ms' in output
+      last['events'][-1]['submit_ms'] = False
+      print_timeline(info, first, last, 2.)
+      output = capsys.readouterr().out
+    assert 'FFmpeg 입력' not in output
+
+
+def test_panel_gap_uses_monotonic_nanosecond_boundary():
+  # 0.20 - 0.05 is slightly greater than 0.15 in binary floating point.
+  for end_ns, count in ((199_999_999, 0), (200_000_000, 0), (200_000_001, 1)):
+    trace = HudPipelineTrace()
+    trace.panel(now=.05)
+    trace.panel(now=end_ns / 1e9)
+    assert trace.snapshot(now=.3)['panel_gap_count'] == count

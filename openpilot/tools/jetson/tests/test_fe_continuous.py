@@ -597,7 +597,8 @@ def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['none', 'hidden', 'readback', 'history', 'restart', 'damaged', 'last', 'early', 'watchdog',
-                                   'mutate', 'swap_counter', 'request_time', 'exhausted', 'just_in_time', 'masked_hidden', 'masked_tail'])
+                                   'mutate', 'swap_counter', 'request_time', 'exhausted', 'just_in_time', 'masked_hidden', 'masked_tail',
+                                   'queue_image', 'queue_control', 'queue_feedback'])
 def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
   # One full-length run. Shorten fault injection only, without changing the per-frame period.
@@ -694,6 +695,26 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait,
                                   deadline_ns=frames * fe.PERIOD_NS - int(fault == 'watchdog'))
 
+  if fault.startswith('queue_'):
+    from jetlink.queues import PolicyQueues
+    step = PolicyQueues.step_into
+    broken = 150 if fault == 'queue_feedback' else 149
+
+    def overwrite_input(self, warped, packed, destination):
+      if calls == broken - 1:
+        # A one-bit FP32 change can disappear when the original queue
+        # converts to FP16. Even an ignored history row must be immutable.
+        if fault == 'queue_image':
+          warped.flat[-1] ^= 1
+        else:
+          packed.view(np.uint32)[0 if fault == 'queue_control' else -1] ^= 1
+      return step(self, warped, packed, destination)
+
+    monkeypatch.setattr(PolicyQueues, 'step_into', overwrite_input)
+    with pytest.raises(ValueError, match='read-only'):
+      play()
+    assert calls == broken - 1
+    return
   if masked:
     with pytest.raises(fe_jetlink.LinkError, match='response changed'):
       play()

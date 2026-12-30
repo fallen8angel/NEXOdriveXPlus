@@ -417,7 +417,8 @@ def test_first_usb_write_rechecks_lease_after_locked_preparation(stream, monkeyp
 
 
 @pytest.mark.parametrize('expiry,expected_ms,expired', [(10.24, 100., 0), (10.202, 102., 1), (10.1999, 100., 1)])
-def test_brightness_repoll_during_enable_check_yields_to_queued_picture(stream, monkeypatch, expiry, expected_ms, expired):
+@pytest.mark.parametrize('phase', ['packetize', 'enable'])
+def test_brightness_repoll_yields_to_queued_picture(stream, monkeypatch, expiry, expected_ms, expired, phase):
   # The first picture cannot flush a setting while a second is queued.
   # Re-poll exactly one tick later while checking the next first chunk.
   stream.submit(10.5)
@@ -433,7 +434,16 @@ def test_brightness_repoll_during_enable_check_yields_to_queued_picture(stream, 
       polls.append(stream.panel.set_brightness(35))
     return None
 
-  monkeypatch.setattr(hud, 'read_snapshot', snapshot)
+  if phase == 'enable':
+    monkeypatch.setattr(hud, 'read_snapshot', snapshot)
+  else:
+    packetize = stream.pipe._packetize_h264_for_usb
+
+    def split(raw, size):
+      snapshot()
+      return packetize(raw, size)
+
+    monkeypatch.setattr(stream.pipe, '_packetize_h264_for_usb', split)
   stream.pipe._hud_access_unit(b'vehicle')
   state = stream.trace.snapshot()
   commands = [cmd for cmd, _, _ in stream.writes]
@@ -469,3 +479,78 @@ def test_last_chunk_uses_its_own_snapshot_for_status(stream, monkeypatch):
   assert status['panel_send_ms'] == pytest.approx(2.1)
   assert status['last_panel_send_mono'] == pytest.approx(10.0042)
   assert status['physical_hud_verified'] is False
+
+
+def test_packetization_failure_releases_brightness_guard(stream, monkeypatch):
+  stream.panel.set_brightness(65)
+  stream.submit(10.5)
+  stream.clock[0] = 10.11
+
+  def fail(*_):
+    raise ValueError('invalid picture')
+
+  monkeypatch.setattr(stream.pipe, '_packetize_h264_for_usb', fail)
+  with pytest.raises(ValueError, match='invalid picture'):
+    stream.pipe._hud_access_unit(b'vehicle')
+  assert not stream.writes
+  assert stream.panel.set_brightness(35)
+  assert stream.panel.brightness == 35
+
+
+@pytest.mark.parametrize('count,kind', [(2, 'encoder_backlog'), (4, 'encoder_queue_full')])
+def test_queue_skip_logging_cannot_hold_back_encoded_picture(stream, monkeypatch, count, kind):
+  for _ in range(count):
+    stream.submit(10.5)
+  if count == 4:
+    stream.pipe._hud_frames[-1]['display_mode'] = 'waiting_data'
+  stream.clock[0] += .11
+  logged = []
+
+  def observe(name, **fields):
+    logged.append((name, fields))
+    assert stream.pipe._hud_lock.acquire(blocking=False)
+    stream.pipe._hud_lock.release()
+
+  monkeypatch.setattr(stream.trace, 'event', observe)
+  stream.submit(10.6)
+  assert logged == [(kind, {'queued_frames': count})]
+  assert len(stream.pipe._hud_frames) == count and hud.RENDER_TIMING['encoder_queue_skips'] == 1
+
+
+def test_submit_timing_follows_queued_picture_and_never_waits_for_writer(stream, monkeypatch):
+  # The third output is consumed before the producer returns from stdin.
+  def write(self, *_):
+    stream.clock[0] += next(durations)
+    if stream.clock[0] > 10.3:
+      self._hud_access_unit(b'third')
+
+  durations = iter((.01, .07, .01))
+  monkeypatch.setattr(type(stream.pipe).__bases__[0], 'submit_rgba', write)
+  stream.submit(10.5)
+  stream.clock[0] = 10.1
+  stream.submit(10.6)
+  stream.pipe._hud_access_unit(b'first')
+  stream.clock[0] += .16
+  stream.pipe._hud_access_unit(b'second')
+  stream.clock[0] += .16
+  stream.submit(10.99)
+  events = [row for row in stream.trace.snapshot()['events'] if row['kind'] == 'panel_write_gap']
+  assert len(events) == 2
+  assert events[0]['previous_submit_ms'] == 10. and events[0]['submit_ms'] == 70.
+  assert events[0]['submit_gap_ms'] == 160.
+  assert 'submit_ms' not in events[1] and events[1]['encoded_gap_ms'] > 150
+
+
+def test_reused_neutral_cannot_report_expired_submission_as_sent(stream):
+  for now, life in ((10., .5), (10.16, .001), (10.32, .5), (10.48, .5)):
+    stream.clock[0] = now
+    stream.submit(now + life)
+    stream.clock[0] += .01
+    stream.pipe._hud_access_unit(b'vehicle')
+  report = stream.trace.snapshot()
+  assert (report['completed_writes'], report['vehicle_writes'], report['encoder_expired_count']) == (4, 3, 1)
+  events = [event for event in report['events'] if event['kind'] == 'panel_write_gap']
+  assert len(events) == report['panel_gap_count'] == 3
+  for event in events[:2]:
+    assert not {'capture_gap_ms', 'encoded_gap_ms', 'submit_ms', 'submit_gap_ms'}.intersection(event)
+  assert events[2]['submit_gap_ms'] == events[2]['encoded_gap_ms'] == 160.

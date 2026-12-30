@@ -1574,7 +1574,8 @@ def performance_sample(units, root, interval=.35):
     pids['nexo-hud-renderer'] = gc['pid']
   cpu_before, thread_before, started = _cpu_counters(), _thread_counters(pids), time.monotonic()
   time.sleep(interval)
-  elapsed = time.monotonic()-started
+  counters_at = time.monotonic()
+  elapsed = counters_at - started
   cpu_after, thread_after = _cpu_counters(), _thread_counters(pids)
   processes = [{'service': service, 'pid': pid, **_proc_memory(pid)}
                for service, pid in pids.items()]
@@ -1611,15 +1612,28 @@ def performance_sample(units, root, interval=.35):
   engine = control.get('engine', {})
   clocks, mode = _gpu_evidence(), _power_mode()
   # Timestamp the memory sample after any slow hardware or power queries.
+  sampled = time.monotonic()
+  memory = _meminfo()
+  # Match performance_history._service_fields' 250 ms alignment limit.
+  # Bound the renderer read from before the process scan, without rounding.
+  if not 0 <= sampled - counters_at <= .25:
+    processes = [row for row in processes if row['service'] != 'nexo-hud-renderer']
+  # The trace was read before the queries. A future/invalid timestamp at
+  # that read cannot become valid merely because sampling took a while.
+  updated = trace.get('updated')
+  trace_age = None
+  if (hud_trace.get('trace_age_s') is not None and type(updated) in (int, float)
+      and 0 <= sampled - updated < 86400):
+    trace_age = round(sampled - updated, 3)
   return {'ok': True, 'performance': {
     'schema_version': 1, 'read_only': True,
-    'sample_monotonic': round(time.monotonic(), 3), 'interval_s': round(elapsed, 3),
+    'sample_monotonic': round(sampled, 3), 'interval_s': round(elapsed, 3),
     'cpu_busy_pct': _cpu_usage(cpu_before, cpu_after),
     'clocks': clocks, 'power_mode': mode,
-    'memory': _meminfo(), 'processes': processes,
+    'memory': memory, 'processes': processes,
     'server_scheduler_threads': _thread_usage(thread_before, thread_after, elapsed),
     'scheduler_observation_available': bool(thread_after),
-    'hud_python_gc': gc, 'hud_pipeline': hud, 'hud_trace_age_s': hud_trace.get('trace_age_s'),
+    'hud_python_gc': gc, 'hud_pipeline': hud, 'hud_trace_age_s': trace_age,
     'engine': {key: engine[key] for key in ('state','detail') if key in engine},
     'limitations': [
       'A short CPU/scheduler sample cannot establish the cause of a specific historical frame stall.',

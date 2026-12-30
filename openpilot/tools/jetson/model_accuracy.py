@@ -57,9 +57,17 @@ def random_image(rng, shape, dtype):
   import numpy as np
   values = np.empty(shape, dtype)
   flat = values.reshape(-1)
-  for start in range(0, flat.size, 65536):
-    part = flat[start:start+65536]
-    part[:] = rng.integers(0, 256, part.size)
+  # FE warmup uses the Jetlink queues.py lookup pattern. Keep the same
+  # int64 draws, bounded to 128 KiB, and an independent table as in the
+  # FE reference digest. The original UINT8 stimulus stays unchanged.
+  table = np.arange(256, dtype=np.float16) if values.dtype == np.float16 else None
+  block = 16384 if table is not None else 65536
+  for start in range(0, flat.size, block):
+    part = flat[start:start+block]
+    if table is None:
+      part[:] = rng.integers(0, 256, part.size)
+    else:
+      np.take(table, rng.integers(0, 256, part.size), out=part, mode='clip')
   return values
 
 

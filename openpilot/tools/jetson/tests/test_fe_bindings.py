@@ -8,9 +8,21 @@ import weakref
 import numpy as np
 import pytest
 
-from openpilot.tools.jetson import engine_experiments as experiments, fe_gelu, nexo_n16_trt_memory, trt_diagnostics, trt_observation
+from openpilot.tools.jetson import engine_experiments as experiments, fe_gelu, model_accuracy, nexo_n16_trt_memory, trt_diagnostics, trt_observation
 from openpilot.tools.jetson.tests.test_fe_gpu_outputs import InputTransfers
 from openpilot.tools.jetson.tests.test_trt_observation import runtime  # noqa: F401
+
+
+@pytest.mark.parametrize('count', [16383, 16384, 16385, 65537])
+def test_fe_warm_image_preserves_bits_and_next_draw(count):
+  before = np.random.default_rng(20261115)
+  after = np.random.default_rng(20261115)
+  for dtype in (np.float16, np.uint8):
+    expected = before.integers(0, 256, (1, count)).astype(dtype)
+    actual = model_accuracy.random_image(after, (1, count), dtype)
+    assert actual.shape == expected.shape and actual.dtype == dtype
+    assert actual.tobytes() == expected.tobytes()
+  assert before.bytes(128) == after.bytes(128)
 
 
 def fe_engine():
@@ -37,7 +49,7 @@ def fe_engine():
 @pytest.mark.parametrize('fault', [
   'valid', 'vectorized', 'padded', 'nonlinear', 'host_location', 'wrong_address', 'aliased_device',
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
-  'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype',
+  'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype', 'second_image_oom',
   'digest_skipped', 'finish_skipped', 'finish_repeated',
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
   'repeat_byte_warmup', 'repeat_byte_sample', 'repeat_byte_final',
@@ -222,7 +234,22 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   floor = 2 << 30
   snapshots = iter((floor - 1024 * (fault == 'low_before'), floor - 1024 * (fault == 'low_after'), floor))
   monitor = dict(samples=1, host_memavailable_min_bytes=floor)
-  monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=next(snapshots)))
+  images, held = [], []
+  random_image = model_accuracy.random_image
+
+  def track_image(*args, **kwargs):
+    if images and fault == 'second_image_oom':
+      raise MemoryError('second image allocation failed')
+    image = random_image(*args, **kwargs)
+    images.append(weakref.ref(image))
+    return image
+
+  def snapshot():
+    held.append(sum(ref().nbytes for ref in images if ref() is not None))
+    return dict(MemAvailable_bytes=next(snapshots))
+
+  monkeypatch.setattr(model_accuracy, 'random_image', track_image)
+  monkeypatch.setattr(experiments, 'memory_snapshot', snapshot)
   load_monitor = dict(samples=2, host_memavailable_min_bytes=floor - 1024 * (fault == 'load_start'))
   monkeypatch.setattr(experiments, 'build_memory', lambda path: nullcontext(load_monitor if path.name == 'load-memory.json' else monitor))
   phase = ['build']
@@ -293,6 +320,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   assert ('benchmark' in stamps) == ('run' in calls)
   assert not set(stamps).intersection(('replay', 'paced'))
   assert guards_at_close == ([False] if row.get('fe_bindings_verified') else [])
+  if 'warm' in calls:
+    assert len(images) == 2
+  assert held[-1] == 0  # No failed FE frame can be retained in the final memory sample.
   if fault in ('low_before', 'low_during', 'low_after', 'missed_read'):
     assert row['failed_phase'] == ('loading' if fault == 'low_after' else 'building')
     assert calls == [] and 'MemoryError' in row['error']
@@ -300,6 +330,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   elif fault in ('digest_skipped', 'finish_skipped', 'finish_repeated'):
     assert row['failed_phase'] == 'building' and 'MemoryError' in row['error']
     assert phase == ['build'] and not calls and 'plan_sha256' not in row
+  elif fault == 'second_image_oom':
+    assert len(images) == 1 and calls == ['close'] and 'second image allocation' in row['error']
   elif fault in ('preload_low', 'preload_low_after'):
     assert row['failed_phase'] == 'loading' and calls == []
     assert row['preload_heap'] == heap and 'MemoryError' in row['error']

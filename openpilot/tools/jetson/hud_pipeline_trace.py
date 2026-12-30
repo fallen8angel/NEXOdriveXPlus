@@ -119,7 +119,7 @@ class HudPipelineTrace:
 
   def panel(self, *, now=None, mode=None, reason=None, marks=None):
     now = time.monotonic() if now is None else now
-    if not (isinstance(marks, tuple) and len(marks) == 2 and all(type(t) in (int, float) for t in marks)
+    if not (isinstance(marks, tuple) and len(marks) in (2, 4) and all(type(t) in (int, float) for t in marks)
             and 0 <= marks[0] <= marks[1] <= now):
       marks = None
     with self._lock:
@@ -129,7 +129,7 @@ class HudPipelineTrace:
         ns = round(gap * 1e9)
         self._over_50ms += int(ns > 50_000_000)
         self._over_100ms += int(ns > 100_000_000)
-        if gap > self._panel_gap_threshold_s:
+        if ns > round(self._panel_gap_threshold_s * 1e9):
           self._panel_gap_count += 1
           self._panel_gap_max_s = max(self._panel_gap_max_s, gap)
           self._last_gap = {'start_mono': self._last_panel, 'end_mono': now, 'duration_s': round(gap, 4),
@@ -138,9 +138,16 @@ class HudPipelineTrace:
           # A longer interval at one boundary does not identify a CPU/USB cause.
           stages = {}
           if self._panel_marks and marks:
-            capture, ready = (a - b for a, b in zip(marks, self._panel_marks, strict=True))
+            capture, ready = (a - b for a, b in zip(marks[:2], self._panel_marks[:2], strict=True))
             if min(capture, ready) > 0:
               stages = {'capture_gap_ms': capture * 1000, 'encoded_gap_ms': ready * 1000}
+              # Submission covers the caller's time inside submit_rgba.
+              # Do not attribute scheduler delays to the codec or to USB.
+              previous = self._panel_marks
+              if (len(previous) == len(marks) == 4 and previous[0] <= previous[2] <= previous[3] <= previous[1]
+                  and marks[0] <= marks[2] <= marks[3] <= marks[1] and previous[3] <= marks[2] and previous[3] < marks[3]):
+                stages.update(previous_submit_ms=(previous[3] - previous[2]) * 1000,
+                              submit_ms=(marks[3] - marks[2]) * 1000, submit_gap_ms=(marks[3] - previous[3]) * 1000)
           self._event(now, 'panel_write_gap', duration_s=gap, mode=mode, **stages)
       if mode is not None and (mode, reason) != self._panel_mode:
         self._panel_mode = (mode, reason)
