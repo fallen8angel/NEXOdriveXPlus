@@ -502,7 +502,27 @@ def test_expired_scene_avoids_only_private_rotation(monkeypatch, tmp_path, width
     source[0] = dict(updated=clock[0], session='a', hud_ncm_session='c')
 
 
-@pytest.mark.parametrize('case', ['ready', 'disabled', 'wrong_size', 'custom', 'foreign', 'unsupported', 'failed'])
+@pytest.mark.parametrize('hidden,version,ready', [
+  (True, '5.5.0.4', True), (False, '5.5.0.4', True), (True, 'other', True), (True, '5.5.0.4', False),
+])
+def test_native_draw_setup_only_once_after_verified_hidden_open(monkeypatch, hidden, version, ready):
+  from openpilot.tools.jetson import display_owner
+  events = []
+  monkeypatch.setitem(hud.sys.modules, 'raylib', NS(__version__=version))
+  monkeypatch.setattr(hud, 'RENDER_TIMING', dict(native_panel_heap=True))
+  monkeypatch.setattr(hud, '_STARTUP', {})
+  monkeypatch.setattr(display_owner, 'bound_panel_heap', lambda size: events.append(size) or ready)
+  monkeypatch.setattr(hud, '_install_quad_buffer', lambda *_: events.append('draw'))
+  start = hud.trim_after_assets(lambda renderer, hidden: events.append('open'))
+  start(None, hidden=hidden)
+  start(None, hidden=hidden)
+  draw = ['draw'] if ready and hidden and version == '5.5.0.4' else []
+  assert events == ['open', 4 << 20, *draw, 'open']
+
+
+@pytest.mark.parametrize('case', [
+  'ready', 'disabled', 'wrong_size', 'custom', 'foreign', 'unsupported', 'failed', 'native', 'no_owner', 'no_heap',
+])
 def test_fe_vehicle_quad_preserves_triangle_order_and_color(monkeypatch, case):
   import hashlib
   from pathlib import Path
@@ -526,6 +546,11 @@ def test_fe_vehicle_quad_preserves_triangle_order_and_color(monkeypatch, case):
 
   rl = NS(ffi=NS(new=allocate), rl=NS(DrawTriangle3D=None if case == 'unsupported' else triangle))
   monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '0' if case == 'disabled' else '1')
+  if case in ('native', 'no_owner', 'no_heap', 'disabled'):
+    if case != 'disabled':
+      monkeypatch.delenv('NEXO_FE_HUD_RENDERER_TRIAL', raising=False)
+    monkeypatch.setenv('NEXO_PANEL_OWNER', '0' if case == 'no_owner' else '1')
+    monkeypatch.setattr(hud, 'RENDER_TIMING', dict(native_panel_heap=True, native_frame_heap=case != 'no_heap'))
   monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl', rl)
   monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl_color', lambda color: ('original', color))
   if case != 'foreign':
@@ -537,7 +562,7 @@ def test_fe_vehicle_quad_preserves_triangle_order_and_color(monkeypatch, case):
     r._draw_quad = lambda *args: calls.append('custom')
   before = vars(r).copy()
   hud._install_quad_buffer(r, rl)
-  if case not in ('ready', 'failed'):
+  if case not in ('ready', 'native', 'failed'):
     assert vars(r) == before
     return
   coords = [(-.1, .2, -.3), (.4, .5, .6), (.7, .8, .9), (1., -1., -0.)]

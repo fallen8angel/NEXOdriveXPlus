@@ -9,7 +9,7 @@ from openpilot.tools.jetson.hud_pipeline_trace import HudPipelineTrace
 
 
 @pytest.fixture
-def stream(monkeypatch):
+def stream(monkeypatch, request):
   monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / 'selfdrive/carrot/cluster'))
   from cluster_usb_display import TuringUsbDisplay
   clock, trace, writes, drains = [10.], HudPipelineTrace(), [], []
@@ -39,7 +39,8 @@ def stream(monkeypatch):
     def stop_h264_stream(self):
       pass
 
-  panel = hud.display_class(Panel)(brightness=80)
+  native = getattr(request, 'param', False)
+  panel = hud.display_class(Panel, native=native)(brightness=80)
   panel.next_status = float('inf')
   panel.dev = SimpleNamespace(clear_halt=lambda _: None)
   panel._ep_in = SimpleNamespace(read=read, bEndpointAddress=1)
@@ -79,7 +80,7 @@ def stream(monkeypatch):
     hud.RENDER_TIMING.update(display_mode='vehicle', capture_mono=clock[0], frame_expires_mono=expiry)
     pipe.submit_rgba(b'pixels', 80, 32)
 
-  return SimpleNamespace(panel=panel, clock=clock, trace=trace, writes=writes, drains=drains, pipe=pipe, submit=submit)
+  return SimpleNamespace(native=native, panel=panel, clock=clock, trace=trace, writes=writes, drains=drains, pipe=pipe, submit=submit)
 
 
 @pytest.mark.parametrize('age', [.1, .41])
@@ -560,11 +561,17 @@ def test_reused_neutral_cannot_report_expired_submission_as_sent(stream):
   assert events[2]['submit_gap_ms'] == events[2]['encoded_gap_ms'] == 160.
 
 
-@pytest.mark.parametrize(('recovered', 'late'), [(True, False), (False, False), (False, True)])
-def test_snapshot_retries_share_the_active_panel_tick(stream, monkeypatch, tmp_path, recovered, late):
+@pytest.mark.parametrize(('recovered', 'late', 'preempted'), [
+  (True, False, False), (False, False, False), (False, True, False), (False, False, True),
+])
+@pytest.mark.parametrize('stream', [True, False], indirect=True, ids=['native', 'trial'])
+def test_snapshot_retries_share_the_active_panel_tick(stream, monkeypatch, tmp_path, recovered, late, preempted):
   from contextlib import contextmanager
   from openpilot.tools.jetson.snapshot import encode
-  monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '1')
+  if stream.native:
+    monkeypatch.delenv('NEXO_FE_HUD_RENDERER_TRIAL', raising=False)
+  else:
+    monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '1')
   monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
   monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
   monkeypatch.setattr(hud, '_vehicle_source', None)
@@ -589,8 +596,12 @@ def test_snapshot_retries_share_the_active_panel_tick(stream, monkeypatch, tmp_p
     return None
   monkeypatch.setattr(hud, 'read_snapshot', read)
   wait = hud.wait_for_snapshot
-  monkeypatch.setattr(hud, 'wait_for_snapshot', lambda budget, **opts: wait(
-    budget, clock=lambda: stream.clock[0], sleep=hud.time.sleep, **opts))
+
+  def retry(budget, **opts):
+    if phase[0] and preempted:
+      stream.clock[0] += .014  # After measuring the remaining time, before starting the wait.
+    return wait(budget, clock=lambda: stream.clock[0], sleep=hud.time.sleep, **opts)
+  monkeypatch.setattr(hud, 'wait_for_snapshot', retry)
   sm = object.__new__(hud.RemoteSubMaster)
   sm.services = ['carState', 'radarState']
   sm.last_received, sm.gap_after = ('s', previous - .45), None
@@ -612,10 +623,16 @@ def test_snapshot_retries_share_the_active_panel_tick(stream, monkeypatch, tmp_p
   assert stream.trace.snapshot()['panel_gap_count'] == 0
 
 
-@pytest.mark.parametrize(('owner', 'trial'), [('0', '1'), ('1', '0'), ('1', '1')])
-def test_only_completed_trial_writes_bound_retries(stream, monkeypatch, owner, trial):
+@pytest.mark.parametrize(('stream', 'owner', 'trial', 'enabled'), [
+  (False, '0', '1', False), (False, '1', None, False), (False, '1', '1', True),
+  (True, '0', None, False), (True, '1', '0', False), (True, '1', None, True),
+], indirect=['stream'])
+def test_only_completed_panel_writes_bound_retries(stream, monkeypatch, owner, trial, enabled):
   monkeypatch.setenv('NEXO_PANEL_OWNER', owner)
-  monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', trial)
+  if trial is None:
+    monkeypatch.delenv('NEXO_FE_HUD_RENDERER_TRIAL', raising=False)
+  else:
+    monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', trial)
   stream.panel.start_h264_stream(4)
   assert hud._snapshot_retry_budget(stream.clock[0]) == .12
   hud.RENDER_TIMING['output_final_chunk'] = False
@@ -624,7 +641,6 @@ def test_only_completed_trial_writes_bound_retries(stream, monkeypatch, owner, t
   hud.RENDER_TIMING['output_final_chunk'] = True
   stream.panel.send_h264_chunk(b'last', wait_for_ack=False)
   now = stream.clock[0]
-  enabled = owner == trial == '1'
   assert hud._snapshot_retry_budget(now + .085) == pytest.approx(.015 if enabled else .12)
   assert hud._snapshot_retry_budget(now + .100) == (0 if enabled else .12)
   stream.panel.stop_h264_stream()

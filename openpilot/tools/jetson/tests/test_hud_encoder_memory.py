@@ -333,20 +333,24 @@ def test_trial_matches_original_h264_and_decoded_frames(monkeypatch, width):
   monkeypatch.setattr(encoder, 'time', SimpleNamespace(monotonic=lambda: 10.))
   monkeypatch.setattr(encoder, 'HUD_TRACE', SimpleNamespace(encoded=lambda **kw: None, event=lambda *args, **kw: None))
 
-  def run(trial, yuv=False):
-    monkeypatch.setenv('NEXO_FE_HUD_YUV_TRIAL', str(int(yuv)))
-    monkeypatch.setenv('NEXO_FE_HUD_ENCODER_TRIAL', str(int(trial)))
+  def run(trial, yuv=False, native=False):
+    if native:
+      for key in ('RENDERER', 'ENCODER', 'YUV', 'PIPE'):
+        monkeypatch.delenv(f'NEXO_FE_HUD_{key}_TRIAL', raising=False)
+    else:
+      monkeypatch.setenv('NEXO_FE_HUD_YUV_TRIAL', str(int(yuv)))
+      monkeypatch.setenv('NEXO_FE_HUD_ENCODER_TRIAL', str(int(trial)))
     encoder.waiting_frame.cache_clear()
     encoder._waiting_rows.cache_clear()
     sent = []
     panel = SimpleNamespace(start_h264_stream=lambda _: 202752, stop_h264_stream=lambda: None,
                             send_h264_chunk=lambda data, **kwargs: sent.append(data))
-    timing = dict(portrait_upload=True)
+    timing = dict(portrait_upload=True, native_panel_heap=native)
     pipeline = encoder.pipeline_class(H264UsbPipeline, timing)(panel, width, 1920, 1, 10, '2333k', 1,
       'ffmpeg', '', ffmpeg, 'libx264', '', 'nv12', 0, 'vbr-cfr', False, 202752, False, False, '', False, ffmpeg_threads=1)
     pipeline.start()
     try:
-      assert (pipeline._proc.args[0] == '/usr/bin/env') == trial
+      assert (pipeline._proc.args[0] == '/usr/bin/env') == (trial or native)
       assert (pipeline._yuv is not None) == yuv
       assert pipeline._proc.args.count('yuv420p') == 1 + int(yuv)
       for i in range(14):
@@ -383,6 +387,7 @@ def test_trial_matches_original_h264_and_decoded_frames(monkeypatch, width):
   assert run(True) == reference
   monkeypatch.delenv('LD_LIBRARY_PATH', raising=False)
   assert run(True, yuv=True) == reference
+  assert run(False, yuv=True, native=True) == reference
   monkeypatch.setenv('NEXO_FE_HUD_PIPE_TRIAL', '1')
   assert run(True, yuv=True) == reference
 
@@ -496,23 +501,31 @@ def test_renderer_heap_transition_after_assets_once(monkeypatch, success):
 
 
 @pytest.mark.parametrize('mode', ['missing', 'loader', 'off', 'spawn_error', 'active'])
-def test_yuv_input_selected_once_before_spawn(monkeypatch, mode):
-  monkeypatch.setenv('NEXO_FE_HUD_YUV_TRIAL', '0' if mode == 'off' else '1')
+@pytest.mark.parametrize('native', [False, True])
+def test_yuv_input_selected_once_before_spawn(monkeypatch, mode, native):
+  if native:
+    for key in ('RENDERER', 'ENCODER', 'YUV', 'PIPE'):
+      monkeypatch.delenv(f'NEXO_FE_HUD_{key}_TRIAL', raising=False)
+  if not native or mode == 'off':
+    monkeypatch.setenv('NEXO_FE_HUD_YUV_TRIAL', '0' if mode == 'off' else '1')
   monkeypatch.delenv('LD_LIBRARY_PATH', raising=False)
   if mode == 'loader':
     monkeypatch.setenv('LD_LIBRARY_PATH', 'existing')
-  pipeline = _panel_pipeline(monkeypatch, {})
+  pipeline = _panel_pipeline(monkeypatch, dict(native_panel_heap=native), trial=None if native else '1')
   args = '/usr/bin/ffmpeg', 'libx264', 'avi'
+  default = pipeline._ffmpeg_command(*args)
   calls = []
   def create(width, height):
     calls.append((width, height))
     if mode == 'missing':
       raise OSError
-    return SimpleNamespace(close=lambda: calls.append('close'), convert=lambda *_: memoryview(b'yuv'))
+    return SimpleNamespace(close=lambda: calls.append('close'), verify_black=lambda: None, convert=lambda *_: memoryview(b'yuv'))
   monkeypatch.setattr(encoder, '_YuvInput', create)
   def launch(self):
     command = self._ffmpeg_command(*args)
     enabled = mode in ('spawn_error', 'active')
+    if native and not enabled:
+      assert command == default
     assert command[command.index('-pix_fmt') + 1] == ('yuv420p' if enabled else 'rgba')
     if mode == 'spawn_error':
       raise OSError('spawn')
@@ -538,6 +551,46 @@ def test_yuv_input_selected_once_before_spawn(monkeypatch, mode):
     assert calls == [(462, 1920), 'close']
   else:
     assert calls == ([(462, 1920)] if mode == 'missing' else [])
+
+
+@pytest.mark.parametrize('fault', ['error', 'short', 'luma', 'chroma'])
+def test_native_probe_failure_restores_exact_rgba_before_spawn(monkeypatch, fault):
+  for key in ('LD_LIBRARY_PATH', 'NEXO_FE_HUD_RENDERER_TRIAL', 'NEXO_FE_HUD_YUV_TRIAL', 'NEXO_FE_HUD_PIPE_TRIAL'):
+    monkeypatch.delenv(key, raising=False)
+  pipeline = _panel_pipeline(monkeypatch, dict(native_panel_heap=True), trial=None)
+  args = '/usr/bin/ffmpeg', 'libx264', 'avi'
+  default = pipeline._ffmpeg_command(*args)
+  events = []
+
+  class BadScaler(encoder._YuvInput):
+    def __init__(self, width, height):
+      self.width = width
+
+    def convert(self, data, size):
+      events.append('probe')
+      assert size == len(data) == 462 * 1920 * 4 and not data.strip(b'\0')
+      if fault == 'error':
+        raise RuntimeError('short conversion')
+      pixels = size // 4
+      frame = bytearray([16]) * pixels + bytearray([128]) * (pixels // 2)
+      if fault == 'short':
+        frame.pop()
+      else:
+        frame[pixels - 1 if fault == 'luma' else -1] ^= 1
+      return memoryview(frame)
+
+    def close(self):
+      events.append('close')
+
+  def launch(self):
+    assert self._ffmpeg_command(*args) == default
+    events.append('rgba')
+
+  monkeypatch.setattr(encoder, '_YuvInput', BadScaler)
+  monkeypatch.setattr(type(pipeline).__bases__[0], '_start_ffmpeg', launch)
+  pipeline._start_ffmpeg()
+  assert events == ['probe', 'close', 'rgba']
+  assert pipeline._yuv is None and not pipeline._hud_frames
 
 
 @pytest.mark.parametrize('lines', [-1, 0, 65, 1913])

@@ -233,6 +233,15 @@ class _YuvInput:
         self._lib.sws_freeContext(self._context)
         self._context = None
 
+  def verify_black(self):
+    # Exercise a whole frame, including the padded final slice, before
+    # committing stdin to YUV. Never send the probe or use vehicle data.
+    pixels = self.width * 1920
+    with self.convert(bytes(pixels * 4), pixels * 4) as yuv:
+      if (len(yuv) != pixels * 3 // 2 or yuv[0] != 16 or yuv[pixels - 1] != 16
+          or yuv[pixels] != 128 or yuv[pixels * 5 // 4] != 128 or yuv[-1] != 128):
+        raise ValueError('Unexpected FE black frame conversion')
+
   def convert(self, data, size, out=None):
     import ctypes as c
     pixels = self.width * 1920
@@ -394,13 +403,14 @@ def pipeline_class(original, timing):
       del command[index:index + 2]
       index = command.index('-x264-params') + 1
       command[index] += ':aud=1'
-      # Opt-in FE experiment only. Leave the installed HUD command intact.
-      # A fixed glibc threshold keeps several 3.4 MiB raw RGBA packets
-      # from accumulating in the child heap. Never change the parent heap.
-      # Keep offline warnings on demand. Warming them from the allocator
-      # thread retained extra anonymous pages in the renderer process.
-      trial = (
-        os.environ.get('NEXO_FE_HUD_ENCODER_TRIAL') == '1' and os.environ.get('NEXO_PANEL_OWNER') == '1'
+      # Native FE: move the existing software conversion before the pipe.
+      # Leave explicit trials and opt-outs independent. No allocation for
+      # command previews, alternate loaders, or legacy launchers.
+      native = (self._starting_ffmpeg and timing.get('native_panel_heap') is True
+                and not any(key in os.environ for key in ('NEXO_FE_HUD_ENCODER_TRIAL', 'NEXO_FE_HUD_YUV_TRIAL',
+                                                         'NEXO_FE_HUD_PIPE_TRIAL', 'NEXO_FE_HUD_RENDERER_TRIAL')))
+      enabled = (
+        (native or os.environ.get('NEXO_FE_HUD_ENCODER_TRIAL') == '1') and os.environ.get('NEXO_PANEL_OWNER') == '1'
         and ffmpeg == '/usr/bin/ffmpeg' and output_muxer == 'avi' and 'rawvideo' in command and 'rgba' in command
         and self.width in (462, 464) and self.height == 1920 and self.fps == 10 and self.ffmpeg_threads == 1
         and (self.encoder_width, self.encoder_height) == (self.width, self.height)
@@ -408,20 +418,27 @@ def pipeline_class(original, timing):
         and not any(k.startswith('MALLOC_') for k in os.environ)
         and os.access('/usr/bin/env', os.X_OK)
       )
-      if trial:
+      if enabled:
         # Keep the first raw frame (no nobuffer). The exact size, format
         # and frame rate are supplied by the original command.
-        command[1:1] = ['-probesize', '32', '-analyzeduration', '1']
         threshold = 3407872
-        if (self._starting_ffmpeg and os.environ.get('NEXO_FE_HUD_YUV_TRIAL') == '1'
+        if (self._starting_ffmpeg and (native or os.environ.get('NEXO_FE_HUD_YUV_TRIAL') == '1')
             and 'LD_LIBRARY_PATH' not in os.environ and command[command.index('-pix_fmt') + 1] == 'rgba'):
+          scaler = None
           try:
-            self._yuv = _YuvInput(self.width, self.height)
-          except (AttributeError, ImportError, MemoryError, OSError, TypeError, ValueError):
-            pass  # Still before spawn. Keep the complete RGBA path.
+            scaler = _YuvInput(self.width, self.height)
+            if native:
+              scaler.verify_black()
+          except (AttributeError, ImportError, MemoryError, OSError, RuntimeError, TypeError, ValueError):
+            if scaler is not None:
+              scaler.close()
           else:
+            self._yuv = scaler
             command[command.index('-pix_fmt') + 1] = 'yuv420p'
             threshold = 1245184  # Keep a 1.27 MiB raw packet off the persistent heap.
+        if native and self._yuv is None:
+          return command  # Exact original RGBA command, including its allocator.
+        command[1:1] = ['-probesize', '32', '-analyzeduration', '1']
         command[:0] = ['/usr/bin/env', f'MALLOC_MMAP_THRESHOLD_={threshold}']
       return command
 

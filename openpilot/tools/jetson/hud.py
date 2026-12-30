@@ -93,7 +93,7 @@ def _first_capture(renderer, context, index):
 
 def _snapshot_retry_budget(now):
   # Scene acquisition and the post-render session check can both miss.
-  # During the 10 Hz FE trial, share one cutoff from the last complete
+  # On the 10 Hz FE panel, share one cutoff from the last complete
   # picture. Leave the final 50 ms for encoding and panel dispatch. This
   # only bounds retries, never the age of an accepted vehicle snapshot.
   until = RENDER_TIMING.get('snapshot_retry_until')
@@ -155,7 +155,7 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
         checked = time.monotonic()
         budget = min(_snapshot_retry_budget(checked), min(source['updated'], started) + .5 - checked)
         if budget > 0:
-          current = wait_for_snapshot(budget, interval=.015, disconnected=receiver_disconnected)
+          current = wait_for_snapshot(budget, interval=.015, disconnected=receiver_disconnected, until=checked + budget)
           rechecked = True
       now = time.monotonic()
       remaining = source['updated'] + .5 - now if source is not None else None
@@ -255,8 +255,11 @@ def failure_reason(error):
   return 'renderer_error'
 
 
-def wait_for_snapshot(timeout=2., clock=time.monotonic, sleep=time.sleep, *, interval=.05, disconnected=None):
+def wait_for_snapshot(timeout=2., clock=time.monotonic, sleep=time.sleep, *, interval=.05, disconnected=None, until=None):
   deadline = clock() + timeout
+  if until is not None:
+    # A descheduled caller must not receive its entire relative budget again.
+    deadline = min(deadline, until)
   value = read_snapshot()
   while value is None and clock() < deadline:
     if disconnected is not None and disconnected():
@@ -377,7 +380,7 @@ class RemoteSubMaster:
         self.gap_after = self.last_received
         started = time.monotonic()
         budget = _snapshot_retry_budget(started)
-        value = (wait_for_snapshot(budget, interval=.015, disconnected=receiver_disconnected)
+        value = (wait_for_snapshot(budget, interval=.015, disconnected=receiver_disconnected, until=started + budget)
                  if budget else read_snapshot(refresh_after=started))
         HUD_TRACE.event('snapshot_read_recovered' if value else 'snapshot_read_unavailable',
                         wait_s=time.monotonic() - started)
@@ -592,7 +595,7 @@ def hud_brightness(resolve):
   return brightness
 
 
-def display_class(original):
+def display_class(original, *, native=False):
   from openpilot.tools.jetson.panel_events import observed_panel
   class Display(observed_panel(original, 'vehicle')):
     next_status = 0.
@@ -606,7 +609,8 @@ def display_class(original):
       self._stream_brightness = None
       self._sending_picture = False
       RENDER_TIMING.pop('snapshot_retry_until', None)
-      self._bound_retries = os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') == '1' and os.environ.get('NEXO_PANEL_OWNER') == '1'
+      trial = os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL')
+      self._bound_retries = os.environ.get('NEXO_PANEL_OWNER') == '1' and (trial == '1' or (native and trial is None))
       result = super().start_h264_stream(requested_chunk_size)
       self._stream_brightness = (self.brightness, None)
       return result
@@ -876,8 +880,10 @@ def _install_quad_buffer(renderer, rl):
   import hashlib
   from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA
 
-  if (os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') != '1' or (renderer.width, renderer.height) != (1920, 480)
-      or '_draw_quad' in vars(renderer)):
+  trial = os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL')
+  native = (trial is None and os.environ.get('NEXO_PANEL_OWNER') == '1'
+            and RENDER_TIMING.get('native_panel_heap') is True and RENDER_TIMING.get('native_frame_heap') is True)
+  if (not native and trial != '1') or (renderer.width, renderer.height) != (1920, 480) or '_draw_quad' in vars(renderer):
     return
   draw = type(renderer)._draw_quad
   triangle, allocate = rl.rl.DrawTriangle3D, rl.ffi.new
@@ -1103,12 +1109,12 @@ def trim_after_assets(open_renderer, rl=None):
       if RENDER_TIMING.get('renderer_heap_trial'):
         from openpilot.tools.jetson.hud_encoder import renderer_heap_trial
         RENDER_TIMING['renderer_frame_heap_trial'] = renderer_heap_trial(rendering=True)
-        if (RENDER_TIMING['renderer_frame_heap_trial'] and kwargs.get('hidden') is True
-            and getattr(sys.modules.get('raylib'), '__version__', None) == '5.5.0.4'):
-          try:
-            _install_quad_buffer(renderer, rl)
-          except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError):
-            pass  # Keep the original draw path for an unsupported renderer.
+      if ((RENDER_TIMING.get('renderer_frame_heap_trial') or RENDER_TIMING.get('native_frame_heap'))
+          and kwargs.get('hidden') is True and getattr(sys.modules.get('raylib'), '__version__', None) == '5.5.0.4'):
+        try:
+          _install_quad_buffer(renderer, rl)
+        except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError):
+          pass  # Keep the original draw path for an unsupported renderer.
     return result
 
   return start
@@ -1210,7 +1216,7 @@ def _main():
 
     cluster.find_supported_usb_product = require_display
     cluster.resolved_usb_brightness = hud_brightness(cluster.resolved_usb_brightness)
-    cluster.TuringUsbDisplay = display_class(cluster.TuringUsbDisplay)
+    cluster.TuringUsbDisplay = display_class(cluster.TuringUsbDisplay, native=native)
     # This injection affects only the optional Jetson renderer process.
     # On Comma the original standalone cluster clock stays unchanged.
     cluster.current_wall_clock_text = hud_clock_text
