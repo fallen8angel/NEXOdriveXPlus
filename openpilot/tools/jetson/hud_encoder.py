@@ -206,7 +206,7 @@ class _YuvInput:
       raise ValueError('Unexpected FE portrait layout')
     self.width = width
     self._lock = threading.Lock()
-    self._rgba = bytearray(width * 64 * 4 + 128)
+    self._rgba = bytearray(width * 8 * 4 + 128)
     ptr, integer = c.c_void_p, c.c_int
     self._src = (ptr * 4)(c.addressof(c.c_uint8.from_buffer(self._rgba)))
     self._src_stride = (integer * 4)(width * 4)
@@ -246,7 +246,9 @@ class _YuvInput:
     frame = memoryview(data).cast('B')
     if size != pixels * 4 or frame.nbytes != size:
       raise ValueError('Invalid FE RGBA input length')
-    # Retain only a padded 64-row scratch slice, not a second full RGBA frame.
+    # The renderer owns the buffer through the synchronous call. Keep the
+    # final eight rows separate so SIMD lookahead stays in the input even
+    # when the source has no guard bytes. Only the tail needs a padded copy.
     # The output buffer belongs to one synchronous write. Never send its guard bytes.
     out = bytearray(pixels * 3 // 2 + 128)
     start = c.addressof(c.c_uint8.from_buffer(out))
@@ -255,11 +257,20 @@ class _YuvInput:
     with self._lock:
       if not self._context:
         raise RuntimeError('Closed FFmpeg scaler')
-      written = 0
-      for line in range(0, 1920, 64):
+      written = first_row = 0
+      if not frame.readonly or isinstance(data, bytes):
+        # Use a fresh pointer array. Never retain an address from a previous
+        # raylib image (it is released as soon as the caller leaves capture).
+        source = c.cast(data, c.c_void_p) if frame.readonly else c.addressof(c.c_uint8.from_buffer(frame))
+        direct = (c.c_void_p * 4)(source)
+        first_row = 1920 - 8
+        written = self._lib.sws_scale(self._context, direct, self._src_stride, 0, first_row, dst, self._dst_stride)
+        if not 0 <= written <= first_row:
+          raise RuntimeError('FFmpeg scaler failed')
+      for line in range(first_row, 1920, 8):
         offset = line * self.width * 4
         rows[:] = frame[offset:offset + len(rows)]
-        count = self._lib.sws_scale(self._context, self._src, self._src_stride, line, 64, dst, self._dst_stride)
+        count = self._lib.sws_scale(self._context, self._src, self._src_stride, line, 8, dst, self._dst_stride)
         if count < 0 or written + count > 1920:
           raise RuntimeError('FFmpeg scaler failed')
         written += count

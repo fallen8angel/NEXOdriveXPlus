@@ -612,18 +612,18 @@ def reset_gpu_buffers(engine, expected=None):
 
 
 def gpu_snapshot(engine, runner, stages=None, expected=None, before_launch=None):
-  host = reset_gpu_buffers(engine, expected)
-  if stages is not None:
-    stages.append(time.perf_counter_ns())
-  if before_launch is not None:
-    try:
+  try:
+    host = reset_gpu_buffers(engine, expected)
+    if stages is not None:
+      stages.append(time.perf_counter_ns())
+    if before_launch is not None:
       before_launch()
-    except BaseException:
-      # The asynchronous sentinel uploads still borrow pinned host memory.
-      # Drain them even if we must skip the engine call. Propagate sync errors.
-      from jetlink.server.backends.trt import cudart
-      cudart.stream_sync(engine.stream)
-      raise
+  except BaseException:
+    # A partial reset may already have enqueued asynchronous reads of the
+    # pinned mask. Complete them before releasing or reusing these buffers.
+    from jetlink.server.backends.trt import cudart
+    cudart.stream_sync(engine.stream)
+    raise
   values = runner()
   if stages is not None:
     stages.append(time.perf_counter_ns())
@@ -790,6 +790,9 @@ def pinned_replay(engine, *, verify_buffers=None):
     verify()
     _check_reset_sources(engine, feeds)
     load_verified_inputs(engine, feeds)
+    before_reset = getattr(before_launch, 'before_reset', None)
+    if before_reset is not None:
+      before_reset()
     value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run, stages, expected, before_launch)
     verify_device_inputs(engine, feeds, verify, snapshot=value['outputs'])  # Included in both replay timing budgets.
     checked += 1
@@ -886,7 +889,7 @@ PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'dispatch_offset_ns',
                        'send_offset_ns', 'queue_start_offset_ns', 'hash_start_offset_ns', 'hash_offset_ns',
-                       'launch_offset_ns', 'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
+                       'reset_offset_ns', 'launch_offset_ns', 'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
 
 
 def panel_sample(path=Path('/dev/shm/nexo-jetson/hud-status.json')):
@@ -1071,6 +1074,19 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
                       dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
         raise Finished
 
+      def before_reset():
+        # Binding validation and pinned copies can exhaust the slot before
+        # even the first asynchronous reset. Do not issue GPU work then.
+        if 'reset_offset_ns' in request_times or launched is not None:
+          raise ValueError('Unexpected FE reset check')
+        reset_at = tick()
+        request_times['reset_offset_ns'] = reset_at - slot
+        if not hashed <= reset_at < deadline:
+          result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
+                        dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
+          result.update(request_times)
+          raise Finished
+
       def before_launch():
         nonlocal launched
         # Copies, binding checks and stream resets can exhaust the rest of
@@ -1078,13 +1094,15 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         if launched is not None:
           raise ValueError('Duplicate FE launch check')
         launched = tick()
-        if not hashed <= launched < deadline:
+        if not slot + request_times.get('reset_offset_ns', hashed - slot) <= launched < deadline:
+          result.update(request_times)
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
                         launch_offset_ns=launched - slot)
           raise Finished
 
       if targeted_reset:
+        before_launch.before_reset = before_reset
         actual = run(_readonly_feeds(feeds), expected=data, before_launch=before_launch)
         if launched is None:
           raise ValueError('FE replay omitted the engine launch check')

@@ -300,11 +300,13 @@ def _host_memory():
   """Read the same units and unique fields at the boundaries and in the sampler."""
   result = {}
   try:
-    for line in Path('/proc/meminfo').read_text().splitlines():
+    for line in Path('/proc/meminfo').read_text().split('\n'):
       key, _, value = line.partition(':')
       if key in ('MemAvailable', 'MemTotal', 'SwapFree'):
-        words = value.split()
-        if key + '_bytes' in result or len(words) != 2 or words[1] != 'kB' or not words[0].isdecimal():
+        # Keep kernel spaces and tabs, never Unicode digits or arbitrary separators.
+        words = [word for word in value.replace('\t', ' ').split(' ') if word]
+        if (key + '_bytes' in result or len(words) != 2 or words[1] != 'kB'
+            or len(words[0]) > 20 or not words[0].isascii() or not words[0].isdigit()):
           return {}
         result[key + '_bytes'] = int(words[0]) * 1024
   except (OSError, ValueError):
@@ -604,15 +606,18 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('Expected regular FE plan before hashing')
     row.update(build_elapsed_s=round(time.monotonic() - started, 3), build_memory=low_water,
                memory_after_build=memory_snapshot())
+    if trial['name'] == fe_gelu.TRIAL:
+      # The sampler takes a final reading after the builder returns. Reject
+      # a failed build here, before faulting the saved plan back into RAM.
+      minimum = fe_build_minimum(row)
+      if minimum is None or minimum < 2 << 30:
+        raise MemoryError('FE build reserve below 2 GiB or unknown')
     plan_sha256 = digest(plan)
     if trial['name'] == fe_gelu.TRIAL and row.get('serialized_plan_sha256') != plan_sha256:
       raise ValueError('Stored bytes differ from serialized FE plan')
     row.update(plan_sha256=plan_sha256, state='loading')
     if trial['name'] == fe_gelu.TRIAL:
       stamps['load'] = time.monotonic_ns()
-      minimum = fe_build_minimum(row)
-      if minimum is None or minimum < 2 << 30:
-        raise MemoryError('FE build reserve below 2 GiB or unknown')
       # The builder and parser have returned. Trim only this worker's free
       # heap before deserialization, preserving the pre-trim low-water checks.
       row['preload_heap'] = fe_gelu.release_unused()

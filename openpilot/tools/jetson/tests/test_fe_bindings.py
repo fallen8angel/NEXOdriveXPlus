@@ -49,7 +49,7 @@ def fe_engine():
 @pytest.mark.parametrize('fault', [
   'valid', 'vectorized', 'padded', 'nonlinear', 'host_location', 'wrong_address', 'aliased_device',
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
-  'low_before', 'low_during', 'low_after', 'missed_read', 'export_dtype', 'binding_dtype', 'second_image_oom',
+  'low_before', 'low_during', 'low_after', 'missed_read', 'missing_after', 'exit_dip', 'exit_lost', 'export_dtype', 'binding_dtype', 'second_image_oom',
   'digest_skipped', 'finish_skipped', 'finish_repeated',
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
   'repeat_byte_warmup', 'repeat_byte_sample', 'repeat_byte_final',
@@ -111,6 +111,12 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   engine.stream, engine.graph_exec = 7, None
   transfers = InputTransfers(engine, upload, monkeypatch)
   transfers.device_output = device
+  if fault in ('input_reset_failure', 'failed_reset'):
+    # A failed reset drains outstanding writes before the first D2H audit.
+    def drain(stream):
+      assert stream == engine.stream and not transfers.pending
+      calls.append('drain')
+    transfers.stream_sync = drain
   if fault == 'input_reset_failure':
     transfers._rt.cudaMemsetAsync = lambda *_: (1,)
   elif fault == 'readback_sync_failure':
@@ -232,7 +238,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   monkeypatch.setattr(trt_diagnostics, 'instrument_builder', lambda *a, **k: None)
   monkeypatch.setattr(experiments, 'checked_parser_input', lambda _: nullcontext(lambda: True))
   floor = 2 << 30
-  snapshots = iter((floor - 1024 * (fault == 'low_before'), floor - 1024 * (fault == 'low_after'), floor))
+  after = None if fault == 'missing_after' else floor - 1024 * (fault == 'low_after')
+  snapshots = iter((floor - 1024 * (fault == 'low_before'), after, floor))
   monitor = dict(samples=1, host_memavailable_min_bytes=floor)
   images, held = [], []
   random_image = model_accuracy.random_image
@@ -290,6 +297,13 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       kwargs['report']('build', 1., 'done')
     if fault == 'finish_repeated':
       kwargs['report']('build', 1., 'done')
+    if fault == 'exit_dip':
+      monitor['host_memavailable_min_bytes'] = floor - 1024
+    if fault == 'exit_lost':
+      monitor['incomplete'] = True
+  if fault in ('low_after', 'missing_after', 'exit_dip', 'exit_lost'):
+    from openpilot.tools.jetson import prepare_engine
+    monkeypatch.setattr(prepare_engine, 'digest', lambda _: pytest.fail('read the plan after a failed build reserve check'))
   builder = NS(build_engine=build)
   trial = dict(name=fe_gelu.TRIAL, interface=interface, strict_fp32=True, fp16_flag=False, sha256=fe_gelu.CANDIDATE,
                onnx='unused', full_model=True)
@@ -323,8 +337,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   if 'warm' in calls:
     assert len(images) == 2
   assert held[-1] == 0  # No failed FE frame can be retained in the final memory sample.
-  if fault in ('low_before', 'low_during', 'low_after', 'missed_read'):
-    assert row['failed_phase'] == ('loading' if fault == 'low_after' else 'building')
+  if fault in ('low_before', 'low_during', 'low_after', 'missed_read', 'missing_after', 'exit_dip', 'exit_lost'):
+    assert row['failed_phase'] == 'building' and 'plan_sha256' not in row
     assert calls == [] and 'MemoryError' in row['error']
     assert monitor['samples'] == (1 if fault == 'low_before' else 3)
   elif fault in ('digest_skipped', 'finish_skipped', 'finish_repeated'):
@@ -352,11 +366,12 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert row['failed_phase'] == 'loading' and calls == ['close']
     assert row['postload_available_bytes'] == (floor - 1024 if fault == 'postload_low' else None)
     assert 'MemoryError' in row['error']
-  elif fault in ('input_reset_failure', 'readback_sync_failure'):
+  elif fault in ('input_reset_failure', 'failed_reset'):
+    assert row['failed_phase'] == 'synthetic_inference' and calls == ['warm', 'drain', 'close']
+    assert ('device reset failed' if fault == 'input_reset_failure' else 'sentinel transfer failure') in row['error']
+  elif fault == 'readback_sync_failure':
     assert row['failed_phase'] == 'synthetic_inference' and calls == ['warm', 'close']
-    assert ('device reset failed' if fault == 'input_reset_failure' else 'readback synchronization failed') in row['error']
-  elif fault == 'failed_reset':
-    assert calls == ['warm', 'close'] and 'sentinel transfer failure' in row['error']
+    assert 'readback synchronization failed' in row['error']
   elif fault.startswith('startup_'):
     assert row['failed_phase'] == 'synthetic_inference' and calls == ['warm', 'close']
     assert engine.run is run and 'ValueError' in row['error'] and 'fe_warm_verified' not in row

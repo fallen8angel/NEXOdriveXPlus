@@ -280,3 +280,57 @@ def test_camera_conversion_complete_lookup_domain(vendor, monkeypatch, fault):
   with pytest.raises(ValueError, match='camera conversion table'):
     fe._convert_image(pixels, out)
   assert np.isnan(out).all()
+
+
+@pytest.mark.parametrize('offset', [20, 27, 28, 31])
+@pytest.mark.parametrize('reply', [False, True])
+def test_v2_reserved_word_and_header_padding_cannot_change(vendor, monkeypatch, reply, offset):
+  module, spec = vendor
+  link = module.Replay(spec)
+  image, _ = next(fe.recurrent_stimuli(spec, 1))
+  state = np.zeros(spec.packed_nelem, np.float32)
+  stream = link.client.t
+  write = stream._write
+  calls = []
+
+  def damage(parts):
+    size = write(parts)
+    if bool(calls) == reply:
+      stream.rx.buf[offset] ^= 1
+    return size
+
+  def execute(_):
+    calls.append(True)
+    return dict(outputs=np.zeros((1, 2576), np.float16))
+
+  monkeypatch.setattr(stream, '_write', damage)
+  with pytest.raises(module.LinkError, match='header'):
+    link.exchange(image, state, True, execute)
+  assert link.client.dead and link.completed == link.resets == 0
+  assert len(calls) == int(reply)
+  assert link.session.host.loaded.queues.img_q.head == int(reply)
+
+
+def test_loop_publishes_only_one_complete_request(vendor, monkeypatch):
+  module, spec = vendor
+  link = module.Replay(spec)
+  image, _ = next(fe.recurrent_stimuli(spec, 1))
+  state = np.zeros(spec.packed_nelem, np.float32)
+  stream = link.client.t
+  rx = stream.rx
+  commit = rx.committed
+  sizes = []
+  def record(size):
+    sizes.append(size)
+    commit(size)
+  monkeypatch.setattr(rx, 'committed', record)
+  link.client.infer_begin(image, state, frame_id=138)
+  assert sizes == [module.P.HEADER_SIZE + spec.infer_req_nbytes]
+  stream.recv()
+  # A malformed final part must not make any preceding bytes readable.
+  with pytest.raises((ValueError, module.LinkError)):
+    stream._write([memoryview(b'head'), memoryview(np.zeros(2, np.uint16))])
+  assert not rx.available
+  with pytest.raises(module.LinkError):
+    stream._write([memoryview(b'head'), memoryview(bytes(len(rx.buf)))])
+  assert not rx.available

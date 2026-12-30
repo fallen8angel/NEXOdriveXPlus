@@ -146,3 +146,22 @@ def test_invalid_system_counters_are_not_forwarded(tmp_path, invalid):
   result = manage.read_performance_history(path)['history']
   assert fields.keys().isdisjoint(result['samples'][0])
   assert fields.keys().isdisjoint(result['boot_pair'][0])
+
+
+def test_bad_fast_boot_reading_does_not_replace_real_crossing(tmp_path, monkeypatch):
+  # A malformed unit must break adjacency. A later clean pair can still be retained.
+  path = tmp_path/'meminfo'
+  read = nexo_n16_diagnostics.meminfo_bytes
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', lambda fields: read(path, fields))
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: stamp))
+  monkeypatch.setattr(history, 'boot_processes', dict)
+  monkeypatch.setattr(history, 'service_counters', dict)
+  pair = last = None
+  window = []
+  for stamp, ram, unit in ((30., 6900., 'kB'), (30.5, 6550., 'MB'), (31., 6550., 'kB'), (31.5, 6880.86, 'kB'), (32., 6583.04, 'kB')):
+    path.write_text(f'MemAvailable: {round(ram*1024)} {unit}\nAnonPages: 449092 kB\n')
+    pair, last = history._observe_boot(pair, last, window)
+    if last is not None:
+      assert last['jetson_mono_s'] == stamp
+  assert [p['jetson_mono_s'] for p in pair] == [31.5, 32.]
+  assert window[1] is None and not history.boot_peaks(window, pair)

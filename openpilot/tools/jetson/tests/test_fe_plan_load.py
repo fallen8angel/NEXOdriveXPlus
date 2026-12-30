@@ -204,7 +204,7 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'reset_alloc',
                                     'context_units', 'stream_duplicate', 'pinned_units', 'mask_duplicate',
                                     'alias_device', 'alias_host', 'alias_mask', 'interior_mask', 'null_host', 'float_host',
-                                    'host_on_device', 'device_on_host', 'mask_on_device',
+                                    'host_on_device', 'device_on_host', 'mask_on_device', 'bind_none', 'bind_zero', 'bind_one',
                                     'vectorized', 'nonlinear', 'host_location', 'wide', 'components', 'padded', 'wrong_shape',
                                     'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'))
 def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # noqa: F811
@@ -236,6 +236,8 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
   context = 128 << 20
   floor = supervisor.RUNTIME_FLOOR
   native.device_memory_size_v2 = context
+  if fault.startswith('bind_'):
+    r.state['address_ok'] = {'bind_none': None, 'bind_zero': 0, 'bind_one': 1}[fault]
   if fault == 'reset_alloc':
     r.state['failure'] = ('host_alloc', 8)
   invalid_buffers = {'alias_device': ('malloc', 2), 'alias_host': ('host_alloc', 2), 'alias_mask': ('host_alloc', 8),
@@ -341,6 +343,13 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     assert r.events.count('host_free') == 8 and r.events.index('sync') < r.events.index('host_free')
     assert r.events.count('free') == 7 and r.events.count('stream_destroy') == 1
     assert engine.fe_reset_mask is None and not engine.cleanup_errors
+  elif fault.startswith('bind_'):
+    with pytest.raises(RuntimeError, match='failed to bind'):
+      checked(r.plan, expected_plan_sha256=plan)
+    assert r.events.count('bind') == 1
+    assert r.events.count('host_alloc') == r.events.count('host_free') == 1
+    assert r.events.count('malloc') == r.events.count('free') == 1
+    assert r.events.count('stream_destroy') == 1
   elif fault == 'reset_alloc':
     with pytest.raises(RuntimeError, match='host_alloc'):
       checked(r.plan, expected_plan_sha256=plan)

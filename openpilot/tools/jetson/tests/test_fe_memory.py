@@ -620,3 +620,20 @@ def test_unreadable_builder_workspace_stops_even_if_vendor_would_use_a_default(b
     vendor.workspace_bytes()
   assert vendor.available_bytes is unknown
   assert result['builder_available_bytes'] == [None] and study.verdict(result)['reason'] == 'RAM_FLOOR'
+
+
+@pytest.mark.parametrize('field', ['MemAvailable', 'MemTotal', 'SwapFree'])
+@pytest.mark.parametrize('bad', ['６８１５７４４ kB', '6815744\u00a0kB', '\u30006815744 kB', '6815744\x1fkB', '6815744 kB\v', '0'*14 + '6815744 kB'])
+def test_host_memory_rejects_non_kernel_numbers_and_whitespace(monkeypatch, field, bad):
+  rows = dict(MemTotal='8388608 kB', MemAvailable='6815744 kB', SwapFree='0 kB')
+  rows[field] = bad
+  sample = ''.join(f'{k}: {v}\n' for k, v in rows.items())
+  monkeypatch.setattr(experiments, 'Path', lambda _: SimpleNamespace(read_text=lambda: sample))
+  assert experiments._host_memory() == {}
+  assert experiments.fe_host_memory() == {}
+
+
+def test_host_memory_accepts_kernel_tabs_and_spaces(monkeypatch):
+  sample = 'MemTotal:\t 8388608 kB\nMemAvailable:     6815744\tkB\nSwapFree: 0 kB\n'
+  monkeypatch.setattr(experiments, 'Path', lambda _: SimpleNamespace(read_text=lambda: sample))
+  assert experiments.fe_host_memory() == dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=6656 << 20, SwapFree_bytes=0)

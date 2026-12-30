@@ -504,11 +504,13 @@ def test_yuv_input_selected_once_before_spawn(monkeypatch, mode):
     assert calls == ([(462, 1920)] if mode == 'missing' else [])
 
 
-@pytest.mark.parametrize('lines', [-1, 0, 65])
+@pytest.mark.parametrize('lines', [-1, 0, 65, 1913])
 def test_short_or_invalid_scaler_never_writes_a_partial_picture(monkeypatch, lines):
   import ctypes
   frees = []
+  calls = []
   def scale(*args):
+    calls.append(args[3:5])
     return lines
   def pixfmt(name):
     return 26 if name == b'rgba' else 0
@@ -528,6 +530,7 @@ def test_short_or_invalid_scaler_never_writes_a_partial_picture(monkeypatch, lin
     pipeline._write_all(7, b'x', size)
   with pytest.raises(RuntimeError, match='scaler|Incomplete'):
     pipeline._write_all(7, bytes(size), size)
+  assert calls == ([(0, 1912)] if lines in (-1, 1913) else [(0, 1912), (1912, 8)])
   pipeline._yuv.close()
   pipeline._yuv.close()
   assert frees == [123]
@@ -551,6 +554,14 @@ def test_sliced_yuv_matches_ffmpeg_before_lossy_compression(width):
   scaler = encoder._YuvInput(width, 1920)
   try:
     assert len(reference) == width * 1920 * 3 // 2
+    assert scaler.convert(rgba, len(rgba)) == reference
+    # Unaligned writable raylib-style slice and a read-only slice of an
+    # oversized backing store. Neither may use the unadjusted base pointer.
+    padded = bytearray(b'x' + rgba + b'y')
+    view = memoryview(padded)[1:-1]
+    assert scaler.convert(view, len(rgba)) == reference
+    assert scaler.convert(view.toreadonly(), len(rgba)) == reference
+    assert padded == b'x' + rgba + b'y'
     assert scaler.convert(rgba, len(rgba)) == reference
   finally:
     scaler.close()

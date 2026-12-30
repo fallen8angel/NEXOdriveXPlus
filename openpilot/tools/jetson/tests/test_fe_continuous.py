@@ -862,3 +862,78 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
                                                  'queue45': 28_001_779}.get(fault)
   assert result.get('hash_start_offset_ns') == {'queue': 85_193_013, 'queue45': 59_955_167}.get(fault)
   assert 'hash_offset_ns' not in result
+
+
+@pytest.mark.parametrize('phase', ['copy', 'reset', 'partial', 'reverse'])
+def test_frame_138_copy_and_reset_share_one_deadline(small_spec, monkeypatch, phase):
+  """Replay trial 2 offsets. The split between copy and upload was not recorded."""
+  import sys
+  from jetlink.queues import PolicyQueues
+  from openpilot.tools.jetson import engine_candidates, engine_experiments, fe_jetlink
+
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 139)
+  saved = bench._capture(small_spec, 139, _zero)
+  now = calls = uploads = 0
+  drained = []
+  host = _zero(None)['outputs']
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(cudart=SimpleNamespace(stream_sync=drained.append)))
+
+  def delay(module, name, ns):
+    original = getattr(module, name)
+    def timed(*args, **kwargs):
+      nonlocal now
+      value = original(*args, **kwargs)
+      if calls == 137 and (name != "recv" or value.msg_type == fe_jetlink.P.Msg.INFER_REQ):
+        now += ns
+      return value
+    monkeypatch.setattr(module, name, timed)
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9) + (1_666_905 if calls == 137 else 0)
+
+  def run():
+    nonlocal now, calls
+    calls += 1
+    now += 14_589_142
+    return {'outputs': host}
+
+  def reset(*args):
+    nonlocal now, uploads
+    uploads += 1
+    if calls == 137:
+      if phase == 'partial':
+        raise RuntimeError('partial asynchronous reset')
+      now += 7_253_882 - copy_ns
+    return host
+
+  copy_ns = {'copy': 7_253_882, 'reverse': -1}.get(phase, 1_000_000)
+  monkeypatch.setattr(engine_candidates, 'load_verified_inputs', lambda *_: None)
+  monkeypatch.setattr(fe, 'verify_device_inputs', lambda *a, **kw: None)
+  monkeypatch.setattr(fe, 'reset_gpu_buffers', reset)
+  delay(bench, '_stimulus_hash', 3_393_629)
+  delay(fe_jetlink.JetlinkClient, 'infer_begin', 20_259_949)
+  delay(fe_jetlink._Loop, 'recv', 1_223_746)
+  delay(PolicyQueues, 'step_into', 18_631_812)
+  delay(fe, '_input_hash', 1_684_957)
+  delay(engine_candidates, 'load_verified_inputs', copy_ns)
+  engine = SimpleNamespace(graph_exec=object(), run=run, stream=7)
+  runner, _ = fe.pinned_replay(engine, verify_buffers=lambda: None)
+  def play():
+    return bench.paced_continuous(small_spec, saved, runner, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
+
+  if phase == 'partial':
+    with pytest.raises(RuntimeError, match='partial asynchronous reset'):
+      play()
+    assert drained == [7] and uploads == 138 and calls == 137
+    return
+  result = play()
+  assert not result['continuous_checks_passed'] and result['timing_failure_frame'] == 138
+  assert calls == result['io_readbacks'] == result['jetlink_frames'] == 137
+  assert result['early_setup_ns'] == 3_393_629 and result['ready_offset_ns'] == -32_017_229
+  assert result['hash_start_offset_ns'] == 41_782_412 and result['hash_offset_ns'] == 43_467_369
+  assert uploads == (138 if phase == 'reset' else 137)
+  assert drained == ([7] if phase == 'reset' else [])
+  assert result['reset_offset_ns'] == 43_467_369 + copy_ns
+  assert result.get('launch_offset_ns') == (50_721_251 if phase == 'reset' else None)

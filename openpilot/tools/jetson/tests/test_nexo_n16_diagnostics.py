@@ -1,6 +1,5 @@
 """Pure-Python tests for N16 shared-memory and HUD fail-closed integration."""
 import json
-from pathlib import Path
 
 import pytest
 
@@ -13,8 +12,7 @@ from openpilot.tools.jetson.nexo_n16_hud_observer import summarize_raw_model_out
 
 def test_meminfo_is_bytes_and_missing_fields_stay_unknown(tmp_path):
   p = tmp_path / 'meminfo'
-  p.write_text('MemTotal: 7802712 kB\nMemAvailable: 6622072 kB\n'
-               'CmaFree: 206008 kB\nSwapFree: 22 kB\n')
+  p.write_text('MemTotal: 7802712 kB\nMemAvailable: 6622072 kB\nCmaFree: 206008 kB\nSwapFree: 22 kB\n')
   value = meminfo_bytes(p)
   assert value['MemAvailable_bytes'] == 6622072 * 1024
   assert value['CmaFree_bytes'] == 206008 * 1024
@@ -27,7 +25,7 @@ def test_process_tree_is_bounded_and_read_only(tmp_path):
     directory = p / str(pid) / 'task' / str(pid)
     directory.mkdir(parents=True)
     (directory / 'children').write_text(children)
-    (p / str(pid) / 'status').write_text('VmRSS:\t%d kB\nVmHWM:\t%d kB\nVmSwap:\t0 kB\n' % (rss, rss))
+    (p / str(pid) / 'status').write_text(f'VmRSS:\t{rss} kB\nVmHWM:\t{rss} kB\nVmSwap:\t0 kB\n')
   got = proc_memory_bytes(123, p)
   assert got['worker_processes_observed'] == 2
   assert got['worker_rss_bytes'] == 30 * 1024
@@ -232,3 +230,31 @@ def test_fp32_failure_is_cpu_only():
   assert result['synthetic_gpu_verified'] is False
   assert result['production_activation_allowed'] is False
   assert result['repeat_same_build_recommended'] is False
+
+
+@pytest.mark.parametrize('field', ['MemAvailable', 'MemTotal'])
+@pytest.mark.parametrize('value', [
+  '7000000 MB', '7000000', '7000000 kB extra', '+7000000 kB', '7_000_000 kB', '７００００００ kB',
+  '7000000\u00a0kB', '7000000 kB\v', '0'*14 + '7000000 kB',
+  '100 kB\n{key}: 7000000 kB', '7000000 kB\n{key}: bad kB', '7000000 kB\n{key}: 0 kB\n{key}: 7000000 kB',
+])
+def test_invalid_meminfo_never_establishes_start_reserve(tmp_path, field, value):
+  from openpilot.tools.jetson.nexo_n16_memory_admission import FIELDS, START_MIN, wait_for_reserve
+  path = tmp_path/'meminfo'
+  data = dict(MemTotal='7802712 kB', MemAvailable='6815744 kB')
+  data[field] = value.format(key=field)
+  path.write_text(''.join(f'{k}: {v}\n' for k, v in data.items()) + 'CmaFree: 222064 kB\n')
+  report = wait_for_reserve(lambda: True, read=lambda: meminfo_bytes(path, FIELDS))
+  assert report['status'] == 'blocked_memory_sample_invalid'
+  assert report['samples'] == 0 and report['start_reserve_bytes'] == START_MIN == 6656 << 20
+  assert report['last_sample']['CmaFree_bytes'] == 222064 << 10
+
+
+@pytest.mark.parametrize('kib, expected', [(6815743, 'blocked_memory_start_reserve'), (6815744, 'start_reserve_observed')])
+def test_valid_memory_at_start_boundary_ignores_bad_optional_counter(tmp_path, kib, expected):
+  from openpilot.tools.jetson.nexo_n16_memory_admission import FIELDS, wait_for_reserve
+  path = tmp_path/'meminfo'
+  path.write_text(f'MemTotal: 7802712 kB\nMemAvailable:\t{kib} kB\nCmaFree: invalid kB\nSwapFree: 12000000 kB\n')
+  report = wait_for_reserve(lambda: True, read=lambda: meminfo_bytes(path, FIELDS))
+  assert report['status'] == expected
+  assert report['last_sample'] == dict(MemAvailable_bytes=kib << 10, MemTotal_bytes=7802712 << 10, SwapFree_bytes=12000000 << 10)

@@ -19,19 +19,31 @@ from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 class _Loop(StreamTransport):
   """A synchronous, one-message stream. Use the vendor's framing and parser in both directions."""
   def _write(self, bufs):
-    size = sum(b.nbytes for b in bufs)
-    if self.rx.available or size > len(self.rx.buf):
-      raise LinkError('Unexpected FE Jetlink message size or overlap')
+    # FE has one synchronous writer and no partial sends. Copy directly
+    # into the vendor's receive view and publish once, after the last part.
+    rx = self.rx
+    if rx.start or rx.end:
+      raise LinkError('Unexpected FE Jetlink message overlap')
+    dest = rx.view
+    offset = 0
     for buf in bufs:
-      self.rx.writable()[:buf.nbytes] = buf
-      self.rx.committed(buf.nbytes)
-    return size
+      end = offset + buf.nbytes
+      if end > dest.nbytes:
+        raise LinkError('Unexpected FE Jetlink message size')
+      dest[offset:end] = buf
+      offset = end
+    rx.committed(offset)
+    return offset
 
   def recv(self, timeout=None):
     message = super().recv(timeout)
     if message.flags or self.rx.available:
       # The FE v2 request and response are both short of a packet boundary.
       raise LinkError('Unexpected FE Jetlink flags or trailing frame')
+    # The generic parser skips the reserved word and padding. FE v2 sets
+    # both to zero on every request and reply, including resets.
+    if not self.rx.buf.startswith(P.pack_header(message.msg_type, message.seq, message.payload.nbytes)):
+      raise LinkError('Unexpected FE Jetlink header bytes')
     if message.msg_type == P.Msg.INFER_RESP and message.payload.nbytes != P.INFER_RESP_SIZE + 2576 * 4:
       # WANT_STATE is off. Jetlink normally tolerates malformed trailing telemetry.
       raise LinkError('Unexpected FE Jetlink response length')

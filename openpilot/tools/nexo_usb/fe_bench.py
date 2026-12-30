@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '6350cc2fdad38093c029d568dff1af98014e2cb11e23e960198b6312d0f76938'
+PAYLOAD_SHA = 'a0c0a081dff1d64f77e5c6479f810d2bb1321e1a68557a03ed876a054849c7a5'
 
 
 class Stop(RuntimeError):
@@ -655,7 +655,7 @@ def validate_paced(reply):
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'dispatch_offset_ns',
-                                     'send_offset_ns', 'queue_start_offset_ns', 'hash_start_offset_ns', 'hash_offset_ns', 'launch_offset_ns',
+                                     'send_offset_ns', 'queue_start_offset_ns', 'hash_start_offset_ns', 'hash_offset_ns', 'reset_offset_ns', 'launch_offset_ns',
                                      'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns'))
       or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
       or type(metrics.get('max_work_ns')) is not int or not metrics['max_slot_ns'] <= metrics['max_work_ns'] < 50_000_000
@@ -848,7 +848,8 @@ def summarize(reply, run, *, paced=False):
           for key, title in (('ready_offset_ns', '입력 준비 후'), ('dispatch_offset_ns', '요청 시작'),
                              ('send_offset_ns', '로컬 요청 송신 후'), ('queue_start_offset_ns', '요청 대조 후 큐 처리 전'),
                              ('hash_start_offset_ns', '입력 지문 확인 전'),
-                             ('hash_offset_ns', '입력 지문 확인 후'), ('launch_offset_ns', '엔진 호출 직전'),
+                             ('hash_offset_ns', '입력 지문 확인 후'), ('reset_offset_ns', 'GPU 버퍼 초기화 직전'),
+                             ('launch_offset_ns', '엔진 호출 직전'),
                              ('finished_offset_ns', '추론과 역전송 검사 후'), ('returned_offset_ns', '응답 확인 후'),
                              ('end_offset_ns', '출력 비교 후')):
             delta = metrics.get(key)
