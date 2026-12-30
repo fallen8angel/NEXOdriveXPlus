@@ -146,10 +146,17 @@ def same_input_bits(name, host, source):
       # A protected replay view still has a live NumPy exporter. Only use
       # its checked buffer for memcmp when it spans precisely the same bytes.
       # Never change the read-only view or dereference a numeric address.
-      if isinstance(source.base, memoryview):
-        owner = source.base.obj
-        if (type(owner) is np.ndarray and owner.flags.c_contiguous and owner.flags.writeable
-            and owner.nbytes == source.nbytes and owner.ctypes.data == source.ctypes.data):
+      # The synchronous Jetlink window is protected once by its ring and
+      # once by the executor. Check each export, including the window offset.
+      owner = source
+      for _ in range(2):
+        if not isinstance(owner.base, memoryview):
+          break
+        owner = owner.base.obj
+        if (type(owner) is not np.ndarray or not owner.flags.c_contiguous
+            or owner.nbytes != source.nbytes or owner.ctypes.data != source.ctypes.data):
+          break
+        if owner.flags.writeable:
           return compare(host, owner)
   # Keep the portable path for read-only, non-contiguous and other layouts.
   packed = dense and host.dtype.itemsize == 2 and host.ndim and host.shape[-1] % 4 == 0

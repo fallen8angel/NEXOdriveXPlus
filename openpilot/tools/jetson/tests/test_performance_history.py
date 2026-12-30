@@ -263,3 +263,68 @@ def test_first_crossing_before_optional_hud_reads(monkeypatch, delay, age, found
   if age:
     assert 'hud_renderer_pid' not in sample
     assert ('hud_anon_kb' in sample) == (0 <= age <= .25)
+
+
+@pytest.mark.parametrize('delay,write,case,found', [
+  (.68, .06, 'during_write', True), (.75, .06, 'during_write', True),
+  (.74, .06, 'before_write', True), (.75, .06, 'before_write', True),
+  (.751, .06, 'before_write', False), (.74, .751, 'during_write', False),
+  (.74, .06, 'missing', False), (.74, .06, 'stable', False), (.74, .06, 'recovered', False),
+])
+def test_boot_drop_after_high_full_sample(monkeypatch, delay, write, case, found):
+  # The last full reading is still above reserve. The observed 300.7 MiB
+  # drop is injected around publication on an otherwise synthetic clock.
+  clock, reads, groups, reports = [29.765], [], [], []
+  start = 31.765
+  transition = start + delay + (.001 if case != 'before_write' else 0)
+  monitor = history.PerformanceHistoryMonitor()
+  monitor.stop = SimpleNamespace(is_set=lambda: len(reports) >= 2, wait=lambda s: clock.__setitem__(0, clock[0]+s))
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 1000.))
+  monkeypatch.setattr(manage, 'services', dict)
+  monkeypatch.setattr(manage, 'root_for', lambda _: None)
+
+  def full(*args, **kwargs):
+    clock[0] = start + 5*len(reports) + delay
+    # MemAvailable sampled before the rest of the full report is ready.
+    high = case != 'recovered' if not reports else case in ('stable', 'recovered')
+    return dict(performance=dict(sample_monotonic=round(clock[0]-.001, 3),
+                                 memory=dict(memavailable_kb=(6881 if high else 6580)*1024)))
+
+  def passive(fields):
+    reads.append(clock[0])
+    if case == 'missing' and len(reads) == 2:
+      return {}
+    mib = 6880.86 if clock[0] < transition or case in ('stable', 'recovered') else 6580.16
+    return dict(MemAvailable_bytes=round(mib*1024)*1024, AnonPages_bytes=400 << 20)
+
+  def charges():
+    groups.append(clock[0])
+    clock[0] += .016
+    return dict(hud_anon_kb=(22 if groups[-1] < transition or case in ('stable', 'recovered') else 189)*1024)
+
+  def publish(_, data):
+    reports.append(data)
+    clock[0] += write
+
+  monkeypatch.setattr(manage, 'performance_sample', full)
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', passive)
+  monkeypatch.setattr(history, 'service_counters', charges)
+  monkeypatch.setattr(history, 'boot_processes', dict)
+  monkeypatch.setattr(history, 'atomic_json', publish)
+  monitor.run()
+  pair = reports[-1]['boot_pair']
+  assert bool(pair) == found
+  first = reports[-1]['samples'][0]
+  assert len(reports[-1]['samples']) == 2 and first['memavailable_kb'] == (6580 if case == 'recovered' else 6881)*1024
+  # A missing or contradictory passive sample must not contribute
+  # later charges to a full report, even within 25 ms.
+  if case in ('recovered', 'missing') or (case == 'before_write' and found):
+    assert 'hud_anon_kb' not in first
+  elif case in ('stable', 'during_write'):
+    assert first['hud_anon_kb'] == 22*1024
+  if found:
+    a, b = pair
+    assert 0 < b['jetson_mono_s'] - a['jetson_mono_s'] <= .75
+    assert round((a['memavailable_kb'] - b['memavailable_kb'])/1024, 1) == 300.7
+    assert [a['hud_anon_kb'], b['hud_anon_kb']] == [22*1024, 189*1024]
+    assert groups[:3] == reads[:3] and reads[2] >= reads[1] + .5

@@ -310,37 +310,79 @@ def recurrent_stimuli(spec, frames):
     del image  # Neither side of the generator needs the previous camera pair during the next draw.
 
 
-def recurrent_buffers(spec, *, original, image_cast=None):
-  """One set per history. Keep the raw image rings independent of the candidate FP16 conversion."""
+def recurrent_buffers(spec, *, original, image_cast=None, borrow_images=False):
+  """Only a synchronous replay can borrow camera windows until the next request."""
   import numpy as np
   from jetlink.queues import PolicyQueues, RingQueue
+  cameras = ('img', 'big_img')
+  if borrow_images and (original or spec.frame_skip != 4 or spec.img_buf_shape[:2] != (5, 6)
+                        or any(tuple(spec.input_shapes[name]) != (1, 12, *spec.img_buf_shape[2:]) for name in cameras)):
+    raise ValueError('Unexpected FE camera history layout')
+  dest = {name: np.empty(shape, np.uint8 if original and name in cameras else np.float16)
+          for name, shape in spec.input_shapes.items() if not (borrow_images and name in cameras)}
   queue = PolicyQueues(spec)
-  # Same native UINT8 rings as level5.usb_runner. Do not alias the engine's pinned
-  # inputs: load_verified_inputs independently checks every transferred bit.
+  # Keep both histories independent of one another and of the engine's pinned buffers.
   if original:
     queue.img_q = RingQueue(spec.img_buf_shape, np.uint8)
     queue.big_img_q = RingQueue(spec.img_buf_shape, np.uint8)
+    return queue, dest
+
+  convert = _convert_image if image_cast is None else image_cast
+
+  class ImageRing(RingQueue):
+    checkpoint = None
+
+    def push(self, value):
+      row = self.buf[self.head]
+      convert(value, row)
+      super().push(row)
+
+  class WindowRing(ImageRing):
+    # Jetlink samples logical rows 0 and 4 in a five-row ring. Store rows in
+    # reverse address order so those two planes are adjacent. Only the wrap
+    # needs one mirrored row, once per five requests. Keep the vendor head.
+    def __init__(self, shape, name, feeds):
+      super().__init__((6, *shape[1:]), np.float16)
+      self.name, self.feeds = name, feeds
+      self.queued = name + '_queue_offset_ns'
+      self.gathered = name + '_gather_offset_ns'
+      self.storage = self.buf
+      self.buf, self.n = self.storage[4::-1], 5
+      # Export exactly one contiguous pair per position. A protected view
+      # of the entire ring would force temporary masks for every readback.
+      pairs = (self.storage[4-i:6-i].reshape(1, 12, *shape[2:]) for i in range(5))
+      self.views = tuple(np.asarray(memoryview(pair).toreadonly()) for pair in pairs)
+      feeds[name] = self.views[0]
+
+    def reset(self):
+      super().reset()
+      self.storage[5].fill(0)
+      self.feeds[self.name] = self.views[0]
+
+    def push(self, value):
+      if self.feeds.get(self.name) is not self.views[self.head]:
+        raise ValueError('Changed FE camera destination')
+      super().push(value)
+      if self.checkpoint is not None:
+        self.checkpoint(self.queued)
+      self.feeds[self.name] = self.views[self.head]
+
+    def gather(self, step, out):
+      view = self.views[self.head]
+      if (step != 4 or out.shape != (2, *self.buf.shape[1:]) or out.dtype != np.float16 or out.flags.writeable
+          or not out.flags.c_contiguous or out.ctypes.data != view.ctypes.data or self.feeds.get(self.name) is not view):
+        raise ValueError('Unexpected FE camera gather')
+      if self.head == 0:
+        self.storage[5] = self.storage[0]
+      if self.checkpoint is not None:
+        self.checkpoint(self.gathered)
+      return out
+
+  if borrow_images:
+    queue.img_q, queue.big_img_q = (WindowRing(spec.img_buf_shape, name, dest) for name in cameras)
   else:
-    convert = _convert_image if image_cast is None else image_cast
-
-    class ImageRing(RingQueue):
-      after_push = None
-
-      def push(self, value):
-        dest = self.buf[self.head]
-        convert(value, dest)
-        # Already FP16 in the next slot. Keep Jetlink's head advancement,
-        # gather order, reset and non-image queues unchanged.
-        super().push(dest)
-        if self.after_push is not None:
-          self.after_push(self.boundary)
-
     queue.img_q = ImageRing(spec.img_buf_shape, np.float16)
     queue.big_img_q = ImageRing(spec.img_buf_shape, np.float16)
-    queue.img_q.boundary = 'img_queue_offset_ns'
-    queue.big_img_q.boundary = 'big_img_queue_offset_ns'
-  dest = {name: np.empty(shape, np.uint8 if original and name in ('img', 'big_img') else np.float16)
-          for name, shape in spec.input_shapes.items()}
   return queue, dest
 
 
@@ -913,8 +955,10 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
 
 PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
+_REQUEST_TIMES = ('send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
+                  'img_gather_offset_ns', 'big_img_gather_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
-                       'send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
+                       *_REQUEST_TIMES,
                        'hash_start_offset_ns', 'hash_offset_ns',
                        'reset_offset_ns', 'launch_offset_ns', 'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
 
@@ -1113,7 +1157,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
 
     def checkpoint(key):
       stamp = tick()
-      keys = ('send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns')
+      keys = _REQUEST_TIMES
       index = len(request_times)
       if index >= len(keys) or key != keys[index]:
         raise ValueError('Unexpected FE Jetlink request timing')
@@ -1129,9 +1173,9 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       # Jetlink validates and queues the request before reaching this point.
       # Do not pay for hashing either camera if the request itself expired.
       hash_start = tick() if stimulus is not None else dispatched
-      if stimulus is not None and 'big_img_queue_offset_ns' not in request_times:
+      if stimulus is not None and 'big_img_gather_offset_ns' not in request_times:
         raise ValueError('Missing FE Jetlink request timing')
-      if not slot + request_times.get('big_img_queue_offset_ns', dispatched - slot) <= hash_start < deadline:
+      if not slot + request_times.get('big_img_gather_offset_ns', dispatched - slot) <= hash_start < deadline:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                       dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot)
         raise Finished

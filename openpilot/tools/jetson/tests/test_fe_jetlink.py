@@ -371,3 +371,54 @@ def test_trial_cast_rejects_unpinned_source(monkeypatch):
   monkeypatch.setattr(fe_input_cast.subprocess, 'run', lambda *a, **kw: pytest.fail('Unexpected compilation'))
   with pytest.raises(ValueError, match='cast source'):
     fe_input_cast.native_u8_to_f16()
+
+
+def test_borrowed_camera_history_is_contiguous_read_only_and_reset(vendor):
+  module, spec = vendor
+  link = module.Replay(spec)
+  queues = link.session.host.loaded.queues
+  state = np.zeros(spec.packed_nelem, np.float32)
+  rows = [np.full(spec.warped_shape, i, np.uint8) for i in range(1, 14)]
+  for row in rows:
+    row[1] += 128
+  for n, image in enumerate(rows):
+    reset = n in (0, 7)
+    if reset:
+      seen = 0
+    def evaluate(feeds, seen=seen, n=n, image=image):
+      for i, (name, ring) in enumerate((('img', queues.img_q), ('big_img', queues.big_img_q))):
+        window = feeds[name]
+        assert window.flags.c_contiguous and not window.flags.writeable
+        assert np.shares_memory(window, ring.buf)
+        with pytest.raises(ValueError):
+          window.setflags(write=True)
+        assert np.array_equal(window[0, 6:], image[i])
+        if seen < 4:
+          assert not window[0, :6].any()
+        else:
+          assert np.array_equal(window[0, :6], rows[n-4][i])
+      return {'outputs': np.zeros((1, 2576), np.float16)}
+    link.exchange(image, state, reset, evaluate)
+    seen += 1
+  assert link.completed == 13 and link.resets == 2
+
+
+@pytest.mark.parametrize('name', ['img', 'big_img'])
+def test_camera_window_verification_without_temporary_masks(vendor, name, monkeypatch):
+  from openpilot.tools.jetson import engine_candidates as checks
+  module, spec = vendor
+  link = module.Replay(spec)
+  ring = next(q for q in link._cameras if q.name == name)
+  if checks._camera_compare() is None:
+    pytest.skip('host memcmp unavailable')
+  monkeypatch.setattr(np, 'array_equal', lambda *_: pytest.fail('unexpected camera verification mask'))
+  for window in ring.views:
+    guarded = fe._readonly_feeds({name: window})[name]
+    host = guarded.copy()
+    for source in (window, guarded):
+      with pytest.raises(ValueError):
+        source.flags.writeable = True
+      assert checks.same_input_bits(name, host, source)
+      host.view(np.uint16).flat[-1] ^= 1
+      assert not checks.same_input_bits(name, host, source)
+      host.view(np.uint16).flat[-1] ^= 1

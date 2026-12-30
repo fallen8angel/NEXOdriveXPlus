@@ -871,6 +871,32 @@ def _defer_follow_icon(renderer):
   renderer._load_follow_vehicle_texture = defer_once
 
 
+def _install_quad_buffer(renderer, rl):
+  """Use Carrot's strip vertex layout for the FE renderer's two-triangle faces."""
+  import hashlib
+  from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA
+
+  if (os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') != '1' or (renderer.width, renderer.height) != (1920, 480)
+      or '_draw_quad' in vars(renderer)):
+    return
+  draw = type(renderer)._draw_quad
+  triangle, allocate = rl.rl.DrawTriangle3D, rl.ffi.new
+  if (not callable(triangle) or not callable(allocate) or draw.__globals__.get('rl') is not rl
+      or hashlib.sha256(Path(draw.__code__.co_filename).read_bytes()).hexdigest() != FE_RENDERER_SHA):
+    return
+  rl_color = draw.__globals__['rl_color']
+
+  def quad(p0, p1, p2, p3, color):
+    # Four by-value vertices replace six PyRay constructor registrations.
+    # Preserve both windings, including degenerate triangles in the brake lamps.
+    tint = rl_color(color)
+    points = allocate('struct Vector3[4]', [(p.x, p.y, p.z) for p in (p0, p1, p2, p3)])
+    triangle(points[0], points[1], points[2], tint)
+    triangle(points[0], points[2], points[3], tint)
+
+  renderer._draw_quad = quad
+
+
 def _prepare_draws(renderer, rl):
   """Exercise the FE shader paths on the verified private FBO, before taking a snapshot."""
   target = renderer._capture_target
@@ -1036,6 +1062,12 @@ def trim_after_assets(open_renderer, rl=None):
       if RENDER_TIMING.get('renderer_heap_trial'):
         from openpilot.tools.jetson.hud_encoder import renderer_heap_trial
         RENDER_TIMING['renderer_frame_heap_trial'] = renderer_heap_trial(rendering=True)
+        if (RENDER_TIMING['renderer_frame_heap_trial'] and kwargs.get('hidden') is True
+            and getattr(sys.modules.get('raylib'), '__version__', None) == '5.5.0.4'):
+          try:
+            _install_quad_buffer(renderer, rl)
+          except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError):
+            pass  # Keep the original draw path for an unsupported renderer.
     return result
 
   return start

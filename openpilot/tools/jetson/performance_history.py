@@ -252,8 +252,14 @@ class PerformanceHistoryMonitor:
         ready = time.monotonic()
         charges = None
         available = item.get('memavailable_kb')
-        if (not boot_pair and previous and type(available) is int and 0 < available < BOOT_RESERVE_KB <= previous['memavailable_kb']
-            and ready < 90 and 0 < ready - previous['jetson_mono_s'] <= .75 and not self.stop.is_set()):
+        # A still-high full reading can be followed by a drop during the
+        # optional queries or write. If the 500 ms poll is already due,
+        # take it here and schedule the next one from this independent read.
+        elapsed = ready - previous['jetson_mono_s'] if previous else 0.
+        falling = (not boot_pair and previous and type(available) is int
+                   and 0 < available < BOOT_RESERVE_KB <= previous['memavailable_kb'])
+        if (0 < elapsed <= .75 and (falling or elapsed >= .5) and ready < 90
+            and (not boot_pair or ready <= boot_pair[1]['jetson_mono_s']+5) and not self.stop.is_set()):
           charges = {}
           boot_pair, previous = _observe_boot(boot_pair, previous, window, charges=charges)
           next_boot_sample = ready + .5
@@ -261,7 +267,11 @@ class PerformanceHistoryMonitor:
           # Share only service counters within both observation windows.
           # Waiting for the passive poll cannot legitimize a future stamp.
           stamp = item['jetson_mono_s']
-          if type(stamp) in (int, float) and -.001 <= ready - stamp <= .25:
+          # Even within 25 ms, never attribute later charges across a
+          # missing passive observation or a change of reserve status.
+          aligned = charges is None or (previous and type(available) is int
+                                        and (available >= BOOT_RESERVE_KB) == (previous['memavailable_kb'] >= BOOT_RESERVE_KB))
+          if aligned and type(stamp) in (int, float) and -.001 <= ready - stamp <= .25:
             if charges and previous and 0 <= stamp <= 90 and ready - stamp <= time.monotonic() - stamp <= .025:
               item.update(charges)
             else:

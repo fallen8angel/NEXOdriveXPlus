@@ -250,6 +250,57 @@ def test_backport_is_limited_to_validation_backend_load(runtime):
   assert not runtime.live
 
 
+@pytest.mark.parametrize('stage', ('graph', 'exec'))
+@pytest.mark.parametrize('bad', (None, 0, -1, 1 << 64, True, 3.5, '8', np.bool_(True)))
+def test_fe_warm_rejects_invalid_graph_handles(runtime, stage, bad):
+  r = runtime
+  cuda = r.vendor.cudart
+  cuda.check = lambda status: None
+  cuda._rt = SimpleNamespace(cudaGraphDestroy=cuda.graph_destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
+  cuda.graph_launch = lambda graph, stream: r.events.append('launch')
+  if stage == 'graph':
+    def end(stream):
+      r.state['capturing'] = False
+      return bad
+    cuda.stream_end_capture = end
+  else:
+    cuda.graph_instantiate = lambda graph: bad
+  engine = recovery.engine_class(r.vendor, checked_graph_release=True)(r.plan)
+  try:
+    with pytest.raises(ValueError, match='FE CUDA graph'):
+      engine.warm()
+    assert engine.graph_exec is None and not r.state['capturing']
+  finally:
+    engine.close()
+  recovery.verify_cleanup(engine)
+  assert 'instantiate' not in r.events and 'launch' not in r.events and 'exec_destroy' not in r.events
+  assert r.events.count('graph_destroy') == int(stage == 'exec')
+  assert not r.live
+
+
+def test_fe_interrupted_capture_never_destroys_wrapped_null(runtime):
+  class NullGraph:
+    def __int__(self):
+      return 0
+
+  cuda = runtime.vendor.cudart
+  cuda.check = lambda status: None
+  cuda._rt = SimpleNamespace(cudaGraphDestroy=cuda.graph_destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
+  def end(stream):
+    runtime.state['capturing'] = False
+    return NullGraph()
+  cuda.stream_end_capture = end
+  runtime.state['failure'] = ('execute', 1)
+  engine = recovery.engine_class(runtime.vendor, checked_graph_release=True)(runtime.plan)
+  try:
+    assert not engine.capture_graph()
+  finally:
+    engine.close()
+  with pytest.raises(RuntimeError, match='Invalid FE CUDA graph after interrupted capture'):
+    recovery.verify_cleanup(engine)
+  assert 'graph_destroy' not in runtime.events and not runtime.live and not runtime.state['capturing']
+
+
 @pytest.mark.parametrize('failure', ['none', 'begin', 'execute', 'end', 'instantiate'])
 def test_fe_graph_capture_uses_cuda_python_thread_local_enum(runtime, failure):
   """The 12.9 binding reads mode.value before it even calls CUDA."""

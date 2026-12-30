@@ -500,3 +500,59 @@ def test_expired_scene_avoids_only_private_rotation(monkeypatch, tmp_path, width
     assert not hasattr(renderer, '_fe_portrait_deadline')
     calls.clear()
     source[0] = dict(updated=clock[0], session='a', hud_ncm_session='c')
+
+
+@pytest.mark.parametrize('case', ['ready', 'disabled', 'wrong_size', 'custom', 'foreign', 'unsupported', 'failed'])
+def test_fe_vehicle_quad_preserves_triangle_order_and_color(monkeypatch, case):
+  import hashlib
+  from pathlib import Path
+  from openpilot.tools.jetson import hud_font
+  calls, arrays = [], []
+
+  class Renderer:
+    width, height = 1920, 480
+    def _draw_quad(self, *args):
+      calls.append('native')
+
+  def allocate(name, values):
+    assert name == 'struct Vector3[4]'
+    arrays.append(values)
+    return values
+
+  def triangle(*args):
+    calls.append(args)
+    if case == 'failed':
+      raise RuntimeError('draw failed')
+
+  rl = NS(ffi=NS(new=allocate), rl=NS(DrawTriangle3D=None if case == 'unsupported' else triangle))
+  monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '0' if case == 'disabled' else '1')
+  monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl', rl)
+  monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl_color', lambda color: ('original', color))
+  if case != 'foreign':
+    monkeypatch.setattr(hud_font, 'FE_RENDERER_SHA', hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+  r = Renderer()
+  if case == 'wrong_size':
+    r.width = 1280
+  if case == 'custom':
+    r._draw_quad = lambda *args: calls.append('custom')
+  before = vars(r).copy()
+  hud._install_quad_buffer(r, rl)
+  if case not in ('ready', 'failed'):
+    assert vars(r) == before
+    return
+  coords = [(-.1, .2, -.3), (.4, .5, .6), (.7, .8, .9), (1., -1., -0.)]
+  points = [NS(x=x, y=y, z=z) for x, y, z in coords]
+  color = (255, 38, 35, 255)
+  if case == 'failed':
+    with pytest.raises(RuntimeError, match='draw failed'):
+      r._draw_quad(*points, color)
+    assert len(calls) == 1  # No partial rerender.
+    return
+  r._draw_quad(*points, color)
+  r._draw_quad(*reversed(points), (133, 28, 34, 255))
+  assert arrays == [coords, coords[::-1]]
+  assert calls == [(pts[0], pts[a], pts[b], ('original', shade))
+                   for pts, shade in zip(arrays, [color, (133, 28, 34, 255)], strict=True)
+                   for a, b in [(1, 2), (2, 3)]]
+  Renderer()._draw_quad(*points, color)
+  assert calls[-1] == 'native'

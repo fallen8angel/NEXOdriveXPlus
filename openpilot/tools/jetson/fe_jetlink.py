@@ -80,7 +80,7 @@ class Replay:
   def __init__(self, spec, *, image_cast=None):
     if spec.sha256 != MODEL_SHA or spec.frame_skip != 4 or spec.output_nelem != 2576:
       raise ValueError('Unexpected FE Jetlink spec')
-    queues, self.inputs = recurrent_buffers(spec, original=False, image_cast=image_cast)
+    queues, self.inputs = recurrent_buffers(spec, original=False, image_cast=image_cast, borrow_images=True)
     self._cameras = queues.img_q, queues.big_img_q
     self.engine = SimpleNamespace(last_gpu_us=0, run=None)  # Slot timing comes from the FE runner.
     loaded = Loaded(spec.sha256, spec, self.engine, queues, self.inputs)
@@ -142,7 +142,7 @@ class Replay:
         # A late request must not advance the policy history or reset it.
         checkpoint('queue_start_offset_ns')
         for camera in self._cameras:
-          camera.after_push = checkpoint
+          camera.checkpoint = checkpoint
       self.session.handle(request)
       wire = self.client.infer_end(seq)
       gpu_us, queue_us, total_us = self.client.last_timings
@@ -162,5 +162,5 @@ class Replay:
       raise
     finally:
       for camera in self._cameras:
-        camera.after_push = None
+        camera.checkpoint = None
       self.engine.run = self._call = self._expected_wire = None

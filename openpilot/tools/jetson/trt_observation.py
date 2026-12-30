@@ -47,7 +47,23 @@ def _release(errors, function, value):
     errors.append(f"{getattr(function, '__name__', 'release')}: {type(error).__name__}")
 
 
-def _reserve_release(cleanup, errors, release, *, fe_ranges=None, fe_stream=False):
+class _InvalidGraph(ValueError):
+  pass
+
+
+def _valid_cuda_handle(handle, *, reserved=0):
+  # cuda-bindings 12.9 can represent a null pointer as a non-None
+  # cudaGraph_t or cudaGraphExec_t object. Keep the native object for CUDA.
+  import numpy as np
+  try:
+    if not hasattr(handle, '__int__') or isinstance(handle, (bool, np.bool_, float, np.floating)):
+      return False
+    return reserved < int(handle) < 1 << 64
+  except (TypeError, ValueError, OverflowError):
+    return False
+
+
+def _reserve_release(cleanup, errors, release, *, fe_ranges=None, fe_stream=False, fe_graph=False):
   # Reserve the cleanup entry first. Cancellation or OOM can happen on
   # either side of ExitStack.callback's insertion, even after it succeeded.
   value = None
@@ -61,12 +77,14 @@ def _reserve_release(cleanup, errors, release, *, fe_ranges=None, fe_stream=Fals
     if value is not None:
       raise RuntimeError('CUDA resource already acquired')
     value = allocate(*args)
+    if fe_graph and not _valid_cuda_handle(value):
+      value = None
+      raise _InvalidGraph('Invalid FE CUDA graph executable')
     if fe_stream:
       # Preserve the native cudaStream_t object for cleanup even if
       # cancellation interrupts handle inspection. CUDA reserves 0, 1
       # (legacy) and 2 (per-thread) for default streams we must not own.
-      import numpy as np
-      if not hasattr(value, '__int__') or isinstance(value, (float, np.floating)) or not 2 < int(value) < 1 << 64:
+      if not _valid_cuda_handle(value, reserved=2):
         value = None
         raise ValueError('Invalid or reserved FE CUDA stream')
     if fe_ranges is not None:
@@ -333,7 +351,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         self._fe_reset_ptr = address
         self.fe_reset_mask = vendor._np_from_ptr(address, features.shape, np.uint16)
       # Reserve one graph release across all failed capture attempts.
-      self._instantiate = _reserve_release(cleanup, self.cleanup_errors, graph_exec_destroy)
+      self._instantiate = _reserve_release(cleanup, self.cleanup_errors, graph_exec_destroy, fe_graph=checked_graph_release)
       self.last_gpu_us = 0
       # A failed binding audit may leave public handles aliased or missing.
       self._owned_stream = self.stream
@@ -348,9 +366,12 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         self._enqueue()
         capturing = False  # EndCapture also ends an invalidated capture.
         graph = cuda.stream_end_capture(self.stream)
+        if checked_graph_release and not _valid_cuda_handle(graph):
+          graph = None
+          raise _InvalidGraph('Invalid FE CUDA graph')
         self.graph_exec = self._instantiate(cuda.graph_instantiate, graph)
         return True
-      except MemoryError:
+      except (MemoryError, _InvalidGraph):
         raise
       except Exception:
         self.graph_exec = None
@@ -360,6 +381,9 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         if capturing:
           try:
             graph = cuda.stream_end_capture(self.stream)
+            if checked_graph_release and not _valid_cuda_handle(graph):
+              graph = None
+              self.cleanup_errors.append('Invalid FE CUDA graph after interrupted capture')
           except Exception:
             pass
         if graph is not None:

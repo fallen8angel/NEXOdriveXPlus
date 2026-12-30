@@ -1080,3 +1080,98 @@ def test_stop_at_camera_queue_boundary(small_spec, monkeypatch, boundary, delay)
   assert calls == result['io_readbacks'] == result['jetlink_frames'] == 44
   assert planes == boundary and 'hash_start_offset_ns' not in result
   assert result['img_queue_offset_ns' if boundary == 89 else 'big_img_queue_offset_ns'] == delay
+
+
+@pytest.mark.parametrize('fault', ['first', 'second', 'reverse', 'omit', 'duplicate', 'ok'])
+def test_gather_deadline_frame_498(small_spec, monkeypatch, fault):
+  """Keep 497 independent feedback steps, then inject the measured camera gather costs."""
+  from openpilot.tools.jetson import engine_experiments, fe_jetlink
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 499)
+  saved = bench._capture(small_spec, 499, _zero)
+  now = calls = 0
+  boundaries = []
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal calls, now
+    before_launch()
+    calls += 1
+    now += 2_000_000
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  exchange = fe_jetlink.Replay.exchange
+
+  def slower(link, *args):
+    if calls == 497:
+      checkpoint = link.request_checkpoint
+      def sample(key):
+        nonlocal now
+        boundaries.append(key)
+        if key == 'big_img_queue_offset_ns':
+          now += 35_907_000 if fault == 'first' else 31_945_000
+        elif key == 'img_gather_offset_ns':
+          if fault == 'omit':
+            return
+          if fault == 'duplicate':
+            checkpoint(key)
+          now += -1 if fault == 'reverse' else 14_093_000
+        elif key == 'big_img_gather_offset_ns' and fault == 'second':
+          now += 19_222_000
+        checkpoint(key)
+      link.request_checkpoint = sample
+    return exchange(link, *args)
+
+  monkeypatch.setattr(fe_jetlink.Replay, 'exchange', slower)
+
+  def play():
+    return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
+
+  if fault in ('omit', 'duplicate'):
+    with pytest.raises(ValueError, match='request timing'):
+      play()
+    assert calls == 497
+    return
+  result = play()
+  assert result['continuous_checks_passed'] is (fault == 'ok')
+  if fault == 'ok':
+    assert calls == 499 and boundaries[-2:] == ['img_gather_offset_ns', 'big_img_gather_offset_ns']
+    return
+  assert result['timing_failure_frame'] == 498 and result['late'] == 1
+  assert calls == result['io_readbacks'] == result['jetlink_frames'] == 497
+  assert result['img_gather_offset_ns'] == {'first': 50_000_000, 'second': 46_038_000, 'reverse': 31_944_999}[fault]
+  assert result.get('big_img_gather_offset_ns') == (65_260_000 if fault == 'second' else None)
+  assert ('big_img_gather_offset_ns' in boundaries) is (fault == 'second')
+  assert 'hash_start_offset_ns' not in result and 'launch_offset_ns' not in result
+
+
+@pytest.mark.parametrize('camera', ['img', 'big_img'])
+def test_wrap_mirror_corruption_rejected_before_model(small_spec, monkeypatch, camera):
+  from openpilot.tools.jetson.fe_jetlink import Replay
+  link = Replay(small_spec)
+  ring = next(q for q in link._cameras if q.name == camera)
+  gather = ring.gather
+  calls = 0
+
+  def damage(step, out):
+    view = gather(step, out)
+    if link.completed == 149:
+      assert ring.head == 0
+      ring.storage[5].view(np.uint16).flat[-1] ^= 1
+    return view
+
+  def candidate(feeds):
+    nonlocal calls
+    calls += 1
+    return _zero(feeds)
+
+  monkeypatch.setattr(ring, 'gather', damage)
+  source = bench._capture(small_spec, 150, _zero)
+  with pytest.raises(ValueError, match='Jetlink input history changed'):
+    bench.compare(small_spec, None, source, candidate, 150, link=link)
+  assert link.client.dead and calls == link.completed == 149
