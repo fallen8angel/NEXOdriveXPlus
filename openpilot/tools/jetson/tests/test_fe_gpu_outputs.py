@@ -769,3 +769,85 @@ def test_fingerprinted_camera_stays_read_only_without_a_pixel_mask(monkeypatch, 
   suffix = np.asarray(memoryview(owner)[1:].toreadonly()).reshape(values.shape)
   assert not checks.same_input_bits(name, values, suffix)
   assert checks.same_input_bits(name, owner[1:].reshape(values.shape), suffix)
+
+
+@pytest.mark.parametrize('fault', ['clean', 'inference', 'host', 'first', 'sixth', 'output', 'reverse', 'sync', 'error', 'drain_error'])
+def test_paced_readback_stops_submitting_and_drains_pending_gpu_copies(monkeypatch, fault):
+  from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
+  engine, _ = fe_engine()
+  engine.stream = 7
+  engine.graph_exec = object()
+  output = engine.outputs['outputs'].host
+  feeds = {name: np.zeros_like(b.host) for name, b in engine.inputs.items()}
+  transfers = InputTransfers(engine, lambda *args: None, monkeypatch)
+  now = 1
+  submitted, drained = [], []
+  enqueue, check = transfers.memcpy_d2h_async, fe.verify_pinned_inputs
+
+  def infer():
+    nonlocal now
+    now += fe.PERIOD_NS if fault == 'inference' else 1_000_000
+    transfers.enqueue()
+    output.fill(0)
+    return {'outputs': output}
+
+  def host_check(*args):
+    nonlocal now
+    check(*args)
+    if fault == 'host':
+      now += 49_000_000
+
+  def copy(dst, src, size, stream):
+    nonlocal now
+    enqueue(dst, src, size, stream)
+    submitted.append(src)
+    if len(submitted) == 2 and fault in ('error', 'drain_error'):
+      raise RuntimeError('injected enqueue failure')
+    if len(submitted) == {'first': 1, 'sixth': 6, 'output': 7}.get(fault):
+      now += 49_000_000
+    if fault == 'reverse' and len(submitted) == 2:
+      now -= 1
+
+  def drain(stream):
+    nonlocal now
+    drained.append((stream, len(transfers.pending)))
+    if fault == 'drain_error':
+      raise RuntimeError('injected drain failure')
+    for host, device in transfers.pending:
+      np.copyto(host, device)
+    transfers.pending.clear()
+    if fault == 'sync':
+      now += 49_000_000
+
+  engine.run, transfers.memcpy_d2h_async, transfers.stream_sync = infer, copy, drain
+  monkeypatch.setattr(fe, 'verify_pinned_inputs', host_check)
+  run, _ = fe.pinned_replay(engine)
+
+  def replay():
+    return fe._paced_frames(None, run, lambda step: step(feeds, fe._input_hash(feeds), bytes(output.nbytes)), 1,
+                            clock=lambda: now, sleep=None, observe=None, jetlink=False)[0]
+
+  if fault in ('error', 'drain_error'):
+    with pytest.raises(RuntimeError, match='drain failure' if fault == 'drain_error' else 'enqueue failure'):
+      replay()
+    assert run.io_readbacks() == 0 and drained == [(7, 2)]
+    return
+  result = replay()
+  expected = {'inference': 0, 'host': 0, 'first': 1, 'reverse': 2, 'sixth': 6}.get(fault, 7)
+  assert len(submitted) == expected and not transfers.pending
+  assert drained == ([(7, expected)] if expected else [])
+  if fault == 'clean':
+    assert result['late'] == 0 and result['io_readbacks'] == 1 and result['outputs']['different_values'] == 0
+    return
+  assert result['late'] == result['timing_failure_frame'] == 1
+  assert result['engine_done_offset_ns'] == (fe.PERIOD_NS if fault == 'inference' else 1_000_000)
+  if fault == 'host':
+    assert result['readback_start_offset_ns'] == fe.PERIOD_NS
+  if expected:
+    assert result['readback_submitted'] == expected
+    if fault == 'sync':
+      assert result['readback_sync_offset_ns'] == fe.PERIOD_NS
+    else:
+      assert result['readback_submit_offset_ns'] == (999_999 if fault == 'reverse' else fe.PERIOD_NS)
+  if fault != 'sync':
+    assert result['io_readbacks'] == 0 and 'outputs' not in result

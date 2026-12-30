@@ -10,6 +10,15 @@ np = pytest.importorskip('numpy')
 MS = 1_000_000
 
 
+def simulate_readback(mark, inputs):
+  mark('engine_done_offset_ns')
+  mark('readback_start_offset_ns')
+  for i in range(1, len(inputs) + 2):
+    mark('readback_ready_offset_ns')
+    mark('readback_submit_offset_ns', i)
+  mark('readback_sync_offset_ns')
+
+
 def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None, runtime=12 * MS, terminal=0,
          panel_skew=None, preempt=0, waits=None):
   now = completed = interruption = 0
@@ -44,9 +53,11 @@ def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0,
 
   def run(inputs, *, expected, before_launch):
     nonlocal completed, now
+    before_launch.before_reset()
     if completed + 1 == at:
       now += upload
     before_launch()
+    simulate_readback(before_launch.readback_checkpoint, inputs)
     completed += 1
     if calls is not None:
       calls.append(completed)

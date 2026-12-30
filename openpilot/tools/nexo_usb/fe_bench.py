@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '0e587f02b3d172737550aff2c9facdc0e29e53cd3805a6c51170d0161cd946fb'
+PAYLOAD_SHA = 'b696549fc6ed2a62895004d55ced1c5bb566f4d37e80d409d4696d4dab24ce0c'
 
 
 class Stop(RuntimeError):
@@ -657,7 +657,10 @@ def validate_paced(reply):
       or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                                      'send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                                      'img_gather_offset_ns', 'big_img_gather_offset_ns',
-                                     'hash_start_offset_ns', 'hash_offset_ns', 'reset_offset_ns', 'launch_offset_ns',
+                                     'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes',
+                                     'hash_offset_ns', 'reset_offset_ns', 'launch_offset_ns',
+                                     'engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns',
+                                     'readback_submit_offset_ns', 'readback_submitted', 'readback_sync_offset_ns',
                                      'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns'))
       or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
       or type(metrics.get('max_work_ns')) is not int or not metrics['max_slot_ns'] <= metrics['max_work_ns'] < 50_000_000
@@ -853,13 +856,22 @@ def summarize(reply, run, *, paced=False):
                              ('img_queue_offset_ns', '첫 카메라 큐 입력 후'), ('big_img_queue_offset_ns', '두 번째 카메라 큐 입력 후'),
                              ('img_gather_offset_ns', '첫 카메라 이력 준비 후'), ('big_img_gather_offset_ns', '두 번째 카메라 이력 준비 후'),
                              ('hash_start_offset_ns', '입력 지문 확인 전'),
+                             ('big_img_hash_offset_ns', 'big_img 마지막 지문 계산 구간 후'), ('img_hash_offset_ns', 'img 마지막 지문 계산 구간 후'),
                              ('hash_offset_ns', '입력 지문 검사 시점'), ('reset_offset_ns', 'GPU 버퍼 초기화 직전'),
-                             ('launch_offset_ns', '엔진 호출 직전'),
+                             ('launch_offset_ns', '엔진 호출 직전'), ('engine_done_offset_ns', '추론 응답 복사 후'),
+                             ('readback_start_offset_ns', '역전송 검사 준비 후'), ('readback_ready_offset_ns', '마지막 역전송 요청 직전'),
+                             ('readback_submit_offset_ns', '마지막 역전송 요청 후'), ('readback_sync_offset_ns', '역전송 동기화 후'),
                              ('finished_offset_ns', '추론과 역전송 검사 후'), ('returned_offset_ns', '응답 확인 후'),
                              ('end_offset_ns', '출력 비교 후')):
             delta = metrics.get(key)
             if type(delta) is int and abs(delta) < 1 << 63:
               print(title, f'{delta / 1e6:.6f}ms')
+          hashed = metrics.get('camera_hashed_bytes')
+          if type(hashed) is int and 0 < hashed <= 2 * 12 * 128 * 256 * 2:
+            print('두 카메라 지문 계산에 반영한 바이트', hashed)
+          submitted = metrics.get('readback_submitted')
+          if type(submitted) is int and 1 <= submitted <= 7:
+            print('검사 역전송 요청', submitted, '/ 7건 · 완료 여부는 별도 확인이 필요합니다.')
       if 'reason' not in reply:
         validate_paced(reply)
         print('격리된 Jetlink 순환 요청 8,513개 · 이력 초기화 61회 · 고정 입력 직접 검사 488개 · 실제 USB 왕복은 미검증입니다.')

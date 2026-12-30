@@ -320,6 +320,18 @@ def pipeline_class(original, timing):
       finally:
         self._starting_ffmpeg = False
 
+      if self._pipe_trial and self._yuv is not None:
+        # Only this child stdin. Keep less than a fifth of one FE YUV
+        # frame in the enlarged pipe, with the same blocking writer.
+        try:
+          import fcntl
+          fd = self._proc.stdin.fileno()
+          capacity = 256 * 1024
+          if fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ) < capacity:
+            fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, capacity)
+        except (AttributeError, ImportError, OSError, ValueError):
+          pass  # An unsupported or restricted pipe keeps its existing size.
+
     def close(self):
       try:
         super().close()

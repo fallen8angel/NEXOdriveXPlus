@@ -351,27 +351,42 @@ def build_memory(path=None):
   """Bounded host/unified-memory low water mark; no extra CUDA thread/context."""
   stop = threading.Event()
   result = _BuildSamples()
+  saved = None
+
   def sample():
-    with result.read_lock:
-      try:
-        value = _host_memory().get('MemAvailable_bytes')
-      except Exception:
-        result['incomplete'] = True  # Publish the failure before a waiting parser can acquire the lock.
-        raise
-      if value is None:
-        result['incomplete'] = True
-        return
-      result['samples'] += 1
-      previous = result['host_memavailable_min_bytes']
-      result['host_memavailable_min_bytes'] = value if previous is None else min(previous, value)
-      result['host_memavailable_max_bytes'] = max(value, result.get('host_memavailable_max_bytes', 0))
+    nonlocal saved
+    record = None
     try:
-      if path is not None and (previous is None or value < previous):
-        temporary = path.with_suffix('.tmp')
-        temporary.write_text(json.dumps(result))
-        temporary.replace(path)
-    except OSError:
-      pass
+      with result.read_lock:
+        try:
+          value = _host_memory().get('MemAvailable_bytes')
+          if value is None:
+            result['incomplete'] = True
+          else:
+            result['samples'] += 1
+            previous = result['host_memavailable_min_bytes']
+            result['host_memavailable_min_bytes'] = value if previous is None else min(previous, value)
+            result['host_memavailable_max_bytes'] = max(value, result.get('host_memavailable_max_bytes', 0))
+        except Exception:
+          result['incomplete'] = True  # Publish before a waiting parser can acquire the lock.
+          raise
+        finally:
+          # A synchronous check can lower the minimum between samples.
+          # Preserve that low even if the next read fails or recovers.
+          stamp = result['host_memavailable_min_bytes'], result.get('incomplete', False)
+          if path is not None and stamp != saved:
+            record = dict(result)
+    finally:
+      # Never hold the sampler lock while writing diagnostics.
+      if record is not None:
+        try:
+          temporary = path.with_suffix('.tmp')
+          temporary.write_text(json.dumps(record))
+          temporary.replace(path)
+          saved = stamp
+        except OSError:
+          pass
+
   def observe():
     try:
       while not stop.wait(.25):
@@ -392,7 +407,7 @@ def build_memory(path=None):
       sample()
 
 
-def _sampled_minimum(stats, required):
+def _sampled_minimum(stats, required, *, current=None):
   if isinstance(stats, _BuildSamples):
     # Do not admit a build on a healthy *previous* value while a parser
     # sample is still in flight. Never wait for the diagnostic file write.
@@ -400,10 +415,19 @@ def _sampled_minimum(stats, required):
       stats['incomplete'] = True
       return None
     try:
-      snapshot = dict(stats)
+      minimum = _validated_minimum(stats, required)
+      # Allocation checks can observe short dips missed by both boundary
+      # samples. Preserve the reading without increasing the sampler count
+      # or repairing missing/invalid evidence with a healthy live value.
+      if minimum is not None and type(current) is int and 0 <= current < minimum:
+        stats['host_memavailable_min_bytes'] = minimum = current
+      return minimum
     finally:
       stats.read_lock.release()
-    stats = snapshot
+  return _validated_minimum(stats, required)
+
+
+def _validated_minimum(stats, required):
   if (not isinstance(stats, dict) or type(stats.get('samples')) is not int or stats['samples'] < required
       or stats.get('incomplete', False) is not False):
     return None

@@ -6,6 +6,7 @@ import pytest
 
 from openpilot.tools.jetson import fe_gelu as fe
 from openpilot.tools.jetson.prepare_engine import MODEL
+from openpilot.tools.jetson.tests.test_fe_paced_guard import simulate_readback
 from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 from openpilot.tools.nexo_usb import fe_continuous as bench
 
@@ -630,7 +631,9 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
       run.io_readbacks = lambda: -1
     if fault == 'early' and calls == 148:
       now += fe.PERIOD_NS
+    before_launch.before_reset()
     before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
     now += 2_000_000
     output = predict(calls)
@@ -819,7 +822,9 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
+    before_launch.before_reset()
     before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
     now += 2_000_000
     return _zero(feeds)
@@ -935,7 +940,10 @@ def test_frame_138_copy_and_reset_share_one_deadline(small_spec, monkeypatch, ph
 
   copy_ns = {'copy': 7_253_882, 'reverse': -1}.get(phase, 1_000_000)
   monkeypatch.setattr(engine_candidates, 'load_verified_inputs', lambda *_: None)
-  monkeypatch.setattr(fe, 'verify_device_inputs', lambda *a, **kw: None)
+  def audit(engine, feeds, verify, *, snapshot, checkpoint):
+    simulate_readback(lambda *args: None if args[0] == 'engine_done_offset_ns' else checkpoint(*args), feeds)
+
+  monkeypatch.setattr(fe, 'verify_device_inputs', audit)
   monkeypatch.setattr(fe, 'reset_gpu_buffers', reset)
   delay(bench, '_stimulus_hash', 3_393_629)
   delay(fe_jetlink.JetlinkClient, 'infer_begin', 20_259_949)
@@ -1000,7 +1008,9 @@ def test_frame_173_camera_hash_deadline(small_spec, monkeypatch, fault):
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
+    before_launch.before_reset()
     before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
     now += 2_000_000
     return _zero(feeds)
@@ -1066,7 +1076,9 @@ def test_stop_at_camera_queue_boundary(small_spec, monkeypatch, boundary, delay)
 
   def run(feeds, *, expected, before_launch):
     nonlocal calls, now
+    before_launch.before_reset()
     before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
     now += 2_000_000
     return _zero(feeds)
@@ -1098,7 +1110,9 @@ def test_gather_deadline_frame_498(small_spec, monkeypatch, fault):
 
   def run(feeds, *, expected, before_launch):
     nonlocal calls, now
+    before_launch.before_reset()
     before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
     now += 2_000_000
     return _zero(feeds)
@@ -1175,3 +1189,86 @@ def test_wrap_mirror_corruption_rejected_before_model(small_spec, monkeypatch, c
   with pytest.raises(ValueError, match='Jetlink input history changed'):
     bench.compare(small_spec, None, source, candidate, 150, link=link)
   assert link.client.dead and calls == link.completed == 149
+
+
+@pytest.mark.parametrize('expire', [1, 3, 4, 6, None])
+def test_full_camera_hash_aborts_within_a_plane(small_spec, monkeypatch, expire):
+  from dataclasses import replace
+  from openpilot.tools.jetson import engine_experiments
+  spec = replace(small_spec, input_shapes=dict(small_spec.input_shapes, img=(1, 12, 128, 256), big_img=(1, 12, 128, 256)))
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  reference = bench._capture(spec, 1, _zero)
+  now = blocks = calls = 0
+  sha256 = fe.hashlib.sha256
+
+  def hash_object(*args):
+    digest = sha256(*args)
+
+    def update(part):
+      nonlocal blocks, now
+      digest.update(part)
+      if isinstance(part, memoryview) and part.nbytes == 256 * 1024:
+        blocks += 1
+        if blocks == expire:
+          now += fe.PERIOD_NS
+
+    return SimpleNamespace(update=update, digest=digest.digest, hexdigest=digest.hexdigest)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal calls, now
+    before_launch.before_reset()
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    now += 1_000_000
+    calls += 1
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe, 'hashlib', SimpleNamespace(sha256=hash_object))
+  report = bench.paced_continuous(spec, reference, run, plan_sha256='1' * 64, deadline_ns=960 * 10**9)
+  if expire is None:
+    assert calls == 1 and blocks == 6 and report['continuous_checks_passed']
+  else:
+    assert blocks == expire and not calls and not report['continuous_checks_passed']
+    assert report['timing_failure_frame'] == 1 and report['camera_hashed_bytes'] == expire * 256 * 1024
+    assert report['big_img_hash_offset_ns'] == (fe.PERIOD_NS if expire <= 3 else 0)
+    assert report.get('img_hash_offset_ns') == (None if expire <= 3 else fe.PERIOD_NS)
+
+
+@pytest.mark.parametrize('fault', ['counter_only', 'no_reset', 'no_sync', 'skipped', 'duplicate', 'miscount'])
+def test_counter_cannot_replace_paced_gpu_evidence(small_spec, monkeypatch, fault):
+  from openpilot.tools.jetson import engine_experiments
+
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  now = calls = 0
+  reference = bench._capture(small_spec, 1, _zero)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal now, calls
+    if fault not in ('counter_only', 'no_reset'):
+      before_launch.before_reset()
+    before_launch()
+    now += 1_000_000
+    calls += 1
+    if fault != 'counter_only':
+      mark = before_launch.readback_checkpoint
+      mark('engine_done_offset_ns')
+      mark('readback_start_offset_ns')
+      for i in range(1, len(feeds) + 2):
+        if i == 3 and fault == 'skipped':
+          continue
+        mark('readback_ready_offset_ns')
+        if i == 3 and fault == 'duplicate':
+          mark('readback_ready_offset_ns')
+        mark('readback_submit_offset_ns', 4 if i == 3 and fault == 'miscount' else i)
+      if fault != 'no_sync':
+        mark('readback_sync_offset_ns')
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  with pytest.raises(ValueError, match='reset|readback'):
+    bench.paced_continuous(small_spec, reference, run, plan_sha256='1' * 64, deadline_ns=960 * 10**9)

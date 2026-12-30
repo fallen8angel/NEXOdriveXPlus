@@ -637,3 +637,44 @@ def test_pipe_trial_never_resubmits_a_partial_picture(monkeypatch, fault):
   with pytest.raises(OSError) as exc:
     os.fstat(opened[0])
   assert exc.value.errno == errno.EBADF
+
+
+@pytest.mark.skipif(not hasattr(encoder.os, 'sendfile'), reason='Linux YUV pipe trial')
+@pytest.mark.parametrize('case', ['small', 'equal', 'larger', 'denied', 'unavailable', 'disabled', 'rgba'])
+def test_only_resize_private_yuv_stdin_before_first_frame(monkeypatch, case):
+  fcntl = pytest.importorskip('fcntl')
+  monkeypatch.setenv('NEXO_FE_HUD_PIPE_TRIAL', '0' if case == 'disabled' else '1')
+  pipeline = _panel_pipeline(monkeypatch, {})
+  calls = []
+  target = 256 * 1024
+  yuv = object() if case != 'rgba' else None
+
+  def start(self):
+    calls.append('spawn')
+    self._proc = SimpleNamespace(stdin=SimpleNamespace(fileno=lambda: 12))
+    self._yuv = yuv
+
+  def capacity(fd, op, *args):
+    assert fd == 12
+    calls.append((op, *args))
+    if op == fcntl.F_GETPIPE_SZ:
+      if case == 'unavailable':
+        raise OSError('unsupported')
+      return {'equal': target, 'larger': 2 * target}.get(case, 65536)
+    if case == 'denied':
+      raise PermissionError
+    return target
+
+  monkeypatch.setattr(type(pipeline).__bases__[0], '_start_ffmpeg', start)
+  monkeypatch.setattr(fcntl, 'F_GETPIPE_SZ', 101, raising=False)
+  monkeypatch.setattr(fcntl, 'F_SETPIPE_SZ', 102, raising=False)
+  monkeypatch.setattr(fcntl, 'fcntl', capacity)
+  pipeline._start_ffmpeg()
+  expected = ['spawn']
+  if case not in ('disabled', 'rgba'):
+    expected.append((101,))
+  if case in ('small', 'denied'):
+    expected.append((102, target))
+  assert calls == expected
+  assert pipeline._pipe_trial is (case != 'disabled') and pipeline._yuv is yuv
+  assert not pipeline._hud_frames

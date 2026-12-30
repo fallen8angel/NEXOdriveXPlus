@@ -637,3 +637,23 @@ def test_host_memory_accepts_kernel_tabs_and_spaces(monkeypatch):
   sample = 'MemTotal:\t 8388608 kB\nMemAvailable:     6815744\tkB\nSwapFree: 0 kB\n'
   monkeypatch.setattr(experiments, 'Path', lambda _: SimpleNamespace(read_text=lambda: sample))
   assert experiments.fe_host_memory() == dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=6656 << 20, SwapFree_bytes=0)
+
+
+@pytest.mark.parametrize('recovered', [True, False])
+def test_allocation_low_is_saved_even_after_recovery(tmp_path, monkeypatch, recovered):
+  import json
+  from openpilot.tools.jetson import trt_observation
+
+  path = tmp_path / 'load-memory.json'
+  low = (2 << 30) - 1024
+  monkeypatch.setattr(experiments, '_host_memory', lambda: {'MemAvailable_bytes': 3 << 30})
+  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: {'MemAvailable_bytes': low})
+  with experiments.build_memory(path) as stats:
+    with pytest.raises(MemoryError, match='2 GiB'):
+      trt_observation._reserve_fe_load(0, stats)
+    if not recovered:
+      monkeypatch.setattr(experiments, '_host_memory', dict)
+  assert stats['host_memavailable_min_bytes'] == low
+  record = json.loads(path.read_text())
+  assert record['host_memavailable_min_bytes'] == low
+  assert record.get('incomplete', False) is not recovered

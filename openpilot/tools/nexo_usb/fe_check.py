@@ -1069,19 +1069,34 @@ def trace_events(trace, first=None, *, ages=None):
   return result
 
 
+def _passive_intervals(info, end):
+  # A retained passive crossing survives recovery, missing full samples
+  # and rotation of the 5 s history. Prefer its shorter intervals when
+  # an event also belongs to a wider interval. Do not extend any streak.
+  intervals = []
+  if pair := info.get('boot_detail'):
+    peaks = as_dict(info.get('boot_peaks'))
+    for label, detail in (('진입 전 감소', peaks.get('before')), ('미달 진입', pair), ('진입 후 감소', peaks.get('after'))):
+      if detail and detail[1] <= min(end, 90):
+        intervals.append((f'부팅 별도 관측 · {label} {detail[0]:.3f}~{detail[1]:.3f}초', detail[:2]))
+  return intervals
+
+
 def print_boot_modes(info, trace, elapsed):
   """One fresh Jetson trace can show mode changes even if a rate is unavailable."""
   window = info.get('crossing')
   end = trace['updated']
-  if (not window or window[1] > min(end, 90) or not number(elapsed)
-      or not -20 <= info['window'][1] - end <= elapsed + 2 or trace_events(trace) is None):
+  intervals = _passive_intervals(info, end)
+  if window and window[1] <= min(end, 90):
+    intervals.append(('RAM 미달 진입', window[:2]))
+    part = as_dict(info.get('subsequent'))
+    for label, item in (('RAM 미달 진입 직후 감소', as_dict(part.get('followup'))), ('RAM 추가 감소', part)):
+      interval = item.get('interval')
+      if interval and window[1] <= interval[0] < interval[1] <= min(end, 90):
+        intervals.append((label, interval))
+  if (not intervals or not number(elapsed) or not -20 <= info['window'][1] - end <= elapsed + 2
+      or trace_events(trace) is None):
     return
-  intervals = [('RAM 미달 진입', window[:2])]
-  part = as_dict(info.get('subsequent'))
-  for label, item in (('RAM 미달 진입 직후 감소', as_dict(part.get('followup'))), ('RAM 추가 감소', part)):
-    interval = item.get('interval')
-    if interval and window[1] <= interval[0] < interval[1] <= min(end, 90):
-      intervals.append((label, interval))
   modes = []
   for event in reversed(trace['events']):
     kind = event['kind']
@@ -1102,6 +1117,7 @@ def print_boot_modes(info, trace, elapsed):
   for label, (a, b) in intervals:
     events = [row for row in modes if a + .001 < row[0] < b - .001]
     if events:
+      modes = [row for row in modes if row not in events]
       print(label, '구간에 남아 있는 HUD 상태 변경 · 종료 시점 기록만 사용 · 메모리 감소 원인 미확인')
       for at, stage, name in sorted(events)[:8]:
         print(f'Jetson {at:.4f}초 · {stage} · {name}')
@@ -1155,17 +1171,21 @@ def print_timeline(info, first, last, elapsed):
   print(f'Jetson 단조 시계 · 성능 이력 {low:.3f}~{high:.3f}초 · HUD 추적 종료 {last["updated"]:.4f}초')
   if last['clock_generation']:
     print('벽시계 보정 후 같은 세대로 확인된 기록만 표시합니다. 보정 전후를 구분할 수 없는 요약값은 제외합니다.')
+  drops = _passive_intervals(info, last['updated'])
+  if info.get('crossing'):
+    drops.append(('RAM 미달 진입', info['crossing'][:2]))
   for (kind, count), (stamp, value, summary) in sorted(records.items(), key=lambda item: item[1][0])[-12:]:
     source = '요약값' if summary else '이벤트'
     if stamp < low or stamp > high:
       source += ' · 이력 표본 시각 범위 밖'
-    elif not summary and info.get('crossing'):
-      a, b = info['crossing'][:2]
+    elif not summary:
       # Panel events mark the end of an interval. Ignore partial overlaps
       # and ambiguous rounding near the history sample boundaries.
       onset = stamp - value if kind == 'panel_write_gap' else stamp
-      if a + .001 < onset and stamp < b - .001:
-        source += ' · RAM 미달 진입 표본 사이'
+      for label, (a, b) in drops:
+        if a + .001 < onset and stamp < b - .001:
+          source += f' · {label} 표본 사이'
+          break
     if kind == 'panel_write_gap':
       print(f'약 {max(0, stamp-value):.4f}~{stamp:.4f}초 · 패널 쓰기 간격 #{count} {value*1000:.1f}ms · {source}')
       stages = intervals.get((stamp, value))

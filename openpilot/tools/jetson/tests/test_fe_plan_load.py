@@ -168,6 +168,50 @@ def test_fe_plan_reserve_before_map_and_hash(runtime, monkeypatch, spare):  # no
   assert not r.live
 
 
+@pytest.mark.parametrize('fault', ('sampled', 'lost', 'current', 'exact'))
+def test_reserve_after_last_plan_hash(runtime, monkeypatch, fault):  # noqa: F811
+  from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor, trt_observation
+  floor = supervisor.RUNTIME_FLOOR
+  expected = hashlib.sha256(runtime.plan.read_bytes()).hexdigest()
+  events = runtime.events
+  samples = engine_experiments._BuildSamples()
+  samples.update(samples=1, host_memavailable_min_bytes=3 << 30)
+
+  def read():
+    if fault == 'current' and events.count('hash') == 2:
+      return dict(MemAvailable_bytes=floor - 1024)
+    return dict(MemAvailable_bytes=3 << 30)
+
+  def digest(view):
+    events.append('hash')
+    if events.count('hash') == 2:
+      samples.update(samples=2, incomplete=fault == 'lost', host_memavailable_min_bytes=floor - 1024 * (fault == 'sampled'))
+    return hashlib.sha256(view)
+
+  def observe(step):
+    events.append(step)
+
+  def deserialize(view):
+    events.append('deserialize')
+    return object()
+
+  observe.fe_load_samples = samples
+  monkeypatch.setattr(engine_experiments, 'fe_host_memory', read)
+  monkeypatch.setattr(trt_observation, 'hashlib', SimpleNamespace(sha256=digest))
+  native = SimpleNamespace(deserialize_cuda_engine=deserialize)
+  if fault == 'exact':
+    trt_observation._load_fe_plan(native, runtime.plan, expected, observe, reserve_map=True)
+    assert events == ['hash', 'plan', 'hash', 'deserialize', 'deserialized', 'hash']
+  else:
+    with pytest.raises(MemoryError, match='2 GiB'):
+      trt_observation._load_fe_plan(native, runtime.plan, expected, observe, reserve_map=True)
+    assert events == ['hash', 'plan', 'hash']
+    if fault == 'current':
+      # The diagnostic survives recovery but does not supply either of
+      # the two required sampler reads.
+      assert samples['samples'] == 2 and samples['host_memavailable_min_bytes'] == floor - 1024
+
+
 @pytest.mark.parametrize('blocked', ('plan', 'deserialized', 'context', None))
 def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: F811
   r = runtime
@@ -202,7 +246,7 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 
 @pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'low_output', 'reset_alloc',
-                                    'sampled_stream', 'sampled_device', 'sampled_host', 'sampled_mask', 'sampled_lost', 'sampled_exact',
+                                    'sampled_layout', 'sampled_stream', 'sampled_device', 'sampled_host', 'sampled_mask', 'sampled_lost', 'sampled_exact',
                                     'stream_null', 'stream_default', 'stream_legacy', 'stream_thread', 'stream_negative',
                                     'stream_overflow', 'stream_float', 'stream_text', 'stream_wrapped', 'stream_wrapped_default', 'stream_abort',
                                     'context_units', 'stream_duplicate', 'pinned_units', 'mask_duplicate',
@@ -361,19 +405,24 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
       if step == 'context':
         samples.update(samples=2, host_memavailable_min_bytes=floor)
     observe.fe_load_samples = samples
-    where, occurrence = {'sampled_stream': ('stream_create', 1), 'sampled_device': ('malloc', 1),
+    where, occurrence = {'sampled_layout': ('get_tensor_strides', 7),
+                         'sampled_stream': ('stream_create', 1), 'sampled_device': ('malloc', 1),
                          'sampled_host': ('host_alloc', 1), 'sampled_mask': ('host_alloc', 7),
                          'sampled_lost': ('malloc', 1), 'sampled_exact': ('host_alloc', 7)}[fault]
-    original = getattr(r.vendor.cudart, where)
+    owner = verified.context if fault == 'sampled_layout' else r.vendor.cudart
+    original = getattr(owner, where)
+    calls = 0
     def inject(*args):
+      nonlocal calls
       value = original(*args)
-      if r.events.count(where) == occurrence:
+      calls += 1
+      if calls == occurrence:
         if fault == 'sampled_lost':
           samples['incomplete'] = True
         elif fault != 'sampled_exact':
           samples.update(samples=3, host_memavailable_min_bytes=floor - 1024)
       return value
-    monkeypatch.setattr(r.vendor.cudart, where, inject)
+    monkeypatch.setattr(owner, where, inject)
     if fault == 'sampled_exact':
       engine = checked(r.plan, expected_plan_sha256=plan, on_fe_load=observe)
       engine.close()
@@ -381,11 +430,11 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     else:
       with pytest.raises(MemoryError, match='2 GiB'):
         checked(r.plan, expected_plan_sha256=plan, on_fe_load=observe)
-      expected = {'stream_create': (0, 0), 'malloc': (1, 0), 'host_alloc': (occurrence, occurrence)}[where]
+      expected = {'get_tensor_strides': (0, 0), 'stream_create': (0, 0), 'malloc': (1, 0), 'host_alloc': (occurrence, occurrence)}[where]
       assert (r.events.count('malloc'), r.events.count('host_alloc')) == expected
     assert r.events.count('malloc') == r.events.count('free')
     assert r.events.count('host_alloc') == r.events.count('host_free')
-    assert r.events.count('stream_destroy') == 1
+    assert r.events.count('stream_create') == r.events.count('stream_destroy') == int(fault != 'sampled_layout')
   elif fault == 'stream_abort':
     with pytest.raises(KeyboardInterrupt):
       checked(r.plan, expected_plan_sha256=plan)

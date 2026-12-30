@@ -396,3 +396,18 @@ def test_rotated_summary_after_wall_step_requires_new_counter_and_time(monkeypat
   assert check.trace_events(last, first) == {('encoder_expired', 3): (131., None, True)}
   last['encoder_last_expiry_age_s'] = 30.
   assert check.trace_events(last, first) == {}
+
+
+@pytest.mark.parametrize('start,stop,tagged', [(10.9, 11.5, 3), (11.05, 11.5, 2), (11.1, 11.4, 0),
+                                              (11.0999, 11.4148, 0), (10.749, 11.5, 0)])
+def test_boot_passive_pair_labels_only_complete_trace_events(start, stop, tagged, capsys):
+  first, last, rows = timeline()
+  pair = [dict(jetson_mono_s=start, memavailable_kb=6900*1024), dict(jetson_mono_s=stop, memavailable_kb=6599*1024)]
+  reply = dict(ok=True, history=dict(read_only=True, available=True, fresh=True, age_s=1., samples=rows, boot_pair=pair))
+  info = check.history_summary(reply, .5)
+  assert info['crossing'] is None and info['tail'] == info['above'] == 0
+  check.print_timeline(info, first, last, 3.)
+  text = capsys.readouterr().out
+  assert text.count('부팅 별도 관측') == tagged
+  assert text.count('패널 쓰기 간격 #') == 2 and text.count('인코더 만료 #') == 1
+  assert 'CPU 원인·실제 화면 정지는 확인할 수 없습니다' in text

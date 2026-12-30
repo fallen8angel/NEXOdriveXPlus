@@ -164,6 +164,11 @@ def _load_fe_plan(runtime, path, expected, on_fe_load=None, *, reserve_map=False
         # Reject replacement or truncation during sampling before native code
         # sees the buffer. Keep the original post-hash memory checkpoint.
         verify(view)
+      if reserve_map:
+        # A full-plan digest can release the GIL. Honor a new sampler low
+        # or failed read before crossing the native deserialization boundary.
+        _reserve_fe_load(0, getattr(on_fe_load, 'fe_load_samples', None))
+        verify_metadata()
       engine = runtime.deserialize_cuda_engine(view)
       if engine is not None and on_fe_load is not None:
         # Account for simultaneous plan and engine residency before unmapping.
@@ -177,14 +182,13 @@ def _reserve_fe_load(pending, samples=None):
   from openpilot.tools.jetson.engine_experiments import _sampled_minimum, fe_host_memory
   from openpilot.tools.jetson.nexo_n16_candidate_supervisor import RUNTIME_FLOOR
   free = fe_host_memory().get('MemAvailable_bytes')
+  minimum = _sampled_minimum(samples, 1, current=free) if samples is not None else free
+  # Only the current reading pays for pending allocations. A historical
+  # low-water mark need only preserve the existing runtime floor.
   if type(free) is not int or not RUNTIME_FLOOR + pending <= free <= 16 << 30:
     raise MemoryError('FE load would exhaust the 2 GiB reserve or available RAM is unknown')
-  if samples is not None:
-    # Only the current reading pays for pending allocations. A historical
-    # low-water mark need only preserve the existing runtime floor.
-    minimum = _sampled_minimum(samples, 1)
-    if minimum is None or minimum < RUNTIME_FLOOR:
-      raise MemoryError('FE sampled load reserve below 2 GiB or unknown')
+  if minimum is None or minimum < RUNTIME_FLOOR:
+    raise MemoryError('FE sampled load reserve below 2 GiB or unknown')
 
 
 def _fe_load_layout(native, trt, spec, samples=None):
@@ -313,6 +317,9 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       cleanup = self._cleanup
       ranges = [] if fe_spec is not None else None
       stream = _reserve_release(cleanup, self.cleanup_errors, cuda.stream_destroy, fe_stream=fe_spec is not None)
+      if fe_spec is not None:
+        # Context shape and stride queries run after the previous check.
+        _reserve_fe_load(pending, samples)
       self.stream = stream(cuda.stream_create)
       names = layout if fe_spec is not None else (self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors))
       for name in names:

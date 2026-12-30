@@ -153,3 +153,54 @@ def test_reject_contradictory_renderer_identity_for_pss(fault):
     a['hud_renderer_ticks'] = b['hud_renderer_ticks'] = -1
   entry = check.entry_observations([a, b], 1)
   assert ('renderer_pss_kb' in entry) == (fault == 'none')
+
+
+@pytest.mark.parametrize('case', ['recovered', 'overlap', 'missing', 'rolled', 'boundary', 'late', 'stale', 'generation', 'invalid'])
+def test_passive_ram_drop_keeps_each_display_event_once(tmp_path, capsys, case):
+  # Replay the FE history times and 300.7 MiB total with synthetic half-second
+  # readings. The retained faster observations are independent of the streak.
+  def row(t, mib):
+    return dict(jetson_mono_s=t, memavailable_kb=round(mib*1024))
+
+  rows = [row(31.765, 6880.86), row(36.765, 6583.04), row(41.769, 6580.16), row(46.769, 6570)]
+  pair = [row(34., 6690), row(34.5, 6600)]
+  peaks = dict(before=[row(33.5, 6840), pair[0]], after=[pair[1], row(35., 6590)])
+  if case == 'recovered':
+    rows[-1] = row(46.769, 6656)
+  elif case == 'rolled':
+    rows = [row(50.+5*i, 6580) for i in range(48)]
+  elif case != 'overlap':
+    rows[1].pop('memavailable_kb')
+  if case == 'late':
+    rows = rows[:2]
+  if case == 'invalid':
+    pair[0]['jetson_mono_s'] = 33.749
+  path = tmp_path/'history'
+  path.write_text(json.dumps(dict(read_only=True, schema_version=1, updated=manage.time.monotonic(),
+                                  samples=rows, boot_pair=pair, boot_peaks=peaks)))
+  info = check.history_summary(manage.read_performance_history(path), .1)
+  assert info['tail'] == int(case == 'recovered')
+  assert info['valid'] == sum('memavailable_kb' in r for r in rows)
+  assert bool(info['crossing']) == (case == 'overlap')
+  stamps = [33.75, 34.35, 34.75]
+  if case == 'boundary':
+    stamps = [33.5001, 34.0001, 34.9999]
+  trace = dict(updated=rows[-1]['jetson_mono_s'] - (10. if case == 'stale' else 1.), version=2,
+               clock_generation=1, panel_gap_count=0, encoder_expired_count=0,
+               events=[dict(kind='panel_content_changed', clock_generation=int(case != 'generation'), at_mono=t, mode='vehicle')
+                       for t in stamps])
+  if case == 'late':
+    trace['updated'] = 34.4
+    trace['events'] = trace['events'][1:2]
+  if case == 'overlap':
+    trace['events'].append(dict(kind='input_mode', clock_generation=1, at_mono=35.25, mode='waiting_data'))
+  check.print_boot_modes(info, trace, 4.)
+  text = capsys.readouterr().out
+  if case in ('boundary', 'late', 'stale', 'generation', 'invalid'):
+    assert not text
+  else:
+    for t in stamps:
+      assert text.count(f'Jetson {t:.4f}초 · 패널 전송 · 차량') == 1
+    assert text.count('부팅 별도 관측') == 3
+    assert ('35.2500초 · 입력 · 대기' in text) == (case == 'overlap')
+    assert '원인 미확인' in text and '초당' not in text

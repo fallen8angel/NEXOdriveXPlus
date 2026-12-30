@@ -398,7 +398,7 @@ def _tensor_header(name, shape):
   return json.dumps([name, shape]).encode()
 
 
-def _input_hash(feeds, *, original=False, after_camera=None):
+def _input_hash(feeds, *, original=False, hash_progress=None):
   """Hash every tensor as supplied to the candidate, before it can be overwritten."""
   import numpy as np
   digest = hashlib.sha256()
@@ -419,10 +419,21 @@ def _input_hash(feeds, *, original=False, after_camera=None):
       for start in range(0, flat.size, scratch.size):
         part = flat[start:start + scratch.size]
         digest.update(np.take(table, part, out=scratch[:part.size], mode='clip'))
+    elif hash_progress is not None and name in ('big_img', 'img'):
+      # Bound work between deadline checks to one third of a full camera.
+      # These are contiguous slices of one digest, never cached image bits.
+      block = 256 * 1024
+      if value.nbytes <= block:
+        digest.update(value)
+        hash_progress(name, value.nbytes)
+      else:
+        data = memoryview(value).cast('B')
+        for start in range(0, len(data), block):
+          part = data[start:start + block]
+          digest.update(part)
+          hash_progress(name, len(part))
     else:
       digest.update(value)
-      if after_camera is not None and name in ('big_img', 'img'):
-        after_camera()
   return digest.hexdigest()
 
 
@@ -810,7 +821,7 @@ def verify_pinned_inputs(engine, feeds):
       raise ValueError(f'FE pinned input changed during inference: {name}')
 
 
-def verify_device_inputs(engine, feeds, verify, *, snapshot=None):
+def verify_device_inputs(engine, feeds, verify, *, snapshot=None, checkpoint=None):
   """Read back all FE inputs and the output in one stream synchronization."""
   import numpy as np
   from jetlink.server.backends.trt import cudart
@@ -827,11 +838,24 @@ def verify_device_inputs(engine, feeds, verify, *, snapshot=None):
   # A partial output copy can leave a finite, apparently correct FP16
   # value (the low byte of the NaN sentinel is zero). Save the original
   # 5,152-byte reply, then independently audit the device output too.
-  for binding in (*engine.inputs.values(), engine.outputs['outputs']):
-    bits = binding.host.view(np.uint16)
-    np.bitwise_not(bits, out=bits)
-    cudart.memcpy_d2h_async(binding.host_ptr, binding.device_ptr, binding.nbytes, engine.stream)
-  cudart.stream_sync(engine.stream)
+  if checkpoint is not None:
+    checkpoint('readback_start_offset_ns')
+  stream = engine.stream
+  try:
+    for index, binding in enumerate((*engine.inputs.values(), engine.outputs['outputs']), 1):
+      bits = binding.host.view(np.uint16)
+      np.bitwise_not(bits, out=bits)
+      if checkpoint is not None:
+        checkpoint('readback_ready_offset_ns')
+      cudart.memcpy_d2h_async(binding.host_ptr, binding.device_ptr, binding.nbytes, stream)
+      if checkpoint is not None:
+        checkpoint('readback_submit_offset_ns', index)
+  finally:
+    # Even a failed enqueue or an expired slot can leave earlier D2H
+    # operations writing into pinned storage. Drain the original stream.
+    cudart.stream_sync(stream)
+  if checkpoint is not None:
+    checkpoint('readback_sync_offset_ns')
   verify()
   verify_pinned_inputs(engine, feeds)
   if output.tobytes() != reply:
@@ -862,7 +886,10 @@ def pinned_replay(engine, *, verify_buffers=None):
     if before_reset is not None:
       before_reset()
     value = gpu_snapshot(engine, engine.run_without_graph if raw else engine.run, stages, expected, before_launch)
-    verify_device_inputs(engine, feeds, verify, snapshot=value['outputs'])  # Included in both replay timing budgets.
+    checkpoint = getattr(before_launch, 'readback_checkpoint', None)
+    if checkpoint is not None:
+      checkpoint('engine_done_offset_ns')
+    verify_device_inputs(engine, feeds, verify, snapshot=value['outputs'], checkpoint=checkpoint)
     checked += 1
     if stages is not None:
       stages.append(time.perf_counter_ns())
@@ -959,8 +986,10 @@ _REQUEST_TIMES = ('send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_n
                   'img_gather_offset_ns', 'big_img_gather_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                        *_REQUEST_TIMES,
-                       'hash_start_offset_ns', 'hash_offset_ns',
-                       'reset_offset_ns', 'launch_offset_ns', 'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
+                       'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'hash_offset_ns',
+                       'reset_offset_ns', 'launch_offset_ns', 'engine_done_offset_ns', 'readback_start_offset_ns',
+                       'readback_ready_offset_ns', 'readback_submit_offset_ns', 'readback_submitted', 'readback_sync_offset_ns',
+                       'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
 
 
 def panel_sample(path=Path('/dev/shm/nexo-jetson/hud-status.json')):
@@ -1084,6 +1113,15 @@ def _slot_waiter(clock, sleep):
   return until
 
 
+@lru_cache(maxsize=8)
+def _readback_steps(inputs):
+  steps = [('engine_done_offset_ns', None), ('readback_start_offset_ns', None)]
+  for i in range(1, inputs + 2):  # Include the output.
+    steps.extend((('readback_ready_offset_ns', None), ('readback_submit_offset_ns', i)))
+  steps.append(('readback_sync_offset_ns', None))
+  return tuple(steps)
+
+
 def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetlink, image_cast=None):
   """Share the slot clock, engine checks and output comparison across independent history protocols."""
   import numpy as np
@@ -1152,7 +1190,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot)
       raise Finished
-    hash_start = launched = hashed = finished = None
+    hash_start = launched = hashed = finished = last_io = None
     request_times = {}
 
     def checkpoint(key):
@@ -1180,20 +1218,23 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
                       dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot)
         raise Finished
 
-      def check_hash_time():
+      def check_hash_time(camera=None, nbytes=0):
         nonlocal hashed
         previous_hash = hash_start if hashed is None else hashed
         hashed = tick()
+        if camera is not None:
+          request_times[camera + '_hash_offset_ns'] = hashed - slot
+          request_times['camera_hashed_bytes'] = request_times.get('camera_hashed_bytes', 0) + nbytes
         if not previous_hash <= hashed < deadline:
+          result.update(request_times)
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
           raise Finished
 
-      # Stop after a late Jetlink camera instead of hashing another 768 KiB.
       # The last check still covers the complete six-tensor digest.
       if hashed is not None:
         raise ValueError('Duplicate FE paced input check')
-      received = _input_hash(feeds, after_camera=check_hash_time) if jetlink else _input_hash(feeds)
+      received = _input_hash(feeds, hash_progress=check_hash_time) if jetlink else _input_hash(feeds)
       if received != wanted:
         raise ValueError('FE paced input history changed')
       check_hash_time()
@@ -1215,10 +1256,30 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         nonlocal launched
         # Copies, binding checks and stream resets can exhaust the rest of
         # the slot after hashing. Never launch an inference for an expired slot.
-        if launched is not None:
-          raise ValueError('Duplicate FE launch check')
+        if launched is not None or 'reset_offset_ns' not in request_times:
+          raise ValueError('Duplicate FE launch check or missing reset check')
         launched = tick()
-        if not slot + request_times.get('reset_offset_ns', hashed - slot) <= launched < deadline:
+        if not slot + request_times['reset_offset_ns'] <= launched < deadline:
+          result.update(request_times)
+          result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
+                        dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
+                        launch_offset_ns=launched - slot)
+          raise Finished
+
+      def readback_checkpoint(key, submitted=None):
+        nonlocal last_io, io_index
+        if (launched is None or io_index >= len(required_io) or (submitted is not None and type(submitted) is not int)
+            or (key, submitted) != required_io[io_index]):
+          raise ValueError('Unexpected FE readback checkpoint')
+        io_index += 1
+        prior = launched if last_io is None else last_io
+        last_io = tick()
+        request_times[key] = last_io - slot
+        if submitted is not None:
+          request_times['readback_submitted'] = submitted
+        # Once the final sync returns there are no further GPU requests.
+        # Still compare the completed bytes and charge the entire slot.
+        if last_io < prior or (last_io >= deadline and key != 'readback_sync_offset_ns'):
           result.update(request_times)
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
@@ -1226,10 +1287,15 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           raise Finished
 
       if targeted_reset:
+        required_io = _readback_steps(len(feeds))
+        io_index = 0
         before_launch.before_reset = before_reset
+        before_launch.readback_checkpoint = readback_checkpoint
         actual = run(_readonly_feeds(feeds), expected=data, before_launch=before_launch)
         if launched is None:
           raise ValueError('FE replay omitted the engine launch check')
+        if io_index != len(required_io):
+          raise ValueError('Incomplete FE readback checkpoints')
       else:
         actual = run(feeds)
       finished = tick()
@@ -1273,7 +1339,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     if previous is not None:
       result['max_gap_ns'] = max(result['max_gap_ns'], end - previous)
     previous = end
-    if not (finished is not None and dispatched < end < deadline
+    if not (finished is not None and dispatched < end < deadline and (last_io is None or last_io <= finished)
             and (hashed if launched is None else launched) < finished <= returned <= end):
       result.update(late=1, timing_failure_frame=count, early_setup_ns=early, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
