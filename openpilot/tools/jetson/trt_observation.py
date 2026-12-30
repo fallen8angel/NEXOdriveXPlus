@@ -47,7 +47,7 @@ def _release(errors, function, value):
     errors.append(f"{getattr(function, '__name__', 'release')}: {type(error).__name__}")
 
 
-def _reserve_release(cleanup, errors, release, *, fe_ranges=None):
+def _reserve_release(cleanup, errors, release, *, fe_ranges=None, fe_stream=False):
   # Reserve the cleanup entry first. Cancellation or OOM can happen on
   # either side of ExitStack.callback's insertion, even after it succeeded.
   value = None
@@ -61,6 +61,14 @@ def _reserve_release(cleanup, errors, release, *, fe_ranges=None):
     if value is not None:
       raise RuntimeError('CUDA resource already acquired')
     value = allocate(*args)
+    if fe_stream:
+      # Preserve the native cudaStream_t object for cleanup even if
+      # cancellation interrupts handle inspection. CUDA reserves 0, 1
+      # (legacy) and 2 (per-thread) for default streams we must not own.
+      import numpy as np
+      if not hasattr(value, '__int__') or isinstance(value, (float, np.floating)) or not 2 < int(value) < 1 << 64:
+        value = None
+        raise ValueError('Invalid or reserved FE CUDA stream')
     if fe_ranges is not None:
       # The later binding audit cannot undo two frees of the same address.
       # Reject aliases before creating a raw NumPy view or registering a tensor.
@@ -279,7 +287,8 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       # address space. Separate allocations must not alias across kinds.
       cleanup = self._cleanup
       ranges = [] if fe_spec is not None else None
-      self.stream = _reserve_release(cleanup, self.cleanup_errors, cuda.stream_destroy)(cuda.stream_create)
+      stream = _reserve_release(cleanup, self.cleanup_errors, cuda.stream_destroy, fe_stream=fe_spec is not None)
+      self.stream = stream(cuda.stream_create)
       names = layout if fe_spec is not None else (self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors))
       for name in names:
         shape = layout[name] if fe_spec is not None else tuple(self.engine.get_tensor_shape(name))

@@ -26,7 +26,7 @@ def _optional_charges(read):
     return {}
 
 
-def boot_point():
+def boot_point(*, charges=None):
   """Read only RAM and fixed service counters between the normal 5 s samples."""
   from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
   stamp = time.monotonic()
@@ -43,16 +43,19 @@ def boot_point():
     end = time.monotonic()
     if not 0 <= end - stamp <= .025 or end > 90:
       return None
+  memory = {}
   for key in ('MemAvailable', 'AnonPages'):
     value = values.get(key + '_bytes')
     if type(value) is not int or not 0 < value <= 16 << 30:
       return None
-    counters[key.lower() + '_kb'] = value >> 10
+    memory[key.lower() + '_kb'] = value >> 10
   for key in optional:
     value = values.get(key + '_bytes')
     if type(value) is int and 0 <= value <= 16 << 30:
-      counters[key.lower() + '_kb'] = value >> 10
-  return dict(jetson_mono_s=round(stamp, 6), **counters)
+      memory[key.lower() + '_kb'] = value >> 10
+  if charges is not None:
+    charges.update(counters)
+  return dict(jetson_mono_s=round(stamp, 6), **memory, **counters)
 
 
 def boot_peaks(window, pair):
@@ -80,9 +83,9 @@ def boot_peaks(window, pair):
   return peaks
 
 
-def _observe_boot(pair, previous, window):
+def _observe_boot(pair, previous, window, *, charges=None):
   try:
-    current = boot_point()
+    current = boot_point() if charges is None else boot_point(charges=charges)
   except Exception:
     current = None  # An unavailable observation must break continuity.
   if window is not None:
@@ -244,21 +247,28 @@ class PerformanceHistoryMonitor:
         # Never refresh the published history on a failed collection.
         samples = (samples + [{'jetson_mono_s': started}])[-MAX_SAMPLES:]
       else:
+        # Optional cgroup reads and publication can push an otherwise
+        # timely pair past 750 ms. Collect independent passive RAM first.
+        ready = time.monotonic()
+        charges = None
+        available = item.get('memavailable_kb')
+        if (not boot_pair and previous and type(available) is int and 0 < available < BOOT_RESERVE_KB <= previous['memavailable_kb']
+            and ready < 90 and 0 < ready - previous['jetson_mono_s'] <= .75 and not self.stop.is_set()):
+          charges = {}
+          boot_pair, previous = _observe_boot(boot_pair, previous, window, charges=charges)
+          next_boot_sample = ready + .5
         try:
-          item.update(_service_fields(sample['performance']))
+          # Share only service counters within both observation windows.
+          # Waiting for the passive poll cannot legitimize a future stamp.
+          stamp = item['jetson_mono_s']
+          if type(stamp) in (int, float) and -.001 <= ready - stamp <= .25:
+            if charges and previous and 0 <= stamp <= 90 and ready - stamp <= time.monotonic() - stamp <= .025:
+              item.update(charges)
+            else:
+              item.update(_service_fields(sample['performance']))
         except Exception:
           pass  # Missing service charges do not invalidate the RAM observation.
         samples = (samples + [item])[-MAX_SAMPLES:]
-        # Writing the history can push a still-timely pair past 750 ms.
-        # Move the first passive poll ahead of that write when the full
-        # reading suggests a crossing. Never substitute it for a boot poll.
-        available = item.get('memavailable_kb')
-        if (not boot_pair and previous and type(available) is int
-            and 0 < available < BOOT_RESERVE_KB <= previous['memavailable_kb'] and not self.stop.is_set()):
-          ready = time.monotonic()
-          if ready < 90 and 0 < ready - previous['jetson_mono_s'] <= .75:
-            boot_pair, previous = _observe_boot(boot_pair, previous, window)
-            next_boot_sample = ready + .5
         try:
           atomic_json(HISTORY, {'schema_version': 1, 'read_only': True,
                                 'updated': time.monotonic(), 'interval_target_s': INTERVAL_S,

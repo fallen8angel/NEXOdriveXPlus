@@ -494,6 +494,7 @@ def _fe_paced_clock(row):
       first = False
     return now
 
+  clock.source = time.monotonic_ns  # Only real Linux monotonic slots may use an absolute kernel wait.
   return clock
 
 

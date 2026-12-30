@@ -118,6 +118,7 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
         context = _first_capture(renderer, context, 2 - remaining_profiles)
     with context as frame:
       now = time.monotonic()
+      rendered = now
       RENDER_TIMING['render_ms'] = (now - started) * 1000
       # Check the input used to start this capture, not a newer snapshot that
       # may have arrived while a slow render was in progress.
@@ -178,6 +179,7 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
       HUD_TRACE.input(mode, reason=last_gap.get('reason') if mode == 'waiting_data' and last_gap else None,
                       age_s=now - source['updated'] if source is not None else None, now=now)
       RENDER_TIMING.update(capture_mono=now, display_mode=mode, input_gap=last_gap,
+                           render_bounds=(started, rendered, now) if mode == 'vehicle' else None,
                            frame_expires_mono=source['updated'] + .5 if mode == 'vehicle' else None)
       if elapsed >= .5 or not fresh:
         if startup is not None:
@@ -698,7 +700,8 @@ def display_class(original):
       if self._bound_retries:
         RENDER_TIMING['snapshot_retry_until'] = now + .1
       HUD_TRACE.panel(now=now, mode=RENDER_TIMING.get('output_mode'), reason=RENDER_TIMING.get('output_reason'),
-                      marks=RENDER_TIMING.pop('output_marks', None))
+                      marks=RENDER_TIMING.pop('output_marks', None),
+                      render_bounds=RENDER_TIMING.pop('output_render_bounds', None))
       mode = RENDER_TIMING.get('output_mode', RENDER_TIMING.get('display_mode'))
       hud_events.record('waiting_data' if mode == 'waiting_data' else 'streaming')
       if now >= self.next_status:

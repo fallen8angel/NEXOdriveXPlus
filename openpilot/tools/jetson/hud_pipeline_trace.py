@@ -25,6 +25,7 @@ class HudPipelineTrace:
     self._reason = None
     self._last_panel = None
     self._panel_marks = None
+    self._panel_render = None
     self._panel_mode = None
     self._last_encoded = None
     self._last_input = None
@@ -117,11 +118,15 @@ class HudPipelineTrace:
         self._encoder_sent_count += 1
         self._last_encoded = now
 
-  def panel(self, *, now=None, mode=None, reason=None, marks=None):
+  def panel(self, *, now=None, mode=None, reason=None, marks=None, render_bounds=None):
     now = time.monotonic() if now is None else now
     if not (isinstance(marks, tuple) and len(marks) in (2, 4, 5) and all(type(t) in (int, float) for t in marks)
             and 0 <= marks[0] <= marks[1] <= now):
       marks = None
+    if not (marks and mode == 'vehicle' and isinstance(render_bounds, tuple) and len(render_bounds) == 3
+            and all(type(t) in (int, float) for t in render_bounds)
+            and 0 <= render_bounds[0] <= render_bounds[1] <= render_bounds[2] == marks[0] < render_bounds[0] + .5):
+      render_bounds = None
     with self._lock:
       if self._last_panel is not None:
         gap = now - self._last_panel
@@ -141,6 +146,14 @@ class HudPipelineTrace:
             capture, ready = (a - b for a, b in zip(marks[:2], self._panel_marks[:2], strict=True))
             if min(capture, ready) > 0:
               stages = {'capture_gap_ms': capture * 1000, 'encoded_gap_ms': ready * 1000}
+              # The producer may already be drawing another picture when this one finishes.
+              # Only compare capture-matched FIFO timestamps, never the latest renderer status.
+              prev = self._panel_render
+              if prev and render_bounds and prev[2] <= render_bounds[0]:
+                start, end, checked = render_bounds
+                stages.update(render_start_gap_ms=(start - prev[0]) * 1000,
+                              previous_render_ms=(prev[1] - prev[0]) * 1000, render_ms=(end - start) * 1000,
+                              previous_check_ms=(prev[2] - prev[1]) * 1000, check_ms=(checked - end) * 1000)
               # Submission covers the caller's time inside submit_rgba.
               # Do not attribute scheduler delays to the codec or to USB.
               previous = self._panel_marks
@@ -161,6 +174,7 @@ class HudPipelineTrace:
         self._last_vehicle_write = now
       self._last_panel = now
       self._panel_marks = marks
+      self._panel_render = render_bounds
 
   def snapshot(self, *, now=None):
     now = time.monotonic() if now is None else now

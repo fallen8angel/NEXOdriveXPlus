@@ -1135,7 +1135,13 @@ def print_timeline(info, first, last, elapsed):
           prep = (row.get('previous_yuv_ms'), row.get('yuv_ms'))
           if submit is None or not all(number(t) and 0 <= t <= submit[i] for i, t in enumerate(prep)):
             prep = None
-          intervals.setdefault((row['at_mono'], row['duration_s']), set()).add((capture, ready, submit, prep))
+          render = tuple(row.get(k) for k in ('render_start_gap_ms', 'previous_render_ms', 'render_ms', 'previous_check_ms', 'check_ms'))
+          # Rounded event times must still reconstruct the capture interval of this pair.
+          if not (row.get('mode') == 'vehicle' and all(number(t) and 0 <= t <= row['at_mono'] * 1000 + .1 for t in render)
+                  and render[1] + render[3] <= render[0] + .001 and max(render[1] + render[3], render[2] + render[4]) < 500
+                  and abs(render[0] + render[2] + render[4] - render[1] - render[3] - capture) < .001):
+            render = None
+          intervals.setdefault((row['at_mono'], row['duration_s']), set()).add((capture, ready, submit, prep, render))
     for key, event in batch.items():
       prior = records.get(key)
       if prior and abs(prior[0] - event[0]) > .0002:
@@ -1164,8 +1170,11 @@ def print_timeline(info, first, last, elapsed):
       print(f'약 {max(0, stamp-value):.4f}~{stamp:.4f}초 · 패널 쓰기 간격 #{count} {value*1000:.1f}ms · {source}')
       stages = intervals.get((stamp, value))
       if not summary and stages and len(stages) == 1:
-        capture, ready, submit, prep = next(iter(stages))
+        capture, ready, submit, prep, render = next(iter(stages))
         print(f'같은 두 프레임의 간격 · 캡처 {capture:.2f}ms · 인코더 출력 {ready:.2f}ms · 패널 쓰기 완료 {value*1000:.2f}ms')
+        if render is not None:
+          start, before, after, checked, rechecked = render
+          print(f'렌더 시작 간격 {start:.2f}ms · 입력 조회 포함 렌더 {before:.2f} → {after:.2f}ms · 재확인 {checked:.2f} → {rechecked:.2f}ms')
         if submit is not None:
           print(f'FFmpeg 입력 호출 소요 {submit[0]:.2f} → {submit[1]:.2f}ms · 두 호출의 반환 간격 {submit[2]:.2f}ms')
           if prep is not None:

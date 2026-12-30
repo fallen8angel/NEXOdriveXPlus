@@ -216,3 +216,50 @@ def test_boot_crossing_precedes_history_publication(monkeypatch, collection, wri
     assert before['jetson_mono_s'] == 31.765 and after['jetson_mono_s'] == pytest.approx(31.765+collection)
     assert after['memavailable_kb'] == 6583*1024
     assert reports[1]['samples'][0]['memavailable_kb'] == 6580*1024
+
+
+@pytest.mark.parametrize('delay,age,found,shared', [
+  (.74, 0., True, True), (.75, 0., True, True), (.751, 0., False, False),
+  (.5, 0., True, True), (.74, -.003, True, False), (.74, .03, True, False), (.74, .26, True, False),
+])
+def test_first_crossing_before_optional_hud_reads(monkeypatch, delay, age, found, shared):
+  # Reading four cgroups for the general report costs 16 ms. If a crossing
+  # is imminent the passive poll must read its own RAM before paying this cost.
+  clock, reads, reports = [29.765], [], []
+  monitor = history.PerformanceHistoryMonitor()
+  monitor.stop = SimpleNamespace(is_set=lambda: bool(reports), wait=lambda s: clock.__setitem__(0, clock[0]+s))
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 1000.))
+  monkeypatch.setattr(history, 'atomic_json', lambda _, data: reports.append(data))
+  monkeypatch.setattr(manage, 'services', dict)
+  monkeypatch.setattr(manage, 'root_for', lambda _: None)
+
+  def full(*args, **kwargs):
+    clock[0] = 31.765 + delay
+    return dict(performance=dict(sample_monotonic=round(clock[0]-age, 3),
+                                 memory=dict(memavailable_kb=6580*1024, anonpages_kb=120*1024)))
+
+  def charges():
+    reads.append(clock[0])
+    clock[0] += .016
+    return dict(hud_anon_kb=len(reads)*1024)
+
+  def memory(fields):
+    return dict(MemAvailable_bytes=(6881 if not reads else 6583) << 20, AnonPages_bytes=400 << 20)
+
+  monkeypatch.setattr(manage, 'performance_sample', full)
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', memory)
+  monkeypatch.setattr(history, 'service_counters', charges)
+  monkeypatch.setattr(history, 'boot_processes', lambda: dict(hud_renderer_pid=120+len(reads)))
+  monitor.run()
+  pair, sample = reports[0]['boot_pair'], reports[0]['samples'][0]
+  assert sample['memavailable_kb'] == 6580*1024 and sample['anonpages_kb'] == 120*1024
+  assert bool(pair) == found
+  if found:
+    assert pair[1]['memavailable_kb'] == 6583*1024 and pair[1]['anonpages_kb'] == 400*1024
+    assert pair[1]['hud_anon_kb'] == 2048 and pair[1]['hud_renderer_pid'] == 122
+  if shared:
+    assert len(reads) == 2
+    assert sample['hud_anon_kb'] == 2048 and sample['hud_renderer_pid'] == 122
+  if age:
+    assert 'hud_renderer_pid' not in sample
+    assert ('hud_anon_kb' in sample) == (0 <= age <= .25)

@@ -202,6 +202,8 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 
 @pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'low_output', 'reset_alloc',
+                                    'stream_null', 'stream_default', 'stream_legacy', 'stream_thread', 'stream_negative',
+                                    'stream_overflow', 'stream_float', 'stream_text', 'stream_wrapped', 'stream_wrapped_default', 'stream_abort',
                                     'context_units', 'stream_duplicate', 'pinned_units', 'mask_duplicate',
                                     'alias_device', 'alias_host', 'alias_mask', 'interior_mask', 'null_host', 'float_host',
                                     'host_on_device', 'device_on_host', 'mask_on_device', 'bind_none', 'bind_zero', 'bind_one',
@@ -251,6 +253,22 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
   context = 128 << 20
   floor = supervisor.RUNTIME_FLOOR
   native.device_memory_size_v2 = context
+  invalid_streams = {'stream_null': None, 'stream_default': 0, 'stream_legacy': 1, 'stream_thread': 2,
+                     'stream_negative': -1, 'stream_overflow': 1 << 64, 'stream_float': 7.0, 'stream_text': '7'}
+  if fault in invalid_streams or fault in ('stream_wrapped', 'stream_wrapped_default', 'stream_abort'):
+    class Stream:
+      def __int__(self):
+        if fault == 'stream_abort':
+          raise KeyboardInterrupt
+        return 0 if fault == 'stream_wrapped_default' else 7
+
+    token = invalid_streams.get(fault, Stream())
+    def create_stream():
+      r.events.append('stream_create')
+      if fault in ('stream_wrapped', 'stream_abort'):
+        r.live['stream'] = token
+      return token
+    monkeypatch.setattr(r.vendor.cudart, 'stream_create', create_stream)
   if fault.startswith('bind_'):
     r.state['address_ok'] = {'bind_none': None, 'bind_zero': 0, 'bind_one': 1}[fault]
   if fault == 'reset_alloc':
@@ -333,12 +351,22 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     monkeypatch.setattr('openpilot.tools.jetson.engine_experiments._host_memory',
                         lambda: dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=available()))
   checked = trt_observation.engine_class(r.vendor, fe_spec=spec)
-  if fault in ('ok', 'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'):
+  if fault == 'stream_abort':
+    with pytest.raises(KeyboardInterrupt):
+      checked(r.plan, expected_plan_sha256=plan)
+    assert r.events == ['context', 'stream_create', 'stream_destroy']
+  elif fault in invalid_streams or fault == 'stream_wrapped_default':
+    with pytest.raises(ValueError, match='FE CUDA stream'):
+      checked(r.plan, expected_plan_sha256=plan)
+    assert r.events == ['context', 'stream_create']
+  elif fault in ('ok', 'stream_wrapped', 'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'):
     engine = checked(r.plan, expected_plan_sha256=plan)
     assert r.events.count('bind') == 7 and r.events.count('host_alloc') == 8
     assert engine.fe_reset_mask.nbytes == scratch == 24576
     assert engine.fe_reset_mask.ctypes.data == engine._fe_reset_ptr
-    if fault != 'ok':
+    if fault == 'stream_wrapped':
+      assert engine.stream is token
+    elif fault != 'ok':
       from openpilot.tools.jetson import fe_gelu
       verify = fe_gelu.binding_guard(engine)
       verify()

@@ -526,8 +526,10 @@ def test_submit_timing_follows_queued_picture_and_never_waits_for_writer(stream,
 
   durations = iter((.01, .07, .01))
   monkeypatch.setattr(type(stream.pipe).__bases__[0], 'submit_rgba', write)
+  hud.RENDER_TIMING['render_bounds'] = (9.94, 9.99, 10.)
   stream.submit(10.5)
   stream.clock[0] = 10.1
+  hud.RENDER_TIMING['render_bounds'] = (10.02, 10.08, 10.1)
   stream.submit(10.6)
   stream.pipe._hud_access_unit(b'first')
   stream.clock[0] += .16
@@ -538,6 +540,8 @@ def test_submit_timing_follows_queued_picture_and_never_waits_for_writer(stream,
   assert len(events) == 2
   assert events[0]['previous_submit_ms'] == 10. and events[0]['submit_ms'] == 70.
   assert events[0]['submit_gap_ms'] == 160.
+  assert (events[0]['render_start_gap_ms'], events[0]['previous_render_ms'], events[0]['render_ms']) == (80., 50., 60.)
+  assert 'render_start_gap_ms' not in events[1]
   assert 'submit_ms' not in events[1] and events[1]['encoded_gap_ms'] > 150
 
 

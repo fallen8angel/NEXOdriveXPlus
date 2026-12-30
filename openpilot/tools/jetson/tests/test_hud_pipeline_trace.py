@@ -254,3 +254,32 @@ def test_yuv_split_requires_two_ordered_conversion_marks(capsys):
       print_timeline(info, first, last, 2.)
       output = capsys.readouterr().out
     assert 'YUV 준비' not in output
+
+
+def test_render_bounds_only_for_two_verified_vehicle_pictures(capsys):
+  from openpilot.tools.nexo_usb.fe_check import print_timeline
+  for mode, bounds in [
+    ('waiting_data', (10.01, 10.16, 10.17)), ('vehicle', (10.01, 10.16, 10.16)), ('vehicle', None),
+    ('vehicle', (9.99, 10.16, 10.17)), ('vehicle', (10.15, 10.12, 10.17)), ('vehicle', (True, 10.16, 10.17)),
+    ('vehicle', (10.01, 10.16, 10.17)),
+  ]:
+    trace = HudPipelineTrace()
+    trace.panel(now=10.04, mode='vehicle', marks=(10., 10.03), render_bounds=(9.91, 9.99, 10.))
+    first = trace.snapshot(now=10.05)
+    trace.panel(now=10.2004, mode=mode, marks=(10.17, 10.19), render_bounds=bounds)
+    last = trace.snapshot(now=10.23)
+    info = dict(gaps=(1, 5.), expired=(0, 5.), window=(9., 11.))
+    print_timeline(info, first, last, 2.)
+    output = capsys.readouterr().out
+    assert '캡처 170.00ms · 인코더 출력 160.00ms · 패널 쓰기 완료 160.40ms' in output
+    if mode == 'vehicle' and bounds == (10.01, 10.16, 10.17):
+      assert '렌더 시작 간격 100.00ms · 입력 조회 포함 렌더 80.00 → 150.00ms · 재확인 10.00 → 10.00ms' in output
+      event = next(e for e in last['events'] if e['kind'] == 'panel_write_gap')
+      event['render_start_gap_ms'] = 91.
+      print_timeline(info, first, last, 2.)
+      assert '렌더 시작 간격' not in capsys.readouterr().out
+      # Even a consistent pair cannot establish freshness at the rounded 500 ms boundary.
+      event.update(render_start_gap_ms=510., previous_render_ms=490.)
+      print_timeline(info, first, last, 2.)
+      output = capsys.readouterr().out
+    assert '렌더 시작 간격' not in output

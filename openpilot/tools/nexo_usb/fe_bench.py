@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '403505c648b94dc056025071b6ccb64b834de3e029644b3fae92280798a5d927'
+PAYLOAD_SHA = 'f55f2855066c5043a92a3abeff4e5adb819aa1fef5a9697c6afce2ce51a3f43b'
 
 
 class Stop(RuntimeError):
@@ -654,7 +654,7 @@ def validate_paced(reply):
       or type(metrics.get('jetlink_resets')) is not int or metrics['jetlink_resets'] != 61
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
-      or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'dispatch_offset_ns',
+      or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                                      'send_offset_ns', 'queue_start_offset_ns', 'hash_start_offset_ns', 'hash_offset_ns', 'reset_offset_ns', 'launch_offset_ns',
                                      'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns'))
       or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
@@ -845,7 +845,8 @@ def summarize(reply, run, *, paced=False):
           setup = metrics.get('early_setup_ns')
           if type(setup) is int and 0 <= setup < 1 << 63:
             print('예정 시각 전 입력 준비 소요', f'{setup / 1e6:.6f}ms')
-          for key, title in (('ready_offset_ns', '입력 준비 후'), ('dispatch_offset_ns', '요청 시작'),
+          for key, title in (('ready_offset_ns', '입력 준비 후'), ('wait_offset_ns', '대기 직전 재확인'),
+                             ('dispatch_offset_ns', '요청 시작'),
                              ('send_offset_ns', '로컬 요청 송신 후'), ('queue_start_offset_ns', '요청 대조 후 큐 처리 전'),
                              ('hash_start_offset_ns', '입력 지문 확인 전'),
                              ('hash_offset_ns', '입력 지문 검사 시점'), ('reset_offset_ns', 'GPU 버퍼 초기화 직전'),

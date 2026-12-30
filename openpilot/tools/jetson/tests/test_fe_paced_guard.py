@@ -10,8 +10,9 @@ np = pytest.importorskip('numpy')
 MS = 1_000_000
 
 
-def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None, runtime=12 * MS, terminal=0, panel_skew=None):
-  now = completed = 0
+def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None, runtime=12 * MS, terminal=0,
+         panel_skew=None, preempt=0, waits=None):
+  now = completed = interruption = 0
   feeds = {'img': np.zeros(1, np.float16)}
   output = np.zeros((1, 2576), np.float16)
   expected = [('static' if i < 8 else 'recurrent', output.tobytes()) for i in range(148)]
@@ -21,13 +22,16 @@ def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0,
 
   def wait(seconds):
     nonlocal now
+    if waits is not None:
+      waits.append(round(seconds * 1e9))
     now += round(seconds * 1e9)
 
   def sequence(contract, spec, step, *, original):
-    nonlocal now
+    nonlocal now, interruption
     for label, _ in expected:
       if completed + 1 == at:
         now += prepare
+        interruption = preempt
       step(label, feeds)
 
   fingerprint, record = fe._input_hash, fe.record
@@ -72,7 +76,12 @@ def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0,
     return None  # A missing HUD status alone must not invalidate the GPU clock.
 
   def clock():
-    nonlocal observed
+    nonlocal observed, now, interruption
+    if interruption:
+      stamp = now
+      now += interruption
+      interruption = 0
+      return stamp
     stamp, observed = observed, None
     return now if stamp is None else stamp
 
@@ -185,3 +194,50 @@ def test_jetlink_gpu_checks_must_travel_together(monkeypatch, missing):
   with pytest.raises(ValueError, match='incomplete GPU'):
     fe._paced_frames(None, run, lambda step: started.append(1), 148, clock=lambda: 0, sleep=None, observe=None, jetlink=True)
   assert not started
+
+
+@pytest.mark.parametrize('preempt', [36_580_000, 37_209_000, 42_969_000, 76_000_000, -1])
+def test_preemption_between_ready_and_wait_never_replays_stale_sleep(monkeypatch, preempt):
+  # The first frame completes at 12 ms. The second is due at 50 ms.
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 2)
+  waits, calls = [], []
+  report = play(monkeypatch, 2, preempt=preempt, calls=calls, waits=waits)
+  if preempt == -1:
+    assert not waits and calls == [1] and report['late'] == 1
+    assert report['wait_offset_ns'] == -38_000_001
+    return
+  assert waits == ([38 * MS - preempt] if preempt < 38 * MS else [])
+  if preempt == 76 * MS:
+    assert not fe.paced_passed(report) and report['timing_failure_frame'] == 2
+    assert report['wait_offset_ns'] == report['dispatch_offset_ns'] == 38 * MS
+    assert report['end_offset_ns'] == 50 * MS
+  else:
+    assert fe.paced_passed(report) and calls == [1, 2]
+    assert report['max_slot_ns'] == 12 * MS + max(0, preempt - 38 * MS)
+    assert 'wait_offset_ns' not in report
+
+
+def test_linux_wait_retries_same_absolute_slot_and_propagates_errors(monkeypatch):
+  import ctypes
+  import errno
+  import time
+
+  if not hasattr(time, 'CLOCK_MONOTONIC') or ctypes.sizeof(ctypes.c_long) != 8:
+    pytest.skip('Linux LP64 clock ABI')
+  requests = []
+  statuses = iter((errno.EINTR, 0, errno.EINVAL))
+
+  def pause(clock, mode, stamp, remaining):
+    requests.append((clock, mode, tuple(stamp), remaining))
+    return next(statuses)
+
+  monkeypatch.setattr(fe.platform, 'system', lambda: 'Linux')
+  monkeypatch.setattr(ctypes, 'CDLL', lambda _: SimpleNamespace(clock_nanosleep=pause))
+  assert fe._slot_waiter(time.monotonic_ns, lambda _: None) is None
+  assert fe._slot_waiter(lambda: 0, time.sleep) is None
+  wait = fe._slot_waiter(time.monotonic_ns, time.sleep)
+  wait(456_123_456_789)
+  assert requests == [(time.CLOCK_MONOTONIC, 1, (456, 123456789), None)] * 2
+  with pytest.raises(OSError) as err:
+    wait(457_000_000_000)
+  assert err.value.errno == errno.EINVAL and requests[-1][2] == (457, 0)

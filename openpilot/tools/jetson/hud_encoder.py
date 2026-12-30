@@ -423,6 +423,7 @@ def pipeline_class(original, timing):
     def submit_rgba(self, rgba, width, height):
       self.check_error()
       frame = {key: timing.get(key) for key in ('capture_mono', 'display_mode', 'frame_expires_mono', 'render_ms')}
+      frame['render_bounds'] = timing.pop('render_bounds', None)
       frame['reason'] = (timing.get('input_gap') or {}).get('reason') if frame['display_mode'] == 'waiting_data' else None
       layout = (width, height, timing.get('portrait_upload', False), timing.get('flip_x', False))
       prime = layout != self._layout and frame.get('display_mode') == 'vehicle'
@@ -535,7 +536,7 @@ def pipeline_class(original, timing):
         if expires is not None:
           expired_at = time.monotonic()
         if expires is None or expired_at < expires:
-          expired_at = self._send_picture(chunks, mode, marks, expires)
+          expired_at = self._send_picture(chunks, mode, marks, expires, frame.get('render_bounds'))
       if expired_at is not None:
         timing['output_reason'] = 'invalid_vehicle_lease' if invalid else 'encoded_vehicle_expired'
         self.hud_expired_frames += 1
@@ -564,10 +565,10 @@ def pipeline_class(original, timing):
       if self._flush_brightness is not None and not self._closing and not self._hud_frames:
         self._flush_brightness()
 
-    def _send_picture(self, chunks, mode, marks, expires):
+    def _send_picture(self, chunks, mode, marks, expires, render_bounds=None):
       """Return the expiry time only if nothing was written."""
       # Marks and lease belong to the dequeued frame, not the latest capture.
-      timing.update(output_mode=mode, output_marks=marks)
+      timing.update(output_mode=mode, output_marks=marks, output_render_bounds=render_bounds)
       for index, chunk in enumerate(chunks):
         timing['output_final_chunk'] = index == len(chunks) - 1
         if not index and expires is not None:

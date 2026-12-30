@@ -897,7 +897,7 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
 
 PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
-TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'dispatch_offset_ns',
+TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                        'send_offset_ns', 'queue_start_offset_ns', 'hash_start_offset_ns', 'hash_offset_ns',
                        'reset_offset_ns', 'launch_offset_ns', 'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
 
@@ -992,6 +992,37 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
   return result
 
 
+def _slot_waiter(clock, sleep):
+  """Use absolute monotonic slots on Linux. Leave injected clocks and sleepers together."""
+  if (sleep is not time.sleep or getattr(clock, 'source', clock) is not time.monotonic_ns
+      or platform.system() != 'Linux'):
+    return None
+  import ctypes
+  import errno
+  if ctypes.sizeof(ctypes.c_long) != 8:
+    return None
+  try:
+    pause = ctypes.CDLL(None).clock_nanosleep
+  except (AttributeError, OSError):
+    return None
+  # Linux LP64 struct timespec. TIMER_ABSTIME uses the same clock as monotonic_ns.
+  stamp = (ctypes.c_long * 2)()
+  pause.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_long), ctypes.c_void_p)
+  pause.restype = ctypes.c_int
+
+  def until(slot):
+    stamp[0], stamp[1] = divmod(slot, 1_000_000_000)
+    while True:
+      status = pause(time.CLOCK_MONOTONIC, 1, stamp, None)
+      if status == 0:
+        return
+      if status != errno.EINTR:
+        raise OSError(status, 'FE monotonic slot wait failed')
+      # An interrupt never grants a fresh interval or changes the target.
+
+  return until
+
+
 def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetlink):
   """Share the slot clock, engine checks and output comparison across independent history protocols."""
   import numpy as np
@@ -1004,7 +1035,8 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
 
   digest = hashlib.sha256()
   result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_work_ns=0, max_gap_ns=0)
-  previous = None
+  previous = wait_offset = None
+  wait_until = _slot_waiter(clock, sleep)
   panel = []
   count = 0
   requests = resets = 0
@@ -1018,7 +1050,8 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     link = Replay(spec)
 
   def step(feeds, wanted, data, *, stimulus=None):
-    nonlocal previous, count, requests, resets
+    nonlocal previous, count, requests, resets, wait_offset
+    wait_offset = None
     # One bounded status read per second in the worker, counted against the
     # same budget as queue preparation. The safety supervisor never waits for it.
     observed = None
@@ -1039,10 +1072,22 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     if now < earliest or (observed is not None and not earliest <= observed <= now):
       result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot)
       raise Finished
+    checked = now
     if now < slot:
-      sleep((slot - now) / 1e9)
+      # A descheduled worker may already have reached its slot since "now".
+      # Never sleep the old remainder or shift any later frame.
+      checked = tick()
+      wait_offset = checked - slot
+      if checked < now:
+        result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot)
+        raise Finished
+      if checked < slot:
+        if wait_until is not None:
+          wait_until(slot)
+        else:
+          sleep((slot - checked) / 1e9)
     dispatched = tick()
-    if dispatched < now or not slot <= dispatched < deadline:
+    if dispatched < checked or not slot <= dispatched < deadline:
       result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot)
       raise Finished
@@ -1196,7 +1241,8 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   try:
     drive(step)
   except Finished:
-    pass
+    if result['late'] and wait_offset is not None:
+      result['wait_offset_ns'] = wait_offset
   if link is not None:
     result.update(jetlink_frames=link.completed, jetlink_resets=link.resets)
   if 'io_readbacks' not in result:

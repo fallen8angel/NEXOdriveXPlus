@@ -140,6 +140,11 @@ def test_capture_stages_bounded_before_encoder_and_do_not_renew_input(monkeypatc
   for delay in (.51, .04, .06):
     with render(renderer) as (pixels, _, _):
       assert (pixels == b'vehicle') is (delay < .5)
+      bounds = hud.RENDER_TIMING['render_bounds']
+      if delay < .5:
+        assert bounds[1:] == (clock[0], clock[0]) and bounds[1] - bounds[0] == pytest.approx(delay)
+      else:
+        assert bounds is None
       clock[0] += .3
     assert renderer.profile_enabled is profile
   if profile:
