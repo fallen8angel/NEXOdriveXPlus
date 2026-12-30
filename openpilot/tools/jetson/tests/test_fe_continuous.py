@@ -937,3 +937,82 @@ def test_frame_138_copy_and_reset_share_one_deadline(small_spec, monkeypatch, ph
   assert drained == ([7] if phase == 'reset' else [])
   assert result['reset_offset_ns'] == 43_467_369 + copy_ns
   assert result.get('launch_offset_ns') == (50_721_251 if phase == 'reset' else None)
+
+
+@pytest.mark.parametrize('fault', ['first', 'boundary', 'reverse', 'second', 'clean'])
+def test_frame_173_camera_hash_deadline(small_spec, monkeypatch, fault):
+  """The previous run only timed the whole hash. Inject its delay on either camera."""
+  from openpilot.tools.jetson import engine_experiments
+  frames = 174
+  monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
+  saved = bench._capture(small_spec, frames, _zero)
+  now = calls = planes = 0
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  original, stimulus = fe.hashlib.sha256, bench._stimulus_hash
+
+  def fingerprint(*args):
+    nonlocal now
+    if calls == 172:
+      now += 1_239_146
+    return stimulus(*args)
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9) + (1_743_477 if calls == 172 else 0)
+
+  def sha256(*args):
+    digest = original(*args)
+    def update(value):
+      nonlocal now, planes
+      digest.update(value)
+      if calls == 172 and isinstance(value, np.ndarray) and value.shape == small_spec.input_shapes['img']:
+        planes += 1
+        if planes == 1:
+          now += {'first': 54_022_818, 'boundary': 50_000_000 - 1_239_146 - 1_743_477, 'reverse': 1}.get(fault, 0)
+        else:
+          now += {'second': 54_022_818, 'reverse': -1}.get(fault, 0)
+    return SimpleNamespace(update=update, hexdigest=digest.hexdigest)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal now, calls
+    before_launch()
+    calls += 1
+    now += 2_000_000
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(bench, '_stimulus_hash', fingerprint)
+  monkeypatch.setattr(fe, 'hashlib', SimpleNamespace(sha256=sha256))
+  report = bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
+  assert planes == (1 if fault in ('first', 'boundary') else 2)
+  assert report['continuous_checks_passed'] is (fault == 'clean')
+  if fault != 'clean':
+    assert calls == report['jetlink_frames'] == report['io_readbacks'] == 172
+    assert report['timing_failure_frame'] == 173 and report['hash_start_offset_ns'] == 1_743_477
+    assert report['hash_offset_ns'] == {'boundary': 48_760_854, 'reverse': 1_743_477}.get(fault, 55_766_295)
+    assert 'reset_offset_ns' not in report and 'launch_offset_ns' not in report
+
+
+def test_input_hash_reuses_only_the_header():
+  import hashlib
+  import json
+
+  image = np.arange(24, dtype=np.float16)
+  feeds = {'img': image, 'big_img': image[::-1].copy()}
+  fingerprints = set()
+  for index in range(4):
+    if index == 1:
+      image.view(np.uint16)[-1] ^= 1
+    elif index == 2:
+      feeds['img'] = image.reshape(2, 12)
+    elif index == 3:
+      feeds['renamed'] = feeds.pop('img')
+    digest = hashlib.sha256()
+    for name, value in sorted(feeds.items()):
+      digest.update(json.dumps([name, value.shape]).encode())
+      digest.update(value)
+    current = fe._input_hash(feeds)
+    assert current == digest.hexdigest()
+    fingerprints.add(current)
+  assert len(fingerprints) == 4

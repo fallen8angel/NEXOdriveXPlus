@@ -201,10 +201,11 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 
 
 @pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
-                                    'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'reset_alloc',
+                                    'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'low_output', 'reset_alloc',
                                     'context_units', 'stream_duplicate', 'pinned_units', 'mask_duplicate',
                                     'alias_device', 'alias_host', 'alias_mask', 'interior_mask', 'null_host', 'float_host',
                                     'host_on_device', 'device_on_host', 'mask_on_device', 'bind_none', 'bind_zero', 'bind_one',
+                                    'address_shift', 'address_lost', 'address_float', 'address_output',
                                     'vectorized', 'nonlinear', 'host_location', 'wide', 'components', 'padded', 'wrong_shape',
                                     'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'))
 def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # noqa: F811
@@ -225,6 +226,20 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     result = make_context()
     result.get_tensor_strides = verified.context.get_tensor_strides
     result.get_tensor_shape = verified.context.get_tensor_shape
+    register = result.set_tensor_address
+    addresses = {}
+    def bind(name, address):
+      ok = register(name, address)
+      if fault == 'address_shift' or (fault == 'address_output' and name == 'outputs'):
+        address += 256
+      elif fault == 'address_lost':
+        address = None
+      elif fault == 'address_float':
+        address = float(address)
+      addresses[name] = address
+      return ok
+    result.set_tensor_address = bind
+    result.get_tensor_address = addresses.__getitem__
     return result
 
   native.create_execution_context = context_factory
@@ -295,7 +310,9 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
       return floor + buffers - 1
     if fault == 'late_pressure' and 'malloc' in r.events:
       return floor
-    if fault == 'low_reset' and r.events.count('bind') == 7:
+    if fault == 'low_output' and r.events.count('bind') == 7:
+      return floor + scratch + verified.outputs['outputs'].nbytes - 1
+    if fault == 'low_reset' and r.events.count('host_alloc') == 7:
       return floor + scratch - 1
     return floor + buffers
 
@@ -308,7 +325,7 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
       if fault == 'context_units' or (fault == 'pinned_units' and 'malloc' in r.events):
         return sample.removesuffix('kB') + 'bytes'
       if ((fault == 'stream_duplicate' and 'stream_create' in r.events)
-          or (fault == 'mask_duplicate' and r.events.count('bind') == 7)):
+          or (fault == 'mask_duplicate' and r.events.count('host_alloc') == 7)):
         return 'MemAvailable: 1024 kB\n' + sample
       return sample
     monkeypatch.setattr(Path, 'read_text', probe)
@@ -323,7 +340,6 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     assert engine.fe_reset_mask.ctypes.data == engine._fe_reset_ptr
     if fault != 'ok':
       from openpilot.tools.jetson import fe_gelu
-      engine.context.get_tensor_address = lambda name: engine.bindings[name].device_ptr
       verify = fe_gelu.binding_guard(engine)
       verify()
       if fault == 'replace_host':
@@ -343,12 +359,13 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     assert r.events.count('host_free') == 8 and r.events.index('sync') < r.events.index('host_free')
     assert r.events.count('free') == 7 and r.events.count('stream_destroy') == 1
     assert engine.fe_reset_mask is None and not engine.cleanup_errors
-  elif fault.startswith('bind_'):
+  elif fault.startswith(('bind_', 'address_')):
     with pytest.raises(RuntimeError, match='failed to bind'):
       checked(r.plan, expected_plan_sha256=plan)
-    assert r.events.count('bind') == 1
-    assert r.events.count('host_alloc') == r.events.count('host_free') == 1
-    assert r.events.count('malloc') == r.events.count('free') == 1
+    attempted = 7 if fault == 'address_output' else 1
+    assert r.events.count('bind') == attempted
+    assert r.events.count('host_alloc') == r.events.count('host_free') == attempted - 1
+    assert r.events.count('malloc') == r.events.count('free') == attempted
     assert r.events.count('stream_destroy') == 1
   elif fault == 'reset_alloc':
     with pytest.raises(RuntimeError, match='host_alloc'):
@@ -366,6 +383,9 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
       checked(r.plan, expected_plan_sha256=plan)
     if fault in ('low_reset', 'mask_duplicate'):
       assert r.events.count('host_alloc') == 7 and r.events.count('host_free') == 7
+    elif fault == 'low_output':
+      assert r.events.count('host_alloc') == r.events.count('host_free') == 6
+      assert r.events.count('malloc') == r.events.count('free') == 7
     elif fault in ('late_pressure', 'pinned_units'):
       assert r.events.count('malloc') == 1 and 'host_alloc' not in r.events
     elif fault in ('stream_pressure', 'stream_duplicate'):

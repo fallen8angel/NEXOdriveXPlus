@@ -14,6 +14,7 @@ HISTORY = RUNTIME / 'performance-history.json'
 LOCK = RUNTIME / 'performance-history.lock'
 MAX_SAMPLES = 48
 INTERVAL_S = 5.0
+BOOT_RESERVE_KB = 6656 * 1024
 
 
 def _optional_charges(read):
@@ -87,7 +88,7 @@ def _observe_boot(pair, previous, window):
   if window is not None:
     window.append(current)
   if (not pair and previous and current and 0 < current['jetson_mono_s'] - previous['jetson_mono_s'] <= .75
-      and previous['memavailable_kb'] >= 6656*1024 > current['memavailable_kb']):
+      and previous['memavailable_kb'] >= BOOT_RESERVE_KB > current['memavailable_kb']):
     pair = [previous, current]
   return pair, current
 
@@ -226,6 +227,7 @@ class PerformanceHistoryMonitor:
     self.stop.wait(2)
     while not self.stop.is_set():
       started = time.monotonic()
+      next_boot_sample = None
       # The full collection itself waits at least 250 ms. Adding the passive
       # sampler's last 500 ms wait can hide a crossing at every 5 s boundary.
       # Even after a missed reading or at startup, this can be the first
@@ -247,6 +249,16 @@ class PerformanceHistoryMonitor:
         except Exception:
           pass  # Missing service charges do not invalidate the RAM observation.
         samples = (samples + [item])[-MAX_SAMPLES:]
+        # Writing the history can push a still-timely pair past 750 ms.
+        # Move the first passive poll ahead of that write when the full
+        # reading suggests a crossing. Never substitute it for a boot poll.
+        available = item.get('memavailable_kb')
+        if (not boot_pair and previous and type(available) is int
+            and 0 < available < BOOT_RESERVE_KB <= previous['memavailable_kb'] and not self.stop.is_set()):
+          ready = time.monotonic()
+          if ready < 90 and 0 < ready - previous['jetson_mono_s'] <= .75:
+            boot_pair, previous = _observe_boot(boot_pair, previous, window)
+            next_boot_sample = ready + .5
         try:
           atomic_json(HISTORY, {'schema_version': 1, 'read_only': True,
                                 'updated': time.monotonic(), 'interval_target_s': INTERVAL_S,
@@ -255,4 +267,6 @@ class PerformanceHistoryMonitor:
         except Exception:
           pass  # The next write can still include this valid observation.
       until = max(time.monotonic() + 1., started + INTERVAL_S)
+      if next_boot_sample is not None:
+        self.stop.wait(max(0., next_boot_sample - time.monotonic()))
       boot_pair, previous = wait_with_boot_sample(self.stop, until, boot_pair, previous, window=window)

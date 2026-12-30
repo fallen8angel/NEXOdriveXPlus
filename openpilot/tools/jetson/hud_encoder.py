@@ -240,7 +240,7 @@ class _YuvInput:
         self._lib.sws_freeContext(self._context)
         self._context = None
 
-  def convert(self, data, size):
+  def convert(self, data, size, out=None):
     import ctypes as c
     pixels = self.width * 1920
     frame = memoryview(data).cast('B')
@@ -250,7 +250,11 @@ class _YuvInput:
     # final eight rows separate so SIMD lookahead stays in the input even
     # when the source has no guard bytes. Only the tail needs a padded copy.
     # The output buffer belongs to one synchronous write. Never send its guard bytes.
-    out = bytearray(pixels * 3 // 2 + 128)
+    capacity = pixels * 3 // 2 + 128
+    if out is None:
+      out = bytearray(capacity)
+    elif memoryview(out).nbytes != capacity:
+      raise ValueError('Invalid FE YUV buffer length')
     start = c.addressof(c.c_uint8.from_buffer(out))
     dst = (c.c_void_p * 4)(start, start + pixels, start + pixels * 5 // 4)
     rows = memoryview(self._rgba)[:-128]
@@ -284,6 +288,7 @@ def pipeline_class(original, timing):
     def __init__(self, *args, **kwargs):
       super().__init__(*args, **kwargs)
       self._yuv = None
+      self._pipe_trial = os.environ.get('NEXO_FE_HUD_PIPE_TRIAL') == '1' and hasattr(os, 'sendfile')
       self._starting_ffmpeg = False
       self._hud_frames = deque()
       self._hud_lock = threading.Lock()
@@ -322,10 +327,57 @@ def pipeline_class(original, timing):
         if self._yuv is not None:
           self._yuv.close()
 
+    def _write_yuv_pipe(self, fd, data, byte_count):
+      # The pipe can still reference these pages when sendfile returns.
+      # Always use a new anonymous file. Never refill a previous mapping.
+      import errno
+      import mmap
+      size = self.width * 1920 * 3 // 2
+      try:
+        src = os.memfd_create('fe-hud')
+      except (OSError, AttributeError):
+        return False
+      try:
+        try:
+          # Reserve the guard as well. A sparse mapping can SIGBUS on a full tmpfs.
+          os.posix_fallocate(src, 0, size + 128)
+          out = mmap.mmap(src, size + 128)
+        except (OSError, AttributeError):
+          return False
+        with out:
+          self._yuv.convert(data, byte_count, out).release()
+        self._yuv_ready = time.monotonic()
+        position = 0
+        while position < size:
+          try:
+            sent = os.sendfile(fd, src, position, size - position)
+          except OSError as exc:
+            if position or exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM):
+              raise
+            # Older kernels cannot splice a memfd into a pipe. No bytes
+            # accepted yet. Keep this exact picture and the existing writer.
+            self._pipe_trial = False
+            picture = os.pread(src, size, 0)
+            if len(picture) != size:
+              raise OSError('Incomplete FE YUV input') from exc
+            super()._write_all(fd, picture, size)
+            return True
+          if not 0 < sent <= size - position:
+            raise OSError('Invalid FE YUV pipe transfer')
+          position += sent
+        return True
+      finally:
+        os.close(src)
+
     def _write_all(self, fd, data, byte_count):
       if self._yuv is not None:
+        if self._pipe_trial:
+          if self._write_yuv_pipe(fd, data, byte_count):
+            return
+          self._pipe_trial = False
         data = self._yuv.convert(data, byte_count)
         byte_count = data.nbytes
+        self._yuv_ready = time.monotonic()
       return super()._write_all(fd, data, byte_count)
 
     def _ffmpeg_command(self, ffmpeg, encoder, output_muxer):
@@ -403,11 +455,15 @@ def pipeline_class(original, timing):
       if prime:
         # Match guarded_capture's cache key so priming and a later input gap share one neutral frame.
         super().submit_rgba(waiting_frame(*layout, offline=False), width, height)
+      # Only the single RGBA producer touches this mark. Exclude priming.
+      self._yuv_ready = None
       started = time.monotonic()
       result = super().submit_rgba(rgba, width, height)
       # The reader can finish before this thread returns from the write.
       # Publish both times together. Never wait for them on the output path.
-      frame['submission'] = (started, time.monotonic())
+      returned = time.monotonic()
+      mark = self._yuv_ready
+      frame['submission'] = (started, returned, mark) if mark is not None and started <= mark <= returned else (started, returned)
       if prime or reuse:
         self._layout = layout
       if prime or frame.get('display_mode') == 'waiting_data':

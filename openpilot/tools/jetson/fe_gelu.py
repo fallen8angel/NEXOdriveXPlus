@@ -1,5 +1,6 @@
 """FE-only, opt-in numerical experiment. No model installation, control or USB access."""
 from contextlib import closing
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -332,7 +333,14 @@ def _interface_hash(contract, spec):
   return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def _input_hash(feeds, *, original=False):
+@lru_cache(maxsize=16)
+def _tensor_header(name, shape):
+  # The FE layout repeats across frames. Cache only the immutable JSON
+  # metadata, never a tensor, camera buffer or prior digest.
+  return json.dumps([name, shape]).encode()
+
+
+def _input_hash(feeds, *, original=False, after_camera=None):
   """Hash every tensor as supplied to the candidate, before it can be overwritten."""
   import numpy as np
   digest = hashlib.sha256()
@@ -345,7 +353,7 @@ def _input_hash(feeds, *, original=False):
     image = original and name in ('img', 'big_img')
     if not value.flags.c_contiguous or value.dtype != (np.uint8 if image else np.float16):
       raise ValueError('Unexpected FE replay input format')
-    digest.update(json.dumps([name, value.shape]).encode())
+    digest.update(_tensor_header(name, value.shape))
     if image:
       # Only the two UINT8 inputs differ in the reviewed export. Limit
       # temporary conversion to 64 KiB instead of copying whole images.
@@ -355,6 +363,8 @@ def _input_hash(feeds, *, original=False):
         digest.update(np.take(table, part, out=scratch[:part.size], mode='clip'))
     else:
       digest.update(value)
+      if after_camera is not None and name in ('big_img', 'img'):
+        after_camera()
   return digest.hexdigest()
 
 
@@ -1064,15 +1074,24 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                       dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot)
         raise Finished
-      if hashed is not None or _input_hash(feeds) != wanted:
+
+      def check_hash_time():
+        nonlocal hashed
+        previous_hash = hash_start if hashed is None else hashed
+        hashed = tick()
+        if not previous_hash <= hashed < deadline:
+          result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
+                        dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
+          raise Finished
+
+      # Stop after a late Jetlink camera instead of hashing another 768 KiB.
+      # The last check still covers the complete six-tensor digest.
+      if hashed is not None:
+        raise ValueError('Duplicate FE paced input check')
+      received = _input_hash(feeds, after_camera=check_hash_time) if jetlink else _input_hash(feeds)
+      if received != wanted:
         raise ValueError('FE paced input history changed')
-      # Hashing the two images can consume the rest of a slot. Never start
-      # another inference once the deadline has passed, even with valid bits.
-      hashed = tick()
-      if hashed < hash_start or hashed >= deadline:
-        result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
-                      dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
-        raise Finished
+      check_hash_time()
 
       def before_reset():
         # Binding validation and pinned copies can exhaust the slot before

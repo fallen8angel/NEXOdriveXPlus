@@ -1132,7 +1132,10 @@ def print_timeline(info, first, last, elapsed):
           submit = (row.get('previous_submit_ms'), row.get('submit_ms'), row.get('submit_gap_ms'))
           if not all(number(t) and 0 <= t <= row['at_mono'] * 1000 + .1 for t in submit) or not (submit[2] > 0 and submit[2] >= submit[1]):
             submit = None
-          intervals.setdefault((row['at_mono'], row['duration_s']), set()).add((capture, ready, submit))
+          prep = (row.get('previous_yuv_ms'), row.get('yuv_ms'))
+          if submit is None or not all(number(t) and 0 <= t <= submit[i] for i, t in enumerate(prep)):
+            prep = None
+          intervals.setdefault((row['at_mono'], row['duration_s']), set()).add((capture, ready, submit, prep))
     for key, event in batch.items():
       prior = records.get(key)
       if prior and abs(prior[0] - event[0]) > .0002:
@@ -1161,10 +1164,13 @@ def print_timeline(info, first, last, elapsed):
       print(f'약 {max(0, stamp-value):.4f}~{stamp:.4f}초 · 패널 쓰기 간격 #{count} {value*1000:.1f}ms · {source}')
       stages = intervals.get((stamp, value))
       if not summary and stages and len(stages) == 1:
-        capture, ready, submit = next(iter(stages))
+        capture, ready, submit, prep = next(iter(stages))
         print(f'같은 두 프레임의 간격 · 캡처 {capture:.2f}ms · 인코더 출력 {ready:.2f}ms · 패널 쓰기 완료 {value*1000:.2f}ms')
         if submit is not None:
           print(f'FFmpeg 입력 호출 소요 {submit[0]:.2f} → {submit[1]:.2f}ms · 두 호출의 반환 간격 {submit[2]:.2f}ms')
+          if prep is not None:
+            print(f'입력 호출부터 YUV 준비까지 {prep[0]:.2f} → {prep[1]:.2f}ms · ' +
+                  f'준비부터 반환까지 {submit[0]-prep[0]:.2f} → {submit[1]-prep[1]:.2f}ms · 스케줄 대기 포함')
     else:
       wait = '' if value is None else f' · 대기 {value:.2f}ms'
       print(f'약 {stamp:.4f}초 · 인코더 만료 #{count}{wait} · {source}')

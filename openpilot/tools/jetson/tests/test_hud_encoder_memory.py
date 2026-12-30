@@ -383,6 +383,8 @@ def test_trial_matches_original_h264_and_decoded_frames(monkeypatch, width):
   assert run(True) == reference
   monkeypatch.delenv('LD_LIBRARY_PATH', raising=False)
   assert run(True, yuv=True) == reference
+  monkeypatch.setenv('NEXO_FE_HUD_PIPE_TRIAL', '1')
+  assert run(True, yuv=True) == reference
 
 
 @pytest.mark.parametrize('width', [462, 464])
@@ -555,6 +557,8 @@ def test_sliced_yuv_matches_ffmpeg_before_lossy_compression(width):
   try:
     assert len(reference) == width * 1920 * 3 // 2
     assert scaler.convert(rgba, len(rgba)) == reference
+    with pytest.raises(ValueError, match='buffer length'):
+      scaler.convert(rgba, len(rgba), bytearray(len(reference)))
     # Unaligned writable raylib-style slice and a read-only slice of an
     # oversized backing store. Neither may use the unadjusted base pointer.
     padded = bytearray(b'x' + rgba + b'y')
@@ -565,3 +569,71 @@ def test_sliced_yuv_matches_ffmpeg_before_lossy_compression(width):
     assert scaler.convert(rgba, len(rgba)) == reference
   finally:
     scaler.close()
+
+
+@pytest.mark.skipif(not hasattr(encoder.os, 'memfd_create'), reason='Linux anonymous pipe input')
+@pytest.mark.parametrize('fault', ['none', 'allocate', 'unsupported', 'short_read', 'closed', 'partial', 'zero', 'convert'])
+def test_pipe_trial_never_resubmits_a_partial_picture(monkeypatch, fault):
+  import errno
+  import os
+
+  monkeypatch.setenv('NEXO_FE_HUD_PIPE_TRIAL', '1')
+  pipe = _panel_pipeline(monkeypatch, {})
+  size = 462 * 1920 * 3 // 2
+  pixels = b'y' * size
+  written = bytearray()
+  opened = []
+  calls = []
+
+  def convert(data, n, out=None):
+    assert data == b'rgba' and n == 4
+    if out is None:
+      assert fault == 'allocate'
+      return memoryview(pixels)
+    if fault == 'convert':
+      raise ValueError('bad picture')
+    out[:] = pixels + b'g' * 128
+    return memoryview(out)[:-128]
+
+  def allocate(src, offset, capacity):
+    opened.append(src)
+    if fault == 'allocate':
+      raise OSError(errno.ENOSPC, 'full')
+    os.ftruncate(src, capacity)
+
+  def transfer(fd, src, offset, count):
+    calls.append(offset)
+    assert fd == 12 and offset == len(written) and count + offset == size
+    if fault in ('unsupported', 'short_read') or (fault == 'partial' and offset):
+      raise OSError(errno.EINVAL, 'unsupported')
+    if fault == 'closed':
+      raise BrokenPipeError(errno.EPIPE, 'closed')
+    if fault == 'zero':
+      return 0
+    part = os.pread(src, min(100001, count), offset)
+    written.extend(part)
+    return len(part)
+
+  def regular(self, fd, data, count):
+    assert not written and count == size and fd == 12 and fault in ('allocate', 'unsupported')
+    written.extend(data)
+
+  pipe._yuv = SimpleNamespace(convert=convert)
+  monkeypatch.setattr(type(pipe).__bases__[0], '_write_all', regular)
+  monkeypatch.setattr(os, 'sendfile', transfer)
+  monkeypatch.setattr(os, 'posix_fallocate', allocate)
+  if fault == 'short_read':
+    monkeypatch.setattr(os, 'pread', lambda *_: b'')
+  if fault in ('none', 'allocate', 'unsupported'):
+    pipe._write_all(12, b'rgba', 4)
+    assert written == pixels and pipe._pipe_trial == (fault == 'none')
+    assert (len(calls) > 1) == (fault == 'none')
+    assert pipe._yuv_ready > 0
+  else:
+    with pytest.raises(ValueError if fault == 'convert' else OSError):
+      pipe._write_all(12, b'rgba', 4)
+    assert len(written) == (100001 if fault == 'partial' else 0)
+  assert len(opened) == 1
+  with pytest.raises(OSError) as exc:
+    os.fstat(opened[0])
+  assert exc.value.errno == errno.EBADF

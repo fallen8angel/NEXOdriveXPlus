@@ -234,3 +234,23 @@ def test_panel_gap_uses_monotonic_nanosecond_boundary():
     trace.panel(now=.05)
     trace.panel(now=end_ns / 1e9)
     assert trace.snapshot(now=.3)['panel_gap_count'] == count
+
+
+def test_yuv_split_requires_two_ordered_conversion_marks(capsys):
+  from openpilot.tools.nexo_usb.fe_check import print_timeline
+  info = dict(gaps=(1, 5.), expired=(0, 5.), window=(9., 11.))
+  for old, new in [((10.013,), (10.115,)), ((), (10.115,)), ((10.021,), (10.115,)), ((10.013,), (10.109,))]:
+    trace = HudPipelineTrace()
+    trace.panel(now=10.04, marks=(10., 10.03, 10.01, 10.02, *old))
+    first = trace.snapshot(now=10.05)
+    trace.panel(now=10.2004, marks=(10.1, 10.19, 10.11, 10.18, *new))
+    last = trace.snapshot(now=10.23)
+    print_timeline(info, first, last, 2.)
+    output = capsys.readouterr().out
+    assert '두 호출의 반환 간격 160.00ms' in output
+    if old == (10.013,) and new == (10.115,):
+      assert 'YUV 준비까지 3.00 → 5.00ms · 준비부터 반환까지 7.00 → 65.00ms' in output
+      last['events'][-1]['yuv_ms'] = 70.01
+      print_timeline(info, first, last, 2.)
+      output = capsys.readouterr().out
+    assert 'YUV 준비' not in output

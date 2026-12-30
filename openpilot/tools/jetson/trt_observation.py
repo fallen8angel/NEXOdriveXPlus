@@ -292,15 +292,19 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           pending -= size
         device_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.free, fe_ranges=ranges)(cuda.malloc, size)
         if fe_spec is not None:
+          # TensorRT stores only the device address. Confirm it before
+          # pinning the matching host buffer, then recheck all seven at warmup.
+          registered = (self.context.get_tensor_address(name)
+                        if self.context.set_tensor_address(name, device_ptr) is True else None)
+          if (isinstance(registered, bool) or not isinstance(registered, (int, np.integer))
+              or int(registered) != device_ptr):
+            raise RuntimeError(f'failed to bind TensorRT tensor {name}')
           _reserve_fe_load(pending)
           pending -= size
         host_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.host_free, fe_ranges=ranges)(cuda.host_alloc, size)
         self.bindings[name] = vendor.Binding(name, shape, dtype, size, int(device_ptr), int(host_ptr),
           vendor._np_from_ptr(int(host_ptr), shape, dtype), self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT)
-        bound = self.context.set_tensor_address(name, int(device_ptr))
-        # The FE 10.3 API must acknowledge this binding before we allocate
-        # the next pair. Keep the existing non-FE adapter contract.
-        if bound is False or (fe_spec is not None and bound is not True):
+        if fe_spec is None and self.context.set_tensor_address(name, int(device_ptr)) is False:
           raise RuntimeError(f'failed to bind TensorRT tensor {name}')
       self.inputs = {n: b for n, b in self.bindings.items() if b.is_input}
       self.outputs = {n: b for n, b in self.bindings.items() if not b.is_input}

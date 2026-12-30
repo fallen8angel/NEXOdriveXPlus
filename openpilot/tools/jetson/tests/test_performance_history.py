@@ -165,3 +165,54 @@ def test_bad_fast_boot_reading_does_not_replace_real_crossing(tmp_path, monkeypa
       assert last['jetson_mono_s'] == stamp
   assert [p['jetson_mono_s'] for p in pair] == [31.5, 32.]
   assert window[1] is None and not history.boot_peaks(window, pair)
+
+
+@pytest.mark.parametrize('collection,write_delay,passive_delay,case,found', [
+  (.70, .06, 0., 'normal', True), (.75, .01, 0., 'normal', True),
+  (.751, .01, 0., 'normal', False), (.70, .06, .026, 'normal', False),
+  (.70, .06, 0., 'recovered', False), (.70, .06, 0., 'failed_write', True),
+])
+def test_boot_crossing_precedes_history_publication(monkeypatch, collection, write_delay, passive_delay, case, found):
+  # Full collection ends within 750 ms, but a slow history write can
+  # otherwise destroy the last opportunity for an adjacent passive pair.
+  now = [29.765]
+  reports, reads = [], []
+  monitor = history.PerformanceHistoryMonitor()
+  monitor.stop = SimpleNamespace(is_set=lambda: len(reports) >= 2, wait=lambda s: now.__setitem__(0, now[0]+s))
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: now[0], time=lambda: 1000.))
+  monkeypatch.setattr(manage, 'services', dict)
+  monkeypatch.setattr(manage, 'root_for', lambda _: None)
+  monkeypatch.setattr(history, 'service_counters', dict)
+  monkeypatch.setattr(history, 'boot_processes', dict)
+
+  def memory(fields):
+    reads.append(now[0])
+    if len(reads) == 2:
+      now[0] += passive_delay
+    return dict(MemAvailable_bytes=(6881 if len(reads) == 1 or case == 'recovered' else 6583) << 20, AnonPages_bytes=400 << 20)
+
+  def full(*args, **kwargs):
+    now[0] += collection
+    return dict(performance=dict(sample_monotonic=round(now[0], 3), memory=dict(memavailable_kb=6580*1024)))
+
+  def publish(_, value):
+    now[0] += write_delay
+    if not reports and case == 'failed_write':
+      reports.append(None)
+      raise OSError
+    reports.append(value)
+
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', memory)
+  monkeypatch.setattr(manage, 'performance_sample', full)
+  monkeypatch.setattr(history, 'atomic_json', publish)
+  monitor.run()
+  if case != 'failed_write':
+    assert reports[1]['boot_pair'] == reports[0]['boot_pair']
+  assert bool(reports[1]['boot_pair']) == found
+  assert len(reports[1]['samples']) == 2
+  assert reads[2] >= reads[1] + .5
+  if found:
+    before, after = reports[1]['boot_pair']
+    assert before['jetson_mono_s'] == 31.765 and after['jetson_mono_s'] == pytest.approx(31.765+collection)
+    assert after['memavailable_kb'] == 6583*1024
+    assert reports[1]['samples'][0]['memavailable_kb'] == 6580*1024

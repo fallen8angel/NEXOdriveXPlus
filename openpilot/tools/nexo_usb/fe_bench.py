@@ -22,7 +22,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
            'trt_conv_gelu_experiment', 'ssh_preflight', 'nexo_n16_trt_memory', 'nexo_n16_parser_memory',
            'nexo_n16_candidate_strong_precision')
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink', *(f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'a0c0a081dff1d64f77e5c6479f810d2bb1321e1a68557a03ed876a054849c7a5'
+PAYLOAD_SHA = '403505c648b94dc056025071b6ccb64b834de3e029644b3fae92280798a5d927'
 
 
 class Stop(RuntimeError):
@@ -848,7 +848,7 @@ def summarize(reply, run, *, paced=False):
           for key, title in (('ready_offset_ns', '입력 준비 후'), ('dispatch_offset_ns', '요청 시작'),
                              ('send_offset_ns', '로컬 요청 송신 후'), ('queue_start_offset_ns', '요청 대조 후 큐 처리 전'),
                              ('hash_start_offset_ns', '입력 지문 확인 전'),
-                             ('hash_offset_ns', '입력 지문 확인 후'), ('reset_offset_ns', 'GPU 버퍼 초기화 직전'),
+                             ('hash_offset_ns', '입력 지문 검사 시점'), ('reset_offset_ns', 'GPU 버퍼 초기화 직전'),
                              ('launch_offset_ns', '엔진 호출 직전'),
                              ('finished_offset_ns', '추론과 역전송 검사 후'), ('returned_offset_ns', '응답 확인 후'),
                              ('end_offset_ns', '출력 비교 후')):

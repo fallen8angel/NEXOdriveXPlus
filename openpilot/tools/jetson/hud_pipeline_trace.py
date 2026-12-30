@@ -119,7 +119,7 @@ class HudPipelineTrace:
 
   def panel(self, *, now=None, mode=None, reason=None, marks=None):
     now = time.monotonic() if now is None else now
-    if not (isinstance(marks, tuple) and len(marks) in (2, 4) and all(type(t) in (int, float) for t in marks)
+    if not (isinstance(marks, tuple) and len(marks) in (2, 4, 5) and all(type(t) in (int, float) for t in marks)
             and 0 <= marks[0] <= marks[1] <= now):
       marks = None
     with self._lock:
@@ -144,10 +144,13 @@ class HudPipelineTrace:
               # Submission covers the caller's time inside submit_rgba.
               # Do not attribute scheduler delays to the codec or to USB.
               previous = self._panel_marks
-              if (len(previous) == len(marks) == 4 and previous[0] <= previous[2] <= previous[3] <= previous[1]
+              if (min(len(previous), len(marks)) >= 4 and previous[0] <= previous[2] <= previous[3] <= previous[1]
                   and marks[0] <= marks[2] <= marks[3] <= marks[1] and previous[3] <= marks[2] and previous[3] < marks[3]):
                 stages.update(previous_submit_ms=(previous[3] - previous[2]) * 1000,
                               submit_ms=(marks[3] - marks[2]) * 1000, submit_gap_ms=(marks[3] - previous[3]) * 1000)
+                if (len(previous) == len(marks) == 5 and previous[2] <= previous[4] <= previous[3]
+                    and marks[2] <= marks[4] <= marks[3]):
+                  stages.update(previous_yuv_ms=(previous[4] - previous[2]) * 1000, yuv_ms=(marks[4] - marks[2]) * 1000)
           self._event(now, 'panel_write_gap', duration_s=gap, mode=mode, **stages)
       if mode is not None and (mode, reason) != self._panel_mode:
         self._panel_mode = (mode, reason)
