@@ -1093,7 +1093,7 @@ def trim_after_assets(open_renderer, rl=None):
       if 'imports' in _STARTUP:
         _startup_point('ready')
         _STARTUP.update(pid=os.getpid(), **{k: v for k, v in RENDER_TIMING.items()
-                         if k in ('start_font', 'start_assets', 'start_font_rows', 'start_font_r8', 'start_font_copy_ms')})
+                         if k in ('start_font', 'start_assets', 'start_font_rows', 'start_font_r8', 'start_font_copy_ms', 'native_panel_heap')})
       if RENDER_TIMING.get('renderer_heap_trial'):
         from openpilot.tools.jetson.hud_encoder import renderer_heap_trial
         RENDER_TIMING['renderer_frame_heap_trial'] = renderer_heap_trial(rendering=True)
@@ -1180,6 +1180,9 @@ def _main():
       if child and pinned and os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') == '1':
         from openpilot.tools.jetson.hud_encoder import renderer_heap_trial
         RENDER_TIMING['renderer_heap_trial'] = renderer_heap_trial()
+      elif child and pinned and callable(getattr(rl, 'init_window', None)):
+        from openpilot.tools.jetson.hud_encoder import native_panel_heap
+        RENDER_TIMING['native_panel_heap'] = native_panel_heap()
       if pinned and hasattr(rl, 'rl') and callable(getattr(cls, '_get_portrait_upload_target', None)):
         cls._get_portrait_upload_target = portrait_target(cls._get_portrait_upload_target, rl)
       cls.open = trim_after_assets(cls.open, rl if pinned and callable(getattr(rl, 'init_window', None)) else None)

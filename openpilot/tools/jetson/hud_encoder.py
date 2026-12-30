@@ -8,6 +8,7 @@ import struct
 import threading
 import time
 
+from openpilot.tools.jetson.display_owner import bound_panel_heap
 from openpilot.tools.jetson.hud_pipeline_trace import HUD_TRACE
 from openpilot.tools.jetson.snapshot import HUD_INPUT_LEASE_S
 
@@ -17,32 +18,24 @@ _compact_warnings = False
 
 
 def renderer_heap_trial(*, rendering=False):
-  """Only the dedicated, opt-in FE renderer may tune its own glibc heap."""
+  """The experimental renderer uses distinct startup and frame thresholds."""
   global _compact_warnings
   if rendering and not _compact_warnings:
     return False  # The startup trial did not run or could not change the allocator.
-  if (os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') != '1' or os.environ.get('NEXO_PANEL_OWNER') != '1'
-      or 'LD_PRELOAD' in os.environ or 'GLIBC_TUNABLES' in os.environ
-      or any(name.startswith('MALLOC_') for name in os.environ)):
+  if os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') != '1':
     return False
-  try:
-    import ctypes
-    if not (os.confstr('CS_GNU_LIBC_VERSION') or '').startswith('glibc '):
-      return False
-    # Large font loads can raise glibc's adaptive threshold above a full
-    # RGBA frame. Set the threshold before opening GL. Never export it to
-    # the parent, FFmpeg or Jetlink. The child exits with its allocator.
-    tune = ctypes.CDLL('libc.so.6').mallopt
-    tune.argtypes = [ctypes.c_int, ctypes.c_int]
-    tune.restype = ctypes.c_int
-    # Release smaller, short-lived asset buffers during initialization only.
-    # Keep the previous 32 KiB cutoff for recurrent frame allocations.
-    if tune(-3, (32 if rendering else 8) << 10) != 1:  # M_MMAP_THRESHOLD
-      return False
-    _compact_warnings = True
-    return True
-  except (AttributeError, OSError, TypeError, ValueError):
+  # Release smaller, short-lived buffers only during experimental startup.
+  if not bound_panel_heap((32 if rendering else 8) << 10):
     return False
+  _compact_warnings = True
+  return True
+
+
+def native_panel_heap():
+  # Dedicated native child only. Respect explicit trial and opt-out settings.
+  if 'NEXO_FE_HUD_RENDERER_TRIAL' in os.environ:
+    return False
+  return bound_panel_heap(256 << 10)
 
 
 class PictureExpired(Exception):

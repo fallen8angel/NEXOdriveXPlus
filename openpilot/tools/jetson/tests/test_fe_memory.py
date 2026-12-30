@@ -117,6 +117,7 @@ def test_partial_load_guard_is_not_lost_on_constructor_failure(capsys):
 def test_terminal_rechecks_reserve(fault, capsys):
   report = dict(study.verdict(proof()), phase='complete', driving_approved=False, production_cache_published=False,
                 model_verified=True, display_only=True, reverse_offroad=True, missing=[], ram_mib=6656, required_mib=6656,
+                entry_ram_stage='pre_fork', entry_ram_kib=6656 << 10,
                 memory_samples=3, stable_samples=3, entry_min_mib=6656, entry_available_bytes=[6656 << 20]*3,
                 min_ram_mib=2048, build_min_mib=2048, free_mib=4096, required_free_mib=4096)
   if fault == 'none':
@@ -176,6 +177,8 @@ def test_terminal_rechecks_reserve(fault, capsys):
 
 
 @pytest.mark.parametrize('key,value', [
+  ('entry_ram_stage', None), ('entry_ram_stage', 'sample_3'), ('entry_ram_kib', True), ('entry_ram_kib', None),
+  ('entry_ram_kib', (6656 << 10) - 1), ('entry_ram_kib', (7000 << 10) - 1), ('entry_ram_kib', 17 << 20),
   ('entry_min_mib', None), ('entry_min_mib', 6657), ('stable_samples', True), ('memory_samples', 4),
   ('entry_available_bytes', []), ('entry_available_bytes', [6656 << 20, (6656 << 20) - 1, 6656 << 20]),
   ('entry_available_bytes', [6656 << 20, True, 6656 << 20]), ('entry_available_bytes', [6656 << 20, 17 << 30, 6656 << 20]),
@@ -190,6 +193,22 @@ def test_terminal_rechecks_consecutive_headroom(key, value, capsys):
   with pytest.raises(fe_bench.Stop, match='연속'):
     fe_bench.summarize(report, True, paced=True)
   assert '시험 통과' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('stage', ['sample_1', 'sample_2', 'sample_3', 'pre_fork'])
+def test_terminal_shows_exact_entry_deficit_and_missing_read(stage, capsys):
+  reply = dict(reason='RAM_RESERVE', required_mib=6656, entry_ram_stage=stage, ram_mib=6535,
+               entry_ram_kib=(6536 << 10) - 1)
+  with pytest.raises(fe_bench.Stop, match='RAM_RESERVE'):
+    fe_bench.summarize(reply, True)
+  text = capsys.readouterr().out
+  assert '122881 KiB' in text and '최소 121 MiB' in text
+  assert ('독립' if stage == 'pre_fork' else f'연속 표본 {stage[-1]}') in text
+  del reply['entry_ram_kib'], reply['ram_mib']
+  with pytest.raises(fe_bench.Stop, match='RAM_RESERVE'):
+    fe_bench.summarize(reply, True)
+  text = capsys.readouterr().out
+  assert '가용 RAM 미확인' in text and '최소' not in text
 
 
 def test_bad_build_sample_is_not_erased_by_recovery(monkeypatch):

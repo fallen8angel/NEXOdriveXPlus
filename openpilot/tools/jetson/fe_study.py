@@ -487,7 +487,7 @@ class _GpuHistory:
                 clock_max_mhz=max(clocks, default=None), load_max_pct=max(loads, default=None))
 
 
-def supervise(root, release, config, cache, lock, supervisor, *, paced=False, sidecar=False):
+def supervise(root, release, config, cache, lock, supervisor, report=None, *, paced=False, sidecar=False):
   from openpilot.tools.jetson.engine_experiments import fe_host_memory
   # Same fork-before-refresh ordering as the existing level5 watchdog.
   require(len(os.listdir('/proc/self/task')) == 1 and 'tensorrt' not in sys.modules, 'SUPERVISOR_NOT_CLEAN')
@@ -520,24 +520,33 @@ def supervise(root, release, config, cache, lock, supervisor, *, paced=False, si
   def disk():
     return shutil.disk_usage(cache).free >= (supervisor.DISK_MIN if child.pid is None else supervisor.DISK_FLOOR)
   entry_samples = []
-  def read_ram():
+  def read_ram(stage=None):
     # One strict /proc/meminfo parser for admission, pre-fork and runtime.
     # A duplicate or an unknown unit cannot be used as evidence of reserve.
+    if stage is not None and report is not None:
+      # Never show the older preflight value if this read fails.
+      report['entry_ram_stage'] = stage
+      report.pop('ram_mib', None)
+      report.pop('entry_ram_kib', None)
     sample = fe_host_memory()
     require(sample, 'RAM_RESERVE')
+    if stage is not None and report is not None:
+      value = sample['MemAvailable_bytes']
+      report.update(ram_mib=value >> 20, entry_ram_kib=value >> 10)
     return sample
   def read_entry():
     # Never retry in run mode. Admission is a fresh window under this
     # lock, not the high-water mark of an earlier parked inspection.
-    sample = read_ram()
+    sample = read_ram(f'sample_{len(entry_samples)+1}')
     require(sample['MemAvailable_bytes'] >= supervisor.START_MIN, 'RAM_RESERVE')
     entry_samples.append(sample['MemAvailable_bytes'])
     return sample
   def monitored_available():
-    value = read_ram()['MemAvailable_bytes']
+    value = read_ram('pre_fork' if child.pid is None else None)['MemAvailable_bytes']
     if child.pid is None:
       # A slow final read must not allow a fork with an expired Offroad check.
       require(disk() and check(), 'WATCHDOG_LOST')
+      require(value >= supervisor.START_MIN, 'RAM_RESERVE')
     return value
   with tempfile.TemporaryDirectory(prefix='nexo-fe-private-', dir=cache) as scratch:
     stage = Path(scratch)
@@ -860,7 +869,8 @@ def study(root, run, report, *, wait_memory=False, paced=False):
   require((type(paced) is bool or paced == 'continuous') and (not paced or run is True), 'BENCH_ONLY')
   require(not (run and wait_memory), 'INSPECTION_ONLY')
   supervisor, release, config, cache, missing = _environment(root, report)
-  if run or wait_memory:
+  sidecar = missing == ['onnxruntime']
+  if (run or wait_memory) and not sidecar:
     report['entry_heap'] = fe_gelu.release_unused()
   report.update(missing=missing, ram_mib=supervisor.available() >> 20, required_mib=supervisor.START_MIN >> 20,
                 free_mib=shutil.disk_usage(cache).free >> 20, required_free_mib=supervisor.DISK_MIN >> 20)
@@ -869,9 +879,11 @@ def study(root, run, report, *, wait_memory=False, paced=False):
   report.update(phase='resource_check', reverse_offroad=True)
   if not run:
     report['host_boot'] = host_boot()
-  sidecar = missing == ['onnxruntime']
   if sidecar:
     require(verify_ort(cache, lambda: still_current(root, release, config), report), 'ORT_VALIDATION_FILES')
+    # Return the verifier's unused heap before refreshing the Offroad guard.
+    if run or wait_memory:
+      report['entry_heap'] = fe_gelu.release_unused()
     require(reverse(port) == port, 'OFFROAD_DENIED')
     report.update(missing=[], default_ort_missing=True, ram_mib=supervisor.available() >> 20,
                   free_mib=shutil.disk_usage(cache).free >> 20)
@@ -900,7 +912,7 @@ def study(root, run, report, *, wait_memory=False, paced=False):
       report.update(phase='preflight_only', lock_present=True)
       return
     report['phase'] = 'synthetic'
-    result = supervise(root, release, config, cache, lock, supervisor, paced=paced, sidecar=sidecar)
+    result = supervise(root, release, config, cache, lock, supervisor, report, paced=paced, sidecar=sidecar)
     require(still_current(root, release, config, lock), 'FINAL_GUARD')
     report.update(result, phase='complete')
 

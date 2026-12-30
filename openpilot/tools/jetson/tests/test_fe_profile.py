@@ -299,6 +299,7 @@ def paced_reply(*, remaining_ns=500_000_000_000, **changes):
   row['inference_checkpoints']['paced'] = 3 << 30
   return dict(fe_study.verdict(result, paced=True), phase='complete', driving_approved=False,
               production_cache_published=False, model_verified=True, display_only=True, reverse_offroad=True,
+              entry_ram_stage='pre_fork', entry_ram_kib=7000 << 10,
               memory_samples=3, stable_samples=3, entry_min_mib=6656, entry_available_bytes=[6656 << 20]*3,
               missing=[], min_ram_mib=3000, ram_mib=7000, required_mib=6656, free_mib=5000, required_free_mib=4096)
 

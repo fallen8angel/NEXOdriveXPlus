@@ -8,6 +8,26 @@ import time
 DIRECTORY = Path('/run/carrot-jetlink-display')
 
 
+def bound_panel_heap(threshold):
+  # Only called in the dedicated boot process or renderer child before drawing.
+  if (os.environ.get('NEXO_PANEL_OWNER') != '1'
+      or 'LD_PRELOAD' in os.environ or 'GLIBC_TUNABLES' in os.environ
+      or any(name.startswith('MALLOC_') for name in os.environ)):
+    return False
+  try:
+    import ctypes
+    if not (os.confstr('CS_GNU_LIBC_VERSION') or '').startswith('glibc '):
+      return False
+    # Large font and image loads can raise glibc's adaptive threshold
+    # above a full panel buffer. Never export this process setting.
+    tune = ctypes.CDLL('libc.so.6').mallopt
+    tune.argtypes = [ctypes.c_int, ctypes.c_int]
+    tune.restype = ctypes.c_int
+    return tune(-3, threshold) == 1  # M_MMAP_THRESHOLD
+  except (AttributeError, OSError, TypeError, ValueError):
+    return False
+
+
 def identity():
   stat = Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split()
   return {'pid': os.getpid(), 'start': stat[19],

@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'ecc97abda7810648154ad8decb9a178642b6e4a84d3b8038a81b5610c2f3e150'
+PAYLOAD_SHA = '1715bafa1c70120821ffac17724d351d95df1227ede3d1b37990b2f108e40681'
 
 
 class Stop(RuntimeError):
@@ -112,6 +112,7 @@ def bootstrap(expected, run, wait_memory, paced=False, *, parked=False, resource
         tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='nexo-fe-', dir='/dev/shm'))
         archive = Path(tmp)/'study.zip'
         archive.write_bytes(data)
+      del data  # Only the verified archive is needed during admission and fork.
       os.environ.update(OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
       sys.path.insert(0, str(release))
       import openpilot.tools.jetson as package
@@ -743,6 +744,18 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
   phase = label(reply.get('phase'))
   print('Jetson 검사 단계', phase, '· 보호 저장소 및 FE 모델 일치', reply.get('model_verified') is True,
         '· 표시 전용', reply.get('display_only') is True, '· 역방향 Offroad 확인', reply.get('reverse_offroad') is True)
+  stage = label(reply.get('entry_ram_stage'))
+  available = reply.get('entry_ram_kib')
+  minimum = reply.get('required_mib')
+  entry_ok = (type(available) is int and 0 <= available <= 16 << 20 and type(minimum) is int and 6656 <= minimum <= 16384
+              and type(reply.get('ram_mib')) is int and reply['ram_mib'] == available >> 10)
+  if run and 'entry_ram_stage' in reply:
+    names = {'sample_1': '연속 표본 1', 'sample_2': '연속 표본 2', 'sample_3': '연속 표본 3', 'pre_fork': '자식 실행 직전 독립 표본'}
+    if entry_ok and stage in names:
+      deficit = max(0, (minimum << 10) - available)
+      print(names[stage], '· 가용 RAM', available, 'KiB · 부족', deficit, 'KiB · 추가 필요량 최소', (deficit + 1023) // 1024, 'MiB')
+    else:
+      print(names.get(stage, '시작 표본'), '· 가용 RAM 미확인')
   for name, key, limit in (('사용 가능 RAM', 'ram_mib', 'required_mib'), ('DATA 여유', 'free_mib', 'required_free_mib')):
     if type(reply.get(key)) is int and type(reply.get(limit)) is int:
       print(name, reply[key], 'MiB · 필요', reply[limit], 'MiB')
@@ -775,7 +788,8 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
   if run:
     if 'reason' not in reply:
       entry = reply.get('entry_available_bytes')
-      if not (isinstance(entry, list) and len(entry) == 3
+      if not (entry_ok and stage == 'pre_fork' and available >= minimum << 10
+              and isinstance(entry, list) and len(entry) == 3
               and all(type(reply.get(k)) is int for k in ('required_mib', 'memory_samples', 'stable_samples', 'entry_min_mib'))
               and 6656 <= reply['required_mib'] <= 16384
               and reply['memory_samples'] == reply['stable_samples'] == len(entry)

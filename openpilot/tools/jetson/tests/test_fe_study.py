@@ -393,7 +393,32 @@ def test_incomplete_response_or_run_flag_is_not_a_pass(capsys):
   assert 'secret' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('fault', ['none', 'middle', 'last', 'malformed', 'stale', 'disk', 'lost', 'deadline', 'slow_final', 'units',
+def test_entry_failure_replaces_earlier_sidecar_measurement(tmp_path, monkeypatch, capsys):
+  events = []
+  def environment(*_):
+    return supervisor, tmp_path, b'{}', tmp_path, ['onnxruntime']
+  monkeypatch.setattr(study, '_environment', environment)
+  monkeypatch.setattr(study, 'reverse', lambda *_: events.append('offroad') or 22)
+  monkeypatch.setattr(study, 'verify_ort', lambda *_: events.append('ort') or True)
+  monkeypatch.setattr(study.fe_gelu, 'release_unused', lambda: events.append('trim') or {})
+  monkeypatch.setattr(supervisor, 'available', lambda: 7100 << 20)
+  monkeypatch.setattr(study, 'still_current', lambda *_: True)
+  monkeypatch.setattr(study, 'shutil', SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=supervisor.DISK_MIN)))
+  monkeypatch.setattr(study, 'os', SimpleNamespace(listdir=lambda _: ['1'], getpid=os.getpid, **{k: getattr(os, k) for k in
+                      ('path', 'fstat', 'open', 'O_NOFOLLOW', 'O_NONBLOCK', 'O_CREAT')}))
+  monkeypatch.setattr(study, 'sys', SimpleNamespace(modules={}))
+  monkeypatch.setattr(study, 'multiprocessing', SimpleNamespace(get_context=lambda _: SimpleNamespace(Process=lambda **_: SimpleNamespace(pid=None))))
+  monkeypatch.setattr('openpilot.tools.jetson.engine_experiments._host_memory',
+                      lambda: dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=(6536 << 20) - 4096))
+  study.main(True)
+  report = json.loads(capsys.readouterr().out)
+  assert report['reason'] == 'RAM_RESERVE' and report['synthetic_passed'] is False
+  assert report['ram_mib'] == 6535 and report['entry_ram_kib'] == (6536 << 10) - 4
+  assert report['entry_ram_stage'] == 'sample_1'
+  assert events == ['offroad', 'ort', 'trim', 'offroad', 'offroad']
+
+
+@pytest.mark.parametrize('fault', ['none', 'first', 'middle', 'last', 'pre_fork_low', 'malformed', 'stale', 'disk', 'lost', 'deadline', 'slow_final', 'units',
                                    'pre_fork_units', 'pre_fork_duplicate', 'running_units', 'running_duplicate'])
 def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fault):
   # The existing supervisor accepts >=2 GiB after fork. A transient dip
@@ -402,8 +427,10 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
   def read():
     i = len(samples)
     value = supervisor.START_MIN
-    if (fault, i) in (('middle', 1), ('last', 2)):
+    if (fault, i) in (('first', 0), ('middle', 1), ('last', 2), ('pre_fork_low', 3)):
       value -= 1024
+    if fault == 'none' and i == 3:
+      value += 1031 << 10
     if fault == 'malformed' and i == 1:
       value = True
     samples.append((now[0], value))
@@ -448,7 +475,8 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
     monkeypatch.setattr(Path, 'read_text', bad_units)
   else:
     monkeypatch.setattr('openpilot.tools.jetson.engine_experiments._host_memory', read)
-  args = (tmp_path, tmp_path, b'{}', tmp_path, None, supervisor)
+  report = {'ram_mib': 7100}
+  args = (tmp_path, tmp_path, b'{}', tmp_path, None, supervisor, report)
   if fault == 'none':
     result = study.supervise(*args)
     assert starts == [4] and result['synthetic_passed']
@@ -456,6 +484,7 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
     assert result['entry_min_mib'] == 6656 and result['entry_available_bytes'] == [6656 << 20]*3
     assert result['watchdog_elapsed_ns'] == 400_000_000
     assert samples[:3] == [(i * .2, 6656 << 20) for i in range(3)]
+    assert report == dict(entry_ram_stage='pre_fork', ram_mib=6657, entry_ram_kib=(6656 << 10) + 1031)
   else:
     reason = dict(stale='blocked_offroad_guard', disk='blocked_disk_reserve', lost='blocked_installation_changed',
                   slow_final='WATCHDOG_LOST', deadline='watchdog')
@@ -463,6 +492,13 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
       study.supervise(*args)
     assert starts == ([4] if corrupt_read == 5 else [])
     assert len(samples) == dict(slow_final=4, last=3, middle=2, malformed=2).get(fault, corrupt_read)
+    if fault in ('first', 'middle', 'last', 'pre_fork_low', 'units', 'malformed', 'pre_fork_units', 'pre_fork_duplicate'):
+      index = len(samples)
+      assert report['entry_ram_stage'] == ('pre_fork' if index == 4 else f'sample_{index}')
+      if fault in ('first', 'middle', 'last', 'pre_fork_low'):
+        assert report['entry_ram_kib'] == (6656 << 10) - 1 and report['ram_mib'] == 6655
+      else:
+        assert 'ram_mib' not in report and 'entry_ram_kib' not in report
   assert not list(tmp_path.iterdir())
 
 

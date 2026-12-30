@@ -6,7 +6,7 @@ import signal
 import sys
 import time
 
-from openpilot.tools.jetson.display_owner import hud_requested, panel_owner
+from openpilot.tools.jetson.display_owner import bound_panel_heap, hud_requested, panel_owner
 from openpilot.tools.jetson.snapshot import read_snapshot
 from openpilot.tools.jetson.state import RUNTIME, atomic_json, read_fresh
 
@@ -102,6 +102,9 @@ def main():
   def stop(*_):
     raise SystemExit(0)  # Run vendor finally: close USB before unlocking.
   signal.signal(signal.SIGTERM, stop)
+  # Keep the large landscape and portrait surfaces off the retained
+  # heap during Offroad display. Never tune the preflight interpreter.
+  bound_panel_heap(1 << 20)
   vendor.main()
 
 

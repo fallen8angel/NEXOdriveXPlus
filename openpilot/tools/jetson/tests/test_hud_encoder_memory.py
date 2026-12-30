@@ -286,7 +286,7 @@ def test_panel_bounds_only_encoder_heap(monkeypatch, width):
 ])
 def test_panel_respects_existing_allocator_and_other_pipelines(monkeypatch, change):
   ffmpeg = change.get('ffmpeg', '/usr/bin/ffmpeg')
-  pipeline = _panel_pipeline(monkeypatch, {}, **{k: v for k, v in change.items() if k != 'ffmpeg'})
+  pipeline = _panel_pipeline(monkeypatch, dict(native_panel_heap=True), **{k: v for k, v in change.items() if k != 'ffmpeg'})
   cmd = pipeline._ffmpeg_command(ffmpeg, 'libx264', 'avi')
   assert cmd[0] == ffmpeg and '-probesize' not in cmd
 
@@ -405,8 +405,20 @@ def test_trial_keeps_portrait_warning_bits_and_reuses_tiles(monkeypatch, width, 
   assert encoder.waiting_frame(*size, True, True, offline=offline) == original[1]
 
 
+@pytest.mark.parametrize('success', [False, True])
+def test_boot_heap_only_at_main_not_on_import_or_per_frame(monkeypatch, success):
+  from openpilot.tools.jetson import boot_display
+  events = []
+  monkeypatch.setattr(boot_display.signal, 'signal', lambda *args: None)
+  monkeypatch.setattr(boot_display, 'prepare', lambda: SimpleNamespace(main=lambda: events.append('draw')))
+  monkeypatch.setattr(boot_display, 'bound_panel_heap', lambda size: events.append(size) or success)
+  boot_display.main()
+  assert events == [1 << 20, 'draw']
+
+
 @pytest.mark.parametrize('mode', ['unset', 'owner', 'libc', 'override', 'loader', 'tunables', 'missing', 'failed', 'ok'])
-def test_renderer_allocation_trial_is_process_local(monkeypatch, mode):
+@pytest.mark.parametrize('native', [False, True])
+def test_renderer_allocation_policy_is_process_local(monkeypatch, mode, native):
   import ctypes
   calls = []
   monkeypatch.setattr(encoder, '_compact_warnings', False)
@@ -414,7 +426,10 @@ def test_renderer_allocation_trial_is_process_local(monkeypatch, mode):
     if key in ('LD_PRELOAD', 'GLIBC_TUNABLES', 'NEXO_FE_HUD_RENDERER_TRIAL') or key.startswith('MALLOC_'):
       monkeypatch.delenv(key)
   monkeypatch.setenv('NEXO_PANEL_OWNER', '0' if mode == 'owner' else '1')
-  if mode != 'unset':
+  if native:
+    if mode == 'unset':
+      monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '0')
+  elif mode != 'unset':
     monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '1')
   for name, var in [('override', 'MALLOC_ARENA_MAX'), ('loader', 'LD_PRELOAD'), ('tunables', 'GLIBC_TUNABLES')]:
     if name == mode:
@@ -427,6 +442,11 @@ def test_renderer_allocation_trial_is_process_local(monkeypatch, mode):
   monkeypatch.setattr(encoder.os, 'confstr', lambda _: 'musl' if mode == 'libc' else 'glibc 2.35')
   monkeypatch.setattr(ctypes, 'CDLL', lambda _: SimpleNamespace() if mode == 'missing' else SimpleNamespace(mallopt=tune))
   env = dict(encoder.os.environ)
+  if native:
+    assert encoder.native_panel_heap() is (mode == 'ok')
+    assert calls == ([(-3, 262144)] if mode in ('ok', 'failed') else [])
+    assert not encoder._compact_warnings and dict(encoder.os.environ) == env
+    return
   assert encoder.renderer_heap_trial() is (mode == 'ok')
   assert encoder._compact_warnings is (mode == 'ok')
   assert calls == ([(-3, 8192)] if mode in ('ok', 'failed') else [])
