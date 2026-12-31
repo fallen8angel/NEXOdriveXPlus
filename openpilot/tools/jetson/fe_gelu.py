@@ -1091,10 +1091,12 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
 
 PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
+_REQUEST_PARTIAL = {'send_copy_offset_ns': 'send_offset_ns',
+                    'img_cast_offset_ns': 'img_queue_offset_ns', 'big_img_cast_offset_ns': 'big_img_queue_offset_ns'}
 _REQUEST_TIMES = ('send_start_offset_ns', 'send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
-                       *_REQUEST_TIMES, 'request_thread_ns', 'hash_thread_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
+                       *_REQUEST_TIMES, 'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                        'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'hash_offset_ns',
                        'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted',
                        'launch_offset_ns', 'engine_done_offset_ns', 'readback_start_offset_ns',
@@ -1331,9 +1333,9 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       stamp = tick()
       keys = _REQUEST_TIMES
       index = len(request_times)
-      # A partial conversion cannot stand in for a completed queue step.
-      partial = key in ('img_cast_offset_ns', 'big_img_cast_offset_ns')
-      expected = key.replace('_cast_', '_queue_') if partial else key
+      # Partial copies and casts never count as a completed step.
+      expected = _REQUEST_PARTIAL.get(key, key)
+      partial = expected != key
       if index >= len(keys) or expected != keys[index]:
         raise ValueError('Unexpected FE Jetlink request timing')
       in_time = last_request <= stamp < deadline

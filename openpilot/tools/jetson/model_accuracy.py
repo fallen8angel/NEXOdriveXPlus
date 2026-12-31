@@ -11,6 +11,10 @@ POLICY = {'id': 'nexo-gelu-observation-v1', 'atol': .005, 'rtol': .005,
 SLICES = {'outputs': (0, 2576), 'lead': (917, 1061), 'lead_prob': (1061, 1064),
           'hidden_state': (1064, 1576), 'plan': (1576, 2566)}
 CASES = 8
+_FP16_IMAGE_BLOCK = 16384
+_IMAGE_LEVELS = 256
+# int64 draws and the FP16 lookup table coexist with the output image.
+FP16_IMAGE_SCRATCH_BYTES = 8 * _FP16_IMAGE_BLOCK + 2 * _IMAGE_LEVELS
 
 
 class CPUReference:
@@ -70,14 +74,14 @@ def random_image(rng, shape, dtype):
   # FE warmup uses the Jetlink queues.py lookup pattern. Keep the same
   # int64 draws, bounded to 128 KiB, and an independent table as in the
   # FE reference digest. The original UINT8 stimulus stays unchanged.
-  table = np.arange(256, dtype=np.float16) if values.dtype == np.float16 else None
-  block = 16384 if table is not None else 65536
+  table = np.arange(_IMAGE_LEVELS, dtype=np.float16) if values.dtype == np.float16 else None
+  block = _FP16_IMAGE_BLOCK if table is not None else 65536
   for start in range(0, flat.size, block):
     part = flat[start:start+block]
     if table is None:
-      part[:] = rng.integers(0, 256, part.size)
+      part[:] = rng.integers(0, _IMAGE_LEVELS, part.size)
     else:
-      np.take(table, rng.integers(0, 256, part.size), out=part, mode='clip')
+      np.take(table, rng.integers(0, _IMAGE_LEVELS, part.size), out=part, mode='clip')
   return values
 
 

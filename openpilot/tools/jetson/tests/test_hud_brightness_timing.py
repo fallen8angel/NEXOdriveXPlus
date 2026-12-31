@@ -619,7 +619,8 @@ def test_reused_neutral_cannot_report_expired_submission_as_sent(stream):
 
 
 @pytest.mark.parametrize(('recovered', 'late', 'preempted'), [
-  (True, False, False), (False, False, False), (False, True, False), (False, False, True),
+  (True, None, False), (False, None, False), (False, 'post_render', False), (False, None, True),
+  (False, 'scene', False),
 ])
 @pytest.mark.parametrize('stream', [True, False], indirect=True, ids=['native', 'trial'])
 def test_snapshot_retries_share_the_active_panel_tick(stream, monkeypatch, tmp_path, recovered, late, preempted):
@@ -645,6 +646,12 @@ def test_snapshot_retries_share_the_active_panel_tick(stream, monkeypatch, tmp_p
   # The first miss recovers after one poll. The render can hit a second miss.
   phase = [0]
   def read(**kwargs):
+    if late == 'scene':
+      # The scene read already missed after the cutoff. Forcing another
+      # read would queue behind the next snapshot validation.
+      if 'refresh_after' in kwargs:
+        stream.clock[0] += .020
+      return None
     if phase[0] == 0 and stream.clock[0] >= previous + .079:
       phase[0] = 1
       return scene
@@ -973,3 +980,36 @@ def test_failed_neutral_keeps_expiry_without_false_write(stream, monkeypatch, fa
   assert report['encoder_expired_count'] == 1
   assert report['completed_writes'] == report['encoder_sent_count'] == 0
   assert 'pending_encoder_expiry' not in hud.RENDER_TIMING
+
+
+def test_steady_vehicle_trace_wait_overlaps_encoding(stream, monkeypatch, tmp_path):
+  from contextlib import nullcontext
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  scene = {'session': 's', 'params': {'IsOnroad': 'MQ=='}}
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: scene)
+  render = hud.guarded_capture(lambda: nullcontext((b'vehicle', 80, 32)))
+  record = stream.trace.input
+  samples = []
+
+  def delayed(*args, **kwargs):
+    samples.append(kwargs['now'])
+    if len(samples) == 2:
+      stream.clock[0] += .060  # Previous writer holds the diagnostic lock.
+    record(*args, **kwargs)
+
+  monkeypatch.setattr(stream.trace, 'input', delayed)
+  for tick in (10., 10.1, 10.2):
+    stream.clock[0] = tick
+    scene['updated'] = tick - .42
+    with render() as frame:
+      stream.pipe.submit_rgba(*frame)
+      ready = stream.clock[0] + .032
+    # Neither the reader nor FFmpeg can complete before its respective wait.
+    stream.clock[0] = max(stream.clock[0], ready)
+    stream.pipe._hud_access_unit(b'vehicle')
+  report = stream.trace.snapshot()
+  ends = [at for cmd, _, at in stream.writes if cmd == 121][1::2]
+  assert [b - a for a, b in zip(ends, ends[1:], strict=False)] == pytest.approx([.128, .072])
+  assert samples == [10., 10.1, 10.2]
+  assert report['vehicle_writes'] == 3 and report['panel_gap_count'] == stream.pipe.hud_expired_frames == 0
+  assert [e['kind'] for e in report['events']].count('input_mode') == 1

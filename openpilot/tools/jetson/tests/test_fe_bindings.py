@@ -58,6 +58,7 @@ def fe_engine():
   'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
   'startup_graph_skipped_byte', 'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
   'startup_graph_swap', 'startup_graph_after', 'startup_raw_overwrite', 'startup_graph_overwrite',
+  'feed_entry', 'feed_second', 'feed_unknown', 'feed_precision', 'feed_partial_model',
   'preload_low', 'preload_low_after', 'postload_low', 'postload_units', 'postload_duplicate', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered', 'load_total',
   'startup_raw_device_input_bit', 'startup_graph_missing_h2d', 'repeat_missing_d2h', 'repeat_final_missing_h2d',
@@ -136,6 +137,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     for key in ('big_img', 'img'):
       host = items[key].host
       np.testing.assert_array_equal(host, rng.integers(0, 256, host.shape).astype(host.dtype))
+    for key in ('action_t', 'desire_pulse', 'features_buffer', 'traffic_convention'):
+      assert items[key].host.tobytes() == bytes(items[key].nbytes)
     if fault != 'startup_none':
       engine.run()
     if fault.startswith('startup_graph_') or fault == 'valid':
@@ -260,11 +263,32 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   load_monitor = dict(samples=2, host_memavailable_min_bytes=floor - 1024 * (fault == 'load_start'))
   monkeypatch.setattr(experiments, 'build_memory', lambda path: nullcontext(load_monitor if path.name == 'load-memory.json' else monitor))
   phase = ['build']
+  feature_sizes = []
+  if fault == 'feed_precision':
+    zeros = np.zeros
+    def check_features(shape, *args, **kwargs):
+      values = zeros(shape, *args, **kwargs)
+      if shape == items['features_buffer'].shape:
+        feature_sizes.append(values.nbytes)
+      return values
+    monkeypatch.setattr(np, 'zeros', check_features)
   raw = Path.read_text
   def probe(path, *args, **kwargs):
     if str(path) != '/proc/meminfo':
       return raw(path, *args, **kwargs)
     sample = 'MemTotal: 8388608 kB\nMemAvailable: 2097152 kB'
+    if phase[-1] == 'postload' and not calls and not items['img'].host.any():
+      # Before the first upload. The output staging buffers already exist.
+      if fault == 'feed_unknown':
+        return sample.removesuffix('kB') + 'bytes'
+      # Include the int64 draw block and FP16 lookup table. The first
+      # passing KiB sample admits the full set, one KiB less must not.
+      needed = sum(b.nbytes for b in engine.inputs.values()) + 16384 * 8 + 256 * 2
+      if fault == 'feed_second' and images:
+        needed = items['img'].nbytes + 16384 * 8 + 256 * 2
+        return sample.replace('2097152', str((floor + needed - 1) // 1024))
+      kib = (floor + needed + 1023) // 1024 - int(fault == 'feed_entry')
+      return sample.replace('2097152', str(kib))
     if phase[-1] == 'deserialized' and fault == 'load_total':
       return 'MemAvailable: 2097152 kB'
     if phase[-1] == 'loaded':
@@ -306,7 +330,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     monkeypatch.setattr(prepare_engine, 'digest', lambda _: pytest.fail('read the plan after a failed build reserve check'))
   builder = NS(build_engine=build)
   trial = dict(name=fe_gelu.TRIAL, interface=interface, strict_fp32=True, fp16_flag=False, sha256=fe_gelu.CANDIDATE,
-               onnx='unused', full_model=True)
+               onnx='unused', full_model=fault != 'feed_partial_model')
   def load(path, *, expected_plan_sha256, on_fe_load=None):
     assert expected_plan_sha256 == hashlib.sha256(b'simulated').hexdigest()
     if fault == 'load_start':
@@ -344,6 +368,13 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   elif fault in ('digest_skipped', 'finish_skipped', 'finish_repeated'):
     assert row['failed_phase'] == 'building' and 'MemoryError' in row['error']
     assert phase == ['build'] and not calls and 'plan_sha256' not in row
+  elif fault == 'feed_partial_model':
+    assert row['failed_phase'] == 'building' and 'incompatible memory profile' in row['error']
+    assert not calls and not images
+  elif fault in ('feed_entry', 'feed_second', 'feed_unknown'):
+    assert len(images) == int(fault == 'feed_second') and calls == ['close']
+    assert 'MemoryError' in row['error'] and '2 GiB' in row['error']
+    assert all(not b.host.any() for b in items.values())
   elif fault == 'second_image_oom':
     assert len(images) == 1 and calls == ['close'] and 'second image allocation' in row['error']
   elif fault in ('preload_low', 'preload_low_after'):
@@ -383,10 +414,12 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert row['failed_phase'] == 'synthetic_inference' and 'finite' in row['error']
     assert calls.count('run') == {'stale_warmup': 1, 'stale_sample': 5, 'stale_final': 6}[fault]
     assert calls[-1] == 'close'
-  elif fault in ('valid', 'warm_release'):
+  elif fault in ('valid', 'warm_release', 'feed_precision'):
+    if fault == 'feed_precision':
+      assert feature_sizes == [24576]
     assert row['fe_bindings_verified'] is True
     assert row['failed_phase'] == 'synthetic_inference'
-    assert calls == (['warm', 'run', 'close'] if fault == 'valid' else ['warm', 'close'])
+    assert calls == (['warm', 'run', 'close'] if fault != 'warm_release' else ['warm', 'close'])
     assert ('cleanup_error' in row) == (fault == 'warm_release')
   else:
     assert 'fe_bindings_verified' not in row and row['failed_phase'] == 'loading'

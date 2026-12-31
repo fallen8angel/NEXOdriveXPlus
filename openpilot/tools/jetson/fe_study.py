@@ -33,10 +33,11 @@ def require(ok, reason):
     raise Blocked(reason)
 
 
-def verify_vendor_files(vendor):
+def verify_vendor_files(vendor, *, builder_files=()):
   """Pin both FE history and the CUDA teardown wrapper used by the isolated experiment."""
   from openpilot.tools.jetson.nexo_n16_upstream_audit import blob_id, read_bounded
-  for name, blob in (('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
+  for name, blob in (*builder_files,
+                     ('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
                      ('client.py', '86a2a3d880907498fa3424eab8e078504e8329ac'),
                      ('server/session.py', '1f2c1ba148df708c1134ef9bef4d224be4393702'),
                      ('protocol.py', 'ee597c0efe6b9deadc4f3b90bc829ac38db12889'),
@@ -49,13 +50,14 @@ def verify_vendor_files(vendor):
 
 def check_runtime(root, release, settings):
   from openpilot.tools.jetson.carrot_external_stage import protected_data
-  from openpilot.tools.jetson.nexo_n16_trt_trial import verify_whole_vendor
-  from openpilot.tools.jetson.nexo_n16_upstream_audit import VENDOR, read_bounded
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import BLOBS, PINNED_CARROT_COMMIT, VENDOR, read_bounded
   protected_data(root)
   require(release.parent == root/'releases', 'RELEASE_PATH')
-  verify_whole_vendor(release)
-  verify_vendor_files(release / VENDOR)
+  # Use the same vendor pins as verify_whole_vendor without loading a second
+  # model's trial in the supervisor. Check the ABI against that same manifest.
   marker = json.loads(read_bounded(release/'NEXO_RUNTIME.json'))
+  require(isinstance(marker, dict) and marker.get('carrot_commit') == PINNED_CARROT_COMMIT, 'JETLINK_CONTRACT')
+  verify_vendor_files(release / VENDOR, builder_files=BLOBS.items())
   require(marker['runtime'].get('l4t') == '36.4.7' and marker['model'].get('sha256') == MODEL_SHA, 'RELEASE_MODEL')
   # This checks only the declared ABI. Import TensorRT and verify its actual
   # __version__ inside the disposable child, never in the parent before fork.

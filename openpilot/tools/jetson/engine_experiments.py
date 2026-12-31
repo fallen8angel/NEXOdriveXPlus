@@ -587,8 +587,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     trial_workspace = workspace // 2 if trial.get('halve_workspace') else workspace
     if trial['name'] == fe_gelu.TRIAL:
       from openpilot.tools.jetson.nexo_n16_trt_memory import bounded_vendor_builder
-      if (not fe_reference or not trial.get('strict_fp32') or trial['fp16_flag'] or trial['sha256'] != fe_gelu.CANDIDATE
-          or type(workspace) is not int or workspace < 256 << 20):
+      if (not fe_reference or trial.get('full_model') is not True or not trial.get('strict_fp32')
+          or trial['fp16_flag'] or trial['sha256'] != fe_gelu.CANDIDATE or type(workspace) is not int or workspace < 256 << 20):
         raise ValueError('Missing FE reference or incompatible memory profile')
 
       if trial.get('paced') == 'continuous':
@@ -726,7 +726,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         if list(binding.shape) != item['shape'] or np.dtype(binding.dtype) != np.dtype(dtype):
           raise ValueError('Experimental TensorRT shape/dtype differs from ONNX')
     if trial['name'] == fe_gelu.TRIAL:
+      from openpilot.tools.jetson.model_accuracy import FP16_IMAGE_SCRATCH_BYTES, random_image
       from openpilot.tools.jetson.nexo_n16_candidate_strong_precision import inspect_bindings
+      from openpilot.tools.jetson.trt_observation import _reserve_fe_load
       # The pinned Jetlink engine copies exactly prod(shape) * itemsize bytes.
       # Check the actual CUDA registrations and storage layout before warm().
       inspect_bindings(engine, trt, input_count=6)
@@ -734,12 +736,20 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('FE input staging differs from the verified pinned buffers')
       verify_buffers = fe_gelu.binding_guard(engine)
       row['fe_bindings_verified'] = True
+      # Warmup requires independent CPU sources in addition to Jetlink's
+      # pinned targets. A postload reading at the floor cannot fund these.
+      pending = sum(b.nbytes for b in engine.inputs.values())
     rng = np.random.default_rng(20261115)
     for name in sorted(engine.inputs):
       binding = engine.inputs[name]
-      if trial['name'] == fe_gelu.TRIAL and name in ('img', 'big_img'):
-        from openpilot.tools.jetson.model_accuracy import random_image
-        feeds[name] = random_image(rng, binding.shape, binding.dtype)
+      if trial['name'] == fe_gelu.TRIAL:
+        image = name in ('img', 'big_img')
+        images_ready = 'big_img' in feeds and 'img' in feeds
+        _reserve_fe_load(pending + (0 if images_ready else FP16_IMAGE_SCRATCH_BYTES))
+        # A float64 zero temporary for features_buffer otherwise remains
+        # live through the second image draw. Preserve positive FP16 zeros.
+        feeds[name] = random_image(rng, binding.shape, binding.dtype) if image else np.zeros(binding.shape, dtype=binding.dtype)
+        pending -= binding.nbytes
         continue
       values = (rng.integers(0, 256, binding.shape) if name in ('img', 'big_img') else
                 rng.uniform(-2, 2, binding.shape) if not trial['full_model'] else np.zeros(binding.shape))

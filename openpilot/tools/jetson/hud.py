@@ -193,6 +193,7 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
                   else 'snapshot_producer_stalled' if state.get('reason') == 'snapshot_producer_stalled'
                   else 'received_snapshot_expired' if finite(rx) and 0 <= now - rx < .5
                   else 'hud_receive_delayed')
+      same_vehicle = mode == last_mode == 'vehicle'
       if mode != last_mode or (reason and last_gap and reason != last_gap['reason']):
         if reason:
           from openpilot.tools.jetson.health import boot_identity
@@ -206,8 +207,13 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
         event = {'updated': now, 'pid': os.getpid(), 'mode': mode, 'last_gap': last_gap}
         after_capture.callback(_record_input_change, event)
         last_mode = mode
-      HUD_TRACE.input(mode, reason=last_gap.get('reason') if mode == 'waiting_data' and last_gap else None,
-                      age_s=now - source['updated'] if source is not None else None, now=now)
+      age = now - source['updated'] if source is not None else None
+      if same_vehicle:
+        # Only the input timestamp changes. Allow FFmpeg to encode while
+        # waiting for the trace lock. Keep transitions ahead of submission.
+        after_capture.callback(HUD_TRACE.input, mode, age_s=age, now=now)
+      else:
+        HUD_TRACE.input(mode, reason=reason, age_s=age, now=now)
       RENDER_TIMING.update(capture_mono=now, display_mode=mode, input_gap=last_gap,
                            render_bounds=(started, rendered, now) if mode == 'vehicle' else None,
                            frame_expires_mono=source['updated'] + .5 if mode == 'vehicle' else None)
@@ -401,8 +407,10 @@ class RemoteSubMaster:
         self.gap_after = self.last_received
         started = time.monotonic()
         budget = _snapshot_retry_budget(started)
-        value = (wait_for_snapshot(budget, interval=.015, disconnected=receiver_disconnected, until=started + budget)
-                 if budget else read_snapshot(refresh_after=started))
+        # A miss after the last completed picture's cutoff already used
+        # this tick. Never queue a second snapshot read before the warning.
+        if budget > 0:
+          value = wait_for_snapshot(budget, interval=.015, disconnected=receiver_disconnected, until=started + budget)
         HUD_TRACE.event('snapshot_read_recovered' if value else 'snapshot_read_unavailable',
                         wait_s=time.monotonic() - started)
       _scene_snapshot = value

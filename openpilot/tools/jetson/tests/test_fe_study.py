@@ -20,6 +20,39 @@ def sources():
   return {name: (tools/name).read_bytes() for name in cli.FILES}
 
 
+@pytest.mark.parametrize('fault', [None, 'commit', 'build.py', 'onnx_patch.py', 'engine.py'])
+def test_runtime_checks_builder_without_loading_trial(tmp_path, monkeypatch, fault):
+  from openpilot.tools.jetson import carrot_external_stage as staging, nexo_n16_upstream_audit as audit
+  release = tmp_path/'releases/test'
+  release.mkdir(parents=True)
+  marker = dict(carrot_commit='other' if fault == 'commit' else audit.PINNED_CARROT_COMMIT,
+                model=dict(sha256=study.MODEL_SHA), runtime=dict(l4t='36.4.7', tensorrt='10.3.0'))
+  manifest = release/'NEXO_RUNTIME.json'
+  manifest.write_text(json.dumps(marker))
+  for name, blob in audit.BLOBS.items():
+    path = release/audit.VENDOR/name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'changed' if path.name == fault else blob.encode())
+  reads = []
+  read = audit.read_bounded
+  def counted(path):
+    reads.append(path)
+    return read(path)
+  monkeypatch.setitem(sys.modules, 'openpilot.tools.jetson.nexo_n16_trt_trial', None)
+  monkeypatch.setattr(staging, 'protected_data', lambda _: None)
+  monkeypatch.setattr(audit, 'read_bounded', counted)
+  monkeypatch.setattr(audit, 'blob_id', bytes.decode)
+  with pytest.raises(study.Blocked if fault else ValueError) as error:
+    study.check_runtime(tmp_path, release, {})
+  if fault:
+    assert str(error.value) == 'JETLINK_CONTRACT'
+  else:
+    # The FE-only checks still follow the builder pins, starting with queues.py.
+    assert reads[-1] == release/audit.VENDOR/'queues.py'
+    assert reads[1:-1] == [release/audit.VENDOR/name for name in audit.BLOBS]
+  assert reads.count(manifest) == 1
+
+
 def test_payload_is_bound_to_complete_sources(monkeypatch):
   files = sources()
   check, archive = cli.bundle(files)

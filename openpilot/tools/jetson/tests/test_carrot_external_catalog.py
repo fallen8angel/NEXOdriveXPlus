@@ -88,6 +88,8 @@ except ValueError:
 else:
   raise AssertionError('unprotected storage accepted')
 assert 'urllib.request' not in sys.modules
+assert 'openpilot.tools.jetson.carrot_external_trial' not in sys.modules
+assert 'openpilot.tools.jetson.nexo_n16_trt_trial' not in sys.modules
 """
   subprocess.run([sys.executable, '-ISB', '-c', script, str(Path(__file__).resolve().parents[4])], check=True)
 
@@ -104,7 +106,7 @@ def test_stage_atomic_and_private(tmp_path, monkeypatch, condition):
       return 'https://upload.shind0.synology.me/models/test'
 
   spec = {'sha256': hashlib.sha256(b'model').hexdigest(), 'nbytes': 5}
-  monkeypatch.setattr(staging, 'trial_spec', lambda: ({'models': {external.MODEL_ID: {'onnx_url': Response().geturl()}}}, spec))
+  monkeypatch.setattr(external, 'trial_spec', lambda: ({'models': {external.MODEL_ID: {'onnx_url': Response().geturl()}}}, spec))
   monkeypatch.setattr(staging, 'protected_data', lambda root: None)
   monkeypatch.setattr(urllib.request, 'urlopen', lambda *a, **kw: Response(b'other' if condition == 'digest' else b'model'))
   monkeypatch.setattr(staging.shutil, 'disk_usage', lambda _: SimpleNamespace(free=1 if condition == 'disk' else 5 << 30))

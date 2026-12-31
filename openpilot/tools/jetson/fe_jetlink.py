@@ -18,12 +18,17 @@ from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 
 class _Loop(StreamTransport):
   """A synchronous, one-message stream. Use the vendor's framing and parser in both directions."""
+  request_checkpoint = None
+
   def _write(self, bufs):
     # FE has one synchronous writer and no partial sends. Copy directly
     # into the vendor's receive view and publish once, after the last part.
     rx = self.rx
     if rx.start or rx.end:
       raise LinkError('Unexpected FE Jetlink message overlap')
+    checkpoint = self.request_checkpoint
+    if checkpoint is not None:
+      checkpoint('send_copy_offset_ns')
     dest = rx.view
     offset = 0
     for buf in bufs:
@@ -32,6 +37,10 @@ class _Loop(StreamTransport):
         raise LinkError('Unexpected FE Jetlink message size')
       dest[offset:end] = buf
       offset = end
+    if checkpoint is not None:
+      # A preempted copy may have expired. Keep the entire request
+      # invisible to the receiver until its final byte is in time.
+      checkpoint('send_copy_offset_ns')
     rx.committed(offset)
     return offset
 
@@ -116,8 +125,12 @@ class Replay:
       if (image.shape != self.image_shape or image.dtype != np.uint8 or not image.flags.c_contiguous
           or state.shape != (self.state_size,) or state.dtype != np.float32 or not state.flags.c_contiguous):
         raise LinkError('Unexpected FE Jetlink input layout')
-      seq = self.client.infer_begin(image, state, frame_id=fid, reset=reset)
       checkpoint = self.request_checkpoint
+      stream.request_checkpoint = checkpoint
+      try:
+        seq = self.client.infer_begin(image, state, frame_id=fid, reset=reset)
+      finally:
+        stream.request_checkpoint = None  # The reply uses the same loop.
       if checkpoint is not None:
         checkpoint('send_offset_ns')
       request = stream.recv()

@@ -825,7 +825,8 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     assert calls == result['outputs']['first_difference'] == 149 and result['outputs']['hidden_differences'] == 1
   elif fault == 'request_time':
     assert calls == 148 and result['timing_failure_frame'] == 149
-    assert result['dispatch_offset_ns'] == 0 and result['send_offset_ns'] == fe.PERIOD_NS
+    assert result['dispatch_offset_ns'] == 0 and result['send_copy_offset_ns'] == fe.PERIOD_NS
+    assert 'send_offset_ns' not in result
     assert 'queue_start_offset_ns' not in result and 'hash_start_offset_ns' not in result
     assert 'hash_offset_ns' not in result
   elif fault == 'early':
@@ -1523,3 +1524,54 @@ def test_native_cast_deadline_frame_498(small_spec, monkeypatch, phase, delay):
   camera = 'img' if phase == 'before' else phase
   assert result[camera + '_cast_offset_ns'] == delay
   assert camera + '_queue_offset_ns' not in result and 'hash_start_offset_ns' not in result
+
+
+@pytest.mark.parametrize('delay', [50_000_000, 50_000_001, -1, 49_999_998])
+def test_frame_498_must_not_publish_a_late_request(small_spec, monkeypatch, delay):
+  from openpilot.tools.jetson import engine_experiments, fe_jetlink
+
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 498)
+  saved = bench._capture(small_spec, 498, _zero)
+  now = calls = 0
+  write = fe_jetlink._Loop._write
+  streams = []
+
+  def pause(stream, parts):
+    if calls != 497 or streams or sum(part.nbytes for part in parts) != small_spec.infer_req_nbytes + fe_jetlink.P.HEADER_SIZE:
+      return write(stream, parts)
+    streams.append(stream)
+
+    def delayed_copy():
+      nonlocal now
+      yield from parts
+      now += delay  # Descheduled after the last byte, before the receive cursor advances.
+
+    return write(stream, delayed_copy())
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal now, calls
+    before_launch.before_reset()
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    calls += 1
+    now += 1
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe_jetlink._Loop, '_write', pause)
+  result = bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
+  stream, = streams
+  assert stream.rx.available == 0
+  if delay == 49_999_998:
+    assert calls == 498 and result['continuous_checks_passed'] and result['max_work_ns'] == 49_999_999
+    return
+  assert calls == result['jetlink_frames'] == result['io_readbacks'] == 497
+  assert result['timing_failure_frame'] == 498 and result['late'] == 1
+  assert result['send_copy_offset_ns'] == delay
+  assert 'send_offset_ns' not in result and 'queue_start_offset_ns' not in result
