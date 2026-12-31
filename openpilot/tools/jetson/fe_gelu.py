@@ -8,6 +8,7 @@ import platform
 import re
 import tempfile
 import time
+from time import thread_time_ns
 
 TRIAL = 'fe_gelu_replay'
 CANDIDATE = '53dd704e98270b70d3745dd906b3225ee592386cea51a45edf484e79a9548850'
@@ -354,8 +355,32 @@ def recurrent_stimuli(spec, frames):
   """Only the external stimulus is shared. The calling backend owns its history."""
   import numpy as np
   rng = np.random.default_rng(2019)
+  shape = spec.warped_shape
+  stride = 0
   for i in range(frames):
-    image = rng.integers(0, 256, spec.warped_shape, dtype=np.uint8)
+    if stride and i % 5 == 0:
+      rng.bit_generator.advance(stride)
+      image = np.empty(shape, np.uint8)
+    elif stride:
+      image = rng.bit_generator.random_raw(stride).view(np.uint8).reshape(shape)
+    else:
+      image = rng.integers(0, 256, shape, dtype=np.uint8)
+      # The first image is always overwritten. Before using packed PCG64
+      # words for this FE shape, verify the installed NumPy's entire byte
+      # stream for that image and its final position, including advance().
+      # Drop the original buffer before drawing a second camera pair.
+      if i == 0 and shape == (2, 6, 128, 256) and type(rng.bit_generator) is np.random.PCG64:
+        expected = hashlib.sha256(image).digest()
+        words = image.size // 8
+        del image
+        probe = np.random.PCG64(2019)
+        image = probe.random_raw(words).view(np.uint8).reshape(shape)
+        skip = np.random.PCG64(2019)
+        skip.advance(words)
+        state = rng.bit_generator.state
+        if (state['has_uint32'] == 0 and state['state'] == probe.state['state'] == skip.state['state']
+            and hashlib.sha256(image).digest() == expected):
+          stride = words
     if i % 5 == 0:
       image.fill((i * 17) % 256)
     controls = np.zeros(12, np.float32)
@@ -1050,7 +1075,7 @@ PERIOD_NS = 50_000_000
 _REQUEST_TIMES = ('send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
-                       *_REQUEST_TIMES, 'img_cast_offset_ns', 'big_img_cast_offset_ns',
+                       *_REQUEST_TIMES, 'request_thread_ns', 'hash_thread_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                        'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'hash_offset_ns',
                        'reset_offset_ns', 'launch_offset_ns', 'engine_done_offset_ns', 'readback_start_offset_ns',
                        'readback_ready_offset_ns', 'readback_submit_offset_ns', 'readback_submitted', 'readback_sync_offset_ns',
@@ -1297,13 +1322,16 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         request_times[key] = stamp - slot
       if not in_time:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
-                      dispatch_offset_ns=dispatched - slot)
+                      dispatch_offset_ns=dispatched - slot, request_thread_ns=thread_time_ns() - request_cpu)
         raise Finished
 
     def execute(feeds):
       nonlocal hash_start, hashed, launched, finished
       # Jetlink validates and queues the request before reaching this point.
       # Do not pay for hashing either camera if the request itself expired.
+      # Diagnostic CPU deltas never extend the monotonic slot. They
+      # include this thread only, not GPU work or time waiting to run.
+      hash_cpu = thread_time_ns()
       hash_start = tick() if stimulus is not None else dispatched
       if stimulus is not None and 'big_img_gather_offset_ns' not in request_times:
         raise ValueError('Missing FE Jetlink request timing')
@@ -1320,6 +1348,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           request_times[camera + '_hash_offset_ns'] = hashed - slot
           request_times['camera_hashed_bytes'] = request_times.get('camera_hashed_bytes', 0) + nbytes
         if not previous_hash <= hashed < deadline:
+          result['hash_thread_ns'] = thread_time_ns() - hash_cpu
           result.update(request_times)
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
@@ -1399,6 +1428,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     if stimulus is None:
       actual = execute(feeds)
     else:
+      request_cpu = thread_time_ns()
       link.request_checkpoint = checkpoint
       try:
         actual = _exchange(link, stimulus, execute)

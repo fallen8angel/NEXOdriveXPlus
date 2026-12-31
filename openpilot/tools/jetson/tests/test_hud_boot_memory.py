@@ -521,7 +521,7 @@ def test_native_draw_setup_only_once_after_verified_hidden_open(monkeypatch, hid
 
 
 @pytest.mark.parametrize('case', [
-  'ready', 'disabled', 'wrong_size', 'custom', 'foreign', 'unsupported', 'failed', 'native', 'no_owner', 'no_heap',
+  'ready', 'disabled', 'wrong_size', 'custom', 'foreign', 'unsupported', 'failed', 'native', 'no_owner', 'no_heap', 'reverse', 'equal',
 ])
 def test_fe_vehicle_quad_preserves_triangle_order_and_color(monkeypatch, case):
   import hashlib
@@ -551,6 +551,9 @@ def test_fe_vehicle_quad_preserves_triangle_order_and_color(monkeypatch, case):
       monkeypatch.delenv('NEXO_FE_HUD_RENDERER_TRIAL', raising=False)
     monkeypatch.setenv('NEXO_PANEL_OWNER', '0' if case == 'no_owner' else '1')
     monkeypatch.setattr(hud, 'RENDER_TIMING', dict(native_panel_heap=True, native_frame_heap=case != 'no_heap'))
+  from dataclasses import make_dataclass
+  vec = make_dataclass('Vec3', ['x', 'y', 'z'], frozen=case in ('reverse', 'equal'), slots=True)
+  monkeypatch.setitem(Renderer._draw_quad.__globals__, 'Vec3', vec)
   monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl', rl)
   monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl_color', lambda color: ('original', color))
   if case != 'foreign':
@@ -562,11 +565,11 @@ def test_fe_vehicle_quad_preserves_triangle_order_and_color(monkeypatch, case):
     r._draw_quad = lambda *args: calls.append('custom')
   before = vars(r).copy()
   hud._install_quad_buffer(r, rl)
-  if case not in ('ready', 'native', 'failed'):
+  if case not in ('ready', 'native', 'failed', 'reverse', 'equal'):
     assert vars(r) == before
     return
   coords = [(-.1, .2, -.3), (.4, .5, .6), (.7, .8, .9), (1., -1., -0.)]
-  points = [NS(x=x, y=y, z=z) for x, y, z in coords]
+  points = [vec(*c) for c in coords]
   color = (255, 38, 35, 255)
   if case == 'failed':
     with pytest.raises(RuntimeError, match='draw failed'):
@@ -574,10 +577,12 @@ def test_fe_vehicle_quad_preserves_triangle_order_and_color(monkeypatch, case):
     assert len(calls) == 1  # No partial rerender.
     return
   r._draw_quad(*points, color)
+  if case == 'equal':
+    points = [vec(*c) for c in coords]
   r._draw_quad(*reversed(points), (133, 28, 34, 255))
-  assert arrays == [coords, coords[::-1]]
+  assert arrays == ([coords] if case == 'reverse' else [coords, coords[::-1]])
   assert calls == [(pts[0], pts[a], pts[b], ('original', shade))
-                   for pts, shade in zip(arrays, [color, (133, 28, 34, 255)], strict=True)
+                   for pts, shade in zip([coords, coords[::-1]], [color, (133, 28, 34, 255)], strict=True)
                    for a, b in [(1, 2), (2, 3)]]
   Renderer()._draw_quad(*points, color)
   assert calls[-1] == 'native'

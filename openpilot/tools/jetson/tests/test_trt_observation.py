@@ -278,6 +278,40 @@ def test_fe_warm_rejects_invalid_graph_handles(runtime, stage, bad):
   assert not r.live
 
 
+@pytest.mark.parametrize('cancelled', (False, True))
+def test_fe_interrupted_capture_records_failed_end_before_benchmark(runtime, cancelled):
+  r = runtime
+  cuda = r.vendor.cudart
+  cuda.check = lambda status: None
+  cuda._rt = SimpleNamespace(cudaGraphDestroy=cuda.graph_destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
+  engine = recovery.engine_class(r.vendor, checked_graph_release=True)(r.plan)
+  execute = engine.context.execute_async_v3
+
+  def interrupted(stream):
+    if r.state['capturing']:
+      if cancelled:
+        raise KeyboardInterrupt
+      raise RuntimeError('capture enqueue failed')
+    return execute(stream)
+
+  engine.context.execute_async_v3 = interrupted
+  r.state['failure'] = ('end', 1)
+  try:
+    if cancelled:
+      with pytest.raises(KeyboardInterrupt):
+        engine.warm()
+    else:
+      assert engine.warm() == 'cuda graph unavailable, enqueueing per frame'
+    with pytest.raises(RuntimeError, match='stream_end_capture'):
+      recovery.verify_cleanup(engine)
+  finally:
+    engine.close()
+  with pytest.raises(RuntimeError, match='stream_end_capture'):
+    recovery.verify_cleanup(engine)
+  assert r.events.count('end') == 1 and 'instantiate' not in r.events
+  assert not r.live and not r.state['capturing']
+
+
 def test_fe_interrupted_capture_never_destroys_wrapped_null(runtime):
   class NullGraph:
     def __int__(self):

@@ -13,8 +13,8 @@ from openpilot.tools.jetson.state import RUNTIME, atomic_json, read_fresh
 MIRROR = RUNTIME / 'panel-settings.json'
 
 
-def mirror_mode():
-  value = read_snapshot()
+def remember_mirror(value):
+  """Store only the presentation setting of an already validated snapshot."""
   if value is not None:
     try:
       mode = int(base64.b64decode(value['params'].get('ClusterHudMirror', ''), validate=True) or b'0') & 1
@@ -22,6 +22,13 @@ def mirror_mode():
       return mode
     except (OSError, ValueError, KeyError):
       pass
+  return None
+
+
+def mirror_mode():
+  mode = remember_mirror(read_snapshot())
+  if mode is not None:
+    return mode
   return int((read_fresh(MIRROR, float('inf')) or {}).get('mirror', 0)) & 1
 
 

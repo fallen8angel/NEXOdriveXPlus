@@ -699,7 +699,6 @@ def display_class(original, *, native=False):
       if value is not None and not hud_requested(value):
         self._stream_brightness = None
         raise SystemExit(0)
-      received = value.get('updated') if value else None
       # The enable check itself may take the last few ms. Only before
       # the first chunk can the writer still replace a whole picture.
       deadline = RENDER_TIMING.pop('first_chunk_deadline', None)
@@ -708,7 +707,7 @@ def display_class(original, *, native=False):
         raise PictureExpired(started)
       self._first_chunk_deadline = deadline
       try:
-        return super().send_h264_chunk(*args, **kwargs), received, started
+        return super().send_h264_chunk(*args, **kwargs), value, started
       except Exception as error:
         # TuringUsbDisplay wraps dispatch failures in RuntimeError.
         if self._first_chunk_deadline is not None and isinstance(error.__cause__, PictureExpired):
@@ -726,7 +725,7 @@ def display_class(original, *, native=False):
       self._sending_picture = True
       more = False
       try:
-        result, received, started = self._send_hud_chunk(*args, **kwargs)
+        result, value, started = self._send_hud_chunk(*args, **kwargs)
         now = time.monotonic()  # Sample completion before allowing the next setting.
         more = not RENDER_TIMING.get('output_final_chunk', True)
         if not more and self._preparing_picture:
@@ -744,8 +743,15 @@ def display_class(original, *, native=False):
       hud_events.record('waiting_data' if mode == 'waiting_data' else 'streaming')
       if now >= self.next_status:
         try:
-          from openpilot.tools.jetson.boot_display import mirror_mode
-          mirror_mode()  # Retain presentation settings only, never vehicle data.
+          from openpilot.tools.jetson import boot_display
+          # The final chunk already checked the enable flag. Do not block
+          # the next IDR on a second snapshot lock or re-read the fallback.
+          received = value.get('updated') if value else None
+          remember = getattr(boot_display, 'remember_mirror', None)
+          if remember is None:
+            boot_display.mirror_mode()  # Legacy boot adapter.
+          elif finite(received) and 0 <= time.monotonic() - received < HUD_INPUT_LEASE_S:
+            remember(value)
           trace = HUD_TRACE.snapshot(now=now)
           if _STARTUP.get('ready'):
             # Retain these bounded points even after the short history rolls
@@ -905,13 +911,26 @@ def _install_quad_buffer(renderer, rl):
     return
   rl_color = draw.__globals__['rl_color']
 
+  # _draw_nexo_ego submits each two-sided face twice, reversing
+  # the same frozen Vec3 objects. Share just that pair's CFFI array.
+  vec = draw.__globals__.get('Vec3')
+  frozen = getattr(getattr(vec, '__dataclass_params__', None), 'frozen', False)
+  previous = None
+
   def quad(p0, p1, p2, p3, color):
-    # Four by-value vertices replace six PyRay constructor registrations.
-    # Preserve both windings, including degenerate triangles in the brake lamps.
+    nonlocal previous
+    last, previous = previous, None
     tint = rl_color(color)
+    if last is not None and p0 is last[3] and p1 is last[2] and p2 is last[1] and p3 is last[0]:
+      points = last[4]
+      triangle(points[3], points[2], points[1], tint)
+      triangle(points[3], points[1], points[0], tint)
+      return
     points = allocate('struct Vector3[4]', [(p.x, p.y, p.z) for p in (p0, p1, p2, p3)])
     triangle(points[0], points[1], points[2], tint)
     triangle(points[0], points[2], points[3], tint)
+    if frozen and type(p0) is vec and type(p1) is vec and type(p2) is vec and type(p3) is vec:
+      previous = p0, p1, p2, p3, points
 
   renderer._draw_quad = quad
   _install_label_buffer(renderer, rl, draw)

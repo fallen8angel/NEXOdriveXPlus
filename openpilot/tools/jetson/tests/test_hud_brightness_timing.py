@@ -517,16 +517,22 @@ def test_enable_check_failure_releases_picture_guard(stream, monkeypatch, error)
   assert not stream.panel._sending_picture and not stream.writes
 
 
-def test_last_chunk_uses_its_own_snapshot_for_status(stream, monkeypatch):
+@pytest.mark.parametrize('legacy', [False, True])
+def test_last_chunk_uses_its_own_snapshot_for_status(stream, monkeypatch, legacy):
   from openpilot.tools.jetson import boot_display
   records = {}
   stream.panel.next_status = 0.
-  monkeypatch.setattr(boot_display, 'mirror_mode', lambda: None)
+  if legacy:
+    monkeypatch.delattr(boot_display, 'remember_mirror')
+    monkeypatch.setattr(boot_display, 'mirror_mode', lambda: records.update(legacy=True))
+  else:
+    monkeypatch.setattr(boot_display, 'remember_mirror', lambda value: records.update(legacy=False))
   monkeypatch.setattr(hud, 'atomic_json', lambda path, data: records.update({path.name: data}))
   monkeypatch.setattr(hud, 'read_snapshot', lambda: dict(updated=9.93, params={'IsOnroad': 'MQ=='}))
   stream.submit(10.5)
   stream.pipe._hud_access_unit(b'vehicle')
   status = records['hud-status.json']
+  assert records['legacy'] is legacy
   assert status['snapshot_age_s'] == pytest.approx(10.0021 - 9.93)
   assert status['panel_send_ms'] == pytest.approx(2.1)
   assert status['last_panel_send_mono'] == pytest.approx(10.0042)
@@ -696,3 +702,39 @@ def test_only_completed_panel_writes_bound_retries(stream, monkeypatch, owner, t
   assert hud._snapshot_retry_budget(now + .100) == (0 if enabled else .12)
   stream.panel.stop_h264_stream()
   assert hud._snapshot_retry_budget(now + .101) == .12
+
+
+@pytest.mark.parametrize('snapshot', ['fresh', 'expired', 'missing'])
+def test_mirror_cache_does_not_block_the_next_picture_on_a_second_snapshot(stream, monkeypatch, snapshot):
+  from openpilot.tools.jetson import boot_display
+
+  saved, chunks, rereads = [], [], []
+  updated = 9.501 if snapshot == 'expired' else 9.95
+
+  def current():
+    chunks.append(stream.clock[0])
+    if snapshot != 'missing':
+      return {'updated': updated, 'params': {'IsOnroad': 'MQ==', 'ClusterHudMirror': 'MQ==', 'CarParams': 'AA=='}}
+
+  def contended():
+    # A second reader can block behind validation even on a warm cache.
+    rereads.append(stream.clock[0])
+    stream.clock[0] += .16
+    return None
+
+  stream.panel.next_status = 0.
+  monkeypatch.setattr(hud, 'read_snapshot', current)
+  monkeypatch.setattr(hud, 'atomic_json', lambda *_: None)
+  monkeypatch.setattr(boot_display, 'read_snapshot', contended)
+  monkeypatch.setattr(boot_display, 'read_fresh', lambda *_: None)
+  monkeypatch.setattr(boot_display, 'atomic_json', lambda _, value: saved.append(value))
+  for tick in (10., 10.1):
+    stream.clock[0] = max(tick, stream.clock[0])
+    stream.submit(tick + .4)
+    stream.pipe._hud_access_unit(b'vehicle')
+  report = stream.trace.snapshot()
+  assert report['completed_writes'] == 2
+  assert report['panel_gap_count'] == 0, report['last_gap']
+  assert report['last_write_mono'] == pytest.approx(10.1042)
+  assert not rereads and len(chunks) == 4
+  assert saved == ([{'updated': updated, 'mirror': 1}] if snapshot == 'fresh' else [])

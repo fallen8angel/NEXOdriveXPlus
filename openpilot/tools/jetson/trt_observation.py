@@ -400,8 +400,11 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
             if checked_graph_release and not _valid_cuda_handle(graph):
               graph = None
               self.cleanup_errors.append('Invalid FE CUDA graph after interrupted capture')
-          except Exception:
-            pass
+          except Exception as error:
+            # A failed enqueue may fall back to plain inference, but FE
+            # must also prove that its interrupted capture was cleaned up.
+            if checked_graph_release:
+              self.cleanup_errors.append(f'stream_end_capture: {type(error).__name__}')
         if graph is not None:
           _release(self.cleanup_errors, graph_destroy, graph)
 

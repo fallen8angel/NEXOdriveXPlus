@@ -40,6 +40,7 @@ def replay(directory, *, asynchronous):
   renderer, sim = cls(theme_mode='dark'), ClusterSimulator()
   now = time.monotonic
   sent, packets, pixels, marks = [], [], [], []
+  render_cpu_ms = []
 
   # Use the input timeline for the turn indicator. The render, lease and
   # H.264 clocks must stay real even when the host misses its wakeup.
@@ -75,6 +76,7 @@ def replay(directory, *, asynchronous):
         due = anchor + .1 * index
         time.sleep(max(0., due - now()))
       times = [due, now()]
+      draw_cpu = time.thread_time_ns()
       warning = index in (11, 12, 21, 22)
       if warning:
         offline = index in (12, 22)
@@ -96,6 +98,7 @@ def replay(directory, *, asynchronous):
         capture = renderer.render_to_rgba_buffer(scene, portrait_upload=True, flip_x=False, output_width=462, output_height=1920)
       with capture as (raw, width, height):
         times.append(now())
+        render_cpu_ms.append((time.thread_time_ns() - draw_cpu) / 1e6)
         if not warning and timing['display_mode'] != 'vehicle':
           raise RuntimeError(f'Unexpected fallback at frame {index}')
         pixels.append(hashlib.sha256(raw).hexdigest())
@@ -115,7 +118,8 @@ def replay(directory, *, asynchronous):
       if len(packets) != index + 1:
         raise RuntimeError(f'Missing or extra H.264 packet at frame {index}')
     gaps = [b - a for a, b in zip(sent, sent[1:], strict=False)]
-    return dict(asynchronous=asynchronous, stamps=sent, data=marks, packets=packets, hashes=pixels, input_format='yuv420p' if pipe._yuv is not None else 'rgba',
+    return dict(asynchronous=asynchronous, render_cpu_ms=render_cpu_ms, stamps=sent, data=marks, packets=packets, hashes=pixels,
+                input_format='yuv420p' if pipe._yuv is not None else 'rgba',
                 first=(marks[0][2] - started) * 1000,
                 pss=[anon_kib('self'), anon_kib(pipe._proc.pid)], peak=init_peak, expired=pipe.hud_expired_frames,
                 skip=timing.get('encoder_queue_skips', 0), over_150_ms=sum(g > .15 for g in gaps), max_ms=max(gaps) * 1000)

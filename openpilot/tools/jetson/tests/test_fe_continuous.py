@@ -73,6 +73,42 @@ def test_no_empty_or_unbounded_cpu_runs(frames):
     bench.compare(contract(), Queue, None, None, frames)
 
 
+@pytest.mark.parametrize('mode', ['full', 'partial', 'different_stride', 'different_bytes', 'other_rng'])
+def test_constant_frames_preserve_camera_stream_and_controls(monkeypatch, mode):
+  shape = (2, 6, 128, 256) if mode != 'partial' else (2, 1, 1, 2)
+  draws = 0
+
+  class Counted(np.random.Generator):
+    def integers(self, *args, **kwargs):
+      nonlocal draws
+      draws += 1
+      if mode == 'different_stride':
+        self.bit_generator.advance(1)
+      result = super().integers(*args, **kwargs)
+      if mode == 'different_bytes':
+        result.flat[-1] ^= 1
+      return result
+
+  engine = np.random.MT19937 if mode == 'other_rng' else np.random.PCG64
+  reference = np.random.Generator(engine(2019))
+  monkeypatch.setattr(np.random, 'default_rng', lambda seed: Counted(engine(seed)))
+  frames = 17
+  for i, (image, controls) in enumerate(fe.recurrent_stimuli(SimpleNamespace(warped_shape=shape), frames)):
+    if mode == 'different_stride':
+      reference.bit_generator.advance(1)
+    expected = reference.integers(0, 256, shape, dtype=np.uint8)
+    if mode == 'different_bytes':
+      expected.flat[-1] ^= 1
+    if i % 5 == 0:
+      expected.fill((i * 17) % 256)
+    assert np.array_equal(image, expected)
+    packed = np.zeros(12, np.float32)
+    packed[i % 8] = 1
+    packed[8:] = [1, 0, i / frames, -.125]
+    assert packed.tobytes() == controls.tobytes()
+  assert draws == (1 if mode == 'full' else frames)
+
+
 @pytest.mark.parametrize('original', [True, False])
 def test_reused_buffers_match_allocating_jetlink_history(original):
   queues = pytest.importorskip('jetlink.queues')
@@ -1199,6 +1235,7 @@ def test_full_camera_hash_aborts_within_a_plane(small_spec, monkeypatch, expire)
   monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
   reference = bench._capture(spec, 1, _zero)
   now = blocks = calls = 0
+  monkeypatch.setattr(fe, 'thread_time_ns', lambda: blocks * 120_000)
   sha256 = fe.hashlib.sha256
 
   def hash_object(*args):
@@ -1232,6 +1269,7 @@ def test_full_camera_hash_aborts_within_a_plane(small_spec, monkeypatch, expire)
     assert calls == 1 and blocks == 6 and report['continuous_checks_passed']
   else:
     assert blocks == expire and not calls and not report['continuous_checks_passed']
+    assert report['hash_thread_ns'] == expire * 120_000 and 'request_thread_ns' not in report
     assert report['timing_failure_frame'] == 1 and report['camera_hashed_bytes'] == expire * 256 * 1024
     assert report['big_img_hash_offset_ns'] == (fe.PERIOD_NS if expire <= 3 else 0)
     assert report.get('img_hash_offset_ns') == (None if expire <= 3 else fe.PERIOD_NS)
@@ -1265,7 +1303,7 @@ def test_header_delay_does_not_hide_late_input_or_read_next_plane(small_spec, mo
         if now >= 50_000_000:
           now += part.nbytes
       original.update(part)
-    return SimpleNamespace(update=update, hexdigest=original.hexdigest)
+    return SimpleNamespace(update=update, digest=original.digest, hexdigest=original.hexdigest)
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
@@ -1363,6 +1401,7 @@ def test_camera_conversion_deadline_frame_498(small_spec, monkeypatch, camera, d
   saved = bench._capture(spec, 499, _zero)
   now = calls = converted = 0
   monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe, 'thread_time_ns', lambda: converted * 5)
   take = np.take
   prior = 0 if camera == 'img' else 6 * 64 * 128
 
@@ -1398,5 +1437,6 @@ def test_camera_conversion_deadline_frame_498(small_spec, monkeypatch, camera, d
   assert result['continuous_checks_passed'] is False
   assert calls == 497 and result['timing_failure_frame'] == 498
   assert converted - prior == (49152 if last else 32768)
+  assert result['request_thread_ns'] == converted * 5 and 'hash_thread_ns' not in result
   assert result[camera + '_cast_offset_ns'] == delay + (2_000_000 if last else 0)
   assert camera + '_queue_offset_ns' not in result and 'hash_start_offset_ns' not in result
