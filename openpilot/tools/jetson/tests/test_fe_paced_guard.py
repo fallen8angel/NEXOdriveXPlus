@@ -315,3 +315,72 @@ def test_expiry_during_gpu_reset_stops_remaining_transfers(monkeypatch, submitte
     assert 'launch_offset_ns' not in report
   else:
     assert report['launch_offset_ns'] == now
+
+
+@pytest.fixture(scope='module')
+def replay_spec():
+  from pathlib import Path
+  pytest.importorskip('jetlink')
+  from jetlink.spec import spec_from_onnx
+  from openpilot.tools.jetson.prepare_engine import MODEL
+  return spec_from_onnx(str(Path(__file__).resolve().parents[4] / MODEL), frame_skip=4)
+
+
+@pytest.mark.parametrize('prepare, transmit, expected', [
+  (710_000, 0, 'blocked'), (1_710_000, 0, 'blocked'), (-1, 1, 'blocked'),
+  (709_999, 1, 'sent'), (100_000, -1, 'sent'), (709_998, 0, 'ok'),
+])
+def test_late_dispatch_cannot_send_expired_packed_state(monkeypatch, replay_spec, prepare, transmit, expected):
+  """A 48.29 ms wake-up with 1 ms of early work leaves 710 us for the entire request."""
+  from openpilot.tools.jetson import fe_jetlink
+  spec = replay_spec
+  image = np.zeros(spec.warped_shape, np.uint8)
+  state = np.zeros(spec.packed_nelem, np.float32)
+  wanted = fe._input_hash({name: np.zeros(shape, np.float16) for name, shape in spec.input_shapes.items()})
+  output = np.zeros((1, 2576), np.float16)
+  now = sent = 0
+  begin = fe_jetlink.JetlinkClient.infer_begin
+
+  class DelayedState(np.ndarray):
+    def tobytes(self):
+      nonlocal now
+      if sent == 1:
+        now += prepare
+      return super().tobytes()
+
+  def send(*args, **kwargs):
+    nonlocal now, sent
+    seq = begin(*args, **kwargs)
+    sent += 1
+    if sent == 2:
+      now += transmit
+    return seq
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9) + 48_290_000
+
+  def drive(step):
+    nonlocal now
+    step(None, wanted, output.tobytes(), stimulus=(image, state, True))
+    now += MS
+    step(None, wanted, output.tobytes(), stimulus=(image, state.view(DelayedState), False))
+
+  def run(feeds):
+    nonlocal now
+    now += 1
+    return {'outputs': output}
+
+  monkeypatch.setattr(fe_jetlink.JetlinkClient, 'infer_begin', send)
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 2)
+  report, digest = fe._paced_frames(spec, run, drive, 2, clock=lambda: now, sleep=wait, observe=None, jetlink=True)
+  assert sent == (1 if expected == 'blocked' else 2)
+  assert report['jetlink_frames'] == (2 if expected == 'ok' else 1)
+  if expected == 'ok':
+    assert digest and not report['late'] and report['max_work_ns'] == fe.PERIOD_NS - 1
+  else:
+    assert digest is None and report['late'] and report['timing_failure_frame'] == 2
+    assert report['dispatch_offset_ns'] == 48_290_000 and report['early_setup_ns'] == MS
+    assert report['send_start_offset_ns'] == 48_290_000 + prepare
+    assert ('send_offset_ns' in report) == (expected == 'sent')
+    assert 'queue_start_offset_ns' not in report

@@ -211,6 +211,38 @@ def test_fe_plan_reserve_before_map_and_hash(runtime, monkeypatch, spare):  # no
   assert not r.live
 
 
+@pytest.mark.parametrize('fault', ('short', 'missing', 'exact', 'recovered'))
+def test_pending_allocation_uses_ram_after_inflight_sample(monkeypatch, fault):
+  from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor, trt_observation
+
+  floor, context = supervisor.RUNTIME_FLOOR, 128 << 20
+  samples = engine_experiments._BuildSamples()
+  samples.update(samples=1, host_memavailable_min_bytes=3 << 30)
+  available = 3 << 30
+
+  class InflightSample:
+    # Finish the periodic read precisely when the allocator waits on it.
+    def acquire(self, timeout):
+      nonlocal available
+      samples.update(samples=2, host_memavailable_min_bytes=floor + context - 1024)
+      available = {'short': floor + context - 1024, 'missing': None,
+                   'exact': floor + context, 'recovered': 3 << 30}[fault]
+      return True
+
+    def release(self):
+      pass
+
+  samples.read_lock = InflightSample()
+  monkeypatch.setattr(engine_experiments, 'fe_host_memory', lambda: dict(MemAvailable_bytes=available))
+  if fault in ('short', 'missing'):
+    with pytest.raises(MemoryError, match='2 GiB'):
+      trt_observation._reserve_fe_load(context, samples)
+  else:
+    trt_observation._reserve_fe_load(context, samples)
+  assert samples['samples'] == 2 and samples['host_memavailable_min_bytes'] == floor + context - 1024
+  assert samples.get('incomplete', False) is (fault == 'missing')
+
+
 @pytest.mark.parametrize('fault', ('sampled', 'lost', 'current', 'exact'))
 def test_reserve_after_last_plan_hash(runtime, monkeypatch, fault):  # noqa: F811
   from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor, trt_observation

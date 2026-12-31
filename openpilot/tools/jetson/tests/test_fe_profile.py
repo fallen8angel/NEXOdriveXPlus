@@ -327,7 +327,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
   ('jetlink_frames', None), ('jetlink_frames', 8512), ('jetlink_frames', 8513.), ('jetlink_frames', 9001),
   ('jetlink_resets', None), ('jetlink_resets', 60), ('jetlink_resets', 61.),
   ('img_cast_offset_ns', 1), ('big_img_cast_offset_ns', 1),
-  ('send_offset_ns', 1), ('queue_start_offset_ns', 1), ('img_queue_offset_ns', 1), ('big_img_queue_offset_ns', 1),
+  ('send_start_offset_ns', 1), ('send_offset_ns', 1), ('queue_start_offset_ns', 1), ('img_queue_offset_ns', 1), ('big_img_queue_offset_ns', 1),
   ('img_gather_offset_ns', 1), ('big_img_gather_offset_ns', 1),
   ('big_img_hash_offset_ns', 1), ('img_hash_offset_ns', 1), ('camera_hashed_bytes', 1),
   ('request_thread_ns', 0), ('hash_thread_ns', 0), ('reset_submitted', 0), ('reset_progress_offset_ns', 1),
@@ -356,7 +356,7 @@ def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
   assert '9,001회 통과' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('boundary', ['wait_offset_ns', 'dispatch_offset_ns', 'send_offset_ns', 'queue_start_offset_ns',
+@pytest.mark.parametrize('boundary', ['wait_offset_ns', 'dispatch_offset_ns', 'send_start_offset_ns', 'send_offset_ns', 'queue_start_offset_ns',
                                       'img_cast_offset_ns', 'big_img_cast_offset_ns', 'reset_progress_offset_ns', 'reset_submitted',
                                       'img_queue_offset_ns', 'big_img_queue_offset_ns', 'img_gather_offset_ns', 'big_img_gather_offset_ns',
                                       'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'request_thread_ns', 'hash_thread_ns',
@@ -373,6 +373,7 @@ def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, b
     with pytest.raises(fe_bench.Stop, match='GPU_9001'):
       fe_bench.summarize(json.loads(json.dumps(reply)), True, paced=True)
     text = capsys.readouterr().out
+    assert ('상태 복사 후 송신 직전' in text) == (boundary == 'send_start_offset_ns')
     assert ('엔진 호출 직전' in text) == (boundary == 'launch_offset_ns')
     assert ('GPU 버퍼 초기화 직전' in text) == (boundary == 'reset_offset_ns')
     if boundary == 'camera_hashed_bytes':

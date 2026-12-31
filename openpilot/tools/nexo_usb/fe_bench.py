@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'abae908ee3e3077bcfa835befe8256c83cbfdae0d6ad62467d437738648efc23'
+PAYLOAD_SHA = 'cfd24302ba7d54a135465fc321376b4983da7a7b7067cfc44b72131e1a96e3a8'
 
 
 class Stop(RuntimeError):
@@ -704,7 +704,7 @@ def validate_paced(reply, *, paced=True):
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                                      'request_thread_ns', 'hash_thread_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
-                                     'send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
+                                     'send_start_offset_ns', 'send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                                      'img_gather_offset_ns', 'big_img_gather_offset_ns',
                                      'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes',
                                      'hash_offset_ns', 'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted', 'launch_offset_ns',
@@ -921,7 +921,7 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
           if type(setup) is int and 0 <= setup < 1 << 63:
             print('예정 시각 전 입력 준비 소요', f'{setup / 1e6:.6f}ms')
           for key, title in (('ready_offset_ns', '입력 준비 후'), ('wait_offset_ns', '대기 직전 재확인'),
-                             ('dispatch_offset_ns', '요청 시작'),
+                             ('dispatch_offset_ns', '요청 시작'), ('send_start_offset_ns', '상태 복사 후 송신 직전'),
                              ('send_offset_ns', '로컬 요청 송신 후'), ('queue_start_offset_ns', '요청 대조 후 큐 처리 전'),
                              ('img_cast_offset_ns', '첫 카메라 변환 중'), ('big_img_cast_offset_ns', '두 번째 카메라 변환 중'),
                              ('img_queue_offset_ns', '첫 카메라 큐 입력 후'), ('big_img_queue_offset_ns', '두 번째 카메라 큐 입력 후'),

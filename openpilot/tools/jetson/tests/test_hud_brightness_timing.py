@@ -836,3 +836,72 @@ def test_brightness_flush_rechecks_fifo_after_usb_wait(stream, monkeypatch, next
   assert report['encoder_expired_count'] == int(next_picture == 'expired')
   assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 121, 121, 10, 14]
   assert panel.brightness == 65
+
+
+@pytest.mark.parametrize('mode', ['waiting_data', 'vehicle'])
+@pytest.mark.parametrize('delay', ['status', 'stdout', 'broken_pipe'])
+def test_input_transition_io_cannot_delay_or_cancel_submission(stream, monkeypatch, tmp_path, mode, delay):
+  from contextlib import nullcontext
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  monkeypatch.setattr(hud, 'waiting_frame', lambda *_a, **_kw: b'warning')
+  scene, records, sent = [None], [], []
+  monkeypatch.setattr(hud, 'read_snapshot', lambda **_kw: scene[0])
+  monkeypatch.setattr(stream.pipe, '_write_dump', sent.append)
+
+  def record(path, event):
+    assert path.name == 'hud-input.json'
+    records.append(event)
+    if event['mode'] == mode and delay == 'status':
+      stream.clock[0] += .060
+
+  def log(*_args, **_kw):
+    if records[-1]['mode'] == mode:
+      if delay == 'broken_pipe':
+        raise BrokenPipeError
+      if delay == 'stdout':
+        stream.clock[0] += .060
+
+  monkeypatch.setattr(hud, 'atomic_json', record)
+  monkeypatch.setattr(hud, 'print', log, raising=False)
+  render = hud.guarded_capture(lambda: nullcontext((b'vehicle', 80, 32)))
+  recovered = mode == 'vehicle'
+  for index, live in enumerate((not recovered, recovered, recovered)):
+    tick = 10. + index * .1
+    assert stream.clock[0] <= tick
+    stream.clock[0] = tick
+    # 60 ms left before the live scene expires, no renewal by the encoder.
+    scene[0] = dict(updated=tick - .44, session='a', params={'IsOnroad': 'MQ=='}) if live else None
+    with render() as frame:
+      stream.pipe.submit_rgba(*frame)
+      stream.clock[0] += .032
+      stream.pipe._hud_access_unit(frame[0])
+  ends = [at for cmd, _, at in stream.writes if cmd == 121][1::2]
+  assert [b - a for a, b in zip(ends, ends[1:], strict=False)] == pytest.approx([.100, .100])
+  assert sent == ([b'warning', b'vehicle', b'vehicle'] if recovered else [b'vehicle', b'warning', b'warning'])
+  assert [event['updated'] for event in records] == [10., 10.1]
+  assert records[-1]['mode'] == mode and records[-1]['last_gap']['event'] == 'snapshot_expired'
+  assert stream.trace.snapshot()['panel_gap_count'] == stream.pipe.hud_expired_frames == 0
+
+
+def test_input_transition_logs_after_release_without_masking_submit_failure(stream, monkeypatch, tmp_path):
+  from contextlib import contextmanager
+  events = []
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: dict(updated=10., session='s'))
+
+  @contextmanager
+  def capture():
+    try:
+      yield b'vehicle', 80, 32
+    finally:
+      events.append('released')
+
+  def closed(*_args, **_kwargs):
+    events.append('closed')
+    raise ValueError('I/O operation on closed file')
+
+  monkeypatch.setattr(hud, 'atomic_json', lambda _, event: events.append(event['mode']))
+  monkeypatch.setattr(hud, 'print', closed, raising=False)
+  with pytest.raises(RuntimeError, match='encoder error'), hud.guarded_capture(capture)():
+    raise RuntimeError('encoder error')
+  assert events == ['released', 'vehicle', 'closed']

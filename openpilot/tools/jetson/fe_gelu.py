@@ -619,6 +619,10 @@ def _exchange(link, stimulus, execute):
       raise ValueError('FE packed state changed before launch')
     return execute(feeds)
 
+  # The worker can lose the remainder of the slot between waking and
+  # snapshotting the FP32 feedback. Check again before entering Jetlink.
+  if link.request_checkpoint is not None:
+    link.request_checkpoint('send_start_offset_ns')
   result = link.exchange(*stimulus, checked)
   if state.tobytes() != words:
     raise ValueError('FE packed state changed after reply')
@@ -1080,7 +1084,7 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
 
 PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
-_REQUEST_TIMES = ('send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
+_REQUEST_TIMES = ('send_start_offset_ns', 'send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                        *_REQUEST_TIMES, 'request_thread_ns', 'hash_thread_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',

@@ -117,6 +117,17 @@ def _guard_portrait(renderer, context, deadline):
     yield frame
 
 
+def _record_input_change(event):
+  try:
+    atomic_json(RUNTIME / 'hud-input.json', event)
+  except OSError:
+    pass
+  try:
+    print('HUD input ' + json.dumps(event, separators=(',', ':')), flush=True)
+  except (OSError, ValueError):
+    pass  # A closed diagnostic stream cannot terminate the panel or mask a USB error.
+
+
 def guarded_capture(capture, source_for_frame=None, startup=None):
   last_mode, last_source, last_gap = None, {}, None
   remaining_profiles = 2
@@ -137,7 +148,7 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
           and all(callable(getattr(renderer, name, None)) for name in ('set_profile_enabled', 'profile_samples', 'clear_profile_samples'))
           and not renderer.profile_samples()):
         context = _first_capture(renderer, context, 2 - remaining_profiles)
-    with context as frame:
+    with ExitStack() as after_capture, context as frame:
       now = time.monotonic()
       rendered = now
       RENDER_TIMING['render_ms'] = (now - started) * 1000
@@ -190,12 +201,10 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
                       'tcp_state': link.get('state'), 'last_transport_error': link.get('last_transport_error'),
                       'last_hud_rx': rx, 'source_state': state, 'received_frame': link.get('hud_link'),
                       'rx_gap_s': link.get('hud_rx_gap_s'), 'store_ms': link.get('hud_store_ms')}
+        # Carrot submits to FFmpeg inside the capture context. Record the
+        # input time now, but defer file and log I/O until RGBA is released.
         event = {'updated': now, 'pid': os.getpid(), 'mode': mode, 'last_gap': last_gap}
-        try:
-          atomic_json(RUNTIME / 'hud-input.json', event)
-        except OSError:
-          pass
-        print('HUD input ' + json.dumps(event, separators=(',', ':')), flush=True)
+        after_capture.callback(_record_input_change, event)
         last_mode = mode
       HUD_TRACE.input(mode, reason=last_gap.get('reason') if mode == 'waiting_data' and last_gap else None,
                       age_s=now - source['updated'] if source is not None else None, now=now)

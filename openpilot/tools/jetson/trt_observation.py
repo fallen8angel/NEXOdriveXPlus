@@ -179,10 +179,9 @@ def _load_fe_plan(runtime, path, expected, on_fe_load=None, *, reserve_map=False
 
 def _reserve_fe_load(pending, samples=None):
   """Orin shares RAM. Count the remaining device and pinned-host allocations separately."""
-  from openpilot.tools.jetson.engine_experiments import _sampled_minimum, fe_host_memory
+  from openpilot.tools.jetson.engine_experiments import _sampled_ram, fe_host_memory
   from openpilot.tools.jetson.nexo_n16_candidate_supervisor import RUNTIME_FLOOR
-  free = fe_host_memory().get('MemAvailable_bytes')
-  minimum = _sampled_minimum(samples, 1, current=free) if samples is not None else free
+  free, minimum = _sampled_ram(samples, 1, read=fe_host_memory)
   # Only the current reading pays for pending allocations. A historical
   # low-water mark need only preserve the existing runtime floor.
   if type(free) is not int or not RUNTIME_FLOOR + pending <= free <= 16 << 30:

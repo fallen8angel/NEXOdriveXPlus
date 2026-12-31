@@ -407,28 +407,33 @@ def build_memory(path=None):
       sample()
 
 
-def _sampled_minimum(stats, required, *, current=...):
-  if isinstance(stats, _BuildSamples):
-    # Do not admit a build on a healthy *previous* value while a parser
-    # sample is still in flight. Never wait for the diagnostic file write.
-    if not stats.read_lock.acquire(timeout=1):
+def _sampled_minimum(stats, required):
+  return _sampled_ram(stats, required)[1]
+
+
+def _sampled_ram(stats, required, *, read=None):
+  # Finish any periodic read before measuring the RAM available for a
+  # pending allocation. The minimum alone only guards the runtime floor.
+  periodic = isinstance(stats, _BuildSamples)
+  if periodic and not stats.read_lock.acquire(timeout=1):
+    stats['incomplete'] = True
+    return None, None
+  try:
+    current = read().get('MemAvailable_bytes') if read is not None else None
+    if not periodic:
+      return current, current if stats is None else _validated_minimum(stats, required)
+    # A missing allocation check must survive a healthy final read.
+    if read is not None and (type(current) is not int or not 0 <= current <= 16 << 30):
       stats['incomplete'] = True
-      return None
-    try:
-      # Omitted reads are pure queries. A requested allocation check
-      # returning no valid measurement must survive a healthy final read.
-      if current is not ... and (type(current) is not int or not 0 <= current <= 16 << 30):
-        stats['incomplete'] = True
-      minimum = _validated_minimum(stats, required)
-      # Allocation checks can observe short dips missed by both boundary
-      # samples. Preserve the reading without increasing the sampler count
-      # or repairing missing/invalid evidence with a healthy live value.
-      if minimum is not None and type(current) is int and 0 <= current < minimum:
-        stats['host_memavailable_min_bytes'] = minimum = current
-      return minimum
-    finally:
+    minimum = _validated_minimum(stats, required)
+    # Preserve synchronous dips without increasing the sampler count
+    # or repairing missing/invalid evidence with a healthy live value.
+    if minimum is not None and type(current) is int and 0 <= current < minimum:
+      stats['host_memavailable_min_bytes'] = minimum = current
+    return current, minimum
+  finally:
+    if periodic:
       stats.read_lock.release()
-  return _validated_minimum(stats, required)
 
 
 def _validated_minimum(stats, required):
@@ -598,8 +603,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           return
         if type(fraction) not in (float, int) or key in low_water or key != next(expected_marks, None):
           raise MemoryError('Unexpected FE build checkpoint')
-        current = low_water[key] = _host_memory().get('MemAvailable_bytes')
-        minimum = _sampled_minimum(low_water, 1)
+        current, minimum = _sampled_ram(low_water, 1, read=_host_memory)
+        low_water[key] = current
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
           raise MemoryError('FE build reserve below 2 GiB or unknown at ' + key)
         if stage == 'fe_plan_digest':
@@ -619,8 +624,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         fe_gelu.require_reserve()
         # Parser memory may already have recovered. A recorded dip or a
         # failed read must still block the expensive native build itself.
-        minimum = _sampled_minimum(low_water, 1)
-        if minimum is None or minimum < 2 << 30:
+        current, minimum = _sampled_ram(low_water, 1, read=_host_memory)
+        if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
           raise MemoryError('FE sampled parser reserve below 2 GiB or unknown')
 
       resources = bounded_vendor_builder(builder, 256, allow_low_memory=True, no_compilation_cache=True, on_verified=parsed)
@@ -667,8 +672,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         # Check before each subsequent allocation, even for a sub-250ms load.
         if len(checkpoints) >= len(_LOAD_STEPS) or step != _LOAD_STEPS[len(checkpoints)]:
           raise MemoryError('Unexpected FE load checkpoint')
-        current = checkpoints[step] = fe_host_memory().get('MemAvailable_bytes')
-        minimum = _sampled_minimum(load_stats, 1)
+        current, minimum = _sampled_ram(load_stats, 1, read=fe_host_memory)
+        checkpoints[step] = current
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
           raise MemoryError('FE load reserve below 2 GiB or unknown')
 

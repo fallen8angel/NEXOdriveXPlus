@@ -334,7 +334,7 @@ def test_reject_before_trt(monkeypatch, tmp_path):
                                    'invalid_opt', 'invalid_aux', 'invalid_thread', 'invalid_workspace', 'invalid_tactic',
                                    'builder_dip', 'builder_missing', 'entry_dip', 'entry_missing',
                                    'builder_sample', 'entry_sample', 'builder_lost', 'entry_lost',
-                                   'parse_dip', 'parse_missing', 'plan_dip', 'plan_missing', 'plan_floor',
+                                   'parse_dip', 'parse_missing', 'parse_stale', 'parse_lost_live', 'plan_dip', 'plan_missing', 'plan_floor',
                                    'plan_short', 'plan_flip', 'plan_empty', 'plan_strided',
                                    'plan_hash_dip', 'plan_hash_missing', 'plan_hash_lost', 'plan_hash_sample',
                                    'plan_written_dip', 'plan_written_missing', 'plan_written_lost', 'plan_written_sample'])
@@ -383,7 +383,28 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       return None
 
   phase = 'builder'
+  waited = False
+  if fault in ('parse_stale', 'parse_lost_live'):
+    monitor = experiments._BuildSamples()
+    monitor.update(samples=1, host_memavailable_min_bytes=3 << 30)
+
+    class Inflight:
+      def acquire(self, timeout):
+        nonlocal waited
+        if phase == 'parse':
+          # A healthy periodic read ends just before the synchronous check.
+          waited = True
+          monitor['samples'] += 1
+        return True
+
+      def release(self):
+        pass
+
+    monitor.read_lock = Inflight()
+
   def measure():
+    if waited:
+      return {} if fault == 'parse_lost_live' else dict(MemAvailable_bytes=(2 << 30) - 1024)
     if fault == phase + '_sample':
       monitor['host_memavailable_min_bytes'] = (2 << 30) - 1024
     if fault == phase + '_lost':
@@ -514,6 +535,9 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       assert not plan.exists() and 'MemoryError' in row['error']
       assert row['failed_phase'] == 'building'
       assert phase == fault.split('_')[0]
+      if fault in ('parse_stale', 'parse_lost_live'):
+        assert waited and 'parser_trim' not in events
+        assert monitor['parser_before_release_bytes'] == (None if fault == 'parse_lost_live' else (2 << 30) - 1024)
       if fault.startswith(('builder_', 'entry_')):
         assert builder['parse_model'] is None and 'parser_heap' not in row
         assert ('network_flags' in builder) is fault.startswith('entry_')
