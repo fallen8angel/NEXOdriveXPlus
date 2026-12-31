@@ -466,7 +466,7 @@ def _zero(feeds):
   return {'outputs': np.zeros((1, 2576), np.float16)}
 
 
-@pytest.mark.parametrize('fault', ['none', 'source', 'candidate', 'version', 'provider', 'exit', 'late',
+@pytest.mark.parametrize('fault', ['none', 'source', 'candidate', 'version', 'provider', 'exit', 'late', 'trial_late',
                                    'source_drift', 'candidate_drift', 'source_swap', 'candidate_swap'])
 def test_serial_cpu_handoff_and_cli_deadline(monkeypatch, small_spec, fault, capsys):
   import sys
@@ -478,7 +478,9 @@ def test_serial_cpu_handoff_and_cli_deadline(monkeypatch, small_spec, fault, cap
 
   class Backend:
     def __init__(self, path, **options):
-      self.source = path.name != 'test.onnx'
+      self.source = path.name not in ('test.onnx', 'trial.onnx')
+      if not self.source and fault == 'trial_late':
+        assert path.name == 'trial.onnx' and options.pop('disable_prepacking') is True
       if not self.source and fault != 'exit':
         assert closed == [True]
       assert options == dict(threads=1, bounded_memory=True)
@@ -497,7 +499,7 @@ def test_serial_cpu_handoff_and_cli_deadline(monkeypatch, small_spec, fault, cap
       if fault == role + '_swap':
         self.session = SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'])
       if not self.source:
-        now[0] += 50_000_000 if fault in ('late', 'exit') else 1
+        now[0] += 50_000_000 if fault in ('late', 'exit', 'trial_late') else 1
       return _zero(feeds)
 
     def close(self):
@@ -517,7 +519,18 @@ def test_serial_cpu_handoff_and_cli_deadline(monkeypatch, small_spec, fault, cap
   monkeypatch.setattr(fe, 'export', lambda *_: dict(onnx=Path('test.onnx')))
   monkeypatch.setattr(fe, 'PACED_FRAMES', 3)
   monkeypatch.setattr(jetlink.spec, 'spec_from_onnx', lambda *a, **kw: small_spec)
-  monkeypatch.setattr(sys, 'argv', ['fe_continuous'] if fault == 'exit' else ['fe_continuous', '--separate'])
+  args = ['fe_continuous'] if fault == 'exit' else ['fe_continuous', '--separate']
+  if fault == 'trial_late':
+    from contextlib import nullcontext
+    from openpilot.tools.nexo_usb import fe_cpu_weights
+    args.append('--cpu-weight-trial')
+
+    def export_trial(candidate):
+      assert candidate.name == 'test.onnx' and closed == [True]
+      return nullcontext((Path('trial.onnx'), dict(cpu_plan_sha256='a'*64, cpu_weights_sha256='b'*64)))
+
+    monkeypatch.setattr(fe_cpu_weights, 'weight_trial', export_trial)
+  monkeypatch.setattr(sys, 'argv', args)
   if fault.endswith(('_swap', '_drift')):
     with pytest.raises(ValueError, match='backend'):
       bench.main()
@@ -528,11 +541,17 @@ def test_serial_cpu_handoff_and_cli_deadline(monkeypatch, small_spec, fault, cap
       bench.main()
     assert closed == sessions and False not in sessions
     return
-  assert bench.main() == int(fault in ('late', 'exit'))
+  assert bench.main() == int(fault in ('late', 'exit', 'trial_late'))
   import json
   report = json.loads(capsys.readouterr().out.splitlines()[-1])
   assert report['bit_exact'] and report['gpu_verified'] is False
   assert report['within_pair_budget'] is (fault == 'none')
+  if fault == 'trial_late':
+    assert report['cpu_weight_trial'] and report['cpu_prepacking'] is False
+    assert report['base_candidate_sha256'] == fe.CANDIDATE and 'candidate_sha256' not in report
+    assert report['cpu_plan_sha256'] == 'a'*64 and report['cpu_weights_sha256'] == 'b'*64
+  else:
+    assert report['candidate_sha256'] == fe.CANDIDATE and 'cpu_plan_sha256' not in report
   if fault != 'exit':
     assert report['reference_payload_bytes'] == 3 * (2 * 32 + 2576 * 2)
     assert closed == sessions == [True, False]

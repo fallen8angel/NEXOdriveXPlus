@@ -256,17 +256,29 @@ def failure_reason(error):
 
 
 def wait_for_snapshot(timeout=2., clock=time.monotonic, sleep=time.sleep, *, interval=.05, disconnected=None, until=None):
-  deadline = clock() + timeout
+  started = clock()
+  deadline = started + timeout
   if until is not None:
-    # A descheduled caller must not receive its entire relative budget again.
+    # The previous read already missed. Do not reacquire the snapshot
+    # lock after preemption has consumed the shared picture budget.
     deadline = min(deadline, until)
+    if started >= deadline:
+      return None
   value = read_snapshot()
   while value is None and clock() < deadline:
     if disconnected is not None and disconnected():
       break
-    sleep(max(0., min(interval, deadline - clock())))
+    remaining = deadline - clock()
+    if remaining <= 0:
+      break
+    sleep(min(interval, remaining))
+    # A receiver check or a late wake-up can exhaust the retry budget.
+    # This guard applies only to optional retries, never USB enable checks.
+    woke = clock()
+    if until is not None and woke >= deadline:
+      break
     # A scheduled 15 ms retry must not reuse the 20 ms cached miss.
-    value = read_snapshot(refresh_after=clock())
+    value = read_snapshot(refresh_after=woke)
   return value
 
 
@@ -661,12 +673,14 @@ def display_class(original, *, native=False):
         self._stream_brightness = (self.brightness, None)
         return changed
 
-    def flush_hud_brightness(self):
+    def flush_hud_brightness(self, idle=None):
       target = self._stream_brightness
       if target is not None and target[0] != self.brightness:
         with self._usb_lock:
           target = self._stream_brightness
-          if target is not None:
+          # The producer can queue the next picture while this writer
+          # waits for USB. Recheck before starting the atomic setting pair.
+          if target is not None and (idle is None or idle()):
             super().set_brightness(target[0])
 
     def open(self):

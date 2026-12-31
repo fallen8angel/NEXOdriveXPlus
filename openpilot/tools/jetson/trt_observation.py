@@ -194,6 +194,11 @@ def _reserve_fe_load(pending, samples=None):
 def _fe_load_layout(native, trt, spec, samples=None):
   """Use the independently checked Jetlink ModelSpec before allocating a context or buffers."""
   from openpilot.tools.jetson.nexo_n16_candidate_strong_precision import check_scalar_storage
+  # The FE builder sets max_aux_streams=0. Confirm the reloaded TRT 10.3
+  # engine also uses only the caller's stream before creating its context.
+  auxiliary = getattr(native, 'num_aux_streams', None)
+  if type(auxiliary) is not int or auxiliary != 0:
+    raise ValueError('Unexpected FE auxiliary stream count')
   shapes = {**spec.input_shapes, **spec.output_shapes}
   if len(spec.input_shapes) != 6 or len(spec.output_shapes) != 1 or len(shapes) != 7 or native.num_io_tensors != 7:
     raise ValueError('Unexpected FE load tensor count')

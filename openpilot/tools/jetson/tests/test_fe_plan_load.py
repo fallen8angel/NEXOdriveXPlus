@@ -288,6 +288,7 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 
 
 @pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
+                                    'aux_missing', 'aux_active', 'aux_negative', 'aux_boolean', 'aux_float',
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'low_output', 'reset_alloc',
                                     'sampled_layout', 'sampled_stream', 'sampled_device', 'sampled_host', 'sampled_mask', 'sampled_lost', 'sampled_exact',
                                     'stream_null', 'stream_default', 'stream_legacy', 'stream_thread', 'stream_negative',
@@ -341,6 +342,8 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
   context = 128 << 20
   floor = supervisor.RUNTIME_FLOOR
   native.device_memory_size_v2 = context
+  if fault != 'aux_missing':
+    native.num_aux_streams = {'aux_active': 1, 'aux_negative': -1, 'aux_boolean': False, 'aux_float': 0.}.get(fault, 0)
   invalid_streams = {'stream_null': None, 'stream_default': 0, 'stream_legacy': 1, 'stream_thread': 2,
                      'stream_negative': -1, 'stream_overflow': 1 << 64, 'stream_float': 7.0, 'stream_text': '7'}
   if fault in invalid_streams or fault in ('stream_wrapped', 'stream_wrapped_default', 'stream_abort'):
@@ -514,6 +517,10 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     assert r.events.count('host_free') == 8 and r.events.index('sync') < r.events.index('host_free')
     assert r.events.count('free') == 7 and r.events.count('stream_destroy') == 1
     assert engine.fe_reset_mask is None and not engine.cleanup_errors
+  elif fault.startswith('aux_'):
+    with pytest.raises(ValueError, match='auxiliary stream'):
+      checked(r.plan, expected_plan_sha256=plan)
+    assert not r.events  # No context, stream or CUDA allocation.
   elif fault.startswith(('bind_', 'address_')):
     with pytest.raises(RuntimeError, match='failed to bind'):
       checked(r.plan, expected_plan_sha256=plan)

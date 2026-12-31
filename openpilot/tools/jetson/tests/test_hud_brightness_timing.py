@@ -738,3 +738,101 @@ def test_mirror_cache_does_not_block_the_next_picture_on_a_second_snapshot(strea
   assert report['last_write_mono'] == pytest.approx(10.1042)
   assert not rereads and len(chunks) == 4
   assert saved == ([{'updated': updated, 'mirror': 1}] if snapshot == 'fresh' else [])
+
+
+@pytest.mark.parametrize('phase', ['entry', 'receiver_check', 'wake'])
+def test_late_snapshot_retry_does_not_block_warning_or_recovery(stream, monkeypatch, tmp_path, phase):
+  from contextlib import nullcontext
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '1')
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  monkeypatch.setattr(hud, 'waiting_frame', lambda *_a, **_kw: b'warning')
+  stream.panel.start_h264_stream(4)
+  stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'vehicle')
+  previous = stream.clock[0]
+  cutoff = hud.RENDER_TIMING['snapshot_retry_until']
+  clock = stream.clock
+  clock[0] = previous + .080
+  scene = dict(updated=previous, session='s', hud_ncm_session='a' * 32, params={'IsOnroad': 'MQ=='})
+  late_reads = []
+
+  def missing(**kwargs):
+    if clock[0] >= cutoff:
+      late_reads.append(clock[0])
+      clock[0] += .020  # Another reader holds the snapshot lock.
+    return None
+
+  def disconnected():
+    if phase == 'receiver_check':
+      clock[0] = cutoff + .005
+    return False
+
+  def sleep(delay):
+    clock[0] += delay + (.010 if phase == 'wake' else 0.)
+
+  wait = hud.wait_for_snapshot
+  def retry(budget, **options):
+    if phase == 'entry':
+      clock[0] = cutoff + .005
+    return wait(budget, clock=lambda: clock[0], sleep=sleep, **options)
+
+  monkeypatch.setattr(hud, 'receiver_disconnected', disconnected)
+  monkeypatch.setattr(hud, 'wait_for_snapshot', retry)
+  monkeypatch.setattr(hud, 'read_snapshot', missing)
+  capture = hud.guarded_capture(lambda: nullcontext((b'vehicle', 80, 32)), lambda: scene)
+  for expected in (b'warning', b'vehicle'):
+    with capture() as (pixels, width, height):
+      assert pixels == expected
+      stream.pipe.submit_rgba(pixels, width, height)
+    # Explicit enable checks on USB chunks always run, even after the retry cutoff.
+    monkeypatch.setattr(hud, 'read_snapshot', lambda **_kw: scene)
+    clock[0] += .032
+    stream.pipe._hud_access_unit(pixels)
+    if expected == b'warning':
+      interval = clock[0] - previous
+      clock[0] += .064
+  report = stream.trace.snapshot()
+  assert interval == pytest.approx(.1412)
+  assert not late_reads and report['panel_gap_count'] == 0
+  assert report['completed_writes'] == 3 and report['vehicle_writes'] == 2
+
+
+@pytest.mark.parametrize('next_picture', ['live', 'expired', 'closing'])
+def test_brightness_flush_rechecks_fifo_after_usb_wait(stream, monkeypatch, next_picture):
+  # The FIFO is empty after writing a warning. A fresh vehicle frame
+  # arrives while the writer is waiting to send an ordinary brightness.
+  panel, pipe, clock = stream.panel, stream.pipe, stream.clock
+  panel.set_brightness(65)
+  hud.RENDER_TIMING.update(display_mode='waiting_data', capture_mono=clock[0], frame_expires_mono=None)
+  pipe.submit_rgba(b'warning', 80, 32)
+  lock = panel._usb_lock
+
+  class InterleavedLock:
+    def __enter__(self):
+      monkeypatch.setattr(panel, '_usb_lock', lock)
+      clock[0] += .064
+      if next_picture == 'closing':
+        pipe._closing = True
+      else:
+        stream.submit(10.125 if next_picture == 'live' else 10.09)
+      clock[0] += .032  # Encoding overlaps the wait for the USB lock.
+      return lock.__enter__()
+
+    def __exit__(self, *args):
+      return lock.__exit__(*args)
+
+  monkeypatch.setattr(pipe, '_record_h264_unit', lambda *_: monkeypatch.setattr(panel, '_usb_lock', InterleavedLock()))
+  pipe._hud_access_unit(b'warning')
+  monkeypatch.setattr(pipe, '_record_h264_unit', lambda *_: None)
+  if next_picture == 'closing':
+    assert [cmd for cmd, _, _ in stream.writes] == [121, 121]
+    return
+  pipe._hud_access_unit(b'vehicle')
+  report = stream.trace.snapshot()
+  ends = [at for cmd, _, at in stream.writes if cmd == 121][1::2]
+  assert ends[1] - ends[0] == pytest.approx(.1002)
+  assert report['panel_gap_count'] == 0 and report['vehicle_writes'] == int(next_picture == 'live')
+  assert report['encoder_expired_count'] == int(next_picture == 'expired')
+  assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 121, 121, 10, 14]
+  assert panel.brightness == 65

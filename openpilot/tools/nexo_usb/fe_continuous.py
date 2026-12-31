@@ -424,7 +424,7 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
   return result
 
 
-def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, on_slow=None, native_cast=False):
+def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, on_slow=None, native_cast=False, weight_trial=False):
   """Build the reference locally. Never accept a cache, another machine's outputs or a GPU verdict."""
   from openpilot.tools.jetson.fe_jetlink import Replay
   from openpilot.tools.jetson.fe_ort import VERSION
@@ -433,8 +433,11 @@ def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, o
     if digest(source) != MODEL_SHA or digest(candidate) != fe.CANDIDATE:
       raise ValueError('FE replay model changed')
 
-  def play(reference):
-    with closing(CPUReference(candidate, threads=1, bounded_memory=True)) as test:
+  if weight_trial and (not separate or platform.machine() != 'x86_64'):
+    raise ValueError('FE CPU weight trial requires a serial workstation replay')
+
+  def play(reference, model=candidate, **options):
+    with closing(CPUReference(model, threads=1, bounded_memory=True, **options)) as test:
       link = Replay(spec) if cast is None else Replay(spec, image_cast=cast)
       return compare(spec, None, reference, fe.checked_cpu_runner(test, {'img', 'big_img'}, VERSION), frames,
                      progress, link=link, on_slow=on_slow)
@@ -452,11 +455,19 @@ def run_cpu(source, candidate, spec, frames, *, separate=False, progress=None, o
   if separate:
     prepared = time.monotonic_ns()
     check_models()
-    report = play(saved)
+    if weight_trial:
+      from openpilot.tools.nexo_usb.fe_cpu_weights import weight_trial as expanded
+      with expanded(candidate) as (model, metadata):
+        ready = time.monotonic_ns()
+        report = play(saved, model, disable_prepacking=True)
+        report.update(cpu_weight_trial=True, cpu_prepacking=False, plan_prepare_s=(ready - prepared) / 1e9, **metadata)
+    else:
+      report = play(saved)
     report.update(reference_prepare_s=(prepared - start) / 1e9, reference_payload_bytes=sum(map(len, saved.rows)))
   report['cpu_total_s'] = (time.monotonic_ns() - start) / 1e9
   check_models()
-  report.update(native_cast=native_cast, machine=platform.machine(), ort_version=VERSION, source_sha256=MODEL_SHA, candidate_sha256=fe.CANDIDATE)
+  report.update(native_cast=native_cast, machine=platform.machine(), ort_version=VERSION, source_sha256=MODEL_SHA)
+  report['base_candidate_sha256' if weight_trial else 'candidate_sha256'] = fe.CANDIDATE
   return report
 
 
@@ -465,7 +476,10 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--separate', action='store_true', help='Close the original CPU session before loading the candidate')
   parser.add_argument('--native-cast', action='store_true', help='Test the pinned Jetlink C camera conversion on Linux')
+  parser.add_argument('--cpu-weight-trial', action='store_true', help='Use a temporary ORT plan for the separate workstation candidate')
   args = parser.parse_args()
+  if args.cpu_weight_trial and not args.separate:
+    parser.error('--cpu-weight-trial requires --separate')
   if platform.machine() != 'x86_64':
     raise RuntimeError('Workstation CPU test only')
   from importlib.util import find_spec
@@ -486,7 +500,7 @@ def main():
       print(json.dumps(dict(slow_pair_ns=row)))
 
     report = run_cpu(source, Path(trial['onnx']), spec, fe.PACED_FRAMES, separate=args.separate, progress=progress, on_slow=slow_pair,
-                     native_cast=args.native_cast)
+                     native_cast=args.native_cast, weight_trial=args.cpu_weight_trial)
     print(json.dumps(report, allow_nan=False), flush=True)
     return 0 if report['bit_exact'] and report['within_pair_budget'] else 1
 

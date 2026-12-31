@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'a5054fb006479394f4d762dcbe6cd90ecefb3dbb0125fdd1573c160c129c9b6e'
+PAYLOAD_SHA = 'abae908ee3e3077bcfa835befe8256c83cbfdae0d6ad62467d437738648efc23'
 
 
 class Stop(RuntimeError):
@@ -707,7 +707,7 @@ def validate_paced(reply, *, paced=True):
                                      'send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                                      'img_gather_offset_ns', 'big_img_gather_offset_ns',
                                      'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes',
-                                     'hash_offset_ns', 'reset_offset_ns', 'launch_offset_ns',
+                                     'hash_offset_ns', 'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted', 'launch_offset_ns',
                                      'engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns',
                                      'readback_submit_offset_ns', 'readback_submitted', 'readback_sync_offset_ns',
                                      'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns'))
@@ -929,6 +929,7 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
                              ('hash_start_offset_ns', '입력 지문 확인 전'),
                              ('big_img_hash_offset_ns', 'big_img 마지막 지문 계산 구간 후'), ('img_hash_offset_ns', 'img 마지막 지문 계산 구간 후'),
                              ('hash_offset_ns', '입력 지문 검사 시점'), ('reset_offset_ns', 'GPU 버퍼 초기화 직전'),
+                             ('reset_progress_offset_ns', 'GPU 버퍼 초기화 중 다음 전송 직전'),
                              ('launch_offset_ns', '엔진 호출 직전'), ('engine_done_offset_ns', '추론 응답 복사 후'),
                              ('readback_start_offset_ns', '역전송 검사 준비 후'), ('readback_ready_offset_ns', '마지막 역전송 요청 직전'),
                              ('readback_submit_offset_ns', '마지막 역전송 요청 후'), ('readback_sync_offset_ns', '역전송 동기화 후'),
@@ -944,6 +945,10 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
           hashed = metrics.get('camera_hashed_bytes')
           if type(hashed) is int and 0 < hashed <= 2 * 12 * 128 * 256 * 2:
             print('두 카메라 지문 계산에 반영한 바이트', hashed)
+          resets = metrics.get('reset_submitted')
+          # At most six input resets and one correction per non-camera byte before the output reset.
+          if type(resets) is int and 0 <= resets <= 6 + 2 * (24 * 512 + 25 * 8 + 2 + 2):
+            print('GPU 초기화 명령 제출', resets, '건 · 완료 여부는 별도 확인이 필요합니다.')
           submitted = metrics.get('readback_submitted')
           if type(submitted) is int and 1 <= submitted <= 7:
             print('검사 역전송 요청', submitted, '/ 7건 · 완료 여부는 별도 확인이 필요합니다.')

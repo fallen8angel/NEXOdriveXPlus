@@ -738,7 +738,7 @@ def require_reserve():
     raise MemoryError('FE experiment requires 2 GiB available host memory')
 
 
-def reset_gpu_buffers(engine, expected=None):
+def reset_gpu_buffers(engine, expected=None, checkpoint=None):
   import numpy as np
   # FE bindings are checked before warmup. A full D2H copy can still carry a
   # stale result if the device failed to rewrite any output. Queue the same
@@ -759,13 +759,19 @@ def reset_gpu_buffers(engine, expected=None):
       # when many low bytes in the 24-frame history are 0xff.
       np.bitwise_and(binding.host.view(np.uint16), 0xff, out=mask)
       np.bitwise_not(mask, out=mask)
+      if checkpoint is not None:
+        checkpoint()
       cudart.memcpy_h2d_async(base, mask.ctypes.data, binding.nbytes, engine.stream)
       continue
+    if checkpoint is not None:
+      checkpoint()
     cudart.check(cudart._rt.cudaMemsetAsync(base, 0xff, binding.nbytes, engine.stream))
     # Neither byte of any UINT8 pixel expanded to FP16 can be 0xff.
     # Keep byte corrections on small inputs and engines without a mask.
     if name not in ('img', 'big_img'):
       for offset in np.flatnonzero(binding.host.view(np.uint8) == 0xff):
+        if checkpoint is not None:
+          checkpoint()
         cudart.check(cudart._rt.cudaMemsetAsync(base + int(offset), 0xfe, 1, engine.stream))
   if expected is None:  # Warm-up has no original CPU frame.
     output.host.fill(float('nan'))
@@ -776,13 +782,15 @@ def reset_gpu_buffers(engine, expected=None):
     bits = output.host.view(np.uint16).reshape(-1)
     np.bitwise_and(np.frombuffer(expected, dtype=np.uint16), 0xff, out=bits)
     np.bitwise_xor(bits, 0x7eff, out=bits)
+  if checkpoint is not None:
+    checkpoint()
   cudart.memcpy_h2d_async(output.device_ptr, output.host_ptr, output.nbytes, engine.stream)
   return output.host
 
 
 def gpu_snapshot(engine, runner, stages=None, expected=None, before_launch=None):
   try:
-    host = reset_gpu_buffers(engine, expected)
+    host = reset_gpu_buffers(engine, expected, getattr(before_launch, 'reset_checkpoint', None))
     if stages is not None:
       stages.append(time.perf_counter_ns())
     if before_launch is not None:
@@ -1077,7 +1085,8 @@ _REQUEST_TIMES = ('send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_n
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                        *_REQUEST_TIMES, 'request_thread_ns', 'hash_thread_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                        'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'hash_offset_ns',
-                       'reset_offset_ns', 'launch_offset_ns', 'engine_done_offset_ns', 'readback_start_offset_ns',
+                       'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted',
+                       'launch_offset_ns', 'engine_done_offset_ns', 'readback_start_offset_ns',
                        'readback_ready_offset_ns', 'readback_submit_offset_ns', 'readback_submitted', 'readback_sync_offset_ns',
                        'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
 
@@ -1363,18 +1372,37 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         raise ValueError('FE paced input history changed')
       check_hash_time()
 
+      last_reset, submitted = None, 0
+
       def before_reset():
+        nonlocal last_reset
         # Binding validation and pinned copies can exhaust the slot before
         # even the first asynchronous reset. Do not issue GPU work then.
         if 'reset_offset_ns' in request_times or launched is not None:
           raise ValueError('Unexpected FE reset check')
-        reset_at = tick()
-        request_times['reset_offset_ns'] = reset_at - slot
-        if not hashed <= reset_at < deadline:
+        last_reset = tick()
+        request_times['reset_offset_ns'] = last_reset - slot
+        if not hashed <= last_reset < deadline:
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
           result.update(request_times)
           raise Finished
+
+      def reset_checkpoint():
+        # Check before every asynchronous submission, including single-byte
+        # corrections. Only preceding commands have been submitted so far.
+        nonlocal last_reset, submitted
+        if last_reset is None or launched is not None:
+          raise ValueError('Unexpected FE reset submission')
+        stamp = tick()
+        if not last_reset <= stamp < deadline:
+          result.update(request_times)
+          result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
+                        dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
+                        reset_progress_offset_ns=stamp - slot, reset_submitted=submitted)
+          raise Finished
+        last_reset = stamp
+        submitted += 1
 
       def before_launch():
         nonlocal launched
@@ -1383,7 +1411,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         if launched is not None or 'reset_offset_ns' not in request_times:
           raise ValueError('Duplicate FE launch check or missing reset check')
         launched = tick()
-        if not slot + request_times['reset_offset_ns'] <= launched < deadline:
+        if not last_reset <= launched < deadline:
           result.update(request_times)
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
@@ -1414,6 +1442,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         required_io = _readback_steps(len(feeds))
         io_index = 0
         before_launch.before_reset = before_reset
+        before_launch.reset_checkpoint = reset_checkpoint
         before_launch.readback_checkpoint = readback_checkpoint
         actual = run(_readonly_feeds(feeds), expected=data, before_launch=before_launch)
         if launched is None:

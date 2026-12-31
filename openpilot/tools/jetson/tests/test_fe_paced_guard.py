@@ -252,3 +252,66 @@ def test_linux_wait_retries_same_absolute_slot_and_propagates_errors(monkeypatch
   with pytest.raises(OSError) as err:
     wait(457_000_000_000)
   assert err.value.errno == errno.EINVAL and requests[-1][2] == (457, 0)
+
+
+@pytest.mark.parametrize('submitted', range(9))
+@pytest.mark.parametrize('rollback', [False, True])
+def test_expiry_during_gpu_reset_stops_remaining_transfers(monkeypatch, submitted, rollback):
+  """Use real FE binding sizes, one byte correction and the pinned feature mask."""
+  import sys
+  from openpilot.tools.jetson.tests.test_fe_bindings import fe_engine
+
+  engine, _ = fe_engine()
+  engine.graph_exec, engine.stream = object(), 7
+  mask = np.empty(engine.inputs['features_buffer'].shape, np.uint16)
+  engine.fe_reset_mask, engine._fe_reset_ptr = mask, mask.ctypes.data
+  engine.run = lambda: pytest.fail('Expired slot reached inference')
+  feeds = {name: b.host.copy() for name, b in engine.inputs.items()}
+  feeds['desire_pulse'].view(np.uint16).flat[0] = 0x3bff
+  now = 0
+  commands, drained = [], []
+
+  def interrupt():
+    nonlocal now
+    if len(commands) == submitted:
+      now = now - 1 if rollback else fe.PERIOD_NS
+    else:
+      now += 1
+
+  reset = fe.reset_gpu_buffers
+
+  def start(*args):
+    interrupt()  # A preemption after before_reset can invalidate the very first command.
+    return reset(*args)
+
+  monkeypatch.setattr(fe, 'reset_gpu_buffers', start)
+
+  def submit(ptr, *args):
+    commands.append(ptr)
+    assert args[-1] == engine.stream
+    interrupt()
+    return (0,)
+
+  cuda = SimpleNamespace(_rt=SimpleNamespace(cudaMemsetAsync=submit), check=lambda status: None,
+                         memcpy_h2d_async=submit, stream_sync=drained.append)
+  monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(cudart=cuda))
+
+  def drive(step):
+    nonlocal now
+    now += 17 * MS
+    step(feeds, fe._input_hash(feeds), engine.outputs['outputs'].host.tobytes())
+
+  run, _ = fe.pinned_replay(engine)
+  report, digest = fe._paced_frames(None, run, drive, 1, clock=lambda: now, sleep=None, observe=None, jetlink=False)
+  addresses = [b.device_ptr for b in engine.inputs.values()]
+  addresses.insert(3, addresses[2])  # Correct the low byte of the first desire value.
+  addresses.append(engine.outputs['outputs'].device_ptr)
+  assert commands == addresses[:submitted]
+  assert drained == [engine.stream] and digest is None
+  assert report['late'] == report['timing_failure_frame'] == 1 and report['io_readbacks'] == 0
+  assert report['reset_offset_ns'] == 17 * MS
+  if submitted < len(addresses):
+    assert report['reset_submitted'] == submitted and report['reset_progress_offset_ns'] == now
+    assert 'launch_offset_ns' not in report
+  else:
+    assert report['launch_offset_ns'] == now

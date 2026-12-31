@@ -609,8 +609,12 @@ def pipeline_class(original, timing):
       self._write_dump(raw)
       self._record_h264_unit('ffmpeg', raw, chunks)
       # No settings between chunks or ahead of a queued picture.
-      if self._flush_brightness is not None and not self._closing and not self._hud_frames:
-        self._flush_brightness()
+      if self._flush_brightness is not None and self._output_idle():
+        self._flush_brightness(self._output_idle)
+
+    def _output_idle(self):
+      # Single reader. Never acquire the producer lock inside the USB lock.
+      return not self._closing and not self._hud_frames
 
     def _send_picture(self, chunks, mode, marks, expires, render_bounds=None):
       """Return the expiry time only if nothing was written."""

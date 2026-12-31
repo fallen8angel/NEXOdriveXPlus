@@ -483,13 +483,17 @@ def test_hangul_blocks_verify_every_rectangle_and_pixel_before_restoring(monkeyp
     assert len(calls) == int(fault not in ('code', 'count', 'pbo'))
 
 
-@pytest.mark.parametrize('mode', ['trial', 'disabled', 'not_owner', 'foreign', 'warm', 'plain'])
+@pytest.mark.parametrize('mode', ['trial', 'native', 'unknown', 'disabled', 'not_owner', 'foreign', 'warm', 'plain'])
 def test_atlas_points_do_not_pin_an_unused_tuple(monkeypatch, mode):
   from functools import lru_cache
   import hashlib
   from array import array
   monkeypatch.setenv('NEXO_PANEL_OWNER', '0' if mode == 'not_owner' else '1')
   monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '0' if mode == 'disabled' else '1')
+  if mode == 'native':
+    monkeypatch.delenv('NEXO_FE_HUD_RENDERER_TRIAL')
+  if mode == 'unknown':
+    monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', 'other')
   rl = object()
 
   @lru_cache(maxsize=1)
@@ -505,6 +509,6 @@ def test_atlas_points_do_not_pin_an_unused_tuple(monkeypatch, mode):
   points = atlas._atlas_points(renderer, rl)
   assert len(points) == 11940
   assert hashlib.sha256(array('i', points)).hexdigest() == '9fd6886fce63f206a1600d923fe5ffaefaa2378822be07649bfe0f61b79d90ae'
-  assert load.cache_info().currsize == int(mode not in ('trial', 'plain'))
+  assert load.cache_info().currsize == int(mode not in ('trial', 'native', 'plain'))
   assert load.cache_info().hits == int(mode == 'warm')
   assert load() == points

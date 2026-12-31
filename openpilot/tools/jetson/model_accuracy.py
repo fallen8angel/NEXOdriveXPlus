@@ -15,7 +15,7 @@ CASES = 8
 
 class CPUReference:
   """Execute the unchanged graph with explicit CPU provider and no graph fusion."""
-  def __init__(self, path, *, threads=2, bounded_memory=False):
+  def __init__(self, path, *, threads=2, bounded_memory=False, disable_prepacking=False):
     import onnxruntime as ort
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
@@ -27,19 +27,29 @@ class CPUReference:
       # Same opt-in CPU allocator policy as the N16 partition comparison.
       options.enable_cpu_mem_arena = False
       options.enable_mem_pattern = False
+    if disable_prepacking:
+      # Workstation trial only. Prepacking a formerly dynamic Gemm weight
+      # changes the CPU accumulation order on some ORT builds.
+      options.add_session_config_entry('session.disable_prepacking', '1')
     self.session = ort.InferenceSession(str(path), sess_options=options, providers=['CPUExecutionProvider'])
-    # Check the live session, as in the N16 CPU parity harness. Requesting
-    # a provider alone does not establish the origin of the reference.
-    providers = self.session.get_providers()
-    if providers != ['CPUExecutionProvider']:
+    try:
+      # Check the live session, as in the N16 CPU parity harness. Requesting
+      # a provider alone does not establish the origin of the reference.
+      if disable_prepacking and self.session.get_session_options().get_session_config_entry('session.disable_prepacking') != '1':
+        raise ValueError('FE CPU prepacking still enabled')
+      providers = self.session.get_providers()
+      if providers != ['CPUExecutionProvider']:
+        raise ValueError('FE reference requires an exclusive CPU provider')
+      self.names = [v.name for v in self.session.get_outputs()]
+      self.fp16_images = {v.name for v in self.session.get_inputs()
+                          if v.name in ('img', 'big_img') and v.type == 'tensor(float16)'}
+      self.evidence = {'backend': 'onnxruntime', 'version': ort.__version__, 'provider': providers[0],
+                       'graph_optimization': 'disabled', 'original_gpu_reference': False,
+                       'checked_uint8_to_fp16_images': sorted(self.fp16_images)}
+    except BaseException:
+      # Construction failed before the caller could enter closing().
       self.close()
-      raise ValueError('FE reference requires an exclusive CPU provider')
-    self.names = [v.name for v in self.session.get_outputs()]
-    self.fp16_images = {v.name for v in self.session.get_inputs()
-                        if v.name in ('img', 'big_img') and v.type == 'tensor(float16)'}
-    self.evidence = {'backend': 'onnxruntime', 'version': ort.__version__, 'provider': providers[0],
-                     'graph_optimization': 'disabled', 'original_gpu_reference': False,
-                     'checked_uint8_to_fp16_images': sorted(self.fp16_images)}
+      raise
 
   def run(self, feeds):
     import numpy as np

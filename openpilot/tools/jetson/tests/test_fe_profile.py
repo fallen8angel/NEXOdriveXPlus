@@ -330,7 +330,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
   ('send_offset_ns', 1), ('queue_start_offset_ns', 1), ('img_queue_offset_ns', 1), ('big_img_queue_offset_ns', 1),
   ('img_gather_offset_ns', 1), ('big_img_gather_offset_ns', 1),
   ('big_img_hash_offset_ns', 1), ('img_hash_offset_ns', 1), ('camera_hashed_bytes', 1),
-  ('request_thread_ns', 0), ('hash_thread_ns', 0),
+  ('request_thread_ns', 0), ('hash_thread_ns', 0), ('reset_submitted', 0), ('reset_progress_offset_ns', 1),
   ('engine_done_offset_ns', 1), ('readback_start_offset_ns', 1), ('readback_ready_offset_ns', 1),
   ('readback_submit_offset_ns', 1), ('readback_sync_offset_ns', 1), ('readback_submitted', 1),
   ('hash_start_offset_ns', 1), ('finished_offset_ns', 1), ('hash_offset_ns', 0), ('reset_offset_ns', 0), ('launch_offset_ns', 1), ('returned_offset_ns', 1),
@@ -357,14 +357,14 @@ def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
 
 
 @pytest.mark.parametrize('boundary', ['wait_offset_ns', 'dispatch_offset_ns', 'send_offset_ns', 'queue_start_offset_ns',
-                                      'img_cast_offset_ns', 'big_img_cast_offset_ns',
+                                      'img_cast_offset_ns', 'big_img_cast_offset_ns', 'reset_progress_offset_ns', 'reset_submitted',
                                       'img_queue_offset_ns', 'big_img_queue_offset_ns', 'img_gather_offset_ns', 'big_img_gather_offset_ns',
                                       'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'request_thread_ns', 'hash_thread_ns',
                                       'engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns',
                                       'readback_submit_offset_ns', 'readback_sync_offset_ns', 'readback_submitted',
                                       'hash_start_offset_ns', 'reset_offset_ns', 'launch_offset_ns', 'finished_offset_ns'])
 def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, boundary):
-  value = {'camera_hashed_bytes': 262144, 'readback_submitted': 2}.get(boundary, 50_000_000)
+  value = {'camera_hashed_bytes': 262144, 'readback_submitted': 2, 'reset_submitted': 0}.get(boundary, 50_000_000)
   fields = {'timing_failure_frame': 114, 'ready_offset_ns': -900, boundary: value}
   for late in (0, 1):
     reply = paced_reply(late=late, **fields)
@@ -377,6 +377,8 @@ def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, b
     assert ('GPU 버퍼 초기화 직전' in text) == (boundary == 'reset_offset_ns')
     if boundary == 'camera_hashed_bytes':
       assert '반영한 바이트 262144' in text
+    elif boundary == 'reset_submitted':
+      assert 'GPU 초기화 명령 제출 0 건' in text
     elif boundary == 'readback_submitted':
       assert '역전송 요청 2 / 7건' in text
     else:
