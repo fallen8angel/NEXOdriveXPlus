@@ -792,7 +792,7 @@ def display_class(original, *, native=False):
         try:
           from openpilot.tools.jetson import boot_display
           # The final chunk already checked the enable flag. Do not block
-          # the next IDR on a second snapshot lock or re-read the fallback.
+          # the next IDR on a second snapshot lock.
           received = value.get('updated') if value else None
           remember = getattr(boot_display, 'remember_mirror', None)
           if remember is None:

@@ -6869,6 +6869,32 @@ def bulk_target(net, ids):
   interface = number(target / 'bInterfaceNumber')
   require(target.name == f'{device.name}:{config}.{interface}'
           and (ids != (0x04d8, 0x1234) or (config, interface) == (1, 3)), 'Changed AI interface mapping')
+  if ids == (0x04d8, 0x1234):
+    # The detached AGNOS owner publishes precisely NCM control/data, ADB and AI.
+    # A valid slot 3 alone cannot attest the other functions on this enumeration.
+    peers = set(device.glob(device.name + ':*')) - {target}
+    require(len(peers) == 3 and ncm in peers, 'Missing AGNOS companion interfaces')
+    classes, occupied = set(), set(addresses)
+    for peer in peers:
+      slot = number(peer / 'bInterfaceNumber')
+      require(not peer.is_symlink() and 0 <= slot < 3 and peer.name == f'{device.name}:1.{slot}', 'Changed AGNOS companion slot')
+      cls = number(peer / 'bInterfaceClass')
+      classes.add(cls)
+      if peer == ncm:
+        require(cls == 2 and number(peer / 'bInterfaceSubClass') == 13, 'Changed NCM control interface')
+      elif cls == 255:
+        require(number(peer / 'bInterfaceSubClass') == 0x42 and number(peer / 'bInterfaceProtocol') == 1, 'Changed ADB interface')
+      # IN and OUT may share a number, but never the full endpoint address.
+      active = []
+      for ep in peer.glob('ep_*'):
+        addr = number(ep / 'bEndpointAddress')
+        require(not ep.is_symlink() and ep.name == f'ep_{addr:02x}' and addr not in occupied, 'Ambiguous AGNOS endpoint')
+        occupied.add(addr)
+        active.append(addr)
+      if peer != ncm:
+        active.sort()
+        require(len(active) == 2 and 1 <= active[0] <= 15 and 129 <= active[1] <= 143, 'Missing active NCM or ADB endpoints')
+    require(classes == {2, 10, 255}, 'Missing NCM data or ADB interface')
   return int((device / 'busnum').read_text()), int((device / 'devnum').read_text()), config, interface, in_addr, out_addr
 
 
@@ -6944,9 +6970,12 @@ def ai_usb_fd(iface, target):
 @contextmanager
 def bulk_host(ids):
   import usb1
+  from socket import if_nametoindex
   from openpilot.selfdrive.modeld.jetlink import protocol as wire
   from openpilot.tools.jetson.transport.usbbulk import UsbBulkTransport
-  net = Path('/sys/class/net') / usb_interface() / 'device'
+  iface = usb_interface()
+  index = if_nametoindex(iface)
+  net = Path('/sys/class/net') / iface / 'device'
   target = bulk_target(net, ids)
   bus, address, config, interface, ep_in, ep_out = target
   from contextlib import ExitStack
@@ -6966,6 +6995,8 @@ def bulk_host(ids):
         dev = handle.getDevice()
         require((dev.getVendorID(), dev.getProductID(), dev.getDeviceAddress()) == (*ids, address)
                 and dev.getBusNumber() in (0, bus), 'Wrapped USB identity changed')
+      # A fallback route to another cdc_ncm adapter must not attest this claim.
+      require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed before AI claim')
       require(handle.getConfiguration() == config and bulk_target(net, ids) == target, 'Changed USB configuration')
       handle.claimInterface(interface)
       try:
@@ -6982,7 +7013,7 @@ def bulk_host(ids):
       else:
         handle.close()
   require(bulk_target(net, ids) == target, 'USB changed during AI replay')
-  usb_interface()
+  require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed during AI replay')
 
 
 def bulk_ffs(reader, writer):

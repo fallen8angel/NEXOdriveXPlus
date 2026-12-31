@@ -3,8 +3,10 @@
 Only the byte stream is local. No endpoints, engine uploads, controller, HUD or vehicle messages.
 The guarded temporary engine is already loaded and verified by the caller.
 """
+from copy import deepcopy
 import threading
 from types import SimpleNamespace
+import weakref
 
 import numpy as np
 
@@ -92,6 +94,28 @@ def _check_input_bytes(buf, payload, image, state):
     raise LinkError('Unexpected FE Jetlink input size')
 
 
+def _model_contract(spec):
+  # Comma and the server use distinct dataclasses for the same wire spec.
+  if spec is None:
+    return None
+  return (spec.sha256, spec.nbytes, spec.frame_skip, spec.checkpoint,
+          spec.input_shapes, spec.output_shapes, spec.output_slices)
+
+
+def _watch_reset(ring, name, pending):
+  # Observe only this disposable server's four rings. Holding a bound
+  # method on its own ring would retain the camera storage until cyclic GC.
+  owner, reset = weakref.ref(ring), type(ring).reset
+
+  def checked_reset():
+    if name not in pending:
+      raise LinkError('Unexpected FE Jetlink queue reset')
+    reset(owner())
+    pending.remove(name)
+
+  ring.reset = checked_reset
+
+
 class Replay:
   """Only dispatch INFER_REQ. Leave input hashes, launch deadline and device readbacks in the FE runner."""
 
@@ -100,6 +124,11 @@ class Replay:
       raise ValueError('Unexpected FE Jetlink spec')
     queues, self.inputs = recurrent_buffers(spec, original=False, image_cast=image_cast, borrow_images=True)
     self._cameras = queues.img_q, queues.big_img_q
+    self._pending_resets = set()
+    self._steps = 0
+    self._rings = {name: getattr(queues, name) for name in ('img_q', 'big_img_q', 'desire_q', 'feat_q')}
+    for name, ring in self._rings.items():
+      _watch_reset(ring, name, self._pending_resets)
     self.engine = SimpleNamespace(last_gpu_us=0, run=None)  # Slot timing comes from the FE runner.
     loaded = Loaded(spec.sha256, spec, self.engine, queues, self.inputs)
     host = SimpleNamespace(lock=threading.Lock(), loaded=loaded, telemetry=NoTelemetry(), frame_stats=FrameStats(maxlen=1))
@@ -108,17 +137,41 @@ class Replay:
     self.session.request = Request(spec.sha256, spec.nbytes, spec.frame_skip)
     self.client = JetlinkClient(stream, name='nexo-fe-bench')
     self.client.spec = spec
+    self._contract = deepcopy(_model_contract(spec))  # Frozen specs still contain mutable dictionaries.
+    self._request = self.session.request
     self.request_size = spec.infer_req_nbytes
     self.image_shape, self.state_size = spec.warped_shape, spec.packed_nelem
     self.completed = self.resets = 0
     self.request_checkpoint = None
     self._call = self._expected_wire = None
 
+  def _verify_model(self):
+    # A session compares the loaded engine with its current request.
+    # Even if both agree, this bench may only replay the original FE model.
+    loaded = self.session.host.loaded
+    if (self.session.request != self._request or loaded is None or loaded.sha256 != MODEL_SHA
+        or _model_contract(loaded.spec) != self._contract or _model_contract(self.client.spec) != self._contract
+        or loaded.engine is not self.engine or loaded.host_inputs is not self.inputs):
+      raise LinkError('Changed FE Jetlink model contract')
+
+  def _verify_history(self):
+    self._verify_model()
+    # A reset flag alone cannot distinguish a missing reset from a
+    # successful one on a zero-filled history. Also verify the last push,
+    # where a changed ring or head would have no next frame to expose it.
+    if self._pending_resets:
+      raise LinkError('Missing FE Jetlink queue reset')
+    queues = self.session.host.loaded.queues
+    for name, ring in self._rings.items():
+      if getattr(queues, name, None) is not ring or ring.head != self._steps % ring.n:
+        raise LinkError('Changed FE Jetlink queue history')
+
   def run(self):
     # Session._infer has decoded the frame and advanced its own PolicyQueues.
     call, self._call = self._call, None
     if call is None:
       raise LinkError('Unexpected FE Jetlink engine call')
+    self._verify_history()
     values = call(self.inputs)
     if set(values) != {'outputs'} or values['outputs'].shape != (1, 2576) or values['outputs'].dtype != np.float16:
       raise ValueError('Unexpected FE Jetlink engine outputs')
@@ -134,6 +187,7 @@ class Replay:
       if (image.shape != self.image_shape or image.dtype != np.uint8 or not image.flags.c_contiguous
           or state.shape != (self.state_size,) or state.dtype != np.float32 or not state.flags.c_contiguous):
         raise LinkError('Unexpected FE Jetlink input layout')
+      self._verify_model()
       checkpoint = self.request_checkpoint
       stream.request_checkpoint = checkpoint
       try:
@@ -166,8 +220,12 @@ class Replay:
         for camera in self._cameras:
           camera.checkpoint = checkpoint
       stream.reply_header = None
+      if reset:
+        self._pending_resets.update(self._rings)
+      self._steps = 1 if reset else self._steps + 1
       self.session.handle(request)
       wire = self.client.infer_end(seq)
+      self._verify_history()
       timings = self.client.last_timings
       if (stream.rx.available or type(timings) is not tuple or len(timings) != 3 or any(type(t) is not int for t in timings)
           or stream.reply_header != (fid, P.Status.OK, *timings)):

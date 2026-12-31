@@ -123,13 +123,30 @@ def test_bulk_endpoint_scope(host, fault):
     bench.bulk_target(net, (0x1209, 1))
 
 
-@pytest.mark.parametrize('fault', ['ncm_number', 'wrong_config', 'other_interface', 'endpoint_name', 'endpoint_alias'])
-def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, host, fault):
+@pytest.fixture
+def agnos_host(host):
   net, ai = host
   files(ai.parent, idVendor='04d8', idProduct='1234')
-  ids = (0x04d8, 0x1234)
   ai = ai.rename(ai.with_name('1-4:1.3'))
   files(ai, bInterfaceNumber='03')
+  # Same endpoint numbers in opposite directions are not an address collision.
+  for index, (cls, sub, protocol, addresses) in enumerate((('02', '0d', '00', ('81',)),
+                                                           ('0a', '00', '01', ('82', '06')),
+                                                           ('ff', '42', '01', ('87', '02')))):
+    other = net.with_name(f'1-4:1.{index}')
+    files(other, bInterfaceNumber=f'{index:02x}', bInterfaceClass=cls, bInterfaceSubClass=sub, bInterfaceProtocol=protocol)
+    for address in addresses:
+      files(other / ('ep_'+address), bEndpointAddress=address)
+  return net, ai
+
+
+@pytest.mark.parametrize('fault', ['ncm_number', 'wrong_config', 'other_interface', 'endpoint_name', 'endpoint_alias',
+                                   'missing_adb', 'missing_data', 'changed_adb', 'changed_ncm', 'wrong_slot', 'extra',
+                                   'adb_out', 'ncm_in', 'changed_net', 'idle_data', 'missing_adb_in'])
+def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, agnos_host, fault):
+  net, ai = agnos_host
+  ids = (0x04d8, 0x1234)
+  adb, data = (ai.with_name(f'1-4:1.{i}') for i in (2, 1))
   assert bench.bulk_target(net, ids) == (1, 4, 1, 3, 0x86, 7)
   if fault == 'ncm_number':
     files(ai, bInterfaceNumber='00')
@@ -138,14 +155,40 @@ def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, host, fa
     files(ai.parent, bConfigurationValue=2)
   elif fault == 'other_interface':
     files(ai, bInterfaceNumber='02')
+    adb.rename(adb.with_name('absent'))
     ai.rename(ai.with_name('1-4:1.2'))
   elif fault == 'endpoint_name':
     files(ai / 'ep_86', bEndpointAddress='81')
-  else:
+  elif fault == 'endpoint_alias':
     (ai / 'ep_86').rename(net / 'ep_86')
     (ai / 'ep_86').symlink_to(net / 'ep_86')
+  elif fault == 'missing_adb':
+    adb.rename(adb.with_name('absent'))
+  elif fault == 'missing_data':
+    data.rename(data.with_name('absent'))
+  elif fault == 'changed_adb':
+    files(adb, bInterfaceProtocol='ff')
+  elif fault == 'changed_ncm':
+    files(net, bInterfaceSubClass='06')
+  elif fault == 'wrong_slot':
+    files(adb, bInterfaceNumber='03')
+  elif fault == 'extra':
+    files(ai.with_name('1-4:1.4'), bInterfaceNumber='04')
+  elif fault == 'adb_out':
+    files((adb / 'ep_02').rename(adb / 'ep_07'), bEndpointAddress='07')
+  elif fault == 'ncm_in':
+    files((data / 'ep_82').rename(data / 'ep_86'), bEndpointAddress='86')
+  elif fault == 'idle_data':
+    (data / 'ep_82').rename(data / 'removed')
+    (data / 'ep_06').rename(data / 'disabled')
+  elif fault == 'missing_adb_in':
+    (adb / 'ep_87').rename(adb / 'removed')
+  elif fault == 'changed_net':
+    (net / 'driver').rename(adb / 'driver')
+    net = adb
   monkeypatch.setitem(sys.modules, 'usb1', SimpleNamespace(USBContext=lambda: pytest.fail('opened libusb')))
   monkeypatch.setattr(bench, 'usb_interface', lambda: 'test')
+  monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 7)
   monkeypatch.setattr(bench, 'bulk_target', lambda path, ids, resolve=bench.bulk_target: resolve(net, ids))
   with pytest.raises(ValueError), bench.bulk_host(ids):
     pytest.fail('claimed USB')
@@ -176,6 +219,7 @@ def test_libusb_claim_only_ai(monkeypatch, host, claim):
 
   monkeypatch.setitem(sys.modules, 'usb1', SimpleNamespace(USBContext=context, SPEED_SUPER=4))
   monkeypatch.setattr(bench, 'usb_interface', lambda: 'test')
+  monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 7)
   monkeypatch.setattr(bench, 'bulk_target', lambda path, ids, resolve=bench.bulk_target: resolve(net, ids))
   with pytest.raises(OSError, match='stopped' if claim else 'busy'), bench.bulk_host((0x1209, 1)) as stream:
     assert stream.wire_protocol is wire and (stream.ep_in, stream.ep_out) == (0x86, 7)

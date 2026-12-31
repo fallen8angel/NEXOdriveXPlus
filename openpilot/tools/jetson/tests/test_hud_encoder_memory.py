@@ -818,3 +818,30 @@ def test_native_warning_tiles_use_verified_panel_only(monkeypatch, width, option
     rows = encoder._waiting_rows(width, 1920, True, False, bool(offline))
     assert isinstance(rows, encoder._WarningTiles) is (option is None)
     assert encoder.waiting_frame(width, 1920, True, False, offline=bool(offline)) == original
+
+
+@pytest.mark.parametrize('width', [462, 464])
+@pytest.mark.parametrize('preload', [False, True])
+def test_native_vehicle_no_expanded_warning_during_conversion(monkeypatch, width, preload):
+  # The first neutral picture is written synchronously, but its encoded IDR
+  # may still be in the pipe. Only compressed fallback state is needed then.
+  timing = dict(display_mode='vehicle', capture_mono=10., frame_expires_mono=10.5, portrait_upload=True)
+  pipeline = _panel_pipeline(monkeypatch, timing, width)
+  pipeline._native_yuv = True
+  records = []
+  monkeypatch.setattr(encoder, '_compact_warnings', True)
+  def write(self, data, w, h):
+    records.append((len(data), encoder.waiting_frame.cache_info().currsize))
+
+  monkeypatch.setattr(type(pipeline).__bases__[0], 'submit_rgba', write)
+  if preload:
+    pipeline._layout = (width, 1920, True, False)
+    pipeline._safe_idr = b'neutral'
+    pipeline._waiting_cached = True
+    for offline in (False, True):
+      encoder.waiting_frame(width, 1920, True, False, offline=offline)
+  pipeline.submit_rgba(b'car', width, 1920)
+  assert records == ([(3, 0)] if preload else [(width * 1920 * 4, 1), (3, 0)])
+  assert encoder._waiting_rows.cache_info().currsize == (2 if preload else 1)
+  assert isinstance(encoder._neutral_rows(width, 1920), encoder._WarningTiles)
+  assert pipeline._safe_idr == (b'neutral' if preload else None)

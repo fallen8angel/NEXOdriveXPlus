@@ -59,6 +59,8 @@ def fe_engine():
   'startup_graph_skipped_byte', 'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
   'startup_graph_swap', 'startup_graph_after', 'startup_raw_overwrite', 'startup_graph_overwrite',
   'transient_graph', 'transient_after_first', 'transient_before_final', 'timeout_after_first', 'timeout_before_final', 'timeout_load', 'timeout_feed',
+  'transient_reset_raw', 'transient_reset_graph', 'transient_reset_sample', 'transient_reset_final',
+  'timeout_reset_raw', 'timeout_reset_graph', 'timeout_reset_sample', 'timeout_reset_final',
   'feed_entry', 'feed_second', 'feed_unknown', 'feed_precision', 'feed_partial_model',
   'preload_low', 'preload_low_after', 'postload_low', 'postload_units', 'postload_duplicate', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered', 'load_total',
@@ -102,9 +104,15 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     native.get_tensor_mode = lambda n: 'in'
 
   calls = []
+  # Run a plain warmup, optionally a captured graph, then 3+2 benchmarks and a final replay.
+  reset_fault = fault.partition('_reset_')[2] if fault.startswith(('timeout_reset_', 'transient_reset_')) else ''
+  stop_at = {'raw': 1, 'graph': 2, 'sample': 6, 'final': 7}.get(reset_fault)
+  resets = launches = 0
   device = np.zeros_like(items['outputs'].host)
 
   def upload(dst, src, size, stream):
+    nonlocal resets
+    resets += 1
     assert (dst, src, size, stream) == (items['outputs'].device_ptr, items['outputs'].host_ptr, 5152, 7)
     if fault == 'failed_reset':
       raise RuntimeError('simulated sentinel transfer failure')
@@ -113,6 +121,14 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   engine.stream, engine.graph_exec = 7, None
   transfers = InputTransfers(engine, upload, monkeypatch)
   transfers.device_output = device
+  if reset_fault in ('raw', 'graph'):
+    sync = transfers.stream_sync
+    def sync_warm(stream):
+      if resets == stop_at and not transfers.pending:
+        calls.append('drain')
+      else:
+        sync(stream)
+    transfers.stream_sync = sync_warm
   if fault in ('input_reset_failure', 'failed_reset'):
     # A failed reset drains outstanding writes before the first D2H audit.
     def drain(stream):
@@ -142,7 +158,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert items[key].host.tobytes() == bytes(items[key].nbytes)
     if fault != 'startup_none':
       engine.run()
-    if fault.startswith('startup_graph_') or fault in ('valid', 'transient_graph'):
+    if fault.startswith('startup_graph_') or fault in ('valid', 'transient_graph') or reset_fault == 'graph':
       engine.graph_exec = object()
       if fault != 'startup_graph_missing':
         engine.run()
@@ -156,6 +172,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     return 'simulated'
 
   def run():
+    nonlocal launches
+    launches += 1
     if warming:
       phase = 'graph' if engine.graph_exec is not None else 'raw'
       if phase == 'graph' and fault == 'transient_graph':
@@ -304,7 +322,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     else:
       if phase[-1] == 'postload':
         # RAM recovers before the last benchmark readback.
-        if ((fault == 'transient_graph' and engine.graph_exec is not None and 'graph' not in calls)
+        if ((fault.startswith('transient_reset_') and resets == stop_at and launches < resets)
+            or (fault == 'transient_graph' and engine.graph_exec is not None and 'graph' not in calls)
             or (fault == 'transient_after_first' and calls.count('run') == 1)
             or (fault == 'transient_before_final' and calls.count('run') == 5)):
           return sample.replace('2097152', '2097151')
@@ -345,6 +364,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     slots = fe_gelu.PACED_FRAMES * fe_gelu.PERIOD_NS
     trigger = 1 if fault == 'timeout_after_first' else 5
     def clock():
+      if reset_fault:
+        return deadline - slots + int(resets >= stop_at)
       if fault == 'timeout_load':
         return deadline - slots + int('loaded' in phase)
       if fault == 'timeout_feed':
@@ -410,6 +431,17 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert phase[-1] == 'deserialized' and row['load_checkpoints']['deserialized'] is None
     if fault in ('load_plan', 'load_deserialized', 'load_context'):
       assert phase[-1] == fault[5:] and row['load_checkpoints'][phase[-1]] == floor - 1024
+  elif reset_fault:
+    assert launches == stop_at - 1 and resets == stop_at
+    assert calls[-1] == 'close' and 'fe_benchmark_repeats' not in row
+    warm_reset = reset_fault in ('raw', 'graph')
+    if warm_reset:
+      assert calls == ['warm', 'drain', 'close']
+    if fault.startswith('timeout_'):
+      assert row['failed_phase'] == 'fe_paced_budget' and row['paced_remaining_ns'] == slots - 1
+    else:
+      assert row['failed_phase'] == 'synthetic_inference' and 'MemoryError' in row['error']
+      assert row['inference_checkpoints']['warm' if warm_reset else 'benchmark'] == floor - 1024
   elif fault.startswith('transient_'):
     assert calls == ['warm'] + ['run'] * {'transient_graph': 0, 'transient_after_first': 1, 'transient_before_final': 5}[fault] + ['close']
     assert row['failed_phase'] == 'synthetic_inference' and 'MemoryError' in row['error']

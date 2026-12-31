@@ -18,6 +18,12 @@ def remember_mirror(value):
   if value is not None:
     try:
       mode = int(base64.b64decode(value['params'].get('ClusterHudMirror', ''), validate=True) or b'0') & 1
+      # The boot fallback consumes a setting, never a heartbeat. The HUD
+      # writer checks it after completed pictures. Avoid a redundant file
+      # replacement on that thread, but repair a missing or damaged record.
+      saved = read_fresh(MIRROR, float('inf'), value['updated'], 128)
+      if saved is not None and type(saved.get('mirror')) is int and saved['mirror'] == mode:
+        return mode
       atomic_json(MIRROR, {'updated': value['updated'], 'mirror': mode})
       return mode
     except (OSError, ValueError, KeyError):

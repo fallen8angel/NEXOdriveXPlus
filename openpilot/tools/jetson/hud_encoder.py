@@ -512,6 +512,11 @@ def pipeline_class(original, timing):
       if prime:
         # Match guarded_capture's cache key so priming and a later input gap share one neutral frame.
         super().submit_rgba(waiting_frame(*layout, offline=False), width, height)
+      if self._native_yuv and frame['display_mode'] == 'vehicle' and (prime or self._waiting_cached):
+        # FFmpeg has consumed the synchronous neutral input. Drop expanded
+        # warnings before allocating the vehicle's YUV buffer. Neither the
+        # tile cache nor the reader's independent fallback IDR is affected.
+        waiting_frame.cache_clear()
       # Only the single RGBA producer touches this mark. Exclude priming.
       self._yuv_ready = None
       started = time.monotonic()

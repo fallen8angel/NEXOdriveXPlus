@@ -1086,3 +1086,38 @@ def test_recovered_snapshot_trace_does_not_hold_up_steady_vehicle(stream, monkey
   ends = [at for cmd, _, at in stream.writes if cmd == 121][1::2]
   assert [b - a for a, b in zip(ends, ends[1:], strict=False)] == pytest.approx([.128, .072])
   assert report['vehicle_writes'] == 3 and report['panel_gap_count'] == stream.pipe.hud_expired_frames == 0
+
+
+@pytest.mark.parametrize('mode', [0, 1])
+def test_same_mirror_does_not_delay_next_picture(stream, monkeypatch, tmp_path, mode):
+  from openpilot.tools.jetson import boot_display
+  settings = tmp_path / 'panel-settings.json'
+  monkeypatch.setattr(boot_display, 'MIRROR', settings)
+  write = boot_display.atomic_json
+  write(settings, dict(updated=9.5, mirror=mode))
+  def slow(path, value):
+    stream.clock[0] += .160
+    write(path, value)
+
+  monkeypatch.setattr(boot_display, 'atomic_json', slow)
+  monkeypatch.setattr(hud, 'atomic_json', lambda *_: None)
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: dict(updated=9.95, params={'IsOnroad': 'MQ==', 'ClusterHudMirror': ('MA==', 'MQ==')[mode]}))
+  stream.panel.next_status = 0.
+  for tick in (10., 10.1):
+    stream.clock[0] = max(stream.clock[0], tick)
+    stream.submit(tick + .5)
+    stream.pipe._hud_access_unit(b'vehicle')
+  gap = stream.writes[-1][2] - stream.writes[1][2]
+  assert gap == pytest.approx(.100)
+  assert stream.trace.snapshot()['panel_gap_count'] == 0
+
+
+@pytest.mark.parametrize('old', [None, b'{}', b'invalid', b'{"updated":9,"mirror":true}', b'{"updated":9,"mirror":0}'])
+def test_mirror_replaces_missing_damaged_or_changed_setting(monkeypatch, tmp_path, old):
+  from openpilot.tools.jetson import boot_display
+  settings = tmp_path / 'panel-settings.json'
+  monkeypatch.setattr(boot_display, 'MIRROR', settings)
+  if old:
+    settings.write_bytes(old)
+  assert boot_display.remember_mirror(dict(updated=10., params={'ClusterHudMirror': 'MQ=='})) == 1
+  assert boot_display.read_fresh(settings, float('inf'), now=10.) == dict(updated=10., mirror=1)

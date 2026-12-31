@@ -767,6 +767,13 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                 rng.uniform(-2, 2, binding.shape) if not trial['full_model'] else np.zeros(binding.shape))
       feeds[name] = np.asarray(values, dtype=binding.dtype)
 
+    def reset_benchmark():
+      # Queuing the stream-ordered sentinel can block. Check again before
+      # launching inference, still outside benchmark_engine's timed call.
+      check_synthetic_room('benchmark')
+      fe_gelu.reset_gpu_buffers(engine, expected=expected)
+      check_synthetic_room('benchmark')
+
     def prepare(index):
       if trial['name'] == fe_gelu.TRIAL:
         from openpilot.tools.jetson.engine_candidates import load_verified_inputs
@@ -774,8 +781,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           verify_pinned()
         load_verified_inputs(engine, feeds)
         if index is not None:
-          check_synthetic_room('benchmark')
-          fe_gelu.reset_gpu_buffers(engine, expected=expected)
+          reset_benchmark()
       else:
         for name, value in feeds.items():
           np.copyto(engine.host_input(name), value)
@@ -819,8 +825,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                               {n: b.dtype for n, b in engine.outputs.items()}, samples=samples, verify=check_repeat)
     if trial['name'] == fe_gelu.TRIAL:
       verify_pinned()
-      check_synthetic_room('benchmark')
-      fe_gelu.reset_gpu_buffers(engine, expected=expected)
+      reset_benchmark()
       values = engine.run()
       validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
       check_repeat(values)

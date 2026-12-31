@@ -96,7 +96,7 @@ def test_only_ai_can_be_claimed(worker, monkeypatch, fault):
 
 
 @pytest.mark.parametrize('fault', ['ok', 'busy', 'wrong_device', 'no_sudo', 'timeout', 'empty', 'wrong_tag', 'extra', 'no_wrap', 'interrupted',
-                                   'release_error', 'close_error'])
+                                   'release_error', 'close_error', 'rename_open', 'rename_end', 'index_open', 'index_end'])
 def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
   events, passed = [], []
   def helper(cmd, **kw):
@@ -174,7 +174,11 @@ def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
   monkeypatch.setattr(socket, 'recv_fds', receive)
   monkeypatch.setattr(subprocess, 'run', helper)
   monkeypatch.setitem(sys.modules, 'usb1', SimpleNamespace(USBContext=context, SPEED_SUPER=4))
-  worker.update(usb_interface=lambda: 'enx123', bulk_target=lambda net, ids: TARGET)
+  def switched(kind):
+    return (fault == f'{kind}_open' and 'wrap' in events) or (fault == f'{kind}_end' and 'close' in events)
+
+  monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 8 if switched('index') else 7)
+  worker.update(usb_interface=lambda: 'enx456' if switched('rename') else 'enx123', bulk_target=lambda net, ids: TARGET)
   progress = {}
   def run():
     with worker['bulk_ready'](progress) as stream:
@@ -182,12 +186,16 @@ def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
       events.append('ready')
       if fault == 'interrupted':
         raise InterruptedError('cancel')
-  if fault in ('ok', 'interrupted', 'release_error', 'close_error'):
+  if fault in ('ok', 'interrupted', 'release_error', 'close_error', 'rename_end', 'index_end'):
     if fault == 'ok':
       run()
     elif fault == 'interrupted':
       with pytest.raises(InterruptedError):
         run()
+    elif fault in ('rename_end', 'index_end'):
+      with pytest.raises(ValueError, match='NCM'):
+        run()
+      assert progress['phase'] == 'bulk_host_release'
     else:
       with pytest.raises(OSError, match=fault.split('_')[0]):
         run()
@@ -200,7 +208,7 @@ def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
     assert 'private' not in str(failure.value)
     assert progress == {'phase': 'bulk_host_open'} and 'ready' not in events
     assert (('claim', 3) in events) == (fault == 'busy')
-    assert ('close' in events) == (fault in ('busy', 'wrong_device'))
+    assert ('close' in events) == (fault in ('busy', 'wrong_device', 'rename_open', 'index_open'))
   for fd in passed:
     with pytest.raises(OSError):
       os.fstat(fd)

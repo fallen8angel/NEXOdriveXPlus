@@ -851,7 +851,7 @@ def checked_warm(engine, feeds, *, verify):
     verify()
     _check_reset_sources(engine, feeds)
     verify_pinned_inputs(engine, feeds)
-    values = gpu_snapshot(engine, run, expected=outputs[0] if outputs else None)
+    values = gpu_snapshot(engine, run, expected=outputs[0] if outputs else None, before_launch=verify)
     if engine.graph_exec is not graph:
       raise ValueError('FE graph changed during a warm inference')
     verify_device_inputs(engine, feeds, verify, snapshot=values['outputs'])

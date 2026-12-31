@@ -1637,3 +1637,126 @@ def test_jetlink_checks_each_reset_before_launch(small_spec, monkeypatch, fault)
     with pytest.raises(ValueError, match='reset'):
       play()
     assert calls == frames - 1
+
+
+@pytest.mark.parametrize('fault', ['missing', 'double', 'hidden149', 'after_reply', 'changed_head', 'changed_ring'])
+@pytest.mark.parametrize('name', ['img_q', 'big_img_q', 'feat_q', 'desire_q'])
+def test_continuous_counts_server_ring_resets_not_requested_flags(small_spec, monkeypatch, name, fault):
+  from jetlink.queues import PolicyQueues
+  from openpilot.tools.jetson import engine_experiments, fe_jetlink
+
+  # Zero histories make a missing first, duplicated or unrequested reset
+  # invisible to both the input digest and the complete output comparison.
+  frames = 150
+  now = calls = 0
+  monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+
+  def zeros(spec, count):
+    for _ in range(count):
+      yield np.zeros(spec.warped_shape, np.uint8), np.zeros(12, np.float32)
+
+  monkeypatch.setattr(fe, 'recurrent_stimuli', zeros)
+  saved = bench._capture(small_spec, frames, _zero)
+  reset, step, reply = PolicyQueues.reset, PolicyQueues.step_into, fe_jetlink.Session._send
+
+  def altered_reset(queues):
+    if fault == 'missing':
+      for field in ('img_q', 'big_img_q', 'feat_q', 'desire_q'):
+        if field != name:
+          getattr(queues, field).reset()
+    else:
+      reset(queues)
+      if fault == 'double':
+        getattr(queues, name).reset()
+
+  def altered_step(queues, *args):
+    if fault == 'hidden149' and calls == 148:
+      getattr(queues, name).reset()
+    step(queues, *args)
+    if fault == 'changed_head' and calls == frames - 1:
+      ring = getattr(queues, name)
+      ring.head = (ring.head + 1) % ring.n
+
+  def altered_reply(session, *args, **kwargs):
+    reply(session, *args, **kwargs)
+    if fault == 'after_reply' and calls == frames:
+      getattr(session.host.loaded.queues, name).reset()
+    if fault == 'changed_ring' and calls == frames:
+      from copy import copy
+      queues = session.host.loaded.queues
+      setattr(queues, name, copy(getattr(queues, name)))
+
+  monkeypatch.setattr(PolicyQueues, 'reset', altered_reset)
+  monkeypatch.setattr(PolicyQueues, 'step_into', altered_step)
+  monkeypatch.setattr(fe_jetlink.Session, '_send', altered_reply)
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal now, calls
+    simulate_reset(before_launch, feeds)
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    calls += 1
+    now += 2_000_000
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  with pytest.raises(fe_jetlink.LinkError, match='queue (reset|history)'):
+    bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=frames * fe.PERIOD_NS)
+  assert calls == {'missing': 0, 'double': 0, 'hidden149': 148, 'after_reply': frames,
+                   'changed_head': frames - 1, 'changed_ring': frames}[fault]
+
+
+@pytest.mark.parametrize('stage', ['begin', 'queue', 'reply'])
+@pytest.mark.parametrize('fault', ['aligned', 'size', 'loaded_spec', 'client_spec', 'slice'])
+def test_local_replay_pins_original_model_even_if_both_sides_switch(small_spec, monkeypatch, stage, fault):
+  from dataclasses import replace
+  from openpilot.tools.jetson import fe_jetlink
+
+  link = fe_jetlink.Replay(small_spec)
+  image = np.zeros(small_spec.warped_shape, np.uint8)
+  state = np.zeros(small_spec.packed_nelem, np.float32)
+  calls = []
+
+  def change():
+    current = link.session.request
+    loaded = link.session.host.loaded
+    wrong = replace(small_spec, sha256='a' * 64)
+    if fault == 'aligned':
+      # The server's normal request vs loaded check still passes.
+      loaded.sha256 = wrong.sha256
+      link.session.request = replace(current, sha256=wrong.sha256)
+    elif fault == 'size':
+      link.session.request = replace(current, nbytes=current.nbytes + 1)
+    elif fault == 'slice':
+      monkeypatch.setitem(loaded.spec.output_slices, 'hidden_state', slice(0, 512))
+    elif fault == 'loaded_spec':
+      loaded.spec = wrong
+    else:
+      link.client.spec = wrong
+
+  if stage == 'begin':
+    change()
+  else:
+    obj, name = (link.session.host.loaded.queues, 'step_into') if stage == 'queue' else (link.client, 'infer_end')
+    original = getattr(obj, name)
+
+    def switch(*args, **kwargs):
+      result = original(*args, **kwargs)
+      change()
+      return result
+
+    monkeypatch.setattr(obj, name, switch)
+
+  def run(feeds):
+    calls.append(1)
+    return _zero(feeds)
+
+  with pytest.raises(fe_jetlink.LinkError, match='model contract'):
+    link.exchange(image, state, True, run)
+  assert link.client.dead and link.completed == 0 and len(calls) == int(stage == 'reply')
