@@ -21,10 +21,30 @@ def _draw(rl, texture, offset):
   rl.draw_texture_rec(texture, region, rl.Vector2(X, Y), rl.WHITE)
 
 
+def _clear_sample(gl, rl, offset, color):
+  # compact() requires a private 1920x480 target with scissoring off.
+  # Keep the original projection and unrestricted draw. Only the clear
+  # needs to cover the exact bottom-left readback rectangle.
+  api = getattr(rl, 'rl', None)
+  if not all(callable(getattr(api, name, None)) for name in ('rlScissor', 'rlEnableScissorTest', 'rlDisableScissorTest')):
+    return rl.clear_background(color)
+  previous = (ct.c_int * 4)()
+  gl.glGetIntegerv(0x0C10, previous)  # GL_SCISSOR_BOX
+  if gl.glGetError():
+    raise ValueError('Tire icon scissor query failed')
+  api.rlEnableScissorTest()
+  try:
+    api.rlScissor(X+offset, 480-Y-H, W, H)
+    rl.clear_background(color)
+  finally:
+    api.rlDisableScissorTest()
+    api.rlScissor(*previous)
+
+
 def _sample(gl, rl, target, original, offset, color=None, texture=None):
   rl.begin_texture_mode(target)
   try:
-    rl.clear_background(rl.BLANK if color is None else color)
+    _clear_sample(gl, rl, offset, rl.BLANK if color is None else color)
     rl.rl_push_matrix()
     try:
       rl.rl_translatef(offset, 0, 0)

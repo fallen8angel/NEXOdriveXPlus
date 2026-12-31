@@ -778,7 +778,7 @@ def test_fe_panel_strip_points_survive_until_native_draw(monkeypatch, case):
     assert events == ['override' if case == 'override' else 'original']
 
 
-@pytest.mark.parametrize('change', ['brake', 'pose', 'shadow', 'source', 'custom', 'error'])
+@pytest.mark.parametrize('change', ['brake', 'pose', 'shadow', 'source', 'custom', 'error', 'first', 'submitted'])
 def test_ego_mesh_reuses_only_complete_equal_poses(monkeypatch, change):
   from dataclasses import dataclass, replace
 
@@ -792,6 +792,8 @@ def test_ego_mesh_reuses_only_complete_equal_poses(monkeypatch, change):
   calls, draws = [], []
   def submit(a, b, c, color):
     draws.append((a, b, c, color))
+    if change == 'submitted' and len(calls) == 2 and len(draws) == 1:
+      raise MemoryError
 
   class Panel:
     def _draw_quad(self, a, b, c, d, color):
@@ -814,21 +816,31 @@ def test_ego_mesh_reuses_only_complete_equal_poses(monkeypatch, change):
     panel._draw_vehicle_shadow = lambda v: draws.append('override')
   monkeypatch.setitem(Panel._draw_quad.__globals__, 'VehicleBox', Box)
   monkeypatch.setitem(Panel._draw_quad.__globals__, 'rl_color', lambda x: x)
-  stub = NS(ffi=NS(new=lambda fmt, points: points), rl=NS(DrawTriangle3D=submit))
+  def allocate(fmt, points):
+    if change == 'first':
+      raise MemoryError
+    return points
+
+  stub = NS(ffi=NS(new=allocate), rl=NS(DrawTriangle3D=submit))
   hud._install_ego_mesh(panel, stub, Panel._draw_quad)
   box = Box(source='radar' if change == 'source' else '')
   panel._draw_nexo_ego(box)
   original = draws[:]
   draws.clear()
-  if change == 'error':
+  if change == 'submitted':
     with pytest.raises(MemoryError):
       panel._draw_nexo_ego(box)
-    assert not draws
+    assert draws == original[:1] and len(calls) == 2
+    return
+  if change in ('error', 'first'):
+    panel._draw_nexo_ego(box)
+    assert draws == original and '_draw_nexo_ego' not in vars(panel)
+    draws.clear()
   for _ in range(2):
     panel._draw_nexo_ego(replace(box))
     assert draws == original
     draws.clear()
-  assert len(calls) == (3 if change in ('source', 'custom', 'error') else 2)
+  assert len(calls) == {'source': 3, 'custom': 3, 'error': 5, 'first': 5}.get(change, 2)
   changed = replace(box, **{'brake': {'brake_lights': True}, 'pose': {'x': .01}, 'shadow': {'confidence': .3}}.get(change, {}))
   panel._draw_nexo_ego(changed)
   current = draws[:]

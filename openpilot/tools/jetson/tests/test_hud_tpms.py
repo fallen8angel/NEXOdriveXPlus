@@ -100,3 +100,40 @@ def test_private_renderer_selects_verified_slot_or_reloads_original(monkeypatch,
   matrix.m13 = .5
   assert renderer._draw_tpms_car_icon() and renderer._draw_tpms_car_icon()
   assert unloaded == [original, replacement]
+
+
+@pytest.mark.parametrize('offset', cache.OFFSETS)
+@pytest.mark.parametrize('fault', ['draw', 'clear', 'unsupported', 'query'])
+def test_tpms_clear_only_inside_verified_sample(offset, fault):
+  previous = (3, 7, 20, 40)
+  events = []
+
+  def get_box(key, dst):
+    assert key == 0x0C10
+    dst[:] = previous
+
+  def clear(color):
+    events.append(('clear', color))
+    if fault == 'clear':
+      raise RuntimeError('clear')
+
+  def draw():
+    events.append('draw')
+    raise RuntimeError('draw')
+
+  gl = NS(glGetIntegerv=get_box, glGetError=lambda: int(fault == 'query'))
+  api = NS(rlEnableScissorTest=lambda: events.append('enable'), rlDisableScissorTest=lambda: events.append('disable'),
+           rlScissor=lambda *box: events.append(box))
+  if fault == 'unsupported':
+    del api.rlDisableScissorTest
+  rl = NS(rl=api, begin_texture_mode=lambda t: events.append('begin'), end_texture_mode=lambda: events.append('end'),
+          clear_background=clear, rl_push_matrix=lambda: None, rl_translatef=lambda *a: None, rl_pop_matrix=lambda: None)
+  with pytest.raises((RuntimeError, ValueError), match={'clear': 'clear', 'query': 'scissor'}.get(fault, 'draw')):
+    cache._sample(gl, rl, None, draw, offset, 17)
+  if fault == 'query':
+    assert events == ['begin', 'end']
+  elif fault == 'unsupported':
+    assert events == ['begin', ('clear', 17), 'draw', 'end']
+  else:
+    expected = ['begin', 'enable', (1010 + offset, 11, 104, 79), ('clear', 17), 'disable', previous]
+    assert events == expected + (['draw'] if fault == 'draw' else []) + ['end']

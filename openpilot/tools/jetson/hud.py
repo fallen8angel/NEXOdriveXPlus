@@ -1040,13 +1040,24 @@ def _install_ego_mesh(renderer, rl, draw):
       previous = vehicle if type(vehicle) is box and not vehicle.source else None
       return body(owner(), vehicle)
     if mesh is None:
-      faces = Faces()
-      body(faces, vehicle)
-      mesh = faces
+      try:
+        faces = Faces()
+        body(faces, vehicle)
+        mesh = faces
+      except MemoryError:
+        # No triangles submitted yet. Release partial geometry and the
+        # exception traceback before drawing once via the original path.
+        faces = None
+      if mesh is None:
+        current = owner()
+        if vars(current).get('_draw_nexo_ego') is installed():
+          del current._draw_nexo_ego
+        return body(current, vehicle)
     for points, color in mesh:
       triangle(points[0], points[1], points[2], color)
       triangle(points[0], points[2], points[3], color)
 
+  installed = weakref.ref(render)
   renderer._draw_nexo_ego = render
 
 
