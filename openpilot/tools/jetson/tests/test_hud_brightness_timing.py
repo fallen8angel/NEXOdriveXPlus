@@ -1013,3 +1013,44 @@ def test_steady_vehicle_trace_wait_overlaps_encoding(stream, monkeypatch, tmp_pa
   assert samples == [10., 10.1, 10.2]
   assert report['vehicle_writes'] == 3 and report['panel_gap_count'] == stream.pipe.hud_expired_frames == 0
   assert [e['kind'] for e in report['events']].count('input_mode') == 1
+
+
+@pytest.mark.parametrize('next_picture', ['vehicle', 'warning', 'expired', 'stalled', 'stalled_poll'])
+def test_completed_frame_cannot_flush_the_next_render_poll(stream, monkeypatch, next_picture):
+  panel, pipe, clock = stream.panel, stream.pipe, stream.clock
+  stream.submit(10.5)
+
+  def next_poll(*args):
+    # The display finished at 10.0042. While the reader is still updating
+    # diagnostics, the cluster polls brightness before the next capture.
+    clock[0] = 10.1
+    panel.set_brightness(65)
+    clock[0] += .101 if next_picture == 'stalled' else .004
+
+  monkeypatch.setattr(pipe, '_record_h264_unit', next_poll)
+  pipe._hud_access_unit(b'initial')
+  monkeypatch.setattr(pipe, '_record_h264_unit', lambda *_: None)
+  if next_picture.startswith('stalled'):
+    if next_picture == 'stalled_poll':
+      assert panel.brightness == 80
+      clock[0] = 10.201
+      panel.set_brightness(45)
+    assert panel.brightness == (45 if next_picture == 'stalled_poll' else 65)
+    assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 10, 14]
+    return
+
+  # Producer submits at 10.107 and FFmpeg needs 32 ms, concurrently
+  # with any pending sync/brightness pair on the output thread.
+  mode = 'waiting_data' if next_picture == 'warning' else 'vehicle'
+  expiry = {'vehicle': 10.15, 'expired': 10.13, 'warning': None}[next_picture]
+  hud.RENDER_TIMING.update(display_mode=mode, capture_mono=10.107, frame_expires_mono=expiry)
+  pipe.submit_rgba(b'pixels', 80, 32)
+  clock[0] = max(clock[0], 10.139)
+  pipe._hud_access_unit(b'new frame')
+  state = stream.trace.snapshot()
+  ends = [at for cmd, _, at in stream.writes if cmd == 121][1::2]
+  assert ends[1] - ends[0] == pytest.approx(.139)
+  assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 121, 121, 10, 14]
+  assert state['panel_gap_count'] == 0 and state['vehicle_writes'] == 1 + int(next_picture == 'vehicle')
+  assert state['encoder_expired_count'] == int(next_picture == 'expired')
+  assert panel.brightness == 65

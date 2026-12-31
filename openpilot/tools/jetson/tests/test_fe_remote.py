@@ -190,3 +190,39 @@ def test_history_brackets_only_current_ram_deficit(case, capsys):
     assert '감소 110.0 MiB' in text
   else:
     assert info['crossing'] is None and '미달 진입 전후' not in text
+
+
+@pytest.mark.parametrize('lost,reason', [
+  ('pid', '렌더러 식별 정보 누락'), ('ticks', '렌더러 식별 정보 누락'),
+  ('stale', 'HUD 추적 시각 누락 또는 만료'), ('counter', '누적값 누락 또는 형식 오류'),
+  ('reset', '누적값 감소'), ('gap', '표본 간격 7.5초 초과'), ('reuse', '렌더러 식별 정보 변경 또는 오류')])
+def test_missing_renderer_row_does_not_bridge_hud_counters(lost, reason, capsys):
+  reply = response()
+  rows = reply['history']['samples']
+  for i, row in enumerate(rows):
+    row.update(jetson_mono_s=100.5+5*i, panel_gap_count=1+i, encoder_expired_count=1+i,
+               renderer_pid=50, hud_renderer_pid=50, hud_renderer_ticks=1300)
+  if lost == 'pid':
+    for row in rows:
+      del row['hud_renderer_pid'], row['hud_renderer_ticks']
+    del rows[1]['renderer_pid']
+  elif lost == 'ticks':
+    del rows[1]['hud_renderer_pid'], rows[1]['hud_renderer_ticks']
+  elif lost == 'stale':
+    rows[1]['hud_trace_age_s'] = 2.
+  elif lost == 'counter':
+    rows[1]['panel_gap_count'] = 'private diagnostic'
+  elif lost == 'reset':
+    rows[1]['panel_gap_count'] = 0
+  elif lost == 'gap':
+    rows[1]['jetson_mono_s'] += 3.
+  else:
+    rows[1]['hud_renderer_ticks'] += 1
+  info = check.history_summary(reply, .1)
+  assert info['gaps'] is None and not any(v[2] == 'panel_gap_count' for v in info['changes'])
+  assert info['shortfall_mib'] == 89 and info['valid'] == 3
+  assert bool(info['expired']) == (lost in ('counter', 'reset'))
+  check.print_history(info)
+  out = capsys.readouterr().out
+  assert reason in out and ('108.500초' if lost == 'gap' else '105.500초') in out
+  assert 'private diagnostic' not in out

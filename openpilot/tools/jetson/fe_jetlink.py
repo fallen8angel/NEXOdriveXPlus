@@ -20,6 +20,15 @@ class _Loop(StreamTransport):
   """A synchronous, one-message stream. Use the vendor's framing and parser in both directions."""
   request_checkpoint = None
 
+  def send(self, msg_type, seq, parts=(), flags=0, timeout=None):
+    # FrameStats has no queue interval. Keep the server's five header
+    # words before transport, independent of the reused request/reply view.
+    if msg_type == P.Msg.INFER_RESP:
+      if not parts or len(parts[0]) != P.INFER_RESP_SIZE:
+        raise LinkError('Unexpected FE Jetlink response header')
+      self.reply_header = P.unpack_infer_resp(parts[0])
+    return super().send(msg_type, seq, parts, flags, timeout)
+
   def _write(self, bufs):
     # FE has one synchronous writer and no partial sends. Copy directly
     # into the vendor's receive view and publish once, after the last part.
@@ -156,9 +165,14 @@ class Replay:
         checkpoint('queue_start_offset_ns')
         for camera in self._cameras:
           camera.checkpoint = checkpoint
+      stream.reply_header = None
       self.session.handle(request)
       wire = self.client.infer_end(seq)
-      gpu_us, queue_us, total_us = self.client.last_timings
+      timings = self.client.last_timings
+      if (stream.rx.available or type(timings) is not tuple or len(timings) != 3 or any(type(t) is not int for t in timings)
+          or stream.reply_header != (fid, P.Status.OK, *timings)):
+        raise LinkError('Unexpected FE Jetlink response timing')
+      gpu_us, queue_us, total_us = timings
       if (len(samples) != 1 or samples[0][1:] != (total_us, gpu_us)
           or gpu_us != 0 or not 0 <= queue_us <= total_us):
         raise LinkError('Unexpected FE Jetlink response timing')

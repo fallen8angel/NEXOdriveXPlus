@@ -398,10 +398,13 @@ def recurrent_buffers(spec, *, original, image_cast=None, borrow_images=False):
   if borrow_images and (original or spec.frame_skip != 4 or spec.img_buf_shape[:2] != (5, 6)
                         or any(tuple(spec.input_shapes[name]) != (1, 12, *spec.img_buf_shape[2:]) for name in cameras)):
     raise ValueError('Unexpected FE camera history layout')
-  dest = {name: np.empty(shape, np.uint8 if original and name in cameras else np.float16)
-          for name, shape in spec.input_shapes.items() if not (borrow_images and name in cameras)}
   queue = PolicyQueues(spec)
   # Keep both histories independent of one another and of the engine's pinned buffers.
+  # Every path replaces both default FP16 camera rings. Release them
+  # together before allocating destinations or the independent FE histories.
+  del queue.img_q, queue.big_img_q
+  dest = {name: np.empty(shape, np.uint8 if original and name in cameras else np.float16)
+          for name, shape in spec.input_shapes.items() if not (borrow_images and name in cameras)}
   if original:
     queue.img_q = RingQueue(spec.img_buf_shape, np.uint8)
     queue.big_img_q = RingQueue(spec.img_buf_shape, np.uint8)
@@ -771,18 +774,18 @@ def reset_gpu_buffers(engine, expected=None, checkpoint=None):
       np.bitwise_and(binding.host.view(np.uint16), 0xff, out=mask)
       np.bitwise_not(mask, out=mask)
       if checkpoint is not None:
-        checkpoint()
+        checkpoint(name)
       cudart.memcpy_h2d_async(base, mask.ctypes.data, binding.nbytes, engine.stream)
       continue
     if checkpoint is not None:
-      checkpoint()
+      checkpoint(name)
     cudart.check(cudart._rt.cudaMemsetAsync(base, 0xff, binding.nbytes, engine.stream))
     # Neither byte of any UINT8 pixel expanded to FP16 can be 0xff.
     # Keep byte corrections on small inputs and engines without a mask.
     if name not in ('img', 'big_img'):
       for offset in np.flatnonzero(binding.host.view(np.uint8) == 0xff):
         if checkpoint is not None:
-          checkpoint()
+          checkpoint(name, int(offset))
         cudart.check(cudart._rt.cudaMemsetAsync(base + int(offset), 0xfe, 1, engine.stream))
   if expected is None:  # Warm-up has no original CPU frame.
     output.host.fill(float('nan'))
@@ -794,7 +797,7 @@ def reset_gpu_buffers(engine, expected=None, checkpoint=None):
     np.bitwise_and(np.frombuffer(expected, dtype=np.uint16), 0xff, out=bits)
     np.bitwise_xor(bits, 0x7eff, out=bits)
   if checkpoint is not None:
-    checkpoint()
+    checkpoint('outputs')
   cudart.memcpy_h2d_async(output.device_ptr, output.host_ptr, output.nbytes, engine.stream)
   return output.host
 
@@ -1401,12 +1404,27 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           result.update(request_times)
           raise Finished
 
-      def reset_checkpoint():
+      def reset_checkpoint(name, offset=None):
         # Check before every asynchronous submission, including single-byte
         # corrections. Only preceding commands have been submitted so far.
-        nonlocal last_reset, submitted
-        if last_reset is None or launched is not None:
+        nonlocal last_reset, submitted, current_input
+        if last_reset is None or launched is not None or 'outputs' in reset_names:
           raise ValueError('Unexpected FE reset submission')
+        # TensorRT binding order can vary. A per-byte correction on one
+        # input must never take the place of another input or the output.
+        if offset is not None:
+          if (current_input is None or name != current_input or type(offset) is not int
+              or not 0 <= offset < feeds[name].nbytes):
+            raise ValueError('Unexpected FE reset correction')
+        elif name == 'outputs':
+          if reset_names != feeds.keys():
+            raise ValueError('Incomplete FE input reset checkpoints')
+          reset_names.add(name)
+        else:
+          if name not in feeds or name in reset_names:
+            raise ValueError('Unexpected FE input reset checkpoint')
+          reset_names.add(name)
+          current_input = name
         stamp = tick()
         if not last_reset <= stamp < deadline:
           result.update(request_times)
@@ -1421,7 +1439,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         nonlocal launched
         # Copies, binding checks and stream resets can exhaust the rest of
         # the slot after hashing. Never launch an inference for an expired slot.
-        if launched is not None or 'reset_offset_ns' not in request_times:
+        if launched is not None or 'reset_offset_ns' not in request_times or 'outputs' not in reset_names:
           raise ValueError('Duplicate FE launch check or missing reset check')
         launched = tick()
         if not last_reset <= launched < deadline:
@@ -1452,6 +1470,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           raise Finished
 
       if targeted_reset:
+        reset_names, current_input = set(), None
         required_io = _readback_steps(len(feeds))
         io_index = 0
         before_launch.before_reset = before_reset

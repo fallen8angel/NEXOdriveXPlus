@@ -696,36 +696,44 @@ def history_summary(reply, elapsed):
   # Older collectors omit the row entirely after a failed sample.
   breaks = {i for i in range(1, len(rows)) if stamps[i] - stamps[i-1] > 7.5}
   changes = []
+  counter_stops = {}
 
   def counter(key):
     # Ignore an uninitialised prefix. Do not bridge a reboot, a stale trace
     # or missing observations to assert an uninterrupted interval.
+    def stop(i, reason):
+      counter_stops[key] = (stamps[i], reason)
+
     start = last = None
     pid = ticks = None
     intervals = []
     for i, row in enumerate(rows):
       value = row.get(key)
       trace_age = row.get('hud_trace_age_s')
-      if type(value) is not int or not 0 <= value < 1 << 63 or not number(trace_age) or trace_age >= 2:
+      stale = not number(trace_age) or trace_age >= 2
+      if stale or type(value) is not int or not 0 <= value < 1 << 63:
         if last is not None:
-          return None
+          return stop(i, 'HUD 추적 시각 누락 또는 만료' if stale else '누적값 누락 또는 형식 오류')
         continue
-      # A restarted renderer can already have a higher counter. Legacy
-      # rows need not have IDs; reject conflicting evidence when present.
+      # Legacy histories can lack IDs throughout. Do not bridge a loss of
+      # identity once reported, even if adjacent PIDs and counts agree.
+      detailed = 'hud_renderer_pid' in row or 'hud_renderer_ticks' in row
+      if not detailed and (ticks is not None or (pid is not None and 'renderer_pid' not in row)):
+        return stop(i, '렌더러 식별 정보 누락')
       if 'renderer_pid' in row:
         current = row['renderer_pid']
         if type(current) is not int or not 1 < current <= 4194304 or pid not in (None, current):
-          return None
+          return stop(i, '렌더러 식별 정보 변경 또는 오류')
         pid = current
-      if 'hud_renderer_pid' in row or 'hud_renderer_ticks' in row:
+      if detailed:
         identity = _boot_identity(row, 'hud_renderer_')
         if not identity or pid not in (None, identity[0]) or ticks not in (None, identity[1]):
-          return None
+          return stop(i, '렌더러 식별 정보 변경 또는 오류')
         pid, ticks = identity
       now = row['jetson_mono_s']
       if last is not None:
         if value < last[1] or i in breaks:
-          return None
+          return stop(i, '표본 간격 7.5초 초과' if i in breaks else '누적값 감소')
         if value > last[1]:
           intervals.append((last[0], now, key, value - last[1]))
       else:
@@ -780,6 +788,7 @@ def history_summary(reply, elapsed):
     if drop > 0:
       subsequent.update(interval=(stamps[j-1], stamps[j]), drop_kb=drop, fields=entry_observations(rows, j))
   return dict(samples=len(rows), window=(stamps[0], stamps[-1]), changes=sorted(changes), deficit=deficit, crossing=crossing,
+              counter_stops=counter_stops,
               subsequent=subsequent, combined=combined, history_breaks=len(breaks),
               boot_peaks={side: boot_peak(as_dict(history.get('boot_peaks')).get(side), history.get('boot_pair'), side, stamps[-1])
                           for side in ('before', 'after')},
@@ -861,7 +870,12 @@ def print_history(info):
   print('Jetson CPU %', info['loads'].get('cpu_busy_pct', '미확인'), 'GPU %', info['loads'].get('gpu_load_pct', '미확인'))
   for key, name in (('gaps', '패널 지연'), ('expired', '인코더 만료')):
     value = info[key]
-    print(name, f'{value[1]}초 동안 {value[0]}회 증가' if value else '연속된 유효 표본 부족 또는 초기화')
+    field = 'panel_gap_count' if key == 'gaps' else 'encoder_expired_count'
+    if stop := info.get('counter_stops', {}).get(field):
+      stamp, reason = stop
+      print(f'{name} 합산 생략 · Jetson {stamp:.3f}초 표본 · {reason} · 실제 발생 시각 미확인')
+    else:
+      print(name, f'{value[1]}초 동안 {value[0]}회 증가' if value else '연속된 유효 표본 부족 또는 초기화')
   if info['changes']:
     print('Jetson 누적값 증가 구간 · 최근 최대 12건 · 표본 사이의 발생 순서는 미확인입니다.')
   for start, end, key, delta in info['changes'][-12:]:

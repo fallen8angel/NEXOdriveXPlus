@@ -6,7 +6,7 @@ import pytest
 
 from openpilot.tools.jetson import fe_gelu as fe
 from openpilot.tools.jetson.prepare_engine import MODEL
-from openpilot.tools.jetson.tests.test_fe_paced_guard import simulate_readback
+from openpilot.tools.jetson.tests.test_fe_paced_guard import simulate_readback, simulate_reset
 from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 from openpilot.tools.nexo_usb import fe_continuous as bench
 
@@ -686,7 +686,7 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
       run.io_readbacks = lambda: -1
     if fault == 'early' and calls == 148:
       now += fe.PERIOD_NS
-    before_launch.before_reset()
+    simulate_reset(before_launch, feeds)
     before_launch()
     simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
@@ -878,7 +878,7 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
-    before_launch.before_reset()
+    simulate_reset(before_launch, feeds)
     before_launch()
     simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
@@ -988,6 +988,8 @@ def test_frame_138_copy_and_reset_share_one_deadline(small_spec, monkeypatch, ph
   def reset(*args):
     nonlocal now, uploads
     uploads += 1
+    for key in (*small_spec.input_shapes, 'outputs'):
+      args[2](key)
     if calls == 137:
       if phase == 'partial':
         raise RuntimeError('partial asynchronous reset')
@@ -1064,7 +1066,7 @@ def test_frame_173_camera_hash_deadline(small_spec, monkeypatch, fault):
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
-    before_launch.before_reset()
+    simulate_reset(before_launch, feeds)
     before_launch()
     simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
@@ -1132,7 +1134,7 @@ def test_stop_at_camera_queue_boundary(small_spec, monkeypatch, boundary, delay)
 
   def run(feeds, *, expected, before_launch):
     nonlocal calls, now
-    before_launch.before_reset()
+    simulate_reset(before_launch, feeds)
     before_launch()
     simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
@@ -1166,7 +1168,7 @@ def test_gather_deadline_frame_498(small_spec, monkeypatch, fault):
 
   def run(feeds, *, expected, before_launch):
     nonlocal calls, now
-    before_launch.before_reset()
+    simulate_reset(before_launch, feeds)
     before_launch()
     simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
@@ -1273,7 +1275,7 @@ def test_full_camera_hash_aborts_within_a_plane(small_spec, monkeypatch, expire)
 
   def run(feeds, *, expected, before_launch):
     nonlocal calls, now
-    before_launch.before_reset()
+    simulate_reset(before_launch, feeds)
     before_launch()
     simulate_readback(before_launch.readback_checkpoint, feeds)
     now += 1_000_000
@@ -1327,7 +1329,7 @@ def test_header_delay_does_not_hide_late_input_or_read_next_plane(small_spec, mo
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
-    before_launch.before_reset()
+    simulate_reset(before_launch, feeds)
     before_launch()
     simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
@@ -1363,7 +1365,7 @@ def test_counter_cannot_replace_paced_gpu_evidence(small_spec, monkeypatch, faul
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
     if fault not in ('counter_only', 'no_reset'):
-      before_launch.before_reset()
+      simulate_reset(before_launch, feeds)
     before_launch()
     now += 1_000_000
     calls += 1
@@ -1444,7 +1446,7 @@ def test_camera_conversion_deadline_frame_498(small_spec, monkeypatch, camera, d
 
   def run(feeds, *, expected, before_launch):
     nonlocal calls, now
-    before_launch.before_reset()
+    simulate_reset(before_launch, feeds)
     before_launch()
     simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
@@ -1500,7 +1502,7 @@ def test_native_cast_deadline_frame_498(small_spec, monkeypatch, phase, delay):
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
-    before_launch.before_reset()
+    simulate_reset(before_launch, feeds)
     before_launch()
     simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
@@ -1554,7 +1556,7 @@ def test_frame_498_must_not_publish_a_late_request(small_spec, monkeypatch, dela
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
-    before_launch.before_reset()
+    simulate_reset(before_launch, feeds)
     before_launch()
     simulate_readback(before_launch.readback_checkpoint, feeds)
     calls += 1
@@ -1575,3 +1577,55 @@ def test_frame_498_must_not_publish_a_late_request(small_spec, monkeypatch, dela
   assert result['timing_failure_frame'] == 498 and result['late'] == 1
   assert result['send_copy_offset_ns'] == delay
   assert 'send_offset_ns' not in result and 'queue_start_offset_ns' not in result
+
+
+@pytest.mark.parametrize('fault', ['input', 'output', 'duplicate', 'correction', 'after_output', 'none'])
+def test_jetlink_checks_each_reset_before_launch(small_spec, monkeypatch, fault):
+  """Check the first frame after the fixed history and the observed late frame."""
+  from openpilot.tools.jetson import engine_experiments
+
+  frames = 498 if fault in ('none', 'correction') else 149
+  monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
+  saved = bench._capture(small_spec, frames, _zero)
+  calls = now = 0
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal calls, now
+    case = fault if calls + 1 == frames else 'none'
+    before_launch.before_reset()
+    mark = before_launch.reset_checkpoint
+    for name in reversed(feeds):
+      if name == 'img' and case in ('input', 'correction'):
+        continue
+      mark(name)
+      if name == 'desire_pulse':
+        if case == 'duplicate':
+          mark(name)
+        if case in ('none', 'correction'):
+          mark(name, 0)  # The total can still be seven when img is missing.
+    if case != 'output':
+      mark('outputs')
+    if case == 'after_output':
+      mark('outputs')
+    before_launch()
+    calls += 1
+    now += 1
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  def play():
+    return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
+
+  if fault == 'none':
+    assert play()['continuous_checks_passed'] and calls == frames
+  else:
+    with pytest.raises(ValueError, match='reset'):
+      play()
+    assert calls == frames - 1

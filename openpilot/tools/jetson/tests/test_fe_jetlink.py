@@ -260,6 +260,47 @@ def test_reply_timings_must_match_this_session_sample(vendor, monkeypatch, fault
   assert len(calls) == 2 and link.completed == 1 and link.client.dead
 
 
+@pytest.mark.parametrize('fault', ['wire', 'decoded', 'float', 'unread'])
+def test_response_queue_time_is_bound_to_the_sent_frame(vendor, monkeypatch, fault):
+  module, spec = vendor
+  link = module.Replay(spec)
+  image, _ = next(fe.recurrent_stimuli(spec, 1))
+  state = np.zeros(spec.packed_nelem, np.float32)
+  stream = link.client.t
+  protocol = module.P
+  write, receive = stream._write, link.client.infer_end
+  zeros = np.zeros((1, 2576), np.float16)
+
+  def changed(queue, total):
+    # Still a plausible interval according to the old range check.
+    assert 0 < queue <= total
+    return queue & (queue - 1)  # Flip one set bit.
+
+  def alter(parts):
+    size = write(parts)
+    if fault == 'wire' and size == protocol.HEADER_SIZE + protocol.INFER_RESP_SIZE + spec.output_nbytes:
+      offset = protocol.HEADER_SIZE
+      fid, status, gpu, queue, total = protocol.unpack_infer_resp(stream.rx.buf, offset)
+      stream.rx.buf[offset:offset+protocol.INFER_RESP_SIZE] = protocol.pack_infer_resp(fid, status, gpu, changed(queue, total), total)
+    return size
+
+  def finish(seq):
+    if fault == 'unread':
+      link.client.last_timings = protocol.unpack_infer_resp(stream.rx.buf, protocol.HEADER_SIZE)[2:]
+      return zeros.ravel().astype(np.float32)
+    outputs = receive(seq)
+    gpu, queue, total = link.client.last_timings
+    if fault in ('decoded', 'float'):
+      link.client.last_timings = (gpu, float(queue) if fault == 'float' else changed(queue, total), total)
+    return outputs
+
+  monkeypatch.setattr(stream, '_write', alter)
+  monkeypatch.setattr(link.client, 'infer_end', finish)
+  with pytest.raises(module.LinkError, match='timing'):
+    link.exchange(image, state, True, lambda _: dict(outputs=zeros))
+  assert not link.completed and not link.resets and link.client.dead
+
+
 @pytest.mark.parametrize('shift', [-1, 1])
 def test_request_must_use_the_checked_range_even_with_identical_pixels(vendor, shift):
   module, spec = vendor
@@ -422,3 +463,29 @@ def test_camera_window_verification_without_temporary_masks(vendor, name, monkey
       host.view(np.uint16).flat[-1] ^= 1
       assert not checks.same_input_bits(name, host, source)
       host.view(np.uint16).flat[-1] ^= 1
+
+
+@pytest.mark.parametrize('original,borrow', [(True, False), (False, False), (False, True)])
+def test_default_image_history_released_before_fe_allocations(vendor, monkeypatch, original, borrow):
+  import weakref
+  from jetlink.queues import RingQueue
+
+  _, spec = vendor
+  initial = []
+  later = []
+  init = RingQueue.__init__
+
+  def measure(ring, shape, dtype):
+    if tuple(shape[1:]) == tuple(spec.img_buf_shape[1:]):
+      if len(initial) == 2:
+        later.append(sum(ref().nbytes for ref in initial if ref() is not None))
+      init(ring, shape, dtype)
+      if len(initial) < 2:
+        initial.append(weakref.ref(ring.buf))
+    else:
+      init(ring, shape, dtype)
+
+  monkeypatch.setattr(RingQueue, '__init__', measure)
+  queue, _ = fe.recurrent_buffers(spec, original=original, borrow_images=borrow)
+  assert later == [0, 0]
+  assert not np.shares_memory(queue.img_q.buf, queue.big_img_q.buf)

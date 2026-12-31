@@ -10,6 +10,13 @@ np = pytest.importorskip('numpy')
 MS = 1_000_000
 
 
+def simulate_reset(before_launch, inputs):
+  before_launch.before_reset()
+  for name in inputs:
+    before_launch.reset_checkpoint(name)
+  before_launch.reset_checkpoint('outputs')
+
+
 def simulate_readback(mark, inputs):
   mark('engine_done_offset_ns')
   mark('readback_start_offset_ns')
@@ -53,7 +60,7 @@ def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0,
 
   def run(inputs, *, expected, before_launch):
     nonlocal completed, now
-    before_launch.before_reset()
+    simulate_reset(before_launch, inputs)
     if completed + 1 == at:
       now += upload
     before_launch()

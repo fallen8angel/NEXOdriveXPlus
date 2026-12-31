@@ -698,6 +698,13 @@ def display_class(original, *, native=False):
           # The producer can queue the next picture while this writer
           # waits for USB. Recheck before starting the atomic setting pair.
           if target is not None and (idle is None or idle()):
+            # The next render polls before its capture enters the FIFO.
+            # A late status update on the previous picture must not put a
+            # 60 ms setting ahead of that capture. Keep the original cutoff.
+            since, completed = target[1], self._completed_picture
+            if (idle is not None and since is not None and completed is not None
+                and completed < since <= time.monotonic() < since + .1):
+              return
             super().set_brightness(target[0])
 
     def open(self):

@@ -485,10 +485,13 @@ def fe_load_minimum(row):
 def _inference_boundary(row, step):
   # Synchronous checks outside timed calls. A short-lived allocation can
   # escape the parent watchdog and disappear when the engine closes.
-  current = _host_memory().get('MemAvailable_bytes')
-  row.setdefault('inference_checkpoints', {})[step] = current
+  current = fe_host_memory().get('MemAvailable_bytes')
+  checkpoints = row.setdefault('inference_checkpoints', {})
   if type(current) is not int or not 2 << 30 <= current <= 16 << 30:
+    checkpoints[step] = current
     raise MemoryError('FE inference reserve below 2 GiB or unknown at ' + step)
+  # Keep the low-water mark across plain/graph warmup and benchmark repeats.
+  checkpoints[step] = min(checkpoints.get(step, current), current)
 
 
 def fe_heap_reserved(mark):
@@ -581,6 +584,12 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         now = time.monotonic_ns()
         _reserve_paced_slots(row, now, last_admission)
         last_admission = now
+
+    def check_synthetic_room(step):
+      # The supervisor may not see a brief low between two synchronized
+      # calls. Check outside engine.run timing, before any new reset.
+      _inference_boundary(row, step)
+      check_paced_room()
 
   try:
     resources = nullcontext()
@@ -754,6 +763,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       values = (rng.integers(0, 256, binding.shape) if name in ('img', 'big_img') else
                 rng.uniform(-2, 2, binding.shape) if not trial['full_model'] else np.zeros(binding.shape))
       feeds[name] = np.asarray(values, dtype=binding.dtype)
+
     def prepare(index):
       if trial['name'] == fe_gelu.TRIAL:
         from openpilot.tools.jetson.engine_candidates import load_verified_inputs
@@ -761,6 +771,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           verify_pinned()
         load_verified_inputs(engine, feeds)
         if index is not None:
+          check_synthetic_room('benchmark')
           fe_gelu.reset_gpu_buffers(engine, expected=expected)
       else:
         for name, value in feeds.items():
@@ -770,10 +781,13 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     check_repeat = None
     repeats = 0
     if trial['name'] == fe_gelu.TRIAL:
-      _inference_boundary(row, 'warm_entry')
-      check_paced_room()
+      def verify_warm():
+        verify_buffers()
+        check_synthetic_room('warm')
+
+      check_synthetic_room('warm_entry')
       stamps['warm'] = time.monotonic_ns()
-      row['warm_mode'] = fe_gelu.checked_warm(engine, feeds, verify=verify_buffers)
+      row['warm_mode'] = fe_gelu.checked_warm(engine, feeds, verify=verify_warm)
       _inference_boundary(row, 'warm')
       verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
       row['fe_warm_verified'] = True
@@ -802,6 +816,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                               {n: b.dtype for n, b in engine.outputs.items()}, samples=samples, verify=check_repeat)
     if trial['name'] == fe_gelu.TRIAL:
       verify_pinned()
+      check_synthetic_room('benchmark')
       fe_gelu.reset_gpu_buffers(engine, expected=expected)
       values = engine.run()
       validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})

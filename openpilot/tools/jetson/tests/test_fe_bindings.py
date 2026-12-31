@@ -58,6 +58,7 @@ def fe_engine():
   'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
   'startup_graph_skipped_byte', 'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
   'startup_graph_swap', 'startup_graph_after', 'startup_raw_overwrite', 'startup_graph_overwrite',
+  'transient_graph', 'transient_after_first', 'transient_before_final', 'timeout_after_first', 'timeout_before_final',
   'feed_entry', 'feed_second', 'feed_unknown', 'feed_precision', 'feed_partial_model',
   'preload_low', 'preload_low_after', 'postload_low', 'postload_units', 'postload_duplicate', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered', 'load_total',
@@ -141,7 +142,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert items[key].host.tobytes() == bytes(items[key].nbytes)
     if fault != 'startup_none':
       engine.run()
-    if fault.startswith('startup_graph_') or fault == 'valid':
+    if fault.startswith('startup_graph_') or fault in ('valid', 'transient_graph'):
       engine.graph_exec = object()
       if fault != 'startup_graph_missing':
         engine.run()
@@ -157,6 +158,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   def run():
     if warming:
       phase = 'graph' if engine.graph_exec is not None else 'raw'
+      if phase == 'graph' and fault == 'transient_graph':
+        calls.append('graph')
       broken = fault.removeprefix('startup_' + phase + '_')
       transfers.enqueue(broken)
       if broken == 'input_bit':
@@ -188,7 +191,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       np.copyto(host, device)
       return {'outputs': host}
     device.fill(0)
-    if fault == 'dip_benchmark':
+    if fault == 'dip_benchmark' or fault.startswith(('transient_', 'timeout_')):
       items['outputs'].host.fill(0)
       return {'outputs': items['outputs'].host}
     if fault.startswith('repeat_'):
@@ -299,7 +302,13 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
         return 'MemAvailable: 1024 kB\n' + sample
       dip = fault == 'postload_low'
     else:
-      stage = 'benchmark' if 'run' in calls else 'warm' if 'warm' in calls else 'warm_entry'
+      if phase[-1] == 'postload':
+        # RAM recovers before the last benchmark readback.
+        if ((fault == 'transient_graph' and engine.graph_exec is not None and 'graph' not in calls)
+            or (fault == 'transient_after_first' and calls.count('run') == 1)
+            or (fault == 'transient_before_final' and calls.count('run') == 5)):
+          return sample.replace('2097152', '2097151')
+      stage = 'benchmark' if calls.count('run') == 6 else 'warm' if 'warm' in calls else 'warm_entry'
       dip = fault == 'load_' + phase[-1] or (phase[-1] == 'postload' and fault == 'dip_' + stage)
     return sample.replace('2097152', '2097151') if dip else sample
   monkeypatch.setattr(Path, 'read_text', probe)
@@ -331,6 +340,14 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   builder = NS(build_engine=build)
   trial = dict(name=fe_gelu.TRIAL, interface=interface, strict_fp32=True, fp16_flag=False, sha256=fe_gelu.CANDIDATE,
                onnx='unused', full_model=fault != 'feed_partial_model')
+  if fault.startswith('timeout_'):
+    deadline = 960 * 10**9
+    slots = fe_gelu.PACED_FRAMES * fe_gelu.PERIOD_NS
+    trigger = 1 if fault == 'timeout_after_first' else 5
+    def clock():
+      return deadline - slots + int(calls.count('run') >= trigger)
+    monkeypatch.setattr(experiments, 'time', NS(monotonic_ns=clock, monotonic=lambda: clock() / 1e9))
+    trial.update(paced=True, fe_deadline_ns=deadline)
   def load(path, *, expected_plan_sha256, on_fe_load=None):
     assert expected_plan_sha256 == hashlib.sha256(b'simulated').hexdigest()
     if fault == 'load_start':
@@ -388,6 +405,14 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert phase[-1] == 'deserialized' and row['load_checkpoints']['deserialized'] is None
     if fault in ('load_plan', 'load_deserialized', 'load_context'):
       assert phase[-1] == fault[5:] and row['load_checkpoints'][phase[-1]] == floor - 1024
+  elif fault.startswith('transient_'):
+    assert calls == ['warm'] + ['run'] * {'transient_graph': 0, 'transient_after_first': 1, 'transient_before_final': 5}[fault] + ['close']
+    assert row['failed_phase'] == 'synthetic_inference' and 'MemoryError' in row['error']
+    assert row['inference_checkpoints']['warm' if fault == 'transient_graph' else 'benchmark'] == floor - 1024
+    assert row['memory_after']['MemAvailable_bytes'] == floor
+  elif fault.startswith('timeout_'):
+    assert calls == ['warm'] + ['run'] * trigger + ['close']
+    assert row['failed_phase'] == 'fe_paced_budget' and row['paced_remaining_ns'] == slots - 1
   elif fault.startswith('dip_'):
     assert row['failed_phase'] == 'synthetic_inference' and 'MemoryError' in row['error']
     assert row['inference_checkpoints'][fault[4:]] == floor - 1024
@@ -424,6 +449,26 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   else:
     assert 'fe_bindings_verified' not in row and row['failed_phase'] == 'loading'
     assert calls == ['close'] and all(not b.host.any() for b in items.values())
+
+
+@pytest.mark.parametrize('invalid_total', [False, True])
+def test_fe_checkpoint_retains_transient_minimum_and_requires_valid_total(monkeypatch, invalid_total):
+  # Use the same valid device size and exact floor as the allocator.
+  readings = iter(((8, 3), (17 if invalid_total else 8, 2), (8, 4)))
+  def sample():
+    total, free = next(readings)
+    return dict(MemTotal_bytes=total << 30, MemAvailable_bytes=free << 30)
+  monkeypatch.setattr(experiments, '_host_memory', sample)
+  row = {}
+  experiments._inference_boundary(row, 'benchmark')
+  if invalid_total:
+    with pytest.raises(MemoryError, match='2 GiB'):
+      experiments._inference_boundary(row, 'benchmark')
+    assert row['inference_checkpoints']['benchmark'] is None
+  else:
+    experiments._inference_boundary(row, 'benchmark')
+    experiments._inference_boundary(row, 'benchmark')
+    assert row['inference_checkpoints']['benchmark'] == 2 << 30
 
 
 def test_fe_benchmark_checks_before_buffer_reuse_outside_timing(monkeypatch):

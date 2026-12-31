@@ -10,7 +10,7 @@ import pytest
 
 from openpilot.tools.jetson import engine_experiments as experiments, fe_gelu as fe, fe_study as study
 from openpilot.tools.jetson.tests.test_fe_continuous import small_spec  # noqa: F401
-from openpilot.tools.jetson.tests.test_fe_paced_guard import simulate_readback
+from openpilot.tools.jetson.tests.test_fe_paced_guard import simulate_readback, simulate_reset
 from openpilot.tools.jetson.tests.test_fe_study import proof
 from openpilot.tools.nexo_usb import fe_bench as cli, fe_continuous as history
 
@@ -103,7 +103,7 @@ def test_private_history_handoff(tmp_path, monkeypatch, small_spec, fault):  # n
     return {'outputs': out}
   def engine(inputs, *, expected, before_launch):
     nonlocal calls, now
-    before_launch.before_reset()
+    simulate_reset(before_launch, inputs)
     before_launch()
     simulate_readback(before_launch.readback_checkpoint, inputs)
     now += 1_000_000
