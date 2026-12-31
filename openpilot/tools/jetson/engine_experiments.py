@@ -556,7 +556,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import benchmark_engine, validate_outputs
   from openpilot.tools.jetson.trt_diagnostics import BuildSummary, instrument_builder, MODEL_SHA
-  from openpilot.tools.jetson.trt_observation import verify_cleanup
+  from openpilot.tools.jetson.trt_observation import fe_plan_identity, verify_cleanup
 
   from openpilot.tools.jetson import fe_gelu
   from openpilot.tools.jetson.prepare_engine import digest
@@ -617,8 +617,24 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('Unexpected FE replay mode')
       expected_marks = iter(_BUILD_MARKS.values())
       row.pop('serialized_plan_sha256', None)
+      saved_plan = None
+
+      def check_saved_plan():
+        if fe_plan_identity(plan.lstat()) != saved_plan:
+          raise ValueError('FE plan changed after builder handoff')
+
+      def checked_plan_digest():
+        # Diagnostic writes and the sampler join can consume the remaining
+        # time. Preserve both admission checks across each full-plan read.
+        check_saved_plan()
+        check_trial_room()
+        value = digest(plan)
+        check_saved_plan()
+        check_trial_room()
+        return value
 
       def guard_build(stage, fraction, message):
+        nonlocal saved_plan
         # Jetlink's native progress monitor can emit build=1 before a plan
         # exists. Only its final callback follows both digest and file write,
         # while the native network, parser and serialized plan are still live.
@@ -638,6 +654,10 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         check_trial_room()
         if stage == 'fe_plan_digest':
           row['serialized_plan_sha256'] = message
+        if stage == 'build':
+          # Jetlink's last callback follows the staged move. Bind both
+          # digest passes and the mapped loader to that same private file.
+          saved_plan = fe_plan_identity(plan.lstat())
         if key == _BUILD_MARKS['parse', 1.]:
           # As in Carrot's Parallax path, return unused parser pages before
           # configuration allocates more memory. Keep the original candidate.
@@ -671,11 +691,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                            report=guard_build if trial['name'] == fe_gelu.TRIAL else None,
                            optimization_level=trial.get('optimization_level', 3),
                            meta_extra={'experiment_only': True, 'source_model_sha256': MODEL_SHA})
-    if trial['name'] == fe_gelu.TRIAL:
-      if next(expected_marks, None) is not None:
-        raise MemoryError('Missing FE build checkpoint')
-      if plan.is_symlink() or not plan.is_file():
-        raise ValueError('Expected regular FE plan before hashing')
+    if trial['name'] == fe_gelu.TRIAL and next(expected_marks, None) is not None:
+      raise MemoryError('Missing FE build checkpoint')
     row.update(build_elapsed_s=round(time.monotonic() - started, 3), build_memory=low_water,
                memory_after_build=memory_snapshot())
     if trial['name'] == fe_gelu.TRIAL:
@@ -684,9 +701,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       minimum = fe_build_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE build reserve below 2 GiB or unknown')
-    plan_sha256 = digest(plan)
-    if trial['name'] == fe_gelu.TRIAL and row.get('serialized_plan_sha256') != plan_sha256:
-      raise ValueError('Stored bytes differ from serialized FE plan')
+      plan_sha256 = checked_plan_digest()
+      if row.get('serialized_plan_sha256') != plan_sha256:
+        raise ValueError('Stored bytes differ from serialized FE plan')
+    else:
+      plan_sha256 = digest(plan)
     row.update(plan_sha256=plan_sha256, state='loading')
     if trial['name'] == fe_gelu.TRIAL:
       stamps['load'] = time.monotonic_ns()
@@ -703,6 +722,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         # Check before each subsequent allocation, even for a sub-250ms load.
         if len(checkpoints) >= len(_LOAD_STEPS) or step != _LOAD_STEPS[len(checkpoints)]:
           raise MemoryError('Unexpected FE load checkpoint')
+        check_saved_plan()
         current, minimum = _sampled_ram(load_stats, 1, read=fe_host_memory)
         checkpoints[step] = current
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
@@ -724,8 +744,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       minimum = fe_load_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE load reserve below 2 GiB or unknown')
-      check_trial_room()
-      if plan.is_symlink() or not plan.is_file() or digest(plan) != row['plan_sha256']:
+      if checked_plan_digest() != row['plan_sha256']:
         raise ValueError('FE plan changed during load')
     else:
       engine = engine_type(str(plan))

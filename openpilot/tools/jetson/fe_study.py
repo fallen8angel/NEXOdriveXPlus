@@ -730,7 +730,7 @@ def ort_files(directory):
 def hud_memory(current, base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
   """One bounded rollup per known HUD process. Omit ambiguous or inaccessible observations."""
   from openpilot.tools.jetson.comma_research_audit import pss_snapshot
-  result = {}
+  result, seen, identities = {}, set(), []
   try:
     pids = hud_members(base)
     for pid in pids:
@@ -738,10 +738,15 @@ def hud_memory(current, base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
       path = proc/pid.decode('ascii')
       birth = start_ticks(path)
       role = hud_role(path)
+      identities.append((path, role, birth))
       if role is None:
         continue
+      # A second renderer with an unreadable rollup is still ambiguous.
+      if role in seen:
+        result.pop(role, None)
+        continue
+      seen.add(role)
       row = pss_snapshot(int(pid), proc)
-      # exec can replace a forked renderer with FFmpeg under the same PID and start tick.
       if hud_role(path) != role or start_ticks(path) != birth:
         return {}
       if row.get('available') is True:
@@ -750,9 +755,12 @@ def hud_memory(current, base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
                 if type(row.get(key+'_bytes')) is int and row[key+'_bytes'] >= 0}
         if birth is not None and (bounds := start_bounds(birth)):
           item['start_bounds_s'] = bounds
-        result.setdefault(role, []).append(item)
+        result[role] = item
+    # Even a previously unidentified child may now be a second renderer.
+    if any(hud_role(path) != role or start_ticks(path) != birth for path, role, birth in identities):
+      return {}
     if hud_members(base) == pids:
-      return {key: rows[0] for key, rows in result.items() if len(rows) == 1}
+      return result
   except OSError:
     pass
   return {}

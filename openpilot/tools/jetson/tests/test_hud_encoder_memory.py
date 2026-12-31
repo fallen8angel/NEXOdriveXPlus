@@ -1074,3 +1074,54 @@ def test_optional_offline_preparation_failure_keeps_reader_alive(monkeypatch):
   pipe._read_stdout()
   assert seen == [False, True]
   assert pipe._closing and pipe._error is None
+
+
+@pytest.mark.parametrize('width', [462, 464])
+def test_native_primer_uses_only_verified_neutral_tiles(monkeypatch, width):
+  if encoder.os.getenv('NEXO_TEST_FFMPEG') != '/usr/bin/ffmpeg':
+    pytest.skip('Requires the FE system FFmpeg executable')
+  monkeypatch.setattr(encoder, '_compact_warnings', True)
+  h = 1920
+  size = width * h * 4
+  scaler = encoder._YuvInput(width, h)
+  writes = []
+
+  class Base:
+    def start(self):
+      self.width, self.height = width, h
+      self._native_yuv = True
+      self._yuv = scaler
+
+    def close(self):
+      pass
+
+    def submit_rgba(self, data, w, height):
+      assert (w, height) == (width, h) and isinstance(data, encoder._WarningTiles)
+      self._write_all(3, data, size)
+
+    def _write_all(self, fd, data, count):
+      assert fd == 3 and len(data) == count == size * 3 // 8
+      writes.append(bytes(data))
+      self._hud_access_unit(b'private')
+
+  pipe = encoder.pipeline_class(Base, {})()
+  try:
+    expected = bytes(scaler.convert(encoder.waiting_frame(width, h, True), size))
+    encoder.waiting_frame.cache_clear()
+    tiles = encoder._neutral_rows(width, h)
+    with pytest.raises(ValueError, match='width'):
+      tiles.expand(464 if width == 462 else 462)
+    with pytest.raises(ValueError, match='length'):
+      scaler.convert(tiles, size-1)
+    incomplete = encoder._WarningTiles((b'x' * width,) * 4)
+    with pytest.raises(ValueError, match='tiles'):
+      scaler.convert(incomplete, size)
+    with monkeypatch.context() as ctx:
+      ctx.setattr(encoder, 'waiting_frame', SimpleNamespace(cache_clear=encoder.waiting_frame.cache_clear))
+      pipe.start()
+    assert writes == [expected] and pipe._safe_idr == b'private' and not pipe._hud_frames
+    assert not encoder.waiting_frame.cache_info().currsize
+    # The FIR/chroma context must be ready for the next ordinary contiguous frame.
+    assert scaler.convert(encoder.waiting_frame(width, h, True), size) == expected
+  finally:
+    pipe.close()

@@ -172,19 +172,23 @@ def test_runtime_startup_stops_at_first_bad_boundary(monkeypatch, tmp_path, boun
 
 
 @pytest.mark.parametrize(('boundary', 'offset'), [
-  ('build', 0), ('builder', 0), ('parse', 0), ('deserialize', 0), ('context', 0),
-  ('context', 1), ('context', -1), ('context', -3),
+  ('build', 0), ('builder', 0), ('parse', 0), ('hash', 0), ('trim', 0), ('deserialize', 0), ('context', 0),
+  ('context', 1), ('context', -1), ('context', -3), ('paced_hash', 0), ('paced_trim', 0),
 ])
-def test_short_trial_keeps_parent_deadline(monkeypatch, tmp_path, boundary, offset):
+def test_trial_keeps_parent_deadline(monkeypatch, tmp_path, boundary, offset):
   from contextlib import nullcontext
   from openpilot.tools.jetson import nexo_n16_trt_memory, trt_diagnostics
 
   events = []
-  steps = ['build', 'builder', 'parse', 'load', 'deserialize', 'context']
-  index = steps.index(boundary)
+  steps = ['build', 'builder', 'parse', 'saved', 'hash', 'trim', 'load', 'deserialize', 'context']
+  paced = boundary.startswith('paced_')
+  index = steps.index(boundary.removeprefix('paced_'))
   deadline = fe_study.WATCHDOG_S * 10**9
+  slots = fe.PACED_FRAMES * fe.PERIOD_NS
 
   def clock():
+    if paced:
+      return deadline - slots + int(len(events) >= index)
     # Start two nanoseconds before expiry. A backward clock is also invalid.
     return deadline + (offset if len(events) >= index else -2)
 
@@ -199,6 +203,7 @@ def test_short_trial_keeps_parent_deadline(monkeypatch, tmp_path, boundary, offs
     report('fe_plan_digest', 1., trt_diagnostics._serialized_plan_sha256(b'test'))
     path.write_bytes(b'test')
     report('build', 1., '')
+    events.append('saved')
 
   def load(path, *, on_fe_load, **kwargs):
     events.append('load')
@@ -216,15 +221,25 @@ def test_short_trial_keeps_parent_deadline(monkeypatch, tmp_path, boundary, offs
   monkeypatch.setattr(experiments, 'checked_parser_input', lambda _: nullcontext(lambda: True))
   monkeypatch.setattr(trt_diagnostics, 'instrument_builder', lambda *a, **kw: None)
   monkeypatch.setattr(nexo_n16_trt_memory, 'bounded_vendor_builder', lambda *a, **kw: nullcontext())
-  monkeypatch.setattr(fe, 'release_unused', lambda: dict(available_before_kib=3 << 20, available_after_kib=3 << 20))
+  digest = prepare_engine.digest
+  def trim():
+    if 'hash' in events:
+      events.append('trim')
+    return dict(available_before_kib=3 << 20, available_after_kib=3 << 20)
+  monkeypatch.setattr(prepare_engine, 'digest', lambda path: events.append('hash') or digest(path))
+  monkeypatch.setattr(fe, 'release_unused', trim)
   trial = dict(name=fe.TRIAL, onnx='unused', sha256=fe.CANDIDATE, full_model=True, strict_fp32=True, fp16_flag=False,
-               paced=False, fe_deadline_ns=deadline)
+               paced=paced, fe_deadline_ns=deadline)
   row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=SimpleNamespace(build_engine=build), engine_type=load,
                                       trt=None, workspace=256 << 20, fe_reference=[object()])
-  assert output is None and row['state'] == 'failed' and 'paced_remaining_ns' not in row
+  assert output is None and row['state'] == 'failed'
   assert events == (steps if offset == -1 else steps[:index])
   assert row['error'].startswith('RuntimeError: simulated context' if offset == -1 else 'TimeoutError:')
-  assert row['failed_phase'] == ('building' if index < 3 else 'loading')
+  if paced:
+    assert row['failed_phase'] == 'fe_paced_budget' and row['paced_remaining_ns'] == slots - 1
+  else:
+    assert 'paced_remaining_ns' not in row
+    assert row['failed_phase'] == ('building' if index <= steps.index('trim') else 'loading')
 
 
 @pytest.mark.parametrize('step', RUNTIME_STEPS)

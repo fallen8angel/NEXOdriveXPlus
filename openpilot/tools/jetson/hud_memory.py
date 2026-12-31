@@ -117,20 +117,21 @@ def start_bounds(ticks):
 
 def boot_processes(base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
   """Fixed HUD cgroup only. Read status, never smaps, in the boot sampler."""
-  found = {}
+  found, identities = {}, []
   try:
     members = hud_members(base)
     for pid in members:
       path = proc/pid.decode('ascii')
       birth = start_ticks(path)
       role = hud_role(path)
+      # A forked helper can exec FFmpeg without changing PID or start tick.
+      identities.append((path, role, birth))
       if role not in ('renderer', 'encoder'):
         continue
       if role in found or not birth:
         return {}
       with (path/'status').open('rb') as stream:
         raw = stream.read(16385)
-      # exec can replace a forked renderer with FFmpeg under the same PID and start tick.
       if len(raw) > 16384 or hud_role(path) != role or start_ticks(path) != birth:
         return {}
       fields = dict(pid=int(pid), ticks=birth)
@@ -144,6 +145,10 @@ def boot_processes(base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
             return {}
           fields[key] = int(words[0])
       found[role] = fields
+    # Bracket all process reads, not just each individual RSS. A second
+    # child can start while the first execs FFmpeg under the same PID.
+    if any(hud_role(path) != role or start_ticks(path) != birth for path, role, birth in identities):
+      return {}
     if found and hud_members(base) == members:
       return {f'hud_{role}_{key}': value for role, fields in found.items() for key, value in fields.items()}
   except OSError:

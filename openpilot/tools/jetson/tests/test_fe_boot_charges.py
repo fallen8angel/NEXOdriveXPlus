@@ -227,3 +227,42 @@ def test_exec_during_observation_does_not_charge_encoder_to_renderer(tmp_path, m
   else:
     monkeypatch.setattr(hm, 'hud_role', changed)
     assert not hm.boot_processes(tmp_path, tmp_path)
+
+
+@pytest.mark.parametrize('unified', [False, True])
+@pytest.mark.parametrize('snapshot', [False, True])
+@pytest.mark.parametrize('change', ['exec', 'reused', 'helper', 'supervisor'])
+def test_first_hud_process_changes_while_reading_second(tmp_path, monkeypatch, unified, snapshot, change):
+  from openpilot.tools.jetson import fe_study
+  fake_group(tmp_path, unified)
+  for pid in ('11', '12'):
+    (tmp_path/pid/'smaps_rollup').write_text('Pss: 4096 kB\n')
+  if change in ('helper', 'supervisor'):
+    cmd = b'helper' if change == 'helper' else b'python\0-m\0openpilot.tools.jetson.hud'
+    (tmp_path/'11/cmdline').write_bytes(cmd)
+  original = hm.hud_role
+
+  def during_encoder(path):
+    if path.name == '12':
+      if change != 'reused':
+        (tmp_path/'11/cmdline').write_bytes(b'/usr/bin/ffmpeg\0')
+      else:
+        stat = tmp_path/'11/stat'
+        stat.write_bytes(stat.read_bytes().replace(b'3112', b'3212'))
+    return original(path)
+
+  monkeypatch.setattr(fe_study if snapshot else hm, 'hud_role', during_encoder)
+  if snapshot:
+    assert not fe_study.hud_memory(lambda: True, tmp_path, tmp_path)
+  else:
+    assert not hm.boot_processes(tmp_path, tmp_path)
+
+
+@pytest.mark.parametrize('unified', [False, True])
+@pytest.mark.parametrize('pid', ['11', '12'])
+def test_unreadable_duplicate_is_not_a_unique_renderer(tmp_path, pid, unified):
+  from openpilot.tools.jetson import fe_study
+  fake_group(tmp_path, unified)
+  (tmp_path/'12/cmdline').write_bytes((tmp_path/'11/cmdline').read_bytes())
+  (tmp_path/pid/'smaps_rollup').write_text('Pss: 4096 kB\n')
+  assert not fe_study.hud_memory(lambda: True, tmp_path, tmp_path)

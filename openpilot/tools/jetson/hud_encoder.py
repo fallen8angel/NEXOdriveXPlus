@@ -83,11 +83,14 @@ class _WarningTiles:
     # Only the 462/464 x 1920 portrait path, four tiles per row. Compress
     # each distinct tile once, not the entire expanded 3.4 MiB warning.
     index = {tile: i for i, tile in enumerate(dict.fromkeys(rows))}
+    self.width = len(rows[0])
     self.offsets = array('H', map(index.__getitem__, rows))
     self.pixels = zlib.compress(b''.join(index), 1)
 
   def expand(self, width):
     import zlib
+    if width != self.width:
+      raise ValueError('Invalid FE warning width')
     raw = zlib.decompress(self.pixels)
     tiles = [raw[i:i+width] for i in range(0, len(raw), width)]
     return tuple(map(tiles.__getitem__, self.offsets))
@@ -279,8 +282,13 @@ class _YuvInput:
   def convert(self, data, size, out=None):
     import ctypes as c
     pixels = self.width * 1920
-    frame = memoryview(data).cast('B')
-    if size != pixels * 4 or frame.nbytes != size:
+    # A private IDR primer never needs a contiguous 3.4 MiB RGBA image.
+    # The same eight-row path also serves ordinary read-only inputs.
+    tiles = data.expand(self.width) if isinstance(data, _WarningTiles) else None
+    frame = memoryview(data).cast('B') if tiles is None else None
+    if tiles is not None and (len(tiles) != 4 * 1920 or any(len(tile) != self.width for tile in tiles)):
+      raise ValueError('Invalid FE primer tiles')
+    if size != pixels * 4 or (frame is not None and frame.nbytes != size):
       raise ValueError('Invalid FE RGBA input length')
     # The renderer owns the buffer through the synchronous call. Keep the
     # final eight rows separate so SIMD lookahead stays in the input even
@@ -298,7 +306,7 @@ class _YuvInput:
       if not self._context:
         raise RuntimeError('Closed FFmpeg scaler')
       written = first_row = 0
-      if not frame.readonly or isinstance(data, bytes):
+      if frame is not None and (not frame.readonly or isinstance(data, bytes)):
         # Use a fresh pointer array. Never retain an address from a previous
         # raylib image (it is released as soon as the caller leaves capture).
         source = c.cast(data, c.c_void_p) if frame.readonly else c.addressof(c.c_uint8.from_buffer(frame))
@@ -308,8 +316,11 @@ class _YuvInput:
         if not 0 <= written <= first_row:
           raise RuntimeError('FFmpeg scaler failed')
       for line in range(first_row, 1920, 8):
-        offset = line * self.width * 4
-        rows[:] = frame[offset:offset + len(rows)]
+        if tiles is None:
+          offset = line * self.width * 4
+          rows[:] = frame[offset:offset + len(rows)]
+        else:
+          rows[:] = b''.join(tiles[line * 4:(line + 8) * 4])
         count = self._lib.sws_scale(self._context, self._src, self._src_stride, line, 8, dst, self._dst_stride)
         if count < 0 or written + count > 1920:
           raise RuntimeError('FFmpeg scaler failed')
@@ -404,7 +415,11 @@ def pipeline_class(original, timing):
         # A different rotation or mirror still requires a matching primer.
         try:
           layout = (self.width, self.height, True, False)
-          neutral = waiting_frame(*layout, offline=False)
+          # Carrot passes same-size inputs directly to _write_all. Only
+          # the native YUV scaler accepts tiles, never the RGBA pipe.
+          neutral = _neutral_rows(self.width, self.height) if _compact_warnings and self._yuv is not None else None
+          if not isinstance(neutral, _WarningTiles):
+            neutral = waiting_frame(*layout, offline=False)
           with self._hud_lock:
             self._hud_frames.append({'prime': True})
           super().submit_rgba(neutral, self.width, self.height)

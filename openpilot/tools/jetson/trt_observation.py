@@ -127,6 +127,12 @@ def _clear_load_frames(error):
       pending.extend((current.__cause__, current.__context__))
 
 
+def fe_plan_identity(info):
+  if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size and info.st_uid == os.geteuid()):
+    raise ValueError('Expected an exclusive, nonempty FE plan')
+  return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+
 def _load_fe_plan(runtime, path, expected, on_fe_load=None, *, reserve_map=False):
   """Use TensorRT 10.3's synchronous buffer overload on the private, completed FE plan."""
   def opener(name, flags):
@@ -134,13 +140,11 @@ def _load_fe_plan(runtime, path, expected, on_fe_load=None, *, reserve_map=False
 
   with open(path, 'rb', opener=opener) as source:
     before = os.fstat(source.fileno())
-    if not (stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size and before.st_uid == os.geteuid()):
-      raise ValueError('Expected an exclusive, nonempty FE plan')
+    identity = fe_plan_identity(before)
 
     def verify_metadata():
       current = os.stat(path, follow_symlinks=False)
-      if (not os.path.samestat(before, current) or before.st_ctime_ns != current.st_ctime_ns
-          or before.st_size != current.st_size or current.st_nlink != 1):
+      if fe_plan_identity(current) != identity:
         raise ValueError('FE plan metadata changed during load')
 
     def verify(view):

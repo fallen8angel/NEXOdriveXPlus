@@ -51,6 +51,7 @@ def fe_engine():
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release', 'capture_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'missing_after', 'exit_dip', 'exit_lost', 'export_dtype', 'binding_dtype', 'second_image_oom',
   'digest_skipped', 'finish_skipped', 'finish_repeated',
+  *(f'plan_{stage}_{op}' for stage in ('saved', 'map', 'loaded', 'final') for op in ('linked', 'replaced')),
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
   'repeat_byte_warmup', 'repeat_byte_sample', 'repeat_byte_final',
   'repeat_ptr', 'repeat_stream', 'repeat_registration', 'repeat_context',
@@ -355,6 +356,14 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   parser_heap = dict(heap, available_before_kib=floor >> 10, available_after_kib=floor >> 10)
   monkeypatch.setattr(fe_gelu, 'release_unused', lambda: heap if 'plan_after_write_bytes' in monitor else parser_heap)
   monkeypatch.setattr(nexo_n16_trt_memory, 'bounded_vendor_builder', lambda *a, **k: nullcontext())
+  def disturb_plan(stage, path):
+    if fault == f'plan_{stage}_linked':
+      path.with_suffix('.alias').hardlink_to(path)
+    elif fault == f'plan_{stage}_replaced':
+      other = path.with_suffix('.new')
+      other.write_bytes(path.read_bytes())
+      other.replace(path)
+
   def build(source, path, **kwargs):
     for stage, fraction in (('patch', 1.), ('parse', 0.), ('parse', 1.), ('build', 1.), ('fe_plan', 1.)):
       kwargs['report'](stage, fraction, 'simulated')
@@ -365,6 +374,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     path.write_bytes(b'simulated')
     if fault != 'finish_skipped':
       kwargs['report']('build', 1., 'done')
+    disturb_plan('saved', path)
     if fault == 'finish_repeated':
       kwargs['report']('build', 1., 'done')
     if fault == 'exit_dip':
@@ -374,6 +384,15 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   if fault in ('low_after', 'missing_after', 'exit_dip', 'exit_lost'):
     from openpilot.tools.jetson import prepare_engine
     monkeypatch.setattr(prepare_engine, 'digest', lambda _: pytest.fail('read the plan after a failed build reserve check'))
+  if fault.startswith('plan_final_'):
+    from openpilot.tools.jetson import prepare_engine
+    digest_plan = prepare_engine.digest
+    def replace_after_digest(path):
+      value = digest_plan(path)
+      if phase[-1] == 'postload':
+        disturb_plan('final', path)
+      return value
+    monkeypatch.setattr(prepare_engine, 'digest', replace_after_digest)
   builder = NS(build_engine=build)
   trial = dict(name=fe_gelu.TRIAL, interface=interface, strict_fp32=True, fp16_flag=False, sha256=fe_gelu.CANDIDATE,
                onnx='unused', full_model=fault != 'feed_partial_model')
@@ -398,6 +417,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert callable(on_fe_load.check_budget)
     if fault == 'load_start':
       pytest.fail('low load-entry RAM reached the deserializer')
+    disturb_plan('map', Path(path))
     for step in ('plan', 'deserialized', 'context'):
       if fault == 'load_skipped' and step == 'context':
         continue
@@ -408,6 +428,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       load_monitor['host_memavailable_min_bytes'] = floor - 1024
     if fault == 'load_lost':
       load_monitor['incomplete'] = True
+    disturb_plan('loaded', Path(path))
     phase.append('loaded')
     return engine
   reference = [object()]
@@ -449,6 +470,13 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   elif fault in ('digest_skipped', 'finish_skipped', 'finish_repeated'):
     assert row['failed_phase'] == 'building' and 'MemoryError' in row['error']
     assert phase == ['build'] and not calls and 'plan_sha256' not in row
+  elif fault.startswith('plan_'):
+    stage = fault.split('_')[1]
+    assert calls == (['close'] if stage in ('loaded', 'final') else [])
+    assert row['failed_phase'] == ('building' if stage == 'saved' else 'loading')
+    assert 'FE plan' in row['error'] and not images
+    if stage == 'map':
+      assert phase[-1] == 'plan'
   elif fault == 'feed_partial_model':
     assert row['failed_phase'] == 'building' and 'incompatible memory profile' in row['error']
     assert not calls and not images

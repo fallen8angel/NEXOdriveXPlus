@@ -1724,7 +1724,8 @@ def test_jetlink_checks_each_reset_before_launch(small_spec, monkeypatch, fault)
     assert calls == frames - 1
 
 
-@pytest.mark.parametrize('fault', ['missing', 'double', 'hidden149', 'after_reply', 'changed_head', 'changed_ring'])
+@pytest.mark.parametrize('fault', ['missing', 'double', 'hidden149', 'after_reply', 'changed_head', 'changed_ring',
+                                   'empty149', 'empty_reply', 'capacity_reply'])
 @pytest.mark.parametrize('name', ['img_q', 'big_img_q', 'feat_q', 'desire_q'])
 def test_continuous_counts_server_ring_resets_not_requested_flags(small_spec, monkeypatch, name, fault):
   from jetlink.queues import PolicyQueues
@@ -1732,7 +1733,7 @@ def test_continuous_counts_server_ring_resets_not_requested_flags(small_spec, mo
 
   # Zero histories make a missing first, duplicated or unrequested reset
   # invisible to both the input digest and the complete output comparison.
-  frames = 150
+  frames = 200 if fault == 'capacity_reply' else 150
   now = calls = 0
   monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
   monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
@@ -1758,6 +1759,9 @@ def test_continuous_counts_server_ring_resets_not_requested_flags(small_spec, mo
   def altered_step(queues, *args):
     if fault == 'hidden149' and calls == 148:
       getattr(queues, name).reset()
+    if fault == 'empty149' and calls == 148:
+      ring = getattr(queues, name)
+      ring.buf = np.zeros_like(ring.buf)
     step(queues, *args)
     if fault == 'changed_head' and calls == frames - 1:
       ring = getattr(queues, name)
@@ -1771,6 +1775,15 @@ def test_continuous_counts_server_ring_resets_not_requested_flags(small_spec, mo
       from copy import copy
       queues = session.host.loaded.queues
       setattr(queues, name, copy(getattr(queues, name)))
+    if calls == frames:
+      ring = getattr(session.host.loaded.queues, name)
+      if fault == 'empty_reply':
+        ring.buf = np.zeros_like(ring.buf)
+      if fault == 'capacity_reply':
+        # At 200 steps the original and doubled lengths give the same
+        # head for both cameras (5), desire (100) and features (96).
+        ring.n *= 2
+        assert frames % ring.n == ring.head
 
   monkeypatch.setattr(PolicyQueues, 'reset', altered_reset)
   monkeypatch.setattr(PolicyQueues, 'step_into', altered_step)
@@ -1794,7 +1807,20 @@ def test_continuous_counts_server_ring_resets_not_requested_flags(small_spec, mo
   with pytest.raises(fe_jetlink.LinkError, match='queue (reset|history)'):
     bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=frames * fe.PERIOD_NS)
   assert calls == {'missing': 0, 'double': 0, 'hidden149': 148, 'after_reply': frames,
-                   'changed_head': frames - 1, 'changed_ring': frames}[fault]
+                   'changed_head': frames - 1, 'changed_ring': frames, 'empty149': 148,
+                   'empty_reply': frames, 'capacity_reply': frames}[fault]
+
+
+@pytest.mark.parametrize('name', ['img_q', 'big_img_q', 'feat_q', 'desire_q'])
+def test_reset_request_cannot_hide_changed_queue_before_send(small_spec, name):
+  from openpilot.tools.jetson import fe_jetlink
+
+  link = fe_jetlink.Replay(small_spec)
+  ring = getattr(link.session.host.loaded.queues, name)
+  ring.head = 1
+  with pytest.raises(fe_jetlink.LinkError, match='queue history'):
+    link.exchange(np.zeros(small_spec.warped_shape, np.uint8), np.zeros(small_spec.packed_nelem, np.float32), True, _zero)
+  assert link.client.dead and link.client.seq == 0 and link.completed == 0
 
 
 @pytest.mark.parametrize('stage', ['begin', 'queue', 'reply'])

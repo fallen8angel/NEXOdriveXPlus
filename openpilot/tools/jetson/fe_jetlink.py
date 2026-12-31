@@ -130,8 +130,12 @@ class Replay:
     self._cameras = queues.img_q, queues.big_img_q
     self._pending_resets = set()
     self._steps = 0
-    self._rings = {name: getattr(queues, name) for name in ('img_q', 'big_img_q', 'desire_q', 'feat_q')}
-    for name, ring in self._rings.items():
+    # An empty replacement buffer can have identical sampled bytes and
+    # preserve the head. Pin the storage and modulus without copying rows.
+    self._rings = {}
+    for name in ('img_q', 'big_img_q', 'desire_q', 'feat_q'):
+      ring = getattr(queues, name)
+      self._rings[name] = (ring, ring.buf, ring.n)
       _watch_reset(ring, name, self._pending_resets)
     self.engine = SimpleNamespace(last_gpu_us=0, run=None)  # Slot timing comes from the FE runner.
     loaded = Loaded(spec.sha256, spec, self.engine, queues, self.inputs)
@@ -168,8 +172,8 @@ class Replay:
         or loaded.engine is not self.engine or loaded.host_inputs is not self.inputs):
       raise LinkError('Changed FE Jetlink model contract')
 
-  def _verify_history(self):
-    self._verify_sequence(self.completed + 1)
+  def _verify_history(self, expected):
+    self._verify_sequence(expected)
     self._verify_model()
     # A reset flag alone cannot distinguish a missing reset from a
     # successful one on a zero-filled history. Also verify the last push,
@@ -177,8 +181,9 @@ class Replay:
     if self._pending_resets:
       raise LinkError('Missing FE Jetlink queue reset')
     queues = self.session.host.loaded.queues
-    for name, ring in self._rings.items():
-      if getattr(queues, name, None) is not ring or ring.head != self._steps % ring.n:
+    for name, (ring, buf, capacity) in self._rings.items():
+      if (getattr(queues, name, None) is not ring or ring.buf is not buf
+          or type(ring.n) is not int or ring.n != capacity or type(ring.head) is not int or ring.head != self._steps % capacity):
         raise LinkError('Changed FE Jetlink queue history')
 
   def run(self):
@@ -186,7 +191,7 @@ class Replay:
     call, self._call = self._call, None
     if call is None:
       raise LinkError('Unexpected FE Jetlink engine call')
-    self._verify_history()
+    self._verify_history(self.completed + 1)
     values = call(self.inputs)
     if set(values) != {'outputs'} or values['outputs'].shape != (1, 2576) or values['outputs'].dtype != np.float16:
       raise ValueError('Unexpected FE Jetlink engine outputs')
@@ -202,8 +207,7 @@ class Replay:
       if (image.shape != self.image_shape or image.dtype != np.uint8 or not image.flags.c_contiguous
           or state.shape != (self.state_size,) or state.dtype != np.float32 or not state.flags.c_contiguous):
         raise LinkError('Unexpected FE Jetlink input layout')
-      self._verify_sequence(self.completed)
-      self._verify_model()
+      self._verify_history(self.completed)
       checkpoint = self.request_checkpoint
       stream.request_checkpoint = checkpoint
       try:
@@ -242,7 +246,7 @@ class Replay:
       self._steps = 1 if reset else self._steps + 1
       self.session.handle(request)
       wire = self.client.infer_end(seq)
-      self._verify_history()
+      self._verify_history(fid)
       timings = self.client.last_timings
       if (stream.rx.available or type(timings) is not tuple or len(timings) != 3 or any(type(t) is not int for t in timings)
           or stream.reply_header != (fid, P.Status.OK, *timings)):

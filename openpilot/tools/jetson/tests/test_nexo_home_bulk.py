@@ -91,13 +91,13 @@ def host(tmp_path):
   files(tmp_path / 'cdc_ncm')
   (net / 'driver').symlink_to(tmp_path / 'cdc_ncm')
   files(ai, interface='NEXO FE AI bench', bInterfaceClass='ff', bInterfaceSubClass='ff', bInterfaceProtocol='ff',
-        bAlternateSetting=0, bInterfaceNumber='05')
+        bAlternateSetting=0, bNumEndpoints='02', bInterfaceNumber='05')
   for address in ('86', '07'):
     files(ai / ('ep_'+address), bmAttributes='02', wMaxPacketSize='0400', bEndpointAddress=address)
   return net, ai
 
 
-@pytest.mark.parametrize('fault', ['number', 'owner', 'adb', 'speed', 'duplicate', 'direction', 'packet', 'interrupt', 'label'])
+@pytest.mark.parametrize('fault', ['number', 'owner', 'adb', 'speed', 'duplicate', 'direction', 'packet', 'interrupt', 'label', 'count'])
 def test_bulk_endpoint_scope(host, fault):
   net, ai = host
   assert bench.bulk_target(net, (0x1209, 1)) == (1, 4, 1, 5, 0x86, 7)
@@ -117,6 +117,8 @@ def test_bulk_endpoint_scope(host, fault):
     files(ai / 'ep_07', wMaxPacketSize='0200')
   if fault == 'interrupt':
     files(ai / 'ep_07', bmAttributes='03')
+  if fault == 'count':
+    files(ai, bNumEndpoints='01')
   if fault == 'label':
     files(ai, interface='NEXO display link')
   with pytest.raises(ValueError):
@@ -147,8 +149,9 @@ def agnos_host(host):
 @pytest.mark.parametrize('claimed', [False, True])
 @pytest.mark.parametrize('slot,field,value', [(0, 'bInterfaceProtocol', '01'), (0, 'bAlternateSetting', ' 1'), (0, 'bNumEndpoints', '00'),
                                               (1, 'bInterfaceSubClass', '01'), (1, 'bInterfaceProtocol', '00'),
-                                              (1, 'bAlternateSetting', ' 0'), (1, 'bNumEndpoints', '00')])
-def test_agnos_ncm_requires_active_descriptors_with_visible_endpoints(agnos_host, claimed, slot, field, value):
+                                              (1, 'bAlternateSetting', ' 0'), (1, 'bNumEndpoints', '00'),
+                                              (2, 'bNumEndpoints', '01'), (3, 'bNumEndpoints', '00')])
+def test_agnos_requires_active_descriptors_with_visible_endpoints(agnos_host, claimed, slot, field, value):
   net, ai = agnos_host
   ids = (0x04d8, 0x1234)
   if claimed:
@@ -158,8 +161,29 @@ def test_agnos_ncm_requires_active_descriptors_with_visible_endpoints(agnos_host
   assert bench.bulk_target(net, ids, claimed=claimed) == (1, 4, 1, 3, 0x86, 7)
   # Keep the endpoint directories and cdc_ncm driver symlinks, as in a mixed sysfs snapshot.
   files(net.with_name(f'1-4:1.{slot}'), **{field: value})
-  with pytest.raises(ValueError, match='NCM'):
+  with pytest.raises(ValueError, match=('NCM', 'NCM', 'ADB', 'AI')[slot]):
     bench.bulk_target(net, ids, claimed=claimed)
+
+
+@pytest.mark.parametrize('claimed', [False, True])
+@pytest.mark.parametrize('slots', [(0, 1, 2), (1, 2, 0), (0, 2, 1), (1, 0, 2), (2, 0, 1), (2, 1, 0)])
+def test_agnos_keeps_ncm_pair_together(agnos_host, claimed, slots):
+  net, ai = agnos_host
+  if claimed:
+    usbfs = net.parent.parent / 'usbfs'
+    usbfs.mkdir()
+    (ai / 'driver').symlink_to(usbfs)
+  # Move complete interfaces, including drivers and endpoints. NCM control and
+  # data must remain consecutive, even if ADB is enumerated before NCM.
+  moved = [net.with_name(f'1-4:1.{i}').rename(net.with_name(f'tmp{i}')) for i in range(3)]
+  for src, slot in zip(moved, slots, strict=True):
+    files(src.rename(net.with_name(f'1-4:1.{slot}')), bInterfaceNumber=f'{slot:02x}')
+  net = net.with_name(f'1-4:1.{slots[0]}')
+  if slots in ((0, 1, 2), (1, 2, 0)):
+    assert bench.bulk_target(net, (0x04d8, 0x1234), claimed=claimed) == (1, 4, 1, 3, 0x86, 7)
+  else:
+    with pytest.raises(ValueError, match='NCM'):
+      bench.bulk_target(net, (0x04d8, 0x1234), claimed=claimed)
 
 
 @pytest.mark.parametrize('claimed', [False, True])
@@ -188,7 +212,7 @@ def test_agnos_ncm_data_driver(agnos_host, claimed, fault):
 @pytest.mark.parametrize('fault', ['ncm_number', 'wrong_config', 'other_interface', 'endpoint_name', 'endpoint_alias',
                                    'missing_adb', 'missing_data', 'changed_adb', 'changed_ncm', 'wrong_slot', 'extra',
                                    'adb_out', 'ncm_in', 'changed_net', 'idle_data', 'missing_adb_in', 'missing_notify',
-                                   'notify_out', 'notify_bulk', 'extra_notify', 'data_interrupt', 'adb_interrupt',
+                                   'notify_out', 'notify_bulk', 'notify_short', 'extra_notify', 'data_interrupt', 'adb_interrupt',
                                    'data_hs', 'adb_hs', 'data_unbound', 'inactive_alt'])
 def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, agnos_host, fault):
   net, ai = agnos_host
@@ -240,8 +264,10 @@ def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, agnos_ho
     files((net / 'ep_81').rename(net / 'ep_01'), bEndpointAddress='01')
   elif fault == 'notify_bulk':
     files(net / 'ep_81', bmAttributes='02')
+  elif fault == 'notify_short':
+    files(net / 'ep_81', wMaxPacketSize='0008')
   elif fault == 'extra_notify':
-    files(net / 'ep_83', bEndpointAddress='83', bmAttributes='03')
+    files(net / 'ep_83', bEndpointAddress='83', bmAttributes='03', wMaxPacketSize='0010')
   elif fault == 'data_interrupt':
     files(data / 'ep_82', bmAttributes='03')
   elif fault == 'adb_interrupt':

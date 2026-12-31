@@ -6867,8 +6867,9 @@ def bulk_target(net, ids, *, claimed=False):
           and all(number(target / field) == 255 for field in ('bInterfaceClass', 'bInterfaceSubClass', 'bInterfaceProtocol'))
           and number(target / 'bAlternateSetting') == 0, 'Reserved or active interface')
   endpoints = list(target.glob('ep_*'))
-  require(len(endpoints) == 2 and all(number(p / 'bmAttributes') == 2 and number(p / 'wMaxPacketSize') == 1024
-                                     for p in endpoints), 'Invalid SS bulk endpoints')
+  require(number(target / 'bNumEndpoints') == len(endpoints) == 2
+          and all(number(p / 'bmAttributes') == 2 and number(p / 'wMaxPacketSize') == 1024 for p in endpoints),
+          'Invalid AI SS bulk endpoints')
   addresses = [number(p / 'bEndpointAddress') for p in endpoints]
   require(all(not p.is_symlink() and p.name == f'ep_{addr:02x}' for p, addr in zip(endpoints, addresses, strict=True)),
           'Changed bulk endpoint path')
@@ -6884,12 +6885,12 @@ def bulk_target(net, ids, *, claimed=False):
     # A valid slot 3 alone cannot attest the other functions on this enumeration.
     peers = set(device.glob(device.name + ':*')) - {target}
     require(len(peers) == 3 and ncm in peers, 'Missing AGNOS companion interfaces')
-    classes, occupied = set(), set(addresses)
+    slots, occupied = {}, set(addresses)
     for peer in peers:
       slot = number(peer / 'bInterfaceNumber')
       require(not peer.is_symlink() and 0 <= slot < 3 and peer.name == f'{device.name}:1.{slot}', 'Changed AGNOS companion slot')
       cls = number(peer / 'bInterfaceClass')
-      classes.add(cls)
+      slots[cls] = slot
       if peer == ncm or cls == 10:
         # AGNOS f_ncm exposes the two NTB endpoints only on data alt 1. A
         # directory listing can still reflect the previous alternate setting.
@@ -6903,7 +6904,8 @@ def bulk_target(net, ids, *, claimed=False):
         require(data_driver.is_symlink() and data_driver.is_dir() and data_driver.resolve(strict=True) == ncm_driver,
                 'Changed NCM data driver')
       elif cls == 255:
-        require(number(peer / 'bInterfaceSubClass') == 0x42 and number(peer / 'bInterfaceProtocol') == 1, 'Changed ADB interface')
+        require(number(peer / 'bInterfaceSubClass') == 0x42 and number(peer / 'bInterfaceProtocol') == 1
+                and number(peer / 'bNumEndpoints') == 2, 'Changed ADB interface')
       # IN and OUT may share a number, but never the full endpoint address.
       active = []
       for ep in peer.glob('ep_*'):
@@ -6913,7 +6915,8 @@ def bulk_target(net, ids, *, claimed=False):
         # direction pair is not sufficient for the ADB or NCM data path.
         transfer = number(ep / 'bmAttributes') & 3
         if peer == ncm:
-          require(transfer == 3 and 129 <= addr <= 143, 'Invalid NCM notification endpoint')
+          require(transfer == 3 and 129 <= addr <= 143 and number(ep / 'wMaxPacketSize') == 16,
+                  'Invalid NCM notification endpoint')
         else:
           require(transfer == 2 and number(ep / 'wMaxPacketSize') == 1024, 'Invalid NCM or ADB SS bulk endpoint')
         occupied.add(addr)
@@ -6923,7 +6926,9 @@ def bulk_target(net, ids, *, claimed=False):
       else:
         active.sort()
         require(len(active) == 2 and 1 <= active[0] <= 15 and 129 <= active[1] <= 143, 'Missing active NCM or ADB endpoints')
-    require(classes == {2, 10, 255}, 'Missing NCM data or ADB interface')
+    require(slots.keys() == {2, 10, 255}, 'Missing NCM data or ADB interface')
+    # f_ncm assigns consecutive control/data IDs for a single association.
+    require(slots[10] == slots[2] + 1, 'Changed NCM interface pair')
   return int((device / 'busnum').read_text()), int((device / 'devnum').read_text()), config, interface, in_addr, out_addr
 
 
