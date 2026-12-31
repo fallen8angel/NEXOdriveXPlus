@@ -130,7 +130,8 @@ def boot_processes(base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
         return {}
       with (path/'status').open('rb') as stream:
         raw = stream.read(16385)
-      if len(raw) > 16384 or start_ticks(path) != birth:
+      # exec can replace a forked renderer with FFmpeg under the same PID and start tick.
+      if len(raw) > 16384 or hud_role(path) != role or start_ticks(path) != birth:
         return {}
       fields = dict(pid=int(pid), ticks=birth)
       for line in raw.splitlines():

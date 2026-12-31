@@ -61,6 +61,7 @@ def fe_engine():
   'transient_graph', 'transient_after_first', 'transient_before_final', 'timeout_after_first', 'timeout_before_final', 'timeout_load', 'timeout_feed',
   'transient_reset_raw', 'transient_reset_graph', 'transient_reset_sample', 'transient_reset_final',
   'timeout_reset_raw', 'timeout_reset_graph', 'timeout_reset_sample', 'timeout_reset_final',
+  *(f'{kind}_readback_{step}' for kind in ('transient', 'timeout') for step in ('first', 'sample', 'final', 'replay', 'control', 'repeat')),
   'transient_reset_replay', 'transient_reset_control', 'transient_reset_repeat',
   'timeout_reset_replay', 'timeout_reset_control', 'timeout_reset_repeat',
   'feed_entry', 'feed_second', 'feed_unknown', 'feed_precision', 'feed_partial_model',
@@ -108,8 +109,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   calls = []
   # Run a plain warmup, optionally a captured graph, then 3+2 benchmarks and a final replay.
   reset_fault = fault.partition('_reset_')[2] if fault.startswith(('timeout_reset_', 'transient_reset_')) else ''
-  stop_at = {'raw': 1, 'graph': 2, 'sample': 6, 'final': 7, 'replay': 8, 'control': 9, 'repeat': 10}.get(reset_fault)
-  replay_fault = reset_fault in ('replay', 'control', 'repeat')
+  readback_fault = fault.partition('_readback_')[2] if fault.startswith(('timeout_readback_', 'transient_readback_')) else ''
+  stop_at = {'raw': 1, 'graph': 2, 'first': 2, 'sample': 6, 'final': 7, 'replay': 8, 'control': 9, 'repeat': 10}.get(reset_fault or readback_fault)
+  replay_fault = (reset_fault or readback_fault) in ('replay', 'control', 'repeat')
   resets = launches = 0
   device = np.zeros_like(items['outputs'].host)
 
@@ -124,6 +126,16 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   engine.stream, engine.graph_exec = 7, None
   transfers = InputTransfers(engine, upload, monkeypatch)
   transfers.device_output = device
+  if readback_fault:
+    # The engine's own transfer completed. A second, independent D2H audit
+    # must not start after losing the protected RAM or the paced time budget.
+    submitted = []
+    copy = transfers.memcpy_d2h_async
+    def readback(*args):
+      if launches == stop_at:
+        submitted.append(args[1])
+      copy(*args)
+    transfers.memcpy_d2h_async = readback
   if reset_fault in ('raw', 'graph') or replay_fault:
     sync = transfers.stream_sync
     def sync_warm(stream):
@@ -328,6 +340,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       if phase[-1] == 'postload':
         # RAM recovers before the last benchmark readback.
         if ((fault.startswith('transient_reset_') and resets == stop_at and launches < resets)
+            or (fault.startswith('transient_readback_') and launches == stop_at and not submitted)
             or (fault == 'transient_graph' and engine.graph_exec is not None and 'graph' not in calls)
             or (fault == 'transient_after_first' and calls.count('run') == 1)
             or (fault == 'transient_before_final' and calls.count('run') == 5)):
@@ -369,6 +382,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     slots = fe_gelu.PACED_FRAMES * fe_gelu.PERIOD_NS
     trigger = 1 if fault == 'timeout_after_first' else 5
     def clock():
+      if readback_fault:
+        return deadline - slots + int(launches >= stop_at)
       if reset_fault:
         return deadline - slots + int(resets >= stop_at)
       if fault == 'timeout_load':
@@ -454,6 +469,14 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert phase[-1] == 'deserialized' and row['load_checkpoints']['deserialized'] is None
     if fault in ('load_plan', 'load_deserialized', 'load_context'):
       assert phase[-1] == fault[5:] and row['load_checkpoints'][phase[-1]] == floor - 1024
+  elif readback_fault:
+    assert not submitted and not transfers.pending
+    assert launches == resets == stop_at and calls[-1] == 'close'
+    if fault.startswith('timeout_'):
+      assert row['failed_phase'] == 'fe_paced_budget' and row['paced_remaining_ns'] == slots - 1
+    else:
+      assert row['failed_phase'] == ('fe_replay' if replay_fault else 'synthetic_inference') and 'MemoryError' in row['error']
+      assert row['inference_checkpoints']['replay' if replay_fault else 'benchmark'] == floor - 1024
   elif reset_fault:
     assert launches == stop_at - 1 and resets == stop_at
     assert calls[-1] == 'close' and ('fe_benchmark_repeats' in row) == replay_fault

@@ -741,7 +741,8 @@ def hud_memory(current, base=Path('/sys/fs/cgroup'), proc=Path('/proc')):
       if role is None:
         continue
       row = pss_snapshot(int(pid), proc)
-      if start_ticks(path) != birth:
+      # exec can replace a forked renderer with FFmpeg under the same PID and start tick.
+      if hud_role(path) != role or start_ticks(path) != birth:
         return {}
       if row.get('available') is True:
         fields = ('Pss', 'Pss_Anon', 'Pss_File', 'Pss_Shmem', 'Private_Dirty')

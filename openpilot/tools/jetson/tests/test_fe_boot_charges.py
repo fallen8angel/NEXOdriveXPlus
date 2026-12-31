@@ -204,3 +204,26 @@ def test_passive_ram_drop_keeps_each_display_event_once(tmp_path, capsys, case):
     assert text.count('부팅 별도 관측') == 3
     assert ('35.2500초 · 입력 · 대기' in text) == (case == 'overlap')
     assert '원인 미확인' in text and '초당' not in text
+
+
+@pytest.mark.parametrize('snapshot', [False, True])
+@pytest.mark.parametrize('unified', [False, True])
+def test_exec_during_observation_does_not_charge_encoder_to_renderer(tmp_path, monkeypatch, snapshot, unified):
+  from openpilot.tools.jetson import fe_study
+  group = fake_group(tmp_path, unified)
+  (group/'cgroup.procs').write_text('11')
+  (tmp_path/'11/smaps_rollup').write_text('Pss: 8192 kB\n')
+  role = hm.hud_role
+
+  def changed(path):
+    before = role(path)
+    # A forked HUD child can exec FFmpeg without changing PID or starttime.
+    (path/'cmdline').write_bytes(b'/usr/bin/ffmpeg\0')
+    return before
+
+  if snapshot:
+    monkeypatch.setattr(fe_study, 'hud_role', changed)
+    assert not fe_study.hud_memory(lambda: True, tmp_path, tmp_path)
+  else:
+    monkeypatch.setattr(hm, 'hud_role', changed)
+    assert not hm.boot_processes(tmp_path, tmp_path)

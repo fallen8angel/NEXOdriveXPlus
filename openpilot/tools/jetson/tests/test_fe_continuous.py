@@ -1798,8 +1798,10 @@ def test_continuous_counts_server_ring_resets_not_requested_flags(small_spec, mo
 
 
 @pytest.mark.parametrize('stage', ['begin', 'queue', 'reply'])
-@pytest.mark.parametrize('fault', ['aligned', 'size', 'loaded_spec', 'client_spec', 'slice'])
+@pytest.mark.parametrize('fault', ['aligned', 'size', 'loaded_spec', 'client_spec', 'slice',
+                                   'queue_spec', 'queue_layout', 'queue_skip', 'queue_owner'])
 def test_local_replay_pins_original_model_even_if_both_sides_switch(small_spec, monkeypatch, stage, fault):
+  from copy import copy
   from dataclasses import replace
   from openpilot.tools.jetson import fe_jetlink
 
@@ -1822,6 +1824,16 @@ def test_local_replay_pins_original_model_even_if_both_sides_switch(small_spec, 
       monkeypatch.setitem(loaded.spec.output_slices, 'hidden_state', slice(0, 512))
     elif fault == 'loaded_spec':
       loaded.spec = wrong
+    elif fault == 'queue_spec':
+      loaded.queues.spec = wrong  # Same dimensions, foreign model.
+    elif fault == 'queue_layout':
+      # Flattening previous features preserves all bits in this input.
+      start, end, _ = loaded.queues._packed_layout[-1]
+      loaded.queues._packed_layout[-1] = (start, end, (512,))
+    elif fault == 'queue_skip':
+      loaded.queues.frame_skip = 2
+    elif fault == 'queue_owner':
+      loaded.queues = copy(loaded.queues)  # All four rings still match.
     else:
       link.client.spec = wrong
 

@@ -123,6 +123,10 @@ class Replay:
     if spec.sha256 != MODEL_SHA or spec.frame_skip != 4 or spec.output_nelem != 2576:
       raise ValueError('Unexpected FE Jetlink spec')
     queues, self.inputs = recurrent_buffers(spec, original=False, image_cast=image_cast, borrow_images=True)
+    # PolicyQueues caches its own model and unpacking layout. A new
+    # container can retain all four ring objects and their head positions.
+    self._queues = queues
+    self._packed_layout = deepcopy(queues._packed_layout)
     self._cameras = queues.img_q, queues.big_img_q
     self._pending_resets = set()
     self._steps = 0
@@ -159,6 +163,8 @@ class Replay:
     loaded = self.session.host.loaded
     if (self.session.request != self._request or loaded is None or loaded.sha256 != MODEL_SHA
         or _model_contract(loaded.spec) != self._contract or _model_contract(self.client.spec) != self._contract
+        or loaded.queues is not self._queues or loaded.queues.spec is not loaded.spec
+        or loaded.queues.frame_skip != self._request.frame_skip or loaded.queues._packed_layout != self._packed_layout
         or loaded.engine is not self.engine or loaded.host_inputs is not self.inputs):
       raise LinkError('Changed FE Jetlink model contract')
 

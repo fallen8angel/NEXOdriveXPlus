@@ -15,6 +15,7 @@ from openpilot.tools.jetson.snapshot import HUD_INPUT_LEASE_S
 
 
 _neutral_lock = threading.Lock()
+_offline_lock = threading.Lock()
 _compact_warnings = False
 
 
@@ -92,11 +93,12 @@ class _WarningTiles:
     return tuple(map(tiles.__getitem__, self.offsets))
 
 
-def _neutral_rows(width, height):
+def _neutral_rows(width, height, offline=False):
   # The AVI reader and producer can reach the first warning concurrently.
   # lru_cache alone allows two callers to rasterize the same cache miss.
-  with _neutral_lock:
-    return _waiting_rows(width, height, True, False, False)
+  # Do not block the first neutral submission behind the offline font.
+  with _offline_lock if offline else _neutral_lock:
+    return _waiting_rows(width, height, True, False, offline)
 
 
 # The renderer runs hud.py via -m. Own the cache here so priming and capture
@@ -107,7 +109,7 @@ def waiting_frame(width, height, portrait, flip_x=False, offline=False):
   """No cached vehicle pixels, camera, navigation or speed on an expired input."""
   if not portrait:
     return b''.join(_waiting_rows(width, height, False, flip_x, offline))
-  rows = _waiting_rows(width, height, True, False, True) if offline else _neutral_rows(width, height)
+  rows = _neutral_rows(width, height, offline)
   if isinstance(rows, _WarningTiles):
     # Cache miss in the compact FE path. Both lossless warnings remain
     # available as tiles. Drop the old expansion before joining the new
@@ -753,7 +755,11 @@ def pipeline_class(original, timing):
           if self.width in (462, 464) and self.height == 1920 and os.environ.get('NEXO_PANEL_OWNER') == '1':
             try:
               _neutral_rows(self.width, self.height)
-            except (ImportError, MemoryError, OSError, ValueError):
+              if self._native_yuv and _compact_warnings:
+                # Warm the offline tiles too, while FFmpeg consumes the
+                # private primer. Never expand or enqueue a second picture.
+                _neutral_rows(self.width, self.height, offline=True)
+            except (ImportError, MemoryError, OSError, RuntimeError, ValueError):
               pass  # Still require a valid neutral image on actual submission.
           for picture in avi_pictures(stream):
             if self._closing:

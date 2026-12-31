@@ -822,6 +822,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
 
       def check_repeat(values):
         nonlocal repeats
+        # Jetlink's synchronized run can consume the remaining reserve.
+        # Stop before submitting the separate 6-input + 1-output D2H audit.
+        check_synthetic_room('benchmark')
         try:
           fe_gelu.verify_device_inputs(engine, feeds, verify_pinned)
         except ValueError as exc:
@@ -839,7 +842,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       values = engine.run()
       validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
       check_repeat(values)
-      _inference_boundary(row, 'benchmark')
+      check_synthetic_room('benchmark')
       feeds.clear()  # The independent replay generates its own inputs.
       if repeats != timing['warmup_runs'] + samples + 1:
         raise ValueError('Incomplete FE benchmark readbacks')
@@ -868,6 +871,13 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       def check_replay():
         check_synthetic_room('replay')
 
+      def guard_readback(key, submitted=None):
+        # pinned_replay emits this after run() or run_without_graph(), still
+        # inside the measured call, before mutating any pinned input.
+        if key == 'engine_done_offset_ns':
+          check_synthetic_room('replay')
+
+      check_replay.readback_checkpoint = guard_readback
       check_replay()
       gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay,
                                                  jetlink=True, check_room=check_replay)

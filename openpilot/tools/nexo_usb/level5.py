@@ -6890,9 +6890,14 @@ def bulk_target(net, ids, *, claimed=False):
       require(not peer.is_symlink() and 0 <= slot < 3 and peer.name == f'{device.name}:1.{slot}', 'Changed AGNOS companion slot')
       cls = number(peer / 'bInterfaceClass')
       classes.add(cls)
-      if peer == ncm:
-        require(cls == 2 and number(peer / 'bInterfaceSubClass') == 13, 'Changed NCM control interface')
-      elif cls == 10:
+      if peer == ncm or cls == 10:
+        # AGNOS f_ncm exposes the two NTB endpoints only on data alt 1. A
+        # directory listing can still reflect the previous alternate setting.
+        fields = ('bInterfaceSubClass', 'bInterfaceProtocol', 'bAlternateSetting', 'bNumEndpoints')
+        descriptor = (cls, *(number(peer / name) for name in fields))
+        expected = (2, 13, 0, 0, 1) if peer == ncm else (10, 0, 1, 1, 2)
+        require(descriptor == expected, 'Changed NCM control or active data interface')
+      if cls == 10:
         # Active endpoints can outlive a data interface unbind. cdc_ncm owns both interfaces.
         data_driver = peer / 'driver'
         require(data_driver.is_symlink() and data_driver.is_dir() and data_driver.resolve(strict=True) == ncm_driver,

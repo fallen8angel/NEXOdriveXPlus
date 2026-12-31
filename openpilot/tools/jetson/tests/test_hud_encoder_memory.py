@@ -1002,3 +1002,75 @@ def test_native_start_prepares_private_idr_before_first_vehicle_lease(monkeypatc
     else:
       assert writes == [b'neutral', b'live'] and clock[0] < sampled+.5
   assert len(pipe._hud_frames) == 1
+
+
+@pytest.mark.parametrize('width', [462, 464])
+@pytest.mark.parametrize('mirror', [False, True])
+def test_native_reader_prepares_both_warnings_without_a_first_gap_font_load(monkeypatch, width, mirror):
+  from io import BytesIO
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.setattr(encoder, '_compact_warnings', True)
+  pipe = encoder.pipeline_class(object, {})()
+  pipe.width, pipe.height = width, 1920
+  pipe._native_yuv, pipe._closing = True, False
+  pipe._proc = SimpleNamespace(stdout=BytesIO())
+
+  def finish(_stream):
+    pipe._closing = True
+    return iter(())
+
+  monkeypatch.setattr(encoder, 'avi_pictures', finish)
+  pipe._read_stdout()
+  assert pipe._closing
+  assert not pipe._hud_frames and pipe._safe_idr is None
+  assert encoder.waiting_frame.cache_info().currsize == 0
+  with monkeypatch.context() as m:
+    m.setattr(ImageFont, 'truetype', lambda *_a, **_k: pytest.fail('font load in live frame'))
+    frames = [encoder.waiting_frame(width, 1920, True, mirror, offline=lost) for lost in (False, True)]
+  assert frames[0] != frames[1]
+  encoder.waiting_frame.cache_clear()
+  encoder._waiting_rows.cache_clear()
+  assert frames == [encoder.waiting_frame(width, 1920, True, mirror, offline=lost) for lost in (False, True)]
+
+
+def test_offline_and_primer_cache_misses_use_separate_locks(monkeypatch):
+  seen = []
+
+  def rows(width, height, portrait, flip, offline):
+    seen.append((offline, encoder._neutral_lock.locked(), encoder._offline_lock.locked()))
+    return (b'pixel',)
+
+  monkeypatch.setattr(encoder, '_waiting_rows', rows)
+  for offline in (True, False):
+    assert encoder.waiting_frame(462, 1920, True, offline=offline) == b'pixel'
+    encoder._neutral_rows(462, 1920, offline)
+  assert seen == [(True, False, True)] * 2 + [(False, True, False)] * 2
+
+
+def test_optional_offline_preparation_failure_keeps_reader_alive(monkeypatch):
+  from io import BytesIO
+  from threading import Condition
+
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.setattr(encoder, '_compact_warnings', True)
+  pipe = encoder.pipeline_class(object, {})()
+  pipe.width, pipe.height = 462, 1920
+  pipe._native_yuv, pipe._closing = True, False
+  pipe._proc = SimpleNamespace(stdout=BytesIO())
+  pipe._condition, pipe._error = Condition(), None
+  seen = []
+
+  def prepare(width, height, offline=False):
+    seen.append(offline)
+    if offline:
+      raise RuntimeError('offline tile preparation failed')
+
+  def finish(_stream):
+    pipe._closing = True
+    return iter(())
+
+  monkeypatch.setattr(encoder, '_neutral_rows', prepare)
+  monkeypatch.setattr(encoder, 'avi_pictures', finish)
+  pipe._read_stdout()
+  assert seen == [False, True]
+  assert pipe._closing and pipe._error is None
