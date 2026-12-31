@@ -864,10 +864,14 @@ def checked_warm(engine, feeds, *, verify):
   # Only instrument this disposable worker instance. Preserve the vendor's
   # capture and fallback behavior, and restore inherited method lookup on exit.
   local = 'run' in vars(engine)
+  if '_fe_capture_guard' in vars(engine):
+    raise ValueError('FE warmup already in progress')
   engine.run = checked
   try:
+    engine._fe_capture_guard = verify
     mode = engine.warm()
   finally:
+    vars(engine).pop('_fe_capture_guard', None)
     if local:
       engine.run = run
     else:

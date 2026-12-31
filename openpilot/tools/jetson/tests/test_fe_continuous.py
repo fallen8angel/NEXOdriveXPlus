@@ -1798,3 +1798,56 @@ def test_local_replay_pins_original_model_even_if_both_sides_switch(small_spec, 
   with pytest.raises(fe_jetlink.LinkError, match='model contract'):
     link.exchange(image, state, True, run)
   assert link.client.dead and link.completed == 0 and len(calls) == int(stage == 'reply')
+
+
+@pytest.mark.parametrize('fault', ['hidden', 'tail', 'integer', 'borrowed', 'strided'])
+def test_replay_checks_decoded_fp32_before_rounding(small_spec, monkeypatch, fault):
+  from openpilot.tools.jetson import engine_experiments, fe_jetlink
+
+  frames = 150
+  damaged = 149 if fault == 'hidden' else frames
+  monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
+  now = calls = 0
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  saved = bench._capture(small_spec, frames, _zero)
+  receive = fe_jetlink.JetlinkClient.infer_end
+
+  def decode(client, seq):
+    wire = receive(client, seq)
+    if calls != damaged:
+      return wire
+    if fault == 'integer':
+      return wire.view(np.uint32)
+    if fault == 'borrowed':
+      return np.frombuffer(client.t.rx.buf, np.float32, 2576, fe_jetlink.P.HEADER_SIZE + fe_jetlink.P.INFER_RESP_SIZE)
+    if fault == 'strided':
+      return np.repeat(wire, 2)[::2]
+    # Native uint32 comparison sees the original words. Reading them as
+    # non-native FP32 turns 2.0 into a subnormal that rounds to FP16 +0.
+    swapped = wire.view(wire.dtype.newbyteorder()).copy()
+    assert np.count_nonzero(wire) == 1 and not np.count_nonzero(swapped.astype(np.float16))
+    return swapped
+
+  monkeypatch.setattr(fe_jetlink.JetlinkClient, 'infer_end', decode)
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal calls, now
+    simulate_reset(before_launch, feeds)
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    calls += 1
+    now += 2_000_000
+    output = _zero(feeds)
+    if calls == damaged and fault in ('hidden', 'tail'):
+      output['outputs'].view(np.uint16)[0, 1575 if fault == 'hidden' else -1] ^= 0x4000
+    return output
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  with pytest.raises(fe_jetlink.LinkError, match='response'):
+    bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=frames * fe.PERIOD_NS)
+  assert calls == damaged

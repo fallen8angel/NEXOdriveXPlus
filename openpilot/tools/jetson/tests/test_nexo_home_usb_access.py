@@ -97,7 +97,7 @@ def test_only_ai_can_be_claimed(worker, monkeypatch, fault):
 
 @pytest.mark.parametrize('fault', ['ok', 'busy', 'wrong_device', 'no_sudo', 'timeout', 'empty', 'wrong_tag', 'extra', 'no_wrap', 'interrupted',
                                    'release_error', 'close_error', 'rename_open', 'rename_end', 'index_open', 'index_end',
-                                   'rename_claim', 'index_claim'])
+                                   'rename_claim', 'index_claim', 'config_claim', 'endpoint_claim'])
 def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
   events, passed = [], []
   def helper(cmd, **kw):
@@ -123,7 +123,7 @@ def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
     def getProductID(self): return IDS[1]
     def getDeviceSpeed(self): return 4
     def open(self): pytest.fail('unrestricted open')
-    def getConfiguration(self): return 1
+    def getConfiguration(self): return 2 if switched('config') else 1
     def getDevice(self): return self
     def claimInterface(self, interface):
       events.append(('claim', interface))
@@ -180,7 +180,9 @@ def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
             or (fault == f'{kind}_claim' and ('claim', 3) in events))
 
   monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 8 if switched('index') else 7)
-  worker.update(usb_interface=lambda: 'enx456' if switched('rename') else 'enx123', bulk_target=lambda net, ids: TARGET)
+  def target(net, ids, *, claimed=False):
+    return (*TARGET[:-1], 8) if switched('endpoint') else TARGET
+  worker.update(usb_interface=lambda: 'enx456' if switched('rename') else 'enx123', bulk_target=target)
   progress = {}
   def run():
     with worker['bulk_ready'](progress) as stream:
@@ -209,7 +211,7 @@ def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
       run()
     assert 'private' not in str(failure.value)
     assert progress == {'phase': 'bulk_host_open'} and 'ready' not in events
-    if fault in ('rename_claim', 'index_claim'):
+    if fault in ('rename_claim', 'index_claim', 'config_claim', 'endpoint_claim'):
       assert not children and events == ['helper', 'wrap', ('claim', 3), ('release', 3), 'close']
     else:
       assert (('claim', 3) in events) == (fault == 'busy')

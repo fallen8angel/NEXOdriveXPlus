@@ -796,10 +796,14 @@ def display_class(original, *, native=False, supervised_trace=False):
           # the next IDR on a second snapshot lock.
           received = value.get('updated') if value else None
           remember = getattr(boot_display, 'remember_mirror', None)
+          mirror = None
           if remember is None:
             boot_display.mirror_mode()  # Legacy boot adapter.
           elif finite(received) and 0 <= time.monotonic() - received < HUD_INPUT_LEASE_S:
-            remember(value)
+            if self._supervised_trace:
+              mirror = boot_display.mirror_setting(value)
+            else:
+              remember(value)
           trace = HUD_TRACE.snapshot(now=now)
           if _STARTUP.get('ready'):
             # Retain these bounded points even after the short history rolls
@@ -809,7 +813,7 @@ def display_class(original, *, native=False, supervised_trace=False):
                       'last_panel_send_mono': now, 'physical_hud_verified': False,
                       'snapshot_age_s': started - received if finite(received) else None,
                       'panel_send_ms': (now - started) * 1000, **RENDER_TIMING,
-                      'display_mode': mode, 'hud_pipeline_trace': trace})
+                      'display_mode': mode, 'hud_pipeline_trace': trace, 'boot_mirror': mirror})
           # A supervised native renderer has already published the trace in
           # the heartbeat. Keep the second diagnostic write off the USB path.
           if not self._supervised_trace:
@@ -980,6 +984,22 @@ def _install_quad_buffer(renderer, rl):
     triangle(points[0], points[2], points[3], tint)
     if frozen and type(p0) is vec and type(p1) is vec and type(p2) is vec and type(p3) is vec:
       previous = p0, p1, p2, p3, points
+
+  # Keep Carrot's identity checks, interleaved points and LRU order. The
+  # longest reuse distance in the FE replay is 64. A miss always rebuilds
+  # the current geometry. Do not change the shared renderer's 256 limit.
+  from collections import OrderedDict
+  pack = getattr(type(renderer), '_triangle_strip_points_for', None)
+  cache = getattr(renderer, '_triangle_strip_point_cache', None)
+  if (native and type(cache) is OrderedDict and not cache and '_triangle_strip_points_for' not in vars(renderer)
+      and getattr(pack, '__globals__', None) is draw.__globals__ and pack.__code__.co_filename == draw.__code__.co_filename):
+    class PanelStrips(OrderedDict):
+      def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if len(self) > 64:
+          self.popitem(last=False)
+
+    renderer._triangle_strip_point_cache = PanelStrips()
 
   renderer._draw_quad = quad
   _install_label_buffer(renderer, rl, draw)

@@ -244,7 +244,8 @@ class _MaskBlocks:
   def record(self, font, first, end, alpha):
     for start in range(first, end, self.GROUP):
       x, _, width, digest = self._region(font, start, min(start + self.GROUP, end))
-      digest.update(alpha[:, x:x+width].tobytes())
+      # Copy strided rows in C, without building a second bytes object.
+      digest.update(alpha[:, x:x+width].copy(order='C'))
       self.starts.append(start)
       self.hashes.extend(digest.digest())
 
@@ -638,7 +639,7 @@ def direct(renderer, rl, size):
       masks = all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
                   for name in ('_create_stroked_text_texture', '_world_label_texture'))
       if masks:
-        grouped = os.environ.get('NEXO_PANEL_OWNER') == '1' and os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') == '1'
+        grouped = os.environ.get('NEXO_PANEL_OWNER') == '1' and os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') in (None, '1')
         checksums = _MaskBlocks(ffi) if grouped else bytearray()
       extra = {} if masks else None
       elapsed = _from_packed(gl, font[0], rl, checksums=checksums, extra=extra)

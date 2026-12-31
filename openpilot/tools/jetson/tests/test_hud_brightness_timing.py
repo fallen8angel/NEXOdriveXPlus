@@ -1167,3 +1167,55 @@ def test_management_trace_preserves_panel_timestamp(stream, monkeypatch, tmp_pat
   trace = result['hud_pipeline_trace']
   assert trace['updated'] == trace['last_write_mono'] == sent
   assert trace['vehicle_writes'] == trace['completed_writes'] == 1
+
+
+@pytest.mark.parametrize('stream', ['supervised'], indirect=True)
+@pytest.mark.parametrize('fault', ['missing', 'changed', 'read', 'stale', 'future', 'newer', 'invalid', 'lost_child'])
+def test_supervised_mirror_io_never_holds_the_usb_writer(stream, monkeypatch, tmp_path, fault):
+  import os
+  from openpilot.tools.jetson import boot_display, supervisor
+  for module in (hud, supervisor):
+    monkeypatch.setattr(module, 'RUNTIME', tmp_path)
+  path = tmp_path / 'panel-settings.json'
+  monkeypatch.setattr(boot_display, 'MIRROR', path)
+  if fault in ('changed', 'read', 'newer'):
+    boot_display.atomic_json(path, dict(updated=10.07 if fault == 'newer' else 9., mirror=int(fault == 'read')))
+  save, read = boot_display.atomic_json, boot_display.read_fresh
+  def slow_write(*args):
+    stream.clock[0] += .160
+    save(*args)
+  def slow_read(*args):
+    if fault == 'read':
+      stream.clock[0] += .160
+    return read(*args)
+  monkeypatch.setattr(boot_display, 'atomic_json', slow_write)
+  monkeypatch.setattr(boot_display, 'read_fresh', slow_read)
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: dict(updated=9.95, params={'IsOnroad': 'MQ==', 'ClusterHudMirror': 'MQ=='}))
+  child = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+  owner = supervisor.RendererSupervisor(['--supervised-trace'], lambda: True, lambda: stream.clock[0], lambda *_a, **_kw: child)
+  owner.tick()
+  stream.panel.next_status = 0.
+  for tick in (10., 10.1):
+    stream.clock[0] = max(stream.clock[0], tick)
+    stream.submit(tick + .5)
+    stream.pipe._hud_access_unit(b'vehicle')
+  gap = stream.writes[3][2] - stream.writes[1][2]
+  assert gap == pytest.approx(.1) and stream.trace.snapshot()['panel_gap_count'] == 0
+  heartbeat = tmp_path / 'hud-status.json'
+  panel = read(heartbeat, 2., stream.clock[0])
+  assert panel['boot_mirror'] == {'updated': 9.95, 'mirror': 1} and 'params' not in panel
+  if fault in ('stale', 'future'):
+    panel['boot_mirror']['updated'] = 9.5 if fault == 'stale' else 10.01
+  if fault == 'lost_child':
+    panel['pid'] += 1
+  if fault == 'invalid':
+    panel['boot_mirror']['mirror'] = True
+  save(heartbeat, panel)
+  owner.tick()
+  result = read(path, 2., stream.clock[0])
+  if fault in ('stale', 'future', 'invalid', 'lost_child'):
+    assert result is None
+  elif fault == 'newer':
+    assert result == dict(updated=10.07, mirror=0)
+  else:
+    assert result == dict(updated=9. if fault == 'read' else 9.95, mirror=1)

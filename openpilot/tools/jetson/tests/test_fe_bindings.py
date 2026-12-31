@@ -608,8 +608,9 @@ def test_fe_checks_cuda_wrapper_before_any_gpu_access(tmp_path, monkeypatch, cha
     fe_study.verify_vendor_files(tmp_path)
 
 
-@pytest.mark.parametrize('path', ['graph', 'fallback', 'missing_graph_copy', 'missing_graph_input', 'lost_output_byte'])
-def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, path):  # noqa: F811
+@pytest.mark.parametrize('path', ['graph', 'fallback', 'missing_graph_copy', 'missing_graph_input', 'lost_output_byte',
+                                  'graph_low', 'exec_low', 'graph_late', 'exec_late', 'graph_moved', 'exec_moved'])
+def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, path, monkeypatch):  # noqa: F811
   import ctypes
   runtime.state['shape'] = (1, 2576)
   engine = runtime.checked(runtime.plan)
@@ -629,6 +630,7 @@ def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, pa
     return True
 
   def launch(graph, stream):
+    runtime.events.append('launch')
     assert graph == engine.graph_exec and stream == engine.stream
     image = engine.inputs['img']
     if path != 'missing_graph_input':
@@ -644,14 +646,50 @@ def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, pa
   engine.context.execute_async_v3 = execute
   cuda.graph_launch = launch
   try:
-    if path in ('missing_graph_copy', 'missing_graph_input', 'lost_output_byte'):
+    if path.startswith(('graph_', 'exec_')):
+      step, fault = path.split('_')
+      verify = fe_gelu.binding_guard(engine)
+      duration = fe_gelu.PACED_FRAMES * fe_gelu.PERIOD_NS
+      row = {'fe_deadline_ns': duration}
+      trigger = 'end' if step == 'graph' else 'instantiate'
+
+      def exposed():
+        return 'graph' in runtime.live and ('exec' in runtime.live) == (step == 'exec')
+
+      def address(name):
+        return engine.bindings[name].device_ptr + (256 if exposed() and fault == 'moved' else 0)
+
+      engine.context.get_tensor_address = address
+
+      def guard():
+        verify()
+        experiments._inference_boundary(row, 'warm')
+        if fault == 'late' and trigger in runtime.events:
+          runtime.events.append('late')
+        experiments._reserve_paced_slots(row, int('late' in runtime.events), 0)
+
+      floor = 2 << 30
+      monkeypatch.setattr(experiments, 'fe_host_memory', lambda: {'MemAvailable_bytes': floor - int(exposed() and fault == 'low')})
+      with pytest.raises({'low': MemoryError, 'late': TimeoutError, 'moved': ValueError}[fault]):
+        fe_gelu.checked_warm(engine, feeds, verify=guard)
+      assert 'launch' not in runtime.events
+      assert runtime.events.count('instantiate') == int(step == 'exec')
+      assert runtime.events.count('graph_destroy') == 1
+      if fault == 'low':
+        assert row['inference_checkpoints']['warm'] == floor - 1
+      if fault == 'late':
+        assert row['paced_remaining_ns'] == duration - 1
+        assert runtime.events.index('late') < runtime.events.index('graph_destroy')
+    elif path in ('missing_graph_copy', 'missing_graph_input', 'lost_output_byte'):
       with pytest.raises(ValueError, match='pinned input' if path == 'missing_graph_input' else 'pinned output'):
         fe_gelu.checked_warm(engine, feeds, verify=fe_gelu.binding_guard(engine))
     else:
       mode = fe_gelu.checked_warm(engine, feeds, verify=fe_gelu.binding_guard(engine))
       assert ('captured' in mode) == (path == 'graph')
+      assert runtime.events.count('launch') == int(path == 'graph')
     assert 'run' not in vars(engine) and engine.run.__func__ is runtime.vendor.TrtEngine.run
-    assert runtime.events.count('sync') == (2 if path == 'fallback' else 4)
+    assert '_fe_capture_guard' not in vars(engine)
+    assert runtime.events.count('sync') == (2 if path == 'fallback' or path.startswith(('graph_', 'exec_')) else 4)
   finally:
     engine.close()
   assert not runtime.live

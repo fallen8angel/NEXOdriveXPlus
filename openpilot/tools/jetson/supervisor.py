@@ -223,6 +223,17 @@ class RendererSupervisor:
         self._trace_stamp = pending_trace['updated']
       except (OSError, ValueError):
         pass
+      # The renderer already decoded the final chunk's enable snapshot.
+      # Keep optional mirror file reads and writes off the FFmpeg reader.
+      setting = panel.get('boot_mirror')
+      if isinstance(setting, dict) and set(setting) == {'updated', 'mirror'}:
+        from openpilot.tools.jetson.snapshot import HUD_INPUT_LEASE_S
+        from openpilot.tools.jetson.boot_display import persist_mirror
+        received, mode = setting['updated'], setting['mirror']
+        now = self.clock()
+        if (type(received) in (int, float) and type(mode) is int and mode in (0, 1)
+            and 0 <= received <= stamp <= now and now - received < HUD_INPUT_LEASE_S):
+          persist_mirror(setting, now)
     return state
 
   def close(self):

@@ -702,3 +702,45 @@ def test_private_renderer_skips_only_verified_empty_background(monkeypatch, tmp_
   assert ('_load_icon_texture' in vars(obj)) == (case == 'instance')
   obj._load_icon_texture(asset, 'restored')
   assert calls[-1] == 'restored'
+
+
+@pytest.mark.parametrize('case', ['native', 'trial', 'in_use', 'custom', 'overridden', 'foreign'])
+def test_strip_cache_bounds_only_idle_native_renderer(monkeypatch, case):
+  from collections import OrderedDict
+  import hashlib
+  from pathlib import Path
+  from openpilot.tools.jetson import hud_font
+
+  class Renderer:
+    width, height = 1920, 480
+    def _draw_quad(self, *args): pass
+    def _triangle_strip_points_for(self, *args): pass
+
+  renderer = Renderer()
+  original = {} if case == 'custom' else OrderedDict()
+  renderer._triangle_strip_point_cache = original
+  if case == 'in_use':
+    original[99] = 'active'
+  if case == 'overridden':
+    renderer._triangle_strip_points_for = lambda *a: None
+  rl = NS(rl=NS(DrawTriangle3D=lambda *_: None), ffi=NS(new=lambda *_: None))
+  monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl', rl)
+  monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl_color', lambda c: c)
+  monkeypatch.setattr(hud_font, 'FE_RENDERER_SHA', '' if case == 'foreign' else hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+  monkeypatch.setattr(hud, 'RENDER_TIMING', dict(native_panel_heap=True, native_frame_heap=True))
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.delenv('NEXO_FE_HUD_RENDERER_TRIAL', raising=False)
+  if case == 'trial':
+    monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '1')
+  hud._install_quad_buffer(renderer, rl)
+  cache = renderer._triangle_strip_point_cache
+  if case != 'native':
+    assert cache is original
+    return
+  for i in range(64):
+    cache[i] = object()
+  active = cache.get(0)
+  cache.move_to_end(0)
+  cache[64] = object()
+  assert len(cache) == 64 and cache.get(0) is active and 1 not in cache
+  assert not original and list(cache)[-2:] == [0, 64]

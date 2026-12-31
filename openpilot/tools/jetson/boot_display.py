@@ -13,22 +13,32 @@ from openpilot.tools.jetson.state import RUNTIME, atomic_json, read_fresh
 MIRROR = RUNTIME / 'panel-settings.json'
 
 
+def mirror_setting(value):
+  """Only the orientation and the original snapshot time may leave the renderer."""
+  try:
+    mode = int(base64.b64decode(value['params'].get('ClusterHudMirror', ''), validate=True) or b'0') & 1
+    return {'updated': value['updated'], 'mirror': mode}
+  except (ValueError, KeyError, TypeError, AttributeError):
+    return None
+
+
+def persist_mirror(setting, now):
+  # The boot fallback consumes a setting, never a heartbeat. A delayed
+  # supervisor pass must not replace a more recent boot-display decision.
+  try:
+    saved = read_fresh(MIRROR, float('inf'), now, 128)
+    if saved is not None and type(saved.get('mirror')) is int and saved['mirror'] in (0, 1):
+      if saved['updated'] > setting['updated'] or saved['mirror'] == setting['mirror']:
+        return saved['mirror']
+    atomic_json(MIRROR, setting)
+    return setting['mirror']
+  except OSError:
+    return None
+
+
 def remember_mirror(value):
-  """Store only the presentation setting of an already validated snapshot."""
-  if value is not None:
-    try:
-      mode = int(base64.b64decode(value['params'].get('ClusterHudMirror', ''), validate=True) or b'0') & 1
-      # The boot fallback consumes a setting, never a heartbeat. The HUD
-      # writer checks it after completed pictures. Avoid a redundant file
-      # replacement on that thread, but repair a missing or damaged record.
-      saved = read_fresh(MIRROR, float('inf'), value['updated'], 128)
-      if saved is not None and type(saved.get('mirror')) is int and saved['mirror'] == mode:
-        return mode
-      atomic_json(MIRROR, {'updated': value['updated'], 'mirror': mode})
-      return mode
-    except (OSError, ValueError, KeyError):
-      pass
-  return None
+  setting = mirror_setting(value)
+  return persist_mirror(setting, setting['updated']) if setting is not None else None
 
 
 def mirror_mode():

@@ -245,9 +245,11 @@ class Replay:
       if (len(samples) != 1 or samples[0][1:] != (total_us, gpu_us)
           or gpu_us != 0 or not 0 <= queue_us <= total_us):
         raise LinkError('Unexpected FE Jetlink response timing')
-      # A float32 ULP could disappear during conversion to the FE output dtype.
-      # Match the complete response, including signed zeros, before feeding any state back.
+      # infer_end copies native FP32 out of the reusable receive buffer.
+      # A non-native view can match every uint32 word yet round a wrong
+      # prediction to the expected FP16 zero. Check the decoded copy first.
       if (self._expected_wire is None or self.session.frames != fid
+          or type(wire) is not np.ndarray or wire.dtype != np.float32 or not wire.flags.owndata or not wire.flags.c_contiguous
           or not np.array_equal(wire.view(np.uint32), self._expected_wire)):
         raise LinkError('FE Jetlink response changed')
       self.completed = fid

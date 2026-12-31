@@ -213,9 +213,9 @@ def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, agnos_ho
     pytest.fail('claimed USB')
 
 
-@pytest.mark.parametrize('claim', [True, False])
-def test_libusb_claim_only_ai(monkeypatch, host, claim):
-  net, _ = host
+@pytest.mark.parametrize('fault', ['ok', 'busy', 'missing_driver', 'other_driver', 'endpoint', 'speed'])
+def test_libusb_claim_only_ai(monkeypatch, host, fault):
+  net, ai = host
   calls = []
   class Device:
     def getBusNumber(self): return 1
@@ -227,9 +227,19 @@ def test_libusb_claim_only_ai(monkeypatch, host, claim):
     def getConfiguration(self): return 1
     def claimInterface(self, index):
       calls.append(('claim', index))
-      if not claim:
+      if fault == 'busy':
         raise OSError('busy')
-    def releaseInterface(self, index): calls.append(('release', index))
+      if fault != 'missing_driver':
+        owner = net.parent.parent / ('cdc_ncm' if fault == 'other_driver' else 'usbfs')
+        owner.mkdir(exist_ok=True)
+        (ai / 'driver').symlink_to(owner)
+      if fault == 'endpoint':
+        files((ai / 'ep_07').rename(ai / 'ep_08'), bEndpointAddress='08')
+      if fault == 'speed':
+        files(net.parent, speed=480)
+    def releaseInterface(self, index):
+      calls.append(('release', index))
+      (ai / 'driver').unlink(missing_ok=True)
     def close(self): calls.append('close')
 
   @contextmanager
@@ -239,11 +249,15 @@ def test_libusb_claim_only_ai(monkeypatch, host, claim):
   monkeypatch.setitem(sys.modules, 'usb1', SimpleNamespace(USBContext=context, SPEED_SUPER=4))
   monkeypatch.setattr(bench, 'usb_interface', lambda: 'test')
   monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 7)
-  monkeypatch.setattr(bench, 'bulk_target', lambda path, ids, resolve=bench.bulk_target: resolve(net, ids))
-  with pytest.raises(OSError, match='stopped' if claim else 'busy'), bench.bulk_host((0x1209, 1)) as stream:
+  resolve = bench.bulk_target
+  monkeypatch.setattr(bench, 'bulk_target', lambda path, ids, **kwargs: resolve(net, ids, **kwargs))
+  expected = {'ok': 'stopped', 'busy': 'busy'}
+  error = pytest.raises(OSError, match=expected[fault]) if fault in expected else pytest.raises(ValueError)
+  with error, bench.bulk_host((0x1209, 1)) as stream:
+    assert fault == 'ok'
     assert stream.wire_protocol is wire and (stream.ep_in, stream.ep_out) == (0x86, 7)
     raise OSError('stopped')
-  assert calls == [('claim', 5), *([('release', 5)] if claim else []), 'close']
+  assert calls == [('claim', 5), *([('release', 5)] if fault != 'busy' else []), 'close']
 
 
 @pytest.fixture

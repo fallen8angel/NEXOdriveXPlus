@@ -6840,8 +6840,8 @@ def agnos_owner_proof(interface, run=Path('/run/nexo-fe-bulk'), mount=Path('/dev
   return data
 
 
-def bulk_target(net, ids):
-  """Select only the unclaimed AI interface on the same physical device as cdc_ncm."""
+def bulk_target(net, ids, *, claimed=False):
+  """Check the dedicated AI mapping on the same physical device as cdc_ncm."""
   ncm = net.resolve(strict=True)
   device = ncm.parent
   def number(path):
@@ -6852,8 +6852,10 @@ def bulk_target(net, ids):
              and (p / 'interface').read_text().strip() == 'NEXO FE AI bench']
   require(len(choices) == 1, 'Missing or ambiguous dedicated AI interface')
   target, = choices
+  driver = target / 'driver'
   require(target != ncm and target.parent == device and not target.is_symlink()
-          and not (target / 'driver').is_symlink() and not (target / 'driver').exists()
+          and (driver.is_symlink() and driver.resolve(strict=True).name == 'usbfs' if claimed
+               else not driver.is_symlink() and not driver.exists())
           and all(number(target / field) == 255 for field in ('bInterfaceClass', 'bInterfaceSubClass', 'bInterfaceProtocol'))
           and number(target / 'bAlternateSetting') == 0, 'Reserved or active interface')
   endpoints = list(target.glob('ep_*'))
@@ -7009,8 +7011,10 @@ def bulk_host(ids):
       require(handle.getConfiguration() == config and bulk_target(net, ids) == target, 'Changed USB configuration')
       handle.claimInterface(interface)
       try:
-        # A claim may block. Recheck the route before advertising readiness,
-        # with release already armed even if the interface disappeared.
+        # A blocking claim may span a configuration or endpoint change.
+        # Linux binds the claimed interface to usbfs until release.
+        require(handle.getConfiguration() == config and bulk_target(net, ids, claimed=True) == target,
+                'USB changed during AI claim')
         require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed during AI claim')
         link = UsbBulkTransport(handle, timeout_ms=OUTAGE_MS, interface=interface, ep_in=ep_in, ep_out=ep_out)
         link.wire_protocol = wire

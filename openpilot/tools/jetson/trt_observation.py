@@ -387,7 +387,10 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
     def capture_graph(self):
       if self.graph_exec is not None:
         return True
-      capturing, graph = False, None
+      # The FE warmup owns these checks. Capture may consume RAM even
+      # before graph instantiation, and both graphs coexist until destroy.
+      guard = getattr(self, '_fe_capture_guard', None)
+      capturing, graph, checking = False, None, False
       try:
         begin_capture(self.stream)
         capturing = True
@@ -397,11 +400,20 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         if checked_graph_release and not _valid_cuda_handle(graph):
           graph = None
           raise _InvalidGraph('Invalid FE CUDA graph')
+        if guard is not None:
+          checking = True
+          guard()
+          checking = False
         self.graph_exec = self._instantiate(cuda.graph_instantiate, graph)
+        if guard is not None:
+          checking = True
+          guard()
         return True
       except (MemoryError, _InvalidGraph):
         raise
       except Exception:
+        if checking:
+          raise  # An FE admission failure must never select plain fallback.
         self.graph_exec = None
         return False  # Subsequent real synchronized inference must still pass.
       finally:
