@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '1715bafa1c70120821ffac17724d351d95df1227ede3d1b37990b2f108e40681'
+PAYLOAD_SHA = '85253f47d9bbb91295dafa0308ee15b361661b16e9768597dd4f6e96eec9a1a3'
 
 
 class Stop(RuntimeError):
@@ -591,14 +591,23 @@ def show_panel(panel):
       or type(elapsed) not in (int, float) or not 446_000 <= elapsed < 450_050
       or type(rate) not in (int, float) or rate <= 0 or rate != round(writes * 1e9 / round(elapsed * 1e6), 3)):
     return False
-  # The counter buckets span at most 50ms, 100ms, or the 2s observation gap.
+  # Split the last bucket only if the 150 ms counter was observed.
   # Allow one nanosecond per interval for the trace's monotonic time rounding.
   duration = round(elapsed * 1e6)
   upper = (writes - over50) * 50_000_000 + (over50 - over100) * 100_000_000 + over100 * 2_000_000_000
-  if not 50_000_000 * (over50 + over100) <= duration <= upper + writes:
+  lower = 50_000_000 * (over50 + over100)
+  gaps = '미확인'
+  if 'over150' in panel:
+    over150 = panel['over150']
+    if type(over150) is not int or not 0 <= over150 <= over100:
+      return False
+    lower += over150 * 50_000_000
+    upper -= (over100 - over150) * (2_000_000_000 - 150_000_000)
+    gaps = f'{over150}회'
+  if not lower <= duration <= upper + writes:
     return False
   print(f'HUD 패널 쓰기 관측 {elapsed / 1000:.3f}초 · 대기 포함 {writes}회({rate:.3f}Hz) ·',
-        f'차량 화면 {vehicle}회({vehicle * 1000 / elapsed:.3f}Hz) · 50ms 초과 {over50}회 · 100ms 초과 {over100}회')
+        f'차량 화면 {vehicle}회({vehicle * 1000 / elapsed:.3f}Hz) · 50ms 초과 {over50}회 · 100ms 초과 {over100}회 · 150ms 초과 {gaps}')
   return True
 
 def exact_counts(row, frames):
@@ -694,6 +703,7 @@ def validate_paced(reply, *, paced=True):
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
+                                     'img_cast_offset_ns', 'big_img_cast_offset_ns',
                                      'send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                                      'img_gather_offset_ns', 'big_img_gather_offset_ns',
                                      'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes',
@@ -913,6 +923,7 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
           for key, title in (('ready_offset_ns', '입력 준비 후'), ('wait_offset_ns', '대기 직전 재확인'),
                              ('dispatch_offset_ns', '요청 시작'),
                              ('send_offset_ns', '로컬 요청 송신 후'), ('queue_start_offset_ns', '요청 대조 후 큐 처리 전'),
+                             ('img_cast_offset_ns', '첫 카메라 변환 중'), ('big_img_cast_offset_ns', '두 번째 카메라 변환 중'),
                              ('img_queue_offset_ns', '첫 카메라 큐 입력 후'), ('big_img_queue_offset_ns', '두 번째 카메라 큐 입력 후'),
                              ('img_gather_offset_ns', '첫 카메라 이력 준비 후'), ('big_img_gather_offset_ns', '두 번째 카메라 이력 준비 후'),
                              ('hash_start_offset_ns', '입력 지문 확인 전'),

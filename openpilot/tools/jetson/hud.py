@@ -601,6 +601,7 @@ def display_class(original, *, native=False):
     next_status = 0.
     _stream_brightness = None
     _bound_retries = False
+    _completed_picture = None
     _sending_picture = False
     _preparing_picture = False
     _first_chunk_deadline = None
@@ -608,6 +609,7 @@ def display_class(original, *, native=False):
     def start_h264_stream(self, requested_chunk_size=0):
       self._stream_brightness = None
       self._sending_picture = False
+      self._completed_picture = None
       RENDER_TIMING.pop('snapshot_retry_until', None)
       trial = os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL')
       self._bound_retries = os.environ.get('NEXO_PANEL_OWNER') == '1' and (trial == '1' or (native and trial is None))
@@ -620,6 +622,15 @@ def display_class(original, *, native=False):
       RENDER_TIMING.pop('snapshot_retry_until', None)
       self._stream_brightness = None
       return super().stop_h264_stream()
+
+    def _picture_has_priority(self, since, now):
+      if self._preparing_picture or self._sending_picture:
+        return True
+      # When the writer left a request pending after a complete picture,
+      # the next access unit may still be in FFmpeg. Give that picture the
+      # rest of its own tick. Never renew this allowance on later writes.
+      completed = self._completed_picture
+      return completed is not None and since < completed < since + .1 and now < completed + .1
 
     def set_brightness(self, brightness, *, force=False):
       # The cluster asks before rendering, after selecting the scene. Two
@@ -636,14 +647,14 @@ def display_class(original, *, native=False):
       if level == self.brightness:
         since = None
       ordinary = not force and self.brightness > 0 and 0 < brightness <= 100
-      if ordinary and (since is None or now < since + .1 or self._preparing_picture or self._sending_picture):
+      if ordinary and (since is None or now < since + .1 or self._picture_has_priority(since, now)):
         self._stream_brightness = (brightness, now if since is None else since)
         return brightness != level
-      # Never defer off, wake or forced settings. If no frame drained the
-      # request within one tick, apply the latest poll between pictures.
+      # Never defer off, wake or forced settings. When progress stalls,
+      # apply the latest poll between pictures.
       with self._usb_lock:
         # A picture may have started while the render thread waited for USB.
-        if ordinary and (self._preparing_picture or self._sending_picture):
+        if ordinary and self._picture_has_priority(since, time.monotonic()):
           self._stream_brightness = (brightness, since)
           return brightness != level
         changed = super().set_brightness(brightness, force=force)
@@ -718,6 +729,8 @@ def display_class(original, *, native=False):
         result, received, started = self._send_hud_chunk(*args, **kwargs)
         now = time.monotonic()  # Sample completion before allowing the next setting.
         more = not RENDER_TIMING.get('output_final_chunk', True)
+        if not more and self._preparing_picture:
+          self._completed_picture = now
       finally:
         self._sending_picture = more
       if more:

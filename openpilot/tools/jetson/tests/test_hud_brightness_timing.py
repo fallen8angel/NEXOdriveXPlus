@@ -418,7 +418,7 @@ def test_first_usb_write_rechecks_lease_after_locked_preparation(stream, monkeyp
 
 
 @pytest.mark.parametrize('expiry,expected_ms,expired', [(10.24, 100., 0), (10.202, 102., 1), (10.1999, 100., 1)])
-@pytest.mark.parametrize('phase', ['packetize', 'enable'])
+@pytest.mark.parametrize('phase', ['queued', 'packetize', 'enable'])
 def test_brightness_repoll_yields_to_queued_picture(stream, monkeypatch, expiry, expected_ms, expired, phase):
   # The first picture cannot flush a setting while a second is queued.
   # Re-poll exactly one tick later while checking the next first chunk.
@@ -435,7 +435,9 @@ def test_brightness_repoll_yields_to_queued_picture(stream, monkeypatch, expiry,
       polls.append(stream.panel.set_brightness(35))
     return None
 
-  if phase == 'enable':
+  if phase == 'queued':
+    snapshot()  # The second access unit is still in FFmpeg's FIFO.
+  elif phase == 'enable':
     monkeypatch.setattr(hud, 'read_snapshot', snapshot)
   else:
     packetize = stream.pipe._packetize_h264_for_usb
@@ -453,6 +455,55 @@ def test_brightness_repoll_yields_to_queued_picture(stream, monkeypatch, expiry,
   assert (state['panel_gap_count'], state['encoder_expired_count'], state['vehicle_writes']) == (0, expired, 2 - expired)
   assert commands == [121, 121, 121, 121, 10, 14]
   assert polls == [True] and stream.panel.brightness == 35 and not stream.panel._sending_picture
+
+
+def test_completed_picture_is_not_a_backlog_when_fifo_drains(stream):
+  stream.panel.set_brightness(65)
+  stream.submit(10.5)
+  stream.submit(10.5)
+  stream.clock[0] += .04
+  stream.pipe._hud_access_unit(b'vehicle')
+  assert stream.panel._completed_picture is not None
+  stream.clock[0] += .02
+  stream.pipe._hud_access_unit(b'vehicle')
+  assert stream.panel._completed_picture is None and stream.panel.brightness == 65
+
+
+@pytest.mark.parametrize(('level', 'force'), [(0, False), (45, True)])
+def test_immediate_brightness_takes_priority_while_waiting_for_ffmpeg(stream, level, force):
+  stream.panel.set_brightness(65)
+  stream.submit(10.5)
+  stream.submit(10.5)
+  stream.clock[0] += .08
+  stream.pipe._hud_access_unit(b'vehicle')
+  stream.clock[0] = 10.1
+  assert stream.panel.set_brightness(level, force=force)
+  assert stream.panel.brightness == level
+  assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 10, 14]
+  stream.pipe._hud_access_unit(b'vehicle')
+  assert stream.panel.brightness == level
+  assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 10, 14, 121, 121]
+
+
+@pytest.mark.parametrize('continued', [False, True])
+def test_queued_repoll_never_postpones_settings_indefinitely(stream, continued):
+  stream.panel.set_brightness(65)
+  for _ in range(3):
+    stream.submit(10.5)
+  stream.clock[0] += .08
+  stream.pipe._hud_access_unit(b'vehicle')
+  stream.clock[0] = 10.1
+  stream.panel.set_brightness(35)
+  assert stream.panel.brightness == 80
+  if continued:
+    stream.clock[0] += .04
+    stream.pipe._hud_access_unit(b'vehicle')
+  # A stalled FIFO and a continuously busy one must both apply the latest
+  # setting. A later picture cannot re-arm the original request.
+  stream.clock[0] = 10.2
+  stream.panel.set_brightness(25)
+  assert stream.panel.brightness == 25
+  assert [cmd for cmd, _, _ in stream.writes] == [121, 121] * (1 + int(continued)) + [10, 14]
 
 
 @pytest.mark.parametrize('error', [OSError, SystemExit])

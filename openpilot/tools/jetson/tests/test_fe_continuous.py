@@ -1329,3 +1329,74 @@ def test_counter_cannot_replace_paced_gpu_evidence(small_spec, monkeypatch, faul
   monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
   with pytest.raises(ValueError, match='reset|readback'):
     bench.paced_continuous(small_spec, reference, run, plan_sha256='1' * 64, deadline_ns=960 * 10**9)
+
+
+def test_paired_camera_conversion_exhaustive_and_unaligned(monkeypatch):
+  pytest.importorskip('jetlink')
+  src = np.arange(65536, dtype=np.uint16).view(np.uint8)
+  take, sizes = np.take, []
+
+  def record(table, indices, **kw):
+    sizes.append((table.size, indices.size))
+    return take(table, indices, **kw)
+
+  monkeypatch.setattr(np, 'take', record)
+  for sample, offset in ((src, 0), (src[1:-1], 0), (src[:-1], 0), (src, 1)):
+    sizes.clear()
+    result = np.empty(sample.size + offset, np.float16)[offset:]
+    fe._convert_image(sample, result, camera='img')
+    assert {n for n, _ in sizes} == ({65536} if sample is src and not offset else {256})
+    assert max(count for _, count in sizes) <= 16384
+    assert result.tobytes() == sample.astype(np.float16).tobytes()
+  assert not fe._paired_image_lut().flags.writeable
+
+
+@pytest.mark.parametrize('camera', ['img', 'big_img'])
+@pytest.mark.parametrize('delay', [50_000_000, -1])
+@pytest.mark.parametrize('last', [False, True])
+def test_camera_conversion_deadline_frame_498(small_spec, monkeypatch, camera, delay, last):
+  from dataclasses import replace
+  from openpilot.tools.jetson import engine_experiments
+  shape = (1, 12, 64, 128)
+  spec = replace(small_spec, input_shapes=dict(small_spec.input_shapes, img=shape, big_img=shape))
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 499)
+  saved = bench._capture(spec, 499, _zero)
+  now = calls = converted = 0
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  take = np.take
+  prior = 0 if camera == 'img' else 6 * 64 * 128
+
+  def timed_take(table, indices, **kw):
+    nonlocal now, converted
+    out = take(table, indices, **kw)
+    if calls == 497 and indices.nbytes >= 16384:
+      if converted == prior:
+        now += 2_000_000 if last else delay
+      elif converted > prior and last:
+        now += delay
+      converted += indices.nbytes
+    return out
+
+  monkeypatch.setattr(np, 'take', timed_take)
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal calls, now
+    before_launch.before_reset()
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    calls += 1
+    now += 2_000_000
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  result = bench.paced_continuous(spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
+  assert result['continuous_checks_passed'] is False
+  assert calls == 497 and result['timing_failure_frame'] == 498
+  assert converted - prior == (49152 if last else 32768)
+  assert result[camera + '_cast_offset_ns'] == delay + (2_000_000 if last else 0)
+  assert camera + '_queue_offset_ns' not in result and 'hash_start_offset_ns' not in result

@@ -275,7 +275,19 @@ def _image_lut_bytes():
   return np.arange(256, dtype=np.uint8).astype(np.float16).tobytes()
 
 
-def _convert_image(value, dest):
+@lru_cache(maxsize=1)
+def _paired_image_lut():
+  """Two adjacent bytes to two FP16 bit patterns in native memory order."""
+  import numpy as np
+  lut = np.frombuffer(_image_lut_bytes(), np.uint16)
+  pairs = np.empty((256, 256, 2), np.uint16)
+  low = 0 if np.little_endian else 1
+  pairs[:, :, low] = lut
+  pairs[:, :, 1-low] = lut[:, None]
+  return np.frombuffer(pairs.tobytes(), np.uint32)
+
+
+def _convert_image(value, dest, *, camera=None, checkpoint=None):
   """Use the pinned Jetlink LUT one FE plane at a time for both candidate paths."""
   import numpy as np
   from jetlink.queues import _U8_TO_F16_BITS
@@ -289,11 +301,23 @@ def _convert_image(value, dest):
       or _U8_TO_F16_BITS.tobytes() != _image_lut_bytes()):
     raise ValueError('Unexpected FE camera conversion table')
   src, bits = value.reshape(-1), dest.reshape(-1).view(np.uint16)
-  # np.take expands UINT8 indices to intp even with out=. Bound the
+  table = _U8_TO_F16_BITS
+  # Only the live two-camera queue amortizes the extra 256 KiB. Never
+  # reinterpret an unaligned input, an odd tail or a strided plane.
+  if camera is not None and src.size % 2 == 0:
+    indices, out = src.view(np.uint16), bits.view(np.uint32)
+    if indices.flags.aligned and out.flags.aligned:
+      src, bits, table = indices, out, _paired_image_lut()
+  # np.take expands indices to intp even with out=. Bound the
   # temporary index array to 128 KiB on both arm64 and x86-64.
   block = 16384
+  if checkpoint is not None:
+    partial = camera + '_cast_offset_ns'
+    checkpoint(partial)
   for start in range(0, src.size, block):
-    np.take(_U8_TO_F16_BITS, src[start:start+block], out=bits[start:start+block], mode='wrap')
+    np.take(table, src[start:start+block], out=bits[start:start+block], mode='wrap')
+    if checkpoint is not None:
+      checkpoint(partial)  # Do not advance the ring after a late final block.
   return dest
 
 
@@ -365,7 +389,10 @@ def recurrent_buffers(spec, *, original, image_cast=None, borrow_images=False):
 
     def push(self, value):
       row = self.buf[self.head]
-      convert(value, row)
+      if borrow_images and image_cast is None and value.size > 16384:
+        convert(value, row, camera=self.name, checkpoint=self.checkpoint)
+      else:
+        convert(value, row)
       super().push(row)
 
   class WindowRing(ImageRing):
@@ -1023,7 +1050,7 @@ PERIOD_NS = 50_000_000
 _REQUEST_TIMES = ('send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
-                       *_REQUEST_TIMES,
+                       *_REQUEST_TIMES, 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                        'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'hash_offset_ns',
                        'reset_offset_ns', 'launch_offset_ns', 'engine_done_offset_ns', 'readback_start_offset_ns',
                        'readback_ready_offset_ns', 'readback_submit_offset_ns', 'readback_submitted', 'readback_sync_offset_ns',
@@ -1046,7 +1073,15 @@ def panel_sample(path=Path('/dev/shm/nexo-jetson/hud-status.json')):
     if (type(stamp) in (int, float) and 0 < stamp <= 1e10 and stamp == panel['updated'] == panel['last_panel_send_mono']
         and type(panel['pid']) is int and panel['pid'] > 0 and all(type(n) is int and 0 <= n < 1 << 63 for n in counters)
         and counters[1] <= counters[0] and counters[3] <= counters[2] < counters[0]):
-      return round(stamp * 1e9), panel['pid'], *counters
+      point = (round(stamp * 1e9), panel['pid'], *counters)
+      # Preserve reports with just the two fixed buckets. Never infer
+      # the number of 150 ms gaps from them, or mix old and new samples.
+      if not any(k in trace for k in ('panel_gap_count', 'panel_gap_threshold_s', 'clock_generation')):
+        return point
+      generation, gaps = trace['clock_generation'], trace['panel_gap_count']
+      if (trace['panel_gap_threshold_s'] == .15 and type(generation) is int and 0 <= generation < 1 << 63
+          and type(gaps) is int and 0 <= gaps <= counters[3]):
+        return *point, gaps, generation
   except (OSError, KeyError, ValueError, TypeError, RecursionError):
     pass
   return None
@@ -1056,21 +1091,35 @@ def panel_overlap(samples, start, end):
   """Use the Jetson monotonic clock of the paced worker. Do not extrapolate across either boundary."""
   points = []
   for now, value in samples:
-    if not value or not 0 <= now - value[0] < 2_000_000_000:
+    if not value or len(value) not in (6, 8) or not 0 <= now - value[0] < 2_000_000_000:
       return None
     if start <= value[0] <= end:
       points.append(value)
   if len(points) < 2 or points[0][0] - start > 2_000_000_000 or end - points[-1][0] > 2_000_000_000:
     return None
   for a, b in zip(points, points[1:], strict=False):
-    writes, vehicle, over50, over100 = (y-x for x, y in zip(a[2:], b[2:], strict=True))
-    if (a[1] != b[1] or not 0 < b[0] - a[0] <= 2_000_000_000 or not 0 <= vehicle <= writes
+    writes, vehicle, over50, over100 = (y-x for x, y in zip(a[2:6], b[2:6], strict=True))
+    if (a[1] != b[1] or len(a) != len(b) or not 0 < b[0] - a[0] <= 2_000_000_000 or not 0 <= vehicle <= writes
         or not 0 <= over100 <= over50 <= writes or writes == 0):
       return None
+    if len(a) == 8:
+      over150 = b[6] - a[6]
+      if a[7] != b[7] or not 0 <= over150 <= over100:
+        return None
+      # Consecutive samples must fit all four interval buckets, even if
+      # their overall totals are plausible. Allow 1 ns per rounded gap.
+      lower = (over50 + over100 + over150) * 50_000_000
+      upper = ((writes - over50) * 50_000_000 + (over50 - over100) * 100_000_000
+               + (over100 - over150) * 150_000_000 + over150 * 2_000_000_000)
+      if not lower <= b[0] - a[0] <= upper + writes:
+        return None
   elapsed = points[-1][0] - points[0][0]
-  writes, vehicle, over50, over100 = (b-a for a, b in zip(points[0][2:], points[-1][2:], strict=True))
-  return dict(observed_ms=elapsed/1e6, writes=writes, vehicle=vehicle, over50=over50, over100=over100,
-              write_hz=round(writes * 1e9 / elapsed, 3))
+  writes, vehicle, over50, over100 = (b-a for a, b in zip(points[0][2:6], points[-1][2:6], strict=True))
+  result = dict(observed_ms=elapsed/1e6, writes=writes, vehicle=vehicle, over50=over50, over100=over100,
+                write_hz=round(writes * 1e9 / elapsed, 3))
+  if len(points[0]) == 8:
+    result['over150'] = points[-1][6] - points[0][6]
+  return result
 
 
 def reference_binding(reference):
@@ -1230,16 +1279,23 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       raise Finished
     hash_start = launched = hashed = finished = last_io = None
     request_times = {}
+    last_request = dispatched
 
     def checkpoint(key):
+      nonlocal last_request
       stamp = tick()
       keys = _REQUEST_TIMES
       index = len(request_times)
-      if index >= len(keys) or key != keys[index]:
+      # A partial conversion cannot stand in for a completed queue step.
+      partial = key in ('img_cast_offset_ns', 'big_img_cast_offset_ns')
+      expected = key.replace('_cast_', '_queue_') if partial else key
+      if index >= len(keys) or expected != keys[index]:
         raise ValueError('Unexpected FE Jetlink request timing')
-      previous_stamp = slot + request_times[keys[index-1]] if index else dispatched
-      request_times[key] = stamp - slot
-      if not previous_stamp <= stamp < deadline:
+      in_time = last_request <= stamp < deadline
+      last_request = stamp
+      if not partial or not in_time:
+        request_times[key] = stamp - slot
+      if not in_time:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                       dispatch_offset_ns=dispatched - slot)
         raise Finished

@@ -364,11 +364,13 @@ def verdict(result, *, paced=False):
       panel = record.get('panel')
       if isinstance(panel, dict):
         counts = ('writes', 'vehicle', 'over50', 'over100')
+        if 'over150' in panel:
+          counts += ('over150',)
         elapsed, hz = panel.get('observed_ms'), panel.get('write_hz')
         # The first and last in-window status samples can each miss up to two seconds.
         if (all(type(panel.get(k)) is int for k in counts)
             and 0 <= panel['vehicle'] <= panel['writes'] < 1 << 63
-            and 0 <= panel['over100'] <= panel['over50'] <= panel['writes']
+            and 0 <= panel.get('over150', 0) <= panel['over100'] <= panel['over50'] <= panel['writes']
             and type(elapsed) in (int, float) and 446_000 <= elapsed < 450_050
             and type(hz) in (int, float) and hz == round(panel['writes'] * 1e9 / round(elapsed * 1e6), 3) > 0):
           answer['panel'] = {k: panel[k] for k in (*counts, 'observed_ms', 'write_hz')}

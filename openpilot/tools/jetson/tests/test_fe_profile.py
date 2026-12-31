@@ -326,6 +326,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
 @pytest.mark.parametrize('key,value', [
   ('jetlink_frames', None), ('jetlink_frames', 8512), ('jetlink_frames', 8513.), ('jetlink_frames', 9001),
   ('jetlink_resets', None), ('jetlink_resets', 60), ('jetlink_resets', 61.),
+  ('img_cast_offset_ns', 1), ('big_img_cast_offset_ns', 1),
   ('send_offset_ns', 1), ('queue_start_offset_ns', 1), ('img_queue_offset_ns', 1), ('big_img_queue_offset_ns', 1),
   ('img_gather_offset_ns', 1), ('big_img_gather_offset_ns', 1),
   ('big_img_hash_offset_ns', 1), ('img_hash_offset_ns', 1), ('camera_hashed_bytes', 1),
@@ -355,6 +356,7 @@ def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
 
 
 @pytest.mark.parametrize('boundary', ['wait_offset_ns', 'dispatch_offset_ns', 'send_offset_ns', 'queue_start_offset_ns',
+                                      'img_cast_offset_ns', 'big_img_cast_offset_ns',
                                       'img_queue_offset_ns', 'big_img_queue_offset_ns', 'img_gather_offset_ns', 'big_img_gather_offset_ns',
                                       'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes',
                                       'engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns',
@@ -396,7 +398,41 @@ def test_waiting_writes_do_not_count_as_vehicle_frames(capsys):
   fe_bench.summarize(reply, True, paced=True)
   text = capsys.readouterr().out
   assert '대기 포함 9000회(20.000Hz)' in text and '차량 화면 0회(0.000Hz)' in text
+  assert '150ms 초과 미확인' in text
   assert '실제 HUD 20fps와 GPU 동시 완주 및 실차 장애 복귀는 미검증' in text
+
+
+@pytest.mark.parametrize('fault', ['none', 'generation', 'threshold', 'reset', 'missing', 'excess', 'bool', 'impossible'])
+def test_panel_gap_counter_requires_one_clock_and_consistent_buckets(tmp_path, capsys, fault):
+  path = tmp_path/'status'
+  samples = []
+  first, last = (1, 451) if fault == 'none' else (221, 223)
+  for i in range(first, last + 1):
+    # Ten writes per second include one 200ms gap, seven 100ms and two 50ms.
+    trace = dict(last_write_mono=i, completed_writes=i*10, vehicle_writes=i*9, panel_interval_over_50ms=i*8,
+                 panel_interval_over_100ms=i, panel_gap_count=i, panel_gap_threshold_s=.15, clock_generation=1)
+    if i == 222:
+      if fault == 'missing':
+        del trace['panel_gap_count']
+      elif fault == 'impossible':
+        trace['panel_gap_count'] -= 1
+      else:
+        trace.update({'none': {}, 'generation': dict(clock_generation=2), 'threshold': dict(panel_gap_threshold_s=.16),
+                      'reset': dict(panel_gap_count=0), 'excess': dict(panel_gap_count=i+1), 'bool': dict(panel_gap_count=True)}[fault])
+    path.write_text(json.dumps(dict(updated=i, last_panel_send_mono=i, hud_pipeline_trace=trace, pid=322)))
+    samples.append((i*10**9, fe.panel_sample(path)))
+  panel = fe.panel_overlap(samples, first*10**9, last*10**9)
+  if fault != 'none':
+    assert panel is None
+    return
+  assert panel['over150'] == 450
+  report = paced_reply(panel=panel)
+  fe_bench.summarize(report, True, paced=True)
+  assert '150ms 초과 450회' in capsys.readouterr().out
+  for invalid in (True, -1, 451, None):
+    assert 'panel' not in paced_reply(panel=dict(panel, over150=invalid))
+    assert not fe_bench.show_panel(dict(panel, over150=invalid))
+  assert not fe_bench.show_panel(dict(panel, over150=0))
 
 
 @pytest.mark.parametrize('bad', [dict(vehicle=-1), dict(vehicle=9001), dict(writes=True), dict(over50=9001),

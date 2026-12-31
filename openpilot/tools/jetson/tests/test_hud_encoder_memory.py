@@ -544,6 +544,7 @@ def test_yuv_input_selected_once_before_spawn(monkeypatch, mode, native):
   pipeline._start_ffmpeg()
   monkeypatch.setenv('NEXO_FE_HUD_YUV_TRIAL', '0')
   monkeypatch.setattr(parent, '_write_all', lambda self, fd, data, count: (fd, bytes(data), count))
+  assert pipeline._native_yuv is (native and mode == 'active')
   expected = b'yuv' if mode == 'active' else b'rgba'
   assert pipeline._write_all(11, b'rgba', 4) == (11, expected, len(expected))
   pipeline.close()
@@ -727,10 +728,13 @@ def test_pipe_trial_never_resubmits_a_partial_picture(monkeypatch, fault):
 
 
 @pytest.mark.skipif(not hasattr(encoder.os, 'sendfile'), reason='Linux YUV pipe trial')
-@pytest.mark.parametrize('case', ['small', 'equal', 'larger', 'denied', 'unavailable', 'disabled', 'rgba'])
+@pytest.mark.parametrize('case', ['small', 'equal', 'larger', 'denied', 'unavailable', 'disabled', 'rgba', 'native'])
 def test_only_resize_private_yuv_stdin_before_first_frame(monkeypatch, case):
   fcntl = pytest.importorskip('fcntl')
-  monkeypatch.setenv('NEXO_FE_HUD_PIPE_TRIAL', '0' if case == 'disabled' else '1')
+  if case == 'native':
+    monkeypatch.delenv('NEXO_FE_HUD_PIPE_TRIAL', raising=False)
+  else:
+    monkeypatch.setenv('NEXO_FE_HUD_PIPE_TRIAL', '0' if case == 'disabled' else '1')
   pipeline = _panel_pipeline(monkeypatch, {})
   calls = []
   target = 256 * 1024
@@ -740,6 +744,7 @@ def test_only_resize_private_yuv_stdin_before_first_frame(monkeypatch, case):
     calls.append('spawn')
     self._proc = SimpleNamespace(stdin=SimpleNamespace(fileno=lambda: 12))
     self._yuv = yuv
+    self._native_yuv = case == 'native'
 
   def capacity(fd, op, *args):
     assert fd == 12
@@ -760,8 +765,35 @@ def test_only_resize_private_yuv_stdin_before_first_frame(monkeypatch, case):
   expected = ['spawn']
   if case not in ('disabled', 'rgba'):
     expected.append((101,))
-  if case in ('small', 'denied'):
+  if case in ('small', 'denied', 'native'):
     expected.append((102, target))
   assert calls == expected
-  assert pipeline._pipe_trial is (case != 'disabled') and pipeline._yuv is yuv
+  assert pipeline._pipe_trial is (case not in ('disabled', 'native')) and pipeline._yuv is yuv
   assert not pipeline._hud_frames
+
+
+@pytest.mark.parametrize('current', [-1, 0, 1, 3])
+def test_native_hud_only_changes_default_thp_policy(monkeypatch, current):
+  import ctypes
+  calls = []
+
+  def control(*args):
+    calls.append(args)
+    if args[0] == 42:
+      return current
+    raise PermissionError('optional THP policy')
+
+  monkeypatch.setattr(ctypes, 'CDLL', lambda _: SimpleNamespace(prctl=control))
+  monkeypatch.setattr(encoder, 'bound_panel_heap', lambda size: False)
+  for key in ('RENDERER', 'ENCODER', 'YUV', 'PIPE'):
+    monkeypatch.delenv(f'NEXO_FE_HUD_{key}_TRIAL', raising=False)
+  assert not encoder.native_panel_heap() and not calls
+  monkeypatch.setattr(encoder, 'bound_panel_heap', lambda size: True)
+  monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '0')
+  assert not encoder.native_panel_heap() and not calls
+  monkeypatch.delenv('NEXO_FE_HUD_RENDERER_TRIAL')
+  monkeypatch.setenv('NEXO_FE_HUD_PIPE_TRIAL', '0')
+  assert encoder.native_panel_heap() and not calls
+  monkeypatch.delenv('NEXO_FE_HUD_PIPE_TRIAL')
+  assert encoder.native_panel_heap()
+  assert calls == [(42, 0, 0, 0, 0)] + ([(41, 1, 0, 0, 0)] if current == 0 else [])

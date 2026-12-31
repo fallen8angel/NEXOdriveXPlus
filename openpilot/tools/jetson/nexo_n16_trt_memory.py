@@ -18,7 +18,8 @@ def validate_tactic_dram_mib(value, *, allow_low_memory=False, allow_tighter_tac
 
 
 class _BoundedBuilder:
-  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False, on_precision_verified=None, strong_precision=False):
+  def __init__(self, native, trt, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None,
+               on_returned=None, strip_refit=False, on_precision_verified=None, strong_precision=False):
     self._on_precision_verified = on_precision_verified
     self._strong_precision = strong_precision
     self._strip_refit = strip_refit
@@ -69,27 +70,37 @@ class _BoundedBuilder:
       precision.configure(self._trt, config)
     return config
 
-  def build_serialized_network(self, network, config):
+  def _verify_limits(self, config):
+    # Vendor configuration follows create_builder_config(). Read back the
+    # effective limits, including on the ordinary 512/1024 MiB paths.
+    pools = self._trt.MemoryPoolType
+    limits = ((self._native.max_threads, 1), (config.max_aux_streams, 0),
+              (config.get_memory_pool_limit(pools.TACTIC_DRAM), self._limit))
+    lean = self._verify_lean_level is not None
+    tighter = self._limit == 128 * MIB
+    if lean and self._limit != 256 * MIB:
+      raise RuntimeError('Lean effective TensorRT settings changed before build')
+    if lean or tighter:
+      limits += ((config.get_memory_pool_limit(pools.WORKSPACE), 256 * MIB),
+                 (config.builder_optimization_level, self._verify_lean_level if lean else 0))
+    if any(type(value) is not int or value != expected for value, expected in limits):
+      if tighter:
+        raise RuntimeError('Tighter tactic experiment effective profile changed before build')
+      raise RuntimeError('Bounded effective TensorRT settings changed before build')
     if self._no_compilation_cache:
-      flag = self._trt.BuilderFlag.DISABLE_COMPILATION_CACHE
-      if not config.get_flag(flag):
+      flags = self._trt.BuilderFlag
+      if config.get_flag(flags.DISABLE_COMPILATION_CACHE) is not True:
         raise RuntimeError('Compilation-cache flag lost before build')
-      timing_off = getattr(self._trt.BuilderFlag, 'DISABLE_TIMING_CACHE', None)
-      if timing_off is None or config.get_flag(timing_off):
+      timing_off = getattr(flags, 'DISABLE_TIMING_CACHE', None)
+      if timing_off is None or config.get_flag(timing_off) is not False:
         raise RuntimeError('Timing-cache state unavailable or disabled; experiment must isolate compilation cache')
-      if self._verify_lean_level is not None:
-        if (config.builder_optimization_level != self._verify_lean_level
-            or config.get_flag(self._trt.BuilderFlag.FP16) == self._strong_precision
-            or config.get_memory_pool_limit(self._trt.MemoryPoolType.TACTIC_DRAM) != 256 * MIB
-            or config.get_memory_pool_limit(self._trt.MemoryPoolType.WORKSPACE) != 256 * MIB
-            or self._native.max_threads != 1 or config.max_aux_streams != 0):
-          raise RuntimeError('Lean effective TensorRT settings changed before build')
-      if self._limit == 128 * MIB:
-        if (config.get_memory_pool_limit(self._trt.MemoryPoolType.TACTIC_DRAM) != self._limit
-            or config.get_memory_pool_limit(self._trt.MemoryPoolType.WORKSPACE) != 256 * MIB
-            or config.builder_optimization_level != 0 or self._native.max_threads != 1
-            or config.max_aux_streams != 0):
-          raise RuntimeError('Tighter tactic experiment effective profile changed before build')
+      expected_fp16 = not self._strong_precision
+      if lean and config.get_flag(flags.FP16) is not expected_fp16:
+        raise RuntimeError('Lean effective TensorRT settings changed before build')
+
+  def build_serialized_network(self, network, config):
+    self._verify_limits(config)
+    if self._no_compilation_cache:
       if self._strip_refit:
         from openpilot.tools.jetson.nexo_n16_strip_refit import configure_strip
         configure_strip(self._trt, config)
@@ -101,6 +112,9 @@ class _BoundedBuilder:
       else:
         from openpilot.tools.jetson import nexo_n16_candidate_precision as precision
       self._on_precision_verified(precision.constrain(self._trt, network, config))
+    # Precision/refit setup and callbacks can run after the initial check.
+    if self._strip_refit or self._on_verified is not None or self._on_precision_verified is not None:
+      self._verify_limits(config)
     plan = self._native.build_serialized_network(network, config)
     if self._on_returned is not None:
       self._on_returned(plan is not None)
@@ -113,7 +127,8 @@ class _BoundedBuilder:
 class _TrtView:
   """Override only the pinned vendor module's TRT reference in this worker."""
 
-  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None, on_returned=None, strip_refit=False, on_precision_verified=None, strong_precision=False):
+  def __init__(self, module, limit, no_compilation_cache=False, on_verified=None, verify_lean_level=None,
+               on_returned=None, strip_refit=False, on_precision_verified=None, strong_precision=False):
     self._on_precision_verified = on_precision_verified
     self._strong_precision = strong_precision
     self._strip_refit = strip_refit
@@ -152,13 +167,14 @@ def bounded_vendor_builder(vendor, tactic_dram_mib, *, allow_low_memory=False,
     raise ValueError('Stripped plans require explicit monitored Opt3')
   if on_returned is not None and (verify_lean_level != 3 or not callable(on_returned)):
     raise ValueError('Native return observation requires the isolated lean Opt3 profile')
-  if verify_lean_level is not None and (verify_lean_level not in (0, 3) or tactic_dram_mib != 256
-                                        or not no_compilation_cache or on_verified is None):
+  if verify_lean_level is not None and (type(verify_lean_level) is not int or verify_lean_level not in (0, 3)
+                                        or tactic_dram_mib != 256 or not no_compilation_cache or on_verified is None):
     raise ValueError('Invalid lean builder profile')
   if type(allow_tighter_tactic) is not bool or (allow_tighter_tactic and not (
       allow_low_memory is True and no_compilation_cache is True and tactic_dram_mib == 128)):
     raise ValueError('Tighter tactic experiment requires explicit isolated tactic128 and no compilation cache')
-  if type(no_compilation_cache) is not bool or (no_compilation_cache and (allow_low_memory is not True or tactic_dram_mib != (128 if allow_tighter_tactic else 256))):
+  if type(no_compilation_cache) is not bool or (no_compilation_cache and (
+      allow_low_memory is not True or tactic_dram_mib != (128 if allow_tighter_tactic else 256))):
     raise ValueError('Compilation-cache experiment requires explicit low-memory tactic256')
   limit = validate_tactic_dram_mib(tactic_dram_mib, allow_low_memory=allow_low_memory,
                                    allow_tighter_tactic=allow_tighter_tactic)

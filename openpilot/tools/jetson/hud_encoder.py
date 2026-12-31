@@ -31,11 +31,31 @@ def renderer_heap_trial(*, rendering=False):
   return True
 
 
+def _panel_small_pages():
+  # The dedicated renderer starts libx264 via exec. Its partially touched
+  # 2 MiB mappings can each consume a whole huge page. Only this process
+  # and its children inherit the preference. Leave existing policies alone.
+  import ctypes
+  try:
+    control = ctypes.CDLL('libc.so.6').prctl
+    control.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    control.restype = ctypes.c_int
+    get_thp_disable, set_thp_disable = 42, 41
+    if control(get_thp_disable, 0, 0, 0, 0) == 0:
+      control(set_thp_disable, 1, 0, 0, 0)
+  except (AttributeError, OSError):
+    pass  # Optional Linux optimization. Never a memory admission signal.
+
+
 def native_panel_heap():
   # Dedicated native child only. Respect explicit trial and opt-out settings.
   if 'NEXO_FE_HUD_RENDERER_TRIAL' in os.environ:
     return False
-  return bound_panel_heap(256 << 10)
+  if not bound_panel_heap(256 << 10):
+    return False
+  if not any('NEXO_FE_HUD_' + key + '_TRIAL' in os.environ for key in ('ENCODER', 'YUV', 'PIPE')):
+    _panel_small_pages()
+  return True
 
 
 class PictureExpired(Exception):
@@ -290,6 +310,7 @@ def pipeline_class(original, timing):
     def __init__(self, *args, **kwargs):
       super().__init__(*args, **kwargs)
       self._yuv = None
+      self._native_yuv = False
       self._pipe_trial = os.environ.get('NEXO_FE_HUD_PIPE_TRIAL') == '1' and hasattr(os, 'sendfile')
       self._starting_ffmpeg = False
       self._hud_frames = deque()
@@ -311,6 +332,7 @@ def pipeline_class(original, timing):
     def _start_ffmpeg(self):
       if self._yuv is not None:
         raise RuntimeError('FE YUV stream already configured')
+      self._native_yuv = False
       self._starting_ffmpeg = True
       try:
         super()._start_ffmpeg()
@@ -322,7 +344,7 @@ def pipeline_class(original, timing):
       finally:
         self._starting_ffmpeg = False
 
-      if self._pipe_trial and self._yuv is not None:
+      if (self._pipe_trial or self._native_yuv) and self._yuv is not None:
         # Only this child stdin. Keep less than a fifth of one FE YUV
         # frame in the enlarged pipe, with the same blocking writer.
         try:
@@ -433,6 +455,7 @@ def pipeline_class(original, timing):
             if scaler is not None:
               scaler.close()
           else:
+            self._native_yuv = native
             self._yuv = scaler
             command[command.index('-pix_fmt') + 1] = 'yuv420p'
             threshold = 1245184  # Keep a 1.27 MiB raw packet off the persistent heap.
@@ -522,6 +545,8 @@ def pipeline_class(original, timing):
       try:
         return self._deliver_picture(raw)
       finally:
+        if not self._hud_frames and hasattr(panel, '_completed_picture'):
+          panel._completed_picture = None
         panel._preparing_picture = False
 
     def _deliver_picture(self, raw):
