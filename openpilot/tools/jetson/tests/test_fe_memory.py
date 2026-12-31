@@ -315,10 +315,42 @@ def test_require_complete_evidence(fault):
   assert not check['same_outputs'] or not check['memory_profile_verified']
 
 
+@pytest.mark.parametrize('stage', ['export', 'reference', 'cpu'])
+@pytest.mark.parametrize('edge', ['before', 'after'])
+def test_cpu_trim_dip_blocks_next_phase_and_survives_failed_continuous_handoff(stage, edge, monkeypatch, tmp_path):
+  import io
+  phases = ['export', 'reference', 'cpu', 'history']
+  events = []
+  floor = 2 << 20
+  report = proof()['cpu_replay']
+
+  def trim():
+    mark = dict(rss_before_kib=64000, rss_after_kib=32000, available_before_kib=floor, available_after_kib=floor)
+    if events[-1] == stage:
+      mark['available_' + edge + '_kib'] -= 1
+    return mark
+
+  monkeypatch.setattr(fe, 'release_unused', trim)
+  monkeypatch.setattr(fe, 'require_reserve', lambda: None)  # Immediate recovery after trim.
+  monkeypatch.setattr(fe, 'export', lambda *_: events.append('export') or {})
+  monkeypatch.setattr(fe, 'reference', lambda *a, **kw: events.append('reference') or ({}, SimpleNamespace(to_dict=dict), {}, ()))
+  monkeypatch.setattr(fe, 'cpu_check', lambda *a, **kw: events.append('cpu') or report)
+  history = SimpleNamespace(check_budget=lambda: None, write=lambda *_: events.append('history'))
+  stream = io.BytesIO()
+  fe._cpu_payload(stream, tmp_path, tmp_path, history=history)
+  assert events == phases[:phases.index(stage)+1]
+  result = {}
+  with pytest.raises(MemoryError):
+    fe._consume_cpu(stream, tmp_path, tmp_path, result, history=history)
+  verdict = study.verdict(result, paced='continuous')
+  assert verdict['reason'] == 'RAM_FLOOR' and not verdict['synthetic_passed']
+  assert verdict['heap'][stage]['available_' + edge + '_kib'] == floor - 1
+
+
 def test_reject_before_trt(monkeypatch, tmp_path):
   monkeypatch.setitem(sys.modules, 'tensorrt', None)
   monkeypatch.setattr(fe, 'export', lambda *_: {})
-  monkeypatch.setattr(fe, 'reference', lambda *_: object())
+  monkeypatch.setattr(fe, 'reference', lambda *a, **kw: object())
   monkeypatch.setattr(fe, 'cpu_check', lambda *a, **k: {})
   monkeypatch.setattr(fe, 'require_reserve', lambda: None)
   result = {}

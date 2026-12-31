@@ -392,7 +392,7 @@ def test_double_disable_requires_matching_failed_invocation(bench, monkeypatch, 
   assert all(args[0] in ('show', 'daemon-reload') for args in b.commands)
 
 
-@pytest.mark.parametrize('fault', ['ok', 'ncm', 'port', 'ep0', 'reader'])
+@pytest.mark.parametrize('fault', ['ok', 'ncm', 'port', 'ep0', 'reader', 'cycled', 'partial'])
 @pytest.mark.parametrize('signal', [False, True])
 def test_monitor_vetoes_loss_between_equal_endpoints(monkeypatch, fault, signal):
   done = threading.Event()
@@ -405,7 +405,11 @@ def test_monitor_vetoes_loss_between_equal_endpoints(monkeypatch, fault, signal)
       done.set()
       if fault == 'reader':
         raise OSError('unavailable')
-    return dict(usb0_ifindex=13 if fault == 'ncm' and fail else 11, carrier=True, port7000_listeners=[] if fault == 'port' and fail else [200])
+    listeners = [200, 201]
+    if fail and fault in ('port', 'partial'):
+      listeners = [] if fault == 'port' else [200, 202]
+    return dict(usb0_ifindex=13 if fault == 'ncm' and fail else 11, carrier=True, port7000_listeners=listeners,
+                carrier_changes=6 if fault == 'cycled' and fail else 4)
 
   monkeypatch.setattr(level5, 'home_ncm_snapshot', snapshot)
   monkeypatch.setattr(level5, 'agnos_owner_proof', lambda _: {'id': 2 if fault == 'ep0' and len(samples) == 3 else 1})

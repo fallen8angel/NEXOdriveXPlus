@@ -79,20 +79,32 @@ class ContinuousBudgetError(TimeoutError):
   """The remaining watchdog window cannot contain one full continuous trial."""
 
 
+def _cpu_trim(stage, memory=None):
+  # The next sample can recover before the supervisor sees either side
+  # of a trim. Never start another ORT session or the long CPU history
+  # after an observed breach. CPU-only lab hosts can exceed 16 GiB.
+  mark = release_unused()
+  if memory is not None:
+    memory[stage] = mark
+  if not isinstance(mark, dict) or any(type(mark.get(k)) is not int or mark[k] < 2 << 20
+                                      for k in ('available_before_kib', 'available_after_kib')):
+    raise MemoryError('FE CPU reserve below 2 GiB or unknown at ' + stage)
+
+
 def prepare_comparison(source, directory, result, *, run_id=None, check_budget=None):
   """Finish both CPU sessions before importing TensorRT or initialising CUDA in this worker."""
   memory = result['heap'] = {}
   trial = export(source, directory)
-  memory['export'] = release_unused()
+  _cpu_trim('export', memory)
   require_reserve()
   guards = {} if check_budget is None else {'check_budget': check_budget}
-  baseline = reference(source, **guards)
+  baseline = reference(source, memory=memory, **guards)
   if run_id is not None:
     baseline[2]['run_id'] = run_id
-  memory['reference'] = release_unused()
+  _cpu_trim('reference', memory)
   require_reserve()
   result['cpu_replay'] = cpu_check(trial, baseline=baseline, jetlink=True, **guards)
-  memory['cpu'] = release_unused()
+  _cpu_trim('cpu', memory)
   if not accepted(result['cpu_replay']) or not complete_link(result['cpu_replay']):
     raise ValueError('FE CPU parity failed before TensorRT build')
   require_reserve()
@@ -151,6 +163,13 @@ def _consume_cpu(stream, source, directory, result, *, sidecar=False, run_id=Non
   if history is not None and record.get('failed') is True and record.get('continuous_budget_lost') is True:
     result['continuous_budget_lost'] = True
     raise ContinuousBudgetError('Continuous reference exceeded its preparation budget')
+  # A failed preparation has no continuous receipt. Retain the observed
+  # low before validating a success-only handoff, even after a CPU match.
+  if record.get('failed') is True and isinstance(record.get('heap'), dict):
+    from openpilot.tools.jetson.engine_experiments import fe_heap_reserved
+    if any(not fe_heap_reserved(mark) for mark in record['heap'].values()):
+      result['heap'] = record['heap']
+      raise MemoryError('FE CPU reserve below 2 GiB or unknown during preparation')
   if ('continuous_cpu' in record) != (history is not None):
     raise ValueError('Missing or unexpected FE continuous reference')
   if not accepted(cpu):
@@ -581,7 +600,7 @@ def checked_cpu_runner(cpu, images, version, *, check_budget=None):
   return run
 
 
-def reference(source, *, check_budget=None):
+def reference(source, *, check_budget=None, memory=None):
   """Close ORT before the second session or TRT. Keep 762,496 output bytes, no images."""
   import numpy as np
   from jetlink.onnx_meta import OnnxMeta
@@ -602,7 +621,7 @@ def reference(source, *, check_budget=None):
   if spec.sha256 != MODEL_SHA or spec.nbytes != size:
     raise ValueError('Unexpected FE queue specification')
   require_reserve()
-  release_unused()
+  _cpu_trim('reference', memory)
   require_reserve()
   outputs = []
   frames = []

@@ -101,7 +101,18 @@ def atomic_json(path, value):
 def read_fresh(path, age=STALE, now=None, limit=1024 * 1024, *, clock=None):
   try:
     with Path(path).open('rb') as f:
-      value = decode_json(f.read(limit + 1), limit)
+      # These JSON files are atomically replaced. Size the allocation
+      # from the open inode, never a fresh lookup of the pathname.
+      if limit > 65536:
+        size = os.fstat(f.fileno()).st_size
+        if not 0 < size <= limit:
+          return None
+        raw = f.read(size + 1)
+        if len(raw) != size:
+          return None
+      else:
+        raw = f.read(limit + 1)
+      value = decode_json(raw, limit)
     if now is None:
       now = time.monotonic() if clock is None else clock()
     updated = value.get('updated')

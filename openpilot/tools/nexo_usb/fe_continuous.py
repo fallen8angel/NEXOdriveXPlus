@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import tempfile
 import time
+from time import thread_time_ns
 from typing import NamedTuple
 
 from openpilot.tools.jetson import fe_gelu as fe
@@ -351,7 +352,10 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
       raise ValueError('Expected a fresh FE Jetlink session')
     if not staged:
       source, original = fe.recurrent_buffers(spec, original=True)
-  states = np.zeros((2, spec.packed_nelem), np.float32)
+  # Keep disjoint rows in one zeroed buffer. Compare the complete second
+  # row to its prefix without allocating a per-word mask twice per frame.
+  state_bytes = bytearray(2 * spec.packed_nelem * np.dtype(np.float32).itemsize)
+  states = np.frombuffer(state_bytes, np.float32).reshape(2, spec.packed_nelem)
   before, after = hashlib.sha256(), hashlib.sha256()
   result = dict(synthetic=True, gpu_verified=False, physical_hud_verified=False, driving_approved=False)
   # At most 9001 x 11 signed nanosecond deltas. No retained tensors, no
@@ -361,6 +365,7 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
   # request time and must not be added to the measured pair duration.
   queue_us = np.empty(frames, np.uint32) if link is not None else None
   history = hashlib.sha256()
+  slow_hash_thread_ns = {}
   verified = 0
   previous = clock()
   with (nullcontext() if staged else ThreadPoolExecutor(max_workers=1)) as worker:
@@ -396,19 +401,21 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
         observed = candidate(trial)
         finished = clock()
       else:
-        entered = launched = finished = None
+        entered = launched = finished = hash_cpu = None
 
         def execute(prepared, *, frame=i, wanted=expected_inputs):
-          nonlocal entered, launched, finished, verified
+          nonlocal entered, launched, finished, verified, hash_cpu
           entered = clock()
+          hash_started = thread_time_ns()
           # A changed FP32 control or feedback word may round to the same
           # FP16 queue value. The reference state never crosses the wire.
-          if not np.array_equal(states[0].view(np.uint32), states[1].view(np.uint32)):
+          if not state_bytes.startswith(states[1]):
             raise ValueError(f'FE packed state changed at frame {frame}')
           if verified != frame - 1 or fe._input_hash(prepared) != wanted:
             raise ValueError(f'FE Jetlink input history changed at frame {frame}')
           history.update(wanted.encode('ascii'))
           verified += 1
+          hash_cpu = thread_time_ns() - hash_started
           launched = clock()
           outputs = candidate(fe._readonly_feeds(prepared))
           finished = clock()
@@ -416,7 +423,7 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
 
         observed = link.exchange(image, states[1], i == 1, execute)
         queue_us[i - 1] = link.client.last_timings[1]
-        if not np.array_equal(states[0].view(np.uint32), states[1].view(np.uint32)):
+        if not state_bytes.startswith(states[1]):
           raise ValueError(f'FE packed state changed after reply at frame {i}')
         if (verified != i or type(link.completed) is not int or link.completed != i
             or type(link.resets) is not int or link.resets != 1):
@@ -439,6 +446,10 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
           or launched >= finished or any(a > b for a, b in pairwise(ticks))):
         raise ValueError('FE continuous replay clock reversed or stalled')
       samples[i - 1] = [b - a for a, b in pairwise(ticks)]
+      if link is not None and end - previous >= fe.PERIOD_NS:
+        # This thread's CPU time overlaps candidate_hash. Do not add it
+        # to elapsed time or subtract it when deciding the 50 ms limit.
+        slow_hash_thread_ns[i] = hash_cpu
       previous = end
       if progress and (i % 500 == 0 or i == frames):
         progress(i, result['recurrent']['different_values'])
@@ -449,6 +460,7 @@ def compare(spec, queue_type, reference, candidate, frames, progress=None, *, li
   if link is not None:
     result.update(jetlink_frames=link.completed, jetlink_resets=link.resets, verified_inputs=verified, inputs_sha256=history.hexdigest())
     result['server_queue_ms'] = dict(samples=i, maximum=int(queue_us[:i].max()) / 1000, p95=float(np.percentile(queue_us[:i], 95)) / 1000)
+    result['slow_frame_candidate_hash_thread_ns'] = slow_hash_thread_ns
     result['slow_frame_queue_us'] = {int(j) + 1: int(queue_us[j]) for j in np.flatnonzero(samples[:i].sum(axis=1) >= fe.PERIOD_NS)}
   # Unpaced, paired CPU work. Include the next stimulus, both histories and
   # reference waits in the total. These diagnostics cannot approve GPU timing.

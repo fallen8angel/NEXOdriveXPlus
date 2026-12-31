@@ -52,9 +52,12 @@ def native_panel_heap():
   # Dedicated native child only. Respect explicit trial and opt-out settings.
   if 'NEXO_FE_HUD_RENDERER_TRIAL' in os.environ:
     return False
-  if not bound_panel_heap(256 << 10):
+  native = not any('NEXO_FE_HUD_' + key + '_TRIAL' in os.environ for key in ('ENCODER', 'YUV', 'PIPE'))
+  # Share the startup policy of the renderer trial while loading assets.
+  # trim_after_assets restores the native frame threshold after opening.
+  if not bound_panel_heap((8 if native else 256) << 10):
     return False
-  if not any('NEXO_FE_HUD_' + key + '_TRIAL' in os.environ for key in ('ENCODER', 'YUV', 'PIPE')):
+  if native:
     _panel_small_pages()
     # Keep the two lossless tile tables after the full warnings are released.
     # Leave the startup and per-frame heap thresholds independent of the trial.

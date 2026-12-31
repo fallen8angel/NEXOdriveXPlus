@@ -331,6 +331,8 @@ def test_slow_frames_keep_correlated_stages_and_summary(small_spec, monkeypatch)
   from openpilot.tools.jetson.fe_jetlink import Replay
   now = 0
   stimuli, input_hash, record = fe.recurrent_stimuli, fe._input_hash, fe.record
+  cpu_ticks = iter((0, 100_000, 400_000, 550_000, 800_000, 1_000_000))
+  monkeypatch.setattr(bench, 'thread_time_ns', lambda: next(cpu_ticks))
 
   def draw(spec, frames):
     nonlocal now
@@ -372,6 +374,7 @@ def test_slow_frames_keep_correlated_stages_and_summary(small_spec, monkeypatch)
   result = bench.compare(small_spec, None, constant, candidate, 3, link=Delayed(small_spec), clock=lambda: now)
   assert result['pairs_at_least_50_ms'] == 2 and result['jetlink_ms']['maximum'] == 9
   assert result['slow_frame_queue_us'] == {2: 200, 3: 300}
+  assert result['slow_frame_candidate_hash_thread_ns'] == {2: 150_000, 3: 200_000}
   assert result['server_queue_ms']['maximum'] == .3
   slow = result['slow_pairs_ns']
   assert [(x['frame'], x['pair']) for x in slow] == [(2, 65_000_000), (3, 50_000_000)]
@@ -1800,12 +1803,12 @@ def test_local_replay_pins_original_model_even_if_both_sides_switch(small_spec, 
   assert link.client.dead and link.completed == 0 and len(calls) == int(stage == 'reply')
 
 
-@pytest.mark.parametrize('fault', ['hidden', 'tail', 'integer', 'borrowed', 'strided'])
+@pytest.mark.parametrize('fault', ['hidden', 'tail', 'integer', 'borrowed', 'strided', 'lost_hidden', 'lost_tail', 'short'])
 def test_replay_checks_decoded_fp32_before_rounding(small_spec, monkeypatch, fault):
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
 
   frames = 150
-  damaged = 149 if fault == 'hidden' else frames
+  damaged = 149 if fault in ('hidden', 'lost_hidden') else frames
   monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
   now = calls = 0
   monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
@@ -1813,9 +1816,19 @@ def test_replay_checks_decoded_fp32_before_rounding(small_spec, monkeypatch, fau
   receive = fe_jetlink.JetlinkClient.infer_end
 
   def decode(client, seq):
+    if calls == damaged and fault.startswith('lost_'):
+      # Corrupt the received FP32 word before a lossy decode can hide it.
+      offset = fe_jetlink.P.HEADER_SIZE + fe_jetlink.P.INFER_RESP_SIZE
+      words = np.frombuffer(client.t.rx.buf, np.uint32, 2576, offset)
+      words[1575 if fault == 'lost_hidden' else -1] ^= 1
+      wire = receive(client, seq)
+      assert np.count_nonzero(wire) == 1
+      return wire.astype(np.float16).astype(np.float32)
     wire = receive(client, seq)
     if calls != damaged:
       return wire
+    if fault == 'short':
+      return wire[:-1].copy()
     if fault == 'integer':
       return wire.view(np.uint32)
     if fault == 'borrowed':

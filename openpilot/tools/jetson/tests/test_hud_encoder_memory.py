@@ -428,7 +428,7 @@ def test_renderer_allocation_policy_is_process_local(monkeypatch, mode, native):
   calls = []
   monkeypatch.setattr(encoder, '_compact_warnings', False)
   for key in tuple(encoder.os.environ):
-    if key in ('LD_PRELOAD', 'GLIBC_TUNABLES', 'NEXO_FE_HUD_RENDERER_TRIAL') or key.startswith('MALLOC_'):
+    if key in ('LD_PRELOAD', 'GLIBC_TUNABLES') or key.startswith(('MALLOC_', 'NEXO_FE_HUD_')):
       monkeypatch.delenv(key)
   monkeypatch.setenv('NEXO_PANEL_OWNER', '0' if mode == 'owner' else '1')
   if native:
@@ -449,7 +449,7 @@ def test_renderer_allocation_policy_is_process_local(monkeypatch, mode, native):
   env = dict(encoder.os.environ)
   if native:
     assert encoder.native_panel_heap() is (mode == 'ok')
-    assert calls == ([(-3, 262144)] if mode in ('ok', 'failed') else [])
+    assert calls == ([(-3, 8 << 10)] if mode in ('ok', 'failed') else [])
     assert encoder._compact_warnings is (mode == 'ok')
     assert dict(encoder.os.environ) == env
     return
@@ -804,7 +804,8 @@ def test_native_hud_only_changes_default_thp_policy(monkeypatch, current):
 @pytest.mark.parametrize('option', [None, 'ENCODER', 'PIPE', 'YUV', 'RENDERER'])
 def test_native_warning_tiles_use_verified_panel_only(monkeypatch, width, option):
   monkeypatch.setattr(encoder, '_compact_warnings', False)
-  monkeypatch.setattr(encoder, 'bound_panel_heap', lambda threshold: True)
+  thresholds = []
+  monkeypatch.setattr(encoder, 'bound_panel_heap', lambda threshold: thresholds.append(threshold) or True)
   monkeypatch.setattr(encoder, '_panel_small_pages', lambda: None)
   for name in ('RENDERER', 'ENCODER', 'PIPE', 'YUV'):
     monkeypatch.delenv(f'NEXO_FE_HUD_{name}_TRIAL', raising=False)
@@ -814,6 +815,7 @@ def test_native_warning_tiles_use_verified_panel_only(monkeypatch, width, option
   encoder.waiting_frame.cache_clear()
   encoder._waiting_rows.cache_clear()
   assert encoder.native_panel_heap() is (option != 'RENDERER')
+  assert thresholds == ([] if option == 'RENDERER' else [256 << 10] if option else [8 << 10])
   for offline, original in enumerate(expected):
     rows = encoder._waiting_rows(width, 1920, True, False, bool(offline))
     assert isinstance(rows, encoder._WarningTiles) is (option is None)

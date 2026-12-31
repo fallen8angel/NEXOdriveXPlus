@@ -1219,3 +1219,64 @@ def test_supervised_mirror_io_never_holds_the_usb_writer(stream, monkeypatch, tm
     assert result == dict(updated=10.07, mirror=0)
   else:
     assert result == dict(updated=9. if fault == 'read' else 9.95, mirror=1)
+
+
+@pytest.mark.parametrize('latest', ['enabled', 'disabled', 'missing', 'corrupt'])
+def test_panel_never_waits_for_an_older_scene_read(stream, monkeypatch, tmp_path, latest):
+  from concurrent.futures import ThreadPoolExecutor
+  from threading import Event
+  from openpilot.tools.jetson import snapshot, state
+
+  clock = stream.clock
+  path = tmp_path / 'hud.json'
+  reader = snapshot.CachedSnapshotReader()
+  monkeypatch.setattr(snapshot, 'SNAPSHOT', path)
+  monkeypatch.setattr(hud, 'read_snapshot', reader.read)
+
+  def publish(on):
+    state.atomic_json(path, dict(version=1, updated=clock[0], sent=clock[0], params={'IsOnroad': snapshot.encode(on)},
+                                 events={}, mono={}, received={}, valid={}, alive={}, cameras={}))
+
+  publish(True)
+  stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'vehicle')
+  clock[0] = 10.05
+  blocked, resume = Event(), Event()
+
+  def paused_read(*args, **kwargs):
+    value = state.read_fresh(*args, **kwargs)
+    if not blocked.is_set():
+      blocked.set()
+      assert resume.wait(4)
+    return value
+
+  monkeypatch.setattr(snapshot, 'read_fresh', paused_read)
+  with ThreadPoolExecutor(max_workers=2) as pool:
+    scene = pool.submit(reader.read, refresh_after=clock[0])
+    try:
+      assert blocked.wait(2)
+      clock[0] = 10.1
+      if latest == 'missing':
+        path.unlink()
+      elif latest == 'corrupt':
+        path.write_bytes(b'{')
+      else:
+        publish(latest == 'enabled')
+      stream.submit(10.5)
+      frame = pool.submit(stream.pipe._hud_access_unit, b'vehicle')
+      if latest == 'disabled':
+        with pytest.raises(SystemExit):
+          frame.result(timeout=1)
+        assert len(stream.writes) == 2
+      else:
+        frame.result(timeout=1)
+        assert stream.writes[3][2] - stream.writes[1][2] == pytest.approx(.1)
+        assert stream.trace.snapshot()['panel_gap_count'] == 0
+    finally:
+      resume.set()
+    current = reader.read()
+    assert scene.result(timeout=1) is current
+    if latest in ('missing', 'corrupt'):
+      assert current is None
+    else:
+      assert current['updated'] == 10.1 and hud.hud_requested(current) == (latest == 'enabled')

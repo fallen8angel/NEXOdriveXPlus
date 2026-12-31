@@ -686,14 +686,24 @@ def test_unpaced_silence_never_collects_after_cutoff(monkeypatch, resume_ms, sam
     assert now[0] == 10_000_000_000 + max(250, resume_ms)*1_000_000
 
 
-@pytest.mark.parametrize('change', ['none', 'carrier', 'index', 'new_listener', 'closed', 'loopback', 'no_table', 'ipv6'])
+@pytest.mark.parametrize('change', ['none', 'carrier', 'index', 'new_listener', 'closed', 'loopback', 'no_table', 'ipv6',
+                                    'cycled', 'missing_count', 'partial', 'added'])
 def test_passive_management_samples(tmp_path, change):
   net, proc = tmp_path/'usb0', tmp_path/'proc'
-  files(net, carrier=1, ifindex=11)
+  files(net, carrier=1, ifindex=11, carrier_changes=4)
   line = '0: 00000000:1B58 00000000:0000 0A 0:0 0:0 0 0 0 233'
-  files(proc, tcp=line)
+  both = line+'\n'+line.replace('233', '234')
+  files(proc, tcp=both if change == 'partial' else line)
   before = bench.home_ncm_snapshot(net, proc)
-  assert before['port7000_listeners'] == [233]
+  assert before['port7000_listeners'] == ([233, 234] if change == 'partial' else [233])
+  if change == 'cycled':
+    files(net, carrier_changes=6)
+  if change == 'missing_count':
+    (net / 'carrier_changes').unlink()
+  if change == 'partial':
+    files(proc, tcp=both.replace('234', '235'))
+  if change == 'added':
+    files(proc, tcp=both)
   if change == 'carrier':
     files(net, carrier=0)
   if change == 'index':
@@ -709,8 +719,8 @@ def test_passive_management_samples(tmp_path, change):
   if change == 'ipv6':
     files(proc, tcp='', tcp6=line.replace('00000000:', '0'*32+':'))
   keep = bench.home_preservation(before, bench.home_ncm_snapshot(net, proc))
-  assert keep['same_usb0'] is (change not in ('carrier', 'index'))
-  assert keep['same_listener'] is (change in ('none', 'index', 'carrier', 'ipv6'))
+  assert keep['same_usb0'] is (change not in ('carrier', 'index', 'cycled', 'missing_count'))
+  assert keep['same_listener'] is (change in ('none', 'index', 'carrier', 'ipv6', 'cycled', 'missing_count'))
 
 
 @pytest.mark.parametrize('mode', ['bulk', 'ncm', 'aborted', 'partial', 'mixed', 'digest', 'missing', 'iface', 'copies', 'receipts', 'stale'])
@@ -839,8 +849,8 @@ def test_short_opening_defers_32_rows_and_checks_both_views():
 def test_preferred_home_cli_requires_measured_path_and_preservation(monkeypatch, capsys, mode):
   import json
   use_bulk = mode in ('bulk', 'wrong_link')
-  samples = iter([dict(usb0_ifindex=11, carrier=True, port7000_listeners=[123]),
-                  dict(usb0_ifindex=11, carrier=mode != 'lost_usb', port7000_listeners=[] if mode == 'lost_listener' else [123])])
+  samples = iter([dict(usb0_ifindex=11, carrier_changes=4, carrier=True, port7000_listeners=[123]),
+                  dict(usb0_ifindex=11, carrier_changes=4, carrier=mode != 'lost_usb', port7000_listeners=[] if mode == 'lost_listener' else [123])])
   monkeypatch.setattr(bench, 'home_ncm_snapshot', lambda: next(samples))
   monkeypatch.setattr(bench, 'bulk_gadget', lambda: (0x1209, 1) if use_bulk else None)
 
@@ -923,6 +933,42 @@ def test_bulk_handshake_does_not_fall_back(monkeypatch, failure):
   monkeypatch.setattr(bench, 'bulk_io', opener)
   with pytest.raises(ValueError, match='Missing dedicated|mismatch|deadline'):
     bench.bulk_hello(None, bytes(32), lambda: None)
+
+
+@pytest.mark.parametrize('fault', ['ok', 'slot', 'missing', 'replacement', 'stale', 'slow_open', 'slow_close'])
+def test_bulk_hello_binds_agnos_owner(monkeypatch, fault):
+  monkeypatch.setattr(bench, 'HOME_BULK', (0x04d8, 0x1234))
+  monkeypatch.setattr(bench, 'usb_receive', lambda *a, **k: b'ffs1\x02' if fault == 'slot' else b'ffs1\x03')
+  called, clock, guards = [], [100], []
+  monkeypatch.setattr(bench.time, 'perf_counter_ns', lambda: clock[0])
+  def check():
+    guards.append(True)
+    if len(guards) == 2 and fault == 'stale':
+      raise ValueError('Guard lost while waiting for ready')
+
+  def proof(interface):
+    assert interface == 3
+    if fault == 'missing':
+      raise ValueError('Missing owner')
+    if (fault == 'slow_open' and not called) or (fault == 'slow_close' and called):
+      clock[0] += bench.OUTAGE_MS*1_000_000
+    return dict(pid=23 if fault == 'replacement' and called else 22)
+
+  @contextmanager
+  def opener(ids, secret):
+    called.append('open')
+    clock[0] += 1
+    yield lambda seq, packet, until: hashlib.sha256(packet).digest()
+
+  monkeypatch.setattr(bench, 'agnos_owner_proof', proof)
+  monkeypatch.setattr(bench, 'bulk_io', opener)
+  if fault == 'ok':
+    result = bench.bulk_hello(None, bytes(32), check)
+    assert result['agnos_owner'] == dict(pid=22) and bench.valid_bulk_hello(dict(bulk_hello=result), 3)
+  else:
+    with pytest.raises(ValueError):
+      bench.bulk_hello(None, bytes(32), check)
+  assert called == ([] if fault in ('slot', 'missing', 'stale', 'slow_open') else ['open'])
 
 
 @pytest.mark.parametrize('fault', ['guard', 'worker', 'disk', 'deadline', 'memory_floor'])

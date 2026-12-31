@@ -403,7 +403,9 @@ def verdict(result, *, paced=False):
                                                                'inference_min_mib', 'sampled_inference_min_mib'))
     if isinstance(reads, list) and len(reads) != len(builder_samples):
       low_observed = True
-    answer['reason'] = ('ENGINE_CLEANUP' if 'cleanup_error' in row else 'TRT_OR_MODEL_PREPARE' if cpu is None
+    cpu_dip = any(not fe_heap_reserved(memory[k]) for k in ('export', 'reference', 'cpu') if k in memory)
+    answer['reason'] = ('ENGINE_CLEANUP' if 'cleanup_error' in row else 'RAM_FLOOR' if cpu_dip else
+                        'TRT_OR_MODEL_PREPARE' if cpu is None
                         else 'CPU_PARITY' if not answer['cpu_passed'] else
                         'RAM_FLOOR' if low_observed or not cpu_reserved or (gpu is not None and not reserved)
                         or (isinstance(inference, dict) and len(inference) != len(active_mib)) else

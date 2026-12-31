@@ -186,7 +186,7 @@ class Replay:
       raise ValueError('Unexpected FE Jetlink engine outputs')
     # Snapshot the exact FP32 reply before the session can touch the
     # borrowed output. An overwritten FP16 view must not attest itself.
-    self._expected_wire = values['outputs'].ravel().astype(np.float32).view(np.uint32)
+    self._expected_wire = values['outputs'].ravel().astype(np.float32)
     return values
 
   def exchange(self, image, state, reset, call):
@@ -246,11 +246,14 @@ class Replay:
           or gpu_us != 0 or not 0 <= queue_us <= total_us):
         raise LinkError('Unexpected FE Jetlink response timing')
       # infer_end copies native FP32 out of the reusable receive buffer.
-      # A non-native view can match every uint32 word yet round a wrong
-      # prediction to the expected FP16 zero. Check the decoded copy first.
+      # The synchronous stream still holds the response at byte zero.
+      # Compare both copies to those bytes before FP16 rounding. Checking
+      # only the decoded array would miss a bit lost inside the decoder.
+      offset = P.HEADER_SIZE + P.INFER_RESP_SIZE
       if (self._expected_wire is None or self.session.frames != fid
-          or type(wire) is not np.ndarray or wire.dtype != np.float32 or not wire.flags.owndata or not wire.flags.c_contiguous
-          or not np.array_equal(wire.view(np.uint32), self._expected_wire)):
+          or type(wire) is not np.ndarray or wire.dtype != np.float32 or wire.shape != (2576,)
+          or not wire.flags.owndata or not wire.flags.c_contiguous
+          or not stream.rx.buf.startswith(self._expected_wire, offset) or not stream.rx.buf.startswith(wire, offset)):
         raise LinkError('FE Jetlink response changed')
       self.completed = fid
       self.resets += int(reset)

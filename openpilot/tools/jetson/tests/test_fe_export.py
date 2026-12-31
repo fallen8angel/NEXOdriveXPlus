@@ -66,7 +66,8 @@ def test_reference_reuses_contract_with_vendor_spec_and_independent_digest(monke
   calls = []
   monkeypatch.setattr(vendor, 'parse_file', lambda *_: pytest.fail('duplicate model parse'))
   monkeypatch.setattr(fe_gelu, 'require_reserve', lambda: calls.append('reserve'))
-  monkeypatch.setattr(fe_gelu, 'release_unused', lambda: calls.append('release'))
+  memory = dict(available_before_kib=2 << 20, available_after_kib=2 << 20)
+  monkeypatch.setattr(fe_gelu, 'release_unused', lambda: calls.append('release') or memory)
   monkeypatch.setattr(fe_gelu, '_sequence', lambda *a, **kw: None)
   monkeypatch.setattr(model_accuracy, 'CPUReference',
                       lambda *a, **kw: SimpleNamespace(evidence=dict(version='1.23.2', graph_optimization='disabled'),
@@ -135,7 +136,8 @@ def test_cpu_prebuild_guards_last_call(monkeypatch, side, fault):
   monkeypatch.setattr(vendor, 'sha256_file', lambda _: (MODEL_SHA, 1))
   monkeypatch.setattr(vendor, 'spec_from_meta', lambda *args, **kwargs: spec)
   monkeypatch.setattr(prepare_engine, 'digest', lambda _: fe_gelu.CANDIDATE)
-  monkeypatch.setattr(fe_gelu, 'release_unused', lambda: None)
+  memory = dict(available_before_kib=2 << 20, available_after_kib=2 << 20)
+  monkeypatch.setattr(fe_gelu, 'release_unused', lambda: memory)
   monkeypatch.setattr(fe_gelu, 'require_reserve', lambda: None)
   closed = []
 
@@ -182,6 +184,12 @@ def test_cpu_prebuild_guards_last_call(monkeypatch, side, fault):
     return fe_gelu.cpu_check(dict(onnx='candidate'), baseline=baseline)
 
   if fault == 'none':
+    key = 'available_before_kib' if side == 'original' else 'available_after_kib'
+    memory[key] -= 1
+    with pytest.raises(MemoryError, match='FE CPU reserve'):
+      compare()
+    assert not closed
+    memory[key] += 1
     assert compare()['bit_exact']
   else:
     with pytest.raises(ValueError, match='read-only|backend'):

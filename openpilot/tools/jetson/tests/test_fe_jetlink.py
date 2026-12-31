@@ -208,8 +208,8 @@ def test_cpu_only_build_preparation_uses_the_link_before_tensorrt(tmp_path, monk
   elif fault == 'reset':
     report['jetlink_resets'] = 0
   monkeypatch.setattr(fe, 'export', lambda *_: trial)
-  monkeypatch.setattr(fe, 'reference', lambda _: baseline)
-  monkeypatch.setattr(fe, 'release_unused', dict)
+  monkeypatch.setattr(fe, 'reference', lambda _, **kw: baseline)
+  monkeypatch.setattr(fe, 'release_unused', lambda: proof()['heap']['export'])
   monkeypatch.setattr(fe, 'require_reserve', lambda: None)
   calls = []
   def prepare(current, **options):

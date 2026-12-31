@@ -5044,8 +5044,9 @@ def home_ncm_snapshot(net=Path('/sys/class/net/usb0'), proc=Path('/proc/net')):
   try:
     index = int((net / 'ifindex').read_text())
     carrier = (net / 'carrier').read_text().strip() == '1'
+    changes = int((net / 'carrier_changes').read_text())
   except (OSError, ValueError):
-    index = carrier = None
+    index = carrier = changes = None
   local = f'{int.from_bytes(socket.inet_aton(COMMA), sys.byteorder):08X}'
   listeners = set()
   observed = []
@@ -5059,14 +5060,17 @@ def home_ncm_snapshot(net=Path('/sys/class/net/usb0'), proc=Path('/proc/net')):
       cols = row.split()
       if len(cols) > 9 and cols[3] == '0A' and cols[1] in (f'{addr}:1B58' for addr in hosts) and cols[9].isdigit() and int(cols[9]) > 0:
         listeners.add(int(cols[9]))
-  return dict(usb0_ifindex=index, carrier=carrier, tables=observed, port7000_listeners=sorted(listeners))
+  return dict(usb0_ifindex=index, carrier=carrier, carrier_changes=changes, tables=observed, port7000_listeners=sorted(listeners))
 
 
 def home_preservation(before, after):
-  index = before['usb0_ifindex']
+  # Like fe_check, reject a recovered carrier or a partially replaced listener set.
+  index, changes = before['usb0_ifindex'], before.get('carrier_changes')
+  listeners = before['port7000_listeners']
   return dict(before=before, after=after, scope='boundary_samples_only',
-              same_usb0=type(index) is int and index > 0 and index == after['usb0_ifindex'] and before['carrier'] is after['carrier'] is True,
-              same_listener=bool(set(before['port7000_listeners']).intersection(after['port7000_listeners'])))
+              same_usb0=type(index) is int and index > 0 and index == after['usb0_ifindex'] and before['carrier'] is after['carrier'] is True
+                        and type(changes) is int and changes >= 0 and changes == after.get('carrier_changes'),
+              same_listener=bool(listeners) and listeners == after['port7000_listeners'])
 
 
 @contextmanager
@@ -7267,14 +7271,23 @@ def bulk_hello(control, secret, check):
   require(len(ready) == 5 and ready[:4] == b'ffs1', 'Missing dedicated AI interface')
   start = time.perf_counter_ns()
   until = start+OUTAGE_MS*1_000_000
+  check()  # The control reply may have taken up to two seconds.
+  hello = dict(interface=ready[4], request_wire_bytes=16384)
+  if HOME_BULK == (0x04d8, 0x1234):
+    # Bind both ends of this challenge to the same EP0 owner before trusting its receipt.
+    require(ready[4] == 3, 'Unexpected AGNOS AI interface')
+    hello['agnos_owner'] = agnos_owner_proof(3)
+  bulk_remaining(until)
   with bulk_io(HOME_BULK, secret+b'ffs-test') as exchange:
     reply = exchange(1, packet, until)
     require(reply == hashlib.sha256(packet).digest(), 'Bulk challenge mismatch')
     bulk_remaining(until)
-    elapsed = time.perf_counter_ns()-start
   check()
+  if 'agnos_owner' in hello:
+    require(agnos_owner_proof(3) == hello['agnos_owner'], 'AGNOS holder changed during bulk challenge')
+  elapsed = time.perf_counter_ns()-start
   require(0 < elapsed <= OUTAGE_MS*1_000_000, 'Late bulk challenge')
-  return dict(interface=ready[4], request_wire_bytes=16384, elapsed_ns=elapsed)
+  return dict(hello, elapsed_ns=elapsed)
 
 
 def valid_bulk_hello(usb, interface):
@@ -8537,8 +8550,6 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           if HOME_HUD and HOME_BULK:
             try:
               hello = bulk_hello(links[0], secret, check)
-              if HOME_BULK == (0x04d8, 0x1234):
-                hello['agnos_owner'] = agnos_owner_proof(hello['interface'])
             except (OSError, ValueError, RuntimeError) as exc:
               return failure(exc, 'bulk_challenge')
             print(f'NEXO dedicated Bulk round trip confirmed {hello}', file=sys.stderr, flush=True)
