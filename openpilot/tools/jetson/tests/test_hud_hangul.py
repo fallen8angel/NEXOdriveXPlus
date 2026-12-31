@@ -280,3 +280,60 @@ def test_hangul_lru_retains_current_word_and_rechecks_evicted_pixels(masks, monk
   assert freed == [b'\xffa\xffb'] and images['힣'].data is None and images['힣'].format == 1
   assert draw('힣힣') == '힣힣' and reads[-1] == '힣'
   assert images['가'].data is None and len(renderer._fe_recent_masks) == len(freed) == 2
+
+
+@pytest.mark.parametrize('fault', ['none', 'allocation', 'copy', 'corrupt', 'draw'])
+def test_private_stroke_releases_only_its_own_latin_masks(masks, monkeypatch, fault):
+  module, renderer, rl, freed = masks
+  rl.ffi.NULL = None
+  rl.ffi.memmove = lambda dst, src, size: dst.__setitem__(slice(size), src)
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  pixels = [bytes([255, i, 255, 255-i]) for i in range(95)]
+  glyphs = [NS(value=i+32, image=NS(data=p, width=2, height=1, mipmaps=1, format=2)) for i, p in enumerate(pixels)]
+  font = renderer._font = NS(baseSize=160, glyphCount=95, glyphPadding=4, glyphs=glyphs)
+  renderer._owns_font = True
+  renderer._font_for_text = lambda _: font
+  first, second, hot, fallback = (ord(ch)-32 for ch in '37D?')
+  draws = []
+
+  def stroke(obj, pending):
+    for index in first, second, hot, fallback:
+      assert glyphs[index].image.data == pixels[index]
+    draws.append(pending.text)
+    if fault == 'draw':
+      raise ValueError('draw error')
+    return True
+
+  module.ClusterUiRenderer._create_stroked_text_texture = stroke
+  atlas.defer_hangul(module, rl)
+  atlas.defer_latin(renderer, rl)
+  assert renderer._world_label_texture('D', 32, 'white') == ('label', 'D')
+  active = glyphs[hot].image.data
+  packed = renderer._fe_packed_latin
+  saved = packed[second]
+  alloc, copy_pixels = rl.rl.MemAlloc, rl.ffi.memmove
+  if fault == 'allocation':
+    rl.rl.MemAlloc = lambda size: None if glyphs[first].image.data else alloc(size)
+  if fault == 'copy':
+    def fail(dst, src, size):
+      if glyphs[first].image.data:
+        raise BufferError
+      copy_pixels(dst, src, size)
+    rl.ffi.memmove = fail
+  if fault == 'corrupt':
+    packed[second] = saved[:-1]
+  pending = NS(font=font, text='D33?7')
+  for _ in range(2):
+    start = len(freed)
+    if fault == 'draw':
+      with pytest.raises(ValueError, match='draw error'):
+        renderer._create_stroked_text_texture(pending)
+    else:
+      assert renderer._create_stroked_text_texture(pending) is (True if fault == 'none' else None)
+    assert len(freed) - start == (1 if fault in ('allocation', 'corrupt') else 2)
+    assert glyphs[first].image.data is glyphs[second].image.data is None
+    assert glyphs[hot].image.data is active and glyphs[fallback].image.data is pixels[fallback]
+    assert first in packed and second in packed and hot not in packed
+    rl.rl.MemAlloc, rl.ffi.memmove, packed[second] = alloc, copy_pixels, saved
+    fault = 'none'
+  assert draws and draws[-1] == pending.text

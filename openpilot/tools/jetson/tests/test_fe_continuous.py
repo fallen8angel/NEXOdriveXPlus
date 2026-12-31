@@ -666,6 +666,7 @@ def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
 @pytest.mark.parametrize('fault', ['none', 'hidden', 'readback', 'history', 'restart', 'damaged', 'last', 'early', 'watchdog',
                                    'mutate', 'swap_counter', 'request_time', 'exhausted', 'just_in_time', 'masked_hidden', 'masked_tail',
                                    'queue_image', 'queue_control', 'queue_feedback', 'native', 'native_bit', 'native_setup',
+                                   'sleep_control', 'sleep_feature', 'sleep_tail',
                                    'seq_repeat', 'seq_skip', 'seq_queued', 'seq_cancel', 'seq_tail', 'seq_dead', 'seq_close'])
 def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
@@ -686,9 +687,15 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     seen += 1
     return predict(seen)
 
+  sleeping = {'sleep_control': (14, 8), 'sleep_feature': (64, -1), 'sleep_tail': (frames, -1)}.get(fault)
+
   def wait(seconds):
     nonlocal now
     now += round(seconds * 1e9)
+    if sleeping and calls + 1 == sleeping[0]:
+      # A stale writable view during the slot wait can change a raw FP32
+      # word that rounds back to its original value in the FP16 queues.
+      pending.view(np.uint32)[sleeping[1]] ^= 1
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
@@ -727,6 +734,16 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
   run.targeted_reset = True
   run.io_readbacks = lambda: 444 + calls - int(fault == 'readback' and calls == 149)
   saved = bench._capture(small_spec, frames, cpu)
+  if sleeping:
+    pending = None
+    stimulus_hash = bench._stimulus_hash
+
+    def capture(image, state):
+      nonlocal pending
+      pending = state
+      return stimulus_hash(image, state)
+
+    monkeypatch.setattr(bench, '_stimulus_hash', capture)
   if fault == 'damaged':
     saved = saved._replace(rows=saved.rows[::-1])
   if fault in ('exhausted', 'just_in_time'):
@@ -818,6 +835,11 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait,
                                   deadline_ns=frames * fe.PERIOD_NS - int(fault == 'watchdog'), native_cast=native)
 
+  if sleeping:
+    with pytest.raises(ValueError, match='read-only'):
+      play()
+    assert calls == sleeping[0] - 1
+    return
   if fault.startswith('seq_'):
     with pytest.raises(fe_jetlink.LinkError, match='sequence'):
       play()
@@ -850,7 +872,7 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     return
   errors = {'native_bit': ('input history', 148), 'native_setup': ('watchdog', 0),
             'mutate': ('read-only', 148), 'swap_counter': ('readback', 149),
-            'damaged': ('reference', 0), 'history': ('packed state', 148), 'readback': ('readback', 149),
+            'damaged': ('reference', 0), 'history': ('read-only', 148), 'readback': ('readback', 149),
             'restart': ('history', 149), 'watchdog': ('watchdog', 0)}
   if fault in errors:
     reason, stop = errors[fault]
@@ -884,6 +906,28 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     assert calls == frames and result['max_work_ns'] == 49_999_999
   elif fault in ('last', 'exhausted'):
     assert calls == result['timing_failure_frame'] == frames and result['max_work_ns'] == 50_000_000
+
+
+@pytest.mark.parametrize('word', [8, -1])
+def test_cpu_reference_preserves_fingerprinted_words(small_spec, monkeypatch, word):
+  from jetlink.queues import PolicyQueues
+  push = PolicyQueues.step_into
+  calls = 0
+
+  def damage(queue, image, packed, feeds):
+    if calls == 148:
+      packed.view(np.uint32)[word] ^= 1
+    push(queue, image, packed, feeds)
+
+  def run(feeds):
+    nonlocal calls
+    calls += 1
+    return _zero(feeds)
+
+  monkeypatch.setattr(PolicyQueues, 'step_into', damage)
+  with pytest.raises(ValueError, match='read-only'):
+    bench._capture(small_spec, 149, run)
+  assert calls == 148
 
 
 @pytest.mark.parametrize('staged', [False, True])

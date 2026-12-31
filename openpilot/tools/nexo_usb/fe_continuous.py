@@ -153,17 +153,25 @@ def _stimulus_hash(image, packed):
   return h.digest()
 
 
+def _feedback(spec):
+  # Only this driver writes controls and feedback. Neither the reference
+  # queue nor a view held across the slot wait may change a hashed word.
+  import numpy as np
+  state = np.zeros(spec.packed_nelem, np.float32)
+  return state, np.asarray(memoryview(state).toreadonly())
+
+
 def _records(spec, frames, run):
   """Advance only the original UINT8 queues. Store two digests and one complete FP16 output per frame."""
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import validate_outputs
   _contract(spec, frames)
   source, inputs = fe.recurrent_buffers(spec, original=True)
-  state = np.zeros(spec.packed_nelem, np.float32)
+  state, packed = _feedback(spec)
   for image, controls in _stimuli(spec, frames):
     state[:12] = controls
-    raw = _stimulus_hash(image, state)
-    source.step_into(image, state, inputs)
+    raw = _stimulus_hash(image, packed)
+    source.step_into(image, packed, inputs)
     del image
     normalized = bytes.fromhex(fe._input_hash(inputs, original=True))
     expected = run(fe._readonly_feeds(inputs))
@@ -298,7 +306,6 @@ def paced_continuous(spec, reference, run, *, plan_sha256, deadline_ns, sleep=ti
   Reuse the pinned runner's sentinel uploads and six input readbacks. No device
   launcher or approval here. This history cannot replace the 61-reset control.
   """
-  import numpy as np
   from openpilot.tools.jetson import engine_experiments, fe_study
   frames = fe.PACED_FRAMES
   _contract(spec, frames)
@@ -316,14 +323,14 @@ def paced_continuous(spec, reference, run, *, plan_sha256, deadline_ns, sleep=ti
   def uninterrupted(step):
     # _capture owns the original queue and saved output history. Never
     # inject those predictions into this candidate's packed feedback.
-    state = np.zeros(spec.packed_nelem, np.float32)
+    state, packed = _feedback(spec)
     for index in range(frames):
       image, controls = next(stimuli)
       state[:12] = controls
       saved = reference.rows[index]
-      if _stimulus_hash(image, state) != saved[:32]:
+      if _stimulus_hash(image, packed) != saved[:32]:
         raise ValueError(f'FE stimulus changed at frame {index + 1}')
-      output = step(None, saved[32:64].hex(), saved[64:], stimulus=(image, state, index == 0))
+      output = step(None, saved[32:64].hex(), saved[64:], stimulus=(image, packed, index == 0))
       del image
       state[12:] = output[0, spec.output_slices['hidden_state']]
 

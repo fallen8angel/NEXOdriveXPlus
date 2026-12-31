@@ -1,5 +1,6 @@
 """Frame-delimited Jetson libx264 output. Only Annex B pictures go to USB."""
 from collections import deque
+from contextlib import contextmanager
 from functools import lru_cache
 from io import BufferedReader
 import os
@@ -323,6 +324,57 @@ def record_encoder_expiry(timing):
     HUD_TRACE.encoded(expired=True, **event)
 
 
+def _binary_id(path):
+  stat = os.stat(path)
+  return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+_opening = threading.local()
+
+
+@contextmanager
+def prepare_muxer(timing):
+  """Overlap Carrot's read-only muxer listing with the first hidden window."""
+  import sys
+  _opening.avi = None
+  if timing.get('native_panel_heap') is not True or os.environ.get('NEXO_PANEL_OWNER') != '1':
+    yield
+    return
+  module = sys.modules.get('cluster_h264_pipeline')
+  base = getattr(module, 'H264UsbPipeline', None)
+  probe = getattr(base, '_available_ffmpeg_muxers', None)
+  path = '/usr/bin/ffmpeg'
+  if not callable(probe) or not os.access(path, os.X_OK):
+    yield
+    return
+  result = []
+
+  def read():
+    try:
+      before = _binary_id(path)
+      # This upstream method uses only its path argument and a five-second
+      # subprocess timeout. No display, stream or encoder is constructed.
+      # Upstream also returns an empty set on process errors. Never
+      # treat an unsuccessful speculative probe as definitive.
+      if 'avi' in probe(None, path) and before == _binary_id(path):
+        result.append((before, probe))
+    except Exception:
+      pass  # Leave unsupported versions to the synchronous check.
+
+  try:
+    worker = threading.Thread(target=read, name='hud-muxers', daemon=True)
+    worker.start()
+  except (RuntimeError, MemoryError):
+    yield
+    return
+  try:
+    yield
+  finally:
+    worker.join()
+  if result:
+    _opening.avi = timing, *result[0]
+
+
 def pipeline_class(original, timing):
   class Pipeline(original):
     def __init__(self, *args, **kwargs):
@@ -342,7 +394,35 @@ def pipeline_class(original, timing):
       self._trim_worker = None
       self._flush_brightness = getattr(getattr(self, 'usb_display', None), 'flush_hud_brightness', None)
 
+    def start(self):
+      result = super().start()
+      if self._native_yuv and self._layout is None:
+        # Prime only the private FFmpeg FIFO before taking the first vehicle
+        # snapshot. Its first IDR is retained locally, never sent to USB.
+        # A different rotation or mirror still requires a matching primer.
+        try:
+          layout = (self.width, self.height, True, False)
+          neutral = waiting_frame(*layout, offline=False)
+          with self._hud_lock:
+            self._hud_frames.append({'prime': True})
+          super().submit_rgba(neutral, self.width, self.height)
+          self._layout = layout
+          # Do not let the first render targets pin the temporary RGBA
+          # and YUV allocations. The FIFO owns the encoded fallback.
+          del neutral
+          waiting_frame.cache_clear()
+          _release_waiting_heap()
+        except BaseException:
+          self.close()
+          raise
+      return result
+
     def _resolve_ffmpeg_output_muxer(self, ffmpeg):
+      cached, _opening.avi = getattr(_opening, 'avi', None), None
+      if cached and cached[0] is timing and ffmpeg == '/usr/bin/ffmpeg' and self._starting_ffmpeg:
+        _, identity, probe = cached
+        if getattr(self._available_ffmpeg_muxers, '__func__', None) is probe and _binary_id(ffmpeg) == identity:
+          return 'avi'
       if 'avi' not in self._available_ffmpeg_muxers(ffmpeg):
         raise RuntimeError('Jetson HUD requires the FFmpeg AVI muxer')
       return 'avi'

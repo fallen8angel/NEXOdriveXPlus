@@ -744,3 +744,35 @@ def test_strip_cache_bounds_only_idle_native_renderer(monkeypatch, case):
   cache[64] = object()
   assert len(cache) == 64 and cache.get(0) is active and 1 not in cache
   assert not original and list(cache)[-2:] == [0, 64]
+
+
+@pytest.mark.parametrize('case', ['native', 'no_raw', 'override', 'moved', 'short'])
+def test_fe_panel_strip_points_survive_until_native_draw(monkeypatch, case):
+  events = []
+  points = object()
+  class Renderer:
+    def _draw_quad(self):
+      pass
+
+    def _draw_strip(self, mesh):
+      events.append('original')
+
+    def _triangle_strip_points_for(self, mesh, n):
+      events.append(('pack', n))
+      return points, n * 2
+
+  renderer = Renderer()
+  if case == 'override':
+    renderer._draw_strip = lambda mesh: events.append('override')
+  mesh = NS(left=[1, 2, 3], right=[4] if case == 'short' else [4, 5], color=9, x_offset_m=.25 if case == 'moved' else 0.)
+  monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl_color', lambda value: value + 1)
+  def raw(*args):
+    events.append(args)
+  hud._install_panel_strips(renderer, NS(rl=NS(DrawTriangleStrip3D=None if case == 'no_raw' else raw)), Renderer._draw_quad)
+  renderer._draw_strip(mesh)
+  if case == 'native':
+    assert events == [('pack', 2), (points, 4, 10)]
+  elif case == 'short':
+    assert not events
+  else:
+    assert events == ['override' if case == 'override' else 'original']

@@ -1000,9 +1000,33 @@ def _install_quad_buffer(renderer, rl):
           self.popitem(last=False)
 
     renderer._triangle_strip_point_cache = PanelStrips()
+    _install_panel_strips(renderer, rl, draw)
 
   renderer._draw_quad = quad
   _install_label_buffer(renderer, rl, draw)
+
+
+def _install_panel_strips(renderer, rl, draw):
+  # Carrot already packs the points in a CFFI Vector3 array. Use it
+  # directly for unshifted FE strips, without recasting the same pointer.
+  import weakref
+  method = getattr(type(renderer), '_draw_strip', None)
+  submit = getattr(rl.rl, 'DrawTriangleStrip3D', None)
+  if (not callable(submit) or '_draw_strip' in vars(renderer)
+      or getattr(method, '__globals__', None) is not draw.__globals__ or method.__code__.co_filename != draw.__code__.co_filename):
+    return
+  owner, tint = weakref.ref(renderer), draw.__globals__['rl_color']
+
+  def strip(mesh):
+    obj = owner()
+    if mesh.x_offset_m != 0.:
+      return method(obj, mesh)
+    n = min(len(mesh.left), len(mesh.right))
+    if n >= 2:
+      points, count = obj._triangle_strip_points_for(mesh, n)
+      submit(points, count, tint(mesh.color))
+
+  renderer._draw_strip = strip
 
 
 def _install_label_buffer(renderer, rl, draw):
@@ -1197,7 +1221,9 @@ def trim_after_assets(open_renderer, rl=None):
           _defer_follow_icon(renderer)
         except (AttributeError, ImportError, OSError, TypeError):
           pass  # A different renderer keeps the original eager loader.
-      result = _open_hidden(open_renderer, renderer, rl, kwargs)
+      from openpilot.tools.jetson.hud_encoder import prepare_muxer
+      with prepare_muxer(RENDER_TIMING):
+        result = _open_hidden(open_renderer, renderer, rl, kwargs)
     else:
       result = open_renderer(renderer, *args, **kwargs)
     if not measured:

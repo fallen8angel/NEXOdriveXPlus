@@ -355,7 +355,7 @@ def defer_latin(renderer, rl):
     rl.rl.UnloadImage(old[0])
 
 
-def _prepare_masks(renderer, font, text, rl):
+def _prepare_masks(renderer, font, text, rl, *, temporary=None):
   if font is not None and font is getattr(renderer, '_fe_latin', None):
     try:
       for char in text:
@@ -374,10 +374,14 @@ def _prepare_masks(renderer, font, text, rl):
         try:
           rl.ffi.memmove(data, raw, len(raw))
           image.data = data
+          if temporary is not None:
+            temporary.append(image)
         except BaseException:
+          image.data = rl.ffi.NULL
           rl.rl.MemFree(data)
           raise
-        del renderer._fe_packed_latin[index]
+        if temporary is None:
+          del renderer._fe_packed_latin[index]
     except (MemoryError, BufferError, AttributeError, OSError, TypeError, ValueError, OverflowError, zlib.error):
       return False
   if font is not None and font is getattr(renderer, '_fe_hangul', None):
@@ -439,11 +443,21 @@ def defer_hangul(module, rl):
     return
 
   def stroked(renderer, pending):
+    # Stroked textures are built only on cache misses. Unpack Latin masks
+    # for this draw, retaining their lossless copy for a later miss. World
+    # labels still keep hot images, as that hook runs even on cache hits.
+    owned = pending.font is not None and pending.font is getattr(renderer, '_fe_latin', None)
+    temporary = [] if owned and os.environ.get('NEXO_PANEL_OWNER') == '1' else None
     try:
-      if _prepare_masks(renderer, pending.font, pending.text, rl):
+      if _prepare_masks(renderer, pending.font, pending.text, rl, temporary=temporary):
         return stroke(renderer, pending)
       return None
     finally:
+      if temporary:
+        for image in temporary:
+          data = image.data
+          image.data = rl.ffi.NULL
+          rl.rl.MemFree(data)
       _trim_masks(renderer, rl)
 
   def world(renderer, text, size, color):

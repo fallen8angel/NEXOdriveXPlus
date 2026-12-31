@@ -499,6 +499,91 @@ def bulk_worker_source():
   return source
 
 
+@pytest.mark.parametrize('fault', ['ok', 'expired_rx', 'lost_panel', 'expired_tag', 'lost_tag', 'expired_receipt', 'late_receipt', 'lost_receipt'])
+def test_bulk_host_shared_budget_and_hud_guard(bulk_worker_source, fault):
+  worker = {}
+  exec(bulk_worker_source, worker)
+  now, launched, sent = [0], [], []
+  stop = False
+  budget = bench.OUTAGE_MS * 1_000_000
+  key = bytes(32)
+  image = bytes(bench.IMAGE_SIZE)
+  expected = [np.zeros(2576, np.float16) for _ in range(2)]
+
+  def receive(stream, secret, kind, seq, limit, *, timeout):
+    nonlocal stop
+    now[0] += 1
+    if seq == 4:
+      if fault == 'expired_receipt':
+        now[0] += budget
+      return hashlib.sha256(bytes(5152*2)).digest()
+    if seq == 2:
+      if fault == 'expired_rx':
+        now[0] += budget
+      stop = fault == 'lost_panel'
+    controls = np.zeros(524, np.float32) if seq == 1 else bench.usb_controls(seq-2, np.zeros(512, np.float32))
+    return image+bench.bridge_state(controls)
+
+  def check():
+    if stop:
+      raise ValueError('HUD stopped')
+
+  def infer(image, controls):
+    launched.append(True)
+    now[0] += 1
+    return expected[0]
+
+  def tag(secret, kind, seq, payload):
+    nonlocal stop
+    if kind == wire.Msg.INFER_RESP:
+      if fault == 'expired_tag' and seq == 2:
+        now[0] += budget
+      if (fault == 'lost_tag' and seq == 2) or (fault == 'lost_receipt' and seq == 4):
+        stop = True
+    return bench.usb_tag(secret, kind, seq, payload)
+
+  def send(kind, seq, parts, timeout):
+    sent.append(seq)
+    if fault == 'late_receipt' and seq == 4:
+      now[0] += budget
+
+  infer.reset = lambda: None
+  panel = SimpleNamespace(check=check, summary=dict)
+  spec = SimpleNamespace(warped_shape=(2, 6, 128, 256), output_slices={'hidden_state': slice(1064, 1576)})
+  records = {}
+  clock = SimpleNamespace(perf_counter_ns=lambda: now[0], monotonic_ns=lambda: now[0])
+  worker.update(time=clock, PANEL_WARMUPS=1, usb_count=lambda _: 1, usb_receive=receive, usb_tag=tag,
+                reset_warm_session=lambda *a: None, observe_cpu=lambda run, _: run,
+                HudWindow=lambda: SimpleNamespace(observe=lambda: None, result=dict))
+  control = SimpleNamespace(links=[SimpleNamespace(send=lambda *a, **k: None)])
+  def run():
+    worker['bulk_serve'](control, key, spec, infer, [image]*2, expected, None, None, [], panel, ExitStack(), records,
+                         SimpleNamespace(send=send, interface=3))
+  if fault == 'ok':
+    run()
+    assert 'native_tuned' in records and sent == [1, 2, 3, 4]
+  else:
+    with pytest.raises(ValueError, match='deadline|HUD stopped'):
+      run()
+    assert not records
+    if fault.endswith('_receipt'):
+      assert len(launched) == 3 and sent == ([1, 2, 3, 4] if fault == 'late_receipt' else [1, 2, 3])
+    else:
+      assert len(launched) == (2 if fault.endswith('_tag') else 1) and sent == [1]
+
+
+def test_raw_tag_does_not_concatenate_full_payload():
+  import hmac
+  import struct
+  class Payload(bytes):
+    def __radd__(self, prefix):
+      pytest.fail('second full image allocation')
+  key = bytes(range(32))
+  payload = Payload(bench.RAW_SIZE)
+  expected = hmac.digest(key, struct.pack('<II', 2, 498)+bytes(payload), 'sha256')
+  assert bench.usb_tag(key, 2, 498, payload) == expected
+
+
 @pytest.mark.parametrize('delay_frame', [None, 0, 3, 'overlap', 'both'])
 def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_frame, bulk_worker_source):
   for flag in ('HOME_HUD', 'JETLINK_RENDERER'):

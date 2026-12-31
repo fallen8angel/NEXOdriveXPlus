@@ -139,6 +139,7 @@ def proof():
   cpu.update(jetlink_frames=140, jetlink_resets=1)
   return dict(state='passed', model_sha256=cli.MODEL, trt_version='10.3.0', current_trial=study.fe_gelu.TRIAL,
               builder_available_bytes=[3 << 30] * 3,
+              runtime_checkpoints=dict.fromkeys(('trt', 'jetlink', 'device', 'model', 'trial'), 3 << 30),
               device='Orin-sm87', l4t_release='# R36 (release), REVISION: 4.7, GCID: test',
               production_cache_published=False, driving_activation_performed=False, vehicle_inference_verified=False,
               trials=[row], cpu_replay=cpu, heap={name: dict(mark) for name in ('export', 'reference', 'cpu', 'handoff')})
@@ -535,14 +536,14 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
   assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget'])
+@pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget', 'sidecar_low'])
 def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   stage = []
   observed = []
   now = 3_000_000_000
   def current(*_):
     observed.append(True)
-    return (loss in ('none', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget')
+    return (loss in ('none', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget', 'sidecar_low')
             or (loss == 'after' and len(observed) <= supervisor.WARM_STABLE_SAMPLES + 1))
   def child(*, target, args):
     nonlocal now
@@ -559,6 +560,9 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
       raise study.Blocked('entry')
     proc.pid = 42
     record = {'continuous_budget_lost': True, 'state': 'failed'} if loss == 'history_budget' else proof()
+    if loss == 'sidecar_low':
+      mark = dict(proof()['heap']['export'], available_before_kib=(2 << 20) - 1)
+      record = dict(heap={'export': mark}, state='failed')
     (stage[0]/'result.json').write_text(json.dumps(record))
     (stage[0]/'experiment.plan').write_bytes(b'private')
     return dict(guard_passed=True, minimum_available_bytes=3 << 30)
@@ -583,6 +587,10 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   if loss == 'history_budget':
     report = study.supervise(*args, paced='continuous', sidecar=True)
     assert not report['synthetic_passed'] and report['reason'] == 'GPU_9001_BUDGET'
+  elif loss == 'sidecar_low':
+    report = study.supervise(*args, sidecar=True)
+    assert not report['synthetic_passed'] and report['reason'] == 'RAM_FLOOR'
+    assert report['ort_sidecar_loaded'] is False
   elif loss in ('none', 'cleanup_near'):
     report = study.supervise(*args)
     assert report['watchdog_elapsed_ns'] == (0 if loss == 'none' else 959_999_999_999)

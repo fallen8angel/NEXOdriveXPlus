@@ -1012,6 +1012,30 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
   report = stage / 'result.json'
   store(report, result)
   history = None
+  last_admission = 0
+
+  def guard_runtime(step):
+    # The builder's sampler starts after these imports and CUDA discovery.
+    # A brief low can recover before Jetlink computes its workspace.
+    nonlocal last_admission
+    if selected_trial != fe_gelu.TRIAL:
+      return
+    available = fe_host_memory().get('MemAvailable_bytes')
+    result.setdefault('runtime_checkpoints', {})[step] = available
+    if type(available) is not int or not 2 << 30 <= available <= 16 << 30:
+      raise MemoryError('FE runtime reserve below 2 GiB or unknown at ' + step)
+    now = time.monotonic_ns()
+    if paced:
+      admission = {'fe_deadline_ns': fe_deadline_ns}
+      try:
+        _reserve_paced_slots(admission, now, last_admission)
+      except TimeoutError:
+        result['runtime_remaining_ns'] = admission.get('paced_remaining_ns')
+        raise
+    elif fe_deadline_ns is not None and not last_admission <= now < fe_deadline_ns:
+      raise TimeoutError('FE runtime watchdog expired')
+    last_admission = now
+
   try:
     search = [str(release), str(release / 'carrot-server/third_party/jetlink')]
     sys.path[:0] = search[::-1] if selected_trial == fe_gelu.TRIAL else search
@@ -1029,15 +1053,19 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
         raise MemoryError('FE CPU reserve below 2 GiB or unknown')
       trials = [dict(trial, paced=paced, optimization_level=1, fe_deadline_ns=fe_deadline_ns)]
       store(report, result)
+    guard_runtime('trt')
     import tensorrt as trt
+    guard_runtime('jetlink')
     import platform
     from jetlink.server.backends.trt import build, engine
     from openpilot.tools.jetson.trt_observation import engine_class
     runtime_preflight(json.loads((release / 'NEXO_RUNTIME.json').read_text()), sys.version_info[:2], platform.machine(), trt.__version__)
+    guard_runtime('device')
     result.update(trt_version=trt.__version__, device=build.device_tag(),
                   l4t_release=Path('/etc/nv_tegra_release').read_text()[:240])
     if selected_trial == fe_gelu.TRIAL and not fe_gelu.runtime_matches(result):
       raise ValueError('Unexpected FE CUDA device or L4T release')
+    guard_runtime('model')
     if digest(release / MODEL) != MODEL_SHA:
       raise ValueError('Experimental worker requires the original NEXO model')
     if selected_trial != fe_gelu.TRIAL:
@@ -1055,6 +1083,7 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
           continue
         result['current_trial'] = trial['name']
         store(report, result)
+        guard_runtime('trial')
         row, values = run_trial(trial, stage / trial['name'], samples, builder=build, engine_type=checked, trt=trt,
                                 native_reference=baseline, workspace=workspace, fe_reference=fe_reference, fe_history=history)
         result['trials'].append(row)

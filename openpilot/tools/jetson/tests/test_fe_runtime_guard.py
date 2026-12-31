@@ -84,6 +84,108 @@ def test_wrong_gpu_stops_before_builder(monkeypatch, tmp_path, device, l4t, dip)
     assert result['builder_available_bytes'] == [2 << 30] * 3
 
 
+RUNTIME_STEPS = ('trt', 'jetlink', 'device', 'model', 'trial')
+
+
+@pytest.mark.parametrize(('boundary', 'fault'), [(step, fault) for step in RUNTIME_STEPS for fault in ('low', 'missing', 'late')]
+                         + [('trial', 'exact'), ('device', 'expired')])
+def test_runtime_startup_stops_at_first_bad_boundary(monkeypatch, tmp_path, boundary, fault):
+  import builtins
+  events = []
+  steps = ['trt', 'jetlink', 'device', 'model', 'workspace', 'trial']
+  index = steps.index(boundary)
+  floor, slots = 2 << 30, fe.PACED_FRAMES * fe.PERIOD_NS
+  deadline = 960 * 10**9
+
+  def read():
+    if len(events) == index:
+      if fault == 'missing':
+        return {}
+      if fault == 'low':
+        return {'MemAvailable_bytes': floor - 1}
+    return {'MemAvailable_bytes': floor}
+
+  def compare(source, directory, result, **settings):
+    sample = proof()
+    result.update(cpu_replay=sample['cpu_replay'], heap=sample['heap'])
+    return {'name': fe.TRIAL}, (None, object())
+
+  def run(*a, **kw):
+    events.append('trial')
+    build.available_bytes()
+    build.available_bytes()
+    return {'state': 'fe_replay_passed'}, None
+
+  def workspace():
+    build.available_bytes()
+    events.append('workspace')
+    return 256 << 20
+
+  # Imports are in-process stubs. Observe first access without initializing CUDA.
+  original = builtins.__import__
+  def watch(name, *args, **kwargs):
+    if name in ('tensorrt', 'jetlink.server.backends.trt'):
+      events.append('trt' if name == 'tensorrt' else 'jetlink')
+    return original(name, *args, **kwargs)
+
+  build = SimpleNamespace(device_tag=lambda: events.append('device') or 'Orin-sm87',
+                          workspace_bytes=workspace, available_bytes=lambda: floor)
+  (tmp_path/'NEXO_RUNTIME.json').write_text('{}')
+  read_text = Path.read_text
+  monkeypatch.setattr(Path, 'read_text', lambda p: RELEASE if str(p) == '/etc/nv_tegra_release' else read_text(p))
+  monkeypatch.setattr(fe, 'isolated_comparison', compare)
+  monkeypatch.setattr(experiments, 'run_trial', run)
+  monkeypatch.setattr(experiments, 'fe_host_memory', read)
+  monkeypatch.setattr(trt_observation, 'engine_class', lambda *a, **kw: object)
+  monkeypatch.setattr(os, 'getsid', lambda _: os.getpid())
+  monkeypatch.setattr(sys, 'path', sys.path.copy())
+  monkeypatch.setattr(prepare_engine, 'runtime_preflight', lambda *a: None)
+  monkeypatch.setattr(prepare_engine, 'digest', lambda _: events.append('model') or fe_study.MODEL_SHA)
+  monkeypatch.setitem(sys.modules, 'tensorrt', SimpleNamespace(__version__='10.3.0'))
+  monkeypatch.setitem(sys.modules, 'jetlink.server.backends.trt', SimpleNamespace(build=build, engine=object()))
+
+  def clock():
+    if fault == 'expired' and len(events) >= index:
+      return deadline
+    return deadline - slots + int(fault == 'late' and len(events) >= index)
+
+  monkeypatch.setattr(experiments, 'time', SimpleNamespace(monotonic_ns=clock))
+  with monkeypatch.context() as imports:
+    imports.setattr(builtins, '__import__', watch)
+    experiments.worker(tmp_path, tmp_path, tmp_path, selected_trial=fe.TRIAL, paced=fault != 'expired', fe_deadline_ns=deadline)
+  result = json.loads((tmp_path/'result.json').read_text())
+  assert events == (steps if fault == 'exact' else steps[:index])
+  if fault == 'exact':
+    assert result['state'] == 'passed'
+    assert result['runtime_checkpoints'] == dict.fromkeys(RUNTIME_STEPS, floor)
+  else:
+    assert not result['trials'] and result['state'] == 'failed'
+    if fault == 'expired':
+      assert result['error'].startswith('TimeoutError:')
+      return
+    report = fe_study.verdict(result, paced=True)
+    assert report['reason'] == ('GPU_9001_BUDGET' if fault == 'late' else 'RAM_FLOOR')
+    if fault == 'late':
+      assert report['paced_remaining_ns'] == slots - 1
+    if fault == 'low':
+      assert report['sampled_build_min_mib'] == 2047
+
+
+@pytest.mark.parametrize('step', RUNTIME_STEPS)
+@pytest.mark.parametrize('value', [None, True, (2 << 30) - 1, 2 << 30])
+def test_runtime_dip_not_hidden_by_later_build_samples(step, value):
+  result = proof()
+  if value is None:
+    del result['runtime_checkpoints'][step]
+  else:
+    result['runtime_checkpoints'][step] = value
+  checked = fe_study.verdict(result)
+  if value == 2 << 30:
+    assert checked['synthetic_passed'] and checked['build_min_mib'] == 2048
+  else:
+    assert not checked['synthetic_passed'] and not checked['gpu_bit_exact'] and checked['reason'] == 'RAM_FLOOR'
+
+
 @pytest.mark.parametrize('line', ['MemTotal: 8388608 kB\nMemAvailable: 2097152 kB\nMemAvailable: 1 kB',
                                   'MemAvailable: 2097152 kB\nMemTotal: 2097151 kB', 'MemAvailable: 2097152 kB',
                                   'MemTotal: 8388608 kB\nMemAvailable: 2097152 bytes',

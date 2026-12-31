@@ -194,10 +194,15 @@ def verdict(result, *, paced=False):
   # These independent reads can catch a shortfall before the periodic worker sampler starts.
   reads = result.get('builder_available_bytes')
   builder_samples = [v for v in reads if type(v) is int and 0 < v <= 16 << 30] if isinstance(reads, list) else []
-  if not isinstance(reads, list) or len(reads) != 3 or len(builder_samples) != 3:
+  startup = result.get('runtime_checkpoints')
+  required = {'trt', 'jetlink', 'device', 'model', 'trial'}
+  startup_samples = ([v for k, v in startup.items() if k in required and type(v) is int and 0 <= v <= 16 << 30]
+                     if isinstance(startup, dict) else [])
+  if ('runtime_remaining_ns' in result or not isinstance(reads, list) or len(reads) != 3 or len(builder_samples) != 3
+      or not isinstance(startup, dict) or set(startup) != required or len(startup_samples) != len(required)):
     low = None
   elif low is not None:
-    low = min(low, *builder_samples)
+    low = min(low, *builder_samples, *startup_samples)
   load_low = fe_load_minimum(row)
   final = row.get('memory_after')
   remaining = final.get('MemAvailable_bytes') if isinstance(final, dict) else None
@@ -293,9 +298,9 @@ def verdict(result, *, paced=False):
                                        if type(stats.get(k)) is int and 0 <= stats[k] <= 16 << 30}
   if low is not None:
     answer['build_min_mib'] = low >> 20
-  elif isinstance(stats, dict) or builder_samples:
+  elif isinstance(stats, dict) or builder_samples or startup_samples:
     # A stopped build may only have sampler data and the checkpoint that stopped it.
-    partial = [v >> 20 for v in builder_samples] + list(answer.get('build_checkpoints_mib', {}).values())
+    partial = [v >> 20 for v in (*builder_samples, *startup_samples)] + list(answer.get('build_checkpoints_mib', {}).values())
     stats = stats if isinstance(stats, dict) else {}
     # Keep the four public milestones unchanged. Preserve a brief low
     # during serialization even when the builder never returns a plan.
@@ -345,10 +350,11 @@ def verdict(result, *, paced=False):
     return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if paced:
     record = row.get('paced')
-    budget = row.get('paced_remaining_ns')
+    budget = row.get('paced_remaining_ns') if row else result.get('runtime_remaining_ns')
     if type(budget) is int and 0 <= budget <= WATCHDOG_S * 10**9:
       answer['paced_remaining_ns'] = budget
     if ('cleanup_error' not in row and ((continuous and result.get('continuous_budget_lost') is True)
+                                       or 'runtime_remaining_ns' in result
                                        or row.get('failed_phase') == 'fe_paced_budget'
                                        or (checked and answer.get('paced_remaining_ns', 0) < fe.PACED_FRAMES * fe.PERIOD_NS))):
       return dict(answer, synthetic_passed=False, reason='GPU_9001_BUDGET')
@@ -401,7 +407,8 @@ def verdict(result, *, paced=False):
     low_observed = any(answer.get(key, 2048) < 2048 for key in ('build_min_mib', 'sampled_build_min_mib', 'load_min_mib',
                                                                'sampled_load_min_mib', 'postload_ram_mib', 'final_ram_mib',
                                                                'inference_min_mib', 'sampled_inference_min_mib'))
-    if isinstance(reads, list) and len(reads) != len(builder_samples):
+    if ((isinstance(reads, list) and len(reads) != len(builder_samples))
+        or (isinstance(startup, dict) and len(startup) != len(startup_samples))):
       low_observed = True
     cpu_dip = any(not fe_heap_reserved(memory[k]) for k in ('export', 'reference', 'cpu') if k in memory)
     answer['reason'] = ('ENGINE_CLEANUP' if 'cleanup_error' in row else 'RAM_FLOOR' if cpu_dip else
@@ -592,7 +599,7 @@ def supervise(root, release, config, cache, lock, supervisor, report=None, *, pa
       cpu = record.get('cpu_replay')
       result['ort_sidecar_loaded'] = (record.get('ort_sidecar_loaded') is True and fe_gelu.accepted(cpu)
                                       and cpu['reference'].get('version') == fe_ort.VERSION)
-      if not result['ort_sidecar_loaded'] and 'cpu_replay' not in record and result.get('reason') != 'GPU_9001_BUDGET':
+      if not result['ort_sidecar_loaded'] and 'cpu_replay' not in record and result.get('reason') not in ('GPU_9001_BUDGET', 'RAM_FLOOR'):
         result['reason'] = 'ORT_OR_CPU_PREPARATION'
       require(not result['synthetic_passed'] or result['ort_sidecar_loaded'], 'ORT_LOAD_UNVERIFIED')
     result.update(min_ram_mib=stats['minimum_available_bytes'] >> 20, memory_samples=entry['samples'],

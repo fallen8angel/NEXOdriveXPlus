@@ -49,9 +49,14 @@ def test_warning_limits_temporary_rgba_copy(monkeypatch):
   assert max(sizes) <= 464 * 32 * 4
 
 
-def test_vehicle_releases_expanded_pixels_with_fallback_still_available(monkeypatch):
+@pytest.mark.parametrize('early', [False, True])
+def test_vehicle_releases_expanded_pixels_with_fallback_still_available(monkeypatch, early):
   class Encoder:
     chunk_size = 32
+    width, height = (462, 1920) if early else (80, 320)
+
+    def start(self):
+      self._native_yuv = early
 
     def check_error(self):
       pass
@@ -76,16 +81,20 @@ def test_vehicle_releases_expanded_pixels_with_fallback_still_available(monkeypa
   monkeypatch.setattr(encoder, 'time', SimpleNamespace(monotonic=lambda: 10.))
   monkeypatch.setattr(encoder, 'HUD_TRACE', SimpleNamespace(encoded=lambda **kwargs: None))
   pipeline = encoder.pipeline_class(Encoder, timing)()
-  pipeline.submit_rgba(b'first', 80, 320)
-  assert encoder.waiting_frame.cache_info().currsize == 1
+  pipeline.start()
+  pipeline.submit_rgba(b'first', pipeline.width, pipeline.height)
+  assert encoder.waiting_frame.cache_info().currsize == int(not early)
+  # The reader can deliver the primer only after the first live submission.
+  assert pipeline._safe_idr is None and len(pipeline._hud_frames) == 2
   pipeline._hud_access_unit(b'neutral')
+  assert not sent
   pipeline._hud_access_unit(b'expired')
-  pipeline.submit_rgba(b'next', 80, 320)
+  pipeline.submit_rgba(b'next', pipeline.width, pipeline.height)
   assert encoder.waiting_frame.cache_info().currsize == 0
   pipeline._hud_access_unit(b'also expired')
   assert sent == [b'neutral', b'neutral']
   monkeypatch.setattr(ImageFont, 'truetype', lambda *a, **kw: pytest.fail('unexpected font reload'))
-  assert len(encoder.waiting_frame(80, 320, True, False, offline=False)) == 80 * 320 * 4
+  assert len(encoder.waiting_frame(pipeline.width, pipeline.height, True, False, offline=False)) == pipeline.width * pipeline.height * 4
 
 
 def test_trim_released_pixels_is_bounded_and_off_the_frame_path(monkeypatch):
@@ -860,3 +869,136 @@ def test_warning_switch_releases_previous_expansion_only(monkeypatch, width, mir
   assert encoder.waiting_frame(width, 1920, True, mirror, offline=True) is other
   assert encoder.waiting_frame(width, 1920, True, mirror, offline=False) == first
   assert encoder._waiting_rows.cache_info().misses == 2
+
+
+@pytest.mark.parametrize('case', ['ready', 'unsupported', 'empty', 'partial', 'replaced', 'different', 'session', 'failure', 'open_error',
+                                  'no_owner', 'not_native', 'other_binary', 'probe_changed', 'thread_error'])
+def test_muxer_listing_only_reused_for_same_hidden_startup(monkeypatch, case):
+  import sys
+  import threading
+  path = '/usr/bin/ffmpeg'
+  timing = dict(native_panel_heap=case != 'not_native')
+  reads, ids = [], []
+  started, release = threading.Event(), threading.Event()
+
+  class Base:
+    def _available_ffmpeg_muxers(self, exe):
+      reads.append((self is None, exe))
+      if self is None:
+        started.set()
+        release.wait(3)
+        if case == 'failure':
+          raise ValueError
+        if case == 'empty':
+          return set()  # Carrot catches argv failures and subprocess timeouts.
+        if case == 'partial':
+          return {'mp4'}
+      return {'mp4'} if case == 'unsupported' else {'avi'}
+
+  def identity(exe):
+    assert exe == path
+    ids.append(exe)
+    return len(ids) >= (2 if case == 'replaced' else 3 if case == 'different' else 4)
+
+  def fail():
+    raise RuntimeError('cannot start worker')
+
+  monkeypatch.setitem(sys.modules, 'cluster_h264_pipeline', SimpleNamespace(H264UsbPipeline=Base))
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '0' if case == 'no_owner' else '1')
+  monkeypatch.setattr(encoder, '_binary_id', identity)
+  monkeypatch.setattr(encoder.os, 'access', lambda *_: True)
+  if case == 'thread_error':
+    monkeypatch.setattr(threading.Thread, 'start', lambda self: fail())
+  overlap = case not in ('no_owner', 'not_native', 'thread_error')
+  try:
+    with encoder.prepare_muxer(timing):
+      if overlap:
+        assert started.wait(2) and not release.is_set()
+      release.set()
+      if case == 'open_error':
+        raise LookupError
+  except LookupError:
+    assert case == 'open_error'
+  assert bool(reads) == overlap
+  pipe = encoder.pipeline_class(Base, dict(timing) if case == 'session' else timing)()
+  pipe._starting_ffmpeg = True
+  if case == 'probe_changed':
+    pipe._available_ffmpeg_muxers = lambda exe: Base._available_ffmpeg_muxers(pipe, exe)
+  if case == 'unsupported':
+    with pytest.raises(RuntimeError, match='AVI'):
+      pipe._resolve_ffmpeg_output_muxer(path)
+  else:
+    exe = 'alternate' if case == 'other_binary' else path
+    assert pipe._resolve_ffmpeg_output_muxer(exe) == 'avi'
+  assert len(reads) == int(overlap) + int(case != 'ready')
+  if case == 'unsupported':
+    with pytest.raises(RuntimeError, match='AVI'):
+      pipe._resolve_ffmpeg_output_muxer(path)
+  else:
+    assert pipe._resolve_ffmpeg_output_muxer(path) == 'avi'
+  assert reads[-1] == (False, path)
+  assert timing == dict(native_panel_heap=case != 'not_native')
+
+
+@pytest.mark.parametrize('case', ['vehicle', 'mirror', 'offline', 'write_failure', 'legacy'])
+def test_native_start_prepares_private_idr_before_first_vehicle_lease(monkeypatch, case):
+  from functools import lru_cache
+  writes, closed = [], []
+  clock = [0.]
+  @lru_cache(maxsize=2)
+  def pixels(w, h, portrait, flip, offline=False):
+    return b'offline' if offline else b'mirror' if flip else b'neutral'
+  monkeypatch.setattr(encoder, 'waiting_frame', pixels)
+  monkeypatch.setattr(encoder, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.delenv('NEXO_PANEL_OWNER', raising=False)
+
+  class Base:
+    width, height = 462, 1920
+    def start(self):
+      self._native_yuv = case != 'legacy'
+
+    def close(self):
+      closed.append(True)
+
+    def check_error(self):
+      pass
+
+    def submit_rgba(self, data, width, height):
+      writes.append(data)
+      if case == 'write_failure':
+        raise BrokenPipeError
+      if self._hud_frames[0].get('prime'):
+        clock[0] += .27
+        self._hud_access_unit(data)
+      else:
+        clock[0] += .06
+
+  timing = dict(portrait_upload=True, flip_x=case == 'mirror')
+  pipe = encoder.pipeline_class(Base, timing)()
+  if case == 'write_failure':
+    with pytest.raises(BrokenPipeError):
+      pipe.start()
+    assert closed == [True] and pipe._layout is None
+    return
+  pipe.start()
+  if case == 'legacy':
+    assert not writes and pipe._safe_idr is None
+    return
+  assert writes == [b'neutral'] and pipe._safe_idr == b'neutral' and not pipe._hud_frames
+  assert pixels.cache_info().currsize == 0
+  sampled = clock[0]
+  clock[0] += .23
+  if case == 'offline':
+    timing.update(display_mode='waiting_data', input_gap={'reason': 'tcp_interrupted'}, capture_mono=clock[0])
+    pipe.submit_rgba(b'offline', 462, 1920)
+    assert writes[-1] == b'offline' and pipe._safe_idr == b'neutral'
+  else:
+    timing.update(display_mode='vehicle', capture_mono=clock[0], frame_expires_mono=sampled+.5)
+    pipe.submit_rgba(b'live', 462, 1920)
+    assert pipe._hud_frames[0]['frame_expires_mono'] == sampled+.5
+    if case == 'mirror':
+      assert writes == [b'neutral', b'mirror', b'live'] and pipe._safe_idr == b'mirror'
+      assert clock[0] > sampled+.5
+    else:
+      assert writes == [b'neutral', b'live'] and clock[0] < sampled+.5
+  assert len(pipe._hud_frames) == 1

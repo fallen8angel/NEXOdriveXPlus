@@ -3344,7 +3344,10 @@ RAW_SIZE = IMAGE_SIZE + 2096
 def usb_tag(secret, kind, seq, payload):
   import hmac
   import struct
-  return hmac.digest(secret, struct.pack('<II', kind, seq) + payload, 'sha256')
+  # Keep the JLNK tag domain intact without allocating another full raw image.
+  signer = hmac.new(secret, struct.pack('<II', kind, seq), 'sha256')
+  signer.update(payload)
+  return signer.digest()
 
 
 class PairedUSB:
@@ -7049,14 +7052,9 @@ def bulk_ffs(reader, writer):
     writev_ns = 0
 
     def send_tagged(self, secret, kind, seq, payload, timeout):
-      # Feed the existing JLNK tag domain in two parts. Do not duplicate the full image.
-      import hmac
-      import struct
       started = time.perf_counter_ns()
       until = self.frame_until if self.frame_until is not None else started + int(timeout*1e9)
-      signer = hmac.new(secret, struct.pack('<II', kind, seq), 'sha256')
-      signer.update(payload)
-      tag = signer.digest()
+      tag = usb_tag(secret, kind, seq, payload)
       self.auth_ns = time.perf_counter_ns()-started
       self.writev_ns = 0
       self.send(kind, seq, (tag, payload), timeout=bulk_remaining(until))
@@ -7251,6 +7249,17 @@ def bulk_ready(progress):
       progress['phase'] = 'bulk_host_release'
 
 
+def bulk_reply(stream, secret, seq, payload, until, panel=None):
+  # On the Jetson libusb path, include authentication in the same absolute
+  # budget as receive and inference. Never start a stale response write.
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  tag = usb_tag(secret, Msg.INFER_RESP, seq, payload)
+  if panel is not None:
+    panel.check()
+  stream.send(Msg.INFER_RESP, seq, (tag, payload), timeout=bulk_remaining(until))
+  bulk_remaining(until)
+
+
 def bulk_hello_host(control, secret, stream):
   """Claim only the co-resident AI interface. No seed or inference on this domain."""
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
@@ -7259,8 +7268,7 @@ def bulk_hello_host(control, secret, stream):
   domain = secret+b'ffs-test'
   packet = usb_receive(stream, domain, Msg.INFER_REQ, 1, 16319, timeout=bulk_remaining(until))
   require(len(packet) == 16319, 'Short bulk challenge')
-  usb_send(stream, domain, Msg.INFER_RESP, 1, hashlib.sha256(packet).digest(), timeout=bulk_remaining(until))
-  bulk_remaining(until)
+  bulk_reply(stream, domain, 1, hashlib.sha256(packet).digest(), until)
 
 
 def bulk_hello(control, secret, check):
@@ -7313,7 +7321,9 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
   for i in range(-PANEL_WARMUPS, count+1):
     panel.check()
     seq = i + PANEL_WARMUPS + 1
-    raw = usb_receive(stream, secret, Msg.INFER_REQ, seq, RAW_SIZE, timeout=OUTAGE_MS*.001)
+    until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+    raw = usb_receive(stream, secret, Msg.INFER_REQ, seq, RAW_SIZE, timeout=bulk_remaining(until))
+    bulk_remaining(until)
     arrived = time.perf_counter_ns()
     require(len(raw) == RAW_SIZE, 'Invalid bulk length')
     if i < 0:
@@ -7325,18 +7335,21 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
       controls = usb_controls(i, hidden)
       require(raw[IMAGE_SIZE:] == bridge_state(controls), f'Bulk feedback drift at {i}')
       images.update(memoryview(raw)[:IMAGE_SIZE])
+    panel.check()
+    bulk_remaining(until)
     actual = run(np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(spec.warped_shape), controls)
+    del raw
+    encoded = actual.tobytes()
     if i >= 0:
-      require(actual.tobytes() == expected[i].tobytes(), f'Jetson original output drift at frame {i}')
+      require(encoded == expected[i].tobytes(), f'Jetson original output drift at frame {i}')
       hidden = actual[spec.output_slices['hidden_state']]
       outputs.append(actual)
-      results.update(actual.tobytes())
+      results.update(encoded)
     service = time.perf_counter_ns()-arrived
-    reply = bridge_reply(actual, service, 0)
-    until = arrived+OUTAGE_MS*1_000_000
-    usb_send(stream, secret, Msg.INFER_RESP, seq, reply, timeout=bulk_remaining(until))
-    bulk_remaining(until)
+    reply = bridge_reply(actual, service, 0, encoded=encoded)
+    bulk_reply(stream, secret, seq, reply, until, panel)
     if i == -1:
+      del warm
       warm_digest = hashlib.sha256(reply[12:]).hexdigest()
       reset_warm_session(run, session, gpu)
       run = observe_cpu(run, samples)
@@ -7350,9 +7363,10 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
       panel.check()
       if i % 5 == 0:
         hud.observe()
-  require(usb_receive(stream, secret, Msg.INFER_REQ, seq+1, 32, timeout=OUTAGE_MS*.001) == results.digest(),
+  until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+  require(usb_receive(stream, secret, Msg.INFER_REQ, seq+1, 32, timeout=bulk_remaining(until)) == results.digest(),
           'Unconfirmed bulk result stream')
-  usb_send(stream, secret, Msg.INFER_RESP, seq+1, images.digest(), timeout=OUTAGE_MS*.001)
+  bulk_reply(stream, secret, seq+1, images.digest(), until, panel)
   interface = stream.interface
   panel_scope.close()
   records['native_tuned'] = dict(bulk=dict(interface=interface, frames=len(outputs)), service_ms=timing_summary(durations[1:], count=count),
@@ -11490,11 +11504,13 @@ def native_usb_trial(release, progress):
     progress['phase'] = 'wire_' + key
     listener = usb_listener(key) if schedule is None else usb_listener(key, schedule=schedule)
     with ExitStack() as scope:
-      checksum, crc_report = home_receiver_crc() if JETLINK_PANEL and HOME_HUD and key == 'native_tuned' else (None, None)
-      restore = scope.enter_context(usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned', checksum=checksum))
       if JETLINK_PANEL and HOME_BULK:
+        # Dedicated bulk carries authenticated raw images, never NCM strips.
         stream = scope.enter_context(bulk_ready(progress))
-        progress['phase'] = 'wire_' + key
+      else:
+        checksum, crc_report = home_receiver_crc() if JETLINK_PANEL and HOME_HUD and key == 'native_tuned' else (None, None)
+        restore = scope.enter_context(usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned', checksum=checksum))
+      progress['phase'] = 'wire_' + key
       link, secret = scope.enter_context(listener)
       if panel is not None and not isinstance(panel, dict):
         link.panel_clock = panel
@@ -11761,7 +11777,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
         helper += '\ntry:\n  send_ai_fd()\nexcept ValueError:\n  raise SystemExit(71)\nexcept OSError:\n  raise SystemExit(72)\n'
         preamble += 'AI_FD_SOURCE = ' + repr(helper) + '\n'
         functions += (ai_usb_fd,)
-      functions += (bulk_target, bulk_host, bulk_remaining, bulk_hello_host, bulk_serve)
+      functions += (bulk_target, bulk_host, bulk_remaining, bulk_reply, bulk_hello_host, bulk_serve)
     if JETLINK_RENDERER:
       entry = f'import os, sys, time\nfrom pathlib import Path\nHOME_HUD = {HOME_HUD}\n'
       if HOME_HUD:
@@ -11798,7 +11814,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions = tuple(f for f in functions if f not in (split_late, arm_nhwc, late_projections))
     functions += (policy_parts, cuda_policy_graph, prepare_policy, policy_runner) if policy_gpu else (projection_parts, prepare_late, check_projection)
   body = '\n'.join(inspect.getsource(f) for f in functions)
-  if bundle or not stem:
+  if bundle:
     return preamble + body
   # Preserve kernel literals. Exclude only standalone function documentation from the legacy SSH argument.
   lines = (line for line in body.splitlines() if line.strip() and not line.lstrip().startswith('# '))
