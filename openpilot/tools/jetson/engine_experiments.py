@@ -623,14 +623,15 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         if fe_plan_identity(plan.lstat()) != saved_plan:
           raise ValueError('FE plan changed after builder handoff')
 
-      def checked_plan_digest(samples):
-        # The periodic sampler has stopped. A full-plan read still needs
-        # its own input block, including when all CUDA buffers are live.
+      def checked_digest(path, samples=None):
+        # The periodic sampler has stopped. Both the saved engine and the
+        # original ONNX need a read buffer while all CUDA buffers are live.
+        # Revalidate the same private plan across each file read.
         check_trial_room()
         _reserve_fe_load(DIGEST_BLOCK_BYTES, samples)
         check_saved_plan()
         check_trial_room()
-        value = digest(plan)
+        value = digest(path)
         _reserve_fe_load(0, samples)
         check_saved_plan()
         check_trial_room()
@@ -704,7 +705,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       minimum = fe_build_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE build reserve below 2 GiB or unknown')
-      plan_sha256 = checked_plan_digest(low_water)
+      plan_sha256 = checked_digest(plan, low_water)
       if row.get('serialized_plan_sha256') != plan_sha256:
         raise ValueError('Stored bytes differ from serialized FE plan')
     else:
@@ -747,7 +748,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       minimum = fe_load_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE load reserve below 2 GiB or unknown')
-      if checked_plan_digest(load_stats) != row['plan_sha256']:
+      if checked_digest(plan, load_stats) != row['plan_sha256']:
         raise ValueError('FE plan changed during load')
     else:
       engine = engine_type(str(plan))
@@ -885,7 +886,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     if trial['name'] == fe_gelu.TRIAL:
       if 'parser_heap' not in row:
         raise ValueError('Missing guarded FE build evidence')
-      if fe_reference is None or digest(trial['source']) != MODEL_SHA:
+      if fe_reference is None or checked_digest(trial['source']) != MODEL_SHA:
         raise ValueError('Original FE reference missing or changed before GPU replay')
       row.update(state='fe_replay', reference_scope='original FE ONNX CPU, independent synthetic histories')
       stamps['replay'] = time.monotonic_ns()

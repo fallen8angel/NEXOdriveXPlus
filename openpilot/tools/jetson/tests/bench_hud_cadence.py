@@ -20,6 +20,32 @@ def anon_kib(pid):
   return next(int(line.split()[1]) for line in lines if line.startswith('Pss_Anon:'))
 
 
+def picture_sink(timing, sent, packets):
+  """Count the last chunk of each picture, as the FE panel writer does."""
+  digest = None
+
+  def send(chunk, **kwargs):
+    nonlocal digest
+    # Keep the simulated completion timestamp ahead of the diagnostic hash.
+    final = timing['output_final_chunk']
+    if final:
+      sent.append(time.monotonic())
+    if digest is None:
+      digest = hashlib.sha256(chunk)
+    else:
+      digest.update(chunk)
+    if final:
+      packets.append(digest.hexdigest())
+      digest = None
+
+  return send
+
+
+def cadence_passed(result):
+  return (0 <= result['first'] < 500 and not result['over_150_ms']
+          and not result['expired'] and not result['skip'])
+
+
 def replay(directory, *, asynchronous):
   from openpilot.tools.jetson import state
   state.RUNTIME = Path(directory)
@@ -47,12 +73,9 @@ def replay(directory, *, asynchronous):
   blink = cluster.blink_visible
   cluster.blink_visible = lambda *_: blink(index * .1, 0., float('inf'))
 
-  def send(chunk, **kwargs):
-    sent.append(now())
-    packets.append(hashlib.sha256(chunk).hexdigest())
-
-  panel = SimpleNamespace(start_h264_stream=lambda _: 202752, stop_h264_stream=lambda: None, send_h264_chunk=send)
   timing = hud.RENDER_TIMING
+  panel = SimpleNamespace(start_h264_stream=lambda _: 202752, stop_h264_stream=lambda: None,
+                          send_h264_chunk=picture_sink(timing, sent, packets))
   timing.update(portrait_upload=True)
   hud_encoder.HUD_TRACE = SimpleNamespace(encoded=lambda **kw: None, event=lambda *a, **kw: None)
   pipe = hud_encoder.pipeline_class(H264UsbPipeline, timing)(
@@ -60,8 +83,8 @@ def replay(directory, *, asynchronous):
     False, 202752, False, False, '', False, ffmpeg_threads=1)
   timing['native_panel_heap'] = hud_encoder.native_panel_heap()
   started = now()
-  renderer.open(hidden=True)
   try:
+    renderer.open(hidden=True)
     init_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     pipe.start()
     anchor = now()
@@ -108,7 +131,7 @@ def replay(directory, *, asynchronous):
       del capture, raw
       times.append(now())
       marks.append(times)
-      # One packet per picture. The asynchronous producer drains only at the end.
+      # One digest per complete picture. The asynchronous producer drains only at the end.
       if asynchronous and index != 325:
         continue
       until = now() + 3
@@ -143,5 +166,5 @@ if __name__ == '__main__':
   with tempfile.TemporaryDirectory() as tmp:
     result = replay(tmp, asynchronous=args.async_submit)
   print(json.dumps(result))
-  if result['over_150_ms'] or result['expired'] or result['skip']:
+  if not cadence_passed(result):
     raise SystemExit(1)

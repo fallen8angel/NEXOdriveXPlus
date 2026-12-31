@@ -51,6 +51,8 @@ def fe_engine():
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release', 'capture_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'missing_after', 'exit_dip', 'exit_lost', 'export_dtype', 'binding_dtype', 'second_image_oom',
   'digest_skipped', 'finish_skipped', 'finish_repeated',
+  *(f'source_{edge}_{issue}' for edge in ('before', 'after') for issue in ('low', 'missing', 'replaced')),
+  'timeout_source_before', 'timeout_source_after',
   *(f'hash_{stage}_{edge}_{fault}' for stage in ('build', 'postload') for edge in ('before', 'after') for fault in ('low', 'missing')),
   *(f'plan_{stage}_{op}' for stage in ('saved', 'map', 'loaded', 'final') for op in ('linked', 'replaced')),
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
@@ -114,6 +116,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   readback_fault = fault.partition('_readback_')[2] if fault.startswith(('timeout_readback_', 'transient_readback_')) else ''
   stop_at = {'raw': 1, 'graph': 2, 'first': 2, 'sample': 6, 'final': 7, 'replay': 8, 'control': 9, 'repeat': 10}.get(reset_fault or readback_fault)
   replay_fault = (reset_fault or readback_fault) in ('replay', 'control', 'repeat')
+  source_fault = fault.startswith(('source_', 'timeout_source_'))
+  source_hash = []
   resets = launches = 0
   device = np.zeros_like(items['outputs'].host)
 
@@ -228,7 +232,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       np.copyto(host, device)
       return {'outputs': host}
     device.fill(0)
-    if fault == 'dip_benchmark' or fault.startswith(('transient_', 'timeout_')):
+    if source_fault or fault == 'dip_benchmark' or fault.startswith(('transient_', 'timeout_')):
       items['outputs'].host.fill(0)
       return {'outputs': items['outputs'].host}
     if fault.startswith('repeat_'):
@@ -319,16 +323,17 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     if str(path) != '/proc/meminfo':
       return raw(path, *args, **kwargs)
     sample = 'MemTotal: 8388608 kB\nMemAvailable: 2097152 kB'
-    stage = phase[-1]
-    if (stage == 'build' and 'plan_after_write_bytes' in monitor) or (stage == 'postload' and hash_probes.count(stage) < 2):
+    stage = 'source' if source_hash and hash_probes.count('source') < 2 else phase[-1]
+    if stage == 'source' or (stage == 'build' and 'plan_after_write_bytes' in monitor) or (stage == 'postload' and hash_probes.count(stage) < 2):
       # The sampler has exited. A full digest needs its 128 KiB read buffer
       # until the call returns. The live floor applies again immediately after it.
-      edge = 'after' if stage in hash_probes else 'before'
+      edge = source_hash[-1] if stage == 'source' else 'after' if stage in hash_probes else 'before'
       hash_probes.append(stage)
       needed = (floor >> 10) + (128 if edge == 'before' else 0)
-      if fault == f'hash_{stage}_{edge}_missing':
+      label = f'source_{edge}' if stage == 'source' else f'hash_{stage}_{edge}'
+      if fault == f'{label}_missing':
         return ''
-      return sample.replace('2097152', str(needed - int(fault == f'hash_{stage}_{edge}_low')))
+      return sample.replace('2097152', str(needed - int(fault == f'{label}_low')))
     if phase[-1] == 'postload' and not calls and not items['img'].host.any():
       # Before the first upload. The output staging buffers already exist.
       if fault == 'feed_unknown':
@@ -372,7 +377,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   def disturb_plan(stage, path):
     if fault == f'plan_{stage}_linked':
       path.with_suffix('.alias').hardlink_to(path)
-    elif fault == f'plan_{stage}_replaced':
+    elif fault.removeprefix('plan_') == f'{stage}_replaced':
       other = path.with_suffix('.new')
       other.write_bytes(path.read_bytes())
       other.replace(path)
@@ -415,6 +420,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     slots = fe_gelu.PACED_FRAMES * fe_gelu.PERIOD_NS
     trigger = 1 if fault == 'timeout_after_first' else 5
     def clock():
+      if source_fault:
+        return deadline - slots + int(len(source_hash) >= (1 if fault.endswith('before') else 2))
       if readback_fault:
         return deadline - slots + int(launches >= stop_at)
       if reset_fault:
@@ -446,13 +453,31 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     phase.append('loaded')
     return engine
   reference = [object()]
-  if replay_fault:
-    from openpilot.tools.jetson import prepare_engine
+  if replay_fault or source_fault:
+    from openpilot.tools.jetson import onnx_contract, prepare_engine
+    # The last validated copy ends the benchmark. TensorRT is still live
+    # when the original ONNX is hashed just before independent replay.
+    def boundary(edge):
+      source_hash.append(edge)
+      disturb_plan(f'source_{edge}', tmp_path / 'stage' / 'experiment.plan')
+
+    validate = onnx_contract.validate_outputs
+    def checked(values, *args, **kwargs):
+      validate(values, *args, **kwargs)
+      if calls.count('run') == 6 and values['outputs'] is not items['outputs'].host:
+        boundary('before')
+
+    monkeypatch.setattr(onnx_contract, 'validate_outputs', checked)
     # Exercise the three actual guarded calls for one frame. Isolate the
     # worker from the model files and the remaining 147 frames.
     trial['source'] = 'original'
     digest = prepare_engine.digest
-    monkeypatch.setattr(prepare_engine, 'digest', lambda path: trt_diagnostics.MODEL_SHA if path == 'original' else digest(path))
+    def compute(path):
+      if path != 'original':
+        return digest(path)
+      boundary('after')
+      return trt_diagnostics.MODEL_SHA
+    monkeypatch.setattr(prepare_engine, 'digest', compute)
     engine.run_without_graph = run
     inputs = {n: np.zeros_like(b.host) for n, b in engine.inputs.items()}
     reference = [None, None, history(inputs), [('static', bytes(device.nbytes))]]
@@ -518,6 +543,14 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert phase[-1] == 'deserialized' and row['load_checkpoints']['deserialized'] is None
     if fault in ('load_plan', 'load_deserialized', 'load_context'):
       assert phase[-1] == fault[5:] and row['load_checkpoints'][phase[-1]] == floor - 1024
+  elif source_fault:
+    assert source_hash == (['before', 'after'] if 'after' in fault else ['before'])
+    assert calls.count('close') == 1 and calls[-1] == 'close' and launches == resets == 7
+    if fault.startswith('timeout_'):
+      assert row['failed_phase'] == 'fe_paced_budget' and row['paced_remaining_ns'] == slots - 1
+    else:
+      assert row['failed_phase'] == 'gpu_synthetic_passed'
+      assert ('FE plan changed' if fault.endswith('replaced') else 'MemoryError') in row['error']
   elif readback_fault:
     assert not submitted and not transfers.pending
     assert launches == resets == stop_at and calls[-1] == 'close'

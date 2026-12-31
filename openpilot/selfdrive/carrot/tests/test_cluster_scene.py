@@ -1011,3 +1011,62 @@ def test_hud_icon_pixels_and_ownership(monkeypatch, tmp_path, icon, case):
     start = (4 * width + 6) * 4
     original[start:start+3] = bytes(GREEN)
   assert bytes(rl.ffi.buffer(data, len(original))) == original
+
+
+@pytest.mark.parametrize("fault", ["unready", "font", "unload", "window", "normal"])
+def test_hud_window_ownership_and_restart(monkeypatch, fault):
+  renderer, rl = ClusterUiRenderer(), cluster_renderer.rl
+  events = []
+
+  def primary_font():
+    events.append("font")
+    renderer._owns_font = True
+    return object()
+
+  def korean_font():
+    if fault == "font":
+      raise MemoryError("Korean font")
+
+  def unload(_):
+    events.append("unload")
+    if fault == "unload":
+      raise OSError("unload")
+
+  def close_window():
+    events.append("close")
+    if fault == "window":
+      raise OSError("window")
+
+  monkeypatch.setattr(rl, "set_trace_log_level", lambda _: None)
+  monkeypatch.setattr(rl, "set_config_flags", lambda _: None)
+  monkeypatch.setattr(rl, "init_window", lambda *_: events.append("init"))
+  monkeypatch.setattr(rl, "is_window_ready", lambda: fault != "unready")
+  monkeypatch.setattr(rl, "close_window", close_window)
+  monkeypatch.setattr(rl, "unload_font", unload)
+  monkeypatch.setattr(renderer, "_load_font", primary_font)
+  monkeypatch.setattr(renderer, "_load_korean_font", korean_font)
+  for name in ("_load_vehicle_model", "_load_follow_vehicle_texture", "_load_drive_status_textures"):
+    monkeypatch.setattr(renderer, name, lambda: None)
+
+  try:
+    if fault in ("unready", "font"):
+      with pytest.raises(RuntimeError if fault == "unready" else MemoryError):
+        renderer.open(hidden=True)
+    else:
+      renderer.open(hidden=True)
+  finally:
+    if fault in ("unload", "window"):
+      with pytest.raises(OSError, match=fault):
+        renderer.close()
+    else:
+      renderer.close()
+  assert not renderer._window_open
+  renderer.close()
+  assert events == (["init"] if fault == "unready" else ["init", "font", "unload", "close"])
+
+  events.clear()
+  fault = "normal"
+  renderer.open(hidden=True)
+  renderer.open(hidden=True)
+  renderer.close()
+  assert events == ["init", "font", "unload", "close"]

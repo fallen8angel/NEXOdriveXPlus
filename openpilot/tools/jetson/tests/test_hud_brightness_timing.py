@@ -1016,6 +1016,42 @@ def test_steady_vehicle_trace_wait_overlaps_encoding(stream, monkeypatch, tmp_pa
   assert [e['kind'] for e in report['events']].count('input_mode') == 1
 
 
+@pytest.mark.parametrize('target', [65, 35])
+@pytest.mark.parametrize('next_picture', ['vehicle', 'expired', 'warning', 'stalled'])
+def test_pending_brightness_repoll_after_completed_picture(stream, monkeypatch, target, next_picture):
+  panel, pipe, clock = stream.panel, stream.pipe, stream.clock
+  panel.set_brightness(65)
+  stream.submit(10.5)
+
+  def repoll(*args):
+    # The producer has selected the next scene but has not submitted it.
+    # The original setting is still pending in this picture's diagnostics.
+    clock[0] = 10.1
+    panel.set_brightness(target)
+    clock[0] = 10.105 if next_picture == 'stalled' else 10.104
+
+  monkeypatch.setattr(pipe, '_record_h264_unit', repoll)
+  pipe._hud_access_unit(b'initial')
+  monkeypatch.setattr(pipe, '_record_h264_unit', lambda *_: None)
+  if next_picture == 'stalled':
+    # No new tick from the second poll. The first write finished at 10.0042.
+    assert panel.brightness == target and [cmd for cmd, _, _ in stream.writes] == [121, 121, 10, 14]
+    return
+  expiry = {'vehicle': 10.15, 'expired': 10.13, 'warning': None}[next_picture]
+  hud.RENDER_TIMING.update(display_mode='waiting_data' if expiry is None else 'vehicle',
+                           capture_mono=10.107, frame_expires_mono=expiry)
+  pipe.submit_rgba(b'pixels', 80, 32)
+  clock[0] = max(clock[0], 10.139)
+  pipe._hud_access_unit(b'new frame')
+  report = stream.trace.snapshot()
+  ends = [at for cmd, _, at in stream.writes if cmd == 121][1::2]
+  assert ends[1] - ends[0] == pytest.approx(.139), report
+  assert [cmd for cmd, _, _ in stream.writes] == [121, 121, 121, 121, 10, 14]
+  assert report['panel_gap_count'] == 0 and report['vehicle_writes'] == 1 + int(next_picture == 'vehicle')
+  assert report['encoder_expired_count'] == int(next_picture == 'expired')
+  assert panel.brightness == target
+
+
 @pytest.mark.parametrize('next_picture', ['vehicle', 'warning', 'expired', 'stalled', 'stalled_poll'])
 def test_completed_frame_cannot_flush_the_next_render_poll(stream, monkeypatch, next_picture):
   panel, pipe, clock = stream.panel, stream.pipe, stream.clock

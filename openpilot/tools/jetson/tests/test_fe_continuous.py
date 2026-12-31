@@ -952,7 +952,8 @@ def test_fingerprinted_cpu_history_cannot_be_changed_during_call(small_spec, sta
   assert counts[side] == 149
 
 
-@pytest.mark.parametrize('fault', ['none', 'send', 'parse', 'reverse', 'queue', 'skip_send', 'duplicate_send', 'duplicate_queue', 'queue45'])
+@pytest.mark.parametrize('fault', ['none', 'send', 'parse', 'reverse', 'queue', 'skip_send', 'duplicate_send', 'duplicate_queue', 'queue45',
+                                   'skip_copy_start', 'skip_copy_end', 'extra_copy'])
 def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   from jetlink.queues import PolicyQueues
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
@@ -1010,15 +1011,23 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   def play():
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
 
-  if fault in ('skip_send', 'duplicate_send', 'duplicate_queue'):
+  if fault in ('skip_send', 'duplicate_send', 'duplicate_queue', 'skip_copy_start', 'skip_copy_end', 'extra_copy'):
     original = fe_jetlink.Replay.exchange
     def altered(link, *args):
       checkpoint = link.request_checkpoint
+      copies = 0
       def injected(key):
+        nonlocal copies
+        if key == 'send_copy_offset_ns':
+          copies += 1
+          if fault == 'extra_copy' and copies == 1:
+            checkpoint(key)
+          if copies == {'skip_copy_start': 1, 'skip_copy_end': 2}.get(fault):
+            return
         if key == 'send_offset_ns' and fault == 'skip_send':
           return
         checkpoint(key)
-        if key == ('queue_start_offset_ns' if fault == 'duplicate_queue' else 'send_offset_ns'):
+        if (fault, key) in (('duplicate_queue', 'queue_start_offset_ns'), ('duplicate_send', 'send_offset_ns')):
           checkpoint(key)
       if calls == completed:
         link.request_checkpoint = injected
@@ -1340,6 +1349,42 @@ def test_wrap_mirror_corruption_rejected_before_model(small_spec, monkeypatch, c
   with pytest.raises(ValueError, match='Jetlink input history changed'):
     bench.compare(small_spec, None, source, candidate, 150, link=link)
   assert link.client.dead and calls == link.completed == 149
+
+
+@pytest.mark.parametrize('fault', ['skip_header', 'skip_block', 'extra_block', 'other_camera', 'short', 'missing_tail'])
+def test_camera_timing_checks_cannot_disappear_behind_matching_digest(small_spec, monkeypatch, fault):
+  from openpilot.tools.jetson import engine_experiments
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  saved = bench._capture(small_spec, 1, _zero)
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: 0))
+  original = fe._input_hash
+
+  def altered(feeds, *, hash_progress):
+    def progress(camera=None, size=0):
+      if camera is None:
+        return False if fault == 'skip_header' else hash_progress()
+      if camera == 'big_img':
+        if fault == 'skip_block':
+          return False
+        if fault == 'extra_block':
+          hash_progress(camera, size)
+        if fault == 'other_camera':
+          camera = 'img'
+        if fault == 'short':
+          size -= 1
+      elif fault == 'missing_tail':
+        return False
+      return hash_progress(camera, size)
+    return original(feeds, hash_progress=progress)
+
+  def run(*args, **kwargs):
+    pytest.fail('incomplete camera timings reached the engine')
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: 0
+  monkeypatch.setattr(fe, '_input_hash', altered)
+  with pytest.raises(ValueError, match='camera hash timing'):
+    bench.paced_continuous(small_spec, saved, run, plan_sha256='1' * 64, deadline_ns=960 * 10**9)
 
 
 @pytest.mark.parametrize('expire', [1, 3, 4, 6, None])

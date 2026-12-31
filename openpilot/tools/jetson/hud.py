@@ -727,7 +727,7 @@ def display_class(original, *, native=False, supervised_trace=False):
       trial = os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL')
       self._bound_retries = os.environ.get('NEXO_PANEL_OWNER') == '1' and (trial == '1' or (native and trial is None))
       result = super().start_h264_stream(requested_chunk_size)
-      self._stream_brightness = (self.brightness, None)
+      self._stream_brightness = (self.brightness, None, None)
       return result
 
     def stop_h264_stream(self):
@@ -736,14 +736,17 @@ def display_class(original, *, native=False, supervised_trace=False):
       self._stream_brightness = None
       return super().stop_h264_stream()
 
+    @staticmethod
+    def _next_picture_due(since, completed, now):
+      return completed is not None and since < completed < since + .1 and now < completed + .1
+
     def _picture_has_priority(self, since, now):
       if self._preparing_picture or self._sending_picture:
         return True
       # When the writer left a request pending after a complete picture,
       # the next access unit may still be in FFmpeg. Give that picture the
       # rest of its own tick. Never renew this allowance on later writes.
-      completed = self._completed_picture
-      return completed is not None and since < completed < since + .1 and now < completed + .1
+      return self._next_picture_due(since, self._completed_picture, now)
 
     def set_brightness(self, brightness, *, force=False):
       # The cluster asks before rendering, after selecting the scene. Two
@@ -753,7 +756,7 @@ def display_class(original, *, native=False, supervised_trace=False):
       target = self._stream_brightness
       if target is None:
         return super().set_brightness(brightness, force=force)
-      level, since = target
+      level, since, _ = target
       if not force and level == self.brightness == brightness:
         return False
       now = time.monotonic()
@@ -761,17 +764,17 @@ def display_class(original, *, native=False, supervised_trace=False):
         since = None
       ordinary = not force and self.brightness > 0 and 0 < brightness <= 100
       if ordinary and (since is None or now < since + .1 or self._picture_has_priority(since, now)):
-        self._stream_brightness = (brightness, now if since is None else since)
+        self._stream_brightness = (brightness, now if since is None else since, now)
         return brightness != level
       # Never defer off, wake or forced settings. When progress stalls,
       # apply the latest poll between pictures.
       with self._usb_lock:
         # A picture may have started while the render thread waited for USB.
         if ordinary and self._picture_has_priority(since, time.monotonic()):
-          self._stream_brightness = (brightness, since)
+          self._stream_brightness = (brightness, since, now)
           return brightness != level
         changed = super().set_brightness(brightness, force=force)
-        self._stream_brightness = (self.brightness, None)
+        self._stream_brightness = (self.brightness, None, None)
         return changed
 
     def flush_hud_brightness(self, idle=None):
@@ -785,10 +788,14 @@ def display_class(original, *, native=False, supervised_trace=False):
             # The next render polls before its capture enters the FIFO.
             # A late status update on the previous picture must not put a
             # 60 ms setting ahead of that capture. Keep the original cutoff.
-            since, completed = target[1], self._completed_picture
-            if (idle is not None and since is not None and completed is not None
-                and completed < since <= time.monotonic() < since + .1):
-              return
+            # The first request sets the cutoff. A later poll can belong
+            # to the next capture even if the requested level is unchanged.
+            _, since, polled = target
+            completed = self._completed_picture
+            if idle is not None and since is not None and completed is not None and completed < polled:
+              now = time.monotonic()
+              if polled <= now and (now < since + .1 or self._next_picture_due(since, completed, now)):
+                return
             super().set_brightness(target[0])
 
     def open(self):

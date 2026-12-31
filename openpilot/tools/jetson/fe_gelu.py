@@ -1364,16 +1364,21 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     hash_start = launched = hashed = finished = last_io = None
     request_times = {}
     last_request = dispatched
+    copies = 0
 
     def checkpoint(key):
-      nonlocal last_request
+      nonlocal last_request, copies
       stamp = tick()
       keys = _REQUEST_TIMES
       index = len(request_times)
       # Partial copies and casts never count as a completed step.
       expected = _REQUEST_PARTIAL.get(key, key)
       partial = expected != key
-      if index >= len(keys) or expected != keys[index]:
+      # The synchronous loop checks immediately before copying the
+      # request and again before making it visible to the receiver.
+      if key == 'send_copy_offset_ns':
+        copies += 1
+      if index >= len(keys) or expected != keys[index] or copies > 2 or (key == 'send_offset_ns' and copies != 2):
         raise ValueError('Unexpected FE Jetlink request timing')
       in_time = last_request <= stamp < deadline
       last_request = stamp
@@ -1414,10 +1419,29 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           raise Finished
         return hashed - previous_hash >= deadline - hashed
 
+      # A matching final digest alone cannot attest the two camera
+      # headers and their intervening bounded deadline checks.
+      plane, remaining = None, 0
+
+      def camera_progress(camera=None, nbytes=0):
+        nonlocal plane, remaining
+        if camera is None:
+          if remaining or plane == 'img' or nbytes:
+            raise ValueError('Unexpected FE camera hash timing')
+          plane = 'big_img' if plane is None else 'img'
+          remaining = feeds[plane].nbytes
+        elif camera != plane or type(nbytes) is not int or not 0 < nbytes <= min(remaining, 256 * 1024):
+          raise ValueError('Unexpected FE camera hash timing')
+        else:
+          remaining -= nbytes
+        return check_hash_time(camera, nbytes)
+
       # The last check still covers the complete six-tensor digest.
       if hashed is not None:
         raise ValueError('Duplicate FE paced input check')
-      received = _input_hash(feeds, hash_progress=check_hash_time) if jetlink else _input_hash(feeds)
+      received = _input_hash(feeds, hash_progress=camera_progress) if jetlink else _input_hash(feeds)
+      if jetlink and (plane != 'img' or remaining):
+        raise ValueError('Incomplete FE camera hash timing')
       if received != wanted:
         raise ValueError('FE paced input history changed')
       check_hash_time()
