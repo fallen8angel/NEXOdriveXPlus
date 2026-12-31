@@ -15,6 +15,7 @@ import time
 import zlib
 
 WIDTH, HEIGHT, ROWS = 8192, 4096, 128
+MAX_GLYPH_WIDTH = 64
 GLYPH_ROWS = 40  # 32px pinned font + 4px padding on either side.
 MASK_LIMIT = 512  # Same LRU length as Carrot world labels, counted in CPU glyphs.
 HANGUL_FIRST, HANGUL_COUNT = 0xAC00, 11172
@@ -206,7 +207,8 @@ def _packed_layout(font, rl):
   for index in range(font.glyphCount):
     image = font.glyphs[index].image
     w, h = image.width, image.height
-    if not (0 <= w <= 64 and 0 <= h <= GLYPH_ROWS) or (w*h and (not image.data or image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)):
+    if not (0 <= w <= MAX_GLYPH_WIDTH and 0 <= h <= GLYPH_ROWS) or (
+        w*h and (not image.data or image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)):
       return False
     if x + w + 8 >= WIDTH:
       x, y = 4, y+GLYPH_ROWS
@@ -480,11 +482,14 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
     return None
   ffi, lib = rl.ffi, rl.rl
   fmt = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA
-  strip = np.empty((GLYPH_ROWS, WIDTH, 2), np.uint8)
+  # With deferred masks only fallback glyphs and empty cells need CPU
+  # images. Crop them individually, keeping the full R8 upload intact.
+  crop_width = MAX_GLYPH_WIDTH if extra is not None else WIDTH
+  strip = np.empty((GLYPH_ROWS, crop_width, 2), np.uint8)
   strip[:, :, 0] = 255
   alpha = np.empty((GLYPH_ROWS, WIDTH), np.uint8)
   check = np.empty_like(alpha)
-  atlas = ffi.new('Image *', [ffi.from_buffer(strip), WIDTH, GLYPH_ROWS, 1, fmt])
+  atlas = ffi.new('Image *', [ffi.from_buffer(strip), crop_width, GLYPH_ROWS, 1, fmt])
   old = ffi.new('Image *')
   copy_rect = ffi.new('Rectangle *')
 
@@ -527,7 +532,7 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
       # Only the CPU crop path needs interleaved grayscale/alpha. Stream
       # deferred rows directly into the contiguous single-channel upload.
       end = min(i, HANGUL_START) if checksums is not None else i
-      if first < end:
+      if first < end and extra is None:
         strip[:, :, 1] = alpha
       for j in range(first, end):
         if extra is not None and font.glyphs[j].value in extra:
@@ -537,6 +542,12 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
         rect.y = 0
         glyph = font.glyphs[j]
         w, h = glyph.image.width, glyph.image.height
+        if extra is not None:
+          if w > crop_width:
+            return False
+          x = int(rect.x)
+          strip[:h, :w, 1] = alpha[:h, x:x+w]
+          rect.x = 0
         glyph.image = lib.ImageFromImage(atlas[0], rect)
         if (glyph.image.width, glyph.image.height, glyph.image.format) != (w, h, fmt) or (w*h and not glyph.image.data):
           return False

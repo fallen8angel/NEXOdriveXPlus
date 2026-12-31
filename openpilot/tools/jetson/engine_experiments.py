@@ -799,6 +799,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     repeats = 0
     if trial['name'] == fe_gelu.TRIAL:
       def verify_warm():
+        # Graph destruction happens inside warm(), before the first replay.
+        verify_cleanup(engine)
         verify_buffers()
         check_synthetic_room('warm')
 

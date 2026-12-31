@@ -307,6 +307,7 @@ def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
   for key, value in (('WIDTH', 8), ('HEIGHT', 32), ('GLYPH_ROWS', 4)):
     monkeypatch.setattr(atlas, key, value)
   monkeypatch.setattr(atlas, '_storage_height', lambda _: 16)
+  monkeypatch.setattr(atlas, 'MAX_GLYPH_WIDTH', 1)
   released, strips, sent = [], [], []
 
   class Slot(list):
@@ -317,8 +318,12 @@ def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
     return Slot([NS(data=init[0]) if init else None])
 
   def crop(image, rect):
-    assert released == ([b'!', b'"'] if rect.x < 3 else [b'!', b'"', b'C']) and rect.y == 0
-    assert image.data.shape == (4, 8, 2) and image.data[:, :, 0].min() == 255
+    if fault == 'mixed':
+      assert rect.x == 0 and image.data.shape == (4, 1, 2)
+    else:
+      assert released == ([b'!', b'"'] if rect.x < 3 else [b'!', b'"', b'C'])
+      assert image.data.shape == (4, 8, 2)
+    assert rect.y == 0 and image.data[:, :, 0].min() == 255
     strips.append(id(image.data))
     if fault == 'exception' and rect.x == 2:
       raise ValueError
@@ -371,6 +376,7 @@ def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
   assert released == [v for v, r in zip((b'!', b'"', b'C'), expected, strict=True) if v != r]
   assert len(set(strips)) <= 1
   assert [rect.y for rect in recs] == [4, 4, 9 if fault == 'unused' else 8]
+  assert [rect.x for rect in recs] == [1, 8 if fault == 'rect' else 2, 3]
   if fault in ('ok', 'mixed'):
     mask = np.zeros((16, 8), np.uint8)
     mask[4, 1:3], mask[8, 3], mask[-3:, -3:] = [33, 34], 67, 255

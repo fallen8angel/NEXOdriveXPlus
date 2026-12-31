@@ -135,17 +135,42 @@ def agnos_host(host):
                                                            ('ff', '42', '01', ('87', '02')))):
     other = net.with_name(f'1-4:1.{index}')
     files(other, bInterfaceNumber=f'{index:02x}', bInterfaceClass=cls, bInterfaceSubClass=sub, bInterfaceProtocol=protocol)
+    if cls == '0a':
+      (other / 'driver').symlink_to((net / 'driver').resolve())
     for address in addresses:
       files(other / ('ep_'+address), bEndpointAddress=address, bmAttributes='03' if index == 0 else '02',
             wMaxPacketSize='0010' if index == 0 else '0400')
   return net, ai
 
 
+@pytest.mark.parametrize('claimed', [False, True])
+@pytest.mark.parametrize('fault', ['missing', 'usbfs', 'unrelated', 'dangling'])
+def test_agnos_ncm_data_driver(agnos_host, claimed, fault):
+  net, ai = agnos_host
+  ids = (0x04d8, 0x1234)
+  driver = net.with_name('1-4:1.1') / 'driver'
+  usbfs = net.parent.parent / 'usbfs'
+  usbfs.mkdir()
+  if claimed:
+    (ai / 'driver').symlink_to(usbfs)
+  assert bench.bulk_target(net, ids, claimed=claimed) == (1, 4, 1, 3, 0x86, 7)
+  driver.unlink()
+  if fault == 'usbfs':
+    driver.symlink_to(usbfs)
+  elif fault in ('unrelated', 'dangling'):
+    other = net.parent.parent / 'other' / 'cdc_ncm'
+    if fault == 'unrelated':
+      other.mkdir(parents=True)
+    driver.symlink_to(other)
+  with pytest.raises(ValueError, match='NCM data driver'):
+    bench.bulk_target(net, ids, claimed=claimed)
+
+
 @pytest.mark.parametrize('fault', ['ncm_number', 'wrong_config', 'other_interface', 'endpoint_name', 'endpoint_alias',
                                    'missing_adb', 'missing_data', 'changed_adb', 'changed_ncm', 'wrong_slot', 'extra',
                                    'adb_out', 'ncm_in', 'changed_net', 'idle_data', 'missing_adb_in', 'missing_notify',
                                    'notify_out', 'notify_bulk', 'extra_notify', 'data_interrupt', 'adb_interrupt',
-                                   'data_hs', 'adb_hs'])
+                                   'data_hs', 'adb_hs', 'data_unbound'])
 def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, agnos_host, fault):
   net, ai = agnos_host
   ids = (0x04d8, 0x1234)
@@ -181,6 +206,8 @@ def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, agnos_ho
     files((adb / 'ep_02').rename(adb / 'ep_07'), bEndpointAddress='07')
   elif fault == 'ncm_in':
     files((data / 'ep_82').rename(data / 'ep_86'), bEndpointAddress='86')
+  elif fault == 'data_unbound':
+    (data / 'driver').unlink()
   elif fault == 'idle_data':
     (data / 'ep_82').rename(data / 'removed')
     (data / 'ep_06').rename(data / 'disabled')

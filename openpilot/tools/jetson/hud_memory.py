@@ -23,11 +23,20 @@ def service_memory(base=Path('/sys/fs/cgroup'), *, current_only=False):
       if len(data) > 16384:
         continue
       fields = (b'anon', b'file', b'shmem') if unified else (b'total_rss', b'total_cache', b'total_shmem')
-      values = {}
+      values, seen = {}, set()
       for line in data.splitlines():
         key, _, value = line.partition(b' ')
-        if key in fields and value.isdigit() and len(value) <= 15:
-          values[key.decode()] = int(value) >> 10
+        if key not in fields:
+          continue
+        # A repeated field is ambiguous even if only one value parses.
+        # Keep independent charges from the same boot observation.
+        name = key.decode()
+        if name in seen:
+          values.pop(name, None)
+          continue
+        seen.add(name)
+        if value.isdigit() and len(value) <= 15:
+          values[name] = int(value) >> 10
       if values:
         result[unit] = values
     except OSError:

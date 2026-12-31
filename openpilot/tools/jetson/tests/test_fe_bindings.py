@@ -48,7 +48,7 @@ def fe_engine():
 
 @pytest.mark.parametrize('fault', [
   'valid', 'vectorized', 'padded', 'nonlinear', 'host_location', 'wrong_address', 'aliased_device',
-  'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release',
+  'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release', 'capture_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'missing_after', 'exit_dip', 'exit_lost', 'export_dtype', 'binding_dtype', 'second_image_oom',
   'digest_skipped', 'finish_skipped', 'finish_repeated',
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
@@ -161,8 +161,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert items[key].host.tobytes() == bytes(items[key].nbytes)
     if fault != 'startup_none':
       engine.run()
-    if fault.startswith('startup_graph_') or fault in ('valid', 'transient_graph') or reset_fault == 'graph':
+    if fault.startswith('startup_graph_') or fault in ('valid', 'transient_graph', 'capture_release') or reset_fault == 'graph':
       engine.graph_exec = object()
+      if fault == 'capture_release':
+        engine.cleanup_errors.append('graph_destroy')
       if fault != 'startup_graph_missing':
         engine.run()
     if fault == 'startup_graph_after':
@@ -504,6 +506,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert row['failed_phase'] == 'synthetic_inference' and 'finite' in row['error']
     assert calls.count('run') == {'stale_warmup': 1, 'stale_sample': 5, 'stale_final': 6}[fault]
     assert calls[-1] == 'close'
+  elif fault == 'capture_release':
+    assert row['failed_phase'] == 'synthetic_inference' and calls == ['warm', 'close']
+    assert 'graph_destroy' in row['error'] and 'graph_destroy' in row['cleanup_error']
+    assert launches == resets == 1 and 'fe_warm_verified' not in row
   elif fault in ('valid', 'warm_release', 'feed_precision'):
     if fault == 'feed_precision':
       assert feature_sizes == [24576]

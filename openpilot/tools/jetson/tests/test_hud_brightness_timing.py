@@ -1280,3 +1280,120 @@ def test_panel_never_waits_for_an_older_scene_read(stream, monkeypatch, tmp_path
       assert current is None
     else:
       assert current['updated'] == 10.1 and hud.hud_requested(current) == (latest == 'enabled')
+
+
+@pytest.mark.parametrize('stream', ['supervised'], indirect=True)
+@pytest.mark.parametrize('fault', ['slow', 'io'])
+def test_supervised_heartbeat_does_not_delay_usb_or_renew_lease(stream, monkeypatch, tmp_path, fault):
+  import threading
+  entered, release, saved = threading.Event(), threading.Event(), threading.Event()
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  usb, records = threading.get_ident(), []
+
+  def blocked(path, value):
+    assert path.suffix == '.pending'
+    if not records:
+      entered.set()
+      if threading.get_ident() == usb:
+        stream.clock[0] += .160
+      else:
+        assert release.wait(3)
+    records.append((value['updated'], value['hud_pipeline_trace']['completed_writes']))
+    if len(records) == 1 and fault == 'io':
+      raise OSError
+    if len(records) == 2:
+      saved.set()
+
+  monkeypatch.setattr(hud, 'atomic_json', blocked)
+  stream.panel.next_status = 0.
+  with hud._heartbeat_session():
+    try:
+      for tick in (10., 10.1, 10.6, 11.2):
+        stream.clock[0] = max(stream.clock[0], tick)
+        stream.submit(tick + .5)
+        stream.pipe._hud_access_unit(b'vehicle')
+        if tick == 10.:
+          assert entered.wait(3)
+        if tick == 10.1:
+          assert stream.writes[3][2] - stream.writes[1][2] == pytest.approx(.1)
+          assert stream.trace.snapshot()['panel_gap_count'] == 0
+    finally:
+      release.set()
+    assert saved.wait(3)
+  assert records == [(stream.writes[i][2], n) for i, n in ((1, 1), (7, 4))]
+
+
+def test_heartbeat_disconnect_discards_pending_and_clears_active_write(monkeypatch, tmp_path):
+  import threading
+
+  entered, release, written = threading.Event(), threading.Event(), threading.Event()
+  path = tmp_path / 'hud-status.json'
+  saved = []
+  original = hud.atomic_json
+
+  def slow(output, value):
+    entered.set()
+    assert release.wait(3)
+    saved.append(value['history'])
+    original(output, value)
+    if value['history'] == [4]:
+      written.set()
+
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  monkeypatch.setattr(hud, 'atomic_json', slow)
+  monkeypatch.setattr(hud.time, 'monotonic', lambda: 10.)
+  original(path, {'updated': 8.})
+  params = hud.DisplayParams()
+  with hud._heartbeat_session():
+    first = {'updated': 9., 'history': [1]}
+    hud.DisplayParams.heartbeat(first)
+    try:
+      assert entered.wait(3)
+      first['history'].append(2)
+      hud.DisplayParams.heartbeat(first)
+      params.put_bool_nonblocking('ClusterHudConnected', False)
+      assert not path.exists()
+      params.put_bool_nonblocking('ClusterHudConnected', True)
+      hud.DisplayParams.heartbeat({'updated': 10., 'history': [3]})
+      hud.DisplayParams.heartbeat({'updated': 10.1, 'history': [4]})
+    finally:
+      release.set()
+    assert written.wait(3)
+    params.put_bool_nonblocking('ClusterHudConnected', False)
+  assert saved == [[1], [4]] and hud.DisplayParams.heartbeat is None and not list(tmp_path.iterdir())
+
+
+def test_heartbeat_thread_unavailable_keeps_original_writer(monkeypatch):
+  import threading
+  def fail(*_):
+    raise RuntimeError
+  monkeypatch.setattr(threading.Thread, 'start', fail)
+  with hud._heartbeat_session():
+    assert hud.DisplayParams.heartbeat is None
+
+
+def test_heartbeat_snapshot_failure_recovers_at_original_completion(monkeypatch, tmp_path):
+  import threading
+
+  class Invalid:
+    def __deepcopy__(self, memo):
+      raise MemoryError
+
+  path = tmp_path / 'hud-status.json'
+  ready = threading.Event()
+  rename = hud.os.replace
+  def observe(source, dest):
+    rename(source, dest)
+    if dest == path:
+      ready.set()
+
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  monkeypatch.setattr(hud.os, 'replace', observe)
+  value = {'updated': 7.5, 'last_panel_send_mono': 7.5, 'physical_hud_verified': False}
+  with hud._heartbeat_session():
+    hud.DisplayParams.heartbeat({'updated': 7., 'invalid': Invalid()})
+    hud.DisplayParams.heartbeat(value)
+    assert ready.wait(3)
+    assert hud.read_fresh(path, 2., now=8.) == value
+    assert hud.read_fresh(path, 2., now=10.) is None
+  assert list(tmp_path.iterdir()) == [path]

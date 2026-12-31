@@ -6853,7 +6853,8 @@ def bulk_target(net, ids, *, claimed=False):
   device = ncm.parent
   def number(path):
     return int(path.read_text().strip(), 16)
-  require((ncm / 'driver').resolve(strict=True).name == 'cdc_ncm' and float((device / 'speed').read_text()) >= 5000
+  ncm_driver = (ncm / 'driver').resolve(strict=True)
+  require(ncm_driver.name == 'cdc_ncm' and float((device / 'speed').read_text()) >= 5000
           and tuple(number(device / field) for field in ('idVendor', 'idProduct')) == ids, 'Unexpected NCM parent')
   choices = [p for p in device.glob(device.name + ':*') if (p / 'interface').is_file()
              and (p / 'interface').read_text().strip() == 'NEXO FE AI bench']
@@ -6891,6 +6892,11 @@ def bulk_target(net, ids, *, claimed=False):
       classes.add(cls)
       if peer == ncm:
         require(cls == 2 and number(peer / 'bInterfaceSubClass') == 13, 'Changed NCM control interface')
+      elif cls == 10:
+        # Active endpoints can outlive a data interface unbind. cdc_ncm owns both interfaces.
+        data_driver = peer / 'driver'
+        require(data_driver.is_symlink() and data_driver.is_dir() and data_driver.resolve(strict=True) == ncm_driver,
+                'Changed NCM data driver')
       elif cls == 255:
         require(number(peer / 'bInterfaceSubClass') == 0x42 and number(peer / 'bInterfaceProtocol') == 1, 'Changed ADB interface')
       # IN and OUT may share a number, but never the full endpoint address.

@@ -90,6 +90,25 @@ def test_service_charges_span_missing_pid_at_startup(monkeypatch, tmp_path, caps
   assert path.stat().st_size * 24 < 65536
 
 
+@pytest.mark.parametrize('unified', [True, False])
+@pytest.mark.parametrize('readings', [
+  (), ('invalid',), ('1048576', '315621376'), ('315621376', '1048576'),
+  ('1048576', 'invalid'), ('invalid', '1048576'), ('1048576',) * 3,
+])
+def test_ambiguous_service_charge_omitted_without_losing_other_fields(tmp_path, unified, readings):
+  if unified:
+    (tmp_path/'cgroup.controllers').touch()
+  parent = tmp_path/('' if unified else 'memory')/'system.slice'
+  metric, file_key = ('anon', 'file') if unified else ('total_rss', 'total_cache')
+  for unit in ('carrot-jetlink-hud', 'carrot-jetlink'):
+    folder = parent/f'{unit}.service'
+    folder.mkdir(parents=True)
+    values = readings if unit.endswith('-hud') else ('1048576',)
+    (folder/'memory.stat').write_text(f'{file_key} 4096\n' + ''.join(f'{metric} {v}\n' for v in values))
+  assert hud_memory.service_memory(tmp_path)['carrot-jetlink-hud'] == {file_key: 4}
+  assert hud_memory.service_counters(tmp_path) == {f'link_{metric}_kb': 1024}
+
+
 @pytest.mark.parametrize('bad', [None, True, 'SECRET', -1, 16*1024**2+1])
 def test_never_infer_unknown_service_charges(bad):
   assert not check.service_pairs([dict(hud_anon_kb=10, xorg_anon_kb=100, anonpages_kb=bad),

@@ -308,7 +308,83 @@ def receiver_disconnected():
           (link.get('source_state') or {}).get('reason') == 'snapshot_producer_stalled')
 
 
+@contextmanager
+def _heartbeat_session():
+  """One supervised child, one status writer, at most one pending heartbeat."""
+  import threading
+  from copy import deepcopy
+  condition = threading.Condition()
+  path = RUNTIME / 'hud-status.json'
+  pending = None
+  stopping = False
+  connected = True
+  cutoff = -1.
+
+  def publish(status):
+    nonlocal pending, connected, cutoff
+    if type(status) is bool:
+      with condition:
+        connected = status
+        if not connected:
+          cutoff, pending = time.monotonic(), None
+          path.unlink(missing_ok=True)
+      return
+    try:
+      snapshot = deepcopy(status)
+    except (MemoryError, RuntimeError, TypeError, ValueError):
+      return  # A missing diagnostic is preferable to delaying the next picture.
+    with condition:
+      if connected and not stopping and snapshot['updated'] > cutoff:
+        pending = snapshot
+        condition.notify()
+
+  def write():
+    nonlocal pending
+    # Disconnect can revoke a write even while the filesystem is stalled.
+    # Only the final rename and disconnect's unlink need to be serialized.
+    staged = path.with_name(f'hud-status.{os.getpid()}.{threading.get_native_id()}.pending')
+    while True:
+      with condition:
+        while not stopping and pending is None:
+          condition.wait()
+        if stopping:
+          return
+        current, pending = pending, None
+      try:
+        atomic_json(staged, current)
+        with condition:
+          if connected and not stopping and current['updated'] > cutoff:
+            os.replace(staged, path)
+            continue
+      except (OSError, TypeError, ValueError, MemoryError):
+        pass  # Retry at the next completion with its original timestamp.
+      finally:
+        del current
+      try:
+        staged.unlink(missing_ok=True)
+      except OSError:
+        pass
+
+  try:
+    worker = threading.Thread(target=write, name='hud-heartbeat', daemon=True)
+    worker.start()
+  except (RuntimeError, OSError, MemoryError):
+    yield  # Retain the original synchronous publisher.
+    return
+  DisplayParams.heartbeat = staticmethod(publish)
+  try:
+    yield
+  finally:
+    with condition:
+      stopping = True
+      condition.notify()
+    worker.join(timeout=.5)
+    DisplayParams.heartbeat = None
+
+
 class DisplayParams:
+  heartbeat = None
+
   def __init__(self, *args, **kwargs):
     self.values = {}
     self.clock_shift = 0.
@@ -353,6 +429,8 @@ class DisplayParams:
     if key != 'ClusterHudConnected':
       raise ValueError('HUD parameters are read-only')
     # Only a local display marker. Never write a vehicle Params value.
+    if (publish := self.heartbeat) is not None:
+      return publish(bool(value))
     if not value:
       (RUNTIME / 'hud-status.json').unlink(missing_ok=True)
 
@@ -809,13 +887,16 @@ def display_class(original, *, native=False, supervised_trace=False):
             # Retain these bounded points even after the short history rolls
             # over. Older management helpers already return the full trace.
             trace['startup_memory'] = _STARTUP
-          atomic_json(RUNTIME / 'hud-status.json', {'updated': now, 'pid': os.getpid(),
-                      'last_panel_send_mono': now, 'physical_hud_verified': False,
-                      'snapshot_age_s': started - received if finite(received) else None,
-                      'panel_send_ms': (now - started) * 1000, **RENDER_TIMING,
-                      'display_mode': mode, 'hud_pipeline_trace': trace, 'boot_mirror': mirror})
-          # A supervised native renderer has already published the trace in
-          # the heartbeat. Keep the second diagnostic write off the USB path.
+          status = {'updated': now, 'pid': os.getpid(), 'last_panel_send_mono': now, 'physical_hud_verified': False,
+                    'snapshot_age_s': started - received if finite(received) else None,
+                    'panel_send_ms': (now - started) * 1000, **RENDER_TIMING,
+                    'display_mode': mode, 'hud_pipeline_trace': trace, 'boot_mirror': mirror}
+          if self._supervised_trace and (publish := DisplayParams.heartbeat) is not None:
+            publish(status)
+          else:
+            atomic_json(RUNTIME / 'hud-status.json', status)
+          # The supervisor copies the trace from the heartbeat. Do not
+          # repeat the diagnostic write on the USB path.
           if not self._supervised_trace:
             atomic_json(RUNTIME / 'hud-pipeline-trace.json', trace)
         except OSError:
@@ -1458,8 +1539,13 @@ def _main():
       else:
         # Legacy/non-protected installs have not provisioned the RAM override.
         from display_owner import panel_owner
+      def render():
+        if supervised_trace:
+          with _heartbeat_session():
+            return cluster.main(exit_on_error=False)
+        return cluster.main(exit_on_error=False)
       def run():
-        return run_owned_session(lambda: cluster.main(exit_on_error=False), panel_owner)
+        return run_owned_session(render, panel_owner)
     else:
       def run():
         return cluster.main(exit_on_error=False)
