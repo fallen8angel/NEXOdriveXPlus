@@ -130,6 +130,7 @@ class Replay:
     self._cameras = queues.img_q, queues.big_img_q
     self._pending_resets = set()
     self._steps = 0
+    self._feedback = None
     # An empty replacement buffer can have identical sampled bytes and
     # preserve the head. Pin the storage and modulus without copying rows.
     self._rings = {}
@@ -185,6 +186,12 @@ class Replay:
       if (getattr(queues, name, None) is not ring or ring.buf is not buf
           or type(ring.n) is not int or ring.n != capacity or type(ring.head) is not int or ring.head != self._steps % capacity):
         raise LinkError('Changed FE Jetlink queue history')
+    # The most recent feature row will only enter a later stride-4
+    # gather. A desire maximum may never expose the individual row.
+    if self._feedback is not None:
+      for ring, expected_row in zip((queues.desire_q, queues.feat_q), self._feedback, strict=True):
+        if ring.buf[ring.head - 1].tobytes() != expected_row:
+          raise LinkError('Changed FE Jetlink queue history')
 
   def run(self):
     # Session._infer has decoded the frame and advanced its own PolicyQueues.
@@ -229,6 +236,10 @@ class Replay:
       # borrowed message. Prevent queue code from changing verified bytes
       # before the FP16 conversion, without copying the camera planes.
       request.payload = request.payload.toreadonly()
+      # Snapshot only the two queued FP16 rows (1,040 bytes on FE)
+      # from the checked request, independently of the server buffers.
+      desire, _, _, features = self._packed_layout
+      self._feedback = tuple(state[a:b].astype(np.float16).tobytes() for a, b, _ in (desire, features))
       self._call = call
       self.engine.run = self.run
       # Match the response against the local server's own record. A frame

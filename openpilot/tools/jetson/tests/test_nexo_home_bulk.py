@@ -147,6 +147,22 @@ def agnos_host(host):
 
 
 @pytest.mark.parametrize('claimed', [False, True])
+@pytest.mark.parametrize('slot,ep,attributes', [(0, '81', '13'), (1, '82', '82'), (1, '06', '06'), (2, '87', '42'), (2, '02', '0a')])
+def test_agnos_companion_endpoint_attributes(agnos_host, claimed, slot, ep, attributes):
+  net, ai = agnos_host
+  if claimed:
+    usbfs = net.parent.parent / 'usbfs'
+    usbfs.mkdir()
+    (ai / 'driver').symlink_to(usbfs)
+  ids = (0x04d8, 0x1234)
+  assert bench.bulk_target(net, ids, claimed=claimed) == (1, 4, 1, 3, 0x86, 7)
+  # Preserve the low two transfer-type bits but change the full descriptor.
+  files(net.with_name(f'1-4:1.{slot}') / ('ep_'+ep), bmAttributes=attributes)
+  with pytest.raises(ValueError, match='NCM'):
+    bench.bulk_target(net, ids, claimed=claimed)
+
+
+@pytest.mark.parametrize('claimed', [False, True])
 @pytest.mark.parametrize('slot,field,value', [(0, 'bInterfaceProtocol', '01'), (0, 'bAlternateSetting', ' 1'), (0, 'bNumEndpoints', '00'),
                                               (1, 'bInterfaceSubClass', '01'), (1, 'bInterfaceProtocol', '00'),
                                               (1, 'bAlternateSetting', ' 0'), (1, 'bNumEndpoints', '00'),

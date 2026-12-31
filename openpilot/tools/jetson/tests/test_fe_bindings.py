@@ -51,6 +51,7 @@ def fe_engine():
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release', 'capture_release',
   'low_before', 'low_during', 'low_after', 'missed_read', 'missing_after', 'exit_dip', 'exit_lost', 'export_dtype', 'binding_dtype', 'second_image_oom',
   'digest_skipped', 'finish_skipped', 'finish_repeated',
+  *(f'hash_{stage}_{edge}_{fault}' for stage in ('build', 'postload') for edge in ('before', 'after') for fault in ('low', 'missing')),
   *(f'plan_{stage}_{op}' for stage in ('saved', 'map', 'loaded', 'final') for op in ('linked', 'replaced')),
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
   'repeat_byte_warmup', 'repeat_byte_sample', 'repeat_byte_final',
@@ -302,6 +303,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   load_monitor = dict(samples=2, host_memavailable_min_bytes=floor - 1024 * (fault == 'load_start'))
   monkeypatch.setattr(experiments, 'build_memory', lambda path: nullcontext(load_monitor if path.name == 'load-memory.json' else monitor))
   phase = ['build']
+  hashed = []
+  hash_probes = []
   feature_sizes = []
   if fault == 'feed_precision':
     zeros = np.zeros
@@ -316,6 +319,16 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     if str(path) != '/proc/meminfo':
       return raw(path, *args, **kwargs)
     sample = 'MemTotal: 8388608 kB\nMemAvailable: 2097152 kB'
+    stage = phase[-1]
+    if (stage == 'build' and 'plan_after_write_bytes' in monitor) or (stage == 'postload' and hash_probes.count(stage) < 2):
+      # The sampler has exited. A full digest needs its 128 KiB read buffer
+      # until the call returns. The live floor applies again immediately after it.
+      edge = 'after' if stage in hash_probes else 'before'
+      hash_probes.append(stage)
+      needed = (floor >> 10) + (128 if edge == 'before' else 0)
+      if fault == f'hash_{stage}_{edge}_missing':
+        return ''
+      return sample.replace('2097152', str(needed - int(fault == f'hash_{stage}_{edge}_low')))
     if phase[-1] == 'postload' and not calls and not items['img'].host.any():
       # Before the first upload. The output staging buffers already exist.
       if fault == 'feed_unknown':
@@ -384,10 +397,11 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   if fault in ('low_after', 'missing_after', 'exit_dip', 'exit_lost'):
     from openpilot.tools.jetson import prepare_engine
     monkeypatch.setattr(prepare_engine, 'digest', lambda _: pytest.fail('read the plan after a failed build reserve check'))
-  if fault.startswith('plan_final_'):
+  if fault.startswith(('plan_final_', 'hash_')):
     from openpilot.tools.jetson import prepare_engine
     digest_plan = prepare_engine.digest
     def replace_after_digest(path):
+      hashed.append(phase[-1])
       value = digest_plan(path)
       if phase[-1] == 'postload':
         disturb_plan('final', path)
@@ -470,6 +484,12 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   elif fault in ('digest_skipped', 'finish_skipped', 'finish_repeated'):
     assert row['failed_phase'] == 'building' and 'MemoryError' in row['error']
     assert phase == ['build'] and not calls and 'plan_sha256' not in row
+  elif fault.startswith('hash_'):
+    _, stage, edge, _ = fault.split('_')
+    assert hashed == (['build'] if stage == 'postload' else []) + ([stage] if edge == 'after' else [])
+    assert calls == (['close'] if stage == 'postload' else [])
+    assert row['failed_phase'] == ('loading' if stage == 'postload' else 'building')
+    assert 'MemoryError' in row['error'] and not images and 'fe_bindings_verified' not in row
   elif fault.startswith('plan_'):
     stage = fault.split('_')[1]
     assert calls == (['close'] if stage in ('loaded', 'final') else [])
@@ -481,6 +501,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert row['failed_phase'] == 'building' and 'incompatible memory profile' in row['error']
     assert not calls and not images
   elif fault in ('feed_entry', 'feed_second', 'feed_unknown'):
+    assert row['fe_bindings_verified'] is True
     assert len(images) == int(fault == 'feed_second') and calls == ['close']
     assert 'MemoryError' in row['error'] and '2 GiB' in row['error']
     assert all(not b.host.any() for b in items.values())

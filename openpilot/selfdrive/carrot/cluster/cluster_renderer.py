@@ -2915,31 +2915,37 @@ class ClusterUiRenderer:
             print(f"{label} icon load failed: {exc}")
             return None
 
+    @staticmethod
+    def _icon_rgba(image):
+        if not rl.is_image_valid(image):
+            return None
+        rgba = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
+        if image.format != rgba:
+            rl.image_format(image, rgba)
+            if not rl.is_image_valid(image) or image.format != rgba:
+                return None
+        # Borrow the raylib image only until the next crop or unload.
+        return np.frombuffer(rl.ffi.buffer(image.data, image.width * image.height * 4),
+                             dtype=np.uint8).reshape(image.height, image.width, 4)
+
     def _load_alpha_cropped_icon_texture(self, path: Path, label: str):
         if not path.exists():
             return None
         image = None
         try:
             image = rl.load_image(str(path))
-            if not rl.is_image_valid(image):
+            pixels = self._icon_rgba(image)
+            if pixels is None:
                 return None
-            if image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8:
-                rl.image_format(image, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
-
-            data = rl.ffi.cast("unsigned char *", image.data)
-            min_x, min_y = image.width, image.height
-            max_x = max_y = -1
-            for y in range(image.height):
-                for x in range(image.width):
-                    if int(data[(y * image.width + x) * 4 + 3]) <= 8:
-                        continue
-                    min_x = min(min_x, x)
-                    min_y = min(min_y, y)
-                    max_x = max(max_x, x)
-                    max_y = max(max_y, y)
-            if max_x < min_x or max_y < min_y:
+            # Use Carrot's _crop_car_image reductions with the FE icon's original alpha cutoff.
+            alpha = pixels[..., 3]
+            rows = np.flatnonzero(alpha.max(axis=1) > 8)
+            if not rows.size:
                 return None
-
+            cols = np.flatnonzero(alpha.max(axis=0) > 8)
+            del alpha, pixels
+            min_x, max_x = int(cols[0]), int(cols[-1])
+            min_y, max_y = int(rows[0]), int(rows[-1])
             padding = 2
             min_x = max(0, min_x - padding)
             min_y = max(0, min_y - padding)
@@ -2965,25 +2971,12 @@ class ClusterUiRenderer:
         image = None
         try:
             image = rl.load_image(str(LFA_ICON_PATH))
-            if not rl.is_image_valid(image):
+            pixels = self._icon_rgba(image)
+            if pixels is None:
                 return None
-            if image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8:
-                rl.image_format(image, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
-
-            data = rl.ffi.cast("unsigned char *", image.data)
-            byte_count = image.width * image.height * 4
-            green_r, green_g, green_b = GREEN
-            for offset in range(0, byte_count, 4):
-                alpha = int(data[offset + 3])
-                if alpha == 0:
-                    continue
-                red = int(data[offset])
-                green = int(data[offset + 1])
-                blue = int(data[offset + 2])
-                if red >= 220 and green >= 220 and blue >= 220:
-                    data[offset] = green_r
-                    data[offset + 1] = green_g
-                    data[offset + 2] = green_b
+            mask = (pixels[..., 3] != 0) & (pixels[..., :3].min(axis=2) >= 220)
+            pixels[mask, :3] = GREEN
+            del pixels
 
             texture = rl.load_texture_from_image(image)
             if texture.id <= 0:

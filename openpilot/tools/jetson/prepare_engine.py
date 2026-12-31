@@ -26,13 +26,14 @@ else:
 
 ROOT = Path('/opt/carrot-jetlink')
 MODEL = 'openpilot/selfdrive/modeld/models/driving_supercombo.onnx'
+DIGEST_BLOCK_BYTES = 128 * 1024
 
 
 def digest(path):
   sha = hashlib.sha256()
   # Reuse the N16 trial's bounded read pattern on Python 3.10 too. Hashing
   # the installed model is part of the FE check before sampling headroom.
-  block = bytearray(128 * 1024)
+  block = bytearray(DIGEST_BLOCK_BYTES)
   view = memoryview(block)
   with Path(path).open('rb', buffering=0) as source:
     while count := source.readinto(block):

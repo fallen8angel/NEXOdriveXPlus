@@ -973,3 +973,41 @@ def test_corner_radar_detail_mode_still_obeys_display_budget() -> None:
 
   assert len(displayed) == cluster_scene.CORNER_RADAR_DISPLAY_POINT_LIMIT
   assert len({point.label for point in displayed}) == len(displayed)
+
+
+@pytest.mark.parametrize("icon", ["traffic", "wheel"])
+@pytest.mark.parametrize("case", ["pixels", "empty", "bad_format", "converted"])
+def test_hud_icon_pixels_and_ownership(monkeypatch, tmp_path, icon, case):
+  rl = cluster_renderer.rl
+  width, height = 15, 9
+  rgba = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
+  original = bytearray(width * height * 4)
+  if case != "empty":
+    for x, y, color in ((0, 0, (255, 255, 255, 0)), (1, 0, (219, 255, 255, 8)), (6, 4, (220, 220, 220, 9)),
+                        (13, 8, (255, 219, 255, 255)), (12, 7, (255, 255, 219, 255))):
+      pos = (y * width + x) * 4
+      original[pos:pos+4] = bytes(color)
+  data = rl.ffi.new("unsigned char[]", bytes(original))
+  image = SimpleNamespace(data=data, format=rgba if case in ("pixels", "empty") else 2, width=width, height=height)
+  texture = SimpleNamespace(id=1)
+  crops, uploads, freed = [], [], []
+  path = tmp_path / "sample.png"
+  path.touch()
+  monkeypatch.setattr(cluster_renderer, "LFA_ICON_PATH", path)
+  monkeypatch.setattr(rl, "load_image", lambda _: image)
+  monkeypatch.setattr(rl, "is_image_valid", lambda current: current is image)
+  monkeypatch.setattr(rl, "image_format", lambda obj, fmt: setattr(obj, "format", fmt) if case == "converted" else None)
+  monkeypatch.setattr(rl, "image_crop", lambda obj, rect: crops.append((rect.x, rect.y, rect.width, rect.height)))
+  monkeypatch.setattr(rl, "load_texture_from_image", lambda obj: uploads.append(obj) or texture)
+  monkeypatch.setattr(rl, "set_texture_filter", lambda *_: None)
+  monkeypatch.setattr(rl, "unload_image", freed.append)
+  renderer = ClusterUiRenderer()
+  result = renderer._load_alpha_cropped_icon_texture(path, "test") if icon == "traffic" else renderer._load_lfa_active_texture()
+  accepted = case != "bad_format" and (case != "empty" or icon == "wheel")
+  assert result is (texture if accepted else None)
+  assert uploads == ([image] if accepted else []) and freed == [image]
+  assert crops == ([(4, 2, 11, 7)] if accepted and icon == "traffic" else [])
+  if accepted and icon == "wheel" and case != "empty":
+    start = (4 * width + 6) * 4
+    original[start:start+3] = bytes(GREEN)
+  assert bytes(rl.ffi.buffer(data, len(original))) == original

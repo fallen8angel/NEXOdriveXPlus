@@ -556,10 +556,10 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import benchmark_engine, validate_outputs
   from openpilot.tools.jetson.trt_diagnostics import BuildSummary, instrument_builder, MODEL_SHA
-  from openpilot.tools.jetson.trt_observation import fe_plan_identity, verify_cleanup
+  from openpilot.tools.jetson.trt_observation import _reserve_fe_load, fe_plan_identity, verify_cleanup
 
   from openpilot.tools.jetson import fe_gelu
-  from openpilot.tools.jetson.prepare_engine import digest
+  from openpilot.tools.jetson.prepare_engine import DIGEST_BLOCK_BYTES, digest
 
   directory.mkdir(exist_ok=False)
   plan = directory / 'experiment.plan'
@@ -623,12 +623,15 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         if fe_plan_identity(plan.lstat()) != saved_plan:
           raise ValueError('FE plan changed after builder handoff')
 
-      def checked_plan_digest():
-        # Diagnostic writes and the sampler join can consume the remaining
-        # time. Preserve both admission checks across each full-plan read.
+      def checked_plan_digest(samples):
+        # The periodic sampler has stopped. A full-plan read still needs
+        # its own input block, including when all CUDA buffers are live.
+        check_trial_room()
+        _reserve_fe_load(DIGEST_BLOCK_BYTES, samples)
         check_saved_plan()
         check_trial_room()
         value = digest(plan)
+        _reserve_fe_load(0, samples)
         check_saved_plan()
         check_trial_room()
         return value
@@ -701,7 +704,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       minimum = fe_build_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE build reserve below 2 GiB or unknown')
-      plan_sha256 = checked_plan_digest()
+      plan_sha256 = checked_plan_digest(low_water)
       if row.get('serialized_plan_sha256') != plan_sha256:
         raise ValueError('Stored bytes differ from serialized FE plan')
     else:
@@ -744,7 +747,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       minimum = fe_load_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE load reserve below 2 GiB or unknown')
-      if checked_plan_digest() != row['plan_sha256']:
+      if checked_plan_digest(load_stats) != row['plan_sha256']:
         raise ValueError('FE plan changed during load')
     else:
       engine = engine_type(str(plan))
@@ -766,7 +769,6 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     if trial['name'] == fe_gelu.TRIAL:
       from openpilot.tools.jetson.model_accuracy import FP16_IMAGE_SCRATCH_BYTES, random_image
       from openpilot.tools.jetson.nexo_n16_candidate_strong_precision import inspect_bindings
-      from openpilot.tools.jetson.trt_observation import _reserve_fe_load
       # The pinned Jetlink engine copies exactly prod(shape) * itemsize bytes.
       # Check the actual CUDA registrations and storage layout before warm().
       inspect_bindings(engine, trt, input_count=6)

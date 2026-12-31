@@ -363,7 +363,8 @@ def test_stock_manager_owns_the_only_bind(agnos, tmp_path, monkeypatch, fault):
   def trusted(path):
     st = original(path)
     if path in (run, marker, run / 'mapped.json'):
-      return SimpleNamespace(st_uid=0, st_mode=st.st_mode & ~0o022, st_size=st.st_size)
+      return SimpleNamespace(st_uid=0, st_mode=st.st_mode & ~0o022, st_size=st.st_size,
+                             st_dev=st.st_dev, st_ino=st.st_ino, st_ctime_ns=st.st_ctime_ns)
     return st
   monkeypatch.setattr(Path, 'lstat', trusted)
   handlers = {}

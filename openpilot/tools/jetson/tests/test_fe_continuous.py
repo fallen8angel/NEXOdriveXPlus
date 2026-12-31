@@ -1811,6 +1811,46 @@ def test_continuous_counts_server_ring_resets_not_requested_flags(small_spec, mo
                    'empty_reply': frames, 'capacity_reply': frames}[fault]
 
 
+@pytest.mark.parametrize('name', ['feat_q', 'desire_q'])
+@pytest.mark.parametrize('stage', ['before', 'queued', 'reply'])
+@pytest.mark.parametrize('bit', [1, 0x8000])
+def test_replay_checks_latest_feedback_even_if_not_sampled(small_spec, monkeypatch, name, stage, bit):
+  from openpilot.tools.jetson import fe_jetlink
+  link = fe_jetlink.Replay(small_spec)
+  image = np.zeros(small_spec.warped_shape, np.uint8)
+  state = np.zeros(small_spec.packed_nelem, np.float32)
+  # At frame 149, the newest features have not entered the stride-4
+  # gather yet. The desire maximum also loses individual row contents.
+  for index in range(148):
+    link.exchange(image, state, index == 0, _zero)
+  queues, calls = link.session.host.loaded.queues, []
+  ring = getattr(queues, name)
+
+  def damage():
+    ring.buf[ring.head - 1].view(np.uint16).flat[-1] ^= bit
+
+  if stage == 'before':
+    damage()
+  else:
+    owner, method = (queues, 'step_into') if stage == 'queued' else (link.session, '_send')
+    original = getattr(owner, method)
+
+    def change(*args, **kwargs):
+      result = original(*args, **kwargs)
+      damage()
+      return result
+    monkeypatch.setattr(owner, method, change)
+
+  def run(feeds):
+    calls.append(1)
+    return _zero(feeds)
+
+  with pytest.raises(fe_jetlink.LinkError, match='queue history'):
+    link.exchange(image, state, stage == 'before', run)
+  assert link.client.dead and link.completed == 148
+  assert len(calls) == int(stage == 'reply')
+
+
 @pytest.mark.parametrize('name', ['img_q', 'big_img_q', 'feat_q', 'desire_q'])
 def test_reset_request_cannot_hide_changed_queue_before_send(small_spec, name):
   from openpilot.tools.jetson import fe_jetlink

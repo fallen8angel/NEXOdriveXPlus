@@ -139,9 +139,13 @@ def _service_fields(performance):
   if type(stamp) not in (int, float) or not -.001 <= time.monotonic() - stamp <= .25:
     return {}
   counters = _optional_charges(service_counters)
-  if 0 <= stamp <= 90 and -.001 <= time.monotonic() - stamp <= .025:
+  # Match boot_point's absolute cutoff even when the full sample was
+  # taken just before 90 s. Keep the independent service counters.
+  start = time.monotonic()
+  if 0 <= stamp <= 90 and start <= 90 and -.001 <= start - stamp <= .025:
     roles = _optional_charges(boot_processes)
-    if -.001 <= time.monotonic() - stamp <= .025:
+    end = time.monotonic()
+    if start <= end <= 90 and -.001 <= end - stamp <= .025:
       counters.update(roles)
   if not -.001 <= time.monotonic() - stamp <= .25:
     return {}

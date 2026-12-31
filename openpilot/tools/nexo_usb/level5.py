@@ -6834,16 +6834,27 @@ def agnos_owner_proof(interface, run=Path('/run/nexo-fe-bulk'), mount=Path('/dev
     info = path.lstat()
     require(info.st_uid == 0 and not info.st_mode & 0o022 and not path.is_symlink(), 'Untrusted AGNOS holder')
   require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 512, 'Invalid AGNOS mapping record')
-  data = json.loads(record.read_bytes())
+  # retain() atomically replaces or withdraws mapped.json without unbinding g1.
+  # Keep the same bounded receipt through its read, then recheck it after ep0.
+  with open(record, 'rb', opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW)) as source:
+    require(os.path.samestat(info, os.fstat(source.fileno())), 'Changed AGNOS receipt')
+    raw = source.read(513)
+    require(len(raw) == info.st_size, 'Changed AGNOS receipt size')
+  data = json.loads(raw)
   control = (mount / 'ep0').lstat()
-  ids = [int(row.split()[0]) for row in mounts.read_text().splitlines() if row.split()[4] == str(mount)
-         and row.split(' - ', 1)[1].split()[:2] == ['functionfs', 'nexo-ai']]
+  rows = [row for row in mounts.read_text().splitlines() if row.split()[4] == str(mount)]
+  require(len(rows) == 1 and not mount.is_symlink() and rows[0].split(' - ', 1)[1].split()[:2] == ['functionfs', 'nexo-ai'],
+          'Ambiguous AGNOS FunctionFS mount')
   require(isinstance(data, dict) and data.get('profile') == '18.4' and data.get('mapped') is True
           and type(data.get('interface')) is int and data['interface'] == interface == 3
           and type(data.get('mapped_since_ns')) is int and 0 < data['mapped_since_ns'] <= time.monotonic_ns()
           and type(data.get('pid')) is int and data['pid'] > 1 and Path(f"/proc/{data['pid']}").is_dir()
-          and ids == [data.get('mount_id')] and data.get('ep0') == [control.st_dev, control.st_ino],
-          'Stale or mismatched AGNOS mapping')
+          and type(data.get('mount_id')) is int and data['mount_id'] == int(rows[0].split()[0])
+          and stat.S_ISREG(control.st_mode) and data.get('ep0') == [control.st_dev, control.st_ino]
+          and all(type(n) is int for n in data['ep0']), 'Stale or mismatched AGNOS mapping')
+  require(os.path.samestat(control, (mount / 'ep0').lstat()), 'Changed AGNOS control endpoint')
+  current = record.lstat()
+  require(os.path.samestat(info, current) and info.st_ctime_ns == current.st_ctime_ns, 'Changed AGNOS receipt')
   return data
 
 
@@ -6911,9 +6922,9 @@ def bulk_target(net, ids, *, claimed=False):
       for ep in peer.glob('ep_*'):
         addr = number(ep / 'bEndpointAddress')
         require(not ep.is_symlink() and ep.name == f'ep_{addr:02x}' and addr not in occupied, 'Ambiguous AGNOS endpoint')
-        # Check transfer types as well as addresses. A valid opposite
-        # direction pair is not sufficient for the ADB or NCM data path.
-        transfer = number(ep / 'bmAttributes') & 3
+        # Match the complete AGNOS descriptor, including the upper bits.
+        # The NCM notification endpoint uses the periodic interrupt type.
+        transfer = number(ep / 'bmAttributes')
         if peer == ncm:
           require(transfer == 3 and 129 <= addr <= 143 and number(ep / 'wMaxPacketSize') == 16,
                   'Invalid NCM notification endpoint')

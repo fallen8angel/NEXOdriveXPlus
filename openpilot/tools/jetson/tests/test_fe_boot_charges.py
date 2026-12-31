@@ -107,7 +107,7 @@ def test_single_trace_does_not_restore_rate(case, capsys):
   assert 'PRIVATE' not in out and '초당' not in out
 
 
-@pytest.mark.parametrize('start,delay,valid', [(34., .02, True), (34., .026, False), (94., .002, False)])
+@pytest.mark.parametrize('start,delay,valid', [(34., .02, True), (34., .026, False), (94., .002, False), (89.99, .012, False)])
 def test_service_sampling_deadline(monkeypatch, start, delay, valid):
   calls = []
   monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: start + delay))
@@ -119,6 +119,22 @@ def test_service_sampling_deadline(monkeypatch, start, delay, valid):
   assert bool(calls) is valid
   assert ('hud_renderer_pid' in fields) is valid
   assert (fields['hud_anon_kb'], fields['shmem_kb']) == (500, 56)
+
+
+@pytest.mark.parametrize('finished', [90., 90.001])
+def test_boot_process_read_must_finish_in_first_90_seconds(monkeypatch, finished):
+  now = [89.995]
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(history, 'service_counters', lambda: {'hud_anon_kb': 500})
+
+  def roles():
+    now[0] = finished
+    return {'hud_renderer_pid': 15}
+
+  monkeypatch.setattr(history, 'boot_processes', roles)
+  fields = history._service_fields(dict(sample_monotonic=89.99))
+  assert fields['hud_anon_kb'] == 500
+  assert ('hud_renderer_pid' in fields) == (finished <= 90.)
 
 
 @pytest.mark.parametrize('fault', ['ambiguous', 'bad_member', 'too_many', 'changed', 'huge', 'unit', 'duplicate'])

@@ -59,7 +59,8 @@ def test_notification_releases_only_startup_barrier(tmp_path):
     assert receiver.recv(200).startswith(b'READY=1\nSTATUS=Holding AI ep0')
 
 
-@pytest.mark.parametrize('mode', ['match', 'wrong_slot', 'wrong_profile', 'stale_mount', 'other_ep0', 'untrusted', 'gone', 'symlink'])
+@pytest.mark.parametrize('mode', ['match', 'wrong_slot', 'wrong_profile', 'stale_mount', 'other_ep0', 'untrusted', 'gone', 'symlink',
+                                  'withdrawn', 'replaced', 'ep0_replaced', 'mount_float', 'ep0_float', 'overmount'])
 def test_host_mapping_correlation(tmp_path, monkeypatch, mode):
   run, mount = tmp_path / 'run', tmp_path / 'ffs'
   run.mkdir(mode=0o755)
@@ -69,6 +70,12 @@ def test_host_mapping_correlation(tmp_path, monkeypatch, mode):
   mounts = tmp_path / 'mountinfo'
   mounts.write_text(f'71 1 0:26 / {mount} rw - functionfs nexo-ai rw\n')
   proof = dict(profile='18.4', mapped=True, mapped_since_ns=1, pid=os.getpid(), interface=3, mount_id=71, ep0=[control.stat().st_dev, control.stat().st_ino])
+  if mode == 'mount_float':
+    proof.update(mount_id=71.)
+  if mode == 'ep0_float':
+    proof['ep0'][1] = float(proof['ep0'][1])
+  if mode == 'overmount':
+    mounts.write_text(mounts.read_text() + f'72 1 0:27 / {mount} rw - tmpfs tmpfs rw\n')
   if mode == 'wrong_profile':
     proof.update(profile='20.8')
   if mode == 'stale_mount':
@@ -86,13 +93,29 @@ def test_host_mapping_correlation(tmp_path, monkeypatch, mode):
   def owner(path):
     st = lstat(path)
     if path in (run, file):
-      return SimpleNamespace(st_uid=1 if mode == 'untrusted' else 0, st_mode=st.st_mode & ~0o022, st_size=st.st_size)
+      return SimpleNamespace(st_uid=1 if mode == 'untrusted' else 0, st_mode=st.st_mode & ~0o022, st_size=st.st_size,
+                             st_dev=st.st_dev, st_ino=st.st_ino, st_ctime_ns=st.st_ctime_ns)
     return st
   monkeypatch.setattr(Path, 'lstat', owner)
+  read = Path.read_text
+  def during_mount_check(path, *args, **kwargs):
+    if path == mounts:
+      # AGNOS can withdraw the receipt without unbinding the shared UDC.
+      if mode == 'withdrawn':
+        file.unlink()
+      if mode == 'replaced':
+        pending = run / 'pending'
+        pending.write_bytes(file.read_bytes())
+        pending.replace(file)
+      if mode == 'ep0_replaced':
+        control.rename(mount / 'previous')
+        control.touch()
+    return read(path, *args, **kwargs)
+  monkeypatch.setattr(Path, 'read_text', during_mount_check)
   if mode == 'match':
     assert level5.agnos_owner_proof(3, run, mount, mounts) == proof
   else:
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, FileNotFoundError) if mode == 'withdrawn' else ValueError):
       level5.agnos_owner_proof(2 if mode == 'wrong_slot' else 3, run, mount, mounts)
 
 
