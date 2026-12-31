@@ -633,6 +633,14 @@ def test_serial_history_crosses_148_detects_last_signed_zero_and_timeout(small_s
   assert report['bit_exact'] is report['within_pair_budget'] is report['gpu_verified'] is False
 
 
+def test_reference_hash_never_remaps_pixel_255_with_a_short_table(monkeypatch):
+  pixels = np.array([0, 254, 255], dtype=np.uint8)
+  arange = np.arange
+  monkeypatch.setattr(np, 'arange', lambda *args, **kwargs: arange(*args, **kwargs)[:-1])
+  with pytest.raises(ValueError, match='reference camera table'):
+    fe._input_hash({'img': pixels}, original=True)
+
+
 def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
   # This check must be independent of the candidate's conversion table.
   raw = np.arange(3 * 6144 + 7, dtype=np.uint8)

@@ -450,7 +450,8 @@ def test_renderer_allocation_policy_is_process_local(monkeypatch, mode, native):
   if native:
     assert encoder.native_panel_heap() is (mode == 'ok')
     assert calls == ([(-3, 262144)] if mode in ('ok', 'failed') else [])
-    assert not encoder._compact_warnings and dict(encoder.os.environ) == env
+    assert encoder._compact_warnings is (mode == 'ok')
+    assert dict(encoder.os.environ) == env
     return
   assert encoder.renderer_heap_trial() is (mode == 'ok')
   assert encoder._compact_warnings is (mode == 'ok')
@@ -797,3 +798,23 @@ def test_native_hud_only_changes_default_thp_policy(monkeypatch, current):
   monkeypatch.delenv('NEXO_FE_HUD_PIPE_TRIAL')
   assert encoder.native_panel_heap()
   assert calls == [(42, 0, 0, 0, 0)] + ([(41, 1, 0, 0, 0)] if current == 0 else [])
+
+
+@pytest.mark.parametrize('width', [462, 464])
+@pytest.mark.parametrize('option', [None, 'ENCODER', 'PIPE', 'YUV', 'RENDERER'])
+def test_native_warning_tiles_use_verified_panel_only(monkeypatch, width, option):
+  monkeypatch.setattr(encoder, '_compact_warnings', False)
+  monkeypatch.setattr(encoder, 'bound_panel_heap', lambda threshold: True)
+  monkeypatch.setattr(encoder, '_panel_small_pages', lambda: None)
+  for name in ('RENDERER', 'ENCODER', 'PIPE', 'YUV'):
+    monkeypatch.delenv(f'NEXO_FE_HUD_{name}_TRIAL', raising=False)
+  if option:
+    monkeypatch.setenv(f'NEXO_FE_HUD_{option}_TRIAL', '0')
+  expected = [encoder.waiting_frame(width, 1920, True, False, offline=i) for i in (False, True)]
+  encoder.waiting_frame.cache_clear()
+  encoder._waiting_rows.cache_clear()
+  assert encoder.native_panel_heap() is (option != 'RENDERER')
+  for offline, original in enumerate(expected):
+    rows = encoder._waiting_rows(width, 1920, True, False, bool(offline))
+    assert isinstance(rows, encoder._WarningTiles) is (option is None)
+    assert encoder.waiting_frame(width, 1920, True, False, offline=bool(offline)) == original

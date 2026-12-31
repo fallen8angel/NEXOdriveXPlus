@@ -243,7 +243,7 @@ def test_pending_allocation_uses_ram_after_inflight_sample(monkeypatch, fault):
   assert samples.get('incomplete', False) is (fault == 'missing')
 
 
-@pytest.mark.parametrize('fault', ('sampled', 'lost', 'current', 'exact'))
+@pytest.mark.parametrize('fault', ('sampled', 'lost', 'current', 'exact', 'timeout'))
 def test_reserve_after_last_plan_hash(runtime, monkeypatch, fault):  # noqa: F811
   from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor, trt_observation
   floor = supervisor.RUNTIME_FLOOR
@@ -270,13 +270,22 @@ def test_reserve_after_last_plan_hash(runtime, monkeypatch, fault):  # noqa: F81
     events.append('deserialize')
     return object()
 
+  def budget():
+    if fault == 'timeout' and events.count('hash') == 2:
+      raise TimeoutError('expired during second hash')
+
   observe.fe_load_samples = samples
+  observe.check_budget = budget
   monkeypatch.setattr(engine_experiments, 'fe_host_memory', read)
   monkeypatch.setattr(trt_observation, 'hashlib', SimpleNamespace(sha256=digest))
   native = SimpleNamespace(deserialize_cuda_engine=deserialize)
   if fault == 'exact':
     trt_observation._load_fe_plan(native, runtime.plan, expected, observe, reserve_map=True)
     assert events == ['hash', 'plan', 'hash', 'deserialize', 'deserialized', 'hash']
+  elif fault == 'timeout':
+    with pytest.raises(TimeoutError, match='second hash'):
+      trt_observation._load_fe_plan(native, runtime.plan, expected, observe, reserve_map=True)
+    assert events == ['hash', 'plan', 'hash']
   else:
     with pytest.raises(MemoryError, match='2 GiB'):
       trt_observation._load_fe_plan(native, runtime.plan, expected, observe, reserve_map=True)
@@ -319,7 +328,7 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
   assert all(raw.closed for raw in mappings) and not r.live
 
 
-@pytest.mark.parametrize('fault', ('ok', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
+@pytest.mark.parametrize('fault', ('ok', 'timeout_bind', 'timeout_mask', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
                                     'aux_missing', 'aux_active', 'aux_negative', 'aux_boolean', 'aux_float',
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'low_output', 'reset_alloc',
                                     'sampled_layout', 'sampled_stream', 'sampled_device', 'sampled_host', 'sampled_mask', 'sampled_lost', 'sampled_exact',
@@ -474,7 +483,20 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     monkeypatch.setattr('openpilot.tools.jetson.engine_experiments._host_memory',
                         lambda: dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=available()))
   checked = trt_observation.engine_class(r.vendor, fe_spec=spec)
-  if fault.startswith('sampled_'):
+  if fault in ('timeout_bind', 'timeout_mask'):
+    def observe(step):
+      r.events.append(step)
+    def budget():
+      if (r.events.count('bind') == 1 if fault == 'timeout_bind' else r.events.count('host_alloc') == 7):
+        raise TimeoutError('insufficient replay budget')
+    observe.check_budget = budget
+    with pytest.raises(TimeoutError, match='replay budget'):
+      checked(r.plan, expected_plan_sha256=plan, on_fe_load=observe)
+    devices, hosts = (1, 0) if fault == 'timeout_bind' else (7, 7)
+    assert r.events.count('malloc') == r.events.count('free') == devices
+    assert r.events.count('host_alloc') == r.events.count('host_free') == hosts
+    assert r.events.count('stream_create') == r.events.count('stream_destroy') == 1
+  elif fault.startswith('sampled_'):
     # Synchronous reads have recovered. Only the separate sampler saw pressure.
     from openpilot.tools.jetson.engine_experiments import _BuildSamples
     samples = _BuildSamples()

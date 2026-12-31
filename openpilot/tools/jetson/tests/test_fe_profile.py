@@ -183,6 +183,7 @@ def test_pump_charges_work_without_catch_up(monkeypatch):
 @pytest.mark.parametrize('mode', ['all', 'signed', 'late', 'preparation', 'nan', 'first_preparation', 'clock_reversal',
                                   'reversed_before_wait', 'overslept', 'hash_late', 'hash_reverse', 'late_then_reverse'])
 def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
+  from openpilot.tools.jetson.tests.test_fe_paced_guard import simulate_readback, simulate_reset
   np = pytest.importorskip('numpy')
   now, calls = [0], [0]
   inputs = [{'img': np.array([i], np.float16)} for i in range(148)]
@@ -203,8 +204,12 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
         now[0] += 100_000_000
       step('static' if i < 8 else 'recurrent', inputs[i])
   monkeypatch.setattr(fe, '_sequence', sequence)
-  def engine(feed):
-    assert feed is inputs[calls[0] % 148]
+
+  def engine(feed, *, expected, before_launch):
+    assert np.shares_memory(feed['img'], inputs[calls[0] % 148]['img']) and not feed['img'].flags.writeable
+    simulate_reset(before_launch, feed)
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feed)
     calls[0] += 1
     now[0] += 50_000_000 if mode == 'late' and calls[0] == 149 else 12_000_000
     if mode == 'clock_reversal' and calls[0] == 2:
@@ -213,6 +218,7 @@ def test_paced_9001_with_fake_clock_and_engine(monkeypatch, mode):
     if calls[0] == 150 and mode in ('signed', 'nan'):
       value[0, 1064] = -0. if mode == 'signed' else np.nan
     return dict(outputs=value)
+  engine.targeted_reset = True
   engine.io_readbacks = lambda: calls[0]
   outputs = tuple(('static' if i < 8 else 'recurrent', bytes(5152)) for i in range(148))
   hashes = [fe._input_hash(feed) for feed in inputs]

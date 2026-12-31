@@ -58,7 +58,7 @@ def fe_engine():
   'startup_raw_stale', 'startup_raw_nan', 'startup_raw_detached', 'startup_graph_stale', 'startup_graph_nan',
   'startup_graph_skipped_byte', 'startup_graph_detached', 'startup_graph_signed_zero', 'startup_graph_tail', 'startup_graph_missing', 'startup_none',
   'startup_graph_swap', 'startup_graph_after', 'startup_raw_overwrite', 'startup_graph_overwrite',
-  'transient_graph', 'transient_after_first', 'transient_before_final', 'timeout_after_first', 'timeout_before_final',
+  'transient_graph', 'transient_after_first', 'transient_before_final', 'timeout_after_first', 'timeout_before_final', 'timeout_load', 'timeout_feed',
   'feed_entry', 'feed_second', 'feed_unknown', 'feed_precision', 'feed_partial_model',
   'preload_low', 'preload_low_after', 'postload_low', 'postload_units', 'postload_duplicate', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered', 'load_total',
@@ -345,11 +345,16 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     slots = fe_gelu.PACED_FRAMES * fe_gelu.PERIOD_NS
     trigger = 1 if fault == 'timeout_after_first' else 5
     def clock():
+      if fault == 'timeout_load':
+        return deadline - slots + int('loaded' in phase)
+      if fault == 'timeout_feed':
+        return deadline - slots + int(bool(images))
       return deadline - slots + int(calls.count('run') >= trigger)
     monkeypatch.setattr(experiments, 'time', NS(monotonic_ns=clock, monotonic=lambda: clock() / 1e9))
     trial.update(paced=True, fe_deadline_ns=deadline)
   def load(path, *, expected_plan_sha256, on_fe_load=None):
     assert expected_plan_sha256 == hashlib.sha256(b'simulated').hexdigest()
+    assert callable(on_fe_load.check_budget)
     if fault == 'load_start':
       pytest.fail('low load-entry RAM reached the deserializer')
     for step in ('plan', 'deserialized', 'context'):
@@ -411,7 +416,11 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert row['inference_checkpoints']['warm' if fault == 'transient_graph' else 'benchmark'] == floor - 1024
     assert row['memory_after']['MemAvailable_bytes'] == floor
   elif fault.startswith('timeout_'):
-    assert calls == ['warm'] + ['run'] * trigger + ['close']
+    if fault in ('timeout_load', 'timeout_feed'):
+      assert len(images) == int(fault == 'timeout_feed') and calls == ['close']
+      assert all(not b.host.any() for b in items.values())
+    else:
+      assert calls == ['warm'] + ['run'] * trigger + ['close']
     assert row['failed_phase'] == 'fe_paced_budget' and row['paced_remaining_ns'] == slots - 1
   elif fault.startswith('dip_'):
     assert row['failed_phase'] == 'synthetic_inference' and 'MemoryError' in row['error']

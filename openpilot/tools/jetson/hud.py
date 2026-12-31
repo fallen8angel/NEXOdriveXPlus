@@ -170,8 +170,6 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
           rechecked = True
       now = time.monotonic()
       remaining = source['updated'] + .5 - now if source is not None else None
-      if rechecked:
-        HUD_TRACE.event('render_snapshot_recheck', now=now, remaining_s=remaining)
       elapsed = now - started
       RENDER_TIMING['render_expired'] = elapsed >= .5
       changed = current is not None and source.get('hud_ncm_session') != current.get('hud_ncm_session')
@@ -194,6 +192,13 @@ def guarded_capture(capture, source_for_frame=None, startup=None):
                   else 'received_snapshot_expired' if finite(rx) and 0 <= now - rx < .5
                   else 'hud_receive_delayed')
       same_vehicle = mode == last_mode == 'vehicle'
+      if rechecked:
+        # A recovered read can still stall on the same trace lock as input().
+        # Keep the original timestamp and lease. Preserve transition order.
+        if same_vehicle:
+          after_capture.callback(HUD_TRACE.event, 'render_snapshot_recheck', now=now, remaining_s=remaining)
+        else:
+          HUD_TRACE.event('render_snapshot_recheck', now=now, remaining_s=remaining)
       if mode != last_mode or (reason and last_gap and reason != last_gap['reason']):
         if reason:
           from openpilot.tools.jetson.health import boot_identity

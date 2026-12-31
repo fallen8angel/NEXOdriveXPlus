@@ -194,7 +194,8 @@ def test_panel_clock_sample_cannot_hide_expired_slot(monkeypatch, skew):
 
 
 @pytest.mark.parametrize('missing', ['launch', 'readbacks'])
-def test_jetlink_gpu_checks_must_travel_together(monkeypatch, missing):
+@pytest.mark.parametrize('jetlink', [False, True])
+def test_gpu_checks_must_travel_together(monkeypatch, missing, jetlink):
   import sys
   # A CPU probe has neither GPU hook. A partial GPU wrapper must not be
   # mistaken for such a probe or be allowed to skip the pre-launch deadline.
@@ -210,7 +211,7 @@ def test_jetlink_gpu_checks_must_travel_together(monkeypatch, missing):
   else:
     run.targeted_reset = True
   with pytest.raises(ValueError, match='incomplete GPU'):
-    fe._paced_frames(None, run, lambda step: started.append(1), 148, clock=lambda: 0, sleep=None, observe=None, jetlink=True)
+    fe._paced_frames(None, run, lambda step: started.append(1), 148, clock=lambda: 0, sleep=None, observe=None, jetlink=jetlink)
   assert not started
 
 

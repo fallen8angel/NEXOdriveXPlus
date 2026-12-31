@@ -35,14 +35,19 @@ def _detached():
   return gadgets[0]
 
 
-def _guard():
-  g1 = _detached()
+def _check_isolation():
   _require(lte_share.offroad(), 'Offroad required')
   try:
     _ENABLED.lstat()
   except FileNotFoundError:
-    return g1
+    return
   raise RuntimeError('Jetlink enabled')
+
+
+def _guard():
+  g1 = _detached()
+  _check_isolation()
+  return g1
 
 
 def _base(g1, *, published=False, agnos=False):
@@ -105,19 +110,36 @@ class PreparedBulk:
       operation()
       self._owned.pop()
 
-  def confirm_agnos(self, interface):
-    """Correlate the host proof with the enabled interface on this exact ep0. No USB writes."""
+  def _ai_identities(self):
+    # A successful reverse mapping belongs to the held descriptor. It cannot
+    # attest a replacement endpoint or link published under the same name.
+    g1 = _ROOT / 'g1'
+    paths = (_MOUNT / 'ep0', _MOUNT / 'ep1', _MOUNT / 'ep2', g1 / 'functions' / _FUNCTION, g1 / 'configs/c.1' / _FUNCTION)
+    identities = tuple(_identity(path) for path in paths)
+    held = os.fstat(self.ep0)
+    _require((held.st_dev, held.st_ino) == identities[0], 'Changed AI control endpoint')
+    return identities
+
+  def _verify_bound_owner(self):
     from openpilot.tools.nexo_usb.level5 import bulk_gadget
-    _require(self._agnos is not None and self.ep0 is not None, 'No prepared AGNOS interface')
-    _require(type(interface) is int and 0 <= interface <= 255 and lte_share.offroad(), 'Invalid interface or bench state')
-    profile, identities, mount = self._agnos
+    _check_isolation()
+    _, identities, mount, ai = self._agnos
     g1 = _ROOT / 'g1'
     _require(_mount_id() == mount and _agnos_base(g1, published=True, bound=True) == identities, 'Changed AGNOS owner')
     _require(bulk_gadget() == _AGNOS_IDS, 'Changed AGNOS USB identity')
+    _require(self._ai_identities() == ai, 'Changed AI interface')
+
+  def confirm_agnos(self, interface):
+    """Correlate the host proof with the enabled interface on this exact ep0. No USB writes."""
+    _require(self._agnos is not None and self.ep0 is not None, 'No prepared AGNOS interface')
+    _require(type(interface) is int and 0 <= interface <= 255, 'Invalid interface')
+    self._verify_bound_owner()
     # linux/usb/functionfs.h FUNCTIONFS_INTERFACE_REVMAP = _IO('g', 128).
     # The AI descriptor declares exactly one local interface, numbered zero.
     _require(fcntl.ioctl(self.ep0, 0x6780, interface) == 0, 'Wrong AI interface')
-    return dict(profile=profile, interface=interface, mapped=True)
+    # A blocking ioctl must not certify a session that changed while waiting.
+    self._verify_bound_owner()
+    return dict(profile=self._agnos[0], interface=interface, mapped=True)
 
   def _close(self):
     fd, self.ep0 = self.ep0, None
@@ -185,7 +207,7 @@ def prepare_agnos_before_bind(*, disconnected_bench, exclusive_owner):
   owner = _prepare(agnos=True)
   try:
     _require(_agnos_base(_guard(), published=True, bound=False) == identities, 'Changed AGNOS base')
-    owner._agnos = (profile['setup'], identities, _mount_id())
+    owner._agnos = (profile['setup'], identities, _mount_id(), owner._ai_identities())
   except BaseException:
     owner.release_after_unbind()
     raise

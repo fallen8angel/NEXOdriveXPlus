@@ -499,6 +499,9 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
     # Build the reference table independently from Jetlink's candidate LUT.
     # 6144 uint16 results + temporary intp indices fit in 60 KiB on 64-bit.
     table = np.arange(256, dtype=np.float16).view(np.uint16)
+    # As for the candidate, wrap is safe only for a complete byte domain.
+    if table.shape != (256,):
+      raise ValueError('Incomplete FE reference camera table')
     scratch = np.empty(6144, np.uint16)
   for name, value in sorted(feeds.items()):
     image = original and name in ('img', 'big_img')
@@ -511,7 +514,7 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
       flat = value.reshape(-1)
       for start in range(0, flat.size, scratch.size):
         part = flat[start:start + scratch.size]
-        digest.update(np.take(table, part, out=scratch[:part.size], mode='clip'))
+        digest.update(np.take(table, part, out=scratch[:part.size], mode='wrap'))
     elif hash_progress is not None and name in ('big_img', 'img'):
       # A header or the intervening state tensors can consume the rest of
       # the slot before the next camera starts. Check before touching it.
@@ -1541,10 +1544,10 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   # CPU callable can exercise the schedule but cannot prove GPU execution.
   readbacks = _readback_counter(run)
   targeted_reset = getattr(run, 'targeted_reset', False) is True
-  # Jetlink CPU probes have neither hook. A partial GPU adapter can count
-  # readbacks yet silently skip the per-frame sentinel and launch deadline.
-  if jetlink and targeted_reset != (readbacks is not None):
-    raise ValueError('FE Jetlink replay has incomplete GPU checks')
+  # CPU probes have neither hook. The direct control and Jetlink replay
+  # must both check the sentinel and launch deadline before counting D2H.
+  if targeted_reset != (readbacks is not None):
+    raise ValueError('FE replay has incomplete GPU checks')
   before = readbacks() if readbacks is not None else 0
   if type(before) is not int or before < 0:
     raise ValueError('Invalid FE readback count')

@@ -48,6 +48,7 @@ def _panel_small_pages():
 
 
 def native_panel_heap():
+  global _compact_warnings
   # Dedicated native child only. Respect explicit trial and opt-out settings.
   if 'NEXO_FE_HUD_RENDERER_TRIAL' in os.environ:
     return False
@@ -55,6 +56,9 @@ def native_panel_heap():
     return False
   if not any('NEXO_FE_HUD_' + key + '_TRIAL' in os.environ for key in ('ENCODER', 'YUV', 'PIPE')):
     _panel_small_pages()
+    # Keep the two lossless tile tables after the full warnings are released.
+    # Leave the startup and per-frame heap thresholds independent of the trial.
+    _compact_warnings = True
   return True
 
 

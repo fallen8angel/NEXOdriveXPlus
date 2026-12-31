@@ -268,3 +268,60 @@ def test_launcher_during_background_fetch(tmp_path):
   (tmp_path / '.git/FETCH_HEAD').write_text(rev+'\t\tother\n')
   result = launch(*argv)
   assert result.returncode == 65 and 'SIMULATED' not in result.stdout and ref in result.stderr
+
+  # The FE trial has its own explicitly fetched history. Neither a stale
+  # overnight ref nor a racing FETCH_HEAD should authorize another commit.
+  fe = 'refs/remotes/origin/research/nexo-fe-hud-ai-parity'
+  git('update-ref', fe, rev)
+  (tmp_path / '.git/FETCH_HEAD').write_text(base+'\t\tbranch NEXO\n')
+  result = launch(*argv)
+  assert result.returncode == 0 and 'SIMULATED' in result.stdout, result.stderr
+  git('update-ref', fe, base)
+  git('update-ref', ref, rev)
+  result = launch(*argv)
+  assert result.returncode == 65 and 'SIMULATED' not in result.stdout and fe in result.stderr
+
+
+def test_fe_owner_verifies_archive_against_current_branch(tmp_path):
+  env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+  env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+
+  def git(*args):
+    return subprocess.check_output(['git', '-c', 'user.name=Offline', '-c', 'user.email=test@example.invalid', *args],
+                                   cwd=tmp_path, env=env, text=True).strip()
+
+  git('init', '-q')
+  git('commit', '--allow-empty', '-qm', 'older branch')
+  base = git('rev-parse', 'HEAD')
+  tools = Path(bench.__file__).parents[1]
+  paths = [f'nexo_usb/{k}.py' for k in ('level5', 'agnos_owner', 'agnos_image', 'agnos_session', 'bulk_prebind')]
+  paths += [f'jetson/transport/{k}.py' for k in ('base', 'ffs', 'priority', 'protocol', 'watchdog')]
+  for name in paths + ['jetson/LICENSE.jetlink', 'jetson/lte_share.py', 'nexo_usb/home_bench.sh']:
+    path = tmp_path / 'openpilot/tools' / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes((tools/name).read_bytes())
+  git('add', '.')
+  git('commit', '-qm', 'FE bundle')
+  rev = git('rev-parse', 'HEAD')
+  fe = 'refs/remotes/origin/research/nexo-fe-hud-ai-parity'
+  old = 'refs/remotes/origin/research/nexo-overnight-validation'
+  git('update-ref', fe, rev)
+  git('update-ref', old, base)
+  script = (tools/'nexo_usb/home_session.sh').read_text().replace('/data/openpilot', str(tmp_path))
+  script = script.replace('mktemp -d /tmp/', f'mktemp -d {tmp_path}/')
+
+  def verify():
+    return subprocess.run(['bash', '-c', script, 'home_session', rev, '--verify-only'], env=env, cwd=tmp_path,
+                          capture_output=True, text=True, timeout=15)
+
+  result = verify()
+  assert result.returncode == 0 and f'verified_commit={rev}' in result.stdout, result.stderr
+  git('update-ref', fe, base)
+  git('update-ref', old, rev)
+  result = verify()
+  assert result.returncode == 65 and fe in result.stderr and 'verified_commit' not in result.stdout
+  git('update-ref', '-d', fe)
+  git('update-ref', '-d', old)
+  (tmp_path / '.git/FETCH_HEAD').write_text(rev+'\t\tunrelated\n')
+  result = verify()
+  assert result.returncode == 65 and 'verified_commit' not in result.stdout

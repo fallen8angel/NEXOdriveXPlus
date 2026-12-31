@@ -1054,3 +1054,35 @@ def test_completed_frame_cannot_flush_the_next_render_poll(stream, monkeypatch, 
   assert state['panel_gap_count'] == 0 and state['vehicle_writes'] == 1 + int(next_picture == 'vehicle')
   assert state['encoder_expired_count'] == int(next_picture == 'expired')
   assert panel.brightness == 65
+
+
+@pytest.mark.parametrize('age', [.20, .42])
+def test_recovered_snapshot_trace_does_not_hold_up_steady_vehicle(stream, monkeypatch, tmp_path, age):
+  from contextlib import nullcontext
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  scene = {'session': 's', 'hud_ncm_session': 'n', 'params': {'IsOnroad': 'MQ=='}}
+  monkeypatch.setattr(hud, 'read_snapshot', lambda **kw: None if kw and stream.clock[0] == 10.1 else scene)
+  monkeypatch.setattr(hud, 'wait_for_snapshot', lambda *a, **kw: scene.copy())
+  render = hud.guarded_capture(lambda: nullcontext((b'vehicle', 80, 32)), lambda: scene)
+  record = stream.trace.event
+
+  def delayed(kind, **kw):
+    if kind == 'render_snapshot_recheck':
+      stream.clock[0] += .060
+    return record(kind, **kw)
+
+  monkeypatch.setattr(stream.trace, 'event', delayed)
+  for tick in (10., 10.1, 10.2):
+    stream.clock[0] = tick
+    scene['updated'] = tick - age
+    with render() as frame:
+      stream.pipe.submit_rgba(*frame)
+      ready = stream.clock[0] + .032
+    stream.clock[0] = max(stream.clock[0], ready)
+    stream.pipe._hud_access_unit(b'vehicle')
+  report = stream.trace.snapshot()
+  retry, = [e for e in report['events'] if e['kind'] == 'render_snapshot_recheck']
+  assert retry['at_mono'] == 10.1 and retry['remaining_s'] == pytest.approx(.5 - age)
+  ends = [at for cmd, _, at in stream.writes if cmd == 121][1::2]
+  assert [b - a for a, b in zip(ends, ends[1:], strict=False)] == pytest.approx([.128, .072])
+  assert report['vehicle_writes'] == 3 and report['panel_gap_count'] == stream.pipe.hud_expired_frames == 0

@@ -232,6 +232,85 @@ def test_agnos_retains_control_endpoint(agnos, version, fault, monkeypatch):
     owner.confirm_agnos(3)
 
 
+@pytest.mark.parametrize('fault', ['onroad', 'enabled', 'suspend', 'ncm', 'adb', 'mount'])
+def test_reverse_map_cannot_attest_a_changed_owner(agnos, monkeypatch, fault):
+  g = agnos
+  owner = hook.prepare_agnos_before_bind(disconnected_bench=True, exclusive_owner=True)
+  g.bind.write_text('a600000.dwc3')
+  state = g.controllers / 'a600000.dwc3' / 'state'
+  old_state = state.read_text()
+  old_mount = g.mount_id
+
+  def change(*_):
+    if fault == 'onroad':
+      monkeypatch.setattr(hook.lte_share, 'offroad', lambda: False)
+    elif fault == 'enabled':
+      hook._ENABLED.touch()
+    elif fault == 'suspend':
+      state.write_text('suspended')
+    elif fault == 'mount':
+      g.mount_id += 1
+    else:
+      name = 'ncm.0' if fault == 'ncm' else 'ffs.adb'
+      (g.config / name).rename(g.config.parent / 'prior')
+      (g.config / name).symlink_to(g.g1 / 'functions' / name)
+    return 0
+
+  monkeypatch.setattr(hook.fcntl, 'ioctl', change)
+  try:
+    with pytest.raises((RuntimeError, ValueError)):
+      owner.confirm_agnos(3)
+    assert g.calls == ['/bin/mount'] and owner.ep0 is not None and g.link.is_symlink()
+    assert g.bind.read_text() == 'a600000.dwc3'
+  finally:
+    g.mount_id = old_mount
+    state.write_text(old_state)
+    g.bind.write_text('')
+    owner.release_after_unbind()
+
+
+@pytest.mark.parametrize('change', ['link', 'function', 'ep0', 'ep1', 'ep2', 'descriptor', 'enabled'])
+def test_agnos_mapping_is_bound_to_prepared_ai_resources(agnos, change, monkeypatch):
+  g = agnos
+  owner = hook.prepare_agnos_before_bind(disconnected_bench=True, exclusive_owner=True)
+  g.bind.write_text('a600000.dwc3')
+  calls = []
+  monkeypatch.setattr(hook.fcntl, 'ioctl', lambda *args: calls.append(args) or 0)
+  if change == 'descriptor':
+    saved = owner.ep0
+    owner.ep0 = hook.os.open(g.mount / 'ep1', hook.os.O_RDONLY)
+  elif change == 'enabled':
+    hook._ENABLED.touch()
+  else:
+    path = {'link': g.link, 'function': g.function}.get(change, g.mount / change)
+    original = path.rename(g.g1.parent / 'prior')
+    if change == 'link':
+      path.symlink_to(g.function)
+    elif change == 'function':
+      path.mkdir()
+    else:
+      path.touch()
+  try:
+    with pytest.raises(RuntimeError):
+      owner.confirm_agnos(3)
+    assert not calls and g.calls == ['/bin/mount'] and g.bind.read_text() == 'a600000.dwc3'
+    assert all((g.config / name).is_symlink() for name in ('ncm.0', 'ffs.adb', 'ffs.nexo-ai'))
+  finally:
+    if change == 'descriptor':
+      hook.os.close(owner.ep0)
+      owner.ep0 = saved
+    elif change == 'enabled':
+      hook._ENABLED.unlink()
+    else:
+      if change == 'function':
+        path.rmdir()
+      else:
+        path.unlink()
+      original.rename(path)
+    g.bind.write_text('')
+    owner.release_after_unbind()
+
+
 @pytest.mark.parametrize('fault', ['version', 'layout', 'alias', 'identity', 'unknown', 'live'])
 def test_agnos_unknown_owner_does_not_touch_gadget(agnos, fault, monkeypatch):
   g = agnos
@@ -253,7 +332,7 @@ def test_agnos_unknown_owner_does_not_touch_gadget(agnos, fault, monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['normal', 'setup', 'wrong_version', 'not_requested', 'live', 'opt_out',
-                                   'signal_before_ready', 'notify', 'suspend', 'proof_denied'])
+                                   'signal_before_ready', 'notify', 'suspend', 'proof_denied', 'changed_during_mapping'])
 def test_stock_manager_owns_the_only_bind(agnos, tmp_path, monkeypatch, fault):
   """A local sequencer stands in for systemd and set_adb.sh. No real mounts or controller."""
   from openpilot.tools.nexo_usb import agnos_owner as daemon
@@ -293,6 +372,9 @@ def test_stock_manager_owns_the_only_bind(agnos, tmp_path, monkeypatch, fault):
     assert op == 0x6780 and number == 3 and os.fstat(fd).st_ino == (g.mount / 'ep0').stat().st_ino
     if fault == 'proof_denied':
       raise OSError('unmapped')
+    if fault == 'changed_during_mapping' and len(events) == 2:
+      (g.mount / 'ep1').rename(tmp_path / 'held')
+      (g.mount / 'ep1').touch()
     return 0
   monkeypatch.setattr(hook.fcntl, 'ioctl', ioctl)
   events = []
@@ -319,7 +401,7 @@ def test_stock_manager_owns_the_only_bind(agnos, tmp_path, monkeypatch, fault):
     assert seconds == .25 and g.link.is_symlink() and g.bind.read_text() == 'a600000.dwc3'
     assert (g.config / 'ncm.0').is_symlink() and (g.config / 'ffs.adb').is_symlink()
     path = run / 'mapped.json'
-    if fault == 'proof_denied' or state.read_text() == 'suspended':
+    if fault == 'proof_denied' or state.read_text() == 'suspended' or (tmp_path / 'held').exists():
       assert not path.exists()
     else:
       info = json.loads(path.read_text())
@@ -330,20 +412,24 @@ def test_stock_manager_owns_the_only_bind(agnos, tmp_path, monkeypatch, fault):
       handlers[daemon.signal.SIGTERM]()
       if fault == 'suspend':
         state.write_text('suspended')
-    elif fault == 'suspend' and len(events) == 2:
-      state.write_text('configured')
+    elif fault in ('suspend', 'changed_during_mapping') and len(events) == 2:
+      if fault == 'suspend':
+        state.write_text('configured')
+      else:
+        (tmp_path / 'held').replace(g.mount / 'ep1')
       events.append('resume')
     else:
       events.append('stock_unbind')
       g.bind.write_text('')
   monkeypatch.setattr(daemon.time, 'sleep', step)
-  if fault in ('normal', 'suspend', 'proof_denied'):
+  if fault in ('normal', 'suspend', 'proof_denied', 'changed_during_mapping'):
     daemon.main()
-    assert events == ['stock_bind', 'hold'] + (['resume'] if fault == 'suspend' else []) + ['stock_unbind']
+    resumed = fault in ('suspend', 'changed_during_mapping')
+    assert events == ['stock_bind', 'hold'] + (['resume'] if resumed else []) + ['stock_unbind']
     if fault == 'proof_denied':
       assert not proofs
     else:
-      assert len(proofs) == 2 and (proofs[0] != proofs[1]) is (fault == 'suspend')
+      assert len(proofs) == 2 and (proofs[0] != proofs[1]) is resumed
   else:
     with pytest.raises((RuntimeError, OSError)):
       daemon.main()

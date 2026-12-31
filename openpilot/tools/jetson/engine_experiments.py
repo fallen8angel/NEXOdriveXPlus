@@ -709,12 +709,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         # Keep the same sampler visible between named checkpoints. A recovered
         # synchronous read must not restart allocation after a recorded breach.
         guard_load.fe_load_samples = load_stats
+        guard_load.check_budget = check_paced_room
         check_paced_room()
         engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'], on_fe_load=guard_load)
         row['postload_available_bytes'] = fe_host_memory().get('MemAvailable_bytes')
       minimum = fe_load_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE load reserve below 2 GiB or unknown')
+      check_paced_room()
       if plan.is_symlink() or not plan.is_file() or digest(plan) != row['plan_sha256']:
         raise ValueError('FE plan changed during load')
     else:
@@ -755,6 +757,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         image = name in ('img', 'big_img')
         images_ready = 'big_img' in feeds and 'img' in feeds
         _reserve_fe_load(pending + (0 if images_ready else FP16_IMAGE_SCRATCH_BYTES))
+        check_paced_room()
         # A float64 zero temporary for features_buffer otherwise remains
         # live through the second image draw. Preserve positive FP16 zeros.
         feeds[name] = random_image(rng, binding.shape, binding.dtype) if image else np.zeros(binding.shape, dtype=binding.dtype)
