@@ -808,10 +808,10 @@ def reset_gpu_buffers(engine, expected=None, checkpoint=None):
 def gpu_snapshot(engine, runner, stages=None, expected=None, before_launch=None):
   try:
     host = reset_gpu_buffers(engine, expected, getattr(before_launch, 'reset_checkpoint', None))
-    if stages is not None:
-      stages.append(time.perf_counter_ns())
     if before_launch is not None:
       before_launch()
+    if stages is not None:
+      stages.append(time.perf_counter_ns())  # Guard time belongs to setup, still inside the full call.
   except BaseException:
     # A partial reset may already have enqueued asynchronous reads of the
     # pinned mask. Complete them before releasing or reusing these buffers.
@@ -1043,7 +1043,7 @@ def _readback_delta(readbacks, before, calls):
   return current - before
 
 
-def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
+def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False, check_room=None):
   import numpy as np
   run = replay if replay is not None else pinned_replay(engine)[0]
   wanted = tuple(_verified_frames(baseline[2])) if baseline is not None else None
@@ -1058,7 +1058,15 @@ def gpu_check(trial, engine, *, baseline=None, replay=None, jetlink=False):
 
   def audited(feeds, **options):
     nonlocal calls
+    # The measured, raw and repeat calls all precede the paced trial.
+    # Protect its remaining slots and the memory floor even if a reset
+    # blocks and the transient dip recovers before the next readback.
+    if check_room is not None:
+      check_room()
+      options['before_launch'] = check_room
     output = run(_readonly_feeds(feeds), **options)
+    if check_room is not None:
+      check_room()
     calls += 1
     _readback_delta(readbacks, before, calls)
     return output

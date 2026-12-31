@@ -629,10 +629,11 @@ def hud_brightness(resolve):
   return brightness
 
 
-def display_class(original, *, native=False):
+def display_class(original, *, native=False, supervised_trace=False):
   from openpilot.tools.jetson.panel_events import observed_panel
   class Display(observed_panel(original, 'vehicle')):
     next_status = 0.
+    _supervised_trace = native and supervised_trace
     _stream_brightness = None
     _bound_retries = False
     _completed_picture = None
@@ -809,9 +810,10 @@ def display_class(original, *, native=False):
                       'snapshot_age_s': started - received if finite(received) else None,
                       'panel_send_ms': (now - started) * 1000, **RENDER_TIMING,
                       'display_mode': mode, 'hud_pipeline_trace': trace})
-          # Read-only diagnostic file for the next blackout capture. This is
-          # written at most once per .5 s, never once per encoded chunk.
-          atomic_json(RUNTIME / 'hud-pipeline-trace.json', trace)
+          # A supervised native renderer has already published the trace in
+          # the heartbeat. Keep the second diagnostic write off the USB path.
+          if not self._supervised_trace:
+            atomic_json(RUNTIME / 'hud-pipeline-trace.json', trace)
         except OSError:
           pass  # Optional diagnostics must not tear down a successful panel write.
         self.next_status = now + .5
@@ -1047,6 +1049,30 @@ def _prepare_draws(renderer, rl):
       rl.end_texture_mode()
 
 
+def _empty_panel_background(renderer):
+  # Only this FE asset is fully transparent. The pinned draw function
+  # returns on None, before drawing speed, gear or any other overlay.
+  if RENDER_TIMING.get('native_panel_heap') is not True:
+    return None
+  import hashlib
+  from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA
+  try:
+    loader = type(renderer)._load_icon_texture
+    draw = type(renderer)._draw_speed_panel_bg
+    if ((renderer.width, renderer.height) != (1920, 480)
+        or '_load_icon_texture' in vars(renderer) or '_draw_speed_panel_bg' in vars(renderer)
+        or renderer._speed_bg_texture is not None or draw.__code__.co_filename != loader.__code__.co_filename
+        or hashlib.sha256(Path(draw.__code__.co_filename).read_bytes()).hexdigest() != FE_RENDERER_SHA):
+      return None
+    path = draw.__globals__['SPEED_BG_PATH']
+    if (path.stat().st_size == 3329 and
+        hashlib.sha256(path.read_bytes()).hexdigest() == '95f069c3afa810e6f4fb0f78cfe9509837c9e333bd7f7a16b90d094535b7eef1'):
+      return path
+  except (AttributeError, KeyError, OSError, TypeError):
+    pass
+  return None
+
+
 def _open_hidden(open_renderer, renderer, rl, kwargs):
   # Only in the dedicated Jetson USB child. The full-size scene and upload
   # targets are separate FBOs. Avoid an unused 1920x480 X11 back buffer.
@@ -1058,10 +1084,18 @@ def _open_hidden(open_renderer, renderer, rl, kwargs):
       return init(32, 32, title)
     return init(width, height, title)
 
+  empty = _empty_panel_background(renderer)
+  if empty is not None:
+    load = renderer._load_icon_texture
+    def load_visible(path, label):
+      return None if path == empty else load(path, label)
+    renderer._load_icon_texture = load_visible
   rl.init_window = init_hidden
   try:
     return open_renderer(renderer, **kwargs)
   finally:
+    if empty is not None and renderer._load_icon_texture is load_visible:
+      del renderer._load_icon_texture
     if rl.init_window is init_hidden:
       rl.init_window = init
 
@@ -1167,6 +1201,12 @@ def trim_after_assets(open_renderer, rl=None):
         try:
           from openpilot.tools.jetson import hud_tpms
           if hud_tpms.compact(renderer, rl):
+            if RENDER_TIMING.get('native_panel_heap') is True:
+              try:
+                from openpilot.tools.jetson.hud_font import compact_lane
+                compact_lane(renderer, rl)
+              except (AttributeError, ImportError, MemoryError, OSError, TypeError, ValueError):
+                pass  # Still warm up the scene on the original texture.
             _prepare_draws(renderer, rl)
             from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
             trim_glibc_heap()
@@ -1214,6 +1254,9 @@ def _main():
   sys.path.insert(0, str(root / 'openpilot/selfdrive/carrot/cluster'))
   RUNTIME.mkdir(parents=True, exist_ok=True)
   child = '--renderer-child' in sys.argv
+  supervised_trace = child and native and '--supervised-trace' in sys.argv
+  if supervised_trace:
+    sys.argv.remove('--supervised-trace')
   if child:
     sys.argv.remove('--renderer-child')
     import ctypes
@@ -1234,7 +1277,7 @@ def _main():
     from cluster_usb_display import find_supported_usb_product
     command = [sys.executable, '-m', 'openpilot.tools.jetson.hud', '--renderer-child']
     if native:
-      command.append('--native-jetlink')
+      command.extend(('--native-jetlink', '--supervised-trace'))
     command.extend(sys.argv[1:])
     from openpilot.tools.jetson.performance_history import PerformanceHistoryMonitor
     with PerformanceHistoryMonitor(), (RUNTIME / 'hud.lock').open('w') as lock:
@@ -1295,7 +1338,7 @@ def _main():
 
     cluster.find_supported_usb_product = require_display
     cluster.resolved_usb_brightness = hud_brightness(cluster.resolved_usb_brightness)
-    cluster.TuringUsbDisplay = display_class(cluster.TuringUsbDisplay, native=native)
+    cluster.TuringUsbDisplay = display_class(cluster.TuringUsbDisplay, native=native, supervised_trace=supervised_trace)
     # This injection affects only the optional Jetson renderer process.
     # On Comma the original standalone cluster clock stays unchanged.
     cluster.current_wall_clock_text = hud_clock_text

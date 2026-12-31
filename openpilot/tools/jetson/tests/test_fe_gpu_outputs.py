@@ -423,7 +423,9 @@ def test_pinned_output_must_be_refreshed_on_every_call(monkeypatch, stage, fault
     assert not report['bit_exact'] and report[group]['different_values'] == 1
     assert report[group]['first_index'] == 2575
   elif fault == 'valid':
-    report = fe.gpu_check({}, engine, baseline=baseline)
+    checks = []
+    report = fe.gpu_check({}, engine, baseline=baseline, check_room=lambda: checks.append(len(calls)))
+    assert checks == [count for i in range(444) for count in (i, i, i + 1)]
     assert report['bit_exact']
     for key in ('input_hash_ms', 'input_setup_ms', 'engine_sync_ms', 'readback_check_ms'):
       stage_times = report[key]

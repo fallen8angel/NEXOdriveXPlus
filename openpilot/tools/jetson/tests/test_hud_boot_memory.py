@@ -651,3 +651,54 @@ def test_fe_plain_text_uses_one_by_value_position_and_original_layout(monkeypatc
   assert len(positions) == 1
   assert calls == [('ko', '경고'.encode(), xy, 75., 1.5, tint) for xy in
                    ((50., 17.5), (13., 17.5), (31.5, 17.5), (50., 25.))] + [('latin', b'P', (-10., 12.5), 30., 1., tint)]
+
+
+@pytest.mark.parametrize('case', ['clear', 'visible', 'foreign', 'legacy', 'instance', 'failure'])
+def test_private_renderer_skips_only_verified_empty_background(monkeypatch, tmp_path, case):
+  import hashlib
+  from pathlib import Path
+  from PIL import Image
+  from openpilot.tools.jetson import hud_font
+  asset = Path(__file__).resolve().parents[3] / 'selfdrive/assets/images/speed_bg.png'
+  with Image.open(asset) as src:
+    assert src.size == (307, 115) and src.convert('RGBA').getextrema() == ((0, 0),) * 4
+  if case == 'visible':
+    data = bytearray(asset.read_bytes())
+    data[-1] ^= 1
+    asset = tmp_path / 'speed_bg.png'
+    asset.write_bytes(data)
+  calls = []
+  class Renderer:
+    width, height = 1920, 480
+    _speed_bg_texture = None
+
+    def _draw_speed_panel_bg(self):
+      pass
+
+    def _load_icon_texture(self, path, label):
+      calls.append(label)
+      return label
+
+  def start(obj, hidden):
+    obj._speed_bg_texture = obj._load_icon_texture(asset, 'background')
+    obj._load_icon_texture(asset.with_name('other.png'), 'other')
+    if case == 'failure':
+      raise RuntimeError('open failed')
+
+  obj = Renderer()
+  if case == 'instance':
+    obj._load_icon_texture = lambda _p, label: calls.append(label)
+  monkeypatch.setattr(hud, 'RENDER_TIMING', dict(native_panel_heap=case != 'legacy'))
+  if case != 'foreign':
+    monkeypatch.setattr(hud_font, 'FE_RENDERER_SHA', hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+  monkeypatch.setitem(Renderer._draw_speed_panel_bg.__globals__, 'SPEED_BG_PATH', asset)
+  rl = NS(init_window=lambda *_: None)
+  if case == 'failure':
+    with pytest.raises(RuntimeError, match='open failed'):
+      hud._open_hidden(start, obj, rl, dict(hidden=True))
+  else:
+    hud._open_hidden(start, obj, rl, dict(hidden=True))
+  assert calls == (['other'] if case in ('clear', 'failure') else ['background', 'other'])
+  assert ('_load_icon_texture' in vars(obj)) == (case == 'instance')
+  obj._load_icon_texture(asset, 'restored')
+  assert calls[-1] == 'restored'

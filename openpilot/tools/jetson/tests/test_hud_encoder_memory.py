@@ -845,3 +845,16 @@ def test_native_vehicle_no_expanded_warning_during_conversion(monkeypatch, width
   assert encoder._waiting_rows.cache_info().currsize == (2 if preload else 1)
   assert isinstance(encoder._neutral_rows(width, 1920), encoder._WarningTiles)
   assert pipeline._safe_idr == (b'neutral' if preload else None)
+
+
+@pytest.mark.parametrize('width', [462, 464])
+@pytest.mark.parametrize('mirror', [False, True])
+def test_warning_switch_releases_previous_expansion_only(monkeypatch, width, mirror):
+  monkeypatch.setattr(encoder, '_compact_warnings', True)
+  first = encoder.waiting_frame(width, 1920, True, mirror, offline=False)
+  other = encoder.waiting_frame(width, 1920, True, mirror, offline=True)
+  assert first != other
+  assert encoder.waiting_frame.cache_info().currsize == 1
+  assert encoder.waiting_frame(width, 1920, True, mirror, offline=True) is other
+  assert encoder.waiting_frame(width, 1920, True, mirror, offline=False) == first
+  assert encoder._waiting_rows.cache_info().misses == 2

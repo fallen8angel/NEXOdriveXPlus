@@ -136,13 +136,16 @@ def agnos_host(host):
     other = net.with_name(f'1-4:1.{index}')
     files(other, bInterfaceNumber=f'{index:02x}', bInterfaceClass=cls, bInterfaceSubClass=sub, bInterfaceProtocol=protocol)
     for address in addresses:
-      files(other / ('ep_'+address), bEndpointAddress=address)
+      files(other / ('ep_'+address), bEndpointAddress=address, bmAttributes='03' if index == 0 else '02',
+            wMaxPacketSize='0010' if index == 0 else '0400')
   return net, ai
 
 
 @pytest.mark.parametrize('fault', ['ncm_number', 'wrong_config', 'other_interface', 'endpoint_name', 'endpoint_alias',
                                    'missing_adb', 'missing_data', 'changed_adb', 'changed_ncm', 'wrong_slot', 'extra',
-                                   'adb_out', 'ncm_in', 'changed_net', 'idle_data', 'missing_adb_in'])
+                                   'adb_out', 'ncm_in', 'changed_net', 'idle_data', 'missing_adb_in', 'missing_notify',
+                                   'notify_out', 'notify_bulk', 'extra_notify', 'data_interrupt', 'adb_interrupt',
+                                   'data_hs', 'adb_hs'])
 def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, agnos_host, fault):
   net, ai = agnos_host
   ids = (0x04d8, 0x1234)
@@ -183,6 +186,22 @@ def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, agnos_ho
     (data / 'ep_06').rename(data / 'disabled')
   elif fault == 'missing_adb_in':
     (adb / 'ep_87').rename(adb / 'removed')
+  elif fault == 'missing_notify':
+    (net / 'ep_81').rename(net / 'removed')
+  elif fault == 'notify_out':
+    files((net / 'ep_81').rename(net / 'ep_01'), bEndpointAddress='01')
+  elif fault == 'notify_bulk':
+    files(net / 'ep_81', bmAttributes='02')
+  elif fault == 'extra_notify':
+    files(net / 'ep_83', bEndpointAddress='83', bmAttributes='03')
+  elif fault == 'data_interrupt':
+    files(data / 'ep_82', bmAttributes='03')
+  elif fault == 'adb_interrupt':
+    files(adb / 'ep_02', bmAttributes='03')
+  elif fault == 'data_hs':
+    files(data / 'ep_06', wMaxPacketSize='0200')
+  elif fault == 'adb_hs':
+    files(adb / 'ep_87', wMaxPacketSize='0200')
   elif fault == 'changed_net':
     (net / 'driver').rename(adb / 'driver')
     net = adb

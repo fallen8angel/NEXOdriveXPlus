@@ -855,9 +855,13 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('Original FE reference missing or changed before GPU replay')
       row.update(state='fe_replay', reference_scope='original FE ONNX CPU, independent synthetic histories')
       stamps['replay'] = time.monotonic_ns()
-      check_paced_room()
-      gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay, jetlink=True)
-      _inference_boundary(row, 'replay')
+      def check_replay():
+        check_synthetic_room('replay')
+
+      check_replay()
+      gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay,
+                                                 jetlink=True, check_room=check_replay)
+      check_replay()
       gpu['replay_sha256'] = fe_gelu.paced_binding(gpu['reference'], gpu['reference_outputs_sha256'], row['plan_sha256'])
       row['fe_device_inputs_verified'] = True
       row['reference_status'] = 'original_cpu_replay_compared'

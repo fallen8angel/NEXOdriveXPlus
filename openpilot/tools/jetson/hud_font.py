@@ -149,9 +149,27 @@ def compact(font, rl, *, latin=False):
   return _replace(gl, font, rl, height if latin else _storage_height(font), size=(width, height))
 
 
-def _replace(gl, font, rl, height, pixels=None, size=None, *, upload=None):
+def compact_lane(renderer, rl):
+  """Reuse the verified white/alpha mask path for the FE lane icon."""
+  import numpy as np
+  old = getattr(renderer, '_lfa_lane_texture', None)
+  if (not old or not old.id or (old.width, old.height, old.mipmaps, old.format) != (256, 128, 1, 7)):
+    return False
+  gl = _desktop_gl()
+  if (gl is None or any(_integer(gl.glGetIntegerv, k) for k in PIXEL_STATE)
+      or _integer(gl.glGetIntegerv, 0x8069) == old.id
+      or not _layout(gl, old.id, 0x8058, (RED, GREEN, 0x1905, 0x1906), 256, 128)):
+    return False
+  pixels = np.empty((256 * 128, 4), np.uint8)
+  gl.glGetTextureSubImage(old.id, 0, 0, 0, 0, 256, 128, 1, 0x1908, UBYTE, pixels.nbytes, pixels.ctypes.data)
+  if gl.glGetError() or pixels[:, :3].min() != 255:
+    return False
+  return _replace(gl, renderer, rl, 128, pixels[:, ::3], (256, 128), attribute='_lfa_lane_texture')
+
+
+def _replace(gl, font, rl, height, pixels=None, size=None, *, upload=None, attribute='texture'):
   width, _ = size or (WIDTH, HEIGHT)
-  previous = font.texture.id
+  previous = getattr(font, attribute).id
   discard = ct.c_uint()
   gl.glCreateTextures(TEXTURE_2D, 1, ct.byref(discard))
   try:
@@ -169,8 +187,8 @@ def _replace(gl, font, rl, height, pixels=None, size=None, *, upload=None):
     elif not _copy_mask(gl, previous, new, height, pixels, size):
       return False
     # Transfer the verified texture to raylib in one assignment. Until here
-    # every failure releases only the candidate, preserving the native atlas.
-    font.texture = rl.Texture(new, width, height, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
+    # every failure releases only the candidate, preserving the original.
+    setattr(font, attribute, rl.Texture(new, width, height, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE))
     discard.value = previous
     return True
   finally:

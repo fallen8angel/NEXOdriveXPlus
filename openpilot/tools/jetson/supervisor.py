@@ -13,6 +13,12 @@ TRANSIENT_PANEL_ERRORS = {'panel_busy', 'usb_open_failed', 'usb_write_failed', '
                           'panel_output_stalled', 'encoder_output_stalled'}
 
 
+def _error_time_unix():
+  # Only the recovery journal uses Unix seconds. The panel heartbeat,
+  # trace copy, stall detector and retry budget all use the monotonic clock.
+  return time.time_ns() / 1_000_000_000
+
+
 def source_identity():
   try:
     return (Path(__file__).resolve().parents[3] / 'SOURCE_COMMIT').read_text().strip()
@@ -25,6 +31,7 @@ class RendererSupervisor:
     self.command, self.requested, self.clock, self.spawn = command, requested, clock, spawn
     self.device_ready = device_ready
     self.waiting_panel = False
+    self._trace_stamp = -1.
     self.child = None
     self.attempts = self.failures = self.successes = self.consecutive = 0
     self.next_attempt = 0.
@@ -85,6 +92,7 @@ class RendererSupervisor:
     now = self.clock()
     self.input_since = (self.input_since if self.input_since is not None else now) if wanted else None
     stage = {}
+    pending_trace = None
     if self.child is not None:
       exited = self.child.poll() is not None
       # As in Carrot jetlink_status._fresh, time each atomic snapshot after
@@ -99,6 +107,11 @@ class RendererSupervisor:
       valid = (type(stamp) in (int, float) and self.started <= stamp <= panel['updated'] <= now
                and type(panel.get('pid')) is int and panel['pid'] == self.child.pid and now - stamp < 2)
       if valid:
+        if not exited and '--supervised-trace' in self.command and stamp > self._trace_stamp:
+          trace = panel.get('hud_pipeline_trace')
+          if (isinstance(trace, dict) and stamp == panel['updated']
+              and all(type(trace.get(k)) in (int, float) and trace[k] == stamp for k in ('updated', 'last_write_mono'))):
+            pending_trace = trace
         self.last_panel = stamp
         self.last_successful_panel = stamp
         self.healthy_since = self.healthy_since if self.healthy_since is not None else now
@@ -133,14 +146,14 @@ class RendererSupervisor:
             self.consecutive = min(3, self.consecutive + 1)
             self.error = 'panel_output_stalled' if hung else reason.get('reason') or ('panel_busy' if code == 76 else 'renderer_exited')
             self.error_stage = stage.get('stage', reason.get('stage', 'process_start'))
-            self.error_time = reason.get('error_time_unix') or time.time()
+            self.error_time = reason.get('error_time_unix') or _error_time_unix()
             if self.consecutive >= 3:
               self.retry_after = now + (300 if self.timed_probes else 60)
               self.rearm = False
           elif code == 75:
             self.error = reason.get('reason') or 'snapshot_expired'
             self.error_stage = reason.get('stage', 'snapshot')
-            self.error_time = reason.get('error_time_unix') or time.time()
+            self.error_time = reason.get('error_time_unix') or _error_time_unix()
             if self.consecutive >= 3:
               self.rearm = True  # An input gap must not consume the USB probe.
           self.next_attempt = now + (min(30., 2. ** self.consecutive) if failed else 1.)
@@ -177,7 +190,7 @@ class RendererSupervisor:
           self.consecutive = min(3, self.consecutive + 1)
           self.error = 'renderer_start_failed'
           self.error_stage = 'process_start'
-          self.error_time = time.time()
+          self.error_time = _error_time_unix()
           self.next_attempt = now + min(30., 2. ** self.consecutive)
           if self.consecutive >= 3:
             self.retry_after = now + 60
@@ -202,6 +215,14 @@ class RendererSupervisor:
       atomic_json(RUNTIME / 'hud-recovery.json', state)
     except OSError:
       pass
+    # Preserve the child's original timestamps and publish only the trace.
+    # A failed copy can be retried while the same heartbeat is still valid.
+    if pending_trace is not None:
+      try:
+        atomic_json(RUNTIME / 'hud-pipeline-trace.json', pending_trace)
+        self._trace_stamp = pending_trace['updated']
+      except (OSError, ValueError):
+        pass
     return state
 
   def close(self):

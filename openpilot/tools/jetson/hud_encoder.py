@@ -105,6 +105,10 @@ def waiting_frame(width, height, portrait, flip_x=False, offline=False):
     return b''.join(_waiting_rows(width, height, False, flip_x, offline))
   rows = _waiting_rows(width, height, True, False, True) if offline else _neutral_rows(width, height)
   if isinstance(rows, _WarningTiles):
+    # Cache miss in the compact FE path. Both lossless warnings remain
+    # available as tiles. Drop the old expansion before joining the new
+    # one. Any in-flight synchronous writer still owns its bytes.
+    waiting_frame.cache_clear()
     rows = rows.expand(width)
   if flip_x:
     # Mirroring before ROTATE_270 reverses whole rows after rotation.

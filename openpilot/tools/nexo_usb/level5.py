@@ -6889,9 +6889,18 @@ def bulk_target(net, ids):
       for ep in peer.glob('ep_*'):
         addr = number(ep / 'bEndpointAddress')
         require(not ep.is_symlink() and ep.name == f'ep_{addr:02x}' and addr not in occupied, 'Ambiguous AGNOS endpoint')
+        # Check transfer types as well as addresses. A valid opposite
+        # direction pair is not sufficient for the ADB or NCM data path.
+        transfer = number(ep / 'bmAttributes') & 3
+        if peer == ncm:
+          require(transfer == 3 and 129 <= addr <= 143, 'Invalid NCM notification endpoint')
+        else:
+          require(transfer == 2 and number(ep / 'wMaxPacketSize') == 1024, 'Invalid NCM or ADB SS bulk endpoint')
         occupied.add(addr)
         active.append(addr)
-      if peer != ncm:
+      if peer == ncm:
+        require(len(active) == 1, 'Missing or ambiguous NCM notification endpoint')
+      else:
         active.sort()
         require(len(active) == 2 and 1 <= active[0] <= 15 and 129 <= active[1] <= 143, 'Missing active NCM or ADB endpoints')
     require(classes == {2, 10, 255}, 'Missing NCM data or ADB interface')
@@ -7000,6 +7009,9 @@ def bulk_host(ids):
       require(handle.getConfiguration() == config and bulk_target(net, ids) == target, 'Changed USB configuration')
       handle.claimInterface(interface)
       try:
+        # A claim may block. Recheck the route before advertising readiness,
+        # with release already armed even if the interface disappeared.
+        require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed during AI claim')
         link = UsbBulkTransport(handle, timeout_ms=OUTAGE_MS, interface=interface, ep_in=ep_in, ep_out=ep_out)
         link.wire_protocol = wire
         yield link

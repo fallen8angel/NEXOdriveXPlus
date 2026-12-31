@@ -96,7 +96,8 @@ def test_only_ai_can_be_claimed(worker, monkeypatch, fault):
 
 
 @pytest.mark.parametrize('fault', ['ok', 'busy', 'wrong_device', 'no_sudo', 'timeout', 'empty', 'wrong_tag', 'extra', 'no_wrap', 'interrupted',
-                                   'release_error', 'close_error', 'rename_open', 'rename_end', 'index_open', 'index_end'])
+                                   'release_error', 'close_error', 'rename_open', 'rename_end', 'index_open', 'index_end',
+                                   'rename_claim', 'index_claim'])
 def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
   events, passed = [], []
   def helper(cmd, **kw):
@@ -175,7 +176,8 @@ def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
   monkeypatch.setattr(subprocess, 'run', helper)
   monkeypatch.setitem(sys.modules, 'usb1', SimpleNamespace(USBContext=context, SPEED_SUPER=4))
   def switched(kind):
-    return (fault == f'{kind}_open' and 'wrap' in events) or (fault == f'{kind}_end' and 'close' in events)
+    return ((fault == f'{kind}_open' and 'wrap' in events) or (fault == f'{kind}_end' and 'close' in events)
+            or (fault == f'{kind}_claim' and ('claim', 3) in events))
 
   monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 8 if switched('index') else 7)
   worker.update(usb_interface=lambda: 'enx456' if switched('rename') else 'enx123', bulk_target=lambda net, ids: TARGET)
@@ -207,8 +209,11 @@ def test_shipped_fd_lifetime_and_fail_closed(worker, monkeypatch, fault):
       run()
     assert 'private' not in str(failure.value)
     assert progress == {'phase': 'bulk_host_open'} and 'ready' not in events
-    assert (('claim', 3) in events) == (fault == 'busy')
-    assert ('close' in events) == (fault in ('busy', 'wrong_device', 'rename_open', 'index_open'))
+    if fault in ('rename_claim', 'index_claim'):
+      assert not children and events == ['helper', 'wrap', ('claim', 3), ('release', 3), 'close']
+    else:
+      assert (('claim', 3) in events) == (fault == 'busy')
+      assert ('close' in events) == (fault in ('busy', 'wrong_device', 'rename_open', 'index_open'))
   for fd in passed:
     with pytest.raises(OSError):
       os.fstat(fd)

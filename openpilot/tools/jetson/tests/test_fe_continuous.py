@@ -662,7 +662,8 @@ def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
 
 @pytest.mark.parametrize('fault', ['none', 'hidden', 'readback', 'history', 'restart', 'damaged', 'last', 'early', 'watchdog',
                                    'mutate', 'swap_counter', 'request_time', 'exhausted', 'just_in_time', 'masked_hidden', 'masked_tail',
-                                   'queue_image', 'queue_control', 'queue_feedback', 'native', 'native_bit', 'native_setup'])
+                                   'queue_image', 'queue_control', 'queue_feedback', 'native', 'native_bit', 'native_setup',
+                                   'seq_repeat', 'seq_skip', 'seq_queued', 'seq_cancel', 'seq_tail', 'seq_dead', 'seq_close'])
 def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
   # One full-length run. Shorten fault injection only, without changing the per-frame period.
@@ -771,6 +772,38 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     assert state[12] == calls % 251
     if fault == 'history' and calls == 148:
       state.view(np.uint32)[12] ^= 1
+    if fault.startswith('seq_') and calls == 148:
+      # A broken client counter changes both the wire request and the
+      # expected reply. Keep the frame ID, all inputs and outputs valid.
+      if fault == 'seq_repeat':
+        monkeypatch.setattr(self.client, '_next_seq', lambda: self.client.seq)
+      elif fault == 'seq_skip':
+        self.client.seq += 1
+      elif fault in ('seq_queued', 'seq_cancel'):
+        queues = self.session.host.loaded.queues
+        step = queues.step_into
+        def alter(*args):
+          step(*args)
+          if fault == 'seq_cancel':
+            self.client.dead = True
+          else:
+            self.client.seq -= 1
+
+        monkeypatch.setattr(queues, 'step_into', alter)
+      else:
+        receive = self.client.infer_end
+        def finish(seq):
+          output = receive(seq)
+          if calls == frames:
+            if fault == 'seq_close':
+              self.client.t.close()
+            elif fault == 'seq_dead':
+              self.client.dead = True
+            else:
+              self.client.seq = 0
+          return output
+
+        monkeypatch.setattr(self.client, 'infer_end', finish)
     output = exchange(self, image, state, reset, call)
     if fault == 'restart' and calls == 149:
       self.resets += 1
@@ -782,6 +815,11 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait,
                                   deadline_ns=frames * fe.PERIOD_NS - int(fault == 'watchdog'), native_cast=native)
 
+  if fault.startswith('seq_'):
+    with pytest.raises(fe_jetlink.LinkError, match='sequence'):
+      play()
+    assert calls == (frames if fault in ('seq_tail', 'seq_dead', 'seq_close') else 148)
+    return
   if fault.startswith('queue_'):
     from jetlink.queues import PolicyQueues
     step = PolicyQueues.step_into

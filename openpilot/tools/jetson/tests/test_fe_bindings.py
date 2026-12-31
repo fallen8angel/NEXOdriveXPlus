@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from openpilot.tools.jetson import engine_experiments as experiments, fe_gelu, model_accuracy, nexo_n16_trt_memory, trt_diagnostics, trt_observation
-from openpilot.tools.jetson.tests.test_fe_gpu_outputs import InputTransfers
+from openpilot.tools.jetson.tests.test_fe_gpu_outputs import InputTransfers, history
 from openpilot.tools.jetson.tests.test_trt_observation import runtime  # noqa: F401
 
 
@@ -61,6 +61,8 @@ def fe_engine():
   'transient_graph', 'transient_after_first', 'transient_before_final', 'timeout_after_first', 'timeout_before_final', 'timeout_load', 'timeout_feed',
   'transient_reset_raw', 'transient_reset_graph', 'transient_reset_sample', 'transient_reset_final',
   'timeout_reset_raw', 'timeout_reset_graph', 'timeout_reset_sample', 'timeout_reset_final',
+  'transient_reset_replay', 'transient_reset_control', 'transient_reset_repeat',
+  'timeout_reset_replay', 'timeout_reset_control', 'timeout_reset_repeat',
   'feed_entry', 'feed_second', 'feed_unknown', 'feed_precision', 'feed_partial_model',
   'preload_low', 'preload_low_after', 'postload_low', 'postload_units', 'postload_duplicate', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered', 'load_total',
@@ -106,7 +108,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   calls = []
   # Run a plain warmup, optionally a captured graph, then 3+2 benchmarks and a final replay.
   reset_fault = fault.partition('_reset_')[2] if fault.startswith(('timeout_reset_', 'transient_reset_')) else ''
-  stop_at = {'raw': 1, 'graph': 2, 'sample': 6, 'final': 7}.get(reset_fault)
+  stop_at = {'raw': 1, 'graph': 2, 'sample': 6, 'final': 7, 'replay': 8, 'control': 9, 'repeat': 10}.get(reset_fault)
+  replay_fault = reset_fault in ('replay', 'control', 'repeat')
   resets = launches = 0
   device = np.zeros_like(items['outputs'].host)
 
@@ -121,7 +124,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   engine.stream, engine.graph_exec = 7, None
   transfers = InputTransfers(engine, upload, monkeypatch)
   transfers.device_output = device
-  if reset_fault in ('raw', 'graph'):
+  if reset_fault in ('raw', 'graph') or replay_fault:
     sync = transfers.stream_sync
     def sync_warm(stream):
       if resets == stop_at and not transfers.pending:
@@ -390,8 +393,26 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       load_monitor['incomplete'] = True
     phase.append('loaded')
     return engine
+  reference = [object()]
+  if replay_fault:
+    from openpilot.tools.jetson import prepare_engine
+    # Exercise the three actual guarded calls for one frame. Isolate the
+    # worker from the model files and the remaining 147 frames.
+    trial['source'] = 'original'
+    digest = prepare_engine.digest
+    monkeypatch.setattr(prepare_engine, 'digest', lambda path: trt_diagnostics.MODEL_SHA if path == 'original' else digest(path))
+    engine.run_without_graph = run
+    inputs = {n: np.zeros_like(b.host) for n, b in engine.inputs.items()}
+    reference = [None, None, history(inputs), [('static', bytes(device.nbytes))]]
+
+    def compare(baseline, measured, *, audit, timings, jetlink):
+      assert jetlink and baseline is reference
+      audit({}, inputs, measured(inputs))
+      raise RuntimeError('continued past unsafe FE replay')
+
+    monkeypatch.setattr(fe_gelu, 'compare', compare)
   row, output = experiments.run_trial(trial, tmp_path/'stage', 2, builder=builder, engine_type=load,
-                                      trt=trt, workspace=256 << 20, fe_reference=[object()])
+                                      trt=trt, workspace=256 << 20, fe_reference=reference)
   assert output is None and row['state'] == 'failed' and row['vehicle_approved'] is False
   stamps = row['fe_stage_ns']
   assert list(stamps)[0] == 'build' and list(stamps)[-2:] == ['cleanup', 'closed']
@@ -399,7 +420,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   assert ('load' in stamps) == (row['failed_phase'] != 'building')
   assert ('warm' in stamps) == ('warm' in calls)
   assert ('benchmark' in stamps) == ('run' in calls)
-  assert not set(stamps).intersection(('replay', 'paced'))
+  assert ('replay' in stamps) == replay_fault and 'paced' not in stamps
   assert guards_at_close == ([False] if row.get('fe_bindings_verified') else [])
   if 'warm' in calls:
     assert len(images) == 2
@@ -433,15 +454,18 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert phase[-1] == fault[5:] and row['load_checkpoints'][phase[-1]] == floor - 1024
   elif reset_fault:
     assert launches == stop_at - 1 and resets == stop_at
-    assert calls[-1] == 'close' and 'fe_benchmark_repeats' not in row
+    assert calls[-1] == 'close' and ('fe_benchmark_repeats' in row) == replay_fault
+    if replay_fault:
+      assert calls[-2] == 'drain' and row['fe_benchmark_repeats'] == 6
     warm_reset = reset_fault in ('raw', 'graph')
     if warm_reset:
       assert calls == ['warm', 'drain', 'close']
     if fault.startswith('timeout_'):
       assert row['failed_phase'] == 'fe_paced_budget' and row['paced_remaining_ns'] == slots - 1
     else:
-      assert row['failed_phase'] == 'synthetic_inference' and 'MemoryError' in row['error']
-      assert row['inference_checkpoints']['warm' if warm_reset else 'benchmark'] == floor - 1024
+      assert row['failed_phase'] == ('fe_replay' if replay_fault else 'synthetic_inference') and 'MemoryError' in row['error']
+      step = 'replay' if replay_fault else 'warm' if warm_reset else 'benchmark'
+      assert row['inference_checkpoints'][step] == floor - 1024
   elif fault.startswith('transient_'):
     assert calls == ['warm'] + ['run'] * {'transient_graph': 0, 'transient_after_first': 1, 'transient_before_final': 5}[fault] + ['close']
     assert row['failed_phase'] == 'synthetic_inference' and 'MemoryError' in row['error']

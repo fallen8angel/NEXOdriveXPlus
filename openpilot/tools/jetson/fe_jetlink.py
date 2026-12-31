@@ -145,6 +145,14 @@ class Replay:
     self.request_checkpoint = None
     self._call = self._expected_wire = None
 
+  def _verify_sequence(self, expected):
+    # This disposable loop issues exactly one INFER per frame, no HELLO
+    # or state requests. Both clients start at zero. An echoed sequence
+    # alone cannot detect a repeated or skipped request from that client.
+    if (type(self.client.seq) is not int or self.client.seq != expected
+        or self.client.dead is not False or self.client.t._desynced):
+      raise LinkError('Broken FE Jetlink request sequence')
+
   def _verify_model(self):
     # A session compares the loaded engine with its current request.
     # Even if both agree, this bench may only replay the original FE model.
@@ -155,6 +163,7 @@ class Replay:
       raise LinkError('Changed FE Jetlink model contract')
 
   def _verify_history(self):
+    self._verify_sequence(self.completed + 1)
     self._verify_model()
     # A reset flag alone cannot distinguish a missing reset from a
     # successful one on a zero-filled history. Also verify the last push,
@@ -187,6 +196,7 @@ class Replay:
       if (image.shape != self.image_shape or image.dtype != np.uint8 or not image.flags.c_contiguous
           or state.shape != (self.state_size,) or state.dtype != np.float32 or not state.flags.c_contiguous):
         raise LinkError('Unexpected FE Jetlink input layout')
+      self._verify_sequence(self.completed)
       self._verify_model()
       checkpoint = self.request_checkpoint
       stream.request_checkpoint = checkpoint
@@ -196,8 +206,9 @@ class Replay:
         stream.request_checkpoint = None  # The reply uses the same loop.
       if checkpoint is not None:
         checkpoint('send_offset_ns')
+      self._verify_sequence(fid)
       request = stream.recv()
-      if (request.msg_type != P.Msg.INFER_REQ or request.seq != seq
+      if (type(seq) is not int or seq != fid or request.msg_type != P.Msg.INFER_REQ or request.seq != seq
           or request.payload.nbytes != self.request_size
           or P.unpack_infer_req(request.payload) != (fid, P.Flag.RESET_QUEUES if reset else 0)):
         raise LinkError('Unexpected FE Jetlink request')

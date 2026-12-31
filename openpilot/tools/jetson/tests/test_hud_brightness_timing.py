@@ -40,7 +40,8 @@ def stream(monkeypatch, request):
       pass
 
   native = getattr(request, 'param', False)
-  panel = hud.display_class(Panel, native=native)(brightness=80)
+  supervised = native == 'supervised'
+  panel = hud.display_class(Panel, native=bool(native), supervised_trace=supervised)(brightness=80)
   panel.next_status = float('inf')
   panel.dev = SimpleNamespace(clear_halt=lambda _: None)
   panel._ep_in = SimpleNamespace(read=read, bEndpointAddress=1)
@@ -1121,3 +1122,48 @@ def test_mirror_replaces_missing_damaged_or_changed_setting(monkeypatch, tmp_pat
     settings.write_bytes(old)
   assert boot_display.remember_mirror(dict(updated=10., params={'ClusterHudMirror': 'MQ=='})) == 1
   assert boot_display.read_fresh(settings, float('inf'), now=10.) == dict(updated=10., mirror=1)
+
+
+@pytest.mark.parametrize('stream', ['supervised'], indirect=True)
+def test_supervised_trace_copy_does_not_delay_the_next_frame(stream, monkeypatch):
+  records = {}
+  def slow_diagnostic(path, value):
+    records[path.name] = value
+    if path.name == 'hud-pipeline-trace.json':
+      stream.clock[0] += .160
+
+  monkeypatch.setattr(hud, 'atomic_json', slow_diagnostic)
+  stream.panel.next_status = 0.
+  for tick in (10., 10.1):
+    stream.clock[0] = max(stream.clock[0], tick)
+    stream.submit(tick + .5)
+    stream.pipe._hud_access_unit(b'vehicle')
+  assert stream.writes[3][2] - stream.writes[1][2] == pytest.approx(.1)
+  assert stream.trace.snapshot()['panel_gap_count'] == 0
+  assert list(records) == ['hud-status.json']
+  assert records['hud-status.json']['hud_pipeline_trace']['completed_writes'] == 1
+
+
+@pytest.mark.parametrize('stream', [False, True, 'supervised'], indirect=True)
+def test_management_trace_preserves_panel_timestamp(stream, monkeypatch, tmp_path):
+  import os
+  from openpilot.tools.jetson import manage, supervisor
+  monkeypatch.setattr(hud, 'RUNTIME', tmp_path)
+  monkeypatch.setattr(supervisor, 'RUNTIME', tmp_path)
+  child = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+  command = ['--supervised-trace'] if stream.native == 'supervised' else []
+  owner = supervisor.RendererSupervisor(command, lambda: True, lambda: stream.clock[0], lambda *_a, **_kw: child)
+  owner.tick()
+  stream.panel.next_status = 0.
+  stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'vehicle')
+  sent = stream.writes[-1][2]
+  path = tmp_path / 'hud-pipeline-trace.json'
+  assert path.exists() == (not command)
+  stream.clock[0] += .25
+  assert owner.tick()['last_successful_panel_mono'] == sent
+  result = manage.read_hud_trace(path)
+  assert result['ok'] and result['trace_age_s'] == .25
+  trace = result['hud_pipeline_trace']
+  assert trace['updated'] == trace['last_write_mono'] == sent
+  assert trace['vehicle_writes'] == trace['completed_writes'] == 1

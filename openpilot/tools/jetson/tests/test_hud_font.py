@@ -512,3 +512,41 @@ def test_atlas_points_do_not_pin_an_unused_tuple(monkeypatch, mode):
   assert load.cache_info().currsize == int(mode not in ('trial', 'native', 'plain'))
   assert load.cache_info().hits == int(mode == 'warm')
   assert load() == points
+
+
+@pytest.mark.parametrize('failure', ['none', 'bound', 'format', 'color', 'read', 'alpha'])
+def test_compact_lane_keeps_all_alpha_and_only_discards_white_channels(monkeypatch, failure):
+  old = NS(id=7, width=256, height=128, mipmaps=1, format=6 if failure == 'format' else 7)
+  renderer = NS(_lfa_lane_texture=old)
+  raw = np.full((128 * 256, 4), 255, np.uint8)
+  raw[:, 3] = np.arange(len(raw), dtype=np.uint16) % 256
+  if failure == 'color':
+    raw[-1, 1] = 254
+  deleted, uploads = [], []
+
+  def read(tex, lod, x, y, z, w, h, depth, fmt, dtype, size, ptr):
+    assert (lod, x, y, z, w, h, depth, dtype) == (0, 0, 0, 0, 256, 128, 1, atlas.UBYTE)
+    if tex == 7:
+      assert (fmt, size) == (0x1908, raw.nbytes)
+      ct.memmove(ptr, raw.ctypes.data, size)
+    else:
+      assert (fmt, size) == (atlas.RED, len(raw))
+      data = bytearray(uploads[-1])
+      if failure == 'alpha':
+        data[-1] ^= 1
+      ct.memmove(ptr, bytes(data), size)
+
+  gl = NS(glGetIntegerv=None, glGetError=lambda: int(failure == 'read'), glGetTextureSubImage=read,
+          glCreateTextures=lambda _, _n, p: setattr(p._obj, 'value', 9),
+          glDeleteTextures=lambda _n, p: deleted.append(p._obj.value), glTextureStorage2D=lambda *_: None,
+          glTextureParameteri=lambda *_: None, glTextureSubImage2D=lambda *a: uploads.append(ct.string_at(a[-1], len(raw))))
+  monkeypatch.setattr(atlas, '_desktop_gl', lambda: gl)
+  monkeypatch.setattr(atlas, '_layout', lambda *_: True)
+  monkeypatch.setattr(atlas, '_integer', lambda _, key: 7 if key == 0x8069 and failure == 'bound' else 0)
+  rl = NS(Texture=lambda n, *args: NS(id=n), PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_GRAYSCALE=1))
+  assert atlas.compact_lane(renderer, rl) == (failure == 'none')
+  if failure == 'none':
+    assert renderer._lfa_lane_texture.id == 9 and deleted == [7]
+    assert uploads == [raw[:, 3].tobytes()]
+  else:
+    assert renderer._lfa_lane_texture is old and deleted == ([9] if failure == 'alpha' else [])

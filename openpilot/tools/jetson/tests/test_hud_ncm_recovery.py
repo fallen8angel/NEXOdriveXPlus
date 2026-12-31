@@ -276,3 +276,59 @@ def test_ncm_preparation_budget_is_separate_only_in_display_only(tmp_path, stand
   p.send(client, clock=lambda: now[0])
   assert sent == [pytest.approx(.012 if standalone else .002)]
   assert p.status['hud_prepare_ms'] == pytest.approx(10)
+
+
+def test_supervised_trace_uses_live_heartbeat_once_and_retries_copy(tmp_path, monkeypatch):
+  now, child, calls = [100.], Child(), []
+  child.pid = os.getpid()
+  monkeypatch.setattr(supervisor, 'RUNTIME', tmp_path)
+  obj = supervisor.RendererSupervisor(['--supervised-trace'], lambda: True, lambda: now[0], lambda *_a, **_kw: child)
+  obj.tick()
+  path = tmp_path / 'hud-pipeline-trace.json'
+  def write(dest, record):
+    if dest == path:
+      calls.append(record)
+      if len(calls) == 1:
+        raise OSError('copy failed')
+    atomic_json(dest, record)
+
+  monkeypatch.setattr(supervisor, 'atomic_json', write)
+  trace = {'updated': 100.1, 'last_write_mono': 100.1, 'completed_writes': 1}
+  panel = {'updated': 100.1, 'last_panel_send_mono': 100.1, 'pid': child.pid,
+           'hud_pipeline_trace': trace, 'other': 'private'}
+  now[0] = 100.25
+  for wrong in (dict(pid=child.pid + 1), dict(updated=100.15), dict(hud_pipeline_trace={}),
+                dict(hud_pipeline_trace=dict(trace, last_write_mono=100.0))):
+    atomic_json(tmp_path / 'hud-status.json', dict(panel, **wrong))
+    obj.tick()
+    assert not calls
+  atomic_json(tmp_path / 'hud-status.json', panel)
+  assert obj.tick()['last_successful_panel_mono'] == 100.1
+  assert not path.exists()
+  now[0] += .25
+  obj.tick()
+  obj.tick()
+  assert calls == [trace, trace]
+  assert json.loads(path.read_bytes()) == trace
+  trace.update(updated=100.6, last_write_mono=100.6)
+  atomic_json(tmp_path / 'hud-status.json', dict(panel, updated=100.6, last_panel_send_mono=100.6))
+  now[0] = 102.6
+  obj.tick()
+  assert len(calls) == 2
+
+
+def test_supervisor_error_epoch_is_separate_from_retry_clock(tmp_path, monkeypatch):
+  now = [100.]
+  monkeypatch.setattr(supervisor, 'RUNTIME', tmp_path)
+  monkeypatch.setattr(supervisor.time, 'time_ns', lambda: 1_700_000_000_250_000_000)
+  def fail(*a, **kw):
+    raise OSError('start failed')
+
+  obj = supervisor.RendererSupervisor(['--supervised-trace'], lambda: True, lambda: now[0], fail)
+  state = obj.tick()
+  assert state['last_error_time_unix'] == 1_700_000_000.25
+  monkeypatch.setattr(supervisor.time, 'time_ns', lambda: 0)
+  now[0] += 1
+  state = obj.tick()
+  assert state['cooldown_s'] == 1 and state['attempts'] == 1
+  assert state['last_error_time_unix'] == 1_700_000_000.25
