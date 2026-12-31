@@ -1459,3 +1459,67 @@ def test_camera_conversion_deadline_frame_498(small_spec, monkeypatch, camera, d
   assert result['request_thread_ns'] == converted * 5 and 'hash_thread_ns' not in result
   assert result[camera + '_cast_offset_ns'] == delay + (2_000_000 if last else 0)
   assert camera + '_queue_offset_ns' not in result and 'hash_start_offset_ns' not in result
+
+
+@pytest.mark.parametrize('phase,delay', [
+  ('before', 50_000_000), ('img', 50_000_000), ('big_img', 50_000_000),
+  ('img', -1), ('big_img', -1), ('big_img', 49_999_998),
+])
+def test_native_cast_deadline_frame_498(small_spec, monkeypatch, phase, delay):
+  """A native call may return after expiry. Never commit a late row in either camera."""
+  from jetlink.queues import PolicyQueues
+  from openpilot.tools.jetson import engine_experiments
+
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 498)
+  saved = bench._capture(small_spec, 498, _zero)
+  now = calls = 0
+  cameras = []
+  planes = []
+  advance = PolicyQueues.step_into
+
+  def step(queues, *args):
+    nonlocal now
+    if calls == 497:
+      cameras.extend((queues.img_q, queues.big_img_q))
+      if phase == 'before':
+        now += delay
+    advance(queues, *args)
+
+  def cast(src, dest):
+    nonlocal now
+    dest[:] = src
+    if calls == 497:
+      planes.append(cameras[len(planes)].name)
+      if planes[-1] == phase:
+        now += delay
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal now, calls
+    before_launch.before_reset()
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    calls += 1
+    now += 1
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(PolicyQueues, 'step_into', step)
+  monkeypatch.setattr(bench, '_trial_cast', lambda enabled: cast)
+  result = bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait,
+                                  native_cast=True, deadline_ns=960 * 10**9)
+  if delay == 49_999_998:
+    assert result['continuous_checks_passed'] and calls == 498 and result['max_work_ns'] == 49_999_999
+    return
+  assert calls == result['jetlink_frames'] == result['io_readbacks'] == 497
+  assert result['timing_failure_frame'] == 498 and result['late'] == 1
+  assert planes == {'before': [], 'img': ['img'], 'big_img': ['img', 'big_img']}[phase]
+  assert [q.head for q in cameras] == [(497 + (phase == 'big_img')) % 5, 497 % 5]
+  camera = 'img' if phase == 'before' else phase
+  assert result[camera + '_cast_offset_ns'] == delay
+  assert camera + '_queue_offset_ns' not in result and 'hash_start_offset_ns' not in result

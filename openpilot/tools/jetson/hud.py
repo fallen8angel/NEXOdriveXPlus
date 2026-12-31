@@ -18,7 +18,7 @@ from openpilot.tools.jetson.snapshot import (SERVICES, PARAMS, MEMORY_PARAMS, HU
                                              MIN_TRUSTED_WALL_EPOCH, MAX_TRUSTED_WALL_EPOCH)
 from openpilot.tools.jetson.state import RUNTIME, atomic_json, finite, read_fresh
 from openpilot.tools.jetson import hud_events
-from openpilot.tools.jetson.hud_encoder import PictureExpired, waiting_frame
+from openpilot.tools.jetson.hud_encoder import PictureExpired, record_encoder_expiry, waiting_frame
 from openpilot.tools.jetson.hud_pipeline_trace import HUD_TRACE
 
 
@@ -736,6 +736,7 @@ def display_class(original, *, native=False):
         if self._first_chunk_deadline is not None and isinstance(error.__cause__, PictureExpired):
           raise error.__cause__ from None
         self._stream_brightness = None
+        record_encoder_expiry(RENDER_TIMING)
         HUD_TRACE.event('panel_write_failed', error_type=type(error).__name__)
         raise hud_events.PanelFailure(error, 'panel_write') from error
       finally:
@@ -759,6 +760,9 @@ def display_class(original, *, native=False):
         return result
       if self._bound_retries:
         RENDER_TIMING['snapshot_retry_until'] = now + .1
+      # Timestamp the completed warning before diagnostics, and keep the
+      # original expiry ahead of the corresponding panel transition.
+      record_encoder_expiry(RENDER_TIMING)
       HUD_TRACE.panel(now=now, mode=RENDER_TIMING.get('output_mode'), reason=RENDER_TIMING.get('output_reason'),
                       marks=RENDER_TIMING.pop('output_marks', None),
                       render_bounds=RENDER_TIMING.pop('output_render_bounds', None))

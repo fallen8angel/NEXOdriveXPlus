@@ -416,6 +416,13 @@ def recurrent_buffers(spec, *, original, image_cast=None, borrow_images=False):
       row = self.buf[self.head]
       if borrow_images and image_cast is None and value.size > 16384:
         convert(value, row, camera=self.name, checkpoint=self.checkpoint)
+      elif borrow_images and image_cast is not None and self.checkpoint is not None:
+        # A native cast has no NumPy block checkpoints. Do not start a
+        # late plane or advance the ring if the slot expired in the call.
+        partial = self.name + '_cast_offset_ns'
+        self.checkpoint(partial)
+        convert(value, row)
+        self.checkpoint(partial)
       else:
         convert(value, row)
       super().push(row)

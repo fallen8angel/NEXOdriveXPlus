@@ -81,7 +81,8 @@ def test_insufficient_budget_prevents_any_engine_import(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['none', 'run_id', 'wrong_child', 'swap', 'early_bit', 'late_bit', 'truncated', 'extra',
-                                   'low_memory', 'timeout', 'postload_budget', 'plan', 'output_bit', 'missing_readback'])
+                                   'low_memory', 'timeout', 'postload_budget', 'plan', 'output_bit', 'missing_readback',
+                                   'file_bit', 'file_short', 'file_tail', 'file_delay'])
 def test_private_history_handoff(tmp_path, monkeypatch, small_spec, fault):  # noqa: F811
   frames = 9001 if fault == 'none' else 150
   monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
@@ -107,6 +108,13 @@ def test_private_history_handoff(tmp_path, monkeypatch, small_spec, fault):  # n
     simulate_readback(before_launch.readback_checkpoint, inputs)
     now += 1_000_000
     calls += 1
+    if calls == 148 and fault.startswith('file_'):
+      if fault == 'file_bit':
+        os.pwrite(saved.stream.fileno(), b'\x01', 148 * 5216 + 64 + 2 * 1575)
+      elif fault == 'file_short':
+        os.ftruncate(saved.stream.fileno(), 148 * 5216 + 10)
+      elif fault == 'file_tail':
+        os.pwrite(saved.stream.fileno(), b'x', frames * 5216)
     output = predict(inputs)
     if calls == 149 and fault == 'output_bit':
       output['outputs'].view(np.uint16)[0, -1] ^= 1
@@ -163,8 +171,25 @@ def test_private_history_handoff(tmp_path, monkeypatch, small_spec, fault):  # n
         saved.replay(baseline, engine, row)
       assert calls == (149 if fault == 'missing_readback' else 0)
       return
+    if fault in ('file_bit', 'file_short', 'file_tail'):
+      with pytest.raises(ValueError, match='history'):
+        saved.replay(baseline, engine, row)
+      assert saved.stream.closed and calls == (149 if fault == 'file_tail' else 148)
+      return
+    if fault == 'file_delay':
+      pread = os.pread
+      def delayed(fd, length, offset):
+        nonlocal now
+        if calls == 149 and offset == 149 * 5216:
+          now += fe.PERIOD_NS
+        return pread(fd, length, offset)
+      monkeypatch.setattr(os, 'pread', delayed)
     result = saved.replay(baseline, engine, row)
     assert saved.stream.closed
+    if fault == 'file_delay':
+      assert calls == 149 and result['timing_failure_frame'] == 150
+      assert not result['continuous_checks_passed']
+      return
     if fault == 'plan':
       row['plan_sha256'] = 'b'*64
     assert history.continuous_passed(result, receipt, row['plan_sha256']) is (fault == 'none')

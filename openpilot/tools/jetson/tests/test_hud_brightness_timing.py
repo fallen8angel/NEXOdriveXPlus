@@ -905,3 +905,71 @@ def test_input_transition_logs_after_release_without_masking_submit_failure(stre
   with pytest.raises(RuntimeError, match='encoder error'), hud.guarded_capture(capture)():
     raise RuntimeError('encoder error')
   assert events == ['released', 'vehicle', 'closed']
+
+
+@pytest.mark.parametrize('phase', ['fifo', 'usb'])
+def test_expiry_diagnostics_yield_to_neutral_idr(stream, monkeypatch, phase):
+  # Hold the trace writer after an expiry. Neither the rejected pixels nor
+  # this optional work may stand between the warning and the panel.
+  stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'initial')
+  stream.clock[0] = 10.1
+  stream.submit(10.1 if phase == 'fifo' else 10.101)
+  saved = []
+  encoded = stream.trace.encoded
+
+  def contended(**kwargs):
+    if kwargs['expired']:
+      stream.clock[0] += .060
+    encoded(**kwargs)
+
+  monkeypatch.setattr(stream.trace, 'encoded', contended)
+  monkeypatch.setattr(hud, 'atomic_json', lambda path, value: saved.append((path.name, value)))
+  stream.panel.next_status = 0.
+  chunks = []
+  send = stream.pipe._send_h264_chunk
+
+  def record(chunk, *args, **kwargs):
+    send(chunk, *args, **kwargs)
+    chunks.append(chunk)
+
+  monkeypatch.setattr(stream.pipe, '_send_h264_chunk', record)
+  stream.pipe._hud_access_unit(b'expired')
+  stream.clock[0] = max(stream.clock[0], 10.2)
+  stream.submit(10.5)
+  stream.pipe._hud_access_unit(b'resumed')
+  assert chunks == [b'neut', b'ral', b'resu', b'med']
+  first, warning, resumed = [stream.writes[i][2] for i in (1, 3, 5)]
+  drain = .002 if phase == 'usb' else 0.
+  assert (warning - first, resumed - warning) == pytest.approx((.1 + drain, .1 - drain))
+  status = dict(saved)['hud-status.json']
+  assert status['updated'] == pytest.approx(warning)
+  assert 'pending_encoder_expiry' not in status
+  trace = status['hud_pipeline_trace']
+  assert trace['encoder_expired_count'] == 1 and trace['panel_gap_count'] == 0
+  assert trace['completed_writes'] == 2 and trace['vehicle_writes'] == 1
+  assert [e['kind'] for e in trace['events']][-2:] == ['encoder_expired', 'panel_content_changed']
+  assert trace['events'][-2]['at_mono'] == pytest.approx(10.1 + drain)
+  report = stream.trace.snapshot()
+  assert report['encoder_expired_count'] == 1 and report['vehicle_writes'] == 2
+  assert report['panel_gap_count'] == 0
+
+
+@pytest.mark.parametrize('failure', ['panel', 'neutral', 'disabled'])
+def test_failed_neutral_keeps_expiry_without_false_write(stream, monkeypatch, failure):
+  if failure == 'panel':
+    stream.panel._ep_out.write = lambda *_: 0
+    expected = hud.hud_events.PanelFailure
+  elif failure == 'neutral':
+    stream.pipe._safe_idr = None
+    expected = RuntimeError
+  else:
+    monkeypatch.setattr(hud, 'read_snapshot', lambda: {'params': {}})
+    expected = SystemExit
+  stream.submit(10.)
+  with pytest.raises(expected):
+    stream.pipe._hud_access_unit(b'expired')
+  report = stream.trace.snapshot()
+  assert report['encoder_expired_count'] == 1
+  assert report['completed_writes'] == report['encoder_sent_count'] == 0
+  assert 'pending_encoder_expiry' not in hud.RENDER_TIMING

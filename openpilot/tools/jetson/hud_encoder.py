@@ -305,6 +305,13 @@ class _YuvInput:
     return memoryview(out)[:-128]
 
 
+def record_encoder_expiry(timing):
+  # Only the FFmpeg reader consumes this event, once per rejected picture.
+  event = timing.pop('pending_encoder_expiry', None)
+  if event is not None:
+    HUD_TRACE.encoded(expired=True, **event)
+
+
 def pipeline_class(original, timing):
   class Pipeline(original):
     def __init__(self, *args, **kwargs):
@@ -590,18 +597,25 @@ def pipeline_class(original, timing):
         timing['encoded_expired_frames'] = self.hud_expired_frames
         # Same FIFO picture: age at capture uses the receiver's corrected
         # timestamp (an upper bound with the NCM clock floor), not a fresh read.
-        HUD_TRACE.encoded(expired=True, mode=mode, now=expired_at, lease_remaining_s=None if invalid else expires - expired_at,
-                          source_age_ms=None if invalid else (captured - expires + HUD_INPUT_LEASE_S) * 1000,
-                          render_ms=frame['render_ms'], wait_ms=timing['encoder_wait_ms'])
-        # GOP=1 + repeat-headers: this independent neutral IDR has the same
-        # dimensions/orientation and contains no vehicle or camera pixels.
-        raw, mode = self._safe_idr, 'waiting_data'
-        if raw is None:
-          raise RuntimeError('Missing neutral HUD access unit')
-        chunks = self._packetize_h264_for_usb(raw, chunk_size)
-        # The cached IDR has no new FFmpeg submission. Keep the completed
-        # write but do not attribute the discarded vehicle timings to it.
-        self._send_picture(chunks, mode, None, None)
+        # Capture the original expiry, but never wait for the trace lock
+        # before replacing an expired vehicle frame with the neutral IDR.
+        timing['pending_encoder_expiry'] = dict(
+          mode=mode, now=expired_at, lease_remaining_s=None if invalid else expires - expired_at,
+          source_age_ms=None if invalid else (captured - expires + HUD_INPUT_LEASE_S) * 1000,
+          render_ms=frame['render_ms'], wait_ms=timing['encoder_wait_ms'])
+        try:
+          # GOP=1 + repeat-headers: this independent neutral IDR has the same
+          # dimensions/orientation and contains no vehicle or camera pixels.
+          raw, mode = self._safe_idr, 'waiting_data'
+          if raw is None:
+            raise RuntimeError('Missing neutral HUD access unit')
+          chunks = self._packetize_h264_for_usb(raw, chunk_size)
+          # The cached IDR has no new FFmpeg submission. Keep the completed
+          # write but do not attribute the discarded vehicle timings to it.
+          self._send_picture(chunks, mode, None, None)
+        finally:
+          # Also retain the expiry on errors and on non-panel sinks.
+          record_encoder_expiry(timing)
       timing['last_encoded_mode'] = mode
       HUD_TRACE.encoded(expired=False, mode=mode)
       # Optional file I/O and diagnostics locking must not consume a picture's

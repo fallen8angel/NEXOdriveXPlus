@@ -330,6 +330,8 @@ def test_reject_before_trt(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low',
                                    'during_parse', 'lost_sample', 'no_samples', 'at_floor',
+                                   'budget_config', 'budget_config_long', 'plan_budget_load', 'plan_budget_load_long',
+                                   'plan_budget_context', 'plan_budget_context_long', 'plan_budget_ok', 'plan_budget_ok_long',
                                    'missing_tf32', 'invalid_fp16', 'missing_timing', 'invalid_compilation',
                                    'invalid_opt', 'invalid_aux', 'invalid_thread', 'invalid_workspace', 'invalid_tactic',
                                    'builder_dip', 'builder_missing', 'entry_dip', 'entry_missing',
@@ -482,8 +484,29 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   trial = dict(name=fe.TRIAL, onnx=str(path), sha256=fe.CANDIDATE, strict_fp32=True, fp16_flag=False,
                optimization_level=1, arithmetic_rewrite=True, full_model=True)
   vendor, result = builder['vendor'], {}
+  history = None
+  if 'budget_' in fault:
+    deadline = study.WATCHDOG_S * 10**9
+    slots = fe.PACED_FRAMES * fe.PERIOD_NS
+    def clock():
+      # Cross the admission boundary by one nanosecond after a real stage check.
+      expired = ('config' in fault and phase == 'config' or 'load' in fault and 'preload_trim' in events
+                 or 'context' in fault and 'deserialize' in events)
+      return deadline - slots + (1 if expired else -1)
+    monkeypatch.setattr(experiments, 'time', SimpleNamespace(monotonic_ns=clock, monotonic=lambda: clock() / 1e9))
+    trial.update(paced=True, fe_deadline_ns=deadline)
+    if fault.endswith('_long'):
+      trial['paced'] = 'continuous'
+      history = SimpleNamespace(receipt={}, deadline_ns=deadline, check_budget=lambda: None)
+
   def load(*args, **kwargs):
-    events.append('deserialize')
+    if 'budget_' in fault:
+      kwargs['on_fe_load']('plan')
+      events.append('deserialize')
+      kwargs['on_fe_load']('deserialized')
+      events.append('context')
+    else:
+      events.append('deserialize')
     raise RuntimeError('simulated load stop')
   if fault.startswith('plan_hash_'):
     from openpilot.tools.jetson import trt_diagnostics
@@ -508,10 +531,18 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     monkeypatch.setattr(vendor, 'shutil', SimpleNamespace(move=move))
   with experiments._fe_builder_reads(vendor, result):
     row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=vendor, engine_type=load, trt=trt,
-                                        workspace=vendor.workspace_bytes(), fe_reference=[object()])
+                                        workspace=vendor.workspace_bytes(), fe_reference=[object()], fe_history=history)
   assert result['builder_available_bytes'] == [int(5.2 * (1 << 30))] * 3
   assert row['state'] == 'failed' and output is None and not row['production_cache_published']
-  if fault.startswith(('builder_', 'entry_', 'parse_', 'plan_')):
+  if 'budget_' in fault:
+    assert any(isinstance(step, tuple) for step in events) is ('config' not in fault)
+    assert ('deserialize' in events) is ('context' in fault or 'ok' in fault)
+    assert ('context' in events) is ('ok' in fault)
+    if 'ok' not in fault:
+      assert row['failed_phase'] == 'fe_paced_budget' and row['paced_remaining_ns'] == slots - 1
+    else:
+      assert row['failed_phase'] == 'loading' and 'simulated load stop' in row['error']
+  elif fault.startswith(('builder_', 'entry_', 'parse_', 'plan_')):
     plan = tmp_path/'stage/experiment.plan'
     if fault == 'plan_floor':
       assert plan.read_bytes() == b'fixture-plan'

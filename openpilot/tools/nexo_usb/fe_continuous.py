@@ -80,9 +80,47 @@ def _stimuli(spec, frames):
     del image
 
 
+_ROW_BYTES = 64 + 2576 * 2
+
+
+class _FileRows:
+  """One anonymous CPU history. Only immutable per-row fingerprints stay on the worker heap."""
+
+  def __init__(self, history):
+    self.history = history
+    self.checks = []
+
+  def _read(self, index, frames):
+    # Avoid buffered read-ahead returning stale bytes. Include the EOF
+    # check in the final slot as well as the full preflight scan.
+    row = os.pread(self.history.stream.fileno(), _ROW_BYTES + int(index == frames - 1), _ROW_BYTES * index)
+    if len(row) != _ROW_BYTES:
+      raise ValueError('Unexpected FE continuous history length')
+    return row
+
+  def bind(self, digest, frames):
+    self.history.stream.flush()
+    for index in range(frames):
+      if index % 32 == 0:
+        self.history.check_budget()
+        fe.require_reserve()
+      row = self._read(index, frames)
+      digest.update(row)
+      self.checks.append(hashlib.sha256(row).digest())
+    self.history.check_budget()
+    fe.require_reserve()
+    return digest.digest()
+
+  def __getitem__(self, index):
+    row = self._read(index, len(self.checks))
+    if hashlib.sha256(row).digest() != self.checks[index]:
+      raise ValueError('Changed FE continuous history row')
+    return row
+
+
 class _Reference(NamedTuple):
   # Process-local only. No loader, external reference or serialized ORT session.
-  rows: tuple[bytes, ...]
+  rows: tuple[bytes, ...] | _FileRows
   binding: bytes
 
 
@@ -95,10 +133,12 @@ def _binding_digest(spec, frames, owner):
 
 def _binding(spec, frames, rows):
   h = _binding_digest(spec, frames, os.getpid())
+  if type(rows) is _FileRows and not rows.checks:
+    return rows.bind(h, frames)
   if type(rows) is not tuple or len(rows) != frames:
     raise ValueError('Incomplete FE reference')
   for row in rows:
-    if type(row) is not bytes or len(row) != 64 + 2576 * 2:
+    if type(row) is not bytes or len(row) != _ROW_BYTES:
       raise ValueError('Invalid FE reference row')
     h.update(row)
   return h.digest()
@@ -178,7 +218,7 @@ class ContinuousHistory:
     outputs = hashlib.sha256()
     if records is None:
       self.stream.seek(0)
-    width = 64 + 2576 * 2
+    width = _ROW_BYTES
     for i in range(fe.PACED_FRAMES):
       self.check_budget()
       if i % 32 == 0:
@@ -215,15 +255,11 @@ class ContinuousHistory:
       raise ValueError('Unexpected continuous GPU worker')
     self.check_budget()
     fe.require_reserve()
-    self.stream.seek(0)
-    rows = tuple(self.stream.read(64 + 2576 * 2) for _ in range(fe.PACED_FRAMES))
-    if self.stream.read(1):
-      raise ValueError('Extra FE continuous history')
-    self.close()
-    saved = _Reference(rows, bytes.fromhex(self.receipt['reference_sha256']))
-    fe.require_reserve()
-    # paced_continuous recomputes the binding after loading, before creating a new Jetlink session.
-    result = paced_continuous(spec, saved, run, plan_sha256=row['plan_sha256'], deadline_ns=self.deadline_ns, observe=fe.panel_sample)
+    # Re-bind all rows before Jetlink starts. Each immutable read is also
+    # checked inside its own 50 ms budget, before the corresponding request.
+    saved = _Reference(_FileRows(self), bytes.fromhex(self.receipt['reference_sha256']))
+    with closing(self):
+      result = paced_continuous(spec, saved, run, plan_sha256=row['plan_sha256'], deadline_ns=self.deadline_ns, observe=fe.panel_sample)
     row['paced_remaining_ns'] = result['paced_remaining_ns']
     return result
 

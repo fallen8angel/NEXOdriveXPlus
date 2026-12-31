@@ -500,22 +500,23 @@ def fe_cpu_reserved(marks):
   return isinstance(marks, dict) and all(fe_heap_reserved(marks.get(stage)) for stage in ('export', 'reference', 'cpu', 'handoff'))
 
 
-def _fe_paced_clock(row):
-  """Check the parent's absolute deadline before setup and again at the first slot."""
+def _reserve_paced_slots(row, now, earliest):
+  """Keep the full replay in the original watchdog; never restart its timer."""
   from openpilot.tools.jetson import fe_gelu
   deadline = row.get('fe_deadline_ns')
-  required = fe_gelu.PACED_FRAMES * fe_gelu.PERIOD_NS
+  if type(deadline) is int and now >= earliest:
+    remaining = max(0, deadline - now)
+    if remaining >= fe_gelu.PACED_FRAMES * fe_gelu.PERIOD_NS:
+      return remaining
+    row['paced_remaining_ns'] = remaining
+  row['state'] = 'fe_paced_budget'
+  raise TimeoutError('Insufficient FE watchdog time for all paced slots')
+
+
+def _fe_paced_clock(row):
+  """Check the parent's absolute deadline before setup and again at the first slot."""
   entered = time.monotonic_ns()
-
-  def admit(now):
-    if type(deadline) is int and now >= entered:
-      remaining = row['paced_remaining_ns'] = max(0, deadline - now)
-      if remaining >= required:
-        return
-    row['state'] = 'fe_paced_budget'
-    raise TimeoutError('Insufficient FE watchdog time for all paced slots')
-
-  admit(entered)
+  row['paced_remaining_ns'] = _reserve_paced_slots(row, entered, entered)
   first = True
 
   def clock():
@@ -523,7 +524,7 @@ def _fe_paced_clock(row):
     now = time.monotonic_ns()
     if first:
       # paced_replay sets its origin only after creating the Jetlink session.
-      admit(now)
+      row['paced_remaining_ns'] = _reserve_paced_slots(row, now, entered)
       first = False
     return now
 
@@ -571,6 +572,16 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   # Diagnostic boundaries only. The supervisor owns the absolute deadline.
   if summary is not None:
     stamps = row['fe_stage_ns'] = {'build': time.monotonic_ns()}
+    last_admission = stamps['build']
+
+    def check_paced_room():
+      nonlocal last_admission
+      if trial.get('paced'):
+        # Stop before expensive native work once all 9,001 slots cannot fit.
+        now = time.monotonic_ns()
+        _reserve_paced_slots(row, now, last_admission)
+        last_admission = now
+
   try:
     resources = nullcontext()
     trial_workspace = workspace // 2 if trial.get('halve_workspace') else workspace
@@ -607,6 +618,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         low_water[key] = current
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
           raise MemoryError('FE build reserve below 2 GiB or unknown at ' + key)
+        check_paced_room()
         if stage == 'fe_plan_digest':
           row['serialized_plan_sha256'] = message
         if key == _BUILD_MARKS['parse', 1.]:
@@ -627,6 +639,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         current, minimum = _sampled_ram(low_water, 1, read=_host_memory)
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
           raise MemoryError('FE sampled parser reserve below 2 GiB or unknown')
+        check_paced_room()
 
       resources = bounded_vendor_builder(builder, 256, allow_low_memory=True, no_compilation_cache=True, on_verified=parsed)
       trial_workspace = 256 << 20
@@ -636,6 +649,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         initial = (row['memory_before'].get('MemAvailable_bytes'), _sampled_minimum(low_water, 1))
         if not all(type(v) is int and 2 << 30 <= v <= 16 << 30 for v in initial):
           raise MemoryError('FE initial build reserve below 2 GiB or unknown')
+        check_paced_room()
       builder.build_engine(trial['onnx'], plan, fp16=trial['fp16_flag'], timing_cache=None, workspace=trial_workspace,
                            report=guard_build if trial['name'] == fe_gelu.TRIAL else None,
                            optimization_level=trial.get('optimization_level', 3),
@@ -676,6 +690,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         checkpoints[step] = current
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
           raise MemoryError('FE load reserve below 2 GiB or unknown')
+        check_paced_room()
 
       with build_memory(directory / 'load-memory.json') as load_stats:
         row['load_memory'] = load_stats
@@ -685,6 +700,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         # Keep the same sampler visible between named checkpoints. A recovered
         # synchronous read must not restart allocation after a recorded breach.
         guard_load.fe_load_samples = load_stats
+        check_paced_room()
         engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'], on_fe_load=guard_load)
         row['postload_available_bytes'] = fe_host_memory().get('MemAvailable_bytes')
       minimum = fe_load_minimum(row)
@@ -745,11 +761,13 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     repeats = 0
     if trial['name'] == fe_gelu.TRIAL:
       _inference_boundary(row, 'warm_entry')
+      check_paced_room()
       stamps['warm'] = time.monotonic_ns()
       row['warm_mode'] = fe_gelu.checked_warm(engine, feeds, verify=verify_buffers)
       _inference_boundary(row, 'warm')
       verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
       row['fe_warm_verified'] = True
+      check_paced_room()
       stamps['benchmark'] = time.monotonic_ns()
       # All benchmark calls use exactly the same stimulus as the checked warm run.
       # Retain 5,152 bytes, never a view reused by the next asynchronous transfer.
@@ -804,6 +822,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         raise ValueError('Original FE reference missing or changed before GPU replay')
       row.update(state='fe_replay', reference_scope='original FE ONNX CPU, independent synthetic histories')
       stamps['replay'] = time.monotonic_ns()
+      check_paced_room()
       gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay, jetlink=True)
       _inference_boundary(row, 'replay')
       gpu['replay_sha256'] = fe_gelu.paced_binding(gpu['reference'], gpu['reference_outputs_sha256'], row['plan_sha256'])
