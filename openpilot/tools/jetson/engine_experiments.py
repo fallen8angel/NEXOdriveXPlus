@@ -503,6 +503,11 @@ def fe_cpu_reserved(marks):
   return isinstance(marks, dict) and all(fe_heap_reserved(marks.get(stage)) for stage in ('export', 'reference', 'cpu', 'handoff'))
 
 
+def _check_short_deadline(deadline, now, earliest):
+  if deadline is not None and (type(deadline) is not int or not earliest <= now < deadline):
+    raise TimeoutError('FE runtime watchdog expired')
+
+
 def _reserve_paced_slots(row, now, earliest):
   """Keep the full replay in the original watchdog; never restart its timer."""
   from openpilot.tools.jetson import fe_gelu
@@ -577,19 +582,22 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     stamps = row['fe_stage_ns'] = {'build': time.monotonic_ns()}
     last_admission = stamps['build']
 
-    def check_paced_room():
+    def check_trial_room():
       nonlocal last_admission
+      # Keep the parent's absolute watchdog between polls, including short
+      # trials that do not need to reserve the extra 9,001 replay slots.
+      now = time.monotonic_ns()
       if trial.get('paced'):
-        # Stop before expensive native work once all 9,001 slots cannot fit.
-        now = time.monotonic_ns()
         _reserve_paced_slots(row, now, last_admission)
-        last_admission = now
+      else:
+        _check_short_deadline(row.get('fe_deadline_ns'), now, last_admission)
+      last_admission = now
 
     def check_synthetic_room(step):
       # The supervisor may not see a brief low between two synchronized
       # calls. Check outside engine.run timing, before any new reset.
       _inference_boundary(row, step)
-      check_paced_room()
+      check_trial_room()
 
   try:
     resources = nullcontext()
@@ -627,7 +635,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         low_water[key] = current
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
           raise MemoryError('FE build reserve below 2 GiB or unknown at ' + key)
-        check_paced_room()
+        check_trial_room()
         if stage == 'fe_plan_digest':
           row['serialized_plan_sha256'] = message
         if key == _BUILD_MARKS['parse', 1.]:
@@ -648,7 +656,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         current, minimum = _sampled_ram(low_water, 1, read=_host_memory)
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
           raise MemoryError('FE sampled parser reserve below 2 GiB or unknown')
-        check_paced_room()
+        check_trial_room()
 
       resources = bounded_vendor_builder(builder, 256, allow_low_memory=True, no_compilation_cache=True, on_verified=parsed)
       trial_workspace = 256 << 20
@@ -658,7 +666,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         initial = (row['memory_before'].get('MemAvailable_bytes'), _sampled_minimum(low_water, 1))
         if not all(type(v) is int and 2 << 30 <= v <= 16 << 30 for v in initial):
           raise MemoryError('FE initial build reserve below 2 GiB or unknown')
-        check_paced_room()
+        check_trial_room()
       builder.build_engine(trial['onnx'], plan, fp16=trial['fp16_flag'], timing_cache=None, workspace=trial_workspace,
                            report=guard_build if trial['name'] == fe_gelu.TRIAL else None,
                            optimization_level=trial.get('optimization_level', 3),
@@ -699,7 +707,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         checkpoints[step] = current
         if type(current) is not int or not 2 << 30 <= current <= 16 << 30 or minimum is None or minimum < 2 << 30:
           raise MemoryError('FE load reserve below 2 GiB or unknown')
-        check_paced_room()
+        check_trial_room()
 
       with build_memory(directory / 'load-memory.json') as load_stats:
         row['load_memory'] = load_stats
@@ -709,14 +717,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         # Keep the same sampler visible between named checkpoints. A recovered
         # synchronous read must not restart allocation after a recorded breach.
         guard_load.fe_load_samples = load_stats
-        guard_load.check_budget = check_paced_room
-        check_paced_room()
+        guard_load.check_budget = check_trial_room
+        check_trial_room()
         engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'], on_fe_load=guard_load)
         row['postload_available_bytes'] = fe_host_memory().get('MemAvailable_bytes')
       minimum = fe_load_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE load reserve below 2 GiB or unknown')
-      check_paced_room()
+      check_trial_room()
       if plan.is_symlink() or not plan.is_file() or digest(plan) != row['plan_sha256']:
         raise ValueError('FE plan changed during load')
     else:
@@ -757,7 +765,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         image = name in ('img', 'big_img')
         images_ready = 'big_img' in feeds and 'img' in feeds
         _reserve_fe_load(pending + (0 if images_ready else FP16_IMAGE_SCRATCH_BYTES))
-        check_paced_room()
+        check_trial_room()
         # A float64 zero temporary for features_buffer otherwise remains
         # live through the second image draw. Preserve positive FP16 zeros.
         feeds[name] = random_image(rng, binding.shape, binding.dtype) if image else np.zeros(binding.shape, dtype=binding.dtype)
@@ -800,7 +808,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       _inference_boundary(row, 'warm')
       verify_cleanup(engine)  # A failed captured-graph release must stop before the long replay.
       row['fe_warm_verified'] = True
-      check_paced_room()
+      check_trial_room()
       stamps['benchmark'] = time.monotonic_ns()
       # All benchmark calls use exactly the same stimulus as the checked warm run.
       # Retain 5,152 bytes, never a view reused by the next asynchronous transfer.
@@ -1032,8 +1040,8 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
       except TimeoutError:
         result['runtime_remaining_ns'] = admission.get('paced_remaining_ns')
         raise
-    elif fe_deadline_ns is not None and not last_admission <= now < fe_deadline_ns:
-      raise TimeoutError('FE runtime watchdog expired')
+    else:
+      _check_short_deadline(fe_deadline_ns, now, last_admission)
     last_admission = now
 
   try:

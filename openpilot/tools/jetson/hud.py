@@ -1004,6 +1004,50 @@ def _install_quad_buffer(renderer, rl):
 
   renderer._draw_quad = quad
   _install_label_buffer(renderer, rl, draw)
+  if native and frozen:
+    _install_ego_mesh(renderer, rl, draw)
+
+
+def _install_ego_mesh(renderer, rl, draw):
+  """Retain one exact two-sided FE body mesh, never a rendered frame."""
+  import weakref
+  cls = type(renderer)
+  body = getattr(cls, '_draw_nexo_ego', None)
+  shadow = getattr(cls, '_draw_vehicle_shadow', None)
+  box = draw.__globals__.get('VehicleBox')
+  if (not getattr(getattr(box, '__dataclass_params__', None), 'frozen', False)
+      or any(name in vars(renderer) for name in ('_draw_nexo_ego', '_draw_vehicle_shadow'))
+      or any(getattr(fn, '__globals__', None) is not draw.__globals__ or fn.__code__.co_filename != draw.__code__.co_filename
+             for fn in (body, shadow))):
+    return
+  owner = weakref.ref(renderer)
+  tint, triangle = draw.__globals__['rl_color'], rl.rl.DrawTriangle3D
+  previous = mesh = None
+
+  class Faces(list):
+    _draw_vehicle_shadow = shadow
+
+    def _draw_quad(self, a, b, c, d, color):
+      points = rl.ffi.new('struct Vector3[4]', [(p.x, p.y, p.z) for p in (a, b, c, d)])
+      self.append((points, tint(color)))
+
+  def render(vehicle):
+    nonlocal previous, mesh
+    # A changing pose keeps the original draw path. Require two identical
+    # frozen boxes (including brake lamps and confidence) to build a mesh.
+    if type(vehicle) is not box or vehicle.source or vehicle != previous:
+      mesh = None
+      previous = vehicle if type(vehicle) is box and not vehicle.source else None
+      return body(owner(), vehicle)
+    if mesh is None:
+      faces = Faces()
+      body(faces, vehicle)
+      mesh = faces
+    for points, color in mesh:
+      triangle(points[0], points[1], points[2], color)
+      triangle(points[0], points[2], points[3], color)
+
+  renderer._draw_nexo_ego = render
 
 
 def _install_panel_strips(renderer, rl, draw):

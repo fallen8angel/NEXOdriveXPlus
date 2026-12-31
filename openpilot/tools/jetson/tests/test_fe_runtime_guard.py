@@ -171,6 +171,62 @@ def test_runtime_startup_stops_at_first_bad_boundary(monkeypatch, tmp_path, boun
       assert report['sampled_build_min_mib'] == 2047
 
 
+@pytest.mark.parametrize(('boundary', 'offset'), [
+  ('build', 0), ('builder', 0), ('parse', 0), ('deserialize', 0), ('context', 0),
+  ('context', 1), ('context', -1), ('context', -3),
+])
+def test_short_trial_keeps_parent_deadline(monkeypatch, tmp_path, boundary, offset):
+  from contextlib import nullcontext
+  from openpilot.tools.jetson import nexo_n16_trt_memory, trt_diagnostics
+
+  events = []
+  steps = ['build', 'builder', 'parse', 'load', 'deserialize', 'context']
+  index = steps.index(boundary)
+  deadline = fe_study.WATCHDOG_S * 10**9
+
+  def clock():
+    # Start two nanoseconds before expiry. A backward clock is also invalid.
+    return deadline + (offset if len(events) >= index else -2)
+
+  def build(source, path, *, report, **kwargs):
+    events.append('build')
+    report('patch', 1., '')
+    events.append('builder')
+    report('parse', 0., '')
+    events.append('parse')
+    report('parse', 1., '')
+    report('fe_plan', 1., '')
+    report('fe_plan_digest', 1., trt_diagnostics._serialized_plan_sha256(b'test'))
+    path.write_bytes(b'test')
+    report('build', 1., '')
+
+  def load(path, *, on_fe_load, **kwargs):
+    events.append('load')
+    on_fe_load('plan')
+    events.append('deserialize')
+    on_fe_load('deserialized')
+    events.append('context')
+    raise RuntimeError('simulated context creation')
+
+  sample = dict(MemAvailable_bytes=3 << 30, MemTotal_bytes=8 << 30)
+  monkeypatch.setattr(experiments, 'time', SimpleNamespace(monotonic_ns=clock, monotonic=lambda: clock() / 1e9))
+  monkeypatch.setattr(experiments, 'memory_snapshot', lambda: sample)
+  monkeypatch.setattr(experiments, '_host_memory', lambda: sample)
+  monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(dict(samples=2, host_memavailable_min_bytes=3 << 30)))
+  monkeypatch.setattr(experiments, 'checked_parser_input', lambda _: nullcontext(lambda: True))
+  monkeypatch.setattr(trt_diagnostics, 'instrument_builder', lambda *a, **kw: None)
+  monkeypatch.setattr(nexo_n16_trt_memory, 'bounded_vendor_builder', lambda *a, **kw: nullcontext())
+  monkeypatch.setattr(fe, 'release_unused', lambda: dict(available_before_kib=3 << 20, available_after_kib=3 << 20))
+  trial = dict(name=fe.TRIAL, onnx='unused', sha256=fe.CANDIDATE, full_model=True, strict_fp32=True, fp16_flag=False,
+               paced=False, fe_deadline_ns=deadline)
+  row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=SimpleNamespace(build_engine=build), engine_type=load,
+                                      trt=None, workspace=256 << 20, fe_reference=[object()])
+  assert output is None and row['state'] == 'failed' and 'paced_remaining_ns' not in row
+  assert events == (steps if offset == -1 else steps[:index])
+  assert row['error'].startswith('RuntimeError: simulated context' if offset == -1 else 'TimeoutError:')
+  assert row['failed_phase'] == ('building' if index < 3 else 'loading')
+
+
 @pytest.mark.parametrize('step', RUNTIME_STEPS)
 @pytest.mark.parametrize('value', [None, True, (2 << 30) - 1, 2 << 30])
 def test_runtime_dip_not_hidden_by_later_build_samples(step, value):

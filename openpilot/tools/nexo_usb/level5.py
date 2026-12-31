@@ -7448,20 +7448,22 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       require(reserved == 0, 'Unexpected bulk metadata')
       raw = memoryview(reply)[12:]
       if i < 0:
-        resets.append((time.perf_counter_ns()-released)*1e-6)
         warm_digest = hashlib.sha256(raw).hexdigest()
-        bulk_remaining(until)
-        continue
-      require(home_output_token(i, raw) == reference[i], f'Original output drift at frame {i}')
-      results.update(raw)
-      if i == min(6000, count):
-        prefix = results.hexdigest()
-      hidden = values[1064:1576].copy()
+      else:
+        require(home_output_token(i, raw) == reference[i], f'Original output drift at frame {i}')
+        results.update(raw)
+        if i == min(6000, count):
+          prefix = results.hexdigest()
+        hidden = values[1064:1576].copy()
+      # Close each authenticated reset under its own deadline before the next guard.
       end = time.perf_counter_ns()
       end_cpu = time.thread_time_ns()
       require(end <= until and service <= end-sent, 'Bulk transaction exceeded budget')
       exchange.verified(end)
       total = end-released
+      if i < 0:
+        resets.append(total*1e-6)
+        continue
       # Bound retained measurements independently of the run length. Every
       # frame still goes through the same validation, digest and deadline gates.
       # A scheduling stall on a different frame can hide a late image digest

@@ -1311,3 +1311,57 @@ def test_bulk_watchdog_between_slots(monkeypatch, case):
     assert sent == [1]
     if case in ('unverified', 'idle'):
       assert exchange.stage == 'dispatch'
+
+
+@pytest.mark.parametrize('case', ['next_reset', 'first_photo', 'late_reset', 'late_guard', 'invalid_service'])
+def test_bulk_reset_watchdog(monkeypatch, planes, case):
+  # The next guard can cross the old reset's deadline while remaining well
+  # within its own slot. Exercise both the reset loop and its exit to frame 0.
+  now, sent = [0], []
+  resets = bench.PANEL_WARMUPS
+  slow = 1 if case == 'next_reset' else resets
+  images = hashlib.sha256()
+  output = np.zeros(2576, np.float16)
+
+  @contextmanager
+  def opener(ids):
+    yield object()
+
+  def send(stream, secret, kind, seq, packet, *, timeout):
+    sent.append(seq)
+    if resets < seq <= resets+2:
+      images.update(packet[:bench.IMAGE_SIZE])
+
+  def receive(stream, secret, kind, seq, maximum, *, timeout):
+    if seq == 0:
+      return b'bulk-1'
+    if seq == resets+3:
+      return images.digest()
+    delay = (250 if case == 'late_reset' else 237) if seq == slow else 1
+    now[0] += delay*1_000_000
+    service = 238_000_000 if case == 'invalid_service' and seq == slow else 1_000_000
+    return bench.bridge_reply(output, service, 0)
+
+  def guard():
+    if len(sent) == slow and case != 'invalid_service':
+      now[0] += 250_000_000 if case == 'late_guard' else 20_000_000
+
+  def wait(scheduled):
+    now[0] = scheduled
+
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(perf_counter_ns=lambda: now[0], thread_time_ns=lambda: 0))
+  monkeypatch.setattr(bench, 'home_wait', wait)
+  monkeypatch.setattr(bench, 'bulk_io', lambda ids, key, start=bench.bulk_io: start(ids, key, opener))
+  monkeypatch.setattr(bench, 'usb_send', send)
+  monkeypatch.setattr(bench, 'usb_receive', receive)
+  monkeypatch.setattr(bench, 'SOAK_FRAMES', 1)
+  if case in ('next_reset', 'first_photo'):
+    data = bench.bulk_stream(None, bytes(32), planes, guard, [output.tobytes()]*2, {})
+    assert sent == list(range(1, resets+4)) and data['warmup']['roundtrip_ms'][slow-1] == 237
+    assert data['first_ms'] == (21 if case == 'first_photo' else 1)
+  else:
+    reason = {'late_reset': 'Bulk deadline exceeded', 'late_guard': 'Abandoned bulk session',
+              'invalid_service': 'Bulk transaction exceeded budget'}
+    with pytest.raises(RuntimeError, match=reason[case]):
+      bench.bulk_stream(None, bytes(32), planes, guard, [output.tobytes()]*2, {})
+    assert sent == list(range(1, slow+1))
