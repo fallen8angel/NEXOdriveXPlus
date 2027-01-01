@@ -315,6 +315,7 @@ def _paired_image_lut():
 
 
 _CAST_INDICES = 16384
+_SHORT_CAST_INDICES = _CAST_INDICES // 4
 
 
 def _convert_image(value, dest, *, camera=None, checkpoint=None):
@@ -344,7 +345,8 @@ def _convert_image(value, dest, *, camera=None, checkpoint=None):
   block = _CAST_INDICES
   if checkpoint is not None:
     partial = camera + '_cast_offset_ns'
-    checkpoint(partial, 0)
+    if checkpoint(partial, 0):
+      block = _SHORT_CAST_INDICES
   for start in range(0, src.size, block):
     np.take(table, src[start:start+block], out=bits[start:start+block], mode='wrap')
     if checkpoint is not None:
@@ -1384,14 +1386,15 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     # Validate byte positions, not just totals. A duplicate after a skipped
     # boundary would otherwise leave the same number of timing samples.
     plane_bytes = int(np.prod(spec.warped_shape[1:]))
-    casts = ()
+    casts = short_casts = ()
     if image_cast is not None:
       casts = (0, plane_bytes)
     elif plane_bytes > _CAST_INDICES:
       # The aligned FE planes use two source bytes per paired LUT index.
       casts = (*range(0, plane_bytes, 2 * _CAST_INDICES), plane_bytes)
+      short_casts = (*range(0, plane_bytes, 2 * _SHORT_CAST_INDICES), plane_bytes)
     body = P.HEADER_SIZE + P.INFER_REQ_SIZE
-    boundaries = {'send_offset_ns': (0, body, body + spec.warped_nbytes, P.HEADER_SIZE + spec.infer_req_nbytes),
+    boundaries = {'send_offset_ns': (0, body, body + plane_bytes, body + spec.warped_nbytes, P.HEADER_SIZE + spec.infer_req_nbytes),
                   'img_queue_offset_ns': casts, 'big_img_queue_offset_ns': casts}
 
   def step(feeds, wanted, data, *, stimulus=None):
@@ -1447,9 +1450,10 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     last_request = dispatched
     copy_started = cast_cpu = None
     partials = 0
+    narrow_cast = False
 
     def checkpoint(key, processed=None):
-      nonlocal last_request, partials, copy_interval, cast_peak, copy_started, cast_cpu
+      nonlocal last_request, partials, copy_interval, cast_peak, copy_started, cast_cpu, narrow_cast
       stamp = tick()
       if finished is not None:
         # CUDA has finished. Preserve every output for the bit audit, but
@@ -1467,6 +1471,14 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       required = boundaries.get(expected, ())
       if index >= len(keys) or expected != keys[index]:
         raise ValueError('Unexpected FE Jetlink request timing')
+      # If setup and dispatch have already used half the slot, check
+      # NumPy conversion every 8 KiB instead of 32 KiB. Bind the exact
+      # positions for this plane, even if a later block is inexpensive.
+      if required and expected != 'send_offset_ns':
+        if partial and not partials:
+          narrow_cast = bool(short_casts) and early + stamp - slot >= deadline - stamp
+        if narrow_cast:
+          required = short_casts
       if partial:
         if partials >= len(required) or type(processed) is not int or processed != required[partials]:
           raise ValueError('Unexpected FE Jetlink request timing')
@@ -1479,9 +1491,9 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
             copy_started = stamp, thread_time_ns()
           elif processed == required[1]:
             copy_marks['copy_image_offset_ns'] = stamp - slot
-          elif processed == required[2]:
+          elif processed == required[-2]:
             copy_marks['copy_state_offset_ns'] = stamp - slot
-          elif stamp >= last_request:
+          elif processed == required[-1] and stamp >= last_request:
             began, cpu = copy_started
             copy_interval = began - slot, stamp - slot, thread_time_ns() - cpu
         else:
@@ -1505,6 +1517,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                       dispatch_offset_ns=dispatched - slot, request_thread_ns=thread_time_ns() - request_cpu)
         stop_incomplete(stamp - slot, early)
+      return narrow_cast
 
     def execute(feeds):
       nonlocal hash_start, hashed, launched, finished

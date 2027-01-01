@@ -603,12 +603,12 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     stamps = row['fe_stage_ns'] = {'build': time.monotonic_ns()}
     last_admission = stamps['build']
 
-    def check_trial_room():
+    def check_trial_room(*, replay_done=False):
       nonlocal last_admission
       # Keep the parent's absolute watchdog between polls, including short
       # trials that do not need to reserve the extra 9,001 replay slots.
       now = time.monotonic_ns()
-      if trial.get('paced'):
+      if trial.get('paced') and not replay_done:
         _reserve_paced_slots(row, now, last_admission)
       else:
         _check_short_deadline(row.get('fe_deadline_ns'), now, last_admission)
@@ -650,18 +650,18 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         _reserve_fe_load(DIGEST_BLOCK_BYTES, low_water)
         check_trial_room()
 
-      def checked_digest(path, samples=None):
+      def checked_digest(path, samples=None, *, replay_done=False):
         # The periodic sampler has stopped. Both the saved engine and the
-        # original ONNX need a read buffer while all CUDA buffers are live.
+        # original ONNX need a read buffer, even after CUDA teardown.
         # Revalidate the same private plan across each file read.
-        check_trial_room()
+        check_trial_room(replay_done=replay_done)
         _reserve_fe_load(DIGEST_BLOCK_BYTES, samples)
         check_saved_plan()
-        check_trial_room()
+        check_trial_room(replay_done=replay_done)
         value = digest(path)
         _reserve_fe_load(0, samples)
         check_saved_plan()
-        check_trial_room()
+        check_trial_room(replay_done=replay_done)
         return value
 
       def guard_build(stage, fraction, message):
@@ -978,6 +978,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         row['state'] = 'fe_paced'
         stamps['paced'] = time.monotonic_ns()
         check_synthetic_room('paced')
+        # A write through an already dirty mapping can preserve ctime.
+        # Recheck the bytes outside the timed slots, while still reserving
+        # every slot and the read buffer under the original watchdog.
+        if checked_digest(plan) != row['plan_sha256']:
+          raise ValueError('FE plan changed before paced replay')
       if trial.get('paced') == 'continuous':
         _fe_paced_clock(row)
         try:
@@ -1052,6 +1057,12 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         # even if it changed while draining CUDA. Keep stat off the frame path.
         if summary is not None and 'gpu_replay' in row:
           check_saved_plan()
+          # Failed timing trials may retain a bit comparison. On cancellation
+          # there is no result to certify, so avoid starting another full read.
+          if row['state'] in ('fe_replay_passed', 'failed'):
+            last_admission = max(last_admission, cleanup_start)
+            if checked_digest(plan, replay_done=True) != row['plan_sha256']:
+              raise ValueError('FE plan changed during replay or cleanup')
       except Exception as error:
         row.update(state='failed', cleanup_error=str(error)[:600])
     if summary is not None:

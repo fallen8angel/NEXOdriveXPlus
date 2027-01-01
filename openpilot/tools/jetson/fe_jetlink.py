@@ -55,7 +55,15 @@ class _Loop(StreamTransport):
         checkpoint('send_copy_offset_ns', offset)
       if reply is not None and offset == P.HEADER_SIZE + P.INFER_RESP_SIZE:
         reply('reply_copy_offset_ns')
-      dest[offset:end] = buf
+      if checkpoint is not None and offset == P.HEADER_SIZE + P.INFER_REQ_SIZE:
+        # The two cameras share one wire part. If the first plane used
+        # the slot, do not copy the second plane or publish either one.
+        half = buf.nbytes // 2
+        dest[offset:offset + half] = buf[:half]
+        checkpoint('send_copy_offset_ns', offset + half)
+        dest[offset + half:end] = buf[half:]
+      else:
+        dest[offset:end] = buf
       offset = end
     if checkpoint is not None:
       # A preempted copy may have expired. Keep the entire request

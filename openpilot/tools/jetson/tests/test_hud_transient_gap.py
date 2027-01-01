@@ -752,6 +752,58 @@ def test_no_tail_probe_for_unsent_other_messages_or_blocking_socket(monkeypatch,
     assert 'tail_probes' not in tx.last_send
 
 
+@pytest.mark.parametrize('kind', [Msg.HUD, Msg.NAVI_MEDIA, Msg.STATE_REQ])
+@pytest.mark.parametrize('first', [0, 8])
+@pytest.mark.parametrize('offset', [-1e-9, 0., 1e-9])
+def test_writable_poll_does_not_extend_message_deadline(monkeypatch, kind, first, offset):
+  with tcp_pair() as (original, peer):
+    now = [100.]
+    original.sock = DelayedSocket(original.sock, 0, partial=first)
+    tx = hud_tx.HudTx(original, lambda: now[0])
+    def poll(read, write, errors, timeout):
+      if not original.sock.partial and tx.active['seq'] == 1:
+        now[0] = tx.active['deadline'] + offset
+      return [], write, []
+    monkeypatch.setattr(hud_tx, 'select', SimpleNamespace(select=poll))
+    tx.send(kind, 1, [json.dumps(dict(json.loads(packet()), sent=100.)).encode()])
+    if offset >= 0 and first:
+      with pytest.raises(LinkError):
+        tx.pump(budget=2.)
+      assert tx.last_send['error_reason'] == 'partial_send_expired'
+      assert tx.last_send['bytes_written'] == first and original.sock.fileno() == -1
+      peer.sock.settimeout(.2)
+      assert len(peer.sock.recv(256)) == first and peer.sock.recv(1) == b''
+    else:
+      tx.pump(budget=2.)
+      assert tx.idle and original.sock.fileno() >= 0
+      if offset < 0:
+        assert peer.recv(.2).seq == 1
+        assert tx.status['tx_dropped'] == 0
+      else:
+        assert tx.status['tx_dropped'] == 1 and tx.last_send['bytes_written'] == 0
+        assert tx.last_hud_seq is None and not tx.last_send['tx_waiting']
+        if kind == Msg.STATE_REQ:
+          assert tx.state_wire['state'] == 'dropped'
+        tx.send(Msg.STATE_REQ, 2)
+        tx.pump()
+        assert peer.recv(.2).seq == 2
+
+
+def test_writable_poll_preserves_unsent_hud_across_pump_slices(monkeypatch):
+  with tcp_pair() as (original, peer):
+    now = [100.]
+    tx = hud_tx.HudTx(original, lambda: now[0])
+    def poll(read, write, errors, timeout):
+      now[0] = 100.012
+      return [], write, []
+    monkeypatch.setattr(hud_tx, 'select', SimpleNamespace(select=poll))
+    tx.send(Msg.HUD, 1, [json.dumps(dict(json.loads(packet()), sent=100.)).encode()])
+    tx.pump()
+    assert tx.last_send['bytes_written'] == 0 and not tx.idle
+    tx.pump()
+    assert tx.idle and tx.status['tx_dropped'] == 0 and peer.recv(.2).seq == 1
+
+
 def test_bounded_tail_probe_cannot_extend_freshness_deadline(monkeypatch):
   with tcp_pair() as (original, peer):
     now = [100.]

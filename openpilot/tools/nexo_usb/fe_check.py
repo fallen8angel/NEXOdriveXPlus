@@ -267,6 +267,33 @@ def receipt_detail(value):
           + f' · 선택 데이터 보류 중 {paused if type(paused) is bool else "미확인"} · 보류 누적 {count if count is not None else "미확인"}')
 
 
+_LINK_ERRORS = ('LinkError', 'TimeoutError', 'BrokenPipeError', 'ConnectionRefusedError', 'ConnectionResetError',
+                'ConnectionAbortedError', 'OSError', 'BlockingIOError', 'EOFError', 'ValueError', 'FileNotFoundError')
+
+
+def retry_evidence(previous, value):
+  """Use only a new local sender error bracketed by reports from this process."""
+  pid, boot = previous.get('pid'), previous.get('boot_id')
+  a, b = previous.get('connection_anomalies'), value.get('connection_anomalies')
+  error = as_dict(value.get('last_transport_error'))
+  close = as_dict(error.get('close_evidence'))
+  at = close.get('monotonic')
+  if (type(pid) is not int or pid <= 0 or type(value.get('pid')) is not int or pid != value['pid']
+      or not isinstance(boot, str) or not boot or boot != value.get('boot_id')
+      or type(a) is not int or type(b) is not int or not 0 <= a < b == a+1
+      or close.get('role') != 'comma_sender' or not number(at) or not previous['updated'] < at <= value['updated']):
+    return None
+  chain = close.get('exceptions')
+  if not isinstance(chain, list) or not 1 <= len(chain) <= 3:
+    return None
+  parts = []
+  for item in chain:
+    kind, code = as_dict(item).get('type'), as_dict(item).get('errno')
+    if kind in _LINK_ERRORS:
+      parts.append(kind + (f'({code})' if type(code) is int and 0 < code < 4096 else ''))
+  return ' → '.join(parts) or None
+
+
 def analyze(samples):
   states, counters, previous, peaks = collections.Counter(), {}, {}, {}
   missing = resets = 0
@@ -280,6 +307,7 @@ def analyze(samples):
   panel_fields = ('last_write_mono', 'completed_writes', 'vehicle_writes')
   first = last = None
   pid = owner = connection = None
+  prior = retry = resumed = None
   for seconds, now, load, value in samples:
     updated = value.get('updated')
     if not number(updated) or not 0 <= now - updated <= 1.:
@@ -288,6 +316,15 @@ def analyze(samples):
       owner = None
       continue
     state = value.get('state')
+    if retry is None:
+      if state == 'connected':
+        prior = (seconds, missing, value)
+      elif state == 'retrying':
+        retry = (seconds, missing, retry_evidence(prior[2], value) if prior else None)
+      else:
+        prior = None
+    elif resumed is None and state == 'connected':
+      resumed = seconds
     states[state if state in ('connected', 'retrying', 'waiting_usb_ncm', 'disabled') else '기타'] += 1
     peer = as_dict(value.get('peer'))
     pipeline = as_dict(peer.get('hud_pipeline'))
@@ -376,6 +413,13 @@ def analyze(samples):
   print('상태 표본', dict(states), '누락·오래된 표본', missing, '재시작·카운터 초기화', resets)
   if not states:
     return
+  if retry:
+    print(f'첫 재시도 표본 +{retry[0]}초 ·', f'다음 연결 표본 +{resumed}초' if resumed is not None else '연결 재확인 표본 없음',
+          '· 실제 중단 시간 미확인')
+    if prior:
+      print(f'앞선 연결 표본 +{prior[0]}초 · 사이 누락 {retry[1]-prior[1]}개 · {receipt_detail(prior[2])}')
+    if retry[2]:
+      print('송신 측 예외 기록', retry[2], '· 종료 원인 미확인')
   print('마지막 유효 표본의 HUD 수신 확인', last_value.get('hud_rx_confirmed'),
         '표시 전용', as_dict(last_value.get('peer')).get('display_only'), '이 연결의 AI 활성화', last_value.get('inference_enabled'))
   print('관측된 누적값 증가분', counters or '미확인')
@@ -389,12 +433,24 @@ def analyze(samples):
     print('선택 데이터 보류 횟수로 연결 끊김이나 화면 정지를 판단할 수 없습니다.')
     if first_unconfirmed:
       print('최초 HUD 수신 미확인 표본', first_unconfirmed)
-  hud_gap_summary(last_value)
+  if last_value.get('state') == 'retrying' and not as_dict(last_value.get('peer')):
+    print('재시도 표본에 Jetson 응답이 없어 TCP 입력 중단 이력 미확인')
+  else:
+    hud_gap_summary(last_value)
   error = as_dict(last_value.get('last_transport_error'))
   wire = as_dict(error.get('wire_send'))
   if error:
-    print('저장된 마지막 오류 · 이번 표본 이전일 수 있습니다.', str(error.get('error_type'))[:50],
-          '전송·미전송 바이트', wire.get('bytes_written'), wire.get('pending_bytes'))
+    def unsigned(key):
+      n = wire.get(key)
+      return n if type(n) is int and 0 <= n < 1 << 32 else '미확인'
+    def flag(key):
+      return wire[key] if type(wire.get(key)) is bool else '미확인'
+    kind = error.get('error_type')
+    print('저장된 마지막 오류 · 이번 표본 이전일 수 있습니다.', kind if kind in _LINK_ERRORS else '기타',
+          '전송·미전송 바이트', unsigned('bytes_written'), unsigned('pending_bytes'))
+    if wire:
+      print('저장된 송신 유형 번호', unsigned('kind'), '송신 실패', flag('failed'), '송신 대기', flag('tx_waiting'),
+            '· 상대 수신 및 오류와의 인과관계 미확인')
   for key, (ms, seconds, load) in peaks.items():
     usage = f'{load}%' if load is not None else '미확인'
     print(f'{key} 최대 {round(ms, 2)} ms · 관측 +{seconds}초 · 해당 구간 콤마 CPU {usage}')
@@ -1316,7 +1372,7 @@ def print_assets(pipeline, stamp):
     print(f'한글 글꼴 {mode} · 초기 처리 {ms:.2f}ms · 실제 여유 RAM은 별도 측정합니다.')
 
 
-def memory_detail(reply):
+def memory_detail(reply, *, initial=False):
   perf = as_dict(as_dict(reply).get('performance'))
   rows = perf.get('processes')
   if as_dict(reply).get('ok') is not True or perf.get('read_only') is not True or not isinstance(rows, list):
@@ -1326,14 +1382,14 @@ def memory_detail(reply):
   total, free = memory.get('memtotal_kb'), memory.get('memavailable_kb')
   if type(total) is int and type(free) is int and 0 < free <= total <= 16 * 1024**2:
     delta = free - 6656 * 1024
-    print('성능 조회 시 가용 RAM', free // 1024, 'MiB · 6656 MiB 기준',
+    print('관측 시작 전 가용 RAM' if initial else '성능 조회 시 가용 RAM', free // 1024, 'MiB · 6656 MiB 기준',
           '부족' if delta < 0 else '여유', math.ceil(-delta / 1024) if delta < 0 else delta // 1024, 'MiB')
     swap, unused = memory.get('swaptotal_kb'), memory.get('swapfree_kb')
     if type(swap) is int and type(unused) is int and 0 <= unused <= swap <= 64 * 1024**2:
       print('스왑 사용량', round((swap-unused)/1024, 1), 'MiB · 가용 RAM에 더하지 않습니다.')
     print('단일 표본으로 빌드를 시작하지 않습니다. 이전 기록과 측정 시점이 다릅니다.')
   else:
-    print('성능 조회 시 가용 RAM 미확인')
+    print('관측 시작 전 가용 RAM 미확인' if initial else '성능 조회 시 가용 RAM 미확인')
   pipeline = as_dict(perf.get('hud_pipeline'))
   print_assets(pipeline, perf.get('sample_monotonic'))
   before, after, ms = (pipeline.get(k) for k in ('start_trim_before_kb', 'start_trim_after_kb', 'start_trim_ms'))
@@ -1438,6 +1494,8 @@ def remote_profile(*, fe=False):
     initial = request('performance')
     if not initial:
       return False
+    # A later reconnect invalidates the delta, but must not erase this reading.
+    memory_detail(initial, initial=True)
     point = memory_point(initial, identity)
   start = time.monotonic()
   reply = request('hud_trace')

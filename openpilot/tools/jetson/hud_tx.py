@@ -167,23 +167,34 @@ class HudTx:
       item = self.active
       self.last_send.update(elapsed_s=now - item['started'], pending_bytes=len(item['wire']) - item['offset'],
                             tx_waiting=True, rx_buffered_bytes=self.transport.rx.available)
+      writable = probe = False
+      if now < item['deadline']:
+        try:
+          readable, ready, _ = select.select([self.sock], [self.sock], [], 0)
+          self.last_send['rx_readable'] = bool(readable)
+          writable = bool(ready)
+          # Linux can still accept a partial HUD tail below POLLOUT.
+          probe = not writable and item['kind'] == P.Msg.HUD and item['offset'] > 0 and not self.sock.getblocking()
+        except (BlockingIOError, InterruptedError):
+          break
+        except OSError as error:
+          self._fail(error, type(error).__name__)
+        # Encoding and even a zero-timeout poll can cross the deadline.
+        now = self.clock()
       if now >= item['deadline']:
+        self.last_send['elapsed_s'] = now - item['started']
         if item['offset'] == 0:
+          self.last_send['tx_waiting'] = False
           self.active = None
           self._drop_unsent(item)
           continue
         reason = 'STATE partial control deadline expired' if item['kind'] == P.Msg.STATE_REQ else 'HUD partial message freshness deadline expired'
         self._fail(LinkError(reason), 'partial_send_expired')
+      if now >= end or not (writable or probe):
+        break
+      if probe:
+        self.last_send['tail_probes'] = self.last_send.get('tail_probes', 0) + 1
       try:
-        readable, writable, _ = select.select([self.sock], [self.sock], [], 0)
-        self.last_send['rx_readable'] = bool(readable)
-        if not writable:
-          # Linux TCP can accept the remaining bytes below its POLLOUT
-          # threshold. Only try a HUD already on the wire, once per pump.
-          if (item['kind'] != P.Msg.HUD or not item['offset'] or self.sock.getblocking()
-              or self.clock() >= min(end, item['deadline'])):
-            break
-          self.last_send['tail_probes'] = self.last_send.get('tail_probes', 0) + 1
         count = self.sock.send(memoryview(item['wire'])[item['offset']:])
         if count <= 0:
           raise BrokenPipeError('peer closed during HUD send')

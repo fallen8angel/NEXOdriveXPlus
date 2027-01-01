@@ -602,22 +602,62 @@ def _bitmap_source(ffi):
   except OSError:
     return None
   if hashlib.sha256(data).hexdigest() == _BITMAP_SHA:
-    return _bitmap_rows(memoryview(data))
+    return _bitmap_rows(memoryview(data), native=_bitmap_decoder())
   return None
 
 
-def _bitmap_rows(data):
+def _bitmap_decoder():
+  """Optional system zlib decoder. Only used for the fingerprinted FE strips."""
+  try:
+    lib = ct.CDLL(f'/usr/lib/{os.uname().machine}-linux-gnu/libdeflate.so.0')
+    allocate = lib.libdeflate_alloc_decompressor
+    allocate.argtypes, allocate.restype = [], ct.c_void_p
+    release = lib.libdeflate_free_decompressor
+    release.argtypes, release.restype = [ct.c_void_p], None
+    inflate = lib.libdeflate_zlib_decompress_ex
+    inflate.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t,
+                        ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
+    inflate.restype = ct.c_int
+    return allocate, release, inflate
+  except (AttributeError, OSError):
+    return None
+
+
+def _bitmap_rows(data, *, native=None):
   import numpy as np
-  for n in (11940*32, 4*WIDTH, *(min(GLYPH_ROWS, HEIGHT//2-y)*WIDTH for y in range(4, HEIGHT//2, GLYPH_ROWS))):
-    size = int.from_bytes(data[:4], 'little')
-    decoder = zlib.decompressobj()
-    decoded = decoder.decompress(data[4:4+size], n+1)
-    if not decoder.eof or decoder.unused_data or len(decoded) != n or size+4 > len(data):
-      raise ValueError('Incomplete FE bitmap strip')
-    data = data[4+size:]
-    yield np.frombuffer(decoded, np.uint8)
-  if data:
-    raise ValueError('Trailing FE bitmap data')
+  ctx = native[0]() if native else None
+  try:
+    digest = hashlib.sha256() if ctx else None
+    for n in (11940*32, 4*WIDTH, *(min(GLYPH_ROWS, HEIGHT//2-y)*WIDTH for y in range(4, HEIGHT//2, GLYPH_ROWS))):
+      size = int.from_bytes(data[:4], 'little')
+      if not size or size+4 > len(data):
+        raise ValueError('Incomplete FE bitmap strip')
+      chunk, data = data[4:4+size], data[4+size:]
+      if ctx:
+        # Keep each output independent. The previous row can still be in
+        # use when the next one is decoded. A null output count requires
+        # exactly n bytes, and the input count rejects trailing streams.
+        source = np.frombuffer(chunk, np.uint8)
+        out = np.empty(n, np.uint8)
+        used = ct.c_size_t()
+        if native[2](ctx, source.ctypes.data, size, out.ctypes.data, n, ct.byref(used), None) or used.value != size:
+          raise ValueError('Invalid FE bitmap strip')
+        digest.update(out)
+        yield out
+      else:
+        decoder = zlib.decompressobj()
+        decoded = decoder.decompress(chunk, n+1)
+        if not decoder.eof or decoder.unused_data or len(decoded) != n:
+          raise ValueError('Incomplete FE bitmap strip')
+        yield np.frombuffer(decoded, np.uint8)
+    if data:
+      raise ValueError('Trailing FE bitmap data')
+    # Exhausted before _replace transfers texture ownership.
+    if ctx and digest.hexdigest() != '08b3d847cf76ce91584c19c728b111263416c3daa110ced4679fbde363c2d78b':
+      raise ValueError('Unexpected FE bitmap pixels')
+  finally:
+    if ctx:
+      native[1](ctx)
 
 
 def _restore_metrics(font, rl, points, bitmap):

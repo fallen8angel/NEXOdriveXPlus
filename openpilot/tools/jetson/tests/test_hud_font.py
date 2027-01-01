@@ -791,3 +791,54 @@ def test_unverified_bitmap_falls_back_to_original_loader(tmp_path, monkeypatch, 
   if fault in ('partial', 'trailing'):
     with pytest.raises(ValueError):
       list(atlas._bitmap_rows(memoryview(data)))
+
+
+@pytest.mark.parametrize('mode', ['absent', 'no_symbol', 'no_context', 'native'])
+def test_native_strip_decoder_matches_bounded_zlib(monkeypatch, mode):
+  def missing(name):
+    raise OSError('not installed')
+  if mode in ('absent', 'no_symbol'):
+    monkeypatch.setattr(atlas.ct, 'CDLL', missing if mode == 'absent' else lambda _: NS())
+    assert atlas._bitmap_decoder() is None
+  native = atlas._bitmap_decoder()
+  if mode == 'no_context':
+    native = (lambda: None, pytest.fail, pytest.fail)
+  if mode == 'native' and not native:
+    pytest.skip('system libdeflate is optional')
+  data = memoryview(atlas._BITMAP.read_bytes())
+  for row, original in zip(atlas._bitmap_rows(data, native=native), atlas._bitmap_rows(data), strict=True):
+    assert np.array_equal(row, original)
+
+
+@pytest.mark.parametrize('fault', ['size', 'partial', 'short', 'extra', 'pixel', 'cancel', 'close'])
+def test_strip_decoder_releases_context_on_failure(fault):
+  from zlib import decompress
+  released = []
+  def inflate(ctx, src, size, dest, n, consumed, actual):
+    assert ctx == 123 and actual is None
+    if fault == 'cancel':
+      raise KeyboardInterrupt
+    if fault == 'short':
+      return 1
+    out = bytearray(decompress(ct.string_at(src, size)))
+    assert len(out) == n
+    if fault == 'pixel':
+      out[-1] ^= 1
+    ct.memmove(dest, bytes(out), n)
+    consumed._obj.value = size - int(fault == 'partial')
+    return 0
+
+  data = atlas._BITMAP.read_bytes()
+  if fault == 'size':
+    data = b'\xff'*4 + data[4:]
+  if fault == 'extra':
+    data += b'x'
+  rows = atlas._bitmap_rows(memoryview(data), native=(lambda: 123, released.append, inflate))
+  if fault == 'close':
+    next(rows)
+    rows.close()
+  else:
+    with pytest.raises(KeyboardInterrupt if fault == 'cancel' else ValueError):
+      for _ in rows:
+        pass
+  assert released == [123]

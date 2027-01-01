@@ -953,7 +953,7 @@ def test_fingerprinted_cpu_history_cannot_be_changed_during_call(small_spec, sta
 
 
 @pytest.mark.parametrize('fault', ['none', 'send', 'parse', 'reverse', 'queue', 'skip_send', 'duplicate_send', 'duplicate_queue', 'queue45',
-                                   'skip_copy_start', 'skip_copy_image', 'skip_copy_state', 'skip_copy_end', 'extra_copy', 'replace_copy',
+                                   'skip_copy_start', 'skip_copy_image', 'skip_copy_second', 'skip_copy_state', 'skip_copy_end', 'extra_copy', 'replace_copy',
                                    'header46', 'bytes46', 'rewind', 'skip_header', 'duplicate_bytes'])
 def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   from jetlink.queues import PolicyQueues
@@ -1027,7 +1027,7 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   def play():
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
 
-  if fault in ('skip_send', 'duplicate_send', 'duplicate_queue', 'skip_copy_start', 'skip_copy_image', 'skip_copy_state', 'skip_copy_end',
+  if fault in ('skip_send', 'duplicate_send', 'duplicate_queue', 'skip_copy_start', 'skip_copy_image', 'skip_copy_second', 'skip_copy_state', 'skip_copy_end',
                'extra_copy', 'replace_copy', 'skip_header', 'duplicate_bytes'):
     original = fe_jetlink.Replay.exchange
     def altered(link, *args):
@@ -1041,7 +1041,7 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
             return
           if (fault == 'extra_copy' and copies == 1) or (fault == 'replace_copy' and copies == 2):
             checkpoint(key, *progress)
-          if copies == {'skip_copy_start': 1, 'skip_copy_image': 2, 'skip_copy_state': 3, 'skip_copy_end': 4}.get(fault):
+          if copies == {'skip_copy_start': 1, 'skip_copy_image': 2, 'skip_copy_second': 3, 'skip_copy_state': 4, 'skip_copy_end': 5}.get(fault):
             return
         if (fault, key) in (('skip_send', 'send_offset_ns'), ('skip_header', 'request_header_offset_ns')):
           return
@@ -2360,3 +2360,85 @@ def test_reply_clock_cannot_recover_before_return(small_spec, monkeypatch, stage
     assert result['timing_failure_frame'] == 29 and result['late'] == 1
     assert result['reply_' + stage + '_offset_ns'] == 2_000_000 + delay
     assert result['max_work_ns'] == 2_000_000 + max(0, delay)
+
+
+@pytest.mark.parametrize('stage,late', [
+  ('copy', False), ('copy', True), ('copy_recovered', True),
+  ('img', False), ('img', True), ('big_img', False), ('big_img', True),
+])
+def test_full_camera_work_stops_at_the_first_expired_boundary(small_spec, monkeypatch, stage, late):
+  """Charge the two camera planes separately, including a late start just before conversion."""
+  from dataclasses import replace
+  from openpilot.tools.jetson import engine_experiments, fe_jetlink
+  shape = (1, 12, 128, 256)
+  spec = replace(small_spec, input_shapes=dict(small_spec.input_shapes, img=shape, big_img=shape))
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  saved = bench._capture(spec, 1, _zero)
+  now = calls = copied = converted = 0
+  plane = spec.warped_nbytes // 2
+  body = fe_jetlink.P.HEADER_SIZE + fe_jetlink.P.INFER_REQ_SIZE
+  write, convert = fe_jetlink._Loop._write, fe._convert_image
+
+  def transmit(stream, parts):
+    if not stage.startswith('copy') or stream.request_checkpoint is None:
+      return write(stream, parts)
+    dest = stream.rx.view
+
+    class TimedDestination:
+      nbytes = dest.nbytes
+
+      def __setitem__(self, region, data):
+        nonlocal now, copied
+        dest[region] = data
+        if body <= region.start < body + 2 * plane:
+          copied += len(data)
+          if region.start == body:
+            now += 50_000_000 if late else 49_999_998
+          if stage == 'copy_recovered' and copied == 2 * plane:
+            now = 0  # A later timestamp alone would lose the expiry.
+
+    stream.rx.view = TimedDestination()
+    try:
+      return write(stream, parts)
+    finally:
+      stream.rx.view = dest
+
+  def cast(src, dest, *, camera, checkpoint):
+    nonlocal now
+    if camera != stage:
+      return convert(src, dest, camera=camera, checkpoint=checkpoint)
+    now += 46_000_000
+
+    def sample(key, end):
+      nonlocal now, converted
+      now += (end - converted) // 8192 * (1_500_000 if late else 50_000)
+      converted = end
+      return checkpoint(key, end)
+
+    return convert(src, dest, camera=camera, checkpoint=sample)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal now, calls
+    simulate_reset(before_launch, feeds)
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    now += 1
+    calls += 1
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe_jetlink._Loop, '_write', transmit)
+  monkeypatch.setattr(fe, '_convert_image', cast)
+  result = bench.paced_continuous(spec, saved, run, plan_sha256='c' * 64, deadline_ns=960 * 10**9)
+  assert result['continuous_checks_passed'] is not late
+  assert calls == result['jetlink_frames'] == result['io_readbacks'] == int(not late)
+  if stage.startswith('copy'):
+    assert copied == (plane if late else 2 * plane)
+    if late:
+      assert result['send_copy_offset_ns'] == 50_000_000 and 'copy_state_offset_ns' not in result
+  else:
+    assert converted == (24576 if late else plane)
+    if late:
+      assert result[stage + '_cast_offset_ns'] == 50_500_000

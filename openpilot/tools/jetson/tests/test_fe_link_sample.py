@@ -85,3 +85,66 @@ def test_observed_optional_holds_separate_from_ack(active, capsys, end, expected
   out = capsys.readouterr().out
   assert '수신 확인 실패 표본 1개' in out and f'선택 데이터 보류 증가 {expected}' in out
   assert 'fresh' in out and '49.66' in out
+
+
+def test_retry_at_end_preserves_first_reading_and_local_evidence(active, monkeypatch, capsys):
+  _, good = active
+  now = [200.]
+  good.update(boot_id='local', connection_anomalies=0)
+  current = [good]
+  calls = []
+  monkeypatch.setattr(check.time, 'monotonic', lambda: now[0])
+  monkeypatch.setattr(check, 'status', lambda: current[0])
+  monkeypatch.setattr(check, 'management_token', lambda: 'secret')
+  monkeypatch.setattr(check, 'system_evidence', lambda *_: True)
+
+  def query(*, token, action):
+    calls.append(action)
+    if action == 'performance':
+      memory = dict(memtotal_kb=8 << 20, memavailable_kb=6536*1024-1, cached_kb=512 << 10)
+      return dict(ok=True, performance=dict(read_only=True, memory=memory, processes=[]))
+    return dict(ok=True)
+
+  def observe():
+    for i in range(1, 121):
+      now[0] += .25
+      if i <= 114:
+        current[0] = dict(good, updated=now[0])
+      elif i <= 116:
+        current[0] = {}
+      else:
+        error = dict(domain='tcp', error_type='LinkError', detail='secret', wire_send=dict(bytes_written=148, pending_bytes=0,
+                     kind=7, failed=False, tx_waiting='secret'),
+                     close_evidence=dict(role='comma_sender', monotonic=229.1, exceptions=[
+                       dict(type='LinkError', errno=None), dict(type='BrokenPipeError', errno=32), dict(type='secret')]))
+        current[0] = dict(good, state='retrying', updated=now[0], peer=None, hud_rx_confirmed=None, connection_anomalies=1,
+                          last_transport_error=error)
+      yield i/4, now[0], 20., current[0]
+
+  monkeypatch.setattr(check, 'observe', observe)
+  monkeypatch.setattr(check, 'query_7000', query)
+  assert not check.remote_profile(fe=True)
+  assert calls == ['offroad_system_status', 'performance', 'hud_trace']
+  out = capsys.readouterr().out
+  assert '관측 시작 전 가용 RAM 6535 MiB' in out and '부족 121 MiB' in out
+  assert '첫 재시도 표본 +29.25초' in out and '앞선 연결 표본 +28.5초' in out and '사이 누락 2개' in out
+  assert 'BrokenPipeError(32)' in out and '148 0' in out and '연결 재확인 표본 없음' in out
+  assert '송신 유형 번호 7 송신 실패 False 송신 대기 미확인' in out and '상대 수신' in out
+  assert 'TCP 입력 중단 이력 미확인' in out
+  assert 'secret' not in out and '전송 완료' not in out and '추가 조회를 중단' in out
+
+
+@pytest.mark.parametrize('fault', ['old', 'role', 'boot', 'pid', 'future', 'unchanged', 'none'])
+def test_first_retry_only_links_same_sender(active, capsys, fault):
+  _, good = active
+  good.update(boot_id='local', connection_anomalies=0)
+  close = dict(role='jetson_receiver' if fault == 'role' else 'comma_sender',
+               monotonic={'old': 199., 'future': 200.26}.get(fault, 200.1), exceptions=[dict(type='TimeoutError')])
+  bad = dict(good, state='retrying', updated=200.25, connection_anomalies=int(fault != 'unchanged'),
+             last_transport_error=dict(close_evidence=close))
+  if fault in ('boot', 'pid'):
+    bad.update(boot_id='new' if fault == 'boot' else 'local', pid=5 if fault == 'pid' else 123)
+  check.analyze([(0., 200., 0, good), (.25, 200.25, 0, bad), (.5, 200.5, 0, dict(good, updated=200.5))])
+  out = capsys.readouterr().out
+  assert ('송신 측 예외 기록 TimeoutError' in out) == (fault == 'none')
+  assert '다음 연결 표본 +0.5초' in out and '실제 중단 시간' in out

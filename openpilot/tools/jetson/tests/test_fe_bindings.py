@@ -1,6 +1,7 @@
 """FE pre-enqueue validation with simulated TensorRT metadata and CUDA statuses."""
 from contextlib import nullcontext
 import hashlib
+import mmap
 from pathlib import Path
 from types import SimpleNamespace as NS
 import weakref
@@ -56,8 +57,9 @@ def fe_engine():
   *(f'hash_{stage}_{edge}_{fault}' for stage in ('build', 'postload') for edge in ('before', 'after') for fault in ('low', 'missing')),
   *(f'plan_{stage}_{op}' for stage in ('saved', 'map', 'loaded', 'final') for op in ('linked', 'replaced')),
   *(f'{mode}_plan_{issue}' for mode in ('repeat', 'continuous')
-    for issue in ('unchanged', 'budget_low', 'budget_missing', 'short_retained', 'paced_retained', 'paced_cancel_retained',
-                  *(f'{stage}_{op}' for stage in ('short', 'paced', 'close') for op in ('linked', 'replaced', 'lost', 'truncated')))),
+    for issue in ('unchanged', 'budget_low', 'budget_missing', 'short_buffer', 'close_buffer', 'close_in_time', 'close_deadline',
+                  'short_retained', 'paced_retained', 'paced_cancel_retained',
+                  *(f'{stage}_{op}' for stage in ('short', 'paced', 'close') for op in ('linked', 'replaced', 'lost', 'truncated', 'dirty')))),
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
   'repeat_byte_warmup', 'repeat_byte_sample', 'repeat_byte_final',
   'repeat_ptr', 'repeat_stream', 'repeat_registration', 'repeat_context',
@@ -87,7 +89,7 @@ def fe_engine():
   'startup_raw_input_bit', 'startup_graph_input_bit', 'repeat_input_bit', 'repeat_final_input_bit',
   'startup_raw_registration', 'startup_graph_registration', 'startup_raw_context', 'startup_graph_stream',
 ])
-def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, fault):
+def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, request, fault):
   engine, trt = fe_engine()
   native, context, items = engine.engine, engine.context, engine.bindings
   interface = {side: {k: dict(shape=list(b.shape), dtype='FLOAT16') for k, b in getattr(engine, side).items()}
@@ -352,6 +354,11 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     if late_plan:
       held_at_close.append(sum(ref().nbytes for ref in leaked if ref() is not None))
       disturb_plan('close', tmp_path/'stage'/'experiment.plan')
+      if fault in ('plan_close_in_time', 'plan_close_deadline'):
+        # Do not require a second 450 s replay on close. Still reject the
+        # exact watchdog deadline, even if the content hash would match.
+        now = trial['fe_deadline_ns'] - int(fault == 'plan_close_in_time')
+        monkeypatch.setattr(experiments, 'time', NS(monotonic_ns=lambda: now))
     guards_at_close.extend(ref() is not None for ref in guard_refs)
 
   monkeypatch.setattr(fe_gelu, 'binding_guard', tracked_guard)
@@ -410,6 +417,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       return sample.replace('2097152', str(needed - int(fault == f'{label}_low')))
     if calls[-1:] == ['accepted'] and fault.startswith('plan_budget_'):
       return '' if fault.endswith('missing') else sample.replace('2097152', '2097151')
+    if late_plan and calls[-1:] in (['accepted'], ['close']):
+      # Reserve the 128 KiB hash buffer on top of the runtime floor.
+      step = 'short' if calls[-1] == 'accepted' else 'close'
+      return sample.replace('2097152', str((floor >> 10) + 128 - int(fault == f'plan_{step}_buffer')))
     if phase[-1] == 'postload' and not calls and not items['img'].host.any():
       # Before the first upload. The output staging buffers already exist.
       if fault == 'feed_unknown':
@@ -454,6 +465,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   parser_heap = dict(heap, available_before_kib=floor >> 10, available_after_kib=floor >> 10)
   monkeypatch.setattr(fe_gelu, 'release_unused', lambda: heap if 'plan_after_write_bytes' in monitor else parser_heap)
   monkeypatch.setattr(nexo_n16_trt_memory, 'bounded_vendor_builder', lambda *a, **k: nullcontext())
+  writers = []
   def disturb_plan(stage, path):
     if fault == f'plan_{stage}_linked':
       path.with_suffix('.alias').hardlink_to(path)
@@ -465,6 +477,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       path.unlink()
     elif fault == f'plan_{stage}_truncated':
       path.write_bytes(b's')
+    elif fault == f'plan_{stage}_dirty':
+      writers[0][0] ^= 1
 
   def build(source, path, **kwargs):
     for stage, fraction in (('patch', 1.), ('parse', 0.), ('parse', 1.), ('build', 1.), ('fe_plan', 1.)):
@@ -474,6 +488,13 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     if fault != 'digest_skipped':
       kwargs['report']('fe_plan_digest', 1., hashlib.sha256(b'simulated').hexdigest())
     path.write_bytes(b'simulated')
+    if fault.endswith('_dirty'):
+      # Rewriting a previously dirtied page can leave inode, size and ctime unchanged.
+      with path.open('r+b') as output:
+        writer = mmap.mmap(output.fileno(), 0)
+      request.addfinalizer(writer.close)
+      writer[0] = writer[0]
+      writers.append(writer)
     if fault != 'finish_skipped':
       kwargs['report']('build', 1., 'done')
     disturb_plan('saved', path)
@@ -641,7 +662,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     if cancelled:
       return
     assert row['vehicle_approved'] is False and row['production_cache_published'] is False
-    if fault == 'plan_unchanged':
+    if fault in ('plan_unchanged', 'plan_close_in_time'):
       assert row['state'] == 'fe_replay_passed' and output is not None and 'paced' in calls
     else:
       assert output is None and row['state'] == 'failed'
@@ -651,6 +672,11 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
         assert 'MemoryError' in row['error'] and row['inference_checkpoints']['paced'] == expected
       elif fault.endswith('_retained'):
         assert 'preserve FE diagnostic' in row['error']
+      elif fault.endswith('_buffer'):
+        key = 'cleanup_error' if fault == 'plan_close_buffer' else 'error'
+        assert '2 GiB reserve' in row[key]
+      elif fault == 'plan_close_deadline':
+        assert 'watchdog expired' in row['cleanup_error']
       else:
         assert 'cleanup_error' in row or 'FE plan' in row.get('error', '')
     return
