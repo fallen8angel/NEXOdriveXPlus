@@ -6891,6 +6891,7 @@ def bulk_target(net, ids, *, claimed=False):
   interface = number(target / 'bInterfaceNumber')
   require(target.name == f'{device.name}:{config}.{interface}'
           and (ids != (0x04d8, 0x1234) or (config, interface) == (1, 3)), 'Changed AI interface mapping')
+  companions = ()
   if ids == (0x04d8, 0x1234):
     # The detached AGNOS owner publishes precisely NCM control/data, ADB and AI.
     # A valid slot 3 alone cannot attest the other functions on this enumeration.
@@ -6901,7 +6902,6 @@ def bulk_target(net, ids, *, claimed=False):
       slot = number(peer / 'bInterfaceNumber')
       require(not peer.is_symlink() and 0 <= slot < 3 and peer.name == f'{device.name}:1.{slot}', 'Changed AGNOS companion slot')
       cls = number(peer / 'bInterfaceClass')
-      slots[cls] = slot
       if peer == ncm or cls == 10:
         # AGNOS f_ncm exposes the two NTB endpoints only on data alt 1. A
         # directory listing can still reflect the previous alternate setting.
@@ -6937,10 +6937,14 @@ def bulk_target(net, ids, *, claimed=False):
       else:
         active.sort()
         require(len(active) == 2 and 1 <= active[0] <= 15 and 129 <= active[1] <= 143, 'Missing active NCM or ADB endpoints')
+      slots[cls] = (slot, *active)
     require(slots.keys() == {2, 10, 255}, 'Missing NCM data or ADB interface')
     # f_ncm assigns consecutive control/data IDs for a single association.
-    require(slots[10] == slots[2] + 1, 'Changed NCM interface pair')
-  return int((device / 'busnum').read_text()), int((device / 'devnum').read_text()), config, interface, in_addr, out_addr
+    require(slots[10][0] == slots[2][0] + 1, 'Changed NCM interface pair')
+    # A second valid enumeration can keep the same AI addresses while
+    # exchanging NCM and ADB endpoints. Preserve ownership in class order.
+    companions = slots[2], slots[10], slots[255]
+  return (int((device / 'busnum').read_text()), int((device / 'devnum').read_text()), config, interface, in_addr, out_addr, *companions)
 
 
 def send_ai_fd():
@@ -6960,8 +6964,9 @@ def send_ai_fd():
   target = tuple(map(int, sys.argv[2:]))
   bus, address, config, interface, _, _ = target
   ids = (0x04d8, 0x1234)
-  require(1 <= bus <= 255 and 1 <= address <= 127 and (config, interface) == (1, 3)
-          and bulk_target(net, ids) == target, 'Invalid AGNOS AI target')
+  require(1 <= bus <= 255 and 1 <= address <= 127 and (config, interface) == (1, 3), 'Invalid AGNOS AI target')
+  mapping = bulk_target(net, ids)
+  require(mapping[:6] == target, 'Invalid AGNOS AI target')
   with socket.socket(fileno=1) as channel:
     require(channel.family == socket.AF_UNIX and channel.type == socket.SOCK_SEQPACKET, 'Invalid descriptor channel')
     fd = os.open(f'/dev/bus/usb/{bus:03d}/{address:03d}', os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -6971,7 +6976,7 @@ def send_ai_fd():
               'Unexpected usbfs node')
       # Linux arm64 USBDEVFS_DROP_PRIVILEGES = _IOW("U", 30, __u32). Only AI can be claimed.
       fcntl.ioctl(fd, 0x4004551e, struct.pack('=I', 1 << interface))
-      require(bulk_target(net, ids) == target, 'USB changed before handoff')
+      require(bulk_target(net, ids) == mapping, 'USB changed before handoff')
       try:
         if socket.send_fds(channel, [b'AI3'], [fd]) != 3:
           raise SystemExit(73)
@@ -7022,7 +7027,7 @@ def bulk_host(ids):
   index = if_nametoindex(iface)
   net = Path('/sys/class/net') / iface / 'device'
   target = bulk_target(net, ids)
-  bus, address, config, interface, ep_in, ep_out = target
+  bus, address, config, interface, ep_in, ep_out = target[:6]
   from contextlib import ExitStack
   with usb1.USBContext() as context, ExitStack() as scope:
     devices = [d for d in context.getDeviceIterator(skip_on_error=True)
@@ -7031,7 +7036,7 @@ def bulk_host(ids):
     if JETSON_AI_FD:
       require(ids == (0x04d8, 0x1234) and callable(getattr(context, 'wrapSysDevice', None)),
               'AGNOS requires libusb1 wrapSysDevice')
-      fd = scope.enter_context(ai_usb_fd(net.parent.name, target))
+      fd = scope.enter_context(ai_usb_fd(net.parent.name, target[:6]))
       handle = context.wrapSysDevice(fd)
     else:
       handle = devices[0].open()

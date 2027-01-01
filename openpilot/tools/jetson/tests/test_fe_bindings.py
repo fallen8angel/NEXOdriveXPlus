@@ -70,6 +70,9 @@ def fe_engine():
   'timeout_reset_replay', 'timeout_reset_control', 'timeout_reset_repeat',
   *(f'{kind}_staged_{op}_{step}' for kind in ('transient', 'timeout') for op in ('reset', 'readback')
     for step in ('replay', 'control', 'repeat')),
+  *(f'{kind}_staged_readback_{step}' for kind in ('transient', 'timeout') for step in ('first', 'sample', 'final')),
+  *(f'{kind}_partial{sent}_readback_{step}' for kind in ('transient', 'timeout') for sent in (1, 6)
+    for step in ('first', 'sample', 'final', 'replay', 'control', 'repeat')),
   'feed_entry', 'feed_second', 'feed_unknown', 'feed_precision', 'feed_partial_model',
   'preload_low', 'preload_low_after', 'postload_low', 'postload_units', 'postload_duplicate', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered', 'load_total',
@@ -115,7 +118,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   calls = []
   # Run a plain warmup, optionally a captured graph, then 3+2 benchmarks and a final replay.
   staged = '_staged_' in fault
-  action = fault.replace('_staged_', '_')
+  partial = {'partial1': 1, 'partial6': 6}.get(fault.partition('_')[2].partition('_')[0], 0)
+  action = fault.replace('_staged_', '_').replace(f'_partial{partial}_', '_')
   reset_fault = action.partition('_reset_')[2] if action.startswith(('timeout_reset_', 'transient_reset_')) else ''
   readback_fault = action.partition('_readback_')[2] if action.startswith(('timeout_readback_', 'transient_readback_')) else ''
   stop_at = {'raw': 1, 'graph': 2, 'first': 2, 'sample': 6, 'final': 7, 'replay': 8, 'control': 9, 'repeat': 10}.get(reset_fault or readback_fault)
@@ -159,6 +163,20 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
         submitted.append(args[1])
       copy(*args)
     transfers.memcpy_d2h_async = readback
+    if partial:
+      # The simulated full audit normally expects all seven submissions.
+      # On a mid-audit abort, drain only the copies already in flight.
+      synchronize = transfers.stream_sync
+      def drain_partial(stream):
+        if launches == stop_at and len(transfers.pending) == partial:
+          assert stream == engine.stream
+          for host, data in transfers.pending:
+            np.copyto(host, data)
+          transfers.pending.clear()
+          calls.append('drain')
+        else:
+          synchronize(stream)
+      transfers.stream_sync = drain_partial
   if reset_fault in ('raw', 'graph') or replay_fault:
     sync = transfers.stream_sync
     def sync_warm(stream):
@@ -375,7 +393,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     else:
       if phase[-1] == 'postload':
         # RAM recovers before the last benchmark readback.
-        if ((fault.startswith('transient_staged_') and staged_at)
+        if ((fault.startswith('transient_partial') and len(submitted) == partial)
+            or (fault.startswith('transient_staged_') and staged_at)
             or (fault.startswith('transient_reset_') and resets == stop_at and launches < resets)
             or (fault.startswith('transient_readback_') and launches == stop_at and not submitted)
             or (fault == 'transient_graph' and engine.graph_exec is not None and 'graph' not in calls)
@@ -442,6 +461,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
         return deadline - slots + int(len(source_hash) >= (1 if fault.endswith('before') else 2))
       if staged:
         return deadline - slots + int(bool(staged_at))
+      if partial:
+        return deadline - slots + int(len(submitted) >= partial)
       if readback_fault:
         return deadline - slots + int(launches >= stop_at)
       if reset_fault:
@@ -572,7 +593,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert row['failed_phase'] == 'gpu_synthetic_passed'
       assert ('FE plan changed' if fault.endswith('replaced') else 'MemoryError') in row['error']
   elif readback_fault:
-    assert not submitted and not transfers.pending
+    assert len(submitted) == partial and not transfers.pending
+    if partial:
+      assert calls[-2:] == ['drain', 'close']
     if staged:
       assert staged_at == [stop_at]
     assert launches == resets == stop_at and calls[-1] == 'close'

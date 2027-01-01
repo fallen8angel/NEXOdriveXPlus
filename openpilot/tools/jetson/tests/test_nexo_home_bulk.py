@@ -1,6 +1,6 @@
 """No USB device, sudo, vehicle or external service. Exercise the shipped JLNK data path."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import shlex
 import socket
@@ -125,6 +125,10 @@ def test_bulk_endpoint_scope(host, fault):
     bench.bulk_target(net, (0x1209, 1))
 
 
+def agnos_mapping(slots=(0, 1, 2)):
+  return (1, 4, 1, 3, 0x86, 7, (slots[0], 0x81), (slots[1], 6, 0x82), (slots[2], 2, 0x87))
+
+
 @pytest.fixture
 def agnos_host(host):
   net, ai = host
@@ -155,7 +159,7 @@ def test_agnos_companion_endpoint_attributes(agnos_host, claimed, slot, ep, attr
     usbfs.mkdir()
     (ai / 'driver').symlink_to(usbfs)
   ids = (0x04d8, 0x1234)
-  assert bench.bulk_target(net, ids, claimed=claimed) == (1, 4, 1, 3, 0x86, 7)
+  assert bench.bulk_target(net, ids, claimed=claimed) == agnos_mapping()
   # Preserve the low two transfer-type bits but change the full descriptor.
   files(net.with_name(f'1-4:1.{slot}') / ('ep_'+ep), bmAttributes=attributes)
   with pytest.raises(ValueError, match='NCM'):
@@ -174,7 +178,7 @@ def test_agnos_requires_active_descriptors_with_visible_endpoints(agnos_host, cl
     usbfs = net.parent.parent / 'usbfs'
     usbfs.mkdir()
     (ai / 'driver').symlink_to(usbfs)
-  assert bench.bulk_target(net, ids, claimed=claimed) == (1, 4, 1, 3, 0x86, 7)
+  assert bench.bulk_target(net, ids, claimed=claimed) == agnos_mapping()
   # Keep the endpoint directories and cdc_ncm driver symlinks, as in a mixed sysfs snapshot.
   files(net.with_name(f'1-4:1.{slot}'), **{field: value})
   with pytest.raises(ValueError, match=('NCM', 'NCM', 'ADB', 'AI')[slot]):
@@ -196,7 +200,7 @@ def test_agnos_keeps_ncm_pair_together(agnos_host, claimed, slots):
     files(src.rename(net.with_name(f'1-4:1.{slot}')), bInterfaceNumber=f'{slot:02x}')
   net = net.with_name(f'1-4:1.{slots[0]}')
   if slots in ((0, 1, 2), (1, 2, 0)):
-    assert bench.bulk_target(net, (0x04d8, 0x1234), claimed=claimed) == (1, 4, 1, 3, 0x86, 7)
+    assert bench.bulk_target(net, (0x04d8, 0x1234), claimed=claimed) == agnos_mapping(slots)
   else:
     with pytest.raises(ValueError, match='NCM'):
       bench.bulk_target(net, (0x04d8, 0x1234), claimed=claimed)
@@ -212,7 +216,7 @@ def test_agnos_ncm_data_driver(agnos_host, claimed, fault):
   usbfs.mkdir()
   if claimed:
     (ai / 'driver').symlink_to(usbfs)
-  assert bench.bulk_target(net, ids, claimed=claimed) == (1, 4, 1, 3, 0x86, 7)
+  assert bench.bulk_target(net, ids, claimed=claimed) == agnos_mapping()
   driver.unlink()
   if fault == 'usbfs':
     driver.symlink_to(usbfs)
@@ -234,7 +238,7 @@ def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, agnos_ho
   net, ai = agnos_host
   ids = (0x04d8, 0x1234)
   adb, data = (ai.with_name(f'1-4:1.{i}') for i in (2, 1))
-  assert bench.bulk_target(net, ids) == (1, 4, 1, 3, 0x86, 7)
+  assert bench.bulk_target(net, ids) == agnos_mapping()
   if fault == 'ncm_number':
     files(ai, bInterfaceNumber='00')
   elif fault == 'wrong_config':
@@ -303,18 +307,19 @@ def test_agnos_bulk_rejects_mismatched_claim_before_libusb(monkeypatch, agnos_ho
     pytest.fail('claimed USB')
 
 
-@pytest.mark.parametrize('fault', ['ok', 'busy', 'missing_driver', 'other_driver', 'endpoint', 'speed'])
-def test_libusb_claim_only_ai(monkeypatch, host, fault):
+def simulate_bulk_claim(monkeypatch, host, ids, *, fault=None, change=lambda stage: None):
   net, ai = host
   calls = []
   class Device:
     def getBusNumber(self): return 1
     def getDeviceAddress(self): return 4
-    def getVendorID(self): return 0x1209
-    def getProductID(self): return 1
+    def getVendorID(self): return ids[0]
+    def getProductID(self): return ids[1]
     def getDeviceSpeed(self): return 4
-    def open(self): return self
     def getConfiguration(self): return 1
+    def open(self):
+      change('open')
+      return self
     def claimInterface(self, index):
       calls.append(('claim', index))
       if fault == 'busy':
@@ -327,9 +332,11 @@ def test_libusb_claim_only_ai(monkeypatch, host, fault):
         files((ai / 'ep_07').rename(ai / 'ep_08'), bEndpointAddress='08')
       if fault == 'speed':
         files(net.parent, speed=480)
+      change('claim')
     def releaseInterface(self, index):
       calls.append(('release', index))
       (ai / 'driver').unlink(missing_ok=True)
+      change('release')
     def close(self): calls.append('close')
 
   @contextmanager
@@ -341,6 +348,41 @@ def test_libusb_claim_only_ai(monkeypatch, host, fault):
   monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 7)
   resolve = bench.bulk_target
   monkeypatch.setattr(bench, 'bulk_target', lambda path, ids, **kwargs: resolve(net, ids, **kwargs))
+  return calls
+
+
+@pytest.mark.parametrize('when', ['open', 'claim', 'release'])
+@pytest.mark.parametrize('fault', ['none', 'notify', 'swap_in', 'swap_out'])
+def test_agnos_keeps_companion_addresses(monkeypatch, agnos_host, when, fault):
+  net, ai = agnos_host
+  ids = (0x04d8, 0x1234)
+  data, adb = (net.with_name(f'1-4:1.{i}') for i in (1, 2))
+
+  def change(stage):
+    if when != stage or fault == 'none':
+      return
+    if fault == 'notify':
+      files((net / 'ep_81').rename(net / 'ep_83'), bEndpointAddress='83')
+    else:
+      # Keep the complete address set valid, but change endpoint ownership.
+      a, b = ('ep_82', 'ep_87') if fault == 'swap_in' else ('ep_06', 'ep_02')
+      (data / a).rename(adb / a)
+      (adb / b).rename(data / b)
+
+  calls = simulate_bulk_claim(monkeypatch, agnos_host, ids, change=change)
+  error = pytest.raises(ValueError, match='USB') if fault != 'none' else nullcontext()
+  with error, bench.bulk_host(ids):
+    calls.append('ready')
+  if fault != 'none' and when == 'open':
+    assert calls == ['close']
+  else:
+    ready = ['ready'] if fault == 'none' or when == 'release' else []
+    assert calls == [('claim', 3), *ready, ('release', 3), 'close']
+
+
+@pytest.mark.parametrize('fault', ['ok', 'busy', 'missing_driver', 'other_driver', 'endpoint', 'speed'])
+def test_libusb_claim_only_ai(monkeypatch, host, fault):
+  calls = simulate_bulk_claim(monkeypatch, host, (0x1209, 1), fault=fault)
   expected = {'ok': 'stopped', 'busy': 'busy'}
   error = pytest.raises(OSError, match=expected[fault]) if fault in expected else pytest.raises(ValueError)
   with error, bench.bulk_host((0x1209, 1)) as stream:

@@ -797,6 +797,55 @@ def test_fe_panel_strip_points_survive_until_native_draw(monkeypatch, case):
     assert events == ['override' if case == 'override' else 'original']
 
 
+def test_native_vehicle_updates_all_four_vertices_in_one_buffer(monkeypatch):
+  import hashlib
+  from dataclasses import dataclass
+  from pathlib import Path
+  from openpilot.tools.jetson import hud_font
+
+  @dataclass(frozen=True)
+  class Vector:
+    x: float
+    y: float
+    z: float
+
+  class Renderer:
+    width, height = 1920, 480
+    def _draw_quad(self, *args): raise AssertionError
+
+  arrays, submitted, expected = [], [], []
+
+  def new(kind, values):
+    assert kind == 'struct Vector3[4]'
+    points = [NS(x=x, y=y, z=z) for x, y, z in values]
+    arrays.append(points)
+    return points
+
+  def triangle(a, b, c, color):
+    # Raylib consumes all three vectors by value on each call.
+    submitted.append((tuple((p.x, p.y, p.z) for p in (a, b, c)), color))
+
+  rl = NS(ffi=NS(new=new), rl=NS(DrawTriangle3D=triangle))
+  monkeypatch.delenv('NEXO_FE_HUD_RENDERER_TRIAL', raising=False)
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.setattr(hud, 'RENDER_TIMING', dict(native_panel_heap=True, native_frame_heap=True))
+  monkeypatch.setattr(hud_font, 'FE_RENDERER_SHA', hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+  for key, value in (('Vec3', Vector), ('rl', rl), ('rl_color', lambda color: color)):
+    monkeypatch.setitem(Renderer._draw_quad.__globals__, key, value)
+  r = Renderer()
+  hud._install_quad_buffer(r, rl)
+  for i in range(36):
+    coords = [(i + j, i - j, -i - j) for j in range(4)]
+    points = [Vector(*p) for p in coords]
+    for shade in (133, 255):
+      r._draw_quad(*points, shade)
+      expected.extend(((coords[0], coords[a], coords[b]), shade) for a, b in ((1, 2), (2, 3)))
+      points.reverse()
+      coords.reverse()
+  assert submitted == expected
+  assert len(arrays) == 1
+
+
 @pytest.mark.parametrize('change', ['brake', 'pose', 'shadow', 'source', 'custom', 'error', 'first', 'submitted'])
 def test_ego_mesh_reuses_only_complete_equal_poses(monkeypatch, change):
   from dataclasses import dataclass, replace

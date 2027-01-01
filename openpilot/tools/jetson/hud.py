@@ -1056,10 +1056,10 @@ def _install_quad_buffer(renderer, rl):
   # the same frozen Vec3 objects. Share just that pair's CFFI array.
   vec = draw.__globals__.get('Vec3')
   frozen = getattr(getattr(vec, '__dataclass_params__', None), 'frozen', False)
-  previous = None
+  previous = scratch = None
 
   def quad(p0, p1, p2, p3, color):
-    nonlocal previous
+    nonlocal previous, scratch
     last, previous = previous, None
     tint = rl_color(color)
     if last is not None and p0 is last[3] and p1 is last[2] and p2 is last[1] and p3 is last[0]:
@@ -1067,7 +1067,21 @@ def _install_quad_buffer(renderer, rl):
       triangle(points[3], points[2], points[1], tint)
       triangle(points[3], points[1], points[0], tint)
       return
-    points = allocate('struct Vector3[4]', [(p.x, p.y, p.z) for p in (p0, p1, p2, p3)])
+    # The private panel draws on one thread. DrawTriangle3D takes Vector3
+    # by value, so a moving pose can overwrite all four slots after return.
+    # Retain the owning CFFI array alongside its four borrowed elements.
+    if scratch is None:
+      points = allocate('struct Vector3[4]', [(p.x, p.y, p.z) for p in (p0, p1, p2, p3)])
+      if native and frozen:
+        scratch = points, tuple(points)
+        points = scratch[1]
+    else:
+      points = scratch[1]
+      a, b, c, d = points
+      a.x, a.y, a.z = p0.x, p0.y, p0.z
+      b.x, b.y, b.z = p1.x, p1.y, p1.z
+      c.x, c.y, c.z = p2.x, p2.y, p2.z
+      d.x, d.y, d.z = p3.x, p3.y, p3.z
     triangle(points[0], points[1], points[2], tint)
     triangle(points[0], points[2], points[3], tint)
     if frozen and type(p0) is vec and type(p1) is vec and type(p2) is vec and type(p3) is vec:

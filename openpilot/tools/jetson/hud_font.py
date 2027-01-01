@@ -526,7 +526,8 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
         if not (0 <= x <= x + w <= WIDTH and (x, w, h) == (rect.x, rect.width, rect.height) and 0 <= h <= rows):
           return False
         if w*h:
-          alpha[:h, x:x+w] = np.frombuffer(ffi.buffer(glyph.image.data, w*h), np.uint8).reshape(h, w)
+          # Copy the packed rows directly. The view must not outlive UnloadImage.
+          alpha[:h, x:x+w] = memoryview(ffi.buffer(glyph.image.data, w*h)).cast('B', (h, w))
         if checksums is not None and i >= HANGUL_START:
           if not w*h or glyph.value != HANGUL_FIRST + i - HANGUL_START:
             return False

@@ -302,13 +302,14 @@ def test_alpha_plane_upload_verifies_every_byte(monkeypatch, fault):
   assert b''.join(sent) == (data.tobytes() if fault in ('ok', 'readback') else b'')
 
 
-@pytest.mark.parametrize('fault', ['ok', 'mixed', 'crop', 'exception', 'rect', 'upload', 'readback', 'unused'])
+@pytest.mark.parametrize('fault', ['ok', 'mixed', 'crop', 'exception', 'rect', 'upload', 'readback', 'unused', 'rows'])
 def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
   for key, value in (('WIDTH', 8), ('HEIGHT', 32), ('GLYPH_ROWS', 4)):
     monkeypatch.setattr(atlas, key, value)
   monkeypatch.setattr(atlas, '_storage_height', lambda _: 16)
   monkeypatch.setattr(atlas, 'MAX_GLYPH_WIDTH', 1)
   released, strips, sent = [], [], []
+  third = b'\0\x80\xffABC' if fault == 'rows' else b'C'
 
   class Slot(list):
     def __setitem__(self, i, obj):  # CFFI struct assignment copies by value.
@@ -321,7 +322,7 @@ def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
     if fault == 'mixed':
       assert rect.x == 0 and image.data.shape == (4, 1, 2)
     else:
-      assert released == ([b'!', b'"'] if rect.x < 3 else [b'!', b'"', b'C'])
+      assert released == ([b'!', b'"'] if rect.x < 3 else [b'!', b'"', third])
       assert image.data.shape == (4, 8, 2)
     assert rect.y == 0 and image.data[:, :, 0].min() == 255
     strips.append(id(image.data))
@@ -346,7 +347,10 @@ def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
     recs[1].x = 8
   if fault == 'unused':
     recs[-1].y = 9
-  font = NS(recs=recs, glyphCount=3, glyphs=[NS(image=NS(data=v, width=1, height=1)) for v in (b'!', b'"', b'C')])
+  font = NS(recs=recs, glyphCount=3, glyphs=[NS(image=NS(data=v, width=1, height=1)) for v in (b'!', b'"', third)])
+  if fault == 'rows':
+    recs[2].width = font.glyphs[2].image.width = 3
+    recs[2].height = font.glyphs[2].image.height = 2
   ffi = NS(new=allocate, NULL=None, from_buffer=lambda a: a, buffer=lambda data, n: data[:n])
   lib = NS(UnloadImage=lambda image: released.append(image.data), ImageFromImage=crop)
   rl = NS(ffi=ffi, rl=lib, PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA=2))
@@ -363,23 +367,25 @@ def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
     with pytest.raises(ValueError):
       atlas._from_packed(gl, font, rl)
   else:
-    assert (atlas._from_packed(gl, font, rl) is not None) == (fault == 'ok')
+    assert (atlas._from_packed(gl, font, rl) is not None) == (fault in ('ok', 'rows'))
   # Every slot is either untouched, replaced, or null. No dangling source.
-  expected = [b'\xff!', b'\xff"', b'\xffC']
+  expected = [b'\xff!', b'\xff"', b''.join(bytes((255, v)) for v in third)]
   if fault in ('crop', 'exception', 'rect', 'mixed'):
     expected[1] = b'"' if fault == 'rect' else None
-  if fault not in ('ok', 'upload', 'mixed'):
+  if fault not in ('ok', 'upload', 'mixed', 'rows'):
     expected[2] = b'C'
   if fault == 'rect':
     expected[0] = None
   assert [g.image.data for g in font.glyphs] == expected
-  assert released == [v for v, r in zip((b'!', b'"', b'C'), expected, strict=True) if v != r]
+  assert released == [v for v, r in zip((b'!', b'"', third), expected, strict=True) if v != r]
   assert len(set(strips)) <= 1
   assert [rect.y for rect in recs] == [4, 4, 9 if fault == 'unused' else 8]
   assert [rect.x for rect in recs] == [1, 8 if fault == 'rect' else 2, 3]
-  if fault in ('ok', 'mixed'):
+  if fault in ('ok', 'mixed', 'rows'):
     mask = np.zeros((16, 8), np.uint8)
     mask[4, 1:3], mask[8, 3], mask[-3:, -3:] = [33, 34], 67, 255
+    if fault == 'rows':
+      mask[8:10, 3:6] = [[0, 128, 255], [65, 66, 67]]
     assert b''.join(sent) == mask.tobytes()
 
 

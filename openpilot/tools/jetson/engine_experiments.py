@@ -842,13 +842,24 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       expected = host.tobytes()
       replay, verify_pinned = fe_gelu.pinned_replay(engine, verify_buffers=verify_buffers)
 
+      def guard_readback(step):
+        # Both short paths audit six inputs and one output. CPU validation,
+        # buffer inversion or a previous enqueue may have exhausted the reserve.
+        # verify_device_inputs drains earlier submissions on an interrupted audit.
+        def check(key, submitted=None):
+          if key in ('engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns'):
+            check_synthetic_room(step)
+        return check
+
+      benchmark_readback = guard_readback('benchmark')
+
       def check_repeat(values):
         nonlocal repeats
         # Jetlink's synchronized run can consume the remaining reserve.
         # Stop before submitting the separate 6-input + 1-output D2H audit.
         check_synthetic_room('benchmark')
         try:
-          fe_gelu.verify_device_inputs(engine, feeds, verify_pinned)
+          fe_gelu.verify_device_inputs(engine, feeds, verify_pinned, checkpoint=benchmark_readback)
         except ValueError as exc:
           raise ValueError(f'FE benchmark inputs, outputs or bindings changed at repeat {repeats + 1}') from exc
         if values['outputs'] is not host or engine.graph_exec is not graph or host.tobytes() != expected:
@@ -893,16 +904,10 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       def check_replay():
         check_synthetic_room('replay')
 
-      def guard_readback(key, submitted=None):
-        # Check both when the engine returns and after comparing all pinned
-        # inputs, before inverting the first host buffer for the D2H audit.
-        if key in ('engine_done_offset_ns', 'readback_start_offset_ns'):
-          check_synthetic_room('replay')
-
       # Loading the pinned camera inputs can consume the remaining reserve.
       # Reuse pinned_replay's pre-reset hook before the first CUDA operation.
       check_replay.before_reset = lambda: check_synthetic_room('replay')
-      check_replay.readback_checkpoint = guard_readback
+      check_replay.readback_checkpoint = guard_readback('replay')
       check_replay()
       gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay,
                                                  jetlink=True, check_room=check_replay)

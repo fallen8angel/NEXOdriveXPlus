@@ -32,6 +32,16 @@ def boot_point(*, charges=None):
   stamp = time.monotonic()
   optional = ('Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed')
   values = meminfo_bytes(fields=('MemAvailable', 'AnonPages', *optional))
+  memory = {}
+  for key in ('MemAvailable', 'AnonPages'):
+    value = values.get(key + '_bytes')
+    if type(value) is not int or not 0 < value <= 16 << 30:
+      return None
+    memory[key.lower() + '_kb'] = value >> 10
+  for key in optional:
+    value = values.get(key + '_bytes')
+    if type(value) is int and 0 <= value <= 16 << 30:
+      memory[key.lower() + '_kb'] = value >> 10
   # All reads share the original budget. A late sample still breaks
   # continuity, but should never start another round of procfs reads.
   end = time.monotonic()
@@ -43,16 +53,6 @@ def boot_point(*, charges=None):
     end = time.monotonic()
     if not 0 <= end - stamp <= .025 or end > 90:
       return None
-  memory = {}
-  for key in ('MemAvailable', 'AnonPages'):
-    value = values.get(key + '_bytes')
-    if type(value) is not int or not 0 < value <= 16 << 30:
-      return None
-    memory[key.lower() + '_kb'] = value >> 10
-  for key in optional:
-    value = values.get(key + '_bytes')
-    if type(value) is int and 0 <= value <= 16 << 30:
-      memory[key.lower() + '_kb'] = value >> 10
   if charges is not None:
     charges.update(counters)
   return dict(jetson_mono_s=round(stamp, 6), **memory, **counters)
@@ -259,10 +259,14 @@ class PerformanceHistoryMonitor:
         # A still-high full reading can be followed by a drop during the
         # optional queries or write. If the 500 ms poll is already due,
         # take it here and schedule the next one from this independent read.
-        elapsed = ready - previous['jetson_mono_s'] if previous else 0.
+        elapsed = ready - (previous['jetson_mono_s'] if previous else started)
+        # After a long collection, start a fresh pair before publication
+        # can hide a new drop. Never bridge the 750 ms continuity limit.
+        if elapsed > .75:
+          previous = None
         falling = (not boot_pair and previous and type(available) is int
                    and 0 < available < BOOT_RESERVE_KB <= previous['memavailable_kb'])
-        if (0 < elapsed <= .75 and (falling or elapsed >= .5) and ready < 90
+        if ((elapsed >= .5 or (falling and 0 < elapsed <= .75)) and ready < 90
             and (not boot_pair or ready <= boot_pair[1]['jetson_mono_s']+5) and not self.stop.is_set()):
           charges = {}
           boot_pair, previous = _observe_boot(boot_pair, previous, window, charges=charges)

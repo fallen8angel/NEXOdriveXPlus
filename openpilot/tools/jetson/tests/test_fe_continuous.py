@@ -1127,6 +1127,9 @@ def test_frame_138_copy_and_reset_share_one_deadline(small_spec, monkeypatch, ph
   assert not result['continuous_checks_passed'] and result['timing_failure_frame'] == 138
   assert calls == result['io_readbacks'] == result['jetlink_frames'] == 137
   assert result['early_setup_ns'] == 3_393_629 and result['ready_offset_ns'] == -32_017_229
+  # The injected infer_begin delay is after the loop's receive-buffer copy.
+  assert result['copy_begin_offset_ns'] == result['copy_end_offset_ns'] == 1_666_905
+  assert result['send_offset_ns'] - result['copy_end_offset_ns'] == 20_259_949
   assert result['hash_start_offset_ns'] == 41_782_412 and result['hash_offset_ns'] == 43_467_369
   assert uploads == (138 if phase == 'reset' else 137)
   assert drained == ([7] if phase == 'reset' else [])
@@ -1398,8 +1401,9 @@ def test_paced_camera_cast_requires_all_checks(small_spec, monkeypatch, native, 
   assert seen >= 2
 
 
-@pytest.mark.parametrize('fault', ['split', 'ignore_narrow'])
-def test_hash_timing_requires_selected_block_size(small_spec, monkeypatch, fault):
+@pytest.mark.parametrize('fault', ['split', 'ignore_narrow', 'skip_then_repeat', 'repeat_then_skip'])
+@pytest.mark.parametrize('target', ['big_img', 'img'])
+def test_hash_timing_requires_selected_block_size(small_spec, monkeypatch, fault, target):
   from dataclasses import replace
   from openpilot.tools.jetson import engine_experiments
   shape = (1, 12, 128, 256)
@@ -1411,13 +1415,24 @@ def test_hash_timing_requires_selected_block_size(small_spec, monkeypatch, fault
   original = fe._input_hash
 
   def altered(feeds, *, hash_progress):
+    seen = 0
+    plane = None
     def progress(camera=None, size=0):
-      nonlocal now
-      if camera is None and fault == 'ignore_narrow' and not now:
+      nonlocal now, seen, plane
+      if camera is None:
+        plane = 'big_img' if plane is None else 'img'
+      if camera is None and fault == 'ignore_narrow' and not now and plane == target:
         now = 30_000_000
         assert hash_progress()  # The header consumed more than the remaining budget.
         return False
-      if camera == 'big_img' and fault == 'split':
+      if camera == target and fault in ('skip_then_repeat', 'repeat_then_skip'):
+        # Equal-size blocks: the hash and total number of checks stay valid.
+        seen += 1
+        if seen == (1 if fault == 'skip_then_repeat' else 2):
+          return False
+        if seen == (2 if fault == 'skip_then_repeat' else 1):
+          hash_progress(camera, size)
+      if camera == target and fault == 'split':
         hash_progress(camera, size // 2)
         size //= 2
       return hash_progress(camera, size)
@@ -1469,6 +1484,51 @@ def test_camera_timing_checks_cannot_disappear_behind_matching_digest(small_spec
     bench.paced_continuous(small_spec, saved, run, plan_sha256='1' * 64, deadline_ns=960 * 10**9)
 
 
+def test_slow_second_camera_is_visible_after_later_hash_expiry(small_spec, monkeypatch):
+  """Model frame 62's queue offsets. The slow block location itself is injected."""
+  from dataclasses import replace
+  from openpilot.tools.jetson import engine_experiments
+  shape = (1, 12, 128, 256)
+  spec = replace(small_spec, input_shapes=dict(small_spec.input_shapes, img=shape, big_img=shape))
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  saved = bench._capture(spec, 1, _zero)
+  now = 0
+  convert, fingerprint = fe._convert_image, fe._input_hash
+
+  def cast(src, dest, *, camera, checkpoint):
+    def timed(key, end):
+      nonlocal now
+      if end == 64 * 1024:
+        now += 2_399_835 if camera == 'img' else 44_660_425
+      checkpoint(key, end)
+    return convert(src, dest, camera=camera, checkpoint=timed)
+
+  def hashed(feeds, *, hash_progress):
+    blocks = 0
+    def timed(camera=None, end=0):
+      nonlocal now, blocks
+      if camera == 'big_img':
+        blocks += 1
+        if blocks == 3:
+          now += 3_181_654
+      return hash_progress(camera, end)
+    return fingerprint(feeds, hash_progress=timed)
+
+  def run(*args, **kwargs):
+    pytest.fail('late frame reached the engine')
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: 0
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe, '_convert_image', cast)
+  monkeypatch.setattr(fe, '_input_hash', hashed)
+  report = bench.paced_continuous(spec, saved, run, plan_sha256='1' * 64, deadline_ns=960 * 10**9)
+  assert report['late'] == 1 and report['hash_offset_ns'] == 50_241_914
+  assert report['big_img_queue_offset_ns'] == 47_060_260
+  assert report['cast_peak_ns'] == 44_660_425 and report['cast_peak_camera'] == 2 and report['cast_peak_bytes'] == 65536
+  assert report['hash_peak_ns'] == 3_181_654 and report['hash_peak_camera'] == 2 and report['hash_peak_bytes'] == 786432
+
+
 @pytest.mark.parametrize('expire', [1, 3, 4, 6, None])
 def test_full_camera_hash_aborts_within_a_plane(small_spec, monkeypatch, expire):
   from dataclasses import replace
@@ -1509,10 +1569,13 @@ def test_full_camera_hash_aborts_within_a_plane(small_spec, monkeypatch, expire)
   report = bench.paced_continuous(spec, reference, run, plan_sha256='1' * 64, deadline_ns=960 * 10**9)
   if expire is None:
     assert calls == 1 and blocks == 6 and report['continuous_checks_passed']
+    assert not any(key in report for key in fe.TIMING_FAILURE_KEYS)
   else:
     assert blocks == expire and not calls and not report['continuous_checks_passed']
     assert report['hash_thread_ns'] == expire * 120_000 and 'request_thread_ns' not in report
     assert report['timing_failure_frame'] == 1 and report['camera_hashed_bytes'] == expire * 256 * 1024
+    assert report['hash_peak_ns'] == fe.PERIOD_NS and report['hash_peak_camera'] == (2 if expire <= 3 else 1)
+    assert report['hash_peak_bytes'] == ((expire - 1) % 3 + 1) * 256 * 1024
     assert report['big_img_hash_offset_ns'] == (fe.PERIOD_NS if expire <= 3 else 0)
     assert report.get('img_hash_offset_ns') == (None if expire <= 3 else fe.PERIOD_NS)
 
@@ -1679,6 +1742,9 @@ def test_camera_conversion_deadline_frame_498(small_spec, monkeypatch, camera, d
   assert result['continuous_checks_passed'] is False
   assert calls == 497 and result['timing_failure_frame'] == 498
   assert converted - prior == (49152 if last else 32768)
+  if delay > 0:
+    assert result['cast_peak_ns'] == delay and result['cast_peak_camera'] == (1 if camera == 'img' else 2)
+    assert result['cast_peak_bytes'] == converted - prior
   assert result['request_thread_ns'] == converted * 5 and 'hash_thread_ns' not in result
   assert result[camera + '_cast_offset_ns'] == delay + (2_000_000 if last else 0)
   assert camera + '_queue_offset_ns' not in result and 'hash_start_offset_ns' not in result
@@ -1745,6 +1811,11 @@ def test_native_cast_deadline_frame_498(small_spec, monkeypatch, phase, delay):
   assert [q.head for q in cameras] == [(497 + (phase == 'big_img')) % 5, 497 % 5]
   camera = 'img' if phase == 'before' else phase
   assert result[camera + '_cast_offset_ns'] == delay
+  if phase == 'before':
+    assert 'cast_peak_ns' not in result and 'hash_peak_ns' not in result
+  elif delay > 0:
+    assert result['cast_peak_ns'] == delay and result['cast_peak_camera'] == (1 if phase == 'img' else 2)
+    assert result['cast_peak_bytes'] == np.prod(small_spec.warped_shape[1:])
   assert camera + '_queue_offset_ns' not in result and 'hash_start_offset_ns' not in result
 
 
@@ -1792,10 +1863,16 @@ def test_frame_498_must_not_publish_a_late_request(small_spec, monkeypatch, dela
   assert stream.rx.available == 0
   if delay == 49_999_998:
     assert calls == 498 and result['continuous_checks_passed'] and result['max_work_ns'] == 49_999_999
+    assert 'copy_begin_offset_ns' not in result and 'copy_end_offset_ns' not in result
     return
   assert calls == result['jetlink_frames'] == result['io_readbacks'] == 497
   assert result['timing_failure_frame'] == 498 and result['late'] == 1
   assert result['send_copy_offset_ns'] == delay
+  if delay < 0:
+    # Preserve the bad clock sample, never describe it as a valid copy.
+    assert 'copy_begin_offset_ns' not in result and 'copy_end_offset_ns' not in result
+  else:
+    assert result['copy_begin_offset_ns'] == 0 and result['copy_end_offset_ns'] == delay
   assert 'send_offset_ns' not in result and 'queue_start_offset_ns' not in result
 
 
