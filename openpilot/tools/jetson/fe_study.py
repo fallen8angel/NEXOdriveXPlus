@@ -67,10 +67,41 @@ def check_runtime(root, release, settings):
   require(prepare_engine.digest(release/prepare_engine.MODEL) == MODEL_SHA, 'INSTALLED_FE_MODEL')
 
 
+def _prefix(path, size, before=None):
+  if before is None:
+    before = path.lstat()
+  if not stat.S_ISREG(before.st_mode):
+    raise ValueError
+  with open(path, 'rb', opener=lambda p, f: os.open(p, f | os.O_NONBLOCK | os.O_NOFOLLOW)) as source:
+    data = source.read(size)
+    after = os.fstat(source.fileno())
+    if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+      raise ValueError
+    return data
+
+
+def display_config(path, expected=None):
+  """Never allocate a replaced configuration's full contents during the FE guard."""
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import MAX_BYTES
+  try:
+    before = path.lstat()
+    size = before.st_size
+    if not 0 < size <= MAX_BYTES or (expected is not None and size != len(expected)):
+      return None
+    data = _prefix(path, size + 1, before)
+    current = path.lstat()
+    if len(data) != size or not os.path.samestat(before, current) or before.st_ctime_ns != current.st_ctime_ns:
+      return None
+    return data
+  except (OSError, ValueError):
+    return None
+
+
 def still_current(root, release, config, lock=None):
   if select.select([0], [], [], 0)[0] or (root/'current').resolve(strict=True) != release:
     return False
-  if (root/'updates/nexo-ncm.json').read_bytes() != config or os.path.lexists(root/'updates/nexo-install-transaction.json'):
+  if (not config or display_config(root/'updates/nexo-ncm.json', config) != config
+      or os.path.lexists(root/'updates/nexo-install-transaction.json')):
     return False
   if lock is not None and not os.path.samestat(os.fstat(lock.fileno()), os.stat(lock.name, follow_symlinks=False)):
     return False
@@ -511,6 +542,14 @@ class _GpuHistory:
                 clock_max_mhz=max(clocks, default=None), load_max_pct=max(loads, default=None))
 
 
+def fe_headroom(supervisor, refresh, unchanged, disk, read):
+  """A new window under the engine lock, followed by a separate pre-launch read by the caller."""
+  entry = supervisor.wait_for_headroom(refresh, unchanged, disk, read=read, clock=time.monotonic, sleep=time.sleep)
+  require(entry['status'] == 'entry_headroom_observed', entry['status'])
+  require(entry['samples'] == entry['longest_stable_samples'] == supervisor.WARM_STABLE_SAMPLES == 3, 'RAM_RESERVE')
+  return entry
+
+
 def supervise(root, release, config, cache, lock, supervisor, report=None, *, paced=False, sidecar=False):
   from openpilot.tools.jetson.engine_experiments import fe_host_memory
   # Same fork-before-refresh ordering as the existing level5 watchdog.
@@ -581,11 +620,8 @@ def supervise(root, release, config, cache, lock, supervisor, report=None, *, pa
     try:
       # Keep the final independent supervisor read immediately before fork.
       # No lease thread, CUDA initialization or new watchdog budget here.
-      entry = supervisor.wait_for_headroom(refresh, lambda: still_current(root, release, config, lock), disk,
-                                           read=read_entry, clock=time.monotonic, sleep=time.sleep)
-      require(entry['status'] == 'entry_headroom_observed', entry['status'])
-      require(entry['samples'] == entry['longest_stable_samples'] == len(entry_samples) == supervisor.WARM_STABLE_SAMPLES == 3,
-              'RAM_RESERVE')
+      entry = fe_headroom(supervisor, refresh, lambda: still_current(root, release, config, lock), disk, read_entry)
+      require(entry['samples'] == len(entry_samples), 'RAM_RESERVE')
       stats = supervisor.supervise(child, check, monitored_available, disk, MODEL_SHA, fe_gelu.TRIAL, timeout=WATCHDOG_S)
       require(check() and stats.get('guard_passed') is True, 'WATCHDOG_LOST')
       if observer is not None:
@@ -693,7 +729,7 @@ def _environment(root, report):
           and supervisor.DISK_MIN >= 4 << 30 and supervisor.DISK_FLOOR >= 1536 << 20, 'GUARD_LIMITS')
   require(Path('/etc/nv_tegra_release').read_text().startswith(fe_gelu.L4T_PREFIX), 'L4T')
   release = (root/'current').resolve(strict=True)
-  config = (root/'updates/nexo-ncm.json').read_bytes()
+  config = display_config(root/'updates/nexo-ncm.json')
   cache = root/'cache'
   require(not cache.is_symlink() and cache.is_dir() and cache.stat().st_dev == root.stat().st_dev, 'CACHE')
   require(os.access(cache, os.W_OK | os.X_OK), 'CACHE_ACCESS')
@@ -714,22 +750,12 @@ def ort_files(directory):
     for parent in (directory, package, capi):
       if not stat.S_ISDIR(parent.lstat().st_mode):
         return row
-    def prefix(path, size):
-      before = path.lstat()
-      if not stat.S_ISREG(before.st_mode):
-        raise ValueError
-      with open(path, 'rb', opener=lambda p, f: os.open(p, f | os.O_NONBLOCK | os.O_NOFOLLOW)) as source:
-        data = source.read(size)
-        after = os.fstat(source.fileno())
-        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
-          raise ValueError
-        return data
-    header = prefix(package/'__init__.py', 4096)
+    header = _prefix(package/'__init__.py', 4096)
     version = re.search(rb"""(?m)^__version__\s*=\s*["']([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})["']""", header)
     if version:
       row['version'] = version[1].decode('ascii')
     row['state'] = 'no_cp310_arm64'
-    elf = prefix(capi/'onnxruntime_pybind11_state.cpython-310-aarch64-linux-gnu.so', 20)
+    elf = _prefix(capi/'onnxruntime_pybind11_state.cpython-310-aarch64-linux-gnu.so', 20)
     # ELF64 little endian shared object for AArch64. Not an import or trust check.
     row['state'] = 'candidate' if elf[:7] == b'\x7fELF\x02\x01\x01' and elf[16:20] == b'\x03\x00\xb7\x00' else 'invalid_elf'
   except FileNotFoundError:

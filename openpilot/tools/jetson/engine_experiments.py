@@ -1057,28 +1057,46 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         # even if it changed while draining CUDA. Keep stat off the frame path.
         if summary is not None and 'gpu_replay' in row:
           check_saved_plan()
-          # Failed timing trials may retain a bit comparison. On cancellation
-          # there is no result to certify, so avoid starting another full read.
-          if row['state'] in ('fe_replay_passed', 'failed'):
-            last_admission = max(last_admission, cleanup_start)
-            if checked_digest(plan, replay_done=True) != row['plan_sha256']:
-              raise ValueError('FE plan changed during replay or cleanup')
       except Exception as error:
         row.update(state='failed', cleanup_error=str(error)[:600])
     if summary is not None:
       # Warmup or benchmark failures bypass the normal pre-replay release.
       # Drop both source images after draining CUDA, before sampling the worker.
       feeds.clear()
-      stamps.update(cleanup=cleanup_start, closed=time.monotonic_ns())
     row['memory_after'] = memory_snapshot()
     row.setdefault('build_memory', locals().get('low_water', {}))
     diagnostic = plan.with_suffix('.build.json')
     if summary is not None:
-      detail = summary.verified(diagnostic)
-      if detail is not None:
-        row.update(detail)
-      elif row['state'] != 'failed':
-        row.update(state='failed', failed_phase='building', error='Missing or changed FE build diagnostics')
+      # A cancelled trial cannot certify outputs. Do not start another read
+      # on its exit path. Failed timing trials can still report bit parity.
+      if row['state'] in ('fe_replay_passed', 'failed'):
+        last_admission = max(last_admission, cleanup_start)
+        try:
+          # BuildSummary hashes a complete file after CUDA teardown. Fund
+          # its buffer separately from the later plan read, under the same
+          # absolute deadline. The periodic load sampler has stopped.
+          remaining = row['memory_after'].get('MemAvailable_bytes')
+          if type(remaining) is not int or not 2 << 30 <= remaining <= 16 << 30:
+            raise MemoryError('FE cleanup 2 GiB reserve lost or unknown')
+          check_trial_room(replay_done=True)
+          _reserve_fe_load(BuildSummary.READ_BYTES)
+          check_trial_room(replay_done=True)
+          detail = summary.verified(diagnostic)
+          if detail is not None:
+            row.update(detail)
+          elif 'gpu_replay' in row:
+            raise ValueError('Missing or changed FE build diagnostics')
+          # Check the plan last: even a write through an existing mapping
+          # while verifying diagnostics must invalidate the replay.
+          if 'gpu_replay' in row and 'cleanup_error' not in row and checked_digest(plan, replay_done=True) != row['plan_sha256']:
+            raise ValueError('FE plan changed during replay or cleanup')
+        except Exception as error:
+          if 'gpu_replay' in row:
+            row['state'] = 'failed'
+            row.setdefault('cleanup_error', str(error)[:600])
+          else:
+            row['diagnostic_error'] = str(error)[:600]
+      stamps.update(cleanup=cleanup_start, closed=time.monotonic_ns())
       if row['state'] != 'fe_replay_passed':
         outputs = None
     elif diagnostic.is_file():

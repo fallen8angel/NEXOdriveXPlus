@@ -396,6 +396,33 @@ def test_control_disconnect_and_config_changes_abort(runtime, monkeypatch):
   assert not study.still_current(*args)
 
 
+@pytest.mark.parametrize('fault', ['larger', 'oversized', 'symlink', 'same_size', 'replaced'])
+def test_changed_config_cannot_consume_prelaunch_reserve(runtime, monkeypatch, fault):
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import MAX_BYTES
+  config = runtime/'updates/nexo-ncm.json'
+  if fault == 'symlink':
+    config.rename(runtime/'moved')
+    config.symlink_to(runtime/'moved')
+  elif fault == 'same_size':
+    config.write_bytes(b'[]')
+  elif fault == 'replaced':
+    prefix = study._prefix
+    def replace(*args):
+      data = prefix(*args)
+      config.rename(runtime/'old')
+      config.write_bytes(data)
+      return data
+    monkeypatch.setattr(study, '_prefix', replace)
+  else:
+    with config.open('r+b') as source:
+      source.truncate(MAX_BYTES + 1 if fault == 'oversized' else MAX_BYTES)
+    monkeypatch.setattr(study, '_prefix', lambda *_: pytest.fail('allocated a changed configuration'))
+  assert not study.still_current(runtime, runtime/'releases/one', b'{}')
+  if fault in ('oversized', 'symlink'):
+    with pytest.raises(study.Blocked, match='INSTALL_OR_LINK'):
+      study.study(runtime, True, {})
+
+
 def test_failed_reverse_guard_discloses_no_details(tmp_path, monkeypatch):
   monkeypatch.setattr(study, 'ROOT', tmp_path)
   with pytest.raises(study.Blocked, match='REVERSE_IDENTITY_MISSING'):

@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'e8c9412d37c624642bb3f20cd16cf2f084ed89f1a7423a46e8ce78e15913d579'
+PAYLOAD_SHA = 'bb88e8cd0b55cf8997db2ea1959512d3fdb14c25219d0e08dae8e4e00aa04e9a'
 
 
 class Stop(RuntimeError):
@@ -710,7 +710,9 @@ def validate_paced(reply, *, paced=True):
                                      'input_checked_offset_ns',
                                      'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                                      'img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns',
-                                     'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes',
+                                     'hash_start_offset_ns', 'action_t_hash_offset_ns', 'desire_pulse_hash_offset_ns',
+                                     'features_buffer_hash_offset_ns', 'traffic_convention_hash_offset_ns',
+                                     'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes',
                                      'cast_peak_ns', 'cast_peak_thread_ns', 'cast_peak_camera', 'cast_peak_bytes',
                                      'hash_peak_ns', 'hash_peak_thread_ns', 'hash_peak_camera', 'hash_peak_bytes',
                                      'hash_offset_ns', 'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted', 'launch_offset_ns',
@@ -948,7 +950,9 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
                              ('img_queue_offset_ns', '첫 카메라 큐 입력 후'), ('big_img_queue_offset_ns', '두 번째 카메라 큐 입력 후'),
                              ('img_gather_offset_ns', '첫 카메라 이력 준비 후'), ('big_img_gather_offset_ns', '두 번째 카메라 이력 준비 후'),
                              ('queue_end_offset_ns', '순환 큐 준비 완료 후'), ('hash_start_offset_ns', '입력 지문 확인 전'),
-                             ('big_img_hash_offset_ns', 'big_img 마지막 지문 계산 구간 후'), ('img_hash_offset_ns', 'img 마지막 지문 계산 구간 후'),
+                             ('action_t_hash_offset_ns', 'action_t 지문 계산 후'), ('big_img_hash_offset_ns', 'big_img 마지막 지문 계산 구간 후'),
+                             ('desire_pulse_hash_offset_ns', 'desire_pulse 지문 계산 후'), ('features_buffer_hash_offset_ns', '은닉 이력 지문 계산 후'),
+                             ('img_hash_offset_ns', 'img 마지막 지문 계산 구간 후'), ('traffic_convention_hash_offset_ns', 'traffic_convention 지문 계산 후'),
                              ('hash_offset_ns', '입력 지문 검사 시점'), ('reset_offset_ns', 'GPU 버퍼 초기화 직전'),
                              ('reset_progress_offset_ns', 'GPU 버퍼 초기화 중 다음 전송 직전'),
                              ('launch_offset_ns', '엔진 호출 직전'), ('engine_done_offset_ns', '추론 응답 복사 후'),

@@ -2442,3 +2442,104 @@ def test_full_camera_work_stops_at_the_first_expired_boundary(small_spec, monkey
     assert converted == (24576 if late else plane)
     if late:
       assert result[stage + '_cast_offset_ns'] == 50_500_000
+
+
+@pytest.mark.parametrize('tensor', ['action_t', 'desire_pulse', 'features_buffer', 'traffic_convention'])
+@pytest.mark.parametrize('fault', ['in_time', 'expired', 'masked'])
+@pytest.mark.parametrize('fixed', [False, True])
+def test_paced_hash_charges_each_non_image_input(small_spec, monkeypatch, tensor, fault, fixed):
+  """A late control/history hash must stop before the next tensor or digest finalization."""
+  from openpilot.tools.jetson import engine_experiments
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  if fixed:
+    inputs = {name: np.zeros(shape, np.float16) for name, shape in small_spec.input_shapes.items()}
+    wanted = fe._input_hash(inputs)
+  else:
+    saved = bench._capture(small_spec, 1, _zero)
+  now = calls = 0
+  seen = []
+  header, sha256 = fe._tensor_header, fe.hashlib.sha256
+
+  def mark(name, shape):
+    nonlocal now
+    if seen and seen[-1] == tensor and fault == 'masked':
+      now = 0
+    seen.append(name)
+    return header(name, shape)
+
+  def digest(*args):
+    d = sha256(*args)
+    def update(data):
+      nonlocal now
+      d.update(data)
+      if seen and seen[-1] == tensor and isinstance(data, np.ndarray):
+        now = fe.PERIOD_NS - 2 if fault == 'in_time' else fe.PERIOD_NS
+    def finish():
+      nonlocal now
+      if seen and seen[-1] == tensor and fault == 'masked':
+        now = 0
+      seen.append('finish')
+      return d.hexdigest()
+    return SimpleNamespace(update=update, hexdigest=finish, digest=d.digest)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal now, calls
+    simulate_reset(before_launch, feeds)
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    calls += 1
+    now += 1
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe, '_tensor_header', mark)
+  monkeypatch.setattr(fe, 'hashlib', SimpleNamespace(sha256=digest))
+  if fixed:
+    # The eight fixed frames enter execute() directly, without the Jetlink
+    # exception handler that copies timestamps from recurrent requests.
+    def drive(step):
+      step(inputs, wanted, _zero(inputs)['outputs'].tobytes())
+    result, checksum = fe._paced_frames(small_spec, run, drive, 1, clock=lambda: now, sleep=None, observe=None, jetlink=True)
+    assert (checksum is not None) is (fault == 'in_time')
+  else:
+    result = bench.paced_continuous(small_spec, saved, run, plan_sha256='e'*64, deadline_ns=960 * 10**9)
+    assert result['continuous_checks_passed'] is (fault == 'in_time')
+  assert calls == result['io_readbacks'] == int(fault == 'in_time')
+  if fault == 'in_time':
+    assert result['max_work_ns'] == fe.PERIOD_NS - 1
+  else:
+    assert seen[-1] == tensor and result['late'] == result['timing_failure_frame'] == 1
+    assert result[tensor + '_hash_offset_ns'] == result['hash_offset_ns'] == fe.PERIOD_NS
+    assert 'reset_offset_ns' not in result
+
+
+@pytest.mark.parametrize('tensor', ['action_t', 'desire_pulse', 'features_buffer', 'traffic_convention'])
+@pytest.mark.parametrize('fault', ['skip', 'repeat', 'partial', 'swap'])
+def test_paced_hash_requires_each_state_boundary(monkeypatch, small_spec, tensor, fault):
+  from openpilot.tools.jetson import engine_experiments
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  saved = bench._capture(small_spec, 1, _zero)
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: 0))
+  original = fe._input_hash
+  def altered(feeds, *, hash_progress):
+    def progress(name=None, end=0):
+      if name == tensor:
+        if fault == 'skip':
+          return False
+        if fault == 'repeat':
+          hash_progress(name, end)
+        if fault == 'partial':
+          end -= 1
+        if fault == 'swap':
+          name = 'traffic_convention' if name != 'traffic_convention' else 'action_t'
+      return hash_progress(name, end)
+    return original(feeds, hash_progress=progress)
+  def run(*args, **kwargs):
+    pytest.fail('incomplete state timing reached inference')
+  run.targeted_reset = True
+  run.io_readbacks = lambda: 0
+  monkeypatch.setattr(fe, '_input_hash', altered)
+  with pytest.raises(ValueError, match='hash timing'):
+    bench.paced_continuous(small_spec, saved, run, plan_sha256='e'*64, deadline_ns=960 * 10**9)

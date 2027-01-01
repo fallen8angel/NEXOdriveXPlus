@@ -236,18 +236,36 @@ def prepare(root, offroad_check, timeout=960, samples=100, experiment=False, det
     raise RuntimeError('Actual Comma Offroad state is not verified')
   if fe_trial:
     # Resolve the same evidence gate before creating any worker, including detached experiments.
-    from openpilot.tools.jetson.fe_study import verdict
+    from openpilot.tools.jetson.fe_study import WATCHDOG_S, display_config, fe_headroom, verdict
+    from openpilot.tools.jetson.engine_experiments import fe_host_memory
     from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor
 
+    if type(timeout) not in (int, float) or not 0 < timeout <= WATCHDOG_S:
+      raise ValueError('Invalid FE watchdog budget')
+    deadline_ns = time.monotonic_ns() + int(timeout * 10**9)
+
+    def check_deadline():
+      if time.monotonic_ns() >= deadline_ns:
+        raise TimeoutError('Engine preparation exceeded its time budget')
+
     def check_fe_entry():
-      available_ram = supervisor.available()
+      sample = fe_host_memory()
+      available_ram = sample.get('MemAvailable_bytes')
       if type(available_ram) is not int or available_ram < supervisor.START_MIN or supervisor.START_MIN < 6656 << 20:
         raise MemoryError('FE experiment requires at least 6656 MiB of available host memory before launch')
+      return sample
 
     check_fe_entry()
   release = (root / 'current').resolve(strict=True)
   configuration = root / 'updates/nexo-ncm.json'
-  original_config = configuration.read_bytes()
+  original_config = display_config(configuration) if fe_trial else configuration.read_bytes()
+  if original_config is None:
+    raise RuntimeError('Invalid FE Display Only configuration')
+
+  def config_matches():
+    data = display_config(configuration, original_config) if fe_trial else configuration.read_bytes()
+    return data == original_config
+
   config = json.loads(original_config)
   if config.get('display_only') is not True or config.get('transport') != 'ncm-tcp':
     raise RuntimeError('Existing protected NCM Display Only mode is required; no mode change performed')
@@ -299,27 +317,47 @@ def prepare(root, offroad_check, timeout=960, samples=100, experiment=False, det
         from openpilot.tools.jetson.engine_candidates import worker as selected_worker
       selected = validation_source if validation else trial
       args = (root, release, stage, samples) if selected is None else (root, release, stage, samples, selected)
-      child = multiprocessing.get_context('spawn').Process(target=selected_worker, args=args)
+      options = {'kwargs': {'fe_deadline_ns': deadline_ns}} if fe_trial else {}
+      child = multiprocessing.get_context('spawn').Process(target=selected_worker, args=args, **options)
       if fe_trial:
-        if (offroad_check() is not True or (root / 'current').resolve() != release
-            or configuration.read_bytes() != original_config):
-          raise RuntimeError('Offroad or installation changed before FE experiment')
+        check_deadline()
+        if offroad_check() is not True:
+          raise RuntimeError('Offroad state lost before FE experiment')
+        sampled = time.monotonic()
+
+        def fresh():
+          check_deadline()
+          return 0 <= time.monotonic() - sampled < 2.
+        def unchanged():
+          return (root / 'current').resolve() == release and config_matches()
+        def disk():
+          return shutil.disk_usage(cache).free >= required
+        # A detached parent cannot lend its earlier preflight sample to the supervisor.
+        fe_headroom(supervisor, fresh, unchanged, disk, check_fe_entry)
+        # The three RAM samples take time. Recheck Offroad before the
+        # independent launch sample without extending the admission window.
+        if not fresh() or offroad_check() is not True:
+          raise RuntimeError('Offroad state lost after FE memory checks')
         fe_gelu.require_reserve()
         check_fe_entry()
+        if not (unchanged() and disk() and fresh()):
+          raise RuntimeError('Offroad, installation or disk reserve changed before FE experiment')
       child.start()
-      deadline = time.monotonic() + timeout
+      deadline = deadline_ns / 10**9 if fe_trial else time.monotonic() + timeout
       while child.is_alive():
         if fe_trial:
           fe_gelu.require_reserve()
-        if configuration.read_bytes() != original_config:
+        if not config_matches():
           raise RuntimeError('Display Only configuration changed during engine preparation')
         if offroad_check() is not True:
           raise RuntimeError('Offroad state lost during engine preparation')
         if time.monotonic() >= deadline:
           raise TimeoutError('Engine preparation exceeded its time budget')
-        child.join(timeout=1)
+        child.join(timeout=min(1, max(0, deadline - time.monotonic())) if fe_trial else 1)
+      if fe_trial:
+        check_deadline()
       if (offroad_check() is not True or (root / 'current').resolve() != release
-          or configuration.read_bytes() != original_config):
+          or not config_matches()):
         raise RuntimeError('Offroad state or selected release changed; cache not published')
       report['worker_exitcode'] = child.exitcode
       if child.exitcode is not None and child.exitcode < 0:
@@ -346,11 +384,12 @@ def prepare(root, offroad_check, timeout=960, samples=100, experiment=False, det
           # A CPU and a GPU report can each be internally consistent yet cover different output sequences.
           if verdict(result).get('synthetic_passed') is not True:
             raise ValueError('Incomplete FE experiment evidence')
+          check_deadline()
         report.update(result, state='experiment_complete', production_cache_published=False)
         return report
       name = publish(stage, cache / 'engines', result,
                      lambda: (offroad_check() is True and (root / 'current').resolve() == release
-                              and configuration.read_bytes() == original_config))
+                              and config_matches()))
       report.update(result, state='engine_ready', engine_name=name)
       return report
     except BaseException as error:

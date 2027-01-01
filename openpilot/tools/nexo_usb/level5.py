@@ -3424,11 +3424,25 @@ class PairedUSB:
     self.history = {}  # hashes only, one entry per steady request
     self.last_probe = None
 
-  def read_reserve(self, secret, kind, seq):
+  @staticmethod
+  def _read_lane(link, secret, kind, seq, maximum, deadline, cap=.0008):
+    # Readiness can outlive the absolute deadline. A fragment must not
+    # restart the per-lane allowance, even on the last or reserve stream.
+    timeout = cap
+    if deadline is not None:
+      left = deadline-time.monotonic()
+      require(left > 0, 'Paired USB receive expired')
+      timeout = left if cap is None else min(cap, left)
+    payload = usb_receive(link, secret, kind, seq, maximum, timeout=timeout)
+    if deadline is not None:
+      require(time.monotonic() < deadline, 'Paired USB receive expired')
+    return payload
+
+  def read_reserve(self, secret, kind, seq, *, deadline=None):
     # The auxiliary stream has a contiguous authenticated sequence of its own.
     # Include the original request ID inside the authenticated payload.
     count = self.rescue_count if self.receive_reserve else self.reply_count+self.receipts
-    packet = usb_receive(self.reserve, secret+b'reserve', kind, count+1, 8196, timeout=.0008)
+    packet = self._read_lane(self.reserve, secret+b'reserve', kind, count+1, 8196, deadline)
     if packet == b'end':
       require(seq == self.count+2, 'Early reserve receipt')
       self.reserve_done = True
@@ -3671,17 +3685,22 @@ class PairedUSB:
       return True  # Preserve the bounded receive path where the queue hint is unavailable.
 
   def paired_receive(self, secret, kind, seq, maximum, *, until=None, observations=None, poll_at=()):
+    deadline = time.monotonic() + 2 if until is None else until
+    result = self._receive_pair(secret, kind, seq, maximum, deadline, observations, poll_at)
+    # The optional duplicate path may have timed out or inspected a
+    # partial frame after the first read. Never release a late response.
+    require(time.monotonic() < deadline, 'Paired USB receive expired')
+    return result
+
+  def _receive_pair(self, secret, kind, seq, maximum, deadline, observations, poll_at):
     from openpilot.tools.jetson.transport.base import LinkTimeout
     if seq == 1:
-      timeout = 2 if until is None else until-time.monotonic()
-      require(timeout > 0, 'Expired before initial reply')
       if self.split_first and self.receive_reserve:
         links = (*self.links, self.reserve) if self.three_way else self.links
-        return split_receive(links, secret, kind, maximum, time.monotonic()+timeout)
-      return usb_receive(self.links[0], secret, kind, seq, maximum, timeout=timeout)
+        return split_receive(links, secret, kind, maximum, deadline)
+      return self._read_lane(self.links[0], secret, kind, seq, maximum, deadline, cap=None)
     require(seq == self.next_frame and seq <= self.count+2, 'Invalid paired sequence')
     final = seq == self.count+2
-    deadline = time.monotonic() + 2 if until is None else until
     check_reply = retry_reply = polled = None
     if self.reply_due is not None:
       when, response_kind, previous, payload, delay = self.reply_due
@@ -3742,7 +3761,7 @@ class PairedUSB:
       ready, _, _ = select.select(sockets, [], [], left)
       if not self.reserve_done and self.reserve.sock in ready:
         try:
-          rescued = self.read_reserve(secret, kind, seq)
+          rescued = self.read_reserve(secret, kind, seq, deadline=deadline)
         except LinkTimeout:
           rescued = None
         else:
@@ -3757,7 +3776,7 @@ class PairedUSB:
         if link.sock not in ready:
           continue
         try:
-          data = usb_receive(link, secret + b'pair' + bytes([j]), kind, expected, 8192, timeout=.0008)
+          data = self._read_lane(link, secret + b'pair' + bytes([j]), kind, expected, 8192, deadline)
         except LinkTimeout:
           continue
         self.acknowledge(link)
@@ -3786,7 +3805,7 @@ class PairedUSB:
             self.partial_deferred += 1
             return data
           try:
-            copy = usb_receive(self.links[other], secret + b'pair' + bytes([other]), kind, seq, maximum, timeout=.0008)
+            copy = self._read_lane(self.links[other], secret + b'pair' + bytes([other]), kind, seq, maximum, deadline)
           except LinkTimeout:
             return data  # resumable framing, normal digest check on the next request
           require(self.pending.pop(seq) == hashlib.sha256(copy).digest(), 'Conflicting paired copy')
@@ -3795,9 +3814,7 @@ class PairedUSB:
           self.early_copies += 1
         return data
     require(self.next_rx == [seq, seq], 'Incomplete paired replay')
-    remaining = deadline - time.monotonic()
-    require(remaining > 0, 'Paired USB receipt expired')
-    return usb_receive(self.links[0], secret, kind, seq, maximum, timeout=remaining)
+    return self._read_lane(self.links[0], secret, kind, seq, maximum, deadline, cap=None)
 
   def drain_idle(self, secret, kind, scheduled):
     # Verify delayed copies in the existing inter-frame slack. Never consume a new frame.
@@ -7147,11 +7164,18 @@ def bulk_ffs(reader, writer):
 
     def _read_into(self, dest, timeout):
       # A delayed recv can start its relative timeout after the frame budget has expired.
-      if self.frame_until is not None:
-        bulk_remaining(self.frame_until)
-      n = os.readv(reader, [dest])
-      if self.frame_until is not None:
-        bulk_remaining(self.frame_until)
+      until = self.frame_until
+      if until is not None:
+        bulk_remaining(until)
+      bufs = [dest]
+      # Match the write path. A worker can resume after the budget
+      # check, and a reversed completion cannot validate this fragment.
+      if until is not None:
+        started = time.perf_counter_ns()
+        require(started < until, 'Bulk deadline exceeded')
+      n = os.readv(reader, bufs)
+      if until is not None:
+        require(started <= time.perf_counter_ns() < until, 'Bulk deadline exceeded')
       require(n > 0, 'Bulk disconnected')
       return n
 

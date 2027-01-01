@@ -467,9 +467,11 @@ def test_no_parity_without_complete_matching_digests(key, fault):
   assert not fe.accepted(report, require_gpu=True)
 
 
-@pytest.mark.parametrize('case', ['complete', 'different_pair', 'binding', 'memory', 'low', 'entry_drop', 'lost', 'absent', 'detached'])
+@pytest.mark.parametrize('case', ['complete', 'different_pair', 'binding', 'memory', 'low', 'entry_drop', 'lost', 'absent', 'detached',
+                                  'dip_2', 'dip_3', 'pre_spawn', 'invalid', 'disk', 'expired', 'timeout', 'late_finish', 'too_long', 'lost_after_window'])
 def test_experiment_parent_checks_same_fe_proof_as_bench(tmp_path, monkeypatch, case):
   from openpilot.tools.jetson import prepare_engine as prep, nexo_n16_candidate_supervisor as supervisor
+  from openpilot.tools.jetson import engine_experiments, fe_study
   from openpilot.tools.jetson.tests.test_fe_study import proof
   record = dict(proof(), phase='experiment_matrix')
   row = record['trials'][0]
@@ -483,10 +485,13 @@ def test_experiment_parent_checks_same_fe_proof_as_bench(tmp_path, monkeypatch, 
   started = []
   class Child:
     pid, exitcode = None, 0
-    def __init__(self, target, args):
+    def __init__(self, target, args, kwargs=None):
       self.stage = args[2]
+      self.options = kwargs
     def start(self):
-      started.append(True)
+      started.append(self.options)
+      if case == 'late_finish':
+        now[0] = 960.
       prep.store(self.stage / 'result.json', record)
     def is_alive(self):
       return False
@@ -500,15 +505,44 @@ def test_experiment_parent_checks_same_fe_proof_as_bench(tmp_path, monkeypatch, 
   monkeypatch.setattr(prep, 'digest', lambda _: MODEL_SHA)
   monkeypatch.setattr(fe, 'require_reserve', lambda: None)
   admission = 6656 << 20
-  samples = iter((admission - (case in ('low', 'detached')), admission - (case == 'entry_drop')))
-  monkeypatch.setattr(supervisor, 'available', lambda: next(samples))
-  if case in ('low', 'entry_drop', 'detached'):
+  now, reads = [0.], []
+  def sleep(t):
+    now[0] += t
+  clock = SimpleNamespace(monotonic=lambda: now[0], monotonic_ns=lambda: int(now[0]*10**9), sleep=sleep)
+  monkeypatch.setattr(prep, 'time', clock)
+  monkeypatch.setattr(fe_study, 'time', clock)
+  def sample():
+    reads.append(now[0])
+    dip = dict(low=1, detached=1, entry_drop=2, dip_2=3, dip_3=4, pre_spawn=5).get(case)
+    if case == 'invalid' and len(reads) == 3:
+      return {}
+    if len(reads) == 5:
+      if case == 'expired':
+        now[0] = 2.
+      if case == 'disk':
+        monkeypatch.setattr(prep.shutil, 'disk_usage', lambda _: SimpleNamespace(free=(4 << 30) - 1))
+    return dict(MemAvailable_bytes=admission - 1024*(len(reads) == dip), MemTotal_bytes=8 << 30)
+  monkeypatch.setattr(supervisor, 'available', lambda: sample().get('MemAvailable_bytes'))
+  monkeypatch.setattr(engine_experiments, 'fe_host_memory', sample)
+  if case == 'too_long':
+    with pytest.raises(ValueError, match='watchdog'):
+      prep.prepare(tmp_path, lambda: True, experiment=True, trial=fe.TRIAL, timeout=961)
+    assert not started
+  elif case in ('timeout', 'late_finish'):
+    with pytest.raises(TimeoutError):
+      prep.prepare(tmp_path, lambda: True, experiment=True, trial=fe.TRIAL, timeout=960 if case == 'late_finish' else .4)
+    assert bool(started) == (case == 'late_finish')
+  elif case in ('disk', 'expired'):
+    with pytest.raises(RuntimeError):
+      prep.prepare(tmp_path, lambda: True, experiment=True, trial=fe.TRIAL)
+    assert not started
+  elif case in ('low', 'entry_drop', 'detached', 'dip_2', 'dip_3', 'pre_spawn', 'invalid'):
     monkeypatch.setattr(prep.os, 'fork', lambda: pytest.fail('low RAM must not detach'))
     with pytest.raises(MemoryError):
       prep.prepare(tmp_path, lambda: True, experiment=True, trial=fe.TRIAL, detach=case == 'detached')
     assert not started
-  elif case == 'lost':
-    checks = iter((True, False))
+  elif case in ('lost', 'lost_after_window'):
+    checks = iter((True, False) if case == 'lost' else (True, True, False))
     with pytest.raises(RuntimeError, match='Offroad'):
       prep.prepare(tmp_path, lambda: next(checks), experiment=True, trial=fe.TRIAL)
     assert not started
@@ -520,6 +554,8 @@ def test_experiment_parent_checks_same_fe_proof_as_bench(tmp_path, monkeypatch, 
   elif case == 'complete':
     result = prep.prepare(tmp_path, lambda: True, experiment=True, trial=fe.TRIAL)
     assert result['state'] == 'experiment_complete' and result['production_cache_published'] is False
+    assert reads == [0., 0., .2, .4, .4]
+    assert started == [dict(fe_deadline_ns=960*10**9)]
   else:
     with pytest.raises(ValueError, match='Incomplete FE experiment evidence'):
       prep.prepare(tmp_path, lambda: True, experiment=True, trial=fe.TRIAL)

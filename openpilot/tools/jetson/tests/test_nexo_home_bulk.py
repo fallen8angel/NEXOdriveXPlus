@@ -773,7 +773,7 @@ def test_bulk_read_keeps_original_deadline_across_dispatch_and_fragments(monkeyp
   assert len(pending) == int(offset >= 0)
 
 
-@pytest.mark.parametrize('stage', ['dispatch', 'write', 'read'])
+@pytest.mark.parametrize('stage', ['dispatch', 'read_dispatch', 'write', 'read'])
 @pytest.mark.parametrize('offset', [-1, 0, 1])
 def test_bulk_ffs_syscall_deadline(monkeypatch, stage, offset):
   stream = bench.bulk_ffs(1, 2)
@@ -783,8 +783,8 @@ def test_bulk_ffs_syscall_deadline(monkeypatch, stage, offset):
 
   def tick():
     sample = now[0]
-    if stage == 'dispatch':
-      # The worker resumes between the budget check and its writev timestamp.
+    if stage in ('dispatch', 'read_dispatch'):
+      # The worker resumes between the budget check and the syscall timestamp.
       now[0] = until + offset
     return sample
 
@@ -797,14 +797,27 @@ def test_bulk_ffs_syscall_deadline(monkeypatch, stage, offset):
   monkeypatch.setattr(bench, 'os', SimpleNamespace(writev=io, readv=io))
   buf = memoryview(bytearray(16))
   with nullcontext() if offset < 0 else pytest.raises(ValueError, match='Bulk deadline'):
-    if stage == 'read':
+    if stage in ('read', 'read_dispatch'):
       assert stream._read_into(buf, .05) == len(buf)
     else:
       assert stream._write([buf]) == len(buf)
-  if stage == 'dispatch' and offset >= 0:
+  if stage in ('dispatch', 'read_dispatch') and offset >= 0:
     assert not calls
   else:
-    assert calls == [1 if stage == 'read' else 2]
+    assert calls == [1 if stage in ('read', 'read_dispatch') else 2]
+
+
+def test_bulk_read_rejects_reversed_completion(monkeypatch):
+  stream = bench.bulk_ffs(1, 2)
+  stream.frame_until = 50_000_000
+  now = [42]
+  def read(fd, bufs):
+    now[0] -= 1
+    return bufs[0].nbytes
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(perf_counter_ns=lambda: now[0]))
+  monkeypatch.setattr(bench, 'os', SimpleNamespace(readv=read))
+  with pytest.raises(ValueError, match='Bulk deadline'):
+    stream._read_into(memoryview(bytearray(16)), .05)
 
 
 @pytest.mark.parametrize('stage', ['zero_copy', 'bulk_read', 'second_read', 'reply'])

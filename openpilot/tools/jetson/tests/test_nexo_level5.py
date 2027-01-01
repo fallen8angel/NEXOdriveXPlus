@@ -3777,6 +3777,53 @@ def test_receipt_drain_cannot_restart_outage_budget(monkeypatch):
   assert not pair.pending
 
 
+@pytest.mark.parametrize('lane', ['primary', 'reserve', 'duplicate', 'fragment', 'receipt', 'initial'])
+@pytest.mark.parametrize('boundary', ['poll', 'last_ns', 'read', 'late'])
+def test_paired_read_checks_absolute_deadline(monkeypatch, lane, boundary):
+  # Both ends use the same PairedUSB source. Control only the receive clock
+  # and the transport boundary, without replacing the frame accounting.
+  from openpilot.tools.jetson.transport.base import LinkTimeout
+  now = [10.]
+  end = 10.25
+  left = 0 if boundary == 'poll' else .00025
+  finish = {'last_ns': end-1e-9, 'read': end, 'late': end+1e-9, 'poll': end}[boundary]
+  links = [SimpleNamespace(sock=object()) for _ in range(3)]
+  second = lane in ('duplicate', 'fragment')
+  pair = level5.PairedUSB(links[:2], 1, reserve=links[2] if lane == 'reserve' else None,
+                          receive_reserve=lane == 'reserve', eager=second)
+  seq = 1 if lane == 'initial' else 3 if lane == 'receipt' else 2
+  if lane == 'receipt':
+    pair.next_frame = 3
+    pair.next_rx = [3, 3]
+  target = links[2 if lane == 'reserve' else int(second)]
+  calls = []
+  def ready(sockets, *_):
+    if second and len(sockets) == 2:
+      return [links[0].sock], [], []
+    now[0] = end-left
+    return [target.sock], [], []
+  def receive(link, secret, kind, frame, maximum, *, timeout):
+    if link is target:
+      calls.append(timeout)
+      now[0] = finish
+      if lane == 'fragment':
+        raise LinkTimeout('partial duplicate')
+    return (b'\x02\x00\x00\x00' if lane == 'reserve' else b'') + b'ok'
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(level5, 'select', SimpleNamespace(select=ready))
+  monkeypatch.setattr(level5, 'usb_receive', receive)
+  if lane in ('initial', 'receipt'):
+    now[0] = end-left
+  if boundary == 'last_ns':
+    assert pair.paired_receive(b'k', 9, seq, 4, until=end) == b'ok'
+  else:
+    with pytest.raises(ValueError, match='[Ee]xpired'):
+      pair.paired_receive(b'k', 9, seq, 4, until=end)
+    if not second:
+      assert not pair.pending and not pair.history and not pair.rescue_count
+  assert calls == ([] if not left else [pytest.approx(left)])
+
+
 def test_partial_copy_cannot_restart_shared_receive_deadline(monkeypatch):
   from openpilot.tools.jetson.transport.base import LinkTimeout
   times = [10.]
@@ -4428,10 +4475,11 @@ def test_projection_splits_only_output_axis(monkeypatch, blocks):
     assert old.raw_data == new.raw_data and old.name == new.name
 
 
-@pytest.mark.parametrize('delay', ['requests', 'responses', 'both'])
+@pytest.mark.parametrize('delay', ['requests', 'responses', 'both', 'queued'])
 def test_silent_primary_recovery_without_tcp_info(monkeypatch, delay):
   from concurrent.futures import ThreadPoolExecutor
   from socket import socketpair
+  from threading import Event
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   scope = {}
@@ -4448,25 +4496,40 @@ def test_silent_primary_recovery_without_tcp_info(monkeypatch, delay):
     monkeypatch.setattr(level5, 'tcp_retrans', lambda _: 0)
     scope['tcp_retrans'] = lambda _: 0
     held = []
-    for lane in {'requests': (a, c), 'responses': (b, d), 'both': (a, b, c, d)}[delay]:
+    for lane in {'requests': (a, c), 'responses': (b, d), 'queued': (b, d), 'both': (a, b, c, d)}[delay]:
       def hold(*args, dst=lane, **kwargs):
         held.append((dst, args, kwargs))
         dst.last_send = dict(bytes_written=72)
       lane.send = hold
     key = bytes(32)
+    ready, queued = Event(), Event()
+    if delay == 'queued':
+      # Force both authenticated requests to be ready on the first poll.
+      # The reserve stream wins, but both ordinary copies still need checking.
+      send = e.send
+      def enqueue(*args, **kwargs):
+        send(*args, **kwargs)
+        queued.set()
+      e.send = enqueue
     def serve():
+      ready.set()
+      if delay == 'queued':
+        assert queued.wait(timeout=2)
       assert server.paired_receive(key, Msg.INFER_REQ, 2, 8) == b'input'
       server.paired_send(key, Msg.INFER_RESP, 2, b'encoded')
       assert server.paired_receive(key, Msg.INFER_REQ, 3, 3) == b'end'
       server.paired_send(key, Msg.INFER_RESP, 3, b'done')
     with ThreadPoolExecutor(1) as worker:
       task = worker.submit(serve)
+      # Do not charge worker startup to an exchange that has not yet begun.
+      assert ready.wait(timeout=2)
       assert level5.bounded_exchange(client, key, 2, b'input', level5.time.perf_counter_ns())[1] == b'encoded'
       for lane, args, kwargs in held:
         del lane.send
         lane.send(*args, **kwargs)
       assert level5.bounded_exchange(client, key, 3, b'end', level5.time.perf_counter_ns())[1] == b'done'
       task.result(timeout=2)
+    assert not server.pending and server.next_rx == [3, 3]
     assert client.summary()['silence_copies'] == server.rescue_count == 1
     assert server.summary()['silence_copies'] == client.reply_count == int(delay != 'requests')
     assert client.rescue_first == int(delay != 'requests') and server.rescue_first == int(delay != 'responses')
@@ -6461,7 +6524,7 @@ def test_panel_reply_window_reverts_after_pressure():
     level5.verify_reply_windows(path, 6)
 
 
-@pytest.mark.parametrize('case', ['copy', 'conflict', 'future', 'intake', 'future_intake', 'partial', 'deadline', 'end'])
+@pytest.mark.parametrize('case', ['copy', 'conflict', 'future', 'intake', 'late_intake', 'future_intake', 'partial', 'deadline', 'end'])
 def test_panel_idle_verifies_old_frames_only(case):
   import time
   from socket import socketpair
@@ -6485,6 +6548,23 @@ def test_panel_idle_verifies_old_frames_only(case):
     if case in ('conflict', 'future', 'future_intake', 'end'):
       with pytest.raises(ValueError, match='Conflicting reserve|Unsolicited idle|Early reserve'):
         level5.panel_idle(rx, key, kind, deadline)
+      return
+    if case == 'late_intake':
+      # Stall immediately after the authenticated receipt. Preserve the
+      # duplicate for the next idle slot, never for the next prediction.
+      now = [deadline-25_000_000]
+      read = rx.read_reserve
+      def stall(*args, **kwargs):
+        data = read(*args, **kwargs)
+        now[0] += 26_000_000
+        return data
+      with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(level5, 'time', SimpleNamespace(perf_counter_ns=lambda: now[0], monotonic=time.monotonic))
+        monkeypatch.setattr(rx, 'read_reserve', stall)
+        assert level5.panel_idle(rx, key, kind, deadline) == (0, 0, 1)
+        assert 2 in rx.pending and rx.next_rx == [3, 2] and rx.next_frame == 3
+        assert level5.panel_idle(rx, key, kind, now[0]+25_000_000) == (1, 0, 0)
+        assert not rx.pending and rx.next_rx == [3, 3] and rx.next_frame == 3
       return
     counts = level5.panel_idle(rx, key, kind, deadline)
     assert rx.next_frame == 3 and rx.rescue_first == 0

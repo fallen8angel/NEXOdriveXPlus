@@ -160,6 +160,8 @@ class _SummaryEncoder(json.JSONEncoder):
 class BuildSummary:
   """Bind the small FE result to this build's complete, atomically saved sidecar."""
 
+  READ_BYTES = 64 << 10
+
   def __init__(self):
     self.reset()
 
@@ -208,7 +210,7 @@ class BuildSummary:
       if not unchanged() or not path.is_file() or path.is_symlink():
         return None
       digest = hashlib.sha256()
-      block = memoryview(bytearray(64 << 10))
+      block = memoryview(bytearray(self.READ_BYTES))
       with path.open('rb') as stream:
         while size := stream.readinto(block):
           digest.update(block[:size])

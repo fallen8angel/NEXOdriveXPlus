@@ -59,6 +59,7 @@ def fe_engine():
   *(f'{mode}_plan_{issue}' for mode in ('repeat', 'continuous')
     for issue in ('unchanged', 'budget_low', 'budget_missing', 'short_buffer', 'close_buffer', 'close_in_time', 'close_deadline',
                   'short_retained', 'paced_retained', 'paced_cancel_retained',
+                  *(f'close_summary_{op}' for op in ('dirty', 'deadline', 'low', 'missing', 'exact', 'after', 'lost_proof', 'snapshot', 'unknown')),
                   *(f'{stage}_{op}' for stage in ('short', 'paced', 'close') for op in ('linked', 'replaced', 'lost', 'truncated', 'dirty')))),
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
   'repeat_byte_warmup', 'repeat_byte_sample', 'repeat_byte_final',
@@ -138,7 +139,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
   if late_plan:
     fault = 'plan_' + issue
   source_fault = fault.startswith(('source_', 'timeout_source_')) or late_plan
-  source_hash = []
+  source_hash, summary_reads = [], []
   submitted = []
   resets = launches = 0
   device = np.zeros_like(items['outputs'].host)
@@ -367,7 +368,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
   monkeypatch.setattr(experiments, 'checked_parser_input', lambda _, **kw: nullcontext(lambda: True))
   floor = 2 << 30
   after = None if fault == 'missing_after' else floor - 1024 * (fault == 'low_after')
-  snapshots = iter((floor - 1024 * (fault == 'low_before'), after, floor))
+  final = None if fault == 'plan_close_summary_unknown' else floor - 1024 * (fault == 'plan_close_summary_snapshot')
+  snapshots = iter((floor - 1024 * (fault == 'low_before'), after, final))
   monitor = dict(samples=1, host_memavailable_min_bytes=floor)
   images, held = [], []
   random_image = model_accuracy.random_image
@@ -418,6 +420,15 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
     if calls[-1:] == ['accepted'] and fault.startswith('plan_budget_'):
       return '' if fault.endswith('missing') else sample.replace('2097152', '2097151')
     if late_plan and calls[-1:] in (['accepted'], ['close']):
+      if calls[-1] == 'close' and fault.startswith('plan_close_summary_'):
+        if not summary_reads and fault.endswith(('_low', '_missing', '_exact')):
+          # The final build summary reader needs 64 KiB. Releasing its
+          # buffer may restore enough room for the larger plan digest.
+          if fault.endswith('_missing'):
+            return ''
+          return sample.replace('2097152', str((floor >> 10) + 64 - int(fault.endswith('_low'))))
+        if summary_reads and fault.endswith('_after'):
+          return sample.replace('2097152', '2097151')
       # Reserve the 128 KiB hash buffer on top of the runtime floor.
       step = 'short' if calls[-1] == 'accepted' else 'close'
       return sample.replace('2097152', str((floor >> 10) + 128 - int(fault == f'plan_{step}_buffer')))
@@ -635,6 +646,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
       calls.append('paced')
       if fault in ('plan_paced_retained', 'plan_paced_cancel_retained'):
         interrupt(args[1])
+      if fault == 'plan_close_summary_lost_proof':
+        raise ValueError('simulated timing loss')
       disturb_plan('paced', tmp_path/'stage'/'experiment.plan')
       return {'replay_sha256': fe_gelu.paced_binding({}, 'a'*64, kwargs['plan_sha256'])}
     monkeypatch.setattr(fe_gelu, 'gpu_check', short)
@@ -647,7 +660,17 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
     else:
       monkeypatch.setattr(fe_gelu, 'paced_replay', paced)
       monkeypatch.setattr(fe_gelu, 'paced_passed', lambda *args, **kwargs: True)
-    monkeypatch.setattr(trt_diagnostics.BuildSummary, 'verified', lambda *_: {})
+
+    def verify_summary(self, path):
+      summary_reads.append(path)
+      disturb_plan('close_summary', path.with_name('experiment.plan'))
+      if fault == 'plan_close_summary_deadline':
+        monkeypatch.setattr(experiments, 'time', NS(monotonic_ns=lambda: trial['fe_deadline_ns']))
+      if fault == 'plan_close_summary_lost_proof':
+        return None
+      return {}
+
+    monkeypatch.setattr(trt_diagnostics.BuildSummary, 'verified', verify_summary)
   cancelled = fault == 'plan_paced_cancel_retained'
   with pytest.raises(KeyboardInterrupt, match='cancel FE replay') if cancelled else nullcontext():
     row, output = experiments.run_trial(trial, tmp_path/'stage', 2, builder=builder, engine_type=load,
@@ -662,7 +685,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
     if cancelled:
       return
     assert row['vehicle_approved'] is False and row['production_cache_published'] is False
-    if fault in ('plan_unchanged', 'plan_close_in_time'):
+    if fault.startswith('plan_close_summary_'):
+      assert len(summary_reads) == int(not fault.endswith(('_low', '_missing', '_snapshot', '_unknown')))
+    if fault in ('plan_unchanged', 'plan_close_in_time', 'plan_close_summary_exact'):
       assert row['state'] == 'fe_replay_passed' and output is not None and 'paced' in calls
     else:
       assert output is None and row['state'] == 'failed'
@@ -675,8 +700,14 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
       elif fault.endswith('_buffer'):
         key = 'cleanup_error' if fault == 'plan_close_buffer' else 'error'
         assert '2 GiB reserve' in row[key]
-      elif fault == 'plan_close_deadline':
+      elif fault in ('plan_close_deadline', 'plan_close_summary_deadline'):
         assert 'watchdog expired' in row['cleanup_error']
+      elif fault == 'plan_close_summary_lost_proof':
+        assert row['failed_phase'] == 'fe_paced' and 'simulated timing loss' in row['error']
+        assert 'build diagnostics' in row['cleanup_error']
+      elif fault in ('plan_close_summary_low', 'plan_close_summary_missing', 'plan_close_summary_after',
+                     'plan_close_summary_snapshot', 'plan_close_summary_unknown'):
+        assert '2 GiB reserve' in row['cleanup_error']
       else:
         assert 'cleanup_error' in row or 'FE plan' in row.get('error', '')
     return
