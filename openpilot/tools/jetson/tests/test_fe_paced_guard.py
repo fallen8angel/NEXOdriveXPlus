@@ -27,7 +27,7 @@ def simulate_readback(mark, inputs):
 
 
 def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, engine=0, check=0, skipped=0, calls=None, runtime=12 * MS,
-         terminal=0, panel_skew=None, preempt=0, waits=None, change=None):
+         audit=0, after_compare=0, terminal=0, panel_skew=None, preempt=0, waits=None, change=None):
   now = completed = interruption = 0
   feeds = {'img': np.zeros(1, np.float16)}
   output = np.zeros((1, 2576), np.float16)
@@ -76,16 +76,19 @@ def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, engine=0, check=0, 
     return dict(outputs=output)
 
   def verify(*args):
-    nonlocal now
+    nonlocal now, interruption
     record(*args)
     if completed == at:
       now += check
+      interruption = after_compare
 
   # A missed readback followed by a double increment (or vice versa) has the correct final total.
   reads = 0
   def counter():
     nonlocal reads, now
     reads += 1
+    if reads == at + 1:
+      now += audit
     if reads == fe.PACED_FRAMES + 2:
       now += terminal
     return 444 + completed + (skipped if completed == at else 0)
@@ -191,6 +194,58 @@ def test_last_readback_must_fit_last_slot(monkeypatch, delay):
     assert report['timing_failure_frame'] == 150
     assert report['finished_offset_ns'] == 12 * MS
     assert report['end_offset_ns'] == 50 * MS
+
+
+@pytest.mark.parametrize('frames, audit, check, terminal', [
+  (9001, 0, 38 * MS, -1),  # Comparison reached the deadline before the final counter rolled back.
+  (150, -1, 1, 0),         # A subsequent comparison can hide a reversed per-frame counter sample.
+  (150, 1, -1, 0),
+  (150, 0, -1, 1),
+  (150, 0, 38 * MS - 1, 0),
+])
+def test_final_checks_cannot_cancel_a_reversed_clock(monkeypatch, frames, audit, check, terminal):
+  monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
+  result = play(monkeypatch, frames, audit=audit, check=check, terminal=terminal)
+  assert result['io_readbacks'] == result['outputs']['frames'] == frames
+  if min(audit, check, terminal) >= 0:
+    assert fe.paced_passed(result) and result['max_work_ns'] == fe.PERIOD_NS - 1
+    assert not any(key in result for key in fe.TIMING_FAILURE_KEYS)
+    for key in ('audited_offset_ns', 'compared_offset_ns'):
+      assert not fe.paced_passed({**result, key: 0})
+    return
+  assert not fe.paced_passed(result) and result['late'] == 1
+  assert result['timing_failure_frame'] == frames
+  assert result['returned_offset_ns'] == 12 * MS
+  assert result['audited_offset_ns'] == 12 * MS + audit
+  assert result['compared_offset_ns'] == 12 * MS + audit + check
+  assert result['end_offset_ns'] == 12 * MS + audit + check + terminal
+  assert result['max_work_ns'] == 12 * MS + max(0, audit, audit + check, audit + check + terminal)
+
+
+def test_last_history_update_and_counter_share_one_deadline(monkeypatch):
+  # As in continuous replay, the last frame updates the digest as well.
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 148)
+  result = play(monkeypatch, 148, after_compare=38 * MS, terminal=-1)
+  assert not fe.paced_passed(result) and result['timing_failure_frame'] == 148
+  assert result['terminal_offset_ns'] == fe.PERIOD_NS
+  assert result['compared_offset_ns'] == 12 * MS and result['end_offset_ns'] == fe.PERIOD_NS - 1
+  assert result['max_work_ns'] == fe.PERIOD_NS
+
+
+def test_slow_comparison_still_checks_bytes_and_stops_at_the_failed_frame(monkeypatch):
+  def mismatch(feeds, output, evidence, expected, index):
+    output[0, 1575] = -0.
+
+  cpu = iter(range(0, 10**9, 7000))
+  monkeypatch.setattr(fe, 'thread_time_ns', lambda: next(cpu))
+  result = play(monkeypatch, 756, runtime=38_126_000, check=72_232_000, change=mismatch)
+  assert not fe.paced_passed(result) and result['late'] == 1
+  assert result['timing_failure_frame'] == result['io_readbacks'] == result['outputs']['first_difference'] == 756
+  assert result['outputs']['signed_zeros'] == result['outputs']['hidden_differences'] == 1
+  assert result['compare_thread_ns'] == 7000 and 'terminal_offset_ns' not in result
+  assert result['returned_offset_ns'] == result['audited_offset_ns'] == 38_126_000
+  assert result['compared_offset_ns'] == result['end_offset_ns'] == result['max_work_ns'] == 110_358_000
+  assert 'replay_sha256' not in result
 
 
 @pytest.mark.parametrize('skew', [-1, 2 * fe.PERIOD_NS, 0])

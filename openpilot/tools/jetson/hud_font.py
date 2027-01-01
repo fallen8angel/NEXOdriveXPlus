@@ -92,6 +92,21 @@ def _storage_height(font, ffi=None):
   return HEIGHT//2
 
 
+def _upload_strip(gl, texture, y, width, rows, alpha, check):
+  """Verify each R8 readback, even if adjacent rows have identical padding."""
+  import numpy as np
+  count = width * rows
+  if alpha.nbytes != count or count > len(check):
+    return False
+  # A driver that leaves even one byte untouched must fail. Reuse the
+  # verification buffer instead of allocating a boolean image per strip.
+  target = np.frombuffer(check, np.uint8, count=count)
+  np.bitwise_not(alpha.reshape(-1), out=target)
+  gl.glTextureSubImage2D(texture, 0, 0, y, width, rows, RED, UBYTE, alpha.ctypes.data)
+  gl.glGetTextureSubImage(texture, 0, 0, y, 0, width, rows, 1, RED, UBYTE, count, target.ctypes.data)
+  return not gl.glGetError() and check.startswith(alpha, 0, count)
+
+
 def _copy_mask(gl, source, dest, height, pixels=None, size=None):
   import numpy as np  # Already loaded by cluster_renderer.
   # Bounded strips avoid a second 64 MiB host copy. Width is aligned for all
@@ -104,7 +119,7 @@ def _copy_mask(gl, source, dest, height, pixels=None, size=None):
   if mask and (source or pixels.size != width*height or source_height != height or pixels.dtype != np.uint8 or not pixels.flags.c_contiguous):
     return False
   alpha = None if mask else np.empty(count, np.uint8)
-  check = np.empty(count, np.uint8)
+  check = bytearray(count)
   # Read the lower half first. Only discard completely transparent rows.
   # The final strip of the retained half takes the original wrap boundary.
   tail = None
@@ -113,6 +128,8 @@ def _copy_mask(gl, source, dest, height, pixels=None, size=None):
       alpha = pixels[y*width:y*width + count]
     else:
       if pixels is None:
+        # The original gray channel must be white in every returned pixel.
+        pair.fill(0)
         gl.glGetTextureSubImage(source, 0, 0, y, 0, width, ROWS, 1, RG, UBYTE, pair.nbytes, pair.ctypes.data)
       else:
         pair = pixels[y*width:y*width + count]
@@ -131,9 +148,7 @@ def _copy_mask(gl, source, dest, height, pixels=None, size=None):
       if alpha[-4*width:].any():
         return False
       alpha[-4*width:] = tail
-    gl.glTextureSubImage2D(dest, 0, 0, y, width, ROWS, RED, UBYTE, alpha.ctypes.data)
-    gl.glGetTextureSubImage(dest, 0, 0, y, 0, width, ROWS, 1, RED, UBYTE, count, check.ctypes.data)
-    if gl.glGetError() or not np.array_equal(check, alpha):
+    if not _upload_strip(gl, dest, y, width, ROWS, alpha, check):
       return False
   return True
 
@@ -537,7 +552,7 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
   strip = np.empty((GLYPH_ROWS, crop_width, 2), np.uint8)
   strip[:, :, 0] = 255
   alpha = np.empty((GLYPH_ROWS, WIDTH), np.uint8)
-  check = np.empty_like(alpha)
+  check = bytearray(alpha.nbytes)
   atlas = ffi.new('Image *', [ffi.from_buffer(strip), crop_width, GLYPH_ROWS, 1, fmt])
   old = ffi.new('Image *')
   copy_rect = ffi.new('Rectangle *')
@@ -608,9 +623,7 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
           return False
         checksums.record(font, max(first, HANGUL_START), i, alpha)
       started = time.monotonic()
-      gl.glTextureSubImage2D(texture, 0, 0, y, WIDTH, rows, RED, UBYTE, alpha.ctypes.data)
-      gl.glGetTextureSubImage(texture, 0, 0, y, 0, WIDTH, rows, 1, RED, UBYTE, rows*WIDTH, check.ctypes.data)
-      if gl.glGetError() or not np.array_equal(check[:rows], alpha[:rows]):
+      if not _upload_strip(gl, texture, y, WIDTH, rows, alpha[:rows], check):
         return False
       elapsed += time.monotonic() - started
     return i == font.glyphCount

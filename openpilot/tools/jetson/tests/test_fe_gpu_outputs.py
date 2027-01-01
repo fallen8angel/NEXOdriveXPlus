@@ -883,3 +883,38 @@ def test_paced_readback_stops_submitting_and_drains_pending_gpu_copies(monkeypat
       assert result['readback_submit_offset_ns'] == (999_999 if fault == 'reverse' else fe.PERIOD_NS)
   if fault != 'sync':
     assert result['io_readbacks'] == 0 and 'outputs' not in result
+
+
+@pytest.mark.parametrize('fault', ['ok', 'strided', 'negative_zero', 'last_bit', 'nan', 'both_inf', 'dtype', 'rank', 'extra', 'missing'])
+def test_record_checks_the_full_reference_even_on_matching_bytes(fault):
+  actual = np.zeros((1, 2576), np.float16)
+  reference = actual.copy()
+  if fault == 'strided':
+    reference = np.zeros((1, 5152), np.float16)[:, ::2]
+  elif fault == 'negative_zero':
+    reference[0, 1575] = -0.
+  elif fault == 'last_bit':
+    reference.view(np.uint16)[0, -1] = 1
+  elif fault == 'nan':
+    reference[0, -1] = np.nan
+  elif fault == 'both_inf':
+    actual[0, -1] = reference[0, -1] = np.inf
+  elif fault == 'dtype':
+    reference = reference.view(np.uint16)
+  elif fault == 'rank':
+    reference = reference[0]
+  expected = {} if fault == 'missing' else {'outputs': reference}
+  if fault == 'extra':
+    expected['other'] = reference
+  report = {}
+  if fault in ('nan', 'both_inf', 'dtype', 'rank', 'extra', 'missing'):
+    with pytest.raises(ValueError, match='shape/dtype/finite'):
+      fe.record(report, 'outputs', {'outputs': actual}, expected)
+    assert not report
+    return
+  fe.record(report, 'outputs', {'outputs': actual}, expected)
+  row = report['outputs']
+  assert row['elements'] == 2576 and row['frames'] == 1
+  assert row['different_values'] == int(fault in ('negative_zero', 'last_bit'))
+  assert row.get('first_index') == {'negative_zero': 1575, 'last_bit': 2575}.get(fault)
+  assert row.get('signed_zeros', 0) == int(fault == 'negative_zero')

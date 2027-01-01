@@ -113,6 +113,30 @@ def test_agnos_bulk_rechecks_boot_layout(monkeypatch, gadget, fault):
   assert (g / 'UDC').read_text() == 'a600000.dwc3\n' and (mount / 'ep0').read_text() == '\n'
 
 
+@pytest.mark.parametrize('ep', ['ep0', 'ep1', 'ep2'])
+@pytest.mark.parametrize('when', ['before_open', 'replay'])
+def test_agnos_rejects_shadowed_functionfs_endpoint(monkeypatch, gadget, ep, when):
+  g, mount, mounts, _ = gadget
+  files(g, idVendor='0x04d8', idProduct='0x1234')
+  ids = (0x04d8, 0x1234)
+  # A sibling mount is unrelated. A bind over an endpoint can even report the
+  # same FunctionFS source and device as the original mount.
+  mounts.write_text(mounts.read_text() + f'46 23 0:2 / {mount}-other rw - functionfs adb rw\n')
+  original = mounts.read_text()
+  source = 'ep1' if ep == 'ep0' else 'ep0'
+  shadowed = original + f'47 45 0:1 /{source} {mount}/{ep} rw - functionfs nexo-ai rw\n'
+  probe = bench.bulk_gadget
+  monkeypatch.setattr(bench, 'bulk_gadget', lambda: probe(*gadget))
+  monkeypatch.setattr(bench, 'Path', lambda path: mount if path == '/dev/ffs-nexo-ai' else pytest.fail(path))
+  assert bench.bulk_gadget() == ids
+  if when == 'before_open':
+    mounts.write_text(shadowed)
+    monkeypatch.setattr(bench, 'os', SimpleNamespace(**{**vars(bench.os), 'open': lambda *_: pytest.fail('opened shadowed FunctionFS')}))
+  with pytest.raises(ValueError, match='FunctionFS'), bench.bulk_endpoints(ids):
+    mounts.write_text(shadowed)
+  assert (g / 'UDC').read_text() == 'a600000.dwc3\n' and (mount / 'ep0').read_text() == '\n'
+
+
 @pytest.mark.parametrize('when,name', [('stable', None), ('open', 'ep1'), ('open', 'ep2'), ('between', 'ep2'),
                                        *((when, name) for when in ('ready', 'replay') for name in ('ep0', 'ep1', 'ep2'))])
 def test_bulk_keeps_open_functionfs_endpoints(monkeypatch, gadget, when, name):

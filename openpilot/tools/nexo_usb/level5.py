@@ -6823,11 +6823,18 @@ def bulk_gadget(root=Path('/sys/kernel/config/usb_gadget/g1'), mount=Path('/dev/
   # Match the prebind owner's two distinct FunctionFS links even after enumeration.
   ffs = [p for p in targets if p.name.startswith('ffs.')]
   require(len(ffs) == 2 and functions / 'ffs.adb' in ffs, 'Missing ADB or ambiguous FunctionFS owner')
-  records = [line.split(' - ', 1)[1].split()[:2] for line in mounts.read_text().splitlines()
-             if line.split()[4] == str(mount)]
+  # A bind mount over ep1 or ep2 can redirect data to the owner's ep0 without
+  # changing the parent mount, source name or any symlink.
+  endpoints = tuple(mount / ep for ep in ('ep0', 'ep1', 'ep2'))
+  points = {str(ep) for ep in endpoints}
+  records = []
+  for line in mounts.read_text().splitlines():
+    point = line.split()[4]
+    require(point not in points, 'Shadowed FunctionFS endpoint')
+    if point == str(mount):
+      records.append(line.split(' - ', 1)[1].split()[:2])
   require(not mount.is_symlink() and records == [['functionfs', 'nexo-ai']], 'Untrusted FunctionFS mount')
-  require(all((mount / ep).is_file() and not (mount / ep).is_symlink() for ep in ('ep0', 'ep1', 'ep2')),
-          'Missing dedicated FunctionFS endpoints')
+  require(all(ep.is_file() and not ep.is_symlink() for ep in endpoints), 'Missing dedicated FunctionFS endpoints')
   ids = tuple(int((root / field).read_text(), 16) for field in ('idVendor', 'idProduct'))
   require(all(0 < v <= 65535 for v in ids), 'Invalid gadget identity')
   if ids == (0x04d8, 0x1234):

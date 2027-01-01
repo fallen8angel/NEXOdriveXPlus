@@ -536,30 +536,56 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
   assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget', 'sidecar_low'])
+@pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget', 'sidecar_low',
+                                  'repeat_ok', 'repeat_edge', 'repeat_missing', 'repeat_reversed', 'repeat_origin', 'repeat_last', 'repeat_deadline',
+                                  'repeat_future'])
 def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   stage = []
   observed = []
   now = 3_000_000_000
+  repeat = loss.startswith('repeat_')
   def current(*_):
     observed.append(True)
-    return (loss in ('none', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget', 'sidecar_low')
+    return (repeat or loss in ('none', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget', 'sidecar_low')
             or (loss == 'after' and len(observed) <= supervisor.WARM_STABLE_SAMPLES + 1))
   def child(*, target, args):
     nonlocal now
     assert target is study.worker
-    assert args[3] == ('continuous' if loss == 'history_budget' else False)
+    assert args[3] == ('continuous' if loss == 'history_budget' else repeat)
     assert args[5] == now + 960_000_000_000
     if loss == 'timeout':
       now = args[5]
     stage.append(args[2])
     return SimpleNamespace(pid=None)
   def monitor(proc, check, *_a, **_kw):
+    nonlocal now
     assert _kw['timeout'] == 960
     if not check():
       raise study.Blocked('entry')
     proc.pid = 42
     record = {'continuous_budget_lost': True, 'state': 'failed'} if loss == 'history_budget' else proof()
+    if repeat:
+      assert check()  # First post-fork poll starts the independent Offroad lease.
+      # A complete 9,001-slot report. Its clock starts after Jetlink setup at
+      # 460 s. The final slot starts at 910 s, before the first cleanup call.
+      row = record['trials'][0]
+      row['inference_checkpoints']['paced'] = 3 << 30
+      row['paced'] = dict(io_readbacks=9001, jetlink_frames=8513, jetlink_resets=61, physical_hud_verified=False,
+                          vehicle_fallback_verified=False, replay_sha256=row['gpu_replay']['replay_sha256'], late=0,
+                          max_slot_ns=12_000_000, max_gap_ns=50_000_000, max_work_ns=15_000_000,
+                          outputs=dict(frames=9001, elements=9001*2576, different_values=0, max_abs_error=0., first_difference=None))
+      row.update(fe_deadline_ns=now + 960 * 10**9 + int(loss == 'repeat_deadline'), paced_remaining_ns=500 * 10**9)
+      marks = row['fe_stage_ns'] = {k: now + t * 10**9 for k, t in dict(build=300, load=449, warm=451, benchmark=452, replay=453,
+                                                                     paced=460, cleanup=910, closed=912).items()}
+      marks['paced'] += int(loss == 'repeat_origin')
+      marks['cleanup'] += {'repeat_last': 0, 'repeat_edge': 1}.get(loss, 12_000_000)
+      now = marks['closed']
+      if loss == 'repeat_missing':
+        del marks['paced']
+      elif loss == 'repeat_reversed':
+        marks['closed'] = marks['cleanup'] - 1
+      elif loss == 'repeat_future':
+        marks['closed'] += 1
     if loss == 'sidecar_low':
       mark = dict(proof()['heap']['export'], available_before_kib=(2 << 20) - 1)
       record = dict(heap={'export': mark}, state='failed')
@@ -584,7 +610,15 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   monkeypatch.setattr(study, 'shutil', SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=supervisor.DISK_MIN)))
   monkeypatch.setattr(supervisor, 'supervise', monitor)
   args = (tmp_path, tmp_path, b'{}', tmp_path, None, supervisor)
-  if loss == 'history_budget':
+  if repeat:
+    monkeypatch.setattr(study, '_GpuHistory', lambda: None)
+    if loss in ('repeat_ok', 'repeat_edge'):
+      report = study.supervise(*args, paced=True)
+      assert report['synthetic_passed'] and report['watchdog_elapsed_ns'] == 912 * 10**9
+    else:
+      with pytest.raises(study.Blocked, match='PACED_WATCHDOG'):
+        assert not study.supervise(*args, paced=True)['synthetic_passed']
+  elif loss == 'history_budget':
     report = study.supervise(*args, paced='continuous', sidecar=True)
     assert not report['synthetic_passed'] and report['reason'] == 'GPU_9001_BUDGET'
   elif loss == 'sidecar_low':

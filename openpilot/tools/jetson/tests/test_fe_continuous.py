@@ -1852,6 +1852,7 @@ def test_frame_498_must_not_publish_a_late_request(small_spec, monkeypatch, dela
   monkeypatch.setattr(fe, 'PACED_FRAMES', 498)
   saved = bench._capture(small_spec, 498, _zero)
   now = calls = 0
+  monkeypatch.setattr(fe, 'thread_time_ns', lambda: now // 1000)
   write = fe_jetlink._Loop._write
   streams = []
 
@@ -1898,6 +1899,7 @@ def test_frame_498_must_not_publish_a_late_request(small_spec, monkeypatch, dela
     # Preserve the bad clock sample, never describe it as a valid copy.
     assert 'copy_begin_offset_ns' not in result and 'copy_end_offset_ns' not in result
   else:
+    assert result['copy_thread_ns'] == delay // 1000
     assert result['copy_begin_offset_ns'] == 0 and result['copy_end_offset_ns'] == delay
   assert 'send_offset_ns' not in result and 'queue_start_offset_ns' not in result
 

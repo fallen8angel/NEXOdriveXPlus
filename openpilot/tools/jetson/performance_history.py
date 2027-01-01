@@ -266,13 +266,13 @@ class PerformanceHistoryMonitor:
         # can hide a new drop. Never bridge the 750 ms continuity limit.
         if elapsed > .75:
           previous = None
-        falling = (not boot_pair and previous and type(available) is int
-                   and 0 < available < BOOT_RESERVE_KB <= previous['memavailable_kb'])
-        # A high full sample can already be stale at publication. Refresh
-        # the independent baseline even after a short poll, sharing charges
-        # below only if both reserve states agree. Never bridge a missed read.
-        high = type(available) is int and available >= BOOT_RESERVE_KB
-        if ((elapsed >= .5 or (0 < elapsed < .5 and (high or falling))) and ready < 90
+        valid_ram = type(available) is int and 0 < available <= 16 << 20
+        falling = (not boot_pair and previous and valid_ram
+                   and available < BOOT_RESERVE_KB <= previous['memavailable_kb'])
+        # A missing or still-high full reading can hide a drop during
+        # publication. Refresh only the passive timeline, never the full row.
+        refresh = not valid_ram or available >= BOOT_RESERVE_KB or falling
+        if (elapsed > 0 and (elapsed >= .5 or refresh) and ready < 90
             and (not boot_pair or ready <= boot_pair[1]['jetson_mono_s']+5) and not self.stop.is_set()):
           charges = {}
           boot_pair, previous = _observe_boot(boot_pair, previous, window, charges=charges)
@@ -283,7 +283,7 @@ class PerformanceHistoryMonitor:
           stamp = item['jetson_mono_s']
           # Even within 25 ms, never attribute later charges across a
           # missing passive observation or a change of reserve status.
-          aligned = charges is None or (previous and type(available) is int
+          aligned = charges is None or (previous and valid_ram
                                         and (available >= BOOT_RESERVE_KB) == (previous['memavailable_kb'] >= BOOT_RESERVE_KB))
           if aligned and type(stamp) in (int, float) and -.001 <= ready - stamp <= .25:
             if charges and previous and 0 <= stamp <= 90 and ready - stamp <= time.monotonic() - stamp <= .025:

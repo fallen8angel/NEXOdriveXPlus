@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'af963aec5645fd37ea6e94138a13b63b23b15e7cd13f25d39ea38c90801298da'
+PAYLOAD_SHA = '7258bab4495e767148a955f0cbfbb244d68e9c4204b254d035a59654a929770f'
 
 
 class Stop(RuntimeError):
@@ -703,7 +703,7 @@ def validate_paced(reply, *, paced=True):
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
-                                     'copy_begin_offset_ns', 'copy_end_offset_ns',
+                                     'copy_begin_offset_ns', 'copy_end_offset_ns', 'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                                      'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                                      'send_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns', 'input_checked_offset_ns',
                                      'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
@@ -713,7 +713,7 @@ def validate_paced(reply, *, paced=True):
                                      'hash_offset_ns', 'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted', 'launch_offset_ns',
                                      'engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns',
                                      'readback_submit_offset_ns', 'readback_submitted', 'readback_sync_offset_ns',
-                                     'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns'))
+                                     'finished_offset_ns', 'returned_offset_ns', 'audited_offset_ns', 'compared_offset_ns', 'end_offset_ns'))
       or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
       or type(metrics.get('max_work_ns')) is not int or not metrics['max_slot_ns'] <= metrics['max_work_ns'] < 50_000_000
       or type(metrics.get('max_gap_ns')) is not int or metrics['max_gap_ns'] >= 50_000_000 + metrics['max_slot_ns']
@@ -949,11 +949,13 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
                              ('readback_start_offset_ns', '역전송 검사 준비 후'), ('readback_ready_offset_ns', '마지막 역전송 요청 직전'),
                              ('readback_submit_offset_ns', '마지막 역전송 요청 후'), ('readback_sync_offset_ns', '역전송 동기화 후'),
                              ('finished_offset_ns', '추론과 역전송 검사 후'), ('returned_offset_ns', '응답 확인 후'),
-                             ('end_offset_ns', '출력 비교 후')):
+                             ('audited_offset_ns', '역전송 횟수 확인 후'), ('compared_offset_ns', '출력 비교 후'),
+                             ('terminal_offset_ns', '최종 횟수 재검사 직전'), ('end_offset_ns', '프레임 검사 종료')):
             delta = metrics.get(key)
             if type(delta) is int and abs(delta) < 1 << 63:
               print(title, f'{delta / 1e6:.6f}ms')
-          for key, stage in (('request_thread_ns', 'Jetlink 요청 시작부터 큐 검사 중단까지'), ('hash_thread_ns', '입력 지문 검사 중단까지')):
+          for key, stage in (('request_thread_ns', 'Jetlink 요청 시작부터 큐 검사 중단까지'), ('hash_thread_ns', '입력 지문 검사 중단까지'),
+                             ('copy_thread_ns', '로컬 요청 복사 구간'), ('compare_thread_ns', '출력 비교 구간')):
             cpu = metrics.get(key)
             if type(cpu) is int and 0 <= cpu < 1 << 63:
               print(stage, '현재 스레드 CPU 사용 시간', f'{cpu / 1e6:.6f}ms')

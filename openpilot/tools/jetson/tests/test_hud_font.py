@@ -319,26 +319,45 @@ def test_packed_storage_checks_last_rectangle_without_float32_rounding(y, h, val
   assert atlas._storage_height(font) == atlas._storage_height(font, ffi) == expected
 
 
-@pytest.mark.parametrize('fault', ['ok', 'source', 'truncated', 'stride', 'dtype', 'height', 'readback'])
+def test_missing_rg_strip_cannot_reuse_previous_white_channel(monkeypatch):
+  monkeypatch.setattr(atlas, 'ROWS', 2)
+  uploads = []
+
+  def read(tex, level, x, y, z, w, h, depth, fmt, dtype, size, ptr):
+    if tex == 7 and y == 0:
+      ct.memmove(ptr, bytes([255, 15]) * 16, size)
+    elif tex == 9:
+      ct.memmove(ptr, uploads[-1], size)
+    # The second source strip is missing, without an error flag.
+
+  gl = NS(glGetTextureSubImage=read, glTextureSubImage2D=lambda *a: uploads.append(ct.string_at(a[-1], 16)), glGetError=lambda: 0)
+  assert not atlas._copy_mask(gl, 7, 9, 4, size=(8, 4))
+  assert uploads == [bytes([15]) * 16]
+
+
+@pytest.mark.parametrize('fault', ['ok', 'source', 'truncated', 'stride', 'dtype', 'height', 'readback', 'missing', 'partial'])
 def test_alpha_plane_upload_verifies_every_byte(monkeypatch, fault):
   monkeypatch.setattr(atlas, 'ROWS', 2)
   data = np.arange(8*4, dtype=np.uint8)
+  if fault in ('missing', 'partial'):
+    data[16:] = data[:16]  # Previous strip also matches if GL skips the read.
   sent = []
 
   def read(*args):
     block = bytearray(sent[-1])
     if fault == 'readback' and len(sent) == 2:
       block[-1] ^= 1
-    ct.memmove(args[-1], bytes(block), args[-2])
+    n = {'missing': 0, 'partial': 15}.get(fault, 16) if len(sent) == 2 else 16
+    ct.memmove(args[-1], bytes(block), n)
 
   gl = NS(glGetTextureSubImage=read, glTextureSubImage2D=lambda *a: sent.append(ct.string_at(a[-1], 16)), glGetError=lambda: 0)
   pixels = {'truncated': data[:-1], 'stride': data[::-1], 'dtype': data.astype(np.int16)}.get(fault, data)
   size = (8, 8 if fault == 'height' else 4)
   assert atlas._copy_mask(gl, int(fault == 'source'), 9, 4, pixels, size) == (fault == 'ok')
-  assert b''.join(sent) == (data.tobytes() if fault in ('ok', 'readback') else b'')
+  assert b''.join(sent) == (data.tobytes() if fault in ('ok', 'readback', 'missing', 'partial') else b'')
 
 
-@pytest.mark.parametrize('fault', ['ok', 'mixed', 'crop', 'exception', 'rect', 'upload', 'readback', 'unused', 'rows'])
+@pytest.mark.parametrize('fault', ['ok', 'mixed', 'crop', 'exception', 'rect', 'upload', 'readback', 'partial', 'unused', 'rows'])
 def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
   for key, value in (('WIDTH', 8), ('HEIGHT', 32), ('GLYPH_ROWS', 4)):
     monkeypatch.setattr(atlas, key, value)
@@ -376,7 +395,9 @@ def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
     assert args[-2] == len(block)
     if fault == 'readback' and len(sent) == 2:
       block[-1] ^= 1
-    ct.memmove(args[-1], bytes(block), len(block))
+    # Both strips end with transparent padding.
+    n = len(block) - int(fault == 'partial' and len(sent) == 2)
+    ct.memmove(args[-1], bytes(block), n)
 
   recs = [NS(x=i+1, y=y, width=1, height=1) for i, y in enumerate((4, 4, 8))]
   if fault == 'rect':

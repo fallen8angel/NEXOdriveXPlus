@@ -152,18 +152,25 @@ def _phase_costs(row):
   return elapsed
 
 
+def _paced_window(phases, remaining_ns):
+  # Both replay modes sample the first slot after Jetlink setup. Slot
+  # 9,001 starts 450 s later and must finish before engine cleanup.
+  if not isinstance(phases, dict) or 'paced' not in phases or type(remaining_ns) is not int:
+    return False
+  origin = WATCHDOG_S * 10**9 - remaining_ns
+  start = sum(value for key, value in phases.items() if key not in ('paced', 'cleanup'))
+  return start <= origin < start + phases['paced'] - (fe_gelu.PACED_FRAMES - 1) * fe_gelu.PERIOD_NS
+
+
 def _continuous_ok(record, receipt, row, short, phases):
   """A continuous history has its own CPU data and must fit the same absolute watchdog."""
   if (not isinstance(receipt, dict) or not isinstance(record, dict)
-      or not isinstance(phases, dict) or 'paced' not in phases
+      or not _paced_window(phases, record.get('paced_remaining_ns'))
       or not all(type(receipt.get(k)) is int and receipt[k] > 0 for k in ('worker_pid', 'cpu_pid'))
       or receipt['worker_pid'] == receipt['cpu_pid'] or receipt.get('source_sha256') != short
-      or type(record.get('paced_remaining_ns')) is not int or record['paced_remaining_ns'] != row.get('paced_remaining_ns')
-      or not fe_gelu.continuous_module().continuous_passed(record, receipt, row['plan_sha256'])):
+      or record['paced_remaining_ns'] != row.get('paced_remaining_ns')):
     return False
-  origin = WATCHDOG_S * 10**9 - record['paced_remaining_ns']
-  start = sum(value for key, value in phases.items() if key not in ('paced', 'cleanup'))
-  return start <= origin < start + phases['paced'] - (fe_gelu.PACED_FRAMES - 1) * fe_gelu.PERIOD_NS
+  return fe_gelu.continuous_module().continuous_passed(record, receipt, row['plan_sha256'])
 
 
 def verdict(result, *, paced=False):
@@ -591,10 +598,12 @@ def supervise(root, release, config, cache, lock, supervisor, report=None, *, pa
     check_runtime(root, release, json.loads(config))
     record = json.loads((stage/'result.json').read_text())
     result = verdict(record, paced=paced)
-    if paced == 'continuous' and result['synthetic_passed']:
+    if paced and result['synthetic_passed']:
       long_row = record['trials'][0]
-      require(long_row['fe_deadline_ns'] == deadline_ns and long_row['fe_stage_ns']['closed'] <= time.monotonic_ns()
-              and record['continuous_cpu']['worker_pid'] == child.pid, 'CONTINUOUS_WATCHDOG')
+      require(_paced_window(result.get('phase_elapsed_ns'), result.get('paced_remaining_ns'))
+              and long_row['fe_deadline_ns'] == deadline_ns and long_row['fe_stage_ns']['closed'] <= time.monotonic_ns()
+              and (paced != 'continuous' or record['continuous_cpu']['worker_pid'] == child.pid),
+              'CONTINUOUS_WATCHDOG' if paced == 'continuous' else 'PACED_WATCHDOG')
     if observer is not None and 'paced' in result.get('phase_elapsed_ns', {}):
       summary = observer.summary(record['trials'][0], deadline_ns)
       if summary is not None:

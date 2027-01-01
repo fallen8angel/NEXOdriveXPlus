@@ -268,15 +268,23 @@ def isolated_comparison(source, directory, result, *, sidecar=False, history=Non
 def record(report, group, actual, expected):
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import validate_outputs
-  from openpilot.tools.jetson.model_accuracy import SLICES
-  # Exact FP16 comparison on the hot path. Only materialize error diagnostics
-  # for a mismatch. This includes signed zero and the entire output tail.
-  for values in (actual, expected):
-    validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
+  shapes, dtypes = {'outputs': (1, 2576)}, {'outputs': np.float16}
+  validate_outputs(actual, shapes, dtypes)
+  # Identical FP16 words include signed zero and imply the same finiteness
+  # as the validated candidate. Never infer the reference layout from bytes.
+  candidate = actual['outputs']
+  reference = expected.get('outputs') if type(expected) is dict and len(expected) == 1 else None
+  identical = (type(candidate) is type(reference) is np.ndarray and candidate.shape == reference.shape
+               and candidate.dtype == reference.dtype and np.array_equal(candidate.view(np.uint16), reference.view(np.uint16)))
+  if not identical:
+    validate_outputs(expected, shapes, dtypes)
   row = report.setdefault(group, dict(frames=0, elements=0, different_values=0, first_difference=None, max_abs_error=0.))
   row['frames'] += 1
   row['elements'] += 2576
-  a, b = actual['outputs'][0], expected['outputs'][0]
+  if identical:
+    return
+  from openpilot.tools.jetson.model_accuracy import SLICES
+  a, b = candidate[0], expected['outputs'][0]
   mask = a.view(np.uint16) != b.view(np.uint16)
   if not mask.any():
     return
@@ -1156,14 +1164,14 @@ _REQUEST_TIMES = ('send_start_offset_ns', 'send_offset_ns', 'request_header_offs
                   'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
-                       'copy_begin_offset_ns', 'copy_end_offset_ns',
+                       'copy_begin_offset_ns', 'copy_end_offset_ns', 'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                        *_REQUEST_TIMES, 'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                        'cast_peak_ns', 'cast_peak_camera', 'cast_peak_bytes', 'hash_peak_ns', 'hash_peak_camera', 'hash_peak_bytes',
                        'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'hash_offset_ns',
                        'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted',
                        'launch_offset_ns', 'engine_done_offset_ns', 'readback_start_offset_ns',
                        'readback_ready_offset_ns', 'readback_submit_offset_ns', 'readback_submitted', 'readback_sync_offset_ns',
-                       'finished_offset_ns', 'returned_offset_ns', 'end_offset_ns')
+                       'finished_offset_ns', 'returned_offset_ns', 'audited_offset_ns', 'compared_offset_ns', 'end_offset_ns')
 
 
 def panel_sample(path=Path('/dev/shm/nexo-jetson/hud-status.json')):
@@ -1426,10 +1434,11 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     hash_start = launched = hashed = finished = last_io = None
     request_times = {}
     last_request = dispatched
+    copy_cpu = None
     partials = 0
 
     def checkpoint(key, processed=None):
-      nonlocal last_request, partials, copy_interval, cast_peak
+      nonlocal last_request, partials, copy_interval, cast_peak, copy_cpu
       stamp = tick()
       keys = _REQUEST_TIMES
       index = len(request_times)
@@ -1444,10 +1453,13 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           raise ValueError('Unexpected FE Jetlink request timing')
         # Reuse the two monotonic samples bracketing the actual block.
         # Setup before the first check is not camera conversion time.
-        if processed and key == 'send_copy_offset_ns' and stamp >= last_request:
-          # Separate the loopback copy from infer_begin setup and return.
-          # The receive cursor may still be unpublished at the second mark.
-          copy_interval = last_request - slot, stamp - slot
+        if key == 'send_copy_offset_ns':
+          # Measure this thread separately from time spent off CPU. The
+          # receive cursor may still be unpublished at the second mark.
+          if not processed:
+            copy_cpu = thread_time_ns()
+          elif stamp >= last_request:
+            copy_interval = last_request - slot, stamp - slot, thread_time_ns() - copy_cpu
         elif processed and stamp >= last_request:
           elapsed = stamp - last_request
           if cast_peak is None or elapsed > cast_peak[0]:
@@ -1651,14 +1663,21 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     if readbacks is not None:
       # A missing copy in one frame cannot be offset by two in another.
       _readback_delta(readbacks, before, count + 1)
+    audited = tick()
+    compare_cpu = thread_time_ns()
     expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
     record(result, 'outputs', actual, expected)
+    compare_cpu = thread_time_ns() - compare_cpu
+    compared = tick()
     # Bind the complete reference history once, inside the existing deadline.
     if count < history_size:
       digest.update(data)
     # A terminal check after the timestamp would give frame 9,001 a
-    # longer budget than its predecessors. Check interrupted runs below.
+    # longer budget than its predecessors. In continuous replay the final
+    # digest update and counter audit must not mask each other's clock.
+    before_terminal = compared
     if count + 1 == PACED_FRAMES and readbacks is not None:
+      before_terminal = tick()
       result['io_readbacks'] = _readback_delta(readbacks, before, count + 1)
     end = tick()
     count += 1
@@ -1667,10 +1686,15 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       result['max_gap_ns'] = max(result['max_gap_ns'], end - previous)
     previous = end
     if not (finished is not None and dispatched < end < deadline and (last_io is None or last_io <= finished)
-            and (hashed if launched is None else launched) < finished <= returned <= end):
+            and (hashed if launched is None else launched) < finished <= returned <= audited <= compared <= before_terminal <= end):
+      # A reversed final sample must not erase a deadline already reached.
+      record_work(max(last_io or 0, finished, returned, audited, compared, before_terminal) - slot, early)
       result.update(late=1, timing_failure_frame=count, early_setup_ns=early, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
-                    finished_offset_ns=finished - slot, returned_offset_ns=returned - slot, end_offset_ns=end - slot)
+                    finished_offset_ns=finished - slot, returned_offset_ns=returned - slot, audited_offset_ns=audited - slot,
+                    compared_offset_ns=compared - slot, compare_thread_ns=compare_cpu, end_offset_ns=end - slot)
+      if count == PACED_FRAMES and readbacks is not None:
+        result['terminal_offset_ns'] = before_terminal - slot
       result.update(request_times)
       if launched is not None:
         result['launch_offset_ns'] = launched - slot
@@ -1692,7 +1716,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       # Export only the failed frame. A later stage can cross the deadline
       # even if one camera consumed most of the available time earlier.
       if copy_interval is not None:
-        result['copy_begin_offset_ns'], result['copy_end_offset_ns'] = copy_interval
+        result['copy_begin_offset_ns'], result['copy_end_offset_ns'], result['copy_thread_ns'] = copy_interval
       for kind, peak in (('cast', cast_peak), ('hash', hash_peak)):
         if peak is not None:
           result[kind + '_peak_ns'], result[kind + '_peak_camera'], result[kind + '_peak_bytes'] = peak

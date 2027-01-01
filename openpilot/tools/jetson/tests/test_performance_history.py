@@ -341,3 +341,51 @@ def test_boot_drop_after_high_full_sample(monkeypatch, delay, write, case, found
     expected = reads[1:3] if case == 'initial_missing' else reads[:3]
     assert groups[:len(expected)] == expected
     assert reads[2] >= reads[1] + .5
+
+
+@pytest.mark.parametrize('delay,write,missing,found', [
+  (.25, .51, None, True), (.499, .26, None, True), (.25, .75, None, True), (.25, .751, None, False),
+  (.25, .51, 'first', True), (.25, .51, 'refresh', False), (.25, .51, 'next', False),
+])
+def test_partial_full_poll_keeps_independent_boot_observations(monkeypatch, delay, write, missing, found):
+  # A missing MemAvailable in the full poll must not hide a drop during
+  # publication, or count the independent passive observations toward admission.
+  now, reads, reports = [30.], [], []
+  monitor = history.PerformanceHistoryMonitor()
+  monitor.stop = SimpleNamespace(is_set=lambda: len(reports) >= 2, wait=lambda s: now.__setitem__(0, now[0]+s))
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: now[0], time=lambda: 1000.))
+  monkeypatch.setattr(manage, 'services', dict)
+  monkeypatch.setattr(manage, 'root_for', lambda _: None)
+  monkeypatch.setattr(history, 'service_counters', lambda: dict(hud_anon_kb=10 if not reports else 20))
+  monkeypatch.setattr(history, 'boot_processes', dict)
+
+  def full(*args, **kwargs):
+    now[0] += delay
+    memory = dict(memavailable_kb=6540*1024) if reports else dict(anonpages_kb=123)
+    return dict(performance=dict(sample_monotonic=now[0], memory=memory))
+
+  def passive(fields):
+    reads.append(now[0])
+    if len(reads) == {'first': 1, 'refresh': 2, 'next': 3}.get(missing):
+      return {}
+    return dict(MemAvailable_bytes=(6656 if not reports else 6541) << 20, AnonPages_bytes=400 << 20)
+
+  def publish(_, data):
+    reports.append(data)
+    now[0] += write
+
+  monkeypatch.setattr(manage, 'performance_sample', full)
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', passive)
+  monkeypatch.setattr(history, 'atomic_json', publish)
+  monitor.run()
+  first, last = reports[-1]['samples']
+  assert first['memavailable_kb'] is None and first['anonpages_kb'] == 123
+  assert last['memavailable_kb'] == 6540*1024
+  info = fe_check.history_summary(dict(ok=True, history=dict(reports[-1], fresh=True, available=True, age_s=.1)), .1)
+  assert info['valid'] == 1 and info['above'] == info['tail'] == info['longest'] == 0 and info['crossing'] is None
+  assert bool(info['boot_detail']) == found
+  if found:
+    start, end, high, low, charges = info['boot_detail']
+    assert (start, end) == (32 + delay, 32 + delay + max(.5, write))
+    assert (high, low) == (6656*1024, 6541*1024) and charges['HUD 전체 anon'] == (10, 20)
+    assert 'hud_anon_kb' not in first

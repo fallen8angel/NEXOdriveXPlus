@@ -345,6 +345,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
   ('engine_done_offset_ns', 1), ('readback_start_offset_ns', 1), ('readback_ready_offset_ns', 1),
   ('readback_submit_offset_ns', 1), ('readback_sync_offset_ns', 1), ('readback_submitted', 1),
   ('hash_start_offset_ns', 1), ('finished_offset_ns', 1), ('hash_offset_ns', 0), ('reset_offset_ns', 0), ('launch_offset_ns', 1), ('returned_offset_ns', 1),
+  ('copy_thread_ns', 0), ('compare_thread_ns', 0), ('terminal_offset_ns', 1), ('audited_offset_ns', 1), ('compared_offset_ns', 1),
   ('timing_failure_frame', 1), ('ready_offset_ns', -123), ('wait_offset_ns', -1), ('dispatch_offset_ns', 0), ('end_offset_ns', 1),
   ('max_gap_ns', None), ('max_gap_ns', True), ('max_gap_ns', 0), ('max_gap_ns', 100_000_000),
   ('max_gap_ns', 49_998_666), ('max_gap_ns', 62_000_000),
@@ -375,7 +376,9 @@ def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
                                       'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'request_thread_ns', 'hash_thread_ns',
                                       'engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns',
                                       'readback_submit_offset_ns', 'readback_sync_offset_ns', 'readback_submitted',
-                                      'hash_start_offset_ns', 'reset_offset_ns', 'launch_offset_ns', 'finished_offset_ns'])
+                                      'hash_start_offset_ns', 'reset_offset_ns', 'launch_offset_ns', 'finished_offset_ns',
+                                      'audited_offset_ns', 'compared_offset_ns', 'terminal_offset_ns', 'end_offset_ns',
+                                      'copy_thread_ns', 'compare_thread_ns'])
 def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, boundary):
   value = {'camera_hashed_bytes': 262144, 'readback_submitted': 2, 'reset_submitted': 0}.get(boundary, 50_000_000)
   fields = {'timing_failure_frame': 114, 'ready_offset_ns': -900, boundary: value}
@@ -394,6 +397,12 @@ def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, b
     assert ('상태 복사 후 송신 직전' in text) == (boundary == 'send_start_offset_ns')
     assert ('엔진 호출 직전' in text) == (boundary == 'launch_offset_ns')
     assert ('GPU 버퍼 초기화 직전' in text) == (boundary == 'reset_offset_ns')
+    assert ('역전송 횟수 확인 후' in text) == (boundary == 'audited_offset_ns')
+    assert ('출력 비교 후' in text) == (boundary == 'compared_offset_ns')
+    assert ('로컬 요청 복사 구간 현재 스레드 CPU' in text) == (boundary == 'copy_thread_ns')
+    assert ('출력 비교 구간 현재 스레드 CPU' in text) == (boundary == 'compare_thread_ns')
+    assert ('최종 횟수 재검사 직전' in text) == (boundary == 'terminal_offset_ns')
+    assert ('프레임 검사 종료' in text) == (boundary == 'end_offset_ns')
     if boundary == 'camera_hashed_bytes':
       assert '반영한 바이트 262144' in text
     elif boundary == 'reset_submitted':
