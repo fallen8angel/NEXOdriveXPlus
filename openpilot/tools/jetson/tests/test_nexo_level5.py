@@ -5671,11 +5671,17 @@ def test_panel20_guard_lost_during_render():
   assert events == ['write']
 
 
-@pytest.mark.parametrize('ack,receipt,earlier,expected', [
-  ([1, 1], False, False, 1), ([0, 1], False, False, 0),
-  ([1, 1], True, False, 0), ([1, 1], False, True, 1), ([None, None], False, False, 0)])
-def test_panel20_immediate_pair_and_deferred_ack(monkeypatch, ack, receipt, earlier, expected):
+@pytest.mark.parametrize('ack,receipt,earlier_ns,expected', [
+  ([1, 1], False, None, 1), ([0, 1], False, None, 0), ([1, 1], True, None, 0),
+  ([1, 1], False, 10_000_000, 1), ([None, None], False, None, 0),
+  ([1, 1], False, 250_000_000, 0), ([1, 1], False, 255_220_000, 0)])
+def test_panel20_immediate_pair_and_deferred_ack(monkeypatch, ack, receipt, earlier_ns, expected):
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  # No actual I/O here. Drive both clocks together so host preemption
+  # cannot turn the ordering check into an unplanned timeout.
+  now = [10_000_000_000]
+  clock = SimpleNamespace(monotonic=lambda: now[0]/1e9, perf_counter_ns=lambda: now[0])
+  monkeypatch.setattr(level5, 'time', clock)
   lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
   options = level5.PairedUSB.options('native_tuned', True, request=True, immediate=True)
   assert options['gap_ms'] == 0
@@ -5696,18 +5702,25 @@ def test_panel20_immediate_pair_and_deferred_ack(monkeypatch, ack, receipt, earl
     assert [when for when, _ in observations] == sorted(when for when, _ in observations)
     if receipt:
       tx.last_intake = seq
-    if earlier:
+    if earlier_ns is not None:
+      now[0] += earlier_ns
       tx.silence_copy(secret, Msg.INFER_REQ, seq, b'input', until)
+    now[0] = max(now[0], round(observations[0][0]*1e9))
     observations[0][1]()
     observations[0][1]()
     assert tx.rescue_count == expected
-    assert ('aux_start_ms' in tx.last_probe) == (expected == 1 and not earlier)
+    assert ('aux_start_ms' in tx.last_probe) == (expected == 1 and earlier_ns is None)
     return b'output'
   monkeypatch.setattr(level5, 'usb_send', send)
   monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=v) if v is not None else None for v in next(samples)])
   monkeypatch.setattr(level5, 'select', SimpleNamespace(select=lambda *_: pytest.fail('blocked before receiving')))
   monkeypatch.setattr(tx, 'paired_receive', receive)
-  assert level5.bounded_exchange(tx, bytes(32), 2, b'input', level5.time.perf_counter_ns())[1] == b'output'
+  if earlier_ns is not None and earlier_ns >= 250_000_000:
+    with pytest.raises(ValueError, match=r'frame 1 reply aborted .*limit 250 ms.*Expired before reserve write'):
+      level5.bounded_exchange(tx, bytes(32), 2, b'input', clock.perf_counter_ns())
+    assert tx.rescue_count == tx.silence_copies == 0
+  else:
+    assert level5.bounded_exchange(tx, bytes(32), 2, b'input', clock.perf_counter_ns())[1] == b'output'
   assert calls.count(lanes[2].sock) == expected
 
 
