@@ -657,3 +657,110 @@ def test_navi_codepoints_use_the_same_order_without_boxing(monkeypatch, fault):
   del codes
   assert len(points) == 11940
   assert hashlib.sha256(ffi.buffer(points)).hexdigest() == '9fd6886fce63f206a1600d923fe5ffaefaa2378822be07649bfe0f61b79d90ae'
+
+
+def _bitmap_raylib():
+  if sys.byteorder != 'little' or pytest.importorskip('raylib').__version__ != '5.5.0.4':
+    pytest.skip('The FE bitmap requires the pinned little-endian raylib build')
+  return pytest.importorskip('pyray')
+
+
+def _bitmap_points(ffi):
+  import hashlib
+  points = ffi.new('int[]', [cp for block in (range(32, 592), range(0x2000, 0x2070), range(0x20A9, 0x20AA),
+                                              range(0x3131, 0x3190), range(0xAC00, 0xD7A4)) for cp in block])
+  assert hashlib.sha256(ffi.buffer(points)).hexdigest() == '9fd6886fce63f206a1600d923fe5ffaefaa2378822be07649bfe0f61b79d90ae'
+  return points
+
+
+def glyph_fixture():
+  """Regenerate hud_glyphs.bin offline from the FE raylib loader, without a GL context."""
+  import hashlib
+  from pathlib import Path
+  import struct
+  import zlib
+  rl = _bitmap_raylib()
+  ffi, lib = rl.ffi, rl.rl
+  points = _bitmap_points(ffi)
+  font = ffi.new('Font *')
+  font.baseSize, font.glyphCount, font.glyphPadding = 32, len(points), 4
+  data = (Path(__file__).resolve().parents[3]/'selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf').read_bytes()
+  assert hashlib.sha256(data).hexdigest() == 'e1656b065f0249609b86139a30abba71f0a37edb2f0b325f6f7e9f5d35979de1'
+  font.glyphs = lib.LoadFontData(ffi.from_buffer('unsigned char[]', data), len(data), 32, points, len(points), 0)
+  assert font.glyphs
+  try:
+    assert atlas._packed_layout(font[0], rl)
+    fields = np.frombuffer(ffi.buffer(font.glyphs, len(points)*40), np.int32).reshape(-1, 10)
+    chunks = [zlib.compress(np.column_stack((fields[:, :4], fields[:, 6:])), 3)]
+
+    def collect(gl, texture, y, width, rows, alpha, check):
+      assert alpha.shape == (rows, width)
+      chunks.append(zlib.compress(alpha, 3))
+      return True
+
+    with pytest.MonkeyPatch.context() as patch:
+      patch.setattr(atlas, '_upload_strip', collect)
+      patch.setattr(atlas, '_replace', lambda gl, font, rl, height, upload: upload(None))
+      assert atlas._from_packed(None, font[0], rl, checksums=atlas._MaskBlocks(ffi), extra={}) is not None
+    return b''.join(struct.pack('<I', len(c))+c for c in chunks)
+  finally:
+    lib.UnloadFontData(font.glyphs, len(points))
+    lib.MemFree(font.recs)
+
+
+def test_bitmap_records_all_original_metrics_and_pixels():
+  rl = _bitmap_raylib()
+  bitmap = atlas._bitmap_source(rl.ffi)
+  assert bitmap is not None
+  # Different zlib versions need not emit identical compressed streams.
+  for actual, expected in zip(bitmap, atlas._bitmap_rows(memoryview(glyph_fixture())), strict=True):
+    assert np.array_equal(actual, expected)
+
+
+@pytest.mark.parametrize('fault', ['ok', 'order', 'rectangles'])
+def test_bitmap_restore_copies_values_only(fault):
+  rl = _bitmap_raylib()
+  ffi, lib = rl.ffi, rl.rl
+  font = ffi.new('Font *')
+  points = _bitmap_points(ffi)
+  font.glyphCount = len(points)
+  metrics = next(atlas._bitmap_source(ffi)).copy().view(np.int32).reshape(-1, 8)
+  if fault == 'order':
+    points[0] ^= 1
+  if fault == 'rectangles':
+    metrics[5, 4] ^= 1
+  try:
+    if fault != 'ok':
+      with pytest.raises(ValueError):
+        atlas._restore_metrics(font, rl, points, iter([metrics]))
+      return
+    atlas._restore_metrics(font, rl, points, iter([metrics]))
+    fields = np.frombuffer(ffi.buffer(font.glyphs, len(points)*40), np.int32).reshape(-1, 10)
+    assert np.array_equal(fields[:, :4], metrics[:, :4]) and np.array_equal(fields[:, 6:], metrics[:, 4:])
+    assert not fields[:, 4:6].any()
+  finally:
+    lib.MemFree(font.recs)
+    lib.MemFree(font.glyphs)
+
+
+@pytest.mark.parametrize('fault', ['absent', 'one_bit', 'partial', 'trailing', 'layout'])
+def test_unverified_bitmap_falls_back_to_original_loader(tmp_path, monkeypatch, fault):
+  ffi = _bitmap_raylib().ffi
+  if fault == 'layout':
+    assert atlas._bitmap_source(NS(sizeof=lambda name: 36)) is None
+    return
+  data = bytearray(atlas._BITMAP.read_bytes())
+  file = tmp_path/'bitmap'
+  if fault == 'one_bit':
+    data[-1] ^= 1
+  if fault == 'partial':
+    del data[-1]
+  if fault == 'trailing':
+    data.append(0)
+  if fault != 'absent':
+    file.write_bytes(data)
+  monkeypatch.setattr(atlas, '_BITMAP', file)
+  assert atlas._bitmap_source(ffi) is None
+  if fault in ('partial', 'trailing'):
+    with pytest.raises(ValueError):
+      list(atlas._bitmap_rows(memoryview(data)))

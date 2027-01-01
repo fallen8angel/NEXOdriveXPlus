@@ -773,6 +773,66 @@ def test_bulk_read_keeps_original_deadline_across_dispatch_and_fragments(monkeyp
   assert len(pending) == int(offset >= 0)
 
 
+@pytest.mark.parametrize('stage', ['zero_copy', 'bulk_read', 'second_read', 'reply'])
+@pytest.mark.parametrize('offset', [-12_500_000, -1, 0, 1])
+def test_host_rechecks_absolute_budget_before_libusb(monkeypatch, agnos_host, stage, offset):
+  ids = (0x04d8, 0x1234)
+  calls = simulate_bulk_claim(monkeypatch, agnos_host, ids)
+  usb = sys.modules['usb1']
+  usb.USBErrorTimeout, usb.USBError = TimeoutError, OSError
+  usb.create_binary_buffer = lambda buf: (buf, None)
+  clock = [0]
+  until = bench.OUTAGE_MS * 1_000_000
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(perf_counter_ns=lambda: clock[0]))
+  monkeypatch.setattr('openpilot.tools.jetson.transport.base.time', SimpleNamespace(monotonic=lambda: clock[0]*1e-9))
+  key, kind, packet = bytes(32), wire.Msg.INFER_REQ, bytes(16319)
+  body = bench.usb_tag(key+b'ffs-test', kind, 1, packet) + packet
+  pending = bytearray(wire.pack_header(kind, 1, len(body)) + body + b'\x00')
+  assert len(pending) == wire.GADGET_TX_ALIGN
+  transfers = []
+
+  def read(ep, n, timeout):
+    assert ep == 0x86
+    transfers.append(('read', timeout))
+    data = pending[:n]
+    del pending[:n]
+    return data
+
+  def transfer(ep, dest, n, timeout):
+    data = read(ep, n, timeout)
+    dest[:len(data)] = data
+    return len(data)
+
+  def write(ep, data, timeout):
+    assert ep == 7
+    transfers.append(('write', timeout))
+    return len(data)
+
+  with bench.bulk_host(ids) as stream:
+    stream.handle.bulkRead, stream.handle._bulkTransfer, stream.handle.bulkWrite = read, transfer, write
+    stream._zero_copy_reads = stage != 'bulk_read'
+    operation = {'reply': 'send', 'second_read': '_read_into'}.get(stage, 'recv')
+    original = getattr(stream, operation)
+
+    def delayed(*args, **kwargs):
+      # Pause when the message or its second read already has a relative timeout.
+      if stage != 'second_read' or transfers:
+        clock[0] = until + offset
+      return original(*args, **kwargs)
+
+    monkeypatch.setattr(stream, operation, delayed)
+    control = SimpleNamespace(send=lambda *a, **kw: None)
+    with nullcontext() if offset < 0 else pytest.raises(ValueError, match='Bulk deadline'):
+      bench.bulk_hello_host(control, key, stream)
+    early = {'reply': 2, 'second_read': 1}.get(stage, 0)
+    expected = [('read', bench.OUTAGE_MS)]*early
+    if offset < 0:
+      timeout = 12 if offset == -12_500_000 else 1
+      expected += [('read', timeout)]*(2-early) + [('write', timeout)]
+    assert transfers == expected
+  assert calls == [('claim', 3), ('release', 3), 'close']
+
+
 def test_short_write_fails_closed(monkeypatch):
   stream = bench.bulk_ffs(1, 2)
   def short_write(fd, bufs):
@@ -946,6 +1006,7 @@ def test_bulk_host_shared_budget_and_hud_guard(bulk_worker_source, fault):
 
   def receive(stream, secret, kind, seq, limit, *, timeout):
     nonlocal stop
+    assert stream.frame_until == now[0] + budget
     now[0] += 1
     if seq == 4:
       if fault == 'expired_receipt':

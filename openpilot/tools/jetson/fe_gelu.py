@@ -1166,7 +1166,8 @@ _REQUEST_TIMES = ('send_start_offset_ns', 'client_start_offset_ns', 'send_offset
                   'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
-                       'copy_begin_offset_ns', 'copy_end_offset_ns', 'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
+                       'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
+                       'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                        *_REQUEST_TIMES, 'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                        'cast_peak_ns', 'cast_peak_thread_ns', 'cast_peak_camera', 'cast_peak_bytes', 'hash_peak_ns', 'hash_peak_camera', 'hash_peak_bytes',
                        'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'hash_offset_ns',
@@ -1341,6 +1342,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   digest = hashlib.sha256()
   result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_work_ns=0, max_gap_ns=0)
   previous = wait_offset = copy_interval = cast_peak = hash_peak = None
+  copy_marks = {}
   wait_until = _slot_waiter(clock, sleep)
   panel = []
   count = 0
@@ -1384,12 +1386,14 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     elif plane_bytes > _CAST_INDICES:
       # The aligned FE planes use two source bytes per paired LUT index.
       casts = (*range(0, plane_bytes, 2 * _CAST_INDICES), plane_bytes)
-    boundaries = {'send_offset_ns': (0, P.HEADER_SIZE + spec.infer_req_nbytes),
+    body = P.HEADER_SIZE + P.INFER_REQ_SIZE
+    boundaries = {'send_offset_ns': (0, body, body + spec.warped_nbytes, P.HEADER_SIZE + spec.infer_req_nbytes),
                   'img_queue_offset_ns': casts, 'big_img_queue_offset_ns': casts}
 
   def step(feeds, wanted, data, *, stimulus=None):
     nonlocal previous, count, requests, resets, wait_offset, copy_interval, cast_peak, hash_peak
     wait_offset = copy_interval = cast_peak = hash_peak = None
+    copy_marks.clear()
     # One bounded status read per second in the worker, counted against the
     # same budget as queue preparation. The safety supervisor never waits for it.
     observed = None
@@ -1436,11 +1440,11 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     hash_start = launched = hashed = finished = last_io = None
     request_times = {}
     last_request = dispatched
-    copy_cpu = cast_cpu = None
+    copy_started = cast_cpu = None
     partials = 0
 
     def checkpoint(key, processed=None):
-      nonlocal last_request, partials, copy_interval, cast_peak, copy_cpu, cast_cpu
+      nonlocal last_request, partials, copy_interval, cast_peak, copy_started, cast_cpu
       stamp = tick()
       keys = _REQUEST_TIMES
       index = len(request_times)
@@ -1457,11 +1461,16 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         # Setup before the first check is not camera conversion time.
         if key == 'send_copy_offset_ns':
           # Measure this thread separately from time spent off CPU. The
-          # receive cursor may still be unpublished at the second mark.
+          # receive cursor is still unpublished at the final mark.
           if not processed:
-            copy_cpu = thread_time_ns()
+            copy_started = stamp, thread_time_ns()
+          elif processed == required[1]:
+            copy_marks['copy_image_offset_ns'] = stamp - slot
+          elif processed == required[2]:
+            copy_marks['copy_state_offset_ns'] = stamp - slot
           elif stamp >= last_request:
-            copy_interval = last_request - slot, stamp - slot, thread_time_ns() - copy_cpu
+            began, cpu = copy_started
+            copy_interval = began - slot, stamp - slot, thread_time_ns() - cpu
         else:
           # Pair CPU with the longest elapsed block, not the busiest
           # block or the full queue. Each camera starts at byte zero.
@@ -1728,6 +1737,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         result['wait_offset_ns'] = wait_offset
       # Export only the failed frame. A later stage can cross the deadline
       # even if one camera consumed most of the available time earlier.
+      result.update(copy_marks)
       if copy_interval is not None:
         result['copy_begin_offset_ns'], result['copy_end_offset_ns'], result['copy_thread_ns'] = copy_interval
       for kind, peak in (('cast', cast_peak), ('hash', hash_peak)):

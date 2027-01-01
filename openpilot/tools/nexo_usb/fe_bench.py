@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '4a25cd5e62c7dac906ef8098ca25ac26efb606e6facb963c49b39c887f08f97c'
+PAYLOAD_SHA = '030a4f7515ceee55130c038796aad3a187940be7ef0c993ea1ebec652ec6df8c'
 
 
 class Stop(RuntimeError):
@@ -703,7 +703,8 @@ def validate_paced(reply, *, paced=True):
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
-                                     'copy_begin_offset_ns', 'copy_end_offset_ns', 'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
+                                     'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
+                                     'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                                      'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                                      'send_start_offset_ns', 'client_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns',
                                      'input_checked_offset_ns',
@@ -937,7 +938,8 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
           for key, title in (('ready_offset_ns', '입력 준비 후'), ('wait_offset_ns', '대기 직전 재확인'),
                              ('dispatch_offset_ns', '요청 시작'), ('send_start_offset_ns', '상태 복사 후 송신 직전'),
                              ('client_start_offset_ns', '입력 이력 확인 후 Jetlink 호출 직전'),
-                             ('copy_begin_offset_ns', '로컬 수신 버퍼 복사 직전'), ('copy_end_offset_ns', '로컬 수신 버퍼 복사 직후'),
+                             ('copy_begin_offset_ns', '로컬 수신 버퍼 복사 직전'), ('copy_image_offset_ns', '카메라 바이트 복사 직전'),
+                             ('copy_state_offset_ns', 'FP32 상태 복사 직전'), ('copy_end_offset_ns', '로컬 수신 버퍼 복사 직후'),
                              ('send_copy_offset_ns', '로컬 요청 복사 중'), ('send_offset_ns', '로컬 요청 송신 후'),
                              ('request_header_offset_ns', '로컬 요청 헤더 확인 후'), ('input_checked_offset_ns', '입력 바이트 대조 후'),
                              ('queue_start_offset_ns', '요청 대조 후 큐 처리 전'),

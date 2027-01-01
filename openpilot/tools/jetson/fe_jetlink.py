@@ -46,6 +46,11 @@ class _Loop(StreamTransport):
       end = offset + buf.nbytes
       if end > dest.nbytes:
         raise LinkError('Unexpected FE Jetlink message size')
+      # Jetlink v2 supplies two headers, warped camera bytes, then
+      # packed FP32 state. Check after obtaining each body view: even
+      # fetching the next view can be delayed beyond the slot.
+      if checkpoint is not None and offset >= P.HEADER_SIZE + P.INFER_REQ_SIZE:
+        checkpoint('send_copy_offset_ns', offset)
       dest[offset:end] = buf
       offset = end
     if checkpoint is not None:

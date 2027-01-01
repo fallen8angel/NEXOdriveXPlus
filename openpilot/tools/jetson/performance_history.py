@@ -178,6 +178,15 @@ def _panel_delta(previous, current):
   if (not 0 < current['jetson_mono_s'] - previous['jetson_mono_s'] <= 7.5
       or previous.get('renderer_pid') != current.get('renderer_pid')):
     return None
+  # The boot observer can distinguish two renderers with a reused PID.
+  # Require complete, consistent identities if either sample has that data.
+  if any('hud_renderer_pid' in r or 'hud_renderer_ticks' in r for r in (previous, current)):
+    for row in (previous, current):
+      pid, ticks = row.get('hud_renderer_pid'), row.get('hud_renderer_ticks')
+      if (type(pid) is not int or not 1 < pid <= 4194304 or type(ticks) is not int or not 0 < ticks <= 16 << 20
+          or pid != previous.get('hud_renderer_pid') or ticks != previous.get('hud_renderer_ticks')
+          or ('renderer_pid' in row and row['renderer_pid'] != pid)):
+        return None
   delta = current['panel_gap_count'] - previous['panel_gap_count']
   return delta if delta >= 0 else None
 
@@ -212,9 +221,13 @@ def compact(sample, previous=None, *, unix_now=None):
     **_renderer_fields(p),
     'engine_state': (p.get('engine') or {}).get('state'),
   }
+  _record_panel_delta(previous, row)
+  return row
+
+
+def _record_panel_delta(previous, row):
   delta = _panel_delta(previous, row)
   row.update(panel_gap_delta=delta, hud_gap_observed_in_interval=None if delta is None else delta > 0)
-  return row
 
 
 def correlate(samples):
@@ -274,7 +287,7 @@ class PerformanceHistoryMonitor:
       try:
         units = manage.services()
         sample = manage.performance_sample(units, manage.root_for(units), interval=.25)
-        item = compact(sample, samples[-1] if samples else None)
+        item = compact(sample)
       except Exception:
         # Keep an explicit break even if a delayed poll and the next
         # success happen to be within the reader's continuity bound.
@@ -320,6 +333,8 @@ class PerformanceHistoryMonitor:
               item.update(_service_fields(sample['performance']))
         except Exception:
           pass  # Missing service charges do not invalidate the RAM observation.
+        # Boot identities are only available after the optional process read.
+        _record_panel_delta(samples[-1] if samples else None, item)
         samples = (samples + [item])[-MAX_SAMPLES:]
         try:
           atomic_json(HISTORY, {'schema_version': 1, 'read_only': True,

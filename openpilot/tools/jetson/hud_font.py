@@ -244,14 +244,20 @@ def _glyph_rectangles(font, ffi, grayscale):
   if (w.min() < 0 or w.max() > MAX_GLYPH_WIDTH or h.min() < 0 or h.max() > GLYPH_ROWS
       or np.any((w != 0) & (h != 0) & ((data == 0) | (fmt != grayscale)))):
     return None
+  return _row_layout(fields[:, :2])
+
+
+def _row_layout(sizes):
+  import numpy as np
+  w = sizes[:, 0]
   # x starts at 4. Wrap before the glyph whose padded right edge reaches WIDTH.
-  edges = np.empty(font.glyphCount + 1, np.int32)
+  edges = np.empty(len(w) + 1, np.int32)
   edges[0] = 0
   np.cumsum(w + 8, out=edges[1:])
-  rects = np.empty((font.glyphCount, 4), np.float32)
-  rects[:, 2:] = fields[:, :2]
+  rects = np.empty((len(w), 4), np.float32)
+  rects[:, 2:] = sizes
   start, y = 0, 4
-  while start < font.glyphCount:
+  while start < len(w):
     origin = int(edges[start]) - 4
     end = int(edges.searchsorted(origin + WIDTH)) - 1
     if end <= start:
@@ -266,10 +272,15 @@ def _packed_layout(font, rl):
   """Require the pinned raylib 5.5 rectangle layout before streaming pixels."""
   if (font.glyphCount, font.baseSize, font.glyphPadding, WIDTH, HEIGHT) != (11940, 32, 4, 8192, 4096):
     return False
-  ffi, lib = rl.ffi, rl.rl
+  ffi = rl.ffi
   rects = _glyph_rectangles(font, ffi, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
   if rects is None:
     return False
+  return _install_rects(font, rl, rects)
+
+
+def _install_rects(font, rl, rects):
+  ffi, lib = rl.ffi, rl.rl
   if hashlib.sha256(rects).hexdigest() != 'ee6f3e533c1937e75237e3e43ae0169d6c2a5ac8f1c2f5c974d9d4ddf6c84d0b':
     return False
   # UnloadFont owns this rectangle block.
@@ -554,7 +565,66 @@ def defer_hangul(module, rl):
   cls._create_stroked_text_texture, cls._world_label_texture = stroked, world
 
 
-def _from_packed(gl, font, rl, *, checksums=None, extra=None):
+# Fixed bitmap data, generated with the existing FE loader. Never restore
+# pointers, GL objects or process state. See tests/test_hud_font.py.
+_BITMAP = Path(__file__).with_name('hud_glyphs.bin')
+_BITMAP_SHA = 'a0154ce66dc778ccd9bb12b65bed15c645f52d3327c24d6a720375819d1fa708'
+
+
+def _bitmap_source(ffi):
+  import sys
+  if (sys.byteorder != 'little' or ffi.sizeof('GlyphInfo') != 40 or ffi.sizeof('void *') != 8
+      or tuple(ffi.offsetof('GlyphInfo', k) for k in ('value', 'offsetX', 'offsetY', 'advanceX', 'image')) != (0, 4, 8, 12, 16)
+      or tuple(ffi.offsetof('Image', k) for k in ('data', 'width', 'height', 'mipmaps', 'format')) != (0, 8, 12, 16, 20)
+      or ffi.sizeof('Rectangle') != 16 or tuple(ffi.offsetof('Rectangle', k) for k in ('x', 'y', 'width', 'height')) != (0, 4, 8, 12)):
+    return None
+  try:
+    with _BITMAP.open('rb') as stream:
+      data = stream.read(2636521)
+  except OSError:
+    return None
+  if hashlib.sha256(data).hexdigest() == _BITMAP_SHA:
+    return _bitmap_rows(memoryview(data))
+  return None
+
+
+def _bitmap_rows(data):
+  import numpy as np
+  for n in (11940*32, 4*WIDTH, *(min(GLYPH_ROWS, HEIGHT//2-y)*WIDTH for y in range(4, HEIGHT//2, GLYPH_ROWS))):
+    size = int.from_bytes(data[:4], 'little')
+    decoder = zlib.decompressobj()
+    decoded = decoder.decompress(data[4:4+size], n+1)
+    if not decoder.eof or decoder.unused_data or len(decoded) != n or size+4 > len(data):
+      raise ValueError('Incomplete FE bitmap strip')
+    data = data[4+size:]
+    yield np.frombuffer(decoded, np.uint8)
+  if data:
+    raise ValueError('Trailing FE bitmap data')
+
+
+def _restore_metrics(font, rl, points, bitmap):
+  import numpy as np
+  ffi, lib = rl.ffi, rl.rl
+  metrics = next(bitmap).view(np.int32).reshape(-1, 8)
+  if (len(metrics) != font.glyphCount or not np.array_equal(metrics[:, 0], np.frombuffer(ffi.buffer(points), np.int32))
+      or metrics[:, 4:6].min() < 0 or metrics[:, 4].max() > MAX_GLYPH_WIDTH or metrics[:, 5].max() > GLYPH_ROWS):
+    raise ValueError('Unexpected FE glyph metrics')
+  rects = _row_layout(metrics[:, 4:6])
+  # Initialize every data pointer to NULL before raylib takes ownership.
+  block = np.zeros((font.glyphCount, 10), np.int32)
+  block[:, :4], block[:, 6:] = metrics[:, :4], metrics[:, 4:]
+  src = ffi.from_buffer(block)
+  raw = lib.MemAlloc(len(src))
+  if not raw:
+    raise MemoryError
+  ffi.memmove(raw, src, len(src))
+  font.glyphs = ffi.cast('GlyphInfo *', raw)
+  if rects is None or not _install_rects(font, rl, rects):
+    raise ValueError('Unexpected FE bitmap rectangles')
+  return rects[:, 1].searchsorted
+
+
+def _from_packed(gl, font, rl, *, checksums=None, extra=None, bitmap=None, row_end=None):
   """Stream and verify the full GPU atlas, discarding redundant CPU masks where supported."""
   import numpy as np
   if _storage_height(font, rl.ffi) != HEIGHT//2:
@@ -566,8 +636,9 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
   crop_width = MAX_GLYPH_WIDTH if extra is not None else WIDTH
   strip = np.empty((GLYPH_ROWS, crop_width, 2), np.uint8)
   strip[:, :, 0] = 255
-  alpha = np.empty((GLYPH_ROWS, WIDTH), np.uint8)
-  check = bytearray(alpha.nbytes)
+  if bitmap is None:
+    scratch = np.empty((GLYPH_ROWS, WIDTH), np.uint8)
+  check = bytearray(GLYPH_ROWS*WIDTH)
   atlas = ffi.new('Image *', [ffi.from_buffer(strip), crop_width, GLYPH_ROWS, 1, fmt])
   old = ffi.new('Image *')
   copy_rect = ffi.new('Rectangle *')
@@ -581,9 +652,19 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
     # original 3x3 white corner tile under the GL_REPEAT boundary.
     for y in (0, *range(4, HEIGHT//2, GLYPH_ROWS)):
       rows = 4 if y == 0 else min(GLYPH_ROWS, HEIGHT//2 - y)
-      alpha.fill(0)
       first = i
-      while i < font.glyphCount and font.recs[i].y == y:
+      if bitmap is None:
+        alpha = scratch
+        alpha.fill(0)
+      else:
+        alpha = next(bitmap).reshape(rows, WIDTH)
+        i = row_end(y, side='right').item()
+        for j in range(first, min(i, HANGUL_START)):
+          glyph, rect = font.glyphs[j], font.recs[j]
+          x, w, h = int(rect.x), glyph.image.width, glyph.image.height
+          if w*h and j and glyph.value != ord('?'):
+            extra[glyph.value] = (j, hashlib.sha256(alpha[:h, x:x+w].copy()).digest())
+      while bitmap is None and i < font.glyphCount and font.recs[i].y == y:
         rect = font.recs[i]
         glyph = font.glyphs[i]
         w, h = glyph.image.width, glyph.image.height
@@ -631,7 +712,7 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
         glyph.image = lib.ImageFromImage(atlas[0], rect)
         if (glyph.image.width, glyph.image.height, glyph.image.format) != (w, h, fmt) or (w*h and not glyph.image.data):
           return False
-      if y + rows == HEIGHT//2:
+      if bitmap is None and y + rows == HEIGHT//2:
         alpha[rows-3:rows, -3:] = 255
       if isinstance(checksums, _MaskBlocks) and i > max(first, HANGUL_START):
         if rows != GLYPH_ROWS:
@@ -641,7 +722,7 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None):
       if not _upload_strip(gl, texture, y, WIDTH, rows, alpha[:rows], check):
         return False
       elapsed += time.monotonic() - started
-    return i == font.glyphCount
+    return i == font.glyphCount and (bitmap is None or next(bitmap, None) is None)
 
   if _replace(gl, font, rl, HEIGHT//2, upload=upload):
     return elapsed*1000
@@ -719,8 +800,22 @@ def direct(renderer, rl, size):
   candidate = next((p for p in renderer._font_candidates() if p.exists()), None)
   if candidate is None or candidate.stat().st_size != 11409572:
     return None
-  ttf = candidate.read_bytes()
-  if hashlib.sha256(ttf).hexdigest() != 'e1656b065f0249609b86139a30abba71f0a37edb2f0b325f6f7e9f5d35979de1':
+  masks = all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
+              for name in ('_create_stroked_text_texture', '_world_label_texture'))
+  grouped = masks and os.environ.get('NEXO_PANEL_OWNER') == '1' and os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') in (None, '1')
+  bitmap = _bitmap_source(ffi) if grouped else None
+  ttf = None
+  if bitmap is None:
+    ttf = candidate.read_bytes()
+    digest = hashlib.sha256(ttf)
+  else:
+    digest = hashlib.sha256()
+    with candidate.open('rb') as stream:
+      for _ in range(11409572//65536 + 1):
+        digest.update(stream.read(65536))
+      if stream.read(1):
+        return None
+  if digest.hexdigest() != 'e1656b065f0249609b86139a30abba71f0a37edb2f0b325f6f7e9f5d35979de1':
     return None
   codes = _atlas_points(renderer, rl)
   points = ffi.new('int[]', codes) if isinstance(codes, (tuple, list)) else ffi.from_buffer('int[]', codes)
@@ -732,13 +827,17 @@ def direct(renderer, rl, size):
   recs = ffi.addressof(font[0], 'recs')
   transferred = False
   try:
-    rl.set_trace_log_level(rl.TraceLogLevel.LOG_ERROR)
-    try:
-      font.glyphs = lib.LoadFontData(ffi.from_buffer('unsigned char[]', ttf), len(ttf), size, points, len(points), 0)
-    finally:
-      rl.set_trace_log_level(rl.TraceLogLevel.LOG_WARNING)
-    if not font.glyphs:
-      return None
+    row_end = None
+    if bitmap is not None:
+      row_end = _restore_metrics(font, rl, points, bitmap)
+    else:
+      rl.set_trace_log_level(rl.TraceLogLevel.LOG_ERROR)
+      try:
+        font.glyphs = lib.LoadFontData(ffi.from_buffer('unsigned char[]', ttf), len(ttf), size, points, len(points), 0)
+      finally:
+        rl.set_trace_log_level(rl.TraceLogLevel.LOG_WARNING)
+      if not font.glyphs:
+        return None
     del ttf
     try:
       from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
@@ -746,20 +845,17 @@ def direct(renderer, rl, size):
     except (ImportError, AttributeError, OSError, RuntimeError, ValueError):
       pass
     checksums = None
-    if not _packed_layout(font[0], rl):
+    if bitmap is None and not _packed_layout(font[0], rl):
       atlas = lib.GenImageFontAtlas(font.glyphs, recs, len(points), size, 4, 0)
       try:
         elapsed = _from_image(gl, font[0], rl, atlas)
       finally:
         lib.UnloadImage(atlas)
     else:
-      masks = all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
-                  for name in ('_create_stroked_text_texture', '_world_label_texture'))
       if masks:
-        grouped = os.environ.get('NEXO_PANEL_OWNER') == '1' and os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') in (None, '1')
         checksums = _MaskBlocks(ffi) if grouped else bytearray()
       extra = {} if masks else None
-      elapsed = _from_packed(gl, font[0], rl, checksums=checksums, extra=extra)
+      elapsed = _from_packed(gl, font[0], rl, checksums=checksums, extra=extra, bitmap=bitmap, row_end=row_end)
     if elapsed is None:
       return None
     result = font[0], elapsed

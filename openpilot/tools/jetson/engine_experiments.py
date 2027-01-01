@@ -971,9 +971,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       row['reference_status'] = 'original_cpu_replay_compared'
       if not fe_gelu.accepted(gpu, require_timing=True):
         raise ValueError('FE GPU replay differs from original CPU or missed the 50 ms call budget')
-      if trial.get('paced') == 'continuous':
+      # The plan was last checked before the short replay. Its validation
+      # can consume reserve too. Recheck both before either long replay.
+      check_saved_plan()
+      if trial.get('paced'):
         row['state'] = 'fe_paced'
         stamps['paced'] = time.monotonic_ns()
+        check_synthetic_room('paced')
+      if trial.get('paced') == 'continuous':
         _fe_paced_clock(row)
         try:
           row['paced'] = fe_history.replay(fe_reference, replay, row)
@@ -984,8 +989,6 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         if not fe_gelu.continuous_module().continuous_passed(row['paced'], fe_history.receipt, row['plan_sha256']):
           raise ValueError('FE continuous Jetlink replay failed')
       elif trial.get('paced') is True:
-        row['state'] = 'fe_paced'
-        stamps['paced'] = time.monotonic_ns()
         row['paced'] = fe_gelu.paced_replay(fe_reference, replay, plan_sha256=row['plan_sha256'], observe=fe_gelu.panel_sample,
                                            jetlink=True, clock=_fe_paced_clock(row))
         _inference_boundary(row, 'paced')
@@ -1038,6 +1041,10 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         verify_buffers = verify_pinned = replay = None
         engine.close()
         verify_cleanup(engine)
+        # Do not certify a replay against a replaced or non-private plan,
+        # even if it changed while draining CUDA. Keep stat off the frame path.
+        if summary is not None and 'gpu_replay' in row:
+          check_saved_plan()
       except Exception as error:
         row.update(state='failed', cleanup_error=str(error)[:600])
     if summary is not None:

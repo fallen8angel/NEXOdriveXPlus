@@ -953,7 +953,7 @@ def test_fingerprinted_cpu_history_cannot_be_changed_during_call(small_spec, sta
 
 
 @pytest.mark.parametrize('fault', ['none', 'send', 'parse', 'reverse', 'queue', 'skip_send', 'duplicate_send', 'duplicate_queue', 'queue45',
-                                   'skip_copy_start', 'skip_copy_end', 'extra_copy', 'replace_copy',
+                                   'skip_copy_start', 'skip_copy_image', 'skip_copy_state', 'skip_copy_end', 'extra_copy', 'replace_copy',
                                    'header46', 'bytes46', 'rewind', 'skip_header', 'duplicate_bytes'])
 def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   from jetlink.queues import PolicyQueues
@@ -1027,8 +1027,8 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   def play():
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
 
-  if fault in ('skip_send', 'duplicate_send', 'duplicate_queue', 'skip_copy_start', 'skip_copy_end', 'extra_copy', 'replace_copy',
-               'skip_header', 'duplicate_bytes'):
+  if fault in ('skip_send', 'duplicate_send', 'duplicate_queue', 'skip_copy_start', 'skip_copy_image', 'skip_copy_state', 'skip_copy_end',
+               'extra_copy', 'replace_copy', 'skip_header', 'duplicate_bytes'):
     original = fe_jetlink.Replay.exchange
     def altered(link, *args):
       checkpoint = link.request_checkpoint
@@ -1041,7 +1041,7 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
             return
           if (fault == 'extra_copy' and copies == 1) or (fault == 'replace_copy' and copies == 2):
             checkpoint(key, *progress)
-          if copies == {'skip_copy_start': 1, 'skip_copy_end': 2}.get(fault):
+          if copies == {'skip_copy_start': 1, 'skip_copy_image': 2, 'skip_copy_state': 3, 'skip_copy_end': 4}.get(fault):
             return
         if (fault, key) in (('skip_send', 'send_offset_ns'), ('skip_header', 'request_header_offset_ns')):
           return
@@ -2224,3 +2224,66 @@ def test_replay_checks_decoded_fp32_before_rounding(small_spec, monkeypatch, fau
   with pytest.raises(fe_jetlink.LinkError, match='response'):
     bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=frames * fe.PERIOD_NS)
   assert calls == damaged
+
+
+@pytest.mark.parametrize('part', [2, 3], ids=['image', 'state'])
+@pytest.mark.parametrize('delay', [50_000_000, 50_000_001, -1, 49_999_998])
+def test_frame_46_stops_before_copying_an_expired_body(small_spec, monkeypatch, part, delay):
+  """Inject descheduling between the two protocol headers, cameras and FP32 state."""
+  from openpilot.tools.jetson import engine_experiments, fe_jetlink
+
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 46)
+  saved = bench._capture(small_spec, 46, _zero)
+  now = calls = 0
+  write = fe_jetlink._Loop._write
+  paused = []
+
+  def pause(stream, parts):
+    if calls != 45 or paused or stream.request_checkpoint is None:
+      return write(stream, parts)
+
+    def delayed_body():
+      nonlocal now
+      for i, data in enumerate(parts):
+        if i == part:
+          offset = sum(p.nbytes for p in parts[:i])
+          view = stream.rx.view[offset:offset + data.nbytes]
+          marker = bytes(b ^ 255 for b in data)
+          view[:] = marker
+          paused.append((stream, view, marker))
+          now += delay
+        yield data
+        if i == part and delay < 0:
+          now -= delay  # A later check alone cannot see this clock reversal.
+
+    return write(stream, delayed_body())
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal now, calls
+    simulate_reset(before_launch, feeds)
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    calls += 1
+    now += 1
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe_jetlink._Loop, '_write', pause)
+  result = bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
+  stream, view, marker = paused[0]
+  assert stream.rx.available == 0
+  if delay == 49_999_998:
+    assert calls == 46 and result['continuous_checks_passed'] and result['max_work_ns'] == 49_999_999
+    return
+  assert calls == result['jetlink_frames'] == result['io_readbacks'] == 45
+  assert view == marker
+  assert result['timing_failure_frame'] == 46 and result['late'] == 1
+  assert result['copy_image_offset_ns'] == (delay if part == 2 else 0)
+  assert result.get('copy_state_offset_ns') == (delay if part == 3 else None)
+  assert 'copy_end_offset_ns' not in result and 'send_offset_ns' not in result and 'queue_start_offset_ns' not in result

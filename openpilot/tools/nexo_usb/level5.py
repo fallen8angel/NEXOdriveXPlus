@@ -7058,6 +7058,18 @@ def bulk_host(ids):
   from socket import if_nametoindex
   from openpilot.selfdrive.modeld.jetlink import protocol as wire
   from openpilot.tools.jetson.transport.usbbulk import UsbBulkTransport
+
+  class TimedBulk(UsbBulkTransport):
+    frame_until = None
+
+    def _ms(self, timeout):
+      # Jetlink starts each relative timeout after dispatch. Recheck the
+      # original deadline at every libusb call, including fragmented I/O.
+      if self.frame_until is not None:
+        left = bulk_remaining(self.frame_until)
+        timeout = left if timeout is None else min(left, timeout)
+      return super()._ms(timeout)
+
   iface = usb_interface()
   index = if_nametoindex(iface)
   net = Path('/sys/class/net') / iface / 'device'
@@ -7092,7 +7104,7 @@ def bulk_host(ids):
                   'USB changed during AI claim')
           require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed during AI claim')
         check_claim()
-        link = UsbBulkTransport(handle, timeout_ms=OUTAGE_MS, interface=interface, ep_in=ep_in, ep_out=ep_out)
+        link = TimedBulk(handle, timeout_ms=OUTAGE_MS, interface=interface, ep_in=ep_in, ep_out=ep_out)
         link.wire_protocol = wire
         yield link
         # Release hides a lost usbfs binding, so also sample while still claimed.
@@ -7352,7 +7364,7 @@ def bulk_hello_host(control, secret, stream):
   """Claim only the co-resident AI interface. No seed or inference on this domain."""
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   usb_send(control, secret, Msg.HELLO_RESP, 0, b'ffs1'+bytes([stream.interface]))
-  until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+  until = stream.frame_until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
   domain = secret+b'ffs-test'
   packet = usb_receive(stream, domain, Msg.INFER_REQ, 1, 16319, timeout=bulk_remaining(until))
   require(len(packet) == 16319, 'Short bulk challenge')
@@ -7409,7 +7421,7 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
   for i in range(-PANEL_WARMUPS, count+1):
     panel.check()
     seq = i + PANEL_WARMUPS + 1
-    until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+    until = stream.frame_until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
     raw = usb_receive(stream, secret, Msg.INFER_REQ, seq, RAW_SIZE, timeout=bulk_remaining(until))
     bulk_remaining(until)
     arrived = time.perf_counter_ns()
@@ -7451,7 +7463,7 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
       panel.check()
       if i % 5 == 0:
         hud.observe()
-  until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+  until = stream.frame_until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
   require(usb_receive(stream, secret, Msg.INFER_REQ, seq+1, 32, timeout=bulk_remaining(until)) == results.digest(),
           'Unconfirmed bulk result stream')
   bulk_reply(stream, secret, seq+1, images.digest(), until, panel)

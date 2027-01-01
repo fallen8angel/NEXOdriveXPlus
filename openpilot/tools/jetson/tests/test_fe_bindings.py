@@ -55,6 +55,9 @@ def fe_engine():
   'timeout_source_before', 'timeout_source_after',
   *(f'hash_{stage}_{edge}_{fault}' for stage in ('build', 'postload') for edge in ('before', 'after') for fault in ('low', 'missing')),
   *(f'plan_{stage}_{op}' for stage in ('saved', 'map', 'loaded', 'final') for op in ('linked', 'replaced')),
+  *(f'{mode}_plan_{issue}' for mode in ('repeat', 'continuous')
+    for issue in ('unchanged', 'budget_low', 'budget_missing',
+                  *(f'{stage}_{op}' for stage in ('short', 'paced', 'close') for op in ('linked', 'replaced', 'lost', 'truncated')))),
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
   'repeat_byte_warmup', 'repeat_byte_sample', 'repeat_byte_final',
   'repeat_ptr', 'repeat_stream', 'repeat_registration', 'repeat_context',
@@ -129,7 +132,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   readback_fault = action.partition('_readback_')[2] if action.startswith(('timeout_readback_', 'transient_readback_')) else ''
   stop_at = {'raw': 1, 'graph': 2, 'first': 2, 'sample': 6, 'final': 7, 'replay': 8, 'control': 9, 'repeat': 10}.get(reset_fault or readback_fault)
   replay_fault = (reset_fault or readback_fault) in ('replay', 'control', 'repeat')
-  source_fault = fault.startswith(('source_', 'timeout_source_'))
+  mode, late_plan, issue = fault.partition('_plan_')
+  if late_plan:
+    fault = 'plan_' + issue
+  source_fault = fault.startswith(('source_', 'timeout_source_')) or late_plan
   source_hash = []
   submitted = []
   resets = launches = 0
@@ -343,6 +349,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
 
   def close():
     calls.append('close')
+    if late_plan:
+      disturb_plan('close', tmp_path/'stage'/'experiment.plan')
     guards_at_close.extend(ref() is not None for ref in guard_refs)
 
   monkeypatch.setattr(fe_gelu, 'binding_guard', tracked_guard)
@@ -399,6 +407,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       if fault == f'{label}_missing':
         return ''
       return sample.replace('2097152', str(needed - int(fault == f'{label}_low')))
+    if calls[-1:] == ['accepted'] and fault.startswith('plan_budget_'):
+      return '' if fault.endswith('missing') else sample.replace('2097152', '2097151')
     if phase[-1] == 'postload' and not calls and not items['img'].host.any():
       # Before the first upload. The output staging buffers already exist.
       if fault == 'feed_unknown':
@@ -450,6 +460,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       other = path.with_suffix('.new')
       other.write_bytes(path.read_bytes())
       other.replace(path)
+    elif fault == f'plan_{stage}_lost':
+      path.unlink()
+    elif fault == f'plan_{stage}_truncated':
+      path.write_bytes(b's')
 
   def build(source, path, **kwargs):
     for stage, fraction in (('patch', 1.), ('parse', 0.), ('parse', 1.), ('build', 1.), ('fe_plan', 1.)):
@@ -565,8 +579,49 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       raise RuntimeError('continued past unsafe FE replay')
 
     monkeypatch.setattr(fe_gelu, 'compare', compare)
+  fe_history = None
+  if late_plan:
+    # Exercise the worker boundaries without pretending to time 9,001 synthetic calls.
+    trial.update(paced=True, fe_deadline_ns=experiments.time.monotonic_ns() + 960 * 10**9)
+    def short(*args, **kwargs):
+      disturb_plan('short', tmp_path/'stage'/'experiment.plan')
+      return {'reference': {}, 'reference_outputs_sha256': 'a'*64}
+    def accepted(report, *, require_timing):
+      assert require_timing
+      calls.append('accepted')
+      return True
+    def paced(*args, **kwargs):
+      calls.append('paced')
+      disturb_plan('paced', tmp_path/'stage'/'experiment.plan')
+      return {'replay_sha256': fe_gelu.paced_binding({}, 'a'*64, kwargs['plan_sha256'])}
+    monkeypatch.setattr(fe_gelu, 'gpu_check', short)
+    monkeypatch.setattr(fe_gelu, 'accepted', accepted)
+    if mode == 'continuous':
+      trial['paced'] = 'continuous'
+      fe_history = NS(receipt={}, deadline_ns=trial['fe_deadline_ns'], check_budget=lambda: None,
+                      replay=lambda ref, run, row: paced(plan_sha256=row['plan_sha256']))
+      monkeypatch.setattr(fe_gelu, 'continuous_module', lambda: NS(continuous_passed=lambda *args: True))
+    else:
+      monkeypatch.setattr(fe_gelu, 'paced_replay', paced)
+      monkeypatch.setattr(fe_gelu, 'paced_passed', lambda *args, **kwargs: True)
+    monkeypatch.setattr(trt_diagnostics.BuildSummary, 'verified', lambda *_: {})
   row, output = experiments.run_trial(trial, tmp_path/'stage', 2, builder=builder, engine_type=load,
-                                      trt=trt, workspace=256 << 20, fe_reference=reference)
+                                      trt=trt, workspace=256 << 20, fe_reference=reference, fe_history=fe_history)
+  if late_plan:
+    assert calls.count('close') == 1 and calls[-1] == 'close' and guards_at_close == [False]
+    assert launches == resets == 7 and not transfers.pending and held[-1] == 0
+    assert row['vehicle_approved'] is False and row['production_cache_published'] is False
+    if fault == 'plan_unchanged':
+      assert row['state'] == 'fe_replay_passed' and output is not None and 'paced' in calls
+    else:
+      assert output is None and row['state'] == 'failed'
+      assert ('paced' in calls) == fault.startswith(('plan_paced_', 'plan_close_'))
+      if fault.startswith('plan_budget_'):
+        expected = None if fault.endswith('missing') else floor - 1024
+        assert 'MemoryError' in row['error'] and row['inference_checkpoints']['paced'] == expected
+      else:
+        assert 'cleanup_error' in row or 'FE plan' in row.get('error', '')
+    return
   assert output is None and row['state'] == 'failed' and row['vehicle_approved'] is False
   stamps = row['fe_stage_ns']
   assert list(stamps)[0] == 'build' and list(stamps)[-2:] == ['cleanup', 'closed']

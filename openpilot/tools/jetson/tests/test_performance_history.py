@@ -433,3 +433,51 @@ def test_boot_charge_reads_must_stay_ordered(monkeypatch, clock, valid, expected
   assert bool(pair) == bool(point) == valid
   assert reads == ['ram', 'service', 'pid'][:expected]
   assert charges == (dict(hud_anon_kb=247600, hud_renderer_pid=19) if valid else {})
+
+
+@pytest.mark.parametrize('fault', ['same', 'changed', 'missing', 'partial', 'other', 'invalid', 'legacy'])
+def test_boot_charges_cannot_bridge_a_renderer_restart(monkeypatch, fault):
+  clock, reports = [29.765], []
+  monitor = history.PerformanceHistoryMonitor()
+  monitor.stop = SimpleNamespace(is_set=lambda: len(reports) >= 2, wait=lambda t: clock.__setitem__(0, clock[0]+t))
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 100.))
+  monkeypatch.setattr(history, 'atomic_json', lambda path, data: reports.append(data))
+  monkeypatch.setattr(manage, 'services', dict)
+  monkeypatch.setattr(manage, 'root_for', lambda units: None)
+  monkeypatch.setattr(history, 'service_counters', dict)
+
+  def charges():
+    if fault == 'legacy' or (reports and fault == 'missing'):
+      return {}
+    info = {'hud_renderer_pid': 17, 'hud_renderer_ticks': 314}
+    if reports:
+      if fault == 'partial':
+        del info['hud_renderer_ticks']
+      elif fault == 'changed':
+        info['hud_renderer_ticks'] += 1
+      elif fault == 'other':
+        info['hud_renderer_pid'] = 18
+      elif fault == 'invalid':
+        info['hud_renderer_ticks'] = True
+    return info
+
+  def sample(units, root, interval):
+    clock[0] += interval
+    return {'performance': {'sample_monotonic': clock[0], 'cpu_busy_pct': {'cpu': 90},
+                            'hud_trace_age_s': .1, 'hud_pipeline': {'panel_gap_count': 2+len(reports)},
+                            'hud_python_gc': {'available': True, 'pid': 17, 'age_s': .1},
+                            'processes': [{'service': 'nexo-hud-renderer', 'pid': 17}],
+                            'memory': {'memavailable_kb': (6500 if reports else 6800)*1024}}}
+
+  monkeypatch.setattr(manage, 'performance_sample', sample)
+  monkeypatch.setattr(history, 'boot_processes', charges)
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', lambda **kw: {
+    'MemAvailable_bytes': (6500 if reports else 6800) << 20, 'AnonPages_bytes': 400 << 20})
+  monitor.run()
+  first, second = reports[-1]['samples']
+  assert [first['memavailable_kb'], second['memavailable_kb']] == [6800*1024, 6500*1024]
+  assert first['renderer_pid'] == second['renderer_pid'] == 17
+  assert (first['panel_gap_count'], second['panel_gap_count']) == (2, 3)
+  valid = fault in ('same', 'legacy')
+  assert second['panel_gap_delta'] == (1 if valid else None)
+  assert reports[-1]['correlation']['gap_with_high_cpu'] == int(valid)
