@@ -443,6 +443,15 @@ def test_legacy_panel_status_does_not_imply_fps(capsys):
   assert '전송 최대 9.0 ms' in message
 
 
+@pytest.mark.parametrize('options', [{}, {'require_gpu': True}, {'require_timing': True}])
+def test_rejects_single_bit_change_to_pinned_fe_interface(options):
+  report = evidence()
+  assert fe.accepted(report, **options)
+  ref = report['reference']
+  ref['interface_sha256'] = f"{int(ref['interface_sha256'], 16) ^ 1:064x}"
+  assert not fe.accepted(report, **options)
+
+
 @pytest.mark.parametrize('key', ['reference_outputs_sha256', 'candidate_outputs_sha256'])
 @pytest.mark.parametrize('fault', ['missing', 'mismatch', 'malformed', 'boolean'])
 def test_no_parity_without_complete_matching_digests(key, fault):

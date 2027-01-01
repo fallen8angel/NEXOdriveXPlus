@@ -1760,6 +1760,7 @@ def valid_reference(report):
           and report.get('machine') in ('x86_64', 'aarch64') and ref.get('machine') == report['machine']
           and type(ref.get('intra_op_threads')) is int and ref['intra_op_threads'] == 1
           and isinstance(ref.get('version'), str) and bool(ref['version'].strip()) and _sha(ref.get('interface_sha256'))
+          and ref['interface_sha256'] == INTERFACE_SHA256
           and _sha(ref.get('inputs_sha256')) and ref['inputs_sha256'] == report.get('inputs_sha256')
           and ref.get('checked_uint8_to_fp16_images') == []
           and ref.get('graph_optimization') == 'disabled' and ref.get('original_gpu_reference') is False)
