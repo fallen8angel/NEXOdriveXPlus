@@ -26,8 +26,8 @@ def simulate_readback(mark, inputs):
   mark('readback_sync_offset_ns')
 
 
-def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None, runtime=12 * MS, terminal=0,
-         panel_skew=None, preempt=0, waits=None, change=None):
+def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, engine=0, check=0, skipped=0, calls=None, runtime=12 * MS,
+         terminal=0, panel_skew=None, preempt=0, waits=None, change=None):
   now = completed = interruption = 0
   feeds = {'img': np.zeros(1, np.float16)}
   output = np.zeros((1, 2576), np.float16)
@@ -66,6 +66,8 @@ def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0,
     if completed + 1 == at:
       now += upload
     before_launch()
+    if completed + 1 == at:
+      now += engine
     simulate_readback(before_launch.readback_checkpoint, inputs)
     completed += 1
     if calls is not None:
@@ -125,6 +127,8 @@ def test_prepared_during_slack_does_not_count_deliberate_sleep(monkeypatch, prep
   (2, dict(prepare=60 * MS), 'dispatch', 22, False),
   (149, dict(prepare=12 * MS, hashing=38 * MS), 'hash', 38, False),
   (150, dict(prepare=15 * MS, upload=35 * MS), 'launch', 35, False),
+  (3, dict(prepare=10 * MS, engine=42 * MS), 'engine_done', 42, False),
+  (3, dict(prepare=38 * MS, hashing=12 * MS), 'hash', 12, False),
   (149, dict(prepare=38 * MS), 'end', 12, True),
   (9001, dict(prepare=20 * MS, check=18 * MS), 'end', 30, True),
 ])
@@ -134,8 +138,15 @@ def test_early_preparation_exhausts_same_frame_budget(monkeypatch, frame, delays
   assert report['timing_failure_frame'] == frame and report['io_readbacks'] == frame - 1 + finished
   assert report['early_setup_ns'] == min(38 * MS, delays['prepare'])
   assert report[last + '_offset_ns'] == offset * MS
-  if finished:
-    assert report['max_work_ns'] == 50 * MS
+  if last == 'dispatch':  # No work started in this slot.
+    assert report['max_slot_ns'] == report['max_work_ns'] == 12 * MS
+  else:
+    assert report['max_slot_ns'] == offset * MS
+    assert report['max_work_ns'] == report['early_setup_ns'] + offset * MS
+  if not finished:
+    assert report['outputs']['frames'] == frame - 1
+    assert report['max_gap_ns'] == (fe.PERIOD_NS if frame > 2 else 0)
+    assert 'end_offset_ns' not in report and 'replay_sha256' not in report
 
 
 @pytest.mark.parametrize('delta', [-1, 1])
@@ -340,6 +351,8 @@ def test_expiry_during_gpu_reset_stops_remaining_transfers(monkeypatch, submitte
   assert drained == [engine.stream] and digest is None
   assert report['late'] == report['timing_failure_frame'] == 1 and report['io_readbacks'] == 0
   assert report['reset_offset_ns'] == 17 * MS
+  assert report['max_slot_ns'] == report['max_work_ns'] == (0 if rollback else fe.PERIOD_NS)
+  assert report['max_gap_ns'] == 0 and 'outputs' not in report
   if submitted < len(addresses):
     assert report['reset_submitted'] == submitted and report['reset_progress_offset_ns'] == now
     assert 'launch_offset_ns' not in report
@@ -414,6 +427,11 @@ def test_late_dispatch_cannot_send_expired_packed_state(monkeypatch, replay_spec
     assert report['send_start_offset_ns'] == 48_290_000 + prepare
     assert ('send_offset_ns' in report) == (expected == 'sent')
     assert 'queue_start_offset_ns' not in report
+    if prepare < 0 or transmit < 0:
+      assert report['max_slot_ns'] == report['max_work_ns'] == 1
+    else:
+      assert report['max_slot_ns'] == 48_290_000 + prepare + transmit
+      assert report['max_work_ns'] == MS + report['max_slot_ns']
 
 
 @pytest.mark.parametrize('at', [149, 9001])

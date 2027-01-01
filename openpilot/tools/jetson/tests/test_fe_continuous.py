@@ -953,11 +953,15 @@ def test_fingerprinted_cpu_history_cannot_be_changed_during_call(small_spec, sta
 
 
 @pytest.mark.parametrize('fault', ['none', 'send', 'parse', 'reverse', 'queue', 'skip_send', 'duplicate_send', 'duplicate_queue', 'queue45',
-                                   'skip_copy_start', 'skip_copy_end', 'extra_copy', 'replace_copy'])
+                                   'skip_copy_start', 'skip_copy_end', 'extra_copy', 'replace_copy',
+                                   'header46', 'bytes46', 'rewind', 'skip_header', 'duplicate_bytes'])
 def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   from jetlink.queues import PolicyQueues
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
-  completed = 44 if fault == 'queue45' else 209
+  # Frame 46 reached send completion at 31.596333 ms and the queue at
+  # 57.514282 ms. Inject that gap on either side of byte verification.
+  split = fault in ('header46', 'bytes46')
+  completed = 45 if split else 44 if fault == 'queue45' else 209
   frames = completed + 2
   monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
   now = calls = queued = 0
@@ -968,7 +972,7 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
     nonlocal now
     now += round(seconds * 1e9)
     if calls == completed:
-      now += 17_887_163 if fault == 'queue45' else 3_676_996
+      now += 31_312_991 if split else 17_887_163 if fault == 'queue45' else 3_676_996
 
   def run(feeds, *, expected, before_launch):
     nonlocal now, calls
@@ -987,15 +991,27 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
     nonlocal now
     seq = begin(*args, **kwargs)
     if calls == completed:
-      now += {'send': 81_516_017, 'queue45': 9_990_548}.get(fault, 0)
+      now += 283_342 if split else {'send': 81_516_017, 'queue45': 9_990_548}.get(fault, 0)
     return seq
 
   def recv(*args, **kwargs):
     nonlocal now
     message = receive(*args, **kwargs)
     if calls == completed and message.msg_type == fe_jetlink.P.Msg.INFER_REQ:
-      now += {'parse': 46_323_004, 'reverse': -1, 'queue45': 124_068}.get(fault, 0)
+      now += {'parse': 46_323_004, 'reverse': -1, 'queue45': 124_068, 'header46': 25_917_949, 'rewind': -1}.get(fault, 0)
     return message
+
+  checked = 0
+  compare = fe_jetlink._check_input_bytes
+
+  def check(*args):
+    nonlocal checked, now
+    checked += 1
+    compare(*args)
+    if calls == completed:
+      now += {'bytes46': 25_917_949, 'rewind': 1}.get(fault, 0)
+
+  monkeypatch.setattr(fe_jetlink, '_check_input_bytes', check)
 
   def step(*args):
     nonlocal now, queued
@@ -1011,7 +1027,8 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   def play():
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
 
-  if fault in ('skip_send', 'duplicate_send', 'duplicate_queue', 'skip_copy_start', 'skip_copy_end', 'extra_copy', 'replace_copy'):
+  if fault in ('skip_send', 'duplicate_send', 'duplicate_queue', 'skip_copy_start', 'skip_copy_end', 'extra_copy', 'replace_copy',
+               'skip_header', 'duplicate_bytes'):
     original = fe_jetlink.Replay.exchange
     def altered(link, *args):
       checkpoint = link.request_checkpoint
@@ -1026,10 +1043,11 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
             checkpoint(key, *progress)
           if copies == {'skip_copy_start': 1, 'skip_copy_end': 2}.get(fault):
             return
-        if key == 'send_offset_ns' and fault == 'skip_send':
+        if (fault, key) in (('skip_send', 'send_offset_ns'), ('skip_header', 'request_header_offset_ns')):
           return
         checkpoint(key, *progress)
-        if (fault, key) in (('duplicate_queue', 'queue_start_offset_ns'), ('duplicate_send', 'send_offset_ns')):
+        if (fault, key) in (('duplicate_queue', 'queue_start_offset_ns'), ('duplicate_send', 'send_offset_ns'),
+                           ('duplicate_bytes', 'input_checked_offset_ns')):
           checkpoint(key, *progress)
       if calls == completed:
         link.request_checkpoint = injected
@@ -1047,9 +1065,17 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   assert calls == result['io_readbacks'] == result['jetlink_frames'] == completed
   assert queued == completed + (fault in ('queue', 'queue45'))
   assert result['timing_failure_frame'] == completed + 1 and result['late'] == 1
-  assert result['send_offset_ns'] == {'send': 85_193_013, 'queue45': 27_877_711}.get(fault, 3_676_996)
-  assert result.get('queue_start_offset_ns') == {'parse': 50_000_000, 'reverse': 3_676_995, 'queue': 3_676_996,
-                                                 'queue45': 28_001_779}.get(fault)
+  assert checked == completed + (fault in ('bytes46', 'queue', 'queue45'))
+  if split:
+    assert result['send_offset_ns'] == 31_596_333
+    assert result['request_header_offset_ns'] == (57_514_282 if fault == 'header46' else 31_596_333)
+    assert result.get('input_checked_offset_ns') == (57_514_282 if fault == 'bytes46' else None)
+    assert result['max_work_ns'] == 57_514_282
+  else:
+    assert result['send_offset_ns'] == {'send': 85_193_013, 'queue45': 27_877_711}.get(fault, 3_676_996)
+    assert result.get('request_header_offset_ns') == {'parse': 50_000_000, 'reverse': 3_676_995, 'rewind': 3_676_995,
+                                                      'queue': 3_676_996, 'queue45': 28_001_779}.get(fault)
+  assert result.get('queue_start_offset_ns') == {'queue': 3_676_996, 'queue45': 28_001_779}.get(fault)
   assert result.get('hash_start_offset_ns') == {'queue': 85_193_013, 'queue45': 59_955_167}.get(fault)
   assert 'hash_offset_ns' not in result
 

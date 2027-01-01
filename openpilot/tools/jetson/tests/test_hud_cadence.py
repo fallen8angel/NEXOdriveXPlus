@@ -28,3 +28,19 @@ def test_first_frame_and_cadence_are_independent_gates(field, value):
   assert bench.cadence_passed(report)
   report[field] = value
   assert not bench.cadence_passed(report)
+
+
+@pytest.mark.parametrize('waits,expected', [
+  ((1, 7, 7, 10), (6, 0, 3)),
+  ((None, 7, 7, 10), (None, 0, 3)),
+  ((1, 7, None, 10), (6, None, None)),
+  ((1, 7, 4, 10), (6, None, 6)),
+])
+def test_thread_costs_do_not_bridge_missing_or_restarted_scheduler(waits, expected):
+  points = [(cpu * 10**6, wait * 10**6 if wait is not None else None) for cpu, wait in zip((3, 6, 8, 17), waits, strict=True)]
+  row = bench.thread_costs(points)
+  assert tuple(row) == ('draw', 'digest', 'submit')
+  assert tuple(v['cpu_ms'] for v in row.values()) == (3., 2., 9.)
+  assert tuple(v['runqueue_ms'] for v in row.values()) == expected
+  with pytest.raises(ValueError):
+    bench.thread_costs(points[:-1])

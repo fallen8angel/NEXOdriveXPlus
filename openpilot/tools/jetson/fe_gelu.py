@@ -1152,7 +1152,8 @@ PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
 _REQUEST_PARTIAL = {'send_copy_offset_ns': 'send_offset_ns',
                     'img_cast_offset_ns': 'img_queue_offset_ns', 'big_img_cast_offset_ns': 'big_img_queue_offset_ns'}
-_REQUEST_TIMES = ('send_start_offset_ns', 'send_offset_ns', 'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
+_REQUEST_TIMES = ('send_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns', 'input_checked_offset_ns',
+                  'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                        'copy_begin_offset_ns', 'copy_end_offset_ns',
@@ -1338,6 +1339,18 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   class Finished(Exception):
     pass
 
+  def record_work(elapsed, early):
+    # Sum work from the same frame. Independent maxima need not coincide.
+    result['max_slot_ns'] = max(result['max_slot_ns'], elapsed)
+    result['max_work_ns'] = max(result['max_work_ns'], early + elapsed)
+
+  def stop_incomplete(elapsed, early):
+    # A deadline miss after dispatch proves at least this much work. A
+    # backward clock does not. Neither is a completion or a completion gap.
+    if early + elapsed >= PERIOD_NS:
+      record_work(elapsed, early)
+    raise Finished
+
   # Only the pinned GPU runner can supply the device audit count. A plain
   # CPU callable can exercise the schedule but cannot prove GPU execution.
   readbacks = _readback_counter(run)
@@ -1380,7 +1393,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     # comparison. Charge the part before the slot too, excluding the planned
     # wait. All work after the slot (including oversleep) is already charged.
     early = 0 if previous is None else max(0, min(now, slot) - previous)
-    # Keep completed-slot maxima separate from the first missed launch.
+    # Only account for a partial frame once dispatch has succeeded.
     # A backward sample can otherwise disappear inside the next sleep.
     earliest = start if previous is None else previous
     if now < earliest or (observed is not None and not earliest <= observed <= now):
@@ -1451,7 +1464,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       if not in_time:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                       dispatch_offset_ns=dispatched - slot, request_thread_ns=thread_time_ns() - request_cpu)
-        raise Finished
+        stop_incomplete(stamp - slot, early)
 
     def execute(feeds):
       nonlocal hash_start, hashed, launched, finished
@@ -1466,7 +1479,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       if not slot + request_times.get('big_img_gather_offset_ns', dispatched - slot) <= hash_start < deadline:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                       dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot)
-        raise Finished
+        stop_incomplete(hash_start - slot, early)
 
       def check_hash_time(camera=None, nbytes=0):
         nonlocal hashed, hash_peak
@@ -1483,7 +1496,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           result.update(request_times)
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
-          raise Finished
+          stop_incomplete(hashed - slot, early)
         return hashed - previous_hash >= deadline - hashed
 
       # A matching final digest alone cannot attest the two camera
@@ -1532,7 +1545,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
           result.update(request_times)
-          raise Finished
+          stop_incomplete(last_reset - slot, early)
 
       def reset_checkpoint(name, offset=None):
         # Check before every asynchronous submission, including single-byte
@@ -1561,7 +1574,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
                         reset_progress_offset_ns=stamp - slot, reset_submitted=submitted)
-          raise Finished
+          stop_incomplete(stamp - slot, early)
         last_reset = stamp
         submitted += 1
 
@@ -1577,7 +1590,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
                         launch_offset_ns=launched - slot)
-          raise Finished
+          stop_incomplete(launched - slot, early)
 
       def readback_checkpoint(key, submitted=None):
         nonlocal last_io, io_index
@@ -1597,7 +1610,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
                         launch_offset_ns=launched - slot)
-          raise Finished
+          stop_incomplete(last_io - slot, early)
 
       if targeted_reset:
         reset_names, current_input = set(), None
@@ -1649,9 +1662,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       result['io_readbacks'] = _readback_delta(readbacks, before, count + 1)
     end = tick()
     count += 1
-    result['max_slot_ns'] = max(result['max_slot_ns'], end - slot)
-    # Sum work from the same frame. Independent maxima need not coincide.
-    result['max_work_ns'] = max(result['max_work_ns'], early + end - slot)
+    record_work(end - slot, early)
     if previous is not None:
       result['max_gap_ns'] = max(result['max_gap_ns'], end - previous)
     previous = end

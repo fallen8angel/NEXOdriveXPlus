@@ -564,7 +564,7 @@ def test_yuv_input_selected_once_before_spawn(monkeypatch, mode, native):
     assert calls == ([(462, 1920)] if mode == 'missing' else [])
 
 
-@pytest.mark.parametrize('fault', ['error', 'short', 'luma', 'chroma'])
+@pytest.mark.parametrize('fault', ['error', 'short', 'luma', 'chroma', 'inside_y', 'tail_y', 'inside_u', 'inside_v'])
 def test_native_probe_failure_restores_exact_rgba_before_spawn(monkeypatch, fault):
   for key in ('LD_LIBRARY_PATH', 'NEXO_FE_HUD_RENDERER_TRIAL', 'NEXO_FE_HUD_YUV_TRIAL', 'NEXO_FE_HUD_PIPE_TRIAL'):
     monkeypatch.delenv(key, raising=False)
@@ -587,7 +587,9 @@ def test_native_probe_failure_restores_exact_rgba_before_spawn(monkeypatch, faul
       if fault == 'short':
         frame.pop()
       else:
-        frame[pixels - 1 if fault == 'luma' else -1] ^= 1
+        index = {'luma': pixels - 1, 'chroma': -1, 'inside_y': pixels // 2, 'tail_y': self.width * 1912,
+                 'inside_u': pixels + pixels // 8, 'inside_v': pixels + 3 * pixels // 8}
+        frame[index[fault]] ^= 1
       return memoryview(frame)
 
     def close(self):

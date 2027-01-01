@@ -303,6 +303,22 @@ def test_fixed_korean_layout_required_for_streaming(monkeypatch, fault):
     assert font.recs is None
 
 
+@pytest.mark.parametrize('y,h,valid', [
+  (4., 0., True), (3.999, 1., False), (4., -1., False), (float('nan'), 1., False),
+  (4., float('nan'), False), (2038., .99999, True), (2038., 1., False), (2038., 1.01, False),
+])
+def test_packed_storage_checks_last_rectangle_without_float32_rounding(y, h, valid):
+  from cffi import FFI
+  ffi = FFI()
+  ffi.cdef('typedef struct { float x, y, width, height; } Rectangle;')
+  font = NS(glyphCount=11940, glyphPadding=4, recs=ffi.new('Rectangle[]', 11940))
+  rects = np.frombuffer(ffi.buffer(font.recs), np.float32).reshape(-1, 4)
+  rects[:] = (4., 4., 30., 30.)
+  font.recs[11939] = (4., y, 30., h)
+  expected = atlas.HEIGHT//2 if valid else atlas.HEIGHT
+  assert atlas._storage_height(font) == atlas._storage_height(font, ffi) == expected
+
+
 @pytest.mark.parametrize('fault', ['ok', 'source', 'truncated', 'stride', 'dtype', 'height', 'readback'])
 def test_alpha_plane_upload_verifies_every_byte(monkeypatch, fault):
   monkeypatch.setattr(atlas, 'ROWS', 2)
@@ -326,7 +342,7 @@ def test_alpha_plane_upload_verifies_every_byte(monkeypatch, fault):
 def test_packed_glyphs_reuse_strip_and_keep_cpu_copies(monkeypatch, fault):
   for key, value in (('WIDTH', 8), ('HEIGHT', 32), ('GLYPH_ROWS', 4)):
     monkeypatch.setattr(atlas, key, value)
-  monkeypatch.setattr(atlas, '_storage_height', lambda _: 16)
+  monkeypatch.setattr(atlas, '_storage_height', lambda *args: 16)
   monkeypatch.setattr(atlas, 'MAX_GLYPH_WIDTH', 1)
   released, strips, sent = [], [], []
   third = b'\0\x80\xffABC' if fault == 'rows' else b'C'

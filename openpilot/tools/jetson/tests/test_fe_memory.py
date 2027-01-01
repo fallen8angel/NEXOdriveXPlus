@@ -362,6 +362,7 @@ def test_reject_before_trt(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low',
                                    'during_parse', 'lost_sample', 'no_samples', 'at_floor',
+                                   'link_before', 'link_after', 'link_replace', 'link_alias',
                                    *(f'digest_{stage}_{margin}' for stage in range(3) for margin in ('short', 'exact')),
                                    'budget_config', 'budget_config_long', 'plan_budget_load', 'plan_budget_load_long',
                                    'plan_budget_context', 'plan_budget_context_long', 'plan_budget_ok', 'plan_budget_ok_long',
@@ -474,10 +475,32 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     monkeypatch.setattr(prepare_engine, 'digest', checked_digest)
     monkeypatch.setattr(experiments, 'bytearray', scratch, raising=False)
 
+  if fault.startswith('link_'):
+    import os
+    original_link = os.link
+
+    def change_at_link(source, target, **kwargs):
+      if fault == 'link_before':
+        path.write_bytes(b'changed')
+      elif fault == 'link_replace':
+        other = path.with_suffix('.new')
+        other.write_bytes(path.read_bytes())
+        other.replace(path)
+      original_link(source, target, **kwargs)
+      if fault == 'link_after':
+        Path(target).write_bytes(b'changed')
+      elif fault == 'link_alias':
+        original_link(source, Path(target).with_suffix('.alias'))
+
+    monkeypatch.setattr(os, 'link', change_at_link)
+
   class Parser(trt.OnnxParser):
     def parse_from_file(self, path):
       nonlocal phase
       phase = 'parse'
+      if fault.startswith('link_'):
+        events.append('unsafe_parse')
+        raise RuntimeError('unverified input reached TensorRT')
       return super().parse_from_file(path)
 
   trt.OnnxParser = Parser
@@ -592,7 +615,7 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=vendor, engine_type=load, trt=trt,
                                         workspace=vendor.workspace_bytes(), fe_reference=[object()], fe_history=history)
   if fault.startswith('digest_'):
-    assert hashes == ['model', 'model', 'parser'][:index if margin == 'short' else 3]
+    assert hashes == ['model', 'parser', 'parser'][:index if margin == 'short' else 3]
     assert row['state'] == 'failed' and row['failed_phase'] == 'building' and output is None
     assert path.stat().st_nlink == 1 and not row['production_cache_published']
     if margin == 'short':
@@ -602,6 +625,11 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     return
   assert result['builder_available_bytes'] == [int(5.2 * (1 << 30))] * 3
   assert row['state'] == 'failed' and output is None and not row['production_cache_published']
+  if fault.startswith('link_'):
+    assert row['failed_phase'] == 'building' and not events
+    assert 'ValueError' in row['error'] and 'network_flags' not in builder
+    assert path.stat().st_nlink == 1 and not (tmp_path/'stage/experiment.plan').exists()
+    return
   if 'budget_' in fault:
     assert any(isinstance(step, tuple) for step in events) is ('config' not in fault)
     assert ('deserialize' in events) is ('context' in fault or 'ok' in fault)

@@ -82,6 +82,37 @@ def test_bulk_requires_unique_composite_links(gadget, fault):
   assert (g / 'UDC').read_text() == 'a600000.dwc3\n' and (m / 'ep0').read_text() == '\n'
 
 
+@pytest.mark.parametrize('fault', ['ok', 'configuration', 'alias', 'ncm', 'swapped', 'extra'])
+def test_agnos_bulk_rechecks_boot_layout(monkeypatch, gadget, fault):
+  g, mount, _, _ = gadget
+  config = g / 'configs/c.1'
+  files(g, idVendor='0x04d8', idProduct='0x1234')
+  ids = (0x04d8, 0x1234)
+  probe = bench.bulk_gadget
+  monkeypatch.setattr(bench, 'bulk_gadget', lambda: probe(*gadget))
+  monkeypatch.setattr(bench, 'Path', lambda path: mount if path == '/dev/ffs-nexo-ai' else pytest.fail(path))
+  error = nullcontext() if fault == 'ok' else pytest.raises(ValueError, match='AGNOS')
+  with error, bench.bulk_endpoints(ids):
+    # Keep usb0, VID/PID and all three FunctionFS endpoint files unchanged.
+    if fault == 'configuration':
+      config.rename(config.with_name('c.2'))
+    elif fault == 'alias':
+      config.symlink_to(config.rename(g / 'other'))
+    elif fault == 'ncm':
+      (config / 'ncm.0').unlink()
+      files(g / 'functions/ncm.1', ifname='usb0')
+      (config / 'ncm.0').symlink_to(g / 'functions/ncm.1')
+    elif fault == 'swapped':
+      adb, ai = config / 'ffs.adb', config / 'ffs.nexo-ai'
+      saved = adb.rename(g / 'prior')
+      ai.rename(adb)
+      saved.rename(ai)
+    elif fault == 'extra':
+      (g / 'functions/acm.usb0').mkdir()
+      (config / 'acm.usb0').symlink_to(g / 'functions/acm.usb0')
+  assert (g / 'UDC').read_text() == 'a600000.dwc3\n' and (mount / 'ep0').read_text() == '\n'
+
+
 @pytest.mark.parametrize('when,name', [('stable', None), ('open', 'ep1'), ('open', 'ep2'), ('between', 'ep2'),
                                        *((when, name) for when in ('ready', 'replay') for name in ('ep0', 'ep1', 'ep2'))])
 def test_bulk_keeps_open_functionfs_endpoints(monkeypatch, gadget, when, name):

@@ -127,26 +127,26 @@ def checked_parser_input(trial, *, before_digest=None):
   passed it, or are exact extracted regions; never adapt them twice.
   """
   import os
+  import stat
   from openpilot.tools.jetson import fe_gelu
   from openpilot.tools.jetson.prepare_engine import DIGEST_BLOCK_BYTES, digest
   linked = None
   staged = None
 
-  def release_link():
+  def check_link(*, release=True):
     nonlocal linked
     if linked is None:
       raise ValueError('Expected one private FE parser link')
     # As in Carrot's Parallax builder, hint only after parser success. Hold
     # the verified private export by descriptor, never reopen the live model.
-    import stat
     with open(linked, 'rb', buffering=0, opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
       fd = stream.fileno()
       info = os.fstat(fd)
       if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 2 or staged is None
           or not os.path.samestat(info, staged) or not os.path.samestat(info, os.lstat(trial['onnx']))):
         raise ValueError('Expected one private FE parser link')
-      # Both names can still alias each other after an in-place edit. Check
-      # the actual file held by the parser handoff before starting the build.
+      # Both names can still alias each other after an in-place edit.
+      # Use the same bounded descriptor check before and after parsing.
       if info.st_ctime_ns != staged.st_ctime_ns or info.st_size != staged.st_size:
         raise ValueError('FE parser input metadata changed during parse')
       if before_digest is not None:
@@ -158,7 +158,9 @@ def checked_parser_input(trial, *, before_digest=None):
         check.update(view[:count])
       if (check.hexdigest() != fe_gelu.CANDIDATE or os.fstat(fd).st_ctime_ns != staged.st_ctime_ns
           or not os.path.samestat(info, linked.lstat())):
-        raise ValueError('FE parser input changed during parse')
+        raise ValueError('FE parser input changed at handoff')
+      if not release:
+        return
       linked.unlink()
       linked = None
       if os.fstat(fd).st_nlink != 1:
@@ -171,24 +173,36 @@ def checked_parser_input(trial, *, before_digest=None):
 
   def copy_checked(source, destination):
     nonlocal linked, staged
-    if before_digest is not None:
-      before_digest()
-    if (Path(source).resolve() != Path(trial['onnx']).resolve()
-        or digest(source) != trial['sha256']):
+    path = Path(source)
+    if path.resolve() != Path(trial['onnx']).resolve():
       raise ValueError('Refusing an unverified experimental parser input')
     if trial['name'] == fe_gelu.TRIAL:
-      # As in the N16 split builder, avoid a second full parser file on protected DATA.
-      path = Path(source)
-      if (staged is not None or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
+      # Hash the private link instead of the source pathname. An edit or
+      # replacement inside link creation must stop before parse_from_file.
+      original = path.lstat()
+      if (staged is not None or not stat.S_ISREG(original.st_mode) or original.st_nlink != 1
           or trial['sha256'] != fe_gelu.CANDIDATE):
         raise ValueError('Expected an exclusive staged FE candidate')
       os.link(path, destination, follow_symlinks=False)
       linked = Path(destination)
       staged = linked.lstat()
+      if not os.path.samestat(original, staged):
+        raise ValueError('FE parser input replaced during link creation')
+      try:
+        check_link(release=False)
+      except Exception:
+        # Only remove our own rejected link. Jetlink owns the scratch directory.
+        if os.path.samestat(original, linked.lstat()):
+          linked.unlink()
+        raise
     else:
+      if before_digest is not None:
+        before_digest()
+      if digest(source) != trial['sha256']:
+        raise ValueError('Refusing an unverified experimental parser input')
       shutil.copyfile(source, destination)
   with _parser_hook(trial['name'] == fe_gelu.TRIAL, copy_checked):
-    yield release_link
+    yield check_link
 
 
 def interfaces(model):

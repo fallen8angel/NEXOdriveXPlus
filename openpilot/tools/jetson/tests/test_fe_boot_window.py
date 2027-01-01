@@ -277,3 +277,26 @@ def test_slow_group_read_never_erases_same_meminfo_fields(monkeypatch, delay):
     assert '시스템 SUnreclaim' not in values and 'SECRET' not in str(rows)
     assert ('HUD 전체 anon' in values) == (delay <= .25)
   assert len(calls) == (3 if delay <= .025 else 0)
+
+
+@pytest.mark.parametrize('delta,accepted', [(.7499999, True), (.75, True), (.7500001, False), (.7500004, False)])
+def test_passive_window_checks_unrounded_monotonic_time(monkeypatch, delta, accepted):
+  # Even sub-microsecond rounding can join samples outside the 750 ms window.
+  now = [32.]
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(history, 'service_counters', dict)
+  monkeypatch.setattr(history, 'boot_processes', dict)
+  ram = iter((6881, 6580, 6500))
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes',
+                      lambda fields: dict(MemAvailable_bytes=next(ram) << 20, AnonPages_bytes=400 << 20))
+  window = []
+  _, previous = history._observe_boot(None, None, window)
+  now[0] += delta
+  pair, current = history._observe_boot(None, previous, window)
+  assert bool(pair) == accepted
+  assert bool(check.boot_detail(json.loads(json.dumps(window)), 40.)) == accepted
+  # A later loss cannot use a rounded interval either.
+  now[0] += delta
+  history._observe_boot(pair, current, window)
+  peaks = history.boot_peaks(window, [row(31.5, 6800), row(32., 6600)])
+  assert ('after' in peaks) == accepted

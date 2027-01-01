@@ -69,12 +69,21 @@ def _layout(gl, texture, internal, channels, width, height):
           and gl.glGetError() == 0)
 
 
-def _storage_height(font):
+def _storage_height(font, ffi=None):
   # All 11,940 FE glyphs must fit, including padding and bilinear sampling.
   # A power-of-two crop keeps normalized coordinates exact. Preserve the last
   # four rows for GL_REPEAT at the top edge and raylib's white corner tile.
   if (getattr(font, 'glyphCount', None) != 11940 or font.glyphPadding != 4
       or not font.recs or HEIGHT % (2*ROWS)):
+    return HEIGHT
+  if ffi is not None:
+    # Only _packed_layout's verified raylib Rectangle table uses this path.
+    # Match the scalar double-precision addition and strict wrap boundary.
+    import numpy as np
+    rects = np.frombuffer(ffi.buffer(font.recs, 16*font.glyphCount), np.float32).reshape(-1, 4)
+    y, h = rects[:, 1], rects[:, 3]
+    if y.min() >= 4 and h.min() >= 0 and np.add(y, h, dtype=np.float64).max() + 5 < HEIGHT//2 - 4:
+      return HEIGHT//2
     return HEIGHT
   for i in range(font.glyphCount):
     rect = font.recs[i]
@@ -518,7 +527,7 @@ def defer_hangul(module, rl):
 def _from_packed(gl, font, rl, *, checksums=None, extra=None):
   """Stream and verify the full GPU atlas, discarding redundant CPU masks where supported."""
   import numpy as np
-  if _storage_height(font) != HEIGHT//2:
+  if _storage_height(font, rl.ffi) != HEIGHT//2:
     return None
   ffi, lib = rl.ffi, rl.rl
   fmt = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA

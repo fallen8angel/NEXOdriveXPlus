@@ -229,9 +229,15 @@ class Replay:
           or request.payload.nbytes != self.request_size
           or P.unpack_infer_req(request.payload) != (fid, P.Flag.RESET_QUEUES if reset else 0)):
         raise LinkError('Unexpected FE Jetlink request')
+      # Parsing or validating the bytes can use up the slot. In that case
+      # do not start the next comparison or take a new feedback snapshot.
+      if checkpoint is not None:
+        checkpoint('request_header_offset_ns')
       # Queuing samples only some history rows and rounds FP32 to FP16.
       # Check both camera planes and every FP32 word, including signed zero.
       _check_input_bytes(stream.rx.buf, request.payload, image, state)
+      if checkpoint is not None:
+        checkpoint('input_checked_offset_ns')
       # Session builds both camera and packed FP32 views directly on this
       # borrowed message. Prevent queue code from changing verified bytes
       # before the FP16 conversion, without copying the camera planes.

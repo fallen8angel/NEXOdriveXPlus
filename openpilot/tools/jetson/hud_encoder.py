@@ -273,10 +273,15 @@ class _YuvInput:
   def verify_black(self):
     # Exercise a whole frame, including the padded final slice, before
     # committing stdin to YUV. Never send the probe or use vehicle data.
+    import numpy as np  # Already loaded by the native cluster renderer.
     pixels = self.width * 1920
     with self.convert(bytes(pixels * 4), pixels * 4) as yuv:
-      if (len(yuv) != pixels * 3 // 2 or yuv[0] != 16 or yuv[pixels - 1] != 16
-          or yuv[pixels] != 128 or yuv[pixels * 5 // 4] != 128 or yuv[-1] != 128):
+      # Both chroma planes must be neutral. Check the interior and slice
+      # boundary too, without allocating another frame or comparison array.
+      plane = np.frombuffer(yuv, np.uint8)
+      luma, chroma = plane[:pixels], plane[pixels:]
+      if (plane.size != pixels * 3 // 2 or luma.min() != 16 or luma.max() != 16
+          or chroma.min() != 128 or chroma.max() != 128):
         raise ValueError('Unexpected FE black frame conversion')
 
   def convert(self, data, size, out=None):

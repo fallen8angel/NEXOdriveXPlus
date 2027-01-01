@@ -2,7 +2,8 @@
 Run from the checkout being measured, with that checkout at the front of PYTHONPATH.
 No USB device, service, NCM connection or real vehicle inputs are used.
 For a separate diagnostic run only, CLUSTER_PROFILE_RENDER=1 records
-Carrot's nested render stages. Do not add overlapping stage durations.
+Carrot's nested render stages and main-thread CPU and runnable wait.
+Never add these counters to elapsed times or attribute them to FFmpeg.
 """
 from contextlib import nullcontext
 import hashlib
@@ -48,6 +49,15 @@ def cadence_passed(result):
           and not result['expired'] and not result['skip'])
 
 
+def thread_costs(points):
+  """Intervals on the producer thread only. Missing scheduler data is not zero wait."""
+  result = {}
+  for name, (cpu, wait), (end_cpu, end_wait) in zip(('draw', 'digest', 'submit'), points[:-1], points[1:], strict=True):
+    result[name] = dict(cpu_ms=(end_cpu - cpu) / 1e6,
+                        runqueue_ms=(end_wait - wait) / 1e6 if wait is not None and end_wait is not None and 0 <= wait <= end_wait else None)
+  return result
+
+
 def replay(directory, *, asynchronous):
   from openpilot.tools.jetson import state
   state.RUNTIME = Path(directory)
@@ -86,6 +96,11 @@ def replay(directory, *, asynchronous):
   timing['native_panel_heap'] = hud_encoder.native_panel_heap()
   profile = renderer.profile_enabled
   stages = {}
+  if profile:
+    from openpilot.tools.nexo_usb.level5 import home_runqueue_ns
+    def thread_point():
+      return time.thread_time_ns(), home_runqueue_ns()
+    stages['thread'] = []
   started = now()
   try:
     renderer.open(hidden=True)
@@ -107,6 +122,8 @@ def replay(directory, *, asynchronous):
         due = anchor + .1 * index
         time.sleep(max(0., due - now()))
       times = [due, now()]
+      if profile:
+        points = [thread_point()]
       draw_cpu = time.thread_time_ns()
       warning = index in (11, 12, 21, 22)
       if warning:
@@ -132,15 +149,22 @@ def replay(directory, *, asynchronous):
         render_cpu_ms.append((time.thread_time_ns() - draw_cpu) / 1e6)
         if not warning and timing['display_mode'] != 'vehicle':
           raise RuntimeError(f'Unexpected fallback at frame {index}')
+        if profile:
+          points.append(thread_point())
         pixels.append(hashlib.sha256(raw).hexdigest())
         times.append(now())
+        if profile:
+          points.append(thread_point())
         pipe.submit_rgba(raw, width, height)
         times.append(now())
+        if profile:
+          points.append(thread_point())
       del capture, raw
       times.append(now())
       marks.append(times)
       if profile:
         # Do not assign the last vehicle's measurements to a waiting screen.
+        stages['thread'].append(thread_costs(points))
         stages['frames'].append(list(renderer.profile_samples()))
         renderer.clear_profile_samples()
       # One digest per complete picture. The asynchronous producer drains only at the end.

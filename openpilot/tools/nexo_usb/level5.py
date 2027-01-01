@@ -6813,7 +6813,8 @@ def bulk_gadget(root=Path('/sys/kernel/config/usb_gadget/g1'), mount=Path('/dev/
           'No active SuperSpeed g1')
   configs = list((root / 'configs').iterdir())
   require(len(configs) == 1, 'Ambiguous g1 configuration')
-  targets = [p.resolve(strict=True) for p in configs[0].iterdir() if p.is_symlink()]
+  links = {p.name: p.resolve(strict=True) for p in configs[0].iterdir() if p.is_symlink()}
+  targets = links.values()
   functions = (root / 'functions').resolve(strict=True)
   ncm = [p for p in targets if p.parent == functions and p.name.startswith('ncm.')]
   require(len(ncm) == 1 and (ncm[0] / 'ifname').read_text().strip() == 'usb0', 'Missing or ambiguous co-resident usb0')
@@ -6829,6 +6830,10 @@ def bulk_gadget(root=Path('/sys/kernel/config/usb_gadget/g1'), mount=Path('/dev/
           'Missing dedicated FunctionFS endpoints')
   ids = tuple(int((root / field).read_text(), 16) for field in ('idVendor', 'idProduct'))
   require(all(0 < v <= 65535 for v in ids), 'Invalid gadget identity')
+  if ids == (0x04d8, 0x1234):
+    # Keep the published bulk_prebind layout even when usb0 and the endpoints survive.
+    require(configs[0].name == 'c.1' and not configs[0].is_symlink()
+            and links == {n: functions / n for n in ('ncm.0', 'ffs.adb', 'ffs.nexo-ai')}, 'Changed AGNOS layout')
   return ids
 
 

@@ -56,7 +56,7 @@ try:
     assert case != 'bad_patch'
     from jetlink.onnx_patch import patch_file
     patch_file(str(model), str(link))
-    assert case != 'altered' and link.samefile(model)
+    assert case not in ('altered', 'link_race') and link.samefile(model)
     if case == 'abort':
       raise RuntimeError('simulated parser error')
     if case == 'extra_link':
@@ -75,7 +75,9 @@ try:
     assert not link.exists()
 except ValueError as error:
   assert case in ('bad_patch', 'altered', 'extra_link', 'during_parse', 'replaced_pair', 'link_race'), error
-  assert link.exists() == (case in ('extra_link', 'during_parse', 'replaced_pair', 'link_race'))
+  assert link.exists() == (case in ('extra_link', 'during_parse', 'replaced_pair'))
+  if case in ('altered', 'link_race'):
+    assert model.stat().st_nlink == 1
 except RuntimeError as error:
   assert case == 'abort' and str(error) == 'simulated parser error'
 assert len(advised) == int(case in ('ok', 'preloaded', 'no_advice'))

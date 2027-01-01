@@ -55,7 +55,9 @@ def boot_point(*, charges=None):
       return None
   if charges is not None:
     charges.update(counters)
-  return dict(jetson_mono_s=round(stamp, 6), **memory, **counters)
+  # Compare raw monotonic times here and on readback. Rounding can turn a
+  # gap over 750 ms into a supposedly adjacent pair at the reserve edge.
+  return dict(jetson_mono_s=stamp, **memory, **counters)
 
 
 def boot_peaks(window, pair):
