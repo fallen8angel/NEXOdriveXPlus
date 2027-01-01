@@ -250,35 +250,55 @@ def test_latin_font_requires_exact_metrics(monkeypatch, change):
   assert not atlas.compact(font, None, latin=True)
 
 
-@pytest.mark.parametrize('fault', ['layout', 'format', 'missing', 'alloc', 'ok'])
+@pytest.mark.parametrize('fault', ['layout', 'format', 'missing', 'alloc', 'ok', 'abi', 'wide', 'negative', 'height'])
 def test_fixed_korean_layout_required_for_streaming(monkeypatch, fault):
-  image = NS(width=1, height=1, format=1, data=b'\x35')
-  last = NS(width=1, height=1, format=2 if fault == 'format' else 1, data=None if fault == 'missing' else b'\xde')
-  font = NS(glyphCount=11940, baseSize=32, glyphPadding=4, glyphs=[NS(image=image)] * 11939 + [NS(image=last)], recs=None)
+  from cffi import FFI
+  ffi = FFI()
+  pad = 'int extra;' if fault == 'abi' else ''
+  ffi.cdef(f'''
+    typedef struct {{void *data; int width, height, mipmaps, format;}} Image;
+    typedef struct {{int value, offsetX, offsetY, advanceX; Image image; {pad}}} GlyphInfo;
+    typedef struct {{float x, y, width, height;}} Rectangle;
+  ''')
+  glyphs = ffi.new('GlyphInfo[]', 11940)
+  font = NS(glyphCount=11940, baseSize=32, glyphPadding=4, glyphs=glyphs, recs=None)
+  expected = ffi.new('Rectangle[]', font.glyphCount)
+  # Include empty glyphs and force a padded glyph to land exactly on the row boundary.
+  pixel = ffi.new('char *')
+  x = y = 4
+  for i in range(font.glyphCount):
+    w = (8 if i != 511 else 4) if i <= 511 else i % 32
+    if x + w + 8 >= 8192:
+      x, y = 4, y + 40
+    glyphs[i].image = (pixel, w, 12, 1, 1)
+    expected[i] = (x, y, w, 12)
+    x += w + 8
+  last = glyphs[11939].image
+  if fault == 'format':
+    last.format = 2
+  elif fault == 'missing':
+    last.data = ffi.NULL
+  elif fault == 'wide':
+    last.width = 65
+  elif fault == 'negative':
+    last.width = -1
+  elif fault == 'height':
+    last.height = 41
   pinned = 'ee6f3e533c1937e75237e3e43ae0169d6c2a5ac8f1c2f5c974d9d4ddf6c84d0b'
   monkeypatch.setattr(atlas, 'hashlib', NS(sha256=lambda data: NS(hexdigest=lambda: '' if fault == 'layout' else pinned)))
-
-  class Records(list):
-    def __setitem__(self, index, values):
-      super().__setitem__(index, NS(**dict(zip(('x', 'y', 'w', 'h'), values, strict=True))))
-
-  def copy(dest, src, size):
-    list.__setitem__(dest, slice(0, size), src)
-
-  ffi = NS(new=lambda _, n: Records([None] * n), cast=lambda _, ptr: ptr, buffer=lambda source, *args: source,
-           memmove=copy)
-  lib = NS(MemAlloc=lambda size: None if fault == 'alloc' else Records([None] * size))
+  owned = ffi.new('Rectangle[]', font.glyphCount)
+  lib = NS(MemAlloc=lambda size: ffi.NULL if fault == 'alloc' else owned)
   rl = NS(ffi=ffi, rl=lib, PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_GRAYSCALE=1))
   if fault == 'alloc':
     with pytest.raises(MemoryError):
       atlas._packed_layout(font, rl)
-    assert font.recs is None
+    assert not font.recs
     return
   assert atlas._packed_layout(font, rl) == (fault == 'ok')
   if fault == 'ok':
-    assert len(font.recs) == font.glyphCount
-    assert (font.recs[0].x, font.recs[0].y, font.recs[1].x) == (4, 4, 13)
-    assert 4 < font.recs[-1].y < 2048
+    assert font.recs == owned
+    assert (font.recs[511].x, font.recs[511].y) == (4, 44)
+    assert bytes(ffi.buffer(owned)) == bytes(ffi.buffer(expected))
   else:
     assert font.recs is None
 

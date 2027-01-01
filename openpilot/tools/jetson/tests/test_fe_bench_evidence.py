@@ -43,3 +43,29 @@ def test_distinct_boot_evidence(capsys, fault):
 def test_no_pass_with_missing_or_impossible_active_time(work):
   reply = paced_reply(max_work_ns=work)
   assert reply.get('reason') == 'GPU_9001' and not reply['synthetic_passed']
+
+
+@pytest.mark.parametrize(('checked', 'dispatch', 'charge', 'waited'), [
+  (-38_000_000, 87_724_000, '0.000000ms', True),
+  (-25_000_000, 0, '13.000000ms', True),
+  (4_969_000, 4_969_000, '38.000000ms', False),
+  (0, 1, '38.000000ms', False),
+  (-38_000_001, 0, None, False),
+  (1, 0, None, False),
+  (-1, -1, None, False),
+  (False, 1, None, False),
+  (None, 1, None, False),
+])
+def test_wait_evidence_requires_ordered_samples(capsys, checked, dispatch, charge, waited):
+  reply = paced_reply(late=1, timing_failure_frame=2, ready_offset_ns=-38_000_000,
+                      wait_offset_ns=checked, dispatch_offset_ns=dispatch)
+  with pytest.raises(bench.Stop, match='GPU_9001'):
+    bench.summarize(reply, True, paced=True)
+  text = capsys.readouterr().out
+  assert ('준비 후 재확인 구간 중 예정 시각 이전' in text) == (charge is not None)
+  if charge is not None:
+    assert f'준비 후 재확인 구간 중 예정 시각 이전 {charge}' in text
+    assert ('예약 대기 생략' in text) == (not waited)
+  assert ('대기 후 예정 시각 대비 지연' in text) == waited
+  if waited:
+    assert f'대기 후 예정 시각 대비 지연 {dispatch / 1e6:.6f}ms' in text

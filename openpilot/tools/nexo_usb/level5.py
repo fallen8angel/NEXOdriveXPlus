@@ -7120,15 +7120,28 @@ def bulk_endpoints(ids):
   """Keep data fd ownership in the worker even if a FunctionFS syscall ignores O_NONBLOCK."""
   from contextlib import ExitStack
   require(bulk_gadget() == ids, 'Changed g1 identity')
+  # Identical VID/PID and endpoint names do not prove that both opens
+  # borrowed the same FunctionFS instance. Never open the owner's ep0.
+  mount = Path('/dev/ffs-nexo-ai')
+  expected = {name: (mount / name).lstat() for name in ('ep0', 'ep1', 'ep2')}
+  require(all(stat.S_ISREG(info.st_mode) for info in expected.values()), 'Invalid FunctionFS endpoint')
+
+  def verify():
+    require(all(os.path.samestat(info, (mount / name).lstat()) for name, info in expected.items()),
+            'Changed FunctionFS endpoint')
+
   with ExitStack() as stack:
     def endpoint(name, mode):
-      fd = os.open('/dev/ffs-nexo-ai/' + name, mode | os.O_NOFOLLOW | os.O_CLOEXEC)
+      fd = os.open(mount / name, mode | os.O_NOFOLLOW | os.O_CLOEXEC)
       stack.callback(os.close, fd)
+      require(os.path.samestat(expected[name], os.fstat(fd)), 'Changed FunctionFS descriptor')
       fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
       return fd
     stream = bulk_ffs(endpoint('ep1', os.O_RDONLY), endpoint('ep2', os.O_WRONLY))
     require(bulk_gadget() == ids, 'Changed FunctionFS mount')
+    verify()
     yield stream
+    verify()
 
 
 def bulk_remaining(until):

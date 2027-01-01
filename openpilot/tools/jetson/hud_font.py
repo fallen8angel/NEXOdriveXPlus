@@ -21,7 +21,7 @@ MASK_LIMIT = 512  # Same LRU length as Carrot world labels, counted in CPU glyph
 HANGUL_FIRST, HANGUL_COUNT = 0xAC00, 11172
 HANGUL_START = 11940 - HANGUL_COUNT
 # Only this FE renderer uses the two guarded ImageDrawTextEx cache paths below.
-FE_RENDERER_SHA = '8bd9f92c7072a420e12a604aa78bb2d1513272ccb2e6b903b0323d49b2451a70'
+FE_RENDERER_SHA = '3027ab00d7837133e0ea33808984344a943c46402f0181afdb4b64b5d91fde11'
 LATIN_SIZE = (2048, 1024)
 TEXTURE_2D, RG8, R8 = 0x0DE1, 0x822B, 0x8229
 RED, GREEN, RG, UBYTE = 0x1903, 0x1904, 0x8227, 0x1401
@@ -197,31 +197,57 @@ def _replace(gl, font, rl, height, pixels=None, size=None, *, upload=None, attri
       gl.glDeleteTextures(1, ct.byref(discard))
 
 
+def _glyph_rectangles(font, ffi, grayscale):
+  """Make raylib 5.5's row layout in batches, using read-only views of its glyphs."""
+  import numpy as np
+  # Unsupported layouts use the original GenImageFontAtlas path.
+  if (ffi.sizeof('GlyphInfo') != 40 or ffi.sizeof('void *') != 8 or ffi.offsetof('GlyphInfo', 'image') != 16
+      or tuple(ffi.offsetof('Image', key) for key in ('data', 'width', 'height', 'format')) != (0, 8, 12, 20)
+      or ffi.sizeof('Rectangle') != 16 or tuple(ffi.offsetof('Rectangle', k) for k in ('x', 'y', 'width', 'height')) != (0, 4, 8, 12)):
+    return None
+  if not font.glyphs:
+    return None
+  buf = ffi.buffer(font.glyphs, font.glyphCount*40)
+  fields = np.ndarray((font.glyphCount, 4), np.int32, buffer=buf, offset=24, strides=(40, 4))
+  data = np.ndarray(font.glyphCount, np.uintp, buffer=buf, offset=16, strides=(40,))
+  w, h, _, fmt = fields.T
+  if (w.min() < 0 or w.max() > MAX_GLYPH_WIDTH or h.min() < 0 or h.max() > GLYPH_ROWS
+      or np.any((w != 0) & (h != 0) & ((data == 0) | (fmt != grayscale)))):
+    return None
+  # x starts at 4. Wrap before the glyph whose padded right edge reaches WIDTH.
+  edges = np.empty(font.glyphCount + 1, np.int32)
+  edges[0] = 0
+  np.cumsum(w + 8, out=edges[1:])
+  rects = np.empty((font.glyphCount, 4), np.float32)
+  rects[:, 2:] = fields[:, :2]
+  start, y = 0, 4
+  while start < font.glyphCount:
+    origin = int(edges[start]) - 4
+    end = int(edges.searchsorted(origin + WIDTH)) - 1
+    if end <= start:
+      return None
+    rects[start:end, 0] = edges[start:end] - origin
+    rects[start:end, 1] = y
+    start, y = end, y + GLYPH_ROWS
+  return rects
+
+
 def _packed_layout(font, rl):
   """Require the pinned raylib 5.5 rectangle layout before streaming pixels."""
   if (font.glyphCount, font.baseSize, font.glyphPadding, WIDTH, HEIGHT) != (11940, 32, 4, 8192, 4096):
     return False
   ffi, lib = rl.ffi, rl.rl
-  recs = ffi.new('Rectangle[]', font.glyphCount)
-  x = y = 4
-  for index in range(font.glyphCount):
-    image = font.glyphs[index].image
-    w, h = image.width, image.height
-    if not (0 <= w <= MAX_GLYPH_WIDTH and 0 <= h <= GLYPH_ROWS) or (
-        w*h and (not image.data or image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)):
-      return False
-    if x + w + 8 >= WIDTH:
-      x, y = 4, y+GLYPH_ROWS
-    recs[index] = (x, y, w, h)
-    x += w+8
-  data = ffi.buffer(recs)
-  if hashlib.sha256(data).hexdigest() != 'ee6f3e533c1937e75237e3e43ae0169d6c2a5ac8f1c2f5c974d9d4ddf6c84d0b':
+  rects = _glyph_rectangles(font, ffi, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
+  if rects is None:
+    return False
+  if hashlib.sha256(rects).hexdigest() != 'ee6f3e533c1937e75237e3e43ae0169d6c2a5ac8f1c2f5c974d9d4ddf6c84d0b':
     return False
   # UnloadFont owns this rectangle block.
+  data = ffi.from_buffer(rects)
   font.recs = ffi.cast('Rectangle *', lib.MemAlloc(len(data)))
   if not font.recs:
     raise MemoryError
-  ffi.memmove(font.recs, recs, len(data))
+  ffi.memmove(font.recs, data, len(data))
   return True
 
 

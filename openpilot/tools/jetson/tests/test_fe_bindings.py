@@ -65,14 +65,16 @@ def fe_engine():
   'transient_graph', 'transient_after_first', 'transient_before_final', 'timeout_after_first', 'timeout_before_final', 'timeout_load', 'timeout_feed',
   'transient_reset_raw', 'transient_reset_graph', 'transient_reset_sample', 'transient_reset_final',
   'timeout_reset_raw', 'timeout_reset_graph', 'timeout_reset_sample', 'timeout_reset_final',
-  *(f'{kind}_readback_{step}' for kind in ('transient', 'timeout') for step in ('first', 'sample', 'final', 'replay', 'control', 'repeat')),
+  *(f'{kind}_readback_{step}' for kind in ('transient', 'timeout') for step in ('raw', 'graph', 'first', 'sample', 'final', 'replay', 'control', 'repeat')),
   'transient_reset_replay', 'transient_reset_control', 'transient_reset_repeat',
   'timeout_reset_replay', 'timeout_reset_control', 'timeout_reset_repeat',
   *(f'{kind}_staged_{op}_{step}' for kind in ('transient', 'timeout') for op in ('reset', 'readback')
     for step in ('replay', 'control', 'repeat')),
-  *(f'{kind}_staged_readback_{step}' for kind in ('transient', 'timeout') for step in ('first', 'sample', 'final')),
+  *(f'{kind}_staged_readback_{step}' for kind in ('transient', 'timeout') for step in ('raw', 'graph', 'first', 'sample', 'final')),
   *(f'{kind}_partial{sent}_readback_{step}' for kind in ('transient', 'timeout') for sent in (1, 6)
-    for step in ('first', 'sample', 'final', 'replay', 'control', 'repeat')),
+    for step in ('raw', 'graph', 'first', 'sample', 'final', 'replay', 'control', 'repeat')),
+  *(f'{kind}_partial{sent}_reset_{step}' for kind in ('transient', 'timeout') for sent in (1, 6)
+    for step in ('raw', 'graph', 'first', 'sample', 'final', 'replay', 'control', 'repeat')),
   'feed_entry', 'feed_second', 'feed_unknown', 'feed_precision', 'feed_partial_model',
   'preload_low', 'preload_low_after', 'postload_low', 'postload_units', 'postload_duplicate', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered', 'load_total',
@@ -126,11 +128,14 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   replay_fault = (reset_fault or readback_fault) in ('replay', 'control', 'repeat')
   source_fault = fault.startswith(('source_', 'timeout_source_'))
   source_hash = []
+  submitted = []
   resets = launches = 0
   device = np.zeros_like(items['outputs'].host)
 
   def upload(dst, src, size, stream):
     nonlocal resets
+    if partial and reset_fault and launches == stop_at - 1:
+      submitted.append(dst)
     resets += 1
     assert (dst, src, size, stream) == (items['outputs'].device_ptr, items['outputs'].host_ptr, 5152, 7)
     if fault == 'failed_reset':
@@ -153,10 +158,17 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
         staged_at.append(launches)
       return result
     monkeypatch.setattr(target, attr, stage)
+  if partial and reset_fault:
+    # Lose the reserve for one input-to-input or input-to-output transition.
+    # The original output upload marks the end of the six input resets.
+    def clear(ptr, *args):
+      if launches == stop_at - 1:
+        submitted.append(ptr)
+      return transfers.clear(ptr, *args)
+    transfers._rt.cudaMemsetAsync = clear
   if readback_fault:
     # The engine's own transfer completed. A second, independent D2H audit
     # must not start after losing the protected RAM or the paced time budget.
-    submitted = []
     copy = transfers.memcpy_d2h_async
     def readback(*args):
       if launches == stop_at:
@@ -180,7 +192,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   if reset_fault in ('raw', 'graph') or replay_fault:
     sync = transfers.stream_sync
     def sync_warm(stream):
-      if resets == stop_at and not transfers.pending:
+      if resets == (stop_at - 1 if partial and reset_fault else stop_at) and not transfers.pending:
         calls.append('drain')
       else:
         sync(stream)
@@ -214,7 +226,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert items[key].host.tobytes() == bytes(items[key].nbytes)
     if fault != 'startup_none':
       engine.run()
-    if fault.startswith('startup_graph_') or fault in ('valid', 'transient_graph', 'capture_release') or reset_fault == 'graph':
+    if fault.startswith('startup_graph_') or fault in ('valid', 'transient_graph', 'capture_release') or (reset_fault or readback_fault) == 'graph':
       engine.graph_exec = object()
       if fault == 'capture_release':
         engine.cleanup_errors.append('graph_destroy')
@@ -537,7 +549,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   assert sorted(stamps.values()) == list(stamps.values())
   assert ('load' in stamps) == (row['failed_phase'] != 'building')
   assert ('warm' in stamps) == ('warm' in calls)
-  assert ('benchmark' in stamps) == ('run' in calls)
+  if reset_fault == 'first':
+    assert 'benchmark' in stamps and calls == ['warm', 'close']  # Interrupted before engine.run().
+  else:
+    assert ('benchmark' in stamps) == ('run' in calls)
   assert ('replay' in stamps) == replay_fault and 'paced' not in stamps
   assert guards_at_close == ([False] if row.get('fe_bindings_verified') else [])
   if 'warm' in calls:
@@ -603,9 +618,12 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert row['failed_phase'] == 'fe_paced_budget' and row['paced_remaining_ns'] == slots - 1
     else:
       assert row['failed_phase'] == ('fe_replay' if replay_fault else 'synthetic_inference') and 'MemoryError' in row['error']
-      assert row['inference_checkpoints']['replay' if replay_fault else 'benchmark'] == floor - 1024
+      step = 'replay' if replay_fault else 'warm' if readback_fault in ('raw', 'graph') else 'benchmark'
+      assert row['inference_checkpoints'][step] == floor - 1024
   elif reset_fault:
-    assert launches == stop_at - 1 and resets == (stop_at - 1 if staged else stop_at)
+    if partial:
+      assert submitted == [b.device_ptr for b in engine.inputs.values()][:partial]
+    assert launches == stop_at - 1 and resets == (stop_at - 1 if staged or partial else stop_at)
     assert calls[-1] == 'close' and ('fe_benchmark_repeats' in row) == replay_fault
     if staged:
       assert staged_at == [stop_at - 1] and 'drain' not in calls

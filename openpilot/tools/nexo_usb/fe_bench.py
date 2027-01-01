@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '732dcb81bd9be595cfa5b4b0495305b5b3bacccd0d0967f5ae304d429f13af12'
+PAYLOAD_SHA = '3e75577e7fe67b257ac2396b4e5ac750da16c9e46ce7994afe8992eb86664210'
 
 
 class Stop(RuntimeError):
@@ -922,6 +922,15 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
           setup = metrics.get('early_setup_ns')
           if type(setup) is int and 0 <= setup < 1 << 63:
             print('예정 시각 전 입력 준비 소요', f'{setup / 1e6:.6f}ms')
+          ready, checked, dispatch = (metrics.get(k) for k in ('ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns'))
+          if (all(type(t) is int and abs(t) < 1 << 63 for t in (ready, checked, dispatch))
+              and ready < 0 <= dispatch and ready <= checked <= dispatch):
+            # Only the portion before the slot is part of early_setup_ns.
+            print('준비 후 재확인 구간 중 예정 시각 이전', f'{(min(checked, 0) - ready) / 1e6:.6f}ms')
+            if checked < 0:
+              print('대기 후 예정 시각 대비 지연', f'{dispatch / 1e6:.6f}ms')
+            else:
+              print('재확인 시 예정 시각에 도달해 예약 대기 생략')
           for key, title in (('ready_offset_ns', '입력 준비 후'), ('wait_offset_ns', '대기 직전 재확인'),
                              ('dispatch_offset_ns', '요청 시작'), ('send_start_offset_ns', '상태 복사 후 송신 직전'),
                              ('copy_begin_offset_ns', '로컬 수신 버퍼 복사 직전'), ('copy_end_offset_ns', '로컬 수신 버퍼 복사 직후'),

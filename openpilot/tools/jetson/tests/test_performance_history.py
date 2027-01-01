@@ -272,6 +272,8 @@ def test_first_crossing_before_optional_hud_reads(monkeypatch, delay, age, found
   (.751, .06, 'during_write', True), (1.2, .06, 'during_write', True),
   (1.2, .06, 'before_write', False), (1.2, .751, 'during_write', False),
   (1.2, .06, 'missing', False), (1.2, .06, 'initial_missing', True),
+  (.25, .06, 'initial_missing', True), (.499, .06, 'initial_missing', True),
+  (.25, .751, 'initial_missing', False),
   (.74, .06, 'missing', False), (.74, .06, 'stable', False), (.74, .06, 'recovered', False),
 ])
 def test_boot_drop_after_high_full_sample(monkeypatch, delay, write, case, found):
@@ -330,7 +332,7 @@ def test_boot_drop_after_high_full_sample(monkeypatch, delay, write, case, found
     assert 0 < b['jetson_mono_s'] - a['jetson_mono_s'] <= .75
     assert round((a['memavailable_kb'] - b['memavailable_kb'])/1024, 1) == 300.7
     assert [a['hud_anon_kb'], b['hud_anon_kb']] == [22*1024, 189*1024]
-    if delay > .75:
+    if delay > .75 or case == 'initial_missing':
       # Only the two fresh passive samples can bracket this drop.
       assert [a['jetson_mono_s'], b['jetson_mono_s']] == pytest.approx(reads[1:3])
     expected = reads[1:3] if case == 'initial_missing' else reads[:3]

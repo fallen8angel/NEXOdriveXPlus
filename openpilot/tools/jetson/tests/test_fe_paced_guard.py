@@ -215,7 +215,7 @@ def test_gpu_checks_must_travel_together(monkeypatch, missing, jetlink):
   assert not started
 
 
-@pytest.mark.parametrize('preempt', [36_580_000, 37_209_000, 42_969_000, 76_000_000, -1])
+@pytest.mark.parametrize('preempt', [36_580_000, 37_209_000, 38 * MS - 1, 38 * MS, 42_969_000, 50 * MS, 76 * MS, -1])
 def test_preemption_between_ready_and_wait_never_replays_stale_sleep(monkeypatch, preempt):
   # The first frame completes at 12 ms. The second is due at 50 ms.
   monkeypatch.setattr(fe, 'PACED_FRAMES', 2)
@@ -226,14 +226,34 @@ def test_preemption_between_ready_and_wait_never_replays_stale_sleep(monkeypatch
     assert report['wait_offset_ns'] == -38_000_001
     return
   assert waits == ([38 * MS - preempt] if preempt < 38 * MS else [])
-  if preempt == 76 * MS:
-    assert not fe.paced_passed(report) and report['timing_failure_frame'] == 2
-    assert report['wait_offset_ns'] == report['dispatch_offset_ns'] == 38 * MS
-    assert report['end_offset_ns'] == 50 * MS
-  else:
+  if preempt < 38 * MS:
     assert fe.paced_passed(report) and calls == [1, 2]
-    assert report['max_slot_ns'] == 12 * MS + max(0, preempt - 38 * MS)
+    assert report['max_slot_ns'] == 12 * MS and report['max_work_ns'] == preempt + 12 * MS
     assert 'wait_offset_ns' not in report
+    return
+  # No sleep was attempted. The full interval from frame 1 completion
+  # must count, but the part after the slot must not be charged twice.
+  assert not fe.paced_passed(report) and report['timing_failure_frame'] == 2
+  assert report['early_setup_ns'] == 38 * MS
+  assert report['wait_offset_ns'] == report['dispatch_offset_ns'] == preempt - 38 * MS
+  if preempt >= fe.PERIOD_NS:
+    assert calls == [1] and 'hash_offset_ns' not in report and 'end_offset_ns' not in report
+  else:
+    assert calls == [1, 2] and report['max_work_ns'] == preempt + 12 * MS
+    assert report['end_offset_ns'] == preempt - 26 * MS
+
+
+@pytest.mark.parametrize(('frame', 'prepare', 'preempt', 'runtime'), [
+  (149, 8 * MS, 5 * MS, 37 * MS),
+  (9001, 18 * MS, 1, 32 * MS - 1),
+])
+def test_pre_wait_work_cannot_hide_in_shortened_sleep(monkeypatch, frame, prepare, preempt, runtime):
+  waits = []
+  report = play(monkeypatch, frame, prepare=prepare, preempt=preempt, runtime=runtime, waits=waits)
+  assert not fe.paced_passed(report) and report['timing_failure_frame'] == frame
+  assert report['early_setup_ns'] == prepare + preempt
+  assert waits[-1] == -report['wait_offset_ns'] == 38 * MS - prepare - preempt
+  assert report['dispatch_offset_ns'] == 0 and report['max_work_ns'] == fe.PERIOD_NS
 
 
 def test_linux_wait_retries_same_absolute_slot_and_propagates_errors(monkeypatch):

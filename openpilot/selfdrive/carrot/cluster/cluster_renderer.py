@@ -996,6 +996,7 @@ class ClusterUiRenderer:
         ] = OrderedDict()
         self._stroked_text_texture_cache_enabled = os.environ.get("CLUSTER_STROKED_TEXT_TEXTURE_CACHE", "1") != "0"
         self._raw_draw_text_ex = getattr(getattr(rl, "rl", None), "DrawTextEx", None)
+        self._raw_stroke_position = None
         self._raw_stroked_text_enabled = (
             os.environ.get("CLUSTER_RAW_STROKED_TEXT", "1") != "0"
             and self._raw_draw_text_ex is not None
@@ -7718,7 +7719,7 @@ class ClusterUiRenderer:
     def _font_for_text(self, text: str):
         if self._font is None:
             self._font = rl.get_font_default()
-        if self._korean_font is not None and any(ord(char) > 0x7F for char in text):
+        if self._korean_font is not None and not text.isascii():
             return self._korean_font
         return self._font
 
@@ -7791,7 +7792,11 @@ class ClusterUiRenderer:
         spacing = max(1.0, size * 0.02)
         text_width, text_height = self._measure_text(text, size, spacing, font)
         encoded_text = text.encode("utf-8")
-        position = rl.Vector2(0.0, 0.0)
+        # The renderer draws on its GL thread. DrawTextEx takes Vector2 by
+        # value and both coordinates are overwritten for each outline pass.
+        if self._raw_stroke_position is None:
+            self._raw_stroke_position = rl.Vector2(0.0, 0.0)
+        position = self._raw_stroke_position
         fill = rl_color(color)
         stroke = rl_color(stroke_color)
 

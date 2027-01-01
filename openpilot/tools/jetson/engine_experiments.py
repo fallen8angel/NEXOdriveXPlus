@@ -797,11 +797,18 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
                 rng.uniform(-2, 2, binding.shape) if not trial['full_model'] else np.zeros(binding.shape))
       feeds[name] = np.asarray(values, dtype=binding.dtype)
 
+    def guard_reset(step):
+      # A prior asynchronous memset or a pinned mask upload can consume
+      # the reserve. Use the paced runner's hook before each CUDA command.
+      def check(name, offset=None):
+        check_synthetic_room(step)
+      return check
+
     def reset_benchmark():
       # Queuing the stream-ordered sentinel can block. Check again before
       # launching inference, still outside benchmark_engine's timed call.
       check_synthetic_room('benchmark')
-      fe_gelu.reset_gpu_buffers(engine, expected=expected)
+      fe_gelu.reset_gpu_buffers(engine, expected=expected, checkpoint=benchmark_reset)
       check_synthetic_room('benchmark')
 
     def prepare(index):
@@ -820,12 +827,23 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
     check_repeat = None
     repeats = 0
     if trial['name'] == fe_gelu.TRIAL:
+      def guard_readback(step):
+        # All short paths audit six inputs and one output. CPU validation,
+        # buffer inversion or a previous enqueue may have exhausted the reserve.
+        # verify_device_inputs drains earlier submissions on an interrupted audit.
+        def check(key, submitted=None):
+          if key in ('engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns'):
+            check_synthetic_room(step)
+        return check
+
       def verify_warm():
         # Graph destruction happens inside warm(), before the first replay.
         verify_cleanup(engine)
         verify_buffers()
         check_synthetic_room('warm')
 
+      verify_warm.reset_checkpoint = guard_reset('warm')
+      verify_warm.readback_checkpoint = guard_readback('warm')
       check_synthetic_room('warm_entry')
       stamps['warm'] = time.monotonic_ns()
       row['warm_mode'] = fe_gelu.checked_warm(engine, feeds, verify=verify_warm)
@@ -842,15 +860,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       expected = host.tobytes()
       replay, verify_pinned = fe_gelu.pinned_replay(engine, verify_buffers=verify_buffers)
 
-      def guard_readback(step):
-        # Both short paths audit six inputs and one output. CPU validation,
-        # buffer inversion or a previous enqueue may have exhausted the reserve.
-        # verify_device_inputs drains earlier submissions on an interrupted audit.
-        def check(key, submitted=None):
-          if key in ('engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns'):
-            check_synthetic_room(step)
-        return check
-
+      benchmark_reset = guard_reset('benchmark')
       benchmark_readback = guard_readback('benchmark')
 
       def check_repeat(values):
@@ -907,6 +917,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       # Loading the pinned camera inputs can consume the remaining reserve.
       # Reuse pinned_replay's pre-reset hook before the first CUDA operation.
       check_replay.before_reset = lambda: check_synthetic_room('replay')
+      check_replay.reset_checkpoint = guard_reset('replay')
       check_replay.readback_checkpoint = guard_readback('replay')
       check_replay()
       gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay,

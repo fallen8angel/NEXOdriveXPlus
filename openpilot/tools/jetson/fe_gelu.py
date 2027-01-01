@@ -882,7 +882,7 @@ def checked_warm(engine, feeds, *, verify):
     values = gpu_snapshot(engine, run, expected=outputs[0] if outputs else None, before_launch=verify)
     if engine.graph_exec is not graph:
       raise ValueError('FE graph changed during a warm inference')
-    verify_device_inputs(engine, feeds, verify, snapshot=values['outputs'])
+    verify_device_inputs(engine, feeds, verify, snapshot=values['outputs'], checkpoint=getattr(verify, 'readback_checkpoint', None))
     validate_outputs(values, {'outputs': (1, 2576)}, {'outputs': np.float16})
     outputs.append(values['outputs'].tobytes())
     if outputs[-1] != outputs[0]:
@@ -1367,7 +1367,6 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     # comparison. Charge the part before the slot too, excluding the planned
     # wait. All work after the slot (including oversleep) is already charged.
     early = 0 if previous is None else max(0, min(now, slot) - previous)
-    deadline = slot + PERIOD_NS - early
     # Keep completed-slot maxima separate from the first missed launch.
     # A backward sample can otherwise disappear inside the next sleep.
     earliest = start if previous is None else previous
@@ -1383,11 +1382,16 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       if checked < now:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot)
         raise Finished
+      # Only the requested wait is free. Preemption before this recheck
+      # can consume some or all of the slack without sleeping at all.
+      # After the slot, elapsed time is already charged by the end stamp.
+      early += min(checked, slot) - now
       if checked < slot:
         if wait_until is not None:
           wait_until(slot)
         else:
           sleep((slot - checked) / 1e9)
+    deadline = slot + PERIOD_NS - early
     dispatched = tick()
     if dispatched < checked or not slot <= dispatched < deadline:
       result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,

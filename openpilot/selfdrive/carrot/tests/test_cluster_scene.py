@@ -1070,3 +1070,36 @@ def test_hud_window_ownership_and_restart(monkeypatch, fault):
   renderer.open(hidden=True)
   renderer.close()
   assert events == ["init", "font", "unload", "close"]
+
+
+@pytest.mark.parametrize('anchor', ['center', 'right', 'left', 'other'])
+def test_raw_label_positions_are_reused_by_value_and_preserve_stroke_order(monkeypatch, anchor):
+  renderer, rl = ClusterUiRenderer(), cluster_renderer.rl
+  renderer._font, renderer._korean_font = object(), object()
+  records, allocated = [], []
+
+  def position(x, y):
+    allocated.append(SimpleNamespace(x=x, y=y))
+    return allocated[-1]
+
+  def draw(font, text, pos, size, spacing, color):
+    records.append((font, text, pos.x, pos.y, size, spacing, color))
+
+  monkeypatch.setattr(rl, "Vector2", position)
+  monkeypatch.setattr(cluster_renderer, "rl_color", lambda color: color)
+  renderer._raw_draw_text_ex = draw
+  renderer._raw_stroked_text_enabled = True
+  renderer._measure_text = lambda *_: (29., 14.)
+  for index, text in enumerate(("P", "경고", "12\x7f", "12\x80", "거리 30m", "D")):
+    records.clear()
+    assert renderer._draw_stroked_text_raw(text, 20.25 + index, 37., 75, "text", "outline", 2, anchor)
+    font = renderer._korean_font if any(ord(c) > 127 for c in text) else renderer._font
+    x = 20.25 + index - {"center": 14.5, "right": 29.}.get(anchor, 0.)
+    y = 37. if anchor == "other" else 30.
+    offsets = ((-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (2, -2), (-2, 2), (2, 2), (0, 0))
+    assert records == [(font, text.encode(), x+dx, y+dy, 75, 1.5, "outline" if dx or dy else "text") for dx, dy in offsets]
+  assert len(allocated) == 1
+  renderer._raw_stroked_text_enabled = False
+  records.clear()
+  assert not renderer._draw_stroked_text_raw("꺼짐", 0, 0, 20, "text", "outline", 2, anchor)
+  assert not records

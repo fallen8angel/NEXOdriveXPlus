@@ -82,6 +82,56 @@ def test_bulk_requires_unique_composite_links(gadget, fault):
   assert (g / 'UDC').read_text() == 'a600000.dwc3\n' and (m / 'ep0').read_text() == '\n'
 
 
+@pytest.mark.parametrize('when,name', [('stable', None), ('open', 'ep1'), ('open', 'ep2'), ('between', 'ep2'),
+                                       *((when, name) for when in ('ready', 'replay') for name in ('ep0', 'ep1', 'ep2'))])
+def test_bulk_keeps_open_functionfs_endpoints(monkeypatch, gadget, when, name):
+  import os
+  from pathlib import Path
+  g, mount, _, _ = gadget
+  ids = bench.bulk_gadget(*gadget)
+  opened = []
+  probe = bench.bulk_gadget
+
+  def replace():
+    path = mount / name
+    path.rename(mount / 'old')
+    path.touch()
+
+  def open_data(path, flags):
+    path = Path(path)
+    assert path.parent in (Path('/dev/ffs-nexo-ai'), mount) and path.name in ('ep1', 'ep2')
+    local = mount / path.name
+    # Even a transient replacement can leave an fd to a different endpoint.
+    if when == 'open' and path.name == name:
+      replace()
+    fd = os.open(local, flags)
+    opened.append(fd)
+    if when == 'open' and path.name == name:
+      (mount / 'old').replace(local)
+    if when == 'between' and path.name == 'ep1':
+      replace()
+    return fd
+
+  def check():
+    if when == 'ready' and opened:
+      replace()
+    return probe(*gadget)
+
+  monkeypatch.setattr(bench, 'os', SimpleNamespace(**{**vars(os), 'open': open_data}))
+  monkeypatch.setattr(bench, 'Path', lambda path: mount if path == '/dev/ffs-nexo-ai' else pytest.fail(path))
+  monkeypatch.setattr(bench, 'bulk_gadget', check)
+  error = nullcontext() if when == 'stable' else pytest.raises(ValueError, match='FunctionFS')
+  with error, bench.bulk_endpoints(ids):
+    assert when in ('stable', 'replay')
+    if when == 'replay':
+      replace()
+  assert opened
+  for fd in opened:
+    with pytest.raises(OSError):
+      os.fstat(fd)
+  assert (g / 'UDC').read_text() == 'a600000.dwc3\n'
+
+
 @pytest.fixture
 def host(tmp_path):
   device = tmp_path / '1-4'
