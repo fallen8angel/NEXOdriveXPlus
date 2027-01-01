@@ -166,7 +166,9 @@ def _records(spec, frames, run):
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import validate_outputs
   _contract(spec, frames)
-  source, inputs = fe.recurrent_buffers(spec, original=True)
+  # Only this synchronous consumer borrows until the next step. The short
+  # reference and parallel comparison retain their materialized camera feeds.
+  source, inputs = fe.recurrent_buffers(spec, original=True, borrow_images=True)
   state, packed = _feedback(spec)
   for image, controls in _stimuli(spec, frames):
     state[:12] = controls
@@ -213,10 +215,13 @@ class ContinuousHistory:
     _, spec, identity, _ = baseline
     if os.getppid() != self.owner or identity.get('version') != VERSION or digest(source) != MODEL_SHA:
       raise ValueError('Unexpected continuous CPU source')
-    self.check_budget()
-    fe.require_reserve()
+    self.rows_written = 0
+    def cpu_boundary():
+      fe.require_reserve()
+      self.check_budget()
+    cpu_boundary()
     with closing(CPUReference(source, threads=1, bounded_memory=True)) as cpu:
-      run = fe.checked_cpu_runner(cpu, set(), VERSION, check_budget=self.check_budget)
+      run = fe.checked_cpu_runner(cpu, set(), VERSION, check_budget=cpu_boundary)
       receipt = self._transfer(spec, identity, os.getpid(), _records(spec, fe.PACED_FRAMES, run))
     self.check_budget()
     self.stream.flush()
@@ -245,6 +250,7 @@ class ContinuousHistory:
       if records is not None:
         if self.stream.write(row) != width:
           raise OSError('Short continuous reference write')
+        self.rows_written = i + 1
         self.check_budget()
       reference.update(row)
       outputs.update(memoryview(row)[64:])

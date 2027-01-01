@@ -2565,3 +2565,37 @@ def test_paced_hash_requires_each_state_boundary(monkeypatch, small_spec, tensor
   monkeypatch.setattr(fe, '_input_hash', altered)
   with pytest.raises(ValueError, match='hash timing'):
     bench.paced_continuous(small_spec, saved, run, plan_sha256='e'*64, deadline_ns=960 * 10**9)
+
+
+def test_original_history_uses_separate_readonly_uint8_windows(small_spec):
+  queue, feeds = fe.recurrent_buffers(small_spec, original=True, borrow_images=True)
+  control, copied = fe.recurrent_buffers(small_spec, original=True)
+  candidate, other = fe.recurrent_buffers(small_spec, original=False, borrow_images=True)
+  for ring in (queue.img_q, queue.big_img_q):
+    assert ring.storage.dtype == np.uint8 and len(ring.storage) == 6
+    assert not np.shares_memory(ring.storage, candidate.img_q.storage)
+    assert not np.shares_memory(ring.storage, candidate.big_img_q.storage)
+  for n in (151, 12):
+    queue.reset()
+    control.reset()
+    packed = np.zeros(small_spec.packed_nelem, np.float32)
+    for i, (image, controls) in enumerate(fe.recurrent_stimuli(small_spec, n)):
+      packed[:12] = controls
+      packed[12:] = i - 74
+      control.step_into(image, packed, copied)
+      queue.step_into(image, packed, feeds)
+      for key, value in feeds.items():
+        assert value.dtype == copied[key].dtype and value.shape == copied[key].shape
+        assert value.tobytes() == copied[key].tobytes()
+      for name in ('img', 'big_img'):
+        assert not feeds[name].flags.writeable and not np.shares_memory(feeds[name], other[name])
+        with pytest.raises(ValueError):
+          feeds[name].flags.writeable = True
+  feeds['img'] = feeds['img'].copy()
+  with pytest.raises(ValueError, match='destination'):
+    queue.step_into(image, packed, feeds)
+
+
+def test_original_windows_never_apply_candidate_cast(small_spec):
+  with pytest.raises(ValueError):
+    fe.recurrent_buffers(small_spec, original=True, image_cast=object(), borrow_images=True)

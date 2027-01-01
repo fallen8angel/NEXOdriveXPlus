@@ -212,7 +212,8 @@ class BuildSummary:
         return None
       digest = hashlib.sha256()
       block = memoryview(bytearray(self.READ_BYTES))
-      with path.open('rb') as stream:
+      # Use only the read buffer reserved by the FE post-teardown check.
+      with path.open('rb', buffering=0) as stream:
         while size := stream.readinto(block):
           digest.update(block[:size])
       if unchanged() and digest.digest() == expected:
@@ -307,11 +308,12 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
               or config.get_flag(flags.TF32) is not False or config.get_flag(flags.FP16) is not False
               or config.get_flag(flags.DISABLE_COMPILATION_CACHE) is not True or config.get_flag(flags.DISABLE_TIMING_CACHE) is not False):
             raise RuntimeError('FE effective memory or precision settings changed before build')
+          report = _capture.get()['report']
+          report('fe_before_serialize', 0.0, 'verified')
         plan = self.builder.build_serialized_network(network, config)
         if fe_replay and plan is not None:
           # Still holding the native network and serialized plan. Jetlink's
           # final progress callback runs only after it has written the plan.
-          report = _capture.get()['report']
           report('fe_plan', 1.0, 'serialized')
           report('fe_plan_digest', 1.0, _serialized_plan_sha256(plan))
         return plan

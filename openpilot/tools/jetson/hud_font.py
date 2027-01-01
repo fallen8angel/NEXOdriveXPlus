@@ -259,7 +259,7 @@ def _row_layout(sizes):
   start, y = 0, 4
   while start < len(w):
     origin = int(edges[start]) - 4
-    end = int(edges.searchsorted(origin + WIDTH)) - 1
+    end = int(edges.searchsorted(np.int32(origin + WIDTH))) - 1
     if end <= start:
       return None
     rects[start:end, 0] = edges[start:end] - origin
@@ -644,12 +644,14 @@ def _bitmap_rows(data, *, native=None):
           raise ValueError('Invalid FE bitmap strip')
         digest.update(out)
         yield out
+        del out  # Do not pin a consumed strip while allocating the next.
       else:
         decoder = zlib.decompressobj()
         decoded = decoder.decompress(chunk, n+1)
         if not decoder.eof or decoder.unused_data or len(decoded) != n:
           raise ValueError('Incomplete FE bitmap strip')
         yield np.frombuffer(decoded, np.uint8)
+        del decoded, decoder
     if data:
       raise ValueError('Trailing FE bitmap data')
     # Exhausted before _replace transfers texture ownership.
@@ -679,7 +681,13 @@ def _restore_metrics(font, rl, points, bitmap):
   font.glyphs = ffi.cast('GlyphInfo *', raw)
   if rects is None or not _install_rects(font, rl, rects):
     raise ValueError('Unexpected FE bitmap rectangles')
-  return rects[:, 1].searchsorted
+  # A bound search method would retain every rectangle through upload and
+  # repeat a strided dtype conversion per strip. Keep only the 53 end indices.
+  return rects[:, 1].searchsorted(np.asarray(_strip_tops(), np.float32), side='right')
+
+
+def _strip_tops():
+  return (0, *range(4, HEIGHT//2, GLYPH_ROWS))
 
 
 def _from_packed(gl, font, rl, *, checksums=None, extra=None, bitmap=None, row_end=None):
@@ -709,7 +717,7 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None, bitmap=None, row_e
     i = 0
     # Keep the four transparent rows above the first glyph and the
     # original 3x3 white corner tile under the GL_REPEAT boundary.
-    for y in (0, *range(4, HEIGHT//2, GLYPH_ROWS)):
+    for index, y in enumerate(_strip_tops()):
       rows = 4 if y == 0 else min(GLYPH_ROWS, HEIGHT//2 - y)
       first = i
       if bitmap is None:
@@ -717,7 +725,7 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None, bitmap=None, row_e
         alpha.fill(0)
       else:
         alpha = next(bitmap).reshape(rows, WIDTH)
-        i = row_end(y, side='right').item()
+        i = row_end[index].item()
         for j in range(first, min(i, HANGUL_START)):
           glyph, rect = font.glyphs[j], font.recs[j]
           x, w, h = int(rect.x), glyph.image.width, glyph.image.height
@@ -782,6 +790,7 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None, bitmap=None, row_e
       if not _upload_strip(gl, texture, y, WIDTH, rows, alpha[:rows], check):
         return False
       elapsed += time.monotonic() - started
+      del alpha
     return i == font.glyphCount and (bitmap is None or next(bitmap, None) is None)
 
   if _replace(gl, font, rl, HEIGHT//2, upload=upload):

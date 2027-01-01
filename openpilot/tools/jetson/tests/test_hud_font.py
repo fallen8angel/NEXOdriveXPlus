@@ -842,3 +842,44 @@ def test_strip_decoder_releases_context_on_failure(fault):
       for _ in rows:
         pass
   assert released == [123]
+
+
+def test_bitmap_strip_offsets_match_verified_rectangles():
+  rl = _bitmap_raylib()
+  ffi, lib = rl.ffi, rl.rl
+  font = ffi.new('Font *')
+  points = _bitmap_points(ffi)
+  font.glyphCount = len(points)
+  bitmap = atlas._bitmap_source(ffi)
+  try:
+    ends = atlas._restore_metrics(font, rl, points, bitmap)
+    y = np.frombuffer(ffi.buffer(font.recs, len(points)*16), np.float32).reshape(-1, 4)[:, 1]
+    rows = (0, *range(4, atlas.HEIGHT//2, atlas.GLYPH_ROWS))
+    assert np.array_equal(ends, [np.count_nonzero(y <= top) for top in rows])
+    assert ends.base is None and ends.nbytes <= len(rows)*8
+  finally:
+    bitmap.close()
+    lib.MemFree(font.recs)
+    lib.MemFree(font.glyphs)
+
+
+def test_decoder_releases_discarded_strip_before_allocating_next(monkeypatch):
+  from weakref import ref
+  original = np.empty
+  released = []
+  def allocate(*args, **kwargs):
+    assert first() is None
+    return original(*args, **kwargs)
+
+  def inflate(ctx, src, size, dest, n, consumed, actual):
+    ct.memset(dest, 0, n)
+    consumed._obj.value = size
+    return 0
+  rows = atlas._bitmap_rows(memoryview(atlas._BITMAP.read_bytes()), native=(lambda: 123, released.append, inflate))
+  try:
+    first = ref(next(rows))
+    monkeypatch.setattr(np, 'empty', allocate)
+    assert len(next(rows)) == 4*atlas.WIDTH
+  finally:
+    rows.close()
+  assert released == [123]

@@ -393,6 +393,17 @@ def verdict(result, *, paced=False):
           'frames', 'elements', 'different_values', 'first_difference', 'max_abs_error', 'first_index', 'signed_zeros', 'hidden_differences',
           'samples', 'maximum', 'p95', 'at_least_50_ms')}
   continuous = paced == 'continuous'
+  rows = result.get('cpu_history_rows')
+  if continuous and type(rows) is int and 0 <= rows <= fe.PACED_FRAMES and (
+      'cpu_low_bytes' in result or result.get('continuous_budget_lost') is True):
+    answer['cpu_history_rows'] = rows
+  if 'cpu_low_bytes' in result and 'cleanup_error' not in row:
+    available = result['cpu_low_bytes']
+    if type(available) is int and 0 <= available < 2 << 30:
+      answer['cpu_low_bytes'] = available
+    return dict(answer, synthetic_passed=False, reason='RAM_FLOOR')
+  if 'cpu_history_rows' in result and (not continuous or result.get('continuous_budget_lost') is not True):
+    return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if (type(paced) is not bool and not continuous) or (not continuous and (
       'continuous_cpu' in result or 'continuous_budget_lost' in result or row.get('paced_mode') == 'continuous'
       or (isinstance(row.get('paced'), dict) and any(k.startswith('continuous_') for k in row['paced'])))):

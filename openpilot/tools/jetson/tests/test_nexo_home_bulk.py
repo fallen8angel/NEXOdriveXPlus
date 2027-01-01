@@ -929,7 +929,10 @@ def test_unusable_bulk_session_never_retries(monkeypatch, fault):
                                    'peak_missing', 'peak_verify', 'peak_post_write', 'peak_duplicate', 'peak_frame',
                                    'first_exact', 'steady_exact', 'early_end', 'late_end', 'last_mismatch', 'service_peak',
                                    'late_last', 'late_last_mismatch', 'late_service_exact', 'late_service_over',
-                                   'late_service_missing', 'late_service_spurious'])
+                                   'late_service_missing', 'late_service_spurious', 'service_exceeds_total',
+                                   'late_last_high', 'late_last_low', 'late_last_repeat', 'late_last_omitted',
+                                   'late_last_counted', 'late_last_extra_service', 'late_last_few_service',
+                                   'late_last_service_max', 'late_last_unseen_max'])
 def test_bulk_evidence_cannot_mask_misses(fault):
   def event(i):
     return dict(frame=i, wake_ns=100, guard_ns=100, pack_ns=100, exchange_ns=9_999_700, service_ns=1_000_000, total_ns=10_000_000,
@@ -962,6 +965,8 @@ def test_bulk_evidence_cannot_mask_misses(fault):
   if fault == 'last_mismatch':
     data['trace']['worst']['frame'] = 9000
     data['steady_elapsed_s'] = 450.009999999
+  if fault == 'service_exceeds_total':
+    path['service_ms'][2] = 10.000001
   if fault == 'service_peak':
     data['trace']['post_write_peak']['service_ns'] += 1
   if fault.startswith(('late_last', 'late_service_')):
@@ -969,12 +974,38 @@ def test_bulk_evidence_cannot_mask_misses(fault):
     data['trace']['worst'].update(frame=9000, total_ns=100_000_000, exchange_ns=99_999_700, read_ns=99_499_000)
     data.update(misses=1, skipped=1, steady_elapsed_s=450.1, steady_slot_hz=round(180000/9001, 4))
     data['worst_ms']['total'] = 100.
+    if fault == 'late_last_high':
+      # An exact 100 ms frame cannot skip two whole slots.
+      data.update(skipped=2, steady_elapsed_s=450.15, steady_slot_hz=round(180000/9002, 4))
+    if fault == 'late_last_low':
+      # 100 ms + 1 ns requires two skips, even with a matching 1 ns tail.
+      data['trace']['worst'].update(total_ns=100_000_001, exchange_ns=99_999_701, read_ns=99_499_001)
+      data['worst_ms']['total'] = 100_000_001 * 1e-6
+      data['steady_elapsed_s'] = 450.050000001
+    if fault == 'late_last_repeat':
+      data['trace']['verify_peak'] = data['trace']['post_write_peak'] = data['trace']['worst'].copy()
+    if fault in ('late_last_counted', 'late_last_omitted', 'late_last_few_service'):
+      data['trace']['verify_peak'].update(total_ns=70_000_000, exchange_ns=69_999_700, read_ns=69_499_000)
+    if fault in ('late_last_counted', 'late_last_few_service'):
+      data.update(misses=2, skipped=2, steady_elapsed_s=450.15, steady_slot_hz=round(180000/9002, 4))
+    if fault in ('late_last_extra_service', 'late_last_few_service'):
+      path['service_ms'][2] = 55.
+      data['service_over_50ms'] = 1
+      if fault == 'late_last_few_service':
+        for key in ('worst', 'verify_peak'):
+          data['trace'][key]['service_ns'] = 55_000_000
+    if fault in ('late_last_service_max', 'late_last_unseen_max'):
+      data['trace']['worst']['service_ns'] = 55_000_000
+      path['service_ms'][2] = 55.000001
+      data['service_over_50ms'] = 1
+      if fault == 'late_last_unseen_max':
+        data.update(misses=2, skipped=2, service_over_50ms=2, steady_elapsed_s=450.15, steady_slot_hz=round(180000/9002, 4))
     if fault.startswith('late_service_'):
       over = fault in ('late_service_over', 'late_service_missing')
       data['trace']['worst']['service_ns'] = 50_000_000 + int(over)
       path['service_ms'][2] = 50.000001 if over else 50.
       data['service_over_50ms'] = int(fault in ('late_service_over', 'late_service_spurious'))
-    if fault in ('late_last', 'late_service_exact', 'late_service_over'):
+    if fault in ('late_last', 'late_service_exact', 'late_service_over', 'late_last_repeat', 'late_last_counted', 'late_last_unseen_max'):
       bench.verify_bulk(path, data, control, 9000)
       assert not path['steady_deadlines_met']
       return

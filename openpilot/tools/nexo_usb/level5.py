@@ -7722,9 +7722,20 @@ def verify_bulk(row, data, control, count):
   require(0 < tail <= min(period, worst['total_ns'])
           and all(tail == (rec['total_ns']-1) % period + 1 for rec in steady if rec['frame'] == count),
           'Inconsistent bulk final slot')
-  # Jetson reports the maximum of the same integer service intervals in ms.
+  # A single frame may hold several peaks. Charge its exact number of
+  # skipped slots once. No omitted miss can skip more than the worst frame.
+  retained = {rec['frame']: rec for rec in steady}.values()
+  losses = [(rec['total_ns']-1)//period for rec in retained]
+  unseen = data['misses'] - sum(n > 0 for n in losses)
+  require(0 <= unseen <= count-len(retained)
+          and unseen <= data['skipped']-sum(losses) <= unseen*max(losses), 'Inconsistent bulk skip count')
+  # A service overrun must also be a missed slot. Compare the integer
+  # maximum without allowing a millisecond conversion to add a nanosecond.
   peak_ns = round(service[2]*1e6)
-  require(all(rec['service_ns'] <= peak_ns for rec in steady)
+  known_peak = max(rec['service_ns'] for rec in retained)
+  unseen_slow = data['service_over_50ms'] - sum(rec['service_ns'] > period for rec in retained)
+  require(known_peak <= peak_ns <= worst['total_ns'] and 0 <= unseen_slow <= unseen
+          and (peak_ns <= period or unseen_slow or peak_ns == known_peak)
           and bool(data['service_over_50ms']) == (peak_ns > period), 'Inconsistent bulk service peak')
   # The existing overrun counters record work past a slot. Ending exactly
   # at the next release still fails the stricter sub-50 ms FE criterion.

@@ -245,7 +245,7 @@ def test_only_history_expiry_is_a_replay_budget_failure(tmp_path, monkeypatch, e
   assert ('continuous_budget_lost' in data) == (error is fe.ContinuousBudgetError)
 
 
-@pytest.mark.parametrize('phase', ['input', 'cpu', 'output', 'close', 'flush', 'model'])
+@pytest.mark.parametrize('phase', ['input', 'cpu', 'output', 'close', 'flush', 'model', 'ram_input', 'ram_cpu'])
 def test_history_write_stops_at_exact_replay_reserve(tmp_path, small_spec, monkeypatch, phase):  # noqa: F811
   now = 0
   calls = []
@@ -268,7 +268,10 @@ def test_history_write_stops_at_exact_replay_reserve(tmp_path, small_spec, monke
     yield bytes(history._ROW_BYTES)
 
   monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
-  monkeypatch.setattr(fe, 'require_reserve', lambda: None)
+  def available():
+    low = phase == 'ram_' + calls[-1]
+    return {'MemAvailable_bytes': (2 << 30) - 1024 * low}
+  monkeypatch.setattr(experiments, '_host_memory', available)
   monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
   monkeypatch.setattr(history, 'CPUReference', lambda *args, **kw: cpu)
   monkeypatch.setattr(history, '_records', records)
@@ -277,8 +280,9 @@ def test_history_write_stops_at_exact_replay_reserve(tmp_path, small_spec, monke
   with closing(history.ContinuousHistory(tmp_path, fe.PERIOD_NS + 100)) as saved:
     monkeypatch.setattr(history, 'os', SimpleNamespace(getpid=lambda: saved.owner + 1, getppid=lambda: saved.owner))
     monkeypatch.setattr(saved.stream, 'flush', lambda: spend('flush'))
-    with pytest.raises(fe.ContinuousBudgetError):
+    with pytest.raises(MemoryError if phase.startswith('ram_') else fe.ContinuousBudgetError):
       saved.write(tmp_path, baseline)
+    phase = phase.removeprefix('ram_')
     assert calls == ['source', 'input', 'cpu', 'output', 'close', 'flush', 'model'][:calls.index(phase)+1] + (
       ['close'] if phase in ('input', 'cpu', 'output') else [])
     assert saved.stream.tell() == (history._ROW_BYTES if phase in ('close', 'flush', 'model') else 0)
@@ -295,3 +299,49 @@ def test_recorded_hidden_words_drive_next_input_even_if_output_is_reused(small_s
   assert next(rows) == expected[0]
   buffer.view(np.uint16)[0, 1575] ^= 1
   assert next(rows) == expected[1]
+
+
+@pytest.mark.parametrize('fault', ['low', 'unknown', 'budget'])
+def test_cpu_child_reports_interrupted_history_without_accepting_it(tmp_path, monkeypatch, capsys, fault):
+  import io
+  source = proof()['cpu_replay']['reference']
+  def prepare(*args, **kwargs):
+    return {}, ({}, None, source, ())
+  def stop(*args):
+    if fault == 'budget':
+      raise fe.ContinuousBudgetError()
+    fe.require_reserve()
+  monkeypatch.setattr(fe, 'prepare_comparison', prepare)
+  available = (2 << 30) - 1024
+  sample = {} if fault == 'unknown' else {'MemAvailable_bytes': available}
+  monkeypatch.setattr(experiments, '_host_memory', lambda: sample)
+  saved = SimpleNamespace(check_budget=lambda: None, write=stop, rows_written=4066)
+  stream = io.BytesIO()
+  fe._cpu_payload(stream, tmp_path, tmp_path, history=saved)
+  result = {}
+  with pytest.raises(fe.ContinuousBudgetError if fault == 'budget' else MemoryError):
+    fe._consume_cpu(stream, tmp_path, tmp_path, result, history=saved)
+  assert 'continuous_cpu' not in result
+  reply = study.verdict(result, paced='continuous')
+  reason = 'GPU_9001_BUDGET' if fault == 'budget' else 'RAM_FLOOR'
+  assert reply['reason'] == reason and not reply['synthetic_passed']
+  assert reply['cpu_history_rows'] == 4066
+  assert reply.get('cpu_low_bytes') == (available if fault == 'low' else None)
+  with pytest.raises(cli.Stop, match=reason):
+    cli.summarize(reply, True, paced='continuous')
+  text = capsys.readouterr().out
+  assert '4,066 / 9,001' in text
+  assert ('2,097,151 KiB' in text) == (fault == 'low')
+
+
+@pytest.mark.parametrize('key', ['cpu_low_bytes', 'cpu_history_rows'])
+def test_interruption_evidence_cannot_coexist_with_success(key):
+  result = evidence()
+  result[key] = 1
+  assert not study.verdict(result, paced='continuous')['synthetic_passed']
+  reply = study.verdict(evidence(), paced='continuous')
+  reply['watchdog_elapsed_ns'] = 915 * 10**9
+  cli.validate_paced(reply, paced='continuous')
+  reply[key] = 1
+  with pytest.raises(cli.Stop):
+    cli.validate_paced(reply, paced='continuous')

@@ -143,6 +143,11 @@ def _cpu_payload(stream, source, directory, *, sidecar=False, run_id=None, histo
   except Exception as error:
     if isinstance(error, ContinuousBudgetError) and history is not None:
       evidence['continuous_budget_lost'] = True
+    if isinstance(error, _ReserveError):
+      evidence['cpu_low_bytes'] = error.available
+    rows = getattr(history, 'rows_written', None)
+    if type(rows) is int and 0 <= rows <= PACED_FRAMES and isinstance(error, (ContinuousBudgetError, _ReserveError)):
+      evidence['cpu_history_rows'] = rows
     # Keep CPU mismatches available to the supervisor without exception text or filenames.
     stream.write(json.dumps({'failed': True, **evidence}, allow_nan=False).encode() + b'\n')
     return
@@ -161,6 +166,18 @@ def _consume_cpu(stream, source, directory, result, *, sidecar=False, run_id=Non
     raise ValueError('Invalid CPU handoff')
   record = json.loads(header)
   cpu = record.get('cpu_replay')
+  # A low sample during a CPU call can recover before the parent polls.
+  # Consume it before checking for a receipt that a failed child cannot produce.
+  if 'cpu_history_rows' in record:
+    rows = record['cpu_history_rows']
+    if (history is None or record.get('failed') is not True or type(rows) is not int or not 0 <= rows <= PACED_FRAMES
+        or ('cpu_low_bytes' not in record and record.get('continuous_budget_lost') is not True)):
+      raise ValueError('Invalid interrupted CPU history')
+    result['cpu_history_rows'] = rows
+  if 'cpu_low_bytes' in record:
+    error = _ReserveError(record['cpu_low_bytes'])
+    result['cpu_low_bytes'] = error.available
+    raise error
   if history is not None and record.get('failed') is True and record.get('continuous_budget_lost') is True:
     result['continuous_budget_lost'] = True
     raise ContinuousBudgetError('Continuous reference exceeded its preparation budget')
@@ -433,7 +450,7 @@ def recurrent_buffers(spec, *, original, image_cast=None, borrow_images=False):
   import numpy as np
   from jetlink.queues import PolicyQueues, RingQueue
   cameras = ('img', 'big_img')
-  if borrow_images and (original or spec.frame_skip != 4 or spec.img_buf_shape[:2] != (5, 6)
+  if borrow_images and ((original and image_cast is not None) or spec.frame_skip != 4 or spec.img_buf_shape[:2] != (5, 6)
                         or any(tuple(spec.input_shapes[name]) != (1, 12, *spec.img_buf_shape[2:]) for name in cameras)):
     raise ValueError('Unexpected FE camera history layout')
   queue = PolicyQueues(spec)
@@ -443,7 +460,7 @@ def recurrent_buffers(spec, *, original, image_cast=None, borrow_images=False):
   del queue.img_q, queue.big_img_q
   dest = {name: np.empty(shape, np.uint8 if original and name in cameras else np.float16)
           for name, shape in spec.input_shapes.items() if not (borrow_images and name in cameras)}
-  if original:
+  if original and not borrow_images:
     queue.img_q = RingQueue(spec.img_buf_shape, np.uint8)
     queue.big_img_q = RingQueue(spec.img_buf_shape, np.uint8)
     return queue, dest
@@ -468,12 +485,16 @@ def recurrent_buffers(spec, *, original, image_cast=None, borrow_images=False):
         convert(value, row)
       super().push(row)
 
-  class WindowRing(ImageRing):
+  # The original CPU history stores the unconverted bytes in its own
+  # Jetlink ring. Never call the candidate's conversion on the oracle.
+  class WindowRing(RingQueue if original else ImageRing):
+    checkpoint = None
+
     # Jetlink samples logical rows 0 and 4 in a five-row ring. Store rows in
     # reverse address order so those two planes are adjacent. Only the wrap
     # needs one mirrored row, once per five requests. Keep the vendor head.
     def __init__(self, shape, name, feeds):
-      super().__init__((6, *shape[1:]), np.float16)
+      super().__init__((6, *shape[1:]), np.uint8 if original else np.float16)
       self.name, self.feeds = name, feeds
       self.queued = name + '_queue_offset_ns'
       self.gathered = name + '_gather_offset_ns'
@@ -502,7 +523,7 @@ def recurrent_buffers(spec, *, original, image_cast=None, borrow_images=False):
 
     def gather(self, step, out):
       view = self.views[self.head]
-      if (step != 4 or out.shape != (2, *self.buf.shape[1:]) or out.dtype != np.float16 or out.flags.writeable
+      if (step != 4 or out.shape != (2, *self.buf.shape[1:]) or out.dtype != self.storage.dtype or out.flags.writeable
           or not out.flags.c_contiguous or out.ctypes.data != view.ctypes.data or self.feeds.get(self.name) is not view):
         raise ValueError('Unexpected FE camera gather')
       if self.head == 0:
@@ -815,11 +836,18 @@ def cpu_check(trial, *, baseline=None, jetlink=False, check_budget=None):
     return compare(baseline, lambda inputs: run(_readonly_feeds(inputs)), jetlink=jetlink)
 
 
+class _ReserveError(MemoryError):
+  def __init__(self, available):
+    super().__init__('FE experiment requires 2 GiB available host memory')
+    self.available = available if type(available) is int and 0 <= available < 2 << 30 else None
+
+
 def require_reserve():
   # No CUDA initialization in the supervisor. Preserve headroom for the resident display.
   from openpilot.tools.jetson.engine_experiments import _host_memory
-  if _host_memory().get('MemAvailable_bytes', 0) < 2 << 30:
-    raise MemoryError('FE experiment requires 2 GiB available host memory')
+  available = _host_memory().get('MemAvailable_bytes')
+  if type(available) is not int or available < 2 << 30:
+    raise _ReserveError(available)
 
 
 def reset_gpu_buffers(engine, expected=None, checkpoint=None):
