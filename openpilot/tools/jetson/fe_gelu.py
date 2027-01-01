@@ -1162,7 +1162,7 @@ _REQUEST_PARTIAL = {'send_copy_offset_ns': 'send_offset_ns',
                     'img_cast_offset_ns': 'img_queue_offset_ns', 'big_img_cast_offset_ns': 'big_img_queue_offset_ns'}
 _REQUEST_TIMES = ('send_start_offset_ns', 'client_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns', 'input_checked_offset_ns',
                   'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
-                  'img_gather_offset_ns', 'big_img_gather_offset_ns')
+                  'img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                        'copy_begin_offset_ns', 'copy_end_offset_ns', 'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                        *_REQUEST_TIMES, 'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
@@ -1486,9 +1486,9 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       # include this thread only, not GPU work or time waiting to run.
       hash_cpu = thread_time_ns()
       hash_start = tick() if stimulus is not None else dispatched
-      if stimulus is not None and 'big_img_gather_offset_ns' not in request_times:
+      if stimulus is not None and 'queue_end_offset_ns' not in request_times:
         raise ValueError('Missing FE Jetlink request timing')
-      if not slot + request_times.get('big_img_gather_offset_ns', dispatched - slot) <= hash_start < deadline:
+      if not slot + request_times.get('queue_end_offset_ns', dispatched - slot) <= hash_start < deadline:
         result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                       dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot)
         stop_incomplete(hash_start - slot, early)

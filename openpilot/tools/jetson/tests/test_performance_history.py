@@ -407,3 +407,29 @@ def test_partial_full_poll_keeps_independent_boot_observations(monkeypatch, dela
     assert (start, end) == (32 + delay, 32 + delay + max(.5, write))
     assert (high, low) == (6656*1024, 6541*1024) and charges['HUD 전체 anon'] == (10, 20)
     assert 'hud_anon_kb' not in first
+
+
+@pytest.mark.parametrize('clock, valid, expected', [
+  ((35., 35.010, 35.012, 35.024), True, 3),
+  ((35., 35.010, 35.010, 35.010), True, 3),
+  ((35., 35.010, 35.009, 35.012), False, 2),
+  ((35., 35.010, 35.012, 35.011), False, 3),
+  ((35., 35.010, 35.012, 35.026), False, 3),
+  ((90.001,) * 4, False, 0),
+])
+def test_boot_charge_reads_must_stay_ordered(monkeypatch, clock, valid, expected):
+  reads, charges = [], {}
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=iter(clock).__next__))
+
+  def memory(**kwargs):
+    reads.append('ram')
+    return dict(MemAvailable_bytes=6536 << 20, AnonPages_bytes=442 << 20)
+
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', memory)
+  monkeypatch.setattr(history, 'service_counters', lambda: reads.append('service') or dict(hud_anon_kb=247600))
+  monkeypatch.setattr(history, 'boot_processes', lambda: reads.append('pid') or dict(hud_renderer_pid=19))
+  previous = dict(jetson_mono_s=clock[0] - .5, memavailable_kb=6800 << 10)
+  pair, point = history._observe_boot(None, previous, None, charges=charges)
+  assert bool(pair) == bool(point) == valid
+  assert reads == ['ram', 'service', 'pid'][:expected]
+  assert charges == (dict(hud_anon_kb=247600, hud_renderer_pid=19) if valid else {})

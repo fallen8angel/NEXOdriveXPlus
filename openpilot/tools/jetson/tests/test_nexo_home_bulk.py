@@ -537,6 +537,35 @@ def test_agnos_keeps_companion_addresses(monkeypatch, agnos_host, when, fault):
     assert calls == [('claim', 3), *ready, ('release', 3), 'close']
 
 
+@pytest.mark.parametrize('when', ['claim', 'replay'])
+@pytest.mark.parametrize('owner', ['ok', 'other_bus', 'file'])
+def test_agnos_requires_usbfs_driver_on_ncm_bus(monkeypatch, agnos_host, when, owner):
+  net, ai = agnos_host
+  ids = (0x04d8, 0x1234)
+
+  def change(stage):
+    if stage != when or owner == 'ok':
+      return
+    driver = ai / 'driver'
+    usbfs = driver.resolve(strict=True)
+    if owner == 'file':
+      usbfs.rmdir()
+      usbfs.touch()
+    else:
+      other = usbfs.parent / 'other' / 'usbfs'
+      other.mkdir(parents=True)
+      driver.unlink()
+      driver.symlink_to(other)
+
+  calls = simulate_bulk_claim(monkeypatch, agnos_host, ids, change=change)
+  error = nullcontext() if owner == 'ok' else pytest.raises(ValueError, match='interface')
+  with error, bench.bulk_host(ids):
+    calls.append('ready')
+    change('replay')
+  ready = ['ready'] if when == 'replay' or owner == 'ok' else []
+  assert calls == [('claim', 3), *ready, ('release', 3), 'close']
+
+
 @pytest.mark.parametrize('fault', ['ok', 'unbound', 'ncm', 'index', 'mapping'])
 def test_bulk_rechecks_claim_before_return(monkeypatch, agnos_host, fault):
   net, ai = agnos_host

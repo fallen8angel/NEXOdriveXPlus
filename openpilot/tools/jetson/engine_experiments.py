@@ -773,8 +773,15 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         # Keep the same sampler visible between named checkpoints. A recovered
         # synchronous read must not restart allocation after a recorded breach.
         guard_load.fe_load_samples = load_stats
-        guard_load.check_budget = check_trial_room
-        check_trial_room()
+
+        def check_load_room():
+          # Plugins and Runtime precede the mapped-plan callback. A fresh
+          # digest cannot distinguish a byte-identical file replacement.
+          check_saved_plan()
+          check_trial_room()
+
+        guard_load.check_budget = check_load_room
+        check_load_room()
         engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'], on_fe_load=guard_load)
         row['postload_available_bytes'] = fe_host_memory().get('MemAvailable_bytes')
       minimum = fe_load_minimum(row)

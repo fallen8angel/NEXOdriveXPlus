@@ -583,10 +583,14 @@ def test_atlas_points_do_not_pin_an_unused_tuple(monkeypatch, mode):
   assert load() == points
 
 
-@pytest.mark.parametrize('failure', ['none', 'bound', 'format', 'color', 'read', 'alpha'])
+@pytest.mark.parametrize('failure', ['none', 'bound', 'format', 'color', 'read', 'alpha', 'stale'])
 def test_compact_lane_keeps_all_alpha_and_only_discards_white_channels(monkeypatch, failure):
   old = NS(id=7, width=256, height=128, mipmaps=1, format=6 if failure == 'format' else 7)
   renderer = NS(_lfa_lane_texture=old)
+  if failure == 'stale':
+    # Simulate an allocator returning last frame's white icon and a
+    # driver leaving the final pixel unread without setting a GL error.
+    monkeypatch.setattr(np, 'empty', lambda shape, dtype: np.full(shape, 255, dtype))
   raw = np.full((128 * 256, 4), 255, np.uint8)
   raw[:, 3] = np.arange(len(raw), dtype=np.uint16) % 256
   if failure == 'color':
@@ -597,7 +601,7 @@ def test_compact_lane_keeps_all_alpha_and_only_discards_white_channels(monkeypat
     assert (lod, x, y, z, w, h, depth, dtype) == (0, 0, 0, 0, 256, 128, 1, atlas.UBYTE)
     if tex == 7:
       assert (fmt, size) == (0x1908, raw.nbytes)
-      ct.memmove(ptr, raw.ctypes.data, size)
+      ct.memmove(ptr, raw.ctypes.data, size - 4 if failure == 'stale' else size)
     else:
       assert (fmt, size) == (atlas.RED, len(raw))
       data = bytearray(uploads[-1])

@@ -131,6 +131,10 @@ class Replay:
     self._pending_resets = set()
     self._steps = 0
     self._feedback = None
+    desire, _, _, features = self._packed_layout
+    # Reuse only the conversion scratch, never the immutable comparison bytes.
+    self._desire = np.empty(desire[1] - desire[0], np.float16)
+    self._features = np.empty(features[1] - features[0], np.float16)
     # An empty replacement buffer can have identical sampled bytes and
     # preserve the head. Pin the storage and modulus without copying rows.
     self._rings = {}
@@ -167,7 +171,8 @@ class Replay:
     # Even if both agree, this bench may only replay the original FE model.
     loaded = self.session.host.loaded
     if (self.session.request != self._request or loaded is None or loaded.sha256 != MODEL_SHA
-        or _model_contract(loaded.spec) != self._contract or _model_contract(self.client.spec) != self._contract
+        or _model_contract(loaded.spec) != self._contract
+        or (self.client.spec is not loaded.spec and _model_contract(self.client.spec) != self._contract)
         or loaded.queues is not self._queues or loaded.queues.spec is not loaded.spec
         or loaded.queues.frame_skip != self._request.frame_skip or loaded.queues._packed_layout != self._packed_layout
         or loaded.engine is not self.engine or loaded.host_inputs is not self.inputs):
@@ -198,6 +203,10 @@ class Replay:
     call, self._call = self._call, None
     if call is None:
       raise LinkError('Unexpected FE Jetlink engine call')
+    if self.request_checkpoint is not None:
+      # PolicyQueues still gathers features, desire and controls after
+      # the second camera. Stop before auditing a stale request.
+      self.request_checkpoint('queue_end_offset_ns')
     self._verify_history(self.completed + 1)
     values = call(self.inputs)
     if set(values) != {'outputs'} or values['outputs'].shape != (1, 2576) or values['outputs'].dtype != np.float16:
@@ -249,7 +258,9 @@ class Replay:
       # Snapshot only the two queued FP16 rows (1,040 bytes on FE)
       # from the checked request, independently of the server buffers.
       desire, _, _, features = self._packed_layout
-      self._feedback = tuple(state[a:b].astype(np.float16).tobytes() for a, b, _ in (desire, features))
+      self._desire[:] = state[desire[0]:desire[1]]
+      self._features[:] = state[features[0]:features[1]]
+      self._feedback = self._desire.tobytes(), self._features.tobytes()
       self._call = call
       self.engine.run = self.run
       # Match the response against the local server's own record. A frame

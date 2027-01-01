@@ -1128,10 +1128,21 @@ def _install_ego_mesh(renderer, rl, draw):
 
   class Faces(list):
     _draw_vehicle_shadow = shadow
+    previous = None
 
     def _draw_quad(self, a, b, c, d, color):
+      # The pinned FE body reverses the same frozen vertices for the
+      # back face. Share storage, never the winding order or tint.
+      last, self.previous = self.previous, None
+      if last is not None and a is last[3] and b is last[2] and c is last[1] and d is last[0]:
+        points, v0, v1, v2, v3, _ = self[-1]
+        self.append((points, v3, v2, v1, v0, tint(color)))
+        return
       points = rl.ffi.new('struct Vector3[4]', [(p.x, p.y, p.z) for p in (a, b, c, d)])
-      self.append((points, tint(color)))
+      # Keep the array alive with its four borrowed CFFI views. Indexing
+      # the array in every triangle would create six views per frame.
+      self.append((points, *points, tint(color)))
+      self.previous = a, b, c, d
 
   def render(vehicle):
     nonlocal previous, mesh
@@ -1145,6 +1156,7 @@ def _install_ego_mesh(renderer, rl, draw):
       try:
         faces = Faces()
         body(faces, vehicle)
+        faces.previous = None
         mesh = faces
       except MemoryError:
         # No triangles submitted yet. Release partial geometry and the
@@ -1155,9 +1167,9 @@ def _install_ego_mesh(renderer, rl, draw):
         if vars(current).get('_draw_nexo_ego') is installed():
           del current._draw_nexo_ego
         return body(current, vehicle)
-    for points, color in mesh:
-      triangle(points[0], points[1], points[2], color)
-      triangle(points[0], points[2], points[3], color)
+    for _, a, b, c, d, color in mesh:
+      triangle(a, b, c, color)
+      triangle(a, c, d, color)
 
   installed = weakref.ref(render)
   renderer._draw_nexo_ego = render

@@ -478,7 +478,8 @@ def test_short_hash_block_cannot_restore_a_long_interval(monkeypatch, replay_spe
 
 
 @pytest.mark.parametrize('copies', [0, 2])
-def test_client_start_check_is_required_exactly_once(monkeypatch, replay_spec, copies):
+@pytest.mark.parametrize('mark', ['client_start_offset_ns', 'queue_end_offset_ns'])
+def test_client_and_queue_checks_are_required_exactly_once(monkeypatch, replay_spec, copies, mark):
   from openpilot.tools.jetson import fe_jetlink
   exchange = fe_jetlink.Replay.exchange
   stimulus = (np.zeros(replay_spec.warped_shape, np.uint8), np.zeros(replay_spec.packed_nelem, np.float32), True)
@@ -487,7 +488,7 @@ def test_client_start_check_is_required_exactly_once(monkeypatch, replay_spec, c
     original = link.request_checkpoint
 
     def checkpoint(key, *progress):
-      for _ in range(copies if key == 'client_start_offset_ns' else 1):
+      for _ in range(copies if key == mark else 1):
         original(key, *progress)
 
     link.request_checkpoint = checkpoint
@@ -498,6 +499,54 @@ def test_client_start_check_is_required_exactly_once(monkeypatch, replay_spec, c
     fe._paced_frames(replay_spec, lambda _: pytest.fail('Invalid history reached inference'),
                      lambda step: step(None, None, None, stimulus=stimulus), 1,
                      clock=lambda: 0, sleep=None, observe=None, jetlink=True)
+
+
+@pytest.mark.parametrize('queued, audit', [(50_000_000, 0), (50_000_000, -2), (31_000_000, -1),
+                                            (40_535_365, 9_464_635), (40_535_365, 9_464_633)])
+def test_queue_completion_before_audit(monkeypatch, replay_spec, queued, audit):
+  # The vendor gathers feature and desire history after both cameras.
+  # An expired queue, or a rollback masked by the audit, must never launch.
+  from jetlink.queues import PolicyQueues
+  from openpilot.tools.jetson import fe_jetlink
+  image = np.zeros(replay_spec.warped_shape, np.uint8)
+  state = np.zeros(replay_spec.packed_nelem, np.float32)
+  wanted = fe._input_hash({name: np.zeros(shape, np.float16) for name, shape in replay_spec.input_shapes.items()})
+  output = np.zeros((1, 2576), np.float16)
+  step, verify = PolicyQueues.step_into, fe_jetlink.Replay._verify_history
+  now = audited = launched = 0
+
+  def finish(*args):
+    nonlocal now
+    step(*args)
+    now += queued
+
+  def history(link, expected):
+    nonlocal now, audited
+    if expected and not launched:
+      audited += 1
+      now += audit
+    verify(link, expected)
+
+  def run(feeds):
+    nonlocal launched, now
+    launched += 1
+    now += 1
+    return dict(outputs=output)
+
+  def drive(submit):
+    submit(None, wanted, output.tobytes(), stimulus=(image, state, True))
+
+  monkeypatch.setattr(PolicyQueues, 'step_into', finish)
+  monkeypatch.setattr(fe_jetlink.Replay, '_verify_history', history)
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  report, digest = fe._paced_frames(replay_spec, run, drive, 1, clock=lambda: now, sleep=None, observe=None, jetlink=True)
+  assert audited == int(queued < fe.PERIOD_NS)
+  if 0 <= audit and queued + audit < fe.PERIOD_NS:
+    assert launched == 1 and not report['late'] and digest and report['max_work_ns'] == fe.PERIOD_NS - 1
+  else:
+    assert report['late'] and not launched and digest is None
+    assert report['queue_end_offset_ns'] == queued
+    assert report.get('hash_start_offset_ns') == (queued + audit if audited else None)
 
 
 @pytest.mark.parametrize('prepare, history, transmit, expected', [

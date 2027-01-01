@@ -112,43 +112,47 @@ def _copy_mask(gl, source, dest, height, pixels=None, size=None):
   # Bounded strips avoid a second 64 MiB host copy. Width is aligned for all
   # legal pack/unpack alignments. Verify every source and destination texel.
   width, source_height = size or (WIDTH, HEIGHT)
-  count = width * ROWS
-  pair = np.empty((count, 2), np.uint8) if pixels is None else None
+  # The 160px digit atlas needs no retained tail. After copying alpha,
+  # reuse its RG download storage for the independent R8 readback.
+  rows = min(64, ROWS) if size == LATIN_SIZE and pixels is None else ROWS
+  count = width * rows
+  check = bytearray(2 * count if pixels is None else count)
+  if pixels is None:
+    pair = np.frombuffer(check, np.uint8).reshape(count, 2)
   mask = pixels is not None and pixels.ndim == 1
   # Only a new, tightly packed alpha plane may bypass white-channel checks.
   if mask and (source or pixels.size != width*height or source_height != height or pixels.dtype != np.uint8 or not pixels.flags.c_contiguous):
     return False
   alpha = None if mask else np.empty(count, np.uint8)
-  check = bytearray(count)
   # Read the lower half first. Only discard completely transparent rows.
   # The final strip of the retained half takes the original wrap boundary.
   tail = None
-  for y in (*range(height, source_height, ROWS), *range(0, height, ROWS)):
+  for y in (*range(height, source_height, rows), *range(0, height, rows)):
     if mask:
       alpha = pixels[y*width:y*width + count]
     else:
       if pixels is None:
         # The original gray channel must be white in every returned pixel.
         pair.fill(0)
-        gl.glGetTextureSubImage(source, 0, 0, y, 0, width, ROWS, 1, RG, UBYTE, pair.nbytes, pair.ctypes.data)
+        gl.glGetTextureSubImage(source, 0, 0, y, 0, width, rows, 1, RG, UBYTE, pair.nbytes, pair.ctypes.data)
       else:
         pair = pixels[y*width:y*width + count]
       if gl.glGetError() or pair[:, 0].min() != 255:
         return False
       alpha[:] = pair[:, 1]
     if y >= height:
-      if y + ROWS == source_height:
+      if y + rows == source_height:
         tail = alpha[-4*width:].copy()
         if alpha[:-4*width].any():
           return False
       elif alpha.any():
         return False
       continue
-    if tail is not None and y + ROWS == height:
+    if tail is not None and y + rows == height:
       if alpha[-4*width:].any():
         return False
       alpha[-4*width:] = tail
-    if not _upload_strip(gl, dest, y, width, ROWS, alpha, check):
+    if not _upload_strip(gl, dest, y, width, rows, alpha, check):
       return False
   return True
 
@@ -185,7 +189,9 @@ def compact_lane(renderer, rl):
       or _integer(gl.glGetIntegerv, 0x8069) == old.id
       or not _layout(gl, old.id, 0x8058, (RED, GREEN, 0x1905, 0x1906), 256, 128)):
     return False
-  pixels = np.empty((256 * 128, 4), np.uint8)
+  # Unwritten source pixels must fail the white-channel check even
+  # when the allocator reuses a previous icon and GL reports no error.
+  pixels = np.zeros((256 * 128, 4), np.uint8)
   gl.glGetTextureSubImage(old.id, 0, 0, 0, 0, 256, 128, 1, 0x1908, UBYTE, pixels.nbytes, pixels.ctypes.data)
   if gl.glGetError() or pixels[:, :3].min() != 255:
     return False

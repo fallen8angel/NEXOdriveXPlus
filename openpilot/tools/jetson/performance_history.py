@@ -30,6 +30,8 @@ def boot_point(*, charges=None):
   """Read only RAM and fixed service counters between the normal 5 s samples."""
   from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
   stamp = time.monotonic()
+  if not 0 <= stamp <= 90:
+    return None
   optional = ('Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed')
   values = meminfo_bytes(fields=('MemAvailable', 'AnonPages', *optional))
   memory = {}
@@ -50,8 +52,10 @@ def boot_point(*, charges=None):
   counters = {}
   for read in (service_counters, boot_processes):
     counters.update(_optional_charges(read))
-    end = time.monotonic()
-    if not 0 <= end - stamp <= .025 or end > 90:
+    # A reversal inside the same 25 ms budget can otherwise attach
+    # service counters from a different interval to a reserve crossing.
+    previous, end = end, time.monotonic()
+    if not previous <= end <= 90 or end - stamp > .025:
       return None
   if charges is not None:
     charges.update(counters)

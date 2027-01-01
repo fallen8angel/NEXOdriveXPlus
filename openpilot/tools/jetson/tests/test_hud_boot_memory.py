@@ -877,14 +877,18 @@ def test_ego_mesh_reuses_only_complete_equal_poses(monkeypatch, change):
       self._draw_vehicle_shadow(vehicle)
       if change == 'error' and len(calls) == 2:
         raise MemoryError
-      self._draw_quad(*[NS(x=vehicle.x, y=y, z=1.) for y in range(4)], vehicle.brake_lights)
+      points = [NS(x=vehicle.x, y=y, z=1.) for y in range(4)]
+      self._draw_quad(*points, vehicle.brake_lights)
+      self._draw_quad(*reversed(points), not vehicle.brake_lights)
 
   panel = Panel()
   if change == 'custom':
     panel._draw_vehicle_shadow = lambda v: draws.append('override')
   monkeypatch.setitem(Panel._draw_quad.__globals__, 'VehicleBox', Box)
   monkeypatch.setitem(Panel._draw_quad.__globals__, 'rl_color', lambda x: x)
+  allocations = []
   def allocate(fmt, points):
+    allocations.append(fmt)
     if change == 'first':
       raise MemoryError
     return points
@@ -909,6 +913,9 @@ def test_ego_mesh_reuses_only_complete_equal_poses(monkeypatch, change):
     assert draws == original
     draws.clear()
   assert len(calls) == {'source': 3, 'custom': 3, 'error': 5, 'first': 5}.get(change, 2)
+  if change in ('brake', 'pose', 'shadow'):
+    # One shadow and a two-sided face with distinct colors.
+    assert allocations == ['struct Vector3[4]'] * 2
   changed = replace(box, **{'brake': {'brake_lights': True}, 'pose': {'x': .01}, 'shadow': {'confidence': .3}}.get(change, {}))
   panel._draw_nexo_ego(changed)
   current = draws[:]

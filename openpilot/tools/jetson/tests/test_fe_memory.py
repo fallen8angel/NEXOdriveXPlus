@@ -374,6 +374,8 @@ def test_reject_before_trt(monkeypatch, tmp_path):
                                    'builder_sample', 'entry_sample', 'builder_lost', 'entry_lost',
                                    'parse_dip', 'parse_missing', 'parse_stale', 'parse_lost_live', 'plan_dip', 'plan_missing', 'plan_floor',
                                    'plan_short', 'plan_flip', 'plan_empty', 'plan_strided',
+                                   *(f'plan_reload_{stage}_{change}' for stage in ('preload', 'plugins', 'runtime')
+                                     for change in ('replace', 'truncate', 'alias', 'removed', 'none')),
                                    'plan_hash_dip', 'plan_hash_missing', 'plan_hash_lost', 'plan_hash_sample',
                                    'plan_written_dip', 'plan_written_missing', 'plan_written_lost', 'plan_written_sample'])
 def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F811
@@ -552,10 +554,30 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   trt.Builder = Native
   builder['parse_ok'] = fault != 'parse'
   monkeypatch.setattr(fe, 'require_reserve', reserve)
+
+  def change_plan(stage):
+    if not fault.startswith(f'plan_reload_{stage}_'):
+      return
+    plan = tmp_path/'stage/experiment.plan'
+    other = plan.with_suffix('.other')
+    action = fault.rsplit('_', 1)[1]
+    assert plan.read_bytes() == b'fixture-plan'
+    if action == 'replace':
+      other.write_bytes(plan.read_bytes())  # Same digest, different private file.
+      other.replace(plan)
+    elif action == 'truncate':
+      plan.write_bytes(b'f')
+    elif action == 'alias':
+      other.hardlink_to(plan)
+    elif action == 'removed':
+      plan.unlink()
+
   def release_unused():
     nonlocal phase
     assert (phase.startswith('plan') if events else phase == 'parse') and path.stat().st_nlink == 1
     events.append('parser_trim' if phase == 'parse' else 'preload_trim')
+    if phase == 'plan':
+      change_plan('preload')
     if fault.startswith('trim_'):
       phase = 'trim'
       # The sampler can record a dip or fail during the link digest and
@@ -600,6 +622,15 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       history = SimpleNamespace(receipt={}, deadline_ns=deadline, check_budget=lambda: None)
 
   def load(*args, **kwargs):
+    if fault.startswith('plan_reload_'):
+      from openpilot.tools.jetson.trt_observation import _reserve_fe_step
+      # Mirror ObservationEngine's ordering up to the first mapped-plan check.
+      events.append('logger')
+      for name in ('plugins', 'runtime'):
+        change_plan(name)
+        _reserve_fe_step(0, kwargs['on_fe_load'])
+        events.append(name)
+      kwargs['on_fe_load']('plan')
     if 'budget_' in fault:
       kwargs['on_fe_load']('plan')
       events.append('deserialize')
@@ -677,7 +708,15 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       assert row['failed_phase'] == 'loading' and 'simulated load stop' in row['error']
   elif fault.startswith(('builder_', 'entry_', 'parse_', 'plan_')):
     plan = tmp_path/'stage/experiment.plan'
-    if fault == 'plan_floor':
+    if fault.startswith('plan_reload_'):
+      _, _, stage, action = fault.split('_')
+      assert row['failed_phase'] == 'loading' and row['serialized_plan_sha256'] == row['plan_sha256']
+      if action == 'none':
+        assert events[-4:] == ['logger', 'plugins', 'runtime', 'deserialize']
+      else:
+        assert events[-1] == {'preload': 'reserve', 'plugins': 'logger', 'runtime': 'plugins'}[stage]
+        assert 'deserialize' not in events and ('ValueError' in row['error'] or 'FileNotFoundError' in row['error'])
+    elif fault == 'plan_floor':
       assert plan.read_bytes() == b'fixture-plan'
       assert all(monitor[k] == 2 << 30 for k in BUILD_MARKS[3:])
       assert 'deserialize' in events

@@ -1076,7 +1076,8 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
     assert result.get('request_header_offset_ns') == {'parse': 50_000_000, 'reverse': 3_676_995, 'rewind': 3_676_995,
                                                       'queue': 3_676_996, 'queue45': 28_001_779}.get(fault)
   assert result.get('queue_start_offset_ns') == {'queue': 3_676_996, 'queue45': 28_001_779}.get(fault)
-  assert result.get('hash_start_offset_ns') == {'queue': 85_193_013, 'queue45': 59_955_167}.get(fault)
+  assert result.get('queue_end_offset_ns') == {'queue': 85_193_013, 'queue45': 59_955_167}.get(fault)
+  assert 'hash_start_offset_ns' not in result
   assert 'hash_offset_ns' not in result
 
 
@@ -1345,7 +1346,7 @@ def test_gather_deadline_frame_498(small_spec, monkeypatch, fault):
   result = play()
   assert result['continuous_checks_passed'] is (fault == 'ok')
   if fault == 'ok':
-    assert calls == 499 and boundaries[-2:] == ['img_gather_offset_ns', 'big_img_gather_offset_ns']
+    assert calls == 499 and boundaries[-3:] == ['img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns']
     return
   assert result['timing_failure_frame'] == 498 and result['late'] == 1
   assert calls == result['io_readbacks'] == result['jetlink_frames'] == 497

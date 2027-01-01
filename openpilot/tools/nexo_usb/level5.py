@@ -6889,8 +6889,9 @@ def bulk_target(net, ids, *, claimed=False):
   require(len(choices) == 1, 'Missing or ambiguous dedicated AI interface')
   target, = choices
   driver = target / 'driver'
+  # Linux registers usbfs and cdc_ncm under the same USB bus drivers directory.
   require(target != ncm and target.parent == device and not target.is_symlink()
-          and (driver.is_symlink() and driver.resolve(strict=True).name == 'usbfs' if claimed
+          and (driver.is_symlink() and driver.is_dir() and driver.resolve(strict=True) == ncm_driver.with_name('usbfs') if claimed
                else not driver.is_symlink() and not driver.exists())
           and all(number(target / field) == 255 for field in ('bInterfaceClass', 'bInterfaceSubClass', 'bInterfaceProtocol'))
           and number(target / 'bAlternateSetting') == 0, 'Reserved or active interface')
